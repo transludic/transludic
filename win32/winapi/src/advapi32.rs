@@ -2691,21 +2691,27 @@ pub fn AccessCheck(
         "advapi32",
         "AccessCheck: grants every access asked for without evaluating DACL ACEs (the user is an administrator)"
     );
-    let has_dacl = pSecurityDescriptor != 0
-        && crate::guest::bytes(&ctx.memory, pSecurityDescriptor, 20).is_some_and(|raw| {
-            let rev = raw.first().copied().unwrap_or(0);
-            let control = u16::from_le_bytes([
-                raw.get(2).copied().unwrap_or(0),
-                raw.get(3).copied().unwrap_or(0),
-            ]);
-            let dacl = u32::from_le_bytes([
-                raw.get(16).copied().unwrap_or(0),
-                raw.get(17).copied().unwrap_or(0),
-                raw.get(18).copied().unwrap_or(0),
-                raw.get(19).copied().unwrap_or(0),
-            ]);
-            rev == 1 && (control & SE_DACL_PRESENT != 0) && dacl != 0
-        });
+    let has_dacl = if pSecurityDescriptor != 0 {
+        let Some(raw) = crate::guest::user_bytes(&ctx.memory, pSecurityDescriptor, 20) else {
+            crate::guest::bad_pointer("AccessCheck", pSecurityDescriptor);
+            crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
+            return false;
+        };
+        let rev = raw.first().copied().unwrap_or(0);
+        let control = u16::from_le_bytes([
+            raw.get(2).copied().unwrap_or(0),
+            raw.get(3).copied().unwrap_or(0),
+        ]);
+        let dacl = u32::from_le_bytes([
+            raw.get(16).copied().unwrap_or(0),
+            raw.get(17).copied().unwrap_or(0),
+            raw.get(18).copied().unwrap_or(0),
+            raw.get(19).copied().unwrap_or(0),
+        ]);
+        rev == 1 && (control & SE_DACL_PRESENT != 0) && dacl != 0
+    } else {
+        false
+    };
 
     let generic_all = || -> u32 {
         if GenericMapping != 0 {

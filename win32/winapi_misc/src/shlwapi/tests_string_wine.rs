@@ -205,6 +205,28 @@ fn run_printf_tests() {
     assert_eq!(ctx.memory.read::<u8>(out_a), 0);
     assert_eq!(ctx.memory.read::<u8>(out_a + 1), 0xbf);
 
+    // L3 OOM guard: huge dynamic `*` width/precision cannot OOM and preserves truncation.
+    put_a(&mut ctx, fmt_a, b"%*d");
+    ctx.memory.write::<u32>(va, 999_999_999);
+    ctx.memory.write::<u32>(va + 4, 1);
+    crate::guest::write_bytes(&mut ctx.memory, out_a, &[0xbf; 12]);
+    assert_eq!(wvnsprintfA(&mut ctx, out_a, 8, fmt_a, va), -1);
+    assert_eq!(ctx.memory.read::<[u8; 8]>(out_a), *b"       \0");
+    assert_eq!(ctx.memory.read::<u8>(out_a + 8), 0xbf);
+
+    // Negative huge dynamic `*` width left-aligns without OOM.
+    ctx.memory.write::<i32>(va, -999_999_999);
+    ctx.memory.write::<u32>(va + 4, 7);
+    assert_eq!(wvnsprintfA(&mut ctx, out_a, 8, fmt_a, va), -1);
+    assert_eq!(ctx.memory.read::<[u8; 8]>(out_a), *b"7      \0");
+
+    // Huge dynamic `.*` precision cannot OOM.
+    put_a(&mut ctx, fmt_a, b"%.*d");
+    ctx.memory.write::<u32>(va, 999_999_999);
+    ctx.memory.write::<u32>(va + 4, 1);
+    assert_eq!(wvnsprintfA(&mut ctx, out_a, 8, fmt_a, va), -1);
+    assert_eq!(ctx.memory.read::<[u8; 8]>(out_a), *b"0000000\0");
+
     // L28: unmapped output buffer returns failure instead of reporting success.
     assert_eq!(wvnsprintfA(&mut ctx, 0xffff_f000, 16, fmt_a, va), -1);
     assert_eq!(StrCpyW(&mut ctx, 0xffff_f000, str_w), 0);

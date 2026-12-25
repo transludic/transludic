@@ -208,7 +208,8 @@ fn version_resource_by_name(ctx: &Context, name: &str) -> Option<Vec<u8>> {
     if let Some(r) = module_version_resource(ctx, name).or_else(|| builtin_version_resource(name)) {
         return Some(r);
     }
-    if crate::kernel32::resolve_path(name).is_file() {
+    let p = crate::kernel32::resolve_path(name);
+    if host::fs::exists(&p) && !host::fs::is_dir(&p) {
         crate::faked::faked!(
             "version",
             "GetFileVersionInfo: on-disk file is not a loaded module or builtin DLL; RT_VERSION not read from disk"

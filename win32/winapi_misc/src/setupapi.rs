@@ -75,7 +75,7 @@ pub fn SetupDiEnumDeviceInfo(
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let Some(cb_bytes) = crate::guest::bytes(&ctx.memory, device_data, 4) else {
+    let Some(cb_bytes) = crate::guest::user_bytes(&ctx.memory, device_data, 4) else {
         crate::guest::bad_pointer("SetupDiEnumDeviceInfo", device_data);
         crate::kernel32::set_last_error(ERROR_INVALID_USER_BUFFER);
         return 0;
@@ -108,7 +108,7 @@ pub fn SetupDiEnumDeviceInterfaces(
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let Some(cb_bytes) = crate::guest::bytes(&ctx.memory, iface_data, 4) else {
+    let Some(cb_bytes) = crate::guest::user_bytes(&ctx.memory, iface_data, 4) else {
         crate::guest::bad_pointer("SetupDiEnumDeviceInterfaces", iface_data);
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;

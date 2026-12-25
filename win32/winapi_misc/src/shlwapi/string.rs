@@ -1443,16 +1443,26 @@ pub fn StrToInt64ExW(ctx: &mut Context, pszString: u32, dwFlags: u32, pllRet: u3
 
 // ---- wnsprintfA/W and wvnsprintfA/W ----
 
-/// Sanitize a format string before passing it to `msvcrt::format`:
-/// - Clamps absurdly large literal widths/precisions above `max_chars + 4096` so guest-supplied
-///   `%999999999d` / `%.999999999d` cannot OOM the host while keeping the truncated prefix and
-///   overflow result identical.
+/// Format `fmt` via `msvcrt::format` with bounded widths/precisions:
+/// - Clamps both literal and dynamic (`*`) widths/precisions above `max_chars + 4096` so
+///   guest-supplied `%999999999d`, `%.999999999d`, `%*d`, or `%.*d` cannot OOM the host while
+///   keeping the truncated prefix and overflow result identical.
+/// - Rewrites `ll` before integer conversions to `I64` so shlwapi matches `ntdll` 64-bit arg
+///   consumption even when msvcrt is in 6.0 / 7.1 mode.
 /// - Logs `faked!` for format extensions `msvcrt::format` does not handle (positional `$` or
 ///   NT counted-string `%Z`).
-fn sanitize_printf_fmt(fmt: &[u16], max_chars: usize) -> Vec<u16> {
+fn format_bounded(
+    ctx: &mut Context,
+    fmt: &[u16],
+    args: &mut crate::msvcrt::Args,
+    max_chars: usize,
+    wide: bool,
+) -> Result<(Vec<u16>, bool), ()> {
     let width_cap = max_chars.saturating_add(4096);
     let prec_cap = width_cap.saturating_add(1);
-    let mut out = Vec::with_capacity(fmt.len());
+    let mut result = Vec::new();
+    let mut truncated = false;
+    let mut seg = Vec::with_capacity(fmt.len());
     let mut i = 0usize;
     let ch_at = |idx: usize| -> u8 {
         fmt.get(idx)
@@ -1460,82 +1470,155 @@ fn sanitize_printf_fmt(fmt: &[u16], max_chars: usize) -> Vec<u16> {
             .filter(|&u| u < 0x80)
             .map_or(0xff, |u| u as u8)
     };
+    let flush = |ctx: &mut Context,
+                 seg: &mut Vec<u16>,
+                 args: &mut crate::msvcrt::Args,
+                 result: &mut Vec<u16>,
+                 truncated: &mut bool|
+     -> Result<(), ()> {
+        if seg.is_empty() {
+            return Ok(());
+        }
+        let chunk = crate::msvcrt::format(ctx, seg, args, wide).map_err(|_| ())?;
+        seg.clear();
+        let remaining = max_chars.saturating_sub(result.len());
+        if chunk.len() > remaining {
+            *truncated = true;
+            if let Some(head) = chunk.get(..remaining) {
+                result.extend_from_slice(head);
+            }
+        } else {
+            result.extend_from_slice(&chunk);
+        }
+        Ok(())
+    };
+
     while i < fmt.len() {
         let Some(&u) = fmt.get(i) else {
             break;
         };
-        out.push(u);
-        i = i.saturating_add(1);
         if u != b'%' as u16 {
-            continue;
-        }
-        if fmt.get(i) == Some(&(b'%' as u16)) {
-            out.push(b'%' as u16);
+            seg.push(u);
             i = i.saturating_add(1);
             continue;
         }
-        // Flags.
+        if fmt.get(i.saturating_add(1)) == Some(&(b'%' as u16)) {
+            seg.push(b'%' as u16);
+            seg.push(b'%' as u16);
+            i = i.saturating_add(2);
+            continue;
+        }
+        // Scan specifier starting at `i` ('%'); flush `seg` before consuming any dynamic `*` arg
+        // so `args` is positioned at the exact `*` slot.
+        i = i.saturating_add(1);
+        let flags_start = i;
         while matches!(ch_at(i), b' ' | b'+' | b'-' | b'#' | b'0') {
-            if let Some(&c) = fmt.get(i) {
-                out.push(c);
+            i = i.saturating_add(1);
+        }
+        let flags_end = i;
+
+        let has_star_width = ch_at(i) == b'*' && ch_at(i.saturating_add(1)) != b'$';
+        if has_star_width {
+            flush(ctx, &mut seg, args, &mut result, &mut truncated)?;
+        }
+        let mut spec_buf = Vec::with_capacity(16);
+        spec_buf.push(b'%' as u16);
+        if let Some(flags) = fmt.get(flags_start..flags_end) {
+            spec_buf.extend_from_slice(flags);
+        }
+
+        // Width: '*' (dynamic) and/or literal digits.
+        if has_star_width {
+            i = i.saturating_add(1);
+            let raw_w = args.int(ctx);
+            let mut w_val: usize = if raw_w < 0 {
+                spec_buf.push(b'-' as u16);
+                usize::try_from(raw_w.unsigned_abs()).unwrap_or(usize::MAX)
+            } else {
+                usize::try_from(raw_w).unwrap_or(0)
+            };
+            while ch_at(i).is_ascii_digit() {
+                w_val = w_val
+                    .saturating_mul(10)
+                    .saturating_add(usize::from(ch_at(i).saturating_sub(b'0')));
+                i = i.saturating_add(1);
             }
-            i = i.saturating_add(1);
-        }
-        // Width: '*' or literal digits.
-        if ch_at(i) == b'*' {
-            out.push(b'*' as u16);
-            i = i.saturating_add(1);
-        }
-        let w_start = i;
-        let mut w_val: usize = 0;
-        while ch_at(i).is_ascii_digit() {
-            w_val = w_val
-                .saturating_mul(10)
-                .saturating_add(usize::from(ch_at(i).saturating_sub(b'0')));
-            i = i.saturating_add(1);
-        }
-        if i > w_start {
-            if w_val > width_cap {
-                out.extend(width_cap.to_string().bytes().map(u16::from));
-            } else if let Some(slice) = fmt.get(w_start..i) {
-                out.extend_from_slice(slice);
+            let clamped = w_val.min(width_cap);
+            spec_buf.extend(clamped.to_string().bytes().map(u16::from));
+        } else {
+            if ch_at(i) == b'*' {
+                spec_buf.push(b'*' as u16);
+                i = i.saturating_add(1);
+            }
+            let w_start = i;
+            let mut w_val: usize = 0;
+            while ch_at(i).is_ascii_digit() {
+                w_val = w_val
+                    .saturating_mul(10)
+                    .saturating_add(usize::from(ch_at(i).saturating_sub(b'0')));
+                i = i.saturating_add(1);
+            }
+            if i > w_start {
+                if w_val > width_cap {
+                    spec_buf.extend(width_cap.to_string().bytes().map(u16::from));
+                } else if let Some(slice) = fmt.get(w_start..i) {
+                    spec_buf.extend_from_slice(slice);
+                }
             }
         }
+
         // Positional parameter check (e.g. %1$d).
         if ch_at(i) == b'$' {
             crate::faked::faked!(
                 "shlwapi",
                 "wvnsprintf: positional format parameters (%) are not supported"
             );
-            out.push(b'$' as u16);
+            spec_buf.push(b'$' as u16);
             i = i.saturating_add(1);
+            seg.extend_from_slice(&spec_buf);
             continue;
         }
-        // Precision: '.' followed by '*' or digits.
+
+        // Precision: '.' followed by '*' (dynamic) or digits.
         if ch_at(i) == b'.' {
-            out.push(b'.' as u16);
             i = i.saturating_add(1);
-            if ch_at(i) == b'*' {
-                out.push(b'*' as u16);
-                i = i.saturating_add(1);
-            } else {
-                let p_start = i;
-                let mut p_val: usize = 0;
-                while ch_at(i).is_ascii_digit() {
-                    p_val = p_val
-                        .saturating_mul(10)
-                        .saturating_add(usize::from(ch_at(i).saturating_sub(b'0')));
-                    i = i.saturating_add(1);
+            let has_star_prec = ch_at(i) == b'*' && ch_at(i.saturating_add(1)) != b'$';
+            if has_star_prec {
+                if !has_star_width {
+                    flush(ctx, &mut seg, args, &mut result, &mut truncated)?;
                 }
-                if i > p_start {
-                    if p_val > prec_cap {
-                        out.extend(prec_cap.to_string().bytes().map(u16::from));
-                    } else if let Some(slice) = fmt.get(p_start..i) {
-                        out.extend_from_slice(slice);
+                i = i.saturating_add(1);
+                let raw_p = args.int(ctx);
+                if raw_p >= 0 {
+                    let clamped = usize::try_from(raw_p).unwrap_or(0).min(prec_cap);
+                    spec_buf.push(b'.' as u16);
+                    spec_buf.extend(clamped.to_string().bytes().map(u16::from));
+                }
+            } else {
+                spec_buf.push(b'.' as u16);
+                if ch_at(i) == b'*' {
+                    spec_buf.push(b'*' as u16);
+                    i = i.saturating_add(1);
+                } else {
+                    let p_start = i;
+                    let mut p_val: usize = 0;
+                    while ch_at(i).is_ascii_digit() {
+                        p_val = p_val
+                            .saturating_mul(10)
+                            .saturating_add(usize::from(ch_at(i).saturating_sub(b'0')));
+                        i = i.saturating_add(1);
+                    }
+                    if i > p_start {
+                        if p_val > prec_cap {
+                            spec_buf.extend(prec_cap.to_string().bytes().map(u16::from));
+                        } else if let Some(slice) = fmt.get(p_start..i) {
+                            spec_buf.extend_from_slice(slice);
+                        }
                     }
                 }
             }
         }
+
         // Length modifiers: rewrite `ll` before integer conversions to `I64` so shlwapi matches
         // ntdll's 64-bit `ll` consumption even when msvcrt is in msvcrt.dll 6.0 / msvcr71 mode.
         let mod_start = i;
@@ -1558,9 +1641,9 @@ fn sanitize_printf_fmt(fmt: &[u16], max_chars: usize) -> Vec<u16> {
         }
         let conv = ch_at(i);
         if l_count >= 2 && matches!(conv, b'd' | b'i' | b'o' | b'u' | b'x' | b'X') {
-            out.extend([b'I' as u16, b'6' as u16, b'4' as u16]);
+            spec_buf.extend([b'I' as u16, b'6' as u16, b'4' as u16]);
         } else if let Some(slice) = fmt.get(mod_start..i) {
-            out.extend_from_slice(slice);
+            spec_buf.extend_from_slice(slice);
         }
         // Conversion letter: log faked! on NT counted-string %Z (not in msvcrt::format).
         if conv == b'Z' {
@@ -1570,11 +1653,13 @@ fn sanitize_printf_fmt(fmt: &[u16], max_chars: usize) -> Vec<u16> {
             );
         }
         if let Some(&c) = fmt.get(i) {
-            out.push(c);
+            spec_buf.push(c);
             i = i.saturating_add(1);
         }
+        seg.extend_from_slice(&spec_buf);
     }
-    out
+    flush(ctx, &mut seg, args, &mut result, &mut truncated)?;
+    Ok((result, truncated))
 }
 
 fn wvnsprintf_impl(
@@ -1612,8 +1697,8 @@ fn wvnsprintf_impl(
         b.into_iter().map(u16::from).collect()
     };
     let max_chars = (limit as usize).saturating_sub(1);
-    let sanitized = sanitize_printf_fmt(&fmt_units, max_chars);
-    let Ok(mut units) = crate::msvcrt::format(ctx, &sanitized, &mut args, wide) else {
+    let Ok((mut units, truncated)) = format_bounded(ctx, &fmt_units, &mut args, max_chars, wide)
+    else {
         let nul_off = (max_chars as u32).saturating_mul(if wide { 2 } else { 1 });
         let nul: &[u8] = if wide { &[0, 0] } else { &[0] };
         if !crate::guest::write_user(&mut ctx.memory, out.wrapping_add(nul_off), nul) {
@@ -1621,7 +1706,6 @@ fn wvnsprintf_impl(
         }
         return -1;
     };
-    let truncated = units.len() > max_chars;
     units.truncate(max_chars);
     let written = units.len() as i32;
     let ok = if wide {

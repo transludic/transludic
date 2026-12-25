@@ -32,23 +32,24 @@ fn setupdi_empty_set_enumeration() {
     assert_eq!(SetupDiEnumDeviceInfo(&mut ctx, devinfo_a, 0, data), 0);
     assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_USER_BUFFER);
 
-    // Bad guest pointer returns 0 without panicking (L27).
-    assert_eq!(
-        SetupDiEnumDeviceInfo(&mut ctx, devinfo_a, 0, 0xffff_fff0),
-        0
-    );
-    assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_USER_BUFFER);
+    // Bad guest pointers (out-of-range and null-page < 0x1000) fail cleanly (L27).
+    for bad in [0x100u32, 0xffff_fff0] {
+        assert_eq!(SetupDiEnumDeviceInfo(&mut ctx, devinfo_a, 0, bad), 0);
+        assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_USER_BUFFER);
+    }
 
     ctx.memory.write::<u32>(data, SP_DEVINFO_DATA_SIZE);
     assert_eq!(SetupDiEnumDeviceInfo(&mut ctx, devinfo_a, 0, data), 0);
     assert_eq!(crate::kernel32::last_error(), ERROR_NO_MORE_ITEMS);
 
     // SetupDiEnumDeviceInterfaces checked pointer read/write (L27).
-    assert_eq!(
-        SetupDiEnumDeviceInterfaces(&mut ctx, devinfo_w, 0, 0, 0, 0xffff_fff0),
-        0
-    );
-    assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_PARAMETER);
+    for bad in [0x100u32, 0xffff_fff0] {
+        assert_eq!(
+            SetupDiEnumDeviceInterfaces(&mut ctx, devinfo_w, 0, 0, 0, bad),
+            0
+        );
+        assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_PARAMETER);
+    }
 
     crate::guest::write_bytes(&mut ctx.memory, data, &[0xaa; 28]);
     ctx.memory.write::<u32>(data, SP_DEVICE_INTERFACE_DATA_SIZE);

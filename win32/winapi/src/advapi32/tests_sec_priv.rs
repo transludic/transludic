@@ -88,6 +88,13 @@ fn access_check_special_masks_and_privileges_and_scm() {
     ));
     assert_eq!(crate::kernel32::last_error(), 1360);
 
+    // Null-page pSecurityDescriptor (< 0x1000) -> FALSE + ERROR_NOACCESS (998).
+    crate::kernel32::set_last_error(0);
+    assert!(!crate::advapi32::AccessCheck(
+        &mut ctx, 0x100, tok, 1, map, 0x2200, 0x2300, granted, status
+    ));
+    assert_eq!(crate::kernel32::last_error(), 998);
+
     // MAXIMUM_ALLOWED (even combined with other bits) -> GenericAll only from GenericMapping.
     assert!(crate::advapi32::AccessCheck(
         &mut ctx,
