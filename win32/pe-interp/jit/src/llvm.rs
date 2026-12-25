@@ -3738,9 +3738,6 @@ fn emit_linked(
     links: Links<'_>,
 ) -> String {
     let mut enter = plan.entries_of(r);
-    if let Some(enter) = &mut enter {
-        enter.extend(body::copy_goes_on_at(r, resolve, native, links));
-    }
     let ll = loop {
         let narrow = enter.as_ref().map(|enter| entries::Narrow {
             pc: r.pc,
@@ -3781,6 +3778,8 @@ fn emit_linked(
 }
 
 /// Register form for one target, sharing the portable module's resolution and kept entries.
+/// ThinLTO handles cross-module inlining directly on `tr_`/`tm_` bodies, so no per-caller
+/// `@tl_` leaf copies are duplicated here.
 pub fn module_tc_body(
     r: &Region,
     by_pc: &HashMap<u32, &Region>,
@@ -3788,9 +3787,6 @@ pub fn module_tc_body(
     plan: &Indirect<'_>,
     row: &'static crate::calls::Row,
 ) -> String {
-    let mut inlined = leaf::select(r, by_pc, resolve);
-    inlined.retain(|l| leaf::inline_return(l));
-    inlined.insert(0, r);
     let predicted = plan.predictions(r);
     let links = Links {
         row: Some(row),
@@ -3808,7 +3804,7 @@ pub fn module_tc_body(
         wasm: plan.wasm,
         ..Links::default()
     };
-    emit_linked(r, resolve, plan, row.arch == "x86_64", &inlined, links)
+    emit_linked(r, resolve, plan, row.arch == "x86_64", &[r], links)
 }
 
 fn module_tc_inner(
@@ -3860,7 +3856,7 @@ fn module_tc_inner(
     }
     if let Some(row) = links.row {
         for r in regions {
-            body::emit_bodies(&mut s, r, resolve, &mut decls, native_sse, leaves, links);
+            body::emit_bodies(&mut s, r, resolve, &mut decls, native_sse, links);
         }
         body::declarations(row, &mut s, &mut decls);
     }
@@ -5364,7 +5360,6 @@ fn emit_with<'a>(
         }
         bodies.push((lx.body, lx.cold_flags));
     }
-    let leaf_copy = leaves.iter().any(|l| l.pc == r.pc);
     let head = match (tc.is_some(), &mode) {
         _ if links.row.is_some() => {
             let row = links.row.unwrap();
@@ -5372,7 +5367,6 @@ fn emit_with<'a>(
                 EntryMode::OtherEntry if row.mid_apart => {
                     (body::mid_symbol(r.pc), "dso_local ", row.mid_section)
                 }
-                _ if leaf_copy => (body::leaf_symbol(r.pc), "internal ", " alwaysinline"),
                 // Bodies are externally linked within the generated image.
                 // Direct calls need no indirection through the GOT.
                 _ => (body::symbol(r.pc), "dso_local ", ""),

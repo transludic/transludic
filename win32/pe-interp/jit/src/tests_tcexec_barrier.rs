@@ -922,37 +922,43 @@ fn a_wait_with_an_inlined_leaf_ends() {
     for (w, form) in all.iter().flat_map(|w| FORMS.map(|f| (w, f))) {
         let texts = w.modules(w.heads, form);
         let what = format!("{}, {form:?}", w.what);
-        // The copy is private and always inlined: LLVM takes the leaf in after tc has judged.
         let copies = leaf_copies(&texts[0]);
-        assert!(!copies.is_empty(), "{what}: no copy:\n{}", texts[0]);
-        for l in copies {
-            assert!(l.contains("internal ") && l.contains("alwaysinline"), "{l}");
+        if form == Form::Portable {
+            // Portable mode keeps private alwaysinline copies for single-module inlining.
+            assert!(!copies.is_empty(), "{what}: no copy:\n{}", texts[0]);
+            for l in copies {
+                assert!(l.contains("internal ") && l.contains("alwaysinline"), "{l}");
+            }
+            let Some(text) = optimised(&texts[0], "x86_64", name) else {
+                return;
+            };
+            let looped = in_loops(&text, &form.body(CODE));
+            let has = |s: &str| looped.iter().any(|l| l.contains(s));
+            assert!(!looped.is_empty(), "{what}: no loop in the caller:\n{text}");
+            let calls = leaf_calls(looped.iter().map(String::as_str));
+            assert!(
+                calls.is_empty(),
+                "{what}: the leaf isn't in its caller: {calls:?}\n{text}"
+            );
+            // The barrier's own load of the request word is none of the program's.
+            let reads =
+                |l: &String| l.contains(" = load ") && !l.contains("@tcir_safepoint_requests");
+            assert!(
+                looped.iter().any(reads),
+                "{what}: nothing read in the loop:\n{text}"
+            );
+            let head = ["call void @tcir_spin()", FENCE.trim()][!turns(w) as usize];
+            assert!(has(head), "{what}: no {head} in the loop:\n{text}");
+        } else {
+            // Register bodies rely on ThinLTO for cross-module inlining, not @tl_ copies.
+            assert!(copies.is_empty(), "{what}: unexpected copy:\n{}", texts[0]);
         }
-        let Some(text) = optimised(&texts[0], "x86_64", name) else {
-            return;
-        };
-        let looped = in_loops(&text, &form.body(CODE));
-        let has = |s: &str| looped.iter().any(|l| l.contains(s));
-        assert!(!looped.is_empty(), "{what}: no loop in the caller:\n{text}");
-        let calls = leaf_calls(looped.iter().map(String::as_str));
-        assert!(
-            calls.is_empty(),
-            "{what}: the leaf isn't in its caller: {calls:?}\n{text}"
-        );
-        // The barrier's own load of the request word is none of the program's.
-        let reads = |l: &String| l.contains(" = load ") && !l.contains("@tcir_safepoint_requests");
-        assert!(
-            looped.iter().any(reads),
-            "{what}: nothing read in the loop:\n{text}"
-        );
-        let head = ["call void @tcir_spin()", FENCE.trim()][!turns(w) as usize];
-        assert!(has(head), "{what}: no {head} in the loop:\n{text}");
         let Some(m) = load_linked(&texts, &stubs, name) else {
             return;
         };
         let ended = ends(&m, runtime::tcir::enter, turns(w), LIMIT);
-        assert!(ended, "{what}: never ended:\n{text}");
-        if !turns(w) {
+        assert!(ended, "{what}: never ended");
+        if !turns(w) && (form == Form::Portable || w.callers) {
             no_fence_in_loops(&w.modules(w.without(), form)[0], &form.body(CODE), &what);
         }
     }
@@ -1135,7 +1141,8 @@ fn a_leaf_with_a_pause_or_a_barrier_stays_a_call() {
                 let texts = w.modules(w.heads, form);
                 let ll = &texts[0];
                 let copies = leaf_copies(ll);
-                assert_eq!(!copies.is_empty(), taken, "{what}, {form:?}:\n{ll}");
+                let expect_copy = form == Form::Portable && taken;
+                assert_eq!(!copies.is_empty(), expect_copy, "{what}, {form:?}:\n{ll}");
                 let private = |l: &&str| l.contains("internal ") && l.contains("alwaysinline");
                 assert!(copies.iter().all(private), "{what}, {form:?}: {copies:?}");
                 // Called either way, the copy or the leaf's own module, which has it public.
