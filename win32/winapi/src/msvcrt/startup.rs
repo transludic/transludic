@@ -618,6 +618,13 @@ pub(super) fn exception_filter(ctx: &mut Context, ptrs: u32) -> i32 {
 /// action: _exit(3).
 // Wine: dlls/msvcrt/except.c raise: an unknown signal is -1; SIG_DFL is _exit(3); otherwise the
 // handler is reset to SIG_DFL (SIGFPE included) and called, SIGFPE's with _FPE_EXPLICITGEN.
+/// __pxcptinfoptrs: returns pointer to the thread's current EXCEPTION_POINTERS* slot.
+// C / MSDN: __pxcptinfoptrs (msvcrt tests signal.c:29-74)
+#[win32_derive::dllexport(cdecl)]
+pub fn __pxcptinfoptrs(ctx: &mut Context) -> u32 {
+    super::tls(ctx).wrapping_add(super::Tls::XCPTINFO)
+}
+
 #[win32_derive::dllexport(cdecl)]
 pub fn raise(ctx: &mut Context, sig: i32) -> i32 {
     if !valid_signal(sig) {
@@ -629,10 +636,25 @@ pub fn raise(ctx: &mut Context, sig: i32) -> i32 {
         SIG_DFL => _exit(ctx, 3),
         f => {
             state().signals.insert(sig, SIG_DFL);
+            // Exception-related signals (SIGFPE, SIGILL, SIGSEGV) temporarily clear
+            // *__pxcptinfoptrs() to NULL while running an explicit raise() handler and
+            // restore it afterward (msvcrt tests signal.c:34, 65).
+            let clear_xcpt = matches!(sig, SIGFPE | SIGILL | SIGSEGV);
+            let slot = super::tls(ctx).wrapping_add(super::Tls::XCPTINFO);
+            let saved = if clear_xcpt {
+                let prev = read_ptr(ctx, slot);
+                write_ptr(ctx, slot, 0);
+                Some(prev)
+            } else {
+                None
+            };
             if sig == SIGFPE {
                 call_cdecl(ctx, f, &[sig as u32, 0x8c]); // _FPE_EXPLICITGEN (issue 0916)
             } else {
                 call_cdecl(ctx, f, &[sig as u32]);
+            }
+            if let Some(prev) = saved {
+                write_ptr(ctx, slot, prev);
             }
         }
     }

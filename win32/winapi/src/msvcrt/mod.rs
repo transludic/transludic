@@ -104,6 +104,8 @@ mod string;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_crt_misc;
+#[cfg(test)]
 mod tests_path_mbcs;
 #[cfg(test)]
 mod tests_printf_ecvt;
@@ -331,7 +333,9 @@ impl Tls {
     const SCRATCH: u32 = 244;
     /// _ecvt/_fcvt digit buffer (349 digits + NUL).
     const CVT: u32 = 248;
-    const SIZE: u32 = 608;
+    /// __pxcptinfoptrs() pointer slot (8 bytes for 32/64-bit).
+    const XCPTINFO: u32 = 608;
+    const SIZE: u32 = 616;
 }
 
 fn tls(ctx: &mut Context) -> u32 {
