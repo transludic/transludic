@@ -360,6 +360,8 @@ mod tests_shortname;
 #[cfg(test)]
 mod tests_shortname_overlay;
 #[cfg(test)]
+mod tests_slist_initonce;
+#[cfg(test)]
 mod tests_stack_guarantee;
 #[cfg(test)]
 mod tests_startinfo_reserved2;

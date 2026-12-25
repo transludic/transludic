@@ -126,6 +126,100 @@ pub fn NtMapViewOfSection(
     )
 }
 
+// --- SList & RtlRunOnce ---------------------------------------------------------------------
+
+// Wine: dlls/ntdll/sync.c RtlInitializeSListHead
+#[win32_derive::dllexport]
+pub fn RtlInitializeSListHead(ctx: &mut Context, list_head: u32) {
+    crate::kernel32::InitializeSListHead(ctx, list_head);
+}
+
+// Wine: dlls/ntdll/sync.c RtlInterlockedPushEntrySList
+#[win32_derive::dllexport]
+pub fn RtlInterlockedPushEntrySList(ctx: &mut Context, list_head: u32, list_entry: u32) -> u32 {
+    crate::kernel32::InterlockedPushEntrySList(ctx, list_head, list_entry)
+}
+
+// Wine: dlls/ntdll/sync.c RtlInterlockedPopEntrySList
+#[win32_derive::dllexport]
+pub fn RtlInterlockedPopEntrySList(ctx: &mut Context, list_head: u32) -> u32 {
+    crate::kernel32::InterlockedPopEntrySList(ctx, list_head)
+}
+
+// Wine: dlls/ntdll/sync.c RtlInterlockedFlushSList
+#[win32_derive::dllexport]
+pub fn RtlInterlockedFlushSList(ctx: &mut Context, list_head: u32) -> u32 {
+    crate::kernel32::InterlockedFlushSList(ctx, list_head)
+}
+
+// Wine: dlls/ntdll/sync.c RtlQueryDepthSList
+#[win32_derive::dllexport]
+pub fn RtlQueryDepthSList(ctx: &mut Context, list_head: u32) -> u16 {
+    crate::kernel32::QueryDepthSList(ctx, list_head)
+}
+
+// Wine: dlls/ntdll/sync.c RtlFirstEntrySList
+#[win32_derive::dllexport]
+pub fn RtlFirstEntrySList(ctx: &mut Context, list_head: u32) -> u32 {
+    ctx.memory.atomic_load::<u64>(list_head) as u32
+}
+
+// Wine: dlls/ntdll/sync.c RtlInterlockedPushListSListEx
+#[win32_derive::dllexport]
+pub fn RtlInterlockedPushListSListEx(
+    ctx: &mut Context,
+    list_head: u32,
+    first: u32,
+    last: u32,
+    count: u32,
+) -> u32 {
+    crate::kernel32::slist_push_list(ctx, list_head, first, last, count)
+}
+
+/// RtlInterlockedPushListSList (x86 fastcall: ecx=ListHead, edx=List, [esp+4]=ListEnd, [esp+8]=Count).
+// Wine: dlls/ntdll/sync.c RtlInterlockedPushListSList
+#[win32_derive::dllexport]
+pub fn RtlInterlockedPushListSList(ctx: &mut Context, last: u32, count: u32) -> u32 {
+    let list_head = ctx.cpu.regs.ecx;
+    let first = ctx.cpu.regs.edx;
+    crate::kernel32::slist_push_list(ctx, list_head, first, last, count)
+}
+
+// Wine: dlls/ntdll/sync.c RtlRunOnceInitialize
+#[win32_derive::dllexport]
+pub fn RtlRunOnceInitialize(ctx: &mut Context, once: u32) {
+    ctx.memory.write::<u32>(once, 0);
+}
+
+// Wine: dlls/ntdll/sync.c RtlRunOnceBeginInitialize
+#[win32_derive::dllexport]
+pub fn RtlRunOnceBeginInitialize(
+    ctx: &mut Context,
+    once: u32,
+    flags: u32,
+    context_ptr: u32,
+) -> u32 {
+    crate::kernel32::rtl_run_once_begin(ctx, once, flags, context_ptr)
+}
+
+// Wine: dlls/ntdll/sync.c RtlRunOnceComplete
+#[win32_derive::dllexport]
+pub fn RtlRunOnceComplete(ctx: &mut Context, once: u32, flags: u32, context: u32) -> u32 {
+    crate::kernel32::rtl_run_once_complete(ctx, once, flags, context)
+}
+
+// Wine: dlls/ntdll/sync.c RtlRunOnceExecuteOnce
+#[win32_derive::dllexport]
+pub fn RtlRunOnceExecuteOnce(
+    ctx: &mut Context,
+    once: u32,
+    func: u32,
+    param: u32,
+    context_ptr: u32,
+) -> u32 {
+    crate::kernel32::rtl_run_once_execute(ctx, once, func, param, context_ptr)
+}
+
 /// NtQueueApcThread: `func(arg1, arg2, arg3)` queued to the thread, run in its next alertable
 /// wait as QueueUserAPC's (whose single argument is the one-argument case of this). A handle
 /// that is no thread is STATUS_INVALID_HANDLE, a thread that has ended STATUS_UNSUCCESSFUL (with

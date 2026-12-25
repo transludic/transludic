@@ -83,6 +83,307 @@ pub fn InterlockedPushEntrySList(ctx: &mut Context, ListHead: u32, ListEntry: u3
     }
 }
 
+/// Pops the front entry from `ListHead` and returns it (0 if empty).
+// Wine: dlls/ntdll/sync.c RtlInterlockedPopEntrySList (32-bit header)
+#[win32_derive::dllexport]
+pub fn InterlockedPopEntrySList(ctx: &mut Context, ListHead: u32) -> u32 {
+    let mut old = ctx.memory.atomic_load::<u64>(ListHead);
+    loop {
+        let first = old as u32;
+        if first == 0 {
+            return 0;
+        }
+        let Some(next) = Ptr::<u32>::new(first).read(&ctx.memory) else {
+            return 0;
+        };
+        let depth = (old >> 32) as u16;
+        let sequence = (old >> 48) as u16;
+        let new = u64::from(next)
+            | u64::from(depth.wrapping_sub(1)) << 32
+            | u64::from(sequence.wrapping_add(1)) << 48;
+        match ctx.memory.atomic_cas::<u64>(ListHead, old, new) {
+            Ok(_) => return first,
+            Err(now) => old = now,
+        }
+    }
+}
+
+/// Flushes `ListHead` and returns the previous first entry (0 if already empty, leaving Depth
+/// unchanged as Windows/Wine do).
+// Wine: dlls/ntdll/sync.c RtlInterlockedFlushSList (32-bit header)
+#[win32_derive::dllexport]
+pub fn InterlockedFlushSList(ctx: &mut Context, ListHead: u32) -> u32 {
+    let mut old = ctx.memory.atomic_load::<u64>(ListHead);
+    loop {
+        let first = old as u32;
+        if first == 0 {
+            return 0;
+        }
+        let sequence = (old >> 48) as u16;
+        let new = u64::from(sequence.wrapping_add(1)) << 48;
+        match ctx.memory.atomic_cas::<u64>(ListHead, old, new) {
+            Ok(_) => return first,
+            Err(now) => old = now,
+        }
+    }
+}
+
+/// Returns the current 16-bit depth of `ListHead`.
+// Wine: dlls/ntdll/sync.c RtlQueryDepthSList (32-bit header)
+#[win32_derive::dllexport]
+pub fn QueryDepthSList(ctx: &mut Context, ListHead: u32) -> u16 {
+    (ctx.memory.atomic_load::<u64>(ListHead) >> 32) as u16
+}
+
+/// Pushes a singly-linked list `[first..=last]` of `count` entries onto `list_head` atomically
+/// and returns the previous first entry.
+// Wine: dlls/ntdll/sync.c RtlInterlockedPushListSListEx (32-bit header)
+pub(crate) fn slist_push_list(
+    ctx: &mut Context,
+    list_head: u32,
+    first: u32,
+    last: u32,
+    count: u32,
+) -> u32 {
+    let mut old = ctx.memory.atomic_load::<u64>(list_head);
+    loop {
+        let old_first = old as u32;
+        let depth = (old >> 32) as u16;
+        let sequence = (old >> 48) as u16;
+        ctx.memory.write::<u32>(last, old_first);
+        let new = u64::from(first)
+            | u64::from(depth.wrapping_add(count as u16)) << 32
+            | u64::from(sequence.wrapping_add(1)) << 48;
+        match ctx.memory.atomic_cas::<u64>(list_head, old, new) {
+            Ok(_) => return old_first,
+            Err(now) => old = now,
+        }
+    }
+}
+
+/// InterlockedPushListSListEx (stdcall).
+// Wine: dlls/ntdll/sync.c RtlInterlockedPushListSListEx
+#[win32_derive::dllexport]
+pub fn InterlockedPushListSListEx(
+    ctx: &mut Context,
+    ListHead: u32,
+    List: u32,
+    ListEnd: u32,
+    Count: u32,
+) -> u32 {
+    slist_push_list(ctx, ListHead, List, ListEnd, Count)
+}
+
+/// InterlockedPushListSList (x86 fastcall: ecx=ListHead, edx=List, [esp+4]=ListEnd, [esp+8]=Count).
+// Wine: dlls/ntdll/sync.c RtlInterlockedPushListSList
+#[win32_derive::dllexport]
+pub fn InterlockedPushListSList(ctx: &mut Context, ListEnd: u32, Count: u32) -> u32 {
+    let list_head = ctx.cpu.regs.ecx;
+    let list = ctx.cpu.regs.edx;
+    slist_push_list(ctx, list_head, list, ListEnd, Count)
+}
+
+// --- one-time initialization (InitOnce / RtlRunOnce) ----------------------------------------
+
+const RTL_RUN_ONCE_CHECK_ONLY: u32 = 1;
+const RTL_RUN_ONCE_ASYNC: u32 = 2;
+const RTL_RUN_ONCE_INIT_FAILED: u32 = 4;
+
+const STATUS_SUCCESS: u32 = 0;
+const STATUS_PENDING: u32 = 0x0000_0103;
+const STATUS_UNSUCCESSFUL: u32 = 0xc000_0001;
+const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
+
+fn run_once_status_to_error(status: u32) -> u32 {
+    match status {
+        STATUS_INVALID_PARAMETER => 87, // ERROR_INVALID_PARAMETER
+        STATUS_UNSUCCESSFUL => 31,      // ERROR_GEN_FAILURE
+        _ => 31,
+    }
+}
+
+/// RtlRunOnceBeginInitialize core state machine.
+// Wine: dlls/ntdll/sync.c RtlRunOnceBeginInitialize
+pub(crate) fn rtl_run_once_begin(
+    ctx: &mut Context,
+    once: u32,
+    flags: u32,
+    context_ptr: u32,
+) -> u32 {
+    if flags & RTL_RUN_ONCE_CHECK_ONLY != 0 {
+        if flags & RTL_RUN_ONCE_ASYNC != 0 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        let val = ctx.memory.atomic_load::<u32>(once);
+        if val & 3 != 2 {
+            return STATUS_UNSUCCESSFUL;
+        }
+        if context_ptr != 0 {
+            ctx.memory.write::<u32>(context_ptr, val & !3);
+        }
+        return STATUS_SUCCESS;
+    }
+
+    loop {
+        let val = ctx.memory.atomic_load::<u32>(once);
+        match val & 3 {
+            0 => {
+                let target = if flags & RTL_RUN_ONCE_ASYNC != 0 {
+                    3
+                } else {
+                    1
+                };
+                if ctx.memory.atomic_cas::<u32>(once, 0, target).is_ok() {
+                    return STATUS_PENDING;
+                }
+            }
+            1 => {
+                if flags & RTL_RUN_ONCE_ASYNC != 0 {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                if !crate::gil::threaded() {
+                    return STATUS_UNSUCCESSFUL;
+                }
+                let _ = crate::gil::wait_until(
+                    None,
+                    || (ctx.memory.atomic_load::<u32>(once) & 3 != 1).then_some(()),
+                    || None,
+                );
+            }
+            2 => {
+                if context_ptr != 0 {
+                    ctx.memory.write::<u32>(context_ptr, val & !3);
+                }
+                return STATUS_SUCCESS;
+            }
+            _ => {
+                // state 3: async initialization in progress
+                if flags & RTL_RUN_ONCE_ASYNC == 0 {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                return STATUS_PENDING;
+            }
+        }
+    }
+}
+
+/// RtlRunOnceComplete core state machine.
+// Wine: dlls/ntdll/sync.c RtlRunOnceComplete
+pub(crate) fn rtl_run_once_complete(ctx: &mut Context, once: u32, flags: u32, context: u32) -> u32 {
+    if context & 3 != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let new_val = if flags & RTL_RUN_ONCE_INIT_FAILED != 0 {
+        if context != 0 || flags & RTL_RUN_ONCE_ASYNC != 0 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        0
+    } else {
+        context | 2
+    };
+
+    loop {
+        let val = ctx.memory.atomic_load::<u32>(once);
+        match val & 3 {
+            1 => {
+                if ctx.memory.atomic_cas::<u32>(once, val, new_val).is_ok() {
+                    crate::gil::signal();
+                    return STATUS_SUCCESS;
+                }
+            }
+            3 => {
+                if flags & RTL_RUN_ONCE_ASYNC == 0 {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                if ctx.memory.atomic_cas::<u32>(once, val, new_val).is_ok() {
+                    crate::gil::signal();
+                    return STATUS_SUCCESS;
+                }
+            }
+            _ => return STATUS_UNSUCCESSFUL,
+        }
+    }
+}
+
+/// RtlRunOnceExecuteOnce core helper.
+// Wine: dlls/ntdll/sync.c RtlRunOnceExecuteOnce
+pub(crate) fn rtl_run_once_execute(
+    ctx: &mut Context,
+    once: u32,
+    func: u32,
+    param: u32,
+    context_ptr: u32,
+) -> u32 {
+    let ret = rtl_run_once_begin(ctx, once, 0, context_ptr);
+    if ret != STATUS_PENDING {
+        return ret;
+    }
+    let f = ctx.indirect32(func);
+    let ok = ctx.call_guest(f, &[once, param, context_ptr]);
+    if ok == 0 {
+        rtl_run_once_complete(ctx, once, RTL_RUN_ONCE_INIT_FAILED, 0);
+        return STATUS_UNSUCCESSFUL;
+    }
+    let c = if context_ptr != 0 {
+        ctx.memory.read::<u32>(context_ptr)
+    } else {
+        0
+    };
+    rtl_run_once_complete(ctx, once, 0, c)
+}
+
+// Wine: dlls/ntdll/sync.c RtlRunOnceInitialize
+#[win32_derive::dllexport]
+pub fn InitOnceInitialize(ctx: &mut Context, InitOnce: u32) {
+    ctx.memory.write::<u32>(InitOnce, 0);
+}
+
+// Wine: dlls/kernelbase/sync.c InitOnceBeginInitialize
+#[win32_derive::dllexport]
+pub fn InitOnceBeginInitialize(
+    ctx: &mut Context,
+    lpInitOnce: u32,
+    dwFlags: u32,
+    fPending: u32,
+    lpContext: u32,
+) -> bool {
+    let status = rtl_run_once_begin(ctx, lpInitOnce, dwFlags, lpContext);
+    if (status as i32) >= 0 {
+        if fPending != 0 {
+            ctx.memory
+                .write::<u32>(fPending, u32::from(status == STATUS_PENDING));
+        }
+        true
+    } else {
+        set_last_error(run_once_status_to_error(status));
+        false
+    }
+}
+
+// Wine: dlls/kernelbase/sync.c InitOnceComplete
+#[win32_derive::dllexport]
+pub fn InitOnceComplete(ctx: &mut Context, lpInitOnce: u32, dwFlags: u32, lpContext: u32) -> bool {
+    let status = rtl_run_once_complete(ctx, lpInitOnce, dwFlags, lpContext);
+    if status == STATUS_SUCCESS {
+        true
+    } else {
+        set_last_error(run_once_status_to_error(status));
+        false
+    }
+}
+
+// Wine: dlls/kernelbase/sync.c InitOnceExecuteOnce
+#[win32_derive::dllexport]
+pub fn InitOnceExecuteOnce(
+    ctx: &mut Context,
+    InitOnce: u32,
+    InitFn: u32,
+    Parameter: u32,
+    Context: u32,
+) -> bool {
+    rtl_run_once_execute(ctx, InitOnce, InitFn, Parameter, Context) == STATUS_SUCCESS
+}
+
 // provenance: wine-data dlls/ntdll/unix/system.c init_shared_data_cpuinfo (lines 549-571) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// IsProcessorFeaturePresent: what the program's own `cpuid` says, as Wine derives the
 /// features from CPUID: the runtime's cpuid (a Pentium II: FPU, TSC, MMX), or with the x64
@@ -450,7 +751,6 @@ pub fn LCMapStringEx(
 
 /// LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE.
 const LOAD_LIBRARY_AS_DATAFILE_ANY: u32 = 0x2 | 0x40 | 0x20;
-const ERROR_FILE_NOT_FOUND: u32 = 2;
 /// LoadLibraryEx's DONT_RESOLVE_DLL_REFERENCES.
 const DONT_RESOLVE_DLL_REFERENCES: u32 = 0x1;
 
