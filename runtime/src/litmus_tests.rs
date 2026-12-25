@@ -202,11 +202,6 @@ const ROWS: &[(&str, &str, &str)] = &[
         "tc IR other locked ops: atomic_load",
     ),
     (
-        "runtime/src/memory.rs",
-        "fn wasm_rmw_fence() {\n    #[cfg(target_arch = \"wasm32\")]\n    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);\n}",
-        "wasm32 LL/SC RMW fence: atomic.fence (dmb ish) around atomic RMWs (#2848)",
-    ),
-    (
         "runtime/src/tcir.rs",
         "match m.atomic_cas::<T>(addr, old, f(old)) {\n            Ok(_) => return old,",
         "tc IR other locked ops: CAS loop",

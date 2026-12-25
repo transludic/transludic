@@ -615,17 +615,6 @@ atomic_word!(u64, std::sync::atomic::AtomicU64);
 static SPLIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static SPLIT_LOCKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Issue #2848: on wasm32, an ARM64 LL/SC Wasm engine (Safari/Firefox without LSE) may lower
-/// `atomic.rmw.*` to `ldaxr`/`stlxr`, which does not order a prior plain store against a
-/// following plain load (`SB+xchgs`, `SB+lockadds`). Bracketing Wasm RMWs with `fence(SeqCst)`
-/// (`atomic.fence` -> `dmb ish`) preserves full x86 `lock` barrier semantics. Compiles out on
-/// native targets and lowers to nothing on wasm32 without `+atomics`.
-#[inline(always)]
-fn wasm_rmw_fence() {
-    #[cfg(target_arch = "wasm32")]
-    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-}
-
 impl Memory<'_> {
     /// The host pointer to an aligned guest word, or None for a misaligned one.
     #[inline(always)]
@@ -685,12 +674,7 @@ impl Memory<'_> {
     #[inline(always)]
     pub fn atomic_cas<T: AtomicWord>(&self, addr: u32, old: T, new: T) -> Result<T, T> {
         match self.atomic_ptr::<T>(addr) {
-            (_, Some(p)) => {
-                wasm_rmw_fence();
-                let r = unsafe { T::cas(p, old, new) };
-                wasm_rmw_fence();
-                r
-            }
+            (_, Some(p)) => unsafe { T::cas(p, old, new) },
             (a, None) => self.split_lock(a, |p: *mut T| unsafe {
                 let cur = p.read_unaligned();
                 if cur == old {
@@ -735,12 +719,7 @@ impl Memory<'_> {
     #[inline(always)]
     pub fn atomic_swap<T: AtomicWord>(&self, addr: u32, v: T) -> T {
         match self.atomic_ptr::<T>(addr) {
-            (_, Some(p)) => {
-                wasm_rmw_fence();
-                let r = unsafe { T::swap(p, v) };
-                wasm_rmw_fence();
-                r
-            }
+            (_, Some(p)) => unsafe { T::swap(p, v) },
             (a, None) => self.split_lock(a, |p: *mut T| unsafe {
                 let cur = p.read_unaligned();
                 p.write_unaligned(v);
@@ -753,12 +732,7 @@ impl Memory<'_> {
     #[inline(always)]
     pub fn atomic_fetch_add<T: AtomicWord + num_traits::WrappingAdd>(&self, addr: u32, v: T) -> T {
         match self.atomic_ptr::<T>(addr) {
-            (_, Some(p)) => {
-                wasm_rmw_fence();
-                let r = unsafe { T::fetch_add(p, v) };
-                wasm_rmw_fence();
-                r
-            }
+            (_, Some(p)) => unsafe { T::fetch_add(p, v) },
             (a, None) => {
                 let mut cur = self.atomic_load::<T>(a);
                 loop {

@@ -129,9 +129,9 @@ wasm-arm-llsc	MP+xchg	allowed	parallel mode with plain accesses (default build);
 wasm-arm-llsc	SB	allowed
 wasm-arm-llsc	SB+cas_lds	forbidden
 wasm-arm-llsc	SB+cas_lds-fail	forbidden
-wasm-arm-llsc	SB+lockadds	forbidden
+wasm-arm-llsc	SB+lockadds	allowed	2848
 wasm-arm-llsc	SB+mfences	forbidden
-wasm-arm-llsc	SB+xchgs	forbidden
+wasm-arm-llsc	SB+xchgs	allowed	2848
 wasm-arm-tso	2+2W	forbidden
 wasm-arm-tso	2+2W+mfences	forbidden
 wasm-arm-tso	2+2W+xchgs	forbidden

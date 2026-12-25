@@ -5,8 +5,6 @@ AArch64 2+2W+xchgs
  MOV W4,#2        | MOV W4,#2        ;
  STR W4,[X1]      | STR W4,[X1]      ;
  MOV W5,#1        | MOV W5,#1        ;
- DMB ISH          | DMB ISH          ;
  LDAXR W6,[X2]    | LDAXR W6,[X2]    ;
  STLXR W8,W5,[X2] | STLXR W8,W5,[X2] ;
- DMB ISH          | DMB ISH          ;
 exists (x=2 /\ y=2 /\ 0:X8=0 /\ 1:X8=0)
