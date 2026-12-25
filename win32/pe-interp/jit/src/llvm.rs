@@ -385,6 +385,16 @@ struct Lx<'a> {
     cur: String,
     /// target block -> (predecessor label, argument operands)
     incoming: HashMap<usize, Vec<(String, Vec<String>)>>,
+    /// Parallel zero-extended i64 operands for GPRs with `phi i64` representatives.
+    incoming_z: HashMap<usize, Vec<(String, [Option<String>; 8])>>,
+    /// Per-block bitmask of GPR params (0..8) that get a `phi i64` representative.
+    zext_phis: &'a [u8],
+    /// Block-local SSA ops that emit `{me}z = zext i32 {me} to i64` at definition.
+    zext_defs: &'a std::collections::HashSet<V>,
+    /// Per-block interning cache for normalized address computations.
+    addr_cache: ranges::AddrCache,
+    /// False while emitting inside a conditional sub-branch that does not dominate later ops.
+    cache_write: bool,
     late: HashMap<usize, leaf::LateFlags>,
     cold_flags: Vec<usize>,
     /// Loop latch for each call in a chain of private integer callbacks.
@@ -1818,11 +1828,34 @@ impl Lx<'_> {
             ""
         };
         self.vec_edge(to as usize);
+        let mut zargs: [Option<String>; 8] = Default::default();
+        let mask = self.zext_phis.get(to as usize).copied().unwrap_or(0);
+        for k in 0..8 {
+            if mask & (1 << k) == 0 {
+                continue;
+            }
+            let a = &args[k];
+            if let Ok(n) = a.parse::<i32>() {
+                zargs[k] = Some(u64::from(n as u32).to_string());
+            } else if self.can_read_addr_cache()
+                && let Some(z) = self.addr_cache.zexts.get(a)
+            {
+                zargs[k] = Some(z.clone());
+            } else {
+                let z = format!("%{}", self.fresh("ez"));
+                let _ = writeln!(self.body, "  {z} = zext i32 {a} to i64");
+                zargs[k] = Some(z);
+            }
+        }
         let _ = writeln!(self.body, "  br label %b{to}{hint}");
         self.incoming
             .entry(to as usize)
             .or_default()
             .push((self.cur.clone(), args));
+        self.incoming_z
+            .entry(to as usize)
+            .or_default()
+            .push((self.cur.clone(), zargs));
     }
     fn target(&mut self, t: &Target) {
         match t {
@@ -1961,6 +1994,8 @@ impl Lx<'_> {
             let _ = writeln!(self.body, "    i32 {addr}, label %b{}_case{i}", self.bi);
         }
         self.body.push_str("  ], !tc.bounded.switch !{}\n");
+        let prev_cache = self.cache_write;
+        self.cache_write = false;
         for (i, _, target) in cases {
             self.label(format!("b{}_case{i}", self.bi));
             self.at = i;
@@ -1969,6 +2004,7 @@ impl Lx<'_> {
         self.label(unknown);
         self.at = ops.len();
         self.target(default);
+        self.cache_write = prev_cache;
         Some(())
     }
 
@@ -1983,8 +2019,19 @@ impl Lx<'_> {
         };
         let _ = writeln!(self.body, "  br i1 {cond}, label %{yes}, label %{no}{hint}");
         self.label(yes);
+        let prev_cache = self.cache_write;
+        self.cache_write = false;
         self.target(t);
+        self.cache_write = prev_cache;
         self.label(no);
+    }
+
+    fn maybe_emit_def_zext(&mut self, v: V, me: &str) {
+        if self.can_write_addr_cache() && self.zext_defs.contains(&v) {
+            let z = format!("{me}z");
+            let _ = writeln!(self.body, "  {z} = zext i32 {me} to i64");
+            self.addr_cache.zexts.insert(me.to_string(), z);
+        }
     }
 
     fn ops(&mut self, range: std::ops::Range<usize>) {
@@ -2011,169 +2058,174 @@ impl Lx<'_> {
                 continue;
             }
             let me = self.val(v as V);
-            match op {
-                Op::Param(_) | Op::Const(_) => {}
-                Op::LoadState(S_FTOP) if self.depth.is_some() => {
-                    let top = self.load_state(S_FTOP);
-                    let _ = writeln!(self.body, "  {me} = sub i32 {top}, {}", self.depth.unwrap());
-                }
-                Op::StoreState(S_FTOP, x) if self.depth.is_some() => {
-                    self.bad_depth |= !matches!(b.ops[*x as usize], Op::Const(8));
-                    self.depth = Some(0);
-                    self.store_state(S_FTOP, "8");
-                }
-                Op::LoadState(off) => {
-                    if let Some((at_v, vec_name)) = lane_loaded.take()
-                        && at_v == v
-                    {
+            'op: {
+                match op {
+                    Op::Param(_) | Op::Const(_) => {}
+                    Op::LoadState(S_FTOP) if self.depth.is_some() => {
+                        let top = self.load_state(S_FTOP);
                         let _ = writeln!(
                             self.body,
-                            "  {me} = extractelement <2 x i32> {vec_name}, i32 1"
+                            "  {me} = sub i32 {top}, {}",
+                            self.depth.unwrap()
                         );
-                        continue;
                     }
-                    if self.tc.is_some()
-                        && (S_MM..S_MM + 64).contains(off)
-                        && (*off - S_MM) % 8 == 0
-                        && v + 1 < end
-                        && matches!(b.ops[v + 1], Op::LoadState(o2) if o2 == *off + 4)
-                    {
-                        self.n += 1;
-                        let p = format!("%b{}_s{}", self.bi, self.n);
-                        let (base, o) = self.sbase(*off);
-                        let _ = writeln!(
-                            self.body,
-                            "  {p} = getelementptr inbounds i8, ptr {base}, i64 {o}\n  {me}v = load <2 x i32>, ptr {p}, align 4, !tbaa !2\n  {me} = extractelement <2 x i32> {me}v, i32 0"
-                        );
-                        lane_loaded = Some((v + 1, format!("{me}v")));
-                        continue;
+                    Op::StoreState(S_FTOP, x) if self.depth.is_some() => {
+                        self.bad_depth |= !matches!(b.ops[*x as usize], Op::Const(8));
+                        self.depth = Some(0);
+                        self.store_state(S_FTOP, "8");
                     }
-                    let l = self.load_state(*off);
-                    let _ = writeln!(self.body, "  {me} = add i32 {l}, 0");
-                }
-                Op::StoreState(..) if lane_stored.contains(&v) => {}
-                Op::StoreState(off, x) => {
-                    // A whole packed result into its XMM or MMX register: one store of the
-                    // vector, so LLVM keeps the register a vector across blocks instead of
-                    // splitting into scalar dword stores.
-                    if let Some((nlanes, rest)) = packed_store(&b.ops[..end], v, *off, *x) {
-                        lane_stored.extend_from_slice(&rest[..nlanes - 1]);
-                        self.n += 1;
-                        let p = format!("%b{}_s{}", self.bi, self.n);
-                        let (base, o) = self.sbase(*off);
-                        let _ = writeln!(
-                            self.body,
-                            "  {p} = getelementptr inbounds i8, ptr {base}, i64 {o}\n  store <{nlanes} x i32> %b{}_v{x}v, ptr {p}, align 4, !tbaa !2",
-                            self.bi
-                        );
-                        continue;
+                    Op::LoadState(off) => {
+                        if let Some((at_v, vec_name)) = lane_loaded.take()
+                            && at_v == v
+                        {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me} = extractelement <2 x i32> {vec_name}, i32 1"
+                            );
+                            break 'op;
+                        }
+                        if self.tc.is_some()
+                            && (S_MM..S_MM + 64).contains(off)
+                            && (*off - S_MM) % 8 == 0
+                            && v + 1 < end
+                            && matches!(b.ops[v + 1], Op::LoadState(o2) if o2 == *off + 4)
+                        {
+                            self.n += 1;
+                            let p = format!("%b{}_s{}", self.bi, self.n);
+                            let (base, o) = self.sbase(*off);
+                            let _ = writeln!(
+                                self.body,
+                                "  {p} = getelementptr inbounds i8, ptr {base}, i64 {o}\n  {me}v = load <2 x i32>, ptr {p}, align 4, !tbaa !2\n  {me} = extractelement <2 x i32> {me}v, i32 0"
+                            );
+                            lane_loaded = Some((v + 1, format!("{me}v")));
+                            break 'op;
+                        }
+                        let l = self.load_state(*off);
+                        let _ = writeln!(self.body, "  {me} = add i32 {l}, 0");
                     }
-                    let s = self.val(*x);
-                    self.store_state(*off, &s);
-                }
-                Op::InRanges(x, ranges) => {
-                    // Same wrapping comparisons as the short form in front::code_hit.
-                    let x = self.val(*x);
-                    let mut any = "false".to_string();
-                    for (i, &(lo, n)) in ranges.iter().enumerate() {
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}d{i} = sub i32 {x}, {lo}\n  {me}c{i} = icmp ult i32 {me}d{i}, {n}\n  {me}a{i} = or i1 {any}, {me}c{i}"
-                        );
-                        any = format!("{me}a{i}");
+                    Op::StoreState(..) if lane_stored.contains(&v) => {}
+                    Op::StoreState(off, x) => {
+                        // A whole packed result into its XMM or MMX register: one store of the
+                        // vector, so LLVM keeps the register a vector across blocks instead of
+                        // splitting into scalar dword stores.
+                        if let Some((nlanes, rest)) = packed_store(&b.ops[..end], v, *off, *x) {
+                            lane_stored.extend_from_slice(&rest[..nlanes - 1]);
+                            self.n += 1;
+                            let p = format!("%b{}_s{}", self.bi, self.n);
+                            let (base, o) = self.sbase(*off);
+                            let _ = writeln!(
+                                self.body,
+                                "  {p} = getelementptr inbounds i8, ptr {base}, i64 {o}\n  store <{nlanes} x i32> %b{}_v{x}v, ptr {p}, align 4, !tbaa !2",
+                                self.bi
+                            );
+                            break 'op;
+                        }
+                        let s = self.val(*x);
+                        self.store_state(*off, &s);
                     }
-                    let _ = writeln!(self.body, "  {me} = zext i1 {any} to i32");
-                }
-                Op::Bin(bo, x, y) => {
-                    // Stay in one SSA scope. An outlined suffix may have
-                    // the incremented index as an input but not its base.
-                    if *bo == Bin::Mul
-                        && start == 0
-                        && self.tc.is_some()
-                        && self.fast.is_empty()
-                        && self.copy_flags.is_none()
-                        && let Some((base, stride, op)) =
-                            reduce::neighbor_product(&b.ops[..end], &mut products, *x, *y)
-                    {
-                        let (base, stride) = (self.val(base), self.val(stride));
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}row = mul i32 {base}, {stride}\n  {me} = {op} i32 {me}row, {stride}"
-                        );
-                        continue;
+                    Op::InRanges(x, ranges) => {
+                        // Same wrapping comparisons as the short form in front::code_hit.
+                        let x = self.val(*x);
+                        let mut any = "false".to_string();
+                        for (i, &(lo, n)) in ranges.iter().enumerate() {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}d{i} = sub i32 {x}, {lo}\n  {me}c{i} = icmp ult i32 {me}d{i}, {n}\n  {me}a{i} = or i1 {any}, {me}c{i}"
+                            );
+                            any = format!("{me}a{i}");
+                        }
+                        let _ = writeln!(self.body, "  {me} = zext i1 {any} to i32");
                     }
-                    if let Some((m, index)) = mask
-                        && v == m as usize
-                    {
-                        let bit = self.val(index);
-                        let _ = writeln!(
-                            self.body,
-                            r#"  {me} = call i32 asm "btsl $2, $0", "=r,0,r,~{{flags}}"(i32 0, i32 {bit}) willreturn memory(none)"#
-                        );
-                        continue;
-                    }
-                    // Compare element counts before shifting both byte spans.
-                    // Equal SARs, like equal SHRs, order the high bits as
-                    // unsigned integers in this test. Set the low bits of
-                    // the left span to accept the entire equal-count bucket.
-                    // Keep the actual shifts for live results and CMP flags.
-                    if *bo == Bin::GeU
-                        && self.grow.is_some()
-                        && start == 0
-                        && self.fast.is_empty()
-                        && self.copy_flags.is_none()
-                        && let Op::Bin(shift @ (Bin::ShrS | Bin::ShrU), a, s) = b.ops[*x as usize]
-                        && let Op::Bin(other, z, t) = b.ops[*y as usize]
-                        && shift == other
-                        && let Op::Const(n @ 1..=31) = b.ops[s as usize]
-                        && matches!(b.ops[t as usize], Op::Const(k) if k == n)
-                    {
-                        let (a, z, mask) = (self.val(a), self.val(z), (1u32 << n) - 1);
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}span = or i32 {a}, {mask}\n  {me}c = icmp uge i32 {me}span, {z}\n  {me} = zext i1 {me}c to i32"
-                        );
-                        continue;
-                    }
-                    // A promoted callback has to preserve the whole flags
-                    // word across the next cache probe and possible miss.
-                    if self.callback_body
-                        && self.integer_leaf
-                        && *bo == Bin::Or
-                        && start == 0
-                        && self.fast.is_empty()
-                        && self.copy_flags.is_none()
-                        && let Some(byte) = leaf::byte_flags(&b.ops, *x, *y)
-                    {
-                        let byte = self.val(byte);
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}idx = zext i32 {byte} to i64\n  {me}ptr = getelementptr inbounds i8, ptr @tcir_byte_flags, i64 {me}idx\n  {me}bits = load i8, ptr {me}ptr, align 1\n  {me} = zext i8 {me}bits to i32"
-                        );
-                        continue;
-                    }
-                    if self.integer_leaf
-                        && *bo == Bin::Ne
-                        && let Some((kind, a, b)) = leaf::overflow(&b.ops, *x, *y)
-                    {
-                        let (a, b) = (self.val(a), self.val(b));
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}ov = call {{i32, i1}} @llvm.{kind}.with.overflow.i32(i32 {a}, i32 {b})\n  {me}c = extractvalue {{i32, i1}} {me}ov, 1\n  {me} = zext i1 {me}c to i32"
-                        );
-                        continue;
-                    }
-                    if *bo == Bin::Or
-                        && self.tc.is_some()
-                        && self.fast.is_empty()
-                        && self.copy_flags.is_none()
-                        // The checked return already sinks arithmetic flags. Do
-                        // not introduce an earlier branch for the same work.
-                        && !self.guarded_return
-                        && self.stack_add_flags(&me, *x, *y, start).is_some()
-                    {
-                        continue;
-                    }
+                    Op::Bin(bo, x, y) => {
+                        // Stay in one SSA scope. An outlined suffix may have
+                        // the incremented index as an input but not its base.
+                        if *bo == Bin::Mul
+                            && start == 0
+                            && self.tc.is_some()
+                            && self.fast.is_empty()
+                            && self.copy_flags.is_none()
+                            && let Some((base, stride, op)) =
+                                reduce::neighbor_product(&b.ops[..end], &mut products, *x, *y)
+                        {
+                            let (base, stride) = (self.val(base), self.val(stride));
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}row = mul i32 {base}, {stride}\n  {me} = {op} i32 {me}row, {stride}"
+                            );
+                            break 'op;
+                        }
+                        if let Some((m, index)) = mask
+                            && v == m as usize
+                        {
+                            let bit = self.val(index);
+                            let _ = writeln!(
+                                self.body,
+                                r#"  {me} = call i32 asm "btsl $2, $0", "=r,0,r,~{{flags}}"(i32 0, i32 {bit}) willreturn memory(none)"#
+                            );
+                            break 'op;
+                        }
+                        // Compare element counts before shifting both byte spans.
+                        // Equal SARs, like equal SHRs, order the high bits as
+                        // unsigned integers in this test. Set the low bits of
+                        // the left span to accept the entire equal-count bucket.
+                        // Keep the actual shifts for live results and CMP flags.
+                        if *bo == Bin::GeU
+                            && self.grow.is_some()
+                            && start == 0
+                            && self.fast.is_empty()
+                            && self.copy_flags.is_none()
+                            && let Op::Bin(shift @ (Bin::ShrS | Bin::ShrU), a, s) = b.ops[*x as usize]
+                            && let Op::Bin(other, z, t) = b.ops[*y as usize]
+                            && shift == other
+                            && let Op::Const(n @ 1..=31) = b.ops[s as usize]
+                            && matches!(b.ops[t as usize], Op::Const(k) if k == n)
+                        {
+                            let (a, z, mask) = (self.val(a), self.val(z), (1u32 << n) - 1);
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}span = or i32 {a}, {mask}\n  {me}c = icmp uge i32 {me}span, {z}\n  {me} = zext i1 {me}c to i32"
+                            );
+                            break 'op;
+                        }
+                        // A promoted callback has to preserve the whole flags
+                        // word across the next cache probe and possible miss.
+                        if self.callback_body
+                            && self.integer_leaf
+                            && *bo == Bin::Or
+                            && start == 0
+                            && self.fast.is_empty()
+                            && self.copy_flags.is_none()
+                            && let Some(byte) = leaf::byte_flags(&b.ops, *x, *y)
+                        {
+                            let byte = self.val(byte);
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}idx = zext i32 {byte} to i64\n  {me}ptr = getelementptr inbounds i8, ptr @tcir_byte_flags, i64 {me}idx\n  {me}bits = load i8, ptr {me}ptr, align 1\n  {me} = zext i8 {me}bits to i32"
+                            );
+                            break 'op;
+                        }
+                        if self.integer_leaf
+                            && *bo == Bin::Ne
+                            && let Some((kind, a, b)) = leaf::overflow(&b.ops, *x, *y)
+                        {
+                            let (a, b) = (self.val(a), self.val(b));
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}ov = call {{i32, i1}} @llvm.{kind}.with.overflow.i32(i32 {a}, i32 {b})\n  {me}c = extractvalue {{i32, i1}} {me}ov, 1\n  {me} = zext i1 {me}c to i32"
+                            );
+                            break 'op;
+                        }
+                        if *bo == Bin::Or
+                            && self.tc.is_some()
+                            && self.fast.is_empty()
+                            && self.copy_flags.is_none()
+                            // The checked return already sinks arithmetic flags. Do
+                            // not introduce an earlier branch for the same work.
+                            && !self.guarded_return
+                            && self.stack_add_flags(&me, *x, *y, start).is_some()
+                        {
+                            break 'op;
+                        }
                     let y = self.val(*y);
                     if self.grow.is_some()
                         && *bo == Bin::Or
@@ -2483,7 +2535,7 @@ impl Lx<'_> {
                         && matches!(b.ops[shift as usize], Op::Const(31))
                     {
                         self.signed_div32(&me, v as V, *part, *lo, *d);
-                        continue;
+                        break 'op;
                     }
                     // A divisor that can't trap (0, and -1 when signed: x / -1 is -x, which
                     // wraps where the quotient doesn't fit, as `Ok` says); LLVM folds the parts'
@@ -2564,7 +2616,7 @@ impl Lx<'_> {
                         && let Some(arg) = sig.words.iter().position(|&op| op == Some(v))
                     {
                         self.load_argument(&me, *addr, *size, arg);
-                        continue;
+                        break 'op;
                     }
                     let t = ["", "i8", "i16", "", "i32"][*size as usize];
                     let p = self.guest_ptr(*addr, &me, false);
@@ -3030,11 +3082,11 @@ impl Lx<'_> {
                 Op::Call(c) => {
                     if self.tc.is_some() {
                         self.call_tc(c, &me);
-                        continue;
+                        break 'op;
                     }
                     let Some(cont) = c.cont else {
                         self.exit(&c.exit);
-                        continue;
+                        break 'op;
                     };
                     for (j, &x) in c.exit.state.iter().enumerate() {
                         let s = self.val(x);
@@ -3057,6 +3109,10 @@ impl Lx<'_> {
                         .collect();
                     self.edge(cont, args);
                 }
+            }
+            }
+            if ranges::ZextPlan::def_eligible(op) {
+                self.maybe_emit_def_zext(v as V, &me);
             }
         }
     }
@@ -5705,6 +5761,8 @@ fn emit_with<'a>(
         );
         eargs.push(format!("%e{k}"));
     }
+    let entry_regs: [String; 8] = std::array::from_fn(|k| eargs[k].clone());
+    let entry_zext_pos = entry.len();
     for s in 0..r.slots {
         let _ = writeln!(entry, "  %slot{s} = alloca i32, align 4");
     }
@@ -6082,6 +6140,51 @@ fn emit_with<'a>(
     let mut link_slots = Vec::new();
     let frame = (links.frames.and_then(|f| f.get(&r.pc)))
         .map(|f| frame::Words::new(f, r, matches!(mode, EntryMode::OtherEntry)));
+    let enable_zext_phis = tc.is_some()
+        && links.row.is_none_or(|row| row.arch != "wasm32")
+        && values.is_none()
+        && self_loop.is_none()
+        && tail.is_none()
+        && divided.is_none();
+    let need_entry_esp = bodies_form
+        && frame.is_some()
+        && links.row.is_none_or(|row| row.arch != "wasm32");
+    let zext_plan = if tc.is_some() {
+        ranges::ZextPlan::analyze(
+            r,
+            links.addresses,
+            enable_zext_phis,
+            incoming.keys().copied(),
+            need_entry_esp,
+        )
+    } else {
+        ranges::ZextPlan::empty(r.blocks.len())
+    };
+    if zext_plan.entry_mask != 0 {
+        let mut ez = String::new();
+        for k in 0..8usize {
+            if zext_plan.entry_mask & (1 << k) != 0 && entry_regs[k] != "0" {
+                let _ = writeln!(ez, "  %ez{k} = zext i32 {} to i64", entry_regs[k]);
+            }
+        }
+        entry.insert_str(entry_zext_pos, &ez);
+    }
+    let mut incoming_z: HashMap<usize, Vec<(String, [Option<String>; 8])>> = HashMap::new();
+    for (&bi, edges) in &incoming {
+        let mask = zext_plan.phis.get(bi).copied().unwrap_or(0);
+        for (label, _) in edges {
+            let zargs = std::array::from_fn(|k| {
+                (mask & (1 << k) != 0).then(|| {
+                    if entry_regs[k] == "0" {
+                        "0".into()
+                    } else {
+                        format!("%ez{k}")
+                    }
+                })
+            });
+            incoming_z.entry(bi).or_default().push((label.clone(), zargs));
+        }
+    }
     let predict = tc.is_some() && vmask == 0 && matches!(mode, EntryMode::Normal);
     let live = if bodies_form {
         body::reachable(r, incoming.keys().copied().chain(copies..r.blocks.len()))
@@ -6127,6 +6230,20 @@ fn emit_with<'a>(
                 pending: u32::MAX,
                 resumed: 0,
             });
+        let apart = if links.addresses == Addresses::Wrapping || links.row.is_some() {
+            ranges::Apart::default()
+        } else {
+            ranges::neighbours_apart(&r.blocks[bi])
+        };
+        let mut addr_cache = ranges::AddrCache::default();
+        addr_cache.seed_block(
+            bi,
+            ops,
+            links.addresses,
+            &apart,
+            zext_plan.phis[bi],
+            need_entry_esp && zext_plan.entry_mask & (1 << P_ESP) != 0,
+        );
         let mut lx = Lx {
             wasm: links.wasm,
             depths,
@@ -6192,11 +6309,7 @@ fn emit_with<'a>(
             linear_bases: 0,
             addresses: links.addresses,
             // In the body form the registers are in no struct.
-            apart: if links.addresses == Addresses::Wrapping || links.row.is_some() {
-                ranges::Apart::default()
-            } else {
-                ranges::neighbours_apart(&r.blocks[bi])
-            },
+            apart,
             frame: (frame.as_ref()).map_or_else(Default::default, |f| f.tags(r, bi)),
             native_sse,
             dirty: write.pending,
@@ -6206,6 +6319,11 @@ fn emit_with<'a>(
             body: String::new(),
             cur: format!("b{bi}"),
             incoming: HashMap::new(),
+            incoming_z: HashMap::new(),
+            zext_phis: &zext_plan.phis,
+            zext_defs: &zext_plan.defs[bi],
+            addr_cache,
+            cache_write: true,
             late,
             n: 0,
             tc,
@@ -6303,6 +6421,9 @@ fn emit_with<'a>(
         for (k, v) in lx.incoming {
             incoming.entry(k).or_default().extend(v);
         }
+        for (k, v) in lx.incoming_z {
+            incoming_z.entry(k).or_default().extend(v);
+        }
         bodies.push((lx.body, lx.cold_flags));
     }
     let head = match (tc.is_some(), &mode) {
@@ -6384,6 +6505,7 @@ fn emit_with<'a>(
         let _ = writeln!(out, "b{bi}:");
         let inc = incoming.get(&bi).map_or(&[][..], |v| &v[..]);
         let wide = tc.and_then(|_| reduce::WideSum::find(&r.blocks[bi].ops, bi, inc));
+        let mut truncs = Vec::new();
         for k in 0..NP {
             if wide.as_ref().is_some_and(|w| w.replaces(k)) {
                 continue;
@@ -6405,6 +6527,19 @@ fn emit_with<'a>(
             if inc.is_empty() {
                 // Unreachable block: its parameters are undefined.
                 let _ = writeln!(out, "  %b{bi}_p{k} = add i32 0, 0");
+                if k < 8 && zext_plan.phis[bi] & (1 << k) != 0 {
+                    let _ = writeln!(out, "  %b{bi}_p{k}z = add i64 0, 0");
+                }
+                continue;
+            }
+            if k < 8 && zext_plan.phis[bi] & (1 << k) != 0 {
+                let inc_z = &incoming_z[&bi];
+                let list: Vec<String> = inc_z
+                    .iter()
+                    .map(|(l, za)| format!("[ {}, %{l} ]", za[k].as_deref().unwrap()))
+                    .collect();
+                let _ = writeln!(out, "  %b{bi}_p{k}z = phi i64 {}", list.join(", "));
+                truncs.push(k);
                 continue;
             }
             let list: Vec<String> = inc
@@ -6412,6 +6547,9 @@ fn emit_with<'a>(
                 .map(|(l, a)| format!("[ {}, %{l} ]", a[k]))
                 .collect();
             let _ = writeln!(out, "  %b{bi}_p{k} = phi i32 {}", list.join(", "));
+        }
+        for k in truncs {
+            let _ = writeln!(out, "  %b{bi}_p{k} = trunc i64 %b{bi}_p{k}z to i32");
         }
         if let Some(wide) = wide {
             wide.emit(out, bi, inc);

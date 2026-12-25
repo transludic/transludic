@@ -4,17 +4,32 @@ use super::*;
 use std::collections::{BTreeMap, HashSet};
 
 /// Peel constant displacements in the same wrapping arithmetic as the guest.
+/// Handles constants on either side of `Add` and on the right of `Sub`.
 pub(super) fn base_offset(ops: &[Op], mut v: V) -> (V, i32) {
     let mut offset = 0i32;
-    while let Op::Bin(op @ (Bin::Add | Bin::Sub), base, c) = ops[v as usize]
-        && let Op::Const(n) = ops[c as usize]
-    {
-        offset = if op == Bin::Add {
-            offset.wrapping_add(n as i32)
-        } else {
-            offset.wrapping_sub(n as i32)
-        };
-        v = base;
+    loop {
+        match ops[v as usize] {
+            Op::Bin(Bin::Add, a, b) => {
+                if let Op::Const(n) = ops[b as usize] {
+                    offset = offset.wrapping_add(n as i32);
+                    v = a;
+                } else if let Op::Const(n) = ops[a as usize] {
+                    offset = offset.wrapping_add(n as i32);
+                    v = b;
+                } else {
+                    break;
+                }
+            }
+            Op::Bin(Bin::Sub, a, b) => {
+                if let Op::Const(n) = ops[b as usize] {
+                    offset = offset.wrapping_sub(n as i32);
+                    v = a;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
     }
     (v, offset)
 }
@@ -36,8 +51,10 @@ pub(super) const FLAT_MAX: i32 = (64 << 10) - 64;
 const _: () = assert!(FLAT_MAX as usize + 64 <= runtime::NATIVE_GUARD);
 
 /// Addresses::Checked: the wrapping and the flat index of one access.
+/// Kept `noinline` so the check does not leak range assumptions into LLVM
+/// optimizations that are absent under `Addresses::Flat`.
 const ADDR_SAME: &str =
-    "define internal void @tcir_addr_same(i64 %wrapping, i64 %flat) alwaysinline {
+    "define internal void @tcir_addr_same(i64 %wrapping, i64 %flat) noinline {
   %same = icmp eq i64 %wrapping, %flat
   br i1 %same, label %ok, label %differ
 differ:
@@ -47,36 +64,515 @@ ok:
   ret void
 }";
 
-/// What a flat address widens: a value, or the 32-bit sum of it and a
-/// second one shifted left (an index and its scale).
-pub(super) type Root = (V, Option<(V, u32)>);
+/// What a guest address widens modulo 2^32:
+/// `(base + (index << shift) + disp) mod 2^32`, where `shift` is in 0..=3 (scales 1, 2, 4, 8).
+/// Canonicalized so:
+/// - `base: None, index: None`: pure constant `disp`.
+/// - `base: Some(b), index: None`: single value `b` (never `base: None, index: Some((b, 0))`).
+/// - `base: None, index: Some((x, s))`: scaled index alone (`s` in 1..=3).
+/// - `base: Some(b), index: Some((x, 0))`: `b <= x` (commutative unscaled sum).
+/// - `base: Some(b), index: Some((x, s))`: base + scaled index (`s` in 1..=3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Root {
+    pub base: Option<V>,
+    pub index: Option<(V, u32)>,
+}
 
-/// A guest address as a root and a constant, modulo 2^32. The constant
-/// includes those under either operand of the outermost sum, where
-/// `[base + index * scale + c]` keeps its own: (base + c) + index * scale.
-/// The index is named by its operand and shift: each instruction scales
-/// it anew, and their roots are one.
+impl Root {
+    pub(super) fn is_const(self) -> bool {
+        self.base.is_none() && self.index.is_none()
+    }
+}
+
+/// Recognize a scaled term `(x + inner_c) * (1 << s)` modulo 2^32, with `s` in 1..=3.
+fn scaled_term(ops: &[Op], v: V) -> Option<((V, u32), i32)> {
+    let (v, outer_c) = base_offset(ops, v);
+    let (raw_x, shift) = match ops[v as usize] {
+        Op::Bin(Bin::Shl, x, n) => match ops[n as usize] {
+            Op::Const(s @ 1..=3) => (x, s),
+            _ => return None,
+        },
+        Op::Bin(Bin::Mul, a, b) => match (&ops[a as usize], &ops[b as usize]) {
+            (_, Op::Const(2)) => (a, 1),
+            (_, Op::Const(4)) => (a, 2),
+            (_, Op::Const(8)) => (a, 3),
+            (Op::Const(2), _) => (b, 1),
+            (Op::Const(4), _) => (b, 2),
+            (Op::Const(8), _) => (b, 3),
+            _ => return None,
+        },
+        Op::Bin(Bin::Add, a, b) if a == b => (a, 1),
+        _ => return None,
+    };
+    let (x, inner_c) = base_offset(ops, raw_x);
+    if matches!(ops[x as usize], Op::Const(_)) {
+        return None;
+    }
+    let disp = outer_c.wrapping_add(inner_c.wrapping_shl(shift));
+    Some(((x, shift), disp))
+}
+
+/// A guest address as a canonical root and a constant displacement, modulo 2^32.
+/// Normalizes constants on either side of `Add`, constant subtractions, index alone,
+/// scales 1/2/4/8, and constants under either operand of the outermost sum.
 pub(super) fn root_offset(ops: &[Op], addr: V) -> (Root, i32) {
     let (v, c) = base_offset(ops, addr);
+    if let Op::Const(n) = ops[v as usize] {
+        return (
+            Root {
+                base: None,
+                index: None,
+            },
+            c.wrapping_add(n as i32),
+        );
+    }
+    if let Some((index, sc)) = scaled_term(ops, v) {
+        return (
+            Root {
+                base: None,
+                index: Some(index),
+            },
+            c.wrapping_add(sc),
+        );
+    }
     let Op::Bin(Bin::Add, l, r) = ops[v as usize] else {
-        return ((v, None), c);
+        return (
+            Root {
+                base: Some(v),
+                index: None,
+            },
+            c,
+        );
     };
     let ((l, cl), (r, cr)) = (base_offset(ops, l), base_offset(ops, r));
-    let scaled = |v: V| match ops[v as usize] {
-        Op::Bin(Bin::Shl, x, n) => match ops[n as usize] {
-            Op::Const(n @ 1..=3) => Some((x, n)),
-            _ => None,
-        },
-        _ => None,
-    };
-    let constant = |v: V| matches!(ops[v as usize], Op::Const(_));
-    if constant(l) || constant(r) {
-        return ((v, None), c);
-    }
     let c = c.wrapping_add(cl).wrapping_add(cr);
-    match (scaled(l), scaled(r)) {
-        (Some(index), None) => ((r, Some(index)), c),
-        (_, index) => ((l, Some(index.unwrap_or((r, 0)))), c),
+    if let Op::Const(n) = ops[l as usize] {
+        let (root, rc) = root_offset(ops, r);
+        return (root, c.wrapping_add(n as i32).wrapping_add(rc));
+    }
+    if let Op::Const(n) = ops[r as usize] {
+        let (root, lc) = root_offset(ops, l);
+        return (root, c.wrapping_add(n as i32).wrapping_add(lc));
+    }
+    match (scaled_term(ops, l), scaled_term(ops, r)) {
+        (Some((index, sc)), None) => (
+            Root {
+                base: Some(r),
+                index: Some(index),
+            },
+            c.wrapping_add(sc),
+        ),
+        (None, Some((index, sc))) => (
+            Root {
+                base: Some(l),
+                index: Some(index),
+            },
+            c.wrapping_add(sc),
+        ),
+        (Some(_), Some((index, sc))) => (
+            Root {
+                base: Some(l),
+                index: Some(index),
+            },
+            c.wrapping_add(sc),
+        ),
+        (None, None) => {
+            if l == r {
+                (
+                    Root {
+                        base: None,
+                        index: Some((l, 1)),
+                    },
+                    c,
+                )
+            } else {
+                let (lo, hi) = if l <= r { (l, r) } else { (r, l) };
+                (
+                    Root {
+                        base: Some(lo),
+                        index: Some((hi, 0)),
+                    },
+                    c,
+                )
+            }
+        }
+    }
+}
+
+/// Sound inclusive unsigned `[lo, hi]` range of a block-local 32-bit SSA value,
+/// derived from constants, unsigned narrow loads, masks, right shifts, and non-wrapping ops.
+pub(super) fn local_u32_range(ops: &[Op], v: V) -> (u32, u32) {
+    fn go(ops: &[Op], v: V, depth: u32) -> (u32, u32) {
+        if depth == 0 {
+            return (0, u32::MAX);
+        }
+        let d = depth - 1;
+        match ops[v as usize] {
+            Op::Const(c) => (c, c),
+            Op::Load {
+                size: 1,
+                signed: false,
+                ..
+            } => (0, 0xff),
+            Op::Load {
+                size: 2,
+                signed: false,
+                ..
+            } => (0, 0xffff),
+            Op::Eqz(_)
+            | Op::Bin(
+                Bin::Eq
+                | Bin::Ne
+                | Bin::LtU
+                | Bin::LtS
+                | Bin::LeU
+                | Bin::LeS
+                | Bin::GtU
+                | Bin::GtS
+                | Bin::GeU
+                | Bin::GeS
+                | Bin::FEq
+                | Bin::FLt
+                | Bin::FLe
+                | Bin::FUno,
+                ..,
+            ) => (0, 1),
+            Op::Popcnt(_) => (0, 32),
+            Op::Bin(Bin::And, a, b) => {
+                let (_, ha) = go(ops, a, d);
+                let (_, hb) = go(ops, b, d);
+                (0, ha.min(hb))
+            }
+            Op::Bin(Bin::ShrU, a, b) => {
+                if let Op::Const(k @ 0..=31) = ops[b as usize] {
+                    let (la, ha) = go(ops, a, d);
+                    (la >> k, ha >> k)
+                } else {
+                    (0, u32::MAX)
+                }
+            }
+            Op::Bin(Bin::Or, a, b) => {
+                let (la, ha) = go(ops, a, d);
+                let (lb, hb) = go(ops, b, d);
+                let m = ha | hb;
+                let hi = if m == 0 {
+                    0
+                } else {
+                    u32::MAX >> m.leading_zeros()
+                };
+                (la.max(lb), hi)
+            }
+            Op::Bin(Bin::Add, a, b) => {
+                let (la, ha) = go(ops, a, d);
+                let (lb, hb) = go(ops, b, d);
+                if u64::from(ha) + u64::from(hb) <= u64::from(u32::MAX) {
+                    (la + lb, ha + hb)
+                } else {
+                    (0, u32::MAX)
+                }
+            }
+            Op::Bin(Bin::Sub, a, b) => {
+                let (la, ha) = go(ops, a, d);
+                let (lb, hb) = go(ops, b, d);
+                if la >= hb {
+                    (la - hb, ha - lb)
+                } else {
+                    (0, u32::MAX)
+                }
+            }
+            Op::Bin(Bin::Shl, a, b) => {
+                if let Op::Const(k @ 0..=31) = ops[b as usize] {
+                    let (la, ha) = go(ops, a, d);
+                    if (u64::from(ha) << k) <= u64::from(u32::MAX) {
+                        (la << k, ha << k)
+                    } else {
+                        (0, u32::MAX)
+                    }
+                } else {
+                    (0, u32::MAX)
+                }
+            }
+            Op::Select(_, a, b) => {
+                let (la, ha) = go(ops, a, d);
+                let (lb, hb) = go(ops, b, d);
+                (la.min(lb), ha.max(hb))
+            }
+            _ => (0, u32::MAX),
+        }
+    }
+    go(ops, v, 12)
+}
+
+/// Whether `((x << shift) + (disp as u32))` is proved not to exceed `u32::MAX`
+/// using block-local unsigned bounds on `x`.
+fn bounded_const_index(ops: &[Op], x: V, shift: u32, disp: i32) -> bool {
+    let (_, hi) = local_u32_range(ops, x);
+    let scaled_hi = u64::from(hi) << shift;
+    let disp_u = u64::from(disp as u32);
+    disp_u.checked_add(scaled_hi).is_some_and(|m| m <= u64::from(u32::MAX))
+}
+
+/// Region-wide zero-extended representative plan for address-used GPRs and SSA defs.
+pub(super) struct ZextPlan {
+    /// Per-block bitmask of GPR params (0..8) that get a `phi i64` representative `%b{bi}_p{k}z`.
+    pub phis: Vec<u8>,
+    /// Per-block set of SSA op indices `v` that emit `{me}z = zext i32 {me} to i64` at def.
+    pub defs: Vec<HashSet<V>>,
+    /// Bitmask of entry GPRs (0..8) that need `%ez{k} = zext i32 ... to i64` in `entry:`.
+    pub entry_mask: u8,
+}
+
+impl ZextPlan {
+    pub(super) fn empty(blocks: usize) -> Self {
+        Self {
+            phis: vec![0; blocks],
+            defs: vec![HashSet::new(); blocks],
+            entry_mask: 0,
+        }
+    }
+
+    pub(super) fn def_eligible(op: &Op) -> bool {
+        matches!(
+            op,
+            Op::Bin(..)
+                | Op::Eqz(_)
+                | Op::Popcnt(_)
+                | Op::Select(..)
+                | Op::Load { .. }
+                | Op::Load64(_)
+                | Op::Load128(_)
+                | Op::LoadState(_)
+                | Op::LoadSlot(_)
+                | Op::Div { .. }
+                | Op::PackedLane { .. }
+        )
+    }
+
+    /// Analyze address operands across `r` to decide which block parameters get `phi i64`
+    /// representatives and which block-local 32-bit defs get `zext i32 -> i64` at definition.
+    pub(super) fn analyze(
+        r: &Region,
+        addresses: Addresses,
+        enable_phis: bool,
+        entry_blocks: impl IntoIterator<Item = usize>,
+        need_entry_esp: bool,
+    ) -> Self {
+        let n = r.blocks.len();
+        let mut phis = vec![0u8; n];
+        let mut defs = vec![HashSet::new(); n];
+        let mut record_use = |bi: usize, ops: &[Op], v: V| match ops[v as usize] {
+            Op::Param(k) if k < 8 => {
+                if enable_phis && !reduce::register_spin(ops) {
+                    phis[bi] |= 1 << k;
+                }
+            }
+            ref op if Self::def_eligible(op) => {
+                defs[bi].insert(v);
+            }
+            _ => {}
+        };
+        for (bi, b) in r.blocks.iter().enumerate() {
+            let ops = &b.ops;
+            for op in ops {
+                let access = match *op {
+                    Op::Load { addr, .. }
+                    | Op::Store { addr, .. }
+                    | Op::Load64(addr)
+                    | Op::Store64(addr, _)
+                    | Op::Load128(addr)
+                    | Op::Store128(addr, _)
+                    | Op::X87(
+                        X87::LoadF64(addr)
+                        | X87::StoreF64(addr)
+                        | X87::Arith(_, _, FSrc::Mem64(addr))
+                        | X87::Com(FSrc::Mem64(addr)),
+                    ) => Some((addr, 0i32)),
+                    Op::Call(ref c) => Some((c.exit.state[P_ESP as usize], -4i32)),
+                    _ => None,
+                };
+                let Some((addr, below)) = access else {
+                    continue;
+                };
+                let (root, c) = root_offset(ops, addr);
+                let c = c.wrapping_add(below);
+                if root.is_const() {
+                    continue;
+                }
+                if addresses == Addresses::Wrapping {
+                    if below == 0 {
+                        record_use(bi, ops, addr);
+                    }
+                    continue;
+                }
+                match (root.base, root.index) {
+                    (Some(base), None) => {
+                        if c == 0
+                            || (-FLAT_MAX..=FLAT_MAX).contains(&c)
+                            || bounded_const_index(ops, base, 0, c)
+                        {
+                            record_use(bi, ops, base);
+                        } else if below == 0 {
+                            record_use(bi, ops, addr);
+                        }
+                    }
+                    (None, Some((x, shift))) => {
+                        if bounded_const_index(ops, x, shift, c) {
+                            record_use(bi, ops, x);
+                        } else if below == 0 && c != 0 && !(-FLAT_MAX..=FLAT_MAX).contains(&c) {
+                            record_use(bi, ops, addr);
+                        }
+                    }
+                    (Some(_), Some(_)) => {
+                        if below == 0 && c != 0 && !(-FLAT_MAX..=FLAT_MAX).contains(&c) {
+                            record_use(bi, ops, addr);
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        if enable_phis {
+            // Identify blocks that participate in any loop (have a backedge or lie between
+            // a loop header and its latch).
+            let mut in_loop = vec![false; n];
+            for (bi, b) in r.blocks.iter().enumerate() {
+                for op in &b.ops {
+                    if let Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) = op {
+                        let to = e.to as usize;
+                        if to <= bi {
+                            for slot in &mut in_loop[to..=bi] {
+                                *slot = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for (bi, b) in r.blocks.iter().enumerate() {
+                    let ops = &b.ops;
+                    let can_phi = !reduce::register_spin(ops);
+                    for op in ops {
+                        let (Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))) = op else {
+                            continue;
+                        };
+                        let to = e.to as usize;
+                        let mask = phis[to];
+                        if mask == 0 {
+                            continue;
+                        }
+                        for k in 0..8usize {
+                            if mask & (1 << k) == 0 {
+                                continue;
+                            }
+                            let arg = e.args[k];
+                            match ops[arg as usize] {
+                                Op::Param(src) if src < 8 && can_phi && (in_loop[bi] || bi >= to) => {
+                                    let bit = 1u8 << src;
+                                    if phis[bi] & bit == 0 {
+                                        phis[bi] |= bit;
+                                        changed = true;
+                                    }
+                                }
+                                ref o if Self::def_eligible(o) => {
+                                    defs[bi].insert(arg);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut entry_mask = if need_entry_esp { 1u8 << P_ESP } else { 0 };
+        for bi in entry_blocks {
+            if let Some(&m) = phis.get(bi) {
+                entry_mask |= m;
+            }
+        }
+        Self {
+            phis,
+            defs,
+            entry_mask,
+        }
+    }
+}
+
+/// Per-block interning cache for normalized guest address computations.
+/// Entries are only read/written on the block's dominating spine (`can_cache()`).
+#[derive(Default)]
+pub(super) struct AddrCache {
+    /// i32 SSA name -> zero-extended i64 SSA name.
+    pub zexts: HashMap<String, String>,
+    /// (x, shift) -> 32-bit `shl i32` SSA name.
+    scaled_i32: HashMap<(V, u32), String>,
+    /// Root -> 32-bit root SSA name.
+    roots_i32: HashMap<Root, String>,
+    /// (zext_i64_name, shift) -> 64-bit `shl i64` SSA name.
+    scaled_i64: HashMap<(String, u32), String>,
+    /// (mem_base, offset_i64) -> `getelementptr i8, ptr mem_base, i64 offset_i64`.
+    base_ptrs: HashMap<(String, String), String>,
+    /// (base_ptr, disp_i64) -> `getelementptr i8, ptr base_ptr, i64 disp_i64`.
+    final_ptrs: HashMap<(String, i64), String>,
+    /// Roots that have at least one non-zero flat displacement in this block.
+    flat_roots: HashSet<Root>,
+    /// Monotonic id for interned SSA names in this block.
+    next_id: u32,
+}
+
+impl AddrCache {
+    pub(super) fn seed_block(
+        &mut self,
+        bi: usize,
+        ops: &[Op],
+        addresses: Addresses,
+        apart: &Apart,
+        phi_mask: u8,
+        entry_esp_zext: bool,
+    ) {
+        for k in 0..8u32 {
+            if phi_mask & (1 << k) != 0 {
+                self.zexts
+                    .insert(format!("%b{bi}_p{k}"), format!("%b{bi}_p{k}z"));
+            }
+        }
+        if entry_esp_zext {
+            self.zexts.insert("%esp".into(), format!("%ez{P_ESP}"));
+        }
+        if addresses == Addresses::Wrapping {
+            return;
+        }
+        for op in ops {
+            let access = match *op {
+                Op::Load { addr, .. }
+                | Op::Store { addr, .. }
+                | Op::Load64(addr)
+                | Op::Store64(addr, _)
+                | Op::Load128(addr)
+                | Op::Store128(addr, _)
+                | Op::X87(
+                    X87::LoadF64(addr)
+                    | X87::StoreF64(addr)
+                    | X87::Arith(_, _, FSrc::Mem64(addr))
+                    | X87::Com(FSrc::Mem64(addr)),
+                ) => Some((addr, 0i32)),
+                Op::Call(ref c) => Some((c.exit.state[P_ESP as usize], -4i32)),
+                _ => None,
+            };
+            let Some((addr, below)) = access else {
+                continue;
+            };
+            let (root, c) = root_offset(ops, addr);
+            let c = c.wrapping_add(below);
+            if !root.is_const()
+                && c != 0
+                && (-FLAT_MAX..=FLAT_MAX).contains(&c)
+                && !apart.contains(&(root, c))
+            {
+                self.flat_roots.insert(root);
+            }
+        }
     }
 }
 
@@ -127,7 +623,8 @@ fn states(op: &Op) -> Vec<&[V; NP]> {
 pub(super) fn neighbours_apart(b: &Block) -> Apart {
     type At = (Root, i32);
     let pair = |(r0, c0): At, (r1, c1): At| {
-        (r0 == r1 && c0.wrapping_sub(c1).unsigned_abs() == 4).then(|| (r0, c0.min(c1), c0.max(c1)))
+        (!r0.is_const() && r0 == r1 && c0.wrapping_sub(c1).unsigned_abs() == 4)
+            .then(|| (r0, c0.min(c1), c0.max(c1)))
     };
     let mut pairs = Vec::new();
     let word = |v: V| match b.ops[v as usize] {
@@ -727,9 +1224,10 @@ impl Lx<'_> {
     fn linear_base(&mut self, k: u32) {
         let bi = self.bi;
         self.linear_bases |= 1 << k;
+        let z = self.zext_i32(&format!("%b{bi}_p{k}"), &format!("%b{bi}_base{k}z"));
         let _ = writeln!(
             self.body,
-            "  %b{bi}_base{k}z = zext i32 %b{bi}_p{k} to i64\n  %b{bi}_base{k} = getelementptr i8, ptr %mem, i64 %b{bi}_base{k}z"
+            "  %b{bi}_base{k} = getelementptr i8, ptr %mem, i64 {z}"
         );
     }
 
@@ -740,6 +1238,165 @@ impl Lx<'_> {
         {
             plan.guard(self, args);
         }
+    }
+
+    /// Whether address interning can safely read from `addr_cache`.
+    pub(super) fn can_read_addr_cache(&self) -> bool {
+        self.fast.is_empty() && self.copy_flags.is_none() && self.index_alias.is_none()
+    }
+
+    /// Whether address interning can safely write new entries to `addr_cache`
+    /// (must dominate all subsequent ops in the block).
+    pub(super) fn can_write_addr_cache(&self) -> bool {
+        self.cache_write && self.can_read_addr_cache()
+    }
+
+    /// Return a zero-extended `i64` SSA name for `val` (`i32`), reusing any cached
+    /// representative or emitting `zext i32 {val} to i64` as `{fallback_name}`.
+    pub(super) fn zext_i32(&mut self, val: &str, fallback_name: &str) -> String {
+        if let Ok(n) = val.parse::<i32>() {
+            return u64::from(n as u32).to_string();
+        }
+        if self.can_read_addr_cache()
+            && let Some(z) = self.addr_cache.zexts.get(val)
+        {
+            return z.clone();
+        }
+        let name = if self.can_write_addr_cache() {
+            self.addr_cache.next_id += 1;
+            format!("%b{}_az{}", self.bi, self.addr_cache.next_id)
+        } else {
+            fallback_name.to_string()
+        };
+        let _ = writeln!(self.body, "  {name} = zext i32 {val} to i64");
+        if self.can_write_addr_cache() {
+            self.addr_cache.zexts.insert(val.to_string(), name.clone());
+        }
+        name
+    }
+
+    /// Interned `getelementptr i8, ptr {mem_base}, i64 {offset_i64}`.
+    fn intern_base_ptr(
+        &mut self,
+        mem_base: &str,
+        offset_i64: &str,
+        is_flat: bool,
+        fallback_name: &str,
+    ) -> String {
+        let key = (mem_base.to_string(), offset_i64.to_string());
+        if self.can_read_addr_cache()
+            && let Some(p) = self.addr_cache.base_ptrs.get(&key)
+        {
+            return p.clone();
+        }
+        let name = if self.can_write_addr_cache() {
+            self.addr_cache.next_id += 1;
+            let suffix = if is_flat { "flat" } else { "" };
+            format!("%b{}_ar{}{suffix}", self.bi, self.addr_cache.next_id)
+        } else {
+            fallback_name.to_string()
+        };
+        let _ = writeln!(
+            self.body,
+            "  {name} = getelementptr i8, ptr {mem_base}, i64 {offset_i64}"
+        );
+        if self.can_write_addr_cache() {
+            self.addr_cache.base_ptrs.insert(key, name.clone());
+        }
+        name
+    }
+
+    /// Interned `getelementptr i8, ptr {base_ptr}, i64 {disp}`.
+    fn intern_final_ptr(&mut self, base_ptr: &str, disp: i64, fallback_name: &str) -> String {
+        if disp == 0 {
+            return base_ptr.to_string();
+        }
+        let key = (base_ptr.to_string(), disp);
+        if self.can_read_addr_cache()
+            && let Some(p) = self.addr_cache.final_ptrs.get(&key)
+        {
+            return p.clone();
+        }
+        let name = if self.can_write_addr_cache() {
+            self.addr_cache.next_id += 1;
+            format!("%b{}_ap{}", self.bi, self.addr_cache.next_id)
+        } else {
+            fallback_name.to_string()
+        };
+        let _ = writeln!(
+            self.body,
+            "  {name} = getelementptr i8, ptr {base_ptr}, i64 {disp}"
+        );
+        if self.can_write_addr_cache() {
+            self.addr_cache.final_ptrs.insert(key, name.clone());
+        }
+        name
+    }
+
+    /// Interned 32-bit scaled index `shl i32 {val(x)}, {shift}`.
+    fn intern_scaled_i32(&mut self, x: V, shift: u32, fallback_name: &str) -> String {
+        if shift == 0 {
+            return self.val(x);
+        }
+        let key = (x, shift);
+        if self.can_read_addr_cache()
+            && let Some(s) = self.addr_cache.scaled_i32.get(&key)
+        {
+            return s.clone();
+        }
+        let xv = self.val(x);
+        let name = if self.can_write_addr_cache() {
+            self.addr_cache.next_id += 1;
+            format!("%b{}_as{}", self.bi, self.addr_cache.next_id)
+        } else {
+            fallback_name.to_string()
+        };
+        let _ = writeln!(self.body, "  {name} = shl i32 {xv}, {shift}");
+        if self.can_write_addr_cache() {
+            self.addr_cache.scaled_i32.insert(key, name.clone());
+        }
+        name
+    }
+
+    /// Interned 32-bit root value `(base + (index << shift)) mod 2^32`.
+    fn intern_root_i32(&mut self, root: Root, me: &str, index: &str) -> String {
+        match (root.base, root.index) {
+            (Some(b), None) => self.val(b),
+            (None, Some((x, shift))) => self.intern_scaled_i32(x, shift, &format!("{me}{index}s")),
+            (Some(b), Some((x, shift))) => {
+                if self.can_read_addr_cache()
+                    && let Some(r) = self.addr_cache.roots_i32.get(&root)
+                {
+                    return r.clone();
+                }
+                let bv = self.val(b);
+                let other = self.intern_scaled_i32(x, shift, &format!("{me}{index}s"));
+                let name = if self.can_write_addr_cache() {
+                    self.addr_cache.next_id += 1;
+                    format!("%b{}_a32_{}", self.bi, self.addr_cache.next_id)
+                } else {
+                    format!("{me}{index}r")
+                };
+                let _ = writeln!(self.body, "  {name} = add i32 {bv}, {other}");
+                if self.can_write_addr_cache() {
+                    self.addr_cache.roots_i32.insert(root, name.clone());
+                }
+                name
+            }
+            (None, None) => "0".into(),
+        }
+    }
+
+    /// Emit `Addresses::Checked` dynamic assertion comparing `exact` (`i32`) against
+    /// widened `i64` byte offset `widened_i64`.
+    fn emit_addr_check(&mut self, exact: &str, widened_i64: &str, tag: &str) {
+        self.declare("declare void @llvm.trap()".into());
+        self.declare(ADDR_SAME.into());
+        let w = self.zext_i32(exact, &format!("{tag}w"));
+        let _ = writeln!(
+            self.body,
+            "  call void @tcir_addr_same(i64 {w}, i64 {widened_i64})"
+        );
     }
 
     /// The guest address `addr + below` as a root and the constant that
@@ -753,11 +1410,71 @@ impl Lx<'_> {
         let ops = &self.r.blocks[self.bi].ops;
         let (root, c) = root_offset(ops, addr);
         let c = c.wrapping_add(below);
-        let flat = !matches!(ops[root.0 as usize], Op::Const(_))
+        let flat = !root.is_const()
             && c != 0
             && (-FLAT_MAX..=FLAT_MAX).contains(&c)
             && !self.apart.contains(&(root, c));
         flat.then_some((root, c))
+    }
+
+    /// Emit a provably wrap-free constant-base + bounded-index address:
+    /// `%mem + (zext(x) << shift) + disp_u` (using `disp32` when `disp_u <= i32::MAX`,
+    /// or `biased = %mem + disp_u` when outside signed `disp32`).
+    fn bounded_const_ptr(
+        &mut self,
+        x: V,
+        shift: u32,
+        disp: i32,
+        exact: &str,
+        [me, index, ptr]: [&str; 3],
+    ) -> String {
+        let disp_u = u64::from(disp as u32);
+        let xv = self.val(x);
+        let xz = self.zext_i32(&xv, &format!("{me}{index}"));
+        let ix = if shift == 0 {
+            xz
+        } else {
+            let key = (xz.clone(), shift);
+            if self.can_read_addr_cache()
+                && let Some(s) = self.addr_cache.scaled_i64.get(&key)
+            {
+                s.clone()
+            } else {
+                let name = if self.can_write_addr_cache() {
+                    self.addr_cache.next_id += 1;
+                    format!("%b{}_as64_{}", self.bi, self.addr_cache.next_id)
+                } else {
+                    format!("{me}{index}s64")
+                };
+                let _ = writeln!(self.body, "  {name} = shl i64 {xz}, {shift}");
+                if self.can_write_addr_cache() {
+                    self.addr_cache.scaled_i64.insert(key, name.clone());
+                }
+                name
+            }
+        };
+        if self.addresses == Addresses::Checked {
+            let widened = if disp_u == 0 {
+                ix.clone()
+            } else {
+                let f = format!("%{}", self.fresh("af"));
+                let _ = writeln!(self.body, "  {f} = add i64 {ix}, {disp_u}");
+                f
+            };
+            self.emit_addr_check(exact, &widened, &format!("{me}{index}"));
+        }
+        if disp_u == 0 {
+            return self.intern_base_ptr("%mem", &ix, false, &format!("{me}{ptr}"));
+        }
+        if disp_u <= i32::MAX as u64 {
+            let p0 = self.intern_base_ptr("%mem", &ix, false, &format!("{me}{ptr}b"));
+            self.intern_final_ptr(&p0, disp_u as i64, &format!("{me}{ptr}"))
+        } else {
+            // Displacement outside signed disp32: include it in an interned biased base.
+            let biased =
+                self.intern_base_ptr("%mem", &disp_u.to_string(), false, &format!("{me}{ptr}b"));
+            self.intern_base_ptr(&biased, &ix, false, &format!("{me}{ptr}"))
+        }
     }
 
     /// The host pointer `{me}{ptr}` of the guest address `addr + below`,
@@ -773,26 +1490,44 @@ impl Lx<'_> {
             && (-FLAT_MAX..=FLAT_MAX).contains(&d)
         {
             let base = base.to_string();
-            self.flat_ptr(&base, d, exact, names);
-        } else if let Some((root, c)) = self.flat(addr, below) {
-            let mut base = self.val(root.0);
-            if let Some((x, shift)) = root.1 {
-                let mut other = self.val(x);
-                if shift != 0 {
-                    let _ = writeln!(self.body, "  {me}{index}s = shl i32 {other}, {shift}");
-                    other = format!("{me}{index}s");
-                }
-                let _ = writeln!(self.body, "  {me}{index}r = add i32 {base}, {other}");
-                base = format!("{me}{index}r");
-            }
-            self.flat_ptr(&base, c, exact, names);
-        } else {
-            let _ = writeln!(
-                self.body,
-                "  {me}{index} = zext i32 {exact} to i64\n  {me}{ptr} = getelementptr i8, ptr %mem, i64 {me}{index}"
-            );
+            return self.flat_ptr(&base, d, exact, names, d != 0);
         }
-        format!("{me}{ptr}")
+        let ops = &self.r.blocks[self.bi].ops;
+        let (root, raw_c) = root_offset(ops, addr);
+        let c = raw_c.wrapping_add(below);
+        if root.is_const() {
+            let disp_u = u64::from(c as u32).to_string();
+            return self.intern_base_ptr("%mem", &disp_u, false, &format!("{me}{ptr}"));
+        }
+        if self.addresses != Addresses::Wrapping {
+            if let Some((root, c)) = self.flat(addr, below) {
+                let base = self.intern_root_i32(root, me, index);
+                return self.flat_ptr(&base, c, exact, names, true);
+            }
+            if c == 0 && !self.apart.contains(&(root, 0)) {
+                let is_flat = self.addr_cache.flat_roots.contains(&root);
+                let base = self.intern_root_i32(root, me, index);
+                return self.flat_ptr(&base, 0, exact, names, is_flat);
+            }
+            // Constant base + bounded single register or bounded scaled index:
+            // proved wrap-free in u32, so the widened sum equals zext(guest_ea).
+            match (root.base, root.index) {
+                (Some(x), None)
+                    if !self.apart.contains(&(root, c)) && bounded_const_index(ops, x, 0, c) =>
+                {
+                    return self.bounded_const_ptr(x, 0, c, exact, names);
+                }
+                (None, Some((x, shift)))
+                    if !self.apart.contains(&(root, c))
+                        && bounded_const_index(ops, x, shift, c) =>
+                {
+                    return self.bounded_const_ptr(x, shift, c, exact, names);
+                }
+                _ => {}
+            }
+        }
+        let z = self.zext_i32(exact, &format!("{me}{index}"));
+        self.intern_base_ptr("%mem", &z, false, &format!("{me}{ptr}"))
     }
 
     /// Where a call's return address goes: `{me}sp`, four below the
@@ -809,29 +1544,37 @@ impl Lx<'_> {
         self.plain_ptr(addr, 0, &exact, [me, "a", "p"])
     }
 
-    /// `%mem + zext(base) + d` as `{me}{ptr}`. `exact` is the guest's own
+    /// `%mem + zext(base) + d` as an interned pointer. `exact` is the guest's own
     /// 32-bit sum, compared first under Addresses::Checked. No `inbounds`
     /// or `nuw` on either step: where the sum wraps, a 32-bit target must
     /// wrap with it (wasm folds only a non-wrapping constant into the
     /// access's offset, which does not wrap).
-    fn flat_ptr(&mut self, base: &str, d: i32, exact: &str, [me, index, ptr]: [&str; 3]) {
-        let _ = writeln!(
-            self.body,
-            "  {me}{index} = zext i32 {base} to i64\n  {me}{ptr}flat = getelementptr i8, ptr %mem, i64 {me}{index}"
-        );
+    fn flat_ptr(
+        &mut self,
+        base: &str,
+        d: i32,
+        exact: &str,
+        [me, index, ptr]: [&str; 3],
+        is_flat: bool,
+    ) -> String {
+        let z = self.zext_i32(base, &format!("{me}{index}"));
+        let base_ptr = self.intern_base_ptr("%mem", &z, is_flat, &format!("{me}{ptr}flat"));
+        if d == 0 {
+            return base_ptr;
+        }
+        let key = (base_ptr.clone(), i64::from(d));
+        if self.can_read_addr_cache()
+            && let Some(p) = self.addr_cache.final_ptrs.get(&key)
+        {
+            return p.clone();
+        }
         if self.addresses == Addresses::Checked {
             // A call, not a branch: callers name their own blocks in PHIs.
-            self.declare("declare void @llvm.trap()".into());
-            self.declare(ADDR_SAME.into());
-            let _ = writeln!(
-                self.body,
-                "  {me}{index}w = zext i32 {exact} to i64\n  {me}{index}f = add i64 {me}{index}, {d}\n  call void @tcir_addr_same(i64 {me}{index}w, i64 {me}{index}f)"
-            );
+            let f = format!("%{}", self.fresh("af"));
+            let _ = writeln!(self.body, "  {f} = add i64 {z}, {d}");
+            self.emit_addr_check(exact, &f, &format!("{me}{index}"));
         }
-        let _ = writeln!(
-            self.body,
-            "  {me}{ptr} = getelementptr i8, ptr {me}{ptr}flat, i64 {d}"
-        );
+        self.intern_final_ptr(&base_ptr, i64::from(d), &format!("{me}{ptr}"))
     }
 
     /// Share the base only for address operands covered by check_displacements.
@@ -887,25 +1630,21 @@ impl Lx<'_> {
             && plan.head as usize == self.bi
             && let Some(j) = plan.streams.iter().position(|&(v, ..)| v == addr)
         {
-            let _ = writeln!(
-                self.body,
-                "  {me}{index} = zext i32 %b{}_p{} to i64
-  {me}{ptr} = getelementptr i8, ptr %lookup{j}, i64 {me}{index}",
-                self.bi, plan.count
-            );
+            let count = format!("%b{}_p{}", self.bi, plan.count);
+            let z = self.zext_i32(&count, &format!("{me}{index}"));
+            return self.intern_base_ptr(&format!("%lookup{j}"), &z, false, &format!("{me}{ptr}"));
         } else if self.linear_bases != 0
             && let Some((k, offset)) = displacement(&self.r.blocks[self.bi].ops, addr)
             && self.linear_bases & (1 << k) != 0
         {
-            let _ = writeln!(
-                self.body,
-                "  {me}{ptr} = getelementptr i8, ptr %b{}_base{k}, i64 {offset}",
-                self.bi
+            return self.intern_final_ptr(
+                &format!("%b{}_base{k}", self.bi),
+                i64::from(offset),
+                &format!("{me}{ptr}"),
             );
         } else {
             let exact = self.val(addr);
             return self.plain_ptr(addr, 0, &exact, [me, index, ptr]);
         }
-        format!("{me}{ptr}")
     }
 }
