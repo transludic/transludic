@@ -4316,7 +4316,10 @@ pub(super) fn remap_fbo_keys<V>(
         surfaces
             .iter()
             .position(|&s| s == h)
-            .and_then(|pos| surfaces.get((pos + n - 1) % n).copied())
+            .and_then(|pos| {
+                let prev = pos.checked_sub(1).unwrap_or_else(|| n.saturating_sub(1));
+                surfaces.get(prev).copied()
+            })
             .unwrap_or(h)
     };
     let old = std::mem::take(fbos);

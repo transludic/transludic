@@ -2983,7 +2983,9 @@ impl Gpu {
         let Some((v, owner)) = self.attachment(ctx, st, backbuffer) else {
             return false;
         };
-        let t = &self.textures[&owner];
+        let Some(t) = self.textures.get(&owner) else {
+            return false;
+        };
         let (w, h) = (t.width, t.height);
         self.core.flush_data();
         self.core.emit(Op::Present, &[v, w, h]);
