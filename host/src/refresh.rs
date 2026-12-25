@@ -139,32 +139,37 @@ pub fn resolve_frame_period_ns(
 }
 
 /// Active native inter-frame pacing period in ns (0 = disabled).
-/// Queries `period_ns()` only when native default pacing is active, so SDL window creation can
-/// record the display's real refresh rate before the first present.
+/// Queries `known_period_ns()` only when native default pacing is active, so SDL window creation
+/// can record the display's real refresh rate before the first present; if the display's rate is
+/// unknown (0 / `None`), returns 0 (uncapped).
 pub fn frame_cap_period_ns() -> u64 {
     resolve_frame_period_ns(
         max_fps(),
         crate::vclock::on(),
         is_headless(),
         vsync_disabled(),
-        period_ns,
+        || known_period_ns().unwrap_or(0),
     )
+}
+
+/// The display's refresh period (ns) if known (`THESEUS_REFRESH_HZ` or SDL's display mode), or
+/// `None` when the rate isn't known.
+pub fn known_period_ns() -> Option<u64> {
+    let env = crate::env_var("THESEUS_REFRESH_HZ")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|hz| (20.0..=500.0).contains(hz));
+    if let Some(hz) = env {
+        return Some((1e9 / hz) as u64);
+    }
+    let ns = DISPLAY_NS.load(Ordering::Relaxed);
+    (ns != 0).then_some(ns)
 }
 
 /// The refresh period (ns): THESEUS_REFRESH_HZ, else the display's, else 60 Hz. Fixed at the
 /// first ask, so the count doesn't jump.
 pub fn period_ns() -> u64 {
     static NS: OnceLock<u64> = OnceLock::new();
-    *NS.get_or_init(|| {
-        let env = crate::env_var("THESEUS_REFRESH_HZ")
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|hz| (20.0..=500.0).contains(hz));
-        match (env, DISPLAY_NS.load(Ordering::Relaxed)) {
-            (Some(hz), _) => (1e9 / hz) as u64,
-            (None, 0) => 1_000_000_000 / 60,
-            (None, ns) => ns,
-        }
-    })
+    *NS.get_or_init(|| known_period_ns().unwrap_or(1_000_000_000 / 60))
 }
 
 /// CLOCK_MONOTONIC (ns): the clock the deadlines are on.

@@ -87,7 +87,9 @@ pub fn wglGetExtensionsStringEXT(ctx: &mut Context) -> u32 {
     wglGetExtensionsStringARB(ctx, 0)
 }
 
-pub fn wglSwapIntervalEXT(_ctx: &mut Context, _interval: u32) -> u32 {
+// Wine: dlls/wined3d/swapchain.c swapchain_gl_set_swap_interval
+pub fn wglSwapIntervalEXT(_ctx: &mut Context, interval: u32) -> u32 {
+    crate::pace::note_wgl_swap_interval(interval as i32);
     1
 }
 

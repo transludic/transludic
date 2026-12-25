@@ -113,20 +113,32 @@ pub(crate) fn first_present_of(noted: &AtomicU64, device: u32, interval: u32) ->
 
 /// The interval this Present gets differs from the driver swap interval Wine sets.
 #[cfg(not(target_family = "wasm"))]
-fn note_interval_differs(interval: u32, vblank: bool) {
-    if !vblank {
-        if interval != INTERVAL_IMMEDIATE {
+fn note_interval_differs(interval: u32, vblank: bool, capped: bool) {
+    if interval == INTERVAL_IMMEDIATE {
+        if capped {
+            static CAP_IMMEDIATE_NOTED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !CAP_IMMEDIATE_NOTED.load(Ordering::Relaxed)
+                && !CAP_IMMEDIATE_NOTED.swap(true, Ordering::Relaxed)
+            {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "d3d9",
+                    "Present: D3DPRESENT_INTERVAL_IMMEDIATE is still paced by the frame cap (Wine: swap interval 0)"
+                );
+            }
+        } else if vblank {
             crate::faked::faked!(
                 kind: "differs",
                 "d3d9",
-                "Present: PresentationInterval not waited for (headless or THESEUS_VSYNC=0: no vblank; Wine: the driver's swap interval)"
+                "Present: D3DPRESENT_INTERVAL_IMMEDIATE still waits for the host's vsync (Wine: swap interval 0)"
             );
         }
-    } else if interval == INTERVAL_IMMEDIATE {
+    } else if !vblank {
         crate::faked::faked!(
             kind: "differs",
             "d3d9",
-            "Present: D3DPRESENT_INTERVAL_IMMEDIATE still waits for the host's vsync (Wine: swap interval 0)"
+            "Present: PresentationInterval not waited for (headless or THESEUS_VSYNC=0: no vblank; Wine: the driver's swap interval)"
         );
     } else if refreshes(interval) > 1 && !interval_pacing() {
         crate::faked::faked!(
@@ -172,8 +184,10 @@ pub fn before_show(ctx: &mut Context, device: u32, interval: u32, hz: u32) {
         static NOTED: AtomicU64 = AtomicU64::new(u64::MAX);
         let cap = host::refresh::frame_cap_period_ns();
         let vb = vblank();
-        if first_present_of(&NOTED, device, interval) {
-            note_interval_differs(interval, vb);
+        if first_present_of(&NOTED, device, interval)
+            || (interval == INTERVAL_IMMEDIATE && cap != 0)
+        {
+            note_interval_differs(interval, vb, cap != 0);
         }
         // Opt-in PresentationInterval TWO..FOUR pacing (skipped when explicitly uncapped).
         let n = if vb

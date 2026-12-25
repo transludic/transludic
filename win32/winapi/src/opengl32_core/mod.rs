@@ -494,10 +494,13 @@ pub fn wglGetPixelFormatAttribivARB(
     true
 }
 
+// Wine: dlls/wined3d/swapchain.c swapchain_gl_set_swap_interval
 #[win32_derive::dllexport]
 pub fn wglSwapIntervalEXT(_ctx: &mut Context, interval: i32) -> bool {
-    // Frames are paced by the page (and natively not at all): kept for the query.
+    // On the web frames are paced by the page; natively SwapBuffers paces to the display's
+    // refresh rate (when known) or THESEUS_MAX_FPS via pace::before_present: kept for the query.
     SWAP_INTERVAL.set(interval);
+    crate::pace::note_wgl_swap_interval(interval);
     true
 }
 
