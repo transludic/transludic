@@ -38,6 +38,7 @@ pub fn owner_conflict(h: u32, tid: u32) -> bool {
 }
 
 /// Whether `h` is a live context anywhere in the process.
+#[cfg(test)]
 pub fn exists_global(h: u32) -> bool {
     with_owners(|m| m.contains_key(&h))
 }
@@ -177,17 +178,6 @@ pub fn release() -> bool {
     } else {
         false
     }
-}
-
-/// Whether WGL contexts have been created on this thread, yet none is currently active
-/// (after wglMakeCurrent(NULL, NULL) or deleting the current context).
-pub fn released() -> bool {
-    any() && with(|r| r.current.is_none())
-}
-
-/// Whether a context is current; GL calls without one are no-ops (Wine: dlls/opengl32/wgl.c).
-pub fn check_current() -> bool {
-    !released() || crate::opengl32_core::active() || crate::gl::active()
 }
 
 /// Objects were made or deleted in the loaded share group.

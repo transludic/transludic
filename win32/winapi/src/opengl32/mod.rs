@@ -742,6 +742,17 @@ pub(crate) fn create_context(_ctx: &mut Context, hdc: Option<u32>) -> u32 {
         crate::gl::create(w, h);
         return HGLRC;
     }
+    if let Some(hdc) = hdc {
+        if !dc_usable(hdc) {
+            crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+            return 0;
+        }
+        // Wine: win32u/opengl.c create_context: a DC without a pixel format.
+        if pixelformat::get(hdc) == 0 {
+            crate::kernel32::set_last_error(2000); // ERROR_INVALID_PIXEL_FORMAT
+            return 0;
+        }
+    }
     let made = GL.with_borrow_mut(|g| {
         if g.is_none() {
             match create_renderer() {
@@ -755,17 +766,6 @@ pub(crate) fn create_context(_ctx: &mut Context, hdc: Option<u32>) -> u32 {
     // wglCreateContextAttribsARB, alloc_client_context).
     if !made {
         return 0;
-    }
-    if let Some(hdc) = hdc {
-        if !dc_usable(hdc) {
-            crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
-            return 0;
-        }
-        // Wine: win32u/opengl.c create_context: a DC without a pixel format.
-        if pixelformat::get(hdc) == 0 {
-            crate::kernel32::set_last_error(2000); // ERROR_INVALID_PIXEL_FORMAT
-            return 0;
-        }
     }
     contexts::create()
 }

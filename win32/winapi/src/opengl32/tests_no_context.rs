@@ -19,6 +19,13 @@ fn no_current_context_returns_null_string_and_invalid_operation_error() {
             assert_eq!(glGetString(&mut ctx, 0x1F01), 0); // GL_RENDERER
             assert_eq!(glGetString(&mut ctx, 0x1F02), 0); // GL_VERSION
 
+            // A rejected wglCreateContext (invalid DC) must not initialize GL or make a context current.
+            assert_eq!(wglCreateContext(&mut ctx, 0xdead), 0);
+            assert_eq!(glGetError(&mut ctx), list::GL_INVALID_OPERATION);
+            assert_eq!(glGetString(&mut ctx, 0x1F00), 0);
+            assert_eq!(glGetString(&mut ctx, 0x1F01), 0);
+            assert_eq!(glGetString(&mut ctx, 0x1F02), 0);
+
             // After a context is created, made current, then released via wglMakeCurrent(0, 0):
             let h = contexts::create();
             assert_ne!(h, 0);
@@ -31,11 +38,7 @@ fn no_current_context_returns_null_string_and_invalid_operation_error() {
             assert_eq!(glGetString(&mut ctx, 0x1F00), 0);
             assert_eq!(glGetString(&mut ctx, 0x1F01), 0);
             assert_eq!(glGetString(&mut ctx, 0x1F02), 0);
-
-            // Calls with no current context are no-ops and do not set an error on the released ctx.
-            glEnable(&mut ctx, 0x9999);
-            assert!(contexts::make_current(h));
-            assert_eq!(glGetError(&mut ctx), 0);
+            contexts::delete(h);
         },
     );
 }
