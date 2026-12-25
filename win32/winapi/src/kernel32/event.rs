@@ -1307,18 +1307,22 @@ pub(super) fn note_xproc_named_event() {
     );
 }
 
+/// Whether this process has created any named Event object (checked without taking `kernel32::lock()`
+/// when spawning a child, since `ResumeThread` starts suspended children while holding the lock).
+static HAS_NAMED_EVENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether this process currently holds any named Event object (checked when spawning a child).
 #[cfg(unix)]
 pub(super) fn has_named_event() -> bool {
-    let k = lock();
-    k.names
-        .values()
-        .any(|&h| k.objects.get(h).is_some_and(is_event))
+    HAS_NAMED_EVENT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn create_event(name: Option<String>, manual_reset: bool, initial_state: bool) -> HANDLE {
-    if name.is_some() && super::xproc::linked() {
-        note_xproc_named_event();
+    if name.is_some() {
+        HAS_NAMED_EVENT.store(true, std::sync::atomic::Ordering::Relaxed);
+        if super::xproc::linked() {
+            note_xproc_named_event();
+        }
     }
     named(name, is_event, || new_event(manual_reset, initial_state))
 }

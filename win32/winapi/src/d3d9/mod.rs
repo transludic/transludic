@@ -1170,6 +1170,7 @@ fn clip_plane_slot(index: u32) -> usize {
 fn new_stateblock(ctx: &mut Context, mut b: StateBlock, ty: u32, dev: u32) -> u32 {
     let device = if dev != 0 { dev } else { lock().device };
     b.device = device;
+    b.target_device = device;
     let sb = create(
         ctx,
         Kind::StateBlock,
@@ -1183,7 +1184,7 @@ fn new_stateblock(ctx: &mut Context, mut b: StateBlock, ty: u32, dev: u32) -> u3
     // handles that hold none).
     let mut st = lock();
     let old_owner = st.objects.get(&sb).map_or(0, |o| o.owner);
-    if device != 0 && old_owner != device {
+    if !st.d3d8 && device != 0 && old_owner != device {
         if let Some(o) = st.objects.get_mut(&sb) {
             o.owner = device;
         }
@@ -10861,7 +10862,13 @@ pub mod IDirect3DStateBlock9 {
         };
         let mut refs = Vec::new();
         let owner = st.objects.get(&this).map_or(0, |o| o.owner);
-        let dev = if owner != 0 { owner } else { b.device };
+        let dev = if owner != 0 {
+            owner
+        } else if b.target_device != 0 {
+            b.target_device
+        } else {
+            b.device
+        };
         b.capture(dev, &st, &mut refs);
         st.stateblocks.insert(this, b);
         drop(st);
@@ -10887,7 +10894,13 @@ pub mod IDirect3DStateBlock9 {
             return D3DERR_INVALIDCALL;
         };
         let owner = st.objects.get(&this).map_or(0, |o| o.owner);
-        let dev = if owner != 0 { owner } else { b.device };
+        let dev = if owner != 0 {
+            owner
+        } else if b.target_device != 0 {
+            b.target_device
+        } else {
+            b.device
+        };
         let mut refs = Vec::new();
         let changed = b.apply(dev, &mut st, &mut refs);
         st.stateblocks.insert(this, b);

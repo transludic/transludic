@@ -77,6 +77,18 @@ impl Window {
         })
     }
 
+    pub fn try_ensure_pixels(&mut self, ctx: &mut Context) -> Option<u32> {
+        if let Some(p) = self.pixels {
+            return Some(p);
+        }
+        let len = self.width.checked_mul(self.height)?.checked_mul(4)?;
+        let addr = kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, len)?;
+        self.pixels = Some(addr);
+        Some(addr)
+    }
+
     pub fn flush(&mut self, ctx: &mut Context) {
         if self.width == 0 || self.height == 0 {
             return;
@@ -1636,7 +1648,14 @@ pub(crate) fn new_window_dc(ctx: &mut Context, hwnd: u32) -> HDC {
         return hdc;
     };
     let mut window = window.borrow_mut();
-    let pixels = window.ensure_pixels(ctx);
+    let Some(pixels) = window.try_ensure_pixels(ctx) else {
+        drop(window);
+        let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+        if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
+            dc.hwnd = hwnd;
+        }
+        return hdc;
+    };
     let bitmap = gdi32::Bitmap::new_simple(window.width, window.height, pixels);
     let mut lock = gdi32::lock();
     let (hbitmap, bitmap) = lock.new_bitmap_handle(bitmap);
@@ -1676,7 +1695,9 @@ pub(crate) fn refresh_window_dc(ctx: &mut Context, hdc: HDC, hwnd: u32) {
     let Some((display, w, h, px)) = current else {
         return;
     };
-    let pixels = window.ensure_pixels(ctx);
+    let Some(pixels) = window.try_ensure_pixels(ctx) else {
+        return;
+    };
     if !display && w == window.width && h == window.height && px == pixels {
         return;
     }

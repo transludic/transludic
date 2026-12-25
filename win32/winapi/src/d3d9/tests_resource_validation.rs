@@ -213,8 +213,9 @@ fn resource_creation_locking_and_rt_validation() {
             assert_eq!(ctx.memory.read::<u32>(LR + 8), 0);
             IDirect3DVolumeTexture9::Release(ctx, vol_def);
 
-            // Non-depth format rejected by CreateDepthStencilSurface; depth format rejected by
-            // CreateTexture.
+            // Non-depth format rejected by CreateDepthStencilSurface; depth format allowed in
+            // D3DPOOL_DEFAULT CreateTexture (R16, Wine tests/device.c test_resource_access) and
+            // rejected in D3DPOOL_MANAGED.
             ctx.memory.write::<u32>(OUT, 0xdead_beef);
             assert_eq!(
                 IDirect3DDevice9::CreateDepthStencilSurface(
@@ -242,6 +243,23 @@ fn resource_creation_locking_and_rt_validation() {
                     0,
                     D3DFMT_D24S8,
                     D3DPOOL_DEFAULT,
+                    OUT,
+                    0
+                ),
+                S_OK
+            );
+            let dtex = ctx.memory.read::<u32>(OUT);
+            IDirect3DTexture9::Release(ctx, dtex);
+            assert_eq!(
+                IDirect3DDevice9::CreateTexture(
+                    ctx,
+                    dev,
+                    16,
+                    16,
+                    1,
+                    0,
+                    D3DFMT_D24S8,
+                    D3DPOOL_MANAGED,
                     OUT,
                     0
                 ),

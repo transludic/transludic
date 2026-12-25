@@ -315,8 +315,11 @@ pub struct StateBlock {
     /// Capture updates stream offsets (Wine: changed.store_stream_offset): a recorded block's
     /// do; a created one's only at creation.
     pub store_stream_offset: bool,
-    /// The device the block holds a reference on (0 for a recording, which holds none).
+    /// The device the block holds a reference on (0 for a recording, or after d3d8 drops it).
     pub device: u32,
+    /// Unowned device handle this block belongs to (preserved for Capture/Apply even after d3d8
+    /// clears `device`).
+    pub target_device: u32,
 }
 
 impl StateBlock {
