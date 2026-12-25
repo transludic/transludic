@@ -1904,7 +1904,7 @@ pub fn glBitmap(_ctx: &mut Context, a0: i32, a1: i32, a2: f32, a3: f32, a4: f32,
 // Mesa: mesa/main/drawpix.c _mesa_DrawPixels
 #[win32_derive::dllexport]
 pub fn glDrawPixels(ctx: &mut Context, width: i32, height: i32, format: u32, ty: u32, pixels: u32) {
-    if crate::gl::active() || crate::opengl32_core::active() {
+    if crate::opengl32_core::active() {
         if list::save(move |c| glDrawPixels(c, width, height, format, ty, pixels))
             || !list::outside_begin_end()
         {
@@ -1912,7 +1912,7 @@ pub fn glDrawPixels(ctx: &mut Context, width: i32, height: i32, format: u32, ty:
         }
         crate::faked::faked!(
             "opengl32",
-            "glDrawPixels on the compatibility or core front: nothing is drawn (GL 1.1 spec 3.6.4)"
+            "glDrawPixels on the core front: nothing is drawn (GL 1.1 spec 3.6.4)"
         );
         return;
     }
@@ -1949,16 +1949,25 @@ fn draw_pixels_image(
     if pixels == 0 {
         return None;
     }
-    if width > front::MAX_TEXTURE_SIZE || height > front::MAX_TEXTURE_SIZE {
-        // Known gap: the rectangle is drawn as one GLES texture, at most GL_MAX_TEXTURE_SIZE
-        // (2048) on a side; Mesa draws any size in tiles (st_cb_drawpixels.c).
+    let max_tex = if crate::gl::active() {
+        4096
+    } else {
+        front::MAX_TEXTURE_SIZE
+    };
+    if width > max_tex || height > max_tex {
+        // Known gap: the rectangle is drawn as one texture, at most GL_MAX_TEXTURE_SIZE
+        // on a side; Mesa draws any size in tiles (st_cb_drawpixels.c).
         crate::faked::faked!(
             "opengl32",
-            "glDrawPixels wider or taller than 2048 pixels on the GL 1.x front: nothing is drawn"
+            "glDrawPixels wider or taller than GL_MAX_TEXTURE_SIZE: nothing is drawn"
         );
         return None;
     }
-    let (align, store) = front::unpack_store();
+    let (align, store) = if crate::gl::active() {
+        crate::gl::exports::unpack_store()
+    } else {
+        front::unpack_store()
+    };
     let (w, h) = (width as u32, height as u32);
     let Some((_, _, total)) = unpack::layout(w, h, format, ty, align, &store) else {
         list::error(list::GL_INVALID_VALUE);
@@ -1991,7 +2000,11 @@ fn draw_pixels_run(width: i32, height: i32, format: u32, ty: u32, image: Option<
         return;
     }
     if let Some(rgba) = image {
-        front::draw_pixels(width, height, rgba);
+        if crate::gl::active() {
+            crate::gl::exports::draw_pixels(width, height, rgba);
+        } else {
+            front::draw_pixels(width, height, rgba);
+        }
     }
 }
 

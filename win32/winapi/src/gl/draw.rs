@@ -384,6 +384,279 @@ impl Front {
         self.draw(mem, mode, None, 0, verts.len() as u32, Some(verts));
     }
 
+    /// glDrawPixels (GL 1.1 spec 3.6.4): upload `rgba` (bottom row first) to an internal 2D
+    /// texture and draw a full-window-viewport textured quad at the current raster position and
+    /// pixel zoom, honoring scissor, alpha test, stencil, depth, blend and color mask.
+    /// Mesa: state_tracker/st_cb_drawpixels.c draws a textured quad the same way.
+    pub fn draw_pixels(&mut self, w: i32, h: i32, rgba: &[u8]) {
+        if !self.st.raster_valid || w <= 0 || h <= 0 {
+            return;
+        }
+        let (uw, uh) = (w as u32, h as u32);
+        let [x0, y0, rz, _] = self.st.raster_pos;
+        let [zx, zy] = self.st.pixel_zoom;
+        let (x1, y1) = (x0 + w as f32 * zx, y0 + h as f32 * zy);
+        if x1 == x0 || y1 == y0 {
+            return;
+        }
+        let (tex, view) = match self.pixels_tex {
+            Some((pw, ph, t, v)) if pw == uw && ph == uh => (t, v),
+            old => {
+                if let Some((_, _, t, v)) = old {
+                    self.core.flush_run();
+                    self.core.emit(Op::Destroy, &[v]);
+                    self.core.emit(Op::Destroy, &[t]);
+                }
+                let t = self.core.rec.create(
+                    K::Texture,
+                    &format!(
+                        r#"{{"w":{uw},"h":{uh},"d":1,"levels":1,"format":"rgba8unorm","dim":"2d","usage":{},"label":"gl draw_pixels"}}"#,
+                        TEX_USAGE_BINDING | TEX_USAGE_COPY_DST
+                    ),
+                );
+                let v = self.core.rec.create(
+                    K::View,
+                    &format!(r#"{{"tex":{t},"dim":"2d","mip":0,"mips":1,"layer":0,"layers":1}}"#),
+                );
+                self.pixels_tex = Some((uw, uh, t, v));
+                (t, v)
+            }
+        };
+        if self.core.used_tex.contains(&tex) {
+            self.core.submit();
+        }
+        self.core.emit_bytes(
+            Op::WriteTexture,
+            &[tex, 0, 0, 0, 0, uw, uh, 1, uw.saturating_mul(4), uh],
+            rgba,
+        );
+        self.core.count_write(rgba.len());
+
+        // Nearest, clamp-to-edge sampler.
+        let skey = [0u32, 0, 0, 2, 2, 2, 1, 1];
+        let samp = match self.samplers.get(&skey) {
+            Some(&s) => s,
+            None => {
+                let s = self.core.rec.create(
+                    K::Sampler,
+                    r#"{"mag":"nearest","min":"nearest","mip":"nearest","u":"clamp-to-edge","v":"clamp-to-edge","w":"clamp-to-edge","lodMin":0,"lodMax":0,"aniso":1}"#,
+                );
+                self.samplers.insert(skey, s);
+                s
+            }
+        };
+
+        let vs_key = ModKey::FfpVs(ffp::VsKey {
+            arrays: 1 | (1 << 8),
+            units: 1,
+            ..Default::default()
+        });
+        let mut pk_fs = ffp::PsKey {
+            alpha_func: alpha_code(&self.st),
+            ..Default::default()
+        };
+        pk_fs.targets[0] = 1;
+        let fs_key = ModKey::FfpFs(pk_fs);
+        let Some(vsm) = self.module(vs_key) else {
+            return;
+        };
+        let (vs_h, vs_size) = (vsm.h, vsm.size);
+        let Some(fsm) = self.module(fs_key) else {
+            return;
+        };
+        let (fs_h, fs_size) = (fsm.h, fsm.size);
+
+        let sig: Sig = vec![(0, 0, true)];
+        let (bgl, layout) = self.core.layout(&sig);
+        let entries = vec![(view, samp)];
+        let bg_key = (bgl, entries);
+        let bg1 = match self.core.bind_groups.get(&bg_key) {
+            Some(&b) => b,
+            None => {
+                let b = self.core.rec.create(
+                    K::BindGroup,
+                    &format!(r#"{{"layout":{bgl},"entries":[[0,{view}],[1,{samp}]]}}"#),
+                );
+                self.core.bind_groups.insert(bg_key, b);
+                b
+            }
+        };
+        self.core.used_tex.insert(tex);
+
+        let st = &self.st;
+        let swap_faces = st.front_face == 0x0900;
+        let stencil = st.stencil_test.then(|| {
+            let f = st.stencil[0];
+            let b = if st.stencil_two_side {
+                st.stencil[1]
+            } else {
+                f
+            };
+            let (f, b) = if swap_faces { (b, f) } else { (f, b) };
+            [
+                f.func,
+                f.fail,
+                f.zfail,
+                f.zpass,
+                b.func,
+                b.fail,
+                b.zfail,
+                b.zpass,
+                f.mask & 0xff,
+                f.write_mask & 0xff,
+            ]
+        });
+        let blend = st.blend.then(|| {
+            [
+                st.blend_eq[0],
+                st.blend_src[0],
+                st.blend_dst[0],
+                st.blend_eq[1],
+                st.blend_src[1],
+                st.blend_dst[1],
+            ]
+        });
+        let mask = st
+            .color_mask
+            .iter()
+            .enumerate()
+            .fold(0u8, |m, (i, &b)| m | (b as u8) << i);
+        let pipe_key = PipeKey {
+            layout,
+            vs: vs_h,
+            fs: fs_h,
+            buffers: vec![(32, vec![(0, "float32x4", 0), (8, "float32x4", 16)])],
+            topology: 3, // triangle-list
+            strip: 0,
+            cull: 0,
+            depth: Some((
+                st.depth_test && st.depth_mask,
+                if st.depth_test { st.depth_func } else { 0x0207 },
+            )),
+            stencil,
+            bias: (0, 0),
+            blend,
+            mask,
+        };
+        let p = self.pipeline(&pipe_key);
+
+        let (fw, fh) = (self.w.max(1) as f32, self.h.max(1) as f32);
+        let ndc = |v: f32, sz: f32| v * 2.0 / sz - 1.0;
+        let [lo, hi] = [
+            self.st.depth_range[0].clamp(0.0, 1.0),
+            self.st.depth_range[1].clamp(0.0, 1.0),
+        ];
+        let zc = if hi > lo {
+            ((rz - lo) * 2.0 / (hi - lo) - 1.0).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let (ax, ay, bx, by) = (ndc(x0, fw), ndc(y0, fh), ndc(x1, fw), ndc(y1, fh));
+        let verts: [[f32; 8]; 6] = [
+            [ax, ay, zc, 1.0, 0.0, 0.0, 0.0, 1.0],
+            [bx, ay, zc, 1.0, 1.0, 0.0, 0.0, 1.0],
+            [bx, by, zc, 1.0, 1.0, 1.0, 0.0, 1.0],
+            [ax, ay, zc, 1.0, 0.0, 0.0, 0.0, 1.0],
+            [bx, by, zc, 1.0, 1.0, 1.0, 0.0, 1.0],
+            [ax, by, zc, 1.0, 0.0, 1.0, 0.0, 1.0],
+        ];
+        let mut vbytes = Vec::with_capacity(6 * 32);
+        for v in &verts {
+            for f in v {
+                vbytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        self.room(vbytes.len() + 64);
+        let Some(voff) = self.core.scratch(&vbytes, 4) else {
+            return;
+        };
+
+        self.bind_targets();
+        let vp = [
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            fw.to_bits(),
+            fh.to_bits(),
+            lo.min(hi).to_bits(),
+            hi.max(lo).to_bits(),
+        ];
+        if self.core.cur.viewport != Some(vp) {
+            self.core.emit(Op::Viewport, &vp);
+            self.core.cur.viewport = Some(vp);
+        }
+        let (tw, th) = (self.w as i32, self.h as i32);
+        let sc = if self.st.scissor_test {
+            let [x, y, sw, sh] = self.st.scissor;
+            let sx0 = x.clamp(0, tw) as u32;
+            let sy0 = y.clamp(0, th) as u32;
+            let sx1 = (x.saturating_add(sw)).clamp(sx0 as i32, tw) as u32;
+            let sy1 = (y.saturating_add(sh)).clamp(sy0 as i32, th) as u32;
+            [sx0, sy0, sx1.saturating_sub(sx0), sy1.saturating_sub(sy0)]
+        } else {
+            [0, 0, self.w, self.h]
+        };
+        if self.core.cur.scissor != Some(sc) {
+            self.core.emit(Op::Scissor, &sc);
+            self.core.cur.scissor = Some(sc);
+        }
+        if self.core.cur.pipeline != p {
+            self.core.emit(Op::SetPipeline, &[p]);
+            self.core.cur.pipeline = p;
+        }
+        if self.core.cur.bg1 != bg1 {
+            self.core.emit(Op::SetBindGroup, &[1, bg1]);
+            self.core.cur.bg1 = bg1;
+        }
+        if stencil.is_some() {
+            let r = (self.st.stencil[0].reference & 0xff) as u32;
+            if self.core.cur.stencil_ref != Some(r) {
+                self.core.emit(Op::StencilRef, &[r]);
+                self.core.cur.stencil_ref = Some(r);
+            }
+        }
+        if let Some(b) = blend
+            && [b[1], b[2], b[4], b[5]]
+                .iter()
+                .any(|f| (0x8001..=0x8004).contains(f))
+        {
+            let c = bits4(self.st.blend_color);
+            if self.blend_sent.0 != c {
+                self.blend_sent = (c, self.blend_sent.1.wrapping_add(1));
+            }
+            let key = self.blend_sent.1;
+            if self.core.cur.blend != Some(key) {
+                self.core
+                    .emit(Op::BlendConstant, &bits4(self.st.blend_color));
+                self.core.cur.blend = Some(key);
+            }
+        }
+        let sb = self.core.scratch_buf;
+        self.core.set_vb(0, sb, voff);
+
+        let mut vb = vec![[0u32; 4]; vs_size as usize];
+        vb[0] = bits4([1.0, -1.0, 0.0, 0.0]);
+        vb[ffp::VB_COLOR as usize] = bits4([1.0, 1.0, 1.0, 1.0]);
+        for r in 0..4 {
+            vb[(ffp::VB_MVP as usize) + r] = bits4(row(&IDENTITY, r));
+            vb[(ffp::VB_MODELVIEW as usize) + r] = bits4(row(&IDENTITY, r));
+        }
+        let mut pb = vec![[0u32; 4]; fs_size.max(wgsl::PS_HEADER) as usize];
+        pb[0] = bits4([(self.st.alpha_ref.clamp(0.0, 1.0) * 255.0), 0.0, 0.0, 0.0]);
+        pb[ffp::PB_UNIT_CFG as usize] = bits4(ffp::pack_unit_cfg(&ffp::UnitCfg {
+            mode: ffp::ENV_REPLACE,
+            has_rgb: true,
+            has_alpha: true,
+            intensity: false,
+            ..Default::default()
+        }));
+        let vbase = self.core.block(vb, true);
+        let pbase = self.core.block(pb, false);
+        let did = self.core.hd.len() as u32;
+        self.core.hd.push([vbase, pbase, 0, 0]);
+        self.draws += 1;
+        self.core.draw_now(false, 6, 0, 0, did);
+    }
+
     /// Snapshot enabled client arrays for `indices` at display-list compile time (GL 1.1 spec 5.4).
     pub fn snapshot_vertices(&self, mem: &runtime::Memory, indices: &[u32]) -> Vec<ImmVertex> {
         if !self.st.vertex.enabled || indices.is_empty() {

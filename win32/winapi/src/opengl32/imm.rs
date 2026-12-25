@@ -1010,10 +1010,7 @@ pub fn glRasterPos4f(_ctx: &mut Context, x: f32, y: f32, z: f32, w: f32) {
         if list::save(move |c| glRasterPos4f(c, x, y, z, w)) || !list::outside_begin_end() {
             return;
         }
-        crate::faked::faked!(
-            "opengl32",
-            "glRasterPos on the compatibility front: no raster position"
-        );
+        crate::gl::exports::raster_pos(x, y, z, w);
         return;
     }
     raster_pos(x, y, z, w);

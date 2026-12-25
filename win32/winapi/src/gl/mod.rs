@@ -301,6 +301,8 @@ pub struct Front {
     pipelines: HashMap<PipeKey, H>,
     samplers: HashMap<[u32; 8], H>,
     dummies: [(H, H); DUMMY_DIMS],
+    /// Scratch 2D texture for glDrawPixels: (w, h, texture, view).
+    pixels_tex: Option<(u32, u32, H, H)>,
     bc: bool,
     /// The last blend constant and its number (draw.rs's blend key).
     blend_sent: ([u32; 4], u32),
@@ -488,6 +490,7 @@ impl Front {
             pipelines: HashMap::new(),
             samplers: HashMap::new(),
             dummies,
+            pixels_tex: None,
             bc,
             blend_sent: ([0; 4], 0),
             error: 0,
@@ -1677,6 +1680,9 @@ impl Front {
         gone.extend(self.core.bind_groups.drain().map(|(_, b)| b));
         gone.extend(self.pipelines.drain().map(|(_, p)| p));
         gone.extend(self.modules.drain().map(|(_, m)| m.h));
+        if let Some((_, _, tex, view)) = self.pixels_tex.take() {
+            gone.extend([view, tex]);
+        }
         for (t, v) in [self.back, self.depth, self.present] {
             gone.extend([v, t]);
         }

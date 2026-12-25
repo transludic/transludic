@@ -337,7 +337,15 @@ pub struct GlState {
     pub fp_env: Vec<[f32; 4]>,
     // Pixel store: unpack alignment, row length, skip pixels, skip rows; pack alignment.
     pub unpack: [i32; 4],
+    pub unpack_swap_bytes: bool,
     pub pack_alignment: i32,
+    // Raster position and pixel zoom (GL 1.1 spec 2.12, 3.6.4).
+    pub raster_pos: [f32; 4],
+    pub raster_valid: bool,
+    pub raster_color: [f32; 4],
+    pub raster_texcoord: [f32; 4],
+    pub raster_distance: f32,
+    pub pixel_zoom: [f32; 2],
 }
 
 impl GlState {
@@ -406,7 +414,14 @@ impl GlState {
             vp_env: vec![[0.0; 4]; 256],
             fp_env: vec![[0.0; 4]; 256],
             unpack: [4, 0, 0, 0],
+            unpack_swap_bytes: false,
             pack_alignment: 4,
+            raster_pos: [0.0, 0.0, 0.0, 1.0],
+            raster_valid: true,
+            raster_color: [1.0; 4],
+            raster_texcoord: [0.0, 0.0, 0.0, 1.0],
+            raster_distance: 0.0,
+            pixel_zoom: [1.0, 1.0],
         }
     }
 

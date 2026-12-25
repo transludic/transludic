@@ -153,6 +153,13 @@ fn get(f: &Front, pname: u32) -> Option<Vec<f32>> {
         0x0C22 => st.clear_color.to_vec(),
         0x0C23 => st.color_mask.iter().map(|&m| b(m)).collect(),
         0x0B00 => st.color.to_vec(),           // CURRENT_COLOR
+        0x0B04 => st.raster_color.to_vec(),    // CURRENT_RASTER_COLOR
+        0x0B06 => st.raster_texcoord.to_vec(), // CURRENT_RASTER_TEXTURE_COORDS
+        0x0B07 => st.raster_pos.to_vec(),      // CURRENT_RASTER_POSITION
+        0x0B08 => vec![b(st.raster_valid)],    // CURRENT_RASTER_POSITION_VALID
+        0x0B09 => vec![st.raster_distance],    // CURRENT_RASTER_DISTANCE
+        0x0D16 => vec![st.pixel_zoom[0]],      // ZOOM_X
+        0x0D17 => vec![st.pixel_zoom[1]],      // ZOOM_Y
         0x0B54 => vec![st.shade_model as f32], // SHADE_MODEL
         0x0B03 => st
             .units
@@ -1502,6 +1509,7 @@ pub fn glGetCompressedTexImageARB(_ctx: &mut Context, _target: u32, _level: u32,
 pub fn glPixelStorei(_ctx: &mut Context, pname: u32, param: u32) {
     let v = param as i32;
     w(|f| match pname {
+        0x0CF0 => f.st.unpack_swap_bytes = v != 0,
         0x0CF5 => f.st.unpack[0] = v,
         0x0CF2 => f.st.unpack[1] = v,
         0x0CF4 => f.st.unpack[2] = v,
@@ -1509,6 +1517,83 @@ pub fn glPixelStorei(_ctx: &mut Context, pname: u32, param: u32) {
         0x0D05 => f.st.pack_alignment = v,
         _ => {}
     })
+}
+
+/// Unpack alignment and store parameters for glDrawPixels (GL 1.2.1 table 3.1).
+/// Mesa: main/pixelstore.c.
+pub fn unpack_store() -> (u32, crate::opengl32::unpack::Store) {
+    with(|f| {
+        let [align, row_len, skip_px, skip_rows] = f.st.unpack;
+        (
+            align.max(1) as u32,
+            crate::opengl32::unpack::Store {
+                swap_bytes: f.st.unpack_swap_bytes,
+                row_length: row_len.max(0) as u32,
+                skip_pixels: skip_px.max(0) as u32,
+                skip_rows: skip_rows.max(0) as u32,
+            },
+        )
+    })
+    .unwrap_or((4, crate::opengl32::unpack::Store::default()))
+}
+
+/// OpenGL 1.1 spec 2.12 / Mesa: main/rastpos.c _mesa_RasterPos4f.
+pub fn raster_pos(x: f32, y: f32, z: f32, w_coord: f32) {
+    w(|f| {
+        let transform = |m: &M4, v: [f32; 4]| -> [f32; 4] {
+            std::array::from_fn(|r| {
+                m[r] * v[0] + m[4 + r] * v[1] + m[8 + r] * v[2] + m[12 + r] * v[3]
+            })
+        };
+        let eye = transform(f.st.mv(), [x, y, z, w_coord]);
+        let clip = transform(f.st.proj(), eye);
+        let [cx, cy, cz, cw] = clip;
+        let inside = cw > 0.0 && [cx, cy, cz].iter().all(|c| -cw <= *c && *c <= cw);
+        let user_clipped = (0..6u8).any(|i| {
+            (f.st.clip_mask & (1u8 << i)) != 0 && {
+                let p = f.st.clip_planes[i as usize];
+                f64::from(eye[0]) * p[0]
+                    + f64::from(eye[1]) * p[1]
+                    + f64::from(eye[2]) * p[2]
+                    + f64::from(eye[3]) * p[3]
+                    < 0.0
+            }
+        });
+        if !inside || user_clipped {
+            f.st.raster_valid = false;
+            return;
+        }
+        let [vx, vy, vw, vh] = f.st.viewport;
+        let [n, fr] = [
+            f.st.depth_range[0].clamp(0.0, 1.0),
+            f.st.depth_range[1].clamp(0.0, 1.0),
+        ];
+        let (xd, yd, zd) = (cx / cw, cy / cw, cz / cw);
+        let tc = transform(
+            f.st.units[0].matrix.last().unwrap_or(&IDENTITY),
+            f.st.units[0].texcoord,
+        );
+        f.st.raster_pos = [
+            (xd + 1.0) * vw as f32 / 2.0 + vx as f32,
+            (yd + 1.0) * vh as f32 / 2.0 + vy as f32,
+            (fr - n) / 2.0 * zd + (n + fr) / 2.0,
+            cw,
+        ];
+        f.st.raster_valid = true;
+        f.st.raster_distance = (eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2]).sqrt();
+        f.st.raster_color = f.st.color;
+        f.st.raster_texcoord = tc;
+    });
+}
+
+/// OpenGL 1.1 spec 3.6.4 / Mesa: main/pixel.c _mesa_PixelZoom.
+pub fn pixel_zoom(xfactor: f32, yfactor: f32) {
+    w(|f| f.st.pixel_zoom = [xfactor, yfactor]);
+}
+
+/// OpenGL 1.1 spec 3.6.4 / Mesa: main/drawpix.c _mesa_DrawPixels.
+pub fn draw_pixels(width: i32, height: i32, rgba: &[u8]) {
+    w(|f| f.draw_pixels(width, height, rgba));
 }
 
 // ---- Texture environment and coordinate generation.
@@ -2049,3 +2134,7 @@ mod tests_fog;
 #[cfg(test)]
 #[path = "tests_shade_model.rs"]
 mod tests_shade_model;
+
+#[cfg(test)]
+#[path = "tests_draw_pixels.rs"]
+mod tests_draw_pixels;

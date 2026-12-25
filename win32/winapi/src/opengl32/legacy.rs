@@ -421,6 +421,10 @@ pub fn glPixelZoom(_ctx: &mut Context, xfactor: f32, yfactor: f32) {
     if list::save(move |c| glPixelZoom(c, xfactor, yfactor)) || !list::outside_begin_end() {
         return;
     }
+    if crate::gl::active() {
+        crate::gl::exports::pixel_zoom(xfactor, yfactor);
+        return;
+    }
     if other_front("glPixelZoom") {
         return;
     }
