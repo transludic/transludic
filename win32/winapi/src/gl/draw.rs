@@ -249,6 +249,123 @@ pub(crate) fn expand_flat(mode: u32, verts: &[ImmVertex]) -> Option<(u32, Vec<Im
     }
 }
 
+/// Expand polygon/triangle primitives into non-indexed `TRIANGLES` and clip against enabled
+/// eye-space user clip planes (Sutherland-Hodgman, GL 1.1 spec 2.11).
+pub(crate) fn clip_triangles_compat(
+    mode: u32,
+    verts: &[ImmVertex],
+    mv: &M4,
+    clip_mask: u8,
+    planes: &[[f64; 4]; 6],
+) -> Option<Vec<ImmVertex>> {
+    let mut tris: Vec<ImmVertex> = Vec::new();
+    match mode {
+        e::TRIANGLES => {
+            for t in verts.chunks_exact(3) {
+                tris.extend_from_slice(t);
+            }
+        }
+        e::TRIANGLE_STRIP => {
+            for (i, w) in verts.windows(3).enumerate() {
+                if i & 1 == 0 {
+                    tris.extend_from_slice(&[w[0], w[1], w[2]]);
+                } else {
+                    tris.extend_from_slice(&[w[1], w[0], w[2]]);
+                }
+            }
+        }
+        e::TRIANGLE_FAN | e::POLYGON => {
+            if let Some(&first) = verts.first() {
+                for w in verts.get(1..).unwrap_or(&[]).windows(2) {
+                    tris.extend_from_slice(&[first, w[0], w[1]]);
+                }
+            }
+        }
+        e::QUADS => {
+            for q in verts.chunks_exact(4) {
+                tris.extend_from_slice(&[q[0], q[1], q[2], q[0], q[2], q[3]]);
+            }
+        }
+        e::QUAD_STRIP => {
+            let mut i = 0usize;
+            while i.saturating_add(3) < verts.len() {
+                if let (Some(&v0), Some(&v1), Some(&v2), Some(&v3)) = (
+                    verts.get(i),
+                    verts.get(i + 1),
+                    verts.get(i + 2),
+                    verts.get(i + 3),
+                ) {
+                    tris.extend_from_slice(&[v0, v1, v3, v0, v3, v2]);
+                }
+                i = i.saturating_add(2);
+            }
+        }
+        _ => return None,
+    }
+    let mut out = Vec::with_capacity(tris.len());
+    let mut poly: Vec<ImmVertex> = Vec::with_capacity(9);
+    let mut next: Vec<ImmVertex> = Vec::with_capacity(9);
+    for tri in tris.chunks_exact(3) {
+        poly.clear();
+        poly.extend_from_slice(tri);
+        for (pi, plane) in planes.iter().enumerate() {
+            if clip_mask & (1u8 << pi) == 0 {
+                continue;
+            }
+            if poly.len() < 3 {
+                poly.clear();
+                break;
+            }
+            let dist = |v: &ImmVertex| -> f64 {
+                let mut eye = [0.0f64; 4];
+                for r in 0..4 {
+                    eye[r] = f64::from(mv[r]) * f64::from(v[0])
+                        + f64::from(mv[4 + r]) * f64::from(v[1])
+                        + f64::from(mv[8 + r]) * f64::from(v[2])
+                        + f64::from(mv[12 + r]) * f64::from(v[3]);
+                }
+                eye[0] * plane[0] + eye[1] * plane[1] + eye[2] * plane[2] + eye[3] * plane[3]
+            };
+            next.clear();
+            let n = poly.len();
+            for i in 0..n {
+                let a = poly[i];
+                let b = poly[(i + 1) % n];
+                let da = dist(&a);
+                let db = dist(&b);
+                let ina = da >= 0.0;
+                let inb = db >= 0.0;
+                if ina {
+                    next.push(a);
+                }
+                if ina != inb {
+                    let denom = da - db;
+                    let t = if denom != 0.0 {
+                        (da / denom).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.5
+                    };
+                    let mut m: ImmVertex = [0.0; 4 + 4 + 4 + 4 * UNITS];
+                    for k in 0..m.len() {
+                        m[k] = a[k] + t * (b[k] - a[k]);
+                    }
+                    next.push(m);
+                }
+            }
+            std::mem::swap(&mut poly, &mut next);
+        }
+        if poly.len() >= 3 {
+            let p0 = poly[0];
+            for w in poly[1..].windows(2) {
+                out.push(p0);
+                out.push(w[0]);
+                out.push(w[1]);
+            }
+        }
+    }
+    Some(out)
+}
+
 fn topology(mode: u32, n: usize) -> (u8, Option<Vec<u32>>) {
     let n32 = n as u32;
     match mode {
@@ -1053,7 +1170,7 @@ impl Front {
         count: u32,
         imm: Option<&[ImmVertex]>,
     ) {
-        self.draw_inner(mem, mode, indices, first, count, imm, true);
+        self.draw_inner(mem, mode, indices, first, count, imm, true, true);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1066,6 +1183,7 @@ impl Front {
         count: u32,
         imm: Option<&[ImmVertex]>,
         allow_flat: bool,
+        allow_clip: bool,
     ) {
         if self.st.cull && self.st.cull_face == 0x0408 && mode >= e::TRIANGLES {
             return; // FRONT_AND_BACK culls every polygon
@@ -1106,6 +1224,44 @@ impl Front {
                         0,
                         flat_verts.len() as u32,
                         Some(&flat_verts),
+                        false,
+                        allow_clip,
+                    );
+                }
+                return;
+            }
+        }
+        // User clip planes on polygon primitives (GL 1.1 spec 2.11): clip triangle geometry in
+        // eye space before rasterization so boundary pixels obey exact rasterization tie-breaking.
+        if allow_clip && self.st.clip_mask != 0 && !self.st.vertex_program && mode >= e::TRIANGLES {
+            let owned;
+            let src: &[ImmVertex] = match imm {
+                Some(v) => v,
+                None => {
+                    let idxs: Vec<u32> = match &indices {
+                        Some(ix) => ix.clone(),
+                        None => (0..count).map(|i| first.wrapping_add(i)).collect(),
+                    };
+                    owned = self.snapshot_vertices(mem, &idxs);
+                    &owned
+                }
+            };
+            if let Some(clipped) = clip_triangles_compat(
+                mode,
+                src,
+                self.st.mv(),
+                self.st.clip_mask,
+                &self.st.clip_planes,
+            ) {
+                if !clipped.is_empty() {
+                    self.draw_inner(
+                        mem,
+                        e::TRIANGLES,
+                        None,
+                        0,
+                        clipped.len() as u32,
+                        Some(&clipped),
+                        false,
                         false,
                     );
                 }
@@ -1663,10 +1819,11 @@ impl Front {
             }
             _ => {}
         }
+        let frag_clip_mask = if allow_clip { self.st.clip_mask } else { 0 };
         let mut pb = vec![[0u32; 4]; fs_size.max(wgsl::PS_HEADER) as usize];
         pb[0] = bits4([
             (self.st.alpha_ref.clamp(0.0, 1.0) * 255.0),
-            self.st.clip_mask as f32,
+            frag_clip_mask as f32,
             0.0,
             0.0,
         ]);

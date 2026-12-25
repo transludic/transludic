@@ -671,15 +671,19 @@ impl Gl {
                 clip_mask |= 1 << i;
             }
         }
-        let mut clip0 = [0f32; 16];
-        let mut clip1 = [0f32; 16];
+        // Clip triangle geometry against enabled user clip planes in eye space before
+        // rasterization (GL 1.1 spec 2.11) so exact boundary edges obey rasterization
+        // tie-breaking identically to polygons placed on the clip boundary.
         if clip_mask != 0 {
+            let mv = self.matrices.m[MODELVIEW];
             let planes = self.legacy.clip_planes();
-            for i in 0..4 {
-                clip0[i * 4..i * 4 + 4].copy_from_slice(&planes[i]);
+            let mut clipped = Vec::with_capacity(self.pending.len());
+            for tri in self.pending.chunks_exact(3) {
+                clip_triangle_gl1(tri, &mv, clip_mask, &planes, &mut clipped);
             }
-            for i in 0..2 {
-                clip1[i * 4..i * 4 + 4].copy_from_slice(&planes[4 + i]);
+            self.pending = clipped;
+            if self.pending.is_empty() {
+                return;
             }
         }
         let d = Draw {
@@ -694,9 +698,9 @@ impl Gl {
             alpha_ref: self.alpha_ref,
             fog: self.fog_uniform(),
             mv: self.matrices.m[MODELVIEW],
-            clip_mask,
-            clip0,
-            clip1,
+            clip_mask: 0,
+            clip0: [0.; 16],
+            clip1: [0.; 16],
         };
         // Any matrix change flushes first, so the texture matrix applies to the whole batch.
         if let Some(t) = self.matrices.texture() {
@@ -2050,6 +2054,69 @@ fn transform(m: &[f32; 16], v: [f32; 4]) -> [f32; 4] {
         row([m[2], m[6], m[10], m[14]]),
         row([m[3], m[7], m[11], m[15]]),
     ]
+}
+
+/// Sutherland-Hodgman clip of one triangle against enabled eye-space user clip planes
+/// (GL 1.1 spec 2.11). Interpolates homogeneous vertex coordinates and attributes linearly.
+fn clip_triangle_gl1(
+    tri: &[Vertex],
+    mv: &[f32; 16],
+    clip_mask: i32,
+    planes: &[[f32; 4]; 6],
+    out: &mut Vec<Vertex>,
+) {
+    let mut poly: Vec<Vertex> = tri.to_vec();
+    let mut next: Vec<Vertex> = Vec::with_capacity(9);
+    for (pi, plane) in planes.iter().enumerate() {
+        if clip_mask & (1 << pi) == 0 {
+            continue;
+        }
+        if poly.len() < 3 {
+            return;
+        }
+        let dist = |v: &Vertex| -> f64 {
+            let e = transform(mv, [v[0], v[1], v[2], v[3]]);
+            f64::from(e[0]) * f64::from(plane[0])
+                + f64::from(e[1]) * f64::from(plane[1])
+                + f64::from(e[2]) * f64::from(plane[2])
+                + f64::from(e[3]) * f64::from(plane[3])
+        };
+        next.clear();
+        let n = poly.len();
+        for i in 0..n {
+            let a = poly[i];
+            let b = poly[(i + 1) % n];
+            let da = dist(&a);
+            let db = dist(&b);
+            let ina = da >= 0.0;
+            let inb = db >= 0.0;
+            if ina {
+                next.push(a);
+            }
+            if ina != inb {
+                let denom = da - db;
+                let t = if denom != 0.0 {
+                    (da / denom).clamp(0.0, 1.0) as f32
+                } else {
+                    0.5
+                };
+                let mut m = [0.0f32; 10];
+                for k in 0..10 {
+                    m[k] = a[k] + t * (b[k] - a[k]);
+                }
+                next.push(m);
+            }
+        }
+        std::mem::swap(&mut poly, &mut next);
+    }
+    if poly.len() >= 3 {
+        let p0 = poly[0];
+        for w in poly[1..].windows(2) {
+            out.push(p0);
+            out.push(w[0]);
+            out.push(w[1]);
+        }
+    }
 }
 
 /// glRasterPos4f's work (GL 1.1 spec 2.12): the point is transformed as a vertex; clipped away,

@@ -2195,3 +2195,7 @@ mod tests_draw_pixels;
 #[cfg(test)]
 #[path = "tests_zs_read.rs"]
 mod tests_zs_read;
+
+#[cfg(test)]
+#[path = "tests_clip_geom.rs"]
+mod tests_clip_geom;
