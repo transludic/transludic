@@ -45,11 +45,8 @@ fn vis_rect_of(hdc: HDC, dce_cut: bool) -> Option<RECT> {
         return Some(full(sw, sh));
     }
     if hwnd != 0 {
-        // Window DCs query user32's window table (GIL-protected). gdi32::lock() was
-        // dropped above and no caller of vis_rect/mirror_width holds a rank >= 30 lock,
-        // so escalating to WINAPI_GIL (rank 20) here is rank-ordered while memory and
-        // display DCs stay completely off WINAPI_GIL.
-        let _gil = crate::gil::enter("gdi32 vis_rect_of");
+        // gdi32::lock() was dropped above so acquiring user32::lock() (rank 35)
+        // never nests under gdi32::STATE (rank 36).
         // GetClientRect's rectangle: the host window's follows its host size (a DirectDraw
         // display-mode change), not the window table's.
         let client = crate::user32::client_rect_of(crate::user32::HWND::from_raw(hwnd));
@@ -88,7 +85,6 @@ pub fn GetDCOrgEx(ctx: &mut Context, hdc: HDC, lpPoint: u32) -> bool {
     let (x, y) = if hwnd == 0 {
         (0, 0)
     } else {
-        let _gil = crate::gil::enter("gdi32 GetDCOrgEx");
         crate::user32::client_offset(hwnd).unwrap_or((0, 0))
     };
     let ptr = Ptr::<POINT>::new(lpPoint);

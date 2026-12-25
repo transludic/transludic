@@ -88,12 +88,16 @@ struct Lb {
     combo: u32,
 }
 
-thread_local! {
-    static LISTBOXES: std::cell::RefCell<HashMap<u32, Lb>> = std::cell::RefCell::new(HashMap::new());
+static LISTBOXES: std::sync::Mutex<Option<HashMap<u32, Lb>>> = std::sync::Mutex::new(None);
+
+fn lock_listboxes() -> std::sync::MutexGuard<'static, Option<HashMap<u32, Lb>>> {
+    LISTBOXES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn with<R>(hwnd: u32, f: impl FnOnce(&mut Lb) -> R) -> Option<R> {
-    LISTBOXES.with(|m| m.borrow_mut().get_mut(&hwnd).map(f))
+    lock_listboxes().as_mut()?.get_mut(&hwnd).map(f)
 }
 
 impl Lb {
@@ -624,7 +628,9 @@ fn create(ctx: &mut Context, hwnd: u32) {
         );
         lb.item_height = (mis[4] as i32).max(1);
     }
-    LISTBOXES.with(|m| m.borrow_mut().insert(hwnd, lb));
+    lock_listboxes()
+        .get_or_insert_with(HashMap::new)
+        .insert(hwnd, lb);
 }
 
 /// Add an item at `at` (-1: the end; None: sorted), sending WM_MEASUREITEM for a variable
@@ -648,11 +654,13 @@ fn insert(ctx: &mut Context, hwnd: u32, at: Option<i32>, l: u32, wide: bool) -> 
         Some(-1) => None,
         Some(i) => Some(i),
         None if sorted => {
-            let Some(lb) = LISTBOXES.with(|m| m.borrow_mut().remove(&hwnd)) else {
+            let Some(lb) = lock_listboxes().as_mut().and_then(|m| m.remove(&hwnd)) else {
                 return LB_ERR;
             };
             let p = lb.sorted_pos(ctx, hwnd, &text, data);
-            LISTBOXES.with(|m| m.borrow_mut().insert(hwnd, lb));
+            lock_listboxes()
+                .get_or_insert_with(HashMap::new)
+                .insert(hwnd, lb);
             Some(p)
         }
         None => None,
@@ -1209,7 +1217,9 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
                 combo::list_gone(combo, hwnd);
             }
             reset(ctx, hwnd);
-            LISTBOXES.with(|m| m.borrow_mut().remove(&hwnd));
+            if let Some(m) = lock_listboxes().as_mut() {
+                m.remove(&hwnd);
+            }
             controls::def(ctx, hwnd, msg, w, l, wide)
         }
         0x180 => insert(ctx, hwnd, None, l, wide), // LB_ADDSTRING

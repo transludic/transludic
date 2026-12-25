@@ -1,13 +1,12 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::sync::atomic::Ordering::Relaxed;
-use std::{cell::RefCell, rc::Rc};
 
 use runtime::*;
 
 use super::types::*;
 use crate::{
     RECT,
-    ddraw::{GUID, Palette, ddraw7, state},
+    ddraw::{GUID, Palette, State, ddraw7, lock},
     gdi32, kernel32,
     user32::{self, HWND},
 };
@@ -123,7 +122,7 @@ pub struct DirectDraw {
     /// (surface::update_lost_surfaces).
     pub deactivated: bool,
     pub bytes_per_pixel: u32,
-    pub window: Option<Rc<RefCell<user32::Window>>>,
+    pub window: Option<HWND>,
     /// Initialize has run, or the object came from DirectDrawCreate(Ex) (Wine: DDRAW_INITIALIZED;
     /// an object CoCreateInstance made starts without it).
     pub initialized: bool,
@@ -148,7 +147,7 @@ pub enum CreateMode {
 }
 
 impl DirectDraw {
-    pub fn set_cooperative_level(&mut self, _hwnd: HWND, flags: u32) {
+    pub fn set_cooperative_level(&mut self, _hwnd: HWND, flags: u32, window: Option<HWND>) {
         self.cooperative_level = flags;
         // Wine: ddraw_set_cooperative_level: exclusive_ddraw is the object that last asked for
         // DDSCL_EXCLUSIVE, cleared when that object leaves it.
@@ -159,7 +158,7 @@ impl DirectDraw {
         }
         // Before the program has a host window (Halo asks for DDSCL_NORMAL with no window, to
         // read the video memory), there is none to keep: the display stays the desktop's.
-        self.window = user32::state().window.borrow().clone();
+        self.window = window;
     }
 
     /// The display mode as (width, height, bytes per pixel): user32's (ChangeDisplaySettings'
@@ -212,64 +211,63 @@ impl SurfIface {
     }
 }
 
-/// The live surface `this` is an interface of, and which interface.
-pub fn surface_of(this: u32) -> Option<(Rc<RefCell<Surface>>, SurfIface)> {
-    let surfaces = state().surf.borrow();
-    let surface = surfaces.get(&this)?.clone();
-    let i = surface.borrow().ifaces.iter().position(|&a| a == this)?;
-    let iface = SurfIface::ALL.get(i).copied();
-    Some((surface, iface?))
+/// The live surface `this` is an interface of (its creation `addr`), and which interface.
+pub fn surface_of(this: u32) -> Option<(u32, SurfIface)> {
+    lock().surface_addr(this)
 }
 
 /// A new COM object for one interface of a surface (its methods' vtable), or None (logged as
 /// faked) when this program's layout gives that interface's methods no addresses.
 pub fn new_surface_iface(ctx: &mut Context, iface: SurfIface) -> Option<u32> {
     use crate::ddraw::{surface1::*, surface7::*};
-    let (vtable, methods) = unsafe {
-        match iface {
-            SurfIface::V1 => (
-                &mut *std::ptr::addr_of_mut!(IDirectDrawSurface::VTABLE),
-                IDirectDrawSurface::EXPORTS,
-            ),
-            SurfIface::V2 => (
-                &mut *std::ptr::addr_of_mut!(IDirectDrawSurface2::VTABLE),
-                IDirectDrawSurface2::EXPORTS,
-            ),
-            SurfIface::V3 => (
-                &mut *std::ptr::addr_of_mut!(IDirectDrawSurface3::VTABLE),
-                IDirectDrawSurface3::EXPORTS,
-            ),
-            SurfIface::V4 => (
-                &mut *std::ptr::addr_of_mut!(IDirectDrawSurface4::VTABLE),
-                IDirectDrawSurface4::EXPORTS,
-            ),
-            SurfIface::V7 => (
-                &mut *std::ptr::addr_of_mut!(IDirectDrawSurface7::VTABLE),
-                IDirectDrawSurface7::EXPORTS,
-            ),
-            SurfIface::Gamma => (
-                &mut *std::ptr::addr_of_mut!(IDirectDrawGammaControl::VTABLE),
-                IDirectDrawGammaControl::EXPORTS,
-            ),
-        }
+    let (vtable, methods) = match iface {
+        SurfIface::V1 => (
+            std::ptr::addr_of_mut!(IDirectDrawSurface::VTABLE),
+            IDirectDrawSurface::EXPORTS,
+        ),
+        SurfIface::V2 => (
+            std::ptr::addr_of_mut!(IDirectDrawSurface2::VTABLE),
+            IDirectDrawSurface2::EXPORTS,
+        ),
+        SurfIface::V3 => (
+            std::ptr::addr_of_mut!(IDirectDrawSurface3::VTABLE),
+            IDirectDrawSurface3::EXPORTS,
+        ),
+        SurfIface::V4 => (
+            std::ptr::addr_of_mut!(IDirectDrawSurface4::VTABLE),
+            IDirectDrawSurface4::EXPORTS,
+        ),
+        SurfIface::V7 => (
+            std::ptr::addr_of_mut!(IDirectDrawSurface7::VTABLE),
+            IDirectDrawSurface7::EXPORTS,
+        ),
+        SurfIface::Gamma => (
+            std::ptr::addr_of_mut!(IDirectDrawGammaControl::VTABLE),
+            IDirectDrawGammaControl::EXPORTS,
+        ),
     };
-    crate::com::try_new_object(ctx, "ddraw", vtable, methods).ok()
+    crate::com::try_new_object_ptr(ctx, "ddraw", vtable, methods).ok()
 }
 
-/// The COM pointer of `surface`'s interface `iface`, made on first use (QueryInterface,
+/// The COM pointer of `surf_addr`'s interface `iface`, made on first use (QueryInterface,
 /// GetAttachedSurface through another version).
-pub fn surface_iface(
-    ctx: &mut Context,
-    surface: &Rc<RefCell<Surface>>,
-    iface: SurfIface,
-) -> Option<u32> {
-    let have = surface.borrow().ifaces.at(iface);
+pub fn surface_iface(ctx: &mut Context, surf_addr: u32, iface: SurfIface) -> Option<u32> {
+    {
+        let st = lock();
+        let have = st.surface(surf_addr)?.ifaces.at(iface);
+        if have != 0 {
+            return Some(have);
+        }
+    }
+    let addr = new_surface_iface(ctx, iface)?;
+    let mut st = lock();
+    let s = st.surface_mut(surf_addr)?;
+    let have = s.ifaces.at(iface);
     if have != 0 {
         return Some(have);
     }
-    let addr = new_surface_iface(ctx, iface)?;
-    surface.borrow_mut().ifaces.set(iface, addr);
-    state().surf.borrow_mut().insert(addr, surface.clone());
+    s.ifaces.set(iface, addr);
+    st.surf_ifaces.insert(addr, surf_addr);
     Some(addr)
 }
 
@@ -277,10 +275,13 @@ pub fn surface_iface(
 /// ddraw_surface7_AddRef: the interface's own count goes up and is returned. (Not a live
 /// surface: 0.)
 pub fn surface_addref(this: u32) -> u32 {
-    let Some((surface, iface)) = surface_of(this) else {
+    let mut st = lock();
+    let Some((surf_addr, iface)) = st.surface_addr(this) else {
         return 0;
     };
-    let mut surface = surface.borrow_mut();
+    let Some(surface) = st.surface_mut(surf_addr) else {
+        return 0;
+    };
     surface.refs = surface.refs.saturating_add(1);
     let r = surface.iface_refs.at(iface).saturating_add(1);
     surface.iface_refs.set(iface, r);
@@ -301,7 +302,13 @@ pub fn surface_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32
     if riid == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
-    let Some((surface, iface)) = surface_of(this) else {
+    let Some((surf_addr, iface, created_by_7)) = ({
+        let st = lock();
+        st.surface_addr(this).and_then(|(a, iface)| {
+            let s = st.surface(a)?;
+            Some((a, iface, s.version == SurfIface::V7))
+        })
+    }) else {
         log::warn!("IDirectDrawSurface::QueryInterface({this:#x}): not a live surface");
         return DD::ERR_INVALIDOBJECT;
     };
@@ -325,14 +332,13 @@ pub fn surface_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32
         if name != Some("IID_IDirectDrawColorControl") {
             crate::faked::qi_refused(&ctx.memory, "ddraw", iface.name(), riid);
         }
-        let created_by_7 = surface.borrow().version == SurfIface::V7;
         return if created_by_7 || name == Some("IID_IDirectDrawColorControl") {
             DD::E_NOINTERFACE
         } else {
             DD::ERR_INVALIDPARAMS
         };
     };
-    let Some(addr) = surface_iface(ctx, &surface, want) else {
+    let Some(addr) = surface_iface(ctx, surf_addr, want) else {
         return DD::E_NOINTERFACE;
     };
     surface_addref(addr);
@@ -364,11 +370,14 @@ fn release_surface_as(ctx: &mut Context, addr: u32, force: bool) -> u32 {
     // Past the first surface: a chain member going with its root (`next`).
     let mut chained = false;
     while let Some(addr) = next.take() {
-        let (remaining, iface_left) = {
-            let Some((surface, iface)) = surface_of(addr) else {
+        let (surf_addr, remaining, iface_left) = {
+            let mut st = lock();
+            let Some((surf_addr, iface)) = st.surface_addr(addr) else {
                 break;
             };
-            let mut surface = surface.borrow_mut();
+            let Some(surface) = st.surface_mut(surf_addr) else {
+                break;
+            };
             if std::mem::take(&mut force) {
                 surface.refs = 1;
                 surface.iface_refs.0.fill(0);
@@ -398,44 +407,75 @@ fn release_surface_as(ctx: &mut Context, addr: u32, force: bool) -> u32 {
                 .at(iface)
                 .min(r.saturating_sub(chain_ref));
             surface.detach_extra.set(iface, extra);
-            (surface.refs, r)
+            (surf_addr, surface.refs, r)
         };
         result.get_or_insert(iface_left);
         if remaining > 0 {
             break;
         }
-        let Some(surface) = state().surf.borrow_mut().remove(&addr) else {
-            break;
-        };
-        crate::ddraw::flip_chain::detach_flip_members(ctx, &surface);
-        let mut surface = surface.borrow_mut();
-        for a in surface.ifaces.0 {
-            if a != 0 {
-                state().surf.borrow_mut().remove(&a);
+        crate::ddraw::flip_chain::detach_flip_members(ctx, surf_addr);
+        let (mut surface, dc, clear_primary, explicit_releases) = {
+            let mut st = lock();
+            let Some(mut surface) = st.remove_surface(surf_addr) else {
+                break;
+            };
+            // A DC still out goes with the surface (Wine: wined3d_texture_cleanup destroys the
+            // texture's DCs).
+            let dc = st
+                .surface_dcs
+                .iter()
+                .position(|&(s, _)| s == surface.addr)
+                .map(|at| st.surface_dcs.remove(at).1);
+            // The primary is gone: the window's GDI frames are shown again (Window::flush), unless
+            // another live surface still shows on that window (a second primary).
+            let clear_primary = match surface.target {
+                Target::Window(hwnd) => !st
+                    .surfaces
+                    .values()
+                    .any(|s| matches!(s.target, Target::Window(w) if w == hwnd)),
+                _ => false,
+            };
+            // Break the primary <-> attached cycle.
+            surface.primary = None;
+            if let Some(att_addr) = surface.attached.take() {
+                if let Some(att) = st.surface_mut(att_addr) {
+                    att.primary = None;
+                    next = Some(att.addr);
+                    force = att.desc.ddsCaps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL != 0;
+                    chained = true;
+                }
             }
-        }
-        // A DC still out goes with the surface (Wine: wined3d_texture_cleanup destroys the
-        // texture's DCs).
-        let dc = {
-            let mut dcs = SURFACE_DCS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let at = dcs.iter().position(|&(s, _)| s == surface.addr);
-            at.map(|at| dcs.remove(at).1)
+            for &f_addr in &surface.faces {
+                if let Some(f) = st.surface_mut(f_addr) {
+                    f.primary = None;
+                }
+            }
+            let gone_addr = surface.addr;
+            let mut explicit_releases = Vec::new();
+            for e_addr in surface.explicit.drain(..) {
+                let by = st.surface_mut(e_addr).and_then(|e| {
+                    match e.extra_parents.iter().position(|x| x.0 == gone_addr) {
+                        // A further render target of a Z-buffer: its own attachment goes.
+                        Some(i) => Some(e.extra_parents.remove(i).1),
+                        None => {
+                            e.primary = None;
+                            let by = e.attached_by.take();
+                            crate::ddraw::surface::promote_extra_parent(e);
+                            by
+                        }
+                    }
+                });
+                if let Some(by) = by {
+                    explicit_releases.push(by);
+                }
+            }
+            (surface, dc, clear_primary, explicit_releases)
         };
         if let Some(dc) = dc {
             gdi32::lock().release_dc(dc);
         }
-        // The primary is gone: the window's GDI frames are shown again (Window::flush), unless
-        // another live surface still shows on that window (a second primary).
-        if let Target::Window(window) = &surface.target {
-            let other = state().surf.borrow().values().any(|s| {
-                s.try_borrow()
-                    .is_ok_and(|s| matches!(&s.target, Target::Window(w) if Rc::ptr_eq(w, window)))
-            });
-            if !other {
-                window.borrow_mut().ddraw_primary = false;
-            }
+        if clear_primary {
+            user32::clear_ddraw_primary();
         }
         // Games recreate surfaces when changing screens, so returning the
         // pixels keeps the heap from growing without bound.
@@ -445,26 +485,16 @@ fn release_surface_as(ctx: &mut Context, addr: u32, force: bool) -> u32 {
             }
         }
         let private: Vec<_> = surface.private.drain().map(|(_, v)| v).collect();
-        let explicit: Vec<_> = surface.explicit.drain(..).collect();
-        let faces: Vec<_> = surface.faces.drain(..).collect();
+        let faces: Vec<u32> = surface.faces.drain(..).collect();
         if let Some(holder) = surface.holder.take() {
             ddraw_release(holder);
         }
         // A palette or clipper attached to the surface loses the surface's reference.
         if let Some(p) = surface.palette.take() {
-            crate::ddraw::palette::palette_unref(&p);
+            crate::ddraw::palette::palette_unref(p);
         }
         if let Some(clipper) = surface.clipper.take() {
             crate::ddraw::clipper::clipper_release(clipper);
-        }
-        // Break the primary <-> attached cycle, so the surfaces themselves are dropped.
-        surface.primary = None;
-        if let Some(attached) = surface.attached.take() {
-            let mut attached = attached.borrow_mut();
-            attached.primary = None;
-            next = Some(attached.addr);
-            force = attached.desc.ddsCaps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL != 0;
-            chained = true;
         }
         let gone_addr = surface.addr;
         drop(surface);
@@ -472,32 +502,12 @@ fn release_surface_as(ctx: &mut Context, addr: u32, force: bool) -> u32 {
         crate::d3dim::bridge::released(ctx, gone_addr);
         crate::ddraw::surface::drop_private_data(ctx, private);
         // A cube map's other faces (each with its mip chain) go with the root.
-        for f in faces {
-            let addr = {
-                let mut f = f.borrow_mut();
-                f.primary = None;
-                f.addr
-            };
-            release_surface_as(ctx, addr, true);
+        for f_addr in faces {
+            release_surface_as(ctx, f_addr, true);
         }
         // Explicitly attached surfaces lose the reference the attachment held.
-        for e in explicit {
-            let by = {
-                let mut e = e.borrow_mut();
-                match e.extra_parents.iter().position(|x| x.1 == gone_addr) {
-                    // A further render target of a Z-buffer: its own attachment goes.
-                    Some(i) => Some(e.extra_parents.remove(i).2),
-                    None => {
-                        e.primary = None;
-                        let by = e.attached_by.take();
-                        crate::ddraw::surface::promote_extra_parent(&mut e);
-                        by
-                    }
-                }
-            };
-            if let Some(by) = by {
-                release_surface(ctx, by);
-            }
+        for by in explicit_releases {
+            release_surface(ctx, by);
         }
     }
     result.unwrap_or(0)
@@ -615,16 +625,17 @@ pub fn create_surface_chain(
     outer: u32,
     iface: SurfIface,
     version: u32,
-) -> Result<Rc<RefCell<Surface>>, DD> {
+) -> Result<u32, DD> {
     if outer != 0 {
         return Err(DD::CLASS_E_NOAGGREGATION);
     }
     // Wine: dlls/ddraw/surface.c ddraw_surface_create: ddraw_update_lost_surfaces before the
     // new surface joins the list (this object's surfaces made before its mode change are lost).
-    if let Some(generation) = state().get_ddraw(this).map(|dd| dd.generation) {
+    let generation_opt = lock().get_ddraw(this).map(|dd| dd.generation);
+    if let Some(generation) = generation_opt {
         crate::ddraw::surface::update_lost_surfaces(generation);
     }
-    let Some((coop, mode, create_mode)) = state()
+    let Some((coop, mode, create_mode)) = lock()
         .get_ddraw(this)
         .map(|dd| (dd.cooperative_level, dd.display_mode(), dd.create_mode))
     else {
@@ -879,12 +890,15 @@ pub fn create_surface_chain(
     } else {
         0
     };
-    let mut dd = state().get_ddraw(this).ok_or(DD::ERR_INVALIDOBJECT)?;
-    if is_primary && dd.cooperative_level & crate::ddraw::methods::DDSCL_EXCLUSIVE != 0 {
-        // Wine: ddraw_surface_create resets the device to the current mode (d3d_mode).
-        dd.swapchain_mode = Some(crate::user32::display_mode());
-    }
-    let window = dd.window.clone();
+    let (window, generation) = {
+        let mut st = lock();
+        let dd = st.get_ddraw_mut(this).ok_or(DD::ERR_INVALIDOBJECT)?;
+        if is_primary && dd.cooperative_level & crate::ddraw::methods::DDSCL_EXCLUSIVE != 0 {
+            // Wine: ddraw_surface_create resets the device to the current mode (d3d_mode).
+            dd.swapchain_mode = Some(crate::user32::display_mode());
+        }
+        (dd.window, dd.generation)
+    };
     let params = SurfaceParams {
         iface,
         is_primary,
@@ -892,15 +906,17 @@ pub fn create_surface_chain(
         height: desc.dwHeight,
         bytes_per_pixel,
     };
-    drop(dd);
-    let Some(addr) = new_surface_iface(ctx, iface) else {
+    let Some(root_addr) = new_surface_iface(ctx, iface) else {
         return Err(DD::ERR_GENERIC);
     };
-    dd = state().get_ddraw(this).ok_or(DD::ERR_INVALIDOBJECT)?;
-    let root = dd.create_one_surface(addr, &params, window.clone());
-    drop(dd);
-    {
-        let mut r = root.borrow_mut();
+    let target = make_surface_target(&params, window);
+    let (root_src_ck, root_dst_ck) = {
+        let mut st = lock();
+        if st.get_ddraw(this).is_none() {
+            return Err(DD::ERR_INVALIDOBJECT);
+        }
+        create_one_surface(&mut st, generation, root_addr, &params, target);
+        let r = st.surface_mut(root_addr).ok_or(DD::ERR_INVALIDOBJECT)?;
         r.desc = desc.clone();
         r.dd_version = version;
         if desc.dwFlags.contains(DDSD::LPSURFACE) {
@@ -925,51 +941,59 @@ pub fn create_surface_chain(
                 high: desc.ddckCKDestBlt.dwColorSpaceHighValue,
             });
         }
-    }
-    // Wine: dlls/ddraw/surface.c ddraw_surface_create: the front of a flip chain is its start
-    // (is_flip_chain_start), which DeleteAttachedSurface refuses to detach (issue 689).
-    if desc.dwFlags.contains(DDSD::BACKBUFFERCOUNT) {
-        root.borrow_mut().flip_chain_start = true;
-    }
-    let mut last = root.clone();
+        // Wine: dlls/ddraw/surface.c ddraw_surface_create: the front of a flip chain is its start
+        // (is_flip_chain_start), which DeleteAttachedSurface refuses to detach (issue 689).
+        if desc.dwFlags.contains(DDSD::BACKBUFFERCOUNT) {
+            r.flip_chain_start = true;
+        }
+        (r.src_color_key, r.dst_color_key)
+    };
+    let mut last = root_addr;
     for i in 0..back_count {
         let Some(addr) = new_surface_iface(ctx, iface) else {
-            let root_addr = root.borrow().addr;
             release_surface(ctx, root_addr);
             return Err(DD::ERR_GENERIC);
         };
-        let params = SurfaceParams {
+        let back_params = SurfaceParams {
             is_primary: false,
             ..params
         };
-        let Some(mut dd) = state().get_ddraw(this) else {
-            return Err(DD::ERR_INVALIDOBJECT);
-        };
-        let back = dd.create_one_surface(addr, &params, window.clone());
-        drop(dd);
+        let target = make_surface_target(&back_params, window);
         {
-            let mut b = back.borrow_mut();
-            let mut d = desc.clone();
-            let strip = DDSCAPS::VISIBLE
-                | DDSCAPS::PRIMARYSURFACE
-                | DDSCAPS::FRONTBUFFER
-                | DDSCAPS::BACKBUFFER;
-            d.ddsCaps.dwCaps.remove(strip);
-            if i == 0 {
-                d.ddsCaps.dwCaps.insert(DDSCAPS::BACKBUFFER);
+            let mut st = lock();
+            if st.get_ddraw(this).is_none() {
+                drop(st);
+                release_surface(ctx, root_addr);
+                return Err(DD::ERR_INVALIDOBJECT);
             }
-            d.dwBackBufferCount_dwDepth = 0;
-            b.desc = d;
-            b.dd_version = version;
-            b.primary = Some(last.clone());
-            b.src_color_key = root.borrow().src_color_key;
-            b.dst_color_key = root.borrow().dst_color_key;
+            create_one_surface(&mut st, generation, addr, &back_params, target);
+            if let Some(b) = st.surface_mut(addr) {
+                let mut d = desc.clone();
+                let strip = DDSCAPS::VISIBLE
+                    | DDSCAPS::PRIMARYSURFACE
+                    | DDSCAPS::FRONTBUFFER
+                    | DDSCAPS::BACKBUFFER;
+                d.ddsCaps.dwCaps.remove(strip);
+                if i == 0 {
+                    d.ddsCaps.dwCaps.insert(DDSCAPS::BACKBUFFER);
+                }
+                d.dwBackBufferCount_dwDepth = 0;
+                b.desc = d;
+                b.dd_version = version;
+                b.primary = Some(last);
+                b.src_color_key = root_src_ck;
+                b.dst_color_key = root_dst_ck;
+            }
+            if let Some(l) = st.surface_mut(last) {
+                l.attached = Some(addr);
+            }
         }
-        last.borrow_mut().attached = Some(back.clone());
-        last = back;
+        last = addr;
     }
     if back_count > 0 {
-        last.borrow_mut().ring_root = Some(Rc::downgrade(&root));
+        if let Some(l) = lock().surface_mut(last) {
+            l.ring_root = Some(root_addr);
+        }
     }
     // A mipmap's sublevels, each half the last (at least 1 pixel), chained from the top level.
     // Wine: dlls/ddraw/surface.c ddraw_texture_init (level j: the mip's size, dwMipMapCount
@@ -981,14 +1005,14 @@ pub fn create_surface_chain(
     };
     let level = LevelMaker {
         this,
+        generation,
         iface,
         version,
         params,
         bytes_per_pixel,
-        window: window.clone(),
+        window,
     };
     let fail = |ctx: &mut Context, e: DD| {
-        let root_addr = root.borrow().addr;
         release_surface(ctx, root_addr);
         e
     };
@@ -999,51 +1023,59 @@ pub fn create_surface_chain(
     let cube = caps2(&desc) & DDSCAPS2_CUBEMAP != 0;
     const FACES: [u32; 6] = [0x400, 0x800, 0x1000, 0x2000, 0x4000, 0x8000];
     if cube {
-        let mut r = root.borrow_mut();
-        r.desc.ddsCaps.dwCaps2 = (r.desc.ddsCaps.dwCaps2 & !DDSCAPS2_CUBEMAP_ALLFACES) | FACES[0];
+        if let Some(r) = lock().surface_mut(root_addr) {
+            r.desc.ddsCaps.dwCaps2 =
+                (r.desc.ddsCaps.dwCaps2 & !DDSCAPS2_CUBEMAP_ALLFACES) | FACES[0];
+        }
     }
-    if let Err(e) = level.mips(ctx, &root, &root, levels) {
+    if let Err(e) = level.mips(ctx, root_addr, root_addr, levels) {
         return Err(fail(ctx, e));
     }
     if cube {
         let mut faces = Vec::new();
         for &bit in FACES.iter().skip(1) {
-            let face = match level.make(ctx, &root, desc.dwWidth, desc.dwHeight, 0, levels) {
+            let face = match level.make(ctx, root_addr, desc.dwWidth, desc.dwHeight, 0, levels) {
                 Ok(f) => f,
                 Err(e) => {
                     // The faces made so far go with the root.
-                    root.borrow_mut().faces = faces;
+                    if let Some(r) = lock().surface_mut(root_addr) {
+                        r.faces = faces;
+                    }
                     return Err(fail(ctx, e));
                 }
             };
-            {
-                let mut f = face.borrow_mut();
+            if let Some(f) = lock().surface_mut(face) {
                 f.desc.ddsCaps.dwCaps2 =
                     (f.desc.ddsCaps.dwCaps2 & !DDSCAPS2_CUBEMAP_ALLFACES) | bit;
                 f.desc.ddsCaps.dwCaps2 &= !DDSCAPS2_MIPMAPSUBLEVEL;
-                f.primary = Some(root.clone());
+                f.primary = Some(root_addr);
             }
-            faces.push(face.clone());
-            if let Err(e) = level.mips(ctx, &root, &face, levels) {
-                root.borrow_mut().faces = faces;
+            faces.push(face);
+            if let Err(e) = level.mips(ctx, root_addr, face, levels) {
+                if let Some(r) = lock().surface_mut(root_addr) {
+                    r.faces = faces;
+                }
                 return Err(fail(ctx, e));
             }
         }
         faces.reverse();
-        root.borrow_mut().faces = faces;
+        if let Some(r) = lock().surface_mut(root_addr) {
+            r.faces = faces;
+        }
     }
-    Ok(root)
+    Ok(root_addr)
 }
 
 // provenance: wine-informed dlls/ddraw/surface.c ddraw_texture_init (LGPL-2.1-or-later)
 /// What making one more level (a mip sublevel or a cube face) of a surface needs.
 struct LevelMaker {
     this: u32,
+    generation: u64,
     iface: SurfIface,
     version: u32,
     params: SurfaceParams,
     bytes_per_pixel: u32,
-    window: Option<Rc<RefCell<user32::Window>>>,
+    window: Option<HWND>,
 }
 
 impl LevelMaker {
@@ -1053,12 +1085,12 @@ impl LevelMaker {
     fn make(
         &self,
         ctx: &mut Context,
-        root: &Rc<RefCell<Surface>>,
+        root_addr: u32,
         w: u32,
         h: u32,
         j: u32,
         levels: u32,
-    ) -> Result<Rc<RefCell<Surface>>, DD> {
+    ) -> Result<u32, DD> {
         let addr = new_surface_iface(ctx, self.iface).ok_or(DD::ERR_GENERIC)?;
         let level_params = SurfaceParams {
             is_primary: false,
@@ -1066,13 +1098,18 @@ impl LevelMaker {
             height: h,
             ..self.params
         };
-        let mut dd = state().get_ddraw(self.this).ok_or(DD::ERR_INVALIDOBJECT)?;
-        let level = dd.create_one_surface(addr, &level_params, self.window.clone());
-        drop(dd);
-        {
-            let r = root.borrow();
-            let mut m = level.borrow_mut();
-            let mut d = r.desc.clone();
+        let target = make_surface_target(&level_params, self.window);
+        let mut st = lock();
+        if st.get_ddraw(self.this).is_none() {
+            return Err(DD::ERR_INVALIDOBJECT);
+        }
+        let (root_desc, root_src_ck, root_dst_ck) = {
+            let r = st.surface(root_addr).ok_or(DD::ERR_INVALIDOBJECT)?;
+            (r.desc.clone(), r.src_color_key, r.dst_color_key)
+        };
+        create_one_surface(&mut st, self.generation, addr, &level_params, target);
+        if let Some(m) = st.surface_mut(addr) {
+            let mut d = root_desc;
             d.dwWidth = w;
             d.dwHeight = h;
             d.lPitch_dwLinearSize = match dxt_block_bytes(&d.ddpfPixelFormat) {
@@ -1090,10 +1127,10 @@ impl LevelMaker {
             }
             m.desc = d;
             m.dd_version = self.version;
-            m.src_color_key = r.src_color_key;
-            m.dst_color_key = r.dst_color_key;
+            m.src_color_key = root_src_ck;
+            m.dst_color_key = root_dst_ck;
         }
-        Ok(level)
+        Ok(addr)
     }
 
     /// `top`'s sublevels 1..levels, each half the last (at least 1 pixel), chained from `top`
@@ -1101,27 +1138,33 @@ impl LevelMaker {
     fn mips(
         &self,
         ctx: &mut Context,
-        root: &Rc<RefCell<Surface>>,
-        top: &Rc<RefCell<Surface>>,
+        root_addr: u32,
+        top_addr: u32,
         levels: u32,
     ) -> Result<(), DD> {
-        let (w0, h0, caps2) = {
-            let t = top.borrow();
-            (t.desc.dwWidth, t.desc.dwHeight, t.desc.ddsCaps.dwCaps2)
+        let Some((w0, h0, caps2)) = lock()
+            .surface(top_addr)
+            .map(|t| (t.desc.dwWidth, t.desc.dwHeight, t.desc.ddsCaps.dwCaps2))
+        else {
+            return Err(DD::ERR_INVALIDOBJECT);
         };
-        let mut prev = top.clone();
+        let mut prev = top_addr;
         for j in 1..levels {
             let (w, h) = (
                 w0.checked_shr(j).unwrap_or(0).max(1),
                 h0.checked_shr(j).unwrap_or(0).max(1),
             );
-            let mip = self.make(ctx, root, w, h, j, levels)?;
+            let mip = self.make(ctx, root_addr, w, h, j, levels)?;
             {
-                let mut m = mip.borrow_mut();
-                m.desc.ddsCaps.dwCaps2 = caps2 | DDSCAPS2_MIPMAPSUBLEVEL;
-                m.primary = Some(prev.clone());
+                let mut st = lock();
+                if let Some(m) = st.surface_mut(mip) {
+                    m.desc.ddsCaps.dwCaps2 = caps2 | DDSCAPS2_MIPMAPSUBLEVEL;
+                    m.primary = Some(prev);
+                }
+                if let Some(p) = st.surface_mut(prev) {
+                    p.attached = Some(mip);
+                }
             }
-            prev.borrow_mut().attached = Some(mip.clone());
             prev = mip;
         }
         Ok(())
@@ -1130,100 +1173,96 @@ impl LevelMaker {
 
 /// The surface whose GetDC gave `hdc` (its creation interface's pointer).
 pub fn surface_with_dc(hdc: u32) -> Option<u32> {
-    let dcs = SURFACE_DCS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    dcs.iter()
-        .find(|&&(_, dc)| hdc != 0 && dc.to_raw() == hdc)
+    if hdc == 0 {
+        return None;
+    }
+    lock()
+        .surface_dcs
+        .iter()
+        .find(|&&(_, dc)| dc.to_raw() == hdc)
         .map(|&(s, _)| s)
 }
 
-impl DirectDraw {
-    fn create_one_surface(
-        &mut self,
-        addr: u32,
-        params: &SurfaceParams,
-        window: Option<Rc<RefCell<user32::Window>>>,
-    ) -> Rc<RefCell<Surface>> {
-        let target = match &window {
-            Some(window) if params.is_primary => {
-                window.borrow_mut().ddraw_primary = true;
-                Target::Window(window.clone())
-            }
-            Some(window) => {
-                let texture = window
-                    .borrow_mut()
-                    .host
-                    .create_surface(params.width, params.height);
-                Target::Texture(texture)
-            }
-            // No window (DDSCL_NORMAL with none, before the program made its own): the pixels
-            // live in guest memory with nothing to show them on.
-            None => Target::None,
-        };
-        let mut ifaces = PerIface::<6>::default();
-        ifaces.set(params.iface, addr);
-        let mut iface_refs = PerIface::<6>::default();
-        iface_refs.set(params.iface, 1);
-        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let surf = Rc::new(RefCell::new(Surface {
-            addr,
-            refs: 1,
-            ifaces,
-            iface_refs,
-            gamma: None,
-            version: params.iface,
-            dd_version: 1,
-            serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            ddraw_generation: self.generation,
-            desc: DDSURFACEDESC2 {
-                dwSize: std::mem::size_of::<DDSURFACEDESC2>() as u32,
-                dwFlags: DDSD::WIDTH | DDSD::HEIGHT | DDSD::PIXELFORMAT | DDSD::CAPS | DDSD::PITCH,
-                dwWidth: params.width,
-                dwHeight: params.height,
-                lPitch_dwLinearSize: params.width.saturating_mul(params.bytes_per_pixel),
-                ddpfPixelFormat: crate::ddraw::pixel_format(
-                    params.bytes_per_pixel.saturating_mul(8),
-                ),
-                ..Default::default()
-            },
-            holder: None,
-            user_memory: false,
-            locked: false,
-            lock_readonly: false,
-            is_lost: false,
-            mode_format: None,
-            lod: 0,
-            priority: 0,
-            private: Default::default(),
-            overlay: None,
-            explicit: Vec::new(),
-            extra_parents: Vec::new(),
-            attached_by: None,
-            detach_extra: PerIface::default(),
-            ring_root: None,
-            faces: Vec::new(),
-            flip_next: None,
-            saved_caps: DDSCAPS::empty(),
-            flip_chain_start: false,
-            clipper: None,
-            width: params.width,
-            height: params.height,
-            bytes_per_pixel: params.bytes_per_pixel,
-            target,
-            primary: Default::default(),
-            attached: Default::default(),
-            pixels: None,
-            palette: None,
-            src_color_key: None,
-            dst_color_key: None,
-            screen: None,
-            shown: None,
-            held: false,
-        }));
-        state().surf.borrow_mut().insert(addr, surf.clone());
-        surf
+fn make_surface_target(params: &SurfaceParams, window: Option<HWND>) -> Target {
+    match window {
+        Some(hwnd) if params.is_primary => {
+            user32::set_ddraw_primary();
+            Target::Window(hwnd)
+        }
+        Some(_) => user32::host_window_create_surface(params.width, params.height)
+            .map_or(Target::None, Target::Texture),
+        // No window (DDSCL_NORMAL with none, before the program made its own): the pixels
+        // live in guest memory with nothing to show them on.
+        None => Target::None,
     }
+}
+
+fn create_one_surface(
+    st: &mut State,
+    generation: u64,
+    addr: u32,
+    params: &SurfaceParams,
+    target: Target,
+) {
+    let mut ifaces = PerIface::<6>::default();
+    ifaces.set(params.iface, addr);
+    let mut iface_refs = PerIface::<6>::default();
+    iface_refs.set(params.iface, 1);
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let surf = Surface {
+        addr,
+        refs: 1,
+        ifaces,
+        iface_refs,
+        gamma: None,
+        version: params.iface,
+        dd_version: 1,
+        serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ddraw_generation: generation,
+        desc: DDSURFACEDESC2 {
+            dwSize: std::mem::size_of::<DDSURFACEDESC2>() as u32,
+            dwFlags: DDSD::WIDTH | DDSD::HEIGHT | DDSD::PIXELFORMAT | DDSD::CAPS | DDSD::PITCH,
+            dwWidth: params.width,
+            dwHeight: params.height,
+            lPitch_dwLinearSize: params.width.saturating_mul(params.bytes_per_pixel),
+            ddpfPixelFormat: crate::ddraw::pixel_format(params.bytes_per_pixel.saturating_mul(8)),
+            ..Default::default()
+        },
+        holder: None,
+        user_memory: false,
+        locked: false,
+        lock_readonly: false,
+        is_lost: false,
+        mode_format: None,
+        lod: 0,
+        priority: 0,
+        private: Default::default(),
+        overlay: None,
+        explicit: Vec::new(),
+        extra_parents: Vec::new(),
+        attached_by: None,
+        detach_extra: PerIface::default(),
+        ring_root: None,
+        faces: Vec::new(),
+        flip_next: None,
+        saved_caps: DDSCAPS::empty(),
+        flip_chain_start: false,
+        clipper: None,
+        width: params.width,
+        height: params.height,
+        bytes_per_pixel: params.bytes_per_pixel,
+        target,
+        primary: None,
+        attached: None,
+        pixels: None,
+        palette: None,
+        src_color_key: None,
+        dst_color_key: None,
+        screen: None,
+        shown: None,
+        held: false,
+    };
+    st.insert_surface(surf);
 }
 
 /// An overlay's source and destination (Wine: struct wined3d_overlay_info).
@@ -1234,7 +1273,7 @@ pub struct Overlay {
 }
 
 pub enum Target {
-    Window(Rc<RefCell<user32::Window>>),
+    Window(HWND),
     Texture(host::Surface),
     /// Nothing to show it on (made with no window).
     None,
@@ -1324,31 +1363,30 @@ pub struct Surface {
     pub overlay: Option<Overlay>,
     /// Surfaces attached with AddAttachedSurface (Wine: next_attached), each holding a reference
     /// on the interface it was attached through (`attached_by`).
-    pub explicit: Vec<Rc<RefCell<Surface>>>,
+    pub explicit: Vec<u32>,
     pub attached_by: Option<u32>,
     /// A Z-buffer's attachments after the first (`primary`, `attached_by`): Windows lets one
     /// Z-buffer serve several render targets (ddraw2.c test_edge_antialiasing 12379, ddraw4.c
-    /// 14504; todo_wine, Wine's first_attached check refuses it). Each is the surface it is
-    /// attached to (and that surface's `addr`) and the interface that attached it, which holds
-    /// a reference.
-    pub extra_parents: Vec<(std::rc::Weak<RefCell<Surface>>, u32, u32)>,
+    /// 14504; todo_wine, Wine's first_attached check refuses it). Each is `(parent_addr, by_iface)`
+    /// — the surface it is attached to and the interface that attached it, which holds a reference.
+    pub extra_parents: Vec<(u32, u32)>,
     /// References DeleteAttachedSurface added on this surface as the ring's next (Windows'
     /// extra reference, surface::delete_attached_surface_inner), by interface. The program
     /// never took them, so its flip chain's root still frees an implicit back buffer holding
     /// them (ddraw1.c test_surface_attachment 6508; Wine ddraw_surface_cleanup):
     /// release_surface_as discounts them there. A Release by the program uses them up first.
     pub detach_extra: PerIface<6>,
-    /// A flip chain's last back buffer: the front buffer, the chain's next after it (Wine:
-    /// ddraw_surface_create sets the last surface's complex_array[0] to the root, closing the
-    /// ring). Weak: the front buffer owns the chain.
-    pub ring_root: Option<std::rc::Weak<RefCell<Surface>>>,
-    /// A cube map's root (its positive X face): the other five faces, in Wine's
+    /// A flip chain's last back buffer: the front buffer's `addr`, the chain's next after it
+    /// (Wine: ddraw_surface_create sets the last surface's complex_array[0] to the root, closing
+    /// the ring).
+    pub ring_root: Option<u32>,
+    /// A cube map's root (its positive X face): the other five faces' `addr`s, in Wine's
     /// complex_array order (negative Z first), each with its own mip chain in `attached`.
-    pub faces: Vec<Rc<RefCell<Surface>>>,
+    pub faces: Vec<u32>,
     /// A flip chain built with AddAttachedSurface from IDirectDraw (version 1) surfaces: the
-    /// next surface in the ring (Wine: complex_array[0] of a surface not implicit), the caps it
-    /// had before (attach_saved_caps) and whether it began the chain (is_flip_chain_start).
-    pub flip_next: Option<std::rc::Weak<RefCell<Surface>>>,
+    /// next surface's `addr` in the ring (Wine: complex_array[0] of a surface not implicit), the
+    /// caps it had before (attach_saved_caps) and whether it began the chain (is_flip_chain_start).
+    pub flip_next: Option<u32>,
     pub saved_caps: DDSCAPS,
     pub flip_chain_start: bool,
     pub width: u32,
@@ -1358,15 +1396,16 @@ pub struct Surface {
 
     // How does surface attachment actually work?
     // Docs are unclear, and wine's comments are also full of speculation and frustration, ha.
-    /// Present on surfaces attached to Target::Window
-    pub primary: Option<Rc<RefCell<Surface>>>,
-    /// Present on Target::Window, TODO should be vec
-    pub attached: Option<Rc<RefCell<Surface>>>,
+    /// Present on surfaces attached to a parent surface (`addr`).
+    pub primary: Option<u32>,
+    /// Present on chain/mipmap roots (`addr` of next member).
+    pub attached: Option<u32>,
 
     /// Address of pixel data.
     pub pixels: Option<u32>,
 
-    pub palette: Option<Rc<RefCell<Palette>>>,
+    /// Attached palette's COM pointer (`Palette::addr`).
+    pub palette: Option<u32>,
 
     /// Pixel values that read as transparent when this surface is the source
     /// of a blit — how sprites get their transparent background.
@@ -1447,33 +1486,20 @@ impl Surface {
         }
     }
 
-    pub fn unlock(&mut self, mem: &mut Memory) {
-        match self.target {
-            // Writes to the primary surface go straight to the screen.
-            Target::Window(_) => self.present(mem),
-            // An offscreen surface's host texture is shown by nothing: a Flip rotates the guest
-            // pixels and the primary presents its own (Surface::present reads them), so
-            // converting and uploading it on every Unlock only cost time (issue 0926).
-            Target::Texture(_) => {}
-            Target::None => {}
-        }
-    }
-
     /// Convert this surface's pixels to the RGBA the host wants, using
     /// `palette` for palettized formats. Returns None when there is nothing to show, e.g. an
     /// 8-bit surface with no palette attached yet.
     pub(super) fn to_rgba<'a>(
         &self,
         mem: &'a Memory,
-        palette: &Option<Rc<RefCell<Palette>>>,
+        palette: Option<&Palette>,
     ) -> Option<std::borrow::Cow<'a, [u8]>> {
         if self.bytes_per_pixel != 1 {
             let mut buf = Vec::new();
             return self.rgba_into(mem, &mut buf).then(|| buf.into());
         }
         let pixels = self.packed_pixels(mem)?;
-        let palette = palette.as_ref()?;
-        let palette = palette.borrow();
+        let palette = palette?;
         let mut buf = Vec::with_capacity(pixels.len().saturating_mul(4));
         for &p in pixels.iter() {
             // A palette of fewer than 256 entries (DDPCAPS_1BIT..4BIT on an 8-bit
@@ -1529,7 +1555,7 @@ impl Surface {
     pub(super) fn frame<'a>(
         &self,
         mem: &'a Memory,
-        palette: &Option<Rc<RefCell<Palette>>>,
+        palette: Option<&Palette>,
     ) -> Option<Frame<'a>> {
         if self.bytes_per_pixel != 1 {
             // Converted into the buffer the last frame handed back (Frame::recycle).
@@ -1541,14 +1567,13 @@ impl Surface {
             return Some(Frame::Rgba(buf.into()));
         }
         let mut colors = [0u8; 1024];
-        let palette = palette.as_ref()?.borrow();
+        let palette = palette?;
         for (i, c) in colors.chunks_exact_mut(4).enumerate() {
             let (r, g, b) = palette.color(i);
             for (d, v) in c.iter_mut().zip([r, g, b, 0xff]) {
                 *d = v;
             }
         }
-        drop(palette);
         let pixels = self.packed_pixels(mem)?;
         Some(Frame::Indexed(pixels, colors))
     }
@@ -1571,140 +1596,174 @@ impl Surface {
         }
         Some(packed.into())
     }
+}
 
-    // App can write pixels to back buffer but attach palette to front buffer,
-    // so take palette as an argument.
-    fn update_texture(&mut self, mem: &mut Memory, palette: &Option<Rc<RefCell<Palette>>>) {
-        #[cfg(test)]
-        TEXTURE_UPLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some(frame) = self.frame(mem, palette) else {
-            return;
-        };
-        let width = self.width;
-        // (Only offscreen surfaces have a texture: a primary presents itself.)
-        if let Target::Texture(texture) = &mut self.target {
-            frame.send(texture, width);
-        }
-        frame.recycle();
+/// Present a primary surface after Unlock / ReleaseDC (offscreen surfaces are no-ops: a Flip
+/// rotates guest pixels and the primary presents its own; issue 0926).
+pub fn unlock_surface(mem: &mut Memory, addr: u32) {
+    let is_window = lock()
+        .surface(addr)
+        .is_some_and(|s| matches!(s.target, Target::Window(_)));
+    if is_window {
+        present_surface(mem, addr);
     }
+}
 
-    /// Present this surface's own pixel buffer to the window it targets, used
-    /// when an app draws directly to the primary surface (via Lock or Blt)
-    /// instead of flipping, or changes its palette. No-op for non-primary surfaces.
-    ///
-    /// Windows has no present for such a primary: the display scans the surface out at its
-    /// refresh, so every write between two refreshes shows at once, and a write costs the
-    /// program no more than the write itself. Here the host is sent the frame at most once
-    /// per PRIMARY_PRESENT_MS; a write sooner than that is held (`held`) and sent at the
-    /// program's next look for messages or wait, at a clock read once the interval has passed
-    /// (flush_held_presents), or by its next write after the interval. Abe's Oddysee doubles
-    /// its movie's lines with 240 BltFasts on the primary per frame (issue 1607): sent one by
-    /// one they showed half-doubled frames and slowed the movie below its sound. The frame
-    /// count (scripts, THESEUS_EXIT_AFTER_FRAMES, shots) still counts every write.
-    pub fn present(&mut self, mem: &mut Memory) {
-        let Target::Window(_) = &self.target else {
+/// Present this surface's own pixel buffer to the window it targets, used
+/// when an app draws directly to the primary surface (via Lock or Blt)
+/// instead of flipping, or changes its palette. No-op for non-primary surfaces.
+///
+/// Windows has no present for such a primary: the display scans the surface out at its
+/// refresh, so every write between two refreshes shows at once, and a write costs the
+/// program no more than the write itself. Here the host is sent the frame at most once
+/// per PRIMARY_PRESENT_MS; a write sooner than that is held (`held`) and sent at the
+/// program's next look for messages or wait, at a clock read once the interval has passed
+/// (flush_held_presents), or by its next write after the interval. Abe's Oddysee doubles
+/// its movie's lines with 240 BltFasts on the primary per frame (issue 1607): sent one by
+/// one they showed half-doubled frames and slowed the movie below its sound. The frame
+/// count (scripts, THESEUS_EXIT_AFTER_FRAMES, shots) still counts every write.
+pub fn present_surface(mem: &mut Memory, addr: u32) {
+    enum Action {
+        Unchanged,
+        Show(u32, u32),
+        Hold(u32, u32),
+    }
+    let action = {
+        let mut st = lock();
+        let Some((is_window, bpp, pal_addr, width, height)) = st.surface(addr).map(|s| {
+            (
+                matches!(s.target, Target::Window(_)),
+                s.bytes_per_pixel,
+                s.palette,
+                s.width,
+                s.height,
+            )
+        }) else {
             return;
         };
+        if !is_window {
+            return;
+        }
         #[cfg(test)]
         PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // THESEUS_PACE_2D: the palettized frame shown last again is no frame (pace::unchanged).
-        if self.bytes_per_pixel == 1 && crate::pace::on() {
-            if let Some(Frame::Indexed(pixels, colors)) = self.frame(mem, &self.palette) {
-                if crate::pace::unchanged(&mut self.shown, &pixels, &colors) {
-                    host::heartbeat();
-                    crate::idle::progress(crate::idle::Progress::Frame);
-                    crate::pace::presented();
-                    return;
-                }
+        let unchanged = if bpp == 1 && crate::pace::on() {
+            let frame = {
+                let pal = pal_addr.and_then(|p| st.palettes.get(&p));
+                st.surface(addr).and_then(|s| s.frame(mem, pal))
+            };
+            if let Some(Frame::Indexed(pixels, colors)) = frame {
+                st.surface_mut(addr)
+                    .is_some_and(|s| crate::pace::unchanged(&mut s.shown, &pixels, &colors))
+            } else {
+                false
             }
-        }
-        if present_due() {
-            self.show(mem);
         } else {
-            self.held = true;
+            false
+        };
+        if unchanged {
+            Action::Unchanged
+        } else if present_due() {
+            Action::Show(width, height)
+        } else {
+            if let Some(s) = st.surface_mut(addr) {
+                s.held = true;
+            }
             HELD.store(true, Relaxed);
+            Action::Hold(width, height)
         }
-        crate::idle::progress(crate::idle::Progress::Frame);
-        crate::pace::presented();
-        let (width, height) = (self.width, self.height);
-        user32::dump_frame(width, height, || self.to_rgba(mem, &self.palette));
-    }
+    };
+    let (width, height) = match action {
+        Action::Unchanged => {
+            host::heartbeat();
+            crate::idle::progress(crate::idle::Progress::Frame);
+            crate::pace::presented();
+            return;
+        }
+        Action::Show(w, h) => {
+            show_surface(mem, addr);
+            (w, h)
+        }
+        Action::Hold(w, h) => (w, h),
+    };
+    crate::idle::progress(crate::idle::Progress::Frame);
+    crate::pace::presented();
+    user32::dump_frame(width, height, || {
+        let st = lock();
+        let s = st.surface(addr)?;
+        let pal = s.palette.and_then(|p| st.palettes.get(&p));
+        s.to_rgba(mem, pal)
+    });
+}
 
-    /// Send this primary's pixels to the host now (see `present`).
-    fn show(&mut self, mem: &mut Memory) {
-        self.held = false;
-        let Target::Window(window) = &self.target else {
+/// Send this primary's pixels to the host now (see `present_surface`).
+fn show_surface(mem: &mut Memory, addr: u32) {
+    let (frame, width, height, mut screen) = {
+        let mut st = lock();
+        let Some((is_window, pal_addr, width, height)) = st.surface(addr).map(|s| {
+            (
+                matches!(s.target, Target::Window(_)),
+                s.palette,
+                s.width,
+                s.height,
+            )
+        }) else {
             return;
         };
+        if !is_window {
+            return;
+        }
+        if let Some(s) = st.surface_mut(addr) {
+            s.held = false;
+        }
         LAST_PRESENT.store(present_clock() as u64, Relaxed);
         #[cfg(test)]
         HOST_PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some(frame) = self.frame(mem, &self.palette) else {
+        let frame = {
+            let pal = pal_addr.and_then(|p| st.palettes.get(&p));
+            st.surface(addr).and_then(|s| s.frame(mem, pal))
+        };
+        let Some(frame) = frame else {
             return;
         };
-        let (width, height) = (self.width, self.height);
-        // A windowed (DDSCL_NORMAL) primary: the canvas shows the host client area's part of
-        // the screen, from its screen origin (user32 canvas_origin).
-        let origin = {
-            let w = window.borrow();
-            crate::user32::canvas_origin_of(w.hwnd.to_raw(), w.mode_canvas)
-        };
-        let frame = match super::present_origin::shift(origin) {
-            Some((ox, oy)) => {
-                let (w, h) = (width as usize, height as usize);
-                match frame {
-                    Frame::Indexed(p, c) => Frame::Indexed(
-                        super::present_origin::from_origin(&p, w, h, 1, ox, oy).into(),
-                        c,
-                    ),
-                    // The converted frame shifted in its own buffer, which Frame::recycle
-                    // then hands back for the next frame (a copy would cost a frame's
-                    // allocation and drop the recycled buffer).
-                    Frame::Rgba(std::borrow::Cow::Owned(mut buf)) => {
-                        let row = w.saturating_mul(4);
-                        super::present_origin::shift_in_place(&mut buf, row, h, 4, ox, oy);
-                        Frame::Rgba(buf.into())
-                    }
-                    Frame::Rgba(p) => Frame::Rgba(
-                        super::present_origin::from_origin(&p, w.saturating_mul(4), h, 4, ox, oy)
-                            .into(),
-                    ),
+        let screen = st.surface_mut(addr).and_then(|s| s.screen.take());
+        (frame, width, height, screen)
+    };
+    // A windowed (DDSCL_NORMAL) primary: the canvas shows the host client area's part of
+    // the screen, from its screen origin (user32 canvas_origin).
+    let origin = crate::user32::host_window_canvas_origin().unwrap_or((0, 0));
+    let frame = match super::present_origin::shift(origin) {
+        Some((ox, oy)) => {
+            let (w, h) = (width as usize, height as usize);
+            match frame {
+                Frame::Indexed(p, c) => Frame::Indexed(
+                    super::present_origin::from_origin(&p, w, h, 1, ox, oy).into(),
+                    c,
+                ),
+                // The converted frame shifted in its own buffer, which Frame::recycle
+                // then hands back for the next frame (a copy would cost a frame's
+                // allocation and drop the recycled buffer).
+                Frame::Rgba(std::borrow::Cow::Owned(mut buf)) => {
+                    let row = w.saturating_mul(4);
+                    super::present_origin::shift_in_place(&mut buf, row, h, 4, ox, oy);
+                    Frame::Rgba(buf.into())
                 }
+                Frame::Rgba(p) => Frame::Rgba(
+                    super::present_origin::from_origin(&p, w.saturating_mul(4), h, 4, ox, oy)
+                        .into(),
+                ),
             }
-            None => frame,
-        };
-        let mut window = window.borrow_mut();
-        let screen = self
-            .screen
-            .get_or_insert_with(|| window.host.create_surface(width, height));
-        frame.send(screen, width);
-        window.host.render(screen);
-        drop(window);
-        frame.recycle();
-    }
-
-    /// Show the back buffer (Flip). Only a primary flip chain's root shows anything: another
-    /// surface, or one without a back buffer, has nothing to show (the caller checked those).
-    pub fn flip(&mut self, mem: &mut Memory) {
-        let Target::Window(window) = &self.target else {
-            return;
-        };
-        let Some(back) = self.attached.as_ref() else {
-            return;
-        };
-        self.held = false; // the flip shows the back buffer instead
-        let mut back = back.borrow_mut();
-        if self.palette.is_some() {
-            back.update_texture(mem, &self.palette);
         }
-        let Target::Texture(texture) = &mut back.target else {
-            return;
-        };
-
-        let mut window = window.borrow_mut();
-        window.host.render(texture);
-        crate::idle::progress(crate::idle::Progress::Frame);
-        crate::pace::presented();
+        None => frame,
+    };
+    crate::user32::host_window_present_surface(width, height, &mut screen, |surf| {
+        frame.send(surf, width);
+    });
+    frame.recycle();
+    if let Some(screen) = screen {
+        if let Some(s) = lock().surface_mut(addr) {
+            s.screen = Some(screen);
+        }
     }
 }
 
@@ -1762,36 +1821,27 @@ pub(crate) mod present_test_clock {
     }
 }
 
-/// Send the primaries' held writes (Surface::present) to the host: always when the program
+/// Send the primaries' held writes (present_surface) to the host: always when the program
 /// looks for messages or waits (`due_only` false: its frame is done), and at a clock read only
 /// once PRIMARY_PRESENT_MS have passed (a program spinning on the clock between frames).
 pub fn flush_held_presents(mem: &mut Memory, due_only: bool) {
     if !HELD.load(Relaxed) || (due_only && !present_due()) {
         return;
     }
-    // `GetTickCount` / `QueryPerformanceCounter` are `dllexport(nolock)`: acquire `WINAPI_GIL`
-    // before touching `ddraw::state()` on the rare slow path, and re-check under the lock.
-    // Callers hold at most `WINAPI_GIL` (rank 20), never a rank >= 30 subsystem lock.
-    let _lock = crate::gil::enter("ddraw flush");
-    if !HELD.load(Relaxed) || (due_only && !present_due()) {
-        return;
-    }
-    HELD.store(false, Relaxed);
-    let held: Vec<_> = state()
-        .surf
-        .borrow()
-        .values()
-        // A surface in use can't be checked: kept, and HELD again below unless it's sent.
-        .filter(|s| s.try_borrow().map_or(true, |s| s.held))
-        .cloned()
-        .collect();
-    for s in held {
-        match s.try_borrow_mut() {
-            Ok(mut s) if s.held => s.show(mem),
-            Ok(_) => {}
-            // In use (a Lock or Blt on the stack): still held, sent at the next flush.
-            Err(_) => HELD.store(true, Relaxed),
+    let held: Vec<u32> = {
+        let st = lock();
+        if !HELD.load(Relaxed) || (due_only && !present_due()) {
+            return;
         }
+        HELD.store(false, Relaxed);
+        st.surfaces
+            .values()
+            .filter(|s| s.held)
+            .map(|s| s.addr)
+            .collect()
+    };
+    for addr in held {
+        show_surface(mem, addr);
     }
 }
 
@@ -1845,26 +1895,14 @@ impl Frame<'_> {
     }
 }
 
-/// The surfaces that have a DC out (GetDC until ReleaseDC), by the surface's creation
-/// interface (any of its interfaces' ReleaseDC releases it, as Wine's one surface->dc), and the DC.
-static SURFACE_DCS: std::sync::Mutex<Vec<(u32, gdi32::HDC)>> = std::sync::Mutex::new(Vec::new());
-
 /// Whether surface `addr` (the address it was created as) has its GetDC DC out.
 pub fn dc_out(addr: u32) -> bool {
-    SURFACE_DCS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .any(|&(s, _)| s == addr)
+    lock().surface_dcs.iter().any(|&(s, _)| s == addr)
 }
 
 /// A surface's pixels as a GDI bitmap in its own format (wined3d texture_get_dc makes a DIB
 /// section of the texture's format): 8-bit with its palette, 16-bit RGB565, else 32-bit RGBA.
-fn surface_bitmap(
-    surface: &Surface,
-    pixels: u32,
-    primary_palette: Option<Rc<RefCell<Palette>>>,
-) -> gdi32::Bitmap {
+fn surface_bitmap(surface: &Surface, pixels: u32, palette: Option<&Palette>) -> gdi32::Bitmap {
     let mut bmp = gdi32::Bitmap::new_simple(surface.width, surface.height, pixels);
     // A DIB section, so GetDIBColorTable/SetDIBColorTable see an 8-bit surface's table (Wine's
     // test_palette_gdi). Its bits are the surface's: DeleteObject of it must leave them.
@@ -1879,9 +1917,8 @@ fn surface_bitmap(
             bmp.bit_count = 8;
             // Wine: dlls/ddraw/surface.c ddraw_surface7_GetDC: the surface's palette, else the
             // primary's, applied to the DC.
-            bmp.palette = match surface.palette.clone().or(primary_palette) {
+            bmp.palette = match palette {
                 Some(p) => p
-                    .borrow()
                     .entries
                     .iter()
                     .map(|e| gdi32::COLORREF::from_rgb(e.peRed, e.peGreen, e.peBlue))
@@ -1917,39 +1954,49 @@ pub fn get_dc(ctx: &mut Context, this: u32, lphdc: u32) -> DD {
     if lphdc == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
-    let mut dcs = SURFACE_DCS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let surfaces = state().surf.borrow_mut();
-    let Some(surface) = surfaces.get(&this) else {
+    let mut st = lock();
+    let Some((surf_addr, _)) = st.surface_addr(this) else {
         return DD::ERR_INVALIDPARAMS;
     };
-    // The primary's palette (this DirectDraw object's primary: Wine's ddraw->primary), read
-    // before this surface is borrowed mutably (it may be the primary).
-    let generation = surface.borrow().ddraw_generation;
-    let primary_palette = surfaces
-        .values()
-        .filter_map(|s| s.try_borrow().ok())
-        .find(|s| {
-            s.ddraw_generation == generation
-                && s.desc.ddsCaps.dwCaps.bits() & DDSCAPS::PRIMARYSURFACE.bits() != 0
-        })
-        .and_then(|s| s.palette.clone());
-    let mut surface = surface.borrow_mut();
-    if dcs.iter().any(|&(s, _)| s == surface.addr) {
+    if st.surface_dcs.iter().any(|&(s, _)| s == surf_addr) {
         return DD::ERR_DCALREADYCREATED;
     }
+    let Some((generation, own_palette, is_dxt)) = st
+        .surface(surf_addr)
+        .map(|s| (s.ddraw_generation, s.palette, s.dxt_block().is_some()))
+    else {
+        return DD::ERR_INVALIDPARAMS;
+    };
     // A DXTn format has no GDI view (Wine: DXTn has no DDI format, so wined3d_texture_create_dc
     // makes no DC ("Cannot create a DC for format"), wined3d_texture_get_dc fails with
     // WINED3DERR_INVALIDCALL, which ddraw_surface7_GetDC answers DDERR_CANTCREATEDC).
-    if surface.dxt_block().is_some() {
+    if is_dxt {
         return DD::ERR_CANTCREATEDC;
     }
-    let pixels = surface.lock(&mut ctx.memory);
-    let bmp = surface_bitmap(&surface, pixels, primary_palette);
+    // The primary's palette (this DirectDraw object's primary: Wine's ddraw->primary).
+    let pal_addr = own_palette.or_else(|| {
+        st.surfaces
+            .values()
+            .find(|s| {
+                s.ddraw_generation == generation
+                    && s.desc.ddsCaps.dwCaps.bits() & DDSCAPS::PRIMARYSURFACE.bits() != 0
+            })
+            .and_then(|s| s.palette)
+    });
+    let pixels = match st.surface_mut(surf_addr) {
+        Some(s) => s.lock(&mut ctx.memory),
+        None => return DD::ERR_INVALIDPARAMS,
+    };
+    let bmp = {
+        let Some(s) = st.surface(surf_addr) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        let pal = pal_addr.and_then(|p| st.palettes.get(&p));
+        surface_bitmap(s, pixels, pal)
+    };
     let hdc = gdi32::lock().new_memory_dc(bmp);
     ctx.memory.write(lphdc, hdc.to_raw());
-    dcs.push((surface.addr, hdc));
+    st.surface_dcs.push((surf_addr, hdc));
     DD::OK
 }
 
@@ -1958,28 +2005,24 @@ pub fn get_dc(ctx: &mut Context, this: u32, lphdc: u32) -> DD {
 /// DDERR_NODC; a DC other than the surface's: wined3d_texture_release_dc's
 /// WINED3DERR_INVALIDCALL, passed on, and nothing released).
 pub fn release_dc(ctx: &mut Context, this: u32, hdc: gdi32::HDC) -> DD {
-    let Some((surface, _)) = surface_of(this) else {
-        return DD::ERR_INVALIDPARAMS;
+    let surf_addr = {
+        let mut st = lock();
+        let Some((surf_addr, _)) = st.surface_addr(this) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        let Some(at) = st.surface_dcs.iter().position(|&(s, _)| s == surf_addr) else {
+            return DD::ERR_NODC;
+        };
+        if st.surface_dcs.get(at).is_some_and(|&(_, d)| d != hdc) {
+            return DD::D3DERR_INVALIDCALL;
+        }
+        st.surface_dcs.remove(at);
+        surf_addr
     };
-    let key = surface.borrow().addr;
-    let mut dcs = SURFACE_DCS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(at) = dcs.iter().position(|&(s, _)| s == key) else {
-        return DD::ERR_NODC;
-    };
-    if dcs.get(at).is_some_and(|&(_, d)| d != hdc) {
-        return DD::D3DERR_INVALIDCALL;
-    }
-    dcs.remove(at);
-    drop(dcs);
     gdi32::lock().release_dc(hdc);
     // GDI wrote the pixels: GL's copy is stale (d3dim bridge).
     crate::d3dim::bridge::after_cpu_write(this);
-    let surfaces = state().surf.borrow_mut();
-    if let Some(surface) = surfaces.get(&this) {
-        surface.borrow_mut().unlock(&mut ctx.memory);
-    }
+    unlock_surface(&mut ctx.memory, surf_addr);
     DD::OK
 }
 
@@ -2033,7 +2076,7 @@ pub fn get_pixel_format() -> DDPIXELFORMAT {
 /// DirectDrawCreate(Ex) takes). Halo enumerates before creating DirectDraw to read the video
 /// memory. The callback is LPDDENUMCALLBACKEXA (GUID*, description, driver name, context,
 /// HMONITOR); its strings live in guest memory allocated once.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DirectDrawEnumerateExA(
     ctx: &mut Context,
     lpCallback: u32,
@@ -2077,7 +2120,7 @@ fn enum_strings(ctx: &mut Context) -> (u32, u32) {
 }
 
 // Wine: dlls/ddraw/main.c DirectDrawEnumerateA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DirectDrawEnumerateA(ctx: &mut Context, lpCallback: u32, lpContext: u32) -> DD {
     // Wine calls the callback inside a __TRY (through DirectDrawEnumerateExA): a NULL one
     // faults there and the answer is DDERR_INVALIDPARAMS (issue 393: it jumped to 0 here).
@@ -2093,7 +2136,7 @@ pub fn DirectDrawEnumerateA(ctx: &mut Context, lpCallback: u32, lpContext: u32) 
 }
 
 /// Not implemented on Windows. Wine: dlls/ddraw/main.c DirectDrawEnumerateW.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DirectDrawEnumerateW(_ctx: &mut Context, lpCallback: u32, _lpContext: u32) -> DD {
     if lpCallback == 0 {
         DD::ERR_INVALIDPARAMS
@@ -2103,7 +2146,7 @@ pub fn DirectDrawEnumerateW(_ctx: &mut Context, lpCallback: u32, _lpContext: u32
 }
 
 /// Not implemented on Windows. Wine: dlls/ddraw/main.c DirectDrawEnumerateExW.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DirectDrawEnumerateExW(
     _ctx: &mut Context,
     _lpCallback: u32,
@@ -2114,12 +2157,12 @@ pub fn DirectDrawEnumerateExW(
 }
 
 // Wine: dlls/ddraw/main.c DirectDrawCreate (DDRAW_Create for IDirectDraw).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DirectDrawCreate(ctx: &mut Context, lpGUID: u32, lplpDD: u32, pUnkOuter: u32) -> DD {
     create(ctx, lpGUID, lplpDD, None, pUnkOuter)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DirectDrawCreateEx(
     ctx: &mut Context,
     lpGuid: u32,
@@ -2168,38 +2211,40 @@ fn create(ctx: &mut Context, guid: u32, lplpDD: u32, iid: Option<GUID>, outer: u
     };
     clear_pending_display_change();
 
-    let mut ddraw = state().ddraw.borrow_mut();
-    if let Some(old) = ddraw.take() {
-        // One current DirectDraw object: a program that makes another while one is alive gets
-        // the new one as the current object, and the old one's interfaces keep working for
-        // their own calls (Wine's ddraw2 test_multiple_devices creates surfaces on the first
-        // object after making a second). What goes through `ddraw_iface` (d3dim's IDirect3D*,
-        // GetDDInterface, GetSurfaceFromDC) is the current object's. Wine keeps each object
-        // whole.
-        crate::faked::faked!(
-            "ddraw",
-            "a second live DirectDraw object becomes current: the first keeps its own interfaces, reference counts and settings, but Direct3D (IDirect3D*, its references and QueryInterface), surfaces' GetDDInterface and GetSurfaceFromDC answer for the current object"
-        );
-        if old.refs.iter().any(|&r| r != 0) {
-            state().replaced.borrow_mut().push(old);
+    {
+        let mut st = lock();
+        if let Some(old) = st.ddraw.take() {
+            // One current DirectDraw object: a program that makes another while one is alive gets
+            // the new one as the current object, and the old one's interfaces keep working for
+            // their own calls (Wine's ddraw2 test_multiple_devices creates surfaces on the first
+            // object after making a second). What goes through `ddraw_iface` (d3dim's IDirect3D*,
+            // GetDDInterface, GetSurfaceFromDC) is the current object's. Wine keeps each object
+            // whole.
+            crate::faked::faked!(
+                "ddraw",
+                "a second live DirectDraw object becomes current: the first keeps its own interfaces, reference counts and settings, but Direct3D (IDirect3D*, its references and QueryInterface), surfaces' GetDDInterface and GetSurfaceFromDC answer for the current object"
+            );
+            if old.refs.iter().any(|&r| r != 0) {
+                st.replaced.push(old);
+            }
         }
+        static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let mut dd = DirectDraw {
+            bytes_per_pixel: 4,
+            initialized: true,
+            generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            create_mode: match guid {
+                1 => CreateMode::HardwareOnly,
+                2 => CreateMode::EmulationOnly,
+                _ => CreateMode::Default,
+            },
+            created_as_v7: iface == DdIface::V7,
+            ..Default::default()
+        };
+        dd.ifaces.set(iface, addr);
+        dd.refs.set(iface, 1);
+        st.ddraw = Some(dd);
     }
-    static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let mut dd = DirectDraw {
-        bytes_per_pixel: 4,
-        initialized: true,
-        generation: GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        create_mode: match guid {
-            1 => CreateMode::HardwareOnly,
-            2 => CreateMode::EmulationOnly,
-            _ => CreateMode::Default,
-        },
-        created_as_v7: iface == DdIface::V7,
-        ..Default::default()
-    };
-    dd.ifaces.set(iface, addr);
-    dd.refs.set(iface, 1);
-    *ddraw = Some(dd);
 
     ctx.memory.write(lplpDD, addr);
     DD::OK
@@ -2207,66 +2252,77 @@ fn create(ctx: &mut Context, guid: u32, lplpDD: u32, iid: Option<GUID>, outer: u
 
 /// Whether the current DirectDraw object was made as IDirectDraw7 (DirectDrawCreateEx).
 pub fn current_created_as_v7() -> bool {
-    state()
-        .ddraw
-        .borrow()
-        .as_ref()
-        .is_some_and(|d| d.created_as_v7)
+    lock().ddraw.as_ref().is_some_and(|d| d.created_as_v7)
 }
 
 /// A new COM object for one interface of the DirectDraw object, or None (logged as faked)
 /// when this program's layout gives that interface's methods no addresses.
 fn new_ddraw_iface(ctx: &mut Context, iface: DdIface) -> Option<u32> {
     use crate::ddraw::{ddraw1::IDirectDraw, ddraw2::IDirectDraw2, ddraw2::IDirectDraw4};
-    let (vtable, methods) = unsafe {
-        match iface {
-            DdIface::V1 => (
-                &mut *std::ptr::addr_of_mut!(IDirectDraw::VTABLE),
-                IDirectDraw::EXPORTS,
-            ),
-            DdIface::V2 => (
-                &mut *std::ptr::addr_of_mut!(IDirectDraw2::VTABLE),
-                IDirectDraw2::EXPORTS,
-            ),
-            DdIface::V4 => (
-                &mut *std::ptr::addr_of_mut!(IDirectDraw4::VTABLE),
-                IDirectDraw4::EXPORTS,
-            ),
-            DdIface::V7 => (
-                &mut *std::ptr::addr_of_mut!(ddraw7::IDirectDraw7::VTABLE),
-                ddraw7::IDirectDraw7::EXPORTS,
-            ),
-        }
+    let (vtable, methods) = match iface {
+        DdIface::V1 => (
+            std::ptr::addr_of_mut!(IDirectDraw::VTABLE),
+            IDirectDraw::EXPORTS,
+        ),
+        DdIface::V2 => (
+            std::ptr::addr_of_mut!(IDirectDraw2::VTABLE),
+            IDirectDraw2::EXPORTS,
+        ),
+        DdIface::V4 => (
+            std::ptr::addr_of_mut!(IDirectDraw4::VTABLE),
+            IDirectDraw4::EXPORTS,
+        ),
+        DdIface::V7 => (
+            std::ptr::addr_of_mut!(ddraw7::IDirectDraw7::VTABLE),
+            ddraw7::IDirectDraw7::EXPORTS,
+        ),
     };
-    crate::com::try_new_object(ctx, "ddraw", vtable, methods).ok()
+    crate::com::try_new_object_ptr(ctx, "ddraw", vtable, methods).ok()
 }
 
 /// The live DirectDraw object's interface `iface`, made on first use.
 pub fn ddraw_iface(ctx: &mut Context, iface: DdIface) -> Option<u32> {
-    let have = state().ddraw.borrow().as_ref()?.ifaces.at(iface);
+    {
+        let have = lock().ddraw.as_ref()?.ifaces.at(iface);
+        if have != 0 {
+            return Some(have);
+        }
+    }
+    let addr = new_ddraw_iface(ctx, iface)?;
+    let mut st = lock();
+    let dd = st.ddraw.as_mut()?;
+    let have = dd.ifaces.at(iface);
     if have != 0 {
         return Some(have);
     }
-    let addr = new_ddraw_iface(ctx, iface)?;
-    state().ddraw.borrow_mut().as_mut()?.ifaces.set(iface, addr);
+    dd.ifaces.set(iface, addr);
     Some(addr)
 }
 
 /// Interface `iface` of the DirectDraw object `this` is an interface of (the live one or one a
 /// newer DirectDraw replaced), made on first use. None: `this` is no DirectDraw object.
 pub fn ddraw_iface_on(ctx: &mut Context, this: u32, iface: DdIface) -> Option<u32> {
-    let have = state().get_ddraw(this)?.ifaces.at(iface);
+    {
+        let have = lock().get_ddraw(this)?.ifaces.at(iface);
+        if have != 0 {
+            return Some(have);
+        }
+    }
+    let addr = new_ddraw_iface(ctx, iface)?;
+    let mut st = lock();
+    let dd = st.get_ddraw_mut(this)?;
+    let have = dd.ifaces.at(iface);
     if have != 0 {
         return Some(have);
     }
-    let addr = new_ddraw_iface(ctx, iface)?;
-    state().get_ddraw(this)?.ifaces.set(iface, addr);
+    dd.ifaces.set(iface, addr);
     Some(addr)
 }
 
 /// Which interface of the live DirectDraw object `this` is.
 pub fn ddraw_iface_of(this: u32) -> Option<DdIface> {
-    let dd = state().get_ddraw(this)?;
+    let st = lock();
+    let dd = st.get_ddraw(this)?;
     let i = dd.ifaces.iter().position(|&a| a != 0 && a == this)?;
     [DdIface::V1, DdIface::V2, DdIface::V4, DdIface::V7]
         .get(i)
@@ -2276,11 +2332,15 @@ pub fn ddraw_iface_of(this: u32) -> Option<DdIface> {
 /// IDirectDraw*::AddRef. Wine: dlls/ddraw/ddraw.c ddraw1_AddRef .. ddraw7_AddRef: the
 /// interface's own count, returned. (Not a live object: 0, as Windows would read freed memory.)
 pub fn ddraw_addref(this: u32) -> u32 {
-    let Some(iface) = ddraw_iface_of(this) else {
+    let mut st = lock();
+    let Some(dd) = st.get_ddraw_mut(this) else {
         log::warn!("IDirectDraw::AddRef({this:#x}): not a live DirectDraw object");
         return 0;
     };
-    let Some(mut dd) = state().get_ddraw(this) else {
+    let Some(i) = dd.ifaces.iter().position(|&a| a != 0 && a == this) else {
+        return 0;
+    };
+    let Some(&iface) = [DdIface::V1, DdIface::V2, DdIface::V4, DdIface::V7].get(i) else {
         return 0;
     };
     let r = dd.refs.at_mut(iface);
@@ -2301,48 +2361,53 @@ static DISPLAY_CHANGE_PENDING: std::sync::atomic::AtomicBool =
 /// (ddraw_destroy: SetCooperativeLevel(NULL, DDSCL_NORMAL), which drops the exclusive window's
 /// WS_EX_TOPMOST, then RestoreDisplayMode: the registry's mode is current again).
 pub fn ddraw_release(this: u32) -> u32 {
-    let Some(iface) = ddraw_iface_of(this) else {
-        log::warn!("IDirectDraw::Release({this:#x}): not a live DirectDraw object");
-        return 0;
-    };
-    let mut slot = state().ddraw.borrow_mut();
-    if let Some(dd) = slot.as_mut().filter(|dd| dd.ifaces.contains(&this)) {
-        let r = dd.refs.at_mut(iface);
-        *r = r.saturating_sub(1);
-        let left = *r;
-        if dd.refs.iter().all(|&r| r == 0) {
+    let (left, teardown) = {
+        let mut st = lock();
+        if let Some(dd) = st.ddraw.as_mut().filter(|dd| dd.ifaces.contains(&this)) {
+            let Some(i) = dd.ifaces.iter().position(|&a| a != 0 && a == this) else {
+                return 0;
+            };
+            let Some(&iface) = [DdIface::V1, DdIface::V2, DdIface::V4, DdIface::V7].get(i) else {
+                return 0;
+            };
+            let r = dd.refs.at_mut(iface);
+            *r = r.saturating_sub(1);
+            let left = *r;
+            let teardown = if dd.refs.iter().all(|&r| r == 0) {
+                let exclusive = (dd.cooperative_level & 0x10 != 0).then_some(dd.dest_window); // DDSCL_EXCLUSIVE
+                let restore = dd.restore_mode;
+                drop_exclusive(dd.generation);
+                st.ddraw = None;
+                Some((exclusive, restore))
+            } else {
+                None
+            };
+            (left, teardown)
+        } else if let Some(k) = st.replaced.iter().position(|dd| dd.ifaces.contains(&this)) {
+            let dd = &mut st.replaced[k];
+            let Some(i) = dd.ifaces.iter().position(|&a| a != 0 && a == this) else {
+                return 0;
+            };
+            let Some(&iface) = [DdIface::V1, DdIface::V2, DdIface::V4, DdIface::V7].get(i) else {
+                return 0;
+            };
+            let r = dd.refs.at_mut(iface);
+            *r = r.saturating_sub(1);
+            let left = *r;
+            let gone = dd.refs.iter().all(|&r| r == 0);
             let exclusive = (dd.cooperative_level & 0x10 != 0).then_some(dd.dest_window); // DDSCL_EXCLUSIVE
             let restore = dd.restore_mode;
-            drop_exclusive(dd.generation);
-            *slot = None;
-            drop(slot);
-            destroy_teardown(exclusive, restore);
+            if gone {
+                drop_exclusive(dd.generation);
+            }
+            st.replaced.retain(|dd| dd.refs.iter().any(|&r| r != 0));
+            (left, gone.then_some((exclusive, restore)))
+        } else {
+            log::warn!("IDirectDraw::Release({this:#x}): not a live DirectDraw object");
+            return 0;
         }
-        return left;
-    }
-    drop(slot);
-    // A replaced object (see `create`).
-    let mut replaced = state().replaced.borrow_mut();
-    let Some(k) = replaced.iter().position(|dd| dd.ifaces.contains(&this)) else {
-        return 0;
     };
-    let Some(dd) = replaced.get_mut(k) else {
-        return 0;
-    };
-    let r = dd.refs.at_mut(iface);
-    *r = r.saturating_sub(1);
-    let left = *r;
-    let gone = dd.refs.iter().all(|&r| r == 0);
-    let exclusive = (dd.cooperative_level & 0x10 != 0).then_some(dd.dest_window); // DDSCL_EXCLUSIVE
-    let restore = dd.restore_mode;
-    if gone {
-        drop_exclusive(dd.generation);
-    }
-    replaced.retain(|dd| dd.refs.iter().any(|&r| r != 0));
-    drop(replaced);
-    if gone {
-        // A replaced object is torn down like the current one (issue 1332): Wine's ddraw_destroy
-        // runs for every object.
+    if let Some((exclusive, restore)) = teardown {
         destroy_teardown(exclusive, restore);
     }
     left
@@ -2381,7 +2446,7 @@ pub fn another_exclusive(this: u32) -> bool {
     if this == 0 {
         return true;
     }
-    state()
+    lock()
         .get_ddraw(this)
         .is_none_or(|dd| dd.generation != owner)
 }
@@ -2435,13 +2500,17 @@ pub fn release_by_holder(iface: u32) -> u32 {
 /// released); the flag DDRAW_INITIALIZED is set only by ddraw7_Initialize.
 pub fn class_create_ddraw(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) -> u32 {
     // A layout without "dynamic ddraw" can't make the object: REGDB_E_CLASSNOTREG, as for any
-    // class the program's layout leaves out (com::try_new_object logs it as faked).
-    let vtable = unsafe { *std::ptr::addr_of!(ddraw7::IDirectDraw7::VTABLE) };
+    // class the program's layout leaves out (com::try_new_object_ptr logs it as faked).
+    let vtable = crate::com::load_vtable(std::ptr::addr_of!(ddraw7::IDirectDraw7::VTABLE));
     if !crate::com::can_make("ddraw", vtable, ddraw7::IDirectDraw7::EXPORTS) {
-        let mut v = vtable;
-        return crate::com::try_new_object(ctx, "ddraw", &mut v, ddraw7::IDirectDraw7::EXPORTS)
-            .err()
-            .unwrap_or(crate::com::REGDB_E_CLASSNOTREG);
+        return crate::com::try_new_object_ptr(
+            ctx,
+            "ddraw",
+            std::ptr::addr_of_mut!(ddraw7::IDirectDraw7::VTABLE),
+            ddraw7::IDirectDraw7::EXPORTS,
+        )
+        .err()
+        .unwrap_or(crate::com::REGDB_E_CLASSNOTREG);
     }
     let iid7 = IID_IDIRECTDRAW7;
     let hr = create(ctx, 0, ppv, Some(iid7), outer);
@@ -2452,7 +2521,7 @@ pub fn class_create_ddraw(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) ->
     // Wine: dlls/ddraw/main.c CF_CreateDirectDraw passes riid to DDRAW_Create, so only an
     // IDirectDraw7 request makes an object without legacy lighting.
     let as_v7 = crate::Ptr::<GUID>::new(riid).read(&ctx.memory) == Some(IID_IDIRECTDRAW7);
-    if let Some(dd) = state().ddraw.borrow_mut().as_mut() {
+    if let Some(dd) = lock().ddraw.as_mut() {
         dd.initialized = false;
         dd.created_as_v7 = as_v7;
     }
@@ -2464,13 +2533,18 @@ pub fn class_create_ddraw(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) ->
 /// CoCreateInstance(CLSID_DirectDrawClipper). Wine: dlls/ddraw/main.c CF_CreateDirectDrawClipper
 /// (DirectDrawCreateClipper, then QueryInterface for `riid`).
 pub fn class_create_clipper(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) -> u32 {
-    let vtable = unsafe { *std::ptr::addr_of!(crate::ddraw::IDirectDrawClipper::VTABLE) };
+    let vtable =
+        crate::com::load_vtable(std::ptr::addr_of!(crate::ddraw::IDirectDrawClipper::VTABLE));
     let methods = crate::ddraw::IDirectDrawClipper::EXPORTS;
     if !crate::com::can_make("ddraw", vtable, methods) {
-        let mut v = vtable;
-        return crate::com::try_new_object(ctx, "ddraw", &mut v, methods)
-            .err()
-            .unwrap_or(crate::com::REGDB_E_CLASSNOTREG);
+        return crate::com::try_new_object_ptr(
+            ctx,
+            "ddraw",
+            std::ptr::addr_of_mut!(crate::ddraw::IDirectDrawClipper::VTABLE),
+            methods,
+        )
+        .err()
+        .unwrap_or(crate::com::REGDB_E_CLASSNOTREG);
     }
     let hr = crate::ddraw::clipper::create_clipper(ctx, 0, ppv, outer);
     if hr != DD::OK {
@@ -2485,7 +2559,7 @@ pub fn class_create_clipper(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) 
 /// ddraw's exclusive-mode window procedure (focus_window.rs; Wine: dlls/wined3d/wined3d_main.c
 /// wined3d_wndproc). Not a ddraw.dll export on Windows: the builtin gives the procedure an
 /// address the program can see and call.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DDrawWindowProc(ctx: &mut Context, hwnd: u32, msg: u32, wparam: u32, lparam: u32) -> u32 {
     super::focus_window::window_proc(ctx, hwnd, msg, wparam, lparam)
 }
@@ -2494,7 +2568,7 @@ pub fn DDrawWindowProc(ctx: &mut Context, hwnd: u32, msg: u32, wparam: u32, lpar
 /// is E_INVALIDARG; a NULL `device_dc` clears *surface, E_INVALIDARG; else the DirectDraw
 /// object's IDirectDraw4::GetSurfaceFromDC (the surface's IDirectDrawSurface interface) with
 /// *device_dc NULL (Wine's FIXME), or *surface and *device_dc NULL and DDERR_NOTFOUND.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetSurfaceFromDC(ctx: &mut Context, dc: u32, surface: u32, device_dc: u32) -> DD {
     if surface == 0 {
         return DD::ERR_INVALIDPARAMS; // E_INVALIDARG
@@ -2519,7 +2593,7 @@ pub fn GetSurfaceFromDC(ctx: &mut Context, dc: u32, surface: u32, device_dc: u32
 }
 
 /// Wine: dlls/ddraw/main.c DirectDrawCreateClipper (clipper.rs create_clipper).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DirectDrawCreateClipper(
     ctx: &mut Context,
     flags: u32,
@@ -2571,20 +2645,9 @@ pub fn ddraw_query_interface(ctx: &mut Context, this: u32, riid: u32, out: u32) 
     }
     // The interface of the object `this` belongs to (a replaced one's own, not the current
     // object's: see `create`).
-    let have = state().get_ddraw(this).map_or(0, |dd| dd.ifaces.at(want));
-    let addr = if have != 0 {
-        have
-    } else {
-        let Some(addr) = new_ddraw_iface(ctx, want) else {
-            clear(ctx);
-            return DD::E_NOINTERFACE;
-        };
-        let Some(mut dd) = state().get_ddraw(this) else {
-            clear(ctx);
-            return DD::ERR_INVALIDOBJECT;
-        };
-        dd.ifaces.set(want, addr);
-        addr
+    let Some(addr) = ddraw_iface_on(ctx, this, want) else {
+        clear(ctx);
+        return DD::E_NOINTERFACE;
     };
     ddraw_addref(addr);
     if out == 0 || !crate::guest::write_bytes(&mut ctx.memory, out, &addr.to_le_bytes()) {
@@ -2615,12 +2678,7 @@ mod tests {
             || {
                 let mut ctx = crate::test_util::context();
                 crate::user32::create_host_window("t", 640, 480);
-                let window = crate::user32::state().window.borrow().clone().unwrap();
-                let mut dd = DirectDraw {
-                    bytes_per_pixel: 4,
-                    window: Some(window.clone()),
-                    ..Default::default()
-                };
+                let hwnd = crate::user32::host_window_hwnd().unwrap();
                 let params = SurfaceParams {
                     iface: SurfIface::V1,
                     is_primary: true,
@@ -2628,10 +2686,11 @@ mod tests {
                     height: 480,
                     bytes_per_pixel: 4,
                 };
-                dd.create_one_surface(0x3100, &params, Some(window.clone()));
-                assert!(window.borrow().ddraw_primary);
+                let target = make_surface_target(&params, Some(hwnd));
+                create_one_surface(&mut lock(), 1, 0x3100, &params, target);
+                assert!(crate::user32::host_window_ddraw_primary());
                 assert_eq!(release_surface(&mut ctx, 0x3100), 0);
-                assert!(!window.borrow().ddraw_primary);
+                assert!(!crate::user32::host_window_ddraw_primary());
             },
         );
     }
@@ -2668,12 +2727,7 @@ mod tests {
                 let mut ctx = crate::test_util::context();
                 crate::gdi32::font::use_wine_fonts();
                 crate::user32::create_host_window("t", 640, 480);
-                let window = crate::user32::state().window.borrow().clone().unwrap();
-                let mut dd = DirectDraw {
-                    bytes_per_pixel: 2,
-                    window: Some(window.clone()),
-                    ..Default::default()
-                };
+                let hwnd = crate::user32::host_window_hwnd().unwrap();
                 let params = SurfaceParams {
                     iface: SurfIface::V1,
                     is_primary: false,
@@ -2681,9 +2735,10 @@ mod tests {
                     height: 20,
                     bytes_per_pixel: 2,
                 };
-                let surf = dd.create_one_surface(0x3100, &params, Some(window.clone()));
+                let target = make_surface_target(&params, Some(hwnd));
+                create_one_surface(&mut lock(), 1, 0x3100, &params, target);
                 const PIXELS: u32 = 0x9000;
-                surf.borrow_mut().pixels = Some(PIXELS);
+                lock().surface_mut(0x3100).unwrap().pixels = Some(PIXELS);
                 crate::guest::bytes_mut(&mut ctx.memory, PIXELS, 32 * 20 * 2)
                     .unwrap()
                     .fill(0xff);
@@ -2732,19 +2787,13 @@ mod tests {
                     "the other DC isn't freed"
                 );
                 // A DC still out when the surface's last reference goes is freed with it.
-                surf.borrow_mut().pixels = None; // not from the heap here
-                while surf.borrow().refs > 1 {
+                lock().surface_mut(0x3100).unwrap().pixels = None; // not from the heap here
+                while lock().surface(0x3100).is_some_and(|s| s.refs > 1) {
                     release_surface(&mut ctx, 0x3100);
                 }
                 assert_eq!(release_surface(&mut ctx, 0x3100), 0);
                 assert!(gdi32::lock().dcs.get(hdc).is_none());
-                assert!(
-                    SURFACE_DCS
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .all(|&(s, _)| s != 0x3100)
-                );
+                assert!(lock().surface_dcs.iter().all(|&(s, _)| s != 0x3100));
             },
         );
     }

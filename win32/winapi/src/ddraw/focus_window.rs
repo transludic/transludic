@@ -78,7 +78,16 @@ pub fn acquire(ctx: &mut Context, window: u32, dll: &'static str) {
 /// acquire's wined3d_register_window part.
 fn subclass(window: u32, dll: &'static str) {
     // Entries whose window is gone (Wine keeps them; handles aren't reused there, ours could be).
-    table().retain(|e| crate::user32::window_proc(e.window).is_some());
+    let existing: Vec<u32> = table().iter().map(|e| e.window).collect();
+    if !existing.is_empty() {
+        let gone: Vec<u32> = existing
+            .into_iter()
+            .filter(|&w| crate::user32::window_proc(w).is_none())
+            .collect();
+        if !gone.is_empty() {
+            table().retain(|e| !gone.contains(&e.window));
+        }
+    }
     if find(window).is_some() {
         return;
     }

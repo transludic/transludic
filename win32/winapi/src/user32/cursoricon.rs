@@ -110,7 +110,7 @@ fn stretch_blt_icon(ctx: &mut Context, hdc_dst: HDC, w: i32, h: i32, src: u32, s
 /// display-compatible one; an icon's hotspot is its centre, a cursor's the one given.
 // Wine: dlls/user32/cursoricon.c CreateIconIndirect (create_cursoricon_object -> win32u
 // NtUserSetCursorIconData keeps the frame).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateIconIndirect(ctx: &mut Context, piconinfo: u32) -> u32 {
     let [f_icon, x_hot, y_hot, hbm_mask, hbm_color]: [u32; 5] = ctx.memory.read(piconinfo);
     if hbm_mask == 0 {
@@ -209,7 +209,7 @@ fn copy_bitmap(ctx: &mut Context, bitmap: u32) -> u32 {
 /// GetIconInfo: an ICONINFO for one of CreateIconIndirect's icons, with copies of its bitmaps
 /// (the caller deletes them). Any other handle: FALSE, ERROR_INVALID_CURSOR_HANDLE.
 // Wine: dlls/user32/cursoricon.c GetIconInfo -> dlls/win32u/cursoricon.c NtUserGetIconInfo
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetIconInfo(ctx: &mut Context, hIcon: u32, piconinfo: u32) -> bool {
     let found = icons()
         .get(&hIcon)

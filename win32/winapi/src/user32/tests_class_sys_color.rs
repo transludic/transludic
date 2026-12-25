@@ -24,9 +24,8 @@ fn background_and_sys_color(hbr: u32, index: u32) -> (String, String) {
     let wc: [u32; 10] = [0, CALLBACK_4, 0, 0, 0x40_0000, 0, 0, hbr, 0, NAME];
     ctx.memory.write(WCX, wc);
     RegisterClassA(ctx, Ptr::new(WCX));
-    let got = state()
+    let got = lock()
         .wndclass
-        .borrow()
         .as_ref()
         .and_then(|c| c.background.as_ref().map(|b| b.0));
     let c = GetSysColor(ctx, index as i32);

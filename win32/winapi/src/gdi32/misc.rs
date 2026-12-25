@@ -13,32 +13,7 @@ pub(crate) fn palettized() -> bool {
 /// The current DirectDraw object's newest primary surface's palette, as the 256 colours it
 /// shows (ddraw Palette::color), if it has one.
 fn primary_palette_colours() -> Option<Vec<u32>> {
-    const DDSCAPS_PRIMARYSURFACE: u32 = 0x200;
-    let st = crate::ddraw::state();
-    let generation = st.ddraw.try_borrow().ok()?.as_ref()?.generation;
-    let surfaces = st.surf.try_borrow().ok()?;
-    let primary = surfaces
-        .values()
-        .filter_map(|s| {
-            let b = s.try_borrow().ok()?;
-            (b.ddraw_generation == generation
-                && b.desc.ddsCaps.dwCaps.bits() & DDSCAPS_PRIMARYSURFACE != 0)
-                .then_some((b.serial, s))
-        })
-        .max_by_key(|&(serial, _)| serial)?
-        .1
-        .clone();
-    drop(surfaces);
-    let palette = primary.try_borrow().ok()?.palette.clone()?;
-    let palette = palette.try_borrow().ok()?;
-    Some(
-        (0..256)
-            .map(|i| {
-                let (r, g, b) = palette.color(i);
-                u32::from_le_bytes([r, g, b, 0])
-            })
-            .collect(),
-    )
+    crate::ddraw::lock().primary_palette_colours()
 }
 
 // provenance: wine-informed dlls/gdi32/objects.c GetSystemPaletteEntries, dlls/win32u/palette.c nulldrv_GetSystemPaletteEntries
@@ -55,8 +30,7 @@ fn primary_palette_colours() -> Option<Vec<u32>> {
 /// entries written (the range cut at 256). 0-9 and 246-255 are the static colours; 10-245 the
 /// DirectDraw primary surface's palette (the hardware palette a full-screen program sets), black
 /// when it has none (faked!: a GDI RealizePalette doesn't change them).
-// Stays on WINAPI_GIL: reads ddraw::state() via primary_palette_colours() in 8-bpp mode.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetSystemPaletteEntries(
     ctx: &mut Context,
     _hdc: HDC,

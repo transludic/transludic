@@ -38,7 +38,7 @@ fn read_rect(ctx: &Context, at: u32) -> Option<RECT> {
 /// first: FALSE with no error of its own. The legacy host window (no frame, its client area at
 /// the screen origin) has rcWindow and rcClient both its client rect.
 // Wine: dlls/win32u/window.c get_window_info (NtUserGetWindowInfo)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetWindowInfo(ctx: &mut Context, hwnd: HWND, pwi: u32) -> bool {
     // Wine's get_window_info: `if (!info || !get_window_rects(...)) return FALSE`.
     if pwi == 0 {
@@ -113,7 +113,7 @@ fn read_i32(ctx: &Context, at: u32) -> Option<i32> {
 /// follows; a minimized or maximized window it restores moves to rcNormalPosition. The positions
 /// aren't remembered for a later restore or GetWindowPlacement (faked).
 // Wine: dlls/win32u/window.c NtUserSetWindowPlacement -> set_window_placement
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetWindowPlacement(ctx: &mut Context, hWnd: HWND, lpwndpl: u32) -> bool {
     if lpwndpl == 0 {
         return false;

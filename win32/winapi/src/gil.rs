@@ -333,11 +333,21 @@ pub mod lock_audit {
     pub const LOADER: u8 = 10;
     /// `gil::enter` / `WINAPI_GIL` (recursive).
     pub const WINAPI_GIL: u8 = 20;
-    /// `user32::State` / `ddraw::State`.
+    /// `d3dim::STATE` / `d3dim::BRIDGE` (calls `ddraw` (30) and `d3d6`/`d3d9`).
+    pub const D3DIM: u8 = 28;
+    /// `ddraw::State` (legacy alias `USER32_DDRAW` retained for lock-audit tests).
+    pub const DDRAW: u8 = 30;
+    /// `user32::State` / `ddraw::State` boundary for `assert_none_held` (ranks >= 28).
     pub const USER32_DDRAW: u8 = 30;
-    /// `d3d*` / `opengl32` / `dsound` / `winmm`.
-    pub const D3D_GDI_AUDIO: u8 = 35;
-    /// `gdi32::STATE` (acquired under `d3d9` `SURFACE_DCS`: 35 -> 36).
+    /// `d3d6::STATE` / `d3d8::HANDLES` (calls `d3d9` (33) and `user32` (35)).
+    pub const D3D6_D3D8: u8 = 31;
+    /// `d3d9` / `opengl32` / `dsound` / `winmm` (may query `user32` (35) and `gdi32` (36)).
+    pub const D3D_GDI_AUDIO: u8 = 33;
+    /// `dinput::STATE` (reads `user32` (35)).
+    pub const DINPUT: u8 = 34;
+    /// `user32::STATE` (calls `gdi32` (36) and `kernel32` (40)).
+    pub const USER32: u8 = 35;
+    /// `gdi32::STATE` (acquired under `d3d9` `SURFACE_DCS` / `user32`: 33/35 -> 36).
     pub const GDI32: u8 = 36;
     /// Auxiliary subsystem tables taken under rank-35 locks (`dsound::DEVICES`, `dsound8::*`,
     /// `dsound_propset::OBJECTS`, `dsdmo::OBJS`).
@@ -359,7 +369,7 @@ pub mod lock_audit {
 
     #[cfg(any(debug_assertions, test))]
     mod imp {
-        use super::{LOADER, USER32_DDRAW, WINAPI_GIL};
+        use super::{D3DIM, LOADER, WINAPI_GIL};
         use std::cell::RefCell;
 
         thread_local! {
@@ -410,7 +420,7 @@ pub mod lock_audit {
         pub fn push_loader(name: &'static str) -> Guard {
             HELD_RANKS.with(|held| {
                 let mut held = held.borrow_mut();
-                if let Some((r, n)) = held.iter().copied().find(|&(r, _)| r >= USER32_DDRAW) {
+                if let Some((r, n)) = held.iter().copied().find(|&(r, _)| r >= D3DIM) {
                     panic!(
                         "lock_audit: rank inversion acquiring {name} (rank {LOADER}) while \
                          holding {n} (rank {r}); held={held:?}"
@@ -426,7 +436,7 @@ pub mod lock_audit {
         pub fn assert_none_held(site: &'static str) {
             let _ = HELD_RANKS.try_with(|held| {
                 let held = held.borrow();
-                if let Some((r, n)) = held.iter().copied().find(|&(r, _)| r >= USER32_DDRAW) {
+                if let Some((r, n)) = held.iter().copied().find(|&(r, _)| r >= D3DIM) {
                     panic!("lock_audit: lock {n} (rank {r}) held across {site}; held={held:?}");
                 }
             });
@@ -527,15 +537,19 @@ fn enter_parallel(name: &'static str, audit: lock_audit::Guard) -> Enter {
     }
 }
 
-/// A `dllexport(nolock)` builtin's entry: with guest threads in parallel, nothing (it runs
-/// without the winapi lock, beside whichever thread holds it); under turns, `enter` (the turn is
-/// held anyway, and its return is where a thread that used up its slice hands the turn over).
+/// A `dllexport` builtin's entry: with guest threads in parallel (`WINAPI_GIL` retired, #2978),
+/// no global winapi lock is acquired — each subsystem guards its own state with ranked fine-grained
+/// locks; if another thread suspended this thread while it was running guest code, it parks here.
+/// Under turns (`Mode::Turn`), delegates to `enter` so cooperative turn hand-over runs as before.
 #[inline(always)]
 pub fn enter_nolock(name: &'static str) -> Option<Enter> {
     if parallel() {
         // Avoid cross-core atomic bouncing on `NOLOCK` unless stats or tests are observing it.
         if cfg!(test) || lock_stats::on() {
             NOLOCK.fetch_add(1, Ordering::Relaxed);
+        }
+        if threaded() && !holding() {
+            park_if_suspended();
         }
         None
     } else {
@@ -1219,8 +1233,7 @@ fn safepoint() {
         && !ACQUIRING.get()
         && crate::hooks::own_thread_suspended() != Some(false)
     {
-        acquire();
-        release();
+        park_if_suspended();
     }
 }
 
@@ -1471,9 +1484,14 @@ fn acquire_turn() {
 }
 
 /// The calling thread suspended itself (SuspendThread of its own handle): hand the turn over
-/// until another thread resumes it.
+/// (or park directly when `WINAPI_GIL` is not held in parallel mode) until another thread resumes
+/// it.
 pub fn hold_suspended() {
-    if !threaded() || parked::on() || !holding() {
+    if !threaded() || parked::on() {
+        return;
+    }
+    if !holding() {
+        park_if_suspended();
         return;
     }
     release();
@@ -1568,7 +1586,11 @@ fn blocking_inner<R>(f: impl FnOnce() -> R, finishing_io: bool) -> R {
     // `f` is marked on every path (`owns_turn` is false inside it), in release builds nothing.
     let f = || owner::closure(f);
     if !threaded() || !holding() {
-        return f();
+        let r = f();
+        if parallel() && threaded() && !finishing_io {
+            park_if_suspended();
+        }
+        return r;
     }
     BLOCKING.fetch_add(1, Ordering::Relaxed);
     stats_tick();

@@ -8,7 +8,7 @@ use runtime::Context;
 use crate::{
     Ptr, RECT,
     gdi32::{self, HDC},
-    user32::{HWND, state},
+    user32::HWND,
 };
 
 // Wine: dlls/win32u/window.c NtUserSetParent: the old parent (the desktop for a top-level
@@ -19,7 +19,7 @@ use crate::{
 // ERROR_INVALID_PARAMETER; Wine win.c test_SetParent), or `hWndChild` itself or any
 // descendant of it whatever the styles (server set_parent_window walks the new parent's
 // ancestors). A NULL parent is the desktop.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetParent(ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HWND {
     const HWND_BROADCAST: u32 = 0xffff;
     const HWND_TOPMOST: u32 = 0xffff_ffff;
@@ -71,9 +71,8 @@ pub fn SetParent(ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HWN
             _ => break,
         }
     }
-    let old = state()
+    let old = super::lock()
         .windows
-        .borrow_mut()
         .windows
         .get_mut(&child)
         .map(|w| {
@@ -117,7 +116,7 @@ fn enum_windows(ctx: &mut Context, list: Vec<u32>, func: u32, lparam: u32, child
 /// Wine: dlls/user32/win.c EnumChildWindows (every descendant, depth first, each level in
 /// z-order: wnd.rs children). Issue 1031: TRUE
 /// without a callback.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumChildWindows(ctx: &mut Context, hWndParent: HWND, lpEnumFunc: u32, lParam: u32) -> bool {
     let parent = hWndParent.to_raw();
     let parent = if parent == super::DESKTOP_HWND {
@@ -140,7 +139,7 @@ pub fn EnumChildWindows(ctx: &mut Context, hWndParent: HWND, lpEnumFunc: u32, lP
 /// Wine: dlls/user32/win.c EnumWindows: the top-level windows (the desktop's children, top
 /// first), the
 /// legacy host window among them. Strict import gate (StarCraft): it was unimplemented.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumWindows(ctx: &mut Context, lpEnumFunc: u32, lParam: u32) -> bool {
     enum_windows(ctx, top_level_windows(), lpEnumFunc, lParam, false)
 }
@@ -150,7 +149,7 @@ pub fn EnumWindows(ctx: &mut Context, lpEnumFunc: u32, lParam: u32) -> bool {
 pub(crate) fn top_level_windows() -> Vec<u32> {
     let mut list = Vec::new();
     let host = super::wnd::LEGACY_HOST_HWND;
-    if super::wnd::is_window(host) && !state().windows.borrow().windows.contains_key(&host) {
+    if super::wnd::is_window(host) && !super::lock().windows.windows.contains_key(&host) {
         list.push(host);
     }
     list.extend(super::wnd::children(0));
@@ -160,7 +159,7 @@ pub(crate) fn top_level_windows() -> Vec<u32> {
 /// Wine: dlls/win32u/dce.c NtUserGetUpdateRgn: the window's update region into `hRgn` (here its
 /// bounding rectangle: the update area is kept as one, paint.rs) and its type; ERROR for a
 /// window or region that isn't one.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetUpdateRgn(ctx: &mut Context, hWnd: HWND, hRgn: u32, bErase: bool) -> i32 {
     let hrgn = crate::gdi32::HRGN::from_raw(hRgn);
     if crate::gdi32::GetObjectType(ctx, hrgn) != 8 {
@@ -182,7 +181,7 @@ pub fn GetUpdateRgn(ctx: &mut Context, hWnd: HWND, hRgn: u32, bErase: bool) -> i
     }
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetUpdateRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>, bErase: bool) -> bool {
     // Wine: dlls/win32u/dce.c NtUserGetUpdateRect (paint.rs get_update_rect): the update box,
     // empty with none, TRUE while there is one. (WC2's WM_PAINT handler reads it and skips its
@@ -202,7 +201,7 @@ pub fn GetUpdateRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>, bErase: b
 /// PATCOPY (device units of the rectangle as given: right and bottom excluded), and the DC's
 /// brush selected back when the select worked. 1 in every case. An unreadable rectangle, which
 /// faults on Windows and in Wine, is 0 here (faked).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn FillRect(ctx: &mut Context, hDC: HDC, lprc: Ptr<RECT>, hbr: u32) -> i32 {
     const COLOR_MAX: u32 = 30; // COLOR_MENUBAR
     const PATCOPY: u32 = 0x00f0_0021;
@@ -234,12 +233,12 @@ pub fn FillRect(ctx: &mut Context, hDC: HDC, lprc: Ptr<RECT>, hbr: u32) -> i32 {
     1
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DrawEdge(_ctx: &mut Context, _hdc: u32, _qrc: u32, _edge: u32, _grfFlags: u32) -> bool {
     true
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DrawIcon(_ctx: &mut Context, _hDC: u32, _X: i32, _Y: i32, _hIcon: u32) -> bool {
     true
 }
@@ -281,18 +280,17 @@ const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 fn valid_window(ctx: &mut Context, hwnd: HWND) -> bool {
     hwnd.to_raw() == super::DESKTOP_HWND
         || super::IsWindow(ctx, hwnd)
-        || state()
+        || super::lock()
             .window
-            .borrow()
             .as_ref()
-            .is_some_and(|w| w.borrow().hwnd == hwnd)
+            .is_some_and(|w| w.hwnd == hwnd)
 }
 
 /// Wine: server/clipboard.c open_clipboard: an invalid window fails
 /// (ERROR_INVALID_WINDOW_HANDLE); open with another window fails (STATUS_INVALID_LOCK_SEQUENCE:
 /// ERROR_ACCESS_DENIED); opening it again with the same window succeeds, and the calling thread
 /// then has it open.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn OpenClipboard(ctx: &mut Context, hWndNewOwner: HWND) -> bool {
     let win = hWndNewOwner.to_raw();
     if win != 0 && !valid_window(ctx, hWndNewOwner) {
@@ -313,7 +311,7 @@ pub fn OpenClipboard(ctx: &mut Context, hWndNewOwner: HWND) -> bool {
 }
 
 /// Wine: server/clipboard.c close_clipboard: not open is FALSE with ERROR_CLIPBOARD_NOT_OPEN.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CloseClipboard(ctx: &mut Context) -> bool {
     with_clipboard(|c| {
         if c.open_here(ctx.thread_id).is_none() {
@@ -327,7 +325,7 @@ pub fn CloseClipboard(ctx: &mut Context) -> bool {
 
 /// Wine: server/clipboard.c empty_clipboard: not open is FALSE with ERROR_CLIPBOARD_NOT_OPEN;
 /// else the formats go and the window it was opened with owns it.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EmptyClipboard(ctx: &mut Context) -> bool {
     with_clipboard(|c| {
         let Some(open) = c.open_here(ctx.thread_id) else {
@@ -343,7 +341,7 @@ pub fn EmptyClipboard(ctx: &mut Context) -> bool {
 /// Wine: server/clipboard.c get_clipboard_data: not open is 0 with ERROR_CLIPBOARD_NOT_OPEN; a
 /// format it doesn't have is 0. Wine also synthesizes formats (CF_TEXT from CF_UNICODETEXT...)
 /// and renders delayed ones (WM_RENDERFORMAT); neither is done here.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetClipboardData(ctx: &mut Context, uFormat: u32) -> u32 {
     with_clipboard(|c| {
         if c.open_here(ctx.thread_id).is_none() {
@@ -376,7 +374,7 @@ pub fn GetClipboardData(ctx: &mut Context, uFormat: u32) -> u32 {
 /// thread), is 0 with
 /// ERROR_CLIPBOARD_NOT_OPEN; else the format's data is replaced. The handle is returned (Wine:
 /// dlls/user32/clipboard.c SetClipboardData, NtUserSetClipboardData's data handle).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetClipboardData(_ctx: &mut Context, uFormat: u32, hMem: u32) -> u32 {
     with_clipboard(|c| {
         if uFormat == 0 || c.open.is_none() {
@@ -394,7 +392,7 @@ pub fn SetClipboardData(_ctx: &mut Context, uFormat: u32, hMem: u32) -> u32 {
 
 /// Wine: dlls/win32u/clipboard.c NtUserIsClipboardFormatAvailable: format 0 is FALSE; else
 /// whether the clipboard has it (open or not).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn IsClipboardFormatAvailable(_ctx: &mut Context, format: u32) -> bool {
     format != 0 && with_clipboard(|c| c.formats.iter().any(|(f, _)| *f == format))
 }
@@ -405,7 +403,7 @@ pub fn IsClipboardFormatAvailable(_ctx: &mut Context, format: u32) -> bool {
 /// format the clipboard hasn't, with ERROR_SUCCESS. (Wine also lists the formats it would
 /// synthesize; none are synthesized here, see GetClipboardData.)
 // provenance: wine-informed dlls/win32u/clipboard.c NtUserEnumClipboardFormats
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumClipboardFormats(ctx: &mut Context, format: u32) -> u32 {
     with_clipboard(|c| {
         if c.open_here(ctx.thread_id).is_none() {
@@ -426,7 +424,7 @@ pub fn EnumClipboardFormats(ctx: &mut Context, format: u32) -> u32 {
 }
 
 /// Wine: dlls/win32u/clipboard.c NtUserGetClipboardOwner (server get_clipboard_info).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetClipboardOwner(_ctx: &mut Context) -> HWND {
     HWND::from_raw(with_clipboard(|c| c.owner))
 }
@@ -439,7 +437,7 @@ const MOD_MASK: u32 = 0x1 | 0x2 | 0x4 | 0x8; // MOD_ALT, MOD_CONTROL, MOD_SHIFT,
 /// a key and modifier combination already registered (by any window or id) fails with
 /// ERROR_HOTKEY_ALREADY_REGISTERED; the same window and id again replaces its key. Faked: the
 /// hotkey is kept, but no WM_HOTKEY is posted when it's pressed.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn RegisterHotKey(ctx: &mut Context, hWnd: HWND, id: i32, fsModifiers: u32, vk: u32) -> bool {
     const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
     let win = hWnd.to_raw();
@@ -475,7 +473,7 @@ pub fn RegisterHotKey(ctx: &mut Context, hWnd: HWND, id: i32, fsModifiers: u32, 
 /// Wine: server/queue.c unregister_hotkey: an invalid window fails
 /// (ERROR_INVALID_WINDOW_HANDLE); a (window, id) not registered fails with
 /// ERROR_HOTKEY_NOT_REGISTERED.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn UnregisterHotKey(ctx: &mut Context, hWnd: HWND, id: i32) -> bool {
     const ERROR_HOTKEY_NOT_REGISTERED: u32 = 1419;
     let win = hWnd.to_raw();
@@ -493,7 +491,7 @@ pub fn UnregisterHotKey(ctx: &mut Context, hWnd: HWND, id: i32) -> bool {
 }
 
 /// GetKeyboardType: an IBM enhanced (101/102-key) keyboard (type 4, 12 function keys).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetKeyboardType(_ctx: &mut Context, nTypeFlag: i32) -> i32 {
     match nTypeFlag {
         0 => 4,
@@ -502,7 +500,7 @@ pub fn GetKeyboardType(_ctx: &mut Context, nTypeFlag: i32) -> i32 {
     }
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetRectEmpty(ctx: &mut Context, lprc: Ptr<RECT>) -> bool {
     if lprc.addr == 0 {
         return false;
@@ -515,7 +513,7 @@ pub fn SetRectEmpty(ctx: &mut Context, lprc: Ptr<RECT>) -> bool {
 /// Wine: dlls/user32/winhelp.c WinHelpA starts winhlp32.exe and sends it the request; there
 /// is no help viewer here, so it fails as Wine's does when winhlp32 can't be started: FALSE
 /// (faked).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn WinHelpA(
     _ctx: &mut Context,
     _hWndMain: HWND,

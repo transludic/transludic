@@ -166,16 +166,16 @@ def a64(plain_ld, plain_st, rmw):
                         code.append(f"SWPAL W5,W6,[{a}]")
                     elif rmw == "interp":  # atomic_load(SeqCst) + atomic_cas(SeqCst) loop
                         code += [f"LDAR W6,[{a}]", "MOV W7,W6", f"CASAL W7,W5,[{a}]", "SUB W9,W7,W6"]
-                    else:  # one try of the ldaxr/stlxr loop; the exists clause keeps successes
-                        code += [f"LDAXR W6,[{a}]", f"STLXR W8,W5,[{a}]"]
+                    else:  # wasm32 LL/SC: atomic.fence (DMB ISH) around ldaxr/stlxr (#2848)
+                        code += ["DMB ISH", f"LDAXR W6,[{a}]", f"STLXR W8,W5,[{a}]", "DMB ISH"]
                 elif k == "lockadd":
                     a = loc(op[1])
                     if rmw in ("tc", "interp"):  # both: atomic_load + atomic_cas(old, old + 0)
                         code += [f"LDAR W6,[{a}]", "MOV W7,W6", f"CASAL W7,W6,[{a}]", "SUB W9,W7,W6"]
-                    else:  # atomic_load (ldar) + one ldaxr/stlxr try of the cmpxchg
+                    else:  # atomic_load (ldar) + atomic.fence-bracketed ldaxr/stlxr cmpxchg (#2848)
                         lab = label()
-                        code += [f"LDAR W6,[{a}]", f"LDAXR W7,[{a}]", f"CMP W7,W6", f"B.NE {lab}",
-                                 f"STLXR W8,W6,[{a}]", f"{lab}:"]
+                        code += [f"LDAR W6,[{a}]", "DMB ISH", f"LDAXR W7,[{a}]", f"CMP W7,W6",
+                                 f"B.NE {lab}", f"STLXR W8,W6,[{a}]", f"{lab}:", "DMB ISH"]
                 elif k == "cas_ld":
                     a, r = loc(op[2]), res(op[1])
                     if rmw == "tc":  # atomic_cmpxchg: compare_exchange(SeqCst), and on a
@@ -187,13 +187,13 @@ def a64(plain_ld, plain_st, rmw):
                         lab = label()
                         code += [f"LDAR {r},[{a}]", "MOV W5,#0", f"CBZ {r},{lab}", f"MOV W5,{r}",
                                  f"{lab}:", f"MOV W7,{r}", f"CASAL W7,W5,[{a}]", f"SUB W9,W7,{r}"]
-                    else:  # i32.atomic.rmw.cmpxchg as ldaxr; cmp; b.ne; stlxr, then on a
-                        # failed compare the write-back cmpxchg of the value seen
+                    else:  # i32.atomic.rmw.cmpxchg bracketed with atomic.fence (DMB ISH, #2848),
+                        # then on a failed compare the fenced write-back cmpxchg of the value seen
                         fail, done = label(), label()
-                        code += [f"LDAXR {r},[{a}]", f"CBNZ {r},{fail}", "MOV W5,#0",
-                                 f"STLXR W8,W5,[{a}]", f"B {done}", f"{fail}:", f"LDAXR W7,[{a}]",
-                                 f"SUB W9,W7,{r}", f"CBNZ W9,{done}", f"STLXR W8,{r},[{a}]",
-                                 f"{done}:"]
+                        code += ["DMB ISH", f"LDAXR {r},[{a}]", f"CBNZ {r},{fail}", "MOV W5,#0",
+                                 f"STLXR W8,W5,[{a}]", "DMB ISH", f"B {done}", f"{fail}:",
+                                 "DMB ISH", f"LDAXR W7,[{a}]", f"SUB W9,W7,{r}", f"CBNZ W9,{done}",
+                                 f"STLXR W8,{r},[{a}]", "DMB ISH", f"{done}:"]
             out.append(code)
             regs.append(rmap)
         return out, regs, " ".join(init)

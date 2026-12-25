@@ -1448,12 +1448,7 @@ pub mod IDirectSound3DListener {
         if have != 0 {
             return have;
         }
-        let obj = com::new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        );
+        let obj = com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS);
         LISTENER.store(obj, Ordering::Relaxed);
         obj
     }

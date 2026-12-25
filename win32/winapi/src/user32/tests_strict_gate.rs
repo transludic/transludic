@@ -197,7 +197,7 @@ fn window_dc_clip_box() {
         // area the window's client area (Wine: the DCE's visible region), not the 1x1
         // placeholder bitmap.
         let dialog = CreateDialogParamA(ctx, 0, 0, HWND::null(), CALLBACK_4, 0);
-        assert!(!dialog.is_null() && state().window.borrow().is_none());
+        assert!(!dialog.is_null() && lock().window.is_none());
         // Shown at 64x64, a visible 16x16 child of it, still no host window: the child DC's
         // clip box is its client area (Wine: the visible region, cut by the parent's client
         // area and the screen).
@@ -213,7 +213,7 @@ fn window_dc_clip_box() {
             SWP_NOZORDER_SHOWWINDOW
         ));
         let kid = window(ctx, 0x5000_0000, dialog);
-        assert!(state().window.borrow().is_none());
+        assert!(lock().window.is_none());
         let early = GetDC(ctx, kid);
         assert_eq!(
             crate::gdi32::GetClipBox(ctx, early, Ptr::new(out)),

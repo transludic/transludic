@@ -116,16 +116,22 @@ fn write_matrix(ctx: &mut Context, at: u32, m: &[f32; 16]) -> bool {
 /// Wine: d3d_device_update_depth_stencil: the Z-buffer attached to the render target (an
 /// explicitly attached one, as GetAttachedSurface(DDSCAPS_ZBUFFER) finds it), or none.
 fn find_depth(target: u32) -> u32 {
-    let Some((s, _)) = surface_of(target) else {
+    let Some((addr, _)) = surface_of(target) else {
         return 0;
     };
-    let s = s.borrow();
-    let z = |x: &crate::ddraw::ddraw::Surface| x.desc.ddsCaps.dwCaps.bits() & DDSCAPS_ZBUFFER != 0;
-    if let Some(e) = s.explicit.iter().find(|e| z(&e.borrow())) {
-        return e.borrow().addr;
+    let dd = crate::ddraw::lock();
+    let Some(s) = dd.surface(addr) else {
+        return 0;
+    };
+    let z = |a: u32| {
+        dd.surface(a)
+            .is_some_and(|x| x.desc.ddsCaps.dwCaps.bits() & DDSCAPS_ZBUFFER != 0)
+    };
+    if let Some(&e) = s.explicit.iter().find(|&&e| z(e)) {
+        return e;
     }
-    match &s.attached {
-        Some(a) if z(&a.borrow()) => a.borrow().addr,
+    match s.attached {
+        Some(a) if z(a) => a,
         _ => 0,
     }
 }
@@ -166,9 +172,12 @@ fn bind_targets(ctx: &mut Context, id: u32) -> Option<(u32, u32)> {
         crate::d3dim::devstate::use_state_in(&mut st, id);
         st.devices.get(&id).cloned()?
     };
-    if surface_of(d.target)
-        .is_some_and(|(s, _)| s.borrow().desc.ddpfPixelFormat.dwFlags & DDPF_PALETTEINDEXED8 != 0)
-    {
+    let is_p8 = surface_of(d.target).is_some_and(|(addr, _)| {
+        crate::ddraw::lock()
+            .surface(addr)
+            .is_some_and(|s| s.desc.ddpfPixelFormat.dwFlags & DDPF_PALETTEINDEXED8 != 0)
+    });
+    if is_p8 {
         crate::faked::faked!(
             "d3dim",
             "a software device's palettized (P8) render target: draws and clears are skipped (Windows' RGB device renders to palette indices; GL has no P8 target)"
@@ -201,8 +210,10 @@ fn bind_textures(ctx: &mut Context, d: &Device) {
         // binding; ddraw2.c test_texture_wrong_caps draws the diffuse colour).
         let usable = addr != 0
             && (!d.hardware
-                || surface_of(addr).is_some_and(|(s, _)| {
-                    s.borrow().desc.ddsCaps.dwCaps.bits() & DDSCAPS_TEXTURE != 0
+                || surface_of(addr).is_some_and(|(a, _)| {
+                    crate::ddraw::lock()
+                        .surface(a)
+                        .is_some_and(|s| s.desc.ddsCaps.dwCaps.bits() & DDSCAPS_TEXTURE != 0)
                 }));
         if !usable {
             crate::d3d6::set_texture(stage as u32, 0);
@@ -215,28 +226,38 @@ fn bind_textures(ctx: &mut Context, d: &Device) {
         if m.format == crate::d3d9::fmt::P8 {
             // A palettized texture is looked up through its own palette (the d3d9 device has
             // one current texture palette).
-            if let Some(p) = surface_of(addr).and_then(|(s, _)| s.borrow().palette.clone()) {
+            let pal = surface_of(addr).and_then(|(a, _)| {
+                let dd = crate::ddraw::lock();
+                let p_addr = dd.surface(a)?.palette?;
+                let p = dd.palettes.get(&p_addr)?;
                 let mut e = [[0u8; 4]; 256];
-                for (o, x) in e.iter_mut().zip(p.borrow().entries.iter()) {
+                for (o, x) in e.iter_mut().zip(p.entries.iter()) {
                     *o = [x.peRed, x.peGreen, x.peBlue, 0xff];
                 }
+                Some(e)
+            });
+            if let Some(e) = pal {
                 crate::d3d9::backend::set_palette(&e);
             }
         }
         crate::d3d6::set_texture(stage as u32, m.key);
-        if stage == 0
+        let ck_enabled = stage == 0
             && crate::d3d9::lock()
                 .render_states
                 .get(RS_COLORKEYENABLE as usize)
                 .copied()
                 .unwrap_or(0)
-                != 0
-            && let Some((s, _)) = surface_of(addr)
-            && let Some(key) = s.borrow().src_color_key
+                != 0;
+        if ck_enabled
+            && let Some((key, pf)) = surface_of(addr).and_then(|(a, _)| {
+                let dd = crate::ddraw::lock();
+                let s = dd.surface(a)?;
+                Some((s.src_color_key?, s.desc.ddpfPixelFormat.clone()))
+            })
         {
             // Wine: stateblock.c (COLORKEYENABLE with a WINED3D_CKEY_SRC_BLT stage-0 texture)
             // -> the fragment shader discards stage 0's texels in the key's range.
-            color_key = float_color_key(&s.borrow().desc.ddpfPixelFormat, key);
+            color_key = float_color_key(&pf, key);
             if color_key.is_none() {
                 crate::faked::faked!(
                     "d3dim",
@@ -435,20 +456,23 @@ fn create(
     outer: u32,
     ddraw: u32,
 ) -> Result<u32, u32> {
-    let Some((s, _)) = surface_of(target_this) else {
+    let Some((addr, _)) = surface_of(target_this) else {
         return Err(DDERR_INVALIDPARAMS);
     };
-    let (addr, caps, palettized, has_palette, w, h) = {
-        let s = s.borrow();
-        let pf = &s.desc.ddpfPixelFormat;
-        (
-            s.addr,
-            s.desc.ddsCaps.dwCaps.bits(),
-            pf.dwFlags & DDPF_PALETTEINDEXED8 != 0,
-            s.palette.is_some(),
-            s.width,
-            s.height,
-        )
+    let Some((caps, palettized, has_palette, w, h)) = ({
+        let dd = crate::ddraw::lock();
+        dd.surface(addr).map(|s| {
+            let pf = &s.desc.ddpfPixelFormat;
+            (
+                s.desc.ddsCaps.dwCaps.bits(),
+                pf.dwFlags & DDPF_PALETTEINDEXED8 != 0,
+                s.palette.is_some(),
+                s.width,
+                s.height,
+            )
+        })
+    }) else {
+        return Err(DDERR_INVALIDPARAMS);
     };
     if caps & DDSCAPS_3DDEVICE == 0 || caps & DDSCAPS_ZBUFFER != 0 {
         return Err(DDERR_INVALIDCAPS);
@@ -468,22 +492,18 @@ fn create(
         return Err(DDERR_INVALIDPIXELFORMAT);
     }
     // The interfaces: the id is IDirect3DDevice's.
-    let iface1 = unsafe {
-        new_iface(
-            ctx,
-            &mut *std::ptr::addr_of_mut!(IDirect3DDevice::VTABLE),
-            IDirect3DDevice::EXPORTS,
-        )
-    }
+    let iface1 = new_iface(
+        ctx,
+        std::ptr::addr_of_mut!(IDirect3DDevice::VTABLE),
+        IDirect3DDevice::EXPORTS,
+    )
     .ok_or(DDERR_OUTOFMEMORY)?;
     let iface2 = if version >= 2 {
-        let p = unsafe {
-            new_iface(
-                ctx,
-                &mut *std::ptr::addr_of_mut!(IDirect3DDevice2::VTABLE),
-                IDirect3DDevice2::EXPORTS,
-            )
-        };
+        let p = new_iface(
+            ctx,
+            std::ptr::addr_of_mut!(IDirect3DDevice2::VTABLE),
+            IDirect3DDevice2::EXPORTS,
+        );
         match p {
             Some(p) => p,
             None => {
@@ -495,13 +515,11 @@ fn create(
         0
     };
     let iface3 = if version >= 3 {
-        let p = unsafe {
-            new_iface(
-                ctx,
-                &mut *std::ptr::addr_of_mut!(IDirect3DDevice3::VTABLE),
-                IDirect3DDevice3::EXPORTS,
-            )
-        };
+        let p = new_iface(
+            ctx,
+            std::ptr::addr_of_mut!(IDirect3DDevice3::VTABLE),
+            IDirect3DDevice3::EXPORTS,
+        );
         match p {
             Some(p) => p,
             None => {
@@ -590,17 +608,16 @@ fn create(
 /// Surface QueryInterface with a device GUID (Wine: ddraw_surface7_QueryInterface): the
 /// surface's version 1 device (made on first use, aggregated by the surface) with a reference.
 pub fn create_v1(ctx: &mut Context, this: u32, guid: &[u8; 16], out: u32) -> u32 {
-    let Some((s, _)) = surface_of(this) else {
+    let Some((addr, _)) = surface_of(this) else {
         out_ptr(ctx, out, 0);
         return E_NOINTERFACE;
     };
-    let addr = s.borrow().addr;
     let have = lock().surface_device.get(&addr).copied();
     let id = match have {
         Some(id) => id,
         None => {
             // The outer unknown is the surface's IDirectDrawSurface.
-            let Some(outer) = surface_iface(ctx, &s, SurfIface::V1) else {
+            let Some(outer) = surface_iface(ctx, addr, SurfIface::V1) else {
                 out_ptr(ctx, out, 0);
                 return E_NOINTERFACE;
             };
@@ -988,13 +1005,18 @@ fn set_render_target(ctx: &mut Context, id: u32, target: u32, version: u32) -> u
     let Some(d) = device(id) else {
         return DDERR_INVALIDPARAMS;
     };
-    let Some((s, _)) = surface_of(target) else {
+    let Some((addr, _)) = surface_of(target) else {
         return DDERR_INVALIDPARAMS;
     };
-    let (addr, caps, bad_palette) = {
-        let s = s.borrow();
-        let pal = s.desc.ddpfPixelFormat.dwFlags & DDPF_PALETTEINDEXED8 != 0 && s.palette.is_none();
-        (s.addr, s.desc.ddsCaps.dwCaps.bits(), pal)
+    let Some((caps, bad_palette)) = ({
+        let dd = crate::ddraw::lock();
+        dd.surface(addr).map(|s| {
+            let pal =
+                s.desc.ddpfPixelFormat.dwFlags & DDPF_PALETTEINDEXED8 != 0 && s.palette.is_none();
+            (s.desc.ddsCaps.dwCaps.bits(), pal)
+        })
+    }) else {
+        return DDERR_INVALIDPARAMS;
     };
     if bad_palette || caps & DDSCAPS_3DDEVICE == 0 {
         return DDERR_INVALIDCAPS;
@@ -1046,11 +1068,11 @@ fn get_render_target(ctx: &mut Context, id: u32, out: u32, iface: SurfIface) -> 
         return DDERR_INVALIDPARAMS;
     }
     let rt = device(id).map_or(0, |d| d.rt_iface);
-    let Some((s, _)) = surface_of(rt) else {
+    let Some((addr, _)) = surface_of(rt) else {
         out_ptr(ctx, out, 0);
         return DDERR_INVALIDPARAMS;
     };
-    let Some(p) = surface_iface(ctx, &s, iface) else {
+    let Some(p) = surface_iface(ctx, addr, iface) else {
         return E_NOINTERFACE;
     };
     surface_addref(p);

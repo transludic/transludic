@@ -2503,9 +2503,9 @@ fn flip_rotates_gpu_copies_with_the_pixels() {
                 assert!(bridge::ensure_mirror(ctx, s, bridge::Kind::RenderTarget).is_some());
             }
             let state = |s: u32| {
-                let (surf, _) = crate::ddraw::ddraw::surface_of(s).expect("surface");
-                let addr = surf.borrow().addr;
-                (surf.borrow().pixels, bridge::mirror(addr).map(|m| m.key))
+                let (addr, _) = crate::ddraw::ddraw::surface_of(s).expect("surface");
+                let pixels = crate::ddraw::lock().surface(addr).and_then(|s| s.pixels);
+                (pixels, bridge::mirror(addr).map(|m| m.key))
             };
             let before: Vec<_> = chain.iter().map(|&s| state(s)).collect();
             assert_eq!(IDirectDrawSurface::Flip(ctx, s1, 0, 1) as u32, 0);

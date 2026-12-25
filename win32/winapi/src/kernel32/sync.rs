@@ -235,10 +235,9 @@ fn cs_semaphore_failure(ctx: &mut Context, cs: u32) -> Option<u32> {
 /// EnterCriticalSection, which can raise (cs_semaphore_failure): the exception's dispatch starts
 /// through ctx.redirect, as longjmp's jump does.
 ///
-/// Lock-free in parallel mode (issue 2011, threads/PARALLEL.md stage 2): a free section or the
-/// caller's own is taken with one interlocked instruction, as Wine's RtlEnterCriticalSection
-/// does (InterlockedIncrement of LockCount, then OwningThread and RecursionCount); only a wait,
-/// or a LockCount a program wrote, takes the winapi lock (at lock rank 0).
+/// Lock-free in parallel mode (issue 2011, #2978): a free section or the caller's own is taken
+/// with one interlocked instruction, as Wine's RtlEnterCriticalSection does; contention waits on
+/// `gil::wait_until` without acquiring `WINAPI_GIL`.
 // Wine: dlls/ntdll/sync.c RtlEnterCriticalSection
 #[win32_derive::dllexport(nolock)]
 pub fn EnterCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
@@ -252,7 +251,6 @@ pub fn EnterCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
     {
         return;
     }
-    let _winapi = crate::gil::parallel().then(|| crate::gil::enter("EnterCriticalSection"));
     if let Some(status) = cs_semaphore_failure(ctx, lpCriticalSection) {
         // esp is the wrapper's marker return address, the argument above it; the caller's own
         // return address is eip_context. RtlRaiseStatus: no parameters, noncontinuable.
@@ -392,7 +390,6 @@ fn srw_acquire(ctx: &mut Context, srw: u32, exclusive: bool) {
     if crate::gil::parallel() && !LOCK_YIELD.0 && srw_try(ctx, srw, exclusive) {
         return;
     }
-    let _winapi = crate::gil::parallel().then(|| crate::gil::enter("SRWLock"));
     if LOCK_YIELD.0 {
         crate::gil::yield_now();
     }

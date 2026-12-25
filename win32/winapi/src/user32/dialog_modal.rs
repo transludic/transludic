@@ -173,7 +173,10 @@ fn rule_target(ctx: &mut Context, rule: &Rule, name: &str, dlg: u32) -> Option<(
             (h != 0).then_some((*id, h))
         }
         Button::Text(text) => super::wnd::children(dlg).into_iter().find_map(|h| {
-            let t = String::from_utf16_lossy(super::state().windows.borrow().texts.get(&h)?);
+            let t = {
+                let st = super::lock();
+                String::from_utf16_lossy(st.windows.texts.get(&h)?)
+            };
             let id = super::wnd::with_window(HWND::from_raw(h), |w| w.id)?;
             (plain(&t) == plain(text)).then_some((id, h))
         }),

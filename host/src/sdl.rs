@@ -368,6 +368,10 @@ pub struct Surface {
     texture: *mut sdl::render::SDL_Texture,
 }
 
+// SAFETY: `Surface` is only accessed while holding the subsystem mutex (`ddraw::STATE` or
+// `user32::STATE`); renderer operations are serialized through `user32`.
+unsafe impl Send for Surface {}
+
 impl Surface {
     /// As set_indexed (the web host's doesn't wait for the page: false when it's busy); here it is
     /// always taken.
@@ -414,6 +418,10 @@ pub struct Window {
     /// null when running in headless mode
     renderer: *mut sdl::render::SDL_Renderer,
 }
+
+// SAFETY: `Window` is owned inside `user32::STATE`'s mutex so all window/renderer calls are
+// mutually excluded.
+unsafe impl Send for Window {}
 
 impl Window {
     pub fn create_surface(&mut self, width: u32, height: u32) -> Surface {

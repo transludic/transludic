@@ -4,15 +4,19 @@ AArch64 SB+cas_lds
  P0                | P1                ;
  MOV W4,#1         | MOV W4,#1         ;
  STR W4,[X1]       | STR W4,[X1]       ;
+ DMB ISH           | DMB ISH           ;
  LDAXR W20,[X2]    | LDAXR W20,[X2]    ;
  CBNZ W20,L01      | CBNZ W20,L11      ;
  MOV W5,#0         | MOV W5,#0         ;
  STLXR W8,W5,[X2]  | STLXR W8,W5,[X2]  ;
+ DMB ISH           | DMB ISH           ;
  B L02             | B L12             ;
  L01:              | L11:              ;
+ DMB ISH           | DMB ISH           ;
  LDAXR W7,[X2]     | LDAXR W7,[X2]     ;
  SUB W9,W7,W20     | SUB W9,W7,W20     ;
  CBNZ W9,L02       | CBNZ W9,L12       ;
  STLXR W8,W20,[X2] | STLXR W8,W20,[X2] ;
+ DMB ISH           | DMB ISH           ;
  L02:              | L12:              ;
 exists (0:X20=0 /\ 1:X20=0 /\ 0:X8=0 /\ 0:X9=0 /\ 1:X8=0 /\ 1:X9=0)

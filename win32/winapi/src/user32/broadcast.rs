@@ -105,7 +105,7 @@ fn broadcast(
 }
 
 // Wine: dlls/user32/message.c BroadcastSystemMessageA (BroadcastSystemMessageExA, no info)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn BroadcastSystemMessageA(
     ctx: &mut Context,
     flags: u32,
@@ -118,7 +118,7 @@ pub fn BroadcastSystemMessageA(
 }
 
 // Wine: dlls/user32/message.c BroadcastSystemMessageW (BroadcastSystemMessageExW, no info)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn BroadcastSystemMessageW(
     ctx: &mut Context,
     flags: u32,
@@ -132,7 +132,7 @@ pub fn BroadcastSystemMessageW(
 
 /// The BSMINFO isn't filled (Wine: a FIXME for BSF_QUERY with one; it's left as given).
 // Wine: dlls/user32/message.c BroadcastSystemMessageExA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn BroadcastSystemMessageExA(
     ctx: &mut Context,
     flags: u32,
@@ -147,7 +147,7 @@ pub fn BroadcastSystemMessageExA(
 }
 
 // Wine: dlls/user32/message.c BroadcastSystemMessageExW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn BroadcastSystemMessageExW(
     ctx: &mut Context,
     flags: u32,

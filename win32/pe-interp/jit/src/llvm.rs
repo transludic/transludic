@@ -2711,10 +2711,18 @@ impl Lx<'_> {
                     }
                     Op::Swap { size, addr, val } => {
                         let (a, v) = (self.val(*addr), self.val(*val));
+                        // Issue #2848: on wasm32, bracket RMW helpers with `fence seq_cst`
+                        // (`atomic.fence`) so LL/SC ARM64 Wasm engines preserve full SeqCst order.
+                        if self.wasm {
+                            let _ = writeln!(self.body, "  fence seq_cst");
+                        }
                         let _ = writeln!(
                             self.body,
                             "  {me} = call i32 @tcir_xchg(ptr %st, i32 {size}, i32 {a}, i32 {v})"
                         );
+                        if self.wasm {
+                            let _ = writeln!(self.body, "  fence seq_cst");
+                        }
                     }
                     Op::Dos { .. } | Op::DosDue | Op::SegBase(_) => self.dos_op(&me, op),
                     Op::PortIn(p) => {
@@ -2729,10 +2737,16 @@ impl Lx<'_> {
                         val,
                     } => {
                         let (a, v) = (self.val(*addr), self.val(*val));
+                        if self.wasm {
+                            let _ = writeln!(self.body, "  fence seq_cst");
+                        }
                         let _ = writeln!(
                             self.body,
                             "  {me} = call i32 @tcir_locked(ptr %st, i32 {op}, i32 {size}, i32 {a}, i32 {v})"
                         );
+                        if self.wasm {
+                            let _ = writeln!(self.body, "  fence seq_cst");
+                        }
                     }
                     // irops: cmpxchg and cmpxchg8b with memory (runtime tcir.rs tcir_cmpxchg,
                     // tcir_cmpxchg8b); without a lock the store runs on a match only.
@@ -2745,10 +2759,16 @@ impl Lx<'_> {
                     } => {
                         let (a, e, n) = (self.val(*addr), self.val(*expect), self.val(*new));
                         if *locked {
+                            if self.wasm {
+                                let _ = writeln!(self.body, "  fence seq_cst");
+                            }
                             let _ = writeln!(
                                 self.body,
                                 "  {me} = call i32 @tcir_cmpxchg(ptr %st, i32 {size}, i32 {a}, i32 {e}, i32 {n})"
                             );
+                            if self.wasm {
+                                let _ = writeln!(self.body, "  fence seq_cst");
+                            }
                         } else if self.vga_may_hit(*addr, u32::from(*size)) {
                             let t = ["", "i8", "i16", "", "i32"][*size as usize];
                             self.vga_load_scalar(*addr, *size, &me, "", "", "");
@@ -2810,10 +2830,16 @@ impl Lx<'_> {
                             );
                         }
                         if *locked {
+                            if self.wasm {
+                                let _ = writeln!(self.body, "  fence seq_cst");
+                            }
                             let _ = writeln!(
                                 self.body,
                                 "  {me}t = call i64 @tcir_cmpxchg8b(ptr %st, i32 {a}, i64 {me}e, i64 {me}n)"
                             );
+                            if self.wasm {
+                                let _ = writeln!(self.body, "  fence seq_cst");
+                            }
                         } else if self.vga_may_hit(*addr, 8) {
                             self.vga_load_i64(*addr, &me, &format!("{me}t"), false, "", "", "");
                             let _ = writeln!(self.body, "  {me}c = icmp eq i64 {me}t, {me}e");

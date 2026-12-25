@@ -114,7 +114,7 @@ fn notify_devices(dev: &Registered, out: &mut Vec<(u32, u32)>) {
 }
 
 // Wine: dlls/win32u/rawinput.c NtUserRegisterRawInputDevices
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn RegisterRawInputDevices(
     ctx: &mut Context,
     pRawInputDevices: u32,
@@ -172,7 +172,7 @@ pub fn RegisterRawInputDevices(
 }
 
 // Wine: dlls/win32u/rawinput.c NtUserGetRegisteredRawInputDevices
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetRegisteredRawInputDevices(
     ctx: &mut Context,
     pRawInputDevices: u32,
@@ -211,7 +211,7 @@ pub fn GetRegisteredRawInputDevices(
 }
 
 // Wine: dlls/win32u/rawinput.c NtUserGetRawInputData
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetRawInputData(
     ctx: &mut Context,
     hRawInput: u32,
@@ -278,7 +278,7 @@ const RAWINPUT_SIZE: u32 = HEADER_SIZE + 24;
 // (ERROR_INSUFFICIENT_BUFFER) with *pcbSize its size. With none left, a buffer no bigger than
 // sizeof(RAWINPUT) is ERROR_INSUFFICIENT_BUFFER too, and an empty queue sets *pcbSize to 0.
 // Taking any sets GetMessageTime to the last one's time.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetRawInputBuffer(ctx: &mut Context, pData: u32, pcbSize: u32, cbSizeHeader: u32) -> u32 {
     if cbSizeHeader != HEADER_SIZE || pcbSize == 0 {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
@@ -464,7 +464,7 @@ pub(crate) fn key_from_message(message: u32, vkey: u32, lp: u32) -> RawEvent {
 /// Note `event` for GetRawInputData and return its WM_INPUT (window, wParam, lParam), or None
 /// when its device isn't registered. Wine: server/queue.c queue_rawinput_message (to the
 /// registration's target, else the focus window, else `msg_hwnd`, the input's window here).
-pub(crate) fn queue_event(msg_hwnd: u32, event: RawEvent) -> Option<(u32, u32, u32)> {
+pub(crate) fn queue_event(msg_hwnd: u32, focus: u32, event: RawEvent) -> Option<(u32, u32, u32)> {
     let usage = match event {
         RawEvent::Mouse { .. } => USAGE_MOUSE,
         RawEvent::Key { .. } => USAGE_KEYBOARD,
@@ -506,7 +506,6 @@ pub(crate) fn queue_event(msg_hwnd: u32, event: RawEvent) -> Option<(u32, u32, u
             (RIM_TYPEKEYBOARD, KEYBOARD_DEVICE)
         }
     };
-    let focus = super::wnd::focus_window();
     let hwnd = if reg.target != 0 {
         reg.target
     } else if focus != 0 {

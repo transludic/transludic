@@ -66,24 +66,22 @@ pub fn query(ctx: &mut Context, version: u32, dd: u32, out: u32) -> u32 {
     let this = if have != 0 {
         have
     } else {
-        let made = unsafe {
-            match version {
-                1 => new_iface(
-                    ctx,
-                    &mut *std::ptr::addr_of_mut!(IDirect3D::VTABLE),
-                    IDirect3D::EXPORTS,
-                ),
-                2 => new_iface(
-                    ctx,
-                    &mut *std::ptr::addr_of_mut!(IDirect3D2::VTABLE),
-                    IDirect3D2::EXPORTS,
-                ),
-                _ => new_iface(
-                    ctx,
-                    &mut *std::ptr::addr_of_mut!(IDirect3D3::VTABLE),
-                    IDirect3D3::EXPORTS,
-                ),
-            }
+        let made = match version {
+            1 => new_iface(
+                ctx,
+                std::ptr::addr_of_mut!(IDirect3D::VTABLE),
+                IDirect3D::EXPORTS,
+            ),
+            2 => new_iface(
+                ctx,
+                std::ptr::addr_of_mut!(IDirect3D2::VTABLE),
+                IDirect3D2::EXPORTS,
+            ),
+            _ => new_iface(
+                ctx,
+                std::ptr::addr_of_mut!(IDirect3D3::VTABLE),
+                IDirect3D3::EXPORTS,
+            ),
         };
         let Some(this) = made else {
             out_ptr(ctx, out, 0);
@@ -515,7 +513,9 @@ pub mod IDirect3D3 {
     ) -> u32 {
         note("IDirect3D3::CreateVertexBuffer");
         let vb = crate::d3d6::IDirect3DVertexBuffer::EXPORTS;
-        let vtable = unsafe { *std::ptr::addr_of!(crate::d3d6::IDirect3DVertexBuffer::VTABLE) };
+        let vtable = crate::com::load_vtable(std::ptr::addr_of!(
+            crate::d3d6::IDirect3DVertexBuffer::VTABLE
+        ));
         // Wine: d3d3_CreateVertexBuffer: aggregation, then a NULL out or desc, first.
         if outer != 0 {
             return CLASS_E_NOAGGREGATION;

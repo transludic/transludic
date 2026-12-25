@@ -3,7 +3,9 @@ AArch64 SB+xchgs
 { 0:X1=x; 0:X2=y; 1:X1=y; 1:X2=x; }
  P0               | P1               ;
  MOV W5,#1        | MOV W5,#1        ;
+ DMB ISH          | DMB ISH          ;
  LDAXR W6,[X1]    | LDAXR W6,[X1]    ;
  STLXR W8,W5,[X1] | STLXR W8,W5,[X1] ;
+ DMB ISH          | DMB ISH          ;
  LDR W20,[X2]     | LDR W20,[X2]     ;
 exists (0:X20=0 /\ 1:X20=0 /\ 0:X8=0 /\ 1:X8=0)
