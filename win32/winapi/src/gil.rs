@@ -336,11 +336,16 @@ pub mod lock_audit {
     pub const LOADER: u8 = 10;
     /// `gil::enter` / `WINAPI_GIL` (recursive).
     pub const WINAPI_GIL: u8 = 20;
-    /// `d3dim::STATE` / `d3dim::BRIDGE` (calls `ddraw` (30) and `d3d6`/`d3d9`).
+    /// Unified reentrant call-level lock for `ddraw`, `d3dim`, `d3d6`, and `d3d8`
+    /// (Wine: `wined3d_mutex_lock`), held across each API call and released only around guest code.
+    pub const DDRAW_API: u8 = 26;
+    /// `d3dim::STATE` (calls `d3dim::BRIDGE` (29), `ddraw` (30), and `d3d6`/`d3d9`).
     pub const D3DIM: u8 = 28;
+    /// `d3dim::BRIDGE` (calls `ddraw` (30), `d3d6` (31), and `d3d9` (33)).
+    pub const D3DIM_BRIDGE: u8 = 29;
     /// `ddraw::State` (legacy alias `USER32_DDRAW` retained for lock-audit tests).
     pub const DDRAW: u8 = 30;
-    /// `user32::State` / `ddraw::State` boundary for `assert_none_held` (ranks >= 28).
+    /// `user32::State` / `ddraw::State` boundary for `assert_none_held` (ranks >= `DDRAW_API`).
     pub const USER32_DDRAW: u8 = 30;
     /// `d3d6::STATE` / `d3d8::HANDLES` (calls `d3d9` (33) and `user32` (35)).
     pub const D3D6_D3D8: u8 = 31;
@@ -374,7 +379,7 @@ pub mod lock_audit {
 
     #[cfg(any(debug_assertions, test))]
     mod imp {
-        use super::{D3DIM, LOADER, WINAPI_GIL};
+        use super::{DDRAW_API, LOADER, WINAPI_GIL};
         use std::cell::RefCell;
 
         thread_local! {
@@ -421,11 +426,11 @@ pub mod lock_audit {
 
         /// Push the cooperative `program::LOADER` lock (rank 10), whose acquisition runs through
         /// `gil::wait_until` (dropping `WINAPI_GIL` if contended). Allowed while holding
-        /// `LOADER` (10) or `WINAPI_GIL` (20), but panics if any rank >= 30 lock is held.
+        /// `LOADER` (10) or `WINAPI_GIL` (20), but panics if any subsystem lock (`>= DDRAW_API`) is held.
         pub fn push_loader(name: &'static str) -> Guard {
             HELD_RANKS.with(|held| {
                 let mut held = held.borrow_mut();
-                if let Some((r, n)) = held.iter().copied().find(|&(r, _)| r >= D3DIM) {
+                if let Some((r, n)) = held.iter().copied().find(|&(r, _)| r >= DDRAW_API) {
                     panic!(
                         "lock_audit: rank inversion acquiring {name} (rank {LOADER}) while \
                          holding {n} (rank {r}); held={held:?}"
@@ -436,12 +441,12 @@ pub mod lock_audit {
             Guard { rank: LOADER, name }
         }
 
-        /// Assert that no subsystem lock of rank >= 30 is held at a guest-callback or wait
+        /// Assert that no subsystem lock (`>= DDRAW_API`) is held at a guest-callback or wait
         /// boundary.
         pub fn assert_none_held(site: &'static str) {
             let _ = HELD_RANKS.try_with(|held| {
                 let held = held.borrow();
-                if let Some((r, n)) = held.iter().copied().find(|&(r, _)| r >= D3DIM) {
+                if let Some((r, n)) = held.iter().copied().find(|&(r, _)| r >= DDRAW_API) {
                     panic!("lock_audit: lock {n} (rank {r}) held across {site}; held={held:?}");
                 }
             });
@@ -553,7 +558,9 @@ pub fn enter_nolock(name: &'static str) -> Option<Enter> {
         if cfg!(test) || lock_stats::on() {
             NOLOCK.fetch_add(1, Ordering::Relaxed);
         }
-        if threaded() && !holding() {
+        // H97: only check suspension when a safepoint/suspend request is actually live (avoids
+        // per-call TLS + indirect hook call while another thread is self-suspended).
+        if runtime::interrupt::SAFEPOINT_REQUESTS.load(Ordering::Relaxed) != 0 && !holding() {
             park_if_suspended();
         }
         None
@@ -1121,79 +1128,6 @@ mod owner {
 #[cfg(any(debug_assertions, test))]
 pub fn owns_turn() -> bool {
     GUEST.get() && owner::held()
-}
-
-/// Parallel mode: winapi state reached by a guest thread without the lock (an entry into
-/// winapi that bypasses the builtins' wrappers). Logged the first few times per `what`, with
-/// where from, then counted (THESEUS_THREAD_STATS).
-///
-/// In debug/test builds with `THESEUS_STRICT_LOCKS=1`, panics immediately if a guest thread
-/// reaches protected state without `owns_turn()` (including inside `gil::blocking` or in parallel
-/// mode without the winapi lock).
-#[inline]
-pub fn check_held(what: &'static str) {
-    #[cfg(any(debug_assertions, test))]
-    if GUEST.get() && !ACQUIRING.get() && !owns_turn() {
-        check_held_strict(what);
-    }
-    // A translated init registers exports under the kernel32 lock before the loader has counted
-    // the modules. A diagnostic must never choose (and cache) the process mode while those notes
-    // are still arriving.
-    if MODE.get() != Some(&Mode::Parallel) || OWN.get() || !GUEST.get() || ACQUIRING.get() {
-        return;
-    }
-    check_held_report(what);
-}
-
-#[cfg(any(debug_assertions, test))]
-#[cold]
-#[inline(never)]
-fn check_held_strict(what: &'static str) {
-    if envvar::var("THESEUS_STRICT_LOCKS").as_deref() == Ok("1") {
-        let bt = std::backtrace::Backtrace::force_capture().to_string();
-        let frames: Vec<&str> = bt
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.contains("winapi::") && !l.contains("gil::check_held"))
-            .take(6)
-            .collect();
-        panic!(
-            "THESEUS_STRICT_LOCKS: {what} reached without owns_turn(): {}",
-            frames.join(" <- ")
-        );
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn check_held_report(what: &'static str) {
-    static SEEN: Mutex<Vec<(&'static str, u32)>> = Mutex::new(Vec::new());
-    let n = {
-        let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-        match seen.iter_mut().find(|e| e.0 == what) {
-            Some(e) => {
-                e.1 = e.1.saturating_add(1);
-                e.1
-            }
-            None => {
-                seen.push((what, 1));
-                1
-            }
-        }
-    };
-    if n <= 3 || n.is_power_of_two() {
-        let bt = std::backtrace::Backtrace::force_capture().to_string();
-        let frames: Vec<&str> = bt
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.contains("winapi::") && !l.contains("gil::check_held"))
-            .take(4)
-            .collect();
-        log::warn!(
-            "parallel: {what} without the winapi lock (#{n}): {}",
-            frames.join(" <- ")
-        );
-    }
 }
 
 /// Install the parallel mode's guest hooks (at load, before any guest code runs).

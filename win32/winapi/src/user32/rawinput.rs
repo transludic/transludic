@@ -318,9 +318,16 @@ pub fn GetRawInputBuffer(ctx: &mut Context, pData: u32, pcbSize: u32, cbSizeHead
             return false;
         }
         let at = pData.wrapping_add(total);
-        memory.write::<[u32; 4]>(at, [event.kind, size, event.device, event.wparam]);
-        for (i, b) in event.data.iter().enumerate() {
-            memory.write::<u8>(at.wrapping_add(HEADER_SIZE).wrapping_add(i as u32), *b);
+        let hdr = [event.kind, size, event.device, event.wparam];
+        let mut hdr_bytes = [0u8; 16];
+        for (i, w) in hdr.iter().enumerate() {
+            hdr_bytes[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        if !crate::guest::write_bytes(memory, at, &hdr_bytes)
+            || !crate::guest::write_bytes(memory, at.wrapping_add(HEADER_SIZE), &event.data)
+        {
+            crate::guest::bad_pointer("GetRawInputBuffer", at);
+            return false;
         }
         total = total.saturating_add(size.saturating_add(3) & !3);
         true

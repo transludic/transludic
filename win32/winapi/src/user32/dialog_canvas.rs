@@ -564,32 +564,48 @@ const TEXT_MAX: usize = 1024;
 
 /// Show the canvas: the host window's pixels with `dlgs` drawn over them, bottom first (none:
 /// the pixels, or the desktop's colour where the program has drawn none).
+///
+/// H88: hold `user32::lock()` while reading `window.pixels` and copying them into the overlay so
+/// a concurrent `Window::fit` cannot free or reallocate the buffer underneath.
 fn present(ctx: &mut Context, dlgs: &[u32]) {
-    let Some((w, h, pixels)) = super::lock()
-        .window
-        .as_ref()
-        .map(|h| (h.width, h.height, h.pixels))
-    else {
-        return;
-    };
-    let Some(len) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
-        return;
-    };
-    if len == 0 {
-        return;
-    }
     // (A RECT, then TEXT_MAX UTF-16 units.)
     const SCRATCH_LEN: u32 = 2064;
-    let scratch_len = SCRATCH_LEN;
-    let Some(total) = len.checked_add(scratch_len) else {
-        return;
-    };
-    let Some(overlay) = crate::kernel32::lock()
-        .process_heap
-        .try_alloc(&mut ctx.memory, total)
-        .filter(|&a| a != 0)
-    else {
-        log::warn!("dialog in the canvas: no memory for a {w}x{h} overlay; not drawn");
+    let Some((w, h, len, overlay, copied)) = ({
+        let st = super::lock();
+        let Some((w, h, pixels)) = st.window.as_ref().map(|h| (h.width, h.height, h.pixels)) else {
+            return;
+        };
+        let Some(len) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        let Some(total) = len.checked_add(SCRATCH_LEN) else {
+            return;
+        };
+        let Some(overlay) = crate::kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, total)
+            .filter(|&a| a != 0)
+        else {
+            log::warn!("dialog in the canvas: no memory for a {w}x{h} overlay; not drawn");
+            return;
+        };
+        let (o, l) = (overlay as usize, len as usize);
+        let copied = pixels.is_some_and(|p| {
+            let p = p as usize;
+            p.checked_add(l)
+                .is_some_and(|end| end <= ctx.memory.bytes.len())
+                && o.checked_add(l)
+                    .is_some_and(|end| end <= ctx.memory.bytes.len())
+                && {
+                    ctx.memory.bytes.copy_within(p..p.wrapping_add(l), o);
+                    true
+                }
+        });
+        Some((w, h, len, overlay, copied))
+    }) else {
         return;
     };
     let sc = Scratch {
@@ -597,17 +613,6 @@ fn present(ctx: &mut Context, dlgs: &[u32]) {
         text: overlay.wrapping_add(len).wrapping_add(16),
     };
     let (o, l) = (overlay as usize, len as usize);
-    let copied = pixels.is_some_and(|p| {
-        let p = p as usize;
-        p.checked_add(l)
-            .is_some_and(|end| end <= ctx.memory.bytes.len())
-            && o.checked_add(l)
-                .is_some_and(|end| end <= ctx.memory.bytes.len())
-            && {
-                ctx.memory.bytes.copy_within(p..p.wrapping_add(l), o);
-                true
-            }
-    });
     // (new_memory_dc: release_dc frees the bitmap object with the DC.)
     let bitmap = crate::gdi32::Bitmap::new_simple(w, h, overlay);
     let hdc = crate::gdi32::lock().new_memory_dc(bitmap);

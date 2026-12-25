@@ -65,7 +65,12 @@ pub struct Bridge {
 static BRIDGE: std::sync::Mutex<Option<Bridge>> = std::sync::Mutex::new(None);
 
 fn bridge() -> LockedState<Bridge> {
-    LockedState::from_or_init(&BRIDGE, Default::default)
+    LockedState::from_or_init_ranked(
+        &BRIDGE,
+        crate::gil::lock_audit::D3DIM_BRIDGE,
+        "d3dim::BRIDGE",
+        Default::default,
+    )
 }
 
 // Counters (condition 3 of the coordinator's go-ahead): totals, and the frames they span.
@@ -236,6 +241,11 @@ pub fn before_gpu_use(ctx: &mut Context, this: u32, kind: Kind) -> Option<Mirror
         return Some(m);
     }
     let addr = addr_of(this)?;
+    // H80: clear `sysmem_newer` before copying (in addition to holding the unified ddraw API
+    // lock) so any concurrent CPU write/unlock that lands afterward is never lost.
+    if let Some(x) = bridge().mirrors.get_mut(&addr) {
+        x.sysmem_newer = false;
+    }
     if m.kind == Kind::Depth {
         // Wine: wined3d_texture_load_location to the GPU: the Z-buffer the program wrote (a
         // Lock, a Blt, DDBLT_DEPTHFILL) is uploaded (ddraw2.c test_depth_blit 1552).
@@ -280,9 +290,6 @@ pub fn before_gpu_use(ctx: &mut Context, this: u32, kind: Kind) -> Option<Mirror
         crate::d3d6::mark_written(m.key);
         UPLOADS.fetch_add(1, Relaxed);
         UPLOAD_BYTES.fetch_add(n, Relaxed);
-    }
-    if let Some(x) = bridge().mirrors.get_mut(&addr) {
-        x.sysmem_newer = false;
     }
     mirror(addr)
 }

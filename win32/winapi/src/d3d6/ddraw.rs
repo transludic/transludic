@@ -96,7 +96,10 @@ fn enum_modes(ctx: &mut Context, filter: u32, context: u32, cb: u32, size: u32) 
     for mode in listed_modes(want) {
         ctx.memory.write::<u32>(desc, size);
         display_mode_desc(ctx, desc, mode);
-        if ctx.call_guest(Cont(Context::enter_func, cb), &[desc, context]) == 0 {
+        let r = crate::ddraw::without_api_lock(|| {
+            ctx.call_guest(Cont(Context::enter_func, cb), &[desc, context])
+        });
+        if r == 0 {
             break;
         }
     }
@@ -176,7 +179,7 @@ fn set_display_mode(ctx: &mut Context, this: u32, w: u32, h: u32, bpp: u32) -> u
     // (Wine: ddraw7_SetDisplayMode -> wined3d_output_set_display_mode -> ChangeDisplaySettingsEx,
     // whose display_mode_changed broadcasts WM_DISPLAYCHANGE).
     if crate::user32::set_mode(Some((w, h, bpp))) {
-        crate::user32::broadcast_display_change(ctx);
+        crate::ddraw::without_api_lock(|| crate::user32::broadcast_display_change(ctx));
     }
     DD_OK
 }
@@ -217,7 +220,7 @@ fn restore_display_mode(ctx: &mut Context, this: u32) -> u32 {
 /// mode again).
 fn put_back_registry_mode(ctx: &mut Context) {
     if crate::user32::set_mode(None) {
-        crate::user32::broadcast_display_change(ctx);
+        crate::ddraw::without_api_lock(|| crate::user32::broadcast_display_change(ctx));
     }
     if lock().mode.is_some() {
         crate::faked::faked!(
@@ -378,20 +381,24 @@ pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
                 "ddraw",
                 "d3d6: exclusive window's WM_ACTIVATEAPP(TRUE) restores it from minimized (Windows: the user's taskbar click; the web host has no taskbar)"
             );
-            crate::user32::ShowWindow(ctx, hwnd, 9); // SW_RESTORE
+            crate::ddraw::without_api_lock(|| {
+                crate::user32::ShowWindow(ctx, hwnd, 9); // SW_RESTORE
+            });
         }
         if let Some(mode) = mode {
             if crate::user32::set_mode(Some(mode)) {
-                crate::user32::broadcast_display_change(ctx);
+                crate::ddraw::without_api_lock(|| crate::user32::broadcast_display_change(ctx));
             }
         }
     } else {
         if crate::user32::set_mode(None) {
-            crate::user32::broadcast_display_change(ctx);
+            crate::ddraw::without_api_lock(|| crate::user32::broadcast_display_change(ctx));
         }
         let hwnd = crate::user32::HWND::from_raw(window);
         if crate::user32::IsWindowVisible(ctx, hwnd) {
-            crate::user32::ShowWindow(ctx, hwnd, 6); // SW_MINIMIZE
+            crate::ddraw::without_api_lock(|| {
+                crate::user32::ShowWindow(ctx, hwnd, 6); // SW_MINIMIZE
+            });
         }
     }
 }
@@ -1474,7 +1481,10 @@ pub mod IDirectDrawSurface4 {
             ctx.memory.write::<u32>(desc, 124);
             fill_desc(ctx, a, desc, 0, 0);
             surface_addref(a);
-            if ctx.call_guest(Cont(Context::enter_func, cb), &[a, desc, context]) == 0 {
+            let r = crate::ddraw::without_api_lock(|| {
+                ctx.call_guest(Cont(Context::enter_func, cb), &[a, desc, context])
+            });
+            if r == 0 {
                 break;
             }
         }

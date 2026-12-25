@@ -174,6 +174,7 @@ impl Handles {
 static HANDLES: Mutex<Option<Handles>> = Mutex::new(None);
 
 fn with_handles<R>(f: impl FnOnce(&mut Handles) -> R) -> R {
+    let _audit = crate::gil::lock_audit::push(crate::gil::lock_audit::D3D6_D3D8, "d3d8::HANDLES");
     let mut g = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Default::default))
 }
@@ -440,7 +441,8 @@ fn create_device(
     if adapter != 0 || !translate::present_params_valid(&p) {
         return D3DERR_INVALIDCALL;
     }
-    // D3DCREATE_MULTITHREADED (4): every call takes the d3d9 lock anyway.
+    // D3DCREATE_MULTITHREADED (4): every d3d8 call holds the unified ddraw/d3d API lock
+    // (`ddraw::API_LOCK`), serializing state, targets, textures, and draws atomically.
     d3d9::lock().d3d8 = true;
     let hr = with_present_params(ctx, pp, false, |ctx, pp9| {
         d3d9::IDirect3D9::create_device(ctx, adapter, device_type, focus_window, flags, pp9, out)

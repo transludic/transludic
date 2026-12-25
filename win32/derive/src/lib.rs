@@ -399,25 +399,43 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     // into the body there, and the wrapper has none (`faked_hook` below).
     let ignores_kind = stub_kind == stub_kind::IGNORES || stub_kind == stub_kind::IGNORES_FAILS;
     let fallthrough = ignores_args(&func.sig, &func.block).filter(|&i| ignores_kind && i > 0);
-    if let Some(at) = fallthrough {
-        let kind = if stub_kind == stub_kind::IGNORES_FAILS {
-            "ignores-fails"
-        } else {
-            "ignores"
-        };
-        let name_lit = func.sig.ident.to_string();
-        let hit: Stmt = syn::parse_quote! {
-            {
-                static SITE: ::winapi::faked::Site = ::winapi::faked::Site::new(
-                    #kind, "builtin", concat!(module_path!(), "::", #name_lit));
-                ::winapi::faked::builtin(&SITE);
-            }
-        };
+    {
         let mut f: ItemFn = match syn::parse(tokens.clone()) {
             Ok(f) => f,
             Err(e) => return e.to_compile_error().into(),
         };
-        f.block.stmts.insert(at, hit);
+        if let Some(at) = fallthrough {
+            let kind = if stub_kind == stub_kind::IGNORES_FAILS {
+                "ignores-fails"
+            } else {
+                "ignores"
+            };
+            let name_lit = func.sig.ident.to_string();
+            let hit: Stmt = syn::parse_quote! {
+                {
+                    static SITE: ::winapi::faked::Site = ::winapi::faked::Site::new(
+                        #kind, "builtin", concat!(module_path!(), "::", #name_lit));
+                    ::winapi::faked::builtin(&SITE);
+                }
+            };
+            f.block.stmts.insert(at, hit);
+        }
+        // Unified whole-call lock for ddraw, d3dim, d3d6, and d3d8 (H78-H82): evaluated at
+        // compile time from `module_path!()` so non-ddraw/d3d exports pay zero cost, while every
+        // ddraw/d3dim/d3d6/d3d8 export holds `ddraw::api_lock()` for its full execution (both
+        // guest calls and direct Rust test calls), releasing it only around guest code.
+        let api_lock_const: Stmt = syn::parse_quote! {
+            const _IS_DDRAW_API: bool = ::winapi::ddraw::is_ddraw_api_module(module_path!());
+        };
+        let api_lock_guard: Stmt = syn::parse_quote! {
+            let _ddraw_api_lock = if _IS_DDRAW_API {
+                Some(::winapi::ddraw::api_lock())
+            } else {
+                None
+            };
+        };
+        f.block.stmts.insert(0, api_lock_guard);
+        f.block.stmts.insert(0, api_lock_const);
         tokens = quote!(#f).into();
     }
     let stub_const = format_ident!("{}_STUB", func.sig.ident);

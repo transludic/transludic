@@ -596,17 +596,20 @@ impl MessageQueue {
 
 /// Read one pending host message, if any available, firing DirectInput notifications outside the
 /// `user32` lock.
+///
+/// H98: dequeue scripted and `SendInput` events under `user32::lock()` alongside enqueueing them
+/// so concurrent pollers preserve event order.
 pub(super) fn poll_host() {
     crate::bot::tick();
-    let due = super::script::due_events();
-    let injected = super::input::take_injected();
     let host_msg = host::host().poll();
-    if due.is_empty() && injected.is_empty() && host_msg.is_none() {
+    if host_msg.is_none() && !super::script::may_have_due() && !super::input::has_injected() {
         return;
     }
     let mut notify = DinputNotify::default();
     {
         let mut st = lock();
+        let due = super::script::due_events();
+        let injected = super::input::take_injected();
         for message in due {
             st.enqueue_message_inner(message, &mut notify);
         }
@@ -622,18 +625,18 @@ pub(super) fn poll_host() {
 /// input state without going through the window message queue.
 pub fn poll_host_all() {
     crate::bot::tick();
-    let due = super::script::due_events();
-    let injected = super::input::take_injected();
     let mut host_msgs = Vec::new();
     while let Some(message) = host::host().poll() {
         host_msgs.push(message);
     }
-    if due.is_empty() && injected.is_empty() && host_msgs.is_empty() {
+    if host_msgs.is_empty() && !super::script::may_have_due() && !super::input::has_injected() {
         return;
     }
     let mut notify = DinputNotify::default();
     {
         let mut st = lock();
+        let due = super::script::due_events();
+        let injected = super::input::take_injected();
         for message in due {
             st.enqueue_message_inner(message, &mut notify);
         }
@@ -1919,14 +1922,16 @@ pub(crate) fn drop_window_messages(hwnd: u32) {
 /// Queue the input the program synthesized (SendInput, keybd_event) now, from any thread (the
 /// host's own events are read on the main thread only).
 pub(super) fn take_injected_input() {
-    let injected = super::input::take_injected();
-    if injected.is_empty() {
+    if !super::input::has_injected() {
         return;
     }
     let mut notify = DinputNotify::default();
     {
         let mut st = lock();
-        st.enqueue_injected(injected, &mut notify);
+        let injected = super::input::take_injected();
+        if !injected.is_empty() {
+            st.enqueue_injected(injected, &mut notify);
+        }
     }
     notify.fire();
 }

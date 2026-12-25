@@ -1501,6 +1501,11 @@ pub fn MapVirtualKeyW(ctx: &mut Context, uCode: u32, uMapType: u32) -> u32 {
 /// the message queue takes it as host input (poll_host), so window messages, GetKeyState,
 /// GetAsyncKeyState and DirectInput see it as they see the user's.
 static INJECTED: std::sync::Mutex<VecDeque<Injected>> = std::sync::Mutex::new(VecDeque::new());
+static HAS_INJECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn has_injected() -> bool {
+    HAS_INJECTED.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// One piece of synthesized input.
 pub(super) enum Injected {
@@ -1517,6 +1522,7 @@ pub(super) enum Injected {
 /// The synthesized input not yet taken (message.rs's poll).
 pub(super) fn take_injected() -> Vec<Injected> {
     let mut q = INJECTED.lock().unwrap_or_else(|e| e.into_inner());
+    HAS_INJECTED.store(false, std::sync::atomic::Ordering::Release);
     if q.is_empty() {
         return Vec::new();
     }
@@ -1756,10 +1762,9 @@ fn mouse_input(
 /// Tests: `msg` arrives from the host, as the queue's next poll takes it.
 #[cfg(test)]
 pub(crate) fn inject_host(msg: host::Message) {
-    INJECTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back(Injected::Host(msg, true));
+    let mut q = INJECTED.lock().unwrap_or_else(|e| e.into_inner());
+    q.push_back(Injected::Host(msg, true));
+    HAS_INJECTED.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Queue synthesized input (`inputs`, in order) and take it into the input state at once, as
@@ -1768,10 +1773,11 @@ fn inject(inputs: Vec<Injected>) {
     if inputs.is_empty() {
         return;
     }
-    INJECTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .extend(inputs);
+    {
+        let mut q = INJECTED.lock().unwrap_or_else(|e| e.into_inner());
+        q.extend(inputs);
+        HAS_INJECTED.store(true, std::sync::atomic::Ordering::Release);
+    }
     super::message::poll_host_all();
 }
 

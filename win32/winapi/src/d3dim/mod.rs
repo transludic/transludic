@@ -425,7 +425,12 @@ pub struct State {
 static STATE: std::sync::Mutex<Option<State>> = std::sync::Mutex::new(None);
 
 pub fn lock() -> LockedState<State> {
-    LockedState::from_or_init(&STATE, Default::default)
+    LockedState::from_or_init_ranked(
+        &STATE,
+        crate::gil::lock_audit::D3DIM,
+        "d3dim::STATE",
+        Default::default,
+    )
 }
 
 pub(crate) fn obj(this: u32) -> Option<Obj> {

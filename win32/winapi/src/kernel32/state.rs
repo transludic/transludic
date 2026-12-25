@@ -106,8 +106,10 @@ pub struct State {
     /// PEB->LdrData (ldr.rs), 0 before init_process.
     pub ldr_data: u32,
     /// Threads currently parked in parallel per-object/WFMO waits (for `QueueUserAPC`,
-    /// `TerminateThread`, and `ResumeThread` targeted wakeups without global `SIGNALS`).
-    pub parked_waiters: Vec<(u32, std::sync::Arc<kernel32::event::WaitNotify>)>,
+    /// `TerminateThread`, `ResumeThread`, and `winmm` timer deadline wakeups without global
+    /// `SIGNALS`). The bool records whether the waiter runs winmm timers (`!in_critical_section()
+    /// && !winmm::in_timer()`).
+    pub parked_waiters: Vec<(u32, std::sync::Arc<kernel32::event::WaitNotify>, bool)>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);

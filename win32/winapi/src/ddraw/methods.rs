@@ -691,7 +691,9 @@ pub fn enum_display_modes(
                 .process_heap
                 .alloc(&mut ctx.memory, bytes.len() as u32);
             crate::guest::write_bytes(&mut ctx.memory, at, &bytes);
-            let ret = ctx.call_guest(runtime::Cont(Context::enter_func, callback), &[at, context]);
+            let ret = crate::ddraw::without_api_lock(|| {
+                ctx.call_guest(runtime::Cont(Context::enter_func, callback), &[at, context])
+            });
             crate::kernel32::lock()
                 .process_heap
                 .free(&mut ctx.memory, at);
@@ -880,10 +882,12 @@ pub fn enum_surfaces(
             .process_heap
             .alloc(&mut ctx.memory, bytes.len() as u32);
         crate::guest::write_bytes(&mut ctx.memory, at, &bytes);
-        let ret = ctx.call_guest(
-            runtime::Cont(Context::enter_func, callback),
-            &[addr, at, context],
-        );
+        let ret = crate::ddraw::without_api_lock(|| {
+            ctx.call_guest(
+                runtime::Cont(Context::enter_func, callback),
+                &[addr, at, context],
+            )
+        });
         crate::kernel32::lock()
             .process_heap
             .free(&mut ctx.memory, at);
@@ -935,10 +939,12 @@ fn enum_can_be_created(
             .process_heap
             .alloc(&mut ctx.memory, bytes.len() as u32);
         crate::guest::write_bytes(&mut ctx.memory, at, &bytes);
-        let ret = ctx.call_guest(
-            runtime::Cont(Context::enter_func, callback),
-            &[0, at, context],
-        );
+        let ret = crate::ddraw::without_api_lock(|| {
+            ctx.call_guest(
+                runtime::Cont(Context::enter_func, callback),
+                &[0, at, context],
+            )
+        });
         crate::kernel32::lock()
             .process_heap
             .free(&mut ctx.memory, at);
@@ -1231,16 +1237,18 @@ fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u
         // DDSCL_NOWINDOWCHANGES: SetWindowPos(HWND_NOTOPMOST, SWP_NOMOVE | SWP_NOSIZE |
         // SWP_NOACTIVATE).
         use crate::user32::fullscreen::{SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
-        crate::user32::SetWindowPos(
-            ctx,
-            crate::user32::HWND::from_raw(old_window),
-            0xffff_fffe, // HWND_NOTOPMOST
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+        crate::ddraw::without_api_lock(|| {
+            crate::user32::SetWindowPos(
+                ctx,
+                crate::user32::HWND::from_raw(old_window),
+                0xffff_fffe, // HWND_NOTOPMOST
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        });
     }
     if restore {
         // Wine: dlls/ddraw/ddraw.c ddraw_set_cooperative_level: ddraw_create_swapchain makes this
@@ -1348,21 +1356,27 @@ pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
                 "ddraw",
                 "exclusive window's WM_ACTIVATEAPP(TRUE) restores it from minimized (Windows: the user's taskbar click; the web host has no taskbar)"
             );
-            crate::user32::ShowWindow(ctx, hwnd, 9); // SW_RESTORE
+            crate::ddraw::without_api_lock(|| {
+                crate::user32::ShowWindow(ctx, hwnd, 9); // SW_RESTORE
+            });
         }
         let (w, h, _) = swapchain_mode.unwrap_or_else(crate::user32::display_mode);
         let (w, h) = (
             i32::try_from(w).unwrap_or(i32::MAX),
             i32::try_from(h).unwrap_or(i32::MAX),
         );
-        set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+        crate::ddraw::without_api_lock(|| {
+            set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+        });
         if let Some(mode) = swapchain_mode
             && crate::user32::set_mode(Some(mode))
         {
             with_exclusive_owner(window, |dd| dd.mode_changed = true);
             // Wine: device_parent_mode_changed on the WM_DISPLAYCHANGE (SetWindowPos(HWND_TOP,
             // the desktop rect, SWP_SHOWWINDOW | SWP_NOACTIVATE)), before the program hears.
-            set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | 0x40);
+            crate::ddraw::without_api_lock(|| {
+                set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | 0x40);
+            });
             broadcast_own_display_change(ctx);
         }
     } else {
@@ -1388,7 +1402,9 @@ pub fn activate_app(ctx: &mut Context, window: u32, activate: bool) {
         EXCLUSIVE_WINDOW.store(0, Relaxed);
         let hwnd = crate::user32::HWND::from_raw(window);
         if crate::user32::IsWindowVisible(ctx, hwnd) {
-            crate::user32::ShowWindow(ctx, hwnd, 6); // SW_MINIMIZE
+            crate::ddraw::without_api_lock(|| {
+                crate::user32::ShowWindow(ctx, hwnd, 6); // SW_MINIMIZE
+            });
         }
     }
 }
@@ -1429,7 +1445,9 @@ fn setup_fullscreen_window(ctx: &mut Context, window: u32, no_window_changes: bo
     } else {
         (0, SWP_NOZORDER | SWP_NOACTIVATE)
     };
-    set_window_pos_notified(ctx, window, after, 0, 0, w as i32, h as i32, swp);
+    crate::ddraw::without_api_lock(|| {
+        set_window_pos_notified(ctx, window, after, 0, 0, w as i32, h as i32, swp);
+    });
 }
 
 /// IDirectDraw*::GetDisplayMode. Wine: dlls/ddraw/ddraw.c ddraw7_GetDisplayMode (ddraw1's
@@ -1559,16 +1577,18 @@ pub fn set_display_mode(
                     "SetDisplayMode: an exclusive window that isn't the host window is resized, the canvas keeps its size"
                 );
             }
-            set_window_pos_notified(
-                ctx,
-                window,
-                0,
-                0,
-                0,
-                width as i32,
-                height as i32,
-                SWP_NOACTIVATE,
-            );
+            crate::ddraw::without_api_lock(|| {
+                set_window_pos_notified(
+                    ctx,
+                    window,
+                    0,
+                    0,
+                    0,
+                    width as i32,
+                    height as i32,
+                    SWP_NOACTIVATE,
+                );
+            });
         }
         // Not exclusive: Wine leaves the window be. Here the host window (the canvas the
         // display shows on) still takes the mode's size, as it did before the mode was its own
@@ -1655,7 +1675,7 @@ thread_local! {
 /// exclusive window was refitted and the surfaces lost before it, so display_changed skips it.
 fn broadcast_own_display_change(ctx: &mut Context) {
     let outer = OWN_DISPLAY_CHANGE.with(|f| f.replace(true));
-    crate::user32::broadcast_display_change(ctx);
+    crate::ddraw::without_api_lock(|| crate::user32::broadcast_display_change(ctx));
     OWN_DISPLAY_CHANGE.with(|f| f.set(outer));
 }
 
@@ -1679,7 +1699,9 @@ pub fn display_changed(ctx: &mut Context, window: u32) {
         i32::try_from(w).unwrap_or(i32::MAX),
         i32::try_from(h).unwrap_or(i32::MAX),
     );
-    set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | 0x40);
+    crate::ddraw::without_api_lock(|| {
+        set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | 0x40);
+    });
     with_exclusive_owner(window, |dd| dd.mode_changed = true);
 }
 
@@ -1694,5 +1716,7 @@ pub fn fit_window_to_registry_mode(ctx: &mut Context, window: u32) {
         i32::try_from(h).unwrap_or(i32::MAX),
     );
     // SWP_SHOWWINDOW (0x40), as Wine's: the window is shown too.
-    set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | 0x40);
+    crate::ddraw::without_api_lock(|| {
+        set_window_pos_notified(ctx, window, 0, 0, 0, w, h, SWP_NOACTIVATE | 0x40);
+    });
 }

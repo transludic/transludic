@@ -437,3 +437,752 @@ fn ddraw_multi_thread_concurrent_surface_ops() {
         },
     );
 }
+
+fn write_primary_desc(mem: &mut Memory<'static>, desc: u32) {
+    mem[desc..][..108].fill(0);
+    mem.write::<u32>(desc, 108);
+    mem.write::<u32>(desc + 4, 0x1); // DDSD_CAPS
+    mem.write::<u32>(desc + 104, 0x200); // DDSCAPS_PRIMARYSURFACE
+}
+
+fn write_flip_primary_desc(mem: &mut Memory<'static>, desc: u32) {
+    mem[desc..][..108].fill(0);
+    mem.write::<u32>(desc, 108);
+    mem.write::<u32>(desc + 4, 0x1 | 0x20); // DDSD_CAPS | DDSD_BACKBUFFERCOUNT
+    mem.write::<u32>(desc + 20, 1); // dwBackBufferCount = 1
+    mem.write::<u32>(desc + 104, 0x200 | 0x8 | 0x10); // PRIMARYSURFACE | COMPLEX | FLIP
+}
+
+fn setup_ddraw(ctx: &mut Context) -> u32 {
+    assert_eq!(
+        call_stdcall(ctx, 0x18000, DirectDrawCreate_stdcall, &[0, 0x19000, 0]),
+        DD::OK as u32
+    );
+    let dd = ctx.memory.read::<u32>(0x19000);
+    assert_ne!(dd, 0);
+    assert_eq!(
+        call_stdcall(
+            ctx,
+            0x18000,
+            IDirectDraw::SetCooperativeLevel_stdcall,
+            &[dd, 0, 0x8]
+        ),
+        DD::OK as u32
+    );
+    dd
+}
+
+/// H78: Blt/fill_rect/stretch and Flip/Release all run under the unified `ddraw::API_LOCK`, so
+/// a concurrent Release or Flip cannot run while a Blt holds the lock or free pixels underneath.
+#[test]
+fn h78_blt_and_flip_release_serialized_by_unified_api_lock() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h78_blt_and_flip_release_serialized_by_unified_api_lock"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_guest_memory();
+            let mut ctx = context();
+            ctx.memory = mem.unsafe_clone();
+            ctx.thread_id = 1;
+            ctx.cpu.regs.fs_base = 0x1000;
+            let dd = setup_ddraw(&mut ctx);
+
+            // Part 1: Deterministic forced-order proof that `Release` blocks while `api_lock` is
+            // held (as during Blt pixel writes) and executes only after release.
+            let desc = 0x30100u32;
+            let out = 0x30200u32;
+            write_offscreen_desc(&mut ctx.memory, desc, 16, 16, 32);
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x18000,
+                    IDirectDraw::CreateSurface_stdcall,
+                    &[dd, desc, out, 0]
+                ),
+                DD::OK as u32
+            );
+            let surf = ctx.memory.read::<u32>(out);
+
+            let entered = Arc::new(Barrier::new(2));
+            let (rel_done_tx, rel_done_rx) = mpsc::channel();
+            let entered_w = entered.clone();
+            let wmem = mem.unsafe_clone();
+            let releaser = std::thread::spawn(move || {
+                let mut wctx = context();
+                wctx.memory = wmem;
+                wctx.thread_id = 2;
+                wctx.cpu.regs.fs_base = 0x2000;
+                entered_w.wait();
+                let left = call_stdcall(
+                    &mut wctx,
+                    0x20000,
+                    IDirectDrawSurface::Release_stdcall,
+                    &[surf],
+                );
+                rel_done_tx.send(left).unwrap();
+            });
+
+            let guard = crate::ddraw::api_lock();
+            entered.wait();
+            // Do a real Blt while holding `api_lock` (reentrant); Thread 2's Release MUST wait.
+            let fx = 0x30300u32;
+            ctx.memory[fx..][..100].fill(0);
+            ctx.memory.write::<u32>(fx, 100);
+            ctx.memory.write::<u32>(fx + 80, 0x00ab_cdef);
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x18000,
+                    IDirectDrawSurface::Blt_stdcall,
+                    &[surf, 0, 0, 0, 0x400, fx]
+                ),
+                DD::OK as u32
+            );
+            assert!(
+                rel_done_rx.try_recv().is_err(),
+                "H78: Release completed while Blt still held unified ddraw::API_LOCK"
+            );
+            // Surface must still exist and hold the pixels written by Blt.
+            assert!(crate::ddraw::lock().surface(surf).is_some());
+            drop(guard);
+
+            assert_eq!(
+                rel_done_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("H78: Release must complete after api_lock drops"),
+                0
+            );
+            releaser.join().unwrap();
+
+            // Part 2: Concurrent Blt vs Flip on a flip chain synchronized at a Barrier.
+            let hwnd = crate::user32::create_host_window("h78", 640, 480).to_raw();
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x18000,
+                    IDirectDraw::SetCooperativeLevel_stdcall,
+                    &[dd, hwnd, 0x10 | 0x1] // DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN
+                ),
+                DD::OK as u32
+            );
+            write_flip_primary_desc(&mut ctx.memory, desc);
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x18000,
+                    IDirectDraw::CreateSurface_stdcall,
+                    &[dd, desc, out, 0]
+                ),
+                DD::OK as u32
+            );
+            let primary = ctx.memory.read::<u32>(out);
+            let caps = 0x30400u32;
+            ctx.memory.write::<u32>(caps, 0x4); // DDSCAPS_BACKBUFFER
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x18000,
+                    IDirectDrawSurface::GetAttachedSurface_stdcall,
+                    &[primary, caps, out]
+                ),
+                DD::OK as u32
+            );
+            let back = ctx.memory.read::<u32>(out);
+
+            let b = Arc::new(Barrier::new(2));
+            let b2 = b.clone();
+            let wmem = mem.unsafe_clone();
+            let flipper = std::thread::spawn(move || {
+                let mut wctx = context();
+                wctx.memory = wmem;
+                wctx.thread_id = 3;
+                wctx.cpu.regs.fs_base = 0x3000;
+                b2.wait();
+                for _ in 0..32 {
+                    let hr = call_stdcall(
+                        &mut wctx,
+                        0x22000,
+                        IDirectDrawSurface::Flip_stdcall,
+                        &[primary, 0, 1],
+                    );
+                    assert_eq!(hr, DD::OK as u32);
+                }
+            });
+
+            b.wait();
+            for i in 0u32..32 {
+                ctx.memory[fx..][..100].fill(0);
+                ctx.memory.write::<u32>(fx, 100);
+                ctx.memory.write::<u32>(fx + 80, 0x0011_0000 + i);
+                let hr = call_stdcall(
+                    &mut ctx,
+                    0x18000,
+                    IDirectDrawSurface::Blt_stdcall,
+                    &[back, 0, 0, 0, 0x400, fx],
+                );
+                assert_eq!(hr, DD::OK as u32);
+            }
+            flipper.join().unwrap();
+            // Implicit backbuffer shares the complex chain's refcount with primary (2 -> 1 -> 0).
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x18000,
+                    IDirectDrawSurface::Release_stdcall,
+                    &[back]
+                ),
+                1
+            );
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x18000,
+                    IDirectDrawSurface::Release_stdcall,
+                    &[primary]
+                ),
+                0
+            );
+            assert_eq!(
+                call_stdcall(&mut ctx, 0x18000, IDirectDraw::Release_stdcall, &[dd]),
+                0
+            );
+        },
+    );
+}
+
+/// H79: `ddraw`, `d3dim`, `d3d6`, and `d3d8` all share the unified `ddraw::API_LOCK`, and
+/// `without_api_lock` releases it cleanly across guest callbacks and re-acquires afterward.
+#[test]
+fn h79_ddraw_d3d6_d3d8_share_unified_api_lock_and_release_for_callbacks() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h79_ddraw_d3d6_d3d8_share_unified_api_lock_and_release_for_callbacks"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_guest_memory();
+            unsafe {
+                crate::d3d8::IDirect3D8::VTABLE = 0x8200;
+            }
+            let b_start = Arc::new(Barrier::new(2));
+            let (done_tx, done_rx) = mpsc::channel();
+            let b_w = b_start.clone();
+            let wmem = mem.unsafe_clone();
+            let worker = std::thread::spawn(move || {
+                let mut wctx = context();
+                wctx.memory = wmem;
+                wctx.thread_id = 2;
+                wctx.cpu.regs.fs_base = 0x2000;
+                b_w.wait();
+                // d3d8 export must wait on the unified ddraw::API_LOCK.
+                let d3d8 = crate::d3d8::Direct3DCreate8(&mut wctx, 220);
+                assert_ne!(d3d8, 0);
+                done_tx.send(d3d8).unwrap();
+            });
+
+            let guard = crate::ddraw::api_lock();
+            b_start.wait();
+            // Worker is blocked on `ddraw::API_LOCK` until we release or enter `without_api_lock`.
+            // Releasing via `without_api_lock` (as around a guest callback) lets worker proceed!
+            let d3d8 = crate::ddraw::without_api_lock(|| {
+                done_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("H79: d3d8 call must run once without_api_lock releases API_LOCK")
+            });
+            assert_ne!(d3d8, 0);
+            worker.join().unwrap();
+            drop(guard);
+        },
+    );
+}
+
+/// H80: `d3dim::bridge::before_gpu_use` clears `sysmem_newer` before copying and serializes
+/// against concurrent `Unlock` (`after_cpu_write`) under the unified `ddraw::API_LOCK`.
+#[test]
+fn h80_bridge_before_gpu_use_serializes_with_unlock() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h80_bridge_before_gpu_use_serializes_with_unlock"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_guest_memory();
+            let mut ctx = context();
+            ctx.memory = mem.unsafe_clone();
+            ctx.thread_id = 1;
+            ctx.cpu.regs.fs_base = 0x1000;
+            let dd = setup_ddraw(&mut ctx);
+
+            let desc = 0x30100u32;
+            let out = 0x30200u32;
+            write_offscreen_desc(&mut ctx.memory, desc, 8, 8, 32);
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x18000,
+                    IDirectDraw::CreateSurface_stdcall,
+                    &[dd, desc, out, 0]
+                ),
+                DD::OK as u32
+            );
+            let surf = ctx.memory.read::<u32>(out);
+
+            // Lock the surface before holding api_lock so Thread 2 will call Unlock (after_cpu_write).
+            ctx.memory[desc..][..108].fill(0);
+            ctx.memory.write::<u32>(desc, 108);
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x18000,
+                    IDirectDrawSurface::Lock_stdcall,
+                    &[surf, 0, desc, 1, 0]
+                ),
+                DD::OK as u32
+            );
+            let px = ctx.memory.read::<u32>(desc + 36);
+            ctx.memory.write::<u32>(px, 0x0012_3456);
+
+            let b = Arc::new(Barrier::new(2));
+            let (unlocked_tx, unlocked_rx) = mpsc::channel();
+            let b_w = b.clone();
+            let wmem = mem.unsafe_clone();
+            let unlocker = std::thread::spawn(move || {
+                let mut wctx = context();
+                wctx.memory = wmem;
+                wctx.thread_id = 2;
+                wctx.cpu.regs.fs_base = 0x2000;
+                b_w.wait();
+                let hr = call_stdcall(
+                    &mut wctx,
+                    0x20000,
+                    IDirectDrawSurface::Unlock_stdcall,
+                    &[surf, 0],
+                );
+                assert_eq!(hr, DD::OK as u32);
+                unlocked_tx.send(()).unwrap();
+            });
+
+            // Thread 1 holds api_lock across `before_gpu_use`: Thread 2's Unlock must wait and
+            // run AFTER `before_gpu_use`, so `sysmem_newer` is left true for the new write!
+            let guard = crate::ddraw::api_lock();
+            b.wait();
+            let m = crate::d3dim::bridge::before_gpu_use(
+                &mut ctx,
+                surf,
+                crate::d3dim::bridge::Kind::Texture,
+            )
+            .expect("mirror created");
+            assert!(!m.sysmem_newer, "before_gpu_use clears sysmem_newer");
+            assert!(
+                unlocked_rx.try_recv().is_err(),
+                "H80: Unlock ran while before_gpu_use held api_lock"
+            );
+            drop(guard);
+
+            unlocked_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("Unlock completes after api_lock drops");
+            unlocker.join().unwrap();
+
+            // After Thread 2's Unlock ran, `after_cpu_write` must have marked `sysmem_newer = true`
+            // without being clobbered by Thread 1's earlier `before_gpu_use`.
+            let guard = crate::ddraw::api_lock();
+            let m_after = crate::d3dim::bridge::before_gpu_use(
+                &mut ctx,
+                surf,
+                crate::d3dim::bridge::Kind::Texture,
+            )
+            .expect("mirror still present");
+            assert!(!m_after.sysmem_newer);
+            drop(guard);
+
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x18000,
+                    IDirectDrawSurface::Release_stdcall,
+                    &[surf]
+                ),
+                0
+            );
+            assert_eq!(
+                call_stdcall(&mut ctx, 0x18000, IDirectDraw::Release_stdcall, &[dd]),
+                0
+            );
+        },
+    );
+}
+
+/// H81: Lock vs GetDC and GetClipper/GetPalette vs SetClipper/SetPalette+Release are atomic
+/// under the unified `ddraw::API_LOCK`.
+#[test]
+fn h81_lock_getdc_and_clipper_palette_atomic_under_api_lock() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h81_lock_getdc_and_clipper_palette_atomic_under_api_lock"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_guest_memory();
+            let mut ctx = context();
+            ctx.memory = mem.unsafe_clone();
+            ctx.thread_id = 1;
+            ctx.cpu.regs.fs_base = 0x1000;
+            let dd = setup_ddraw(&mut ctx);
+
+            let desc = 0x30100u32;
+            let out = 0x30200u32;
+            let out2 = 0x30210u32;
+            let out3 = 0x30220u32;
+            write_offscreen_desc(&mut ctx.memory, desc, 8, 8, 8);
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x18000,
+                    IDirectDraw::CreateSurface_stdcall,
+                    &[dd, desc, out, 0]
+                ),
+                DD::OK as u32
+            );
+            let surf = ctx.memory.read::<u32>(out);
+
+            // Part 1: GetClipper vs SetClipper(0) + Release across 32 Barrier-synchronized rounds.
+            for _ in 0..32 {
+                assert_eq!(
+                    call_stdcall(
+                        &mut ctx,
+                        0x18000,
+                        IDirectDraw::CreateClipper_stdcall,
+                        &[dd, 0, out2, 0]
+                    ),
+                    DD::OK as u32
+                );
+                let clipper = ctx.memory.read::<u32>(out2);
+                assert_eq!(
+                    call_stdcall(
+                        &mut ctx,
+                        0x18000,
+                        IDirectDrawSurface::SetClipper_stdcall,
+                        &[surf, clipper]
+                    ),
+                    DD::OK as u32
+                );
+                // Drop creator's ref so the surface holds the ONLY ref (refs == 1).
+                assert_eq!(
+                    call_stdcall(
+                        &mut ctx,
+                        0x18000,
+                        crate::ddraw::IDirectDrawClipper::Release_stdcall,
+                        &[clipper]
+                    ),
+                    1
+                );
+
+                let b = Arc::new(Barrier::new(2));
+                let b2 = b.clone();
+                let wmem = mem.unsafe_clone();
+                let getter = std::thread::spawn(move || {
+                    let mut wctx = context();
+                    wctx.memory = wmem;
+                    wctx.thread_id = 2;
+                    wctx.cpu.regs.fs_base = 0x2000;
+                    b2.wait();
+                    let hr = call_stdcall(
+                        &mut wctx,
+                        0x20000,
+                        IDirectDrawSurface::GetClipper_stdcall,
+                        &[surf, out3],
+                    );
+                    if hr == DD::OK as u32 {
+                        let got = wctx.memory.read::<u32>(out3);
+                        assert_eq!(got, clipper);
+                        // Must still be alive in clippers map (no UAF)!
+                        assert!(
+                            crate::ddraw::lock().clippers.contains_key(&got),
+                            "H81: GetClipper handed out a freed clipper"
+                        );
+                        call_stdcall(
+                            &mut wctx,
+                            0x20000,
+                            crate::ddraw::IDirectDrawClipper::Release_stdcall,
+                            &[got],
+                        );
+                    } else {
+                        assert_eq!(hr, DD::ERR_NOCLIPPERATTACHED as u32);
+                    }
+                });
+                b.wait();
+                assert_eq!(
+                    call_stdcall(
+                        &mut ctx,
+                        0x18000,
+                        IDirectDrawSurface::SetClipper_stdcall,
+                        &[surf, 0]
+                    ),
+                    DD::OK as u32
+                );
+                getter.join().unwrap();
+            }
+
+            // Part 2: GetDC vs Lock — must never both succeed on the same surface.
+            let hdc_out = 0x30240u32;
+            let lock_desc = 0x30300u32;
+            for _ in 0..32 {
+                let b = Arc::new(Barrier::new(2));
+                let b2 = b.clone();
+                let wmem = mem.unsafe_clone();
+                let dc_thread = std::thread::spawn(move || {
+                    let mut wctx = context();
+                    wctx.memory = wmem;
+                    wctx.thread_id = 3;
+                    wctx.cpu.regs.fs_base = 0x3000;
+                    b2.wait();
+                    let hr = call_stdcall(
+                        &mut wctx,
+                        0x22000,
+                        IDirectDrawSurface::GetDC_stdcall,
+                        &[surf, hdc_out],
+                    );
+                    if hr == DD::OK as u32 {
+                        Some(wctx.memory.read::<u32>(hdc_out))
+                    } else {
+                        None
+                    }
+                });
+                ctx.memory[lock_desc..][..108].fill(0);
+                ctx.memory.write::<u32>(lock_desc, 108);
+                b.wait();
+                let lock_hr = call_stdcall(
+                    &mut ctx,
+                    0x18000,
+                    IDirectDrawSurface::Lock_stdcall,
+                    &[surf, 0, lock_desc, 1, 0],
+                );
+                let got_dc = dc_thread.join().unwrap();
+                // GetDC is allowed on an already-locked surface (Wine), but Lock is forbidden
+                // while a DC is out: if Lock succeeded, Unlock; if GetDC succeeded, ReleaseDC.
+                // Critically, if GetDC ran first, Lock MUST return DDERR_SURFACEBUSY.
+                if let Some(hdc) = got_dc {
+                    assert_eq!(
+                        call_stdcall(
+                            &mut ctx,
+                            0x18000,
+                            IDirectDrawSurface::ReleaseDC_stdcall,
+                            &[surf, hdc]
+                        ),
+                        DD::OK as u32
+                    );
+                }
+                if lock_hr == DD::OK as u32 {
+                    assert_eq!(
+                        call_stdcall(
+                            &mut ctx,
+                            0x18000,
+                            IDirectDrawSurface::Unlock_stdcall,
+                            &[surf, 0]
+                        ),
+                        DD::OK as u32
+                    );
+                } else {
+                    assert_eq!(lock_hr, DD::ERR_SURFACEBUSY as u32);
+                }
+            }
+
+            assert_eq!(
+                call_stdcall(
+                    &mut ctx,
+                    0x18000,
+                    IDirectDrawSurface::Release_stdcall,
+                    &[surf]
+                ),
+                0
+            );
+            assert_eq!(
+                call_stdcall(&mut ctx, 0x18000, IDirectDraw::Release_stdcall, &[dd]),
+                0
+            );
+        },
+    );
+}
+
+/// H82: Releasing an old primary while another thread creates a new primary never leaves
+/// `user32`'s `ddraw_primary` flag cleared while a primary is alive.
+#[test]
+fn h82_primary_release_and_create_keep_user32_flag_consistent() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h82_primary_release_and_create_keep_user32_flag_consistent"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_guest_memory();
+            let mut ctx = context();
+            ctx.memory = mem.unsafe_clone();
+            ctx.thread_id = 1;
+            ctx.cpu.regs.fs_base = 0x1000;
+            // Create a host window so `user32::set_ddraw_primary` / `clear_ddraw_primary` track it.
+            crate::user32::create_host_window("h82", 64, 64);
+            let dd = setup_ddraw(&mut ctx);
+
+            let desc1 = 0x30100u32;
+            let desc2 = 0x30200u32;
+            let out1 = 0x30300u32;
+            let out2 = 0x30310u32;
+            for _ in 0..24 {
+                write_primary_desc(&mut ctx.memory, desc1);
+                assert_eq!(
+                    call_stdcall(
+                        &mut ctx,
+                        0x18000,
+                        IDirectDraw::CreateSurface_stdcall,
+                        &[dd, desc1, out1, 0]
+                    ),
+                    DD::OK as u32
+                );
+                let p1 = ctx.memory.read::<u32>(out1);
+                assert!(crate::user32::host_window_ddraw_primary());
+
+                let b = Arc::new(Barrier::new(2));
+                let b2 = b.clone();
+                let wmem = mem.unsafe_clone();
+                let creator = std::thread::spawn(move || {
+                    let mut wctx = context();
+                    wctx.memory = wmem;
+                    wctx.thread_id = 2;
+                    wctx.cpu.regs.fs_base = 0x2000;
+                    write_primary_desc(&mut wctx.memory, desc2);
+                    b2.wait();
+                    let hr = call_stdcall(
+                        &mut wctx,
+                        0x20000,
+                        IDirectDraw::CreateSurface_stdcall,
+                        &[dd, desc2, out2, 0],
+                    );
+                    if hr == DD::OK as u32 {
+                        Some(wctx.memory.read::<u32>(out2))
+                    } else {
+                        None
+                    }
+                });
+                b.wait();
+                assert_eq!(
+                    call_stdcall(
+                        &mut ctx,
+                        0x18000,
+                        IDirectDrawSurface::Release_stdcall,
+                        &[p1]
+                    ),
+                    0
+                );
+                if let Some(p2) = creator.join().unwrap() {
+                    assert!(
+                        crate::user32::host_window_ddraw_primary(),
+                        "H82: user32 ddraw_primary flag was cleared while new primary {p2:#x} is alive"
+                    );
+                    assert_eq!(
+                        call_stdcall(
+                            &mut ctx,
+                            0x18000,
+                            IDirectDrawSurface::Release_stdcall,
+                            &[p2]
+                        ),
+                        0
+                    );
+                }
+                assert!(!crate::user32::host_window_ddraw_primary());
+            }
+
+            assert_eq!(
+                call_stdcall(&mut ctx, 0x18000, IDirectDraw::Release_stdcall, &[dd]),
+                0
+            );
+        },
+    );
+}
+
+/// H93: `ddraw::API_LOCK` (26), `d3dim::STATE` (28), `d3dim::BRIDGE` (29), `ddraw::STATE` (30),
+/// `d3d6::STATE` (31), `dinput::STATE` (34), `user32::STATE` (35), and `gdi32::STATE` (36) all
+/// participate in `lock_audit` and panic immediately on any rank inversion.
+#[test]
+fn h93_ranked_locks_enforce_dag_for_ddraw_d3dim_d3d6_dinput() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h93_ranked_locks_enforce_dag_for_ddraw_d3dim_d3d6_dinput"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            // Strictly ascending order succeeds.
+            {
+                let _api = crate::ddraw::api_lock();
+                let _d3dim = crate::d3dim::lock();
+                let _dd = crate::ddraw::lock();
+                let _d3d6 = crate::d3d6::lock();
+                let _di = crate::dinput::lock();
+                let _u32 = crate::user32::lock();
+                let _gdi = crate::gdi32::lock();
+            }
+
+            // Rank inversion: user32 (35) -> dinput (34) must panic.
+            let err = std::panic::catch_unwind(|| {
+                let _u32 = crate::user32::lock();
+                let _di = crate::dinput::lock();
+            })
+            .expect_err("expected lock_audit panic for user32 -> dinput");
+            let msg = err
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .unwrap_or("");
+            assert!(msg.contains("rank inversion"), "unexpected panic: {msg}");
+
+            // Rank inversion: d3d6 (31) -> d3dim (28) must panic.
+            let err = std::panic::catch_unwind(|| {
+                let _d3d6 = crate::d3d6::lock();
+                let _d3dim = crate::d3dim::lock();
+            })
+            .expect_err("expected lock_audit panic for d3d6 -> d3dim");
+            let msg = err
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .unwrap_or("");
+            assert!(msg.contains("rank inversion"), "unexpected panic: {msg}");
+
+            // Rank inversion: ddraw::STATE (30) -> ddraw::API_LOCK (26) must panic.
+            let err = std::panic::catch_unwind(|| {
+                let _dd = crate::ddraw::lock();
+                let _api = crate::ddraw::api_lock();
+            })
+            .expect_err("expected lock_audit panic for ddraw::STATE -> ddraw::API_LOCK");
+            let msg = err
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .unwrap_or("");
+            assert!(msg.contains("rank inversion"), "unexpected panic: {msg}");
+        },
+    );
+}

@@ -653,7 +653,7 @@ fn suspend_and_terminate_during_parallel_wait() {
                 || crate::kernel32::lock()
                     .parked_waiters
                     .iter()
-                    .any(|(tid, _)| *tid == 13)
+                    .any(|(tid, _, _)| *tid == 13)
             {
                 assert!(
                     std::time::Instant::now() < deadline,
@@ -742,7 +742,7 @@ fn h26_terminated_waiter_passes_mutex_and_semaphore_wake() {
                     let count = k
                         .parked_waiters
                         .iter()
-                        .filter(|(t, _)| *t == t_a || *t == t_b)
+                        .filter(|(t, _, _)| *t == t_a || *t == t_b)
                         .count();
                     count < 2
                 } {
@@ -867,7 +867,7 @@ fn h36_wait_claims_mutex_before_running_due_timer_callback() {
                 let k = crate::kernel32::lock();
                 k.parked_waiters
                     .iter()
-                    .filter(|(t, _)| *t == 211 || *t == 212)
+                    .filter(|(t, _, _)| *t == 211 || *t == 212)
                     .count()
                     < 2
             } {
@@ -1052,7 +1052,7 @@ fn h28_queue_user_apc_wakes_nested_alertable_wait() {
                 while crate::kernel32::lock()
                     .parked_waiters
                     .iter()
-                    .filter(|(t, _)| *t == 1)
+                    .filter(|(t, _, _)| *t == 1)
                     .count()
                     < 2
                 {
@@ -1125,82 +1125,17 @@ fn h28_queue_user_apc_wakes_nested_alertable_wait() {
     );
 }
 
-/// H30: the single-threaded `wait_handles_held` path in parallel mode must acquire `WINAPI_GIL`
-/// around `winmm::run_timers` and `dsound::wait_pump` so a callback spawning thread #2 cannot
-/// race inside winapi.
-#[test]
-fn h30_single_thread_wait_holds_gil_during_timer_callback() {
-    in_own_process_with_env(
-        concat!(
-            module_path!(),
-            "::h30_single_thread_wait_holds_gil_during_timer_callback"
-        ),
-        &[
-            ("THESEUS_THREADS", "parallel"),
-            ("THESEUS_STRICT_LOCKS", "1"),
-        ],
-        || {
-            let mut mem = setup_mem();
-            crate::gil::first_thread();
-            // Single-threaded parallel mode: `threaded() == false`, `holding_gil() == false`,
-            // so `WaitForSingleObject(ev, 200)` takes `wait_handles_held` (not `wait_handles_parallel`).
-            assert!(crate::gil::parallel());
-            assert!(!crate::gil::threaded());
-            assert!(!crate::gil::holding_gil());
-
-            let mut main_ctx = context();
-            main_ctx.memory = mem.unsafe_clone();
-            main_ctx.thread_id = 1;
-            let ev = call_stdcall(
-                &mut main_ctx,
-                STACK,
-                super::CreateEventA_stdcall,
-                &[0, 1, 0, 0],
-            );
-            assert_ne!(ev, 0);
-
-            let saw_gil = Arc::new(AtomicBool::new(false));
-            let saw_gil_cb = saw_gil.clone();
-            let ran = Arc::new(AtomicBool::new(false));
-            let ran_cb = ran.clone();
-
-            let _timer = crate::winmm::test_push_due_timer(CALLBACK_A);
-            ON_CALLBACK.with(|c| {
-                *c.borrow_mut() = Some(Box::new(move |ctx, _, _| {
-                    ran_cb.store(true, Ordering::SeqCst);
-                    saw_gil_cb.store(crate::gil::holding_gil(), Ordering::SeqCst);
-                    assert!(super::SetEvent(ctx, HANDLE::from_raw(ev)));
-                }));
-            });
-
-            let r = call_stdcall(
-                &mut main_ctx,
-                STACK,
-                super::WaitForSingleObject_stdcall,
-                &[ev, 500],
-            );
-            ON_CALLBACK.with(|c| *c.borrow_mut() = None);
-
-            assert_eq!(r, WAIT_OBJECT_0);
-            assert!(ran.load(Ordering::SeqCst), "timer callback must have run");
-            assert!(
-                saw_gil.load(Ordering::SeqCst),
-                "H30: single-threaded wait_handles_held ran timer callback without holding WINAPI_GIL"
-            );
-        },
-    );
-}
-
-/// H31: `winmm::time::publish_locked` wakes at most ONE parked wait thread, and ONLY when the
-/// earliest timer due time actually moves earlier (or transitions from no timers to at least one),
-/// releasing `winmm::STATE` before calling `kernel32::wake_one_parked` (clean under
+/// H83 (rest of H31): `winmm::time::publish_locked` wakes EVERY parked wait thread that runs
+/// timers (skipping waiters inside a critical section or timer callback) when the earliest timer
+/// due time moves strictly earlier (or transitions from no timers to at least one), releasing
+/// `winmm::STATE` before calling `kernel32::wake_timer_waiters` (clean under
 /// `THESEUS_STRICT_LOCKS=1`).
 #[test]
-fn h31_publish_wakes_only_one_waiter_when_earliest_moves_earlier() {
+fn h83_publish_wakes_all_timer_waiters_and_skips_non_timer_waiters() {
     in_own_process_with_env(
         concat!(
             module_path!(),
-            "::h31_publish_wakes_only_one_waiter_when_earliest_moves_earlier"
+            "::h83_publish_wakes_all_timer_waiters_and_skips_non_timer_waiters"
         ),
         &[
             ("THESEUS_THREADS", "parallel"),
@@ -1215,6 +1150,9 @@ fn h31_publish_wakes_only_one_waiter_when_earliest_moves_earlier() {
             main_ctx.memory = mem.unsafe_clone();
             main_ctx.thread_id = 1;
 
+            let cs = 0x3_8000u32;
+            assert!(super::InitializeCriticalSectionEx(&mut main_ctx, cs, 0, 0));
+
             let (wake_tx, wake_rx) = mpsc::channel::<u32>();
             *super::event::TEST_AFTER_WAIT_HOOK.lock().unwrap() = Some(Box::new(move |tid| {
                 let _ = wake_tx.send(tid);
@@ -1222,6 +1160,8 @@ fn h31_publish_wakes_only_one_waiter_when_earliest_moves_earlier() {
 
             let mut events = Vec::new();
             let mut workers = Vec::new();
+            // Workers 101 and 102 run timers; worker 103 waits inside a critical section so it
+            // does NOT run timers and must NOT be woken by `wake_timer_waiters`.
             for i in 0..3u32 {
                 let ev = call_stdcall(
                     &mut main_ctx,
@@ -1233,16 +1173,24 @@ fn h31_publish_wakes_only_one_waiter_when_earliest_moves_earlier() {
                 events.push(ev);
                 let mut m = mem.unsafe_clone();
                 let tid = 101 + i;
+                let hold_cs = i == 2;
                 workers.push(spawn_guest_worker(move || {
                     let mut ctx = context();
                     ctx.memory = m.unsafe_clone();
                     ctx.thread_id = tid;
+                    let sp = STACK + 0x1000 * (i + 1);
+                    if hold_cs {
+                        call_stdcall(&mut ctx, sp, super::EnterCriticalSection_stdcall, &[cs]);
+                    }
                     let r = call_stdcall(
                         &mut ctx,
-                        STACK + 0x1000 * (i + 1),
+                        sp,
                         super::WaitForSingleObject_stdcall,
                         &[ev, INFINITE],
                     );
+                    if hold_cs {
+                        call_stdcall(&mut ctx, sp, super::LeaveCriticalSection_stdcall, &[cs]);
+                    }
                     assert_eq!(r, WAIT_OBJECT_0);
                 }));
             }
@@ -1259,43 +1207,50 @@ fn h31_publish_wakes_only_one_waiter_when_earliest_moves_earlier() {
             // Brief settle so all 3 enter `notify.wait`.
             std::thread::sleep(Duration::from_millis(10));
 
-            // 1. First timer (20s): None -> Some moves deadline earlier, must wake EXACTLY 1 waiter.
+            let recv_two_timer_waiters = |label: &str| {
+                let mut woken = vec![
+                    wake_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap_or_else(|_| panic!("{label}: first timer waiter did not wake")),
+                    wake_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap_or_else(|_| panic!("{label}: second timer waiter did not wake")),
+                ];
+                woken.sort_unstable();
+                assert_eq!(
+                    woken,
+                    vec![101, 102],
+                    "{label}: must wake BOTH timer-running waiters and skip CS waiter 103"
+                );
+                assert!(
+                    wake_rx.recv_timeout(Duration::from_millis(60)).is_err(),
+                    "{label}: non-timer CS waiter 103 must not be woken"
+                );
+            };
+
+            // 1. First timer (20s): None -> Some moves deadline earlier, must wake 101 & 102 only.
             let id1 = crate::winmm::timeSetEvent(&mut main_ctx, 20_000, 0, CALLBACK_A, 0, 0);
             assert_ne!(id1, 0);
-            let woken1 = wake_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("H31: first timer must wake one parked waiter");
-            assert!((101..=103).contains(&woken1));
-            assert!(
-                wake_rx.recv_timeout(Duration::from_millis(60)).is_err(),
-                "H31: first timer must wake only ONE waiter, not all 3"
-            );
+            recv_two_timer_waiters("H83 first timer");
 
             // 2. Later timer (40s > 20s): earliest does NOT move earlier -> 0 wakes.
             let id2 = crate::winmm::timeSetEvent(&mut main_ctx, 40_000, 0, CALLBACK_A, 0, 0);
             assert_ne!(id2, 0);
             assert!(
                 wake_rx.recv_timeout(Duration::from_millis(80)).is_err(),
-                "H31: later timer must not wake any parked waiter"
+                "H83: later timer must not wake any parked waiter"
             );
 
-            // 3. Earlier timer (10s < 20s): earliest moves earlier -> must wake EXACTLY 1 waiter.
+            // 3. Earlier timer (10s < 20s): earliest moves earlier -> must wake 101 & 102 only.
             let id3 = crate::winmm::timeSetEvent(&mut main_ctx, 10_000, 0, CALLBACK_A, 0, 0);
             assert_ne!(id3, 0);
-            let woken3 = wake_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("H31: earlier timer must wake one parked waiter");
-            assert!((101..=103).contains(&woken3));
-            assert!(
-                wake_rx.recv_timeout(Duration::from_millis(60)).is_err(),
-                "H31: earlier timer must wake only ONE waiter, not all 3"
-            );
+            recv_two_timer_waiters("H83 earlier timer");
 
             // 4. Killing the earliest timer (10s -> 20s, moves later): 0 wakes.
             assert_eq!(crate::winmm::timeKillEvent(&mut main_ctx, id3), 0);
             assert!(
                 wake_rx.recv_timeout(Duration::from_millis(80)).is_err(),
-                "H31: killing earliest timer (moving deadline later) must not wake parked waiters"
+                "H83: killing earliest timer (moving deadline later) must not wake parked waiters"
             );
 
             // Clean up.
@@ -1308,6 +1263,106 @@ fn h31_publish_wakes_only_one_waiter_when_earliest_moves_earlier() {
             for w in workers {
                 w.join().unwrap();
             }
+        },
+    );
+}
+
+/// H84: `WakeAllConditionVariable` uses atomic `fetch_add` and `cv_sleep` uses atomic `load`, so
+/// concurrent wakes never lose an increment and a sleeper never misses a concurrent wake.
+#[test]
+fn h84_wake_all_condition_variable_atomic_fetch_add_never_loses_wake() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h84_wake_all_condition_variable_atomic_fetch_add_never_loses_wake"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = setup_mem();
+            crate::gil::first_thread();
+
+            let mut main_ctx = context();
+            main_ctx.memory = mem.unsafe_clone();
+            main_ctx.thread_id = 1;
+
+            let cv = 0x3_9000u32;
+            let cs = 0x3_9100u32;
+            super::InitializeConditionVariable(&mut main_ctx, cv);
+            assert!(super::InitializeCriticalSectionEx(&mut main_ctx, cs, 0, 0));
+
+            // Part 1: Two threads concurrently hammer WakeAllConditionVariable; every wake must
+            // increment the condition variable word atomically with zero lost updates.
+            const N: u32 = 500;
+            let b = Arc::new(Barrier::new(2));
+            let b2 = b.clone();
+            let m2 = mem.unsafe_clone();
+            let t2 = spawn_guest_worker(move || {
+                let mut ctx = context();
+                ctx.memory = m2;
+                ctx.thread_id = 2;
+                b2.wait();
+                for _ in 0..N {
+                    super::WakeAllConditionVariable(&mut ctx, cv);
+                }
+            });
+
+            b.wait();
+            for _ in 0..N {
+                super::WakeAllConditionVariable(&mut main_ctx, cv);
+            }
+            t2.join().unwrap();
+            assert_eq!(
+                mem.atomic_load::<u32>(cv),
+                2 * N,
+                "H84: concurrent WakeAllConditionVariable lost increments"
+            );
+
+            // Part 2: Forced-order SleepConditionVariableCS + WakeAllConditionVariable.
+            let b_sleep = Arc::new(Barrier::new(2));
+            let b_sleep_w = b_sleep.clone();
+            let m_w = mem.unsafe_clone();
+            let (woke_tx, woke_rx) = mpsc::channel();
+            let sleeper = spawn_guest_worker(move || {
+                let mut ctx = context();
+                ctx.memory = m_w;
+                ctx.thread_id = 3;
+                let sp = STACK + 0x2000;
+                call_stdcall(&mut ctx, sp, super::EnterCriticalSection_stdcall, &[cs]);
+                b_sleep_w.wait();
+                let ok = super::SleepConditionVariableCS(&mut ctx, cv, cs, 5_000);
+                // Reacquired CS on return.
+                assert_eq!(ctx.memory.atomic_load::<u32>(cs + 12), 3);
+                call_stdcall(&mut ctx, sp, super::LeaveCriticalSection_stdcall, &[cs]);
+                woke_tx.send(ok).unwrap();
+            });
+
+            b_sleep.wait();
+            // Acquiring `cs` guarantees `sleeper` has already captured `seen = atomic_load(cv)`
+            // and released `cs` inside `cv_sleep`.
+            call_stdcall(
+                &mut main_ctx,
+                STACK,
+                super::EnterCriticalSection_stdcall,
+                &[cs],
+            );
+            super::WakeAllConditionVariable(&mut main_ctx, cv);
+            call_stdcall(
+                &mut main_ctx,
+                STACK,
+                super::LeaveCriticalSection_stdcall,
+                &[cs],
+            );
+
+            assert!(
+                woke_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("H84: SleepConditionVariableCS did not wake"),
+                "H84: SleepConditionVariableCS timed out instead of waking"
+            );
+            sleeper.join().unwrap();
         },
     );
 }

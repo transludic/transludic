@@ -541,7 +541,7 @@ fn present_lost(ctx: &mut Context) -> Option<u32> {
     if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
         log::warn!("d3d9: the device is lost: Present answers D3DERR_DEVICELOST until Reset");
     }
-    kernel32::Sleep(ctx, 10);
+    crate::ddraw::without_api_lock(|| kernel32::Sleep(ctx, 10));
     Some(D3DERR_DEVICELOST)
 }
 
@@ -3015,7 +3015,9 @@ fn com_call(ctx: &mut Context, obj: u32, release: bool) {
     let slot = if release { 8 } else { 4 };
     let method: u32 = ctx.memory.read(vtable.wrapping_add(slot));
     let f = ctx.indirect32(method);
-    ctx.call_guest(f, &[obj]);
+    crate::ddraw::without_api_lock(|| {
+        ctx.call_guest(f, &[obj]);
+    });
 }
 
 fn com_addref(ctx: &mut Context, obj: u32) {
@@ -3775,7 +3777,7 @@ pub fn D3DPERF_SetOptions(_ctx: &mut Context, _dwOptions: u32) {
 /// every interface, AddRef answers 2 and Release 1. A program translated whole has the methods
 /// only with "dynamic d3d9_validator" in its layout; without them, NULL (logged).
 // Wine: dlls/d3d9/d3d9_main.c Direct3DShaderValidatorCreate9, shader_validator_*
-// Stays on WINAPI_GIL: cold stub initializing d3d9_validator's VTABLE.
+// Self-locked via its static `VALIDATOR` mutex.
 #[win32_derive::dllexport]
 pub fn Direct3DShaderValidatorCreate9(ctx: &mut Context) -> u32 {
     crate::faked::faked!(
@@ -4759,7 +4761,8 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (D3DPRESENT_PARAMETERS* pPresentationParameters)
-    // Stays on WINAPI_GIL: reads host_window_size, recreates backend, updates user32::set_device_window.
+    // Self-locked via d3d9::lock() / user32::lock(); reads host_window_size, recreates backend,
+    // updates user32::set_device_window.
     #[win32_derive::dllexport(nolock)]
     pub fn Reset(ctx: &mut Context, this: u32, pPresentationParameters: u32) -> u32 {
         note("IDirect3DDevice9::Reset");

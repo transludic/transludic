@@ -111,7 +111,10 @@ fn enum_formats(ctx: &mut Context, formats: &[u32], cb: u32, context: u32) {
     let pf = heap_alloc(ctx, 32);
     for &f in formats {
         ctx.memory.write::<[u32; 8]>(pf, pf_of_format(f));
-        if ctx.call_guest(Cont(Context::enter_func, cb), &[pf, context]) == 0 {
+        let r = crate::ddraw::without_api_lock(|| {
+            ctx.call_guest(Cont(Context::enter_func, cb), &[pf, context])
+        });
+        if r == 0 {
             break;
         }
     }

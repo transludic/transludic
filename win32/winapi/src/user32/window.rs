@@ -1402,37 +1402,36 @@ fn class_background(ctx: &mut Context, hwnd: HWND) -> Option<COLORREF> {
 /// WM_ERASEBKGND's default: the class background filled into the window, TRUE; FALSE with no
 /// background. Only the host window has pixels here: another window's erase is taken as done
 /// (faked).
+///
+/// H88: hold `user32::lock()` across `ensure_pixels` and the pixel fill so a concurrent
+/// `Window::fit` cannot free or reallocate the pixel buffer underneath.
 fn erase_background(ctx: &mut Context, hwnd: HWND) -> bool {
     let Some(color) = class_background(ctx, hwnd) else {
         return false;
     };
-    let pixels_and_count = {
+    let erased = {
         let mut st = lock();
         match st.window.as_mut() {
             Some(window) if window.hwnd == hwnd => {
                 let pixels = window.ensure_pixels(ctx);
                 let count = (window.width as usize).saturating_mul(window.height as usize);
-                Some((pixels, count))
-            }
-            _ => None,
-        }
-    };
-    match pixels_and_count {
-        Some((pixels, count)) => {
-            let px = color.to_pixel();
-            if let Some(bytes) =
-                crate::guest::bytes_mut(&mut ctx.memory, pixels, count.saturating_mul(4))
-            {
-                for p in bytes.chunks_exact_mut(4) {
-                    for (d, s) in p.iter_mut().zip(px) {
-                        *d = s;
+                let px = color.to_pixel();
+                if let Some(bytes) =
+                    crate::guest::bytes_mut(&mut ctx.memory, pixels, count.saturating_mul(4))
+                {
+                    for p in bytes.chunks_exact_mut(4) {
+                        for (d, s) in p.iter_mut().zip(px) {
+                            *d = s;
+                        }
                     }
                 }
+                true
             }
+            _ => false,
         }
-        None => {
-            crate::faked::faked!("user32", "WM_ERASEBKGND: only the host window is drawn");
-        }
+    };
+    if !erased {
+        crate::faked::faked!("user32", "WM_ERASEBKGND: only the host window is drawn");
     }
     true
 }

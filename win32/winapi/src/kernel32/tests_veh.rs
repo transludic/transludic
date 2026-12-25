@@ -346,3 +346,68 @@ fn continued_enter_raises_again() {
         },
     );
 }
+
+/// H99: `dispatch_exception` releases the current handler and acquires the next handler's
+/// reference atomically under ONE `vectored()` lock, so a concurrent `AddVectoredExceptionHandler`
+/// prepend from another thread cannot shift indices and run an already-visited handler twice.
+#[test]
+fn h99_concurrent_prepend_during_veh_never_runs_handler_twice() {
+    crate::test_util::in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h99_concurrent_prepend_during_veh_never_runs_handler_twice"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut ctx = setup();
+            let a = AddVectoredExceptionHandler(&mut ctx, 0, VEH);
+            let b = AddVectoredExceptionHandler(&mut ctx, 0, VEH2);
+            assert_ne!(a, 0);
+            assert_ne!(b, 0);
+
+            let (in_veh_tx, in_veh_rx) = std::sync::mpsc::channel::<()>();
+            let (prepended_tx, prepended_rx) = std::sync::mpsc::channel::<u32>();
+            let mem2 = ctx.memory.unsafe_clone();
+            let prepender = std::thread::spawn(move || {
+                in_veh_rx.recv().unwrap();
+                let mut wctx = context();
+                wctx.memory = mem2;
+                let h = AddVectoredExceptionHandler(&mut wctx, 1, VEH3);
+                prepended_tx.send(h).unwrap();
+            });
+
+            let order = Rc::new(RefCell::new(Vec::<u32>::new()));
+            let ord = order.clone();
+            ON_CALLBACK.with(|cb| {
+                *cb.borrow_mut() = Some(Box::new(move |ctx, addr, _| {
+                    ord.borrow_mut().push(addr);
+                    if addr == VEH {
+                        in_veh_tx.send(()).unwrap();
+                        let h = prepended_rx.recv().unwrap();
+                        assert_ne!(h, 0);
+                        ctx.cpu.regs.eax = 0; // EXCEPTION_CONTINUE_SEARCH
+                    } else if addr == VEH2 {
+                        ctx.cpu.regs.eax = 0xffff_ffff; // EXCEPTION_CONTINUE_EXECUTION
+                    } else {
+                        ctx.cpu.regs.eax = 0;
+                    }
+                }));
+            });
+
+            let esp = ctx.cpu.regs.esp;
+            let res = dispatch_exception(&mut ctx, 0xe000_0001, 0, &[], CALLBACK_C, esp);
+            ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+            prepender.join().unwrap();
+
+            assert_eq!(res, DispatchResult::ContinueHere);
+            assert_eq!(
+                *order.borrow(),
+                vec![VEH, VEH2],
+                "H99: concurrent prepend shifted VEH dispatch and re-ran a handler"
+            );
+        },
+    );
+}

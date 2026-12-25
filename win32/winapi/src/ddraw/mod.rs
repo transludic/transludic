@@ -1,4 +1,9 @@
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    sync::{Condvar, Mutex, PoisonError},
+    thread::ThreadId,
+};
 
 use crate::locked_state::LockedState;
 
@@ -330,4 +335,164 @@ pub fn lock() -> LockedState<State> {
         "ddraw::STATE",
         State::default,
     )
+}
+
+/// Primary surface palette colours, synchronized under the unified `ddraw` API lock.
+pub(crate) fn primary_palette_colours() -> Option<Vec<u32>> {
+    let _api = api_lock();
+    lock().primary_palette_colours()
+}
+
+// ---- Unified whole-call lock for ddraw, d3dim, d3d6, and d3d8 (H78-H82) ----
+//
+// Wine holds one reentrant mutex (`wined3d_mutex_lock` / `wined3d_mutex_unlock`) around every
+// DirectDraw and legacy Direct3D API call (pixel reads/writes, GPU bridge uploads/readbacks,
+// render-target/texture/state binding, and presentation included), dropping it only while guest
+// code runs (enumeration callbacks, COM Release callbacks, window messages) or while blocking.
+
+struct ApiMutexState {
+    owner: Option<ThreadId>,
+    depth: u32,
+}
+
+static API_MUTEX: Mutex<ApiMutexState> = Mutex::new(ApiMutexState {
+    owner: None,
+    depth: 0,
+});
+static API_CONDVAR: Condvar = Condvar::new();
+
+thread_local! {
+    static API_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static API_AUDIT: RefCell<Option<crate::gil::lock_audit::Guard>> = const { RefCell::new(None) };
+}
+
+/// Guard holding the unified reentrant `ddraw`/`d3dim`/`d3d6`/`d3d8` API lock (rank `DDRAW_API`).
+#[must_use]
+pub struct ApiLockGuard {
+    _private: (),
+}
+
+/// Acquire the unified reentrant call lock for `ddraw`, `d3dim`, `d3d6`, and `d3d8`
+/// (`lock_audit::DDRAW_API = 26`). Reentrant on the owning thread; released when the outermost
+/// guard drops or temporarily inside `without_api_lock`.
+pub fn api_lock() -> ApiLockGuard {
+    let d = API_DEPTH.get();
+    if d > 0 {
+        API_DEPTH.set(d.saturating_add(1));
+        return ApiLockGuard { _private: () };
+    }
+    let audit = crate::gil::lock_audit::push(crate::gil::lock_audit::DDRAW_API, "ddraw::API_LOCK");
+    let me = std::thread::current().id();
+    let mut st = API_MUTEX.lock().unwrap_or_else(PoisonError::into_inner);
+    while st.owner.is_some() && st.owner != Some(me) {
+        st = API_CONDVAR.wait(st).unwrap_or_else(PoisonError::into_inner);
+    }
+    st.owner = Some(me);
+    st.depth = 1;
+    drop(st);
+    API_DEPTH.set(1);
+    API_AUDIT.with(|a| *a.borrow_mut() = Some(audit));
+    ApiLockGuard { _private: () }
+}
+
+impl Drop for ApiLockGuard {
+    fn drop(&mut self) {
+        let d = API_DEPTH.get();
+        if d == 0 {
+            // Released by `without_api_lock` during an unwind (e.g. CallbackJump/panic).
+            return;
+        }
+        if d > 1 {
+            API_DEPTH.set(d - 1);
+            return;
+        }
+        API_DEPTH.set(0);
+        {
+            let mut st = API_MUTEX.lock().unwrap_or_else(PoisonError::into_inner);
+            debug_assert_eq!(st.owner, Some(std::thread::current().id()));
+            st.owner = None;
+            st.depth = 0;
+            API_CONDVAR.notify_one();
+        }
+        API_AUDIT.with(|a| *a.borrow_mut() = None);
+    }
+}
+
+/// Temporarily release the unified `ddraw`/`d3dim`/`d3d6`/`d3d8` API lock while running guest
+/// code (enumeration/COM callbacks, window messages) or blocking waits, then reacquire it on normal
+/// return. If `f` unwinds (including `CallbackJump` out of a callback), leaves the lock released
+/// so outer `ApiLockGuard`s unwind cleanly without blocking or poisoning.
+pub fn without_api_lock<R>(f: impl FnOnce() -> R) -> R {
+    let saved = API_DEPTH.get();
+    if saved == 0 {
+        return f();
+    }
+    API_DEPTH.set(0);
+    {
+        let mut st = API_MUTEX.lock().unwrap_or_else(PoisonError::into_inner);
+        debug_assert_eq!(st.owner, Some(std::thread::current().id()));
+        st.owner = None;
+        st.depth = 0;
+        API_CONDVAR.notify_one();
+    }
+    API_AUDIT.with(|a| *a.borrow_mut() = None);
+    crate::gil::lock_audit::assert_none_held("ddraw::without_api_lock");
+
+    struct Reacquire {
+        saved: u32,
+        was_panicking: bool,
+    }
+    impl Drop for Reacquire {
+        fn drop(&mut self) {
+            if std::thread::panicking() && !self.was_panicking {
+                // Leave released on unwind (e.g. CallbackJump or panic inside callback).
+                return;
+            }
+            let audit =
+                crate::gil::lock_audit::push(crate::gil::lock_audit::DDRAW_API, "ddraw::API_LOCK");
+            let me = std::thread::current().id();
+            let mut st = API_MUTEX.lock().unwrap_or_else(PoisonError::into_inner);
+            while st.owner.is_some() && st.owner != Some(me) {
+                st = API_CONDVAR.wait(st).unwrap_or_else(PoisonError::into_inner);
+            }
+            st.owner = Some(me);
+            st.depth = 1;
+            drop(st);
+            API_DEPTH.set(self.saved);
+            API_AUDIT.with(|a| *a.borrow_mut() = Some(audit));
+        }
+    }
+
+    let _reacquire = Reacquire {
+        saved,
+        was_panicking: std::thread::panicking(),
+    };
+    f()
+}
+
+/// Compile-time helper for `#[win32_derive::dllexport]`: true for every export inside
+/// `winapi::{ddraw, d3dim, d3d6, d3d8}` so each acquires the unified `ddraw::api_lock()` on entry.
+pub const fn is_ddraw_api_module(path: &str) -> bool {
+    let b = path.as_bytes();
+    starts_with_mod(b, b"winapi::ddraw")
+        || starts_with_mod(b, b"winapi::d3dim")
+        || starts_with_mod(b, b"winapi::d3d6")
+        || starts_with_mod(b, b"winapi::d3d8")
+}
+
+const fn starts_with_mod(path: &[u8], prefix: &[u8]) -> bool {
+    if path.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if path[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    path.len() == prefix.len()
+        || (path.len() > prefix.len() + 1
+            && path[prefix.len()] == b':'
+            && path[prefix.len() + 1] == b':')
 }
