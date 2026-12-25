@@ -182,10 +182,10 @@ pub(super) fn conversion(op: &Op) -> bool {
     )
 }
 
-/// Arithmetic assumes nearest at ABI boundaries. Conversions must honor
-/// the actual incoming RC, including when a saved word is restored.
-/// Non-start entry blocks may be entered with any RC, so every entry block
-/// beyond block 0 (and block 0 of a split chunk) starts with an unknown mode.
+/// Arithmetic assumes nearest at ABI boundaries (function entry, return addresses, middle
+/// entries, and split chunks). Conversions must honor the actual incoming RC, including when a
+/// saved word is restored, so every entry block starts with an unknown mode in the conversion
+/// pass.
 pub(super) fn rounding(r: &Region, entries: &[usize]) -> HashMap<(usize, usize), Option<u32>> {
     let mut modes = HashMap::new();
     if !r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
@@ -226,11 +226,7 @@ fn propagate(
         if b >= incoming.len() {
             return;
         }
-        let init = if b == 0 && !r.split {
-            entry
-        } else {
-            Bits::default()
-        };
+        let init = entry;
         let joined = incoming[b].map_or(init, |old| Bits(old.0 & init.0, old.1 & init.1));
         if incoming[b] != Some(joined) {
             incoming[b] = Some(joined);

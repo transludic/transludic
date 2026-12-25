@@ -143,6 +143,8 @@ mod tests_perf_fix1_p8;
 #[cfg(test)]
 mod tests_perf_fix1_t1;
 #[cfg(test)]
+mod tests_perf_fix1_t2;
+#[cfg(test)]
 mod tests_shld16;
 #[cfg(test)]
 mod tests_spin;
