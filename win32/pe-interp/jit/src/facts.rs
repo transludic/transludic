@@ -2658,9 +2658,17 @@ impl Walk<'_> {
                 Op::Param(k) if (*k as usize) < 8 => part = Some((Loc::Reg(*k as u8), !0)),
                 Op::Br(_) | Op::Call(_) => {}
                 Op::BrIf(c, _) => used.part(p(*c), !0),
-                // A constant whatever the inputs are (`xor eax, eax`, the distance between two
-                // offsets from the same entry value).
-                Op::Bin(..) if matches!(val, Av::Const(_)) => {}
+                // A constant whatever the inputs are (`xor eax, eax`, `and eax, 0`, `or eax, -1`,
+                // or constant-folded constants). Keep `(Entry(k, p) - Entry(k, q))` marking its
+                // inputs live so passing `undef` for a dead register cannot break under inlining.
+                Op::Bin(b, x, y)
+                    if matches!(val, Av::Const(_))
+                        && (matches!(b, Bin::Xor | Bin::Sub) && x == y
+                            || matches!(a(*x), Av::Const(_)) && matches!(a(*y), Av::Const(_))
+                            || *b == Bin::And
+                                && (a(*x) == Av::Const(0) || a(*y) == Av::Const(0))
+                            || *b == Bin::Or
+                                && (a(*x) == Av::Const(!0) || a(*y) == Av::Const(!0))) => {}
                 // The bits a constant mask lets through are the input's.
                 Op::Bin(Bin::And, x, y) => match (a(*x), a(*y)) {
                     (_, Av::Const(c)) => part = masked(p(*x), c),

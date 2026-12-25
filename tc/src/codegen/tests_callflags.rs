@@ -114,6 +114,7 @@ fn marks_with(
         &blocks,
         &image,
         &exports,
+        None,
         &HashMap::new(),
         flags,
     )

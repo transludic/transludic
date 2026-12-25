@@ -70,6 +70,7 @@ pub(super) fn marks(
     blocks: &HashMap<u32, Block>,
     image: &[u8],
     exports: &[u32],
+    entry_point: Option<u32>,
     slots: &HashMap<u32, u32>,
     flags: Option<&CallReads>,
 ) -> Result<Marks, String> {
@@ -150,6 +151,7 @@ pub(super) fn marks(
     let mut normal_ret = crate::llvm::prove_normal_returns(ir.regions.iter());
     normal_ret.retain(|pc| !skip_normal.contains(pc));
     bodies.normal_ret = Some(normal_ret);
+    told.fill_body_regs(&facts, &mut bodies, entry_point);
     for r in &ir.regions {
         let Some(f) = facts.funcs.get(&r.pc).filter(|f| !f.split) else {
             continue;

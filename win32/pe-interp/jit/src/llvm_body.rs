@@ -40,9 +40,121 @@ pub struct BodyFacts {
     /// writing or escaping `[entry_esp, entry_esp+4)` (`prove_normal_returns`). `None`: compute
     /// on demand from `by_pc` / the region itself.
     pub normal_ret: Option<BTreeSet<u32>>,
+    /// Per lowered non-split function: GPR mask (bits 0..8, excluding ESP) observable by some
+    /// reachable caller, continuation, or outside caller after a normal return
+    /// (`facts::return_regs`). Missing entry: all GPRs live (`facts::ALL`).
+    pub ret_regs: BTreeMap<u32, u8>,
+    /// Per direct call or tail-jump site `(caller_pc, site_at)` to a lowered non-split primary
+    /// body: GPR mask (bits 0..8, excluding ESP) whose entry value may be observed by the
+    /// callee, any side exit of the callee, or passed through to something observing it after
+    /// the site. Missing entry: all GPRs live (`facts::ALL`).
+    pub call_regs: BTreeMap<(u32, u32), u8>,
+    /// Per call site `(caller_pc, site_at)` with an in-region continuation: GPR mask (bits
+    /// 0..8, excluding ESP) observable on the normal continuation path. Missing entry: all GPRs
+    /// live (`facts::ALL`).
+    pub cont_regs: BTreeMap<(u32, u32), u8>,
 }
 
 impl BodyFacts {
+    /// Populate `ret_regs`, `call_regs`, and `cont_regs` from whole-module register liveness
+    /// (`facts::Facts` + `facts::return_regs`). Sound under strict mode: never drops a register
+    /// read by the callee, exposed to memory, observable at any side exit (`live_side`), or
+    /// partially/wholly passed through (`Summary::through`) to a post-call observer.
+    pub fn fill_regs(
+        &mut self,
+        facts: &crate::facts::Facts,
+        callers: &crate::facts::Callers<'_>,
+        pointer: u8,
+    ) {
+        use crate::facts::{ALL, Callers, SiteKind};
+        // Functions with no in-module direct caller/jumper and not address-taken can only be
+        // entered from outside the module (entry points, harness roots, dynamic entries), so
+        // their callers may observe all returned registers.
+        let mut called_direct = BTreeSet::new();
+        for f in facts.funcs.values() {
+            for s in &f.sites {
+                if let Some(t) = s.target.and_then(|t| facts.func_of(t)) {
+                    called_direct.insert(t);
+                }
+            }
+        }
+        let mut direct = callers.direct.clone();
+        for &pc in facts.funcs.keys() {
+            if !called_direct.contains(&pc) && !(callers.open)(pc) {
+                direct.insert(pc);
+            }
+        }
+        let callers = Callers {
+            direct: &direct,
+            ..*callers
+        };
+        let (ret_need, _) = crate::facts::return_regs(facts, &callers, pointer);
+        for (&pc, f) in &facts.funcs {
+            if f.split {
+                continue;
+            }
+            let own_out = ret_need.get(&pc).copied().unwrap_or(ALL) & ALL;
+            if own_out != ALL {
+                self.ret_regs.insert(pc, own_out);
+            }
+            for s in &f.sites {
+                if s.kind == SiteKind::Call && s.cont.is_some() {
+                    let cont_mask =
+                        (s.regs_after[0] | s.regs_after[1] | (s.regs_after[2] & own_out)) & ALL;
+                    if cont_mask != ALL {
+                        self.cont_regs
+                            .entry((pc, s.at))
+                            .and_modify(|m| *m |= cont_mask)
+                            .or_insert(cont_mask);
+                    }
+                }
+                if s.outside.is_some() || (s.kind == SiteKind::Call && s.cont.is_none()) {
+                    continue;
+                }
+                let Some(t) = s.target else {
+                    continue;
+                };
+                let Some(callee) = facts.funcs.get(&t).filter(|g| !g.split) else {
+                    continue;
+                };
+                let through = callee.sum.through(0);
+                let mut in_mask = 0u8;
+                for k in 0..8 {
+                    if k == ESP {
+                        continue;
+                    }
+                    let bit = 1u8 << k;
+                    let callee_obs = (callee.sum.live | callee.sum.live_side) & bit != 0;
+                    let post_bits = match s.kind {
+                        SiteKind::Call => {
+                            s.bits_after[k]
+                                | if (s.regs_after[2] & own_out) & bit != 0 {
+                                    !0
+                                } else {
+                                    0
+                                }
+                        }
+                        SiteKind::Jump => {
+                            if own_out & bit != 0 {
+                                !0
+                            } else {
+                                0
+                            }
+                        }
+                    };
+                    if callee_obs || (through[k] & post_bits != 0) {
+                        in_mask |= bit;
+                    }
+                }
+                if in_mask != ALL {
+                    self.call_regs
+                        .entry((pc, s.at))
+                        .and_modify(|m| *m |= in_mask)
+                        .or_insert(in_mask);
+                }
+            }
+        }
+    }
     pub(super) fn owner(&self, pc: u32) -> bool {
         self.owners
             .get(&pc)
@@ -297,11 +409,51 @@ impl Lx<'_> {
         }
     }
 
+    /// Replace registers dead in `mask` (never ESP) with `undef` so LLVM can eliminate dead
+    /// scratch computations and avoid unnecessary moves/zeros.
+    fn mask_regs(regs: &Regs, mask: u8) -> Regs {
+        std::array::from_fn(|k| {
+            if k == ESP || mask & (1 << k) != 0 {
+                regs[k].clone()
+            } else {
+                "undef".into()
+            }
+        })
+    }
+
+    fn ret_live(&self) -> u8 {
+        if self.r.split || self.r.dos || (self.mid && self.row().mid_apart) {
+            return crate::facts::ALL;
+        }
+        self.facts
+            .and_then(|f| f.ret_regs.get(&self.r.pc).copied())
+            .unwrap_or(crate::facts::ALL)
+    }
+
+    fn call_live(&self, at: u32) -> u8 {
+        if self.r.split || self.r.dos || (self.mid && self.row().mid_apart) {
+            return crate::facts::ALL;
+        }
+        self.facts
+            .and_then(|f| f.call_regs.get(&(self.r.pc, at)).copied())
+            .unwrap_or(crate::facts::ALL)
+    }
+
+    fn cont_live(&self, at: u32) -> u8 {
+        if self.r.split || self.r.dos || (self.mid && self.row().mid_apart) {
+            return crate::facts::ALL;
+        }
+        self.facts
+            .and_then(|f| f.cont_regs.get(&(self.r.pc, at)).copied())
+            .unwrap_or(crate::facts::ALL)
+    }
+
     /// Out of the function on a normal return: word 0.
     fn leave_normal(&mut self, regs: &Regs) {
         let tag = self.fresh("out");
         let fp = self.load_ret_fp(&tag);
-        let text = self.row().ret_normal(&tag, &call_args(regs, "0"), &fp);
+        let masked = Self::mask_regs(regs, self.ret_live());
+        let text = self.row().ret_normal(&tag, &call_args(&masked, "0"), &fp);
         self.body += &text;
     }
 
@@ -311,6 +463,39 @@ impl Lx<'_> {
     /// promotes to `EXIT_JUMP | pc`, while `t_X` preserves `EXIT_RET` for standalone runs).
     /// On wasm's shared body, a middle entry still returns `EXIT_RET | pc`.
     fn leave_checked_ret(&mut self, regs: &Regs, pc: &str) {
+        let live = self.ret_live();
+        if live != crate::facts::ALL && !(self.mid && !self.row().mid_apart) {
+            let (ok_bb, wild_bb) = (self.fresh("retnorm"), self.fresh("retwild"));
+            let tag = self.fresh("out");
+            let fp = self.load_ret_fp(&tag);
+            let _ = writeln!(
+                self.body,
+                "  %{tag}ok = icmp eq i32 {pc}, %entry_ret\n  br i1 %{tag}ok, label %{ok_bb}, label %{wild_bb}, !prof !5"
+            );
+            self.label(ok_bb);
+            let masked = Self::mask_regs(regs, live);
+            let text = self
+                .row()
+                .ret_normal(&format!("{tag}n"), &call_args(&masked, "0"), &fp);
+            self.body += &text;
+            self.label(wild_bb);
+            let _ = writeln!(
+                self.body,
+                "  %{tag}z = zext i32 {pc} to i64
+  %{tag}z0 = icmp eq i32 {pc}, 0
+  %{tag}j = or i64 %{tag}z, {}
+  %{tag}nz = select i1 %{tag}z0, i64 %{tag}j, i64 %{tag}z",
+                u64::from(EXIT_JUMP) << 32
+            );
+            let text = self.row().ret_word(
+                &format!("{tag}w"),
+                &call_args(regs, "0"),
+                &format!("%{tag}nz"),
+                &fp,
+            );
+            self.body += &text;
+            return;
+        }
         let tag = self.fresh("out");
         let fp = self.load_ret_fp(&tag);
         let _ = writeln!(
@@ -516,6 +701,7 @@ impl Lx<'_> {
         pc: &str,
         to: Option<u32>,
         flags_need: bool,
+        at: Option<u32>,
     ) {
         let row = self.row();
         // Split chunk or separate middle body: %esp isn't the function's entry ESP.
@@ -557,6 +743,13 @@ impl Lx<'_> {
                 self.label(on);
             }
             self.hand_flags(flags, flags_need && self.flags_in(to));
+            if let Some(site_at) = at {
+                let live = self.call_live(site_at);
+                if live != crate::facts::ALL {
+                    let masked = Self::mask_regs(regs, live);
+                    return self.tail_body(&masked, &name, pc);
+                }
+            }
             return self.tail_body(regs, &name, pc);
         }
         // Indirect jump, middle entry, split chunk, or unlowered target.
@@ -625,7 +818,7 @@ impl Lx<'_> {
             // The portable IR represents a transfer to a sibling as a
             // constant RET. A real RET gets its pc from the guest stack.
             EXIT_RET if self.r.split && to.is_some() => {
-                self.jump(&regs, &flags, EXIT_CHUNK, &pc, to, x.flags != 0)
+                self.jump(&regs, &flags, EXIT_CHUNK, &pc, to, x.flags != 0, None)
             }
             EXIT_RET => {
                 if self.returns_flags && (x.flags != 0 || self.writes_direction) {
@@ -640,13 +833,14 @@ impl Lx<'_> {
                     if has_mid {
                         let tag = self.fresh("out");
                         let fp = self.load_ret_fp(&tag);
+                        let masked = Self::mask_regs(&regs, self.ret_live());
                         let _ = writeln!(
                             self.body,
                             "  %{tag}z = zext i32 {pc} to i64\n  %{tag}w = select i1 %at_start, i64 0, i64 %{tag}z"
                         );
                         let text = self.row().ret_word(
                             &tag,
-                            &call_args(&regs, "0"),
+                            &call_args(&masked, "0"),
                             &format!("%{tag}w"),
                             &fp,
                         );
@@ -659,7 +853,7 @@ impl Lx<'_> {
                 }
             }
             EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK => {
-                self.jump(&regs, &flags, x.kind, &pc, to, x.flags != 0)
+                self.jump(&regs, &flags, x.kind, &pc, to, x.flags != 0, Some(x.at))
             }
             kind => {
                 self.store_state(S_FLAGS, &flags);
@@ -993,6 +1187,12 @@ impl Lx<'_> {
         let next = c.exit.next;
         let mut regs = self.regs(&c.exit.state);
         regs[ESP] = self.push_return(me, &regs[ESP], next);
+        if c.cont.is_some() && self.primary_target(target).is_some() {
+            let live = self.call_live(c.exit.at);
+            if live != crate::facts::ALL {
+                regs = Self::mask_regs(&regs, live);
+            }
+        }
         let body = target.and_then(|t| self.body_of(t));
         // A return-only primary leaf cannot inspect depth, call out, or touch x87 when integer-only.
         let return_leaf = target
@@ -1082,12 +1282,13 @@ impl Lx<'_> {
                         d - 1
                     );
                 }
+                let regs = Self::mask_regs(&regs, self.cont_live(c.exit.at));
                 self.edge(to, regs.into_iter().chain([flags]).collect());
             }
             None => {
                 self.carry_rest(carried, &format!("{tag}no"));
                 let pc = (next as i32).to_string();
-                self.jump(&regs, &flags, c.after, &pc, Some(next), true);
+                self.jump(&regs, &flags, c.after, &pc, Some(next), true, None);
             }
         }
     }

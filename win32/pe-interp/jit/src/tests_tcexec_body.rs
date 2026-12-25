@@ -1054,3 +1054,261 @@ fn wasm_chunk_tail_call() {
         );
     }
 }
+
+/// Build strict `BodyFacts` (with `fill_regs`) for a set of regions whose entry point is `at(0)`.
+fn facts_with_regs(regions: &[Region]) -> llvm::BodyFacts {
+    use crate::facts;
+    let refs: Vec<&Region> = regions.iter().collect();
+    let opt = facts::Options {
+        mode: facts::Mode::Strict,
+        div_side: false,
+        table_side: true,
+        callee_keeps: false,
+        pointer: facts::POINTER_UNKNOWN,
+        pointer_flags: false,
+        fault_flags: false,
+        pointer_tails: true,
+        pointer_regs: facts::POINTER_REGS_UNKNOWN,
+        pointer_pass: facts::POINTER_PASS_UNKNOWN,
+        pops: true,
+    };
+    let analyzed = facts::analyze_closed(&refs, opt, &|_| None, &|_| false, [0; 3]).0;
+    let direct: BTreeSet<u32> = [at(0)].into_iter().collect();
+    let callers = facts::Callers {
+        open: &|_| false,
+        direct: &direct,
+        indirect: 0,
+        whole: &|_| None,
+    };
+    let mut bodies = llvm::BodyFacts::default();
+    bodies.normal_ret = Some(llvm::prove_normal_returns(regions.iter()));
+    bodies.fill_regs(&analyzed, &callers, facts::SAVED | 0b101);
+    bodies
+}
+
+/// Dead scratch inputs/outputs across direct calls are replaced with `undef` so LLVM deletes
+/// dead scratch recomputation (like `tick/50` in `Walker::think` or dead `EDX` in `glob`/`Queens`),
+/// while preserving exact results against the interpreter.
+#[test]
+fn body_dead_regs_eliminated_and_verified() {
+    let _serial = crate::tests_exec::serial();
+    // at(0): compute dead EDX before calling at(1), call at(1), kill EDX & ECX after call, return EAX.
+    let caller = b(|a| {
+        a.imul_3(edx, ecx, 17)?;
+        a.add(edx, 3)?;
+        a.call(at(1) as u64)?;
+        a.mov(dword_ptr(edi), eax)?;
+        a.xor(edx, edx)?;
+        a.mov(ecx, 7)?;
+        a.ret()
+    });
+    // at(1): reads ECX -> EAX, computes dead EDX (magic multiply) & dead ECX before returning.
+    let callee = b(|a| {
+        a.lea(eax, ecx + 5)?;
+        a.imul_3(edx, eax, 0x51eb_851f_u32 as i32)?;
+        a.mov(ecx, eax)?;
+        a.xor(ecx, 0x1234)?;
+        a.ret()
+    });
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let regions = vec![
+        install_leaf(&mut ctx, at(0), caller),
+        install_leaf(&mut ctx, at(1), callee),
+    ];
+    let bodies = facts_with_regs(&regions);
+    // at(1)'s EDX (bit 2) and ECX (bit 1) are dead on return; at(0)'s EDX is dead entering at(1).
+    assert_eq!(
+        bodies.ret_regs.get(&at(1)).copied().unwrap_or(0xff) & 0b110,
+        0
+    );
+    let call_at = regions[0]
+        .blocks
+        .iter()
+        .find_map(|b| match b.ops.last() {
+            Some(crate::ir::Op::Call(c)) => Some(c.exit.at),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        bodies
+            .call_regs
+            .get(&(at(0), call_at))
+            .copied()
+            .unwrap_or(0xff)
+            & (1 << 2),
+        0
+    );
+    let Some(mut l) = link_regions(
+        "body_dead_regs",
+        ctx,
+        &regions,
+        &BTreeSet::new(),
+        |pc| pc,
+        |plan| {
+            plan.bodies = bodies;
+            plan.return_flags([at(0)].into_iter().collect());
+            plan.read_flags(BTreeSet::new());
+        },
+    ) else {
+        return;
+    };
+    if let Some(opt_callee) = crate::tests_tcexec_rep::optimized(&l.text[1], "body_dead_callee") {
+        assert!(
+            !opt_callee.contains("1374389535") && !opt_callee.contains("4660"),
+            "dead scratch recomputation survived in callee:\n{opt_callee}"
+        );
+    }
+    if let Some(opt_caller) = crate::tests_tcexec_rep::optimized(&l.text[0], "body_dead_caller") {
+        assert!(
+            !opt_caller.contains("mul i32") && !opt_caller.contains(", 17"),
+            "dead pre-call EDX computation survived in caller:\n{opt_caller}"
+        );
+    }
+    l.run(DONE, |_| {});
+}
+
+/// Near-miss soundness tests for register liveness:
+/// 1. Partial-register preservation (`al`/`ah`/`ax`): when a callee only writes `al` (`pass_bits`
+///    keeps bits 8..31) and the caller reads full `eax`, `eax` MUST stay live entering the callee.
+///    When the caller reads only `al`, `eax` may be `undef` entering the callee and `al` is exact.
+/// 2. Partial-register reader (`ah`): callee reading `ah` keeps `eax` live.
+/// 3. Self-zeroing (`xor edx, edx`) with an `undef` input produces defined 0 even after inlining.
+/// 4. Side-exit (`div`) keeps registers in `live_side` live entering the callee.
+#[test]
+fn body_partial_reg_and_side_exit_near_misses() {
+    let _serial = crate::tests_exec::serial();
+    // at(0): orchestrates all near-miss calls and writes observable results to [edi+...].
+    let caller = b(|a| {
+        // Case 1a: upper 24 bits of EAX must survive `mov al, cl; ret` when caller reads full EAX.
+        a.mov(eax, 0x1234_5600)?;
+        a.call(at(1) as u64)?;
+        a.mov(dword_ptr(edi), eax)?;
+        // Case 1b: caller reads only AL after `mov al, 0x5a; ret` -> upper bits of EAX are dead.
+        a.mov(eax, 0xdead_be00_u32)?;
+        a.call(at(2) as u64)?;
+        a.movzx(eax, al)?;
+        a.mov(dword_ptr(edi + 4), eax)?;
+        // Case 2: callee reads AH -> EAX must stay live entering at(3).
+        a.mov(eax, 0x0000_ab00)?;
+        a.call(at(3) as u64)?;
+        a.mov(dword_ptr(edi + 8), eax)?;
+        // Case 3: callee does `xor edx, edx; mov eax, edx; ret` -> EDX dead in, EAX must be 0.
+        a.mov(edx, 0x7777_7777)?;
+        a.call(at(4) as u64)?;
+        a.mov(dword_ptr(edi + 12), eax)?;
+        // Case 4: callee executes `div esi` (side exit observes EBX/ECX) before writing EDX.
+        a.mov(eax, 42)?;
+        a.xor(edx, edx)?;
+        a.mov(esi, 7)?;
+        a.call(at(5) as u64)?;
+        a.mov(dword_ptr(edi + 16), eax)?;
+        a.test(eax, eax)?;
+        a.ret()
+    });
+    let write_al_only = b(|a| {
+        a.mov(al, cl)?;
+        a.ret()
+    });
+    let write_al_const = b(|a| {
+        a.mov(al, 0x5a)?;
+        a.ret()
+    });
+    let read_ah = b(|a| {
+        a.movzx(eax, ah)?;
+        a.ret()
+    });
+    let self_zero = b(|a| {
+        a.xor(edx, edx)?;
+        a.mov(eax, edx)?;
+        a.ret()
+    });
+    let with_div_side = b(|a| {
+        a.div(esi)?;
+        a.mov(edx, 99)?;
+        a.ret()
+    });
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let regions = vec![
+        install_leaf(&mut ctx, at(0), caller),
+        install_leaf(&mut ctx, at(1), write_al_only),
+        install_leaf(&mut ctx, at(2), write_al_const),
+        install_leaf(&mut ctx, at(3), read_ah),
+        install_leaf(&mut ctx, at(4), self_zero),
+        install_leaf(&mut ctx, at(5), with_div_side),
+    ];
+    let bodies = facts_with_regs(&regions);
+    let call_sites: Vec<(u32, u32)> = regions[0]
+        .blocks
+        .iter()
+        .filter_map(|b| match b.ops.last() {
+            Some(crate::ir::Op::Call(c)) => match b.ops[c.exit.pc as usize] {
+                crate::ir::Op::Const(t) => Some((t, c.exit.at)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let mask_of = |target: u32| {
+        let site_at = call_sites.iter().find(|&&(t, _)| t == target).unwrap().1;
+        bodies
+            .call_regs
+            .get(&(at(0), site_at))
+            .copied()
+            .unwrap_or(crate::facts::ALL)
+    };
+    // Case 1a: EAX MUST stay live (upper 24 bits pass through write_al_only into full EAX read).
+    assert_ne!(
+        mask_of(at(1)) & 1,
+        0,
+        "partial-reg pass_bits must keep EAX live"
+    );
+    // Case 1b: EAX IS dead entering write_al_const because caller only reads AL.
+    assert_eq!(
+        mask_of(at(2)) & 1,
+        0,
+        "AL-only consumer allows EAX dead entering write_al_const"
+    );
+    // Case 2: EAX MUST stay live because callee reads AH.
+    assert_ne!(mask_of(at(3)) & 1, 0, "AH reader must keep EAX live");
+    // Case 3: EDX IS dead entering self_zero.
+    assert_eq!(
+        mask_of(at(4)) & (1 << 2),
+        0,
+        "xor edx,edx callee has EDX dead in"
+    );
+    // Case 4: div side exit keeps EBX/ECX/EDI/EBP live entering at(5).
+    assert_eq!(
+        mask_of(at(5)) & crate::facts::ALL,
+        crate::facts::ALL,
+        "div side exit must keep all live_side registers live"
+    );
+    let Some(mut l) = link_regions(
+        "body_partial_and_side",
+        ctx,
+        &regions,
+        &BTreeSet::new(),
+        |pc| pc,
+        |plan| {
+            plan.bodies = bodies;
+            plan.return_flags([at(0)].into_iter().collect());
+            plan.read_flags(BTreeSet::new());
+        },
+    ) else {
+        return;
+    };
+    l.run(DONE, |_| {});
+}

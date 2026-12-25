@@ -441,6 +441,32 @@ impl<'b> Told<'b> {
         facts.frames(opt, &around)
     }
 
+    /// Populate register liveness masks (`ret_regs`, `call_regs`, `cont_regs`) on `bodies`
+    /// from the strict whole-module `facts`. Outside callers (exports, unlowered code, module
+    /// entry point) and Windows callbacks (returning `EAX:EDX` and preserving `SAVED`) are
+    /// accounted for conservatively.
+    pub(super) fn fill_body_regs(
+        &self,
+        facts: &Facts,
+        bodies: &mut crate::llvm::BodyFacts,
+        entry_point: Option<u32>,
+    ) {
+        let mut direct = self.unseen_direct.clone();
+        direct.extend(entry_point);
+        let callers = Callers {
+            open: &|pc| self.open(pc),
+            direct: &direct,
+            indirect: 0,
+            whole: &|pc| self.split.get(&pc).copied(),
+        };
+        let pointer = if self.unseen_indirect {
+            facts::ALL
+        } else {
+            facts::SAVED | 0b101
+        };
+        bodies.fill_regs(facts, &callers, pointer);
+    }
+
     /// The registers something after a normal return of each function may use, and those the
     /// continuations of calls through pointers use. Code that wasn't seen is taken to use
     /// every register it gets back (`seen_only` off) or none; a caller outside the image (a

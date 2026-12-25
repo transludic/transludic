@@ -1939,10 +1939,20 @@ impl Lx<'_> {
                             "  {me}x = sext i32 {x} to i64\n  {me}y = sext i32 {y} to i64\n  {me}p = mul i64 {me}x, {me}y\n  {me}h = ashr i64 {me}p, 32\n  {me} = trunc i64 {me}h to i32"
                         );
                     } else if let Some(c) = cmp {
-                        let _ = writeln!(
-                            self.body,
-                            "  {me}c = icmp {c} i32 {x}, {y}\n  {me} = zext i1 {me}c to i32"
-                        );
+                        if x == y {
+                            let k = matches!(
+                                bo,
+                                Bin::Eq | Bin::LeU | Bin::GeU | Bin::LeS | Bin::GeS
+                            ) as u32;
+                            let _ = writeln!(self.body, "  {me} = add i32 {k}, 0");
+                        } else {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}c = icmp {c} i32 {x}, {y}\n  {me} = zext i1 {me}c to i32"
+                            );
+                        }
+                    } else if matches!(bo, Bin::Xor | Bin::Sub) && x == y {
+                        let _ = writeln!(self.body, "  {me} = add i32 0, 0");
                     } else {
                         let o = match bo {
                             Bin::Add => "add",
