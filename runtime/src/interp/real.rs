@@ -98,6 +98,7 @@ fn run(
         }
         n += 1;
         if n.is_multiple_of(POLL_EVERY) {
+            ctx.cpu.fpu.to_plain();
             host.poll(ctx, ip);
         }
         let cs = ctx.cpu.regs.cs;
@@ -171,6 +172,7 @@ fn divide_error(
     i: &Instruction,
     host: &mut dyn RealHost,
 ) -> Result<Option<u16>, String> {
+    ctx.cpu.fpu.to_plain();
     if host.int(ctx, 0) {
         return Ok(None);
     }
@@ -347,6 +349,7 @@ fn step(
                 _ if ctx.cpu.flags.contains(Flags::OF) => 4,
                 _ => return Ok(None),
             };
+            ctx.cpu.fpu.to_plain();
             if host.int(ctx, n) {
                 None
             } else {
@@ -386,7 +389,14 @@ fn step(
         // ... resumes on an enabled interrupt"); the platform delivers it (issue 1718). With
         // them off nothing would wake it: an error, as before.
         // provenance: clean Intel SDM vol. 2 HLT
-        Hlt if ctx.cpu.flags.bits() & IF != 0 && host.halt(ctx, next) => None,
+        Hlt if ctx.cpu.flags.bits() & IF != 0 => {
+            ctx.cpu.fpu.to_plain();
+            if host.halt(ctx, next) {
+                None
+            } else {
+                return Err(err(ctx, i, "hlt"));
+            }
+        }
         Hlt => return Err(err(ctx, i, "hlt")),
 
         // ---- The stack.

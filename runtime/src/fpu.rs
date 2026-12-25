@@ -140,6 +140,17 @@ impl FPU {
     #[cold]
     #[inline(never)]
     fn to_plain_slow(&mut self) {
+        if self.mmx_mode {
+            // MMX instructions alias the x87 register file and reset TOP to 0; hand-over
+            // leaves a plain empty x87 stack so a compiled `emms` (no-op) matches FPU::emms.
+            self.st = [0.0; 8];
+            self.st_top = 8;
+            self.occupied = 0;
+            self.ring = false;
+            self.mmx_mode = false;
+            self.mmx_dirty = 0;
+            return;
+        }
         if self.ring {
             let top = self.st_top & 7;
             let mut live = [0.0f64; 8];
@@ -161,7 +172,6 @@ impl FPU {
         } else if self.st_top > 8 {
             self.st_top = 8;
         }
-        self.mmx_mode = false;
         self.mmx_dirty = 0;
     }
 

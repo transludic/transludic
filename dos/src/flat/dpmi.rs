@@ -609,6 +609,7 @@ impl runtime::interp_api::RealHost for DosRealHost {
         if cs != 0xf000 {
             return None;
         }
+        ctx.cpu.fpu.to_plain();
         if let Some(n) = (0..=255u8).find(|&n| super::bios_vector(n) == (cs, ip)) {
             const IF_TF: u32 = 0x300;
             // The hardware interrupts' BIOS handlers (but the timer's) have nothing to do here.

@@ -205,6 +205,24 @@ fn alternating_interp_and_compiled_x87_handover_both_directions() {
     assert_eq!(ctx.memory.read::<f64>(DATA + 8), 1.0);
     assert_eq!(ctx.cpu.fpu.st_top, 8);
 
+    // Sequence 1d (F3/F6): live x87 values (fld1 x3) then interpreted `pxor mm0,mm0` ->
+    // compiled `emms` -> 8 subsequent x87 pushes must not overflow from stale st_top.
+    reset(&mut ctx);
+    ctx.cpu.fpu.push(1.0);
+    ctx.cpu.fpu.push(2.0);
+    ctx.cpu.fpu.push(3.0);
+    run_interp(&mut ctx, defs[0].0); // pxor mm0, mm0 -> to_plain() clears stale x87 stack
+    call_compiled(&mut ctx, &m, 1, defs[1].0); // compiled emms
+    assert_eq!(
+        ctx.cpu.fpu.st_top, 8,
+        "MMX hand-over leaves plain empty x87 stack"
+    );
+    for k in 0..8 {
+        ctx.cpu.fpu.push(k as f64 + 10.0);
+    }
+    assert_eq!(ctx.cpu.fpu.st_top, 0);
+    assert_eq!(*ctx.cpu.fpu.st0(), 17.0);
+
     // Verify `Jit::exec` entry normalizes ring/mmx_mode left directly in `ctx.cpu.fpu` (F4).
     reset(&mut ctx);
     ctx.cpu.fpu.push(1.0);
