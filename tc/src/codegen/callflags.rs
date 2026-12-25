@@ -88,11 +88,14 @@ pub(super) fn marks(
     };
     let facts = told.analyze(ir, options, RULE.2).0;
     let lowered = |pc: &u32| facts.funcs.contains_key(pc);
-    let reads = Reads::new(part, blocks, &lowered);
     // A function with an instruction the runtime doesn't step is mostly data that discovery took
     // for code, and would stop there. It says what it reads, and the program is built.
     let stops = ir.steps.iter().filter(|s| s.kind == Kind::Stops);
     let stops: BTreeSet<u32> = stops.map(|s| s.func).collect();
+    // Functions that aren't lowered or that stop don't contribute to any callee's `after` set, so
+    // their reads aren't blamed on an unrelated callee.
+    let active = |pc: &u32| lowered(pc) && !stops.contains(pc);
+    let reads = Reads::new(part, blocks, &active);
     let (undefined, warnings) = reads.undefined(&lowered, &|pc| told.open(pc));
     let (warned, undefined): (Vec<_>, Vec<_>) =
         undefined.into_iter().partition(|(f, _)| stops.contains(f));
@@ -241,7 +244,7 @@ impl<'a> Reads<'a> {
     fn new(
         part: &'a Partition,
         blocks: &'a HashMap<u32, Block>,
-        lowered: &dyn Fn(&u32) -> bool,
+        active: &dyn Fn(&u32) -> bool,
     ) -> Reads<'a> {
         let mut r = Reads {
             part,
@@ -266,12 +269,14 @@ impl<'a> Reads<'a> {
         loop {
             let mut more: Vec<(u32, u32)> = Vec::new();
             for f in &part.funcs {
+                if !active(&f.entry) {
+                    continue;
+                }
                 let own = r.after(f.entry);
-                let reads = if lowered(&f.entry) { ARITH } else { 0 };
                 for code in f.blocks.iter().filter_map(|b| r.code(*b)) {
                     r.walk(code, &mut |_, callee, then| {
                         if let Callee::Code(t) = callee {
-                            more.push((t, then.read & reads | then.pass & own));
+                            more.push((t, then.read | then.pass & own));
                         }
                     });
                     // A jump into another function: that one returns for this. (A block of
