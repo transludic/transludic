@@ -2894,9 +2894,9 @@ impl Lx<'_> {
             let expected = self.dead_return(c, r.pc);
             if r.pc != self.r.pc {
                 self.declare(if expected.is_some() {
-                    format!("declare i64 @t_{:x}_ret(ptr, ptr, i32, i64)", r.pc)
+                    format!("declare dso_local i64 @t_{:x}_ret(ptr, ptr, i32, i64)", r.pc)
                 } else {
-                    format!("declare i64 @t_{:x}(ptr, ptr, i32)", r.pc)
+                    format!("declare dso_local i64 @t_{:x}(ptr, ptr, i32)", r.pc)
                 });
             }
             self.call_primary(
@@ -3738,9 +3738,6 @@ fn emit_linked(
     links: Links<'_>,
 ) -> String {
     let mut enter = plan.entries_of(r);
-    if let Some(enter) = &mut enter {
-        enter.extend(body::copy_goes_on_at(r, resolve, native, links));
-    }
     let ll = loop {
         let narrow = enter.as_ref().map(|enter| entries::Narrow {
             pc: r.pc,
@@ -3781,6 +3778,8 @@ fn emit_linked(
 }
 
 /// Register form for one target, sharing the portable module's resolution and kept entries.
+/// ThinLTO handles cross-module inlining directly on `tr_`/`tm_` bodies, so no per-caller
+/// `@tl_` leaf copies are duplicated here.
 pub fn module_tc_body(
     r: &Region,
     by_pc: &HashMap<u32, &Region>,
@@ -3788,9 +3787,6 @@ pub fn module_tc_body(
     plan: &Indirect<'_>,
     row: &'static crate::calls::Row,
 ) -> String {
-    let mut inlined = leaf::select(r, by_pc, resolve);
-    inlined.retain(|l| leaf::inline_return(l));
-    inlined.insert(0, r);
     let predicted = plan.predictions(r);
     let links = Links {
         row: Some(row),
@@ -3808,7 +3804,7 @@ pub fn module_tc_body(
         wasm: plan.wasm,
         ..Links::default()
     };
-    emit_linked(r, resolve, plan, row.arch == "x86_64", &inlined, links)
+    emit_linked(r, resolve, plan, row.arch == "x86_64", &[r], links)
 }
 
 fn module_tc_inner(
@@ -3860,7 +3856,7 @@ fn module_tc_inner(
     }
     if links.row.is_some() {
         for r in regions {
-            body::emit_bodies(&mut s, r, resolve, &mut decls, native_sse, leaves, links);
+            body::emit_bodies(&mut s, r, resolve, &mut decls, native_sse, links);
         }
         body::declarations(&s, &mut decls);
     }
@@ -5364,7 +5360,6 @@ fn emit_with<'a>(
         }
         bodies.push((lx.body, lx.cold_flags));
     }
-    let leaf_copy = leaves.iter().any(|l| l.pc == r.pc);
     let head = match (tc.is_some(), &mode) {
         _ if links.row.is_some() => {
             let row = links.row.unwrap();
@@ -5372,7 +5367,6 @@ fn emit_with<'a>(
                 EntryMode::OtherEntry if row.mid_apart => {
                     (body::mid_symbol(r.pc), "dso_local ", row.mid_section)
                 }
-                _ if leaf_copy => (body::leaf_symbol(r.pc), "internal ", " alwaysinline"),
                 // Bodies are externally linked within the generated image.
                 // Direct calls need no indirection through the GOT.
                 _ => (body::symbol(r.pc), "dso_local ", ""),
@@ -5388,7 +5382,7 @@ fn emit_with<'a>(
             let (link, attr) = if leaves.iter().any(|l| l.pc == r.pc) {
                 ("internal ", " alwaysinline")
             } else {
-                ("", "")
+                ("dso_local ", "")
             };
             format!(
                 "define {link}i64 @t_{0:x}({params}, ptr %mem, i32 %pc_in){attr} {{\n  %r = tail call i64 @t_{0:x}_ret({params}, ptr %mem, i32 %pc_in, i64 -1)\n  ret i64 %r\n}}\ndefine {link}i64 @t_{0:x}_ret({params}, ptr %mem, i32 %pc_in, i64 %dead_return){attr} {{",
@@ -5401,7 +5395,10 @@ fn emit_with<'a>(
                 r.pc
             )
         }
-        (true, _) => format!("define i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{", r.pc),
+        (true, _) => format!(
+            "define dso_local i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{",
+            r.pc
+        ),
         (false, _) if r.entries.is_empty() => format!(
             "define i32 @r_{:x}(ptr noalias %st, ptr %mem) nounwind {{",
             r.pc
@@ -5413,7 +5410,7 @@ fn emit_with<'a>(
     };
     assert!(
         !chunk_tail
-            || head == format!("define i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{", r.pc),
+            || head == format!("define dso_local i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{", r.pc),
         "a chunk that jumps to its siblings isn't the plain function: {head}"
     );
     let mut texts: Vec<&mut String> = bodies.iter_mut().map(|(body, _)| body).collect();

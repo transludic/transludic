@@ -85,16 +85,12 @@ const ESP: usize = P_ESP as usize;
 const FLAGS: usize = P_FLAGS as usize;
 
 /// A body's symbol: entered at the function's start or, where that is a body of its own
-/// (`Row::mid_apart`), at another of its entries; a copy of a leaf inside its caller's module
-/// has a name of its own.
+/// (`Row::mid_apart`), at another of its entries.
 pub(super) fn symbol(pc: u32) -> String {
     format!("tr_{pc:x}")
 }
 pub(super) fn mid_symbol(pc: u32) -> String {
     format!("tm_{pc:x}")
-}
-pub(super) fn leaf_symbol(pc: u32) -> String {
-    format!("tl_{pc:x}")
 }
 /// The body that takes the entries of the function at `pc` other than its start.
 fn other_entries(row: &Row, pc: u32) -> String {
@@ -987,15 +983,15 @@ impl Lx<'_> {
         let next = c.exit.next;
         let mut regs = self.regs(&c.exit.state);
         regs[ESP] = self.push_return(me, &regs[ESP], next);
-        let leaf = target.and_then(|t| self.leaves.iter().find(|l| l.pc == t).copied());
-        let carried = self.carried(leaf);
+        let body = target.and_then(|t| self.body_of(t));
+        // A return-only primary leaf cannot inspect depth, call out, or touch x87 when integer-only.
+        let return_leaf = target
+            .filter(|&t| body.is_some() && self.owner(t) == Some(t))
+            .and_then(|t| self.by_pc?.get(&t).copied())
+            .filter(|r| leaf::inline_return(r));
+        let carried = self.carried(return_leaf);
         let tag = &me[1..];
         self.carry_out(carried, &format!("{tag}vo"));
-        let body = match (leaf, target) {
-            (Some(l), _) => Some(leaf_symbol(l.pc)),
-            (None, Some(t)) => self.body_of(t),
-            (None, None) => None,
-        };
         // Through a pointer, into Windows or into Rust mode the flags are undefined; without
         // the facts, anything may read them.
         let flags_go = match (target, &body) {
@@ -1015,15 +1011,15 @@ impl Lx<'_> {
             self.carry_rest(carried, &format!("{tag}fo"));
             self.leave(&regs, EXIT_UNWIND, &(t as i32).to_string());
             self.label(run);
-            if leaf.is_none() {
-                self.use_body(name);
+            self.use_body(name);
+            if return_leaf.is_none() {
                 self.count_call(1);
             }
             let (res_regs, back) = self.call_body(name, &regs, t);
-            if leaf.is_none() {
+            if return_leaf.is_none() {
                 self.count_call(-1);
             }
-            let normal_callee = leaf.is_some() || self.primary_target(Some(t)).is_some();
+            let normal_callee = return_leaf.is_some() || self.primary_target(Some(t)).is_some();
             let back = if normal_callee {
                 back
             } else {
@@ -1212,7 +1208,9 @@ fn rename(text: &str, mut new: impl FnMut(&str) -> Option<String>) -> String {
 /// (`mid`), whether the first takes any entry (`any`), and whether this is a split chunk
 /// (`split`, which never returns word 0).
 pub(super) fn wrapper(row: &Row, pc: u32, mid: bool, any: bool, split: bool) -> String {
-    let mut s = format!("define i64 @t_{pc:x}(ptr %st, ptr %mem, i32 %pc_in) {{\nentry:\n");
+    let mut s = format!(
+        "define dso_local i64 @t_{pc:x}(ptr %st, ptr %mem, i32 %pc_in) {{\nentry:\n"
+    );
     for (k, r) in REGS.iter().enumerate() {
         let off = param_off(k as u32);
         let _ = writeln!(
@@ -1295,22 +1293,20 @@ pub(super) fn start(r: &Region) -> B {
     at.map_or(0, |e| e.1)
 }
 
-/// The bodies of `r` in a module of its own, with the wrapper Rust calls; of a leaf (`leaves`)
-/// only its copy for the module's function.
+/// The bodies of `r` in a module of its own, with the wrapper Rust calls.
 pub(super) fn emit_bodies(
     out: &mut String,
     r: &Region,
     resolve: &dyn Fn(u32) -> Option<String>,
     decls: &mut Vec<String>,
     native_sse: bool,
-    leaves: &[&Region],
     links: Links<'_>,
 ) {
     let Some(row) = links.row else { return };
     if let Some(f) = links.facts.filter(|f| f.owner(r.pc)) {
         f.frame(out, r.pc);
     }
-    if !row.mid_apart && !leaves.iter().any(|l| l.pc == r.pc) {
+    if !row.mid_apart {
         let links = Links {
             mid_start: true,
             ..links
@@ -1322,24 +1318,21 @@ pub(super) fn emit_bodies(
             decls,
             EntryMode::OtherEntry,
             native_sse,
-            leaves,
+            &[],
             links,
         );
         *out += &wrapper(row, r.pc, false, true, r.split);
         return;
     }
     let plan = (vec_mask(r) & TC_X87 == 0)
-        .then(|| primary_entry(r, leaves))
+        .then(|| primary_entry(r, &[]))
         .flatten();
     let mode = plan.map_or(EntryMode::Normal, EntryMode::Primary);
     let mut first = String::new();
     let tc = Some(resolve);
-    emit_with(&mut first, r, tc, decls, mode, native_sse, leaves, links);
+    emit_with(&mut first, r, tc, decls, mode, native_sse, &[], links);
     let resumes = first.contains(&format!("@{}(", mid_symbol(r.pc)));
     *out += &first;
-    if leaves.iter().any(|l| l.pc == r.pc) {
-        return;
-    }
     let kept = |pc: &u32| (links.narrow).is_none_or(|n| n.pc != r.pc || n.enter.contains(pc));
     let mid = resumes || r.entries.iter().any(|e| e.0 != r.pc && kept(&e.0));
     if mid {
@@ -1348,27 +1341,9 @@ pub(super) fn emit_bodies(
             ..links
         };
         let mode = EntryMode::OtherEntry;
-        emit_with(out, r, tc, decls, mode, native_sse, leaves, links);
+        emit_with(out, r, tc, decls, mode, native_sse, &[], links);
     }
     *out += &wrapper(row, r.pc, mid, false, r.split);
-}
-
-/// The entries of a leaf at which its copies in its callers' modules go on in the leaf's own
-/// (`enter_mid`). A module's text names those of its own bodies. One with a body per function
-/// has none that gives up a plan, so they are read off a copy.
-pub(super) fn copy_goes_on_at(
-    r: &Region,
-    resolve: &dyn Fn(u32) -> Option<String>,
-    native_sse: bool,
-    links: Links<'_>,
-) -> BTreeSet<u32> {
-    if links.row.is_none_or(|row| row.mid_apart) || !leaf::inline_return(r) {
-        return BTreeSet::new();
-    }
-    let mut copy = String::new();
-    let mut decls = Vec::new();
-    emit_bodies(&mut copy, r, resolve, &mut decls, native_sse, &[r], links);
-    entries::named(&copy, &r.entries.iter().map(|e| e.0).collect())
 }
 
 /// The declarations a module of bodies needs: not of what it has itself.

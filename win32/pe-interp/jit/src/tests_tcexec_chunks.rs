@@ -948,7 +948,7 @@ fn tc_chunk_jump_needs_a_named_lowered_sibling() {
         2,
         "{x}"
     );
-    assert!(x.contains(&format!("declare i64 @t_{:x}(ptr, ptr, i32)", rb.pc)));
+    assert!(x.contains(&format!("declare dso_local i64 @t_{:x}(ptr, ptr, i32)", rb.pc)));
     assert!(x.contains("@tcir_after_return = external hidden global i8"));
     assert!(!ll.contains(TAIL) && !ll.contains("tcir_after_return"));
     // Chunk B jumps nowhere: one text.

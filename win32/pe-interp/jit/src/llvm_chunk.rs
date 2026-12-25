@@ -69,7 +69,7 @@ impl Lx<'_> {
     /// Context as for a return: the jump, or the return of `pc` while an interrupt is wanted.
     pub(super) fn chunk_jump(&mut self, chunk: u32, pc: u32) {
         self.tail_jump(&format!("@t_{chunk:x}"), pc);
-        self.declare(format!("declare i64 @t_{chunk:x}(ptr, ptr, i32)"));
+        self.declare(format!("declare dso_local i64 @t_{chunk:x}(ptr, ptr, i32)"));
     }
 
     /// Ends the block by entering `callee` (an `i64 (ptr st, ptr mem, i32 pc)` function, as

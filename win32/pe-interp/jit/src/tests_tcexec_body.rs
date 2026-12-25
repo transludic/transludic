@@ -997,10 +997,11 @@ fn x87_leaf_without_its_plan() {
         None,
     ) {
         assert!(
-            l.text[0].contains(&format!("@tl_{:x}(", at(2))),
+            l.text[0].contains(&format!("@tr_{:x}(", at(2))),
             "{}",
             l.text[0]
         );
+        assert!(!l.text[0].contains("@tl_"), "{}", l.text[0]);
         l.run(DONE, |ctx| ctx.memory.write::<f64>(ctx.cpu.regs.esi, -1.5));
     }
 }

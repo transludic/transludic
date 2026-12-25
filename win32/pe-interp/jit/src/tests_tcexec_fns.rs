@@ -8511,7 +8511,7 @@ fn tc_inline_guarded_call() {
             &resolve,
             &Default::default(),
         );
-        assert!(ordinary.contains("declare i64 @t_1200("));
+        assert!(ordinary.contains("declare dso_local i64 @t_1200("));
         assert!(ordinary.contains("call i32 @tcir_finish("));
         assert!(!ordinary.contains("@tcir_call_nested"));
     }
