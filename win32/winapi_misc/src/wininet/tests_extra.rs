@@ -43,10 +43,17 @@ fn internet_crack_and_canonicalize_url_w() {
         "https://alice:secret@example.com:8443/a/b.html?q=1#top",
     );
 
-    // Bad dwStructSize -> FALSE / ERROR_INVALID_PARAMETER
-    ctx.memory.write::<u32>(uc, 40);
-    assert!(!InternetCrackUrlW(&mut ctx, url_ptr, 0, 0, uc));
-    assert_eq!(GetLastError(&mut ctx), 87);
+    // Wine dlls/wininet/tests/url.c:630 — InternetCrackUrlW ignores dwStructSize
+    // (only InternetCrackUrlA enforces it).
+    ctx.memory.write::<[u32; 15]>(
+        uc,
+        [
+            40, scheme_buf, 32, 0, host_buf, 64, 0, user_buf, 32, pass_buf, 32, path_buf, 64,
+            extra_buf, 64,
+        ],
+    );
+    assert!(InternetCrackUrlW(&mut ctx, url_ptr, 0, 0, uc));
+    assert_eq!(read_w(&ctx, scheme_buf, None), "https");
 
     // Full copy into caller buffers
     ctx.memory.write::<[u32; 15]>(
@@ -107,6 +114,144 @@ fn internet_crack_and_canonicalize_url_w() {
     assert_eq!(
         ctx.memory.read::<u32>(len_ptr),
         "http://example.com/a/my%20file.txt".len() as u32
+    );
+
+    // N8: Wine dlls/wininet/tests/url.c:117-177 — empty path/host returns pointer + len 0 (not NULL),
+    // gopher & socks ports are 0, file: URLs return DOS path in buffer mode and raw path in pointer mode.
+    write_w(&mut ctx, url_ptr, "http://www.winehq.org?test=123");
+    ctx.memory
+        .write::<[u32; 15]>(uc, [60, 0, 1, 0, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1]);
+    assert!(InternetCrackUrlW(&mut ctx, url_ptr, 0, 0, uc));
+    assert_eq!(ctx.memory.read::<u32>(uc + 16), url_ptr + 7 * 2);
+    assert_eq!(ctx.memory.read::<u32>(uc + 20), 14);
+    assert_eq!(ctx.memory.read::<u32>(uc + 28), 0); // absent username -> NULL
+    assert_eq!(ctx.memory.read::<u32>(uc + 44), url_ptr + 21 * 2); // empty path -> non-NULL pointer
+    assert_eq!(ctx.memory.read::<u32>(uc + 48), 0);
+    assert_eq!(ctx.memory.read::<u32>(uc + 52), url_ptr + 21 * 2);
+    assert_eq!(ctx.memory.read::<u32>(uc + 56), 9);
+
+    write_w(&mut ctx, url_ptr, "http://www.winehq.org");
+    ctx.memory
+        .write::<[u32; 15]>(uc, [60, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1]);
+    assert!(InternetCrackUrlW(&mut ctx, url_ptr, 0, 0, uc));
+    assert_eq!(ctx.memory.read::<u32>(uc + 44), url_ptr + 21 * 2);
+    assert_eq!(ctx.memory.read::<u32>(uc + 48), 0);
+    assert_eq!(ctx.memory.read::<u32>(uc + 52), 0); // absent extra -> NULL
+
+    write_w(&mut ctx, url_ptr, "fide:///C:/dir/file.xml");
+    ctx.memory
+        .write::<[u32; 15]>(uc, [60, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0]);
+    assert!(InternetCrackUrlW(&mut ctx, url_ptr, 0, 0, uc));
+    assert_eq!(ctx.memory.read::<u32>(uc + 16), url_ptr + 7 * 2); // empty host on unknown scheme -> non-NULL
+    assert_eq!(ctx.memory.read::<u32>(uc + 20), 0);
+
+    // gopher and socks default ports are 0 (Wine internet.c:2241-2254, tests/url.c:175).
+    for (u, expected_scheme) in [
+        ("gopher://www.winehq.org/site/about#hi", 2),
+        ("socks://proxy.example/path", 8),
+    ] {
+        write_w(&mut ctx, url_ptr, u);
+        ctx.memory
+            .write::<[u32; 15]>(uc, [60, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1]);
+        assert!(InternetCrackUrlW(&mut ctx, url_ptr, 0, 0, uc));
+        assert_eq!(ctx.memory.read::<i32>(uc + 12), expected_scheme);
+        assert_eq!(ctx.memory.read::<u16>(uc + 24), 0);
+    }
+
+    // file: URLs — pointer mode keeps raw path; buffer mode converts to DOS path (Wine tests/url.c:136-166).
+    let file_cases = [
+        (
+            "file:///C:/Program%20Files/Atmel/STK500.xml",
+            "/C:/Program%20Files/Atmel/STK500.xml",
+            "C:\\Program Files\\Atmel\\STK500.xml",
+        ),
+        (
+            "file://C:/Program%20Files/Atmel/..",
+            "C:/Program%20Files/Atmel/..",
+            "C:\\Program%20Files\\Atmel\\..\\",
+        ),
+        (
+            "file:///C:/Program%20Files/Atmel/.",
+            "/C:/Program%20Files/Atmel/.",
+            "C:\\Program Files\\Atmel\\.\\",
+        ),
+    ];
+    for (u, raw_path, dos_path) in file_cases {
+        write_w(&mut ctx, url_ptr, u);
+        ctx.memory
+            .write::<[u32; 15]>(uc, [60, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0]);
+        assert!(InternetCrackUrlW(&mut ctx, url_ptr, 0, 0, uc));
+        assert_eq!(ctx.memory.read::<u32>(uc + 16), 0); // file: drive/empty host -> NULL
+        let pp = ctx.memory.read::<u32>(uc + 44);
+        let pl = ctx.memory.read::<u32>(uc + 48) as usize;
+        assert_eq!(read_w(&ctx, pp, Some(pl)), raw_path);
+
+        ctx.memory
+            .write::<[u32; 15]>(uc, [60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, path_buf, 128, 0, 0]);
+        assert!(InternetCrackUrlW(&mut ctx, url_ptr, 0, 0, uc));
+        assert_eq!(read_w(&ctx, path_buf, None), dos_path);
+    }
+
+    // N9: Wine dlls/wininet/tests/url.c:1300-1340 InternetCanonicalizeUrl_test + backslash/file:/.. cases.
+    let canon = |ctx: &mut Context, input: &str, flags: u32| -> String {
+        write_w(ctx, url_ptr, input);
+        ctx.memory.write::<u32>(len_ptr, 256);
+        assert!(InternetCanonicalizeUrlW(
+            ctx, url_ptr, out_buf, len_ptr, flags
+        ));
+        read_w(ctx, out_buf, None)
+    };
+    let wine_src = "http://www.winehq.org/%27/ /./>/#>  ";
+    assert_eq!(
+        canon(&mut ctx, wine_src, 0),
+        "http://www.winehq.org/%27/%20/%3E/#>"
+    );
+    assert_eq!(
+        canon(&mut ctx, wine_src, 0x0200_0000),
+        "http://www.winehq.org/%27/%20/%3E/#>"
+    ); // ICU_BROWSER_MODE
+    assert_eq!(
+        canon(&mut ctx, wine_src, 0x8000_0000),
+        "http://www.winehq.org/%27/%20/%3E/#>"
+    ); // ICU_ESCAPE
+    assert_eq!(
+        canon(&mut ctx, wine_src, 0x1000_0000),
+        "http://www.winehq.org/'/%20/%3E/#>"
+    ); // ICU_DECODE
+    assert_eq!(
+        canon(&mut ctx, wine_src, 0x0000_1000),
+        "http://www.winehq.org/%2527/%20/%3E/#>"
+    ); // ICU_ENCODE_PERCENT
+    assert_eq!(
+        canon(&mut ctx, wine_src, 0x0400_0000),
+        "http://www.winehq.org/%27/%20/>/#>"
+    ); // ICU_ENCODE_SPACES_ONLY
+    assert_eq!(
+        canon(&mut ctx, wine_src, 0x2000_0000),
+        "http://www.winehq.org/%27/ />/#>"
+    ); // ICU_NO_ENCODE
+    assert_eq!(
+        canon(&mut ctx, wine_src, 0x0800_0000),
+        "http://www.winehq.org/%27/%20/./%3E/#>"
+    ); // ICU_NO_META
+    // Backslash -> slash, trailing slash after .., and file: URL conversion
+    // (Wine UrlCanonicalizeW + UrlEscapeW: with URL_ESCAPE_UNSAFE, WINE_URL_BASH_AS_SLASH turns \ -> /;
+    // with ICU_NO_ENCODE, URL_WININET_COMPATIBILITY preserves DOS backslashes).
+    assert_eq!(canon(&mut ctx, "http://a/b\\c", 0), "http://a/b/c");
+    assert_eq!(canon(&mut ctx, "http://a/b/..", 0), "http://a/");
+    assert_eq!(canon(&mut ctx, "http://a/b/.", 0), "http://a/b/");
+    assert_eq!(
+        canon(&mut ctx, "file:///c:/foo/bar/../baz", 0),
+        "file://c:/foo/baz"
+    );
+    assert_eq!(
+        canon(&mut ctx, "file:///c:/foo/bar/../baz", 0x2000_0000),
+        "file://c:\\foo\\baz"
+    );
+    assert_eq!(canon(&mut ctx, "c:\\foo\\bar\\..", 0), "file://c:/foo/");
+    assert_eq!(
+        canon(&mut ctx, "c:\\foo\\bar\\..", 0x2000_0000),
+        "file://c:\\foo\\"
     );
 }
 
