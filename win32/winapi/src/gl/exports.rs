@@ -1160,6 +1160,7 @@ fn set_multi_draw_error(code: u32) {
         w(|f| f.set_error(code));
     } else {
         crate::opengl32::list::error(code);
+        w(|f| f.set_error(code));
     }
 }
 /// OpenGL 1.4 spec 2.8 / Mesa: main/draw.c _mesa_MultiDrawArrays.

@@ -2322,8 +2322,10 @@ mod tests {
             "only one program entry cached"
         );
 
-        // Destroying the vertex shader evicts the cached program entry and compiled shader.
+        // Destroying the vertex shader evicts the cached program entry and compiled shader
+        // once the command buffer is submitted (draining the graveyard).
         rec.call(Op::Destroy, &[vs]);
+        rec.call(Op::Submit, &[]);
         rec.sync();
         let progs_evicted = super::with(|p| p.programs.len()).unwrap_or(usize::MAX);
         assert_eq!(progs_evicted, progs_before);
@@ -2333,6 +2335,7 @@ mod tests {
         rec.call(Op::Destroy, &[p2]);
         rec.call(Op::Destroy, &[fs]);
         rec.call(Op::Destroy, &[pl]);
+        rec.call(Op::Submit, &[]);
         rec.sync();
     }
 }
