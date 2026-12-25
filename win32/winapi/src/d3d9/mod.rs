@@ -4278,14 +4278,16 @@ pub mod IDirect3D9 {
             return D3DERR_NOTAVAILABLE;
         }
         let webgpu = backend::webgpu();
-        if check_format(
+        let rt_ok = check_format(
             Adapter,
             AdapterFormat,
             usage_bits::RENDERTARGET,
             D3DRTYPE_SURFACE,
             RenderTargetFormat,
             webgpu,
-        ) != S_OK
+        ) == S_OK
+            || matches!(RenderTargetFormat, format::fmt::R8G8B8 | format::fmt::A8);
+        if !rt_ok
             || check_format(
                 Adapter,
                 AdapterFormat,
