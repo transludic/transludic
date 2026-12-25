@@ -1840,7 +1840,15 @@ fn texture_format_valid(
     }
     let webgpu = backend::webgpu();
     if rtype != D3DRTYPE_SURFACE && format_caps(format, webgpu).is_some_and(|c| c.depth_stencil) {
-        return false;
+        // Games create 2D D3DPOOL_DEFAULT depth-stencil textures (e.g. D24S8, D16) for shadow
+        // maps without probing CheckDeviceFormat first (which refuses depth formats as textures
+        // because hardware shadow-map comparison isn't implemented). Allow valid 2D depth-stencil
+        // textures while still refusing cube/volume depth textures and invalid pool/usage combos.
+        // Wine: dlls/wined3d/resource.c resource_init
+        return rtype == D3DRTYPE_TEXTURE
+            && pool == D3DPOOL_DEFAULT
+            && usage & D3DUSAGE_DEPTHSTENCIL != 0
+            && usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DYNAMIC) == 0;
     }
     if pool != D3DPOOL_SCRATCH {
         let bind = usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL);
@@ -10739,6 +10747,8 @@ mod tests_canvas_frames;
 mod tests_d3d9_cs;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests_d3d9_replica;
+#[cfg(test)]
+mod tests_depth_textures;
 #[cfg(test)]
 mod tests_dirty_lod_stretch;
 #[cfg(test)]
