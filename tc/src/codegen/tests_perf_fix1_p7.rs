@@ -10,7 +10,7 @@ fn base_mod() -> crate::WindowsModule {
         image_base: 0x40_0000,
         image_size: 0x5000,
         headers: 0x40_0000..0x40_1000,
-        writable: vec![0x40_4000..0x40_5000],
+        writable: std::iter::once(0x40_4000..0x40_5000).collect(),
         imports: vec![crate::Import {
             dll: "kernel32".into(),
             func: "ExitProcess".into(),

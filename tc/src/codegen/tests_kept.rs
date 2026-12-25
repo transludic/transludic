@@ -483,7 +483,7 @@ fn a_direct_call_into_a_data_section_calls_a_kept_function() {
             image_base: 0x400000,
             entry_point: A,
             code_memory: 0x401000..0x404000,
-            data_in_code: vec![0x402000..0x403000],
+            data_in_code: std::iter::once(0x402000..0x403000).collect(),
             reloc_code: if relocs { words.to_vec() } else { Vec::new() },
             ..Default::default()
         });
