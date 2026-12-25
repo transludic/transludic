@@ -1304,6 +1304,7 @@ fn compiled_longjmp_out_of_attention_callback_unwinds_trampoline() {
     ]);
 
     // Case 1: compiled helper calls longjmp to a frame above the interrupted frame.
+    ctx.stack_top = 0x3000;
     ctx.cpu.regs.esp = 0x2000;
     ctx.cpu.regs.eax = 0xaaaa;
     ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);

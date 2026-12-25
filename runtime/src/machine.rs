@@ -241,10 +241,18 @@ pub struct Context {
     /// Target stack frame (`ebp` for `__except`, `save_esp` for C++ catch) of an in-flight
     /// exception transfer whose temporary `esp` is still on the handler stack below `target_esp`.
     pub jump_frame: u32,
-    /// The `target_esp` of the active attention callback's trampoline (`cpu_loop`), used to
-    /// detect non-local jumps (`longjmp`) out of compiled code inside the callback back to a
-    /// frame at or above the interrupted code.
-    pub attention_esp: Option<u32>,
+    /// `(target_esp, stack_hi)` of the active attention callback's trampoline (`cpu_loop`),
+    /// where `stack_hi` is the upper bound (`StackBase` / `stack_top`) of the stack the callback
+    /// started on. Used to detect non-local jumps (`longjmp`) out of compiled code inside the
+    /// callback back to a frame at or above the interrupted code without misclassifying switches
+    /// to another stack or missing jumps across stacks larger than 4 MB.
+    pub attention_esp: Option<(u32, u32)>,
+    /// Outermost guest stack pointer (`rsp`) of the current 64-bit guest execution.
+    #[cfg(feature = "x64")]
+    pub stack_top64: u64,
+    /// `(target_rsp, stack_hi)` of the active 64-bit attention callback's trampoline (`call_x64`).
+    #[cfg(feature = "x64")]
+    pub attention_rsp: Option<(u64, u64)>,
     /// 64-bit code's registers (unused by 32-bit code).
     #[cfg(feature = "x64")]
     pub cpu64: Cpu64,
@@ -796,6 +804,10 @@ impl Context {
             jumped: false,
             jump_frame: 0,
             attention_esp: None,
+            #[cfg(feature = "x64")]
+            stack_top64: 0,
+            #[cfg(feature = "x64")]
+            attention_rsp: None,
             _cpu_align: [],
             _attn_pad: [0; ATTN_PAD],
             jump_depth: 0,

@@ -272,26 +272,130 @@ impl Context {
         self.cpu64.regs.rsp = sp;
         // The callee's `ret` pops the marker: rsp is then sp + 8.
         let target = sp + 8;
+        struct StackTop64Guard(*mut u64, u64);
+        impl Drop for StackTop64Guard {
+            fn drop(&mut self) {
+                unsafe { *self.0 = self.1 };
+            }
+        }
+        let prev_top64 = self.stack_top64;
+        if self.stack_top64 == 0 {
+            self.stack_top64 = target;
+        }
+        let _top64_guard = StackTop64Guard(&raw mut self.stack_top64, prev_top64);
+        struct AttentionRspReset(*mut Option<(u64, u64)>, bool);
+        impl Drop for AttentionRspReset {
+            fn drop(&mut self) {
+                if self.1 {
+                    unsafe { *self.0 = None };
+                }
+            }
+        }
+        let set_attention_rsp = self.in_attention && self.attention_rsp.is_none();
+        if set_attention_rsp {
+            let stack_hi = self.stack_hi64(target);
+            self.attention_rsp = Some((target, stack_hi));
+        }
+        let _attn_rsp_reset = AttentionRspReset(&raw mut self.attention_rsp, set_attention_rsp);
         let mut f = f;
         let guest = interrupt::guest_run();
         code_epoch::bump(code_epoch::Site::Enter);
         while self.cpu64.regs.rsp != target {
             self.cont_pc = f.1;
             f = f.0(self);
+            if self.terminating {
+                break;
+            }
+            if self.in_attention && self.redirect != 0 {
+                break;
+            }
+            if self.escaped_attention(f.1)
+                && !std::ptr::fn_addr_eq(f.0, Context::return_from_x86 as ContFn)
+            {
+                self.redirect = f.1;
+                self.unwinding = true;
+                break;
+            }
         }
+        drop(_attn_rsp_reset);
         drop(guest);
-        self.cpu64.regs.rsp = rsp;
+        if !self.terminating && !(self.in_attention && self.redirect != 0) {
+            self.cpu64.regs.rsp = rsp;
+        }
     }
 
-    /// True when a control transfer (`pc` with current `esp`) inside an in-place attention
-    /// callback has jumped to a frame at or above the callback's trampoline (`attention_esp`),
-    /// such as a `longjmp` out of a timer callback.
+    /// Upper bound (`StackBase` / `stack_top`) of the 32-bit stack containing `target_esp`.
+    fn stack_hi32(&self, target_esp: u32) -> u32 {
+        let teb = self.cpu.regs.fs_base;
+        if teb >= 0x1000 {
+            let off = crate::memory::fold(teb) as usize;
+            if off
+                .checked_add(12)
+                .is_some_and(|e| e <= self.memory.bytes.len())
+            {
+                let base = self.memory.read::<u32>(teb + 0x04);
+                let limit = self.memory.read::<u32>(teb + 0x08);
+                if limit < base && target_esp >= limit && target_esp <= base {
+                    return base;
+                }
+            }
+        }
+        if self.stack_top >= target_esp {
+            self.stack_top
+        } else {
+            target_esp
+        }
+    }
+
+    /// Upper bound (`StackBase` / `stack_top64`) of the 64-bit stack containing `target_rsp`.
+    #[cfg(feature = "x64")]
+    fn stack_hi64(&self, target_rsp: u64) -> u64 {
+        let teb = self.cpu64.regs.gs_base;
+        if let Ok(teb32) = u32::try_from(teb)
+            && teb32 >= 0x1000
+        {
+            let off = crate::memory::fold(teb32) as usize;
+            if off
+                .checked_add(0x18)
+                .is_some_and(|e| e <= self.memory.bytes.len())
+            {
+                let base = self.memory.read::<u64>(teb32 + 0x08);
+                let limit = self.memory.read::<u64>(teb32 + 0x10);
+                if limit < base && target_rsp >= limit && target_rsp <= base {
+                    return base;
+                }
+            }
+        }
+        if self.stack_top64 >= target_rsp {
+            self.stack_top64
+        } else {
+            target_rsp
+        }
+    }
+
+    /// True when a control transfer (`pc` with current `esp`/`rsp`) inside an in-place attention
+    /// callback has jumped to a frame at or above the callback's trampoline within the bounds of
+    /// the stack the callback started on (`target_sp..=stack_hi`), such as a `longjmp` out of a
+    /// timer callback. Switches to another stack (above `stack_hi` or below `target_sp`) return
+    /// false so the callback is not cut short.
     #[inline]
     pub fn escaped_attention(&self, pc: u32) -> bool {
-        let Some(target_esp) = self.attention_esp else {
+        if pc == RETURN_FROM_X86_ADDR32 {
+            return false;
+        }
+        #[cfg(feature = "x64")]
+        if self.cpu.long_mode {
+            let Some((target_rsp, stack_hi)) = self.attention_rsp else {
+                return false;
+            };
+            let rsp = self.cpu64.regs.rsp;
+            return rsp >= target_rsp && rsp <= stack_hi;
+        }
+        let Some((target_esp, stack_hi)) = self.attention_esp else {
             return false;
         };
-        pc != RETURN_FROM_X86_ADDR32 && self.cpu.regs.esp.wrapping_sub(target_esp) < (4 << 20)
+        let esp = self.cpu.regs.esp;
+        esp >= target_esp && esp <= stack_hi
     }
 
     pub fn cpu_loop(&mut self, mut f: Cont, target_esp: u32) {
@@ -309,7 +413,7 @@ impl Context {
         self.jump_frame = 0;
         let _guest = interrupt::guest_run();
         code_epoch::bump(code_epoch::Site::Enter);
-        struct AttentionEspReset(*mut Option<u32>, bool);
+        struct AttentionEspReset(*mut Option<(u32, u32)>, bool);
         impl Drop for AttentionEspReset {
             fn drop(&mut self) {
                 if self.1 {
@@ -319,7 +423,8 @@ impl Context {
         }
         let set_attention_esp = self.in_attention && self.attention_esp.is_none();
         if set_attention_esp {
-            self.attention_esp = Some(target_esp);
+            let stack_hi = self.stack_hi32(target_esp);
+            self.attention_esp = Some((target_esp, stack_hi));
         }
         let _attn_esp_reset = AttentionEspReset(&raw mut self.attention_esp, set_attention_esp);
         let mut i = 0;
@@ -348,11 +453,7 @@ impl Context {
                     self.cpu.regs.esp
                 };
                 let above = check_sp.wrapping_sub(target_esp);
-                let span = if self.stack_top >= target_esp {
-                    self.stack_top.wrapping_sub(target_esp)
-                } else {
-                    4 << 20
-                };
+                let span = self.stack_hi32(target_esp).wrapping_sub(target_esp);
                 let leaves_callback = if self.in_attention {
                     (above > 0 && above <= span) || (self.jump_frame != 0 && above <= span)
                 } else {
@@ -414,11 +515,7 @@ impl Context {
                     self.cpu.regs.esp
                 };
                 let above = check_sp.wrapping_sub(target_esp);
-                let span = if self.stack_top >= target_esp {
-                    self.stack_top.wrapping_sub(target_esp)
-                } else {
-                    4 << 20
-                };
+                let span = self.stack_hi32(target_esp).wrapping_sub(target_esp);
                 if (self.unwinding && (self.jumped || above <= span))
                     || (above > 0 && above <= span)
                 {
@@ -704,3 +801,207 @@ pub(crate) fn test_context() -> Context {
 
 #[cfg(test)]
 mod tests_refused;
+
+#[cfg(test)]
+mod tests_escaped_attention {
+    use super::*;
+    use crate::exit_kind::{EXIT_JUMP, pack};
+    use crate::interrupt::{ATTN_TIMER, serve_attention_with};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// H59: 32-bit `escaped_attention` uses the TEB `[StackLimit, StackBase]` / `stack_top` bounds
+    /// of the stack the callback started on rather than a hardcoded 4 MB window:
+    /// - a `longjmp` > 4 MB above `target_esp` on the same 8 MB stack IS detected,
+    /// - a stack switch inside the callback to another stack above `StackBase` (even within 4 MB)
+    ///   or below `StackLimit` is NOT falsely cut short,
+    /// - a callback started on a fiber stack outside TEB uses `stack_top`, not TEB `StackBase`.
+    #[test]
+    fn escaped_attention_uses_stack_bounds_32() {
+        let mut ctx = test_context();
+        const TEB: u32 = 0x2000;
+        const LIMIT: u32 = 0x10_0000;
+        const BASE: u32 = 0x90_0000; // 8 MB stack (> 4 MB)
+        const TARGET_ESP: u32 = 0x20_0000;
+        ctx.cpu.regs.fs_base = TEB;
+        ctx.memory.write::<u32>(TEB + 0x04, BASE);
+        ctx.memory.write::<u32>(TEB + 0x08, LIMIT);
+
+        // Callback on TEB stack: upper bound is TEB StackBase (0x90_0000).
+        let hi = ctx.stack_hi32(TARGET_ESP);
+        assert_eq!(hi, BASE);
+        ctx.attention_esp = Some((TARGET_ESP, hi));
+
+        // Normal inner frame below target_esp: not escaped.
+        ctx.cpu.regs.esp = TARGET_ESP - 0x100;
+        assert!(!ctx.escaped_attention(0x401000));
+
+        // Stack switch to another stack BELOW StackLimit: not escaped.
+        ctx.cpu.regs.esp = LIMIT - 0x4000;
+        assert!(!ctx.escaped_attention(0x401000));
+
+        // Stack switch to another stack ABOVE StackBase (even though < 4 MB above target_esp):
+        // previously falsely cut short by the 4 MB window!
+        ctx.cpu.regs.esp = BASE + 0x1000;
+        assert!(!ctx.escaped_attention(0x401000));
+
+        // Jump to exact target_esp or 6 MB above target_esp (> 4 MB, still <= StackBase): escaped.
+        ctx.cpu.regs.esp = TARGET_ESP;
+        assert!(ctx.escaped_attention(0x401000));
+        ctx.cpu.regs.esp = TARGET_ESP + (6 << 20);
+        assert!(ctx.escaped_attention(0x401000));
+        // Normal trampoline return marker never counts as escaped.
+        assert!(!ctx.escaped_attention(RETURN_FROM_X86_ADDR32));
+
+        // Callback started on a fiber stack outside TEB: uses `stack_top`, not TEB StackBase.
+        ctx.stack_top = 0x08_0000;
+        let fiber_target = 0x07_0000;
+        let fiber_hi = ctx.stack_hi32(fiber_target);
+        assert_eq!(fiber_hi, 0x08_0000);
+        ctx.attention_esp = Some((fiber_target, fiber_hi));
+        ctx.cpu.regs.esp = 0x07_8000;
+        assert!(ctx.escaped_attention(0x401000));
+        // Switching to another stack at 0x09_0000 (> fiber stack_top) is not escaped.
+        ctx.cpu.regs.esp = 0x09_0000;
+        assert!(!ctx.escaped_attention(0x401000));
+    }
+
+    /// H59: end-to-end 32-bit callback inside `serve_attention_with` that switches to an alternate
+    /// stack above `StackBase` (within 4 MB of `target_esp`) and below `StackLimit`, runs work
+    /// there, and switches back before returning cleanly — must NOT be cut short.
+    #[test]
+    fn attention_callback_stack_switch_above_and_below_completes_32() {
+        static SWITCH_STEPS: AtomicU32 = AtomicU32::new(0);
+        SWITCH_STEPS.store(0, Ordering::Relaxed);
+
+        const TEB: u32 = 0x1000;
+        const LIMIT: u32 = 0x4000;
+        const BASE: u32 = 0x6000;
+        const OTHER_ABOVE: u32 = 0x8000; // > BASE, within 4 MB of target_esp
+        const OTHER_BELOW: u32 = 0x2800; // < LIMIT
+        const CB_START: u32 = 0x40_1000;
+        const CB_ON_ABOVE: u32 = 0x40_1010;
+        const CB_ON_BELOW: u32 = 0x40_1020;
+
+        static SAVED_ESP: AtomicU32 = AtomicU32::new(0);
+        fn cb_start(ctx: &mut Context) -> Cont {
+            SAVED_ESP.store(ctx.cpu.regs.esp, Ordering::Relaxed);
+            ctx.cpu.regs.esp = OTHER_ABOVE;
+            Cont(cb_on_above, CB_ON_ABOVE)
+        }
+        fn cb_on_above(ctx: &mut Context) -> Cont {
+            SWITCH_STEPS.fetch_add(1, Ordering::Relaxed);
+            ctx.cpu.regs.esp = OTHER_BELOW;
+            Cont(cb_on_below, CB_ON_BELOW)
+        }
+        fn cb_on_below(ctx: &mut Context) -> Cont {
+            SWITCH_STEPS.fetch_add(1, Ordering::Relaxed);
+            ctx.cpu.regs.esp = SAVED_ESP.load(Ordering::Relaxed);
+            let ret = ctx.pop32();
+            ctx.indirect32(ret)
+        }
+        fn on_timer(ctx: &mut Context) {
+            ctx.call32_x86(Cont(cb_start, CB_START), Vec::new());
+        }
+
+        let mut ctx = test_context();
+        ctx.cpu.regs.fs_base = TEB;
+        ctx.memory.write::<u32>(TEB + 0x04, BASE);
+        ctx.memory.write::<u32>(TEB + 0x08, LIMIT);
+        ctx.cpu.regs.esp = 0x5000;
+        ctx.blocks = CodeMap::made(&[(RETURN_FROM_X86_ADDR32, Context::return_from_x86 as ContFn)]);
+        ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+
+        let w = serve_attention_with(&mut ctx, 0x40_0500, Some(on_timer), None, None, None);
+        assert_eq!(w, 0, "stack-switching callback must return normally");
+        assert_eq!(SWITCH_STEPS.load(Ordering::Relaxed), 2);
+        assert_eq!(ctx.attention_esp, None);
+    }
+
+    /// H59: 64-bit callbacks (`call_x64`) inside `serve_attention_with` detect `longjmp` escapes
+    /// within the TEB64 stack bounds (even > 4 MB above `target_rsp`) and do NOT cut short a
+    /// callback that switches to another stack above `StackBase` or below `StackLimit`.
+    #[cfg(feature = "x64")]
+    #[test]
+    fn escaped_attention_covers_64bit_callbacks() {
+        const TEB64: u32 = 0x1000;
+        const LIMIT: u64 = 0x4000;
+        const BASE: u64 = 0x6000;
+        const OTHER_ABOVE: u64 = 0x8000;
+        const OTHER_BELOW: u64 = 0x2800;
+        const TARGET_PC: u32 = 0x40_2000;
+
+        static STEPS64: AtomicU32 = AtomicU32::new(0);
+        static SAVED_RSP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        // Part 1: stack switch above StackBase and below StackLimit inside a 64-bit callback.
+        fn cb64_switch(ctx: &mut Context) -> Cont {
+            SAVED_RSP.store(ctx.cpu64.regs.rsp, Ordering::Relaxed);
+            ctx.cpu64.regs.rsp = OTHER_ABOVE;
+            Cont(cb64_on_above, 0x40_1010)
+        }
+        fn cb64_on_above(ctx: &mut Context) -> Cont {
+            STEPS64.fetch_add(1, Ordering::Relaxed);
+            ctx.cpu64.regs.rsp = OTHER_BELOW;
+            Cont(cb64_on_below, 0x40_1020)
+        }
+        fn cb64_on_below(ctx: &mut Context) -> Cont {
+            STEPS64.fetch_add(1, Ordering::Relaxed);
+            let rsp = SAVED_RSP.load(Ordering::Relaxed);
+            let ret = ctx.memory.read::<u64>(rsp as u32) as u32;
+            ctx.cpu64.regs.rsp = rsp + 8;
+            Cont(Context::return_from_x86, ret)
+        }
+        fn on_timer_switch64(ctx: &mut Context) {
+            ctx.call_x64(Cont(cb64_switch, 0x40_1000), &[]);
+        }
+
+        // Part 2: longjmp to an outer frame on the TEB64 stack.
+        fn cb64_longjmp(ctx: &mut Context) -> Cont {
+            ctx.cpu64.regs.rsp = 0x5800; // above target_rsp (~0x5000), <= BASE (0x6000)
+            ctx.cpu64.regs.rax = 0xdead_beef;
+            Cont(cb64_never_reached, TARGET_PC)
+        }
+        fn cb64_never_reached(_ctx: &mut Context) -> Cont {
+            panic!("longjmp target must not execute nested inside attention callback");
+        }
+        fn on_timer_longjmp64(ctx: &mut Context) {
+            ctx.call_x64(Cont(cb64_longjmp, 0x40_1000), &[]);
+        }
+
+        let mut ctx = test_context();
+        ctx.cpu.long_mode = true;
+        ctx.cpu64.regs.gs_base = TEB64 as u64;
+        ctx.memory.write::<u64>(TEB64 + 0x08, BASE);
+        ctx.memory.write::<u64>(TEB64 + 0x10, LIMIT);
+        ctx.cpu64.regs.rsp = 0x5000;
+
+        STEPS64.store(0, Ordering::Relaxed);
+        ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+        let w = serve_attention_with(
+            &mut ctx,
+            0x40_0500,
+            Some(on_timer_switch64),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(w, 0, "64-bit stack-switching callback must return normally");
+        assert_eq!(STEPS64.load(Ordering::Relaxed), 2);
+        assert_eq!(ctx.attention_rsp, None);
+
+        ctx.cpu64.regs.rsp = 0x5000;
+        ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+        let w = serve_attention_with(
+            &mut ctx,
+            0x40_0500,
+            Some(on_timer_longjmp64),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(w, pack(EXIT_JUMP, TARGET_PC));
+        assert_eq!(ctx.cpu64.regs.rsp, 0x5800);
+        assert_eq!(ctx.cpu64.regs.rax, 0xdead_beef);
+        assert_eq!(ctx.attention_rsp, None);
+    }
+}

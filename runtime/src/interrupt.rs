@@ -346,7 +346,7 @@ pub fn serve_attention_with(
         }
         let prev_in_attention = std::mem::replace(&mut ctx.in_attention, true);
         let _attn_guard = InAttentionGuard(&raw mut ctx.in_attention, prev_in_attention);
-        struct AttentionEspGuard(*mut Option<u32>, Option<u32>);
+        struct AttentionEspGuard(*mut Option<(u32, u32)>, Option<(u32, u32)>);
         impl Drop for AttentionEspGuard {
             fn drop(&mut self) {
                 unsafe { *self.0 = self.1 };
@@ -354,6 +354,18 @@ pub fn serve_attention_with(
         }
         let saved_attention_esp = ctx.attention_esp.take();
         let _attn_esp_guard = AttentionEspGuard(&raw mut ctx.attention_esp, saved_attention_esp);
+        #[cfg(feature = "x64")]
+        struct AttentionRspGuard(*mut Option<(u64, u64)>, Option<(u64, u64)>);
+        #[cfg(feature = "x64")]
+        impl Drop for AttentionRspGuard {
+            fn drop(&mut self) {
+                unsafe { *self.0 = self.1 };
+            }
+        }
+        #[cfg(feature = "x64")]
+        let saved_attention_rsp = ctx.attention_rsp.take();
+        #[cfg(feature = "x64")]
+        let _attn_rsp_guard = AttentionRspGuard(&raw mut ctx.attention_rsp, saved_attention_rsp);
 
         if need_preempt && (bits & ATTN_PREEMPT != 0 || PREEMPT.swap(false, Ordering::Relaxed)) {
             PREEMPT.store(false, Ordering::Relaxed);
@@ -366,6 +378,8 @@ pub fn serve_attention_with(
                 f(ctx);
             }
         }
+        #[cfg(feature = "x64")]
+        drop(_attn_rsp_guard);
         drop(_attn_esp_guard);
         drop(_attn_guard);
         crate::code_epoch::bump(crate::code_epoch::Site::Turn);
