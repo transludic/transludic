@@ -11,8 +11,8 @@ things can then go wrong that neither tool stops on, and that an x86-64 build ne
   of such a name fails the check. A module without function names can't be checked, and fails.
 - llc is given its features on its command line (tc tcir_build.rs), rustc its own (build-wasm.sh).
   The linked module's target_features section lists the union: every one of them must be a feature
-  the page's browsers have (ALLOWED), so a feature only the IR objects use (tail calls, relaxed
-  SIMD) is found at the build and not as a module Safari refuses.
+  the page's browsers have (ALLOWED), so a feature only the IR objects use (relaxed SIMD,
+  exception handling) is found at the build and not as a module Safari refuses.
 
 Usage: python3 web/wasm_check.py <linked.wasm> [--features-of <other.wasm>]
 
@@ -23,14 +23,21 @@ mode). Prints one line. Exit status 0: nothing found; 1: a finding; 2: not a mod
 import sys
 
 # What a Rust-mode build of a program has today (rustc's defaults for wasm32-unknown-unknown plus
-# build-wasm.sh's atomics and simd128), all of them in every browser the page supports. Read from
+# build-wasm.sh's atomics and simd128), plus tail-call (enabled by tc's Config::wasm_bodies for
+# register-call IR bodies), all of them in every browser the page supports. Baseline set read from
 # the linked modules of benchfn, benchfnt, pathsf and threadsf built by build-wasm.sh with rustc
 # 1.102.0-nightly (2be539647 2026-11-29, LLVM 23.1.6), 2026-12-23; the IR builds' llc was the same
 # toolchain's. A new toolchain default shows up here as a failed IR build: add it once the
 # browsers have it.
+#
+# tail-call (return_call / return_call_indirect):
+#   Chrome 112 (April 2023, Chrome Platform Status wasm-tail-call-optimization / chromestatus.com),
+#   Firefox 121 (December 2023, MDN Firefox 121 for developers / developer.mozilla.org),
+#   Safari 18.2 (December 2024, Apple Safari 18.2 Release Notes / developer.apple.com, webkit.org).
 ALLOWED = frozenset((
     "atomics", "bulk-memory", "bulk-memory-opt", "call-indirect-overlong", "multivalue",
     "mutable-globals", "nontrapping-fptoint", "reference-types", "sign-ext", "simd128",
+    "tail-call",
 ))
 MISMATCH = b"signature_mismatch:"
 

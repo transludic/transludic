@@ -8,11 +8,12 @@
 //!   `check_target` says which variant it loads (`expect_native`) and, when that is the
 //!   x86-64 one, also checks the generic text of the same functions (`check_generic`). A test
 //!   that loads modules itself may load either: the log counts its x86-64 ones;
-//! - no cycle of `tail call`s among the modules loaded together. wasm has no tail calls without
-//!   the tail-call feature, which the build doesn't turn on (tc tcir_build.rs), so each is an
-//!   ordinary call there: a helper that resumes in the function's general body
+//! - no cycle of `tail call`s among the modules loaded together. `Config::wasm_bodies` (tc
+//!   tcir_build.rs) enables `+tail-call` for `@tr_` register-call bodies, while plain non-`@tr_`
+//!   modules still compile without it, and an ordinary `tail call` is only a hint rather than a
+//!   guaranteed `return_call`: a helper that resumes in the function's general body
 //!   (`@t_X_windows`) which can come back to the helper by tail calls alone is a loop on
-//!   x86-64 and unbounded recursion on wasm;
+//!   x86-64 and risks unbounded recursion on wasm;
 //! - each `declare` of a runtime entry (`tcir_*`) has the signature of the runtime's function,
 //!   and each function's entry, C entry and cache entry (`t_X`, `tcc_X`, `tcic_X`) the type
 //!   the runtime and tc's Rust text give it. x86-64 runs a call whose declaration differs;

@@ -81,17 +81,20 @@ try {
   assert.equal(r.rc, 1, r.out);
   assert.match(r.out, /no function names/);
 
-  // A feature the page's browsers don't all have, which only llc's objects brought in.
+  // tail-call is enabled by tc's Config::wasm_bodies and supported by Chrome 112+, Firefox 121+,
+  // and Safari 18.2+, so it is in ALLOWED.
   r = check(write("tail.wasm", module(names(fns), features([...PAGE, "tail-call"]))));
+  assert.equal(r.rc, 0, r.out);
+  assert.match(r.out, /features atomics bulk-memory .* tail-call: ok/);
+  // A feature the page's browsers don't all have, which only llc's objects brought in.
+  const relaxed = write("relaxed.wasm", module(names(fns), features([...PAGE, "relaxed-simd", "exception-handling"])));
+  r = check(relaxed);
   assert.equal(r.rc, 1, r.out);
   // The finding says where the list is, for the day a browser feature joins it.
   assert.match(
     r.out,
-    /features outside the allowed list \(to allow one, add it to ALLOWED in web\/wasm_check\.py, [^)]*\): tail-call$/m,
+    /features outside the allowed list \(to allow one, add it to ALLOWED in web\/wasm_check\.py, [^)]*\): exception-handling relaxed-simd$/m,
   );
-  r = check(write("relaxed.wasm", module(names(fns), features([...PAGE, "relaxed-simd", "exception-handling"]))));
-  assert.equal(r.rc, 1, r.out);
-  assert.match(r.out, /: exception-handling relaxed-simd$/m);
   // A feature marked other than "used" is named with its mark, and is a finding.
   r = check(write("required.wasm", module(names(fns), features([...PAGE, "=shared-mem"]))));
   assert.equal(r.rc, 1, r.out);
@@ -212,7 +215,7 @@ mkdir -p "$dir" && cp "$LINKED" "$dir/\${p//-/_}.wasm"`,
     assert.ok(at(b, "python3 -I web/wasm_check.py") < at(b, "wasm-bindgen "), `${program}: ${b.commands}`);
     assert.match(b.out, /wasm_check: .*: 4 named functions, 0 mismatched signatures, .*: ok/);
     // A finding fails the build there: nothing is written for the page.
-    for (const [bad, what] of [[stubs, /2 functions are called with a signature/], [join(tmp, "tail.wasm"), /add it to ALLOWED in web\/wasm_check\.py.*: tail-call$/m]]) {
+    for (const [bad, what] of [[stubs, /2 functions are called with a signature/], [relaxed, /add it to ALLOWED in web\/wasm_check\.py.*: exception-handling relaxed-simd$/m]]) {
       const f = build(program, bad);
       assert.notEqual(f.rc, 0, `${program}: ${f.out}`);
       assert.match(f.out, what);
