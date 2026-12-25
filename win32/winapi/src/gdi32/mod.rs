@@ -4,6 +4,8 @@ use crate::{ABIReturn, FromABIParam, HANDLE, handle::Handles, locked_state::Lock
 
 mod bitmap;
 pub use bitmap::*;
+mod blends;
+pub use blends::*;
 mod dc;
 mod fon;
 pub mod font;
@@ -148,6 +150,8 @@ mod refusals;
 mod shape_refusals;
 #[cfg(test)]
 mod tests_bitmap_indirect;
+#[cfg(test)]
+mod tests_blends;
 #[cfg(test)]
 mod tests_blt_rop;
 #[cfg(test)]
