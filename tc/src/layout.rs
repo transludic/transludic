@@ -703,7 +703,7 @@ impl Layout {
                 .all(|(i, (_, a))| **a == BUILTIN_BASE + i as u32)
         {
             format!(
-                "\n#[cfg(target_arch = \"x86_64\")]\n#[unsafe(no_mangle)]\n#[allow(non_upper_case_globals)]\npub static tcir_iat_layout: [ContFn; {}] = [\n{iat_ptrs}];\n",
+                "\n#[cfg(any(target_arch = \"x86_64\", target_arch = \"aarch64\"))]\n#[unsafe(no_mangle)]\n#[allow(non_upper_case_globals)]\npub static tcir_iat_layout: [ContFn; {}] = [\n{iat_ptrs}];\n",
                 v.len()
             )
         } else {

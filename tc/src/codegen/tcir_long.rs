@@ -394,7 +394,10 @@ impl CodeGen<'_> {
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().to_string();
-                if (n.ends_with(".ll") || n.ends_with(".ll-x86_64") || n.ends_with(".ll-wasm32"))
+                if (n.ends_with(".ll")
+                    || n.ends_with(".ll-x86_64")
+                    || n.ends_with(".ll-aarch64")
+                    || n.ends_with(".ll-wasm32"))
                     && !names.contains(&n)
                 {
                     let _ = std::fs::remove_file(e.path());

@@ -148,9 +148,17 @@ fn x86_64_flag_sinking_changes_the_object_key() {
     assert_ne!(current.native_sse().key(), previous.native_sse().key());
     assert!(current.opt_args[0].contains("break-crit-edges,sink,simplifycfg"));
     assert_eq!(current.llc_args[0], "-O2");
-    for target in ["i686-pc-windows-msvc", "aarch64-apple-darwin"] {
+    for target in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+        let arm = Config::for_target(target, "", String::new());
+        assert_eq!(
+            arm.opt_args[0],
+            super::tcir_build::X86_64_PASSES,
+            "{target}"
+        );
+    }
+    for target in ["i686-pc-windows-msvc", "riscv64gc-unknown-linux-gnu"] {
         let other = Config::for_target(target, "", String::new());
-        assert_eq!(other.opt_args[0], "-O2");
+        assert_eq!(other.opt_args[0], "-O2", "{target}");
     }
     let wasm = Config::for_target("wasm32-unknown-unknown", "", String::new());
     assert_eq!(wasm.opt_args[0], super::tcir_build::WASM_PASSES);
@@ -175,16 +183,47 @@ fn cargo_features_select_and_key_x86_64_objects() {
     let reordered = build("sse3,ssse3,sse4.1,sse4.2,popcnt,bmi1,bmi2,lzcnt");
     assert_eq!(tuned.key(), reordered.key());
 
-    for target in ["wasm32-unknown-unknown", "aarch64-apple-darwin"] {
-        let other = |features| Config::for_target(target, features, String::new()).key();
-        assert_eq!(other(features), other(""));
-    }
+    // Apple Silicon ARM64 uses -mcpu=apple-m1 and normalized arm64-apple-macosx triple.
+    let darwin = Config::for_target("aarch64-apple-darwin", "", String::new());
+    assert!(darwin.opt_args.iter().any(|s| s == "-mcpu=apple-m1"));
+    assert!(darwin.llc_args.iter().any(|s| s == "-mcpu=apple-m1"));
+    assert!(
+        darwin
+            .opt_args
+            .iter()
+            .any(|s| s.starts_with("-mtriple=arm64-apple-macosx"))
+    );
+    assert_eq!(
+        Config::for_target("aarch64-apple-darwin", features, String::new()).key(),
+        darwin.key()
+    );
+
+    // Linux ARM64 forwards ARM64 features with LLVM spellings in a stable order.
+    let arm_base = Config::for_target("aarch64-unknown-linux-gnu", "", String::new());
+    let arm_tuned = Config::for_target(
+        "aarch64-unknown-linux-gnu",
+        "neon,fp16,rcpc2,lse,rcpc,dotprod,crc",
+        String::new(),
+    );
+    let arm_flag = "-mattr=+crc,+lse,+rcpc,+rcpc-immo,+dotprod,+fullfp16";
+    assert!(arm_tuned.opt_args.iter().any(|s| s == arm_flag));
+    assert!(arm_tuned.llc_args.iter().any(|s| s == arm_flag));
+    assert_ne!(arm_base.key(), arm_tuned.key());
+
+    let wasm =
+        |features| Config::for_target("wasm32-unknown-unknown", features, String::new()).key();
+    assert_eq!(wasm(features), wasm(""));
 }
 
 #[test]
 fn bounded_switch_native_cache_key() {
     let mark = b"], !tc.bounded.switch !{}";
-    for mut base in [cfg(), cfg().native_sse()] {
+    for mut base in [
+        cfg(),
+        cfg().native_sse(),
+        Config::for_target("aarch64-apple-darwin", "", String::new()),
+        Config::for_target("aarch64-unknown-linux-gnu", "", String::new()),
+    ] {
         assert!(base.for_module(b"switch i32 %v, label %m []").is_none());
         let tuned = base.for_module(mark).unwrap();
         assert_eq!(tuned.opt_args, base.opt_args);
@@ -199,7 +238,7 @@ fn bounded_switch_native_cache_key() {
         base.enable_thinlto();
         assert!(base.for_module(mark).is_none());
     }
-    for target in ["aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
+    for target in ["riscv64gc-unknown-linux-gnu", "wasm32-unknown-unknown"] {
         assert!(
             Config::for_target(target, "", String::new())
                 .for_module(mark)
@@ -210,14 +249,16 @@ fn bounded_switch_native_cache_key() {
 
 #[test]
 fn machine_passes_only_change_native_x86_llc() {
-    for (mark, flag) in [
+    for (mark, flag, arm64_has) in [
         (
             "!tc.load.branch.chain = !{}",
             "-tail-dup-placement-threshold=4",
+            true,
         ),
         (
             "br label %b1, !llvm.loop !10, !tc.move.reduction !{}",
             "-x86-cmov-converter=false",
+            false,
         ),
     ] {
         let mark = mark.as_bytes();
@@ -233,7 +274,17 @@ fn machine_passes_only_change_native_x86_llc() {
             base.enable_thinlto();
             assert!(base.for_module(mark).is_none());
         }
-        for target in ["aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
+        for target in ["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            let other = Config::for_target(target, "", String::new());
+            assert_eq!(other.for_module(mark).is_some(), arm64_has, "{target}");
+            if arm64_has {
+                assert_eq!(
+                    other.for_module(mark).unwrap().llc_args.last().unwrap(),
+                    flag
+                );
+            }
+        }
+        for target in ["riscv64gc-unknown-linux-gnu", "wasm32-unknown-unknown"] {
             let other = Config::for_target(target, "", String::new());
             assert!(other.for_module(mark).is_none());
         }
@@ -244,7 +295,11 @@ fn machine_passes_only_change_native_x86_llc() {
 fn unswitch_conditional_exchanges_and_key_the_pass() {
     let ir = b"select i1 %serial, i32 %carried, i32 %read, !tc.exchange !{}";
     let pass = "-enable-nontrivial-unswitch";
-    for mut base in [cfg(), cfg().native_sse()] {
+    for mut base in [
+        cfg(),
+        cfg().native_sse(),
+        Config::for_target("aarch64-apple-darwin", "", String::new()),
+    ] {
         for thin in [false, true] {
             if thin {
                 base.enable_thinlto();
@@ -257,7 +312,7 @@ fn unswitch_conditional_exchanges_and_key_the_pass() {
             assert_ne!(object_key(&tuned.key(), ir), object_key(&base.key(), ir));
         }
     }
-    for target in ["aarch64-apple-darwin", "wasm32-unknown-unknown"] {
+    for target in ["riscv64gc-unknown-linux-gnu", "wasm32-unknown-unknown"] {
         let other = Config::for_target(target, "", String::new());
         assert!(other.for_module(ir).is_none());
     }
@@ -414,6 +469,132 @@ int main(void) {
         String::from_utf8_lossy(&aarch64.stderr)
     );
     assert!(out.join("tcir-thin.o").exists());
+    fs::remove_dir_all(&d).unwrap();
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn darwin_arm64_thinlto_links_and_runs_register_bodies() {
+    use std::{fs, path::Path, process::Command};
+
+    let run = |cmd: &mut Command| {
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{cmd:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let target = "aarch64-apple-darwin";
+    let root = run(Command::new("rustc").args(["--print", "sysroot"]));
+    let bin = Path::new(std::str::from_utf8(&root).unwrap().trim())
+        .join("lib/rustlib")
+        .join(target)
+        .join("bin");
+    if !bin.join("opt").is_file() || Command::new("cc").arg("--version").output().is_err() {
+        eprintln!("macOS ThinLTO link test requires rustup llvm-tools and cc");
+        return;
+    }
+    let has_liblto = Path::new("/opt/homebrew/opt/llvm/lib/libLTO.dylib").is_file()
+        || Path::new("/usr/local/opt/llvm/lib/libLTO.dylib").is_file();
+    let d = scratch("thin-darwin");
+    let out = d.join("out");
+    let ir = d.join("ir");
+    fs::create_dir(&out).unwrap();
+    fs::create_dir(&ir).unwrap();
+    fs::write(ir.join("t_1000.ll"), "wrong target").unwrap();
+    fs::write(ir.join("t_2000.ll"), "wrong target").unwrap();
+    fs::write(
+        ir.join("t_1000.ll-aarch64"),
+        r#"
+define hidden preserve_nonecc { i32, i32, i32, i32, i64, i32, i32, i64, double } @tr_1000(
+    ptr %st, ptr %mem, i32 %pc_in,
+    i64 %u0, i64 %u1, i64 %u2, i64 %u3, i64 %u4, i64 %u5,
+    i32 %eax, i32 %ecx, i32 %edx, i32 %ebx, i32 %esp, i32 %ebp, i32 %esi, i32 %edi) {
+  %sum = add i32 %eax, 41
+  %esp64 = zext i32 %esp to i64
+  %edi64 = zext i32 %edi to i64
+  %r0 = insertvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } poison, i32 %sum, 0
+  %r1 = insertvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } %r0, i32 %ecx, 1
+  %r2 = insertvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } %r1, i32 %edx, 2
+  %r3 = insertvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } %r2, i32 %ebx, 3
+  %r4 = insertvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } %r3, i64 %esp64, 4
+  %r5 = insertvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } %r4, i32 %ebp, 5
+  %r6 = insertvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } %r5, i32 %esi, 6
+  %r7 = insertvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } %r6, i64 %edi64, 7
+  %r8 = insertvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } %r7, double 0.0, 8
+  ret { i32, i32, i32, i32, i64, i32, i32, i64, double } %r8
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ir.join("t_2000.ll-aarch64"),
+        r#"
+declare hidden preserve_nonecc { i32, i32, i32, i32, i64, i32, i32, i64, double } @tr_1000(
+    ptr, ptr, i32, i64, i64, i64, i64, i64, i64,
+    i32, i32, i32, i32, i32, i32, i32, i32)
+@tcir_bodies_1000 = dso_local constant [1 x i32] [
+  i32 trunc (i64 sub (i64 ptrtoint (ptr @tr_1000 to i64), i64 ptrtoint (ptr @tcir_bodies_1000 to i64)) to i32)
+], align 4
+define weak_odr i32 @invoke(i32 %x) {
+  %r = notail call preserve_nonecc { i32, i32, i32, i32, i64, i32, i32, i64, double } @tr_1000(
+      ptr null, ptr null, i32 4096,
+      i64 poison, i64 poison, i64 poison, i64 poison, i64 poison, i64 poison,
+      i32 %x, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0)
+  %eax = extractvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } %r, 0
+  ret i32 %eax
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        d.join("main.c"),
+        r#"
+#include <stdint.h>
+extern const int32_t tcir_bodies_1000[1];
+extern int32_t invoke(int32_t);
+int main(void) {
+    return invoke(1) != 42 || tcir_bodies_1000[0] == 0;
+}
+"#,
+    )
+    .unwrap();
+    let script = d.join("build");
+    run(Command::new("rustc")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["--edition=2024", "src/codegen/tcir_build.rs", "-o"])
+        .arg(&script));
+    let mut cmd = Command::new(&script);
+    cmd.env("CARGO_MANIFEST_DIR", &d)
+        .env("CARGO_PKG_NAME", "cache")
+        .env("TARGET", target)
+        .env("OUT_DIR", &out)
+        .env("TCIR_LLVM_BIN", bin)
+        .env("TCIR_CACHE", "0")
+        .env("TCIR_LLC_JOBS", "2");
+    let modes: &[Option<&str>] = if has_liblto {
+        &[Some("0"), Some("1")]
+    } else {
+        &[Some("0")]
+    };
+    for &mode in modes {
+        cmd.env_remove("TCIR_THINLTO");
+        if let Some(m) = mode {
+            cmd.env("TCIR_THINLTO", m);
+        }
+        run(&mut cmd);
+        let thin = mode == Some("1");
+        assert_eq!(out.join("tcir-thin.o").exists(), thin);
+        run(Command::new("cc").current_dir(&d).args([
+            "main.c",
+            "out/libtcir_cache.a",
+            "-o",
+            "run",
+        ]));
+        run(&mut Command::new(d.join("run")));
+    }
     fs::remove_dir_all(&d).unwrap();
 }
 
@@ -581,6 +762,14 @@ fn sse_variant_selected_by_build_target() {
         assert_eq!(
             module_sources(&d, target),
             [d.join("t_1000.ll"), d.join(name)]
+        );
+    }
+    // When an `.ll-aarch64` register-form variant exists, ARM64 targets pick it over `.ll`.
+    std::fs::write(d.join("t_1000.ll-aarch64"), "; arm64 body\n").unwrap();
+    for target in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+        assert_eq!(
+            module_sources(&d, target),
+            [d.join("t_1000.ll-aarch64"), d.join("t_4000.ll")]
         );
     }
     std::fs::remove_dir_all(d).unwrap();
@@ -1008,7 +1197,11 @@ fn late_strength_reduction_is_scoped_and_keyed() {
     let split = format!("{sparse}b2:\n{product}");
     let constant = format!("{sparse}  %z = mul i32 %x, 7\n");
     let dense = product.repeat(16);
-    for mut base in [cfg(), cfg().native_sse()] {
+    for mut base in [
+        cfg(),
+        cfg().native_sse(),
+        Config::for_target("aarch64-apple-darwin", "", String::new()),
+    ] {
         for thin in [false, true] {
             if thin {
                 base.enable_thinlto();
@@ -1034,7 +1227,7 @@ fn late_strength_reduction_is_scoped_and_keyed() {
             );
         }
     }
-    for target in ["aarch64-apple-darwin", "wasm32-unknown-unknown"] {
+    for target in ["riscv64gc-unknown-linux-gnu", "wasm32-unknown-unknown"] {
         let other = Config::for_target(target, "", String::new());
         assert!(other.for_module(dense.as_bytes()).is_none());
     }

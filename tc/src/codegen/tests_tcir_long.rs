@@ -185,6 +185,7 @@ fn the_log_names_the_files_written() {
     let names = [
         "t_1000.ll",
         "t_1000.ll-x86_64",
+        "t_1000.ll-aarch64",
         "t_1000.ll-wasm32",
         "t_1010.ll",
         "t_1010.ll-wasm32",
@@ -192,7 +193,7 @@ fn the_log_names_the_files_written() {
     ];
     assert_eq!(
         tcir::wrote(&HashSet::from(names.map(String::from))),
-        "tc IR: wrote 6 IR files (3 .ll, 1 .ll-x86_64, 2 .ll-wasm32)"
+        "tc IR: wrote 7 IR files (3 .ll, 1 .ll-x86_64, 1 .ll-aarch64, 2 .ll-wasm32)"
     );
 }
 

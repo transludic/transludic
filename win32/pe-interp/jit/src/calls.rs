@@ -156,6 +156,17 @@ impl Row {
         self.returns_state
     }
 
+    /// Whether the exit kind and pc are packed in the upper halves of ESP and EDI.
+    pub fn packed(&self) -> bool {
+        self.packed
+    }
+
+    /// Whether this target uses the shared `@tcir_enter` / `@tr_via` / `@tr_via_iat` entry model
+    /// (native x86-64 and ARM64 register-form bodies, omitting per-function `t_X` wrappers).
+    pub fn native_shared_entry(&self) -> bool {
+        self.arch == "x86_64" || self.arch == "aarch64"
+    }
+
     /// Whether guest register `r` comes back with something in its upper half. Only these are
     /// i64: a value a function never touched would need its upper half cleared to be one.
     fn wide(&self, r: usize) -> bool {
@@ -203,7 +214,7 @@ impl Row {
 
     /// `declare` of the body `name`.
     pub fn declare(&self, name: &str) -> String {
-        let vis = if self.arch == "x86_64" {
+        let vis = if self.native_shared_entry() {
             "hidden"
         } else {
             "dso_local"
@@ -227,7 +238,9 @@ impl Row {
     /// `define` with a linkage (a trailing space included) and further attributes (a leading
     /// one).
     pub fn define_as(&self, name: &str, linkage: &str, more: &str) -> String {
-        let linkage = if (linkage.is_empty() || linkage == "dso_local ") && self.arch == "x86_64" {
+        let linkage = if (linkage.is_empty() || linkage == "dso_local ")
+            && self.native_shared_entry()
+        {
             "hidden "
         } else {
             linkage

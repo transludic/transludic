@@ -498,18 +498,19 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
                 .any(|l| l.starts_with("define ") && l.contains(&pat))
         })
     };
+    let host_row = crate::calls::Row::of(std::env::consts::ARCH).unwrap_or(&crate::calls::X86_64);
     let mut shim = String::new();
     let mut need_leave = false;
     for &e in entries {
         if !has_def(&format!("t_{e:x}")) && has_def(&format!("tr_{e:x}")) {
             if shim.is_empty() {
-                shim += &llvm::tcir_enter_only(&crate::calls::X86_64);
+                shim += &llvm::tcir_enter_only(host_row);
             }
             let tr = format!("tr_{e:x}");
-            shim += &crate::calls::X86_64.declare(&tr);
+            shim += &host_row.declare(&tr);
             let tm = format!("tm_{e:x}");
             if has_def(&tm) {
-                shim += &crate::calls::X86_64.declare(&tm);
+                shim += &host_row.declare(&tm);
                 shim += &format!(
                     "define i64 @t_{e:x}(ptr %st, ptr %mem, i32 %pc_in) {{\n\
                        %start = icmp eq i32 %pc_in, {}\n\
@@ -563,7 +564,7 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
     }
     if modules.iter().any(|m| m.contains("@tr_via(")) && !has_def("tr_via") {
         let existing = shim.clone();
-        shim += &llvm::tcir_via_only(&crate::calls::X86_64, &existing);
+        shim += &llvm::tcir_via_only(host_row, &existing);
     }
     let mut all_modules: Vec<&str> = modules.to_vec();
     if !shim.is_empty() {
@@ -1582,8 +1583,9 @@ fn check_form(
             addresses,
         )
     };
+    let host_row = crate::calls::Row::of(std::env::consts::ARCH).unwrap_or(&crate::calls::X86_64);
     let mut ll = if registers {
-        bodies(&crate::calls::X86_64)
+        bodies(host_row)
     } else {
         module(native_sse)
     };

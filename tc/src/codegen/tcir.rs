@@ -1422,7 +1422,7 @@ impl CodeGen<'_> {
         let cfg = if dos {
             ""
         } else {
-            "#[cfg(not(target_arch = \"x86_64\"))]\n"
+            "#[cfg(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")))]\n"
         };
         self.line(format!(
             "{cfg}unsafe extern \"C-unwind\" {{ fn t_{e:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u64; }}\n\
@@ -1562,11 +1562,13 @@ impl CodeGen<'_> {
         };
         // One module per function, named by its entry: build.rs caches each object under a hash
         // of its module, so a translator change that touches a few functions recompiles only those.
-        // On x86-64 register-form modules, hold the first `.ll-x86_64` to append the shared
-        // `@tcir_enter` adapter and compact 4-byte offset table `@{table_sym}`.
+        // On native register-form modules (x86-64 and ARM64), hold the first `.ll-x86_64` and
+        // `.ll-aarch64` to append the shared `@tcir_enter` adapter and compact 4-byte offset table
+        // `@{table_sym}`.
         let mut names = HashSet::new();
         let mut has_mid: HashSet<u32> = HashSet::new();
         let mut first_x64: Option<(u32, String, String)> = None;
+        let mut first_arm64: Option<(u32, String, String)> = None;
         for (name, ll) in modules(&ir.regions, &resolve, plan) {
             llvm::handed(&ll).into_iter().for_each(need);
             if let Some(stem) = name.strip_suffix(".ll-x86_64")
@@ -1585,11 +1587,20 @@ impl CodeGen<'_> {
                     first_x64 = Some((pc, name, ll));
                     continue;
                 }
+            } else if let Some(stem) = name.strip_suffix(".ll-aarch64")
+                && let Some(hex) = stem.strip_prefix("t_")
+                && let Ok(pc) = u32::from_str_radix(hex, 16)
+                && !dos
+                && first_arm64.is_none()
+            {
+                names.insert(name.clone());
+                first_arm64 = Some((pc, name, ll));
+                continue;
             }
             write_if_changed(&format!("{dir}/{name}"), ll.as_bytes())?;
             names.insert(name);
         }
-        let mut ir_funcs_x64 = None;
+        let mut ir_funcs_native = None;
         if let Some((first_pc, first_name, mut first_ll)) = first_x64 {
             use crate::tables::CodeRow;
             use runtime::codemap::{IR_FLAGS_CLEAR, IR_FLAGS_CLEAR_DF, IR_FLAGS_KEEP};
@@ -1643,10 +1654,20 @@ impl CodeGen<'_> {
                     iat_table_sym.as_deref(),
                     &first_ll,
                 );
-                ir_funcs_x64 = Some(expr);
+                if let Some((_, ref arm_name, mut arm_ll)) = first_arm64.take() {
+                    arm_ll += &llvm::tcir_enter_table(
+                        &crate::calls::ARM64,
+                        &table_sym,
+                        &bodies,
+                        iat_table_sym.as_deref(),
+                        &arm_ll,
+                    );
+                    write_if_changed(&format!("{dir}/{arm_name}"), arm_ll.as_bytes())?;
+                }
+                ir_funcs_native = Some(expr);
                 if !use_layout_iat && let Some(sym) = &iat_table_sym {
                     self.line(format!(
-                        "#[cfg(target_arch = \"x86_64\")]\n#[unsafe(no_mangle)]\n#[allow(non_upper_case_globals)]\npub static {sym}: [ContFn; {}] = [{}];",
+                        "#[cfg(any(target_arch = \"x86_64\", target_arch = \"aarch64\"))]\n#[unsafe(no_mangle)]\n#[allow(non_upper_case_globals)]\npub static {sym}: [ContFn; {}] = [{}];",
                         iat_fns.len(),
                         iat_fns.join(", ")
                     ));
@@ -1654,7 +1675,10 @@ impl CodeGen<'_> {
             }
             write_if_changed(&format!("{dir}/{first_name}"), first_ll.as_bytes())?;
         }
-        self.ir_funcs_x64 = ir_funcs_x64;
+        if let Some((_, arm_name, arm_ll)) = first_arm64 {
+            write_if_changed(&format!("{dir}/{arm_name}"), arm_ll.as_bytes())?;
+        }
+        self.ir_funcs_native = ir_funcs_native;
         let gaps = gaps.into_inner();
         if !gaps.is_empty() {
             let list: Vec<String> = gaps.into_iter().collect();
@@ -1664,7 +1688,10 @@ impl CodeGen<'_> {
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().to_string();
-                if (n.ends_with(".ll") || n.ends_with(".ll-x86_64") || n.ends_with(".ll-wasm32"))
+                if (n.ends_with(".ll")
+                    || n.ends_with(".ll-x86_64")
+                    || n.ends_with(".ll-aarch64")
+                    || n.ends_with(".ll-wasm32"))
                     && !names.contains(&n)
                 {
                     let _ = std::fs::remove_file(e.path());
@@ -1687,15 +1714,15 @@ impl CodeGen<'_> {
         if let Some(w) = unchecked(|k| std::env::var(k).ok()) {
             log::warn!("{w}");
         }
-        let non_x64 = if dos {
+        let non_native = if dos {
             ""
         } else {
-            "#[cfg(not(target_arch = \"x86_64\"))]\n"
+            "#[cfg(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")))]\n"
         };
         for pc in checked {
             let name = Self::func_name(pc);
             self.line(format!(
-                "{non_x64}#[unsafe(no_mangle)] pub extern \"C\" fn tcic_{pc:x}(st: *mut u8) -> u32 {{ \
+                "{non_native}#[unsafe(no_mangle)] pub extern \"C\" fn tcic_{pc:x}(st: *mut u8) -> u32 {{ \
                  unsafe {{ runtime::tcir::cached_leaf(st, {pc:#x}, {name}) }} }}"
             ));
         }
@@ -1713,14 +1740,14 @@ impl CodeGen<'_> {
                 );
             }
             self.line(format!(
-                "{non_x64}#[unsafe(no_mangle)] pub extern \"C-unwind\" fn {symbol}(st: *mut u8, target: u32) -> u32 {{ \
+                "{non_native}#[unsafe(no_mangle)] pub extern \"C-unwind\" fn {symbol}(st: *mut u8, target: u32) -> u32 {{ \
                  unsafe {{ {body} runtime::tcir::tcir_dispatch(st, target) }} }}"
             ));
         }
         for o in called.into_inner() {
             let name = Self::func_name(o);
             let cfg = if !dos && self.ir_lowered.contains(&o) {
-                "#[cfg(not(target_arch = \"x86_64\"))]\n"
+                "#[cfg(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")))]\n"
             } else {
                 ""
             };
@@ -1835,12 +1862,17 @@ pub(crate) fn modules<'a>(
         let _at = At("writing", r.pc);
         let (ll, native) = llvm::module_tc_linked(r, &by_pc, resolve, &plan);
         let native = native.map(|ll| (format!("t_{:x}.ll-x86_64", r.pc), ll));
+        let arm64 = plan.registers.map(|_| {
+            let body = llvm::module_tc_body(r, &by_pc, resolve, &plan, &crate::calls::ARM64);
+            (format!("t_{:x}.ll-aarch64", r.pc), body)
+        });
         let wasm = plan.registers.map(|_| {
             let body = llvm::module_tc_body(r, &by_pc, resolve, &plan, &crate::calls::WASM32);
             (format!("t_{:x}.ll-wasm32", r.pc), body)
         });
         std::iter::once((format!("t_{:x}.ll", r.pc), ll))
             .chain(native)
+            .chain(arm64)
             .chain(wasm)
     })
 }
@@ -1849,11 +1881,11 @@ pub(crate) fn modules<'a>(
 /// tools/verify_ir.py (deusex-web) compares the total with the files it checked.
 pub(super) fn wrote(names: &HashSet<String>) -> String {
     let of = |kind| names.iter().filter(|n| n.ends_with(kind)).count();
-    let (native, wasm) = (of(".ll-x86_64"), of(".ll-wasm32"));
+    let (native, arm64, wasm) = (of(".ll-x86_64"), of(".ll-aarch64"), of(".ll-wasm32"));
     format!(
-        "tc IR: wrote {} IR files ({} .ll, {native} .ll-x86_64, {wasm} .ll-wasm32)",
+        "tc IR: wrote {} IR files ({} .ll, {native} .ll-x86_64, {arm64} .ll-aarch64, {wasm} .ll-wasm32)",
         names.len(),
-        names.len() - native - wasm
+        names.len() - native - arm64 - wasm
     )
 }
 
