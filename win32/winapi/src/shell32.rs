@@ -161,6 +161,339 @@ pub fn ShellExecuteW(
     shell_execute_refused(&file)
 }
 
+/// ShellExecuteExA: validates SHELLEXECUTEINFOA and refuses launching external programs
+/// (SE_ERR_FNF, ERROR_FILE_NOT_FOUND), consistent with ShellExecuteA/W.
+// Wine: dlls/shell32/shlexec.c ShellExecuteExA
+#[win32_derive::dllexport]
+pub fn ShellExecuteExA(ctx: &mut Context, pExecInfo: u32) -> bool {
+    const SHELLEXECUTEINFO_MIN: u32 = 60;
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SE_ERR_FNF: u32 = 2;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+
+    if pExecInfo == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let Some(header) = crate::guest::user_bytes(&ctx.memory, pExecInfo, 20) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    let read_u32 = |off: usize| {
+        header
+            .get(off..off.saturating_add(4))
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .map(u32::from_le_bytes)
+    };
+    let (Some(cb_size), Some(f_mask), Some(lp_file)) = (read_u32(0), read_u32(4), read_u32(16))
+    else {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    if cb_size < SHELLEXECUTEINFO_MIN
+        || crate::guest::user_bytes(&ctx.memory, pExecInfo, SHELLEXECUTEINFO_MIN as usize).is_none()
+    {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let file = if lp_file == 0 {
+        String::new()
+    } else {
+        ctx.memory.read_str(lp_file)
+    };
+    let _ = shell_execute_refused(&file);
+    crate::guest::write_user(
+        &mut ctx.memory,
+        pExecInfo.wrapping_add(32),
+        &SE_ERR_FNF.to_le_bytes(),
+    );
+    if f_mask & SEE_MASK_NOCLOSEPROCESS != 0 {
+        crate::guest::write_user(
+            &mut ctx.memory,
+            pExecInfo.wrapping_add(56),
+            &0u32.to_le_bytes(),
+        );
+    }
+    crate::kernel32::set_last_error(ERROR_FILE_NOT_FOUND);
+    false
+}
+
+/// Write a NUL-terminated ASCII/CP-1252 or UTF-16 string into a fixed-capacity guest buffer.
+fn write_fixed_str(mem: &mut runtime::Memory, addr: u32, cap_chars: usize, text: &str, wide: bool) {
+    if cap_chars == 0 {
+        return;
+    }
+    let max_chars = cap_chars.saturating_sub(1);
+    if wide {
+        let mut bytes: Vec<u8> = text
+            .encode_utf16()
+            .take(max_chars)
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        bytes.extend([0, 0]);
+        crate::guest::write_user(mem, addr, &bytes);
+    } else {
+        let mut bytes: Vec<u8> = text
+            .encode_utf16()
+            .take(max_chars)
+            .map(|u| crate::kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
+            .collect();
+        bytes.push(0);
+        crate::guest::write_user(mem, addr, &bytes);
+    }
+}
+
+/// Shared implementation of SHGetFileInfoA and SHGetFileInfoW.
+// Wine: dlls/shell32/shell32_main.c SHGetFileInfoW, SHGetFileInfoA
+fn sh_get_file_info(
+    ctx: &mut Context,
+    psz_path: u32,
+    dw_file_attributes: u32,
+    psfi: u32,
+    cb_file_info: u32,
+    u_flags: u32,
+    wide: bool,
+) -> u32 {
+    const SHGFI_PIDL: u32 = 0x0000_0008;
+    const SHGFI_USEFILEATTRIBUTES: u32 = 0x0000_0010;
+    const SHGFI_ICON: u32 = 0x0000_0100;
+    const SHGFI_DISPLAYNAME: u32 = 0x0000_0200;
+    const SHGFI_TYPENAME: u32 = 0x0000_0400;
+    const SHGFI_ATTRIBUTES: u32 = 0x0000_0800;
+    const SHGFI_EXETYPE: u32 = 0x0000_2000;
+    const SHGFI_SYSICONINDEX: u32 = 0x0000_4000;
+    const SHGFI_ATTR_SPECIFIED: u32 = 0x0002_0000;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const SFGAO_FOLDER: u32 = 0x2000_0000;
+    const SFGAO_FILESYSTEM: u32 = 0x4000_0000;
+
+    if psz_path == 0 {
+        return 0;
+    }
+    if u_flags & SHGFI_PIDL != 0 {
+        crate::faked::faked!(
+            "shell32",
+            "SHGetFileInfo(SHGFI_PIDL): PIDL shell namespace lookup not supported (0)"
+        );
+        return 0;
+    }
+    let path = if wide {
+        ctx.memory.read_wstr(psz_path).to_string_lossy()
+    } else {
+        ctx.memory.read_str(psz_path)
+    };
+    let expected_size: u32 = if wide { 692 } else { 352 };
+    let display_off: u32 = 12;
+    let type_off: u32 = if wide { 12 + 260 * 2 } else { 12 + 260 };
+
+    if psfi != 0 && cb_file_info >= expected_size {
+        crate::guest::write_user(&mut ctx.memory, psfi.wrapping_add(4), &0u32.to_le_bytes());
+        write_fixed_str(
+            &mut ctx.memory,
+            psfi.wrapping_add(display_off),
+            260,
+            "",
+            wide,
+        );
+        write_fixed_str(&mut ctx.memory, psfi.wrapping_add(type_off), 80, "", wide);
+    }
+
+    if u_flags & SHGFI_EXETYPE != 0 {
+        if u_flags != SHGFI_EXETYPE {
+            return 0;
+        }
+        let host_path = crate::kernel32::resolve_path(&path);
+        let Ok(bytes) = host::fs::read(&host_path) else {
+            return 0;
+        };
+        if bytes.get(0..2) == Some(b"MZ") {
+            let pe_off = bytes
+                .get(0x3c..0x40)
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map(u32::from_le_bytes)
+                .unwrap_or(0) as usize;
+            if bytes.get(pe_off..pe_off.saturating_add(4)) == Some(b"PE\0\0") {
+                return 0x0000_4550; // PE executable
+            }
+            return 0x0000_5a4d; // DOS MZ executable
+        }
+        return 0;
+    }
+
+    if psfi == 0 || cb_file_info < expected_size {
+        return 0;
+    }
+    if crate::guest::user_bytes(&ctx.memory, psfi, expected_size as usize).is_none() {
+        return 0;
+    }
+
+    let is_dir = if u_flags & SHGFI_USEFILEATTRIBUTES != 0 {
+        dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+    } else {
+        let host_path = crate::kernel32::resolve_path(&path);
+        if !host::fs::exists(&host_path) {
+            return 0;
+        }
+        host::fs::is_dir(&host_path)
+    };
+
+    if u_flags & SHGFI_ATTRIBUTES != 0 {
+        let mut attrs = SFGAO_FILESYSTEM | if is_dir { SFGAO_FOLDER } else { 0 };
+        if u_flags & SHGFI_ATTR_SPECIFIED != 0
+            && let Some(mask_bytes) = crate::guest::user_bytes(&ctx.memory, psfi.wrapping_add(8), 4)
+            && let Ok(arr) = <[u8; 4]>::try_from(mask_bytes)
+        {
+            attrs &= u32::from_le_bytes(arr);
+        }
+        crate::guest::write_user(&mut ctx.memory, psfi.wrapping_add(8), &attrs.to_le_bytes());
+    }
+
+    if u_flags & SHGFI_DISPLAYNAME != 0 {
+        let trimmed = path.trim_end_matches(['\\', '/']);
+        let name = trimmed
+            .rsplit(['\\', '/'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&path);
+        write_fixed_str(
+            &mut ctx.memory,
+            psfi.wrapping_add(display_off),
+            260,
+            name,
+            wide,
+        );
+    }
+
+    if u_flags & SHGFI_TYPENAME != 0 {
+        let type_name = if is_dir {
+            "File Folder".to_string()
+        } else {
+            let trimmed = path.trim_end_matches(['\\', '/']);
+            let base = trimmed.rsplit(['\\', '/']).next().unwrap_or("");
+            match base.rsplit_once('.') {
+                Some((_, ext)) if !ext.is_empty() => format!("{} File", ext.to_ascii_uppercase()),
+                _ => "File".to_string(),
+            }
+        };
+        write_fixed_str(
+            &mut ctx.memory,
+            psfi.wrapping_add(type_off),
+            80,
+            &type_name,
+            wide,
+        );
+    }
+
+    if u_flags & SHGFI_ICON != 0 {
+        let icon = crate::user32::LoadIconA(ctx, 0, crate::Ptr::new(32512));
+        crate::guest::write_user(&mut ctx.memory, psfi, &icon.to_le_bytes());
+        crate::faked::faked!(
+            "shell32",
+            "SHGetFileInfo(SHGFI_ICON): returns stand-in application icon handle"
+        );
+    }
+
+    if u_flags & SHGFI_SYSICONINDEX != 0 {
+        crate::guest::write_user(&mut ctx.memory, psfi.wrapping_add(4), &0u32.to_le_bytes());
+        crate::faked::faked!(
+            "shell32",
+            "SHGetFileInfo(SHGFI_SYSICONINDEX): no system image list (returns stand-in handle 1)"
+        );
+    }
+
+    1
+}
+
+// Wine: dlls/shell32/shell32_main.c SHGetFileInfoA
+#[win32_derive::dllexport]
+pub fn SHGetFileInfoA(
+    ctx: &mut Context,
+    pszPath: u32,
+    dwFileAttributes: u32,
+    psfi: u32,
+    cbFileInfo: u32,
+    uFlags: u32,
+) -> u32 {
+    sh_get_file_info(
+        ctx,
+        pszPath,
+        dwFileAttributes,
+        psfi,
+        cbFileInfo,
+        uFlags,
+        false,
+    )
+}
+
+// Wine: dlls/shell32/shell32_main.c SHGetFileInfoW
+#[win32_derive::dllexport]
+pub fn SHGetFileInfoW(
+    ctx: &mut Context,
+    pszPath: u32,
+    dwFileAttributes: u32,
+    psfi: u32,
+    cbFileInfo: u32,
+    uFlags: u32,
+) -> u32 {
+    sh_get_file_info(
+        ctx,
+        pszPath,
+        dwFileAttributes,
+        psfi,
+        cbFileInfo,
+        uFlags,
+        true,
+    )
+}
+
+/// Shared implementation of ExtractIconA/W.
+// Wine: dlls/shell32/shell32_main.c ExtractIconW
+fn extract_icon(ctx: &mut Context, h_inst: u32, path: &str, icon_index: u32) -> HICON {
+    if path.is_empty() {
+        return 0;
+    }
+    let host_path = crate::kernel32::resolve_path(path);
+    if !host::fs::exists(&host_path) {
+        return 0;
+    }
+    if icon_index == u32::MAX {
+        crate::faked::faked!(
+            "shell32",
+            "ExtractIcon(-1): reports 1 stand-in icon for existing file without parsing PE icon resources"
+        );
+        return 1;
+    }
+    if icon_index == 0 {
+        crate::faked::faked!(
+            "shell32",
+            "ExtractIcon: returns stand-in application icon for existing file"
+        );
+        return crate::user32::LoadIconA(ctx, h_inst, crate::Ptr::new(32512));
+    }
+    0
+}
+
+// Wine: dlls/shell32/shell32_main.c ExtractIconA
+#[win32_derive::dllexport]
+pub fn ExtractIconA(ctx: &mut Context, hInst: u32, pszExeFileName: u32, nIconIndex: u32) -> HICON {
+    if pszExeFileName == 0 {
+        return 0;
+    }
+    let path = ctx.memory.read_str(pszExeFileName);
+    extract_icon(ctx, hInst, &path, nIconIndex)
+}
+
+// Wine: dlls/shell32/shell32_main.c ExtractIconW
+#[win32_derive::dllexport]
+pub fn ExtractIconW(ctx: &mut Context, hInst: u32, pszExeFileName: u32, nIconIndex: u32) -> HICON {
+    if pszExeFileName == 0 {
+        return 0;
+    }
+    let path = ctx.memory.read_wstr(pszExeFileName).to_string_lossy();
+    extract_icon(ctx, hInst, &path, nIconIndex)
+}
+
 /// Shell_NotifyIconA: as Shell_NotifyIconW.
 // Wine: dlls/shell32/systray.c Shell_NotifyIconA (converts and calls Shell_NotifyIconW)
 #[win32_derive::dllexport]
@@ -747,5 +1080,89 @@ mod folder_tests {
         assert_eq!(SHGetFolderPathA(&mut ctx, 0, 0x1a, 0, 0, 0x2000), 0);
         let want = b"C:\\Users\\Player\\AppData\\Roaming\0";
         assert_eq!(ctx.memory.read::<[u8; 32]>(0x2000), *want);
+    }
+
+    #[test]
+    fn sh_get_file_info_extract_icon_and_shell_execute_ex() {
+        crate::test_util::in_own_process(
+            concat!(
+                module_path!(),
+                "::sh_get_file_info_extract_icon_and_shell_execute_ex"
+            ),
+            || {
+                let root = std::env::temp_dir()
+                    .join(format!("winapi-shell32-civ4-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&root);
+                std::fs::create_dir_all(&root).unwrap();
+                std::fs::write(root.join("sample.txt"), b"hello").unwrap();
+                std::env::set_current_dir(&root).unwrap();
+
+                let mut ctx = crate::test_util::context_of(0x20_0000);
+                crate::kernel32::init_state(0, 0..0);
+                let ctx = &mut ctx;
+
+                // SHGetFileInfoA with SHGFI_USEFILEATTRIBUTES | DISPLAYNAME | TYPENAME | ATTRIBUTES.
+                let path_a = 0x1_0000;
+                let sfi_a = 0x1_1000;
+                crate::guest::write_bytes(&mut ctx.memory, path_a, b"C:\\dir\\readme.txt\0");
+                let flags = 0x10 | 0x200 | 0x400 | 0x800;
+                assert_ne!(SHGetFileInfoA(ctx, path_a, 0x80, sfi_a, 352, flags), 0);
+                assert_eq!(ctx.memory.read_str(sfi_a + 12), "readme.txt");
+                assert_eq!(ctx.memory.read_str(sfi_a + 272), "TXT File");
+                assert_eq!(ctx.memory.read::<u32>(sfi_a + 8), 0x4000_0000);
+
+                // SHGetFileInfoW on existing file without SHGFI_USEFILEATTRIBUTES.
+                let path_w = 0x1_2000;
+                let sfi_w = 0x1_3000;
+                let wide_bytes: Vec<u8> = "sample.txt"
+                    .encode_utf16()
+                    .chain([0])
+                    .flat_map(u16::to_le_bytes)
+                    .collect();
+                crate::guest::write_bytes(&mut ctx.memory, path_w, &wide_bytes);
+                assert_ne!(
+                    SHGetFileInfoW(ctx, path_w, 0, sfi_w, 692, 0x200 | 0x400 | 0x100),
+                    0
+                );
+                assert_ne!(ctx.memory.read::<u32>(sfi_w), 0); // stand-in hIcon
+                assert_eq!(
+                    ctx.memory.read_wstr(sfi_w + 12).to_string_lossy(),
+                    "sample.txt"
+                );
+                assert_eq!(
+                    ctx.memory.read_wstr(sfi_w + 532).to_string_lossy(),
+                    "TXT File"
+                );
+
+                // Missing file without SHGFI_USEFILEATTRIBUTES returns 0.
+                crate::guest::write_bytes(&mut ctx.memory, path_a, b"missing_xyz.bin\0");
+                assert_eq!(SHGetFileInfoA(ctx, path_a, 0, sfi_a, 352, 0x200), 0);
+
+                // ExtractIconA/W: missing returns 0; existing returns count 1 for -1 and stand-in for 0.
+                assert_eq!(ExtractIconA(ctx, 0, path_a, 0), 0);
+                crate::guest::write_bytes(&mut ctx.memory, path_a, b"sample.txt\0");
+                assert_eq!(ExtractIconA(ctx, 0, path_a, u32::MAX), 1);
+                assert_ne!(ExtractIconA(ctx, 0, path_a, 0), 0);
+                assert_ne!(ExtractIconW(ctx, 0, path_w, 0), 0);
+
+                // ShellExecuteExA: invalid cbSize -> ERROR_INVALID_PARAMETER (87); valid -> FALSE + SE_ERR_FNF (2).
+                let sei = 0x1_4000;
+                ctx.memory.write::<u32>(sei, 12); // too small
+                assert!(!ShellExecuteExA(ctx, sei));
+                assert_eq!(crate::kernel32::last_error(), 87);
+
+                crate::guest::fill(&mut ctx.memory, sei, 60, 0);
+                ctx.memory.write::<u32>(sei, 60); // cbSize
+                ctx.memory.write::<u32>(sei + 4, 0x40); // SEE_MASK_NOCLOSEPROCESS
+                ctx.memory.write::<u32>(sei + 16, path_a); // lpFile
+                ctx.memory.write::<u32>(sei + 56, 0xdead_beef);
+                assert!(!ShellExecuteExA(ctx, sei));
+                assert_eq!(ctx.memory.read::<u32>(sei + 32), 2); // SE_ERR_FNF
+                assert_eq!(ctx.memory.read::<u32>(sei + 56), 0); // hProcess cleared
+                assert_eq!(crate::kernel32::last_error(), 2);
+
+                let _ = std::fs::remove_dir_all(&root);
+            },
+        );
     }
 }
