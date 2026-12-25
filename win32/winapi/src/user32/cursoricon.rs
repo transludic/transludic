@@ -1083,10 +1083,25 @@ pub fn CopyImage(
                 }
                 return 0;
             }
-            let old_src = SelectObject(ctx, src_dc, HANDLE::from_raw(hImage));
+            let mut tmp_src = HANDLE::null();
+            let mut old_src = SelectObject(ctx, src_dc, HANDLE::from_raw(hImage));
+            if old_src.is_null() {
+                tmp_src = decode_bitmap_to_32bpp(ctx, hImage);
+                if !tmp_src.is_null() {
+                    old_src = SelectObject(ctx, src_dc, tmp_src);
+                }
+                if old_src.is_null() {
+                    if !tmp_src.is_null() {
+                        DeleteObject(ctx, tmp_src);
+                    }
+                    DeleteDC(ctx, src_dc);
+                    DeleteDC(ctx, dst_dc);
+                    return 0;
+                }
+            }
             // Wine: dlls/user32/cursoricon.c CopyImage: LR_MONOCHROME is ignored when
             // LR_CREATEDIBSECTION is present.
-            let dst = if want_dib {
+            let mut dst = if want_dib {
                 create_dib_for_copy(ctx, dst_dc, w, h, bpp, masks, &palette)
             } else if fuFlags & LR_MONOCHROME != 0 || bpp == 1 {
                 CreateBitmap(ctx, w, h, 1, 1, 0)
@@ -1095,16 +1110,28 @@ pub fn CopyImage(
             };
             if !dst.is_null() {
                 let old_dst = SelectObject(ctx, dst_dc, dst);
-                if w == sw as i32 && h == sh as i32 {
-                    BitBlt(ctx, dst_dc, 0, 0, w, h, src_dc, 0, 0, SRCCOPY);
+                if old_dst.is_null() {
+                    DeleteObject(ctx, dst);
+                    dst = HANDLE::null();
                 } else {
-                    StretchBlt(
-                        ctx, dst_dc, 0, 0, w, h, src_dc, 0, 0, sw as i32, sh as i32, SRCCOPY,
-                    );
+                    let ok = if w == sw as i32 && h == sh as i32 {
+                        BitBlt(ctx, dst_dc, 0, 0, w, h, src_dc, 0, 0, SRCCOPY)
+                    } else {
+                        StretchBlt(
+                            ctx, dst_dc, 0, 0, w, h, src_dc, 0, 0, sw as i32, sh as i32, SRCCOPY,
+                        )
+                    };
+                    SelectObject(ctx, dst_dc, old_dst);
+                    if !ok {
+                        DeleteObject(ctx, dst);
+                        dst = HANDLE::null();
+                    }
                 }
-                SelectObject(ctx, dst_dc, old_dst);
             }
             SelectObject(ctx, src_dc, old_src);
+            if !tmp_src.is_null() {
+                DeleteObject(ctx, tmp_src);
+            }
             DeleteDC(ctx, src_dc);
             DeleteDC(ctx, dst_dc);
             if !dst.is_null() && fuFlags & LR_COPYDELETEORG != 0 {
