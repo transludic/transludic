@@ -67,6 +67,14 @@ pub fn translation_gap(_: &mut Context, pc: u32, what: &'static str) -> u32 {
     );
 }
 
+/// Entry for a function tc IR refused to lower (F1 / R4) when built without the `interp` feature:
+/// panics with `translation_gap` only if reached at run time.
+#[cold]
+#[inline(never)]
+pub fn refused(ctx: &mut Context, pc: u32) -> u32 {
+    translation_gap(ctx, pc, "tc IR refused function")
+}
+
 /// Real-mode code (interp/real.rs) needs the interpreter.
 pub trait RealHost {
     fn int(&mut self, ctx: &mut Context, n: u8) -> bool;

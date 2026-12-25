@@ -341,3 +341,74 @@ fn h42_catch_callback_jump_restores_depth_and_clears_jump_frame() {
     );
     assert_eq!(ctx.callback_unwind_depth, 0);
 }
+
+/// F1 (R4 / R14): A function refused by tc IR runs in the interpreter via
+/// `runtime::interp_api::refused` on both 32-bit Windows and flat-DOS targets, staying in the
+/// interpreter across internal loops/branches (`is_dropped_row`), calling compiled helpers
+/// through `FUNCS`, and returning the exact result without requiring `add_code_range`.
+#[cfg(feature = "interp")]
+#[test]
+fn f1_refused_function_runs_in_interpreter_win32_and_flat_dos() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const REFUSED_ENTRY: u32 = 0x4000;
+    const REFUSED_LOOP: u32 = 0x4002;
+    const COMPILED_HELPER: u32 = 0x4100;
+
+    static HELPER_CALLS: AtomicU32 = AtomicU32::new(0);
+
+    // Compiled helper: eax += 10, sets CF (testing flag preservation for flat DOS), returns.
+    fn compiled_helper(ctx: &mut Context, _entry: u32) -> u32 {
+        HELPER_CALLS.fetch_add(1, Ordering::Relaxed);
+        ctx.cpu.regs.eax = ctx.cpu.regs.eax.wrapping_add(10);
+        ctx.cpu.flags.insert(crate::Flags::CF);
+        ctx.pop32()
+    }
+
+    // Machine code at 0x4000 (refused function with internal loop + call to compiled helper):
+    //   4000: 31 c0              xor eax, eax
+    //   4002: e8 f9 00 00 00     call 0x4100        ; next = 0x4007, rel32 = 0x4100 - 0x4007 = 0xf9
+    //   4007: 49                 dec ecx
+    //   4008: 75 f8              jne 0x4002         ; next = 0x400a, rel8 = 0x4002 - 0x400a = -8 (0xf8)
+    //   400a: c3                 ret
+    let code: [u8; 11] = [
+        0x31, 0xc0, 0xe8, 0xf9, 0x00, 0x00, 0x00, 0x49, 0x75, 0xf8, 0xc3,
+    ];
+
+    static FNS: [(u32, FuncFn); 3] = [
+        (REFUSED_ENTRY, crate::interp_api::refused),
+        (REFUSED_LOOP, crate::interp_api::refused),
+        (COMPILED_HELPER, compiled_helper),
+    ];
+
+    for with_df in [false, true] {
+        HELPER_CALLS.store(0, Ordering::Relaxed);
+        let mut ctx = crate::test_context();
+        ctx.funcs = CodeMap::made(&FNS);
+        ctx.blocks = CodeMap::made(&[(RETURN_FROM_X86_ADDR32, marker)]);
+        ctx.memory.bytes[REFUSED_ENTRY as usize..REFUSED_ENTRY as usize + code.len()]
+            .copy_from_slice(&code);
+        ctx.cpu.regs.esp = STACK;
+        ctx.cpu.regs.ecx = 4;
+        if with_df {
+            // Flat-DOS style: DF = 1 preserved across refused function and return.
+            ctx.cpu.flags.insert(crate::Flags::DF);
+        }
+        // Notice: `add_code_range` is NOT called; `refused` must still run without `accepts()`.
+        let entry = ctx.indirect32(REFUSED_ENTRY);
+        ctx.call32_x86(entry, vec![]);
+        assert_eq!(ctx.cpu.regs.eax, 40, "with_df={with_df}");
+        assert_eq!(ctx.cpu.regs.ecx, 0, "with_df={with_df}");
+        assert_eq!(HELPER_CALLS.load(Ordering::Relaxed), 4, "with_df={with_df}");
+        assert_eq!(ctx.cpu.regs.esp, STACK, "with_df={with_df}");
+        assert!(
+            ctx.cpu.flags.contains(crate::Flags::CF),
+            "CF from compiled helper preserved through refused function (with_df={with_df})"
+        );
+        assert_eq!(
+            ctx.cpu.flags.contains(crate::Flags::DF),
+            with_df,
+            "DF preserved across refused function (with_df={with_df})"
+        );
+    }
+}

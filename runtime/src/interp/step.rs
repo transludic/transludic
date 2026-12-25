@@ -54,9 +54,12 @@ pub(super) fn step_win(ctx: &mut Context, pc: u32) -> TrapGo {
 /// (ircount).
 pub(super) fn dos_trap(ctx: &mut Context, pc: u32) -> TrapGo {
     let (i, _) = super::decode_at(ctx, pc);
+    if i.is_invalid() {
+        isa::unimplemented(ctx, &i, "");
+    }
     match i.mnemonic() {
         Mnemonic::Int => TrapGo::Gap,
-        Mnemonic::Int3 | Mnemonic::Int1 | Mnemonic::Ud2 | Mnemonic::Hlt => {
+        Mnemonic::Int3 | Mnemonic::Int1 | Mnemonic::Ud0 | Mnemonic::Ud2 | Mnemonic::Hlt => {
             isa::unimplemented(ctx, &i, "")
         }
         _ => match {
@@ -64,7 +67,17 @@ pub(super) fn dos_trap(ctx: &mut Context, pc: u32) -> TrapGo {
             isa::step(ctx, &i)
         } {
             Flow::Next => TrapGo::Jump(i.next_ip32()),
-            Flow::Jump(t) | Flow::Call(t) => TrapGo::Jump(t),
+            Flow::Jump(t) => TrapGo::Jump(t),
+            Flow::Call(t) => {
+                let next = i.next_ip32();
+                ctx.push32(next);
+                let r = ctx.dispatch(t);
+                if super::came_back(ctx, r, next) {
+                    TrapGo::Jump(next)
+                } else {
+                    TrapGo::Unwind(r)
+                }
+            }
             Flow::Ret(t) => TrapGo::Ret(t),
         },
     }

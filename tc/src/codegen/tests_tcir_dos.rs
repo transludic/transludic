@@ -380,3 +380,91 @@ fn vga_planar_emits_guards_only_when_enabled() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+/// R14: standalone `fincstp`, flat-DOS SMC branch-retarget (`jne near`), and flat-DOS
+/// interpreter-step fallback (`arpl`, `verr`, `verw`, `ud0`, `reservednop`) all lower cleanly.
+#[test]
+fn flat_dos_fincstp_smc_branch_and_steps() {
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
+    // 1. Standalone fincstp (D9 F7) lowers without needing a preceding `ffree st(0)`.
+    let r = lower(&[(0x1000, &[0xd9, 0xf7, 0xc3])]);
+    assert!(
+        r.blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .any(|op| matches!(op, ir::Op::StoreState(s, _) if *s == ir::S_FTOP)),
+        "standalone fincstp must update S_FTOP"
+    );
+
+    // 2. Flat-DOS SMC branch retarget (`jne near`, SiteEmit::Check -> n == 0): must lower
+    //    both the original and alternate `jne near` targets instead of refusing `jne`.
+    //    0x1000: test eax, eax; jne near +0x0a (0x1012)
+    //    0x1008: mov eax, 1; ret
+    //    0x100e: mov eax, 2; ret
+    //    0x1014: mov eax, 3; ret
+    let orig_jne = [0x0f, 0x85, 0x06, 0x00, 0x00, 0x00]; // target 0x100e
+    let alt_jne = [0x0f, 0x85, 0x0c, 0x00, 0x00, 0x00]; // target 0x1014
+    let mut state = module(true);
+    let mut blk0 = vec![0x85, 0xc0]; // test eax, eax
+    blk0.extend_from_slice(&orig_jne);
+    let code: [(u32, &[u8]); 4] = [
+        (0x1000, &blk0),
+        (0x1008, &[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]),
+        (0x100e, &[0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3]),
+        (0x1014, &[0xb8, 0x03, 0x00, 0x00, 0x00, 0xc3]),
+    ];
+    state.mem.reserve("code".into(), 0x1000, 0x100);
+    for (addr, bytes) in &code {
+        state.mem.write_bytes(*addr, bytes);
+    }
+    state.smc_sites.push(crate::SmcSite {
+        start: 0x1002,
+        end: 0x1008,
+        variants: vec![orig_jne.to_vec(), alt_jne.to_vec()],
+    });
+    let blocks = super::tests::blocks32(&code);
+    let part = partition(&[(0x1000, &[0x1000, 0x1008, 0x100e, 0x1014])], &[]);
+    let cg = CodeGen::new(&state, false, false, false);
+    cg.try_ir(&part.funcs[0], &part, &blocks)
+        .expect("flat-DOS SMC jne near retarget must lower");
+
+    // 3. Unlowerable flat-DOS instructions (`arpl`, `verr`, `verw`, `ud0`, `reservednop`)
+    //    lower via interpreter steps when `ir_steps` is active (matching 32-bit Windows).
+    for (name, bytes) in [
+        ("arpl", &[0x63, 0xc0, 0xc3][..]),
+        ("verr", &[0x0f, 0x00, 0xe0, 0xc3]),
+        ("verw", &[0x0f, 0x00, 0xeb, 0xc3]),
+        ("ud0", &[0x0f, 0xff, 0xc0]),
+        ("reservednop", &[0x0f, 0x1d, 0x3f, 0xc3]),
+    ] {
+        let mut s = State {
+            module: Module::Windows(WindowsModule {
+                bits: 32,
+                flat_dos: true,
+                image_base: 0x1000,
+                entry_point: 0x1000,
+                code_memory: 0x1000..0x2000,
+                ..Default::default()
+            }),
+            ir_steps: Some(super::Steps::default()),
+            ..Default::default()
+        };
+        s.mem.reserve("code".into(), 0x1000, 0x100);
+        s.mem.write_bytes(0x1000, bytes);
+        s.gather(crate::Gather {
+            entry_points: vec![crate::EntryPoint::Single(crate::IP::Flat(0x1000))],
+            ..Default::default()
+        });
+        let p = super::func::partition(&s.blocks, &s.jump_targets, 0x1000, &[]);
+        let cg = CodeGen::new(&s, false, false, false);
+        let r = cg
+            .try_ir(&p.funcs[0], &p, &s.blocks)
+            .unwrap_or_else(|e| panic!("flat-DOS {name} should step cleanly: {e:?}"));
+        let has_trap = r
+            .blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .any(|op| matches!(op, ir::Op::Br(ir::Target::Out(e)) if e.kind == ir::EXIT_TRAP));
+        assert!(has_trap, "flat-DOS {name} must emit EXIT_TRAP step");
+    }
+}

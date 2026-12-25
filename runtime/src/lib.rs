@@ -69,7 +69,7 @@ pub mod interp_api {
         edges_to_spin, entry_hooked, resume, resumed, set_block_hook, step_instr, translated_at,
     };
     pub use crate::interp::{
-        EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, keep_image,
+        EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, keep_image, refused,
         remove_code_range, run_real, run_real_miss, set_enabled, set_entry_hook, set_force,
         set_force_suspended, set_heap_code, set_log, set_report, set_thread_exit_hook,
         thread_exiting,

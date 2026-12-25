@@ -1375,6 +1375,9 @@ struct Fe<'a> {
     frame: u32,
     /// The instructions of the block run before the one being lowered (an exit's `count`).
     n: u32,
+    /// True when the immediately preceding instruction in the block was `ffree st(0)`,
+    /// making a following `fincstp` part of that single pop rather than an extra TOP increment.
+    prev_ffree_st0: bool,
 }
 
 impl<'a> Fe<'a> {
@@ -1412,6 +1415,7 @@ impl<'a> Fe<'a> {
             bi,
             frame: f.blocks[bi].frame,
             n: 0,
+            prev_ffree_st0: false,
         }
     }
 
@@ -3912,13 +3916,21 @@ impl<'a> Fe<'a> {
             }
             // irsimd: `ffree st(0)` is a pop and `ffree st(i)` (i > 0) nothing; a fincstp right
             // after `ffree st(0)` is part of that pop (runtime interp_isa.rs FFREE_ST0_END, tc
-            // fpu.rs; the model has no tags). `lower_fn` admits no other fincstp.
+            // fpu.rs; the model has no tags). A standalone fincstp increments TOP mod 8, mapping
+            // 7 -> 8 (empty, TOP 0) so subsequent pushes do not overflow, and 8 -> 1.
             Ffree_sti => {
                 if sti(0) == 0 {
                     self.emit(Op::X87(X87::Pop));
                 }
             }
-            Fincstp => {}
+            Fincstp => {
+                if !self.prev_ffree_st0 {
+                    let top = self.emit(Op::LoadState(S_FTOP));
+                    let t = self.binc(Bin::And, top, 7);
+                    let t = self.binc(Bin::Add, t, 1);
+                    self.emit(Op::StoreState(S_FTOP, t));
+                }
+            }
             // ffreep st(i): st(i) freed, then a pop; the model has no tags, so the pop
             // (runtime interp_isa.rs Ffreep).
             Ffreep_sti => {
@@ -7045,12 +7057,6 @@ fn step(
     let ok = if f.tc {
         (supported(i) || f.dos.is_some() || f.real.is_some())
             && (i.mnemonic() != Mnemonic::Cpuid || f.cpuid.is_some())
-            // irsimd: fincstp only as the second half of `ffree st(0); fincstp` (the
-            // interpreter runs no other: the model has no tags).
-            && (i.mnemonic() != Mnemonic::Fincstp
-                || k.checked_sub(1).and_then(|p| body.get(p)).is_some_and(|p| {
-                    p.code() == Code::Ffree_sti && p.op0_register() == Register::ST0
-                }))
     } else {
         jit_supported(i)
     };
@@ -7060,6 +7066,10 @@ fn step(
         }
         st.lowered += 1;
         fe.n = k as u32;
+        fe.prev_ffree_st0 = k
+            .checked_sub(1)
+            .and_then(|p| body.get(p))
+            .is_some_and(|p| p.code() == Code::Ffree_sti && p.op0_register() == Register::ST0);
         fe.lower(i);
         fe.smc_exit(i, k as u32 + 1);
         fe.note_exit(i, k as u32 + 1);
@@ -8559,20 +8569,33 @@ pub mod tcfn {
         )
     }
 
-    /// Whether the front end takes `i` in a Windows module, as a trap or lowered; `prev` is the
+    /// Whether `i` is a trap in a flat DOS module (`dos::is_trap`: traps excluding int/ins/outs).
+    pub fn is_trap_dos(i: &Instruction) -> bool {
+        dos::is_trap(i)
+    }
+
+    /// Whether the front end takes `i` in a Windows module, as a trap or lowered; `_prev` is the
     /// instruction before it in its block. What it doesn't take can only be stepped
     /// (`form_steps`).
-    pub fn lowers(i: &Instruction, prev: Option<&Instruction>) -> bool {
+    pub fn lowers(i: &Instruction, _prev: Option<&Instruction>) -> bool {
         let i = &tc_flat_segment(*i);
-        // fincstp only as the second half of `ffree st(0); fincstp` (`lower`).
-        if i.mnemonic() == Mnemonic::Fincstp {
-            return prev
-                .is_some_and(|p| p.code() == Code::Ffree_sti && p.op0_register() == Register::ST0);
-        }
         is_trap(i)
             || is_rep_string(i)
             || match end_of(i) {
                 None => super::supported(i),
+                Some(end) => end.is_ok(),
+            }
+    }
+
+    /// Whether the front end takes `i` in a flat DOS module, as a trap or lowered. What it
+    /// doesn't take can only be stepped (`form_dos_steps`).
+    pub fn lowers_dos(i: &Instruction) -> bool {
+        let kind = dos::bare(i);
+        dos::is_trap(i)
+            || is_rep_bulk(&kind)
+            || is_rep_string(&kind)
+            || match dos::end_of(i, end_of) {
+                None => dos::refused(i).is_none(),
                 Some(end) => end.is_ok(),
             }
     }
@@ -8706,12 +8729,23 @@ pub mod tcfn {
         blocks: &[(u32, &[Instruction])],
         ds_moves: bool,
     ) -> Result<Formed, Reject> {
+        form_dos_steps(entry, blocks, ds_moves, HashSet::new())
+    }
+
+    /// `form_dos`, with the instructions at `stepped` left to the interpreter one at a time
+    /// (as `form_steps`): each ends its block as a trap does (`End::Gap`).
+    pub fn form_dos_steps(
+        entry: u32,
+        blocks: &[(u32, &[Instruction])],
+        ds_moves: bool,
+        stepped: HashSet<u32>,
+    ) -> Result<Formed, Reject> {
         form_in(
             entry,
             blocks,
             Some(dos::DosForm::new(ds_moves)),
             None,
-            HashSet::new(),
+            stepped,
         )
     }
 

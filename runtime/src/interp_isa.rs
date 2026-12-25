@@ -2136,6 +2136,9 @@ fn fpu(ctx: &mut Context, i: &Dec) -> bool {
             ctx.cpu.fpu.pop();
         }
         Fincstp if FFREE_ST0_END.with(|e| e.get()) == Some(i.ip32()) => {}
+        // fincstp: TOP + 1 mod 8; st_top == 7 wraps to 8 (empty, TOP 0) so subsequent pushes
+        // do not falsely see a full stack, while st_top == 8 (TOP 0) advances to 1.
+        Fincstp => ctx.cpu.fpu.st_top = (ctx.cpu.fpu.st_top & 7) + 1,
         Ffree => {}
         // ffreep st(i): the register freed (no tags in the model), then a pop.
         Ffreep => ctx.cpu.fpu.pop(),

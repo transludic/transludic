@@ -17,7 +17,7 @@
 //! reaches by calls and jumps, so that a missing form shows when the program is built and not
 //! when it is run.
 //!
-//! Only 32-bit Windows modules: DOS and 64-bit code get no interpreter for a missing form.
+//! 32-bit Windows and flat DOS modules: 64-bit and real-mode DOS code get no step list here.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -45,31 +45,36 @@ impl Steps {
         })
     }
 
-    /// Whether a module's code may be stepped.
+    /// Whether a module's code may be stepped (32-bit Windows and flat DOS).
     pub fn apply_to(module: &Module) -> bool {
-        matches!(module, Module::Windows(m) if m.bits == 32 && !m.flat_dos)
+        matches!(module, Module::Windows(m) if m.bits == 32)
     }
 
     /// Whether `i` is stepped; `prev` is the instruction before it in its block. (A trap has
     /// that exit already.)
-    pub fn wants(&self, i: &Instruction, prev: Option<&Instruction>) -> bool {
-        !front::tcfn::is_trap(i) && (self.forced.contains(&i.ip32()) || !lowered(i, prev))
+    pub fn wants(&self, i: &Instruction, prev: Option<&Instruction>, dos: bool) -> bool {
+        let trap = if dos {
+            front::tcfn::is_trap_dos(i)
+        } else {
+            front::tcfn::is_trap(i)
+        };
+        !trap && (self.forced.contains(&i.ip32()) || !lowered(i, prev, dos))
     }
 
     /// Whether `i` is stepped and the runtime runs it, so that the function is entered again
     /// where it leads. Not one that stops the program or is delivered as an invalid opcode: such
     /// sites are mostly data taken for code, whose function needs no more entries for them.
-    pub fn comes_back(&self, i: &Instruction, prev: Option<&Instruction>) -> bool {
-        self.wants(i, prev) && matches!(kind(i, prev), Kind::Step | Kind::Forced)
+    pub fn comes_back(&self, i: &Instruction, prev: Option<&Instruction>, dos: bool) -> bool {
+        self.wants(i, prev, dos) && matches!(kind(i, prev, dos), Kind::Step | Kind::Forced)
     }
 
     /// The stepped instructions of a function's blocks.
-    pub fn of(&self, code: &[(u32, &[Instr])]) -> HashSet<u32> {
+    pub fn of(&self, code: &[(u32, &[Instr])], dos: bool) -> HashSet<u32> {
         let mut v = HashSet::new();
         for (_, is) in code {
             for (n, i) in is.iter().enumerate() {
                 let prev = n.checked_sub(1).map(|p| &is[p].iced);
-                if self.wants(&i.iced, prev) {
+                if self.wants(&i.iced, prev, dos) {
                     v.insert(i.iced.ip32());
                 }
             }
@@ -79,10 +84,13 @@ impl Steps {
 }
 
 /// Whether tc's IR takes `i`: the front end does, and tc's own limits (tcir.rs try_ir) allow it.
-pub(super) fn lowered(i: &Instruction, prev: Option<&Instruction>) -> bool {
-    front::tcfn::lowers(i, prev)
-        && (!front::supported(i) || super::tcir::tc_supported(i.mnemonic()))
-        && !super::tcir::vector_unsupported(i)
+pub(super) fn lowered(i: &Instruction, prev: Option<&Instruction>, dos: bool) -> bool {
+    let fe = if dos {
+        front::tcfn::lowers_dos(i)
+    } else {
+        front::tcfn::lowers(i, prev)
+    };
+    fe && super::tcir::untested(i, dos).is_none() && !super::tcir::vector_unsupported(i)
 }
 
 /// Whether the code carries on after `i` once it has been stepped: tc splits its block there,
@@ -147,14 +155,14 @@ pub struct Site {
     pub reach: Reach,
 }
 
-fn kind(i: &Instruction, prev: Option<&Instruction>) -> Kind {
+fn kind(i: &Instruction, prev: Option<&Instruction>, dos: bool) -> Kind {
     if super::tcir::vector_unsupported(i) {
         Kind::NoSse
     } else if absent(i) {
         Kind::NoCpu
-    } else if !can_step(i) {
+    } else if !can_step(i) || (dos && i.mnemonic() == iced_x86::Mnemonic::Verr) {
         Kind::Stops
-    } else if lowered(i, prev) {
+    } else if lowered(i, prev, dos) {
         Kind::Forced
     } else {
         Kind::Step
@@ -186,8 +194,9 @@ fn in_loop(b: u32, f: &Func, part: &Partition, blocks: &HashMap<u32, Block>) -> 
 impl CodeGen<'_> {
     /// The stepped instructions of a function `try_ir` is to lower.
     pub(super) fn stepped(&self, code: &[(u32, &[Instr])]) -> HashSet<u32> {
+        let dos = self.module.is_flat_dos();
         match self.ir_steps {
-            Some(s) if Steps::apply_to(self.module) => s.of(code),
+            Some(s) if Steps::apply_to(self.module) => s.of(code, dos),
             _ => HashSet::new(),
         }
     }
@@ -199,6 +208,7 @@ impl CodeGen<'_> {
         part: &Partition,
         blocks: &HashMap<u32, Block>,
     ) -> Vec<Site> {
+        let dos = self.module.is_flat_dos();
         let mut v = Vec::new();
         let mut done = BTreeSet::new();
         for &b in &f.blocks {
@@ -217,7 +227,7 @@ impl CodeGen<'_> {
                     at,
                     text: i.iced.to_string(),
                     bytes: self.mem.slice(at, i.iced.len() as u32).to_vec(),
-                    kind: kind(&i.iced, prev),
+                    kind: kind(&i.iced, prev, dos),
                     in_loop: in_loop(b, f, part, blocks),
                     reach: Reach::default(),
                 });

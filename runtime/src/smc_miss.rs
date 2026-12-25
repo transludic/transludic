@@ -30,6 +30,8 @@ pub(crate) enum Why {
     Untranslated,
     /// A translated block whose compiled entry was dropped (kept.rs) was unexpectedly dispatched.
     Dropped,
+    /// A function tc IR refused to lower (F1 / R4), running in the interpreter.
+    Refused,
 }
 
 /// How often a site left for the interpreter, and the instructions interpreted then.
@@ -102,6 +104,7 @@ pub(crate) fn report() -> String {
                 Why::Rewritten => "site",
                 Why::Untranslated => "entry",
                 Why::Dropped => "dropped",
+                Why::Refused => "refused",
             };
             let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
             format!("{name} {pc:#x} {} {}\n", n(&s.exits), n(&s.steps))

@@ -348,6 +348,9 @@ pub struct State {
     /// Flat-DOS Mode X (`tc --vga-planar`, `TC_VGA_PLANAR=1`, issue #2852): emit cold VGA planar
     /// window guards in IR mode and emit `ir_mode_check!(dos planar ABI)`.
     pub vga_planar: bool,
+    /// Turn any IR-refused function into a build error (`tc --strict-ir`, `TC_IR_STRICT=1`, F1/R4)
+    /// instead of emitting an interpreter fallback wrapper.
+    pub strict_ir: bool,
 }
 
 /// Instructions the program rewrites, not only in their operands: a store hits an opcode,
@@ -387,6 +390,7 @@ impl Default for State {
             smc_real_sites: Default::default(),
             smc_warned_stores: Default::default(),
             vga_planar: false,
+            strict_ir: false,
         }
     }
 }

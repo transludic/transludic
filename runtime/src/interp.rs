@@ -377,6 +377,17 @@ pub fn dropped(ctx: &mut Context, pc: u32) -> u32 {
     run(ctx, pc)
 }
 
+/// Entry for a function tc IR refused to lower (F1 / R4): runs from `pc` in the interpreter
+/// without asking `accepts()` (the bytes are discovered guest code) and stays in the interpreter
+/// across intra-function branches (`is_dropped_row` recognizes `refused`) while still calling
+/// compiled callees through `ctx.dispatch`.
+#[cold]
+#[inline(never)]
+pub fn refused(ctx: &mut Context, pc: u32) -> u32 {
+    let _outer = crate::smc_miss::enter(pc, crate::smc_miss::Why::Refused);
+    run(ctx, pc)
+}
+
 /// How often a block without an entry was dispatched (`dropped`), in this process.
 static DROPPED_ENTRIES: AtomicU64 = AtomicU64::new(0);
 
@@ -389,9 +400,15 @@ fn is_dropped(ctx: &Context, pc: u32) -> bool {
     ctx.find_func_raw(pc).is_some_and(is_dropped_row)
 }
 
-/// The same of a code map row's function.
+/// The same of a code map row's function (both dropped entries and IR-refused functions stay in
+/// the interpreter across internal branches instead of re-entering themselves via `FUNCS`).
 pub(crate) fn is_dropped_row(f: crate::codemap::FuncEntry) -> bool {
-    matches!(f, crate::codemap::FuncEntry::Rust(g) if g as usize == dropped as FuncFn as usize)
+    matches!(
+        f,
+        crate::codemap::FuncEntry::Rust(g)
+            if g as usize == dropped as FuncFn as usize
+                || g as usize == refused as FuncFn as usize
+    )
 }
 
 /// Whether the interpreter goes on at a jump's target `t` itself. The rest is dispatch's: a

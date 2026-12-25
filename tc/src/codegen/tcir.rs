@@ -1123,23 +1123,18 @@ impl CodeGen<'_> {
                 let Some(mut v) = self.smc_versions(site, i, n, |to| f.blocks.contains(&to)) else {
                     continue;
                 };
-                if dos {
-                    for i in v.other.iter().flat_map(|o| &o.instrs) {
-                        let why = if front::dos_lowers(i) {
-                            untested(i, dos)
-                        } else {
-                            Some("unsupported")
-                        };
-                        if let Some(why) = why {
-                            return Err((why, Some((i.ip32(), i.mnemonic()))));
-                        }
-                    }
-                } else if n != 0 {
+                if n != 0 {
                     // A version the IR can't take is interpreted, as other bytes are.
+                    // (`n == 0` is a branch-retarget SMC site lowered directly via `e.terminate`.)
                     v.other.retain(|o| {
                         let mut prev = None;
                         let ok = o.instrs.iter().all(|i| {
-                            front::supported(i) && super::tcir_steps::lowered(i, prev.replace(i))
+                            let p = prev.replace(i);
+                            if dos {
+                                front::dos_lowers(i) && super::tcir_steps::lowered(i, p, true)
+                            } else {
+                                front::supported(i) && super::tcir_steps::lowered(i, p, false)
+                            }
                         });
                         if !ok {
                             log::info!("smc: a version of {:x} is interpreted", site.start);
@@ -1229,7 +1224,7 @@ impl CodeGen<'_> {
                 (g.entry == f.entry || whole.is_some() && part.split.get(&g.entry) == whole)
                     && func::loads_ds(g, blocks)
             });
-            front::tcfn::form_dos(f.entry, &refs, ds_moves).map(|x| {
+            front::tcfn::form_dos_steps(f.entry, &refs, ds_moves, stepped).map(|x| {
                 x.with_due(func::loop_heads(f, part, blocks))
                     .with_vga_planar(self.vga_planar)
             })
@@ -1714,6 +1709,8 @@ impl CodeGen<'_> {
                     } else {
                         CodeRow::Rust("runtime::interp_api::dropped".to_string())
                     }
+                } else if self.ir_refused.contains(&owner) {
+                    CodeRow::Rust("runtime::interp_api::refused".to_string())
                 } else {
                     CodeRow::Rust(Self::func_name(owner))
                 };

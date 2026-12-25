@@ -972,6 +972,8 @@ pub struct CodeGen<'a> {
     ir_call_flags: Option<callflags::CallReads>,
     /// Flat-DOS Mode X (`--vga-planar` / `TC_VGA_PLANAR=1`): guard IR loads/stores on 0xA0000..0xB0000.
     vga_planar: bool,
+    /// Fail translation on any IR-refused function (`--strict-ir` / `TC_IR_STRICT=1`).
+    strict_ir: bool,
     /// Function mode: indirect call site -> the targets it gets guarded direct calls for
     /// (guards.rs).
     call_guards: HashMap<u32, Vec<u32>>,
@@ -1027,6 +1029,9 @@ pub struct CodeGen<'a> {
     /// 32-bit Windows functions lowered to IR in this module: on x86-64 they use the shared
     /// `tcir_enter` table instead of per-function `f_X` / `tcc_X` wrappers.
     ir_lowered: std::collections::HashSet<u32>,
+    /// Functions IR mode refused to lower (F1 / R4): dispatched to `runtime::interp_api::refused`
+    /// instead of generating a Rust-mode body.
+    ir_refused: std::collections::HashSet<u32>,
     /// Generated `#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]` `FUNCS`
     /// expression built by `finish_ir`.
     ir_funcs_native: Option<String>,
@@ -1095,6 +1100,7 @@ impl<'a> CodeGen<'a> {
             returns_flags: None,
             ir_call_flags: None,
             vga_planar: state.vga_planar,
+            strict_ir: state.strict_ir,
             call_guards: if functions {
                 guards::load()
             } else {
@@ -1134,6 +1140,7 @@ impl<'a> CodeGen<'a> {
             barrier_heads: Default::default(),
             ir_select: tcir::selection(),
             ir_lowered: Default::default(),
+            ir_refused: Default::default(),
             ir_funcs_native: None,
             iat_builtins: Default::default(),
             wrong: Default::default(),
@@ -1981,8 +1988,19 @@ regs.esp = {stack_pointer:#x};
                                         Self::ir_blockers(f, blocks, self.module.is_flat_dos()),
                                     );
                                 }
-                                if self.module.is_flat_dos() {
-                                    refused.add(f, blocks, (why, at));
+                                if why != "hooked" {
+                                    refused.add(f, blocks, (why, at), self.module.is_flat_dos());
+                                    match at {
+                                        Some((a, m)) => log::warn!(
+                                            "tc IR: function {:x} refused ({why} at {a:x} {m:?}): running in interpreter",
+                                            f.entry
+                                        ),
+                                        None => log::warn!(
+                                            "tc IR: function {:x} refused ({why}): running in interpreter",
+                                            f.entry
+                                        ),
+                                    }
+                                    self.ir_refused.insert(f.entry);
                                 }
                                 ir.unlowered.push((f.entry, why, at));
                                 None
@@ -2048,6 +2066,9 @@ regs.esp = {stack_pointer:#x};
                 self.gen_ir_wrapper(f, &part, leaf);
                 // Under their own key, not the last Rust function's (issue 2435).
                 *self.struct_stats.entry("ir").or_default() += 1;
+            } else if self.ir_refused.contains(&f.entry) {
+                self.gen_ir_refused_wrapper(f);
+                *self.struct_stats.entry("interp").or_default() += 1;
             } else {
                 static_fpu += self.gen_function(f, &part, blocks, &ret_depths) as usize;
                 *self.struct_stats.entry(self.struct_last).or_default() += 1;
@@ -2168,8 +2189,12 @@ regs.esp = {stack_pointer:#x};
                 }
             }
             self.finish_ir(outdir, &ir, &part, target())?;
-            // After the reports (ir/unlowered.txt).
-            if let Some(e) = refused.error() {
+            // After the reports (ir/unlowered.txt). With --strict-ir / TC_IR_STRICT=1, any
+            // refused function is a build error; without it, refused functions run in the
+            // interpreter (F1 / R4 / R14).
+            if self.strict_ir
+                && let Some(e) = refused.error()
+            {
                 bail!("{e}");
             }
             boundaries.push(self.buf.len());
@@ -2236,6 +2261,8 @@ regs.esp = {stack_pointer:#x};
             let f = if lowered.contains(owner) && !self.is_portable_entry(*addr) {
                 dropped += 1;
                 "runtime::interp_api::dropped".to_string()
+            } else if self.ir_refused.contains(owner) {
+                "runtime::interp_api::refused".to_string()
             } else {
                 Self::func_name(*owner)
             };
@@ -2340,13 +2367,17 @@ regs.esp = {stack_pointer:#x};
         // setjmp, stack-switch, taken/SEH/C++, whole, step, and Wasm outermost loop-header /
         // recursive entries are kept explicitly.
         let returns = crate::calls::X86_64.resumes_at_returns;
+        let dos = self.module.is_flat_dos();
         let steps = self.ir_steps.filter(|_| Steps::apply_to(self.module));
         let leaves = |ins: &[crate::Instr], k: usize| {
             let prev = k.checked_sub(1).map(|p| &ins[p].iced);
-            if steps.is_some_and(|s| s.comes_back(&ins[k].iced, prev)) {
+            if steps.is_some_and(|s| s.comes_back(&ins[k].iced, prev, dos)) {
                 kept::Leaves::Step
-            } else if crate::front::tcfn::is_trap(&ins[k].iced)
-                || !matches!(self.smc_emit(ins, k), smc::SiteEmit::None)
+            } else if (if dos {
+                crate::front::tcfn::is_trap_dos(&ins[k].iced)
+            } else {
+                crate::front::tcfn::is_trap(&ins[k].iced)
+            }) || !matches!(self.smc_emit(ins, k), smc::SiteEmit::None)
             {
                 kept::Leaves::Interpreter
             } else {
@@ -2361,6 +2392,16 @@ regs.esp = {stack_pointer:#x};
             returns,
             &leaves,
         )
+    }
+
+    /// Function mode, TC_IR (F1 / R4): a function IR mode refused runs in the interpreter instead
+    /// of emitting a Rust-mode body. Its blocks map to `runtime::interp_api::refused` in `FUNCS`,
+    /// and this wrapper serves direct `@tcc_X` and export calls.
+    fn gen_ir_refused_wrapper(&mut self, f: &func::Func) {
+        let name = Self::func_name(f.entry);
+        self.line(format!(
+            "pub fn {name}(ctx: &mut Context, entry: u32) -> u32 {{ runtime::interp_api::refused(ctx, entry) }}\n"
+        ));
     }
 
     /// Whether the function dispatch has for block `pc` can be entered there on native x86-64.

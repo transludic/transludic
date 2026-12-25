@@ -147,6 +147,10 @@ struct Args {
     /// against runtime's vga_planar feature (also TC_VGA_PLANAR=1)
     #[argh(switch)]
     vga_planar: bool,
+    /// turn any IR-refused function into a translation error instead of falling back to the
+    /// interpreter (also TC_IR_STRICT=1)
+    #[argh(switch)]
+    strict_ir: bool,
     /// with --layout: write a report of the program's unimplemented and stub imports and
     /// whether its code reaches them (<layout stem>.txt and .json) to this directory and exit
     /// (--exe is ignored; see tc/src/stubreport.rs)
@@ -169,6 +173,8 @@ fn run() -> anyhow::Result<()> {
 
     state.vga_planar =
         args.vga_planar || std::env::var("TC_VGA_PLANAR").is_ok_and(|v| !v.is_empty() && v != "0");
+    state.strict_ir =
+        args.strict_ir || std::env::var("TC_IR_STRICT").is_ok_and(|v| !v.is_empty() && v != "0");
     if let Some(path) = &args.symbols_csv {
         state.load_symbols(std::fs::File::open(path)?)?;
     }

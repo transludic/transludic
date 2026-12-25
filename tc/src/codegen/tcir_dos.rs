@@ -1,8 +1,7 @@
-//! A DOS module in IR mode is lowered whole or not at all (deusex-web issue 2852): its code has
-//! no interpreter fallback, so what tc can't lower is an error of the translation, which names
-//! every place at once: the instruction, its address and its function. (Code the program
-//! rewrites at run time into bytes tc doesn't know is the one exception, at the sites smc.rs
-//! finds: runtime smc_miss.rs.)
+//! Collecting and reporting functions that tc IR mode refused to lower (F1 / R4 / R14): names
+//! every place at once (instruction, address, function, and reason). With `--strict-ir` /
+//! `TC_IR_STRICT=1`, any refusal turns into a translation error; without it, refused 32-bit
+//! Windows and flat-DOS functions run in the interpreter instead of emitting a Rust body.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -27,6 +26,7 @@ impl Refused {
         f: &Func,
         blocks: &HashMap<u32, Block>,
         (why, at): (&'static str, Option<(u32, Mnemonic)>),
+        dos: bool,
     ) {
         let Some((at, mnemonic)) = at else {
             self.whole.entry(why).or_default().insert(f.entry);
@@ -42,20 +42,26 @@ impl Refused {
             .collect();
         let refs: Vec<(u32, &[iced_x86::Instruction])> =
             code.iter().map(|(b, v)| (*b, &v[..])).collect();
-        let mut all: BTreeMap<u32, &'static str> = front::tcfn::blockers_dos(&refs)
-            .into_iter()
-            .map(|r| (r.at, r.why))
-            .collect();
+        let mut all: BTreeMap<u32, &'static str> = if dos {
+            front::tcfn::blockers_dos(&refs)
+                .into_iter()
+                .map(|r| (r.at, r.why))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         let mut text: HashMap<u32, (Mnemonic, String)> = HashMap::new();
         for i in code.iter().flat_map(|(_, is)| is) {
             text.insert(i.ip32(), (i.mnemonic(), i.to_string()));
-            let why = if super::tcir::vector_unsupported(i) {
-                Some("mmx/sse")
-            } else {
-                super::tcir::untested(i, true)
-            };
-            if let Some(why) = why {
-                all.entry(i.ip32()).or_insert(why);
+            if dos {
+                let why = if super::tcir::vector_unsupported(i) {
+                    Some("mmx/sse")
+                } else {
+                    super::tcir::untested(i, true)
+                };
+                if let Some(why) = why {
+                    all.entry(i.ip32()).or_insert(why);
+                }
             }
         }
         // A reason that is none of its instructions' own (another version of a rewritten one,
@@ -126,9 +132,7 @@ impl Refused {
         if self.places.is_empty() && self.whole.is_empty() {
             return None;
         }
-        let mut out = String::from(
-            "tc IR: this DOS module has code tc doesn't lower, and DOS code has no fallback:",
-        );
+        let mut out = String::from("tc IR: refused functions (strict IR mode):");
         for (f, a, what, why) in &self.places {
             out += &format!("\n  {what} at {a:x} in function {f:x}: {why}");
         }
