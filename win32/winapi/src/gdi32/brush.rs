@@ -241,6 +241,14 @@ pub fn CreateBrushIndirect(ctx: &mut Context, plbrush: u32) -> HGDIOBJ {
     }
 }
 
+/// Wine: dlls/gdi32/dc.c FixBrushOrgEx: since Windows 2000 this is a no-op returning FALSE
+/// without modifying `*lppt` or the DC's brush origin.
+#[win32_derive::dllexport]
+pub fn FixBrushOrgEx(_ctx: &mut Context, _hdc: HDC, _x: i32, _y: i32, _lppt: u32) -> bool {
+    crate::wine_noop!("dlls/gdi32/dc.c FixBrushOrgEx");
+    false
+}
+
 /// Wine: dlls/win32u/gdiobj.c NtGdiUnrealizeObject: TRUE for any GDI object (brushes and the
 /// others have nothing to reset here: Wine's brush funcs have no pUnrealizeObject), FALSE for
 /// an unknown handle, NULL included, with the last error left alone. A palette's mapping is

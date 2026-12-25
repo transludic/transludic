@@ -176,6 +176,8 @@ mod tests_ddraw_dc_pitch;
 #[cfg(test)]
 mod tests_dib_pal_colors;
 #[cfg(test)]
+mod tests_fix_brush_org;
+#[cfg(test)]
 mod tests_gdifix;
 #[cfg(test)]
 mod tests_get_pixel;
