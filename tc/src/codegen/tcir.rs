@@ -1422,7 +1422,7 @@ impl CodeGen<'_> {
         let cfg = if dos {
             ""
         } else {
-            "#[cfg(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")))]\n"
+            "#[cfg(any(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")), tcir_checked_depth))]\n"
         };
         self.line(format!(
             "{cfg}unsafe extern \"C-unwind\" {{ fn t_{e:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u64; }}\n\
@@ -1673,7 +1673,7 @@ impl CodeGen<'_> {
                 ir_funcs_native = Some(expr);
                 if !use_layout_iat && let Some(sym) = &iat_table_sym {
                     self.line(format!(
-                        "#[cfg(any(target_arch = \"x86_64\", target_arch = \"aarch64\"))]\n#[unsafe(no_mangle)]\n#[allow(non_upper_case_globals)]\npub static {sym}: [ContFn; {}] = [{}];",
+                        "#[cfg(all(any(target_arch = \"x86_64\", target_arch = \"aarch64\"), not(tcir_checked_depth)))]\n#[unsafe(no_mangle)]\n#[allow(non_upper_case_globals)]\npub static {sym}: [ContFn; {}] = [{}];",
                         iat_fns.len(),
                         iat_fns.join(", ")
                     ));
@@ -1723,7 +1723,7 @@ impl CodeGen<'_> {
         let non_native = if dos {
             ""
         } else {
-            "#[cfg(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")))]\n"
+            "#[cfg(any(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")), tcir_checked_depth))]\n"
         };
         for pc in checked {
             let name = Self::func_name(pc);
@@ -1753,7 +1753,7 @@ impl CodeGen<'_> {
         for o in called.into_inner() {
             let name = Self::func_name(o);
             let cfg = if !dos && self.ir_lowered.contains(&o) {
-                "#[cfg(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")))]\n"
+                "#[cfg(any(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")), tcir_checked_depth))]\n"
             } else {
                 ""
             };

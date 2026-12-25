@@ -665,9 +665,10 @@ fn shared_entry_omits_x86_64_wrappers_and_keeps_mixed_and_wasm() {
     assert!(port_0.contains("define dso_local i64 @t_1000("), "{port_0}");
     assert!(wasm_0.contains("define dso_local i64 @t_1000("), "{wasm_0}");
 
-    // Generated Rust: lowered `f_1000`/`f_1010` and `tcc_1010` are gated out on x86-64/ARM64,
-    // while mixed Rust-mode callee `tcc_1020` stays unconditional.
-    let non_native = "#[cfg(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")))]\n";
+    // Generated Rust: lowered `f_1000`/`f_1010` and `tcc_1010` are gated out on x86-64/ARM64
+    // unless `TCIR_CHECKED_DEPTH=1` (`cfg(tcir_checked_depth)`) selects portable `.ll`, while
+    // mixed Rust-mode callee `tcc_1020` stays unconditional.
+    let non_native = "#[cfg(any(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")), tcir_checked_depth))]\n";
     assert!(
         cg.buf.contains(&format!("{non_native}pub fn f_1000(")),
         "{}",

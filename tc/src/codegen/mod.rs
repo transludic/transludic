@@ -2189,8 +2189,8 @@ regs.esp = {stack_pointer:#x};
             let portable = crate::tables::code_map(&rows, "FuncFn", image)
                 .map_err(|e| anyhow!("FUNCS: {e}"))?;
             self.line(format!(
-                "#[cfg(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")))]\nconst FUNCS: runtime::CodeMap<FuncFn> = {portable};\n\
-                 #[cfg(any(target_arch = \"x86_64\", target_arch = \"aarch64\"))]\nconst FUNCS: runtime::CodeMap<FuncFn> = {ir_funcs};\n"
+                "#[cfg(any(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")), tcir_checked_depth))]\nconst FUNCS: runtime::CodeMap<FuncFn> = {portable};\n\
+                 #[cfg(all(any(target_arch = \"x86_64\", target_arch = \"aarch64\"), not(tcir_checked_depth)))]\nconst FUNCS: runtime::CodeMap<FuncFn> = {ir_funcs};\n"
             ));
         } else {
             self.code_map("FUNCS", "FuncFn", &rows)?;

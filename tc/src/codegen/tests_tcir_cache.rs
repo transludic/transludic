@@ -772,6 +772,18 @@ fn sse_variant_selected_by_build_target() {
             [d.join("t_1000.ll-aarch64"), d.join("t_4000.ll")]
         );
     }
+    // H3: TCIR_CHECKED_DEPTH=1 (`checked = true`) selects portable `.ll` on both x86-64 and ARM64.
+    for target in [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+    ] {
+        assert_eq!(
+            super::tcir_build::module_sources_with(&d, target, true),
+            [d.join("t_1000.ll"), d.join("t_4000.ll")],
+            "TCIR_CHECKED_DEPTH=1 must select portable .ll for {target}"
+        );
+    }
     std::fs::remove_dir_all(d).unwrap();
 }
 

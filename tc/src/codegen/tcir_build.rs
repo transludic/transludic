@@ -1100,16 +1100,23 @@ fn version(tool: &Path) -> String {
 /// Select before hashing. Both variants have the same object filename,
 /// and every cross build still sees the portable source by default.
 pub fn module_sources(dir: &Path, target: &str) -> Vec<PathBuf> {
+    let checked = std::env::var("TCIR_CHECKED_DEPTH").is_ok_and(|v| v == "1");
+    module_sources_with(dir, target, checked)
+}
+
+/// Like `module_sources`, with `checked` (`TCIR_CHECKED_DEPTH=1`) passed explicitly so tests can
+/// check both modes for x86-64 and ARM64 without mutating process environment variables.
+pub fn module_sources_with(dir: &Path, target: &str, checked: bool) -> Vec<PathBuf> {
     let mut lls = Vec::new();
     let mut native = HashSet::new();
     // TCIR_CHECKED_DEPTH=1 builds keep the checked depth-counter path (for ucdiff / finite
-    // THESEUS_MAX_DEPTH runs) by selecting the portable checked `.ll` modules.
-    let checked = std::env::var("TCIR_CHECKED_DEPTH").is_ok_and(|v| v == "1");
+    // THESEUS_MAX_DEPTH runs) by selecting the portable checked `.ll` modules on both x86-64 and
+    // ARM64 (paired with `cargo:rustc-cfg=tcir_checked_depth` so generated Rust matches).
     let variant = if target.starts_with("wasm32-") {
         "ll-wasm32"
     } else if target.starts_with("x86_64-") && !checked {
         "ll-x86_64"
-    } else if is_aarch64(target) {
+    } else if is_aarch64(target) && !checked {
         "ll-aarch64"
     } else {
         ""
@@ -1140,6 +1147,10 @@ fn main() {
     let out = PathBuf::from(env("OUT_DIR"));
     let target = env("TARGET");
     println!("cargo:rerun-if-changed=ir");
+    println!("cargo:rustc-check-cfg=cfg(tcir_checked_depth)");
+    if std::env::var("TCIR_CHECKED_DEPTH").is_ok_and(|v| v == "1") {
+        println!("cargo:rustc-cfg=tcir_checked_depth");
+    }
     for v in [
         // Target CPU and feature flags determine CARGO_CFG_TARGET_FEATURE.
         // Re-evaluate it before choosing cached objects after a flag change.
