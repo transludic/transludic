@@ -207,6 +207,8 @@ mod tests_exttextout_pdy;
 #[cfg(test)]
 mod tests_fix_brush_org;
 #[cfg(test)]
+mod tests_font_conformance;
+#[cfg(test)]
 mod tests_gdifix;
 #[cfg(test)]
 mod tests_get_pixel;

@@ -726,7 +726,12 @@ fn textmetric_a(tm: &TextMetric) -> Vec<u8> {
     let w = textmetric_w(tm);
     let mut v = w.get(..44).unwrap_or_default().to_vec();
     let (first, last) = if tm.charset == font::SYMBOL_CHARSET {
-        (0x1e, 0xff)
+        let last = if tm.ansi_last_char != 0 {
+            tm.ansi_last_char
+        } else {
+            0xff
+        };
+        (0x1e, last)
     } else if tm.pitch_and_family & 0x04 != 0 {
         // TMPF_TRUETYPE
         (
@@ -1425,6 +1430,7 @@ pub fn GetGlyphOutlineW(
     let ch = uChar & 0xffff;
     enum Out {
         Error,
+        BitmapFont,
         Metrics(font::GlyphInfo),
         /// A bitmap's size and, when it was drawn, its bytes; a glyph without one (needed 0)
         /// is an error when there's a buffer.
@@ -1433,6 +1439,11 @@ pub fn GetGlyphOutlineW(
         Outline(font::GlyphInfo, Vec<u8>),
     }
     let out = with_face(hdc, |r, f| {
+        // Wine: dlls/gdi32/tests/font.c test_bitmap_font_metrics: GetGlyphOutline fails on
+        // raster/bitmap fonts with GDI_ERROR / ERROR_CAN_NOT_COMPLETE.
+        if r.bitmap.is_some() {
+            return Out::BitmapFont;
+        }
         let Some(f) = f else { return Out::Error };
         let g = if by_index {
             match r.glyph_for_index(f, ch) {
@@ -1467,6 +1478,10 @@ pub fn GetGlyphOutlineW(
     });
     let (info, ret) = match out {
         None | Some(Out::Error) => return GDI_ERROR,
+        Some(Out::BitmapFont) => {
+            crate::kernel32::set_last_error(1003); // ERROR_CAN_NOT_COMPLETE
+            return GDI_ERROR;
+        }
         Some(Out::Metrics(info)) => (info, 1),
         Some(Out::Bitmap(info, needed, bits)) => {
             let needed = u32::try_from(needed).unwrap_or(u32::MAX);
