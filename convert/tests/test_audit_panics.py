@@ -108,6 +108,17 @@ class Audit(unittest.TestCase):
         os.rename(os.path.join(self.dir, "x"), os.path.join(self.dir, "src/generated"))
         self.assertIn("6 sites", self.audit(where="src/generated")[1])
 
+    def test_a_module_split_in_parts_is_read_whole_from_either_folder(self):
+        self.write("src/lib.rs", "mod generated;\n")
+        self.write("src/generated.rs", "mod part_0;\n" + UD2)
+        self.write("src/generated/part_0.rs", "ctx.cpuid();\n" + REFUSED)
+        for where in ("src", "src/generated"):
+            self.assertIn("5 sites, 5 kinds; cpu reported: FPU", self.audit(where=where)[1])
+
+    def test_a_folder_with_no_translation_is_an_error(self):
+        self.write("src/lib.rs", "mod generated;\n")
+        self.assertEqual(self.audit()[0], 2)
+
     def test_ignored_addresses(self):
         self.ir()
         self.write("ignore", "40101b  # data\n401023\n401033\n401062\n")

@@ -5,7 +5,7 @@ timer's KillTimer still a todo!()).
 
 Usage: audit-panics.py <generated dir> [--builtins <builtins.rs>] [--winapi <winapi src>]
                        [--ignore <file>]
-  <generated dir>  tc's output, the directory of generated *.rs (e.g. out/foo/src/generated).
+  <generated dir>  tc's output, the directory of generated *.rs (e.g. out/foo/src, or out/foo/src/generated).
                    A crate translated in IR mode (TC_IR) has its functions in out/foo/ir, which
                    is read too
   --builtins       the program's builtins table (tc --emit-builtins): adds sections 2 and 3
@@ -32,8 +32,8 @@ Usage: audit-panics.py <generated dir> [--builtins <builtins.rs>] [--winapi <win
    Most panic only for an unusual argument; read the line.
 
 Exits 1 if any ungated instruction is left, so a build script can stop on it, and 2 if there is
-nothing to audit or a file is missing. (Any other status, or no report, is a crash; a caller that
-goes on after 1 tells them apart by the report's last line, "audit: done".) Mnemonics are
+nothing to audit or a file is missing. (Python's own status for a crash is 1 too, with a message
+on stderr; the audit itself writes nothing there.) Mnemonics are
 iced-x86's names. The gated tables are by name, so an instruction missing from them is reported
 as ungated: on the safe side.
 """
@@ -159,7 +159,11 @@ def main():
             if line:
                 ignore.add(int(line, 16))
 
-    files = sorted(args.generated.glob("*.rs"))
+    # A large module's code is in src/generated/part_*.rs, a small one's (and the tables) in
+    # src/generated.rs.
+    src = args.generated.resolve()
+    src = src.parent if src.name == "generated" else src
+    files = [f for f in (src / "generated.rs", *sorted(src.glob("generated/*.rs"))) if f.is_file()]
     if not files:
         fail(f"{args.generated}: no generated *.rs")
     sites = {}  # address: mnemonic
@@ -174,9 +178,7 @@ def main():
                 rewritten.add(int(a, 16))
             else:
                 sites[int(a, 16)] = gap_mnemonic(what)
-    # The crate's folder: above src/, or above src/generated/.
-    crate = args.generated.resolve()
-    crate = crate.parent.parent if crate.name == "generated" else crate.parent
+    crate = src.parent
     lowered = None
     if (crate / "ir").is_dir():
         lowered, unlowered, traps, ir_cpuids = read_ir(crate / "ir")
@@ -262,7 +264,6 @@ def main():
         print(f"3. imported winapi functions that can panic: {len(hits)} of {len(pairs)}")
         print("\n".join(hits) or "     none")
 
-    print(f"audit: done, {sum(ungated.values())} ungated")
     sys.exit(1 if ungated else 0)
 
 
