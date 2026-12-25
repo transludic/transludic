@@ -172,24 +172,189 @@ fn holding() -> bool {
     !parallel() || DEPTH.get() > 0
 }
 
+/// Debug/test per-thread lock-rank DAG checker (THREADING-PLAN.md §2.2 & §2.4).
+///
+/// Enforces a strict acyclic lock hierarchy in debug and test builds, panicking immediately on
+/// any lock-order inversion or when a subsystem lock of rank >= 30 is held across a guest
+/// callback or wait boundary. Zero-cost no-op in release builds.
+pub mod lock_audit {
+    use std::ops::{Deref, DerefMut};
+    use std::sync::MutexGuard;
+
+    /// `program::LOADER` (recursive).
+    pub const LOADER: u8 = 10;
+    /// `gil::enter` / `WINAPI_GIL` (recursive).
+    pub const WINAPI_GIL: u8 = 20;
+    /// `user32::State` / `ddraw::State`.
+    pub const USER32_DDRAW: u8 = 30;
+    /// `d3d*` / `opengl32` / `gdi32` / `dsound` / `winmm`.
+    pub const D3D_GDI_AUDIO: u8 = 35;
+    /// `kernel32::STATE`.
+    pub const KERNEL32: u8 = 40;
+    /// `kernel32::file` handle/open state.
+    pub const FILE: u8 = 45;
+    /// `heap::owner::Shell`.
+    pub const HEAP_SHELL: u8 = 50;
+    /// `kernel32::MAPPINGS` / `heap::POOL` / `kernel32::vprot`.
+    pub const MAPPINGS_POOL_VPROT: u8 = 60;
+    /// Leaf telemetry/wait locks (`SIGNALS`, `TRACE`, `FAKED`, etc.).
+    pub const LEAF: u8 = 70;
+
+    #[cfg(any(debug_assertions, test))]
+    mod imp {
+        use super::{LOADER, USER32_DDRAW, WINAPI_GIL};
+        use std::cell::RefCell;
+
+        thread_local! {
+            static HELD_RANKS: RefCell<Vec<(u8, &'static str)>> = const { RefCell::new(Vec::new()) };
+        }
+
+        pub struct Guard {
+            rank: u8,
+            name: &'static str,
+        }
+
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = HELD_RANKS.try_with(|held| {
+                    let mut held = held.borrow_mut();
+                    if let Some(i) = held
+                        .iter()
+                        .rposition(|&(r, n)| r == self.rank && n == self.name)
+                    {
+                        held.remove(i);
+                    }
+                });
+            }
+        }
+
+        /// Push a lock acquisition onto this thread's held-rank stack.
+        /// Panics on any rank inversion (strictly monotone `rank > max_held`, allowing recursive
+        /// `LOADER` (10) and `WINAPI_GIL` (20)).
+        pub fn push(rank: u8, name: &'static str) -> Guard {
+            HELD_RANKS.with(|held| {
+                let mut held = held.borrow_mut();
+                if let Some((top_rank, top_name)) = held.iter().copied().max_by_key(|&(r, _)| r) {
+                    let recursive = (rank == LOADER || rank == WINAPI_GIL) && rank == top_rank;
+                    assert!(
+                        rank > top_rank || recursive,
+                        "lock_audit: rank inversion acquiring {name} (rank {rank}) while holding \
+                         {top_name} (rank {top_rank}); held={held:?}"
+                    );
+                }
+                held.push((rank, name));
+            });
+            Guard { rank, name }
+        }
+
+        /// Push the cooperative `program::LOADER` lock (rank 10), whose acquisition runs through
+        /// `gil::wait_until` (dropping `WINAPI_GIL` if contended). Allowed while holding
+        /// `LOADER` (10) or `WINAPI_GIL` (20), but panics if any rank >= 30 lock is held.
+        pub fn push_loader(name: &'static str) -> Guard {
+            HELD_RANKS.with(|held| {
+                let mut held = held.borrow_mut();
+                if let Some((r, n)) = held.iter().copied().find(|&(r, _)| r >= USER32_DDRAW) {
+                    panic!(
+                        "lock_audit: rank inversion acquiring {name} (rank {LOADER}) while \
+                         holding {n} (rank {r}); held={held:?}"
+                    );
+                }
+                held.push((LOADER, name));
+            });
+            Guard { rank: LOADER, name }
+        }
+
+        /// Assert that no subsystem lock of rank >= 30 is held at a guest-callback or wait
+        /// boundary.
+        pub fn assert_none_held(site: &'static str) {
+            let _ = HELD_RANKS.try_with(|held| {
+                let held = held.borrow();
+                if let Some((r, n)) = held.iter().copied().find(|&(r, _)| r >= USER32_DDRAW) {
+                    panic!("lock_audit: lock {n} (rank {r}) held across {site}; held={held:?}");
+                }
+            });
+        }
+    }
+
+    #[cfg(not(any(debug_assertions, test)))]
+    mod imp {
+        pub struct Guard;
+
+        #[inline(always)]
+        pub fn push(_rank: u8, _name: &'static str) -> Guard {
+            Guard
+        }
+
+        #[inline(always)]
+        pub fn push_loader(_name: &'static str) -> Guard {
+            Guard
+        }
+
+        #[inline(always)]
+        pub fn assert_none_held(_site: &'static str) {}
+    }
+
+    pub use imp::{Guard, assert_none_held, push, push_loader};
+
+    /// A `MutexGuard` paired with a `lock_audit::Guard` (zero-sized in release builds).
+    /// Drops the mutex guard before popping the audit rank.
+    pub struct RankedMutexGuard<T: 'static> {
+        guard: MutexGuard<'static, T>,
+        _audit: Guard,
+    }
+
+    impl<T: 'static> RankedMutexGuard<T> {
+        #[inline(always)]
+        pub fn new(guard: MutexGuard<'static, T>, audit: Guard) -> Self {
+            Self {
+                guard,
+                _audit: audit,
+            }
+        }
+    }
+
+    impl<T: 'static> Deref for RankedMutexGuard<T> {
+        type Target = T;
+
+        #[inline(always)]
+        fn deref(&self) -> &T {
+            &self.guard
+        }
+    }
+
+    impl<T: 'static> DerefMut for RankedMutexGuard<T> {
+        #[inline(always)]
+        fn deref_mut(&mut self) -> &mut T {
+            &mut self.guard
+        }
+    }
+}
+
 /// Parallel mode: winapi entered (a builtin's wrapper), the lock held until the guard drops.
 /// Nothing in turn mode.
 /// `name`: the builtin's, for THESEUS_THREAD_STATS's table of the longest holds and waits.
 #[must_use]
-pub struct Enter(Option<&'static str>);
+pub struct Enter {
+    name: Option<&'static str>,
+    _audit: lock_audit::Guard,
+}
 
 #[inline]
 pub fn enter(name: &'static str) -> Enter {
+    let audit = lock_audit::push(lock_audit::WINAPI_GIL, name);
     if !parallel() {
         held::event(held::ENTER);
-        return Enter(None);
+        return Enter {
+            name: None,
+            _audit: audit,
+        };
     }
-    enter_parallel(name)
+    enter_parallel(name, audit)
 }
 
 // Keep the lock and statistics code out of every generated builtin wrapper.
 #[inline(never)]
-fn enter_parallel(name: &'static str) -> Enter {
+fn enter_parallel(name: &'static str, audit: lock_audit::Guard) -> Enter {
     let d = DEPTH.get();
     if d == 0 {
         LOCKS.fetch_add(1, Ordering::Relaxed);
@@ -199,7 +364,10 @@ fn enter_parallel(name: &'static str) -> Enter {
         lock_stats::waited(name, lock_stats::now().saturating_sub(t0));
     }
     DEPTH.set(d.saturating_add(1));
-    Enter(Some(name))
+    Enter {
+        name: Some(name),
+        _audit: audit,
+    }
 }
 
 impl Drop for Enter {
@@ -208,7 +376,7 @@ impl Drop for Enter {
     /// In parallel mode, the outermost builtin's return lets go of the lock.
     #[inline(always)]
     fn drop(&mut self) {
-        if let Some(name) = self.0 {
+        if let Some(name) = self.name {
             leave_parallel(name);
         } else {
             held::event(held::RETURN);
@@ -654,6 +822,7 @@ pub(crate) mod thread_waits {
 /// Parallel mode: winapi runs guest code (runtime's guest hook): let go of the lock, returning
 /// the depth to restore.
 fn guest_enter() -> u32 {
+    lock_audit::assert_none_held("gil::guest_enter");
     let d = DEPTH.get();
     if d > 0 {
         DEPTH.set(0);
@@ -747,12 +916,39 @@ pub fn owns_turn() -> bool {
 /// Parallel mode: winapi state reached by a guest thread without the lock (an entry into
 /// winapi that bypasses the builtins' wrappers). Logged the first few times per `what`, with
 /// where from, then counted (THESEUS_THREAD_STATS).
+///
+/// In debug/test builds with `THESEUS_STRICT_LOCKS=1`, panics immediately if a guest thread
+/// reaches protected state without `owns_turn()` (including inside `gil::blocking` or in parallel
+/// mode without the winapi lock).
 #[inline]
 pub fn check_held(what: &'static str) {
+    #[cfg(any(debug_assertions, test))]
+    if GUEST.get() && !ACQUIRING.get() && !owns_turn() {
+        check_held_strict(what);
+    }
     if !parallel() || OWN.get() || !GUEST.get() || ACQUIRING.get() {
         return;
     }
     check_held_report(what);
+}
+
+#[cfg(any(debug_assertions, test))]
+#[cold]
+#[inline(never)]
+fn check_held_strict(what: &'static str) {
+    if envvar::var("THESEUS_STRICT_LOCKS").as_deref() == Ok("1") {
+        let bt = std::backtrace::Backtrace::force_capture().to_string();
+        let frames: Vec<&str> = bt
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.contains("winapi::") && !l.contains("gil::check_held"))
+            .take(6)
+            .collect();
+        panic!(
+            "THESEUS_STRICT_LOCKS: {what} reached without owns_turn(): {}",
+            frames.join(" <- ")
+        );
+    }
 }
 
 #[cold]
@@ -1132,6 +1328,7 @@ pub fn threaded() -> bool {
 /// deterministic turns `f` doesn't block: the virtual clock's sleeps return at once. It runs,
 /// then the turn goes round.)
 pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    lock_audit::assert_none_held("gil::blocking");
     // `f` is marked on every path (`owns_turn` is false inside it), in release builds nothing.
     let f = || owner::closure(f);
     if !threaded() || !holding() {
@@ -1155,6 +1352,7 @@ pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
 /// deterministic turns, a wait for that time (other threads run meanwhile; the clock moves when
 /// all of them wait).
 pub fn sleep(ms: u32) {
+    lock_audit::assert_none_held("gil::sleep");
     if parked::on() && threaded() {
         let end = host::host().time().wrapping_add(ms);
         wait_until(Some(end), || None::<()>, || None);
@@ -1166,6 +1364,7 @@ pub fn sleep(ms: u32) {
 /// Let a thread that waits for its turn run first (Sleep(0), SwitchToThread). True if one
 /// did. One load when none waits.
 pub fn yield_now() -> bool {
+    lock_audit::assert_none_held("gil::yield_now");
     if !holding() {
         std::thread::yield_now();
         return false;
@@ -1404,6 +1603,7 @@ pub fn wait_until<T>(
     mut ready: impl FnMut() -> Option<T>,
     next_wake: impl Fn() -> Option<u32>,
 ) -> Option<T> {
+    lock_audit::assert_none_held("gil::wait_until");
     /// Deterministic turns: this thread counts as waiting until it returns.
     struct Waiting(bool);
     impl Drop for Waiting {
@@ -1973,3 +2173,7 @@ mod gil_waitacct_tests;
 #[cfg(test)]
 #[path = "gil_owns_turn_tests.rs"]
 mod gil_owns_turn_tests;
+
+#[cfg(test)]
+#[path = "gil_lock_audit_tests.rs"]
+mod gil_lock_audit_tests;

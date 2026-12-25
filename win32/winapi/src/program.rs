@@ -143,7 +143,9 @@ fn place_image(ctx: &mut Context, data: &'static ModuleData) -> bool {
 static LOADER: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 
 /// Holding the loader lock; dropping it lets go once.
-struct LoaderLock;
+struct LoaderLock {
+    _audit: crate::gil::lock_audit::Guard,
+}
 
 impl LoaderLock {
     /// Take the loader lock (again, on the thread holding it): DllMain runs guest code with the
@@ -170,7 +172,9 @@ impl LoaderLock {
             // Rechecked now and then too (a thread outside the turns doesn't signal).
             || Some(20),
         );
-        LoaderLock
+        LoaderLock {
+            _audit: crate::gil::lock_audit::push_loader("program::LOADER"),
+        }
     }
 }
 

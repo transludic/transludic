@@ -96,6 +96,7 @@ impl Shell {
             self.holder.load(Ordering::Relaxed) != thread_mark(),
             "a heap's lock taken again by the thread that holds it"
         );
+        let audit = crate::gil::lock_audit::push(crate::gil::lock_audit::HEAP_SHELL, "heap::Shell");
         // A panic under a Heap* call may leave the free list or a header half written: fail-stop,
         // as kernel32's state lock does, rather than let other threads allocate from it.
         let slot = self
@@ -108,6 +109,7 @@ impl Shell {
             slot,
             #[cfg(debug_assertions)]
             shell: self,
+            _audit: audit,
         }
     }
 
@@ -125,6 +127,7 @@ pub struct Guard {
     slot: MutexGuard<'static, Slot>,
     #[cfg(debug_assertions)]
     shell: &'static Shell,
+    _audit: crate::gil::lock_audit::Guard,
 }
 
 impl Deref for Guard {

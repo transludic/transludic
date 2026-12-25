@@ -118,7 +118,7 @@ pub use procmem::*;
 pub use profile_wine::*;
 pub use resource::*;
 pub use seh::*;
-pub use state::{Lock, State, image_base, init_state, lock, mappings, start_ns};
+pub use state::{Lock, MappingsGuard, State, image_base, init_state, lock, mappings, start_ns};
 pub use strings::*;
 pub use sync::*;
 pub use system::*;
