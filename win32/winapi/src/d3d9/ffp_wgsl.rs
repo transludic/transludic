@@ -50,6 +50,9 @@ pub mod vs {
     /// User clip planes (eye space), after the lights: a block with clip planes is this long.
     pub const CLIP: u32 = 109;
     pub const CLIP_SIZE: u32 = 115;
+    /// Blended world-view matrices 1..=3 (D3DRS_VERTEXBLEND), 4 vec4s each.
+    pub const WV_BLEND: u32 = 115;
+    pub const BLEND_SIZE: u32 = 127;
 }
 
 /// The pixel block: wgsl.rs's header (alpha reference, fog color, fog parameters), the texture
@@ -126,6 +129,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
     );
     let names = [
         (attr::POSITION, "a_pos"),
+        (attr::BLENDWEIGHT, "a_blendweight"),
         (attr::NORMAL, "a_normal"),
         (attr::PSIZE, "a_psize"),
         (attr::DIFFUSE, "a_diffuse"),
@@ -155,6 +159,12 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
         }
     };
     input(&mut s, attr::POSITION, "a_pos", "vec4f(0.0, 0.0, 0.0, 1.0)");
+    input(
+        &mut s,
+        attr::BLENDWEIGHT,
+        "a_blendweight",
+        "vec4f(0.0, 0.0, 0.0, 0.0)",
+    );
     input(
         &mut s,
         attr::NORMAL,
@@ -201,13 +211,37 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
         }
         let _ = writeln!(s, "    o.pos = d3d_fixup(clip, {pf});");
     } else {
-        let _ = writeln!(
-            s,
-            "    var ec_pos = {} * vec4f(a_pos.xyz, 1.0);
+        if k.vertex_blends > 0 {
+            let n = k.vertex_blends.min(3) as usize;
+            let _ = writeln!(s, "    var bw = a_blendweight{};", bgra(4));
+            let mut last = String::from("1.0");
+            for i in 0..n {
+                let _ = write!(last, " - bw[{i}]");
+            }
+            let _ = writeln!(s, "    bw[{n}] = {last};");
+            s.push_str("    let pos4 = vec4f(a_pos.xyz, 1.0);\n");
+            let _ = writeln!(s, "    var ec_pos = bw[0] * ({} * pos4);", mat4(vs::WV));
+            for i in 1..=n {
+                let _ = writeln!(
+                    s,
+                    "    ec_pos += bw[{i}] * ({} * pos4);",
+                    mat4(vs::WV_BLEND + 4 * (i as u32 - 1))
+                );
+            }
+            let _ = writeln!(
+                s,
+                "    o.pos = d3d_fixup({} * ec_pos, {pf});",
+                mat4(vs::PROJ)
+            );
+        } else {
+            let _ = writeln!(
+                s,
+                "    var ec_pos = {} * vec4f(a_pos.xyz, 1.0);
     o.pos = d3d_fixup({} * ec_pos, {pf});",
-            mat4(vs::WV),
-            mat4(vs::PROJ)
-        );
+                mat4(vs::WV),
+                mat4(vs::PROJ)
+            );
+        }
         // User clip planes: world-space planes carried to eye space on the CPU (the inverse
         // transpose of the view), against the eye position, as wined3d's fixed function does.
         // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader
@@ -217,13 +251,37 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
     }
     s.push_str("    var normal = vec3f(0.0);\n");
     if k.normal && !k.rhw {
-        let _ = writeln!(
-            s,
-            "    normal = mat3x3f({}.xyz, {}.xyz, {}.xyz) * a_normal.xyz;",
-            c(vs::NORMAL),
-            c(vs::NORMAL + 1),
-            c(vs::NORMAL + 2)
-        );
+        if k.vertex_blends > 0 {
+            let n = k.vertex_blends.min(3) as usize;
+            let mat3_of = |at: u32| {
+                format!(
+                    "mat3x3f({}.xyz, {}.xyz, {}.xyz)",
+                    c(at),
+                    c(at + 1),
+                    c(at + 2)
+                )
+            };
+            let _ = writeln!(
+                s,
+                "    normal = bw[0] * ({} * a_normal.xyz);",
+                mat3_of(vs::WV)
+            );
+            for i in 1..=n {
+                let _ = writeln!(
+                    s,
+                    "    normal += bw[{i}] * ({} * a_normal.xyz);",
+                    mat3_of(vs::WV_BLEND + 4 * (i as u32 - 1))
+                );
+            }
+        } else {
+            let _ = writeln!(
+                s,
+                "    normal = mat3x3f({}.xyz, {}.xyz, {}.xyz) * a_normal.xyz;",
+                c(vs::NORMAL),
+                c(vs::NORMAL + 1),
+                c(vs::NORMAL + 2)
+            );
+        }
         if k.normalize {
             s.push_str("    normal = ffp_normalize(normal);\n");
         }
@@ -422,7 +480,9 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
     }
     // provenance-end
     s.push_str("    return o;\n}\n");
-    let size = if clip != 0 {
+    let size = if k.vertex_blends > 0 && !k.rhw {
+        vs::BLEND_SIZE
+    } else if clip != 0 {
         vs::CLIP_SIZE
     } else if k.lighting && !k.rhw {
         vs::LIT_SIZE

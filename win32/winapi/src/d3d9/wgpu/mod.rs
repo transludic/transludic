@@ -2634,6 +2634,13 @@ impl Gpu {
                         }
                     }
                 }
+                if k.vertex_blends > 0 && size >= vs::BLEND_SIZE {
+                    for i in 1..=3u32 {
+                        let w = st.transforms.get(&(256 + i)).copied().unwrap_or(ident);
+                        let wv_i = gl::mat_mul(&w, &view);
+                        mat(&mut b, vs::WV_BLEND + 4 * (i - 1), &wv_i);
+                    }
+                }
                 b[vs::POINTSIZE as usize] = [
                     r[rs::POINTSIZE],
                     r[rs::POINTSIZE_MIN],

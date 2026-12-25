@@ -970,7 +970,6 @@ fn ignored_render_state(state: u32) -> Option<(&'static str, u32)> {
         // Applied by the GL backend (flat varyings), not by WebGPU.
         9 if backend::webgpu() => ("D3DRS_SHADEMODE", 2),
         128..=135 | 198..=205 => ("D3DRS_WRAPn", 0),
-        151 => ("D3DRS_VERTEXBLEND", 0),
         // Applied by the WebGPU backend (clip distances; MRT write masks), not by GL.
         152 if !backend::webgpu() => ("D3DRS_CLIPPLANEENABLE", 0),
         // Applied by the GL backend (gl_PointSize/gl_PointCoord), not by WebGPU (1px points).
@@ -10862,6 +10861,8 @@ mod tests_shader_fixes;
 mod tests_texcoord_transform;
 #[cfg(test)]
 mod tests_trace_frames;
+#[cfg(test)]
+mod tests_vertex_blend;
 
 #[cfg(test)]
 mod edge_tests_autogen;

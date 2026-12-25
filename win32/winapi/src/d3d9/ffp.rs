@@ -95,7 +95,7 @@ pub struct VsKey {
     pub normal: bool,
     pub diffuse: bool,
     pub specular: bool,
-    /// Bits: the diffuse (1) and specular (2) inputs are D3DCOLOR (B, G, R, A bytes).
+    /// Bits: diffuse (1), specular (2), and blendweight (4) inputs are D3DCOLOR (B, G, R, A).
     pub color_bgra: u8,
     /// Texture coordinate sets in the vertex, and each one's component count (1-4).
     pub tex_sets: u8,
@@ -125,6 +125,9 @@ pub struct VsKey {
     pub fog_coord: u8,
     pub range_fog: bool,
     pub point_size: bool,
+    /// D3DRS_VERTEXBLEND weight count (0 = disabled/0weights, 1..=3 = 1..=3 weights across
+    /// WORLDMATRIX(0..=vertex_blends)).
+    pub vertex_blends: u8,
     /// User clip planes enabled (bit per plane; WebGPU only, ffp_wgsl.rs).
     pub clip: u8,
 }
@@ -246,14 +249,14 @@ pub fn vertex(k: &VsKey) -> String {
     s.push_str(glsl::POSITION_FIXUP);
     s.push_str(glsl::VARYINGS_OUT);
     s.push_str(
-        "in vec4 a_pos;\nin vec3 a_normal;\nin vec4 a_diffuse;\nin vec4 a_specular;\nin float a_psize;\n",
+        "in vec4 a_pos;\nin vec4 a_blendweight;\nin vec3 a_normal;\nin vec4 a_diffuse;\nin vec4 a_specular;\nin float a_psize;\n",
     );
     for i in 0..k.tex_sets.min(8) {
         let _ = writeln!(s, "in vec4 a_tex{i};");
     }
     // provenance: wine-port dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (lines 9268-9271) (LGPL-2.1-or-later)
     s.push_str(
-        "uniform mat4 u_wv;\nuniform mat4 u_proj;\nuniform mat3 u_normalmat;\nuniform mat4 u_texmat[8];
+        "uniform mat4 u_wv;\nuniform mat4 u_wv_blend[3];\nuniform mat4 u_proj;\nuniform mat3 u_normalmat;\nuniform mat4 u_texmat[8];
 uniform vec4 u_screen;
 uniform vec4 u_mat_diffuse;\nuniform vec4 u_mat_ambient;\nuniform vec4 u_mat_specular;\nuniform vec4 u_mat_emissive;
 uniform float u_mat_power;\nuniform vec4 u_ambient;
@@ -291,6 +294,28 @@ void main() {
             s.push_str("    clip.z = max(min(clip.z, clip.w), 0.0);\n");
         }
         s.push_str("    gl_Position = d3d_fixup(clip);\n");
+    } else if k.vertex_blends > 0 {
+        // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (vertexblends).
+        let n = k.vertex_blends.min(3) as usize;
+        let _ = writeln!(s, "    vec4 bw = a_blendweight{};", bgra(4));
+        let mut last = String::from("1.0");
+        for i in 0..n {
+            let _ = write!(last, " - bw[{i}]");
+        }
+        let _ = writeln!(s, "    bw[{n}] = {last};");
+        s.push_str("    vec4 pos4 = vec4(a_pos.xyz, 1.0);\n");
+        s.push_str("    vec4 ec_pos = bw[0] * (u_wv * pos4);\n");
+        for i in 1..=n {
+            let bi = i - 1;
+            let _ = writeln!(s, "    ec_pos += bw[{i}] * (u_wv_blend[{bi}] * pos4);");
+        }
+        s.push_str(
+            "    vec4 d3d_clip = u_proj * ec_pos;
+    gl_Position = d3d_fixup(d3d_clip);
+    float d3d_ez = ec_pos.z;
+    ec_pos /= ec_pos.w;
+",
+        );
     } else {
         s.push_str(
             "    vec4 ec_pos = u_wv * vec4(a_pos.xyz, 1.0);
@@ -303,7 +328,19 @@ void main() {
     }
     s.push_str("    vec3 normal = vec3(0.0);\n");
     if k.normal && !k.rhw {
-        s.push_str("    normal = u_normalmat * a_normal;\n");
+        if k.vertex_blends > 0 {
+            let n = k.vertex_blends.min(3) as usize;
+            s.push_str("    normal = bw[0] * (mat3(u_wv) * a_normal);\n");
+            for i in 1..=n {
+                let bi = i - 1;
+                let _ = writeln!(
+                    s,
+                    "    normal += bw[{i}] * (mat3(u_wv_blend[{bi}]) * a_normal);"
+                );
+            }
+        } else {
+            s.push_str("    normal = u_normalmat * a_normal;\n");
+        }
         if k.normalize {
             s.push_str("    normal = ffp_normalize(normal);\n");
         }
@@ -520,8 +557,9 @@ void main() {
 }
 
 /// The fixed-function vertex shader's attribute names, by location.
-pub const ATTRIB_NAMES: [(&str, u32); 13] = [
+pub const ATTRIB_NAMES: [(&str, u32); 14] = [
     ("a_pos", attr::POSITION),
+    ("a_blendweight", attr::BLENDWEIGHT),
     ("a_normal", attr::NORMAL),
     ("a_psize", attr::PSIZE),
     ("a_diffuse", attr::DIFFUSE),

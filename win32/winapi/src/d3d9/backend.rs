@@ -139,6 +139,7 @@ pub mod rs {
     pub const TEXTUREFACTOR: usize = 60;
     pub const CLIPPING: usize = 136;
     pub const LIGHTING: usize = 137;
+    pub const VERTEXBLEND: usize = 151;
     pub const CLIPPLANEENABLE: usize = 152;
     pub const AMBIENT: usize = 139;
     pub const FOGVERTEXMODE: usize = 140;
@@ -2333,6 +2334,7 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
         for e in elems {
             match (e.usage, e.index) {
                 (usage::POSITIONT, 0) => k.rhw = true,
+                (usage::BLENDWEIGHT, 0) if e.ty == 4 => k.color_bgra |= 4,
                 (usage::NORMAL, 0) => k.normal = true,
                 (usage::COLOR, 0) => {
                     k.diffuse = true;
@@ -2364,6 +2366,17 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
         // when there's a depth test (a depth buffer and ZENABLE).
         k.rhw_flat_z =
             k.rhw && (st.depth_stencil == 0 || r.get(rs::ZENABLE).is_none_or(|&z| z == 0));
+        // Wine: dlls/wined3d/utils.c wined3d_ffp_get_vs_settings (vertexblends: 1..=3 weights).
+        k.vertex_blends = if !k.rhw {
+            match r[rs::VERTEXBLEND] {
+                1 => 1,
+                2 => 2,
+                3 => 3,
+                _ => 0,
+            }
+        } else {
+            0
+        };
         k.lighting = r[rs::LIGHTING] != 0 && !k.rhw;
         if k.lighting {
             let mut n = 0;
@@ -3280,6 +3293,14 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                 let proj = st.transforms.get(&3).copied().unwrap_or(ident);
                 let wv = mat_mul(&world, &view);
                 self.set(key, "u_wv", 14, &fw(&wv));
+                if k.vertex_blends > 0 {
+                    let mut wvb = Vec::with_capacity(48);
+                    for i in 1..=3u32 {
+                        let w = st.transforms.get(&(256 + i)).copied().unwrap_or(ident);
+                        wvb.extend(fw(&mat_mul(&w, &view)));
+                    }
+                    self.set(key, "u_wv_blend", 14, &wvb);
+                }
                 self.set(key, "u_proj", 14, &fw(&proj));
                 self.set(key, "u_normalmat", 13, &fw(&normal_matrix(&wv)));
                 let mut tm = Vec::new();
