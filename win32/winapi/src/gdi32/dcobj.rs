@@ -26,8 +26,9 @@ fn create_dc(ctx: &mut Context, driver: Option<String>, device: Option<String>) 
         s.as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("display") || is_display_device(s))
     };
-    if driver.is_none() && !display(&device) {
-        // get_driver_name(device) found nothing and there is no driver.
+    // Windows rejects CreateDCW(NULL, L"display", ...); with NULL driver, only a display
+    // device name ("\\.\DISPLAYn") opens a display DC (gdi32 tests dc.c:599).
+    if driver.is_none() && !device.as_deref().is_some_and(is_display_device) {
         return HDC::null();
     }
     if !(display(&driver) || display(&device)) {

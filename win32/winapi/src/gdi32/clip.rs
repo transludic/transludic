@@ -260,7 +260,10 @@ pub fn SaveDC(_ctx: &mut Context, hdc: HDC) -> i32 {
     }
     match gdi32::lock().dcs.get_mut(hdc) {
         Some(dc) => dc.save_state(),
-        None => return 0,
+        None => {
+            crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+            return 0;
+        }
     }
     crate::faked::faked!(
         "gdi32",

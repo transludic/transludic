@@ -648,7 +648,11 @@ pub fn SetBkMode(_ctx: &mut Context, hdc: HDC, mode: i32) -> i32 {
     ) {
         return r as i32;
     }
-    set_dc_value(hdc, 0, |dc| std::mem::replace(&mut dc.bk_mode, mode) as u32) as i32
+    let prev = set_dc_value(hdc, 0, |dc| std::mem::replace(&mut dc.bk_mode, mode) as u32) as i32;
+    if prev == 0 {
+        crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+    }
+    prev
 }
 
 // Wine: dlls/gdi32/dc.c GetBkMode
@@ -963,12 +967,17 @@ fn justify(advances: &mut [i32], is_break: impl Fn(usize) -> bool, extra: i32, r
     }
 }
 
-// Wine: dlls/gdi32/dc.c SetTextCharacterExtra (the previous value; 0x80000000 for a bad DC)
+// Wine: dlls/gdi32/dc.c SetTextCharacterExtra (the previous value; 0x80000000 for a bad DC,
+// Windows sets ERROR_INVALID_PARAMETER: gdi32 tests dc.c:94)
 #[win32_derive::dllexport]
 pub fn SetTextCharacterExtra(_ctx: &mut Context, hdc: HDC, extra: i32) -> i32 {
-    set_dc_value(hdc, 0x8000_0000, |dc| {
-        std::mem::replace(&mut dc.char_extra, extra) as u32
-    }) as i32
+    let mut state = gdi32::lock();
+    let Some(dc) = state.dcs.get_mut(hdc) else {
+        drop(state);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0x8000_0000u32 as i32;
+    };
+    std::mem::replace(&mut dc.char_extra, extra)
 }
 
 // Wine: dlls/gdi32/dc.c GetTextCharacterExtra (0x80000000 for a bad DC)
