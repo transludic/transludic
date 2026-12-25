@@ -416,7 +416,9 @@ fn mip_chain(w: u32, h: u32, levels: u32) -> Vec<(u32, u32, u32, u32)> {
 // provenance: wine-informed dlls/wined3d/ffp_gl.c state_depthbias
 /// A pipeline's depthBias and depthBiasSlopeScale from D3DRS_DEPTHBIAS and
 /// D3DRS_SLOPESCALEDEPTHBIAS (`bias`, float bits): Direct3D's bias is in depth units of [0, 1],
-/// WebGPU's in the depth format's steps; triangles only (WebGPU refuses it for points and lines).
+/// WebGPU's in the depth format's r-steps (16777215 for 24-bit unorm, 65535 for 16-bit unorm;
+/// unlike GL where `glPolygonOffset` varies by driver and is probed in `backend.rs`). Triangles
+/// only (WebGPU refuses it for points and lines).
 // Wine: dlls/wined3d/ffp_gl.c state_depthbias (the scale for the format's depth bits)
 fn depth_bias(bias: Option<super::pipeline::DepthBias>, format: &str, tri: bool) -> (i32, f32) {
     match bias.filter(|_| tri) {

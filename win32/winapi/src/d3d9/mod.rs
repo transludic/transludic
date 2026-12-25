@@ -318,6 +318,10 @@ pub struct Object {
     /// D3DPOOL_DEFAULT offscreen-plain surface whose latest contents were written in GL by
     /// StretchRect (Wine: dlls/d3d9/tests/visual.c stretchrect_test).
     pub gl_written: bool,
+    /// Lockable depth surface (`D16_LOCKABLE`, `D32F_LOCKABLE`, `D32_LOCKABLE`) whose GPU
+    /// contents are newer than its guest copy (set by Clear/Draw/StretchRect, cleared on
+    /// read-back or CPU write so a second Lock without GPU writes preserves CPU edits).
+    pub depth_gpu_dirty: bool,
 }
 
 const D3DTEXF_NONE: u32 = 0;
@@ -1754,10 +1758,6 @@ fn swapchain_fits(pp: &[u32; 14]) -> bool {
     fits
 }
 
-// provenance: wine-informed dlls/wined3d/utils.c wined3d_format_convert_from_float
-/// D3DCOLOR `color` packed in `format`: (bytes per pixel, the pixel's little-endian value), for
-/// the normalised colour formats (each channel rounded to its bits, as Wine's
-/// wined3d_format_convert_from_float: c / 255 * max + 0.5); None for the others.
 /// Convert an IEEE 754 f32 to IEEE 754 binary16 (round-to-nearest-even).
 pub(crate) fn f32_to_f16(v: f32) -> u16 {
     let bits = v.to_bits();
@@ -1813,6 +1813,10 @@ pub(crate) fn f32_to_f16(v: f32) -> u16 {
     sign | ((h_exp as u16) << 10) | (h_frac as u16)
 }
 
+// provenance: wine-informed dlls/wined3d/utils.c wined3d_format_convert_from_float
+/// D3DCOLOR `color` packed in `format`: (bytes per pixel, the pixel's little-endian bytes), for
+/// normalised integer and float colour formats (integer channels rounded to their bits as Wine's
+/// wined3d_format_convert_from_float: c / 255 * max + 0.5); None for unsupported formats.
 // Wine: dlls/d3d9/tests/visual.c test_color_fill (integer and float format packing)
 pub(crate) fn fill_value(format: u32, color: u32) -> Option<(u32, [u8; 16])> {
     use format::fmt;
@@ -2292,18 +2296,24 @@ pub fn object_data(ctx: &mut Context, this: u32) -> Option<(u32, Object)> {
                     return None;
                 }
             };
-            let mut to_restore = Vec::new();
+            // Only restore the locked level now; dropped siblings keep `data = 0, dropped = true`
+            // and are fetched lazily into `slab_base + slab_offset` if/when locked later.
+            let mut restore_this = None;
             for child in children {
                 if let Some(c) = st.objects.get_mut(&child) {
                     let cdata = base.wrapping_add(c.slab_offset);
-                    c.data = cdata;
-                    if c.dropped {
-                        to_restore.push((child, c.clone(), cdata));
+                    if child == this {
+                        c.data = cdata;
+                        if c.dropped {
+                            restore_this = Some((c.clone(), cdata));
+                        }
+                    } else if !c.dropped {
+                        c.data = cdata;
                     }
                 }
             }
-            for (child, co, cdata) in to_restore {
-                restore_copy(ctx, &mut st, child, &co, cdata);
+            if let Some((co, cdata)) = restore_this {
+                restore_copy(ctx, &mut st, this, &co, cdata);
             }
             let so = st.objects.get(&this)?;
             return Some((so.data, so.clone()));
@@ -2847,6 +2857,9 @@ pub(crate) fn stretch_rect_raw(
     backend::stretch_rect(ctx, &mut st, src, sr, dst, dr, filter);
     if let Some(o) = st.objects.get_mut(&dst) {
         o.gl_written = true;
+        if o.usage & D3DUSAGE_DEPTHSTENCIL != 0 {
+            o.depth_gpu_dirty = true;
+        }
         o.dirty = false;
     }
     flag_autogen(&mut st, dst);
@@ -2912,13 +2925,25 @@ fn lock_bits_inner(
     {
         let mut st = lock();
         if gl_backed(&st, surface) {
-            // GL holds a render target's or depth surface's contents.
-            if o.usage & D3DUSAGE_DEPTHSTENCIL != 0 {
-                read_back_depth_surface(ctx, &mut st, surface);
+            // GL holds a render target's, depth surface's, or StretchRect-written plain
+            // surface's contents.
+            let is_ds = o.usage & D3DUSAGE_DEPTHSTENCIL != 0;
+            let is_rt = o.usage & D3DUSAGE_RENDERTARGET != 0;
+            if is_ds {
+                if o.depth_gpu_dirty {
+                    read_back_depth_surface(ctx, &mut st, surface);
+                }
             } else {
                 backend::read_back(ctx, &mut st, surface, surface);
             }
             if let Some(o) = st.objects.get_mut(&surface) {
+                if is_ds {
+                    o.depth_gpu_dirty = false;
+                } else if !is_rt {
+                    // Plain surface written by StretchRect: guest copy is now current, so a
+                    // subsequent Lock without another StretchRect does not read back again.
+                    o.gl_written = false;
+                }
                 o.locks = o.locks.saturating_add(1);
                 o.lock_gen = o.lock_gen.wrapping_add(1);
                 // Wine: dlls/wined3d/texture.c texture_resource_sub_resource_map:
@@ -4229,10 +4254,11 @@ fn format_caps(format: u32, webgpu: bool) -> Option<FormatCaps> {
         render_target,
         depth_stencil: glf.depth,
         filter: !glf.depth && !float32,
-        // OpenGL natively supports blending on 32-bit float render targets; WebGPU requires the
-        // optional `float32-blendable` feature (Wine: dlls/d3d9/tests/visual.c
+        // Native OpenGL supports blending on 32-bit float render targets; WebGL2 requires
+        // `EXT_float_blend` (not yet queried from the page) and WebGPU requires the optional
+        // `float32-blendable` feature (Wine: dlls/d3d9/tests/visual.c
         // test_post_pixelshader_blending).
-        blend: render_target && (!float32 || !webgpu),
+        blend: render_target && (!float32 || (!webgpu && !cfg!(target_family = "wasm"))),
         vertex_texture: webgpu && !glf.depth,
         bump: matches!(format, V8U8 | L6V5U5 | X8L8V8U8 | Q8W8V8U8 | V16U16),
     })
@@ -6610,6 +6636,17 @@ pub mod IDirect3DDevice9 {
         ) else {
             return D3DERR_INVALIDCALL;
         };
+        // If a prior StretchRect wrote to `dst_surface` on the GPU and this is a partial
+        // update, read back first so untouched pixels keep the StretchRect contents.
+        let full_overwrite =
+            rect.is_none() && point.is_none() && so.width == dobj.width && so.height == dobj.height;
+        if dobj.gl_written && !full_overwrite {
+            let mut st = lock();
+            backend::read_back(ctx, &mut st, dst_surface, dst_surface);
+            if let Some(o) = st.objects.get_mut(&dst_surface) {
+                o.gl_written = false;
+            }
+        }
         // (Rows within the surfaces' own heap blocks: a range outside the guest memory is a bug
         // of ours, failed as Wine fails a copy it can't make.)
         for (src_off, dst_off, len) in copy {
@@ -6948,6 +6985,9 @@ pub mod IDirect3DDevice9 {
         backend::stretch_rect(ctx, &mut st, src_surface, sr, dst_surface, dr, filter);
         if let Some(o) = st.objects.get_mut(&dst_surface) {
             o.gl_written = true;
+            if o.usage & D3DUSAGE_DEPTHSTENCIL != 0 {
+                o.depth_gpu_dirty = true;
+            }
             o.dirty = false;
         }
         flag_autogen(&mut st, dst_surface);
@@ -7287,6 +7327,14 @@ pub mod IDirect3DDevice9 {
             return D3DERR_INVALIDCALL;
         }
         backend::clear(ctx, &mut st, &r, flags, color, z, stencil);
+        if flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL) != 0 {
+            let ds = st.depth_stencil;
+            if st.objects.get(&ds).is_some_and(|o| !o.depth_gpu_dirty)
+                && let Some(o) = st.objects.get_mut(&ds)
+            {
+                o.depth_gpu_dirty = true;
+            }
+        }
         flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "clear");
@@ -8115,8 +8163,6 @@ pub mod IDirect3DDevice9 {
         }
     }
 
-    /// Unbind stream 0's vertex buffer and offset while preserving its stride (as Windows does
-    /// on DrawPrimitiveUP/DrawIndexedPrimitiveUP; Wine: d3d9/tests/device.c:3176-3178).
     /// Clear stream 0's vertex buffer and offset. On a succeeded UP draw, Direct3D also zeroes
     /// stream 0's stride; on a failed UP draw (missing vdecl), stride is preserved
     /// (Wine: dlls/d3d9/tests/device.c test_null_stream_source).
@@ -8136,6 +8182,15 @@ pub mod IDirect3DDevice9 {
 
     fn record_draw(st: &mut State) {
         st.draws = st.draws.saturating_add(1);
+        let ds = st.depth_stencil;
+        if ds != 0
+            && st.objects.get(&ds).is_some_and(|o| !o.depth_gpu_dirty)
+            && let Some(o) = st.objects.get_mut(&ds)
+        {
+            o.depth_gpu_dirty = true;
+        }
+        // Synthetic occlusion sample estimate (real GPU occlusion queries are tracked as a
+        // separate ticket).
         let (w, h) = if st.viewport[2] != 0 && st.viewport[3] != 0 {
             (st.viewport[2], st.viewport[3])
         } else if let Some(rt) = st.objects.get(&st.render_targets[0]) {
@@ -11513,6 +11568,8 @@ pub mod IDirect3DQuery9 {
             let value = if !occlusion {
                 1
             } else if samples > q.1 {
+                // Hardware occlusion queries (GL ARB_occlusion_query / WebGPU occlusionQuerySet)
+                // are tracked as a separate ticket.
                 crate::faked::faked!(
                     "d3d9",
                     "occlusion query: viewport area per draw instead of hardware sample count"

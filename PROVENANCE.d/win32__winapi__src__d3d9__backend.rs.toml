@@ -2,7 +2,7 @@
 path = "win32/winapi/src/d3d9/backend.rs"
 class = "wine-port"
 scope = "partial"
-functions = ["ffp_ps_key", "probe_depth_bias_scale"]
+functions = ["ffp_ps_key", "solve_depth_bias_scale", "probe_depth_bias_scale"]
 licence = "LGPL-2.1-or-later"
 upstream = ["dlls/wined3d/utils.c is_invalid_op (lines 5496-5515), wined3d_ffp_get_fs_settings (lines 6100-6180), and wined3d_adapter_find_polyoffset_scale (line 3868)"]
 introduced_by = ["3c1b6df7"]

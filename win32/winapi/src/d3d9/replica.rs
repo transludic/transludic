@@ -579,6 +579,7 @@ impl Replica {
             }
             o.locked.clear();
             o.discarded = false;
+            o.depth_gpu_dirty = false;
             format!("{o:?}")
         };
         for (k, o) in game.objects.iter() {

@@ -142,3 +142,174 @@ fn chain_back_buffer_returns_distinct_handles_per_index() {
     assert_eq!(chain_back_buffer(sc, 3), None);
     lock().objects.remove(&sc);
 }
+
+#[test]
+fn remap_fbo_keys_rotates_swapchain_entries_without_discarding() {
+    use crate::fxhash::FxHashMap;
+
+    let mut fbos: FxHashMap<([Option<(u32, u32)>; 4], Option<(u32, u32)>), u32> =
+        FxHashMap::default();
+    let (bb0, bb1, bb2, ds, other) = (0x10, 0x11, 0x12, 0x20, 0x30);
+    let k0 = ([Some((bb0, 0)), None, None, None], Some((ds, 0)));
+    let k1 = ([Some((bb1, 0)), None, None, None], Some((ds, 0)));
+    let k2 = ([Some((bb2, 0)), None, None, None], Some((ds, 0)));
+    let ko = ([Some((other, 0)), None, None, None], Some((ds, 0)));
+    fbos.insert(k0, 100);
+    fbos.insert(k1, 101);
+    fbos.insert(k2, 102);
+    fbos.insert(ko, 200);
+
+    glbackend::remap_fbo_keys(&mut fbos, &[bb0, bb1, bb2]);
+    // Texture originally owned by bb0 moved to bb2, bb1 -> bb0, bb2 -> bb1.
+    assert_eq!(fbos.len(), 4);
+    assert_eq!(fbos.get(&k0), Some(&101));
+    assert_eq!(fbos.get(&k1), Some(&102));
+    assert_eq!(fbos.get(&k2), Some(&100));
+    assert_eq!(fbos.get(&ko), Some(&200));
+}
+
+#[test]
+fn dropped_slab_restores_only_locked_level_lazily() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::dropped_slab_restores_only_locked_level_lazily"
+        ),
+        || {
+            let mut ctx = crate::test_util::context_of(4 << 20);
+            kernel32::init_state(0, 0..0);
+            kernel32::lock().process_heap = crate::Heap::new(0x0010_0000, 0x0020_0000);
+            let tex = 0x9300_0040;
+            let m0 = 0x9300_0041;
+            let m1 = 0x9300_0042;
+            let before = {
+                let mut st = lock();
+                st.objects.insert(
+                    tex,
+                    Object {
+                        kind: Some(Kind::Texture),
+                        pool: D3DPOOL_MANAGED,
+                        slab_size: 128,
+                        children: vec![m0, m1],
+                        ..Default::default()
+                    },
+                );
+                st.objects.insert(
+                    m0,
+                    Object {
+                        kind: Some(Kind::Surface),
+                        parent: tex,
+                        pool: D3DPOOL_MANAGED,
+                        format: fmt::A8R8G8B8,
+                        width: 4,
+                        height: 4,
+                        size: 64,
+                        slab_backed: true,
+                        slab_offset: 0,
+                        dropped: true,
+                        ..Default::default()
+                    },
+                );
+                st.objects.insert(
+                    m1,
+                    Object {
+                        kind: Some(Kind::Surface),
+                        parent: tex,
+                        pool: D3DPOOL_MANAGED,
+                        format: fmt::A8R8G8B8,
+                        width: 2,
+                        height: 2,
+                        size: 16,
+                        slab_backed: true,
+                        slab_offset: 64,
+                        dropped: true,
+                        ..Default::default()
+                    },
+                );
+                st.copies_restored
+            };
+
+            let (d0, o0) = object_data(&mut ctx, m0).expect("m0 data");
+            assert_ne!(d0, 0);
+            assert!(!o0.dropped);
+            {
+                let st = lock();
+                // Only m0 was restored; m1 stays dropped with data == 0 until locked itself.
+                assert_eq!(st.copies_restored, before + 1);
+                let o1 = st.objects.get(&m1).unwrap();
+                assert!(o1.dropped);
+                assert_eq!(o1.data, 0);
+            }
+
+            let (d1, o1) = object_data(&mut ctx, m1).expect("m1 data");
+            assert_eq!(d1, d0.wrapping_add(64));
+            assert!(!o1.dropped);
+            assert_eq!(lock().copies_restored, before + 2);
+        },
+    );
+}
+
+#[test]
+fn lockable_depth_surface_preserves_cpu_writes_until_gpu_touches_it() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::lockable_depth_surface_preserves_cpu_writes_until_gpu_touches_it"
+        ),
+        || {
+            let mut ctx = crate::test_util::context_of(4 << 20);
+            kernel32::init_state(0, 0..0);
+            kernel32::lock().process_heap = crate::Heap::new(0x0010_0000, 0x0020_0000);
+            let ds = 0x9300_0050;
+            {
+                let mut st = lock();
+                let mut o = surface(
+                    4,
+                    4,
+                    fmt::D16_LOCKABLE,
+                    D3DUSAGE_DEPTHSTENCIL,
+                    D3DPOOL_DEFAULT,
+                    0,
+                );
+                o.kind = Some(Kind::Surface);
+                st.objects.insert(ds, o);
+            }
+            let (pitch, ptr) = lock_bits(&mut ctx, ds, 0, 0).expect("first lock");
+            assert_eq!(pitch, 8);
+            ctx.memory.write::<u16>(ptr, 0x4321);
+            let _ = unlock_rect(ds);
+            assert!(!lock().objects.get(&ds).unwrap().depth_gpu_dirty);
+
+            // Second Lock without any GPU Clear/Draw preserves the CPU-written depth value.
+            let (_, ptr2) = lock_bits(&mut ctx, ds, 0, D3DLOCK_READONLY).expect("second lock");
+            assert_eq!(ctx.memory.read::<u16>(ptr2), 0x4321);
+            let _ = unlock_rect(ds);
+        },
+    );
+}
+
+#[test]
+fn plain_surface_gl_written_clears_after_lock_readback() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::plain_surface_gl_written_clears_after_lock_readback"
+        ),
+        || {
+            let mut ctx = crate::test_util::context_of(4 << 20);
+            kernel32::init_state(0, 0..0);
+            kernel32::lock().process_heap = crate::Heap::new(0x0010_0000, 0x0020_0000);
+            let surf = 0x9300_0060;
+            {
+                let mut st = lock();
+                let mut o = surface(4, 4, fmt::A8R8G8B8, 0, D3DPOOL_DEFAULT, 0);
+                o.kind = Some(Kind::Surface);
+                o.gl_written = true;
+                st.objects.insert(surf, o);
+            }
+            let _ = lock_bits(&mut ctx, surf, 0, D3DLOCK_READONLY).expect("lock plain");
+            assert!(!lock().objects.get(&surf).unwrap().gl_written);
+            let _ = unlock_rect(surf);
+        },
+    );
+}

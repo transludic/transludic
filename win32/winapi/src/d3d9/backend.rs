@@ -1909,6 +1909,29 @@ impl Backend {
         scale
     }
 
+    /// Binary-search driver `glPolygonOffset` constant-bias scale factor (pure decision core of
+    /// `probe_depth_bias_scale`), calling `probe(units)` and reading the two blue-channel sample
+    /// pixels at x=125 and x=131.
+    // provenance: wine-port dlls/wined3d/utils.c wined3d_adapter_find_polyoffset_scale (LGPL-2.1-or-later)
+    pub(super) fn solve_depth_bias_scale<F>(fallback: f32, mut probe: F) -> f32
+    where
+        F: FnMut(f32) -> (u8, u8),
+    {
+        let (mut low, mut high) = (0u32, 32u32);
+        while high.saturating_sub(low) > 1 {
+            let cur = low.wrapping_add(high) >> 1;
+            let (b125, b131) = probe(((1u64 << cur) as f32) * 0.25);
+            if b125 < 0xa0 {
+                high = cur;
+            } else if b131 > 0xa0 {
+                low = cur;
+            } else {
+                return (1u64 << cur) as f32;
+            }
+        }
+        fallback
+    }
+
     // provenance: wine-port dlls/wined3d/utils.c wined3d_adapter_find_polyoffset_scale (LGPL-2.1-or-later)
     fn probe_depth_bias_scale(&mut self, internal: u32) -> f32 {
         let fallback = Self::depth_bias_scale_fallback(internal);
@@ -1983,14 +2006,9 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                     gl.pixel_store_i32(PACK_ALIGNMENT, 1);
 
                     let mut px = vec![0u8; 256 * 4];
-                    let (mut low, mut high) = (0u32, 32u32);
-                    loop {
-                        if high.saturating_sub(low) <= 1 {
-                            break;
-                        }
-                        let cur = low.wrapping_add(high) >> 1;
+                    scale = Self::solve_depth_bias_scale(fallback, |units| {
                         gl.clear(COLOR_BUFFER_BIT | DEPTH_BUFFER_BIT);
-                        gl.polygon_offset(0.0, ((1u64 << cur) as f32) * 0.25);
+                        gl.polygon_offset(0.0, units);
                         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
                         gl.read_pixels(
                             0,
@@ -2001,17 +2019,11 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                             UNSIGNED_BYTE,
                             glow::PixelPackData::Slice(Some(&mut px)),
                         );
-                        let b125 = px.get(125 * 4 + 2).copied().unwrap_or(0);
-                        let b131 = px.get(131 * 4 + 2).copied().unwrap_or(0);
-                        if b125 < 0xa0 {
-                            high = cur;
-                        } else if b131 > 0xa0 {
-                            low = cur;
-                        } else {
-                            scale = (1u64 << cur) as f32;
-                            break;
-                        }
-                    }
+                        (
+                            px.get(125 * 4 + 2).copied().unwrap_or(0),
+                            px.get(131 * 4 + 2).copied().unwrap_or(0),
+                        )
+                    });
                     gl.disable(POLYGON_OFFSET_FILL);
                     gl.bind_vertex_array(Some(main_vao));
                 }
@@ -2040,6 +2052,7 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
         scale
     }
 
+    /// Apply the pipeline state of `k` where it differs from what GL currently has.
     fn apply_pipeline(&mut self, k: PipelineKey, depth_scale: f32) {
         let old = self.cache.pipeline;
         if pipeline_cache_hit(old, k, self.cache.depth_bias_scale, depth_scale) {
@@ -4289,6 +4302,37 @@ pub fn rotate_surfaces(ctx: &Context, st: &mut State, surfaces: &[u32]) {
     );
 }
 
+/// Remap cached FBO keys in lockstep with a swapchain surface rotation so existing GL
+/// framebuffers keep matching their rotated texture attachments without rebuilding every frame.
+pub(super) fn remap_fbo_keys<V>(
+    fbos: &mut HashMap<([Option<(u32, u32)>; 4], Option<(u32, u32)>), V>,
+    surfaces: &[u32],
+) {
+    let n = surfaces.len();
+    if n < 2 {
+        return;
+    }
+    let map_handle = |h: u32| -> u32 {
+        surfaces
+            .iter()
+            .position(|&s| s == h)
+            .and_then(|pos| surfaces.get((pos + n - 1) % n).copied())
+            .unwrap_or(h)
+    };
+    let old = std::mem::take(fbos);
+    for (mut k, v) in old {
+        for slot in &mut k.0 {
+            if let Some((o, _)) = slot {
+                *o = map_handle(*o);
+            }
+        }
+        if let Some((o, _)) = &mut k.1 {
+            *o = map_handle(*o);
+        }
+        fbos.insert(k, v);
+    }
+}
+
 fn rotate_surfaces_gx(gx: &Gx<'_>, st: &mut State, surfaces: &[u32]) {
     if surfaces.len() < 2 {
         return;
@@ -4300,7 +4344,7 @@ fn rotate_surfaces_gx(gx: &Gx<'_>, st: &mut State, surfaces: &[u32]) {
         if !surfaces.iter().all(|s| b.textures.contains_key(s)) {
             return;
         }
-        // Wine: dlls/wined3d/swapchain.c wined3d_swapchain_rotate
+        // Wine: dlls/wined3d/swapchain.c wined3d_swapchain_gl_rotate
         let Some(&first_id) = surfaces.first() else {
             return;
         };
@@ -4317,15 +4361,7 @@ fn rotate_surfaces_gx(gx: &Gx<'_>, st: &mut State, surfaces: &[u32]) {
         if let Some(&last) = surfaces.last() {
             b.textures.insert(last, first);
         }
-        let gl = &b.r.gl;
-        b.fbos.retain(|k, &mut f| {
-            let hit = k.0.iter().flatten().any(|(o, _)| surfaces.contains(o))
-                || k.1.is_some_and(|(o, _)| surfaces.contains(&o));
-            if hit {
-                unsafe { gl.delete_framebuffer(f) };
-            }
-            !hit
-        });
+        remap_fbo_keys(&mut b.fbos, surfaces);
         b.cache.fbo = None;
     });
 }
