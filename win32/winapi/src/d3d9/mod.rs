@@ -6929,6 +6929,95 @@ pub mod IDirect3DDevice9 {
         0.0
     }
 
+    /// Whether no vertex declaration (or FVF) is currently bound on the device.
+    // Wine: dlls/d3d9/device.c d3d9_device_DrawPrimitive*
+    fn missing_vdecl(st: &State) -> bool {
+        if st.use_decl {
+            st.vertex_declaration == 0
+        } else {
+            st.fvf == 0 && st.vertex_declaration == 0
+        }
+    }
+
+    /// Unbind stream 0's vertex buffer and offset while preserving its stride (as Windows does
+    /// on DrawPrimitiveUP/DrawIndexedPrimitiveUP; Wine: d3d9/tests/device.c:3176-3178).
+    fn clear_stream0_vb(st: &mut State) -> u32 {
+        if let Some(s) = st.streams.get_mut(&0) {
+            let old = s.0;
+            s.0 = 0;
+            s.1 = 0;
+            old
+        } else {
+            0
+        }
+    }
+
+    /// Validate shader stage, version, and constant register bounds for CreateVertexShader and
+    /// CreatePixelShader.
+    // Wine: dlls/wined3d/shader.c shader_set_limits, dlls/d3d9/tests/device.c test_shader_version
+    fn validate_shader_blob(blob: &[u8], expected: shader::Stage) -> bool {
+        let tokens = shader::tokens(blob);
+        let Some(&vt) = tokens.first() else {
+            return false;
+        };
+        let stage = match vt >> 16 {
+            0xfffe => shader::Stage::Vertex,
+            0xffff => shader::Stage::Pixel,
+            _ => return false,
+        };
+        if stage != expected {
+            return false;
+        }
+        let major = ((vt >> 8) & 0xff) as u8;
+        let minor = (vt & 0xff) as u8;
+        let version_ok = match expected {
+            shader::Stage::Vertex => matches!((major, minor), (1, 0..=1) | (2, 0..=1) | (3, 0)),
+            shader::Stage::Pixel => matches!((major, minor), (1, 0..=4) | (2, 0..=1) | (3, 0)),
+        };
+        if !version_ok {
+            return false;
+        }
+        let (max_f, max_i, max_b): (u16, u16, u16) = match expected {
+            shader::Stage::Vertex => (256, 16, 16),
+            shader::Stage::Pixel => match (major, minor) {
+                (1, _) => (8, 0, 0),
+                (2, 0) => (32, 0, 0),
+                (2, _) => (32, 16, 16),
+                _ => (224, 16, 16),
+            },
+        };
+        if let Ok(parsed) = shader::parse(&tokens) {
+            for ins in &parsed.ins {
+                let regs = ins
+                    .dst
+                    .iter()
+                    .map(|d| &d.reg)
+                    .chain(ins.src.iter().map(|s| &s.reg));
+                for r in regs {
+                    let f_idx = match r.ty {
+                        shader::reg::CONST => Some(r.num),
+                        shader::reg::CONST2 => Some(r.num.saturating_add(2048)),
+                        shader::reg::CONST3 => Some(r.num.saturating_add(4096)),
+                        shader::reg::CONST4 => Some(r.num.saturating_add(6144)),
+                        _ => None,
+                    };
+                    if let Some(idx) = f_idx
+                        && idx >= max_f
+                    {
+                        return false;
+                    }
+                    if r.ty == shader::reg::CONSTINT && r.num >= max_i {
+                        return false;
+                    }
+                    if r.ty == shader::reg::CONSTBOOL && r.num >= max_b {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// HRESULT (D3DPRIMITIVETYPE PrimitiveType; UINT StartVertex; UINT PrimitiveCount)
     // provenance: wine-informed dlls/d3d9/device.c d3d9_device_DrawPrimitive
     // Wine: dlls/d3d9/device.c d3d9_device_DrawPrimitive (d3d9_generate_auto_mipmaps)
@@ -6948,6 +7037,9 @@ pub mod IDirect3DDevice9 {
             log::info!("trace DrawPrimitive {PrimitiveType} {StartVertex} {PrimitiveCount}");
         }
         let mut st = lock();
+        if missing_vdecl(&st) {
+            return D3DERR_INVALIDCALL;
+        }
         st.draws += 1;
         let d = backend::Draw {
             prim: PrimitiveType,
@@ -6984,6 +7076,9 @@ pub mod IDirect3DDevice9 {
             return D3DERR_INVALIDCALL;
         }
         let mut st = lock();
+        if missing_vdecl(&st) || st.indices == 0 {
+            return D3DERR_INVALIDCALL;
+        }
         st.draws += 1;
         let d = backend::Draw {
             prim: PrimitiveType,
@@ -7018,6 +7113,12 @@ pub mod IDirect3DDevice9 {
             return D3DERR_INVALIDCALL;
         }
         let mut st = lock();
+        if missing_vdecl(&st) {
+            let old = clear_stream0_vb(&mut st);
+            drop(st);
+            rebind(ctx, old, 0);
+            return D3DERR_INVALIDCALL;
+        }
         st.draws += 1;
         let d = backend::Draw {
             prim: primitive_type,
@@ -7032,8 +7133,8 @@ pub mod IDirect3DDevice9 {
         flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "draw");
-        // As in Direct3D, the UP call leaves stream 0 and the indices unset.
-        let old = st.streams.remove(&0).map_or(0, |s| s.0);
+        // As in Direct3D, the UP call unbinds stream 0's vertex buffer while preserving stride.
+        let old = clear_stream0_vb(&mut st);
         drop(st);
         rebind(ctx, old, 0);
         S_OK
@@ -7060,6 +7161,14 @@ pub mod IDirect3DDevice9 {
             return D3DERR_INVALIDCALL;
         }
         let mut st = lock();
+        if missing_vdecl(&st) {
+            let old = [clear_stream0_vb(&mut st), std::mem::take(&mut st.indices)];
+            drop(st);
+            for o in old {
+                rebind(ctx, o, 0);
+            }
+            return D3DERR_INVALIDCALL;
+        }
         st.draws += 1;
         let d = backend::Draw {
             prim: primitive_type,
@@ -7074,10 +7183,7 @@ pub mod IDirect3DDevice9 {
         flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "draw");
-        let old = [
-            st.streams.remove(&0).map_or(0, |s| s.0),
-            std::mem::take(&mut st.indices),
-        ];
+        let old = [clear_stream0_vb(&mut st), std::mem::take(&mut st.indices)];
         drop(st);
         for o in old {
             rebind(ctx, o, 0);
@@ -7135,17 +7241,19 @@ pub mod IDirect3DDevice9 {
             );
         }
         let blob = read_decl(ctx, elements);
-        // A type past D3DDECLTYPE_UNUSED (17), or UNUSED on a real stream (below 16; the
-        // tessellation pseudo streams are skipped), is E_FAIL (Wine: d3d9/vertexdeclaration.c
-        // convert_to_wined3d_declaration, wined3d/vertexdeclaration.c
-        // vertexdeclaration_init's unsupported-format E_INVALIDARG; tests/device.c
-        // test_vertex_declaration_alignment's UNUSED rows).
+        // A type past D3DDECLTYPE_UNUSED (17), UNUSED on a real stream (below 16; the
+        // tessellation pseudo streams are skipped), or a non-DWORD-aligned offset is E_FAIL
+        // (Wine: d3d9/vertexdeclaration.c convert_to_wined3d_declaration,
+        // wined3d/vertexdeclaration.c vertexdeclaration_init; tests/device.c
+        // test_vertex_declaration_alignment).
         let refused = blob
             .chunks_exact(8)
             .take_while(|e| !matches!(e, [0xff, 0, ..]))
             .any(|e| match *e {
-                [s0, s1, _, _, ty, ..] => {
-                    ty > 17 || (ty == 17 && u16::from_le_bytes([s0, s1]) < 16)
+                [s0, s1, o0, o1, ty, ..] => {
+                    let stream = u16::from_le_bytes([s0, s1]);
+                    let offset = u16::from_le_bytes([o0, o1]);
+                    ty > 17 || (ty == 17 && stream < 16) || (ty != 17 && offset & 3 != 0)
                 }
                 _ => false,
             });
@@ -7261,6 +7369,9 @@ pub mod IDirect3DDevice9 {
             blob.len(),
             u32::from_le_bytes(blob[..4].try_into().unwrap())
         );
+        if !validate_shader_blob(&blob, shader::Stage::Vertex) {
+            return D3DERR_INVALIDCALL;
+        }
         let dumped = blob.clone();
         let s = create(
             ctx,
@@ -7685,7 +7796,7 @@ pub mod IDirect3DDevice9 {
             blob.len(),
             u32::from_le_bytes(blob[..4].try_into().unwrap())
         );
-        if ps3_position0_input(&blob) {
+        if !validate_shader_blob(&blob, shader::Stage::Pixel) || ps3_position0_input(&blob) {
             return D3DERR_INVALIDCALL;
         }
         let dumped = blob.clone();
@@ -10270,6 +10381,8 @@ mod tests_l6v5u5;
 mod tests_replica_unit;
 #[cfg(test)]
 mod tests_resource_validation;
+#[cfg(test)]
+mod tests_shader_decl_validation;
 #[cfg(test)]
 mod tests_shader_fixes;
 #[cfg(test)]
