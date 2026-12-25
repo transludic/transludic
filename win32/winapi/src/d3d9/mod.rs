@@ -11457,6 +11457,8 @@ mod tests_dirty_lod_stretch;
 #[cfg(test)]
 mod tests_dx_review;
 #[cfg(test)]
+mod tests_ffp_fixes;
+#[cfg(test)]
 mod tests_float_color_fill;
 #[cfg(test)]
 mod tests_fog_caps;

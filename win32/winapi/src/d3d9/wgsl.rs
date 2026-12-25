@@ -201,7 +201,8 @@ pub const PS_INPUTS: &str = "    let fc = vin.pos;
 pub fn frag_epilogue(out: &mut String, f: FragCommon, c: &str) {
     if f.fog != 0 {
         let factor = match f.fog {
-            1 => "(D[pb + 2u].y - fc.z) * D[pb + 2u].w".to_string(),
+            // Wine: dlls/d3d9/tests/visual.c fog_special_test: start == end leaves z < start unfogged.
+            1 => "select((D[pb + 2u].y - fc.z) * D[pb + 2u].w, select(0.0, 1.0, fc.z < D[pb + 2u].x), D[pb + 2u].x == D[pb + 2u].y)".to_string(),
             2 => "exp(-D[pb + 2u].z * fc.z)".to_string(),
             3 => "exp(-(D[pb + 2u].z * fc.z) * (D[pb + 2u].z * fc.z))".to_string(),
             _ => "d3d_fog".to_string(),

@@ -149,8 +149,9 @@ pub fn frag_epilogue(out: &mut String, f: FragCommon, c: &str) {
     if f.fog != 0 {
         let factor = match f.fog {
             // Table fog on the vertex stage's fog coordinate (clip z or w: glsl::fog_coord), as
-            // wined3d's ffp_varying_fogcoord, not the window depth.
-            1 => "(u_fogparam.y - d3d_fog) * u_fogparam.w".to_string(),
+            // wined3d's ffp_varying_fogcoord, not the window depth. When start == end, pixels in
+            // front of start stay unfogged (Wine: dlls/d3d9/tests/visual.c fog_special_test).
+            1 => "(u_fogparam.x == u_fogparam.y ? (d3d_fog < u_fogparam.x ? 1.0 : 0.0) : (u_fogparam.y - d3d_fog) * u_fogparam.w)".to_string(),
             2 => "exp(-u_fogparam.z * d3d_fog)".to_string(),
             3 => "exp(-(u_fogparam.z * d3d_fog) * (u_fogparam.z * d3d_fog))".to_string(),
             _ => "d3d_fog".to_string(),

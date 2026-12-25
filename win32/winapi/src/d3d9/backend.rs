@@ -962,17 +962,15 @@ pub(super) fn transform4(m: &[f32; 16], v: [f32; 4]) -> [f32; 4] {
 
 /// The inverse transpose of a matrix's upper 3x3, as GL's column-major mat3 of the row-vector
 /// convention (normals transform as n * (M^-1)^T, and the column-major upload transposes).
-pub(super) fn normal_matrix(m: &[f32; 16]) -> [f32; 9] {
+/// With `legacy_lighting` (DirectDraw before 7), only the upper 3x3 is inverted; otherwise the
+/// full 4x4 modelview is inverted first so non-affine matrices match Direct3D 7-9.
+// provenance: wine-informed dlls/wined3d/utils.c compute_normal_matrix
+// Wine: dlls/wined3d/utils.c compute_normal_matrix (invert_matrix vs invert_matrix_3d; a singular
+// modelview is used unchanged, transposed as an inverse would be).
+pub(super) fn normal_matrix(m: &[f32; 16], legacy_lighting: bool) -> [f32; 9] {
     let a = |r: usize, c: usize| m[r * 4 + c];
-    let det = a(0, 0) * (a(1, 1) * a(2, 2) - a(1, 2) * a(2, 1))
-        - a(0, 1) * (a(1, 0) * a(2, 2) - a(1, 2) * a(2, 0))
-        + a(0, 2) * (a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0));
-    // provenance: wine-informed dlls/wined3d/utils.c compute_normal_matrix
-    // Wine: dlls/wined3d/utils.c compute_normal_matrix: a singular modelview is used unchanged
-    // (transposed as an inverse would be), as Direct3D 3 and older did and Wine does for every
-    // version (ddraw2.c test_lighting "Lit quad with singular world matrix").
-    if det.abs() < 1e-20 {
-        return [
+    let unchanged = || {
+        [
             a(0, 0),
             a(1, 0),
             a(2, 0),
@@ -982,7 +980,21 @@ pub(super) fn normal_matrix(m: &[f32; 16]) -> [f32; 9] {
             a(0, 2),
             a(1, 2),
             a(2, 2),
-        ];
+        ]
+    };
+    if !legacy_lighting {
+        return match invert(m) {
+            Some(inv) => [
+                inv[0], inv[4], inv[8], inv[1], inv[5], inv[9], inv[2], inv[6], inv[10],
+            ],
+            None => unchanged(),
+        };
+    }
+    let det = a(0, 0) * (a(1, 1) * a(2, 2) - a(1, 2) * a(2, 1))
+        - a(0, 1) * (a(1, 0) * a(2, 2) - a(1, 2) * a(2, 0))
+        + a(0, 2) * (a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0));
+    if det.abs() < 1e-20 {
+        return unchanged();
     }
     let inv = 1.0 / det;
     // Cofactor matrix / det = (M^-1)^T; uploaded column-major, GL sees its transpose, M^-1,
@@ -998,12 +1010,9 @@ pub(super) fn normal_matrix(m: &[f32; 16]) -> [f32; 9] {
         -(a(0, 0) * a(1, 2) - a(0, 2) * a(1, 0)),
         a(0, 0) * a(1, 1) - a(0, 1) * a(1, 0),
     ];
-    // cof[r*3+c] is the cofactor C(r,c); (M^-1)^T = C / det. We want GL (column-major) to see
-    // (M^-1)^T applied to column vectors... n_row * M^-T == M^-1 * n_col: upload M^-1 in
-    // column-major, i.e. the bytes of (M^-1)^T row-major = C / det row-major.
     let mut out = [0f32; 9];
-    for k in 0..9 {
-        out[k] = cof[k] * inv;
+    for (o, c) in out.iter_mut().zip(cof.iter()) {
+        *o = *c * inv;
     }
     out
 }
@@ -3427,7 +3436,12 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
                     }
                     self.set(key, "u_clip_planes", 3, &cp);
                 }
-                self.set(key, "u_normalmat", 13, &fw(&normal_matrix(&wv)));
+                self.set(
+                    key,
+                    "u_normalmat",
+                    13,
+                    &fw(&normal_matrix(&wv, k.legacy_lighting)),
+                );
                 let mut tm = Vec::new();
                 for i in 0..8 {
                     tm.extend(fw(&Self::stage_texture_matrix(st, &k, i)));
@@ -5292,7 +5306,7 @@ mod tests {
     fn normal_matrix_of_scale() {
         let mut m = super::super::IDENTITY;
         m[0] = 2.0;
-        let n = normal_matrix(&m);
+        let n = normal_matrix(&m, false);
         assert!((n[0] - 0.5).abs() < 1e-6 && (n[4] - 1.0).abs() < 1e-6);
     }
 }

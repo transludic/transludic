@@ -487,9 +487,11 @@ void main() {
                 } else {
                     format!("u_texmat[{i}] * sm")
                 };
+                // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader
+                // (WINED3DTSS_TCI_SPHEREMAP uses r.z - 1.0 in D3D's left-handed eye space).
                 let _ = writeln!(
                     s,
-                    "    {{ vec3 r = reflect(ffp_normalize(ec_pos.xyz), normal); float m = 2.0 * length(vec3(r.xy, r.z + 1.0)); vec4 sm = vec4(r.xy / m + 0.5, 0.0, 1.0); d3d_t{i} = {expr}; }}"
+                    "    {{ vec3 r = reflect(ffp_normalize(ec_pos.xyz), normal); float m = 2.0 * length(vec3(r.xy, r.z - 1.0)); vec4 sm = vec4(r.xy / m + 0.5, 0.0, 1.0); d3d_t{i} = {expr}; }}"
                 );
                 continue;
             }
@@ -770,6 +772,11 @@ pub fn fragment(k: &PsKey) -> String {
     for (i, st) in k.stages[..n].iter().enumerate() {
         if st.cop == top::DISABLE {
             break;
+        }
+        // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_fragment_shader:
+        // bump-map stages skip both color and alpha ops.
+        if matches!(st.cop, top::BUMPENVMAP | top::BUMPENVMAPLUMINANCE) {
+            continue;
         }
         if st.cop == st.aop && st.carg == st.aarg && st.cop != top::DOTPRODUCT3 {
             op(&mut s, i, "", st.temp, st.cop, st.carg);

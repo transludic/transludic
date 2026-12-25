@@ -2500,7 +2500,7 @@ impl Gpu {
                 };
                 mat(&mut b, vs::WV, &wv);
                 mat(&mut b, vs::PROJ, &proj);
-                let nm = gl::normal_matrix(&wv);
+                let nm = gl::normal_matrix(&wv, k.legacy_lighting);
                 for c in 0..3 {
                     b[(vs::NORMAL + c) as usize] = f4([
                         nm[c as usize * 3],
