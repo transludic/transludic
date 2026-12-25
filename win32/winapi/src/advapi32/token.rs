@@ -29,9 +29,17 @@ const HIGH_INTEGRITY_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x30, 0, 0]
 
 /// Threads (by id) impersonating themselves, with the impersonation level asked for.
 static IMPERSONATING: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
-/// Impersonation level captured when `OpenThreadToken` / `DuplicateToken` handed out
-/// `THREAD_TOKEN_HANDLE`, keyed by thread id so it survives `RevertToSelf`.
-static IMPERSONATION_HANDLE_LEVEL: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+
+/// Per-handle token state for handles returned by `OpenThreadToken` and `DuplicateToken`.
+struct TokenTable {
+    next_handle: u32,
+    handles: Vec<(u32, Option<u32>)>,
+}
+
+static TOKENS: Mutex<TokenTable> = Mutex::new(TokenTable {
+    next_handle: 0x7ec0_0010,
+    handles: Vec::new(),
+});
 
 /// SECURITY_IMPERSONATION_LEVEL's SecurityAnonymous.
 pub(super) const SECURITY_ANONYMOUS: u32 = 0;
@@ -42,23 +50,27 @@ fn impersonating() -> std::sync::MutexGuard<'static, Vec<(u32, u32)>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub(super) fn set_impersonation_handle_level(thread_id: u32, level: u32) {
-    let mut levels = IMPERSONATION_HANDLE_LEVEL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    levels.retain(|&(t, _)| t != thread_id);
-    levels.push((thread_id, level));
-}
-
-fn impersonation_handle_level(ctx: &Context) -> u32 {
-    IMPERSONATION_HANDLE_LEVEL
+fn tokens() -> std::sync::MutexGuard<'static, TokenTable> {
+    TOKENS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .find(|&&(t, _)| t == ctx.thread_id)
-        .map(|&(_, level)| level)
-        .or_else(|| thread_token_level(ctx))
-        .unwrap_or(2) // SecurityImpersonation
+}
+
+/// Allocates a distinct token handle storing its own impersonation level (or `None` for primary).
+pub(super) fn alloc_token(impersonation_level: Option<u32>) -> u32 {
+    let mut t = tokens();
+    let h = t.next_handle;
+    t.next_handle = t.next_handle.wrapping_add(4);
+    t.handles.push((h, impersonation_level));
+    h
+}
+
+/// Closes a dynamically allocated token handle (`CloseHandle`).
+pub(crate) fn close_token(raw: u32) -> bool {
+    let mut t = tokens();
+    let before = t.handles.len();
+    t.handles.retain(|&(h, _)| h != raw);
+    t.handles.len() != before
 }
 
 /// The impersonation level of the calling thread's token (ImpersonateSelf without
@@ -177,11 +189,18 @@ pub fn GetNamedSecurityInfoA(
         "GetNamedSecurityInfoA: Administrators owner/group and a DACL granting Everyone full access for every object, no SACL (Wine reads its real descriptor)"
     );
     let (block, [owner, group, dacl]) = security_descriptor(SecurityInfo);
+    for out in [ppsidOwner, ppsidGroup, ppDacl, ppSacl, ppSecurityDescriptor] {
+        if out != 0 && crate::guest::user_bytes(&ctx.memory, out, 4).is_none() {
+            crate::guest::bad_pointer("GetNamedSecurityInfoA", out);
+            return ERROR_NOACCESS;
+        }
+    }
     let sd = crate::kernel32::LocalAlloc(ctx, 0x40 /* LPTR */, block.len() as u32);
     if sd == 0 {
         return crate::kernel32::GetLastError(ctx);
     }
     if !crate::guest::write_user(&mut ctx.memory, sd, &block) {
+        crate::kernel32::LocalFree(ctx, sd);
         crate::guest::bad_pointer("GetNamedSecurityInfoA", sd);
         return ERROR_NOACCESS;
     }
@@ -201,6 +220,7 @@ pub fn GetNamedSecurityInfoA(
     ];
     for (out, value) in outs {
         if out != 0 && !crate::guest::write_user(&mut ctx.memory, out, &value.to_le_bytes()) {
+            crate::kernel32::LocalFree(ctx, sd);
             crate::guest::bad_pointer("GetNamedSecurityInfoA", out);
             return ERROR_NOACCESS;
         }
@@ -266,20 +286,23 @@ pub(super) fn resolve_token(ctx: &Context, handle: u32) -> Result<Option<u32>, u
         // OpenProcessToken and GetCurrentProcessToken() (-4) are always primary tokens, even when
         // the calling thread is impersonating.
         h if h == crate::advapi32::TOKEN_HANDLE || h == 0xffff_fffc => Ok(None),
-        // OpenThreadToken and DuplicateToken handles are always impersonation tokens.
-        h if h == crate::advapi32::THREAD_TOKEN_HANDLE => Ok(Some(impersonation_handle_level(ctx))),
         // GetCurrentThreadToken() (-5): fails with ERROR_NO_TOKEN unless impersonating.
         0xffff_fffb => thread_token_level(ctx).map(Some).ok_or(ERROR_NO_TOKEN),
         // GetCurrentThreadEffectiveToken() (-6): thread token if impersonating, else process token.
         0xffff_fffa => Ok(thread_token_level(ctx)),
-        _ => Err(ERROR_INVALID_HANDLE),
+        h => tokens()
+            .handles
+            .iter()
+            .find(|&&(k, _)| k == h)
+            .map(|&(_, lvl)| lvl)
+            .ok_or(ERROR_INVALID_HANDLE),
     }
 }
 
 pub(super) fn is_valid_token(handle: u32) -> bool {
     handle == crate::advapi32::TOKEN_HANDLE
-        || handle == crate::advapi32::THREAD_TOKEN_HANDLE
         || matches!(handle, 0xffff_fffa | 0xffff_fffb | 0xffff_fffc)
+        || tokens().handles.iter().any(|&(k, _)| k == handle)
 }
 
 /// GetTokenInformation: returns information about the single administrator token model

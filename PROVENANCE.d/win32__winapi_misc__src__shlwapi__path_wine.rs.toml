@@ -1,0 +1,12 @@
+# win32/winapi_misc/src/shlwapi/path_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_misc/src/shlwapi/path_wine.rs"
+class = "wine-port"
+scope = "file"
+functions = ["canonicalize_w", "combine_w"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/kernelbase/path.c PathCanonicalizeW", "wine-12.0-rc1 dlls/kernelbase/path.c PathCombineW"]
+introduced_by = ["015d1936"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "PathCanonicalizeW and PathCombineW character-walk ports from Wine dlls/kernelbase/path.c, separated into their own LGPL module"

@@ -410,4 +410,95 @@ fn run_container_create_open_delete() {
     }
 
     assert!(CryptReleaseContext(&mut ctx, hprov, 0));
+
+    // W11: default container uses the user name ("user") for PP_CONTAINER (not "").
+    assert!(CryptAcquireContextA(
+        &mut ctx,
+        prov_ptr,
+        0,
+        p_ptr,
+        PROV_RSA_FULL,
+        CRYPT_NEWKEYSET
+    ));
+    let hdef = ctx.memory.read::<u32>(prov_ptr);
+    ctx.memory.write::<u32>(len_ptr, 64);
+    assert!(CryptGetProvParam(
+        &mut ctx,
+        hdef,
+        PP_CONTAINER,
+        out_ptr,
+        len_ptr,
+        0
+    ));
+    assert_eq!(ctx.memory.read_str(out_ptr), "user");
+
+    // W11: CryptReleaseContext with nonzero flags returns TRUE while other refs remain,
+    // and only fails with NTE_BAD_FLAGS on the final release.
+    assert!(CryptContextAddRef(&mut ctx, hdef, 0, 0));
+    assert!(CryptReleaseContext(&mut ctx, hdef, 1));
+    assert!(!CryptReleaseContext(&mut ctx, hdef, 1));
+    assert_eq!(last_error(), NTE_BAD_FLAGS);
+
+    // W11: bad phProv must neither delete an existing container nor create a new one.
+    assert!(!CryptAcquireContextA(
+        &mut ctx,
+        0xffff_f000,
+        0,
+        p_ptr,
+        PROV_RSA_FULL,
+        CRYPT_DELETEKEYSET
+    ));
+    assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+    // Default container still exists, so opening succeeds.
+    assert!(CryptAcquireContextA(
+        &mut ctx,
+        prov_ptr,
+        0,
+        p_ptr,
+        PROV_RSA_FULL,
+        0
+    ));
+    let hdef2 = ctx.memory.read::<u32>(prov_ptr);
+    assert!(CryptReleaseContext(&mut ctx, hdef2, 0));
+    assert!(CryptAcquireContextA(
+        &mut ctx,
+        prov_ptr,
+        0,
+        p_ptr,
+        PROV_RSA_FULL,
+        CRYPT_DELETEKEYSET
+    ));
+
+    // Bad phProv on CRYPT_NEWKEYSET must not create the container.
+    assert!(!CryptAcquireContextA(
+        &mut ctx,
+        0xffff_f000,
+        c_ptr,
+        p_ptr,
+        PROV_RSA_FULL,
+        CRYPT_NEWKEYSET
+    ));
+    assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+    assert!(!CryptAcquireContextA(
+        &mut ctx,
+        prov_ptr,
+        c_ptr,
+        p_ptr,
+        PROV_RSA_FULL,
+        0
+    ));
+    assert_eq!(last_error(), NTE_BAD_KEYSET);
+
+    // W11: CryptHashData and CryptGetHashParam check hHash before dwFlags.
+    assert!(!CryptHashData(&mut ctx, 0x1234_5678, data_ptr, 4, 0xdead));
+    assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+    assert!(!CryptGetHashParam(
+        &mut ctx,
+        0x1234_5678,
+        HP_HASHVAL,
+        out_ptr,
+        len_ptr,
+        0xdead
+    ));
+    assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
 }

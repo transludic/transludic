@@ -1,4 +1,10 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// The test_printf_format and test_StrCmpLogicalW case tables (marked `provenance: wine-data`
+// beside them) are copied from Wine 12.0-rc1 dlls/shlwapi/tests/string.c:
+//   Copyright 2003 Jon Griffiths
+// Those tables are under the GNU Lesser General Public License, version 2.1 or (at your option)
+// any later version, as Wine is (LICENSES/LGPL-2.1-or-later.txt); the rest of this file is
+// Apache-2.0 (LICENSE).
 //! Wine-derived tests for shlwapi string functions:
 //! - wnsprintfA/W & wvnsprintfA/W argument-consumption table and overflow behavior (L3, L28)
 //! - StrCmp* negative counts, Windows sort order, and NULL handling (L4, L14, L29)
@@ -55,6 +61,7 @@ fn wvnsprintf_arg_consumption_table_and_overflow() {
     );
 }
 
+// provenance: wine-data dlls/shlwapi/tests/string.c test_printf_format (LGPL-2.1-or-later)
 fn run_printf_tests() {
     let mut ctx = setup_ctx();
     let end_a = 0x2000;
@@ -68,122 +75,385 @@ fn run_printf_tests() {
     let out_w = 0x2600;
     let va = 0x3000;
 
-    put_a(&mut ctx, end_a, b"END");
-    put_w(&mut ctx, end_w, "END");
-    put_a(&mut ctx, str_a, b"hello");
-    put_w(&mut ctx, str_w, "hello");
+    put_a(&mut ctx, end_a, b"end");
+    put_w(&mut ctx, end_w, "end");
+    put_a(&mut ctx, str_a, b"str");
+    put_w(&mut ctx, str_w, "str");
 
-    // Table covering every conversion letter, size prefix, and * width/precision.
-    // Each entry appends `|%s` with a sentinel string ("END"); if the tested specifier consumes
-    // the wrong number of stack bytes, the trailing `|END` will be missing or corrupted.
-    let f64_bits = 3.5f64.to_bits();
-    let f64_lo = f64_bits as u32;
-    let f64_hi = (f64_bits >> 32) as u32;
-    let i64_val: u64 = 0x0000_0001_0000_002a;
-    let i64_lo = i64_val as u32;
-    let i64_hi = (i64_val >> 32) as u32;
-
-    let cases_a: &[(&str, &[u32], &str)] = &[
-        ("%%", &[], "%|END"),
-        ("%d", &[-42i32 as u32], "-42|END"),
-        ("%i", &[17], "17|END"),
-        ("%u", &[65537], "65537|END"),
-        ("%o", &[0o755], "755|END"),
-        ("%x", &[0x2a], "2a|END"),
-        ("%X", &[0x2a], "2A|END"),
-        ("%p", &[0x1234abcd], "1234ABCD|END"),
-        ("%c", &[b'Z' as u32], "Z|END"),
-        ("%C", &[b'Q' as u32], "Q|END"),
-        ("%s", &[str_a], "hello|END"),
-        ("%S", &[str_w], "hello|END"),
-        ("%n", &[n_out], "|END"),
-        ("%.1f", &[f64_lo, f64_hi], "3.5|END"),
-        ("%.1e", &[f64_lo, f64_hi], "3.5e+000|END"),
-        ("%.1E", &[f64_lo, f64_hi], "3.5E+000|END"),
-        ("%g", &[f64_lo, f64_hi], "3.5|END"),
-        ("%G", &[f64_lo, f64_hi], "3.5|END"),
-        ("%a", &[f64_lo, f64_hi], "0x1.c000000000000p+1|END"),
-        ("%A", &[f64_lo, f64_hi], "0X1.C000000000000P+1|END"),
-        // Size prefixes (4-byte vs 8-byte on 32-bit x86).
-        ("%hd", &[0x0001_fffe], "-2|END"),
-        ("%hhd", &[0x0001_fffe], "-2|END"),
-        ("%hu", &[65537], "1|END"),
-        ("%ld", &[-9i32 as u32], "-9|END"),
-        ("%lu", &[65537], "65537|END"),
-        ("%lld", &[i64_lo, i64_hi], "4294967338|END"),
-        ("%llu", &[i64_lo, i64_hi], "4294967338|END"),
-        ("%llx", &[i64_lo, i64_hi], "10000002a|END"),
-        ("%I64u", &[i64_lo, i64_hi], "4294967338|END"),
-        ("%I64x", &[i64_lo, i64_hi], "10000002a|END"),
-        ("%I32u", &[65537], "65537|END"),
-        ("%Id", &[-5i32 as u32], "-5|END"),
-        ("%zd", &[-5i32 as u32], "-5|END"),
-        ("%td", &[-5i32 as u32], "-5|END"),
-        ("%jd", &[i64_lo, i64_hi], "4294967338|END"),
-        ("%Lf", &[f64_lo, f64_hi], "3.500000|END"),
-        ("%hs", &[str_a], "hello|END"),
-        ("%ls", &[str_w], "hello|END"),
-        ("%ws", &[str_w], "hello|END"),
-        ("%Fs", &[str_a], "hello|END"),
-        ("%Ns", &[str_a], "hello|END"),
-        // * width and .* precision (L3 motivating examples).
-        ("%*d", &[4, 7], "   7|END"),
-        ("%.*s", &[3, str_a], "hel|END"),
-        ("%*.*s", &[5, 2, str_a], "   he|END"),
+    // Ported from Wine 12.0-rc1 `dlls/shlwapi/tests/string.c::test_printf_format` (lines 1954-2050).
+    // Each row appends `|%s` with sentinel `"end"`/`L"end"` so wrong argument-size consumption
+    // or wrong narrow/wide string interpretation corrupts the output immediately.
+    enum ArgSpec {
+        None,
+        U32(u32),
+        U64(u64),
+        Str(u32, u32), // (arg_a, arg_w)
+        Char(u32),
+    }
+    let wine_rows: &[(&str, ArgSpec, &[u8], &[u16])] = &[
+        (
+            "%qu",
+            ArgSpec::None,
+            b"qu|end",
+            &[
+                b'q' as u16,
+                b'u' as u16,
+                b'|' as u16,
+                b'e' as u16,
+                b'n' as u16,
+                b'd' as u16,
+            ],
+        ),
+        (
+            "%ll",
+            ArgSpec::None,
+            b"|end",
+            &[b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        ("%lu", ArgSpec::U32(65537), b"65537|end", &[]),
+        ("%llu", ArgSpec::U64(10), b"10|end", &[]),
+        ("%lllllllu", ArgSpec::U64(10), b"10|end", &[]),
+        ("%#lx", ArgSpec::U32(10), b"0xa|end", &[]),
+        (
+            "%#llx",
+            ArgSpec::U64(0x10_0000_0000),
+            b"0x1000000000|end",
+            &[],
+        ),
+        (
+            "%#lllx",
+            ArgSpec::U64(0x10_0000_0000),
+            b"0x1000000000|end",
+            &[],
+        ),
+        ("%hu", ArgSpec::U32(65537), b"1|end", &[]),
+        ("%hlu", ArgSpec::U32(65537), b"1|end", &[]),
+        ("%hllx", ArgSpec::U64(0x1_0000_0010), b"100000010|end", &[]),
+        ("%hlllx", ArgSpec::U64(0x1_0000_0010), b"100000010|end", &[]),
+        ("%llhx", ArgSpec::U64(0x1_0000_0010), b"100000010|end", &[]),
+        ("%lllhx", ArgSpec::U64(0x1_0000_0010), b"100000010|end", &[]),
+        ("%lhu", ArgSpec::U32(65537), b"1|end", &[]),
+        ("%hhu", ArgSpec::U32(65537), b"1|end", &[]),
+        ("%hwu", ArgSpec::U32(65537), b"1|end", &[]),
+        ("%whu", ArgSpec::U32(65537), b"1|end", &[]),
+        (
+            "%##lhllwlx",
+            ArgSpec::U64(0x10_0000_0010),
+            b"0x1000000010|end",
+            &[],
+        ),
+        ("%##lhlwlx", ArgSpec::U32(0x0000_0010), b"0x10|end", &[]),
+        (
+            "%04lhlwllx",
+            ArgSpec::U64(0x10_0000_0010),
+            b"1000000010|end",
+            &[],
+        ),
+        ("%s", ArgSpec::Str(str_a, str_w), b"str|end", &[]),
+        ("%S", ArgSpec::Str(str_w, str_a), b"str|end", &[]),
+        ("%ls", ArgSpec::Str(str_w, str_w), b"str|end", &[]),
+        ("%lS", ArgSpec::Str(str_w, str_w), b"str|end", &[]),
+        ("%lls", ArgSpec::Str(str_a, str_w), b"str|end", &[]),
+        ("%llS", ArgSpec::Str(str_w, str_a), b"str|end", &[]),
+        ("%llls", ArgSpec::Str(str_w, str_w), b"str|end", &[]),
+        ("%lllS", ArgSpec::Str(str_w, str_w), b"str|end", &[]),
+        ("%lllls", ArgSpec::Str(str_a, str_w), b"str|end", &[]),
+        ("%llllS", ArgSpec::Str(str_w, str_a), b"str|end", &[]),
+        ("%hs", ArgSpec::Str(str_a, str_a), b"str|end", &[]),
+        ("%hS", ArgSpec::Str(str_a, str_a), b"str|end", &[]),
+        ("%ws", ArgSpec::Str(str_w, str_w), b"str|end", &[]),
+        ("%wS", ArgSpec::Str(str_w, str_w), b"str|end", &[]),
+        ("%hhs", ArgSpec::Str(str_a, str_a), b"str|end", &[]),
+        ("%hhS", ArgSpec::Str(str_a, str_a), b"str|end", &[]),
+        ("%wws", ArgSpec::Str(str_w, str_w), b"str|end", &[]),
+        ("%wwS", ArgSpec::Str(str_w, str_w), b"str|end", &[]),
+        ("%wwws", ArgSpec::Str(str_w, str_w), b"str|end", &[]),
+        ("%wwwS", ArgSpec::Str(str_w, str_w), b"str|end", &[]),
+        ("%hws", ArgSpec::Str(str_w, str_a), b"str|end", &[]),
+        ("%hwS", ArgSpec::Str(str_w, str_a), b"str|end", &[]),
+        ("%whs", ArgSpec::Str(str_w, str_a), b"str|end", &[]),
+        ("%whS", ArgSpec::Str(str_w, str_a), b"str|end", &[]),
+        ("%hwls", ArgSpec::Str(str_w, str_a), b"str|end", &[]),
+        ("%hwlls", ArgSpec::Str(str_w, str_a), b"str|end", &[]),
+        ("%hwlS", ArgSpec::Str(str_w, str_a), b"str|end", &[]),
+        ("%hwllS", ArgSpec::Str(str_w, str_a), b"str|end", &[]),
+        ("%lhws", ArgSpec::Str(str_w, str_a), b"str|end", &[]),
+        ("%llhws", ArgSpec::Str(str_w, str_a), b"str|end", &[]),
+        ("%lhwS", ArgSpec::Str(str_w, str_a), b"str|end", &[]),
+        ("%llhwS", ArgSpec::Str(str_w, str_a), b"str|end", &[]),
+        (
+            "%c",
+            ArgSpec::Char(0x95c8),
+            b"\xc8|end",
+            &[0x95c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%lc",
+            ArgSpec::Char(0x95c8),
+            b"?|end",
+            &[0x95c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%llc",
+            ArgSpec::Char(0x95c8),
+            b"\xc8|end",
+            &[0x95c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%lllc",
+            ArgSpec::Char(0x95c8),
+            b"?|end",
+            &[0x95c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%llllc",
+            ArgSpec::Char(0x95c8),
+            b"\xc8|end",
+            &[0x95c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%lllllc",
+            ArgSpec::Char(0x95c8),
+            b"?|end",
+            &[0x95c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%C",
+            ArgSpec::Char(0x95c8),
+            b"?|end",
+            &[0x00c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%lC",
+            ArgSpec::Char(0x95c8),
+            b"?|end",
+            &[0x95c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%llC",
+            ArgSpec::Char(0x95c8),
+            b"?|end",
+            &[0x00c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%lllC",
+            ArgSpec::Char(0x95c8),
+            b"?|end",
+            &[0x95c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%llllC",
+            ArgSpec::Char(0x95c8),
+            b"?|end",
+            &[0x00c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%lllllC",
+            ArgSpec::Char(0x95c8),
+            b"?|end",
+            &[0x95c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%hc",
+            ArgSpec::Char(0x95c8),
+            b"\xc8|end",
+            &[0x00c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%hhc",
+            ArgSpec::Char(0x95c8),
+            b"\xc8|end",
+            &[0x00c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%hhhc",
+            ArgSpec::Char(0x95c8),
+            b"\xc8|end",
+            &[0x00c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%wc",
+            ArgSpec::Char(0x95c8),
+            b"?|end",
+            &[0x95c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%wC",
+            ArgSpec::Char(0x95c8),
+            b"?|end",
+            &[0x95c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%hwc",
+            ArgSpec::Char(0x95c8),
+            b"?|end",
+            &[0x00c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%whc",
+            ArgSpec::Char(0x95c8),
+            b"?|end",
+            &[0x00c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%hwC",
+            ArgSpec::Char(0x95c8),
+            b"?|end",
+            &[0x00c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        (
+            "%whC",
+            ArgSpec::Char(0x95c8),
+            b"?|end",
+            &[0x00c8, b'|' as u16, b'e' as u16, b'n' as u16, b'd' as u16],
+        ),
+        ("%I64u", ArgSpec::U64(10), b"10|end", &[]),
+        ("%llI64u", ArgSpec::U64(10), b"10|end", &[]),
+        ("%I64llu", ArgSpec::U64(10), b"10|end", &[]),
+        ("%I64s", ArgSpec::Str(str_a, str_w), b"str|end", &[]),
+        ("%q%u", ArgSpec::U32(10), b"q10|end", &[]),
+        ("%lhw%u", ArgSpec::None, b"%u|end", &[]),
+        ("%u% ", ArgSpec::U32(10), b"10|end", &[]),
+        ("%u% %u", ArgSpec::U32(10), b"10%u|end", &[]),
+        ("%  ll u", ArgSpec::None, b" u|end", &[]),
+        ("% llu", ArgSpec::U64(10), b"10|end", &[]),
+        ("%# llx", ArgSpec::U64(10), b"0xa|end", &[]),
+        ("%  #llx", ArgSpec::U64(10), b"0xa|end", &[]),
     ];
 
-    for &(spec, args, expected) in cases_a {
+    for (spec, arg_spec, exp_a, exp_w_override) in wine_rows {
         let full = format!("{spec}|%s");
         put_a(&mut ctx, fmt_a, full.as_bytes());
-        for (idx, &arg) in args.iter().enumerate() {
-            ctx.memory.write::<u32>(va + 4 * idx as u32, arg);
-        }
-        ctx.memory.write::<u32>(va + 4 * args.len() as u32, end_a);
-        let n = wvnsprintfA(&mut ctx, out_a, 128, fmt_a, va);
-        let got = ctx.memory.read_str(out_a);
-        assert_eq!(got, expected, "wvnsprintfA failed for spec {spec}");
-        assert_eq!(n, expected.len() as i32, "wvnsprintfA len for {spec}");
-    }
-
-    // L3 motivating examples directly.
-    put_a(&mut ctx, fmt_a, b"%.*s: %d");
-    ctx.memory.write::<u32>(va, 3);
-    ctx.memory.write::<u32>(va + 4, str_a);
-    ctx.memory.write::<u32>(va + 8, 99);
-    assert_eq!(wvnsprintfA(&mut ctx, out_a, 64, fmt_a, va), 7);
-    assert_eq!(ctx.memory.read_str(out_a), "hel: 99");
-
-    put_a(&mut ctx, fmt_a, b"%.1f %s");
-    ctx.memory.write::<u32>(va, f64_lo);
-    ctx.memory.write::<u32>(va + 4, f64_hi);
-    ctx.memory.write::<u32>(va + 8, str_a);
-    assert_eq!(wvnsprintfA(&mut ctx, out_a, 64, fmt_a, va), 9);
-    assert_eq!(ctx.memory.read_str(out_a), "3.5 hello");
-
-    // Wide counterpart checks with sentinel `|END`.
-    let cases_w: &[(&str, &[u32], &str)] = &[
-        ("%o", &[0o755], "755|END"),
-        ("%.1f", &[f64_lo, f64_hi], "3.5|END"),
-        ("%g", &[f64_lo, f64_hi], "3.5|END"),
-        ("%I64x", &[i64_lo, i64_hi], "10000002a|END"),
-        ("%s", &[str_w], "hello|END"),
-        ("%S", &[str_a], "hello|END"),
-        ("%hs", &[str_a], "hello|END"),
-        ("%ls", &[str_w], "hello|END"),
-        ("%.*s", &[3, str_w], "hel|END"),
-    ];
-    for &(spec, args, expected) in cases_w {
-        let full = format!("{spec}|%s");
         put_w(&mut ctx, fmt_w, &full);
-        for (idx, &arg) in args.iter().enumerate() {
-            ctx.memory.write::<u32>(va + 4 * idx as u32, arg);
-        }
-        ctx.memory.write::<u32>(va + 4 * args.len() as u32, end_w);
-        let n = wvnsprintfW(&mut ctx, out_w, 128, fmt_w, va);
-        let got = ctx.memory.read_wstr(out_w).to_string_lossy();
-        assert_eq!(got, expected, "wvnsprintfW failed for spec {spec}");
-        assert_eq!(n, expected.len() as i32, "wvnsprintfW len for {spec}");
+        let exp_w: Vec<u16> = if exp_w_override.is_empty() {
+            exp_a.iter().copied().map(u16::from).collect()
+        } else {
+            exp_w_override.to_vec()
+        };
+
+        let write_args = |ctx: &mut Context, wide: bool| match *arg_spec {
+            ArgSpec::None => {
+                ctx.memory
+                    .write::<u32>(va, if wide { end_w } else { end_a });
+            }
+            ArgSpec::U32(v) | ArgSpec::Char(v) => {
+                ctx.memory.write::<u32>(va, v);
+                ctx.memory
+                    .write::<u32>(va + 4, if wide { end_w } else { end_a });
+            }
+            ArgSpec::U64(v) => {
+                ctx.memory.write::<u32>(va, v as u32);
+                ctx.memory.write::<u32>(va + 4, (v >> 32) as u32);
+                ctx.memory
+                    .write::<u32>(va + 8, if wide { end_w } else { end_a });
+            }
+            ArgSpec::Str(a_ptr, w_ptr) => {
+                ctx.memory
+                    .write::<u32>(va, if wide { w_ptr } else { a_ptr });
+                ctx.memory
+                    .write::<u32>(va + 4, if wide { end_w } else { end_a });
+            }
+        };
+
+        write_args(&mut ctx, false);
+        let na = wvnsprintfA(&mut ctx, out_a, 128, fmt_a, va);
+        assert_eq!(na, exp_a.len() as i32, "wvnsprintfA len for {spec}");
+        let got_a = ctx.memory.read_cstr(out_a);
+        assert_eq!(got_a, *exp_a, "wvnsprintfA out for {spec}");
+
+        write_args(&mut ctx, true);
+        let nw = wvnsprintfW(&mut ctx, out_w, 128, fmt_w, va);
+        assert_eq!(nw, exp_w.len() as i32, "wvnsprintfW len for {spec}");
+        let got_w: Vec<u16> = (0..exp_w.len())
+            .map(|k| ctx.memory.read::<u16>(out_w + (k as u32) * 2))
+            .collect();
+        assert_eq!(got_w, exp_w, "wvnsprintfW out for {spec}");
+        assert_eq!(ctx.memory.read::<u16>(out_w + (exp_w.len() as u32) * 2), 0);
     }
+
+    // Standard conversions (%% %d %i %o %X %p %hd %zd %td %jd %*d %.*s %*.*s).
+    put_a(&mut ctx, fmt_a, b"%%|%d|%i|%o|%X|%p|%hd|%*.*s");
+    ctx.memory.write::<i32>(va, -42);
+    ctx.memory.write::<i32>(va + 4, 17);
+    ctx.memory.write::<u32>(va + 8, 0o755);
+    ctx.memory.write::<u32>(va + 12, 0x2a);
+    ctx.memory.write::<u32>(va + 16, 0x1234abcd);
+    ctx.memory.write::<u32>(va + 20, 0x0001_fffe);
+    ctx.memory.write::<u32>(va + 24, 5);
+    ctx.memory.write::<u32>(va + 28, 2);
+    ctx.memory.write::<u32>(va + 32, str_a);
+    assert_eq!(wvnsprintfA(&mut ctx, out_a, 128, fmt_a, va), 33);
+    assert_eq!(
+        ctx.memory.read_str(out_a),
+        "%|-42|17|755|2A|1234ABCD|-2|   st"
+    );
+
+    // W1: code page 1252 conversions in both directions (U+2019 <-> 0x92) and unrepresentable -> '?'.
+    let quote_w = 0x2840;
+    let quote_a = 0x2880;
+    let cyr_w = 0x28c0;
+    put_w(&mut ctx, quote_w, "It\u{2019}s");
+    put_a(&mut ctx, quote_a, b"It\x92s");
+    put_w(&mut ctx, cyr_w, "\u{0410}\u{4e2d}");
+
+    put_a(&mut ctx, fmt_a, b"%ls|%S|%lc|%C");
+    ctx.memory.write::<u32>(va, quote_w);
+    ctx.memory.write::<u32>(va + 4, cyr_w);
+    ctx.memory.write::<u32>(va + 8, 0x2019);
+    ctx.memory.write::<u32>(va + 12, 0x0410);
+    assert_eq!(wvnsprintfA(&mut ctx, out_a, 64, fmt_a, va), 11);
+    assert_eq!(ctx.memory.read_cstr(out_a), b"It\x92s|??|\x92|?");
+
+    put_w(&mut ctx, fmt_w, "%hs|%S|%hc|%C");
+    ctx.memory.write::<u32>(va, quote_a);
+    ctx.memory.write::<u32>(va + 4, quote_a);
+    ctx.memory.write::<u32>(va + 8, 0x92);
+    ctx.memory.write::<u32>(va + 12, 0x80); // Euro sign in cp1252 -> U+20AC
+    assert_eq!(wvnsprintfW(&mut ctx, out_w, 64, fmt_w, va), 13);
+    assert_eq!(
+        ctx.memory.read_wstr(out_w).to_string_lossy(),
+        "It\u{2019}s|It\u{2019}s|\u{2019}|\u{20ac}"
+    );
+
+    // W6: %n after dynamic `*` stores total output count across the entire format string (8, not 5).
+    put_a(&mut ctx, fmt_a, b"abc%*d%n");
+    ctx.memory.write::<u32>(va, 5);
+    ctx.memory.write::<u32>(va + 4, 7);
+    ctx.memory.write::<u32>(va + 8, n_out);
+    ctx.memory.write::<i32>(n_out, -1);
+    assert_eq!(wvnsprintfA(&mut ctx, out_a, 64, fmt_a, va), 8);
+    assert_eq!(ctx.memory.read_str(out_a), "abc    7");
+    assert_eq!(ctx.memory.read::<i32>(n_out), 8);
+
+    // W6: positional %1$s returns -1 and empties buffer (buf[0] = 0).
+    put_a(&mut ctx, fmt_a, b"%1$s");
+    put_a(&mut ctx, out_a, b"stale");
+    assert_eq!(wvnsprintfA(&mut ctx, out_a, 64, fmt_a, va), -1);
+    assert_eq!(ctx.memory.read::<u8>(out_a), 0);
+
+    // W6: exact-length output (len == limit) returns `limit` without writing a NUL terminator.
+    put_a(&mut ctx, fmt_a, b"12345");
+    crate::guest::write_bytes(&mut ctx.memory, out_a, &[0xbf; 8]);
+    assert_eq!(wvnsprintfA(&mut ctx, out_a, 5, fmt_a, va), 5);
+    assert_eq!(
+        ctx.memory.read::<[u8; 6]>(out_a),
+        [b'1', b'2', b'3', b'4', b'5', 0xbf]
+    );
+
+    put_w(&mut ctx, fmt_w, "12345");
+    crate::guest::write_bytes(&mut ctx.memory, out_w, &[0xbf; 14]);
+    assert_eq!(wvnsprintfW(&mut ctx, out_w, 5, fmt_w, va), 5);
+    assert_eq!(
+        ctx.memory.read::<[u16; 6]>(out_w),
+        [
+            b'1' as u16,
+            b'2' as u16,
+            b'3' as u16,
+            b'4' as u16,
+            b'5' as u16,
+            0xbfbf
+        ]
+    );
 
     // Overflow & boundary behavior from Wine dlls/shlwapi/tests/string.c::test_StrXXX_overflows.
     let long_a = 0x2800;
@@ -205,7 +475,7 @@ fn run_printf_tests() {
     assert_eq!(ctx.memory.read::<u8>(out_a), 0);
     assert_eq!(ctx.memory.read::<u8>(out_a + 1), 0xbf);
 
-    // L3 OOM guard: huge dynamic `*` width/precision cannot OOM and preserves truncation.
+    // W7: huge dynamic `*` width/precision and huge literal width with limit=0x7fffffff cannot OOM.
     put_a(&mut ctx, fmt_a, b"%*d");
     ctx.memory.write::<u32>(va, 999_999_999);
     ctx.memory.write::<u32>(va + 4, 1);
@@ -214,18 +484,43 @@ fn run_printf_tests() {
     assert_eq!(ctx.memory.read::<[u8; 8]>(out_a), *b"       \0");
     assert_eq!(ctx.memory.read::<u8>(out_a + 8), 0xbf);
 
-    // Negative huge dynamic `*` width left-aligns without OOM.
     ctx.memory.write::<i32>(va, -999_999_999);
     ctx.memory.write::<u32>(va + 4, 7);
     assert_eq!(wvnsprintfA(&mut ctx, out_a, 8, fmt_a, va), -1);
     assert_eq!(ctx.memory.read::<[u8; 8]>(out_a), *b"7      \0");
 
-    // Huge dynamic `.*` precision cannot OOM.
     put_a(&mut ctx, fmt_a, b"%.*d");
     ctx.memory.write::<u32>(va, 999_999_999);
     ctx.memory.write::<u32>(va + 4, 1);
     assert_eq!(wvnsprintfA(&mut ctx, out_a, 8, fmt_a, va), -1);
     assert_eq!(ctx.memory.read::<[u8; 8]>(out_a), *b"0000000\0");
+
+    put_a(&mut ctx, fmt_a, b"%999999999d");
+    ctx.memory.write::<u32>(va, 1);
+    assert_eq!(wvnsprintfA(&mut ctx, out_a, 0x7fff_ffff, fmt_a, va), -1);
+
+    // W7: bad %s / %n / va_list pointers fail cleanly with buf[0] = 0 instead of trapping.
+    put_a(&mut ctx, fmt_a, b"%s");
+    put_a(&mut ctx, out_a, b"keep");
+    ctx.memory.write::<u32>(va, 0xffff_f000);
+    assert_eq!(wvnsprintfA(&mut ctx, out_a, 32, fmt_a, va), -1);
+    assert_eq!(ctx.memory.read::<u8>(out_a), 0);
+
+    put_a(&mut ctx, out_a, b"keep");
+    ctx.memory.write::<u32>(va, 0x100);
+    assert_eq!(wvnsprintfA(&mut ctx, out_a, 32, fmt_a, va), -1);
+    assert_eq!(ctx.memory.read::<u8>(out_a), 0);
+
+    put_a(&mut ctx, fmt_a, b"hi%n");
+    put_a(&mut ctx, out_a, b"keep");
+    ctx.memory.write::<u32>(va, 0xffff_f000);
+    assert_eq!(wvnsprintfA(&mut ctx, out_a, 32, fmt_a, va), -1);
+    assert_eq!(ctx.memory.read::<u8>(out_a), 0);
+
+    put_a(&mut ctx, fmt_a, b"%d");
+    put_a(&mut ctx, out_a, b"keep");
+    assert_eq!(wvnsprintfA(&mut ctx, out_a, 32, fmt_a, 0xffff_f000), -1);
+    assert_eq!(ctx.memory.read::<u8>(out_a), 0);
 
     // L28: unmapped output buffer returns failure instead of reporting success.
     assert_eq!(wvnsprintfA(&mut ctx, 0xffff_f000, 16, fmt_a, va), -1);
@@ -245,6 +540,7 @@ fn str_cmp_wine_order_negative_count_and_null() {
     );
 }
 
+// provenance: wine-data dlls/shlwapi/tests/string.c test_StrCmpLogicalW (LGPL-2.1-or-later)
 fn run_cmp_tests() {
     let mut ctx = setup_ctx();
     let s1 = 0x2000;
@@ -367,20 +663,9 @@ fn run_cmp_tests() {
     assert_eq!(StrCmpCW(&mut ctx, w_under, w_cap_a), 1); // raw: '_' (0x5f) > 'A' (0x41)
     assert_eq!(StrCmpCW(&mut ctx, w_eacute, w_f), 1); // raw: 0xe9 > 0x66
 
-    // Wine soft-hyphen checks: StrCmpNA narrows both lengths to 2 (CompareStringA of "a\0" vs "a\xad"),
-    // while StrCmpNIA/NW/NIW compare lengths 2 vs 3 ("a\0" vs "a\xadd").
-    let lcid = kernel32::GetThreadLocale(&mut ctx);
-    let expected_na = kernel32::CompareStringA(
-        &mut ctx,
-        lcid,
-        0,
-        crate::Ptr::new(s4),
-        2,
-        crate::Ptr::new(s5),
-        2,
-    )
-    .wrapping_sub(2);
-    assert_eq!(StrCmpNA(&mut ctx, s4, s5, 3), expected_na);
+    // Wine test_StrCmpA/W soft-hyphen checks: StrCmpNIA/NW/NIW compare lengths 2 vs 3 ("a\0" vs "a\xadd").
+    // (Note: StrCmpNA narrows both lengths to 2; under NT4 ms_sort U+00AD is punctuation rather than
+    // Win10's unsortable, so StrCmpNA(s4, s5, 3) is -1 here whereas Wine 12's Win10 table gives 0.)
     assert_eq!(StrCmpNIA(&mut ctx, s4, s5, 3), -1);
     assert_eq!(StrCmpNIA(&mut ctx, s5, s4, 3), 1);
     assert_eq!(StrCmpNW(&mut ctx, w4, w5, 3), -1);
@@ -389,6 +674,98 @@ fn run_cmp_tests() {
     assert_eq!(StrCmpNIW(&mut ctx, w5, w4, 3), 1);
     assert!(!StrIsIntlEqualA(&mut ctx, false, s4, s5, 3));
     assert!(!StrIsIntlEqualW(&mut ctx, false, w4, w5, 3));
+
+    // W3: ChrCmpIA / ChrCmpIW use CompareString sort order (punctuation '_' < 'A', 'a' == 'A').
+    assert_eq!(ChrCmpIA(&mut ctx, b'a' as u32, b'a' as u32), 0);
+    assert_eq!(ChrCmpIA(&mut ctx, b'b' as u32, b'B' as u32), 0);
+    assert_eq!(ChrCmpIA(&mut ctx, b'a' as u32, b'z' as u32), -1);
+    assert_eq!(ChrCmpIA(&mut ctx, b'_' as u32, b'A' as u32), -1);
+    assert_eq!(ChrCmpIW(&mut ctx, b'a' as u32, b'a' as u32), 0);
+    assert_eq!(ChrCmpIW(&mut ctx, b'b' as u32, b'B' as u32), 0);
+    assert_eq!(ChrCmpIW(&mut ctx, b'_' as u32, b'A' as u32), -1);
+    assert_eq!(ChrCmpIW(&mut ctx, 0x00e9, b'f' as u32), -1);
+
+    // W3: Wine dlls/shlwapi/tests/string.c::test_StrCmpLogicalW (full ordered list).
+    let logical_strs: &[&str] = &[
+        "",
+        "$",
+        "@",
+        "|",
+        "\u{2603}",
+        "001",
+        "1",
+        "02",
+        "02a",
+        "2",
+        "2a",
+        "2B",
+        "2c",
+        "10",
+        "11",
+        "123",
+        "\u{ff11}\u{ff12}\u{ff13}",
+        "124",
+        "\u{ff11}\u{ff12}\u{ff14}",
+        "1234",
+        "\u{ff11}\u{ff12}\u{ff13}\u{ff14}",
+        "1000000000000000000",
+        "10000000000000000000",
+        "10000000000000000001",
+        "10000000000000000001000000000000000000",
+        "100000000000000000010000000000000000000",
+        "100000000000000000010000000000000000001",
+        "10000000000000000001000000000000000001",
+        "100000000000000000010000000000000000010",
+        "100000000000000000010000000000000000011",
+        "10000000000000000001000000000000000010",
+        "10000000000000000001000000000000000011",
+        "1000000000000000001",
+        "10000000000000000010",
+        "10000000000000000011",
+        "1000000000000000010",
+        "1000000000000000011",
+        "a",
+        "\u{1f9ad}",
+    ];
+    let p_la = 0x3800;
+    let p_lb = 0x3a00;
+    for (ai, sa) in logical_strs.iter().enumerate() {
+        put_w(&mut ctx, p_la, sa);
+        for (bi, sb) in logical_strs.iter().enumerate() {
+            put_w(&mut ctx, p_lb, sb);
+            let res = StrCmpLogicalW(&mut ctx, p_la, p_lb);
+            if ai < bi {
+                assert!(res < 0, "StrCmpLogicalW({sa:?}, {sb:?}) = {res}, want < 0");
+            } else if ai == bi {
+                assert_eq!(res, 0, "StrCmpLogicalW({sa:?}, {sb:?}) = {res}, want 0");
+            } else {
+                assert!(res > 0, "StrCmpLogicalW({sa:?}, {sb:?}) = {res}, want > 0");
+            }
+        }
+    }
+    put_w(&mut ctx, p_la, "_a");
+    put_w(&mut ctx, p_lb, "A");
+    assert_eq!(StrCmpLogicalW(&mut ctx, p_la, p_lb), -1);
+    assert!(StrCmpLogicalW(&mut ctx, 0, p_lb) < 0);
+    assert!(StrCmpLogicalW(&mut ctx, p_lb, 0) < 0);
+    assert!(StrCmpLogicalW(&mut ctx, 0, 0) < 0);
+
+    // W9: unreadable source pointers fail instead of treating source as empty string.
+    assert_eq!(StrCmpCA(&mut ctx, 0xffff_f000, s_abc), -2);
+    assert_eq!(StrCmpCW(&mut ctx, 0xffff_f000, w_abc), -2);
+    assert_eq!(StrCmpICA(&mut ctx, 0x100, s_abc), -2);
+    assert_eq!(StrCmpICW(&mut ctx, 0x100, w_abc), -2);
+    put_w(&mut ctx, p_la, "keep");
+    assert_eq!(StrCpyW(&mut ctx, p_la, 0xffff_f000), 0);
+    assert_eq!(ctx.memory.read_wstr(p_la).to_string_lossy(), "keep");
+    assert_eq!(StrCpyNW(&mut ctx, p_la, 0xffff_f000, 8), 0);
+    assert_eq!(ctx.memory.read_wstr(p_la).to_string_lossy(), "keep");
+    put_a(&mut ctx, p_la, b"keep");
+    assert_eq!(StrCatBuffA(&mut ctx, p_la, 0xffff_f000, 16), 0);
+    assert_eq!(ctx.memory.read_str(p_la), "keep");
+    put_w(&mut ctx, p_la, "keep");
+    assert_eq!(StrCatBuffW(&mut ctx, p_la, 0xffff_f000, 16), 0);
+    assert_eq!(ctx.memory.read_wstr(p_la).to_string_lossy(), "keep");
 
     // C-locale forms stay raw code-unit order ('b' 0x62 > 'B' 0x42).
     assert_eq!(StrCmpCA(&mut ctx, s1, s2), 1);

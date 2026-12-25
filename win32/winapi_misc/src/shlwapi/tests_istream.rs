@@ -220,14 +220,66 @@ fn run_istream_tests() {
     );
     let rstm = ctx.memory.read::<u32>(stm_out);
     assert_eq!(FileStream::SetSize(&mut ctx, rstm, 4), S_OK);
-    // L39: Read on bad/unreadable buffer returns S_FALSE (Wine filestream_Read).
+    // L39 & W13: Read with NULL or bad buffer returns S_FALSE without touching *pcbRead
+    // (Wine: dlls/shcore/main.c filestream_Read).
     crate::guest::write_bytes(&mut ctx.memory, cnt, &0x5555_5555u32.to_le_bytes());
+    assert_eq!(FileStream::Read(&mut ctx, rstm, 0, 4, cnt), S_FALSE);
+    assert_eq!(ctx.memory.read::<u32>(cnt), 0x5555_5555);
     assert_eq!(
         FileStream::Read(&mut ctx, rstm, 0xffff_fff0, 4, cnt),
         S_FALSE
     );
     assert_eq!(ctx.memory.read::<u32>(cnt), 0x5555_5555);
+    // L28: bad output pointers fail cleanly instead of returning S_OK.
+    assert_eq!(
+        FileStream::Read(&mut ctx, rstm, buf, 0, 0x100),
+        0x8003_0009 /* STG_E_INVALIDPOINTER */
+    );
+    assert_eq!(
+        FileStream::Seek(&mut ctx, rstm, 0, 0, 0x100),
+        0x8003_0009 /* STG_E_INVALIDPOINTER */
+    );
+    assert_eq!(
+        FileStream::Clone(&mut ctx, rstm, 0x100),
+        0x8000_4003 /* E_POINTER */
+    );
+    assert_eq!(
+        FileStream::QueryInterface(&mut ctx, rstm, 0x100, 0x100),
+        0x8000_4003 /* E_POINTER */
+    );
     assert_eq!(FileStream::Release(&mut ctx, rstm), 0);
+
+    // W13: Write with NULL buffer returns HRESULT_FROM_WIN32(ERROR_NOACCESS) and leaves
+    // *pcbWritten untouched (Wine: dlls/shcore/main.c filestream_Write).
+    assert_eq!(
+        SHCreateStreamOnFileA(&mut ctx, path_a, STGM_READWRITE, stm_out),
+        S_OK
+    );
+    let wstm = ctx.memory.read::<u32>(stm_out);
+    crate::guest::write_bytes(&mut ctx.memory, cnt, &0x7777_7777u32.to_le_bytes());
+    assert_eq!(
+        FileStream::Write(&mut ctx, wstm, 0, 4, cnt),
+        hresult_from_win32(crate::guest::ERROR_NOACCESS)
+    );
+    assert_eq!(ctx.memory.read::<u32>(cnt), 0x7777_7777);
+    assert_eq!(
+        FileStream::Write(&mut ctx, wstm, buf, 0, 0x100),
+        0x8003_0009 /* STG_E_INVALIDPOINTER */
+    );
+    assert_eq!(FileStream::Release(&mut ctx, wstm), 0);
+
+    // L28 & W9: bad output ppstm fails with E_POINTER BEFORE opening or truncating the file.
+    std::fs::write(dir.join("bad_out.bin"), b"preserve me").unwrap();
+    crate::guest::write_bytes(&mut ctx.memory, path_a, b"bad_out.bin\0");
+    assert_eq!(
+        SHCreateStreamOnFileA(&mut ctx, path_a, STGM_READWRITE | STGM_CREATE, 0x100),
+        0x8000_4003 /* E_POINTER */
+    );
+    assert_eq!(
+        std::fs::read(dir.join("bad_out.bin")).unwrap(),
+        b"preserve me",
+        "bad output pointer must fail before truncating an existing file"
+    );
 
     // SHCreateStreamOnFileEx with fCreate=true on existing file -> ERROR_FILE_EXISTS (0x80070050).
     let w: Vec<u8> = "stream_test.bin\0"

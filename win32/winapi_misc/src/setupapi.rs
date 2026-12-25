@@ -7,6 +7,7 @@ use runtime::Context;
 
 const INVALID_HANDLE_VALUE: u32 = 0xffff_ffff;
 const DUMMY_DEVINFO_SET: u32 = 1;
+const DIGCF_ALLCLASSES: u32 = 0x4;
 const SP_DEVICE_INTERFACE_DATA_SIZE: u32 = 28;
 const SP_DEVINFO_DATA_SIZE: u32 = 28;
 const ERROR_INVALID_HANDLE: u32 = 6;
@@ -14,44 +15,54 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_NO_MORE_ITEMS: u32 = 259;
 const ERROR_INVALID_USER_BUFFER: u32 = 1784;
 
-/// SetupDiGetClassDevsA: returns a valid empty HDEVINFO handle matching SetupDiGetClassDevsW.
-// Wine: dlls/setupapi/devinst.c SetupDiGetClassDevsA -> SetupDiGetClassDevsExA ->
-// SetupDiGetClassDevsExW (allocates a DeviceInfoSet handle even when no devices match).
-#[win32_derive::dllexport]
-pub fn SetupDiGetClassDevsA(
-    _ctx: &mut Context,
-    class_guid: u32,
-    enumerator: u32,
-    hwnd_parent: u32,
-    flags: u32,
-) -> u32 {
-    let _ = (class_guid, enumerator, hwnd_parent, flags);
+fn get_class_devs(ctx: &Context, api: &'static str, class_guid: u32, flags: u32) -> u32 {
+    if class_guid == 0 && (flags & DIGCF_ALLCLASSES) == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
+    if class_guid != 0 && crate::guest::user_bytes(&ctx.memory, class_guid, 16).is_none() {
+        crate::guest::bad_pointer(api, class_guid);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
     crate::faked::faked!(
         "setupapi",
-        "SetupDiGetClassDevsA returns an empty device info set (no PnP/HID devices enumerated)"
+        "SetupDiGetClassDevs returns an empty device info set (no PnP/HID devices enumerated)"
     );
     crate::kernel32::set_last_error(0);
     DUMMY_DEVINFO_SET
 }
 
-/// SetupDiGetClassDevsW: returns a valid empty HDEVINFO handle (no HID/PnP devices present).
-// Wine: dlls/setupapi/devinst.c SetupDiGetClassDevsW -> SetupDiGetClassDevsExW (allocates a
-// DeviceInfoSet handle, returns non-INVALID_HANDLE_VALUE even when no devices match).
+/// SetupDiGetClassDevsA: returns a valid empty HDEVINFO handle matching SetupDiGetClassDevsW.
+// Wine: dlls/setupapi/devinst.c SetupDiGetClassDevsA -> SetupDiGetClassDevsExA ->
+// SetupDiGetClassDevsExW (!class && !(flags & DIGCF_ALLCLASSES) -> INVALID_HANDLE_VALUE +
+// ERROR_INVALID_PARAMETER; otherwise allocates a DeviceInfoSet handle).
 #[win32_derive::dllexport]
-pub fn SetupDiGetClassDevsW(
-    _ctx: &mut Context,
+pub fn SetupDiGetClassDevsA(
+    ctx: &mut Context,
     class_guid: u32,
     enumerator: u32,
     hwnd_parent: u32,
     flags: u32,
 ) -> u32 {
-    let _ = (class_guid, enumerator, hwnd_parent, flags);
-    crate::faked::faked!(
-        "setupapi",
-        "SetupDiGetClassDevsW returns an empty device info set (no PnP/HID devices enumerated)"
-    );
-    crate::kernel32::set_last_error(0);
-    DUMMY_DEVINFO_SET
+    let _ = (enumerator, hwnd_parent);
+    get_class_devs(ctx, "SetupDiGetClassDevsA", class_guid, flags)
+}
+
+/// SetupDiGetClassDevsW: returns a valid empty HDEVINFO handle (no HID/PnP devices present).
+// Wine: dlls/setupapi/devinst.c SetupDiGetClassDevsW -> SetupDiGetClassDevsExW (!class &&
+// !(flags & DIGCF_ALLCLASSES) -> INVALID_HANDLE_VALUE + ERROR_INVALID_PARAMETER; otherwise
+// allocates a DeviceInfoSet handle).
+#[win32_derive::dllexport]
+pub fn SetupDiGetClassDevsW(
+    ctx: &mut Context,
+    class_guid: u32,
+    enumerator: u32,
+    hwnd_parent: u32,
+    flags: u32,
+) -> u32 {
+    let _ = (enumerator, hwnd_parent);
+    get_class_devs(ctx, "SetupDiGetClassDevsW", class_guid, flags)
 }
 
 /// SetupDiEnumDeviceInfo: validates devinfo handle and SP_DEVINFO_DATA, then reports
@@ -103,7 +114,7 @@ pub fn SetupDiEnumDeviceInterfaces(
     member_index: u32,
     iface_data: u32,
 ) -> u32 {
-    let _ = (devinfo_data, iface_class_guid, member_index);
+    let _ = (iface_class_guid, member_index);
     if iface_data == 0 {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -134,6 +145,18 @@ pub fn SetupDiEnumDeviceInterfaces(
     }
     if devinfo == 0 || devinfo == INVALID_HANDLE_VALUE {
         crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    // Wine: dlls/setupapi/devinst.c SetupDiEnumDeviceInterfaces calls get_device(devinfo,
+    // devinfo_data) when devinfo_data != NULL; since our set is empty, no device matches
+    // and get_device fails with ERROR_INVALID_PARAMETER.
+    if devinfo_data != 0 {
+        if crate::guest::user_bytes(&ctx.memory, devinfo_data, SP_DEVINFO_DATA_SIZE as usize)
+            .is_none()
+        {
+            crate::guest::bad_pointer("SetupDiEnumDeviceInterfaces", devinfo_data);
+        }
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
     crate::kernel32::set_last_error(ERROR_NO_MORE_ITEMS);

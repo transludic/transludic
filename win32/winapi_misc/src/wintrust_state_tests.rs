@@ -128,8 +128,9 @@ fn verify_ex_state_data_and_close() {
             );
             assert_eq!(ctx.memory.read::<u32>(data.wrapping_add(WTD_STATE_DATA)), 0);
 
-            // L22: signed PE verified with WTD_STATEACTION_VERIFY populates a non-NULL signer and
-            // certificate chain so WTHelperGetProvSignerFromChain / CertFromChain do not return NULL.
+            // L22: signed PE verified with WTD_STATEACTION_VERIFY must NOT answer trusted
+            // (ERROR_SUCCESS) without real PKCS#7 certificate data: it returns
+            // TRUST_E_NO_SIGNER_CERT and records that error in dwFinalError.
             let mut signed_pe = pe.clone();
             signed_pe[0xd8..0xdc].copy_from_slice(&0x180u32.to_le_bytes());
             signed_pe[0xdc..0xe0].copy_from_slice(&0x40u32.to_le_bytes());
@@ -142,22 +143,23 @@ fn verify_ex_state_data_and_close() {
             crate::guest::write_bytes(&mut ctx.memory, path, &ws);
             ctx.memory
                 .write::<u32>(data.wrapping_add(WTD_STATE_ACTION), WTD_STATEACTION_VERIFY);
-            assert_eq!(WinVerifyTrust(&mut ctx, 0, action_id, data), ERROR_SUCCESS);
+            assert_eq!(
+                WinVerifyTrust(&mut ctx, 0, action_id, data),
+                TRUST_E_NO_SIGNER_CERT
+            );
+            assert_eq!(crate::kernel32::last_error(), TRUST_E_NO_SIGNER_CERT);
             let hstate_signed = ctx.memory.read::<u32>(data.wrapping_add(WTD_STATE_DATA));
             assert_ne!(hstate_signed, 0);
             let prov_signed = WTHelperProvDataFromStateData(&mut ctx, hstate_signed);
-            let sgnr = WTHelperGetProvSignerFromChain(&mut ctx, prov_signed, 0, false, 0);
-            assert_ne!(
-                sgnr, 0,
-                "trusted WTD_STATEACTION_VERIFY must provide a signer"
+            assert_eq!(
+                ctx.memory
+                    .read::<u32>(prov_signed.wrapping_add(CPD_DW_FINAL_ERROR)),
+                TRUST_E_NO_SIGNER_CERT
             );
-            assert_eq!(ctx.memory.read::<u32>(sgnr), CRYPT_PROVIDER_SGNR_SIZE);
-            let cert = WTHelperGetProvCertFromChain(&mut ctx, sgnr, 0);
-            assert_ne!(cert, 0, "signer must provide a certificate entry");
-            assert_eq!(ctx.memory.read::<u32>(cert), CRYPT_PROVIDER_CERT_SIZE);
-            let cert_ctx = ctx.memory.read::<u32>(cert.wrapping_add(CPC_P_CERT));
-            assert_ne!(cert_ctx, 0);
-            assert_ne!(ctx.memory.read::<u32>(cert_ctx.wrapping_add(12)), 0);
+            assert_eq!(
+                WTHelperGetProvSignerFromChain(&mut ctx, prov_signed, 0, false, 0),
+                0
+            );
             ctx.memory
                 .write::<u32>(data.wrapping_add(WTD_STATE_ACTION), WTD_STATEACTION_CLOSE);
             assert_eq!(WinVerifyTrust(&mut ctx, 0, action_id, data), ERROR_SUCCESS);

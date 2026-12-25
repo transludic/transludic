@@ -117,15 +117,46 @@ fn run_netapi_tests() {
         assert_eq!(ctx.memory.read::<u32>(out_ptr), 0);
     }
 
-    // L28: bad output pointers return ERROR_INVALID_PARAMETER instead of ignoring write failure.
+    // L28 + W12: bad output pointers return ERROR_INVALID_PARAMETER without leaking or leaving
+    // a freed pointer in the caller's output variable, and without freeing OldBuffer first.
     assert_eq!(
         NetApiBufferSize(&mut ctx, p0, 0xffff_fff0),
         ERROR_INVALID_PARAMETER
     );
+    ctx.memory.write::<u32>(out_ptr, 0xdead_beef);
     assert_eq!(
         NetGetJoinInformation(&mut ctx, 0, out_ptr, 0xffff_fff0),
         ERROR_INVALID_PARAMETER
     );
+    assert_eq!(ctx.memory.read::<u32>(out_ptr), 0xdead_beef);
+    assert_eq!(
+        NetWkstaTransportEnum(&mut ctx, 0, 0, out_ptr, u32::MAX, size_ptr, 0xffff_fff0, 0),
+        ERROR_INVALID_PARAMETER
+    );
+    assert_eq!(ctx.memory.read::<u32>(out_ptr), 0xdead_beef);
+
+    // W12: NetApiBufferReallocate validates NewBuffer before freeing/moving OldBuffer, and
+    // writes NULL to *NewBuffer on allocation failure (Wine dlls/netutils/main.c).
+    assert_eq!(NetApiBufferAllocate(&mut ctx, 64, out_ptr), NERR_SUCCESS);
+    let keep = ctx.memory.read::<u32>(out_ptr);
+    assert_eq!(
+        NetApiBufferReallocate(&mut ctx, keep, 0, 0xffff_fff0),
+        ERROR_INVALID_PARAMETER
+    );
+    assert_eq!(
+        NetApiBufferReallocate(&mut ctx, keep, 128, 0xffff_fff0),
+        ERROR_INVALID_PARAMETER
+    );
+    assert_eq!(NetApiBufferSize(&mut ctx, keep, size_ptr), NERR_SUCCESS);
+    assert_eq!(ctx.memory.read::<u32>(size_ptr), 64);
+
+    ctx.memory.write::<u32>(out_ptr, 0xdead_beef);
+    assert_ne!(
+        NetApiBufferReallocate(&mut ctx, keep, 0x1000_0000, out_ptr),
+        NERR_SUCCESS
+    );
+    assert_eq!(ctx.memory.read::<u32>(out_ptr), 0);
+    assert_eq!(NetApiBufferFree(&mut ctx, keep), NERR_SUCCESS);
 
     // NetWkstaUserGetInfo (0, 1, 1101, invalid level).
     for level in [0u32, 1, 1101] {
@@ -176,4 +207,15 @@ fn run_netapi_tests() {
     assert_eq!(NetpGetComputerName(&mut ctx, out_ptr), NERR_SUCCESS);
     let cp = ctx.memory.read::<u32>(out_ptr);
     assert_eq!(NetApiBufferFree(&mut ctx, cp), NERR_SUCCESS);
+
+    // W12: invented "THESEUS" and local "WORKGROUP" are logged through faked!.
+    let snap = crate::faked::snapshot();
+    assert!(snap.iter().any(|(_, a, w, n)| *a == "netapi32"
+        && w.contains("NetpGetComputerName")
+        && w.contains("THESEUS")
+        && *n > 0));
+    assert!(snap.iter().any(|(_, a, w, n)| *a == "netapi32"
+        && w.contains("DsRoleGetPrimaryDomainInformation")
+        && w.contains("WORKGROUP")
+        && *n > 0));
 }

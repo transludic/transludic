@@ -2272,9 +2272,12 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     if always_open(raw) {
         return true;
     }
-    if super::console::close_buffer(raw) || super::selfproc::close(raw) {
+    if super::console::close_buffer(raw)
+        || super::selfproc::close(raw)
+        || crate::advapi32::close_token(raw)
+    {
         super::handleinfo::forget_flags(raw);
-        return true; // a CreateConsoleScreenBuffer handle, or OpenProcess of this process
+        return true; // a CreateConsoleScreenBuffer handle, OpenProcess of this process, or advapi32 token
     }
     // A duplicate of a file (DuplicateHandle: the same handle, see note_duplicate) closes
     // without closing the file until the last one (the MS CRT's _dup/_dup2 close both).

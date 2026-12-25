@@ -243,10 +243,17 @@ fn path_combine_and_append_wine() {
         "PathAppendW overflow must clear pszPath"
     );
 
-    // L28: bad output pointer fails cleanly.
+    // L28 / W9: bad output or unreadable source pointer fails cleanly instead of treating as NULL.
     put_a(&mut ctx, p1, "C:\\");
     put_a(&mut ctx, p2, "a");
     assert_eq!(PathCombineA(&mut ctx, 0xffff_fff0, p1, p2), 0);
+    assert_eq!(PathCombineA(&mut ctx, dst, 0xffff_fff0, p2), 0);
+    assert_eq!(PathCombineA(&mut ctx, dst, p1, 0xffff_fff0), 0);
+    put_w(&mut ctx, p1, "C:\\");
+    put_w(&mut ctx, p2, "a");
+    assert_eq!(PathCombineW(&mut ctx, dst, 0xffff_fff0, p2), 0);
+    assert_eq!(PathCombineW(&mut ctx, dst, p1, 0xffff_fff0), 0);
+    assert_eq!(PathCombineW(&mut ctx, dst, 0x100, p2), 0);
 }
 
 /// Derived from Wine `dlls/kernelbase/path.c:2214-2255` (`PathSkipRootA/W`, L7).

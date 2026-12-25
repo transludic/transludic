@@ -131,6 +131,9 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi_misc/src/powrprof.rs | `CANNED_MHZ`, `power_capabilities`, `levels` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/ntdll/unix/system.c |
 | win32/winapi_misc/src/rpcrt4.rs | `hex2bin`, `parse_uuid` (port, in part; provenance review; has borderline items) | dlls/rpcrt4/rpcrt4_main.c |
 | win32/winapi_misc/src/shlwapi.rs | `file_name_at`, `PathFindExtensionA` (port, in part; provenance review; has borderline items) | dlls/kernelbase/path.c |
+| win32/winapi_misc/src/shlwapi/path_wine.rs | `canonicalize_w`, `combine_w`: PathCanonicalizeW, PathCombineW (port, whole file) | dlls/kernelbase/path.c |
+| win32/winapi_misc/src/shlwapi/printf_wine.rs | `format_shlwapi`: shlwapi/ntdll printf format parser and conversion dispatch (port, whole file) | dlls/ntdll/printf.h |
+| win32/winapi_misc/src/shlwapi/tests_string_wine.rs | `run_printf_tests`, `run_cmp_tests`: `test_printf_format` and `test_StrCmpLogicalW` case tables (Wine test data, in part) | dlls/shlwapi/tests/string.c |
 | win32/winapi_misc/src/urlmon.rs | `CopyStgMedium` (port, in part; provenance review) | dlls/urlmon/urlmon_main.c |
 | win32/winapi/src/winmm/wave.rs | `waveOutGetDevCapsA` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/winmm/waveform.c |
 | win32/winapi_misc/src/wintrust.rs | `WinVerifyTrust` (port, in part; provenance review; has borderline items) | dlls/wintrust/wintrust_main.c |

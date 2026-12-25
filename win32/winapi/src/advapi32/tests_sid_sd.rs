@@ -86,10 +86,11 @@ fn run_sid_sd_tests() {
     assert_eq!(ctx.memory.read_str(s_ptr), "S-1-265-21-100-200-300-500");
     crate::kernel32::LocalFree(&mut ctx, s_ptr);
 
-    // Blocker #9: bad guest pointers for DomainSid / cbSid must fail cleanly without panicking.
+    // W14: bad DomainSid fails with ERROR_INVALID_PARAMETER (87, matching Wine kernelbase/security.c);
+    // bad cbSid fails cleanly with ERROR_NOACCESS without panicking.
     ctx.memory.write::<u32>(cb, 64);
     assert!(!CreateWellKnownSid(&mut ctx, 38, 0xffff_fff0, buf, cb));
-    assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_SID);
+    assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_PARAMETER);
     assert!(!CreateWellKnownSid(&mut ctx, 26, 0, buf, 0xffff_fff0));
     assert_eq!(crate::kernel32::last_error(), crate::guest::ERROR_NOACCESS);
 

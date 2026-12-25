@@ -14,24 +14,63 @@ const CSTR_EQUAL: i32 = 2;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const E_POINTER: u32 = 0x8000_4003;
 
-fn read_a_max(ctx: &Context, p: u32, max: usize) -> Option<Vec<u8>> {
+fn read_a_opt(ctx: &Context, call: &str, p: u32, max: usize) -> Result<Option<Vec<u8>>, ()> {
     if p == 0 {
-        return None;
+        return Ok(None);
     }
     let mut out = Vec::new();
     let mut at = p;
     while out.len() < max {
-        let b = crate::guest::bytes(&ctx.memory, at, 1)?.first().copied()?;
+        let Some(b) = crate::guest::user_bytes(&ctx.memory, at, 1).and_then(|s| s.first().copied())
+        else {
+            crate::guest::bad_pointer(call, at);
+            return Err(());
+        };
         if b == 0 {
-            return Some(out);
+            return Ok(Some(out));
         }
         out.push(b);
         let Some(next) = at.checked_add(1) else {
-            return Some(out);
+            return Ok(Some(out));
         };
         at = next;
     }
-    Some(out)
+    Ok(Some(out))
+}
+
+fn read_w_opt(ctx: &Context, call: &str, p: u32, max: usize) -> Result<Option<Vec<u16>>, ()> {
+    if p == 0 {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    let mut at = p;
+    while out.len() < max {
+        let Some(b) = crate::guest::user_bytes(&ctx.memory, at, 2) else {
+            crate::guest::bad_pointer(call, at);
+            return Err(());
+        };
+        let Some(u) = b
+            .first()
+            .zip(b.get(1))
+            .map(|(&lo, &hi)| u16::from_le_bytes([lo, hi]))
+        else {
+            crate::guest::bad_pointer(call, at);
+            return Err(());
+        };
+        if u == 0 {
+            return Ok(Some(out));
+        }
+        out.push(u);
+        let Some(next) = at.checked_add(2) else {
+            return Ok(Some(out));
+        };
+        at = next;
+    }
+    Ok(Some(out))
+}
+
+fn read_a_max(ctx: &Context, p: u32, max: usize) -> Option<Vec<u8>> {
+    read_a_opt(ctx, "shlwapi", p, max).ok().flatten()
 }
 
 fn read_a(ctx: &Context, p: u32) -> Option<Vec<u8>> {
@@ -39,24 +78,7 @@ fn read_a(ctx: &Context, p: u32) -> Option<Vec<u8>> {
 }
 
 fn read_w_max(ctx: &Context, p: u32, max: usize) -> Option<Vec<u16>> {
-    if p == 0 {
-        return None;
-    }
-    let mut out = Vec::new();
-    let mut at = p;
-    while out.len() < max {
-        let b = crate::guest::bytes(&ctx.memory, at, 2)?;
-        let u = u16::from_le_bytes([*b.first()?, *b.get(1)?]);
-        if u == 0 {
-            return Some(out);
-        }
-        out.push(u);
-        let Some(next) = at.checked_add(2) else {
-            return Some(out);
-        };
-        at = next;
-    }
-    Some(out)
+    read_w_opt(ctx, "shlwapi", p, max).ok().flatten()
 }
 
 fn read_w(ctx: &Context, p: u32) -> Option<Vec<u16>> {
@@ -239,26 +261,38 @@ fn bounded_cch_w(ctx: &Context, p: u32, n: usize) -> i32 {
 
 // ---- ChrCmpI ----
 
-/// ChrCmpIA: case-insensitive ANSI character comparison (0 if equal, <0 or >0 otherwise).
+/// ChrCmpIA: case-insensitive ANSI character comparison through kernel32 CompareString sort order.
 // Wine: dlls/kernelbase/string.c ChrCmpIA
 #[win32_derive::dllexport]
-pub fn ChrCmpIA(_ctx: &mut Context, w1: u32, w2: u32) -> i32 {
-    let a = fold_a((w1 & 0xff) as u8);
-    let b = fold_a((w2 & 0xff) as u8);
-    match a.cmp(&b) {
+pub fn ChrCmpIA(ctx: &mut Context, w1: u32, w2: u32) -> i32 {
+    let b1 = (w1 & 0xff) as u8;
+    let b2 = (w2 & 0xff) as u8;
+    let a: &[u16] = if b1 == 0 {
+        &[]
+    } else {
+        &[kernel32::cp1252_to_unicode(b1)]
+    };
+    let b: &[u16] = if b2 == 0 {
+        &[]
+    } else {
+        &[kernel32::cp1252_to_unicode(b2)]
+    };
+    let lcid = kernel32::GetThreadLocale(ctx);
+    match kernel32::ms_sort::compare_lcid(lcid, NORM_IGNORECASE, a, b) {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,
     }
 }
 
-/// ChrCmpIW: case-insensitive UTF-16 character comparison (0 if equal, <0 or >0 otherwise).
+/// ChrCmpIW: case-insensitive UTF-16 character comparison through kernel32 CompareString sort order.
 // Wine: dlls/kernelbase/string.c ChrCmpIW
 #[win32_derive::dllexport]
-pub fn ChrCmpIW(_ctx: &mut Context, w1: u32, w2: u32) -> i32 {
-    let a = fold_w((w1 & 0xffff) as u16);
-    let b = fold_w((w2 & 0xffff) as u16);
-    match a.cmp(&b) {
+pub fn ChrCmpIW(ctx: &mut Context, w1: u32, w2: u32) -> i32 {
+    let a = [(w1 & 0xffff) as u16];
+    let b = [(w2 & 0xffff) as u16];
+    let lcid = kernel32::GetThreadLocale(ctx);
+    match kernel32::ms_sort::compare_lcid(lcid, NORM_IGNORECASE, &a, &b) {
         std::cmp::Ordering::Less => -1,
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Greater => 1,
@@ -796,36 +830,52 @@ pub fn StrCmpNIW(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
 // Wine: dlls/kernelbase/string.c StrCmpCA
 #[win32_derive::dllexport]
 pub fn StrCmpCA(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
-    let a = read_a(ctx, psz1).unwrap_or_default();
-    let b = read_a(ctx, psz2).unwrap_or_default();
-    cmp_a_slice(&a, &b, None, false)
+    let Ok(a) = read_a_opt(ctx, "StrCmpCA", psz1, usize::MAX) else {
+        return -2;
+    };
+    let Ok(b) = read_a_opt(ctx, "StrCmpCA", psz2, usize::MAX) else {
+        return -2;
+    };
+    cmp_a_slice(&a.unwrap_or_default(), &b.unwrap_or_default(), None, false)
 }
 
 // Wine: dlls/kernelbase/string.c StrCmpCW
 #[win32_derive::dllexport]
 pub fn StrCmpCW(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
-    let a = read_w(ctx, psz1).unwrap_or_default();
-    let b = read_w(ctx, psz2).unwrap_or_default();
-    cmp_w_slice(&a, &b, None, false)
+    let Ok(a) = read_w_opt(ctx, "StrCmpCW", psz1, usize::MAX) else {
+        return -2;
+    };
+    let Ok(b) = read_w_opt(ctx, "StrCmpCW", psz2, usize::MAX) else {
+        return -2;
+    };
+    cmp_w_slice(&a.unwrap_or_default(), &b.unwrap_or_default(), None, false)
 }
 
 // Wine: dlls/kernelbase/string.c StrCmpICA
 #[win32_derive::dllexport]
 pub fn StrCmpICA(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
-    let a = read_a(ctx, psz1).unwrap_or_default();
-    let b = read_a(ctx, psz2).unwrap_or_default();
-    cmp_a_slice(&a, &b, None, true)
+    let Ok(a) = read_a_opt(ctx, "StrCmpICA", psz1, usize::MAX) else {
+        return -2;
+    };
+    let Ok(b) = read_a_opt(ctx, "StrCmpICA", psz2, usize::MAX) else {
+        return -2;
+    };
+    cmp_a_slice(&a.unwrap_or_default(), &b.unwrap_or_default(), None, true)
 }
 
 // Wine: dlls/kernelbase/string.c StrCmpICW
 #[win32_derive::dllexport]
 pub fn StrCmpICW(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
-    let a = read_w(ctx, psz1).unwrap_or_default();
-    let b = read_w(ctx, psz2).unwrap_or_default();
-    cmp_w_slice(&a, &b, None, true)
+    let Ok(a) = read_w_opt(ctx, "StrCmpICW", psz1, usize::MAX) else {
+        return -2;
+    };
+    let Ok(b) = read_w_opt(ctx, "StrCmpICW", psz2, usize::MAX) else {
+        return -2;
+    };
+    cmp_w_slice(&a.unwrap_or_default(), &b.unwrap_or_default(), None, true)
 }
 
-fn cmp_nc_a(ctx: &Context, psz1: u32, psz2: u32, n_char: i32, icase: bool) -> i32 {
+fn cmp_nc_a(ctx: &Context, call: &str, psz1: u32, psz2: u32, n_char: i32, icase: bool) -> i32 {
     if psz1 == 0 || psz2 == 0 {
         if !icase {
             return 0;
@@ -837,18 +887,17 @@ fn cmp_nc_a(ctx: &Context, psz1: u32, psz2: u32, n_char: i32, icase: bool) -> i3
         return 0;
     }
     let max = (n_char > 0).then_some(n_char as usize);
-    let a = match max {
-        Some(n) => read_a_max(ctx, psz1, n).unwrap_or_default(),
-        None => read_a(ctx, psz1).unwrap_or_default(),
+    let cap = max.unwrap_or(usize::MAX);
+    let Ok(Some(a)) = read_a_opt(ctx, call, psz1, cap) else {
+        return -2;
     };
-    let b = match max {
-        Some(n) => read_a_max(ctx, psz2, n).unwrap_or_default(),
-        None => read_a(ctx, psz2).unwrap_or_default(),
+    let Ok(Some(b)) = read_a_opt(ctx, call, psz2, cap) else {
+        return -2;
     };
     cmp_a_slice(&a, &b, max, icase)
 }
 
-fn cmp_nc_w(ctx: &Context, psz1: u32, psz2: u32, n_char: i32, icase: bool) -> i32 {
+fn cmp_nc_w(ctx: &Context, call: &str, psz1: u32, psz2: u32, n_char: i32, icase: bool) -> i32 {
     if psz1 == 0 || psz2 == 0 {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return -2;
@@ -857,13 +906,12 @@ fn cmp_nc_w(ctx: &Context, psz1: u32, psz2: u32, n_char: i32, icase: bool) -> i3
         return 0;
     }
     let max = (n_char > 0).then_some(n_char as usize);
-    let a = match max {
-        Some(n) => read_w_max(ctx, psz1, n).unwrap_or_default(),
-        None => read_w(ctx, psz1).unwrap_or_default(),
+    let cap = max.unwrap_or(usize::MAX);
+    let Ok(Some(a)) = read_w_opt(ctx, call, psz1, cap) else {
+        return -2;
     };
-    let b = match max {
-        Some(n) => read_w_max(ctx, psz2, n).unwrap_or_default(),
-        None => read_w(ctx, psz2).unwrap_or_default(),
+    let Ok(Some(b)) = read_w_opt(ctx, call, psz2, cap) else {
+        return -2;
     };
     cmp_w_slice(&a, &b, max, icase)
 }
@@ -871,28 +919,29 @@ fn cmp_nc_w(ctx: &Context, psz1: u32, psz2: u32, n_char: i32, icase: bool) -> i3
 // Wine: dlls/kernelbase/string.c StrCmpNCA
 #[win32_derive::dllexport]
 pub fn StrCmpNCA(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
-    cmp_nc_a(ctx, psz1, psz2, nChar, false)
+    cmp_nc_a(ctx, "StrCmpNCA", psz1, psz2, nChar, false)
 }
 
 // Wine: dlls/kernelbase/string.c StrCmpNCW
 #[win32_derive::dllexport]
 pub fn StrCmpNCW(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
-    cmp_nc_w(ctx, psz1, psz2, nChar, false)
+    cmp_nc_w(ctx, "StrCmpNCW", psz1, psz2, nChar, false)
 }
 
 // Wine: dlls/kernelbase/string.c StrCmpNICA
 #[win32_derive::dllexport]
 pub fn StrCmpNICA(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
-    cmp_nc_a(ctx, psz1, psz2, nChar, true)
+    cmp_nc_a(ctx, "StrCmpNICA", psz1, psz2, nChar, true)
 }
 
 // Wine: dlls/kernelbase/string.c StrCmpNICW
 #[win32_derive::dllexport]
 pub fn StrCmpNICW(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
-    cmp_nc_w(ctx, psz1, psz2, nChar, true)
+    cmp_nc_w(ctx, "StrCmpNICW", psz1, psz2, nChar, true)
 }
 
-/// StrCmpLogicalW: compares strings numerically on embedded digit runs, case-insensitively otherwise.
+/// StrCmpLogicalW: compares strings numerically on embedded digit runs through kernel32
+/// CompareString collation (`SORT_DIGITSASNUMBERS | NORM_IGNORECASE`).
 // Wine: dlls/kernelbase/string.c StrCmpLogicalW
 #[win32_derive::dllexport]
 pub fn StrCmpLogicalW(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
@@ -900,60 +949,18 @@ pub fn StrCmpLogicalW(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return -2;
     }
-    let a = read_w(ctx, psz1).unwrap_or_default();
-    let b = read_w(ctx, psz2).unwrap_or_default();
-    let is_digit = |u: u16| (b'0' as u16..=b'9' as u16).contains(&u);
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        let ca = a.get(i).copied().unwrap_or(0);
-        let cb = b.get(j).copied().unwrap_or(0);
-        if is_digit(ca) && is_digit(cb) {
-            let (si, sj) = (i, j);
-            while a.get(i).is_some_and(|&c| is_digit(c)) {
-                i = i.saturating_add(1);
-            }
-            while b.get(j).is_some_and(|&c| is_digit(c)) {
-                j = j.saturating_add(1);
-            }
-            let run_a = a.get(si..i).unwrap_or(&[]);
-            let run_b = b.get(sj..j).unwrap_or(&[]);
-            let sig_a = run_a
-                .iter()
-                .position(|&c| c != b'0' as u16)
-                .and_then(|p| run_a.get(p..))
-                .unwrap_or(&[]);
-            let sig_b = run_b
-                .iter()
-                .position(|&c| c != b'0' as u16)
-                .and_then(|p| run_b.get(p..))
-                .unwrap_or(&[]);
-            match sig_a.len().cmp(&sig_b.len()).then_with(|| sig_a.cmp(sig_b)) {
-                std::cmp::Ordering::Less => return -1,
-                std::cmp::Ordering::Greater => return 1,
-                std::cmp::Ordering::Equal => {}
-            }
-            // Equal numeric value: more digits (leading zeros) sorts before fewer.
-            let li = run_a.len();
-            let lj = run_b.len();
-            if li != lj {
-                return if li > lj { -1 } else { 1 };
-            }
-        } else {
-            let va = fold_w(ca);
-            let vb = fold_w(cb);
-            if va != vb {
-                return if va < vb { -1 } else { 1 };
-            }
-            i = i.saturating_add(1);
-            j = j.saturating_add(1);
-        }
-    }
-    if i < a.len() {
-        1
-    } else if j < b.len() {
-        -1
-    } else {
-        0
+    let Ok(Some(a)) = read_w_opt(ctx, "StrCmpLogicalW", psz1, usize::MAX) else {
+        return -2;
+    };
+    let Ok(Some(b)) = read_w_opt(ctx, "StrCmpLogicalW", psz2, usize::MAX) else {
+        return -2;
+    };
+    let lcid = kernel32::GetThreadLocale(ctx);
+    let flags = NORM_IGNORECASE | kernel32::ms_sort::SORT_DIGITSASNUMBERS;
+    match kernel32::ms_sort::compare_lcid(lcid, flags, &a, &b) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
     }
 }
 
@@ -1077,7 +1084,9 @@ pub fn StrCpyW(ctx: &mut Context, psz1: u32, psz2: u32) -> u32 {
     if psz1 == 0 || psz2 == 0 {
         return psz1;
     }
-    let mut s = read_w(ctx, psz2).unwrap_or_default();
+    let Ok(Some(mut s)) = read_w_opt(ctx, "StrCpyW", psz2, usize::MAX) else {
+        return 0;
+    };
     s.push(0);
     if !write_w_units(ctx, psz1, &s) {
         crate::guest::bad_pointer("StrCpyW", psz1);
@@ -1094,7 +1103,10 @@ pub fn StrCpyNW(ctx: &mut Context, pszDst: u32, pszSrc: u32, cchMax: i32) -> u32
     }
     let cap = (cchMax as usize).saturating_sub(1);
     let mut s = if pszSrc != 0 && cap > 0 {
-        read_w_max(ctx, pszSrc, cap).unwrap_or_default()
+        let Ok(Some(v)) = read_w_opt(ctx, "StrCpyNW", pszSrc, cap) else {
+            return 0;
+        };
+        v
     } else {
         Vec::new()
     };
@@ -1113,10 +1125,14 @@ pub fn StrCatBuffA(ctx: &mut Context, pszDest: u32, pszSrc: u32, cchDestBuffSize
         return pszDest;
     }
     let cap = (cchDestBuffSize as usize).saturating_sub(1);
-    let mut dst = read_a_max(ctx, pszDest, cap).unwrap_or_default();
+    let Ok(Some(mut dst)) = read_a_opt(ctx, "StrCatBuffA", pszDest, cap) else {
+        return 0;
+    };
     if dst.len() < cap {
         let take = cap.saturating_sub(dst.len());
-        let src = read_a_max(ctx, pszSrc, take).unwrap_or_default();
+        let Ok(Some(src)) = read_a_opt(ctx, "StrCatBuffA", pszSrc, take) else {
+            return 0;
+        };
         dst.extend_from_slice(&src);
         dst.push(0);
         if !crate::guest::write_user(&mut ctx.memory, pszDest, &dst) {
@@ -1134,10 +1150,14 @@ pub fn StrCatBuffW(ctx: &mut Context, pszDest: u32, pszSrc: u32, cchDestBuffSize
         return pszDest;
     }
     let cap = (cchDestBuffSize as usize).saturating_sub(1);
-    let mut dst = read_w_max(ctx, pszDest, cap).unwrap_or_default();
+    let Ok(Some(mut dst)) = read_w_opt(ctx, "StrCatBuffW", pszDest, cap) else {
+        return 0;
+    };
     if dst.len() < cap {
         let take = cap.saturating_sub(dst.len());
-        let src = read_w_max(ctx, pszSrc, take).unwrap_or_default();
+        let Ok(Some(src)) = read_w_opt(ctx, "StrCatBuffW", pszSrc, take) else {
+            return 0;
+        };
         dst.extend_from_slice(&src);
         dst.push(0);
         if !write_w_units(ctx, pszDest, &dst) {
@@ -1443,284 +1463,88 @@ pub fn StrToInt64ExW(ctx: &mut Context, pszString: u32, dwFlags: u32, pllRet: u3
 
 // ---- wnsprintfA/W and wvnsprintfA/W ----
 
-/// Format `fmt` via `msvcrt::format` with bounded widths/precisions:
-/// - Clamps both literal and dynamic (`*`) widths/precisions above `max_chars + 4096` so
-///   guest-supplied `%999999999d`, `%.999999999d`, `%*d`, or `%.*d` cannot OOM the host while
-///   keeping the truncated prefix and overflow result identical.
-/// - Rewrites `ll` before integer conversions to `I64` so shlwapi matches `ntdll` 64-bit arg
-///   consumption even when msvcrt is in 6.0 / 7.1 mode.
-/// - Logs `faked!` for format extensions `msvcrt::format` does not handle (positional `$` or
-///   NT counted-string `%Z`).
-fn format_bounded(
-    ctx: &mut Context,
-    fmt: &[u16],
-    args: &mut crate::msvcrt::Args,
-    max_chars: usize,
-    wide: bool,
-) -> Result<(Vec<u16>, bool), ()> {
-    let width_cap = max_chars.saturating_add(4096);
-    let prec_cap = width_cap.saturating_add(1);
-    let mut result = Vec::new();
-    let mut truncated = false;
-    let mut seg = Vec::with_capacity(fmt.len());
-    let mut i = 0usize;
-    let ch_at = |idx: usize| -> u8 {
-        fmt.get(idx)
-            .copied()
-            .filter(|&u| u < 0x80)
-            .map_or(0xff, |u| u as u8)
-    };
-    let flush = |ctx: &mut Context,
-                 seg: &mut Vec<u16>,
-                 args: &mut crate::msvcrt::Args,
-                 result: &mut Vec<u16>,
-                 truncated: &mut bool|
-     -> Result<(), ()> {
-        if seg.is_empty() {
-            return Ok(());
-        }
-        let chunk = crate::msvcrt::format(ctx, seg, args, wide).map_err(|_| ())?;
-        seg.clear();
-        let remaining = max_chars.saturating_sub(result.len());
-        if chunk.len() > remaining {
-            *truncated = true;
-            if let Some(head) = chunk.get(..remaining) {
-                result.extend_from_slice(head);
-            }
-        } else {
-            result.extend_from_slice(&chunk);
-        }
-        Ok(())
-    };
-
-    while i < fmt.len() {
-        let Some(&u) = fmt.get(i) else {
-            break;
-        };
-        if u != b'%' as u16 {
-            seg.push(u);
-            i = i.saturating_add(1);
-            continue;
-        }
-        if fmt.get(i.saturating_add(1)) == Some(&(b'%' as u16)) {
-            seg.push(b'%' as u16);
-            seg.push(b'%' as u16);
-            i = i.saturating_add(2);
-            continue;
-        }
-        // Scan specifier starting at `i` ('%'); flush `seg` before consuming any dynamic `*` arg
-        // so `args` is positioned at the exact `*` slot.
-        i = i.saturating_add(1);
-        let flags_start = i;
-        while matches!(ch_at(i), b' ' | b'+' | b'-' | b'#' | b'0') {
-            i = i.saturating_add(1);
-        }
-        let flags_end = i;
-
-        let has_star_width = ch_at(i) == b'*' && ch_at(i.saturating_add(1)) != b'$';
-        if has_star_width {
-            flush(ctx, &mut seg, args, &mut result, &mut truncated)?;
-        }
-        let mut spec_buf = Vec::with_capacity(16);
-        spec_buf.push(b'%' as u16);
-        if let Some(flags) = fmt.get(flags_start..flags_end) {
-            spec_buf.extend_from_slice(flags);
-        }
-
-        // Width: '*' (dynamic) and/or literal digits.
-        if has_star_width {
-            i = i.saturating_add(1);
-            let raw_w = args.int(ctx);
-            let mut w_val: usize = if raw_w < 0 {
-                spec_buf.push(b'-' as u16);
-                usize::try_from(raw_w.unsigned_abs()).unwrap_or(usize::MAX)
-            } else {
-                usize::try_from(raw_w).unwrap_or(0)
-            };
-            while ch_at(i).is_ascii_digit() {
-                w_val = w_val
-                    .saturating_mul(10)
-                    .saturating_add(usize::from(ch_at(i).saturating_sub(b'0')));
-                i = i.saturating_add(1);
-            }
-            let clamped = w_val.min(width_cap);
-            spec_buf.extend(clamped.to_string().bytes().map(u16::from));
-        } else {
-            if ch_at(i) == b'*' {
-                spec_buf.push(b'*' as u16);
-                i = i.saturating_add(1);
-            }
-            let w_start = i;
-            let mut w_val: usize = 0;
-            while ch_at(i).is_ascii_digit() {
-                w_val = w_val
-                    .saturating_mul(10)
-                    .saturating_add(usize::from(ch_at(i).saturating_sub(b'0')));
-                i = i.saturating_add(1);
-            }
-            if i > w_start {
-                if w_val > width_cap {
-                    spec_buf.extend(width_cap.to_string().bytes().map(u16::from));
-                } else if let Some(slice) = fmt.get(w_start..i) {
-                    spec_buf.extend_from_slice(slice);
-                }
-            }
-        }
-
-        // Positional parameter check (e.g. %1$d).
-        if ch_at(i) == b'$' {
-            crate::faked::faked!(
-                "shlwapi",
-                "wvnsprintf: positional format parameters (%) are not supported"
-            );
-            spec_buf.push(b'$' as u16);
-            i = i.saturating_add(1);
-            seg.extend_from_slice(&spec_buf);
-            continue;
-        }
-
-        // Precision: '.' followed by '*' (dynamic) or digits.
-        if ch_at(i) == b'.' {
-            i = i.saturating_add(1);
-            let has_star_prec = ch_at(i) == b'*' && ch_at(i.saturating_add(1)) != b'$';
-            if has_star_prec {
-                if !has_star_width {
-                    flush(ctx, &mut seg, args, &mut result, &mut truncated)?;
-                }
-                i = i.saturating_add(1);
-                let raw_p = args.int(ctx);
-                if raw_p >= 0 {
-                    let clamped = usize::try_from(raw_p).unwrap_or(0).min(prec_cap);
-                    spec_buf.push(b'.' as u16);
-                    spec_buf.extend(clamped.to_string().bytes().map(u16::from));
-                }
-            } else {
-                spec_buf.push(b'.' as u16);
-                if ch_at(i) == b'*' {
-                    spec_buf.push(b'*' as u16);
-                    i = i.saturating_add(1);
-                } else {
-                    let p_start = i;
-                    let mut p_val: usize = 0;
-                    while ch_at(i).is_ascii_digit() {
-                        p_val = p_val
-                            .saturating_mul(10)
-                            .saturating_add(usize::from(ch_at(i).saturating_sub(b'0')));
-                        i = i.saturating_add(1);
-                    }
-                    if i > p_start {
-                        if p_val > prec_cap {
-                            spec_buf.extend(prec_cap.to_string().bytes().map(u16::from));
-                        } else if let Some(slice) = fmt.get(p_start..i) {
-                            spec_buf.extend_from_slice(slice);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Length modifiers: rewrite `ll` before integer conversions to `I64` so shlwapi matches
-        // ntdll's 64-bit `ll` consumption even when msvcrt is in msvcrt.dll 6.0 / msvcr71 mode.
-        let mod_start = i;
-        let mut l_count = 0usize;
-        while matches!(
-            ch_at(i),
-            b'h' | b'l' | b'j' | b'w' | b'I' | b'z' | b't' | b'L' | b'F' | b'N'
-        ) {
-            if ch_at(i) == b'I'
-                && ((ch_at(i.saturating_add(1)) == b'6' && ch_at(i.saturating_add(2)) == b'4')
-                    || (ch_at(i.saturating_add(1)) == b'3' && ch_at(i.saturating_add(2)) == b'2'))
-            {
-                i = i.saturating_add(3);
-                continue;
-            }
-            if ch_at(i) == b'l' {
-                l_count = l_count.saturating_add(1);
-            }
-            i = i.saturating_add(1);
-        }
-        let conv = ch_at(i);
-        if l_count >= 2 && matches!(conv, b'd' | b'i' | b'o' | b'u' | b'x' | b'X') {
-            spec_buf.extend([b'I' as u16, b'6' as u16, b'4' as u16]);
-        } else if let Some(slice) = fmt.get(mod_start..i) {
-            spec_buf.extend_from_slice(slice);
-        }
-        // Conversion letter: log faked! on NT counted-string %Z (not in msvcrt::format).
-        if conv == b'Z' {
-            crate::faked::faked!(
-                "shlwapi",
-                "wvnsprintf: %Z counted-string conversion is not supported"
-            );
-        }
-        if let Some(&c) = fmt.get(i) {
-            spec_buf.push(c);
-            i = i.saturating_add(1);
-        }
-        seg.extend_from_slice(&spec_buf);
-    }
-    flush(ctx, &mut seg, args, &mut result, &mut truncated)?;
-    Ok((result, truncated))
-}
+use super::printf_wine::{
+    CheckedArgs, FormatOutcome, format_shlwapi, read_user_a_prec, read_user_w_prec,
+};
 
 fn wvnsprintf_impl(
     ctx: &mut Context,
     out: u32,
     limit: i32,
     fmt: u32,
-    mut args: crate::msvcrt::Args,
+    mut args: CheckedArgs,
     wide: bool,
 ) -> i32 {
-    if out == 0 || fmt == 0 {
+    let call = if wide { "wvnsprintfW" } else { "wvnsprintfA" };
+    if out == 0 || fmt == 0 || limit == 0 {
         return -1;
     }
-    if limit == 0 {
-        return -1;
-    }
-    if limit < 0 {
+    let write_empty = |ctx: &mut Context| {
         let nul: &[u8] = if wide { &[0, 0] } else { &[0] };
         if !crate::guest::write_user(&mut ctx.memory, out, nul) {
-            crate::guest::bad_pointer("wvnsprintf", out);
+            crate::guest::bad_pointer(call, out);
         }
+    };
+    if limit < 0 {
+        write_empty(ctx);
         return -1;
     }
     let fmt_units: Vec<u16> = if wide {
-        let Some(u) = read_w(ctx, fmt) else {
-            crate::guest::bad_pointer("wvnsprintfW", fmt);
+        let Ok(u) = read_user_w_prec(ctx, call, fmt, None) else {
+            write_empty(ctx);
             return -1;
         };
         u
     } else {
-        let Some(b) = read_a(ctx, fmt) else {
-            crate::guest::bad_pointer("wvnsprintfA", fmt);
+        let Ok(b) = read_user_a_prec(ctx, call, fmt, None) else {
+            write_empty(ctx);
             return -1;
         };
         b.into_iter().map(u16::from).collect()
     };
-    let max_chars = (limit as usize).saturating_sub(1);
-    let Ok((mut units, truncated)) = format_bounded(ctx, &fmt_units, &mut args, max_chars, wide)
-    else {
-        let nul_off = (max_chars as u32).saturating_mul(if wide { 2 } else { 1 });
-        let nul: &[u8] = if wide { &[0, 0] } else { &[0] };
-        if !crate::guest::write_user(&mut ctx.memory, out.wrapping_add(nul_off), nul) {
-            crate::guest::bad_pointer("wvnsprintf", out);
+
+    let limit_usize = limit as usize;
+    match format_shlwapi(ctx, call, &fmt_units, &mut args, limit_usize, wide) {
+        FormatOutcome::Error => {
+            write_empty(ctx);
+            -1
         }
-        return -1;
-    };
-    units.truncate(max_chars);
-    let written = units.len() as i32;
-    let ok = if wide {
-        units.push(0);
-        write_w_units(ctx, out, &units)
-    } else {
-        let mut bytes: Vec<u8> = units.into_iter().map(|u| (u & 0xff) as u8).collect();
-        bytes.push(0);
-        crate::guest::write_user(&mut ctx.memory, out, &bytes)
-    };
-    if !ok {
-        crate::guest::bad_pointer("wvnsprintf", out);
-        return -1;
+        FormatOutcome::Overflow(mut units) => {
+            // Wine: if ntdll__vsnprintf returns -1, buffer[maxlen - 1] = 0.
+            let max_chars = limit_usize.saturating_sub(1);
+            units.truncate(max_chars);
+            units.push(0);
+            let ok = if wide {
+                write_w_units(ctx, out, &units)
+            } else {
+                let bytes: Vec<u8> = units.into_iter().map(|u| (u & 0xff) as u8).collect();
+                crate::guest::write_user(&mut ctx.memory, out, &bytes)
+            };
+            if !ok {
+                crate::guest::bad_pointer(call, out);
+            }
+            -1
+        }
+        FormatOutcome::Fit(mut units) => {
+            // Wine: when used < limit, append NUL; when used == limit, write `limit` chars with NO NUL
+            // and return `limit`.
+            let written = units.len() as i32;
+            if units.len() < limit_usize {
+                units.push(0);
+            }
+            let ok = if wide {
+                write_w_units(ctx, out, &units)
+            } else {
+                let bytes: Vec<u8> = units.into_iter().map(|u| (u & 0xff) as u8).collect();
+                crate::guest::write_user(&mut ctx.memory, out, &bytes)
+            };
+            if !ok {
+                crate::guest::bad_pointer(call, out);
+                return -1;
+            }
+            written
+        }
     }
-    if truncated { -1 } else { written }
 }
 
 /// wvnsprintfA: bounded sprintf into an ANSI buffer using a va_list.
@@ -1733,7 +1557,7 @@ pub fn wvnsprintfA(
     pszFmt: u32,
     arglist: u32,
 ) -> i32 {
-    let args = crate::msvcrt::Args::va_list(ctx, arglist);
+    let args = CheckedArgs::va_list(ctx, arglist);
     wvnsprintf_impl(ctx, lpOut, cchLimitIn, pszFmt, args, false)
 }
 
@@ -1747,7 +1571,7 @@ pub fn wvnsprintfW(
     pszFmt: u32,
     arglist: u32,
 ) -> i32 {
-    let args = crate::msvcrt::Args::va_list(ctx, arglist);
+    let args = CheckedArgs::va_list(ctx, arglist);
     wvnsprintf_impl(ctx, lpOut, cchLimitIn, pszFmt, args, true)
 }
 
@@ -1755,8 +1579,16 @@ pub fn wvnsprintfW(
 // Wine: dlls/shlwapi/shlwapi_main.c wnsprintfA
 #[win32_derive::dllexport]
 pub fn wnsprintfA(ctx: &mut Context) -> i32 {
-    let mut a = crate::msvcrt::Args::stack(ctx, 0);
-    let (out, limit, fmt) = (a.ptr(ctx), a.int(ctx), a.ptr(ctx));
+    let mut a = CheckedArgs::stack(ctx, 0);
+    let Ok(out) = a.read_u32(ctx, "wnsprintfA") else {
+        return -1;
+    };
+    let Ok(limit) = a.read_i32(ctx, "wnsprintfA") else {
+        return -1;
+    };
+    let Ok(fmt) = a.read_u32(ctx, "wnsprintfA") else {
+        return -1;
+    };
     wvnsprintf_impl(ctx, out, limit, fmt, a, false)
 }
 
@@ -1764,7 +1596,15 @@ pub fn wnsprintfA(ctx: &mut Context) -> i32 {
 // Wine: dlls/shlwapi/shlwapi_main.c wnsprintfW
 #[win32_derive::dllexport]
 pub fn wnsprintfW(ctx: &mut Context) -> i32 {
-    let mut a = crate::msvcrt::Args::stack(ctx, 0);
-    let (out, limit, fmt) = (a.ptr(ctx), a.int(ctx), a.ptr(ctx));
+    let mut a = CheckedArgs::stack(ctx, 0);
+    let Ok(out) = a.read_u32(ctx, "wnsprintfW") else {
+        return -1;
+    };
+    let Ok(limit) = a.read_i32(ctx, "wnsprintfW") else {
+        return -1;
+    };
+    let Ok(fmt) = a.read_u32(ctx, "wnsprintfW") else {
+        return -1;
+    };
     wvnsprintf_impl(ctx, out, limit, fmt, a, true)
 }

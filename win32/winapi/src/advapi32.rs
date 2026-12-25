@@ -1261,11 +1261,25 @@ fn enum_value(
             return ERROR_MORE_DATA;
         }
     }
-    if lpData != 0
-        && !data.is_empty()
-        && let Err(e) = write_bytes_user(ctx, call, lpData, &data)
-    {
-        return e;
+    if lpData != 0 && !data.is_empty() {
+        if let Err(e) = write_bytes_user(ctx, call, lpData, &data) {
+            return e;
+        }
+        // Wine: dlls/kernelbase/registry.c RegEnumValueA/W append an uncounted NUL to text values
+        // stored without one when the caller's buffer has room for it.
+        if is_text(entry.ty) {
+            let unit = if wide { 2 } else { 1 };
+            let last = data.len().checked_sub(unit).and_then(|at| data.get(at..));
+            let unterminated = last.is_some_and(|l| l.iter().any(|&b| b != 0));
+            if unterminated && data.len().saturating_add(unit) <= cap_data {
+                let end = lpData.wrapping_add(data.len() as u32);
+                if let Err(e) =
+                    write_bytes_user(ctx, call, end, if wide { &[0u8, 0] } else { &[0u8] })
+                {
+                    return e;
+                }
+            }
+        }
     }
     0
 }
@@ -1345,10 +1359,10 @@ fn query_legacy_value(
     if lpData != 0 && lpcbData == 0 {
         return ERROR_INVALID_PARAMETER;
     }
+    if let Err(e) = registry::check_handle(hKey) {
+        return e;
+    }
     let (target, owned) = if sub.is_empty() {
-        if let Err(e) = registry::check_handle(hKey) {
-            return e;
-        }
         (hKey, false)
     } else {
         match registry::open(hKey, sub) {
@@ -1529,12 +1543,25 @@ pub fn RegSetValueW(
             Err(e) => return e,
         }
     };
-    let text = wide_arg(ctx, lpData);
-    let bytes: Vec<u8> = text
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .flat_map(u16::to_le_bytes)
-        .collect();
+    let mut bytes = Vec::new();
+    let mut at = lpData;
+    loop {
+        let Some(unit) = crate::guest::user_bytes(&ctx.memory, at, 2) else {
+            if owned {
+                registry::close(target);
+            }
+            crate::guest::bad_pointer("RegSetValueW", at);
+            return crate::guest::ERROR_NOACCESS;
+        };
+        let lo = unit.first().copied().unwrap_or(0);
+        let hi = unit.get(1).copied().unwrap_or(0);
+        bytes.push(lo);
+        bytes.push(hi);
+        if lo == 0 && hi == 0 {
+            break;
+        }
+        at = at.wrapping_add(2);
+    }
     let rc = registry::set_value(target, "", 1, bytes);
     if owned {
         registry::close(target);
@@ -1648,7 +1675,10 @@ fn open_key(
         registry::close(h);
         return ERROR_ACCESS_DENIED;
     }
-    store_key(ctx, call, phkResult, h);
+    if !store_key(ctx, call, phkResult, h) {
+        registry::close(h);
+        return crate::guest::ERROR_NOACCESS;
+    }
     0
 }
 
@@ -1710,15 +1740,23 @@ fn query_value(
     }
     // Read caller's buffer length BEFORE writing *lpType (handles aliased lpType == lpcbData).
     let room = if lpcbData != 0 {
-        ctx.memory.read::<u32>(lpcbData) as usize
+        match read_u32_user(ctx, call, lpcbData) {
+            Ok(v) => v as usize,
+            Err(e) => return e,
+        }
     } else {
         0
     };
-    if lpType != 0 {
-        ctx.memory.write::<u32>(lpType, 0); // REG_NONE
+    if lpType != 0
+        && let Err(e) = write_u32_user(ctx, call, lpType, 0)
+    {
+        return e;
     }
-    if lpData == 0 && lpcbData != 0 {
-        ctx.memory.write::<u32>(lpcbData, 0);
+    if lpData == 0
+        && lpcbData != 0
+        && let Err(e) = write_u32_user(ctx, call, lpcbData, 0)
+    {
+        return e;
     }
     // provenance: wine-informed dlls/kernelbase/registry.c RegQueryValueExA (NtQueryValueKey on an unopened key)
     // Wine: any other key that isn't open fails in NtQueryValueKey, after the stores above.
@@ -1735,13 +1773,17 @@ fn query_value(
     } else {
         data
     };
-    if lpType != 0 {
-        ctx.memory.write::<u32>(lpType, ty);
+    if lpType != 0
+        && let Err(e) = write_u32_user(ctx, call, lpType, ty)
+    {
+        return e;
     }
     if lpcbData == 0 {
         return 0;
     }
-    ctx.memory.write::<u32>(lpcbData, data.len() as u32);
+    if let Err(e) = write_u32_user(ctx, call, lpcbData, data.len() as u32) {
+        return e;
+    }
     if lpData == 0 {
         return 0;
     }
@@ -1750,9 +1792,8 @@ fn query_value(
     }
     // Wine: dlls/kernelbase/registry.c RegQueryValueExA -> NtQueryValueKey, whose user-buffer check returns
     // STATUS_ACCESS_VIOLATION: ERROR_NOACCESS (guest::bad_pointer).
-    if !crate::guest::write_bytes(&mut ctx.memory, lpData, &data) {
-        crate::guest::bad_pointer(call, lpData);
-        return crate::guest::ERROR_NOACCESS;
+    if let Err(e) = write_bytes_user(ctx, call, lpData, &data) {
+        return e;
     }
     // Text not ending in a NUL gets one where the buffer has room for it, uncounted (Wine:
     // RegQueryValueExW "NT appends a \0" when total <= *count - sizeof(WCHAR) and the last
@@ -1763,7 +1804,10 @@ fn query_value(
         let unterminated = last.is_some_and(|l| l.iter().any(|&b| b != 0));
         if unterminated && data.len().saturating_add(unit) <= room {
             let end = lpData.wrapping_add(data.len() as u32);
-            crate::guest::write_bytes(&mut ctx.memory, end, if wide { &[0u8, 0] } else { &[0u8] });
+            if let Err(e) = write_bytes_user(ctx, call, end, if wide { &[0u8, 0] } else { &[0u8] })
+            {
+                return e;
+            }
         }
     }
     0
@@ -1975,7 +2019,10 @@ fn create_key(
         Ok(res) => res,
         Err(e) => return e,
     };
-    store_key(ctx, call, phkResult, h);
+    if !store_key(ctx, call, phkResult, h) {
+        registry::close(h);
+        return crate::guest::ERROR_NOACCESS;
+    }
     if lpdwDisposition != 0
         && let Err(e) = write_u32_user(ctx, call, lpdwDisposition, if existed { 2 } else { 1 })
     {
@@ -2146,10 +2193,10 @@ fn get_value(
         }
     };
 
+    if let Err(e) = registry::check_handle(hKey) {
+        return e;
+    }
     let (target, owned) = if sub.is_empty() {
-        if let Err(e) = registry::check_handle(hKey) {
-            return e;
-        }
         (hKey, false)
     } else {
         match registry::open(hKey, sub) {
@@ -2245,40 +2292,31 @@ fn get_value(
         }
     }
 
-    // Wine: apply_restrictions (flags without any RRF_RT_* bits -> ERROR_UNSUPPORTED_TYPE).
-    if mask != RRF_RT_ANY {
-        let type_err = if mask == 0 {
-            Some(ERROR_UNSUPPORTED_TYPE)
-        } else if out_ty == 3 {
-            if mask & RRF_RT_REG_BINARY == 0 {
-                Some(ERROR_UNSUPPORTED_TYPE)
-            } else if (mask == RRF_RT_DWORD && data.len() != 4)
-                || (mask == RRF_RT_QWORD && data.len() != 8)
-            {
-                Some(ERROR_DATATYPE_MISMATCH)
-            } else {
-                None
-            }
-        } else {
-            let allowed = match out_ty {
-                0 => mask & 0x0001 != 0,
-                1 => mask & 0x0002 != 0,
-                2 => mask & 0x0004 != 0,
-                4 => mask & 0x0010 != 0,
-                7 => mask & 0x0020 != 0,
-                11 => mask & 0x0040 != 0,
-                _ => false,
-            };
-            if allowed {
-                None
-            } else {
-                Some(ERROR_UNSUPPORTED_TYPE)
-            }
-        };
-        if let Some(err) = type_err {
-            zero_on_fail(ctx);
-            return err;
-        }
+    // Wine: dlls/kernelbase/registry.c apply_restrictions maps only the 7 known RRF_RT_* types;
+    // any unknown type (e.g. REG_LINK = 6) yields dwMask = 0 and fails ERROR_UNSUPPORTED_TYPE
+    // even when dwFlags includes RRF_RT_ANY.
+    let type_bit: u32 = match out_ty {
+        0 => 0x0001,            // RRF_RT_REG_NONE
+        1 => 0x0002,            // RRF_RT_REG_SZ
+        2 => 0x0004,            // RRF_RT_REG_EXPAND_SZ
+        3 => RRF_RT_REG_BINARY, // 0x0008
+        4 => 0x0010,            // RRF_RT_REG_DWORD
+        7 => 0x0020,            // RRF_RT_REG_MULTI_SZ
+        11 => 0x0040,           // RRF_RT_REG_QWORD
+        _ => 0,
+    };
+    let type_err = if mask & type_bit == 0 {
+        Some(ERROR_UNSUPPORTED_TYPE)
+    } else if out_ty == 3
+        && ((mask == RRF_RT_DWORD && data.len() != 4) || (mask == RRF_RT_QWORD && data.len() != 8))
+    {
+        Some(ERROR_DATATYPE_MISMATCH)
+    } else {
+        None
+    };
+    if let Some(err) = type_err {
+        zero_on_fail(ctx);
+        return err;
     }
 
     if pvData != 0 {
@@ -2733,10 +2771,8 @@ pub fn IsTextUnicode(ctx: &mut Context, lpv: u32, iSize: i32, lpiResult: u32) ->
 
 /// The process token (OpenProcessToken): always a primary token (`TokenPrimary`).
 pub(crate) const TOKEN_HANDLE: u32 = 0x7ec0_0001;
-/// An impersonation token handle returned by `OpenThreadToken` / `DuplicateToken`.
-/// Uses `0xffff_fffd` (`-3`, accepted by `kernel32::CloseHandle` via `always_open`), distinct from
-/// `TOKEN_HANDLE` and the NT pseudo-tokens `-4`, `-5`, `-6`.
-pub(crate) const THREAD_TOKEN_HANDLE: u32 = 0xffff_fffd;
+
+pub(crate) use token::close_token;
 
 // provenance: wine-informed dlls/kernelbase/security.c OpenThreadToken
 // Wine: dlls/kernelbase/security.c OpenThreadToken (NtOpenThreadToken: STATUS_NO_TOKEN without impersonation); server/token.c open_token (an anonymous impersonation token: STATUS_CANT_OPEN_ANONYMOUS); dlls/advapi32/tests/security.c test_AccessCheck, test_impersonation_level
@@ -2767,12 +2803,14 @@ pub fn OpenThreadToken(
         }
         Some(level) => level,
     };
-    token::set_impersonation_handle_level(ctx.thread_id, level);
-    if !crate::guest::write_user(
-        &mut ctx.memory,
-        TokenHandle,
-        &THREAD_TOKEN_HANDLE.to_le_bytes(),
-    ) {
+    if TokenHandle == 0 || crate::guest::user_bytes(&ctx.memory, TokenHandle, 4).is_none() {
+        crate::guest::bad_pointer("OpenThreadToken", TokenHandle);
+        crate::kernel32::set_last_error(998); // ERROR_NOACCESS
+        return false;
+    }
+    let handle = token::alloc_token(Some(level));
+    if !crate::guest::write_user(&mut ctx.memory, TokenHandle, &handle.to_le_bytes()) {
+        token::close_token(handle);
         crate::guest::bad_pointer("OpenThreadToken", TokenHandle);
         crate::kernel32::set_last_error(998); // ERROR_NOACCESS
         return false;
@@ -2821,16 +2859,14 @@ pub fn DuplicateToken(
         crate::kernel32::set_last_error(ERROR_BAD_IMPERSONATION_LEVEL);
         return false;
     }
-    crate::faked::faked!(
-        "advapi32",
-        "DuplicateToken: returns a shared impersonation token handle whose level is tracked per thread (Wine creates a distinct token object per call)"
-    );
-    token::set_impersonation_handle_level(ctx.thread_id, ImpersonationLevel);
-    if !crate::guest::write_user(
-        &mut ctx.memory,
-        DuplicateTokenHandle,
-        &THREAD_TOKEN_HANDLE.to_le_bytes(),
-    ) {
+    if crate::guest::user_bytes(&ctx.memory, DuplicateTokenHandle, 4).is_none() {
+        crate::guest::bad_pointer("DuplicateToken", DuplicateTokenHandle);
+        crate::kernel32::set_last_error(998); // ERROR_NOACCESS
+        return false;
+    }
+    let handle = token::alloc_token(Some(ImpersonationLevel));
+    if !crate::guest::write_user(&mut ctx.memory, DuplicateTokenHandle, &handle.to_le_bytes()) {
+        token::close_token(handle);
         crate::guest::bad_pointer("DuplicateToken", DuplicateTokenHandle);
         crate::kernel32::set_last_error(998); // ERROR_NOACCESS
         return false;
@@ -2843,6 +2879,7 @@ fn sid_len(count: u32) -> u32 {
     8 + 4 * count
 }
 
+// Wine: dlls/kernelbase/security.c AllocateAndInitializeSid
 #[win32_derive::dllexport]
 pub fn AllocateAndInitializeSid(
     ctx: &mut Context,
@@ -2858,14 +2895,37 @@ pub fn AllocateAndInitializeSid(
     nSubAuthority7: u32,
     pSid: u32,
 ) -> bool {
+    let authority: [u8; 6] = if pIdentifierAuthority != 0 {
+        let Some(b) = crate::guest::user_bytes(&ctx.memory, pIdentifierAuthority, 6)
+            .and_then(|s| <[u8; 6]>::try_from(s).ok())
+        else {
+            crate::guest::bad_pointer("AllocateAndInitializeSid", pIdentifierAuthority);
+            crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
+            return false;
+        };
+        b
+    } else {
+        [0; 6]
+    };
+    if pSid == 0 || crate::guest::user_bytes(&ctx.memory, pSid, 4).is_none() {
+        if pSid != 0 {
+            crate::guest::bad_pointer("AllocateAndInitializeSid", pSid);
+        }
+        crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
+    }
     let count = (nSubAuthorityCount & 0xff).min(8);
     let sid = crate::kernel32::lock()
         .process_heap
         .alloc(&mut ctx.memory, sid_len(count));
-    ctx.memory.write::<u8>(sid, 1); // Revision
-    ctx.memory.write::<u8>(sid + 1, count as u8);
-    let authority: [u8; 6] = ctx.memory.read(pIdentifierAuthority);
-    ctx.memory.write(sid + 2, authority);
+    if sid == 0 {
+        crate::kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+        return false;
+    }
+    let mut buf = Vec::with_capacity(sid_len(count) as usize);
+    buf.push(1); // Revision
+    buf.push(count as u8);
+    buf.extend_from_slice(&authority);
     let subs = [
         nSubAuthority0,
         nSubAuthority1,
@@ -2876,10 +2936,19 @@ pub fn AllocateAndInitializeSid(
         nSubAuthority6,
         nSubAuthority7,
     ];
-    for i in 0..count {
-        ctx.memory.write::<u32>(sid + 8 + 4 * i, subs[i as usize]);
+    for &sub in subs.iter().take(count as usize) {
+        buf.extend_from_slice(&sub.to_le_bytes());
     }
-    ctx.memory.write::<u32>(pSid, sid);
+    if !crate::guest::write_user(&mut ctx.memory, sid, &buf)
+        || !crate::guest::write_user(&mut ctx.memory, pSid, &sid.to_le_bytes())
+    {
+        crate::kernel32::lock()
+            .process_heap
+            .free(&mut ctx.memory, sid);
+        crate::guest::bad_pointer("AllocateAndInitializeSid", pSid);
+        crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
+    }
     true
 }
 
@@ -2891,23 +2960,41 @@ pub fn FreeSid(ctx: &mut Context, pSid: u32) -> u32 {
     0
 }
 
+// Wine: dlls/kernelbase/security.c GetLengthSid
 #[win32_derive::dllexport]
 pub fn GetLengthSid(ctx: &mut Context, pSid: u32) -> u32 {
-    sid_len(ctx.memory.read::<u8>(pSid + 1) as u32)
+    let Some(cnt) = crate::guest::user_bytes(&ctx.memory, pSid.wrapping_add(1), 1)
+        .and_then(|b| b.first().copied())
+    else {
+        if pSid != 0 {
+            crate::guest::bad_pointer("GetLengthSid", pSid);
+        }
+        return 0;
+    };
+    sid_len(u32::from(cnt))
 }
 
 /// InitializeAcl: an empty ACL header (revision, size, no ACEs).
+// Wine: dlls/kernelbase/security.c InitializeAcl
 #[win32_derive::dllexport]
 pub fn InitializeAcl(ctx: &mut Context, pAcl: u32, nAclLength: u32, dwAclRevision: u32) -> bool {
-    ctx.memory.write::<u8>(pAcl, dwAclRevision as u8);
-    ctx.memory.write::<u8>(pAcl + 1, 0);
-    ctx.memory.write::<u16>(pAcl + 2, nAclLength as u16);
-    ctx.memory.write::<u16>(pAcl + 4, 0); // AceCount
-    ctx.memory.write::<u16>(pAcl + 6, 0);
+    let mut hdr = [0u8; 8];
+    hdr[0] = dwAclRevision as u8;
+    let len_bytes = (nAclLength as u16).to_le_bytes();
+    hdr[2] = len_bytes[0];
+    hdr[3] = len_bytes[1];
+    if !crate::guest::write_user(&mut ctx.memory, pAcl, &hdr) {
+        if pAcl != 0 {
+            crate::guest::bad_pointer("InitializeAcl", pAcl);
+        }
+        crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
+    }
     true
 }
 
 /// AddAccessAllowedAce: counted, not stored (AccessCheck grants everything anyway).
+// Wine: dlls/kernelbase/security.c AddAccessAllowedAce
 #[win32_derive::dllexport]
 pub fn AddAccessAllowedAce(
     ctx: &mut Context,
@@ -2916,24 +3003,46 @@ pub fn AddAccessAllowedAce(
     _AccessMask: u32,
     _pSid: u32,
 ) -> bool {
-    let n = ctx.memory.read::<u16>(pAcl + 4);
-    ctx.memory.write::<u16>(pAcl + 4, n + 1);
+    let cnt_addr = pAcl.wrapping_add(4);
+    let Some(n) = crate::guest::user_bytes(&ctx.memory, cnt_addr, 2)
+        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+        .map(u16::from_le_bytes)
+    else {
+        if pAcl != 0 {
+            crate::guest::bad_pointer("AddAccessAllowedAce", pAcl);
+        }
+        crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
+    };
+    if !crate::guest::write_user(&mut ctx.memory, cnt_addr, &n.wrapping_add(1).to_le_bytes()) {
+        crate::guest::bad_pointer("AddAccessAllowedAce", cnt_addr);
+        crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
+    }
     true
 }
 
 /// InitializeSecurityDescriptor: an absolute descriptor (SECURITY_DESCRIPTOR, 20 bytes), empty.
+// Wine: dlls/kernelbase/security.c InitializeSecurityDescriptor
 #[win32_derive::dllexport]
 pub fn InitializeSecurityDescriptor(
     ctx: &mut Context,
     pSecurityDescriptor: u32,
     dwRevision: u32,
 ) -> bool {
-    ctx.memory[pSecurityDescriptor..][..20].fill(0);
-    ctx.memory
-        .write::<u8>(pSecurityDescriptor, dwRevision as u8);
+    let mut sd = [0u8; 20];
+    sd[0] = dwRevision as u8;
+    if !crate::guest::write_user(&mut ctx.memory, pSecurityDescriptor, &sd) {
+        if pSecurityDescriptor != 0 {
+            crate::guest::bad_pointer("InitializeSecurityDescriptor", pSecurityDescriptor);
+        }
+        crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
+    }
     true
 }
 
+// Wine: dlls/kernelbase/security.c SetSecurityDescriptorDacl
 #[win32_derive::dllexport]
 pub fn SetSecurityDescriptorDacl(
     ctx: &mut Context,
@@ -2943,17 +3052,37 @@ pub fn SetSecurityDescriptorDacl(
     _bDaclDefaulted: bool,
 ) -> bool {
     const SE_DACL_PRESENT: u16 = 4;
-    let control = ctx.memory.read::<u16>(pSecurityDescriptor + 2);
+    let ctrl_addr = pSecurityDescriptor.wrapping_add(2);
+    let Some(control) = crate::guest::user_bytes(&ctx.memory, ctrl_addr, 2)
+        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+        .map(u16::from_le_bytes)
+    else {
+        if pSecurityDescriptor != 0 {
+            crate::guest::bad_pointer("SetSecurityDescriptorDacl", pSecurityDescriptor);
+        }
+        crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
+    };
     let control = if bDaclPresent {
         control | SE_DACL_PRESENT
     } else {
         control & !SE_DACL_PRESENT
     };
-    ctx.memory.write::<u16>(pSecurityDescriptor + 2, control);
-    ctx.memory.write::<u32>(pSecurityDescriptor + 16, pDacl);
+    if !crate::guest::write_user(&mut ctx.memory, ctrl_addr, &control.to_le_bytes())
+        || !crate::guest::write_user(
+            &mut ctx.memory,
+            pSecurityDescriptor.wrapping_add(16),
+            &pDacl.to_le_bytes(),
+        )
+    {
+        crate::guest::bad_pointer("SetSecurityDescriptorDacl", pSecurityDescriptor);
+        crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
+    }
     true
 }
 
+// Wine: dlls/kernelbase/security.c SetSecurityDescriptorOwner
 #[win32_derive::dllexport]
 pub fn SetSecurityDescriptorOwner(
     ctx: &mut Context,
@@ -2961,10 +3090,18 @@ pub fn SetSecurityDescriptorOwner(
     pOwner: u32,
     _bOwnerDefaulted: bool,
 ) -> bool {
-    ctx.memory.write::<u32>(pSecurityDescriptor + 4, pOwner);
+    let addr = pSecurityDescriptor.wrapping_add(4);
+    if !crate::guest::write_user(&mut ctx.memory, addr, &pOwner.to_le_bytes()) {
+        if pSecurityDescriptor != 0 {
+            crate::guest::bad_pointer("SetSecurityDescriptorOwner", pSecurityDescriptor);
+        }
+        crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
+    }
     true
 }
 
+// Wine: dlls/kernelbase/security.c SetSecurityDescriptorGroup
 #[win32_derive::dllexport]
 pub fn SetSecurityDescriptorGroup(
     ctx: &mut Context,
@@ -2972,28 +3109,44 @@ pub fn SetSecurityDescriptorGroup(
     pGroup: u32,
     _bGroupDefaulted: bool,
 ) -> bool {
-    ctx.memory.write::<u32>(pSecurityDescriptor + 8, pGroup);
+    let addr = pSecurityDescriptor.wrapping_add(8);
+    if !crate::guest::write_user(&mut ctx.memory, addr, &pGroup.to_le_bytes()) {
+        if pSecurityDescriptor != 0 {
+            crate::guest::bad_pointer("SetSecurityDescriptorGroup", pSecurityDescriptor);
+        }
+        crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
+    }
     true
 }
 
+// Wine: dlls/kernelbase/security.c IsValidSecurityDescriptor
 #[win32_derive::dllexport]
 pub fn IsValidSecurityDescriptor(ctx: &mut Context, pSecurityDescriptor: u32) -> bool {
-    ctx.memory.read::<u8>(pSecurityDescriptor) == 1 // SECURITY_DESCRIPTOR_REVISION
+    let Some(rev) = crate::guest::user_bytes(&ctx.memory, pSecurityDescriptor, 1)
+        .and_then(|b| b.first().copied())
+    else {
+        if pSecurityDescriptor != 0 {
+            crate::guest::bad_pointer("IsValidSecurityDescriptor", pSecurityDescriptor);
+        }
+        return false;
+    };
+    rev == 1 // SECURITY_DESCRIPTOR_REVISION
 }
 
-/// AccessCheck: everything asked for is granted (the user is an administrator). An access
-/// mask with generic rights still in it is ERROR_GENERIC_NOT_MAPPED (1360). Per Wine
-/// `server/token.c`, when the security descriptor has no DACL (or a NULL DACL), every requested
-/// mask (including 0 and ACCESS_SYSTEM_SECURITY) is granted; when a DACL is present,
-/// DesiredAccess == 0 sets ERROR_ACCESS_DENIED (5) and ACCESS_SYSTEM_SECURITY sets
-/// ERROR_PRIVILEGE_NOT_HELD (1314). MAXIMUM_ALLOWED grants GenericMapping->GenericAll.
+/// AccessCheck: validates the security descriptor (revision, owner, group) and token
+/// (impersonation token above SecurityAnonymous) per Wine `server/token.c`, rejects unmapped
+/// generic bits with `ERROR_GENERIC_NOT_MAPPED` (1360), then grants access under our single
+/// administrator model. When a DACL is present, `DesiredAccess == 0` sets `ERROR_ACCESS_DENIED`
+/// (5) and `ACCESS_SYSTEM_SECURITY` sets `ERROR_PRIVILEGE_NOT_HELD` (1314). `MAXIMUM_ALLOWED`
+/// grants `GenericMapping->GenericAll`.
 // provenance: wine-informed dlls/ntdll/sec.c NtAccessCheck
-// Wine: dlls/kernelbase/security.c AccessCheck; server/token.c token_access_check; dlls/advapi32/tests/security.c test_AccessCheck
+// Wine: dlls/kernelbase/security.c AccessCheck; server/token.c access_check, token_access_check; dlls/advapi32/tests/security.c test_AccessCheck
 #[win32_derive::dllexport]
 pub fn AccessCheck(
     ctx: &mut Context,
     pSecurityDescriptor: u32,
-    _ClientToken: u32,
+    ClientToken: u32,
     DesiredAccess: u32,
     GenericMapping: u32,
     _PrivilegeSet: u32,
@@ -3001,41 +3154,87 @@ pub fn AccessCheck(
     GrantedAccess: u32,
     AccessStatus: u32,
 ) -> bool {
-    const ERROR_GENERIC_NOT_MAPPED: u32 = 1360;
+    const ERROR_NO_IMPERSONATION_TOKEN: u32 = 1309;
     const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+    const ERROR_INVALID_SECURITY_DESCR: u32 = 1338;
+    const ERROR_BAD_IMPERSONATION_LEVEL: u32 = 1346;
+    const ERROR_GENERIC_NOT_MAPPED: u32 = 1360;
     const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
     const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
     const SE_DACL_PRESENT: u16 = 0x0004;
+
+    // Wine: server/token.c DECL_HANDLER(access_check) validates the SD first (NULL or invalid
+    // revision -> STATUS_ACCESS_VIOLATION -> ERROR_NOACCESS = 998), leaving outputs untouched.
+    if pSecurityDescriptor == 0 {
+        crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
+    }
+    let Some(raw) = crate::guest::user_bytes(&ctx.memory, pSecurityDescriptor, 20) else {
+        crate::guest::bad_pointer("AccessCheck", pSecurityDescriptor);
+        crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
+    };
+    let rev = raw.first().copied().unwrap_or(0);
+    if rev != 1 {
+        crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
+    }
+    let control = u16::from_le_bytes([
+        raw.get(2).copied().unwrap_or(0),
+        raw.get(3).copied().unwrap_or(0),
+    ]);
+    let owner = u32::from_le_bytes([
+        raw.get(4).copied().unwrap_or(0),
+        raw.get(5).copied().unwrap_or(0),
+        raw.get(6).copied().unwrap_or(0),
+        raw.get(7).copied().unwrap_or(0),
+    ]);
+    let group = u32::from_le_bytes([
+        raw.get(8).copied().unwrap_or(0),
+        raw.get(9).copied().unwrap_or(0),
+        raw.get(10).copied().unwrap_or(0),
+        raw.get(11).copied().unwrap_or(0),
+    ]);
+    let dacl = u32::from_le_bytes([
+        raw.get(16).copied().unwrap_or(0),
+        raw.get(17).copied().unwrap_or(0),
+        raw.get(18).copied().unwrap_or(0),
+        raw.get(19).copied().unwrap_or(0),
+    ]);
+
+    // Wine: server/token.c DECL_HANDLER(access_check) requires an impersonation token above
+    // SecurityAnonymous; a primary token fails with ERROR_NO_IMPERSONATION_TOKEN (1309).
+    match token::resolve_token(ctx, ClientToken) {
+        Err(e) => {
+            crate::kernel32::set_last_error(e);
+            return false;
+        }
+        Ok(None) => {
+            crate::kernel32::set_last_error(ERROR_NO_IMPERSONATION_TOKEN);
+            return false;
+        }
+        Ok(Some(0)) => {
+            crate::kernel32::set_last_error(ERROR_BAD_IMPERSONATION_LEVEL);
+            return false;
+        }
+        Ok(Some(_)) => {}
+    }
 
     if DesiredAccess & 0xf000_0000 != 0 {
         crate::kernel32::set_last_error(ERROR_GENERIC_NOT_MAPPED);
         return false;
     }
+    // Wine: server/token.c token_access_check requires both owner and primary group on the SD.
+    if owner == 0 || group == 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_SECURITY_DESCR);
+        return false;
+    }
+
     crate::faked::faked!(
         "advapi32",
         "AccessCheck: grants every access asked for without evaluating DACL ACEs (the user is an administrator)"
     );
-    let has_dacl = if pSecurityDescriptor != 0 {
-        let Some(raw) = crate::guest::user_bytes(&ctx.memory, pSecurityDescriptor, 20) else {
-            crate::guest::bad_pointer("AccessCheck", pSecurityDescriptor);
-            crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
-            return false;
-        };
-        let rev = raw.first().copied().unwrap_or(0);
-        let control = u16::from_le_bytes([
-            raw.get(2).copied().unwrap_or(0),
-            raw.get(3).copied().unwrap_or(0),
-        ]);
-        let dacl = u32::from_le_bytes([
-            raw.get(16).copied().unwrap_or(0),
-            raw.get(17).copied().unwrap_or(0),
-            raw.get(18).copied().unwrap_or(0),
-            raw.get(19).copied().unwrap_or(0),
-        ]);
-        rev == 1 && (control & SE_DACL_PRESENT != 0) && dacl != 0
-    } else {
-        false
-    };
+    let has_dacl = (control & SE_DACL_PRESENT != 0) && dacl != 0;
 
     let generic_all = || -> u32 {
         if GenericMapping != 0 {
