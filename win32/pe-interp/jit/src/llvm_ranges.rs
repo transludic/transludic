@@ -2990,12 +2990,38 @@ impl FoldPlan {
     ) -> Self {
         let mut plan = Self::default();
         let mut uses = vec![0u32; ops.len()];
+        let mut root_blocked = HashSet::new();
         for op in ops {
             inputs(op, |v| {
                 if let Some(u) = uses.get_mut(v as usize) {
                     *u = u.saturating_add(1);
                 }
             });
+            let addr = match *op {
+                Op::Load { addr, .. }
+                | Op::Store { addr, .. }
+                | Op::Load64(addr)
+                | Op::Store64(addr, _)
+                | Op::Load128(addr)
+                | Op::Store128(addr, _)
+                | Op::X87(
+                    X87::LoadF64(addr)
+                    | X87::StoreF64(addr)
+                    | X87::Arith(_, _, FSrc::Mem64(addr))
+                    | X87::Com(FSrc::Mem64(addr)),
+                ) => Some(addr),
+                Op::Call(ref c) => Some(c.exit.state[P_ESP as usize]),
+                _ => None,
+            };
+            if let Some(addr) = addr {
+                let (root, _) = root_offset(ops, addr);
+                if let Some(b) = root.base {
+                    root_blocked.insert(b as usize);
+                }
+                if let Some((i, _)) = root.index {
+                    root_blocked.insert(i as usize);
+                }
+            }
         }
         let pure_between = |from: usize, to: usize, allow: Option<usize>| -> bool {
             if from >= to {
@@ -3009,6 +3035,7 @@ impl FoldPlan {
                 || li >= consumer
                 || uses[li] != 1
                 || blocked_loads.contains(&li)
+                || root_blocked.contains(&li)
                 || zext_defs.contains(&ld)
                 || skip.contains(&li)
             {
@@ -3028,6 +3055,8 @@ impl FoldPlan {
                 || hi_i >= consumer
                 || blocked_loads.contains(&li)
                 || blocked_loads.contains(&hi_i)
+                || root_blocked.contains(&li)
+                || root_blocked.contains(&hi_i)
                 || skip.contains(&li)
                 || skip.contains(&hi_i)
             {
