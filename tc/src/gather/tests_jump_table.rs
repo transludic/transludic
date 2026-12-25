@@ -133,3 +133,131 @@ fn zero_byte_that_does_not_start_code_ends_the_scan() {
         assert_eq!(cases, [0x1010]);
     }
 }
+
+/// 64-bit code: a switch on ecx whose table at 0x1040 holds offsets from the table:
+///   1000: 83 f9 02               cmp ecx, 2
+///   1003: 77 2b                  ja 0x1030                (0x1005 + 0x2b)
+///   1005: 48 8d 05 34 00 00 00   lea rax, [0x1040]        (0x100c + 0x34)
+///   100c: 48 63 14 88            movsxd rdx, dword [rax + rcx*4]
+///   1010: 48 01 c2 / ff e2       add rdx, rax; jmp rdx    the sum in either register
+///      or 48 01 d0 / ff e0       add rax, rdx; jmp rax
+///   1018: ff c1 / c3             inc ecx; ret             case 0
+///   1020: ff c9 / c3             dec ecx; ret             case 1
+///   1028: f7 d9 / c3             neg ecx; ret             case 2
+///   1030: c3                     ret                      the default
+///   1040: d8 ff ff ff  e0 ff ff ff  e8 ff ff ff
+/// libcurl in ioquake3.x86_64.exe adds the entry to the table's address: those
+/// switches' cases weren't found, and 64-bit code has no interpreter to run them.
+#[test]
+fn a_table_of_offsets_with_the_sum_in_either_register() {
+    for add_jmp in [
+        [0x48, 0x01, 0xc2, 0xff, 0xe2],
+        [0x48, 0x01, 0xd0, 0xff, 0xe0],
+    ] {
+        let mut state = module(
+            0x1000..0x3000,
+            &[
+                (0x1000, &[0x83, 0xf9, 0x02, 0x77, 0x2b]),
+                (0x1005, &[0x48, 0x8d, 0x05, 0x34, 0, 0, 0]),
+                (0x100c, &[0x48, 0x63, 0x14, 0x88]),
+                (0x1010, &add_jmp),
+                (0x1018, &[0xff, 0xc1, 0xc3]),
+                (0x1020, &[0xff, 0xc9, 0xc3]),
+                (0x1028, &[0xf7, 0xd9, 0xc3]),
+                (0x1030, &[0xc3]),
+                (
+                    0x1040,
+                    &[
+                        0xd8, 0xff, 0xff, 0xff, 0xe0, 0xff, 0xff, 0xff, 0xe8, 0xff, 0xff, 0xff,
+                    ],
+                ),
+            ],
+        );
+        let crate::Module::Windows(m) = &mut state.module else {
+            unreachable!()
+        };
+        m.bits = 64;
+        let (state, got) = discover(state, &[0x1000], &[]);
+        assert_eq!(
+            got,
+            layout(&[
+                (0x1000, &[0x1000, 0x1003]),
+                (0x1005, &[0x1005, 0x100c, 0x1010, 0x1013]),
+                (0x1018, &[0x1018, 0x101a]),
+                (0x1020, &[0x1020, 0x1022]),
+                (0x1028, &[0x1028, 0x102a]),
+                (0x1030, &[0x1030]),
+            ])
+        );
+        assert_eq!(state.jump_targets[&0x1013], [0x1018, 0x1020, 0x1028]);
+    }
+}
+
+/// 64-bit code: a zero-extending `mov ecx, ecx` or `movzx edx, dl` between the bounds check
+/// and the table load preserves the table's length, so an adjacent table entry right after the
+/// 3-entry table at 0x1040 (pointing at 0x1038) is NOT read as a fourth case.
+#[test]
+fn x64_switch_bounds_survive_zero_extension() {
+    // Variant 1: `cmp ecx, 2; ja 0x1030; mov ecx, ecx; lea rax, [0x1040]; movsxd rdx, [rax+rcx*4]; add rdx, rax; jmp rdx`
+    // Variant 2: `cmp dl, 2; ja 0x1030; movzx ecx, dl; lea rax, [0x1040]; movsxd rdx, [rax+rcx*4]; add rax, rdx; jmp rax`
+    let variants: &[(&[u8], &[u8], u32)] = &[
+        (
+            &[0x83, 0xf9, 0x02, 0x77, 0x2b], // 1000..1005: cmp ecx, 2; ja 0x1030
+            &[
+                0x89, 0xc9, // 1005: mov ecx, ecx
+                0x48, 0x8d, 0x05, 0x32, 0, 0, 0, // 1007..100e: lea rax, [0x1040]
+                0x48, 0x63, 0x14, 0x88, // 100e: movsxd rdx, dword [rax + rcx*4]
+                0x48, 0x01, 0xc2, // 1012: add rdx, rax
+                0xff, 0xe2, // 1015: jmp rdx
+            ],
+            0x1015,
+        ),
+        (
+            &[0x80, 0xfa, 0x02, 0x77, 0x2b], // 1000..1005: cmp dl, 2; ja 0x1030
+            &[
+                0x0f, 0xb6, 0xca, // 1005: movzx ecx, dl
+                0x48, 0x8d, 0x05, 0x31, 0, 0, 0, // 1008..100f: lea rax, [0x1040]
+                0x48, 0x63, 0x14, 0x88, // 100f: movsxd rdx, dword [rax + rcx*4]
+                0x48, 0x01, 0xd0, // 1013: add rax, rdx
+                0xff, 0xe0, // 1016: jmp rax
+            ],
+            0x1016,
+        ),
+    ];
+
+    // Table at 0x1040 has 3 valid entries (0x1018, 0x1020, 0x1028) immediately followed by a
+    // 4th entry from an adjacent table (offset -8 -> 0x1038, which holds valid code `nop; ret`).
+    // Without the bound, discovery would read that 4th entry and invent a bogus case at 0x1038.
+    let table: [u8; 16] = [
+        0xd8, 0xff, 0xff, 0xff, // 0x1018 - 0x1040
+        0xe0, 0xff, 0xff, 0xff, // 0x1020 - 0x1040
+        0xe8, 0xff, 0xff, 0xff, // 0x1028 - 0x1040
+        0xf8, 0xff, 0xff, 0xff, // 0x1038 - 0x1040 (adjacent table!)
+    ];
+
+    for &(cmp_ja, body, jmp_ip) in variants {
+        let mut state = module(
+            0x1000..0x3000,
+            &[
+                (0x1000, cmp_ja),
+                (0x1005, body),
+                (0x1018, &[0xff, 0xc1, 0xc3]),
+                (0x1020, &[0xff, 0xc9, 0xc3]),
+                (0x1028, &[0xf7, 0xd9, 0xc3]),
+                (0x1030, &[0xc3]),
+                (0x1038, &[0x90, 0xc3]),
+                (0x1040, &table),
+            ],
+        );
+        let crate::Module::Windows(m) = &mut state.module else {
+            unreachable!()
+        };
+        m.bits = 64;
+        let (state, got) = discover(state, &[0x1000], &[]);
+        assert_eq!(state.jump_targets[&jmp_ip], [0x1018, 0x1020, 0x1028]);
+        assert!(
+            !got.contains_key(&0x1038),
+            "adjacent table entry 0x1038 must not be read past the bound"
+        );
+    }
+}

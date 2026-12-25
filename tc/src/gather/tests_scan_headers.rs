@@ -72,3 +72,68 @@ fn a_module_without_headers_is_as_before() {
     let layout = scan(0x40_0048, 0..0);
     assert!(layout.contains_key(&RET));
 }
+
+fn scan64(
+    at: u32,
+    word: [u8; 8],
+    reloc_dir: std::ops::Range<u32>,
+    resources: Option<std::ops::Range<u32>>,
+) -> Layout {
+    let mut state = State::default();
+    state.module = Module::Windows(WindowsModule {
+        bits: 64,
+        entry_point: 0x40_1000,
+        code_memory: 0x40_1000..0x40_2000,
+        headers: HEADERS,
+        reloc_dir,
+        resources,
+        ..Default::default()
+    });
+    for (name, base) in [
+        ("exe header", 0x40_0000),
+        (".text", 0x40_1000),
+        (".data", 0x40_2000),
+        (".rsrc", 0x40_3000),
+    ] {
+        state.mem.reserve(name.into(), base, 0x1000);
+    }
+    state.mem.write_bytes(0x40_1000, &[0xc3]);
+    state.mem.write_bytes(RET, &[0xc3]);
+    state.mem.write_bytes(at, &word);
+    let g = Gather {
+        scan_immediates: false,
+        scan_memory: true,
+        scan_prologues: false,
+        entry_points: vec![EntryPoint::Single(IP::Flat(0x40_1000))],
+        candidates: Vec::new(),
+    };
+    let mut t = Traverse::new(&state, &g);
+    t.discover();
+    layout_of(t.blocks.iter())
+}
+
+/// 64-bit memory scan reads 64-bit pointers only (upper 32 bits zero), skips .rsrc, and skips
+/// raw scanning altogether when the image has a relocation directory.
+#[test]
+fn x64_memory_scan_skips_rsrc_relocated_and_32bit_words() {
+    let ptr64 = (RET as u64).to_le_bytes();
+    let ptr32_with_high_bits = ((0x5959_5959u64 << 32) | RET as u64).to_le_bytes();
+    let rsrc = Some(0x40_3000..0x40_4000);
+
+    // Real 64-bit pointer in .data without relocs: found.
+    let layout = scan64(0x40_2010, ptr64, 0..0, rsrc.clone());
+    assert!(layout.contains_key(&RET));
+
+    // 32-bit word with nonzero upper 32 bits (like icon pixels): ignored.
+    let layout = scan64(0x40_2010, ptr32_with_high_bits, 0..0, rsrc.clone());
+    assert!(!layout.contains_key(&RET));
+
+    // Even a zero-extended 64-bit value inside .rsrc is skipped.
+    let layout = scan64(0x40_3010, ptr64, 0..0, rsrc.clone());
+    assert!(!layout.contains_key(&RET));
+
+    // When a 64-bit image has a relocation directory, raw memory scanning is skipped
+    // (real pointers come from DIR64 relocations).
+    let layout = scan64(0x40_2010, ptr64, 0x40_4000..0x40_4100, rsrc);
+    assert!(!layout.contains_key(&RET));
+}

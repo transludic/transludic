@@ -712,12 +712,30 @@ impl<'a> Traverse<'a> {
             log::error!("--scan-memory not supported for segmented (DOS) modules");
             return;
         }
+        let is64 = self.module.bitness() == 64;
+        // 64-bit PE32+ images with a relocation directory list every absolute code pointer in
+        // their DIR64 relocations (m.reloc_entries / m.reloc_code), so scanning raw data bytes
+        // can only pick up false positives. Without relocations, scan 64-bit pointers only and
+        // skip .rsrc (icons/manifests) so 32-bit pixel words aren't mistaken for code pointers.
+        if is64 && matches!(self.module, Module::Windows(m) if !m.reloc_dir.is_empty()) {
+            return;
+        }
         let code = self.module.code_memory();
-        // The image's headers and its relocation directory hold no pointers.
+        // The image's headers and its relocation directory hold no pointers (and in 64-bit
+        // images, neither does .rsrc).
         let not_pointers = match self.module {
-            Module::Windows(m) => [m.headers.clone(), m.reloc_dir.clone()],
-            Module::DOS(_) => [0..0, 0..0],
+            Module::Windows(m) => [
+                m.headers.clone(),
+                m.reloc_dir.clone(),
+                if is64 {
+                    m.resources.clone().unwrap_or(0..0)
+                } else {
+                    0..0
+                },
+            ],
+            Module::DOS(_) => [0..0, 0..0, 0..0],
         };
+        let width: u32 = if is64 { 8 } else { 4 };
         let mut found = Vec::new();
         for mapping in self.mem.mappings.vec() {
             if mapping.addr == 0 || mapping.addr == code.start {
@@ -725,19 +743,26 @@ impl<'a> Traverse<'a> {
             }
             log::info!("scanning mapping {:?}", mapping);
             let data = self.mem.slice(mapping.addr, mapping.size);
-            for ofs in 0..data.len().saturating_sub(4) {
-                // A dword with a byte of one of them is no stored pointer.
+            for ofs in 0..data.len().saturating_sub(width as usize) {
+                // A word with a byte of one of them is no stored pointer.
                 let at = mapping.addr + ofs as u32;
                 if not_pointers
                     .iter()
-                    .any(|r| at < r.end && at.saturating_add(4) > r.start)
+                    .any(|r| at < r.end && at.saturating_add(width) > r.start)
                 {
                     continue;
                 }
-                let value =
-                    u32::from_le_bytes([data[ofs], data[ofs + 1], data[ofs + 2], data[ofs + 3]]);
+                let value = if is64 {
+                    let v = u64::from_le_bytes(data[ofs..ofs + 8].try_into().unwrap());
+                    let Ok(v32) = u32::try_from(v) else {
+                        continue;
+                    };
+                    v32
+                } else {
+                    u32::from_le_bytes([data[ofs], data[ofs + 1], data[ofs + 2], data[ofs + 3]])
+                };
                 if code.contains(&value) {
-                    found.push((mapping.addr + ofs as u32, value));
+                    found.push((at, value));
                 }
             }
         }
