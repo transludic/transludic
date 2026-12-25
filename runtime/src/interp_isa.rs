@@ -128,6 +128,33 @@ pub(super) fn gp_fault(ctx: &mut Context, i: &Instruction, code: u32, why: &str)
     panic!("#GP({code}): {why} ({:?} at {ip:#x})", i.mnemonic());
 }
 
+/// `#GP(0)` for a misaligned 16-byte SSE/SSE2/SSE3 or `FXSAVE`/`FXRSTOR` memory access.
+#[cold]
+#[inline(never)]
+fn gp_unaligned(ctx: &mut Context, i: &Instruction, addr: u32) -> u32 {
+    gp_fault(
+        ctx,
+        i,
+        0,
+        &format!("unaligned 16-byte memory access at {addr:#x}"),
+    )
+}
+
+/// Whether `i` has a memory operand requiring 16-byte alignment (Intel SDM Vol. 2A/2B: `#GP(0)`
+/// on misaligned 128-bit SSE/SSE2/SSE3 memory operands and `FXSAVE`/`FXRSTOR`; excludes
+/// unaligned `MOVUPS`, `MOVUPD`, `MOVDQU`, `LDDQU`, and `MASKMOVDQU`).
+fn needs_align16(i: &Instruction) -> bool {
+    use Mnemonic::*;
+    match i.mnemonic() {
+        Fxsave | Fxsave64 | Fxrstor | Fxrstor64 => true,
+        Movups | Movupd | Movdqu | Lddqu | Maskmovdqu => false,
+        _ => {
+            i.memory_size().size() == 16
+                && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)
+        }
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// `note_absent`'s reports on this thread, for tests_ud.rs.
@@ -568,6 +595,8 @@ pub struct Pre {
     mnemonic: Mnemonic,
     /// A lock prefix or xchg: `locked_step` may run it, with LOCKED set.
     lockish: bool,
+    /// Memory operand requires 16-byte alignment (`#GP(0)` when `ea & 15 != 0`, E7.2).
+    align16: bool,
 }
 
 impl Pre {
@@ -618,6 +647,7 @@ impl Pre {
             mem,
             mnemonic: i.mnemonic(),
             lockish: i.has_lock_prefix() || i.mnemonic() == Mnemonic::Xchg,
+            align16: needs_align16(i),
         }
     }
 }
@@ -948,6 +978,17 @@ fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
             );
         }
         #[cfg(feature = "x64")]
+        if let Some(why) = raises_ud(i) {
+            return (Flow::Jump(illegal(ctx, i, why)), UNKNOWN);
+        }
+        #[cfg(feature = "x64")]
+        if i.pre.align16 {
+            let a = ea(ctx, i);
+            if a & 15 != 0 {
+                return (Flow::Fault(gp_unaligned(ctx, i, a)), UNKNOWN);
+            }
+        }
+        #[cfg(feature = "x64")]
         if let Some(flow) = sse(ctx, i) {
             return (flow, SSE);
         }
@@ -960,6 +1001,15 @@ fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
     }
     if misc(ctx, i) {
         return (Flow::Next, MISC);
+    }
+    if i.pre.align16 {
+        if let Some(why) = raises_ud(i) {
+            return (Flow::Jump(illegal(ctx, i, why)), UNKNOWN);
+        }
+        let a = ea(ctx, i);
+        if a & 15 != 0 {
+            return (Flow::Fault(gp_unaligned(ctx, i, a)), UNKNOWN);
+        }
     }
     if let Some(flow) = fpu(ctx, i) {
         return (flow, FPU);
@@ -987,6 +1037,12 @@ pub fn step_hinted(ctx: &mut Context, i: &Dec, hint: &std::cell::Cell<u8>) -> Fl
     // declined once (an operand in the VGA window, a shape it doesn't take) a MATH or MISC hint
     // was learned, and taking that hint at an ordinary address would skip the atomic path.
     if h != UNKNOWN && !(i.pre.lockish && crate::interrupt::atomic_locked()) {
+        if i.pre.align16 {
+            let a = ea(ctx, i);
+            if a & 15 != 0 {
+                return Flow::Fault(gp_unaligned(ctx, i, a));
+            }
+        }
         let done = match h {
             CONTROL => control_flow(ctx, i),
             DIVIDE => divide(ctx, i),

@@ -381,3 +381,106 @@ fn mxcsr_persistence_rounding_and_reserved_bits() {
     assert!(res.is_err(), "ldmxcsr with reserved bits must #GP(0)");
     assert_eq!(c.cpu.mxcsr, 0x3f80);
 }
+
+#[test]
+fn sse_and_fxsave_alignment_gp0() {
+    let _serial = super::tests::serial();
+    // FXSAVE [eax] (0f ae 00) and FXRSTOR [eax] (0f ae 08) require 16-byte alignment even
+    // without the x64 feature.
+    for bytes in [&[0x0f, 0xae, 0x00][..], &[0x0f, 0xae, 0x08]] {
+        let mut c = ctx();
+        c.cpu.regs.eax = 0x2000;
+        if bytes[2] == 0x08 {
+            c.fxsave(0x2000);
+        }
+        step(&mut c, &decode(bytes)); // aligned succeeds
+        c.cpu.regs.eax = 0x2004;
+        let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            step(&mut c, &decode(bytes));
+        }))
+        .expect_err("unaligned fxsave/fxrstor must #GP(0)");
+        let msg = p
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(
+            msg.contains("#GP(0): unaligned 16-byte memory access at 0x2004"),
+            "{bytes:02x?}: {msg}"
+        );
+    }
+
+    #[cfg(feature = "x64")]
+    {
+        // Aligned 128-bit SSE/SSE2/SSE3 memory ops must #GP(0) at unaligned 0x2004 and leave
+        // state untouched.
+        let aligned_ops: &[(&str, &[u8])] = &[
+            ("movaps load", &[0x0f, 0x28, 0x00]),
+            ("movaps store", &[0x0f, 0x29, 0x00]),
+            ("movapd load", &[0x66, 0x0f, 0x28, 0x00]),
+            ("movdqa load", &[0x66, 0x0f, 0x6f, 0x00]),
+            ("movdqa store", &[0x66, 0x0f, 0x7f, 0x00]),
+            ("movntps", &[0x0f, 0x2b, 0x00]),
+            ("movntpd", &[0x66, 0x0f, 0x2b, 0x00]),
+            ("movntdq", &[0x66, 0x0f, 0xe7, 0x00]),
+            ("addps", &[0x0f, 0x58, 0x00]),
+            ("mulps", &[0x0f, 0x59, 0x00]),
+            ("paddd", &[0x66, 0x0f, 0xfe, 0x00]),
+            ("haddps", &[0xf2, 0x0f, 0x7c, 0x00]),
+            ("cvtpd2pi", &[0x66, 0x0f, 0x2d, 0x00]),
+        ];
+        for &(name, bytes) in aligned_ops {
+            let mut c = ctx();
+            c.cpu.regs.eax = 0x2000;
+            c.cpu64.xmm[0] = 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00;
+            step(&mut c, &decode(bytes)); // aligned succeeds
+
+            let mut c = ctx();
+            c.cpu.regs.eax = 0x2004;
+            c.cpu64.xmm[0] = 0xdead_beef_cafe_babe_0123_4567_89ab_cdef;
+            let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                step(&mut c, &decode(bytes));
+            }))
+            .err()
+            .unwrap_or_else(|| panic!("{name} did not fault on unaligned 0x2004"));
+            let msg = p
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .unwrap_or_default();
+            assert!(
+                msg.contains("#GP(0): unaligned 16-byte memory access at 0x2004"),
+                "{name}: {msg}"
+            );
+            assert_eq!(
+                c.cpu64.xmm[0], 0xdead_beef_cafe_babe_0123_4567_89ab_cdef,
+                "{name} modified xmm0 before faulting"
+            );
+        }
+
+        // Unaligned moves, 64-bit/32-bit moves, and scalar ops MUST succeed at 0x2004.
+        let unaligned_ok: &[(&str, &[u8])] = &[
+            ("movups load", &[0x0f, 0x10, 0x00]),
+            ("movups store", &[0x0f, 0x11, 0x00]),
+            ("movupd load", &[0x66, 0x0f, 0x10, 0x00]),
+            ("movdqu load", &[0xf3, 0x0f, 0x6f, 0x00]),
+            ("movdqu store", &[0xf3, 0x0f, 0x7f, 0x00]),
+            ("lddqu", &[0xf2, 0x0f, 0xf0, 0x00]),
+            ("movlps load", &[0x0f, 0x12, 0x00]),
+            ("movhps load", &[0x0f, 0x16, 0x00]),
+            ("movlpd load", &[0x66, 0x0f, 0x12, 0x00]),
+            ("movhpd load", &[0x66, 0x0f, 0x16, 0x00]),
+            ("movss load", &[0xf3, 0x0f, 0x10, 0x00]),
+            ("movsd load", &[0xf2, 0x0f, 0x10, 0x00]),
+            ("movq load", &[0xf3, 0x0f, 0x7e, 0x00]),
+            ("movd load", &[0x66, 0x0f, 0x6e, 0x00]),
+            ("movddup", &[0xf2, 0x0f, 0x12, 0x00]),
+            ("addss", &[0xf3, 0x0f, 0x58, 0x00]),
+            ("addsd", &[0xf2, 0x0f, 0x58, 0x00]),
+        ];
+        for &(name, bytes) in unaligned_ok {
+            let mut c = ctx();
+            c.cpu.regs.eax = 0x2004;
+            step(&mut c, &decode(bytes));
+            let _ = name;
+        }
+    }
+}
