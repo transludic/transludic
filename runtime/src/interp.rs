@@ -49,7 +49,7 @@ mod origin;
 mod real;
 mod steppable;
 pub use isa::Flow;
-pub use origin::keep_image;
+pub use origin::{keep_code_range, keep_image};
 pub use real::{RealHost, run_real};
 use steppable::absent;
 pub use steppable::{FLAGS_WORD, StepWords, can_step, step_words};

@@ -72,9 +72,9 @@ pub mod interp_api {
         edges_to_spin, entry_hooked, resume, resumed, set_block_hook, step_instr, translated_at,
     };
     pub use crate::interp::{
-        EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, keep_image, run_real,
-        set_enabled, set_entry_hook, set_force, set_force_suspended, set_heap_code, set_log,
-        set_report, set_thread_exit_hook, thread_exiting,
+        EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, keep_code_range,
+        keep_image, run_real, set_enabled, set_entry_hook, set_force, set_force_suspended,
+        set_heap_code, set_log, set_report, set_thread_exit_hook, thread_exiting,
     };
     /// The forms tc IR may leave to a one-instruction interpreter step, and the state words
     /// each reads and writes (interp/steppable.rs).

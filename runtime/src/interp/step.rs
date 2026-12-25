@@ -99,6 +99,12 @@ pub(super) fn dos_trap(ctx: &mut Context, pc: u32) -> TrapGo {
 /// (per thread, keyed by `pc`, checked against the bytes in memory at each use).
 pub(super) fn step_one(ctx: &mut Context, pc: u32) -> Did {
     use Mnemonic::*;
+    // P16: If the instruction at `pc` was overwritten in guest memory since the image loaded
+    // (e.g. an `int3` or stepped instruction patched to `nop` or `and eax, 1`), hand off to
+    // the interpreter instead of refusing an unlisted form or tripping the original trap.
+    if super::origin::step_bytes_changed(ctx, pc) {
+        return Did::Left(TrapGo::Gap);
+    }
     let blk = super::block(ctx, pc);
     let Some(d) = blk.ins.first() else {
         return Did::Left(TrapGo::Gap);
