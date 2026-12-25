@@ -52,6 +52,7 @@ impl StringInt for u32 {
 /// at `addr` straddles a host page boundary). `base_off` is `memory.bytes.as_ptr() as usize as u32`
 /// so host `mprotect` boundaries are respected even when `memory.bytes` isn't 4 KiB-aligned.
 /// `size` is 1, 2, 4 or 8 (`shift = size.trailing_zeros()`).
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 fn elems_in_page(base_off: u32, addr: u32, size: u32, shift: u32, down: bool) -> u32 {
     const PAGE: u32 = 0x1000;
@@ -67,6 +68,7 @@ fn elems_in_page(base_off: u32, addr: u32, size: u32, shift: u32, down: bool) ->
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 fn set_reg_volatile(slot: &mut u32, v: u32) {
     // Safety: `slot` is an exclusively borrowed, aligned `u32` inside `Regs`. Volatile
@@ -75,7 +77,7 @@ fn set_reg_volatile(slot: &mut u32, v: u32) {
     unsafe { std::ptr::write_volatile(slot, v) };
 }
 
-#[cfg(feature = "x64")]
+#[cfg(all(feature = "x64", not(target_arch = "wasm32")))]
 #[inline(always)]
 fn set_reg64_volatile(slot: &mut u64, v: u64) {
     // Safety: as `set_reg_volatile`, for `Regs64`.
@@ -136,6 +138,7 @@ impl Context {
             2 => 2,
             _ => 4,
         };
+        #[allow(unused_mut)]
         let mut remaining = self.cpu.regs.ecx;
         if remaining == 0 {
             return;
@@ -170,46 +173,62 @@ impl Context {
             && !crate::vga_planar::overlaps(ls, n)
             && !crate::vga_planar::overlaps(ld, n)
         {
-            let shift = size.trailing_zeros();
-            let base_off = self.memory.bytes.as_ptr() as usize as u32;
-            let mut cur_esi = self.cpu.regs.esi;
-            let mut cur_edi = self.cpu.regs.edi;
-            while remaining != 0 {
-                let cur_gs = cur_esi.wrapping_add(sb);
-                let cur_gd = cur_edi.wrapping_add(db);
-                let k = remaining
-                    .min(elems_in_page(base_off, cur_gs, size, shift, down))
-                    .min(elems_in_page(base_off, cur_gd, size, shift, down));
-                let (done, bytes) = if k == 0 {
-                    let mut tmp = [0u8; 4];
-                    let sz = size as usize;
-                    let cs = crate::fold(cur_gs) as usize;
-                    let cd = crate::fold(cur_gd) as usize;
-                    tmp[..sz].copy_from_slice(&self.memory.bytes[cs..cs + sz]);
-                    self.memory.bytes[cd..cd + sz].copy_from_slice(&tmp[..sz]);
-                    (1u32, size)
+            #[cfg(target_arch = "wasm32")]
+            {
+                let nb = n as usize;
+                self.memory.bytes.copy_within(s..s + nb, d);
+                let by = if down {
+                    (n as u32).wrapping_neg()
                 } else {
-                    let bytes = k << shift;
-                    let (s_lo, d_lo) = if down {
-                        (
-                            cur_gs.wrapping_add(size).wrapping_sub(bytes),
-                            cur_gd.wrapping_add(size).wrapping_sub(bytes),
-                        )
-                    } else {
-                        (cur_gs, cur_gd)
-                    };
-                    let cs = crate::fold(s_lo) as usize;
-                    let cd = crate::fold(d_lo) as usize;
-                    self.memory.bytes.copy_within(cs..cs + bytes as usize, cd);
-                    (k, bytes)
+                    n as u32
                 };
-                let by = if down { bytes.wrapping_neg() } else { bytes };
-                cur_esi = cur_esi.wrapping_add(by);
-                cur_edi = cur_edi.wrapping_add(by);
-                remaining -= done;
-                set_reg_volatile(&mut self.cpu.regs.esi, cur_esi);
-                set_reg_volatile(&mut self.cpu.regs.edi, cur_edi);
-                set_reg_volatile(&mut self.cpu.regs.ecx, remaining);
+                self.cpu.regs.esi = gs.wrapping_add(by).wrapping_sub(sb);
+                self.cpu.regs.edi = gd.wrapping_add(by).wrapping_sub(db);
+                self.cpu.regs.ecx = 0;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let shift = size.trailing_zeros();
+                let base_off = self.memory.bytes.as_ptr() as usize as u32;
+                let mut cur_esi = self.cpu.regs.esi;
+                let mut cur_edi = self.cpu.regs.edi;
+                while remaining != 0 {
+                    let cur_gs = cur_esi.wrapping_add(sb);
+                    let cur_gd = cur_edi.wrapping_add(db);
+                    let k = remaining
+                        .min(elems_in_page(base_off, cur_gs, size, shift, down))
+                        .min(elems_in_page(base_off, cur_gd, size, shift, down));
+                    let (done, bytes) = if k == 0 {
+                        let mut tmp = [0u8; 4];
+                        let sz = size as usize;
+                        let cs = crate::fold(cur_gs) as usize;
+                        let cd = crate::fold(cur_gd) as usize;
+                        tmp[..sz].copy_from_slice(&self.memory.bytes[cs..cs + sz]);
+                        self.memory.bytes[cd..cd + sz].copy_from_slice(&tmp[..sz]);
+                        (1u32, size)
+                    } else {
+                        let bytes = k << shift;
+                        let (s_lo, d_lo) = if down {
+                            (
+                                cur_gs.wrapping_add(size).wrapping_sub(bytes),
+                                cur_gd.wrapping_add(size).wrapping_sub(bytes),
+                            )
+                        } else {
+                            (cur_gs, cur_gd)
+                        };
+                        let cs = crate::fold(s_lo) as usize;
+                        let cd = crate::fold(d_lo) as usize;
+                        self.memory.bytes.copy_within(cs..cs + bytes as usize, cd);
+                        (k, bytes)
+                    };
+                    let by = if down { bytes.wrapping_neg() } else { bytes };
+                    cur_esi = cur_esi.wrapping_add(by);
+                    cur_edi = cur_edi.wrapping_add(by);
+                    remaining -= done;
+                    set_reg_volatile(&mut self.cpu.regs.esi, cur_esi);
+                    set_reg_volatile(&mut self.cpu.regs.edi, cur_edi);
+                    set_reg_volatile(&mut self.cpu.regs.ecx, remaining);
+                }
             }
             if cfg!(feature = "seg-bases") {
                 crate::dos::copied(ld, n as u32);
@@ -247,6 +266,7 @@ impl Context {
             2 => 2,
             _ => 4,
         };
+        #[allow(unused_mut)]
         let mut remaining = self.cpu.regs.ecx;
         if remaining == 0 {
             return;
@@ -265,41 +285,62 @@ impl Context {
             && d as u64 + n <= self.memory.bytes.len() as u64
             && !crate::vga_planar::overlaps(ld, n)
         {
-            let shift = size.trailing_zeros();
-            let base_off = self.memory.bytes.as_ptr() as usize as u32;
             let v = self.cpu.regs.eax.to_le_bytes();
-            let mut cur_edi = self.cpu.regs.edi;
-            while remaining != 0 {
-                let cur_gd = cur_edi.wrapping_add(db);
-                let k = remaining.min(elems_in_page(base_off, cur_gd, size, shift, down));
-                let (done, bytes) = if k == 0 {
-                    let sz = size as usize;
-                    let cd = crate::fold(cur_gd) as usize;
-                    self.memory.bytes[cd..cd + sz].copy_from_slice(&v[..sz]);
-                    (1u32, size)
+            #[cfg(target_arch = "wasm32")]
+            {
+                let dst = &mut self.memory.bytes[d..d + n as usize];
+                match size {
+                    1 => dst.fill(v[0]),
+                    2 => dst
+                        .chunks_exact_mut(2)
+                        .for_each(|c| c.copy_from_slice(&v[..2])),
+                    _ => dst.chunks_exact_mut(4).for_each(|c| c.copy_from_slice(&v)),
+                }
+                let by = if down {
+                    (n as u32).wrapping_neg()
                 } else {
-                    let bytes = k << shift;
-                    let d_lo = if down {
-                        cur_gd.wrapping_add(size).wrapping_sub(bytes)
-                    } else {
-                        cur_gd
-                    };
-                    let cd = crate::fold(d_lo) as usize;
-                    let dst = &mut self.memory.bytes[cd..cd + bytes as usize];
-                    match size {
-                        1 => dst.fill(v[0]),
-                        2 => dst
-                            .chunks_exact_mut(2)
-                            .for_each(|c| c.copy_from_slice(&v[..2])),
-                        _ => dst.chunks_exact_mut(4).for_each(|c| c.copy_from_slice(&v)),
-                    }
-                    (k, bytes)
+                    n as u32
                 };
-                let by = if down { bytes.wrapping_neg() } else { bytes };
-                cur_edi = cur_edi.wrapping_add(by);
-                remaining -= done;
-                set_reg_volatile(&mut self.cpu.regs.edi, cur_edi);
-                set_reg_volatile(&mut self.cpu.regs.ecx, remaining);
+                self.cpu.regs.edi = gd.wrapping_add(by).wrapping_sub(db);
+                self.cpu.regs.ecx = 0;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let shift = size.trailing_zeros();
+                let base_off = self.memory.bytes.as_ptr() as usize as u32;
+                let mut cur_edi = self.cpu.regs.edi;
+                while remaining != 0 {
+                    let cur_gd = cur_edi.wrapping_add(db);
+                    let k = remaining.min(elems_in_page(base_off, cur_gd, size, shift, down));
+                    let (done, bytes) = if k == 0 {
+                        let sz = size as usize;
+                        let cd = crate::fold(cur_gd) as usize;
+                        self.memory.bytes[cd..cd + sz].copy_from_slice(&v[..sz]);
+                        (1u32, size)
+                    } else {
+                        let bytes = k << shift;
+                        let d_lo = if down {
+                            cur_gd.wrapping_add(size).wrapping_sub(bytes)
+                        } else {
+                            cur_gd
+                        };
+                        let cd = crate::fold(d_lo) as usize;
+                        let dst = &mut self.memory.bytes[cd..cd + bytes as usize];
+                        match size {
+                            1 => dst.fill(v[0]),
+                            2 => dst
+                                .chunks_exact_mut(2)
+                                .for_each(|c| c.copy_from_slice(&v[..2])),
+                            _ => dst.chunks_exact_mut(4).for_each(|c| c.copy_from_slice(&v)),
+                        }
+                        (k, bytes)
+                    };
+                    let by = if down { bytes.wrapping_neg() } else { bytes };
+                    cur_edi = cur_edi.wrapping_add(by);
+                    remaining -= done;
+                    set_reg_volatile(&mut self.cpu.regs.edi, cur_edi);
+                    set_reg_volatile(&mut self.cpu.regs.ecx, remaining);
+                }
             }
             return;
         }
@@ -742,6 +783,7 @@ impl Context {
             4 => 4,
             _ => 8,
         };
+        #[allow(unused_mut)]
         let mut remaining = self.cpu64.regs.rcx;
         if remaining == 0 {
             return;
@@ -756,33 +798,44 @@ impl Context {
             && d.saturating_add(n) <= len
             && (d <= s || d >= s + n)
         {
-            let shift = size.trailing_zeros();
-            let base_off = self.memory.bytes.as_ptr() as usize as u32;
-            let mut cur_s = s;
-            let mut cur_d = d;
-            while remaining != 0 {
-                let k = remaining
-                    .min(elems_in_page(base_off, cur_s as u32, size, shift, false) as u64)
-                    .min(elems_in_page(base_off, cur_d as u32, size, shift, false) as u64);
-                let (done, bytes) = if k == 0 {
-                    let mut tmp = [0u8; 8];
-                    let sz = size as usize;
-                    let (cs, cd) = (cur_s as usize, cur_d as usize);
-                    tmp[..sz].copy_from_slice(&self.memory.bytes[cs..cs + sz]);
-                    self.memory.bytes[cd..cd + sz].copy_from_slice(&tmp[..sz]);
-                    (1u64, size as u64)
-                } else {
-                    let bytes = k << shift;
-                    let (cs, cd) = (cur_s as usize, cur_d as usize);
-                    self.memory.bytes.copy_within(cs..cs + bytes as usize, cd);
-                    (k, bytes)
-                };
-                cur_s += bytes;
-                cur_d += bytes;
-                remaining -= done;
-                set_reg64_volatile(&mut self.cpu64.regs.rsi, cur_s);
-                set_reg64_volatile(&mut self.cpu64.regs.rdi, cur_d);
-                set_reg64_volatile(&mut self.cpu64.regs.rcx, remaining);
+            #[cfg(target_arch = "wasm32")]
+            {
+                let (su, du, nu) = (s as usize, d as usize, n as usize);
+                self.memory.bytes.copy_within(su..su + nu, du);
+                self.cpu64.regs.rsi = s + n;
+                self.cpu64.regs.rdi = d + n;
+                self.cpu64.regs.rcx = 0;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let shift = size.trailing_zeros();
+                let base_off = self.memory.bytes.as_ptr() as usize as u32;
+                let mut cur_s = s;
+                let mut cur_d = d;
+                while remaining != 0 {
+                    let k = remaining
+                        .min(elems_in_page(base_off, cur_s as u32, size, shift, false) as u64)
+                        .min(elems_in_page(base_off, cur_d as u32, size, shift, false) as u64);
+                    let (done, bytes) = if k == 0 {
+                        let mut tmp = [0u8; 8];
+                        let sz = size as usize;
+                        let (cs, cd) = (cur_s as usize, cur_d as usize);
+                        tmp[..sz].copy_from_slice(&self.memory.bytes[cs..cs + sz]);
+                        self.memory.bytes[cd..cd + sz].copy_from_slice(&tmp[..sz]);
+                        (1u64, size as u64)
+                    } else {
+                        let bytes = k << shift;
+                        let (cs, cd) = (cur_s as usize, cur_d as usize);
+                        self.memory.bytes.copy_within(cs..cs + bytes as usize, cd);
+                        (k, bytes)
+                    };
+                    cur_s += bytes;
+                    cur_d += bytes;
+                    remaining -= done;
+                    set_reg64_volatile(&mut self.cpu64.regs.rsi, cur_s);
+                    set_reg64_volatile(&mut self.cpu64.regs.rdi, cur_d);
+                    set_reg64_volatile(&mut self.cpu64.regs.rcx, remaining);
+                }
             }
             return;
         }
@@ -797,6 +850,7 @@ impl Context {
             4 => 4,
             _ => 8,
         };
+        #[allow(unused_mut)]
         let mut remaining = self.cpu64.regs.rcx;
         if remaining == 0 {
             return;
@@ -807,31 +861,47 @@ impl Context {
             && d >= 0x1000
             && d.saturating_add(n) <= self.memory.bytes.len() as u64
         {
-            let shift = size.trailing_zeros();
-            let base_off = self.memory.bytes.as_ptr() as usize as u32;
             let v = self.cpu64.regs.rax.to_le_bytes();
-            let mut cur_d = d;
-            while remaining != 0 {
-                let k =
-                    remaining.min(elems_in_page(base_off, cur_d as u32, size, shift, false) as u64);
-                let (done, bytes) = if k == 0 {
-                    let sz = size as usize;
-                    let cd = cur_d as usize;
-                    self.memory.bytes[cd..cd + sz].copy_from_slice(&v[..sz]);
-                    (1u64, size as u64)
+            #[cfg(target_arch = "wasm32")]
+            {
+                let dst = &mut self.memory.bytes[d as usize..d as usize + n as usize];
+                let sz = size as usize;
+                if sz == 1 {
+                    dst.fill(v[0]);
                 } else {
-                    let bytes = k << shift;
-                    let cd = cur_d as usize;
-                    let dst = &mut self.memory.bytes[cd..cd + bytes as usize];
-                    let sz = size as usize;
                     dst.chunks_exact_mut(sz)
                         .for_each(|c| c.copy_from_slice(&v[..sz]));
-                    (k, bytes)
-                };
-                cur_d += bytes;
-                remaining -= done;
-                set_reg64_volatile(&mut self.cpu64.regs.rdi, cur_d);
-                set_reg64_volatile(&mut self.cpu64.regs.rcx, remaining);
+                }
+                self.cpu64.regs.rdi = d + n;
+                self.cpu64.regs.rcx = 0;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let shift = size.trailing_zeros();
+                let base_off = self.memory.bytes.as_ptr() as usize as u32;
+                let mut cur_d = d;
+                while remaining != 0 {
+                    let k = remaining
+                        .min(elems_in_page(base_off, cur_d as u32, size, shift, false) as u64);
+                    let (done, bytes) = if k == 0 {
+                        let sz = size as usize;
+                        let cd = cur_d as usize;
+                        self.memory.bytes[cd..cd + sz].copy_from_slice(&v[..sz]);
+                        (1u64, size as u64)
+                    } else {
+                        let bytes = k << shift;
+                        let cd = cur_d as usize;
+                        let dst = &mut self.memory.bytes[cd..cd + bytes as usize];
+                        let sz = size as usize;
+                        dst.chunks_exact_mut(sz)
+                            .for_each(|c| c.copy_from_slice(&v[..sz]));
+                        (k, bytes)
+                    };
+                    cur_d += bytes;
+                    remaining -= done;
+                    set_reg64_volatile(&mut self.cpu64.regs.rdi, cur_d);
+                    set_reg64_volatile(&mut self.cpu64.regs.rcx, remaining);
+                }
             }
             return;
         }
