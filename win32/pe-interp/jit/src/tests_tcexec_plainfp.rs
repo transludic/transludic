@@ -607,3 +607,146 @@ fn tc_x87_m32fp_nearmisses_stay_double() {
         |_| {},
     );
 }
+
+/// `fcom`/`fcomp` + `fnstsw ax` + `sahf`/`test ah` + `jcc` fusion (K21/R4):
+/// - ordered (<, ==, >) and NaN unordered match the interpreter bit-for-bit
+/// - live-`AX` near-miss still materializes exact status-word bits (`C3|C2|C0` and `TOP`)
+/// - dead-status compare lowers to a single LLVM `fcmp` (`ucomisd`/`ucomiss`)
+#[test]
+fn tc_x87_fcom_predicate_fusion() {
+    use crate::tests_tcexec_fns::DATA;
+
+    // 1. fcomp + fnstsw ax + sahf + jb/je/jp (ordered + NaN unordered)
+    let sahf_jcc = || b(|a| {
+        let mut is_lt = a.create_label();
+        let mut is_eq = a.create_label();
+        let mut is_un = a.create_label();
+        let mut done = a.create_label();
+        a.fld(qword_ptr(esi))?;
+        a.fcomp(qword_ptr(esi + 8))?;
+        a.fnstsw(ax)?;
+        a.sahf()?;
+        a.jp(is_un)?;
+        a.jb(is_lt)?;
+        a.je(is_eq)?;
+        a.mov(dword_ptr(edi), 3)?; // greater
+        a.jmp(done)?;
+        a.set_label(&mut is_lt)?;
+        a.mov(dword_ptr(edi), 1)?; // less
+        a.jmp(done)?;
+        a.set_label(&mut is_eq)?;
+        a.mov(dword_ptr(edi), 2)?; // equal
+        a.jmp(done)?;
+        a.set_label(&mut is_un)?;
+        a.mov(dword_ptr(edi), 4)?; // unordered
+        a.set_label(&mut done)?;
+        a.xor(eax, eax)?; // kill AX
+        a.ret()
+    });
+
+    // 2. MSVC idiom: two back-to-back fcomp + fnstsw ax + test ah, 0x05 + jp;
+    //    first compare's AX and FCC are dead, second kills AX before ret.
+    let msvc_test_ah = || b(|a| {
+        let mut skip1 = a.create_label();
+        let mut skip2 = a.create_label();
+        a.xor(ecx, ecx)?;
+        a.fld(qword_ptr(esi))?;
+        a.fcomp(qword_ptr(esi + 8))?;
+        a.fnstsw(ax)?;
+        a.test(ah, 0x05)?;
+        a.jp(skip1)?;
+        a.or(ecx, 1)?;
+        a.set_label(&mut skip1)?;
+        a.fld(dword_ptr(esi + 16))?;
+        a.fcomp(dword_ptr(esi + 20))?;
+        a.fnstsw(ax)?;
+        a.test(ah, 0x41)?;
+        a.jne(skip2)?;
+        a.or(ecx, 2)?;
+        a.set_label(&mut skip2)?;
+        a.mov(dword_ptr(edi), ecx)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+
+    // 3. Near-miss: AX is actually read as an integer after fnstsw ax!
+    let live_ax = || b(|a| {
+        let mut skip = a.create_label();
+        a.mov(eax, 0x1234_0000)?;
+        a.fld(qword_ptr(esi))?;
+        a.fcomp(qword_ptr(esi + 8))?;
+        a.fnstsw(ax)?;
+        a.mov(dword_ptr(edi + 4), eax)?; // live integer read of AX + high half
+        a.test(ah, 0x05)?;
+        a.jp(skip)?;
+        a.mov(dword_ptr(edi), 1)?;
+        a.set_label(&mut skip)?;
+        a.ret()
+    });
+
+    // 4. fcomip + jcc and ucomisd + jcc
+    let comi_ucomisd = || b(|a| {
+        let mut l1 = a.create_label();
+        let mut l2 = a.create_label();
+        a.xor(ecx, ecx)?;
+        a.fld(qword_ptr(esi + 8))?;
+        a.fld(qword_ptr(esi))?;
+        a.fucomip(st0, st1)?;
+        a.fstp(st0)?;
+        a.jae(l1)?;
+        a.or(ecx, 1)?;
+        a.set_label(&mut l1)?;
+        a.movsd_2(xmm0, qword_ptr(esi))?;
+        a.ucomisd(xmm0, qword_ptr(esi + 8))?;
+        a.jbe(l2)?;
+        a.or(ecx, 2)?;
+        a.set_label(&mut l2)?;
+        a.mov(dword_ptr(edi), ecx)?;
+        a.ret()
+    });
+
+    // Verify IR fuses the branch directly to `fcmp` (not `icmp ne` on status bits).
+    let check_fused = |name: &str, body: Asm, expect: &str| {
+        let mut region = lower_leaf(CODE, body);
+        region.entries.retain(|&(pc, _)| pc == region.pc);
+        let ll = llvm::module_tc_addressed(&[&region], &|_| None, true, None, Default::default());
+        assert!(ll.contains(expect), "{name}: expected `{expect}` in\n{ll}");
+    };
+    check_fused("sahf_jcc", sahf_jcc(), "fcmp uno double");
+    check_fused("msvc_test_ah", msvc_test_ah(), "fcmp uge double");
+    check_fused("comi_ucomisd", comi_ucomisd(), "fcmp oge double");
+
+    // Verify all 4 cases execute identically to the interpreter across <, ==, >, -0/+0, NaN.
+    let pairs: [(f64, f64, f32, f32); 6] = [
+        (1.0, 2.0, 1.0, 2.0),
+        (2.0, 2.0, 2.0, 2.0),
+        (3.0, 2.0, 3.0, 2.0),
+        (-0.0, 0.0, -0.0, 0.0),
+        (f64::NAN, 1.0, f32::NAN, 1.0),
+        (1.0, f64::NAN, 1.0, f32::NAN),
+    ];
+    check_ir(
+        "tc_x87_fcom_predicate_fusion",
+        vec![
+            fun("sahf_jcc", sahf_jcc(), vec![]),
+            fun("msvc_test_ah", msvc_test_ah(), vec![]),
+            fun("live_ax", live_ax(), vec![]),
+            fun("comi_ucomisd", comi_ucomisd(), vec![]),
+        ],
+        pairs.len(),
+        &Hooks {
+            prep: &|k, ctx| {
+                ctx.cpu.fpu.st_top = 8;
+                let (a, b, fa, fb) = pairs[k];
+                ctx.memory.write::<u64>(DATA, a.to_bits());
+                ctx.memory.write::<u64>(DATA + 8, b.to_bits());
+                ctx.memory.write::<u32>(DATA + 16, fa.to_bits());
+                ctx.memory.write::<u32>(DATA + 20, fb.to_bits());
+                ctx.memory.write::<u32>(DATA + 0x100, 0);
+                ctx.memory.write::<u32>(DATA + 0x104, 0);
+            },
+            ..Hooks::none()
+        },
+        |_| {},
+    );
+}

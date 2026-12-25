@@ -370,6 +370,12 @@ struct Lx<'a> {
     depth: Option<usize>,
     bad_depth: bool,
     f32_plan: Option<&'a X87F32Plan>,
+    local_fcc: bool,
+    live_lo16: &'a [u8],
+    /// Block-local FP compare operands `(llvm_type, lhs, rhs)` keyed by op index,
+    /// for fusing status-word branches/selects directly to `fcmp`.
+    fp_cmps: HashMap<usize, (&'static str, String, String)>,
+    ops_start: usize,
     modes: &'a HashMap<(usize, usize), Option<u32>>,
     rc: Option<u32>,
     r: &'a Region,
@@ -627,6 +633,13 @@ impl Lx<'_> {
     fn store_state(&mut self, off: u32, val: &str) {
         self.n += 1;
         let p = format!("%b{}_s{}", self.bi, self.n);
+        if self.local_fcc && off == S_FCC {
+            let _ = writeln!(
+                self.body,
+                "  {p}w = trunc i32 {val} to i16\n  store i16 {p}w, ptr %fcc, align 2"
+            );
+            return;
+        }
         let short = self.tc.is_some() && matches!(off, S_FCW | S_FCC);
         let (base, off) = self.sbase(off);
         if short {
@@ -969,6 +982,10 @@ impl Lx<'_> {
                     self.body,
                     "  {me}yd = bitcast i64 {me}y to double\n  {me}un = fcmp uno double {me}xf, {me}yd\n  {me}lt = fcmp olt double {me}xf, {me}yd\n  {me}eq = fcmp oeq double {me}xf, {me}yd\n  {me}c0 = select i1 {me}eq, i32 64, i32 0\n  {me}c1 = select i1 {me}lt, i32 1, i32 {me}c0\n  {me} = select i1 {me}un, i32 69, i32 {me}c1"
                 );
+                self.fp_cmps.insert(
+                    self.at,
+                    ("double", format!("{me}xf"), format!("{me}yd")),
+                );
             }
             // cvttsd2si, cvtsd2si and a lane of cvt(t)pd2dq. On x86-64 the instruction itself:
             // the host's MXCSR is never changed, so the second rounds to nearest even, and
@@ -1042,6 +1059,18 @@ impl Lx<'_> {
             }
             FSrc::Mem64(_) | FSrc::I32(_) => unreachable!("non-f32 source in f32 plan"),
         }
+    }
+
+    fn emit_cond_i1(&mut self, cond: V, me: &str) {
+        let ops = &self.r.blocks[self.bi].ops;
+        if let Some((cmp, pred)) = predicate::find_fp_predicate(ops, self.ops_start, cond)
+            && let Some(&(ty, ref a, ref b)) = self.fp_cmps.get(&cmp)
+        {
+            let _ = writeln!(self.body, "  {me}c = fcmp {pred} {ty} {a}, {b}");
+            return;
+        }
+        let c = self.val(cond);
+        let _ = writeln!(self.body, "  {me}c = icmp ne i32 {c}, 0");
     }
 
     fn x87(&mut self, x: &X87, me: &str) {
@@ -1199,6 +1228,8 @@ impl Lx<'_> {
                         self.body,
                         "  {me}x = load float, ptr %fs{s0}, align 4\n  {me}y = load float, ptr %fs{sk}, align 4\n  {me}un = fcmp uno float {me}x, {me}y\n  {me}lt = fcmp olt float {me}x, {me}y\n  {me}eq = fcmp oeq float {me}x, {me}y\n  {me}c0 = select i1 {me}eq, i32 64, i32 0\n  {me}c1 = select i1 {me}lt, i32 1, i32 {me}c0\n  {me} = select i1 {me}un, i32 69, i32 {me}c1"
                     );
+                    self.fp_cmps
+                        .insert(self.at, ("float", format!("{me}x"), format!("{me}y")));
                     return;
                 }
                 let (p0, pk) = (format!("{me}p0"), format!("{me}pk"));
@@ -1208,6 +1239,8 @@ impl Lx<'_> {
                     self.body,
                     "  {me}x = load double, ptr {p0}, align 8\n  {me}y = load double, ptr {pk}, align 8\n  {me}un = fcmp uno double {me}x, {me}y\n  {me}lt = fcmp olt double {me}x, {me}y\n  {me}eq = fcmp oeq double {me}x, {me}y\n  {me}c0 = select i1 {me}eq, i32 64, i32 0\n  {me}c1 = select i1 {me}lt, i32 1, i32 {me}c0\n  {me} = select i1 {me}un, i32 69, i32 {me}c1"
                 );
+                self.fp_cmps
+                    .insert(self.at, ("double", format!("{me}x"), format!("{me}y")));
             }
             // irsimd: fcmovcc (ir::X87::Cmov): st(0) = st(i) when the condition holds.
             X87::Cmov(c, k) => {
@@ -1215,20 +1248,28 @@ impl Lx<'_> {
                     let d = self.depth.unwrap();
                     self.bad_depth |= d == 0 || k as usize >= d;
                     let (s0, sk) = (d.saturating_sub(1), d.saturating_sub(1 + k as usize));
-                    let c = self.val(c);
                     let _ = writeln!(
                         self.body,
-                        "  {me}x = load float, ptr %fs{s0}, align 4\n  {me}y = load float, ptr %fs{sk}, align 4\n  {me}c = icmp ne i32 {c}, 0\n  {me}r = select i1 {me}c, float {me}y, float {me}x\n  store float {me}r, ptr %fs{s0}, align 4"
+                        "  {me}x = load float, ptr %fs{s0}, align 4\n  {me}y = load float, ptr %fs{sk}, align 4"
+                    );
+                    self.emit_cond_i1(c, me);
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}r = select i1 {me}c, float {me}y, float {me}x\n  store float {me}r, ptr %fs{s0}, align 4"
                     );
                     return;
                 }
-                let c = self.val(c);
                 let (p0, pk) = (format!("{me}p0"), format!("{me}pk"));
                 self.st_ptr(0, &p0);
                 self.st_ptr(k, &pk);
                 let _ = writeln!(
                     self.body,
-                    "  {me}x = load double, ptr {p0}, align 8\n  {me}y = load double, ptr {pk}, align 8\n  {me}c = icmp ne i32 {c}, 0\n  {me}r = select i1 {me}c, double {me}y, double {me}x\n  store double {me}r, ptr {p0}, align 8"
+                    "  {me}x = load double, ptr {p0}, align 8\n  {me}y = load double, ptr {pk}, align 8"
+                );
+                self.emit_cond_i1(c, me);
+                let _ = writeln!(
+                    self.body,
+                    "  {me}r = select i1 {me}c, double {me}y, double {me}x\n  store double {me}r, ptr {p0}, align 8"
                 );
             }
             // irsimd: fprem, fprem1 (ir::X87::Prem): runtime fpu.rs FPU::remainder through its
@@ -1508,8 +1549,10 @@ impl Lx<'_> {
                     let b = self.x87_src_f32(src, me);
                     let _ = writeln!(
                         self.body,
-                        "  {me}lt = fcmp olt float {me}af, {b}\n  {me}eq = fcmp oeq float {me}af, {b}\n  {me}gt = fcmp ogt float {me}af, {b}\n  {me}c2 = select i1 {me}gt, i32 0, i32 17664\n  {me}c1 = select i1 {me}eq, i32 16384, i32 {me}c2\n  {me} = select i1 {me}lt, i32 256, i32 {me}c1"
+                        "  {me}un = fcmp uno float {me}af, {b}\n  {me}lt = fcmp ult float {me}af, {b}\n  {me}eq = fcmp ueq float {me}af, {b}\n  {me}c0 = select i1 {me}eq, i32 16384, i32 0\n  {me}c1 = select i1 {me}lt, i32 256, i32 {me}c0\n  {me} = select i1 {me}un, i32 17664, i32 {me}c1"
                     );
+                    self.fp_cmps
+                        .insert(self.at, ("float", format!("{me}af"), b));
                     return;
                 }
                 // x = st(0), y = the source; st(0) < y ? C0 : == ? C3 : > ? 0 : C3|C2|C0
@@ -1520,8 +1563,10 @@ impl Lx<'_> {
                 let b = self.x87_src(src, me);
                 let _ = writeln!(
                     self.body,
-                    "  {me}lt = fcmp olt double {me}af, {b}\n  {me}eq = fcmp oeq double {me}af, {b}\n  {me}gt = fcmp ogt double {me}af, {b}\n  {me}c2 = select i1 {me}gt, i32 0, i32 17664\n  {me}c1 = select i1 {me}eq, i32 16384, i32 {me}c2\n  {me} = select i1 {me}lt, i32 256, i32 {me}c1"
+                    "  {me}un = fcmp uno double {me}af, {b}\n  {me}lt = fcmp ult double {me}af, {b}\n  {me}eq = fcmp ueq double {me}af, {b}\n  {me}c0 = select i1 {me}eq, i32 16384, i32 0\n  {me}c1 = select i1 {me}lt, i32 256, i32 {me}c0\n  {me} = select i1 {me}un, i32 17664, i32 {me}c1"
                 );
+                self.fp_cmps
+                    .insert(self.at, ("double", format!("{me}af"), b));
             }
         }
     }
@@ -1532,6 +1577,13 @@ impl Lx<'_> {
             format!("%b{}_s{}", self.bi, self.n),
             format!("%b{}_l{}", self.bi, self.n),
         );
+        if self.local_fcc && off == S_FCC {
+            let _ = writeln!(
+                self.body,
+                "  {p}w = load i16, ptr %fcc, align 2\n  {v} = zext i16 {p}w to i32"
+            );
+            return v;
+        }
         let short = self.tc.is_some() && matches!(off, S_FCW | S_FCC);
         let (base, off) = self.sbase(off);
         if short {
@@ -1582,6 +1634,21 @@ impl Lx<'_> {
     fn spill_fpu(&mut self, tag: &str) {
         if let Some(d) = self.depth {
             exchange(&mut self.body, d, false, tag);
+        }
+        if self.local_fcc {
+            let _ = writeln!(
+                self.body,
+                "  %{tag}_fcc = load i16, ptr %fcc, align 2\n  store i16 %{tag}_fcc, ptr %fccb, align 2, !tbaa !2"
+            );
+        }
+    }
+
+    fn reload_fcc(&mut self, tag: &str) {
+        if self.local_fcc {
+            let _ = writeln!(
+                self.body,
+                "  %{tag}_fcc = load i16, ptr %fccb, align 2, !tbaa !2\n  store i16 %{tag}_fcc, ptr %fcc, align 2"
+            );
         }
     }
 
@@ -1778,6 +1845,30 @@ impl Lx<'_> {
                 self.reduce_prefix(e.to, &mut args);
                 self.check_byte_bases(e.to, &args);
                 self.delay_flags(e, &args);
+                if self.tc.is_some()
+                    && self.row.is_none()
+                    && self.values.is_none()
+                    && self.self_loop.is_none()
+                    && self.tail.is_none()
+                    && let Some(&live) = self.live_lo16.get(e.to as usize)
+                {
+                    let ops = &self.r.blocks[self.bi].ops;
+                    for k in 0..8usize {
+                        if live & (1 << k) == 0 {
+                            if let Some(prev) = lo16_overwrite(ops, e.args[k]) {
+                                args[k] = self.val(prev);
+                            } else if e.to as usize <= self.bi {
+                                let t = self.fresh("hi");
+                                let _ = writeln!(
+                                    self.body,
+                                    "  %{t} = and i32 {}, -65536",
+                                    args[k]
+                                );
+                                args[k] = format!("%{t}");
+                            }
+                        }
+                    }
+                }
                 self.edge(e.to, args);
             }
         }
@@ -1900,6 +1991,7 @@ impl Lx<'_> {
         let b = &self.r.blocks[self.bi];
         let start = range.start;
         let end = range.end;
+        self.ops_start = start;
         let mut merged_until = 0;
         let mut converted = None;
         let mut lane_stored: Vec<usize> = Vec::new();
@@ -2344,10 +2436,11 @@ impl Lx<'_> {
                     );
                 }
                 Op::Select(c, a, bb) => {
-                    let (c, a, bb) = (self.val(*c), self.val(*a), self.val(*bb));
+                    let (a, bb) = (self.val(*a), self.val(*bb));
+                    self.emit_cond_i1(*c, &me);
                     let _ = writeln!(
                         self.body,
-                        "  {me}c = icmp ne i32 {c}, 0\n  {me} = select i1 {me}c, i32 {a}, i32 {bb}"
+                        "  {me} = select i1 {me}c, i32 {a}, i32 {bb}"
                     );
                 }
                 Op::Div {
@@ -2629,6 +2722,7 @@ impl Lx<'_> {
                         "  call void @tcir_fpu_image(ptr %st, i32 {}, i32 {a})",
                         k.code()
                     );
+                    self.reload_fcc(&format!("{tag}rfcc"));
                     if let Some(d) = self.depth {
                         let after = match k {
                             FpuImage::Save(_) => 0,
@@ -2701,6 +2795,7 @@ impl Lx<'_> {
                     }
                     self.label(back);
                     self.vec_back();
+                    self.reload_fcc(&format!("{tag}rfcc"));
                     if let Some(d) = self.depth {
                         exchange(&mut self.body, d, true, &format!("{tag}di"));
                     }
@@ -2892,8 +2987,7 @@ impl Lx<'_> {
                     let _ = writeln!(self.body, "  {me} = call i32 @jit_ext(ptr %st, i32 {t})");
                 }
                 Op::BrIf(c, t) => {
-                    let c = self.val(*c);
-                    let _ = writeln!(self.body, "  {me}c = icmp ne i32 {c}, 0");
+                    self.emit_cond_i1(*c, &me);
                     if let Some(p) = self.exchange.filter(|p| p.head == self.bi) {
                         let _ = writeln!(
                             self.body,
@@ -3154,6 +3248,7 @@ impl Lx<'_> {
         self.label(go);
         match c.cont {
             Some(cont) => {
+                self.reload_fcc(&format!("{}rfcc", &me[1..]));
                 if let Some(depths) = self.depths {
                     exchange(
                         &mut self.body,
@@ -3596,6 +3691,141 @@ fn tc_base(off: u32) -> (&'static str, u32) {
     } else {
         ("%st", off)
     }
+}
+
+/// Whether `v` is a 16-bit partial-register write `(prev & 0xffff_0000) | (val & m)`
+/// with `m & 0xffff_0000 == 0` (e.g. `fnstsw ax`, `mov ax, ...`). Returns `prev`.
+fn lo16_overwrite(ops: &[Op], v: V) -> Option<V> {
+    let Op::Bin(Bin::Or, x, y) = ops.get(v as usize)? else {
+        return None;
+    };
+    let hi_part = |u: V| -> Option<V> {
+        let Op::Bin(Bin::And, a, b) = ops.get(u as usize)? else {
+            return None;
+        };
+        if matches!(ops.get(*b as usize), Some(Op::Const(0xffff_0000))) {
+            Some(*a)
+        } else if matches!(ops.get(*a as usize), Some(Op::Const(0xffff_0000))) {
+            Some(*b)
+        } else {
+            None
+        }
+    };
+    let is_lo16 = |u: V| -> bool {
+        match ops.get(u as usize) {
+            Some(Op::Const(c)) => c & 0xffff_0000 == 0,
+            Some(Op::Bin(Bin::And, a, b)) => {
+                matches!(ops.get(*a as usize), Some(Op::Const(c)) if c & 0xffff_0000 == 0)
+                    || matches!(ops.get(*b as usize), Some(Op::Const(c)) if c & 0xffff_0000 == 0)
+            }
+            _ => false,
+        }
+    };
+    if let Some(prev) = hi_part(*x)
+        && is_lo16(*y)
+    {
+        Some(prev)
+    } else if let Some(prev) = hi_part(*y)
+        && is_lo16(*x)
+    {
+        Some(prev)
+    } else {
+        None
+    }
+}
+
+/// Backward liveness of bits 0..15 for each incoming GPR parameter (bits 0..8).
+/// Bit `k` is 0 at block `b` only if every path from `b` never reads bits 0..15
+/// of `Param(k)` before overwriting or masking them off with `& ~0xffff`.
+fn live_lo16(r: &Region) -> Vec<u8> {
+    let nb = r.blocks.len();
+    let mut live = vec![0u8; nb];
+    let mut edges: Vec<Vec<(usize, u8, u8)>> = vec![Vec::new(); nb];
+    for (bi, b) in r.blocks.iter().enumerate() {
+        let ops = &b.ops;
+        let param_gpr = |v: V| match ops.get(v as usize) {
+            Some(Op::Param(k)) if *k < 8 => Some(*k as u8),
+            _ => None,
+        };
+        for op in ops {
+            match op {
+                Op::Bin(Bin::And, a, bb) => {
+                    let a_hi = matches!(ops.get(*a as usize), Some(Op::Const(c)) if c & 0xffff == 0);
+                    let b_hi =
+                        matches!(ops.get(*bb as usize), Some(Op::Const(c)) if c & 0xffff == 0);
+                    if !b_hi && let Some(k) = param_gpr(*a) {
+                        live[bi] |= 1 << k;
+                    }
+                    if !a_hi && let Some(k) = param_gpr(*bb) {
+                        live[bi] |= 1 << k;
+                    }
+                }
+                Op::Br(Target::Block(e)) => {
+                    if let Some(p) = &e.poll {
+                        if let Some(k) = param_gpr(p.pc) {
+                            live[bi] |= 1 << k;
+                        }
+                        for &v in &p.state {
+                            if let Some(k) = param_gpr(v) {
+                                live[bi] |= 1 << k;
+                            }
+                        }
+                    }
+                    for (j, &v) in e.args.iter().enumerate() {
+                        if let Some(k) = param_gpr(v) {
+                            if j < 8 {
+                                edges[e.to as usize].push((bi, j as u8, k));
+                            } else {
+                                live[bi] |= 1 << k;
+                            }
+                        }
+                    }
+                }
+                Op::BrIf(c, Target::Block(e)) => {
+                    if let Some(k) = param_gpr(*c) {
+                        live[bi] |= 1 << k;
+                    }
+                    if let Some(p) = &e.poll {
+                        if let Some(k) = param_gpr(p.pc) {
+                            live[bi] |= 1 << k;
+                        }
+                        for &v in &p.state {
+                            if let Some(k) = param_gpr(v) {
+                                live[bi] |= 1 << k;
+                            }
+                        }
+                    }
+                    for (j, &v) in e.args.iter().enumerate() {
+                        if let Some(k) = param_gpr(v) {
+                            if j < 8 {
+                                edges[e.to as usize].push((bi, j as u8, k));
+                            } else {
+                                live[bi] |= 1 << k;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    inputs(op, |v| {
+                        if let Some(k) = param_gpr(v) {
+                            live[bi] |= 1 << k;
+                        }
+                    });
+                }
+            }
+        }
+    }
+    let mut work: Vec<usize> = (0..nb).filter(|&i| live[i] != 0).collect();
+    while let Some(to) = work.pop() {
+        let mask = live[to];
+        for &(pred, dst_reg, src_reg) in &edges[to] {
+            if mask & (1 << dst_reg) != 0 && live[pred] & (1 << src_reg) == 0 {
+                live[pred] |= 1 << src_reg;
+                work.push(pred);
+            }
+        }
+    }
+    live
 }
 
 /// Whether `(lo, hi)` are constant words forming a finite double that is
@@ -5387,6 +5617,14 @@ fn emit_with<'a>(
                 .nth(31)
                 .is_some()
         });
+    let local_fcc = tc.is_some()
+        && !bodies_form
+        && !r.dos
+        && vmask & TC_X87 != 0
+        && r.blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .any(|op| matches!(op, Op::LoadState(S_FCC) | Op::StoreState(S_FCC, _)));
     if vmask != 0 {
         if vmask & TC_MM != 0 {
             let _ = writeln!(entry, "  %vs = alloca [{STATE_SIZE} x i8], align 16");
@@ -5431,6 +5669,12 @@ fn emit_with<'a>(
                 entry,
                 "  %topb = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_TOP}\n  %fccb = getelementptr inbounds ptr, ptr %topb, i32 1"
             );
+            if local_fcc {
+                let _ = writeln!(
+                    entry,
+                    "  %fcc = alloca i16, align 2\n  %fcc_in = load i16, ptr %fccb, align 2, !tbaa !2\n  store i16 %fcc_in, ptr %fcc, align 2"
+                );
+            }
         }
         if depths.is_some() {
             for k in 0..8 {
@@ -5617,6 +5861,7 @@ fn emit_with<'a>(
     };
     let r = divided.as_ref().map_or(r, |(_, copy)| copy);
     let modes = predicate::rounding(r);
+    let lo16 = live_lo16(r);
     let f32_plan = depths
         .filter(|_| tc.is_some())
         .and_then(|d| X87F32Plan::analyze(r, d, &modes));
@@ -5784,6 +6029,10 @@ fn emit_with<'a>(
             depth: depth_at(r.blocks[bi].pc),
             bad_depth: false,
             f32_plan: f32_plan.as_ref(),
+            local_fcc,
+            live_lo16: &lo16,
+            fp_cmps: HashMap::new(),
+            ops_start: 0,
             modes: &modes,
             rc: Some(0),
             index_alias: None,

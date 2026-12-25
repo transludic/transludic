@@ -12,6 +12,15 @@ impl Bits {
     fn value(self) -> Option<u32> {
         (self.0 == !self.1).then_some(self.0)
     }
+    fn truth(self) -> Option<bool> {
+        if self.0 != 0 {
+            Some(true)
+        } else if self.1 == u32::MAX {
+            Some(false)
+        } else {
+            None
+        }
+    }
     fn binary(self, op: Bin, b: Self) -> Self {
         match op {
             Bin::And => Self(self.0 & b.0, self.1 | b.1),
@@ -24,17 +33,29 @@ impl Bits {
                     Self(self.0 >> b.0, !(!self.1 >> b.0))
                 }
             }
-            Bin::Eq | Bin::Ne if self.value().is_some() && b.value().is_some() => {
-                Self::exact(((self.0 == b.0) == (op == Bin::Eq)) as u32)
+            Bin::Add if self.value().is_some() && b.value().is_some() => {
+                Self::exact(self.0.wrapping_add(b.0))
+            }
+            Bin::Sub if self.value().is_some() && b.value().is_some() => {
+                Self::exact(self.0.wrapping_sub(b.0))
+            }
+            Bin::Eq | Bin::Ne => {
+                if self.value().is_some() && b.value().is_some() {
+                    Self::exact(((self.0 == b.0) == (op == Bin::Eq)) as u32)
+                } else if (self.0 & b.1) | (self.1 & b.0) != 0 {
+                    Self::exact((op == Bin::Ne) as u32)
+                } else {
+                    Self(0, !1)
+                }
             }
             _ => Self::default(),
         }
     }
 }
 
-/// Evaluate the straight-line suffix for one of the four possible results.
+/// Evaluate the straight-line suffix for one of the possible comparison results.
 /// A state load may depend on the comparison only via an explicit FCC store.
-fn outcome(ops: &[Op], cmp: usize, value: V, status: u32) -> Option<Bits> {
+fn outcome(ops: &[Op], cmp: usize, value: V, status: u32, strict: bool) -> Option<Bits> {
     let mut values = Vec::with_capacity(ops.len() - cmp);
     values.push(Bits::exact(status));
     let mut fcc = Bits::default();
@@ -51,13 +72,39 @@ fn outcome(ops: &[Op], cmp: usize, value: V, status: u32) -> Option<Bits> {
             }
             Op::LoadState(S_FCC) => fcc,
             Op::Bin(op, x, y) => get(x).binary(op, get(y)),
-            Op::Eqz(x) => get(x).binary(Bin::Eq, Bits::exact(0)),
-            Op::Popcnt(x) => Bits::exact(get(x).value()?.count_ones()),
+            Op::Eqz(x) => match get(x).truth() {
+                Some(t) => Bits::exact(!t as u32),
+                None => Bits(0, !1),
+            },
+            Op::Popcnt(x) => match get(x).value() {
+                Some(v) => Bits::exact(v.count_ones()),
+                None if strict => return None,
+                None => Bits::default(),
+            },
+            Op::Select(c, a, b) if !strict => match get(c).truth() {
+                Some(true) => get(a),
+                Some(false) => get(b),
+                None => {
+                    let (ga, gb) = (get(a), get(b));
+                    Bits(ga.0 & gb.0, ga.1 & gb.1)
+                }
+            },
             // FSTP ST(i) after FNSTSW can drop another temporary before
             // TEST AH. The stack assignment and pop leave the FCC intact.
             Op::Param(_) | Op::Const(_) | Op::LoadState(_) | Op::X87(X87::Pop | X87::SetSt(_)) => {
                 Bits::default()
             }
+            Op::FpuImage(..)
+            | Op::DivError { .. }
+            | Op::Call(_)
+            | Op::Fallback { .. }
+            | Op::Ext { .. }
+                if !strict =>
+            {
+                fcc = Bits::default();
+                Bits::default()
+            }
+            _ if !strict => Bits::default(),
             _ => return None,
         };
         values.push(result);
@@ -70,8 +117,58 @@ fn outcome(ops: &[Op], cmp: usize, value: V, status: u32) -> Option<Bits> {
 pub(super) fn passes_bit(ops: &[Op], cmp: usize, value: V) -> bool {
     cmp <= value as usize
         && [0, 1].into_iter().all(|bit| {
-            outcome(&ops[..=value as usize], cmp, value, bit).and_then(Bits::value) == Some(bit)
+            outcome(&ops[..=value as usize], cmp, value, bit, true).and_then(Bits::value)
+                == Some(bit)
         })
+}
+
+/// Evaluate `cond != 0` against all four IEEE-754 comparison outcomes
+/// `(greater, less, equal, unordered)` of `ops[cmp]` (`X87::Com`, `X87::Comi`,
+/// or `Sd::Cmp`), leaving TOP and all unrelated bits unconstrained. When all
+/// four outcomes yield known booleans, return the exact LLVM `fcmp` predicate.
+pub(super) fn fp_predicate(ops: &[Op], cmp: usize, cond: V) -> Option<&'static str> {
+    if cond as usize <= cmp {
+        return None;
+    }
+    let statuses = match ops.get(cmp)? {
+        // C3=0x4000, C2=0x0400, C0=0x0100: gt=0, lt=C0, eq=C3, uno=C3|C2|C0.
+        Op::X87(X87::Com(_)) => [0x0000, 0x0100, 0x4000, 0x4500],
+        // ZF=0x40, PF=0x04, CF=0x01: gt=0, lt=CF, eq=ZF, uno=ZF|PF|CF.
+        Op::X87(X87::Comi(_)) | Op::Sd(Sd::Cmp(..)) => [0x00, 0x01, 0x40, 0x45],
+        _ => return None,
+    };
+    let slice = &ops[..=cond as usize];
+    let mut mask = 0usize;
+    for (i, status) in statuses.into_iter().enumerate() {
+        let t = outcome(slice, cmp, cond, status, false)?.truth()?;
+        if t {
+            mask |= 1 << (3 - i);
+        }
+    }
+    if mask == 0 || mask == 15 {
+        return None;
+    }
+    const TABLE: [&str; 16] = [
+        "false", "uno", "oeq", "ueq", "olt", "ult", "ole", "ule", "ogt", "ugt", "oge", "uge",
+        "one", "une", "ord", "true",
+    ];
+    Some(TABLE[mask])
+}
+
+/// Find the most recent FP compare in `ops[start..cond]` whose status bits
+/// uniquely determine `cond != 0`, returning `(cmp_idx, llvm_fcmp_predicate)`.
+pub(super) fn find_fp_predicate(ops: &[Op], start: usize, cond: V) -> Option<(usize, &'static str)> {
+    let limit = (cond as usize).min(ops.len());
+    for cmp in (start..limit).rev() {
+        if matches!(
+            ops[cmp],
+            Op::X87(X87::Com(_) | X87::Comi(_)) | Op::Sd(Sd::Cmp(..))
+        ) && let Some(pred) = fp_predicate(ops, cmp, cond)
+        {
+            return Some((cmp, pred));
+        }
+    }
+    None
 }
 
 pub(super) fn conversion(op: &Op) -> bool {
