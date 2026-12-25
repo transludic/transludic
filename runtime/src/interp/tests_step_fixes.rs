@@ -182,3 +182,68 @@ fn p16_step_one_falls_back_to_interp_when_code_bytes_changed() {
     assert_eq!(went(step_win(&mut ctx, CODE + 0x08)), ("jump", CODE + 0x0d));
     assert_eq!(ctx.memory.read::<u32>(DATA), 1);
 }
+
+/// P22: `step_win` counts each step as a back edge so a spin loop containing an
+/// interpreter-stepped instruction (e.g. `lock bts dword [esi], 0; jb`) yields the turn.
+#[test]
+fn p22_step_win_counts_back_edges_and_yields_turn() {
+    let _serial = serial();
+    // Direct check: each `step_win` advances the thread-local back-edge counter by 1.
+    let mut ctx = context(&[0xf0, 0x0f, 0xba, 0x2e, 0x00]); // lock bts dword ptr [esi], 0
+    ctx.cpu.regs.esi = DATA;
+    ctx.memory.write::<u32>(DATA, 1);
+    let before = super::edges_to_spin();
+    assert_eq!(went(step_win(&mut ctx, CODE)), ("jump", CODE + 5));
+    let after = super::edges_to_spin();
+    let expected = if before == 1 {
+        super::SPIN_EVERY
+    } else {
+        before - 1
+    };
+    assert_eq!(after, expected, "step_win must advance BACK_EDGES by 1");
+}
+
+/// P22 subprocess test: in an isolated process with a spin hook installed, spinning on
+/// `lock bts dword [esi], 0` via `step_win` triggers `spin_wait` within `SPIN_EVERY` steps,
+/// letting the other thread release the lock.
+#[test]
+fn p22_step_win_spin_loop_triggers_spin_hook() {
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+    let name = concat!(
+        module_path!(),
+        "::p22_step_win_spin_loop_triggers_spin_hook"
+    );
+    if !super::tests_epoch::in_child("THESEUS_P22_STEP_SPIN_CHILD", name) {
+        return;
+    }
+    static SPINS: AtomicU32 = AtomicU32::new(0);
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+    let _serial = serial();
+    crate::interrupt::set_spin_hook(|| {
+        SPINS.fetch_add(1, Relaxed);
+        RELEASED.store(true, Relaxed);
+    });
+    let mut ctx = context(&[0xf0, 0x0f, 0xba, 0x2e, 0x00]); // lock bts dword ptr [esi], 0
+    ctx.cpu.regs.esi = DATA;
+    ctx.memory.write::<u32>(DATA, 1); // held by another guest thread
+    let mut iters = 0u32;
+    while iters <= super::SPIN_EVERY + 1 {
+        if RELEASED.load(Relaxed) {
+            ctx.memory.write::<u32>(DATA, 0);
+        }
+        assert_eq!(went(step_win(&mut ctx, CODE)), ("jump", CODE + 5));
+        iters += 1;
+        if !ctx.cpu.flags.contains(crate::Flags::CF) {
+            break;
+        }
+    }
+    assert!(
+        !ctx.cpu.flags.contains(crate::Flags::CF),
+        "spin loop never acquired lock after {iters} stepped iterations"
+    );
+    assert!(
+        SPINS.load(Relaxed) >= 1,
+        "spin hook was never invoked during stepped spin loop"
+    );
+    assert_eq!(ctx.memory.read::<u32>(DATA), 1);
+}

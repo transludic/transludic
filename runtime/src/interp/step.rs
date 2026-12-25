@@ -43,8 +43,11 @@ pub(crate) fn step_at(ctx: &mut Context, pc: u32) -> TrapGo {
     go
 }
 
-/// `step_at` in a Windows program.
+/// `step_at` in a Windows program. Each step counts as a back edge so a spin loop containing
+/// an interpreter-stepped instruction (e.g. `lock bts dword [esi], 0; jb`) hands the turn over
+/// and reaches safepoints without adding anything to compiled loops (P22).
 pub(super) fn step_win(ctx: &mut Context, pc: u32) -> TrapGo {
+    super::back_edge();
     match step_one(ctx, pc) {
         Did::On(t) => go_on(ctx, t),
         Did::Left(go) => go,
