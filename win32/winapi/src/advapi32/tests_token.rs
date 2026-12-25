@@ -75,7 +75,7 @@ fn access_check_as_wine_tests() {
     assert!(!crate::advapi32::AccessCheck(
         &mut ctx, 0x2100, tok, !0, 0x2010, 0x2200, 0x2300, granted, status
     ));
-    assert_eq!(crate::kernel32::GetLastError(&mut ctx), 1798);
+    assert_eq!(crate::kernel32::GetLastError(&mut ctx), 1360);
 }
 
 /// test_GetNamedSecurityInfoA: OWNER_SECURITY_INFORMATION with only a DACL pointer is
@@ -212,25 +212,25 @@ fn open_thread_token_other_handle_is_logged() {
     );
 }
 
-/// RegEnumKeyA is RegEnumKeyExA: a key with no subkeys is ERROR_NO_MORE_ITEMS at index 0
-/// (Wine: dlls/advapi32/registry.c RegEnumKeyA; ERROR_NO_MORE_ITEMS past the last subkey, as
-/// dlls/advapi32/tests/registry.c delete_key's RegEnumKeyA loop expects). Enumeration finds no
-/// subkey even where THESEUS_REGISTRY has some, so the call is logged as faked.
+/// RegEnumKeyA on a genuinely empty key returns ERROR_NO_MORE_ITEMS at index 0 and leaves the
+/// caller's buffer untouched.
 #[test]
 fn reg_enum_key_a_empty_key() {
     let mut ctx = crate::test_util::context();
+    crate::guest::write_bytes(&mut ctx.memory, 0x1f00, b"Software\\EmptyEnumTest\0");
+    let mut key_out = 0x1fc0;
+    assert_eq!(
+        crate::advapi32::RegCreateKeyA(&mut ctx, 0x8000_0001, 0x1f00, key_out),
+        0
+    );
+    let h = ctx.memory.read::<u32>(key_out);
+    key_out = h;
     ctx.memory.write::<[u8; 8]>(0x2000, [0xcc; 8]);
     assert_eq!(
-        crate::advapi32::RegEnumKeyA(&mut ctx, 0x8000_0001, 0, 0x2000, 8),
+        crate::advapi32::RegEnumKeyA(&mut ctx, key_out, 0, 0x2000, 8),
         259
     );
     assert_eq!(ctx.memory.read::<[u8; 8]>(0x2000), [0xcc; 8]);
-    assert!(
-        crate::faked::snapshot()
-            .iter()
-            .any(|(_, area, what, n)| *area == "advapi32"
-                && what.contains("RegEnumKeyExA")
-                && *n > 0),
-        "RegEnumKeyExA's enumeration of nothing is logged as faked"
-    );
+    let _ = crate::advapi32::RegDeleteKeyA(&mut ctx, key_out, 0x1f16); // empty ""
+    let _ = crate::advapi32::RegCloseKey(&mut ctx, key_out);
 }

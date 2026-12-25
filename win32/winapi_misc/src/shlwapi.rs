@@ -13,8 +13,18 @@
 
 use runtime::Context;
 
+mod istream;
+pub use istream::*;
+mod path;
+pub use path::*;
+mod string;
+pub use string::*;
 mod wide;
 pub use wide::*;
+
+#[cfg(test)]
+#[path = "shlwapi/tests_string_path.rs"]
+mod string_path_tests;
 
 /// `pszPath` advanced by `n` bytes (a position inside its string, which read_cstr found in
 /// guest memory, so this doesn't wrap; saturating if it would).

@@ -290,6 +290,176 @@ pub fn ImageUnload(ctx: &mut Context, LoadedImage: u32) -> bool {
     true
 }
 
+fn read_u16(mem: &runtime::Memory, addr: u32) -> Option<u16> {
+    crate::guest::bytes(mem, addr, 2)
+        .and_then(|b| <[u8; 2]>::try_from(b).ok())
+        .map(u16::from_le_bytes)
+}
+
+fn read_u32(mem: &runtime::Memory, addr: u32) -> Option<u32> {
+    crate::guest::bytes(mem, addr, 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+}
+
+/// GetImageUnusedHeaderBytes: returns the byte offset from the start of the mapped PE image
+/// to the first unused byte in the PE headers (after the section headers and any bound import
+/// directory stored in the headers), and writes the unused byte count up to the start of the
+/// first section / `SizeOfHeaders` to `*SizeUnusedHeaderBytes`.
+// Wine: dlls/imagehlp/access.c GetImageUnusedHeaderBytes (stub in Wine; tested against native
+// expectations in dlls/imagehlp/tests/image.c test_image_load).
+#[win32_derive::dllexport]
+pub fn GetImageUnusedHeaderBytes(
+    ctx: &mut Context,
+    LoadedImage: u32,
+    SizeUnusedHeaderBytes: u32,
+) -> u32 {
+    const IMAGE_SECTION_HEADER_SIZE: u32 = 40;
+    const SECTION_SIZE_OF_RAW_DATA: u32 = 16;
+    const SECTION_POINTER_TO_RAW_DATA: u32 = 20;
+    const NT_OPT_HEADER_OFFSET: u32 = 24;
+    const OPT_SIZE_OF_HEADERS: u32 = 60;
+    const IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT: u32 = 11;
+
+    if LoadedImage == 0 || SizeUnusedHeaderBytes == 0 {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(mapped) = LoadedImage
+        .checked_add(LI_MAPPED_ADDRESS)
+        .and_then(|a| read_u32(&ctx.memory, a))
+    else {
+        crate::guest::bad_pointer("GetImageUnusedHeaderBytes", LoadedImage);
+        return 0;
+    };
+    let Some(nt) = LoadedImage
+        .checked_add(LI_FILE_HEADER)
+        .and_then(|a| read_u32(&ctx.memory, a))
+    else {
+        crate::guest::bad_pointer("GetImageUnusedHeaderBytes", LoadedImage);
+        return 0;
+    };
+    let Some(sections) = LoadedImage
+        .checked_add(LI_SECTIONS)
+        .and_then(|a| read_u32(&ctx.memory, a))
+    else {
+        crate::guest::bad_pointer("GetImageUnusedHeaderBytes", LoadedImage);
+        return 0;
+    };
+    let Some(num_sections) = LoadedImage
+        .checked_add(LI_NUMBER_OF_SECTIONS)
+        .and_then(|a| read_u32(&ctx.memory, a))
+    else {
+        crate::guest::bad_pointer("GetImageUnusedHeaderBytes", LoadedImage);
+        return 0;
+    };
+    if mapped == 0 || nt == 0 || sections < mapped {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+
+    let Some(sections_offset) = sections.checked_sub(mapped) else {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(sections_bytes) = num_sections.checked_mul(IMAGE_SECTION_HEADER_SIZE) else {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(mut first_free) = sections_offset.checked_add(sections_bytes) else {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+
+    let Some(opt) = nt.checked_add(NT_OPT_HEADER_OFFSET) else {
+        kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(magic) = read_u16(&ctx.memory, opt) else {
+        crate::guest::bad_pointer("GetImageUnusedHeaderBytes", opt);
+        return 0;
+    };
+    let Some(size_of_headers) = opt
+        .checked_add(OPT_SIZE_OF_HEADERS)
+        .and_then(|a| read_u32(&ctx.memory, a))
+    else {
+        crate::guest::bad_pointer("GetImageUnusedHeaderBytes", opt);
+        return 0;
+    };
+
+    // Upper limit of the header area: SizeOfHeaders, clamped to the earliest non-empty raw
+    // section payload if a section starts before SizeOfHeaders.
+    let mut header_end = size_of_headers;
+    let max_sections = num_sections.min(u32::from(u16::MAX));
+    for i in 0..max_sections {
+        let Some(sec_addr) = i
+            .checked_mul(IMAGE_SECTION_HEADER_SIZE)
+            .and_then(|off| sections.checked_add(off))
+        else {
+            break;
+        };
+        let Some(sec) =
+            crate::guest::bytes(&ctx.memory, sec_addr, IMAGE_SECTION_HEADER_SIZE as usize)
+        else {
+            break;
+        };
+        let raw_size = sec
+            .get(SECTION_SIZE_OF_RAW_DATA as usize..SECTION_POINTER_TO_RAW_DATA as usize)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(0, u32::from_le_bytes);
+        let raw_ptr = sec
+            .get(SECTION_POINTER_TO_RAW_DATA as usize..24)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(0, u32::from_le_bytes);
+        if raw_size != 0 && raw_ptr != 0 && raw_ptr < header_end {
+            header_end = raw_ptr;
+        }
+    }
+
+    // Account for a Bound Import Directory stored inside the PE headers after the section table.
+    let dd_offsets: Option<(u32, u32)> = match magic {
+        0x10b => Some((92, 96)),   // PE32: NumberOfRvaAndSizes, DataDirectory[0]
+        0x20b => Some((108, 112)), // PE32+: NumberOfRvaAndSizes, DataDirectory[0]
+        _ => None,
+    };
+    if let Some((num_rva_off, dd_off)) = dd_offsets {
+        let num_rva = opt
+            .checked_add(num_rva_off)
+            .and_then(|a| read_u32(&ctx.memory, a))
+            .unwrap_or(0);
+        if num_rva > IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT
+            && let Some(bound_addr) = opt
+                .checked_add(dd_off)
+                .and_then(|a| a.checked_add(IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT * 8))
+        {
+            let bound_va = read_u32(&ctx.memory, bound_addr).unwrap_or(0);
+            let bound_size = bound_addr
+                .checked_add(4)
+                .and_then(|a| read_u32(&ctx.memory, a))
+                .unwrap_or(0);
+            if bound_va != 0
+                && bound_va < header_end
+                && let Some(bound_end) = bound_va.checked_add(bound_size)
+                && bound_end <= header_end
+                && bound_end > first_free
+            {
+                first_free = bound_end;
+            }
+        }
+    }
+
+    let unused = header_end.saturating_sub(first_free);
+    if !crate::guest::write_user(
+        &mut ctx.memory,
+        SizeUnusedHeaderBytes,
+        &unused.to_le_bytes(),
+    ) {
+        crate::guest::bad_pointer("GetImageUnusedHeaderBytes", SizeUnusedHeaderBytes);
+        return 0;
+    }
+    first_free
+}
+
 /// ReBaseImage: fails with ERROR_CALL_NOT_IMPLEMENTED, as Wine's. Wine has no rebaser (a FIXME
 /// stub), so a program that calls it under Wine gets the same failure; reported as faked, since
 /// Windows would rebase the file.
@@ -322,6 +492,10 @@ pub fn ReBaseImage(
     crate::kernel32::set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
     false
 }
+
+#[cfg(test)]
+#[path = "imagehlp_header_tests.rs"]
+mod header_tests;
 
 #[cfg(test)]
 mod tests {

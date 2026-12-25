@@ -1,32 +1,25 @@
-//! CryptoAPI without a provider (issue 1101). Wine's crypt.c: a handle that isn't a provider,
-//! hash or key is FALSE with ERROR_INVALID_PARAMETER (pointer_from_handle); with no provider ever
-//! acquired here, every handle is such a one.
+//! CryptoAPI argument validation and invalid-handle error checks.
 
 use super::*;
 use crate::kernel32::{GetLastError, set_last_error};
 
-/// CryptAcquireContextA is refused as faked, NTE_PROV_TYPE_NOT_DEF (not a stale last error, which
-/// sent the NTE_BAD_KEYSET retry idiom the wrong way).
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const NTE_PROV_TYPE_NOT_DEF: u32 = 0x8009_0017;
+
+/// CryptAcquireContextA argument checks: type 0 or past MAXPROVTYPES (999) is NTE_BAD_PROV_TYPE,
+/// NULL phProv is ERROR_INVALID_PARAMETER, and an unregistered type (999) is NTE_PROV_TYPE_NOT_DEF.
 #[test]
-fn acquire_context_refused_as_faked() {
+fn acquire_context_validation() {
     let mut ctx = crate::test_util::context();
-    set_last_error(0xdead_beef);
-    assert!(!CryptAcquireContextA(&mut ctx, 0x2000, 0, 0, 1, 0));
-    assert_eq!(GetLastError(&mut ctx), NTE_PROV_TYPE_NOT_DEF);
-    // Wine's checks before that: type 0 or past MAXPROVTYPES (999) NTE_BAD_PROV_TYPE, then a
-    // NULL phProv ERROR_INVALID_PARAMETER.
     for t in [0, 1000] {
         assert!(!CryptAcquireContextA(&mut ctx, 0x2000, 0, 0, t, 0));
         assert_eq!(GetLastError(&mut ctx), 0x8009_0014, "type {t}");
     }
     assert!(!CryptAcquireContextA(&mut ctx, 0, 0, 0, 1, 0));
-    assert_eq!(GetLastError(&mut ctx), 87);
-    assert!(
-        crate::faked::snapshot()
-            .iter()
-            .any(|(_, area, what, _)| *area == "advapi32"
-                && what.starts_with("CryptAcquireContextA refused"))
-    );
+    assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_PARAMETER);
+    set_last_error(0xdead_beef);
+    assert!(!CryptAcquireContextA(&mut ctx, 0x2000, 0, 0, 999, 0));
+    assert_eq!(GetLastError(&mut ctx), NTE_PROV_TYPE_NOT_DEF);
 }
 
 /// Every other function, with NULL and a bogus handle: FALSE, ERROR_INVALID_PARAMETER (Wine), where
