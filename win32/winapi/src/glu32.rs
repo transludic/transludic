@@ -244,6 +244,7 @@ pub fn gluDeleteQuadric(_ctx: &mut Context, quad: u32) {
 }
 
 /// Set the draw style (`GLU_POINT`, `GLU_LINE`, `GLU_FILL`, `GLU_SILHOUETTE`) on a quadric.
+// GLU 1.3 specification. Wine: dlls/glu32/glu32.spec gluQuadricDrawStyle (the export)
 #[win32_derive::dllexport]
 pub fn gluQuadricDrawStyle(_ctx: &mut Context, quad: u32, draw: u32) {
     if !matches!(draw, GLU_POINT | GLU_LINE | GLU_FILL | GLU_SILHOUETTE) {
@@ -257,6 +258,7 @@ pub fn gluQuadricDrawStyle(_ctx: &mut Context, quad: u32, draw: u32) {
 }
 
 /// Set the normal generation mode (`GLU_NONE`, `GLU_FLAT`, `GLU_SMOOTH`) on a quadric.
+// GLU 1.3 specification. Wine: dlls/glu32/glu32.spec gluQuadricNormals (the export)
 #[win32_derive::dllexport]
 pub fn gluQuadricNormals(_ctx: &mut Context, quad: u32, normal: u32) {
     if !matches!(normal, GLU_NONE | GLU_FLAT | GLU_SMOOTH) {
@@ -270,6 +272,7 @@ pub fn gluQuadricNormals(_ctx: &mut Context, quad: u32, normal: u32) {
 }
 
 /// Enable or disable texture coordinate generation on a quadric.
+// GLU 1.3 specification. Wine: dlls/glu32/glu32.spec gluQuadricTexture (the export)
 #[win32_derive::dllexport]
 pub fn gluQuadricTexture(_ctx: &mut Context, quad: u32, texture: u32) {
     with_quadrics(|table| {
@@ -280,6 +283,7 @@ pub fn gluQuadricTexture(_ctx: &mut Context, quad: u32, texture: u32) {
 }
 
 /// Set the surface orientation (`GLU_OUTSIDE` or `GLU_INSIDE`) on a quadric.
+// GLU 1.3 specification. Wine: dlls/glu32/glu32.spec gluQuadricOrientation (the export)
 #[win32_derive::dllexport]
 pub fn gluQuadricOrientation(_ctx: &mut Context, quad: u32, orientation: u32) {
     if !matches!(orientation, GLU_OUTSIDE | GLU_INSIDE) {
@@ -293,6 +297,7 @@ pub fn gluQuadricOrientation(_ctx: &mut Context, quad: u32, orientation: u32) {
 }
 
 /// Define a 2D orthographic projection matrix (`glOrtho(left, right, bottom, top, -1, 1)`).
+// GLU 1.3 specification. Wine: dlls/glu32/glu32.spec gluOrtho2D (the export)
 #[win32_derive::dllexport]
 pub fn gluOrtho2D(ctx: &mut Context, left: f64, right: f64, bottom: f64, top: f64) {
     crate::opengl32::glOrtho(ctx, left, right, bottom, top, -1.0, 1.0);
@@ -331,53 +336,69 @@ fn mul_mat4_vec4(m: &[f64; 16], v: [f64; 4]) -> [f64; 4] {
 /// Multiply two column-major 4x4 matrices `a * b`.
 fn mul_mat4(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
     let mut out = [0.0f64; 16];
-    for col in 0..4 {
-        let bv = [b[col * 4], b[col * 4 + 1], b[col * 4 + 2], b[col * 4 + 3]];
-        let res = mul_mat4_vec4(a, bv);
-        out[col * 4] = res[0];
-        out[col * 4 + 1] = res[1];
-        out[col * 4 + 2] = res[2];
-        out[col * 4 + 3] = res[3];
+    for (to, from) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(b.as_chunks::<4>().0)
+    {
+        *to = mul_mat4_vec4(a, *from);
     }
     out
 }
 
 /// Invert a column-major 4x4 matrix via Gauss-Jordan elimination with partial pivoting.
 fn invert_mat4(m: &[f64; 16]) -> Option<[f64; 16]> {
-    // Build row-major augmented [A | I].
-    let mut aug = [[0.0f64; 8]; 4];
-    for r in 0..4 {
-        for c in 0..4 {
-            aug[r][c] = m[c * 4 + r];
-        }
-        aug[r][4 + r] = 1.0;
-    }
-    for col in 0..4 {
+    // Row-major augmented [A | I].
+    let [
+        m00,
+        m10,
+        m20,
+        m30,
+        m01,
+        m11,
+        m21,
+        m31,
+        m02,
+        m12,
+        m22,
+        m32,
+        m03,
+        m13,
+        m23,
+        m33,
+    ] = *m;
+    let mut aug = [
+        [m00, m01, m02, m03, 1.0, 0.0, 0.0, 0.0],
+        [m10, m11, m12, m13, 0.0, 1.0, 0.0, 0.0],
+        [m20, m21, m22, m23, 0.0, 0.0, 1.0, 0.0],
+        [m30, m31, m32, m33, 0.0, 0.0, 0.0, 1.0],
+    ];
+    let at = |row: &[f64; 8], col: usize| row.get(col).copied().unwrap_or(0.0);
+    for col in 0..4usize {
         let mut pivot_row = col;
-        let mut pivot_abs = aug[col][col].abs();
-        for (r, row) in aug.iter().enumerate().skip(col + 1) {
-            let v = row[col].abs();
-            if v > pivot_abs {
-                pivot_abs = v;
+        let mut pivot = 0.0f64;
+        for (r, row) in aug.iter().enumerate().skip(col) {
+            let v = at(row, col);
+            if r == col || v.abs() > pivot.abs() {
+                pivot = v;
                 pivot_row = r;
             }
         }
-        if !pivot_abs.is_finite() || pivot_abs < 1e-18 {
+        if !pivot.is_finite() || pivot.abs() < 1e-18 {
             return None;
         }
         if pivot_row != col {
             aug.swap(col, pivot_row);
         }
-        let inv_diag = 1.0 / aug[col][col];
-        for val in &mut aug[col] {
-            *val *= inv_diag;
-        }
-        let pivot_vals = aug[col];
+        let inv_diag = 1.0 / pivot;
+        let pivot_vals = aug.get(col)?.map(|v| v * inv_diag);
+        *aug.get_mut(col)? = pivot_vals;
         for (r, row) in aug.iter_mut().enumerate() {
             if r == col {
                 continue;
             }
-            let factor = row[col];
+            let factor = at(row, col);
             if factor != 0.0 {
                 for (dst, &pv) in row.iter_mut().zip(pivot_vals.iter()) {
                     *dst -= factor * pv;
@@ -385,20 +406,20 @@ fn invert_mat4(m: &[f64; 16]) -> Option<[f64; 16]> {
             }
         }
     }
-    let mut inv = [0.0f64; 16];
-    for r in 0..4 {
-        for c in 0..4 {
-            let v = aug[r][4 + c];
-            if !v.is_finite() {
-                return None;
-            }
-            inv[c * 4 + r] = v;
-        }
-    }
-    Some(inv)
+    let [
+        [_, _, _, _, i00, i01, i02, i03],
+        [_, _, _, _, i10, i11, i12, i13],
+        [_, _, _, _, i20, i21, i22, i23],
+        [_, _, _, _, i30, i31, i32, i33],
+    ] = aug;
+    let inv = [
+        i00, i10, i20, i30, i01, i11, i21, i31, i02, i12, i22, i32, i03, i13, i23, i33,
+    ];
+    inv.iter().all(|v| v.is_finite()).then_some(inv)
 }
 
 /// Map object coordinates to window coordinates (`GL_TRUE` on success, `GL_FALSE` on failure).
+// GLU 1.3 specification. Wine: dlls/glu32/glu32.spec gluProject (the export)
 #[win32_derive::dllexport]
 pub fn gluProject(
     ctx: &mut Context,
@@ -442,6 +463,7 @@ pub fn gluProject(
 
 /// Map window coordinates back to object coordinates (`GL_TRUE` on success, `GL_FALSE` on failure).
 // SGI GLU: libutil/project.c gluUnProject (the steps; the matrix inverse is our own)
+// Wine: dlls/glu32/glu32.spec gluUnProject (the export)
 #[win32_derive::dllexport]
 pub fn gluUnProject(
     ctx: &mut Context,
@@ -495,6 +517,7 @@ pub fn gluUnProject(
 /// Return a NUL-terminated ASCII description of a GL or GLU error code, or NULL for unknown codes.
 /// SGI's texts for the tessellator and NURBS codes are left out: glu32 has neither here.
 // SGI GLU: libutil/error.c gluErrorString (codes and texts)
+// Wine: dlls/glu32/glu32.spec gluErrorString (the export)
 #[win32_derive::dllexport]
 pub fn gluErrorString(ctx: &mut Context, error: u32) -> u32 {
     let text: &'static [u8] = match error {
@@ -556,8 +579,8 @@ fn downsample_box_u8(
     h: usize,
     comps: usize,
 ) -> Option<(Vec<u8>, usize, usize)> {
-    let nw = (w / 2).max(1);
-    let nh = (h / 2).max(1);
+    let nw = (w >> 1).max(1);
+    let nh = (h >> 1).max(1);
     let dst_len = nw.checked_mul(nh)?.checked_mul(comps)?;
     let mut dst = Vec::new();
     dst.try_reserve_exact(dst_len).ok()?;
@@ -591,7 +614,7 @@ fn downsample_box_u8(
                 let s2 = u32::from(src.get(p01.saturating_add(c)).copied().unwrap_or(0));
                 let s3 = u32::from(src.get(p11.saturating_add(c)).copied().unwrap_or(0));
                 if let Some(out_byte) = dst.get_mut(dst_base.saturating_add(c)) {
-                    *out_byte = ((s0 + s1 + s2 + s3 + 2) >> 2) as u8;
+                    *out_byte = ([s0, s1, s2, s3, 2].iter().sum::<u32>() >> 2) as u8;
                 }
             }
         }

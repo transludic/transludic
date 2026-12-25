@@ -252,6 +252,7 @@ pub fn EnableThemeDialogTexture(_ctx: &mut Context, hwnd: u32, dwFlags: u32) -> 
 
 /// IsThemeDialogTextureEnabled: whether EnableThemeDialogTexture has turned the texture on for
 /// the window; FALSE until then and for a NULL or unknown window.
+// Wine: dlls/uxtheme/tests/system.c test_EnableThemeDialogTexture (expected values)
 // provenance: clean MSDN IsThemeDialogTextureEnabled; expected values from
 // dlls/uxtheme/tests/system.c test_EnableThemeDialogTexture
 #[win32_derive::dllexport]

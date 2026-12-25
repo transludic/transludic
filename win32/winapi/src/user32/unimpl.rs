@@ -90,6 +90,7 @@ fn flash_window_impl(ctx: &mut Context, hwnd: u32, flags: u32) -> u32 {
     u32::from(active)
 }
 
+// Wine: dlls/win32u/window.c NtUserFlashWindowEx (as flash_window_impl above)
 #[win32_derive::dllexport]
 pub fn FlashWindowEx(ctx: &mut Context, pfwi: u32) -> u32 {
     const ERROR_NOACCESS: u32 = 998;
