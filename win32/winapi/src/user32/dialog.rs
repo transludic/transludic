@@ -379,6 +379,133 @@ pub fn CreateDialogIndirectParamA(
     )
 }
 
+/// Wine: dlls/user32/dialog.c CreateDialogIndirectParamW (DIALOG_CreateIndirect).
+#[win32_derive::dllexport]
+pub fn CreateDialogIndirectParamW(
+    ctx: &mut Context,
+    hInstance: HINSTANCE,
+    lpTemplate: u32,
+    hWndParent: HWND,
+    lpDialogFunc: Ptr<()>, /* DLGPROC */
+    dwInitParam: u32,
+) -> HWND {
+    if super::dialog_modal::mode() == super::dialog_modal::Mode::Fake {
+        log::warn!("CreateDialogIndirectParamW(template at {lpTemplate:#x}): not created");
+        crate::faked::faked!(
+            "user32",
+            "CreateDialogIndirectParam: no dialog is created (NULL)"
+        );
+        return HWND::null();
+    }
+    super::dialog_create::create_indirect(
+        ctx,
+        hInstance,
+        lpTemplate,
+        hWndParent.to_raw(),
+        lpDialogFunc.addr,
+        dwInitParam,
+        true,
+    )
+}
+
+/// Wine: dlls/user32/dialog.c GetNextDlgGroupItem.
+#[win32_derive::dllexport]
+pub fn GetNextDlgGroupItem(ctx: &mut Context, hDlg: HWND, hCtl: HWND, bPrevious: bool) -> HWND {
+    const GW_HWNDNEXT: u32 = 2;
+    const GW_CHILD: u32 = 5;
+    const WS_VISIBLE: u32 = 0x1000_0000;
+    const WS_DISABLED: u32 = 0x0800_0000;
+    const WS_GROUP: u32 = 0x0002_0000;
+    const WS_EX_CONTROLPARENT: u32 = 0x0001_0000;
+
+    let style_of =
+        |h: HWND| super::wnd::with_window(h, |w| (w.style, w.ex_style)).unwrap_or((0, 0));
+    let enabled_vis = |st: u32| (st & (WS_VISIBLE | WS_DISABLED)) == WS_VISIBLE;
+    let get_win = |ctx: &mut Context, h: HWND, cmd: u32| {
+        HWND::from_raw(super::GetWindow(ctx, h.to_raw(), cmd))
+    };
+
+    let mut ctrl = if hDlg == hCtl { HWND::null() } else { hCtl };
+    if ctrl.is_null() && bPrevious {
+        return HWND::null();
+    }
+    if !ctrl.is_null() {
+        if !super::IsChild(ctx, hDlg, ctrl) {
+            return HWND::null();
+        }
+    } else {
+        ctrl = get_win(ctx, hDlg, GW_CHILD);
+        if ctrl.is_null() {
+            return HWND::null();
+        }
+        if enabled_vis(style_of(ctrl).0) {
+            return ctrl;
+        }
+    }
+
+    let mut ret = ctrl;
+    let mut hwnd = ctrl;
+    let mut last_group = HWND::null();
+    let mut looped = false;
+    let mut skipping = false;
+
+    for _ in 0..4096 {
+        let mut next = get_win(ctx, hwnd, GW_HWNDNEXT);
+        while next.is_null() {
+            let parent = super::GetParent(ctx, hwnd);
+            if parent == hDlg || parent.is_null() {
+                if looped {
+                    return ret;
+                }
+                looped = true;
+                next = get_win(ctx, hDlg, GW_CHILD);
+                break;
+            }
+            hwnd = parent;
+            next = get_win(ctx, hwnd, GW_HWNDNEXT);
+        }
+        if next.is_null() {
+            return ret;
+        }
+        hwnd = next;
+
+        for _ in 0..64 {
+            let (st, ex) = style_of(hwnd);
+            if ex & WS_EX_CONTROLPARENT != 0 && enabled_vis(st) {
+                let child = get_win(ctx, hwnd, GW_CHILD);
+                if !child.is_null() {
+                    hwnd = child;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        let (st, _) = style_of(hwnd);
+        if st & WS_GROUP != 0 {
+            last_group = hwnd;
+            if !skipping {
+                skipping = true;
+            }
+        }
+        if hwnd == ctrl {
+            if !skipping || last_group == hwnd {
+                break;
+            }
+            hwnd = last_group;
+            skipping = false;
+            looped = false;
+        }
+        if !skipping && enabled_vis(style_of(hwnd).0) {
+            ret = hwnd;
+            if !bPrevious {
+                break;
+            }
+        }
+    }
+    ret
+}
+
 /// The guest address of dialog resource `p` (a name or MAKEINTRESOURCE) in `module`.
 fn named_template_at(ctx: &Context, module: u32, p: u32, wide: bool) -> Option<u32> {
     let name: Vec<u16>;
