@@ -1073,7 +1073,9 @@ impl Effect {
         };
         // Below a parameter that has a full name only the table answers (an array's elements
         // carry the array's own name, which isn't a parameter of it).
-        if exact.is_some() || parent.is_some_and(|q| self.params[q].full_name.is_some()) {
+        if exact.is_some()
+            || parent.is_some_and(|q| self.params.get(q).is_some_and(|x| x.full_name.is_some()))
+        {
             return exact;
         }
         // Pass and technique annotations are not in the name table.
@@ -1113,10 +1115,11 @@ impl Effect {
                 .wrapping_add(u32::from(c.wrapping_sub(b'0')))
         });
         let close = digits;
-        if element >= self.params[p].element_count {
+        let owner = self.params.get(p)?;
+        if element >= owner.element_count {
             return None;
         }
-        let m = *self.params[p].members.get(element as usize)?;
+        let m = *owner.members.get(element as usize)?;
         let rest = &name[close + 1..];
         match rest.as_bytes().first() {
             Some(b'.') => self.get_parameter_by_name(Some(m), &rest[1..]),

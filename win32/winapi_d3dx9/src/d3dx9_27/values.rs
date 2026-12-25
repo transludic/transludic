@@ -482,9 +482,9 @@ impl Effect {
             .copied()
             .filter(|&t| self.params.get(t).is_some_and(|x| x.class != PC_OBJECT))
             .collect();
-        tops.sort_by_key(|&t| match self.params[t].class {
-            PC_MATRIX_ROWS | PC_MATRIX_COLUMNS => 0,
-            PC_STRUCT => 2,
+        tops.sort_by_key(|&t| match self.params.get(t).map(|x| x.class) {
+            Some(PC_MATRIX_ROWS | PC_MATRIX_COLUMNS) => 0,
+            Some(PC_STRUCT) => 2,
             _ => 1,
         });
         let mut image = Vec::new();
@@ -602,17 +602,19 @@ impl Effect {
             let Some(r) = place.image.get(idx).filter(|r| r.leaf != usize::MAX) else {
                 continue;
             };
-            let q = &self.params[r.leaf];
+            let Some(q) = self.params.get(r.leaf) else {
+                continue;
+            };
             let rel = at.saturating_sub(r.slot.saturating_mul(16));
             // The float of the leaf's slots this byte is in, and the leaf's own float for it.
-            let (float, byte) = (rel / 4, rel % 4);
+            let (float, byte) = (rel >> 2, rel & 3);
             let own = match q.class {
                 PC_MATRIX_ROWS | PC_MATRIX_COLUMNS => {
-                    let (col, row) = (float / 4, float % 4);
+                    let (col, row) = (float >> 2, float & 3);
                     (col < q.columns as usize && row < q.rows as usize)
                         .then(|| row.saturating_mul(q.columns as usize).saturating_add(col))
                 }
-                _ => (float < q.bytes as usize / 4).then_some(float),
+                _ => (float < (q.bytes as usize) >> 2).then_some(float),
             };
             let Some(own) = own else { continue };
             let off = q
