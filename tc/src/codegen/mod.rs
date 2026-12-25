@@ -74,6 +74,8 @@ mod tests_perf_fix1_p34;
 #[cfg(test)]
 mod tests_perf_fix1_p35;
 #[cfg(test)]
+mod tests_perf_fix1_p37;
+#[cfg(test)]
 mod tests_perf_fix1_p6;
 #[cfg(test)]
 mod tests_perf_fix1_p7;

@@ -1381,6 +1381,19 @@ impl<'a> Waits<'a> {
         }
     }
 
+    /// Test helper: the `equal` direction reported by `test` for a branch instruction.
+    #[cfg(test)]
+    pub(super) fn test_equal(&mut self, i: &Instruction) -> Option<bool> {
+        let s = State {
+            at: vec![known(0); SLOTS],
+            flags: Flags::Other(0),
+        };
+        match self.test(i, &s) {
+            Test::Compare(_, _, eq) => eq,
+            Test::Answer(_) => None,
+        }
+    }
+
     /// What block end `i` goes by.
     fn test(&mut self, i: &Instruction, s: &State) -> Test {
         if i.flow_control() == FlowControl::IndirectBranch {
@@ -1409,8 +1422,12 @@ impl<'a> Waits<'a> {
         };
         if let Some(size) = count {
             let at = gpr(Register::ECX).unwrap().start;
-            // `jecxz` jumps if they are equal, `loop` if they aren't.
-            let equal = i.mnemonic() != Mnemonic::Loop;
+            // `jcxz`/`jecxz`/`jrcxz` jump if they are equal, `loop`/`loope`/`loopne` if they
+            // aren't.
+            let equal = matches!(
+                i.mnemonic(),
+                Mnemonic::Jcxz | Mnemonic::Jecxz | Mnemonic::Jrcxz
+            );
             return Test::Compare(s.at[at..at + size].to_vec(), cells(0, size), Some(equal));
         }
         use ConditionCode as C;
