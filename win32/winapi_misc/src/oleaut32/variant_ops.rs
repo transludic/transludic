@@ -10,7 +10,8 @@ use super::date::udate_from_date;
 use super::safearray::SafeArrayCopy;
 use super::variant::VariantChangeTypeEx;
 use super::{
-    alloc_bstr_str, ordinal6, ordinal9, ordinal10, ordinal149, ordinal150, read_bstr_string,
+    alloc_bstr_str, ordinal6, ordinal9, ordinal10, ordinal149, ordinal150, read_bstr_cstr,
+    read_bstr_string,
 };
 
 const S_OK: u32 = 0;
@@ -847,8 +848,8 @@ pub fn ordinal318(ctx: &mut Context, left: u32, right: u32, out: u32) -> u32 {
 }
 
 fn parse_bstr_f64(ctx: &Context, bstr: u32) -> Result<f64, u32> {
-    let s = read_bstr_string(ctx, bstr).ok_or(DISP_E_TYPEMISMATCH)?;
-    super::variant::parse_ole_number_f64(&s)
+    let s = read_bstr_cstr(ctx, bstr).ok_or(DISP_E_TYPEMISMATCH)?;
+    super::numparse_wine::parse_num_f64(&s)
 }
 
 fn var_as_f64(ctx: &Context, raw: &[u8; 16]) -> Result<f64, u32> {

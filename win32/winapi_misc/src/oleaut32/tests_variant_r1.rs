@@ -563,3 +563,138 @@ fn m12_faked_diagnostics_for_ignored_lcid_flags_and_byref_record() {
         },
     );
 }
+
+#[test]
+fn x4_x6_x14_numparse_hex_octal_nul_bool_and_edge_cases() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::x4_x6_x14_numparse_hex_octal_nul_bool_and_edge_cases"
+        ),
+        || {
+            let mut ctx = setup();
+            ctx.memory.write::<[u32; 4]>(OUT, [0; 4]);
+
+            // X4: hex/octal strings with top bit set copy bit pattern into signed integer types
+            // and ignore leading minus sign (Wine VarNumFromParseNum).
+            let set_bstr = |ctx: &mut Context, text: &str| {
+                let b = make_bstr(ctx, text);
+                ctx.memory
+                    .write::<[u32; 4]>(VAL, [u32::from(VT_BSTR), 0, b, 0]);
+            };
+
+            set_bstr(&mut ctx, "&HFFFFFFFF");
+            assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_I4), S_OK);
+            assert_eq!(ctx.memory.read::<i32>(OUT.wrapping_add(8)), -1);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+
+            set_bstr(&mut ctx, "&HFFFF");
+            assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_I2), S_OK);
+            assert_eq!(ctx.memory.read::<i16>(OUT.wrapping_add(8)), -1);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+
+            set_bstr(&mut ctx, "&HFF");
+            assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_I1), S_OK);
+            assert_eq!(ctx.memory.read::<i8>(OUT.wrapping_add(8)), -1);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+
+            set_bstr(&mut ctx, "&O377");
+            assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_I1), S_OK);
+            assert_eq!(ctx.memory.read::<i8>(OUT.wrapping_add(8)), -1);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+
+            set_bstr(&mut ctx, "-&H10");
+            assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_I4), S_OK);
+            assert_eq!(ctx.memory.read::<i32>(OUT.wrapping_add(8)), 16);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+
+            set_bstr(&mut ctx, "&H80000000");
+            assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_R8), S_OK);
+            assert_eq!(
+                ctx.memory.read::<f64>(OUT.wrapping_add(8)),
+                -2_147_483_648.0
+            );
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+
+            // X6: BSTR whose counted length includes a trailing NUL (e.g. SysAllocStringLen
+            // with MultiByteToWideChar(-1) count) parses cleanly for numbers and booleans.
+            let nul_num = make_bstr(&mut ctx, "42\0garbage");
+            ctx.memory
+                .write::<[u32; 4]>(VAL, [u32::from(VT_BSTR), 0, nul_num, 0]);
+            assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_I4), S_OK);
+            assert_eq!(ctx.memory.read::<i32>(OUT.wrapping_add(8)), 42);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+
+            let nul_bool = make_bstr(&mut ctx, "true\0tail");
+            ctx.memory
+                .write::<[u32; 4]>(VAL, [u32::from(VT_BSTR), 0, nul_bool, 0]);
+            assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_BOOL), S_OK);
+            assert_eq!(ctx.memory.read::<i16>(OUT.wrapping_add(8)), -1);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+
+            // X14: Wine VarParseNumFromStr parser edge cases accepted by Wine.
+            for &(text, expect) in &[
+                ("-+5", -5.0_f64),
+                ("+5-", -5.0_f64),
+                ("(-5", -5.0_f64),
+                ("$5$", 5.0_f64),
+                ("1e+-5", 1e-5_f64),
+                ("1e,5", 100_000.0_f64),
+            ] {
+                set_bstr(&mut ctx, text);
+                assert_eq!(
+                    VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_R8),
+                    S_OK,
+                    "expected Wine parser to accept {text:?}"
+                );
+                assert_eq!(
+                    ctx.memory.read::<f64>(OUT.wrapping_add(8)),
+                    expect,
+                    "input={text:?}"
+                );
+                assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+            }
+
+            // X14: Wine VarBoolFromStr rejects padded " true " and lowercase "#true#", while
+            // accepting exact "#TRUE#"/"#FALSE#" and unpadded case-insensitive "true"/"false".
+            for bad_bool in [" true ", "#true#", "#false#", " false "] {
+                set_bstr(&mut ctx, bad_bool);
+                assert_eq!(
+                    VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_BOOL),
+                    DISP_E_TYPEMISMATCH,
+                    "expected VarBoolFromStr to reject {bad_bool:?}"
+                );
+                assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+            }
+            for &(ok_bool, expect) in &[("#TRUE#", -1i16), ("#FALSE#", 0i16), ("TrUe", -1i16)] {
+                set_bstr(&mut ctx, ok_bool);
+                assert_eq!(
+                    VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_BOOL),
+                    S_OK,
+                    "expected VarBoolFromStr to accept {ok_bool:?}"
+                );
+                assert_eq!(ctx.memory.read::<i16>(OUT.wrapping_add(8)), expect);
+                assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+            }
+
+            // X14: VT_R4 underflow (non-zero magnitude < FLT_MIN) returns DISP_E_OVERFLOW.
+            set_bstr(&mut ctx, "1e-45");
+            assert_eq!(
+                VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_R4),
+                DISP_E_OVERFLOW
+            );
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+            set_bstr(&mut ctx, "1e-100");
+            assert_eq!(
+                VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_R4),
+                DISP_E_OVERFLOW
+            );
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+            // Zero still succeeds.
+            set_bstr(&mut ctx, "0");
+            assert_eq!(VariantChangeTypeEx(&mut ctx, OUT, VAL, 0, 0, VT_R4), S_OK);
+            assert_eq!(ctx.memory.read::<f32>(OUT.wrapping_add(8)), 0.0_f32);
+            assert_eq!(VariantClear(&mut ctx, VAL), S_OK);
+        },
+    );
+}
