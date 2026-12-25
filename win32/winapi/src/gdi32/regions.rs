@@ -174,6 +174,90 @@ pub fn GetRgnBox(ctx: &mut Context, hrgn: HRGN, lprc: Ptr<RECT>) -> i32 {
     region_type(&r)
 }
 
+/// Wine: dlls/win32u/region.c NtGdiOffsetRgn: ERROR (0) for a non-region handle or coordinate
+/// overflow; otherwise shifts every rectangle in the region by (x, y) and returns its type.
+#[win32_derive::dllexport]
+pub fn OffsetRgn(_ctx: &mut Context, hrgn: HRGN, x: i32, y: i32) -> i32 {
+    let mut gdi = gdi32::lock();
+    let Some(Object::Region(r)) = gdi.objects.get_mut(hrgn) else {
+        return RGN_ERROR;
+    };
+    if r.rects.is_empty() {
+        return NULLREGION;
+    }
+    let mut shifted = Vec::with_capacity(r.rects.len());
+    for rc in &r.rects {
+        let (Some(left), Some(top), Some(right), Some(bottom)) = (
+            rc.left.checked_add(x),
+            rc.top.checked_add(y),
+            rc.right.checked_add(x),
+            rc.bottom.checked_add(y),
+        ) else {
+            return RGN_ERROR;
+        };
+        shifted.push(RECT {
+            left,
+            top,
+            right,
+            bottom,
+        });
+    }
+    r.rects = shifted;
+    region_type(r)
+}
+
+/// Wine: dlls/win32u/painting.c NtGdiFillRgn / PaintRgn, dlls/win32u/dibdrv/graphics.c
+/// dibdrv_PaintRgn: fills the region with the DC's currently selected brush under the DC's ROP2
+/// and clip region; FALSE for an unknown DC or non-region handle.
+#[win32_derive::dllexport]
+pub fn PaintRgn(ctx: &mut Context, hdc: super::HDC, hrgn: HRGN) -> bool {
+    let Some(r) = region(hrgn) else {
+        return false;
+    };
+    let (mapping, rop2, pixels) = {
+        let gdi = gdi32::lock();
+        let Some(dc) = gdi.dcs.get(hdc) else {
+            return false;
+        };
+        (dc.mapping, dc.rop2(), dc.bitmap().pixels)
+    };
+    if r.rects.is_empty() {
+        return true;
+    }
+    if pixels == 0 {
+        crate::faked::faked!(
+            "gdi32",
+            "PaintRgn into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+        );
+        return true;
+    }
+    for rc in &r.rects {
+        let a = mapping.lp_to_dp(crate::POINT {
+            x: rc.left,
+            y: rc.top,
+        });
+        let b = mapping.lp_to_dp(crate::POINT {
+            x: rc.right,
+            y: rc.bottom,
+        });
+        let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
+        let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
+        if x0 < x1 && y0 < y1 {
+            super::bounds::add_clipped_bounds(
+                hdc,
+                RECT {
+                    left: x0,
+                    top: y0,
+                    right: x1,
+                    bottom: y1,
+                },
+            );
+            super::fill::fill_rect(&mut ctx.memory, hdc, (x0, y0, x1, y1), rop2);
+        }
+    }
+    true
+}
+
 /// The i32s at `addr`, little-endian (None: not all in guest memory).
 fn guest_i32s(ctx: &Context, addr: u32, n: usize) -> Option<Vec<i32>> {
     let bytes = crate::guest::bytes(&ctx.memory, addr, n.checked_mul(4)?)?;

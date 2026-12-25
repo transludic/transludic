@@ -148,6 +148,7 @@ pub use ddb_bits::*;
 pub(crate) mod draw_clip;
 mod refusals;
 mod shape_refusals;
+mod shapes;
 #[cfg(test)]
 mod tests_bitmap_indirect;
 #[cfg(test)]
@@ -166,8 +167,11 @@ mod tests_metafile_clip;
 mod tests_mono_blit;
 #[cfg(test)]
 mod tests_shape_refusals;
+#[cfg(test)]
+mod tests_shapes;
 pub use refusals::*;
 pub use shape_refusals::*;
+pub use shapes::*;
 mod clip;
 pub use clip::*;
 mod brush;
