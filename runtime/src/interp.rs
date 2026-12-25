@@ -327,6 +327,17 @@ fn run_counted(ctx: &mut Context, pc: u32) -> u32 {
 pub fn dropped(ctx: &mut Context, pc: u32) -> u32 {
     // Not only a call of `run`: a function with a body of its own keeps an address of its own.
     DROPPED_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    static SEEN_DROPPED: std::sync::Mutex<Option<std::collections::HashSet<u32>>> =
+        std::sync::Mutex::new(None);
+    let first = SEEN_DROPPED
+        .lock()
+        .unwrap()
+        .get_or_insert_with(std::collections::HashSet::new)
+        .insert(pc);
+    if first {
+        log::warn!("dropped entry: unforeseen pc {pc:#x} entered in interpreter");
+    }
+    let _outer = crate::smc_miss::enter(pc, crate::smc_miss::Why::Dropped);
     run(ctx, pc)
 }
 

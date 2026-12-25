@@ -499,3 +499,218 @@ fn a_direct_call_into_a_data_section_calls_a_kept_function() {
         assert_eq!(calls, [(&ir::Op::Const(F), A + 5)], "{relocs}");
     }
 }
+
+/// Code-Size Step 7B: with `returns = false` (`X86_64.resumes_at_returns == false`), ordinary
+/// return addresses are dropped, while `_setjmp*` import calls (`SETJMP`), dataflow-proved
+/// linked-in `setjmp` (`add_return_sites`), and stack-switch callees keep their return entries.
+#[test]
+fn setjmp_and_stack_switch_returns_kept_without_ordinary_returns() {
+    assert!(!crate::calls::X86_64.resumes_at_returns);
+    assert!(!crate::calls::ARM64.resumes_at_returns);
+    assert!(crate::calls::X86_64_CHECKED.resumes_at_returns);
+
+    let mut state = program_with(true, &[D]);
+    // Add a direct call to a linked-in callee D inside A (already calls B at 0x401005 -> ret 0x40100a).
+    let (part, mut k) = kept_with(&state, None, false);
+    // Ordinary return addresses 0x40100a (in A) and 0x401305 (in D) are dropped.
+    assert!(!k.keeps(0x40100a));
+    assert!(!k.keeps(0x401305));
+    // Marking B as a proved linked-in setjmp keeps its call return site 0x40100a (and D's 0x401305).
+    let added = k.add_return_sites(&part, &state.blocks, &BTreeSet::from([B]), kept::SETJMP);
+    assert_eq!(added, 2);
+    assert_eq!(k.why(0x40100a), kept::SETJMP);
+    assert_eq!(k.why(0x401305), kept::SETJMP);
+    assert_eq!(k.stats.setjmp, 2);
+
+    // Also test an external `_setjmp3` import hint on a call instruction directly in `Kept::new`.
+    let blk = state.blocks.get_mut(&D.0).unwrap();
+    if let crate::BlockType::Instrs(ins) = &mut blk.ty {
+        ins.last_mut().unwrap().hint = Some("_setjmp3".to_string());
+    }
+    let (_, k2) = kept_with(&state, None, false);
+    assert!(!k2.keeps(0x40100a), "ordinary call in A stays dropped");
+    assert_eq!(
+        k2.why(0x401305),
+        kept::SETJMP,
+        "_setjmp3 import call keeps its return address even with returns=false"
+    );
+}
+
+/// Wasm32 depth-refusal recovery (`Kept::for_wasm`):
+/// - Nested loop with a call keeps ONLY the outermost loop header (`LOOP`), not the inner header.
+/// - Loop-only function without calls keeps NO loop header.
+/// - Non-recursive caller keeps NO return address.
+/// - Self-recursive and mutually recursive functions keep their call return addresses (`RETURN`).
+#[test]
+fn wasm_keeps_outermost_loop_headers_and_recursive_returns() {
+    use iced_x86::code_asm::*;
+
+    const LEAF: u32 = 0x401000;
+    const NESTED: u32 = 0x401100;
+    const NO_CALL_LOOP: u32 = 0x401200;
+    const SELF_REC: u32 = 0x401300;
+    const MUT_A: u32 = 0x401400;
+    const MUT_B: u32 = 0x401500;
+
+    let asm = |base: u32, f: fn(&mut CodeAssembler) -> Result<(), IcedError>| -> Vec<u8> {
+        let mut a = CodeAssembler::new(32).unwrap();
+        f(&mut a).unwrap();
+        a.assemble(base as u64).unwrap()
+    };
+
+    let mut state = State::default();
+    state.module = Module::Windows(WindowsModule {
+        bits: 32,
+        image_base: 0x400000,
+        entry_point: NESTED,
+        code_memory: 0x401000..0x402000,
+        ..Default::default()
+    });
+    state.mem.reserve("code".into(), 0x401000, 0x1000);
+
+    // LEAF: xor eax, eax; ret
+    let c_leaf = asm(LEAF, |a| {
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    // NESTED: outer loop -> inner loop -> call LEAF -> inner back -> outer back -> ret
+    let c_nested = asm(NESTED, |a| {
+        let (mut outer, mut inner) = (a.create_label(), a.create_label());
+        a.mov(ebx, 3)?;
+        a.set_label(&mut outer)?;
+        a.mov(ecx, 2)?;
+        a.set_label(&mut inner)?;
+        a.call(LEAF as u64)?;
+        a.dec(ecx)?;
+        a.jnz(inner)?;
+        a.dec(ebx)?;
+        a.jnz(outer)?;
+        a.ret()
+    });
+    // NO_CALL_LOOP: loop without any calls -> no loop header needed for Wasm depth refusal.
+    let c_nocall = asm(NO_CALL_LOOP, |a| {
+        let mut lp = a.create_label();
+        a.mov(ecx, 5)?;
+        a.set_label(&mut lp)?;
+        a.inc(eax)?;
+        a.dec(ecx)?;
+        a.jnz(lp)?;
+        a.ret()
+    });
+    // SELF_REC: self-recursive -> keeps return address of recursive call.
+    let c_self = asm(SELF_REC, |a| {
+        let mut done = a.create_label();
+        a.test(ecx, ecx)?;
+        a.jz(done)?;
+        a.dec(ecx)?;
+        a.call(SELF_REC as u64)?;
+        a.inc(eax)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    // MUT_A <-> MUT_B: mutually recursive SCC -> both keep their call return addresses.
+    let c_mut_a = asm(MUT_A, |a| {
+        let mut done = a.create_label();
+        a.test(ecx, ecx)?;
+        a.jz(done)?;
+        a.dec(ecx)?;
+        a.call(MUT_B as u64)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    let c_mut_b = asm(MUT_B, |a| {
+        let mut done = a.create_label();
+        a.test(ecx, ecx)?;
+        a.jz(done)?;
+        a.dec(ecx)?;
+        a.call(MUT_A as u64)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+
+    for (addr, bytes) in [
+        (LEAF, &c_leaf),
+        (NESTED, &c_nested),
+        (NO_CALL_LOOP, &c_nocall),
+        (SELF_REC, &c_self),
+        (MUT_A, &c_mut_a),
+        (MUT_B, &c_mut_b),
+    ] {
+        state.mem.write_bytes(addr, bytes);
+    }
+    state.gather(Gather {
+        entry_points: [LEAF, NESTED, NO_CALL_LOOP, SELF_REC, MUT_A, MUT_B]
+            .into_iter()
+            .map(|a| EntryPoint::Single(IP::Flat(a)))
+            .collect(),
+        ..Default::default()
+    });
+
+    let part = func::partition(&state.blocks, &state.jump_targets, NESTED, &[]);
+    let native = Kept::new(
+        &part,
+        &state.blocks,
+        &[],
+        &std::collections::HashMap::new(),
+        false,
+        &|_, _| kept::Leaves::No,
+    );
+    // Native keeps ONLY function starts here!
+    for f in [LEAF, NESTED, NO_CALL_LOOP, SELF_REC, MUT_A, MUT_B] {
+        assert_eq!(
+            native.list(f),
+            [f],
+            "native must keep only start for {f:#x}"
+        );
+    }
+
+    let wasm = native.for_wasm(&part, &state.blocks);
+    // 1. NESTED: keeps start + ONLY the outermost loop header (NOT inner loop header, NOT call ret).
+    let nested_blocks: Vec<u32> = part
+        .funcs
+        .iter()
+        .find(|f| f.entry == NESTED)
+        .unwrap()
+        .blocks
+        .iter()
+        .copied()
+        .collect();
+    // Block order: [NESTED (mov ebx,3), outer (mov ecx,2), inner (call LEAF), after_call (dec ecx; jnz inner), after_inner (dec ebx; jnz outer), ret]
+    assert!(nested_blocks.len() >= 5, "{nested_blocks:x?}");
+    let outer_head = nested_blocks[1];
+    let inner_head = nested_blocks[2];
+    let call_ret = nested_blocks[3];
+    assert_eq!(
+        wasm.why(outer_head) & kept::LOOP,
+        kept::LOOP,
+        "outermost loop header must be kept on wasm"
+    );
+    assert!(
+        !wasm.keeps(inner_head),
+        "inner loop header {inner_head:#x} must NOT be kept on wasm: {:x?}",
+        wasm.list(NESTED)
+    );
+    assert!(
+        !wasm.keeps(call_ret),
+        "non-recursive call return {call_ret:#x} must NOT be kept on wasm"
+    );
+
+    // 2. NO_CALL_LOOP: loop without calls keeps ONLY start.
+    assert_eq!(wasm.list(NO_CALL_LOOP), [NO_CALL_LOOP]);
+
+    // 3. SELF_REC, MUT_A, MUT_B: recursive functions keep their call return addresses!
+    for rec in [SELF_REC, MUT_A, MUT_B] {
+        let rets: Vec<u32> = wasm
+            .list(rec)
+            .iter()
+            .copied()
+            .filter(|&a| wasm.why(a) & kept::RETURN != 0)
+            .collect();
+        assert_eq!(
+            rets.len(),
+            1,
+            "recursive function {rec:#x} must keep its call return address: {:x?}",
+            wasm.list(rec)
+        );
+    }
+}

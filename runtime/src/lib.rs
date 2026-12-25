@@ -207,6 +207,15 @@ pub fn unknown_block(addr: u32) -> Cont {
     );
 }
 
+/// Unwind payload carrying a guest `JUMP` target across intervening Rust callback frames
+/// (e.g. `longjmp` or C++/SEH throw out of `qsort`, `WndProc`, or a timer callback) so that
+/// locks and RAII guards drop cleanly and the outer compiled caller's runtime stub receives
+/// `EXIT_JUMP | target` with its host frame still live.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct CallbackJump {
+    pub target: u32,
+}
+
 impl Context {
     /// Call an x86 stdcall function, only returning once the function returns.
     pub fn call32_x86(&mut self, f: Cont, args: Vec<u32>) {
@@ -278,6 +287,17 @@ impl Context {
     }
 
     pub fn cpu_loop(&mut self, mut f: Cont, target_esp: u32) {
+        struct StackTopGuard(*mut u32, u32);
+        impl Drop for StackTopGuard {
+            fn drop(&mut self) {
+                unsafe { *self.0 = self.1 };
+            }
+        }
+        let prev_top = self.stack_top;
+        if self.stack_top == 0 {
+            self.stack_top = target_esp;
+        }
+        let _top_guard = StackTopGuard(&raw mut self.stack_top, prev_top);
         let _guest = interrupt::guest_run();
         code_epoch::bump(code_epoch::Site::Enter);
         let mut i = 0;
@@ -289,14 +309,88 @@ impl Context {
             if self.terminating {
                 break;
             }
-            if self.in_attention && self.unwinding && {
-                let d = self.cpu.regs.esp.wrapping_sub(target_esp);
-                d > 0 && d < (4 << 20)
-            } {
-                self.redirect = f.1;
-                break;
+            if self.unwinding && f.1 != RETURN_FROM_X86_ADDR32 {
+                let check_sp = if self.jump_frame != 0 {
+                    self.jump_frame
+                } else {
+                    self.cpu.regs.esp
+                };
+                let above = check_sp.wrapping_sub(target_esp);
+                let span = if self.stack_top >= target_esp {
+                    self.stack_top.wrapping_sub(target_esp)
+                } else {
+                    4 << 20
+                };
+                let leaves_callback = if self.in_attention {
+                    (above > 0 && above <= span) || (self.jump_frame != 0 && above <= span)
+                } else {
+                    above <= span
+                };
+                if leaves_callback {
+                    #[cfg(not(target_family = "wasm"))]
+                    if self.callback_unwind_depth > 0 {
+                        self.unwinding = false;
+                        self.jumped = false;
+                        std::panic::resume_unwind(Box::new(CallbackJump { target: f.1 }));
+                    }
+                    if self.in_attention {
+                        self.redirect = f.1;
+                        break;
+                    }
+                }
             }
         }
+    }
+
+    /// Run an exception handler (VEH, SEH frame handler, or C++ catch funclet) nested on top of
+    /// live compiled frames. Returns `Ok(())` when the handler returns normally to
+    /// `RETURN_FROM_X86_ADDR32` at `target_esp`, or `Err(target)` when it transfers control
+    /// non-locally (`__except`, C++ catch continuation, `longjmp`, or thread termination).
+    pub fn call_seh_handler(&mut self, mut f: Cont, args: &[u32]) -> Result<(), u32> {
+        let target_esp = self.cpu.regs.esp;
+        for &arg in args.iter().rev() {
+            self.push32(arg);
+        }
+        self.push32(RETURN_FROM_X86_ADDR32);
+        let _guest = interrupt::guest_run();
+        code_epoch::bump(code_epoch::Site::Enter);
+        let mut i = 0;
+        while self.cpu.regs.esp != target_esp {
+            self.recent[i] = f.0;
+            i = (i + 1) % self.recent.len();
+            self.cont_pc = f.1;
+            f = f.0(self);
+            if self.terminating {
+                return Err(f.1);
+            }
+            if self.redirect != 0 {
+                let target = std::mem::take(&mut self.redirect);
+                self.unwinding = false;
+                self.jumped = false;
+                return Err(target);
+            }
+            if f.1 != RETURN_FROM_X86_ADDR32 {
+                let check_sp = if self.jump_frame != 0 {
+                    self.jump_frame
+                } else {
+                    self.cpu.regs.esp
+                };
+                let above = check_sp.wrapping_sub(target_esp);
+                let span = if self.stack_top >= target_esp {
+                    self.stack_top.wrapping_sub(target_esp)
+                } else {
+                    4 << 20
+                };
+                if (self.unwinding && (self.jumped || above <= span))
+                    || (above > 0 && above <= span)
+                {
+                    self.unwinding = false;
+                    self.jumped = false;
+                    return Err(f.1);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The ContFn for every function-mode Cont: run the translated function containing
@@ -304,6 +398,7 @@ impl Context {
     pub fn enter_func(&mut self) -> Cont {
         let pc = self.cont_pc;
         self.unwinding = false;
+        self.jumped = false;
         if self.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
             let w = interrupt::serve_attention(self, pc);
             if w != 0 {

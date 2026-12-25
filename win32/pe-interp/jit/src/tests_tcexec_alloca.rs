@@ -4,7 +4,7 @@
 //! at depth-bound refusals / longjmp / traps, near-misses that must stay in guest `%mem`, and
 //! Wasm32 codegen + execution checks (`tcexec_wasm.sh tests_tcexec_alloca`).
 
-use crate::calls::WASM32;
+use crate::calls::{WASM32, X86_64_CHECKED};
 use crate::facts::frame::{Around, Frame};
 use crate::facts::{self, Options};
 use crate::ir::Region;
@@ -54,11 +54,12 @@ fn build_regions(funs: &[Body]) -> (Context, Vec<Region>) {
     (ctx, regions)
 }
 
-fn link_alloca(
+fn link_alloca_row(
     name: &str,
     funs: &[Body],
     facts: BodyFacts,
     skip: &dyn Fn(u32) -> bool,
+    checked: bool,
 ) -> Option<(Linked, Vec<String>)> {
     let (ctx, regions) = build_regions(funs);
     let set = analyze_frames(&regions, skip);
@@ -80,12 +81,24 @@ fn link_alloca(
         &BTreeSet::new(),
         |pc| pc,
         |p| {
+            if checked {
+                p.registers = Some(&X86_64_CHECKED);
+            }
             p.frames = Some(set);
             p.addresses = Addresses::Flat;
             p.bodies = plan.bodies;
         },
     )?;
     Some((linked, wasm_text))
+}
+
+fn link_alloca(
+    name: &str,
+    funs: &[Body],
+    facts: BodyFacts,
+    skip: &dyn Fn(u32) -> bool,
+) -> Option<(Linked, Vec<String>)> {
+    link_alloca_row(name, funs, facts, skip, false)
 }
 
 fn opt_body(l: &Linked, k: usize) -> String {
@@ -293,8 +306,13 @@ fn refused_call_depth_bound_materializes_frame() {
         a.pop(ebp)?;
         a.ret()
     };
-    let Some((mut l, wasm)) = link_alloca("alloca_depth", &[rec], BodyFacts::default(), &|_| false)
-    else {
+    let Some((mut l, wasm)) = link_alloca_row(
+        "alloca_depth",
+        &[rec],
+        BodyFacts::default(),
+        &|_| false,
+        true,
+    ) else {
         return;
     };
     assert!(l.text[0].contains("%fslot_1 = alloca i32"), "{}", l.text[0]);
@@ -447,11 +465,12 @@ fn conditional_init_and_trap_materialization() {
         a.add(eax, 9)?;
         a.ret()
     };
-    let Some((mut l, wasm)) = link_alloca(
+    let Some((mut l, wasm)) = link_alloca_row(
         "alloca_cond_init",
         &[f, leaf],
         BodyFacts::default(),
         &|_| false,
+        true,
     ) else {
         return;
     };

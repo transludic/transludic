@@ -295,8 +295,8 @@ fn div() -> String {
         DivMode::Resume => "[1, 0]".to_string(),
         DivMode::Push => "[2, 0]".to_string(),
         DivMode::Unwind(to) => format!("[3, {to}]"),
-        // The handler swaps the program's functions: the test's own, not in the dump.
-        DivMode::Rebind => "null".to_string(),
+        // The handler swaps the program's functions or runs a custom native hook.
+        DivMode::Rebind | DivMode::Custom(_) => "null".to_string(),
     }
 }
 

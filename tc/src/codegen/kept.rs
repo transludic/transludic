@@ -57,7 +57,8 @@ pub const TAKEN: u8 = 8;
 pub const WHOLE: u8 = 16;
 pub const LOOP: u8 = 32;
 pub const STEP: u8 = 64;
-const REASONS: [(u8, char); 7] = [
+pub const SETJMP: u8 = 128;
+const REASONS: [(u8, char); 8] = [
     (START, 's'),
     (RETURN, 'r'),
     (OUTSIDE, 'o'),
@@ -65,6 +66,7 @@ const REASONS: [(u8, char); 7] = [
     (WHOLE, 'w'),
     (LOOP, 'l'),
     (STEP, 'i'),
+    (SETJMP, 'j'),
 ];
 
 /// Whether a function leaves its compiled code at an instruction.
@@ -92,6 +94,8 @@ pub struct Stats {
     pub loops: usize,
     /// Where interpreter steps lead.
     pub steps: usize,
+    /// Return addresses of `setjmp` calls (imports and dataflow-proved linked-in `setjmp`).
+    pub setjmp: usize,
     /// Functions with an unresolved indirect jump, and the blocks kept for that alone.
     pub whole_funcs: usize,
     pub whole_only: usize,
@@ -99,6 +103,7 @@ pub struct Stats {
     pub single: usize,
 }
 
+#[derive(Clone)]
 pub struct Kept {
     /// Kept block -> reasons.
     why: BTreeMap<u32, u8>,
@@ -160,8 +165,23 @@ impl Kept {
                 graph.insert(b, succ);
                 let at = last.ip.to_addr();
                 match last.iced.flow_control() {
-                    FlowControl::Call | FlowControl::IndirectCall if returns => {
-                        *why.entry(last.next_ip().to_addr()).or_default() |= RETURN;
+                    FlowControl::Call | FlowControl::IndirectCall => {
+                        let next = last.next_ip().to_addr();
+                        if returns {
+                            *why.entry(next).or_default() |= RETURN;
+                        }
+                        let is_setjmp_import =
+                            last.hint.as_deref().is_some_and(func::returns_twice)
+                                || (last.iced.flow_control() == FlowControl::Call && {
+                                    let t = last.iced.near_branch32();
+                                    matches!(
+                                        func::resolve_call(blocks, t),
+                                        CallTarget::Builtin(name) if func::returns_twice(name)
+                                    )
+                                });
+                        if is_setjmp_import {
+                            *why.entry(next).or_default() |= SETJMP;
+                        }
                     }
                     FlowControl::Interrupt if last.iced.mnemonic() == Mnemonic::Int => {
                         *why.entry(last.next_ip().to_addr()).or_default() |= RETURN;
@@ -204,6 +224,129 @@ impl Kept {
         Self::finish(part, why, part.funcs.len())
     }
 
+    /// Add return addresses of direct calls targeting any callee in `callees` (e.g., dataflow-
+    /// proved linked-in `setjmp` or stack-switching callees) with `reason` (e.g. `SETJMP` or
+    /// `RETURN`). Returns the number of newly added entry blocks.
+    pub fn add_return_sites(
+        &mut self,
+        part: &Partition,
+        blocks: &HashMap<u32, Block>,
+        callees: &BTreeSet<u32>,
+        reason: u8,
+    ) -> usize {
+        if callees.is_empty() {
+            return 0;
+        }
+        let before = self.why.len();
+        let mut changed = false;
+        for f in &part.funcs {
+            for &b in &f.blocks {
+                let Some(ins) = blocks.get(&b).and_then(func::instrs) else {
+                    continue;
+                };
+                let Some(last) = ins.last() else { continue };
+                if last.iced.flow_control() != FlowControl::Call {
+                    continue;
+                }
+                let raw = last.iced.near_branch32();
+                let hit = callees.contains(&raw)
+                    || matches!(
+                        func::resolve_call(blocks, raw),
+                        CallTarget::Code(t) if callees.contains(&t)
+                    );
+                if hit {
+                    let next = last.next_ip().to_addr();
+                    if part.owner.contains_key(&next) {
+                        let e = self.why.entry(next).or_default();
+                        if *e & reason == 0 {
+                            *e |= reason;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            let whole = self.stats.whole_funcs;
+            let why = std::mem::take(&mut self.why);
+            *self = Self::finish(part, why, whole);
+        }
+        self.why.len().saturating_sub(before)
+    }
+
+    /// Build the Wasm32 / depth-checked entry list from this native `Kept` (design2-03-code-size
+    /// §3): in addition to every native entry, keeps:
+    /// 1. Outermost loop headers of every function that contains a call (so a depth refusal never
+    ///    drops a main loop permanently into the interpreter, without adding multi-entry inner
+    ///    loops).
+    /// 2. Return addresses of recursive functions (call-graph SCCs of size > 1 or self-recursive),
+    ///    so refused frames of recursive descents re-enter compiled code immediately.
+    pub fn for_wasm(&self, part: &Partition, blocks: &HashMap<u32, Block>) -> Kept {
+        let mut why = self.why.clone();
+        let group = |entry: u32| part.split.get(&entry).copied().unwrap_or(entry);
+        let mut graphs: BTreeMap<u32, BTreeMap<u32, Vec<u32>>> = BTreeMap::new();
+        let mut calls_in: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        let mut has_call: BTreeSet<u32> = BTreeSet::new();
+        let mut ret_sites: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+
+        for f in &part.funcs {
+            let g = group(f.entry);
+            let graph = graphs.entry(g).or_default();
+            for &b in &f.blocks {
+                let Some(ins) = blocks.get(&b).and_then(func::instrs) else {
+                    continue;
+                };
+                let Some(last) = ins.last() else { continue };
+                let (succ, calls) = func::edges(ins, &part.jump_targets);
+                graph.insert(b, succ);
+                for c in calls {
+                    let target = match func::resolve_call(blocks, c) {
+                        CallTarget::Code(t) => t,
+                        _ => c,
+                    };
+                    if let Some(&o) = part.owner.get(&target) {
+                        calls_in.entry(g).or_default().insert(group(o));
+                    }
+                }
+                if matches!(
+                    last.iced.flow_control(),
+                    FlowControl::Call | FlowControl::IndirectCall
+                ) {
+                    has_call.insert(g);
+                    ret_sites
+                        .entry(g)
+                        .or_default()
+                        .push(last.next_ip().to_addr());
+                }
+            }
+        }
+
+        // 1. Outermost loop headers in functions with calls.
+        for g in &has_call {
+            if let Some(graph) = graphs.get(g) {
+                for h in outermost_loop_heads(*g, graph) {
+                    if part.owner.contains_key(&h) {
+                        *why.entry(h).or_default() |= LOOP;
+                    }
+                }
+            }
+        }
+
+        // 2. Return addresses of recursive functions (self-recursive or multi-node call SCC).
+        for g in recursive_groups(&calls_in) {
+            if let Some(sites) = ret_sites.get(&g) {
+                for &next in sites {
+                    if part.owner.contains_key(&next) {
+                        *why.entry(next).or_default() |= RETURN;
+                    }
+                }
+            }
+        }
+
+        why.retain(|a, _| part.owner.contains_key(a));
+        Self::finish(part, why, self.stats.whole_funcs)
+    }
+
     fn finish(part: &Partition, mut why: BTreeMap<u32, u8>, whole_funcs: usize) -> Kept {
         let mut lists: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         for f in &part.funcs {
@@ -227,6 +370,7 @@ impl Kept {
             taken: count(TAKEN),
             loops: count(LOOP),
             steps: count(STEP),
+            setjmp: count(SETJMP),
             whole_funcs,
             whole_only: why.values().filter(|&&w| w == WHOLE).count(),
             single: lists.values().filter(|l| l.len() == 1).count(),
@@ -368,4 +512,241 @@ fn loop_heads(entry: u32, graph: &BTreeMap<u32, Vec<u32>>) -> Vec<u32> {
         }
     }
     heads.into_iter().collect()
+}
+
+/// Outermost loop headers of a function's CFG (`entry`, `graph`), for Wasm32 depth-refusal
+/// recovery without turning inner loops into multi-entry loops:
+/// - Computes dominators over nodes reachable from `entry` to find natural loops `(u -> h)`
+///   where `h` dominates `u`, and collects each header's natural loop body.
+/// - Also includes any irreducible cycle back-edge header discovered by DFS.
+/// - Drops any loop header `h` strictly contained in the loop body of another header `h2`.
+fn outermost_loop_heads(entry: u32, graph: &BTreeMap<u32, Vec<u32>>) -> Vec<u32> {
+    if !graph.contains_key(&entry) {
+        return Vec::new();
+    }
+    // 1. Collect reachable nodes in reverse postorder (RPO) from `entry`.
+    let mut visited: HashMap<u32, bool> = HashMap::new();
+    let mut postorder: Vec<u32> = Vec::new();
+    let mut dfs_back: BTreeSet<u32> = BTreeSet::new();
+    let mut stack: Vec<(u32, usize)> = vec![(entry, 0)];
+    visited.insert(entry, true);
+    while let Some((u, k)) = stack.last_mut() {
+        let u = *u;
+        let Some(&v) = graph.get(&u).and_then(|s| s.get(*k)) else {
+            visited.insert(u, false);
+            postorder.push(u);
+            stack.pop();
+            continue;
+        };
+        *k += 1;
+        match visited.get(&v) {
+            Some(true) => {
+                dfs_back.insert(v);
+            }
+            Some(false) => {}
+            None if graph.contains_key(&v) => {
+                visited.insert(v, true);
+                stack.push((v, 0));
+            }
+            None => {}
+        }
+    }
+    if dfs_back.is_empty() {
+        return Vec::new();
+    }
+    postorder.reverse();
+    let rpo = postorder;
+    let n = rpo.len();
+    let idx: HashMap<u32, usize> = rpo.iter().enumerate().map(|(i, &pc)| (pc, i)).collect();
+
+    // Build internal predecessor and successor lists in RPO index space.
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (ui, &u) in rpo.iter().enumerate() {
+        if let Some(s) = graph.get(&u) {
+            for &v in s {
+                if let Some(&vi) = idx.get(&v) {
+                    succs[ui].push(vi);
+                    preds[vi].push(ui);
+                }
+            }
+        }
+    }
+
+    // 2. Cooper-Harvey-Kennedy immediate dominators.
+    let mut idom: Vec<Option<usize>> = vec![None; n];
+    idom[0] = Some(0);
+    let intersect = |mut a: usize, mut b: usize, idom: &[Option<usize>]| -> usize {
+        while a != b {
+            while a > b {
+                a = idom[a].unwrap();
+            }
+            while b > a {
+                b = idom[b].unwrap();
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in 1..n {
+            let mut new_idom = None;
+            for &p in &preds[b] {
+                if idom[p].is_some() {
+                    new_idom = Some(match new_idom {
+                        None => p,
+                        Some(cur) => intersect(p, cur, &idom),
+                    });
+                }
+            }
+            if new_idom != idom[b] {
+                idom[b] = new_idom;
+                changed = true;
+            }
+        }
+    }
+    let dominates = |h: usize, mut u: usize| -> bool {
+        loop {
+            if u == h {
+                return true;
+            }
+            if u == 0 {
+                return false;
+            }
+            let Some(p) = idom[u] else {
+                return false;
+            };
+            if p == u {
+                return false;
+            }
+            u = p;
+        }
+    };
+
+    // 3. Natural loop bodies for every back edge (u -> h) where h dominates u.
+    let mut bodies: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for u in 0..n {
+        for &h in &succs[u] {
+            if dominates(h, u) {
+                let body = bodies.entry(h).or_default();
+                body.insert(h);
+                if body.insert(u) {
+                    let mut work = vec![u];
+                    while let Some(cur) = work.pop() {
+                        for &p in &preds[cur] {
+                            if body.insert(p) {
+                                work.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Include any irreducible cycle header found by DFS that wasn't a natural dominator header.
+    let mut all_headers: BTreeSet<usize> = bodies.keys().copied().collect();
+    for pc in dfs_back {
+        if let Some(&hi) = idx.get(&pc) {
+            all_headers.insert(hi);
+        }
+    }
+
+    // 4. Keep only outermost headers: drop `h` if contained in another header `h2`'s loop body
+    //    (unless mutually contained, in which case keep the one with smaller RPO index).
+    let mut out = Vec::new();
+    for &h in &all_headers {
+        let nested = bodies.iter().any(|(&h2, body)| {
+            h2 != h
+                && body.contains(&h)
+                && (!bodies.get(&h).is_some_and(|b| b.contains(&h2)) || h2 < h)
+        });
+        if !nested {
+            out.push(rpo[h]);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Whole function groups belonging to a direct call-graph cycle (SCC of size > 1 or self-edge),
+/// via Tarjan's SCC algorithm.
+fn recursive_groups(calls_in: &BTreeMap<u32, BTreeSet<u32>>) -> BTreeSet<u32> {
+    let mut index = 0usize;
+    let mut indices: HashMap<u32, usize> = HashMap::new();
+    let mut lowlink: HashMap<u32, usize> = HashMap::new();
+    let mut on_stack: BTreeSet<u32> = BTreeSet::new();
+    let mut stack: Vec<u32> = Vec::new();
+    let mut recursive: BTreeSet<u32> = BTreeSet::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn strongconnect(
+        v: u32,
+        calls_in: &BTreeMap<u32, BTreeSet<u32>>,
+        index: &mut usize,
+        indices: &mut HashMap<u32, usize>,
+        lowlink: &mut HashMap<u32, usize>,
+        on_stack: &mut BTreeSet<u32>,
+        stack: &mut Vec<u32>,
+        recursive: &mut BTreeSet<u32>,
+    ) {
+        let cur = *index;
+        *index += 1;
+        indices.insert(v, cur);
+        lowlink.insert(v, cur);
+        stack.push(v);
+        on_stack.insert(v);
+
+        if let Some(callees) = calls_in.get(&v) {
+            for &w in callees {
+                if !indices.contains_key(&w) {
+                    strongconnect(
+                        w, calls_in, index, indices, lowlink, on_stack, stack, recursive,
+                    );
+                    let lw = lowlink[&w];
+                    let lv = lowlink.get_mut(&v).unwrap();
+                    if lw < *lv {
+                        *lv = lw;
+                    }
+                } else if on_stack.contains(&w) {
+                    let iw = indices[&w];
+                    let lv = lowlink.get_mut(&v).unwrap();
+                    if iw < *lv {
+                        *lv = iw;
+                    }
+                }
+            }
+        }
+
+        if lowlink[&v] == indices[&v] {
+            let mut scc = Vec::new();
+            while let Some(w) = stack.pop() {
+                on_stack.remove(&w);
+                scc.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            if scc.len() > 1 || calls_in.get(&v).is_some_and(|c| c.contains(&v)) {
+                recursive.extend(scc);
+            }
+        }
+    }
+
+    for &v in calls_in.keys() {
+        if !indices.contains_key(&v) {
+            strongconnect(
+                v,
+                calls_in,
+                &mut index,
+                &mut indices,
+                &mut lowlink,
+                &mut on_stack,
+                &mut stack,
+                &mut recursive,
+            );
+        }
+    }
+    recursive
 }

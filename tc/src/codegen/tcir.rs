@@ -14,7 +14,7 @@
 //! TC_IR_PE_FLAGS=abi opts into Rust mode's PE calling convention. Only use
 //! it for programs that do not pass flags across normal calls and returns.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use anyhow::Result;
@@ -23,7 +23,7 @@ use iced_x86::{FlowControl, Mnemonic};
 use super::CodeGen;
 use super::func::{self, Func, Partition};
 use crate::layout::{Layout, LayoutModule};
-use crate::{Block, IP, Module, front, ir, llvm, write_if_changed};
+use crate::{Block, IP, front, ir, llvm, write_if_changed};
 
 /// The functions TC_IR / TC_IR_SKIP pick.
 #[derive(Default)]
@@ -1516,7 +1516,12 @@ impl CodeGen<'_> {
         }
         let checked = plan.targets();
         let kept = self.kept.as_ref();
+        let wasm_kept = self.wasm_kept.as_ref().or(kept);
         plan.kept = kept.map(|k| {
+            let list = |f: &Func| (f.entry, k.list(f.entry).iter().copied().collect());
+            part.funcs.iter().map(list).collect()
+        });
+        plan.kept_wasm = self.wasm_kept.as_ref().map(|k| {
             let list = |f: &Func| (f.entry, k.list(f.entry).iter().copied().collect());
             part.funcs.iter().map(list).collect()
         });
@@ -1534,20 +1539,43 @@ impl CodeGen<'_> {
             }
         }
         if plan.registers.is_some() {
-            plan.bodies.poll_entries = Some(llvm::compute_cycle_cuts(
-                &ir.regions,
+            let cuts = llvm::compute_cycle_cuts(&ir.regions, (!hints.is_empty()).then_some(&hints));
+            let normal_ret = plan
+                .bodies
+                .normal_ret
+                .clone()
+                .unwrap_or_else(|| llvm::prove_normal_returns(ir.regions.iter()));
+            let closed = llvm::prove_closed_callees(
+                ir.regions.iter(),
+                &normal_ret,
+                &cuts,
                 (!hints.is_empty()).then_some(&hints),
-            ));
+                &crate::calls::X86_64,
+                &available,
+            );
+            let no_ret_addr = llvm::prove_unread_ret_addr(ir.regions.iter(), &closed);
+            plan.bodies.poll_entries = Some(cuts);
+            plan.bodies.closed = Some(closed);
+            plan.bodies.no_ret_addr = Some(no_ret_addr);
         }
         // A constant pc handed out that is no entry: a gap in kept.rs's rules, found here and
         // not when a player gets there.
         let gaps = std::cell::RefCell::new(std::collections::BTreeSet::new());
-        let need = |pc: u32| {
-            if let Some(Err(e)) = kept.map(|k| k.need(part, pc)) {
+        let need_for = |k: Option<&super::kept::Kept>, pc: u32| {
+            if let Some(Err(e)) = k.map(|k| k.need(part, pc)) {
                 gaps.borrow_mut().insert(e);
             }
         };
+        let need = |pc: u32| need_for(kept, pc);
         if let Some(k) = kept {
+            for r in &ir.regions {
+                let cases = r.entries.iter().map(|e| e.0).collect();
+                if let Err(e) = k.need_all(r.pc, &cases) {
+                    gaps.borrow_mut().insert(e);
+                }
+            }
+        }
+        if let Some(k) = self.wasm_kept.as_ref() {
             for r in &ir.regions {
                 let cases = r.entries.iter().map(|e| e.0).collect();
                 if let Err(e) = k.need_all(r.pc, &cases) {
@@ -1576,7 +1604,14 @@ impl CodeGen<'_> {
         let mut first_x64: Option<(u32, String, String)> = None;
         let mut first_arm64: Option<(u32, String, String)> = None;
         for (name, ll) in modules(&ir.regions, &resolve, plan) {
-            llvm::handed(&ll).into_iter().for_each(need);
+            let target_kept = if name.ends_with(".ll-x86_64") {
+                kept
+            } else {
+                wasm_kept
+            };
+            llvm::handed(&ll)
+                .into_iter()
+                .for_each(|pc| need_for(target_kept, pc));
             if let Some(stem) = name.strip_suffix(".ll-x86_64")
                 && let Some(hex) = stem.strip_prefix("t_")
                 && let Ok(pc) = u32::from_str_radix(hex, 16)

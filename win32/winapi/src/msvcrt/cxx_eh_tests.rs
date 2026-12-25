@@ -216,15 +216,27 @@ fn typeid_of_null_throws_bad_typeid() {
             ctx.cpu.regs.fs_base = fs;
             ctx.memory.write::<u32>(fs, frame);
             ctx.memory.write::<u32>(frame, 0xffff_ffff);
-            ctx.memory.write::<u32>(frame + 4, 0x1234);
+            ctx.memory
+                .write::<u32>(frame + 4, crate::test_util::CALLBACK_C);
             ctx.push32(0); // the argument
             ctx.push32(crate::test_util::RET);
             ctx.cpu.regs.eip_context = 0x40_1000;
+            let got = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            let g = got.clone();
+            crate::test_util::ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx, addr, a| {
+                    assert_eq!(addr, crate::test_util::CALLBACK_C);
+                    let rec = a[0];
+                    assert_eq!(ctx.memory.read::<u32>(rec), 0xe06d_7363);
+                    g.set(ctx.memory.read::<u32>(rec + 24));
+                    ctx.redirect = 0x1234;
+                }))
+            });
             __RTtypeid_stdcall(&mut ctx);
-            assert_eq!(ctx.redirect, 0x1234, "the first frame's handler runs next");
-            let rec = ctx.memory.read::<u32>(ctx.cpu.regs.esp + 4);
-            assert_eq!(ctx.memory.read::<u32>(rec), 0xe06d_7363);
-            let object = ctx.memory.read::<u32>(rec + 24);
+            crate::test_util::ON_CALLBACK.with(|c| *c.borrow_mut() = None);
+            assert_eq!(ctx.redirect, 0x1234, "final handler transfer redirected");
+            let object = got.get();
+            assert_ne!(object, 0, "handler saw exception object");
             ctx.redirect = 0;
             let what = thiscall(&mut ctx, _what_exception__UBEPBDXZ_stdcall, object, &[]);
             let ti = cdecl(&mut ctx, __RTtypeid_stdcall, &[object]);

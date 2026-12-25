@@ -636,6 +636,40 @@ pub unsafe extern "C-unwind" fn tcir_fpu_image(st: *mut u8, op: u32, addr: u32) 
 ///
 /// # Safety
 /// `st` is the `st` a compiled function was entered with.
+/// Execute a runtime call (`tcir_call`, `tcir_builtin`, `tcir_jump`, `tcir_leave`,
+/// `tcir_attention`) while armed to catch a `CallbackJump` unwind from a nested guest callback.
+/// On wasm32 (where panic=abort), runs `f` directly without `catch_unwind`.
+#[inline]
+fn catch_callback_jump(ctx: &mut Context, f: impl FnOnce(&mut Context) -> u64) -> u64 {
+    #[cfg(target_family = "wasm")]
+    {
+        f(ctx)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        struct DepthGuard(*mut u32);
+        impl Drop for DepthGuard {
+            fn drop(&mut self) {
+                unsafe { *self.0 -= 1 };
+            }
+        }
+        ctx.callback_unwind_depth += 1;
+        let _guard = DepthGuard(&raw mut ctx.callback_unwind_depth);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(ctx))) {
+            Ok(word) => word,
+            Err(payload) => match payload.downcast::<crate::CallbackJump>() {
+                Ok(jump) => {
+                    ctx.unwinding = false;
+                    ctx.jumped = false;
+                    ctx.redirect = 0;
+                    crate::exit_kind::pack(EXIT_JUMP, jump.target)
+                }
+                Err(other) => std::panic::resume_unwind(other),
+            },
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_divide_error(
     st: *mut u8,
@@ -647,7 +681,17 @@ pub unsafe extern "C-unwind" fn tcir_divide_error(
     let ctx = unsafe { ctx_of(st) };
     let r = &ctx.cpu.regs;
     let x = (r.get_ax(), r.get_dx_ax(), r.get_edx_eax());
-    match ctx.divide_error(at, next, y == 0) {
+    let mut handled: Option<u32> = None;
+    let w = catch_callback_jump(ctx, |ctx| {
+        handled = ctx.divide_error(at, next, y == 0);
+        0
+    });
+    if w != 0 {
+        ctx.unwinding = true;
+        ctx.jumped = true;
+        return crate::exit_kind::unpack(w).1;
+    }
+    match handled {
         Some(to) => to,
         None => {
             let size = op & 0xff;
@@ -804,7 +848,8 @@ pub unsafe extern "C-unwind" fn tcir_left(st: *mut u8, pc: u32) -> u64 {
 #[cold]
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_attention(st: *mut u8, pc: u32) -> u64 {
-    crate::interrupt::serve_attention(unsafe { ctx_of(st) }, pc)
+    let ctx = unsafe { ctx_of(st) };
+    catch_callback_jump(ctx, |ctx| crate::interrupt::serve_attention(ctx, pc))
 }
 
 /// The call of `target`, its return address pushed: where a pointer goes, or a Windows
@@ -815,14 +860,16 @@ pub unsafe extern "C-unwind" fn tcir_attention(st: *mut u8, pc: u32) -> u64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_call(st: *mut u8, target: u32) -> u64 {
     let ctx = unsafe { ctx_of(st) };
-    if ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
-        let word = crate::interrupt::serve_attention(ctx, target);
-        if word != 0 {
-            return word;
+    catch_callback_jump(ctx, |ctx| {
+        if ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            let word = crate::interrupt::serve_attention(ctx, target);
+            if word != 0 {
+                return word;
+            }
         }
-    }
-    let pc = ctx.dispatch(target);
-    left(ctx, pc)
+        let pc = ctx.dispatch(target);
+        left(ctx, pc)
+    })
 }
 
 /// Direct Win32 import invocation from a verified IAT call site, bypassing `Context::dispatch`
@@ -835,18 +882,20 @@ pub unsafe extern "C-unwind" fn tcir_call(st: *mut u8, target: u32) -> u64 {
 pub unsafe extern "C-unwind" fn tcir_builtin(st: *mut u8, func: *const u8) -> u64 {
     let ctx = unsafe { ctx_of(st) };
     let func = unsafe { std::mem::transmute::<*const u8, crate::ContFn>(func) };
-    let pc = ctx.run_builtin(func);
-    if !ctx.unwinding
-        && !ctx.terminating
-        && pc != 0
-        && ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0
-    {
-        let word = crate::interrupt::serve_attention(ctx, pc);
-        if word != 0 {
-            return word;
+    catch_callback_jump(ctx, |ctx| {
+        let pc = ctx.run_builtin(func);
+        if !ctx.unwinding
+            && !ctx.terminating
+            && pc != 0
+            && ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0
+        {
+            let word = crate::interrupt::serve_attention(ctx, pc);
+            if word != 0 {
+                return word;
+            }
         }
-    }
-    left(ctx, pc)
+        left(ctx, pc)
+    })
 }
 
 /// The jump to `target`, which has no body the compiled code knows.
@@ -856,14 +905,16 @@ pub unsafe extern "C-unwind" fn tcir_builtin(st: *mut u8, func: *const u8) -> u6
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_jump(st: *mut u8, target: u32) -> u64 {
     let ctx = unsafe { ctx_of(st) };
-    if ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
-        let word = crate::interrupt::serve_attention(ctx, target);
-        if word != 0 {
-            return word;
+    catch_callback_jump(ctx, |ctx| {
+        if ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            let word = crate::interrupt::serve_attention(ctx, target);
+            if word != 0 {
+                return word;
+            }
         }
-    }
-    let pc = ctx.dispatch(target);
-    left(ctx, pc)
+        let pc = ctx.dispatch(target);
+        left(ctx, pc)
+    })
 }
 
 /// Out of a body at `pc` with a `kind` that is the runtime's to deal with: EXIT_TRAP, EXIT_GAP,
@@ -874,16 +925,18 @@ pub unsafe extern "C-unwind" fn tcir_jump(st: *mut u8, target: u32) -> u64 {
 #[cold]
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_leave(st: *mut u8, pc: u32, kind: u32) -> u64 {
-    let word = match kind {
-        EXIT_TRAP => unsafe { tcir_trap(st, pc) },
-        _ => crate::exit_kind::pack(kind, pc),
-    };
-    if crate::exit_kind::unpack(word).0 == EXIT_JUMP {
-        return word;
-    }
     let ctx = unsafe { ctx_of(st) };
-    let pc = finish(ctx, pc, word);
-    left(ctx, pc)
+    catch_callback_jump(ctx, |ctx| {
+        let word = match kind {
+            EXIT_TRAP => unsafe { tcir_trap(st, pc) },
+            _ => crate::exit_kind::pack(kind, pc),
+        };
+        if crate::exit_kind::unpack(word).0 == EXIT_JUMP {
+            return word;
+        }
+        let pc = finish(ctx, pc, word);
+        left(ctx, pc)
+    })
 }
 
 // irops: lock-prefixed read-modify-write (ticket 2421).

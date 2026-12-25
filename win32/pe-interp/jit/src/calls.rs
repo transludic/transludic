@@ -61,6 +61,11 @@ pub struct Row {
     /// false on native x86-64/ARM64 where protected host stacks bound recursion and attention is
     /// polled at loop headers and call-graph cycle cuts.
     pub depth_checked: bool,
+    /// Whether ordinary call return addresses stay enterable in `K` (kept.rs). False on native
+    /// unchecked rows once all 5 unwind paths preserve live outer frames (eliminating ~98% of
+    /// `tm_`), and false on wasm32 (which keeps outermost loop headers and recursive-function
+    /// return entries instead). True only on explicit finite-depth checked rows (`X86_64_CHECKED`).
+    pub resumes_at_returns: bool,
 }
 
 pub const X86_64: Row = Row {
@@ -75,12 +80,14 @@ pub const X86_64: Row = Row {
     features: "",
     abi: None,
     depth_checked: false,
+    resumes_at_returns: false,
 };
 
 /// x86-64 register form with per-call depth counter and refused exits preserved (for finite
 /// `THESEUS_MAX_DEPTH` / `ucdiff` / explicit depth-bound tests).
 pub const X86_64_CHECKED: Row = Row {
     depth_checked: true,
+    resumes_at_returns: true,
     ..X86_64
 };
 
@@ -96,6 +103,7 @@ pub const ARM64: Row = Row {
     features: "",
     abi: None,
     depth_checked: false,
+    resumes_at_returns: false,
 };
 
 pub const WASM32: Row = Row {
@@ -110,6 +118,7 @@ pub const WASM32: Row = Row {
     features: "+multivalue,+tail-call",
     abi: Some("experimental-mv"),
     depth_checked: true,
+    resumes_at_returns: false,
 };
 
 pub const ROWS: [&Row; 3] = [&X86_64, &ARM64, &WASM32];

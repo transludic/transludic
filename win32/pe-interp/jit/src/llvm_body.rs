@@ -56,6 +56,15 @@ pub struct BodyFacts {
     /// Function entries that cut direct call / tail-jump / predicted-call cycles
     /// (`compute_cycle_cuts`). `None`: compute on demand from `by_pc` / the region itself.
     pub poll_entries: Option<BTreeSet<u32>>,
+    /// Non-split primary bodies proved on `!depth_checked` rows to exit ONLY via normal
+    /// `EXIT_RET` returning word `0` (no polls, no traps/div-errors/guards/open calls; all direct
+    /// calls and tail-jumps target closed bodies). `None`: compute on demand.
+    pub closed: Option<BTreeSet<u32>>,
+    /// Subset of `closed` proved NEVER to read, write, or escape `[entry_esp, entry_esp+4)`
+    /// (other than popping it solely for `EXIT_RET`), nor expose it to a nested call's argument
+    /// reads or a tail-jump that reads it. Direct callers may elide the 4-byte return-address
+    /// store (`push_return`). `None`: compute on demand.
+    pub no_ret_addr: Option<BTreeSet<u32>>,
 }
 
 impl BodyFacts {
@@ -520,6 +529,84 @@ impl Lx<'_> {
             return None;
         }
         Some((t, symbol(t)))
+    }
+
+    /// Whether `t` is a direct non-split primary callee provably guaranteed to return word `0`
+    /// on the current target row (no abnormal exit, no attention poll, no depth refusal inside).
+    fn is_closed_callee(&self, t: u32) -> bool {
+        let Some((t, _)) = self.primary_target(Some(t)) else {
+            return false;
+        };
+        let Some(callee) = self.by_pc.and_then(|m| m.get(&t)).copied() else {
+            return false;
+        };
+        if self.row().depth_checked {
+            // On depth-checked rows (wasm32, X86_64_CHECKED), any callee with a call or tail
+            // jump can refuse with EXIT_UNWIND; only pure return-only normal leaves are closed.
+            let normal = if let Some(set) = self.facts.and_then(|f| f.normal_ret.as_ref()) {
+                set.contains(&t)
+            } else if let Some(by_pc) = self.by_pc {
+                prove_normal_returns(by_pc.values().copied()).contains(&t)
+            } else {
+                false
+            };
+            return normal && is_return_only_leaf(callee);
+        }
+        if let Some(set) = self.facts.and_then(|f| f.closed.as_ref()) {
+            return set.contains(&t);
+        }
+        let Some(by_pc) = self.by_pc else {
+            return false;
+        };
+        let normal = match self.facts.and_then(|f| f.normal_ret.as_ref()) {
+            Some(set) => set.clone(),
+            None => prove_normal_returns(by_pc.values().copied()),
+        };
+        let cuts = match self.facts.and_then(|f| f.poll_entries.as_ref()) {
+            Some(set) => set.clone(),
+            None => compute_cycle_cuts(by_pc.values().copied(), self.predicted),
+        };
+        prove_closed_callees(
+            by_pc.values().copied(),
+            &normal,
+            &cuts,
+            self.predicted,
+            self.row(),
+            &|pc| self.owner(pc) == Some(pc),
+        )
+        .contains(&t)
+    }
+
+    /// Whether `t` (already proved `is_closed_callee`) never reads, writes, or escapes its
+    /// return-address slot `[entry_esp, entry_esp+4)` (except solely for `EXIT_RET`), so a
+    /// direct caller may elide storing the 4-byte guest return address.
+    fn is_unread_ret_addr(&self, t: u32) -> bool {
+        if let Some(set) = self.facts.and_then(|f| f.no_ret_addr.as_ref()) {
+            return set.contains(&t);
+        }
+        let Some(by_pc) = self.by_pc else {
+            return false;
+        };
+        let normal = match self.facts.and_then(|f| f.normal_ret.as_ref()) {
+            Some(set) => set.clone(),
+            None => prove_normal_returns(by_pc.values().copied()),
+        };
+        let cuts = match self.facts.and_then(|f| f.poll_entries.as_ref()) {
+            Some(set) => set.clone(),
+            None => compute_cycle_cuts(by_pc.values().copied(), self.predicted),
+        };
+        let closed = match self.facts.and_then(|f| f.closed.as_ref()) {
+            Some(set) => set.clone(),
+            None => prove_closed_callees(
+                by_pc.values().copied(),
+                &normal,
+                &cuts,
+                self.predicted,
+                &crate::calls::X86_64,
+                &|pc| self.owner(pc) == Some(pc),
+            ),
+        };
+        prove_unread_ret_addr(by_pc.values().copied(), &closed).contains(&t)
     }
 
     /// Load ST(0) as the body's f64 result when this function returns an x87 value.
@@ -998,18 +1085,128 @@ impl Lx<'_> {
             kind => {
                 self.store_state(S_FLAGS, &flags);
                 // The interpreter's step in place, or its report and panic; a gap's run.
-                let kind = kind.to_string();
-                let (regs, w) = self.runtime(&regs, "i64", "tcir_leave", &[&pc, &kind]);
+                let kind_s = kind.to_string();
+                let (regs, w) = self.runtime(&regs, "i64", "tcir_leave", &[&pc, &kind_s]);
+                // (4b.5) Stepped instruction (`EXIT_TRAP`): if `tcir_leave` answers
+                // `EXIT_JUMP | x.next` and `x.next` is a kept entry of THIS function, resume in
+                // this function's own body instead of unwinding out to the trampoline.
+                if kind == EXIT_TRAP
+                    && x.next != 0
+                    && self.r.entries.iter().any(|&(e, _)| e == x.next)
+                    && self
+                        .narrow
+                        .is_none_or(|n| n.pc != self.r.pc || n.enter.contains(&x.next))
+                {
+                    let (go_step, pass_step) = (self.fresh("step_go"), self.fresh("step_pass"));
+                    let want = (u64::from(EXIT_JUMP) << 32) | u64::from(x.next);
+                    let _ = writeln!(
+                        self.body,
+                        "  %{go_step}ok = icmp eq i64 {w}, {want}\n  br i1 %{go_step}ok, label %{go_step}, label %{pass_step}, !prof !5"
+                    );
+                    self.label(go_step);
+                    let row = self.row();
+                    let name = if x.next == self.r.pc {
+                        symbol(self.r.pc)
+                    } else if self.frame.has_promoted() || self.internal_mid {
+                        mid_symbol(self.r.pc)
+                    } else {
+                        other_entries(row, self.r.pc)
+                    };
+                    self.resume_in_self(&regs, &(x.next as i32).to_string(), &name);
+                    self.label(pass_step);
+                }
+                if self.facts.is_some_and(|f| f.owner(self.r.pc)) {
+                    self.check_owner_resume(&regs, &w);
+                }
                 self.leave_normalized(&regs, &w);
             }
         }
     }
 
+    /// Resume execution inside this function's own body (`name`, typically `tm_X` or `tr_X`) at
+    /// `pc_val` without unwinding this activation or any outer host frames.
+    fn resume_in_self(&mut self, regs: &Regs, pc_val: &str, name: &str) {
+        let tag = self.fresh("res");
+        let row = self.row();
+        self.use_body(name);
+        if self.r.split || self.is_separate_mid() {
+            self.body += &row.call(
+                &tag,
+                How::Jump,
+                &format!("@{name}"),
+                &call_args(regs, pc_val),
+            );
+        } else {
+            let expected = if self.returns_normal() {
+                let mtag = self.fresh("res_er");
+                let _ = writeln!(
+                    self.body,
+                    "  %{mtag}z = zext i32 %esp to i64\n  %{mtag}p = getelementptr i8, ptr %mem, i64 %{mtag}z\n  %{mtag} = load i32, ptr %{mtag}p, align 1, !tbaa !4"
+                );
+                format!("%{mtag}")
+            } else {
+                "%entry_ret".into()
+            };
+            if self.is_shared_mid() {
+                let (rs, rm) = (self.fresh("res_s"), self.fresh("res_m"));
+                let _ = writeln!(self.body, "  br i1 %at_start, label %{rs}, label %{rm}");
+                self.label(rm);
+                self.body += &row.call(
+                    &format!("{tag}m"),
+                    How::Jump,
+                    &format!("@{name}"),
+                    &call_args(regs, pc_val),
+                );
+                self.label(rs);
+                let (res_regs, res_st, res_mem, res_w) = self.call_body_dyn(name, regs, pc_val);
+                self.leave_normalized_state(&res_regs, &res_st, &res_mem, &res_w, &expected);
+            } else {
+                let (res_regs, res_st, res_mem, res_w) = self.call_body_dyn(name, regs, pc_val);
+                self.leave_normalized_state(&res_regs, &res_st, &res_mem, &res_w, &expected);
+            }
+        }
+    }
+
+    /// Check whether `word` (`EXIT_RET` or `EXIT_JUMP` with target `pc`) belongs to this live
+    /// activation via `@frame_{self.r.pc:x}`. On match, resumes in this function's middle body;
+    /// otherwise leaves the `pass` label current for the caller to propagate upward.
+    fn check_owner_resume(&mut self, regs: &Regs, word: &str) {
+        let tag = self.fresh("own");
+        let pc = self.r.pc;
+        let row = self.row();
+        let name = if self.frame.has_promoted() || self.internal_mid {
+            mid_symbol(pc)
+        } else {
+            other_entries(row, pc)
+        };
+        let _ = writeln!(
+            self.body,
+            "  %{tag}kind = lshr i64 {word}, 32
+  %{tag}pc = trunc i64 {word} to i32
+  %{tag}jump = icmp ule i64 %{tag}kind, {EXIT_JUMP}
+  br i1 %{tag}jump, label %{tag}check, label %{tag}pass
+{tag}check:
+  %{tag}entry = call i64 @frame_{pc:x}(i32 %{tag}pc, i32 {}, i32 {})
+  %{tag}same = icmp eq i64 %{tag}entry, %activation
+  %{tag}known = icmp ne i64 %{tag}entry, -1
+  %{tag}ok = and i1 %{tag}same, %{tag}known
+  br i1 %{tag}ok, label %{tag}resume, label %{tag}pass
+{tag}resume:",
+            regs[ESP], regs[7]
+        );
+        self.resume_in_self(regs, &format!("%{tag}pc"), &name);
+        self.label(format!("{tag}pass"));
+    }
+
     /// Out after a divide error whose handler goes on elsewhere, at `pc`: the state is as the
-    /// handler left it.
+    /// handler left it. If this activation owns `pc` (e.g., `__try/__except` in the same
+    /// function), resume directly in our own middle body instead of unwinding.
     pub(super) fn leave_at(&mut self, pc: &str) {
         let regs = self.load_regs();
         let w = self.ask("i64", "tcir_left", &[pc]);
+        if self.facts.is_some_and(|f| f.owner(self.r.pc)) {
+            self.check_owner_resume(&regs, &w);
+        }
         self.leave_normalized(&regs, &w);
     }
 
@@ -1156,27 +1353,22 @@ impl Lx<'_> {
             );
         }
         self.label(cold);
-        let mut word = match back {
+        let word = match back {
             Back::Body(tag) => {
                 self.body += &row.word(tag);
                 format!("%{tag}w64")
             }
             Back::Zero(w) | Back::Runtime(w) => w.clone(),
         };
-        if call_plan.check_esp.is_some() && !matches!(back, Back::Runtime(_)) {
-            let et = self.fresh("cespw");
-            let _ = writeln!(
-                self.body,
-                "  %{et}z = icmp eq i64 {word}, 0\n  %{et} = select i1 %{et}z, i64 {}, i64 {word}",
-                (u64::from(EXIT_JUMP) << 32) | u64::from(next)
-            );
-            word = format!("%{et}");
-        }
         let tag = self.fresh("po");
         self.carry_rest(carried, &tag);
         let pc = self.r.pc;
         let is_owner = self.facts.is_some_and(|f| f.owner(pc));
-        if self.vmask == 0 && !is_owner && (call_plan.cold_spill.0 | call_plan.cold_spill.1) != 0 {
+        if self.vmask == 0
+            && !is_owner
+            && call_plan.check_esp.is_none()
+            && (call_plan.cold_spill.0 | call_plan.cold_spill.1) != 0
+        {
             const { assert!(EXIT_RET | EXIT_JUMP == EXIT_JUMP && EXIT_UNWIND & EXIT_JUMP != 0) };
             let _ = writeln!(
                 self.body,
@@ -1188,54 +1380,27 @@ impl Lx<'_> {
             return;
         }
         self.materialize_slots(call_plan.cold_spill, &format!("{tag}fs"));
-        if is_owner {
+        // If the callee returned normally to `next` (`here` is true) and only the promoted-frame
+        // ESP check failed, hand off directly to this function's own unpromoted middle body at
+        // `next` instead of unwinding to the trampoline (keeps outer frames live and avoids
+        // requiring `next` in the dispatch map K).
+        if call_plan.check_esp.is_some() {
+            let (mid_go, mid_pass) = (self.fresh("cesp_mid"), self.fresh("cesp_pass"));
+            let _ = writeln!(
+                self.body,
+                "  br i1 {here}, label %{mid_go}, label %{mid_pass}, !prof !19"
+            );
+            self.label(mid_go);
             let name = if self.frame.has_promoted() || self.internal_mid {
                 mid_symbol(pc)
             } else {
                 other_entries(row, pc)
             };
-            let _ = writeln!(
-                self.body,
-                "  %{tag}kind = lshr i64 {word}, 32
-  %{tag}pc = trunc i64 {word} to i32
-  %{tag}jump = icmp ule i64 %{tag}kind, {EXIT_JUMP}
-  br i1 %{tag}jump, label %{tag}check, label %{tag}pass
-{tag}check:
-  %{tag}entry = call i64 @frame_{pc:x}(i32 %{tag}pc, i32 {}, i32 {})
-  %{tag}same = icmp eq i64 %{tag}entry, %activation
-  %{tag}known = icmp ne i64 %{tag}entry, -1
-  %{tag}ok = and i1 %{tag}same, %{tag}known
-  br i1 %{tag}ok, label %{tag}resume, label %{tag}pass
-{tag}resume:",
-                regs[ESP], regs[7]
-            );
-            if self.is_separate_mid() {
-                self.body += &row.call(
-                    &tag,
-                    How::Jump,
-                    &format!("@{name}"),
-                    &call_args(regs, &format!("%{tag}pc")),
-                );
-            } else if self.is_shared_mid() {
-                let (rs, rm) = (self.fresh("res_s"), self.fresh("res_m"));
-                let _ = writeln!(self.body, "  br i1 %at_start, label %{rs}, label %{rm}");
-                self.label(rm);
-                self.body += &row.call(
-                    &format!("{tag}m"),
-                    How::Jump,
-                    &format!("@{name}"),
-                    &call_args(regs, &format!("%{tag}pc")),
-                );
-                self.label(rs);
-                let (res_regs, res_st, res_mem, res_w) =
-                    self.call_body_dyn(&name, regs, &format!("%{tag}pc"));
-                self.leave_normalized_state(&res_regs, &res_st, &res_mem, &res_w, "%entry_ret");
-            } else {
-                let (res_regs, res_st, res_mem, res_w) =
-                    self.call_body_dyn(&name, regs, &format!("%{tag}pc"));
-                self.leave_normalized_state(&res_regs, &res_st, &res_mem, &res_w, "%entry_ret");
-            }
-            self.label(format!("{tag}pass"));
+            self.resume_in_self(regs, &(next as i32).to_string(), &name);
+            self.label(mid_pass);
+        }
+        if is_owner {
+            self.check_owner_resume(regs, &word);
         }
         // A return elsewhere is a jump from here on: no caller further up may take the
         // address for the return of its own callee. EXIT_UNWIND and EXIT_TERMINATE keep bit 0
@@ -1594,14 +1759,23 @@ impl Lx<'_> {
         // address or checking call depth (so both the callee and any refused-call unwind see them).
         self.materialize_slots(call_plan.pre_spill, &format!("{tag}fp"));
         let mut regs = self.regs(&c.exit.state);
-        regs[ESP] = self.push_return(me, c.exit.state[ESP], &regs[ESP], next);
+        let body = target.and_then(|t| self.body_of(t));
+        let closed_callee = body.is_some()
+            && call_plan.check_esp.is_none()
+            && target.is_some_and(|t| self.is_closed_callee(t));
+        let elide_ret_store = closed_callee && target.is_some_and(|t| self.is_unread_ret_addr(t));
+        regs[ESP] = if elide_ret_store {
+            let _ = writeln!(self.body, "  {me}sp = sub i32 {}, 4", regs[ESP]);
+            format!("{me}sp")
+        } else {
+            self.push_return(me, c.exit.state[ESP], &regs[ESP], next)
+        };
         if c.cont.is_some() && self.primary_target(target).is_some() {
             let live = self.call_live(c.exit.at);
             if live != crate::facts::ALL {
                 regs = Self::mask_regs(&regs, live);
             }
         }
-        let body = target.and_then(|t| self.body_of(t));
         // A return-only primary leaf cannot inspect depth, call out, or touch x87 when integer-only.
         let return_leaf = target
             .filter(|&t| body.is_some() && self.owner(t) == Some(t))
@@ -1628,6 +1802,13 @@ impl Lx<'_> {
                 let (run, full) = self.depth_guard(me);
                 // Refused: the trampoline makes the call, with the return address on the stack.
                 self.label(full);
+                if elide_ret_store {
+                    let _ = writeln!(
+                        self.body,
+                        "  {me}rz = zext i32 {} to i64\n  {me}rp = getelementptr i8, ptr %mem, i64 {me}rz\n  store i32 {}, ptr {me}rp, align 1, !tbaa !4",
+                        regs[ESP], next as i32
+                    );
+                }
                 self.carry_rest(carried, &format!("{tag}fo"));
                 self.leave_unwind_spill(&regs, t, call_plan.cold_spill, tag);
                 self.label(run);
@@ -1668,7 +1849,9 @@ impl Lx<'_> {
             let (regs, word) = self.call_runtime(&regs, target, &t);
             (regs, Back::Runtime(word))
         };
-        self.come_back(&regs, &back, next, carried, call_plan);
+        if !closed_callee {
+            self.come_back(&regs, &back, next, carried, call_plan);
+        }
         // The flags of a return a caller reads: the callee stored them.
         let returned = match self.flag_returns {
             None => true,
@@ -2778,6 +2961,42 @@ pub fn prove_normal_returns<'a>(regions: impl IntoIterator<Item = &'a Region>) -
                             );
                             Av::Other
                         }
+                        Op::Store64(addr, vs) => {
+                            check_store_addr(
+                                vals[*addr as usize],
+                                Some(8),
+                                &mut st,
+                                &mut bad,
+                                &mut max_arg,
+                            );
+                            for &v in vs {
+                                check_escape(vals[v as usize], &mut st, &mut bad, &mut max_arg);
+                            }
+                            Av::Other
+                        }
+                        Op::Store128(addr, vs) => {
+                            check_store_addr(
+                                vals[*addr as usize],
+                                Some(16),
+                                &mut st,
+                                &mut bad,
+                                &mut max_arg,
+                            );
+                            for &v in vs {
+                                check_escape(vals[v as usize], &mut st, &mut bad, &mut max_arg);
+                            }
+                            Av::Other
+                        }
+                        Op::X87(X87::StoreF64(addr)) => {
+                            check_store_addr(
+                                vals[*addr as usize],
+                                Some(8),
+                                &mut st,
+                                &mut bad,
+                                &mut max_arg,
+                            );
+                            Av::Other
+                        }
                         Op::MaskMov { addr, .. } => {
                             check_store_addr(
                                 vals[*addr as usize],
@@ -2963,6 +3182,978 @@ pub fn prove_normal_returns<'a>(regions: impl IntoIterator<Item = &'a Region>) -
     sums.into_iter()
         .filter_map(|(pc, s)| matches!(s.clean, Clean::Known(_) | Clean::Varies).then_some(pc))
         .collect()
+}
+
+/// True when every block reachable from `start(r)` has no calls, tail-jumps, traps, divide
+/// errors, guards, polls, spin checks, or barriers, and every exit is `EXIT_RET`.
+fn is_return_only_leaf(r: &Region) -> bool {
+    if r.split || r.dos || r.blocks.is_empty() {
+        return false;
+    }
+    let live = reachable(r, std::iter::once(start(r) as usize));
+    let mut has_ret = false;
+    for (bi, &is_live) in live.iter().enumerate() {
+        if !is_live {
+            continue;
+        }
+        for op in &r.blocks[bi].ops {
+            match op {
+                Op::Call(_)
+                | Op::DivError { .. }
+                | Op::Fallback { .. }
+                | Op::Ext { .. }
+                | Op::Dos { .. }
+                | Op::Spin(_)
+                | Op::Barrier => return false,
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                    if e.poll.is_some() {
+                        return false;
+                    }
+                }
+                Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) => {
+                    if x.kind != EXIT_RET {
+                        return false;
+                    }
+                    has_ret = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    has_ret
+}
+
+/// Prove which non-split lowered primary bodies are **closed** on `row` (`!row.depth_checked`
+/// native targets): when entered at `tr_X`, they can ONLY exit via normal `EXIT_RET` returning
+/// word `0` — never via `EXIT_JUMP`, `EXIT_UNWIND`, `EXIT_TERMINATE`, `EXIT_TRAP`, `EXIT_GAP`,
+/// `EXIT_GUARD`, `DivError`, attention polls, or open/runtime calls. Direct callers may omit
+/// the post-call `icmp eq i64 %word, 0` compare and cold exit edge.
+pub fn prove_closed_callees<'a>(
+    regions: impl IntoIterator<Item = &'a Region>,
+    normal_ret: &BTreeSet<u32>,
+    poll_entries: &BTreeSet<u32>,
+    predicted: Option<&HashMap<u32, Vec<u32>>>,
+    row: &Row,
+    direct: &dyn Fn(u32) -> bool,
+) -> BTreeSet<u32> {
+    let all: Vec<&Region> = regions.into_iter().collect();
+    let by_pc: HashMap<u32, &Region> = all.iter().map(|&r| (r.pc, r)).collect();
+    if row.depth_checked {
+        return all
+            .into_iter()
+            .filter(|r| normal_ret.contains(&r.pc) && direct(r.pc) && is_return_only_leaf(r))
+            .map(|r| r.pc)
+            .collect();
+    }
+    let poll_facts = BodyFacts {
+        poll_entries: Some(poll_entries.clone()),
+        ..BodyFacts::default()
+    };
+    // Start from every locally clean `normal_ret` candidate with zero attention polls, and track
+    // its direct call and tail-jump dependencies.
+    let mut deps: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &r in &all {
+        if !normal_ret.contains(&r.pc) || !direct(r.pc) || r.split || r.dos {
+            continue;
+        }
+        if !poll_blocks(r, Some(&by_pc), Some(&poll_facts), predicted, row, false).is_empty() {
+            continue;
+        }
+        let live = reachable(r, std::iter::once(start(r) as usize));
+        let mut ok = true;
+        let mut out_deps = Vec::new();
+        for (bi, &is_live) in live.iter().enumerate() {
+            if !is_live || !ok {
+                continue;
+            }
+            let ops = &r.blocks[bi].ops;
+            for op in ops {
+                match op {
+                    Op::DivError { .. }
+                    | Op::Fallback { .. }
+                    | Op::Ext { .. }
+                    | Op::Dos { .. }
+                    | Op::Spin(_)
+                    | Op::Barrier => {
+                        ok = false;
+                        break;
+                    }
+                    Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                        if e.poll.is_some() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) => match x.kind {
+                        EXIT_RET => {}
+                        EXIT_JUMP | EXIT_NEXT => {
+                            if let Some(Op::Const(t)) = ops.get(x.pc as usize)
+                                && direct(*t)
+                                && by_pc.contains_key(t)
+                            {
+                                out_deps.push(*t);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    },
+                    Op::Call(c) => {
+                        if c.cont.is_some()
+                            && let Some(Op::Const(t)) = ops.get(c.exit.pc as usize)
+                            && direct(*t)
+                            && by_pc.contains_key(t)
+                        {
+                            out_deps.push(*t);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if ok {
+            deps.insert(r.pc, out_deps);
+        }
+    }
+    // Greatest fixed point: remove any function whose direct call or tail-jump target is not
+    // closed.
+    let mut closed: BTreeSet<u32> = deps.keys().copied().collect();
+    loop {
+        let drop_list: Vec<u32> = closed
+            .iter()
+            .copied()
+            .filter(|pc| !deps[pc].iter().all(|t| closed.contains(t)))
+            .collect();
+        if drop_list.is_empty() {
+            break;
+        }
+        for pc in drop_list {
+            closed.remove(&pc);
+        }
+    }
+    closed
+}
+
+/// True iff op `vi` (an `Op::Load { size: 4, .. }` at `[entry_esp]`) is ONLY ever used as the
+/// `pc` operand of an `EXIT_RET` exit in `ops`, and nowhere else.
+fn used_only_as_ret_pc(ops: &[Op], vi: usize) -> bool {
+    let target = vi as V;
+    let mut seen_ret = false;
+    for op in &ops[vi + 1..] {
+        match op {
+            Op::Br(Target::Out(x)) if x.kind == EXIT_RET => {
+                if x.state.contains(&target) {
+                    return false;
+                }
+                if x.pc == target {
+                    seen_ret = true;
+                }
+            }
+            Op::BrIf(cond, Target::Out(x)) if x.kind == EXIT_RET => {
+                if *cond == target || x.state.contains(&target) {
+                    return false;
+                }
+                if x.pc == target {
+                    seen_ret = true;
+                }
+            }
+            _ => {
+                let mut used = false;
+                inputs(op, |v| used |= v == target);
+                if used {
+                    return false;
+                }
+            }
+        }
+    }
+    seen_ret
+}
+
+/// Prove which **closed** primary bodies NEVER read, write, or escape their return-address slot
+/// `[entry_esp, entry_esp+4)` (other than popping it solely for `EXIT_RET`), nor expose it to
+/// any nested call's stack-argument reads or a tail-jump that reads it. Direct callers of these
+/// functions may elide storing the 4-byte guest return address in `push_return` (still
+/// decrementing `ESP` by 4, and storing the return address on any `depth_checked` refusal path).
+pub fn prove_unread_ret_addr<'a>(
+    regions: impl IntoIterator<Item = &'a Region>,
+    closed: &BTreeSet<u32>,
+) -> BTreeSet<u32> {
+    const EBP: usize = 7;
+    const ESI: usize = 4;
+    const ROUNDS: usize = 40;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Av {
+        Entry(u8, i32),
+        Const(u32),
+        Stack,
+        Other,
+    }
+    impl Av {
+        fn stacky(self) -> bool {
+            matches!(self, Av::Entry(r, _) if r as usize == ESP || r as usize == EBP)
+                || matches!(self, Av::Stack)
+        }
+        fn join(self, other: Av) -> Av {
+            if self == other {
+                self
+            } else if self.stacky() || other.stacky() {
+                Av::Stack
+            } else {
+                Av::Other
+            }
+        }
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct St {
+        regs: [Av; 8],
+        saved_ebp: Option<i32>,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct RSum {
+        reads_ret: bool,
+        max_arg_read: i32,
+        clean: Option<i32>,
+        keeps_ebp: bool,
+    }
+    const UNSAFE: RSum = RSum {
+        reads_ret: true,
+        max_arg_read: i32::MAX,
+        clean: None,
+        keeps_ebp: false,
+    };
+
+    let by_pc: BTreeMap<u32, &Region> = regions
+        .into_iter()
+        .filter(|r| closed.contains(&r.pc))
+        .map(|r| (r.pc, r))
+        .collect();
+    if by_pc.is_empty() {
+        return BTreeSet::new();
+    }
+
+    // Seed with optimistic summary (no return-slot reads, 0 arg reads) and iterate to fixed
+    // point. Because `closed` is strictly acyclic on `!depth_checked`, this converges quickly.
+    let mut sums: BTreeMap<u32, RSum> = by_pc
+        .keys()
+        .map(|&pc| {
+            (
+                pc,
+                RSum {
+                    reads_ret: false,
+                    max_arg_read: 0,
+                    clean: None,
+                    keeps_ebp: true,
+                },
+            )
+        })
+        .collect();
+
+    let check_read =
+        |addr: Av, size: Option<i32>, reads_ret: &mut bool, max_arg: &mut i32| match (addr, size) {
+            (Av::Entry(r, d), Some(n)) if r as usize == ESP => {
+                if let Some(hi) = d.checked_add(n) {
+                    if d < 4 && hi > 0 {
+                        *reads_ret = true;
+                    }
+                    if hi > 4 {
+                        *max_arg = (*max_arg).max(hi);
+                    }
+                } else {
+                    *reads_ret = true;
+                    *max_arg = i32::MAX;
+                }
+            }
+            (a, _) if a.stacky() => {
+                *reads_ret = true;
+                *max_arg = i32::MAX;
+            }
+            _ => {}
+        };
+
+    for round in 0..=ROUNDS {
+        let mut changed = false;
+        let prev = sums.clone();
+        for (&pc, &r) in &by_pc {
+            let entry_b = start(r) as usize;
+            let mut states: Vec<Option<St>> = vec![None; r.blocks.len()];
+            states[entry_b] = Some(St {
+                regs: std::array::from_fn(|k| Av::Entry(k as u8, 0)),
+                saved_ebp: None,
+            });
+            let mut todo = vec![entry_b];
+            let mut reads_ret = false;
+            let mut max_arg = 0i32;
+            let mut clean: Option<Option<i32>> = None; // None=unseen, Some(Some(n))=known, Some(None)=varies
+            let mut keeps_ebp = true;
+            let mut vals: Vec<Av> = Vec::new();
+
+            while let Some(bi) = todo.pop() {
+                let mut st = states[bi].unwrap();
+                let ops = &r.blocks[bi].ops;
+                vals.clear();
+                vals.reserve(ops.len());
+                let push_edge = |to: usize,
+                                 next_st: St,
+                                 states: &mut [Option<St>],
+                                 todo: &mut Vec<usize>| {
+                    match &mut states[to] {
+                        None => {
+                            states[to] = Some(next_st);
+                            todo.push(to);
+                        }
+                        Some(old) => {
+                            let joined = St {
+                                regs: std::array::from_fn(|k| old.regs[k].join(next_st.regs[k])),
+                                saved_ebp: if old.saved_ebp == next_st.saved_ebp {
+                                    old.saved_ebp
+                                } else {
+                                    None
+                                },
+                            };
+                            if joined != *old {
+                                *old = joined;
+                                todo.push(to);
+                            }
+                        }
+                    }
+                };
+
+                for (vi, op) in ops.iter().enumerate() {
+                    let v = match op {
+                        Op::Param(k) if (*k as usize) < 8 => st.regs[*k as usize],
+                        Op::Const(c) => Av::Const(*c),
+                        Op::Bin(Bin::Add, x, y) => match (vals[*x as usize], vals[*y as usize]) {
+                            (Av::Entry(r, d), Av::Const(c)) | (Av::Const(c), Av::Entry(r, d)) => {
+                                Av::Entry(r, d.wrapping_add(c as i32))
+                            }
+                            (Av::Const(a), Av::Const(b)) => Av::Const(a.wrapping_add(b)),
+                            (a, b) if a.stacky() || b.stacky() => Av::Stack,
+                            _ => Av::Other,
+                        },
+                        Op::Bin(Bin::Sub, x, y) => match (vals[*x as usize], vals[*y as usize]) {
+                            (Av::Entry(r, d), Av::Const(c)) => {
+                                Av::Entry(r, d.wrapping_sub(c as i32))
+                            }
+                            (Av::Entry(r1, d1), Av::Entry(r2, d2)) if r1 == r2 => {
+                                Av::Const(d1.wrapping_sub(d2) as u32)
+                            }
+                            (Av::Const(a), Av::Const(b)) => Av::Const(a.wrapping_sub(b)),
+                            (a, _) if a.stacky() => Av::Stack,
+                            _ => Av::Other,
+                        },
+                        Op::Bin(_, x, y) => {
+                            if vals[*x as usize].stacky() || vals[*y as usize].stacky() {
+                                Av::Stack
+                            } else {
+                                Av::Other
+                            }
+                        }
+                        Op::Select(_, x, y) => vals[*x as usize].join(vals[*y as usize]),
+                        Op::Load { size, addr, .. } => {
+                            let a = vals[*addr as usize];
+                            if *size == 4
+                                && a == Av::Entry(ESP as u8, 0)
+                                && used_only_as_ret_pc(ops, vi)
+                            {
+                                // Normal `ret` popping `[entry_esp]`: `leave_normal` omits the
+                                // load, so `[entry_esp]` is never observed.
+                                Av::Other
+                            } else {
+                                check_read(a, Some(*size as i32), &mut reads_ret, &mut max_arg);
+                                match a {
+                                    Av::Entry(r, d)
+                                        if *size == 4
+                                            && r as usize == ESP
+                                            && st.saved_ebp == Some(d) =>
+                                    {
+                                        Av::Entry(EBP as u8, 0)
+                                    }
+                                    _ => Av::Other,
+                                }
+                            }
+                        }
+                        Op::Load64(addr) => {
+                            check_read(vals[*addr as usize], Some(8), &mut reads_ret, &mut max_arg);
+                            Av::Other
+                        }
+                        Op::Load128(addr) => {
+                            check_read(
+                                vals[*addr as usize],
+                                Some(16),
+                                &mut reads_ret,
+                                &mut max_arg,
+                            );
+                            Av::Other
+                        }
+                        Op::X87(
+                            X87::LoadF64(addr)
+                            | X87::Arith(_, _, FSrc::Mem64(addr))
+                            | X87::Com(FSrc::Mem64(addr)),
+                        ) => {
+                            check_read(vals[*addr as usize], Some(8), &mut reads_ret, &mut max_arg);
+                            Av::Other
+                        }
+                        Op::Swap { size, addr, .. }
+                        | Op::Locked { size, addr, .. }
+                        | Op::CmpXchg { size, addr, .. } => {
+                            check_read(
+                                vals[*addr as usize],
+                                Some(*size as i32),
+                                &mut reads_ret,
+                                &mut max_arg,
+                            );
+                            Av::Other
+                        }
+                        Op::CmpXchg8 { addr, .. } => {
+                            check_read(vals[*addr as usize], Some(8), &mut reads_ret, &mut max_arg);
+                            Av::Other
+                        }
+                        Op::RepStr { movs, state, .. } => {
+                            if *movs {
+                                check_read(
+                                    vals[state[ESI] as usize],
+                                    None,
+                                    &mut reads_ret,
+                                    &mut max_arg,
+                                );
+                            }
+                            Av::Other
+                        }
+                        Op::FpuImage(_, addr) => {
+                            check_read(vals[*addr as usize], None, &mut reads_ret, &mut max_arg);
+                            Av::Other
+                        }
+                        Op::Store { size, addr, val } => {
+                            let a = vals[*addr as usize];
+                            let v = vals[*val as usize];
+                            if *size == 4
+                                && matches!(a, Av::Entry(r, d) if r as usize == ESP && d < 0)
+                                && v == Av::Entry(EBP as u8, 0)
+                                && st.saved_ebp.is_none()
+                            {
+                                let Av::Entry(_, d) = a else { unreachable!() };
+                                st.saved_ebp = Some(d);
+                            } else if let Av::Entry(r, d) = a
+                                && r as usize == ESP
+                                && st.saved_ebp.is_some_and(|se| {
+                                    d.checked_add(*size as i32)
+                                        .is_none_or(|hi| d < se.saturating_add(4) && hi > se)
+                                })
+                            {
+                                st.saved_ebp = None;
+                            } else if a.stacky() {
+                                st.saved_ebp = None;
+                            }
+                            Av::Other
+                        }
+                        Op::Store64(addr, _)
+                        | Op::Store128(addr, _)
+                        | Op::X87(X87::StoreF64(addr)) => {
+                            if vals[*addr as usize].stacky() {
+                                st.saved_ebp = None;
+                            }
+                            Av::Other
+                        }
+                        Op::LoadSlot(_) | Op::StoreSlot(..) => {
+                            reads_ret = true;
+                            max_arg = i32::MAX;
+                            Av::Other
+                        }
+                        Op::Call(c) => {
+                            let esp = vals[c.exit.state[ESP] as usize];
+                            let callee = match vals[c.exit.pc as usize] {
+                                Av::Const(t) => prev.get(&t).copied(),
+                                _ => None,
+                            };
+                            if let (Av::Entry(r_sp, d), Some(csum)) = (esp, callee)
+                                && r_sp as usize == ESP
+                                && d <= 0
+                            {
+                                let reach = d.saturating_sub(4).saturating_add(csum.max_arg_read);
+                                if reach > 0 {
+                                    reads_ret = true;
+                                }
+                                if reach > 4 {
+                                    max_arg = max_arg.max(reach);
+                                }
+                                if st.saved_ebp.is_some_and(|se| d > se) {
+                                    st.saved_ebp = None;
+                                }
+                                if let Some(to) = c.cont
+                                    && let Some(n) = csum.clean
+                                {
+                                    let mut regs = [Av::Other; 8];
+                                    regs[ESP] = Av::Entry(ESP as u8, d.wrapping_add(n));
+                                    regs[EBP] = if csum.keeps_ebp {
+                                        vals[c.exit.state[EBP] as usize]
+                                    } else {
+                                        Av::Stack
+                                    };
+                                    push_edge(
+                                        to as usize,
+                                        St {
+                                            regs,
+                                            saved_ebp: st.saved_ebp,
+                                        },
+                                        &mut states,
+                                        &mut todo,
+                                    );
+                                } else if c.cont.is_some() {
+                                    reads_ret = true;
+                                    max_arg = i32::MAX;
+                                }
+                            } else {
+                                reads_ret = true;
+                                max_arg = i32::MAX;
+                            }
+                            Av::Other
+                        }
+                        Op::Br(t) | Op::BrIf(_, t) => {
+                            match t {
+                                Target::Block(e) => {
+                                    let regs = std::array::from_fn(|k| vals[e.args[k] as usize]);
+                                    push_edge(
+                                        e.to as usize,
+                                        St {
+                                            regs,
+                                            saved_ebp: st.saved_ebp,
+                                        },
+                                        &mut states,
+                                        &mut todo,
+                                    );
+                                }
+                                Target::Out(x) => match x.kind {
+                                    EXIT_RET => {
+                                        if let Av::Entry(r_sp, n) = vals[x.state[ESP] as usize]
+                                            && r_sp as usize == ESP
+                                            && n >= 4
+                                        {
+                                            let adj = n - 4;
+                                            clean = match clean {
+                                                None => Some(Some(adj)),
+                                                Some(Some(prev_n)) if prev_n == adj => {
+                                                    Some(Some(prev_n))
+                                                }
+                                                _ => Some(None),
+                                            };
+                                            if vals[x.state[EBP] as usize]
+                                                != Av::Entry(EBP as u8, 0)
+                                            {
+                                                keeps_ebp = false;
+                                            }
+                                        } else {
+                                            reads_ret = true;
+                                            max_arg = i32::MAX;
+                                        }
+                                    }
+                                    EXIT_JUMP | EXIT_NEXT => {
+                                        if let Av::Const(t) = vals[x.pc as usize]
+                                            && vals[x.state[ESP] as usize]
+                                                == Av::Entry(ESP as u8, 0)
+                                            && let Some(&tsum) = prev.get(&t)
+                                        {
+                                            reads_ret |= tsum.reads_ret;
+                                            max_arg = max_arg.max(tsum.max_arg_read);
+                                            clean = match (clean, tsum.clean) {
+                                                (None, Some(n)) => Some(Some(n)),
+                                                (Some(Some(a)), Some(b)) if a == b => Some(Some(a)),
+                                                (c, None) if c.is_none() => None,
+                                                _ => Some(None),
+                                            };
+                                            if !tsum.keeps_ebp
+                                                || vals[x.state[EBP] as usize]
+                                                    != Av::Entry(EBP as u8, 0)
+                                            {
+                                                keeps_ebp = false;
+                                            }
+                                        } else {
+                                            reads_ret = true;
+                                            max_arg = i32::MAX;
+                                        }
+                                    }
+                                    _ => {
+                                        reads_ret = true;
+                                        max_arg = i32::MAX;
+                                    }
+                                },
+                            }
+                            Av::Other
+                        }
+                        _ => Av::Other,
+                    };
+                    vals.push(v);
+                }
+            }
+
+            let next = RSum {
+                reads_ret,
+                max_arg_read: max_arg,
+                clean: clean.flatten(),
+                keeps_ebp,
+            };
+            if next != prev[&pc] {
+                sums.insert(pc, if round == ROUNDS { UNSAFE } else { next });
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    sums.into_iter()
+        .filter_map(|(pc, s)| (!s.reads_ret).then_some(pc))
+        .collect()
+}
+
+/// Interprocedural dataflow proof identifying lowered `setjmp`-like functions and tail-call
+/// wrappers around them (design2-03-code-size §3 & §4b.2):
+///
+/// - A function is directly `setjmp`-like iff along some path from its primary entry it loads
+///   its own return address `[entry_esp]` (`Av::Entry(ESP, 0)`) and stores that value through
+///   a non-stack pointer (neither `Av::Entry(ESP, _)` nor `Av::Stack`). This detects linked-in
+///   `setjmp` / `_setjmp` / `_setjmp3` and custom inline-asm context savers while NOT firing on
+///   `__SEH_prolog`, `__EH_prolog`, or `_chkstk` (which only move `[entry_esp]` on the stack or
+///   return/jump through it).
+/// - Least fixed point: any function that tail-jumps (`EXIT_JUMP`/`EXIT_NEXT` with
+///   `esp == entry_esp`) to a proved `setjmp` function or an external `imports_setjmp` target is
+///   also in the set (handling user wrappers around `setjmp`).
+pub fn prove_setjmp<'a>(
+    regions: impl IntoIterator<Item = &'a Region>,
+    imports_setjmp: &dyn Fn(u32) -> bool,
+) -> BTreeSet<u32> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Av {
+        Const(u32),
+        Entry(u8, i32),
+        Stack,
+        Other,
+    }
+    impl Av {
+        fn join(self, other: Self) -> Self {
+            if self == other {
+                self
+            } else if self.stacky() && other.stacky() {
+                Av::Stack
+            } else {
+                Av::Other
+            }
+        }
+        fn stacky(self) -> bool {
+            matches!(self, Av::Entry(r, _) if r as usize == ESP || r as usize == 7)
+                || matches!(self, Av::Stack)
+        }
+    }
+    #[derive(Clone, PartialEq, Eq)]
+    struct St {
+        regs: [Av; 8],
+        taint: [bool; 8],
+        slots: BTreeMap<i32, bool>,
+    }
+
+    let regions: Vec<&Region> = regions.into_iter().collect();
+    let mut found: BTreeSet<u32> = BTreeSet::new();
+    let mut tail_edges: Vec<(u32, u32)> = Vec::new();
+
+    for &r in &regions {
+        if r.split {
+            continue;
+        }
+        let entry_b = start(r) as usize;
+        let mut states: Vec<Option<St>> = vec![None; r.blocks.len()];
+        states[entry_b] = Some(St {
+            regs: std::array::from_fn(|k| Av::Entry(k as u8, 0)),
+            taint: [false; 8],
+            slots: BTreeMap::new(),
+        });
+        let mut todo = vec![entry_b];
+        let mut stores_ret = false;
+
+        while let Some(bi) = todo.pop() {
+            let mut st = states[bi].clone().unwrap();
+            let ops = &r.blocks[bi].ops;
+            let mut vals: Vec<Av> = Vec::with_capacity(ops.len());
+            let mut tv: Vec<bool> = Vec::with_capacity(ops.len());
+
+            let push_edge =
+                |to: usize, next_st: St, states: &mut [Option<St>], todo: &mut Vec<usize>| {
+                    match &mut states[to] {
+                        None => {
+                            states[to] = Some(next_st);
+                            todo.push(to);
+                        }
+                        Some(old) => {
+                            let mut slots = old.slots.clone();
+                            for (&k, &v) in &next_st.slots {
+                                if v {
+                                    slots.insert(k, true);
+                                }
+                            }
+                            let joined = St {
+                                regs: std::array::from_fn(|k| old.regs[k].join(next_st.regs[k])),
+                                taint: std::array::from_fn(|k| old.taint[k] || next_st.taint[k]),
+                                slots,
+                            };
+                            if joined != *old {
+                                *old = joined;
+                                todo.push(to);
+                            }
+                        }
+                    }
+                };
+
+            for op in ops {
+                let (v, t) = match op {
+                    Op::Param(k) if (*k as usize) < 8 => {
+                        (st.regs[*k as usize], st.taint[*k as usize])
+                    }
+                    Op::Const(c) => (Av::Const(*c), false),
+                    Op::Bin(Bin::Add, a, b) => {
+                        let (va, vb) = (vals[*a as usize], vals[*b as usize]);
+                        let (ta, tb) = (tv[*a as usize], tv[*b as usize]);
+                        let v = match (va, vb) {
+                            (Av::Entry(reg, d), Av::Const(c))
+                            | (Av::Const(c), Av::Entry(reg, d)) => {
+                                Av::Entry(reg, d.wrapping_add(c as i32))
+                            }
+                            (Av::Const(x), Av::Const(y)) => Av::Const(x.wrapping_add(y)),
+                            (x, y) if x.stacky() || y.stacky() => Av::Stack,
+                            _ => Av::Other,
+                        };
+                        let t = (ta && matches!(vb, Av::Const(0)))
+                            || (tb && matches!(va, Av::Const(0)));
+                        (v, t)
+                    }
+                    Op::Bin(Bin::Sub, a, b) => {
+                        let (va, vb) = (vals[*a as usize], vals[*b as usize]);
+                        let ta = tv[*a as usize];
+                        let v = match (va, vb) {
+                            (Av::Entry(reg, d), Av::Const(c)) => {
+                                Av::Entry(reg, d.wrapping_sub(c as i32))
+                            }
+                            (Av::Const(x), Av::Const(y)) => Av::Const(x.wrapping_sub(y)),
+                            (x, _) if x.stacky() => Av::Stack,
+                            _ => Av::Other,
+                        };
+                        (v, ta && matches!(vb, Av::Const(0)))
+                    }
+                    Op::Bin(Bin::Or | Bin::Xor, a, b) => {
+                        let (va, vb) = (vals[*a as usize], vals[*b as usize]);
+                        let (ta, tb) = (tv[*a as usize], tv[*b as usize]);
+                        let t = (ta && matches!(vb, Av::Const(0)))
+                            || (tb && matches!(va, Av::Const(0)));
+                        (Av::Other, t)
+                    }
+                    Op::Bin(Bin::And, a, b) => {
+                        let (va, vb) = (vals[*a as usize], vals[*b as usize]);
+                        let (ta, tb) = (tv[*a as usize], tv[*b as usize]);
+                        let v = match (va, vb) {
+                            (x, y) if x.stacky() || y.stacky() => Av::Stack,
+                            _ => Av::Other,
+                        };
+                        let t = (ta && matches!(vb, Av::Const(u32::MAX)))
+                            || (tb && matches!(va, Av::Const(u32::MAX)));
+                        (v, t)
+                    }
+                    Op::Select(_, a, b) => (
+                        vals[*a as usize].join(vals[*b as usize]),
+                        tv[*a as usize] || tv[*b as usize],
+                    ),
+                    Op::Load { size, addr, .. } => {
+                        let a = vals[*addr as usize];
+                        let t = if *size == 4 {
+                            match a {
+                                Av::Entry(reg, 0) if reg as usize == ESP => true,
+                                Av::Entry(reg, d) if reg as usize == ESP => {
+                                    st.slots.get(&d).copied().unwrap_or(false)
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        };
+                        (Av::Other, t)
+                    }
+                    Op::Store { size, addr, val } => {
+                        let a = vals[*addr as usize];
+                        let vt = tv[*val as usize];
+                        if vt {
+                            if let Av::Entry(reg, d) = a
+                                && reg as usize == ESP
+                                && *size == 4
+                            {
+                                st.slots.insert(d, true);
+                            } else if !a.stacky() {
+                                stores_ret = true;
+                            }
+                        } else if let Av::Entry(reg, d) = a
+                            && reg as usize == ESP
+                        {
+                            st.slots.remove(&d);
+                        }
+                        (Av::Other, false)
+                    }
+                    Op::Store64(addr, [lo, hi]) => {
+                        let a = vals[*addr as usize];
+                        if (tv[*lo as usize] || tv[*hi as usize]) && !a.stacky() {
+                            stores_ret = true;
+                        }
+                        (Av::Other, false)
+                    }
+                    Op::Br(target) | Op::BrIf(_, target) => {
+                        match target {
+                            Target::Block(e) => {
+                                let next_st = St {
+                                    regs: std::array::from_fn(|k| vals[e.args[k] as usize]),
+                                    taint: std::array::from_fn(|k| tv[e.args[k] as usize]),
+                                    slots: st.slots.clone(),
+                                };
+                                push_edge(e.to as usize, next_st, &mut states, &mut todo);
+                            }
+                            Target::Out(x) => {
+                                if matches!(x.kind, EXIT_JUMP | EXIT_NEXT)
+                                    && let Av::Const(t) = vals[x.pc as usize]
+                                    && vals[x.state[ESP] as usize] == Av::Entry(ESP as u8, 0)
+                                {
+                                    tail_edges.push((r.pc, t));
+                                }
+                            }
+                        }
+                        (Av::Other, false)
+                    }
+                    _ => (Av::Other, false),
+                };
+                vals.push(v);
+                tv.push(t);
+            }
+        }
+        if stores_ret {
+            found.insert(r.pc);
+        }
+    }
+
+    // Least fixed point: any function that tail-jumps at entry ESP to a setjmp import or a
+    // proved setjmp function is itself a setjmp wrapper.
+    loop {
+        let mut added = false;
+        for &(from, to) in &tail_edges {
+            if !found.contains(&from) && (found.contains(&to) || imports_setjmp(to)) {
+                found.insert(from);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    found
+}
+
+/// Detect lowered functions that may switch guest stacks before returning (e.g. hand-written
+/// coroutines/fibers executing `mov esp, [waits]; ret` or `xchg esp, reg; ret`).
+///
+/// A function is flagged when it has an `EXIT_RET` whose final `ESP` is neither derived from
+/// `entry_esp` nor from `entry_ebp` (ignoring normal dynamic `alloca` frames that restore `ESP`
+/// from `EBP` before `ret`). Return addresses of calls to these functions stay enterable in `K`.
+pub fn prove_stack_switch<'a>(
+    regions: impl IntoIterator<Item = &'a Region>,
+) -> std::collections::BTreeSet<u32> {
+    let mut switched = BTreeSet::new();
+    for r in regions {
+        if r.split || r.blocks.is_empty() {
+            continue;
+        }
+        let n = r.blocks.len();
+        // Abstract value: true = derived from entry ESP or entry EBP (stacky), false = foreign.
+        let mut states: Vec<Option<[bool; 8]>> = vec![None; n];
+        let mut entry = [false; 8];
+        entry[ESP] = true;
+        entry[7] = true; // EBP
+        states[0] = Some(entry);
+        let mut todo = vec![0usize];
+        let mut is_switch = false;
+        while let Some(bi) = todo.pop() {
+            let Some(st) = states[bi] else { continue };
+            let ops = &r.blocks[bi].ops;
+            let mut stacky = vec![false; ops.len()];
+            for (vi, op) in ops.iter().enumerate() {
+                let s = match op {
+                    Op::Param(k) if (*k as usize) < 8 => st[*k as usize],
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::And, a, b) => {
+                        stacky[*a as usize] || stacky[*b as usize]
+                    }
+                    Op::Select(_, a, b) => stacky[*a as usize] && stacky[*b as usize],
+                    Op::Call(c) => {
+                        if let Some(to) = c.cont {
+                            let mut next = [false; 8];
+                            next[ESP] = stacky[c.exit.state[ESP] as usize];
+                            next[7] = stacky[c.exit.state[7] as usize];
+                            let to = to as usize;
+                            match &mut states[to] {
+                                None => {
+                                    states[to] = Some(next);
+                                    todo.push(to);
+                                }
+                                Some(old) => {
+                                    let joined = std::array::from_fn(|k| old[k] && next[k]);
+                                    if joined != *old {
+                                        *old = joined;
+                                        todo.push(to);
+                                    }
+                                }
+                            }
+                        }
+                        false
+                    }
+                    Op::Br(t) | Op::BrIf(_, t) => {
+                        match t {
+                            Target::Block(e) => {
+                                let next = std::array::from_fn(|k| stacky[e.args[k] as usize]);
+                                let to = e.to as usize;
+                                match &mut states[to] {
+                                    None => {
+                                        states[to] = Some(next);
+                                        todo.push(to);
+                                    }
+                                    Some(old) => {
+                                        let joined = std::array::from_fn(|k| old[k] && next[k]);
+                                        if joined != *old {
+                                            *old = joined;
+                                            todo.push(to);
+                                        }
+                                    }
+                                }
+                            }
+                            Target::Out(x) if x.kind == EXIT_RET => {
+                                if !stacky[x.state[ESP] as usize] {
+                                    is_switch = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                        false
+                    }
+                    _ => false,
+                };
+                stacky[vi] = s;
+            }
+            if is_switch {
+                break;
+            }
+        }
+        if is_switch {
+            switched.insert(r.pc);
+        }
+    }
+    switched
 }
 
 /// Compute the inter-procedural call / tail-jump / predicted-call cycle cut set over `regions`:

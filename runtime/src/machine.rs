@@ -218,6 +218,19 @@ pub struct Context {
     /// True while `interrupt::serve_attention` is running an interrupt handler or timer callback
     /// in place, so `cpu_loop` propagates a `longjmp` out of the callback back to the caller.
     pub in_attention: bool,
+    /// Nesting count of compiled-code -> Rust calls (`tcir_call`, `tcir_builtin`, `tcir_jump`,
+    /// `tcir_leave`, `tcir_divide_error`, `tcir_attention`) that catch `CallbackJump` unwinds.
+    pub callback_unwind_depth: u32,
+    /// Outermost guest stack pointer (`esp`) of the current guest execution, used to distinguish
+    /// a `longjmp`/exception targeting a live outer frame (`target_esp <= esp <= stack_top`) from
+    /// a coroutine/fiber stack switch to another stack area.
+    pub stack_top: u32,
+    /// Set alongside `unwinding` when a non-local transfer came from a redirect (`longjmp`, SEH,
+    /// C++ EH) rather than a depth-bound call refusal.
+    pub jumped: bool,
+    /// Target stack frame (`ebp` for `__except`, `save_esp` for C++ catch) of an in-flight
+    /// exception transfer whose temporary `esp` is still on the handler stack below `target_esp`.
+    pub jump_frame: u32,
     /// 64-bit code's registers (unused by 32-bit code).
     #[cfg(feature = "x64")]
     pub cpu64: Cpu64,
@@ -670,6 +683,9 @@ impl Context {
             if w != 0 {
                 let (kind, pc) = crate::exit_kind::unpack(w);
                 self.unwinding = true;
+                if kind == crate::exit_kind::EXIT_JUMP {
+                    self.jumped = true;
+                }
                 if kind == crate::exit_kind::EXIT_TERMINATE {
                     self.terminating = true;
                 }
@@ -694,6 +710,7 @@ impl Context {
             self.call_builtin64(ret, b);
             if self.redirect != 0 {
                 self.unwinding = true;
+                self.jumped = true;
                 return std::mem::take(&mut self.redirect);
             }
             return ret;
@@ -702,6 +719,7 @@ impl Context {
         self.call_builtin(ret, b);
         if self.redirect != 0 {
             self.unwinding = true;
+            self.jumped = true;
             return std::mem::take(&mut self.redirect);
         }
         ret
@@ -743,6 +761,10 @@ impl Context {
             ir_enter: funcs.ir_enter(),
             terminating: false,
             in_attention: false,
+            callback_unwind_depth: 0,
+            stack_top: 0,
+            jumped: false,
+            jump_frame: 0,
             _cpu_align: [],
             _attn_pad: [0; ATTN_PAD],
             attention: AtomicU32::new(0),

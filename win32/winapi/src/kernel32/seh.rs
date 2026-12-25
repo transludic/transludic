@@ -2,12 +2,11 @@
 //! enough for Visual C++ exceptions (_CxxThrowException) and __try/__except
 //! (_except_handler3) in translated code.
 //!
-//! RaiseException doesn't call handlers from Rust (a nested run loop would never be left when
-//! a C++ catch transfers control to its continuation instead of returning). It sets up each
-//! handler call on the guest stack, with a return address at SEH_AFTER_HANDLER, and redirects
-//! execution to the handler. seh_after_handler, a hand-written continuation at that address,
-//! looks at the handler's verdict and calls the next handler or resumes. A catch never comes
-//! back: its continuation simply carries on in the main loop.
+//! RaiseException runs vectored handlers, SEH filters, and continue-execution handlers nested on
+//! top of the live compiled frames, as Windows does. When a handler returns
+//! ExceptionContinueExecution without redirecting elsewhere, control resumes directly in the
+//! caller's live host frame with no unwind. Only the final transfer to a catch / `__except` block
+//! (or an edited CONTEXT.Eip) becomes a single JUMP (`ctx.redirect`).
 //!
 //! RtlUnwind calls handlers in unwind mode, which always return, so it runs them nested.
 
@@ -185,7 +184,21 @@ pub(crate) fn raise_status(
     raise_with(ctx, code, flags, args, ret, esp_after, true)
 }
 
-fn raise_with(
+/// Outcome of nested exception dispatch (`dispatch_exception` / `dispatch_status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DispatchResult {
+    /// A handler answered `ExceptionContinueExecution` with `Eip == ret` and `Esp == esp_after`:
+    /// CONTEXT registers have been restored and the live compiled caller continues directly with
+    /// no unwind or `ctx.redirect`.
+    ContinueHere,
+    /// A handler transferred control non-locally (`__except`, C++ catch continuation, `longjmp`,
+    /// or `ExceptionContinueExecution` with an edited `Eip` / `Esp`). `ctx.cpu.regs` are already
+    /// set for the target, and the caller issues the single final `JUMP` (`ctx.redirect`).
+    Transfer(u32),
+}
+
+/// Build the EXCEPTION_RECORD, CONTEXT, and dispatch state below the guest stack and return `base`.
+fn prepare_dispatch(
     ctx: &mut Context,
     code: u32,
     flags: u32,
@@ -225,6 +238,187 @@ fn raise_with(
     );
     ctx.memory
         .write::<u32>(state.wrapping_add(STATE_RERAISE), u32::from(reraise));
+    base
+}
+
+/// Run vectored handlers and the `fs:[0]` SEH chain nested on top of live compiled frames.
+/// Only a final non-local transfer returns `DispatchResult::Transfer(target)`.
+pub(crate) fn dispatch_exception(
+    ctx: &mut Context,
+    code: u32,
+    flags: u32,
+    args: &[u32],
+    ret: u32,
+    esp_after: u32,
+) -> DispatchResult {
+    dispatch_nested(ctx, code, flags, args, ret, esp_after, false)
+}
+
+/// `RtlRaiseStatus` (`EnterCriticalSection`'s raise): like `dispatch_exception`, except a vectored
+/// handler returning `EXCEPTION_CONTINUE_EXECUTION` restarts dispatch from the first vectored
+/// handler with the same record (Wine `raise_status`: `for (;;) RtlRaiseException(&rec)`).
+pub(crate) fn dispatch_status(
+    ctx: &mut Context,
+    code: u32,
+    flags: u32,
+    args: &[u32],
+    ret: u32,
+    esp_after: u32,
+) -> DispatchResult {
+    dispatch_nested(ctx, code, flags, args, ret, esp_after, true)
+}
+
+fn dispatch_nested(
+    ctx: &mut Context,
+    code: u32,
+    flags: u32,
+    args: &[u32],
+    ret: u32,
+    esp_after: u32,
+    reraise: bool,
+) -> DispatchResult {
+    let base = prepare_dispatch(ctx, code, flags, args, ret, esp_after, reraise);
+    let state = base.wrapping_add(RECORD_SIZE + CONTEXT_SIZE);
+    let ctx_addr = base.wrapping_add(RECORD_SIZE);
+    let ptrs = state.wrapping_add(STATE_POINTERS);
+    'dispatch: loop {
+        // Phase 1: vectored exception handlers (stdcall(EXCEPTION_POINTERS *)).
+        let mut idx = 0usize;
+        loop {
+            let picked = {
+                let mut v = vectored();
+                let mut i = idx;
+                loop {
+                    match v.get_mut(i) {
+                        Some(e) if e.func == 0 => {
+                            crate::faked::faked!(
+                                "kernel32",
+                                "vectored exception handler NULL: skipped (Windows: an access violation in the dispatcher)"
+                            );
+                            i = i.saturating_add(1);
+                        }
+                        Some(e) => {
+                            e.count = e.count.saturating_add(1);
+                            break Some((e.handle, e.func));
+                        }
+                        None => break None,
+                    }
+                }
+            };
+            let Some((handle, func)) = picked else {
+                break;
+            };
+            ctx.memory
+                .write::<u32>(state.wrapping_add(STATE_VEH), handle);
+            ctx.cpu.regs.esp = base;
+            let f = ctx.indirect32(func);
+            let res = ctx.call_seh_handler(f, &[ptrs]);
+            let (next_idx, free) = {
+                let mut v = vectored();
+                match v.iter().position(|e| e.handle == handle) {
+                    Some(i) => {
+                        if release(&mut v, i) {
+                            v.remove(i);
+                            (i, true)
+                        } else {
+                            (i.saturating_add(1), false)
+                        }
+                    }
+                    None => (v.len(), false),
+                }
+            };
+            if free {
+                crate::d3dim::heap_free(ctx, handle);
+            }
+            match res {
+                Err(target) => return DispatchResult::Transfer(target),
+                Ok(()) => {
+                    if ctx.cpu.regs.eax == EXCEPTION_CONTINUE_EXECUTION {
+                        if ctx.memory.read::<u32>(state.wrapping_add(STATE_RERAISE)) != 0 {
+                            log::info!("RaiseException (RtlRaiseStatus, continued): raised again");
+                            continue 'dispatch;
+                        }
+                        let (eip, esp) = restore_context_regs(ctx, ctx_addr);
+                        if eip == ret && esp == esp_after {
+                            return DispatchResult::ContinueHere;
+                        }
+                        return DispatchResult::Transfer(eip);
+                    }
+                    idx = next_idx;
+                }
+            }
+        }
+
+        // Phase 2: frame-based SEH handlers on `fs:[0]` (cdecl(rec, frame, ctx, disp)).
+        let mut frame = chain_head(ctx);
+        loop {
+            if is_chain_end(frame) {
+                let what = describe(ctx, base);
+                panic!("unhandled {what}");
+            }
+            ctx.memory.write::<u32>(state, frame);
+            let handler = ctx.memory.read::<u32>(frame.wrapping_add(4));
+            let d = state.wrapping_add(STATE_DISPATCHER_FRAME);
+            let head = chain_head(ctx);
+            ctx.memory.write::<u32>(d, head);
+            ctx.memory
+                .write::<u32>(d.wrapping_add(4), SEH_NESTED_HANDLER);
+            set_chain_head(ctx, d);
+            ctx.cpu.regs.esp = base;
+            // Push cdecl args so `call_seh_handler` stops when `ret` returns to `base - 16`.
+            for a in [state.wrapping_add(4), ctx_addr, frame, base] {
+                ctx.push32(a);
+            }
+            let f = ctx.indirect32(handler);
+            let res = ctx.call_seh_handler(f, &[]);
+            match res {
+                Err(target) => return DispatchResult::Transfer(target),
+                Ok(()) => {
+                    let prev_head = ctx.memory.read::<u32>(d);
+                    set_chain_head(ctx, prev_head);
+                    match ctx.cpu.regs.eax {
+                        1 => {
+                            // ExceptionContinueSearch: on to the next frame.
+                            frame = ctx.memory.read::<u32>(frame);
+                        }
+                        0 => {
+                            // ExceptionContinueExecution: resume with the (possibly edited) context.
+                            if ctx.memory.read::<u32>(base.wrapping_add(4))
+                                & EXCEPTION_NONCONTINUABLE
+                                != 0
+                            {
+                                panic!(
+                                    "handler continued a noncontinuable {}",
+                                    describe(ctx, base)
+                                );
+                            }
+                            let (eip, esp) = restore_context_regs(ctx, ctx_addr);
+                            if eip == ret && esp == esp_after {
+                                return DispatchResult::ContinueHere;
+                            }
+                            return DispatchResult::Transfer(eip);
+                        }
+                        verdict => panic!(
+                            "exception handler disposition {verdict} for {}",
+                            describe(ctx, base)
+                        ),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn raise_with(
+    ctx: &mut Context,
+    code: u32,
+    flags: u32,
+    args: &[u32],
+    ret: u32,
+    esp_after: u32,
+    reraise: bool,
+) -> u32 {
+    let base = prepare_dispatch(ctx, code, flags, args, ret, esp_after, reraise);
     call_vectored(ctx, base, 0)
 }
 
@@ -304,10 +498,10 @@ fn call_vectored(ctx: &mut Context, base: u32, index: usize) -> u32 {
     func
 }
 
-/// Resume after an exception with the (possibly edited) CONTEXT at `c`.
-fn continue_with_context(ctx: &mut Context, c: u32) -> Cont {
-    let r = &mut ctx.cpu.regs;
+/// Restore GPRs and flags from the (possibly edited) CONTEXT at `c`, returning `(eip, esp)`.
+fn restore_context_regs(ctx: &mut Context, c: u32) -> (u32, u32) {
     let m = &ctx.memory;
+    let r = &mut ctx.cpu.regs;
     r.edi = m.read::<u32>(c.wrapping_add(CTX_EDI));
     r.esi = m.read::<u32>(c.wrapping_add(CTX_ESI));
     r.ebx = m.read::<u32>(c.wrapping_add(CTX_EBX));
@@ -317,6 +511,15 @@ fn continue_with_context(ctx: &mut Context, c: u32) -> Cont {
     r.ebp = m.read::<u32>(c.wrapping_add(CTX_EBP));
     r.esp = m.read::<u32>(c.wrapping_add(CTX_ESP));
     let eip = m.read::<u32>(c.wrapping_add(CTX_EIP));
+    let eflags = m.read::<u32>(c.wrapping_add(CTX_EFLAGS));
+    let esp = r.esp;
+    ctx.cpu.flags = runtime::Flags::from_bits_truncate(eflags);
+    (eip, esp)
+}
+
+/// Resume after an exception with the (possibly edited) CONTEXT at `c`.
+fn continue_with_context(ctx: &mut Context, c: u32) -> Cont {
+    let (eip, _) = restore_context_regs(ctx, c);
     ctx.indirect32(eip)
 }
 
@@ -429,7 +632,15 @@ pub fn seh_divide_error(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Op
         return runtime::default_divide_error(ctx, ip, next, zero);
     }
     let esp = ctx.cpu.regs.esp;
-    Some(raise(ctx, EXCEPTION_INT_DIVIDE_BY_ZERO, 0, &[], ip, esp))
+    let to = match dispatch_exception(ctx, EXCEPTION_INT_DIVIDE_BY_ZERO, 0, &[], ip, esp) {
+        DispatchResult::ContinueHere => ip,
+        DispatchResult::Transfer(target) => target,
+    };
+    if to != next || ctx.cpu.regs.esp != esp {
+        ctx.unwinding = true;
+        ctx.jumped = true;
+    }
+    Some(to)
 }
 
 const EXCEPTION_ILLEGAL_INSTRUCTION: u32 = 0xc000_001d;
@@ -448,11 +659,18 @@ pub fn seh_illegal_instruction(ctx: &mut Context, ip: u32) -> Option<u32> {
         ctx.memory.read::<[u8; 8]>(ip)
     );
     let esp = ctx.cpu.regs.esp;
-    Some(raise(ctx, EXCEPTION_ILLEGAL_INSTRUCTION, 0, &[], ip, esp))
+    let to = match dispatch_exception(ctx, EXCEPTION_ILLEGAL_INSTRUCTION, 0, &[], ip, esp) {
+        DispatchResult::ContinueHere => ip,
+        DispatchResult::Transfer(target) => target,
+    };
+    ctx.unwinding = true;
+    ctx.jumped = true;
+    Some(to)
 }
 
-/// RaiseException (a raw builtin: it changes control flow through ctx.redirect). Called like
-/// any builtin, with a marker return address at [esp] and the real one in eip_context.
+/// RaiseException (a raw builtin: it runs handlers nested and only sets ctx.redirect on a final
+/// non-local transfer). Called like any builtin, with a marker return address at [esp] and the
+/// real one in eip_context.
 pub fn RaiseException_stdcall(ctx: &mut Context) -> Cont {
     let esp = ctx.cpu.regs.esp;
     let ret = ctx.cpu.regs.eip_context;
@@ -476,9 +694,11 @@ pub fn RaiseException_stdcall(ctx: &mut Context) -> Cont {
             }
         })
         .collect();
-    let handler = raise(ctx, code, flags, &args, ret, esp + 4 + 16);
-    ctx.redirect = handler;
-    Cont(Context::return_from_x86, 0) // ignored: the caller follows ctx.redirect
+    match dispatch_exception(ctx, code, flags, &args, ret, esp + 4 + 16) {
+        DispatchResult::ContinueHere => {}
+        DispatchResult::Transfer(target) => ctx.redirect = target,
+    }
+    Cont(Context::return_from_x86, 0)
 }
 
 /// Where a handler called by RaiseException returns to: act on its verdict in eax.
@@ -783,58 +1003,70 @@ mod tests {
                 ctx.memory.write::<u32>(args_at + 4 * i, 0x100 + i);
             }
             let esp = ctx.cpu.regs.esp;
+            let seen = Rc::new(RefCell::new(false));
+            let s = seen.clone();
+            ON_CALLBACK.with(|c| {
+                *c.borrow_mut() = Some(Box::new(move |ctx, addr, a| {
+                    assert_eq!(addr, CALLBACK_C, "the head frame's handler runs first");
+                    let sp = ctx.cpu.regs.esp;
+                    let m = &ctx.memory;
+                    let (rec, frame, cx) = (a[0], a[1], a[2]);
+                    assert_eq!(frame, FRAME2);
+                    assert_eq!(
+                        [
+                            m.read::<u32>(rec),
+                            m.read::<u32>(rec + 4),
+                            m.read::<u32>(rec + 8),
+                            m.read::<u32>(rec + 12)
+                        ],
+                        // Flags 0xfffffffe keep nothing (Wine probe tools/wineprobe/kernel32_seh:
+                        // "raise flags fffffffe: ... flags 0").
+                        [0xE000_0001, 0, 0, 0x4321]
+                    );
+                    assert_eq!(
+                        m.read::<u32>(rec + 16),
+                        want_n,
+                        "count {count}, args {pargs:#x}"
+                    );
+                    for i in 0..15u32 {
+                        let want = if i < want_n { 0x100 + i } else { 0 };
+                        assert_eq!(m.read::<u32>(rec + 20 + 4 * i), want, "parameter {i}");
+                    }
+                    assert_eq!(
+                        m.read::<u32>(cx + CTX_EIP),
+                        0x4321,
+                        "the CONTEXT resumes at the caller"
+                    );
+                    assert_eq!(
+                        m.read::<u32>(cx + CTX_ESP),
+                        esp,
+                        "with its arguments popped"
+                    );
+                    // The dispatcher's own frame heads the chain while the handler runs.
+                    let head = m.read::<u32>(FS);
+                    assert_eq!(
+                        [m.read::<u32>(head), m.read::<u32>(head + 4)],
+                        [FRAME2, SEH_NESTED_HANDLER]
+                    );
+                    assert!(sp < esp - 0x40, "the record is below the caller's stack");
+                    *s.borrow_mut() = true;
+                    ctx.cpu.regs.eax = 0; // ExceptionContinueExecution
+                }))
+            });
             push_call(&mut ctx, &[0xE000_0001, 0xffff_fffe, count, pargs]);
             ctx.memory
                 .write::<u32>(ctx.cpu.regs.esp, runtime::RETURN_FROM_X86_ADDR32);
             ctx.cpu.regs.eip_context = 0x4321;
             RaiseException_stdcall(&mut ctx);
-            assert_eq!(ctx.redirect, CALLBACK_C, "the head frame's handler is next");
-            let sp = ctx.cpu.regs.esp;
-            let m = &ctx.memory;
-            assert_eq!(m.read::<u32>(sp), SEH_AFTER_HANDLER);
-            let (rec, frame, cx) = (
-                m.read::<u32>(sp + 4),
-                m.read::<u32>(sp + 8),
-                m.read::<u32>(sp + 12),
-            );
-            assert_eq!(frame, FRAME2);
+            ON_CALLBACK.with(|c| *c.borrow_mut() = None);
+            assert!(*seen.borrow(), "the head frame's handler ran");
+            assert_eq!(ctx.redirect, 0, "ContinueExecution resumes without unwind");
+            assert_eq!(ctx.cpu.regs.esp, esp, "caller stack restored");
             assert_eq!(
-                [
-                    m.read::<u32>(rec),
-                    m.read::<u32>(rec + 4),
-                    m.read::<u32>(rec + 8),
-                    m.read::<u32>(rec + 12)
-                ],
-                // Flags 0xfffffffe keep nothing (Wine probe tools/wineprobe/kernel32_seh:
-                // "raise flags fffffffe: ... flags 0").
-                [0xE000_0001, 0, 0, 0x4321]
+                ctx.memory.read::<u32>(FS),
+                FRAME2,
+                "dispatcher frame unlinked after handler returned"
             );
-            assert_eq!(
-                m.read::<u32>(rec + 16),
-                want_n,
-                "count {count}, args {pargs:#x}"
-            );
-            for i in 0..15u32 {
-                let want = if i < want_n { 0x100 + i } else { 0 };
-                assert_eq!(m.read::<u32>(rec + 20 + 4 * i), want, "parameter {i}");
-            }
-            assert_eq!(
-                m.read::<u32>(cx + CTX_EIP),
-                0x4321,
-                "the CONTEXT resumes at the caller"
-            );
-            assert_eq!(
-                m.read::<u32>(cx + CTX_ESP),
-                esp,
-                "with its arguments popped"
-            );
-            // The dispatcher's own frame heads the chain while the handler runs.
-            let head = m.read::<u32>(FS);
-            assert_eq!(
-                [m.read::<u32>(head), m.read::<u32>(head + 4)],
-                [FRAME2, SEH_NESTED_HANDLER]
-            );
-            assert!(sp < esp - 0x40, "the record is below the caller's stack");
         }
     }
 }
