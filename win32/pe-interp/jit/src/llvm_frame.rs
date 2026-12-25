@@ -110,6 +110,7 @@ pub(super) struct Promote {
     divs: Vec<BTreeMap<usize, DivPlan>>,
     barriers: Vec<BTreeMap<usize, BarrierPlan>>,
     enter_mid_spill: Vec<SpillMasks>,
+    edge_enter_mid_spill: Vec<BTreeMap<usize, SpillMasks>>,
 }
 
 /// A function's frame, as one body of it sees it.
@@ -135,14 +136,20 @@ pub(super) struct Tags {
     divs: BTreeMap<usize, DivPlan>,
     barriers: BTreeMap<usize, BarrierPlan>,
     enter_mid_spill: SpillMasks,
+    edge_enter_mid_spill: BTreeMap<usize, SpillMasks>,
 }
 
 /// Whether `r` would have at least one promoted local slot in a primary register-form body.
-pub(super) fn will_promote(of: Option<&Frame>, r: &Region, live: &[bool], caller_saved_abi: bool) -> bool {
+pub(super) fn will_promote(
+    of: Option<&Frame>,
+    r: &Region,
+    live: &[bool],
+    caller_saved_abi: bool,
+) -> bool {
     let Some(of) = of else {
         return false;
     };
-    Promote::build(of, r, live, &[], &[], caller_saved_abi).is_some()
+    Promote::build(of, r, live, &[], &[], &[], caller_saved_abi).is_some()
 }
 
 fn promotable_access(op: &Op) -> Option<(bool, u8)> {
@@ -151,11 +158,9 @@ fn promotable_access(op: &Op) -> Option<(bool, u8)> {
         Op::Store { size, .. } if matches!(*size, 1 | 2 | 4) => Some((true, *size)),
         Op::Load64(_) => Some((false, 8)),
         Op::Store64(..) => Some((true, 8)),
-        Op::X87(
-            X87::LoadF64(_)
-            | X87::Arith(_, _, FSrc::Mem64(_))
-            | X87::Com(FSrc::Mem64(_)),
-        ) => Some((false, 8)),
+        Op::X87(X87::LoadF64(_) | X87::Arith(_, _, FSrc::Mem64(_)) | X87::Com(FSrc::Mem64(_))) => {
+            Some((false, 8))
+        }
         Op::X87(X87::StoreF64(_)) => Some((true, 8)),
         _ => None,
     }
@@ -198,6 +203,7 @@ impl Promote {
         live: &[bool],
         preserve_blocks: &[bool],
         skip_ops: &[(usize, usize)],
+        guard_edges: &[(usize, B)],
         caller_saved_abi: bool,
     ) -> Option<Promote> {
         if !of.hides_locals() || of.has_any() || r.split || r.dos || r.blocks.is_empty() {
@@ -232,9 +238,7 @@ impl Promote {
                             let ok_op = promotable_access(&ops[vi])
                                 .filter(|&(_, sz)| sz as i32 == n)
                                 .filter(|_| {
-                                    !preserve
-                                        && d > -GUARD_PAGE
-                                        && !skip_ops.contains(&(bi, vi))
+                                    !preserve && d > -GUARD_PAGE && !skip_ops.contains(&(bi, vi))
                                 });
                             if let Some((is_store, sz)) = ok_op {
                                 let entry = cands.entry((d, sz)).or_default();
@@ -661,6 +665,7 @@ impl Promote {
         let mut divs: Vec<BTreeMap<usize, DivPlan>> = vec![BTreeMap::new(); nb];
         let mut barriers: Vec<BTreeMap<usize, BarrierPlan>> = vec![BTreeMap::new(); nb];
         let mut enter_mid_spill: Vec<SpillMasks> = vec![(0, 0); nb];
+        let mut edge_enter_mid_spill: Vec<BTreeMap<usize, SpillMasks>> = vec![BTreeMap::new(); nb];
         let full_new = all_mask(slots.len());
         let mut any_maybe = 0u64;
         let mut note = |m: SpillMasks| -> SpillMasks {
@@ -672,8 +677,9 @@ impl Promote {
                 continue;
             }
             let init_def = remap(def_in[bi]);
+            let init_may = remap(may_in[bi]);
             let mut cur_def = init_def;
-            let mut cur_may = remap(may_in[bi]);
+            let mut cur_may = init_may;
             let block_above = of
                 .esp(r.blocks[bi].pc)
                 .map_or(full_new, |e| mask_above(&slots, e));
@@ -689,18 +695,12 @@ impl Promote {
                         let above = mask_above(&slots, call_d);
                         let (pre_spill, post_reload, cold_spill) =
                             if let Some(reach) = info.arg_reach {
-                                let cold_above =
-                                    mask_above(&slots, call_d.saturating_add(reach));
-                                let cold = note((
-                                    cur_def & cold_above,
-                                    (cur_may & !cur_def) & cold_above,
-                                ));
+                                let cold_above = mask_above(&slots, call_d.saturating_add(reach));
+                                let cold =
+                                    note((cur_def & cold_above, (cur_may & !cur_def) & cold_above));
                                 ((0, 0), (0, 0), cold)
                             } else {
-                                let pre = note((
-                                    cur_def & above,
-                                    (cur_may & !cur_def) & above,
-                                ));
+                                let pre = note((cur_def & above, (cur_may & !cur_def) & above));
                                 let post = if let Some(to) = c.cont {
                                     let lm = remap(live_in[to as usize]) & above;
                                     note((cur_def & lm, (cur_may & !cur_def) & lm))
@@ -730,37 +730,49 @@ impl Promote {
                     Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) => {
                         let esp = exit_esps[bi].get(&vi).copied().flatten();
                         let above = match (x.kind, esp) {
-                            (EXIT_RET | EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK, Some(e))
-                                if e >= 0 =>
-                            {
-                                0
-                            }
+                            (EXIT_RET | EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK, Some(e)) if e >= 0 => 0,
                             (_, Some(e)) => mask_above(&slots, e),
                             (_, None) => full_new,
                         };
                         let spill = note((cur_def & above, (cur_may & !cur_def) & above));
                         exits[bi].insert(vi, ExitPlan { spill });
                     }
+                    Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
+                        if guard_edges.contains(&(bi, e.to)) =>
+                    {
+                        let above = of
+                            .esp(r.blocks[e.to as usize].pc)
+                            .map_or(full_new, |esp| mask_above(&slots, esp));
+                        let spill = note((cur_def & above, (cur_may & !cur_def) & above));
+                        edge_enter_mid_spill[bi].insert(vi, spill);
+                    }
                     Op::DivError { .. } => {
                         let esp = div_esps[bi].get(&vi).copied().flatten();
                         let above = esp.map_or(full_new, |e| mask_above(&slots, e));
                         let m = note((cur_def & above, (cur_may & !cur_def) & above));
-                        divs[bi].insert(vi, DivPlan { spill: m, reload: m });
+                        divs[bi].insert(
+                            vi,
+                            DivPlan {
+                                spill: m,
+                                reload: m,
+                            },
+                        );
                     }
                     Op::Barrier => {
-                        let m = note((
-                            cur_def & block_above,
-                            (cur_may & !cur_def) & block_above,
-                        ));
-                        barriers[bi].insert(vi, BarrierPlan { spill: m, reload: m });
+                        let m = note((cur_def & block_above, (cur_may & !cur_def) & block_above));
+                        barriers[bi].insert(
+                            vi,
+                            BarrierPlan {
+                                spill: m,
+                                reload: m,
+                            },
+                        );
                     }
                     _ => {}
                 }
             }
-            enter_mid_spill[bi] = note((
-                init_def & block_above,
-                (cur_may & !init_def) & block_above,
-            ));
+            enter_mid_spill[bi] =
+                note((init_def & block_above, (init_may & !init_def) & block_above));
         }
         for s in &mut slots {
             s.needs_init_flag = (any_maybe & (1u64 << s.id)) != 0;
@@ -773,6 +785,7 @@ impl Promote {
             divs,
             barriers,
             enter_mid_spill,
+            edge_enter_mid_spill,
         })
     }
 
@@ -809,6 +822,7 @@ impl<'a> Words<'a> {
         live: &[bool],
         preserve_blocks: &[bool],
         skip_ops: &[(usize, usize)],
+        guard_edges: &[(usize, B)],
     ) -> Words<'a> {
         // Everything a call may come before.
         let mut entry = vec![!middle; r.blocks.len()];
@@ -824,7 +838,15 @@ impl<'a> Words<'a> {
             }
         }
         let promote = if bodies_form && !middle {
-            Promote::build(of, r, live, preserve_blocks, skip_ops, caller_saved_abi)
+            Promote::build(
+                of,
+                r,
+                live,
+                preserve_blocks,
+                skip_ops,
+                guard_edges,
+                caller_saved_abi,
+            )
         } else {
             None
         };
@@ -866,6 +888,7 @@ impl<'a> Words<'a> {
             t.divs = p.divs[bi].clone();
             t.barriers = p.barriers[bi].clone();
             t.enter_mid_spill = p.enter_mid_spill[bi];
+            t.edge_enter_mid_spill = p.edge_enter_mid_spill[bi].clone();
         }
         t
     }
@@ -917,6 +940,13 @@ impl Tags {
 
     pub(super) fn enter_mid_spill(&self) -> SpillMasks {
         self.enter_mid_spill
+    }
+
+    pub(super) fn edge_enter_mid_spill(&self, v: usize) -> SpillMasks {
+        self.edge_enter_mid_spill
+            .get(&v)
+            .copied()
+            .unwrap_or(self.enter_mid_spill)
     }
 }
 

@@ -53,8 +53,7 @@ const _: () = assert!(FLAT_MAX as usize + 64 <= runtime::NATIVE_GUARD);
 /// Addresses::Checked: the wrapping and the flat index of one access.
 /// Kept `noinline` so the check does not leak range assumptions into LLVM
 /// optimizations that are absent under `Addresses::Flat`.
-const ADDR_SAME: &str =
-    "define internal void @tcir_addr_same(i64 %wrapping, i64 %flat) noinline {
+const ADDR_SAME: &str = "define internal void @tcir_addr_same(i64 %wrapping, i64 %flat) noinline {
   %same = icmp eq i64 %wrapping, %flat
   br i1 %same, label %ok, label %differ
 differ:
@@ -309,7 +308,9 @@ fn bounded_const_index(ops: &[Op], x: V, shift: u32, disp: i32) -> bool {
     let (_, hi) = local_u32_range(ops, x);
     let scaled_hi = u64::from(hi) << shift;
     let disp_u = u64::from(disp as u32);
-    disp_u.checked_add(scaled_hi).is_some_and(|m| m <= u64::from(u32::MAX))
+    disp_u
+        .checked_add(scaled_hi)
+        .is_some_and(|m| m <= u64::from(u32::MAX))
 }
 
 /// Extension kind for a proved loop index interval.
@@ -347,7 +348,7 @@ pub(super) struct LoopBases {
     const_accesses: HashMap<(usize, V), (u32, u32, IdxExt, u64)>,
     /// Inclusive `[min_ea, max_ea]` byte start addresses for each `const_accesses` entry.
     const_extrema: HashMap<(usize, V), (u64, u64)>,
-    guards: HashMap<(usize, B), GuardedLoop>,
+    pub(super) guards: HashMap<(usize, B), GuardedLoop>,
     guarded_accesses: HashMap<(usize, V), (B, u32, Option<(u32, u32, IdxExt)>, i32)>,
     dom_u32: HashMap<(usize, u32), (u32, u32)>,
     /// Per-block bitmask of GPR params used with `IdxExt::Zext` in proved accesses.
@@ -523,22 +524,20 @@ fn prove_latch_iv(
             if !tested_is_next {
                 // `cmp I, lim; jne head` with `I_next = I + step`: stops when I == lim (after accessing lim).
                 if step_i > 0 {
-                    if lim_u >= init_u
-                        && (lim_u - init_u) % step_i == 0
-                        && lim_u + step_i <= umax
-                    {
+                    if lim_u >= init_u && (lim_u - init_u) % step_i == 0 && lim_u + step_i <= umax {
                         return Some(IvBound {
                             ext: IdxExt::Zext,
                             lo: init_u,
                             hi: lim_u,
                         });
                     }
-                    if lim_s >= init_s
-                        && (lim_s - init_s) % step_i == 0
-                        && lim_s + step_i <= imax
-                    {
+                    if lim_s >= init_s && (lim_s - init_s) % step_i == 0 && lim_s + step_i <= imax {
                         return Some(IvBound {
-                            ext: if init_s >= 0 { IdxExt::Zext } else { IdxExt::Sext },
+                            ext: if init_s >= 0 {
+                                IdxExt::Zext
+                            } else {
+                                IdxExt::Sext
+                            },
                             lo: init_s,
                             hi: lim_s,
                         });
@@ -554,7 +553,11 @@ fn prove_latch_iv(
                     }
                     if init_s >= lim_s && (init_s - lim_s) % abs == 0 && lim_s + step_i >= imin {
                         return Some(IvBound {
-                            ext: if lim_s >= 0 { IdxExt::Zext } else { IdxExt::Sext },
+                            ext: if lim_s >= 0 {
+                                IdxExt::Zext
+                            } else {
+                                IdxExt::Sext
+                            },
                             lo: lim_s,
                             hi: init_s,
                         });
@@ -573,7 +576,11 @@ fn prove_latch_iv(
                 }
                 if lim_s > init_s && (lim_s - init_s) % step_i == 0 {
                     return Some(IvBound {
-                        ext: if init_s >= 0 { IdxExt::Zext } else { IdxExt::Sext },
+                        ext: if init_s >= 0 {
+                            IdxExt::Zext
+                        } else {
+                            IdxExt::Sext
+                        },
                         lo: init_s,
                         hi: lim_s - step_i,
                     });
@@ -653,7 +660,11 @@ fn prove_latch_iv(
             // Check latch update cannot overflow i32 on the final iteration.
             if hi <= imax && hi + step_i <= imax {
                 Some(IvBound {
-                    ext: if init_s >= 0 { IdxExt::Zext } else { IdxExt::Sext },
+                    ext: if init_s >= 0 {
+                        IdxExt::Zext
+                    } else {
+                        IdxExt::Sext
+                    },
                     lo: init_s,
                     hi,
                 })
@@ -723,7 +734,11 @@ fn prove_header_iv(
         Bin::LtU if lim > 0 => {
             let hi = i128::from(lim - 1);
             let lo = init
-                .filter(|&i| step.is_some_and(|s| s > 0) && i128::from(i) <= hi && hi + i128::from(step.unwrap()) <= umax)
+                .filter(|&i| {
+                    step.is_some_and(|s| s > 0)
+                        && i128::from(i) <= hi
+                        && hi + i128::from(step.unwrap()) <= umax
+                })
                 .map_or(0, i128::from);
             return Some(IvBound {
                 ext: IdxExt::Zext,
@@ -734,7 +749,11 @@ fn prove_header_iv(
         Bin::LeU => {
             let hi = i128::from(lim);
             let lo = init
-                .filter(|&i| step.is_some_and(|s| s > 0) && i128::from(i) <= hi && hi + i128::from(step.unwrap()) <= umax)
+                .filter(|&i| {
+                    step.is_some_and(|s| s > 0)
+                        && i128::from(i) <= hi
+                        && hi + i128::from(step.unwrap()) <= umax
+                })
                 .map_or(0, i128::from);
             return Some(IvBound {
                 ext: IdxExt::Zext,
@@ -752,10 +771,18 @@ fn prove_header_iv(
     let lim_s = i128::from(lim as i32);
     match cont_cmp {
         Bin::LtS | Bin::LeS if step_i > 0 => {
-            let hi = if cont_cmp == Bin::LtS { lim_s - 1 } else { lim_s };
+            let hi = if cont_cmp == Bin::LtS {
+                lim_s - 1
+            } else {
+                lim_s
+            };
             if init_s <= hi && hi + step_i <= imax {
                 Some(IvBound {
-                    ext: if init_s >= 0 { IdxExt::Zext } else { IdxExt::Sext },
+                    ext: if init_s >= 0 {
+                        IdxExt::Zext
+                    } else {
+                        IdxExt::Sext
+                    },
                     lo: init_s,
                     hi,
                 })
@@ -764,7 +791,11 @@ fn prove_header_iv(
             }
         }
         Bin::GtS | Bin::GeS if step_i < 0 => {
-            let lo = if cont_cmp == Bin::GtS { lim_s + 1 } else { lim_s };
+            let lo = if cont_cmp == Bin::GtS {
+                lim_s + 1
+            } else {
+                lim_s
+            };
             if init_s >= lo && lo + step_i >= imin {
                 Some(IvBound {
                     ext: if lo >= 0 { IdxExt::Zext } else { IdxExt::Sext },
@@ -776,7 +807,11 @@ fn prove_header_iv(
             }
         }
         Bin::GtU | Bin::GeU if step_i < 0 => {
-            let lo = if cont_cmp == Bin::GtU { lim_u + 1 } else { lim_u };
+            let lo = if cont_cmp == Bin::GtU {
+                lim_u + 1
+            } else {
+                lim_u
+            };
             if init_u >= lo && lo + step_i >= 0 {
                 Some(IvBound {
                     ext: IdxExt::Zext,
@@ -896,8 +931,10 @@ impl LoopBases {
                 let max_start = base_u + i128::from(hi) * scale;
                 let max_ea = max_start + i128::from(width) - 1;
                 if min_ea >= 0 && max_ea <= i128::from(u32::MAX) {
-                    plan.const_accesses
-                        .insert((bi, addr), (ki, shift, IdxExt::Zext, u64::from(disp as u32)));
+                    plan.const_accesses.insert(
+                        (bi, addr),
+                        (ki, shift, IdxExt::Zext, u64::from(disp as u32)),
+                    );
                     plan.const_extrema
                         .insert((bi, addr), (min_ea as u64, max_start as u64));
                     plan.zext_indices[bi] |= 1 << ki;
@@ -963,8 +1000,9 @@ impl LoopBases {
                 let latch_cond = match &latch_ops[back_oi] {
                     Op::BrIf(cond, _) => decode_cmp(latch_ops, *cond),
                     Op::Br(_) if back_oi > 0 => match latch_ops[back_oi - 1] {
-                        Op::BrIf(cond, _) => decode_cmp(latch_ops, cond)
-                            .map(|(c, lhs, lim)| (flip_cmp(c), lhs, lim)),
+                        Op::BrIf(cond, _) => {
+                            decode_cmp(latch_ops, cond).map(|(c, lhs, lim)| (flip_cmp(c), lhs, lim))
+                        }
                         _ => None,
                     },
                     _ => None,
@@ -1122,10 +1160,8 @@ impl LoopBases {
                         let max_start = base_u + bound.hi * scale;
                         let max_ea = max_start + i128::from(width) - 1;
                         if min_ea >= 0 && max_ea <= i128::from(u32::MAX) {
-                            plan.const_accesses.insert(
-                                (bi, addr),
-                                (ki, shift, bound.ext, u64::from(disp as u32)),
-                            );
+                            plan.const_accesses
+                                .insert((bi, addr), (ki, shift, bound.ext, u64::from(disp as u32)));
                             plan.const_extrema
                                 .insert((bi, addr), (min_ea as u64, max_start as u64));
                             if bound.ext == IdxExt::Zext {
@@ -1138,7 +1174,11 @@ impl LoopBases {
                 if !can_guard
                     || skip_head == Some(head as B)
                     || loop_blocks.len() > 4
-                    || loop_blocks.iter().map(|&b| r.blocks[b].ops.len()).sum::<usize>() > 192
+                    || loop_blocks
+                        .iter()
+                        .map(|&b| r.blocks[b].ops.len())
+                        .sum::<usize>()
+                        > 192
                     || outside_to_head.len() != 1
                 {
                     continue;
@@ -1213,9 +1253,10 @@ impl LoopBases {
                                 if let Op::Param(b0) = ops[b_v as usize]
                                     && inv_mask & (1 << b0) != 0
                                 {
-                                    by_base.entry(b0).or_default().push((
-                                        bi, addr, None, disp, width,
-                                    ));
+                                    by_base
+                                        .entry(b0)
+                                        .or_default()
+                                        .push((bi, addr, None, disp, width));
                                 }
                             }
                             _ => {}
@@ -1437,7 +1478,9 @@ impl ZextPlan {
                             }
                             let arg = e.args[k];
                             match ops[arg as usize] {
-                                Op::Param(src) if src < 8 && can_phi && (in_loop[bi] || bi >= to) => {
+                                Op::Param(src)
+                                    if src < 8 && can_phi && (in_loop[bi] || bi >= to) =>
+                                {
                                     let bit = 1u8 << src;
                                     if phis[bi] & bit == 0 {
                                         phis[bi] |= bit;
@@ -2018,7 +2061,8 @@ impl ByteBases {
         // the first iteration, with its actual incoming register values.
         let pc = c.r.blocks[self.head as usize].pc;
         if c.row.is_some() {
-            c.enter_mid(args, pc);
+            let spill = c.frame.edge_enter_mid_spill(c.at);
+            c.enter_mid(args, pc, spill);
             c.label("lookup_start".into());
             return;
         }
@@ -2168,7 +2212,8 @@ impl Lx<'_> {
         let b = &self.r.blocks[bi];
         if self.row.is_some() {
             let args: Vec<_> = (0..NP).map(|k| format!("%b{bi}_p{k}")).collect();
-            return self.enter_mid(&args, b.pc);
+            let spill = self.frame.enter_mid_spill();
+            return self.enter_mid(&args, b.pc, spill);
         }
         for k in 0..NP as u32 {
             if self.dirty & (1 << k) != 0 {
@@ -2249,7 +2294,8 @@ impl Lx<'_> {
         self.label(fail);
         let pc = self.r.blocks[head as usize].pc;
         if self.row.is_some() {
-            self.enter_mid(args, pc);
+            let spill = self.frame.edge_enter_mid_spill(self.at);
+            self.enter_mid(args, pc, spill);
         } else {
             for (k, arg) in args.iter().enumerate() {
                 self.store_state(param_off(k as u32), arg);
@@ -2278,17 +2324,13 @@ impl Lx<'_> {
     /// Emit a widened `LoopBases` access (either static constant-base or preheader-guarded
     /// invariant-base), using `zext` or `sext` per proven interval and verifying with
     /// `@tcir_addr_same` under `Addresses::Checked`.
-    fn loop_base_ptr(
-        &mut self,
-        addr: V,
-        exact: &str,
-        names: [&str; 3],
-    ) -> Option<String> {
+    fn loop_base_ptr(&mut self, addr: V, exact: &str, names: [&str; 3]) -> Option<String> {
         let [me, index, ptr] = names;
         if !self.fast.is_empty() || self.copy_flags.is_some() || self.index_alias.is_some() {
             return None;
         }
-        if let Some(&(ki, shift, ext, disp_u)) = self.loop_bases.const_accesses.get(&(self.bi, addr))
+        if let Some(&(ki, shift, ext, disp_u)) =
+            self.loop_bases.const_accesses.get(&(self.bi, addr))
         {
             let iv = format!("%b{}_p{ki}", self.bi);
             let ext_i64 = match ext {
@@ -3029,24 +3071,29 @@ impl FoldPlan {
             }
             ((from + 1)..to).all(|k| Some(k) == allow || is_pure_nontrapping(&ops[k]))
         };
-        let eligible_f32_or_i32 = |ld: V, consumer: usize, skip: &HashSet<usize>| -> Option<usize> {
-            let li = ld as usize;
-            if !range.contains(&li)
-                || li >= consumer
-                || uses[li] != 1
-                || blocked_loads.contains(&li)
-                || root_blocked.contains(&li)
-                || zext_defs.contains(&ld)
-                || skip.contains(&li)
-            {
-                return None;
-            }
-            if !matches!(ops[li], Op::Load { size: 4, .. }) {
-                return None;
-            }
-            pure_between(li, consumer, None).then_some(li)
-        };
-        let try_f64 = |lo: V, hi: V, consumer: usize, skip: &HashSet<usize>| -> Option<(FoldF64, [usize; 2])> {
+        let eligible_f32_or_i32 =
+            |ld: V, consumer: usize, skip: &HashSet<usize>| -> Option<usize> {
+                let li = ld as usize;
+                if !range.contains(&li)
+                    || li >= consumer
+                    || uses[li] != 1
+                    || blocked_loads.contains(&li)
+                    || root_blocked.contains(&li)
+                    || zext_defs.contains(&ld)
+                    || skip.contains(&li)
+                {
+                    return None;
+                }
+                if !matches!(ops[li], Op::Load { size: 4, .. }) {
+                    return None;
+                }
+                pure_between(li, consumer, None).then_some(li)
+            };
+        let try_f64 = |lo: V,
+                       hi: V,
+                       consumer: usize,
+                       skip: &HashSet<usize>|
+         -> Option<(FoldF64, [usize; 2])> {
             let (li, hi_i) = (lo as usize, hi as usize);
             if li == hi_i
                 || !range.contains(&li)
@@ -3146,9 +3193,7 @@ impl FoldPlan {
                     }
                 }
                 Op::X87(
-                    X87::PushF32(v)
-                    | X87::Arith(_, _, FSrc::F32(v))
-                    | X87::Com(FSrc::F32(v)),
+                    X87::PushF32(v) | X87::Arith(_, _, FSrc::F32(v)) | X87::Com(FSrc::F32(v)),
                 )
                 | Op::Sd(
                     Sd::Arith(_, _, SdSrc::F32(v))

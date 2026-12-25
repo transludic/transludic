@@ -1005,12 +1005,13 @@ impl Lx<'_> {
     }
 
     /// On at the block at `pc`, where a plan of this body doesn't hold, in the body that takes
-    /// the function's other entries. `args` are the block's parameters.
-    pub(super) fn enter_mid(&mut self, args: &[String], pc: u32) {
+    /// the function's other entries. `args` are the block's parameters; `spill` is the promoted
+    /// frame slot mask to materialize at this guard point.
+    pub(super) fn enter_mid(&mut self, args: &[String], pc: u32, spill: super::frame::SpillMasks) {
         debug_assert_eq!(self.vmask, 0);
         let regs: Regs = std::array::from_fn(|k| args[k].clone());
         let em_tag = self.fresh("em");
-        self.materialize_slots(self.frame.enter_mid_spill(), &em_tag);
+        self.materialize_slots(spill, &em_tag);
         self.store_state(S_FLAGS, &args[FLAGS]);
         let name = if self.frame.has_promoted() || self.internal_mid {
             mid_symbol(self.r.pc)
