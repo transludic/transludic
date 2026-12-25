@@ -838,21 +838,27 @@ pub(crate) fn fault_line(test: &str, mode: &str) -> String {
 /// The faulting copies' count: more elements than run in line, so the runtime's.
 const LONG: u32 = front::REP_INLINE + 8;
 
-/// `rep movsd` of more elements than run in line (the runtime's copy, one bulk move up or
-/// down), into a read-only page, across a page, within it or down: at the fault the runtime
+/// `rep movsd` of more elements than run in line (the runtime's copy, page-chunked in `DF`
+/// order), into a read-only page, across a page, within it or down: at the fault the runtime
 /// CPU is as Rust mode's call leaves it, every register the function had changed before
-/// included ("tail": by a short copy in line too), and the three of the instruction as before
-/// it (Intel SDM vol. 2B REP has them as before the iteration that faults; the bulk move has
-/// no iterations to count). Each in a process of its own, which the fault ends.
+/// included ("tail": by a short copy in line too), and `esi`/`edi`/`ecx` advanced past the
+/// completed pages to the exact faulting iteration (Intel SDM vol. 2B REP). Each in a process
+/// of its own, which the fault ends.
 #[test]
 fn tc_rep_movs_fault() {
     const NAME: &str = "tests_tcexec_rep::tc_rep_movs_fault";
     let Ok(mode) = std::env::var(CHILD) else {
-        for way in ["up", "within", "down", "tail"] {
+        for (way, want_ecx, want_past) in [
+            ("up", LONG - 2, 8isize),
+            ("within", LONG, 0),
+            ("down", LONG - 3, 16),
+            ("tail", LONG - 1, 8),
+        ] {
             let at = |who: &str| fault_line(NAME, &format!("{who} {way}"));
             let (rust, ir) = (at("rust"), at("ir"));
             assert_eq!(ir, rust, "{way}");
-            assert!(rust.contains(&format!(" ecx {LONG} ")), "{rust}");
+            assert!(rust.contains(&format!(" ecx {want_ecx} ")), "{rust}");
+            assert!(rust.contains(&format!(" past {want_past} ")), "{rust}");
             assert!(rust.contains(" eax 0x77 "), "{rust}");
             let want = if way == "tail" { 0xf00d } else { 0x5eed };
             assert!(rust.contains(&format!(" ebx {want:#x} ")), "{rust}");

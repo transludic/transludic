@@ -271,8 +271,10 @@ impl Fe<'_> {
                 self.applied = false;
                 let zero = self.c(0);
                 let on = self.ask_dos(IF_BIT, zero, zero);
-                let rest = self.binc(Bin::And, f, !0x200);
+                let rest = self.binc(Bin::And, f, !runtime::Flags::IF_BIT);
                 let v = self.bin(Bin::Or, rest, on);
+                let v = self.binc(Bin::Or, v, runtime::Flags::FIXED_1);
+                let v = self.binc(Bin::And, v, !runtime::Flags::PUSH_CLEAR);
                 self.push(if i.mnemonic() == Pushf { 2 } else { 4 }, v);
             }
             Popf | Popfd => {
@@ -280,14 +282,23 @@ impl Fe<'_> {
                 let v = self.pop(if short { 2 } else { 4 });
                 let ip = self.c(i.ip32());
                 self.ask_dos(SET_IF, v, ip);
-                let v = if short {
-                    let old = self.cur_flags();
-                    let high = self.binc(Bin::And, old, 0xffff_0000);
-                    self.bin(Bin::Or, high, v)
+                let old = self.old_flags();
+                let (keep_mask, user_mask) = if short {
+                    (
+                        runtime::Flags::POPF_KEEP & !runtime::Flags::IF_BIT,
+                        runtime::Flags::POPF_USER | runtime::Flags::IF_BIT,
+                    )
                 } else {
-                    v
+                    (
+                        runtime::Flags::POPFD_KEEP & !runtime::Flags::IF_BIT,
+                        runtime::Flags::POPFD_USER | runtime::Flags::IF_BIT,
+                    )
                 };
-                self.flags = Some(v);
+                let kept = self.binc(Bin::And, old, keep_mask);
+                let v = self.binc(Bin::And, v, user_mask);
+                let f = self.bin(Bin::Or, kept, v);
+                let f = self.binc(Bin::Or, f, runtime::Flags::FIXED_1);
+                self.flags = Some(f);
                 self.pending = None;
                 self.applied = false;
             }
@@ -363,7 +374,7 @@ impl Fe<'_> {
     /// A runtime operation that may read and change the whole CPU: the state goes there and is
     /// read back.
     fn call_dos(&mut self, id: u32, a: V, b: V) -> V {
-        let state = Some(Box::new(self.state(TRACKED)));
+        let state = Some(Box::new(self.state(TRACKED, true)));
         let v = self.emit(Op::Dos { id, a, b, state });
         self.reload();
         v
@@ -551,8 +562,7 @@ impl Fe<'_> {
     }
 
     /// A far return or iretd at a block's end: its offset, the stack popped of it, the selector
-    /// (ignored) and iretd's flags (the runtime, which called the handler, restores those). None
-    /// for a near return.
+    /// (ignored), and for iretd the popped eflags (and DOS IF). None for a near return.
     pub(super) fn far_ret(&mut self, i: &Instruction) -> Option<V> {
         use Code::*;
         let (size, pops) = match i.code() {
@@ -565,8 +575,34 @@ impl Fe<'_> {
         };
         let esp = self.reg32(Register::ESP);
         let t = self.load(size, false, esp);
+        let f = if i.code() == Iretd {
+            let at_f = self.binc(Bin::Add, esp, 8);
+            Some(self.load(4, false, at_f))
+        } else {
+            None
+        };
         let sp = self.binc(Bin::Add, esp, pops);
         self.set_reg32(Register::ESP, sp);
+        if let Some(v) = f {
+            let ip = self.c(i.ip32());
+            self.ask_dos(SET_IF, v, ip);
+            let old = self.old_flags();
+            let kept = self.binc(
+                Bin::And,
+                old,
+                runtime::Flags::POPFD_KEEP & !runtime::Flags::IF_BIT,
+            );
+            let v = self.binc(
+                Bin::And,
+                v,
+                runtime::Flags::POPFD_USER | runtime::Flags::IF_BIT,
+            );
+            let f = self.bin(Bin::Or, kept, v);
+            let f = self.binc(Bin::Or, f, runtime::Flags::FIXED_1);
+            self.flags = Some(f);
+            self.pending = None;
+            self.applied = false;
+        }
         Some(t)
     }
 }

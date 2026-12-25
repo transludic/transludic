@@ -301,7 +301,7 @@ function firstApartSlots(got, want, base, fp) {
 /// bit, and memory allows NaN differences only at recorded `fp` slots. With `skipBelowEsp`
 /// (true only for the frame-promoted register form, P38), stack bytes strictly below ESP are
 /// skipped; portable and non-frame forms compare every stack byte. Without `nan`, every bit.
-function diff(got, want, mask, nan, fp, skipBelowEsp = false) {
+function diff(got, want, mask, nan, fp, skipBelowEsp = false, ccMask = 0xffff) {
   if (got.length !== OUT_LEN || want.length !== OUT_LEN) return [`an end of ${got.length} bytes, want ${want.length}`];
   const bad = [];
   for (const [name, at, len] of OUT) {
@@ -309,6 +309,9 @@ function diff(got, want, mask, nan, fp, skipBelowEsp = false) {
     if (name === 'flags') {
       const [a, b] = [g.readUInt32LE(0), w.readUInt32LE(0)];
       if (((a ^ b) & mask) >>> 0) bad.push(`flags ${a.toString(16)} want ${b.toString(16)}`);
+    } else if (name === 'x87 cc') {
+      const [a, b] = [g.readUInt16LE(0), w.readUInt16LE(0)];
+      if ((a ^ b) & ccMask) bad.push(`x87 cc ${a.toString(16)} want ${b.toString(16)}`);
     } else if (!g.equals(w)) {
       let o;
       if (nan && name === 'st') {
@@ -449,12 +452,14 @@ const PLATFORM = [
 /// How `got` differs from `want`: { other: [fields that aren't x87 registers or memory],
 /// slots: [[where, got's 8 bytes, want's]] } for the x87 registers and the windows' 8-byte
 /// slots, without what `diff` lets pass by `nan`.
-function slots(got, want, mask, nan, fp, skipBelowEsp = false) {
+function slots(got, want, mask, nan, fp, skipBelowEsp = false, ccMask = 0xffff) {
   const r = { other: [], slots: [] };
   for (const [name, at, len] of OUT) {
     const [g, w] = [got.subarray(at, at + len), want.subarray(at, at + len)];
     if (name === 'flags') {
       if (((g.readUInt32LE(0) ^ w.readUInt32LE(0)) & mask) >>> 0) r.other.push(name);
+    } else if (name === 'x87 cc') {
+      if ((g.readUInt16LE(0) ^ w.readUInt16LE(0)) & ccMask) r.other.push(name);
     } else if (g.equals(w)) {
       continue;
     } else if (name === 'st' || name === 'data window' || name === 'stack window') {
@@ -487,8 +492,8 @@ function slots(got, want, mask, nan, fp, skipBelowEsp = false) {
 /// The PLATFORM entry a run's difference is, or undefined: `ops` is what the runner's
 /// interpreter stepped for the same run (tcx_ops). The entry names every listed instruction
 /// the run stepped: with one it doesn't name, nothing says which made the difference.
-function platformOf(got, want, mask, ops, nan, fp, skipBelowEsp = false) {
-  const d = slots(got, want, mask, nan, fp, skipBelowEsp);
+function platformOf(got, want, mask, ops, nan, fp, skipBelowEsp = false, ccMask = 0xffff) {
+  const d = slots(got, want, mask, nan, fp, skipBelowEsp, ccMask);
   const did = stepped(ops);
   if (d.other.length || !d.slots.length || !did.length) return undefined;
   const p = PLATFORM.find((e) => did.every((o) => e.ops.includes(o)) && d.slots.every(([, a, b]) => e.slot(a, b)));
@@ -682,14 +687,15 @@ function runCase(m, c) {
   }
   const end = take(m, X.tcx_out(pc));
   const skipBelowEsp = Boolean(c.frames);
-  const apart = diff(end, host, 0xffffffff, c.nan, c.fp, skipBelowEsp);
-  const state = diff(end, want, c.mask, c.nan, c.fp, skipBelowEsp);
+  const ccMask = c.cc_mask ?? 0xffff;
+  const apart = diff(end, host, 0xffffffff, c.nan, c.fp, skipBelowEsp, 0xffff);
+  const state = diff(end, want, c.mask, c.nan, c.fp, skipBelowEsp, ccMask);
   if (state.length && !fail.length) {
     const own = ownEnd(m, c, kind === EXIT.GAP || kind === EXIT.GUARD ? pc : null);
     if (own === null) return { fail: [...state, "this build's interpreter doesn't finish the run"], trapped: true };
     const ops = X.tcx_ops(0);
-    const same = !diff(end, own, c.mask, c.nan, c.fp, skipBelowEsp).length;
-    const platform = same ? platformOf(end, want, c.mask, ops, c.nan, c.fp, skipBelowEsp) : undefined;
+    const same = !diff(end, own, c.mask, c.nan, c.fp, skipBelowEsp, ccMask).length;
+    const platform = same ? platformOf(end, want, c.mask, ops, c.nan, c.fp, skipBelowEsp, ccMask) : undefined;
     if (platform) return { fail, platform: { ...platform, ops: stepped(ops) }, apart };
     state.push(`(this build's interpreter ${same ? 'ends the same way' : 'ends another way'}; of PLATFORM's instructions it stepped ${stepped(ops).join(', ') || 'none'}: not a difference PLATFORM lists)`);
   }

@@ -377,6 +377,7 @@ fn replay(ctx: &mut Context, call: &J, f: runtime::ContFn, seq: &mut SeqState) -
     push_call(ctx, &slots);
     let esp0 = ctx.cpu.regs.esp;
     crate::kernel32::set_last_error(SENTINEL);
+    ctx.cpu.fpu.to_plain();
     let fpu_depth = (8 - ctx.cpu.fpu.st_top);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(ctx)));
     if let Err(e) = r {
@@ -387,6 +388,7 @@ fn replay(ctx: &mut Context, call: &J, f: runtime::ContFn, seq: &mut SeqState) -
             .unwrap_or_default();
         return vec![format!("panicked: {msg}")];
     }
+    ctx.cpu.fpu.to_plain();
     let kind = call.get("ret").str();
     let st0 = if kind == "f64" && (8 - ctx.cpu.fpu.st_top) > fpu_depth {
         let v = *ctx.cpu.fpu.st0();

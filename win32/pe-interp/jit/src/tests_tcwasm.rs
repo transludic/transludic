@@ -412,6 +412,7 @@ impl Case {
         called: u64,
         (c, i): (&Out, &Out),
         mask: u32,
+        cc_mask: u16,
         (stored, steps): (u8, u64),
     ) {
         let Some((dir, head, mem)) = self.0 else {
@@ -425,7 +426,7 @@ impl Case {
             .map(|&(off, w)| format!("[{off},{w}]"))
             .collect();
         let line = format!(
-            "{head}, \"x\": [{kind}, {pc}], \"called\": {called}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"nan\": [{}, {stored}], \"fp\": [{}], \"steps\": {steps}, \"beyond\": {}}}\n",
+            "{head}, \"x\": [{kind}, {pc}], \"called\": {called}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"cc_mask\": {cc_mask}, \"nan\": [{}, {stored}], \"fp\": [{}], \"steps\": {steps}, \"beyond\": {}}}\n",
             hex(&bytes(c)),
             hex(&bytes(i)),
             c.plain_fp,

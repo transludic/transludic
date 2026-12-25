@@ -301,6 +301,7 @@ fn runtime_fns() -> Vec<(&'static str, usize)> {
         ("tcir_fprem", t::tcir_fprem as *const () as usize),
         ("tcir_fprem_cc", t::tcir_fprem_cc as *const () as usize),
         ("tcir_ldmxcsr", t::tcir_ldmxcsr as *const () as usize),
+        ("tcir_stmxcsr", t::tcir_stmxcsr as *const () as usize),
         ("tcir_maskmov", t::tcir_maskmov as *const () as usize),
         ("tcir_left", t::tcir_left as *const () as usize),
         ("tcir_builtin", t::tcir_builtin as *const () as usize),

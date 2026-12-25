@@ -207,9 +207,13 @@ pub(super) fn marks(
     })
 }
 
-/// The arithmetic flags, as iced names them (tc has no AF).
-const ARITH: u32 =
-    RflagsBits::CF | RflagsBits::PF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
+/// The arithmetic flags, as iced names them.
+const ARITH: u32 = RflagsBits::CF
+    | RflagsBits::PF
+    | RflagsBits::AF
+    | RflagsBits::ZF
+    | RflagsBits::SF
+    | RflagsBits::OF;
 
 /// What the code from some point on does with the flags it finds there.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -376,7 +380,14 @@ impl<'a> Reads<'a> {
                 Mnemonic::Pushf | Mnemonic::Pushfd => 0,
                 _ => i.iced.rflags_read() & ARITH,
             };
-            let written = i.iced.rflags_modified();
+            let written = if matches!(
+                i.iced.mnemonic(),
+                Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
+            ) {
+                i.iced.rflags_modified() & !RflagsBits::AF
+            } else {
+                i.iced.rflags_modified()
+            };
             now.read = read | now.read & !written;
             now.pass &= !written;
         }
@@ -571,6 +582,7 @@ fn joined(bits: u32, sep: &str) -> String {
     let all = [
         (RflagsBits::CF, "CF"),
         (RflagsBits::PF, "PF"),
+        (RflagsBits::AF, "AF"),
         (RflagsBits::ZF, "ZF"),
         (RflagsBits::SF, "SF"),
         (RflagsBits::OF, "OF"),

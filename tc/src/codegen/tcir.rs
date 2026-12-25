@@ -1258,6 +1258,22 @@ impl CodeGen<'_> {
             }
             None => formed,
         };
+        let formed = match &self.ir_af_flags {
+            Some((af_entry, af_ret)) => {
+                let owner = part.split.get(&f.entry).copied().unwrap_or(f.entry);
+                let returns_af = af_ret.contains(&f.entry) || af_ret.contains(&owner);
+                let mut af_reads: HashSet<u32> = af_entry.iter().copied().collect();
+                // For a split chunk with an unresolved indirect jump, keep AF live across it if
+                // any sibling chunk reads AF at entry.
+                if let Some((sib_blocks, _)) = &siblings
+                    && sib_blocks.keys().any(|pc| af_entry.contains(pc))
+                {
+                    af_reads.extend(&unknown_jumps);
+                }
+                formed.with_af_reads(af_reads, returns_af)
+            }
+            None => formed,
+        };
         let formed = match siblings {
             Some((blocks, whole)) => formed.with_chunks(blocks, whole),
             None => formed,

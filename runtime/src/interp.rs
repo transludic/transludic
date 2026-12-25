@@ -1152,6 +1152,7 @@ pub fn run(ctx: &mut Context, pc: u32) -> u32 {
     }
     let hook = ENTRY_HOOK.load(Ordering::Relaxed);
     if !hook.is_null() {
+        ctx.cpu.fpu.to_plain();
         let f: EntryHookFn = unsafe { std::mem::transmute(hook) };
         if let Some(r) = f(ctx, pc) {
             return r;
@@ -1197,6 +1198,7 @@ fn cold_entry(ctx: &mut Context, pc: u32) -> Option<u32> {
         ctx.func_cache = Context::new_func_cache();
         *ctx.cache.borrow_mut() = Default::default();
         clear_blocks();
+        ctx.cpu.fpu.to_plain();
         return Some(ctx.dispatch(pc));
     }
     crate::cold::hit(pc);
@@ -1313,8 +1315,9 @@ fn came_back(ctx: &Context, r: u32, next: u32) -> bool {
 fn hook_exit(ctx: &mut Context, x: &BlockExit) -> Result<u32, u32> {
     match x.flow {
         Flow::Next => Ok(x.next),
-        Flow::Jump(t) => {
+        Flow::Jump(t) | Flow::Fault(t) => {
             if !stays(ctx, t) {
+                ctx.cpu.fpu.to_plain();
                 return Err(ctx.dispatch(t));
             }
             if t <= x.at {
@@ -1322,20 +1325,37 @@ fn hook_exit(ctx: &mut Context, x: &BlockExit) -> Result<u32, u32> {
             }
             if t <= x.at && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
                 note_resume(t);
+                ctx.cpu.fpu.to_plain();
                 return Err(t);
             }
             Ok(t)
         }
         Flow::Call(t) => {
             ctx.push32(x.next);
+            ctx.cpu.fpu.to_plain();
             let r = ctx.dispatch(t);
             if !came_back(ctx, r, x.next) {
                 note_resume(x.next);
+                ctx.cpu.fpu.to_plain();
                 return Err(r);
             }
             Ok(x.next)
         }
-        Flow::Ret(t) => Err(t),
+        Flow::Call16(t) => {
+            ctx.push16_flat(x.next as u16);
+            ctx.cpu.fpu.to_plain();
+            let r = ctx.dispatch(t);
+            if !came_back(ctx, r, x.next) {
+                note_resume(x.next);
+                ctx.cpu.fpu.to_plain();
+                return Err(r);
+            }
+            Ok(x.next)
+        }
+        Flow::Ret(t) => {
+            ctx.cpu.fpu.to_plain();
+            Err(t)
+        }
     }
 }
 
@@ -1357,6 +1377,7 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
         let jit = if let Some(x) = pending.take() {
             Some(x)
         } else if head && !hook.is_null() {
+            ctx.cpu.fpu.to_plain();
             let f: BlockHookFn = unsafe { std::mem::transmute(hook) };
             f(ctx, pc)
         } else {
@@ -1386,6 +1407,7 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
             if log_on() {
                 eprintln!("interp: exit to translated {pc:#x}");
             }
+            ctx.cpu.fpu.to_plain();
             return ctx.dispatch(pc);
         }
         first = false;
@@ -1411,13 +1433,14 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                         break;
                     }
                 }
-                Flow::Jump(t) => {
+                Flow::Jump(t) | Flow::Fault(t) => {
                     // A tail jump to a builtin (a COM method through its vtable, an import
                     // through a thunk), or out of the code the interpreter may run (copied
                     // code, or junk that should fail as unknown-addr): dispatch takes it from
                     // here.
                     if d.stay.get() != Some(t) {
                         if !stays(ctx, t) {
+                            ctx.cpu.fpu.to_plain();
                             return ctx.dispatch(t);
                         }
                         // Kept only once a code range is registered: before that, `plausible`
@@ -1438,6 +1461,7 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                     }
                     if t <= at && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
                         note_resume(t);
+                        ctx.cpu.fpu.to_plain();
                         return t;
                     }
                     pc = t;
@@ -1446,16 +1470,34 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                 }
                 Flow::Call(t) => {
                     ctx.push32(next);
+                    ctx.cpu.fpu.to_plain();
                     let r = ctx.dispatch(t);
                     if !came_back(ctx, r, next) {
                         note_resume(next);
+                        ctx.cpu.fpu.to_plain();
                         return r;
                     }
                     pc = next;
                     head = true;
                     break;
                 }
-                Flow::Ret(t) => return t,
+                Flow::Call16(t) => {
+                    ctx.push16_flat(next as u16);
+                    ctx.cpu.fpu.to_plain();
+                    let r = ctx.dispatch(t);
+                    if !came_back(ctx, r, next) {
+                        note_resume(next);
+                        ctx.cpu.fpu.to_plain();
+                        return r;
+                    }
+                    pc = next;
+                    head = true;
+                    break;
+                }
+                Flow::Ret(t) => {
+                    ctx.cpu.fpu.to_plain();
+                    return t;
+                }
             }
         }
         last = Some(blk);
@@ -1481,6 +1523,10 @@ mod tests_child;
 #[cfg(test)]
 mod tests_code_copy;
 #[cfg(test)]
+mod tests_cpuid_sse3;
+#[cfg(test)]
+mod tests_ctrl_audit;
+#[cfg(test)]
 mod tests_divide;
 #[cfg(test)]
 mod tests_divide_sizes;
@@ -1493,9 +1539,13 @@ mod tests_epoch;
 #[cfg(test)]
 mod tests_exit_flags;
 #[cfg(test)]
+mod tests_gp_fallback;
+#[cfg(test)]
 mod tests_hook_heads;
 #[cfg(test)]
 mod tests_ircount;
+#[cfg(test)]
+mod tests_iretd_flags;
 #[cfg(test)]
 mod tests_locked;
 #[cfg(all(test, target_arch = "x86_64"))]
@@ -1503,11 +1553,15 @@ mod tests_maskmov;
 #[cfg(test)]
 mod tests_mfence;
 #[cfg(test)]
+mod tests_mxcsr_daz;
+#[cfg(test)]
 mod tests_operands;
 #[cfg(test)]
 mod tests_origin;
 #[cfg(test)]
 mod tests_real;
+#[cfg(test)]
+mod tests_real_de;
 #[cfg(test)]
 mod tests_real_hlt;
 #[cfg(test)]
@@ -1522,6 +1576,8 @@ mod tests_retfw_tc;
 mod tests_retro;
 #[cfg(test)]
 mod tests_smc;
+#[cfg(all(test, feature = "x64"))]
+mod tests_sse_no_flag;
 #[cfg(all(test, not(any(feature = "guest-fold", feature = "null_page_check"))))]
 mod tests_step;
 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
@@ -1534,7 +1590,15 @@ mod tests_step_native32;
 ))]
 mod tests_step_rows;
 #[cfg(test)]
+mod tests_string16_wrap;
+#[cfg(test)]
 mod tests_ud;
+#[cfg(test)]
+mod tests_unreal_mode;
+#[cfg(test)]
+mod tests_win_far;
+#[cfg(test)]
+mod tests_x87_handover;
 #[cfg(test)]
 mod tests_x87pc;
 #[cfg(test)]

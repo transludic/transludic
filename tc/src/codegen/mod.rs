@@ -36,6 +36,8 @@ mod tests;
 #[cfg(test)]
 mod tests_addr16;
 #[cfg(test)]
+mod tests_af_entry;
+#[cfg(test)]
 mod tests_atomics;
 #[cfg(test)]
 mod tests_callflags;
@@ -981,6 +983,9 @@ pub struct CodeGen<'a> {
     /// `entry`) and those whose callers read the flags after the call (`ret`), set before any
     /// function is lowered (front::Formed::with_call_reads). None: every call reads them.
     ir_call_flags: Option<callflags::CallReads>,
+    /// Companion AF-only `(af_entry, af_ret)` sets from `func::af_modes` (`with_af_reads`),
+    /// keeping AF propagation exact without adding AF overhead to CF/ZF-only cross-call traffic.
+    ir_af_flags: Option<callflags::CallReads>,
     /// Function mode: indirect call site -> the targets it gets guarded direct calls for
     /// (guards.rs).
     call_guards: HashMap<u32, Vec<u32>>,
@@ -1097,6 +1102,7 @@ impl<'a> CodeGen<'a> {
             kept: None,
             returns_flags: None,
             ir_call_flags: None,
+            ir_af_flags: None,
             call_guards: if functions {
                 guards::load()
             } else {
@@ -1893,6 +1899,7 @@ regs.esp = {stack_pointer:#x};
             {
                 self.ir_call_flags = Some((entry, ret));
             }
+            self.ir_af_flags = Some(func::af_modes(&part, blocks, &Default::default()));
         }
         // Register masks (regmask.rs); TC_REGMASK=0 for full spills. Not combined with frame
         // lifting or --abi-trust, which have their own spill rules.

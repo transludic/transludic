@@ -581,11 +581,25 @@ pub extern "C" fn tcir_fist(width: u32, cw: u32, a: f64) -> i64 {
     }
 }
 
-/// ldmxcsr of `v` (jit ir::Op::Ldmxcsr; irsimd): MXCSR isn't modelled, a mode it asks for is
-/// reported (fpu.rs ldmxcsr, which Rust mode's codegen/sse.rs calls).
+/// ldmxcsr of `v` (jit ir::Op::Ldmxcsr; irsimd): updates `ctx.cpu.mxcsr` (masking unsupported
+/// bits per MXCSR_MASK 0xffbf) and reports unmodelled modes through `fpu.rs ldmxcsr` (F7).
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
 #[unsafe(no_mangle)]
-pub extern "C" fn tcir_ldmxcsr(v: u32) {
+pub unsafe extern "C" fn tcir_ldmxcsr(st: *mut u8, v: u32) {
+    let ctx = unsafe { ctx_of(st) };
     crate::ldmxcsr(v);
+    ctx.cpu.mxcsr = v & crate::fpu::MXCSR_MASK;
+}
+
+/// stmxcsr (jit ir::Op::Stmxcsr; F7): reads `ctx.cpu.mxcsr`.
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tcir_stmxcsr(st: *mut u8) -> u32 {
+    unsafe { ctx_of(st) }.cpu.mxcsr
 }
 
 /// fnstenv, fldenv, fnsave, frstor (jit ir::Op::FpuImage) at guest address `addr`: the Context
@@ -597,23 +611,27 @@ pub extern "C" fn tcir_ldmxcsr(v: u32) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_fpu_image(st: *mut u8, op: u32, addr: u32) {
     let ctx = unsafe { ctx_of(st) };
+    if op & 0x100 != 0 {
+        ctx.cpu.fpu.enter_mmx_mask(((op >> 16) & 0xff) as u8);
+        return;
+    }
     let wide = op & 4 != 0;
     // irsimd: fxsave, fxrstor (ir::FpuImage::FxSave, FxRstor).
     match op {
-        8 => return ctx.fxsave(addr),
-        9 => return ctx.fxrstor(addr),
+        8 => ctx.fxsave(addr),
+        9 => ctx.fxrstor(addr),
         // fxtract, fbld, fbstp (ir::FpuImage::Xtract, Bld, Bstp): the interpreter's.
-        16 => return ctx.cpu.fpu.fxtract(),
-        17 => return ctx.fbld(addr),
-        18 => return ctx.fbstp(addr),
-        _ => {}
+        16 => ctx.cpu.fpu.fxtract(),
+        17 => ctx.fbld(addr),
+        18 => ctx.fbstp(addr),
+        _ => match op & 3 {
+            0 => ctx.fnstenv(addr, wide),
+            1 => ctx.fldenv(addr, wide),
+            2 => ctx.fnsave(addr, wide),
+            _ => ctx.frstor(addr, wide),
+        },
     }
-    match op & 3 {
-        0 => ctx.fnstenv(addr, wide),
-        1 => ctx.fldenv(addr, wide),
-        2 => ctx.fnsave(addr, wide),
-        _ => ctx.frstor(addr, wide),
-    }
+    ctx.cpu.fpu.to_plain();
 }
 
 /// A divide error in compiled code (jit ir::Op::DivError), the state written back: Rust mode's

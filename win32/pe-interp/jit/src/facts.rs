@@ -1602,6 +1602,7 @@ pub fn inputs(op: &Op, mut f: impl FnMut(V, bool)) {
         | Op::Spin(_)
         | Op::Barrier
         | Op::Rdtsc
+        | Op::Stmxcsr
         | Op::DosDue
         | Op::LoadSlot(_) => {}
         Op::StoreState(_, x)
@@ -2239,7 +2240,7 @@ impl Walk<'_> {
                         out.x87_low = x87_low(out.x87_low, st, 1);
                         st = depth(st.0 - 1, st.1);
                     }
-                    FpuImage::FxSave | FpuImage::Stenv(_) => {}
+                    FpuImage::FxSave | FpuImage::Stenv(_) | FpuImage::MmxSync(_) => {}
                     FpuImage::Ldenv(_)
                     | FpuImage::Save(_)
                     | FpuImage::Rstor(_)
@@ -2530,6 +2531,7 @@ impl Walk<'_> {
                 | Op::RtF32(..)
                 | Op::F32Sqrt(_)
                 | Op::Ldmxcsr(_)
+                | Op::Stmxcsr
                 | Op::Packed { .. }
                 | Op::PackedLane { .. }
                 | Op::FCmp64(..)

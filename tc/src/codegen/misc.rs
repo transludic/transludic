@@ -461,14 +461,15 @@ impl<'a> CodeGen<'a> {
             }
 
             Lahf => {
-                // AH = SF ZF 0 AF 0 PF 1 CF (AF isn't modelled).
+                // AH = SF ZF 0 AF 0 PF 1 CF.
                 let f = |n: &str| format!("ctx.cpu.flags.contains(Flags::{n})");
                 self.line(set_reg(
                     iced_x86::Register::AH,
                     format!(
-                        "(({} as u8) << 7) | (({} as u8) << 6) | (({} as u8) << 2) | 2 | ({} as u8)",
+                        "(({} as u8) << 7) | (({} as u8) << 6) | (({} as u8) << 4) | (({} as u8) << 2) | 2 | ({} as u8)",
                         f("SF"),
                         f("ZF"),
+                        f("AF"),
                         f("PF"),
                         f("CF")
                     ),
@@ -490,7 +491,7 @@ impl<'a> CodeGen<'a> {
             }
             // pushf/popf with a 16-bit operand: flat DOS too (issue 893).
             Pushf if self.module.is_flat_dos() || self.module.is_dos() => self.line(format!(
-                "ctx.{}(((ctx.cpu.flags.bits() & !0x200) | runtime::dos::if_bit()) as u16);",
+                "ctx.{}(Flags::pushed_image((ctx.cpu.flags.bits() & !0x200) | runtime::dos::if_bit()) as u16);",
                 self.push16()
             )),
             Popf if self.module.is_flat_dos() || self.module.is_dos() => {
@@ -499,38 +500,36 @@ impl<'a> CodeGen<'a> {
                     "runtime::dos::set_if_at(popped_flags & 0x200 != 0, {:#x});",
                     instr.ip32()
                 ));
-                self.line("ctx.cpu.flags = Flags::from_bits_retain((ctx.cpu.flags.bits() & 0xFFFF_0000) | popped_flags as u32);");
+                self.line("ctx.cpu.flags = Flags::from_bits_retain(Flags::popped_16(ctx.cpu.flags.bits(), popped_flags, true));");
             }
-            Pushfd if self.module.is_flat_dos() || self.module.is_dos() => {
-                self.line("ctx.push32((ctx.cpu.flags.bits() & !0x200) | runtime::dos::if_bit());")
-            }
+            Pushfd if self.module.is_flat_dos() || self.module.is_dos() => self.line(
+                "ctx.push32(Flags::pushed_image((ctx.cpu.flags.bits() & !0x200) | runtime::dos::if_bit()));",
+            ),
             Popfd if self.module.is_flat_dos() || self.module.is_dos() => {
                 self.line("let popped_flags = ctx.pop32();");
                 self.line(format!(
                     "runtime::dos::set_if_at(popped_flags & 0x200 != 0, {:#x});",
                     instr.ip32()
                 ));
-                self.line("ctx.cpu.flags = Flags::from_bits_retain(popped_flags);");
+                self.line("ctx.cpu.flags = Flags::from_bits_retain(Flags::popped_32(ctx.cpu.flags.bits(), popped_flags, true));");
             }
             Pushf => self.line(format!(
-                "ctx.{}(ctx.cpu.flags.bits() as u16);",
+                "ctx.{}(Flags::pushed_image(ctx.cpu.flags.bits()) as u16);",
                 self.push16()
             )),
-            Pushfd => self.line("ctx.push32(ctx.cpu.flags.bits());"),
-            Pushfq => self.line("ctx.push64(ctx.cpu.flags.bits() as u64);"),
+            Pushfd => self.line("ctx.push32(Flags::pushed_image(ctx.cpu.flags.bits()));"),
+            Pushfq => self.line("ctx.push64(Flags::pushed_image(ctx.cpu.flags.bits()) as u64);"),
             Popfq => {
                 self.line("let popped_flags = ctx.pop64() as u32;");
-                self.line("ctx.cpu.flags = Flags::from_bits_retain(popped_flags);");
+                self.line("ctx.cpu.flags = Flags::from_bits_retain(Flags::popped_32(ctx.cpu.flags.bits(), popped_flags, false));");
             }
             Popf => {
                 self.line(format!("let popped_flags = ctx.{}();", self.pop16()));
-                self.line("ctx.cpu.flags = Flags::from_bits_retain((ctx.cpu.flags.bits() & 0xFFFF_0000) | popped_flags as u32);");
+                self.line("ctx.cpu.flags = Flags::from_bits_retain(Flags::popped_16(ctx.cpu.flags.bits(), popped_flags, false));");
             }
             Popfd => {
-                // Keep bits we don't model (like ID, bit 21) so that the usual
-                // "can I toggle ID?" probe for cpuid support sees them again.
                 self.line("let popped_flags = ctx.pop32();");
-                self.line("ctx.cpu.flags = Flags::from_bits_retain(popped_flags);");
+                self.line("ctx.cpu.flags = Flags::from_bits_retain(Flags::popped_32(ctx.cpu.flags.bits(), popped_flags, false));");
             }
 
             // CBW/CWDE/CDQE: sign extend to next larger ax
@@ -579,13 +578,14 @@ impl<'a> CodeGen<'a> {
             Std => self.line("ctx.cpu.flags.set(Flags::DF, true);"),
             Cld => self.line("ctx.cpu.flags.set(Flags::DF, false);"),
             Sahf => {
-                // Only SF ZF (AF) PF CF come from AH.
+                // Only SF ZF AF PF CF come from AH.
                 self.line(format!(
                     "let ah = {} as u32;",
                     get_reg(iced_x86::Register::AH)
                 ));
                 self.line("ctx.cpu.flags.set(Flags::SF, ah & 0x80 != 0);");
                 self.line("ctx.cpu.flags.set(Flags::ZF, ah & 0x40 != 0);");
+                self.line("ctx.cpu.flags.set(Flags::AF, ah & 0x10 != 0);");
                 self.line("ctx.cpu.flags.set(Flags::PF, ah & 0x04 != 0);");
                 self.line("ctx.cpu.flags.set(Flags::CF, ah & 0x01 != 0);");
             }

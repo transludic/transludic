@@ -13,14 +13,16 @@ bitflags! {
     }
 }
 
-/// `repr(C)`: tc IR mode's compiled functions read and write st, st_top and control at fixed
-/// offsets from the CPU (tcir.rs).
+/// `repr(C)`: tc IR mode's compiled functions read and write st, st_top, cc and control at
+/// fixed offsets from the CPU (tcir.rs). `occupied` and `ring` sit after `control` so those
+/// offsets never move.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FPU {
     /// FPU ST0 through ST7 registers.
     pub st: [f64; 8],
-    /// Index of top of FPU stack; 8 when stack empty.
+    /// Index of top of FPU stack; 8 when stack empty (linear mode), or physical TOP (0..8)
+    /// when `ring` is true.
     pub st_top: usize,
     /// The status word's condition codes (C0-C3), as the last fcom/ftst/fxam set them.
     pub cc: u16,
@@ -28,6 +30,24 @@ pub struct FPU {
     /// frndint (`round`), precision and rounding control by arithmetic and fst m32 (fpu_pc.rs,
     /// issue 2463). Loads go through `set_control`, which reports what stays approximate.
     pub control: u16,
+    /// Occupied-slot bitmask (bit j = 1 iff physical register Rj is non-empty), active when
+    /// `ring` is true.
+    pub occupied: u8,
+    /// False in linear mode (occupied slots are `st_top..8`, `st_top` in `0..=8`, directly
+    /// compatible with tc/JIT compiled code and tests that mutate `st_top`). True when
+    /// non-linear tag/TOP state is active (`ffree`, `ffreep`, `fincstp`, `fdecstp`, `emms`,
+    /// or non-contiguous/shifted `fldenv`/`frstor`/`fxrstor`).
+    pub ring: bool,
+    /// True after an MMX instruction until `emms`/`femms`/`fninit`/image restore or an x87
+    /// stack transition: `TOP` reads as 0, all 8 x87 tags read as Valid (`tag_word() == 0`,
+    /// `abridged_tags() == 0xff`), and pushing an x87 value triggers x87 stack overflow
+    /// (`TOP = 7`, `ST(0) = QNaN indefinite`, `C1 = 1`). Kept separate from `st_top` so
+    /// MMX-only `tcir` functions stay zero-overhead without loading/spilling x87 state.
+    pub mmx_mode: bool,
+    /// Bitmask of physical slots `R0..R7` written by an MMX instruction since the last
+    /// `emms`/`femms`/`fninit`/x87 write to that slot. `fnsave`/`fxsave` emits `0xffff` in
+    /// bits 64..79 (sign+exponent) for these slots (Intel SDM Vol. 1 §9.6).
+    pub mmx_dirty: u8,
 }
 
 impl Default for FPU {
@@ -36,13 +56,21 @@ impl Default for FPU {
         Self {
             st: [0.; 8],
             st_top: 8,
-            cc: Status::C3.bits(),
+            cc: 0,
             control: 0x037f,
+            occupied: 0,
+            ring: false,
+            mmx_mode: false,
+            mmx_dirty: 0,
         }
     }
 }
 
 impl FPU {
+    /// QNaN floating-point indefinite (Intel SDM Vol. 1 Table 4-3): written on x87 stack
+    /// overflow and returned on stack underflow in ring mode.
+    pub const QNAN_INDEF: f64 = f64::from_bits(0xfff8_0000_0000_0000);
+
     #[inline]
     fn exception(_msg: &str) {
         // TODO: modify state bits etc.
@@ -54,32 +82,245 @@ impl FPU {
         // log::warn!("{}", msg);
     }
 
+    #[inline]
+    fn enter_ring(&mut self) {
+        if !self.ring {
+            self.occupied = if self.st_top >= 8 {
+                0
+            } else {
+                0xffu8 << self.st_top
+            };
+            self.st_top &= 7;
+            self.ring = true;
+        }
+    }
+
+    /// Collapse back to linear mode (`ring = false`, `st_top` in `0..=8`) whenever `(top,
+    /// occupied)` is lossless in linear encoding: empty at TOP=0 (`st_top = 8`) or a
+    /// contiguous valid suffix `top..8` (`occupied == 0xff << top`).
+    #[inline]
+    fn try_collapse_linear(&mut self) {
+        if !self.ring {
+            return;
+        }
+        let top = self.st_top & 7;
+        if self.occupied == 0 && top == 0 {
+            self.st_top = 8;
+            self.ring = false;
+        } else if self.occupied != 0 && self.occupied == (0xffu8 << top) {
+            self.st_top = top;
+            self.ring = false;
+        }
+    }
+
+    /// Materialize deferred MMX mode (`TOP = 0`, all 8 tags valid) into ring state before an
+    /// x87 stack mutation runs without an intervening `emms`.
+    #[inline]
+    fn materialize_mmx(&mut self) {
+        if self.mmx_mode {
+            self.mmx_mode = false;
+            self.st_top = 0;
+            self.occupied = 0xff;
+            self.ring = true;
+        }
+    }
+
+    /// Bring the x87 state into plain linear form (`st[st_top..8]`, `st_top == 8` when empty,
+    /// `ring == false`, `occupied == 0`, `mmx_mode == false`, `mmx_dirty == 0`) before handing
+    /// control or x87 state to compiled code (F3, F4, F5). Costs a single check when already
+    /// plain.
+    #[inline(always)]
+    pub fn to_plain(&mut self) {
+        if !self.ring && !self.mmx_mode {
+            return;
+        }
+        self.to_plain_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn to_plain_slow(&mut self) {
+        if self.mmx_mode {
+            // MMX instructions alias the x87 register file and reset TOP to 0; hand-over
+            // leaves a plain empty x87 stack so a compiled `emms` (no-op) matches FPU::emms.
+            self.st_top = 8;
+            self.occupied = 0;
+            self.ring = false;
+            self.mmx_mode = false;
+            self.mmx_dirty = 0;
+            return;
+        }
+        if self.ring {
+            let top = self.st_top & 7;
+            let mut live = [0.0f64; 8];
+            let mut count = 0usize;
+            for k in 0..8 {
+                let j = (top + k) & 7;
+                if self.occupied & (1u8 << j) != 0 {
+                    live[count] = self.st[j];
+                    count += 1;
+                }
+            }
+            self.st = [0.0; 8];
+            self.st_top = 8 - count;
+            for (dst, &val) in self.st[self.st_top..].iter_mut().zip(&live[..count]) {
+                *dst = val;
+            }
+            self.occupied = 0;
+            self.ring = false;
+        } else if self.st_top > 8 {
+            self.st_top = 8;
+        }
+        self.mmx_dirty = 0;
+    }
+
+    /// `EMMS` / `FEMMS`: mark all 8 x87 slots empty (`tag_word() == 0xffff`,
+    /// `abridged_tags() == 0`). When MMX mode was active, MMX instructions already set TOP to 0
+    /// (Intel SDM Vol. 1 §9.6), so `emms` always leaves a plain empty stack (`st_top = 8`,
+    /// `ring = false`; F6). Otherwise preserve `TOP` (collapsing to linear `st_top = 8` when
+    /// `TOP == 0`).
+    #[inline]
+    pub fn emms(&mut self) {
+        let was_mmx = self.mmx_mode;
+        self.mmx_mode = false;
+        self.mmx_dirty = 0;
+        let top = if was_mmx { 0 } else { self.st_top & 7 };
+        if top == 0 {
+            self.st_top = 8;
+            self.occupied = 0;
+            self.ring = false;
+        } else {
+            self.st_top = top;
+            self.occupied = 0;
+            self.ring = true;
+        }
+    }
+
+    /// Transition x87 state on an MMX instruction (Intel SDM Vol. 1 §9.6): `TOP` reads as 0,
+    /// all 8 x87 tags become Valid (`00`), and any written physical MMX register `j` is marked
+    /// dirty so `fnsave`/`fxsave` writes `0xffff` in bits 64..79.
+    #[inline]
+    pub fn enter_mmx(&mut self, written: Option<usize>) {
+        self.mmx_mode = true;
+        if let Some(j) = written {
+            self.mmx_dirty |= 1u8 << (j & 7);
+        }
+    }
+
+    /// Enter MMX mode with a bitmask of MMX-written slots (used by `tcir_fpu_image` before
+    /// `fnsave`/`fnstenv`/`fxsave` when compiled code executed MMX instructions).
+    #[inline]
+    pub fn enter_mmx_mask(&mut self, written_mask: u8) {
+        self.mmx_mode = true;
+        self.mmx_dirty |= written_mask;
+    }
+
     /// Get st(0), the current top of the FPU stack.
     #[inline]
     pub fn st0(&mut self) -> &mut f64 {
-        &mut self.st[self.st_top]
+        self.materialize_mmx();
+        let idx = if self.ring {
+            self.st_top & 7
+        } else {
+            self.st_top
+        };
+        &mut self.st[idx]
     }
 
     #[inline]
     pub fn push(&mut self, val: f64) {
+        self.materialize_mmx();
+        if self.ring {
+            let new_top = (self.st_top + 7) & 7;
+            self.st_top = new_top;
+            self.mmx_dirty &= !(1u8 << new_top);
+            if (self.occupied >> new_top) & 1 != 0 {
+                Self::exception("fpu stack overflow");
+                self.st[new_top] = Self::QNAN_INDEF;
+                self.cc |= Status::C1.bits();
+            } else {
+                self.st[new_top] = val;
+                self.occupied |= 1u8 << new_top;
+            }
+            self.try_collapse_linear();
+            return;
+        }
         if self.st_top == 0 {
             Self::exception("fpu stack overflow");
             return;
         }
         self.st_top -= 1;
         self.st[self.st_top] = val;
+        self.mmx_dirty &= !(1u8 << (self.st_top & 7));
     }
 
     #[inline]
     pub fn pop(&mut self) {
+        self.materialize_mmx();
+        if self.ring {
+            let cur = self.st_top & 7;
+            if (self.occupied >> cur) & 1 == 0 {
+                Self::exception("fpu stack underflow");
+                self.cc &= !Status::C1.bits();
+            }
+            self.occupied &= !(1u8 << cur);
+            self.mmx_dirty &= !(1u8 << cur);
+            self.st_top = (cur + 1) & 7;
+            self.try_collapse_linear();
+            return;
+        }
         if self.st_top == 8 {
             Self::exception("fpu stack underflow");
             return;
         }
+        self.mmx_dirty &= !(1u8 << (self.st_top & 7));
         self.st_top += 1;
     }
 
-    /// Index in self.st for a given ST0, ST1 etc reg.
+    /// `FFREE ST(ofs)`: mark physical register `(TOP + ofs) & 7` empty without changing TOP.
+    #[inline]
+    pub fn free(&mut self, ofs: usize) {
+        self.materialize_mmx();
+        self.enter_ring();
+        let j = (self.st_top + ofs) & 7;
+        self.occupied &= !(1u8 << j);
+        self.mmx_dirty &= !(1u8 << j);
+        self.try_collapse_linear();
+    }
+
+    /// `FFREEP ST(ofs)`: mark physical register `(TOP + ofs) & 7` empty and increment TOP mod 8.
+    #[inline]
+    pub fn freep(&mut self, ofs: usize) {
+        self.materialize_mmx();
+        self.enter_ring();
+        let j = (self.st_top + ofs) & 7;
+        self.occupied &= !(1u8 << j);
+        self.mmx_dirty &= !(1u8 << j);
+        self.st_top = (self.st_top + 1) & 7;
+        self.try_collapse_linear();
+    }
+
+    /// `FINCSTP`: increment TOP mod 8 without changing tags, and clear C1 (Intel SDM Vol. 2A).
+    #[inline]
+    pub fn incstp(&mut self) {
+        self.materialize_mmx();
+        self.enter_ring();
+        self.st_top = (self.st_top + 1) & 7;
+        self.cc &= !Status::C1.bits();
+        self.try_collapse_linear();
+    }
+
+    /// `FDECSTP`: decrement TOP mod 8 without changing tags, and clear C1 (Intel SDM Vol. 2A).
+    #[inline]
+    pub fn decstp(&mut self) {
+        self.materialize_mmx();
+        self.enter_ring();
+        self.st_top = (self.st_top + 7) & 7;
+        self.cc &= !Status::C1.bits();
+        self.try_collapse_linear();
+    }
+
+    /// Index in self.st for a given ST0, ST1 etc reg (linear mode).
     #[inline]
     fn st_offset(&self, ofs: usize) -> usize {
         let new = self.st_top + ofs;
@@ -92,6 +333,24 @@ impl FPU {
 
     #[inline]
     pub fn swap(&mut self, o1: usize, o2: usize) {
+        self.materialize_mmx();
+        if self.ring {
+            let j1 = (self.st_top + o1) & 7;
+            let j2 = (self.st_top + o2) & 7;
+            self.st.swap(j1, j2);
+            let b1 = (self.occupied >> j1) & 1;
+            let b2 = (self.occupied >> j2) & 1;
+            if b1 != b2 {
+                self.occupied ^= (1u8 << j1) | (1u8 << j2);
+            }
+            let d1 = (self.mmx_dirty >> j1) & 1;
+            let d2 = (self.mmx_dirty >> j2) & 1;
+            if d1 != d2 {
+                self.mmx_dirty ^= (1u8 << j1) | (1u8 << j2);
+            }
+            self.try_collapse_linear();
+            return;
+        }
         let o1 = self.st_offset(o1);
         let o2 = self.st_offset(o2);
         self.st.swap(o1, o2);
@@ -99,18 +358,40 @@ impl FPU {
 
     #[inline]
     pub fn get(&self, ofs: usize) -> f64 {
+        if self.mmx_mode {
+            return self.st[ofs & 7];
+        }
+        if self.ring {
+            let j = (self.st_top + ofs) & 7;
+            if (self.occupied >> j) & 1 == 0 {
+                Self::exception("fpu stack underflow");
+                return Self::QNAN_INDEF;
+            }
+            return self.st[j];
+        }
         self.st[self.st_offset(ofs)]
     }
 
     #[inline]
     pub fn set(&mut self, ofs: usize, val: f64) {
-        self.st[self.st_offset(ofs)] = val;
+        self.materialize_mmx();
+        if self.ring {
+            let j = (self.st_top + ofs) & 7;
+            self.st[j] = val;
+            self.occupied |= 1u8 << j;
+            self.mmx_dirty &= !(1u8 << j);
+            self.try_collapse_linear();
+            return;
+        }
+        let j = self.st_offset(ofs);
+        self.st[j] = val;
+        self.mmx_dirty &= !(1u8 << (j & 7));
     }
 
     #[inline]
     pub fn status(&self) -> u16 {
-        // Our status register impl doesn't include st_top so include it here.
-        self.cc | (self.st_top as u16 & 0b111) << 11
+        // Our status register impl doesn't include TOP so include it here.
+        self.cc | (self.top() as u16) << 11
     }
 
     /// The condition codes after fxam of a register holding `v`: its class, and its sign in C1
@@ -146,13 +427,14 @@ impl FPU {
         (Status::C3 | Status::C0 | sign).bits()
     }
 
-    /// fxam of st(0). The stack is empty when `st_top` is 8 (there is no tag word: a register
-    /// is in use exactly while it is on the stack), and st(0) is then physical register 0,
-    /// `st[0]`, whose stale sign goes to C1 (`examine_empty`).
+    /// fxam of st(0): checks physical slot `TOP` against the tag state, reporting Empty
+    /// (`C3 | C0 | sign`) whenever the slot is empty or freed.
     pub fn examine_st0(&self) -> u16 {
-        match self.st.get(self.st_top) {
-            Some(&v) => Self::examine(v),
-            None => Self::examine_empty(self.st[0]),
+        let j = self.top();
+        if self.valid(j) {
+            Self::examine(self.st[j])
+        } else {
+            Self::examine_empty(self.st[j])
         }
     }
 
@@ -225,6 +507,15 @@ impl FPU {
             None => Status::C0 | Status::C2 | Status::C3,
         };
         status.bits()
+    }
+
+    /// Whether `x` is out of range for x87 trig (`FSIN`, `FCOS`, `FSINCOS`, `FPTAN`):
+    /// finite with `|x| >= 2^63` (Intel SDM Vol. 2A). `±∞` and `NaN` are not out of range
+    /// (they clear C2 and produce QNaN indefinite / quiet NaN).
+    #[inline]
+    pub fn trig_out_of_range(x: f64) -> bool {
+        const LIMIT: f64 = 9_223_372_036_854_775_808.0; // 2^63
+        x.is_finite() && x.abs() >= LIMIT
     }
 
     /// FLDCW and the environment restores preserve bits 0..5 and 8..12.
@@ -398,13 +689,18 @@ pub fn set_faked(f: FakedFn) {
     let _ = FAKED.set(f);
 }
 
+/// Supported MXCSR bits advertised by `fxsave` (offset 28): bits 0..15 except bit 6 (DAZ,
+/// denormals-are-zero), matching Intel SDM vol. 2A FXSAVE/LDMXCSR.
+pub const MXCSR_MASK: u32 = 0xffbf;
+
 /// MXCSR fields a program set that aren't modelled, each reported once (bit set: reported).
 static MXCSR_IGNORED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// ldmxcsr (or fxrstor) of `v`. MXCSR isn't modelled (stmxcsr and fxsave read 0x1f80: round to
-/// nearest, exceptions masked, no flush-to-zero or denormals-are-zero), so any other rounding
-/// control, FTZ (bit 15), DAZ (bit 6) or unmasked exception (bits 7-12) the program asks for is
-/// ignored: reported once per field through the faked registry (kind "flag", area "sse").
+/// Report unmodelled MXCSR fields set by `ldmxcsr` or `fxrstor`. `cpu.mxcsr` itself is stored
+/// and returned by `stmxcsr`/`fxsave`, and the 32-bit interpreter honors its rounding control
+/// on SSE integer conversions; compiled SSE arithmetic/conversions always round to nearest, and
+/// FTZ (bit 15), DAZ (bit 6), and unmasked SSE exceptions (bits 7-12) are unmodelled. Each
+/// non-default field is reported once through the faked registry (kind "flag", area "sse").
 #[inline]
 pub fn ldmxcsr(v: u32) {
     if v & 0xffc0 != 0x1f80 {
@@ -582,6 +878,8 @@ mod tests {
             HITS.lock().unwrap().push(format!("{kind} {area} {what}"));
         }
         set_faked(record);
+        MXCSR_IGNORED.store(0, std::sync::atomic::Ordering::Relaxed);
+        HITS.lock().unwrap().clear();
         ldmxcsr(0x1f80);
         ldmxcsr(0x1fbf); // exception flags only
         assert!(HITS.lock().unwrap().is_empty());
@@ -745,21 +1043,32 @@ impl FPU {
     /// TOP, as the status word reports it.
     #[inline]
     fn top(&self) -> usize {
-        self.st_top & 7
+        if self.mmx_mode { 0 } else { self.st_top & 7 }
     }
 
     /// Physical register j holds a value.
     #[inline]
     fn valid(&self, j: usize) -> bool {
-        j >= self.st_top
+        if self.mmx_mode {
+            true
+        } else if self.ring {
+            (self.occupied >> j) & 1 != 0
+        } else {
+            j >= self.st_top
+        }
     }
 
     /// The full tag word (fnstenv/fnsave): two bits per physical register, 00 valid, 01 zero,
     /// 10 special (NaN, infinity), 11 empty.
     pub fn tag_word(&self) -> u16 {
+        if self.mmx_mode {
+            return 0;
+        }
         (0..8).fold(0, |tw, j| {
             let tag = if !self.valid(j) {
                 TAG_EMPTY
+            } else if (self.mmx_dirty >> j) & 1 != 0 {
+                0
             } else if self.st[j] == 0.0 {
                 1
             } else if self.st[j].is_finite() {
@@ -776,11 +1085,30 @@ impl FPU {
         (0..8).fold(0, |t, j| t | (self.valid(j) as u8) << j)
     }
 
-    /// ST(k) as a state image stores it: the value, or for an empty register the MMX register
-    /// aliasing it.
+    /// ST(k) as a state image stores it: an MMX-written slot emits `[mmj, 0xff, 0xff]` (Intel
+    /// SDM Vol. 1 §9.6); a valid x87 slot emits its 80-bit float; an empty slot emits the
+    /// aliasing MMX register with zero exponent/sign.
     fn image_reg(&self, mmx: &MMX, k: usize) -> [u8; 10] {
         let j = (self.top() + k) & 7;
-        if self.valid(j) {
+        if (self.mmx_dirty >> j) & 1 != 0 {
+            let mut b = [0u8; 10];
+            b[..8].copy_from_slice(&mm_get(mmx, j).to_le_bytes());
+            b[8..10].copy_from_slice(&[0xff, 0xff]);
+            b
+        } else if self.mmx_mode {
+            let was_valid = if self.ring {
+                (self.occupied >> j) & 1 != 0
+            } else {
+                j >= self.st_top
+            };
+            if was_valid {
+                f64_to_f80(self.st[j])
+            } else {
+                let mut b = [0u8; 10];
+                b[..8].copy_from_slice(&mm_get(mmx, j).to_le_bytes());
+                b
+            }
+        } else if self.valid(j) {
             f64_to_f80(self.st[j])
         } else {
             let mut b = [0; 10];
@@ -789,31 +1117,37 @@ impl FPU {
         }
     }
 
-    /// Take TOP and the valid registers from an image: the stack is the run of valid registers
-    /// from TOP up (in a consistent image, TOP..8). `regs`: the image's registers in stack order
-    /// (frstor, fxrstor), which also give the MMX registers; None keeps the registers' contents
-    /// (fldenv).
+    /// Take TOP and the valid registers from an image, preserving exact TOP and sparse tag
+    /// masks across all 8 physical slots (collapsing back to linear mode whenever the restored
+    /// state is representable as `st_top..8` or empty at TOP=0). `regs`: the image's registers
+    /// in stack order (frstor, fxrstor), which also give the MMX registers; None keeps the
+    /// registers' contents (fldenv).
     fn load_stack(
         &mut self,
         top: usize,
         valid: impl Fn(usize) -> bool,
         regs: Option<(&[[u8; 10]; 8], &mut MMX)>,
     ) {
-        let depth = (0..8).take_while(|&k| valid((top + k) & 7)).count();
-        let old = self.st;
-        self.st_top = 8 - depth;
-        for k in 0..depth {
-            self.st[self.st_top + k] = match &regs {
-                Some((r, _)) => f80_to_f64(r[k]),
-                None => old[(top + k) & 7],
-            };
+        let top = top & 7;
+        let mut occupied = 0u8;
+        for j in 0..8 {
+            if valid(j) {
+                occupied |= 1u8 << j;
+            }
         }
         if let Some((r, mmx)) = regs {
-            for j in 0..8 {
-                let k = (j + 8 - top) & 7;
+            for k in 0..8 {
+                let j = (top + k) & 7;
+                self.st[j] = f80_to_f64(r[k]);
                 mm_set(mmx, j, u64::from_le_bytes(r[k][..8].try_into().unwrap()));
             }
         }
+        self.st_top = top;
+        self.occupied = occupied;
+        self.ring = true;
+        self.mmx_mode = false;
+        self.mmx_dirty = 0;
+        self.try_collapse_linear();
     }
 
     /// The environment image fnstenv stores, in the 32-bit protected-mode format: 28 bytes,
@@ -852,11 +1186,15 @@ impl FPU {
         (top, tags)
     }
 
-    /// fninit's state, which fnsave leaves.
-    fn init(&mut self) {
+    /// fninit's state, which fnsave also leaves.
+    pub fn init(&mut self) {
         self.set_control(0x037f);
         self.cc = 0;
         self.st_top = 8;
+        self.occupied = 0;
+        self.ring = false;
+        self.mmx_mode = false;
+        self.mmx_dirty = 0;
     }
 }
 
@@ -884,10 +1222,15 @@ impl crate::Context {
         self.cpu.fpu.control |= 0x3f;
     }
 
-    /// fldenv: load the environment. The registers keep their contents; TOP and the tags
-    /// decide which are on the stack.
+    /// fldenv: load the environment (28 bytes, or 14 when `!wide`). The registers keep their
+    /// contents; TOP and the tags decide which are on the stack.
     pub fn fldenv(&mut self, addr: u32, wide: bool) {
-        let b: [u8; 28] = self.read_bytes(addr);
+        let mut b = [0u8; 28];
+        if wide {
+            b = self.read_bytes(addr);
+        } else {
+            b[..14].copy_from_slice(&self.read_bytes::<14>(addr));
+        }
         let fpu = &mut self.cpu.fpu;
         let (top, tags) = fpu.load_env(&b, wide);
         fpu.load_stack(top, |j| tags >> (2 * j) & 3 != TAG_EMPTY, None);
@@ -895,9 +1238,16 @@ impl crate::Context {
 
     /// fnsave/fsave: store the environment and ST(0)..ST(7) (108 bytes, or 94 with a 16-bit
     /// operand size), then reinitialize the FPU as fninit does.
+    /// Writes the full image before mutating FPU state so a mid-save fault leaves state intact.
     pub fn fnsave(&mut self, addr: u32, wide: bool) {
         let env = if wide { 28 } else { 14 };
-        self.fnstenv(addr, wide);
+        if wide {
+            let b = self.cpu.fpu.env_image();
+            self.write_bytes(addr, &b);
+        } else {
+            let b = self.cpu.fpu.env_image16();
+            self.write_bytes(addr, &b);
+        }
         for k in 0..8 {
             let r = self.cpu.fpu.image_reg(&self.cpu.mmx, k);
             self.write_bytes(addr.wrapping_add((env + 10 * k) as u32), &r);
@@ -906,10 +1256,8 @@ impl crate::Context {
     }
 
     /// fxsave: the 512-byte image of the x87, MMX and SSE state. Bytes 0..288 (0..416 in 64-bit
-    /// code, with XMM8-15); the processor leaves the rest alone, and so do we. MXCSR isn't
-    /// modelled: it reads 0x1f80 (round to nearest, all exceptions masked), as stmxcsr does,
-    /// and MXCSR_MASK is 0xffbf, a CPU without denormals-are-zero (which isn't modelled either),
-    /// so a program testing for DAZ doesn't rely on it.
+    /// code, with XMM8-15); the processor leaves the rest alone, and so do we. Stores
+    /// `self.cpu.mxcsr` at offset 24, and `MXCSR_MASK` 0xffbf at offset 28 (no DAZ).
     pub fn fxsave(&mut self, addr: u32) {
         let fpu = &self.cpu.fpu;
         let mut b = [0u8; 416];
@@ -917,8 +1265,8 @@ impl crate::Context {
         b[2..4].copy_from_slice(&fpu.status().to_le_bytes());
         b[4] = fpu.abridged_tags();
         // FOP, FIP, FCS, FDP, FDS: 0.
-        b[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
-        b[28..32].copy_from_slice(&0xffbfu32.to_le_bytes());
+        b[24..28].copy_from_slice(&self.cpu.mxcsr.to_le_bytes());
+        b[28..32].copy_from_slice(&MXCSR_MASK.to_le_bytes());
         for k in 0..8 {
             b[32 + 16 * k..][..10].copy_from_slice(&fpu.image_reg(&self.cpu.mmx, k));
         }
@@ -930,8 +1278,8 @@ impl crate::Context {
         self.write_bytes(addr, &b[..160 + 16 * n]);
     }
 
-    /// fxrstor: load what fxsave stored (MXCSR aside: see fxsave; a value other than 0x1f80 is
-    /// reported, `ldmxcsr`).
+    /// fxrstor: load what fxsave stored, restoring `cpu.mxcsr` (masking reserved upper bits) and
+    /// reporting unmodelled fields via `ldmxcsr`.
     pub fn fxrstor(&mut self, addr: u32) {
         let b: [u8; 416] = self.read_bytes(addr);
         let regs: [[u8; 10]; 8] =
@@ -943,7 +1291,9 @@ impl crate::Context {
         let top = (status >> 11 & 7) as usize;
         cpu.fpu
             .load_stack(top, |j| tags >> j & 1 != 0, Some((&regs, &mut cpu.mmx)));
-        ldmxcsr(u32::from_le_bytes([b[24], b[25], b[26], b[27]]));
+        let mxcsr = u32::from_le_bytes([b[24], b[25], b[26], b[27]]);
+        cpu.mxcsr = mxcsr & MXCSR_MASK;
+        ldmxcsr(mxcsr);
         let n = self.fx_xmm_count();
         #[cfg(feature = "x64")]
         for i in 0..n {
@@ -961,7 +1311,12 @@ impl crate::Context {
     /// frstor: load the environment and the registers that fnsave stored.
     pub fn frstor(&mut self, addr: u32, wide: bool) {
         let env = if wide { 28 } else { 14 };
-        let b: [u8; 28] = self.read_bytes(addr);
+        let mut b = [0u8; 28];
+        if wide {
+            b = self.read_bytes(addr);
+        } else {
+            b[..14].copy_from_slice(&self.read_bytes::<14>(addr));
+        }
         let regs: [[u8; 10]; 8] =
             std::array::from_fn(|k| self.read_bytes(addr.wrapping_add((env + 10 * k) as u32)));
         let cpu = &mut self.cpu;
@@ -1160,6 +1515,12 @@ mod image_tests {
         ctx.cpu.fpu.init();
         ctx.fldenv(0x300, false);
         assert_eq!((ctx.cpu.fpu.st_top, ctx.cpu.fpu.get(1)), (5, -2.25));
+        // 16-bit fldenv reads exactly 14 bytes and must not touch byte 14+.
+        let tail = ctx.memory.bytes.len() as u32 - 14;
+        ctx.fnstenv(tail, false);
+        ctx.cpu.fpu.init();
+        ctx.fldenv(tail, false);
+        assert_eq!((ctx.cpu.fpu.st_top, ctx.cpu.fpu.get(1)), (5, -2.25));
         // An empty stack: TOP 0, every tag empty.
         ctx.cpu.fpu.init();
         ctx.fnstenv(0x400, true);
@@ -1208,6 +1569,28 @@ mod image_tests {
         );
         ctx.frstor(0x400, false);
         assert_eq!((ctx.cpu.fpu.st_top, ctx.cpu.fpu.get(2)), (5, 1.5));
+
+        // E6.1: frstor/fldenv/fxrstor preserve shifted TOP and sparse tag masks.
+        let mut sparse = [0u8; 108];
+        sparse[0..2].copy_from_slice(&0x037fu16.to_le_bytes()); // CW
+        sparse[4..6].copy_from_slice(&(3u16 << 11).to_le_bytes()); // SW: TOP = 3
+        sparse[8..10].copy_from_slice(&0xff3fu16.to_le_bytes()); // TW: only R3 valid (00)
+        sparse[28..38].copy_from_slice(&f64_to_f80(1.0)); // ST(0) = R3 = 1.0
+        for (i, &b) in sparse.iter().enumerate() {
+            ctx.memory.write::<u8>(0x500 + i as u32, b);
+        }
+        ctx.frstor(0x500, true);
+        assert!(ctx.cpu.fpu.ring);
+        assert_eq!(ctx.cpu.fpu.status() & 0x3800, 3 << 11);
+        assert_eq!(ctx.cpu.fpu.tag_word(), 0xff3f);
+        assert_eq!(ctx.cpu.fpu.get(0), 1.0);
+        assert_eq!(ctx.cpu.fpu.examine_st0(), 0x0400);
+        // Empty slot ST(1) = R4 reads QNaN indefinite in ring mode.
+        assert_eq!(ctx.cpu.fpu.get(1).to_bits(), FPU::QNAN_INDEF.to_bits());
+        // fnstenv preserves TOP=3 and tag_word=0xff3f verbatim.
+        ctx.fnstenv(0x600, true);
+        assert_eq!(ctx.memory.read::<u16>(0x604), 3 << 11);
+        assert_eq!(ctx.memory.read::<u16>(0x608), 0xff3f);
     }
 
     #[test]
@@ -1284,6 +1667,13 @@ mod image_tests {
         ctx.fxrstor(0x100);
         assert_eq!((ctx.cpu.fpu.control, ctx.cpu.fpu.st_top), (0x037f, 5));
         assert_eq!([0, 1, 2].map(|k| ctx.cpu.fpu.get(k)), [0.0, -2.25, 1.5]);
+        // E7.3: fxsave/fxrstor round-trip guest MXCSR state.
+        ctx.cpu.mxcsr = 0x7f80;
+        ctx.fxsave(0x300);
+        assert_eq!(ctx.memory.read::<u32>(0x300 + 24), 0x7f80);
+        ctx.cpu.mxcsr = 0x1f80;
+        ctx.fxrstor(0x300);
+        assert_eq!(ctx.cpu.mxcsr, 0x7f80);
     }
 
     #[cfg(feature = "x64")]

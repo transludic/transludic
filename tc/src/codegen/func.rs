@@ -1891,6 +1891,119 @@ fn flags_live_off() -> bool {
     std::env::var("TC_FLAGS_LIVE").as_deref() == Ok("0")
 }
 
+/// Inter-procedural AF-only fixpoint (companion to `flag_modes`): returns `(af_entry, af_ret)`,
+/// where `af_entry` are functions/chunks/blocks that can reach an AF reader before AF is killed
+/// and `af_ret` are functions/chunks whose callers can read AF after calling them.
+pub fn af_modes(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    taken: &std::collections::HashSet<u32>,
+) -> (
+    std::collections::HashSet<u32>,
+    std::collections::HashSet<u32>,
+) {
+    use std::collections::HashSet;
+    let exits: HashMap<u32, (Vec<u32>, bool)> = part
+        .funcs
+        .iter()
+        .map(|f| {
+            let cfg = Cfg::new(f, blocks, &part.jump_targets);
+            (f.entry, super::flaglive::exits(&cfg))
+        })
+        .collect();
+    let taken_funcs: HashSet<u32> = taken
+        .iter()
+        .filter_map(|t| part.owner.get(t))
+        .map(|&o| part.split.get(&o).copied().unwrap_or(o))
+        .collect();
+    let entries: HashSet<u32> = part.funcs.iter().map(|f| f.entry).collect();
+    let mut inner_calls: HashSet<u32> = part
+        .funcs
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .filter_map(|b| blocks.get(b).and_then(instrs))
+        .flatten()
+        .filter(|i| i.iced.mnemonic() == iced_x86::Mnemonic::Call)
+        .filter_map(|i| near_target(&i.iced))
+        .filter(|t| !entries.contains(t))
+        .collect();
+    for (targets, _) in exits.values() {
+        for &t in targets {
+            if !entries.contains(&t) && part.owner.contains_key(&t) {
+                inner_calls.insert(t);
+            }
+        }
+    }
+    let mut readers = HashSet::new();
+    let mut returners: HashSet<u32> = HashSet::new();
+    loop {
+        let mut next = HashSet::new();
+        let mut consumed = HashSet::new();
+        let mut indirect = false;
+        // For split chunks with an unresolved indirect jump, conservatively seed AF if any
+        // sibling chunk in the same whole function already has AF live at entry.
+        let mut split_af: HashSet<u32> = HashSet::new();
+        for (&chunk, &whole) in &part.split {
+            if readers.contains(&chunk) {
+                split_af.insert(whole);
+            }
+        }
+        for f in &part.funcs {
+            let cfg = Cfg::new(f, blocks, &part.jump_targets);
+            let unknown_reads = part
+                .split
+                .get(&f.entry)
+                .is_some_and(|w| split_af.contains(w));
+            let (live, c, ind) =
+                super::flaglive::af_live_in_calls(&cfg, &readers, &returners, unknown_reads);
+            if live.get(&f.entry).copied().unwrap_or(false) {
+                next.insert(f.entry);
+            }
+            for &t in f.blocks.iter().filter(|t| inner_calls.contains(t)) {
+                if live.get(&t).copied().unwrap_or(false) {
+                    next.insert(t);
+                }
+            }
+            consumed.extend(c.into_iter().map(|t| match entries.contains(&t) {
+                true => t,
+                false => part.owner.get(&t).copied().unwrap_or(t),
+            }));
+            indirect |= ind;
+        }
+        let mut work: Vec<u32> = consumed.iter().copied().collect();
+        let mut taken_added = false;
+        loop {
+            if indirect && !taken_added {
+                taken_added = true;
+                work.extend(taken_funcs.iter().copied().filter(|&f| consumed.insert(f)));
+            }
+            let Some(f) = work.pop() else {
+                break;
+            };
+            let chunks = part
+                .split
+                .iter()
+                .filter(|&(_, &parent)| parent == f)
+                .map(|(&c, _)| c);
+            let (targets, unknown) = exits.get(&f).cloned().unwrap_or_default();
+            indirect |= unknown;
+            let owners = targets
+                .into_iter()
+                .map(|t| part.owner.get(&t).copied().unwrap_or(t));
+            for g in chunks.chain(owners).collect::<Vec<_>>() {
+                if consumed.insert(g) {
+                    work.push(g);
+                }
+            }
+        }
+        if next == readers && consumed == returners {
+            return (readers, returners);
+        }
+        readers = next;
+        returners = consumed;
+    }
+}
+
 /// flaglive::live_in_calls of one function (TC_FLAGS_LIVE=0: everything live).
 pub fn flags_live_in_calls(
     f: &Func,

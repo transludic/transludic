@@ -428,7 +428,7 @@ fn runtime_syms() -> HashMap<String, usize> {
     entries! { tcir_long: tcir_long_string tcir_long_cpuid tcir_long_divide_error
     tcir_long_builtin_at tcir_long_xchg tcir_long_fld80 tcir_long_fst80_low
     tcir_long_fst80_high }
-    entries! { tcir: tcir_dispatch tcir_rcpss tcir_rsqrtss tcir_ldmxcsr tcir_xchg tcir_cmpxchg
+    entries! { tcir: tcir_dispatch tcir_rcpss tcir_rsqrtss tcir_ldmxcsr tcir_stmxcsr tcir_xchg tcir_cmpxchg
     tcir_cmpxchg8b tcir_f2xm1 tcir_fscale tcir_fyl2x tcir_fyl2xp1 tcir_fprem tcir_fprem_cc }
     m
 }

@@ -1145,3 +1145,176 @@ fn smc_span_bounds() {
         assert_eq!(wasm::span(&[wraps, (0x2000, 4)]), None);
     }
 }
+
+/// Immediate shift/rotate with masked count 0 (imm8 = 0 or 32) still accesses a memory operand
+/// (Intel SDM vol. 2B SAL/SAR/SHL/SHR, RCL/RCR/ROL/ROR), while leaving a register operand a
+/// pure no-op and preserving flags.
+#[test]
+fn zero_count_shift_rotate_accesses_memory() {
+    use crate::tests_exec::{DATA, DONE, STACK, serial, test_ctx};
+    use crate::{Ent, Jit, diff_run};
+
+    let _lock = serial();
+    const PC: u32 = 0x2000;
+
+    let lower_ops = |bytes: &[u8]| {
+        let mut code = bytes.to_vec();
+        code.push(0xc3);
+        let blocks = tc_blocks(&[(0x1000, &code)]);
+        let f = front::tcfn::form(0x1000, &[(0x1000, &blocks[0].1[..])]).expect("formed");
+        let (r, st) = front::tcfn::lower(&f);
+        assert_eq!(st.fallbacks, 0, "{bytes:02x?}");
+        verify(&r).unwrap();
+        let ops: Vec<_> = r
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter().cloned())
+            .collect();
+        let loads = ops
+            .iter()
+            .filter_map(|op| match *op {
+                Op::Load { size, .. } => Some(size),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let stores = ops
+            .iter()
+            .filter_map(|op| match *op {
+                Op::Store { size, .. } => Some(size),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        (loads, stores)
+    };
+
+    // Bare ret has one 4-byte load (return address) and zero stores.
+    let (bare_loads, bare_stores) = lower_ops(&[]);
+    assert_eq!(bare_loads, vec![4]);
+    assert!(bare_stores.is_empty());
+
+    // Register forms emit no extra loads or stores.
+    for reg_form in [
+        &[0xc1, 0xe0, 0x00][..], // shl eax, 0
+        &[0xc1, 0xe0, 0x20],     // shl eax, 32
+        &[0xc1, 0xc0, 0x00],     // rol eax, 0
+        &[0xc1, 0xc8, 0x20],     // ror eax, 32
+    ] {
+        let (loads, stores) = lower_ops(reg_form);
+        assert_eq!(loads, bare_loads, "{reg_form:02x?}");
+        assert!(stores.is_empty(), "{reg_form:02x?}");
+    }
+
+    // Memory forms emit a load and store of the operand's width.
+    let mem_cases: &[(&[u8], u8)] = &[
+        (&[0xc1, 0x20, 0x00], 4),       // shl dword ptr [eax], 0
+        (&[0xc1, 0x20, 0x20], 4),       // shl dword ptr [eax], 32
+        (&[0x66, 0xc1, 0x28, 0x00], 2), // shr word ptr [eax], 0
+        (&[0xc0, 0x38, 0x20], 1),       // sar byte ptr [eax], 32
+        (&[0xc1, 0x00, 0x00], 4),       // rol dword ptr [eax], 0
+        (&[0xc1, 0x00, 0x20], 4),       // rol dword ptr [eax], 32
+        (&[0x66, 0xc1, 0x08, 0x00], 2), // ror word ptr [eax], 0
+        (&[0xc0, 0x08, 0x20], 1),       // ror byte ptr [eax], 32
+    ];
+    for &(bytes, size) in mem_cases {
+        let (loads, stores) = lower_ops(bytes);
+        assert_eq!(loads, vec![size, 4], "loads for {bytes:02x?}");
+        assert_eq!(stores, vec![size], "stores for {bytes:02x?}");
+    }
+
+    // Also run via JIT (Wasmtime) on valid memory: value and flags are preserved and match interp,
+    // and an out-of-bounds address traps rather than silently succeeding.
+    let mut ctx = test_ctx(20);
+    for &(bytes, _) in mem_cases {
+        let mut code = [0xccu8; 16];
+        code[..bytes.len()].copy_from_slice(bytes);
+        code[bytes.len()] = 0xc3;
+        ctx.memory.write(PC, code);
+        ctx.memory.write::<u32>(DATA, 0x1234_5678);
+        ctx.memory.write::<u32>(STACK, DONE);
+        let mut j = Jit::new(&ctx).unwrap();
+        j.sync = true;
+        j.pending = vec![PC];
+        j.compile_batch(&ctx);
+        let Ent::Done(idx) = j.map[&PC] else {
+            panic!("not compiled: {bytes:02x?}")
+        };
+        ctx.cpu.regs.eax = DATA;
+        ctx.cpu.regs.esp = STACK;
+        ctx.cpu.flags = runtime::Flags::CF | runtime::Flags::ZF | runtime::Flags::OF;
+        let ((_, _), bad) = diff_run(&mut j, &mut ctx, idx);
+        assert!(bad.is_empty(), "{bytes:02x?}: {bad:?}");
+        assert_eq!(ctx.memory.read::<u32>(DATA), 0x1234_5678);
+        assert_eq!(
+            ctx.cpu.flags,
+            runtime::Flags::CF | runtime::Flags::ZF | runtime::Flags::OF
+        );
+    }
+}
+
+/// 16-bit bt/bts/btr/btc m16, r16 in front.rs::bit_test uses 2-byte word loads and stores
+/// (stride 2, shift 4, mask 15) rather than 4-byte dword accesses (Intel SDM vol. 2A BT).
+#[test]
+fn bit_test_16_bit_uses_two_byte_word() {
+    let lower_sizes = |bytes: &[u8]| {
+        let mut code = bytes.to_vec();
+        code.push(0xc3);
+        let blocks = tc_blocks(&[(0x1000, &code)]);
+        let f = front::tcfn::form(0x1000, &[(0x1000, &blocks[0].1[..])]).expect("formed");
+        let (r, st) = front::tcfn::lower(&f);
+        assert_eq!(st.fallbacks, 0, "{bytes:02x?}");
+        verify(&r).unwrap();
+        let ops: Vec<_> = r
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter().cloned())
+            .collect();
+        let loads = ops
+            .iter()
+            .filter_map(|op| match *op {
+                Op::Load { size, .. } => Some(size),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let stores = ops
+            .iter()
+            .filter_map(|op| match *op {
+                Op::Store { size, .. } => Some(size),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        (loads, stores)
+    };
+
+    // 16-bit forms: bt/bts/btr/btc word ptr [ebx], cx
+    for &(bytes, writes) in &[
+        (&[0x66, 0x0f, 0xa3, 0x0b][..], false),
+        (&[0x66, 0x0f, 0xab, 0x0b], true),
+        (&[0x66, 0x0f, 0xb3, 0x0b], true),
+        (&[0x66, 0x0f, 0xbb, 0x0b], true),
+    ] {
+        let (loads, stores) = lower_sizes(bytes);
+        // The bit-string load is 2 bytes; ret's return-address load is 4 bytes.
+        assert_eq!(loads, vec![2, 4], "loads for {bytes:02x?}");
+        assert_eq!(
+            stores,
+            if writes { vec![2] } else { vec![] },
+            "stores for {bytes:02x?}"
+        );
+    }
+
+    // 32-bit forms keep 4-byte loads and stores: bt/bts/btr/btc dword ptr [ebx], ecx
+    for &(bytes, writes) in &[
+        (&[0x0f, 0xa3, 0x0b][..], false),
+        (&[0x0f, 0xab, 0x0b], true),
+        (&[0x0f, 0xb3, 0x0b], true),
+        (&[0x0f, 0xbb, 0x0b], true),
+    ] {
+        let (loads, stores) = lower_sizes(bytes);
+        assert_eq!(loads, vec![4, 4], "loads for {bytes:02x?}");
+        assert_eq!(
+            stores,
+            if writes { vec![4] } else { vec![] },
+            "stores for {bytes:02x?}"
+        );
+    }
+}

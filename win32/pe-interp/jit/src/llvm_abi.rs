@@ -177,6 +177,7 @@ pub(super) fn vector(op: &Op) -> bool {
             | Op::RtF32(..)
             | Op::F32Sqrt(_)
             | Op::Ldmxcsr(_)
+            | Op::Stmxcsr
             | Op::MaskMov { .. }
             | Op::Load64(_)
             | Op::Load128(_)

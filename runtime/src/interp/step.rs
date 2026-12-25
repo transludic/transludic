@@ -34,10 +34,13 @@ pub(super) enum Did {
 /// `tcir_trap`'s work: the step at `pc`, and where the compiled code goes on (the module
 /// comment).
 pub(crate) fn step_at(ctx: &mut Context, pc: u32) -> TrapGo {
-    if crate::dos::installed() {
-        return dos_trap(ctx, pc);
-    }
-    step_win(ctx, pc)
+    let go = if crate::dos::installed() {
+        dos_trap(ctx, pc)
+    } else {
+        step_win(ctx, pc)
+    };
+    ctx.cpu.fpu.to_plain();
+    go
 }
 
 /// `step_at` in a Windows program.
@@ -64,7 +67,7 @@ pub(super) fn dos_trap(ctx: &mut Context, pc: u32) -> TrapGo {
             isa::step(ctx, &i)
         } {
             Flow::Next => TrapGo::Jump(i.next_ip32()),
-            Flow::Jump(t) | Flow::Call(t) => TrapGo::Jump(t),
+            Flow::Jump(t) | Flow::Fault(t) | Flow::Call(t) | Flow::Call16(t) => TrapGo::Jump(t),
             Flow::Ret(t) => TrapGo::Ret(t),
         },
     }
@@ -95,7 +98,8 @@ pub(super) fn step_one(ctx: &mut Context, pc: u32) -> Did {
             crate::ircount::add(crate::ircount::HELPER, 1);
             return match isa::step(ctx, i) {
                 Flow::Next => Did::On(next),
-                Flow::Jump(t) | Flow::Call(t) => Did::On(t),
+                Flow::Jump(t) | Flow::Call(t) | Flow::Call16(t) => Did::On(t),
+                Flow::Fault(t) => Did::Left(TrapGo::Unwind(t)),
                 Flow::Ret(t) => Did::Left(TrapGo::Ret(t)),
             };
         }
@@ -134,6 +138,7 @@ pub(super) fn step_one(ctx: &mut Context, pc: u32) -> Did {
     };
     match flow {
         Flow::Next => Did::On(next),
+        Flow::Fault(t) => Did::Left(TrapGo::Unwind(t)),
         // A divide error whose handler resumes elsewhere (isa `divide`, `bcd`): out to it, as
         // compiled code's own divide error leaves (tcir.rs tcir_divide_error).
         Flow::Jump(t) if is_divide(i) => Did::Left(TrapGo::Unwind(t)),
@@ -143,6 +148,17 @@ pub(super) fn step_one(ctx: &mut Context, pc: u32) -> Did {
         // depth bound) takes the compiled function out with it.
         Flow::Call(t) => {
             ctx.push32(next);
+            ctx.cpu.fpu.to_plain();
+            let r = ctx.dispatch(t);
+            if super::came_back(ctx, r, next) {
+                Did::On(next)
+            } else {
+                Did::Left(TrapGo::Unwind(r))
+            }
+        }
+        Flow::Call16(t) => {
+            ctx.push16_flat(next as u16);
+            ctx.cpu.fpu.to_plain();
             let r = ctx.dispatch(t);
             if super::came_back(ctx, r, next) {
                 Did::On(next)

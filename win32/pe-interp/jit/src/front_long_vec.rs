@@ -693,15 +693,14 @@ impl B {
                 );
                 self.vset(i, v)?;
             }
-            // MXCSR: round to nearest with every exception masked is all that is modelled
-            // (Rust mode's too); the runtime reports another value loaded.
+            // MXCSR load/store (F7): read/write `ctx.cpu.mxcsr` through the runtime helpers.
             Stmxcsr => {
-                let v = self.c(Ty::I32, 0x1f80);
+                let v = self.call("tcir_stmxcsr", true, vec![], Some(Ty::I32));
                 self.wr(i, 0, v)?;
             }
             Ldmxcsr => {
                 let v = self.rd(i, 0)?;
-                self.call("tcir_ldmxcsr", false, vec![v], None);
+                self.call("tcir_ldmxcsr", true, vec![v], None);
             }
             // The MMX registers are kept apart from the x87 stack, whose tags it clears.
             Emms => {}

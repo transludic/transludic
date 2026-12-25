@@ -60,6 +60,7 @@ impl Context {
     #[cold]
     #[inline(never)]
     pub fn divide_error(&mut self, ip: u32, next: u32, zero: bool) -> Option<u32> {
+        self.cpu.fpu.to_plain();
         let hook = HOOK.get().copied().unwrap_or(default_divide_error);
         hook(self, ip, next, zero)
     }
@@ -94,7 +95,39 @@ impl Context {
     #[inline(never)]
     pub fn illegal_instruction(&mut self, ip: u32) -> Option<u32> {
         let hook = UD_HOOK.get().copied()?;
+        self.cpu.fpu.to_plain();
         hook(self, ip)
+    }
+}
+
+// ---- General protection faults (#GP; unaligned 16-byte SSE/FXSAVE access, reserved MXCSR bits).
+
+/// `(ctx, ip, code)` -> where execution resumes after a general protection fault `#GP(code)` at
+/// `ip`: the first handler the platform's delivery calls, with ctx's registers and stack as
+/// that delivery left them. None when nothing delivers it: the caller then reports the fault and
+/// panics.
+///
+/// #GP is a fault (Intel SDM vol. 3A 6.15, "Interrupt 13—General Protection Exception (#GP)"):
+/// saved CS:EIP points to the faulting instruction, and architectural state is unchanged.
+pub type GeneralProtectionHook = fn(&mut Context, u32, u32) -> Option<u32>;
+
+static GP_HOOK: OnceLock<GeneralProtectionHook> = OnceLock::new();
+
+/// Install the platform's delivery of general protection faults (once per process; later calls
+/// are ignored).
+pub fn set_general_protection_hook(hook: GeneralProtectionHook) {
+    let _ = GP_HOOK.set(hook);
+}
+
+impl Context {
+    /// A general protection fault `#GP(code)` at `ip` (see `GeneralProtectionHook`). Out of
+    /// line: only faulting instructions get here.
+    #[cold]
+    #[inline(never)]
+    pub fn general_protection(&mut self, ip: u32, code: u32) -> Option<u32> {
+        let hook = GP_HOOK.get().copied()?;
+        self.cpu.fpu.to_plain();
+        hook(self, ip, code)
     }
 }
 

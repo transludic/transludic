@@ -138,3 +138,40 @@ fn real_mode_budget_stops_a_hang() {
     let r = run_real(&mut ctx, 0x1000, 0, (0xf000, 0xff60), &mut host, 100);
     assert!(r.is_err_and(|e| e.contains("1000:0000")));
 }
+
+#[test]
+fn real_mode_pushf_popf_masking() {
+    // 16-bit real mode:
+    // push 0; popf; pushf; pop ax;
+    // push 0xffff; popf; pushf; pop bx;
+    // pushd 0xffffffff; popfd; pushfd; pop ecx;
+    // retf
+    const CODE: &[u8] = &[
+        0x6a, 0x00, 0x9d, 0x9c, 0x58, // push 0; popf; pushf; pop ax
+        0x68, 0xff, 0xff, 0x9d, 0x9c, 0x5b, // push 0xffff; popf; pushf; pop bx
+        0x66, 0x6a, 0xff, 0x66, 0x9d, 0x66, 0x9c, 0x66,
+        0x59, // pushd -1; popfd; pushfd; pop ecx
+        0xcb, // retf
+    ];
+    let mut ctx = context(&[(0x10000, CODE)]);
+    ctx.cpu.regs.ss = 0x5000;
+    ctx.cpu.regs.esp = 0x0100;
+    ctx.push16(0xf000);
+    ctx.push16(0xff60);
+    let mut host = Host(vec![]);
+    run_real(&mut ctx, 0x1000, 0, (0xf000, 0xff60), &mut host, 1000).unwrap();
+    assert_eq!(
+        ctx.cpu.regs.get_ax(),
+        0x0002,
+        "push 0; popf; pushf -> bit 1 = 1"
+    );
+    assert_eq!(
+        ctx.cpu.regs.get_bx(),
+        0x7fd7,
+        "push 0xffff; popf; pushf -> all low non-reserved bits + bit 1"
+    );
+    assert_eq!(
+        ctx.cpu.regs.ecx, 0x0024_7fd7,
+        "pushd -1; popfd; pushfd -> user+IF+IOPL+bit1, VM/RF/reserved cleared"
+    );
+}

@@ -159,6 +159,8 @@ fn cases() -> Vec<(&'static str, Call)> {
     }
     case!("tcir_cmpxchg8b", |st| t::tcir_cmpxchg8b(st, DATA, 0, 7));
     case!("tcir_maskmov", |st| t::tcir_maskmov(st, DATA, 7, !0));
+    case!("tcir_ldmxcsr", |st| t::tcir_ldmxcsr(st, 0x1f80));
+    case!("tcir_stmxcsr", |st| t::tcir_stmxcsr(st));
     case!("tcir_recursion_room", |st| t::tcir_recursion_room(st));
     case!("tcir_left", |st| t::tcir_left(st, 1));
     // Every ir::FpuImage.
