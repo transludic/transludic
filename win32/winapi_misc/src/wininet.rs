@@ -7,6 +7,7 @@
 
 use runtime::Context;
 
+mod canon;
 mod extra;
 pub use extra::*;
 mod url;
@@ -373,6 +374,10 @@ pub fn HttpQueryInfoA(
 #[cfg(test)]
 #[path = "wininet_offline_tests.rs"]
 mod wininet_offline_tests;
+
+#[cfg(test)]
+#[path = "wininet/tests_canon.rs"]
+mod tests_canon;
 
 #[cfg(test)]
 #[path = "wininet/tests_extra.rs"]

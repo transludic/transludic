@@ -204,7 +204,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi_misc/src/shlwapi/url_assoc.rs | `utf8_seq_len`, `UrlUnescapeW` (port, in part) | dlls/kernelbase/path.c |
 | win32/winapi_misc/src/shlwapi_stream.rs | `FileStreamObj`, `Read`, `Write`, `SetSize`, `CopyTo`, `Stat`, `create_file_stream` (port, whole file) | dlls/shcore/main.c |
 | win32/winapi_misc/src/wininet/extra.rs | `HttpAddRequestHeadersW` (port, in part) | dlls/wininet/http.c |
-| win32/winapi_misc/src/wininet/url_wine.rs | `InternetCrackUrlW`, `file:` DOS/UNC path conversion, `canonicalize_url_structure` (port, whole file) | dlls/kernelbase/path.c, dlls/wininet/internet.c |
+| win32/winapi_misc/src/wininet/url_wine.rs | `InternetCrackUrlW`, `file:` DOS/UNC path conversion (port, whole file) | dlls/kernelbase/path.c, dlls/wininet/internet.c |
 
 The provenance review (issue 628 follow-up) also found more in files listed above: gdi32/text.rs `ext_text_out`, `outline_fields`, `outline_metrics`, `textmetric_a`, `GetTextFaceA` (ports), `stock_logfont` and two font tests (Wine's data); dplayx.rs `write_conn`, `conn_size`, `dpl::CreateAddress`, `dpl::EnumAddress` (ports) and three tests; gdi32/text.rs `enum_fonts` (port); kernel32/format_msg.rs `FormatMessageA`/`FormatMessageW`; d3dx9_27/dxt.rs `encode` (Wine's d3dx_compress_block, LGPL); d3d9/ffp.rs and ffp_wgsl.rs the fragment stages (`arg`, `op`, `fragment`); d3d9/mod.rs `get_private_data`; d3d8/translate.rs `caps_8` (issue 0672). The markers in each file and PROVENANCE.d/ have the exact ranges.
 

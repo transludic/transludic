@@ -269,12 +269,11 @@ pub(super) fn is_scheme_char(u: u16) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-')
 }
 
-/// InternetCanonicalizeUrlW: canonicalizes a URL via Wine `UrlCanonicalizeW`
-/// (`URL_WININET_COMPATIBILITY`) and `UrlEscapeW` semantics.
-// provenance: wine-informed dlls/wininet/internet.c InternetCanonicalizeUrlW
-// Wine: dlls/wininet/internet.c:2362-2425 InternetCanonicalizeUrlW + dlls/kernelbase/path.c
-// UrlCanonicalizeW (maps ICU_* flags, trims C0 controls, converts \ -> / and file: URLs,
-// preserves trailing slash after ./.., stops escaping at #/? for HTTP/HTTPS)
+/// InternetCanonicalizeUrlW: the canonical form of a URL (trimmed, `.` and `..` segments removed,
+/// `file:` and DOS paths in WinINet's form), optionally decoded, then escaped (`canon.rs`).
+/// Microsoft: InternetCanonicalizeUrl documentation (flags, buffer length in and out).
+// Wine: dlls/wininet/tests/internet.c test_InternetCanonicalizeUrlA (buffer sizes, NULL arguments),
+// dlls/wininet/tests/url.c InternetCanonicalizeUrl_test (flags).
 #[win32_derive::dllexport]
 pub fn InternetCanonicalizeUrlW(
     ctx: &mut Context,
@@ -302,51 +301,29 @@ pub fn InternetCanonicalizeUrlW(
         return false;
     };
 
-    // Trim leading/trailing C0 control characters and space, and strip embedded \t, \n, \r.
-    let start = raw.iter().position(|&c| c > 0x20).unwrap_or(raw.len());
-    let end = raw
-        .iter()
-        .rposition(|&c| c > 0x20)
-        .map_or(start, |p| p.saturating_add(1));
-    let cleaned: Vec<u16> = raw
-        .get(start..end)
-        .unwrap_or(&[])
-        .iter()
-        .copied()
-        .filter(|&c| c != b'\r' as u16 && c != b'\n' as u16 && c != b'\t' as u16)
-        .collect();
+    let rewritten = super::canon::canonicalize(&raw, dwFlags & ICU_NO_META != 0);
 
-    let (rewritten, scheme) = if cleaned.is_empty() {
-        (Vec::new(), INTERNET_SCHEME_UNKNOWN)
-    } else {
-        super::url_wine::canonicalize_url_structure(&cleaned, dwFlags & ICU_NO_META != 0)
-    };
-
-    let decoded = if dwFlags & ICU_DECODE != 0 {
+    let mut decoded = if dwFlags & ICU_DECODE != 0 {
         percent_decode(&rewritten)
     } else {
         rewritten
     };
+    // An escaped NUL ends the text.
+    if dwFlags & ICU_DECODE != 0
+        && let Some(nul) = decoded.iter().position(|&c| c == 0)
+    {
+        decoded.truncate(nul);
+    }
 
-    let escape_unsafe = dwFlags & ICU_NO_ENCODE == 0;
     let spaces_only = dwFlags & ICU_ENCODE_SPACES_ONLY != 0;
-    let encode_percent = dwFlags & ICU_ENCODE_PERCENT != 0;
-    let do_escape = escape_unsafe || spaces_only || encode_percent;
-
-    let result = if do_escape {
-        let stop_on_extra = !spaces_only;
-        let stop_on_hash_only_for_file = scheme == INTERNET_SCHEME_FILE;
-        let bash_as_slash = matches!(
-            scheme,
-            INTERNET_SCHEME_HTTP | INTERNET_SCHEME_HTTPS | INTERNET_SCHEME_FILE
-        );
-        percent_encode(
+    let percent = dwFlags & ICU_ENCODE_PERCENT != 0;
+    let result = if dwFlags & ICU_NO_ENCODE == 0 || spaces_only || percent {
+        super::canon::escape(
             &decoded,
-            spaces_only,
-            encode_percent,
-            stop_on_extra,
-            stop_on_hash_only_for_file,
-            bash_as_slash,
+            super::canon::EscapeFlags {
+                spaces_only,
+                percent,
+            },
         )
     } else {
         decoded
