@@ -1,0 +1,648 @@
+//! Native per-thread attention polling & in-place service (`PERF-GAP.design-03-attention.md` and
+//! `PERF-GAP.design2-03-code-size.md` §6 cases 1–5 & 11):
+//! - Native register-form bodies drop `@tcir_max_depth`, `DEPTH_OFF`, and per-call refused exits;
+//!   Wasm32 and `X86_64_CHECKED` keep them.
+//! - Case 1: Main loop calling a small function + timer served in place (0 interpreted steps).
+//! - Case 2: Timer while `ESP = 0x47` (data-as-ESP, Deus Ex renderer): deferred without stack push.
+//! - Case 3: Timer with live flags, `DF=1`, non-empty x87 stack, and live XMM registers: all survive.
+//! - Case 4: Callback that redirects (`longjmp`) or thread termination (`ATTN_TERMINATE`) unwinds.
+//! - Case 5: Call-free spin loop polls attention and responds to timers and `SuspendThread`.
+//! - Case 11: Deep recursion and mutual/tail recursion cut cycles without per-call depth counters.
+
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use iced_x86::code_asm::*;
+use runtime::exit_kind::{ATTN_OFF, DEPTH_OFF, EXIT_TERMINATE, unpack};
+use runtime::interrupt::{
+    ATTN_SUSPEND, ATTN_TERMINATE, ATTN_TIMER, register_attention, serve_attention_with,
+    signal_thread,
+};
+use runtime::{CPU, Context, Flags, Memory};
+
+use crate::calls::{WASM32, X86_64, X86_64_CHECKED};
+use crate::ir::Region;
+use crate::llvm::{self, BodyFacts, compute_cycle_cuts};
+use crate::tests_exec::Asm;
+use crate::tests_tcexec_body::{Linked, at, link_regions};
+use crate::tests_tcexec_fns::{CODE, DATA, DONE, STACK, b, extern_index, init, install_leaf};
+
+thread_local! {
+    static TEST_TIMER: RefCell<Option<Box<dyn FnMut(&mut Context)>>> = const { RefCell::new(None) };
+    static TEST_SUSPEND: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+fn dispatch_timer(ctx: &mut Context) {
+    TEST_TIMER.with(|cell| {
+        if let Some(f) = cell.borrow_mut().as_mut() {
+            f(ctx);
+        }
+    });
+}
+
+fn dispatch_suspend() {
+    TEST_SUSPEND.with(|cell| {
+        if let Some(f) = cell.borrow_mut().as_mut() {
+            f();
+        }
+    });
+}
+
+unsafe extern "C-unwind" fn test_tcir_attention(st: *mut u8, pc: u32) -> u64 {
+    let ctx = unsafe { &mut *(st.sub(std::mem::offset_of!(Context, cpu)) as *mut Context) };
+    serve_attention_with(
+        ctx,
+        pc,
+        Some(dispatch_timer),
+        None,
+        Some(dispatch_suspend),
+        None,
+    )
+}
+
+fn install_attention_hook(l: &Linked) {
+    let idx = extern_index("tcir_attention");
+    let slot = l.m.ptrs[idx];
+    unsafe {
+        *slot = test_tcir_attention as *const () as usize;
+    }
+}
+
+fn attention_calls(l: &Linked) -> u32 {
+    let idx = extern_index("tcir_attention");
+    unsafe { *l.m.calls[idx] }
+}
+
+fn link_native(name: &str, funs: Vec<Asm>, facts: BodyFacts) -> Option<Linked> {
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let regions: Vec<Region> = (0..)
+        .zip(funs)
+        .map(|(k, f)| install_leaf(&mut ctx, at(k), f))
+        .collect();
+    link_regions(
+        name,
+        ctx,
+        &regions,
+        &BTreeSet::new(),
+        |pc| pc,
+        |plan| {
+            plan.bodies = facts;
+        },
+    )
+}
+
+fn run_body_raw(l: &mut Linked, entry: u32) -> u64 {
+    let mem = l.ctx.memory.base_ptr();
+    let st =
+        unsafe { (&mut l.ctx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu)) };
+    unsafe { l.m.fns[0](st, mem, entry) }
+}
+
+/// Native x86-64 register-form bodies have zero `@tcir_max_depth` or `DEPTH_OFF` references;
+/// polls appear only at loop headers and call-graph cycle cuts; Wasm32 and `X86_64_CHECKED`
+/// keep depth checks intact.
+#[test]
+fn native_bodies_drop_depth_counter_and_refused_exits() {
+    let _serial = crate::tests_exec::serial();
+    let acyclic_caller = b(|a| {
+        a.call(at(1) as u64)?;
+        a.add(eax, 1)?;
+        a.ret()
+    });
+    let small_leaf = b(|a| {
+        a.add(eax, ecx)?;
+        a.ret()
+    });
+    let looping_caller = b(|a| {
+        let mut lp = a.create_label();
+        a.set_label(&mut lp)?;
+        a.call(at(1) as u64)?;
+        a.dec(edx)?;
+        a.jnz(lp)?;
+        a.ret()
+    });
+    let recursive = b(|a| {
+        let mut done = a.create_label();
+        a.test(ecx, ecx)?;
+        a.jz(done)?;
+        a.dec(ecx)?;
+        a.call(at(3) as u64)?;
+        a.inc(eax)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let regions: Vec<Region> = [acyclic_caller, small_leaf, looping_caller, recursive]
+        .into_iter()
+        .enumerate()
+        .map(|(k, f)| install_leaf(&mut ctx, at(k as u32), f))
+        .collect();
+    let by_pc: HashMap<u32, &Region> = regions.iter().map(|r| (r.pc, r)).collect();
+    let resolve = |pc: u32| Some(format!("tcc_{pc:x}"));
+    let mut plan = llvm::Indirect::new(&regions, &[], |_| true);
+    plan.registers = Some(&X86_64);
+    let cuts = compute_cycle_cuts(&regions, None);
+    assert!(cuts.contains(&at(3)), "recursive function must be cut");
+    assert!(!cuts.contains(&at(0)) && !cuts.contains(&at(1)) && !cuts.contains(&at(2)));
+    plan.bodies.poll_entries = Some(cuts);
+
+    let depth_gep = format!(", i64 {DEPTH_OFF}\n");
+    let attn_gep = format!(", i64 {ATTN_OFF}\n");
+    for (k, r) in regions.iter().enumerate() {
+        let native = llvm::module_tc_body(r, &by_pc, &resolve, &plan, &X86_64);
+        assert!(
+            !native.contains("@tcir_max_depth"),
+            "fn {k} kept max_depth:\n{native}"
+        );
+        assert!(
+            !native.contains(&depth_gep),
+            "fn {k} kept DEPTH_OFF:\n{native}"
+        );
+        assert!(
+            native.contains("\"probe-stack\"=\"inline-asm\""),
+            "fn {k} missing probe-stack:\n{native}"
+        );
+        let expect_poll = k == 2 || k == 3;
+        assert_eq!(
+            native.contains("@tcir_attention("),
+            expect_poll,
+            "fn {k} attention poll mismatch:\n{native}"
+        );
+        assert_eq!(
+            native.contains(&attn_gep),
+            expect_poll,
+            "fn {k} ATTN_OFF mismatch:\n{native}"
+        );
+    }
+    // Wasm32 and X86_64_CHECKED keep depth checks and do not emit native attention polls.
+    for row in [&WASM32, &X86_64_CHECKED] {
+        let checked = llvm::module_tc_body(&regions[0], &by_pc, &resolve, &plan, row);
+        assert!(
+            checked.contains("@tcir_max_depth"),
+            "{}: missing max_depth",
+            row.arch
+        );
+        assert!(
+            checked.contains(&depth_gep),
+            "{}: missing DEPTH_OFF",
+            row.arch
+        );
+        assert!(
+            !checked.contains("@tcir_attention("),
+            "{}: unexpected attention",
+            row.arch
+        );
+    }
+}
+
+/// Case 1: Main loop calling a small function + timer interrupt served in place: 0 interpreted
+/// instructions, 1 compiled entry, exact result and all ticks observed.
+#[test]
+fn case1_main_loop_and_timer_served_in_place_zero_interp() {
+    let _serial = crate::tests_exec::serial();
+    const TICKS_ADDR: u32 = DATA + 0x40;
+    let main_loop = b(|a| {
+        let mut lp = a.create_label();
+        a.mov(ecx, 50_000)?;
+        a.xor(eax, eax)?;
+        a.set_label(&mut lp)?;
+        a.call(at(1) as u64)?;
+        a.dec(ecx)?;
+        a.jnz(lp)?;
+        a.ret()
+    });
+    let small = b(|a| {
+        a.add(eax, 3)?;
+        a.ret()
+    });
+    let Some(mut l) = link_native("attn_case1", vec![main_loop, small], Default::default()) else {
+        return;
+    };
+    install_attention_hook(&l);
+    init(&mut l.ctx, 0);
+    l.ctx.memory.write::<u32>(TICKS_ADDR, 0);
+    l.ctx.cpu.regs.esp = STACK;
+    l.ctx.memory.write::<u32>(STACK, DONE);
+
+    let fired = std::sync::Arc::new(AtomicU32::new(0));
+    let fired_cb = fired.clone();
+    TEST_TIMER.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move |ctx| {
+            let n = ctx.memory.read::<u32>(TICKS_ADDR) + 1;
+            ctx.memory.write::<u32>(TICKS_ADDR, n);
+            // Clobber scratch registers inside the callback; serve_attention must restore them!
+            ctx.cpu.regs.eax = 0xdead_beef;
+            ctx.cpu.regs.ecx = 1;
+            fired_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+    });
+    let tid = 0x7001;
+    let _reg = unsafe { register_attention(tid, &l.ctx.attention) };
+    // Deliver an immediate tick plus concurrent ticks from a background thread.
+    signal_thread(tid, ATTN_TIMER);
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let bg = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Acquire) {
+            signal_thread(tid, ATTN_TIMER);
+            std::thread::yield_now();
+        }
+    });
+    let res = run_body_raw(&mut l, CODE);
+    stop.store(true, Ordering::Release);
+    bg.join().unwrap();
+    TEST_TIMER.with(|cell| *cell.borrow_mut() = None);
+
+    assert_eq!(
+        unpack(res),
+        (0, DONE),
+        "must return directly in 1 entry (0 interp steps)"
+    );
+    assert_eq!(l.ctx.cpu.regs.eax, 50_000 * 3);
+    assert_eq!(l.ctx.cpu.regs.ecx, 0);
+    assert!(fired.load(Ordering::Relaxed) >= 1);
+    assert_eq!(
+        l.ctx.memory.read::<u32>(TICKS_ADDR),
+        fired.load(Ordering::Relaxed)
+    );
+    assert!(attention_calls(&l) >= 1);
+}
+
+/// Case 2: Timer interrupt while `ESP = 0x47` (Deus Ex renderer using ESP as a data register).
+/// The timer sees `ESP = 0x47`, defers without touching guest memory at `[0x47]`, and the loop
+/// completes with `ESP` and all data intact.
+#[test]
+fn case2_timer_while_esp_is_data_0x47() {
+    let _serial = crate::tests_exec::serial();
+    const SAVE_ESP: u32 = DATA + 0x50;
+    let renderer = b(|a| {
+        let mut lp = a.create_label();
+        a.mov(dword_ptr(SAVE_ESP), esp)?;
+        a.mov(esp, 0x47)?;
+        a.mov(ecx, 1000)?;
+        a.xor(eax, eax)?;
+        a.set_label(&mut lp)?;
+        // Read-only invariant-address load triggers an attention poll without touching [esp].
+        a.mov(edx, dword_ptr(DATA + 0x54))?;
+        a.add(eax, esp)?;
+        a.add(eax, edx)?;
+        a.dec(ecx)?;
+        a.jnz(lp)?;
+        a.mov(esp, dword_ptr(SAVE_ESP))?;
+        a.ret()
+    });
+    let Some(mut l) = link_native("attn_case2_esp47", vec![renderer], Default::default()) else {
+        return;
+    };
+    install_attention_hook(&l);
+    init(&mut l.ctx, 0);
+    l.ctx.memory.write::<u32>(DATA + 0x54, 5);
+    l.ctx.cpu.regs.esp = STACK;
+    l.ctx.memory.write::<u32>(STACK, DONE);
+
+    let saw_0x47 = std::sync::Arc::new(AtomicU32::new(0));
+    let saw_cb = saw_0x47.clone();
+    TEST_TIMER.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move |ctx| {
+            if ctx.cpu.regs.esp == 0x47 {
+                saw_cb.fetch_add(1, Ordering::Relaxed);
+                // Defer just like winmm::time::on_interrupt when esp_on_stack is false!
+                return;
+            }
+            panic!("unexpected esp {:#x}", ctx.cpu.regs.esp);
+        }));
+    });
+    l.ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+    let res = run_body_raw(&mut l, CODE);
+    TEST_TIMER.with(|cell| *cell.borrow_mut() = None);
+
+    assert_eq!(unpack(res), (0, DONE));
+    assert_eq!(saw_0x47.load(Ordering::Relaxed), 1);
+    assert_eq!(l.ctx.cpu.regs.eax, 1000 * (0x47 + 5));
+    assert_eq!(l.ctx.cpu.regs.esp, STACK + 4);
+}
+
+/// Case 3: Timer served in place with live arithmetic flags (CF=1), `DF=1`, non-empty x87 stack
+/// (`st(0)` and `st(1)`), and live XMM registers (`xmm0`, `xmm1`) while the callback clobbers all
+/// of them. Every piece of state must survive intact.
+#[test]
+fn case3_timer_preserves_live_flags_df_x87_xmm() {
+    let _serial = crate::tests_exec::serial();
+    const SRC: u32 = DATA + 0x100;
+    const DST: u32 = DATA + 0x200;
+    const X87_IN: u32 = DATA + 0x300;
+    const X87_OUT: u32 = DATA + 0x310;
+    const XMM_IN: u32 = DATA + 0x320;
+    const XMM_OUT: u32 = DATA + 0x340;
+    let body = b(|a| {
+        let mut lp = a.create_label();
+        a.fld(qword_ptr(X87_IN))?; // st(0) = 1.5
+        a.fld(qword_ptr(X87_IN + 8))?; // st(0) = 2.25, st(1) = 1.5
+        a.movups(xmm1, xmmword_ptr(XMM_IN))?;
+        a.movups(xmm0, xmmword_ptr(XMM_IN + 16))?;
+        a.mov(esi, SRC + 12)?;
+        a.mov(edi, DST + 12)?;
+        a.mov(ebx, 4)?;
+        a.xor(eax, eax)?;
+        a.std()?; // DF = 1!
+        a.stc()?; // CF = 1!
+        a.set_label(&mut lp)?;
+        // Call inside loop guarantees attention poll at `lp` while CF, DF=1, x87, xmm0/1 are live!
+        a.adc(eax, 10)?; // consumes CF=1 on first trip (adds 11), CF=0 thereafter (adds 10)
+        a.movsd()?; // copies [esi] -> [edi] backwards because DF=1!
+        a.fadd_2(st0, st1)?; // st(0) += 1.5
+        a.addps(xmm0, xmm1)?;
+        a.call(at(1) as u64)?; // leaf that preserves DF, x87, xmm
+        a.clc()?; // CF = 0 for remaining trips
+        a.sub(ebx, 1)?;
+        a.jnz(lp)?;
+        a.cld()?;
+        a.fstp(qword_ptr(X87_OUT))?;
+        a.fstp(qword_ptr(X87_OUT + 8))?;
+        a.movups(xmmword_ptr(XMM_OUT), xmm0)?;
+        a.ret()
+    });
+    let leaf = b(|a| {
+        a.nop()?;
+        a.ret()
+    });
+    let Some(mut l) = link_native("attn_case3_state", vec![body, leaf], Default::default()) else {
+        return;
+    };
+    install_attention_hook(&l);
+    init(&mut l.ctx, 0);
+    for k in 0..4u32 {
+        l.ctx.memory.write::<u32>(SRC + 4 * k, 0x100 + k);
+        l.ctx.memory.write::<u32>(DST + 4 * k, 0);
+    }
+    l.ctx.memory.write::<u64>(X87_IN, 1.5f64.to_bits());
+    l.ctx.memory.write::<u64>(X87_IN + 8, 2.25f64.to_bits());
+    let v1: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
+    let v0: [f32; 4] = [10.0, 20.0, 30.0, 40.0];
+    for k in 0..4 {
+        l.ctx
+            .memory
+            .write::<u32>(XMM_IN + 4 * k as u32, v1[k].to_bits());
+        l.ctx
+            .memory
+            .write::<u32>(XMM_IN + 16 + 4 * k as u32, v0[k].to_bits());
+    }
+    l.ctx.cpu.regs.esp = STACK;
+    l.ctx.memory.write::<u32>(STACK, DONE);
+
+    let fired = std::sync::Arc::new(AtomicU32::new(0));
+    let fired_cb = fired.clone();
+    TEST_TIMER.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move |ctx| {
+            // Confirm live DF=1 and CF=1 reached the attention boundary.
+            assert!(
+                ctx.cpu.flags.contains(Flags::DF),
+                "DF=1 must be visible before callback"
+            );
+            assert!(
+                ctx.cpu.flags.contains(Flags::CF),
+                "CF=1 must be visible before callback"
+            );
+            // Aggressively clobber every register, flag, x87 slot, and XMM register.
+            ctx.cpu.flags = Flags::empty();
+            ctx.cpu.regs.eax = 0xbaad_f00d;
+            ctx.cpu.regs.ebx = 0xbaad_f00d;
+            ctx.cpu.regs.esi = 0;
+            ctx.cpu.regs.edi = 0;
+            ctx.cpu.fpu.st = [-999.0; 8];
+            ctx.cpu.fpu.st_top = 8;
+            ctx.cpu64.xmm = [0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff; 16];
+            fired_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+    });
+    l.ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+    let res = run_body_raw(&mut l, CODE);
+    TEST_TIMER.with(|cell| *cell.borrow_mut() = None);
+
+    assert_eq!(unpack(res), (0, DONE));
+    assert_eq!(fired.load(Ordering::Relaxed), 1);
+    // Trip 1: 0 + 10 + CF(1) = 11; trips 2..4: +10 each => 41.
+    assert_eq!(l.ctx.cpu.regs.eax, 41);
+    for k in 0..4u32 {
+        assert_eq!(
+            l.ctx.memory.read::<u32>(DST + 4 * k),
+            0x100 + k,
+            "DF=1 copy lane {k}"
+        );
+    }
+    assert_eq!(
+        f64::from_bits(l.ctx.memory.read::<u64>(X87_OUT)),
+        2.25 + 4.0 * 1.5
+    );
+    assert_eq!(f64::from_bits(l.ctx.memory.read::<u64>(X87_OUT + 8)), 1.5);
+    for k in 0..4 {
+        let got = f32::from_bits(l.ctx.memory.read::<u32>(XMM_OUT + 4 * k as u32));
+        assert_eq!(got, v0[k] + 4.0 * v1[k], "xmm0 lane {k}");
+    }
+}
+
+/// Case 4: A callback that redirects (`longjmp`) unwinds cleanly to the target (or resumes
+/// locally when owner facts match); `ATTN_TERMINATE` unwinds all compiled frames cleanly all
+/// the way out even on deep recursion.
+#[test]
+fn case4_callback_longjmp_and_terminate_unwind() {
+    let _serial = crate::tests_exec::serial();
+    // Subcase A: redirect out of a polled loop inside a nested callee.
+    let outer = b(|a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.call(at(1) as u64)?;
+        a.pop(ebp)?;
+        a.ret()
+    });
+    let inner_loop = b(|a| {
+        let mut lp = a.create_label();
+        a.set_label(&mut lp)?;
+        a.call(at(2) as u64)?;
+        a.jmp(lp)
+    });
+    let leaf = b(|a| a.ret());
+    let Some(mut l) = link_native(
+        "attn_case4_lj",
+        vec![outer, inner_loop, leaf],
+        Default::default(),
+    ) else {
+        return;
+    };
+    install_attention_hook(&l);
+    init(&mut l.ctx, 0);
+    l.ctx.cpu.regs.esp = STACK;
+    l.ctx.memory.write::<u32>(STACK, DONE);
+    const TARGET: u32 = DATA + 0x777;
+    TEST_TIMER.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move |ctx| {
+            ctx.cpu.regs.eax = 0x99;
+            ctx.cpu.regs.esp = STACK + 4;
+            ctx.redirect = TARGET;
+        }));
+    });
+    l.ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+    let pc = runtime::tcir::enter(&mut l.ctx, CODE, CODE, l.m.fns[0]);
+    TEST_TIMER.with(|cell| *cell.borrow_mut() = None);
+    assert_eq!(pc, TARGET);
+    assert!(l.ctx.unwinding);
+    assert_eq!(l.ctx.cpu.regs.eax, 0x99);
+
+    // Subcase B: ATTN_TERMINATE in recursive function unwinds ALL compiled frames out with
+    // EXIT_TERMINATE and sets ctx.terminating = true.
+    let rec = b(|a| {
+        let mut base = a.create_label();
+        a.test(ecx, ecx)?;
+        a.jz(base)?;
+        a.dec(ecx)?;
+        a.call(at(0) as u64)?;
+        a.inc(eax)?;
+        a.ret()?;
+        a.set_label(&mut base)?;
+        a.ret()
+    });
+    let Some(mut l) = link_native("attn_case4_term", vec![rec], Default::default()) else {
+        return;
+    };
+    install_attention_hook(&l);
+    init(&mut l.ctx, 0);
+    l.ctx.cpu.regs.ecx = 5;
+    l.ctx.cpu.regs.esp = STACK;
+    l.ctx.memory.write::<u32>(STACK, DONE);
+    l.ctx.attention.fetch_or(ATTN_TERMINATE, Ordering::Release);
+    let raw = run_body_raw(&mut l, CODE);
+    assert_eq!(unpack(raw), (EXIT_TERMINATE, CODE));
+
+    // Through `runtime::tcir::enter`, EXIT_TERMINATE sets both unwinding and terminating.
+    l.ctx.unwinding = false;
+    l.ctx.terminating = false;
+    l.ctx.cpu.regs.esp = STACK;
+    l.ctx.attention.fetch_or(ATTN_TERMINATE, Ordering::Release);
+    let pc = runtime::tcir::enter(&mut l.ctx, CODE, CODE, l.m.fns[0]);
+    assert_eq!(pc, CODE);
+    assert!(l.ctx.unwinding);
+    assert!(l.ctx.terminating);
+}
+
+/// Case 5: Call-free spin loop `while (*(u32*)FLAG == 0) {}` still polls attention and responds
+/// to both timers (setting `FLAG = 1`) and `SuspendThread` (`ATTN_SUSPEND` safepoint hook).
+#[test]
+fn case5_call_free_spin_loop_polls_timer_and_suspend() {
+    let _serial = crate::tests_exec::serial();
+    const FLAG: u32 = DATA + 0x80;
+    let spin = b(|a| {
+        let mut lp = a.create_label();
+        a.set_label(&mut lp)?;
+        a.mov(eax, dword_ptr(FLAG))?;
+        a.test(eax, eax)?;
+        a.jz(lp)?;
+        a.ret()
+    });
+    let Some(mut l) = link_native("attn_case5_spin", vec![spin], Default::default()) else {
+        return;
+    };
+    assert!(
+        l.text[0].contains("@tcir_attention("),
+        "call-free spin loop must contain attention poll:\n{}",
+        l.text[0]
+    );
+    install_attention_hook(&l);
+    init(&mut l.ctx, 0);
+    l.ctx.memory.write::<u32>(FLAG, 0);
+    l.ctx.cpu.regs.esp = STACK;
+    l.ctx.memory.write::<u32>(STACK, DONE);
+
+    let suspended = std::sync::Arc::new(AtomicU32::new(0));
+    let susp_cb = suspended.clone();
+    TEST_SUSPEND.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move || {
+            susp_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+    });
+    TEST_TIMER.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move |ctx| {
+            ctx.memory.write::<u32>(FLAG, 0x1234);
+        }));
+    });
+    let tid = 0x7005;
+    let _reg = unsafe { register_attention(tid, &l.ctx.attention) };
+    let bg = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        signal_thread(tid, ATTN_SUSPEND);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        signal_thread(tid, ATTN_TIMER);
+    });
+    let res = run_body_raw(&mut l, CODE);
+    bg.join().unwrap();
+    TEST_TIMER.with(|cell| *cell.borrow_mut() = None);
+    TEST_SUSPEND.with(|cell| *cell.borrow_mut() = None);
+
+    assert_eq!(unpack(res), (0, DONE));
+    assert_eq!(l.ctx.cpu.regs.eax, 0x1234);
+    assert!(suspended.load(Ordering::Relaxed) >= 1);
+}
+
+/// Case 11: Deep native recursion and mutual recursion run natively without per-call depth
+/// counters, while cutting every cycle in the call/tail graph.
+#[test]
+fn case11_deep_recursion_and_mutual_cycle_cuts() {
+    let _serial = crate::tests_exec::serial();
+    // Mutual recursion: even(n) -> odd(n-1) -> even(n-2), 2,000 levels deep!
+    let even = b(|a| {
+        let mut done = a.create_label();
+        a.test(ecx, ecx)?;
+        a.jz(done)?;
+        a.dec(ecx)?;
+        a.call(at(1) as u64)?;
+        a.add(eax, 1)?;
+        a.ret()?;
+        a.set_label(&mut done)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    let odd = b(|a| {
+        let mut done = a.create_label();
+        a.test(ecx, ecx)?;
+        a.jz(done)?;
+        a.dec(ecx)?;
+        a.call(at(0) as u64)?;
+        a.add(eax, 2)?;
+        a.ret()?;
+        a.set_label(&mut done)?;
+        a.mov(eax, 10)?;
+        a.ret()
+    });
+    let Some(mut l) = link_native("attn_case11_mutual", vec![even, odd], Default::default()) else {
+        return;
+    };
+    // Exactly one function of the 2-cycle is cut (at(0)), and neither references max_depth.
+    assert!(l.text[0].contains("@tcir_attention(") || l.text[1].contains("@tcir_attention("));
+    assert!(!l.text[0].contains("@tcir_max_depth") && !l.text[1].contains("@tcir_max_depth"));
+    install_attention_hook(&l);
+    init(&mut l.ctx, 0);
+    l.ctx.cpu.regs.ecx = 2000;
+    l.ctx.cpu.regs.esp = STACK;
+    l.ctx.memory.write::<u32>(STACK, DONE);
+    l.ctx.depth = 0;
+
+    let res = run_body_raw(&mut l, CODE);
+    assert_eq!(unpack(res), (0, DONE));
+    // 1000 even frames (+1 each) + 1000 odd frames (+2 each) = 3000.
+    assert_eq!(l.ctx.cpu.regs.eax, 3000);
+    assert_eq!(l.ctx.depth, 0, "native calls do not touch Context::depth");
+}

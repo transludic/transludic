@@ -56,6 +56,11 @@ pub struct Row {
     /// What opt and llc need beside the generated crate's own arguments: features, and an ABI.
     pub features: &'static str,
     pub abi: Option<&'static str>,
+    /// Whether calls and tail jumps check `Context::depth` against `@tcir_max_depth` and refuse
+    /// with `EXIT_UNWIND`. True on wasm32 (fixed browser stack) and explicit checked-depth rows;
+    /// false on native x86-64/ARM64 where protected host stacks bound recursion and attention is
+    /// polled at loop headers and call-graph cycle cuts.
+    pub depth_checked: bool,
 }
 
 pub const X86_64: Row = Row {
@@ -69,6 +74,14 @@ pub const X86_64: Row = Row {
     mid_section: " section \".text.unlikely.mid\"",
     features: "",
     abi: None,
+    depth_checked: false,
+};
+
+/// x86-64 register form with per-call depth counter and refused exits preserved (for finite
+/// `THESEUS_MAX_DEPTH` / `ucdiff` / explicit depth-bound tests).
+pub const X86_64_CHECKED: Row = Row {
+    depth_checked: true,
+    ..X86_64
 };
 
 pub const ARM64: Row = Row {
@@ -82,6 +95,7 @@ pub const ARM64: Row = Row {
     mid_section: "",
     features: "",
     abi: None,
+    depth_checked: false,
 };
 
 pub const WASM32: Row = Row {
@@ -95,6 +109,7 @@ pub const WASM32: Row = Row {
     mid_section: "",
     features: "+multivalue,+tail-call",
     abi: Some("experimental-mv"),
+    depth_checked: true,
 };
 
 pub const ROWS: [&Row; 3] = [&X86_64, &ARM64, &WASM32];
@@ -220,11 +235,17 @@ impl Row {
     }
 
     /// `define` with a linkage (a trailing space included) and further attributes (a leading
-    /// one).
+    /// one). Native unchecked rows add `"probe-stack"="inline-asm"` so any frame larger than a
+    /// page probes downward instead of jumping over the stack guard.
     pub fn define_as(&self, name: &str, linkage: &str, more: &str) -> String {
         let regs = REGS.map(|r| format!(" %{r}"));
+        let probe = if !self.depth_checked {
+            " \"probe-stack\"=\"inline-asm\""
+        } else {
+            ""
+        };
         format!(
-            "define {linkage}{}{} @{name}({}){}{more} {{\n",
+            "define {linkage}{}{} @{name}({}){}{probe}{more} {{\n",
             space(self.convention),
             self.result(),
             self.list(

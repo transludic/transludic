@@ -1368,6 +1368,12 @@ impl CodeGen<'_> {
                 }
             }
         }
+        if plan.registers.is_some() {
+            plan.bodies.poll_entries = Some(llvm::compute_cycle_cuts(
+                &ir.regions,
+                (!hints.is_empty()).then_some(&hints),
+            ));
+        }
         // A constant pc handed out that is no entry: a gap in kept.rs's rules, found here and
         // not when a player gets there.
         let gaps = std::cell::RefCell::new(std::collections::BTreeSet::new());

@@ -606,11 +606,20 @@ pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
     ("tcir_ldmxcsr", "void", &["i32"]),
     ("tcir_maskmov", "void", &["ptr", "i32", "i32", "i32"]),
     // llvm_body.rs:
+    ("tcir_attention", "i64", &["ptr", "i32"]),
     ("tcir_left", "i64", &["ptr", "i32"]),
     ("tcir_call", "i64", &["ptr", "i32"]),
     ("tcir_jump", "i64", &["ptr", "i32"]),
     ("tcir_leave", "i64", &["ptr", "i32", "i32"]),
 ];
+
+/// Index of `name` in `EXTERNS` (for `Loaded::calls` and `Loaded::ptrs`).
+pub(crate) fn extern_index(name: &str) -> usize {
+    EXTERNS
+        .iter()
+        .position(|e| e.0 == name)
+        .unwrap_or_else(|| panic!("unknown extern: {name}"))
+}
 
 /// `EXTERNS`' functions, in its order.
 fn extern_fns() -> [usize; EXTERNS.len()] {
@@ -647,6 +656,7 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
         t::tcir_ldmxcsr as *const () as usize,
         t::tcir_maskmov as *const () as usize,
         // llvm_body.rs:
+        t::tcir_attention as *const () as usize,
         t::tcir_left as *const () as usize,
         call_out as *const () as usize,
         t::tcir_jump as *const () as usize,
@@ -8966,7 +8976,10 @@ pub(crate) fn check_linked_rest(
     let mut pc = left;
     let mut budget = 500_000usize;
     while pc != DONE {
-        assert!(budget > 0, "left at {left:#x}: interpreter: no return to DONE");
+        assert!(
+            budget > 0,
+            "left at {left:#x}: interpreter: no return to DONE"
+        );
         let before = STEPS.get();
         pc = interp_until(ctx, pc, budget, Some(DONE)).unwrap();
         budget = budget.saturating_sub((STEPS.get() - before) as usize);

@@ -24,7 +24,7 @@ use crate::ir::*;
 
 #[path = "llvm_indirect.rs"]
 mod indirect;
-pub use body::{BodyFacts, prove_normal_returns};
+pub use body::{BodyFacts, compute_cycle_cuts, prove_normal_returns};
 pub use indirect::{Callbacks, Indirect};
 
 #[path = "llvm_abi.rs"]
@@ -454,6 +454,8 @@ struct Lx<'a> {
     self_loop: Option<recurrence::SelfLoop>,
     /// Earlier divide blocks whose normal flag input can omit arithmetic bits.
     div_merges: &'a mut std::collections::BTreeSet<usize>,
+    /// Blocks with an attention poll at entry (excluded from `late` flags and `div_merges`).
+    polled: &'a std::collections::BTreeSet<usize>,
     /// Base registers checked for non-wrapping guest displacements.
     linear_bases: u32,
     /// tc: the C entry of the function owning a direct call's target, if any.
@@ -2547,7 +2549,9 @@ impl Lx<'_> {
                                 &self.r.blocks[self.bi].ops,
                                 (merged_until + 1) as V,
                             ) {
-                            if self.vmask == 0 && matches!(ops[*value as usize], Op::Param(P_FLAGS))
+                            if self.vmask == 0
+                                && !self.polled.contains(&self.bi)
+                                && matches!(ops[*value as usize], Op::Param(P_FLAGS))
                             {
                                 self.div_merges.insert(self.bi);
                                 format!("%b{}_preserved", self.bi)
@@ -3858,9 +3862,12 @@ fn module_tc_inner(
             },
         );
     }
-    if links.row.is_some() {
+    if let Some(row) = links.row {
         for r in regions {
             body::emit_bodies(&mut s, r, resolve, &mut decls, native_sse, leaves, links);
+        }
+        if s.contains("@tcir_attn_slow(") {
+            s += &body::attention_helper(row);
         }
         body::declarations(&s, &mut decls);
     }
@@ -5152,6 +5159,20 @@ fn emit_with<'a>(
     } else {
         vec![true; r.blocks.len()]
     };
+    let polled = if let Some(row) = links.row {
+        let leaf_copy = leaves.iter().any(|l| l.pc == r.pc);
+        body::poll_blocks(
+            r,
+            links.by_pc,
+            links.facts,
+            links.predicted,
+            row,
+            leaf_copy,
+            matches!(mode, EntryMode::OtherEntry),
+        )
+    } else {
+        std::collections::BTreeSet::new()
+    };
     for bi in 0..r.blocks.len() {
         if !live[bi] {
             bodies.push((String::new(), Vec::new()));
@@ -5248,6 +5269,7 @@ fn emit_with<'a>(
             tail,
             self_loop,
             div_merges: &mut div_merges,
+            polled: &polled,
             linear_bases: 0,
             addresses: links.addresses,
             // In the body form the registers are in no struct.
@@ -5278,6 +5300,9 @@ fn emit_with<'a>(
                 && (reduce::fill(&r.blocks[bi], bi as B).is_some()
                     || reduce::descending(&r.blocks[bi], bi as B).is_some()),
         };
+        if polled.contains(&bi) {
+            lx.emit_attention_poll(bi);
+        }
         if byte_latch == Some(bi)
             || (matches!(mode, EntryMode::Primary(i) if i == bi)
                 && r.blocks.len() == 2
@@ -5435,19 +5460,24 @@ fn emit_with<'a>(
     let _ = writeln!(out, "{entry}");
     for (bi, (body, cold_flags)) in bodies.iter().enumerate().filter(|(bi, _)| live[*bi]) {
         let _ = writeln!(out, "b{bi}:");
+        let is_polled = polled.contains(&bi);
         let inc = incoming.get(&bi).map_or(&[][..], |v| &v[..]);
-        let wide = tc.and_then(|_| reduce::WideSum::find(&r.blocks[bi].ops, bi, inc));
+        let wide = (!is_polled)
+            .then(|| tc.and_then(|_| reduce::WideSum::find(&r.blocks[bi].ops, bi, inc)))
+            .flatten();
         for k in 0..NP {
             if wide.as_ref().is_some_and(|w| w.replaces(k)) {
                 continue;
             }
-            if k == P_FLAGS as usize
+            if !is_polled
+                && k == P_FLAGS as usize
                 && let Some(plan) = late.get(&bi)
             {
                 plan.emit(out, bi, inc, cold_flags.is_empty());
                 continue;
             }
-            if k == P_FLAGS as usize
+            if !is_polled
+                && k == P_FLAGS as usize
                 && wide.is_none()
                 && inc.len() > 1
                 && !grow_flags.is_empty()
@@ -5455,28 +5485,34 @@ fn emit_with<'a>(
             {
                 continue;
             }
+            let pname = if is_polled {
+                format!("%b{bi}_pin{k}")
+            } else {
+                format!("%b{bi}_p{k}")
+            };
             if inc.is_empty() {
                 // Unreachable block: its parameters are undefined.
-                let _ = writeln!(out, "  %b{bi}_p{k} = add i32 0, 0");
+                let _ = writeln!(out, "  {pname} = add i32 0, 0");
                 continue;
             }
             let list: Vec<String> = inc
                 .iter()
                 .map(|(l, a)| format!("[ {}, %{l} ]", a[k]))
                 .collect();
-            let _ = writeln!(out, "  %b{bi}_p{k} = phi i32 {}", list.join(", "));
+            let _ = writeln!(out, "  {pname} = phi i32 {}", list.join(", "));
         }
         if let Some(wide) = wide {
             wide.emit(out, bi, inc);
         }
-        if div_merges.contains(&bi) && !late.contains_key(&bi) {
+        let late_plan = (!is_polled).then(|| late.get(&bi)).flatten();
+        if !is_polled && div_merges.contains(&bi) && late_plan.is_none() {
             let _ = writeln!(out, "  %b{bi}_preserved = add i32 %b{bi}_p{P_FLAGS}, 0");
         }
         let mut start = 0;
         for (i, &at) in cold_flags.iter().enumerate() {
             out.push_str(&body[start..at]);
             start = at;
-            if let Some(plan) = late.get(&bi) {
+            if let Some(plan) = late_plan {
                 plan.cold_copy(out, r, i);
             } else {
                 let _ = writeln!(
