@@ -98,7 +98,14 @@ impl Analysis for FlagLive<'_> {
                         Some(t) => {
                             self.consumed.insert(t);
                         }
-                        None => self.consumed_indirect = true,
+                        None => {
+                            if i.hint.is_none()
+                                && let Some(ts) = cfg.jump_targets.get(&i.ip.to_addr())
+                            {
+                                self.consumed.extend(ts.iter().copied());
+                            }
+                            self.consumed_indirect = true;
+                        }
                     }
                 }
                 *s = if self.call_reads(x) { ALL } else { 0 };

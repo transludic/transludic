@@ -201,6 +201,12 @@ struct Traverse<'a> {
     jump_table_of: HashMap<u32, u32>,
     /// Jump table address -> the code addresses read from it.
     table_targets: HashMap<u32, Vec<u32>>,
+    /// Jump tables reached by a `call` rather than a `jmp`: their words are functions, not
+    /// labels of the caller (issue 3130).
+    called_tables: HashSet<u32>,
+    /// 32-bit code: registers proved to hold a multiple of 4 (or 2) along incoming branches,
+    /// for recognizing pre-shifted table dispatches (`shl reg, 2; ...; call [reg + table]`).
+    scaled_edges: HashMap<u32, HashMap<iced_x86::Register, u8>>,
     /// 64-bit code: what is known at the start of a block from the blocks that branch to it
     /// (see block::EdgeState), for recognizing switch tables addressed through a register.
     edge_states: HashMap<u32, block::EdgeState>,
@@ -239,6 +245,8 @@ impl<'a> Traverse<'a> {
             blocks: Default::default(),
             jump_table_of: Default::default(),
             table_targets: Default::default(),
+            called_tables: Default::default(),
+            scaled_edges: Default::default(),
             edge_states: Default::default(),
             imm_pointers: Vec::new(),
             imm_entries: Vec::new(),
@@ -454,8 +462,11 @@ impl<'a> Traverse<'a> {
         let mut out = Vec::new();
         let mut tables = 0;
         for (x, stored) in refs {
-            // A switch's jump table (its targets are labels within a function).
-            if self.seen_tables.contains(&x) || self.table_targets.contains_key(&x) {
+            // A switch's jump table (its targets are labels within a function). A table
+            // reached by a `call` holds functions, so its words still become function entries.
+            if !self.called_tables.contains(&x)
+                && (self.seen_tables.contains(&x) || self.table_targets.contains_key(&x))
+            {
                 continue;
             }
             let mut words = Vec::new();
@@ -721,21 +732,33 @@ impl<'a> Traverse<'a> {
             return;
         }
         let code = self.module.code_memory();
-        // The image's headers and its relocation directory hold no pointers (and in 64-bit
-        // images, neither does .rsrc).
-        let not_pointers = match self.module {
-            Module::Windows(m) => [
-                m.headers.clone(),
-                m.reloc_dir.clone(),
-                if is64 {
-                    m.resources.clone().unwrap_or(0..0)
-                } else {
-                    0..0
-                },
-            ],
-            Module::DOS(_) => [0..0, 0..0, 0..0],
-        };
+        // The image's headers, its relocation directory, its IAT slots, and (in 64-bit images)
+        // its `.rsrc` section hold no pointers into local code.
         let width: u32 = if is64 { 8 } else { 4 };
+        let mut not_pointers = match self.module {
+            Module::Windows(m) => {
+                let mut v = vec![m.headers.clone(), m.reloc_dir.clone()];
+                if is64 && let Some(rsrc) = m.resources.clone() {
+                    v.push(rsrc);
+                }
+                v
+            }
+            Module::DOS(_) => Vec::new(),
+        };
+        if !self.iat_refs.is_empty() {
+            let mut iat: Vec<u32> = self.iat_refs.keys().copied().collect();
+            iat.sort_unstable();
+            for addr in iat {
+                let end = addr.saturating_add(width);
+                if let Some(last) = not_pointers.last_mut()
+                    && last.end == addr
+                {
+                    last.end = end;
+                } else {
+                    not_pointers.push(addr..end);
+                }
+            }
+        }
         let mut found = Vec::new();
         for mapping in self.mem.mappings.vec() {
             if mapping.addr == 0 || mapping.addr == code.start {
@@ -766,11 +789,27 @@ impl<'a> Traverse<'a> {
                 }
             }
         }
+        // Decode aligned function-start hits before lower-confidence hits so that a coincidental
+        // word in an earlier section (such as an ASCII string tail in `.rdata`) does not decode
+        // mid-instruction before the real function pointer (in `.data`) is decoded and covers it.
+        let mut candidates: Vec<(u8, u32)> = Vec::new();
         for (at, value) in found {
             self.taken.store(at, value);
             if self.module.is_code(value) {
-                self.queue.add_candidate(value);
+                let aligned = at & 3 == 0;
+                let func_start = self.follows_function_end(value);
+                let tier = match (func_start, aligned) {
+                    (true, true) => 0,
+                    (true, false) => 1,
+                    (false, true) => 2,
+                    (false, false) => 3,
+                };
+                candidates.push((tier, value));
             }
+        }
+        candidates.sort_by_key(|&(tier, _)| tier);
+        for (_, value) in candidates {
+            self.queue.add_candidate(value);
         }
     }
 

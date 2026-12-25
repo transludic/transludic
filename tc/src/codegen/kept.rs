@@ -274,6 +274,34 @@ impl Kept {
         self.why.len().saturating_sub(before)
     }
 
+    /// Add specific block addresses (e.g. return addresses of pointer calls whose returned flags
+    /// are checked on resume) to the kept set under `reason`. Returns the number of newly kept
+    /// addresses.
+    pub fn add_entries(
+        &mut self,
+        part: &Partition,
+        pcs: impl IntoIterator<Item = u32>,
+        reason: u8,
+    ) -> usize {
+        let before = self.why.len();
+        let mut changed = false;
+        for pc in pcs {
+            if part.owner.contains_key(&pc) {
+                let e = self.why.entry(pc).or_default();
+                if *e & reason == 0 {
+                    *e |= reason;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let whole = self.stats.whole_funcs;
+            let why = std::mem::take(&mut self.why);
+            *self = Self::finish(part, why, whole);
+        }
+        self.why.len().saturating_sub(before)
+    }
+
     /// Build the Wasm32 / depth-checked entry list from this native `Kept` (design2-03-code-size
     /// §3): in addition to every native entry, keeps:
     /// 1. Every loop header whose loop body contains a call (so a depth refusal or timer tick

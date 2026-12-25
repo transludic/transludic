@@ -1388,13 +1388,7 @@ impl LateFlags {
         );
     }
 
-    pub(super) fn emit(
-        &self,
-        out: &mut String,
-        bi: usize,
-        inc: &[(String, Vec<String>)],
-        shared: bool,
-    ) {
+    pub(super) fn emit_phis(&self, out: &mut String, bi: usize, inc: &[(String, Vec<String>)]) {
         let mut raw = Vec::new();
         let mut edges = Vec::new();
         for (from, args) in inc {
@@ -1438,9 +1432,10 @@ impl LateFlags {
                 .collect::<Vec<_>>();
             let _ = writeln!(out, "  %b{bi}_saved = phi i32 {}", args.join(", "));
         }
-        if shared {
-            out.push_str(&self.code);
-        }
+    }
+
+    pub(super) fn emit_shared(&self, out: &mut String) {
+        out.push_str(&self.code);
     }
 }
 

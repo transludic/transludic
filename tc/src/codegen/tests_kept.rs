@@ -188,6 +188,40 @@ fn taken_is_what_values_name() {
     }
 }
 
+/// The words of a table a call reads are functions' addresses, not a switch's labels: one that
+/// other code also jumps to, so that it lies inside that code's function, stays an entry. The
+/// same table read by a jmp is a switch in one function, entered at its start only.
+#[test]
+fn a_called_tables_functions_are_taken() {
+    const F: u32 = 0x401500;
+    const J: u32 = F + 0x30;
+    const H: u32 = F + 0x38;
+    // F: call [eax*4+F+20] (/2; jmp: /4); ret. J: mov ecx, 1; jmp H. H: inc eax; ret.
+    let code = |modrm: u8| {
+        let mut c = vec![0xff, modrm, 0x85];
+        c.extend((F + 0x20).to_le_bytes());
+        c.push(0xc3);
+        c.resize(0x20, 0xcc);
+        c.extend([J, H, 0].map(u32::to_le_bytes).concat());
+        c.resize(0x30, 0xcc);
+        c.extend([0xb9, 1, 0, 0, 0, 0xeb, 0x01, 0xcc, 0x40, 0xc3]);
+        c
+    };
+    // With relocations and without: neither lists the table here, the call alone names them.
+    for relocs in [true, false] {
+        let state = program_with(relocs, &[(F, &code(0x14))]);
+        assert_eq!(state.jump_targets.get(&F), Some(&vec![J, H]));
+        let (_, k) = kept_of(&state, None);
+        assert_eq!(k.list(J), [J, H], "relocs {relocs}");
+        assert_eq!(k.why(H), kept::TAKEN);
+
+        let state = program_with(relocs, &[(F, &code(0x24))]);
+        let (_, k) = kept_of(&state, None);
+        assert_eq!(k.list(F), [F], "relocs {relocs}");
+        assert_eq!((k.why(J), k.why(H)), (0, 0));
+    }
+}
+
 /// A code address is taken whichever instruction carries it, with no relocation, no scan and
 /// no --scan-immediates to point it out. A branch's target and a switch's label aren't.
 #[test]

@@ -284,6 +284,10 @@ fn runtime_fns() -> Vec<(&'static str, usize)> {
             t::tcir_divide_error as *const () as usize,
         ),
         ("tcir_trap", t::tcir_trap as *const () as usize),
+        (
+            "tcir_ret_flags_trap",
+            t::tcir_ret_flags_trap as *const () as usize,
+        ),
         ("tcir_spin", t::tcir_spin as *const () as usize),
         ("tcir_safepoint", t::tcir_safepoint as *const () as usize),
         ("tcir_rdtsc", t::tcir_rdtsc as *const () as usize),

@@ -816,6 +816,25 @@ fn wasm_rmw_fence() {
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Trap reached when a pointer/table call whose caller reads returned flags returns from a
+/// callee that did not stamp `Context::ret_flags_esp` with the caller's post-call `esp` (e.g.
+/// a table overwritten at runtime with an unmarked callee, or an unmarked callee that called a
+/// marked helper at a deeper stack frame).
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
+#[cold]
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_ret_flags_trap(st: *mut u8, call_at: u32, esp: u32) {
+    let ctx = unsafe { ctx_of(st) };
+    let got = ctx.ret_flags_esp;
+    crate::note_failure("ret-flags", call_at);
+    panic!(
+        "tc IR: pointer call at {call_at:#x} read returned flags from an unmarked callee \
+         (ret_flags_esp={got:#x}, expected esp={esp:#x})"
+    );
+}
+
 /// xchg with memory under TC_ATOMICS: an atomic swap of guest memory's `size` (1, 2 or 4)
 /// bytes at `addr` with `val`'s low bytes, the old value back zero-extended: Rust mode's
 /// `ctx.memory.atomic_swap` (codegen gen_locked).

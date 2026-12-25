@@ -732,6 +732,7 @@ pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
         &["ptr", "i32", "i32", "i32", "i32"],
     ),
     ("tcir_trap", "i64", &["ptr", "i32"]),
+    ("tcir_ret_flags_trap", "void", &["ptr", "i32", "i32"]),
     // irsimd:
     ("tcir_fprem", "double", &["double", "double", "i32"]),
     ("tcir_fprem_cc", "i32", &["double", "double", "i32"]),
@@ -789,6 +790,7 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
         t::tcir_cmpxchg8b as *const () as usize,
         t::tcir_divide_error as *const () as usize,
         t::tcir_trap as *const () as usize,
+        t::tcir_ret_flags_trap as *const () as usize,
         // irsimd:
         t::tcir_fprem as *const () as usize,
         t::tcir_fprem_cc as *const () as usize,
