@@ -130,6 +130,8 @@ mod texture;
 #[cfg(test)]
 mod texture_cube_volume_tests;
 #[cfg(test)]
+mod texture_faked_tests;
+#[cfg(test)]
 mod texture_tests;
 mod values;
 
@@ -608,6 +610,13 @@ pub fn D3DXCheckTextureRequirements(
     _Pool: u32,
 ) -> u32 {
     note("D3DXCheckTextureRequirements");
+    crate::faked::faked!(
+        kind: "differs",
+        "d3dx9",
+        "D3DXCheckTextureRequirements: a size of 0 or D3DX_DEFAULT becomes 256 (Wine: 1 or the other size); an unsupported \
+         format is not replaced and a block-compressed size is not rounded to whole blocks, as \
+         Wine does (issue 341)"
+    );
     let get = |ctx: &Context, p: u32, default: u32| {
         if p == 0 {
             return default;
@@ -651,6 +660,13 @@ pub fn D3DXCreateTexture(
     ppTexture: u32,
 ) -> u32 {
     note("D3DXCreateTexture");
+    crate::faked::faked!(
+        kind: "differs",
+        "d3dx9",
+        "D3DXCreateTexture: a size of 0 or D3DX_DEFAULT becomes 256 (Wine: 1 or the other size); an unsupported \
+         format is not replaced and a block-compressed size is not rounded to whole blocks, as \
+         Wine does (issue 341)"
+    );
     let w = if Width == 0 || Width == D3DX_DEFAULT {
         256
     } else {
