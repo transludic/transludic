@@ -11,7 +11,8 @@
 //! rarely and described in JSON (`create`); the per-draw commands are words.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::AtomicU32;
+#[cfg(any(test, target_family = "wasm"))]
+use std::sync::{Arc, Mutex, Weak, atomic::AtomicU32};
 
 pub const MAGIC: u32 = 0x5547_5057; // "WPGU"
 
@@ -86,33 +87,77 @@ pub enum Kind {
     Buffer = 9,
 }
 
-#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
-static BUSY: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 const SEND_BYTES: usize = 4 << 20;
 
-/// Wait, giving other threads their turns, until the page is done with every buffer sent. At
-/// Present, before the device's locks are taken: the send that ends the frame then waits for
-/// nothing, where it would hold the turn (and so the program's sound thread, which refills
-/// streaming voice buffers) for as long as the page holds the last frame back (?fps, or a slow
-/// GPU).
+// The page holds pointers to two buffers and their completion flags. Each recorder
+// owns a stable pair: one context's completion must never free another's buffer.
+#[cfg(any(test, target_family = "wasm"))]
+static RECORDERS: Mutex<Vec<Weak<[AtomicU32; 2]>>> = Mutex::new(Vec::new());
+
+#[cfg(any(test, target_family = "wasm"))]
+pub(crate) struct PageBuffers(pub(crate) Arc<[AtomicU32; 2]>);
+
+#[cfg(any(test, target_family = "wasm"))]
+impl PageBuffers {
+    pub(crate) fn new() -> Self {
+        let flags = Arc::new([const { AtomicU32::new(0) }; 2]);
+        let mut all = RECORDERS.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|w| w.strong_count() != 0);
+        all.push(Arc::downgrade(&flags));
+        Self(flags)
+    }
+
+    pub(crate) fn flag(&self, slot: bool) -> &AtomicU32 {
+        let [first, second] = self.0.as_ref();
+        if slot { second } else { first }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl Drop for PageBuffers {
+    fn drop(&mut self) {
+        // Runs before the recorder's Vecs are freed. Keep both the flags and the
+        // command bytes alive until the page has finished reading them.
+        for b in self.0.iter() {
+            host::host().wait_gl(b);
+        }
+    }
+}
+
+/// Before taking device locks at Present, wait for the page outside winapi. Take
+/// strong references before handing over: a device can go away during the wait.
 pub fn wait_idle() {
     #[cfg(target_family = "wasm")]
-    if BUSY
-        .iter()
-        .any(|b| b.load(std::sync::atomic::Ordering::Acquire) != 0)
     {
-        crate::gil::blocking(|| {
-            for b in &BUSY {
-                host::host().wait_gl(b);
-            }
-        });
+        let pending: Vec<_> = RECORDERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|flags| {
+                flags
+                    .iter()
+                    .any(|b| b.load(std::sync::atomic::Ordering::Acquire) != 0)
+            })
+            .collect();
+        if !pending.is_empty() {
+            crate::gil::blocking(|| {
+                for flags in pending {
+                    for b in flags.iter() {
+                        host::host().wait_gl(b);
+                    }
+                }
+            });
+        }
     }
 }
 
 pub struct Rec {
+    #[cfg(any(test, target_family = "wasm"))]
+    busy: PageBuffers,
     cmds: RefCell<Vec<u32>>,
     sent: RefCell<Vec<u32>>,
-    slot: Cell<usize>,
+    slot: Cell<bool>,
     handles: Cell<u32>,
     /// Commands and draws recorded since the last report (THESEUS_D3D9_STATS).
     pub words: Cell<u64>,
@@ -123,9 +168,11 @@ pub struct Rec {
 impl Rec {
     pub fn new() -> Self {
         Rec {
+            #[cfg(any(test, target_family = "wasm"))]
+            busy: PageBuffers::new(),
             cmds: RefCell::new(vec![MAGIC]),
             sent: RefCell::new(Vec::new()),
-            slot: Cell::new(0),
+            slot: Cell::new(false),
             handles: Cell::new(0),
             words: Cell::new(0),
             reads: RefCell::new(Vec::new()),
@@ -199,15 +246,15 @@ impl Rec {
             }
             self.words.set(self.words.get() + c.len() as u64);
             #[cfg(target_family = "wasm")]
-            host::host().run_gl(&c, &BUSY[slot], frame);
+            host::host().run_gl(&c, self.busy.flag(slot), frame);
             // Natively the commands run here, now (webgpu/native.rs).
             #[cfg(not(target_family = "wasm"))]
             super::native::run(&c, &self.reads.borrow());
         }
         self.reads.borrow_mut().clear();
         #[cfg(target_family = "wasm")]
-        host::host().wait_gl(&BUSY[slot ^ 1]);
-        self.slot.set(slot ^ 1);
+        host::host().wait_gl(self.busy.flag(!slot));
+        self.slot.set(!slot);
         self.sent.swap(&self.cmds);
         let mut c = self.cmds.borrow_mut();
         c.clear();
@@ -219,7 +266,7 @@ impl Rec {
         let slot = self.slot.get();
         self.send(false);
         #[cfg(target_family = "wasm")]
-        host::host().wait_gl(&BUSY[slot]);
+        host::host().wait_gl(self.busy.flag(slot));
         let _ = slot;
     }
 }
@@ -241,3 +288,7 @@ pub fn json_str(s: &str) -> String {
     o.push('"');
     o
 }
+
+#[cfg(test)]
+#[path = "gil_recorder_tests.rs"]
+mod gil_recorder_tests;

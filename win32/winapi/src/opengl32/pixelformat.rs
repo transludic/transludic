@@ -15,6 +15,8 @@
 use crate::Context;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread::ThreadId;
 
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PIXEL_FORMAT: u32 = 2000;
@@ -60,7 +62,55 @@ const fn format(depth: u8, stencil: u8) -> Pfd {
 const FORMATS: [Pfd; 2] = [format(24, 8), format(0, 0)];
 
 /// Formats set on windows (by HWND) and on memory DCs (by HDC).
-static SET: Mutex<Option<HashMap<(bool, u32), i32>>> = Mutex::new(None);
+static SET: Mutex<Option<HashMap<(bool, u32), Surface>>> = Mutex::new(None);
+
+struct Surface {
+    index: i32,
+    writer: Option<ThreadId>,
+    mixed: bool,
+}
+
+// A WGL drawable belongs to the window (or memory DC). The GL 1.x front's
+// framebuffer, unlike the context state, stays on the host drawing thread.
+// Record the first draw per thread and drawable between swaps. The serial is
+// just a cache invalidation hint, including for a swap on another thread.
+static SWAPS: AtomicU32 = AtomicU32::new(0);
+thread_local! {
+    static DRAWN: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+pub(super) fn note_draw() {
+    let dc = super::contexts::DC.get();
+    let stamp = (dc, SWAPS.load(Ordering::Relaxed));
+    if dc == 0 || DRAWN.get() == stamp {
+        return;
+    }
+    let Some(hwnd) = dc_window(dc) else { return };
+    let mut set = SET.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(surface) = set.as_mut().and_then(|m| m.get_mut(&key(dc, hwnd))) {
+        let me = std::thread::current().id();
+        surface.mixed |= *surface.writer.get_or_insert(me) != me;
+        DRAWN.set(stamp);
+    }
+}
+
+fn check_present(dc: u32, hwnd: u32) {
+    SWAPS.fetch_add(1, Ordering::Relaxed);
+    let mut set = SET.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(surface) = set.as_mut().and_then(|m| m.get_mut(&key(dc, hwnd))) else {
+        return;
+    };
+    let writer = surface.writer.take();
+    let mixed = std::mem::take(&mut surface.mixed);
+    drop(set);
+    if mixed || writer.is_some_and(|id| id != std::thread::current().id()) {
+        crate::faked::faked!(
+            kind: "differs",
+            "opengl32",
+            "SwapBuffers on a different thread: pending GL 1.x pixels on the drawing thread are not presented"
+        );
+    }
+}
 
 /// The DC's window (0 for a memory DC), None when it isn't a usable DC.
 // provenance: wine-informed dlls/win32u/dce.c NtUserWindowFromDC
@@ -294,7 +344,7 @@ pub fn get(hdc: u32) -> i32 {
     SET.lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .and_then(|m| m.get(&key(hdc, hwnd)).copied())
+        .and_then(|m| m.get(&key(hdc, hwnd)).map(|s| s.index))
         .unwrap_or(0)
 }
 
@@ -311,7 +361,14 @@ pub fn set(hdc: u32, index: i32) -> bool {
     }
     let mut set = SET.lock().unwrap_or_else(|e| e.into_inner());
     let m = set.get_or_insert_with(HashMap::new);
-    *m.entry(key(hdc, hwnd)).or_insert(index) == index
+    m.entry(key(hdc, hwnd))
+        .or_insert(Surface {
+            index,
+            writer: None,
+            mixed: false,
+        })
+        .index
+        == index
 }
 
 // Wine: dlls/opengl32/wgl.c wglChoosePixelFormat
@@ -352,14 +409,15 @@ pub fn wglSetPixelFormat(_ctx: &mut Context, hdc: u32, index: i32, _ppfd: u32) -
 // provenance: wine-informed dlls/opengl32/wgl.c wglSwapBuffers
 #[win32_derive::dllexport]
 pub fn wglSwapBuffers(ctx: &mut Context, hdc: u32) -> bool {
-    if dc_window(hdc).is_none() {
+    let Some(hwnd) = dc_window(hdc) else {
         crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return false;
-    }
+    };
     if crate::gl::active() {
         crate::gl::exports::swap_buffers(ctx);
         return true;
     }
+    check_present(hdc, hwnd);
     super::swap_buffers(ctx);
     true
 }

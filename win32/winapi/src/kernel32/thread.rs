@@ -234,6 +234,7 @@ fn stop_terminated() {
     TERMINATIONS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     log::info!("thread {tid}: stopped (TerminateThread from another thread)");
     crate::winmm::thread_exiting(tid);
+    crate::opengl32::release_thread_context();
     crate::gil::thread_gone();
     runtime::interp_api::thread_exiting();
     host::exit_thread()
@@ -725,6 +726,7 @@ fn end_thread(ctx: &mut Context, code: u32) {
     let tid = ctx.thread_id;
     crate::user32::thread_ended(ctx, tid);
     crate::user32::thread_exited(tid);
+    crate::opengl32::release_thread_context();
     let teb_addr = ctx.cpu.regs.fs_base;
     {
         kernel32::lock().tebs.retain(|&t| t != teb_addr);

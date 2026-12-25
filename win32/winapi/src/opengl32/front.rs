@@ -74,7 +74,7 @@ pub struct Gl {
     alpha_ref: f32,
     matrices: Matrices,
     /// Texture names made by glBindTexture and not deleted since (glIsTexture).
-    names: std::collections::HashSet<u32>,
+    names: super::contexts::Shared<std::collections::HashSet<u32>>,
     /// glDepthRange with near > far, which WebGL refuses (INVALID_OPERATION): the range is set
     /// the right way round and clip-space z negated, which maps depth the same way.
     flip_depth: bool,
@@ -110,7 +110,7 @@ pub struct Gl {
     tex_env: TexEnv,
     /// Each texture level's image as specified (glTexImage2D): what glGetTexLevelParameter
     /// returns and the base internal format the texture environment uses (GL 1.1 spec 3.8.1).
-    levels: std::collections::HashMap<(u32, i32), Level>,
+    levels: super::contexts::Shared<std::collections::HashMap<(u32, i32), Level>>,
     /// The proxy texture's level images (GL_PROXY_TEXTURE_2D, 3.8.1): sized, never stored.
     proxy: std::collections::HashMap<i32, Level>,
     /// glPixelStorei's GL_PACK_ALIGNMENT and GL_UNPACK_ALIGNMENT: the row alignment of the
@@ -504,16 +504,16 @@ impl Default for CtxState {
 /// A share group's objects (wglShareLists, Wine: dlls/opengl32/wgl.c struct display_lists):
 /// texture names and images and their GL textures. The display lists are list.rs's.
 // provenance: wine-informed dlls/opengl32/wgl.c struct display_lists
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Group {
-    names: std::collections::HashSet<u32>,
-    levels: std::collections::HashMap<(u32, i32), Level>,
+    names: super::contexts::Shared<std::collections::HashSet<u32>>,
+    levels: super::contexts::Shared<std::collections::HashMap<(u32, i32), Level>>,
     textures: super::render::Textures,
 }
 
 impl Group {
     /// The group's GL textures, to delete with its last context.
-    pub fn into_textures(self) -> super::render::Textures {
+    pub(super) fn into_textures(self) -> super::render::Textures {
         self.textures
     }
 }
@@ -662,6 +662,7 @@ impl Gl {
             env: self.tex_env.shader_mode()
                 | self
                     .levels
+                    .lock()
                     .get(&(self.bound, 0))
                     .map_or(0, |l| l.base.bits()),
             alpha_func: if self.alpha_test { self.alpha_func } else { 0 },
@@ -715,6 +716,7 @@ impl Gl {
     fn add(&mut self, mode: u32, v: &[Vertex]) {
         let flat = self.flat;
         let p = &mut self.pending;
+        let before = p.len();
         let mut tri = |a: &Vertex, b: &Vertex, c: &Vertex, pv: &Vertex| {
             let mut t = [*a, *b, *c];
             if flat {
@@ -775,6 +777,9 @@ impl Gl {
                 "GL_LINES/GL_LINE_LOOP/GL_LINE_STRIP not drawn on the GL 1.x front (GL 1.1 spec 3.4)"
             ),
             _ => log::warn!("OpenGL: primitive {mode} not drawn"),
+        }
+        if p.len() != before && self.legacy.rasterizes() {
+            super::pixelformat::note_draw();
         }
     }
 
@@ -1169,6 +1174,7 @@ pub fn draw_pixels(width: i32, height: i32, rgba: &[u8]) {
         for &c in &on {
             unsafe { g.r.gl.disable(c) };
         }
+        super::pixelformat::note_draw();
         g.r.draw_pixels(rgba, width, height, rect, rz, range, alpha);
         for &c in &on {
             unsafe { g.r.gl.enable(c) };
@@ -1531,7 +1537,7 @@ fn array_vertex(ctx: &Context, g: &Gl, i: u32) -> Vertex {
 /// they give now (GL 1.1 spec 5.4: arrays are dereferenced when the command is compiled).
 fn draw_arrays(ctx: &Context, mode: u32, indices: impl Iterator<Item = u32>) {
     if list::compiling() {
-        let vs: std::rc::Rc<[Vertex]> = with(|g| {
+        let vs: std::sync::Arc<[Vertex]> = with(|g| {
             if !g.vertex_array.enabled {
                 return Vec::new();
             }
@@ -2521,7 +2527,7 @@ pub fn glBindTexture(_ctx: &mut Context, target: u32, texture: u32) {
         if g.bound != texture {
             g.flush();
             g.bound = texture;
-            if texture != 0 && g.names.insert(texture) {
+            if texture != 0 && g.names.lock().insert(texture) {
                 super::contexts::touch();
             }
         }
@@ -2614,7 +2620,7 @@ pub fn current_color() -> [f32; 4] {
 }
 
 pub fn is_texture(texture: u32) -> bool {
-    with(|g| g.names.contains(&texture))
+    with(|g| g.names.lock().contains(&texture))
 }
 
 // Mesa: mesa/main/texobj.c _mesa_DeleteTextures
@@ -2641,9 +2647,9 @@ pub fn glDeleteTextures(ctx: &mut Context, n: i32, textures: u32) {
                 continue;
             }
             g.r.delete_texture(t);
-            g.levels.retain(|&(n, _), _| n != t);
+            g.levels.lock().retain(|&(n, _), _| n != t);
             super::contexts::touch();
-            g.names.remove(&t);
+            g.names.lock().remove(&t);
             // A deleted texture that is bound reverts the binding to 0 (so a later upload
             // doesn't make it again).
             if g.bound == t {
@@ -2761,7 +2767,7 @@ fn upload(
     };
     if list::compiling() {
         // Compiled with a copy of the pixels (GL 1.1 spec 5.4).
-        let data: Option<std::rc::Rc<[u8]>> = data.map(|b| b.into());
+        let data: Option<std::sync::Arc<[u8]>> = data.map(|b| b.into());
         let saved = data.clone();
         if !list::save(move |_| upload_bytes(level, offset, w, h, format, align, saved.as_deref()))
         {
@@ -2817,7 +2823,7 @@ fn upload_index(
             let Some(v) = unpack::indexes(b, uw, uh, ty, align, &store) else {
                 return list::error(list::GL_INVALID_VALUE);
             };
-            Some(std::rc::Rc::<[u32]>::from(v))
+            Some(std::sync::Arc::<[u32]>::from(v))
         }
     };
     let run = move || {
@@ -2880,7 +2886,7 @@ fn upload_converted(
         return list::error(list::GL_INVALID_VALUE);
     };
     let (align, store) = unpack_store();
-    let data: Option<std::rc::Rc<[u8]>> = match pixels {
+    let data: Option<std::sync::Arc<[u8]>> = match pixels {
         0 => None,
         p => {
             let Some((_, _, total)) = unpack::layout(uw, uh, format, ty, align, &store) else {
@@ -3138,7 +3144,7 @@ fn define_level(level: i32, l: Level) {
     }
     with(|g| {
         let name = g.bound;
-        g.levels.insert((name, level), l);
+        g.levels.lock().insert((name, level), l);
     });
 }
 
@@ -3167,7 +3173,7 @@ pub fn tex_level_parameter(target: u32, level: i32, pname: u32) -> Option<i32> {
         return None;
     }
     let l = with(|g| match target {
-        GL_TEXTURE_2D => g.levels.get(&(g.bound, level)).copied(),
+        GL_TEXTURE_2D => g.levels.lock().get(&(g.bound, level)).copied(),
         GL_PROXY_TEXTURE_2D => g.proxy.get(&level).copied(),
         _ => None, // no 1D textures are stored (glTexImage1D, mod.rs)
     })
@@ -3327,7 +3333,7 @@ pub(super) fn copy_tex_sub_image_2d(
     if !(0..MAX_LEVELS).contains(&level) {
         return list::error(list::GL_INVALID_VALUE);
     }
-    let Some(l) = with(|g| g.levels.get(&(g.bound, level)).copied()) else {
+    let Some(l) = with(|g| g.levels.lock().get(&(g.bound, level)).copied()) else {
         return list::error(list::GL_INVALID_OPERATION);
     };
     // Offsets count from the border's corner (3.8.2: -b <= xoffset, xoffset + w <= w_t - b).
@@ -3889,6 +3895,10 @@ pub fn glClear(_ctx: &mut Context, mask: u32) {
     // Only GL_RENDER clears (Mesa: main/clear.c _mesa_Clear, RenderMode != GL_RENDER returns).
     change(|g| {
         if g.legacy.rasterizes() {
+            if mask & 0x4000 != 0 {
+                // GL_COLOR_BUFFER_BIT
+                super::pixelformat::note_draw();
+            }
             unsafe { g.r.gl.clear(mask) }
         }
     });

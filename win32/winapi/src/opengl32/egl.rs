@@ -108,7 +108,36 @@ fn threaded_opt_default(cur: Option<&std::ffi::OsStr>) -> Option<&'static str> {
 #[path = "egl_env_tests.rs"]
 mod egl_env_tests;
 
+// One native GLES context per drawing thread. Their GL texture names must denote
+// the same objects when WGL moves a context or shares its lists. Keep the first
+// front's context alive, as create() already does for every EGL context.
+static FRONT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+thread_local! {
+    static GLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn note_front() {
+    let handle = GLES.get();
+    if handle != 0 {
+        let _ = FRONT.set(handle);
+    }
+}
+
 pub fn create() -> Result<glow::Context, String> {
+    create_gles(None)
+}
+
+pub(super) fn create_front() -> Result<glow::Context, String> {
+    // SAFETY: the handle is an EGLContext created below on this process's default
+    // display. It is never destroyed. EGL accepts a context current on another
+    // thread as share_context, and the new context is current only here.
+    let share = FRONT
+        .get()
+        .map(|&h| unsafe { egl::Context::from_ptr(h as *mut _) });
+    create_gles(share)
+}
+
+fn create_gles(share: Option<egl::Context>) -> Result<glow::Context, String> {
     env_defaults();
     let egl = unsafe { egl::DynamicInstance::<egl::EGL1_4>::load_required() }
         .map_err(|e| format!("libEGL: {e}"))?;
@@ -136,7 +165,7 @@ pub fn create() -> Result<glow::Context, String> {
         .create_context(
             display,
             config,
-            None,
+            share,
             &[egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE],
         )
         .map_err(|e| format!("eglCreateContext: {e}"))?;
@@ -156,6 +185,7 @@ pub fn create() -> Result<glow::Context, String> {
         unsafe { gl.get_parameter_string(glow::VERSION) }
     );
     log_env("GLES");
+    GLES.set(context.as_ptr() as usize);
     Ok(gl)
 }
 

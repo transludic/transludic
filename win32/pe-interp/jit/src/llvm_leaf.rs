@@ -86,6 +86,7 @@ pub(super) fn refusal(r: &Region) -> Option<&'static str> {
             // return_body admits the counted check.
             Op::Spin(false) => continue,
             Op::Spin(true) => "loop that may wait",
+            Op::Barrier => "loop barrier",
             Op::DivError { .. } | Op::Div { .. } => "division",
             Op::RepStr { .. } => "rep movs or stos",
             Op::LoadState(_) | Op::StoreState(..) => "state read or written",

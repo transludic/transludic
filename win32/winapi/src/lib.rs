@@ -517,6 +517,9 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     let mut mappings = Mappings::default();
     mappings.set_limit(memory_size);
     (exe.init)(&mut regs, &mut memory, &mut mappings);
+    // The single-image loader has exactly one translated module. Its init registers lock
+    // semantics before any kernel32 lock or diagnostic can choose a mode.
+    crate::gil::note_translated_modules(1);
     crash::install();
 
     let mut lock = kernel32::lock();
@@ -559,6 +562,10 @@ pub fn start(ctx: &mut Context, exe: &EXEData) {
         crate::trace::note_spin();
         crate::gil::spin();
     });
+    assert!(
+        crate::gil::mode_unselected(),
+        "gil::mode() was selected before gil::install()"
+    );
     crate::gil::install();
     kernel32::init_static_tls(ctx, &[exe.image_base]);
     kernel32::run_tls_callbacks(ctx, 1); // DLL_PROCESS_ATTACH

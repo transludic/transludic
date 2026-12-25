@@ -1071,12 +1071,12 @@ pub(crate) fn count_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("TC_IR_COUNT").is_some_and(|v| v != "0"))
 }
 
-/// TC_LOOP_BARRIER: a compiler barrier at every loop head (see gen_block), which guest threads
-/// in parallel need so a spin on guest memory rereads it. =1 on, =0 off; unset, it follows an
-/// explicit TC_ATOMICS=1 (as before the TC_ATOMICS default) and is otherwise off: the barrier
-/// keeps LLVM from vectorizing heap-touching loops (PARALLEL.md, the cost of ordered plain
-/// accesses: pal_span 24x slower without vectorization), and no Turn-mode A/B has measured it
-/// yet (issue 2011 review). A module without barriers never notes atomic locks (gen_init).
+/// TC_LOOP_BARRIER: a compiler barrier at loop heads not proven terminating (see waits.rs,
+/// barrier_heads, gen_block), which guest threads in parallel need so a spin on guest memory
+/// rereads it and `SuspendThread` can stop call-free loops. =1 on, =0 off; unset, it defaults
+/// to on for Win32 modules whenever TC_ATOMICS is on (default on; TC_ATOMICS=0 turns both off).
+/// DOS modules never emit loop barriers (gen_block / tcir.rs). A module without barriers never
+/// notes atomic locks (gen_init).
 pub(crate) fn loop_barriers() -> bool {
     #[cfg(test)]
     if let Some(on) = super::LOOP_BARRIER_TEST.get() {
@@ -1086,7 +1086,7 @@ pub(crate) fn loop_barriers() -> bool {
     *ON.get_or_init(|| match std::env::var("TC_LOOP_BARRIER").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
-        _ => std::env::var("TC_ATOMICS").as_deref() == Ok("1"),
+        _ => std::env::var("TC_ATOMICS").as_deref() != Ok("0"),
     })
 }
 
@@ -2551,10 +2551,11 @@ impl<'a> CodeGen<'a> {
             ));
         }
         if loop_barriers()
+            && !self.module.is_dos()
             && !self.module.is_flat_dos()
             && self.needs_barrier(f, part, blocks, addr)
         {
-            // Guest threads in parallel (TC_LOOP_BARRIER=1): see barrier_heads.
+            // Guest threads in parallel (TC_LOOP_BARRIER): see barrier_heads.
             self.line("runtime::loop_barrier();");
         }
         if self.module.is_flat_dos() && self.is_loop_head(f, part, blocks, addr) {

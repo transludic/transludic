@@ -13,7 +13,7 @@
 use crate::Context;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub const GL_NO_ERROR: u32 = 0;
 pub const GL_INVALID_ENUM: u32 = 0x0500;
@@ -27,7 +27,7 @@ const GL_COMPILE_AND_EXECUTE: u32 = 0x1301;
 /// GL_MAX_LIST_NESTING: at least 64 (GL 1.1 spec table 6.27); Mesa's MAX_LIST_NESTING.
 pub const MAX_LIST_NESTING: u32 = 64;
 
-type Command = Rc<dyn Fn(&mut Context)>;
+type Command = Arc<dyn Fn(&mut Context) + Send + Sync>;
 
 #[derive(Default)]
 struct State {
@@ -36,7 +36,7 @@ struct State {
     /// Between an executed glBegin and its glEnd.
     inside: bool,
     /// Every list name in use (glGenLists reserves names with empty lists), with its commands.
-    lists: HashMap<u32, Rc<Vec<Command>>>,
+    lists: Lists,
     /// glNewList's name and mode, and the commands so far.
     compiling: Option<(u32, u32, Vec<Command>)>,
     /// glListBase.
@@ -59,7 +59,7 @@ pub fn reset() {
 }
 
 /// A share group's display lists (wglShareLists shares them; contexts.rs).
-pub type Lists = HashMap<u32, Rc<Vec<Command>>>;
+pub(super) type Lists = super::contexts::Shared<HashMap<u32, Arc<Vec<Command>>>>;
 
 /// A context's own list state (contexts.rs keeps it while another context is current): the
 /// error flag, glBegin/glEnd, an open glNewList, glListBase and glCallList's depth.
@@ -84,7 +84,7 @@ pub fn swap_context(o: &mut ListContext) {
 }
 
 /// Exchange the current share group's lists with `o`.
-pub fn swap_lists(o: &mut Lists) {
+pub(super) fn swap_lists(o: &mut Lists) {
     with(|s| std::mem::swap(&mut s.lists, o));
 }
 
@@ -148,14 +148,14 @@ pub fn compiling() -> bool {
 /// Compile `f` into the list being made, if any. Returns true when the command must not run
 /// now (GL_COMPILE); false to run it (no list, GL_COMPILE_AND_EXECUTE, or the command is run by
 /// glCallList).
-pub fn save(f: impl Fn(&mut Context) + 'static) -> bool {
+pub fn save(f: impl Fn(&mut Context) + Send + Sync + 'static) -> bool {
     with(|s| {
         if s.depth > 0 {
             return false;
         }
         match &mut s.compiling {
             Some((_, mode, cmds)) => {
-                cmds.push(Rc::new(f));
+                cmds.push(Arc::new(f));
                 *mode == GL_COMPILE
             }
             None => false,
@@ -195,7 +195,7 @@ pub fn end_list() {
     }
     let done = with(|s| {
         let (name, _, cmds) = s.compiling.take()?;
-        s.lists.insert(name, Rc::new(cmds));
+        s.lists.lock().insert(name, Arc::new(cmds));
         Some(())
     });
     if done.is_some() {
@@ -213,7 +213,7 @@ pub fn call_list(ctx: &mut Context, name: u32) {
         if s.depth >= MAX_LIST_NESTING {
             return None;
         }
-        let l = s.lists.get(&name).cloned()?;
+        let l = s.lists.lock().get(&name).cloned()?;
         s.depth = s.depth.saturating_add(1);
         Some(l)
     }) else {
@@ -253,11 +253,11 @@ pub fn gen_lists(range: i32) -> u32 {
             let Some(end) = first.checked_add(range as u32) else {
                 return 0;
             };
-            match (first..end).find(|n| s.lists.contains_key(n)) {
+            match (first..end).find(|n| s.lists.lock().contains_key(n)) {
                 Some(used) => first = used.saturating_add(1),
                 None => {
                     for n in first..end {
-                        s.lists.insert(n, Rc::new(Vec::new()));
+                        s.lists.lock().insert(n, Arc::new(Vec::new()));
                     }
                     super::contexts::touch();
                     return first;
@@ -278,7 +278,7 @@ pub fn delete_lists(list: u32, range: i32) {
     }
     with(|s| {
         for i in 0..range as u32 {
-            s.lists.remove(&list.wrapping_add(i));
+            s.lists.lock().remove(&list.wrapping_add(i));
         }
     });
     super::contexts::touch();
@@ -287,7 +287,7 @@ pub fn delete_lists(list: u32, range: i32) {
 /// The number of commands in list `name` (tests: what a command records).
 #[cfg(test)]
 pub fn len(name: u32) -> Option<usize> {
-    with(|s| s.lists.get(&name).map(|l| l.len()))
+    with(|s| s.lists.lock().get(&name).map(|l| l.len()))
 }
 
 /// glIsList (5.4): whether the name is in use.
@@ -295,7 +295,7 @@ pub fn is_list(name: u32) -> bool {
     if !outside_begin_end() {
         return false;
     }
-    with(|s| s.lists.contains_key(&name))
+    with(|s| s.lists.lock().contains_key(&name))
 }
 
 /// glGet of the list state (GL 1.1 spec table 6.27): GL_LIST_MODE, GL_MAX_LIST_NESTING,
