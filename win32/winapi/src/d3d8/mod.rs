@@ -824,11 +824,27 @@ fn get_front_buffer(ctx: &mut Context, dest: u32) -> u32 {
 /// render target, or than the current one when none is given, is D3DERR_INVALIDCALL; no
 /// current one, D3DERR_NOTFOUND).
 fn set_render_target(ctx: &mut Context, this: u32, rt: u32, ds: u32) -> u32 {
+    if rt != 0 {
+        let Some((_, _, _, ru)) = surface_info(rt) else {
+            return D3DERR_INVALIDCALL;
+        };
+        let dev = d3d9::object_device(&d3d9::lock(), rt);
+        if ru & D3DUSAGE_RENDERTARGET == 0 || (this != 0 && dev != 0 && dev != this) {
+            return D3DERR_INVALIDCALL;
+        }
+    }
     if ds != 0 {
         let target = if rt != 0 {
             rt
         } else {
-            d3d9::lock().render_targets[0]
+            let st = d3d9::lock();
+            if this != 0 {
+                st.device_rts
+                    .get(&this)
+                    .map_or(st.render_targets[0], |r| r[0])
+            } else {
+                st.render_targets[0]
+            }
         };
         if target == 0 {
             return D3DERR_NOTFOUND;
@@ -838,12 +854,14 @@ fn set_render_target(ctx: &mut Context, this: u32, rt: u32, ds: u32) -> u32 {
         else {
             return D3DERR_INVALIDCALL;
         };
-        if dw < rw || dh < rh || du & D3DUSAGE_DEPTHSTENCIL == 0 {
+        let dev = d3d9::object_device(&d3d9::lock(), ds);
+        if dw < rw
+            || dh < rh
+            || du & D3DUSAGE_DEPTHSTENCIL == 0
+            || (this != 0 && dev != 0 && dev != this)
+        {
             return D3DERR_INVALIDCALL;
         }
-    }
-    if rt != 0 && surface_info(rt).is_none() {
-        return D3DERR_INVALIDCALL;
     }
     let hr = d3d9::IDirect3DDevice9::SetDepthStencilSurface(ctx, this, ds);
     if hr != S_OK || rt == 0 {

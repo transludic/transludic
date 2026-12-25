@@ -694,7 +694,10 @@ pub mod IDirect3DDevice8 {
     ) -> u32 {
         note("IDirect3DDevice8::CreateTexture");
         // Wine: d3d8_device_CreateTexture, d3d8_texture_2d_init: no format, or D3DUSAGE_WRITEONLY,
-        // is D3DERR_INVALIDCALL.
+        // is D3DERR_INVALIDCALL (clearing *ppTexture first).
+        if ppTexture != 0 {
+            ctx.memory.write::<u32>(ppTexture, 0);
+        }
         if Format == 0 || Usage & D3DUSAGE_WRITEONLY != 0 {
             return D3DERR_INVALIDCALL;
         }
@@ -720,6 +723,9 @@ pub mod IDirect3DDevice8 {
         note("IDirect3DDevice8::CreateVolumeTexture");
         // Wine: d3d8_device_CreateVolumeTexture, d3d8_texture_3d_init: no format, WRITEONLY, or a
         // render target or depth stencil usage is D3DERR_INVALIDCALL.
+        if ppVolumeTexture != 0 {
+            ctx.memory.write::<u32>(ppVolumeTexture, 0);
+        }
         if Format == 0
             || Usage & (D3DUSAGE_WRITEONLY | D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL) != 0
         {
@@ -754,6 +760,9 @@ pub mod IDirect3DDevice8 {
     ) -> u32 {
         note("IDirect3DDevice8::CreateCubeTexture");
         // Wine: d3d8_device_CreateCubeTexture, d3d8_texture_cube_init.
+        if ppCubeTexture != 0 {
+            ctx.memory.write::<u32>(ppCubeTexture, 0);
+        }
         if Format == 0 || Usage & D3DUSAGE_WRITEONLY != 0 {
             return D3DERR_INVALIDCALL;
         }
@@ -841,6 +850,9 @@ pub mod IDirect3DDevice8 {
     ) -> u32 {
         note("IDirect3DDevice8::CreateRenderTarget");
         // Wine: d3d8_device_CreateRenderTarget: no format is D3DERR_INVALIDCALL; no quality levels.
+        if ppSurface != 0 {
+            ctx.memory.write::<u32>(ppSurface, 0);
+        }
         if Format == 0 {
             return D3DERR_INVALIDCALL;
         }
@@ -885,6 +897,9 @@ pub mod IDirect3DDevice8 {
     ) -> u32 {
         note("IDirect3DDevice8::CreateDepthStencilSurface");
         // Wine: d3d8_device_CreateDepthStencilSurface (no discard flag in d3d8).
+        if ppSurface != 0 {
+            ctx.memory.write::<u32>(ppSurface, 0);
+        }
         if Format == 0 {
             return D3DERR_INVALIDCALL;
         }
