@@ -2009,6 +2009,9 @@ regs.esp = {stack_pointer:#x};
             }
             self.cur_cold.set(false);
         }
+        if let Some(long) = &mut long_sel {
+            long.prepare_flags(&part, blocks);
+        }
         for f in &part.funcs {
             let start = self.buf.len();
             self.cur_cold.set(self.cold.contains(&f.entry));
@@ -2121,7 +2124,7 @@ regs.esp = {stack_pointer:#x};
                 tcir_facts::dump(outdir, &ir, &part, blocks, &self.mem.bytes, exports, &slots)?;
             }
         } else if let Some(long) = long_sel {
-            self.finish_ir_long(outdir, long)?;
+            self.finish_ir_long(outdir, long, &part, blocks)?;
             boundaries.push(self.buf.len());
         } else {
             tcir::clear_ir(outdir);

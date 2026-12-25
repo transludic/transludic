@@ -98,6 +98,33 @@ impl Context {
     }
 }
 
+// ---- 64-bit trap exceptions (int3, int1, ud2; deusex-web issue 3123).
+
+/// `(ctx, code, ip)` -> where execution resumes after a 64-bit trap instruction (`int3` ->
+/// `0x80000003`, `int1` -> `0x80000004`, `ud2` -> `0xc000001d`) at `ip`: the first handler the
+/// platform's delivery calls, with ctx's 64-bit registers and stack as that delivery left them.
+/// None when no handler takes it.
+pub type Trap64Hook = fn(&mut Context, u32, u32) -> Option<u32>;
+
+static TRAP64_HOOK: OnceLock<Trap64Hook> = OnceLock::new();
+
+/// Install the platform's delivery of 64-bit trap exceptions (once per process; later calls
+/// are ignored).
+pub fn set_trap64_hook(hook: Trap64Hook) {
+    let _ = TRAP64_HOOK.set(hook);
+}
+
+impl Context {
+    /// A 64-bit trap exception `code` at `ip` (see `Trap64Hook`). Out of line: only reached
+    /// traps get here.
+    #[cold]
+    #[inline(never)]
+    pub fn trap64(&mut self, code: u32, ip: u32) -> Option<u32> {
+        let hook = TRAP64_HOOK.get().copied()?;
+        hook(self, code, ip)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

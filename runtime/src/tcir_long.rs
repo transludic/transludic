@@ -104,6 +104,23 @@ mod imp {
         panic!("divide error (#DE) at {at:#x} in 64-bit code: no handler is delivered to");
     }
 
+    /// A 64-bit trap instruction (`int3` -> `0x80000003`, `int1` -> `0x80000004`, `ud2` ->
+    /// `0xc000001d`) reached at `at` (deusex-web issue 3123): delivers the native Windows
+    /// exception through `Context::trap64`, returning the handler address to unwind to, or
+    /// panics naming the exception code and address when no handler takes it.
+    ///
+    /// # Safety
+    /// As for `tcir_long_string`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C-unwind" fn tcir_long_trap(st: *mut u8, code: u32, at: u32) -> u32 {
+        let ctx = unsafe { ctx_of(st) };
+        if let Some(to) = ctx.trap64(code, at) {
+            return to;
+        }
+        crate::note_failure("trap64", at);
+        panic!("exception {code:#010x} at {at:#x} in 64-bit code: no handler is delivered to");
+    }
+
     /// The builtin `func`, called in place from the call instruction before `next` (Rust
     /// mode's `ctx.call_builtin64(next, func)` and the lines after it): 0, or the address the
     /// builtin redirected to (an exception's handler, a longjmp), which the compiled code

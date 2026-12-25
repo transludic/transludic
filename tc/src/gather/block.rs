@@ -580,8 +580,20 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                     }
                 }
                 Ret | Retf | Iret | Iretd | Iretq => {}
-                Into => {}        // terminates
-                Int1 | Int3 => {} // breakpoint
+                Into => {} // terminates
+                Int1 | Int3 | Ud2 => {
+                    // 64-bit code has no interpreter; if a handler skips over a trap (Rip +=
+                    // len), the instruction after it needs to be discovered unless it is padding.
+                    if self.traverse.module.bitness() == 64 {
+                        let next = instr.next_ip32();
+                        if !matches!(
+                            self.traverse.mem.bytes.get(next as usize),
+                            None | Some(0x00 | 0x90 | 0xcc)
+                        ) {
+                            self.traverse.queue.add_candidate(next);
+                        }
+                    }
+                }
                 Int => {
                     let ip = block_ip.with_local(instr.next_ip32());
                     self.traverse.queue.enqueue(ip);

@@ -859,6 +859,13 @@ define internal {ll} @sse_nan_{suffix}({ll} %r, {ll} %a, {ll} %b) noinline cold 
                     }
                 };
                 self.line(format!("%c{k}_r = call i32 {call}"));
+                // `next` may also come back because the program jumped there (a builtin's
+                // redirect, an exception handler resuming, a jump from another chunk) with an
+                // outer activation's stack, and `Context::unwinding` tells which. Nobody asks
+                // here: this frame goes on for that activation, and every call above it sees
+                // an address that isn't its own. That is right only as long as nothing of the
+                // guest's stays in host registers across a call: everything is read again from
+                // the state now.
                 self.load_state();
                 let then = self.edge(then, &mut pending);
                 self.line(format!("%c{k}_ok = icmp eq i32 %c{k}_r, {expect}"));
@@ -866,6 +873,18 @@ define internal {ll} @sse_nan_{suffix}({ll} %r, {ll} %a, {ll} %b) noinline cold 
                 self.mark(&format!("c{k}_away"));
                 // The state is the callee's, in the Context already.
                 self.leave_at(ir::EXIT_UNWIND, &format!("%c{k}_r"), true);
+            }
+            Term::Trap { code, at } => {
+                let k = self.fresh();
+                self.store_state();
+                let args = [
+                    ("ptr".to_string(), "%st".to_string()),
+                    ("i32".to_string(), code.to_string()),
+                    ("i32".to_string(), at.to_string()),
+                ];
+                let call = self.call("i32", "tcir_long_trap", &args);
+                self.line(format!("%t{k}_r = {call}"));
+                self.leave_at(ir::EXIT_UNWIND, &format!("%t{k}_r"), true);
             }
         }
         for (l, kind, pc) in pending {

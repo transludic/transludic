@@ -47,6 +47,7 @@ fn everything() -> Long<'static> {
 /// The module's functions run through the driver: the run, and the text written.
 fn run(state: &State, long: &mut Long) -> (Partition, String, Vec<(u32, bool)>) {
     let part = func::partition(&state.blocks, &state.jump_targets, 0x1000, &[]);
+    long.prepare_flags(&part, &state.blocks);
     let mut cg = CodeGen::new(state, false, true, false);
     let mut took = Vec::new();
     for f in &part.funcs {
@@ -60,7 +61,7 @@ const MOV_RET: &[u8] = &[0xb8, 5, 0, 0, 0, 0xc3]; // mov eax, 5; ret
 
 #[test]
 fn the_convention_text() {
-    let w = wrapper(0x1020, 0x1000);
+    let w = wrapper(0x1020, 0x1000, false);
     assert!(
         w.contains("fn t_1020(st: *mut u8, mem: *mut u8, entry: u32) -> u64;"),
         "{w}"
@@ -77,6 +78,13 @@ fn the_convention_text() {
     assert!(
         w.contains("runtime::tcir::enter(ctx, entry, 0x1000, t_1020); ctx.depth -= 1; r"),
         "{w}"
+    );
+    let wf = wrapper(0x1020, 0x1000, true);
+    assert!(
+        wf.contains(
+            "runtime::tcir::enter_with_flags(ctx, entry, 0x1000, t_1020); ctx.depth -= 1; r"
+        ),
+        "{wf}"
     );
     let c = c_entry(0x1040);
     assert!(
@@ -114,7 +122,7 @@ fn a_function_lowers_and_gets_its_wrapper() {
     assert_eq!(took, [(0x1000, true)]);
     assert_eq!(long.lowered, [(0x1000, 1, 2)]);
     assert!(long.refused.is_empty() && long.gaps.is_empty());
-    assert_eq!(text, wrapper(0x1000, 0x1000) + "\n");
+    assert_eq!(text, wrapper(0x1000, 0x1000, false) + "\n");
     let (ll, called) = llvm_long::module(&long.funcs, true);
     assert!(
         ll.contains("define i64 @t_1000(ptr %st, ptr %mem, i32 %entry)"),
@@ -284,7 +292,7 @@ fn tc_fails_with_the_whole_list_of_what_is_not_lowered() {
         assert!(!cg.try_ir_long(&mut long, f, &part, &two.blocks));
     }
     let e = cg
-        .finish_ir_long(dir.to_str().unwrap(), long)
+        .finish_ir_long(dir.to_str().unwrap(), long, &part, &two.blocks)
         .unwrap_err()
         .to_string();
     let lines: Vec<String> = e.lines().map(|l| l.to_lowercase()).collect();
@@ -369,19 +377,165 @@ fn calls_name_the_callee_s_c_entry_or_the_builtin() {
 
 #[test]
 fn a_trap_instruction_is_listed_as_a_gap_exit() {
-    // mov eax, 5; int3; ret
-    let state = state(&[(0x1000, &[0xb8, 5, 0, 0, 0, 0xcc, 0xc3], None)]);
+    // mov eax, 5; hlt; ret — hlt stays a gap exit.
+    let state = state(&[(0x1000, &[0xb8, 5, 0, 0, 0, 0xf4, 0xc3], None)]);
     let mut long = everything();
     let (_, _, took) = run(&state, &mut long);
     assert_eq!(took, [(0x1000, true)]);
-    assert_eq!(long.gaps, [(0x1000, 0x1005, Mnemonic::Int3)]);
+    assert_eq!(long.gaps, [(0x1000, 0x1005, Mnemonic::Hlt)]);
     let (_, _, gaps) = reports(&long);
-    assert_eq!(gaps.lines().nth(1), Some("1000 1005 Int3"));
+    assert_eq!(gaps.lines().nth(1), Some("1000 1005 Hlt"));
     let s = summary(&long);
     assert!(
         s.contains("1 of 1 functions lowered (1 of them with a gap exit)"),
         "{s}"
     );
+}
+
+/// Issue 3123: int3, int1 and ud2 lower to Term::Trap raising native Windows exceptions
+/// (0x80000003, 0x80000004, 0xc000001d) at their address rather than gap exits.
+#[test]
+fn int3_int1_and_ud2_lower_to_trap_exceptions() {
+    let cases: &[(&[u8], u32, u32)] = &[
+        (&[0xb8, 5, 0, 0, 0, 0xcc], 0x8000_0003, 0x1005), // int3
+        (&[0xb8, 5, 0, 0, 0, 0xf1], 0x8000_0004, 0x1005), // int1
+        (&[0xb8, 5, 0, 0, 0, 0x0f, 0x0b], 0xc000_001d, 0x1005), // ud2
+    ];
+    for &(code, want_code, want_at) in cases {
+        let state = state(&[(0x1000, code, None)]);
+        let mut long = everything();
+        let (_, _, took) = run(&state, &mut long);
+        assert_eq!(took, [(0x1000, true)], "{want_code:#x}");
+        assert!(long.gaps.is_empty(), "{want_code:#x}: {:?}", long.gaps);
+        assert_eq!(
+            long.funcs[0].blocks[0].term,
+            ir_long::Term::Trap {
+                code: want_code,
+                at: want_at,
+            }
+        );
+        let (ll, _) = llvm_long::module(&long.funcs, true);
+        assert!(
+            ll.contains(&format!(
+                "@tcir_long_trap(ptr %st, i32 {want_code}, i32 {want_at})"
+            )),
+            "{ll}"
+        );
+    }
+}
+
+/// Issue 3159: a direct callee that reads entry flags (`stc; call f` with `f: sbb eax, eax;
+/// ret`) enters with `enter_with_flags` instead of zeroing the caller's flags; a flag read
+/// after a pointer or Windows call, or at entry of a pointer-called function, fails tc.
+#[test]
+fn cross_call_flags_keep_direct_callees_and_refuse_undefined_reads() {
+    let dir = std::env::temp_dir().join(format!("tc-ir-long-flags-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = dir.to_str().unwrap();
+
+    // Direct call: 0x1000: stc; call 0x1010 / 0x1006: ret; 0x1010: sbb eax, eax; ret.
+    let direct = state(&[
+        (0x1000, &[0xf9, 0xe8, 0x0a, 0, 0, 0], None),
+        (0x1006, &[0xc3], None),
+        (0x1010, &[0x19, 0xc0, 0xc3], None),
+    ]);
+    let mut long = everything();
+    let (part, text, took) = run(&direct, &mut long);
+    assert!(took.iter().all(|t| t.1), "{:?}", long.refused);
+    assert!(
+        text.contains("runtime::tcir::enter(ctx, entry, 0x1000, t_1000)"),
+        "caller does not read entry flags: {text}"
+    );
+    assert!(
+        text.contains("runtime::tcir::enter_with_flags(ctx, entry, 0x1010, t_1010)"),
+        "callee reads CF at entry: {text}"
+    );
+    let mut cg = CodeGen::new(&direct, false, true, false);
+    cg.finish_ir_long(out, long, &part, &direct.blocks).unwrap();
+
+    // Indirect call followed by sbb eax, eax: refused with an error naming the call.
+    let indirect = state(&[
+        (0x1000, &[0xff, 0xd0], None),       // call rax
+        (0x1002, &[0x19, 0xc0, 0xc3], None), // sbb eax, eax; ret
+    ]);
+    let mut long = everything();
+    let (part, _, took) = run(&indirect, &mut long);
+    assert!(took.iter().all(|t| t.1), "{:?}", long.refused);
+    let mut cg = CodeGen::new(&indirect, false, true, false);
+    let err = cg
+        .finish_ir_long(out, long, &part, &indirect.blocks)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("function 0x1000") && err.contains("CF") && err.contains("0x1000"),
+        "{err}"
+    );
+
+    // Windows import call followed by sbb eax, eax: refused with an error naming the call.
+    let win_call = state(&[(
+        0x1000,
+        &[0xff, 0x15, 0, 0, 0, 0, 0x19, 0xc0, 0xc3],
+        Some("kernel32::Sleep_stdcall"),
+    )]);
+    let mut long = everything();
+    let (part, _, took) = run(&win_call, &mut long);
+    assert!(took.iter().all(|t| t.1), "{:?}", long.refused);
+    let mut cg = CodeGen::new(&win_call, false, true, false);
+    let err = cg
+        .finish_ir_long(out, long, &part, &win_call.blocks)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("function 0x1000") && err.contains("CF") && err.contains("0x1000"),
+        "{err}"
+    );
+
+    // Pointer-called (address-taken) function reading CF at entry: refused.
+    let mut ptr_entry = state(&[
+        (0x1000, &[0xff, 0xd0], None), // call rax
+        (0x1002, &[0xc3], None),       // ret
+        (0x1010, &[0x19, 0xc0, 0xc3], None),
+    ]);
+    ptr_entry.taken.push(0x1010);
+    let part = func::partition(
+        &ptr_entry.blocks,
+        &ptr_entry.jump_targets,
+        0x1000,
+        &[0x1010],
+    );
+    let mut long = everything();
+    long.prepare_flags(&part, &ptr_entry.blocks);
+    let mut cg = CodeGen::new(&ptr_entry, false, true, false);
+    for f in &part.funcs {
+        assert!(cg.try_ir_long(&mut long, f, &part, &ptr_entry.blocks));
+    }
+    let err = cg
+        .finish_ir_long(out, long, &part, &ptr_entry.blocks)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("function 0x1010") && err.contains("CF") && err.contains("pointer-called"),
+        "{err}"
+    );
+
+    // Cold branch target placed directly after a noreturn indirect call (as GCC emits for
+    // `ri.Error(ERR_FATAL, ...)` in ioquake3's renderer): `cmp eax, 4; jle 0x1007; call rax;
+    // 0x1007: je 0x100a; xor eax, eax; ret; 0x100a: mov eax, 1; ret` warns instead of failing.
+    let noreturn_cold = state(&[
+        (0x1000, &[0x83, 0xf8, 0x04, 0x7e, 0x02], None), // cmp eax, 4; jle 0x1007
+        (0x1005, &[0xff, 0xd0], None),                   // call rax (noreturn)
+        (0x1007, &[0x74, 0x03], None),                   // je 0x100c
+        (0x1009, &[0x31, 0xc0, 0xc3], None),             // xor eax, eax; ret
+        (0x100c, &[0xb8, 1, 0, 0, 0, 0xc3], None),       // mov eax, 1; ret
+    ]);
+    let mut long = everything();
+    let (part, _, took) = run(&noreturn_cold, &mut long);
+    assert!(took.iter().all(|t| t.1), "{:?}", long.refused);
+    let mut cg = CodeGen::new(&noreturn_cold, false, true, false);
+    cg.finish_ir_long(out, long, &part, &noreturn_cold.blocks)
+        .unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -446,7 +600,7 @@ fn the_files_and_entries_written_at_the_end() {
         assert!(cg.try_ir_long(&mut long, f, &part, &state.blocks));
     }
     cg.buf.clear();
-    cg.finish_ir_long(out, long).unwrap();
+    cg.finish_ir_long(out, long, &part, &state.blocks).unwrap();
     let text = cg.buf.clone();
     assert!(text.contains(&mode_check()), "{text}");
     assert!(text.contains(&c_entry(0x1010)), "{text}");
@@ -490,7 +644,8 @@ fn the_files_and_entries_written_at_the_end() {
 
     // Nothing lowered: an earlier run's files go (tcir.rs clear_ir), and nothing is written.
     let mut cg = CodeGen::new(&state, false, true, false);
-    cg.finish_ir_long(out, everything()).unwrap();
+    cg.finish_ir_long(out, everything(), &part, &state.blocks)
+        .unwrap();
     assert!(cg.buf.is_empty(), "{}", cg.buf);
     assert!(!dir.join("ir").exists() && !dir.join("build.rs").exists());
     let _ = std::fs::remove_dir_all(&dir);

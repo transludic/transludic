@@ -93,12 +93,12 @@ pub(super) fn marks(
     let (warned, undefined): (Vec<_>, Vec<_>) = reads
         .undefined(&lowered, &|pc| told.open(pc))
         .into_iter()
-        .partition(|(f, _)| stops.contains(f));
-    for (_, what) in warned {
+        .partition(|(f, _, _)| stops.contains(f));
+    for (_, _, what) in warned {
         log::warn!("tc IR: {what} (it has an instruction that stops the program)");
     }
     if !undefined.is_empty() {
-        let lines: Vec<String> = undefined.into_iter().map(|(_, what)| what).collect();
+        let lines: Vec<String> = undefined.into_iter().map(|(_, _, what)| what).collect();
         return Err(lines.join("\n"));
     }
     // Who reads the flags at entry and who returns them is func::flag_modes' answer, the one
@@ -350,7 +350,7 @@ impl<'a> Reads<'a> {
             // `pushfd` stores the word for whoever reads it: a test for `cpuid` wants none of
             // these bits, and one that saves and restores the flags doesn't either.
             let read = match i.iced.mnemonic() {
-                Mnemonic::Pushf | Mnemonic::Pushfd => 0,
+                Mnemonic::Pushf | Mnemonic::Pushfd | Mnemonic::Pushfq => 0,
                 _ => i.iced.rflags_read() & ARITH,
             };
             let written = i.iced.rflags_modified();
@@ -360,13 +360,14 @@ impl<'a> Reads<'a> {
         now
     }
 
-    /// The flags read where nothing defines them, by function. `lowered`: the functions in IR
-    /// mode. `open`: functions whose address is taken or exported (may be called via a pointer).
+    /// The flags read where nothing defines them, by `(function, site_ip, message)`.
+    /// `lowered`: the functions in IR mode. `open`: functions whose address is taken or
+    /// exported (may be called via a pointer).
     fn undefined(
         &self,
         lowered: &dyn Fn(&u32) -> bool,
         open: &dyn Fn(u32) -> bool,
-    ) -> Vec<(u32, String)> {
+    ) -> Vec<(u32, Option<u32>, String)> {
         let mut found = BTreeSet::new();
         let mut direct_targets = BTreeSet::new();
         let mut has_pointer_call = false;
@@ -404,6 +405,7 @@ impl<'a> Reads<'a> {
                 if bits != 0 {
                     found.insert((
                         f.entry,
+                        None,
                         format!(
                             "function {:#x}: {} read at entry of a pointer-called function, \
                              where nothing defines them",
@@ -415,14 +417,14 @@ impl<'a> Reads<'a> {
             }
             let mut report = |i: &Instr, bits: u32, what: &str| {
                 if bits != 0 {
+                    let at = i.ip.to_addr();
                     let what = format!(
-                        "function {:#x}: {} read after the {what} at {:#x}, where nothing \
+                        "function {:#x}: {} read after the {what} at {at:#x}, where nothing \
                          defines them",
                         f.entry,
                         names(bits),
-                        i.ip.to_addr()
                     );
-                    found.insert((f.entry, what));
+                    found.insert((f.entry, Some(at), what));
                 }
             };
             for code in f.blocks.iter().filter_map(|b| self.code(*b)) {
@@ -551,6 +553,89 @@ fn joined(bits: u32, sep: &str) -> String {
     ];
     let set = all.iter().filter(|(b, _)| bits & b != 0).map(|(_, n)| *n);
     set.collect::<Vec<_>>().join(sep)
+}
+
+/// 64-bit IR mode (issue 3159): functions whose own entry must preserve the caller's
+/// arithmetic flags (`runtime::tcir::enter_with_flags`) because they read entry flags or pass
+/// them through to a direct caller that reads them.
+pub(super) fn long_entry_flags(part: &Partition, blocks: &HashMap<u32, Block>) -> BTreeSet<u32> {
+    let reads = Reads::new(part, blocks, &|_| true);
+    let mut keep = BTreeSet::new();
+    for f in &part.funcs {
+        let fate = reads.entry.get(&f.entry).copied().unwrap_or_default();
+        if fate.read != 0 || (fate.pass & reads.after(f.entry)) != 0 {
+            keep.insert(f.entry);
+        }
+    }
+    keep
+}
+
+/// Calls at the end of a block whose fallthrough address is an explicit branch target inside
+/// the same function: compilers place cold branch targets immediately after `noreturn` calls
+/// (e.g. GCC's `ri.Error(ERR_FATAL, ...)` followed by a `je` jumped to by an earlier `jle`).
+fn noreturn_cold_calls(part: &Partition, blocks: &HashMap<u32, Block>) -> BTreeSet<u32> {
+    let mut cold = BTreeSet::new();
+    for f in &part.funcs {
+        let mut branch_targets = BTreeSet::new();
+        for &b in &f.blocks {
+            let Some(last) = blocks.get(&b).and_then(func::instrs).and_then(|c| c.last()) else {
+                continue;
+            };
+            match last.iced.flow_control() {
+                FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch => {
+                    if let Some(t) = func::near_target(&last.iced) {
+                        branch_targets.insert(t);
+                    }
+                }
+                FlowControl::IndirectBranch => {
+                    if let Some(ts) = part.jump_targets.get(&last.ip.to_addr()) {
+                        branch_targets.extend(ts.iter().copied());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &b in &f.blocks {
+            let Some(last) = blocks.get(&b).and_then(func::instrs).and_then(|c| c.last()) else {
+                continue;
+            };
+            if matches!(
+                last.iced.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            ) && branch_targets.contains(&last.iced.next_ip32())
+            {
+                cold.insert(last.ip.to_addr());
+            }
+        }
+    }
+    cold
+}
+
+/// 64-bit IR mode (issue 3159): check for undefined cross-call flag reads (after a pointer or
+/// Windows call, or at entry of a pointer-called open function). Functions with a gap exit,
+/// or a call followed directly by an explicit branch target (likely a `noreturn` call before a
+/// cold block), warn instead of failing.
+pub(super) fn check_long_undefined(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    lowered: &dyn Fn(&u32) -> bool,
+    open: &dyn Fn(u32) -> bool,
+    gaps: &BTreeSet<u32>,
+) -> Result<(), String> {
+    let reads = Reads::new(part, blocks, lowered);
+    let cold_calls = noreturn_cold_calls(part, blocks);
+    let (warned, undefined): (Vec<_>, Vec<_>) = reads
+        .undefined(lowered, open)
+        .into_iter()
+        .partition(|(f, at, _)| gaps.contains(f) || at.is_some_and(|ip| cold_calls.contains(&ip)));
+    for (_, _, what) in warned {
+        log::warn!("tc IR (64-bit): {what} (gap exit or branch target after likely noreturn call)");
+    }
+    if !undefined.is_empty() {
+        let lines: Vec<String> = undefined.into_iter().map(|(_, _, what)| what).collect();
+        return Err(lines.join("\n"));
+    }
+    Ok(())
 }
 
 /// The functions with an instruction that writes the direction flag.
