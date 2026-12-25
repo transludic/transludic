@@ -3165,12 +3165,39 @@ fn add_dirty_rect(ctx: &Context, this: u32, face: u32, dirty_rect: u32) -> u32 {
             }
         }
         Some(r) => {
-            if let Some(&c) = o.children.get(start)
-                && let Some(co) = state.objects.get_mut(&c)
+            // Wine: dlls/wined3d/texture.c wined3d_texture_add_dirty_region &
+            // dlls/wined3d/device.c wined3d_device_update_texture: a dirty rect on level 0
+            // marks every lower mip level of that face with the rect scaled down.
+            for (lvl, &c) in o
+                .children
+                .get(start..start.saturating_add(levels))
+                .unwrap_or(&[])
+                .iter()
+                .enumerate()
             {
+                let Some(co) = state.objects.get_mut(&c) else {
+                    continue;
+                };
+                let shift = (lvl as u32).min(31);
+                let mask = (1u32 << shift).saturating_sub(1);
+                let ceil_shift =
+                    |v: i32| -> u32 { (v.max(0) as u32).saturating_add(mask).wrapping_shr(shift) };
+                let l = (r[0].max(0) as u32)
+                    .wrapping_shr(shift)
+                    .min(co.width.saturating_sub(1));
+                let t = (r[1].max(0) as u32)
+                    .wrapping_shr(shift)
+                    .min(co.height.saturating_sub(1));
+                let rr = ceil_shift(r[2]).clamp(l.saturating_add(1).min(co.width), co.width);
+                let b = ceil_shift(r[3]).clamp(t.saturating_add(1).min(co.height), co.height);
+                let u = lock_extent(
+                    co.format,
+                    co.width,
+                    co.height,
+                    [l as i32, t as i32, rr as i32, b as i32],
+                );
                 let was = co.dirty;
                 co.dirty = true;
-                let u = [r[0] as u32, r[1] as u32, r[2] as u32, r[3] as u32];
                 co.dirty_rect = union_rect(if was { co.dirty_rect } else { Some([0; 4]) }, Some(u));
             }
         }
@@ -10806,6 +10833,8 @@ mod tests_d3d9_replica;
 mod tests_depth_textures;
 #[cfg(test)]
 mod tests_dirty_lod_stretch;
+#[cfg(test)]
+mod tests_dirty_rect_mips;
 #[cfg(test)]
 mod tests_dx_review;
 #[cfg(test)]
