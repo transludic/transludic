@@ -58,15 +58,30 @@ fn compat_clip_planes_transform_query_enable_and_wgsl() {
     glClipPlane(&mut ctx, GL_CLIP_PLANE0 + 6, BUF);
     assert_eq!(glGetError(&mut ctx), 0x0500);
 
-    // Generated WGSL validates under naga and uses fragment discard on vin.c1.
+    // Generated WGSL validates under naga: clip varying and test only when clip is enabled,
+    // and secondary color c1 is never repurposed for eye position (K7).
     #[cfg(not(target_family = "wasm"))]
     {
-        let vs = crate::gl::ffp::vertex(&crate::gl::ffp::VsKey::default());
-        let fs = crate::gl::ffp::fragment(&crate::gl::ffp::PsKey::default());
+        let vs_plain = crate::gl::ffp::vertex(&crate::gl::ffp::VsKey::default());
+        let fs_plain = crate::gl::ffp::fragment(&crate::gl::ffp::PsKey::default());
+        assert!(!fs_plain.contains("discard"));
+        assert!(!vs_plain.contains("o.eye"));
+        assert!(!fs_plain.contains("vin.eye"));
+
+        let vs = crate::gl::ffp::vertex(&crate::gl::ffp::VsKey {
+            clip: true,
+            ..Default::default()
+        });
+        let fs = crate::gl::ffp::fragment(&crate::gl::ffp::PsKey {
+            clip: true,
+            ..Default::default()
+        });
         crate::gl::arb::tests::validate(&vs).unwrap_or_else(|e| panic!("{e}\n{vs}"));
         crate::gl::arb::tests::validate(&fs).unwrap_or_else(|e| panic!("{e}\n{fs}"));
-        assert!(vs.contains("o.c1 = eye;"));
-        assert!(fs.contains("dot(vin.c1, D[pb +"));
+        assert!(vs.contains("@location(14) eye: vec4f"));
+        assert!(vs.contains("o.c1 = vec4f(0.0);"));
+        assert!(vs.contains("o.eye = eye;"));
+        assert!(fs.contains("dot(vin.eye, D[pb +"));
     }
 }
 

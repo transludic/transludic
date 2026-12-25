@@ -450,6 +450,7 @@ struct Applied {
 
 type FnTextureView = unsafe extern "system" fn(u32, u32, u32, u32, u32, u32, u32, u32);
 type FnClipControl = unsafe extern "system" fn(u32, u32);
+type FnProvokingVertex = unsafe extern "system" fn(u32);
 
 pub struct Player {
     gl: glow::Context,
@@ -483,6 +484,12 @@ thread_local! {
 /// The device's features, as the page's THESEUS_WEBGPU_FEATURES (made on first use).
 pub fn features() -> Vec<&'static str> {
     with(|p| p.features.clone()).unwrap_or_default()
+}
+
+/// True when the native WebGPU player (EGL/OpenGL 4.5) initialised on this host.
+#[cfg(test)]
+pub(crate) fn available() -> bool {
+    with(|_| ()).is_some()
 }
 
 fn with<R>(f: impl FnOnce(&mut Player) -> R) -> Option<R> {
@@ -611,6 +618,7 @@ impl Player {
         let (gl, load) = crate::opengl32::egl::create_core()?;
         let texture_view = load("glTextureView");
         let clip_control = load("glClipControl");
+        let provoking_vertex = load("glProvokingVertex");
         if texture_view.is_null() || clip_control.is_null() {
             return Err("GL 4.5 without glTextureView/glClipControl".into());
         }
@@ -623,6 +631,7 @@ impl Player {
         };
         const UPPER_LEFT: u32 = 0x8CA2;
         const ZERO_TO_ONE: u32 = 0x935F;
+        const FIRST_VERTEX_CONVENTION: u32 = 0x8E4D;
         let exts = gl.supported_extensions().clone();
         // Vertex buffers stepped per instance (VertexBuffer::instance).
         let mut features = vec!["theseus-instancing"];
@@ -631,6 +640,15 @@ impl Player {
         }
         unsafe {
             clip_control(UPPER_LEFT, ZERO_TO_ONE);
+            // WebGPU uses the first vertex of each primitive for @interpolate(flat); OpenGL
+            // defaults to GL_LAST_VERTEX_CONVENTION.
+            if !provoking_vertex.is_null() {
+                let pv: FnProvokingVertex = std::mem::transmute::<
+                    *const std::ffi::c_void,
+                    FnProvokingVertex,
+                >(provoking_vertex);
+                pv(FIRST_VERTEX_CONVENTION);
+            }
             let vao = gl.create_vertex_array()?;
             gl.bind_vertex_array(Some(vao));
             let read_fbo = gl.create_framebuffer()?;
@@ -2276,10 +2294,15 @@ mod tests {
     /// a shader evicts its program cache entries so reused GL shader names never alias.
     #[test]
     fn program_cache_reuses_and_evicts_on_shader_destroy() {
-        let Some(progs_before) = super::with(|p| p.programs.len()) else {
+        if !super::available() {
             return;
-        };
+        }
         let rec = Rec::new();
+        // Evict any leaked shader handles from an earlier test on this thread before allocating 1/2.
+        rec.call(Op::Destroy, &[1]);
+        rec.call(Op::Destroy, &[2]);
+        rec.call(Op::Submit, &[]);
+        rec.sync();
         let vs = rec.create(
             K::Shader,
             &format!(r#"{{"label":"vs_cache","code":{}}}"#, json_str(VS)),
@@ -2303,7 +2326,7 @@ mod tests {
         );
         rec.sync();
 
-        let (progs_after, same_prog) = super::with(|p| {
+        let (key, matching_entries, cached_matches, same_prog) = super::with(|p| {
             let g1 = match p.obj(p1) {
                 super::Obj::Pipeline(pi) => pi.prog.as_deref().copied(),
                 _ => None,
@@ -2312,23 +2335,68 @@ mod tests {
                 super::Obj::Pipeline(pi) => pi.prog.as_deref().copied(),
                 _ => None,
             };
-            (p.programs.len(), g1.is_some() && g1 == g2)
+            let vs_gl = p
+                .shaders
+                .iter()
+                .find(|(k, _)| k.0 == vs as usize && !k.1)
+                .and_then(|(_, s)| *s);
+            let fs_gl = p
+                .shaders
+                .iter()
+                .find(|(k, _)| k.0 == fs as usize && k.1)
+                .and_then(|(_, s)| *s);
+            let key = vs_gl.zip(fs_gl);
+            let matching_entries = key
+                .map(|(v, f)| {
+                    p.programs
+                        .keys()
+                        .filter(|(kv, kf)| *kv == v && *kf == f)
+                        .count()
+                })
+                .unwrap_or(0);
+            let cached_matches = key
+                .and_then(|k| p.programs.get(&k))
+                .and_then(|o| o.as_deref().copied())
+                .is_some_and(|cp| g1 == Some(cp));
+            (
+                key,
+                matching_entries,
+                cached_matches,
+                g1.is_some() && g1 == g2,
+            )
         })
-        .unwrap_or((0, false));
+        .unwrap_or((None, 0, false, false));
+        let key = key.expect("compiled GL shaders for vs and fs must exist");
         assert!(same_prog, "p1 and p2 must share one linked GL program");
         assert_eq!(
-            progs_after,
-            progs_before + 1,
-            "only one program entry cached"
+            matching_entries, 1,
+            "exactly one program cache entry for this test's (vs, fs)"
+        );
+        assert!(
+            cached_matches,
+            "program cache entry must match the shared pipeline program"
         );
 
-        // Destroying the vertex shader evicts the cached program entry and compiled shader
+        // Destroying the vertex shader evicts this test's cached program entry and compiled shader
         // once the command buffer is submitted (draining the graveyard).
         rec.call(Op::Destroy, &[vs]);
         rec.call(Op::Submit, &[]);
         rec.sync();
-        let progs_evicted = super::with(|p| p.programs.len()).unwrap_or(usize::MAX);
-        assert_eq!(progs_evicted, progs_before);
+        let (still_in_programs, still_in_shaders) = super::with(|p| {
+            (
+                p.programs.contains_key(&key),
+                p.shaders.keys().any(|k| k.0 == vs as usize),
+            )
+        })
+        .unwrap_or((true, true));
+        assert!(
+            !still_in_programs,
+            "destroying vs must evict its (vs, fs) entry from p.programs"
+        );
+        assert!(
+            !still_in_shaders,
+            "destroying vs must evict its compiled shader from p.shaders"
+        );
 
         // Clean up remaining handles.
         rec.call(Op::Destroy, &[p1]);

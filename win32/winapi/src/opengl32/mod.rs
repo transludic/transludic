@@ -683,10 +683,6 @@ pub fn glGetError(_ctx: &mut Context) -> u32 {
         if !list::outside_begin_end() {
             return 0;
         }
-        let le = list::take_error();
-        if le != 0 {
-            return le;
-        }
         return crate::gl::exports::glGetError(_ctx);
     }
     // The GL 1.x front's error flag (list.rs; GL 1.1 spec 2.5).
@@ -800,6 +796,10 @@ pub fn wglDeleteContext(ctx: &mut Context, hglrc: u32) -> bool {
         return false;
     }
     if !gl1() && hglrc == HGLRC {
+        if crate::gl::owner_conflict(ctx.thread_id) {
+            crate::kernel32::set_last_error(170); // ERROR_BUSY (K28)
+            return false;
+        }
         // The compatibility front's contexts (gl/) share this one handle: once none is live
         // it isn't a context, and the next wglCreateContext is a new one.
         if !crate::gl::delete_context() {
@@ -815,7 +815,7 @@ pub fn wglDeleteContext(ctx: &mut Context, hglrc: u32) -> bool {
                     "wglDeleteContext of a compat context while another is live: the current one stays current"
                 );
             } else {
-                crate::gl::make_current(false);
+                crate::gl::make_current_on(false, ctx.thread_id);
                 STATE.lock().unwrap_or_else(|e| e.into_inner()).dc = 0;
             }
         }
@@ -847,6 +847,10 @@ pub fn wglMakeCurrent(ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
         crate::kernel32::set_last_error(170); // ERROR_BUSY
         return false;
     }
+    if !gl1() && hglrc == HGLRC && crate::gl::owner_conflict(ctx.thread_id) {
+        crate::kernel32::set_last_error(170); // ERROR_BUSY (K28)
+        return false;
+    }
     if gl1() && hglrc != crate::opengl32_core::HGLRC_CORE {
         if hglrc == 0 {
             let was_current = crate::opengl32_core::active() || contexts::current() != 0;
@@ -874,7 +878,7 @@ pub fn wglMakeCurrent(ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
     // Takes the shared GLES context from the GL 1.x front (front::lend_to_core) if it had it.
     crate::opengl32_core::make_current(hglrc);
     // The compatibility front's one handle; GL 1.x front handles count from the same number.
-    crate::gl::make_current(!gl1() && hglrc == HGLRC);
+    crate::gl::make_current_on(!gl1() && hglrc == HGLRC, ctx.thread_id);
     if gl1() && hglrc != crate::opengl32_core::HGLRC_CORE {
         if hglrc == 0 {
             contexts::release();
@@ -1107,8 +1111,8 @@ pub fn wglSwapLayerBuffers(ctx: &mut Context, hdc: u32, planes: u32) -> bool {
 }
 
 /// Font display lists. Wine builds them from GetGlyphOutline (bitmaps through glBitmap, outlines
-/// through GLU tessellation); winapi has neither display lists (glNewList) nor drawn bitmaps, so
-/// it refuses: FALSE, the failure Wine returns, and a faked-registry entry because it does less.
+/// through GLU tessellation); winapi lacks drawn glBitmap and GLU tessellation, so it refuses:
+/// FALSE, the failure Wine returns, and a faked-registry entry because it does less.
 /// Wine: dlls/opengl32/wgl.c wglUseFontBitmaps_common, wglUseFontOutlines_common.
 #[win32_derive::dllexport]
 pub fn wglUseFontBitmapsA(
@@ -1121,7 +1125,7 @@ pub fn wglUseFontBitmapsA(
     let _ = (hdc, first, count, list_base);
     crate::faked::faked!(
         "opengl32",
-        "wglUseFontBitmapsA refused (FALSE): no display lists or glBitmap drawing"
+        "wglUseFontBitmapsA refused (FALSE): no GetGlyphOutline or glBitmap drawing"
     );
     false
 }
@@ -1144,7 +1148,7 @@ pub fn wglUseFontOutlinesA(
     );
     crate::faked::faked!(
         "opengl32",
-        "wglUseFontOutlinesA refused (FALSE): no display lists or GLU tessellation"
+        "wglUseFontOutlinesA refused (FALSE): no GetGlyphOutline or GLU tessellation"
     );
     false
 }
@@ -1234,57 +1238,53 @@ pub fn glTexImage1D(
     crate::faked::faked!("opengl32", "glTexImage1D: no 1D textures, nothing uploaded");
 }
 
-// Mesa: main/texparam.c _mesa_TexParameteriv
-#[win32_derive::dllexport]
-pub fn glTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    // GL_TEXTURE_BORDER_COLOR has four values: the GL 1.x front has no borders (registered);
-    // every other parameter has one, set as glTexParameteri sets it (which compiles it with
-    // its value, 5.4). Mesa: main/texparam.c _mesa_TexParameteriv.
-    if a1 == 0x1004 {
-        if list::save(move |c| glTexParameteriv(c, a0, a1, 0)) || !list::outside_begin_end() {
-            return;
-        }
-        if crate::gl::active() {
-            crate::gl::exports::glTexParameteriv(_ctx, a0 as _, a1 as _, a2 as _);
-            return;
-        }
-        crate::faked::faked!(
-            "opengl32",
-            "glTexParameteriv/fv GL_TEXTURE_BORDER_COLOR ignored on the GL 1.x front"
-        );
+/// GL_TEXTURE_BORDER_COLOR copied by value at call/compile time (GL 1.1 spec 5.4).
+fn tex_border_cmd(target: u32, color: [f32; 4]) {
+    if list::save(move |_| tex_border_cmd(target, color)) || !list::outside_begin_end() {
         return;
     }
-    let v = _ctx.memory.read::<i32>(a2);
-    glTexParameteri(_ctx, a0, a1, v);
+    if crate::gl::active() {
+        crate::gl::exports::tex_parameter_border(target, color);
+        return;
+    }
+    crate::faked::faked!(
+        "opengl32",
+        "glTexParameteriv/fv GL_TEXTURE_BORDER_COLOR ignored on the GL 1.x front"
+    );
+}
+
+// Mesa: main/texparam.c _mesa_TexParameteriv
+#[win32_derive::dllexport]
+pub fn glTexParameteriv(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    // GL_TEXTURE_BORDER_COLOR has four values; copy them at compile/call time (GL 1.1 spec 5.4).
+    // Signed ints map [-2^31, 2^31 - 1] to [-1, 1] (GL 1.1 table 2.6).
+    if a1 == 0x1004 {
+        let color: [f32; 4] = std::array::from_fn(|i| {
+            ctx.memory
+                .read::<i32>(a2.wrapping_add((i as u32).wrapping_mul(4))) as f32
+                / i32::MAX as f32
+        });
+        tex_border_cmd(a0, color);
+        return;
+    }
+    let v = ctx.memory.read::<i32>(a2);
+    glTexParameteri(ctx, a0, a1, v);
 }
 
 // Mesa: main/texparam.c _mesa_TexParameterfv
 #[win32_derive::dllexport]
-pub fn glTexParameterfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    if crate::gl::active() {
-        let v = _ctx.memory.read::<f32>(a2);
-        if a1 != 0x1004 {
-            glTexParameterf(_ctx, a0, a1, v);
-            return;
-        }
-        if list::save(move |c| glTexParameterfv(c, a0, a1, a2)) || !list::outside_begin_end() {
-            return;
-        }
-        crate::gl::exports::glTexParameterfv(_ctx, a0 as _, a1 as _, a2 as _);
+pub fn glTexParameterfv(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    // Copy parameter values at compile/call time (GL 1.1 spec 5.4; Mesa main/dlist.c).
+    if a1 == 0x1004 {
+        let color: [f32; 4] = std::array::from_fn(|i| {
+            ctx.memory
+                .read::<f32>(a2.wrapping_add((i as u32).wrapping_mul(4)))
+        });
+        tex_border_cmd(a0, color);
         return;
     }
-    // Compiled with its pointer: the GL 1.x front doesn't read the values (a registered gap).
-    if list::save(move |c| glTexParameterfv(c, a0, a1, a2)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "glTexParameteriv/fv ignored on the GL 1.x front"
-    );
+    let v = ctx.memory.read::<f32>(a2);
+    glTexParameterf(ctx, a0, a1, v);
 }
 
 // Mesa: main/stencil.c _mesa_ClearStencil
@@ -1537,22 +1537,20 @@ fn fog_cmd(pname: u32, v: Vec<f32>) {
     front::fog(pname, &v);
 }
 
-/// Fog on the GL 1.x front (front.rs fog); the compatibility front has none yet.
+/// Fog on both the GL 1.x front (`front::fog`) and the compatibility front (`gl::exports::fog_values`).
 /// Mesa: main/fog.c _mesa_Fogfv.
 #[win32_derive::dllexport]
 pub fn glFogf(_ctx: &mut Context, a0: u32, a1: f32) {
     fog_cmd(a0, vec![a1]);
 }
 
-/// Fog on the GL 1.x front (front.rs fog); the compatibility front has none yet.
-/// Mesa: main/fog.c _mesa_Fogfv.
+/// Fog on both fronts. Mesa: main/fog.c _mesa_Fogfv.
 #[win32_derive::dllexport]
 pub fn glFogi(_ctx: &mut Context, a0: u32, a1: i32) {
     fog_cmd(a0, vec![a1 as f32]);
 }
 
-/// Fog on the GL 1.x front (front.rs fog); the compatibility front has none yet.
-/// Mesa: main/fog.c _mesa_Fogfv.
+/// Fog on both fronts. Mesa: main/fog.c _mesa_Fogfv.
 #[win32_derive::dllexport]
 pub fn glFogfv(ctx: &mut Context, a0: u32, a1: u32) {
     let n: u32 = if a0 == 0x0b66 { 4 } else { 1 };
@@ -1562,8 +1560,7 @@ pub fn glFogfv(ctx: &mut Context, a0: u32, a1: u32) {
     fog_cmd(a0, v);
 }
 
-/// Fog on the GL 1.x front (front.rs fog); the compatibility front has none yet.
-/// Mesa: main/fog.c _mesa_Fogfv.
+/// Fog on both fronts. Mesa: main/fog.c _mesa_Fogfv.
 #[win32_derive::dllexport]
 pub fn glFogiv(ctx: &mut Context, a0: u32, a1: u32) {
     // Colours as integers map [-2^31, 2^31 - 1] to [-1, 1] (GL 1.1 spec 2.13, table 2.6).
@@ -1661,10 +1658,7 @@ pub fn glPushAttrib(_ctx: &mut Context, a0: u32) {
         return;
     }
     if crate::gl::active() {
-        crate::faked::faked!(
-            "opengl32",
-            "attribute stack on the compatibility front: not saved"
-        );
+        crate::gl::exports::glPushAttrib(_ctx, a0);
         return;
     }
     front::push_attrib(a0);
@@ -1680,40 +1674,33 @@ pub fn glPopAttrib(_ctx: &mut Context) {
         return;
     }
     if crate::gl::active() {
-        crate::faked::faked!(
-            "opengl32",
-            "attribute stack on the compatibility front: not saved"
-        );
+        crate::gl::exports::glPopAttrib(_ctx);
         return;
     }
     front::pop_attrib();
 }
 
+/// Mesa: main/attrib.c _mesa_PushClientAttrib (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glPushClientAttrib(_ctx: &mut Context, a0: u32) {
     if !list::outside_begin_end() {
         return;
     }
     if crate::gl::active() {
-        crate::faked::faked!(
-            "opengl32",
-            "client attribute stack on the compatibility front: not saved"
-        );
+        crate::gl::exports::glPushClientAttrib(_ctx, a0);
         return;
     }
     front::push_client_attrib(a0);
 }
 
+/// Mesa: main/attrib.c _mesa_PopClientAttrib (never compiled into display lists).
 #[win32_derive::dllexport]
 pub fn glPopClientAttrib(_ctx: &mut Context) {
     if !list::outside_begin_end() {
         return;
     }
     if crate::gl::active() {
-        crate::faked::faked!(
-            "opengl32",
-            "client attribute stack on the compatibility front: not saved"
-        );
+        crate::gl::exports::glPopClientAttrib(_ctx);
         return;
     }
     front::pop_client_attrib();
@@ -1776,15 +1763,27 @@ pub fn glStencilMask(_ctx: &mut Context, a0: u32) {
     front::stencil_mask(a0);
 }
 
+// Mesa: main/texparam.c _mesa_GetTexParameteriv
 #[win32_derive::dllexport]
-pub fn glGetTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+pub fn glGetTexParameteriv(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     if !list::outside_begin_end() {
         return;
     }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    if crate::gl::active() {
+        crate::gl::exports::glGetTexParameteriv(ctx, a0, a1, a2);
+        return;
+    }
+    // GL 1.x front: validate GL 1.1 target/pname (GL 1.1 spec 6.1.3).
+    if !matches!(a0, 0x0DE0 | 0x0DE1) {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    if !matches!(a1, 0x1004 | 0x2800..=0x2803 | 0x8066 | 0x8067) {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    // Known gap: no GL 1.x implementation yet; registered, never silent.
     crate::faked::faked!(
         "opengl32",
-        "glGetTexParameteriv: nothing written, the caller reads its own buffer"
+        "glGetTexParameteriv on GL 1.x front: nothing written, the caller reads its own buffer"
     );
 }
 

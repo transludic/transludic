@@ -816,7 +816,7 @@ fn to_eye(p: [f64; 4]) -> [f64; 4] {
 
 /// glClipPlane: the plane is stored in eye coordinates (2.11; Mesa: main/clip.c
 /// _mesa_ClipPlane); a plane other than GL_CLIP_PLANE0..5 is GL_INVALID_ENUM. Compiled with
-/// its values (5.4). Nothing is clipped: registered.
+/// its values (5.4). Clipped in the fragment shader when enabled (render.rs, gl/ffp.rs).
 #[win32_derive::dllexport]
 pub fn glClipPlane(ctx: &mut Context, plane: u32, equation: u32) {
     let eq: [f64; 4] = std::array::from_fn(|i| {

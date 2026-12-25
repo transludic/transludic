@@ -65,4 +65,69 @@ fn raster_pos_zoom_and_draw_pixels_state_on_compat() {
     // Negative size sets GL_INVALID_VALUE.
     crate::opengl32::glDrawPixels(&mut ctx, -1, 2, 0x1908, 0x1401, BUF);
     assert_eq!(crate::opengl32::glGetError(&mut ctx), 0x0501);
+
+    // K5: even when room() triggers a submit during glDrawPixels, the scratch texture must stay
+    // marked in used_tex afterwards so a back-to-back glDrawPixels submits before overwriting it.
+    with(|f| {
+        f.core
+            .scratch
+            .resize(crate::webgpu::neutral::SCRATCH_BYTES as usize - 1024, 0);
+    });
+    crate::opengl32::glDrawPixels(&mut ctx, 2, 2, 0x1908, 0x1401, BUF);
+    let marked = with(|f| {
+        f.pixels_tex
+            .is_some_and(|(_, _, tex, _)| f.core.used_tex.contains(&tex))
+    })
+    .unwrap_or(false);
+    assert!(
+        marked,
+        "draw_pixels scratch texture must remain marked in used_tex after room() submits"
+    );
+
+    // K26: glDrawPixels with fog or texturing enabled registers a faked! divergence.
+    let faked_count = || {
+        crate::faked::snapshot()
+            .into_iter()
+            .find(|(_, area, what, _)| {
+                *area == "gl" && what.contains("glDrawPixels with texturing or fog on")
+            })
+            .map_or(0, |(_, _, _, n)| n)
+    };
+    let before = faked_count();
+    glEnable(&mut ctx, 0x0B60); // GL_FOG
+    crate::opengl32::glDrawPixels(&mut ctx, 2, 2, 0x1908, 0x1401, BUF);
+    assert!(
+        faked_count() > before,
+        "glDrawPixels with fog enabled must register faked!"
+    );
+    glDisable(&mut ctx, 0x0B60);
+}
+
+#[test]
+fn short_vbo_falls_back_to_copying_path() {
+    let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ctx = crate::test_util::context_with(0x10_0000);
+    fresh();
+
+    const GL_ARRAY_BUFFER: u32 = 0x8892;
+    const GL_STATIC_DRAW: u32 = 0x88E4;
+    const GL_VERTEX_ARRAY: u32 = 0x8074;
+    const BUF: u32 = 0x5000;
+
+    // K4: VBO holds only 2 vec2f vertices (16 bytes), but draw references 3 vertices (needs 24).
+    // Must fall back to the copying path instead of binding the undersized GPU VBO directly.
+    for i in 0..4u32 {
+        ctx.memory.write::<f32>(BUF + i * 4, 0.0);
+    }
+    glBindBufferARB(&mut ctx, GL_ARRAY_BUFFER, 7);
+    glBufferDataARB(&mut ctx, GL_ARRAY_BUFFER, 16, BUF, GL_STATIC_DRAW);
+    glEnableClientState(&mut ctx, GL_VERTEX_ARRAY);
+    glVertexPointer(&mut ctx, 2, e::FLOAT, 0, 0);
+    glDrawArrays(&mut ctx, e::TRIANGLES, 0, 3);
+    let used_direct_gpu = with(|f| !f.core.drawn.is_empty()).unwrap_or(true);
+    assert!(
+        !used_direct_gpu,
+        "undersized VBO must not take the direct GPU vertex buffer path"
+    );
+    assert_eq!(glGetError(&mut ctx), 0);
 }

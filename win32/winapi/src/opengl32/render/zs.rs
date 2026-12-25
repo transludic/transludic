@@ -236,6 +236,7 @@ impl Renderer {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
             gl.read_buffer(glow::COLOR_ATTACHMENT0);
         }
+        self.using_clip = false;
         self.bind_buffers();
         self.last = None;
         self.textured = None;

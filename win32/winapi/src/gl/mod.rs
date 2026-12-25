@@ -20,6 +20,7 @@
 //! use.
 
 pub mod arb;
+pub mod attrib;
 pub mod exports;
 pub mod ffp;
 pub mod state;
@@ -170,7 +171,17 @@ pub struct Texture {
     mag: u32,
     wrap: [u32; 3],
     aniso: f32,
+    base_level: u32,
     max_level: u32,
+    min_lod: f32,
+    max_lod: f32,
+    lod_bias: f32,
+    generate_mipmap: bool,
+    depth_texture_mode: u32,
+    compare_mode: u32,
+    compare_func: u32,
+    priority: f32,
+    pub(crate) border_color: [f32; 4],
 }
 
 impl Texture {
@@ -189,7 +200,17 @@ impl Texture {
             mag: 0x2601, // LINEAR
             wrap: [0x2901; 3],
             aniso: 1.0,
+            base_level: 0,
             max_level: 1000,
+            min_lod: -1000.0,
+            max_lod: 1000.0,
+            lod_bias: 0.0,
+            generate_mipmap: false,
+            depth_texture_mode: 0x1909, // GL_LUMINANCE (GL 1.5 table 6.14)
+            compare_mode: 0,            // GL_NONE
+            compare_func: 0x0203,       // GL_LEQUAL
+            priority: 1.0,
+            border_color: [0.0; 4],
         }
     }
 
@@ -306,9 +327,6 @@ pub struct Front {
     pixels_tex: Option<(u32, u32, H, H)>,
     /// Depth/stencil readback and masked clear resources (zs.rs).
     zs: Option<zs::ZsResources>,
-    /// Pre-pass recursion guards for flat shading and eye-space clip-plane expansion.
-    skip_flat: bool,
-    skip_clip: bool,
     bc: bool,
     /// The last blend constant and its number (draw.rs's blend key).
     blend_sent: ([u32; 4], u32),
@@ -321,9 +339,17 @@ pub struct Front {
 }
 
 static FRONT: Mutex<Option<Front>> = Mutex::new(None);
+/// Thread ID that currently holds the compat context (0 when none; K28 / Wine ERROR_BUSY).
+static OWNER_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 thread_local! {
     static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True when the compat context is currently bound on a different thread (Wine: ERROR_BUSY).
+pub fn owner_conflict(tid: u32) -> bool {
+    let owner = OWNER_TID.load(std::sync::atomic::Ordering::Acquire);
+    owner != 0 && owner != tid
 }
 
 /// Whether the compatibility front end is the GL context (the program's layout opted in with
@@ -370,13 +396,28 @@ pub fn create(w: u32, h: u32) {
 /// afresh (create).
 /// False when no compat context is live (the handle isn't a context any more).
 pub fn delete_context() -> bool {
-    match FRONT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    let (deleted, last) = match FRONT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         Some(f) if f.contexts > 0 => {
             f.contexts = f.contexts.saturating_sub(1);
-            true
+            (true, f.contexts == 0)
         }
-        _ => false,
+        _ => (false, false),
+    };
+    if last {
+        OWNER_TID.store(0, std::sync::atomic::Ordering::Release);
+        // K12: clear display lists when the last compat context is deleted so the next
+        // context never inherits stale list definitions.
+        crate::opengl32::list::reset();
     }
+    deleted
+}
+
+/// Tests: drop the global front end so a test running on another thread creates its WebGPU
+/// resources against that thread's `webgpu::native::PLAYER`.
+#[cfg(test)]
+pub(crate) fn drop_front() {
+    *FRONT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    OWNER_TID.store(0, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether a compat context is live (created and not yet deleted).
@@ -390,8 +431,22 @@ pub fn live() -> bool {
 
 /// wglMakeCurrent: the compatibility front end is current on this thread with its context.
 pub fn make_current(current: bool) {
-    let current = current && FRONT.lock().unwrap().is_some();
+    make_current_on(current, 0);
+}
+
+/// wglMakeCurrent with owning thread ID tracking (Wine: ERROR_BUSY if another thread holds it).
+pub fn make_current_on(current: bool, tid: u32) {
+    let was = ACTIVE.with(|a| a.get());
+    let current = current && FRONT.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     ACTIVE.with(|a| a.set(current));
+    if current {
+        OWNER_TID.store(tid, std::sync::atomic::Ordering::Release);
+    } else if was {
+        let cur = OWNER_TID.load(std::sync::atomic::Ordering::Acquire);
+        if cur == tid || tid == 0 {
+            OWNER_TID.store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 pub fn with<R>(f: impl FnOnce(&mut Front) -> R) -> Option<R> {
@@ -502,8 +557,6 @@ impl Front {
             dummies,
             pixels_tex: None,
             zs: None,
-            skip_flat: false,
-            skip_clip: false,
             bc,
             blend_sent: ([0; 4], 0),
             error: 0,
@@ -803,9 +856,9 @@ impl Front {
         self.core.count_write(data.len());
     }
 
-    /// Guest pixels of an upload (rows aligned per GL_UNPACK_*) to RGBA8, per the texture's
-    /// base format.
-    fn unpack_rgba(
+    /// Guest pixels of an upload (rows aligned per GL_UNPACK_*) to raw RGBA8, before
+    /// applying the texture's base internal format swizzle.
+    pub fn unpack_rgba_raw(
         &mut self,
         mem: &runtime::Memory,
         ptr: u32,
@@ -813,16 +866,15 @@ impl Front {
         h: u32,
         format: u32,
         ty: u32,
-        internal: u32,
     ) -> Option<Vec<u8>> {
         let comps = match format {
-            e::RGBA | e::BGRA => 4,
+            e::RGBA | e::BGRA => 4u32,
             e::RGB | e::BGR => 3,
             e::LUMINANCE_ALPHA => 2,
             _ => 1,
         };
         let bpc = match ty {
-            e::UNSIGNED_BYTE | e::BYTE => 1,
+            e::UNSIGNED_BYTE | e::BYTE => 1u32,
             0x8367 => 4, // UNSIGNED_INT_8_8_8_8_REV (BGRA)
             e::FLOAT => 4,
             _ => {
@@ -830,31 +882,60 @@ impl Front {
                 return None;
             }
         };
-        let px_bytes = if ty == 0x8367 { 4 } else { comps * bpc };
+        let px_bytes = if ty == 0x8367 {
+            4
+        } else {
+            comps.saturating_mul(bpc)
+        };
         let [align, row_len, skip_px, skip_rows] = self.st.unpack;
+        let swap = self.st.unpack_swap_bytes;
+        let align = align.max(1) as u32;
         let row_px = if row_len > 0 { row_len as u32 } else { w };
-        let stride = (row_px * px_bytes).div_ceil(align.max(1) as u32) * align.max(1) as u32;
-        let start = ptr + skip_rows as u32 * stride + skip_px as u32 * px_bytes;
-        let mut out = vec![0u8; (w * h * 4) as usize];
-        let base = Base::of(internal);
+        let row_raw = row_px.checked_mul(px_bytes)?;
+        let stride = row_raw.div_ceil(align).checked_mul(align)?;
+        let skip_r_bytes = (skip_rows.max(0) as u32).checked_mul(stride)?;
+        let skip_p_bytes = (skip_px.max(0) as u32).checked_mul(px_bytes)?;
+        let start = ptr.checked_add(skip_r_bytes)?.checked_add(skip_p_bytes)?;
+        let total_px = w.checked_mul(h)?;
+        let total_bytes = (total_px as usize).checked_mul(4)?;
+        let row_read = (w.checked_mul(px_bytes)?) as usize;
+        let mut out = vec![0u8; total_bytes];
         for y in 0..h {
             // Mesa (Wine's opengl32 forwards to it) reads the client's pixels with memcpy, which
             // faults past the guest memory: here no pixels (guest::bad_pointer; the level is
             // defined without them).
-            let Some(row) =
-                crate::guest::user_bytes(mem, start + y * stride, (w * px_bytes) as usize)
-            else {
+            let Some(row_off) = y.checked_mul(stride).and_then(|o| start.checked_add(o)) else {
+                crate::guest::bad_pointer("glTexImage", start);
+                return None;
+            };
+            let Some(row) = crate::guest::user_bytes(mem, row_off, row_read) else {
                 crate::guest::bad_pointer("glTexImage", start);
                 return None;
             };
             for x in 0..w as usize {
-                let p = &row[x * px_bytes as usize..];
+                let p_off = x.saturating_mul(px_bytes as usize);
+                let Some(p) = row.get(p_off..p_off.saturating_add(px_bytes as usize)) else {
+                    break;
+                };
                 let ch = |k: usize| -> u8 {
-                    if bpc == 4 && ty == e::FLOAT {
-                        let v = f32::from_le_bytes(p[k * 4..k * 4 + 4].try_into().unwrap());
+                    if ty == 0x8367 {
+                        let idx = if swap { 3usize.saturating_sub(k) } else { k };
+                        p.get(idx).copied().unwrap_or(0)
+                    } else if bpc == 4 && ty == e::FLOAT {
+                        let o = k.saturating_mul(4);
+                        let mut b = [
+                            p.get(o).copied().unwrap_or(0),
+                            p.get(o.saturating_add(1)).copied().unwrap_or(0),
+                            p.get(o.saturating_add(2)).copied().unwrap_or(0),
+                            p.get(o.saturating_add(3)).copied().unwrap_or(0),
+                        ];
+                        if swap {
+                            b.reverse();
+                        }
+                        let v = f32::from_le_bytes(b);
                         (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
                     } else {
-                        p[k]
+                        p.get(k).copied().unwrap_or(0)
                     }
                 };
                 let rgba = match format {
@@ -868,19 +949,68 @@ impl Front {
                     e::INTENSITY => [ch(0), ch(0), ch(0), ch(0)],
                     _ => [ch(0), 0, 0, 255], // RED
                 };
-                // The internal format's base: what the texel holds.
-                let o = match base {
-                    Base::Rgba => rgba,
-                    Base::Rgb => [rgba[0], rgba[1], rgba[2], 255],
-                    Base::Luminance => [rgba[0], rgba[0], rgba[0], 255],
-                    Base::LuminanceAlpha => [rgba[0], rgba[0], rgba[0], rgba[3]],
-                    Base::Alpha => [0, 0, 0, rgba[3]],
-                    Base::Intensity => [rgba[0], rgba[0], rgba[0], rgba[0]],
-                };
-                out[((y * w) as usize + x) * 4..][..4].copy_from_slice(&o);
+                let dst_off =
+                    ((y as usize).saturating_mul(w as usize).saturating_add(x)).saturating_mul(4);
+                if let Some(dst) = out.get_mut(dst_off..dst_off.saturating_add(4)) {
+                    for (d, s) in dst.iter_mut().zip(rgba) {
+                        *d = s;
+                    }
+                }
             }
         }
         Some(out)
+    }
+
+    fn apply_base_swizzle(base: Base, raw: &[u8]) -> Vec<u8> {
+        if base == Base::Rgba {
+            return raw.to_vec();
+        }
+        let mut out = Vec::with_capacity(raw.len());
+        for px in raw.chunks_exact(4) {
+            let &[r, g, b, a] = px else {
+                continue;
+            };
+            let o = match base {
+                Base::Rgba => [r, g, b, a],
+                Base::Rgb => [r, g, b, 255],
+                Base::Luminance => [r, r, r, 255],
+                Base::LuminanceAlpha => [r, r, r, a],
+                Base::Alpha => [0, 0, 0, a],
+                Base::Intensity => [r, r, r, r],
+            };
+            out.extend_from_slice(&o);
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_image_rgba(
+        &mut self,
+        target: u32,
+        level: u32,
+        internal: u32,
+        w: u32,
+        h: u32,
+        d: u32,
+        raw_rgba: Option<&[u8]>,
+    ) {
+        if self.bad_level(target, level) {
+            return;
+        }
+        if w == 0 || h == 0 || d == 0 {
+            return;
+        }
+        let swizzled = raw_rgba.map(|r| Self::apply_base_swizzle(Base::of(internal), r));
+        self.define_level(
+            target,
+            level,
+            internal,
+            Storage::Rgba8,
+            w,
+            h,
+            d,
+            swizzled.as_deref(),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -900,24 +1030,71 @@ impl Front {
         if self.bad_level(target, level) {
             return;
         }
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || d == 0 {
             return;
         }
         let data = if pixels != 0 && self.st.array_buffer_unpack() == 0 {
-            self.unpack_rgba(mem, pixels, w, h * d, format, ty, internal)
+            h.checked_mul(d)
+                .and_then(|rows| self.unpack_rgba_raw(mem, pixels, w, rows, format, ty))
         } else {
             None
         };
-        self.define_level(
-            target,
-            level,
-            internal,
-            Storage::Rgba8,
-            w,
-            h,
-            d,
-            data.as_deref(),
+        self.tex_image_rgba(target, level, internal, w, h, d, data.as_deref());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_sub_image_rgba(
+        &mut self,
+        target: u32,
+        level: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        raw_rgba: Option<&[u8]>,
+    ) {
+        if self.bad_level(target, level) {
+            return;
+        }
+        let (slot, name, face) = self.bound_target(target);
+        let Some(t) = self.texture(slot, name) else {
+            return;
+        };
+        let (Some((tex, _)), Storage::Rgba8) = (t.gpu, t.storage) else {
+            self.warn("glTexSubImage2D of a compressed or undefined texture".into());
+            return;
+        };
+        let base = t.base;
+        let layer = if t.target == e::TEXTURE_CUBE_MAP {
+            face as u32
+        } else {
+            0
+        };
+        // The region must lie inside a level the texture has (offsets come as signed ints).
+        let (lw, lh) = ((t.w >> level.min(31)).max(1), (t.h >> level.min(31)).max(1));
+        if level >= t.levels
+            || (x as u64).saturating_add(w as u64) > lw as u64
+            || (y as u64).saturating_add(h as u64) > lh as u64
+        {
+            self.set_error(0x0501); // INVALID_VALUE
+            return;
+        }
+        if w == 0 || h == 0 {
+            return;
+        }
+        let Some(raw) = raw_rgba else {
+            return;
+        };
+        let data = Self::apply_base_swizzle(base, raw);
+        if self.core.used_tex.contains(&tex) {
+            self.core.submit();
+        }
+        self.core.emit_bytes(
+            Op::WriteTexture,
+            &[tex, level, layer, x, y, w, h, 1, w.saturating_mul(4), h],
+            &data,
         );
+        self.core.count_write(data.len());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -934,6 +1111,28 @@ impl Front {
         ty: u32,
         pixels: u32,
     ) {
+        let raw = if pixels != 0 && w > 0 && h > 0 {
+            self.unpack_rgba_raw(mem, pixels, w, h, format, ty)
+        } else {
+            None
+        };
+        self.tex_sub_image_rgba(target, level, x, y, w, h, raw.as_deref());
+    }
+
+    /// OpenGL 1.2 spec 3.8.2 / Mesa: main/teximage.c _mesa_TexSubImage3D.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_sub_image_3d_rgba(
+        &mut self,
+        target: u32,
+        level: u32,
+        x: u32,
+        y: u32,
+        z: u32,
+        w: u32,
+        h: u32,
+        d: u32,
+        raw_rgba: Option<&[u8]>,
+    ) {
         if self.bad_level(target, level) {
             return;
         }
@@ -942,40 +1141,41 @@ impl Front {
             return;
         };
         let (Some((tex, _)), Storage::Rgba8) = (t.gpu, t.storage) else {
-            self.warn("glTexSubImage2D of a compressed or undefined texture".into());
+            self.warn("glTexSubImage3D of a compressed or undefined texture".into());
             return;
         };
-        let base_internal = match t.base {
-            Base::Rgba => e::RGBA,
-            Base::Rgb => e::RGB,
-            Base::Alpha => e::ALPHA,
-            Base::Luminance => e::LUMINANCE,
-            Base::LuminanceAlpha => e::LUMINANCE_ALPHA,
-            Base::Intensity => e::INTENSITY,
-        };
-        let layer = if t.target == e::TEXTURE_CUBE_MAP {
+        let base = t.base;
+        let layer = if t.target == e::TEXTURE_3D {
+            z
+        } else if t.target == e::TEXTURE_CUBE_MAP {
             face as u32
         } else {
             0
         };
-        // The region must lie inside a level the texture has (offsets come as signed ints).
-        let (lw, lh) = ((t.w >> level.min(31)).max(1), (t.h >> level.min(31)).max(1));
-        if level >= t.levels || x as u64 + w as u64 > lw as u64 || y as u64 + h as u64 > lh as u64 {
+        let lw = t.w.checked_shr(level).unwrap_or(0).max(1);
+        let lh = t.h.checked_shr(level).unwrap_or(0).max(1);
+        let ld = t.d.checked_shr(level).unwrap_or(0).max(1);
+        if level >= t.levels
+            || (x as u64).saturating_add(w as u64) > lw as u64
+            || (y as u64).saturating_add(h as u64) > lh as u64
+            || (z as u64).saturating_add(d as u64) > ld as u64
+        {
             self.set_error(0x0501); // INVALID_VALUE
             return;
         }
-        if w == 0 || h == 0 || pixels == 0 {
+        if w == 0 || h == 0 || d == 0 {
             return;
         }
-        let Some(data) = self.unpack_rgba(mem, pixels, w, h, format, ty, base_internal) else {
+        let Some(raw) = raw_rgba else {
             return;
         };
+        let data = Self::apply_base_swizzle(base, raw);
         if self.core.used_tex.contains(&tex) {
             self.core.submit();
         }
         self.core.emit_bytes(
             Op::WriteTexture,
-            &[tex, level, layer, x, y, w, h, 1, w * 4, h],
+            &[tex, level, layer, x, y, w, h, d, w.saturating_mul(4), h],
             &data,
         );
         self.core.count_write(data.len());
@@ -998,63 +1198,84 @@ impl Front {
         ty: u32,
         pixels: u32,
     ) {
+        let raw = if pixels != 0 && w > 0 && h > 0 && d > 0 {
+            match h.checked_mul(d) {
+                Some(rows_total) => self.unpack_rgba_raw(mem, pixels, w, rows_total, format, ty),
+                None => {
+                    self.set_error(0x0501);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.tex_sub_image_3d_rgba(target, level, x, y, z, w, h, d, raw.as_deref());
+    }
+
+    /// glCompressedTexImage2DARB from already-copied compressed bytes (for display-list replay).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compressed_tex_image_bytes(
+        &mut self,
+        target: u32,
+        level: u32,
+        internal: u32,
+        w: u32,
+        h: u32,
+        src: Option<&[u8]>,
+    ) {
         if self.bad_level(target, level) {
             return;
         }
-        let (slot, name, face) = self.bound_target(target);
-        let Some(t) = self.texture(slot, name) else {
+        let (kind, conv) = match internal {
+            e::DXT1_RGB | e::DXT1_RGBA => (1u8, Convert::Dxt1),
+            e::DXT3 => (2, Convert::Dxt3),
+            e::DXT5 => (3, Convert::Dxt5),
+            f => {
+                self.warn(format!("compressed format {f:#x}"));
+                return;
+            }
+        };
+        if w == 0 || h == 0 {
+            return;
+        }
+        let Some(src) = src else {
             return;
         };
-        let (Some((tex, _)), Storage::Rgba8) = (t.gpu, t.storage) else {
-            self.warn("glTexSubImage3D of a compressed or undefined texture".into());
-            return;
-        };
-        let base_internal = match t.base {
-            Base::Rgba => e::RGBA,
-            Base::Rgb => e::RGB,
-            Base::Alpha => e::ALPHA,
-            Base::Luminance => e::LUMINANCE,
-            Base::LuminanceAlpha => e::LUMINANCE_ALPHA,
-            Base::Intensity => e::INTENSITY,
-        };
-        let layer = if t.target == e::TEXTURE_3D {
-            z
-        } else if t.target == e::TEXTURE_CUBE_MAP {
-            face as u32
+        let block = if kind == 1 { 8 } else { 16 };
+        let pitch = (w.div_ceil(4).saturating_mul(block)) as usize;
+        // BC needs level 0 in whole blocks; small levels of a block texture stay BC.
+        let (lw0, lh0) = (w << level.min(31), h << level.min(31));
+        if self.bc && lw0 % 4 == 0 && lh0 % 4 == 0 {
+            self.define_level(
+                target,
+                level,
+                internal,
+                Storage::Bc(kind),
+                w,
+                h,
+                1,
+                Some(src),
+            );
         } else {
-            0
-        };
-        let lw = t.w.checked_shr(level).unwrap_or(0).max(1);
-        let lh = t.h.checked_shr(level).unwrap_or(0).max(1);
-        let ld = t.d.checked_shr(level).unwrap_or(0).max(1);
-        if level >= t.levels
-            || (x as u64).saturating_add(w as u64) > lw as u64
-            || (y as u64).saturating_add(h as u64) > lh as u64
-            || (z as u64).saturating_add(d as u64) > ld as u64
-        {
-            self.set_error(0x0501); // INVALID_VALUE
-            return;
+            let mut rgba = format::decode_dxt(src, pitch, w, h, conv);
+            if internal == e::DXT1_RGB {
+                for p in rgba.chunks_exact_mut(4) {
+                    if let Some(a) = p.get_mut(3) {
+                        *a = 255;
+                    }
+                }
+            }
+            self.define_level(
+                target,
+                level,
+                internal,
+                Storage::Rgba8,
+                w,
+                h,
+                1,
+                Some(&rgba),
+            );
         }
-        if w == 0 || h == 0 || d == 0 || pixels == 0 {
-            return;
-        }
-        let Some(rows_total) = h.checked_mul(d) else {
-            self.set_error(0x0501);
-            return;
-        };
-        let Some(data) = self.unpack_rgba(mem, pixels, w, rows_total, format, ty, base_internal)
-        else {
-            return;
-        };
-        if self.core.used_tex.contains(&tex) {
-            self.core.submit();
-        }
-        self.core.emit_bytes(
-            Op::WriteTexture,
-            &[tex, level, layer, x, y, w, h, d, w.saturating_mul(4), h],
-            &data,
-        );
-        self.core.count_write(data.len());
     }
 
     /// glCompressedTexImage2DARB: S3TC blocks as BC (when the device has them), else decoded.
@@ -1073,57 +1294,16 @@ impl Front {
         if self.bad_level(target, level) {
             return;
         }
-        let (kind, conv) = match internal {
-            e::DXT1_RGB | e::DXT1_RGBA => (1u8, Convert::Dxt1),
-            e::DXT3 => (2, Convert::Dxt3),
-            e::DXT5 => (3, Convert::Dxt5),
-            f => {
-                self.warn(format!("compressed format {f:#x}"));
-                return;
-            }
-        };
         if w == 0 || h == 0 {
             return;
         }
-        // (As unpack_rgba: client data past the guest memory faults in Mesa; nothing defined.)
+        // (As unpack_rgba_raw: client data past the guest memory faults in Mesa; nothing defined.)
         let Some(src) = crate::guest::user_bytes(mem, data, size as usize).map(|b| b.to_vec())
         else {
             crate::guest::bad_pointer("glCompressedTexImage2D", data);
             return;
         };
-        let block = if kind == 1 { 8 } else { 16 };
-        let pitch = (w.div_ceil(4) * block) as usize;
-        // BC needs level 0 in whole blocks; small levels of a block texture stay BC.
-        let (lw0, lh0) = (w << level, h << level);
-        if self.bc && lw0 % 4 == 0 && lh0 % 4 == 0 {
-            self.define_level(
-                target,
-                level,
-                internal,
-                Storage::Bc(kind),
-                w,
-                h,
-                1,
-                Some(&src),
-            );
-        } else {
-            let mut rgba = format::decode_dxt(&src, pitch, w, h, conv);
-            if internal == e::DXT1_RGB {
-                for p in rgba.chunks_exact_mut(4) {
-                    p[3] = 255;
-                }
-            }
-            self.define_level(
-                target,
-                level,
-                internal,
-                Storage::Rgba8,
-                w,
-                h,
-                1,
-                Some(&rgba),
-            );
-        }
+        self.compressed_tex_image_bytes(target, level, internal, w, h, Some(&src));
     }
 
     /// glCopyTexImage2D / glCopyTexSubImage2D: from the back buffer (GL window coordinates,
@@ -1194,6 +1374,13 @@ impl Front {
         self.core.used_tex.insert(tex);
     }
 
+    pub fn tex_border_color(&mut self, target: u32, color: [f32; 4]) {
+        let (slot, name, _) = self.bound_target(target);
+        if let Some(t) = self.texture_mut(slot, name) {
+            t.border_color = color;
+        }
+    }
+
     pub fn tex_parameter(&mut self, target: u32, pname: u32, v: f32) {
         let (slot, name, _) = self.bound_target(target);
         let Some(t) = self.texture_mut(slot, name) else {
@@ -1206,9 +1393,59 @@ impl Front {
             0x2803 => t.wrap[1] = v as u32,
             0x8072 => t.wrap[2] = v as u32,
             0x84FE => t.aniso = v, // TEXTURE_MAX_ANISOTROPY_EXT
-            0x813D => t.max_level = v as u32,
+            0x813A => t.min_lod = v,
+            0x813B => t.max_lod = v,
+            0x813C => t.base_level = v.max(0.0) as u32,
+            0x813D => t.max_level = v.max(0.0) as u32,
+            0x8191 => t.generate_mipmap = v != 0.0,
+            0x8501 => t.lod_bias = v,
+            0x884B => t.depth_texture_mode = v as u32,
+            0x884C => t.compare_mode = v as u32,
+            0x884D => t.compare_func = v as u32,
+            0x8066 => t.priority = v.clamp(0.0, 1.0),
             _ => {}
         }
+    }
+
+    /// OpenGL 1.5 `glGetTexParameterfv`/`iv` (GL 1.5 spec 6.1.3, table 6.14;
+    /// Mesa `main/texparam.c` `get_tex_parameterfv`). Returns `None` after setting
+    /// `GL_INVALID_ENUM` for an invalid target or pname.
+    pub fn get_tex_parameter(&mut self, target: u32, pname: u32) -> Option<Vec<f32>> {
+        if !matches!(
+            target,
+            0x0DE0 | e::TEXTURE_2D | e::TEXTURE_3D | e::TEXTURE_CUBE_MAP
+        ) {
+            self.set_error(0x0500); // GL_INVALID_ENUM
+            return None;
+        }
+        let (slot, name, _) = self.bound_target(target);
+        let default = Texture::new();
+        let t = self.texture(slot, name).unwrap_or(&default);
+        let vals = match pname {
+            0x1004 => t.border_color.to_vec(),   // GL_TEXTURE_BORDER_COLOR
+            0x2800 => vec![t.mag as f32],        // GL_TEXTURE_MAG_FILTER
+            0x2801 => vec![t.min as f32],        // GL_TEXTURE_MIN_FILTER
+            0x2802 => vec![t.wrap[0] as f32],    // GL_TEXTURE_WRAP_S
+            0x2803 => vec![t.wrap[1] as f32],    // GL_TEXTURE_WRAP_T
+            0x8072 => vec![t.wrap[2] as f32],    // GL_TEXTURE_WRAP_R
+            0x8066 => vec![t.priority],          // GL_TEXTURE_PRIORITY
+            0x8067 => vec![1.0],                 // GL_TEXTURE_RESIDENT
+            0x813A => vec![t.min_lod],           // GL_TEXTURE_MIN_LOD
+            0x813B => vec![t.max_lod],           // GL_TEXTURE_MAX_LOD
+            0x813C => vec![t.base_level as f32], // GL_TEXTURE_BASE_LEVEL
+            0x813D => vec![t.max_level as f32],  // GL_TEXTURE_MAX_LEVEL
+            0x8191 => vec![i32::from(t.generate_mipmap) as f32], // GL_GENERATE_MIPMAP
+            0x84FE => vec![t.aniso],             // GL_TEXTURE_MAX_ANISOTROPY_EXT
+            0x8501 => vec![t.lod_bias],          // GL_TEXTURE_LOD_BIAS
+            0x884B => vec![t.depth_texture_mode as f32], // GL_DEPTH_TEXTURE_MODE
+            0x884C => vec![t.compare_mode as f32], // GL_TEXTURE_COMPARE_MODE
+            0x884D => vec![t.compare_func as f32], // GL_TEXTURE_COMPARE_FUNC
+            _ => {
+                self.set_error(0x0500); // GL_INVALID_ENUM
+                return None;
+            }
+        };
+        Some(vals)
     }
 
     // ---- Buffers.
@@ -1757,6 +1994,8 @@ impl Front {
         self.error = 0;
         self.prog_error = (-1, String::new());
         self.imm = None;
+        // K12: reset display lists when a fresh compat context replaces the old one.
+        crate::opengl32::list::reset();
         log::info!("OpenGL (compat on WebGPU): a new context at {w}x{h}");
     }
 

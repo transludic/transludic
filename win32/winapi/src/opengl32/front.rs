@@ -6,7 +6,7 @@
 #![allow(non_snake_case)]
 
 use super::list;
-use super::render::{ColorBuffer, Draw, Renderer, Vertex};
+use super::render::{ClipDraw, ColorBuffer, Draw, Renderer, Vertex};
 use super::texenv::TexEnv;
 use super::unpack::Store as Unpack;
 use crate::Context;
@@ -671,21 +671,31 @@ impl Gl {
                 clip_mask |= 1 << i;
             }
         }
-        // Clip triangle geometry against enabled user clip planes in eye space before
-        // rasterization (GL 1.1 spec 2.11) so exact boundary edges obey rasterization
-        // tie-breaking identically to polygons placed on the clip boundary.
-        if clip_mask != 0 {
-            let mv = self.matrices.m[MODELVIEW];
+        let clip = (clip_mask != 0).then(|| {
             let planes = self.legacy.clip_planes();
-            let mut clipped = Vec::with_capacity(self.pending.len());
-            for tri in self.pending.chunks_exact(3) {
-                clip_triangle_gl1(tri, &mv, clip_mask, &planes, &mut clipped);
+            let mut clip0 = [0.0f32; 16];
+            let mut clip1 = [0.0f32; 16];
+            for (i, p) in planes.iter().enumerate() {
+                let dst = if i < 4 {
+                    let off = i.saturating_mul(4);
+                    clip0.get_mut(off..off.saturating_add(4))
+                } else {
+                    let off = i.saturating_sub(4).saturating_mul(4);
+                    clip1.get_mut(off..off.saturating_add(4))
+                };
+                if let Some(dst) = dst {
+                    for (d, &s) in dst.iter_mut().zip(p) {
+                        *d = s;
+                    }
+                }
             }
-            self.pending = clipped;
-            if self.pending.is_empty() {
-                return;
+            ClipDraw {
+                mv: self.matrices.m[MODELVIEW],
+                mask: clip_mask,
+                clip0,
+                clip1,
             }
-        }
+        });
         let d = Draw {
             mvp,
             texture: self.texturing.then_some(self.bound),
@@ -697,10 +707,7 @@ impl Gl {
             alpha_func: if self.alpha_test { self.alpha_func } else { 0 },
             alpha_ref: self.alpha_ref,
             fog: self.fog_uniform(),
-            mv: self.matrices.m[MODELVIEW],
-            clip_mask: 0,
-            clip0: [0.; 16],
-            clip1: [0.; 16],
+            clip,
         };
         // Any matrix change flushes first, so the texture matrix applies to the whole batch.
         if let Some(t) = self.matrices.texture() {
@@ -1599,18 +1606,22 @@ fn draw_vertices(mode: u32, vs: &[Vertex]) {
 pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
     if crate::gl::active() {
         if list::compiling() {
-            let verts: std::rc::Rc<[_]> =
-                crate::gl::exports::snapshot_draw_arrays(ctx, first as u32, count as u32).into();
-            let saved = verts.clone();
+            let snap = std::rc::Rc::new(crate::gl::exports::snapshot_list_arrays(
+                ctx,
+                mode,
+                first as u32,
+                count as u32,
+            ));
+            let saved = snap.clone();
             if list::save(move |c| {
                 if list::outside_begin_end() {
-                    crate::gl::exports::draw_saved_imm(c, mode, &saved);
+                    crate::gl::exports::draw_saved_list(c, mode, &saved);
                 }
             }) {
                 return;
             }
             if list::outside_begin_end() {
-                crate::gl::exports::draw_saved_imm(ctx, mode, &verts);
+                crate::gl::exports::draw_saved_list(ctx, mode, &snap);
             }
             return;
         }
@@ -1637,18 +1648,23 @@ pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
 pub fn glDrawElements(ctx: &mut Context, mode: u32, count: i32, ty: u32, indices: u32) {
     if crate::gl::active() {
         if list::compiling() {
-            let verts: std::rc::Rc<[_]> =
-                crate::gl::exports::snapshot_draw_elements(ctx, count as u32, ty, indices).into();
-            let saved = verts.clone();
+            let snap = std::rc::Rc::new(crate::gl::exports::snapshot_list_elements(
+                ctx,
+                mode,
+                count as u32,
+                ty,
+                indices,
+            ));
+            let saved = snap.clone();
             if list::save(move |c| {
                 if list::outside_begin_end() {
-                    crate::gl::exports::draw_saved_imm(c, mode, &saved);
+                    crate::gl::exports::draw_saved_list(c, mode, &saved);
                 }
             }) {
                 return;
             }
             if list::outside_begin_end() {
-                crate::gl::exports::draw_saved_imm(ctx, mode, &verts);
+                crate::gl::exports::draw_saved_list(ctx, mode, &snap);
             }
             return;
         }
@@ -1791,7 +1807,7 @@ fn set_cap(cap: u32, on: bool) {
                 g.shadow.caps.push(c);
                 crate::faked::faked!(
                     "opengl32",
-                    "glEnable of a GL 1.x capability the GL 1.x front doesn't draw (lighting, clip planes, texgen, stipple, smoothing, logic op, 1D textures): kept for glIsEnabled only"
+                    "glEnable of a GL 1.x capability the GL 1.x front doesn't draw (lighting, texgen, stipple, smoothing, logic op, 1D textures): kept for glIsEnabled only"
                 );
             }
         }
@@ -2054,77 +2070,6 @@ fn transform(m: &[f32; 16], v: [f32; 4]) -> [f32; 4] {
         row([m[2], m[6], m[10], m[14]]),
         row([m[3], m[7], m[11], m[15]]),
     ]
-}
-
-/// Sutherland-Hodgman clip of one triangle against enabled eye-space user clip planes
-/// (GL 1.1 spec 2.11). Interpolates homogeneous vertex coordinates and attributes linearly.
-fn clip_triangle_gl1(
-    tri: &[Vertex],
-    mv: &[f32; 16],
-    clip_mask: i32,
-    planes: &[[f32; 4]; 6],
-    out: &mut Vec<Vertex>,
-) {
-    let mut poly: Vec<Vertex> = tri.to_vec();
-    let mut next: Vec<Vertex> = Vec::with_capacity(9);
-    for (pi, plane) in planes.iter().enumerate() {
-        if clip_mask & (1 << pi) == 0 {
-            continue;
-        }
-        if poly.len() < 3 {
-            return;
-        }
-        let dist = |v: &Vertex| -> f64 {
-            let e = transform(mv, [v[0], v[1], v[2], v[3]]);
-            f64::from(e[0]) * f64::from(plane[0])
-                + f64::from(e[1]) * f64::from(plane[1])
-                + f64::from(e[2]) * f64::from(plane[2])
-                + f64::from(e[3]) * f64::from(plane[3])
-        };
-        next.clear();
-        let n = poly.len();
-        for i in 0..n {
-            let next_i = if i.saturating_add(1) < n {
-                i.saturating_add(1)
-            } else {
-                0
-            };
-            let (Some(&a), Some(&b)) = (poly.get(i), poly.get(next_i)) else {
-                continue;
-            };
-            let da = dist(&a);
-            let db = dist(&b);
-            let ina = da >= 0.0;
-            let inb = db >= 0.0;
-            if ina {
-                next.push(a);
-            }
-            if ina != inb {
-                let denom = da - db;
-                let t = if denom != 0.0 {
-                    (da / denom).clamp(0.0, 1.0) as f32
-                } else {
-                    0.5
-                };
-                let m: Vertex = std::array::from_fn(|k| {
-                    let av = a.get(k).copied().unwrap_or(0.0);
-                    let bv = b.get(k).copied().unwrap_or(0.0);
-                    av + t * (bv - av)
-                });
-                next.push(m);
-            }
-        }
-        std::mem::swap(&mut poly, &mut next);
-    }
-    if let Some(&p0) = poly.first() {
-        for w in poly.get(1..).unwrap_or(&[]).windows(2) {
-            if let [b, c] = w {
-                out.push(p0);
-                out.push(*b);
-                out.push(*c);
-            }
-        }
-    }
 }
 
 /// glRasterPos4f's work (GL 1.1 spec 2.12): the point is transformed as a vertex; clipped away,
@@ -3102,9 +3047,45 @@ pub fn glTexImage2D(
     pixels: u32,
 ) {
     if crate::gl::active() {
-        if list::save(move |c| {
-            glTexImage2D(c, target, level, internal, w, h, border, format, ty, pixels)
-        }) {
+        // GL 1.5 spec 5.4: proxy texture targets are executed immediately, never compiled;
+        // real texture uploads copy their pixel data (respecting unpack state) at compile time.
+        let is_proxy = target == GL_PROXY_TEXTURE_2D || target == 0x851B; // PROXY_TEXTURE_CUBE_MAP
+        if !is_proxy && list::compiling() {
+            let data: Option<std::rc::Rc<[u8]>> = if w > 0 && h > 0 {
+                crate::gl::exports::snapshot_tex_rgba(
+                    ctx, w as u32, h as u32, 1, format, ty, pixels,
+                )
+                .map(Into::into)
+            } else {
+                None
+            };
+            let saved = data.clone();
+            if list::save(move |_| {
+                if list::outside_begin_end() {
+                    crate::gl::exports::tex_image_rgba(
+                        target,
+                        level as u32,
+                        internal as u32,
+                        w as u32,
+                        h as u32,
+                        1,
+                        saved.as_deref(),
+                    );
+                }
+            }) {
+                return;
+            }
+            if list::outside_begin_end() {
+                crate::gl::exports::tex_image_rgba(
+                    target,
+                    level as u32,
+                    internal as u32,
+                    w as u32,
+                    h as u32,
+                    1,
+                    data.as_deref(),
+                );
+            }
             return;
         }
         if !list::outside_begin_end() {
@@ -3378,7 +3359,43 @@ pub fn glTexSubImage2D(
     pixels: u32,
 ) {
     if crate::gl::active() {
-        if list::save(move |c| glTexSubImage2D(c, target, level, x, y, w, h, format, ty, pixels)) {
+        // GL 1.5 spec 5.4: copy pixel bytes respecting current unpack state at list compile time.
+        if list::compiling() {
+            let data: Option<std::rc::Rc<[u8]>> = if w > 0 && h > 0 {
+                crate::gl::exports::snapshot_tex_rgba(
+                    ctx, w as u32, h as u32, 1, format, ty, pixels,
+                )
+                .map(Into::into)
+            } else {
+                None
+            };
+            let saved = data.clone();
+            if list::save(move |_| {
+                if list::outside_begin_end() {
+                    crate::gl::exports::tex_sub_image_rgba(
+                        target,
+                        level as u32,
+                        x as u32,
+                        y as u32,
+                        w as u32,
+                        h as u32,
+                        saved.as_deref(),
+                    );
+                }
+            }) {
+                return;
+            }
+            if list::outside_begin_end() {
+                crate::gl::exports::tex_sub_image_rgba(
+                    target,
+                    level as u32,
+                    x as u32,
+                    y as u32,
+                    w as u32,
+                    h as u32,
+                    data.as_deref(),
+                );
+            }
             return;
         }
         if !list::outside_begin_end() {
@@ -3429,12 +3446,7 @@ pub(super) fn copy_tex_image_2d(
     h: i32,
     border: i32,
 ) {
-    if list::save(move |_| copy_tex_image_2d(target, level, internal, x, y, w, h, border)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
+    // compat.rs::glCopyTexImage2D already handled list::save and outside_begin_end (K25).
     if target != GL_TEXTURE_2D {
         return list::error(list::GL_INVALID_ENUM);
     }
@@ -3457,16 +3469,19 @@ pub(super) fn copy_tex_image_2d(
         return list::error(list::GL_INVALID_OPERATION);
     }
     let rgba = read_framebuffer(x, y, w, h);
-    define_level(
-        level,
-        Level {
-            w,
-            h,
-            border,
-            internal,
-            base,
-        },
-    );
+    with(|g| {
+        let name = g.bound;
+        g.levels.insert(
+            (name, level),
+            Level {
+                w,
+                h,
+                border,
+                internal,
+                base,
+            },
+        );
+    });
     upload_bytes(level, None, w, h, GL_RGBA, 1, Some(&rgba));
 }
 
@@ -3485,12 +3500,7 @@ pub(super) fn copy_tex_sub_image_2d(
     w: i32,
     h: i32,
 ) {
-    if list::save(move |_| copy_tex_sub_image_2d(target, level, xoff, yoff, x, y, w, h)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
+    // compat.rs::glCopyTexSubImage2D already handled list::save and outside_begin_end (K25).
     if target != GL_TEXTURE_2D {
         return list::error(list::GL_INVALID_ENUM);
     }

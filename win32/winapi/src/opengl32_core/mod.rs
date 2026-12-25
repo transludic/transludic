@@ -478,7 +478,10 @@ fn pixel_format_attrib(info: &crate::opengl32::pixelformat::FormatInfo, attr: u3
         0x2022 => i32::from(info.depth), // WGL_DEPTH_BITS_ARB
         0x2023 => i32::from(info.stencil), // WGL_STENCIL_BITS_ARB
         0x2024 => 0,          // WGL_AUX_BUFFERS_ARB
+        0x202d => 0,          // WGL_DRAW_TO_PBUFFER_ARB (no pbuffers)
+        0x202e..=0x2030 => 0, // WGL_MAX_PBUFFER_PIXELS/WIDTH/HEIGHT_ARB
         0x2041 | 0x2042 => 0, // WGL_SAMPLE_BUFFERS_ARB, WGL_SAMPLES_ARB
+        0x2070 | 0x2071 => 0, // WGL_BIND_TO_TEXTURE_RGB/RGBA_ARB
         0x20a9 => 0,          // WGL_FRAMEBUFFER_SRGB_CAPABLE_ARB
         _ => return None,
     })
@@ -494,13 +497,19 @@ fn pixel_format_matches(
     const WGL_SWAP_UNDEFINED_ARB: i32 = 0x202a;
     for &(k, v) in reqs {
         let Some(actual) = pixel_format_attrib(info, k) else {
-            continue;
+            return false;
         };
         let ok = match k {
             // Exact boolean attributes.
-            0x2001 | 0x2002 | 0x2004..=0x2006 | 0x200a | 0x200f..=0x2012 | 0x20a9 => {
-                (v != 0) == (actual != 0)
-            }
+            0x2001
+            | 0x2002
+            | 0x2004..=0x2006
+            | 0x200a
+            | 0x200f..=0x2012
+            | 0x202d
+            | 0x2070
+            | 0x2071
+            | 0x20a9 => (v != 0) == (actual != 0),
             // Swap method: EXCHANGE also satisfies UNDEFINED; COPY (0x2029) does not match.
             0x2007 => v == WGL_SWAP_EXCHANGE_ARB || v == WGL_SWAP_UNDEFINED_ARB,
             // Exact enum attributes (acceleration, pixel type).
@@ -514,6 +523,7 @@ fn pixel_format_matches(
             | 0x2019
             | 0x201b
             | 0x201d..=0x2024
+            | 0x202e..=0x2030
             | 0x2041
             | 0x2042 => actual >= v,
             _ => true,
@@ -565,6 +575,17 @@ pub fn wglChoosePixelFormatARB(
             reqs.push((k as u32, v as i32));
         }
     }
+    // Wine: dlls/opengl32/wgl.c wglChoosePixelFormatARB: unknown attributes fail with FALSE
+    // and ERROR_INVALID_DATA (0xC007000D) (K27).
+    const ERROR_INVALID_DATA: u32 = 0xC007_000D;
+    if let Some(sample) = crate::opengl32::pixelformat::format_info(1)
+        && reqs
+            .iter()
+            .any(|&(k, _)| pixel_format_attrib(&sample, k).is_none())
+    {
+        crate::kernel32::set_last_error(ERROR_INVALID_DATA);
+        return false;
+    }
     let total = crate::opengl32::pixelformat::format_count();
     let mut matched: Vec<crate::opengl32::pixelformat::FormatInfo> = (1..=total)
         .filter_map(|i| crate::opengl32::pixelformat::format_info(i as i32))
@@ -602,6 +623,7 @@ pub fn wglGetPixelFormatAttribivARB(
     if n > 0 && (attribs == 0 || values == 0) {
         return false;
     }
+    const ERROR_INVALID_DATA: u32 = 0xC007_000D; // Wine: dlls/opengl32/wgl.c:2179
     let info = crate::opengl32::pixelformat::format_info(format);
     for i in 0..n {
         let attr = ctx
@@ -611,10 +633,14 @@ pub fn wglGetPixelFormatAttribivARB(
             crate::opengl32::pixelformat::format_count() as i32
         } else {
             let Some(ref info) = info else {
-                crate::kernel32::set_last_error(2000); // ERROR_INVALID_PIXEL_FORMAT
+                crate::kernel32::set_last_error(ERROR_INVALID_DATA);
                 return false;
             };
-            pixel_format_attrib(info, attr).unwrap_or(0)
+            let Some(val) = pixel_format_attrib(info, attr) else {
+                crate::kernel32::set_last_error(ERROR_INVALID_DATA);
+                return false;
+            };
+            val
         };
         ctx.memory
             .write::<i32>(values.wrapping_add(i.wrapping_mul(4)), v);

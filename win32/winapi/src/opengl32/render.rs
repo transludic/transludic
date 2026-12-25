@@ -25,6 +25,17 @@ pub type Textures = HashMap<u32, (Texture, i32)>;
 /// Position (x, y, z, w), texture coordinates, color.
 pub type Vertex = [f32; 10];
 
+/// User clip plane uniforms (GL 1.1 spec 2.11), passed only when at least one plane is enabled.
+#[derive(Clone, Copy, PartialEq)]
+pub struct ClipDraw {
+    pub mv: [f32; 16],
+    pub mask: i32,
+    /// User clip planes 0..3 (columns 0..3) and 4..5 (columns 0..1) in eye coordinates, packed
+    /// as mat4s so the WebGL2 remote bridge needs no new uniform call.
+    pub clip0: [f32; 16],
+    pub clip1: [f32; 16],
+}
+
 /// Per-batch state that the shader implements.
 pub struct Draw {
     pub mvp: [f32; 16],
@@ -42,17 +53,30 @@ pub struct Draw {
     /// density), column 2 the fog colour; column 3 is the texture environment color
     /// (GL_TEXTURE_ENV_COLOR). A mat4, so the page (remote.rs) needs no new call.
     pub fog: [f32; 16],
-    /// Modelview matrix for eye-space user clip planes (GL 1.1 spec 2.11).
-    pub mv: [f32; 16],
-    /// Enabled user clip plane bitmask (bits 0..5 for GL_CLIP_PLANE0..5).
-    pub clip_mask: i32,
-    /// User clip planes 0..3 (columns 0..3) and 4..5 (columns 0..1) in eye coordinates, packed
-    /// as mat4s so the WebGL2 remote bridge needs no new uniform call.
-    pub clip0: [f32; 16],
-    pub clip1: [f32; 16],
+    /// Present only when at least one GL_CLIP_PLANE0..5 is enabled (selects the clip shader).
+    pub clip: Option<ClipDraw>,
 }
 
 const VERTEX: &str = "#version 300 es
+uniform mat4 u_mvp;
+uniform mat4 u_fog;
+in vec4 a_pos;
+in vec2 a_uv;
+in vec4 a_color;
+out vec2 v_uv;
+out vec4 v_color;
+out float v_fogc;
+void main() {
+    gl_Position = u_mvp * a_pos;
+    v_uv = a_uv;
+    v_color = a_color;
+    // The fog coordinate: eye-space z, interpolated signed and made |z_eye| per fragment
+    // (Mesa: ffvertex_prog.c build_fog, EYE_PLANE_ABSOLUTE): abs per vertex over-fogs a
+    // primitive that straddles the eye plane (piglit gl-1.0-fog-linear-floor, Mesa #15407).
+    v_fogc = dot(u_fog[0], a_pos);
+}";
+
+const VERTEX_CLIP: &str = "#version 300 es
 uniform mat4 u_mvp;
 uniform mat4 u_fog;
 uniform mat4 u_mv;
@@ -67,39 +91,11 @@ void main() {
     gl_Position = u_mvp * a_pos;
     v_uv = a_uv;
     v_color = a_color;
-    // The fog coordinate: eye-space z, interpolated signed and made |z_eye| per fragment
-    // (Mesa: ffvertex_prog.c build_fog, EYE_PLANE_ABSOLUTE): abs per vertex over-fogs a
-    // primitive that straddles the eye plane (piglit gl-1.0-fog-linear-floor, Mesa #15407).
     v_fogc = dot(u_fog[0], a_pos);
     v_eye = u_mv * a_pos;
 }";
 
-const FRAGMENT: &str = "#version 300 es
-precision highp float;
-uniform sampler2D u_tex;
-// 0: untextured; else Draw::env.
-uniform int u_textured;
-uniform int u_alpha_func;
-uniform float u_alpha_ref;
-uniform mat4 u_fog;
-uniform int u_clip_mask;
-uniform mat4 u_clip0;
-uniform mat4 u_clip1;
-in vec2 v_uv;
-in vec4 v_color;
-in float v_fogc;
-in vec4 v_eye;
-out vec4 o_color;
-void main() {
-    if (u_clip_mask != 0) {
-        if ((u_clip_mask & 1) != 0 && dot(v_eye, u_clip0[0]) < 0.0) discard;
-        if ((u_clip_mask & 2) != 0 && dot(v_eye, u_clip0[1]) < 0.0) discard;
-        if ((u_clip_mask & 4) != 0 && dot(v_eye, u_clip0[2]) < 0.0) discard;
-        if ((u_clip_mask & 8) != 0 && dot(v_eye, u_clip0[3]) < 0.0) discard;
-        if ((u_clip_mask & 16) != 0 && dot(v_eye, u_clip1[0]) < 0.0) discard;
-        if ((u_clip_mask & 32) != 0 && dot(v_eye, u_clip1[1]) < 0.0) discard;
-    }
-    vec4 c = v_color;
+const FRAGMENT_BODY: &str = "    vec4 c = v_color;
     if (u_textured != 0) {
         // GL 1.1 spec 3.8.5, table 3.11 (GL_ADD: GL 1.3 table 3.23). GLES samples the
         // texture as uploaded; first make it the base internal format's (Ct, At, Lt, It).
@@ -147,8 +143,46 @@ void main() {
     o_color = c;
 }";
 
-pub struct Renderer {
-    pub gl: Gl,
+const FRAGMENT_HEAD: &str = "#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+// 0: untextured; else Draw::env.
+uniform int u_textured;
+uniform int u_alpha_func;
+uniform float u_alpha_ref;
+uniform mat4 u_fog;
+in vec2 v_uv;
+in vec4 v_color;
+in float v_fogc;
+out vec4 o_color;
+void main() {\n";
+
+const FRAGMENT_CLIP_HEAD: &str = "#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+uniform int u_textured;
+uniform int u_alpha_func;
+uniform float u_alpha_ref;
+uniform mat4 u_fog;
+uniform int u_clip_mask;
+uniform mat4 u_clip0;
+uniform mat4 u_clip1;
+in vec2 v_uv;
+in vec4 v_color;
+in float v_fogc;
+in vec4 v_eye;
+out vec4 o_color;
+void main() {
+    if ((u_clip_mask & 1) != 0 && dot(v_eye, u_clip0[0]) < 0.0) discard;
+    if ((u_clip_mask & 2) != 0 && dot(v_eye, u_clip0[1]) < 0.0) discard;
+    if ((u_clip_mask & 4) != 0 && dot(v_eye, u_clip0[2]) < 0.0) discard;
+    if ((u_clip_mask & 8) != 0 && dot(v_eye, u_clip0[3]) < 0.0) discard;
+    if ((u_clip_mask & 16) != 0 && dot(v_eye, u_clip1[0]) < 0.0) discard;
+    if ((u_clip_mask & 32) != 0 && dot(v_eye, u_clip1[1]) < 0.0) discard;
+";
+
+struct ClipProgram {
+    program: Program,
     u_mvp: Option<UniformLocation>,
     u_textured: Option<UniformLocation>,
     u_alpha_func: Option<UniformLocation>,
@@ -158,6 +192,15 @@ pub struct Renderer {
     u_clip_mask: Option<UniformLocation>,
     u_clip0: Option<UniformLocation>,
     u_clip1: Option<UniformLocation>,
+}
+
+pub struct Renderer {
+    pub gl: Gl,
+    u_mvp: Option<UniformLocation>,
+    u_textured: Option<UniformLocation>,
+    u_alpha_func: Option<UniformLocation>,
+    u_alpha_ref: Option<UniformLocation>,
+    u_fog: Option<UniformLocation>,
     /// Guest texture name -> GL texture, and the highest mip level uploaded.
     textures: Textures,
     /// The program's size: its window's, which its viewports and scissor boxes are in.
@@ -177,8 +220,11 @@ pub struct Renderer {
     textured: Option<i32>,
     /// The texture bound now.
     bound: Option<Texture>,
-    /// The program, vertex array and vertex buffer every draw uses (`new`).
+    /// The plain program (no clip uniforms/varying/tests) and the clip program (compiled on
+    /// first use when a user clip plane is enabled).
     program: Program,
+    clip_program: Option<ClipProgram>,
+    using_clip: bool,
     vao: VertexArray,
     vbo: Buffer,
     /// Whether the core profile (opengl32_core) drew through this GLES context since the GL 1.x
@@ -298,31 +344,36 @@ unsafe fn size(gl: &Gl, rb: Renderbuffer, format: u32, width: u32, height: u32) 
     }
 }
 
+unsafe fn link_program(gl: &Gl, vs: &str, fs: &str) -> Result<Program, String> {
+    unsafe {
+        let program = gl.create_program()?;
+        for (kind, src) in [(glow::VERTEX_SHADER, vs), (glow::FRAGMENT_SHADER, fs)] {
+            let s = gl.create_shader(kind)?;
+            gl.shader_source(s, src);
+            gl.compile_shader(s);
+            if !gl.get_shader_compile_status(s) {
+                return Err(gl.get_shader_info_log(s));
+            }
+            gl.attach_shader(program, s);
+        }
+        for (i, name) in ["a_pos", "a_uv", "a_color"].iter().enumerate() {
+            gl.bind_attrib_location(program, i as u32, name);
+        }
+        gl.link_program(program);
+        if !gl.get_program_link_status(program) {
+            return Err(gl.get_program_info_log(program));
+        }
+        Ok(program)
+    }
+}
+
 impl Renderer {
     /// Set up the shader and buffers, and an offscreen framebuffer of the window's size times
     /// the scale.
     pub fn new(gl: Gl, width: u32, height: u32) -> Result<Self, String> {
         unsafe {
-            let program = gl.create_program()?;
-            for (kind, src) in [
-                (glow::VERTEX_SHADER, VERTEX),
-                (glow::FRAGMENT_SHADER, FRAGMENT),
-            ] {
-                let s = gl.create_shader(kind)?;
-                gl.shader_source(s, src);
-                gl.compile_shader(s);
-                if !gl.get_shader_compile_status(s) {
-                    return Err(gl.get_shader_info_log(s));
-                }
-                gl.attach_shader(program, s);
-            }
-            for (i, name) in ["a_pos", "a_uv", "a_color"].iter().enumerate() {
-                gl.bind_attrib_location(program, i as u32, name);
-            }
-            gl.link_program(program);
-            if !gl.get_program_link_status(program) {
-                return Err(gl.get_program_info_log(program));
-            }
+            let frag = format!("{FRAGMENT_HEAD}{FRAGMENT_BODY}");
+            let program = link_program(&gl, VERTEX, &frag)?;
             gl.use_program(Some(program));
             let vao = gl.create_vertex_array()?;
             gl.bind_vertex_array(Some(vao));
@@ -367,10 +418,6 @@ impl Renderer {
                 u_alpha_func: gl.get_uniform_location(program, "u_alpha_func"),
                 u_alpha_ref: gl.get_uniform_location(program, "u_alpha_ref"),
                 u_fog: gl.get_uniform_location(program, "u_fog"),
-                u_mv: gl.get_uniform_location(program, "u_mv"),
-                u_clip_mask: gl.get_uniform_location(program, "u_clip_mask"),
-                u_clip0: gl.get_uniform_location(program, "u_clip0"),
-                u_clip1: gl.get_uniform_location(program, "u_clip1"),
                 gl,
                 textures: HashMap::new(),
                 width,
@@ -381,6 +428,8 @@ impl Renderer {
                 textured: None,
                 bound: None,
                 program,
+                clip_program: None,
+                using_clip: false,
                 vao,
                 vbo,
                 lent: false,
@@ -403,18 +452,78 @@ impl Renderer {
         self.draw_with(d, tex, vertices);
     }
 
+    fn ensure_clip_program(&mut self) -> bool {
+        if self.clip_program.is_some() {
+            return true;
+        }
+        let frag = format!("{FRAGMENT_CLIP_HEAD}{FRAGMENT_BODY}");
+        match unsafe { link_program(&self.gl, VERTEX_CLIP, &frag) } {
+            Ok(program) => {
+                let gl = &self.gl;
+                self.clip_program = Some(ClipProgram {
+                    u_mvp: unsafe { gl.get_uniform_location(program, "u_mvp") },
+                    u_textured: unsafe { gl.get_uniform_location(program, "u_textured") },
+                    u_alpha_func: unsafe { gl.get_uniform_location(program, "u_alpha_func") },
+                    u_alpha_ref: unsafe { gl.get_uniform_location(program, "u_alpha_ref") },
+                    u_fog: unsafe { gl.get_uniform_location(program, "u_fog") },
+                    u_mv: unsafe { gl.get_uniform_location(program, "u_mv") },
+                    u_clip_mask: unsafe { gl.get_uniform_location(program, "u_clip_mask") },
+                    u_clip0: unsafe { gl.get_uniform_location(program, "u_clip0") },
+                    u_clip1: unsafe { gl.get_uniform_location(program, "u_clip1") },
+                    program,
+                });
+                true
+            }
+            Err(e) => {
+                log::error!("OpenGL: clip shader failed: {e}");
+                false
+            }
+        }
+    }
+
     /// `draw` with the GL texture `tex` (None: untextured).
     fn draw_with(&mut self, d: &Draw, tex: Option<Texture>, vertices: &[Vertex]) {
+        let want_clip = d.clip.is_some() && self.ensure_clip_program();
         let gl = &self.gl;
         unsafe {
-            // The program, vertex buffer and attributes are set once (new) and never change.
+            if want_clip != self.using_clip {
+                let prog = if want_clip {
+                    self.clip_program.as_ref().map(|c| c.program)
+                } else {
+                    Some(self.program)
+                };
+                gl.use_program(prog);
+                self.using_clip = want_clip;
+                self.last = None;
+                self.textured = None;
+            }
+            let (u_mvp, u_textured, u_alpha_func, u_alpha_ref, u_fog) = if want_clip {
+                let Some(cp) = self.clip_program.as_ref() else {
+                    return;
+                };
+                (
+                    cp.u_mvp.as_ref(),
+                    cp.u_textured.as_ref(),
+                    cp.u_alpha_func.as_ref(),
+                    cp.u_alpha_ref.as_ref(),
+                    cp.u_fog.as_ref(),
+                )
+            } else {
+                (
+                    self.u_mvp.as_ref(),
+                    self.u_textured.as_ref(),
+                    self.u_alpha_func.as_ref(),
+                    self.u_alpha_ref.as_ref(),
+                    self.u_fog.as_ref(),
+                )
+            };
             let last = self.last.as_ref();
             if last.is_none_or(|l| l.mvp != d.mvp) {
-                gl.uniform_matrix_4_f32_slice(self.u_mvp.as_ref(), false, &d.mvp);
+                gl.uniform_matrix_4_f32_slice(u_mvp, false, &d.mvp);
             }
             let textured = if tex.is_some() { d.env } else { 0 };
             if self.textured != Some(textured) {
-                gl.uniform_1_i32(self.u_textured.as_ref(), textured);
+                gl.uniform_1_i32(u_textured, textured);
                 self.textured = Some(textured);
             }
             if self.bound != tex || last.is_none() {
@@ -422,26 +531,27 @@ impl Renderer {
                 self.bound = tex;
             }
             if last.is_none_or(|l| l.alpha_func != d.alpha_func) {
-                gl.uniform_1_i32(self.u_alpha_func.as_ref(), d.alpha_func as i32);
+                gl.uniform_1_i32(u_alpha_func, d.alpha_func as i32);
             }
             if last.is_none_or(|l| l.alpha_ref != d.alpha_ref) {
-                gl.uniform_1_f32(self.u_alpha_ref.as_ref(), d.alpha_ref);
+                gl.uniform_1_f32(u_alpha_ref, d.alpha_ref);
             }
             if last.is_none_or(|l| l.fog != d.fog) {
-                gl.uniform_matrix_4_f32_slice(self.u_fog.as_ref(), false, &d.fog);
+                gl.uniform_matrix_4_f32_slice(u_fog, false, &d.fog);
             }
-            if last.is_none_or(|l| l.clip_mask != d.clip_mask) {
-                gl.uniform_1_i32(self.u_clip_mask.as_ref(), d.clip_mask);
-            }
-            if d.clip_mask != 0 {
-                if last.is_none_or(|l| l.mv != d.mv || l.clip_mask == 0) {
-                    gl.uniform_matrix_4_f32_slice(self.u_mv.as_ref(), false, &d.mv);
+            if want_clip && let (Some(c), Some(cp)) = (d.clip, self.clip_program.as_ref()) {
+                let lc = last.and_then(|l| l.clip);
+                if lc.is_none_or(|l| l.mask != c.mask) {
+                    gl.uniform_1_i32(cp.u_clip_mask.as_ref(), c.mask);
                 }
-                if last.is_none_or(|l| l.clip0 != d.clip0 || l.clip_mask == 0) {
-                    gl.uniform_matrix_4_f32_slice(self.u_clip0.as_ref(), false, &d.clip0);
+                if lc.is_none_or(|l| l.mv != c.mv) {
+                    gl.uniform_matrix_4_f32_slice(cp.u_mv.as_ref(), false, &c.mv);
                 }
-                if last.is_none_or(|l| l.clip1 != d.clip1 || l.clip_mask == 0) {
-                    gl.uniform_matrix_4_f32_slice(self.u_clip1.as_ref(), false, &d.clip1);
+                if lc.is_none_or(|l| l.clip0 != c.clip0) {
+                    gl.uniform_matrix_4_f32_slice(cp.u_clip0.as_ref(), false, &c.clip0);
+                }
+                if lc.is_none_or(|l| l.clip1 != c.clip1) {
+                    gl.uniform_matrix_4_f32_slice(cp.u_clip1.as_ref(), false, &c.clip1);
                 }
             }
             self.last = Some(Draw {
@@ -451,10 +561,7 @@ impl Renderer {
                 alpha_func: d.alpha_func,
                 alpha_ref: d.alpha_ref,
                 fog: d.fog,
-                mv: d.mv,
-                clip_mask: d.clip_mask,
-                clip0: d.clip0,
-                clip1: d.clip1,
+                clip: d.clip,
             });
             let bytes = std::slice::from_raw_parts(
                 vertices.as_ptr() as *const u8,
@@ -561,10 +668,7 @@ impl Renderer {
             alpha_func: alpha.0,
             alpha_ref: alpha.1,
             fog: [0.; 16],
-            mv: mvp,
-            clip_mask: 0,
-            clip0: [0.; 16],
-            clip1: [0.; 16],
+            clip: None,
         };
         self.draw_with(&d, Some(tex), &quad);
         self.last = None;
@@ -770,6 +874,7 @@ impl Renderer {
             gl.disable(glow::SAMPLE_ALPHA_TO_COVERAGE);
             gl.disable(glow::SAMPLE_COVERAGE);
         }
+        self.using_clip = false;
         self.last = None;
         self.textured = None;
         self.bound = None;

@@ -59,14 +59,27 @@ fn fog_state_errors_queries_and_wgsl_validate() {
     assert_eq!(glGetError(&mut ctx), 0x0501);
     assert_eq!(with(|f| get(f, GL_FOG_DENSITY)).flatten(), Some(vec![0.5]));
 
-    // Generated VS and FS validate under naga and use per-fragment abs(vin.fog).
+    // Generated VS and FS validate under naga: fog code only when fog is enabled.
     #[cfg(not(target_family = "wasm"))]
     {
-        let vs = crate::gl::ffp::vertex(&crate::gl::ffp::VsKey::default());
-        let fs = crate::gl::ffp::fragment(&crate::gl::ffp::PsKey::default());
-        crate::gl::arb::tests::validate(&vs).unwrap_or_else(|e| panic!("{e}\n{vs}"));
-        crate::gl::arb::tests::validate(&fs).unwrap_or_else(|e| panic!("{e}\n{fs}"));
-        assert!(vs.contains("o.fog = eye.z;"));
-        assert!(fs.contains("abs(vin.fog)"));
+        let vs_off = crate::gl::ffp::vertex(&crate::gl::ffp::VsKey::default());
+        let fs_off = crate::gl::ffp::fragment(&crate::gl::ffp::PsKey::default());
+        crate::gl::arb::tests::validate(&vs_off).unwrap_or_else(|e| panic!("{e}\n{vs_off}"));
+        crate::gl::arb::tests::validate(&fs_off).unwrap_or_else(|e| panic!("{e}\n{fs_off}"));
+        assert!(vs_off.contains("o.fog = 0.0;"));
+        assert!(!fs_off.contains("vin.fog"));
+
+        let vs_on = crate::gl::ffp::vertex(&crate::gl::ffp::VsKey {
+            fog: true,
+            ..Default::default()
+        });
+        let fs_on = crate::gl::ffp::fragment(&crate::gl::ffp::PsKey {
+            fog: 1,
+            ..Default::default()
+        });
+        crate::gl::arb::tests::validate(&vs_on).unwrap_or_else(|e| panic!("{e}\n{vs_on}"));
+        crate::gl::arb::tests::validate(&fs_on).unwrap_or_else(|e| panic!("{e}\n{fs_on}"));
+        assert!(vs_on.contains("o.fog = eye.z;"));
+        assert!(fs_on.contains("abs(vin.fog)"));
     }
 }

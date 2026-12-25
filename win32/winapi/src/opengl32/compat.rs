@@ -203,7 +203,14 @@ pub fn glGetPointerv(ctx: &mut Context, a0: u32, a1: u32) {
             0x808F => f.st.normal_array.ptr,
             0x8090 => f.st.color_array.ptr,
             0x8092 => f.st.texcoord.get(f.st.client_active).map_or(0, |a| a.ptr),
-            _ => 0,
+            _ => {
+                // K29: valid GL 1.1 names (INDEX/EDGE_FLAG/SELECTION/FEEDBACK) not stored on compat.
+                crate::faked::faked!(
+                    "opengl32",
+                    "glGetPointerv index/edge-flag/selection/feedback pointer on compat: returns NULL"
+                );
+                0
+            }
         })
         .unwrap_or(0)
     } else {
@@ -231,24 +238,27 @@ pub fn glGetTexImage(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: 
     crate::faked::faked!("opengl32", "glGetTexImage on GL 1.x front: nothing written");
 }
 
-/// Mesa: main/texparam.c _mesa_GetTexParameterfv (GL 1.1 spec 6.1.3, 5.4: not compiled).
+/// Mesa: main/texparam.c _mesa_GetTexParameterfv (GL 1.1/1.5 spec 6.1.3, 5.4: not compiled).
 #[win32_derive::dllexport]
-pub fn glGetTexParameterfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+pub fn glGetTexParameterfv(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     if !list::outside_begin_end() {
         return;
     }
-    if !matches!(a0, 0x0DE0 | 0x0DE1 | 0x806F | 0x8513) {
+    if crate::gl::active() {
+        // K15: GL 1.5 compat front accepts GL 1.2-1.5 enums and writes the stored values.
+        crate::gl::exports::glGetTexParameterfv(ctx, a0, a1, a2);
+        return;
+    }
+    // GL 1.x front stays strictly GL 1.1.
+    if !matches!(a0, 0x0DE0 | 0x0DE1) {
         return list::error(list::GL_INVALID_ENUM);
     }
-    if !matches!(
-        a1,
-        0x1004 | 0x2800..=0x2803 | 0x8066 | 0x8067 | 0x8072 | 0x813D | 0x84FE
-    ) {
+    if !matches!(a1, 0x1004 | 0x2800..=0x2803 | 0x8066 | 0x8067) {
         return list::error(list::GL_INVALID_ENUM);
     }
     crate::faked::faked!(
         "opengl32",
-        "glGetTexParameterfv: nothing written, the caller reads its own buffer"
+        "glGetTexParameterfv on GL 1.x front: nothing written, the caller reads its own buffer"
     );
 }
 
