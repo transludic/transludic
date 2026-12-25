@@ -142,3 +142,30 @@ fn compiler_setters_are_not_implemented() {
         },
     );
 }
+
+/// Buffers still alive.
+fn live_buffers() -> usize {
+    lock().buffers.len()
+}
+
+/// CompileEffect with a NULL effect out pointer makes no buffer, so none leaks (issues 996,
+/// 1215); with one it hands back the buffer, which Release frees.
+#[test]
+fn compile_effect_without_out_pointer() {
+    in_own_process(
+        concat!(module_path!(), "::compile_effect_without_out_pointer"),
+        || {
+            let mut ctx = setup();
+            let c = &mut ctx;
+            let k = compiler(c);
+            let before = live_buffers();
+            assert_eq!(ID3DXEffectCompiler::CompileEffect(c, k, 0, 0, ERR), S_OK);
+            assert_eq!(live_buffers(), before);
+            assert_eq!(ID3DXEffectCompiler::CompileEffect(c, k, 0, OUT, ERR), S_OK);
+            assert_eq!(live_buffers(), before + 1);
+            let buf = c.memory.read::<u32>(OUT);
+            assert_eq!(ID3DXBuffer::Release(c, buf), 0);
+            assert_eq!(live_buffers(), before);
+        },
+    );
+}

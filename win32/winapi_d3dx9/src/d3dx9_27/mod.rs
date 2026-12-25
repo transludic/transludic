@@ -1522,11 +1522,12 @@ pub mod ID3DXEffectCompiler {
                     "d3dx: CompileEffect {key}: {} bytes compiled at ingest",
                     blob.len()
                 );
-                let buf = match new_buffer(ctx, &blob) {
-                    Ok(b) => b,
-                    Err(hr) => return hr,
-                };
+                // No out pointer (a validation-only call): no buffer, which nothing would free.
                 if effect != 0 {
+                    let buf = match new_buffer(ctx, &blob) {
+                        Ok(b) => b,
+                        Err(hr) => return hr,
+                    };
                     ctx.memory.write::<u32>(effect, buf);
                 }
                 S_OK
@@ -1541,16 +1542,16 @@ pub mod ID3DXEffectCompiler {
                 store::report_miss("ID3DXEffectCompiler::CompileEffect", &key, "fxo");
                 // The game dereferences the buffer without checking: hand it the source, as
                 // before, which D3DXCreateEffect then fails to find compiled.
-                PASSED_THROUGH
-                    .lock()
-                    .unwrap()
-                    .get_or_insert_with(Default::default)
-                    .insert(store::fnv64(&source, store::FNV_SEED));
-                let buf = match new_buffer(ctx, &source) {
-                    Ok(b) => b,
-                    Err(hr) => return hr,
-                };
                 if effect != 0 {
+                    PASSED_THROUGH
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(Default::default)
+                        .insert(store::fnv64(&source, store::FNV_SEED));
+                    let buf = match new_buffer(ctx, &source) {
+                        Ok(b) => b,
+                        Err(hr) => return hr,
+                    };
                     ctx.memory.write::<u32>(effect, buf);
                 }
                 S_OK
