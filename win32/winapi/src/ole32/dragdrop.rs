@@ -206,18 +206,17 @@ fn hit_test_window(ctx: &mut Context, x: i32, y: i32, skip_hwnd: u32) -> u32 {
             steps = steps.saturating_add(1);
             if child != skip
                 && user32::IsWindowVisible(ctx, HWND::from_raw(child))
+                && user32::IsWindowEnabled(ctx, HWND::from_raw(child))
                 && let Some(r) = user32::fullscreen::window_rect(child)
                 && x >= r.left
                 && x < r.right
                 && y >= r.top
                 && y < r.bottom
             {
-                if !user32::IsWindowEnabled(ctx, HWND::from_raw(child)) {
-                    crate::faked::faked!(
-                        "ole32",
-                        "DoDragDrop hit_test_window: disabled window under cursor hit-tested without WM_NCHITTEST/region checks"
-                    );
-                }
+                crate::faked::faked!(
+                    "ole32",
+                    "DoDragDrop hit_test_window: WM_NCHITTEST (HTTRANSPARENT) and window regions not checked"
+                );
                 let inner = walk_children(ctx, child, x, y, skip, depth.saturating_add(1));
                 return if inner != 0 { inner } else { child };
             }
@@ -317,32 +316,34 @@ impl DragSession {
         hr
     }
 
+    /// Invoke a drop target callback (`DragEnter`, `DragOver`, or `Drop`). Returns `None` if
+    /// the target was revoked from `target_hwnd`, or `Some(hr)` with the target's own HRESULT.
     fn invoke_target_effect(
         &self,
         ctx: &mut Context,
         target_hwnd: u32,
         slot: u32,
         args: &[u32],
-    ) -> u32 {
+    ) -> Option<u32> {
         let target = get_drop_target_prop(ctx, target_hwnd);
         if target == 0 {
-            return DRAGDROP_E_NOTREGISTERED;
+            return None;
         }
         guest_method(ctx, target, SLOT_ADDREF, &[]);
         let hr = self.invoke_effect_callback(ctx, target, slot, args);
         guest_method(ctx, target, SLOT_RELEASE, &[]);
-        hr
+        Some(hr)
     }
 
-    fn invoke_target_leave(&self, ctx: &mut Context, target_hwnd: u32) -> u32 {
+    fn invoke_target_leave(&self, ctx: &mut Context, target_hwnd: u32) -> Option<u32> {
         let target = get_drop_target_prop(ctx, target_hwnd);
         if target == 0 {
-            return DRAGDROP_E_NOTREGISTERED;
+            return None;
         }
         guest_method(ctx, target, SLOT_ADDREF, &[]);
         let hr = guest_method(ctx, target, SLOT_DT_DRAGLEAVE, &[]).unwrap_or(E_FAIL);
         guest_method(ctx, target, SLOT_RELEASE, &[]);
-        hr
+        Some(hr)
     }
 
     fn notify_feedback(&self, ctx: &mut Context) {
@@ -383,7 +384,7 @@ impl DragSession {
                     self.effect_out,
                 ],
             );
-            if hr == S_OK {
+            if hr == Some(S_OK) {
                 self.active_target_hwnd = Some(target_hwnd);
             } else {
                 self.hovered_hwnd = 0;
@@ -408,16 +409,17 @@ impl DragSession {
         }
 
         if status == S_OK {
-            if let Some(target_hwnd) = self.active_target_hwnd {
-                let hr = self.invoke_target_effect(
-                    ctx,
-                    target_hwnd,
-                    SLOT_DT_DRAGOVER,
-                    &[key_state, pos.0 as u32, pos.1 as u32, self.effect_out],
-                );
-                if hr == DRAGDROP_E_NOTREGISTERED {
-                    write_u32(ctx, self.effect_out, DROPEFFECT_NONE);
-                }
+            if let Some(target_hwnd) = self.active_target_hwnd
+                && self
+                    .invoke_target_effect(
+                        ctx,
+                        target_hwnd,
+                        SLOT_DT_DRAGOVER,
+                        &[key_state, pos.0 as u32, pos.1 as u32, self.effect_out],
+                    )
+                    .is_none()
+            {
+                write_u32(ctx, self.effect_out, DROPEFFECT_NONE);
             }
             self.notify_feedback(ctx);
             None
@@ -431,24 +433,35 @@ impl DragSession {
         let mut final_hr = status;
         if let Some(target_hwnd) = self.active_target_hwnd.take() {
             let cur_eff = read_u32(ctx, self.effect_out).unwrap_or(DROPEFFECT_NONE);
-            if status == DRAGDROP_S_DROP && cur_eff != DROPEFFECT_NONE {
-                let drop_hr = self.invoke_target_effect(
-                    ctx,
-                    target_hwnd,
-                    SLOT_DT_DROP,
-                    &[
-                        self.data_object,
-                        key_state,
-                        pos.0 as u32,
-                        pos.1 as u32,
-                        self.effect_out,
-                    ],
-                );
-                if drop_hr == DRAGDROP_E_NOTREGISTERED {
+            if status == DRAGDROP_S_DROP {
+                if get_drop_target_prop(ctx, target_hwnd) == 0 {
                     write_u32(ctx, self.effect_out, DROPEFFECT_NONE);
                     final_hr = DRAGDROP_E_NOTREGISTERED;
-                } else if drop_hr & 0x8000_0000 != 0 {
-                    final_hr = drop_hr;
+                } else if cur_eff != DROPEFFECT_NONE {
+                    match self.invoke_target_effect(
+                        ctx,
+                        target_hwnd,
+                        SLOT_DT_DROP,
+                        &[
+                            self.data_object,
+                            key_state,
+                            pos.0 as u32,
+                            pos.1 as u32,
+                            self.effect_out,
+                        ],
+                    ) {
+                        None => {
+                            write_u32(ctx, self.effect_out, DROPEFFECT_NONE);
+                            final_hr = DRAGDROP_E_NOTREGISTERED;
+                        }
+                        Some(drop_hr) if drop_hr & 0x8000_0000 != 0 => {
+                            final_hr = drop_hr;
+                        }
+                        Some(_) => {}
+                    }
+                } else {
+                    self.invoke_target_leave(ctx, target_hwnd);
+                    write_u32(ctx, self.effect_out, DROPEFFECT_NONE);
                 }
             } else {
                 self.invoke_target_leave(ctx, target_hwnd);

@@ -68,12 +68,26 @@ fn string_from_clsid_and_clsid_from_progid() {
             );
             CoTaskMemFree(&mut ctx, s_ptr);
 
-            // CLSIDFromProgID NULL args and unregistered ProgID.
+            // CLSIDFromProgID NULL args, unreadable pointers (X15/M17), and unregistered ProgID.
             let prog = 0x2100u32;
             let clsid_out = 0x2200u32;
             write_wstr(&mut ctx, prog, "NonExistent.ProgID.1");
             assert_eq!(CLSIDFromProgID(&mut ctx, 0, clsid_out), E_INVALIDARG);
             assert_eq!(CLSIDFromProgID(&mut ctx, prog, 0), E_INVALIDARG);
+            // Null-page / unmapped pointers must fail cleanly instead of panicking or reading.
+            assert_eq!(CLSIDFromProgID(&mut ctx, prog, 0x100), E_INVALIDARG);
+            ctx.memory.write::<[u8; 16]>(clsid_out, [0xAA; 16]);
+            assert_eq!(
+                CLSIDFromProgID(&mut ctx, 0x100, clsid_out),
+                CO_E_CLASSSTRING
+            );
+            assert_eq!(ctx.memory.read::<[u8; 16]>(clsid_out), [0; 16]);
+            ctx.memory.write::<[u8; 16]>(clsid_out, [0xBB; 16]);
+            assert_eq!(
+                CLSIDFromProgID(&mut ctx, 0xdead_beef, clsid_out),
+                CO_E_CLASSSTRING
+            );
+            assert_eq!(ctx.memory.read::<[u8; 16]>(clsid_out), [0; 16]);
             ctx.memory.write::<[u8; 16]>(clsid_out, [0xFF; 16]);
             assert_eq!(CLSIDFromProgID(&mut ctx, prog, clsid_out), CO_E_CLASSSTRING);
             assert_eq!(ctx.memory.read::<[u8; 16]>(clsid_out), [0; 16]);
@@ -146,10 +160,98 @@ fn co_lock_object_external_refcounts() {
             assert_eq!(CoLockObjectExternal(&mut ctx, obj, 0, 1), S_OK);
             assert_eq!(*refs.borrow(), 1);
 
-            // M16: unreadable pUnk does not run AddRef and does not increment EXTERNAL_LOCKS.
-            assert_eq!(CoLockObjectExternal(&mut ctx, 0xdead_beef, 1, 1), S_OK);
+            // M16 + X15: unreadable vtable on lock does not run AddRef and must not increment
+            // EXTERNAL_LOCKS. Making the object readable BEFORE unlocking proves no lock was
+            // recorded (if one had been recorded, unlock would now invoke Release).
+            let bad_obj = 0x9700u32;
+            ctx.memory.write::<u32>(bad_obj, 0xdead_beef);
+            assert_eq!(CoLockObjectExternal(&mut ctx, bad_obj, 1, 1), S_OK);
+            assert_eq!(*refs.borrow(), 1);
+            ctx.memory.write::<u32>(bad_obj, vtbl);
+            assert_eq!(CoLockObjectExternal(&mut ctx, bad_obj, 0, 1), S_OK);
+            assert_eq!(
+                *refs.borrow(),
+                1,
+                "unlock must not call Release for a lock whose AddRef failed"
+            );
             CoUninitialize(&mut ctx);
             assert_eq!(*refs.borrow(), 1);
+        },
+    );
+}
+
+#[test]
+fn x8_thread_return_cleans_up_com_and_errorinfo_order() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::x8_thread_return_cleans_up_com_and_errorinfo_order"
+        ),
+        || {
+            use std::sync::{Arc, Mutex};
+
+            let mut ctx = crate::test_util::context_of(0x200_0000);
+            crate::kernel32::init_state(0x40_0000, 0..0);
+            crate::crash::set_context(&ctx);
+            let first = crate::kernel32::first_thread_object(ctx.thread_id);
+            crate::kernel32::lock().objects.add(first);
+            crate::gil::install();
+
+            let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let events_err = Arc::clone(&events);
+            let events_cb = Arc::clone(&events);
+
+            // Track order between apartment external-lock Release and errorinfo teardown (X14).
+            static ORDER_LOG: std::sync::OnceLock<Arc<Mutex<Vec<&'static str>>>> =
+                std::sync::OnceLock::new();
+            let _ = ORDER_LOG.set(events_err);
+            crate::ole32::register_errorinfo_thread_exit(|_ctx| {
+                if let Some(log) = ORDER_LOG.get() {
+                    log.lock().unwrap().push("errorinfo");
+                }
+            });
+
+            let obj = 0x50_0000u32;
+            let vtbl = 0x50_0100u32;
+            ctx.memory.write::<u32>(obj, vtbl);
+            ctx.memory.write::<u32>(vtbl.wrapping_add(4), CALLBACK_1);
+            ctx.memory.write::<u32>(vtbl.wrapping_add(8), CALLBACK_4);
+
+            let (handle, _) = crate::kernel32::lock().create_thread(
+                &mut ctx,
+                "com-return-worker".into(),
+                false,
+                move |ctx| {
+                    let ev = Arc::clone(&events_cb);
+                    ON_CALLBACK.with(|c| {
+                        *c.borrow_mut() = Some(Box::new(move |ctx, addr, _| {
+                            if addr == CALLBACK_1 {
+                                ev.lock().unwrap().push("addref");
+                                ctx.cpu.regs.eax = 2;
+                            } else if addr == CALLBACK_4 {
+                                ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_sub(12);
+                                ev.lock().unwrap().push("release");
+                                ctx.cpu.regs.eax = 1;
+                            }
+                        }));
+                    });
+                    assert_eq!(CoInitialize(ctx, 0), S_OK);
+                    assert_eq!(CoLockObjectExternal(ctx, obj, 1, 1), S_OK);
+                    // Return normally without calling CoUninitialize or ExitThread!
+                },
+            );
+            assert_eq!(
+                crate::kernel32::WaitForSingleObject(&mut ctx, handle, 5000),
+                0
+            );
+            crate::kernel32::CloseHandle(&mut ctx, handle);
+
+            let log = events.lock().unwrap().clone();
+            assert_eq!(
+                log,
+                vec!["addref", "release", "errorinfo"],
+                "normal thread return must release COM locks before errorinfo cleanup"
+            );
         },
     );
 }

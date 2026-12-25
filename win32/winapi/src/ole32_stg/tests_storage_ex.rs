@@ -151,8 +151,36 @@ fn stg_create_and_open_storage_ex_roundtrip() {
             assert_ne!(stg2, 0);
             assert_eq!(IStorage::Release(&mut ctx, stg2), 0);
 
-            // M8: StgOpenStorageEx with non-IStorage riid ignores riid and returns IStorage
-            // (matching Wine), logging a faked! naming the requested interface.
+            // X1: StgOpenStorageEx with an unsupported riid logs via qi_refused, zeroes
+            // *ppObjectOpen, and returns E_NOINTERFACE (matching Microsoft docs and
+            // StgCreateStorageEx, rather than handing back an IStorage as another interface).
+            ctx.memory.write::<u32>(out_addr, 0x1234_5678);
+            assert_eq!(
+                StgOpenStorageEx(
+                    &mut ctx,
+                    name_addr,
+                    STGM_SHARE_EXCLUSIVE | STGM_READWRITE,
+                    STGFMT_STORAGE,
+                    0,
+                    0,
+                    0,
+                    bad_iid_addr,
+                    out_addr,
+                ),
+                E_NOINTERFACE
+            );
+            assert_eq!(ctx.memory.read::<u32>(out_addr), 0);
+            assert!(
+                crate::faked::snapshot()
+                    .iter()
+                    .any(|(_, area, what, _)| *area == "ole32"
+                        && what.contains("StgOpenStorageEx")),
+                "expected qi_refused faked! entry for StgOpenStorageEx unsupported riid"
+            );
+
+            // IID_IUnknown is accepted alongside IID_IStorage.
+            let iunk_iid: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+            ctx.memory.write::<[u8; 16]>(bad_iid_addr, iunk_iid);
             ctx.memory.write::<u32>(out_addr, 0);
             assert_eq!(
                 StgOpenStorageEx(
@@ -171,12 +199,6 @@ fn stg_create_and_open_storage_ex_roundtrip() {
             let stg3 = ctx.memory.read::<u32>(out_addr);
             assert_ne!(stg3, 0);
             assert_eq!(IStorage::Release(&mut ctx, stg3), 0);
-            assert!(
-                crate::faked::snapshot().iter().any(
-                    |(_, area, what, _)| *area == "ole32" && what.contains("StgOpenStorageEx(")
-                ),
-                "expected faked! entry for StgOpenStorageEx non-IStorage riid"
-            );
 
             let _ = std::fs::remove_file(&file_path);
             let _ = std::fs::remove_dir(&dir);

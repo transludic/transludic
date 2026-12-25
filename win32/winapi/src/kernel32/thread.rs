@@ -316,6 +316,7 @@ impl kernel32::State {
                 stop_if_terminated();
                 proc(ctx);
                 let code = return_value(ctx);
+                crate::ole32::thread_exiting(ctx);
                 end_thread(ctx, code);
             })
         });
