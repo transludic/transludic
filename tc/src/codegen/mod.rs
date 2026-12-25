@@ -64,6 +64,8 @@ mod tests_outs16;
 #[cfg(test)]
 mod tests_perf_fix1_p6;
 #[cfg(test)]
+mod tests_perf_fix1_p7;
+#[cfg(test)]
 mod tests_plain_locks;
 #[cfg(test)]
 mod tests_realmode;
