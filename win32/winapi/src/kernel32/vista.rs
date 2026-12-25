@@ -2054,8 +2054,11 @@ fn map_view_internal(
             set_last_error(487); // ERROR_INVALID_ADDRESS
             return (0, 0);
         }
-        drop(k);
+        // Take the shared-memory hold while `kernel32::STATE` is still locked so a concurrent
+        // `CloseHandle` on the last mapping handle cannot release `addr` before the view pins it
+        // (H146). `SHARED` is a leaf mutex and never acquires `kernel32::STATE`.
         shared_hold(addr);
+        drop(k);
         SHARED_VIEWS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2939,5 +2942,72 @@ mod temp_tests {
             assert_eq!(kernel32::last_error(), ERROR_INVALID_PARAMETER);
             let _ = std::fs::remove_dir_all(&root);
         });
+    }
+
+    /// H146: `MapViewOfFile` on a paging-file shared mapping must call `shared_hold` before
+    /// dropping `kernel32::STATE` so a concurrent `CloseHandle` cannot drop the shared mapping's
+    /// last hold between lookup and pinning.
+    #[test]
+    fn h146_map_view_shared_hold_survives_concurrent_close() {
+        crate::test_util::in_own_process_with_env(
+            concat!(
+                module_path!(),
+                "::h146_map_view_shared_hold_survives_concurrent_close"
+            ),
+            &[
+                ("THESEUS_THREADS", "parallel"),
+                ("THESEUS_STRICT_LOCKS", "1"),
+            ],
+            || {
+                use std::sync::{Arc, Barrier};
+
+                let mut ctx = crate::test_util::context_with(0x40_0000);
+                kernel32::init_state(0, 0..0);
+                {
+                    let mut m = kernel32::mappings();
+                    m.set_limit(0x40_0000);
+                    m.reserve(runtime::Mapping {
+                        desc: "test low".into(),
+                        addr: 0,
+                        size: 0x10_0000,
+                        section: false,
+                    });
+                }
+
+                for _ in 0..200 {
+                    let h = CreateFileMappingA(
+                        &mut ctx,
+                        crate::HANDLE::from_raw(u32::MAX), // INVALID_HANDLE_VALUE
+                        0,
+                        0x04, // PAGE_READWRITE
+                        0,
+                        0x1000,
+                        0,
+                    );
+                    assert!(!h.is_null());
+
+                    let barrier = Arc::new(Barrier::new(2));
+                    let b2 = barrier.clone();
+                    let closer = std::thread::spawn(move || {
+                        let mut c2 = crate::test_util::context_with(0x1000);
+                        b2.wait();
+                        assert!(kernel32::CloseHandle(&mut c2, h));
+                    });
+
+                    barrier.wait();
+                    let view = MapViewOfFile(&mut ctx, h, 0x04 | 0x02, 0, 0, 0);
+                    closer.join().unwrap();
+
+                    if view != 0 {
+                        let held = shared().iter().any(|e| holds(e, view) && e.2 >= 1);
+                        assert!(
+                            held,
+                            "H146: mapped shared view {view:#x} lost its SHARED hold during concurrent CloseHandle"
+                        );
+                        assert!(UnmapViewOfFile(&mut ctx, view));
+                    }
+                }
+            },
+        );
     }
 }

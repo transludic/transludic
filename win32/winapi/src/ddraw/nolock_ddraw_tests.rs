@@ -1547,3 +1547,233 @@ fn h102_parallel_fast_atomic_api_lock_uncontended_contended_and_unwind() {
         },
     );
 }
+
+/// H130: A thread doing repeated long locked `ddraw` calls (~500 us work, ~1 us gap) must not
+/// starve another thread trying to acquire `ddraw::api_lock()`.
+#[test]
+fn h130_api_lock_no_starvation_under_long_locked_loop() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h130_api_lock_no_starvation_under_long_locked_loop"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+            use std::time::Instant;
+
+            assert!(crate::gil::parallel());
+            let stop = Arc::new(AtomicBool::new(false));
+            let done = Arc::new(AtomicBool::new(false));
+            let iters = Arc::new(AtomicU64::new(0));
+
+            let wd_done = done.clone();
+            std::thread::spawn(move || {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(15) {
+                    if wd_done.load(Ordering::Acquire) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                eprintln!("H130 watchdog fired after 15s!");
+                std::process::abort();
+            });
+
+            let b_stop = stop.clone();
+            let b_iters = iters.clone();
+            let barger = std::thread::spawn(move || {
+                let end = Instant::now() + Duration::from_secs(3);
+                while !b_stop.load(Ordering::Relaxed) && Instant::now() < end {
+                    let _g = crate::ddraw::api_lock();
+                    let hold_t0 = Instant::now();
+                    while hold_t0.elapsed() < Duration::from_micros(500) {
+                        std::hint::spin_loop();
+                    }
+                    drop(_g);
+                    b_iters.fetch_add(1, Ordering::Relaxed);
+                    let gap_t0 = Instant::now();
+                    while gap_t0.elapsed() < Duration::from_micros(1) {
+                        std::hint::spin_loop();
+                    }
+                }
+            });
+
+            while iters.load(Ordering::Relaxed) < 10 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let t0 = Instant::now();
+            let _g = crate::ddraw::api_lock();
+            let waited = t0.elapsed();
+            drop(_g);
+
+            stop.store(true, Ordering::Relaxed);
+            barger.join().unwrap();
+            done.store(true, Ordering::Release);
+
+            assert!(
+                waited < Duration::from_millis(100),
+                "H130 starvation: waiter waited {waited:?} (barger ran {} iters)",
+                iters.load(Ordering::Relaxed)
+            );
+        },
+    );
+}
+
+/// H135: `ApiLockGuard` must be `!Send` (compile-time check), and `FairLock` rejects non-owner
+/// and double unlocks in debug/test builds.
+#[test]
+fn h135_api_lock_guard_is_not_send() {
+    trait AssertNotSend<A> {
+        fn check() {}
+    }
+    impl<T: ?Sized> AssertNotSend<()> for T {}
+    impl<T: ?Sized + Send> AssertNotSend<u8> for T {}
+    // Fails to compile with ambiguity if `ApiLockGuard` ever implements `Send`.
+    <crate::ddraw::ApiLockGuard as AssertNotSend<_>>::check();
+}
+
+/// H136: A thread that sleeps waiting for `ddraw::api_lock()` is noted in `trace::LAST_CALLS`
+/// with state 1 (waiting) while blocked and restored to state 0 (running) once acquired.
+#[test]
+fn h136_api_lock_wait_is_noted_in_last_calls() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h136_api_lock_wait_is_noted_in_last_calls"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+            ("THESEUS_LAST_CALLS", "1"),
+        ],
+        || {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::time::Instant;
+
+            assert!(crate::gil::parallel());
+            crate::trace::init_from_env();
+
+            let state_of = |tid: u32| -> Option<u32> {
+                crate::trace::LAST_CALLS
+                    .iter()
+                    .find(|s| s.thread.load(Ordering::Relaxed) == tid)
+                    .map(|s| s.state.load(Ordering::Relaxed))
+            };
+
+            let got = Arc::new(AtomicBool::new(false));
+            let release = Arc::new(AtomicBool::new(false));
+            let holder = crate::ddraw::api_lock();
+
+            let g_got = got.clone();
+            let g_rel = release.clone();
+            let waiter = std::thread::spawn(move || {
+                crate::trace::note_call(42, "IDirectDrawSurface::Lock", 0x40_2000);
+                let _g = crate::ddraw::api_lock();
+                g_got.store(true, Ordering::Release);
+                while !g_rel.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+
+            let t0 = Instant::now();
+            while state_of(42) != Some(1) {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(5),
+                    "waiter was not noted as waiting (state={:?})",
+                    state_of(42)
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!got.load(Ordering::Acquire));
+
+            drop(holder);
+            let t1 = Instant::now();
+            while !got.load(Ordering::Acquire) {
+                assert!(t1.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(
+                state_of(42),
+                Some(0),
+                "state must return to 0 after acquire"
+            );
+            release.store(true, Ordering::Release);
+            waiter.join().unwrap();
+        },
+    );
+}
+
+/// H137: Force a waiter to sleep on `ddraw::api_lock()` (word == 2), release, and verify that
+/// `API_LOCK_WAKES` increases and the sleeper wakes within a watchdog timeout.
+#[test]
+fn h137_api_lock_forces_sleep_and_wakeup_with_watchdog() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h137_api_lock_forces_sleep_and_wakeup_with_watchdog"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::time::Instant;
+
+            assert!(crate::gil::parallel());
+            let done = Arc::new(AtomicBool::new(false));
+            let wd_done = done.clone();
+            std::thread::spawn(move || {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(10) {
+                    if wd_done.load(Ordering::Acquire) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                eprintln!("H137 watchdog fired after 10s (lost wakeup in ddraw::API_LOCK)!");
+                std::process::abort();
+            });
+
+            let acquired = Arc::new(AtomicBool::new(false));
+            let holder = crate::ddraw::api_lock();
+            let wakes0 = crate::ddraw::API_LOCK_WAKES.load(Ordering::Relaxed);
+
+            let s_acq = acquired.clone();
+            let sleeper = std::thread::spawn(move || {
+                let _g = crate::ddraw::api_lock();
+                s_acq.store(true, Ordering::Release);
+            });
+
+            // Wait until the sleeper finishes spinning and marks the lock contended (word == 2),
+            // then sleep briefly so it is parked in the kernel wait.
+            let t0 = Instant::now();
+            while !crate::ddraw::api_lock_is_contended() {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(5),
+                    "sleeper never marked ddraw::API_LOCK contended"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            assert!(
+                !acquired.load(Ordering::Acquire),
+                "sleeper must not acquire while holder owns the lock"
+            );
+
+            drop(holder);
+            sleeper.join().unwrap();
+            done.store(true, Ordering::Release);
+
+            assert!(acquired.load(Ordering::Acquire));
+            assert!(
+                crate::ddraw::API_LOCK_WAKES.load(Ordering::Relaxed) > wakes0,
+                "releasing a contended ddraw::API_LOCK must issue at least one wakeup"
+            );
+        },
+    );
+}
