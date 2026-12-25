@@ -3179,6 +3179,7 @@ impl<'a> Fe<'a> {
             // stmxcsr: reads `ctx.cpu.mxcsr` (F7).
             Stmxcsr_m32 => {
                 let a = at(self, 0);
+                self.xmm_used |= MXCSR_USED;
                 let v = self.emit(Op::Stmxcsr);
                 self.store(4, a, v);
             }
@@ -7011,6 +7012,8 @@ pub struct Stats {
 
 /// Stats::xmm's bit for the x87 stack.
 pub const X87_USED: u32 = 1 << 16;
+/// Stats::xmm's bit for MXCSR (copied into `ir::S_MXCSR` for regions that execute `stmxcsr`).
+pub const MXCSR_USED: u32 = 1 << 17;
 
 /// An op after which the code may not run on to the next instruction: a call (the callee may
 /// unwind), a divide error, a fallback, an exit; ends a counted run (`Op::Count`).

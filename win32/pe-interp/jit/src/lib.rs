@@ -2686,6 +2686,11 @@ fn region_imports(
 /// into the state struct (ir::S_XMM, ir::S_MM); with front::X87_USED, the x87 stack and control
 /// word and condition codes (ir::S_FTOP, ir::S_ST, ir::S_FCW, ir::S_FCC).
 fn xmm_in(ctx: &Context, slot: *mut u8, mask: u32) {
+    if mask & front::MXCSR_USED != 0 {
+        unsafe {
+            (slot.add(ir::S_MXCSR as usize) as *mut u32).write(ctx.cpu.mxcsr);
+        }
+    }
     if mask & front::X87_USED != 0 {
         let fpu = &ctx.cpu.fpu;
         unsafe {

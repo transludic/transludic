@@ -143,7 +143,6 @@ impl FPU {
         if self.mmx_mode {
             // MMX instructions alias the x87 register file and reset TOP to 0; hand-over
             // leaves a plain empty x87 stack so a compiled `emms` (no-op) matches FPU::emms.
-            self.st = [0.0; 8];
             self.st_top = 8;
             self.occupied = 0;
             self.ring = false;

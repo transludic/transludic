@@ -1072,7 +1072,9 @@ pub const S_FCWNOTE: u32 = 396;
 /// The return addresses of a chain's open calls (S_SP).
 pub const S_RETS: u32 = 400;
 pub const RETS: u32 = 16;
-pub const STATE_SIZE: u32 = S_RETS + 4 * RETS;
+/// The SSE control/status register (runtime CPU::mxcsr), copied in for regions that run stmxcsr.
+pub const S_MXCSR: u32 = S_RETS + 4 * RETS;
+pub const STATE_SIZE: u32 = (S_MXCSR + 4).next_multiple_of(16);
 
 /// The state struct offset of vector register `r`'s 32-bit lane `lane`: xmm0-7 are 0-7, mm0-7
 /// are 8-15.
