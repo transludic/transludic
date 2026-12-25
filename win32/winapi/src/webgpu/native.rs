@@ -485,6 +485,12 @@ pub fn features() -> Vec<&'static str> {
     with(|p| p.features.clone()).unwrap_or_default()
 }
 
+/// True when the native WebGPU player (EGL/OpenGL 4.5) initialised on this host.
+#[cfg(test)]
+pub(crate) fn available() -> bool {
+    with(|_| ()).is_some()
+}
+
 fn with<R>(f: impl FnOnce(&mut Player) -> R) -> Option<R> {
     PLAYER.with_borrow_mut(|p| {
         if p.is_none() {

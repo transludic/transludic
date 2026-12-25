@@ -379,6 +379,13 @@ pub fn delete_context() -> bool {
     }
 }
 
+/// Tests: drop the global front end so a test running on another thread creates its WebGPU
+/// resources against that thread's `webgpu::native::PLAYER`.
+#[cfg(test)]
+pub(crate) fn drop_front() {
+    *FRONT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// Whether a compat context is live (created and not yet deleted).
 pub fn live() -> bool {
     FRONT

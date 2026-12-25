@@ -2229,7 +2229,7 @@ mod multitexture_tests {
 /// A new compat context, the old ones deleted.
 #[cfg(test)]
 pub(crate) fn fresh() {
-    with(|f| f.contexts = 0);
+    super::drop_front();
     super::create(64, 64);
 }
 

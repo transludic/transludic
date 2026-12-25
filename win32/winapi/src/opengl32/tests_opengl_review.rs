@@ -205,18 +205,34 @@ fn get_error_returns_list_error_without_clearing_gl_error() {
 #[test]
 fn ffp_fragment_swizzles_texs_for_crossbar() {
     let mut pk = crate::gl::ffp::PsKey::default();
-    pk.targets[0] = 1;
-    pk.targets[1] = 1;
+    pk.units[0] = crate::gl::ffp::Unit {
+        target: 1,
+        mode: crate::gl::ffp::ENV_REPLACE,
+        has_rgb: true,
+        has_alpha: true,
+        base: 3, // LUMINANCE
+        ..Default::default()
+    };
+    pk.units[1] = crate::gl::ffp::Unit {
+        target: 1,
+        mode: crate::gl::ffp::ENV_COMBINE,
+        has_rgb: true,
+        has_alpha: true,
+        base: 5, // INTENSITY
+        rgb: (crate::gl::ffp::C_REPLACE, [(4, 0), (0, 0), (0, 0)], 0),
+        alpha: (crate::gl::ffp::C_REPLACE, [(4 + 1, 2), (0, 0), (0, 0)], 0),
+        ..Default::default()
+    };
     let wgsl = crate::gl::ffp::fragment(&pk);
 
-    let s0 = wgsl.find("texs[0] = gl_swizzle_base(");
-    let s1 = wgsl.find("texs[1] = gl_swizzle_base(");
-    let a0 = wgsl.find("prev = gl_apply_unit(texs[0]");
+    let s0 = wgsl.find("let tex0 = vec4f(raw0.rrr, 1.0);");
+    let s1 = wgsl.find("let tex1 = vec4f(raw1.r);");
+    let a0 = wgsl.find("prev = saturate(");
     assert!(
         s0.is_some() && s1.is_some() && a0.is_some(),
         "missing crossbar swizzle in WGSL:\n{wgsl}"
     );
-    assert!(s0 < a0 && s1 < a0, "swizzle must precede gl_apply_unit");
+    assert!(s0 < a0 && s1 < a0, "swizzle must precede unit application");
     #[cfg(not(target_family = "wasm"))]
     {
         crate::gl::arb::tests::validate(&wgsl).unwrap_or_else(|e| panic!("{e}\n{wgsl}"));

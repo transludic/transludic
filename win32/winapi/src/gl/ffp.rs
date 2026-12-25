@@ -7,12 +7,12 @@
 //! Vertex stage: the position by the MVP's rows exactly as an ARB_position_invariant program
 //! computes it; the color from the color array or the current color; per texture unit, its
 //! coordinates from the unit's array (or current value) or its texgen (object linear, eye
-//! linear, sphere map, reflection map, normal map), times the texture matrix. Lighting and fog
-//! aren't modelled (id Tech 4 uses neither).
+//! linear, sphere map, reflection map, normal map), times the texture matrix. Lighting isn't
+//! modelled; fog and clip-plane eye positions are emitted only when enabled in the key.
 //!
-//! Fragment stage: the texture units in order, each with its environment (MODULATE, REPLACE,
+//! Fragment stage: specialised per active texture unit's environment (MODULATE, REPLACE,
 //! DECAL, BLEND, ADD, or ARB_texture_env_combine's functions, operands, sources and scales,
-//! DOT3 included), then the alpha test.
+//! DOT3 ARB and EXT included), optional clip planes, optional fog, then the alpha test.
 
 use std::fmt::Write;
 
@@ -37,6 +37,10 @@ pub struct VsKey {
     pub texgen: [[u8; 4]; UNITS],
     /// Units with a texture matrix that isn't the identity.
     pub tex_matrix: u8,
+    /// Whether fixed-function fog is enabled (passes eye.z in o.fog).
+    pub fog: bool,
+    /// Whether any user clip plane is enabled.
+    pub clip: bool,
 }
 
 /// Where a vertex stage's values sit in its block (vec4s from its base).
@@ -99,23 +103,33 @@ pub fn vertex(k: &VsKey) -> String {
     } else {
         let _ = writeln!(s, "    o.c0 = saturate(D[cb + {VB_COLOR}u]);");
     }
-    // Eye-space position for user clip planes (carried in c1, unused by GL FFP) and texgen.
-    let _ = writeln!(
-        s,
-        "    let eye = vec4f(dot(v0, D[cb + {0}u]), dot(v0, D[cb + {1}u]), dot(v0, D[cb + {2}u]), dot(v0, D[cb + {3}u]));",
-        VB_MODELVIEW,
-        VB_MODELVIEW + 1,
-        VB_MODELVIEW + 2,
-        VB_MODELVIEW + 3
-    );
-    s.push_str("    o.c1 = eye;\n");
-    // Signed eye-space z interpolated across primitives; abs(vin.fog) per fragment avoids
-    // over-fogging primitives straddling the eye plane (GL 1.1 spec 3.9, Mesa #15407).
-    s.push_str("    o.fog = eye.z;\n");
-    // Eye-space normal, when a texgen needs it.
+    // Eye-space position and normal, only when texgen, fog, or clip planes need them.
     let needs = |m: &[u8]| {
         (0..UNITS).any(|u| k.units & (1 << u) != 0 && k.texgen[u].iter().any(|g| m.contains(g)))
     };
+    let need_eye = k.fog || k.clip || needs(&[TG_EYE, TG_SPHERE, TG_REFLECTION, TG_NORMAL]);
+    if need_eye {
+        let _ = writeln!(
+            s,
+            "    let eye = vec4f(dot(v0, D[cb + {0}u]), dot(v0, D[cb + {1}u]), dot(v0, D[cb + {2}u]), dot(v0, D[cb + {3}u]));",
+            VB_MODELVIEW,
+            VB_MODELVIEW + 1,
+            VB_MODELVIEW + 2,
+            VB_MODELVIEW + 3
+        );
+    }
+    if k.clip {
+        s.push_str("    o.c1 = eye;\n");
+    } else {
+        s.push_str("    o.c1 = vec4f(0.0);\n");
+    }
+    // Signed eye-space z interpolated across primitives; abs(vin.fog) per fragment avoids
+    // over-fogging primitives straddling the eye plane (GL 1.1 spec 3.9, Mesa #15407).
+    if k.fog {
+        s.push_str("    o.fog = eye.z;\n");
+    } else {
+        s.push_str("    o.fog = 0.0;\n");
+    }
     if needs(&[TG_SPHERE, TG_REFLECTION, TG_NORMAL]) {
         if has(4) {
             s.push_str("    let nobj = vs_in2.xyz;\n");
@@ -199,8 +213,14 @@ pub const C_ADD: u8 = 2;
 pub const C_ADD_SIGNED: u8 = 3;
 pub const C_INTERPOLATE: u8 = 4;
 pub const C_SUBTRACT: u8 = 5;
+/// GL_DOT3_RGB / GL_DOT3_RGB_ARB (0x86AE): applies GL_RGB_SCALE (Mesa main/ff_fragment_shader.c:643).
 pub const C_DOT3_RGB: u8 = 6;
+/// GL_DOT3_RGBA / GL_DOT3_RGBA_ARB (0x86AF): applies GL_RGB_SCALE to RGB and GL_ALPHA_SCALE to A.
 pub const C_DOT3_RGBA: u8 = 7;
+/// GL_DOT3_RGB_EXT (0x8740): skips GL_RGB_SCALE (Mesa main/ff_fragment_shader.c:643).
+pub const C_DOT3_RGB_EXT: u8 = 8;
+/// GL_DOT3_RGBA_EXT (0x8741): skips both GL_RGB_SCALE and GL_ALPHA_SCALE.
+pub const C_DOT3_RGBA_EXT: u8 = 9;
 
 /// Combine sources: 0 texture, 1 constant, 2 primary color, 3 previous, 4 + n texture n.
 pub const S_TEXTURE: u8 = 0;
@@ -208,10 +228,11 @@ pub const S_CONSTANT: u8 = 1;
 pub const S_PRIMARY: u8 = 2;
 pub const S_PREVIOUS: u8 = 3;
 
-/// One texture unit's runtime texenv/combine configuration (packed into the pixel uniform
-/// block at `PB_UNIT_CFG + u` so changing glTexEnv state never recompiles WGSL or pipelines).
+/// One texture unit's specialised stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct UnitCfg {
+pub struct Unit {
+    /// 0 off, 1 2D, 2 cube, 3 3D.
+    pub target: u8,
     pub mode: u8,
     /// The texture's base format gives color / alpha (GL's texture function tables).
     pub has_rgb: bool,
@@ -220,7 +241,7 @@ pub struct UnitCfg {
     /// color, not as a factor (GL 1.3 spec table 3.23 and ARB_texture_env_add's table).
     pub intensity: bool,
     /// Texture base internal format swizzle for GPU-copied textures (glCopyTexImage2D):
-    /// 0 RGBA, 1 RGB, 2 ALPHA, 3 LUMINANCE, 4 LUMINANCE_ALPHA, 5 INTENSITY.
+    /// 0 RGBA (no swizzle), 1 RGB, 2 ALPHA, 3 LUMINANCE, 4 LUMINANCE_ALPHA, 5 INTENSITY.
     pub base: u8,
     /// Combine: function, (source, operand) x 3, scale (0 1x, 1 2x, 2 4x); rgb then alpha.
     /// Operands: 0 SRC_COLOR, 1 ONE_MINUS_SRC_COLOR, 2 SRC_ALPHA, 3 ONE_MINUS_SRC_ALPHA.
@@ -228,183 +249,63 @@ pub struct UnitCfg {
     pub alpha: (u8, [(u8, u8); 3], u8),
 }
 
-/// The fragment stage's key: only texture target/dimension per unit and alpha test.
-/// Per-unit texenv/combine parameters live in the pixel uniform block (`PB_UNIT_CFG`).
+/// The fragment stage's key: specialised to the enabled state so draws pay only for what is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct PsKey {
-    /// Per unit: 0 off, 1 2D, 2 cube, 3 3D.
-    pub targets: [u8; UNITS],
+    pub units: [Unit; UNITS],
     /// The alpha test as d3d9's FragCommon has it (D3DCMPFUNC, 0 none).
     pub alpha_func: u8,
+    /// Fixed-function fog mode: 0 off, 1 GL_LINEAR, 2 GL_EXP, 3 GL_EXP2.
+    pub fog: u8,
+    /// Whether any user clip plane is enabled.
+    pub clip: bool,
 }
 
 /// The pixel block: d3d9's PS_HEADER rows (row 0 x: alpha reference 0..255, y: clip plane
 /// enable mask; row 1: fog color; row 2: fog mode/end/inv_range/density), then each unit's
-/// environment color (`PB_ENV + u`), then each unit's packed texenv/combine config
-/// (`PB_UNIT_CFG + u`), then eye-space user clip planes 0..5 (`PB_CLIP_PLANES + i`).
+/// environment color (`PB_ENV + u`), and only when `PsKey::clip` is set, eye-space user clip
+/// planes 0..5 (`PB_CLIP_PLANES + i`).
 pub const PB_ENV: u32 = crate::d3d9::wgsl::PS_HEADER;
-pub const PB_UNIT_CFG: u32 = PB_ENV + UNITS as u32;
-pub const PB_CLIP_PLANES: u32 = PB_UNIT_CFG + UNITS as u32;
-pub const PB_SIZE: u32 = PB_CLIP_PLANES + 6;
+pub const PB_SIZE: u32 = PB_ENV + UNITS as u32;
+pub const PB_CLIP_PLANES: u32 = PB_SIZE;
+pub const PB_SIZE_CLIP: u32 = PB_CLIP_PLANES + 6;
 
-/// Pack a unit's texenv/combine parameters into 4 exact small-integer floats for `PB_UNIT_CFG`.
-/// Every packed field fits well within 23-bit mantissa precision (< 2^18), avoiding bitcast or
-/// subnormal issues across WebGPU backends.
-pub fn pack_unit_cfg(u: &UnitCfg) -> [f32; 4] {
-    let meta = u32::from(u.mode & 7)
-        | (u32::from(u.has_rgb) << 3)
-        | (u32::from(u.has_alpha) << 4)
-        | (u32::from(u.intensity) << 5)
-        | (u32::from(u.rgb.0 & 7) << 6)
-        | (u32::from(u.alpha.0 & 7) << 9)
-        | (u32::from(u.base & 7) << 12);
-    let pack_args = |args: [(u8, u8); 3]| -> u32 {
-        let mut out = 0u32;
-        for (i, &(src, op)) in args.iter().enumerate() {
-            let entry = u32::from(src & 15) | (u32::from(op & 3) << 4);
-            out |= entry << i.saturating_mul(6);
-        }
-        out
-    };
-    let rgb_args = pack_args(u.rgb.1);
-    let alpha_args = pack_args(u.alpha.1);
-    let scales = u32::from(u.rgb.2 & 3) | (u32::from(u.alpha.2 & 3) << 2);
-    [
-        meta as f32,
-        rgb_args as f32,
-        alpha_args as f32,
-        scales as f32,
-    ]
+fn operand(src: &str, op: u8, alpha: bool) -> String {
+    match (alpha, op) {
+        (false, 0) => format!("{src}.rgb"),
+        (false, 1) => format!("(vec3f(1.0) - {src}.rgb)"),
+        (false, 2) => format!("vec3f({src}.a)"),
+        (false, _) => format!("vec3f(1.0 - {src}.a)"),
+        (true, 0 | 2) => format!("{src}.a"),
+        (true, _) => format!("(1.0 - {src}.a)"),
+    }
 }
 
-const TEXENV_HELPERS: &str = "
-fn gl_tex_src(code: u32, cur: vec4f, env: vec4f, prim: vec4f, prev: vec4f, texs: array<vec4f, 8>) -> vec4f {
-    switch (code) {
-        case 0u: { return cur; }
-        case 1u: { return env; }
-        case 2u: { return prim; }
-        case 3u: { return prev; }
-        case 4u: { return texs[0]; }
-        case 5u: { return texs[1]; }
-        case 6u: { return texs[2]; }
-        case 7u: { return texs[3]; }
-        case 8u: { return texs[4]; }
-        case 9u: { return texs[5]; }
-        case 10u: { return texs[6]; }
-        default: { return texs[7]; }
+fn combine(f: u8, a: &[String; 3], alpha: bool) -> String {
+    let one = if alpha { "1.0" } else { "vec3f(1.0)" };
+    let half = if alpha { "0.5" } else { "vec3f(0.5)" };
+    match f {
+        C_REPLACE => a[0].clone(),
+        C_MODULATE => format!("{} * {}", a[0], a[1]),
+        C_ADD => format!("{} + {}", a[0], a[1]),
+        C_ADD_SIGNED => format!("{} + {} - {half}", a[0], a[1]),
+        C_INTERPOLATE => format!("{} * {} + {} * ({one} - {})", a[0], a[2], a[1], a[2]),
+        C_SUBTRACT => format!("{} - {}", a[0], a[1]),
+        C_DOT3_RGB | C_DOT3_RGBA | C_DOT3_RGB_EXT | C_DOT3_RGBA_EXT => {
+            let d = format!("4.0 * dot({} - vec3f(0.5), {} - vec3f(0.5))", a[0], a[1]);
+            if alpha { d } else { format!("vec3f({d})") }
+        }
+        _ => a[0].clone(),
     }
 }
-fn gl_op_rgb(s: vec4f, op: u32) -> vec3f {
-    switch (op) {
-        case 0u: { return s.rgb; }
-        case 1u: { return vec3f(1.0) - s.rgb; }
-        case 2u: { return vec3f(s.a); }
-        default: { return vec3f(1.0 - s.a); }
-    }
-}
-fn gl_op_a(s: vec4f, op: u32) -> f32 {
-    if (op == 0u || op == 2u) { return s.a; }
-    return 1.0 - s.a;
-}
-fn gl_comb_rgb(f: u32, a0: vec3f, a1: vec3f, a2: vec3f) -> vec3f {
-    switch (f) {
-        case 0u: { return a0; }
-        case 1u: { return a0 * a1; }
-        case 2u: { return a0 + a1; }
-        case 3u: { return a0 + a1 - vec3f(0.5); }
-        case 4u: { return a0 * a2 + a1 * (vec3f(1.0) - a2); }
-        case 5u: { return a0 - a1; }
-        case 6u, 7u: { return vec3f(4.0 * dot(a0 - vec3f(0.5), a1 - vec3f(0.5))); }
-        default: { return a0; }
-    }
-}
-fn gl_comb_a(f: u32, a0: f32, a1: f32, a2: f32) -> f32 {
-    switch (f) {
-        case 0u: { return a0; }
-        case 1u: { return a0 * a1; }
-        case 2u: { return a0 + a1; }
-        case 3u: { return a0 + a1 - 0.5; }
-        case 4u: { return a0 * a2 + a1 * (1.0 - a2); }
-        case 5u: { return a0 - a1; }
-        default: { return a0; }
-    }
-}
-fn gl_swizzle_base(t_raw: vec4f, cfg: vec4f) -> vec4f {
-    let base = (u32(cfg.x) >> 12u) & 7u;
-    if (base == 1u) { return vec4f(t_raw.rgb, 1.0); }
-    else if (base == 2u) { return vec4f(0.0, 0.0, 0.0, t_raw.a); }
-    else if (base == 3u) { return vec4f(t_raw.rrr, 1.0); }
-    else if (base == 4u) { return vec4f(t_raw.rrr, t_raw.a); }
-    else if (base == 5u) { return vec4f(t_raw.r); }
-    return t_raw;
-}
-fn gl_apply_unit(t: vec4f, env: vec4f, cfg: vec4f, prim: vec4f, prev: vec4f, texs: array<vec4f, 8>) -> vec4f {
-    let um = u32(cfg.x);
-    let mode = um & 7u;
-    let has_rgb = (um & 8u) != 0u;
-    let has_alpha = (um & 16u) != 0u;
-    let intensity = (um & 32u) != 0u;
-    var c = prev.rgb;
-    var a = prev.a;
-    switch (mode) {
-        case 1u: {
-            c = select(prev.rgb, t.rgb, has_rgb);
-            a = select(prev.a, t.a, has_alpha);
-        }
-        case 2u: {
-            c = select(t.rgb, mix(prev.rgb, t.rgb, t.a), has_alpha);
-            a = prev.a;
-        }
-        case 3u: {
-            c = select(prev.rgb, mix(prev.rgb, env.rgb, t.rgb), has_rgb);
-            a = select(select(prev.a, prev.a * t.a, has_alpha), mix(prev.a, env.a, t.a), intensity);
-        }
-        case 4u: {
-            c = select(prev.rgb, prev.rgb + t.rgb, has_rgb);
-            a = select(select(prev.a, prev.a * t.a, has_alpha), prev.a + t.a, intensity);
-        }
-        case 5u: {
-            let fr = (um >> 6u) & 7u;
-            let fa = (um >> 9u) & 7u;
-            let ra = u32(cfg.y);
-            let aa = u32(cfg.z);
-            let sc = u32(cfg.w);
-            let r0 = gl_op_rgb(gl_tex_src(ra & 15u, t, env, prim, prev, texs), (ra >> 4u) & 3u);
-            let r1 = gl_op_rgb(gl_tex_src((ra >> 6u) & 15u, t, env, prim, prev, texs), (ra >> 10u) & 3u);
-            let r2 = gl_op_rgb(gl_tex_src((ra >> 12u) & 15u, t, env, prim, prev, texs), (ra >> 16u) & 3u);
-            let a0 = gl_op_a(gl_tex_src(aa & 15u, t, env, prim, prev, texs), (aa >> 4u) & 3u);
-            let a1 = gl_op_a(gl_tex_src((aa >> 6u) & 15u, t, env, prim, prev, texs), (aa >> 10u) & 3u);
-            let a2 = gl_op_a(gl_tex_src((aa >> 12u) & 15u, t, env, prim, prev, texs), (aa >> 16u) & 3u);
-            let sr = f32(1u << (sc & 3u));
-            let sa = f32(1u << ((sc >> 2u) & 3u));
-            if (fr == 6u || fr == 7u) {
-                c = gl_comb_rgb(fr, r0, r1, r2);
-            } else {
-                c = gl_comb_rgb(fr, r0, r1, r2) * sr;
-            }
-            if (fr == 7u) {
-                a = c.x;
-            } else {
-                a = gl_comb_a(fa, a0, a1, a2) * sa;
-            }
-        }
-        default: {
-            c = select(prev.rgb, prev.rgb * t.rgb, has_rgb);
-            a = select(prev.a, prev.a * t.a, has_alpha);
-        }
-    }
-    return saturate(vec4f(c, a));
-}
-";
 
-/// The fixed-function fragment stage.
+/// The fixed-function fragment stage (specialised per state key).
 pub fn fragment(k: &PsKey) -> String {
     let mut s = String::from("diagnostic(off, derivative_uniformity);\n");
     s.push_str(crate::d3d9::wgsl::BINDINGS);
     s.push_str(crate::d3d9::wgsl::VOUT_GL);
-    let any_tex = k.targets.iter().any(|&t| t != 0);
-    for (n, &target) in k.targets.iter().enumerate() {
-        let t = match target {
+    for (n, u) in k.units.iter().enumerate() {
+        let t = match u.target {
             1 => "texture_2d<f32>",
             2 => "texture_cube<f32>",
             3 => "texture_3d<f32>",
@@ -417,69 +318,196 @@ pub fn fragment(k: &PsKey) -> String {
             2 * n + 1
         );
     }
-    if any_tex {
-        s.push_str(TEXENV_HELPERS);
-    }
     s.push_str(
         "@fragment\nfn main(vin: VOut) -> @location(0) vec4f {\n    let pb = HD[vin.did].y;\n",
     );
-    // User clip planes (GL 1.1 spec 2.11): eye-space position in vin.c1, mask in D[pb].y.
-    let _ = writeln!(
-        s,
-        "    let cm = u32(D[pb].y);\n    if (cm != 0u) {{\n        for (var ci = 0u; ci < 6u; ci = ci + 1u) {{\n            if ((cm & (1u << ci)) != 0u && dot(vin.c1, D[pb + {PB_CLIP_PLANES}u + ci]) < 0.0) {{ discard; }}\n        }}\n    }}"
-    );
+    if k.clip {
+        // User clip planes (GL 1.1 spec 2.11): eye-space position in vin.c1, mask in D[pb].y.
+        let _ = writeln!(
+            s,
+            "    let cm = u32(D[pb].y);\n    for (var ci = 0u; ci < 6u; ci = ci + 1u) {{\n        if ((cm & (1u << ci)) != 0u && dot(vin.c1, D[pb + {PB_CLIP_PLANES}u + ci]) < 0.0) {{ discard; }}\n    }}"
+        );
+    }
     s.push_str("    let prim = vin.c0;\n    var prev = vin.c0;\n");
-    if any_tex {
-        let tc = [
-            "vin.t0", "vin.t1", "vin.t2", "vin.t3", "vin.t4", "vin.t5", "vin.t6", "vin.t7",
-        ];
-        s.push_str("    var texs = array<vec4f, 8>(vec4f(0.0, 0.0, 0.0, 1.0), vec4f(0.0, 0.0, 0.0, 1.0), vec4f(0.0, 0.0, 0.0, 1.0), vec4f(0.0, 0.0, 0.0, 1.0), vec4f(0.0, 0.0, 0.0, 1.0), vec4f(0.0, 0.0, 0.0, 1.0), vec4f(0.0, 0.0, 0.0, 1.0), vec4f(0.0, 0.0, 0.0, 1.0));\n");
-        // Samples first (uniform control flow), base-format swizzled into texs[n] so crossbar
-        // sources (GL_TEXTURE0..GL_TEXTURE7) see each unit's effective base internal format.
-        for (n, &target) in k.targets.iter().enumerate() {
-            let e = match target {
-                1 => format!("textureSample(T{n}, S{n}, {0}.xy / {0}.w)", tc[n]),
-                2 => format!("textureSample(T{n}, S{n}, {}.xyz)", tc[n]),
-                3 => format!("textureSample(T{n}, S{n}, {0}.xyz / {0}.w)", tc[n]),
-                _ => continue,
-            };
-            let _ = writeln!(
-                s,
-                "    texs[{n}] = gl_swizzle_base({e}, D[pb + {}u]);",
-                PB_UNIT_CFG.saturating_add(n as u32)
-            );
-        }
-        for (n, &target) in k.targets.iter().enumerate() {
-            if target == 0 {
-                continue;
+    let tc = [
+        "vin.t0", "vin.t1", "vin.t2", "vin.t3", "vin.t4", "vin.t5", "vin.t6", "vin.t7",
+    ];
+    // Samples first (uniform control flow), base-format swizzled when needed so crossbar
+    // sources (GL_TEXTURE0..GL_TEXTURE7) see each unit's effective base internal format.
+    for (n, u) in k.units.iter().enumerate() {
+        let e = match u.target {
+            1 => format!("textureSample(T{n}, S{n}, {0}.xy / {0}.w)", tc[n]),
+            2 => format!("textureSample(T{n}, S{n}, {}.xyz)", tc[n]),
+            3 => format!("textureSample(T{n}, S{n}, {0}.xyz / {0}.w)", tc[n]),
+            _ => continue,
+        };
+        match u.base {
+            1 => {
+                let _ = writeln!(
+                    s,
+                    "    let raw{n} = {e};\n    let tex{n} = vec4f(raw{n}.rgb, 1.0);"
+                );
             }
-            let _ = writeln!(
-                s,
-                "    prev = gl_apply_unit(texs[{n}], D[pb + {}u], D[pb + {}u], prim, prev, texs);",
-                PB_ENV.saturating_add(n as u32),
-                PB_UNIT_CFG.saturating_add(n as u32)
-            );
+            2 => {
+                let _ = writeln!(
+                    s,
+                    "    let raw{n} = {e};\n    let tex{n} = vec4f(0.0, 0.0, 0.0, raw{n}.a);"
+                );
+            }
+            3 => {
+                let _ = writeln!(
+                    s,
+                    "    let raw{n} = {e};\n    let tex{n} = vec4f(raw{n}.rrr, 1.0);"
+                );
+            }
+            4 => {
+                let _ = writeln!(
+                    s,
+                    "    let raw{n} = {e};\n    let tex{n} = vec4f(raw{n}.rrr, raw{n}.a);"
+                );
+            }
+            5 => {
+                let _ = writeln!(
+                    s,
+                    "    let raw{n} = {e};\n    let tex{n} = vec4f(raw{n}.r);"
+                );
+            }
+            _ => {
+                let _ = writeln!(s, "    let tex{n} = {e};");
+            }
         }
     }
+    for (n, u) in k.units.iter().enumerate() {
+        if u.target == 0 {
+            continue;
+        }
+        let t = format!("tex{n}");
+        let env = format!("D[pb + {}u]", PB_ENV.saturating_add(n as u32));
+        let (c, a) = match u.mode {
+            ENV_REPLACE => (
+                if u.has_rgb {
+                    format!("{t}.rgb")
+                } else {
+                    "prev.rgb".into()
+                },
+                if u.has_alpha {
+                    format!("{t}.a")
+                } else {
+                    "prev.a".into()
+                },
+            ),
+            ENV_DECAL => (
+                if u.has_alpha {
+                    format!("mix(prev.rgb, {t}.rgb, {t}.a)")
+                } else {
+                    format!("{t}.rgb")
+                },
+                "prev.a".into(),
+            ),
+            ENV_BLEND => (
+                if u.has_rgb {
+                    format!("mix(prev.rgb, {env}.rgb, {t}.rgb)")
+                } else {
+                    "prev.rgb".into()
+                },
+                // GL 1.3 spec table 3.23, GL_BLEND: Av = Af * At for ALPHA, LUMINANCE_ALPHA
+                // and RGBA; Av = Af * (1 - It) + Ac * It for INTENSITY.
+                if u.intensity {
+                    format!("mix(prev.a, {env}.a, {t}.a)")
+                } else if u.has_alpha {
+                    format!("prev.a * {t}.a")
+                } else {
+                    "prev.a".into()
+                },
+            ),
+            ENV_ADD => (
+                if u.has_rgb {
+                    format!("prev.rgb + {t}.rgb")
+                } else {
+                    "prev.rgb".into()
+                },
+                // ARB_texture_env_add (GL 1.3 table 3.23), GL_ADD: Av = Af * At, but Af + It
+                // for INTENSITY.
+                if u.intensity {
+                    format!("prev.a + {t}.a")
+                } else if u.has_alpha {
+                    format!("prev.a * {t}.a")
+                } else {
+                    "prev.a".into()
+                },
+            ),
+            ENV_COMBINE => {
+                let src = |x: u8| -> String {
+                    match x {
+                        S_TEXTURE => t.clone(),
+                        S_CONSTANT => env.clone(),
+                        S_PRIMARY => "prim".into(),
+                        S_PREVIOUS => "prev".into(),
+                        n => {
+                            let idx = (n.saturating_sub(4) as usize).min(UNITS - 1);
+                            if k.units.get(idx).is_some_and(|u| u.target != 0) {
+                                format!("tex{idx}")
+                            } else {
+                                "vec4f(0.0, 0.0, 0.0, 1.0)".into()
+                            }
+                        }
+                    }
+                };
+                let (fr, ar, sr) = u.rgb;
+                let (fa, aa, sa) = u.alpha;
+                let argr: [String; 3] =
+                    std::array::from_fn(|i| operand(&src(ar[i].0), ar[i].1, false));
+                let arga: [String; 3] =
+                    std::array::from_fn(|i| operand(&src(aa[i].0), aa[i].1, true));
+                let scale = |s: u8| match s {
+                    1 => " * 2.0",
+                    2 => " * 4.0",
+                    _ => "",
+                };
+                // Mesa: main/ff_fragment_shader.c:643 — ARB/core DOT3 applies GL_RGB_SCALE
+                // (and GL_ALPHA_SCALE for DOT3_RGBA); only EXT DOT3 skips scaling.
+                let c = if matches!(fr, C_DOT3_RGB_EXT | C_DOT3_RGBA_EXT) {
+                    format!("({})", combine(fr, &argr, false))
+                } else {
+                    format!("({}){}", combine(fr, &argr, false), scale(sr))
+                };
+                let a = match fr {
+                    C_DOT3_RGBA => format!("({}){}", combine(fr, &argr, true), scale(sa)),
+                    C_DOT3_RGBA_EXT => format!("({})", combine(fr, &argr, true)),
+                    _ => format!("({}){}", combine(fa, &arga, true), scale(sa)),
+                };
+                (c, a)
+            }
+            // MODULATE
+            _ => (
+                if u.has_rgb {
+                    format!("prev.rgb * {t}.rgb")
+                } else {
+                    "prev.rgb".into()
+                },
+                if u.has_alpha {
+                    format!("prev.a * {t}.a")
+                } else {
+                    "prev.a".into()
+                },
+            ),
+        };
+        let _ = writeln!(s, "    prev = saturate(vec4f({c}, {a}));");
+    }
     s.push_str("    var c = prev;\n");
-    // Fixed-function fog (GL 1.1 spec 3.9): blends RGB (not alpha) before alpha test using
-    // |z_eye| = abs(vin.fog). D[pb + 1u] = fog color; D[pb + 2u] = (mode, end, inv_range, density).
-    s.push_str(
-        "    let fm = u32(D[pb + 2u].x);\n\
-         if (fm != 0u) {\n\
-             let fz = abs(vin.fog);\n\
-             var ff = 1.0;\n\
-             if (fm == 1u) {\n\
-                 ff = (D[pb + 2u].y - fz) * D[pb + 2u].z;\n\
-             } else if (fm == 2u) {\n\
-                 ff = exp(-D[pb + 2u].w * fz);\n\
-             } else {\n\
-                 let fd = D[pb + 2u].w * fz;\n\
-                 ff = exp(-(fd * fd));\n\
-             }\n\
-             c = vec4f(mix(D[pb + 1u].rgb, c.rgb, saturate(ff)), c.a);\n\
-         }\n",
-    );
+    if k.fog != 0 {
+        // Fixed-function fog (GL 1.1 spec 3.9): blends RGB (not alpha) before alpha test using
+        // |z_eye| = abs(vin.fog). D[pb + 1u] = fog color; D[pb + 2u] = (mode, end, inv_range, density).
+        let f = match k.fog {
+            1 => "(D[pb + 2u].y - abs(vin.fog)) * D[pb + 2u].z",
+            2 => "exp(-D[pb + 2u].w * abs(vin.fog))",
+            _ => "exp(-(D[pb + 2u].w * abs(vin.fog)) * (D[pb + 2u].w * abs(vin.fog)))",
+        };
+        let _ = writeln!(
+            s,
+            "    c = vec4f(mix(D[pb + 1u].rgb, c.rgb, saturate({f})), c.a);"
+        );
+    }
     crate::d3d9::wgsl::frag_epilogue(
         &mut s,
         crate::d3d9::glsl::FragCommon {
@@ -513,40 +541,90 @@ mod tests {
             alpha_func: 5,
             ..Default::default()
         };
-        pk.targets[0] = 1;
-        pk.targets[1] = 2;
-        pk.targets[2] = 3;
+        pk.units[0] = Unit {
+            target: 1,
+            mode: ENV_MODULATE,
+            has_rgb: true,
+            has_alpha: true,
+            ..Default::default()
+        };
+        pk.units[1] = Unit {
+            target: 2,
+            mode: ENV_COMBINE,
+            has_rgb: true,
+            has_alpha: true,
+            rgb: (C_INTERPOLATE, [(0, 0), (3, 1), (2, 2)], 1),
+            alpha: (C_MODULATE, [(0, 2), (2, 3), (0, 0)], 0),
+            ..Default::default()
+        };
+        pk.units[2] = Unit {
+            target: 1,
+            mode: ENV_COMBINE,
+            has_rgb: true,
+            has_alpha: false,
+            rgb: (C_DOT3_RGBA, [(3, 0), (0, 0), (0, 0)], 1),
+            alpha: (C_REPLACE, [(3, 2), (0, 0), (0, 0)], 2),
+            ..Default::default()
+        };
         let f = fragment(&pk);
         crate::gl::arb::tests::validate(&f).unwrap_or_else(|e| panic!("{e}\n{f}"));
     }
 
     #[test]
-    fn intensity_blend_and_add_alpha() {
-        // GL 1.3 spec table 3.23: pack_unit_cfg encodes the intensity bit and mode cleanly,
-        // and the generated WGSL evaluates INTENSITY differently for BLEND/ADD vs RGBA.
+    fn plain_modulate_has_no_switches_clip_or_fog() {
         let mut pk = PsKey::default();
-        pk.targets[0] = 1;
+        pk.units[0] = Unit {
+            target: 1,
+            mode: ENV_MODULATE,
+            has_rgb: true,
+            has_alpha: true,
+            ..Default::default()
+        };
         let f = fragment(&pk);
         crate::gl::arb::tests::validate(&f).unwrap_or_else(|e| panic!("{e}\n{f}"));
-        assert!(f.contains("mix(prev.a, env.a, t.a)"), "{f}");
-        assert!(f.contains("prev.a + t.a"), "{f}");
-        let packed_i = pack_unit_cfg(&UnitCfg {
-            mode: ENV_BLEND,
-            has_rgb: true,
-            has_alpha: true,
-            intensity: true,
-            ..Default::default()
-        });
-        let packed_rgba = pack_unit_cfg(&UnitCfg {
-            mode: ENV_BLEND,
-            has_rgb: true,
-            has_alpha: true,
-            intensity: false,
-            ..Default::default()
-        });
-        assert_ne!(packed_i[0], packed_rgba[0]);
-        assert_eq!((packed_i[0] as u32) & 32, 32);
-        assert_eq!((packed_rgba[0] as u32) & 32, 0);
+        assert!(
+            f.contains("prev = saturate(vec4f(prev.rgb * tex0.rgb, prev.a * tex0.a));"),
+            "{f}"
+        );
+        assert!(!f.contains("switch"), "{f}");
+        assert!(!f.contains("discard"), "{f}");
+        assert!(!f.contains("vin.fog"), "{f}");
+        assert!(!f.contains("vin.c1"), "{f}");
+    }
+
+    #[test]
+    fn intensity_blend_and_add_alpha() {
+        let unit = |mode, intensity| {
+            let mut pk = PsKey::default();
+            pk.units[0] = Unit {
+                target: 1,
+                mode,
+                has_rgb: true,
+                has_alpha: true,
+                intensity,
+                ..Default::default()
+            };
+            let f = fragment(&pk);
+            crate::gl::arb::tests::validate(&f).unwrap_or_else(|e| panic!("{e}\n{f}"));
+            f.lines()
+                .find(|l| l.contains("prev = saturate"))
+                .unwrap_or_default()
+                .to_string()
+        };
+        let env = format!("D[pb + {}u]", PB_ENV);
+        let blend_i = unit(ENV_BLEND, true);
+        assert!(
+            blend_i.contains(&format!("mix(prev.a, {env}.a, tex0.a)")),
+            "{blend_i}"
+        );
+        let blend_rgba = unit(ENV_BLEND, false);
+        assert!(blend_rgba.contains(", prev.a * tex0.a)"), "{blend_rgba}");
+        let add_i = unit(ENV_ADD, true);
+        assert!(add_i.contains(", prev.a + tex0.a)"), "{add_i}");
+        let add_rgba = unit(ENV_ADD, false);
+        assert!(add_rgba.contains(", prev.a * tex0.a)"), "{add_rgba}");
+        assert!(unit(ENV_REPLACE, true).contains(", tex0.a)"));
+        assert!(unit(ENV_MODULATE, true).contains(", prev.a * tex0.a)"));
     }
 }
 

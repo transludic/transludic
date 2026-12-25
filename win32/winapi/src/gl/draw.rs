@@ -686,7 +686,13 @@ impl Front {
             alpha_func: alpha_code(&self.st),
             ..Default::default()
         };
-        pk_fs.targets[0] = 1;
+        pk_fs.units[0] = ffp::Unit {
+            target: 1,
+            mode: ffp::ENV_REPLACE,
+            has_rgb: true,
+            has_alpha: true,
+            ..Default::default()
+        };
         let fs_key = ModKey::FfpFs(pk_fs);
         let Some(vsm) = self.module(vs_key) else {
             return;
@@ -882,15 +888,6 @@ impl Front {
         if let Some(s) = pb.get_mut(0) {
             *s = bits4([(self.st.alpha_ref.clamp(0.0, 1.0) * 255.0), 0.0, 0.0, 0.0]);
         }
-        if let Some(s) = pb.get_mut(ffp::PB_UNIT_CFG as usize) {
-            *s = bits4(ffp::pack_unit_cfg(&ffp::UnitCfg {
-                mode: ffp::ENV_REPLACE,
-                has_rgb: true,
-                has_alpha: true,
-                intensity: false,
-                ..Default::default()
-            }));
-        }
         let vbase = self.core.block(vb, true);
         let pbase = self.core.block(pb, false);
         let did = self.core.hd.len() as u32;
@@ -1030,14 +1027,25 @@ impl Front {
         Some((tex, view, s))
     }
 
-    /// The fixed-function fragment key, per-unit texenv configs (for the uniform block),
-    /// and its textures (per unit: slot, dimension, view, sampler, texture).
-    fn ffp_fragment(&mut self) -> (ffp::PsKey, [ffp::UnitCfg; UNITS], Vec<(u8, u8, H, H, H)>) {
+    /// The fixed-function fragment key and its textures (per unit: slot, dimension, view,
+    /// sampler, texture).
+    fn ffp_fragment(&mut self, clip: bool) -> (ffp::PsKey, Vec<(u8, u8, H, H, H)>) {
+        let fog = if self.st.fog {
+            match self.st.fog_mode {
+                0x2601 => 1, // GL_LINEAR
+                0x0800 => 2, // GL_EXP
+                0x0801 => 3, // GL_EXP2
+                _ => 0,
+            }
+        } else {
+            0
+        };
         let mut k = ffp::PsKey {
             alpha_func: alpha_code(&self.st),
+            fog,
+            clip,
             ..Default::default()
         };
-        let mut cfgs = [ffp::UnitCfg::default(); UNITS];
         let mut texs = Vec::new();
         for u in 0..UNITS {
             let en = self.st.units[u].enabled;
@@ -1072,8 +1080,10 @@ impl Front {
                 0x8574 => ffp::C_ADD_SIGNED,
                 0x8575 => ffp::C_INTERPOLATE,
                 0x84E7 => ffp::C_SUBTRACT,
-                0x86AE | 0x8740 => ffp::C_DOT3_RGB,
-                0x86AF | 0x8741 => ffp::C_DOT3_RGBA,
+                0x86AE => ffp::C_DOT3_RGB,
+                0x86AF => ffp::C_DOT3_RGBA,
+                0x8740 => ffp::C_DOT3_RGB_EXT,
+                0x8741 => ffp::C_DOT3_RGBA_EXT,
                 _ => ffp::C_MODULATE,
             };
             let src = |s: u32| match s {
@@ -1102,11 +1112,9 @@ impl Front {
                 Base::LuminanceAlpha => 4,
                 Base::Intensity => 5,
             };
-            if let Some(t) = k.targets.get_mut(u) {
-                *t = [1, 2, 3].get(slot).copied().unwrap_or(1);
-            }
-            if let Some(c) = cfgs.get_mut(u) {
-                *c = ffp::UnitCfg {
+            if let Some(unit) = k.units.get_mut(u) {
+                *unit = ffp::Unit {
+                    target: [1, 2, 3].get(slot).copied().unwrap_or(1),
                     mode,
                     has_rgb: base.has_rgb(),
                     has_alpha: base.has_alpha(),
@@ -1126,7 +1134,7 @@ impl Front {
             }
             texs.push((u as u8, slot as u8, view, samp, tex));
         }
-        (k, cfgs, texs)
+        (k, texs)
     }
 
     fn module(&mut self, key: ModKey) -> Option<&Module> {
@@ -1152,7 +1160,11 @@ impl Front {
                     ffp::fragment(k),
                     0,
                     ffp::PB_ENV,
-                    ffp::PB_SIZE,
+                    if k.clip {
+                        ffp::PB_SIZE_CLIP
+                    } else {
+                        ffp::PB_SIZE
+                    },
                     "gl ffp fs".to_string(),
                 )),
                 ModKey::ArbVs(name, _, present) => {
@@ -1454,7 +1466,12 @@ impl Front {
             // An enabled program that didn't translate: GL would raise INVALID_OPERATION.
             return;
         }
-        let (fs_key, ffp_cfgs, ftex) = match fp {
+        let frag_clip_mask = if !self.skip_clip {
+            self.st.clip_mask
+        } else {
+            0
+        };
+        let (fs_key, ftex) = match fp {
             Some(p) => {
                 let prog = self.programs[&p].parsed.as_ref().unwrap();
                 let ver = self.programs[&p].version;
@@ -1476,15 +1493,11 @@ impl Front {
                     };
                     ftex.push((u, slot as u8, view, samp, tex));
                 }
-                (
-                    ModKey::ArbFs(p, ver, alpha_code(&self.st)),
-                    [ffp::UnitCfg::default(); UNITS],
-                    ftex,
-                )
+                (ModKey::ArbFs(p, ver, alpha_code(&self.st)), ftex)
             }
             None => {
-                let (k, cfgs, t) = self.ffp_fragment();
-                (ModKey::FfpFs(k), cfgs, t)
+                let (k, t) = self.ffp_fragment(frag_clip_mask != 0);
+                (ModKey::FfpFs(k), t)
             }
         };
         // Inputs: (location, source).
@@ -1521,17 +1534,17 @@ impl Front {
                 ModKey::ArbVs(p, ver, present)
             }
             None => {
-                let mut k = ffp::VsKey::default();
-                let fk = match &fs_key {
-                    ModKey::FfpFs(f) => Some(*f),
-                    _ => None,
+                let mut k = ffp::VsKey {
+                    fog: self.st.fog,
+                    clip: frag_clip_mask != 0,
+                    ..Default::default()
                 };
                 // Units whose coordinates the fragment stage reads.
                 let mut units = 0u8;
                 match &fs_key {
                     ModKey::FfpFs(f) => {
                         for u in 0..UNITS {
-                            if f.targets.get(u).copied().unwrap_or(0) != 0 {
+                            if f.units.get(u).is_some_and(|unit| unit.target != 0) {
                                 units |= 1 << u;
                             }
                         }
@@ -1541,7 +1554,6 @@ impl Front {
                         units = 0xff;
                     }
                 }
-                let _ = fk;
                 k.units = units;
                 let mut normal_needed = false;
                 for u in 0..UNITS {
@@ -1967,11 +1979,6 @@ impl Front {
             }
             _ => {}
         }
-        let frag_clip_mask = if !self.skip_clip {
-            self.st.clip_mask
-        } else {
-            0
-        };
         let mut pb = vec![[0u32; 4]; fs_size.max(wgsl::PS_HEADER) as usize];
         if let Some(r) = pb.get_mut(0) {
             *r = bits4([
@@ -2002,7 +2009,7 @@ impl Front {
             }
         }
         match &fs_key {
-            ModKey::FfpFs(_) => {
+            ModKey::FfpFs(pk) => {
                 for u in 0..UNITS {
                     if let (Some(r), Some(unit)) = (
                         pb.get_mut((ffp::PB_ENV as usize).saturating_add(u)),
@@ -2010,14 +2017,8 @@ impl Front {
                     ) {
                         *r = bits4(unit.env.color);
                     }
-                    if let (Some(r), Some(cfg)) = (
-                        pb.get_mut((ffp::PB_UNIT_CFG as usize).saturating_add(u)),
-                        ffp_cfgs.get(u),
-                    ) {
-                        *r = bits4(ffp::pack_unit_cfg(cfg));
-                    }
                 }
-                if self.st.clip_mask != 0 {
+                if pk.clip {
                     for i in 0..6 {
                         if let (Some(r), Some(pl)) = (
                             pb.get_mut((ffp::PB_CLIP_PLANES as usize).saturating_add(i)),
