@@ -2325,19 +2325,12 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     true
 }
 
-/// Unlink a FILE_FLAG_DELETE_ON_CLOSE file once its last file and mapping references are closed.
+/// Unlink a FILE_FLAG_DELETE_ON_CLOSE file once its last file and mapping references are closed,
+/// using wide::delete_file's overlay removal path so any underlying real copy is removed too.
 // Wine: server/fd.c inode_destroy, unlink_closed_fd
 fn run_delete_on_close(real: &std::path::Path, path: &std::path::Path) {
-    let in_overlay = overlay().is_some_and(|ov| path.starts_with(ov));
-    if !in_overlay {
-        let _ = host::fs::remove_file(path);
-    }
-    if let Some(ov) = overlay()
-        && shadow(ov, initial_cwd(), real).is_some()
-    {
-        super::whiteout::add(initial_cwd(), real);
-    }
-    super::wide::set_read_only(path, false);
+    let ov_shadow = overlay().and_then(|ov| shadow(ov, initial_cwd(), real));
+    let _ = super::wide::unlink_resolved(real, ov_shadow.as_deref(), path);
     super::change::notify(path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
 }
 

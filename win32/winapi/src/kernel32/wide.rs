@@ -163,6 +163,26 @@ pub(crate) fn rename_read_only(src: &std::path::Path, dst: &std::path::Path) {
     }
 }
 
+/// Remove a resolved file: when shadowed by THESEUS_OVERLAY, leave the shared overlay untouched,
+/// remove any underlying real copy, add a whiteout, and clear read-only on both; otherwise unlink
+/// `opened_path` and clear read-only.
+pub(super) fn unlink_resolved(
+    real: &std::path::Path,
+    overlay_path: Option<&std::path::Path>,
+    opened_path: &std::path::Path,
+) -> std::io::Result<()> {
+    if let Some(ov) = overlay_path {
+        remove_if_there(real)?;
+        super::whiteout::add(super::file::c_root(), real);
+        set_read_only(ov, false);
+        set_read_only(real, false);
+        return Ok(());
+    }
+    host::fs::remove_file(opened_path)?;
+    set_read_only(opened_path, false);
+    Ok(())
+}
+
 /// DeleteFile of `path`: ERROR_ACCESS_DENIED for a read-only file (Wine: the server refuses
 /// to unlink a file whose Unix mode has no write bit, STATUS_CANNOT_DELETE; kernel32 tests
 /// file.c 342-348), else the host's answer; a deleted file is no longer read-only. msvcrt's
@@ -185,18 +205,14 @@ pub(crate) fn delete_file(name: &str) -> std::io::Result<std::path::PathBuf> {
         if read_only_attr(&ov) != 0 || read_only_attr(&site.real) != 0 {
             return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         }
-        remove_if_there(&site.real)?;
-        super::whiteout::add(super::file::c_root(), &site.real);
-        set_read_only(&ov, false);
-        set_read_only(&site.real, false);
+        unlink_resolved(&site.real, Some(&ov), &ov)?;
         return Ok(ov);
     }
     let path = resolve_path(name);
     if read_only_attr(&path) != 0 {
         return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
     }
-    host::fs::remove_file(&path)?;
-    set_read_only(&path, false);
+    unlink_resolved(&site.real, None, &path)?;
     Ok(path)
 }
 
