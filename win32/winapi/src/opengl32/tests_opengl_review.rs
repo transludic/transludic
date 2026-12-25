@@ -385,14 +385,101 @@ fn k15_k21_k22_k28_k29_k31_compat_validation_and_faked_sites() {
     glFogi(&mut ctx, 0x8450, 0x1234);
     assert_eq!(glGetError(&mut ctx), list::GL_INVALID_ENUM);
 
-    // K28: compat context bound on thread 1 refuses wglMakeCurrent/wglDeleteContext from thread 2.
+    // Y2 (replaces K28 on compat): two compat contexts on two threads succeed on
+    // wglMakeCurrent and wglDeleteContext, logging `faked!` when both threads hold it at once.
+    crate::gl::create(64, 64);
     ctx.thread_id = 1;
     assert!(wglMakeCurrent(&mut ctx, 1, HGLRC));
     ctx.thread_id = 2;
-    assert!(!wglMakeCurrent(&mut ctx, 1, HGLRC));
-    assert_eq!(crate::kernel32::last_error(), 170); // ERROR_BUSY
-    assert!(!wglDeleteContext(&mut ctx, HGLRC));
-    assert_eq!(crate::kernel32::last_error(), 170); // ERROR_BUSY
+    assert!(
+        wglMakeCurrent(&mut ctx, 1, HGLRC),
+        "second compat context on another thread must succeed"
+    );
+    assert!(crate::faked::snapshot().iter().any(|(_, area, what, n)| {
+        *area == "gl" && what.contains("current on multiple threads") && *n > 0
+    }));
+    assert!(
+        wglDeleteContext(&mut ctx, HGLRC),
+        "wglDeleteContext of second compat context on another thread must succeed"
+    );
     ctx.thread_id = 1;
     assert!(wglMakeCurrent(&mut ctx, 0, 0));
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn gl1_context_owner_released_on_thread_exit_and_terminate() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::gl1_context_owner_released_on_thread_exit_and_terminate"
+        ),
+        || {
+            use crate::Ptr;
+            use crate::kernel32::{
+                CloseHandle, CreateEventA, SetEvent, TerminateThread, WaitForSingleObject,
+                init_state, lock,
+            };
+            use std::sync::atomic::{AtomicU32, Ordering};
+
+            let mut ctx = crate::test_util::context();
+            init_state(0x40_0000, 0..0);
+            let main_tid = ctx.thread_id;
+
+            // 1. Thread exits normally without calling wglMakeCurrent(NULL, NULL) (Y3).
+            let ev_held = CreateEventA(&mut ctx, Ptr::new(0), true, false, Ptr::new(0));
+            let ev_go = CreateEventA(&mut ctx, Ptr::new(0), true, false, Ptr::new(0));
+            static H1: AtomicU32 = AtomicU32::new(0);
+            let (t1, _) = lock().create_thread(&mut ctx, "gl1-exit".into(), false, move |ctx| {
+                let h = contexts::create();
+                assert!(contexts::make_current_on(h, ctx.thread_id));
+                H1.store(h, Ordering::Release);
+                SetEvent(ctx, ev_held);
+                WaitForSingleObject(ctx, ev_go, 5000);
+                // Intentionally return WITHOUT releasing the context!
+            });
+            assert_eq!(WaitForSingleObject(&mut ctx, ev_held, 5000), 0);
+            let h1 = H1.load(Ordering::Acquire);
+            assert_ne!(h1, 0);
+            assert!(
+                contexts::owner_conflict(h1, main_tid),
+                "context held by live worker must report owner conflict"
+            );
+            assert!(!wglMakeCurrent(&mut ctx, 1, h1));
+            assert_eq!(crate::kernel32::last_error(), 170); // ERROR_BUSY
+            SetEvent(&mut ctx, ev_go);
+            assert_eq!(WaitForSingleObject(&mut ctx, t1, 5000), 0);
+            assert!(
+                !contexts::owner_conflict(h1, main_tid),
+                "exiting thread must release GL 1.x context ownership (Y3)"
+            );
+            CloseHandle(&mut ctx, t1);
+            CloseHandle(&mut ctx, ev_held);
+            CloseHandle(&mut ctx, ev_go);
+
+            // 2. Thread terminated via TerminateThread while holding a GL 1.x context (Y3).
+            let ev_held2 = CreateEventA(&mut ctx, Ptr::new(0), true, false, Ptr::new(0));
+            let ev_forever = CreateEventA(&mut ctx, Ptr::new(0), true, false, Ptr::new(0));
+            static H2: AtomicU32 = AtomicU32::new(0);
+            let (t2, _) = lock().create_thread(&mut ctx, "gl1-term".into(), false, move |ctx| {
+                let h = contexts::create();
+                assert!(contexts::make_current_on(h, ctx.thread_id));
+                H2.store(h, Ordering::Release);
+                SetEvent(ctx, ev_held2);
+                WaitForSingleObject(ctx, ev_forever, 60_000);
+            });
+            assert_eq!(WaitForSingleObject(&mut ctx, ev_held2, 5000), 0);
+            let h2 = H2.load(Ordering::Acquire);
+            assert_ne!(h2, 0);
+            assert!(contexts::owner_conflict(h2, main_tid));
+            assert!(TerminateThread(&mut ctx, t2, 1));
+            assert!(
+                !contexts::owner_conflict(h2, main_tid),
+                "TerminateThread must release GL 1.x context ownership (Y3)"
+            );
+            CloseHandle(&mut ctx, t2);
+            CloseHandle(&mut ctx, ev_held2);
+            CloseHandle(&mut ctx, ev_forever);
+        },
+    );
 }

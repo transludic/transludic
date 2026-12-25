@@ -37,6 +37,31 @@ pub fn owner_conflict(h: u32, tid: u32) -> bool {
     with_owners(|m| m.get(&h).is_some_and(|&owner| owner != 0 && owner != tid))
 }
 
+/// Clear ownership for any GL 1.x context held by `tid` (used when another thread terminates `tid`).
+// provenance: wine-informed dlls/opengl32/wgl.c DLL_THREAD_DETACH
+pub fn release_owner(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    with_owners(|m| {
+        for owner in m.values_mut() {
+            if *owner == tid {
+                *owner = 0;
+            }
+        }
+    });
+}
+
+/// Release any GL 1.x context current on the exiting thread `tid` (Wine: `wgl.c`
+/// `DLL_THREAD_DETACH` clears thread ownership so another thread never gets `ERROR_BUSY`).
+// provenance: wine-informed dlls/opengl32/wgl.c DLL_THREAD_DETACH
+pub fn thread_exiting(tid: u32) {
+    with(|r| {
+        r.current = None;
+    });
+    release_owner(tid);
+}
+
 /// Whether `h` is a live context anywhere in the process.
 #[cfg(test)]
 pub fn exists_global(h: u32) -> bool {

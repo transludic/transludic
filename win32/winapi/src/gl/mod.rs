@@ -339,17 +339,12 @@ pub struct Front {
 }
 
 static FRONT: Mutex<Option<Front>> = Mutex::new(None);
-/// Thread ID that currently holds the compat context (0 when none; K28 / Wine ERROR_BUSY).
-static OWNER_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Guest thread IDs that currently have the compat context bound (Y2: compat contexts share one
+/// front end; when two threads have it current at once we allow the call and log `faked!`).
+static CURRENT_TIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 thread_local! {
     static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// True when the compat context is currently bound on a different thread (Wine: ERROR_BUSY).
-pub fn owner_conflict(tid: u32) -> bool {
-    let owner = OWNER_TID.load(std::sync::atomic::Ordering::Acquire);
-    owner != 0 && owner != tid
 }
 
 /// Whether the compatibility front end is the GL context (the program's layout opted in with
@@ -404,7 +399,10 @@ pub fn delete_context() -> bool {
         _ => (false, false),
     };
     if last {
-        OWNER_TID.store(0, std::sync::atomic::Ordering::Release);
+        CURRENT_TIDS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         // K12: clear display lists when the last compat context is deleted so the next
         // context never inherits stale list definitions.
         crate::opengl32::list::reset();
@@ -417,7 +415,10 @@ pub fn delete_context() -> bool {
 #[cfg(test)]
 pub(crate) fn drop_front() {
     *FRONT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    OWNER_TID.store(0, std::sync::atomic::Ordering::Release);
+    CURRENT_TIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
 }
 
 /// Whether a compat context is live (created and not yet deleted).
@@ -434,19 +435,38 @@ pub fn make_current(current: bool) {
     make_current_on(current, 0);
 }
 
-/// wglMakeCurrent with owning thread ID tracking (Wine: ERROR_BUSY if another thread holds it).
+/// wglMakeCurrent on guest thread `tid`: allows multiple threads to bind compat contexts
+/// (matching main) and logs `faked!` when two threads have it current simultaneously (Y2).
 pub fn make_current_on(current: bool, tid: u32) {
-    let was = ACTIVE.with(|a| a.get());
     let current = current && FRONT.lock().unwrap_or_else(|e| e.into_inner()).is_some();
     ACTIVE.with(|a| a.set(current));
+    let mut tids = CURRENT_TIDS.lock().unwrap_or_else(|e| e.into_inner());
     if current {
-        OWNER_TID.store(tid, std::sync::atomic::Ordering::Release);
-    } else if was {
-        let cur = OWNER_TID.load(std::sync::atomic::Ordering::Acquire);
-        if cur == tid || tid == 0 {
-            OWNER_TID.store(0, std::sync::atomic::Ordering::Release);
+        if tid != 0 && !tids.contains(&tid) {
+            if !tids.is_empty() {
+                crate::faked::faked!(
+                    "gl",
+                    "compat context current on multiple threads at once: threads share one front end"
+                );
+            }
+            tids.push(tid);
         }
+    } else if tid != 0 {
+        tids.retain(|&t| t != tid);
+    } else {
+        tids.clear();
     }
+}
+
+/// Remove a dying thread from `CURRENT_TIDS` (kernel32/thread.rs).
+pub fn thread_exited(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    CURRENT_TIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|&t| t != tid);
 }
 
 pub fn with<R>(f: impl FnOnce(&mut Front) -> R) -> Option<R> {

@@ -11,7 +11,7 @@ use crate::Context;
 use std::sync::Mutex;
 
 mod compat;
-mod contexts;
+pub(crate) mod contexts;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod copytex_tests;
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -796,10 +796,6 @@ pub fn wglDeleteContext(ctx: &mut Context, hglrc: u32) -> bool {
         return false;
     }
     if !gl1() && hglrc == HGLRC {
-        if crate::gl::owner_conflict(ctx.thread_id) {
-            crate::kernel32::set_last_error(170); // ERROR_BUSY (K28)
-            return false;
-        }
         // The compatibility front's contexts (gl/) share this one handle: once none is live
         // it isn't a context, and the next wglCreateContext is a new one.
         if !crate::gl::delete_context() {
@@ -845,10 +841,6 @@ pub fn wglMakeCurrent(ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
     // (tests/opengl.c:4589-4600), so it's validated before anything is switched.
     if hglrc != 0 && contexts::owner_conflict(hglrc, ctx.thread_id) {
         crate::kernel32::set_last_error(170); // ERROR_BUSY
-        return false;
-    }
-    if !gl1() && hglrc == HGLRC && crate::gl::owner_conflict(ctx.thread_id) {
-        crate::kernel32::set_last_error(170); // ERROR_BUSY (K28)
         return false;
     }
     if gl1() && hglrc != crate::opengl32_core::HGLRC_CORE {
