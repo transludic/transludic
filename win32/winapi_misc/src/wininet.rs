@@ -380,6 +380,9 @@ mod wininet_offline_tests;
 mod tests_canon;
 
 #[cfg(test)]
+#[path = "wininet/tests_cookies.rs"]
+mod tests_cookies;
+#[cfg(test)]
 #[path = "wininet/tests_extra.rs"]
 mod tests_extra;
 

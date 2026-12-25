@@ -81,6 +81,8 @@ struct CookieEntry {
     name: String,
     value: String,
     secure: bool,
+    /// Seconds since 1970-01-01 UTC after which the cookie is gone; `None` for a session cookie.
+    expires: Option<i64>,
 }
 
 static COOKIES: Mutex<Vec<CookieEntry>> = Mutex::new(Vec::new());
@@ -183,22 +185,96 @@ fn cookie_path_matches(req_path: &str, cookie_path: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(cookie_path.as_bytes()))
 }
 
-/// Best-effort expiry check for `expires=<HTTP-date>`: returns `Some(true)` if the date is clearly
-/// in the past (year < 2000, e.g. 1970 deletion cookies), `Some(false)` for a future/valid date,
-/// or `None` if empty/unparseable (treated as a session cookie per Wine `tests/internet.c`).
-fn parse_cookie_expires(raw: &str) -> Option<bool> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    for tok in trimmed.split(|c: char| c.is_ascii_whitespace() || c == '-' || c == '/') {
-        if tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(year) = tok.parse::<u32>() {
-                return Some(year < 2000);
+const MONTHS: [&str; 12] = [
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (month 1..=12).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 {
+        year.saturating_sub(1)
+    } else {
+        year
+    };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = (month.saturating_add(9)) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era.saturating_mul(146_097)
+        .saturating_add(doe)
+        .saturating_sub(719_468)
+}
+
+/// Parses the `expires=` date of a cookie into seconds since 1970 (UTC).
+///
+/// Accepts the three HTTP date forms (RFC 1123 `Fri, 07 Jan 2005 12:06:35 GMT`, RFC 850
+/// `Friday, 07-Jan-05 12:06:35 GMT`, asctime `Fri Jan 7 12:06:35 2005`) and the numeric
+/// `dd-mm-yyyy` form. A two-digit year 80..=99 is 19xx and 00..=79 is 20xx. Returns `None` for an
+/// empty or unparseable date, which is then a session cookie.
+// Wine: dlls/wininet/tests/internet.c:1124-1142 test_InternetTimeToSystemTime (accepted forms,
+// two-digit year pivot at 80); Microsoft InternetTimeToSystemTime documents the HTTP date forms.
+fn parse_cookie_expires(raw: &str) -> Option<i64> {
+    let mut time = None;
+    let mut month = None;
+    let mut nums: Vec<i64> = Vec::new();
+    for word in raw.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
+        if word.is_empty() {
+            continue;
+        }
+        if word.contains(':') {
+            if time.is_none() {
+                let mut hms = [0i64; 3];
+                for (slot, part) in hms.iter_mut().zip(word.split(':')) {
+                    let digits = part.bytes().take_while(u8::is_ascii_digit).count();
+                    *slot = part.get(..digits)?.parse().ok()?;
+                }
+                time = Some(hms);
+            }
+            continue;
+        }
+        for part in word.split(['-', '/']) {
+            if part.is_empty() {
+                continue;
+            }
+            if part.bytes().all(|b| b.is_ascii_digit()) {
+                nums.push(part.parse().ok()?);
+            } else if let Some(prefix) = part.get(..3) {
+                if month.is_none() {
+                    month = MONTHS
+                        .iter()
+                        .position(|m| prefix.eq_ignore_ascii_case(m))
+                        .map(|m| m as i64 + 1);
+                }
             }
         }
     }
-    None
+    let [day, mon, year] = match (month, nums.as_slice()) {
+        (Some(m), &[d, y, ..]) => [d, m, y],
+        (None, &[.., d, m, y]) => [d, m, y],
+        _ => return None,
+    };
+    let year = match year {
+        0..=79 => year + 2000,
+        80..=99 => year + 1900,
+        _ => year,
+    };
+    if !(1..=12).contains(&mon) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let [h, m, s] = time.unwrap_or([0, 0, 0]);
+    days_from_civil(year, mon, day)
+        .checked_mul(86_400)?
+        .checked_add(
+            h.saturating_mul(3600)
+                .saturating_add(m.saturating_mul(60))
+                .saturating_add(s),
+        )
+}
+
+/// Seconds since 1970-01-01 UTC now.
+fn now_secs() -> i64 {
+    (host::wall_clock().0 / 1000.0) as i64
 }
 
 fn read_user_u32(ctx: &Context, addr: u32) -> Option<u32> {
@@ -663,7 +739,8 @@ pub fn InternetSetCookieW(
 
     let mut domain = host.clone();
     let mut secure = false;
-    let mut expired = false;
+    let mut expires = None;
+    let mut delete = false;
 
     for attr in parts {
         let attr = attr.trim();
@@ -689,15 +766,17 @@ pub fn InternetSetCookieW(
                 path = v.to_string();
             }
         } else if k.eq_ignore_ascii_case("expires") {
-            match parse_cookie_expires(v) {
-                Some(true) => expired = true,
-                Some(false) => {
+            // An empty or unparseable date makes a session cookie (tests/internet.c:734-741).
+            if let Some(at) = parse_cookie_expires(v) {
+                if at <= now_secs() {
+                    delete = true;
+                } else {
                     crate::faked::faked!(
                         "wininet",
                         "InternetSetCookieW: persistent expires attribute stored in memory only (not persisted to disk)"
                     );
+                    expires = Some(at);
                 }
-                None => {}
             }
         } else if k.eq_ignore_ascii_case("httponly") {
             crate::kernel32::set_last_error(ERROR_INVALID_OPERATION);
@@ -708,21 +787,21 @@ pub fn InternetSetCookieW(
     }
 
     let mut jar = cookies();
-    if expired {
-        jar.retain(|c| {
-            !(c.domain.eq_ignore_ascii_case(&domain)
-                && c.path.eq_ignore_ascii_case(&path)
-                && c.name == name)
-        });
-        return true;
-    }
-    if let Some(entry) = jar.iter_mut().find(|c| {
+    // Cookies are the same cookie when domain, path and name agree, names without case.
+    let same = |c: &CookieEntry| {
         c.domain.eq_ignore_ascii_case(&domain)
             && c.path.eq_ignore_ascii_case(&path)
-            && c.name == name
-    }) {
+            && c.name.eq_ignore_ascii_case(&name)
+    };
+    if delete {
+        jar.retain(|c| !same(c));
+        return true;
+    }
+    if let Some(entry) = jar.iter_mut().find(|c| same(c)) {
+        entry.name = name;
         entry.value = value;
         entry.secure = secure;
+        entry.expires = expires;
     } else {
         jar.push(CookieEntry {
             domain,
@@ -730,6 +809,7 @@ pub fn InternetSetCookieW(
             name,
             value,
             secure,
+            expires,
         });
     }
     true
@@ -767,7 +847,10 @@ pub fn InternetGetCookieW(
         }
     };
     let joined: String = {
-        let jar = cookies();
+        let mut jar = cookies();
+        // A cookie whose date has passed since it was set is gone.
+        let now = now_secs();
+        jar.retain(|c| c.expires.is_none_or(|at| at > now));
         let mut parts = Vec::new();
         for c in jar.iter() {
             if (!c.secure || is_https)
