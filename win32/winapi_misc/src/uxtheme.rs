@@ -940,9 +940,9 @@ pub fn BufferedPaintUnInit(_ctx: &mut Context) -> u32 {
 }
 
 #[cfg(test)]
-#[path = "tests_uxtheme.rs"]
+#[path = "uxtheme_tests.rs"]
 mod tests;
 
 #[cfg(test)]
-#[path = "tests_uxtheme_dialog.rs"]
+#[path = "uxtheme_dialog_tests.rs"]
 mod tests_dialog;

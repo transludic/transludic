@@ -104,5 +104,5 @@ pub fn WTSUnRegisterSessionNotificationEx(ctx: &mut Context, hServer: u32, hWnd:
 }
 
 #[cfg(test)]
-#[path = "tests_wtsapi32.rs"]
+#[path = "wtsapi32_tests.rs"]
 mod tests;
