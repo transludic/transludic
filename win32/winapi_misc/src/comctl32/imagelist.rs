@@ -180,8 +180,8 @@ pub fn ImageList_GetImageInfo(ctx: &mut Context, himl: u32, i: i32, pImageInfo: 
     let Some((cx, cy)) = dims else {
         return false;
     };
-    let col = i % TILE_COUNT;
-    let row = i / TILE_COUNT;
+    let col = i.checked_rem(TILE_COUNT).unwrap_or(0);
+    let row = i.checked_div(TILE_COUNT).unwrap_or(0);
     let left = col.saturating_mul(cx);
     let top = row.saturating_mul(cy);
     let right = left.saturating_add(cx);

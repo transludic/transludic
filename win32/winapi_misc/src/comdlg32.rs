@@ -297,8 +297,8 @@ pub fn ChooseColorA(ctx: &mut Context, _lpcc: u32) -> bool {
 /// ChooseColorW: wide color picker dialog; validates struct size per Microsoft Docs
 /// `CommDlgExtendedError` (`CDERR_STRUCTSIZE`/`CDERR_INITIALIZATION`), else FALSE as if cancelled.
 // provenance: wine-informed dlls/comdlg32/colordlg.c ChooseColorW
-// Microsoft Docs: ChooseColorW / CommDlgExtendedError (CDERR_STRUCTSIZE on invalid lStructSize;
-// FALSE with 0 when user cancels the dialog)
+// Wine: dlls/comdlg32/colordlg.c ChooseColorW (shows the dialog; FALSE when cancelled;
+// lStructSize validation per Microsoft Docs CommDlgExtendedError)
 #[win32_derive::dllexport]
 pub fn ChooseColorW(ctx: &mut Context, lpcc: u32) -> bool {
     modal_dialog_cancel(ctx, lpcc, SIZEOF_CHOOSECOLOR, "ChooseColorW")
@@ -307,8 +307,8 @@ pub fn ChooseColorW(ctx: &mut Context, lpcc: u32) -> bool {
 /// ChooseFontA: validates `CHOOSEFONTA.lStructSize` per Microsoft Docs `CommDlgExtendedError`,
 /// else FALSE as if cancelled.
 // provenance: wine-informed dlls/comdlg32/fontdlg.c ChooseFontA
-// Microsoft Docs: ChooseFontA / CommDlgExtendedError (CDERR_STRUCTSIZE on invalid lStructSize;
-// FALSE with 0 when user cancels the dialog)
+// Wine: dlls/comdlg32/fontdlg.c ChooseFontA (shows the dialog; FALSE when cancelled;
+// lStructSize validation per Microsoft Docs CommDlgExtendedError)
 #[win32_derive::dllexport]
 pub fn ChooseFontA(ctx: &mut Context, lpcf: u32) -> bool {
     modal_dialog_cancel(ctx, lpcf, SIZEOF_CHOOSEFONT, "ChooseFontA")
@@ -317,8 +317,8 @@ pub fn ChooseFontA(ctx: &mut Context, lpcf: u32) -> bool {
 /// ChooseFontW: validates `CHOOSEFONTW.lStructSize` per Microsoft Docs `CommDlgExtendedError`,
 /// else FALSE as if cancelled.
 // provenance: wine-informed dlls/comdlg32/fontdlg.c ChooseFontW
-// Microsoft Docs: ChooseFontW / CommDlgExtendedError (CDERR_STRUCTSIZE on invalid lStructSize;
-// FALSE with 0 when user cancels the dialog)
+// Wine: dlls/comdlg32/fontdlg.c ChooseFontW (shows the dialog; FALSE when cancelled;
+// lStructSize validation per Microsoft Docs CommDlgExtendedError)
 #[win32_derive::dllexport]
 pub fn ChooseFontW(ctx: &mut Context, lpcf: u32) -> bool {
     modal_dialog_cancel(ctx, lpcf, SIZEOF_CHOOSEFONT, "ChooseFontW")
