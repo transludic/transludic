@@ -1025,11 +1025,6 @@ pub fn DefWindowProcA(
     wParam: u32,
     lParam: u32,
 ) -> u32 {
-    let raw = raw_wm(&msg);
-    if let Some(r) = super::stdctrl::maybe_dispatch(ctx, hWnd.to_raw(), raw, wParam, lParam, false)
-    {
-        return r;
-    }
     def_window_proc_a_inner(ctx, hWnd, msg, wParam, lParam)
 }
 
@@ -1254,12 +1249,6 @@ pub fn DefWindowProcW(
     _wParam: u32,
     _lParam: u32,
 ) -> u32 {
-    let raw = raw_wm(&msg);
-    if let Some(r) =
-        super::stdctrl::maybe_dispatch(_ctx, _hWnd.to_raw(), raw, _wParam, _lParam, true)
-    {
-        return r;
-    }
     def_window_proc_w_inner(_ctx, _hWnd, msg, _wParam, _lParam)
 }
 

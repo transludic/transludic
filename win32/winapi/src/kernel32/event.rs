@@ -101,6 +101,22 @@ impl SuspendCount {
     }
 }
 
+#[derive(Clone)]
+enum EventShare {
+    /// This process created the named event and owns its authoritative state; at least one linked
+    /// peer process has opened it via `xproc`.
+    Owner(String),
+    /// A linked peer process owns this named event; `String` is its shared name.
+    Client(String),
+}
+
+/// Post-lock cross-process action returned by SetEvent / ResetEvent / PulseEvent (None for all
+/// unshared single-process events).
+enum EventXproc {
+    NotifySubscribers(String, u32),
+    SendToOwner(String, u32),
+}
+
 pub struct Event {
     manual_reset: bool,
     signaled: bool,
@@ -118,6 +134,12 @@ pub struct Event {
     /// PulseEvents so far: a wait for all of some objects isn't registered as a waiter, and
     /// says (faked!) when one of its events was pulsed meanwhile.
     pulses: u32,
+    /// Cross-process sharing role (`None` for single-process events: zero IPC or name-table work).
+    shared: Option<EventShare>,
+    /// Owner-only: an auto-reset PulseEvent token waiting for one remote subscriber to consume.
+    remote_pulse: bool,
+    /// Client-only: Owner notified us of a signal/pulse on a shared auto-reset event.
+    remote_dirty: bool,
 }
 
 /// The threads holding a signal an auto-reset event handed them (Event::granted) that their
@@ -299,17 +321,17 @@ pub fn close(handle: HANDLE) -> bool {
                     return true;
                 }
             }
-            let shared = match k.objects.remove(handle) {
+            let (shared, released_file, closed_event) = match k.objects.remove(handle) {
                 Some(Object::FileMapping(m)) => {
                     super::k32file3::mapping_closed(handle.to_raw());
                     let (file, shared) = (m.file(), m.shared_memory());
-                    super::vista::release_mapped_file(&mut k.objects, file);
-                    shared
+                    let released = super::vista::release_mapped_file(&mut k.objects, file);
+                    (shared, released, None)
                 }
                 // A file a mapping was made of stays open for the mapping (issue 1084).
                 Some(file @ Object::File(_)) => {
                     drop(super::vista::keep_mapped_file(&mut k.objects, handle, file));
-                    None
+                    (None, None, None)
                 }
                 // A grant it holds goes with it: its thread is released by other events again
                 // (Wine: a wait holds its objects, end_wait releases them, so a satisfied wait
@@ -319,14 +341,22 @@ pub fn close(handle: HANDLE) -> bool {
                     for tid in &e.granted {
                         granted.remove(tid);
                     }
-                    None
+                    (None, None, e.shared)
                 }
-                _ => None,
+                _ => (None, None, None),
             };
             // Its name goes with it (a later object of that name is a new one).
             k.names.retain(|_, h| *h != handle);
             drop(k);
+            match closed_event {
+                Some(EventShare::Owner(name)) => super::xproc::forget_owner_event(&name),
+                Some(EventShare::Client(name)) => super::xproc::forget_client_event(&name),
+                None => {}
+            }
             crate::kernel32::drop_file_locks(handle.to_raw());
+            if let Some(kept) = released_file {
+                super::file::finish_mapped_file_close(kept.to_raw());
+            }
             if let Some(addr) = shared {
                 crate::kernel32::shared_release(addr);
             }
@@ -369,6 +399,7 @@ fn try_claim(obj: &mut Object, tid: u32, claim: bool) -> Option<bool> {
             let s = e.signaled;
             if s && claim && !e.manual_reset {
                 e.signaled = false;
+                e.remote_pulse = false;
             }
             s
         }
@@ -681,6 +712,7 @@ fn wait_handles_held(
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     let tid = ctx.thread_id;
     let mut first = true;
+    let mut remote_first = true;
     let timers = !crate::kernel32::in_critical_section();
     // A wait for any of them that blocks registers with its events (Event::set hands an
     // auto-reset one's signal to it); the registration ends with the wait. Under an `outer`
@@ -713,16 +745,73 @@ fn wait_handles_held(
             // even with an APC queued, which then waits for the next alertable wait.
             let mut k = lock();
             if all {
+                let mut remote_autos: Vec<(HANDLE, String)> = Vec::new();
+                let mut any_remote_dirty = false;
                 let mut ready = true;
                 for &h in handles {
-                    match k.objects.get_mut(h).and_then(|o| try_claim(o, tid, false)) {
+                    match k.objects.get_mut(h) {
+                        Some(Object::Event(e))
+                            if !e.manual_reset
+                                && matches!(e.shared, Some(EventShare::Client(_))) =>
+                        {
+                            if let Some(EventShare::Client(ref name)) = e.shared {
+                                any_remote_dirty |= e.remote_dirty;
+                                remote_autos.push((h, name.clone()));
+                            }
+                        }
+                        Some(o) => match try_claim(o, tid, false) {
+                            None => return Some(Err(h)),
+                            Some(signalled) => ready &= signalled,
+                        },
                         None => return Some(Err(h)),
-                        Some(signalled) => ready &= signalled,
                     }
                 }
                 if !ready {
                     return (alertable && crate::kernel32::apc_pending(tid))
                         .then_some(Ok(crate::kernel32::WAIT_IO_COMPLETION));
+                }
+                if !remote_autos.is_empty() {
+                    if !remote_first && !any_remote_dirty {
+                        return (alertable && crate::kernel32::apc_pending(tid))
+                            .then_some(Ok(crate::kernel32::WAIT_IO_COMPLETION));
+                    }
+                    remote_first = false;
+                    for (h, _) in &remote_autos {
+                        if let Some(Object::Event(e)) = k.objects.get_mut(*h) {
+                            e.remote_dirty = false;
+                        }
+                    }
+                    drop(k);
+                    let mut consumed: Vec<String> = Vec::new();
+                    for (_, name) in &remote_autos {
+                        if super::xproc::consume_event_from_owner(name) {
+                            consumed.push(name.clone());
+                        } else {
+                            for back in consumed {
+                                super::xproc::send_event_op_to_owner(&back, 1);
+                            }
+                            return (alertable && crate::kernel32::apc_pending(tid))
+                                .then_some(Ok(crate::kernel32::WAIT_IO_COMPLETION));
+                        }
+                    }
+                    k = lock();
+                    let still_ready = handles.iter().all(|&h| match k.objects.get_mut(h) {
+                        Some(Object::Event(e))
+                            if !e.manual_reset
+                                && matches!(e.shared, Some(EventShare::Client(_))) =>
+                        {
+                            true
+                        }
+                        Some(o) => try_claim(o, tid, false) == Some(true),
+                        None => false,
+                    });
+                    if !still_ready {
+                        drop(k);
+                        for back in consumed {
+                            super::xproc::send_event_op_to_owner(&back, 1);
+                        }
+                        return None;
+                    }
                 }
                 // An abandoned mutex among them: exactly WAIT_ABANDONED_0, whichever it was (Wine:
                 // server/thread.c check_wait gives a wait-all STATUS_WAIT_0 and end_wait adds
@@ -731,6 +820,14 @@ fn wait_handles_held(
                 for &h in handles {
                     // (All of them were found just above.)
                     if let Some(o) = k.objects.get_mut(h) {
+                        if matches!(
+                            o,
+                            Object::Event(e)
+                                if !e.manual_reset
+                                    && matches!(e.shared, Some(EventShare::Client(_)))
+                        ) {
+                            continue;
+                        }
                         try_claim(o, tid, true);
                         abandoned |= take_abandoned(o);
                     }
@@ -752,6 +849,31 @@ fn wait_handles_held(
                 }
             }
             for (i, &h) in handles.iter().enumerate() {
+                let remote_auto = match k.objects.get_mut(h) {
+                    Some(Object::Event(e)) if !e.manual_reset => {
+                        if let Some(EventShare::Client(ref name)) = e.shared {
+                            if remote_first || e.remote_dirty {
+                                e.remote_dirty = false;
+                                Some(Some(name.clone()))
+                            } else {
+                                Some(None)
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(probe) = remote_auto {
+                    if let Some(name) = probe {
+                        drop(k);
+                        if super::xproc::consume_event_from_owner(&name) {
+                            return Some(Ok(WAIT_OBJECT_0.wrapping_add(i as u32)));
+                        }
+                        k = lock();
+                    }
+                    continue;
+                }
                 let Some(o) = k.objects.get_mut(h) else {
                     return Some(Err(h));
                 };
@@ -764,6 +886,7 @@ fn wait_handles_held(
                     Some(false) => {}
                 }
             }
+            remote_first = false;
             if alertable && crate::kernel32::apc_pending(tid) {
                 return Some(Ok(crate::kernel32::WAIT_IO_COMPLETION));
             }
@@ -1293,6 +1416,9 @@ fn new_event(manual_reset: bool, signaled: bool) -> Object {
         granted: Vec::new(),
         pulsed: Vec::new(),
         pulses: 0,
+        shared: None,
+        remote_pulse: false,
+        remote_dirty: false,
     })
 }
 
@@ -1312,7 +1438,7 @@ fn create_event(name: Option<String>, manual_reset: bool, initial_state: bool) -
     named(name, is_event, || new_event(manual_reset, initial_state))
 }
 
-/// Attach a local mirror for a named event owned by a linked peer process.
+/// Attach a local handle for a named event owned by a linked peer process.
 pub(super) fn attach_remote_event(
     name: String,
     manual_reset: bool,
@@ -1336,7 +1462,20 @@ pub(super) fn attach_remote_event(
             return h;
         }
     }
-    let h = k.objects.add(new_event(manual_reset, signaled));
+    let h = k.objects.add(Object::Event(Event {
+        manual_reset,
+        // Auto-reset clients always consume authoritatively from the owner; keep local `signaled`
+        // false and use `remote_dirty` to trigger an EVENT_CONSUME probe.
+        signaled: manual_reset && signaled,
+        refs: 1,
+        waiters: Vec::new(),
+        granted: Vec::new(),
+        pulsed: Vec::new(),
+        pulses: 0,
+        shared: Some(EventShare::Client(name.clone())),
+        remote_pulse: false,
+        remote_dirty: !manual_reset && signaled,
+    }));
     k.names.insert(name, h);
     drop(k);
     set_last_error(if already_exists_error {
@@ -1348,32 +1487,195 @@ pub(super) fn attach_remote_event(
 }
 
 /// Query local named event state for a linked peer process: `(manual_reset, signaled)`.
+/// Promotes an unshared local event to `Owner` so subsequent ops notify subscribed peers.
 pub(super) fn query_named_event(name: &str) -> Option<(bool, bool)> {
-    let k = lock();
+    let mut k = lock();
     let &h = k.names.get(name)?;
-    match k.objects.get(h) {
-        Some(Object::Event(e)) => Some((e.manual_reset, e.signaled)),
+    match k.objects.get_mut(h) {
+        Some(Object::Event(e)) if !matches!(e.shared, Some(EventShare::Client(_))) => {
+            if e.shared.is_none() {
+                e.shared = Some(EventShare::Owner(name.to_string()));
+            }
+            Some((e.manual_reset, e.signaled))
+        }
         _ => None,
     }
 }
 
-/// Apply a SetEvent (1), ResetEvent (2), or PulseEvent (3) received from a linked peer process.
-pub(super) fn apply_remote_event_op(name: &str, op: u32) {
+/// Apply op (`1` = SetEvent, `2` = ResetEvent, `3` = PulseEvent) to an `Event` under kernel32's
+/// lock; returns `(need_local_signal, optional_xproc_action)`.
+fn apply_event_op_locked(e: &mut Event, op: u32, suspended: &[u32]) -> (bool, Option<EventXproc>) {
+    match e.shared.clone() {
+        None => {
+            // Single-process fast path: identical to main, zero xproc work.
+            match op {
+                1 => {
+                    e.set(suspended);
+                    (true, None)
+                }
+                2 => {
+                    e.signaled = false;
+                    (false, None)
+                }
+                3 => {
+                    e.pulse(suspended);
+                    (true, None)
+                }
+                _ => (false, None),
+            }
+        }
+        Some(EventShare::Owner(name)) => match op {
+            1 => {
+                e.set(suspended);
+                e.remote_pulse = false;
+                // Auto-reset consumed by a local waiter stays unsignaled -> don't notify peers.
+                let xproc = (e.manual_reset || e.signaled)
+                    .then_some(EventXproc::NotifySubscribers(name, 1));
+                (true, xproc)
+            }
+            2 => {
+                e.signaled = false;
+                e.remote_pulse = false;
+                (false, Some(EventXproc::NotifySubscribers(name, 2)))
+            }
+            3 => {
+                let granted_before = e.granted.len();
+                e.pulse(suspended);
+                let xproc = if e.manual_reset {
+                    e.remote_pulse = false;
+                    Some(EventXproc::NotifySubscribers(name, 3))
+                } else if e.granted.len() == granted_before {
+                    // Auto-reset pulse with no local waiter: allow at most one remote waiter.
+                    e.remote_pulse = true;
+                    Some(EventXproc::NotifySubscribers(name, 3))
+                } else {
+                    e.remote_pulse = false;
+                    None
+                };
+                (true, xproc)
+            }
+            _ => (false, None),
+        },
+        Some(EventShare::Client(name)) => {
+            // Manual-reset clients mirror locally for immediate local polls; auto-reset clients
+            // forward to the authoritative owner and wait via EVENT_CONSUME.
+            let local_signal = if e.manual_reset {
+                match op {
+                    1 => {
+                        e.set(suspended);
+                        true
+                    }
+                    2 => {
+                        e.signaled = false;
+                        false
+                    }
+                    3 => {
+                        e.pulse(suspended);
+                        true
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            (local_signal, Some(EventXproc::SendToOwner(name, op)))
+        }
+    }
+}
+
+fn dispatch_event_xproc(action: Option<EventXproc>) {
+    match action {
+        Some(EventXproc::NotifySubscribers(name, op)) => {
+            super::xproc::notify_event_subscribers(&name, op);
+        }
+        Some(EventXproc::SendToOwner(name, op)) => {
+            super::xproc::send_event_op_to_owner(&name, op);
+        }
+        None => {}
+    }
+}
+
+/// Apply a Client -> Owner SetEvent (1), ResetEvent (2), or PulseEvent (3) on the owner.
+pub(super) fn apply_owner_event_op(name: &str, op: u32) {
     let mut k = lock();
     let Some(&h) = k.names.get(name) else {
         return;
     };
     let suspended = suspended_threads(&k);
-    if let Some(Object::Event(e)) = k.objects.get_mut(h) {
-        match op {
-            1 => e.set(&suspended),
-            2 => e.signaled = false,
-            3 => e.pulse(&suspended),
-            _ => {}
+    let result = match k.objects.get_mut(h) {
+        Some(Object::Event(e)) if !matches!(e.shared, Some(EventShare::Client(_))) => {
+            Some(apply_event_op_locked(e, op, &suspended))
+        }
+        _ => None,
+    };
+    drop(k);
+    if let Some((local_signal, xproc)) = result {
+        if local_signal {
+            crate::gil::signal();
+        }
+        dispatch_event_xproc(xproc);
+    }
+}
+
+/// Apply an Owner -> Subscriber notification (`1` = set, `2` = reset, `3` = pulse) on a client.
+pub(super) fn apply_client_event_notify(name: &str, op: u32) {
+    let mut k = lock();
+    let Some(&h) = k.names.get(name) else {
+        return;
+    };
+    let suspended = suspended_threads(&k);
+    let mut wake = false;
+    if let Some(Object::Event(e)) = k.objects.get_mut(h)
+        && matches!(e.shared, Some(EventShare::Client(_)))
+    {
+        if e.manual_reset {
+            match op {
+                1 => {
+                    e.set(&suspended);
+                    wake = true;
+                }
+                2 => e.signaled = false,
+                3 => {
+                    e.pulse(&suspended);
+                    wake = true;
+                }
+                _ => {}
+            }
+        } else {
+            match op {
+                1 | 3 => {
+                    e.remote_dirty = true;
+                    wake = true;
+                }
+                2 => e.remote_dirty = false,
+                _ => {}
+            }
         }
     }
     drop(k);
-    crate::gil::signal();
+    if wake {
+        crate::gil::signal();
+    }
+}
+
+/// Atomically consume a shared auto-reset event's signal on its authoritative owner (C2).
+pub(super) fn consume_owner_event(name: &str) -> bool {
+    let mut k = lock();
+    let Some(&h) = k.names.get(name) else {
+        return false;
+    };
+    match k.objects.get_mut(h) {
+        Some(Object::Event(e))
+            if !e.manual_reset
+                && !matches!(e.shared, Some(EventShare::Client(_)))
+                && (e.signaled || e.remote_pulse) =>
+        {
+            e.signaled = false;
+            e.remote_pulse = false;
+            true
+        }
+        _ => false,
+    }
 }
 
 // Wine: dlls/kernelbase/sync.c CreateEventA (named(): a named object, as NtCreate* opens it)
@@ -1400,40 +1702,32 @@ pub fn CreateEventW(
     create_event(name_w(ctx, lpName), bManualReset, bInitialState)
 }
 
-/// Change an event's state; returns `(ok, event_name_if_named)`.
-fn set_event(h: HANDLE, f: impl FnOnce(&mut Event, &[u32])) -> (bool, Option<String>) {
+/// Change an event's state (`1` = SetEvent, `2` = ResetEvent, `3` = PulseEvent).
+fn set_event_op(h: HANDLE, op: u32) -> (bool, bool, Option<EventXproc>) {
     let mut k = lock();
     let suspended = suspended_threads(&k);
-    let ok = match k.objects.get_mut(h) {
-        Some(Object::Event(e)) => {
-            f(e, &suspended);
-            true
-        }
-        _ => false,
-    };
-    let name = if ok && super::xproc::linked() {
-        let resolved = k.objects.resolve(h);
-        k.names
-            .iter()
-            .find_map(|(n, &nh)| (nh == resolved).then(|| n.clone()))
-    } else {
-        None
+    let res = match k.objects.get_mut(h) {
+        Some(Object::Event(e)) => Some(apply_event_op_locked(e, op, &suspended)),
+        _ => None,
     };
     drop(k);
-    if !ok {
-        set_last_error(ERROR_INVALID_HANDLE);
+    match res {
+        Some((local_signal, xproc)) => (true, local_signal, xproc),
+        None => {
+            set_last_error(ERROR_INVALID_HANDLE);
+            (false, false, None)
+        }
     }
-    (ok, name)
 }
 
 /// SetEvent from winapi's own code (DirectInput's SetEventNotification): false if `h` isn't an
 /// event.
 pub(crate) fn signal_event(h: HANDLE) -> bool {
-    let (ok, name) = set_event(h, Event::set);
-    crate::gil::signal();
-    if let Some(n) = name {
-        super::xproc::broadcast_event_op(&n, 1);
+    let (ok, local_signal, xproc) = set_event_op(h, 1);
+    if local_signal {
+        crate::gil::signal();
     }
+    dispatch_event_xproc(xproc);
     ok
 }
 
@@ -1441,11 +1735,11 @@ pub(crate) fn signal_event(h: HANDLE) -> bool {
 // auto-reset event's signal goes to one waiter, which consumes it)
 #[win32_derive::dllexport]
 pub fn SetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
-    let (ok, name) = set_event(hEvent, Event::set);
-    crate::gil::signal();
-    if let Some(n) = name {
-        super::xproc::broadcast_event_op(&n, 1);
+    let (ok, local_signal, xproc) = set_event_op(hEvent, 1);
+    if local_signal {
+        crate::gil::signal();
     }
+    dispatch_event_xproc(xproc);
     ok
 }
 
@@ -1462,10 +1756,8 @@ pub(crate) fn auto_event_is_set(h: HANDLE) -> Option<bool> {
 // Wine: dlls/kernelbase/sync.c ResetEvent (NtResetEvent), server/event.c reset_event
 #[win32_derive::dllexport]
 pub fn ResetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
-    let (ok, name) = set_event(hEvent, |e, _| e.signaled = false);
-    if let Some(n) = name {
-        super::xproc::broadcast_event_op(&n, 2);
-    }
+    let (ok, _, xproc) = set_event_op(hEvent, 2);
+    dispatch_event_xproc(xproc);
     ok
 }
 
@@ -1475,11 +1767,11 @@ pub fn ResetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
 // (set_event then reset_event)
 #[win32_derive::dllexport]
 pub fn PulseEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
-    let (ok, name) = set_event(hEvent, Event::pulse);
-    crate::gil::signal();
-    if let Some(n) = name {
-        super::xproc::broadcast_event_op(&n, 3);
+    let (ok, local_signal, xproc) = set_event_op(hEvent, 3);
+    if local_signal {
+        crate::gil::signal();
     }
+    dispatch_event_xproc(xproc);
     crate::gil::yield_now();
     ok
 }

@@ -1491,12 +1491,17 @@ pub(super) fn keep_mapped_file(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(kept);
+    super::file::defer_close_for_mapping(h.to_raw(), kept.to_raw());
     None
 }
 
 /// A mapping (made of the file `file`) was closed: a file kept only for mappings goes when the
-/// last of them does.
-pub(super) fn release_mapped_file(objects: &mut crate::handle::Handles<Object>, file: HANDLE) {
+/// last of them does, returning the released internal handle so the caller can finish close
+/// cleanup outside kernel32's lock.
+pub(super) fn release_mapped_file(
+    objects: &mut crate::handle::Handles<Object>,
+    file: HANDLE,
+) -> Option<HANDLE> {
     let mut kept = KEPT_FILES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1505,10 +1510,11 @@ pub(super) fn release_mapped_file(objects: &mut crate::handle::Handles<Object>, 
             .iter()
             .any(|(_, o)| matches!(o, Object::FileMapping(m) if m.file == file))
     {
-        return;
+        return None;
     }
     kept.retain(|&k| k != file);
     objects.remove(file);
+    Some(file)
 }
 
 impl FileMapping {
@@ -1532,35 +1538,46 @@ static VIEWS: Mutex<Vec<(u32, u32, String, u32, bool)>> = Mutex::new(Vec::new())
 /// the view's protection.
 static SHARED_VIEWS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
 
-/// Access rights granted by a section protection or required by a view protection.
-// Wine: dlls/kernel32/tests/virtual.c map_prot_to_access, is_compatible_access
+/// Access rights granted by a section protection (without SECTION_QUERY, which MapViewOfFile
+/// does not require from a duplicated handle).
+// Wine: dlls/ntdll/unix/virtual.c virtual_map_section, dlls/kernel32/tests/virtual.c map_prot_to_access
 fn map_prot_to_access(prot: u32) -> u32 {
-    const SECTION_QUERY: u32 = 1;
     const SECTION_MAP_WRITE: u32 = 2;
     const SECTION_MAP_READ: u32 = 4;
     const SECTION_MAP_EXECUTE: u32 = 8;
     match prot & 0xff {
-        0x04 => SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_QUERY,
-        0x40 => SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_MAP_EXECUTE | SECTION_QUERY,
-        0x02 | 0x08 => SECTION_MAP_READ | SECTION_QUERY,
-        0x10 | 0x20 | 0x80 => SECTION_MAP_READ | SECTION_MAP_EXECUTE | SECTION_QUERY,
+        0x04 => SECTION_MAP_READ | SECTION_MAP_WRITE,
+        0x40 => SECTION_MAP_READ | SECTION_MAP_WRITE | SECTION_MAP_EXECUTE,
+        0x02 | 0x08 => SECTION_MAP_READ,
+        0x10 | 0x20 | 0x80 => SECTION_MAP_READ | SECTION_MAP_EXECUTE,
         _ => 0,
+    }
+}
+
+/// Access rights required on the section handle for a view protection.
+// Wine: dlls/ntdll/unix/virtual.c virtual_map_section
+fn view_prot_to_access(prot: u32) -> u32 {
+    const SECTION_MAP_WRITE: u32 = 2;
+    const SECTION_MAP_READ: u32 = 4;
+    const SECTION_MAP_EXECUTE: u32 = 8;
+    match prot & 0xff {
+        0x01 | 0x02 | 0x08 => SECTION_MAP_READ,
+        0x04 => SECTION_MAP_WRITE,
+        0x10 | 0x20 | 0x80 => SECTION_MAP_READ | SECTION_MAP_EXECUTE,
+        0x40 => SECTION_MAP_WRITE | SECTION_MAP_EXECUTE,
+        _ => SECTION_MAP_READ,
     }
 }
 
 /// Whether a section created with `map_prot` (and optional duplicated-handle `handle_access`)
 /// allows `MapViewOfFile` with `desired_access`.
-// Wine: dlls/ntdll/unix/virtual.c NtMapViewOfSection / kernel32 tests virtual.c is_compatible_access
+// Wine: dlls/ntdll/unix/virtual.c virtual_map_section
 fn section_allows_view(map_prot: u32, handle_access: Option<u32>, desired_access: u32) -> bool {
-    const SECTION_MAP_READ: u32 = 4;
     let mut sec_access = map_prot_to_access(map_prot);
     if let Some(alias) = handle_access {
         sec_access &= alias;
     }
-    let mut view_access = map_prot_to_access(view_protection(desired_access));
-    if view_access == 0 {
-        view_access = SECTION_MAP_READ;
-    }
+    let view_access = view_prot_to_access(view_protection(desired_access));
     (view_access & sec_access) == view_access
 }
 
@@ -1900,17 +1917,26 @@ fn create_file_mapping(
     const SEC_IMAGE: u32 = 0x0100_0000;
     let image = flProtect & SEC_IMAGE != 0;
     let pe_info = if image {
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "CreateFileMapping SEC_IMAGE: views are the file's bytes, not laid out by section (Windows: sections at their RVAs with their own protections, MEM_IMAGE)"
-        );
         let cur = file.stream_position().unwrap_or(0);
         let _ = file.seek(SeekFrom::Start(0));
         let mut data = Vec::new();
         let _ = file.read_to_end(&mut data);
         let _ = file.seek(SeekFrom::Start(cur));
-        parse_pe_section_info(&data)
+        let parsed = parse_pe_section_info(&data);
+        if parsed.is_some() {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "CreateFileMapping SEC_IMAGE: sections are laid out by RVA, but per-section page protections and base relocations aren't applied"
+            );
+        } else {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "CreateFileMapping SEC_IMAGE: non-PE file mapped as raw bytes"
+            );
+        }
+        parsed
     } else {
         None
     };
@@ -1938,6 +1964,175 @@ fn create_file_mapping(
     h
 }
 
+fn read_file_at(file: &mut host::fs::File, offset: u64, dst: &mut [u8]) {
+    if file.seek(SeekFrom::Start(offset)).is_err() {
+        return;
+    }
+    let mut total = 0usize;
+    while total < dst.len() {
+        let Some(rest) = dst.get_mut(total..) else {
+            break;
+        };
+        match file.read(rest) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => total = total.saturating_add(n),
+        }
+    }
+}
+
+/// Core view mapping shared by MapViewOfFile and NtMapViewOfSection; returns `(addr, view_size)`
+/// where `view_size` is the actual mapped length rounded up to the guest page size (0 on failure).
+// Wine: dlls/ntdll/unix/virtual.c virtual_map_section, map_image_into_view
+fn map_view_internal(
+    ctx: &mut Context,
+    hFileMappingObject: HANDLE,
+    dwDesiredAccess: u32,
+    offset: u64,
+    dwNumberOfBytesToMap: u32,
+    req_base: Option<u32>,
+) -> (u32, u32) {
+    let mut k = lock();
+    let alias_access = k.objects.alias_access(hFileMappingObject);
+    let Some(Object::FileMapping(m)) = k.objects.get(hFileMappingObject) else {
+        log::warn!("MapViewOfFile({hFileMappingObject:?}): not a file mapping");
+        drop(k);
+        set_last_error(ERROR_INVALID_HANDLE);
+        return (0, 0);
+    };
+    if !section_allows_view(m.protect, alias_access, dwDesiredAccess) {
+        drop(k);
+        set_last_error(5); // ERROR_ACCESS_DENIED
+        return (0, 0);
+    }
+    if let Some(addr) = m.memory {
+        // Shared memory: the view is the mapping's own memory.
+        if offset >= m.size {
+            drop(k);
+            set_last_error(5); // ERROR_ACCESS_DENIED
+            return (0, 0);
+        }
+        let max_len = m.size.saturating_sub(offset).min(0xffff_f000) as u32;
+        let view_len = if dwNumberOfBytesToMap != 0 {
+            dwNumberOfBytesToMap.min(max_len)
+        } else {
+            max_len
+        };
+        let view = addr.wrapping_add(offset as u32);
+        if let Some(req) = req_base
+            && req != view
+        {
+            drop(k);
+            crate::faked::faked!(
+                kind: "differs",
+                "ntdll",
+                "NtMapViewOfSection: non-NULL BaseAddress for paging-file section cannot be relocated: STATUS_CONFLICTING_ADDRESSES"
+            );
+            set_last_error(487); // ERROR_INVALID_ADDRESS
+            return (0, 0);
+        }
+        drop(k);
+        shared_hold(addr);
+        SHARED_VIEWS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((view, addr, view_protection(dwDesiredAccess)));
+        return (view, runtime::round_to_page(view_len.max(1)));
+    }
+    let (file_h, size, image, pe_info) = (m.file, m.size, m.image, m.pe_info.clone());
+    let layout_image = image
+        && offset == 0
+        && dwNumberOfBytesToMap == 0
+        && pe_info
+            .as_ref()
+            .is_some_and(|pe| pe.size_of_image > 0 && pe.size_of_image <= 0xffff_f000);
+    let len = if layout_image {
+        let img = pe_info.as_ref().map_or(0, |pe| pe.size_of_image);
+        runtime::round_to_page(img) as u64
+    } else if dwNumberOfBytesToMap != 0 {
+        dwNumberOfBytesToMap as u64
+    } else {
+        size.saturating_sub(offset)
+    };
+    if len > 0xffff_f000 || (req_base.is_none() && !room_for(len)) {
+        drop(k);
+        log::warn!("MapViewOfFile({hFileMappingObject:?}): no room for {len:#x} bytes");
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return (0, 0);
+    }
+    let len = len as u32;
+    let desc = format!("view {hFileMappingObject:?}+{offset:#x}");
+    let Some(Object::File(file)) = k.objects.get_mut(file_h) else {
+        drop(k);
+        set_last_error(ERROR_INVALID_HANDLE);
+        return (0, 0);
+    };
+    // (The address range is taken only once the view is certain: no early return after it.)
+    let alloc_len = len.max(1);
+    let addr = if let Some(req) = req_base {
+        if !super::state::mappings().reserve_at(desc.clone(), req, alloc_len) {
+            drop(k);
+            set_last_error(487); // ERROR_INVALID_ADDRESS
+            return (0, 0);
+        }
+        req
+    } else {
+        super::state::mappings().alloc(desc.clone(), alloc_len)
+    };
+    let pos = file.stream_position().unwrap_or(0);
+    // (The mapping allocator handed out [addr, addr+alloc_len): guest memory, so the slice is
+    // there; taken checked all the same, issue 1086.)
+    let Some(buf) = crate::guest::bytes_mut(&mut ctx.memory, addr, len as usize) else {
+        drop(k);
+        super::state::mappings().remove(addr, &desc);
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return (0, 0);
+    };
+    buf.fill(0);
+    if layout_image && let Some(ref pe) = pe_info {
+        // Lay out PE headers at offset 0 and each section at its VirtualAddress.
+        let hdr_len = if pe.size_of_headers != 0 {
+            pe.size_of_headers as usize
+        } else {
+            pe.sections
+                .iter()
+                .map(|s| s.0 as usize)
+                .min()
+                .unwrap_or(size.min(usize::MAX as u64) as usize)
+        }
+        .min(buf.len());
+        if let Some(hdr) = buf.get_mut(..hdr_len) {
+            read_file_at(file, 0, hdr);
+        }
+        for &(vaddr, raw_off, raw_size) in &pe.sections {
+            let dst_start = vaddr as usize;
+            let avail = buf.len().saturating_sub(dst_start);
+            let copy_len = (raw_size as usize).min(avail);
+            if copy_len > 0
+                && let Some(dst) = buf.get_mut(dst_start..dst_start.saturating_add(copy_len))
+            {
+                read_file_at(file, raw_off as u64, dst);
+            }
+        }
+    } else {
+        read_file_at(file, offset, buf);
+    }
+    let _ = file.seek(SeekFrom::Start(pos));
+    super::k32file3::view_mapped(hFileMappingObject.to_raw(), addr);
+    drop(k);
+    let mapped_len = runtime::round_to_page(alloc_len);
+    VIEWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((
+            addr,
+            if layout_image { mapped_len } else { alloc_len },
+            desc,
+            view_protection(dwDesiredAccess),
+            image,
+        ));
+    (addr, mapped_len)
+}
+
 // Wine: dlls/kernelbase/memory.c MapViewOfFile (MapViewOfFileEx, NtMapViewOfSection)
 #[win32_derive::dllexport]
 pub fn MapViewOfFile(
@@ -1949,88 +2144,15 @@ pub fn MapViewOfFile(
     dwNumberOfBytesToMap: u32,
 ) -> u32 {
     let offset = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
-    let mut k = lock();
-    let alias_access = k.objects.alias_access(hFileMappingObject);
-    let Some(Object::FileMapping(m)) = k.objects.get(hFileMappingObject) else {
-        log::warn!("MapViewOfFile({hFileMappingObject:?}): not a file mapping");
-        drop(k);
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    if !section_allows_view(m.protect, alias_access, dwDesiredAccess) {
-        drop(k);
-        set_last_error(5); // ERROR_ACCESS_DENIED
-        return 0;
-    }
-    if let Some(addr) = m.memory {
-        // Shared memory: the view is the mapping's own memory.
-        if offset >= m.size {
-            drop(k);
-            set_last_error(5); // ERROR_ACCESS_DENIED
-            return 0;
-        }
-        drop(k);
-        shared_hold(addr);
-        let view = addr + offset as u32;
-        SHARED_VIEWS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((view, addr, view_protection(dwDesiredAccess)));
-        return view;
-    }
-    let (file_h, size, image) = (m.file, m.size, m.image);
-    let len = if dwNumberOfBytesToMap != 0 {
-        dwNumberOfBytesToMap as u64
-    } else {
-        size.saturating_sub(offset)
-    };
-    if !room_for(len) {
-        drop(k);
-        log::warn!("MapViewOfFile({hFileMappingObject:?}): no room for {len:#x} bytes");
-        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return 0;
-    }
-    let len = len as u32;
-    let desc = format!("view {hFileMappingObject:?}+{offset:#x}");
-    let Some(Object::File(file)) = k.objects.get_mut(file_h) else {
-        drop(k);
-        set_last_error(ERROR_INVALID_HANDLE);
-        return 0;
-    };
-    // (The address range is taken only once the view is certain: no early return after it.)
-    let addr = super::state::mappings().alloc(desc.clone(), len.max(1));
-    let pos = file.stream_position().unwrap_or(0);
-    // (The mapping allocator handed out [addr, addr+len): guest memory, so the slice is
-    // there; taken checked all the same, issue 1086.)
-    let Some(buf) = crate::guest::bytes_mut(&mut ctx.memory, addr, len as usize) else {
-        drop(k);
-        super::state::mappings().remove(addr, &desc);
-        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return 0;
-    };
-    buf.fill(0);
-    let _ = file.seek(SeekFrom::Start(offset));
-    let mut total = 0;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => total += n,
-        }
-    }
-    let _ = file.seek(SeekFrom::Start(pos));
-    super::k32file3::view_mapped(hFileMappingObject.to_raw(), addr);
-    drop(k);
-    VIEWS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push((
-            addr,
-            len.max(1),
-            desc,
-            view_protection(dwDesiredAccess),
-            image,
-        ));
-    addr
+    map_view_internal(
+        ctx,
+        hFileMappingObject,
+        dwDesiredAccess,
+        offset,
+        dwNumberOfBytesToMap,
+        None,
+    )
+    .0
 }
 
 /// UnmapViewOfFile. Wine: dlls/kernelbase/memory.c UnmapViewOfFile -> NtUnmapViewOfSection:
@@ -2098,6 +2220,9 @@ struct PeSectionInfo {
     entry_rva: u32,
     image_base: u32,
     size_of_image: u32,
+    size_of_headers: u32,
+    /// `(virtual_address, pointer_to_raw_data, size_of_raw_data)` per PE section.
+    sections: Vec<(u32, u32, u32)>,
     file_size: u32,
     stack_reserve: u32,
     stack_commit: u32,
@@ -2147,6 +2272,7 @@ fn parse_pe_section_info(data: &[u8]) -> Option<PeSectionInfo> {
     let major_subsys = read_u16_le(data, oh.checked_add(48)?)?;
     let minor_subsys = read_u16_le(data, oh.checked_add(50)?)?;
     let size_of_image = read_u32_le(data, oh.checked_add(56)?)?;
+    let size_of_headers = read_u32_le(data, oh.checked_add(60)?)?;
     let checksum = read_u32_le(data, oh.checked_add(64)?)?;
     let subsystem = u32::from(read_u16_le(data, oh.checked_add(68)?)?);
     let dll_characteristics = read_u16_le(data, oh.checked_add(70)?)?;
@@ -2170,6 +2296,7 @@ fn parse_pe_section_info(data: &[u8]) -> Option<PeSectionInfo> {
     let loader_flags = u32::from(clr_present);
     let mut has_code = size_of_code != 0;
     let sec_start = oh.checked_add(opt_size)?;
+    let mut sections = Vec::new();
     for i in 0..nsec {
         let Some(sh) = sec_start.checked_add(i.checked_mul(40)?) else {
             break;
@@ -2178,6 +2305,13 @@ fn parse_pe_section_info(data: &[u8]) -> Option<PeSectionInfo> {
             && sc & 0x20 != 0
         {
             has_code = true;
+        }
+        if let (Some(vaddr), Some(raw_size), Some(raw_off)) = (
+            read_u32_le(data, sh.checked_add(12)?),
+            read_u32_le(data, sh.checked_add(16)?),
+            read_u32_le(data, sh.checked_add(20)?),
+        ) {
+            sections.push((vaddr, raw_off, raw_size));
         }
     }
     // ImageDynamicallyRelocated (bit 2 = 0x04) when IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE (0x40).
@@ -2190,6 +2324,8 @@ fn parse_pe_section_info(data: &[u8]) -> Option<PeSectionInfo> {
         entry_rva,
         image_base,
         size_of_image,
+        size_of_headers,
+        sections,
         file_size: data.len().min(u32::MAX as usize) as u32,
         stack_reserve,
         stack_commit,
@@ -2325,16 +2461,20 @@ pub(crate) fn nt_map_view_of_section(
     offset_ptr: u32,
     view_size_ptr: u32,
     _inherit: u32,
-    _alloc_type: u32,
+    alloc_type: u32,
     protect: u32,
 ) -> u32 {
     const STATUS_SUCCESS: u32 = 0;
     const STATUS_IMAGE_NOT_AT_BASE: u32 = 0x4000_0003;
     const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
     const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
-    const STATUS_INVALID_PAGE_PROTECTION: u32 = 0xc000_0045;
-    const STATUS_INVALID_PARAMETER_4: u32 = 0xc000_00f2;
     const STATUS_NO_MEMORY: u32 = 0xc000_0017;
+    const STATUS_CONFLICTING_ADDRESSES: u32 = 0xc000_0018;
+    const STATUS_INVALID_PAGE_PROTECTION: u32 = 0xc000_0045;
+    const STATUS_MAPPED_ALIGNMENT: u32 = 0xc000_00b8;
+    const STATUS_INVALID_PARAMETER_4: u32 = 0xc000_00f2;
+    const AT_ROUND_TO_PAGE: u32 = 0x4000_0000;
+    const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
 
     let proc_raw = process.to_raw();
     if proc_raw != 0xffff_ffff && proc_raw != 0x7fff_ffff && !super::selfproc::is_open(proc_raw) {
@@ -2346,12 +2486,32 @@ pub(crate) fn nt_map_view_of_section(
     if zero_bits > 21 {
         return STATUS_INVALID_PARAMETER_4;
     }
+    let Some(mut req_base) = crate::guest::bytes(&ctx.memory, base_addr_ptr, 4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+    else {
+        return STATUS_ACCESS_VIOLATION;
+    };
     let Some(req_size) = crate::guest::bytes(&ctx.memory, view_size_ptr, 4)
         .and_then(|b| b.try_into().ok())
         .map(u32::from_le_bytes)
     else {
         return STATUS_ACCESS_VIOLATION;
     };
+    if zero_bits != 0 && req_base != 0 && (req_base >> (32u32.saturating_sub(zero_bits))) != 0 {
+        return STATUS_INVALID_PARAMETER_4;
+    }
+    let align_mask = if alloc_type & AT_ROUND_TO_PAGE != 0 {
+        req_base &= !0xfff;
+        0xfff
+    } else if alloc_type & MEM_REPLACE_PLACEHOLDER != 0 {
+        0xfff
+    } else {
+        0xffff
+    };
+    if req_base != 0 && (req_base & align_mask) != 0 {
+        return STATUS_MAPPED_ALIGNMENT;
+    }
     let offset = if offset_ptr != 0 {
         let Some(off_bytes) = crate::guest::bytes(&ctx.memory, offset_ptr, 8) else {
             return STATUS_ACCESS_VIOLATION;
@@ -2372,22 +2532,22 @@ pub(crate) fn nt_map_view_of_section(
         _ => return STATUS_INVALID_PAGE_PROTECTION,
     };
 
-    let (pe_info, map_size) = {
+    let pe_info = {
         let k = lock();
         let Some(Object::FileMapping(m)) = k.objects.get(section) else {
             return STATUS_INVALID_HANDLE;
         };
-        (m.pe_info.clone(), m.size)
+        m.pe_info.clone()
     };
 
     let prev_err = super::last_error();
-    let addr = MapViewOfFile(
+    let (addr, mapped_len) = map_view_internal(
         ctx,
         section,
         desired_access,
-        (offset >> 32) as u32,
-        offset as u32,
+        offset,
         req_size,
+        (req_base != 0).then_some(req_base),
     );
     let err = super::last_error();
     set_last_error(prev_err);
@@ -2395,17 +2555,11 @@ pub(crate) fn nt_map_view_of_section(
         return match err {
             6 => STATUS_INVALID_HANDLE,
             5 => 0xc000_0022, // STATUS_ACCESS_DENIED
+            487 => STATUS_CONFLICTING_ADDRESSES,
             _ => STATUS_NO_MEMORY,
         };
     }
 
-    let mapped_len = if let Some(ref pe) = pe_info {
-        runtime::round_to_page(pe.size_of_image.max(1))
-    } else if req_size != 0 {
-        runtime::round_to_page(req_size)
-    } else {
-        runtime::round_to_page(map_size.saturating_sub(offset).min(u32::MAX as u64) as u32)
-    };
     if !crate::guest::write_bytes(&mut ctx.memory, base_addr_ptr, &addr.to_le_bytes())
         || !crate::guest::write_bytes(&mut ctx.memory, view_size_ptr, &mapped_len.to_le_bytes())
     {

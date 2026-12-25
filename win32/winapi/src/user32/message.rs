@@ -117,14 +117,27 @@ win32flags! {
 }
 
 fn mouse_button_to_wm(is_down: bool, message: &host::MouseMessage) -> WM {
+    // Wine: dlls/win32u/input.c: swap logical left/right mouse button messages when
+    // SwapMouseButton / SPI_SETMOUSEBUTTONSWAP (SM_SWAPBUTTON) is active.
+    let swapped = super::unimpl::mouse_buttons_swapped_get();
+    let logical_left = if swapped {
+        host::MouseButton::Right
+    } else {
+        host::MouseButton::Left
+    };
+    let logical_right = if swapped {
+        host::MouseButton::Left
+    } else {
+        host::MouseButton::Right
+    };
     // Can't use a match here because MouseButton is a bitfield, not an enum.
-    if message.button == host::MouseButton::Left {
+    if message.button == logical_left {
         if is_down {
             return WM::LBUTTONDOWN;
         } else {
             return WM::LBUTTONUP;
         }
-    } else if message.button == host::MouseButton::Right {
+    } else if message.button == logical_right {
         if is_down {
             return WM::RBUTTONDOWN;
         } else {
@@ -142,15 +155,16 @@ fn mouse_button_to_wm(is_down: bool, message: &host::MouseMessage) -> WM {
 }
 
 fn mouse_msg(wm: WM, hwnd: HWND, message: &host::MouseMessage) -> MSG {
+    let swapped = super::unimpl::mouse_buttons_swapped_get();
     let mut wParam = MK::empty();
     if message.buttons.contains(host::MouseButton::Left) {
-        wParam |= MK::LBUTTON;
+        wParam |= if swapped { MK::RBUTTON } else { MK::LBUTTON };
     }
     if message.buttons.contains(host::MouseButton::Middle) {
         wParam |= MK::MBUTTON;
     }
     if message.buttons.contains(host::MouseButton::Right) {
-        wParam |= MK::RBUTTON;
+        wParam |= if swapped { MK::LBUTTON } else { MK::RBUTTON };
     }
 
     // pt: the screen position (canvas + canvas_origin); lParam: hwnd's client coordinates, the
@@ -241,9 +255,10 @@ fn key_msg(hwnd: HWND, key: &host::KeyMessage, down: bool) -> MSG {
 }
 
 /// Post a message to the target window's owning thread queue (or the main thread's queue
-/// when `hwnd` is null or belongs to the main thread).
+/// when `hwnd` is null or belongs to the main thread). Returns `false` and logs the drop
+/// when the target window's owning thread has ended or has not started yet.
 // Wine: dlls/win32u/message.c NtUserPostMessage, server/queue.c send_message
-pub fn post_message(hwnd: HWND, message: u32, wParam: WPARAM, lParam: LPARAM) {
+pub(crate) fn try_post_message(hwnd: HWND, message: u32, wParam: WPARAM, lParam: LPARAM) -> bool {
     let (time, pt) = message_stamp();
     let msg = MSG {
         hwnd,
@@ -261,11 +276,23 @@ pub fn post_message(hwnd: HWND, message: u32, wParam: WPARAM, lParam: LPARAM) {
         if crate::kernel32::thread_alive(owner) && !crate::kernel32::unstarted(owner) {
             let depth = push_thread_message(owner, msg);
             thread_stats(depth);
+            return true;
         }
-        return;
+        log::warn!(
+            "PostMessage({hwnd:?}, {message:#x}): target window's thread {owner} is not running; dropping message"
+        );
+        return false;
     }
     let mut queue = state().message_queue.borrow_mut();
     queue.push_back(msg, QS_POSTED);
+    true
+}
+
+/// Post a message to the target window's owning thread queue (ignoring delivery failure when
+/// the owning thread has already exited).
+// Wine: dlls/win32u/message.c NtUserPostMessage, server/queue.c send_message
+pub fn post_message(hwnd: HWND, message: u32, wParam: WPARAM, lParam: LPARAM) {
+    let _ = try_post_message(hwnd, message, wParam, lParam);
 }
 
 // provenance: wine-informed dlls/win32u/message.c peek_message (LGPL-2.1-or-later)
@@ -2373,7 +2400,10 @@ fn post_window_message(ctx: &mut Context, hWnd: HWND, msg: u32, w: WPARAM, l: LP
         crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
         return false;
     }
-    post_message(hWnd, msg, w, l);
+    if !try_post_message(hWnd, msg, w, l) {
+        crate::kernel32::set_last_error(1444); // ERROR_INVALID_THREAD_ID
+        return false;
+    }
     true
 }
 

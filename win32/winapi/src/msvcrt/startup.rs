@@ -65,21 +65,38 @@ fn parse_cmdline(cmd: &[u8]) -> Vec<(Vec<u8>, bool)> {
 /// Expand unquoted wildcard arguments (after argv[0]) against the guest filesystem when
 /// `doWildCard` is requested in __getmainargs/__wgetmainargs.
 // C / MSDN: Expanding Wildcard Arguments
+// Wine: dlls/msvcrt/data.c expand_argument
 fn expand_wildcard_arg(arg: &[u8]) -> Option<Vec<Vec<u8>>> {
     if !arg.iter().any(|&b| b == b'*' || b == b'?') {
         return None;
     }
-    let s = String::from_utf8_lossy(arg);
-    let split = s.rfind(['\\', '/']).map_or(0, |i| i.saturating_add(1));
-    let prefix = s.get(..split).unwrap_or("");
+    let split = arg
+        .iter()
+        .rposition(|&b| b == b'\\' || b == b'/')
+        .map_or(0, |i| i.saturating_add(1));
+    let prefix = arg.get(..split).unwrap_or(&[]);
     // Wildcards in directory components are not expanded (data.c:162 `%s*\*`).
-    if prefix.contains(['*', '?']) {
+    if prefix.iter().any(|&b| b == b'*' || b == b'?') {
         return None;
     }
-    let matches: Vec<Vec<u8>> = kernel32::find_entries(&s)
+    let pattern: String = arg
+        .iter()
+        .map(|&b| char::from_u32(u32::from(kernel32::cp1252_to_unicode(b))).unwrap_or('?'))
+        .collect();
+    let matches: Vec<Vec<u8>> = kernel32::find_entries(&pattern)
         .into_iter()
         .filter(|e| e.name != "." && e.name != "..")
-        .map(|e| format!("{prefix}{}", e.name).into_bytes())
+        .map(|e| {
+            let mut out = Vec::with_capacity(prefix.len().saturating_add(e.name.len()));
+            out.extend_from_slice(prefix);
+            out.extend(e.name.chars().map(|c| {
+                u16::try_from(c as u32)
+                    .ok()
+                    .and_then(kernel32::unicode_to_cp1252)
+                    .unwrap_or(b'?')
+            }));
+            out
+        })
         .collect();
     (!matches.is_empty()).then_some(matches)
 }
@@ -573,9 +590,9 @@ pub fn signal(_ctx: &mut Context, sig: i32, handler: u32) -> u32 {
 /// The C runtime's exception filter (Wine: dlls/msvcrt/except.c msvcrt_exception_filter): an
 /// access violation, a floating-point exception or an illegal instruction goes to the
 /// program's SIGSEGV, SIGFPE or SIGILL handler, if it set one (reset to SIG_DFL first; SIGFPE's
-/// gets the _FPE_ code too), and execution continues (EXCEPTION_CONTINUE_EXECUTION, -1);
-/// SIG_IGN continues without a call; otherwise EXCEPTION_CONTINUE_SEARCH (0). (Wine also points
-/// _pxcptinfoptrs at the exception for the handler's duration; not here.)
+/// gets the _FPE_ code too), with *__pxcptinfoptrs() pointing at `ptrs` for the handler's
+/// duration (restored afterward), and execution continues (EXCEPTION_CONTINUE_EXECUTION, -1);
+/// SIG_IGN continues without a call; otherwise EXCEPTION_CONTINUE_SEARCH (0).
 // provenance: wine-port dlls/msvcrt/except.c msvcrt_exception_filter (LGPL-2.1-or-later)
 pub(super) fn exception_filter(ctx: &mut Context, ptrs: u32) -> i32 {
     const CONTINUE_SEARCH: i32 = 0;
@@ -606,10 +623,14 @@ pub(super) fn exception_filter(ctx: &mut Context, ptrs: u32) -> i32 {
         SIG_IGN => CONTINUE_EXECUTION,
         f => {
             state().signals.insert(sig, SIG_DFL);
+            let slot = super::tls(ctx).wrapping_add(super::Tls::XCPTINFO);
+            let prev = read_ptr(ctx, slot);
+            write_ptr(ctx, slot, ptrs);
             match fpe {
                 Some(fpe) => call_cdecl(ctx, f, &[sig as u32, fpe]),
                 None => call_cdecl(ctx, f, &[sig as u32]),
             };
+            write_ptr(ctx, slot, prev);
             CONTINUE_EXECUTION
         }
     }

@@ -228,6 +228,8 @@ struct Tex {
     base_level: u32,
     /// Bytes of GL storage (all levels and faces), for THESEUS_D3D9_STATS.
     bytes: u64,
+    /// Per-subresource `Object::data_gen` last uploaded for D3DPOOL_SYSTEMMEM textures.
+    uploaded_gen: Vec<u32>,
 }
 
 enum Trash {
@@ -1222,6 +1224,7 @@ impl Backend {
                     levels,
                     base_level: 0,
                     bytes,
+                    uploaded_gen: Vec::new(),
                 },
             );
             self.tex_live.0 += 1;
@@ -1229,27 +1232,32 @@ impl Backend {
             if gl_fmt.convert == format::Convert::Blocks {
                 self.tex_live.2 += bytes;
             }
-            // Contents written before the GL texture existed.
-            if o.children.is_empty() {
-                if o.data != 0
-                    && let Some(so) = st.objects.get_mut(&owner)
-                {
-                    super::mark_dirty(so);
-                    so.dirty_rows = None;
-                }
-            } else {
-                for c in &o.children {
-                    if let Some(co) = st.objects.get_mut(c)
-                        && co.data != 0
+            // Contents written before the GL texture existed. SYSTEMMEM tracks upload
+            // freshness via data_gen/uploaded_gen so Object::dirty stays intact for
+            // UpdateTexture. Depth textures cannot be uploaded on GLES 3/WebGL2; avoid
+            // falsely marking an unread/unwritten lockable depth buffer dirty on read_back.
+            if o.pool != super::D3DPOOL_SYSTEMMEM && !gl_fmt.depth {
+                if o.children.is_empty() {
+                    if o.data != 0
+                        && let Some(so) = st.objects.get_mut(&owner)
                     {
-                        super::mark_dirty(co);
-                        co.dirty_rows = None;
+                        super::mark_dirty(so);
+                        so.dirty_rows = None;
+                    }
+                } else {
+                    for c in &o.children {
+                        if let Some(co) = st.objects.get_mut(c)
+                            && co.data != 0
+                        {
+                            super::mark_dirty(co);
+                            co.dirty_rows = None;
+                        }
                     }
                 }
             }
         }
         // Upload the levels written since. SYSTEMMEM textures keep their dirty state for
-        // UpdateTexture; direct sampling uploads from guest memory without clearing it.
+        // UpdateTexture; direct sampling tracks uploads per level via data_gen/uploaded_gen.
         let sysmem = o.pool == super::D3DPOOL_SYSTEMMEM;
         let parts: Vec<u32> = if o.children.is_empty() {
             vec![owner]
@@ -1260,18 +1268,28 @@ impl Backend {
             let Some(po) = st.objects.get_mut(part) else {
                 continue;
             };
-            if po.data == 0 || (!sysmem && !po.dirty) {
+            if po.data == 0 {
                 continue;
             }
             let (rows, rect) = if sysmem {
+                let Some(t) = self.textures.get_mut(&owner) else {
+                    continue;
+                };
+                if !super::sysmem_needs_upload(&mut t.uploaded_gen, i, po.data_gen) {
+                    continue;
+                }
                 (None, None)
             } else {
+                if !po.dirty {
+                    continue;
+                }
                 po.dirty = false;
                 (po.dirty_rows.take(), po.dirty_rect.take())
             };
             let po = po.clone();
             let t = &self.textures[&owner];
             if t.gl.depth {
+                super::note_depth_upload_skipped(po.format);
                 continue;
             }
             let (pitch, slice) = super::image_size(po.format, po.width, po.height);
@@ -5030,4 +5048,25 @@ fn write_surface(gx: &Gx<'_>, st: &mut State, dir: &str, surface: u32, label: &s
 fn bytemuck_f32(f: &mut [f32]) -> &mut [u8] {
     // SAFETY: f32 has no invalid bit patterns and u8 has alignment 1.
     unsafe { std::slice::from_raw_parts_mut(f.as_mut_ptr().cast::<u8>(), f.len() * 4) }
+}
+
+#[cfg(test)]
+pub(super) fn test_enable_stats() {
+    if let Some(b) = backend_lock().as_mut()
+        && b.stats.is_none()
+    {
+        b.stats = Some(Stats {
+            since: host::host().time_ns(),
+            ..Default::default()
+        });
+    }
+}
+
+#[cfg(test)]
+pub(super) fn test_tex_uploads(owner: u32) -> u32 {
+    backend_lock()
+        .as_ref()
+        .and_then(|b| b.stats.as_ref())
+        .and_then(|s| s.by_tex.get(&owner))
+        .map_or(0, |e| e.0)
 }

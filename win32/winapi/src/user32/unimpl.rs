@@ -107,6 +107,10 @@ pub(super) fn double_click_time_get() -> u32 {
 }
 
 pub(super) fn double_click_time_set(ms: u32) {
+    crate::faked::faked!(
+        "user32",
+        "SetDoubleClickTime/SPI_SETDOUBLECLICKTIME: stored value is not used to synthesize WM_*BUTTONDBLCLK messages"
+    );
     let val = if ms == 0 { 500 } else { ms.min(5000) };
     DOUBLE_CLICK_TIME.store(val, std::sync::atomic::Ordering::Relaxed);
 }

@@ -353,6 +353,18 @@ fn untracked_mapped(mem: &runtime::Memory, addr: u32) -> Untracked {
         // PAGE_READONLY and allocation PAGE_EXECUTE_WRITECOPY; Wine: kernel32 virtual.c 4304-4319).
         let end = view.wrapping_add(len).wrapping_add(0xfff) & !0xfff;
         if super::vista::image_view(addr) {
+            if let Some((start, sec_len, sec_prot)) =
+                image_section(mem, view, addr.wrapping_sub(view))
+            {
+                let sec_end = view.wrapping_add(start).wrapping_add(sec_len).min(end);
+                return Untracked {
+                    alloc_base: view & !0xfff,
+                    alloc_prot: PAGE_EXECUTE_WRITECOPY,
+                    size: sec_end.saturating_sub(page).max(0x1000),
+                    protect: sec_prot,
+                    kind: MEM_IMAGE,
+                };
+            }
             return Untracked {
                 alloc_base: view & !0xfff,
                 alloc_prot: PAGE_EXECUTE_WRITECOPY,

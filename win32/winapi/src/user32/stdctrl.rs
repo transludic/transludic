@@ -5,9 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
-/// Call the underlying `DefWindowProcA/W` directly (bypassing `maybe_dispatch`) so nested
-/// messages dispatched while `DefWindowProc` runs (e.g. `WM_CLOSE` -> `DestroyWindow` ->
-/// `WM_NCDESTROY`) still route through `static_proc`/`button_proc` without leaking state.
+/// Call `DefWindowProcA/W` for messages not handled by `static_proc`/`button_proc`.
 fn def(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide: bool) -> u32 {
     let h = HWND::from_raw(hwnd);
     if wide {
@@ -15,27 +13,6 @@ fn def(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide: bool) -> u3
     } else {
         super::window::def_window_proc_a_inner(ctx, h, msg.try_into(), w, l)
     }
-}
-
-/// Dispatch `DefWindowProcA/W` to `static_proc` or `button_proc` when `hwnd` is a builtin
-/// `"Static"` or `"Button"` window (keeping the class's `lpfnWndProc` at the guest-callable
-/// `DefWindowProc` address so direct guest calls and subclassing work without reserved thunks).
-pub(crate) fn maybe_dispatch(
-    ctx: &mut Context,
-    hwnd: u32,
-    msg: u32,
-    w: u32,
-    l: u32,
-    wide: bool,
-) -> Option<u32> {
-    let class = super::wnd::class_name_of(hwnd)?;
-    if class.eq_ignore_ascii_case("static") {
-        return Some(static_proc(ctx, hwnd, msg, w, l, wide));
-    }
-    if class.eq_ignore_ascii_case("button") {
-        return Some(button_proc(ctx, hwnd, msg, w, l, wide));
-    }
-    None
 }
 
 use runtime::Context;
@@ -49,6 +26,7 @@ const WM_SETTEXT: u32 = 0x000c;
 const WM_PAINT: u32 = 0x000f;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_SYSCOLORCHANGE: u32 = 0x0015;
+const WM_DRAWITEM: u32 = 0x002b;
 const WM_SETFONT: u32 = 0x0030;
 const WM_GETFONT: u32 = 0x0031;
 const WM_NCCREATE: u32 = 0x0081;
@@ -87,6 +65,12 @@ const SS_LEFT: u32 = 0x00;
 const SS_CENTER: u32 = 0x01;
 const SS_RIGHT: u32 = 0x02;
 const SS_ICON: u32 = 0x03;
+const SS_BLACKRECT: u32 = 0x04;
+const SS_GRAYRECT: u32 = 0x05;
+const SS_WHITERECT: u32 = 0x06;
+const SS_BLACKFRAME: u32 = 0x07;
+const SS_GRAYFRAME: u32 = 0x08;
+const SS_WHITEFRAME: u32 = 0x09;
 const SS_SIMPLE: u32 = 0x0b;
 const SS_LEFTNOWORDWRAP: u32 = 0x0c;
 const SS_OWNERDRAW: u32 = 0x0d;
@@ -94,19 +78,63 @@ const SS_BITMAP: u32 = 0x0e;
 const SS_ENHMETAFILE: u32 = 0x0f;
 const SS_ETCHEDHORZ: u32 = 0x10;
 const SS_ETCHEDVERT: u32 = 0x11;
+const SS_ETCHEDFRAME: u32 = 0x12;
 const SS_TYPEMASK: u32 = 0x1f;
+const SS_NOPREFIX: u32 = 0x0080;
 const SS_NOTIFY: u32 = 0x0100;
 const SS_CENTERIMAGE: u32 = 0x0200;
 const SS_REALSIZECONTROL: u32 = 0x0040;
 const SS_REALSIZEIMAGE: u32 = 0x0800;
 const SS_SUNKEN: u32 = 0x1000;
 
+const WS_EX_RIGHT: u32 = 0x0000_1000;
+const WS_EX_STATICEDGE: u32 = 0x0002_0000;
+
+const ODT_BUTTON: u32 = 4;
+const ODT_STATIC: u32 = 5;
+const ODA_DRAWENTIRE: u32 = 1;
+const ODS_SELECTED: u32 = 0x0001;
+const ODS_DISABLED: u32 = 0x0004;
+const ODS_FOCUS: u32 = 0x0010;
+
+const BS_LEFTTEXT: u32 = 0x0020;
+const BS_LEFT: u32 = 0x0100;
+const BS_RIGHT: u32 = 0x0200;
+const BS_CENTER: u32 = 0x0300;
+const BS_TOP: u32 = 0x0400;
+const BS_BOTTOM: u32 = 0x0800;
+const BS_VCENTER: u32 = 0x0c00;
+const BS_PUSHLIKE: u32 = 0x1000;
+const BS_MULTILINE: u32 = 0x2000;
+
+const DT_LEFT: u32 = 0x0000;
+const DT_CENTER: u32 = 0x0001;
+const DT_RIGHT: u32 = 0x0002;
+const DT_VCENTER: u32 = 0x0004;
+const DT_BOTTOM: u32 = 0x0008;
+const DT_WORDBREAK: u32 = 0x0010;
+const DT_SINGLELINE: u32 = 0x0020;
+const DT_EXPANDTABS: u32 = 0x0040;
+const DT_CALCRECT: u32 = 0x0400;
+const DT_NOPREFIX: u32 = 0x0800;
+
+const COLOR_WINDOW: i32 = 5;
+const COLOR_WINDOWFRAME: i32 = 6;
+const COLOR_3DFACE: i32 = 15;
+const COLOR_3DSHADOW: i32 = 16;
+const COLOR_GRAYTEXT: i32 = 17;
+const COLOR_BTNTEXT: i32 = 18;
+const COLOR_3DHILIGHT: i32 = 20;
+const COLOR_3DDKSHADOW: i32 = 21;
+const COLOR_3DLIGHT: i32 = 22;
+const TRANSPARENT: i32 = 1;
+const SRCCOPY: u32 = 0x00cc_0020;
+
 const STN_CLICKED: u32 = 0;
 const STN_DBLCLK: u32 = 1;
 const STN_ENABLE: u32 = 2;
 const STN_DISABLE: u32 = 3;
 
-const WS_EX_STATICEDGE: u32 = 0x0002_0000;
 const WS_TABSTOP: u32 = 0x0001_0000;
 const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
@@ -228,6 +256,313 @@ fn send_ctlcolor_static(ctx: &mut Context, hwnd: u32, hdc: u32) -> u32 {
     hbrush
 }
 
+/// Draw `hwnd`'s window text into `hdc` inside `rect` with `DrawTextW(format)`.
+fn draw_window_text(
+    ctx: &mut Context,
+    hdc: crate::gdi32::HDC,
+    hwnd: u32,
+    rect: [i32; 4],
+    format: u32,
+) -> i32 {
+    let text = super::state()
+        .windows
+        .borrow()
+        .texts
+        .get(&hwnd)
+        .cloned()
+        .unwrap_or_default();
+    if text.is_empty() {
+        return 0;
+    }
+    let slice = text.get(..text.len().min(0x7e0)).unwrap_or(&[]);
+    let mut bytes = Vec::with_capacity(16usize.saturating_add(slice.len().saturating_mul(2)));
+    for v in rect {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for &u in slice {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    controls::with_guest_bytes(ctx, &bytes, |ctx, at| {
+        super::DrawTextW(
+            ctx,
+            hdc,
+            at.wrapping_add(16),
+            slice.len() as i32,
+            at,
+            format,
+        )
+    })
+}
+
+/// Measure `hwnd`'s window text width/height using `DrawTextW(format | DT_CALCRECT)`.
+fn measure_window_text(
+    ctx: &mut Context,
+    hdc: crate::gdi32::HDC,
+    hwnd: u32,
+    rect: [i32; 4],
+    format: u32,
+) -> Option<[i32; 4]> {
+    let text = super::state()
+        .windows
+        .borrow()
+        .texts
+        .get(&hwnd)
+        .cloned()
+        .unwrap_or_default();
+    if text.is_empty() {
+        return None;
+    }
+    let slice = text.get(..text.len().min(0x7e0)).unwrap_or(&[]);
+    let mut bytes = Vec::with_capacity(16usize.saturating_add(slice.len().saturating_mul(2)));
+    for v in rect {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for &u in slice {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    Some(controls::with_guest_bytes(ctx, &bytes, |ctx, at| {
+        super::DrawTextW(
+            ctx,
+            hdc,
+            at.wrapping_add(16),
+            slice.len() as i32,
+            at,
+            format | DT_CALCRECT,
+        );
+        [
+            ctx.memory.read::<i32>(at),
+            ctx.memory.read::<i32>(at.wrapping_add(4)),
+            ctx.memory.read::<i32>(at.wrapping_add(8)),
+            ctx.memory.read::<i32>(at.wrapping_add(12)),
+        ]
+    }))
+}
+
+/// Draw a 1-pixel 2-colour rectangular frame (`tl` top/left, `br` bottom/right).
+fn draw_bevel(ctx: &mut Context, hdc: crate::gdi32::HDC, r: [i32; 4], tl: i32, br: i32) {
+    let [l, t, rr, b] = r;
+    if rr <= l || b <= t {
+        return;
+    }
+    let tl_br = super::GetSysColorBrush(ctx, tl);
+    let br_br = super::GetSysColorBrush(ctx, br);
+    controls::fill(
+        ctx,
+        hdc,
+        [l, t, rr.saturating_sub(1), t.saturating_add(1)],
+        tl_br,
+    );
+    controls::fill(
+        ctx,
+        hdc,
+        [l, t, l.saturating_add(1), b.saturating_sub(1)],
+        tl_br,
+    );
+    controls::fill(ctx, hdc, [l, b.saturating_sub(1), rr, b], br_br);
+    controls::fill(ctx, hdc, [rr.saturating_sub(1), t, rr, b], br_br);
+}
+
+fn inset_rect(r: [i32; 4], n: i32) -> [i32; 4] {
+    [
+        r[0].saturating_add(n),
+        r[1].saturating_add(n),
+        r[2].saturating_sub(n),
+        r[3].saturating_sub(n),
+    ]
+}
+
+/// Paint a Static control into `hdc` (after `WM_CTLCOLORSTATIC` produced `hbrush`).
+// Wine: dlls/user32/static.c STATIC_PaintOwnerDrawfn, STATIC_PaintTextfn, STATIC_PaintRectfn,
+// STATIC_PaintBitmapfn, STATIC_PaintEtchedfn
+fn static_paint_dc(
+    ctx: &mut Context,
+    hwnd: u32,
+    hdc: crate::gdi32::HDC,
+    full_style: u32,
+    hbrush: u32,
+) {
+    let h = HWND::from_raw(hwnd);
+    let (cw, ch) = controls::client(hwnd);
+    let style = full_style & SS_TYPEMASK;
+    let font = with_static(hwnd, |st| st.font);
+
+    match style {
+        SS_OWNERDRAW => {
+            let old_font = (font != 0).then(|| {
+                crate::gdi32::SelectObject(ctx, hdc, crate::gdi32::HGDIOBJ::from_raw(font))
+            });
+            let parent = super::GetParent(ctx, h).to_raw();
+            if parent != 0 {
+                let id = controls::window_info(hwnd).2;
+                let state = if super::IsWindowEnabled(ctx, h) {
+                    0
+                } else {
+                    ODS_DISABLED
+                };
+                let dis = [
+                    ODT_STATIC,
+                    id,
+                    0,
+                    ODA_DRAWENTIRE,
+                    state,
+                    hwnd,
+                    hdc.to_raw(),
+                    0,
+                    0,
+                    cw as u32,
+                    ch as u32,
+                    0,
+                ];
+                controls::send_struct(ctx, parent, WM_DRAWITEM, id, dis);
+            }
+            if let Some(old) = old_font {
+                crate::gdi32::SelectObject(ctx, hdc, old);
+            }
+        }
+        SS_LEFT | SS_CENTER | SS_RIGHT | SS_SIMPLE | SS_LEFTNOWORDWRAP => {
+            if cw <= 0 || ch <= 0 {
+                return;
+            }
+            let old_font = (font != 0).then(|| {
+                crate::gdi32::SelectObject(ctx, hdc, crate::gdi32::HGDIOBJ::from_raw(font))
+            });
+            if style != SS_SIMPLE && hbrush != 0 {
+                controls::fill(ctx, hdc, [0, 0, cw, ch], hbrush);
+            }
+            let mut format = match style {
+                SS_CENTER => DT_CENTER | DT_EXPANDTABS | DT_WORDBREAK,
+                SS_RIGHT => DT_RIGHT | DT_EXPANDTABS | DT_WORDBREAK,
+                SS_SIMPLE => DT_LEFT | DT_SINGLELINE,
+                SS_LEFTNOWORDWRAP => DT_LEFT | DT_EXPANDTABS,
+                _ => DT_LEFT | DT_EXPANDTABS | DT_WORDBREAK,
+            };
+            let ex_style = super::wnd::with_window(h, |w| w.ex_style).unwrap_or(0);
+            if ex_style & WS_EX_RIGHT != 0 {
+                format = DT_RIGHT | (format & !(DT_LEFT | DT_CENTER));
+            }
+            if full_style & SS_NOPREFIX != 0 {
+                format |= DT_NOPREFIX;
+            }
+            if style != SS_SIMPLE && full_style & SS_CENTERIMAGE != 0 {
+                format |= DT_SINGLELINE | DT_VCENTER;
+            }
+            let old_color = (!super::IsWindowEnabled(ctx, h)).then(|| {
+                let gray = super::GetSysColor(ctx, COLOR_GRAYTEXT);
+                crate::gdi32::SetTextColor(ctx, hdc, gray)
+            });
+            let old_bk =
+                (style != SS_SIMPLE).then(|| crate::gdi32::SetBkMode(ctx, hdc, TRANSPARENT));
+            draw_window_text(ctx, hdc, hwnd, [0, 0, cw, ch], format);
+            if let Some(bk) = old_bk {
+                crate::gdi32::SetBkMode(ctx, hdc, bk);
+            }
+            if let Some(c) = old_color {
+                crate::gdi32::SetTextColor(ctx, hdc, c);
+            }
+            if let Some(old) = old_font {
+                crate::gdi32::SelectObject(ctx, hdc, old);
+            }
+        }
+        SS_BLACKRECT | SS_GRAYRECT | SS_WHITERECT => {
+            if cw > 0 && ch > 0 {
+                let col = match style {
+                    SS_BLACKRECT => COLOR_3DDKSHADOW,
+                    SS_GRAYRECT => COLOR_3DSHADOW,
+                    _ => COLOR_3DHILIGHT,
+                };
+                let br = super::GetSysColorBrush(ctx, col);
+                controls::fill(ctx, hdc, [0, 0, cw, ch], br);
+            }
+        }
+        SS_BLACKFRAME | SS_GRAYFRAME | SS_WHITEFRAME => {
+            if cw > 0 && ch > 0 {
+                let col = match style {
+                    SS_BLACKFRAME => COLOR_3DDKSHADOW,
+                    SS_GRAYFRAME => COLOR_3DSHADOW,
+                    _ => COLOR_3DHILIGHT,
+                };
+                draw_bevel(ctx, hdc, [0, 0, cw, ch], col, col);
+            }
+        }
+        SS_BITMAP => {
+            let hbmp = with_static(hwnd, |st| st.image);
+            if hbmp != 0
+                && crate::gdi32::GetObjectType(ctx, crate::HANDLE::from_raw(hbmp)) == OBJ_BITMAP
+            {
+                let mem_dc = crate::gdi32::CreateCompatibleDC(ctx, hdc);
+                if !mem_dc.is_null() {
+                    let (bw, bh) = controls::with_guest_bytes(ctx, &[0u8; 24], |ctx, at| {
+                        if crate::gdi32::GetObjectW(ctx, crate::HANDLE::from_raw(hbmp), 24, at) != 0
+                        {
+                            (
+                                ctx.memory.read::<i32>(at.wrapping_add(4)),
+                                ctx.memory.read::<i32>(at.wrapping_add(8)),
+                            )
+                        } else {
+                            (0, 0)
+                        }
+                    });
+                    if bw > 0 && bh > 0 && cw > 0 && ch > 0 {
+                        let old =
+                            crate::gdi32::SelectObject(ctx, mem_dc, crate::HANDLE::from_raw(hbmp));
+                        let (dx, dy, dw, dh) = if full_style & SS_CENTERIMAGE != 0 {
+                            if hbrush != 0 {
+                                controls::fill(ctx, hdc, [0, 0, cw, ch], hbrush);
+                            }
+                            (
+                                cw.saturating_sub(bw) >> 1,
+                                ch.saturating_sub(bh) >> 1,
+                                bw,
+                                bh,
+                            )
+                        } else {
+                            (0, 0, cw, ch)
+                        };
+                        crate::gdi32::StretchBlt(
+                            ctx, hdc, dx, dy, dw, dh, mem_dc, 0, 0, bw, bh, SRCCOPY,
+                        );
+                        crate::gdi32::SelectObject(ctx, mem_dc, old);
+                    }
+                    crate::gdi32::DeleteDC(ctx, mem_dc);
+                }
+            }
+        }
+        SS_ETCHEDHORZ | SS_ETCHEDVERT | SS_ETCHEDFRAME => {
+            if cw > 0 && ch > 0 {
+                draw_bevel(ctx, hdc, [0, 0, cw, ch], COLOR_3DSHADOW, COLOR_3DHILIGHT);
+                draw_bevel(
+                    ctx,
+                    hdc,
+                    inset_rect([0, 0, cw, ch], 1),
+                    COLOR_3DHILIGHT,
+                    COLOR_3DSHADOW,
+                );
+            }
+        }
+        SS_ICON => {
+            if hbrush != 0 && cw > 0 && ch > 0 {
+                controls::fill(ctx, hdc, [0, 0, cw, ch], hbrush);
+            }
+            if with_static(hwnd, |st| st.image) != 0 {
+                crate::faked::faked!(
+                    "user32",
+                    "Static SS_ICON: background filled, icon pixels are not drawn"
+                );
+            }
+        }
+        SS_ENHMETAFILE => {
+            if hbrush != 0 && cw > 0 && ch > 0 {
+                controls::fill(ctx, hdc, [0, 0, cw, ch], hbrush);
+            }
+            crate::faked::faked!(
+                "user32",
+                "Static SS_ENHMETAFILE: background filled, metafile is not drawn"
+            );
+        }
+        _ => {}
+    }
+}
+
 /// Wine: dlls/user32/static.c STATIC_TryPaintFcn.
 fn static_try_paint(ctx: &mut Context, hwnd: u32, full_style: u32) {
     if !super::IsWindowVisible(ctx, HWND::from_raw(hwnd)) {
@@ -241,12 +576,7 @@ fn static_try_paint(ctx: &mut Context, hwnd: u32, full_style: u32) {
     let hrgn = crate::gdi32::CreateRectRgn(ctx, 0, 0, cw, ch);
     crate::gdi32::SelectClipRgn(ctx, hdc, hrgn);
     let hbrush = send_ctlcolor_static(ctx, hwnd, hdc.to_raw());
-    let style = full_style & SS_TYPEMASK;
-    if has_text_style(full_style) && style != SS_OWNERDRAW && hbrush != 0 && cw > 0 && ch > 0 {
-        controls::fill(ctx, hdc, [0, 0, cw, ch], hbrush);
-    } else if style == SS_BITMAP {
-        let _ = hbrush;
-    }
+    static_paint_dc(ctx, hwnd, hdc, full_style, hbrush);
     crate::gdi32::SelectClipRgn(ctx, hdc, crate::HANDLE::null());
     if !hrgn.is_null() {
         crate::gdi32::DeleteObject(ctx, hrgn);
@@ -406,14 +736,7 @@ pub(crate) fn static_proc(
                 let hrgn = crate::gdi32::CreateRectRgn(ctx, 0, 0, cw, ch);
                 crate::gdi32::SelectClipRgn(ctx, hdc, hrgn);
                 let hbrush = send_ctlcolor_static(ctx, hwnd, w);
-                if has_text_style(full_style)
-                    && style != SS_OWNERDRAW
-                    && hbrush != 0
-                    && cw > 0
-                    && ch > 0
-                {
-                    controls::fill(ctx, hdc, [0, 0, cw, ch], hbrush);
-                }
+                static_paint_dc(ctx, hwnd, hdc, full_style, hbrush);
                 crate::gdi32::SelectClipRgn(
                     ctx,
                     hdc,
@@ -436,14 +759,7 @@ pub(crate) fn static_proc(
                         let hrgn = crate::gdi32::CreateRectRgn(ctx, 0, 0, cw, ch);
                         crate::gdi32::SelectClipRgn(ctx, hdc, hrgn);
                         let hbrush = send_ctlcolor_static(ctx, hwnd, hdc.to_raw());
-                        if has_text_style(full_style)
-                            && style != SS_OWNERDRAW
-                            && hbrush != 0
-                            && cw > 0
-                            && ch > 0
-                        {
-                            controls::fill(ctx, hdc, [0, 0, cw, ch], hbrush);
-                        }
+                        static_paint_dc(ctx, hwnd, hdc, full_style, hbrush);
                         crate::gdi32::SelectClipRgn(ctx, hdc, crate::HANDLE::null());
                         if !hrgn.is_null() {
                             crate::gdi32::DeleteObject(ctx, hrgn);
@@ -671,6 +987,332 @@ fn max_check_state(btn_type: u32) -> u32 {
     }
 }
 
+/// Check `hwnd` and uncheck every other radio button in its `WS_GROUP` group.
+// Wine: dlls/user32/button.c BUTTON_CheckAutoRadioButton
+fn check_auto_radio_button(ctx: &mut Context, hwnd: u32) {
+    let parent = super::GetParent(ctx, HWND::from_raw(hwnd));
+    let mut visited = std::collections::BTreeSet::new();
+    let mut sibling = hwnd;
+    for _ in 0..4096 {
+        if sibling == 0 || !visited.insert(sibling) {
+            break;
+        }
+        if super::wnd::send_message(ctx, sibling, WM_GETDLGCODE, 0, 0)
+            == (DLGC_BUTTON | DLGC_RADIOBUTTON)
+        {
+            super::wnd::send_message(
+                ctx,
+                sibling,
+                BM_SETCHECK,
+                if sibling == hwnd { BST_CHECKED } else { 0 },
+                0,
+            );
+        }
+        if parent.is_null() {
+            break;
+        }
+        sibling = super::GetNextDlgGroupItem(ctx, parent, HWND::from_raw(sibling), false).to_raw();
+    }
+}
+
+/// Paint a Button control into `hdc`.
+// Wine: dlls/user32/button.c PB_Paint, CB_Paint, GB_Paint, OB_Paint
+fn button_paint_dc(ctx: &mut Context, hwnd: u32, hdc: crate::gdi32::HDC, style: u32, action: u32) {
+    let h = HWND::from_raw(hwnd);
+    let (cw, ch) = controls::client(hwnd);
+    let btn_type = style & BS_TYPEMASK;
+    let (state, font, image) = with_button(hwnd, |b| (b.state, b.font, b.image));
+    let enabled = super::IsWindowEnabled(ctx, h);
+    let parent = super::GetParent(ctx, h).to_raw();
+    let target = if parent != 0 { parent } else { hwnd };
+
+    let old_font = (font != 0)
+        .then(|| crate::gdi32::SelectObject(ctx, hdc, crate::gdi32::HGDIOBJ::from_raw(font)));
+
+    let old_rgn = crate::gdi32::CreateRectRgn(ctx, 0, 0, 0, 0);
+    let had_clip = !old_rgn.is_null() && crate::gdi32::GetClipRgn(ctx, hdc, old_rgn) == 1;
+    let clip_rgn = crate::gdi32::CreateRectRgn(ctx, 0, 0, cw, ch);
+    crate::gdi32::SelectClipRgn(ctx, hdc, clip_rgn);
+
+    let text_format = |default_center: bool| -> u32 {
+        let mut fmt = match style & BS_CENTER {
+            BS_LEFT => DT_LEFT,
+            BS_RIGHT => DT_RIGHT,
+            BS_CENTER => DT_CENTER,
+            _ if default_center => DT_CENTER,
+            _ => DT_LEFT,
+        };
+        if style & BS_MULTILINE != 0 {
+            fmt |= DT_WORDBREAK;
+        } else {
+            fmt |= DT_SINGLELINE;
+            fmt |= match style & BS_VCENTER {
+                BS_TOP => 0,
+                BS_BOTTOM => DT_BOTTOM,
+                _ => DT_VCENTER,
+            };
+        }
+        fmt
+    };
+
+    if btn_type == BS_OWNERDRAW {
+        super::wnd::send_message(ctx, target, WM_CTLCOLORBTN, hdc.to_raw(), hwnd);
+        if parent != 0 {
+            let id = controls::window_info(hwnd).2;
+            let item_state = (if state & BST_FOCUS != 0 { ODS_FOCUS } else { 0 })
+                | (if state & BST_PUSHED != 0 {
+                    ODS_SELECTED
+                } else {
+                    0
+                })
+                | (if enabled { 0 } else { ODS_DISABLED });
+            let dis = [
+                ODT_BUTTON,
+                id,
+                0,
+                action,
+                item_state,
+                hwnd,
+                hdc.to_raw(),
+                0,
+                0,
+                cw as u32,
+                ch as u32,
+                0,
+            ];
+            controls::send_struct(ctx, parent, WM_DRAWITEM, id, dis);
+        }
+    } else if matches!(btn_type, BS_PUSHBUTTON | BS_DEFPUSHBUTTON | BS_USERBUTTON)
+        || (style & BS_PUSHLIKE != 0
+            && matches!(
+                btn_type,
+                BS_CHECKBOX
+                    | BS_AUTOCHECKBOX
+                    | BS_RADIOBUTTON
+                    | BS_3STATE
+                    | BS_AUTO3STATE
+                    | BS_AUTORADIOBUTTON
+            ))
+    {
+        super::wnd::send_message(ctx, target, WM_CTLCOLORBTN, hdc.to_raw(), hwnd);
+        if cw > 0 && ch > 0 {
+            let mut rc = [0, 0, cw, ch];
+            let face = super::GetSysColorBrush(ctx, COLOR_3DFACE);
+            controls::fill(ctx, hdc, rc, face);
+            if btn_type == BS_DEFPUSHBUTTON {
+                draw_bevel(ctx, hdc, rc, COLOR_WINDOWFRAME, COLOR_WINDOWFRAME);
+                rc = inset_rect(rc, 1);
+            }
+            let pushed = state & (BST_PUSHED | BST_CHECKED) != 0;
+            if pushed {
+                draw_bevel(ctx, hdc, rc, COLOR_3DSHADOW, COLOR_3DHILIGHT);
+            } else {
+                draw_bevel(ctx, hdc, rc, COLOR_3DHILIGHT, COLOR_3DDKSHADOW);
+                draw_bevel(ctx, hdc, inset_rect(rc, 1), COLOR_3DLIGHT, COLOR_3DSHADOW);
+            }
+            if style & BS_ICON != 0 {
+                crate::faked::faked!(
+                    "user32",
+                    "Button BS_ICON: button face drawn, icon is not drawn"
+                );
+            } else if style & BS_BITMAP != 0 && image != 0 {
+                let mem_dc = crate::gdi32::CreateCompatibleDC(ctx, hdc);
+                if !mem_dc.is_null() {
+                    let (bw, bh) = controls::with_guest_bytes(ctx, &[0u8; 24], |ctx, at| {
+                        if crate::gdi32::GetObjectW(ctx, crate::HANDLE::from_raw(image), 24, at)
+                            != 0
+                        {
+                            (
+                                ctx.memory.read::<i32>(at.wrapping_add(4)),
+                                ctx.memory.read::<i32>(at.wrapping_add(8)),
+                            )
+                        } else {
+                            (0, 0)
+                        }
+                    });
+                    if bw > 0 && bh > 0 {
+                        let old =
+                            crate::gdi32::SelectObject(ctx, mem_dc, crate::HANDLE::from_raw(image));
+                        let off = i32::from(pushed);
+                        let dx = cw.saturating_sub(bw) >> 1;
+                        let dy = ch.saturating_sub(bh) >> 1;
+                        crate::gdi32::StretchBlt(
+                            ctx,
+                            hdc,
+                            dx.saturating_add(off),
+                            dy.saturating_add(off),
+                            bw,
+                            bh,
+                            mem_dc,
+                            0,
+                            0,
+                            bw,
+                            bh,
+                            SRCCOPY,
+                        );
+                        crate::gdi32::SelectObject(ctx, mem_dc, old);
+                    }
+                    crate::gdi32::DeleteDC(ctx, mem_dc);
+                }
+            } else {
+                let mut tr = inset_rect(rc, 2);
+                if pushed {
+                    tr = [
+                        tr[0].saturating_add(1),
+                        tr[1].saturating_add(1),
+                        tr[2].saturating_add(1),
+                        tr[3].saturating_add(1),
+                    ];
+                }
+                let col = super::GetSysColor(
+                    ctx,
+                    if enabled {
+                        COLOR_BTNTEXT
+                    } else {
+                        COLOR_GRAYTEXT
+                    },
+                );
+                let old_c = crate::gdi32::SetTextColor(ctx, hdc, col);
+                let old_bk = crate::gdi32::SetBkMode(ctx, hdc, TRANSPARENT);
+                draw_window_text(ctx, hdc, hwnd, tr, text_format(true));
+                crate::gdi32::SetBkMode(ctx, hdc, old_bk);
+                crate::gdi32::SetTextColor(ctx, hdc, old_c);
+            }
+        }
+    } else if matches!(
+        btn_type,
+        BS_CHECKBOX
+            | BS_AUTOCHECKBOX
+            | BS_RADIOBUTTON
+            | BS_3STATE
+            | BS_AUTO3STATE
+            | BS_AUTORADIOBUTTON
+    ) {
+        let mut hbrush = send_ctlcolor_static(ctx, hwnd, hdc.to_raw());
+        if hbrush == 0 {
+            hbrush = super::GetSysColorBrush(ctx, COLOR_3DFACE);
+        }
+        if cw > 0 && ch > 0 {
+            controls::fill(ctx, hdc, [0, 0, cw, ch], hbrush);
+            let box_sz = 13i32;
+            let gap = 4i32;
+            let by = ch.saturating_sub(box_sz).max(0) >> 1;
+            let (rbox, rtext) = if style & BS_LEFTTEXT != 0 {
+                let bx = cw.saturating_sub(box_sz).max(0);
+                (
+                    [bx, by, bx.saturating_add(box_sz), by.saturating_add(box_sz)],
+                    [0, 0, bx.saturating_sub(gap).max(0), ch],
+                )
+            } else {
+                (
+                    [0, by, box_sz, by.saturating_add(box_sz)],
+                    [box_sz.saturating_add(gap), 0, cw, ch],
+                )
+            };
+            let bg_col = if enabled && state & BST_INDETERMINATE == 0 {
+                COLOR_WINDOW
+            } else {
+                COLOR_3DFACE
+            };
+            let bg_br = super::GetSysColorBrush(ctx, bg_col);
+            controls::fill(ctx, hdc, rbox, bg_br);
+            draw_bevel(ctx, hdc, rbox, COLOR_3DSHADOW, COLOR_3DHILIGHT);
+            if state & (BST_CHECKED | BST_INDETERMINATE) != 0 {
+                let mark_col = if enabled && state & BST_INDETERMINATE == 0 {
+                    COLOR_BTNTEXT
+                } else {
+                    COLOR_3DSHADOW
+                };
+                let mark_br = super::GetSysColorBrush(ctx, mark_col);
+                controls::fill(ctx, hdc, inset_rect(rbox, 3), mark_br);
+            }
+            let col = super::GetSysColor(
+                ctx,
+                if enabled {
+                    COLOR_BTNTEXT
+                } else {
+                    COLOR_GRAYTEXT
+                },
+            );
+            let old_c = crate::gdi32::SetTextColor(ctx, hdc, col);
+            let old_bk = crate::gdi32::SetBkMode(ctx, hdc, TRANSPARENT);
+            draw_window_text(ctx, hdc, hwnd, rtext, text_format(false));
+            crate::gdi32::SetBkMode(ctx, hdc, old_bk);
+            crate::gdi32::SetTextColor(ctx, hdc, old_c);
+        }
+    } else if btn_type == BS_GROUPBOX {
+        let mut hbrush = send_ctlcolor_static(ctx, hwnd, hdc.to_raw());
+        if hbrush == 0 {
+            hbrush = super::GetSysColorBrush(ctx, COLOR_3DFACE);
+        }
+        if cw > 0 && ch > 0 {
+            let tm_h = crate::gdi32::dc_text_metrics(hdc).map_or(14, |tm| tm.height);
+            let top = (tm_h >> 1).saturating_sub(1).max(0);
+            let frame = [0, top, cw, ch];
+            draw_bevel(ctx, hdc, frame, COLOR_3DSHADOW, COLOR_3DHILIGHT);
+            draw_bevel(
+                ctx,
+                hdc,
+                inset_rect(frame, 1),
+                COLOR_3DHILIGHT,
+                COLOR_3DSHADOW,
+            );
+            let label_rc = [7, 0, cw.saturating_sub(7).max(7), ch];
+            let fmt = DT_LEFT | DT_SINGLELINE;
+            if let Some(m) = measure_window_text(ctx, hdc, hwnd, label_rc, fmt) {
+                controls::fill(
+                    ctx,
+                    hdc,
+                    [
+                        m[0].saturating_sub(1),
+                        m[1],
+                        m[2].saturating_add(1),
+                        m[3].saturating_add(1),
+                    ],
+                    hbrush,
+                );
+                let col = super::GetSysColor(
+                    ctx,
+                    if enabled {
+                        COLOR_BTNTEXT
+                    } else {
+                        COLOR_GRAYTEXT
+                    },
+                );
+                let old_c = crate::gdi32::SetTextColor(ctx, hdc, col);
+                let old_bk = crate::gdi32::SetBkMode(ctx, hdc, TRANSPARENT);
+                draw_window_text(ctx, hdc, hwnd, m, fmt);
+                crate::gdi32::SetBkMode(ctx, hdc, old_bk);
+                crate::gdi32::SetTextColor(ctx, hdc, old_c);
+            }
+        }
+    } else {
+        crate::faked::faked!(
+            "user32",
+            "Button WM_PAINT: unsupported button style is not drawn"
+        );
+    }
+
+    crate::gdi32::SelectClipRgn(
+        ctx,
+        hdc,
+        if had_clip {
+            old_rgn
+        } else {
+            crate::HANDLE::null()
+        },
+    );
+    if !clip_rgn.is_null() {
+        crate::gdi32::DeleteObject(ctx, clip_rgn);
+    }
+    if !old_rgn.is_null() {
+        crate::gdi32::DeleteObject(ctx, old_rgn);
+    }
+    if let Some(old) = old_font {
+        crate::gdi32::SelectObject(ctx, hdc, old);
+    }
+}
+
 /// Wine: dlls/user32/button.c ButtonWndProc_common.
 pub(crate) fn button_proc(
     ctx: &mut Context,
@@ -739,10 +1381,19 @@ pub(crate) fn button_proc(
             1
         }
         WM_PAINT | WM_PRINTCLIENT => {
-            if w == 0 {
+            if w != 0 {
+                button_paint_dc(
+                    ctx,
+                    hwnd,
+                    crate::gdi32::HDC::from_raw(w),
+                    style,
+                    ODA_DRAWENTIRE,
+                );
+            } else {
                 controls::with_guest_bytes(ctx, &[0u8; 64], |ctx, ps| {
                     let hdc = super::BeginPaint(ctx, h, Ptr::new(ps));
                     if !hdc.is_null() {
+                        button_paint_dc(ctx, hwnd, hdc, style, ODA_DRAWENTIRE);
                         super::EndPaint(ctx, h, Ptr::new(ps));
                     }
                 });
@@ -851,7 +1502,7 @@ pub(crate) fn button_proc(
                         );
                     }
                     BS_AUTORADIOBUTTON => {
-                        super::wnd::send_message(ctx, hwnd, BM_SETCHECK, BST_CHECKED, 0);
+                        check_auto_radio_button(ctx, hwnd);
                     }
                     BS_AUTO3STATE => {
                         let next = if st & BST_INDETERMINATE != 0 {

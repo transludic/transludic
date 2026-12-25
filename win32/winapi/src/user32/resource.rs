@@ -4,16 +4,46 @@ use runtime::*;
 use super::*;
 use crate::{Ptr, gdi32, handle::HANDLE, kernel32, stub};
 
-#[win32_derive::dllexport]
-pub fn LoadCursorA(_ctx: &mut Context, _hInstance: HINSTANCE, lpCursorName: Ptr<u8>) -> HCURSOR {
-    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough.
-    0xc_0000 | (lpCursorName.addr & 0xffff)
+fn standin_name(ctx: &Context, addr: u32, wide: bool) -> Option<super::cursoricon::StandInName> {
+    let parsed = if wide {
+        parse_resource_name_w(ctx, addr)?
+    } else {
+        parse_resource_name_a(ctx, addr)?
+    };
+    Some(match parsed {
+        ResName::Id(id) => super::cursoricon::StandInName::Id(id),
+        ResName::Name(w) => super::cursoricon::StandInName::Name(w),
+    })
 }
 
+// Wine: dlls/user32/cursoricon.c LoadCursorA
 #[win32_derive::dllexport]
-pub fn LoadIconA(_ctx: &mut Context, _hInstance: HINSTANCE, lpIconName: Ptr<u8>) -> HICON {
-    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough.
-    0xc_0000 | (lpIconName.addr & 0xffff)
+pub fn LoadCursorA(ctx: &mut Context, hInstance: HINSTANCE, lpCursorName: Ptr<u8>) -> HCURSOR {
+    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough, and
+    // we record its resource origin so CopyImage can resolve the PE resource if copied.
+    let h = 0xc_0000 | (lpCursorName.addr & 0xffff);
+    super::cursoricon::register_standin(
+        h,
+        hInstance,
+        standin_name(ctx, lpCursorName.addr, false),
+        false,
+    );
+    h
+}
+
+// Wine: dlls/user32/cursoricon.c LoadIconA
+#[win32_derive::dllexport]
+pub fn LoadIconA(ctx: &mut Context, hInstance: HINSTANCE, lpIconName: Ptr<u8>) -> HICON {
+    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough, and
+    // we record its resource origin so CopyImage can resolve the PE resource if copied.
+    let h = 0xc_0000 | (lpIconName.addr & 0xffff);
+    super::cursoricon::register_standin(
+        h,
+        hInstance,
+        standin_name(ctx, lpIconName.addr, false),
+        true,
+    );
+    h
 }
 
 const IMAGE_BITMAP: u32 = 0;
@@ -147,9 +177,16 @@ fn load_image(
     match typ {
         IMAGE_ICON | IMAGE_CURSOR => {
             // CURSORICON_Load's icon: no cursor or icon is drawn, so a stable non-null handle
-            // per resource, as LoadIconA/LoadCursorA give.
+            // per resource, as LoadIconA/LoadCursorA give, with its resource origin recorded.
             crate::faked::faked!("user32", "LoadImage(IMAGE_ICON/CURSOR): an undrawn handle");
-            return HANDLE::from_raw(0xc_0000 | (name_addr & 0xffff));
+            let h = 0xc_0000 | (name_addr & 0xffff);
+            super::cursoricon::register_standin(
+                h,
+                hInst,
+                standin_name(ctx, name_addr, wide),
+                typ == IMAGE_ICON,
+            );
+            return HANDLE::from_raw(h);
         }
         IMAGE_BITMAP => {}
         _ => return HANDLE::null(),
@@ -547,16 +584,34 @@ pub fn LoadAcceleratorsW(
     stub!(0)
 }
 
+// Wine: dlls/user32/cursoricon.c LoadCursorW
 #[win32_derive::dllexport]
-pub fn LoadCursorW(_ctx: &mut Context, _hInstance: HINSTANCE, lpCursorName: Ptr<u16>) -> HCURSOR {
-    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough.
-    0xc_0000 | (lpCursorName.addr & 0xffff)
+pub fn LoadCursorW(ctx: &mut Context, hInstance: HINSTANCE, lpCursorName: Ptr<u16>) -> HCURSOR {
+    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough, and
+    // we record its resource origin so CopyImage can resolve the PE resource if copied.
+    let h = 0xc_0000 | (lpCursorName.addr & 0xffff);
+    super::cursoricon::register_standin(
+        h,
+        hInstance,
+        standin_name(ctx, lpCursorName.addr, true),
+        false,
+    );
+    h
 }
 
+// Wine: dlls/user32/cursoricon.c LoadIconW
 #[win32_derive::dllexport]
-pub fn LoadIconW(_ctx: &mut Context, _hInstance: HINSTANCE, lpIconName: Ptr<u16>) -> HICON {
-    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough.
-    0xc_0000 | (lpIconName.addr & 0xffff)
+pub fn LoadIconW(ctx: &mut Context, hInstance: HINSTANCE, lpIconName: Ptr<u16>) -> HICON {
+    // Cursors and icons aren't drawn; a stable non-null handle per resource is enough, and
+    // we record its resource origin so CopyImage can resolve the PE resource if copied.
+    let h = 0xc_0000 | (lpIconName.addr & 0xffff);
+    super::cursoricon::register_standin(
+        h,
+        hInstance,
+        standin_name(ctx, lpIconName.addr, true),
+        true,
+    );
+    h
 }
 
 /// String `uID` (UTF-16, not terminated) of the module at `hInstance` (0: the exe).

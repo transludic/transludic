@@ -163,6 +163,8 @@ pub(crate) use ntquery_file::nt_query_information_file;
 #[cfg(test)]
 mod tests_getfiletype;
 #[cfg(test)]
+mod tests_heap_user_info_realloc;
+#[cfg(test)]
 mod tests_k32c;
 #[cfg(test)]
 mod tests_k32d;
@@ -232,6 +234,10 @@ mod tests_datafile;
 #[cfg(test)]
 mod tests_debug_events;
 #[cfg(test)]
+mod tests_delete_on_close_map;
+#[cfg(test)]
+mod tests_delete_on_close_overlay;
+#[cfg(test)]
 mod tests_dir_handle;
 #[cfg(test)]
 mod tests_dirchanges_latch;
@@ -246,6 +252,8 @@ mod tests_drives;
 #[cfg(test)]
 mod tests_dup_access;
 #[cfg(test)]
+mod tests_dup_mapping_access;
+#[cfg(test)]
 mod tests_env_a;
 #[cfg(test)]
 mod tests_env_defaults;
@@ -253,6 +261,8 @@ mod tests_env_defaults;
 mod tests_event_handoff;
 #[cfg(test)]
 mod tests_find_altname;
+#[cfg(test)]
+mod tests_find_file_times;
 #[cfg(test)]
 mod tests_format_eaten;
 #[cfg(test)]
@@ -336,9 +346,15 @@ mod tests_module_ldr;
 #[cfg(test)]
 mod tests_mui;
 #[cfg(test)]
+mod tests_nt_map_fixed_base;
+#[cfg(test)]
+mod tests_nt_map_image_view;
+#[cfg(test)]
 mod tests_nt_section;
 #[cfg(test)]
 mod tests_nt_thread_info;
+#[cfg(test)]
+mod tests_nt_thread_priority;
 #[cfg(test)]
 mod tests_nul_device;
 #[cfg(test)]
@@ -441,6 +457,8 @@ mod tests_whiteout;
 mod tests_whiteout2;
 #[cfg(test)]
 mod tests_xproc;
+#[cfg(test)]
+mod tests_xproc_event_sync;
 #[cfg(test)]
 mod tests_xproc_events;
 #[cfg(test)]

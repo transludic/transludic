@@ -994,6 +994,29 @@ pub fn SetThreadPriority(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(id, priority);
+    let class = super::process::current_priority_class();
+    let is_realtime = class == 0x100;
+    let abs_prio = match priority {
+        -15 => {
+            if is_realtime {
+                16
+            } else {
+                1
+            }
+        }
+        15 => {
+            if is_realtime {
+                31
+            } else {
+                15
+            }
+        }
+        p => process_base_priority(class).saturating_add(p).clamp(1, 31),
+    };
+    THREAD_NT_PRIORITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id, abs_prio);
     crate::faked::faked!(
         kind: "differs",
         "kernel32",
@@ -1002,25 +1025,57 @@ pub fn SetThreadPriority(
     true
 }
 
-/// The priorities SetThreadPriority set, by thread id (THREAD_PRIORITY_NORMAL otherwise).
+/// Relative base priorities set by SetThreadPriority, by thread id (THREAD_PRIORITY_NORMAL = 0).
 static THREAD_PRIORITIES: std::sync::Mutex<std::collections::BTreeMap<u32, i32>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-/// Persists a thread priority set via `ntdll!NtSetInformationThread(ThreadPriority)`.
-pub(crate) fn set_thread_priority_nt(ctx: &Context, h: HANDLE, priority: i32) -> bool {
+/// Absolute NT priorities (1..=31) set by NtSetInformationThread(ThreadPriority) or derived from
+/// SetThreadPriority, by thread id.
+// Wine: server/thread.c set_thread_priority / set_thread_base_priority
+static THREAD_NT_PRIORITIES: std::sync::Mutex<std::collections::BTreeMap<u32, i32>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Base scheduling priority for a Win32 priority class (Wine: server/process.c).
+fn process_base_priority(class: u32) -> i32 {
+    match class {
+        0x40 => 4,    // IDLE_PRIORITY_CLASS
+        0x4000 => 6,  // BELOW_NORMAL_PRIORITY_CLASS
+        0x20 => 8,    // NORMAL_PRIORITY_CLASS
+        0x8000 => 10, // ABOVE_NORMAL_PRIORITY_CLASS
+        0x80 => 13,   // HIGH_PRIORITY_CLASS
+        0x100 => 24,  // REALTIME_PRIORITY_CLASS
+        _ => 8,
+    }
+}
+
+/// Persists an absolute thread priority (1..=31) set via `ntdll!NtSetInformationThread(ThreadPriority)`.
+/// Returns an NTSTATUS (`STATUS_SUCCESS`, `STATUS_INVALID_HANDLE`, `STATUS_INVALID_PARAMETER`, or
+/// `STATUS_PRIVILEGE_NOT_HELD`).
+// Wine: server/thread.c set_thread_priority
+pub(crate) fn set_thread_priority_nt(ctx: &Context, h: HANDLE, priority: i32) -> u32 {
+    const STATUS_SUCCESS: u32 = 0;
+    const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
+    const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
+    const STATUS_PRIVILEGE_NOT_HELD: u32 = 0xc000_0061;
     let Some(id) = thread_id_of(ctx, h) else {
-        return false;
+        return STATUS_INVALID_HANDLE;
     };
-    THREAD_PRIORITIES
+    if !(1..=31).contains(&priority) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if super::process::current_priority_class() != 0x100 && priority >= 16 {
+        return STATUS_PRIVILEGE_NOT_HELD;
+    }
+    THREAD_NT_PRIORITIES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(id, priority);
-    true
+    STATUS_SUCCESS
 }
 
 /// Basic thread info for ntdll!NtQueryInformationThread(ThreadBasicInformation):
-/// `(exit_status, teb_addr, tid, priority)`.
-pub(crate) fn thread_basic_info(ctx: &Context, h: HANDLE) -> Option<(u32, u32, u32, i32)> {
+/// `(exit_status, teb_addr, tid, priority, base_priority)`.
+pub(crate) fn thread_basic_info(ctx: &Context, h: HANDLE) -> Option<(u32, u32, u32, i32, i32)> {
     let tid = thread_id_of(ctx, h)?;
     let k = kernel32::lock();
     let exit_status = match k.objects.get(real_thread_handle(ctx, h)) {
@@ -1042,13 +1097,19 @@ pub(crate) fn thread_basic_info(ctx: &Context, h: HANDLE) -> Option<(u32, u32, u
             .unwrap_or(0)
     };
     drop(k);
-    let priority = THREAD_PRIORITIES
+    let base_priority = THREAD_PRIORITIES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&tid)
         .copied()
         .unwrap_or(0);
-    Some((exit_status, teb_addr, tid, priority))
+    let priority = THREAD_NT_PRIORITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&tid)
+        .copied()
+        .unwrap_or_else(|| process_base_priority(super::process::current_priority_class()));
+    Some((exit_status, teb_addr, tid, priority, base_priority))
 }
 
 /// The id of the thread a handle names: the calling thread's own handle (GetCurrentThread)

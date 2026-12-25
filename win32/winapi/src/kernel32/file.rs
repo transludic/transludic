@@ -2313,17 +2313,7 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
             .as_mut()
             .and_then(|m| m.remove(&hObject.to_raw()));
         if let Some((real, path)) = del {
-            let in_overlay = overlay().is_some_and(|ov| path.starts_with(ov));
-            if !in_overlay {
-                let _ = host::fs::remove_file(&path);
-            }
-            if let Some(ov) = overlay()
-                && shadow(ov, initial_cwd(), &real).is_some()
-            {
-                super::whiteout::add(initial_cwd(), &real);
-            }
-            super::wide::set_read_only(&path, false);
-            super::change::notify(&path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
+            run_delete_on_close(&real, &path);
         }
         super::share::forget(hObject.to_raw());
         super::ntquery_file::forget(hObject.to_raw());
@@ -2333,6 +2323,73 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
         super::iocb::forget(hObject.to_raw());
     }
     true
+}
+
+/// Unlink a FILE_FLAG_DELETE_ON_CLOSE file once its last file and mapping references are closed,
+/// using wide::delete_file's overlay removal path so any underlying real copy is removed too.
+// Wine: server/fd.c inode_destroy, unlink_closed_fd
+fn run_delete_on_close(real: &std::path::Path, path: &std::path::Path) {
+    let ov_shadow = overlay().and_then(|ov| shadow(ov, initial_cwd(), real));
+    let _ = super::wide::unlink_resolved(real, ov_shadow.as_deref(), path);
+    super::change::notify(path, super::change::FILE_NOTIFY_CHANGE_FILE_NAME);
+}
+
+/// A mapped file's handle was closed while mappings still hold it: transfer its deferred close
+/// state (`DELETE_ON_CLOSE`, `FILE_PATHS`) to the internal kept handle so cleanup runs when the
+/// last mapping closes (`finish_mapped_file_close`).
+// Wine: server/mapping.c mapping_destroy, server/fd.c inode_destroy
+pub(super) fn defer_close_for_mapping(from: u32, to: u32) {
+    if let Some(m) = FILE_PATHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        && let Some(path) = m.remove(&from)
+    {
+        m.insert(to, path);
+    }
+    if let Some(m) = DELETE_ON_CLOSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        && let Some(entry) = m.remove(&from)
+    {
+        m.insert(to, entry);
+    }
+}
+
+/// Finish close cleanup for a deferred-close file whose last mapping just closed.
+// Wine: server/mapping.c mapping_destroy, server/fd.c inode_destroy
+pub(super) fn finish_mapped_file_close(kept: u32) {
+    if let Some(m) = FILE_PATHS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        m.remove(&kept);
+    }
+    let del = DELETE_ON_CLOSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|m| m.remove(&kept));
+    if let Some((real, path)) = del {
+        run_delete_on_close(&real, &path);
+    }
+    super::share::forget(kept);
+}
+
+/// Delete any remaining FILE_FLAG_DELETE_ON_CLOSE files when the process exits.
+// Wine: server/process.c process_destroy -> close_handle -> inode_destroy
+pub(super) fn flush_delete_on_close() {
+    let entries: Vec<_> = DELETE_ON_CLOSE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .map(|m| m.drain().map(|(_, v)| v).collect())
+        .unwrap_or_default();
+    for (real, path) in entries {
+        run_delete_on_close(&real, &path);
+    }
 }
 
 /// Extra references DuplicateHandle made to objects without a count of their own (files;
@@ -2471,8 +2528,7 @@ pub struct FindEntry {
     pub name: String,
     pub size: u64,
     pub is_dir: bool,
-    /// Creation, last access and last write, as GetFileTime reports them (ftime.rs); 0 for a
-    /// directory.
+    /// Creation, last access and last write, as GetFileTime reports them (ftime.rs).
     pub times: [u64; 3],
     /// The 8.3 short name (cAlternateFileName, shortname.rs); empty for a name that is a legal
     /// 8.3 name already, and for "." and "..".
@@ -2836,12 +2892,9 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
         // provenance: wine-informed dlls/ntdll/unix/file.c fill_file_info
         // A directory's size is 0 (Wine: dlls/ntdll/unix/file.c fill_file_info sets
         // EndOfFile/AllocationSize to 0 for directories); the host's (4096 on Linux) isn't.
-        // The times GetFileTime gives the same file (ftime.rs), so the two agree.
-        let times = if entry.is_dir {
-            [0; 3]
-        } else {
-            super::ftime::get(&resolve_path(&format!("{dir_name}/{}", entry.name)))
-        };
+        // The times GetFileTime gives the same file or directory (ftime.rs), so FileTimeToDosDateTime
+        // succeeds on every FindFirstFile entry.
+        let times = super::ftime::get(&resolve_path(&format!("{dir_name}/{}", entry.name)));
         entries.push(FindEntry {
             alt: short.get(&entry.name).cloned().unwrap_or_default(),
             name: entry.name.clone(),
@@ -2865,7 +2918,7 @@ pub(crate) fn find_entries(pattern: &str) -> Vec<FindEntry> {
                         name: d.into(),
                         size: 0,
                         is_dir: true,
-                        times: [0; 3],
+                        times: super::ftime::get(&resolve_path(&format!("{dir_name}/{d}"))),
                         alt: String::new(),
                     },
                 );

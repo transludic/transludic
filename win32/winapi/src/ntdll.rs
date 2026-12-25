@@ -314,7 +314,7 @@ pub fn NtQueryInformationThread(
             if len != 28 {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            let Some((exit_status, teb_addr, tid, priority)) =
+            let Some((exit_status, teb_addr, tid, priority, base_priority)) =
                 crate::kernel32::thread_basic_info(ctx, handle)
             else {
                 return STATUS_INVALID_HANDLE;
@@ -328,7 +328,7 @@ pub fn NtQueryInformationThread(
                 tid,
                 1u32, // AffinityMask
                 priority as u32,
-                0u32, // BasePriority
+                base_priority as u32,
             ] {
                 out.extend_from_slice(&w.to_le_bytes());
             }
@@ -380,13 +380,14 @@ pub fn NtSetInformationThread(
             else {
                 return STATUS_ACCESS_VIOLATION;
             };
-            if !crate::kernel32::set_thread_priority_nt(ctx, handle, prio) {
-                return STATUS_INVALID_HANDLE;
+            let status = crate::kernel32::set_thread_priority_nt(ctx, handle, prio);
+            if status != STATUS_SUCCESS {
+                return status;
             }
             crate::faked::faked!(
                 kind: "differs",
                 "ntdll",
-                "NtSetInformationThread(ThreadPriority): priority is stored for GetThreadPriority/NtQueryInformationThread; host thread scheduling is unchanged"
+                "NtSetInformationThread(ThreadPriority): priority is stored for NtQueryInformationThread; host thread scheduling is unchanged"
             );
             STATUS_SUCCESS
         }

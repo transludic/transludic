@@ -504,6 +504,45 @@ pub fn GetOpenClipboardWindow(_ctx: &mut Context) -> HWND {
     HWND::from_raw(with_clipboard(|c| c.open.map_or(0, |(_, w)| w)))
 }
 
+/// Clean up clipboard state when `hwnd` is destroyed: drop listener registration, clear viewer,
+/// clear owner (and delayed-rendered formats), and close the clipboard if `hwnd` holds it open.
+// Wine: server/clipboard.c cleanup_clipboard_window
+pub(crate) fn forget_clipboard_window(ctx: &mut Context, hwnd: u32) {
+    const WM_DRAWCLIPBOARD: u32 = 0x0308;
+    const WM_CLIPBOARDUPDATE: u32 = 0x031d;
+    let notify = with_clipboard(|c| {
+        c.listeners.retain(|&h| h != hwnd);
+        if c.viewer == hwnd {
+            c.viewer = 0;
+        }
+        if c.owner == hwnd {
+            c.owner = 0;
+            let before = c.formats.len();
+            c.formats.retain(|&(_, h)| h != 0);
+            if c.formats.len() != before {
+                c.seq = c.seq.wrapping_add(1);
+                c.changed = true;
+            }
+        }
+        if c.open.is_some_and(|(_, w)| w == hwnd) {
+            c.open = None;
+            if c.changed {
+                c.changed = false;
+                return Some((c.viewer, c.owner, c.listeners.clone()));
+            }
+        }
+        None
+    });
+    if let Some((viewer, owner, listeners)) = notify {
+        if viewer != 0 {
+            super::wnd::send_message(ctx, viewer, WM_DRAWCLIPBOARD, owner, 0);
+        }
+        for listener in listeners {
+            super::PostMessageW(ctx, HWND::from_raw(listener), WM_CLIPBOARDUPDATE, 0, 0);
+        }
+    }
+}
+
 /// Wine: dlls/win32u/clipboard.c NtUserGetUpdatedClipboardFormats.
 #[win32_derive::dllexport]
 pub fn GetUpdatedClipboardFormats(

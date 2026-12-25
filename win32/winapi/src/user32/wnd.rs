@@ -748,18 +748,22 @@ fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
     };
     log::info!("RegisterClassEx({:?}) = {atom:#x}", class.name);
     // window.rs keeps one class for painting (its background); that is never needed for
-    // these windows' content, so keep it to the procedure.
-    let wndproc = ctx.indirect32(class.wndproc);
+    // these windows' content, so keep it to the procedure. Builtin control procs (e.g.
+    // superclassed Static/Button via GetClassInfo -> RegisterClass) aren't guest code
+    // addresses, so resolve fallibly.
+    let wndproc = ctx.try_indirect32(class.wndproc);
     if class.local {
         ws.classes.insert(0, class);
     } else {
         ws.classes.push(class);
     }
     drop(ws);
-    *state().wndclass.borrow_mut() = Some(WndClass {
-        wndproc,
-        background: None,
-    });
+    if let Some(wndproc) = wndproc {
+        *state().wndclass.borrow_mut() = Some(WndClass {
+            wndproc,
+            background: None,
+        });
+    }
     atom
 }
 
@@ -1614,6 +1618,7 @@ fn forget_window(ctx: &mut Context, hwnd: u32) {
     super::paint::forget(hwnd);
     super::dce::forget_window(hwnd);
     super::cursoricon::forget_window_icons(ctx, hwnd);
+    super::extra::forget_clipboard_window(ctx, hwnd);
     // Its timers go too (Wine: server/queue.c queue_cleanup_window frees the window's timers;
     // issue 1017: they kept firing for the dead window).
     super::misc::kill_window_timers(hwnd);

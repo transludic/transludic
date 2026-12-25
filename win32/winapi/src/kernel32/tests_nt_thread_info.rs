@@ -72,12 +72,13 @@ fn nt_query_and_set_information_thread_and_veh() {
                 crate::ntdll::NtSetInformationThread(&mut ctx, cur, 2, prio_ptr, 4),
                 0
             );
-            assert_eq!(GetThreadPriority(&mut ctx, cur) as i32, 2);
+            assert_eq!(GetThreadPriority(&mut ctx, cur) as i32, 0);
             assert_eq!(
                 crate::ntdll::NtQueryInformationThread(&mut ctx, cur, 0, tbi, 28, ret_len),
                 0
             );
             assert_eq!(ctx.memory.read::<i32>(tbi + 20), 2);
+            assert_eq!(ctx.memory.read::<i32>(tbi + 24), 0);
 
             // Bad length for ThreadBasePriority (3) and ThreadAffinityMask (4) -> STATUS_INVALID_PARAMETER.
             assert_eq!(

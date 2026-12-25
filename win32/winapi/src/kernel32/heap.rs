@@ -32,6 +32,44 @@ static LOCKED_HEAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// 8-byte padding) so direct guest inspection matches Wine/Windows (heap.c 3167-3176).
 static USER_FLAGS: std::sync::Mutex<std::collections::BTreeMap<(u32, u32), u32>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// Set once any block has been allocated with HEAP_ADD_USER_INFO so HeapReAlloc on ordinary
+/// blocks does no user-value lookup.
+static HAS_USER_INFO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn read_padded_user_val(
+    heap: &Heap,
+    mem: &runtime::Memory,
+    addr: u32,
+    size: u32,
+) -> Option<[u8; 4]> {
+    if !HAS_USER_INFO.load(std::sync::atomic::Ordering::Relaxed) || !heap.is_padded(addr) {
+        return None;
+    }
+    let val_addr = addr.wrapping_add(size).wrapping_add(4);
+    crate::guest::bytes(mem, val_addr, 4).and_then(|b| b.try_into().ok())
+}
+
+fn finish_in_place_user_info(
+    heap: &Heap,
+    mem: &mut runtime::Memory,
+    addr: u32,
+    new_size: u32,
+    flags: HEAP_FLAGS,
+    user_val: Option<[u8; 4]>,
+) {
+    let Some(val) = user_val else {
+        return;
+    };
+    let val_addr = addr.wrapping_add(new_size).wrapping_add(4);
+    let _ = crate::guest::write_bytes(mem, val_addr, &val);
+    let new_uflags = flags.bits() & HEAP_USER_FLAGS_MASK;
+    if new_uflags != 0 {
+        USER_FLAGS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((heap.addr, addr), new_uflags);
+    }
+}
 
 const HEAP_USER_FLAGS_MASK: u32 = 0x0e00;
 
@@ -236,6 +274,7 @@ pub(super) fn heap_alloc(
         return 0;
     };
     if flags.contains(HEAP_FLAGS::ADD_USER_INFO) {
+        HAS_USER_INFO.store(true, std::sync::atomic::Ordering::Relaxed);
         USER_FLAGS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -537,6 +576,7 @@ pub(super) fn heap_realloc(
         return 0;
     }
     let old_size = heap.size(mem, addr);
+    let saved_user_val = read_padded_user_val(heap, mem, addr, old_size);
     if flags.contains(HEAP_FLAGS::REALLOC_IN_PLACE_ONLY) {
         // The block must not move (msvcrt's _expand): a shrink keeps it where it is, with its
         // new size (HeapSize, _msize).
@@ -566,9 +606,11 @@ pub(super) fn heap_realloc(
                     log::error!("HeapReAlloc: block {addr:#x}+{bytes:#x} isn't guest memory");
                 }
             }
+            finish_in_place_user_info(heap, mem, addr, bytes, flags, saved_user_val);
             return addr;
         }
         heap.shrink(mem, addr, bytes);
+        finish_in_place_user_info(heap, mem, addr, bytes, flags, saved_user_val);
         return addr;
     }
     // Wine: dlls/ntdll/heap.c RtlReAllocateHeap -> heap_resize_block: a shrink stays in place
@@ -576,6 +618,7 @@ pub(super) fn heap_realloc(
     // 0 bytes).
     if bytes <= old_size {
         heap.shrink(mem, addr, bytes);
+        finish_in_place_user_info(heap, mem, addr, bytes, flags, saved_user_val);
         return addr;
     }
     // Wine: dlls/ntdll/heap.c RtlReAllocateHeap: heap_resize_block first (a growth into the
@@ -602,6 +645,7 @@ pub(super) fn heap_realloc(
         {
             log::error!("HeapReAlloc: block {addr:#x}+{bytes:#x} isn't guest memory");
         }
+        finish_in_place_user_info(heap, mem, addr, bytes, flags, saved_user_val);
         return addr;
     }
     // A moving growth allocates anew, so a large block on a fixed heap is refused as HeapAlloc's
