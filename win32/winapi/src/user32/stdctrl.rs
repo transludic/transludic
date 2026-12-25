@@ -346,6 +346,9 @@ pub(crate) fn static_proc(
     if !super::wnd::is_window(hwnd) {
         return 0;
     }
+    // Wine: dlls/user32/static.c StaticWndProc_common NtUserSetWindowFNID reserves the
+    // control's internal extra bytes (offset 0..4) against GetWindowLong/SetWindowLong.
+    super::wnd::reserve_private_extra(hwnd, 4);
     let full_style = super::wnd::with_window(h, |win| win.style).unwrap_or(0);
     let style = full_style & SS_TYPEMASK;
 

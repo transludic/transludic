@@ -135,6 +135,9 @@ pub struct Windows {
     pub unlinked: std::collections::BTreeSet<u32>,
     /// Windows currently executing WM_NCDESTROY (Wine: WIN_DESTROYING).
     pub destroying: std::collections::BTreeSet<u32>,
+    /// Leading cbWndExtra bytes reserved by a builtin control once its wndproc runs (Wine:
+    /// NtUserSetWindowFNID / get_window_long_ptr).
+    pub private_extra: BTreeMap<u32, usize>,
 }
 
 /// Dedicated hidden `"Message"` parent window for `HWND_MESSAGE` message-only windows.
@@ -161,6 +164,15 @@ pub(crate) fn ensure_message_parent() -> u32 {
         tid: 0,
     });
     MESSAGE_HWND
+}
+
+/// Reserve `bytes` leading extra bytes of `hwnd` against guest GetWindowLong/SetWindowLong.
+pub(crate) fn reserve_private_extra(hwnd: u32, bytes: usize) {
+    let mut ws = state().windows.borrow_mut();
+    let slot = ws.private_extra.entry(hwnd).or_insert(0);
+    if *slot < bytes {
+        *slot = bytes;
+    }
 }
 
 /// Whether `hwnd` is currently in WM_NCDESTROY (Wine: WIN_DESTROYING).
@@ -1573,6 +1585,7 @@ fn forget_window(ctx: &mut Context, hwnd: u32) {
     super::menu::window_destroyed(ctx, hwnd);
     let mut ws = state().windows.borrow_mut();
     ws.destroying.remove(&hwnd);
+    ws.private_extra.remove(&hwnd);
     ws.windows.remove(&hwnd);
     crate::kernel32::xproc::window_destroyed(hwnd);
     ws.client.remove(&hwnd);
@@ -1661,6 +1674,13 @@ fn wndproc_out(ctx: &Context, is_proc: bool, value: u32, wide: bool) -> u32 {
 }
 
 fn get_window_long(hwnd: HWND, index: i32) -> u32 {
+    let priv_extra = state()
+        .windows
+        .borrow()
+        .private_extra
+        .get(&hwnd.to_raw())
+        .copied()
+        .unwrap_or(0);
     with_window(hwnd, |w| match index {
         GWL_WNDPROC => w.wndproc,
         GWL_HINSTANCE => w.hinstance,
@@ -1675,8 +1695,14 @@ fn get_window_long(hwnd: HWND, index: i32) -> u32 {
         GWL_STYLE => (w.style & !WS_VISIBLE) | if w.visible { WS_VISIBLE } else { 0 },
         GWL_EXSTYLE => w.ex_style,
         GWL_USERDATA => w.userdata,
-        i if i >= 0 && (i as usize + 4) <= w.extra.len() => {
-            u32::from_le_bytes(w.extra[i as usize..i as usize + 4].try_into().unwrap())
+        i if i >= 0
+            && (i as usize) >= priv_extra
+            && (i as usize).saturating_add(4) <= w.extra.len() =>
+        {
+            w.extra
+                .get(i as usize..(i as usize).saturating_add(4))
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map_or(0, u32::from_le_bytes)
         }
         // Wine: dlls/win32u/window.c get_window_long: an offset outside the extra bytes (or
         // an unknown index) is 0 with ERROR_INVALID_INDEX.
@@ -1732,6 +1758,13 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
     if index == GWL_HWNDPARENT {
         return set_hwnd_parent(hwnd, value);
     }
+    let priv_extra = state()
+        .windows
+        .borrow()
+        .private_extra
+        .get(&hwnd.to_raw())
+        .copied()
+        .unwrap_or(0);
     with_window(hwnd, |w| {
         if index == GWL_WNDPROC {
             // Wine: dlls/win32u/window.c set_window_long (WINPROC_AllocProc(newval, ansi)):
@@ -1772,10 +1805,20 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
             GWL_STYLE => &mut w.style,
             GWL_EXSTYLE => &mut w.ex_style,
             GWL_USERDATA => &mut w.userdata,
-            i if i >= 0 && (i as usize + 4) <= w.extra.len() => {
-                let r = &mut w.extra[i as usize..i as usize + 4];
-                let old = u32::from_le_bytes(r.try_into().unwrap());
-                r.copy_from_slice(&value.to_le_bytes());
+            i if i >= 0
+                && (i as usize) >= priv_extra
+                && (i as usize).saturating_add(4) <= w.extra.len() =>
+            {
+                let start = i as usize;
+                let end = start.saturating_add(4);
+                let Some(r) = w.extra.get_mut(start..end) else {
+                    crate::kernel32::set_last_error(ERROR_INVALID_INDEX);
+                    return 0;
+                };
+                let old = <[u8; 4]>::try_from(&*r).map_or(0, u32::from_le_bytes);
+                for (dst, b) in r.iter_mut().zip(value.to_le_bytes()) {
+                    *dst = b;
+                }
                 return old;
             }
             // Wine: server/window.c set_window_info: an offset < 0 or past the extra bytes is
