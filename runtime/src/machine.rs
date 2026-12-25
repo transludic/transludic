@@ -168,10 +168,11 @@ fn indirect_cache_keeps_block_and_function_continuations_distinct() {
 /// cache) is at the same offsets with and without the x64 feature. Rustc's own order put
 /// `cpu64` among the 16-byte-aligned fields and moved everything after it.
 ///
-/// `ret_flags_esp` is twelve bytes below `cpu` (`exit_kind::RET_FLAGS_ESP_OFF`), `attention` is
-/// eight bytes below `cpu` (`exit_kind::ATTN_OFF`), and `depth` is the four bytes just below
-/// `cpu` (`exit_kind::DEPTH_OFF`): tc IR mode's compiled code is given `cpu`'s address and
-/// checks these words at constant negative offsets.
+/// `jump_depth` is sixteen bytes below `cpu` (`exit_kind::JUMP_DEPTH_OFF`), `ret_flags_esp` is
+/// twelve bytes below `cpu` (`exit_kind::RET_FLAGS_ESP_OFF`), `attention` is eight bytes below
+/// `cpu` (`exit_kind::ATTN_OFF`), and `depth` is the four bytes just below `cpu`
+/// (`exit_kind::DEPTH_OFF`): tc IR mode's compiled code is given `cpu`'s address and checks
+/// these words at constant negative offsets.
 /// The two private fields before them put them there whatever `CPU`'s alignment is on the target.
 #[repr(C)]
 pub struct Context {
@@ -181,8 +182,12 @@ pub struct Context {
     pub memory: Memory<'static>,
     /// Nothing: the fields after it start at `CPU`'s alignment.
     _cpu_align: [CPU; 0],
-    /// Padding so `ret_flags_esp`, `attention` and `depth` end right at `cpu`.
+    /// Padding so `jump_depth`, `ret_flags_esp`, `attention` and `depth` end right at `cpu`.
     _attn_pad: [u8; ATTN_PAD],
+    /// Nested non-tail cross-form jump counter on native unchecked rows
+    /// (`exit_kind::JUMP_DEPTH_OFF` = -16 from `cpu`). Counted separately from `depth` so
+    /// callbacks and interpreter frames do not eat into the cross-form jump nesting bound.
+    pub jump_depth: u32,
     /// Post-`ret` ESP written by a callee marked to return flags through a pointer/table call
     /// (at `exit_kind::RET_FLAGS_ESP_OFF` = -12 from `cpu`). Zeroed by a flag-reading pointer
     /// caller before the call and verified equal to the caller's post-call ESP on return.
@@ -245,10 +250,15 @@ pub struct Context {
     pub cpu64: Cpu64,
 }
 
-const HEADER_BYTES: usize = 3 * std::mem::size_of::<u32>();
+const HEADER_BYTES: usize = 4 * std::mem::size_of::<u32>();
 const ATTN_PAD: usize = HEADER_BYTES.next_multiple_of(std::mem::align_of::<CPU>()) - HEADER_BYTES;
 
 const _: () = {
+    assert!(
+        std::mem::offset_of!(Context, jump_depth) as i64
+            - std::mem::offset_of!(Context, cpu) as i64
+            == crate::exit_kind::JUMP_DEPTH_OFF
+    );
     assert!(
         std::mem::offset_of!(Context, ret_flags_esp) as i64
             - std::mem::offset_of!(Context, cpu) as i64
@@ -788,6 +798,7 @@ impl Context {
             attention_esp: None,
             _cpu_align: [],
             _attn_pad: [0; ATTN_PAD],
+            jump_depth: 0,
             ret_flags_esp: 0,
             attention: AtomicU32::new(0),
             depth: 0,

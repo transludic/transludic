@@ -19,8 +19,16 @@
 /// 4 used `LEFT_OFF` and `tcir_cold`; 5 returns word 0 for a normal return and drops `LEFT_OFF`;
 /// 6 added shared register-form indirect dispatch `@tr_via`; 7 adds the per-thread attention
 /// word (`ATTN_OFF`), `EXIT_TERMINATE`, in-place `tcir_attention`, and native depthless calls;
-/// 8 adds `RET_FLAGS_ESP_OFF` and `tcir_ret_flags_trap` for pointer-called flag-returning callees.
-pub const ABI: u32 = 8;
+/// 8 adds `RET_FLAGS_ESP_OFF` and `tcir_ret_flags_trap` for pointer-called flag-returning callees;
+/// 9 adds `JUMP_DEPTH_OFF` (`Context::jump_depth`) for native cross-form jump nesting bound.
+pub const ABI: u32 = 9;
+
+/// Where the native cross-form jump nesting counter (`Context::jump_depth`, a `u32`) is from the
+/// state pointer compiled code is given (`Context::cpu`'s address): 16 bytes below it on every
+/// target. Separate from `Context::depth` so callbacks and interpreter frames do not eat into
+/// the cross-form jump nesting bound (`begin_bounded_call`).
+/// machine.rs lays `Context` out so and asserts it.
+pub const JUMP_DEPTH_OFF: i64 = -16;
 
 /// Where the returned-flags ESP mark (`Context::ret_flags_esp`, a `u32`) is from the state
 /// pointer compiled code is given (`Context::cpu`'s address): 12 bytes below it on every

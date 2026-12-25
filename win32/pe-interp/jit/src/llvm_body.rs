@@ -27,7 +27,7 @@
 //! state holds the registers at every call.
 use super::*;
 use crate::calls::{Args, How, Leave, REGS, Row};
-use runtime::exit_kind::{ATTN_OFF, DEPTH_OFF, EXIT_CHUNK, EXIT_TERMINATE};
+use runtime::exit_kind::{ATTN_OFF, DEPTH_OFF, EXIT_CHUNK, EXIT_TERMINATE, JUMP_DEPTH_OFF};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Facts shared by all modules. A continuation identifies the activation
@@ -887,39 +887,45 @@ impl Lx<'_> {
         (res.regs, res.st, res.mem, format!("%{tag}w64"))
     }
 
-    /// Unwind with `EXIT_UNWIND` if an interrupt/attention request is pending. On depth-checked
-    /// rows this tests `tcir_max_depth == 0`; on native unchecked rows it tests `ctx.attention != 0`.
-    fn unwind_if_attention(&mut self, regs: &Regs, pc: &str) {
-        let (stop, on) = (self.fresh("stop"), self.fresh("on"));
-        if self.row().depth_checked {
-            let limit = self.limit();
-            let _ = writeln!(
-                self.body,
-                "  %{stop}c = icmp eq i32 {limit}, 0\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
-            );
-        } else {
-            let _ = writeln!(
-                self.body,
-                "  %{stop}ap = getelementptr i8, ptr %st, i64 {ATTN_OFF}\n  %{stop}aw = load atomic volatile i32, ptr %{stop}ap monotonic, align 4, !tbaa !9\n  %{stop}c = icmp ne i32 %{stop}aw, 0\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
-            );
+    /// On depth-checked rows (wasm32, `X86_64_CHECKED`), unwind with `EXIT_UNWIND` when
+    /// `tcir_max_depth == 0` (interrupt/attention requested). Native unchecked rows do NOT unwind
+    /// on tail jumps (H51): `compute_cycle_cuts` already counts tail jumps so every cycle has an
+    /// in-place attention poll, and unwinding on a tail jump would drop outer loops whose return
+    /// addresses are not entries on native.
+    fn unwind_if_depth_zero(&mut self, regs: &Regs, pc: &str) {
+        if !self.row().depth_checked {
+            return;
         }
+        let (stop, on) = (self.fresh("stop"), self.fresh("on"));
+        let limit = self.limit();
+        let _ = writeln!(
+            self.body,
+            "  %{stop}c = icmp eq i32 {limit}, 0\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
+        );
         self.label(stop);
         self.leave(regs, EXIT_UNWIND, pc);
         self.label(on);
     }
 
     /// Guard a non-tail cross-form jump (`call_tail_as_ret`, middle-entry/split-chunk jump,
-    /// `enter_mid`): unwind with `EXIT_UNWIND` when attention is pending or cross-form nesting
-    /// reaches the bound, otherwise increment `DEPTH_OFF` across the nested call. Returns the
-    /// SSA name of the saved depth to restore via `end_bounded_call`.
+    /// `enter_mid`): unwind with `EXIT_UNWIND` when cross-form nesting reaches the bound.
+    /// Depth-checked rows count against `DEPTH_OFF` / `@tcir_max_depth`; native unchecked rows
+    /// count ONLY these nested cross-form jumps in `JUMP_DEPTH_OFF` (separate from `ctx.depth`
+    /// and without checking `ATTN_OFF`, H51). Returns the SSA name of the saved counter to
+    /// restore via `end_bounded_call`.
     fn begin_bounded_call(&mut self, regs: &Regs, pc: &str) -> String {
         const MAX_NESTED_JUMP_DEPTH: u32 = 64;
+        let off = if self.row().depth_checked {
+            DEPTH_OFF
+        } else {
+            JUMP_DEPTH_OFF
+        };
         let (stop, on) = (self.fresh("stop"), self.fresh("on"));
         let dp = format!("%{stop}dp");
         let d = format!("%{stop}d");
         let _ = writeln!(
             self.body,
-            "  {dp} = getelementptr i8, ptr %st, i64 {DEPTH_OFF}\n  {d} = load i32, ptr {dp}, align 4, !tbaa !9"
+            "  {dp} = getelementptr i8, ptr %st, i64 {off}\n  {d} = load i32, ptr {dp}, align 4, !tbaa !9"
         );
         if self.row().depth_checked {
             let limit = self.limit();
@@ -930,7 +936,7 @@ impl Lx<'_> {
         } else {
             let _ = writeln!(
                 self.body,
-                "  %{stop}ap = getelementptr i8, ptr %st, i64 {ATTN_OFF}\n  %{stop}aw = load atomic volatile i32, ptr %{stop}ap monotonic, align 4, !tbaa !9\n  %{stop}att = icmp ne i32 %{stop}aw, 0\n  %{stop}deep = icmp uge i32 {d}, {MAX_NESTED_JUMP_DEPTH}\n  %{stop}c = or i1 %{stop}att, %{stop}deep\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
+                "  %{stop}c = icmp uge i32 {d}, {MAX_NESTED_JUMP_DEPTH}\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
             );
         }
         self.label(stop);
@@ -945,16 +951,22 @@ impl Lx<'_> {
     }
 
     fn end_bounded_call(&mut self, res_st: &str, saved_depth: &str) {
+        let off = if self.row().depth_checked {
+            DEPTH_OFF
+        } else {
+            JUMP_DEPTH_OFF
+        };
         let tag = self.fresh("ed");
         let _ = writeln!(
             self.body,
-            "  %{tag}dp = getelementptr i8, ptr {res_st}, i64 {DEPTH_OFF}\n  store i32 {saved_depth}, ptr %{tag}dp, align 4, !tbaa !9"
+            "  %{tag}dp = getelementptr i8, ptr {res_st}, i64 {off}\n  store i32 {saved_depth}, ptr %{tag}dp, align 4, !tbaa !9"
         );
     }
 
-    /// Tail-jump to `name`, stopping with `EXIT_UNWIND` if attention was requested.
+    /// Tail-jump to `name`, stopping with `EXIT_UNWIND` only on depth-checked rows when
+    /// `tcir_max_depth == 0`.
     fn tail_body(&mut self, regs: &Regs, name: &str, pc: &str) {
-        self.unwind_if_attention(regs, pc);
+        self.unwind_if_depth_zero(regs, pc);
         self.use_body(name);
         let tag = self.fresh("on");
         let text = (self.row()).call(&tag, How::Jump, &format!("@{name}"), &call_args(regs, pc));
@@ -1313,7 +1325,7 @@ impl Lx<'_> {
         };
         let pc = (pc as i32).to_string();
         if self.r.split || self.is_separate_mid() {
-            self.unwind_if_attention(&regs, &pc);
+            self.unwind_if_depth_zero(&regs, &pc);
             self.use_body(&name);
             let tag = self.fresh("mid");
             let text =

@@ -647,17 +647,19 @@ fn case11_deep_recursion_and_mutual_cycle_cuts() {
     assert_eq!(l.ctx.depth, 0, "native calls do not touch Context::depth");
 }
 
-/// P4 on native rows: tail jumps (`tail_body`) and cross-form jumps (`call_tail_as_ret`,
-/// middle-entry jump) check `ATTN_OFF` on native rows so a pending attention/timer request
-/// unwinds with `EXIT_UNWIND`, and cross-form non-tail jumps bound nesting via `DEPTH_OFF` so
-/// cross-function jump loops unwind instead of overflowing the host stack.
+/// H51: on native unchecked rows, tail jumps (`tail_body`) and cross-form jumps do NOT check
+/// `ATTN_OFF` or unwind on pending attention (`compute_cycle_cuts` already covers every cycle
+/// with an in-place poll), while cross-form non-tail jumps still bound nesting via the dedicated
+/// `JUMP_DEPTH_OFF` counter (`Context::jump_depth`), independent of `Context::depth`.
 #[test]
-fn p4_native_cross_form_and_tail_jumps_unwind_on_attention_and_bound_nesting() {
+fn h51_native_tail_jumps_ignore_attention_and_cross_form_jumps_bound_jump_depth() {
     use crate::tests_tcexec_fns::{assemble, blocks_of};
     use runtime::exit_kind::EXIT_UNWIND;
 
     let _serial = crate::tests_exec::serial();
-    // 1. Plain tail jump (`tail_body`): A tail-jumps to B. With pending attention it must unwind.
+    // 1. Plain tail jump (`tail_body`): A tail-jumps to B. Pending attention must NOT cause an
+    //    EXIT_UNWIND; A jumps straight to B and returns normally, leaving attention pending for
+    //    the enclosing loop / cycle-cut poll to serve in place.
     let tail_a = b(|a| {
         a.add(eax, 1)?;
         a.jmp(at(1) as u64)
@@ -666,10 +668,15 @@ fn p4_native_cross_form_and_tail_jumps_unwind_on_attention_and_bound_nesting() {
         a.add(eax, 2)?;
         a.ret()
     });
-    let Some(mut lt) = link_native("p4_native_tail", vec![tail_a, tail_b], Default::default())
+    let Some(mut lt) = link_native("h51_native_tail", vec![tail_a, tail_b], Default::default())
     else {
         return;
     };
+    assert!(
+        !lt.text[0].contains(&format!("i64 {ATTN_OFF}")),
+        "tail_body must not poll ATTN_OFF on native rows:\n{}",
+        lt.text[0]
+    );
     init(&mut lt.ctx, 0);
     lt.ctx.cpu.regs.eax = 10;
     lt.ctx.cpu.regs.esp = STACK;
@@ -678,14 +685,19 @@ fn p4_native_cross_form_and_tail_jumps_unwind_on_attention_and_bound_nesting() {
     let raw = run_body_raw(&mut lt, CODE);
     assert_eq!(
         unpack(raw),
-        (EXIT_UNWIND, at(1)),
-        "pending attention on native tail_body must unwind to target"
+        (0, DONE),
+        "pending attention on native tail_body must not unwind"
     );
-    assert_eq!(lt.ctx.cpu.regs.eax, 11);
+    assert_eq!(lt.ctx.cpu.regs.eax, 13);
+    assert_eq!(
+        lt.ctx.attention.load(Ordering::Acquire),
+        ATTN_TIMER,
+        "attention stays pending for the enclosing poll"
+    );
 
-    // 2. Acyclic cross-form jumps: A (primary) -> B's middle body (`tm_B`, middle-entry jump)
-    //    -> C (primary, `call_tail_as_ret`). No cycle-cut polls exist, so pending attention must
-    //    unwind directly at each cross-form jump site.
+    // 2. Acyclic cross-form jumps: A (primary) -> B's middle body (`tm_B`) -> C (primary,
+    //    `call_tail_as_ret`). Pending attention must NOT unwind; elevated `ctx.depth` must NOT
+    //    trigger the cross-form jump nesting bound either.
     let b_mid = at(1) + 1; // after 1-byte `nop`
     let acyclic_a = b(move |a| {
         a.add(eax, 1)?;
@@ -709,7 +721,7 @@ fn p4_native_cross_form_and_tail_jumps_unwind_on_attention_and_bound_nesting() {
         runtime::CodeMap::EMPTY,
     );
     let ra = install_leaf(&mut actx, at(0), acyclic_a);
-    let bytes_ab = assemble(&acyclic_b, at(1), "p4_acyclic_b");
+    let bytes_ab = assemble(&acyclic_b, at(1), "h51_acyclic_b");
     actx.memory.bytes[at(1) as usize..at(1) as usize + bytes_ab.len()].copy_from_slice(&bytes_ab);
     let blocks_ab = blocks_of(&bytes_ab, at(1), &[b_mid]);
     let refs_ab: Vec<_> = blocks_ab.iter().map(|(p, v)| (*p, &v[..])).collect();
@@ -738,48 +750,63 @@ fn p4_native_cross_form_and_tail_jumps_unwind_on_attention_and_bound_nesting() {
         "B's middle body should call C's primary body:\n{}",
         ac_text[1]
     );
+    assert!(
+        !ac_text[0].contains(&format!("i64 {ATTN_OFF}"))
+            && !ac_text[0].contains(&format!("i64 {DEPTH_OFF}")),
+        "native begin_bounded_call must use JUMP_DEPTH_OFF, not ATTN_OFF/DEPTH_OFF:\n{}",
+        ac_text[0]
+    );
     let ac_stubs = crate::tests_tcexec_fns::stubs(&BTreeSet::new());
     let mut ac_modules: Vec<&str> = ac_text.iter().map(String::as_str).collect();
     ac_modules.push(&ac_stubs);
     let Some(ac_m) = crate::tests_tcexec_fns::load_modules(
         &ac_modules,
-        "p4_native_acyclic_cross",
+        "h51_native_acyclic_cross",
         &[CODE, at(1)],
     ) else {
         return;
     };
 
-    // Subtest 2a: middle-entry jump unwinds on pending attention.
+    // Subtest 2a: middle-entry jump completes even with pending attention and high ctx.depth.
     init(&mut actx, 0);
     actx.cpu.regs.eax = 10;
     actx.cpu.regs.esp = STACK;
     actx.memory.write::<u32>(STACK, DONE);
+    actx.depth = 100;
+    actx.jump_depth = 0;
     actx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
     let mem = actx.memory.base_ptr();
     let st =
         unsafe { (&mut actx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu)) };
     let raw = unsafe { ac_m.fns[0](st, mem, CODE) };
-    assert_eq!(unpack(raw), (EXIT_UNWIND, b_mid));
-    assert_eq!(actx.cpu.regs.eax, 11);
-    assert_eq!(actx.depth, 0);
+    assert_eq!(unpack(raw), (0, DONE));
+    assert_eq!(actx.cpu.regs.eax, 17);
+    assert_eq!(
+        actx.depth, 100,
+        "begin_bounded_call must not touch ctx.depth"
+    );
+    assert_eq!(actx.jump_depth, 0);
 
-    // Subtest 2b: call_tail_as_ret (`tm_B` -> `tr_C`) unwinds on pending attention.
+    // Subtest 2b: call_tail_as_ret (`tm_B` -> `tr_C`) completes even with pending attention.
     init(&mut actx, 0);
     actx.cpu.regs.eax = 20;
     actx.cpu.regs.esp = STACK;
     actx.memory.write::<u32>(STACK, DONE);
+    actx.depth = 100;
+    actx.jump_depth = 0;
     actx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
     let mem = actx.memory.base_ptr();
     let st =
         unsafe { (&mut actx as *mut Context as *mut u8).add(std::mem::offset_of!(Context, cpu)) };
     let raw = unsafe { ac_m.fns[1](st, mem, b_mid) };
-    assert_eq!(unpack(raw), (EXIT_UNWIND, at(2)));
-    assert_eq!(actx.cpu.regs.eax, 22);
-    assert_eq!(actx.depth, 0);
+    assert_eq!(unpack(raw), (0, DONE));
+    assert_eq!(actx.cpu.regs.eax, 26);
+    assert_eq!(actx.depth, 100);
+    assert_eq!(actx.jump_depth, 0);
 
     // 3. Cross-form jump loop: A (primary) jumps into middle of B (`tm_B`), and `tm_B` jumps
     //    back to A (`call_tail_as_ret`). 200 iterations (> 64 bound) must unwind periodically
-    //    instead of growing unbounded host frames.
+    //    via `ctx.jump_depth` (ignoring `ctx.depth = 100`) instead of overflowing the host stack.
     let cross_a = b(move |a| {
         let mut done = a.create_label();
         a.test(ecx, ecx)?;
@@ -804,7 +831,7 @@ fn p4_native_cross_form_and_tail_jumps_unwind_on_attention_and_bound_nesting() {
         runtime::CodeMap::EMPTY,
     );
     let r_a = install_leaf(&mut ctx, at(0), cross_a);
-    let bytes_b = assemble(&cross_b, at(1), "p4_cross_b");
+    let bytes_b = assemble(&cross_b, at(1), "h51_cross_b");
     ctx.memory.bytes[at(1) as usize..at(1) as usize + bytes_b.len()].copy_from_slice(&bytes_b);
     let blocks_b = blocks_of(&bytes_b, at(1), &[b_mid]);
     let refs_b: Vec<_> = blocks_b.iter().map(|(p, v)| (*p, &v[..])).collect();
@@ -840,7 +867,7 @@ fn p4_native_cross_form_and_tail_jumps_unwind_on_attention_and_bound_nesting() {
     let mut c_modules: Vec<&str> = c_text.iter().map(String::as_str).collect();
     c_modules.push(&c_stubs);
     let Some(c_m) =
-        crate::tests_tcexec_fns::load_modules(&c_modules, "p4_native_cross", &[CODE, at(1)])
+        crate::tests_tcexec_fns::load_modules(&c_modules, "h51_native_cross", &[CODE, at(1)])
     else {
         return;
     };
@@ -850,6 +877,8 @@ fn p4_native_cross_form_and_tail_jumps_unwind_on_attention_and_bound_nesting() {
     ctx.cpu.regs.eax = 0;
     ctx.cpu.regs.esp = STACK;
     ctx.memory.write::<u32>(STACK, DONE);
+    ctx.depth = 100;
+    ctx.jump_depth = 0;
     ctx.attention.store(0, Ordering::Relaxed);
     let mut pc = CODE;
     let mut unwinds = 0u32;
@@ -861,7 +890,8 @@ fn p4_native_cross_form_and_tail_jumps_unwind_on_attention_and_bound_nesting() {
         };
         let res = unsafe { c_m.fns[idx](st, mem, pc) };
         let (kind, next) = unpack(res);
-        assert_eq!(ctx.depth, 0, "depth must be restored on exit");
+        assert_eq!(ctx.depth, 100, "ctx.depth must stay untouched");
+        assert_eq!(ctx.jump_depth, 0, "jump_depth must be restored on exit");
         if kind == 0 && next == DONE {
             break;
         }
@@ -872,10 +902,122 @@ fn p4_native_cross_form_and_tail_jumps_unwind_on_attention_and_bound_nesting() {
     }
     assert!(
         unwinds >= 3,
-        "expected periodic unwinds at depth bound, got {unwinds}"
+        "expected periodic unwinds at jump_depth bound, got {unwinds}"
     );
     assert_eq!(ctx.cpu.regs.eax, 200 * 3);
     assert_eq!(ctx.cpu.regs.ecx, 0);
+}
+
+/// H51: a timer tick (`ATTN_TIMER`) arriving right before a tail jump inside an outer loop must
+/// be served in place by the outer loop's poll rather than unwinding the tail jump and dropping
+/// the outer loop into the interpreter (`dropped_entries()` stays 0).
+#[test]
+fn h51_timer_tick_on_tail_jump_in_outer_loop_drops_zero_entries() {
+    let _serial = crate::tests_exec::serial();
+    // Outer loop: calls thunk `at(1)` (which tail-jumps to `at(2)`) `ecx` times.
+    // On native builds, the return address inside `outer` is not in the dispatch table.
+    let outer = b(|a| {
+        let mut lp = a.create_label();
+        let mut done = a.create_label();
+        a.set_label(&mut lp)?;
+        a.test(ecx, ecx)?;
+        a.jz(done)?;
+        a.call(at(1) as u64)?;
+        a.dec(ecx)?;
+        a.jmp(lp)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    let mut a = CodeAssembler::new(32).unwrap();
+    outer(&mut a).unwrap();
+    let outer_bytes = a.assemble(CODE as u64).unwrap();
+    let outer_ret_pc = iced_x86::Decoder::with_ip(32, &outer_bytes, CODE as u64, 0)
+        .iter()
+        .find(|ins| ins.mnemonic() == iced_x86::Mnemonic::Call)
+        .expect("outer call instruction")
+        .next_ip() as u32;
+    // Incremental-link style thunk: tail-jumps to `leaf` (`at(2)`).
+    let thunk = b(|a| {
+        a.add(eax, 1)?;
+        a.jmp(at(2) as u64)
+    });
+    let leaf = b(|a| {
+        a.add(eax, 2)?;
+        a.ret()
+    });
+    let Some(mut l) = link_native(
+        "h51_outer_tail_loop",
+        vec![outer, thunk, leaf],
+        Default::default(),
+    ) else {
+        return;
+    };
+    assert!(
+        l.text[0].contains("@tcir_attention("),
+        "outer loop must have an in-place attention poll:\n{}",
+        l.text[0]
+    );
+    assert!(
+        !l.text[1].contains(&format!("i64 {ATTN_OFF}")),
+        "tail-jump thunk must not check ATTN_OFF:\n{}",
+        l.text[1]
+    );
+    install_attention_hook(&l);
+
+    // Raise `ATTN_TIMER` repeatedly so it is pending across tail jumps during the outer loop.
+    let ticks = std::sync::Arc::new(AtomicU32::new(0));
+    let ticks_cb = ticks.clone();
+    TEST_TIMER.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move |ctx: &mut Context| {
+            let n = ticks_cb.fetch_add(1, Ordering::Relaxed) + 1;
+            if n < 5 {
+                // Re-arm timer so the next tail jump sees pending ATTN_TIMER before the loop poll.
+                ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+            }
+        }));
+    });
+
+    let dropped_before = runtime::interp_api::dropped_entries();
+    init(&mut l.ctx, 0);
+    // Register the native dispatch table: function entries plus `dropped` for the return address
+    // inside `outer` (matching native `tc` builds where return addresses are not entries).
+    static FNS_PTR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    FNS_PTR.store(l.m.fns[0] as usize, Ordering::Relaxed);
+    fn f_outer(ctx: &mut Context, entry: u32) -> u32 {
+        // Arm ATTN_TIMER after `enter_func` so compiled `outer` and its tail-jump thunk see it.
+        ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+        let f: runtime::tcir::TFn = unsafe { std::mem::transmute(FNS_PTR.load(Ordering::Relaxed)) };
+        runtime::tcir::enter(ctx, entry, CODE, f)
+    }
+    l.ctx.blocks = runtime::CodeMap::made(&[(
+        runtime::RETURN_FROM_X86_ADDR32,
+        Context::return_from_x86 as runtime::ContFn,
+    )]);
+    l.ctx.funcs = runtime::CodeMap::made(&[
+        (CODE, f_outer as runtime::FuncFn),
+        (
+            outer_ret_pc,
+            runtime::interp_api::dropped as runtime::FuncFn,
+        ),
+        (at(1), runtime::interp_api::dropped as runtime::FuncFn),
+        (at(2), runtime::interp_api::dropped as runtime::FuncFn),
+    ]);
+    l.ctx.cpu.regs.eax = 0;
+    l.ctx.cpu.regs.ecx = 50;
+    l.ctx.cpu.regs.esp = STACK;
+    l.ctx
+        .call32_x86(runtime::Cont(Context::enter_func, CODE), Vec::new());
+    TEST_TIMER.with(|cell| *cell.borrow_mut() = None);
+
+    assert_eq!(l.ctx.cpu.regs.eax, 50 * 3);
+    assert_eq!(l.ctx.cpu.regs.ecx, 0);
+    assert_eq!(ticks.load(Ordering::Relaxed), 5);
+    assert!(attention_calls(&l) >= 5);
+    assert_eq!(
+        runtime::interp_api::dropped_entries() - dropped_before,
+        0,
+        "timer tick on tail jump in outer loop must drop zero entries"
+    );
 }
 
 /// H10: A loop whose only call is a verified IAT import (`call [iat_slot]` -> `@tr_via_iat` ->
