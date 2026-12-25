@@ -1553,6 +1553,8 @@ mod tests_origin;
 #[cfg(test)]
 mod tests_real;
 #[cfg(test)]
+mod tests_real_de;
+#[cfg(test)]
 mod tests_real_hlt;
 #[cfg(test)]
 mod tests_real_refuse;

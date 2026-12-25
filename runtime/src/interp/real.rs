@@ -162,6 +162,25 @@ fn pop(ctx: &mut Context, size: u32) -> u32 {
     v
 }
 
+/// Real-mode `#DE` (`DIV`/`IDIV` zero or overflow, `AAM 0`): ask `host.int(ctx, 0)` first, as
+/// `int n` does; if the host declines and IVT[0] is still uninitialized (`0000:0000`) or the
+/// BIOS stub (`f000:fe00`), stop immediately naming the faulting address instead of looping on
+/// the stub's `iret`. Otherwise deliver through IVT[0] with fault semantics (pushing faulting IP).
+fn divide_error(
+    ctx: &mut Context,
+    i: &Instruction,
+    host: &mut dyn RealHost,
+) -> Result<Option<u16>, String> {
+    if host.int(ctx, 0) {
+        return Ok(None);
+    }
+    let ivt0 = (ctx.memory.read::<u16>(2), ctx.memory.read::<u16>(0));
+    if ivt0 == (0, 0) || ivt0 == (0xf000, 0xfe00) {
+        return Err(err(ctx, i, "unhandled divide error in"));
+    }
+    Ok(Some(interrupt(ctx, 0, i.ip() as u16)))
+}
+
 /// The interrupt: flags, CS and IP pushed, IF and TF cleared, CS:IP from the IVT (Intel SDM
 /// INT n, real-address mode).
 fn interrupt(ctx: &mut Context, n: u8, next: u16) -> u16 {
@@ -589,7 +608,7 @@ fn step(
                     crate::fault::set_quotient(&mut ctx.cpu.regs, size, q, m);
                     None
                 }
-                None => Some(interrupt(ctx, 0, i.ip() as u16)),
+                None => return divide_error(ctx, i, host),
             }
         }
         Aam => match crate::aam(ctx.cpu.regs.eax, i.immediate8(), ctx.cpu.flags.bits()) {
@@ -598,7 +617,7 @@ fn step(
                 ctx.cpu.flags = Flags::from_bits_retain(flags);
                 None
             }
-            None => Some(interrupt(ctx, 0, i.ip() as u16)),
+            None => return divide_error(ctx, i, host),
         },
 
         // ---- Strings: CX counts and SI/DI wrap at 64K (16-bit address size); interp_isa's

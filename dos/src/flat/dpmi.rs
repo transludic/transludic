@@ -577,6 +577,11 @@ impl runtime::interp_api::RealHost for DosRealHost {
     }
 
     fn int(&mut self, ctx: &mut Context, n: u8) -> bool {
+        // Vector 0 is #DE, not a BIOS/DOS service; let real.rs dispatch a program handler or
+        // report an unhandled divide error if IVT[0] is still the BIOS stub.
+        if n == 0 {
+            return false;
+        }
         let v = (n as u32).wrapping_mul(4);
         let vector = (
             ctx.memory.read::<u16>(v.wrapping_add(2)),
