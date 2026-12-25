@@ -79,6 +79,8 @@ mod tests_mip_sublevel_caps;
 #[cfg(test)]
 mod tests_mipmap_clipper;
 #[cfg(test)]
+mod tests_nonsquare_mipcount;
+#[cfg(test)]
 mod tests_process_vertices;
 #[cfg(test)]
 mod tests_qi_versions;
@@ -923,13 +925,14 @@ pub fn create_surface(ctx: &mut Context, desc: u32) -> Result<u32, u32> {
         if caps & DDSCAPS_TEXTURE != 0 && caps & DDSCAPS_MIPMAP != 0 && caps & DDSCAPS_COMPLEX != 0
         {
             // Wine: dlls/ddraw/surface.c ddraw_surface_create: without DDSCAPS_COMPLEX a mipmap
-            // surface has 1 level; with DDSCAPS_COMPLEX the default mip count stops when either
-            // dimension reaches 1 (ddraw2.c:7687-7690: 128x32 -> 6 levels).
-            let full = 32u32.saturating_sub(w.min(h).max(1).leading_zeros()).max(1);
+            // surface has 1 level; with DDSCAPS_COMPLEX, an explicit DDSD_MIPMAPCOUNT is clamped
+            // by the larger side (w.max(h)), while the default stops when either side reaches 1
+            // (w.min(h); ddraw2.c:7687-7690: 128x32 -> 6 levels).
             if flags & DDSD_MIPMAPCOUNT != 0 {
-                mip_count.clamp(1, full)
+                let max_levels = 32u32.saturating_sub(w.max(h).max(1).leading_zeros()).max(1);
+                mip_count.clamp(1, max_levels)
             } else {
-                full
+                32u32.saturating_sub(w.min(h).max(1).leading_zeros()).max(1)
             }
         } else {
             1
