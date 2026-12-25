@@ -890,7 +890,7 @@ fn rename(text: &str, mut new: impl FnMut(&str) -> Option<String>) -> String {
 /// runtime's callbacks and the interpreter enter by it. Whether a body for the middle exists
 /// (`mid`), and whether the first takes any entry (`any`).
 pub(super) fn wrapper(row: &Row, pc: u32, mid: bool, any: bool) -> String {
-    let mut s = format!("define i64 @t_{pc:x}(ptr %st, ptr %mem, i32 %pc_in) {{\nentry:\n");
+    let mut s = format!("define dso_local i64 @t_{pc:x}(ptr %st, ptr %mem, i32 %pc_in) {{\nentry:\n");
     for (k, r) in REGS.iter().enumerate() {
         let off = param_off(k as u32);
         let _ = writeln!(

@@ -2894,9 +2894,9 @@ impl Lx<'_> {
             let expected = self.dead_return(c, r.pc);
             if r.pc != self.r.pc {
                 self.declare(if expected.is_some() {
-                    format!("declare i64 @t_{:x}_ret(ptr, ptr, i32, i64)", r.pc)
+                    format!("declare dso_local i64 @t_{:x}_ret(ptr, ptr, i32, i64)", r.pc)
                 } else {
-                    format!("declare i64 @t_{:x}(ptr, ptr, i32)", r.pc)
+                    format!("declare dso_local i64 @t_{:x}(ptr, ptr, i32)", r.pc)
                 });
             }
             self.call_primary(
@@ -5388,7 +5388,7 @@ fn emit_with<'a>(
             let (link, attr) = if leaves.iter().any(|l| l.pc == r.pc) {
                 ("internal ", " alwaysinline")
             } else {
-                ("", "")
+                ("dso_local ", "")
             };
             format!(
                 "define {link}i64 @t_{0:x}({params}, ptr %mem, i32 %pc_in){attr} {{\n  %r = tail call i64 @t_{0:x}_ret({params}, ptr %mem, i32 %pc_in, i64 -1)\n  ret i64 %r\n}}\ndefine {link}i64 @t_{0:x}_ret({params}, ptr %mem, i32 %pc_in, i64 %dead_return){attr} {{",
@@ -5401,7 +5401,10 @@ fn emit_with<'a>(
                 r.pc
             )
         }
-        (true, _) => format!("define i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{", r.pc),
+        (true, _) => format!(
+            "define dso_local i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{",
+            r.pc
+        ),
         (false, _) if r.entries.is_empty() => format!(
             "define i32 @r_{:x}(ptr noalias %st, ptr %mem) nounwind {{",
             r.pc
@@ -5413,7 +5416,7 @@ fn emit_with<'a>(
     };
     assert!(
         !chunk_tail
-            || head == format!("define i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{", r.pc),
+            || head == format!("define dso_local i64 @t_{:x}(ptr %st, ptr %mem, i32 %pc_in) {{", r.pc),
         "a chunk that jumps to its siblings isn't the plain function: {head}"
     );
     let mut texts: Vec<&mut String> = bodies.iter_mut().map(|(body, _)| body).collect();

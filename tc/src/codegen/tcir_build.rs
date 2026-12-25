@@ -6,14 +6,15 @@
 // For x86-64, Rust target features selected at build time (e.g. -Ctarget-cpu=x86-64-v2)
 // also enable SSE4 rounding, and integer bit operations.
 //
-// TCIR_THINLTO=1 on x86_64-unknown-linux-gnu caches per-module bitcode and runs
-// a native ThinLTO partial link over this PE before archiving. Rust's own LTO
-// setting is independent. Only opt produces cached files in this mode.
+// Parallel ThinLTO is the default on Linux ELF and wasm32 targets: opt caches per-module bitcode
+// with a ThinLTO summary, and lld runs a parallel ThinLTO partial link (`-r --lto-O2`) over this
+// PE before archiving. Set TCIR_THINLTO=0 to compile per-module objects with `opt | llc` instead.
+// Rust's own LTO setting is independent.
 //
 // TCIR_EXTRA_LLC=<options> is for measurements only and unset in ordinary builds: the options are
 // added to every llc run (for example -align-all-functions=6, to see whether a cycle difference
 // between two builds is code placement). They are llc arguments, so part of the object cache key.
-// With TCIR_THINLTO=1 there is no llc run and they are ignored, with a warning.
+// With ThinLTO there is no llc run and they are ignored, with a warning (set TCIR_THINLTO=0).
 //
 // Object cache: every object is kept in
 // TCIR_CACHE_DIR (default ~/.cache/tcir-obj; TCIR_CACHE=0 turns it off) under a 128-bit key over
@@ -45,6 +46,18 @@ use std::time::{Duration, Instant, SystemTime};
 const FORMAT: &[u8] = b"tcir-obj 4";
 
 const X86_FIXUP: &str = "-fixup-byte-word-insts=false";
+
+fn is_x86(target: &str) -> bool {
+    matches!(
+        target.split('-').next().unwrap_or_default(),
+        "x86_64" | "x86_64h" | "i386" | "i486" | "i586" | "i686"
+    )
+}
+
+/// Targets that support parallel ThinLTO partial linking (`lld -r` with ELF or wasm).
+pub fn thinlto_supported(target: &str) -> bool {
+    target.starts_with("wasm32-") || target.contains("-linux-")
+}
 
 /// A 128-bit hash: two SipHash-2-4 (a fixed, specified function) under distinct fixed keys, over
 /// the length-prefixed parts. Hex, 32 characters.
@@ -458,6 +471,7 @@ impl Config {
     /// still have scalar parameters and at most one scalar result.
     pub fn wasm_bodies(&mut self) {
         let features = "-mattr=+atomics,+bulk-memory,+simd128,+multivalue,+tail-call";
+        self.opt_args.retain(|a| !a.starts_with("-mattr="));
         self.opt_args.push(features.into());
         self.llc_args.retain(|a| !a.starts_with("-mattr="));
         self.llc_args
@@ -484,10 +498,7 @@ impl Config {
         // Keep the workaround in .cargo/config.toml in sync. Cargo's rustflags
         // do not reach this separate llc process. X86FixupBWInsts can widen
         // a load into AL to MOVZX EAX, losing AH (see .cargo/llvm-fixupbw.ll).
-        if matches!(
-            target.split('-').next().unwrap_or_default(),
-            "x86_64" | "x86_64h" | "i386" | "i486" | "i586" | "i686"
-        ) {
+        if is_x86(target) {
             llc_args.push(X86_FIXUP.into());
         }
         // A compare can feed both a branch and the packed flags of a
@@ -506,6 +517,9 @@ impl Config {
             "-O2"
         };
         let mut opt_args = vec![pipeline.to_string(), format!("-mtriple={triple}")];
+        if wasm {
+            opt_args.push("-mattr=+atomics,+bulk-memory,+simd128".into());
+        }
         if target.starts_with("x86_64-") {
             // Use the deployment target exposed by Cargo, even for local builds.
             // Keep a stable order for the cache. Only pass known LLVM spellings
@@ -752,15 +766,17 @@ impl Cache {
     }
 }
 
-/// LLD -r otherwise defaults to static relocations, even with opt's
+/// LLD -r on ELF otherwise defaults to static relocations, even with opt's
 /// -relocation-model=pic. Give the piped IR a stable, distinct module name.
-/// tc emits no source_filename or module flags and uses metadata IDs 0..14.
-fn thin_module(ll: &Path, mut text: Vec<u8>) -> Vec<u8> {
+/// tc emits no source_filename or module flags and uses metadata IDs 0..28.
+fn thin_module(ll: &Path, mut text: Vec<u8>, wasm: bool) -> Vec<u8> {
     let name = ll.file_name().unwrap().to_str().unwrap();
     text.splice(..0, format!("source_filename = \"{name}\"\n").bytes());
-    text.extend_from_slice(
-        b"\n!llvm.module.flags = !{!100}\n!100 = !{i32 8, !\"PIC Level\", i32 2}\n",
-    );
+    if !wasm {
+        text.extend_from_slice(
+            b"\n!llvm.module.flags = !{!100}\n!100 = !{i32 8, !\"PIC Level\", i32 2}\n",
+        );
+    }
     text
 }
 
@@ -910,28 +926,42 @@ pub fn wasm_frame(obj: &[u8]) -> Option<u32> {
     Some(max)
 }
 
-fn partial_link(bin: &Path, out: &Path, threads: usize) {
-    // llvm-tools ships a GNU-flavor wrapper in gcc-ld. Standalone LLVM
-    // normally puts ld.lld alongside opt.
-    let mut lld = if let Some(path) = [bin.join("ld.lld"), bin.join("gcc-ld/ld.lld")]
+fn partial_link(bin: &Path, out: &Path, threads: usize, target: &str, wasm_bodies: bool) {
+    let wasm = target.starts_with("wasm32");
+    let mut lld = if wasm {
+        if let Some(path) = [bin.join("wasm-ld")].into_iter().find(|p| p.is_file()) {
+            Command::new(path)
+        } else {
+            let mut cmd = Command::new(bin.join("rust-lld"));
+            cmd.args(["-flavor", "wasm"]);
+            cmd
+        }
+    } else if let Some(path) = [bin.join("ld.lld"), bin.join("gcc-ld/ld.lld")]
         .into_iter()
         .find(|p| p.is_file())
     {
+        // llvm-tools ships a GNU-flavor wrapper in gcc-ld. Standalone LLVM
+        // normally puts ld.lld alongside opt.
         Command::new(path)
     } else {
         let mut cmd = Command::new(bin.join("rust-lld"));
         cmd.args(["-flavor", "gnu"]);
         cmd
     };
-    let st = lld
-        .current_dir(out)
+    lld.current_dir(out)
         .args(["-r", "--lto-O2", "--lto-CGO2"])
         .arg(format!("--threads={threads}"))
-        .arg(format!("--thinlto-jobs={threads}"))
-        .arg(format!("--mllvm={X86_FIXUP}"))
+        .arg(format!("--thinlto-jobs={threads}"));
+    if is_x86(target) {
+        lld.arg(format!("--mllvm={X86_FIXUP}"));
+    }
+    if wasm && wasm_bodies {
+        lld.arg("--mllvm=-target-abi=experimental-mv");
+    }
+    let st = lld
         .args(["@tcir-objs.rsp", "-o", "tcir-thin.o"])
         .status()
-        .expect("TCIR_THINLTO requires ld.lld or rust-lld in the LLVM toolchain");
+        .expect("ThinLTO requires ld.lld, wasm-ld or rust-lld in the LLVM toolchain");
     assert!(st.success(), "TCIR ThinLTO partial link failed");
 }
 
@@ -997,11 +1027,18 @@ fn main() {
     ] {
         println!("cargo:rerun-if-env-changed={v}");
     }
-    let thin = std::env::var("TCIR_THINLTO").is_ok_and(|v| v == "1");
-    assert!(
-        !thin || target == "x86_64-unknown-linux-gnu",
-        "TCIR_THINLTO=1 requires x86_64-unknown-linux-gnu, got {target}"
-    );
+    let thin = match std::env::var("TCIR_THINLTO").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => {
+            assert!(
+                thinlto_supported(&target),
+                "TCIR_THINLTO=1 requires a Linux ELF or wasm32 target, got {target}"
+            );
+            true
+        }
+        None => thinlto_supported(&target),
+        Some(v) => panic!("TCIR_THINLTO={v}: expected 0 or 1"),
+    };
     let bin = match std::env::var("TCIR_LLVM_BIN") {
         Ok(b) => std::env::current_dir().expect("build directory").join(b),
         Err(_) => {
@@ -1021,21 +1058,23 @@ fn main() {
     let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
     let x86_64 = target.starts_with("x86_64-");
     let mut cfg = Config::for_target(&target, &features, version(&bin.join("opt")));
+    let wasm_bodies = lls
+        .iter()
+        .any(|p| p.extension().is_some_and(|s| s == "ll-wasm32"));
+    if wasm_bodies {
+        cfg.wasm_bodies();
+    }
     let extra = std::env::var("TCIR_EXTRA_LLC").unwrap_or_default();
     cfg.extra_llc(&extra);
     if thin {
         if !extra.trim().is_empty() {
-            println!("cargo:warning=TCIR_EXTRA_LLC is ignored with TCIR_THINLTO=1 (no llc run)");
+            println!(
+                "cargo:warning=TCIR_EXTRA_LLC is ignored with ThinLTO (set TCIR_THINLTO=0 to run llc)"
+            );
         }
         cfg.enable_thinlto();
     } else {
         cfg.version += &version(&bin.join("llc"));
-    }
-    if lls
-        .iter()
-        .any(|p| p.extension().is_some_and(|s| s == "ll-wasm32"))
-    {
-        cfg.wasm_bodies();
     }
     let ckey = cfg.key();
     let sse = cfg.native_sse();
@@ -1086,7 +1125,13 @@ fn main() {
                     } else {
                         (&cfg, &ckey)
                     };
-                    let input = text.map(|text| if thin { thin_module(ll, text) } else { text });
+                    let input = text.map(|text| {
+                        if thin {
+                            thin_module(ll, text, wasm)
+                        } else {
+                            text
+                        }
+                    });
                     let tuned = input.as_deref().and_then(|ir| cfg.for_module(ir));
                     let tuned_key;
                     let (cfg, ckey) = if let Some(ref tuned) = tuned {
@@ -1102,12 +1147,16 @@ fn main() {
                     if let (Some(c), Some(key)) = (&cache, &key) {
                         if c.get(key, &objs[k]) {
                             hits.fetch_add(1, Ordering::Relaxed);
-                            measure(&objs[k]);
+                            if !thin {
+                                measure(&objs[k]);
+                            }
                             continue;
                         }
                     }
                     compile(&bin, cfg, ll, &objs[k], thin, input.as_deref());
-                    measure(&objs[k]);
+                    if !thin {
+                        measure(&objs[k]);
+                    }
                     if let (Some(c), Some(key)) = (&cache, &key) {
                         if c.put(key, &objs[k]) {
                             stored.fetch_add(1, Ordering::Relaxed);
@@ -1138,7 +1187,8 @@ fn main() {
         .collect();
     std::fs::write(&rsp, list).expect("tcir-objs.rsp");
     let members = if thin && !objs.is_empty() {
-        partial_link(&bin, &out, threads);
+        partial_link(&bin, &out, threads, &target, wasm_bodies);
+        measure(&out.join("tcir-thin.o"));
         "tcir-thin.o"
     } else {
         "@tcir-objs.rsp"
