@@ -174,6 +174,8 @@ mod tests_color_space;
 #[cfg(test)]
 mod tests_compat_dc;
 #[cfg(test)]
+mod tests_create_dibitmap;
+#[cfg(test)]
 mod tests_current_object;
 #[cfg(test)]
 mod tests_ddb32;

@@ -963,12 +963,12 @@ pub fn SetDIBits(
     }
     let into = if bmp_dst.bit_count == 32 && bmp_dst.palette.is_empty() {
         DstFormat::Rgb32
-    } else if bmp_dst.bit_count == 1 && bmp_dst.dib {
+    } else if bmp_dst.bit_count == 1 {
         DstFormat::Mono1
     } else {
         crate::faked::faked!(
             "gdi32",
-            "SetDIBits into other than a 32-bit or a 1-bit DIB bitmap: nothing written (the lines returned)"
+            "SetDIBits into other than a 32-bit or a 1-bit bitmap: nothing written (the lines returned)"
         );
         return lines;
     };

@@ -142,7 +142,7 @@ pub fn CreateBitmap(
 #[win32_derive::dllexport]
 pub fn CreateDIBitmap(
     ctx: &mut Context,
-    _hdc: HDC,
+    hdc: HDC,
     pbmih: u32,
     flInit: u32,
     pjBits: u32,
@@ -152,7 +152,9 @@ pub fn CreateDIBitmap(
     // Wine: dlls/gdi32/objects.c CreateDIBitmap: no header, or a header of neither size, or a
     // JPEG/PNG one, is NULL; a 0 width or height is the default bitmap (the stock 1x1 one).
     // Then dlls/win32u/dib.c NtGdiCreateDIBitmapInternal: a usage past DIB_PAL_INDICES or a
-    // negative width is NULL, and CBM_INIT sets the bits (set_di_bits).
+    // negative width is NULL; NULL hdc yields a 1-bpp DDB, otherwise the DDB matches hdc's color
+    // depth (display DC: BITSPIXEL; memory DC: selected bitmap's depth); and CBM_INIT copies the
+    // pixels via set_di_bits, deleting the bitmap on failure.
     const CBM_INIT: u32 = 4;
     const BI_JPEG: u32 = 4;
     const BI_PNG: u32 = 5;
@@ -169,19 +171,43 @@ pub fn CreateDIBitmap(
     if iUsage > DIB_PAL_INDICES || w < 0 {
         return HBITMAP::null();
     }
+    let bpp: u8 = if hdc.is_null() {
+        1
+    } else {
+        let gdi = gdi32::lock();
+        let Some(dc) = gdi.dcs.get(hdc) else {
+            return HBITMAP::null();
+        };
+        if dc.display || dc.hwnd != 0 {
+            let bits = super::misc::device_caps(super::misc::GetDeviceCapsArg::BITSPIXEL);
+            u8::try_from(bits).unwrap_or(32).max(1)
+        } else {
+            dc.bitmap().bit_count.max(1)
+        }
+    };
+    let abs_w = w.unsigned_abs();
+    let abs_h = h.unsigned_abs();
+    let hbm = new_bitmap_of(ctx, abs_w, abs_h, bpp);
+    if hbm.is_null() {
+        return HBITMAP::null();
+    }
     if flInit & CBM_INIT != 0 {
-        // (set_di_bits: an invalid BITMAPINFO is ERROR_INVALID_PARAMETER.)
-        let _ = pjBits;
-        if !dib_header(&ctx.memory, pbmi).is_some_and(|i| i.valid_format(true)) {
-            crate::kernel32::set_last_error(87);
+        let lines = gdi32::SetDIBits(
+            ctx,
+            hdc,
+            hbm,
+            0,
+            abs_h,
+            Ptr::new(pjBits),
+            Ptr::new(pbmi),
+            iUsage,
+        );
+        if lines == 0 {
+            gdi32::DeleteObject(ctx, hbm);
             return HBITMAP::null();
         }
-        crate::faked::faked!(
-            "gdi32",
-            "CreateDIBitmap(CBM_INIT): the bits aren't copied in"
-        );
     }
-    new_bitmap(ctx, w.unsigned_abs(), h.unsigned_abs())
+    hbm
 }
 
 /// A DIB the application draws into directly: its pixels live in guest memory and are
