@@ -100,6 +100,89 @@ pub(crate) fn icon_size(hicon: u32) -> Option<(i32, i32)> {
     None
 }
 
+/// Bitmap `h`'s width, height, bits a pixel, DIB flag, 16-bit masks, and palette, if it is a bitmap.
+fn bitmap_meta(h: u32) -> Option<(u32, u32, u8, bool, [u32; 3], Vec<gdi32::COLORREF>)> {
+    match gdi32::lock().objects.get(HANDLE::from_raw(h)) {
+        Some(gdi32::Object::Bitmap(b)) => Some((
+            b.width,
+            b.height,
+            b.bit_count,
+            b.dib,
+            b.masks,
+            b.palette.to_vec(),
+        )),
+        _ => None,
+    }
+}
+
+/// Create a DIB section matching the source bitmap's format (with size `w` x `h`).
+// Wine: dlls/user32/cursoricon.c CopyImage (LR_CREATEDIBSECTION)
+fn create_dib_for_copy(
+    ctx: &mut Context,
+    hdc: HDC,
+    w: i32,
+    h: i32,
+    bpp: u8,
+    masks: [u32; 3],
+    palette: &[gdi32::COLORREF],
+) -> gdi32::HBITMAP {
+    let bit_count = if matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32) {
+        u16::from(bpp)
+    } else {
+        32
+    };
+    let bitfields = bit_count == 16 && masks != crate::bitmap_format::MASKS_555;
+    let mut color_table: Vec<[u8; 4]> = Vec::new();
+    if bit_count <= 8 {
+        if !palette.is_empty() {
+            for c in palette.iter().take(256) {
+                let [r, g, b] = c.to_rgb();
+                color_table.push([b, g, r, 0]);
+            }
+        } else if bit_count == 1 {
+            color_table.push([0, 0, 0, 0]);
+            color_table.push([0xff, 0xff, 0xff, 0]);
+        } else {
+            let n = (1usize << bit_count).min(256);
+            crate::faked::faked!(
+                "user32",
+                "CopyImage(LR_CREATEDIBSECTION): paletteless indexed bitmap uses grayscale color table"
+            );
+            let denom = (n.saturating_sub(1)).max(1);
+            for i in 0..n {
+                let v = i.saturating_mul(255).checked_div(denom).unwrap_or(0) as u8;
+                color_table.push([v, v, v, 0]);
+            }
+        }
+    }
+    let mut bmi = Vec::with_capacity(40 + color_table.len().saturating_mul(4) + 12);
+    let put32 = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
+    let put16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
+    put32(&mut bmi, 40); // biSize
+    put32(&mut bmi, w as u32); // biWidth
+    put32(&mut bmi, h as u32); // biHeight
+    put16(&mut bmi, 1); // biPlanes
+    put16(&mut bmi, bit_count); // biBitCount
+    put32(&mut bmi, if bitfields { 3 } else { 0 }); // biCompression (BI_BITFIELDS / BI_RGB)
+    put32(&mut bmi, 0); // biSizeImage
+    put32(&mut bmi, 0); // biXPelsPerMeter
+    put32(&mut bmi, 0); // biYPelsPerMeter
+    put32(&mut bmi, color_table.len() as u32); // biClrUsed
+    put32(&mut bmi, 0); // biClrImportant
+    if bitfields {
+        for m in masks {
+            put32(&mut bmi, m);
+        }
+    } else {
+        for q in color_table {
+            bmi.extend_from_slice(&q);
+        }
+    }
+    super::controls::with_guest_bytes(ctx, &bmi, |ctx, addr| {
+        gdi32::CreateDIBSection(ctx, hdc, crate::Ptr::new(addr), 0, crate::Ptr::new(0), 0, 0)
+    })
+}
+
 /// Bitmap `h`'s width, height and bits a pixel, if it is a bitmap.
 fn bitmap_size(h: u32) -> Option<(u32, u32, u8)> {
     match gdi32::lock().objects.get(HANDLE::from_raw(h)) {
@@ -522,12 +605,13 @@ pub fn CopyImage(
     const LR_COPYRETURNORG: u32 = 0x0004;
     const LR_COPYDELETEORG: u32 = 0x0008;
     const LR_DEFAULTSIZE: u32 = 0x0040;
+    const LR_CREATEDIBSECTION: u32 = 0x2000;
     const ERROR_INVALID_HANDLE: u32 = 6;
     const ERROR_INVALID_PARAMETER: u32 = 87;
 
     match uType {
         IMAGE_BITMAP => {
-            let Some((sw, sh, bpp)) = bitmap_size(hImage) else {
+            let Some((sw, sh, bpp, src_dib, masks, palette)) = bitmap_meta(hImage) else {
                 crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
                 return 0;
             };
@@ -536,7 +620,12 @@ pub fn CopyImage(
             if w <= 0 || h <= 0 {
                 return 0;
             }
-            if fuFlags & LR_COPYRETURNORG != 0 && w == sw as i32 && h == sh as i32 {
+            let want_dib = fuFlags & LR_CREATEDIBSECTION != 0;
+            if fuFlags & LR_COPYRETURNORG != 0
+                && w == sw as i32
+                && h == sh as i32
+                && (!want_dib || src_dib)
+            {
                 return hImage;
             }
             let src_dc = CreateCompatibleDC(ctx, HDC::null());
@@ -551,7 +640,11 @@ pub fn CopyImage(
                 return 0;
             }
             let old_src = SelectObject(ctx, src_dc, HANDLE::from_raw(hImage));
-            let dst = if fuFlags & LR_MONOCHROME != 0 || bpp == 1 {
+            // Wine: dlls/user32/cursoricon.c CopyImage: LR_MONOCHROME is ignored when
+            // LR_CREATEDIBSECTION is present.
+            let dst = if want_dib {
+                create_dib_for_copy(ctx, dst_dc, w, h, bpp, masks, &palette)
+            } else if fuFlags & LR_MONOCHROME != 0 || bpp == 1 {
                 CreateBitmap(ctx, w, h, 1, 1, 0)
             } else {
                 CreateCompatibleBitmap(ctx, src_dc, w, h)
