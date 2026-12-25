@@ -174,3 +174,73 @@ fn rectangle_32bpp_pen_brush_rop2_and_clip() {
         },
     );
 }
+
+#[test]
+fn rectangle_under_rotated_gm_advanced_draws_polygon_not_bbox() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::rectangle_under_rotated_gm_advanced_draws_polygon_not_bbox"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let dc = gdi32::CreateCompatibleDC(ctx, gdi32::HDC::null());
+            let mut bi = Vec::new();
+            bi.extend_from_slice(&40u32.to_le_bytes());
+            bi.extend_from_slice(&32i32.to_le_bytes());
+            bi.extend_from_slice(&(-32i32).to_le_bytes());
+            bi.extend_from_slice(&1u16.to_le_bytes());
+            bi.extend_from_slice(&32u16.to_le_bytes());
+            bi.extend_from_slice(&[0; 24]);
+            assert!(crate::guest::write_bytes(&mut ctx.memory, BI, &bi));
+            let dib = gdi32::CreateDIBSection(ctx, dc, Ptr::new(BI), 0, Ptr::new(BITS_OUT), 0, 0);
+            assert!(!dib.is_null());
+            gdi32::SelectObject(ctx, dc, dib);
+
+            // GM_ADVANCED with 45-degree rotation centered at (16, 16):
+            // square [-8, 8] x [-8, 8] rotates to a diamond with vertices at
+            // (16, 5), (27, 16), (16, 27), (5, 16). The bounding-box corner (6, 6) lies
+            // outside the diamond and must remain 0!
+            assert_ne!(gdi32::SetGraphicsMode(ctx, dc, 2), 0); // GM_ADVANCED
+            let c = std::f32::consts::FRAC_1_SQRT_2;
+            let xform: [f32; 6] = [c, c, -c, c, 16.0, 16.0];
+            let xf_bytes: Vec<u8> = xform.iter().flat_map(|f| f.to_le_bytes()).collect();
+            assert!(crate::guest::write_bytes(
+                &mut ctx.memory,
+                COLORS,
+                &xf_bytes
+            ));
+            assert!(gdi32::SetWorldTransform(ctx, dc, COLORS));
+
+            let green = gdi32::CreateSolidBrush(ctx, gdi32::COLORREF::from_rgb(0, 0xff, 0));
+            let red_pen = gdi32::CreatePen(ctx, 0, 1, gdi32::COLORREF::from_rgb(0xff, 0, 0));
+            gdi32::SelectObject(ctx, dc, green);
+            gdi32::SelectObject(ctx, dc, red_pen);
+            assert!(gdi32::Rectangle(ctx, dc, -8, -8, 8, 8));
+
+            // Reset to identity world transform so GetPixel queries device coordinates directly.
+            assert!(gdi32::ModifyWorldTransform(ctx, dc, 0, 1)); // MWT_IDENTITY
+            assert_eq!(
+                gdi32::GetPixel(ctx, dc, 16, 16),
+                0x0000_ff00,
+                "diamond center filled green"
+            );
+            assert_eq!(
+                gdi32::GetPixel(ctx, dc, 6, 6),
+                0,
+                "bounding-box corner outside rotated diamond must stay untouched"
+            );
+            assert_eq!(
+                gdi32::GetPixel(ctx, dc, 26, 6),
+                0,
+                "top-right bounding-box corner must stay untouched"
+            );
+
+            gdi32::DeleteObject(ctx, red_pen);
+            gdi32::DeleteObject(ctx, green);
+            gdi32::DeleteObject(ctx, dib);
+            gdi32::DeleteDC(ctx, dc);
+        },
+    );
+}
