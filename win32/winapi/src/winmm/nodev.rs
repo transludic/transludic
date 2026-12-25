@@ -437,6 +437,11 @@ pub fn mixerGetDevCapsA(_ctx: &mut Context, _uMxId: u32, pmxcaps: u32, _cbmxcaps
     if pmxcaps == 0 {
         return MMSYSERR_INVALPARAM;
     }
+    crate::faked::faked!(
+        kind: "ignores-fails",
+        "winmm",
+        "mixerGetDevCapsA: no mixer device, so no caps: the program finds no volume control of the sound card's"
+    );
     MMSYSERR_BADDEVICEID
 }
 
@@ -452,6 +457,11 @@ pub fn mixerGetDevCapsW(_ctx: &mut Context, _uMxId: u32, pmxcaps: u32, cbmxcaps:
     if cbmxcaps == 0 {
         return MMSYSERR_NOERROR;
     }
+    crate::faked::faked!(
+        kind: "ignores-fails",
+        "winmm",
+        "mixerGetDevCapsW: no mixer device, so no caps: the program finds no volume control of the sound card's"
+    );
     MMSYSERR_BADDEVICEID
 }
 
@@ -475,6 +485,11 @@ pub fn mixerOpen(
     if r != MMSYSERR_NOERROR {
         return r;
     }
+    crate::faked::faked!(
+        kind: "ignores-fails",
+        "winmm",
+        "mixerOpen: no mixer device to open: the program's own volume and mute settings of the sound card do nothing"
+    );
     MMSYSERR_BADDEVICEID
 }
 
@@ -508,6 +523,11 @@ pub fn mixerGetLineInfoA(ctx: &mut Context, _hmxobj: u32, pmxl: u32, fdwInfo: u3
     if fdwInfo & 0xf > 4 || fdwInfo & !0x8000_0007 != 0 {
         return MMSYSERR_INVALFLAG;
     }
+    crate::faked::faked!(
+        kind: "ignores-fails",
+        "winmm",
+        "mixerGetLineInfoA: no mixer device, so no audio line: the program can't find the master, wave or CD volume"
+    );
     MMSYSERR_INVALHANDLE
 }
 
@@ -531,6 +551,11 @@ pub fn mixerGetLineControlsA(ctx: &mut Context, _hmxobj: u32, pmxlc: u32, fdwCon
     if fdwControls & !0x8000_0003 != 0 {
         return MMSYSERR_INVALFLAG;
     }
+    crate::faked::faked!(
+        kind: "ignores-fails",
+        "winmm",
+        "mixerGetLineControlsA: no mixer device, so no controls of a line: the program can't find a volume or mute control"
+    );
     MMSYSERR_INVALHANDLE
 }
 
@@ -558,7 +583,14 @@ pub fn mixerGetControlDetailsA(
     }
     match fdwDetails & 0xf {
         0 if details == 0 => MMSYSERR_INVALPARAM,
-        0 | 1 => MMSYSERR_INVALHANDLE,
+        0 | 1 => {
+            crate::faked::faked!(
+                kind: "ignores-fails",
+                "winmm",
+                "mixerGetControlDetailsA: no mixer device: the program can't read a volume or mute"
+            );
+            MMSYSERR_INVALHANDLE
+        }
         _ => MMSYSERR_NOTSUPPORTED,
     }
 }
@@ -580,6 +612,11 @@ pub fn mixerSetControlDetails(
     if pmxcd == 0 {
         return MMSYSERR_INVALPARAM;
     }
+    crate::faked::faked!(
+        kind: "ignores-fails",
+        "winmm",
+        "mixerSetControlDetails: no mixer device: the volume or mute the program sets isn't applied"
+    );
     MMSYSERR_INVALHANDLE
 }
 
@@ -603,6 +640,11 @@ pub fn midiOutGetDevCapsA(_ctx: &mut Context, _uDeviceID: u32, pmoc: u32, _cbmoc
     if pmoc == 0 {
         return MMSYSERR_INVALPARAM;
     }
+    crate::faked::faked!(
+        kind: "ignores-fails",
+        "winmm",
+        "midiOutGetDevCapsA: no MIDI output device, so no caps: the program's MIDI music isn't played"
+    );
     MMSYSERR_BADDEVICEID
 }
 
@@ -613,6 +655,11 @@ pub fn midiOutGetDevCapsW(_ctx: &mut Context, _uDeviceID: u32, pmoc: u32, _cbmoc
     if pmoc == 0 {
         return MMSYSERR_INVALPARAM;
     }
+    crate::faked::faked!(
+        kind: "ignores-fails",
+        "winmm",
+        "midiOutGetDevCapsW: no MIDI output device, so no caps: the program's MIDI music isn't played"
+    );
     MMSYSERR_BADDEVICEID
 }
 
@@ -648,6 +695,11 @@ pub fn midiOutOpen(
             "midiOutOpen(MIDI_MAPPER) with no MIDI device: MMSYSERR_BADDEVICEID as Windows (Wine 12: MIDIERR_INVALIDSETUP, todo_wine in its test)"
         );
     }
+    crate::faked::faked!(
+        kind: "ignores-fails",
+        "winmm",
+        "midiOutOpen: no MIDI output device to open: the program's MIDI music isn't played"
+    );
     MMSYSERR_BADDEVICEID
 }
 
@@ -727,6 +779,7 @@ pub fn midiOutGetErrorTextA(ctx: &mut Context, mmrError: u32, pszText: u32, cchT
 // Wine: dlls/winmm/winmm.c midiInGetNumDevs
 #[win32_derive::dllexport]
 pub fn midiInGetNumDevs(_ctx: &mut Context) -> u32 {
+    crate::faked::faked!("winmm", "no MIDI input device");
     0
 }
 
@@ -751,6 +804,11 @@ pub fn midiInOpen(
     if r != MMSYSERR_NOERROR {
         return r;
     }
+    crate::faked::faked!(
+        kind: "ignores-fails",
+        "winmm",
+        "midiInOpen: no MIDI input device to open: the program gets no notes from a keyboard"
+    );
     MMSYSERR_BADDEVICEID
 }
 
@@ -761,6 +819,11 @@ pub fn midiInGetDevCapsA(_ctx: &mut Context, _uDeviceID: u32, pmic: u32, _cbmic:
     if pmic == 0 {
         return MMSYSERR_INVALPARAM;
     }
+    crate::faked::faked!(
+        kind: "ignores-fails",
+        "winmm",
+        "midiInGetDevCapsA: no MIDI input device, so no caps"
+    );
     MMSYSERR_BADDEVICEID
 }
 
@@ -771,6 +834,11 @@ pub fn midiInGetDevCapsW(_ctx: &mut Context, _uDeviceID: u32, pmic: u32, _cbmic:
     if pmic == 0 {
         return MMSYSERR_INVALPARAM;
     }
+    crate::faked::faked!(
+        kind: "ignores-fails",
+        "winmm",
+        "midiInGetDevCapsW: no MIDI input device, so no caps"
+    );
     MMSYSERR_BADDEVICEID
 }
 
@@ -823,6 +891,11 @@ pub fn midiInGetID(_ctx: &mut Context, _hmi: u32, puDeviceID: u32) -> u32 {
     if puDeviceID == 0 {
         return MMSYSERR_INVALPARAM;
     }
+    crate::faked::faked!(
+        kind: "ignores-fails",
+        "winmm",
+        "midiInGetID: no MIDI input device, so no open handle to name one"
+    );
     MMSYSERR_INVALHANDLE
 }
 

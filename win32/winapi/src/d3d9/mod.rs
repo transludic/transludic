@@ -5653,6 +5653,10 @@ pub mod IDirect3DDevice9 {
                 _Flags
             );
         }
+        crate::faked::faked!(
+            "d3d9",
+            "SetCursorPosition: the device cursor isn't drawn, so nothing moves; the host's cursor stays where the player has it"
+        );
         0
     }
 
