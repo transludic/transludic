@@ -978,7 +978,7 @@ fn with_backbuffer(ctx: &mut Context) -> u32 {
     drop(st);
     let pp_at = 0x3800;
     let mut pp = [0u32; 14];
-    (pp[0], pp[1], pp[2], pp[8]) = (640, 480, D3DFMT_X8R8G8B8, 1);
+    (pp[0], pp[1], pp[2], pp[6], pp[8]) = (640, 480, D3DFMT_X8R8G8B8, 1, 1);
     (pp[9], pp[10]) = (1, D3DFMT_D24S8);
     ctx.memory.write(pp_at, pp);
     pp_at
@@ -1130,6 +1130,9 @@ fn show_cursor_returns_previous_state() {
         || {
             use IDirect3DDevice9 as D;
             let mut ctx = setup();
+            let mut cur = surface(32, 32, D3DFMT_A8R8G8B8, 0, D3DPOOL_SYSTEMMEM, 0);
+            cur.kind = Some(Kind::Surface);
+            lock().objects.insert(0x4000, cur);
             // No cursor set yet: still hidden.
             assert_eq!(D::ShowCursor(&mut ctx, DEV, 1), 0);
             assert_eq!(D::ShowCursor(&mut ctx, DEV, 1), 0);

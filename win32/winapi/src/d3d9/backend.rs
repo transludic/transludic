@@ -224,6 +224,8 @@ struct Tex {
     target: u32,
     gl: GlFormat,
     levels: u32,
+    /// Last GL_TEXTURE_BASE_LEVEL set on this texture (SetLOD).
+    base_level: u32,
     /// Bytes of GL storage (all levels and faces), for THESEUS_D3D9_STATS.
     bytes: u64,
 }
@@ -280,6 +282,8 @@ struct Prog {
     vs_inputs: Vec<(u8, u8, u8)>,
     vs_consts: usize,
     ps_consts: usize,
+    vs_defs: Vec<(u16, [u32; 4])>,
+    ps_defs: Vec<(u16, [u32; 4])>,
     /// Samplers the pixel half reads (bit per stage).
     samplers: u16,
 }
@@ -303,6 +307,9 @@ pub struct Backend {
     vbufs: Vec<Buffer>,
     ibuf: Buffer,
     samplers: Vec<Sampler>,
+    /// 1x1 (0, 0, 0, 255) dummy textures for unbound 2D, Cube, and 3D samplers
+    /// (Wine: dlls/d3d9/tests/visual.c:16973-17001).
+    dummies: [Texture; 3],
     /// Attribute arrays enabled now.
     enabled: u32,
     /// Attribute arrays stepping once per instance now (vertex attrib divisor 1, set_divisors).
@@ -465,6 +472,65 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
         for _ in 0..20 {
             samplers.push(gl.create_sampler()?);
         }
+        let px = [0u8, 0, 0, 255];
+        let make_dummy = |target: u32| -> Result<Texture, String> {
+            let t = gl.create_texture()?;
+            gl.active_texture(TEXTURE0 + UPLOAD_UNIT);
+            gl.bind_texture(target, Some(t));
+            gl.tex_parameter_i32(target, TEXTURE_MIN_FILTER, NEAREST as i32);
+            gl.tex_parameter_i32(target, TEXTURE_MAG_FILTER, NEAREST as i32);
+            if target == TEXTURE_3D {
+                gl.tex_storage_3d(target, 1, format::GL_RGBA8, 1, 1, 1);
+                gl.tex_sub_image_3d(
+                    target,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    1,
+                    1,
+                    RGBA,
+                    UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&px)),
+                );
+            } else if target == TEXTURE_CUBE_MAP {
+                gl.tex_storage_2d(target, 1, format::GL_RGBA8, 1, 1);
+                for f in 0..6u32 {
+                    gl.tex_sub_image_2d(
+                        TEXTURE_CUBE_MAP_POSITIVE_X.wrapping_add(f),
+                        0,
+                        0,
+                        0,
+                        1,
+                        1,
+                        RGBA,
+                        UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(&px)),
+                    );
+                }
+            } else {
+                gl.tex_storage_2d(target, 1, format::GL_RGBA8, 1, 1);
+                gl.tex_sub_image_2d(
+                    target,
+                    0,
+                    0,
+                    0,
+                    1,
+                    1,
+                    RGBA,
+                    UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&px)),
+                );
+            }
+            gl.bind_texture(target, None);
+            Ok(t)
+        };
+        let dummies = [
+            make_dummy(TEXTURE_2D)?,
+            make_dummy(TEXTURE_CUBE_MAP)?,
+            make_dummy(TEXTURE_3D)?,
+        ];
         log::info!("d3d9: GL backend ready, window {w}x{h}");
         Ok(Backend {
             thread,
@@ -479,6 +545,7 @@ fn create(thread: u32, w: u32, h: u32) -> Result<Backend, String> {
             vbufs,
             ibuf,
             samplers,
+            dummies,
             enabled: 0,
             divisors: 0,
             constants: 0,
@@ -1153,6 +1220,7 @@ impl Backend {
                     target,
                     gl: gl_fmt,
                     levels,
+                    base_level: 0,
                     bytes,
                 },
             );
@@ -1180,7 +1248,9 @@ impl Backend {
                 }
             }
         }
-        // Upload the levels written since.
+        // Upload the levels written since. SYSTEMMEM textures keep their dirty state for
+        // UpdateTexture; direct sampling uploads from guest memory without clearing it.
+        let sysmem = o.pool == super::D3DPOOL_SYSTEMMEM;
         let parts: Vec<u32> = if o.children.is_empty() {
             vec![owner]
         } else {
@@ -1190,11 +1260,15 @@ impl Backend {
             let Some(po) = st.objects.get_mut(part) else {
                 continue;
             };
-            if !po.dirty || po.data == 0 {
+            if po.data == 0 || (!sysmem && !po.dirty) {
                 continue;
             }
-            po.dirty = false;
-            let rows = po.dirty_rows.take();
+            let (rows, rect) = if sysmem {
+                (None, None)
+            } else {
+                po.dirty = false;
+                (po.dirty_rows.take(), po.dirty_rect.take())
+            };
             let po = po.clone();
             let t = &self.textures[&owner];
             if t.gl.depth {
@@ -1228,6 +1302,42 @@ impl Backend {
             };
             let start = self.stats.as_ref().map(|_| host::host().time_ns());
             if t.gl.convert == format::Convert::Blocks {
+                if let Some(r) = rect
+                    && depth == 1
+                    && let Some(sub) =
+                        super::wgpu::sub_rect(po.format, (po.width, po.height), pitch, r, true)
+                {
+                    let Some(src) = po
+                        .data
+                        .checked_add(sub.offset)
+                        .and_then(|a| gx.bytes(a, sub.len as usize))
+                    else {
+                        log::error!(
+                            "d3d9: texture level {part:#x}: partial blocks aren't guest memory"
+                        );
+                        continue 'parts;
+                    };
+                    let [x, y, sw, sh] = sub.region;
+                    let sw = sw.min(po.width.saturating_sub(x));
+                    let sh = sh.min(po.height.saturating_sub(y));
+                    if sw > 0 && sh > 0 {
+                        let packed = format::convert(&t.gl, src, pitch as usize, sw, sh, palette);
+                        unsafe {
+                            gl.compressed_tex_sub_image_2d(
+                                target,
+                                level as i32,
+                                x as i32,
+                                y as i32,
+                                sw as i32,
+                                sh as i32,
+                                t.gl.internal,
+                                glow::CompressedPixelUnpackData::Slice(&packed),
+                            );
+                        }
+                        self.cache.active = Some(UPLOAD_UNIT);
+                        continue;
+                    }
+                }
                 // Direct3D's level is GL's: rows of blocks, tightly packed (image_size).
                 let Some(src) = gx.bytes(po.data, slice as usize) else {
                     // (The level's own heap block, sized by its format: a range outside the guest
@@ -1260,6 +1370,55 @@ impl Backend {
                 }
                 self.cache.active = Some(UPLOAD_UNIT);
                 continue;
+            }
+            // Only the dirty rectangle (AddDirtyRect / partial LockRect on a 2D level).
+            if rows.is_none()
+                && let Some(r) = rect
+                && depth == 1
+                && let Some(sub) = super::wgpu::sub_rect(
+                    po.format,
+                    (po.width, po.height),
+                    pitch,
+                    r,
+                    matches!(
+                        t.gl.convert,
+                        format::Convert::Dxt1 | format::Convert::Dxt3 | format::Convert::Dxt5
+                    ),
+                )
+            {
+                let Some(src) = po
+                    .data
+                    .checked_add(sub.offset)
+                    .and_then(|a| gx.bytes(a, sub.len as usize))
+                else {
+                    log::error!("d3d9: texture level {part:#x}: dirty rect isn't guest memory");
+                    continue 'parts;
+                };
+                let [x, y, sw, sh] = sub.region;
+                let sw = sw.min(po.width.saturating_sub(x));
+                let sh = sh.min(po.height.saturating_sub(y));
+                if sw > 0 && sh > 0 {
+                    let part_rect = format::convert(&t.gl, src, pitch as usize, sw, sh, palette);
+                    unsafe {
+                        gl.tex_sub_image_2d(
+                            target,
+                            level as i32,
+                            x as i32,
+                            y as i32,
+                            sw as i32,
+                            sh as i32,
+                            t.gl.format,
+                            t.gl.ty,
+                            glow::PixelUnpackData::Slice(Some(&part_rect)),
+                        );
+                    }
+                    if let Some(s) = self.stats.as_mut() {
+                        s.tex_uploads = s.tex_uploads.saturating_add(1);
+                        s.tex_bytes = s.tex_bytes.saturating_add(part_rect.len() as u64);
+                    }
+                    self.cache.active = Some(UPLOAD_UNIT);
+                    continue;
+                }
             }
             // Only the rows written (a 2D level whose rows Unlock compared).
             if let Some((y0, y1)) = rows
@@ -1670,7 +1829,7 @@ impl Backend {
         if self.programs.contains_key(&key) {
             return Some(key);
         }
-        let (vs_src, attribs, vs_inputs, vs_consts) = match vs {
+        let (vs_src, attribs, vs_inputs, vs_consts, vs_defs) = match vs {
             VsHalf::Ffp(k) => (
                 ffp::vertex(&k),
                 ffp::ATTRIB_NAMES
@@ -1679,6 +1838,7 @@ impl Backend {
                     .collect::<Vec<_>>(),
                 Vec::new(),
                 0,
+                Vec::new(),
             ),
             VsHalf::Shader(obj, k) => {
                 let blob = &st.objects.get(&obj)?.blob;
@@ -1693,16 +1853,16 @@ impl Backend {
                     .iter()
                     .map(|&(r, _, _)| (format!("vs_in{r}"), r as u32))
                     .collect();
-                (t.glsl, attribs, t.inputs, t.consts)
+                (t.glsl, attribs, t.inputs, t.consts, t.defs)
             }
         };
-        let (fs_src, ps_consts, samplers) = match ps {
+        let (fs_src, ps_consts, ps_defs, samplers) = match ps {
             PsHalf::Ffp(k) => {
                 let mut samplers = 0;
                 for i in 0..k.count as usize {
                     samplers |= 1 << i;
                 }
-                (ffp::fragment(&k), 0, samplers)
+                (ffp::fragment(&k), 0, Vec::new(), samplers)
             }
             PsHalf::Shader(obj, k) => {
                 let blob = &st.objects.get(&obj)?.blob;
@@ -1712,7 +1872,7 @@ impl Backend {
                 let t = glsl::pixel(&sh, k)
                     .map_err(|e| log::error!("d3d9: pixel shader {obj:#x}: {e}"))
                     .ok()?;
-                (t.glsl, t.consts, t.samplers)
+                (t.glsl, t.consts, t.defs, t.samplers)
             }
         };
         let (vs_src, fs_src) = if Self::flat(ps) {
@@ -1741,6 +1901,8 @@ impl Backend {
                 vs_inputs,
                 vs_consts,
                 ps_consts,
+                vs_defs,
+                ps_defs,
                 samplers,
             },
         );
@@ -1793,13 +1955,33 @@ impl Backend {
                     }
                     match want {
                         Some((target, tex)) => gl.bind_texture(target, Some(tex)),
-                        None => gl.bind_texture(TEXTURE_2D, None),
+                        None => {
+                            gl.bind_texture(TEXTURE_2D, Some(self.dummies[0]));
+                            gl.bind_texture(TEXTURE_CUBE_MAP, Some(self.dummies[1]));
+                            gl.bind_texture(TEXTURE_3D, Some(self.dummies[2]));
+                            gl.bind_sampler(i as u32, None);
+                            cache.sampler_bound &= !(1 << i);
+                        }
                     }
                     cache.bound[i] = Some(want);
                 }
-                let Some((_, _, f, levels)) = tex else {
+                let Some((_, target, f, levels)) = tex else {
                     continue;
                 };
+                // Wine: dlls/wined3d/texture.c wined3d_texture_set_lod: managed texture LOD sets
+                // GL_TEXTURE_BASE_LEVEL, and MAXMIPLEVEL shifts MIN_LOD relative to it.
+                let lod = st.objects.get(&t).map_or(0, |o| o.lod);
+                let base = lod.min(levels.saturating_sub(1));
+                if let Some(tx) = self.textures.get_mut(&t)
+                    && tx.base_level != base
+                {
+                    if cache.active != Some(i as u32) {
+                        gl.active_texture(TEXTURE0.wrapping_add(i as u32));
+                        cache.active = Some(i as u32);
+                    }
+                    gl.tex_parameter_i32(target, TEXTURE_BASE_LEVEL, base as i32);
+                    tx.base_level = base;
+                }
                 let sm = self.samplers[i];
                 if cache.sampler_bound & (1 << i) == 0 {
                     gl.bind_sampler(i as u32, Some(sm));
@@ -1837,13 +2019,18 @@ impl Backend {
                     3 | 4 => CLAMP_TO_EDGE,
                     _ => REPEAT,
                 };
+                let min_lod = if mip == 0 {
+                    0
+                } else {
+                    s[ss::MAXMIPLEVEL].saturating_sub(base) as i32
+                };
                 let params = [
                     mag,
                     min,
                     wrap(s[ss::ADDRESSU]),
                     wrap(s[ss::ADDRESSV]),
                     wrap(s[ss::ADDRESSW]),
-                    s[ss::MAXMIPLEVEL] as i32,
+                    min_lod,
                 ];
                 let old = cache.sampler_params[i];
                 let changed = |k: usize| old.is_none_or(|o| o[k] != params[k]);
@@ -2963,11 +3150,21 @@ impl Backend {
                 }
             }
             VsHalf::Shader(..) => {
-                let c: Vec<u32> = st.vs_const_f[..vs_consts.min(st.vs_const_f.len())]
+                let mut c: Vec<u32> = st.vs_const_f[..vs_consts.min(st.vs_const_f.len())]
                     .iter()
                     .flatten()
                     .map(|v| v.to_bits())
                     .collect();
+                if let Some(p) = self.programs.get(&key) {
+                    for &(idx, bits) in &p.vs_defs {
+                        let base = (idx as usize).saturating_mul(4);
+                        if let Some(dst) = c.get_mut(base..base.saturating_add(4)) {
+                            for (d, s) in dst.iter_mut().zip(bits) {
+                                *d = s;
+                            }
+                        }
+                    }
+                }
                 self.set(key, "vc", 3, &c);
                 let ci: Vec<u32> = st.vs_const_i.iter().flatten().map(|&v| v as u32).collect();
                 self.set(key, "vi", 7, &ci);
@@ -2989,11 +3186,21 @@ impl Backend {
                 self.set(key, "u_tssconst", 3, &fw(&tc));
             }
             PsHalf::Shader(..) => {
-                let c: Vec<u32> = st.ps_const_f[..ps_consts.min(st.ps_const_f.len())]
+                let mut c: Vec<u32> = st.ps_const_f[..ps_consts.min(st.ps_const_f.len())]
                     .iter()
                     .flatten()
                     .map(|v| v.to_bits())
                     .collect();
+                if let Some(p) = self.programs.get(&key) {
+                    for &(idx, bits) in &p.ps_defs {
+                        let base = (idx as usize).saturating_mul(4);
+                        if let Some(dst) = c.get_mut(base..base.saturating_add(4)) {
+                            for (d, s) in dst.iter_mut().zip(bits) {
+                                *d = s;
+                            }
+                        }
+                    }
+                }
                 self.set(key, "pc", 3, &c);
                 let ci: Vec<u32> = st.ps_const_i.iter().flatten().map(|&v| v as u32).collect();
                 // The pixel stage's own names (glsl.rs Gen::int_bool; issue 1055).

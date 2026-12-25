@@ -601,9 +601,13 @@ pub fn convert(
                 Convert::A16B16G16R16 => d.copy_from_slice(&[s[1], s[3], s[5], s[7]]),
                 Convert::V8U8 => d.copy_from_slice(&[s[0], s[1], 127, 127]),
                 Convert::L6V5U5 => {
-                    // U and V are signed 5-bit, L unsigned 6-bit.
+                    // U and V are signed 5-bit (-16..=15), L unsigned 6-bit (0..=63).
+                    // Clamp before casting to i8 so -16 (-16 * 127 / 15 = -135) saturates to -128
+                    // instead of wrapping to +121 (Wine: dlls/d3d9/tests/visual.c:20850).
                     let c = w16(0);
-                    let sx5 = |v: u32| ((((v as i32) << 27) >> 27) * 127 / 15) as i8 as u8;
+                    let sx5 = |v: u32| {
+                        ((((v as i32) << 27) >> 27) * 127 / 15).clamp(-128, 127) as i8 as u8
+                    };
                     let l = ((c >> 10) & 63) * 127 / 63;
                     d.copy_from_slice(&[sx5(c & 31), sx5((c >> 5) & 31), l as u8, 127]);
                 }

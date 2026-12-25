@@ -83,6 +83,8 @@ mod tests_review_fixes;
 #[cfg(test)]
 mod tests_scanline_ifaces;
 #[cfg(test)]
+mod tests_setfocuswindow;
+#[cfg(test)]
 mod tests_to_rgba;
 #[cfg(test)]
 mod tests_two_objects;

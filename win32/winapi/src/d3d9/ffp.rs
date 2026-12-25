@@ -378,8 +378,9 @@ void main() {
             }
             _ if set < k.tex_sets as usize => {
                 // Direct3D pads a coordinate with 1 after its last component, then zeros,
-                // which is what texture matrices act on (2D coordinates translate by row 3).
-                if k.tex_transform[i] != 0 {
+                // only when a texture matrix transform (COUNT2..=COUNT4, non-RHW) runs
+                // (Wine: dlls/d3d9/tests/visual.c:29055).
+                if k.tex_transform[i] >= 2 && !k.rhw {
                     match k.tex_dims[set] {
                         1 => format!("vec4(a_tex{set}.x, 1.0, 0.0, 0.0)"),
                         2 => format!("vec4(a_tex{set}.xy, 1.0, 0.0)"),
@@ -392,7 +393,7 @@ void main() {
             }
             _ => "vec4(0.0, 0.0, 0.0, 1.0)".to_string(),
         };
-        if k.tex_transform[i] != 0 && !k.rhw {
+        if k.tex_transform[i] >= 2 && !k.rhw {
             let _ = writeln!(s, "    d3d_t{i} = u_texmat[{i}] * {coord};");
         } else {
             let _ = writeln!(s, "    d3d_t{i} = {coord};");
