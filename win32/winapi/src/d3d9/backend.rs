@@ -237,6 +237,8 @@ struct Tex {
     bytes: u64,
     /// Per-subresource `Object::data_gen` last uploaded for D3DPOOL_SYSTEMMEM textures.
     uploaded_gen: Vec<u32>,
+    /// `(current_palette, palette_version)` last used to convert a P8/A8P8 texture.
+    uploaded_palette: Option<(u32, u64)>,
 }
 
 enum Trash {
@@ -1385,6 +1387,7 @@ impl Backend {
                     base_level: 0,
                     bytes,
                     uploaded_gen: Vec::new(),
+                    uploaded_palette: None,
                 },
             );
             self.tex_live.0 += 1;
@@ -1419,6 +1422,20 @@ impl Backend {
         // Upload the levels written since. SYSTEMMEM textures keep their dirty state for
         // UpdateTexture; direct sampling tracks uploads per level via data_gen/uploaded_gen.
         let sysmem = o.pool == super::D3DPOOL_SYSTEMMEM;
+        let pal_ver = st
+            .palette_versions
+            .get(&st.current_palette)
+            .copied()
+            .unwrap_or(0);
+        let pal_changed = self.textures.get_mut(&owner).is_some_and(|t| {
+            super::palette_needs_upload(
+                &mut t.uploaded_palette,
+                o.format,
+                self.screen.contains(&owner),
+                st.current_palette,
+                pal_ver,
+            )
+        });
         let parts: Vec<u32> = if o.children.is_empty() {
             vec![owner]
         } else {
@@ -1435,16 +1452,23 @@ impl Backend {
                 let Some(t) = self.textures.get_mut(&owner) else {
                     continue;
                 };
-                if !super::sysmem_needs_upload(&mut t.uploaded_gen, i, po.data_gen) {
+                if !super::sysmem_needs_upload(&mut t.uploaded_gen, i, po.data_gen) && !pal_changed
+                {
                     continue;
                 }
                 (None, None)
             } else {
-                if !po.dirty {
+                if !po.dirty && !pal_changed {
                     continue;
                 }
                 po.dirty = false;
-                (po.dirty_rows.take(), po.dirty_rect.take())
+                let rows = po.dirty_rows.take();
+                let rect = po.dirty_rect.take();
+                if pal_changed {
+                    (None, None)
+                } else {
+                    (rows, rect)
+                }
             };
             let po = po.clone();
             let t = &self.textures[&owner];

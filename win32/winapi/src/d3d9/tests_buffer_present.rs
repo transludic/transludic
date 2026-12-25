@@ -1,5 +1,5 @@
-// Wine: dlls/d3d9/tests/visual.c (test_map_partial_range, test_dynamic_vb, test_flip),
-// dlls/d3d8/tests/visual.c (palette_test)
+// Wine: dlls/d3d9/tests/visual.c (test_map_partial_range, test_flip),
+// dlls/d3d8/tests/visual.c (p8_texture_test)
 use super::*;
 
 #[test]
@@ -86,33 +86,51 @@ fn note_locked_sets_locked_default_only_for_unflagged_default_pool() {
 }
 
 #[test]
-fn palette_switch_marks_only_paletted_surfaces_dirty() {
-    let p8 = 0x9300_0010;
-    let argb = 0x9300_0011;
-    let mut st = State::default();
-    st.objects.insert(
-        p8,
-        Object {
-            kind: Some(Kind::Surface),
-            format: fmt::P8,
-            data: 0x4000,
-            dirty: false,
-            ..Default::default()
-        },
-    );
-    st.objects.insert(
-        argb,
-        Object {
-            kind: Some(Kind::Surface),
-            format: fmt::A8R8G8B8,
-            data: 0x5000,
-            dirty: false,
-            ..Default::default()
-        },
-    );
-    mark_paletted_dirty(&mut st);
-    assert!(st.objects.get(&p8).unwrap().dirty);
-    assert!(!st.objects.get(&argb).unwrap().dirty);
+fn palette_needs_upload_tracks_per_texture_palette_and_version() {
+    let mut uploaded_p8 = None;
+    let mut uploaded_argb = None;
+    let mut uploaded_screen = None;
+    assert!(palette_needs_upload(&mut uploaded_p8, fmt::P8, false, 0, 1));
+    assert!(!palette_needs_upload(
+        &mut uploaded_p8,
+        fmt::P8,
+        false,
+        0,
+        1
+    ));
+    // Version bump on same palette triggers upload once.
+    assert!(palette_needs_upload(&mut uploaded_p8, fmt::P8, false, 0, 2));
+    assert!(!palette_needs_upload(
+        &mut uploaded_p8,
+        fmt::P8,
+        false,
+        0,
+        2
+    ));
+    // Switching palette index triggers upload once.
+    assert!(palette_needs_upload(&mut uploaded_p8, fmt::P8, false, 1, 1));
+    assert!(!palette_needs_upload(
+        &mut uploaded_p8,
+        fmt::P8,
+        false,
+        1,
+        1
+    ));
+    // Non-paletted and screen-palette surfaces never trigger via texture palette.
+    assert!(!palette_needs_upload(
+        &mut uploaded_argb,
+        fmt::A8R8G8B8,
+        false,
+        0,
+        1
+    ));
+    assert!(!palette_needs_upload(
+        &mut uploaded_screen,
+        fmt::P8,
+        true,
+        0,
+        1
+    ));
 }
 
 #[test]

@@ -423,6 +423,9 @@ pub struct State {
     /// setting the device's state (Wine: device->recording, device->update_state).
     pub recording: Option<Box<StateBlock>>,
     pub palettes: replica::Synced<HashMap<u32, [[u8; 4]; 256]>>,
+    /// Per-palette monotonic write version (incremented on SetPaletteEntries) so backends
+    /// re-upload a palettised texture only when drawn with a changed palette index or version.
+    pub palette_versions: replica::Synced<HashMap<u32, u64>>,
     /// ddraw's screen palette (opaque) and the objects converted through it, as handed to the
     /// backend (backend::set_screen_palette; issue 503).
     pub screen_palette: replica::Synced<Option<([[u8; 4]; 256], Vec<u32>)>>,
@@ -3202,20 +3205,25 @@ fn rotate_swapchain(ctx: &Context, st: &mut State, chain: u32) {
     }
 }
 
-/// Mark all guest-backed P8/A8P8 surfaces dirty so they re-upload with the new texture palette
-/// (Wine: dlls/d3d8/tests/visual.c p8_texture_test).
-fn mark_paletted_dirty(st: &mut State) {
-    let keys: Vec<u32> = st
-        .objects
-        .iter()
-        .filter_map(|(&k, o)| (matches!(o.format, fmt::P8 | fmt::A8P8) && o.data != 0).then_some(k))
-        .collect();
-    for k in keys {
-        if let Some(o) = st.objects.get_mut(&k) {
-            mark_dirty(o);
-            o.dirty_rows = None;
-        }
+/// Whether a palettised texture (P8/A8P8, not a screen-palette surface) needs re-conversion
+/// because the active `(current_palette, palette_ver)` differs from its last upload, updating
+/// `uploaded` when it does (Wine: dlls/d3d8/tests/visual.c p8_texture_test).
+pub(crate) fn palette_needs_upload(
+    uploaded: &mut Option<(u32, u64)>,
+    format: u32,
+    is_screen: bool,
+    current_palette: u32,
+    palette_ver: u64,
+) -> bool {
+    if !matches!(format, fmt::P8 | fmt::A8P8) || is_screen {
+        return false;
     }
+    let cur = (current_palette, palette_ver);
+    if *uploaded == Some(cur) {
+        return false;
+    }
+    *uploaded = Some(cur);
+    true
 }
 
 /// Bump the CPU-write generation for a surface/volume (never landing on 0, which backends use
@@ -7945,9 +7953,16 @@ pub mod IDirect3DDevice9 {
         }
         let mut st = lock();
         st.palettes.insert(palette_idx, e);
+        let next_ver = st
+            .palette_versions
+            .get(&palette_idx)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1)
+            .max(1);
+        st.palette_versions.insert(palette_idx, next_ver);
         if st.current_palette == palette_idx {
             backend::set_palette(&e);
-            mark_paletted_dirty(&mut st);
         }
         S_OK
     }
@@ -7988,7 +8003,6 @@ pub mod IDirect3DDevice9 {
         st.current_palette = PaletteNumber;
         if let Some(e) = st.palettes.get(&PaletteNumber) {
             backend::set_palette(e);
-            mark_paletted_dirty(&mut st);
         }
         S_OK
     }

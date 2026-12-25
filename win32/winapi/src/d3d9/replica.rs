@@ -340,6 +340,7 @@ macro_rules! synced {
                 autogen_dirty,
                 lights,
                 palettes,
+                palette_versions,
                 screen_palette,
                 textures,
                 streams,

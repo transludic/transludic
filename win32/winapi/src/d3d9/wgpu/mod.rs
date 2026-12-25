@@ -77,6 +77,8 @@ struct Tex {
     base: u32,
     /// Per-subresource `Object::data_gen` last uploaded for D3DPOOL_SYSTEMMEM textures.
     uploaded_gen: Vec<u32>,
+    /// `(current_palette, palette_version)` last used to convert a P8/A8P8 texture.
+    uploaded_palette: Option<(u32, u64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -672,6 +674,20 @@ impl Gpu {
                 }
             }
         }
+        let pal_ver = st
+            .palette_versions
+            .get(&st.current_palette)
+            .copied()
+            .unwrap_or(0);
+        let pal_changed = self.textures.get_mut(&owner).is_some_and(|t| {
+            super::palette_needs_upload(
+                &mut t.uploaded_palette,
+                o.format,
+                self.screen.contains(&owner),
+                st.current_palette,
+                pal_ver,
+            )
+        });
         let parts: Vec<u32> = if o.children.is_empty() {
             vec![owner]
         } else {
@@ -694,16 +710,18 @@ impl Gpu {
                 let Some(t) = self.textures.get_mut(&owner) else {
                     continue;
                 };
-                if !super::sysmem_needs_upload(&mut t.uploaded_gen, i, po.data_gen) {
+                if !super::sysmem_needs_upload(&mut t.uploaded_gen, i, po.data_gen) && !pal_changed
+                {
                     continue;
                 }
                 None
             } else {
-                if !po.dirty {
+                if !po.dirty && !pal_changed {
                     continue;
                 }
                 po.dirty = false;
-                po.dirty_rect.take()
+                let rect = po.dirty_rect.take();
+                if pal_changed { None } else { rect }
             };
             let po = po.clone();
             self.upload_level(ctx, owner, i as u32, per_face, &po, rect);
@@ -806,6 +824,7 @@ impl Gpu {
                 arrayed: true,
                 base,
                 uploaded_gen: Vec::new(),
+                uploaded_palette: None,
             });
         }
         let (dim, layers) = match ty {
@@ -854,6 +873,7 @@ impl Gpu {
             arrayed: false,
             base: 0,
             uploaded_gen: Vec::new(),
+            uploaded_palette: None,
         })
     }
 
@@ -4071,5 +4091,96 @@ mod tests {
             ],
             "equal-size clears must not emit Op::Targets and must not sRGB-encode clear color"
         );
+    }
+
+    /// Z5: Two palettised (P8) textures drawn with two palettes upload once each, do not
+    /// re-upload when switching palettes between frames, and only the texture whose palette
+    /// entries actually change re-uploads on palette animation.
+    #[test]
+    fn paletted_textures_upload_only_when_own_palette_changes() {
+        let mut ctx = crate::test_util::context_of(4 << 20);
+        let mut g = Gpu::new(64, 64);
+        let mut st = State::default();
+        super::super::reset_states(&mut st, true, 64, 64);
+
+        let count_writes = |words: &[u32]| -> usize {
+            let mut n = 0usize;
+            let mut i = 0usize;
+            while i < words.len() {
+                match words[i] {
+                    1 => {
+                        let blen = words.get(i + 3).copied().unwrap_or(0) as usize;
+                        i = i.saturating_add(4 + blen.div_ceil(4));
+                    }
+                    21 => {
+                        // Op::WriteTexture(tex, mip, layer, x, y, w, h, d, bpr, rpi, byte_len, bytes...)
+                        n += 1;
+                        let blen = words.get(i + 11).copied().unwrap_or(0) as usize;
+                        i = i.saturating_add(12 + blen.div_ceil(4));
+                    }
+                    _ => break,
+                }
+            }
+            n
+        };
+
+        let (t0, t1) = (0x9500_0100, 0x9500_0101);
+        for (h, addr) in [(t0, 0x10_0000u32), (t1, 0x10_1000u32)] {
+            ctx.memory.write::<[u8; 16]>(addr, [1u8; 16]);
+            let mut obj = super::super::surface(4, 4, fmt::P8, 0, super::super::D3DPOOL_MANAGED, 0);
+            obj.kind = Some(Kind::Texture);
+            obj.data = addr;
+            obj.dirty = true;
+            st.objects.insert(h, obj);
+        }
+
+        let pal0 = [[255, 0, 0, 255]; 256];
+        let pal1 = [[0, 255, 0, 255]; 256];
+        st.palettes.insert(0, pal0);
+        st.palette_versions.insert(0, 1);
+        st.palettes.insert(1, pal1);
+        st.palette_versions.insert(1, 1);
+
+        // Frame 1: draw t0 with palette 0 (1 upload), draw t1 with palette 1 (1 upload).
+        st.current_palette = 0;
+        g.palette = pal0;
+        let s0 = g.core.rec.recorded().len();
+        g.texture(&ctx, &mut st, t0).expect("t0");
+        assert_eq!(count_writes(&g.core.rec.recorded()[s0..]), 1);
+
+        st.current_palette = 1;
+        g.palette = pal1;
+        let s1 = g.core.rec.recorded().len();
+        g.texture(&ctx, &mut st, t1).expect("t1");
+        assert_eq!(count_writes(&g.core.rec.recorded()[s1..]), 1);
+
+        // Frame 2: switching back to palette 0 for t0 and palette 1 for t1 uploads ZERO times!
+        st.current_palette = 0;
+        g.palette = pal0;
+        let s2 = g.core.rec.recorded().len();
+        g.texture(&ctx, &mut st, t0).expect("t0 repeat");
+        assert_eq!(count_writes(&g.core.rec.recorded()[s2..]), 0);
+
+        st.current_palette = 1;
+        g.palette = pal1;
+        let s3 = g.core.rec.recorded().len();
+        g.texture(&ctx, &mut st, t1).expect("t1 repeat");
+        assert_eq!(count_writes(&g.core.rec.recorded()[s3..]), 0);
+
+        // Palette animation on palette 0 only: t0 re-uploads once, t1 stays at 0 uploads.
+        let pal0_v2 = [[0, 0, 255, 255]; 256];
+        st.palettes.insert(0, pal0_v2);
+        st.palette_versions.insert(0, 2);
+        st.current_palette = 0;
+        g.palette = pal0_v2;
+        let s4 = g.core.rec.recorded().len();
+        g.texture(&ctx, &mut st, t0).expect("t0 animated");
+        assert_eq!(count_writes(&g.core.rec.recorded()[s4..]), 1);
+
+        st.current_palette = 1;
+        g.palette = pal1;
+        let s5 = g.core.rec.recorded().len();
+        g.texture(&ctx, &mut st, t1).expect("t1 unaffected");
+        assert_eq!(count_writes(&g.core.rec.recorded()[s5..]), 0);
     }
 }
