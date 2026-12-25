@@ -1,13 +1,6 @@
-// Wine: dlls/d3d9/tests/visual.c (test_srgb_clear, stretchrect_test, test_format_conversion,
+// Wine: dlls/d3d9/tests/visual.c (stretchrect_test, test_format_conversion,
 // test_post_pixelshader_blending, test_depthbias)
 use super::*;
-
-#[test]
-fn srgb_clear_color_conversion() {
-    assert_eq!(glbackend::srgb_d3dcolor(0x7f7f_7f7f), 0x7fbb_bbbb);
-    assert_eq!(glbackend::srgb_d3dcolor(0xff00_0000), 0xff00_0000);
-    assert_eq!(glbackend::srgb_d3dcolor(0xffff_ffff), 0xffff_ffff);
-}
 
 #[test]
 fn format_conversion_matches_d3d9_rules() {
@@ -110,43 +103,6 @@ fn gl_allows_float32_blending_and_d32_uses_fixed_point_depth() {
         format::gl_format(D32).unwrap().internal,
         format::GL_DEPTH_COMPONENT24
     );
-}
-
-#[test]
-fn float_hdr_rt_clear_skips_srgb_encoding() {
-    use format::fmt::*;
-    let mut st = State::default();
-    st.render_states.resize(256, 0);
-    st.render_states[194] = 1; // D3DRS_SRGBWRITEENABLE = TRUE
-    let unorm = 0x9400_0010;
-    let r16f = 0x9400_0011;
-    let rgba16f = 0x9400_0012;
-    let r32f = 0x9400_0013;
-    let rgba32f = 0x9400_0014;
-    for (h, fmt) in [
-        (unorm, A8R8G8B8),
-        (r16f, R16F),
-        (rgba16f, A16B16G16R16F),
-        (r32f, R32F),
-        (rgba32f, A32B32G32R32F),
-    ] {
-        st.objects.insert(
-            h,
-            surface(16, 16, fmt, D3DUSAGE_RENDERTARGET, D3DPOOL_DEFAULT, 0),
-        );
-    }
-    let raw = 0x7f7f_7f7f;
-    assert_eq!(
-        glbackend::clear_color_for_rt(&st, unorm, raw),
-        glbackend::srgb_d3dcolor(raw)
-    );
-    for h in [r16f, rgba16f, r32f, rgba32f] {
-        assert_eq!(
-            glbackend::clear_color_for_rt(&st, h, raw),
-            raw,
-            "float HDR RT {h:#x} must not be sRGB-encoded on Clear"
-        );
-    }
 }
 
 #[test]

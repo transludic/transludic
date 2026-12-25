@@ -2729,6 +2729,162 @@ fn keydump(frame: u64) -> bool {
         .is_some_and(|f| f == frame)
 }
 
+impl Gpu {
+    fn clear_with(
+        &mut self,
+        ctx: &Context,
+        st: &mut State,
+        rects: &[[i32; 4]],
+        flags: u32,
+        c: u32,
+        z: f32,
+        s: u32,
+    ) {
+        let emit_pass = |g: &mut Gpu,
+                         st: &mut State,
+                         colors: [u32; 4],
+                         depth: u32,
+                         pass_flags: u32,
+                         pass_color: u32| {
+            let Some((size, _, dformat, _)) = g.targets(ctx, st, colors, depth) else {
+                return;
+            };
+            let [vx, vy, vw, vh, _, _] = st.viewport;
+            let (mut a0, mut a1, mut a2, mut a3) = (
+                vx as i32,
+                vy as i32,
+                vx.saturating_add(vw) as i32,
+                vy.saturating_add(vh) as i32,
+            );
+            if st
+                .render_states
+                .get(rs::SCISSORTESTENABLE)
+                .copied()
+                .unwrap_or(0)
+                != 0
+            {
+                let [s0, s1, s2, s3] = st.scissor;
+                (a0, a1, a2, a3) = (a0.max(s0), a1.max(s1), a2.min(s2), a3.min(s3));
+            }
+            (a0, a1, a2, a3) = (
+                a0.max(0),
+                a1.max(0),
+                a2.min(size.0 as i32),
+                a3.min(size.1 as i32),
+            );
+            let mut f = pass_flags & 7;
+            match dformat {
+                None => f &= 1,
+                Some(df) if !df.contains("stencil") => f &= 3,
+                _ => {}
+            }
+            if f == 0 {
+                return;
+            }
+            // D3DRS_SRGBWRITEENABLE is intentionally not applied to Clear until draws encode sRGB
+            // writes as well (clear and draws must encode identically; tracked as a ticket).
+            let [c0, c1, c2, c3] = gl::color(pass_color);
+            let whole = [[a0, a1, a2, a3]];
+            let list: &[[i32; 4]] = if rects.is_empty() { &whole } else { rects };
+            for &[r0, r1, r2, r3] in list {
+                let l = r0.max(a0);
+                let t = r1.max(a1);
+                let rr = r2.min(a2);
+                let b = r3.min(a3);
+                if rr <= l || b <= t {
+                    continue;
+                }
+                let all = l == 0 && t == 0 && rr == size.0 as i32 && b == size.1 as i32;
+                let (x, y, w, h) = if all {
+                    (0, 0, 0, 0)
+                } else {
+                    (
+                        l as u32,
+                        t as u32,
+                        rr.saturating_sub(l) as u32,
+                        b.saturating_sub(t) as u32,
+                    )
+                };
+                g.core.emit(
+                    Op::Clear,
+                    &[
+                        f,
+                        c0.to_bits(),
+                        c1.to_bits(),
+                        c2.to_bits(),
+                        c3.to_bits(),
+                        z.max(0.0).min(1.0).to_bits(),
+                        s & 0xff,
+                        x,
+                        y,
+                        w,
+                        h,
+                    ],
+                );
+            }
+        };
+
+        let flags = if st.depth_stencil == 0 {
+            flags & 1
+        } else {
+            flags & 7
+        };
+        if flags == 0 {
+            return;
+        }
+        let mut rt_sizes = st
+            .render_targets
+            .iter()
+            .filter(|&&r| r != 0)
+            .filter_map(|r| st.objects.get(r).map(|o| (o.width, o.height)));
+        let first_rt = rt_sizes.next();
+        let same_rts = first_rt.is_some_and(|s0| rt_sizes.all(|s| s == s0));
+        let ds_size = st
+            .objects
+            .get(&st.depth_stencil)
+            .map(|o| (o.width, o.height));
+
+        // When all bound targets share one size (the common case), keep the draws' exact target
+        // set even for depth-only or color-only clears so mid-frame clears stay in the open
+        // WebGPU render pass without emitting Op::Targets.
+        if first_rt.is_some() && same_rts && (st.depth_stencil == 0 || first_rt == ds_size) {
+            emit_pass(self, st, st.render_targets, st.depth_stencil, flags, c);
+            return;
+        }
+        if first_rt.is_none() {
+            if flags & 6 != 0 && st.depth_stencil != 0 {
+                emit_pass(self, st, [0; 4], st.depth_stencil, flags & 6, c);
+            }
+            return;
+        }
+        // Mismatched sizes (e.g. a small RTT paired with a larger screen depth buffer, or MRT
+        // with differing target sizes):
+        // 1. If clearing depth/stencil and DS differs from RT0, clear the real depth buffer first
+        //    so a later full-size RT attaching the same DS sees the cleared depth
+        //    (Wine: dlls/d3d9/tests/visual.c test_clear_different_size_surfaces).
+        if flags & 6 != 0 && st.depth_stencil != 0 && first_rt != ds_size {
+            emit_pass(self, st, [0; 4], st.depth_stencil, flags & 6, c);
+        }
+        // 2. Also clear through the draws' target set so WebGPU's size-matched stand-in depth
+        //    buffer (`depth_subst`) is cleared with the same depth/stencil values that subsequent
+        //    draws will test against, leaving `cur.targets` ready for those draws.
+        if same_rts {
+            emit_pass(self, st, st.render_targets, st.depth_stencil, flags, c);
+        } else {
+            if flags & 1 != 0 {
+                for rt in st.render_targets {
+                    if rt != 0 {
+                        emit_pass(self, st, [rt, 0, 0, 0], 0, 1, c);
+                    }
+                }
+            }
+            if flags & 6 != 0 && st.depth_stencil != 0 {
+                emit_pass(self, st, st.render_targets, st.depth_stencil, flags & 6, c);
+            }
+        }
+    }
+}
+
 fn fog_param(st: &State) -> [f32; 4] {
     let r = &st.render_states;
     let (fs, fe, fd) = (
@@ -2857,149 +3013,7 @@ impl Backend for WebGpu {
         z: f32,
         s: u32,
     ) {
-        with(|g| {
-            let emit_pass = |g: &mut Gpu,
-                             st: &mut State,
-                             colors: [u32; 4],
-                             depth: u32,
-                             pass_flags: u32,
-                             pass_color: u32| {
-                let Some((size, _, dformat, _)) = g.targets(ctx, st, colors, depth) else {
-                    return;
-                };
-                let [vx, vy, vw, vh, _, _] = st.viewport;
-                let (mut a0, mut a1, mut a2, mut a3) = (
-                    vx as i32,
-                    vy as i32,
-                    vx.saturating_add(vw) as i32,
-                    vy.saturating_add(vh) as i32,
-                );
-                if st
-                    .render_states
-                    .get(rs::SCISSORTESTENABLE)
-                    .copied()
-                    .unwrap_or(0)
-                    != 0
-                {
-                    let [s0, s1, s2, s3] = st.scissor;
-                    (a0, a1, a2, a3) = (a0.max(s0), a1.max(s1), a2.min(s2), a3.min(s3));
-                }
-                (a0, a1, a2, a3) = (
-                    a0.max(0),
-                    a1.max(0),
-                    a2.min(size.0 as i32),
-                    a3.min(size.1 as i32),
-                );
-                let mut f = pass_flags & 7;
-                match dformat {
-                    None => f &= 1,
-                    Some(df) if !df.contains("stencil") => f &= 3,
-                    _ => {}
-                }
-                if f == 0 {
-                    return;
-                }
-                let [c0, c1, c2, c3] = gl::color(pass_color);
-                let whole = [[a0, a1, a2, a3]];
-                let list: &[[i32; 4]] = if rects.is_empty() { &whole } else { rects };
-                for &[r0, r1, r2, r3] in list {
-                    let l = r0.max(a0);
-                    let t = r1.max(a1);
-                    let rr = r2.min(a2);
-                    let b = r3.min(a3);
-                    if rr <= l || b <= t {
-                        continue;
-                    }
-                    let all = l == 0 && t == 0 && rr == size.0 as i32 && b == size.1 as i32;
-                    let (x, y, w, h) = if all {
-                        (0, 0, 0, 0)
-                    } else {
-                        (
-                            l as u32,
-                            t as u32,
-                            rr.saturating_sub(l) as u32,
-                            b.saturating_sub(t) as u32,
-                        )
-                    };
-                    g.core.emit(
-                        Op::Clear,
-                        &[
-                            f,
-                            c0.to_bits(),
-                            c1.to_bits(),
-                            c2.to_bits(),
-                            c3.to_bits(),
-                            z.max(0.0).min(1.0).to_bits(),
-                            s & 0xff,
-                            x,
-                            y,
-                            w,
-                            h,
-                        ],
-                    );
-                }
-            };
-
-            let flags = if st.depth_stencil == 0 {
-                flags & 1
-            } else {
-                flags & 7
-            };
-            if flags == 0 {
-                return;
-            }
-            // Split color and depth clears when RT/DS sizes differ (matching GL `clear_gx`;
-            // Wine: dlls/d3d9/tests/visual.c test_clear_different_size_surfaces) or when MRT
-            // mixes UNORM and float HDR formats under D3DRS_SRGBWRITEENABLE.
-            let mut rt_sizes = st
-                .render_targets
-                .iter()
-                .filter(|&&r| r != 0)
-                .filter_map(|r| st.objects.get(r).map(|o| (o.width, o.height)));
-            let first_rt = rt_sizes.next();
-            let same_rts = first_rt.is_some_and(|s0| rt_sizes.all(|s| s == s0));
-            let first_rt_handle = st
-                .render_targets
-                .iter()
-                .copied()
-                .find(|&r| r != 0)
-                .unwrap_or(0);
-            let first_rt_color = gl::clear_color_for_rt(st, first_rt_handle, c);
-            let rt_colors_differ = flags & 1 != 0
-                && st
-                    .render_targets
-                    .iter()
-                    .copied()
-                    .filter(|&r| r != 0)
-                    .any(|r| gl::clear_color_for_rt(st, r, c) != first_rt_color);
-            let ds_size = st
-                .objects
-                .get(&st.depth_stencil)
-                .map(|o| (o.width, o.height));
-            let split = (flags & 1 != 0 && (!same_rts || rt_colors_differ))
-                || (flags & 1 != 0 && flags & 6 != 0 && first_rt != ds_size);
-            if split {
-                if flags & 1 != 0 {
-                    for rt in st.render_targets {
-                        if rt != 0 {
-                            let rc = gl::clear_color_for_rt(st, rt, c);
-                            emit_pass(g, st, [rt, 0, 0, 0], 0, 1, rc);
-                        }
-                    }
-                }
-                if flags & 6 != 0 && st.depth_stencil != 0 {
-                    emit_pass(g, st, [0; 4], st.depth_stencil, flags & 6, c);
-                }
-                return;
-            }
-            let colors = if flags & 1 != 0 {
-                st.render_targets
-            } else {
-                [0; 4]
-            };
-            let depth = if flags & 6 != 0 { st.depth_stencil } else { 0 };
-            emit_pass(g, st, colors, depth, flags, first_rt_color);
-        });
+        with(|g| g.clear_with(ctx, st, rects, flags, c, z, s));
     }
 
     fn color_fill(
@@ -3877,6 +3891,185 @@ mod tests {
         assert_eq!(
             raw_texel(Ten, fmt::A2B10G10R10, v.to_le_bytes()),
             Some(v.to_le_bytes())
+        );
+    }
+
+    /// Decode `(Op::Targets args, Op::Clear args)` events recorded after `start_word`.
+    #[derive(Debug, PartialEq, Eq)]
+    enum ClearCmd {
+        Targets([u32; 7]),
+        Clear {
+            flags: u32,
+            r: u32,
+            g: u32,
+            b: u32,
+            z: u32,
+        },
+    }
+
+    fn decode_clear_cmds(words: &[u32]) -> Vec<ClearCmd> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < words.len() {
+            match words[i] {
+                1 => {
+                    // Op::Create(handle, kind, byte_len, bytes...)
+                    let blen = words.get(i + 3).copied().unwrap_or(0) as usize;
+                    i = i.saturating_add(4 + blen.div_ceil(4));
+                }
+                2 => i = i.saturating_add(2),
+                30 => {
+                    // Op::Targets(w, h, c0, c1, c2, c3, depth)
+                    out.push(ClearCmd::Targets([
+                        words[i + 1],
+                        words[i + 2],
+                        words[i + 3],
+                        words[i + 4],
+                        words[i + 5],
+                        words[i + 6],
+                        words[i + 7],
+                    ]));
+                    i = i.saturating_add(8);
+                }
+                31 => {
+                    // Op::Clear(flags, r, g, b, a, z, s, x, y, w, h)
+                    out.push(ClearCmd::Clear {
+                        flags: words[i + 1],
+                        r: words[i + 2],
+                        g: words[i + 3],
+                        b: words[i + 4],
+                        z: words[i + 6],
+                    });
+                    i = i.saturating_add(12);
+                }
+                op => panic!("unexpected op {op} in clear command stream"),
+            }
+        }
+        out
+    }
+
+    /// Z1: Clearing a small render target paired with a larger depth buffer clears the stand-in
+    /// depth buffer (`depth_subst`) that subsequent draws actually use, and leaves `cur.targets`
+    /// pointing at `(rt, depth_subst)`.
+    #[test]
+    fn clear_mismatched_sizes_clears_standin_depth_buffer() {
+        let ctx = crate::test_util::context();
+        let mut g = Gpu::new(64, 64);
+        let mut st = State::default();
+        super::super::reset_states(&mut st, true, 32, 32);
+        let (rt, ds) = (0x9500_0001, 0x9500_0002);
+        st.objects.insert(
+            rt,
+            super::super::surface(
+                32,
+                32,
+                fmt::A8R8G8B8,
+                super::super::D3DUSAGE_RENDERTARGET,
+                0,
+                0,
+            ),
+        );
+        st.objects.insert(
+            ds,
+            super::super::surface(
+                64,
+                64,
+                fmt::D24S8,
+                super::super::D3DUSAGE_DEPTHSTENCIL,
+                0,
+                0,
+            ),
+        );
+        st.render_targets = [rt, 0, 0, 0];
+        st.depth_stencil = ds;
+        st.viewport = [0, 0, 32, 32, 0, 1.0f32.to_bits()];
+
+        let start = g.core.rec.recorded().len();
+        g.clear_with(&ctx, &mut st, &[], 3, 0xff11_2233, 1.0, 0);
+        let cmds = decode_clear_cmds(&g.core.rec.recorded()[start..]);
+        let subst_view = g
+            .depth_subst
+            .get(&(ds, 32, 32))
+            .map(|&(_, v)| v)
+            .expect("clear must create/use the 32x32 stand-in depth buffer");
+        let rt_view = *g.att_views.get(&(rt, 0, 0)).expect("rt view");
+
+        // Must bind `(32x32, rt_view, ..., subst_view)` and clear both color and depth on it.
+        assert!(
+            cmds.windows(2).any(|w| {
+                w[0] == ClearCmd::Targets([32, 32, rt_view, 0, 0, 0, subst_view])
+                    && matches!(w[1], ClearCmd::Clear { flags: 3, z, .. } if z == 1.0f32.to_bits())
+            }),
+            "expected stand-in depth buffer clear in {cmds:?}"
+        );
+        assert_eq!(g.core.cur.targets.unwrap().depth, subst_view);
+    }
+
+    /// Z4 + Z3: Mid-frame depth-only and color-only clears with equal-sized RT and DS emit no
+    /// `Op::Targets` (staying in the open render pass), and `D3DRS_SRGBWRITEENABLE` does not
+    /// encode the clear color (matching draws).
+    #[test]
+    fn clear_equal_sizes_stays_in_open_pass_and_skips_srgb_encode() {
+        let ctx = crate::test_util::context();
+        let mut g = Gpu::new(64, 64);
+        let mut st = State::default();
+        super::super::reset_states(&mut st, true, 64, 64);
+        let (rt, ds) = (0x9500_0010, 0x9500_0011);
+        st.objects.insert(
+            rt,
+            super::super::surface(
+                64,
+                64,
+                fmt::A8R8G8B8,
+                super::super::D3DUSAGE_RENDERTARGET,
+                0,
+                0,
+            ),
+        );
+        st.objects.insert(
+            ds,
+            super::super::surface(
+                64,
+                64,
+                fmt::D24S8,
+                super::super::D3DUSAGE_DEPTHSTENCIL,
+                0,
+                0,
+            ),
+        );
+        st.render_targets = [rt, 0, 0, 0];
+        st.depth_stencil = ds;
+        st.viewport = [0, 0, 64, 64, 0, 1.0f32.to_bits()];
+        st.render_states[rs::SRGBWRITEENABLE] = 1;
+
+        // Simulate an already-open pass targeting (rt, ds) from an earlier draw.
+        let rts = st.render_targets;
+        g.targets(&ctx, &mut st, rts, ds).expect("targets");
+        let start = g.core.rec.recorded().len();
+
+        g.clear_with(&ctx, &mut st, &[], 2, 0, 1.0, 0); // depth-only mid-frame Clear
+        g.clear_with(&ctx, &mut st, &[], 1, 0x7f7f_7f7f, 1.0, 0); // color-only Clear
+        let cmds = decode_clear_cmds(&g.core.rec.recorded()[start..]);
+        let expected_ch = (0x7f as f32 / 255.0).to_bits();
+        assert_eq!(
+            cmds,
+            vec![
+                ClearCmd::Clear {
+                    flags: 2,
+                    r: 0.0f32.to_bits(),
+                    g: 0.0f32.to_bits(),
+                    b: 0.0f32.to_bits(),
+                    z: 1.0f32.to_bits(),
+                },
+                ClearCmd::Clear {
+                    flags: 1,
+                    r: expected_ch,
+                    g: expected_ch,
+                    b: expected_ch,
+                    z: 1.0f32.to_bits(),
+                },
+            ],
+            "equal-size clears must not emit Op::Targets and must not sRGB-encode clear color"
         );
     }
 }
