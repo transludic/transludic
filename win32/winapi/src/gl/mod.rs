@@ -1638,14 +1638,8 @@ impl Front {
                 t.base_level = lv;
             }
             0x813D => {
-                let lv = v.max(0.0) as u32;
-                if lv != 1000 {
-                    crate::faked::faked!(
-                        "gl",
-                        "glTexParameter GL_TEXTURE_MAX_LEVEL: stored for glGetTexParameter, not applied in sampling"
-                    );
-                }
-                t.max_level = lv;
+                // GL_TEXTURE_MAX_LEVEL is applied to sampler lodMax in draw.rs (DD4).
+                t.max_level = v.max(0.0) as u32;
             }
             0x8191 => {
                 let on = v != 0.0;

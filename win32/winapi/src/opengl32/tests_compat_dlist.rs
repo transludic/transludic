@@ -536,3 +536,197 @@ fn y9_compat_display_lists_shared_across_threads_and_cleared_on_last_delete() {
     assert!(deleted);
     assert_eq!(glIsList(ctx, list_id), 0);
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn dd1_concurrent_new_list_and_begin_do_not_block_other_thread_draw_or_upload() {
+    use std::sync::{Arc, Barrier};
+
+    let _serial = crate::gl::exports::TEST_SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ctx = crate::test_util::context_with(0x10_0000);
+    let ctx = &mut ctx;
+    crate::gl::exports::fresh();
+    crate::gl::make_current(true);
+    list::reset();
+    let _guard = CompatGuard;
+
+    const GL_TEXTURE_2D: u32 = 0x0DE1;
+    const GL_RGBA: u32 = 0x1908;
+    const GL_UNSIGNED_BYTE: u32 = 0x1401;
+    const GL_FLOAT: u32 = 0x1406;
+    const GL_VERTEX_ARRAY: u32 = 0x8074;
+    const GL_TEXTURE_COORD_ARRAY: u32 = 0x8078;
+
+    glViewport(ctx, 0, 0, 16, 16);
+    glClearColor(ctx, 0.0, 0.0, 0.0, 1.0);
+    glClear(ctx, 0x4000);
+
+    let b_list_open = Arc::new(Barrier::new(2));
+    let b_list_done = Arc::new(Barrier::new(2));
+    let b_begin_open = Arc::new(Barrier::new(2));
+    let b_begin_done = Arc::new(Barrier::new(2));
+
+    let b1 = Arc::clone(&b_list_open);
+    let b2 = Arc::clone(&b_list_done);
+    let b3 = Arc::clone(&b_begin_open);
+    let b4 = Arc::clone(&b_begin_done);
+
+    let loader = std::thread::spawn(move || {
+        let mut wctx = crate::test_util::context();
+        crate::gl::make_current(true);
+
+        // Phase 1: hold an open glNewList(GL_COMPILE) while the drawing thread renders.
+        let id = glGenLists(&mut wctx, 1);
+        assert_ne!(id, 0);
+        glNewList(&mut wctx, id, 0x1300); // GL_COMPILE
+        glColor4f(&mut wctx, 0.0, 0.0, 1.0, 1.0);
+        b1.wait();
+        b2.wait();
+        glEndList(&mut wctx);
+        assert_eq!(list::len(id), Some(1));
+
+        // Phase 2: hold an open glBegin while the drawing thread binds/uploads a texture and draws.
+        glBegin(&mut wctx, 4); // GL_TRIANGLES
+        b3.wait();
+        b4.wait();
+        glEnd(&mut wctx);
+
+        crate::gl::make_current(false);
+        id
+    });
+
+    // Phase 1: loader thread has glNewList open; drawing thread's quad must render, not record.
+    b_list_open.wait();
+    let draws_before = crate::gl::with(|f| f.draws).unwrap_or(0);
+    glColor4f(ctx, 0.0, 1.0, 0.0, 1.0);
+    glBegin(ctx, 7); // GL_QUADS
+    glVertex2f(ctx, -1.0, -1.0);
+    glVertex2f(ctx, 1.0, -1.0);
+    glVertex2f(ctx, 1.0, 1.0);
+    glVertex2f(ctx, -1.0, 1.0);
+    glEnd(ctx);
+    assert_eq!(glGetError(ctx), 0);
+    assert!(
+        crate::gl::with(|f| f.draws).unwrap_or(0) > draws_before,
+        "draw must execute while another thread has glNewList open"
+    );
+    if crate::webgpu::native::available() {
+        let out = 0x7000u32;
+        glReadPixels(ctx, 8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out);
+        let px = [
+            ctx.memory.read::<u8>(out),
+            ctx.memory.read::<u8>(out + 1),
+            ctx.memory.read::<u8>(out + 2),
+            ctx.memory.read::<u8>(out + 3),
+        ];
+        assert_eq!(
+            px,
+            [0, 255, 0, 255],
+            "green draw must appear while another thread is inside glNewList"
+        );
+    }
+    b_list_done.wait();
+
+    // Phase 2: loader thread has glBegin open; drawing thread binds/uploads a red texture and
+    // draws via glDrawArrays without getting GL_INVALID_OPERATION.
+    b_begin_open.wait();
+    let tex_addr = 0x6000u32;
+    for (i, b) in [255u8, 0, 0, 255].iter().enumerate() {
+        ctx.memory.write::<u8>(tex_addr + i as u32, *b);
+    }
+    glBindTexture(ctx, GL_TEXTURE_2D, 42);
+    glTexImage2D(
+        ctx,
+        GL_TEXTURE_2D,
+        0,
+        GL_RGBA as i32,
+        1,
+        1,
+        0,
+        GL_RGBA,
+        GL_UNSIGNED_BYTE,
+        tex_addr,
+    );
+    glEnable(ctx, GL_TEXTURE_2D);
+    glTexEnvi(ctx, 0x2300, 0x2200, 0x1E01); // GL_REPLACE
+
+    let pos_addr = 0x6100u32;
+    let tc_addr = 0x6200u32;
+    let verts: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+    let tcs: [f32; 8] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    for (i, &v) in verts.iter().enumerate() {
+        ctx.memory.write::<f32>(pos_addr + 4 * i as u32, v);
+    }
+    for (i, &t) in tcs.iter().enumerate() {
+        ctx.memory.write::<f32>(tc_addr + 4 * i as u32, t);
+    }
+    glEnableClientState(ctx, GL_VERTEX_ARRAY);
+    glEnableClientState(ctx, GL_TEXTURE_COORD_ARRAY);
+    glVertexPointer(ctx, 2, GL_FLOAT, 0, pos_addr);
+    glTexCoordPointer(ctx, 2, GL_FLOAT, 0, tc_addr);
+    glDrawArrays(ctx, 5, 0, 4); // GL_TRIANGLE_STRIP
+    glDisableClientState(ctx, GL_TEXTURE_COORD_ARRAY);
+    glDisableClientState(ctx, GL_VERTEX_ARRAY);
+    glDisable(ctx, GL_TEXTURE_2D);
+    assert_eq!(glGetError(ctx), 0);
+
+    if crate::webgpu::native::available() {
+        let out = 0x7000u32;
+        glReadPixels(ctx, 8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out);
+        let px = [
+            ctx.memory.read::<u8>(out),
+            ctx.memory.read::<u8>(out + 1),
+            ctx.memory.read::<u8>(out + 2),
+            ctx.memory.read::<u8>(out + 3),
+        ];
+        assert_eq!(
+            px,
+            [255, 0, 0, 255],
+            "textured draw must appear while another thread is inside glBegin"
+        );
+    }
+    b_begin_done.wait();
+
+    let list_id = loader.join().expect("loader thread");
+    assert_eq!(glIsList(ctx, list_id), 1);
+
+    // Phase 3: a thread exiting with an open glNewList must not poison other threads.
+    std::thread::spawn(|| {
+        let mut wctx = crate::test_util::context();
+        crate::gl::make_current(true);
+        let orphan = glGenLists(&mut wctx, 1);
+        glNewList(&mut wctx, orphan, 0x1300);
+        // Intentionally exit without calling glEndList.
+    })
+    .join()
+    .expect("abandoned list thread");
+
+    // Drawing thread can still execute the finished list and draw immediately.
+    let draws_before_3 = crate::gl::with(|f| f.draws).unwrap_or(0);
+    glCallList(ctx, list_id); // sets current color to blue
+    glBegin(ctx, 7); // GL_QUADS
+    glVertex2f(ctx, -1.0, -1.0);
+    glVertex2f(ctx, 1.0, -1.0);
+    glVertex2f(ctx, 1.0, 1.0);
+    glVertex2f(ctx, -1.0, 1.0);
+    glEnd(ctx);
+    assert_eq!(glGetError(ctx), 0);
+    assert!(crate::gl::with(|f| f.draws).unwrap_or(0) > draws_before_3);
+    if crate::webgpu::native::available() {
+        let out = 0x7000u32;
+        glReadPixels(ctx, 8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, out);
+        let px = [
+            ctx.memory.read::<u8>(out),
+            ctx.memory.read::<u8>(out + 1),
+            ctx.memory.read::<u8>(out + 2),
+            ctx.memory.read::<u8>(out + 3),
+        ];
+        assert_eq!(
+            px,
+            [0, 0, 255, 255],
+            "abandoned open list on another thread must not swallow draws"
+        );
+    }
+}

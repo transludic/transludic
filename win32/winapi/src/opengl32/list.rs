@@ -13,6 +13,7 @@
 use crate::Context;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const GL_NO_ERROR: u32 = 0;
@@ -45,27 +46,67 @@ struct State {
     depth: u32,
 }
 
-thread_local! {
-    static STATE: RefCell<State> = RefCell::new(State::default());
+/// Per-thread display-list and Begin/End state for the compat front (`gl/`). Kept thread-local
+/// without a process-wide lock so `glVertex`/`glColor`/`glTexCoord` pay zero lock overhead and
+/// an open `glNewList` or `glBegin` on one thread never blocks or swallows another thread's
+/// calls (DD1, DD2).
+#[derive(Default)]
+struct CompatLocal {
+    /// Generation of `COMPAT_LISTS` this thread-local state belongs to (bumped by `reset_compat`).
+    epoch: u64,
+    /// Between an executed glBegin and its glEnd on this thread.
+    inside: bool,
+    /// glNewList's name and mode, and the commands so far on this thread.
+    compiling: Option<(u32, u32, Vec<Command>)>,
+    /// glListBase on this thread.
+    base: u32,
+    /// How deep glCallList's execution is on this thread.
+    depth: u32,
 }
 
-/// Process-wide display-list state for the compat front (`gl/`): matches the process-wide compat
-/// front so lists created on a loading thread are visible on the drawing thread and cleared when
-/// the last compat context is deleted from any thread (Y9).
-static COMPAT_STATE: Mutex<Option<State>> = Mutex::new(None);
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State::default());
+    static COMPAT_LOCAL: RefCell<CompatLocal> = RefCell::new(CompatLocal::default());
+}
 
-fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
-    if crate::gl::active() {
-        let mut g = COMPAT_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        return f(g.get_or_insert_with(State::default));
-    }
-    STATE.with_borrow_mut(f)
+/// Process-wide table of finished and reserved display lists for the compat front (`gl/`).
+/// Only the shared list table is behind a mutex so lists created on a loading thread are visible
+/// on the drawing thread and cleared when the last compat context is deleted from any thread
+/// (Y9, K12), while per-context recording and Begin/End stay lock-free in `COMPAT_LOCAL` (DD1, DD2).
+static COMPAT_LISTS: Mutex<Option<Lists>> = Mutex::new(None);
+/// Monotonic epoch bumped by `reset_compat` so other threads lazily drop stale `COMPAT_LOCAL`
+/// state without taking a lock.
+static COMPAT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn with_compat_local<R>(f: impl FnOnce(&mut CompatLocal) -> R) -> R {
+    let epoch = COMPAT_EPOCH.load(Ordering::Acquire);
+    COMPAT_LOCAL.with_borrow_mut(|s| {
+        if s.epoch != epoch {
+            *s = CompatLocal {
+                epoch,
+                ..CompatLocal::default()
+            };
+        }
+        f(s)
+    })
+}
+
+fn with_compat_lists<R>(f: impl FnOnce(&mut Lists) -> R) -> R {
+    let mut g = COMPAT_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(HashMap::new))
 }
 
 /// Clear the process-wide compat display-list table (called when the compat front resets or its
-/// last context is deleted, regardless of which thread calls `wglDeleteContext`; Y9/K12).
+/// last context is deleted, regardless of which thread calls `wglDeleteContext`; Y9/K12/DD1).
 pub fn reset_compat() {
-    *COMPAT_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *COMPAT_LISTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let epoch = COMPAT_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    COMPAT_LOCAL.with_borrow_mut(|s| {
+        *s = CompatLocal {
+            epoch,
+            ..CompatLocal::default()
+        };
+    });
 }
 
 /// A new context: no error, no lists.
@@ -90,7 +131,7 @@ pub struct ListContext {
 
 /// Exchange the current context's list state with `o`'s.
 pub fn swap_context(o: &mut ListContext) {
-    with(|s| {
+    STATE.with_borrow_mut(|s| {
         std::mem::swap(&mut s.error, &mut o.error);
         std::mem::swap(&mut s.inside, &mut o.inside);
         std::mem::swap(&mut s.compiling, &mut o.compiling);
@@ -101,7 +142,7 @@ pub fn swap_context(o: &mut ListContext) {
 
 /// Exchange the current share group's lists with `o`.
 pub fn swap_lists(o: &mut Lists) {
-    with(|s| std::mem::swap(&mut s.lists, o));
+    STATE.with_borrow_mut(|s| std::mem::swap(&mut s.lists, o));
 }
 
 /// Record `e` unless an error is already pending (GL 1.1 spec 2.5: the flag keeps the first).
@@ -111,7 +152,7 @@ pub fn error(e: u32) {
         crate::gl::with(|f| f.set_error(e));
         return;
     }
-    with(|s| {
+    STATE.with_borrow_mut(|s| {
         if s.error == GL_NO_ERROR {
             s.error = e;
         }
@@ -130,14 +171,18 @@ pub fn get_error() -> u32 {
 
 /// Take and clear the pending list error without re-checking Begin/End.
 pub fn take_error() -> u32 {
-    with(|s| std::mem::take(&mut s.error))
+    STATE.with_borrow_mut(|s| std::mem::take(&mut s.error))
 }
 
 /// False, with GL_INVALID_OPERATION, between glBegin and glEnd: for every command 2.6.3 doesn't
 /// allow there.
 pub fn outside_begin_end() -> bool {
     super::contexts::check_current();
-    let inside = with(|s| s.inside);
+    let inside = if crate::gl::active() {
+        with_compat_local(|s| s.inside)
+    } else {
+        STATE.with_borrow(|s| s.inside)
+    };
     if inside {
         error(GL_INVALID_OPERATION);
     }
@@ -147,13 +192,23 @@ pub fn outside_begin_end() -> bool {
 /// glBegin's and glEnd's part: whether the command may run (a glBegin inside, a glEnd outside,
 /// are GL_INVALID_OPERATION), and the new state.
 pub fn begin(on: bool) -> bool {
-    let ok = with(|s| {
-        let ok = s.inside != on;
-        if ok {
-            s.inside = on;
-        }
-        ok
-    });
+    let ok = if crate::gl::active() {
+        with_compat_local(|s| {
+            let ok = s.inside != on;
+            if ok {
+                s.inside = on;
+            }
+            ok
+        })
+    } else {
+        STATE.with_borrow_mut(|s| {
+            let ok = s.inside != on;
+            if ok {
+                s.inside = on;
+            }
+            ok
+        })
+    };
     if !ok {
         error(GL_INVALID_OPERATION);
     }
@@ -162,31 +217,49 @@ pub fn begin(on: bool) -> bool {
 
 /// Whether a glBegin is open (for commands that act differently there).
 pub fn inside() -> bool {
-    with(|s| s.inside)
+    if crate::gl::active() {
+        with_compat_local(|s| s.inside)
+    } else {
+        STATE.with_borrow(|s| s.inside)
+    }
 }
 
 /// Whether a command now would be compiled (a list is open and no glCallList is running): for
 /// commands that copy their pointer arguments only then.
 pub fn compiling() -> bool {
-    with(|s| s.depth == 0 && s.compiling.is_some())
+    if crate::gl::active() {
+        with_compat_local(|s| s.depth == 0 && s.compiling.is_some())
+    } else {
+        STATE.with_borrow(|s| s.depth == 0 && s.compiling.is_some())
+    }
+}
+
+fn save_into(
+    depth: u32,
+    compiling: &mut Option<(u32, u32, Vec<Command>)>,
+    f: impl Fn(&mut Context) + Send + Sync + 'static,
+) -> bool {
+    if depth > 0 {
+        return false;
+    }
+    match compiling {
+        Some((_, mode, cmds)) => {
+            cmds.push(Arc::new(f));
+            *mode == GL_COMPILE
+        }
+        None => false,
+    }
 }
 
 /// Compile `f` into the list being made, if any. Returns true when the command must not run
 /// now (GL_COMPILE); false to run it (no list, GL_COMPILE_AND_EXECUTE, or the command is run by
 /// glCallList).
 pub fn save(f: impl Fn(&mut Context) + Send + Sync + 'static) -> bool {
-    with(|s| {
-        if s.depth > 0 {
-            return false;
-        }
-        match &mut s.compiling {
-            Some((_, mode, cmds)) => {
-                cmds.push(Arc::new(f));
-                *mode == GL_COMPILE
-            }
-            None => false,
-        }
-    })
+    if crate::gl::active() {
+        with_compat_local(|s| save_into(s.depth, &mut s.compiling, f))
+    } else {
+        STATE.with_borrow_mut(|s| save_into(s.depth, &mut s.compiling, f))
+    }
 }
 
 /// glNewList (5.4): name 0 is GL_INVALID_VALUE, a mode other than GL_COMPILE and
@@ -201,13 +274,23 @@ pub fn new_list(name: u32, mode: u32) {
     if mode != GL_COMPILE && mode != GL_COMPILE_AND_EXECUTE {
         return error(GL_INVALID_ENUM);
     }
-    let open = with(|s| {
-        let open = s.compiling.is_some();
-        if !open {
-            s.compiling = Some((name, mode, Vec::new()));
-        }
-        open
-    });
+    let open = if crate::gl::active() {
+        with_compat_local(|s| {
+            let open = s.compiling.is_some();
+            if !open {
+                s.compiling = Some((name, mode, Vec::new()));
+            }
+            open
+        })
+    } else {
+        STATE.with_borrow_mut(|s| {
+            let open = s.compiling.is_some();
+            if !open {
+                s.compiling = Some((name, mode, Vec::new()));
+            }
+            open
+        })
+    };
     if open {
         error(GL_INVALID_OPERATION);
     }
@@ -219,15 +302,27 @@ pub fn end_list() {
     if !outside_begin_end() {
         return;
     }
-    let done = with(|s| {
-        let (name, _, cmds) = s.compiling.take()?;
-        s.lists.insert(name, Arc::new(cmds));
-        Some(())
-    });
+    let done = if crate::gl::active() {
+        let taken = with_compat_local(|s| s.compiling.take());
+        match taken {
+            Some((name, _, cmds)) => {
+                with_compat_lists(|lists| {
+                    lists.insert(name, Arc::new(cmds));
+                });
+                Some(())
+            }
+            None => None,
+        }
+    } else {
+        STATE.with_borrow_mut(|s| {
+            let (name, _, cmds) = s.compiling.take()?;
+            s.lists.insert(name, Arc::new(cmds));
+            Some(())
+        })
+    };
     if done.is_some() {
         super::contexts::touch();
-    }
-    if done.is_none() {
+    } else {
         error(GL_INVALID_OPERATION);
     }
 }
@@ -235,29 +330,72 @@ pub fn end_list() {
 /// Run list `name` (5.4): an undefined name does nothing; past GL_MAX_LIST_NESTING levels a
 /// call does nothing (Mesa: execute_list's MAX_LIST_NESTING check).
 pub fn call_list(ctx: &mut Context, name: u32) {
-    let Some(cmds) = with(|s| {
-        if s.depth >= MAX_LIST_NESTING {
-            return None;
+    let compat = crate::gl::active();
+    let Some(cmds) = (if compat {
+        if with_compat_local(|s| s.depth >= MAX_LIST_NESTING) {
+            None
+        } else {
+            let l = with_compat_lists(|lists| lists.get(&name).cloned());
+            if l.is_some() {
+                with_compat_local(|s| s.depth = s.depth.saturating_add(1));
+            }
+            l
         }
-        let l = s.lists.get(&name).cloned()?;
-        s.depth = s.depth.saturating_add(1);
-        Some(l)
+    } else {
+        STATE.with_borrow_mut(|s| {
+            if s.depth >= MAX_LIST_NESTING {
+                return None;
+            }
+            let l = s.lists.get(&name).cloned()?;
+            s.depth = s.depth.saturating_add(1);
+            Some(l)
+        })
     }) else {
         return;
     };
     for c in cmds.iter() {
         c(ctx);
     }
-    with(|s| s.depth = s.depth.saturating_sub(1));
+    if compat {
+        with_compat_local(|s| s.depth = s.depth.saturating_sub(1));
+    } else {
+        STATE.with_borrow_mut(|s| s.depth = s.depth.saturating_sub(1));
+    }
 }
 
 /// glListBase's value (added to glCallLists' names).
 pub fn base() -> u32 {
-    with(|s| s.base)
+    if crate::gl::active() {
+        with_compat_local(|s| s.base)
+    } else {
+        STATE.with_borrow(|s| s.base)
+    }
 }
 
 pub fn set_base(b: u32) {
-    with(|s| s.base = b);
+    if crate::gl::active() {
+        with_compat_local(|s| s.base = b);
+    } else {
+        STATE.with_borrow_mut(|s| s.base = b);
+    }
+}
+
+fn alloc_lists(lists: &mut Lists, range: u32) -> u32 {
+    let mut first = 1u32;
+    loop {
+        let Some(end) = first.checked_add(range) else {
+            return 0;
+        };
+        match (first..end).find(|n| lists.contains_key(n)) {
+            Some(used) => first = used.saturating_add(1),
+            None => {
+                for n in first..end {
+                    lists.insert(n, Arc::new(Vec::new()));
+                }
+                return first;
+            }
+        }
+    }
 }
 
 /// glGenLists (5.4): `range` unused names in a row, reserved (glIsList is true for them), the
@@ -273,23 +411,11 @@ pub fn gen_lists(range: i32) -> u32 {
     if range == 0 {
         return 0;
     }
-    let first = with(|s| {
-        let mut first = 1u32;
-        loop {
-            let Some(end) = first.checked_add(range as u32) else {
-                return 0;
-            };
-            match (first..end).find(|n| s.lists.contains_key(n)) {
-                Some(used) => first = used.saturating_add(1),
-                None => {
-                    for n in first..end {
-                        s.lists.insert(n, Arc::new(Vec::new()));
-                    }
-                    return first;
-                }
-            }
-        }
-    });
+    let first = if crate::gl::active() {
+        with_compat_lists(|lists| alloc_lists(lists, range as u32))
+    } else {
+        STATE.with_borrow_mut(|s| alloc_lists(&mut s.lists, range as u32))
+    };
     if first != 0 {
         super::contexts::touch();
     }
@@ -305,18 +431,27 @@ pub fn delete_lists(list: u32, range: i32) {
     if range < 0 {
         return error(GL_INVALID_VALUE);
     }
-    with(|s| {
+    let del = |lists: &mut Lists| {
         for i in 0..range as u32 {
-            s.lists.remove(&list.wrapping_add(i));
+            lists.remove(&list.wrapping_add(i));
         }
-    });
+    };
+    if crate::gl::active() {
+        with_compat_lists(del);
+    } else {
+        STATE.with_borrow_mut(|s| del(&mut s.lists));
+    }
     super::contexts::touch();
 }
 
 /// The number of commands in list `name` (tests: what a command records).
 #[cfg(test)]
 pub fn len(name: u32) -> Option<usize> {
-    with(|s| s.lists.get(&name).map(|l| l.len()))
+    if crate::gl::active() {
+        with_compat_lists(|lists| lists.get(&name).map(|l| l.len()))
+    } else {
+        STATE.with_borrow(|s| s.lists.get(&name).map(|l| l.len()))
+    }
 }
 
 /// glIsList (5.4): whether the name is in use.
@@ -324,19 +459,28 @@ pub fn is_list(name: u32) -> bool {
     if !outside_begin_end() {
         return false;
     }
-    with(|s| s.lists.contains_key(&name))
+    if crate::gl::active() {
+        with_compat_lists(|lists| lists.contains_key(&name))
+    } else {
+        STATE.with_borrow(|s| s.lists.contains_key(&name))
+    }
 }
 
 /// glGet of the list state (GL 1.1 spec table 6.27): GL_LIST_MODE, GL_MAX_LIST_NESTING,
 /// GL_LIST_BASE, GL_LIST_INDEX.
 pub fn get(pname: u32) -> Option<Vec<f64>> {
-    with(|s| {
+    let read = |compiling: &Option<(u32, u32, Vec<Command>)>, base: u32| -> Option<Vec<f64>> {
         Some(vec![match pname {
-            0x0b30 => s.compiling.as_ref().map_or(0, |c| c.1) as f64,
+            0x0b30 => compiling.as_ref().map_or(0, |c| c.1) as f64,
             0x0b31 => MAX_LIST_NESTING as f64,
-            0x0b32 => s.base as f64,
-            0x0b33 => s.compiling.as_ref().map_or(0, |c| c.0) as f64,
+            0x0b32 => base as f64,
+            0x0b33 => compiling.as_ref().map_or(0, |c| c.0) as f64,
             _ => return None,
         }])
-    })
+    };
+    if crate::gl::active() {
+        with_compat_local(|s| read(&s.compiling, s.base))
+    } else {
+        STATE.with_borrow(|s| read(&s.compiling, s.base))
+    }
 }
