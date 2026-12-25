@@ -51,3 +51,7 @@ mod tests_playsound_async;
 #[cfg(test)]
 #[path = "tests_mcistring.rs"]
 mod tests_mcistring;
+
+#[cfg(test)]
+#[path = "tests_mci_sysinfo.rs"]
+mod tests_mci_sysinfo;
