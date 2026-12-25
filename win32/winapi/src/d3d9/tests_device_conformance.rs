@@ -249,7 +249,21 @@ fn cursor_properties_and_vidmem_accounting_per_device() {
                     ..Default::default()
                 },
             );
+            // Also verify stale objects from an earlier generation whose owner pointer matches
+            // `dev` (heap reuse) do not drain the current device's video memory.
+            lock().objects.insert(
+                0x7fff_0003,
+                Object {
+                    kind: Some(Kind::Surface),
+                    pool: D3DPOOL_DEFAULT,
+                    size: VIDMEM_BYTES,
+                    owner: dev,
+                    owner_gen: 0,
+                    ..Default::default()
+                },
+            );
             let before = IDirect3DDevice9::GetAvailableTextureMem(&mut ctx, dev);
+            assert!(before > 0, "stale-generation owner must not drain vidmem");
             let tex_out = 0x4244u32;
             assert_eq!(
                 IDirect3DDevice9::CreateTexture(

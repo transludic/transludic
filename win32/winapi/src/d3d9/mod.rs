@@ -273,6 +273,9 @@ pub struct Object {
     /// device's life (Wine: d3d9/device.c device_init, d3d9_device_Release). 0: none (a d3d8
     /// device's objects, which d3d8/mod.rs counts its own way; d3d6's; the IDirect3D9).
     pub owner: u32,
+    /// Monotonic device generation at creation (`State::device_gen`), distinguishing resources
+    /// created on an earlier destroyed device whose COM pointer was later reused by the heap.
+    pub owner_gen: u64,
     /// Surfaces and volumes: written in guest memory since the GL backend last uploaded them.
     pub dirty: bool,
     /// With `dirty`: only these rows (first, last) were written (d3d6's Unlock compares a render
@@ -364,6 +367,8 @@ pub struct State {
     pub objects: replica::Objects,
     pub d3d: u32,
     pub device: u32,
+    /// Monotonic generation incremented on every `CreateDevice`.
+    pub device_gen: u64,
     pub swapchain: u32,
     /// The D3DPRESENT_PARAMETERS the device was created (or last Reset) with.
     pub present_params: [u32; 14],
@@ -1244,6 +1249,7 @@ pub fn create(ctx: &mut Context, kind: Kind, mut obj: Object) -> u32 {
             .is_some_and(|d| d.kind == Some(Kind::Device))
     {
         obj.owner = device;
+        obj.owner_gen = st.device_gen;
         if let Some(d) = st.objects.get_mut(&device) {
             d.refs = d.refs.saturating_add(1);
         }
@@ -1531,7 +1537,9 @@ fn available_texture_mem(st: &State) -> u32 {
             // Only count resources belonging to the current device so objects left bound on a
             // previously destroyed device don't permanently drain a new device's video memory
             // (Wine: dlls/d3d9/tests/device.c test_vidmem_accounting).
-            let same_device = st.device == 0 || object_device(st, **h) == st.device;
+            let same_device = st.device == 0
+                || (object_device(st, **h) == st.device
+                    && (st.device_gen == 0 || object_device_gen(st, **h) == st.device_gen));
             standalone_target |= same_device
                 && !o.implicit
                 && !o.detached
@@ -1932,6 +1940,17 @@ pub(crate) fn object_device(st: &State, handle: u32) -> u32 {
         st.objects.get(&o.parent).map_or(0, |p| p.owner)
     } else {
         o.owner
+    }
+}
+
+fn object_device_gen(st: &State, handle: u32) -> u64 {
+    let Some(o) = st.objects.get(&handle) else {
+        return 0;
+    };
+    if o.parent != 0 {
+        st.objects.get(&o.parent).map_or(0, |p| p.owner_gen)
+    } else {
+        o.owner_gen
     }
 }
 
@@ -4953,6 +4972,8 @@ pub mod IDirect3D9 {
         // calloc'd: dlls/wined3d/adapter_gl.c adapter_gl_create_device; softwareVertexProcessing).
         state.software_vp = false;
         state.device = device;
+        state.device_gen = state.device_gen.wrapping_add(1);
+        let dev_gen = state.device_gen;
         state.legacy_lighting = false; // a d3d8/d3d9 device (d3d6 and d3dim set their own)
         state.present_params = pp;
         state.creation = [Adapter, DeviceType, hFocusWindow, BehaviorFlags];
@@ -4968,6 +4989,7 @@ pub mod IDirect3D9 {
         for o in backbuffers.into_iter().chain([depth, swapchain]) {
             if let Some(o) = state.objects.get_mut(&o) {
                 o.owner = device;
+                o.owner_gen = dev_gen;
             }
         }
         state.cursor_visible = false;
@@ -5543,11 +5565,9 @@ pub mod IDirect3DDevice9 {
         }
         let need_bbs = {
             let st = lock();
-            let have = st
-                .objects
+            st.objects
                 .get(&st.swapchain)
-                .map_or(0, |o| o.children.len());
-            (pp[3] as usize).saturating_sub(have)
+                .map_or(0, |o| (pp[3] as usize).saturating_sub(o.children.len()))
         };
         let mut added_bbs = Vec::with_capacity(need_bbs);
         for _ in 0..need_bbs {
@@ -5572,9 +5592,11 @@ pub mod IDirect3DDevice9 {
         crate::user32::set_device_fullscreen(this, pp[8] == 0);
         let mut state = lock();
         let dev = state.device;
+        let dev_gen = state.device_gen;
         for &bb in &added_bbs {
             if let Some(o) = state.objects.get_mut(&bb) {
                 o.owner = dev;
+                o.owner_gen = dev_gen;
             }
         }
         let mut dropped_bbs = Vec::new();

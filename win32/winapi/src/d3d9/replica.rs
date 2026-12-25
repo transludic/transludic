@@ -369,6 +369,7 @@ impl Mirror {
             (($($f:ident),*), ($($g:ident),*)) => {
                 let State {
                     objects: _,
+                    device_gen: _,
                     device_rts: _,
                     queries: _,
                     draw_samples: _,
