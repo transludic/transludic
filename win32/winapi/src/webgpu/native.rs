@@ -2294,10 +2294,15 @@ mod tests {
     /// a shader evicts its program cache entries so reused GL shader names never alias.
     #[test]
     fn program_cache_reuses_and_evicts_on_shader_destroy() {
-        let Some(progs_before) = super::with(|p| p.programs.len()) else {
+        if !super::available() {
             return;
-        };
+        }
         let rec = Rec::new();
+        // Evict any leaked shader handles from an earlier test on this thread before allocating 1/2.
+        rec.call(Op::Destroy, &[1]);
+        rec.call(Op::Destroy, &[2]);
+        rec.call(Op::Submit, &[]);
+        rec.sync();
         let vs = rec.create(
             K::Shader,
             &format!(r#"{{"label":"vs_cache","code":{}}}"#, json_str(VS)),
@@ -2321,7 +2326,7 @@ mod tests {
         );
         rec.sync();
 
-        let (progs_after, same_prog) = super::with(|p| {
+        let (key, matching_entries, cached_matches, same_prog) = super::with(|p| {
             let g1 = match p.obj(p1) {
                 super::Obj::Pipeline(pi) => pi.prog.as_deref().copied(),
                 _ => None,
@@ -2330,23 +2335,68 @@ mod tests {
                 super::Obj::Pipeline(pi) => pi.prog.as_deref().copied(),
                 _ => None,
             };
-            (p.programs.len(), g1.is_some() && g1 == g2)
+            let vs_gl = p
+                .shaders
+                .iter()
+                .find(|(k, _)| k.0 == vs as usize && !k.1)
+                .and_then(|(_, s)| *s);
+            let fs_gl = p
+                .shaders
+                .iter()
+                .find(|(k, _)| k.0 == fs as usize && k.1)
+                .and_then(|(_, s)| *s);
+            let key = vs_gl.zip(fs_gl);
+            let matching_entries = key
+                .map(|(v, f)| {
+                    p.programs
+                        .keys()
+                        .filter(|(kv, kf)| *kv == v && *kf == f)
+                        .count()
+                })
+                .unwrap_or(0);
+            let cached_matches = key
+                .and_then(|k| p.programs.get(&k))
+                .and_then(|o| o.as_deref().copied())
+                .is_some_and(|cp| g1 == Some(cp));
+            (
+                key,
+                matching_entries,
+                cached_matches,
+                g1.is_some() && g1 == g2,
+            )
         })
-        .unwrap_or((0, false));
+        .unwrap_or((None, 0, false, false));
+        let key = key.expect("compiled GL shaders for vs and fs must exist");
         assert!(same_prog, "p1 and p2 must share one linked GL program");
         assert_eq!(
-            progs_after,
-            progs_before + 1,
-            "only one program entry cached"
+            matching_entries, 1,
+            "exactly one program cache entry for this test's (vs, fs)"
+        );
+        assert!(
+            cached_matches,
+            "program cache entry must match the shared pipeline program"
         );
 
-        // Destroying the vertex shader evicts the cached program entry and compiled shader
+        // Destroying the vertex shader evicts this test's cached program entry and compiled shader
         // once the command buffer is submitted (draining the graveyard).
         rec.call(Op::Destroy, &[vs]);
         rec.call(Op::Submit, &[]);
         rec.sync();
-        let progs_evicted = super::with(|p| p.programs.len()).unwrap_or(usize::MAX);
-        assert_eq!(progs_evicted, progs_before);
+        let (still_in_programs, still_in_shaders) = super::with(|p| {
+            (
+                p.programs.contains_key(&key),
+                p.shaders.keys().any(|k| k.0 == vs as usize),
+            )
+        })
+        .unwrap_or((true, true));
+        assert!(
+            !still_in_programs,
+            "destroying vs must evict its (vs, fs) entry from p.programs"
+        );
+        assert!(
+            !still_in_shaders,
+            "destroying vs must evict its compiled shader from p.shaders"
+        );
 
         // Clean up remaining handles.
         rec.call(Op::Destroy, &[p1]);

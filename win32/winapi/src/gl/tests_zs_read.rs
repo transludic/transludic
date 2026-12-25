@@ -23,8 +23,13 @@ fn zs_wgsl_shaders_validate() {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn compat_depth_stencil_read_and_masked_clear() {
+    if !crate::webgpu::native::available() {
+        eprintln!("compat_depth_stencil_read_and_masked_clear: skipped (no native WebGPU)");
+        return;
+    }
     let _g = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut ctx = crate::test_util::context_with(0x10_0000);
     fresh();
@@ -68,32 +73,29 @@ fn compat_depth_stencil_read_and_masked_clear() {
         ctx.memory.read::<u8>(BUF + 2),
         ctx.memory.read::<u8>(BUF + 3),
     ];
-    // On headless hosts without WebGPU backend, readback stays zeroed; when GPU is present verify exact result.
-    if c != [0, 0, 0, 0] {
-        assert_eq!(c, [255, 255, 0, 255], "partial color mask clear failed");
+    assert_eq!(c, [255, 255, 0, 255], "partial color mask clear failed");
 
-        glReadPixels(&mut ctx, 8, 8, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, BUF);
-        let d = ctx.memory.read::<f32>(BUF);
-        assert!(
-            (d - 0.5).abs() < 1e-3,
-            "depth readback expected ~0.5, got {d}"
-        );
+    glReadPixels(&mut ctx, 8, 8, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, BUF);
+    let d = ctx.memory.read::<f32>(BUF);
+    assert!(
+        (d - 0.5).abs() < 1e-3,
+        "depth readback expected ~0.5, got {d}"
+    );
 
-        glReadPixels(
-            &mut ctx,
-            8,
-            8,
-            1,
-            1,
-            GL_STENCIL_INDEX,
-            GL_UNSIGNED_BYTE,
-            BUF,
-        );
-        let s = ctx.memory.read::<u8>(BUF);
-        assert_eq!(
-            s, 0x55,
-            "partial stencil mask clear+readback expected 0x55, got {s:#x}"
-        );
-    }
+    glReadPixels(
+        &mut ctx,
+        8,
+        8,
+        1,
+        1,
+        GL_STENCIL_INDEX,
+        GL_UNSIGNED_BYTE,
+        BUF,
+    );
+    let s = ctx.memory.read::<u8>(BUF);
+    assert_eq!(
+        s, 0x55,
+        "partial stencil mask clear+readback expected 0x55, got {s:#x}"
+    );
     assert_eq!(glGetError(&mut ctx), 0);
 }

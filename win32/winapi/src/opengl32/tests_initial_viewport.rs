@@ -5,6 +5,38 @@
 use super::*;
 
 #[cfg(not(target_family = "wasm"))]
+fn window_dc(ctx: &mut Context, hwnd_raw: u32, w: i32, h: i32) -> u32 {
+    crate::user32::state().windows.borrow_mut().windows.insert(
+        hwnd_raw,
+        crate::user32::WndInfo {
+            class: 0xc000,
+            wndproc: 0,
+            unicode: false,
+            style: 0,
+            ex_style: 0,
+            parent: 0,
+            owner: 0,
+            id: 0,
+            hinstance: 0,
+            userdata: 0,
+            extra: vec![],
+            rect: crate::RECT {
+                left: 10,
+                top: 20,
+                right: 10 + w,
+                bottom: 20 + h,
+            },
+            visible: true,
+            style_hidden: false,
+            tid: 0,
+        },
+    );
+    let dc = crate::user32::GetDC(ctx, crate::user32::HWND::from_raw(hwnd_raw)).to_raw();
+    assert!(wglSetPixelFormat(ctx, dc, 1, 0));
+    dc
+}
+
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn first_make_current_initializes_viewport_and_scissor_once() {
     crate::test_util::in_own_process(
@@ -26,53 +58,49 @@ fn first_make_current_initializes_viewport_and_scissor_once() {
             let mut ctx = crate::test_util::context_with(0x40000);
             let scratch = 0x4000u32;
 
-            // Before init_viewport_scissor, a fresh context falls back to renderer size (256x256).
-            let h1 = contexts::create();
-            assert!(contexts::make_current(h1));
-            front::init_viewport_scissor(84, 61);
+            // Create two real window DCs with distinct client sizes (neither equals renderer 256x256).
+            let dc1 = window_dc(&mut ctx, 0x2_0100, 84, 61);
+            let dc2 = window_dc(&mut ctx, 0x2_0200, 120, 90);
 
             const GL_VIEWPORT: u32 = 0x0ba2;
             const GL_SCISSOR_BOX: u32 = 0x0c10;
-            glGetIntegerv(&mut ctx, GL_VIEWPORT, scratch);
-            let vp: Vec<i32> = (0..4)
-                .map(|i| ctx.memory.read::<i32>(scratch + 4 * i))
-                .collect();
-            assert_eq!(vp, vec![0, 0, 84, 61]);
+            let read4 = |ctx: &mut Context, pname: u32| -> [i32; 4] {
+                glGetIntegerv(ctx, pname, scratch);
+                [
+                    ctx.memory.read::<i32>(scratch),
+                    ctx.memory.read::<i32>(scratch + 4),
+                    ctx.memory.read::<i32>(scratch + 8),
+                    ctx.memory.read::<i32>(scratch + 12),
+                ]
+            };
 
-            glGetIntegerv(&mut ctx, GL_SCISSOR_BOX, scratch);
-            let sc: Vec<i32> = (0..4)
-                .map(|i| ctx.memory.read::<i32>(scratch + 4 * i))
-                .collect();
-            assert_eq!(sc, vec![0, 0, 84, 61]);
+            // First wglMakeCurrent on h1 to dc1 (84x61) initializes viewport and scissor to dc1's client rect.
+            let h1 = wglCreateContext(&mut ctx, dc1);
+            assert_ne!(h1, 0);
+            assert!(wglMakeCurrent(&mut ctx, dc1, h1));
+            assert_eq!(read4(&mut ctx, GL_VIEWPORT), [0, 0, 84, 61]);
+            assert_eq!(read4(&mut ctx, GL_SCISSOR_BOX), [0, 0, 84, 61]);
 
-            // Subsequent init_viewport_scissor on an already-initialized context must NOT overwrite.
-            front::init_viewport_scissor(123, 45);
-            glGetIntegerv(&mut ctx, GL_VIEWPORT, scratch);
-            let vp2: Vec<i32> = (0..4)
-                .map(|i| ctx.memory.read::<i32>(scratch + 4 * i))
-                .collect();
-            assert_eq!(vp2, vec![0, 0, 84, 61]);
+            // Subsequent wglMakeCurrent of h1 to a differently sized window (dc2, 120x90) must NOT overwrite.
+            assert!(wglMakeCurrent(&mut ctx, dc2, h1));
+            assert_eq!(read4(&mut ctx, GL_VIEWPORT), [0, 0, 84, 61]);
+            assert_eq!(read4(&mut ctx, GL_SCISSOR_BOX), [0, 0, 84, 61]);
 
-            // A second fresh context initializes to its own target window dimensions.
-            let h2 = contexts::create();
-            assert!(contexts::make_current(h2));
-            front::init_viewport_scissor(120, 90);
-            glGetIntegerv(&mut ctx, GL_VIEWPORT, scratch);
-            let vp3: Vec<i32> = (0..4)
-                .map(|i| ctx.memory.read::<i32>(scratch + 4 * i))
-                .collect();
-            assert_eq!(vp3, vec![0, 0, 120, 90]);
+            // A second fresh context h2 made current to dc2 initializes to dc2's client dimensions (120x90).
+            let h2 = wglCreateContext(&mut ctx, dc2);
+            assert_ne!(h2, 0);
+            assert!(wglMakeCurrent(&mut ctx, dc2, h2));
+            assert_eq!(read4(&mut ctx, GL_VIEWPORT), [0, 0, 120, 90]);
+            assert_eq!(read4(&mut ctx, GL_SCISSOR_BOX), [0, 0, 120, 90]);
 
-            // Switching back to h1 restores h1's viewport.
-            assert!(contexts::make_current(h1));
-            glGetIntegerv(&mut ctx, GL_VIEWPORT, scratch);
-            let vp4: Vec<i32> = (0..4)
-                .map(|i| ctx.memory.read::<i32>(scratch + 4 * i))
-                .collect();
-            assert_eq!(vp4, vec![0, 0, 84, 61]);
+            // Switching back to h1 restores h1's viewport and scissor.
+            assert!(wglMakeCurrent(&mut ctx, dc1, h1));
+            assert_eq!(read4(&mut ctx, GL_VIEWPORT), [0, 0, 84, 61]);
+            assert_eq!(read4(&mut ctx, GL_SCISSOR_BOX), [0, 0, 84, 61]);
 
-            contexts::delete(h1);
-            contexts::delete(h2);
+            assert!(wglMakeCurrent(&mut ctx, 0, 0));
+            assert!(wglDeleteContext(&mut ctx, h1));
+            assert!(wglDeleteContext(&mut ctx, h2));
         },
     );
 }
