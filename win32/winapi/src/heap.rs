@@ -451,8 +451,10 @@ impl Heap {
         if let Some(size) = self.lfh_size(addr) {
             return (size.saturating_sub(pad), pad != 0);
         }
-        let header = mem.read::<u32>(addr - 4) & !BINNED;
-        let size = (header & !SLACK) - 4 - (header & SLACK);
+        let header = mem.read::<u32>(addr.wrapping_sub(4)) & !BINNED;
+        let size = (header & !SLACK)
+            .saturating_sub(4)
+            .saturating_sub(header & SLACK);
         (size.saturating_sub(pad), pad != 0)
     }
 

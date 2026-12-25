@@ -3306,7 +3306,7 @@ fn propagate_level0_dirty_rect(
     let Some(pos) = po.children.iter().position(|&c| c == surface) else {
         return;
     };
-    if pos % levels != 0 {
+    if pos.checked_rem(levels) != Some(0) {
         return;
     }
     let lower = po
@@ -10860,7 +10860,8 @@ pub mod IDirect3DStateBlock9 {
             return D3DERR_INVALIDCALL;
         };
         let mut refs = Vec::new();
-        let dev = st.objects.get(&this).map_or(0, |o| o.owner).max(b.device);
+        let owner = st.objects.get(&this).map_or(0, |o| o.owner);
+        let dev = if owner != 0 { owner } else { b.device };
         b.capture(dev, &st, &mut refs);
         st.stateblocks.insert(this, b);
         drop(st);
@@ -10885,7 +10886,8 @@ pub mod IDirect3DStateBlock9 {
         let Some(b) = st.stateblocks.remove(&this) else {
             return D3DERR_INVALIDCALL;
         };
-        let dev = st.objects.get(&this).map_or(0, |o| o.owner).max(b.device);
+        let owner = st.objects.get(&this).map_or(0, |o| o.owner);
+        let dev = if owner != 0 { owner } else { b.device };
         let mut refs = Vec::new();
         let changed = b.apply(dev, &mut st, &mut refs);
         st.stateblocks.insert(this, b);

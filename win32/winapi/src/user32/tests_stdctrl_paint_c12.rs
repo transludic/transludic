@@ -495,3 +495,58 @@ fn standard_button_and_static_paint_face_and_text() {
         },
     );
 }
+
+#[test]
+fn dialog_canvas_checkbox_renders_stdctrl_check_state() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::dialog_canvas_checkbox_renders_stdctrl_check_state"
+        ),
+        || {
+            let mut ctx = context_of(0x40_0000);
+            let ctx = &mut ctx;
+            setup(ctx);
+
+            let parent = create_win(
+                ctx,
+                b"Static",
+                b"",
+                WS_POPUP | WS_VISIBLE,
+                160,
+                100,
+                HWND::null(),
+                0,
+            );
+            let chk = create_win(
+                ctx,
+                b"Button",
+                b"Check",
+                WS_CHILD | WS_VISIBLE | BS_CHECKBOX,
+                80,
+                24,
+                parent,
+                10,
+            );
+            let magenta = 0x00ff_00ff;
+            let (udc, ubmp) = make_mem_dc(ctx, 80, 24, magenta);
+            super::dialog_canvas::draw_control_for_test(ctx, udc, chk.to_raw(), 80, 24);
+            let unchecked_px = read_pixels(ctx, udc, 80, 24);
+
+            SendMessageA(ctx, chk, BM_SETCHECK, BST_CHECKED, 0);
+            let (cdc, cbmp) = make_mem_dc(ctx, 80, 24, magenta);
+            super::dialog_canvas::draw_control_for_test(ctx, cdc, chk.to_raw(), 80, 24);
+            let checked_px = read_pixels(ctx, cdc, 80, 24);
+
+            assert_ne!(
+                unchecked_px, checked_px,
+                "dialog_canvas checkbox must reflect stdctrl BM_SETCHECK state"
+            );
+            gdi32::DeleteDC(ctx, udc);
+            gdi32::DeleteObject(ctx, ubmp);
+            gdi32::DeleteDC(ctx, cdc);
+            gdi32::DeleteObject(ctx, cbmp);
+            DestroyWindow(ctx, parent);
+        },
+    );
+}

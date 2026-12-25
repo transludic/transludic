@@ -2116,7 +2116,13 @@ fn map_view_internal(
         if let Some(hdr) = buf.get_mut(..hdr_len) {
             read_file_at(file, 0, hdr);
         }
-        let align_mask = pe.section_alignment.max(0x1000).saturating_sub(1) as usize;
+        let section_align =
+            if pe.section_alignment.is_power_of_two() && pe.section_alignment >= 0x1000 {
+                pe.section_alignment
+            } else {
+                0x1000
+            };
+        let align_mask = section_align.saturating_sub(1) as usize;
         const SECTOR_MASK: usize = 0x1ff;
         let round_up = |val: usize, mask: usize| val.saturating_add(mask) & !mask;
         for &(vaddr, vsize, raw_off, raw_size) in &pe.sections {
@@ -2300,7 +2306,13 @@ fn parse_pe_section_info(data: &[u8]) -> Option<PeSectionInfo> {
     } else {
         read_u32_le(data, oh.checked_add(28)?)?
     };
-    let section_alignment = read_u32_le(data, oh.checked_add(32)?)?.max(0x1000);
+    let raw_section_alignment = read_u32_le(data, oh.checked_add(32)?)?;
+    let section_alignment =
+        if raw_section_alignment.is_power_of_two() && raw_section_alignment >= 0x1000 {
+            raw_section_alignment
+        } else {
+            0x1000
+        };
     let major_os = read_u16_le(data, oh.checked_add(40)?)?;
     let minor_os = read_u16_le(data, oh.checked_add(42)?)?;
     let major_subsys = read_u16_le(data, oh.checked_add(48)?)?;

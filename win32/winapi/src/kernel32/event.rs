@@ -1308,6 +1308,7 @@ pub(super) fn note_xproc_named_event() {
 }
 
 /// Whether this process currently holds any named Event object (checked when spawning a child).
+#[cfg(unix)]
 pub(super) fn has_named_event() -> bool {
     let k = lock();
     k.names

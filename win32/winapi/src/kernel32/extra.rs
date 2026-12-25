@@ -1645,6 +1645,7 @@ pub fn ReadConsoleInputA(
     super::console_input::read_input_a(ctx, hConsoleInput, lpBuffer, nLength, lpNumberOfEventsRead)
 }
 
+// Wine: dlls/kernelbase/process.c FatalAppExitA
 /// The program ends with a message (logged, as a crash is reported).
 #[win32_derive::dllexport]
 pub fn FatalAppExitA(ctx: &mut Context, _uAction: u32, lpMessageText: u32) -> u32 {

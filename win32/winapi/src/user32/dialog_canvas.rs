@@ -937,3 +937,24 @@ fn draw_control(
         }
     }
 }
+
+#[cfg(test)]
+pub(super) fn draw_control_for_test(
+    ctx: &mut Context,
+    hdc: crate::gdi32::HDC,
+    c: u32,
+    w: i32,
+    h: i32,
+) {
+    let scratch_base = crate::kernel32::lock()
+        .process_heap
+        .alloc(&mut ctx.memory, 2064);
+    let sc = Scratch {
+        rect: scratch_base,
+        text: scratch_base.wrapping_add(16),
+    };
+    draw_control(ctx, hdc, &sc, c, rect(0, 0, w, h), false);
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, scratch_base);
+}
