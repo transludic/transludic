@@ -4400,9 +4400,10 @@ fn check_format(
     S_OK
 }
 
-/// IDirect3D9::CheckDeviceFormatConversion: same-format conversion always succeeds; cross-format
-/// conversion requires a non-depth source (RGB, YUV, or compressed) and a simple integer RGB
-/// destination (not luminance, alpha-only, YUV, compressed, depth, or float-to-different-float).
+/// IDirect3D9::CheckDeviceFormatConversion: same-format conversion succeeds; cross-format
+/// conversion follows Wine's rule (refuse depth sources, sources without blit support, and
+/// destinations without a red channel), plus the `R32F -> R16F` exception checked by Wine's
+/// `dlls/d3d9/tests/visual.c test_format_conversion`.
 // Wine: dlls/d3d9/directx.c d3d9_CheckDeviceFormatConversion,
 // dlls/wined3d/directx.c wined3d_check_device_format_conversion,
 // dlls/d3d9/tests/visual.c test_format_conversion
@@ -4414,25 +4415,16 @@ fn check_format_conversion(adapter: u32, src_format: u32, dst_format: u32) -> u3
     if src_format == dst_format {
         return S_OK;
     }
+    // Wine: dlls/d3d9/tests/visual.c test_format_conversion expects R32F -> R16F refused.
+    if src_format == R32F && dst_format == R16F {
+        return D3DERR_NOTAVAILABLE;
+    }
     const YUY2: u32 = fourcc(b"YUY2");
     const UYVY: u32 = fourcc(b"UYVY");
     const R8G8_B8G8: u32 = fourcc(b"RGBG");
     const G8R8_G8B8: u32 = fourcc(b"GRGB");
     let src_ok = matches!(src_format, YUY2 | UYVY | R8G8_B8G8 | G8R8_G8B8)
-        || format::gl_format(src_format).is_some_and(|f| !f.depth)
-            && !matches!(
-                src_format,
-                L8 | A8
-                    | A8L8
-                    | A4L4
-                    | L16
-                    | R16F
-                    | G16R16F
-                    | A16B16G16R16F
-                    | R32F
-                    | G32R32F
-                    | A32B32G32R32F
-            );
+        || format::gl_format(src_format).is_some_and(|f| !f.depth);
     let dst_ok = matches!(
         dst_format,
         R8G8B8
@@ -4442,11 +4434,21 @@ fn check_format_conversion(adapter: u32, src_format: u32, dst_format: u32) -> u3
             | X1R5G5B5
             | A1R5G5B5
             | A4R4G4B4
+            | R3G3B2
+            | A8R3G3B2
             | X4R4G4B4
+            | A2B10G10R10
             | A8B8G8R8
             | X8B8G8R8
-            | A2B10G10R10
+            | G16R16
             | A2R10G10B10
+            | A16B16G16R16
+            | R16F
+            | G16R16F
+            | A16B16G16R16F
+            | R32F
+            | G32R32F
+            | A32B32G32R32F
     );
     if src_ok && dst_ok {
         S_OK

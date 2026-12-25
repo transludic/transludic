@@ -13,10 +13,28 @@ fn format_conversion_matches_d3d9_rules() {
     assert_eq!(check_format_conversion(0, YUY2, R5G6B5), S_OK);
     assert_eq!(check_format_conversion(0, L8, L8), S_OK);
     assert_eq!(check_format_conversion(0, 200, 200), S_OK);
+    // Z6: HDR float and luminance sources convert to 8-bit RGB targets (Windows/Wine allow
+    // A16B16G16R16F -> X8R8G8B8 / A8R8G8B8).
+    assert_eq!(check_format_conversion(0, A16B16G16R16F, X8R8G8B8), S_OK);
+    assert_eq!(check_format_conversion(0, A16B16G16R16F, A8R8G8B8), S_OK);
+    assert_eq!(check_format_conversion(0, R32F, A8R8G8B8), S_OK);
+    assert_eq!(check_format_conversion(0, L8, X8R8G8B8), S_OK);
 
     assert_eq!(check_format_conversion(0, R32F, R16F), D3DERR_NOTAVAILABLE);
     assert_eq!(
+        check_format_conversion(0, D24S8, X8R8G8B8),
+        D3DERR_NOTAVAILABLE
+    );
+    assert_eq!(
         check_format_conversion(0, X8R8G8B8, L8),
+        D3DERR_NOTAVAILABLE
+    );
+    assert_eq!(
+        check_format_conversion(0, X8R8G8B8, L16),
+        D3DERR_NOTAVAILABLE
+    );
+    assert_eq!(
+        check_format_conversion(0, X8R8G8B8, A8L8),
         D3DERR_NOTAVAILABLE
     );
     assert_eq!(check_format_conversion(0, L8, A8), D3DERR_NOTAVAILABLE);
