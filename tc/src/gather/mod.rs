@@ -724,11 +724,27 @@ impl<'a> Traverse<'a> {
             return;
         }
         let code = self.module.code_memory();
-        // The image's headers and its relocation directory hold no pointers.
-        let not_pointers = match self.module {
-            Module::Windows(m) => [m.headers.clone(), m.reloc_dir.clone()],
-            Module::DOS(_) => [0..0, 0..0],
+        // The image's headers, its relocation directory, and its IAT slots hold no pointers into
+        // local code.
+        let mut not_pointers = match self.module {
+            Module::Windows(m) => vec![m.headers.clone(), m.reloc_dir.clone()],
+            Module::DOS(_) => Vec::new(),
         };
+        if !self.iat_refs.is_empty() {
+            let slot_size = if self.module.bitness() == 64 { 8 } else { 4 };
+            let mut iat: Vec<u32> = self.iat_refs.keys().copied().collect();
+            iat.sort_unstable();
+            for addr in iat {
+                let end = addr.saturating_add(slot_size);
+                if let Some(last) = not_pointers.last_mut()
+                    && last.end == addr
+                {
+                    last.end = end;
+                } else {
+                    not_pointers.push(addr..end);
+                }
+            }
+        }
         let mut found = Vec::new();
         for mapping in self.mem.mappings.vec() {
             if mapping.addr == 0 || mapping.addr == code.start {
@@ -752,11 +768,27 @@ impl<'a> Traverse<'a> {
                 }
             }
         }
+        // Decode aligned function-start hits before lower-confidence hits so that a coincidental
+        // word in an earlier section (such as an ASCII string tail in `.rdata`) does not decode
+        // mid-instruction before the real function pointer (in `.data`) is decoded and covers it.
+        let mut candidates: Vec<(u8, u32)> = Vec::new();
         for (at, value) in found {
             self.taken.store(at, value);
             if self.module.is_code(value) {
-                self.queue.add_candidate(value);
+                let aligned = at & 3 == 0;
+                let func_start = self.follows_function_end(value);
+                let tier = match (func_start, aligned) {
+                    (true, true) => 0,
+                    (true, false) => 1,
+                    (false, true) => 2,
+                    (false, false) => 3,
+                };
+                candidates.push((tier, value));
             }
+        }
+        candidates.sort_by_key(|&(tier, _)| tier);
+        for (_, value) in candidates {
+            self.queue.add_candidate(value);
         }
     }
 

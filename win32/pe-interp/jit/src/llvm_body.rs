@@ -2433,28 +2433,28 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
     };
     let _ = writeln!(
         s,
-        "entry:\n\
-           %h = mul i32 %pc_in, -1640531535\n\
-           %idx = lshr i32 %h, {shift}\n\
-           %idx64 = zext i32 %idx to i64\n\
-           %off_slot = mul nuw nsw i64 %idx64, 24\n\
-           %fc_off = load i64, ptr @tcir_func_cache_off, align 8, !invariant.load !{{}}\n\
-           %fc_base = getelementptr i8, ptr %st, i64 %fc_off\n\
-           %slot = getelementptr i8, ptr %fc_base, i64 %off_slot\n\
-           %hdr = load i64, ptr %slot, align 8\n\
-           %pc64 = zext i32 %pc_in to i64\n\
-           %want = or i64 %pc64, {fast_ir_tag}\n\
-           %hit = icmp eq i64 %hdr, %want\n\
+        "entry:\n  \
+           %h = mul i32 %pc_in, -1640531535\n  \
+           %idx = lshr i32 %h, {shift}\n  \
+           %idx64 = zext i32 %idx to i64\n  \
+           %off_slot = mul nuw nsw i64 %idx64, 24\n  \
+           %fc_off = load i64, ptr @tcir_func_cache_off, align 8, !invariant.load !{{}}\n  \
+           %fc_base = getelementptr i8, ptr %st, i64 %fc_off\n  \
+           %slot = getelementptr i8, ptr %fc_base, i64 %off_slot\n  \
+           %hdr = load i64, ptr %slot, align 8\n  \
+           %pc64 = zext i32 %pc_in to i64\n  \
+           %want = or i64 %pc64, {fast_ir_tag}\n  \
+           %hit = icmp eq i64 %hdr, %want\n  \
            br i1 %hit, label %{hit_label}, label %miss"
     );
     if row.depth_checked {
         let _ = writeln!(
             s,
-            "check_depth:\n\
-               %dp = getelementptr i8, ptr %st, i64 {DEPTH_OFF}\n\
-               %d = load i32, ptr %dp, align 4\n\
-               %lim = load volatile i32, ptr @tcir_max_depth, align 4\n\
-               %full = icmp uge i32 %d, %lim\n\
+            "check_depth:\n  \
+               %dp = getelementptr i8, ptr %st, i64 {DEPTH_OFF}\n  \
+               %d = load i32, ptr %dp, align 4\n  \
+               %lim = load volatile i32, ptr @tcir_max_depth, align 4\n  \
+               %full = icmp uge i32 %d, %lim\n  \
                br i1 %full, label %refused, label %fast\n\
              refused:"
         );
@@ -2469,10 +2469,10 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
         );
         let _ = writeln!(
             s,
-            "fast:\n\
-               %d1 = add i32 %d, 1\n\
-               store i32 %d1, ptr %dp, align 4\n\
-               %bp = getelementptr i8, ptr %slot, i64 8\n\
+            "fast:\n  \
+               %d1 = add i32 %d, 1\n  \
+               store i32 %d1, ptr %dp, align 4\n  \
+               %bp = getelementptr i8, ptr %slot, i64 8\n  \
                %body = load ptr, ptr %bp, align 8"
         );
         s += &row.call("f", How::Call, "%body", &call_args(&regs, "poison"));
@@ -2482,26 +2482,26 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
         let fst = if row.returns_state() { "%fst" } else { "%st" };
         let _ = writeln!(
             s,
-            "  %dp2 = getelementptr i8, ptr {fst}, i64 {DEPTH_OFF}\n\
-               %d2 = load i32, ptr %dp2, align 4\n\
-               %d3 = add i32 %d2, -1\n\
-               store i32 %d3, ptr %dp2, align 4\n\
+            "  %dp2 = getelementptr i8, ptr {fst}, i64 {DEPTH_OFF}\n  \
+               %d2 = load i32, ptr %dp2, align 4\n  \
+               %d3 = add i32 %d2, -1\n  \
+               store i32 %d3, ptr %dp2, align 4\n  \
                ret {ty} %f"
         );
     } else {
         let _ = writeln!(
             s,
-            "fast:\n\
-               %bp = getelementptr i8, ptr %slot, i64 8\n\
+            "fast:\n  \
+               %bp = getelementptr i8, ptr %slot, i64 8\n  \
                %body = load ptr, ptr %bp, align 8"
         );
         s += &row.call("f", How::Jump, "%body", &call_args(&regs, "poison"));
     }
     let _ = writeln!(
         s,
-        "miss:\n\
-           %ez = zext i32 %esp to i64\n\
-           %ep = getelementptr i8, ptr %mem, i64 %ez\n\
+        "miss:\n  \
+           %ez = zext i32 %esp to i64\n  \
+           %ep = getelementptr i8, ptr %mem, i64 %ez\n  \
            %expected = load i32, ptr %ep, align 1"
     );
     for (k, r) in REGS.iter().enumerate() {
@@ -2513,18 +2513,18 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
     }
     let _ = writeln!(
         s,
-        "  %bwant = or i64 %pc64, {fast_builtin_tag}\n\
-           %bhit = icmp eq i64 %hdr, %bwant\n\
+        "  %bwant = or i64 %pc64, {fast_builtin_tag}\n  \
+           %bhit = icmp eq i64 %hdr, %bwant\n  \
            br i1 %bhit, label %do_builtin, label %do_call\n\
-         do_builtin:\n\
-           %bfp = getelementptr i8, ptr %slot, i64 8\n\
-           %bfn = load ptr, ptr %bfp, align 8\n\
-           %wb = call i64 @tcir_builtin(ptr %st, ptr %bfn)\n\
+         do_builtin:\n  \
+           %bfp = getelementptr i8, ptr %slot, i64 8\n  \
+           %bfn = load ptr, ptr %bfp, align 8\n  \
+           %wb = call i64 @tcir_builtin(ptr %st, ptr %bfn)\n  \
            br label %after_slow\n\
-         do_call:\n\
-           %wc = call i64 @tcir_call(ptr %st, i32 %pc_in)\n\
+         do_call:\n  \
+           %wc = call i64 @tcir_call(ptr %st, i32 %pc_in)\n  \
            br label %after_slow\n\
-         after_slow:\n\
+         after_slow:\n  \
            %w = phi i64 [%wb, %do_builtin], [%wc, %do_call]"
     );
     let mut loaded: [String; 8] = Default::default();
@@ -2538,9 +2538,9 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
     }
     let _ = writeln!(
         s,
-        "  %exp64 = zext i32 %expected to i64\n\
-           %ok = icmp eq i64 %w, %exp64\n\
-           %up = or i64 %w, {}\n\
+        "  %exp64 = zext i32 %expected to i64\n  \
+           %ok = icmp eq i64 %w, %exp64\n  \
+           %up = or i64 %w, {}\n  \
            %nw = select i1 %ok, i64 0, i64 %up",
         u64::from(EXIT_JUMP) << 32
     );
@@ -2572,9 +2572,9 @@ pub(super) fn shared_via_iat(row: &Row, table_sym: &str, existing: &str) -> Stri
     }
     let _ = writeln!(
         s,
-        "entry:\n\
-           %ez = zext i32 %esp to i64\n\
-           %ep = getelementptr i8, ptr %mem, i64 %ez\n\
+        "entry:\n  \
+           %ez = zext i32 %esp to i64\n  \
+           %ep = getelementptr i8, ptr %mem, i64 %ez\n  \
            %expected = load i32, ptr %ep, align 1"
     );
     for (k, r) in REGS.iter().enumerate() {
@@ -2586,9 +2586,9 @@ pub(super) fn shared_via_iat(row: &Row, table_sym: &str, existing: &str) -> Stri
     }
     let _ = writeln!(
         s,
-        "  %idx = zext i32 %pc_in to i64\n\
-           %fslot = getelementptr inbounds ptr, ptr @{table_sym}, i64 %idx\n\
-           %func = load ptr, ptr %fslot, align 8, !invariant.load !{{}}\n\
+        "  %idx = zext i32 %pc_in to i64\n  \
+           %fslot = getelementptr inbounds ptr, ptr @{table_sym}, i64 %idx\n  \
+           %func = load ptr, ptr %fslot, align 8, !invariant.load !{{}}\n  \
            %w = call i64 @tcir_builtin(ptr %st, ptr %func)"
     );
     let mut loaded: [String; 8] = Default::default();
@@ -2602,9 +2602,9 @@ pub(super) fn shared_via_iat(row: &Row, table_sym: &str, existing: &str) -> Stri
     }
     let _ = writeln!(
         s,
-        "  %exp64 = zext i32 %expected to i64\n\
-           %ok = icmp eq i64 %w, %exp64\n\
-           %up = or i64 %w, {}\n\
+        "  %exp64 = zext i32 %expected to i64\n  \
+           %ok = icmp eq i64 %w, %exp64\n  \
+           %up = or i64 %w, {}\n  \
            %nw = select i1 %ok, i64 0, i64 %up",
         u64::from(EXIT_JUMP) << 32
     );

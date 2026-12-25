@@ -7177,7 +7177,7 @@ fn emit_with<'a>(
                 && k == P_FLAGS as usize
                 && let Some(plan) = late.get(&bi)
             {
-                plan.emit(out, bi, inc, cold_flags.is_empty());
+                plan.emit_phis(out, bi, inc);
                 continue;
             }
             if !is_polled
@@ -7218,13 +7218,18 @@ fn emit_with<'a>(
                 .collect();
             let _ = writeln!(out, "  {pname} = phi i32 {}", list.join(", "));
         }
-        for k in truncs {
-            let _ = writeln!(out, "  %b{bi}_p{k} = trunc i64 %b{bi}_p{k}z to i32");
-        }
         if let Some(wide) = wide {
             wide.emit(out, bi, inc);
         }
+        for k in truncs {
+            let _ = writeln!(out, "  %b{bi}_p{k} = trunc i64 %b{bi}_p{k}z to i32");
+        }
         let late_plan = (!is_polled).then(|| late.get(&bi)).flatten();
+        if let Some(plan) = late_plan
+            && cold_flags.is_empty()
+        {
+            plan.emit_shared(out);
+        }
         if !is_polled && div_merges.contains(&bi) && late_plan.is_none() {
             let _ = writeln!(out, "  %b{bi}_preserved = add i32 %b{bi}_p{P_FLAGS}, 0");
         }

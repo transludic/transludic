@@ -1385,3 +1385,119 @@ fn body_partial_reg_and_side_exit_near_misses() {
     };
     l.run(DONE, |_| {});
 }
+
+/// A loop header with BOTH a widened `phi i64` pointer (`%bN_p4z` -> `trunc` to `%bN_p4`) and
+/// `LateFlags` shared replay referencing that pointer (`add esi, 4; cmp esi, end; jb loop`):
+/// the `trunc` must precede `LateFlags`'s replayed instructions so LLVM IR dominance holds.
+#[test]
+fn late_flags_after_widened_phi_trunc() {
+    let _serial = crate::tests_exec::serial();
+    let make = || {
+        let caller = b(|a| {
+            let mut loop_head = a.create_label();
+            a.mov(esi, DATA)?;
+            a.mov(edx, 0)?;
+            a.set_label(&mut loop_head)?;
+            a.mov(eax, dword_ptr(esi))?;
+            a.push(eax)?;
+            a.call(at(1) as u64)?;
+            a.add(esp, 4)?;
+            a.add(edx, eax)?;
+            a.add(esi, 4)?;
+            a.cmp(esi, DATA + 16)?;
+            a.jb(loop_head)?;
+            a.mov(eax, edx)?;
+            a.ret()
+        });
+        // Leaf that reads CF so the caller passes `%b1_p8` on the hot path
+        // (`cold_flags.is_empty()`), triggering `LateFlags::emit_shared` after `trunc`.
+        let callee = b(|a| {
+            a.mov(eax, dword_ptr(esp + 4))?;
+            a.adc(eax, 1)?;
+            a.ret()
+        });
+        (caller, callee)
+    };
+    let (caller, callee) = make();
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let regions = [
+        install_leaf(&mut ctx, at(0), caller),
+        install_leaf(&mut ctx, at(1), callee),
+    ];
+    let by_pc: HashMap<u32, &Region> = regions.iter().map(|r| (r.pc, r)).collect();
+    let plan = llvm::Indirect::new(&regions, &[], |_| true);
+    let (ll, _) = llvm::module_tc_linked(
+        &regions[0],
+        &by_pc,
+        &|pc| Some(format!("tcc_{pc:x}")),
+        &plan,
+    );
+    let trunc_at = ll
+        .find("%b1_p4 = trunc i64 %b1_p4z to i32")
+        .unwrap_or_else(|| panic!("expected widened-phi trunc in b1:\n{ll}"));
+    let late_at = ll
+        .find("%b1_late")
+        .unwrap_or_else(|| panic!("expected LateFlags shared replay in b1:\n{ll}"));
+    assert!(
+        trunc_at < late_at,
+        "trunc must precede LateFlags shared replay:\n{ll}"
+    );
+    let Some(_) = crate::tests_tcexec_rep::optimized(&ll, "late_flags_after_widened_phi_trunc")
+    else {
+        return;
+    };
+    let (caller, callee) = make();
+    let Some(mut l) = link(
+        "late_flags_after_widened_phi_trunc",
+        vec![caller, callee],
+        vec![],
+    ) else {
+        return;
+    };
+    l.run(DONE, |ctx| {
+        for i in 0..4u32 {
+            ctx.memory.write::<u32>(DATA + i * 4, (i + 1) * 10);
+        }
+    });
+}
+
+/// Every instruction line inside `@tr_via` and `@tr_via_iat` is indented by two spaces so text
+/// passes (`web/ir_loops.py`) do not mistake an instruction for a basic-block label.
+#[test]
+fn shared_via_lines_are_indented() {
+    for (name, ir) in [
+        ("shared_via", llvm::tcir_via_only(&X86_64, "")),
+        (
+            "shared_via_iat",
+            llvm::tcir_via_iat_only(&X86_64, "tcir_iat_table", ""),
+        ),
+    ] {
+        let mut in_body = false;
+        for line in ir.lines() {
+            if line.starts_with("define ") {
+                in_body = true;
+                continue;
+            }
+            if line == "}" {
+                in_body = false;
+                continue;
+            }
+            if !in_body || line.is_empty() {
+                continue;
+            }
+            if !line.ends_with(':') {
+                assert!(
+                    line.starts_with("  "),
+                    "{name}: unindented instruction line: {line:?}\n{ir}"
+                );
+            }
+        }
+    }
+}
