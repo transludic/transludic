@@ -2098,7 +2098,7 @@ fn check_form(
                     };
                     assert_eq!(got, want, "{}, run {k}: trap vs the interpreter", f.name);
                     let i = out(&ctx, at);
-                    let bad = compare(&c, &i, ARITH, c.plain_fp, frames);
+                    let bad = compare(&c, &i, ARITH, c.plain_fp, 0xffff, frames);
                     assert!(
                         bad.is_empty(),
                         "{}, run {k}: at the trap: {}",
