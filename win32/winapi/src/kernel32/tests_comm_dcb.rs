@@ -59,6 +59,23 @@ fn build_comm_dcb_new_and_old_style_and_errors() {
     assert_eq!(ctx.memory.read::<u8>(dcb + 19), 0); // NOPARITY
     assert_eq!(ctx.memory.read::<u8>(dcb + 20), 0); // ONESTOPBIT
 
+    // COM port prefix, baud=110 default TWOSTOPBITS, and rts=tg / dtr=hs.
+    put_a(&mut ctx, def, "COM1: baud=110 dtr=hs rts=tg");
+    assert!(BuildCommDCBA(&mut ctx, def, dcb));
+    assert_eq!(ctx.memory.read::<u32>(dcb + 4), 110);
+    assert_eq!(ctx.memory.read::<u8>(dcb + 20), 2); // TWOSTOPBITS
+    let flags = ctx.memory.read::<u32>(dcb + 8);
+    assert_eq!((flags >> 4) & 3, 2); // DTR_CONTROL_HANDSHAKE
+    assert_eq!((flags >> 12) & 3, 3); // RTS_CONTROL_TOGGLE
+
+    // Rejects invalid COM0 prefix, leading space, or signed baud.
+    for bad in ["COM0:9600,n,8,1", " 9600,n,8,1", "baud=+9600", "dtr=tg"] {
+        put_a(&mut ctx, def, bad);
+        set_last_error(0);
+        assert!(!BuildCommDCBA(&mut ctx, def, dcb), "should reject {bad:?}");
+        assert_eq!(last_error(), 87);
+    }
+
     // Invalid string leaves DCB unchanged and returns FALSE with ERROR_INVALID_PARAMETER.
     put_a(&mut ctx, def, "data=4");
     set_last_error(0);
