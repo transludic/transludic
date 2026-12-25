@@ -131,11 +131,13 @@ in their comments.
     listbox.rs
     mdi.rs
     text.rs
+    unimpl.rs
     wnd.rs
   win32/winapi/src/winmm/:
     errtext_wine.rs (when present)
     mmio_wine.rs (when present)
   win32/winapi_misc/src/:
+    comdlg32.rs
     imagehlp.rs
     msacm32_adpcm_wine.rs (when present)
     netapi32.rs

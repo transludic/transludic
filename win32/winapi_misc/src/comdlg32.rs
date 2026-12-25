@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// GetFileTitleW follows Wine's dlls/comdlg32/filedlg.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/comdlg32/filedlg.c:
+//   Copyright 1999 Francois Boisvert
+//   Copyright 1999, 2000 Juergen Schmied
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Common dialogs: none are shown, as if the user cancelled.
 
 use runtime::Context;
@@ -379,6 +388,7 @@ pub fn PageSetupDlgW(ctx: &mut Context, lppsd: u32) -> bool {
 }
 
 /// Extract the file title from a UTF-16 path according to `GetFileTitleW` rules.
+// provenance: wine-port dlls/comdlg32/filedlg.c GetFileTitleW (LGPL-2.1-or-later)
 fn extract_file_title(units: &[u16]) -> Option<&[u16]> {
     if units.is_empty() {
         return None;
@@ -402,7 +412,7 @@ fn extract_file_title(units: &[u16]) -> Option<&[u16]> {
 
 /// GetFileTitleW: extracts the display filename from `lpszFile` into `Buf`. Returns 0 on success,
 /// the required buffer length in WCHARs (including NUL) if `cchSize` is too small, or -1 on error.
-// provenance: wine-informed dlls/comdlg32/filedlg.c GetFileTitleW
+// provenance: wine-port dlls/comdlg32/filedlg.c GetFileTitleW (LGPL-2.1-or-later)
 // Wine: dlls/comdlg32/filedlg.c GetFileTitleW
 #[win32_derive::dllexport]
 pub fn GetFileTitleW(ctx: &mut Context, lpszFile: u32, Buf: u32, cchSize: u32) -> i16 {
