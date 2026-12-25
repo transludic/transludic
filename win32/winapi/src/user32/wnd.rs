@@ -3956,6 +3956,57 @@ pub fn SetClassLongW(ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u32)
     wndproc_out(ctx, nIndex == GCL_WNDPROC, old, true)
 }
 
+/// Wine: dlls/win32u/class.c get_class_long_size (size = 2): reads GCW_ATOM (-32) or a 16-bit
+/// word from the class's extra bytes; other negative indices or out-of-bounds offsets return 0
+/// with ERROR_INVALID_INDEX.
+#[win32_derive::dllexport]
+pub fn GetClassWord(_ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u16 {
+    let r = with_class(hWnd, |c| match nIndex {
+        GCW_ATOM => Some(c.atom),
+        i => {
+            let i = usize::try_from(i).ok()?;
+            let b = c.extra.get(i..i.checked_add(2)?)?;
+            Some(u16::from_le_bytes(b.try_into().ok()?))
+        }
+    });
+    match r {
+        Some(Some(v)) => v,
+        Some(None) => {
+            crate::kernel32::set_last_error(ERROR_INVALID_INDEX);
+            0
+        }
+        None => 0,
+    }
+}
+
+/// Wine: dlls/win32u/class.c NtUserSetClassWord (set_class_long_size with size = 2): writes a
+/// 16-bit word in the class's extra bytes and returns the previous word; negative indices or
+/// out-of-bounds offsets return 0 with ERROR_INVALID_INDEX.
+#[win32_derive::dllexport]
+pub fn SetClassWord(_ctx: &mut Context, hWnd: HWND, nIndex: i32, wNewWord: u16) -> u16 {
+    let r = with_class(hWnd, |c| {
+        let Some(b) = usize::try_from(nIndex)
+            .ok()
+            .and_then(|i| c.extra.get_mut(i..i.checked_add(2)?))
+        else {
+            return Err(ERROR_INVALID_INDEX);
+        };
+        let old = u16::from_le_bytes(b.try_into().unwrap_or([0; 2]));
+        for (d, s) in b.iter_mut().zip(wNewWord.to_le_bytes()) {
+            *d = s;
+        }
+        Ok(old)
+    });
+    match r {
+        Some(Ok(v)) => v,
+        Some(Err(e)) => {
+            crate::kernel32::set_last_error(e);
+            0
+        }
+        None => 0,
+    }
+}
+
 /// Wine: dlls/win32u/class.c NtUserUnregisterClass (server/class.c destroy_class): a class that
 /// doesn't exist is FALSE with ERROR_CLASS_DOES_NOT_EXIST, one with windows FALSE with
 /// ERROR_CLASS_HAS_WINDOWS; else it's removed. A program on the single-window path
@@ -3982,6 +4033,8 @@ fn unregister_class(ctx: &mut Context, name: u32, instance: u32, wide: bool) -> 
         return false;
     }
     ws.classes.retain(|c| c.id != id);
+    drop(ws);
+    super::dce::forget_class(id);
     true
 }
 
@@ -4075,6 +4128,33 @@ pub fn GetClassNameA(ctx: &mut Context, hWnd: HWND, lpClassName: u32, nMaxCount:
             .write::<u8>(lpClassName.wrapping_add(i as u32), *b);
     }
     bytes.len() as i32
+}
+
+/// Wine: dlls/user32/class.c RealGetWindowClassW -> NtUserGetClassName(hwnd, TRUE, &name).
+#[win32_derive::dllexport]
+pub fn RealGetWindowClassW(
+    ctx: &mut Context,
+    hwnd: HWND,
+    ptszClassName: u32,
+    cchClassNameMax: u32,
+) -> u32 {
+    crate::faked::faked!(
+        "user32",
+        "RealGetWindowClass: the registered class name, not the builtin class a superclass forwards to"
+    );
+    let max = i32::try_from(cchClassNameMax).unwrap_or(i32::MAX);
+    GetClassNameW(ctx, hwnd, ptszClassName, max).max(0) as u32
+}
+
+/// Wine: dlls/user32/class.c RealGetWindowClassA.
+#[win32_derive::dllexport]
+pub fn RealGetWindowClassA(ctx: &mut Context, hwnd: HWND, pszType: u32, cchType: u32) -> u32 {
+    crate::faked::faked!(
+        "user32",
+        "RealGetWindowClass: the registered class name, not the builtin class a superclass forwards to"
+    );
+    let max = i32::try_from(cchType).unwrap_or(i32::MAX);
+    GetClassNameA(ctx, hwnd, pszType, max).max(0) as u32
 }
 
 /// Wine: dlls/user32/dialog.c GetDlgCtrlID: GetWindowLongPtrW(GWLP_ID) (0 with
