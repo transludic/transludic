@@ -171,7 +171,7 @@ pub fn ImageList_GetImageInfo(ctx: &mut Context, himl: u32, i: i32, pImageInfo: 
             }
         }
     }
-    if !crate::guest::write_bytes(&mut ctx.memory, pImageInfo, &out) {
+    if !crate::guest::write_user(&mut ctx.memory, pImageInfo, &out) {
         crate::guest::bad_pointer("ImageList_GetImageInfo", pImageInfo);
         return false;
     }
@@ -227,7 +227,7 @@ pub fn ImageList_DrawIndirect(ctx: &mut Context, pimldp: u32) -> bool {
         return false;
     }
     let Some(bytes) =
-        crate::guest::bytes(&ctx.memory, pimldp, IMAGELISTDRAWPARAMS_V3_SIZE as usize)
+        crate::guest::user_bytes(&ctx.memory, pimldp, IMAGELISTDRAWPARAMS_V3_SIZE as usize)
     else {
         crate::guest::bad_pointer("ImageList_DrawIndirect", pimldp);
         return false;

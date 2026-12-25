@@ -22,7 +22,7 @@ fn read_wstr(ctx: &Context, ptr: u32) -> Option<Vec<u16>> {
     let mut out = Vec::new();
     let mut at = ptr;
     loop {
-        let b = crate::guest::bytes(&ctx.memory, at, 2)?;
+        let b = crate::guest::user_bytes(&ctx.memory, at, 2)?;
         let u = u16::from_le_bytes([*b.first()?, *b.get(1)?]);
         if u == 0 {
             return Some(out);
@@ -185,7 +185,7 @@ pub fn UrlUnescapeW(
         return S_OK;
     }
 
-    let Some(cap_bytes) = crate::guest::bytes(&ctx.memory, pcchUnescaped, 4) else {
+    let Some(cap_bytes) = crate::guest::user_bytes(&ctx.memory, pcchUnescaped, 4) else {
         crate::guest::bad_pointer("UrlUnescapeW", pcchUnescaped);
         return E_INVALIDARG;
     };

@@ -84,7 +84,7 @@ pub fn GetIpAddrTable(ctx: &mut Context, pIpAddrTable: u32, pdwSize: u32, bOrder
     if pdwSize == 0 {
         return ERROR_INVALID_PARAMETER;
     }
-    let Some(size_bytes) = crate::guest::bytes(&ctx.memory, pdwSize, 4) else {
+    let Some(size_bytes) = crate::guest::user_bytes(&ctx.memory, pdwSize, 4) else {
         return ERROR_INVALID_PARAMETER;
     };
     let have = <[u8; 4]>::try_from(size_bytes)

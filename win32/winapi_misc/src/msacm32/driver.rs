@@ -36,7 +36,7 @@ const DRVCNF_RESTART: i32 = 2;
 const ACMDM_DRIVER_NOTIFY: u32 = 0x6001;
 
 fn read_u32(ctx: &Context, addr: u32) -> Option<u32> {
-    crate::guest::bytes(&ctx.memory, addr, 4)
+    crate::guest::user_bytes(&ctx.memory, addr, 4)
         .and_then(|b| <[u8; 4]>::try_from(b).ok())
         .map(u32::from_le_bytes)
 }
@@ -61,9 +61,7 @@ pub fn acmDriverAddA(
     if (fdwAdd & !ACM_DRIVERADDF_VALID_MASK) != 0 {
         return MMSYSERR_INVALFLAG;
     }
-    if (fdwAdd & ACM_DRIVERADDF_FUNCTION) == ACM_DRIVERADDF_FUNCTION
-        && (fdwAdd & ACM_DRIVERADDF_NOTIFYHWND) != 0
-    {
+    if (fdwAdd & ACM_DRIVERADDF_FUNCTION) != 0 && (fdwAdd & ACM_DRIVERADDF_NOTIFYHWND) != 0 {
         return MMSYSERR_INVALFLAG;
     }
     if lParam == 0 {
@@ -232,6 +230,29 @@ mod tests {
         );
         assert_eq!(
             acmDriverAddA(&mut ctx, 0x2000, 0, 0x1000, 0, 0x100),
+            MMSYSERR_INVALFLAG
+        );
+        const ACM_DRIVERADDF_NAME: u32 = 0x0000_0001;
+        assert_eq!(
+            acmDriverAddA(
+                &mut ctx,
+                0x2000,
+                0,
+                0x1000,
+                0,
+                ACM_DRIVERADDF_NAME | ACM_DRIVERADDF_NOTIFYHWND
+            ),
+            MMSYSERR_INVALFLAG
+        );
+        assert_eq!(
+            acmDriverAddA(
+                &mut ctx,
+                0x2000,
+                0,
+                0x1000,
+                0,
+                ACM_DRIVERADDF_FUNCTION | ACM_DRIVERADDF_NOTIFYHWND
+            ),
             MMSYSERR_INVALFLAG
         );
         assert_eq!(

@@ -104,7 +104,7 @@ pub fn GetSaveFileNameW(ctx: &mut Context, lpofn: u32) -> bool {
 }
 
 fn read_u32(ctx: &Context, addr: u32) -> Option<u32> {
-    crate::guest::bytes(&ctx.memory, addr, 4)
+    crate::guest::user_bytes(&ctx.memory, addr, 4)
         .and_then(|b| <[u8; 4]>::try_from(b).ok())
         .map(u32::from_le_bytes)
 }
@@ -116,7 +116,7 @@ fn read_a_str(ctx: &Context, ptr: u32) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     let mut at = ptr;
     loop {
-        let b = *crate::guest::bytes(&ctx.memory, at, 1)?.first()?;
+        let b = *crate::guest::user_bytes(&ctx.memory, at, 1)?.first()?;
         if b == 0 {
             return Some(out);
         }
@@ -132,7 +132,7 @@ fn read_w_str(ctx: &Context, ptr: u32) -> Option<Vec<u16>> {
     let mut out = Vec::new();
     let mut at = ptr;
     loop {
-        let b = crate::guest::bytes(&ctx.memory, at, 2)?;
+        let b = crate::guest::user_bytes(&ctx.memory, at, 2)?;
         let u = u16::from_le_bytes([*b.first()?, *b.get(1)?]);
         if u == 0 {
             return Some(out);
@@ -384,7 +384,7 @@ fn print_dlg_common(ctx: &mut Context, lppd: u32, what: &str) -> bool {
         return false;
     }
     // lStructSize, hwndOwner, hDevMode, hDevNames, hDC, Flags.
-    let Some(head) = crate::guest::bytes(&ctx.memory, lppd, 24) else {
+    let Some(head) = crate::guest::user_bytes(&ctx.memory, lppd, 24) else {
         set_extended_error(ctx, CDERR_INITIALIZATION);
         return false;
     };
@@ -423,7 +423,8 @@ fn print_dlg_ex_common(ctx: &mut Context, lppd: u32, what: &str) -> u32 {
     if lppd == 0 {
         return E_INVALIDARG;
     }
-    let Some(bytes) = crate::guest::bytes(&ctx.memory, lppd, SIZEOF_PRINTDLGEX as usize) else {
+    let Some(bytes) = crate::guest::user_bytes(&ctx.memory, lppd, SIZEOF_PRINTDLGEX as usize)
+    else {
         return E_INVALIDARG;
     };
     let field = |i: usize| {

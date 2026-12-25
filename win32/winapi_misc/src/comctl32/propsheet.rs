@@ -37,7 +37,7 @@ fn create_prop_page(ctx: &mut Context, lp_psp: u32, unicode: bool) -> u32 {
     if lp_psp == 0 {
         return 0;
     }
-    let Some(hdr) = crate::guest::bytes(&ctx.memory, lp_psp, 8) else {
+    let Some(hdr) = crate::guest::user_bytes(&ctx.memory, lp_psp, 8) else {
         crate::guest::bad_pointer("CreatePropertySheetPage", lp_psp);
         return 0;
     };
@@ -93,7 +93,7 @@ fn property_sheet_common(ctx: &mut Context, lppsph: u32, name: &str) -> i32 {
     if lppsph == 0 {
         return -1;
     }
-    let Some(hdr) = crate::guest::bytes(&ctx.memory, lppsph, 8) else {
+    let Some(hdr) = crate::guest::user_bytes(&ctx.memory, lppsph, 8) else {
         crate::guest::bad_pointer(name, lppsph);
         return -1;
     };
