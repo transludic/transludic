@@ -468,6 +468,7 @@ struct Lx<'a> {
     /// Shared cold materialization blocks for promoted local frame slots.
     leave_spills: &'a mut body::SpillGroups,
     facts: Option<&'a BodyFacts>,
+    fallback_facts: &'a body::FallbackFacts,
     narrow: Option<&'a entries::Narrow<'a>>,
     guarded_return: bool,
     /// Guest PCs whose dispatch-cache hits can be reused in this invocation.
@@ -6691,6 +6692,7 @@ fn emit_with<'a>(
         }
     }
     let mut leave_spills: body::SpillGroups = Vec::new();
+    let fallback_facts = body::FallbackFacts::default();
     for bi in 0..r.blocks.len() {
         if !live[bi] {
             bodies.push((String::new(), Vec::new()));
@@ -6786,6 +6788,7 @@ fn emit_with<'a>(
             internal_mid: links.internal_mid,
             leave_spills: &mut leave_spills,
             facts: links.facts,
+            fallback_facts: &fallback_facts,
             narrow: links.narrow,
             guarded_return,
             forward_callbacks: private_callbacks.get(bi).is_some_and(Option::is_some)

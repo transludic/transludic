@@ -266,6 +266,15 @@ enum Back {
 /// ONE materialization block per unique mask set!
 pub(super) type SpillGroups = Vec<(frame::SpillMasks, Vec<(String, Regs, String)>)>;
 
+/// Lazily computed per-function fallback proofs when `BodyFacts` doesn't pre-populate them (H44):
+/// computed at most once per function using the target's `Row` instead of per call site.
+#[derive(Default)]
+pub(super) struct FallbackFacts {
+    normal_ret: std::cell::OnceCell<BTreeSet<u32>>,
+    closed: std::cell::OnceCell<BTreeSet<u32>>,
+    no_ret_addr: std::cell::OnceCell<BTreeSet<u32>>,
+}
+
 /// Emit shared `%fspill_leave_N` blocks after the region's blocks.
 pub(super) fn emit_spill_blocks(
     row: &Row,
@@ -501,20 +510,52 @@ impl Lx<'_> {
         self.declare(line.trim_end().to_string());
     }
 
+    fn normal_ret_set(&self) -> Option<&BTreeSet<u32>> {
+        if let Some(set) = self.facts.and_then(|f| f.normal_ret.as_ref()) {
+            return Some(set);
+        }
+        let by_pc = self.by_pc?;
+        Some(
+            self.fallback_facts
+                .normal_ret
+                .get_or_init(|| prove_normal_returns(by_pc.values().copied())),
+        )
+    }
+
+    fn closed_callee_set(&self) -> Option<&BTreeSet<u32>> {
+        if !self.row().depth_checked
+            && let Some(set) = self.facts.and_then(|f| f.closed.as_ref())
+        {
+            return Some(set);
+        }
+        let by_pc = self.by_pc?;
+        let normal = self.normal_ret_set()?;
+        Some(self.fallback_facts.closed.get_or_init(|| {
+            let cuts = match self.facts.and_then(|f| f.poll_entries.as_ref()) {
+                Some(set) => set.clone(),
+                None => compute_cycle_cuts(by_pc.values().copied(), self.predicted),
+            };
+            prove_closed_callees(
+                by_pc.values().copied(),
+                normal,
+                &cuts,
+                self.predicted,
+                self.row(),
+                &|pc| self.owner(pc) == Some(pc),
+            )
+        }))
+    }
+
     /// Whether this function is proved to pop its entry return address at every `EXIT_RET` and
     /// keep `[entry_esp, entry_esp+4)` intact (and have every tail jump at `entry_esp`).
     fn returns_normal(&self) -> bool {
         if self.r.split || self.r.dos {
             return false;
         }
-        if let Some(set) = self.facts.and_then(|f| f.normal_ret.as_ref()) {
+        if let Some(set) = self.normal_ret_set() {
             return set.contains(&self.r.pc);
         }
-        if let Some(by_pc) = self.by_pc {
-            prove_normal_returns(by_pc.values().copied()).contains(&self.r.pc)
-        } else {
-            prove_normal_returns(std::iter::once(self.r)).contains(&self.r.pc)
-        }
+        prove_normal_returns(std::iter::once(self.r)).contains(&self.r.pc)
     }
 
     /// Whether `to` names a lowered non-split function's primary entry (which returns word 0 on
@@ -543,38 +584,10 @@ impl Lx<'_> {
         if self.row().depth_checked {
             // On depth-checked rows (wasm32, X86_64_CHECKED), any callee with a call or tail
             // jump can refuse with EXIT_UNWIND; only pure return-only normal leaves are closed.
-            let normal = if let Some(set) = self.facts.and_then(|f| f.normal_ret.as_ref()) {
-                set.contains(&t)
-            } else if let Some(by_pc) = self.by_pc {
-                prove_normal_returns(by_pc.values().copied()).contains(&t)
-            } else {
-                false
-            };
+            let normal = self.normal_ret_set().is_some_and(|set| set.contains(&t));
             return normal && is_return_only_leaf(callee);
         }
-        if let Some(set) = self.facts.and_then(|f| f.closed.as_ref()) {
-            return set.contains(&t);
-        }
-        let Some(by_pc) = self.by_pc else {
-            return false;
-        };
-        let normal = match self.facts.and_then(|f| f.normal_ret.as_ref()) {
-            Some(set) => set.clone(),
-            None => prove_normal_returns(by_pc.values().copied()),
-        };
-        let cuts = match self.facts.and_then(|f| f.poll_entries.as_ref()) {
-            Some(set) => set.clone(),
-            None => compute_cycle_cuts(by_pc.values().copied(), self.predicted),
-        };
-        prove_closed_callees(
-            by_pc.values().copied(),
-            &normal,
-            &cuts,
-            self.predicted,
-            self.row(),
-            &|pc| self.owner(pc) == Some(pc),
-        )
-        .contains(&t)
+        self.closed_callee_set().is_some_and(|set| set.contains(&t))
     }
 
     /// Whether `t` (already proved `is_closed_callee`) never reads, writes, or escapes its
@@ -587,26 +600,13 @@ impl Lx<'_> {
         let Some(by_pc) = self.by_pc else {
             return false;
         };
-        let normal = match self.facts.and_then(|f| f.normal_ret.as_ref()) {
-            Some(set) => set.clone(),
-            None => prove_normal_returns(by_pc.values().copied()),
+        let Some(closed) = self.closed_callee_set() else {
+            return false;
         };
-        let cuts = match self.facts.and_then(|f| f.poll_entries.as_ref()) {
-            Some(set) => set.clone(),
-            None => compute_cycle_cuts(by_pc.values().copied(), self.predicted),
-        };
-        let closed = match self.facts.and_then(|f| f.closed.as_ref()) {
-            Some(set) => set.clone(),
-            None => prove_closed_callees(
-                by_pc.values().copied(),
-                &normal,
-                &cuts,
-                self.predicted,
-                &crate::calls::X86_64,
-                &|pc| self.owner(pc) == Some(pc),
-            ),
-        };
-        prove_unread_ret_addr(by_pc.values().copied(), &closed).contains(&t)
+        self.fallback_facts
+            .no_ret_addr
+            .get_or_init(|| prove_unread_ret_addr(by_pc.values().copied(), closed))
+            .contains(&t)
     }
 
     /// Load ST(0) as the body's f64 result when this function returns an x87 value.
@@ -3601,19 +3601,55 @@ pub fn prove_unread_ret_addr<'a>(
                             check_read(vals[*addr as usize], Some(8), &mut reads_ret, &mut max_arg);
                             Av::Other
                         }
-                        Op::Swap { size, addr, .. }
-                        | Op::Locked { size, addr, .. }
-                        | Op::CmpXchg { size, addr, .. } => {
-                            check_read(
-                                vals[*addr as usize],
-                                Some(*size as i32),
-                                &mut reads_ret,
-                                &mut max_arg,
-                            );
+                        Op::Swap { size, addr, val }
+                        | Op::Locked {
+                            size, addr, val, ..
+                        } => {
+                            let a = vals[*addr as usize];
+                            check_read(a, Some(*size as i32), &mut reads_ret, &mut max_arg);
+                            if vals[*val as usize].stacky() {
+                                reads_ret = true;
+                                max_arg = i32::MAX;
+                            }
+                            if a.stacky() {
+                                st.saved_ebp = None;
+                            }
                             Av::Other
                         }
-                        Op::CmpXchg8 { addr, .. } => {
-                            check_read(vals[*addr as usize], Some(8), &mut reads_ret, &mut max_arg);
+                        Op::CmpXchg {
+                            size, addr, new, ..
+                        } => {
+                            let a = vals[*addr as usize];
+                            check_read(a, Some(*size as i32), &mut reads_ret, &mut max_arg);
+                            if vals[*new as usize].stacky() {
+                                reads_ret = true;
+                                max_arg = i32::MAX;
+                            }
+                            if a.stacky() {
+                                st.saved_ebp = None;
+                            }
+                            Av::Other
+                        }
+                        Op::CmpXchg8 { addr, new, .. } => {
+                            let a = vals[*addr as usize];
+                            check_read(a, Some(8), &mut reads_ret, &mut max_arg);
+                            if vals[new[0] as usize].stacky() || vals[new[1] as usize].stacky() {
+                                reads_ret = true;
+                                max_arg = i32::MAX;
+                            }
+                            if a.stacky() {
+                                st.saved_ebp = None;
+                            }
+                            Av::Other
+                        }
+                        Op::MaskMov { addr, val, .. } => {
+                            if vals[*val as usize].stacky() {
+                                reads_ret = true;
+                                max_arg = i32::MAX;
+                            }
+                            if vals[*addr as usize].stacky() {
+                                st.saved_ebp = None;
+                            }
                             Av::Other
                         }
                         Op::RepStr { movs, state, .. } => {
@@ -3641,22 +3677,49 @@ pub fn prove_unread_ret_addr<'a>(
                             {
                                 let Av::Entry(_, d) = a else { unreachable!() };
                                 st.saved_ebp = Some(d);
-                            } else if let Av::Entry(r, d) = a
-                                && r as usize == ESP
-                                && st.saved_ebp.is_some_and(|se| {
-                                    d.checked_add(*size as i32)
-                                        .is_none_or(|hi| d < se.saturating_add(4) && hi > se)
-                                })
-                            {
-                                st.saved_ebp = None;
-                            } else if a.stacky() {
+                            } else {
+                                // Storing any stack-derived address (other than the prologue's
+                                // saved caller EBP) escapes a pointer into/below `[entry_esp]`
+                                // that a callee or later load could dereference (H23).
+                                if v.stacky() {
+                                    reads_ret = true;
+                                    max_arg = i32::MAX;
+                                }
+                                if let Av::Entry(r, d) = a
+                                    && r as usize == ESP
+                                    && st.saved_ebp.is_some_and(|se| {
+                                        d.checked_add(*size as i32)
+                                            .is_none_or(|hi| d < se.saturating_add(4) && hi > se)
+                                    })
+                                {
+                                    st.saved_ebp = None;
+                                } else if a.stacky() {
+                                    st.saved_ebp = None;
+                                }
+                            }
+                            Av::Other
+                        }
+                        Op::Store64(addr, val) => {
+                            if val.iter().any(|&v| vals[v as usize].stacky()) {
+                                reads_ret = true;
+                                max_arg = i32::MAX;
+                            }
+                            if vals[*addr as usize].stacky() {
                                 st.saved_ebp = None;
                             }
                             Av::Other
                         }
-                        Op::Store64(addr, _)
-                        | Op::Store128(addr, _)
-                        | Op::X87(X87::StoreF64(addr)) => {
+                        Op::Store128(addr, val) => {
+                            if val.iter().any(|&v| vals[v as usize].stacky()) {
+                                reads_ret = true;
+                                max_arg = i32::MAX;
+                            }
+                            if vals[*addr as usize].stacky() {
+                                st.saved_ebp = None;
+                            }
+                            Av::Other
+                        }
+                        Op::X87(X87::StoreF64(addr)) => {
                             if vals[*addr as usize].stacky() {
                                 st.saved_ebp = None;
                             }
@@ -3668,12 +3731,20 @@ pub fn prove_unread_ret_addr<'a>(
                             Av::Other
                         }
                         Op::Call(c) => {
+                            // Passing a stack-derived pointer in any non-ESP/non-EBP register
+                            // escapes `[entry_esp]` because the callee doesn't treat those
+                            // entry registers as stacky (H23). (EBP is tracked as stacky in
+                            // every callee via `Av::Entry(EBP, 0)`.)
+                            let reg_escapes = (0..8).any(|k| {
+                                k != ESP && k != EBP && vals[c.exit.state[k] as usize].stacky()
+                            });
                             let esp = vals[c.exit.state[ESP] as usize];
                             let callee = match vals[c.exit.pc as usize] {
                                 Av::Const(t) => prev.get(&t).copied(),
                                 _ => None,
                             };
-                            if let (Av::Entry(r_sp, d), Some(csum)) = (esp, callee)
+                            if !reg_escapes
+                                && let (Av::Entry(r_sp, d), Some(csum)) = (esp, callee)
                                 && r_sp as usize == ESP
                                 && d <= 0
                             {
@@ -3684,7 +3755,11 @@ pub fn prove_unread_ret_addr<'a>(
                                 if reach > 4 {
                                     max_arg = max_arg.max(reach);
                                 }
-                                if st.saved_ebp.is_some_and(|se| d > se) {
+                                if st.saved_ebp.is_some_and(|se| reach > se || d > se) {
+                                    if st.saved_ebp.is_some_and(|se| reach > se) {
+                                        reads_ret = true;
+                                        max_arg = i32::MAX;
+                                    }
                                     st.saved_ebp = None;
                                 }
                                 if let Some(to) = c.cont
@@ -3732,7 +3807,18 @@ pub fn prove_unread_ret_addr<'a>(
                                 }
                                 Target::Out(x) => match x.kind {
                                     EXIT_RET => {
-                                        if let Av::Entry(r_sp, n) = vals[x.state[ESP] as usize]
+                                        let ret_escapes = (0..8).any(|k| {
+                                            if k == ESP {
+                                                false
+                                            } else if k == EBP {
+                                                let v = vals[x.state[EBP] as usize];
+                                                v != Av::Entry(EBP as u8, 0) && v.stacky()
+                                            } else {
+                                                vals[x.state[k] as usize].stacky()
+                                            }
+                                        });
+                                        if !ret_escapes
+                                            && let Av::Entry(r_sp, n) = vals[x.state[ESP] as usize]
                                             && r_sp as usize == ESP
                                             && n >= 4
                                         {
@@ -3755,7 +3841,18 @@ pub fn prove_unread_ret_addr<'a>(
                                         }
                                     }
                                     EXIT_JUMP | EXIT_NEXT => {
-                                        if let Av::Const(t) = vals[x.pc as usize]
+                                        let tail_escapes = (0..8).any(|k| {
+                                            if k == ESP {
+                                                false
+                                            } else if k == EBP {
+                                                let v = vals[x.state[EBP] as usize];
+                                                v != Av::Entry(EBP as u8, 0) && v.stacky()
+                                            } else {
+                                                vals[x.state[k] as usize].stacky()
+                                            }
+                                        });
+                                        if !tail_escapes
+                                            && let Av::Const(t) = vals[x.pc as usize]
                                             && vals[x.state[ESP] as usize]
                                                 == Av::Entry(ESP as u8, 0)
                                             && let Some(&tsum) = prev.get(&t)

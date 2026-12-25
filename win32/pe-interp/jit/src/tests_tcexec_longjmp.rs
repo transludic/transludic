@@ -1712,3 +1712,155 @@ fn step7b_native_omits_tm_and_detects_stack_switch() {
     );
     l.run(DONE, none);
 }
+
+/// H23: `prove_unread_ret_addr` must NOT elide storing the return address when a callee escapes
+/// a stack-derived pointer via `Op::Store` (e.g. `push ebp; mov ebp, esp; push ebp; call Walk`
+/// where `Walk` reads `[[ebp]+4]`) or via a register argument to `Op::Call` (`lea ecx, [esp-4];
+/// call WalkReg`). Both cases must keep `push_return` and match the interpreter.
+#[test]
+fn h23_unread_ret_addr_tracks_stored_and_passed_stack_pointers() {
+    use crate::tests_tcexec_fns::install_leaf;
+    use runtime::{CPU, Memory};
+    use std::collections::BTreeSet;
+
+    let _serial = crate::tests_exec::serial();
+
+    // Case 1: `push ebp; mov ebp, esp; push ebp; call Walk` where `Walk` reads `[arg+4]`.
+    // `outer` calls `mid`, `mid` calls `walk(&mid_ebp)` which reads `mid`'s return address.
+    // Pre-seed the stack slot below `outer`'s ESP with a sentinel (`0xdeadbeef`) so if `outer`
+    // elided storing `mid`'s return address, `walk` would read `0xdeadbeef` instead of the real
+    // return address!
+    let outer = b(|a| {
+        a.mov(dword_ptr(esp - 4), 0xdead_beefu32 as i32)?;
+        a.call(at(1) as u64)?;
+        a.ret()
+    });
+    let mid_push_ebp = b(|a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.push(ebp)?;
+        a.call(at(2) as u64)?;
+        a.pop(ecx)?;
+        a.pop(ebp)?;
+        a.ret()
+    });
+    let walk_arg = b(|a| {
+        a.mov(eax, dword_ptr(esp + 4))?;
+        a.mov(eax, dword_ptr(eax + 4))?;
+        a.ret()
+    });
+    // Case 2: `lea ecx, [esp-4]; call WalkReg` where `WalkReg` reads `[ecx+4]`.
+    let mid_reg_arg = b(|a| {
+        a.lea(ecx, dword_ptr(esp - 4))?;
+        a.call(at(4) as u64)?;
+        a.ret()
+    });
+    let walk_reg = b(|a| {
+        a.mov(eax, dword_ptr(ecx + 4))?;
+        a.ret()
+    });
+    let outer_reg = b(|a| {
+        a.mov(dword_ptr(esp - 4), 0xbad0_cafeu32 as i32)?;
+        a.call(at(3) as u64)?;
+        a.ret()
+    });
+
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let regions = vec![
+        install_leaf(&mut ctx, at(0), outer),
+        install_leaf(&mut ctx, at(1), mid_push_ebp),
+        install_leaf(&mut ctx, at(2), walk_arg),
+        install_leaf(&mut ctx, at(3), mid_reg_arg),
+        install_leaf(&mut ctx, at(4), walk_reg),
+        install_leaf(&mut ctx, at(5), outer_reg),
+    ];
+
+    let normal = crate::llvm::prove_normal_returns(regions.iter());
+    let cuts = BTreeSet::new();
+    let closed = crate::llvm::prove_closed_callees(
+        regions.iter(),
+        &normal,
+        &cuts,
+        None,
+        &crate::calls::X86_64,
+        &|pc| regions.iter().any(|r| r.pc == pc),
+    );
+    assert!(closed.contains(&at(1)), "mid_push_ebp must be closed");
+    assert!(closed.contains(&at(2)), "walk_arg must be closed");
+    assert!(closed.contains(&at(3)), "mid_reg_arg must be closed");
+    assert!(closed.contains(&at(4)), "walk_reg must be closed");
+
+    let unread = crate::llvm::prove_unread_ret_addr(regions.iter(), &closed);
+    assert!(
+        !unread.contains(&at(1)),
+        "mid_push_ebp escapes stack pointer via Op::Store and MUST NOT be in prove_unread_ret_addr"
+    );
+    assert!(
+        !unread.contains(&at(3)),
+        "mid_reg_arg escapes stack pointer via ECX to Op::Call and MUST NOT be in prove_unread_ret_addr"
+    );
+
+    // End-to-end execution check against the interpreter for Case 1 (`push ebp; call Walk`):
+    if let Some(mut l) = link(
+        "h23_push_ebp_walk",
+        vec![
+            b(|a| {
+                a.mov(dword_ptr(esp - 4), 0xdead_beefu32 as i32)?;
+                a.call(at(1) as u64)?;
+                a.ret()
+            }),
+            b(|a| {
+                a.push(ebp)?;
+                a.mov(ebp, esp)?;
+                a.push(ebp)?;
+                a.call(at(2) as u64)?;
+                a.pop(ecx)?;
+                a.pop(ebp)?;
+                a.ret()
+            }),
+            b(|a| {
+                a.mov(eax, dword_ptr(esp + 4))?;
+                a.mov(eax, dword_ptr(eax + 4))?;
+                a.ret()
+            }),
+        ],
+        BodyFacts::default(),
+    ) {
+        let ret_addr = after_call(&l.ctx, at(1));
+        assert_eq!(run(&mut l, none), 1);
+        assert_eq!(l.ctx.cpu.regs.eax, ret_addr);
+    }
+
+    // End-to-end execution check against the interpreter for Case 2 (`lea ecx, [esp-4]; call WalkReg`):
+    if let Some(mut l) = link(
+        "h23_reg_walk",
+        vec![
+            b(|a| {
+                a.mov(dword_ptr(esp - 4), 0xbad0_cafeu32 as i32)?;
+                a.call(at(1) as u64)?;
+                a.ret()
+            }),
+            b(|a| {
+                a.lea(ecx, dword_ptr(esp - 4))?;
+                a.call(at(2) as u64)?;
+                a.ret()
+            }),
+            b(|a| {
+                a.mov(eax, dword_ptr(ecx + 4))?;
+                a.ret()
+            }),
+        ],
+        BodyFacts::default(),
+    ) {
+        let ret_addr = after_call(&l.ctx, at(1));
+        assert_eq!(run(&mut l, none), 1);
+        assert_eq!(l.ctx.cpu.regs.eax, ret_addr);
+    }
+}
