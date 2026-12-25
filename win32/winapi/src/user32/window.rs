@@ -482,7 +482,7 @@ pub(crate) fn dump_frame<'a>(
             "THESEUS_EXIT_AFTER_FRAMES: {} frames presented, exiting",
             n.saturating_add(1)
         );
-        std::process::exit(0);
+        crate::kernel32::exit_process(0);
     }
     crate::interp::cold_report();
     // A scripted step waiting for a pixel (THESEUS_INPUT until/tapuntil, or a bot step's

@@ -140,7 +140,123 @@ fn nt_map_view_of_sec_image_maps_full_size_of_image_and_sections() {
             assert!(!mappings().reserve_at("collide".into(), base + 0x2000, 0x1000));
 
             assert!(UnmapViewOfFile(&mut ctx, base));
+
+            // R17: Explicit ViewSize != 0 on SEC_IMAGE must still lay out sections by RVA, not raw bytes.
+            ctx.memory.write::<u32>(base_ptr, 0);
+            ctx.memory.write::<u32>(size_ptr, 0x3000);
+            let status2 = crate::ntdll::NtMapViewOfSection(
+                &mut ctx,
+                hmap,
+                crate::HANDLE::from_raw(0xffff_ffff),
+                base_ptr,
+                0,
+                0,
+                0,
+                size_ptr,
+                1,
+                0,
+                PAGE_READONLY,
+            );
+            assert!(status2 == 0 || status2 == 0x4000_0003);
+            let base2 = ctx.memory.read::<u32>(base_ptr);
+            assert_ne!(base2, 0);
+            assert_eq!(ctx.memory.read::<u32>(size_ptr), 0x3000);
+            assert_eq!(
+                ctx.memory.read::<u32>(base2 + 0x2000),
+                0xdead_beef,
+                "SEC_IMAGE with explicit ViewSize must lay out section at its VirtualAddress"
+            );
+            assert!(UnmapViewOfFile(&mut ctx, base2));
+
+            let view3 = MapViewOfFile(&mut ctx, hmap, 4 /* FILE_MAP_READ */, 0, 0, 0x3000);
+            assert_ne!(view3, 0);
+            assert_eq!(ctx.memory.read::<u32>(view3 + 0x2000), 0xdead_beef);
+            assert!(UnmapViewOfFile(&mut ctx, view3));
+
             assert!(CloseHandle(&mut ctx, hmap));
+
+            // R13: A .bss section with SizeOfRawData > 0 and PointerToRawData == 0 must stay
+            // zeroed (not copy "MZ" from file offset 0), and an oversized SizeOfRawData must be
+            // clamped to the section's mapped virtual size so it does not clobber the next section.
+            let mut img2 = vec![0xaa_u8; 0x3000];
+            for b in img2.iter_mut().take(0x200) {
+                *b = 0;
+            }
+            put_bytes(&mut img2, 0, b"MZ");
+            put_bytes(&mut img2, 0x3c, &0x40u32.to_le_bytes());
+            let nt = 0x40;
+            put_bytes(&mut img2, nt, b"PE\0\0");
+            put_bytes(&mut img2, nt + 4, &0x014cu16.to_le_bytes());
+            put_bytes(&mut img2, nt + 6, &3u16.to_le_bytes()); // 3 sections
+            put_bytes(&mut img2, nt + 20, &0x00e0u16.to_le_bytes());
+            put_bytes(&mut img2, nt + 22, &0x2102u16.to_le_bytes());
+            let oh = nt + 24;
+            put_bytes(&mut img2, oh, &0x010bu16.to_le_bytes());
+            put_bytes(&mut img2, oh + 28, &0x1000_0000u32.to_le_bytes());
+            put_bytes(&mut img2, oh + 32, &0x1000u32.to_le_bytes()); // SectionAlignment
+            put_bytes(&mut img2, oh + 36, &0x200u32.to_le_bytes()); // FileAlignment
+            put_bytes(&mut img2, oh + 56, &0x4000u32.to_le_bytes()); // SizeOfImage
+            put_bytes(&mut img2, oh + 60, &0x200u32.to_le_bytes()); // SizeOfHeaders
+            put_bytes(&mut img2, oh + 68, &3u16.to_le_bytes());
+            put_bytes(&mut img2, oh + 92, &16u32.to_le_bytes());
+            let sh0 = oh + 0xe0;
+            // Section 0: .bss at RVA 0x1000 with raw_size=0x200, raw_off=0 (must stay zeroed).
+            put_bytes(&mut img2, sh0, b".bss\0\0\0\0");
+            put_bytes(&mut img2, sh0 + 8, &0x1000u32.to_le_bytes());
+            put_bytes(&mut img2, sh0 + 12, &0x1000u32.to_le_bytes());
+            put_bytes(&mut img2, sh0 + 16, &0x200u32.to_le_bytes());
+            put_bytes(&mut img2, sh0 + 20, &0u32.to_le_bytes());
+            put_bytes(&mut img2, sh0 + 36, &0xc000_0080u32.to_le_bytes());
+            // Section 1: .data at RVA 0x2000 with VirtualSize=0x200 (1 page mapped) but oversized
+            // SizeOfRawData=0x2000 (must clamp to 0x1000 so RVA 0x3000 is not overwritten).
+            let sh1 = sh0 + 40;
+            put_bytes(&mut img2, sh1, b".data\0\0\0");
+            put_bytes(&mut img2, sh1 + 8, &0x200u32.to_le_bytes());
+            put_bytes(&mut img2, sh1 + 12, &0x2000u32.to_le_bytes());
+            put_bytes(&mut img2, sh1 + 16, &0x2000u32.to_le_bytes());
+            put_bytes(&mut img2, sh1 + 20, &0x200u32.to_le_bytes());
+            put_bytes(&mut img2, sh1 + 36, &0xc000_0040u32.to_le_bytes());
+            // Section 2: .bss2 at RVA 0x3000 (uninitialized, must remain zeroed despite sh1's raw_size).
+            let sh2 = sh1 + 40;
+            put_bytes(&mut img2, sh2, b".bss2\0\0\0");
+            put_bytes(&mut img2, sh2 + 8, &0x1000u32.to_le_bytes());
+            put_bytes(&mut img2, sh2 + 12, &0x3000u32.to_le_bytes());
+            put_bytes(&mut img2, sh2 + 16, &0u32.to_le_bytes());
+            put_bytes(&mut img2, sh2 + 20, &0u32.to_le_bytes());
+            put_bytes(&mut img2, sh2 + 36, &0xc000_0080u32.to_le_bytes());
+            put_bytes(&mut img2, 0x200, &0x1122_3344u32.to_le_bytes());
+
+            std::fs::write(dir.join("bss.dll"), img2).unwrap();
+            put_a(&mut ctx, 0x2000, "bss.dll");
+            let hf2 = CreateFileA(
+                &mut ctx,
+                Ptr::new(0x2000),
+                GENERIC_READ,
+                1,
+                Ptr::new(0),
+                Ok(CreationDisposition::OPEN_EXISTING),
+                0x80,
+                0,
+            );
+            assert!(!hf2.is_invalid());
+            let hmap2 = CreateFileMappingA(&mut ctx, hf2, 0, SEC_IMAGE | PAGE_READONLY, 0, 0, 0);
+            assert!(!hmap2.is_null());
+            assert!(CloseHandle(&mut ctx, hf2));
+            let bss_view = MapViewOfFile(&mut ctx, hmap2, 4, 0, 0, 0);
+            assert_ne!(bss_view, 0);
+            assert_eq!(
+                ctx.memory.read::<u32>(bss_view + 0x1000),
+                0,
+                ".bss with PointerToRawData == 0 must stay zeroed, not copy MZ header"
+            );
+            assert_eq!(ctx.memory.read::<u32>(bss_view + 0x2000), 0x1122_3344);
+            assert_eq!(
+                ctx.memory.read::<u32>(bss_view + 0x3000),
+                0,
+                "section copy must clamp to mapped VirtualSize and not overwrite next section"
+            );
+            assert!(UnmapViewOfFile(&mut ctx, bss_view));
+            assert!(CloseHandle(&mut ctx, hmap2));
         },
     );
 }

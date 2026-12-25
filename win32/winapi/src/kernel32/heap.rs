@@ -5,7 +5,7 @@ use crate::{
     Ptr,
     dllexport::win32flags,
     heap::Heap,
-    kernel32::{self, HANDLE, lock},
+    kernel32::{self, HANDLE},
 };
 
 win32flags! {
@@ -32,22 +32,6 @@ static LOCKED_HEAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// 8-byte padding) so direct guest inspection matches Wine/Windows (heap.c 3167-3176).
 static USER_FLAGS: std::sync::Mutex<std::collections::BTreeMap<(u32, u32), u32>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
-/// Set once any block has been allocated with HEAP_ADD_USER_INFO so HeapReAlloc on ordinary
-/// blocks does no user-value lookup.
-static HAS_USER_INFO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn read_padded_user_val(
-    heap: &Heap,
-    mem: &runtime::Memory,
-    addr: u32,
-    size: u32,
-) -> Option<[u8; 4]> {
-    if !HAS_USER_INFO.load(std::sync::atomic::Ordering::Relaxed) || !heap.is_padded(addr) {
-        return None;
-    }
-    let val_addr = addr.wrapping_add(size).wrapping_add(4);
-    crate::guest::bytes(mem, val_addr, 4).and_then(|b| b.try_into().ok())
-}
 
 fn finish_in_place_user_info(
     heap: &Heap,
@@ -274,7 +258,6 @@ pub(super) fn heap_alloc(
         return 0;
     };
     if flags.contains(HEAP_FLAGS::ADD_USER_INFO) {
-        HAS_USER_INFO.store(true, std::sync::atomic::Ordering::Relaxed);
         USER_FLAGS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -575,8 +558,13 @@ pub(super) fn heap_realloc(
         kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return 0;
     }
-    let old_size = heap.size(mem, addr);
-    let saved_user_val = read_padded_user_val(heap, mem, addr, old_size);
+    let (old_size, padded) = heap.size_and_padded(mem, addr);
+    let saved_user_val = if padded {
+        let val_addr = addr.wrapping_add(old_size).wrapping_add(4);
+        crate::guest::bytes(mem, val_addr, 4).and_then(|b| b.try_into().ok())
+    } else {
+        None
+    };
     if flags.contains(HEAP_FLAGS::REALLOC_IN_PLACE_ONLY) {
         // The block must not move (msvcrt's _expand): a shrink keeps it where it is, with its
         // new size (HeapSize, _msize).
@@ -655,7 +643,6 @@ pub(super) fn heap_realloc(
         alloc_failed("HeapReAlloc", heap, flags, bytes);
         return 0;
     }
-    let padded = heap.is_padded(addr);
     let new_block = if padded {
         heap.alloc_padded(mem, bytes)
     } else {

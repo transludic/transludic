@@ -1654,6 +1654,5 @@ pub fn FatalAppExitA(ctx: &mut Context, _uAction: u32, lpMessageText: u32) -> u3
         String::new()
     };
     log::error!("FatalAppExit: {msg}");
-    crate::crash::report_exit(1);
-    std::process::exit(1);
+    super::process::exit_process(1);
 }

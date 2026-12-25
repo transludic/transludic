@@ -441,12 +441,19 @@ impl Heap {
     /// The size the block at `addr` was allocated with.
     #[allow(unused)]
     pub fn size(&self, mem: &mut Memory, addr: u32) -> u32 {
+        self.size_and_padded(mem, addr).0
+    }
+
+    /// The size the block at `addr` was allocated with, and whether it was allocated with
+    /// HEAP_ADD_USER_INFO (`alloc_padded`), sharing the single padding lookup.
+    pub fn size_and_padded(&self, mem: &mut Memory, addr: u32) -> (u32, bool) {
+        let pad = self.padding(addr);
         if let Some(size) = self.lfh_size(addr) {
-            return size;
+            return (size.saturating_sub(pad), pad != 0);
         }
         let header = mem.read::<u32>(addr - 4) & !BINNED;
         let size = (header & !SLACK) - 4 - (header & SLACK);
-        size.saturating_sub(self.padding(addr))
+        (size.saturating_sub(pad), pad != 0)
     }
 
     /// The bytes past its size the block at `addr` keeps: PADDING if it was allocated with

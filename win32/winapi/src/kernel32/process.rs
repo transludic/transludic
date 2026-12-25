@@ -7,17 +7,23 @@ use crate::{
     kernel32::{self, HANDLE, Object, lock, teb},
 };
 
+/// Shared process termination path: flushes deferred delete-on-close files, reports the exit,
+/// dumps d3dim counters, and exits the host process.
+pub(crate) fn exit_process(code: u32) -> ! {
+    super::file::flush_delete_on_close();
+    // Not a crash (the web build traps here): reported, so a run that ends is told apart.
+    crate::crash::report_exit(code);
+    // Direct3D 3/5's upload and read-back counts (d3dim bridge), when it ran.
+    crate::d3dim::bridge::log_counters();
+    std::process::exit(code as i32);
+}
+
 // provenance: wine-informed dlls/kernel32/process.c ExitProcess (LGPL-2.1-or-later)
 /// Wine: dlls/kernel32/process.c ExitProcess (the process ends with `uExitCode`; the logging
 /// before it is ours).
 #[win32_derive::dllexport]
 pub fn ExitProcess(_ctx: &mut Context, uExitCode: u32) -> u32 {
-    super::file::flush_delete_on_close();
-    // Not a crash (the web build traps here): reported, so a run that ends is told apart.
-    crate::crash::report_exit(uExitCode);
-    // Direct3D 3/5's upload and read-back counts (d3dim bridge), when it ran.
-    crate::d3dim::bridge::log_counters();
-    std::process::exit(uExitCode as i32);
+    exit_process(uExitCode)
 }
 
 #[repr(C)]
@@ -728,6 +734,7 @@ pub fn SetPriorityClass(
         return false;
     }
     PRIORITY_CLASS.store(dwPriorityClass, std::sync::atomic::Ordering::Relaxed);
+    super::thread::on_priority_class_changed();
     crate::faked::faked!(
         "kernel32",
         "SetPriorityClass: the class is kept and reported, the scheduling doesn't change"

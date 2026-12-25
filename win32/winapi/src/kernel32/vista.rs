@@ -2041,13 +2041,23 @@ fn map_view_internal(
     let (file_h, size, image, pe_info) = (m.file, m.size, m.image, m.pe_info.clone());
     let layout_image = image
         && offset == 0
-        && dwNumberOfBytesToMap == 0
         && pe_info
             .as_ref()
             .is_some_and(|pe| pe.size_of_image > 0 && pe.size_of_image <= 0xffff_f000);
+    if image && offset != 0 && pe_info.is_some() {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "MapViewOfFile SEC_IMAGE with non-zero file offset: mapped as raw file bytes rather than RVA slice"
+        );
+    }
     let len = if layout_image {
-        let img = pe_info.as_ref().map_or(0, |pe| pe.size_of_image);
-        runtime::round_to_page(img) as u64
+        let img = runtime::round_to_page(pe_info.as_ref().map_or(0, |pe| pe.size_of_image));
+        if dwNumberOfBytesToMap != 0 {
+            (dwNumberOfBytesToMap as u64).min(img as u64)
+        } else {
+            img as u64
+        }
     } else if dwNumberOfBytesToMap != 0 {
         dwNumberOfBytesToMap as u64
     } else {
@@ -2090,6 +2100,9 @@ fn map_view_internal(
     buf.fill(0);
     if layout_image && let Some(ref pe) = pe_info {
         // Lay out PE headers at offset 0 and each section at its VirtualAddress.
+        // Wine: dlls/ntdll/unix/virtual.c map_image_into_view (2964-3022): skip sections
+        // without raw data (e.g. .bss with PointerToRawData == 0), round file offsets down
+        // to 512-byte sector boundaries, and clamp copy length to the section's mapped size.
         let hdr_len = if pe.size_of_headers != 0 {
             pe.size_of_headers as usize
         } else {
@@ -2103,14 +2116,33 @@ fn map_view_internal(
         if let Some(hdr) = buf.get_mut(..hdr_len) {
             read_file_at(file, 0, hdr);
         }
-        for &(vaddr, raw_off, raw_size) in &pe.sections {
+        let align_mask = pe.section_alignment.max(0x1000).saturating_sub(1) as usize;
+        const SECTOR_MASK: usize = 0x1ff;
+        let round_up = |val: usize, mask: usize| val.saturating_add(mask) & !mask;
+        for &(vaddr, vsize, raw_off, raw_size) in &pe.sections {
+            if raw_off == 0 || raw_size == 0 {
+                continue;
+            }
+            let map_size = if vsize == 0 {
+                round_up(raw_size as usize, align_mask)
+            } else {
+                round_up(vsize as usize, align_mask)
+            };
+            let file_start = (raw_off as usize) & !SECTOR_MASK;
+            let file_size = round_up(
+                (raw_off as usize)
+                    .saturating_sub(file_start)
+                    .saturating_add(raw_size as usize),
+                SECTOR_MASK,
+            )
+            .min(map_size);
             let dst_start = vaddr as usize;
             let avail = buf.len().saturating_sub(dst_start);
-            let copy_len = (raw_size as usize).min(avail);
+            let copy_len = file_size.min(avail);
             if copy_len > 0
                 && let Some(dst) = buf.get_mut(dst_start..dst_start.saturating_add(copy_len))
             {
-                read_file_at(file, raw_off as u64, dst);
+                read_file_at(file, file_start as u64, dst);
             }
         }
     } else {
@@ -2219,10 +2251,11 @@ fn read_u32_le(d: &[u8], at: usize) -> Option<u32> {
 struct PeSectionInfo {
     entry_rva: u32,
     image_base: u32,
+    section_alignment: u32,
     size_of_image: u32,
     size_of_headers: u32,
-    /// `(virtual_address, pointer_to_raw_data, size_of_raw_data)` per PE section.
-    sections: Vec<(u32, u32, u32)>,
+    /// `(virtual_address, virtual_size, pointer_to_raw_data, size_of_raw_data)` per PE section.
+    sections: Vec<(u32, u32, u32, u32)>,
     file_size: u32,
     stack_reserve: u32,
     stack_commit: u32,
@@ -2267,6 +2300,7 @@ fn parse_pe_section_info(data: &[u8]) -> Option<PeSectionInfo> {
     } else {
         read_u32_le(data, oh.checked_add(28)?)?
     };
+    let section_alignment = read_u32_le(data, oh.checked_add(32)?)?.max(0x1000);
     let major_os = read_u16_le(data, oh.checked_add(40)?)?;
     let minor_os = read_u16_le(data, oh.checked_add(42)?)?;
     let major_subsys = read_u16_le(data, oh.checked_add(48)?)?;
@@ -2306,12 +2340,13 @@ fn parse_pe_section_info(data: &[u8]) -> Option<PeSectionInfo> {
         {
             has_code = true;
         }
-        if let (Some(vaddr), Some(raw_size), Some(raw_off)) = (
+        if let (Some(vsize), Some(vaddr), Some(raw_size), Some(raw_off)) = (
+            read_u32_le(data, sh.checked_add(8)?),
             read_u32_le(data, sh.checked_add(12)?),
             read_u32_le(data, sh.checked_add(16)?),
             read_u32_le(data, sh.checked_add(20)?),
         ) {
-            sections.push((vaddr, raw_off, raw_size));
+            sections.push((vaddr, vsize, raw_off, raw_size));
         }
     }
     // ImageDynamicallyRelocated (bit 2 = 0x04) when IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE (0x40).
@@ -2323,6 +2358,7 @@ fn parse_pe_section_info(data: &[u8]) -> Option<PeSectionInfo> {
     Some(PeSectionInfo {
         entry_rva,
         image_base,
+        section_alignment,
         size_of_image,
         size_of_headers,
         sections,

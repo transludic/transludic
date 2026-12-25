@@ -113,6 +113,7 @@ pub use misc::*;
 pub use mui::*;
 pub use nls::*;
 pub use pipe::*;
+pub(crate) use process::exit_process;
 pub use process::*;
 pub use procmem::*;
 pub use profile_wine::*;

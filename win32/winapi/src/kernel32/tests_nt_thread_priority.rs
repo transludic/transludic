@@ -80,6 +80,40 @@ fn nt_set_thread_priority_is_absolute_and_preserves_get_thread_priority() {
             );
             assert_eq!(ctx.memory.read::<i32>(tbi + 20), 10); // NORMAL(8) + 2
             assert_eq!(ctx.memory.read::<i32>(tbi + 24), 2);
+
+            // R32: changing the process priority class must update the thread's reported absolute
+            // priority immediately from its relative base priority (Wine: server/process.c:1627).
+            assert!(SetThreadPriority(&mut ctx, cur, 1)); // THREAD_PRIORITY_ABOVE_NORMAL
+            assert_eq!(
+                crate::ntdll::NtQueryInformationThread(&mut ctx, cur, 0, tbi, 28, ret_len),
+                0
+            );
+            assert_eq!(ctx.memory.read::<i32>(tbi + 20), 9); // NORMAL(8) + 1
+            assert!(SetPriorityClass(
+                &mut ctx,
+                0xffff_ffff,
+                0x80 // HIGH_PRIORITY_CLASS (base 13)
+            ));
+            assert_eq!(
+                crate::ntdll::NtQueryInformationThread(&mut ctx, cur, 0, tbi, 28, ret_len),
+                0
+            );
+            assert_eq!(
+                ctx.memory.read::<i32>(tbi + 20),
+                14,
+                "absolute priority must follow SetPriorityClass(HIGH) -> 13 + 1"
+            );
+            assert_eq!(ctx.memory.read::<i32>(tbi + 24), 1);
+            assert!(SetPriorityClass(
+                &mut ctx,
+                0xffff_ffff,
+                0x20 // NORMAL_PRIORITY_CLASS (base 8)
+            ));
+            assert_eq!(
+                crate::ntdll::NtQueryInformationThread(&mut ctx, cur, 0, tbi, 28, ret_len),
+                0
+            );
+            assert_eq!(ctx.memory.read::<i32>(tbi + 20), 9);
         },
     );
 }
