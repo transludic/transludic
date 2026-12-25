@@ -351,15 +351,17 @@ pub fn serve_attention_with(
             ctx.unwinding = false;
             return crate::exit_kind::pack(crate::exit_kind::EXIT_JUMP, target);
         }
-        if ctx.unwinding {
-            return crate::exit_kind::pack(crate::exit_kind::EXIT_UNWIND, pc);
-        }
+        let unwound = ctx.unwinding;
         ctx.cpu = saved_cpu;
         #[cfg(feature = "x64")]
         {
             ctx.cpu64 = saved_cpu64;
         }
         ctx.redirect = saved_redirect;
+        if unwound {
+            ctx.unwinding = true;
+            return crate::exit_kind::pack(crate::exit_kind::EXIT_UNWIND, pc);
+        }
         ctx.unwinding = saved_unwinding;
     }
     // 4. ATTN_APC is delivered only at alertable waits; never dispatch APCs at arbitrary polls.
@@ -827,5 +829,54 @@ mod attention_tests {
         serve_attention_with(&mut ctx, 0x401000, Some(on_t), Some(on_p), None, None);
         assert!(TICKS.load(Ordering::Relaxed) > 0);
         assert!(PREEMPTS.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn attention_unwind_restores_cpu_and_builtin_uses_real_pc() {
+        use crate::codemap::CodeMap;
+        use crate::exit_kind::{EXIT_UNWIND, pack};
+        use crate::{Cont, Flags};
+
+        // 1. Callback returns normally (redirect == 0) while leaving unwinding set:
+        //    saved CPU state must still be restored before returning EXIT_UNWIND.
+        let mut ctx = crate::test_context();
+        ctx.cpu.regs.eax = 0x1357_2468;
+        ctx.cpu.regs.esp = 0x2040;
+        ctx.cpu.flags = Flags::CF | Flags::DF;
+        fn clobber_and_leave_unwinding(c: &mut Context) {
+            c.cpu.regs.eax = 0xdead_beef;
+            c.cpu.regs.esp = 0x9999;
+            c.cpu.flags = Flags::empty();
+            c.unwinding = true;
+        }
+        ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+        let w = serve_attention_with(
+            &mut ctx,
+            0x403333,
+            Some(clobber_and_leave_unwinding),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(w, pack(EXIT_UNWIND, 0x403333));
+        assert!(ctx.unwinding);
+        assert_eq!(ctx.cpu.regs.eax, 0x1357_2468);
+        assert_eq!(ctx.cpu.regs.esp, 0x2040);
+        assert_eq!(ctx.cpu.flags, Flags::CF | Flags::DF);
+
+        // 2. Builtin interrupted by attention passes its own guest address, not stale cont_pc.
+        const STALE_PC: u32 = 0x401111;
+        const BUILTIN_PC: u32 = 0x407777;
+        fn dummy_builtin(_: &mut Context) -> Cont {
+            panic!("builtin should not run when attention unwinds before it");
+        }
+        let mut ctx = crate::test_context();
+        ctx.blocks = CodeMap::made(&[(BUILTIN_PC, dummy_builtin as crate::ContFn)]);
+        ctx.cont_pc = STALE_PC;
+        ctx.attention.fetch_or(ATTN_TERMINATE, Ordering::Release);
+        let ret = ctx.dispatch(BUILTIN_PC);
+        assert_eq!(ret, BUILTIN_PC);
+        assert!(ctx.unwinding);
+        assert!(ctx.terminating);
     }
 }

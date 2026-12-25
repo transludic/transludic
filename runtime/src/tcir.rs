@@ -844,7 +844,7 @@ pub unsafe extern "C-unwind" fn tcir_call(st: *mut u8, target: u32) -> u64 {
 pub unsafe extern "C-unwind" fn tcir_builtin(st: *mut u8, func: *const u8) -> u64 {
     let ctx = unsafe { ctx_of(st) };
     let func = unsafe { std::mem::transmute::<*const u8, crate::ContFn>(func) };
-    let pc = ctx.run_builtin(func);
+    let pc = ctx.run_builtin(func, 0);
     if !ctx.unwinding
         && !ctx.terminating
         && pc != 0

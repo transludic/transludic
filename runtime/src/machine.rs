@@ -598,7 +598,7 @@ impl Context {
         match slot.target() {
             Some(Target::Func(f, entry)) => f(self, entry),
             Some(Target::Ir(body, entry, flags)) => self.call_ir(body, entry, flags),
-            Some(Target::Builtin(b)) => self.run_builtin(b),
+            Some(Target::Builtin(b)) => self.run_builtin(b, pc),
             None => self.dispatch_slow(pc),
         }
     }
@@ -620,7 +620,7 @@ impl Context {
         }
         if let Some(b) = self.find_block(pc) {
             self.func_cache[func_slot(pc)] = FuncCacheSlot::from_pair(pc, Some(Target::Builtin(b)));
-            return self.run_builtin(b);
+            return self.run_builtin(b, pc);
         }
         // Code the program copied from a translated function (code_copy.rs). Not cached under
         // the copy's address: the copy is compared with the original at every dispatch.
@@ -655,11 +655,11 @@ impl Context {
     /// So the trampoline never gets a builtin's address to call, only ones that code returns to
     /// (winapi's SEH_AFTER_HANDLER), which pop nothing: `indirect32` (tests_refused.rs).
     #[inline(never)]
-    pub(crate) fn run_builtin(&mut self, b: ContFn) -> u32 {
+    pub(crate) fn run_builtin(&mut self, b: ContFn, pc: u32) -> u32 {
         if self.depth >= crate::interrupt::max_depth()
             || self.attention.load(Ordering::Relaxed) != 0
         {
-            return self.run_builtin_at_bound(b);
+            return self.run_builtin_at_bound(b, pc);
         }
         self.run_builtin_now(b)
     }
@@ -668,16 +668,21 @@ impl Context {
     /// thread attention bits are pending.
     #[cold]
     #[inline(never)]
-    fn run_builtin_at_bound(&mut self, b: ContFn) -> u32 {
+    fn run_builtin_at_bound(&mut self, b: ContFn, pc: u32) -> u32 {
         if self.attention.load(Ordering::Relaxed) != 0 {
-            let w = crate::interrupt::serve_attention(self, self.cont_pc);
+            let target_pc = if pc != 0 {
+                pc
+            } else {
+                self.try_proc_addr(b).unwrap_or(self.cont_pc)
+            };
+            let w = crate::interrupt::serve_attention(self, target_pc);
             if w != 0 {
-                let (kind, pc) = crate::exit_kind::unpack(w);
+                let (kind, target) = crate::exit_kind::unpack(w);
                 self.unwinding = true;
                 if kind == crate::exit_kind::EXIT_TERMINATE {
                     self.terminating = true;
                 }
-                return pc;
+                return target;
             }
         }
         crate::interrupt::serve(self);
