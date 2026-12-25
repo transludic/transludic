@@ -1883,6 +1883,14 @@ pub fn flag_modes(
     }
 }
 
+fn flags_live_off() -> bool {
+    #[cfg(test)]
+    if let Some(on) = super::FLAGS_LIVE_TEST.get() {
+        return !on;
+    }
+    std::env::var("TC_FLAGS_LIVE").as_deref() == Ok("0")
+}
+
 /// flaglive::live_in_calls of one function (TC_FLAGS_LIVE=0: everything live).
 pub fn flags_live_in_calls(
     f: &Func,
@@ -1890,15 +1898,43 @@ pub fn flags_live_in_calls(
     blocks: &HashMap<u32, Block>,
     mode: &super::flaglive::CallFlags,
 ) -> (HashMap<u32, u32>, std::collections::HashSet<u32>, bool) {
-    if std::env::var("TC_FLAGS_LIVE").as_deref() == Ok("0") {
-        return (HashMap::new(), Default::default(), false);
+    if flags_live_off() {
+        let live = f
+            .blocks
+            .iter()
+            .map(|&b| (b, super::flaglive::ALL))
+            .collect();
+        if matches!(mode, super::flaglive::CallFlags::Abi) {
+            return (live, Default::default(), false);
+        }
+        let mut consumed = std::collections::HashSet::new();
+        let mut indirect = false;
+        for i in f
+            .blocks
+            .iter()
+            .filter_map(|b| blocks.get(b).and_then(instrs))
+            .flatten()
+            .filter(|i| i.iced.mnemonic() == Mnemonic::Call)
+        {
+            match near_target(&i.iced) {
+                Some(t) => {
+                    consumed.insert(t);
+                }
+                None => indirect = true,
+            }
+        }
+        return (live, consumed, indirect);
     }
     super::flaglive::live_in_calls(&Cfg::new(f, blocks, &part.jump_targets), mode)
 }
 
 fn flags_live_in(f: &Func, part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32, u32> {
-    if std::env::var("TC_FLAGS_LIVE").as_deref() == Ok("0") {
-        return HashMap::new();
+    if flags_live_off() {
+        return f
+            .blocks
+            .iter()
+            .map(|&b| (b, super::flaglive::ALL))
+            .collect();
     }
     super::flaglive::live_in(&Cfg::new(f, blocks, &part.jump_targets))
 }

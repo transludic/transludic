@@ -24,7 +24,8 @@ pub const FLAGS: [(u32, &str); 5] = [
     (RflagsBits::SF, "sf"),
     (RflagsBits::OF, "of"),
 ];
-const ALL: u32 = RflagsBits::CF | RflagsBits::PF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
+pub(super) const ALL: u32 =
+    RflagsBits::CF | RflagsBits::PF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
 
 struct FlagLive<'m> {
     mode: &'m CallFlags,

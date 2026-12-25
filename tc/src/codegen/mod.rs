@@ -72,6 +72,8 @@ mod tests_perf_fix1_p32;
 #[cfg(test)]
 mod tests_perf_fix1_p34;
 #[cfg(test)]
+mod tests_perf_fix1_p35;
+#[cfg(test)]
 mod tests_perf_fix1_p6;
 #[cfg(test)]
 mod tests_perf_fix1_p7;
@@ -351,6 +353,8 @@ thread_local! {
     pub(super) static ATOMICS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Tests: TC_LOOP_BARRIER for this thread's code generation (Some), whatever the environment.
     pub(super) static LOOP_BARRIER_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Tests: TC_FLAGS_LIVE for this thread's code generation (Some), whatever the environment.
+    pub(super) static FLAGS_LIVE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Translating a flat DOS module (Module::is_flat_dos): segment registers are selectors whose
