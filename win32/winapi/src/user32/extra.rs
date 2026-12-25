@@ -246,6 +246,184 @@ pub fn FillRect(ctx: &mut Context, hDC: HDC, lprc: Ptr<RECT>, hbr: u32) -> i32 {
     1
 }
 
+/// FrameRect: draws a 1-pixel border around `lprc` using `hbr` without filling the interior.
+// Wine: dlls/user32/uitools.c FrameRect
+#[win32_derive::dllexport]
+pub fn FrameRect(ctx: &mut Context, hDC: HDC, lprc: Ptr<RECT>, hbr: u32) -> i32 {
+    const PATCOPY: u32 = 0x00f0_0021;
+    let Some(r) = lprc.read(&ctx.memory) else {
+        return 0;
+    };
+    if r.left >= r.right || r.top >= r.bottom {
+        return 0;
+    }
+    let prev = gdi32::SelectObject(ctx, hDC, gdi32::HGDIOBJ::from_raw(hbr));
+    if prev.is_null() {
+        return 0;
+    }
+    let w = r.right.wrapping_sub(r.left);
+    let h = r.bottom.wrapping_sub(r.top);
+    gdi32::PatBlt(ctx, hDC, r.left, r.top, 1, h, PATCOPY);
+    gdi32::PatBlt(ctx, hDC, r.right.wrapping_sub(1), r.top, 1, h, PATCOPY);
+    gdi32::PatBlt(ctx, hDC, r.left, r.top, w, 1, PATCOPY);
+    gdi32::PatBlt(ctx, hDC, r.left, r.bottom.wrapping_sub(1), w, 1, PATCOPY);
+    gdi32::SelectObject(ctx, hDC, prev);
+    1
+}
+
+/// GrayStringW: draws grayed text (or custom output via `lpOutputFunc`) into `hDC` using an
+/// offscreen monochrome bitmap and `hBrush`.
+// Wine: dlls/user32/text.c GrayStringW
+#[win32_derive::dllexport]
+pub fn GrayStringW(
+    ctx: &mut Context,
+    hDC: HDC,
+    hBrush: u32,
+    lpOutputFunc: u32,
+    lpData: u32,
+    nCount: i32,
+    X: i32,
+    Y: i32,
+    nWidth: i32,
+    nHeight: i32,
+) -> bool {
+    const OBJ_FONT: u32 = 6;
+    const PATCOPY: u32 = 0x00f0_0021;
+    const ROP_DSPDXAX: u32 = 0x00e2_0746;
+    if hDC.is_null() {
+        return false;
+    }
+    let mut units: Vec<u16> = Vec::new();
+    let cch = if nCount == 0 && lpData != 0 {
+        let mut at = lpData;
+        while let Some(pair) = crate::guest::user_bytes(&ctx.memory, at, 2) {
+            let Ok(b) = <[u8; 2]>::try_from(pair) else {
+                break;
+            };
+            let u = u16::from_le_bytes(b);
+            if u == 0 {
+                break;
+            }
+            units.push(u);
+            at = at.wrapping_add(2);
+            if units.len() >= 0x1_0000 {
+                break;
+            }
+        }
+        units.len() as i32
+    } else {
+        if nCount > 0 && lpData != 0 {
+            for i in 0..(nCount as u32).min(0x1_0000) {
+                let Some(pair) = crate::guest::user_bytes(
+                    &ctx.memory,
+                    lpData.wrapping_add(i.wrapping_mul(2)),
+                    2,
+                ) else {
+                    break;
+                };
+                if let Ok(b) = <[u8; 2]>::try_from(pair) {
+                    units.push(u16::from_le_bytes(b));
+                }
+            }
+        }
+        nCount
+    };
+    let mut cx = nWidth;
+    let mut cy = nHeight;
+    if (cx == 0 || cy == 0) && cch != -1 {
+        if cx == 0 {
+            let cps: Vec<u32> = units.iter().map(|&u| u32::from(u)).collect();
+            cx = super::text::text_width(hDC, &cps).max(1);
+        }
+        if cy == 0 {
+            cy = gdi32::dc_text_metrics(hDC)
+                .map(|m| m.height)
+                .unwrap_or(16)
+                .max(1);
+        }
+    }
+    let mem_dc = gdi32::CreateCompatibleDC(ctx, hDC);
+    if mem_dc.is_null() {
+        return false;
+    }
+    let bmp_w = cx.max(1);
+    let bmp_h = cy.max(1);
+    let hbm = gdi32::CreateBitmap(ctx, bmp_w, bmp_h, 1, 1, 0);
+    let old_bm = gdi32::SelectObject(ctx, mem_dc, hbm);
+    let black = gdi32::GetStockObject(ctx, crate::FromABIParam::from_abi(4)); // BLACK_BRUSH
+    let old_br = gdi32::SelectObject(ctx, mem_dc, black);
+    gdi32::PatBlt(ctx, mem_dc, 0, 0, bmp_w, bmp_h, PATCOPY);
+    if !old_br.is_null() {
+        gdi32::SelectObject(ctx, mem_dc, old_br);
+    }
+    gdi32::SetTextColor(ctx, mem_dc, 0x00ff_ffff);
+    gdi32::SetBkColor(ctx, mem_dc, 0);
+    let font = gdi32::GetCurrentObject(ctx, hDC, OBJ_FONT);
+    let old_font = if !font.is_null() {
+        gdi32::SelectObject(ctx, mem_dc, font)
+    } else {
+        gdi32::HGDIOBJ::null()
+    };
+    let retval = if lpOutputFunc != 0 {
+        let f = ctx.indirect32(lpOutputFunc);
+        ctx.call_guest(f, &[mem_dc.to_raw(), lpData, cch as u32]) != 0
+    } else if lpData != 0 && cch > 0 {
+        gdi32::TextOutW(ctx, mem_dc, 0, 0, lpData, cch)
+    } else {
+        true
+    };
+    if !old_font.is_null() {
+        gdi32::SelectObject(ctx, mem_dc, old_font);
+    }
+    let prev_br = if hBrush != 0 {
+        gdi32::SelectObject(ctx, hDC, gdi32::HGDIOBJ::from_raw(hBrush))
+    } else {
+        gdi32::HGDIOBJ::null()
+    };
+    let fg = gdi32::SetTextColor(ctx, hDC, 0);
+    let bg = gdi32::SetBkColor(ctx, hDC, 0x00ff_ffff);
+    gdi32::BitBlt(ctx, hDC, X, Y, bmp_w, bmp_h, mem_dc, 0, 0, ROP_DSPDXAX);
+    gdi32::SetTextColor(ctx, hDC, fg);
+    gdi32::SetBkColor(ctx, hDC, bg);
+    if !prev_br.is_null() {
+        gdi32::SelectObject(ctx, hDC, prev_br);
+    }
+    if !old_bm.is_null() {
+        gdi32::SelectObject(ctx, mem_dc, old_bm);
+    }
+    gdi32::DeleteObject(ctx, hbm);
+    gdi32::DeleteDC(ctx, mem_dc);
+    retval
+}
+
+/// AnimateWindow: shows or hides `hWnd` without visual animation frames, matching Wine's
+/// validation (invalid window or already in target visibility -> ERROR_INVALID_PARAMETER).
+// Wine: dlls/user32/win.c AnimateWindow
+#[win32_derive::dllexport]
+pub fn AnimateWindow(ctx: &mut Context, hWnd: HWND, _dwTime: u32, dwFlags: u32) -> bool {
+    const AW_HIDE: u32 = 0x0001_0000;
+    const AW_ACTIVATE: u32 = 0x0002_0000;
+    const SW_HIDE: u32 = 0;
+    const SW_SHOW: u32 = 5;
+    const SW_SHOWNA: u32 = 8;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+
+    let hide = dwFlags & AW_HIDE != 0;
+    if !super::wnd::is_window(hWnd.to_raw()) || (!hide == super::IsWindowVisible(ctx, hWnd)) {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let cmd = if hide {
+        SW_HIDE
+    } else if dwFlags & AW_ACTIVATE != 0 {
+        SW_SHOW
+    } else {
+        SW_SHOWNA
+    };
+    super::ShowWindow(ctx, hWnd, cmd);
+    true
+}
+
 #[win32_derive::dllexport]
 pub fn DrawEdge(_ctx: &mut Context, _hdc: u32, _qrc: u32, _edge: u32, _grfFlags: u32) -> bool {
     true

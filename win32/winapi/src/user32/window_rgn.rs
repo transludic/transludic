@@ -15,14 +15,41 @@ const ERROR: i32 = 0;
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 
 static WINDOW_RGNS: Mutex<BTreeMap<u32, Region>> = Mutex::new(BTreeMap::new());
+static HELP_CONTEXTS: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
 
 fn regions() -> std::sync::MutexGuard<'static, BTreeMap<u32, Region>> {
     WINDOW_RGNS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Remove any stored window region when a window is destroyed.
+fn help_contexts() -> std::sync::MutexGuard<'static, BTreeMap<u32, u32>> {
+    HELP_CONTEXTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Remove any stored window region and help context id when a window is destroyed.
 pub(crate) fn forget(hwnd: u32) {
     regions().remove(&hwnd);
+    help_contexts().remove(&hwnd);
+}
+
+/// Wine: dlls/win32u/window.c NtUserSetWindowContextHelpId.
+#[win32_derive::dllexport]
+pub fn SetWindowContextHelpId(_ctx: &mut Context, hWnd: HWND, dwContextHelpId: u32) -> bool {
+    let hwnd = hWnd.to_raw();
+    if hwnd == super::DESKTOP_HWND || !super::wnd::is_window(hwnd) {
+        return false;
+    }
+    help_contexts().insert(hwnd, dwContextHelpId);
+    true
+}
+
+/// Wine: dlls/win32u/window.c NtUserGetWindowContextHelpId.
+#[win32_derive::dllexport]
+pub fn GetWindowContextHelpId(_ctx: &mut Context, hWnd: HWND) -> u32 {
+    let hwnd = hWnd.to_raw();
+    if hwnd == super::DESKTOP_HWND || !super::wnd::is_window(hwnd) {
+        return 0;
+    }
+    help_contexts().get(&hwnd).copied().unwrap_or(0)
 }
 
 /// Wine: dlls/win32u/window.c NtUserGetWindowRgnEx: copies the window's region into `hRgn`

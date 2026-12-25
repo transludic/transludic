@@ -2,7 +2,7 @@
 use runtime::*;
 
 use super::*;
-use crate::{Ptr, gdi32, handle::HANDLE, kernel32, stub};
+use crate::{Ptr, gdi32, handle::HANDLE, kernel32};
 
 fn standin_name(ctx: &Context, addr: u32, wide: bool) -> Option<super::cursoricon::StandInName> {
     let parsed = if wide {
@@ -575,13 +575,19 @@ pub fn LoadAcceleratorsA(ctx: &mut Context, hInstance: HINSTANCE, lpTableName: u
     kernel32::find_resource_addr(ctx, hInstance, name, exe::ResourceName::Id(9))
 }
 
-#[win32_derive::dllexport(stub)]
+/// LoadAcceleratorsW: UTF-16 counterpart of LoadAcceleratorsA.
+// Wine: dlls/user32/resource.c LoadAcceleratorsW
+#[win32_derive::dllexport]
 pub fn LoadAcceleratorsW(
-    _ctx: &mut Context,
-    _hInstance: HINSTANCE,
-    _lpTableName: Ptr<u16>, /* WSTR */
+    ctx: &mut Context,
+    hInstance: HINSTANCE,
+    lpTableName: Ptr<u16>, /* WSTR */
 ) -> HACCEL {
-    stub!(0)
+    let Some(res_name) = parse_resource_name_w(ctx, lpTableName.addr) else {
+        crate::guest::bad_pointer("LoadAcceleratorsW", lpTableName.addr);
+        return 0;
+    };
+    kernel32::find_resource_addr(ctx, hInstance, res_name.as_ref(), exe::ResourceName::Id(9))
 }
 
 // Wine: dlls/user32/cursoricon.c LoadCursorW

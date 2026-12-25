@@ -390,6 +390,8 @@ pub use wininfo::*;
 #[cfg(test)]
 mod tests_char_buff;
 #[cfg(test)]
+mod tests_civ4_user32;
+#[cfg(test)]
 mod tests_clipboard_destroy_c18;
 #[cfg(test)]
 mod tests_clipboard_extra;
