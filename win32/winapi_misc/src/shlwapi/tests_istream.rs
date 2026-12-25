@@ -5,8 +5,7 @@ use std::sync::atomic::Ordering;
 
 use super::*;
 use crate::shlwapi_stream::{
-    FileStream, S_OK, STG_E_ACCESSDENIED, STG_E_INVALIDPOINTER, STGM_CREATE, STGM_READ,
-    STGM_READWRITE, VTABLE,
+    FileStream, S_FALSE, S_OK, STGM_CREATE, STGM_READ, STGM_READWRITE, VTABLE,
 };
 
 #[test]
@@ -38,12 +37,18 @@ fn run_istream_tests() {
     let cnt64_w = 0x2428;
     let stat = 0x2500;
 
-    // Without a vtable / "dynamic shlwapi_stream" registration, stream creation returns
-    // REGDB_E_CLASSNOTREG cleanly instead of panicking.
+    // L1: without a vtable / "dynamic shlwapi_stream" registration, stream creation returns
+    // REGDB_E_CLASSNOTREG cleanly BEFORE opening or truncating any existing file on disk.
+    std::fs::write(dir.join("unreg_test.bin"), b"keep existing save").unwrap();
     crate::guest::write_bytes(&mut ctx.memory, path_a, b"unreg_test.bin\0");
     assert_eq!(
         SHCreateStreamOnFileA(&mut ctx, path_a, STGM_READWRITE | STGM_CREATE, stm_out),
         crate::com::REGDB_E_CLASSNOTREG
+    );
+    assert_eq!(
+        std::fs::read(dir.join("unreg_test.bin")).unwrap(),
+        b"keep existing save",
+        "SHCreateStreamOnFileA with STGM_CREATE must not truncate when layout lacks shlwapi_stream"
     );
 
     // Simulate a translated program's vtable (no manual register_export needed).
@@ -106,11 +111,19 @@ fn run_istream_tests() {
     assert_eq!(ctx.memory.read::<u32>(cnt), 13);
     assert_eq!(&ctx.memory.read::<[u8; 13]>(buf), b"hello stream!");
 
+    // L38: Wine filestream_Stat sets type=0, fills times from GetFileInformationByHandle, and
+    // sets clsid = IID_IStream (dlls/shcore/main.c filestream_Stat).
     assert_eq!(FileStream::Stat(&mut ctx, stm, stat, 1 /* NONAME */), S_OK);
-    assert_eq!(ctx.memory.read::<u32>(stat + 4), 2); // STGTY_STREAM
+    assert_eq!(ctx.memory.read::<u32>(stat + 4), 0);
     assert_eq!(ctx.memory.read::<u64>(stat + 8), 13);
+    const IID_ISTREAM: [u8; 16] = [
+        0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x46,
+    ];
+    assert_eq!(ctx.memory.read::<[u8; 16]>(stat + 48), IID_ISTREAM);
+    assert_ne!(ctx.memory.read::<u64>(stat + 16), 0, "mtime from file info");
 
-    // Blocker #5: SetSize truncates/resizes while preserving seek position.
+    // SetSize truncates/resizes while preserving seek position.
     assert_eq!(FileStream::Seek(&mut ctx, stm, 5, 0, pos), S_OK);
     assert_eq!(FileStream::SetSize(&mut ctx, stm, 8), S_OK);
     assert_eq!(FileStream::Seek(&mut ctx, stm, 0, 1, pos), S_OK);
@@ -118,16 +131,19 @@ fn run_istream_tests() {
     assert_eq!(FileStream::Stat(&mut ctx, stm, stat, 1), S_OK);
     assert_eq!(ctx.memory.read::<u64>(stat + 8), 8);
 
-    // Blocker #4: CopyTo handles cb == 0 with NULL destination, rejects non-zero NULL, and copies.
+    // L39: CopyTo with NULL dest zeroes counts and returns S_OK even for cb > 0 (Wine shcore/main.c).
+    crate::guest::write_bytes(&mut ctx.memory, cnt64_r, &0xdead_beefu64.to_le_bytes());
+    crate::guest::write_bytes(&mut ctx.memory, cnt64_w, &0xdead_beefu64.to_le_bytes());
     assert_eq!(
-        FileStream::CopyTo(&mut ctx, stm, 0, 0, cnt64_r, cnt64_w),
+        FileStream::CopyTo(&mut ctx, stm, 0, 8, cnt64_r, cnt64_w),
         S_OK
     );
     assert_eq!(ctx.memory.read::<u64>(cnt64_r), 0);
     assert_eq!(ctx.memory.read::<u64>(cnt64_w), 0);
+    // L39: Seek failure returns HRESULT_FROM_WIN32(GetLastError()) (ERROR_NEGATIVE_SEEK = 131).
     assert_eq!(
-        FileStream::CopyTo(&mut ctx, stm, 0, 8, cnt64_r, cnt64_w),
-        STG_E_INVALIDPOINTER
+        FileStream::Seek(&mut ctx, stm, (-10i64) as u64, 0, 0),
+        0x8007_0083
     );
     assert_eq!(FileStream::Seek(&mut ctx, stm, 0, 20, 0), E_INVALIDARG);
     crate::guest::write_bytes(&mut ctx.memory, path_a2, b"stream_copy.bin\0");
@@ -149,17 +165,68 @@ fn run_istream_tests() {
     assert_eq!(&ctx.memory.read::<[u8; 8]>(buf), b"hello st");
     assert_eq!(FileStream::Release(&mut ctx, stm2), 0);
 
+    // L10: CopyTo stops immediately on a short write from the destination IStream and reports
+    // true read and written counts (Wine: dlls/shcore/main.c filestream_CopyTo).
+    let path_big = 0x20c0;
+    crate::guest::write_bytes(&mut ctx.memory, path_big, b"big_src.bin\0");
+    std::fs::write(dir.join("big_src.bin"), vec![b'A'; 2500]).unwrap();
+    assert_eq!(
+        SHCreateStreamOnFileA(&mut ctx, path_big, STGM_READ, stm_out2),
+        S_OK
+    );
+    let big_stm = ctx.memory.read::<u32>(stm_out2);
+    static WRITE_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    WRITE_CALLS.store(0, Ordering::Relaxed);
+    let fake_vtbl = 0x2700u32;
+    let fake_dst = 0x2780u32;
+    ctx.memory.write::<u32>(fake_dst, fake_vtbl);
+    ctx.memory
+        .write::<u32>(fake_vtbl + 4 * 4, crate::test_util::CALLBACK_4);
+    crate::test_util::ON_CALLBACK.with(|c| {
+        *c.borrow_mut() = Some(Box::new(|ctx: &mut runtime::Context, target, a| {
+            assert_eq!(target, crate::test_util::CALLBACK_4);
+            WRITE_CALLS.fetch_add(1, Ordering::Relaxed);
+            let pcb_written = a[3];
+            if pcb_written != 0 {
+                ctx.memory.write::<u32>(pcb_written, 300);
+            }
+            ctx.cpu.regs.eax = S_OK;
+        }));
+    });
+    assert_eq!(
+        FileStream::CopyTo(&mut ctx, big_stm, fake_dst, 2500, cnt64_r, cnt64_w),
+        S_OK
+    );
+    crate::test_util::ON_CALLBACK.with(|c| {
+        *c.borrow_mut() = None;
+    });
+    assert_eq!(
+        WRITE_CALLS.load(Ordering::Relaxed),
+        1,
+        "CopyTo must stop after the first short write"
+    );
+    assert_eq!(ctx.memory.read::<u64>(cnt64_r), 1024);
+    assert_eq!(ctx.memory.read::<u64>(cnt64_w), 300);
+    assert_eq!(FileStream::Release(&mut ctx, big_stm), 0);
+
     assert_eq!(FileStream::AddRef(&mut ctx, stm), 2);
     assert_eq!(FileStream::Release(&mut ctx, stm), 1);
     assert_eq!(FileStream::Release(&mut ctx, stm), 0);
 
-    // Blocker #5: SetSize on STGM_READ stream must return STG_E_ACCESSDENIED.
+    // L39: SetSize on STGM_READ returns S_OK without truncating (Wine shcore/main.c).
     assert_eq!(
         SHCreateStreamOnFileA(&mut ctx, path_a, STGM_READ, stm_out),
         S_OK
     );
     let rstm = ctx.memory.read::<u32>(stm_out);
-    assert_eq!(FileStream::SetSize(&mut ctx, rstm, 4), STG_E_ACCESSDENIED);
+    assert_eq!(FileStream::SetSize(&mut ctx, rstm, 4), S_OK);
+    // L39: Read on bad/unreadable buffer returns S_FALSE (Wine filestream_Read).
+    crate::guest::write_bytes(&mut ctx.memory, cnt, &0x5555_5555u32.to_le_bytes());
+    assert_eq!(
+        FileStream::Read(&mut ctx, rstm, 0xffff_fff0, 4, cnt),
+        S_FALSE
+    );
+    assert_eq!(ctx.memory.read::<u32>(cnt), 0x5555_5555);
     assert_eq!(FileStream::Release(&mut ctx, rstm), 0);
 
     // SHCreateStreamOnFileEx with fCreate=true on existing file -> ERROR_FILE_EXISTS (0x80070050).
