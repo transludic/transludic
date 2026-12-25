@@ -152,6 +152,15 @@ pub fn second_run(stderr: &str, pipeline: &str) -> Option<(String, String)> {
 /// The largest loop, in IR instructions, that may be copied (`separate_loops`).
 const VERSIONED_LOOP: usize = 128;
 
+/// Minimum accesses to a hoistable read-only fixed address in one loop trip (`separate_loops`):
+/// skips single-load cleanup tails and non-unit fallback loops while keeping unrolled repeated
+/// loads and all hoistable fixed-address stores.
+const VERSIONED_MIN_HITS: usize = 2;
+
+/// Maximum loops versioned per function (`separate_loops`), ranked by hoistable fixed-address
+/// accesses, so functions with unrolled loops and cleanup tails bound code growth.
+const VERSIONED_PER_FN: usize = 2;
+
 /// Every guest address is an offset from `%mem`, one object to LLVM, so its loop access
 /// analysis never compares two of them at run time: a loop that sums into `*result` stores it
 /// on every trip in case it lies in the arrays read. In `ir`, optimized text, find the inner
@@ -159,11 +168,16 @@ const VERSIONED_LOOP: usize = 128;
 /// in them a base of its own (`llvm.ptr.annotation`, which says nothing about aliasing) and
 /// return the text for `VERSION_PASSES`. LLVM takes a loop only while its one exit is on the back
 /// edge, so this is the text before break-crit-edges and sink. A chosen loop
-/// - is one block of at most `VERSIONED_LOOP` instructions, not left over by the vectorizer,
-/// - has a fixed address whose every other possible alias in the loop has another root, and
+/// - is one block of at most `VERSIONED_LOOP` instructions, not left over by the vectorizer or
+///   an earlier loop-versioning pass,
+/// - has at least one loop-varying load (excluding write-only initialization and zero-stream
+///   scalar loops),
+/// - has a fixed address (stored to, or accessed at least `VERSIONED_MIN_HITS` times) whose
+///   every other possible alias in the loop has another root, and
 /// - calls nothing and has no volatile or atomic access, which LLVM would refuse anyway.
 ///
-/// The other loops are marked, so that sharing a root with a chosen one doesn't copy them.
+/// At most `VERSIONED_PER_FN` loops are chosen per function; the other loops are marked, so that
+/// sharing a root with a chosen one doesn't copy them.
 pub fn separate_loops(ir: &str) -> Option<String> {
     let lines: Vec<&str> = ir.lines().collect();
     let mut edits: HashMap<usize, String> = HashMap::new();
@@ -183,8 +197,24 @@ pub fn separate_loops(ir: &str) -> Option<String> {
     let mut tail = format!("!{no} = !{{!\"llvm.loop.licm_versioning.disable\"}}\n");
     for line in marks {
         id += 1;
-        edits.insert(line, format!("{}, !llvm.loop !{id}", lines[line]));
-        tail += &format!("!{id} = distinct !{{!{id}, !{no}}}\n");
+        if let Some((before, rest)) = lines[line].split_once("!llvm.loop !") {
+            let old = name(rest);
+            let after = &rest[old.len()..];
+            let pat = format!("\n!{old} = ");
+            let extra = ir
+                .split_once(&pat)
+                .and_then(|(_, t)| t.lines().next())
+                .and_then(|t| t.split_once('{'))
+                .and_then(|(_, t)| t.strip_suffix('}'))
+                .and_then(|t| t.split_once(','))
+                .map_or("", |(_, rest)| rest);
+            edits.insert(line, format!("{before}!llvm.loop !{id}{after}"));
+            let comma = if extra.is_empty() { "" } else { "," };
+            tail += &format!("!{id} = distinct !{{!{id}{comma}{extra}, !{no}}}\n");
+        } else {
+            edits.insert(line, format!("{}, !llvm.loop !{id}", lines[line]));
+            tail += &format!("!{id} = distinct !{{!{id}, !{no}}}\n");
+        }
     }
     let mut out = String::with_capacity(ir.len() + 4096);
     for (i, line) in lines.iter().enumerate() {
@@ -240,8 +270,7 @@ fn separate_function<'a>(
         }
         p = name(base);
     };
-    let mut chosen: Vec<usize> = Vec::new();
-    let mut taken = Vec::new();
+    let mut candidates: Vec<(usize, usize, Vec<usize>)> = Vec::new();
     let mut back = Vec::new();
     let mut keys: HashMap<usize, String> = HashMap::new();
     for (k, &(label, at)) in blocks.iter().enumerate() {
@@ -260,7 +289,7 @@ fn separate_function<'a>(
                     |r: &str| ir.contains(&format!("\n!{r} = !{{!\"llvm.loop.isvectorized\""));
                 node.is_none_or(|t| t.trim_end_matches('}').split(", !").skip(1).any(known))
             });
-            if !own || end - at > VERSIONED_LOOP || vectorized {
+            if !own || label.ends_with(".lver.orig") || end - at > VERSIONED_LOOP || vectorized {
                 return None;
             }
             let mut accesses = Vec::new();
@@ -283,6 +312,12 @@ fn separate_function<'a>(
             Some(accesses)
         };
         let Some(accesses) = take() else { continue };
+        let has_var_load = accesses
+            .iter()
+            .any(|a| !a.1 && defs.get(a.0).is_some_and(|&d| looped(d)));
+        if !has_var_load {
+            continue;
+        }
         let mut key = |g: usize| {
             let k = keys.entry(g).or_insert_with(|| {
                 let index = text(g).rsplit_once(", i64 ").map_or("", |(_, i)| name(i));
@@ -290,24 +325,39 @@ fn separate_function<'a>(
             });
             k.clone()
         };
-        let mut useful = false;
+        let mut score = 0usize;
         for &(p, ..) in accesses
             .iter()
             .filter(|a| !defs.get(a.0).is_some_and(|&d| looped(d)))
         {
+            let hits = accesses.iter().filter(|a| a.0 == p).count();
+            let p_store = accesses.iter().any(|b| b.0 == p && b.1);
+            if !p_store && hits < VERSIONED_MIN_HITS {
+                continue;
+            }
             let own = key(root(p).unwrap());
             let others = || accesses.iter().filter(|a| a.0 != p);
-            let apart = others()
-                .all(|a| key(a.2) != own || !(a.1 || accesses.iter().any(|b| b.0 == p && b.1)));
-            useful |= apart && others().next().is_some();
+            let apart = others().all(|a| key(a.2) != own || !(a.1 || p_store));
+            if apart && others().next().is_some() {
+                score = score.max(hits);
+            }
         }
-        if useful {
-            chosen.extend(accesses.iter().map(|a| a.2));
-            taken.push(label);
+        if score > 0 {
+            candidates.push((score, end, accesses.iter().map(|a| a.2).collect()));
         }
     }
-    if chosen.is_empty() {
+    if candidates.is_empty() {
         return;
+    }
+    if candidates.len() > VERSIONED_PER_FN {
+        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        candidates.truncate(VERSIONED_PER_FN);
+    }
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut taken_ends: HashSet<usize> = HashSet::new();
+    for (_, end, roots) in candidates {
+        chosen.extend(roots);
+        taken_ends.insert(end);
     }
     let mut bases: Vec<&String> = Vec::new();
     chosen.sort();
@@ -340,9 +390,7 @@ fn separate_function<'a>(
         format!("{first}\n{calls}")
     };
     edits.insert(entry, first);
-    let free =
-        |i: &usize| !lines[*i].contains("!llvm.loop") && !targets(*i).any(|t| taken.contains(&t));
-    marks.extend(back.into_iter().filter(free));
+    marks.extend(back.into_iter().filter(|i| !taken_ends.contains(i)));
 }
 
 /// What the index of an address adds a constant to, by name: elements of one array under one
@@ -562,8 +610,16 @@ impl Config {
             self.version.as_bytes(),
         ];
         let limit = VERSIONED_LOOP.to_le_bytes();
+        let min_hits = VERSIONED_MIN_HITS.to_le_bytes();
+        let per_fn = VERSIONED_PER_FN.to_le_bytes();
         if is_x86_64(&self.opt_args[0]) {
-            parts.extend([VERSION_PASSES.as_bytes(), &limit]);
+            parts.extend([
+                VERSION_PASSES.as_bytes(),
+                &limit,
+                &min_hits,
+                &per_fn,
+                b"lv3",
+            ]);
         }
         hash128(&parts)
     }

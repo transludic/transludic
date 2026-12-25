@@ -3,12 +3,14 @@
 //! guest's 4 GB are a mapping of their own. Expected values: `model`, the loop's accesses one
 //! after the other with 32-bit addresses (Intel SDM vol. 1 3.3.7).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use iced_x86::code_asm::*;
 use runtime::{CPU, Context, Memory};
 
-use crate::tests_tcexec_fns::{CODE, DATA, DONE, STACK, b, load, lower_leaf, stubs};
+use crate::tests_tcexec_fns::{
+    CODE, DATA, DONE, STACK, assemble, b, blocks_of, load, lower_leaf, stubs,
+};
 use crate::tests_tcexec_opt::build::separate_loops;
 use crate::tests_tcexec_rep::optimized;
 use crate::tests_tcexec_x87wrap::Guest;
@@ -75,14 +77,192 @@ fn the_loops_that_get_bases() {
     // Elements of the same array: a constant apart is the same root.
     let array = plain.replace("zext i32 %r to", "zext i32 %i to");
     assert_eq!(separate_loops(&array), None);
+    // Already-versioned fallback loop.
+    let orig = plain.replace("b1", "b1.lver.orig");
+    assert_eq!(separate_loops(&orig), None);
+    // Single access to the fixed address (read-only scalar load, not unrolled or RMW).
+    let single_load = plain
+        .replace("  %s = load i32, ptr %rp, align 1\n", "")
+        .replace(
+            "%t = add i32 %s, %x",
+            "%s = load i32, ptr %rp, align 1\n  %t = add i32 %s, %x",
+        )
+        .replace(
+            "store i32 %t, ptr %rp, align 1",
+            "store i32 %t, ptr %ip, align 1",
+        );
+    assert_eq!(separate_loops(&single_load), None);
+    // Write-only loop with no loop-varying load (initialization loop).
+    let write_only = plain
+        .replace("  %x = load i32, ptr %ip, align 1\n", "")
+        .replace(
+            "%t = add i32 %s, %x",
+            "%t = add i32 %s, 1\n  store i32 %t, ptr %ip, align 1",
+        );
+    assert_eq!(separate_loops(&write_only), None);
+    // An unchosen loop that exits into a chosen loop, and one that already carries `!llvm.loop`,
+    // must both receive `llvm.loop.licm_versioning.disable`.
+    let big_body = "  %q = add i32 %j, 1\n".repeat(130);
+    let multi = format!(
+        "define i64 @t_1000(ptr %st, ptr %mem, i32 %pc_in) {{
+entry:
+  %r = load i32, ptr %st, align 4
+  %ra = zext i32 %r to i64
+  %rp = getelementptr i8, ptr %mem, i64 %ra
+  br label %big
+
+big:                                              ; preds = %big, %entry
+  %j = phi i32 [ 9, %entry ], [ %j2, %big ]
+{big_body}  %j2 = add i32 %j, -1
+  %jc = icmp eq i32 %j2, 0
+  br i1 %jc, label %b1, label %big
+
+b1:                                               ; preds = %b1, %big
+  %i = phi i32 [ %r, %big ], [ %i2, %b1 ]
+  %n = phi i32 [ 9, %big ], [ %n2, %b1 ]
+  %i2 = add i32 %i, 4
+  %ia = zext i32 %i to i64
+  %ip = getelementptr i8, ptr %mem, i64 %ia
+  %x = load i32, ptr %ip, align 1
+  %s = load i32, ptr %rp, align 1
+  %t = add i32 %s, %x
+  store i32 %t, ptr %rp, align 1
+  %n2 = add i32 %n, -1
+  %c = icmp eq i32 %n2, 0
+  br i1 %c, label %epil, label %b1
+
+epil:                                             ; preds = %epil, %b1
+  %k = phi i32 [ 3, %b1 ], [ %k2, %epil ]
+  %k2 = add i32 %k, -1
+  %kc = icmp eq i32 %k2, 0
+  br i1 %kc, label %b2, label %epil, !llvm.loop !1
+
+b2:                                               ; preds = %epil
+  ret i64 0
+}}
+!1 = distinct !{{!1, !2}}
+!2 = !{{!\"llvm.loop.isvectorized\", i32 1}}
+"
+    );
+    let out = separate_loops(&multi).expect("multi-loop module");
+    let big_br = out
+        .lines()
+        .find(|l| l.contains("label %b1, label %big"))
+        .unwrap();
+    assert!(
+        big_br.contains("!llvm.loop !"),
+        "big loop not disabled:\n{out}"
+    );
+    let epil_br = out
+        .lines()
+        .find(|l| l.contains("label %b2, label %epil"))
+        .unwrap();
+    assert!(
+        !epil_br.contains("!llvm.loop !1"),
+        "epil kept old loop md:\n{out}"
+    );
+    let epil_id = epil_br.split("!llvm.loop !").nth(1).unwrap().trim();
+    let epil_md = out
+        .lines()
+        .find(|l| l.starts_with(&format!("!{epil_id} = ")))
+        .unwrap();
+    assert!(
+        epil_md.contains("!2"),
+        "lost existing loop metadata:\n{out}"
+    );
+    assert!(
+        out.contains("llvm.loop.licm_versioning.disable"),
+        "missing disable metadata:\n{out}"
+    );
+    let b1_br = out
+        .lines()
+        .find(|l| l.contains("label %epil, label %b1"))
+        .unwrap();
+    assert!(
+        !b1_br.contains("!llvm.loop"),
+        "chosen loop was disabled:\n{out}"
+    );
+    // At most VERSIONED_PER_FN (2) loops per function, keeping the highest-hit loops.
+    let three = "define i64 @t_1000(ptr %st, ptr %mem, i32 %pc_in) {
+entry:
+  %r = load i32, ptr %st, align 4
+  %ra = zext i32 %r to i64
+  %rp = getelementptr i8, ptr %mem, i64 %ra
+  br label %l1
+
+l1:                                               ; preds = %l1, %entry
+  %i1 = phi i32 [ %r, %entry ], [ %i1n, %l1 ]
+  %i1n = add i32 %i1, 4
+  %a1 = zext i32 %i1 to i64
+  %p1 = getelementptr i8, ptr %mem, i64 %a1
+  %x1 = load i32, ptr %p1, align 1
+  store i32 %x1, ptr %rp, align 1
+  %c1 = icmp eq i32 %i1n, 0
+  br i1 %c1, label %l2, label %l1
+
+l2:                                               ; preds = %l2, %l1
+  %i2 = phi i32 [ %r, %l1 ], [ %i2n, %l2 ]
+  %i2n = add i32 %i2, 4
+  %a2 = zext i32 %i2 to i64
+  %p2 = getelementptr i8, ptr %mem, i64 %a2
+  %x2 = load i32, ptr %p2, align 1
+  %s2 = load i32, ptr %rp, align 1
+  %t2 = add i32 %s2, %x2
+  store i32 %t2, ptr %rp, align 1
+  %c2 = icmp eq i32 %i2n, 0
+  br i1 %c2, label %l3, label %l2
+
+l3:                                               ; preds = %l3, %l2
+  %i3 = phi i32 [ %r, %l2 ], [ %i3n, %l3 ]
+  %i3n = add i32 %i3, 4
+  %a3 = zext i32 %i3 to i64
+  %p3 = getelementptr i8, ptr %mem, i64 %a3
+  %x3 = load i32, ptr %p3, align 1
+  %s3 = load i32, ptr %rp, align 1
+  %t3 = add i32 %s3, %x3
+  store i32 %t3, ptr %rp, align 1
+  %c3 = icmp eq i32 %i3n, 0
+  br i1 %c3, label %done, label %l3
+
+done:                                             ; preds = %l3
+  ret i64 0
+}
+";
+    let out = separate_loops(three).expect("three-loop module");
+    let l1_br = out
+        .lines()
+        .find(|l| l.contains("label %l2, label %l1"))
+        .unwrap();
+    let l2_br = out
+        .lines()
+        .find(|l| l.contains("label %l3, label %l2"))
+        .unwrap();
+    let l3_br = out
+        .lines()
+        .find(|l| l.contains("label %done, label %l3"))
+        .unwrap();
+    assert!(
+        l1_br.contains("!llvm.loop !"),
+        "lowest-hit loop not disabled:\n{out}"
+    );
+    assert!(
+        !l2_br.contains("!llvm.loop"),
+        "l2 unexpectedly disabled:\n{out}"
+    );
+    assert!(
+        !l3_br.contains("!llvm.loop"),
+        "l3 unexpectedly disabled:\n{out}"
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Shape {
     /// `[ebx] += [esi] * [edi]`.
     Sum,
-    /// `[esi] += [ebx] * [edi]`.
+    /// `[esi + k] += [ebx] * [edi + k]` for two elements (repeated invariant load).
     Scale,
+    /// `[esi] += [ebx] * [edi]` (single read-only invariant load: near miss, not versioned).
+    Single,
     /// `[esi] += [ebx] * [edi]` for four floats at a time, on the x87 stack.
     Row,
     /// `[ebx] -= [esi] * [edi]` while the trips are below `[ebp]`.
@@ -94,15 +274,29 @@ fn body(shape: Shape, step: Option<i32>) -> crate::tests_exec::Asm {
     b(move |a| {
         let mut again = a.create_label();
         a.set_label(&mut again)?;
-        if shape != Shape::Row {
-            let from = if shape == Shape::Scale { ebx } else { esi };
-            a.mov(eax, dword_ptr(from))?;
-            a.imul_2(eax, dword_ptr(edi))?;
-        }
         match shape {
-            Shape::Sum => a.add(dword_ptr(ebx), eax)?,
-            Shape::Scale => a.add(dword_ptr(esi), eax)?,
-            Shape::Bound => a.sub(dword_ptr(ebx), eax)?,
+            Shape::Sum => {
+                a.mov(eax, dword_ptr(esi))?;
+                a.imul_2(eax, dword_ptr(edi))?;
+                a.add(dword_ptr(ebx), eax)?;
+            }
+            Shape::Scale => {
+                for k in [0, 4] {
+                    a.mov(eax, dword_ptr(ebx))?;
+                    a.imul_2(eax, dword_ptr(edi + k))?;
+                    a.add(dword_ptr(esi + k), eax)?;
+                }
+            }
+            Shape::Single => {
+                a.mov(eax, dword_ptr(ebx))?;
+                a.imul_2(eax, dword_ptr(edi))?;
+                a.add(dword_ptr(esi), eax)?;
+            }
+            Shape::Bound => {
+                a.mov(eax, dword_ptr(esi))?;
+                a.imul_2(eax, dword_ptr(edi))?;
+                a.sub(dword_ptr(ebx), eax)?;
+            }
             Shape::Row => {
                 for k in [0, 4, 8, 12] {
                     a.fld(dword_ptr(ebx))?;
@@ -196,20 +390,33 @@ fn model(guest: &Guest, c: &Case) -> [u32; 3] {
     let [mut x, mut y, r, bound] = c.at;
     let mut trip = 0;
     loop {
-        if c.shape == Shape::Row {
-            let float = |at: u32| f64::from(f32::from_bits(read(at)));
-            for k in [0, 4, 8, 12] {
-                let (x, y) = (x.wrapping_add(k), y.wrapping_add(k));
-                write(x, ((float(r) * float(y) + float(x)) as f32).to_bits());
-            }
-        }
-        let from = if c.shape == Shape::Scale { r } else { x };
-        let product = read(from).wrapping_mul(read(y));
         match c.shape {
-            Shape::Sum => write(r, read(r).wrapping_add(product)),
-            Shape::Scale => write(x, read(x).wrapping_add(product)),
-            Shape::Bound => write(r, read(r).wrapping_sub(product)),
-            Shape::Row => {}
+            Shape::Sum => {
+                let product = read(x).wrapping_mul(read(y));
+                write(r, read(r).wrapping_add(product));
+            }
+            Shape::Scale => {
+                for k in [0, 4] {
+                    let (x, y) = (x.wrapping_add(k), y.wrapping_add(k));
+                    let product = read(r).wrapping_mul(read(y));
+                    write(x, read(x).wrapping_add(product));
+                }
+            }
+            Shape::Single => {
+                let product = read(r).wrapping_mul(read(y));
+                write(x, read(x).wrapping_add(product));
+            }
+            Shape::Bound => {
+                let product = read(x).wrapping_mul(read(y));
+                write(r, read(r).wrapping_sub(product));
+            }
+            Shape::Row => {
+                let float = |at: u32| f64::from(f32::from_bits(read(at)));
+                for k in [0, 4, 8, 12] {
+                    let (x, y) = (x.wrapping_add(k), y.wrapping_add(k));
+                    write(x, ((float(r) * float(y) + float(x)) as f32).to_bits());
+                }
+            }
         }
         (x, y) = (x.wrapping_add(c.step), y.wrapping_add(c.step));
         trip += 1;
@@ -241,28 +448,49 @@ fn versioned_loops_match_the_plain_ones() {
         (Shape::Sum, Some(4)),
         (Shape::Sum, Some(-8)),
         (Shape::Sum, None),
-        (Shape::Scale, Some(4)),
+        (Shape::Scale, Some(8)),
         (Shape::Scale, None),
         (Shape::Scale, Some(-8)),
-        (Shape::Row, Some(16)),
+        (Shape::Single, Some(-8)),
+        (Shape::Row, Some(32)),
         (Shape::Bound, Some(4)),
     ];
     for (shape, step) in forms {
-        let region = lower_leaf(CODE, body(shape, step));
+        let asm = body(shape, step);
+        let code = assemble(&asm, CODE, NAME);
+        let region = lower_leaf(CODE, asm);
+        let depths = (shape == Shape::Row).then(|| {
+            let d = tc::x87_test_plan(
+                CODE,
+                &blocks_of(&code, CODE, &[]),
+                &Default::default(),
+                region.blocks.iter().map(|b| b.pc),
+            )
+            .expect("x87 plan for Row");
+            HashMap::from([(CODE, d)])
+        });
         // With the target's name LLVM's vectorizers run, as in the build.
         let target = if cfg!(target_arch = "x86_64") {
             "target triple = \"x86_64-unknown-linux-gnu\"\n"
         } else {
             ""
         };
-        let ll = format!("{target}{}", llvm::module_tc(&[&region], &|_| None));
+        let addresses = if shape == Shape::Row {
+            llvm::Addresses::Flat
+        } else {
+            llvm::Addresses::Wrapping
+        };
+        let ll = format!(
+            "{target}{}",
+            llvm::module_tc_addressed(&[&region], &|_| None, false, depths.as_ref(), addresses)
+        );
         let Some(text) = optimized(&ll, NAME) else {
             return;
         };
         let copies = text.matches(".lver.check:").count();
-        // The bound may change on every trip, so LLVM has no last address to check. The
-        // vectorizer makes a checked copy of its own of the other.
-        let none = shape == Shape::Bound || (shape, step) == (Shape::Scale, Some(4));
+        // The bound may change on every trip, so LLVM has no last address to check. Single has
+        // only one access to the fixed address (below VERSIONED_MIN_HITS), so it is not copied.
+        let none = matches!(shape, Shape::Bound | Shape::Single);
         if cfg!(target_arch = "x86_64") {
             assert_eq!(copies, usize::from(!none), "{shape:?} {step:?}:\n{text}");
             let pairs = text.contains("fmul <2 x double>") || text.contains("fmul <4 x double>");
