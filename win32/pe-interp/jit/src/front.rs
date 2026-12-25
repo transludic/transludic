@@ -592,11 +592,9 @@ impl Formed {
             // targets). A target another chunk or function has still reads them. Also a tail
             // jump through a pointer at entry ESP or into a Windows import.
             End::JmpInd
-                if self
-                    .jumps
-                    .get(&l.ip32())
-                    .is_some_and(|ts| ts.iter().all(|&t| self.block_of(t, 0).is_some()))
-                    || tail_jumps.contains(&l.ip32()) =>
+                if self.jumps.get(&l.ip32()).is_some_and(|ts| {
+                    !ts.is_empty() && ts.iter().all(|&t| self.block_of(t, 0).is_some())
+                }) || tail_jumps.contains(&l.ip32()) =>
             {
                 0
             }

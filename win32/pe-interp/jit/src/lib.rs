@@ -103,6 +103,8 @@ mod tests_lowered3;
 #[cfg(test)]
 mod tests_pc_scope;
 #[cfg(test)]
+mod tests_perf_fix1_p12;
+#[cfg(test)]
 mod tests_spin;
 #[cfg(test)]
 mod tests_spin_edges;
@@ -153,9 +155,9 @@ mod tests_tcexec_fastint;
 #[cfg(test)]
 mod tests_tcexec_fns;
 #[cfg(test)]
-mod tests_tcexec_frame;
-#[cfg(test)]
 mod tests_tcexec_fnsave_mmx;
+#[cfg(test)]
+mod tests_tcexec_frame;
 #[cfg(test)]
 mod tests_tcexec_fscale;
 #[cfg(test)]
@@ -294,9 +296,9 @@ mod tests_tcwasm;
 #[cfg(test)]
 mod tests_tso_fence;
 #[cfg(test)]
-mod tests_x87;
-#[cfg(test)]
 mod tests_vecpointer;
+#[cfg(test)]
+mod tests_x87;
 #[cfg(test)]
 mod tests_x87blockend;
 #[cfg(test)]
