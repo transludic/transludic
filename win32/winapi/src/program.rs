@@ -616,6 +616,11 @@ pub fn run(
         funcs,
     );
     crate::crash::set_context(&ctx);
+    // Register the first thread's per-thread attention word and termination hooks.
+    // SAFETY: `ctx` stays pinned on this stack frame until `run` returns.
+    let _attn = unsafe { runtime::interrupt::register_attention(ctx.thread_id, &ctx.attention) };
+    runtime::interrupt::set_terminate_hook(|ctx| kernel32::is_terminated(ctx.thread_id));
+    runtime::interrupt::set_on_terminated(|_| kernel32::stop_if_terminated());
     crate::stuck::start();
     runtime::interrupt::set_spin_hook(|| {
         crate::trace::note_spin();
@@ -632,6 +637,19 @@ pub fn run(
     // modules' code sections, executable allocations, and its configuration (interp.rs;
     // THESEUS_INTERP_HEAP=1 for code generated into heap memory, as StarCraft's Storm does).
     crate::interp::configure();
+    #[cfg(not(target_family = "wasm"))]
+    if max_call_depth() < u32::MAX
+        && !crate::ucdiff::active()
+        && host::env_var("TCIR_CHECKED_DEPTH").as_deref() != Some("1")
+        && runtime::interp_api::interp_enabled()
+    {
+        log::info!(
+            "THESEUS_MAX_DEPTH={}: routing native execution through checked interpreter path \
+             (build and run with TCIR_CHECKED_DEPTH=1 to run checked compiled code)",
+            max_call_depth()
+        );
+        runtime::interp_api::set_force(vec![], vec![(0, u32::MAX)], None);
+    }
     // (A module whose image isn't placed yet registers when it is: program::place_image.)
     let placed: Vec<&'static ModuleData> = all
         .iter()
@@ -688,7 +706,22 @@ pub fn run(
             .unwrap()
             .state = InitState::Ready;
     }
-    ctx.call_guest(Cont(Context::enter_func, exe.entry), &[]);
+    let entry = Cont(Context::enter_func, exe.entry);
+    #[cfg(not(target_family = "wasm"))]
+    {
+        if let Err(err) = host::stack::run_on_protected_stack(|| {
+            ctx.call_guest(entry, &[]);
+        }) {
+            log::warn!(
+                "protected host stack unavailable ({err}); routing through bounded interpreter"
+            );
+            runtime::interrupt::set_max_depth(runtime::interrupt::max_depth().min(200));
+            runtime::interp_api::set_force(vec![], vec![(0, u32::MAX)], None);
+            ctx.call_guest(entry, &[]);
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    ctx.call_guest(entry, &[]);
 }
 
 /// The program's modules are 64-bit code (tc --emit-builtins puts the call in `register`;

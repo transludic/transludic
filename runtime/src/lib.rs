@@ -284,6 +284,16 @@ impl Context {
             i = (i + 1) % self.recent.len();
             self.cont_pc = f.1;
             f = f.0(self);
+            if self.terminating {
+                break;
+            }
+            if self.in_attention && self.unwinding && {
+                let d = self.cpu.regs.esp.wrapping_sub(target_esp);
+                d > 0 && d < (4 << 20)
+            } {
+                self.redirect = f.1;
+                break;
+            }
         }
     }
 
@@ -292,6 +302,18 @@ impl Context {
     pub fn enter_func(&mut self) -> Cont {
         let pc = self.cont_pc;
         self.unwinding = false;
+        if self.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            let w = interrupt::serve_attention(self, pc);
+            if w != 0 {
+                let (kind, target) = crate::exit_kind::unpack(w);
+                if kind == crate::exit_kind::EXIT_TERMINATE {
+                    self.terminating = true;
+                    interrupt::on_terminated(self);
+                    return Cont(Context::return_from_x86, target);
+                }
+                return self.indirect32(target);
+            }
+        }
         interrupt::serve(self);
         // A callback's trampoline (call32_x86 from a builtin) runs at its caller's depth, which
         // can be the bound, where translated functions refuse entry (Context::depth): the
@@ -301,6 +323,10 @@ impl Context {
         self.depth = depth.min(interrupt::max_depth().saturating_sub(1));
         let ret = self.dispatch(pc);
         self.depth = depth;
+        if self.terminating {
+            interrupt::on_terminated(self);
+            return Cont(Context::return_from_x86, ret);
+        }
         // A nested CRT call can temporarily change RC for another callee.
         // Observe it only after the outer guest dispatch has returned.
         if depth == 0 && !self.unwinding {

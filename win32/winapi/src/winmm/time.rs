@@ -151,7 +151,14 @@ fn start_interrupts(ctx: &Context) {
         }
         TIMER_THREAD.store(ctx.thread_id, Ordering::Relaxed);
         runtime::interrupt::set_handler(on_interrupt);
+        #[cfg(target_family = "wasm")]
         host::host().start_ticker(&runtime::interrupt::MAX_DEPTH, &DUE, GRACE_MS);
+        #[cfg(not(target_family = "wasm"))]
+        host::host().start_ticker_fn(
+            || runtime::interrupt::request_timer(TIMER_THREAD.load(Ordering::Relaxed)),
+            &DUE,
+            GRACE_MS,
+        );
     });
 }
 
@@ -438,6 +445,11 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
                     crate::kernel32::SetThreadPriority(ctx, me, was);
                 }
                 CURRENT.set(None);
+                // If the timer callback redirected (e.g. longjmp out of the callback), preserve
+                // its restored register state and return immediately so `serve_attention` unwinds.
+                if ctx.redirect != 0 {
+                    return true;
+                }
                 (ctx.cpu.regs, ctx.cpu.flags) = (regs, flags);
             }
         }

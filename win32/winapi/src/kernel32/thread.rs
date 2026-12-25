@@ -170,6 +170,7 @@ pub(super) fn terminate_other(handle: HANDLE, tid: u32, code: u32) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(tid);
     TERMINATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    runtime::interrupt::signal_thread(tid, runtime::interrupt::ATTN_TERMINATE);
     ENDED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -178,6 +179,18 @@ pub(super) fn terminate_other(handle: HANDLE, tid: u32, code: u32) {
     super::apc::drop_thread_apcs(tid);
     super::event::thread_terminated(tid);
     kernel32::thread_ended(handle, tid, code);
+}
+
+/// Fast check for `runtime::interrupt::set_terminate_hook`: whether thread `tid` was terminated
+/// by another thread and must unwind out of compiled frames.
+pub fn is_terminated(tid: u32) -> bool {
+    if TERMINATIONS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return false;
+    }
+    TERMINATED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&tid)
 }
 
 /// Tests: whether thread `tid` was terminated and hasn't stopped yet.
@@ -292,6 +305,9 @@ impl kernel32::State {
             crate::gil::thread_body(ticket, || {
                 let ctx = &mut *new_ctx;
                 crate::crash::set_context(ctx);
+                // SAFETY: `new_ctx` is heap-pinned in this thread body until `_attn` drops.
+                let _attn =
+                    unsafe { runtime::interrupt::register_attention(thread_id, &ctx.attention) };
                 bind_own_suspend(thread_id, count);
                 // Created suspended, or suspended by another thread since: it runs none of its
                 // code before its count is 0.
@@ -1085,7 +1101,7 @@ pub fn own_suspended() -> Option<bool> {
 #[win32_derive::dllexport]
 pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
     let hThread = real_thread_handle(ctx, hThread);
-    let (prev, own) = match kernel32::lock().objects.get_mut(hThread) {
+    let (prev, own, target_tid) = match kernel32::lock().objects.get_mut(hThread) {
         Some(Object::Process(p)) if p.thread => {
             let r = p
                 .state
@@ -1105,17 +1121,21 @@ pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
         }
         Some(Object::Thread(t)) => {
             let own = t.id == ctx.thread_id;
+            let tid = t.id;
             let Some(prev) = t.suspend_more(own) else {
                 kernel32::set_last_error(156); // ERROR_SIGNAL_REFUSED
                 return u32::MAX;
             };
-            (prev, own)
+            (prev, own, tid)
         }
         _ => {
             kernel32::set_last_error(6); // ERROR_INVALID_HANDLE (Wine: set_ntstatus, 1081)
             return u32::MAX;
         }
     };
+    if !own {
+        runtime::interrupt::signal_thread(target_tid, runtime::interrupt::ATTN_SUSPEND);
+    }
     if !own && crate::gil::parallel() {
         crate::faked::faked!(
             "kernel32",

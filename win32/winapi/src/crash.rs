@@ -340,6 +340,9 @@ pub fn install() {
     #[cfg(target_family = "wasm")]
     host::set_crash_context(crash_context);
 
+    #[cfg(target_os = "linux")]
+    install_fault_handler();
+
     let modules = runtime::coverage_modules();
     if modules.is_empty() {
         return;
@@ -631,30 +634,54 @@ pub fn guard_guest(mem: &Memory) {
     if r != 0 {
         log::warn!("guest memory guard: mprotect of the reserve before address 0 failed");
     }
-    // Distances from `base`, those below it modulo 2^64; on_segv reports them modulo 2^32.
+    // Distances from `base`, those below it modulo 2^64; on_fault reports them modulo 2^32.
     let below = |a: usize| a.wrapping_sub(base);
     *GUARD.lock().unwrap() = Some((
         base,
         vec![(from - base, to - base), (below(front), below(null))],
     ));
-    unsafe {
+    install_fault_handler();
+}
+
+/// Install process-wide `SA_SIGINFO | SA_ONSTACK` handlers for `SIGSEGV` and `SIGBUS` so host
+/// stack overflow (protected guest stacks) and guest-range faults are caught on each thread's
+/// `sigaltstack`.
+#[cfg(target_os = "linux")]
+pub fn install_fault_handler() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = on_segv as *const () as usize;
+        sa.sa_sigaction = on_fault as *const () as usize;
         sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-        let mut old: libc::sigaction = std::mem::zeroed();
-        libc::sigaction(libc::SIGSEGV, &sa, &mut old);
-        OLD_SEGV = Some(old);
-    }
+        let mut old_segv: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGSEGV, &sa, &mut old_segv);
+        OLD_SEGV = Some(old_segv);
+        let mut old_bus: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGBUS, &sa, &mut old_bus);
+        OLD_BUS = Some(old_bus);
+    });
 }
 
 #[cfg(target_os = "linux")]
 static GUARD: std::sync::Mutex<Option<(usize, Vec<(usize, usize)>)>> = std::sync::Mutex::new(None);
 #[cfg(target_os = "linux")]
 static mut OLD_SEGV: Option<libc::sigaction> = None;
+#[cfg(target_os = "linux")]
+static mut OLD_BUS: Option<libc::sigaction> = None;
 
 #[cfg(target_os = "linux")]
-extern "C" fn on_segv(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
+extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
     let at = unsafe { (*info).si_addr() } as usize;
+    // Check protected host stack guards FIRST, before guest memory modulo arithmetic: lock-free
+    // and async-signal-safe, reporting fatal host stack exhaustion via a fixed write(2).
+    if host::stack::is_host_stack_guard(at) {
+        const MSG: &[u8] =
+            b"THESEUS_FAIL {\"kind\":\"stack\",\"msg\":\"host stack overflow (guest recursion exhausted protected host stack)\"}\n";
+        unsafe {
+            let _ = libc::write(2, MSG.as_ptr() as *const libc::c_void, MSG.len());
+            libc::abort();
+        }
+    }
     let hit = GUARD.try_lock().ok().and_then(|g| {
         let (base, ranges) = g.as_ref()?;
         let off = at.wrapping_sub(*base);
@@ -672,9 +699,14 @@ extern "C" fn on_segv(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_v
         );
         unsafe { libc::abort() };
     }
-    // Not ours (e.g. std's stack overflow guard): the previous handler, as if we weren't here.
+    // Not ours: chain to the previous handler for this signal, as if we weren't here.
     unsafe {
-        match *(&raw const OLD_SEGV) {
+        let prev = if sig == libc::SIGBUS {
+            *(&raw const OLD_BUS)
+        } else {
+            *(&raw const OLD_SEGV)
+        };
+        match prev {
             Some(old) if old.sa_sigaction != libc::SIG_DFL && old.sa_sigaction != libc::SIG_IGN => {
                 if old.sa_flags & libc::SA_SIGINFO != 0 {
                     let f: extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void) =
@@ -686,7 +718,7 @@ extern "C" fn on_segv(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_v
                 }
             }
             _ => {
-                libc::signal(libc::SIGSEGV, libc::SIG_DFL);
+                libc::signal(sig, libc::SIG_DFL);
             }
         }
     }
