@@ -140,6 +140,28 @@ pub(super) fn gp_fault(ctx: &mut Context, i: &Instruction, code: u32, why: &str)
     None
 }
 
+/// One-time warning when SSE executes in the interpreter on an `x64` build whose executable was
+/// translated without `tc --sse` (`!crate::exe::has_sse()`). Execution continues as at 64f95f635.
+#[cfg(feature = "x64")]
+#[cold]
+#[inline(never)]
+fn note_sse_no_flag(i: &Instruction) {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u32>>> =
+        std::sync::Mutex::new(None);
+    let ip = i.ip32();
+    let first = SEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(std::collections::HashSet::new)
+        .insert(ip);
+    if first {
+        log::warn!(
+            "SSE {:?} at {ip:#x} in a program translated without tc --sse; running anyway",
+            i.mnemonic()
+        );
+    }
+}
+
 /// `#GP(0)` for a misaligned 16-byte SSE/SSE2/SSE3 or `FXSAVE`/`FXRSTOR` memory access.
 #[cold]
 #[inline(never)]
@@ -977,21 +999,12 @@ fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
             UNKNOWN,
         );
         #[cfg(feature = "x64")]
-        if !crate::exe::has_sse() {
-            return (
-                Flow::Jump(illegal(
-                    ctx,
-                    i,
-                    raises_ud(i).unwrap_or(
-                        "SSE in a program translated without tc --sse, whose cpuid shows none",
-                    ),
-                )),
-                UNKNOWN,
-            );
-        }
-        #[cfg(feature = "x64")]
         if let Some(why) = raises_ud(i) {
             return (Flow::Jump(illegal(ctx, i, why)), UNKNOWN);
+        }
+        #[cfg(feature = "x64")]
+        if !crate::exe::has_sse() {
+            note_sse_no_flag(i);
         }
         #[cfg(feature = "x64")]
         if i.pre.align16 {

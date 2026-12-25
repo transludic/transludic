@@ -1568,6 +1568,8 @@ mod tests_retfw_tc;
 mod tests_retro;
 #[cfg(test)]
 mod tests_smc;
+#[cfg(all(test, feature = "x64"))]
+mod tests_sse_no_flag;
 #[cfg(all(test, not(any(feature = "guest-fold", feature = "null_page_check"))))]
 mod tests_step;
 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
