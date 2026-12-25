@@ -3235,8 +3235,8 @@ impl<'a> Fe<'a> {
     }
 
     /// The SSE forms `supported` admits (`is_sse`), as the interpreter runs them (runtime
-    /// interp_isa.rs sse): no alignment check for movaps/movdqa, round to nearest whatever
-    /// MXCSR says (ldmxcsr is a no-op there).
+    /// interp_isa.rs sse): no alignment check for movaps/movdqa; compiled SSE rounds to nearest
+    /// while `ldmxcsr`/`stmxcsr` live in `cpu64.mxcsr`.
     fn sse(&mut self, i: &Instruction, addr: Option<V>) {
         use Mnemonic::*;
         let m = i.mnemonic();
@@ -4389,9 +4389,9 @@ impl<'a> Fe<'a> {
                 }
             }
             // irsimd: fxsave, fxrstor: the 512-byte image through the same helper (runtime
-            // fpu.rs Context::fxsave, fxrstor: x87, MMX, xmm0-7; MXCSR stored as 0x1f80, and
-            // fxrstor's reported when it asks for what the model ignores). fxrstor rewrites the
-            // xmm registers: what the front end holds of them goes.
+            // fpu.rs Context::fxsave, fxrstor: x87, MMX, xmm0-7, and MXCSR stored from / restored
+            // into `cpu64.mxcsr`). fxrstor rewrites the xmm registers: what the front end holds of
+            // them goes.
             Fxsave_m512byte => {
                 let a0 = a(self, 0);
                 if self.mmx_mode {

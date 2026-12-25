@@ -185,7 +185,7 @@ fn divide_error(
 /// The interrupt: flags, CS and IP pushed, IF and TF cleared, CS:IP from the IVT (Intel SDM
 /// INT n, real-address mode).
 fn interrupt(ctx: &mut Context, n: u8, next: u16) -> u16 {
-    push(ctx, 2, ctx.cpu.flags.bits());
+    push(ctx, 2, Flags::pushed_image(ctx.cpu.flags.bits()));
     push(ctx, 2, ctx.cpu.regs.cs as u32);
     push(ctx, 2, next as u32);
     ctx.cpu.flags = Flags::from_bits_retain(ctx.cpu.flags.bits() & !(IF | 1 << 8));

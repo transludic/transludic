@@ -131,7 +131,7 @@ impl FPU {
     /// plain.
     #[inline(always)]
     pub fn to_plain(&mut self) {
-        if !self.ring && !self.mmx_mode {
+        if !self.ring && !self.mmx_mode && self.mmx_dirty == 0 {
             return;
         }
         self.to_plain_slow();
@@ -168,8 +168,6 @@ impl FPU {
             }
             self.occupied = 0;
             self.ring = false;
-        } else if self.st_top > 8 {
-            self.st_top = 8;
         }
         self.mmx_dirty = 0;
     }
