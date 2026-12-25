@@ -164,3 +164,122 @@ fn drawdib_draw_copies_pixels_and_ignores_bi_size_image() {
         },
     );
 }
+
+#[test]
+fn drawdib_flags_update_and_per_axis_default_extents() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::drawdib_flags_update_and_per_axis_default_extents"
+        ),
+        || {
+            // Verify standard VFW flag values (DDF_BUFFER = 0x40, DDF_NOTKEYFRAME = 0x400).
+            assert_eq!(DDF_BUFFER, 0x0040);
+            assert_eq!(DDF_NOTKEYFRAME, 0x0400);
+            assert_ne!(DDF_BUFFER, DDF_SAME_HDC);
+
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+
+            let hdc = gdi32::CreateCompatibleDC(ctx, gdi32::HDC::null());
+            write_bmi32(ctx, BUF, 16, 12, 0, 0);
+            let dib =
+                gdi32::CreateDIBSection(ctx, hdc, Ptr::new(BUF), 0, Ptr::new(BUF + 0x100), 0, 0);
+            assert!(!dib.is_null());
+            gdi32::SelectObject(ctx, hdc, dib);
+            let dst_bits = ctx.memory.read::<u32>(BUF + 0x100);
+
+            let src_data = vec![0x55u8; 16 * 12 * 4];
+            assert!(crate::guest::write_bytes(
+                &mut ctx.memory,
+                SRC_BITS,
+                &src_data
+            ));
+            write_bmi32(ctx, SRC_BMI, 16, 6, 0, 0);
+
+            let hdd = DrawDibOpen(ctx);
+            assert_ne!(hdd, 0);
+
+            // Initial draw with DDF_BUFFER | DDF_NOTKEYFRAME.
+            let ff = vec![0xffu8; 16 * 12 * 4];
+            assert!(crate::guest::write_bytes(&mut ctx.memory, dst_bits, &ff));
+            assert!(DrawDibDraw(
+                ctx,
+                hdd,
+                hdc.to_raw(),
+                0,
+                0,
+                16,
+                6,
+                SRC_BMI,
+                SRC_BITS,
+                0,
+                0,
+                16,
+                6,
+                DDF_BUFFER | DDF_NOTKEYFRAME
+            ));
+
+            // Clear destination and repaint using DDF_UPDATE with zeroed extents and NULL
+            // lpbi/lpBits: must reuse saved extents without re-invoking DrawDibBegin.
+            assert!(crate::guest::write_bytes(&mut ctx.memory, dst_bits, &ff));
+            assert!(DrawDibDraw(
+                ctx,
+                hdd,
+                hdc.to_raw(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                DDF_UPDATE
+            ));
+            let out = crate::guest::bytes(&ctx.memory, dst_bits, 16 * 12 * 4).unwrap();
+            assert!(
+                out.get(..6 * 64)
+                    .is_some_and(|s| s.iter().all(|&b| b == 0xff)),
+                "DDF_UPDATE overwrote bottom rows"
+            );
+            assert!(
+                out.get(6 * 64..)
+                    .is_some_and(|s| s.iter().all(|&b| b == 0x55)),
+                "DDF_UPDATE did not reuse saved extents"
+            );
+
+            // Independent per-axis -1 extents: dxDst = -1 with explicit dyDst = 6,
+            // and explicit dxSrc = 8 with dySrc = -1.
+            assert!(crate::guest::write_bytes(&mut ctx.memory, dst_bits, &ff));
+            assert!(DrawDibDraw(
+                ctx,
+                hdd,
+                hdc.to_raw(),
+                0,
+                0,
+                -1,
+                6,
+                SRC_BMI,
+                SRC_BITS,
+                0,
+                0,
+                8,
+                -1,
+                0
+            ));
+            let out = crate::guest::bytes(&ctx.memory, dst_bits, 16 * 12 * 4).unwrap();
+            // Top-left pixel (row 11 in bottom-up storage, col 0) is drawn (0x55).
+            assert_eq!(out.get(11 * 64..11 * 64 + 4), Some(&[0x55; 4][..]));
+            // Top-right half (row 11, col 8) was not covered because dxDst resolved to dxSrc=8.
+            assert_eq!(
+                out.get(11 * 64 + 8 * 4..11 * 64 + 9 * 4),
+                Some(&[0xff; 4][..])
+            );
+
+            assert!(DrawDibClose(ctx, hdd));
+        },
+    );
+}

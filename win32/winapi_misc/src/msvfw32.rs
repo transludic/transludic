@@ -19,9 +19,9 @@ const DDF_UPDATE: u32 = 0x0002;
 const DDF_SAME_HDC: u32 = 0x0004;
 const DDF_SAME_DRAW: u32 = 0x0008;
 const DDF_DONTDRAW: u32 = 0x0010;
-const DDF_BUFFER: u32 = 0x0004;
-const DDF_NOTKEYFRAME: u32 = 0x0080;
+const DDF_BUFFER: u32 = 0x0040;
 const DDF_BACKGROUNDPAL: u32 = 0x0200;
+const DDF_NOTKEYFRAME: u32 = 0x0400;
 
 struct DrawDibEntry {
     begun: bool,
@@ -239,56 +239,84 @@ pub fn DrawDibDraw(
         | DDF_NOTKEYFRAME
         | DDF_UPDATE
         | DDF_DONTDRAW
-        | DDF_BACKGROUNDPAL;
+        | DDF_BACKGROUNDPAL
+        | DDF_BUFFER;
     if wFlags & !known != 0 {
         crate::faked::faked!(
             "msvfw32",
             "DrawDibDraw: unsupported DDF_* flags are ignored"
         );
     }
-    let (saved_lpbi, saved_bits, saved_hdc, saved_header, need_begin) = {
+    if wFlags & DDF_BACKGROUNDPAL != 0 {
+        crate::faked::faked!(
+            "msvfw32",
+            "DrawDibDraw: DDF_BACKGROUNDPAL palette realization is ignored"
+        );
+    }
+    let is_update = wFlags & DDF_UPDATE != 0;
+    let (saved_lpbi, saved_bits, saved_hdc, saved_header, eff_extents, need_begin) = {
         let table = drawdib_lock();
         let Some(entry) = table.entries.get(&hdd) else {
             return false;
         };
         let eff_lpbi = if lpbi != 0 { lpbi } else { entry.lpbi_addr };
-        let eff_hdc = if wFlags & DDF_SAME_HDC != 0 && entry.begun {
+        let eff_hdc = if (wFlags & DDF_SAME_HDC != 0 || (is_update && hdc == 0)) && entry.begun {
             entry.hdc
         } else {
             hdc
         };
-        let mut reopen = !entry.begun;
-        if !reopen && (wFlags & DDF_SAME_HDC == 0) && entry.hdc != eff_hdc {
-            reopen = true;
-        }
-        if !reopen && (wFlags & DDF_SAME_DRAW == 0) {
-            if entry.dx_src != dxSrc
-                || entry.dy_src != dySrc
-                || entry.dx_dst != dxDst
-                || entry.dy_dst != dyDst
+        if is_update && entry.begun {
+            (
+                eff_lpbi,
+                entry.last_bits,
+                eff_hdc,
+                entry.bi_header,
+                (entry.dx_src, entry.dy_src, entry.dx_dst, entry.dy_dst),
+                false,
+            )
+        } else {
+            let mut reopen = !entry.begun;
+            if !reopen && (wFlags & DDF_SAME_HDC == 0) && entry.hdc != eff_hdc {
+                reopen = true;
+            }
+            if !reopen
+                && (wFlags & DDF_SAME_DRAW == 0)
+                && (entry.dx_src != dxSrc
+                    || entry.dy_src != dySrc
+                    || entry.dx_dst != dxDst
+                    || entry.dy_dst != dyDst)
             {
                 reopen = true;
             }
+            (
+                eff_lpbi,
+                entry.last_bits,
+                eff_hdc,
+                entry.bi_header,
+                (dxSrc, dySrc, dxDst, dyDst),
+                reopen,
+            )
         }
-        (eff_lpbi, entry.last_bits, eff_hdc, entry.bi_header, reopen)
     };
+    let (eff_dx_src, eff_dy_src, eff_dx_dst, eff_dy_dst) = eff_extents;
     let Some(info) = read_dib_info(&ctx.memory, saved_lpbi) else {
         return false;
     };
     if !validate_dib_info(&info) {
         return false;
     }
-    let need_begin = need_begin || ((wFlags & DDF_SAME_DRAW == 0) && saved_header != info.raw);
+    let need_begin =
+        need_begin || (!is_update && (wFlags & DDF_SAME_DRAW == 0) && saved_header != info.raw);
     if need_begin
         && !DrawDibBegin(
-            ctx, hdd, saved_hdc, dxDst, dyDst, saved_lpbi, dxSrc, dySrc, 0,
+            ctx, hdd, saved_hdc, eff_dx_dst, eff_dy_dst, saved_lpbi, eff_dx_src, eff_dy_src, 0,
         )
     {
         return false;
     }
     let bits = if lpBits != 0 {
         lpBits
-    } else if wFlags & DDF_UPDATE != 0 && saved_bits != 0 {
+    } else if is_update && saved_bits != 0 {
         saved_bits
     } else {
         let Some(off) = info
@@ -308,16 +336,18 @@ pub fn DrawDibDraw(
     if wFlags & DDF_DONTDRAW != 0 {
         return true;
     }
-    let (dx_src, dy_src) = if dxSrc == -1 && dySrc == -1 {
-        (info.width, info.height)
+    let dx_src = if eff_dx_src == -1 {
+        info.width
     } else {
-        (dxSrc, dySrc)
+        eff_dx_src
     };
-    let (dx_dst, dy_dst) = if dxDst == -1 && dyDst == -1 {
-        (dx_src, dy_src)
+    let dy_src = if eff_dy_src == -1 {
+        info.height
     } else {
-        (dxDst, dyDst)
+        eff_dy_src
     };
+    let dx_dst = if eff_dx_dst == -1 { dx_src } else { eff_dx_dst };
+    let dy_dst = if eff_dy_dst == -1 { dy_src } else { eff_dy_dst };
     // DrawDibDraw's ySrc is top-down (as StretchBlt on a DIBSection in Wine's drawdib.c),
     // whereas StretchDIBits measures ySrc from the bottom for bottom-up DIBs (biHeight > 0).
     let dib_y_src = info.height.saturating_sub(ySrc.saturating_add(dy_src));
