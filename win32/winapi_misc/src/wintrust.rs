@@ -21,6 +21,7 @@ const ERROR_SUCCESS: u32 = 0;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_OUTOFMEMORY: u32 = 14;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+const TRUST_E_NO_SIGNER_CERT: u32 = 0x8009_6002;
 const TRUST_E_SUBJECT_FORM_UNKNOWN: u32 = 0x800b_0003;
 const TRUST_E_NOSIGNATURE: u32 = 0x800b_0100;
 
@@ -57,25 +58,13 @@ const CPD_DW_PROV_FLAGS: u32 = 108;
 const CPD_DW_FINAL_ERROR: u32 = 112;
 const CPD_P_SIG_SETTINGS: u32 = 132;
 
-// CRYPT_PROVIDER_SGNR, CRYPT_PROVIDER_CERT, CERT_CONTEXT, CERT_INFO (32-bit; Wine:
-// include/wintrust.h, include/wincrypt.h).
+// CRYPT_PROVIDER_SGNR, CRYPT_PROVIDER_CERT (32-bit; Wine: include/wintrust.h).
 const CRYPT_PROVIDER_SGNR_SIZE: u32 = 44;
-const CPS_CB_STRUCT: u32 = 0;
 const CPS_CS_CERT_CHAIN: u32 = 12;
 const CPS_PAS_CERT_CHAIN: u32 = 16;
 const CPS_CS_COUNTER_SIGNERS: u32 = 32;
 const CPS_PAS_COUNTER_SIGNERS: u32 = 36;
 const CRYPT_PROVIDER_CERT_SIZE: u32 = 60;
-const CPC_CB_STRUCT: u32 = 0;
-const CPC_P_CERT: u32 = 4;
-const CERT_CONTEXT_SIZE: u32 = 20;
-const CERT_INFO_SIZE: u32 = 112;
-const X509_ASN_ENCODING: u32 = 1;
-const STATE_BLOCK_SIZE: u32 = CRYPT_PROVIDER_DATA_SIZE
-    + CRYPT_PROVIDER_SGNR_SIZE
-    + CRYPT_PROVIDER_CERT_SIZE
-    + CERT_CONTEXT_SIZE
-    + CERT_INFO_SIZE;
 
 /// CRYPT_PROVIDER_DATA allocations handed out in `WINTRUST_DATA.hWVTStateData` by
 /// `WTD_STATEACTION_VERIFY` and freed on `WTD_STATEACTION_CLOSE`.
@@ -91,10 +80,8 @@ fn write_u32(mem: &mut runtime::Memory, addr: u32, value: u32) -> bool {
     crate::guest::write_bytes(mem, addr, &value.to_le_bytes())
 }
 
-/// Allocate and populate a `CRYPT_PROVIDER_DATA` (with trailing room for a synthetic
-/// `CRYPT_PROVIDER_SGNR` + `CRYPT_PROVIDER_CERT` + `CERT_CONTEXT` + `CERT_INFO` when the file is
-/// trusted) for `WTD_STATEACTION_VERIFY`, storing its guest pointer into
-/// `ActionData.hWVTStateData`.
+/// Allocate and populate a `CRYPT_PROVIDER_DATA` for `WTD_STATEACTION_VERIFY`, storing its guest
+/// pointer into `ActionData.hWVTStateData`.
 // Wine: dlls/wintrust/wintrust_main.c WINTRUST_AllocateProviderData, WINTRUST_DefaultVerify
 // (returns ERROR_OUTOFMEMORY when allocation fails).
 fn alloc_state_data(
@@ -115,7 +102,7 @@ fn alloc_state_data(
         ctx,
         heap,
         crate::kernel32::HEAP_FLAGS::ZERO_MEMORY,
-        STATE_BLOCK_SIZE,
+        CRYPT_PROVIDER_DATA_SIZE,
     );
     if ptr == 0 {
         return Err(ERROR_OUTOFMEMORY);
@@ -164,55 +151,6 @@ fn alloc_state_data(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(ptr);
     Ok(Some(ptr))
-}
-
-/// Populate one signer and one leaf certificate entry inside a `STATE_BLOCK_SIZE` allocation so
-/// callers calling `WTHelperGetProvSignerFromChain` / `WTHelperGetProvCertFromChain` after a
-/// trusted `WTD_STATEACTION_VERIFY` receive valid structures instead of NULL.
-// Wine: dlls/wintrust/softpub.c WINTRUST_SaveSigner, WINTRUST_VerifySigner
-fn populate_synthetic_signer(ctx: &mut Context, state_ptr: u32) {
-    crate::faked::faked!(
-        "wintrust",
-        "WinVerifyTrust(WTD_STATEACTION_VERIFY): synthetic signer/cert chain populated without parsing Authenticode PKCS#7"
-    );
-    let sgnr_ptr = state_ptr.wrapping_add(CRYPT_PROVIDER_DATA_SIZE);
-    let cert_ptr = sgnr_ptr.wrapping_add(CRYPT_PROVIDER_SGNR_SIZE);
-    let cert_ctx_ptr = cert_ptr.wrapping_add(CRYPT_PROVIDER_CERT_SIZE);
-    let cert_info_ptr = cert_ctx_ptr.wrapping_add(CERT_CONTEXT_SIZE);
-
-    let _ = write_u32(&mut ctx.memory, state_ptr.wrapping_add(CPD_CS_SIGNERS), 1);
-    let _ = write_u32(
-        &mut ctx.memory,
-        state_ptr.wrapping_add(CPD_PAS_SIGNERS),
-        sgnr_ptr,
-    );
-    let _ = write_u32(
-        &mut ctx.memory,
-        sgnr_ptr.wrapping_add(CPS_CB_STRUCT),
-        CRYPT_PROVIDER_SGNR_SIZE,
-    );
-    let _ = write_u32(&mut ctx.memory, sgnr_ptr.wrapping_add(CPS_CS_CERT_CHAIN), 1);
-    let _ = write_u32(
-        &mut ctx.memory,
-        sgnr_ptr.wrapping_add(CPS_PAS_CERT_CHAIN),
-        cert_ptr,
-    );
-    let _ = write_u32(
-        &mut ctx.memory,
-        cert_ptr.wrapping_add(CPC_CB_STRUCT),
-        CRYPT_PROVIDER_CERT_SIZE,
-    );
-    let _ = write_u32(
-        &mut ctx.memory,
-        cert_ptr.wrapping_add(CPC_P_CERT),
-        cert_ctx_ptr,
-    );
-    let _ = write_u32(&mut ctx.memory, cert_ctx_ptr, X509_ASN_ENCODING);
-    let _ = write_u32(
-        &mut ctx.memory,
-        cert_ctx_ptr.wrapping_add(12),
-        cert_info_ptr,
-    );
 }
 
 /// Free a previously allocated `hWVTStateData` and clear `ActionData.hWVTStateData`.
@@ -331,7 +269,7 @@ fn subject(path: &str) -> Subject {
 // CreateFileW's error; SOFTPUB_GetFileSubject: an empty file TRUST_E_SUBJECT_FORM_UNKNOWN, an
 // unknown format the SIP lookup's error; SOFTPUB_GetMessageFromFile: no signature in the file
 // TRUST_E_NOSIGNATURE), then the signature and chain checks
-fn verify_file(ctx: &Context, data: u32) -> u32 {
+fn verify_file(ctx: &Context, data: u32, needs_signer_state: bool) -> u32 {
     let file = ctx.memory.read::<u32>(data.wrapping_add(WTD_FILE));
     if file == 0 {
         return ERROR_INVALID_PARAMETER;
@@ -350,6 +288,18 @@ fn verify_file(ctx: &Context, data: u32) -> u32 {
         Subject::Missing => ERROR_FILE_NOT_FOUND,
         Subject::Empty | Subject::Unknown => TRUST_E_SUBJECT_FORM_UNKNOWN,
         Subject::Unsigned => TRUST_E_NOSIGNATURE,
+        Subject::Signed if needs_signer_state => {
+            // WTD_STATEACTION_VERIFY asks for hWVTStateData so callers can inspect the signer
+            // certificate chain (WTHelperGetProvSignerFromChain / WTHelperGetProvCertFromChain).
+            // Without an Authenticode PKCS#7 parser we cannot populate real certificate data, so
+            // refuse to answer trusted instead of handing out NULL or empty synthetic certs.
+            crate::faked::faked!(
+                "wintrust",
+                "WinVerifyTrust(WTD_STATEACTION_VERIFY): cannot parse Authenticode PKCS#7 signer certificate; answered TRUST_E_NO_SIGNER_CERT"
+            );
+            log::warn!("WinVerifyTrust({path}): WTD_STATEACTION_VERIFY refused (no PKCS#7 parser)");
+            TRUST_E_NO_SIGNER_CERT
+        }
         Subject::Signed => {
             crate::faked::faked!(
                 "wintrust",
@@ -396,12 +346,12 @@ pub fn WinVerifyTrust(ctx: &mut Context, hwnd: u32, ActionID: u32, ActionData: u
         } else {
             WTD_STATEACTION_IGNORE
         };
-        let verify_subject = |ctx: &Context| match ActionData
+        let verify_subject = |ctx: &Context, needs_signer_state: bool| match ActionData
             .checked_add(WTD_UNION_CHOICE)
             .and_then(|a| read_u32(&ctx.memory, a))
             .unwrap_or(0)
         {
-            WTD_CHOICE_FILE => verify_file(ctx, ActionData),
+            WTD_CHOICE_FILE => verify_file(ctx, ActionData, needs_signer_state),
             WTD_CHOICE_CERT | WTD_CHOICE_CATALOG => {
                 crate::faked::faked!(
                     "wintrust",
@@ -413,7 +363,7 @@ pub fn WinVerifyTrust(ctx: &mut Context, hwnd: u32, ActionID: u32, ActionData: u
         };
         match state {
             WTD_STATEACTION_IGNORE => {
-                let verify_err = verify_subject(ctx);
+                let verify_err = verify_subject(ctx, false);
                 if cb >= WTD_STATE_DATA_END
                     && let Some(field) = ActionData.checked_add(WTD_STATE_DATA)
                 {
@@ -423,14 +373,11 @@ pub fn WinVerifyTrust(ctx: &mut Context, hwnd: u32, ActionID: u32, ActionData: u
             }
             WTD_STATEACTION_VERIFY => match alloc_state_data(ctx, hwnd, ActionID, ActionData, cb) {
                 Ok(state_ptr) => {
-                    let verify_err = verify_subject(ctx);
-                    if let Some(ptr) = state_ptr {
-                        if let Some(field) = ptr.checked_add(CPD_DW_FINAL_ERROR) {
-                            let _ = write_u32(&mut ctx.memory, field, verify_err);
-                        }
-                        if verify_err == ERROR_SUCCESS {
-                            populate_synthetic_signer(ctx, ptr);
-                        }
+                    let verify_err = verify_subject(ctx, true);
+                    if let Some(ptr) = state_ptr
+                        && let Some(field) = ptr.checked_add(CPD_DW_FINAL_ERROR)
+                    {
+                        let _ = write_u32(&mut ctx.memory, field, verify_err);
                     }
                     verify_err
                 }
@@ -689,8 +636,14 @@ mod tests {
             check(
                 &mut ctx,
                 "C:\\signed.exe",
-                WTD_STATEACTION_VERIFY,
+                WTD_STATEACTION_IGNORE,
                 ERROR_SUCCESS,
+            );
+            check(
+                &mut ctx,
+                "C:\\signed.exe",
+                WTD_STATEACTION_VERIFY,
+                TRUST_E_NO_SIGNER_CERT,
             );
             // PE32+: the security entry 16 bytes further in (the review of main: it was read
             // past the header buffer, so a signed PE32+ read as unsigned).
@@ -703,8 +656,14 @@ mod tests {
             check(
                 &mut ctx,
                 "C:\\signed64.exe",
-                WTD_STATEACTION_VERIFY,
+                WTD_STATEACTION_IGNORE,
                 ERROR_SUCCESS,
+            );
+            check(
+                &mut ctx,
+                "C:\\signed64.exe",
+                WTD_STATEACTION_VERIFY,
+                TRUST_E_NO_SIGNER_CERT,
             );
             // Only a handle, no path: not read (faked), TRUST_E_NOSIGNATURE.
             ctx.memory.write::<u32>(file.wrapping_add(WFI_FILE_PATH), 0);
