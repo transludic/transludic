@@ -102,7 +102,10 @@ pub enum Mode {
 static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
 
 /// Set by either loader once every module's init ran (`note_translated_modules`).
+/// Set by either loader once every module's init ran (`note_translated_modules`).
 static ALL_ATOMIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRANSLATED_MODULES_NOTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the process threading mode has not yet been locked in. Loaders assert this before
 /// `note_translated_modules` and `gil::install` so no module init or diagnostic locks in a mode
@@ -120,6 +123,7 @@ pub fn note_translated_modules(modules: usize) {
         MODE.get().is_none(),
         "gil::mode() was selected before note_translated_modules completed"
     );
+    TRANSLATED_MODULES_NOTED.store(true, Ordering::Relaxed);
     let all = modules > 0
         && runtime::interrupt::plain_lock_modules().is_empty()
         && runtime::interrupt::atomic_lock_modules().len() >= modules;
@@ -139,10 +143,25 @@ pub fn deterministic_asked() -> bool {
     host::env_var("THESEUS_DETERMINISTIC").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
+/// Default threading mode when `THESEUS_THREADS` is unset (issue 2011):
+/// - Native `x86_64` defaults to `Mode::Parallel`, except when translated modules ran their inits
+///   and not all confirmed atomic locks + loop barriers (DOS, plain-lock modules, or modules
+///   translated without `TC_LOOP_BARRIER`).
+/// - Non-x86-64 hosts (`aarch64` awaits Phase 3 `#2847`) and `wasm32` (Phase 4) stay on `Turn`.
+fn default_mode(native_x86_64: bool) -> Mode {
+    if !native_x86_64 {
+        return Mode::Turn;
+    }
+    if TRANSLATED_MODULES_NOTED.load(Ordering::Relaxed) && !all_atomic_modules() {
+        return Mode::Turn;
+    }
+    Mode::Parallel
+}
+
 /// The web keeps turns even with an explicit override until its memory ordering has been
-/// validated. Native builds default to Turn in Phase 1 (explicit `THESEUS_THREADS=parallel`
-/// selects Parallel).
-fn requested_mode(threads: Option<&str>, wasm: bool) -> Mode {
+/// validated. Native x86-64 defaults to `Parallel` (`THESEUS_THREADS=turn` opts out); other
+/// native architectures default to `Turn` (`THESEUS_THREADS=parallel` opts in).
+fn requested_mode(threads: Option<&str>, wasm: bool, native_x86_64: bool) -> Mode {
     match threads {
         Some("parallel") if wasm => {
             crate::faked::faked!(
@@ -155,7 +174,8 @@ fn requested_mode(threads: Option<&str>, wasm: bool) -> Mode {
         }
         _ if wasm => Mode::Turn,
         Some("parallel") => Mode::Parallel,
-        _ => Mode::Turn,
+        Some(s) if !s.is_empty() => Mode::Turn,
+        _ => default_mode(native_x86_64),
     }
 }
 
@@ -182,7 +202,12 @@ fn serial_execution() -> Option<&'static str> {
 pub fn mode() -> Mode {
     *MODE.get_or_init(|| {
         let threads = host::env_var("THESEUS_THREADS");
-        let m = requested_mode(threads.as_deref(), cfg!(target_family = "wasm"));
+        let default = threads.as_deref().is_none_or(str::is_empty);
+        let m = requested_mode(
+            threads.as_deref(),
+            cfg!(target_family = "wasm"),
+            cfg!(all(not(target_arch = "wasm32"), target_arch = "x86_64")),
+        );
         // An empty THESEUS_BOT is no bot, as bot.rs reads it; THESEUS_DETERMINISTIC=1 is the
         // bots' turns without a bot (bot.rs deterministic_init).
         if m != Mode::Turn && host::env_var("THESEUS_BOT").is_some_and(|p| !p.is_empty()) {
@@ -202,26 +227,41 @@ pub fn mode() -> Mode {
             log::warn!("threads: Turn ({setting} requires serialized guest threads)");
             return Mode::Turn;
         }
+        if m != Mode::Turn && parked::on() {
+            log::info!("threads: Turn (deterministic parked turns enabled)");
+            return Mode::Turn;
+        }
         // Modules translated without TC_ATOMICS run lock-prefixed instructions as plain reads
         // and writes, which are atomic only while threads take turns; in parallel a spinlock
         // can be taken twice or left set with no owner (issue 2186). Hardware LOCK is atomic
         // across processors (Intel SDM vol. 3A 9.1.2.2), so turns keep Windows' semantics.
         let plain = runtime::interrupt::plain_lock_modules();
         if m != Mode::Turn && !plain.is_empty() {
-            crate::faked::faked!(
-                kind: "differs",
-                "threads",
-                "THESEUS_THREADS=parallel refused: a module was translated without TC_ATOMICS (plain lock-prefixed read-modify-writes); guest threads take turns"
-            );
-            log::warn!(
-                "THESEUS_THREADS={m:?} refused: {plain:?} translated without TC_ATOMICS; threads take turns"
-            );
+            if default {
+                log::info!(
+                    "threads: Turn (default: {plain:?} translated without TC_ATOMICS)"
+                );
+            } else {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "threads",
+                    "THESEUS_THREADS=parallel refused: a module was translated without TC_ATOMICS (plain lock-prefixed read-modify-writes); guest threads take turns"
+                );
+                log::warn!(
+                    "THESEUS_THREADS={m:?} refused: {plain:?} translated without TC_ATOMICS; threads take turns"
+                );
+            }
             return Mode::Turn;
         }
         if m != Mode::Turn {
             // Nobody holds the lock at the start: the first thread takes it at its first call.
             TURN.lock().unwrap_or_else(PoisonError::into_inner).next = 0;
-            log::warn!("threads: {m:?} (guest code in parallel, winapi under one lock)");
+            let source = if default {
+                "native x86-64 default"
+            } else {
+                "THESEUS_THREADS"
+            };
+            log::warn!("threads: {m:?} ({source}, guest code in parallel)");
         }
         m
     })
@@ -2423,6 +2463,8 @@ mod tests {
         in_own_process(
             "gil::tests::busy_thread_is_preempted_after_its_slice",
             || {
+                // SAFETY: private process before any guest thread starts.
+                unsafe { envvar::set_var("THESEUS_THREADS", "turn") };
                 assert!(waiter_runs_during_busy_thread(2000));
             },
         );
@@ -2432,7 +2474,11 @@ mod tests {
     #[test]
     fn time_slice_zero_turns_preemption_off() {
         in_own_process("gil::tests::time_slice_zero_turns_preemption_off", || {
-            unsafe { envvar::set_var("THESEUS_TIMESLICE_MS", "0") };
+            // SAFETY: private process before any guest thread starts.
+            unsafe {
+                envvar::set_var("THESEUS_THREADS", "turn");
+                envvar::set_var("THESEUS_TIMESLICE_MS", "0");
+            }
             assert!(!waiter_runs_during_busy_thread(300));
         });
     }

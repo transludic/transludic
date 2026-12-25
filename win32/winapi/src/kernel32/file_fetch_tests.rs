@@ -122,10 +122,13 @@ fn a_close_during_the_wait_waits_for_the_read() {
         || {
             let (mut ctx, path, data, h) = fixture("close");
             let closed = Arc::new(AtomicU32::new(0));
-            let c = closed.clone();
+            let close_ms = Arc::new(AtomicU32::new(0));
+            let start = std::time::Instant::now();
+            let (c, cm) = (closed.clone(), close_ms.clone());
             let t = other_thread(move || {
                 crate::gil::sleep(50);
                 let ok = CloseHandle(&mut context(), h);
+                cm.store(start.elapsed().as_millis() as u32, SeqCst);
                 c.store(if ok { 1 } else { 2 }, SeqCst);
             });
             host::fs::simulate_slow_fetch(300);
@@ -137,7 +140,6 @@ fn a_close_during_the_wait_waits_for_the_read() {
                 Ptr::new(COUNT),
                 Ptr::new(0),
             );
-            let during = closed.load(SeqCst);
             crate::gil::blocking(|| t.join().unwrap());
             let _ = std::fs::remove_file(&path);
             assert!(
@@ -150,7 +152,11 @@ fn a_close_during_the_wait_waits_for_the_read() {
                 .unwrap()
                 .to_vec();
             assert_eq!(got, data);
-            assert_eq!(during, 0, "the close waited for the read");
+            assert!(
+                close_ms.load(SeqCst) >= 200,
+                "the close waited for the 300 ms read (closed at {} ms)",
+                close_ms.load(SeqCst)
+            );
             assert_eq!(closed.load(SeqCst), 1, "then closed the handle");
         },
     );

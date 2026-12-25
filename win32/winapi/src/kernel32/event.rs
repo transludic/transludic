@@ -254,6 +254,31 @@ pub(crate) fn wake_thread(tid: u32) {
     }
 }
 
+/// Number of threads currently registered in `kernel32::State::parked_waiters`.
+/// Lets external timer publishers (`winmm::time::publish`) skip acquiring `kernel32::lock()`
+/// when no parallel waiter is parked (including standalone unit tests that never initialize
+/// `kernel32::State`).
+static PARKED_WAITERS_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Wake every thread currently parked in a parallel wait so they recompute external timer
+/// deadlines (e.g. a newly published winmm timer while a wait thread is blocked on `INFINITE`).
+pub(crate) fn wake_all_parked() {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if PARKED_WAITERS_COUNT.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let wakes: Vec<Arc<WaitNotify>> = {
+        let k = lock();
+        k.parked_waiters
+            .iter()
+            .filter_map(|(_, notify)| notify.bump_if_waiting())
+            .collect()
+    };
+    for n in wakes {
+        n.wake_all_raw();
+    }
+}
+
 /// Thread-local reusable `WaitNotify` for parallel `WaitForMultipleObjects` calls (avoids
 /// per-wait heap allocation).
 fn thread_multi_notify() -> Arc<WaitNotify> {
@@ -964,6 +989,7 @@ impl Drop for ParallelWaitGuard<'_> {
                 .rposition(|(t, n)| *t == self.tid && Arc::ptr_eq(n, &self.notify))
             {
                 k.parked_waiters.remove(i);
+                PARKED_WAITERS_COUNT.fetch_sub(1, Ordering::SeqCst);
             }
             for &h in self.multi_handles {
                 if let Some(slot) = k.objects.get_mut(h).and_then(Object::wait_slot) {
@@ -1103,6 +1129,7 @@ fn wait_handles_parallel(
 
     notify.waiters.fetch_add(1, Ordering::SeqCst);
     k.parked_waiters.push((tid, Arc::clone(&notify)));
+    PARKED_WAITERS_COUNT.fetch_add(1, Ordering::SeqCst);
     let mut seen = notify.load_seq();
     let already_terminated = super::thread::is_terminated(tid);
     drop(k);

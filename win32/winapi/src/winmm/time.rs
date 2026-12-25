@@ -43,7 +43,7 @@ pub(crate) fn add_test_audio_timer(id: u32, callback: u32) {
 }
 
 // Wine: dlls/kernel32/sync.c timeGetTime (winmm.spec imports it)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn timeGetTime(ctx: &mut Context) -> u32 {
     crate::ddraw::flush_held_presents(&mut ctx.memory, true); // (a held primary write, when due)
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
@@ -131,6 +131,9 @@ fn publish(timers: &[Timer]) {
         .map(|t| t.next)
         .min_by_key(|&next| next.wrapping_sub(now) as i32);
     host::set_ticker_due(&DUE, first.map_or(0, |next| next.wrapping_add(1).max(1)));
+    if first.is_some() {
+        crate::kernel32::wake_all_parked();
+    }
 }
 
 /// The thread that set the first timer, which runs their callbacks on interrupts.
