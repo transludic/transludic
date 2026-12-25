@@ -364,21 +364,19 @@ fn classify(sig: &Signature, block: &Block, explicit: bool) -> u8 {
 /// caller pops them (the C runtime's functions); only the 32-bit wrapper differs.
 /// `#[dllexport(stub)]` (also `cdecl, stub`): a function that only pretends to work (logs and
 /// returns success); it behaves the same, and is listed as a stub (see `stub_kind`).
-/// `#[dllexport(nolock)]`: with guest threads in parallel (winapi gil.rs), the builtin runs
-/// without the winapi lock (`gil::enter_nolock`): only for builtins that touch nothing but guest
-/// memory atomically, their own thread's state, atomics, host clocks, or self-locked subsystems
-/// (and escalate to `gil::enter` at rank 0 on rare slow paths). Under turns it is like any other.
+/// `#[dllexport(nolock)]`: accepted for compatibility; `WINAPI_GIL` is retired in parallel mode
+/// (#2978), so every `#[dllexport]` enters via `gil::enter_nolock` (taking the cooperative turn
+/// under `Mode::Turn`, and running with fine-grained subsystem locks under `Mode::Parallel`).
 #[proc_macro_attribute]
 pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     let mut cdecl = false;
     let mut explicit_stub = false;
-    let mut nolock = false;
     for opt in attr.to_string().split(',').map(str::trim) {
         match opt {
             "" => {}
             "cdecl" => cdecl = true,
             "stub" => explicit_stub = true,
-            "nolock" => nolock = true,
+            "nolock" => {}
             other => {
                 return syn::Error::new(
                     proc_macro2::Span::call_site(),
@@ -536,11 +534,7 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
 
     let wrapper_name = format_ident!("{}_stdcall", name);
     let name_lit = name.to_string();
-    let enter = if nolock {
-        quote! { ::winapi::gil::enter_nolock(#name_lit) }
-    } else {
-        quote! { ::winapi::gil::enter(#name_lit) }
-    };
+    let enter = quote! { ::winapi::gil::enter_nolock(#name_lit) };
     // A stub builtin (explicit, or one that ignores its arguments) counts its calls in winapi's
     // registry of faked features (faked.rs).
     let faked_hook = match stub_kind {

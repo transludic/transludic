@@ -122,11 +122,13 @@ fn device_answers(name: Option<&str>) -> Option<bool> {
 pub(crate) fn opted_in() -> bool {
     com::can_make(
         DLL,
-        unsafe { *std::ptr::addr_of!(IDirectInput7::VTABLE) },
+        com::load_vtable(std::ptr::addr_of!(IDirectInput7::VTABLE)),
         IDirectInput7::EXPORTS,
     ) && com::can_make(
         "dinput8",
-        unsafe { *std::ptr::addr_of!(crate::dinput8::IDirectInputDevice8::VTABLE) },
+        com::load_vtable(std::ptr::addr_of!(
+            crate::dinput8::IDirectInputDevice8::VTABLE
+        )),
         crate::dinput8::IDirectInputDevice8::EXPORTS,
     )
 }
@@ -160,12 +162,7 @@ pub mod IDirectInput7 {
     /// A new object with one reference, uninitialized (Initialize sets its version), and one of
     /// dinput.rs's legacy objects (its devices report DIDEVTYPE_* types).
     pub fn new(ctx: &mut Context) -> u32 {
-        let this = com::new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        );
+        let this = com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS);
         IDirectInput8::AddRef(ctx, this);
         crate::dinput::lock().legacy.insert(this);
         this

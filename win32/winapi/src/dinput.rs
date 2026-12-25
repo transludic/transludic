@@ -469,7 +469,7 @@ pub mod IDirectInput {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        match unsafe { VTABLE } {
+        match crate::com::load_vtable(std::ptr::addr_of!(VTABLE)) {
             0 => {
                 let di = crate::dinput8::IDirectInput8::new(ctx);
                 lock().legacy.insert(di);
@@ -679,7 +679,7 @@ pub mod IDirectInputDevice {
 
     pub static mut VTABLE: u32 = 0;
     pub fn new(ctx: &mut Context) -> u32 {
-        match unsafe { VTABLE } {
+        match crate::com::load_vtable(std::ptr::addr_of!(VTABLE)) {
             0 => crate::dinput8::IDirectInputDevice8::new(ctx),
             vtable => new_interface(ctx, vtable),
         }

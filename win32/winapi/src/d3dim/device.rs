@@ -492,22 +492,18 @@ fn create(
         return Err(DDERR_INVALIDPIXELFORMAT);
     }
     // The interfaces: the id is IDirect3DDevice's.
-    let iface1 = unsafe {
-        new_iface(
-            ctx,
-            &mut *std::ptr::addr_of_mut!(IDirect3DDevice::VTABLE),
-            IDirect3DDevice::EXPORTS,
-        )
-    }
+    let iface1 = new_iface(
+        ctx,
+        std::ptr::addr_of_mut!(IDirect3DDevice::VTABLE),
+        IDirect3DDevice::EXPORTS,
+    )
     .ok_or(DDERR_OUTOFMEMORY)?;
     let iface2 = if version >= 2 {
-        let p = unsafe {
-            new_iface(
-                ctx,
-                &mut *std::ptr::addr_of_mut!(IDirect3DDevice2::VTABLE),
-                IDirect3DDevice2::EXPORTS,
-            )
-        };
+        let p = new_iface(
+            ctx,
+            std::ptr::addr_of_mut!(IDirect3DDevice2::VTABLE),
+            IDirect3DDevice2::EXPORTS,
+        );
         match p {
             Some(p) => p,
             None => {
@@ -519,13 +515,11 @@ fn create(
         0
     };
     let iface3 = if version >= 3 {
-        let p = unsafe {
-            new_iface(
-                ctx,
-                &mut *std::ptr::addr_of_mut!(IDirect3DDevice3::VTABLE),
-                IDirect3DDevice3::EXPORTS,
-            )
-        };
+        let p = new_iface(
+            ctx,
+            std::ptr::addr_of_mut!(IDirect3DDevice3::VTABLE),
+            IDirect3DDevice3::EXPORTS,
+        );
         match p {
             Some(p) => p,
             None => {

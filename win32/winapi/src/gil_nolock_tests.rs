@@ -1,12 +1,11 @@
-//! Issue 2011 (threads/PARALLEL.md stage 2): `dllexport(nolock)` builtins. With guest threads
-//! in parallel, a builtin that touches only guest memory atomically, its own thread's state or
-//! a host clock runs without the winapi lock, so it no longer waits behind another thread's long
-//! builtin (Crysis 12-17, parallel: the render thread's DrawIndexedPrimitive held the lock while
-//! other threads' GetCurrentThreadId and InterlockedExchangeAdd waited for it). A plain builtin
-//! still waits; under turns both run as before.
+//! Issue 2011 / #2978: `WINAPI_GIL` retired in parallel mode — every `#[dllexport]` builtin
+//! enters via `gil::enter_nolock` and runs without blocking on `WINAPI_GIL` in `Mode::Parallel`,
+//! while `Mode::Turn` continues taking cooperative turns through `gil::enter`.
 
 use super::{Mode, mode};
+use crate::advapi32::RegOpenKeyExA_stdcall;
 use crate::kernel32::{InterlockedIncrement_stdcall, MulDiv_stdcall};
+use crate::ole32::{CoInitialize_stdcall, CoUninitialize_stdcall};
 use crate::test_util::{STACK, context, in_own_process, push_call};
 use runtime::Context;
 use std::sync::mpsc;
@@ -15,7 +14,7 @@ use std::time::Duration;
 // Exercise real wrappers so the test has no exports of its own. Both return 5.
 const WORD: u32 = 0x3000;
 
-/// Another thread holds the winapi lock (it entered a builtin) until the returned sender is
+/// Another thread holds the winapi lock (explicit `gil::enter`) until the returned sender is
 /// dropped or sent to.
 fn hold_lock_elsewhere() -> (mpsc::Sender<()>, std::thread::JoinHandle<()>) {
     let (held_tx, held_rx) = mpsc::channel();
@@ -65,13 +64,31 @@ fn nolock_builtin_runs_while_another_thread_holds_the_lock() {
             );
             assert_eq!(nolock, Some(5), "the nolock builtin waited for the lock");
             assert!(super::NOLOCK.load(std::sync::atomic::Ordering::Relaxed) > before);
-            // The plain builtin waits until the holder lets go.
-            let (locked, rx) =
-                call_on_thread(MulDiv_stdcall, &[10, 3, 6], Duration::from_millis(300));
-            assert_eq!(locked, None, "the plain builtin ran without the lock");
+            // With WINAPI_GIL retired (#2978), plain `#[dllexport]` builtins (kernel32 MulDiv,
+            // ole32 CoInitialize/CoUninitialize, advapi32 RegOpenKeyExA) also run without waiting
+            // on an explicit `gil::enter` holder.
+            let (muldiv, _) = call_on_thread(MulDiv_stdcall, &[10, 3, 6], Duration::from_secs(10));
+            assert_eq!(muldiv, Some(5), "plain dllexport blocked on WINAPI_GIL");
+            let (co_init, _) = call_on_thread(CoInitialize_stdcall, &[0], Duration::from_secs(10));
+            assert_eq!(co_init, Some(0), "ole32 CoInitialize blocked on WINAPI_GIL");
+            let (co_uninit, _) =
+                call_on_thread(CoUninitialize_stdcall, &[], Duration::from_secs(10));
+            assert!(
+                co_uninit.is_some(),
+                "ole32 CoUninitialize blocked on WINAPI_GIL"
+            );
+            // HKEY_LOCAL_MACHINE = 0x8000_0002, null subkey, phkResult = WORD.
+            let (reg_open, _) = call_on_thread(
+                RegOpenKeyExA_stdcall,
+                &[0x8000_0002, 0, 0, 0x20019, WORD],
+                Duration::from_secs(10),
+            );
+            assert!(
+                reg_open.is_some(),
+                "advapi32 RegOpenKeyExA blocked on WINAPI_GIL"
+            );
             go.send(()).unwrap();
             holder.join().unwrap();
-            assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(5));
         },
     );
 }

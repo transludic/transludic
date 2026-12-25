@@ -20,13 +20,11 @@ const D3DCLEAR_ZBUFFER: u32 = 2;
 // provenance: wine-port dlls/ddraw/viewport.c d3d3_CreateViewport (LGPL-2.1-or-later)
 /// Wine: d3d3_CreateViewport + d3d_viewport_init: one reference, no data set.
 pub fn create(ctx: &mut Context) -> Option<u32> {
-    let this = unsafe {
-        new_iface(
-            ctx,
-            &mut *std::ptr::addr_of_mut!(IDirect3DViewport3::VTABLE),
-            IDirect3DViewport3::EXPORTS,
-        )
-    }?;
+    let this = new_iface(
+        ctx,
+        std::ptr::addr_of_mut!(IDirect3DViewport3::VTABLE),
+        IDirect3DViewport3::EXPORTS,
+    )?;
     let mut st = lock();
     st.viewports.insert(
         this,

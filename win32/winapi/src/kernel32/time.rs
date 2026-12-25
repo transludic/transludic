@@ -2,8 +2,8 @@
 use runtime::Context;
 
 // Wine: dlls/kernelbase/sync.c GetTickCount
-// Lock-free in parallel mode (nolock, issue 2011): host clock and thread-local idle state;
-// rare held-present flush escalates to `gil::enter("ddraw flush")` inside `flush_held_presents`.
+// Lock-free in parallel mode (nolock, issue 2011): host clock, thread-local idle state,
+// and self-locked `ddraw::flush_held_presents`.
 #[win32_derive::dllexport(nolock)]
 pub fn GetTickCount(ctx: &mut Context) -> u32 {
     crate::ddraw::flush_held_presents(&mut ctx.memory, true); // (a held primary write, when due)
@@ -215,8 +215,8 @@ pub(crate) fn qpc_ticks(ns: u64) -> u64 {
 /// The performance counter, QPC_FREQUENCY ticks per second of the host's monotonic clock.
 // Wine: dlls/ntdll/time.c RtlQueryPerformanceCounter -> NtQueryPerformanceCounter (a monotonic
 // counter at the frequency RtlQueryPerformanceFrequency gives).
-// Lock-free in parallel mode (nolock, issue 2011): host clock and thread-local idle state;
-// rare held-present flush escalates to `gil::enter("ddraw flush")` inside `flush_held_presents`.
+// Lock-free in parallel mode (nolock, issue 2011): host clock, thread-local idle state,
+// and self-locked `ddraw::flush_held_presents`.
 #[win32_derive::dllexport(nolock)]
 pub fn QueryPerformanceCounter(ctx: &mut Context, lpPerformanceCount: crate::Ptr<u64>) -> bool {
     crate::ddraw::flush_held_presents(&mut ctx.memory, true); // (a held primary write, when due)

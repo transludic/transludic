@@ -178,9 +178,8 @@ fn on_interrupt(ctx: &mut Context) {
         return;
     }
     if esp_on_stack(ctx) {
-        // Served from guest code (runtime's trampoline): outside winapi in parallel mode. Under
-        // the turn, nothing: no held event and no hand-over inside the interrupt.
-        let _lock = crate::gil::parallel().then(|| crate::gil::enter("winmm timer interrupt"));
+        // Served from guest code (runtime's trampoline): winmm::STATE is self-locked, so no
+        // global winapi lock is needed in parallel mode.
         run_timers(ctx);
     } else {
         // Deferred, not dropped: the next run catches the ticks missed meanwhile up (`run`).

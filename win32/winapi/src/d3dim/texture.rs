@@ -53,20 +53,18 @@ pub fn query(ctx: &mut Context, this: u32, version: u32, out: u32) -> u32 {
     let p = if have != 0 {
         have
     } else {
-        let made = unsafe {
-            if version == 1 {
-                new_iface(
-                    ctx,
-                    &mut *std::ptr::addr_of_mut!(IDirect3DTexture::VTABLE),
-                    IDirect3DTexture::EXPORTS,
-                )
-            } else {
-                new_iface(
-                    ctx,
-                    &mut *std::ptr::addr_of_mut!(IDirect3DTexture2::VTABLE),
-                    IDirect3DTexture2::EXPORTS,
-                )
-            }
+        let made = if version == 1 {
+            new_iface(
+                ctx,
+                std::ptr::addr_of_mut!(IDirect3DTexture::VTABLE),
+                IDirect3DTexture::EXPORTS,
+            )
+        } else {
+            new_iface(
+                ctx,
+                std::ptr::addr_of_mut!(IDirect3DTexture2::VTABLE),
+                IDirect3DTexture2::EXPORTS,
+            )
         };
         let Some(p) = made else {
             out_ptr(ctx, out, 0);

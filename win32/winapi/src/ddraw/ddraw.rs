@@ -2503,10 +2503,14 @@ pub fn class_create_ddraw(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) ->
     // class the program's layout leaves out (com::try_new_object_ptr logs it as faked).
     let vtable = crate::com::load_vtable(std::ptr::addr_of!(ddraw7::IDirectDraw7::VTABLE));
     if !crate::com::can_make("ddraw", vtable, ddraw7::IDirectDraw7::EXPORTS) {
-        let mut v = vtable;
-        return crate::com::try_new_object(ctx, "ddraw", &mut v, ddraw7::IDirectDraw7::EXPORTS)
-            .err()
-            .unwrap_or(crate::com::REGDB_E_CLASSNOTREG);
+        return crate::com::try_new_object_ptr(
+            ctx,
+            "ddraw",
+            std::ptr::addr_of_mut!(ddraw7::IDirectDraw7::VTABLE),
+            ddraw7::IDirectDraw7::EXPORTS,
+        )
+        .err()
+        .unwrap_or(crate::com::REGDB_E_CLASSNOTREG);
     }
     let iid7 = IID_IDIRECTDRAW7;
     let hr = create(ctx, 0, ppv, Some(iid7), outer);
@@ -2533,10 +2537,14 @@ pub fn class_create_clipper(ctx: &mut Context, outer: u32, riid: u32, ppv: u32) 
         crate::com::load_vtable(std::ptr::addr_of!(crate::ddraw::IDirectDrawClipper::VTABLE));
     let methods = crate::ddraw::IDirectDrawClipper::EXPORTS;
     if !crate::com::can_make("ddraw", vtable, methods) {
-        let mut v = vtable;
-        return crate::com::try_new_object(ctx, "ddraw", &mut v, methods)
-            .err()
-            .unwrap_or(crate::com::REGDB_E_CLASSNOTREG);
+        return crate::com::try_new_object_ptr(
+            ctx,
+            "ddraw",
+            std::ptr::addr_of_mut!(crate::ddraw::IDirectDrawClipper::VTABLE),
+            methods,
+        )
+        .err()
+        .unwrap_or(crate::com::REGDB_E_CLASSNOTREG);
     }
     let hr = crate::ddraw::clipper::create_clipper(ctx, 0, ppv, outer);
     if hr != DD::OK {

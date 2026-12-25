@@ -537,15 +537,19 @@ fn enter_parallel(name: &'static str, audit: lock_audit::Guard) -> Enter {
     }
 }
 
-/// A `dllexport(nolock)` builtin's entry: with guest threads in parallel, nothing (it runs
-/// without the winapi lock, beside whichever thread holds it); under turns, `enter` (the turn is
-/// held anyway, and its return is where a thread that used up its slice hands the turn over).
+/// A `dllexport` builtin's entry: with guest threads in parallel (`WINAPI_GIL` retired, #2978),
+/// no global winapi lock is acquired — each subsystem guards its own state with ranked fine-grained
+/// locks; if another thread suspended this thread while it was running guest code, it parks here.
+/// Under turns (`Mode::Turn`), delegates to `enter` so cooperative turn hand-over runs as before.
 #[inline(always)]
 pub fn enter_nolock(name: &'static str) -> Option<Enter> {
     if parallel() {
         // Avoid cross-core atomic bouncing on `NOLOCK` unless stats or tests are observing it.
         if cfg!(test) || lock_stats::on() {
             NOLOCK.fetch_add(1, Ordering::Relaxed);
+        }
+        if threaded() && !holding() {
+            park_if_suspended();
         }
         None
     } else {
@@ -1221,8 +1225,7 @@ fn safepoint() {
         && !ACQUIRING.get()
         && crate::hooks::own_thread_suspended() != Some(false)
     {
-        acquire();
-        release();
+        park_if_suspended();
     }
 }
 
@@ -1473,9 +1476,14 @@ fn acquire_turn() {
 }
 
 /// The calling thread suspended itself (SuspendThread of its own handle): hand the turn over
-/// until another thread resumes it.
+/// (or park directly when `WINAPI_GIL` is not held in parallel mode) until another thread resumes
+/// it.
 pub fn hold_suspended() {
-    if !threaded() || parked::on() || !holding() {
+    if !threaded() || parked::on() {
+        return;
+    }
+    if !holding() {
+        park_if_suspended();
         return;
     }
     release();
@@ -1570,7 +1578,11 @@ fn blocking_inner<R>(f: impl FnOnce() -> R, finishing_io: bool) -> R {
     // `f` is marked on every path (`owns_turn` is false inside it), in release builds nothing.
     let f = || owner::closure(f);
     if !threaded() || !holding() {
-        return f();
+        let r = f();
+        if parallel() && threaded() && !finishing_io {
+            park_if_suspended();
+        }
+        return r;
     }
     BLOCKING.fetch_add(1, Ordering::Relaxed);
     stats_tick();

@@ -1213,11 +1213,9 @@ fn wait_handles_parallel(
             if timers {
                 let now2 = host::host().time();
                 if crate::winmm::next_timer_in(now2).is_some_and(|d| d <= 0) {
-                    let _g = crate::gil::enter("wait_timers");
                     crate::winmm::run_timers(ctx);
                 }
                 if crate::dsound::next_mix_in().is_some() {
-                    let _g = crate::gil::enter("wait_dsound");
                     crate::dsound::wait_pump(ctx);
                 }
             }
