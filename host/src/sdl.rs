@@ -4,6 +4,7 @@ use std::{
     ffi::CString,
     mem::MaybeUninit,
     sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 use sdl3_sys as sdl;
@@ -328,6 +329,7 @@ impl MainThread {
     }
 
     pub fn poll(&self) -> Option<host::Message> {
+        show_new_ramp(RAMP_WAIT);
         let event = unsafe {
             let mut event = MaybeUninit::uninit();
             if !sdl::events::SDL_PollEvent(event.as_mut_ptr()) {
@@ -341,9 +343,16 @@ impl MainThread {
 
     pub fn wait(&self) -> host::Message {
         loop {
+            // (With a ramp still to be shown, no longer than until its time.)
+            let ramp = show_new_ramp(RAMP_WAIT);
             let event = unsafe {
                 let mut event = MaybeUninit::uninit();
-                if !sdl::events::SDL_WaitEvent(event.as_mut_ptr()) {
+                if let Some(left) = ramp {
+                    let ms = left.as_millis() as i32 + 1;
+                    if !sdl::events::SDL_WaitEventTimeout(event.as_mut_ptr(), ms) {
+                        continue;
+                    }
+                } else if !sdl::events::SDL_WaitEvent(event.as_mut_ptr()) {
                     panic!();
                 };
                 event.assume_init()
@@ -358,14 +367,38 @@ impl MainThread {
 /// The gamma ramp in force (gamma.rs), looked up as a frame is shown.
 static GAMMA: Mutex<Option<host::Lut>> = Mutex::new(None);
 
-/// The renderer and texture last shown, for a ramp set while the program draws nothing new.
-/// Neither is ever destroyed (`Surface`, `Window`), and only SDL's thread uses them.
-struct Shown(
-    *mut sdl::render::SDL_Renderer,
-    *mut sdl::render::SDL_Texture,
-);
+/// The program's last frame, for a ramp set while it draws nothing new. Neither pointer is ever
+/// destroyed (`Surface`, `Window`), and only SDL's thread uses them.
+struct Shown {
+    renderer: *mut sdl::render::SDL_Renderer,
+    texture: *mut sdl::render::SDL_Texture,
+    /// When the program presented it.
+    at: Instant,
+    /// The ramp has changed since the window last showed it.
+    old_ramp: bool,
+}
 unsafe impl Send for Shown {}
 static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
+
+/// How long after a frame of the program's a new ramp waits for its next one, which shows it too.
+/// Each present waits for the display's refresh, so showing the old frame again between two would
+/// halve the frame rate of a program that fades with a ramp per frame. One that presents nothing
+/// for this long has its ramps shown at once, as a display does.
+const RAMP_WAIT: Duration = Duration::from_millis(100);
+
+/// Show the last frame again if the ramp has changed and the program has presented nothing for
+/// `wait`; else how long that still takes (None: nothing to show). On SDL's thread.
+fn show_new_ramp(wait: Duration) -> Option<Duration> {
+    let mut shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let frame = shown.as_mut().filter(|s| s.old_ramp)?;
+    let left = wait.saturating_sub(frame.at.elapsed());
+    if !left.is_zero() {
+        return Some(left);
+    }
+    frame.old_ramp = false;
+    unsafe { show(frame.renderer, frame.texture) };
+    None
+}
 
 /// Draw `texture` as `renderer`'s next frame, through the gamma ramp if there is one, and show it.
 unsafe fn show(renderer: *mut sdl::render::SDL_Renderer, texture: *mut sdl::render::SDL_Texture) {
@@ -525,6 +558,13 @@ impl Window {
         if self.window.is_null() {
             return;
         }
+        // (Before it is shown: a ramp another thread sets meanwhile is a new one.)
+        *SHOWN.lock().unwrap_or_else(PoisonError::into_inner) = Some(Shown {
+            renderer: self.renderer,
+            texture: surface.texture,
+            at: Instant::now(),
+            old_ramp: false,
+        });
         unsafe {
             // For debugging, can verify that the flip covers the entire canvas by starting with red:
             // check(sdl::render::SDL_SetRenderDrawColor(
@@ -538,8 +578,6 @@ impl Window {
 
             show(self.renderer, surface.texture);
         }
-        *SHOWN.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some(Shown(self.renderer, surface.texture));
     }
 }
 
@@ -675,28 +713,37 @@ impl Host {
         self.main_thread.get().create_window(title, width, height)
     }
 
-    /// The display's gamma ramp from now on (gamma.rs; None: levels shown as they are). The frame
-    /// already shown is shown again through it, except from a thread other than SDL's: the next
-    /// frame has it then.
+    /// The display's gamma ramp from now on (gamma.rs; None: levels shown as they are). The
+    /// program's next frame has it. If none comes, the last one is shown again through it: at
+    /// once if the program has been presenting nothing (`RAMP_WAIT`), else when it next reads its
+    /// messages (`poll`, `wait`) after that time. From a thread other than SDL's it is always
+    /// SDL's thread that shows it.
     pub fn set_gamma(&self, lut: Option<host::Lut>) {
         *GAMMA.lock().unwrap_or_else(PoisonError::into_inner) = lut;
-        if !self.main_thread.is_current() {
-            return;
+        if let Some(shown) = &mut *SHOWN.lock().unwrap_or_else(PoisonError::into_inner) {
+            shown.old_ramp = true;
         }
-        let shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(Shown(renderer, texture)) = *shown {
-            unsafe { show(renderer, texture) };
+        if self.main_thread.is_current() {
+            show_new_ramp(RAMP_WAIT);
         }
     }
 
-    /// The window's last frame as shown: its size and RGBA pixels (None: headless, or nothing
-    /// shown yet). For tests, on SDL's software renderer, which keeps a frame after presenting it.
+    /// The window's last frame as it stays if the program presents nothing more: its size and
+    /// RGBA pixels (None: headless, or nothing shown yet). A new ramp is shown first, without the
+    /// wait. For tests, on SDL's software renderer, which keeps a frame after presenting it.
     pub fn shown_pixels(&self) -> Option<(u32, u32, Vec<u8>)> {
         self.main_thread.get();
+        show_new_ramp(Duration::ZERO);
+        self.window_pixels()
+    }
+
+    /// The pixels in the window now (`shown_pixels`, but no new ramp is shown for it).
+    fn window_pixels(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.main_thread.get();
         let shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
-        let Shown(renderer, _) = (*shown).as_ref()?;
+        let renderer = shown.as_ref()?.renderer;
         unsafe {
-            let frame = read_frame(*renderer);
+            let frame = read_frame(renderer);
             if frame.is_null() {
                 return None;
             }
@@ -844,3 +891,7 @@ mod tests_elsewhere;
 #[cfg(test)]
 #[path = "sdl_tests_gamma.rs"]
 mod tests_gamma;
+
+#[cfg(test)]
+#[path = "sdl_tests_gamma_wait.rs"]
+mod tests_gamma_wait;
