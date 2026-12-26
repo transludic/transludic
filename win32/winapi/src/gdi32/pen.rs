@@ -2,7 +2,7 @@
 //! Pens' logical descriptions, ported from Wine (contained here so it can be replaced as a
 //! unit): create_pen's LOGPEN rules (PS_NULL is width 1 colour 0, the width's absolute value),
 //! NtGdiExtCreatePen's validation of extended pens, and PEN_GetObject's LOGPEN / EXTLOGPEN
-//! answers. Drawing still uses only the pen's colour (dc.rs LineTo; faked! where a pen is made).
+//! answers. stroke.rs draws with them.
 //! dlls/win32u/pen.c create_pen, NtGdiCreatePen, NtGdiExtCreatePen, PEN_GetObject;
 //! dlls/gdi32/objects.c CreatePenIndirect, ExtCreatePen; dlls/win32u/brush.c
 //! store_brush_pattern (the LOGBRUSH rules). Copyright the Wine project authors;
@@ -317,8 +317,8 @@ fn nt_ext_create_pen(
         return invalid();
     }
 
-    // Wine: dlls/win32u/brush.c store_brush_pattern's LOGBRUSH rules (the pattern itself isn't
-    // kept: pens draw in their colour).
+    // Wine: dlls/win32u/brush.c store_brush_pattern's LOGBRUSH rules (the pattern itself is added
+    // by ext_pen.rs).
     let (brush_style, color) = match brush_style {
         BS_SOLID | BS_NULL => (brush_style, color),
         BS_HATCHED if client_hatch > HS_DIAGCROSS => {

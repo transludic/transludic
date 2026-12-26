@@ -575,15 +575,6 @@ pub(crate) fn wide_arc(
     true
 }
 
-/// Whether `hdc`'s pen isn't plain (is_plain): its lines come from this module. A caller that has the
-/// pen's record and the mapping asks is_plain itself; this looks them up again.
-pub(crate) fn has_other_pen(hdc: HDC) -> bool {
-    let Some((pen, mapping)) = super::lock().dcs.get(hdc).map(|dc| (dc.pen.0, dc.mapping)) else {
-        return false;
-    };
-    super::pen::logpen_of(pen).is_some_and(|log| !is_plain(&log, &mapping))
-}
-
 /// The box a shape in device rectangle `r` marks with `log`, a pen that isn't plain, in DC `dc`: it
 /// reaches past what it is drawn along, which for a PS_INSIDEFRAME pen lies further in unless
 /// the shape is `cornered` (rectangle_corners).
@@ -609,16 +600,15 @@ pub(crate) fn pen_box(dc: &super::DC, log: &PenLog, r: RECT, cornered: bool) -> 
     }
 }
 
-/// The box RoundRect or Arc marks in device rectangle `r`: pen_box's when the pen isn't plain
-/// (`other_pen`: has_other_pen).
-pub(crate) fn drawn_box(hdc: HDC, r: RECT, other_pen: bool) -> RECT {
-    if !other_pen {
-        return r;
-    }
-    let pen = super::lock().dcs.get(hdc).map(|dc| dc.pen.0);
-    let Some(log) = pen.and_then(super::pen::logpen_of) else {
-        return r;
+/// Whether `pen` isn't plain under DC `hdc`'s `mapping`, and the box RoundRect or Arc marks with
+/// it in device rectangle `r`: pen_box's when it isn't.
+pub(crate) fn marked_box(hdc: HDC, r: RECT, pen: HPEN, mapping: &Mapping) -> (bool, RECT) {
+    let Some(log) = super::pen::logpen_of(pen).filter(|log| !is_plain(log, mapping)) else {
+        return (false, r);
     };
-    let gdi = super::lock();
-    gdi.dcs.get(hdc).map_or(r, |dc| pen_box(dc, &log, r, false))
+    let marked = super::lock()
+        .dcs
+        .get(hdc)
+        .map_or(r, |dc| pen_box(dc, &log, r, false));
+    (true, marked)
 }

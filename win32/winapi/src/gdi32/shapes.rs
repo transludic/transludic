@@ -385,8 +385,8 @@ pub fn RoundRect(
             "RoundRect under rotated or sheared GM_ADVANCED world transform: drawn axis-aligned"
         );
     }
-    let other_pen = super::stroke::has_other_pen(hdc);
-    super::bounds::add_clipped_bounds(hdc, super::stroke::drawn_box(hdc, rect, other_pen));
+    let (other_pen, marked) = super::stroke::marked_box(hdc, rect, pen_handle, &mapping);
+    super::bounds::add_clipped_bounds(hdc, marked);
     if bmp.pixels == 0 {
         crate::faked::faked!(
             "gdi32",
@@ -586,8 +586,8 @@ pub fn Arc(
             "Arc under rotated or sheared GM_ADVANCED world transform: drawn axis-aligned"
         );
     }
-    let other_pen = super::stroke::has_other_pen(hdc);
-    super::bounds::add_clipped_bounds(hdc, super::stroke::drawn_box(hdc, rect, other_pen));
+    let (other_pen, marked) = super::stroke::marked_box(hdc, rect, pen_handle, &mapping);
+    super::bounds::add_clipped_bounds(hdc, marked);
     if bmp.pixels == 0 {
         crate::faked::faked!(
             "gdi32",
