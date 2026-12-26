@@ -5,9 +5,9 @@
 #![cfg(all(target_arch = "x86_64", target_os = "linux"))]
 
 use crate::llvm_long;
-use crate::tests_long_hw::{Case, assemble, case, check, lay, lower};
+use crate::tests_long_hw::{Case, assemble, case, check, inputs, lay, lower, translate};
 use iced_x86::code_asm::*;
-use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+use iced_x86::{Code, Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 use runtime::Context;
 
 /// Locked `add`, `sub`, `and`, `or`, `xor` in 8/16/32/64-bit sizes (register and immediate
@@ -403,6 +403,300 @@ fn locked_bit_cases() {
 #[test]
 fn prefetch_cases() {
     check(prefetches(), "long-prefetch");
+}
+
+/// One locked instruction per case (preceded by `cmp r14, r15` so every modified and untouched
+/// flag is compared directly against the processor) across 8, 16, 32 and 64 bits, including
+/// `inc`/`dec` CF preservation at 8/16/32 bits and `bts`/`btr`/`btc` ZF preservation (H517).
+fn locked_width_flags() -> Vec<Case> {
+    let mut v: Vec<Case> = Vec::new();
+    let mut add = |name: &str, f: fn(&mut CodeAssembler) -> Result<(), IcedError>| {
+        v.push(case(name, move |a, l| {
+            a.mov(rsi, l.data + 0x100)?;
+            a.cmp(r14, r15)?;
+            f(a)?;
+            a.ret()
+        }));
+    };
+    // lock add (reg & imm) at 8/16/32/64
+    add("lock add r8", |a| a.lock().add(byte_ptr(rsi), cl));
+    add("lock add r16", |a| a.lock().add(word_ptr(rsi), cx));
+    add("lock add r32", |a| a.lock().add(dword_ptr(rsi), ecx));
+    add("lock add r64", |a| a.lock().add(qword_ptr(rsi), rcx));
+    add("lock add imm8", |a| a.lock().add(byte_ptr(rsi), 0x7f));
+    add("lock add imm16", |a| a.lock().add(word_ptr(rsi), 0x7fff));
+    add("lock add imm32", |a| a.lock().add(dword_ptr(rsi), -1));
+    // lock sub (reg & imm) at 8/16/32/64
+    add("lock sub r8", |a| a.lock().sub(byte_ptr(rsi), dl));
+    add("lock sub r16", |a| a.lock().sub(word_ptr(rsi), dx));
+    add("lock sub r32", |a| a.lock().sub(dword_ptr(rsi), edx));
+    add("lock sub r64", |a| a.lock().sub(qword_ptr(rsi), rdx));
+    add("lock sub imm8", |a| a.lock().sub(byte_ptr(rsi), 1));
+    add("lock sub imm16", |a| a.lock().sub(word_ptr(rsi), -1));
+    add("lock sub imm32", |a| a.lock().sub(dword_ptr(rsi), 0x8000));
+    // lock and / or / xor at 8/16/32/64
+    add("lock and 8", |a| a.lock().and(byte_ptr(rsi), r8b));
+    add("lock and 16", |a| a.lock().and(word_ptr(rsi), r8w));
+    add("lock and 32", |a| a.lock().and(dword_ptr(rsi), r8d));
+    add("lock and 64", |a| a.lock().and(qword_ptr(rsi), r8));
+    add("lock or 8", |a| a.lock().or(byte_ptr(rsi), r9b));
+    add("lock or 16", |a| a.lock().or(word_ptr(rsi), r9w));
+    add("lock or 32", |a| a.lock().or(dword_ptr(rsi), r9d));
+    add("lock or 64", |a| a.lock().or(qword_ptr(rsi), r9));
+    add("lock xor 8", |a| a.lock().xor(byte_ptr(rsi), r10b));
+    add("lock xor 16", |a| a.lock().xor(word_ptr(rsi), r10w));
+    add("lock xor 32", |a| a.lock().xor(dword_ptr(rsi), r10d));
+    add("lock xor 64", |a| a.lock().xor(qword_ptr(rsi), r10));
+    // lock inc / dec at 8/16/32/64 (cmp r14, r15 varies CF across inputs)
+    add("lock inc 8", |a| a.lock().inc(byte_ptr(rsi)));
+    add("lock inc 16", |a| a.lock().inc(word_ptr(rsi)));
+    add("lock inc 32", |a| a.lock().inc(dword_ptr(rsi)));
+    add("lock inc 64", |a| a.lock().inc(qword_ptr(rsi)));
+    add("lock dec 8", |a| a.lock().dec(byte_ptr(rsi)));
+    add("lock dec 16", |a| a.lock().dec(word_ptr(rsi)));
+    add("lock dec 32", |a| a.lock().dec(dword_ptr(rsi)));
+    add("lock dec 64", |a| a.lock().dec(qword_ptr(rsi)));
+    // lock inc / dec wrap with explicit CF=0 and CF=1 at 8/16/32 bits
+    add("lock inc 8 wrap cf0", |a| {
+        a.mov(byte_ptr(rsi), 0xffu8 as i32)?;
+        a.clc()?;
+        a.lock().inc(byte_ptr(rsi))
+    });
+    add("lock inc 16 wrap cf1", |a| {
+        a.mov(word_ptr(rsi), 0xffffu16 as i32)?;
+        a.stc()?;
+        a.lock().inc(word_ptr(rsi))
+    });
+    add("lock inc 32 of cf0", |a| {
+        a.mov(dword_ptr(rsi), 0x7fff_ffffi32)?;
+        a.clc()?;
+        a.lock().inc(dword_ptr(rsi))
+    });
+    add("lock dec 8 zero cf1", |a| {
+        a.mov(byte_ptr(rsi), 0)?;
+        a.stc()?;
+        a.lock().dec(byte_ptr(rsi))
+    });
+    add("lock dec 16 int_min cf0", |a| {
+        a.mov(word_ptr(rsi), 0x8000u16 as i32)?;
+        a.clc()?;
+        a.lock().dec(word_ptr(rsi))
+    });
+    add("lock dec 32 zero cf1", |a| {
+        a.mov(dword_ptr(rsi), 0)?;
+        a.stc()?;
+        a.lock().dec(dword_ptr(rsi))
+    });
+    // lock not at 8/16/32/64 (all flags untouched)
+    add("lock not 8", |a| a.lock().not(byte_ptr(rsi)));
+    add("lock not 16", |a| a.lock().not(word_ptr(rsi)));
+    add("lock not 32", |a| a.lock().not(dword_ptr(rsi)));
+    add("lock not 64", |a| a.lock().not(qword_ptr(rsi)));
+    // lock neg at 8/16/32/64 (data, 0, INT_MIN)
+    add("lock neg 8", |a| a.lock().neg(byte_ptr(rsi)));
+    add("lock neg 16", |a| a.lock().neg(word_ptr(rsi)));
+    add("lock neg 32", |a| a.lock().neg(dword_ptr(rsi)));
+    add("lock neg 64", |a| a.lock().neg(qword_ptr(rsi)));
+    add("lock neg 8 zero", |a| {
+        a.mov(byte_ptr(rsi), 0)?;
+        a.stc()?;
+        a.lock().neg(byte_ptr(rsi))
+    });
+    add("lock neg 16 int_min", |a| {
+        a.mov(word_ptr(rsi), 0x8000u16 as i32)?;
+        a.clc()?;
+        a.lock().neg(word_ptr(rsi))
+    });
+    add("lock neg 32 int_min", |a| {
+        a.mov(dword_ptr(rsi), 0x8000_0000u32 as i32)?;
+        a.clc()?;
+        a.lock().neg(dword_ptr(rsi))
+    });
+    // lock xadd at 8/16/32/64
+    add("lock xadd 8", |a| a.lock().xadd(byte_ptr(rsi), al));
+    add("lock xadd 8 high", |a| a.lock().xadd(byte_ptr(rsi), bh));
+    add("lock xadd 16", |a| a.lock().xadd(word_ptr(rsi), cx));
+    add("lock xadd 32", |a| a.lock().xadd(dword_ptr(rsi), edx));
+    add("lock xadd 64", |a| a.lock().xadd(qword_ptr(rsi), r8));
+    // lock bts / btr / btc at 16/32/64 (ZF preserved, CF updated)
+    add("lock bts 16 imm", |a| a.lock().bts(word_ptr(rsi), 13));
+    add("lock bts 32 imm", |a| a.lock().bts(dword_ptr(rsi), 29));
+    add("lock bts 64 imm", |a| a.lock().bts(qword_ptr(rsi), 61));
+    add("lock btr 16 imm", |a| a.lock().btr(word_ptr(rsi), 11));
+    add("lock btr 32 imm", |a| a.lock().btr(dword_ptr(rsi), 27));
+    add("lock btr 64 imm", |a| a.lock().btr(qword_ptr(rsi), 59));
+    add("lock btc 16 imm", |a| a.lock().btc(word_ptr(rsi), 9));
+    add("lock btc 32 imm", |a| a.lock().btc(dword_ptr(rsi), 25));
+    add("lock btc 64 imm", |a| a.lock().btc(qword_ptr(rsi), 57));
+    for (name, f) in [
+        (
+            "lock bts 16 reg",
+            (|a: &mut CodeAssembler| a.lock().bts(word_ptr(rsi), cx))
+                as fn(&mut CodeAssembler) -> Result<(), IcedError>,
+        ),
+        ("lock btr 32 reg", |a| a.lock().btr(dword_ptr(rsi), ecx)),
+        ("lock bts 64 reg", |a| a.lock().bts(qword_ptr(rsi), rcx)),
+        ("lock btr 64 reg", |a| a.lock().btr(qword_ptr(rsi), rcx)),
+    ] {
+        v.push(case(name, move |a, l| {
+            a.mov(rsi, l.data + 0x200)?;
+            a.mov(rcx, -17i64 as u64)?;
+            a.cmp(r14, r15)?;
+            f(a)?;
+            a.ret()
+        }));
+    }
+    v
+}
+
+/// Locked operands with 67h 32-bit addressing, SIB scaled index, RIP-relative + immediate, and
+/// misaligned 8-byte locked accesses (H517).
+fn locked_addressing() -> Vec<Case> {
+    let rip_imm = |code: Code, disp: u64, imm: u64, kind: OpKind| {
+        let mut i = Instruction::default();
+        i.set_code(code);
+        i.set_has_lock_prefix(true);
+        i.set_op_kind(0, OpKind::Memory);
+        i.set_memory_base(Register::RIP);
+        i.set_memory_displacement64(disp);
+        i.set_memory_displ_size(8);
+        i.set_op_kind(1, kind);
+        match kind {
+            OpKind::Immediate8 => i.set_immediate8(imm as u8),
+            OpKind::Immediate8to32 => i.set_immediate8to32(imm as i32),
+            OpKind::Immediate32to64 => i.set_immediate32to64(imm as i64),
+            _ => unreachable!(),
+        }
+        i
+    };
+    vec![
+        case("lock 67h 32-bit addressing (base and SIB32)", |a, l| {
+            a.mov(esi, (l.data + 0x100) as u32)?;
+            a.mov(ebx, (l.data + 0x200) as u32)?;
+            a.mov(edi, 2u32)?;
+            a.cmp(r14, r15)?;
+            a.lock().add(dword_ptr(esi + 0x40), ecx)?;
+            a.lock().xadd(word_ptr(esi + 0x44), dx)?;
+            a.lock().inc(qword_ptr(ebx + edi * 8 + 0x30))?;
+            a.lock().bts(dword_ptr(ebx + edi * 8 + 0x38), 19)?;
+            a.ret()
+        }),
+        case("lock 64-bit SIB scaled index", |a, l| {
+            a.mov(rbx, l.data + 0x200)?;
+            a.mov(rdi, 3u64)?;
+            a.cmp(r14, r15)?;
+            a.lock().add(qword_ptr(rbx + rdi * 8 + 0x30), rcx)?;
+            a.lock().xadd(qword_ptr(rbx + rdi * 8 + 0x38), rax)?;
+            a.lock().neg(dword_ptr(rbx + rdi * 4 + 0x50))?;
+            a.lock().btr(word_ptr(rbx + rdi * 2 + 0x60), 7)?;
+            a.ret()
+        }),
+        case("lock RIP-relative with immediate (add64)", move |a, l| {
+            a.cmp(r14, r15)?;
+            a.add_instruction(rip_imm(
+                Code::Add_rm64_imm32,
+                l.data + 0x380,
+                0x1234_5678,
+                OpKind::Immediate32to64,
+            ))?;
+            a.ret()
+        }),
+        case("lock RIP-relative with immediate (or8)", move |a, l| {
+            a.cmp(r14, r15)?;
+            a.add_instruction(rip_imm(
+                Code::Or_rm8_imm8,
+                l.data + 0x388,
+                0x81,
+                OpKind::Immediate8,
+            ))?;
+            a.ret()
+        }),
+        case("lock RIP-relative with immediate (sub32)", move |a, l| {
+            a.cmp(r14, r15)?;
+            a.add_instruction(rip_imm(
+                Code::Sub_rm32_imm8,
+                l.data + 0x38c,
+                7,
+                OpKind::Immediate8to32,
+            ))?;
+            a.ret()
+        }),
+        case("lock RIP-relative with immediate (bts64)", move |a, l| {
+            a.cmp(r14, r15)?;
+            a.add_instruction(rip_imm(
+                Code::Bts_rm64_imm8,
+                l.data + 0x390,
+                5,
+                OpKind::Immediate8,
+            ))?;
+            a.ret()
+        }),
+        case("lock misaligned 8-byte accesses", |a, l| {
+            a.mov(rsi, l.data + 0x100)?;
+            a.cmp(r14, r15)?;
+            a.lock().add(qword_ptr(rsi + 3), rcx)?;
+            a.lock().xadd(qword_ptr(rsi + 13), rax)?;
+            a.lock().inc(qword_ptr(rsi + 25))?;
+            a.lock().neg(qword_ptr(rsi + 39))?;
+            a.lock().bts(qword_ptr(rsi + 51), 17)?;
+            a.ret()
+        }),
+        // Single misaligned 8-byte locked op right before ret so its flags are checked directly.
+        case("lock misaligned 8-byte add flags", |a, l| {
+            a.mov(rsi, l.data + 0x100)?;
+            a.cmp(r14, r15)?;
+            a.lock().add(qword_ptr(rsi + 5), rcx)?;
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn locked_width_flag_cases() {
+    check(locked_width_flags(), "long-lock-widths");
+}
+
+#[test]
+fn locked_addressing_cases() {
+    check(locked_addressing(), "long-lock-addr");
+}
+
+/// Locked memory operands with a `gs:` segment prefix add `Regs64::gs_base` (the harness puts
+/// it at `data + 0x800`; H517).
+#[test]
+fn locked_gs_segment() {
+    let l = lay();
+    let cases = vec![case("lock gs", |a, _| {
+        a.lock().add(qword_ptr(0x30).gs(), rcx)?;
+        a.mov(edx, 0x10)?;
+        a.lock().inc(dword_ptr(rdx + 0x30).gs())?;
+        a.lock().xadd(word_ptr(0x48).gs(), ax)?;
+        a.lock().bts(qword_ptr(0x50).gs(), 5)?;
+        a.ret()
+    })];
+    let built = assemble(&cases, &l);
+    let (mut xl, _lib) = translate(&built, "long-lock-gs", true, &|_| {});
+    for (state, mem) in inputs(&l) {
+        let (out, after) = xl.run(built[0].start, &state, &mem);
+        let mut expect = mem.clone();
+        let q0 = u64::from_le_bytes(expect.data[0x830..0x838].try_into().unwrap());
+        expect.data[0x830..0x838].copy_from_slice(&q0.wrapping_add(state.gpr[1]).to_le_bytes());
+        let d0 = u32::from_le_bytes(expect.data[0x840..0x844].try_into().unwrap());
+        expect.data[0x840..0x844].copy_from_slice(&d0.wrapping_add(1).to_le_bytes());
+        let w0 = u16::from_le_bytes(expect.data[0x848..0x84a].try_into().unwrap());
+        let ax0 = state.gpr[0] as u16;
+        expect.data[0x848..0x84a].copy_from_slice(&w0.wrapping_add(ax0).to_le_bytes());
+        let q1 = u64::from_le_bytes(expect.data[0x850..0x858].try_into().unwrap());
+        expect.data[0x850..0x858].copy_from_slice(&(q1 | (1u64 << 5)).to_le_bytes());
+
+        assert_eq!(after.data, expect.data, "gs: locked memory mismatch");
+        assert_eq!(
+            out.gpr[0],
+            (state.gpr[0] & !0xffff) | w0 as u64,
+            "gs: lock xadd ax mismatch"
+        );
+        assert_eq!(out.flags & 1, (q1 >> 5) & 1, "gs: lock bts CF mismatch");
+    }
 }
 
 /// Every locked instruction lowers to the atomic runtime entry (`@tcir_long_locked` for 64-bit,

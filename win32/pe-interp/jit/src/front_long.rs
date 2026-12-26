@@ -697,6 +697,9 @@ impl B {
                     at = self.bin(Bin::Add, at, d);
                 }
                 if i.has_lock_prefix() {
+                    if i.mnemonic() == Mnemonic::Bt {
+                        return Err("lock prefix");
+                    }
                     let one = self.c(t, 1);
                     let m1 = self.bin(Bin::Shl, one, bit);
                     let (lop, val) = match i.mnemonic() {
@@ -977,6 +980,9 @@ impl B {
             }
             Add | Adc => {
                 if i.has_lock_prefix() {
+                    if m != Add {
+                        return Err("lock prefix");
+                    }
                     let (at, b) = (self.ea(i)?, self.rd(i, 1)?);
                     let t = mem_int(i, 0)?;
                     if self.ty(b) != t {
@@ -993,6 +999,9 @@ impl B {
             }
             Sub | Sbb | Cmp => {
                 if i.has_lock_prefix() {
+                    if m != Sub {
+                        return Err("lock prefix");
+                    }
                     let (at, b) = (self.ea(i)?, self.rd(i, 1)?);
                     let t = mem_int(i, 0)?;
                     if self.ty(b) != t {
@@ -1016,6 +1025,9 @@ impl B {
                     _ => (Bin::And, LOCKED_AND),
                 };
                 if i.has_lock_prefix() {
+                    if m == Test {
+                        return Err("lock prefix");
+                    }
                     let (at, b) = (self.ea(i)?, self.rd(i, 1)?);
                     let t = mem_int(i, 0)?;
                     if self.ty(b) != t {
