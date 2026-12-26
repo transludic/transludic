@@ -75,6 +75,54 @@ pub struct Partition {
     pub split: HashMap<u32, u32>,
 }
 
+impl Partition {
+    /// H215 / H243: attach `incomplete_jumps` and `trimmed_jump_targets` after partitioning.
+    /// Any trimmed valid-code target already inside the jump's own function (`f.blocks`) is
+    /// restored directly into `self.jump_targets[&at]` (while keeping `at` in `incomplete_jumps`),
+    /// so real in-function cases (overlapping interior tables H181, biased bases H181, negative
+    /// indices H182) stay compiled as direct in-function branches — consistent across `tcir`,
+    /// `ir_depths`, `callflags`, and `looplist` — without marking them `OUTSIDE` in `Kept::new`
+    /// and forcing spurious `tm_*` second bodies on large switch-heavy functions.
+    pub fn attach_trimmed(
+        &mut self,
+        incomplete_jumps: HashSet<u32>,
+        trimmed_jump_targets: HashMap<u32, Vec<u32>>,
+        blocks: &HashMap<u32, Block>,
+    ) {
+        self.incomplete_jumps = incomplete_jumps;
+        self.trimmed_jump_targets = trimmed_jump_targets;
+        if self.incomplete_jumps.is_empty() || self.trimmed_jump_targets.is_empty() {
+            return;
+        }
+        for f in &self.funcs {
+            for &b in &f.blocks {
+                let Some(last) = blocks.get(&b).and_then(instrs).and_then(|is| is.last()) else {
+                    continue;
+                };
+                let at = last.ip.to_addr();
+                if !self.incomplete_jumps.contains(&at) {
+                    continue;
+                }
+                let Some(trimmed) = self.trimmed_jump_targets.get(&at) else {
+                    continue;
+                };
+                let entry = self.jump_targets.entry(at).or_default();
+                let mut added = false;
+                for &t in trimmed {
+                    if f.blocks.contains(&t) && !entry.contains(&t) {
+                        entry.push(t);
+                        added = true;
+                    }
+                }
+                if added {
+                    entry.sort();
+                    entry.dedup();
+                }
+            }
+        }
+    }
+}
+
 /// Larger functions are split into consecutive chunks, each compiled as its own function,
 /// except for compact IR switches below and, with --target native, every function lowered to
 /// IR. rustc's time grows faster than linearly with function size (SoftDrv's 2127-block

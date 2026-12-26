@@ -1952,8 +1952,22 @@ fn h215_trimmed_switch_targets_are_kept() {
     );
 
     let mut part = func::partition(&state.blocks, &state.jump_targets, F, &[F]);
-    part.incomplete_jumps = state.incomplete_jumps.clone();
-    part.trimmed_jump_targets = state.trimmed_jump_targets.clone();
+    part.attach_trimmed(
+        state.incomplete_jumps.clone(),
+        state.trimmed_jump_targets.clone(),
+        &state.blocks,
+    );
+    // H215 / H243: trimmed cases already in `F.blocks` are restored directly into `part.jump_targets`
+    // for both overlapping jumps (direct in-function switch arms, no runtime dispatch or interpreter)
+    // while keeping both jumps in `incomplete_jumps` and avoiding a spurious `tm_F` second body.
+    assert_eq!(
+        part.jump_targets.get(&J1).map(Vec::as_slice),
+        Some(&[C0, C1, C2, C3][..])
+    );
+    assert_eq!(
+        part.jump_targets.get(&J2).map(Vec::as_slice),
+        Some(&[C0, C1, C2, C3][..])
+    );
     let native = Kept::new(
         &part,
         &state.blocks,
@@ -1964,16 +1978,35 @@ fn h215_trimmed_switch_targets_are_kept() {
     );
     for c in [C0, C1, C2, C3] {
         assert!(
-            native.keeps(c),
-            "H215 intra-function: trimmed real case {c:#x} must be kept in F"
+            !native.keeps(c),
+            "H243 whole-function: in-function restored switch case {c:#x} must not force tm_F"
         );
-        assert_ne!(native.why(c) & kept::OUTSIDE, 0);
+    }
+    // Lowering F must emit direct in-function branches for all 4 cases from both switches.
+    let cg = super::CodeGen::new(&state, false, false, false);
+    let r = cg.try_ir(&part.funcs[0], &part, &state.blocks).unwrap();
+    let direct_targets: std::collections::BTreeSet<u32> = r
+        .blocks
+        .iter()
+        .flat_map(|b| b.ops.iter())
+        .filter_map(|op| match op {
+            crate::ir::Op::Br(crate::ir::Target::Block(e))
+            | crate::ir::Op::BrIf(_, crate::ir::Target::Block(e)) => {
+                Some(r.blocks[e.to as usize].pc)
+            }
+            _ => None,
+        })
+        .collect();
+    for c in [C0, C1, C2, C3] {
+        assert!(
+            direct_targets.contains(&c),
+            "H215/H243: lowered IR for F must branch directly to {c:#x}"
+        );
     }
 
     // Part 2: two separate functions F1 (jmp [eax*4+T]) and F2 (jmp [ecx*4+T+8]) with adjacent
-    // tables in memory. Trimming F2's slots off F1's unbounded table must NOT force spurious
-    // `OUTSIDE` mid-function entries onto F2 (which would emit a `tm_*` second body on F2), and
-    // vice versa.
+    // tables in memory. Trimming F2's slots off F1's unbounded table must NOT pull F2's cases
+    // into F1 or force spurious `OUTSIDE` mid-function entries onto F2, and vice versa.
     let mut s2 = State::default();
     s2.module = Module::Windows(WindowsModule {
         bits: 32,
@@ -1999,8 +2032,19 @@ fn h215_trimmed_switch_targets_are_kept() {
         ..Default::default()
     });
     let mut part2 = func::partition(&s2.blocks, &s2.jump_targets, J1, &[J1, J2]);
-    part2.incomplete_jumps = s2.incomplete_jumps.clone();
-    part2.trimmed_jump_targets = s2.trimmed_jump_targets.clone();
+    part2.attach_trimmed(
+        s2.incomplete_jumps.clone(),
+        s2.trimmed_jump_targets.clone(),
+        &s2.blocks,
+    );
+    assert_eq!(
+        part2.jump_targets.get(&J1).map(Vec::as_slice),
+        Some(&[C0, C1][..])
+    );
+    assert_eq!(
+        part2.jump_targets.get(&J2).map(Vec::as_slice),
+        Some(&[C2, C3][..])
+    );
     let native2 = Kept::new(
         &part2,
         &s2.blocks,
@@ -2014,6 +2058,32 @@ fn h215_trimmed_switch_targets_are_kept() {
             !native2.keeps(c),
             "H215 separate-function tables: trimmed target {c:#x} owned by another function must not force a mid-function entry"
         );
+    }
+
+    // Part 2b: split function where J1 is in chunk 1 (F) and trimmed cases C2, C3 live in a
+    // sibling chunk (J2) of the same split function: Kept::new must keep C2, C3 as OUTSIDE.
+    let mut part_split = func::partition(&state.blocks, &state.jump_targets, F, &[F, J2]);
+    part_split.split.insert(F, F);
+    part_split.split.insert(J2, F);
+    part_split.attach_trimmed(
+        state.incomplete_jumps.clone(),
+        state.trimmed_jump_targets.clone(),
+        &state.blocks,
+    );
+    let native_split = Kept::new(
+        &part_split,
+        &state.blocks,
+        &state.taken,
+        &state.resolved_indirect,
+        false,
+        &|_, _| kept::Leaves::No,
+    );
+    for c in [C0, C1, C2, C3] {
+        assert!(
+            native_split.keeps(c),
+            "H215 split-function: trimmed target {c:#x} in sibling chunk must stay kept as OUTSIDE"
+        );
+        assert_ne!(native_split.why(c) & kept::OUTSIDE, 0);
     }
 
     // Part 3: when both adjacent switches are bounded, neither is incomplete and internal cases

@@ -197,19 +197,19 @@ impl Kept {
                         {
                             *why.entry(t).or_default() |= OUTSIDE;
                         }
-                        // H215: targets trimmed off an adjacent jump table (incomplete_jumps) may
-                        // still be real cases of this jump (e.g. overlapping interior tables H181
-                        // or negative indices H182). Keep trimmed valid-code targets owned by the
-                        // jump's own function (or its split chunks) enterable so runtime dispatch
-                        // reaches compiled code instead of falling back to the interpreter, while
-                        // avoiding spurious `tm_*` second bodies on unrelated neighbouring
-                        // functions whose adjacent tables were trimmed away.
+                        // H215 / H243: trimmed targets already in `f.blocks` are restored directly
+                        // into `part.jump_targets[&at]` by `Partition::attach_trimmed` (direct
+                        // in-function switch arms, zero `tm_*` bloat). Keep only trimmed valid-code
+                        // targets residing in a sibling chunk of the same split function
+                        // (`!f.blocks.contains(&t) && group(o) == my_group`) as `OUTSIDE`.
                         if part.incomplete_jumps.contains(&at)
                             && let Some(trimmed) = part.trimmed_jump_targets.get(&at)
                         {
                             let my_group = group(f.entry);
                             for &t in trimmed {
-                                if part.owner.get(&t).is_some_and(|&o| group(o) == my_group) {
+                                if !f.blocks.contains(&t)
+                                    && part.owner.get(&t).is_some_and(|&o| group(o) == my_group)
+                                {
                                     *why.entry(t).or_default() |= OUTSIDE;
                                 }
                             }

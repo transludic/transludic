@@ -1814,8 +1814,11 @@ regs.esp = {stack_pointer:#x};
                 },
                 limit,
             );
-            part.incomplete_jumps = self.incomplete_jumps.clone();
-            part.trimmed_jump_targets = self.trimmed_jump_targets.clone();
+            part.attach_trimmed(
+                self.incomplete_jumps.clone(),
+                self.trimmed_jump_targets.clone(),
+                self.blocks,
+            );
             if !whole {
                 return part;
             }
