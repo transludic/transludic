@@ -401,6 +401,7 @@ pub fn FindWindowW(ctx: &mut Context, lpClassName: u32, lpWindowName: u32) -> HW
 /// Wine: dlls/user32/message.c WaitForInputIdle -> dlls/win32u/message.c NtUserWaitForInputIdle:
 /// validates `hProcess` (returns WAIT_FAILED for invalid handles or already-exited processes)
 /// and returns 0 (idle) for a live process.
+// provenance: wine-informed dlls/user32/message.c WaitForInputIdle
 #[win32_derive::dllexport]
 pub fn WaitForInputIdle(ctx: &mut Context, hProcess: crate::HANDLE, _dwMilliseconds: u32) -> u32 {
     const WAIT_OBJECT_0: u32 = 0;
