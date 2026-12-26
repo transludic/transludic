@@ -490,6 +490,40 @@ fn inside_frames_keep_their_width() {
     replay("inside_frames_keep_their_width", heading, as_recorded);
 }
 
+/// The same page, with a pen that comes to less than half a pixel one way (no recording: Wine's pen
+/// is as wide as its x axis says).
+#[test]
+fn an_inside_frame_stays_in_under_an_uneven_mapping() {
+    in_own_process(
+        &format!(
+            "{}::an_inside_frame_stays_in_under_an_uneven_mapping",
+            module_path!()
+        ),
+        || {
+            let mut page = Page::new();
+            let wide = page.run("map 1 10 10 1 pen inside 1 rect 2 20 7 80");
+            // (First what the calls said: nothing.)
+            let rows: Vec<usize> = wide
+                .iter()
+                .skip(1)
+                .flat_map(|l| {
+                    let y: usize = l.split(' ').next().unwrap().parse().unwrap();
+                    y..=y + l.matches('=').count()
+                })
+                .collect();
+            assert_eq!(rows, [2, 3, 4, 5, 6, 7], "{wide:?}");
+            let high = page.run("map 10 1 1 10 pen inside 1 rect 20 2 80 7");
+            for line in high.iter().skip(1) {
+                let mut words = line.split(' ').skip(1);
+                let x: usize = words.next().unwrap().parse().unwrap();
+                let pixels = words.next().unwrap().trim_end_matches('=');
+                assert_eq!((x, pixels.len()), (2, 6), "{high:?}");
+            }
+            assert!(high.len() > 1);
+        },
+    );
+}
+
 #[test]
 fn bounds_of_lines_and_rectangles() {
     replay("bounds_of_lines_and_rectangles", "bounds", as_recorded);

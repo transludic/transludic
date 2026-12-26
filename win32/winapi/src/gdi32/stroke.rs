@@ -451,7 +451,7 @@ fn frame(style: u32, kind: &PenKind, r: RECT) -> RECT {
         return last;
     }
     let (ux, uy) = pen.to_device.unit_extent();
-    let pixels = |u: f64| (2.0 * pen.half * u).round() as i32;
+    let pixels = |u: f64| ((2.0 * pen.half * u).round() as i32).max(1);
     let ((l, right), (t, b)) = (inside(pixels(ux)), inside(pixels(uy)));
     RECT {
         left: last.left.saturating_add(l),
@@ -552,8 +552,9 @@ pub(crate) fn wide_round_rect(
 
 /// Arc with a wide pen: the ellipse in device rectangle `r`, from the ray through `from` to the
 /// one through `to`. False for another pen, which draws the caller's points. A PS_INSIDEFRAME pen
-/// wider than the rectangle draws nothing; one only higher than it does (recorded:
-/// "inside frames"; Wine's heap is damaged by the latter with pens some 6 pixels too wide).
+/// wider than the rectangle draws nothing (recorded: "inside frames"). One only
+/// higher than it does draw; no test holds that, as our curve's pixels differ from Wine's (3463), and
+/// Wine damages its heap there with pens some 6 pixels too wide.
 pub(crate) fn wide_arc(
     memory: &mut runtime::Memory,
     hdc: HDC,
