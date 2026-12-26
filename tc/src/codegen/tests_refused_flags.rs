@@ -414,3 +414,93 @@ fn child() {
     let target = std::env::var("TC_REFUSED_TARGET");
     assert!(bad.is_empty(), "{target:?}:\n{}", bad.join("\n"));
 }
+
+/// H320 + H321: `push 1; call g; add esp, 4; cmp eax, 5; push T; ret` (with `g` itself calling
+/// `h`, so `direct_ret_pop` returns `None` and only `tc`'s `bodies.ret_pop` +
+/// `func::direct_ret_pops` prove `g`'s cleanup):
+/// - `tc` must flag `MID`'s `ret` in both portable (`@tcir_ret_dispatch`) and register
+///   (`@tcir_ret_jump`) IR via `bodies.ret_pop`,
+/// - `front.rs` must keep `cmp eax, 5` flags live across `push T; ret`,
+/// - executing through `tc`'s full pipeline must match the host CPU on both targets.
+#[test]
+fn call_push_ret_flags_and_bodies_ret_pop() {
+    for target in [HOST, "riscv64gc-unknown-linux-gnu"] {
+        in_child("flags::h320_h321_child", &[("TC_REFUSED_TARGET", target)]);
+    }
+}
+
+#[test]
+#[ignore = "call_push_ret_flags_and_bodies_ret_pop runs it, with tc's environment"]
+fn h320_h321_child() {
+    use iced_x86::code_asm::esp;
+    let Some(out) = std::env::var_os("TC_REFUSED_OUT").map(PathBuf::from) else {
+        return;
+    };
+    let v = vec![case(
+        "call_push_ret_flags",
+        &[],
+        &[
+            // fn 0 (caller): varies eax across 0..=7, calls MID, stores result; does NOT read
+            // flags after `call MID`, so `MID` has `returns_flags == false`.
+            |a, e| {
+                a.mov(eax, ecx)?;
+                a.and(eax, 7)?;
+                a.call(e.at[1] as u64)?;
+                a.mov(dword_ptr(edi), eax)?;
+                a.ret()
+            },
+            // fn 1 (MID): push 1; call G; add esp, 4; cmp eax, 5; push T; ret
+            |a, e| {
+                a.push(1)?;
+                a.call(e.at[2] as u64)?;
+                a.add(esp, 4)?;
+                a.cmp(eax, 5)?;
+                a.push(e.at[3] as i32)?;
+                a.ret()
+            },
+            // fn 2 (G): calls H so call-free `direct_ret_pop` returns None; only module-wide
+            // `bodies.ret_pop` and `func::direct_ret_pops` prove `ret_pop == 0`.
+            |a, e| {
+                a.call(e.at[4] as u64)?;
+                a.ret()
+            },
+            // fn 3 (T): reads ZF from MID's `cmp eax, 5`!
+            |a, _| {
+                let mut eq = a.create_label();
+                a.je(eq)?;
+                a.mov(eax, 0x1111)?;
+                a.ret()?;
+                a.set_label(&mut eq)?;
+                a.mov(eax, 0x9999)?;
+                a.ret()
+            },
+            // fn 4 (H): inc eax; ret
+            |a, _| {
+                a.inc(eax)?;
+                a.ret()
+            },
+        ],
+    )];
+    let p = program(v);
+    translate(&p, &out).unwrap();
+
+    // H321: verify tc's `bodies.ret_pop` propagated to MID's generated IR in both forms.
+    let mid = p.at[0][1];
+    let ll_port = std::fs::read_to_string(out.join(format!("ir/t_{mid:x}.ll"))).unwrap();
+    let ll_reg = std::fs::read_to_string(out.join(format!("ir/t_{mid:x}.ll-x86_64"))).unwrap();
+    assert!(
+        ll_port.contains("@tcir_ret_dispatch("),
+        "H321: portable MID must emit @tcir_ret_dispatch via bodies.ret_pop:\n{ll_port}"
+    );
+    assert!(
+        ll_reg.contains("@tcir_ret_jump("),
+        "H321: register MID must emit @tcir_ret_jump via bodies.ret_pop:\n{ll_reg}"
+    );
+
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let bad = run_all(&p, load(&out));
+    let target = std::env::var("TC_REFUSED_TARGET");
+    assert!(bad.is_empty(), "{target:?}:\n{}", bad.join("\n"));
+}

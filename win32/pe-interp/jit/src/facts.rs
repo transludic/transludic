@@ -4795,6 +4795,17 @@ pub fn return_regs(facts: &Facts, callers: &Callers, pointer: u8) -> (BTreeMap<u
         changed
     }
     let mut indirect = pointer & ALL;
+    // A `ret` that pops another word (`push target; ret`, excluding `pops::Sum::Moved` helpers
+    // like `__SEH_epilog` / `_chkstk` that still return `[entry_esp]`) dispatches to an open
+    // function whose own `ret` returns directly to this function's caller: keep all return
+    // registers live on open functions so the target does not return `undef` in caller-live regs.
+    if facts
+        .funcs
+        .values()
+        .any(|f| f.counts.rets_elsewhere > 0 && !matches!(f.returns, pops::Sum::Moved(_)))
+    {
+        indirect |= ALL;
+    }
     loop {
         let mut changed = false;
         for (&pc, f) in &facts.funcs {

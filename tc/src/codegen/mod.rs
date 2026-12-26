@@ -247,6 +247,9 @@ pub struct CodeGen<'a> {
     /// `entry`) and those whose callers read the flags after the call (`ret`), set before any
     /// function is lowered (front::Formed::with_call_reads). None: every call reads them.
     ir_call_flags: Option<callflags::CallReads>,
+    /// IR in a 32-bit Windows image: known net `ret N` stack cleanup of direct callees
+    /// (`func::direct_ret_pops`), passed to `front::Formed::with_callee_pops` (H320).
+    ir_callee_pops: HashMap<u32, i32>,
     /// Flat-DOS Mode X (`--vga-planar` / `TC_VGA_PLANAR=1`): guard IR loads/stores on 0xA0000..0xB0000.
     vga_planar: bool,
     /// Fail translation on any IR-refused function (`--strict-ir` / `TC_IR_STRICT=1`).
@@ -321,6 +324,7 @@ impl<'a> CodeGen<'a> {
             wasm_kept: None,
             returns_flags: None,
             ir_call_flags: None,
+            ir_callee_pops: HashMap::new(),
             vga_planar: state.vga_planar,
             strict_ir: state.strict_ir,
             call_guards: if !state.module.segment_addressed() {
@@ -798,6 +802,8 @@ regs.esp = {stack_pointer:#x};
             {
                 self.ir_call_flags = Some((entry, ret));
             }
+            self.ir_callee_pops =
+                func::direct_ret_pops(&part, blocks, |i| self.smc_offsets(i).is_some());
         }
         if self.coverage_mode.is_on() {
             self.coverage = Some(coverage::Coverage::with_counts(

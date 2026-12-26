@@ -278,6 +278,7 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
     const STDCALL_CALLER: u32 = 0x10600;
     const BRANCH_SKIP: u32 = 0x10700;
     const CALL_PUSH_RET: u32 = 0x10800;
+    const UNKNOWN_CALLER: u32 = 0x10880;
 
     // CALLER: push esi; call MID; add eax, 100; pop esi; ret  (return address after call is unkept!)
     let caller_code = assemble(
@@ -394,6 +395,19 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
     );
     let call_push_ret_cont = CALL_PUSH_RET + 2 + 5;
 
+    // UNKNOWN_CALLER (H321 negative check): push 1; call dword ptr [DATA + 16]; ret
+    // (indirect/import callee has unknown stack cleanup, so `ret` must NOT be flagged).
+    let unknown_caller_code = assemble(
+        &b(|a| {
+            a.push(1)?;
+            a.call(dword_ptr(DATA + 16))?;
+            a.ret()
+        }),
+        UNKNOWN_CALLER,
+        "r28_unknown_caller",
+    );
+    let unknown_caller_ret = UNKNOWN_CALLER + 2 + 6;
+
     // BRANCH_SKIP (negative check): if (eax & 1) add esp, 4; ret (esp in Range(4, 8))
     let branch_skip_code = assemble(
         &b(|a| {
@@ -424,6 +438,7 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
     let r_stdcall = lower(STDCALL_CALLER, &stdcall_code, &[stdcall_ret]);
     let r_branch = lower(BRANCH_SKIP, &branch_skip_code, &[branch_done]);
     let r_call_push_ret = lower(CALL_PUSH_RET, &call_push_ret_code, &[call_push_ret_cont]);
+    let r_unknown_caller = lower(UNKNOWN_CALLER, &unknown_caller_code, &[unknown_caller_ret]);
 
     let regs = [
         r_caller,
@@ -436,6 +451,7 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
         r_stdcall,
         r_branch,
         r_call_push_ret,
+        r_unknown_caller,
     ];
     let by_pc: HashMap<u32, &ir::Region> = regs.iter().map(|r| (r.pc, r)).collect();
     let resolve = |pc: u32| by_pc.contains_key(&pc).then(|| format!("tcc_{pc:x}"));
@@ -457,6 +473,7 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
     let (ll_stdcall_p, ll_stdcall_r) = llvm::module_tc_linked(&regs[7], &by_pc, &resolve, &plan);
     let (ll_branch_p, ll_branch_r) = llvm::module_tc_linked(&regs[8], &by_pc, &resolve, &plan);
     let (ll_cpr_p, ll_cpr_r) = llvm::module_tc_linked(&regs[9], &by_pc, &resolve, &plan);
+    let (ll_unk_p, ll_unk_r) = llvm::module_tc_linked(&regs[10], &by_pc, &resolve, &plan);
     let ll_caller_r = ll_caller_r.unwrap();
     let ll_mid_r = ll_mid_r.unwrap();
     let ll_target_r = ll_target_r.unwrap();
@@ -466,6 +483,7 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
     let ll_stdcall_r = ll_stdcall_r.unwrap();
     let ll_branch_r = ll_branch_r.unwrap();
     let ll_cpr_r = ll_cpr_r.unwrap();
+    let ll_unk_r = ll_unk_r.unwrap();
 
     for (kind, needle, positives, negatives) in [
         (
@@ -478,6 +496,7 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
                 ("DIV_FN", &ll_div_p),
                 ("STDCALL_CALLER", &ll_stdcall_p),
                 ("BRANCH_SKIP", &ll_branch_p),
+                ("UNKNOWN_CALLER", &ll_unk_p),
             ],
         ),
         (
@@ -490,6 +509,7 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
                 ("DIV_FN", &ll_div_r),
                 ("STDCALL_CALLER", &ll_stdcall_r),
                 ("BRANCH_SKIP", &ll_branch_r),
+                ("UNKNOWN_CALLER", &ll_unk_r),
             ],
         ),
     ] {

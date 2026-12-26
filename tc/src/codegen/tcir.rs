@@ -1197,9 +1197,23 @@ impl CodeGen<'_> {
                 let returns = ret.contains(&f.entry) || ret.contains(&owner);
                 let mut reads: HashSet<u32> = entry.iter().copied().collect();
                 reads.extend(&unknown_jumps);
+                let pops: HashMap<u32, i32> = code
+                    .iter()
+                    .filter_map(|(_, is)| is.last())
+                    .filter(|i| {
+                        i.iced.flow_control() == iced_x86::FlowControl::Call
+                            && i.iced.op_count() == 1
+                            && i.iced.op0_kind() == iced_x86::OpKind::NearBranch32
+                    })
+                    .filter_map(|i| {
+                        let t = i.iced.near_branch32();
+                        Some((t, *self.ir_callee_pops.get(&t)?))
+                    })
+                    .collect();
                 formed
                     .with_call_reads(reads, returns)
                     .with_tail_jumps(import_jumps)
+                    .with_callee_pops(pops)
             }
             None => formed,
         };

@@ -211,6 +211,10 @@ pub struct Formed {
     /// imports (not context-restoring ones), by instruction address. Combined with ESP-balanced
     /// pointer tail jumps in `pointer_tail_jumps()`.
     tail_jumps: HashSet<u32>,
+    /// tc, a Windows image: known net stack-pop (`ret N`, bytes popped past the return address)
+    /// of direct callees (`func::direct_ret_pops`), so `exit_flags()` preserves ESP tracking
+    /// across direct calls and flags intra-frame `push; ret` exits after a call (H320).
+    callee_pops: HashMap<u32, i32>,
     /// tc: the instructions left to an interpreter step (`tcfn::form_steps`), by address. Each
     /// block that reaches one leaves there with `EXIT_TRAP`, which comes back: whatever reads
     /// the region must take such an exit as reading and writing all the state (the registers,
@@ -315,6 +319,14 @@ impl Formed {
     /// imports (`jmp [iat]`).
     pub fn with_tail_jumps(mut self, jumps: HashSet<u32>) -> Self {
         self.tail_jumps = jumps;
+        self
+    }
+
+    /// tc, a Windows image: known `ret N` stack cleanup (bytes past the return address) of direct
+    /// callees (`callee_pops`), used by `exit_flags()` to preserve ESP tracking across direct
+    /// calls (H320).
+    pub fn with_callee_pops(mut self, pops: HashMap<u32, i32>) -> Self {
+        self.callee_pops = pops;
         self
     }
 }
@@ -594,7 +606,19 @@ impl Formed {
                         push_edge(s, st, &mut state, &mut work);
                     }
                 }
-                (End::Call | End::CallInd, Some(l)) if self.tc => {
+                (End::Call, Some(l)) if self.tc => {
+                    if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                        // H320: use the known direct callee stack pop (`ret N`) when available;
+                        // otherwise ESP becomes unknown while preserving ABI callee-saved regs.
+                        let mut next = st;
+                        next[0] = match self.callee_pops.get(&l.near_branch32()).copied() {
+                            Some(pop) => st[0].add(pop),
+                            None => Esp::Unknown,
+                        };
+                        push_edge(s, next, &mut state, &mut work);
+                    }
+                }
+                (End::CallInd, Some(l)) if self.tc => {
                     if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
                         // Callee cleanup unknown for ESP; preserve ABI callee-saved EBP/EBX/ESI/EDI.
                         let mut next = st;
@@ -1017,6 +1041,7 @@ pub fn form(
         call_reads: None,
         returns_flags: true,
         tail_jumps: HashSet::new(),
+        callee_pops: HashMap::new(),
         stepped: HashSet::new(),
     };
     let mut child: HashMap<(u32, u32), u32> = HashMap::new();
@@ -9024,6 +9049,7 @@ pub mod tcfn {
             call_reads: None,
             returns_flags: true,
             tail_jumps: HashSet::new(),
+            callee_pops: HashMap::new(),
             stepped,
         };
         let reject = |f: &Formed, i: &Instruction, why| Reject {

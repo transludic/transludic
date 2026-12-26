@@ -4834,6 +4834,10 @@ pub fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
 /// `intra_frame_ret_blocks`, using `callee_pop(target)` (bytes popped past the return address by a
 /// known direct callee, H281) to preserve exact `ESP` across direct calls instead of degrading to
 /// `AtLeast`.
+///
+/// Scope note (H323): intentionally skips flat DOS (`by_pc` / facts absent), pointer and import
+/// calls (unknown cleanup), and dynamic frames; those stay sound and fall back to the runtime
+/// dispatcher if an intra-frame `push; ret` ever runs there.
 pub fn intra_frame_ret_blocks_with(
     r: &Region,
     callee_pop: &dyn Fn(u32) -> Option<i32>,

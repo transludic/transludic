@@ -1762,6 +1762,325 @@ pub fn ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32
     fpu_ret_depths(part, blocks)
 }
 
+/// Known net stack-pop (`ret N`, bytes popped past the return address) of each non-split,
+/// non-hooked, non-patched 32-bit function whose reachable `ret`s all agree on an exact
+/// `ESP = entry + d` with `d >= 0` (H320). Computed before IR lowering so `front::Formed`
+/// preserves exact `ESP` across direct calls and keeps flags live at post-call intra-frame
+/// `push; ret` exits.
+pub fn direct_ret_pops(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    is_patched: impl Fn(&iced_x86::Instruction) -> bool,
+) -> HashMap<u32, i32> {
+    use iced_x86::{Code, Register};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Esp {
+        Exact(i32),
+        Unknown,
+    }
+    impl Esp {
+        fn add(self, d: i32) -> Self {
+            match self {
+                Esp::Exact(a) => a.checked_add(d).map_or(Esp::Unknown, Esp::Exact),
+                Esp::Unknown => Esp::Unknown,
+            }
+        }
+        fn join(self, other: Self) -> Self {
+            if self == other { self } else { Esp::Unknown }
+        }
+    }
+    let slot = |r: Register| -> Option<usize> {
+        match r {
+            Register::ESP => Some(0),
+            Register::EBP => Some(1),
+            Register::EBX => Some(2),
+            Register::ESI => Some(3),
+            Register::EDI => Some(4),
+            _ => None,
+        }
+    };
+    let sub_slot = |r: Register| -> Option<usize> {
+        match r {
+            Register::ESP | Register::SP => Some(0),
+            Register::EBP | Register::BP => Some(1),
+            Register::EBX | Register::BX | Register::BL | Register::BH => Some(2),
+            Register::ESI | Register::SI => Some(3),
+            Register::EDI | Register::DI => Some(4),
+            _ => None,
+        }
+    };
+
+    let mut info = iced_x86::InstructionInfoFactory::new();
+    let mut pops: HashMap<u32, i32> = HashMap::new();
+    let mut step = |i: &iced_x86::Instruction, st: &mut [Esp; 5]| {
+        use Mnemonic::*;
+        match i.mnemonic() {
+            Push if i.op_count() == 1
+                && !matches!(
+                    i.code(),
+                    Code::Push_r16 | Code::Push_rm16 | Code::Pushw_imm8 | Code::Push_imm16
+                ) =>
+            {
+                st[0] = st[0].add(-4);
+            }
+            Pusha | Pushad => st[0] = st[0].add(-32),
+            Pushfd => st[0] = st[0].add(-4),
+            Pushf => st[0] = st[0].add(-2),
+            Pop if i.op_count() == 1
+                && !matches!(i.code(), Code::Pop_r16 | Code::Pop_rm16)
+                && !(i.op0_kind() == OpKind::Register
+                    && matches!(i.op0_register(), Register::ESP | Register::SP)) =>
+            {
+                if i.op0_kind() == OpKind::Register
+                    && let Some(k) = sub_slot(i.op0_register())
+                {
+                    st[k] = Esp::Unknown;
+                }
+                st[0] = st[0].add(4);
+            }
+            Popa | Popad => {
+                st[0] = st[0].add(32);
+                for s in &mut st[1..] {
+                    *s = Esp::Unknown;
+                }
+            }
+            Popfd => st[0] = st[0].add(4),
+            Popf => st[0] = st[0].add(2),
+            Add | Sub
+                if i.op0_kind() == OpKind::Register
+                    && slot(i.op0_register()).is_some()
+                    && matches!(
+                        i.op1_kind(),
+                        OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate32
+                    ) =>
+            {
+                let k = slot(i.op0_register()).unwrap();
+                let imm = i.immediate32() as i32;
+                let delta = if i.mnemonic() == Add {
+                    imm
+                } else {
+                    imm.wrapping_neg()
+                };
+                st[k] = st[k].add(delta);
+            }
+            Mov if i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register => {
+                if let Some(dst) = slot(i.op0_register()) {
+                    st[dst] = slot(i.op1_register()).map_or(Esp::Unknown, |src| st[src]);
+                } else if let Some(dst) = sub_slot(i.op0_register()) {
+                    st[dst] = Esp::Unknown;
+                }
+            }
+            Lea if i.op0_kind() == OpKind::Register
+                && slot(i.op0_register()).is_some()
+                && i.memory_index() == Register::None =>
+            {
+                let dst = slot(i.op0_register()).unwrap();
+                let disp = i.memory_displacement32() as i32;
+                st[dst] = slot(i.memory_base()).map_or(Esp::Unknown, |b| st[b].add(disp));
+            }
+            Leave => {
+                st[0] = st[1].add(4);
+                st[1] = Esp::Unknown;
+            }
+            _ => {
+                for u in info.info(i).used_registers() {
+                    if matches!(
+                        u.access(),
+                        iced_x86::OpAccess::Write
+                            | iced_x86::OpAccess::CondWrite
+                            | iced_x86::OpAccess::ReadWrite
+                            | iced_x86::OpAccess::ReadCondWrite
+                    ) && let Some(k) = sub_slot(u.register())
+                    {
+                        st[k] = Esp::Unknown;
+                    }
+                }
+            }
+        }
+    };
+
+    // Pre-filter eligible functions (non-split, non-hooked, all blocks decoded & unpatched).
+    let eligible: Vec<&Func> =
+        part.funcs
+            .iter()
+            .filter(|f| {
+                !part.split.contains_key(&f.entry)
+                    && !is_hooked(f.entry)
+                    && f.blocks.contains(&f.entry)
+                    && f.blocks.iter().all(|b| {
+                        blocks.get(b).and_then(instrs).is_some_and(|is| {
+                            !is.is_empty() && is.iter().all(|i| !is_patched(&i.iced))
+                        })
+                    })
+            })
+            .collect();
+
+    loop {
+        let mut changed = false;
+        for &f in &eligible {
+            if pops.contains_key(&f.entry) {
+                continue;
+            }
+            let mut state: HashMap<u32, [Esp; 5]> = HashMap::new();
+            state.insert(
+                f.entry,
+                [
+                    Esp::Exact(0),
+                    Esp::Unknown,
+                    Esp::Unknown,
+                    Esp::Unknown,
+                    Esp::Unknown,
+                ],
+            );
+            let mut work = vec![f.entry];
+            let mut pop: Option<i32> = None;
+            let mut ok = true;
+            let push_edge = |to: u32,
+                             next: [Esp; 5],
+                             state: &mut HashMap<u32, [Esp; 5]>,
+                             work: &mut Vec<u32>| {
+                match state.get_mut(&to) {
+                    None => {
+                        state.insert(to, next);
+                        work.push(to);
+                    }
+                    Some(old) => {
+                        let joined = std::array::from_fn(|k| old[k].join(next[k]));
+                        if joined != *old {
+                            *old = joined;
+                            work.push(to);
+                        }
+                    }
+                }
+            };
+            while let Some(bpc) = work.pop() {
+                let Some(&mut mut st) = state.get(&bpc).copied().as_mut() else {
+                    continue;
+                };
+                let is = instrs(&blocks[&bpc]).unwrap();
+                let (last, body) = is.split_last().unwrap();
+                for i in body {
+                    step(&i.iced, &mut st);
+                }
+                let l = &last.iced;
+                match l.flow_control() {
+                    FlowControl::Return => {
+                        if !matches!(l.code(), Code::Retnd | Code::Retnd_imm16) {
+                            ok = false;
+                            break;
+                        }
+                        let Esp::Exact(d) = st[0] else {
+                            ok = false;
+                            break;
+                        };
+                        let imm = if l.op_count() == 1 && l.op0_kind() == OpKind::Immediate16 {
+                            i32::from(l.immediate16())
+                        } else {
+                            0
+                        };
+                        if d < 0 || d.checked_add(imm).is_none_or(|p| p < 0) {
+                            ok = false;
+                            break;
+                        }
+                        let p = d + imm;
+                        if pop.is_some_and(|prev| prev != p) {
+                            ok = false;
+                            break;
+                        }
+                        pop = Some(p);
+                    }
+                    FlowControl::Next => {
+                        step(l, &mut st);
+                        let next_pc = l.next_ip32();
+                        if f.blocks.contains(&next_pc) {
+                            push_edge(next_pc, st, &mut state, &mut work);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    FlowControl::UnconditionalBranch => {
+                        let t = l.near_branch32();
+                        if f.blocks.contains(&t) {
+                            push_edge(t, st, &mut state, &mut work);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    FlowControl::ConditionalBranch => {
+                        let t = l.near_branch32();
+                        let next_pc = l.next_ip32();
+                        if !f.blocks.contains(&t) || !f.blocks.contains(&next_pc) {
+                            ok = false;
+                            break;
+                        }
+                        push_edge(t, st, &mut state, &mut work);
+                        push_edge(next_pc, st, &mut state, &mut work);
+                    }
+                    FlowControl::IndirectBranch => {
+                        let ip = l.ip32();
+                        if part.incomplete_jumps.contains(&ip) {
+                            ok = false;
+                            break;
+                        }
+                        let Some(ts) = part.jump_targets.get(&ip) else {
+                            ok = false;
+                            break;
+                        };
+                        if ts.is_empty() || !ts.iter().all(|t| f.blocks.contains(t)) {
+                            ok = false;
+                            break;
+                        }
+                        for &t in ts {
+                            push_edge(t, st, &mut state, &mut work);
+                        }
+                    }
+                    FlowControl::Call => {
+                        let next_pc = l.next_ip32();
+                        if !f.blocks.contains(&next_pc) {
+                            ok = false;
+                            break;
+                        }
+                        let mut next = st;
+                        next[0] = if l.op_count() == 1 && l.op0_kind() == OpKind::NearBranch32 {
+                            pops.get(&l.near_branch32())
+                                .copied()
+                                .map_or(Esp::Unknown, |p| st[0].add(p))
+                        } else {
+                            Esp::Unknown
+                        };
+                        push_edge(next_pc, next, &mut state, &mut work);
+                    }
+                    FlowControl::IndirectCall => {
+                        let next_pc = l.next_ip32();
+                        if !f.blocks.contains(&next_pc) {
+                            ok = false;
+                            break;
+                        }
+                        let mut next = st;
+                        next[0] = Esp::Unknown;
+                        push_edge(next_pc, next, &mut state, &mut work);
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && let Some(p) = pop {
+                pops.insert(f.entry, p);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    pops
+}
+
 #[cfg(test)]
 mod returns_float_tests {
     use super::*;
