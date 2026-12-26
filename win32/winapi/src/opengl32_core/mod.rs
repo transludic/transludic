@@ -884,6 +884,20 @@ pub mod shared {
         });
     }
 
+    /// `pixel_store`'s unpack state for two dimensions, the alignment first. (The core front has
+    /// no GL_UNPACK_SWAP_BYTES.)
+    pub fn unpack_store() -> (u32, crate::opengl32::unpack::Store) {
+        let [align, row_length, skip_rows, skip_pixels, ..] =
+            with(|c, _| c.unpack).map(|v| v.max(0) as u32);
+        let store = crate::opengl32::unpack::Store {
+            swap_bytes: false,
+            row_length,
+            skip_rows,
+            skip_pixels,
+        };
+        (align.max(1), store)
+    }
+
     pub fn draw_arrays(ctx: &Context, mode: u32, first: i32, count: i32, instances: i32) {
         with(|c, r| {
             if c.prepare(ctx, r) {

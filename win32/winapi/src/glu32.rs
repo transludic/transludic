@@ -17,6 +17,8 @@ use std::sync::Mutex;
 
 use runtime::Context;
 
+mod mipmap;
+
 const GL_POINTS: u32 = 0x0000;
 const GL_LINE_LOOP: u32 = 0x0002;
 const GL_LINE_STRIP: u32 = 0x0003;
@@ -38,14 +40,11 @@ const GLU_INVALID_VALUE: i32 = 100901;
 const GLU_OUT_OF_MEMORY: i32 = 100902;
 
 const GL_UNSIGNED_BYTE: u32 = 0x1401;
-const GL_RED: u32 = 0x1903;
-const GL_ALPHA: u32 = 0x1906;
-const GL_RGB: u32 = 0x1907;
-const GL_RGBA: u32 = 0x1908;
-const GL_LUMINANCE: u32 = 0x1909;
-const GL_LUMINANCE_ALPHA: u32 = 0x190A;
-const GL_BGR: u32 = 0x80E0;
-const GL_BGRA: u32 = 0x80E1;
+const GL_DEPTH_COMPONENT: u32 = 0x1902;
+const GL_UNPACK_ROW_LENGTH: u32 = 0x0cf2;
+const GL_UNPACK_SKIP_ROWS: u32 = 0x0cf3;
+const GL_UNPACK_SKIP_PIXELS: u32 = 0x0cf4;
+const GL_UNPACK_ALIGNMENT: u32 = 0x0cf5;
 
 static ERROR_STRINGS: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
 
@@ -347,7 +346,9 @@ fn mul_mat4(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
     out
 }
 
-/// Invert a column-major 4x4 matrix via Gauss-Jordan elimination with partial pivoting.
+/// Invert a column-major 4x4 matrix via Gauss-Jordan elimination with partial pivoting. None
+/// for a singular one (a pivot of exactly 0: small entries alone don't make it singular) or an
+/// inverse no f64 holds.
 fn invert_mat4(m: &[f64; 16]) -> Option<[f64; 16]> {
     // Row-major augmented [A | I].
     let [
@@ -385,7 +386,7 @@ fn invert_mat4(m: &[f64; 16]) -> Option<[f64; 16]> {
                 pivot_row = r;
             }
         }
-        if !pivot.is_finite() || pivot.abs() < 1e-18 {
+        if !pivot.is_finite() || pivot == 0.0 {
             return None;
         }
         if pivot_row != col {
@@ -461,7 +462,9 @@ pub fn gluProject(
     1
 }
 
-/// Map window coordinates back to object coordinates (`GL_TRUE` on success, `GL_FALSE` on failure).
+/// Map window coordinates back to object coordinates: GL_TRUE, or GL_FALSE for a matrix without an
+/// inverse and for a point at infinity. A viewport without a size is no failure (Wine run
+/// gluimage.c; GLU 1.3 specification).
 // SGI GLU: libutil/project.c gluUnProject (the steps; the matrix inverse is our own)
 // Wine: dlls/glu32/glu32.spec gluUnProject (the export)
 #[win32_derive::dllexport]
@@ -487,9 +490,6 @@ pub fn gluUnProject(
     ) else {
         return 0;
     };
-    if vp[2] == 0 || vp[3] == 0 {
-        return 0;
-    }
     let pm = mul_mat4(&p, &m);
     let Some(inv) = invert_mat4(&pm) else {
         return 0;
@@ -498,7 +498,7 @@ pub fn gluUnProject(
     let ny = 2.0 * (winY - f64::from(vp[1])) / f64::from(vp[3]) - 1.0;
     let nz = 2.0 * winZ - 1.0;
     let out = mul_mat4_vec4(&inv, [nx, ny, nz, 1.0]);
-    if out[3] == 0.0 || !out[3].is_finite() {
+    if out[3] == 0.0 {
         return 0;
     }
     let inv_w = 1.0 / out[3];
@@ -562,67 +562,14 @@ pub fn gluErrorString(ctx: &mut Context, error: u32) -> u32 {
     addr
 }
 
-fn format_components(format: u32) -> Option<usize> {
-    match format {
-        GL_RED | GL_ALPHA | GL_LUMINANCE => Some(1),
-        GL_LUMINANCE_ALPHA => Some(2),
-        GL_RGB | GL_BGR => Some(3),
-        GL_RGBA | GL_BGRA => Some(4),
-        _ => None,
-    }
-}
-
-/// Downsample an unsigned-byte image by 2x along each dimension (clamped to >= 1) via box filter.
-fn downsample_box_u8(
-    src: &[u8],
-    w: usize,
-    h: usize,
-    comps: usize,
-) -> Option<(Vec<u8>, usize, usize)> {
-    let nw = (w >> 1).max(1);
-    let nh = (h >> 1).max(1);
-    let dst_len = nw.checked_mul(nh)?.checked_mul(comps)?;
-    let mut dst = Vec::new();
-    dst.try_reserve_exact(dst_len).ok()?;
-    dst.resize(dst_len, 0);
-    for y in 0..nh {
-        let sy0 = (y.saturating_mul(2)).min(h.saturating_sub(1));
-        let sy1 = sy0.saturating_add(1).min(h.saturating_sub(1));
-        for x in 0..nw {
-            let sx0 = (x.saturating_mul(2)).min(w.saturating_sub(1));
-            let sx1 = sx0.saturating_add(1).min(w.saturating_sub(1));
-            let dst_base = y.saturating_mul(nw).saturating_add(x).saturating_mul(comps);
-            let p00 = sy0
-                .saturating_mul(w)
-                .saturating_add(sx0)
-                .saturating_mul(comps);
-            let p10 = sy0
-                .saturating_mul(w)
-                .saturating_add(sx1)
-                .saturating_mul(comps);
-            let p01 = sy1
-                .saturating_mul(w)
-                .saturating_add(sx0)
-                .saturating_mul(comps);
-            let p11 = sy1
-                .saturating_mul(w)
-                .saturating_add(sx1)
-                .saturating_mul(comps);
-            for c in 0..comps {
-                let s0 = u32::from(src.get(p00.saturating_add(c)).copied().unwrap_or(0));
-                let s1 = u32::from(src.get(p10.saturating_add(c)).copied().unwrap_or(0));
-                let s2 = u32::from(src.get(p01.saturating_add(c)).copied().unwrap_or(0));
-                let s3 = u32::from(src.get(p11.saturating_add(c)).copied().unwrap_or(0));
-                if let Some(out_byte) = dst.get_mut(dst_base.saturating_add(c)) {
-                    *out_byte = ([s0, s1, s2, s3, 2].iter().sum::<u32>() >> 2) as u8;
-                }
-            }
-        }
-    }
-    Some((dst, nw, nh))
-}
-
 /// Build a 2D mipmap pyramid and upload every level with `glTexImage2D`.
+///
+/// GLU 1.3 specification, 3.2, and the Khronos man page of gluBuild2DMipmaps: the image is read
+/// with the unpack state, scaled to a power of two that fits GL_MAX_TEXTURE_SIZE, and halved
+/// down to 1x1. GLU_INVALID_ENUM for a format or type that isn't legal, a packed type of another
+/// format included (Wine test dlls/glu32/tests/glu.c, on gluScaleImage; the man page says
+/// GLU_INVALID_OPERATION), before GLU_INVALID_VALUE for a size below 1.
+// provenance: clean
 #[win32_derive::dllexport]
 pub fn gluBuild2DMipmaps(
     ctx: &mut Context,
@@ -634,98 +581,103 @@ pub fn gluBuild2DMipmaps(
     type_: u32,
     data: u32,
 ) -> i32 {
-    if width < 1 || height < 1 || data == 0 {
-        return GLU_INVALID_VALUE;
-    }
-    let Some(comps) = format_components(format) else {
+    let Some((upload_format, _)) = mipmap::upload_format(format) else {
         return GLU_INVALID_ENUM;
     };
-    if type_ != GL_UNSIGNED_BYTE {
+    if !mipmap::type_fits(format, type_) {
+        return GLU_INVALID_ENUM;
+    }
+    let (Ok(w @ 1..), Ok(h @ 1..)) = (u32::try_from(width), u32::try_from(height)) else {
+        return GLU_INVALID_VALUE;
+    };
+    // (The spec has nothing about an image that isn't there: our choice.)
+    if data == 0 {
+        return GLU_INVALID_VALUE;
+    }
+    let size = (w, h);
+    let unpack = crate::opengl32::unpack_state();
+    let Some(source) = mipmap::extent(size, format, type_, &unpack)
+        .and_then(|len| crate::guest::user_bytes(&ctx.memory, data, len))
+    else {
+        return GLU_INVALID_VALUE;
+    };
+    if format == GL_DEPTH_COMPONENT
+        || crate::opengl32_core::active() && mipmap::deeper_than_a_byte(type_)
+    {
         crate::faked::faked!(
+            kind: "differs",
             "glu32",
-            "gluBuild2DMipmaps: non-GL_UNSIGNED_BYTE pixel type uploaded at level 0 only"
+            "gluBuild2DMipmaps: components of more than 8 bits are reduced to 8"
         );
+    }
+    let Some(image) = mipmap::read(source, size, format, type_, &unpack) else {
+        return GLU_OUT_OF_MEMORY;
+    };
+    let max = crate::opengl32::max_texture_size();
+    let (w0, h0) = mipmap::level_size(w, h, max);
+    let mut level = if (w0, h0) == (image.width, image.height) {
+        image
+    } else {
+        let Some(scaled) = image.scaled(w0, h0) else {
+            return GLU_OUT_OF_MEMORY;
+        };
+        scaled
+    };
+
+    // Guest memory for level 0, used for each level in turn.
+    let block = u32::try_from(level.bytes.len()).ok().and_then(|len| {
+        crate::kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, len)
+    });
+    let Some(block) = block else {
+        return GLU_OUT_OF_MEMORY;
+    };
+    // The levels' rows have no padding; the program's unpack state is put back afterwards.
+    let (align, store) = unpack;
+    let states = [
+        (GL_UNPACK_ALIGNMENT, align, 1),
+        (GL_UNPACK_ROW_LENGTH, store.row_length, 0),
+        (GL_UNPACK_SKIP_ROWS, store.skip_rows, 0),
+        (GL_UNPACK_SKIP_PIXELS, store.skip_pixels, 0),
+    ];
+    for (pname, _, plain) in states.into_iter().filter(|s| s.1 != s.2) {
+        crate::opengl32::glPixelStorei(ctx, pname, plain as i32);
+    }
+    let mut status = 0;
+    for number in 0i32.. {
+        if !crate::guest::write_bytes(&mut ctx.memory, block, &level.bytes) {
+            status = GLU_OUT_OF_MEMORY;
+            break;
+        }
         crate::opengl32::glTexImage2D(
             ctx,
             target,
-            0,
+            number,
             internalFormat,
-            width,
-            height,
+            level.width as i32,
+            level.height as i32,
             0,
-            format,
-            type_,
-            data,
+            upload_format,
+            GL_UNSIGNED_BYTE,
+            block,
         );
-        return 0;
-    }
-    let (Ok(mut w), Ok(mut h)) = (usize::try_from(width), usize::try_from(height)) else {
-        return GLU_INVALID_VALUE;
-    };
-    let Some(base_bytes) = w.checked_mul(h).and_then(|n| n.checked_mul(comps)) else {
-        return GLU_INVALID_VALUE;
-    };
-    let Some(src_slice) = crate::guest::user_bytes(&ctx.memory, data, base_bytes) else {
-        return GLU_INVALID_VALUE;
-    };
-    let mut cur = Vec::new();
-    if cur.try_reserve_exact(base_bytes).is_err() {
-        return GLU_OUT_OF_MEMORY;
-    }
-    cur.extend_from_slice(src_slice);
-
-    // Upload level 0 directly from caller's guest memory.
-    crate::opengl32::glTexImage2D(
-        ctx,
-        target,
-        0,
-        internalFormat,
-        width,
-        height,
-        0,
-        format,
-        type_,
-        data,
-    );
-
-    let mut level: i32 = 1;
-    while w > 1 || h > 1 {
-        let Some((next, nw, nh)) = downsample_box_u8(&cur, w, h, comps) else {
-            return GLU_OUT_OF_MEMORY;
-        };
-        let Ok(byte_len) = u32::try_from(next.len()) else {
-            return GLU_OUT_OF_MEMORY;
-        };
-        let Some(tmp) = crate::kernel32::lock()
-            .process_heap
-            .try_alloc(&mut ctx.memory, byte_len)
-        else {
-            return GLU_OUT_OF_MEMORY;
-        };
-        let wrote = crate::guest::write_bytes(&mut ctx.memory, tmp, &next);
-        if wrote {
-            crate::opengl32::glTexImage2D(
-                ctx,
-                target,
-                level,
-                internalFormat,
-                nw as i32,
-                nh as i32,
-                0,
-                format,
-                type_,
-                tmp,
-            );
+        if level.width <= 1 && level.height <= 1 {
+            break;
         }
-        crate::kernel32::lock()
-            .process_heap
-            .free(&mut ctx.memory, tmp);
-        cur = next;
-        w = nw;
-        h = nh;
-        level = level.saturating_add(1);
+        let Some(next) = level.scaled((level.width >> 1).max(1), (level.height >> 1).max(1)) else {
+            status = GLU_OUT_OF_MEMORY;
+            break;
+        };
+        level = next;
     }
-    0
+    for (pname, program, _) in states.into_iter().filter(|s| s.1 != s.2) {
+        crate::opengl32::glPixelStorei(ctx, pname, program as i32);
+    }
+    crate::kernel32::lock()
+        .process_heap
+        .free(&mut ctx.memory, block);
+    status
 }
 
 /// Tessellate and draw a sphere of the given `radius`, `slices`, and `stacks` centered at the
