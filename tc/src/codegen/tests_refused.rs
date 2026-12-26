@@ -20,6 +20,8 @@ mod flags;
 mod steps;
 #[path = "tests_refused_table.rs"]
 mod table;
+#[path = "tests_refused_tablecall.rs"]
+mod tablecall;
 #[path = "../../../win32/pe-interp/jit/src/tests_child.rs"]
 mod tests_child;
 #[allow(dead_code)] // what only theseus-jit's harness reads

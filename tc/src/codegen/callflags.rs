@@ -61,7 +61,7 @@ pub(super) struct Marks {
     /// The words of each one's frame that no pointer reaches.
     pub frames: BTreeMap<u32, facts::frame::Frame>,
     /// Warnings for address-taken functions that read flags at entry when the module has an
-    /// unresolved pointer call (not a build error).
+    /// unresolved pointer call, or one through a table they aren't in (not a build error).
     pub warnings: Vec<String>,
 }
 
@@ -484,7 +484,8 @@ impl<'a> Reads<'a> {
 
     /// The flags read where nothing defines them, by `(function, site_ip, message)`, plus
     /// warnings for address-taken functions reading flags at entry when the module has an
-    /// unresolved pointer call. `lowered`: the functions in IR mode. `open`: functions whose
+    /// unresolved pointer call or a call through a table: the scan may have ended before the
+    /// table did (issue 3429). `lowered`: the functions in IR mode. `open`: functions whose
     /// address is taken or exported (may be called via a pointer).
     fn undefined(
         &self,
@@ -496,6 +497,7 @@ impl<'a> Reads<'a> {
         let mut direct_targets = BTreeSet::new();
         let mut table_targets = BTreeSet::new();
         let mut has_pointer_call = false;
+        let mut table_calls = BTreeSet::new();
         for f in &self.part.funcs {
             for code in f.blocks.iter().filter_map(|b| self.code(*b)) {
                 self.walk(code, &mut |i, callee, _| match callee {
@@ -503,6 +505,7 @@ impl<'a> Reads<'a> {
                         direct_targets.insert(t);
                     }
                     Callee::Table(ts) if lowered(&f.entry) => {
+                        table_calls.insert(i.ip.to_addr());
                         table_targets.extend(ts);
                     }
                     Callee::Table(_) => {}
@@ -541,10 +544,27 @@ impl<'a> Reads<'a> {
                 }
             }
         }
+        let through_tables = match table_calls.len() {
+            0 => String::new(),
+            n => {
+                let first: Vec<_> = table_calls
+                    .iter()
+                    .take(3)
+                    .map(|a| format!("{a:#x}"))
+                    .collect();
+                let more = match n - first.len() {
+                    0 => String::new(),
+                    more => format!(" and {more} more"),
+                };
+                let first = first.join(", ");
+                format!("; it is in no table read for the calls through a table at {first}{more}")
+            }
+        };
         for f in &self.part.funcs {
             let own = self.after(f.entry);
-            if has_pointer_call
+            if (has_pointer_call || !table_calls.is_empty())
                 && lowered(&f.entry)
+                && !table_targets.contains(&f.entry)
                 && !self.part.split.contains_key(&f.entry)
                 && open(f.entry)
                 && !direct_targets.contains(&f.entry)
@@ -553,7 +573,7 @@ impl<'a> Reads<'a> {
                 if bits != 0 {
                     warnings.insert(format!(
                         "function {:#x}: {} read at entry of a pointer-called function, \
-                         where nothing defines them",
+                         where nothing defines them{through_tables}",
                         f.entry,
                         names(bits),
                     ));

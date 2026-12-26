@@ -79,6 +79,17 @@ fn marks_with(
     rust: &[u32],
     steps: Option<Steps>,
 ) -> Result<callflags::Marks, String> {
+    marks_tables(code, split, rust, steps, &[])
+}
+
+/// `tables`: the calls through a table and the targets the scan read there.
+fn marks_tables(
+    code: Code,
+    split: &[(u32, u32)],
+    rust: &[u32],
+    steps: Option<Steps>,
+    tables: &[(u32, &[u32])],
+) -> Result<callflags::Marks, String> {
     let mut state = State {
         module: Module::Windows(WindowsModule {
             bits: 32,
@@ -92,7 +103,8 @@ fn marks_with(
     for &(pc, bytes) in code.iter().flat_map(|f| f.1) {
         state.mem.write_bytes(pc, bytes);
     }
-    let (blocks, part) = module(code, split, &state.module);
+    let (blocks, mut part) = module(code, split, &state.module);
+    (part.jump_targets).extend(tables.iter().map(|(at, to)| (*at, to.to_vec())));
     let mut cg = CodeGen::new(&state, false, false, false);
     // Lowered as tc does: by flag_modes' sets (front::Formed::with_call_reads).
     if let super::flaglive::CallFlags::Readers { entry, ret } =
@@ -622,6 +634,59 @@ fn a_pointer_called_function_reading_flags_warns_instead_of_failing() {
     .unwrap();
     assert!(m.warnings.is_empty(), "{:?}", m.warnings);
     assert!(m.read.contains(&ADC), "{m:?}");
+}
+
+/// A function that reads the flags at its entry, and that no table lists, in a module that only
+/// calls through tables: a table may go on after what the scan read of it (deusex-web issue
+/// 3429; StarCraft's at 004e6a9c does), and nothing hands the call's flags over. Run without the
+/// warning, `cmp eax, m; call [table+ecx*4]` with `sbb edx, edx` in such a function gave edx 0
+/// where the CPU has ffffffff. The caller reads the flags its listed targets return, as Red
+/// Alert's at 005a88aa does: the program is built.
+#[test]
+fn a_function_in_no_table_reading_flags_warns() {
+    const CLC: u32 = 0x1060;
+    const STC: u32 = 0x1070;
+    const ADC: u32 = 0x1080;
+    // call [eax*4+0x10e0]; jc +1; ret; ret, four times.
+    const CALLERS: [u32; 4] = [0x1090, 0x10a0, 0x10b0, 0x10c0];
+    let blocks = CALLERS.map(|at| -> [(u32, &[u8]); 4] {
+        [
+            (at, &[0xff, 0x14, 0x85, 0xe0, 0x10, 0, 0]),
+            (at + 7, &[0x72, 0x01]),
+            (at + 9, &[0xc3]),
+            (at + 10, &[0xc3]),
+        ]
+    });
+    let warnings = |callers: usize| {
+        let mut code: Vec<(u32, &[(u32, &[u8])])> = vec![
+            (CLC, &[(CLC, &[0xf8, 0xc3])]),
+            (STC, &[(STC, &[0xf9, 0xc3])]),
+            (ADC, &[(ADC, &[0x83, 0xd0, 0x00, 0xc3])]), // adc eax, 0; ret
+        ];
+        code.extend((0..callers).map(|n| (CALLERS[n], &blocks[n][..])));
+        let tables: Vec<(u32, &[u32])> = (CALLERS[..callers].iter())
+            .map(|&at| (at, &[CLC, STC][..]))
+            .collect();
+        let m = marks_tables(&code, &[], &[], None, &tables).unwrap();
+        assert_eq!(
+            m.pointer_flag_calls,
+            CALLERS[..callers].iter().copied().collect()
+        );
+        m.warnings
+    };
+    let one = warnings(1);
+    assert_eq!(one.len(), 1, "{one:?}");
+    assert!(
+        one[0].starts_with("function 0x1080: the flags CF are read at entry")
+            && one[0].ends_with("calls through a table at 0x1090"),
+        "{one:?}"
+    );
+    let four = warnings(4);
+    assert!(
+        four.len() == 1 && four[0].ends_with("at 0x1090, 0x10a0, 0x10b0 and 1 more"),
+        "{four:?}"
+    );
+    assert!(warnings(0).is_empty());
 }
 
 /// A call through a discovered table whose targets are lowered and define the read flags is
