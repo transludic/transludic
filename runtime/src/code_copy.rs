@@ -736,6 +736,7 @@ mod tests {
         assert_eq!(ctx.search(at), Found::Copy { src: LONG, len: 40 });
     }
 
+    #[cfg(feature = "interp")]
     #[test]
     fn search_names_the_one_function() {
         let mut ctx = context();
@@ -792,6 +793,7 @@ mod tests {
     }
 
     /// Dispatch's view: the original's address while the copy equals it, at each call.
+    #[cfg(feature = "interp")]
     #[test]
     fn copy_followed_while_it_is_one() {
         let mut ctx = context();
@@ -818,6 +820,7 @@ mod tests {
     }
 
     /// An address searched in vain is searched again only once its first bytes change.
+    #[cfg(feature = "interp")]
     #[test]
     fn misses_are_remembered_by_their_bytes() {
         let missed = |at: u32| COPIES.lock().unwrap().missed.get(&at).cloned();
@@ -843,6 +846,7 @@ mod tests {
 
     /// Code on a page that has translated code is the image's own: never taken for a copy,
     /// even where it equals a function (the same bytes call or jump elsewhere from there).
+    #[cfg(feature = "interp")]
     #[test]
     fn code_in_the_image_is_no_copy() {
         let mut ctx = context();
@@ -852,5 +856,21 @@ mod tests {
         assert_eq!(ctx.copied_code(at), None);
         assert!(ctx.in_translated_page(0x2fff) && ctx.in_translated_page(0x2000));
         assert!(!ctx.in_translated_page(0x1fff) && !ctx.in_translated_page(0x3000));
+    }
+
+    /// Without the interpreter nothing can say whether a function does the same elsewhere, so none
+    /// is run in place of a copy (`own_code`): dispatch finds nothing at the copy's address.
+    #[cfg(not(feature = "interp"))]
+    #[test]
+    fn without_the_interpreter_nothing_is_a_copy() {
+        let mut ctx = context();
+        let at = 0xa_0000u32;
+        ctx.memory[at..][..40].copy_from_slice(&long());
+        assert_eq!(ctx.search(at), Found::Like { src: LONG, len: 40 });
+        assert_eq!(ctx.copied_code(at), None);
+        ctx.memory[at..][..40].fill(0);
+        ctx.memory[at..][..6].copy_from_slice(&SHORT_CODE);
+        assert_eq!(ctx.search(at), Found::Like { src: SHORT, len: 6 });
+        assert_eq!(ctx.copied_code(at), None);
     }
 }
