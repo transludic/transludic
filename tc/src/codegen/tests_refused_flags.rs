@@ -866,46 +866,7 @@ fn h364_h366_h367_child() {
                 },
             ],
         ),
-        // 9. H430: `mov dword [esp], T` in block 0, `ret` in a DIFFERENT block `L`; both flags
-        //    into T and ECX returned by T must be preserved (facts carries ret_slot_written).
-        case(
-            "h430_mov_esp_ret_other_block",
-            &[],
-            &[
-                |a, e| {
-                    a.mov(eax, ecx)?;
-                    a.and(eax, 7)?;
-                    a.call(e.at[1] as u64)?;
-                    a.add(eax, ecx)?;
-                    a.mov(dword_ptr(edi), eax)?;
-                    a.ret()
-                },
-                |a, e| {
-                    a.call(e.at[2] as u64)?;
-                    a.ret()
-                },
-                |a, e| {
-                    let mut out = a.create_label();
-                    a.mov(dword_ptr(esp), e.at[3])?;
-                    a.cmp(eax, 5)?;
-                    a.jne(out)?;
-                    a.inc(edx)?;
-                    a.set_label(&mut out)?;
-                    a.ret()
-                },
-                |a, _| {
-                    let mut eq = a.create_label();
-                    a.mov(ecx, 0x4300)?;
-                    a.je(eq)?;
-                    a.mov(eax, 0x1300)?;
-                    a.ret()?;
-                    a.set_label(&mut eq)?;
-                    a.mov(eax, 0x8300)?;
-                    a.ret()
-                },
-            ],
-        ),
-        // 10. H431: split function where chunk 0 jumps directly to a block in chunk 1 that is NOT
+        // 9. H431: split function where chunk 0 jumps directly to a block in chunk 1 that is NOT
         //     chunk 1's block 0 (unreached from chunk 1's entry) and runs `cmp eax, 5; push T; ret`.
         case(
             "h431_split_sibling_entered_block_push_ret",
@@ -994,4 +955,68 @@ fn h364_h366_h367_child() {
     let bad = run_all(&p, load(&out));
     let target = std::env::var("TC_REFUSED_TARGET");
     assert!(bad.is_empty(), "{target:?}:\n{}", bad.join("\n"));
+}
+
+/// H430 / H468: standalone module (without `h401_push_reg_ret`, which would otherwise force
+/// `ret_unknown` across open functions) verifying that `mov [esp], T` in block 0 followed by
+/// `ret` in a different block `L` preserves both ZF into `T` and `ECX` returned by `T`.
+#[test]
+fn h430_cross_block_ret_slot_preserves_ecx() {
+    for target in [HOST, "riscv64gc-unknown-linux-gnu"] {
+        in_child("flags::h430_child", &[("TC_REFUSED_TARGET", target)]);
+    }
+}
+
+#[test]
+#[ignore = "h430_cross_block_ret_slot_preserves_ecx runs it, with tc's environment"]
+fn h430_child() {
+    use iced_x86::code_asm::esp;
+    let Some(out) = std::env::var_os("TC_REFUSED_OUT").map(PathBuf::from) else {
+        return;
+    };
+    let v = vec![case(
+        "h430_mov_esp_ret_other_block",
+        &[],
+        &[
+            |a, e| {
+                a.mov(eax, ecx)?;
+                a.and(eax, 7)?;
+                a.call(e.at[1] as u64)?;
+                a.add(eax, ecx)?;
+                a.mov(dword_ptr(edi), eax)?;
+                a.ret()
+            },
+            |a, e| {
+                a.call(e.at[2] as u64)?;
+                a.ret()
+            },
+            |a, e| {
+                let mut out = a.create_label();
+                a.mov(dword_ptr(esp), e.at[3])?;
+                a.cmp(eax, 5)?;
+                a.jne(out)?;
+                a.inc(edx)?;
+                a.set_label(&mut out)?;
+                a.ret()
+            },
+            |a, _| {
+                let mut eq = a.create_label();
+                a.mov(ecx, 0x4300)?;
+                a.je(eq)?;
+                a.mov(eax, 0x1300)?;
+                a.ret()?;
+                a.set_label(&mut eq)?;
+                a.mov(eax, 0x8300)?;
+                a.ret()
+            },
+        ],
+    )];
+    let p = program(v);
+    translate(&p, &out).unwrap();
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let bad = run_all(&p, load(&out));
+    let target = std::env::var("TC_REFUSED_TARGET");
+    assert!(bad.is_empty(), "h430 ({target:?}):\n{}", bad.join("\n"));
 }

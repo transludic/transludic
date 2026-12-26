@@ -519,6 +519,13 @@ impl Formed {
                     _ => Unknown,
                 }
             }
+            /// Whether `ret` at this ESP state may pop a return address written by the function
+            /// itself (H273, H366, H403, H432, H434).
+            ///
+            /// Accepted hand-written edge cases (H434/H470): flags dropped where ESP is unknown;
+            /// stores above `high` that are later popped into place; blocks behind a sibling-seeded
+            /// chunk block; partial/wider slot-0 writes and `pop dword [esp]`; slot-0 overwrites
+            /// after an unknown-pop call via string stores or copies of ESP.
             fn may_be_intra(self, wrote_slot_0: bool) -> bool {
                 match self {
                     // H403 + H432: any `d < 0` pops a slot below entry ESP (including `push T;
@@ -658,7 +665,14 @@ impl Formed {
                     st[dst] = slot(i.memory_base()).map_or(Esp::Unknown, |b| st[b].add(disp));
                 }
                 Leave => {
-                    st[0] = st[1].add(4);
+                    // H470: in a split chunk, EBP is unknown at chunk entry, so a normal
+                    // `leave; ret` epilogue restores the caller's frame cleanly rather than
+                    // counting as a dynamic-ESP `ret` in `unknown_esp_rets`.
+                    st[0] = if self.siblings.is_some() && st[1] == Esp::Unknown {
+                        Esp::clean_call()
+                    } else {
+                        st[1].add(4)
+                    };
                     st[1] = Esp::Unknown;
                 }
                 _ => {

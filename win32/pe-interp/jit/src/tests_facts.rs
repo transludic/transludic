@@ -4139,12 +4139,16 @@ fn h367_h368_return_regs_targets_pushed_function_only() {
     );
 }
 
-/// H430 + H434: cross-block `mov [esp], T; ...; L: ret` marks `rets_elsewhere` (not `rets_own`),
-/// and a store above the return slot (`mov [esp + 4], eax`) after an unknown-pop call does NOT
-/// flag `intra_rets` in `front.rs` (keeping flags dead on a normal epilogue).
+/// H430 + H434 + H468 + H470: cross-block `mov [esp], T; ...; L: ret` marks `rets_elsewhere`
+/// (not `rets_own`) even under `Mode::Strict` (where `State::mem` is not tracked, H468), a store
+/// above the return slot (`mov [esp + 4], eax`) after an unknown-pop call does NOT flag
+/// `intra_rets` in `front.rs`, and `leave; ret` in a split chunk is excluded from
+/// `unknown_esp_rets` (H470).
 #[test]
 fn h430_cross_block_ret_slot_and_h434_store_above_slot0() {
-    // 1. H430: `mov [esp], G; cmp eax, 5; jne L; inc edx; L: ret`
+    // 1. H430 / H468: `mov [esp], G; cmp eax, 5; jne L; inc edx; L: ret` under `Mode::Strict`
+    //    (same mode `tc` uses in `RULE`: `vals.through` is false, so only function-wide
+    //    `State::ret_slot_written` catches the overwrite in block L).
     let r = region(F, |a| {
         let mut l = a.create_label();
         a.mov(dword_ptr(esp), G as u32)?;
@@ -4154,24 +4158,70 @@ fn h430_cross_block_ret_slot_and_h434_store_above_slot0() {
         a.set_label(&mut l)?;
         a.ret()
     });
-    let got = facts(
+    let got_strict = facts(
+        std::slice::from_ref(&r),
+        Options {
+            pops: true,
+            ..STRICT
+        },
+    );
+    assert_eq!(
+        got_strict.funcs[&F].counts.rets_own, 0,
+        "H430/H468: cross-block mov [esp], G must not count ret in block L as rets_own under Strict"
+    );
+    assert_eq!(
+        got_strict.funcs[&F].counts.rets_elsewhere, 1,
+        "H430/H468: cross-block mov [esp], G must count ret in block L as rets_elsewhere under Strict"
+    );
+    assert!(
+        got_strict.funcs[&F].ret_unknown,
+        "H430/H468: cross-block mov [esp], G under Strict must set ret_unknown so T keeps ECX"
+    );
+    let got_priv = facts(
         &[r],
         Options {
             pops: true,
             ..PRIVATE
         },
     );
-    assert_eq!(
-        got.funcs[&F].counts.rets_own, 0,
-        "H430: cross-block mov [esp], G must not count ret in block L as rets_own"
-    );
-    assert_eq!(
-        got.funcs[&F].counts.rets_elsewhere, 1,
-        "H430: cross-block mov [esp], G must count ret in block L as rets_elsewhere"
-    );
     assert!(
-        got.funcs[&F].ret_targets.contains(&G),
-        "H430: cross-block mov [esp], G must record G in ret_targets"
+        got_priv.funcs[&F].ret_targets.contains(&G),
+        "H430: cross-block mov [esp], G must record G in ret_targets under Private"
+    );
+
+    // 2. H470: `leave; ret` in a split chunk is NOT counted in `unknown_esp_rets`, whereas
+    //    dynamic `sub esp, eax; ret` IS counted.
+    let split_unknown_rets = |body: Body, name: &str| -> u32 {
+        let bytes = crate::tests_tcexec_fns::assemble(&crate::tests_tcexec_fns::b(body), F, name);
+        let blocks = crate::tests_tcexec_fns::blocks_of(&bytes, F, &[]);
+        let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let formed = crate::front::tcfn::form(F, &refs)
+            .unwrap()
+            .with_call_reads(HashSet::new(), false)
+            .with_chunks(HashMap::from([(0x1500, 0x1500)]), 0x0f00);
+        crate::front::tcfn::lower(&formed).0.unknown_esp_rets
+    };
+    assert_eq!(
+        split_unknown_rets(
+            |a| {
+                a.leave()?;
+                a.ret()
+            },
+            "h470_split_leave_ret",
+        ),
+        0,
+        "H470: split-chunk leave; ret must not inflate unknown_esp_rets"
+    );
+    assert_eq!(
+        split_unknown_rets(
+            |a| {
+                a.sub(esp, eax)?;
+                a.ret()
+            },
+            "h470_split_dynamic_esp_ret",
+        ),
+        1,
+        "H470: dynamic sub esp, eax; ret must still be counted in unknown_esp_rets"
     );
 
     // 2. H434: after an unknown-pop call, `mov [esp + 4], eax; cmp eax, 5; ret` writes above

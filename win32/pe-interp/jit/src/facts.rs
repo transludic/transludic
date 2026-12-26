@@ -3151,7 +3151,7 @@ impl Walk<'_> {
 
     /// Whether `x`'s return pops the function's own return address (unmodified `[entry_esp + 0]`,
     /// or placed by `facts_pops::own`, H403/H430). With ESP unknown there, any 4-byte load counts
-    /// unless the slot was overwritten.
+    /// (H470).
     fn own_return(&self, x: &Exit, ops: &[Op], vals: &Vals, ret_written: bool) -> bool {
         let Some(Op::Load { size: 4, addr, .. }) = ops.get(x.pc as usize) else {
             return false;
