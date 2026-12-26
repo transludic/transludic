@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// MapDialogRect follows Wine's dlls/user32/dialog.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/user32/dialog.c:
+//   Copyright 1993, 1994, 1996 Alexandre Julliard
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
@@ -1645,6 +1653,7 @@ pub fn CheckRadioButton(
 
 /// Wine: dlls/user32/dialog.c MapDialogRect: converts dialog template units in `lpRect` to
 /// pixels using the dialog's base units (`xBaseUnit / 4`, `yBaseUnit / 8`).
+// provenance: wine-port dlls/user32/dialog.c MapDialogRect (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn MapDialogRect(ctx: &mut Context, hDlg: HWND, lpRect: Ptr<crate::RECT>) -> bool {
     let Some((bx, by)) = with_info(|m| {

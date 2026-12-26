@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// query follows Wine's dlls/win32u/dib.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/win32u/dib.c:
+//   Copyright 1993,1994  Alexandre Julliard
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! GetDIBits: a bitmap's pixels, or its description, in the DIB format the caller describes.
 
 #![allow(non_snake_case)]
@@ -87,6 +95,7 @@ fn put(ctx: &mut Context, addr: u32, v: u32) -> bool {
 /// BITMAPINFOHEADER+, its size, one plane, its depth, BI_BITFIELDS for 16 and 32 bits (else
 /// BI_RGB), the image size, no resolution and no colours used; the bitmap's height returned.
 // Wine: dlls/win32u/dib.c fill_query_info
+// provenance: wine-port dlls/win32u/dib.c fill_query_info (LGPL-2.1-or-later)
 fn query(ctx: &mut Context, info: u32, size: u32, bmp: &Bitmap) -> i32 {
     let bpp = u32::from(bmp.bit_count);
     if size == 12 {

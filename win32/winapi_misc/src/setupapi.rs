@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// SetupDiEnumDeviceInterfaces follows Wine's dlls/setupapi/devinst.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/setupapi/devinst.c:
+//   Copyright 2000 Andreas Mohr for CodeWeavers
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! SetupAPI (SDL's and XInput's HID enumeration): empty device information sets.
 // provenance-default: wine-informed
 
@@ -105,6 +113,7 @@ pub fn SetupDiEnumDeviceInfo(
 // Wine: dlls/setupapi/devinst.c SetupDiEnumDeviceInterfaces (!iface_data || cbSize != sizeof ->
 // ERROR_INVALID_PARAMETER; clears iface_data preserving cbSize; invalid devinfo ->
 // ERROR_INVALID_HANDLE; empty set -> ERROR_NO_MORE_ITEMS, returns FALSE).
+// provenance: wine-port dlls/setupapi/devinst.c SetupDiEnumDeviceInterfaces (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn SetupDiEnumDeviceInterfaces(
     ctx: &mut Context,

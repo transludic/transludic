@@ -2,11 +2,11 @@
 path = "win32/winapi/src/ole32/dragdrop.rs"
 class = "wine-port"
 scope = "partial"
-functions = ["find_registered_hwnd", "notify_feedback", "leave_active_target", "switch_target", "step", "finish", "DoDragDrop"]
+functions = ["find_registered_hwnd", "notify_feedback", "leave_active_target", "switch_target", "step", "finish", "DoDragDrop", "query_key_state"]
 licence = "LGPL-2.1-or-later"
-upstream = ["wine-12.0-rc1 dlls/ole32/ole2.c TrackerWindowInfo, drag_enter, drag_end, give_feedback, OLEDD_TrackStateChange, DoDragDrop"]
+upstream = ["wine-12.0-rc1 dlls/ole32/ole2.c TrackerWindowInfo, drag_enter, drag_end, give_feedback, OLEDD_TrackStateChange, DoDragDrop", "wine-12.0-rc1 dlls/ole32/ole2.c OLEDD_GetButtonState"]
 introduced_by = []
 found_by = "review"
 status = "tainted"
 replaced_by = {}
-note = "DragSession tracking state/methods and DoDragDrop follow Wine dlls/ole32/ole2.c; RegisterDragDrop/RevokeDragDrop and helpers are wine-informed"
+note = "DragSession tracking state/methods and DoDragDrop follow Wine dlls/ole32/ole2.c; RegisterDragDrop/RevokeDragDrop and helpers are wine-informed; query_key_state labelled as following Wine (ticket 3398)"

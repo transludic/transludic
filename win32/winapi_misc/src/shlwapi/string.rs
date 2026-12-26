@@ -3,6 +3,12 @@
 // See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/kernelbase/string.c:
 //   Copyright 2019 Nikolay Sivov for CodeWeavers
+// Wine 12.0-rc1 dlls/shcore/main.c:
+//   Copyright 2002 Jon Griffiths
+//   Copyright 2016 Sebastian Lackner
+// Wine 12.0-rc1 dlls/shlwapi/shlwapi_main.c:
+//   Copyright 1998 Marcus Meissner
+//   Copyright 1998 Juergen Schmied (jsch)
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
@@ -352,6 +358,7 @@ pub fn StrChrW(ctx: &mut Context, lpStart: u32, wMatch: u32) -> u32 {
 
 /// StrChrNW: first occurrence of `wMatch` in at most `cchMax` WCHARs of `lpStart`, or NULL.
 // Wine: dlls/kernelbase/string.c StrChrNW
+// provenance: wine-port dlls/kernelbase/string.c StrChrNW (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn StrChrNW(ctx: &mut Context, lpStart: u32, wMatch: u32, cchMax: u32) -> u32 {
     if lpStart == 0 {
@@ -708,6 +715,7 @@ fn cmp_w_slice(a: &[u16], b: &[u16], max: Option<usize>, icase: bool) -> i32 {
 }
 
 // Wine: dlls/kernelbase/string.c StrCmpW
+// provenance: wine-port dlls/kernelbase/string.c StrCmpW (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn StrCmpW(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
     let lcid = kernel32::GetThreadLocale(ctx);
@@ -716,6 +724,7 @@ pub fn StrCmpW(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
 }
 
 // Wine: dlls/kernelbase/string.c StrCmpIW
+// provenance: wine-port dlls/kernelbase/string.c StrCmpIW (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn StrCmpIW(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
     let lcid = kernel32::GetThreadLocale(ctx);
@@ -732,6 +741,7 @@ pub fn StrCmpIW(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
 }
 
 // Wine: dlls/kernelbase/string.c StrCmpNA
+// provenance: wine-port dlls/kernelbase/string.c StrCmpNA (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn StrCmpNA(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
     if psz1 == 0 || psz2 == 0 || nChar == 0 {
@@ -752,6 +762,7 @@ pub fn StrCmpNA(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
 }
 
 // Wine: dlls/kernelbase/string.c StrCmpNIA
+// provenance: wine-port dlls/kernelbase/string.c StrCmpNIA (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn StrCmpNIA(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
     if psz1 == 0 || psz2 == 0 {
@@ -782,6 +793,7 @@ pub fn StrCmpNIA(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
 }
 
 // Wine: dlls/kernelbase/string.c StrCmpNW
+// provenance: wine-port dlls/kernelbase/string.c StrCmpNW (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn StrCmpNW(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
     if psz1 == 0 || psz2 == 0 {
@@ -804,6 +816,7 @@ pub fn StrCmpNW(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
 }
 
 // Wine: dlls/kernelbase/string.c StrCmpNIW
+// provenance: wine-port dlls/kernelbase/string.c StrCmpNIW (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn StrCmpNIW(ctx: &mut Context, psz1: u32, psz2: u32, nChar: i32) -> i32 {
     if psz1 == 0 || psz2 == 0 {
@@ -972,6 +985,7 @@ pub fn StrCmpLogicalW(ctx: &mut Context, psz1: u32, psz2: u32) -> i32 {
 }
 
 // Wine: dlls/kernelbase/string.c StrIsIntlEqualA (shlwapi forwards IntlStrEqWorkerA)
+// provenance: wine-port dlls/kernelbase/string.c StrIsIntlEqualA (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn IntlStrEqWorkerA(
     ctx: &mut Context,
@@ -1016,6 +1030,7 @@ pub fn IntlStrEqWorkerA(
 }
 
 // Wine: dlls/kernelbase/string.c StrIsIntlEqualW (shlwapi forwards IntlStrEqWorkerW)
+// provenance: wine-port dlls/kernelbase/string.c StrIsIntlEqualW (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn IntlStrEqWorkerW(
     ctx: &mut Context,
@@ -1177,6 +1192,7 @@ pub fn StrCatBuffW(ctx: &mut Context, pszDest: u32, pszSrc: u32, cchDestBuffSize
 
 /// StrDupA: duplicates an ANSI string using LocalAlloc (NULL yields an allocated empty string).
 // Wine: dlls/kernelbase/string.c StrDupA
+// provenance: wine-port dlls/kernelbase/string.c StrDupA (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn StrDupA(ctx: &mut Context, pszSrch: u32) -> u32 {
     let mut s = if pszSrch == 0 {
@@ -1200,6 +1216,7 @@ pub fn StrDupA(ctx: &mut Context, pszSrch: u32) -> u32 {
 
 /// StrDupW: duplicates a UTF-16 string using LocalAlloc (NULL yields an allocated empty string).
 // Wine: dlls/kernelbase/string.c StrDupW
+// provenance: wine-port dlls/kernelbase/string.c StrDupW (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn StrDupW(ctx: &mut Context, pszSrch: u32) -> u32 {
     let mut s = if pszSrch == 0 {
@@ -1223,6 +1240,7 @@ pub fn StrDupW(ctx: &mut Context, pszSrch: u32) -> u32 {
 }
 
 // Wine: dlls/shcore/main.c SHStrDupA
+// provenance: wine-port dlls/shcore/main.c SHStrDupA (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn SHStrDupA(ctx: &mut Context, pszSource: u32, ppwsz: u32) -> u32 {
     if ppwsz == 0 {
@@ -1255,6 +1273,7 @@ pub fn SHStrDupA(ctx: &mut Context, pszSource: u32, ppwsz: u32) -> u32 {
 }
 
 // Wine: dlls/shcore/main.c SHStrDupW
+// provenance: wine-port dlls/shcore/main.c SHStrDupW (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn SHStrDupW(ctx: &mut Context, pszSource: u32, ppwsz: u32) -> u32 {
     if ppwsz == 0 {
@@ -1475,6 +1494,7 @@ use super::printf_wine::{
     CheckedArgs, FormatOutcome, format_shlwapi, read_user_a_prec, read_user_w_prec,
 };
 
+// provenance: wine-port dlls/shlwapi/shlwapi_main.c wvnsprintfA (LGPL-2.1-or-later)
 fn wvnsprintf_impl(
     ctx: &mut Context,
     out: u32,
@@ -1585,6 +1605,7 @@ pub fn wvnsprintfW(
 
 /// wnsprintfA: cdecl varargs bounded sprintf into an ANSI buffer.
 // Wine: dlls/shlwapi/shlwapi_main.c wnsprintfA
+// provenance: wine-port dlls/shlwapi/shlwapi_main.c wnsprintfA (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn wnsprintfA(ctx: &mut Context) -> i32 {
     let mut a = CheckedArgs::stack(ctx, 0);
@@ -1602,6 +1623,7 @@ pub fn wnsprintfA(ctx: &mut Context) -> i32 {
 
 /// wnsprintfW: cdecl varargs bounded sprintf into a UTF-16 buffer.
 // Wine: dlls/shlwapi/shlwapi_main.c wnsprintfW
+// provenance: wine-port dlls/shlwapi/shlwapi_main.c wnsprintfW (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn wnsprintfW(ctx: &mut Context) -> i32 {
     let mut a = CheckedArgs::stack(ctx, 0);

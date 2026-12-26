@@ -248,6 +248,7 @@ fn hit_test_window(ctx: &mut Context, x: i32, y: i32, skip_hwnd: u32) -> u32 {
 }
 
 /// Read the current mouse button and modifier mask (`MK_*`) from keyboard state.
+// provenance: wine-port dlls/ole32/ole2.c OLEDD_GetButtonState (LGPL-2.1-or-later)
 fn query_key_state(ctx: &mut Context, key_buf: u32) -> u32 {
     if !user32::GetKeyboardState(ctx, key_buf) {
         return 0;

@@ -10,6 +10,8 @@
 //   Copyright 2006 Robert Shearman for CodeWeavers
 //   Copyright 2011 Jacek Caban for CodeWeavers
 //   Ulrich Czekalla, David Hammerton
+// Wine 12.0-rc1 dlls/wininet/dialogs.c:
+//   Copyright 2003 Mike McCormack for CodeWeavers Inc.
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
@@ -448,7 +450,7 @@ pub fn InternetWriteFile(
 
 /// InternetErrorDlg: validates hWnd/hRequest and handles dwError cases as Wine does; no
 /// interactive dialog is shown.
-// provenance: wine-informed dlls/wininet/dialogs.c InternetErrorDlg
+// provenance: wine-port dlls/wininet/dialogs.c InternetErrorDlg (LGPL-2.1-or-later)
 // Wine: dlls/wininet/dialogs.c:486-615 InternetErrorDlg (!hWnd && !(dwFlags & NO_UI) ->
 // ERROR_INVALID_HANDLE; unknown hRequest -> ERROR_INVALID_HANDLE; non-HTTP-request hRequest ->
 // ERROR_SUCCESS; dwError dispatch returns ERROR_CANCELLED for most errors even with NO_UI)

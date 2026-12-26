@@ -1,3 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// is_dib_monochrome follows Wine's dlls/user32/cursoricon.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/user32/cursoricon.c:
+//   Copyright 1995 Alexandre Julliard
+//   Copyright 1996 Martin Von Loewis
+//   Copyright 1997 Alex Korobka
+//   Copyright 1998 Turchanov Sergey
+//   Copyright 2007 Henri Verbeet
+//   Copyright 2009 Vincent Povirk for CodeWeavers
+//   Copyright 2016 Dmitry Timoshkov
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::*;
 
@@ -227,6 +241,7 @@ fn load_image(
 }
 
 /// Wine: dlls/user32/cursoricon.c is_dib_monochrome: 1-bpp with [black, white] colour table.
+// provenance: wine-port dlls/user32/cursoricon.c is_dib_monochrome (LGPL-2.1-or-later)
 fn is_dib_monochrome(bitmap: &gdi32::Bitmap) -> bool {
     bitmap.bit_count == 1
         && bitmap.palette.len() >= 2
