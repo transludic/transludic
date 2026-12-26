@@ -185,16 +185,11 @@ fn recognize(r: &Region, from: B, to: B) -> Option<Transfer> {
 
 /// `(from_pc, head_pc)` back edges added by `prefix` when a bounded copy runs on an edge
 /// `from -> to` and jumps straight back to `head` after advancing by at least one group
-/// (`ir/loops.txt`, R30 / H279). Mirrors `scan_prefix` and `prefix`'s guards so `loops.txt`
-/// never lists a back edge the IR will not emit.
+/// (`ir/loops.txt`, R30 / H279 / H304). Mirrors `scan_prefix` and `prefix`'s guards that apply
+/// across all emitted bodies (register-form bodies never fold `tail`/`self_loop`, so they still
+/// emit bounded-copy prefixes on self-recursive functions).
 pub fn back_edges(r: &Region) -> Vec<(u32, u32)> {
     if r.split || r.slots != 0 || r.real || r.blocks.is_empty() {
-        return Vec::new();
-    }
-    if let Some(&(_, entry)) = r.entries.iter().find(|&&(pc, _)| pc == r.pc)
-        && (recurrence::tail(r, entry as usize).is_some()
-            || recurrence::self_loop(r, entry as usize, &[]).is_some())
-    {
         return Vec::new();
     }
     // Only blocks reachable from `r.entries` are emitted (`emit_tc`'s `live` set).
