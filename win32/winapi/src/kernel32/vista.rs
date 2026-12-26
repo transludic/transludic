@@ -2448,18 +2448,19 @@ pub fn FlushViewOfFile(ctx: &mut Context, lpBaseAddress: u32, dwNumberOfBytesToF
     const ERROR_WRITE_FAULT: u32 = 29;
     const ERROR_INVALID_PARAMETER: u32 = 87;
     const GUEST_PAGE: u64 = 0x1000;
-    let addr = lpBaseAddress & !(GUEST_PAGE as u32 - 1);
+    let addr = lpBaseAddress & 0xffff_f000;
     // u64: a range past 4 GiB is no view's.
-    let req_end = u64::from(addr) + u64::from(dwNumberOfBytesToFlush);
+    let req_end = u64::from(addr).saturating_add(u64::from(dwNumberOfBytesToFlush));
     let view = view_of(addr)
         .map(|(v, len, _)| {
             (
                 v,
-                u64::from(v) + u64::from(runtime::round_to_page(len.max(1))),
+                u64::from(v).saturating_add(u64::from(runtime::round_to_page(len.max(1)))),
             )
         })
         .or_else(|| {
-            super::vprot::reservation(addr).map(|(base, len)| (base, u64::from(base) + len))
+            super::vprot::reservation(addr)
+                .map(|(base, len)| (base, u64::from(base).saturating_add(len)))
         });
     let Some((view_addr, view_end)) = view else {
         set_last_error(ERROR_INVALID_PARAMETER);
@@ -2488,7 +2489,7 @@ pub fn FlushViewOfFile(ctx: &mut Context, lpBaseAddress: u32, dwNumberOfBytesToF
     } else {
         req_end.saturating_add(GUEST_PAGE - 1) & !(GUEST_PAGE - 1)
     };
-    let file_end = u64::from(b.view_addr) + u64::from(b.file_len);
+    let file_end = u64::from(b.view_addr).saturating_add(u64::from(b.file_len));
     let start = addr.max(b.view_addr);
     let end = u32::try_from(flush_end.min(file_end)).unwrap_or(u32::MAX);
     if end > start && flush_file_view_range(&ctx.memory, &b, start, end).is_err() {

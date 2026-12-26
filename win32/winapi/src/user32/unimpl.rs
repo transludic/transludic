@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// FlashWindowEx follows Wine's dlls/win32u/window.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/win32u/window.c:
+//   Copyright 1993, 1994 Alexandre Julliard
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Functions winapi doesn't implement (generated from Wine's .spec argument lists for
 //! Warcraft II Remastered's imports): each reports the call and returns its failure
 //! value, or succeeds silently where doing nothing is right.
@@ -69,6 +77,7 @@ pub fn DialogBoxIndirectParamW(
 /// !WIN_NCACTIVATED for dwFlags set); dwFlags 0 is Wine's foreground test. Nothing flashes here
 /// and no WM_NCACTIVATE is sent (faked); the caption counts as active for the thread's active
 /// window (activate.rs caption_active: a never-shown host window isn't).
+// provenance: wine-port dlls/win32u/window.c NtUserFlashWindowEx (LGPL-2.1-or-later)
 fn flash_window_impl(ctx: &mut Context, hwnd: u32, flags: u32) -> u32 {
     const ERROR_INVALID_PARAMETER: u32 = 87;
     if hwnd == 0 || !super::wnd::is_window(hwnd) {
@@ -90,6 +99,8 @@ fn flash_window_impl(ctx: &mut Context, hwnd: u32, flags: u32) -> u32 {
     u32::from(active)
 }
 
+// Wine: dlls/win32u/window.c NtUserFlashWindowEx (as flash_window_impl above)
+// provenance: wine-port dlls/win32u/window.c NtUserFlashWindowEx (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn FlashWindowEx(ctx: &mut Context, pfwi: u32) -> u32 {
     const ERROR_NOACCESS: u32 = 998;

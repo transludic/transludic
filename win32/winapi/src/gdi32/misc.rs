@@ -442,6 +442,7 @@ pub fn GetColorSpace(_ctx: &mut Context, _hdc: HDC) -> u32 {
 
 /// Wine: dlls/gdi32/dc.c SetMapperFlags: sets the font mapper aspect-ratio flags on `hdc` and
 /// returns the previous value, or GDI_ERROR (0xffffffff) for an invalid DC.
+// provenance: wine-informed dlls/gdi32/dc.c SetMapperFlags
 #[win32_derive::dllexport]
 pub fn SetMapperFlags(_ctx: &mut Context, hdc: HDC, flags: u32) -> u32 {
     const GDI_ERROR: u32 = 0xffff_ffff;
@@ -464,6 +465,7 @@ pub fn SetMapperFlags(_ctx: &mut Context, hdc: HDC, flags: u32) -> u32 {
 /// SetColorAdjustment: a COLORADJUSTMENT whose caSize is 24 is stored on the DC for
 /// GetColorAdjustment (Windows behaviour; Wine: dlls/win32u/gdiobj.c NtGdiSetColorAdjustment is a
 /// FALSE stub). The field ranges aren't checked.
+// provenance: wine-informed dlls/win32u/gdiobj.c SetColorAdjustment
 #[win32_derive::dllexport]
 pub fn SetColorAdjustment(ctx: &mut Context, hdc: HDC, lpca: u32) -> bool {
     if lpca == 0 {
@@ -495,6 +497,7 @@ pub fn SetColorAdjustment(ctx: &mut Context, hdc: HDC, lpca: u32) -> bool {
 
 /// GetColorAdjustment: copies the DC's COLORADJUSTMENT (the identity default if never set) into
 /// `lpca` (Windows behaviour; Wine: dlls/win32u/gdiobj.c NtGdiGetColorAdjustment is a FALSE stub).
+// provenance: wine-informed dlls/win32u/gdiobj.c GetColorAdjustment
 #[win32_derive::dllexport]
 pub fn GetColorAdjustment(ctx: &mut Context, hdc: HDC, lpca: u32) -> bool {
     if lpca == 0 {

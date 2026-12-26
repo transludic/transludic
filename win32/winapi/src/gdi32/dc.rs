@@ -227,10 +227,11 @@ impl DC {
 pub(crate) fn default_color_adjustment() -> [u8; 24] {
     let words: [u16; 12] = [24, 0, 0, 10000, 10000, 10000, 0, 10000, 0, 0, 0, 0];
     let mut out = [0u8; 24];
-    for (i, w) in words.into_iter().enumerate() {
-        let [lo, hi] = w.to_le_bytes();
-        out[i * 2] = lo;
-        out[i * 2 + 1] = hi;
+    for (to, w) in out
+        .iter_mut()
+        .zip(words.into_iter().flat_map(u16::to_le_bytes))
+    {
+        *to = w;
     }
     out
 }

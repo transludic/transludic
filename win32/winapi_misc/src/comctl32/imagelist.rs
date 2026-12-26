@@ -784,7 +784,7 @@ pub fn ImageList_SetOverlayImage(
     let Ok(slot) = usize::try_from(iImage) else {
         return false;
     };
-    let Ok(ov_idx) = usize::try_from(iOverlay - 1) else {
+    let Ok(ov_idx) = usize::try_from(iOverlay.saturating_sub(1)) else {
         return false;
     };
     let mut guard = lists();
