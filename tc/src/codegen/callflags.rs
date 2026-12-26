@@ -1,0 +1,616 @@
+//! Flags across calls (deusex-web ticket 3023). A compiled function's flags are values of its
+//! own: nothing passes them to its caller, as nothing would natively pay for it. Two things
+//! are found here:
+//!
+//! - **Marks**, by func::flag_modes, the analysis the lowering goes by (one answer, so a call
+//!   hands flags exactly to who reads them). A function whose direct caller reads the
+//!   arithmetic flags after the call leaves them in the CPU state at its `ret`, and so does a
+//!   function whose flags such a one passes on, and a chunk of a split function. So does a
+//!   function that writes the direction flag, whoever reads it. No other function stores flags
+//!   when it returns. A function reads the flags it is entered with where flag_modes finds them
+//!   live at its entry.
+//! - **The scan.** After a call through a pointer or into Windows the flags are undefined: no
+//!   compiler's code reads them there. A program that does fails its build with the address,
+//!   and doesn't run on a flag nobody set. So does one that reads the flags of a function that
+//!   stayed in Rust mode, which returns none, or that such a function returns for another.
+//!   Reads in a function that stayed in Rust mode aren't looked at: Rust mode drops the flags
+//!   at every call, as it always did.
+//!
+//! The scan goes by the instructions that read flags (`Reads`), on the whole module. An
+//! instruction that writes flags counts as writing them whatever its count is: a read behind
+//! `shl edx, cl` or `repe cmpsb` isn't found, where a count of 0 leaves the flags alone.
+//!
+//! An instruction left to an interpreter step (tcir_steps.rs) reads and writes the flags word in
+//! the CPU state as the instruction does natively, which is what flag_modes goes by.
+//!
+//! Not for DOS programs, whose code is often written by hand: they keep every flag.
+
+use super::func::{self, CallTarget, Partition};
+use super::tcir::Ir;
+use super::tcir_facts::facts::{self, Facts};
+use super::tcir_facts::{RULE, Told};
+use super::tcir_steps::Kind;
+use crate::{Block, Instr};
+use iced_x86::{FlowControl, Mnemonic, Register, RflagsBits};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// The lowered functions with flags that cross a call.
+#[derive(Default, Debug)]
+pub(super) struct Marks {
+    /// They store the flags word at their returns.
+    pub returned: BTreeSet<u32>,
+    /// They read the arithmetic flags they are entered with, or hand them on.
+    pub read: BTreeSet<u32>,
+    /// They have an instruction that writes the direction flag.
+    pub direction: BTreeSet<u32>,
+    pub bodies: crate::llvm::BodyFacts,
+    /// What each hands over of the vector registers at its calls and ways out.
+    pub words: BTreeMap<u32, facts::words::Words>,
+    /// The words of each one's frame that no pointer reaches.
+    pub frames: BTreeMap<u32, facts::frame::Frame>,
+    /// Warnings for address-taken functions that read flags at entry when the module has an
+    /// unresolved pointer call (not a build error).
+    pub warnings: Vec<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `Marks::returned` of the last module this thread translated, for the tests that run it.
+    pub(super) static RETURNED: std::cell::RefCell<BTreeSet<u32>> = const { std::cell::RefCell::new(BTreeSet::new()) };
+}
+
+/// func::flag_modes' sets: the functions a direct call hands the flags (`entry`), and those whose
+/// callers read the flags after the call (`ret`).
+pub(super) type CallReads = (
+    std::collections::HashSet<u32>,
+    std::collections::HashSet<u32>,
+);
+
+/// The marks of a module, or what the scan found.
+pub(super) fn marks(
+    ir: &Ir,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    image: &[u8],
+    exports: &[u32],
+    entry_point: Option<u32>,
+    slots: &HashMap<u32, u32>,
+    flags: Option<&CallReads>,
+) -> Result<Marks, String> {
+    let told = Told::new(ir, part, blocks, image, exports, slots);
+    // The context a divide error's handler gets is no reader: natively it holds the callee's
+    // flags too, and nothing looks at them.
+    let options = facts::Options {
+        fault_flags: false,
+        // Nothing hands flags to a callee reached through a pointer.
+        pointer_flags: false,
+        ..RULE.1
+    };
+    let facts = told.analyze(ir, options, RULE.2).0;
+    let lowered = |pc: &u32| facts.funcs.contains_key(pc);
+    // A function with an instruction the runtime doesn't step is mostly data that discovery took
+    // for code, and would stop there. It says what it reads, and the program is built.
+    let stops = ir.steps.iter().filter(|s| s.kind == Kind::Stops);
+    let stops: BTreeSet<u32> = stops.map(|s| s.func).collect();
+    // Functions that aren't lowered or that stop don't contribute to any callee's `after` set, so
+    // their reads aren't blamed on an unrelated callee.
+    let active = |pc: &u32| lowered(pc) && !stops.contains(pc);
+    let reads = Reads::new(part, blocks, &active);
+    let (undefined, warnings) = reads.undefined(&lowered, &|pc| told.open(pc));
+    let (warned, undefined): (Vec<_>, Vec<_>) =
+        undefined.into_iter().partition(|(f, _)| stops.contains(f));
+    for (_, what) in warned {
+        log::warn!("tc IR: {what} (it has an instruction that stops the program)");
+    }
+    for what in &warnings {
+        log::warn!("tc IR: {what}");
+    }
+    if !undefined.is_empty() {
+        let lines: Vec<String> = undefined.into_iter().map(|(_, what)| what).collect();
+        return Err(lines.join("\n"));
+    }
+    // Who reads the flags at entry and who returns them is func::flag_modes' answer, the one
+    // the lowering went by (front::Formed::with_call_reads): its callers handed the flags to
+    // a reader, and read them after the call of a returner. A chunk of a split function
+    // stores them at its returns too: one leaves for a sibling through a jump with no known
+    // target as a return (front.rs), and the sibling may read them. A chunk counts as reading
+    // the flags it is entered with, as llvm.rs has it. None: every function reads and returns
+    // them.
+    let (read, mut returned): (BTreeSet<u32>, BTreeSet<u32>) = match flags {
+        Some((entry, ret)) => {
+            let chunk = |pc: &u32| part.split.contains_key(pc);
+            let read = facts
+                .funcs
+                .keys()
+                .copied()
+                .filter(|pc| entry.contains(pc) || chunk(pc));
+            let returned = facts
+                .funcs
+                .keys()
+                .copied()
+                .filter(|pc| ret.contains(pc) || chunk(pc));
+            (read.collect(), returned.collect())
+        }
+        None => (
+            facts.funcs.keys().copied().collect(),
+            facts.funcs.keys().copied().collect(),
+        ),
+    };
+    let mut direction = direction_writers(part, blocks);
+    direction.retain(lowered);
+    returned.extend(&direction);
+    #[cfg(test)]
+    RETURNED.set(returned.clone());
+    // Reuse the module analysis. Only a known frame can take an exceptional
+    // continuation locally. Everything else unwinds to the trampoline.
+    let mut bodies = crate::llvm::BodyFacts::default();
+    let skip_normal: BTreeSet<u32> = facts
+        .shared
+        .iter()
+        .map(|p| p.0)
+        .chain(
+            facts
+                .funcs
+                .iter()
+                .filter(|(_, f)| f.live.fs_stores != 0)
+                .map(|(&pc, _)| pc),
+        )
+        .collect();
+    let mut normal_ret = crate::llvm::prove_normal_returns(ir.regions.iter());
+    normal_ret.retain(|pc| !skip_normal.contains(pc));
+    bodies.normal_ret = Some(normal_ret);
+    told.fill_body_regs(&facts, &mut bodies, entry_point);
+    for r in &ir.regions {
+        let Some(f) = facts.funcs.get(&r.pc).filter(|f| !f.split) else {
+            continue;
+        };
+        if f.sum.x87_ret_depth() == Some(1) && ir.depths.contains_key(&r.pc) {
+            bodies.fp.insert(r.pc);
+        }
+        let mut entries = BTreeMap::new();
+        for site in &f.sites {
+            if let Some(pc) = site.cont
+                && told
+                    .windows
+                    .get(&site.at)
+                    .is_some_and(|name| func::returns_twice(name))
+                && let Some(offset) = site.esp
+            {
+                // The setjmp family is cdecl, arguments still on the stack.
+                entries.insert(pc, (false, offset));
+            }
+        }
+        if f.live.fs_stores != 0 {
+            for &(pc, b) in &r.entries {
+                let block = &f.blocks[b as usize];
+                if pc != r.pc
+                    && let Some(offset) = block.esp.or(block.ebp)
+                {
+                    entries.insert(pc, (block.esp.is_none(), offset));
+                }
+            }
+        }
+        if !entries.is_empty() {
+            bodies.owners.insert(r.pc, entries);
+        }
+    }
+    Ok(Marks {
+        returned,
+        read,
+        direction,
+        bodies,
+        frames: told.frames(&facts, options),
+        words: (told.lanes(ir, &facts).into_iter())
+            .map(|(pc, f)| (pc, f.words))
+            .collect(),
+        warnings,
+    })
+}
+
+/// The arithmetic flags, as iced names them.
+const ARITH: u32 = RflagsBits::CF
+    | RflagsBits::PF
+    | RflagsBits::AF
+    | RflagsBits::ZF
+    | RflagsBits::SF
+    | RflagsBits::OF;
+
+/// What the code from some point on does with the flags it finds there.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Fate {
+    /// Read by an instruction, in the function or in what it calls.
+    read: u32,
+    /// Still there at a return of the function.
+    pass: u32,
+}
+
+/// Where a call goes.
+enum Callee {
+    Code(u32),
+    /// Through a pointer, or into Windows.
+    Open,
+    /// A builtin call that never returns (`ExitProcess`, `exit`, ...).
+    NoReturn,
+}
+
+/// Who reads which flags: from the x86 instructions, over the whole module.
+struct Reads<'a> {
+    part: &'a Partition,
+    blocks: &'a HashMap<u32, Block>,
+    /// What a block does with the flags it is entered with.
+    entry: HashMap<u32, Fate>,
+    /// Function (a split one whole) -> the flags its lowered direct callers read when it
+    /// returns.
+    after: BTreeMap<u32, u32>,
+}
+
+impl<'a> Reads<'a> {
+    fn new(
+        part: &'a Partition,
+        blocks: &'a HashMap<u32, Block>,
+        active: &dyn Fn(&u32) -> bool,
+    ) -> Reads<'a> {
+        let mut r = Reads {
+            part,
+            blocks,
+            entry: HashMap::new(),
+            after: BTreeMap::new(),
+        };
+        // Both only grow.
+        loop {
+            let mut changed = false;
+            for (&b, block) in blocks {
+                let Some(code) = func::instrs(block) else {
+                    continue;
+                };
+                let fate = r.walk(code, &mut |_, _, _| {});
+                changed |= r.entry.insert(b, fate).unwrap_or_default() != fate;
+            }
+            if !changed {
+                break;
+            }
+        }
+        loop {
+            let mut more: Vec<(u32, u32)> = Vec::new();
+            for f in &part.funcs {
+                if !active(&f.entry) {
+                    continue;
+                }
+                let own = r.after(f.entry);
+                for code in f.blocks.iter().filter_map(|b| r.code(*b)) {
+                    r.walk(code, &mut |_, callee, then| {
+                        if let Callee::Code(t) = callee {
+                            more.push((t, then.read | then.pass & own));
+                        }
+                    });
+                    // A jump into another function: that one returns for this. (A block of
+                    // this one can have another function as its owner.)
+                    let jumps = r.successors(code).into_iter();
+                    more.extend(jumps.filter(|t| !f.blocks.contains(t)).map(|t| (t, own)));
+                }
+            }
+            let mut changed = false;
+            for (t, bits) in more {
+                if let Some(f) = r.function(t) {
+                    let have = r.after.entry(f).or_default();
+                    changed |= bits & !*have != 0;
+                    *have |= bits;
+                }
+            }
+            if !changed {
+                return r;
+            }
+        }
+    }
+
+    fn code(&self, b: u32) -> Option<&'a [Instr]> {
+        self.blocks.get(&b).and_then(func::instrs)
+    }
+
+    /// The function block `pc` belongs to for dispatch; a split one's chunks count as one.
+    fn function(&self, pc: u32) -> Option<u32> {
+        let owner = *self.part.owner.get(&pc)?;
+        Some(self.part.split.get(&owner).copied().unwrap_or(owner))
+    }
+
+    /// The flags direct callers read when the function (or its chunk) at `entry` returns.
+    fn after(&self, entry: u32) -> u32 {
+        let f = self.part.split.get(&entry).copied().unwrap_or(entry);
+        self.after.get(&f).copied().unwrap_or(0)
+    }
+
+    fn successors(&self, code: &[Instr]) -> Vec<u32> {
+        match code.is_empty() {
+            true => Vec::new(),
+            false => func::edges(code, &self.part.jump_targets).0,
+        }
+    }
+
+    fn callee(&self, call: &Instr) -> Callee {
+        if let Some(hint) = &call.hint {
+            return if super::pops::no_return(hint) {
+                Callee::NoReturn
+            } else {
+                Callee::Open
+            };
+        }
+        match func::near_target(&call.iced).map(|t| func::resolve_call(self.blocks, t)) {
+            Some(CallTarget::Code(t)) => Callee::Code(t),
+            Some(CallTarget::Builtin(name)) if super::pops::no_return(name) => Callee::NoReturn,
+            Some(CallTarget::Builtin(_)) | None => Callee::Open,
+        }
+    }
+
+    /// A block backward: what it does with the flags it is entered with. `call` gets each call
+    /// in it, with what follows that.
+    fn walk(&self, code: &[Instr], call: &mut dyn FnMut(&Instr, Callee, Fate)) -> Fate {
+        let of = |b: u32| self.entry.get(&b).copied().unwrap_or_default();
+        let mut now = Fate::default();
+        for t in self.successors(code) {
+            now.read |= of(t).read;
+            now.pass |= of(t).pass;
+        }
+        for i in code.iter().rev() {
+            match i.iced.flow_control() {
+                FlowControl::Call | FlowControl::IndirectCall => {
+                    let callee = self.callee(i);
+                    if matches!(callee, Callee::NoReturn) {
+                        now = Fate::default();
+                        continue;
+                    }
+                    let first = match callee {
+                        Callee::Code(t) => of(t),
+                        Callee::Open => Fate::default(),
+                        Callee::NoReturn => unreachable!(),
+                    };
+                    call(i, callee, now);
+                    now = Fate {
+                        read: first.read | first.pass & now.read,
+                        pass: first.pass & now.pass,
+                    };
+                    continue;
+                }
+                FlowControl::Return => now.pass = ARITH,
+                FlowControl::Interrupt => now = Fate::default(),
+                _ => {}
+            }
+            // `pushfd` stores the word for whoever reads it: a test for `cpuid` wants none of
+            // these bits, and one that saves and restores the flags doesn't either.
+            let read = match i.iced.mnemonic() {
+                Mnemonic::Pushf | Mnemonic::Pushfd => 0,
+                _ => i.iced.rflags_read() & ARITH,
+            };
+            let written = if matches!(
+                i.iced.mnemonic(),
+                Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
+            ) {
+                i.iced.rflags_modified() & !RflagsBits::AF
+            } else {
+                i.iced.rflags_modified()
+            };
+            now.read = read | now.read & !written;
+            now.pass &= !written;
+        }
+        now
+    }
+
+    /// The flags read where nothing defines them, by function, plus warnings for address-taken
+    /// functions reading flags at entry when the module has an unresolved pointer call.
+    /// `lowered`: the functions in IR mode. `open`: functions whose address is taken or exported
+    /// (may be called via a pointer).
+    fn undefined(
+        &self,
+        lowered: &dyn Fn(&u32) -> bool,
+        open: &dyn Fn(u32) -> bool,
+    ) -> (Vec<(u32, String)>, Vec<String>) {
+        let mut found = BTreeSet::new();
+        let mut warnings = BTreeSet::new();
+        let mut direct_targets = BTreeSet::new();
+        let mut has_pointer_call = false;
+        for f in &self.part.funcs {
+            for code in f.blocks.iter().filter_map(|b| self.code(*b)) {
+                self.walk(code, &mut |i, callee, _| match callee {
+                    Callee::Code(t) => {
+                        direct_targets.insert(t);
+                    }
+                    Callee::Open
+                        if lowered(&f.entry)
+                            && i.iced.flow_control() == FlowControl::IndirectCall
+                            && i.hint.is_none() =>
+                    {
+                        has_pointer_call = true;
+                    }
+                    Callee::Open | Callee::NoReturn => {}
+                });
+                for t in self.successors(code) {
+                    if !f.blocks.contains(&t) {
+                        direct_targets.insert(t);
+                    }
+                }
+            }
+        }
+        for f in &self.part.funcs {
+            let own = self.after(f.entry);
+            if has_pointer_call
+                && lowered(&f.entry)
+                && !self.part.split.contains_key(&f.entry)
+                && open(f.entry)
+                && !direct_targets.contains(&f.entry)
+            {
+                let bits =
+                    self.entry.get(&f.entry).copied().unwrap_or_default().read & !RflagsBits::AF;
+                if bits != 0 {
+                    warnings.insert(format!(
+                        "function {:#x}: {} read at entry of a pointer-called function, \
+                         where nothing defines them",
+                        f.entry,
+                        names(bits),
+                    ));
+                }
+            }
+            let mut report = |i: &Instr, bits: u32, what: &str| {
+                // G2: leave AF out of undefined-flag refusals (AF after an opaque call is
+                // architectural noise like `lahf`/`pushfd` or unanalyzed data, not an ABI flag).
+                let bits = bits & !RflagsBits::AF;
+                if bits != 0 {
+                    let what = format!(
+                        "function {:#x}: {} read after the {what} at {:#x}, where nothing \
+                         defines them",
+                        f.entry,
+                        names(bits),
+                        i.ip.to_addr()
+                    );
+                    found.insert((f.entry, what));
+                }
+            };
+            for code in f.blocks.iter().filter_map(|b| self.code(*b)) {
+                let end = code.last().map(|i| (i, i.iced.flow_control()));
+                if let Some((i, FlowControl::IndirectBranch)) = end
+                    && self.successors(code).is_empty()
+                    && !i.hint.as_deref().is_some_and(super::pops::no_return)
+                {
+                    report(i, own, "jump through a pointer or into Windows");
+                }
+                if !lowered(&f.entry) {
+                    if let Some((i, FlowControl::Return)) = end {
+                        report(i, own, "return of a function IR mode didn't lower");
+                    }
+                    continue;
+                }
+                self.walk(code, &mut |i, callee, then| {
+                    let bits = then.read | then.pass & own;
+                    match callee {
+                        Callee::Open => report(i, bits, "call through a pointer or into Windows"),
+                        Callee::NoReturn => {}
+                        Callee::Code(t) => {
+                            // Without an owner it is no code tc has: garbage, or a call that
+                            // the interpreter takes.
+                            let owner = self.part.owner.get(&t);
+                            if owner.is_some_and(|o| !lowered(o)) {
+                                let what = format!("call of {t:#x}, which IR mode didn't lower,");
+                                report(i, bits, &what);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        (found.into_iter().collect(), warnings.into_iter().collect())
+    }
+}
+
+/// `ir/flag-reads.txt`: every call after which some code reads the flags the call returns, also
+/// after direct calls and in functions that stay in Rust mode (which drops the flags at every
+/// call of a Windows program). An upper bound: some of it is data taken for code. `lowered`: the
+/// functions in IR mode; `stops`: those with an instruction that stops the program.
+pub(super) fn list(
+    module: &crate::WindowsModule,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    lowered: &dyn Fn(&u32) -> bool,
+    stops: &BTreeSet<u32>,
+) -> String {
+    let reach = super::tcir_steps::reach(module, part, blocks);
+    let reads = Reads::new(part, blocks, &|_| true);
+    let mut rows = BTreeSet::new();
+    for f in &part.funcs {
+        let own = reads.after(f.entry);
+        let mode = if lowered(&f.entry) { "ir" } else { "rust" };
+        let stop = if stops.contains(&f.entry) {
+            "stops"
+        } else {
+            "-"
+        };
+        for code in f.blocks.iter().filter_map(|b| reads.code(*b)) {
+            reads.walk(code, &mut |i, callee, then| {
+                let bits = then.read | then.pass & own;
+                if bits == 0 {
+                    return;
+                }
+                let (kind, target, kept) = match callee {
+                    Callee::Code(t) => {
+                        let pass = reads.entry.get(&t).copied().unwrap_or_default().pass;
+                        ("direct", format!("{t:x}"), joined(bits & pass, "+"))
+                    }
+                    Callee::NoReturn => return,
+                    Callee::Open => {
+                        let builtin =
+                            || match func::resolve_call(blocks, func::near_target(&i.iced)?) {
+                                CallTarget::Builtin(name) => Some(name),
+                                CallTarget::Code(_) => None,
+                            };
+                        match i.hint.as_deref().or_else(builtin) {
+                            Some(name) => ("windows", name.replace(' ', "_"), String::new()),
+                            None if i.iced.memory_index() != Register::None => {
+                                ("table", String::new(), String::new())
+                            }
+                            None => ("pointer", String::new(), String::new()),
+                        }
+                    }
+                };
+                let or = |s: String| if s.is_empty() { "-".to_string() } else { s };
+                let reader = if then.read != 0 { "here" } else { "caller" };
+                rows.insert((
+                    f.entry,
+                    i.ip.to_addr(),
+                    format!(
+                        "{kind} {} {} {} {reader} {mode} {stop} {} {}",
+                        or(target),
+                        joined(bits, "+"),
+                        or(kept),
+                        reach(i.iced.ip32()).name(),
+                        i.iced
+                    ),
+                ));
+            });
+        }
+    }
+    let mut t = String::from(
+        "# function address kind target flags kept reader mode stops reach instruction (calls after \
+         which flags are read; `table`: through a pointer picked by an index register; `kept`: \
+         those of the flags a direct callee may leave as they were before the call, the others it \
+         always writes; `caller`: only the function's own callers read them; reach as in steps.txt)\n",
+    );
+    for (f, at, row) in rows {
+        t.push_str(&format!("{f:x} {at:x} {row}\n"));
+    }
+    t
+}
+
+/// "the flags CF ZF are".
+fn names(bits: u32) -> String {
+    format!("the flags {} are", joined(bits, " "))
+}
+
+fn joined(bits: u32, sep: &str) -> String {
+    let all = [
+        (RflagsBits::CF, "CF"),
+        (RflagsBits::PF, "PF"),
+        (RflagsBits::AF, "AF"),
+        (RflagsBits::ZF, "ZF"),
+        (RflagsBits::SF, "SF"),
+        (RflagsBits::OF, "OF"),
+    ];
+    let set = all.iter().filter(|(b, _)| bits & b != 0).map(|(_, n)| *n);
+    set.collect::<Vec<_>>().join(sep)
+}
+
+/// The functions with an instruction that writes the direction flag.
+fn direction_writers(part: &Partition, blocks: &HashMap<u32, Block>) -> BTreeSet<u32> {
+    let writes = |b: &u32| {
+        let code = blocks.get(b).and_then(func::instrs).unwrap_or(&[]);
+        code.iter().any(|i| {
+            matches!(
+                i.iced.mnemonic(),
+                Mnemonic::Cld
+                    | Mnemonic::Std
+                    | Mnemonic::Popf
+                    | Mnemonic::Popfd
+                    | Mnemonic::Iret
+                    | Mnemonic::Iretd
+            )
+        })
+    };
+    let with = part.funcs.iter().filter(|f| f.blocks.iter().any(writes));
+    with.map(|f| f.entry).collect()
+}

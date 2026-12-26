@@ -1,0 +1,214 @@
+//! ir/loops.txt (looplist.rs; deusex-web issue 3037): what ends a loop that gets no barrier, and
+//! a loop of the lowered code that tc's own list of the function's loops lacks.
+
+use super::CodeGen;
+use super::func;
+use super::looplist::{self, Exit};
+use crate::{Block, BlockType, Instr, Module, State, WindowsModule, ir};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// A Win32 module with `code`'s bytes, and tc's blocks as given (each decoded from its address
+/// to its end, so they may overlap).
+fn program(code: &[(u32, Vec<u8>)], blocks: &[(u32, u32)]) -> (State, HashMap<u32, Block>) {
+    let mut state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state.mem.reserve("code".into(), 0x1000, 0x2000);
+    for (at, bytes) in code {
+        state.mem.write_bytes(*at, bytes);
+    }
+    let mut v = HashMap::new();
+    for &(at, end) in blocks {
+        let (start, bytes) = code
+            .iter()
+            .find(|(a, b)| (*a..*a + b.len() as u32).contains(&at))
+            .unwrap();
+        let bytes = &bytes[(at - start) as usize..(end - start) as usize];
+        let is: Vec<Instr> =
+            iced_x86::Decoder::with_ip(32, bytes, at as u64, iced_x86::DecoderOptions::NONE)
+                .into_iter()
+                .map(|iced| Instr {
+                    ip: state.module.local_addr(iced.ip32()),
+                    iced,
+                    hint: None,
+                })
+                .collect();
+        assert_eq!(is.last().unwrap().iced.next_ip32(), end);
+        let ty = BlockType::Instrs(is);
+        v.insert(at, Block { name: None, ty });
+    }
+    (state, v)
+}
+
+/// The exit kind of the loop that is one block at 0x1000 with a `ret` after it.
+fn one(code: &[u8]) -> (Exit, bool) {
+    let end = 0x1000 + code.len() as u32;
+    let mut bytes = code.to_vec();
+    bytes.push(0xc3);
+    let (_, blocks) = program(&[(0x1000, bytes)], &[(0x1000, end), (end, end + 1)]);
+    let part = func::partition(&blocks, &HashMap::new(), 0x1000, &[]);
+    let steps = looplist::Steps::new(&part.funcs[0], &part, &blocks);
+    looplist::exit(&steps, 0x1000, &[0x1000])
+}
+
+#[test]
+fn what_ends_a_loop() {
+    // mov [esi],ecx; add esi,4; dec ecx; jnz
+    let r = one(&[0x89, 0x0e, 0x83, 0xc6, 0x04, 0x49, 0x75, 0xf8]);
+    assert_eq!(r, (Exit::Count, false));
+    // mov al,[ecx]; inc ecx; test al,al; jnz (strlen: the walking pointer)
+    let r = one(&[0x8a, 0x01, 0x41, 0x84, 0xc0, 0x75, 0xf9]);
+    assert_eq!(r, (Exit::Count, true));
+    // dec dword [ebp-4]; jnz (a counter in the frame)
+    let r = one(&[0xff, 0x4d, 0xfc, 0x75, 0xfb]);
+    assert_eq!(r, (Exit::Count, true));
+    // mov eax,[ebp-4]; add eax,1; mov [ebp-4],eax; cmp eax,10; jne (the same, unoptimised)
+    let r = one(&[
+        0x8b, 0x45, 0xfc, 0x83, 0xc0, 0x01, 0x89, 0x45, 0xfc, 0x83, 0xf8, 0x0a, 0x75, 0xf2,
+    ]);
+    assert_eq!(r, (Exit::Count, true));
+    // mov eax,[eax]; test eax,eax; jnz (a list)
+    let r = one(&[0x8b, 0x00, 0x85, 0xc0, 0x75, 0xfa]);
+    assert_eq!(r, (Exit::Chase, true));
+    // cmp dword [ecx],0; je (a wait)
+    let r = one(&[0x83, 0x39, 0x00, 0x74, 0xfb]);
+    assert_eq!(r, (Exit::Wait, true));
+    // mov [esi],ecx; add esi,4; mov eax,[edi]; and eax,1; jz: the loop steps esi, and no exit
+    // looks at it (a wait that also works)
+    let r = one(&[
+        0x89, 0x0e, 0x83, 0xc6, 0x04, 0x8b, 0x07, 0x83, 0xe0, 0x01, 0x74, 0xf4,
+    ]);
+    assert_eq!(r, (Exit::Wait, true));
+    // mov eax,[ebp-4]; test eax,eax; jz: a slot the loop never writes
+    let r = one(&[0x8b, 0x45, 0xfc, 0x85, 0xc0, 0x74, 0xf9]);
+    assert_eq!(r, (Exit::Wait, true));
+    // dec dword [esp+4]; jnz: the loop's own stack slot
+    let r = one(&[0xff, 0x4c, 0x24, 0x04, 0x75, 0xfa]);
+    assert_eq!(r, (Exit::Count, false));
+    // mov al,[ebp]; add ebp,1; test al,al; jnz: ebp as a pointer
+    let r = one(&[0x8a, 0x45, 0x00, 0x83, 0xc5, 0x01, 0x84, 0xc0, 0x75, 0xf6]);
+    assert_eq!(r, (Exit::Count, true));
+    // fld [edx]; add eax,4; cmp eax,ecx; fstp [eax-4]; jnz: x87 code between test and jump
+    let r = one(&[
+        0xd9, 0x02, 0x83, 0xc0, 0x04, 0x3b, 0xc1, 0xd9, 0x58, 0xfc, 0x75, 0xf4,
+    ]);
+    assert_eq!(r, (Exit::Count, false));
+    // add dword [edx],1; mov ecx,[edx]; cmp byte [ecx],0x20; je: the pointer is in memory
+    let r = one(&[0x83, 0x02, 0x01, 0x8b, 0x0a, 0x80, 0x39, 0x20, 0x74, 0xf6]);
+    assert_eq!(r, (Exit::Count, true));
+    // and dword [edx],-2; test byte [edx],2; jnz: a store that leads nowhere
+    let r = one(&[0x83, 0x22, 0xfe, 0xf6, 0x02, 0x02, 0x75, 0xf8]);
+    assert_eq!(r, (Exit::Wait, true));
+    // mov eax,1; xchg [ecx],eax; test eax,eax; jnz: a spin lock
+    let r = one(&[0xb8, 0x01, 0, 0, 0, 0x87, 0x01, 0x85, 0xc0, 0x75, 0xf5]);
+    assert_eq!(r, (Exit::Wait, true));
+    // lock dec dword [ecx]; jnz
+    let r = one(&[0xf0, 0xff, 0x09, 0x75, 0xfb]);
+    assert_eq!(r, (Exit::Wait, true));
+    // test ecx,ecx; jz: nothing another thread could change
+    let r = one(&[0x85, 0xc9, 0x74, 0xfc]);
+    assert_eq!(r, (Exit::Calc, false));
+}
+
+/// An outer loop from 0x1000 with an inner one entered at its test, as compilers write `while`:
+/// 0x1000: mov esi,edx; jmp 0x1005. 0x1004: inc esi. 0x1005: cmp byte [esi],0x20; je 0x1004.
+/// 0x100a: dec ecx; jne 0x1000. 0x100d: ret.
+#[test]
+fn a_loop_entered_at_its_test() {
+    let code = vec![
+        0x89, 0xd6, 0xeb, 0x01, 0x46, 0x80, 0x3e, 0x20, 0x74, 0xfa, 0x49, 0x75, 0xf3, 0xc3,
+    ];
+    let at = [0x1000, 0x1004, 0x1005, 0x100a, 0x100d, 0x100e];
+    let ends: Vec<(u32, u32)> = at.windows(2).map(|w| (w[0], w[1])).collect();
+    let (_, blocks) = program(&[(0x1000, code)], &ends);
+    let part = func::partition(&blocks, &HashMap::new(), 0x1000, &[]);
+    let steps = looplist::Steps::new(&part.funcs[0], &part, &blocks);
+    let r = looplist::exit(&steps, 0x1004, &[0x1005]);
+    assert_eq!(r, (Exit::Count, true));
+    let r = looplist::exit(&steps, 0x1000, &[0x100a]);
+    assert_eq!(r, (Exit::Count, true));
+}
+
+/// 0x1000: cmp dword [edi],0; je 0x1008. 0x1005: dec ecx; je 0x100a. 0x1008: jmp 0x1000.
+/// The only exit is the counter's, and the loop goes round without it as long as [edi] is 0.
+#[test]
+fn an_exit_that_a_way_round_misses() {
+    let code = vec![
+        0x83, 0x3f, 0x00, 0x74, 0x03, 0x49, 0x74, 0x02, 0xeb, 0xf6, 0xc3,
+    ];
+    let at = [0x1000, 0x1005, 0x1008, 0x100a, 0x100b];
+    let ends: Vec<(u32, u32)> = at.windows(2).map(|w| (w[0], w[1])).collect();
+    let (_, blocks) = program(&[(0x1000, code)], &ends);
+    let part = func::partition(&blocks, &HashMap::new(), 0x1000, &[]);
+    let steps = looplist::Steps::new(&part.funcs[0], &part, &blocks);
+    let r = looplist::exit(&steps, 0x1000, &[0x1008]);
+    assert_eq!(r, (Exit::Wait, true));
+}
+
+/// Issue 3037. The bytes (x86 encodings):
+///   0x1000: b8 40 90 90 90   mov eax, 0x90909040   (0x1001: inc eax; nop; nop; nop)
+///   0x1005: e8 f6 0f 00 00   call 0x2000
+///   0x100a: 85 c0            test eax, eax
+///   0x100c: 75 fc            jne 0x100a
+///   0x100e: c3               ret
+///   0x1100: e8 07 ff ff ff   call 0x100c
+///   0x1105: c3               ret
+///   0x2000: c3               ret
+/// 0x1000's block runs on after the call to its jne: when tc found 0x100a it split the block
+/// decoded from the false entry 0x1001 instead. 0x100a's own block ends at 0x100c, which another
+/// function calls, so it is no block of 0x1000's function.
+pub(super) fn hidden_loop() -> (State, HashMap<u32, Block>) {
+    let code = vec![
+        0xb8, 0x40, 0x90, 0x90, 0x90, 0xe8, 0xf6, 0x0f, 0, 0, 0x85, 0xc0, 0x75, 0xfc, 0xc3,
+    ];
+    let caller = vec![0xe8, 0x07, 0xff, 0xff, 0xff, 0xc3];
+    program(
+        &[(0x1000, code), (0x1100, caller), (0x2000, vec![0xc3])],
+        &[
+            (0x1000, 0x100e),
+            (0x1001, 0x100a),
+            (0x100a, 0x100c),
+            (0x100c, 0x100e),
+            (0x100e, 0x100f),
+            (0x1100, 0x1105),
+            (0x1105, 0x1106),
+            (0x2000, 0x2001),
+        ],
+    )
+}
+
+#[test]
+fn a_loop_behind_a_call_in_a_block_is_judged() {
+    let (state, blocks) = hidden_loop();
+    let part = func::partition(&blocks, &HashMap::new(), 0x1000, &[]);
+    let f = part.funcs.iter().find(|f| f.entry == 0x1000).unwrap();
+    assert_eq!(f.blocks, BTreeSet::from([0x1000, 0x100a, 0x100e]));
+    let head = HashSet::from([0x100a]);
+    assert_eq!(func::loop_heads(f, &part, &blocks), head);
+    // Neither the call before it nor what follows is in the loop: a spin, that hands over.
+    let turns = func::spin_heads(&state.module, f, &part, &blocks);
+    assert_eq!(turns, HashMap::from([(0x100a, false)]));
+    super::LOOP_BARRIER_TEST.set(Some(true));
+    let r = CodeGen::new(&state, false, true, false).try_ir(f, &part, &blocks);
+    super::LOOP_BARRIER_TEST.set(None);
+    let r = r.unwrap();
+    // The lowered loop has both at its head.
+    let ops = &r.blocks.iter().find(|b| b.pc == 0x100a).unwrap().ops;
+    assert!(ops.iter().any(|op| matches!(op, ir::Op::Barrier)));
+    assert!(ops.iter().any(|op| matches!(op, ir::Op::Spin(false))));
+    let loops = func::loops(&state.module, f, &part, &blocks);
+    let line = looplist::line(f, &part, &blocks, &loops, &r, &state.module);
+    assert_eq!(line, "1000 0:1000 1:100a:bar-spin+turn:100a 2:100e\n");
+    if let Some(dir) = std::env::var_os("TC_LOOPLIST_DUMP") {
+        let dir = std::path::Path::new(&dir).join("ir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ll = crate::llvm::module_tc(&[&r], &|_| None);
+        std::fs::write(dir.join("t_1000.ll"), ll).unwrap();
+        std::fs::write(dir.join("loops.txt"), &line).unwrap();
+        std::fs::write(dir.join("lowered.txt"), "1000 3 0\n").unwrap();
+    }
+}

@@ -1,4 +1,4 @@
-// winapi's builtin scanner (EXPORT_KINDS, BUILTIN_TABLE), `include!`d by win32/winapi/build.rs over
+// winapi's builtin scanner (EXPORT_KINDS, EXPORT_POPS, BUILTIN_TABLE), `include!`d by win32/winapi/build.rs over
 // the core's src and by win32/winapi_facade/build.rs over every winapi crate's (deusex-web
 // traces/winsplit/DESIGN.md). The including file imports std::path::{Path, PathBuf}.
 
@@ -25,7 +25,7 @@ fn export_kinds(srcs: &[PathBuf]) {
 /// export_kinds's two files (export_kinds.rs, builtin_table.rs) over `srcs`, as text: the keys of
 /// every root merged and sorted, a key defined under two roots a panic.
 fn export_tables(srcs: &[PathBuf]) -> (String, String) {
-    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut entries: Vec<(String, String, String)> = Vec::new();
     // Each source root's top-level files and directories (the core's src, then the split-out
     // crates': their modules are winapi's, under the facade).
     let mut tops: Vec<(usize, PathBuf)> = Vec::new();
@@ -86,10 +86,10 @@ fn export_tables(srcs: &[PathBuf]) -> (String, String) {
                     ),
                     None => (format!("{name}::{func}"), format!("{name}::{func}")),
                 };
-                let value = if derived {
-                    format!("crate::{path}_STUB")
+                let (value, pops) = if derived {
+                    (format!("crate::{path}_STUB"), format!("crate::{path}_POPS"))
                 } else {
-                    "0".to_string()
+                    ("0".to_string(), "u16::MAX".to_string())
                 };
                 if let Some(&r) = root_of.get(&key) {
                     if r != root {
@@ -101,7 +101,7 @@ fn export_tables(srcs: &[PathBuf]) -> (String, String) {
                     }
                 }
                 root_of.insert(key.clone(), root);
-                entries.push((key, value));
+                entries.push((key, value, pops));
             }
         }
     }
@@ -112,8 +112,17 @@ fn export_tables(srcs: &[PathBuf]) -> (String, String) {
          /// Every builtin (\"dll::func\"), sorted, with its stub kind (`stub_kind`).\n\
          pub const EXPORT_KINDS: &[(&str, u8)] = &[\n",
     );
-    for (key, value) in &entries {
+    for (key, value, _) in &entries {
         out.push_str(&format!("    ({key:?}, {value}),\n"));
+    }
+    out.push_str(
+        "];\n\
+         /// The same builtins with the bytes each pops beyond its return address (the\n\
+         /// `<func>_POPS` constant `#[dllexport]` emits); u16::MAX: written by hand, not known.\n\
+         pub const EXPORT_POPS: &[(&str, u16)] = &[\n",
+    );
+    for (key, _, pops) in &entries {
+        out.push_str(&format!("    ({key:?}, {pops}),\n"));
     }
     out.push_str("];\n");
 
@@ -125,7 +134,7 @@ fn export_tables(srcs: &[PathBuf]) -> (String, String) {
          /// Every builtin (\"dll::func\"), sorted, with its stdcall entry (feature builtin-table).\n\
          pub const BUILTIN_TABLE: &[(&str, runtime::ContFn)] = &[\n",
     );
-    for (key, _) in &entries {
+    for (key, ..) in &entries {
         table.push_str(&format!(
             "    ({key:?}, crate::{key}_stdcall as runtime::ContFn),\n"
         ));

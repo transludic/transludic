@@ -16,7 +16,7 @@ static COUNT: AtomicU64 = AtomicU64::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
 
 /// Parallel mode, this thread the program's first (holding the lock, as at load).
-fn parallel_first_thread(ctx: &runtime::Context) {
+pub(super) fn parallel_first_thread(ctx: &runtime::Context) {
     // SAFETY: the test's own process, before anything reads the environment's threading mode.
     unsafe { envvar::set_var("THESEUS_THREADS", "parallel") };
     assert!(crate::gil::parallel());
@@ -105,9 +105,9 @@ fn suspended_thread_stops_at_its_next_winapi_entry() {
     );
 }
 
-/// While a third thread sits suspended (CREATE_SUSPENDED), a thread that isn't suspended runs
-/// its loop heads without taking the GIL and its winapi entries without taking the kernel32
-/// lock; so does the first thread's check.
+/// While a third thread sits suspended by another (so SAFEPOINT_REQUESTS counts it), a thread
+/// that isn't suspended runs its loop heads without taking the GIL and its winapi entries
+/// without taking the kernel32 lock; so does the first thread's check.
 #[test]
 fn unsuspended_thread_takes_no_lock_to_check() {
     in_own_process(
@@ -118,9 +118,13 @@ fn unsuspended_thread_takes_no_lock_to_check() {
         || {
             let mut ctx = context_of(0x200_0000);
             parallel_first_thread(&ctx);
-            let (sleeper, _) = lock().create_thread(&mut ctx, "sleeper".into(), true, |_| {});
+            let (sleeper, _) = lock().create_thread(&mut ctx, "sleeper".into(), false, |_| {
+                let _guest = runtime::interrupt::guest_run();
+                runtime::interrupt::loop_barrier();
+            });
+            assert_eq!(SuspendThread(&mut ctx, sleeper), 0);
             assert_ne!(
-                super::thread::SUSPENDED.load(Ordering::Relaxed),
+                runtime::interrupt::SAFEPOINT_REQUESTS.load(Ordering::Relaxed),
                 0,
                 "a thread is suspended"
             );
@@ -152,7 +156,7 @@ fn unsuspended_thread_takes_no_lock_to_check() {
             assert_eq!(super::state::LOCKS_TAKEN.get(), locks);
             assert_eq!(ResumeThread(&mut ctx, sleeper), 1);
             assert_eq!(WaitForSingleObject(&mut ctx, sleeper, 5000), 0);
-            assert_eq!(super::thread::SUSPENDED.load(Ordering::Relaxed), 0);
+            assert_eq!(SUSPENDED_THREADS.load(Ordering::Relaxed), 0);
         },
     );
 }
@@ -171,7 +175,7 @@ fn bound_count_is_only_its_own_threads() {
             let (sleeper, sleeper_id) =
                 lock().create_thread(&mut ctx, "sleeper".into(), true, |_| {});
             assert_ne!(sleeper_id, first);
-            assert_ne!(super::thread::SUSPENDED.load(Ordering::Relaxed), 0);
+            assert_ne!(SUSPENDED_THREADS.load(Ordering::Relaxed), 0);
             // This host thread's bound count (the first thread's, 0) isn't the sleeper's.
             assert_eq!(own_suspended(), Some(false));
             ctx.thread_id = sleeper_id;
@@ -189,7 +193,7 @@ fn bound_count_is_only_its_own_threads() {
             assert!(!self_suspended());
             assert_eq!(ResumeThread(&mut ctx, sleeper), 1);
             assert_eq!(WaitForSingleObject(&mut ctx, sleeper, 5000), 0);
-            assert_eq!(super::thread::SUSPENDED.load(Ordering::Relaxed), 0);
+            assert_eq!(SUSPENDED_THREADS.load(Ordering::Relaxed), 0);
         },
     );
 }

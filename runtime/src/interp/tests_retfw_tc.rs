@@ -19,7 +19,14 @@ const CS: u16 = 0x1b;
 /// Runs `f`, entered at 0x1000 with esp 0x8000 and the stack words `stack` from there: (eip, esp)
 /// after it.
 fn far_return(f: fn(&mut Context, u32) -> u32, stack: [u16; 4]) -> (u32, u32) {
-    let mut c = Context::new(CPU::default(), 0, 0, Memory::leak_new(0x1_0000), &[], &[]);
+    let mut c = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(0x1_0000),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    );
     c.cpu.regs.cs = CS;
     c.cpu.regs.esp = 0x8000;
     for (at, w) in (0x8000..).step_by(2).zip(stack) {

@@ -198,6 +198,16 @@ pub(crate) fn delete_file(name: &str) -> std::io::Result<std::path::PathBuf> {
             "kernel32",
             "DeleteFile of a file an open handle doesn't share FILE_SHARE_DELETE with: deleted (Windows: ERROR_SHARING_VIOLATION)"
         );
+    } else if super::share::is_open(name) {
+        // Windows keeps the name until the last handle closes, and refuses to open it (Wine:
+        // dlls/ntdll/tests/file.c 3303-3334 test_file_disposition_information, todo_wine there:
+        // Wine 12 keeps the name too, but opens the old file by it); the host frees the name at
+        // once (issue 3071).
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "DeleteFile of a file that is still open: its name is free at once (Windows: ERROR_ACCESS_DENIED until the last handle closes)"
+        );
     }
     // A file THESEUS_OVERLAY supplies: the shared overlay is left as it is; a real copy under
     // it goes, and the path is whited out (whiteout.rs, issue 1091).
@@ -385,6 +395,17 @@ pub(crate) fn move_guest(
         // NtSetInformationFile(FileRenameInformation) refuses it the same way).
         if read_only_attr(&dst_seen) != 0 || read_only_attr(&dst.real) != 0 {
             return Err(MoveError::ReadOnly);
+        }
+        // Windows refuses to replace a file that is open (Wine: dlls/ntdll/tests/file.c
+        // test_file_rename_information, "Replace = TRUE, target file opened":
+        // STATUS_ACCESS_DENIED); the host replaces it, and its handles keep the old file
+        // (issue 3071).
+        if super::share::is_open(to) {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "MoveFileEx(MOVEFILE_REPLACE_EXISTING) over a file that is open: replaced (Windows: ERROR_ACCESS_DENIED)"
+            );
         }
         remove_if_there(&dst.real).map_err(MoveError::Io)?;
     }

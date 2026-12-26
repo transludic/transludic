@@ -48,7 +48,14 @@ fn changed_arguments(name: &str, stdcall: bool, calls: usize) {
         a.mov(dword_ptr(esp + 24), 0x55)?;
         if stdcall { a.ret_1(16) } else { a.ret() }
     });
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for (pc, body) in [(CODE, &caller), (WRAP, &wrapper), (INNER, &inner)] {
         for (i, byte) in assemble(body, pc, name).into_iter().enumerate() {
             ctx.memory.write::<u8>(pc + i as u32, byte);
@@ -61,7 +68,6 @@ fn changed_arguments(name: &str, stdcall: bool, calls: usize) {
         &root,
         &[(WRAP, &wrapper), (INNER, &child)].into(),
         &|pc| Some(format!("tcc_{pc:x}")),
-        false,
         &Default::default(),
     )
     .0;

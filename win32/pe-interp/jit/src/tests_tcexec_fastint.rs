@@ -27,7 +27,14 @@ const CHOP: u16 = 0x0f7f;
 /// `top`: ST(0)'s slot at FAST, 8 for an empty stack.
 fn check(name: &str, pushes: bool, loads: bool, top: usize, first: fn() -> Asm) {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = b(move |a| {
         if pushes {
             a.fld(qword_ptr(esi))?;
@@ -81,15 +88,13 @@ fn check(name: &str, pushes: bool, loads: bool, top: usize, first: fn() -> Asm) 
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     let plan = llvm::Indirect::new(&regions, &[], |_| true);
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
-    // The copy that keeps the x87 state in locals runs from the start: always with `exact`,
-    // otherwise when the control word rules the fixed slots out.
     let mut wrong = Vec::new();
-    for (exact, control) in [(true, NEAREST), (false, CHOP)] {
+    for control in [NEAREST, CHOP] {
         let loaded = if control == CHOP { NEAREST } else { CHOP };
         let mut modules = regions
             .iter()
             .filter(|r| r.pc != FIRST)
-            .map(|r| llvm::module_tc_linked(r, &by_pc, &resolve, exact, &plan).0)
+            .map(|r| llvm::module_tc_linked(r, &by_pc, &resolve, &plan).0)
             .collect::<Vec<_>>();
         let ll = &modules[0];
         assert!(ll.contains(&format!("@t_{FAST:x}_fast(")), "{name}\n{ll}");
@@ -127,12 +132,16 @@ fn check(name: &str, pushes: bool, loads: bool, top: usize, first: fn() -> Asm) 
         reset(&mut ctx);
         unsafe { *m.limit = u32::MAX };
         let at = runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
-        assert_eq!((at, ctx.unwinding), (FAST, true), "{name}, exact {exact}");
+        assert_eq!(
+            (at, ctx.unwinding),
+            (FAST, true),
+            "{name}, control {control:#x}"
+        );
         let got = (ctx.cpu.fpu.st_top, ctx.cpu.fpu.control);
         let bad = diff(&out(&ctx, at), &oracle, 0x8c5);
         if got != want || !bad.is_empty() {
             wrong.push(format!(
-                "exact {exact}: TOP and control word {got:x?}, want {want:x?}; {bad:?}"
+                "control {control:#x}: TOP and control word {got:x?}, want {want:x?}; {bad:?}"
             ));
         }
     }

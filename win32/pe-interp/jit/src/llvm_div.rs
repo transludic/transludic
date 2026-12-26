@@ -38,12 +38,6 @@ pub(super) fn resumed_registers(block: &Block, index: usize) -> u32 {
     clean
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Checked {
-    Copy(usize),
-    Input(u32),
-}
-
 /// A full-width positive multiplier costs a register on x86-64. Amortize
 /// it only across repeated IDIVs where rounding up at the shorter shift
 /// does not give the required error bound.
@@ -148,10 +142,7 @@ impl Lx<'_> {
         let x = self.val(lo);
         if let Some(source) = self.divisor_source {
             // Use exactly the SSA value tested on the dominating edge.
-            let d = match source {
-                Checked::Copy(block) => self.val_at(block, d),
-                Checked::Input(k) => format!("%b{}_p{k}", self.bi),
-            };
+            let d = self.val_at(source, d);
             let op = match part {
                 DivPart::Quot => "sdiv",
                 DivPart::Rem => "srem",
@@ -397,7 +388,7 @@ pub(super) fn return_copy(r: &Region) -> Option<(usize, Region)> {
         }
         copy.blocks.push(b);
     }
-    Some((source, copy))
+    Some((source, crate::ir::verified(copy)))
 }
 
 impl Lx<'_> {
@@ -407,7 +398,7 @@ impl Lx<'_> {
         // The first fault predicate is true exactly for d == 0. Stay
         // in the original sequence then: a handler can change registers
         // or memory, even the second divisor. Never replay a guest load.
-        self.ops(0..a.fault, None);
+        self.ops(0..a.fault);
         let bad = self.val(a.bad);
         let name = self.fresh("wide");
         let _ = writeln!(
@@ -416,7 +407,7 @@ impl Lx<'_> {
         );
         self.label(name.clone());
         self.fast = a.fault + 1..ops.len() - 1;
-        self.ops(a.fault + 1..b.q as usize - 1, None);
+        self.ops(a.fault + 1..b.q as usize - 1);
         // (high % d) < d, so the second div cannot overflow. The first
         // quotient supplies the upper 32 bits of the combined quotient.
         // Use the second div's names for the low half and remainder.
@@ -460,7 +451,7 @@ impl Lx<'_> {
   {low} = trunc i64 %{name}q to i32
   {rem} = trunc i64 %{name}r to i32"
         );
-        self.ops(b.rem as usize + 1..b.fault, None);
+        self.ops(b.rem as usize + 1..b.fault);
         // A helper may use the saved high quotient after the second
         // divide (e.g. to recover the remainder by multiplication). Rewrite
         // its register reloads too, or the first divide stays live even
@@ -471,13 +462,13 @@ impl Lx<'_> {
                 && c == b.bad
                 && normal(ops, x, &[a.bad]) == a.q
             {
-                self.ops(start..i, None);
+                self.ops(start..i);
                 let reload = self.val(i as V);
                 let _ = writeln!(self.body, "  {reload} = add i32 %{name}high, 0");
                 start = i + 1;
             }
         }
-        self.ops(start..ops.len() - 1, None);
+        self.ops(start..ops.len() - 1);
         let mut args: Vec<_> = e
             .args
             .iter()
@@ -518,81 +509,9 @@ impl Lx<'_> {
         self.edge(copied_return.unwrap_or(e.to), args);
         self.fast = 0..0;
         self.label(format!("{name}fault"));
-        self.ops(a.fault..ops.len(), None);
+        self.ops(a.fault..ops.len());
         Some(())
     }
-}
-
-/// All divide errors in a mixed x87 self-loop can be excluded together
-/// when their predicates test CDQ/IDIV with the same incoming register.
-/// Follow only success arms whose earlier errors have already been proved
-/// impossible. A guest load is never a substitute for the register.
-pub(super) fn x87_divisor(r: &Region, i: usize) -> Option<u32> {
-    let b = &r.blocks[i];
-    let ops = &b.ops;
-    // Initialization can compute several remainders before entering
-    // the inner loop. Guard this block at its own entry, before any
-    // effects. The loop still checks its actual incoming divisor on
-    // every iteration, even when the setup used the same register.
-    let self_loop = |index: usize| {
-        r.blocks[index]
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == index))
-    };
-    let setup = matches!(ops.last(), Some(Op::Br(Target::Block(e)))
-        if e.poll.is_none() && e.to as usize != i && self_loop(e.to as usize))
-        && !ops.iter().any(|op| matches!(op, Op::BrIf(..)));
-    if r.split
-        || r.slots != 0
-        || !r.entries.contains(&(b.pc, i as B))
-        || !ops.iter().any(|op| matches!(op, Op::X87(_)))
-        || !(setup || self_loop(i))
-    {
-        return None;
-    }
-    let mut divisor = None;
-    let mut flags = Vec::new();
-    for op in ops {
-        match *op {
-            Op::Div {
-                signed, hi, lo, d, ..
-            } => {
-                let Op::Bin(Bin::ShrS, x, n) = ops[hi as usize] else {
-                    return None;
-                };
-                let Op::Param(k) = ops[normal(ops, d, &flags) as usize] else {
-                    return None;
-                };
-                if !signed
-                    || x != lo
-                    || !matches!(ops[n as usize], Op::Const(31))
-                    || *divisor.get_or_insert(k) != k
-                {
-                    return None;
-                }
-            }
-            Op::DivError { bad, op, .. } => {
-                let Op::Eqz(ok) = ops[bad as usize] else {
-                    return None;
-                };
-                if op != 0x104
-                    || !matches!(
-                        ops[ok as usize],
-                        Op::Div {
-                            part: DivPart::Ok,
-                            ..
-                        }
-                    )
-                {
-                    return None;
-                }
-                flags.push(bad);
-            }
-            _ => {}
-        }
-    }
-    divisor
 }
 
 /// A read-only self-loop can keep its divide-error edges outside the
@@ -721,7 +640,7 @@ pub(super) fn loop_copy(r: &Region) -> Option<(usize, Region)> {
     add(Op::BrIf(fast, Target::Block(Edge { to, ..edge.clone() })));
     ops.extend([back, exit]);
     copy.blocks.push(body);
-    Some((i, copy))
+    Some((i, crate::ir::verified(copy)))
 }
 
 pub(super) const ARITHMETIC_FLAGS: u32 = 0x8c5; // OF, SF, ZF, PF, CF
@@ -740,7 +659,7 @@ pub(super) fn masked_flags(ops: &[Op], selected: V) -> bool {
             continue;
         }
         let mut used = false;
-        x87win::inputs(op, |v| used |= v == selected);
+        inputs(op, |v| used |= v == selected);
         if used {
             return false;
         }

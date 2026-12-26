@@ -27,8 +27,8 @@ fn real_setargv_and_enter_frame() {
         let exe = EXEData {
             image_base: (APSP as u32) << 4,
             resources: 0..0,
-            blocks: &[],
-            funcs: &[],
+            blocks: runtime::CodeMap::EMPTY,
+            funcs: runtime::CodeMap::EMPTY,
             init: |_, _, _| {},
             entry_point: Cont(dummy_entry, 0),
         };
@@ -216,8 +216,8 @@ fn real_environment_ends_with_program_path() {
         let exe = EXEData {
             image_base: (APSP as u32) << 4,
             resources: 0..0,
-            blocks: &[],
-            funcs: &[],
+            blocks: runtime::CodeMap::EMPTY,
+            funcs: runtime::CodeMap::EMPTY,
             init: |_, _, _| {},
             entry_point: Cont(dummy_entry, 0),
         };

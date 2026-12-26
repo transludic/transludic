@@ -23,7 +23,7 @@ use std::{
 };
 
 use host::SingleThreader;
-use runtime::{CPU, Cont, Context, EXEData, Mappings, Memory, Regs, SegOfs, segofs};
+use runtime::{CPU, CodeMap, Cont, Context, EXEData, Mappings, Memory, Regs, SegOfs, segofs};
 use zerocopy::FromBytes;
 
 /// Set once the run's end was reported (the program's exit, or a panic): the wasm exit's own
@@ -238,7 +238,7 @@ pub(crate) fn load_image_path(
         0,
         1,
         memory,
-        with_bios(exe.blocks),
+        CodeMap::join([exe.blocks, BIOS]),
         exe.funcs,
     );
     ctx.cpu.regs = regs;
@@ -246,17 +246,37 @@ pub(crate) fn load_image_path(
     ctx
 }
 
-/// The program's blocks and the BIOS's handlers (bios_stub), sorted by address.
-pub(crate) fn with_bios(blocks: &[(u32, runtime::ContFn)]) -> &'static [(u32, runtime::ContFn)] {
-    let mut all: Vec<(u32, runtime::ContFn)> = blocks.to_vec();
-    for (n, f) in BIOS_STUBS.iter().flatten().enumerate() {
-        let (seg, ofs) = flat::bios_vector(n as u8);
-        all.push((seg as u32 * 16 + ofs as u32, *f));
-    }
-    all.sort_by_key(|(a, _)| *a);
-    all.dedup_by_key(|(a, _)| *a);
-    Box::leak(all.into_boxed_slice())
-}
+/// The blocks this layer adds to a real-mode program's: the BIOS's handlers (bios_stub), and
+/// the return to the host.
+pub(crate) const BIOS: CodeMap<runtime::ContFn> = CodeMap(&[
+    runtime::code_table!(runtime::ContFn, {
+        let mut rows = [(0, BIOS_STUBS[0][0]); 256];
+        let all = BIOS_STUBS;
+        let mut stubs: &[runtime::ContFn] = all.as_flattened();
+        let mut left: &mut [(u32, runtime::ContFn)] = &mut rows;
+        let mut n = 0u8;
+        while let [stub, more @ ..] = stubs {
+            let [row, after @ ..] = left else {
+                break;
+            };
+            let (seg, ofs) = flat::bios_vector(n);
+            *row = (runtime::segofs(seg, ofs), *stub);
+            left = after;
+            stubs = more;
+            // (From 255, the last, to 0.)
+            n = n.wrapping_add(1);
+        }
+        assert!(left.is_empty() && stubs.is_empty(), "a stub per vector");
+        rows
+    }),
+    runtime::code_table!(
+        runtime::ContFn,
+        [(
+            runtime::RETURN_FROM_X86_ADDR16.abs(),
+            Context::return_from_x86 as runtime::ContFn
+        )]
+    ),
+]);
 
 pub fn start(ctx: &mut Context, exe: &EXEData) {
     assert!(ctx.cpu.real_mode);
@@ -464,7 +484,7 @@ macro_rules! stub_row {
 }
 
 /// The BIOS's handlers, by vector (16 rows of 16).
-static BIOS_STUBS: [[runtime::ContFn; 16]; 16] = [
+const BIOS_STUBS: [[runtime::ContFn; 16]; 16] = [
     stub_row!(0),
     stub_row!(1),
     stub_row!(2),

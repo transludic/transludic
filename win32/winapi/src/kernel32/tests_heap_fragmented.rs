@@ -13,7 +13,7 @@ use crate::Ptr;
 use crate::test_util::{context_with, in_own_process};
 use std::collections::BTreeMap;
 
-const MEMORY: usize = 0x1000_0000;
+const MEMORY: usize = 0x2000_0000;
 /// Scratch guest memory for HeapWalk's PROCESS_HEAP_ENTRY.
 const ENTRY: u32 = 0x1_0100;
 const REGION: u32 = 0x1;
@@ -59,7 +59,7 @@ impl Rng {
     /// of its own; some small, some of tens of kilobytes, a few of half a megabyte.
     fn size(&mut self) -> u32 {
         match self.below(100) {
-            0..=59 => 1017 + self.below(400),
+            0..=59 => 16_385 + self.below(400),
             60..=84 => self.below(300),
             85..=94 => 1500 + self.below(6000),
             95..=98 => 10_000 + self.below(30_000),

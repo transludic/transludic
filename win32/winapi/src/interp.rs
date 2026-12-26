@@ -181,6 +181,7 @@ fn register_image(memory: &Memory, name: &str, base: u32, size: u32) {
     for &(lo, hi) in &ranges {
         log::debug!("interp: {name} code {lo:#x}-{hi:#x}");
         runtime::interp_api::add_code_range(lo, hi, true);
+        runtime::interp_api::keep_code_range(memory, lo, hi);
     }
     if let Ok(mut v) = IMAGE_CODE.lock() {
         v.extend_from_slice(&ranges);

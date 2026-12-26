@@ -321,6 +321,18 @@ impl MainThread {
             } else {
                 sdl::init::SDL_INIT_VIDEO | sdl::init::SDL_INIT_AUDIO
             }));
+            if !headless {
+                let drv = sdl::video::SDL_GetCurrentVideoDriver();
+                if !drv.is_null() {
+                    if let Ok(name) = std::ffi::CStr::from_ptr(drv).to_str() {
+                        if name.eq_ignore_ascii_case("dummy")
+                            || name.eq_ignore_ascii_case("offscreen")
+                        {
+                            crate::refresh::note_dummy_video();
+                        }
+                    }
+                }
+            }
         }
         Self {
             headless,

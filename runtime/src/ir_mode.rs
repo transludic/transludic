@@ -16,6 +16,11 @@
 )))]
 #[macro_export]
 macro_rules! ir_mode_check {
+    // A flat DOS module's.
+    (dos $abi:literal) => {
+        $crate::ir_mode_check!($abi);
+        $crate::ir_mode_check_dos!();
+    };
     ($abi:literal) => {
         const _: () = assert!(
             $abi == $crate::exit_kind::ABI,
@@ -31,6 +36,26 @@ macro_rules! ir_mode_check {
     };
 }
 
+/// `ir_mode_check!(dos ..)`'s part: a program that needs `vga_planar` (mode X) reads and writes
+/// video memory with ordinary loads and stores, which the feature sends to the VGA's planes.
+#[cfg(not(feature = "vga_planar"))]
+#[macro_export]
+macro_rules! ir_mode_check_dos {
+    () => {};
+}
+
+#[cfg(feature = "vga_planar")]
+#[macro_export]
+macro_rules! ir_mode_check_dos {
+    () => {
+        compile_error!(
+            "this DOS program has functions compiled through tc's IR (TC_IR), whose loads and \
+             stores don't reach the VGA planes of the runtime feature vga_planar (mode X); the \
+             runtime is built with it. Translate without TC_IR."
+        );
+    };
+}
+
 #[cfg(any(
     feature = "guest-fold",
     feature = "null_page_check",
@@ -38,7 +63,7 @@ macro_rules! ir_mode_check {
 ))]
 #[macro_export]
 macro_rules! ir_mode_check {
-    ($($abi:literal)?) => {
+    ($(dos)? $($abi:literal)?) => {
         compile_error!(
             "this module has functions compiled through tc's IR (TC_IR), which don't do what the \
              runtime features guest-fold, null_page_check and tso-atomic add to memory accesses; \
@@ -92,6 +117,7 @@ mod tests {
         // A crate from a tc with another calling convention, or from before it had a number
         // (its compiled code would return EXIT_RET as 4): refused, saying what to do.
         for old in [
+            format!("ir_mode_check!(dos {});", crate::exit_kind::ABI - 1),
             "ir_mode_check!();".to_string(),
             format!("ir_mode_check!({});", crate::exit_kind::ABI - 1),
             format!("ir_mode_check!({});", crate::exit_kind::ABI + 1),
@@ -102,9 +128,19 @@ mod tests {
                 "{old}: {err}"
             );
         }
-        // A feature that doesn't matter here.
+        // A Windows program has no VGA planes to reach; a DOS one does.
+        let dos = &format!("ir_mode_check!(dos {});", crate::exit_kind::ABI);
         let (ok, err) = build(Some("vga_planar"), check);
         assert!(ok, "{err}");
+        let (ok, err) = build(None, dos);
+        assert!(ok, "{err}");
+        for f in ["vga_planar", "guest-fold", "null_page_check", "tso-atomic"] {
+            let (ok, err) = build(Some(f), dos);
+            assert!(!ok && err.contains("ranslate without TC_IR"), "{f}: {err}");
+            // Each refusal names its own reason.
+            let planes = err.contains("VGA planes of the runtime feature vga_planar");
+            assert_eq!(planes, f == "vga_planar", "{f}: {err}");
+        }
         for f in ["guest-fold", "null_page_check", "tso-atomic"] {
             let (ok, err) = build(Some(f), check);
             assert!(!ok && err.contains("translate without TC_IR"), "{f}: {err}");

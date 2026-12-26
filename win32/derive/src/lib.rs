@@ -508,6 +508,8 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     let fetch_args64 = quote!(#(#fetch_args64)*);
     // The 32-bit wrapper pops the return address, and for stdcall the arguments too.
     let pop32 = if cdecl { 4 } else { stack_bytes };
+    let pops_const = format_ident!("{}_POPS", name);
+    let pops = (pop32 - 4) as u16;
 
     // generate
     //    println!("00401000 FooBar(baz=3 blah=4)");
@@ -597,6 +599,10 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
         #[doc(hidden)]
         #[allow(non_upper_case_globals)]
         pub const #stub_const: u8 = #stub_kind;
+        /// The bytes the 32-bit wrapper pops beyond its return address.
+        #[doc(hidden)]
+        #[allow(non_upper_case_globals)]
+        pub const #pops_const: u16 = #pops;
         static mut #trace_cache: Option<::winapi::trace::Trace> = None;
         /// The builtin's name, for the test bots' thread report (winapi bot.rs `threads`).
         #[allow(non_upper_case_globals)]
@@ -632,6 +638,9 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             drop(winapi_lock);
             ctx.cpu.regs.esp += #pop32;
             ::winapi::ucsnap(ctx, return_addr);
+            if return_addr == RETURN_FROM_X86_ADDR32 {
+                return Cont(Context::return_from_x86, 0);
+            }
             ctx.indirect32(return_addr)
         }
 

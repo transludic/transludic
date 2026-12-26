@@ -2,30 +2,27 @@
 //! (deusex-web issue 2942). LLVM accepts a call through an opaque pointer whose arguments
 //! don't match, so opt and llc don't report one, and running it is undefined. `mismatches`
 //! compares the text. It also names a function that is called but not in the module, a value
-//! defined twice (issues 2949, 2946) and a function that a module has twice (issue 2965), which
-//! opt reports without saying what is missing, and a value that a function uses without having
-//! it (issue 3033), which opt reports without the function's name.
+//! defined twice (issues 2949, 2946), a function or global that a module has twice (issue 2965)
+//! and a value or label used without being defined (issue 3033), which opt reports without saying
+//! what is missing.
 //!
-//! `module` runs it on every tc module the back end writes, in a build with debug assertions:
-//! the tests of this crate and of tc. A game's tc is a release build and doesn't. The call
-//! strings that write `ptr %st, ptr %mem` out by hand beside emit_with's `params` (deusex-web
-//! issue 2964, the audit's R1) are compared this way with what their callee takes.
+//! `module` runs it on every module that tc's back ends write, in every build: a game is
+//! translated by a release build. The call strings that write `ptr %st, ptr %mem` out by hand
+//! beside emit_with's `params` (deusex-web issue 2964, the audit's R1) are compared this way with
+//! what their callee takes.
 
 use std::collections::{BTreeSet, HashMap};
 
-/// `ll`, a finished tc module. Panics in a build with debug assertions if `mismatches` finds
-/// something in it.
-pub(super) fn module(ll: String) -> String {
-    if cfg!(debug_assertions) {
-        let (bad, _) = mismatches(&[&ll]);
-        let name = ll.lines().find(|line| line.starts_with("define "));
-        assert!(
-            bad.is_empty(),
-            "a tc module that the back end wrote is wrong: {} (its first function: {})",
-            bad.join("; "),
-            name.unwrap_or("none")
-        );
-    }
+/// `ll`, a finished tc module. Panics if `mismatches` finds something in it.
+pub(crate) fn module(ll: String) -> String {
+    let (bad, _) = mismatches(&[&ll]);
+    let name = ll.lines().find(|line| line.starts_with("define "));
+    assert!(
+        bad.is_empty(),
+        "a tc module that the back end wrote is wrong: {} (its first function: {})",
+        bad.join("; "),
+        name.unwrap_or("none")
+    );
     ll
 }
 
@@ -53,22 +50,28 @@ fn arguments(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// The symbol that a line of a module introduces at top level, a function or a global, and whether
+/// the line defines it or only declares it.
+pub(crate) fn introduced(line: &str) -> Option<(&str, bool)> {
+    if let Some(global) = line.strip_prefix('@') {
+        let (name, value) = global.split_once(" = ")?;
+        let linkage = value.split(['"', '{', '[']).next()?.split_whitespace();
+        let external = linkage
+            .take_while(|word| !matches!(*word, "global" | "constant" | "alias"))
+            .any(|word| matches!(word, "external" | "extern_weak"));
+        return Some((name, !external));
+    }
+    let defines = line.starts_with("define ");
+    if !defines && !line.starts_with("declare ") {
+        return None;
+    }
+    let (name, _) = line.split_once('@')?.1.split_once('(')?;
+    Some((name, defines))
+}
+
 /// What the names of compiled functions and of their helpers start with: a function and its other
-/// bodies, a loop's copy of a helper, the helpers of a profiled call in the same module and in
-/// another one, a function's entries for the dispatcher and for a profiled call, and the
-/// outlined parts of an x87 window (llvm_x87.rs: its return and its slow path). Other internal
-/// functions (`tcir_residual_*`, `tcir_result*`) are not looked at.
-const PREFIXES: [&str; 9] = [
-    "@t_",
-    "@tcip_",
-    "@tcig_",
-    "@tcipa_",
-    "@tg_",
-    "@tgp_",
-    "@tgd_",
-    "@x87_return_",
-    "@x87_slow_",
-];
+/// bodies, a loop's copy of a helper and the helper of a profiled call.
+const PREFIXES: [&str; 6] = ["@t_", "@tcip_", "@tcig_", "@tr_", "@tm_", "@tl_"];
 
 /// Each use of a name that starts with one of `PREFIXES`: the word before it that says what it is
 /// (define, declare or call), the name and the arguments' types. A line that defines or declares
@@ -134,8 +137,7 @@ fn names(line: &str) -> impl Iterator<Item = &str> {
 }
 
 /// The values and labels that a function named with one of `PREFIXES` uses and neither defines
-/// nor takes as a parameter, each with its function. opt: "use of undefined value". The outlined
-/// copy of an x87 window is the case: it has the values it is passed, not its caller's.
+/// nor takes as a parameter, each with its function. opt: "use of undefined value".
 pub(crate) fn undefined(ll: &str) -> Vec<String> {
     let mut bad = Vec::new();
     let first = ll.strip_prefix("define ");
@@ -171,9 +173,9 @@ pub(crate) fn undefined(ll: &str) -> Vec<String> {
 
 /// The calls whose arguments aren't the ones their function takes, in count or in type, or whose
 /// function the module doesn't have, the declarations that differ from another module's
-/// definition, the functions a module defines or declares more than once (its calls aren't
-/// compared then), the values defined twice and the values used but not defined; and how many
-/// calls were compared.
+/// definition, the functions and globals a module defines or declares more than once (a function's
+/// calls aren't compared then), the values defined twice and the values used but not defined; and
+/// how many calls were compared.
 pub(crate) fn mismatches(modules: &[&str]) -> (Vec<String>, usize) {
     let (mut bad, mut calls) = (Vec::new(), 0);
     let mut own = Vec::new();
@@ -200,8 +202,13 @@ pub(crate) fn mismatches(modules: &[&str]) -> (Vec<String>, usize) {
                 public.insert(*name, args.clone());
             }
         }
-        // opt: "invalid redefinition of function".
-        let twice = again.iter();
+        // opt: "invalid redefinition of function", "redefinition of global".
+        let mut seen = BTreeSet::new();
+        let twice: BTreeSet<&str> = (text.lines())
+            .filter_map(introduced)
+            .filter_map(|(name, _)| (!seen.insert(name)).then_some(name))
+            .collect();
+        let twice = twice.into_iter();
         bad.extend(twice.map(|name| format!("a module defines or declares @{name} twice")));
         own.push((uses, signatures, again));
     }
@@ -235,9 +242,9 @@ pub(crate) fn mismatches(modules: &[&str]) -> (Vec<String>, usize) {
     (bad, calls)
 }
 
-/// `module` itself, in a build that has it: a module passes through unchanged, and one whose
+/// `module` itself, in a release build too: a module passes through unchanged, and one whose
 /// call leaves an argument out is refused with the call named.
-#[cfg(all(test, debug_assertions))]
+#[cfg(test)]
 mod tests {
     const GOOD: &str = "define i64 @t_1000(ptr %st, ptr %mem, i32 %pc_in) {
   %r = tail call i64 @t_1000(ptr %st, ptr %mem, i32 %pc_in)
@@ -261,63 +268,48 @@ mod tests {
         ));
     }
 
-    /// The outlined parts of an x87 window are compared too.
-    #[test]
-    #[should_panic(expected = "a call of @x87_slow_1000_x870 has 3 arguments")]
-    fn a_bad_x87_call_is_refused() {
-        let ll = "define internal void @x87_slow_1000_x870(ptr %st, ptr %mem, ptr %vs, ptr %vst) {
-  ret void
-}
-define i64 @t_1000(ptr %st, ptr %mem, i32 %pc_in) {
-  call void @x87_slow_1000_x870(ptr %st, ptr %mem, ptr %st)
-  ret i64 0
-}
-";
-        super::module(ll.to_string());
-    }
-
-    /// An outlined copy that stores a vector of its caller (deusex-web issue 3033) is refused
-    /// with the copy and the value named.
-    const OUTLINED: &str = "define i64 @t_1000(ptr %st, ptr %mem, i32 %pc_in) {
+    /// A helper that uses a value of its caller (deusex-web issue 3033) is refused with the helper
+    /// and the value named.
+    const HELPER: &str = "define i64 @t_1000(ptr %st, ptr %mem, i32 %pc_in) {
 b0:
   %xmmb = getelementptr inbounds i8, ptr %st, i64 128
   %b0_v1v = load <4 x i32>, ptr %mem, align 1
   %b0_v1 = extractelement <4 x i32> %b0_v1v, i32 0
-  br label %b0_x871slow
-b0_x871slow:
-  call void @x87_slow_1000_b0_x871(ptr %st, ptr %xmmb, i32 %b0_v1)
-  ret i64 0
+  br label %b0_slow
+b0_slow:
+  %r = call i64 @t_1000_resume(ptr %st, ptr %xmmb, i32 %b0_v1)
+  ret i64 %r
 }
-define internal void @x87_slow_1000_b0_x871(ptr %st, ptr %xmmb, i32 %b0_v1) noinline cold {
+define internal i64 @t_1000_resume(ptr %st, ptr %xmmb, i32 %b0_v1) noinline cold {
 entry:
   %b0_s1 = getelementptr inbounds i8, ptr %xmmb, i64 16
   store <4 x i32> %b0_v1v, ptr %b0_s1, align 4
-  ret void
+  ret i64 0
 }
 ";
 
     #[test]
     #[should_panic(
-        expected = "wrong: @x87_slow_1000_b0_x871 uses %b0_v1v, which it neither defines nor takes ("
+        expected = "wrong: @t_1000_resume uses %b0_v1v, which it neither defines nor takes ("
     )]
     fn an_undefined_value_is_refused() {
-        super::module(OUTLINED.to_string());
+        super::module(HELPER.to_string());
     }
 
     /// What counts as defined: parameters, results, labels (a phi may name a later one) and
     /// nothing inside an inline asm's text.
     #[test]
     fn defined_values_pass() {
-        let ll = OUTLINED
+        let ll = HELPER
             .replace("<4 x i32> %b0_v1v, ptr %b0_s1", "i32 %b0_v1, ptr %b0_s1")
             .replace(
-                "  br label %b0_x871slow",
+                "  br label %b0_slow",
                 "  %b0.r = call i32 asm \"addl %eax, $0\", \"=r,0\"(i32 %b0_v1)
-  br i1 false, label %b0_x871slow, label %b0_x871fast
-b0_x871fast:
-  %b0_join = phi i32 [ %b0.r, %b0 ], [ %b0_late, %b0_x871fast ]
+  br i1 false, label %b0_slow, label %b0_fast
+b0_fast:
+  %b0_join = phi i32 [ %b0.r, %b0 ], [ %b0_late, %b0_fast ]
   %b0_late = add i32 %b0_join, 1
-  br label %b0_x871fast",
+  br label %b0_fast",
             );
         assert_eq!(super::undefined(&ll), Vec::<String>::new());
         assert_eq!(super::module(ll.clone()), ll);

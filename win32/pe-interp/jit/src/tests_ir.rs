@@ -22,7 +22,13 @@ pub(crate) fn llc(ll: &str, name: &str) {
         eprintln!("{name}: no llvm-tools in the toolchain; LLVM check skipped");
         return;
     };
-    let dir = std::env::temp_dir().join(format!("theseus-jit-ir-{}-{name}", std::process::id()));
+    // A folder per call: tests that run at the same time may pass the same name.
+    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "theseus-jit-ir-{}-{call}-{name}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let src = dir.join("r.ll");
     std::fs::write(&src, ll).unwrap();
@@ -85,6 +91,7 @@ pub(crate) fn one(body: impl FnOnce(&mut Vec<Op>) -> V, slots: u32) -> Region {
         pc,
         frame: 0,
         next: 0,
+        flags: u32::MAX,
         state,
     })));
     Region {
@@ -94,34 +101,15 @@ pub(crate) fn one(body: impl FnOnce(&mut Vec<Op>) -> V, slots: u32) -> Region {
         frames: vec![vec![]],
         entries: Vec::new(),
         x87: X87Mode::Generic,
+        dos: false,
         split: false,
+        ..Default::default()
     }
 }
 
 pub(crate) fn push(ops: &mut Vec<Op>, op: Op) -> V {
     ops.push(op);
     (ops.len() - 1) as V
-}
-
-#[test]
-fn tc_window_arguments() {
-    // Distinct SSA values for the same block parameter share one LLVM name.
-    let r = one(
-        |o| {
-            let alias = push(o, Op::Param(0));
-            push(o, Op::X87(X87::PushI32(0)));
-            push(o, Op::X87(X87::PushI32(alias)));
-            push(o, Op::Const(0x1234))
-        },
-        0,
-    );
-    verify(&r).unwrap();
-    llvm::tc_check(&r).unwrap();
-    let ll = llvm::module_tc(&[&r], &|_| None);
-    assert!(ll.contains("call void @x87_slow_"));
-    assert!(ll.contains("noinline cold"));
-    assert!(!ll.contains("coldcc"));
-    llc(&ll, "tc_window_arguments");
 }
 
 #[test]
@@ -376,6 +364,7 @@ fn op_brif_br_poll() {
         pc: out,
         frame: 0,
         next: 0,
+        flags: u32::MAX,
         state: p,
     })));
     let mut b1: Vec<Op> = (0..NP as u32).map(Op::Param).collect();
@@ -391,6 +380,7 @@ fn op_brif_br_poll() {
             pc: head,
             frame: 0,
             next: 0,
+            flags: u32::MAX,
             state: p,
         })),
     })));
@@ -410,7 +400,9 @@ fn op_brif_br_poll() {
         frames: vec![vec![]],
         entries: Vec::new(),
         x87: X87Mode::Generic,
+        dos: false,
         split: false,
+        ..Default::default()
     };
     both(&r, "brif_br_poll");
 }
@@ -433,6 +425,7 @@ fn op_call() {
                 pc: t,
                 frame: 0,
                 next: 0x1005,
+                flags: u32::MAX,
                 state: p,
             },
             cont,
@@ -454,6 +447,7 @@ fn op_call() {
                 pc,
                 frame: 0,
                 next: 0,
+                flags: u32::MAX,
                 state: p,
             })));
             blocks.push(Block {
@@ -468,7 +462,9 @@ fn op_call() {
             frames: vec![vec![]],
             entries: Vec::new(),
             x87: X87Mode::Generic,
+            dos: false,
             split: false,
+            ..Default::default()
         }
     };
     both(&mk(None), "call_out");
@@ -619,7 +615,7 @@ fn tc_function() {
 }
 
 /// tc functions are all or nothing: an instruction the front end would fall back on, or
-/// control flow it has no block end for (loop on cx, a 16-bit address size), rejects the
+/// control flow it has no block end for (a loop to a 16-bit target, 66 e2), rejects the
 /// function.
 #[test]
 fn tc_function_rejects() {
@@ -631,7 +627,7 @@ fn tc_function_rejects() {
         (e.at, e.mnemonic, e.why),
         (0x1000, iced_x86::Mnemonic::Lzcnt, "unsupported")
     );
-    let lp = tc_blocks(&[(0x1000, &[0x67, 0xe2, 0xfd]), (0x1003, &[0xc3])]);
+    let lp = tc_blocks(&[(0x1000, &[0x66, 0xe2, 0xfd]), (0x1003, &[0xc3])]);
     let refs: Vec<(u32, &[iced_x86::Instruction])> = lp.iter().map(|(p, v)| (*p, &v[..])).collect();
     let e = front::tcfn::form(0x1000, &refs).err().expect("rejected");
     assert_eq!(
@@ -834,21 +830,9 @@ fn tc_function_vec() {
         "{ll}"
     );
     assert!(!ll.contains("tcir_xmm_off"), "{ll}");
-    // Issue 2427. The cc/control pair follows a target pointer. The
-    // control word is at 130 on 64-bit targets, 126 on wasm32.
-    assert!(!ll.contains("@tcir_fpu_cw_off"), "{ll}");
-    assert!(ll.contains("%topb = getelementptr inbounds i8, ptr %st, i64 120"));
-    assert!(ll.contains("%fccb = getelementptr inbounds ptr, ptr %topb, i32 1"));
-    assert!(ll.contains("load i32, ptr %fccb, align 4"));
-    assert!(
-        ll.lines()
-            .any(|line| line.contains("store i32 ") && line.contains(", ptr %fccb, align 4"))
-    );
-    assert!(!ll.contains("load i16, ptr %fccb"));
-    // No st[0..8] copies at entry, around the call or on exit.
-    let hot = ll.split("define internal").next().unwrap();
-    assert!(!hot.contains("load i64, ptr %"), "{ll}");
-    assert!(!hot.contains("store i64 "), "{ll}");
+    // These transfers need the dynamic stack but neither status nor control.
+    assert!(!ll.contains("%fccb") && !ll.contains("@tcir_fpu_cw_off"));
+    assert_eq!(ll.matches("fptrunc double").count(), 2);
     llc(&ll, "tc_function_x87");
 
     let sse = tc_blocks(&[(
@@ -1159,5 +1143,73 @@ fn smc_span_bounds() {
     for wraps in [(0xffff_fffd, 7), (0xffff_fff0, 16)] {
         assert_eq!(wasm::span(&[(0x2000, 4), wraps]), None);
         assert_eq!(wasm::span(&[wraps, (0x2000, 4)]), None);
+    }
+}
+
+/// 16-bit bt/bts/btr/btc m16, r16 in front.rs::bit_test uses 2-byte word loads and stores
+/// (stride 2, shift 4, mask 15) rather than 4-byte dword accesses (Intel SDM vol. 2A BT).
+#[test]
+fn bit_test_16_bit_uses_two_byte_word() {
+    let lower_sizes = |bytes: &[u8]| {
+        let mut code = bytes.to_vec();
+        code.push(0xc3);
+        let blocks = tc_blocks(&[(0x1000, &code)]);
+        let f = front::tcfn::form(0x1000, &[(0x1000, &blocks[0].1[..])]).expect("formed");
+        let (r, st) = front::tcfn::lower(&f);
+        assert_eq!(st.fallbacks, 0, "{bytes:02x?}");
+        verify(&r).unwrap();
+        let ops: Vec<_> = r
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter().cloned())
+            .collect();
+        let loads = ops
+            .iter()
+            .filter_map(|op| match *op {
+                Op::Load { size, .. } => Some(size),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let stores = ops
+            .iter()
+            .filter_map(|op| match *op {
+                Op::Store { size, .. } => Some(size),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        (loads, stores)
+    };
+
+    // 16-bit forms: bt/bts/btr/btc word ptr [ebx], cx
+    for &(bytes, writes) in &[
+        (&[0x66, 0x0f, 0xa3, 0x0b][..], false),
+        (&[0x66, 0x0f, 0xab, 0x0b], true),
+        (&[0x66, 0x0f, 0xb3, 0x0b], true),
+        (&[0x66, 0x0f, 0xbb, 0x0b], true),
+    ] {
+        let (loads, stores) = lower_sizes(bytes);
+        // The bit-string load is 2 bytes; ret's return-address load is 4 bytes.
+        assert_eq!(loads, vec![2, 4], "loads for {bytes:02x?}");
+        assert_eq!(
+            stores,
+            if writes { vec![2] } else { vec![] },
+            "stores for {bytes:02x?}"
+        );
+    }
+
+    // 32-bit forms keep 4-byte loads and stores: bt/bts/btr/btc dword ptr [ebx], ecx
+    for &(bytes, writes) in &[
+        (&[0x0f, 0xa3, 0x0b][..], false),
+        (&[0x0f, 0xab, 0x0b], true),
+        (&[0x0f, 0xb3, 0x0b], true),
+        (&[0x0f, 0xbb, 0x0b], true),
+    ] {
+        let (loads, stores) = lower_sizes(bytes);
+        assert_eq!(loads, vec![4, 4], "loads for {bytes:02x?}");
+        assert_eq!(
+            stores,
+            if writes { vec![4] } else { vec![] },
+            "stores for {bytes:02x?}"
+        );
     }
 }

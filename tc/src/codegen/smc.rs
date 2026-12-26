@@ -47,7 +47,7 @@ pub(super) enum SiteEmit<'s> {
 }
 
 /// Whether a variant's instruction can be translated in place of the original.
-fn variant_ok(x: &iced_x86::Instruction) -> bool {
+pub(super) fn variant_ok(x: &iced_x86::Instruction) -> bool {
     use iced_x86::{CpuidFeature as C, Register as R};
     if x.flow_control() != iced_x86::FlowControl::Next
         || x.is_invalid()
@@ -182,9 +182,62 @@ impl<'a> CodeGen<'a> {
     /// `smc_check_cond` for the IR (jit front::Formed::with_checks): the bytes of `site`'s
     /// original from `ip` on that decide its instructions.
     pub(super) fn smc_byte_checks(&self, site: &SmcSite, ip: u32) -> Vec<crate::front::ByteCheck> {
-        let Some(bytes) = site.variants.first() else {
-            return Vec::new();
-        };
+        match site.variants.first() {
+            Some(bytes) => self.byte_checks(site, bytes, ip),
+            None => Vec::new(),
+        }
+    }
+
+    /// `gen_smc_site`'s and `smc_retargets`' variants for the IR (jit
+    /// front::Formed::with_versions): those of the `n` instructions `orig` starts with (0: only
+    /// a branch's other targets, where `inside` has them) that can be translated. The others
+    /// run in the interpreter, as in Rust mode.
+    pub(super) fn smc_versions(
+        &self,
+        site: &SmcSite,
+        orig: &Instr,
+        n: usize,
+        inside: impl Fn(u32) -> bool,
+    ) -> Option<crate::front::Versions> {
+        let ip = orig.iced.ip32();
+        let bits = self.module.bitness();
+        let mut other = Vec::new();
+        for bytes in site.variants.get(1..)? {
+            let instrs = if n != 0 {
+                let Some(v) = self.smc_variant(site, bytes, orig) else {
+                    continue;
+                };
+                v.iter().map(|i| i.iced).collect()
+            } else {
+                let to = |b: &[u8]| crate::smc_branch_retarget(&site.variants[0], b, ip, bits);
+                if site.start != ip || !to(bytes).is_some_and(&inside) {
+                    log::info!("smc: {:x} variant {bytes:02x?} interpreted", site.start);
+                    continue;
+                }
+                let none = iced_x86::DecoderOptions::NONE;
+                vec![iced_x86::Decoder::with_ip(bits, bytes, ip.into(), none).decode()]
+            };
+            *self.smc_overlay.borrow_mut() = Some((site.start, bytes.clone()));
+            let patched = instrs
+                .iter()
+                .filter_map(|i| Some((i.ip32(), crate::front::Patched::of(&self.smc_offsets(i)?))))
+                .collect();
+            *self.smc_overlay.borrow_mut() = None;
+            other.push(crate::front::Version {
+                checks: self.byte_checks(site, bytes, site.start),
+                instrs,
+                patched,
+            });
+        }
+        (!other.is_empty()).then_some(crate::front::Versions {
+            len: n.max(1),
+            other,
+        })
+    }
+
+    /// The compares that find `bytes` at `site`, from `ip` on, in the bytes that decide its
+    /// instructions.
+    fn byte_checks(&self, site: &SmcSite, bytes: &[u8], ip: u32) -> Vec<crate::front::ByteCheck> {
         let fixed = crate::smc_fixed_bytes(bytes, site.start, self.module.bitness());
         let mut out = Vec::new();
         let mut at = ip;

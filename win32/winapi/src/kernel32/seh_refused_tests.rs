@@ -1,9 +1,9 @@
-//! RaiseException called where the call is refused: at the depth bound, and with an interrupt
-//! requested (bound 0). tc's IR mode calls imports through `dispatch` (runtime tcir.rs
-//! tcir_dispatch), which refuses a builtin like a translated function (machine.rs run_builtin)
-//! and leaves it to the trampoline. The program must see what it sees from any other call.
+//! RaiseException called where a translated function would be refused: at the depth bound, and
+//! with an interrupt requested (bound 0). tc's IR mode calls imports through `dispatch` (runtime
+//! tcir.rs tcir_dispatch), which runs a builtin in its place there (machine.rs
+//! run_builtin_at_bound). The program must see what it sees from any other call.
 //!
-//! Expected: Wine dlls/ntdll/signal_i386.c call_stack_handlers. The frame's handler is called
+//! Expected: Wine dlls/ntdll/signal_i386.c call_seh_handlers. The frame's handler is called
 //! once, and ExceptionContinueExecution resumes the CONTEXT, so RaiseException returns to its
 //! caller with its four arguments popped (stdcall). The address the handler sees is only compared
 //! with an unrefused call's: winapi gives the caller's return address, while in Wine
@@ -74,8 +74,8 @@ fn run(depth: u32) {
         (HANDLER, handler as ContFn),
         (RAISE, super::RaiseException_stdcall),
     ]);
-    ctx.blocks = Box::leak(blocks.into_boxed_slice());
-    ctx.funcs = &FUNCS;
+    ctx.blocks = blocks;
+    ctx.funcs = runtime::CodeMap::made(&FUNCS);
     ctx.cpu.regs.fs_base = FS;
     ctx.memory.write::<u32>(FRAME, 0xffff_ffff);
     ctx.memory.write::<u32>(FRAME + 4, HANDLER);

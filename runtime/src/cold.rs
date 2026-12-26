@@ -18,7 +18,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::FuncFn;
+use crate::codemap::FuncEntry;
+use crate::{CodeMap, FuncFn};
 
 struct Cold {
     /// Entry addresses of the cold functions.
@@ -55,7 +56,7 @@ pub fn active() -> bool {
 
 /// Whether `f` (from the code map `funcs`) is a cold function's translation.
 #[cold]
-pub(crate) fn is_cold(funcs: &[(u32, FuncFn)], f: FuncFn) -> bool {
+pub(crate) fn is_cold(funcs: CodeMap<FuncFn>, f: FuncEntry) -> bool {
     let Some(cold) = COLD.get() else {
         return false;
     };
@@ -63,13 +64,10 @@ pub(crate) fn is_cold(funcs: &[(u32, FuncFn)], f: FuncFn) -> bool {
         .get_or_init(|| {
             cold.entries
                 .iter()
-                .filter_map(|e| {
-                    let i = funcs.binary_search_by_key(e, |(a, _)| *a).ok()?;
-                    Some(funcs[i].1 as usize)
-                })
+                .filter_map(|&e| Some(funcs.find_entry(e)?.id()))
                 .collect()
         })
-        .contains(&(f as usize))
+        .contains(&f.id())
 }
 
 /// Whether the cold code is callable in this thread now.
@@ -80,7 +78,7 @@ pub(crate) fn ready() -> bool {
 
 /// `f` is cold and not callable in this thread yet: dispatch must not enter it.
 #[cold]
-pub(crate) fn unready(funcs: &[(u32, FuncFn)], f: FuncFn) -> bool {
+pub(crate) fn unready(funcs: CodeMap<FuncFn>, f: FuncEntry) -> bool {
     is_cold(funcs, f) && !ready()
 }
 

@@ -461,14 +461,15 @@ impl<'a> CodeGen<'a> {
             }
 
             Lahf => {
-                // AH = SF ZF 0 AF 0 PF 1 CF (AF isn't modelled).
+                // AH = SF ZF 0 AF 0 PF 1 CF.
                 let f = |n: &str| format!("ctx.cpu.flags.contains(Flags::{n})");
                 self.line(set_reg(
                     iced_x86::Register::AH,
                     format!(
-                        "(({} as u8) << 7) | (({} as u8) << 6) | (({} as u8) << 2) | 2 | ({} as u8)",
+                        "(({} as u8) << 7) | (({} as u8) << 6) | (({} as u8) << 4) | (({} as u8) << 2) | 2 | ({} as u8)",
                         f("SF"),
                         f("ZF"),
+                        f("AF"),
                         f("PF"),
                         f("CF")
                     ),
@@ -579,13 +580,14 @@ impl<'a> CodeGen<'a> {
             Std => self.line("ctx.cpu.flags.set(Flags::DF, true);"),
             Cld => self.line("ctx.cpu.flags.set(Flags::DF, false);"),
             Sahf => {
-                // Only SF ZF (AF) PF CF come from AH.
+                // Only SF ZF AF PF CF come from AH.
                 self.line(format!(
                     "let ah = {} as u32;",
                     get_reg(iced_x86::Register::AH)
                 ));
                 self.line("ctx.cpu.flags.set(Flags::SF, ah & 0x80 != 0);");
                 self.line("ctx.cpu.flags.set(Flags::ZF, ah & 0x40 != 0);");
+                self.line("ctx.cpu.flags.set(Flags::AF, ah & 0x10 != 0);");
                 self.line("ctx.cpu.flags.set(Flags::PF, ah & 0x04 != 0);");
                 self.line("ctx.cpu.flags.set(Flags::CF, ah & 0x01 != 0);");
             }

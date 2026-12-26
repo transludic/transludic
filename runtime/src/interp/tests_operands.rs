@@ -310,7 +310,7 @@ fn address_size_16() {
     let i = decode(&[0x67, 0x8b, 0x00]); // mov eax, [bx+si]
     assert_eq!(i.memory_base(), Register::BX);
     with(&i, |d, pre| {
-        assert!(pre.has_mem_recipe());
+        assert!(!pre.has_mem_recipe(), "the generic path wraps the offset");
         assert_eq!(ea(&ctx, d), 0x120);
         assert_eq!(ea_any(&ctx, &i), 0x120);
     });
@@ -341,8 +341,7 @@ fn generic_path_forms() {
     let i = Decoder::with_ip(16, &[0x8b, 0x07], 0, DecoderOptions::NONE).decode();
     (ctx.cpu.regs.ds, ctx.cpu.regs.ebx) = (0x2000, 0x10);
     ctx.cpu.real_mode = true;
-    with(&i, |d, pre| {
-        assert!(pre.has_mem_recipe());
+    with(&i, |d, _| {
         assert_eq!(ea(&ctx, d), 0x20010);
         assert_eq!(
             get(&ctx, d, 1),

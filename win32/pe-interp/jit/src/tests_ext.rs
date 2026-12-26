@@ -117,7 +117,14 @@ fn setup() -> (Context, Jit, usize) {
 fn setup_with(add: i32, esp_edx: bool) -> (Context, Jit, usize) {
     set_enabled(true);
     add_code_range(CODE, CODE + 0x100, true);
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), BLOCKS, &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::made(BLOCKS),
+        runtime::CodeMap::EMPTY,
+    );
     let mut put = |at: u32, f: &dyn Fn(&mut CodeAssembler) -> Result<(), iced_x86::IcedError>| {
         let mut a = CodeAssembler::new(32).unwrap();
         f(&mut a).unwrap();
@@ -388,7 +395,14 @@ fn fallback_failure_is_not_the_region() {
     let _serial = crate::tests_exec::serial();
     set_enabled(true);
     add_code_range(CODE, CODE + 0x100, true);
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), BLOCKS, &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::made(BLOCKS),
+        runtime::CodeMap::EMPTY,
+    );
     let mut a = CodeAssembler::new(32).unwrap();
     a.xor(edx, edx).unwrap();
     a.div(ecx).unwrap();

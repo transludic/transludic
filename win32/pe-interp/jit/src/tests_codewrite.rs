@@ -100,7 +100,14 @@ fn new_ctx_sized(size: usize) -> Context {
     set_enabled(true);
     add_code_range(A, THUNK + 0x100, true);
     add_code_range(BD, BD + 0x10, true);
-    Context::new(CPU::default(), 0, 0, Memory::leak_new(size), BLOCKS, &[])
+    Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(size),
+        runtime::CodeMap::made(BLOCKS),
+        runtime::CodeMap::EMPTY,
+    )
 }
 
 /// `mov eax, imm32; ret` at `at`.

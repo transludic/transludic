@@ -166,6 +166,29 @@ impl Nodes {
         nodes.get(at).copied().filter(|n| n.range().contains(&addr))
     }
 
+    /// Fast path: carve `size` bytes from the front of the lowest-address free node when it
+    /// fits. Exact equivalent of `first_fit(size, |_| true)` when no alignment pad is needed:
+    /// shrinking node 0 never raises chunk 0's size bound.
+    #[inline(always)]
+    pub fn carve_front(&mut self, size: u32) -> Option<u32> {
+        let chunk = self.chunks.first_mut()?;
+        let node = chunk.first_mut()?;
+        if node.size < size {
+            return None;
+        }
+        let addr = node.addr;
+        if node.size > size {
+            node.addr = addr.wrapping_add(size);
+            node.size = node.size.wrapping_sub(size);
+            if let Some(first) = self.firsts.first_mut() {
+                *first = node.addr;
+            }
+            return Some(addr);
+        }
+        self.remove(Pos { chunk: 0, at: 0 });
+        Some(addr)
+    }
+
     /// The lowest node `fits` accepts, of those `size` bytes or larger.
     #[inline]
     pub fn first_fit(
@@ -503,10 +526,10 @@ mod tests {
     }
 
     /// A program that overwrites a block's header, or frees a pointer into the middle of a live
-    /// block, can put ranges into the list that overlap or are out of address order. Searches by address are then anyone's guess (as they were in
-    /// one sorted array), but the list itself stays whole: the same sequence an array holds
-    /// after the same inserts, changes and removals at the same places, every chunk in its
-    /// limits, and the first fit still exact.
+    /// block, can put ranges into the list that overlap or are out of address order. Searches by
+    /// address are then anyone's guess (as they were in one sorted array), but the list itself
+    /// stays whole: the same sequence an array holds after the same inserts, changes and removals
+    /// at the same places, every chunk in its limits, and the first fit still exact.
     #[test]
     fn out_of_order_nodes_stay_a_list() {
         let mut rng = Rng(0x2545_f491_4f6c_dd1d);

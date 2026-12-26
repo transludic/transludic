@@ -78,6 +78,12 @@ overflow-checks = false
 lto = "thin"
 debug = true
 
+# A calculation in tc that overflows would write wrong code (deusex-web issue 3126): it stops
+# instead. Only for the crate that holds tc's code generator, tc itself: translated programs and
+# the runtime are built without the checks.
+[profile.release.package.tc]
+overflow-checks = true
+
 [profile.release.package.toy_toyexe]
 debug = "line-tables-only"
 

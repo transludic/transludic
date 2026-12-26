@@ -77,51 +77,33 @@ declare { i32, i32 } @t_1300_fast({ i32, i32 }, <4 x float>)
         assert_eq!(bad.len(), 1, "{bad:?}");
         assert!(bad[0].starts_with(what), "{bad:?}");
     }
-    // A profiled call's helpers and a function's entries (codex 6b48c018b, dc09548f6).
+    // A profiled call's helper and a function's bodies (codex 6b48c018b).
     let caller = "\
-define weak i32 @tcipa_1200(ptr %st, ptr %mem, i32 %pc, i64 %next) {
-  ret i32 0
-}
 declare i32 @tcig_1200(ptr, i32)
 define i64 @t_1000(ptr %st, ptr %mem, i32 %pc) {
-  %a = call i32 @tcipa_1200(ptr %st, ptr %mem, i32 4608, i64 -1)
   %b = call i32 @tcig_1200(ptr %st, i32 4608)
   ret i64 0
 }
 ";
     let provider = "\
 declare i64 @t_1200_ret(ptr, ptr, i32, i64)
-define i32 @tg_1200(ptr %st, ptr %mem, i32 %pc) {
-  %r = tail call i32 @tgd_1200(ptr %st, ptr %mem, i32 %pc, i64 -1)
-  ret i32 %r
+define hidden i64 @tr_1200(ptr %st, ptr %mem, i64 %cont) {
+  %r = tail call i64 @tl_1200(ptr %st, ptr %mem, i32 4608, i64 %cont)
+  ret i64 %r
 }
-define hidden i32 @tgp_1200(ptr %st, ptr %mem, i64 %cont) {
-  %r = tail call i32 @tgd_1200(ptr %st, ptr %mem, i32 4608, i64 %cont)
-  ret i32 %r
-}
-define internal i32 @tgd_1200(ptr %st, ptr %mem, i32 %pc, i64 %cont) alwaysinline {
+define internal i64 @tl_1200(ptr %st, ptr %mem, i32 %pc, i64 %cont) alwaysinline {
   %x = call i64 @t_1200_ret(ptr %st, ptr %mem, i32 %pc, i64 %cont)
-  ret i32 0
+  ret i64 %x
 }
 ";
     let support = "\
-declare hidden i32 @tgp_1200(ptr,ptr,i64)
-define i32 @tcipa_1200(ptr %s, ptr %m,i32 %t,i64 %n) {
-  %r = call i32 inttoptr (i64 4096 to ptr)(ptr %s,ptr %m,i32 %t,i64 %n,ptr @tgp_1200)
-  ret i32 %r
-}
+declare hidden i64 @tr_1200(ptr,ptr,i64)
 define i32 @tcig_1200(ptr %st, i32 %target) {
   ret i32 0
 }
 ";
-    assert_eq!(mismatches(&[caller, provider, support]), (vec![], 5));
+    assert_eq!(mismatches(&[caller, provider, support]), (vec![], 3));
     for (module, from, to, what) in [
-        (
-            0,
-            "ptr %mem, i32 4608, i64 -1)",
-            "ptr %mem, i32 4608)",
-            "a call of @tcipa_1200 has 3 arguments",
-        ),
         (
             0,
             "@tcig_1200(ptr %st, i32 4608)",
@@ -130,15 +112,15 @@ define i32 @tcig_1200(ptr %st, i32 %target) {
         ),
         (
             1,
-            "i32 %pc, i64 -1)",
-            "i32 %pc)",
-            "a call of @tgd_1200 has 3 arguments",
+            "i32 4608, i64 %cont)",
+            "i32 4608)",
+            "a call of @tl_1200 has 3 arguments",
         ),
         (
             2,
-            "@tgp_1200(ptr,ptr,i64)",
-            "@tgp_1200(ptr,i64)",
-            "a declare of @tgp_1200 has 2 arguments",
+            "@tr_1200(ptr,ptr,i64)",
+            "@tr_1200(ptr,i64)",
+            "a declare of @tr_1200 has 2 arguments",
         ),
         (
             1,
@@ -150,14 +132,14 @@ define i32 @tcig_1200(ptr %st, i32 %target) {
         (
             0,
             "declare i32 @tcig_1200(ptr, i32)",
-            "declare i32 @tcig_1200(ptr, i32)\ndeclare i32 @tcipa_1200(ptr, i32)",
-            "a module defines or declares @tcipa_1200 twice",
+            "declare i32 @tcig_1200(ptr, i32)\ndeclare i32 @tcig_1200(ptr)",
+            "a module defines or declares @tcig_1200 twice",
         ),
         (
             1,
             "declare i64 @t_1200_ret(ptr, ptr, i32, i64)",
-            "declare i64 @t_1200_ret(ptr, ptr, i32, i64)\ndeclare i64 @tgd_1200(ptr)",
-            "a module defines or declares @tgd_1200 twice",
+            "declare i64 @t_1200_ret(ptr, ptr, i32, i64)\ndeclare i64 @tl_1200(ptr)",
+            "a module defines or declares @tl_1200 twice",
         ),
     ] {
         let mut modules = [caller.to_string(), provider.into(), support.into()];
@@ -205,7 +187,14 @@ unsafe extern "C" fn cached<const PC: u32>(st: *mut u8) -> u32 {
 fn a_wrapper_calls_the_loops_guarded_callback() {
     let _serial = crate::tests_exec::serial();
     for direct in [false, true] {
-        let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
         let caller = install_leaf(
             &mut ctx,
             CODE,
@@ -281,7 +270,7 @@ fn a_wrapper_calls_the_loops_guarded_callback() {
         assert_eq!(plan.targets(), BTreeSet::from([GUARDED, PLAIN]));
         let by_pc: HashMap<u32, &ir::Region> = regions.iter().map(|r| (r.pc, r)).collect();
         let resolve = |pc| Some(format!("tcc_{pc:x}"));
-        let (ll, _) = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, false, &plan);
+        let (ll, _) = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, &plan);
         // Or the module isn't the one with the bug.
         assert!(ll.contains("%checked = alloca i32"), "{ll}");
         let copy = |pc: u32| {
@@ -312,15 +301,15 @@ fn a_wrapper_calls_the_loops_guarded_callback() {
         let Some(m) = load(&ll, &support, "callback_wrapper", &[CODE]) else {
             return;
         };
-        ctx.funcs = &[
+        ctx.funcs = runtime::CodeMap::made(&[
             (WRAPPER, method),
             (GUARDED, method),
             (PLAIN, method),
             (NESTED, method),
             (OTHER, method),
-        ];
+        ]);
         for nested in [0, 1] {
-            ctx.func_cache.fill((0, None));
+            ctx.clear_func_cache();
             DISPATCHED.set(0);
             check_linked_call(&mut ctx, &m, CODE, DONE, |ctx| {
                 let r = &mut ctx.cpu.regs;

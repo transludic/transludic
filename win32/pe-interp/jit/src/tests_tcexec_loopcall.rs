@@ -50,19 +50,25 @@ const SLOTS: [u32; 3] = [0x100, 0x2000, 0x3_0000];
 /// Runs a loop that calls the helper three times, at an ordinary ESP, with the helper's lowest
 /// stack slot at address 0, and with its upper two arguments past 4 GB. `trip` gives EAX as the
 /// helper leaves it, from EAX, ESI and EDI as it finds them; `after` looks at the memory, given
-/// the number of calls. `copied`: whether the caller's module has a copy of the helper's body.
-/// With `profiled`, the caller then calls the helper once more through EAX, and a profile says
+/// the number of calls. The caller's module never has a copy of the helper's body (the private
+/// copies at a loop's call were the old x87 lowering's, llvm_leaf.rs loop_primary). With `profiled`, the caller then calls the helper once more through EAX, and a profile says
 /// that this call goes to the helper.
 fn check(
     name: &str,
     body: Asm,
-    copied: bool,
     profiled: bool,
     trip: fn(u32, u32, u32) -> u32,
     after: fn(&Memory, u32),
 ) {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = case("", move |a| {
         let mut again = a.create_label();
         a.mov(ecx, 3)?;
@@ -117,14 +123,11 @@ fn check(
         ]);
     }
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
-    let emit = |r| llvm::module_tc_linked(r, &by_pc, &resolve, false, &plan).0;
+    let emit = |r| llvm::module_tc_linked(r, &by_pc, &resolve, &plan).0;
     let (caller, callee) = (emit(&regions[0]), emit(&regions[1]));
-    // Or the caller isn't the one this test is about: the copy is refused for the helper's
-    // body, not for the loop around its call, when the same loop gets one of another helper
-    // (`a_helper_that_is_copied`).
     for text in ["define internal i64 @tcip_", "call i64 @tcip_"] {
         let it = format!("{text}{TARGET:x}(");
-        assert_eq!(caller.matches(&it).count(), usize::from(copied), "{caller}");
+        assert_eq!(caller.matches(&it).count(), 0, "{caller}");
     }
     if let Some(calls) = checked_call {
         let found: usize = calls.iter().map(|call| caller.matches(call).count()).sum();
@@ -198,14 +201,12 @@ fn sum(mem: &Memory, calls: u32) {
     assert_eq!(mem.read::<f64>(DATA), -0.25 + 0.75 * calls as f64);
 }
 
-/// This loop's caller does get a copy of a helper that needs no check: what the two helpers below
-/// are refused for is their own body.
+/// A helper whose x87 additions loop needs no check of its stack.
 #[test]
-fn a_helper_that_is_copied() {
+fn a_helper_with_x87_additions() {
     check(
-        "helper_copied",
+        "helper_x87_additions",
         helper(additions),
-        true,
         false,
         |a, s, d| added(a, s).wrapping_add(d),
         sum,
@@ -213,15 +214,13 @@ fn a_helper_that_is_copied() {
 }
 
 /// The same caller also calls through a register, and a profile says: to the helper. That call
-/// goes through a function that checks the prediction; the loop's call keeps its copy. Both were
-/// named `tcip_<helper>`, which opt refuses (issue 2965). The fourth call finds the helper's
+/// goes through a function that checks the prediction. The fourth call finds the helper's
 /// address in EAX.
 #[test]
-fn a_profiled_call_of_the_copied_helper() {
+fn a_profiled_call_of_the_x87_helper() {
     check(
-        "helper_copied_and_profiled",
+        "helper_x87_profiled",
         helper(additions),
-        true,
         true,
         |a, s, d| added(a, s).wrapping_add(d),
         sum,
@@ -240,7 +239,6 @@ fn a_helper_that_checks_its_stack() {
     check(
         "helper_checks_stack",
         body,
-        false,
         false,
         |a, s, d| {
             let arguments = SLOTS.iter().sum::<u32>();
@@ -272,7 +270,6 @@ fn a_helper_with_a_planned_loop() {
     check(
         "helper_plans_loop",
         body,
-        false,
         false,
         |a, _, d| added(a, FROM + 24).wrapping_add(d),
         |mem, _| {

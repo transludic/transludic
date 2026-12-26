@@ -25,9 +25,16 @@ unsafe impl Sync for Memory<'_> {}
 
 /// Slack past the end for the widest access (16-byte vectors).
 const SLACK: usize = 64;
-/// Natively, the allocation past 4 GiB (at least SLACK): a 64 KiB guard for the JIT spike.
-pub const NATIVE_TAIL: usize = 64 << 10;
-const _: () = assert!(NATIVE_TAIL >= SLACK);
+/// Natively, the bytes reserved on either side of the guest's 4 GiB: before guest address 0 and
+/// after 0xffff_ffff. Compiled code may add a small constant to a guest address outside its 32-bit
+/// sum (theseus-jit llvm_ranges.rs guest_ptr), only one that leaves the whole access inside these
+/// two: the sum that would have wrapped to the other end of the guest lands here instead. Both are
+/// zeros nothing else uses. What an access finds here is what it found at the other end: past the
+/// top, readable zeros, as in the guest's null page; below 0, the fault crash.rs guard_guest gives
+/// the top of the address space (readable zeros without that guard). wasmtime also takes the
+/// one behind as its guard, for no bounds checks (pe-interp/jit).
+pub const NATIVE_GUARD: usize = 64 << 10;
+const _: () = assert!(NATIVE_GUARD >= SLACK);
 
 /// The guest's memory: 1 GB unless the program is built with a `guest-<n>m` feature (build-wasm.sh
 /// picks one per program). On wasm it is a static array of this size (below), part of the memory
@@ -461,12 +468,12 @@ impl Memory<'static> {
         #[cfg(not(target_arch = "wasm32"))]
         let base = {
             // Safety: zeroed u8 is initialized. The zeroed allocation is mapped lazily.
-            // Past 4 GiB: SLACK, rounded up to a 64 KiB guard (the JIT spike's wasmtime memory
-            // takes this allocation as a 4 GiB memory with a 64 KiB guard: no bounds checks).
             let memory: Box<[u8]> = unsafe {
-                Box::<[u8]>::new_zeroed_slice((1usize << 32) + NATIVE_TAIL).assume_init()
+                Box::<[u8]>::new_zeroed_slice(NATIVE_GUARD + (1usize << 32) + NATIVE_GUARD)
+                    .assume_init()
             };
-            Box::leak(memory).as_mut_ptr()
+            // Safety: inside the allocation.
+            unsafe { Box::leak(memory).as_mut_ptr().add(NATIVE_GUARD) }
         };
         let bytes = unsafe { std::slice::from_raw_parts_mut(base, size) };
         Memory {

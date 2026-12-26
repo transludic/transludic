@@ -17,8 +17,7 @@ static D3DX9_30: ModuleData = ModuleData {
     ordinals: &[],
     imports: &[],
     resources: 0..0,
-    blocks: &[],
-    funcs: &[],
+    funcs: runtime::CodeMap::EMPTY,
     init: |_, _, _| {},
 };
 

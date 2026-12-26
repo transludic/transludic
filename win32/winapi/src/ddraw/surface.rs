@@ -1909,6 +1909,10 @@ pub fn flip(ctx: &mut Context, this: u32, target: u32) -> DD {
         // A front buffer Direct3D drew is shown from GL, without reading it back (d3dim bridge).
         let front = s.borrow().addr;
         if !crate::d3dim::bridge::present_from_gpu(ctx, front) {
+            #[cfg(not(target_family = "wasm"))]
+            if !crate::pace::on() || host::refresh::has_explicit_max_fps() {
+                crate::pace::before_present(ctx);
+            }
             s.borrow_mut().present(&mut ctx.memory);
         }
     }

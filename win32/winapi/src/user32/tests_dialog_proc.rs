@@ -89,11 +89,11 @@ fn env() -> Env {
 /// The context's block table with the reserved builtins and, when `import`, the program's own
 /// DefDlgProcA at IMPORTED (as a program importing it has).
 fn with_blocks(ctx: &mut Context, import: bool) {
-    let mut t = ctx.blocks.to_vec();
+    let mut t = ctx.blocks.iter().collect::<Vec<_>>();
     if import {
         t.push((IMPORTED, DefDlgProcA_stdcall as ContFn));
     }
-    ctx.blocks = Box::leak(crate::reserved::with_reserved(t).into_boxed_slice());
+    ctx.blocks = crate::reserved::with_reserved(t);
 }
 
 fn posted(ctx: &mut Context, message: u32) -> Option<[u32; 3]> {

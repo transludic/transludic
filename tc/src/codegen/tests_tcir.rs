@@ -41,7 +41,15 @@ fn ir_compact_switch() {
     };
     let (mut blocks, targets) = table(512, &[0xc3]);
     let plan = |blocks: &_, skip, limit| {
-        partition_selected(blocks, &targets, START, &[], |pc| pc != skip, limit)
+        partition_selected(
+            blocks,
+            &targets,
+            START,
+            &[],
+            |pc| pc != skip,
+            |_| false,
+            limit,
+        )
     };
     let p = plan(&blocks, 0, None);
     assert!(p.split.is_empty());
@@ -63,7 +71,7 @@ fn ir_compact_switch() {
         (512, &[0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0xc3][..]),
     ] {
         let (blocks, targets) = table(n, body);
-        let p = partition_selected(&blocks, &targets, START, &[], |_| true, None);
+        let p = partition_selected(&blocks, &targets, START, &[], |_| true, |_| false, None);
         assert!(!p.split.is_empty());
     }
 }
@@ -74,7 +82,7 @@ fn ir_split_chunks() {
     // 0x1040 a whole function. A chunk's IR leaves for its siblings' blocks (tcir.rs
     // chunk_siblings), and its wrapper enters with the whole function's entry, where alone the
     // flags start empty.
-    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     let func = |e: u32, b: &[u32]| super::func::Func {
         entry: e,
         blocks: b.iter().copied().collect::<BTreeSet<_>>(),
@@ -95,9 +103,16 @@ fn ir_split_chunks() {
         emitted_blocks: 5,
         split: HashMap::from([(0x1000, 0x1000), (0x1020, 0x1000)]),
     };
+    // Each sibling block with the chunk it is in, and the whole function's entry.
     let sib = |e| super::tcir::chunk_siblings(e, &part);
-    assert_eq!(sib(0x1000), Some(HashSet::from([0x1020, 0x1030])));
-    assert_eq!(sib(0x1020), Some(HashSet::from([0x1000, 0x1010])));
+    assert_eq!(
+        sib(0x1000),
+        Some((HashMap::from([(0x1020, 0x1020), (0x1030, 0x1020)]), 0x1000))
+    );
+    assert_eq!(
+        sib(0x1020),
+        Some((HashMap::from([(0x1000, 0x1000), (0x1010, 0x1000)]), 0x1000))
+    );
     assert_eq!(sib(0x1040), None);
     let state = State {
         module: Module::Windows(WindowsModule {
@@ -216,6 +231,7 @@ fn ir_interp_exit() {
                     pc: 0,
                     frame: 0,
                     next: 0,
+                    flags: u32::MAX,
                     state: [0; ir::NP],
                 })),
             ],
@@ -224,7 +240,11 @@ fn ir_interp_exit() {
     };
     // 0x1003 is a rewritten site (Rust mode checks its bytes and interprets others).
     let sites = std::collections::HashSet::from([0x1003]);
-    let check = |kind: u32, pc: u32| super::tcir::interp_exit(&region(kind, pc), &code, &sites);
+    let step = |kind: u32, pc: u32, stepped: &[u32]| {
+        let stepped = stepped.iter().copied().collect();
+        super::tcir::interp_exit(&region(kind, pc), &code, &sites, &stepped)
+    };
+    let check = |kind: u32, pc: u32| step(kind, pc, &[]);
     assert_eq!(check(ir::EXIT_NEXT, 0x1003), Some((0x1003, Mnemonic::Add)));
     assert_eq!(check(ir::EXIT_JUMP, 0x1006), Some((0x1006, Mnemonic::Ret)));
     assert_eq!(check(ir::EXIT_GAP, 0x1003), Some((0x1003, Mnemonic::Add)));
@@ -236,6 +256,16 @@ fn ir_interp_exit() {
     assert_eq!(check(ir::EXIT_NEXT, 0x2000), None);
     assert_eq!(check(ir::EXIT_TRAP, 0x1010), None);
     assert_eq!(check(ir::EXIT_RET, 0x1003), None);
+    // 0x1003 left to an interpreter step: only the exit made for it is allowed there.
+    assert_eq!(step(ir::EXIT_TRAP, 0x1003, &[0x1003]), None);
+    assert_eq!(
+        step(ir::EXIT_TRAP, 0x1000, &[0x1003]),
+        Some((0x1000, Mnemonic::Add))
+    );
+    assert_eq!(
+        step(ir::EXIT_NEXT, 0x1003, &[0x1003]),
+        Some((0x1003, Mnemonic::Add))
+    );
 }
 
 #[test]
@@ -317,4 +347,334 @@ fn ir_patched_operands() {
     assert_eq!(loads(&r), vec![(0x1822, 1)]);
     let r = lower(Vec::new(), 0x1820).expect("lowered");
     assert_eq!(loads(&r), vec![]);
+}
+
+/// Exercise the plan produced by tc, including a call whose two results
+/// cannot be inferred from the caller's first x87 instruction.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn ir_x87_plain() {
+    use super::func::{ir_depths, partition_selected, ret_depths};
+    use crate::{BlockType, ir, llvm};
+    use std::{collections::HashMap, fs, process::Command};
+    if Command::new("clang").arg("--version").output().is_err() {
+        eprintln!("x87 execution requires clang");
+        return;
+    }
+    let code: &[(u32, &[u8])] = &[
+        (0x1000, &[0xd9, 0xe8, 0xd9, 0xe8, 0xc3]), // fld1 twice
+        (0x1100, &[0xe8, 0xfb, 0xfe, 0xff, 0xff]), // call 1000
+        (0x1105, &[0xde, 0xc1, 0xc3]),             // faddp
+        (0x1200, &[0xd9, 0xee, 0xb9, 3, 0, 0, 0]), // fldz, mov ecx,3
+        (0x1207, &[0xd9, 0xe8, 0xde, 0xc1, 0x49, 0x75, 0xf9]), // add 1, dec ecx, jnz
+        (0x120e, &[0xc3]),
+        (0x1300, &[0xdd, 0x18, 0xc3]), // fstp [eax] requires an incoming value
+        (0x1400, &[0xdd, 0x00, 0xd9, 0x68, 8, 0xd9, 0xfc, 0xc3]), // fld, fldcw, frndint
+        (0x1500, &[0xdd, 0x00, 0xd9, 0x68, 8, 0xdf, 0x78, 16, 0xc3]), // fistp i64
+        (0x1600, &[0xdd, 0x00, 0xd9, 0xe4, 0xdf, 0xe0, 0xc3]), // ftst, fnstsw ax
+        (0x1700, &[0xd9, 0xe8, 0xdd, 0x00, 0xdb, 0xf1, 0xc3]), // fcomi st(1)
+        (0x1800, &[0xd9, 0xe8, 0xd8, 0xc1, 0xc3]), // fadd st(1) reads below plan
+        (0x1900, &[0xdd, 0x00, 0xdd, 0x58, 8, 0xc3]), // fld/fstp m64
+        (0x1a00, &[0xd9, 0xe8, 0xe8, 0xf9, 5, 0, 0, 0xd8, 0xc0, 0xc3]), // fld1, builtin, fadd st0
+        (0x1b00, &[0xd9, 0xe8, 0xcc]), // fld1, int3
+        (0x1c00, &[0xd9, 0xe8, 0x01, 0xc8, 0xc3]), // fld1, add eax, ecx, ret
+        (0x1d00, &[0xa2, 3, 0x1c, 0, 0, 0xc3]), // write the add's ModRM
+    ];
+    let mut state = super::tests_smc::state(code[0].1, &code[1..]);
+    let Module::Windows(module) = &mut state.module else {
+        unreachable!()
+    };
+    module.flat_dos = false;
+    let BlockType::Instrs(body) = &mut state.blocks.get_mut(&0x1a00).unwrap().ty else {
+        unreachable!()
+    };
+    body[1].hint = Some("_CIsin".into());
+    let entries = code
+        .iter()
+        .map(|&(pc, _)| pc)
+        .filter(|pc| pc % 256 == 0)
+        .collect::<Vec<_>>();
+    let part = partition_selected(
+        &state.blocks,
+        &HashMap::new(),
+        0x1100,
+        &entries,
+        |_| true,
+        |_| false,
+        None,
+    );
+    let ret = ret_depths(&part, &state.blocks);
+    assert_eq!(ret[&0x1000], 2);
+    let cg = CodeGen::new(&state, false, false, false);
+    let mut regions = Vec::new();
+    let mut depths = HashMap::new();
+    for f in &part.funcs {
+        let r = cg.try_ir(f, &part, &state.blocks).unwrap();
+        if let Some(d) = ir_depths(f, &part, &state.blocks, &ret, r.blocks.iter().map(|b| b.pc)) {
+            depths.insert(r.pc, d);
+        }
+        regions.push(r);
+    }
+    assert_eq!(depths[&0x1100][&0x1105], 2);
+    assert_eq!(depths[&0x1200][&0x1207], 1);
+    assert!(!depths.contains_key(&0x1300));
+    let mut plan = llvm::Indirect::default();
+    plan.depths = Some(&depths);
+    let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let dir = std::env::temp_dir().join(format!("tc-x87-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let mut cmd = Command::new("clang");
+    cmd.current_dir(&dir)
+        .args(["-O2", "-Wno-override-module", "-o", "run", "main.c"]);
+    for (name, kind) in [
+        ("RET", ir::EXIT_RET),
+        ("UNWIND", ir::EXIT_UNWIND),
+        ("GUARD", ir::EXIT_GUARD),
+    ] {
+        cmd.arg(format!("-D{name}=((uint64_t){kind}<<32)"));
+    }
+    for r in &regions {
+        let ll = llvm::module_tc_linked(r, &by_pc, &|_| None, &plan).0;
+        assert_eq!(
+            ll.contains("%f0 = alloca double"),
+            !matches!(r.pc, 0x1300 | 0x1800 | 0x1d00),
+            "{:x}",
+            r.pc
+        );
+        assert!(!ll.contains("_windows") && !ll.contains("@tcir_x87_nan"));
+        let file = format!("{:x}.ll", r.pc);
+        fs::write(dir.join(&file), ll).unwrap();
+        cmd.arg(file);
+    }
+    fs::write(
+        dir.join("main.c"),
+        r#"
+#include <assert.h>
+#include <stdint.h>
+#include <math.h>
+typedef struct { uint32_t r[14]; double st[8]; uintptr_t top; uint16_t cc,cw; } Cpu;
+typedef uint64_t Fn(Cpu*,void*,uint32_t);
+extern Fn t_1000,t_1100,t_1200,t_1300,t_1400,t_1500,t_1600,t_1700,t_1800,t_1900,t_1a00,t_1b00,t_1c00;
+void tcir_spin(void) {}
+double tcir_x87(int op,int cw,double a,double b) {
+    assert(op==6);
+    switch((cw>>10)&3) {case 1:return floor(a);case 2:return ceil(a);case 3:return trunc(a);default:return nearbyint(a);}
+}
+int64_t tcir_fist(int width,int cw,double a) {return tcir_x87(6,cw,a,0);}
+static union { double d[1024]; uint64_t u[1024]; uint16_t w[4096]; } mem;
+static int unwind;
+uint32_t tcir_dispatch(Cpu *c,uint32_t pc) {
+    if(pc==0x2000) {
+        assert(c->top==7 && c->st[7]==1);
+        c->st[7]=4;
+        c->r[6]+=4;
+        return 0x1a07;
+    }
+    assert(pc==0x1000 && c->top==8);
+    if (unwind) { c->st[7]=-7; c->top=7; return 0x9876; }
+    return t_1000(c,&mem,pc);
+}
+uint64_t tcir_trap(Cpu *c,uint32_t pc) {
+    assert(pc==0x1b02 && c->top==7 && c->st[7]==1);
+    c->st[7]=12;
+    return RET|0x7b;
+}
+static Cpu run(Fn *f,int pc,int depth) {
+    Cpu c={.top=8-depth,.cw=0x37f};
+    c.r[6]=256;
+    c.st[7]=6;
+    c.st[6]=5;
+    mem.u[32]=123;
+    uint64_t result=f(&c,&mem,pc);
+    assert(result==(unwind ? UNWIND|0x9876 : RET|0x7b));
+    return c;
+}
+int main(void) {
+    Cpu c=run(t_1100,0x1100,0);
+    assert(c.top==7 && c.st[7]==2);
+    c=run(t_1100,0x1105,2);
+    assert(c.top==7 && c.st[7]==11);
+    unwind=1;
+    c=run(t_1100,0x1100,0);
+    assert(c.top==7 && c.st[7]==-7);
+    unwind=0;
+    c=run(t_1200,0x1200,0);
+    assert(c.top==7 && c.st[7]==3);
+    c=run(t_1300,0x1300,1);
+    assert(c.top==8 && mem.d[0]==6);
+    c=run(t_1800,0x1800,1);
+    assert(c.top==6 && c.st[6]==7);
+    c=run(t_1a00,0x1a00,0);
+    assert(c.top==7 && c.st[7]==8);
+    c=run(t_1b00,0x1b00,0);
+    assert(c.top==7 && c.st[7]==12);
+    c=(Cpu){.top=8,.cw=0x37f};
+    assert(t_1c00(&c,&mem,0x1c00)==(GUARD|0x1c02));
+    assert(c.top==7 && c.st[7]==1);
+    mem.d[0]=-2.75;
+    for(int mode=1;mode<=3;mode++) {
+        mem.w[4]=0x37f|(mode<<10);
+        c=run(t_1400,0x1400,0);
+        assert(c.st[7]==(mode==1?-3:-2) && c.cw==mem.w[4]);
+        c=run(t_1500,0x1500,0);
+        assert(c.top==8 && (int64_t)mem.u[2]==(mode==1?-3:-2));
+    }
+    mem.d[0]=NAN;
+    c=run(t_1600,0x1600,0);
+    assert((c.r[0]&0x7d00)==0x7d00);
+    c=run(t_1700,0x1700,0);
+    assert((c.r[13]&0x45)==0x45);
+    mem.u[0]=0x7ff0000000000007ULL;
+    run(t_1900,0x1900,0);
+    assert(isnan(mem.d[1]));
+}
+"#,
+    )
+    .unwrap();
+    assert!(cmd.arg("-lm").status().unwrap().success());
+    assert!(Command::new(dir.join("run")).status().unwrap().success());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// On x86-64 register-form modules, per-function `t_X`, `f_X`, and `tcc_X` wrappers are omitted
+/// for lowered functions in favor of one `@tcir_enter` + `@tcir_bodies_<first>` table, while
+/// mixed Rust-mode callees, portable `.ll` (ARM64), `.ll-wasm32`, and flat DOS keep their
+/// wrappers intact.
+#[test]
+fn shared_entry_omits_x86_64_wrappers_and_keeps_mixed_and_wasm() {
+    use crate::{Block, BlockType, IP, Instr};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+    let make_block = |pc: u32, bytes: &[u8]| {
+        let insns = iced_x86::Decoder::with_ip(32, bytes, pc as u64, 0)
+            .into_iter()
+            .map(|iced| Instr {
+                ip: IP::Flat(iced.ip32()),
+                iced,
+                hint: None,
+            })
+            .collect();
+        Block {
+            name: None,
+            ty: BlockType::Instrs(insns),
+        }
+    };
+    let mut state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            entry_point: 0x1000,
+            code_memory: 0x1000..0x3000,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state.mem.reserve("code".into(), 0x1000, 0x2000);
+    // 0x1000 (lowered): calls 0x1010 (lowered) and 0x1020 (left in Rust mode), then ret.
+    // 0x1010 (lowered): inc eax; ret.
+    // 0x1020 (Rust mode): dec eax; ret.
+    let c1000: &[u8] = &[
+        0xe8, 0x0b, 0x00, 0x00, 0x00, // call 0x1010
+        0xe8, 0x16, 0x00, 0x00, 0x00, // call 0x1020
+        0xc3, // ret
+    ];
+    let c1010: &[u8] = &[0x40, 0xc3];
+    let c1020: &[u8] = &[0x48, 0xc3];
+    for (pc, bytes) in [(0x1000, c1000), (0x1010, c1010), (0x1020, c1020)] {
+        state.mem.write_bytes(pc, bytes);
+        state.blocks.insert(pc, make_block(pc, bytes));
+    }
+    let funcs = vec![
+        super::func::Func {
+            entry: 0x1000,
+            blocks: BTreeSet::from([0x1000]),
+        },
+        super::func::Func {
+            entry: 0x1010,
+            blocks: BTreeSet::from([0x1010]),
+        },
+        super::func::Func {
+            entry: 0x1020,
+            blocks: BTreeSet::from([0x1020]),
+        },
+    ];
+    let part = super::func::Partition {
+        jump_targets: HashMap::new(),
+        owner: BTreeMap::from([(0x1000, 0x1000), (0x1010, 0x1010), (0x1020, 0x1020)]),
+        funcs,
+        emitted_blocks: 3,
+        split: HashMap::new(),
+    };
+    let dir = std::env::temp_dir().join(format!("tc-shared-entry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cg = CodeGen::new(&state, false, true, false);
+    let mut ir = super::tcir::Ir::default();
+    for f in &part.funcs[..2] {
+        let r = cg.try_ir(f, &part, &state.blocks).unwrap();
+        cg.ir_lowered.insert(f.entry);
+        cg.gen_ir_wrapper(f, &part, crate::llvm::tc_return_leaf(&r));
+        ir.lowered.push((f.entry, r.blocks.len(), 1));
+        ir.regions.push(r);
+    }
+    cg.finish_ir(dir.to_str().unwrap(), &ir, &part, None)
+        .unwrap();
+
+    // x86-64 `.ll-x86_64`: no per-function `t_X` wrappers; first module carries `@tcir_enter`
+    // and `@tcir_bodies_1000`; bodies use `hidden` visibility for PIC PC-relative offsets.
+    let x64_0 = std::fs::read_to_string(dir.join("ir/t_1000.ll-x86_64")).unwrap();
+    let x64_1 = std::fs::read_to_string(dir.join("ir/t_1010.ll-x86_64")).unwrap();
+    assert!(!x64_0.contains("@t_1000("), "{x64_0}");
+    assert!(!x64_1.contains("@t_1010("), "{x64_1}");
+    assert!(x64_0.contains("define hidden x86_regcallcc"), "{x64_0}");
+    assert!(
+        x64_0.contains("define weak_odr i64 @tcir_enter("),
+        "{x64_0}"
+    );
+    assert!(
+        x64_0.contains("@tcir_bodies_1000 = dso_local constant [2 x i32]"),
+        "{x64_0}"
+    );
+    assert!(!x64_1.contains("@tcir_enter"), "{x64_1}");
+
+    // Portable `.ll` (ARM64) and `.ll-wasm32` keep `t_X` wrappers intact.
+    let port_0 = std::fs::read_to_string(dir.join("ir/t_1000.ll")).unwrap();
+    let wasm_0 = std::fs::read_to_string(dir.join("ir/t_1000.ll-wasm32")).unwrap();
+    assert!(port_0.contains("define dso_local i64 @t_1000("), "{port_0}");
+    assert!(wasm_0.contains("define dso_local i64 @t_1000("), "{wasm_0}");
+
+    // Generated Rust: lowered `f_1000`/`f_1010` and `tcc_1010` are gated out on x86-64,
+    // while mixed Rust-mode callee `tcc_1020` stays unconditional.
+    assert!(
+        cg.buf
+            .contains("#[cfg(not(target_arch = \"x86_64\"))]\npub fn f_1000("),
+        "{}",
+        cg.buf
+    );
+    assert!(
+        cg.buf.contains("#[cfg(not(target_arch = \"x86_64\"))]\n#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_1010("),
+        "{}",
+        cg.buf
+    );
+    assert!(
+        !cg.buf.contains("#[cfg(not(target_arch = \"x86_64\"))]\n#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_1020("),
+        "{}",
+        cg.buf
+    );
+    assert!(
+        cg.buf
+            .contains("#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_1020("),
+        "{}",
+        cg.buf
+    );
+    let ir_funcs = cg.ir_funcs_x64.expect("x86_64 FUNCS generated");
+    assert!(
+        ir_funcs.contains("static tcir_bodies_1000: [i32; 2]"),
+        "{ir_funcs}"
+    );
+    assert!(
+        ir_funcs.contains("static FNS: [FuncFn; 1] = [f_1020]"),
+        "{ir_funcs}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -10,13 +10,14 @@
 //! test recorded on the build host.
 #![cfg(target_arch = "wasm32")]
 
+mod bound;
 // `save` is the recorder's half (theseus-jit tests_tcwasm.rs).
 #[allow(dead_code)]
 mod state;
 
 use iced_x86::{Decoder, DecoderOptions, Mnemonic};
 use runtime::interp_api::{Flow, step_instr};
-use runtime::{CPU, Context, Memory};
+use runtime::{CPU, Context, Memory, exit_kind};
 
 /// The guest memory of a test Context (tests_tcexec_fns.rs: `Memory::leak_new(1 << 20)`).
 const GUEST: u32 = 1 << 20;
@@ -43,6 +44,8 @@ struct Runner {
     /// A run with loop barriers (`tcx_watch`): its loop heads, and the guest's windows
     /// (state.rs `windows`) at each safepoint since.
     watch: Option<(Vec<u32>, Vec<Vec<u8>>)>,
+    /// Where a body left to the runtime in this run, and how (`jump_out`, `leave`).
+    left: Option<(u32, u32)>,
 }
 
 /// The instructions whose results the runtime takes from the platform (the math library, the
@@ -79,8 +82,8 @@ pub extern "C" fn tcx_init() {
         0,
         0,
         Memory::leak_new(GUEST as usize),
-        &[],
-        &[],
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
     );
     let r = Box::new(Runner {
         ctx,
@@ -90,6 +93,7 @@ pub extern "C" fn tcx_init() {
         div: (0, 0),
         ops: 0,
         watch: None,
+        left: None,
     });
     runtime::set_divide_error_hook(div_hook);
     unsafe { RUNNER = Box::into_raw(r) };
@@ -142,6 +146,7 @@ fn give(bytes: &[u8]) -> u32 {
 pub extern "C" fn tcx_restore() {
     let r = runner();
     state::restore(&mut r.ctx, &r.buf);
+    r.left = None;
 }
 
 /// The run's end into the buffer (state.rs `out`): its length; the address is `tcx_buf`'s of
@@ -178,9 +183,14 @@ fn interp_until(
         let next = ins.next_ip32();
         match step_instr(ctx, &ins) {
             Flow::Next => pc = next,
-            Flow::Jump(t) => pc = t,
+            Flow::Jump(t) | Flow::Fault(t) => pc = t,
             Flow::Call(t) => {
                 ctx.push32(next);
+                depth += 1;
+                pc = t;
+            }
+            Flow::Call16(t) => {
+                ctx.push16_flat(next as u16);
                 depth += 1;
                 pc = t;
             }
@@ -200,11 +210,36 @@ fn interp_until(
 /// the interpreter, as tests_tcexec_fns.rs `callee`.
 unsafe extern "C" fn callee(st: *mut u8, target: u32) -> u32 {
     let ctx = unsafe { &mut *(st.sub(std::mem::offset_of!(Context, cpu)) as *mut Context) };
-    interp_until(ctx, target, 100_000, None).unwrap_or_else(|e| panic!("callee {target:#x}: {e}"))
+    let r = interp_until(ctx, target, 100_000, None)
+        .unwrap_or_else(|e| panic!("callee {target:#x}: {e}"));
+    ctx.cpu.fpu.to_plain();
+    r
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tcx_callee() -> usize {
     callee as *const () as usize
+}
+
+// The entries for functions that call with the registers in host registers (theseus-jit
+// llvm_body.rs), as tests_tcexec_fns.rs has them for its checks: what is called runs in the
+// interpreter, and a body that leaves returns to `t_X`'s caller, `tcx_exit` telling how it left.
+
+unsafe extern "C" fn call_out(st: *mut u8, target: u32) -> u64 {
+    unsafe { runtime::tcir::tcir_left(st, callee(st, target)) }
+}
+
+extern "C" fn jump_out(_: *mut u8, pc: u32) -> u64 {
+    runner().left = Some((exit_kind::EXIT_JUMP, pc));
+    exit_kind::pack(exit_kind::EXIT_RET, pc)
+}
+
+/// The runtime's own only for a trap.
+unsafe extern "C" fn leave(st: *mut u8, pc: u32, kind: u32) -> u64 {
+    if kind == exit_kind::EXIT_TRAP {
+        return unsafe { runtime::tcir::tcir_leave(st, pc, kind) };
+    }
+    runner().left = Some((kind, pc));
+    exit_kind::pack(exit_kind::EXIT_RET, pc)
 }
 
 /// A safepoint of a run with loop barriers, as tests_tcexec_fns.rs `watch_note`: a loop
@@ -355,6 +390,10 @@ pub extern "C" fn tcx_extern() -> usize {
             match $name {
                 $(stringify!($f) => t::$f as *const () as usize,)*
                 "tcir_bcd" => runtime::tcir_bcd as *const () as usize,
+                "tcir_dos" => runtime::tcir_dos::tcir_dos as *const () as usize,
+                "tcir_call" => call_out as *const () as usize,
+                "tcir_jump" => jump_out as *const () as usize,
+                "tcir_leave" => leave as *const () as usize,
                 _ => 0,
             }
         };
@@ -362,17 +401,15 @@ pub extern "C" fn tcx_extern() -> usize {
     let name = std::str::from_utf8(&runner().buf).unwrap_or_default();
     entries!(name: tcir_recursion_room tcir_call_skipped tcir_call_nested tcir_finish tcir_rdtsc
         tcir_rcpss tcir_rsqrtss tcir_f2xm1 tcir_fscale tcir_fyl2x tcir_fyl2xp1 tcir_fpu_image
-        tcir_xchg tcir_x87 tcir_fcw_note tcir_locked tcir_port_in tcir_rep_movs tcir_movsd_1
-        tcir_movsd_2 tcir_movsd_3 tcir_movsd_4 tcir_movsd_5 tcir_movsd_6 tcir_movsd_7
-        tcir_movsd_8 tcir_movsd_9 tcir_movsd_10 tcir_movsd_11 tcir_movsd_12 tcir_movsd_13
-        tcir_movsd_14 tcir_movsd_15 tcir_movsd_16 tcir_rep_stos tcir_cmpxchg tcir_cmpxchg8b
-        tcir_divide_error tcir_trap tcir_fprem tcir_fprem_cc tcir_ldmxcsr tcir_maskmov)
+        tcir_xchg tcir_x87 tcir_fist tcir_locked tcir_port_in tcir_rep_movs tcir_rep_stos
+        tcir_cmpxchg tcir_cmpxchg8b tcir_divide_error tcir_trap tcir_fprem tcir_fprem_cc tcir_ldmxcsr tcir_stmxcsr tcir_maskmov
+        tcir_left tcir_builtin)
 }
 
 /// The runtime's layout values the stubs define for a module (tests_tcexec_fns.rs `stubs`
 /// bakes the build host's): 0 `tcir_xmm_off`, 1 `tcir_fpu_cw_off`, 2 `tcir_mmx_off`,
-/// 3 `tcir_mmx_stride`. (The call depth has no entry: it is at a fixed place below the state
-/// pointer on every target, runtime exit_kind.rs DEPTH_OFF.)
+/// 3 `tcir_mmx_stride`, 4 `tcir_func_cache_off`. (The call depth has no entry: it is at a fixed
+/// place below the state pointer on every target, runtime exit_kind.rs DEPTH_OFF.)
 #[unsafe(no_mangle)]
 pub extern "C" fn tcx_layout(which: u32) -> i64 {
     use runtime::tcir as t;
@@ -381,16 +418,22 @@ pub extern "C" fn tcx_layout(which: u32) -> i64 {
         1 => t::tcir_fpu_cw_off as i64,
         2 => t::tcir_mmx_off as i64,
         3 => t::tcir_mmx_stride as i64,
+        4 => t::tcir_func_cache_off as i64,
         _ => panic!("tcx_layout {which}"),
     }
 }
 
-/// A compiled function's result `x` as this runtime reads it (exit_kind.rs `unpack`): the kind
-/// in the high half, the pc in the low one. The driver decodes every result here and holds no
-/// form of its own.
+/// A compiled function's result `x` as this runtime reads it (exit_kind.rs `unpack`), or how a
+/// body it called left (`Runner::left`): the kind in the high half, the pc in the low one. The
+/// driver decodes every result here and holds no form of its own. `bodies`: the function calls
+/// with the registers in host registers, whose `t_X` hands a jump out of it on as EXIT_UNWIND.
 #[unsafe(no_mangle)]
-pub extern "C" fn tcx_exit(x: u64) -> u64 {
-    let (kind, pc) = runtime::exit_kind::unpack(x);
+pub extern "C" fn tcx_exit(x: u64, bodies: u32) -> u64 {
+    let (kind, pc) = match (runner().left, exit_kind::unpack(x)) {
+        (Some(left), _) => left,
+        (None, (exit_kind::EXIT_UNWIND, pc)) if bodies != 0 => (exit_kind::EXIT_JUMP, pc),
+        (None, left) => left,
+    };
     u64::from(kind) << 32 | u64::from(pc)
 }
 
@@ -398,7 +441,7 @@ pub extern "C" fn tcx_exit(x: u64) -> u64 {
 /// 1 EXIT_NEXT, 2 EXIT_JUMP, 3 EXIT_GAP, 4 EXIT_GUARD.
 #[unsafe(no_mangle)]
 pub extern "C" fn tcx_exit_kind(which: u32) -> u32 {
-    use runtime::exit_kind as k;
+    use exit_kind as k;
     match which {
         0 => k::EXIT_RET,
         1 => k::EXIT_NEXT,
@@ -426,6 +469,13 @@ pub extern "C" fn tcx_pc_force(set: i32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tcx_tsc(calls: u32, last: u64) {
     runtime::set_tsc_state((calls, last));
+}
+
+/// The runtime's own calls of builtins at the depth bound (bound.rs), in the runner's memory (a
+/// wasm instance has one guest memory): how many cases passed; the first that doesn't traps.
+#[unsafe(no_mangle)]
+pub extern "C" fn tcx_bound() -> u32 {
+    bound::cases(runner().ctx.memory.unsafe_clone())
 }
 
 /// The last panic's message into the buffer: its length.
