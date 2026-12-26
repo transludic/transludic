@@ -12,6 +12,8 @@
 
 #[path = "tests_refused_chunk.rs"]
 mod chunk;
+#[path = "tests_refused_elsewhere.rs"]
+mod elsewhere;
 #[path = "tests_refused_flags.rs"]
 mod flags;
 #[path = "tests_refused_steps.rs"]

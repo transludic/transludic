@@ -1,7 +1,9 @@
 //! The vector registers where compiled code leaves for the interpreter and the function goes on
 //! (facts_lanes.rs). A step's instruction (deusex-web issue 3422) can be a call, and the function
-//! goes on after it as if entered there. So a function with one reads and may change every word: its
-//! callers hand over what they hold and take back what they get, whatever its own code names.
+//! goes on after it as if entered there; from code the program rewrote (issue 3428) the
+//! interpreter runs the bytes that are there until the function returns. So a function with
+//! either reads and may change every word: its callers hand over what they hold and take back
+//! what they get, whatever its own code names.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -22,6 +24,37 @@ use crate::{front, llvm};
 enum Left {
     /// Its instructions of this mnemonic, a step each.
     Stepped(Mnemonic),
+    /// Its instruction of this mnemonic, guarded, and what the program has written there.
+    Rewritten(Mnemonic, Asm),
+}
+
+/// `body` at `pc`, with its instruction of mnemonic `was` guarded and `now` in its place.
+fn install_rewritten(ctx: &mut Context, pc: u32, body: &Asm, was: Mnemonic, now: &Asm) -> Region {
+    let code = assemble(body, pc, "stepvec");
+    let blocks = blocks_of(&code, pc, &[]);
+    let i = (blocks.iter().flat_map(|b| &b.1))
+        .find(|i| i.mnemonic() == was)
+        .unwrap();
+    let (at, len) = ((i.ip32() - pc) as usize, i.len());
+    let checks: Vec<_> = (at..at + len)
+        .map(|k| front::ByteCheck {
+            addr: pc + k as u32,
+            size: 1,
+            mask: 0xff,
+            val: code[k] as u32,
+        })
+        .collect();
+    let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let f = front::tcfn::form(pc, &refs).unwrap();
+    let r = front::tcfn::lower(&f.with_checks([(i.ip32(), checks)].into())).0;
+    ir::verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    let now = assemble(now, i.ip32(), "stepvec");
+    let decoded = iced_x86::Decoder::new(32, &now, 0).decode();
+    assert!(decoded.len() == len && now[..len] != code[at..at + len]);
+    ctx.memory.bytes[pc as usize..][..code.len()].copy_from_slice(&code);
+    ctx.memory.bytes[i.ip32() as usize..][..len].copy_from_slice(&now[..len]);
+    r
 }
 
 /// `body` at `pc`, with its instructions of mnemonic `stepped` left to the interpreter.
@@ -62,6 +95,7 @@ fn regions(bodies: [Asm; 3], left: &Left) -> (Context, Vec<Region>, BTreeMap<u32
         install_leaf(&mut ctx, at(0), caller),
         match left {
             Left::Stepped(was) => install_stepped(&mut ctx, at(1), &middle, *was),
+            Left::Rewritten(was, now) => install_rewritten(&mut ctx, at(1), &middle, *was, now),
         },
         install_leaf(&mut ctx, at(2), last),
     ];
@@ -273,9 +307,85 @@ fn words_of_the_function_with_the_step() {
     );
 }
 
-/// An argument read by the function after a step. The caller changes it in place, so that it is
-/// worth a host register there. This only guards what holds without the rule in facts_lanes.rs:
-/// of a function with a step, no argument is known to be unread (facts.rs gives it
+/// The guarded instruction, rewritten, reads the function's own mm2, which none of its compiled
+/// code does.
+#[test]
+fn a_word_read_by_rewritten_code() {
+    let caller = b(|a| {
+        a.call(at(1) as u64)?;
+        a.movq(mm2, qword_ptr(esi + 8))?;
+        a.ret()
+    });
+    let middle = b(|a| {
+        a.movq(mm2, qword_ptr(esi))?;
+        a.movntq(qword_ptr(edi), mm3)?;
+        a.ret()
+    });
+    let now = b(|a| a.movntq(qword_ptr(edi), mm2));
+    let left = Left::Rewritten(Mnemonic::Movntq, now);
+    check("stepvec_rewritten", [caller, middle, ret()], left);
+}
+
+/// It reads the caller's xmm1.
+#[test]
+fn a_callers_word_read_by_rewritten_code() {
+    let caller = b(|a| {
+        a.movss(xmm1, dword_ptr(esi))?;
+        a.call(at(1) as u64)?;
+        a.movss(xmm1, dword_ptr(esi + 4))?;
+        a.ret()
+    });
+    let middle = b(|a| {
+        a.movss(dword_ptr(edi), xmm3)?;
+        a.ret()
+    });
+    let now = b(|a| a.movss(dword_ptr(edi), xmm1));
+    let left = Left::Rewritten(Mnemonic::Movss, now);
+    check("stepvec_rewritten_read", [caller, middle, ret()], left);
+}
+
+/// It changes the caller's xmm1.
+#[test]
+fn a_callers_word_changed_by_rewritten_code() {
+    let caller = b(|a| {
+        a.movss(xmm1, dword_ptr(esi))?;
+        a.call(at(1) as u64)?;
+        a.movss(dword_ptr(edi), xmm1)?;
+        a.ret()
+    });
+    let middle = b(|a| {
+        a.movss(xmm3, dword_ptr(esi + 4))?;
+        a.ret()
+    });
+    let now = b(|a| a.movss(xmm1, dword_ptr(esi + 4)));
+    let left = Left::Rewritten(Mnemonic::Movss, now);
+    check("stepvec_rewritten_write", [caller, middle, ret()], left);
+}
+
+/// It reads an argument, which none of the function's compiled code does. The caller changes the
+/// argument in place, so that it is worth a host register there.
+#[test]
+fn an_argument_read_by_rewritten_code() {
+    let caller = b(|a| {
+        a.push(edx)?;
+        a.add(dword_ptr(esp), 5)?;
+        a.call(at(1) as u64)?;
+        a.pop(ecx)?;
+        a.mov(dword_ptr(edi + 4), ecx)?;
+        a.ret()
+    });
+    let middle = b(|a| {
+        a.movzx(eax, byte_ptr(esi + 4))?;
+        a.mov(dword_ptr(edi), eax)?;
+        a.ret()
+    });
+    let now = b(|a| a.mov(eax, dword_ptr(esp + 4)));
+    let left = Left::Rewritten(Mnemonic::Movzx, now);
+    check_frames("stepvec_rewritten_arg", [caller, middle, ret()], left);
+}
+
+/// The same argument read by the function after a step. This only guards what holds without the
+/// rules above: of a function with a step, no argument is known to be unread (facts.rs gives it
 /// `Own::default()`).
 #[test]
 fn an_argument_read_after_a_step() {
@@ -337,4 +447,16 @@ fn a_step_is_every_word() {
     };
     let f = &lanes::analyze(&[&r], &facts, &callers)[&CODE];
     assert_eq!((f.reads, f.may), (0, 0));
+}
+
+/// A guard reads and may change every word and always writes none.
+#[test]
+fn a_guard_is_every_word() {
+    let inc = b(|a| {
+        a.inc(ebx)?;
+        a.ret()
+    });
+    let left = Left::Rewritten(Mnemonic::Inc, b(|a| a.dec(ebx)));
+    let f = &regions([ret(), inc, ret()], &left).2[&at(1)];
+    assert_eq!((f.reads, f.may, f.must), (EVERY, EVERY, 0));
 }

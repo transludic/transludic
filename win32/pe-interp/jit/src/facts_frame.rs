@@ -679,9 +679,13 @@ impl Facts {
                 .map(|(&pc, f)| {
                     let ebp_ok = !f.own.has_was_ebp || all_calls_keep_ebp(f, &keeps_ebp);
                     let hides = f.own.hides_with(&keeps_ebp);
+                    // Nor is known what the code the program wrote at a guard reads, or the
+                    // code a `ret` to an address the function pushed goes on at.
                     let clean = !f.own.states.is_empty()
                         && !f.own.has_any
                         && ebp_ok
+                        && f.counts.side_guard == 0
+                        && f.counts.rets_elsewhere == 0
                         && f.live.fs_stores == 0
                         && !shares.contains(&pc)
                         && !(around.skip)(pc)

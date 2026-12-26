@@ -20,10 +20,11 @@
 //! through pointers so.
 //!
 //! **An interpreter step** (an `EXIT_TRAP` in `Region::stepped`) is one of those too: the
-//! instruction may be a call, and the function goes on after it by dispatch.
+//! instruction may be a call, and the function goes on after it by dispatch. So is **a guard**
+//! (`EXIT_GUARD`): the interpreter runs what the program wrote there until the function returns.
 //!
-//! **Ways out that say nothing** (another trap, a guard, a divide error's handler, a call that
-//! returns elsewhere) aren't reads. The code may go on where it was, though: the cold path has to store
+//! **Ways out that say nothing** (another trap, a divide error's handler, a call that returns
+//! elsewhere) aren't reads. The code may go on where it was, though: the cold path has to store
 //! the words read from there on that the function changed and hasn't stored (`Func::words`).
 //!
 //! **The moves.** At every way out the runtime CPU has each word somebody still reads there. So
@@ -635,7 +636,7 @@ pub fn analyze(regions: &[&Region], facts: &Facts, callers: &Callers) -> BTreeMa
                     Way::Side
                 }
                 (EXIT_TRAP, _) if r.stepped.contains(&x.at) => Way::Anything,
-                (EXIT_TRAP | EXIT_GUARD | EXIT_UNWIND | EXIT_ENTRY, _) => Way::Side,
+                (EXIT_TRAP | EXIT_UNWIND | EXIT_ENTRY, _) => Way::Side,
                 _ => Way::Anything,
             };
             let mut goes = Vec::new();
