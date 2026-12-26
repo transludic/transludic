@@ -454,7 +454,7 @@ pub fn PatBlt(ctx: &mut Context, hdc: HDC, x: i32, y: i32, w: i32, h: i32, rop: 
     let rop2 = gdi32::fill::rop2_from_rop3(rop);
     let (x0, x1) = bounding(p0.x, p1.x);
     let (y0, y1) = bounding(p0.y, p1.y);
-    gdi32::fill::fill_rect(&mut ctx.memory, hdc, (x0, y0, x1, y1), rop2);
+    gdi32::fill::pat_blt(&mut ctx.memory, hdc, (x0, y0, x1, y1), rop2);
     true
 }
 
