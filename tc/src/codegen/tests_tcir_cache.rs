@@ -175,16 +175,60 @@ fn cargo_features_select_and_key_x86_64_objects() {
     let baseline = build("fxsr,sse,sse2");
     assert_eq!(baseline.key(), cfg().key());
     assert!(!baseline.llc_args.iter().any(|s| s.starts_with("-mattr=")));
+    assert!(!baseline.llc_args.iter().any(|s| s == "-fp-contract=off"));
 
-    let features = "sse,sse2,ssse3,sse3,bmi1,bmi2,lzcnt,popcnt,sse4.2,sse4.1,avx2,fma";
+    let v2 = build("cmpxchg16b,fxsr,popcnt,sse,sse2,sse3,sse4.1,sse4.2,ssse3");
+    let v2_flag = "-mattr=+cx16,+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt";
+    assert!(v2.opt_args.iter().any(|s| s == v2_flag));
+    assert!(v2.llc_args.iter().any(|s| s == v2_flag));
+    assert!(!v2.llc_args.iter().any(|s| s == "-fp-contract=off"));
+    assert_ne!(baseline.key(), v2.key());
+
+    let features = "sse,sse2,ssse3,sse3,bmi1,bmi2,lzcnt,popcnt,sse4.2,sse4.1,avx,avx2,f16c,fma,movbe,cmpxchg16b,xsave";
     let tuned = build(features);
-    let flag = "-mattr=+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt,+bmi,+bmi2,+lzcnt";
-    assert!(tuned.opt_args.iter().any(|s| s == flag));
-    assert!(tuned.llc_args.iter().any(|s| s == flag));
+    assert!(tuned.opt_args.iter().any(|s| s == "-mcpu=x86-64-v3"));
+    assert!(tuned.llc_args.iter().any(|s| s == "-mcpu=x86-64-v3"));
+    assert!(tuned.llc_args.iter().any(|s| s == "-fp-contract=off"));
     assert_ne!(baseline.key(), tuned.key());
+    assert_ne!(v2.key(), tuned.key());
     assert_ne!(baseline.native_sse().key(), tuned.native_sse().key());
-    let reordered = build("sse3,ssse3,sse4.1,sse4.2,popcnt,bmi1,bmi2,lzcnt");
+    let reordered =
+        build("cmpxchg16b,sse3,ssse3,sse4.1,sse4.2,popcnt,bmi1,bmi2,lzcnt,movbe,avx,avx2,f16c,fma");
     assert_eq!(tuned.key(), reordered.key());
+
+    // Partial AVX2+FMA subset (without full v3) uses explicit -mattr= plus -fp-contract=off.
+    let partial = build("sse4.2,avx,avx2,fma,bmi2");
+    assert!(
+        partial
+            .opt_args
+            .iter()
+            .any(|s| s == "-mattr=+sse4.2,+bmi2,+avx,+avx2,+fma")
+    );
+    assert!(partial.llc_args.iter().any(|s| s == "-fp-contract=off"));
+    assert_ne!(partial.key(), tuned.key());
+
+    // 32-bit IR (including integer inline asm like rep movsl) keeps full x86-64-v3.
+    let rep_ir = br#"call { ptr, ptr, i64 } asm sideeffect "rep movsl", "={di},={si},={cx}"(ptr %a, ptr %b, i64 %c)"#;
+    assert!(tuned.for_module(rep_ir).is_none());
+
+    // 64-bit modules with legacy non-VEX SSE inline asm strip VEX features to avoid
+    // AVX-SSE transition stalls, in both llc and ThinLTO configurations.
+    let legacy_sse_ir = br#"%r = call double asm "addsd $2, $0", "=x,0,x"(double %a, double %b)"#;
+    let stripped_flag =
+        "-mattr=+cx16,+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt,+bmi,+bmi2,+lzcnt,+movbe";
+    let legacy_llc = tuned.for_module(legacy_sse_ir).unwrap();
+    assert!(legacy_llc.opt_args.iter().any(|s| s == stripped_flag));
+    assert!(legacy_llc.llc_args.iter().any(|s| s == stripped_flag));
+    assert!(!legacy_llc.llc_args.iter().any(|s| s == "-fp-contract=off"));
+    assert_ne!(legacy_llc.key(), tuned.key());
+
+    let mut thin_v3 = tuned.clone();
+    thin_v3.enable_thinlto();
+    let legacy_thin = thin_v3.for_module(legacy_sse_ir).unwrap();
+    assert!(legacy_thin.opt_args.iter().any(|s| s == stripped_flag));
+    assert!(legacy_thin.llc_args.is_empty());
+    assert_ne!(legacy_thin.key(), thin_v3.key());
+    assert!(v2.for_module(legacy_sse_ir).is_none());
 
     // Apple Silicon ARM64 uses -mcpu=apple-m1 and normalized arm64-apple-macosx triple.
     let darwin = Config::for_target("aarch64-apple-darwin", "", String::new());
@@ -216,6 +260,154 @@ fn cargo_features_select_and_key_x86_64_objects() {
     let wasm =
         |features| Config::for_target("wasm32-unknown-unknown", features, String::new()).key();
     assert_eq!(wasm(features), wasm(""));
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+#[test]
+fn x86_64_v3_avoids_fma_contraction_and_uses_v3_isa() {
+    use std::{fs, path::Path, process::Command};
+
+    let run = |cmd: &mut Command| {
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{cmd:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let target = "x86_64-unknown-linux-gnu";
+    let root = run(Command::new("rustc").args(["--print", "sysroot"]));
+    let bin = Path::new(root.trim())
+        .join("lib/rustlib")
+        .join(target)
+        .join("bin");
+    if !bin.join("opt").is_file() || !bin.join("llvm-objdump").is_file() {
+        eprintln!("x86-64-v3 disassembly test requires rustup llvm-tools");
+        return;
+    }
+    let d = scratch("x86-64-v3");
+    let out = d.join("out");
+    let ir = d.join("ir");
+    fs::create_dir(&out).unwrap();
+    fs::create_dir(&ir).unwrap();
+    fs::write(
+        ir.join("t_1000.ll"),
+        r#"
+declare double @llvm.fma.f64(double, double, double)
+declare double @llvm.roundeven.f64(double)
+declare i32 @llvm.cttz.i32(i32, i1)
+declare i32 @llvm.ctpop.i32(i32)
+
+define dso_local double @mul_add(double %a, double %b, double %c) {
+  %m = fmul double %a, %b
+  %r = fadd double %m, %c
+  ret double %r
+}
+
+define dso_local double @explicit_fma(double %a, double %b, double %c) {
+  %r = call double @llvm.fma.f64(double %a, double %b, double %c)
+  ret double %r
+}
+
+define dso_local double @round_test(double %a) {
+  %r = call double @llvm.roundeven.f64(double %a)
+  ret double %r
+}
+
+define dso_local i32 @bitops(i32 %a, i32 %b) {
+  %s = lshr i32 %a, %b
+  %c = call i32 @llvm.cttz.i32(i32 %s, i1 false)
+  %p = call i32 @llvm.ctpop.i32(i32 %a)
+  %r = add i32 %c, %p
+  ret i32 %r
+}
+
+define dso_local i32 @vec_cmp(ptr %px, ptr %py) {
+  %vx = load <32 x i8>, ptr %px, align 1
+  %vy = load <32 x i8>, ptr %py, align 1
+  %eq = icmp eq <32 x i8> %vx, %vy
+  %bits = bitcast <32 x i1> %eq to i32
+  %cnt = call i32 @llvm.cttz.i32(i32 %bits, i1 false)
+  ret i32 %cnt
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ir.join("t_2000.ll"),
+        r#"
+define dso_local double @legacy_sse(double %a, double %b, double %c) {
+  %m = fmul double %a, %b
+  %r = call double asm "addsd $2, $0", "=x,0,x"(double %m, double %c)
+  ret double %r
+}
+"#,
+    )
+    .unwrap();
+    let script = d.join("build");
+    run(Command::new("rustc")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["--edition=2024", "src/codegen/tcir_build.rs", "-o"])
+        .arg(&script));
+    let v3_features = "avx,avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,sse,sse2,sse3,sse4.1,sse4.2,ssse3,xsave";
+    for thin in [false, true] {
+        let mut cmd = Command::new(&script);
+        cmd.env("CARGO_MANIFEST_DIR", &d)
+            .env("CARGO_PKG_NAME", "v3test")
+            .env("TARGET", target)
+            .env("OUT_DIR", &out)
+            .env("TCIR_LLVM_BIN", &bin)
+            .env("CARGO_CFG_TARGET_FEATURE", v3_features)
+            .env("TCIR_CACHE", "0")
+            .env("TCIR_LLC_JOBS", "1")
+            .env("TCIR_THINLTO", if thin { "1" } else { "0" })
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("TCIR_EXTRA_LLC");
+        run(&mut cmd);
+        let dis = run(Command::new(bin.join("llvm-objdump"))
+            .args(["-d"])
+            .arg(out.join("libtcir_v3test.a")));
+        let body = |name: &str| {
+            let start = dis
+                .find(&format!("<{name}>:"))
+                .unwrap_or_else(|| panic!("missing {name} (thin={thin}):\n{dis}"));
+            let rest = &dis[start..];
+            let end = rest[1..].find("\n\n").map_or(rest.len(), |i| i + 1);
+            &rest[..end]
+        };
+        let ma = body("mul_add");
+        assert!(
+            ma.contains("vmulsd") && ma.contains("vaddsd") && !ma.contains("vfmadd"),
+            "mul_add must not contract FMA (thin={thin}):\n{ma}"
+        );
+        let ef = body("explicit_fma");
+        assert!(
+            ef.contains("vfmadd"),
+            "explicit @llvm.fma.f64 should use vfmadd (thin={thin}):\n{ef}"
+        );
+        let rt = body("round_test");
+        assert!(
+            rt.contains("vroundsd"),
+            "roundeven should use vroundsd (thin={thin}):\n{rt}"
+        );
+        let bo = body("bitops");
+        assert!(
+            bo.contains("shrx") && bo.contains("tzcnt") && bo.contains("popcnt"),
+            "bitops should use BMI1/BMI2/POPCNT (thin={thin}):\n{bo}"
+        );
+        let vc = body("vec_cmp");
+        assert!(
+            vc.contains("vpcmpeqb") && vc.contains("vpmovmskb") && vc.contains("vzeroupper"),
+            "vec_cmp should use 256-bit AVX2 (thin={thin}):\n{vc}"
+        );
+        let ls = body("legacy_sse");
+        assert!(
+            ls.contains("mulsd") && ls.contains("addsd") && !ls.contains("vmulsd"),
+            "legacy SSE asm module must stay 128-bit SSE (thin={thin}):\n{ls}"
+        );
+    }
+    fs::remove_dir_all(&d).unwrap();
 }
 
 #[test]

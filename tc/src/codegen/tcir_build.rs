@@ -3,8 +3,9 @@
 // The generated crate's build.rs: compiles each `ir/t_<entry>.ll` (one function per module) with
 // rustup's llvm-tools (`opt | llc -O2`; TCIR_LLVM_BIN=<dir> to use others) for $TARGET, in
 // parallel (NUM_JOBS, or TCIR_LLC_JOBS), and links the objects as a static library.
-// For x86-64, Rust target features selected at build time (e.g. -Ctarget-cpu=x86-64-v2)
-// also enable SSE4 rounding, and integer bit operations.
+// For x86-64, Rust target features selected at build time (e.g. -Ctarget-cpu=x86-64-v3)
+// also enable SSE4 rounding, integer bit operations (BMI1/BMI2/POPCNT/LZCNT/MOVBE),
+// and AVX/AVX2/F16C/FMA with strict IEEE rounding (-fp-contract=off).
 //
 // Parallel ThinLTO is the default on Linux ELF and wasm32 targets: opt caches per-module bitcode
 // with a ThinLTO summary, and lld runs a parallel ThinLTO partial link (`-r --lto-O2`) over this
@@ -49,6 +50,85 @@ use std::time::{Duration, Instant, SystemTime};
 const FORMAT: &[u8] = b"tcir-obj 9";
 
 const X86_FIXUP: &str = "-fixup-byte-word-insts=false";
+const X86_NO_FMA_CONTRACT: &str = "-fp-contract=off";
+
+/// Rust `CARGO_CFG_TARGET_FEATURE` names forwarded to LLVM on x86-64, in a stable order for
+/// the object cache key, mapped to LLVM `-mattr` spellings. Covers x86-64-v2 and x86-64-v3
+/// (CMPXCHG16B, SSE3..SSE4.2, POPCNT, BMI1/BMI2, LZCNT, MOVBE, AVX, AVX2, F16C, FMA).
+/// Baseline x86-64 (`fxsr,sse,sse2`) matches none of these and stays unspecialized.
+const X86_64_FEATURES: &[(&str, &str)] = &[
+    ("cmpxchg16b", "cx16"),
+    ("sse3", "sse3"),
+    ("ssse3", "ssse3"),
+    ("sse4.1", "sse4.1"),
+    ("sse4.2", "sse4.2"),
+    ("popcnt", "popcnt"),
+    ("bmi1", "bmi"),
+    ("bmi2", "bmi2"),
+    ("lzcnt", "lzcnt"),
+    ("movbe", "movbe"),
+    ("avx", "avx"),
+    ("avx2", "avx2"),
+    ("f16c", "f16c"),
+    ("fma", "fma"),
+];
+
+/// VEX-encoded x86-64 features stripped on modules containing legacy non-VEX SSE inline asm
+/// (64-bit `llvm_long.rs`) to avoid AVX-SSE transition stalls.
+const X86_64_VEX_LLVM: &[&str] = &["+avx", "+avx2", "+f16c", "+fma"];
+
+/// Full x86-64-v3 minus VEX/FMA extensions, used when downgrading `-mcpu=x86-64-v3` on a
+/// 64-bit module with legacy non-VEX SSE inline assembly.
+const X86_64_V3_NO_VEX_MATTR: &str =
+    "-mattr=+cx16,+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt,+bmi,+bmi2,+lzcnt,+movbe";
+
+fn has_legacy_sse_asm(ir: &str) -> bool {
+    ir.contains(" asm \"")
+        && [
+            "asm \"addss ",
+            "asm \"subss ",
+            "asm \"mulss ",
+            "asm \"divss ",
+            "asm \"sqrtss ",
+            "asm \"addsd ",
+            "asm \"subsd ",
+            "asm \"mulsd ",
+            "asm \"divsd ",
+            "asm \"sqrtsd ",
+            "asm \"addps ",
+            "asm \"subps ",
+            "asm \"mulps ",
+            "asm \"divps ",
+            "asm \"sqrtps ",
+            "asm \"addpd ",
+            "asm \"subpd ",
+            "asm \"mulpd ",
+            "asm \"divpd ",
+            "asm \"sqrtpd ",
+        ]
+        .iter()
+        .any(|p| ir.contains(p))
+}
+
+fn strip_vex_mattr(args: &mut Vec<String>) {
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(rest) = args[i].strip_prefix("-mattr=") {
+            let kept: Vec<&str> = rest
+                .split(',')
+                .filter(|f| !X86_64_VEX_LLVM.contains(f))
+                .collect();
+            if kept.len() != rest.split(',').count() {
+                if kept.is_empty() {
+                    args.remove(i);
+                    continue;
+                }
+                args[i] = format!("-mattr={}", kept.join(","));
+            }
+        }
+        i += 1;
+    }
+}
 
 fn is_x86(target: &str) -> bool {
     matches!(
@@ -563,21 +643,33 @@ impl Config {
         }
         if target.starts_with("x86_64-") {
             // Use the deployment target exposed by Cargo, even for local builds.
-            // Keep a stable order for the cache. Only pass known LLVM spellings
-            // and stay with 128-bit SSE alongside the ordered SSE inline asm.
+            // Keep a stable order for the cache and only pass known LLVM spellings.
+            // 32-bit IR uses pure LLVM FP ops (no legacy SSE inline asm); modules with
+            // legacy SSE inline asm (64-bit llvm_long.rs) drop VEX features in `for_module`.
             let mut attrs = Vec::new();
-            for name in [
-                "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "bmi1", "bmi2", "lzcnt",
-            ] {
-                if features.split(',').any(|f| f == name) {
-                    let llvm = if name == "bmi1" { "bmi" } else { name };
-                    attrs.push(format!("+{llvm}"));
+            let mut has_fma = false;
+            for (rust_name, llvm_name) in X86_64_FEATURES {
+                if features.split(',').any(|f| f == *rust_name) {
+                    if *llvm_name == "fma" {
+                        has_fma = true;
+                    }
+                    attrs.push(format!("+{llvm_name}"));
                 }
             }
-            if !attrs.is_empty() {
+            if attrs.len() == X86_64_FEATURES.len() {
+                // Full x86-64-v3 ISA + modern Haswell/Skylake/Zen2-class tuning/scheduling.
+                opt_args.push("-mcpu=x86-64-v3".into());
+                llc_args.push("-mcpu=x86-64-v3".into());
+            } else if !attrs.is_empty() {
                 let flag = format!("-mattr={}", attrs.join(","));
                 opt_args.push(flag.clone());
                 llc_args.push(flag);
+            }
+            // Never fuse separate fmul+fadd into hardware FMA: guest x87/SSE rounding
+            // requires each operation to round independently (explicit @llvm.fma.* still
+            // lowers to vfmadd*).
+            if has_fma {
+                llc_args.push(X86_NO_FMA_CONTRACT.into());
             }
         } else if darwin_arm64 {
             // Baseline Apple Silicon microarchitecture and ISA (v8.5-A, LSE, RCPC, dotprod, FP16).
@@ -653,10 +745,17 @@ impl Config {
             ]
         };
         let bounded = !self.llc_args.is_empty() && text.contains("!tc.bounded.switch ");
+        let strip_vex =
+            x86 && self.opt_args.iter().any(|a| {
+                a == "-mcpu=x86-64-v3"
+                    || a.strip_prefix("-mattr=")
+                        .is_some_and(|rest| rest.split(',').any(|f| X86_64_VEX_LLVM.contains(&f)))
+            }) && has_legacy_sse_asm(text);
         if pipeline.is_none()
             && exchange.is_none()
             && machine.iter().all(Option::is_none)
             && !bounded
+            && !strip_vex
         {
             return None;
         }
@@ -677,6 +776,16 @@ impl Config {
                 "-jump-table-density=2".into(),
                 "-max-jump-table-size=8192".into(),
             ]);
+        }
+        if strip_vex {
+            for args in [&mut cfg.opt_args, &mut cfg.llc_args] {
+                if let Some(pos) = args.iter().position(|a| a == "-mcpu=x86-64-v3") {
+                    args[pos] = X86_64_V3_NO_VEX_MATTR.into();
+                } else {
+                    strip_vex_mattr(args);
+                }
+            }
+            cfg.llc_args.retain(|a| a != X86_NO_FMA_CONTRACT);
         }
         Some(cfg)
     }
@@ -1084,6 +1193,7 @@ fn partial_link(
         .arg(format!("--thinlto-jobs={threads}"));
     if is_x86(target) {
         lld.arg(format!("--mllvm={X86_FIXUP}"));
+        lld.arg(format!("--mllvm={X86_NO_FMA_CONTRACT}"));
     }
     if wasm && wasm_bodies {
         lld.arg("--mllvm=-target-abi=experimental-mv");
