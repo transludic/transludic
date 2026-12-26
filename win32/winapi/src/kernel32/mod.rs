@@ -447,6 +447,10 @@ mod tests_valloc_fileview;
 #[cfg(test)]
 mod tests_veh;
 #[cfg(test)]
+mod tests_view_set_back;
+#[cfg(test)]
+pub(crate) mod tests_view_sizes;
+#[cfg(test)]
 mod tests_virtual_views;
 #[cfg(test)]
 mod tests_volguid;

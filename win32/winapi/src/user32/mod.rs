@@ -24,6 +24,8 @@ mod tests_dce;
 mod tests_dce_layout;
 #[cfg(test)]
 mod tests_dce_review;
+#[cfg(test)]
+mod tests_file_cursor_use;
 pub use dce::*;
 mod dde;
 mod dialog;

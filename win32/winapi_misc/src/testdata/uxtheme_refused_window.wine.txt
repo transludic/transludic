@@ -1,0 +1,4 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7AE20000: builtin
+# uxtheme: build_module Loaded L"C:\\windows\\system32\\uxtheme.dll" at 7AD20000: builtin
+WM_CREATE -1: enable 00000000 on 1; window 0 on afterwards 0

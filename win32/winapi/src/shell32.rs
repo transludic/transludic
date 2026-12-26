@@ -1506,6 +1506,10 @@ mod csidl_tests;
 mod extra_tests;
 
 #[cfg(test)]
+#[path = "shell32_program_search_tests.rs"]
+mod program_search_tests;
+
+#[cfg(test)]
 mod folder_tests {
     use super::*;
 

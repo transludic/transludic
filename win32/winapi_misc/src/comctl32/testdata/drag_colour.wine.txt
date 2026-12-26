@@ -1,0 +1,8 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 79FF0000: builtin
+# comctl32: build_module Loaded L"C:\\windows\\system32\\comctl32.dll" at 7AAA0000: builtin
+begin 1
+begun: a list colour ffffffff 16x16 count 1 at 0,0 hot 4,5
+ended: NULL at -1,-1 hot -1,-1
+begin 1
+begun without a colour: a list colour ffffffff 16x16 count 1 at 0,0 hot 0,0

@@ -947,3 +947,7 @@ mod tests;
 #[cfg(test)]
 #[path = "uxtheme_dialog_tests.rs"]
 mod tests_dialog;
+
+#[cfg(test)]
+#[path = "uxtheme_refused_window_tests.rs"]
+mod tests_refused_window;
