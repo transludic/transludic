@@ -222,6 +222,13 @@ fn load_cursor_from_file(name: &str) -> HCURSOR {
         log::warn!("LoadCursorFromFile({name:?}): not a cursor");
         return 0;
     }
+    // (Said here because CopyImage itself fails without a line; "differs", as a program that never
+    // copies the cursor this way loses nothing.)
+    crate::faked::faked!(
+        kind: "differs",
+        "user32",
+        "LoadCursorFromFile: CopyImage doesn't take the cursor (NULL, ERROR_INVALID_CURSOR_HANDLE), only CopyIcon copies it"
+    );
     next_handle()
 }
 
