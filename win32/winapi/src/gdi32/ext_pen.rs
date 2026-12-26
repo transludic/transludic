@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! ExtCreatePen, and the pattern of a pen made with a BS_PATTERN or BS_DIBPATTERN(PT) brush:
+//! ExtCreatePen, and the pattern of a pen made with a BS_PATTERN(8X8) or BS_DIBPATTERN(PT) brush:
 //! copied when the pen is made, so the program may delete the bitmap or free the DIB.
 // provenance-default: clean learn.microsoft.com ExtCreatePen, LOGBRUSH; Wine dlls/gdi32/tests/pen.c test_brush_pens
 
@@ -13,6 +13,7 @@ use super::{HGDIOBJ, HPEN, Object, pattern::Pattern};
 const BS_PATTERN: u32 = 3;
 const BS_DIBPATTERN: u32 = 5;
 const BS_DIBPATTERNPT: u32 = 6;
+const BS_PATTERN8X8: u32 = 7;
 /// sizeof(LOGBRUSH): lbStyle, lbColor, lbHatch.
 const LOGBRUSH_SIZE: usize = 12;
 
@@ -43,7 +44,7 @@ fn logbrush(mem: &runtime::Memory, at: u32) -> Option<[u32; 3]> {
 
 fn read_pattern(ctx: &mut Context, [style, color, hatch]: [u32; 3]) -> Option<Pattern> {
     match style {
-        BS_PATTERN => {
+        BS_PATTERN | BS_PATTERN8X8 => {
             let object = HGDIOBJ::from_raw(hatch);
             let bitmap = match super::lock().objects.get(object) {
                 Some(Object::Bitmap(b)) => b.clone(),
@@ -79,7 +80,10 @@ pub fn ExtCreatePen(
         return pen;
     }
     if let Some(brush) = logbrush(&ctx.memory, plbrush)
-        && matches!(brush[0], BS_PATTERN | BS_DIBPATTERN | BS_DIBPATTERNPT)
+        && matches!(
+            brush[0],
+            BS_PATTERN | BS_PATTERN8X8 | BS_DIBPATTERN | BS_DIBPATTERNPT
+        )
     {
         if let Some(pattern) = read_pattern(ctx, brush) {
             patterns().insert(pen.to_raw(), Arc::new(pattern));
