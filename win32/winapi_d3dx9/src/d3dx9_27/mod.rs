@@ -734,7 +734,7 @@ pub fn D3DXCreateTexture(
     };
     // A level count of 0 asks for the whole chain, unless the texture makes its own.
     let chain = if levels == 0 && Usage & texture::D3DUSAGE_AUTOGENMIPMAP == 0 {
-        32 - w.max(h).leading_zeros()
+        32u32.saturating_sub(w.max(h).leading_zeros())
     } else {
         levels
     };
