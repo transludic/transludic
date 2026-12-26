@@ -1707,6 +1707,112 @@ fn body_dataflow_const_bin_and_zeros_survive_call() {
     }
 }
 
+/// Red Alert's timer check (50bc6c, issue 3457): the address of the timer's start is a constant in
+/// ecx across the call that reads the clock, which leaves ecx alone, and is then the base of a
+/// load. Lost there, the start came from address 1 and the time was always up. `one_way`: only the
+/// call leads to the load; `two_ways`: the clock may be missing, as in the game.
+#[test]
+fn body_dataflow_const_is_a_load_s_address_after_a_call() {
+    const TIMER: u32 = DATA + 0x40;
+    const CLOCK: u32 = DATA + 0x80;
+    const CLOCK_AT: u32 = DATA + 0x20;
+    let _serial = crate::tests_exec::serial();
+    let one_way = b(|a| {
+        a.mov(ecx, TIMER)?;
+        a.mov(eax, dword_ptr(CLOCK_AT))?;
+        a.call(at(1) as u64)?;
+        a.sub(eax, dword_ptr(ecx + 1))?;
+        a.xor(ecx, ecx)?;
+        a.ret()
+    });
+    let two_ways = b(|a| {
+        let mut call = a.create_label();
+        let mut read = a.create_label();
+        a.mov(edx, dword_ptr(CLOCK_AT))?;
+        a.mov(ecx, TIMER)?;
+        a.test(edx, edx)?;
+        a.jne(call)?;
+        a.xor(eax, eax)?;
+        a.jmp(read)?;
+        a.set_label(&mut call)?;
+        a.mov(eax, edx)?;
+        a.call(at(1) as u64)?;
+        a.set_label(&mut read)?;
+        a.sub(eax, dword_ptr(ecx + 1))?;
+        a.xor(ecx, ecx)?;
+        a.ret()
+    });
+    for (name, caller) in [("one_way", one_way), ("two_ways", two_ways)] {
+        // 5a2d70, instruction by instruction.
+        let clock = b(|a| {
+            a.push(ebp)?;
+            a.mov(ebp, esp)?;
+            a.sub(esp, 4)?;
+            a.mov(dword_ptr(ebp - 4), eax)?;
+            a.mov(eax, dword_ptr(ebp - 4))?;
+            a.mov(eax, dword_ptr(eax + 0xc))?;
+            a.mov(esp, ebp)?;
+            a.pop(ebp)?;
+            a.ret()
+        });
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
+        let regions = vec![
+            install_leaf(&mut ctx, at(0), caller),
+            install_leaf(&mut ctx, at(1), clock),
+        ];
+        let bodies = facts_with_regs(&regions);
+        let site = (at(0), {
+            let call = regions[0].blocks.iter().find_map(|b| match b.ops.last() {
+                Some(crate::ir::Op::Call(c)) => Some(c.exit.at),
+                _ => None,
+            });
+            call.unwrap()
+        });
+        // Every register is live at a site without a mask.
+        let live = |masks: &std::collections::BTreeMap<(u32, u32), u8>| {
+            masks.get(&site).copied().unwrap_or(0xff)
+        };
+        let (to_call, after) = (live(&bodies.call_regs), live(&bodies.cont_regs));
+        let mut l = link_regions(
+            &format!("body_const_address_{name}"),
+            ctx,
+            &regions,
+            &BTreeSet::new(),
+            |pc| pc,
+            |plan| {
+                plan.bodies = bodies;
+                plan.return_flags([at(0)].into_iter().collect());
+                plan.read_flags(BTreeSet::new());
+            },
+        )
+        .expect("LLVM tools required for body_dataflow_const_is_a_load_s_address_after_a_call");
+        // Without a clock `one_way` reads the word at 0xc, and `two_ways` doesn't call.
+        for clock in [CLOCK, 0] {
+            l.run(DONE, |ctx| {
+                for (at, v) in [
+                    (CLOCK_AT, clock),
+                    (CLOCK + 0xc, 0x0012_3456),
+                    (TIMER + 1, 0x0012_3450),
+                    (1, 0x7654_3210),
+                ] {
+                    ctx.memory.bytes[at as usize..][..4].copy_from_slice(&v.to_le_bytes());
+                }
+            });
+        }
+        // The wrong value needs LLVM to choose one for the lost register, so ask the facts too.
+        let ecx_bit = 1 << 1;
+        assert_ne!(to_call & ecx_bit, 0, "{name}: ecx isn't handed to the call");
+        assert_ne!(after & ecx_bit, 0, "{name}: ecx isn't kept after the call");
+    }
+}
+
 /// Install a function at `pc` with a jump-table target list at its first instruction (`jmp [mem]`),
 /// and write the jump table's 32-bit target words into guest memory at `table_addr`.
 fn install_jump_table(
