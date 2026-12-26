@@ -98,10 +98,14 @@ fn drop_expired(jar: &mut Vec<CookieEntry>, now: i64) {
     jar.retain(|c| c.expires.is_none_or(|at| at > now));
 }
 
-/// `drop_expired` on the jar, for tests that move the clock instead of waiting.
+/// A clock for tests that move time instead of waiting: `i64::MIN` is "use the host's clock".
 #[cfg(test)]
-pub(super) fn expire_cookies(now: i64) {
-    drop_expired(&mut cookies(), now);
+static TEST_CLOCK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+
+/// Sets (`Some`) or ends (`None`) the test clock `now_secs` reads, in seconds since 1970-01-01 UTC.
+#[cfg(test)]
+pub(super) fn set_test_clock(now: Option<i64>) {
+    TEST_CLOCK.store(now.unwrap_or(i64::MIN), std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Extract `(lowercase_host, dir_path, is_https)` for WinINet cookie matching.
@@ -222,6 +226,13 @@ pub(super) fn expiry(raw: &str, now: i64) -> Expiry {
 
 /// Seconds since 1970-01-01 UTC now.
 fn now_secs() -> i64 {
+    #[cfg(test)]
+    {
+        let t = TEST_CLOCK.load(std::sync::atomic::Ordering::SeqCst);
+        if t != i64::MIN {
+            return t;
+        }
+    }
     (host::wall_clock().0 / 1000.0) as i64
 }
 

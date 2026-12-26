@@ -19,7 +19,7 @@
 //! 31 April; February has 29 days in every year, as in the runs), count as not a date.
 //!
 //! A date without a weekday, or with the full day name (`Friday, 07-Jan-39 ...`, `07 Jan 2039 ...`), is not read
-//! by the runs and so not here, although the review (finding 20) expects such dates to be accepted: the cookie is then
+//! by the runs and so not here, although the ticket's review expects such dates to be accepted: the cookie is then
 //! treated as expired, as the runs treat it. If a game needs those forms the reader has to be widened on
 //! purpose, with a test row that says why.
 //!

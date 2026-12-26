@@ -417,7 +417,7 @@ mod dp {
 
     /// No group exists. Group 0 is DPERR_INVALIDPLAYER, as Wine answers it (ticket 1094: Wine
     /// returns 0x88770096 for `DestroyGroup(0)`, not DPERR_INVALIDGROUP); any other id is
-    /// DPERR_INVALIDGROUP (see `no_group`). The review of this ticket (finding 21) says a non-zero id
+    /// DPERR_INVALIDGROUP (see `no_group`). The ticket's review says a non-zero id
     /// that names no group also gets 0x88770096 once a session exists. Here there is never a session and
     /// no Wine run shows an answer before one, so the existing INVALIDGROUP answer stays (not run by us).
     // Wine: dlls/dplayx/dplay.c IDirectPlay4Impl_DestroyGroup, DP_IF_DestroyGroup

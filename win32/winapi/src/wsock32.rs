@@ -758,7 +758,7 @@ const WSAENOBUFS: u32 = 10055;
 /// gethostbyname answers. The hostent goes into the caller's buffer with its pointers inside
 /// it, and the reply's lParam is MAKELPARAM(bytes copied, 0); a buffer too small gets
 /// MAKELPARAM(bytes needed, WSAENOBUFS). The layout and these two replies are not compared with a
-/// Windows or Wine run (no program has needed more than them).
+/// Windows or Wine run.
 fn async_localhost(ctx: &mut Context, hWnd: u32, wMsg: u32, buf: u32, buflen: i32) -> u32 {
     let len = ASYNC_HOSTENT_LEN;
     let reply = if u32::try_from(buflen).is_ok_and(|n| n >= len) {

@@ -1,6 +1,5 @@
 //! WSAAsyncGetHostByName while the null network runs (ticket 1107): the request is answered,
-//! not refused with WSANOTINITIALISED. The expected values are the ticket's review (REVIEW1, finding
-//! 13): the reply's wParam is the request handle, its lParam is MAKELPARAM(bytes copied, error), the
+//! not refused with WSANOTINITIALISED. The expected values are the ticket's (1107): the reply's wParam is the request handle, its lParam is MAKELPARAM(bytes copied, error), the
 //! buffer holds a hostent whose pointers point into it, parts packed one after the other (42 bytes),
 //! and a buffer under 42 bytes gets WSAENOBUFS with 42 as the size needed. No Windows or Wine run was
 //! made of this call. Before a startup the reply is still WSANOTINITIALISED

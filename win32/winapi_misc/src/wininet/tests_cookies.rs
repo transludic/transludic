@@ -101,7 +101,7 @@ fn cookie_names_compare_without_case() {
 }
 
 /// A cookie whose date has passed since it was set is gone when it is read. The clock is moved, not
-/// waited for: `expire_cookies` is what a read does with the time of the read.
+/// waited for: the read checks the date against the clock (`set_test_clock`).
 #[test]
 fn an_expired_cookie_is_not_returned() {
     let mut ctx = crate::test_util::context();
@@ -114,8 +114,11 @@ fn an_expired_cookie_is_not_returned() {
     assert_eq!(get(&mut ctx, url).as_deref(), Ok("L=M"));
     // 2037-06-01 00:00:00 UTC is 2127427200 seconds after 1970; one second before it the cookie stays. The
     // other tests' cookies end in 2038 and later, so moving the clock this far does not touch them.
-    super::extra::expire_cookies(2127427199);
+    // The read itself drops the cookie once its date has passed: only the clock moves here.
+    super::extra::set_test_clock(Some(2127427199));
     assert_eq!(get(&mut ctx, url).as_deref(), Ok("L=M"));
-    super::extra::expire_cookies(2127427200);
-    assert_eq!(get(&mut ctx, url), Err(NO_MORE_ITEMS));
+    super::extra::set_test_clock(Some(2127427200));
+    let after = get(&mut ctx, url);
+    super::extra::set_test_clock(None);
+    assert_eq!(after, Err(NO_MORE_ITEMS));
 }
