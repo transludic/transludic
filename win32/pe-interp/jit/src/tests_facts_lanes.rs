@@ -489,7 +489,7 @@ fn h273_intra_frame_push_ret_keeps_vector_lanes_live() {
         a.push(G as u32)?;
         a.ret()
     })])[&F];
-    let expected = x(0, 15) | (3 << 32);
+    let expected = x(0, 15) | (3 << 32); // exit-kind-lint: ok
     assert_eq!(
         intra.sites[0].store, expected,
         "H273: intra-frame push; ret must store updated xmm0 and mm0 lanes"

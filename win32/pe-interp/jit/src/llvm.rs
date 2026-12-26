@@ -1952,6 +1952,7 @@ impl Lx<'_> {
             && self.values.is_none()
             && x.kind == EXIT_RET
             && !self.returns_flags
+            && self.r.drop_ret_flags
             && !self.writes_direction
             && !self.pointer_returns_flags
             && x.flags != 0
@@ -1962,7 +1963,10 @@ impl Lx<'_> {
             && !(x.kind == EXIT_RET && self.pointer_returns_flags))
             || (x.kind == EXIT_RET
                 && !self.returns_flags
-                && (x.flags == 0 || intra_ret_portable || wild_ret_flags_portable))
+                && (!self.r.drop_ret_flags
+                    || x.flags == 0
+                    || intra_ret_portable
+                    || wild_ret_flags_portable))
         {
             self.commit_masked(&x.state, !(1 << P_FLAGS));
             intra_needs_flags = true;
@@ -7631,6 +7635,7 @@ fn emit_with<'a>(
         && !r.real
         && values.is_none()
         && !fn_returns_flags
+        && r.drop_ret_flags
         && r.blocks.iter().any(|b| {
             matches!(
                 b.ops.last(),

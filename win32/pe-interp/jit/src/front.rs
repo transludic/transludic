@@ -7566,6 +7566,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
         rep_loops: Vec::new(),
         hooked: false,
         unknown_esp_rets: tail_jumps.unknown_esp_rets,
+        drop_ret_flags: !f.returns_flags,
     };
     let mut st = Stats::default();
     // The IR blocks within guest blocks (site versions, and the code after such a site), which

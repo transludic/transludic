@@ -1298,7 +1298,7 @@ impl Lx<'_> {
                 self.jump(&regs, &flags, EXIT_CHUNK, &pc, to, x.flags != 0, None)
             }
             EXIT_RET => {
-                let store_wild_flags = !self.returns_flags && x.flags != 0;
+                let store_wild_flags = !self.returns_flags && self.r.drop_ret_flags && x.flags != 0;
                 if self.returns_flags
                     && (x.flags != 0 || self.writes_direction || self.pointer_returns_flags)
                 {
