@@ -3,7 +3,7 @@
 //!
 //! Written from the rows of Wine's test tables (dlls/shlwapi/tests/url.c, dlls/wininet/tests/url.c and
 //! internet.c; kept in tests_canon_rows.rs) and from runs of the probes tools/wineprobe/wininet_canon*.c
-//! under Wine 12.0-rc1, whose output (canon_probe.wine.txt, about 7000 rows) tests_canon_probe.rs replays.
+//! under Wine 12.0-rc1, whose output (canon_probe.wine.txt, about 9700 rows) tests_canon_probe.rs replays.
 //! No documentation page was read for it.
 //!
 //! A URL is split into scheme, authority, path and extra information (query and fragment). What each step

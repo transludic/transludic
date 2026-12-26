@@ -272,8 +272,9 @@ pub(super) fn is_scheme_char(u: u16) -> bool {
 /// InternetCanonicalizeUrlW: the canonical form of a URL (trimmed, `.` and `..` segments removed,
 /// `file:` and DOS paths in WinINet's form), optionally decoded, then escaped (`canon.rs`).
 // Wine: dlls/wininet/tests/internet.c test_InternetCanonicalizeUrlA (buffer sizes, NULL arguments),
-// dlls/wininet/tests/url.c InternetCanonicalizeUrl_test (flags). An empty URL succeeds and leaves
-// the length alone, a URL of only spaces gives length 0: Wine run in wininet_canon.wine.txt, rows `E`.
+// dlls/wininet/tests/url.c InternetCanonicalizeUrl_test (flags). An empty URL succeeds, leaves
+// the length alone and writes one NUL to the buffer; a URL of only spaces gives length 0 (Wine runs:
+// canon_probe.wine.txt rows `E`, wininet_empty.wine.txt).
 #[win32_derive::dllexport]
 pub fn InternetCanonicalizeUrlW(
     ctx: &mut Context,
@@ -302,7 +303,13 @@ pub fn InternetCanonicalizeUrlW(
     };
 
     if raw.is_empty() {
-        // Nothing to canonicalize: TRUE, and neither the buffer nor the length is touched.
+        // Nothing to canonicalize: TRUE, the length is left as it was and the buffer gets one NUL
+        // (wininet_empty.wine.txt: rows `X empty`, every flag set, lengths 1, 16 and 100).
+        if !write_wstr(ctx, lpszBuffer, &[]) {
+            crate::guest::bad_pointer("InternetCanonicalizeUrlW", lpszBuffer);
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
         return true;
     }
     let rewritten = super::canon::canonicalize(&raw, dwFlags & ICU_NO_META != 0);
