@@ -157,8 +157,8 @@ impl DirectDraw {
         } else {
             let _ = EXCLUSIVE_DDRAW.compare_exchange(self.generation, 0, Relaxed, Relaxed);
         }
-        crate::gamma::set_fullscreen(
-            crate::gamma::Owner::Ddraw(self.generation),
+        crate::user32::gamma::set_fullscreen(
+            crate::user32::gamma::Owner::Ddraw(self.generation),
             flags & 0x10 != 0,
         );
         // Before the program has a host window (Halo asks for DDSCL_NORMAL with no window, to
@@ -2371,7 +2371,7 @@ pub fn another_exclusive(this: u32) -> bool {
 /// SetCooperativeLevel(NULL, DDSCL_NORMAL) clears exclusive_ddraw if it was this object).
 fn drop_exclusive(generation: u64) {
     let _ = EXCLUSIVE_DDRAW.compare_exchange(generation, 0, Relaxed, Relaxed);
-    crate::gamma::forget(crate::gamma::Owner::Ddraw(generation));
+    crate::user32::gamma::forget(crate::user32::gamma::Owner::Ddraw(generation));
 }
 
 /// IDirectDraw*::Release's export: ddraw_release, then the WM_DISPLAYCHANGE of a display mode

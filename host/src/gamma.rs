@@ -1,4 +1,4 @@
-//! The display's gamma ramp (`Host::set_gamma`; winapi's gamma.rs decides which program's ramp is
+//! The display's gamma ramp (`Host::set_gamma`; winapi's user32/gamma.rs decides which program's ramp is
 //! in force): a table a display looks each channel's level up in as it scans the finished frame
 //! out. The frame itself keeps its levels.
 // provenance: clean (Microsoft's documentation of SetDeviceGammaRamp's ramp format)

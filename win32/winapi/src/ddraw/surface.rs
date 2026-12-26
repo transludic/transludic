@@ -2151,7 +2151,7 @@ fn delete_attached_surface_inner(ctx: &mut Context, this: u32, attach: u32) -> D
 }
 
 /// IDirectDrawGammaControl::GetGammaRamp: the ramp of a primary surface, which is its DirectDraw
-/// object's (gamma.rs; the identity until SetGammaRamp). NULL is DDERR_INVALIDPARAMS; another
+/// object's (user32/gamma.rs; the identity until SetGammaRamp). NULL is DDERR_INVALIDPARAMS; another
 /// surface has none to give (DD_OK, nothing written).
 /// https://learn.microsoft.com/en-us/windows/win32/api/ddraw/nf-ddraw-idirectdrawgammacontrol-getgammaramp
 // Header: ddraw.h
@@ -2164,8 +2164,8 @@ pub fn get_gamma_ramp(ctx: &mut Context, this: u32, ramp: u32) -> DD {
     if !caps_has(&s, DDSCAPS::PRIMARYSURFACE) {
         return DD::OK;
     }
-    let words = crate::gamma::get(crate::gamma::Owner::Ddraw(s.ddraw_generation));
-    if !crate::gamma::write(&mut ctx.memory, ramp, &words) {
+    let words = crate::user32::gamma::get(crate::user32::gamma::Owner::Ddraw(s.ddraw_generation));
+    if !crate::user32::gamma::write(&mut ctx.memory, ramp, &words) {
         crate::guest::bad_pointer("IDirectDrawGammaControl::GetGammaRamp", ramp);
         return DD::ERR_INVALIDPARAMS;
     }
@@ -2173,7 +2173,7 @@ pub fn get_gamma_ramp(ctx: &mut Context, this: u32, ramp: u32) -> DD {
 }
 
 /// IDirectDrawGammaControl::SetGammaRamp: "Sets the red, green, and blue gamma ramps for the
-/// primary surface", in force while its DirectDraw object has exclusive mode (gamma.rs). NULL is
+/// primary surface", in force while its DirectDraw object has exclusive mode (user32/gamma.rs). NULL is
 /// DDERR_INVALIDPARAMS; another surface's is ignored (DD_OK).
 /// https://learn.microsoft.com/en-us/windows/win32/api/ddraw/nf-ddraw-idirectdrawgammacontrol-setgammaramp
 // Header: ddraw.h
@@ -2186,11 +2186,14 @@ pub fn set_gamma_ramp(ctx: &mut Context, this: u32, ramp: u32) -> DD {
     if !caps_has(&s, DDSCAPS::PRIMARYSURFACE) {
         return DD::OK;
     }
-    let Some(words) = crate::gamma::read(&ctx.memory, ramp) else {
+    let Some(words) = crate::user32::gamma::read(&ctx.memory, ramp) else {
         crate::guest::bad_pointer("IDirectDrawGammaControl::SetGammaRamp", ramp);
         return DD::ERR_INVALIDPARAMS;
     };
-    crate::gamma::set(crate::gamma::Owner::Ddraw(s.ddraw_generation), words);
+    crate::user32::gamma::set(
+        crate::user32::gamma::Owner::Ddraw(s.ddraw_generation),
+        words,
+    );
     DD::OK
 }
 

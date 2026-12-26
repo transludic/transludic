@@ -6129,10 +6129,10 @@ pub mod IDirect3DDevice9 {
     /// void (UINT iSwapChain; DWORD Flags; const D3DGAMMARAMP *pRamp)
     ///
     /// The ramp takes effect at once ("without waiting for vsync") while the device is
-    /// full-screen, and is kept until it is otherwise (gamma.rs). No return value: nothing tells
+    /// full-screen, and is kept until it is otherwise (user32/gamma.rs). No return value: nothing tells
     /// the program of a ramp that can't be used.
     /// https://learn.microsoft.com/en-us/windows/win32/api/d3d9/nf-d3d9-idirect3ddevice9-setgammaramp
-    // Header: d3d9.h
+    // Wine: include/d3d9.h IDirect3DDevice9_SetGammaRamp (the public header)
     // provenance: clean (Microsoft: IDirect3DDevice9::SetGammaRamp)
     #[win32_derive::dllexport]
     pub fn SetGammaRamp(
@@ -6155,8 +6155,10 @@ pub mod IDirect3DDevice9 {
             );
             return 0;
         }
-        match crate::gamma::read(&ctx.memory, pRamp) {
-            Some(ramp) => crate::gamma::set(crate::gamma::Owner::Direct3d(this), ramp),
+        match crate::user32::gamma::read(&ctx.memory, pRamp) {
+            Some(ramp) => {
+                crate::user32::gamma::set(crate::user32::gamma::Owner::Direct3d(this), ramp)
+            }
             None => crate::guest::bad_pointer("IDirect3DDevice9::SetGammaRamp", pRamp),
         }
         0
@@ -6166,7 +6168,7 @@ pub mod IDirect3DDevice9 {
     ///
     /// The device's own ramp: what it last set, else the identity.
     /// https://learn.microsoft.com/en-us/windows/win32/api/d3d9/nf-d3d9-idirect3ddevice9-getgammaramp
-    // Header: d3d9.h
+    // Wine: include/d3d9.h IDirect3DDevice9_GetGammaRamp (the public header)
     // provenance: clean (Microsoft: IDirect3DDevice9::GetGammaRamp)
     #[win32_derive::dllexport]
     pub fn GetGammaRamp(ctx: &mut Context, this: u32, iSwapChain: u32, pRamp: u32) -> u32 {
@@ -6176,8 +6178,8 @@ pub mod IDirect3DDevice9 {
                 "trace IDirect3DDevice9::GetGammaRamp iSwapChain={iSwapChain:#x} pRamp={pRamp:#x}"
             );
         }
-        let ramp = crate::gamma::get(crate::gamma::Owner::Direct3d(this));
-        if !crate::gamma::write(&mut ctx.memory, pRamp, &ramp) {
+        let ramp = crate::user32::gamma::get(crate::user32::gamma::Owner::Direct3d(this));
+        if !crate::user32::gamma::write(&mut ctx.memory, pRamp, &ramp) {
             crate::guest::bad_pointer("IDirect3DDevice9::GetGammaRamp", pRamp);
         }
         0

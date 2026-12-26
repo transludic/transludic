@@ -59,7 +59,7 @@ fn display_dc(hdc: u32) -> bool {
     display
 }
 
-/// The ramp the screen has now, whoever set it (gamma.rs).
+/// The ramp the screen has now, whoever set it (user32/gamma.rs).
 /// https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getdevicegammaramp
 // Wine: dlls/gdi32/tests/dc.c test_gamma, test_device_caps (a printer DC refused)
 // provenance: clean (Microsoft: GetDeviceGammaRamp)
@@ -68,7 +68,8 @@ pub fn GetDeviceGammaRamp(ctx: &mut Context, hdc: u32, ramp: u32) -> bool {
     if !display_dc(hdc) {
         return false;
     }
-    let written = crate::gamma::write(&mut ctx.memory, ramp, &crate::gamma::current());
+    let written =
+        crate::user32::gamma::write(&mut ctx.memory, ramp, &crate::user32::gamma::current());
     if !written {
         crate::guest::bad_pointer("GetDeviceGammaRamp", ramp);
         crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
@@ -76,7 +77,7 @@ pub fn GetDeviceGammaRamp(ctx: &mut Context, hdc: u32, ramp: u32) -> bool {
     written
 }
 
-/// The screen's ramp from now on, for programs in a window too (gamma.rs). A ramp that would make
+/// The screen's ramp from now on, for programs in a window too (user32/gamma.rs). A ramp that would make
 /// the screen unreadable is refused: FALSE, the one before kept, as Windows did when these games
 /// shipped (today's "fails silently (that is, it returns TRUE, but it doesn't set your ramp)").
 /// https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setdevicegammaramp
@@ -87,14 +88,14 @@ pub fn SetDeviceGammaRamp(ctx: &mut Context, hdc: u32, ramp: u32) -> bool {
     if !display_dc(hdc) {
         return false;
     }
-    let Some(new) = crate::gamma::read(&ctx.memory, ramp) else {
+    let Some(new) = crate::user32::gamma::read(&ctx.memory, ramp) else {
         crate::guest::bad_pointer("SetDeviceGammaRamp", ramp);
         crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return false;
     };
-    let readable = crate::gamma::readable(&new);
+    let readable = crate::user32::gamma::readable(&new);
     if readable {
-        crate::gamma::set_desktop(new);
+        crate::user32::gamma::set_desktop(new);
     } else {
         log::warn!(
             "SetDeviceGammaRamp: a ramp too far from the identity is refused, as on Windows"

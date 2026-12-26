@@ -1,5 +1,5 @@
 /** The display's gamma ramp (SetDeviceGammaRamp, Direct3D's and DirectDraw's SetGammaRamp;
- * win32/winapi/src/gamma.rs), applied to the finished frame as a display does at scan-out: each
+ * win32/winapi/src/user32/gamma.rs), applied to the finished frame as a display does at scan-out: each
  * channel's 8-bit level is looked up in a table as the frame goes to the canvas. The frame itself
  * keeps its levels, so what the program reads back is what it drew.
  *

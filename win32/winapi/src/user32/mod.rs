@@ -38,6 +38,7 @@ mod edit;
 mod extra;
 mod frame_control;
 pub(crate) mod fullscreen;
+pub mod gamma;
 #[cfg(test)]
 mod host_focus_tests;
 mod mfc;
@@ -49,6 +50,8 @@ mod tests_controls_review;
 mod tests_edit;
 #[cfg(test)]
 mod tests_fullscreen;
+#[cfg(test)]
+mod tests_gamma_ramp;
 #[cfg(test)]
 mod tests_registry_mode;
 #[cfg(test)]

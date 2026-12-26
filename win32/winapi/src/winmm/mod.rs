@@ -41,6 +41,8 @@ mod mci_err;
 pub use mci_err::*;
 mod mci_texts;
 mod nodev;
+#[cfg(test)]
+mod tests_do_nothing_logged;
 pub use nodev::*;
 
 #[cfg(test)]

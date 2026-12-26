@@ -8,7 +8,8 @@ mod propsheet;
 pub use propsheet::*;
 
 /// InitCommonControls, imported by ordinal.
-// Header: commctrl.h InitCommonControls (its import library names it by ordinal 17)
+// Wine: dlls/comctl32/comctl32.spec InitCommonControls (ordinal 17)
+// provenance: clean (calls InitCommonControls)
 #[win32_derive::dllexport]
 pub fn ordinal17(ctx: &mut Context) {
     InitCommonControls(ctx)
