@@ -189,8 +189,10 @@ def main():
     sites = {}  # address: mnemonic
     cpuids = collections.Counter()
     rewritten = set()
+    dos = False
     for f in files:
         text = f.read_text(errors="replace")
+        dos = dos or "regs.cs = 0x170;" in text
         for c in re.findall(r"ctx\.(cpuid(?:_sse2|64)?)\(\)", text):
             cpuids[c] += 1
         for a, what in found(GAP_CALL, GAP, text, f, "translation gaps"):
@@ -229,6 +231,9 @@ def main():
     codegen = pathlib.Path(__file__).resolve().parent / "tc/src/codegen"
     tc_src = " ".join(f.read_text(errors="replace") for f in codegen.glob("*.rs")
                       if not f.name.startswith("tests"))
+    # tc translates the names in tc_supported_dos only in a flat DOS program, whose module starts on DOS/4GW's selectors.
+    if not dos:
+        tc_src = re.sub(r"\bfn tc_supported_dos\b.*?\n\}", "", tc_src, flags=re.S)
     # (tc names the traps to leave them alone.)
     stale = {m for m in ungated if m not in TRAPS.values() and m not in ("Ud2", "Trap") and re.search(rf"\b{m}\b", tc_src)}
     print(f"1. instructions tc leaves untranslated: {sum(ops.values())} sites, {len(ops)} kinds; "

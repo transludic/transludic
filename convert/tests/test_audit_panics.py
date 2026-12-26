@@ -7,6 +7,7 @@ lgdt), cut to the lines the audit reads.
     python3 -m unittest discover -s convert/tests
 """
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -133,6 +134,21 @@ class Audit(unittest.TestCase):
         self.assertIn("2 sites, 2 kinds", out)
         self.assertRegex(out, r"\n     Int3 +1  at 0*40101b\n")
         self.assertRegex(out, r"\n     Lgdt +1  at 0*401062\n")
+
+    def test_a_name_tc_translates_only_in_dos_programs(self):
+        # The audit beside a tc of the test's own: Lgdt for DOS programs, Addps for all.
+        shutil.copy(SCRIPT, os.path.join(self.dir, "audit-panics.py"))
+        os.mkdir(os.path.join(self.dir, "convert"))
+        shutil.copy(os.path.join(os.path.dirname(HERE), "winapi_roots.py"), os.path.join(self.dir, "convert"))
+        self.write("tc/src/codegen/tcir.rs",
+                   "fn tc_supported_dos(m: Mnemonic) -> bool {\n    tc_supported(m)\n        || matches!(\n"
+                   "            m,\n            Lgdt | Lidt\n        )\n}\n\nfn next() {\n    Addps\n}\n")
+        for start, stale in (("regs.esp = 0x1000; ", ["Addps"]), ("regs.cs = 0x170; ", ["Addps", "Lgdt"])):
+            self.write("src/generated.rs", start + REFUSED)
+            r = subprocess.run([sys.executable, "-I", os.path.join(self.dir, "audit-panics.py"),
+                                os.path.join(self.dir, "src")], capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stderr), (1, ""))
+            self.assertEqual(sorted(line.split()[0] for line in r.stdout.splitlines() if "STALE" in line), stale)
 
     def test_a_gap_it_cannot_read_is_an_error(self):
         self.write("src/generated.rs", UD2 + 'translation_gap(ctx, SOMEWHERE, "00401023 ud2: x");\n')
