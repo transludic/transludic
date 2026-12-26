@@ -24,7 +24,7 @@ import { draw2d, frameBox, gameSize, setGameSize, trackDevicePixels } from "./sc
 import { hasGameFiles, hostedBeacon } from "./beacon.js";
 import { EVENTS_URL } from "./config.js";
 import { Presenter, unknownSurface } from "./present.js";
-import { setGammaTable, shownCanvas } from "./gamma.js";
+import { setGammaTable, shownCanvas, shownPixels } from "./gamma.js";
 import { isPostedFrame, Surfaces } from "./surfaces.js";
 import { DROPPED_2D, draws2d } from "./gdicanvas.js";
 import { BUILD, COVERAGE_BUILD, COVERAGE_GAMES, COVERAGE_PERCENT, D3D9_BACKENDS, DATA_BASE, exeVariant, GAMES, HOSTED, INDEX_BASE, setVariant, SHIP_CRYSIS, SHIP_DUKE, SHIP_RA, SHIP_SC, SHIP_UT, TELEMETRY_FRAMES, TELEMETRY_URL, wasmBase } from "./config.js";
@@ -1225,8 +1225,9 @@ class Host implements exe.WasmHost {
    * (animation frames) meanwhile, and 2D frames drawn (present.ts: at most one per refresh). */
   renderStats = (globalThis as any).renderStats = { frames: 0, workerMs: 0, refreshes: 0, drawn: 0 };
 
-  /** The frame the window shows, at the game's size (globalThis.shownFrame, for test harnesses
-   * that wait for a screen or compare scalers). */
+  /** The frame the window shows, at the game's size and through the gamma ramp, whatever draws the
+   * canvas (globalThis.shownFrame, for test harnesses that wait for a screen or compare scalers,
+   * and ?remote's screenshots). */
   shownFrame = (globalThis as any).shownFrame = (): { w: number; h: number; rgba: Uint8Array | Uint8ClampedArray } | undefined => {
     if (this.glCanvas) {
       // GL or WebGPU frames: the canvas reads blank outside the task that drew it, so its frames
@@ -1236,10 +1237,11 @@ class Host implements exe.WasmHost {
       const c = this.glShown;
       return c && { w: c.width, h: c.height, rgba: c.getContext("2d")!.getImageData(0, 0, c.width, c.height).data };
     }
-    if (this.presenter) return this.presenter.readShown();
+    // (GL's and WebGPU's canvas has the ramp in it already; here the surface is read before it.)
+    if (this.presenter) return shownPixels(this.presenter.readShown());
     const s = this.shown;
     if (!s) return undefined;
-    return { w: s.width, h: s.height, rgba: s.getContext("2d")!.getImageData(0, 0, s.width, s.height).data };
+    return shownPixels({ w: s.width, h: s.height, rgba: s.getContext("2d")!.getImageData(0, 0, s.width, s.height).data });
   };
 
   /** shownFrame for GL and WebGPU: asked for, and the last frame at the game's size. */

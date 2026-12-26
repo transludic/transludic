@@ -67,6 +67,13 @@ export function applyGamma(rgba: Uint8Array | Uint8ClampedArray, t: GammaTable):
   }
 }
 
+/** A frame's pixels as the display shows them: themselves without a ramp. (They are changed in
+ * place: the caller's own copy.) */
+export function shownPixels<F extends { rgba: Uint8Array | Uint8ClampedArray }>(frame: F | undefined): F | undefined {
+  if (table && frame) applyGamma(frame.rgba, table);
+  return frame;
+}
+
 /** The 2D canvas `src` as the display shows it: itself without a ramp, else a copy in `scratch`. */
 export function shownCanvas(src: HTMLCanvasElement, scratch: HTMLCanvasElement): HTMLCanvasElement {
   if (!table) return src;
@@ -125,6 +132,8 @@ void main() { FragColor = vec4(shown(texelFetch(Frame, ivec2(gl_FragCoord.xy), 0
     const sampler = gl.getParameter(gl.SAMPLER_BINDING);
     const viewport = gl.getParameter(gl.VIEWPORT);
     const mask = gl.getParameter(gl.COLOR_WRITEMASK);
+    // Null once the context is lost, which may happen at any call (WebGL's "context lost flag").
+    if (!viewport || !mask) return;
     const on = [gl.BLEND, gl.DEPTH_TEST, gl.STENCIL_TEST, gl.CULL_FACE, gl.RASTERIZER_DISCARD, gl.SAMPLE_ALPHA_TO_COVERAGE, gl.SAMPLE_COVERAGE].filter((c) => gl.isEnabled(c));
 
     if (!this.tex || this.size[0] !== w || this.size[1] !== h) {

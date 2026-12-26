@@ -308,7 +308,9 @@ export class WebGL {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.clear(gl.DEPTH_BUFFER_BIT);
     const ramp = gammaWords();
-    if (ramp) (this.gamma ??= new GammaBlit(gl, this.log)).show(fb, w, h, ramp);
+    // (Not on a lost context, which commands may still reach before the page hears of the loss:
+    // it shows nothing, and the program and textures made there would be null for good.)
+    if (ramp && !gl.isContextLost()) (this.gamma ??= new GammaBlit(gl, this.log)).show(fb, w, h, ramp);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb);
     if (!ramp) gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fb);
