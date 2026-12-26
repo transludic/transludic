@@ -7,37 +7,164 @@ use crate::Regs64;
 use crate::codemap::{CodeMap, EnterFn, FuncEntry};
 use crate::{Cont, ContFn, Flags, FuncFn, Memory, Regs, SegOfs, fpu::FPU, mmx::MMX, segofs};
 
-/// Restores `Context::jump_depth` and `Context::jump_depth_esp` on return or unwind (H285, H300,
-/// H348, H350).
-pub(crate) struct JumpDepthGuard {
-    depth_ptr: *mut u32,
-    esp_ptr: *mut u32,
-    saved_depth: u32,
-    saved_esp: u32,
+/// Read the current native host stack pointer without forcing a frame pointer (H387).
+#[cfg(not(target_family = "wasm"))]
+#[inline(always)]
+pub fn host_sp() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let sp: usize;
+        unsafe {
+            core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        }
+        sp
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let sp: usize;
+        unsafe {
+            core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        }
+        sp
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let local = 0usize;
+        (&raw const local) as usize
+    }
 }
 
-impl JumpDepthGuard {
+/// Lowest addressable byte of the current OS thread's stack, cached once per thread (0 if
+/// unavailable on this platform).
+#[cfg(not(target_family = "wasm"))]
+fn host_stack_low_addr() -> usize {
+    thread_local! {
+        static STACK_LOW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    STACK_LOW.with(|cell| {
+        let cached = cell.get();
+        if cached != 0 {
+            return cached;
+        }
+        let lo = query_host_stack_low();
+        if lo != 0 {
+            cell.set(lo);
+        }
+        lo
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn query_host_stack_low() -> usize {
+    #[repr(C, align(8))]
+    struct PthreadAttr([u8; 128]);
+    unsafe extern "C" {
+        fn pthread_self() -> usize;
+        fn pthread_getattr_np(thread: usize, attr: *mut PthreadAttr) -> i32;
+        fn pthread_attr_getstack(
+            attr: *const PthreadAttr,
+            stackaddr: *mut *mut core::ffi::c_void,
+            stacksize: *mut usize,
+        ) -> i32;
+        fn pthread_attr_destroy(attr: *mut PthreadAttr) -> i32;
+    }
+    let mut attr = PthreadAttr([0u8; 128]);
+    let mut addr: *mut core::ffi::c_void = core::ptr::null_mut();
+    let mut size: usize = 0;
+    unsafe {
+        if pthread_getattr_np(pthread_self(), &mut attr) != 0 {
+            return 0;
+        }
+        let ok = pthread_attr_getstack(&attr, &mut addr, &mut size) == 0;
+        let _ = pthread_attr_destroy(&mut attr);
+        if ok { addr as usize } else { 0 }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn query_host_stack_low() -> usize {
+    unsafe extern "C" {
+        fn pthread_self() -> *mut core::ffi::c_void;
+        fn pthread_get_stackaddr_np(thread: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        fn pthread_get_stacksize_np(thread: *mut core::ffi::c_void) -> usize;
+    }
+    unsafe {
+        let t = pthread_self();
+        let top = pthread_get_stackaddr_np(t) as usize;
+        let size = pthread_get_stacksize_np(t);
+        top.saturating_sub(size)
+    }
+}
+
+#[cfg(windows)]
+fn query_host_stack_low() -> usize {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
+    }
+    let mut low = 0usize;
+    let mut high = 0usize;
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    low
+}
+
+#[cfg(not(any(
+    target_family = "wasm",
+    target_os = "linux",
+    target_os = "macos",
+    windows
+)))]
+fn query_host_stack_low() -> usize {
+    0
+}
+
+/// Compute a safe native host stack floor below the current host stack pointer: at most 4 MiB,
+/// capped at half of the remaining host thread stack above the thread stack's low end (or 512 KiB
+/// fallback when the OS stack bounds are unavailable). Works across 32-bit, 64-bit, DOS, fibers,
+/// stack switches, and nested callbacks without any per-call teardown (H387).
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+pub(crate) fn compute_host_stack_floor() -> u64 {
+    const MAX_HOST_STACK_BUDGET: usize = 4 << 20;
+    const FALLBACK_HOST_STACK_BUDGET: usize = 512 << 10;
+    let sp = host_sp();
+    let lo = host_stack_low_addr();
+    let budget = if lo != 0 && sp > lo {
+        MAX_HOST_STACK_BUDGET.min((sp - lo) / 2)
+    } else {
+        FALLBACK_HOST_STACK_BUDGET.min(sp / 2)
+    };
+    sp.saturating_sub(budget) as u64
+}
+
+/// Arms `Context::host_stack_floor` for a trampoline invocation (`cpu_loop_inner`,
+/// `call_seh_handler`, `call_x64`, `enter_func`) and restores the enclosing floor on exit or
+/// unwind (H387).
+pub(crate) struct HostStackFloorGuard {
+    floor_ptr: *mut u64,
+    saved_floor: u64,
+}
+
+impl HostStackFloorGuard {
     #[inline(always)]
-    pub(crate) fn reset(ctx: &mut Context) -> Self {
-        let saved_depth = ctx.jump_depth;
-        let saved_esp = ctx.jump_depth_esp;
-        ctx.jump_depth = 0;
-        ctx.jump_depth_esp = 0;
+    pub(crate) fn arm(ctx: &mut Context) -> Self {
+        let saved_floor = ctx.host_stack_floor;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            ctx.host_stack_floor = compute_host_stack_floor();
+        }
         Self {
-            depth_ptr: &raw mut ctx.jump_depth,
-            esp_ptr: &raw mut ctx.jump_depth_esp,
-            saved_depth,
-            saved_esp,
+            floor_ptr: &raw mut ctx.host_stack_floor,
+            saved_floor,
         }
     }
 }
 
-impl Drop for JumpDepthGuard {
+impl Drop for HostStackFloorGuard {
     #[inline(always)]
     fn drop(&mut self) {
         unsafe {
-            *self.depth_ptr = self.saved_depth;
-            *self.esp_ptr = self.saved_esp;
+            *self.floor_ptr = self.saved_floor;
         }
     }
 }
@@ -203,11 +330,11 @@ fn indirect_cache_keeps_block_and_function_continuations_distinct() {
 /// cache) is at the same offsets with and without the x64 feature. Rustc's own order put
 /// `cpu64` among the 16-byte-aligned fields and moved everything after it.
 ///
-/// `jump_depth` is sixteen bytes below `cpu` (`exit_kind::JUMP_DEPTH_OFF`), `ret_flags_esp` is
-/// twelve bytes below `cpu` (`exit_kind::RET_FLAGS_ESP_OFF`), `attention` is eight bytes below
-/// `cpu` (`exit_kind::ATTN_OFF`), and `depth` is the four bytes just below `cpu`
-/// (`exit_kind::DEPTH_OFF`): tc IR mode's compiled code is given `cpu`'s address and checks
-/// these words at constant negative offsets.
+/// `host_stack_floor` is twenty-four bytes below `cpu` (`exit_kind::HOST_STACK_FLOOR_OFF`,
+/// 8-byte aligned), `ret_flags_esp` is twelve bytes below `cpu` (`exit_kind::RET_FLAGS_ESP_OFF`),
+/// `attention` is eight bytes below `cpu` (`exit_kind::ATTN_OFF`), and `depth` is the four bytes
+/// just below `cpu` (`exit_kind::DEPTH_OFF`): tc IR mode's compiled code is given `cpu`'s address
+/// and checks these words at constant negative offsets.
 /// The two private fields before them put them there whatever `CPU`'s alignment is on the target.
 #[repr(C)]
 pub struct Context {
@@ -217,12 +344,15 @@ pub struct Context {
     pub memory: Memory<'static>,
     /// Nothing: the fields after it start at `CPU`'s alignment.
     _cpu_align: [CPU; 0],
-    /// Padding so `jump_depth`, `ret_flags_esp`, `attention` and `depth` end right at `cpu`.
+    /// Padding so `host_stack_floor`, `_floor_pad`, `ret_flags_esp`, `attention` and `depth` end
+    /// right at `cpu` (with `host_stack_floor` 8-byte aligned at -24 from `cpu`).
     _attn_pad: [u8; ATTN_PAD],
-    /// Nested non-tail cross-form jump counter on native unchecked rows
-    /// (`exit_kind::JUMP_DEPTH_OFF` = -16 from `cpu`). Counted separately from `depth` so
-    /// callbacks and interpreter frames do not eat into the cross-form jump nesting bound.
-    pub jump_depth: u32,
+    /// Native host stack pointer floor (`exit_kind::HOST_STACK_FLOOR_OFF` = -24 from `cpu`, H387).
+    /// Armed at trampoline / callback entry; native compiled and runtime nesting checks compare
+    /// the current host SP against this floor and unwind cleanly when below.
+    pub host_stack_floor: u64,
+    /// Padding between `host_stack_floor` (-24..-16) and `ret_flags_esp` (-12..-8).
+    _floor_pad: u32,
     /// Post-`ret` ESP written by a callee marked to return flags through a pointer/table call
     /// (at `exit_kind::RET_FLAGS_ESP_OFF` = -12 from `cpu`). Zeroed by a flag-reading pointer
     /// caller before the call and verified equal to the caller's post-call ESP on return.
@@ -276,10 +406,6 @@ pub struct Context {
     /// Target stack frame (`ebp` for `__except`, `save_esp` for C++ catch) of an in-flight
     /// exception transfer whose temporary `esp` is still on the handler stack below `target_esp`.
     pub jump_frame: u32,
-    /// Guest `esp` at the last restart of `jump_depth` (H348, H350). A nested indirect jump or
-    /// intra-frame `ret` restarts `jump_depth` only when guest `esp` is strictly lower than this
-    /// address within the same stack region; restored alongside `jump_depth` on return/unwind.
-    pub jump_depth_esp: u32,
     /// `(target_esp, stack_hi)` of the active attention callback's trampoline (`cpu_loop`),
     /// where `stack_hi` is the upper bound (`StackBase` / `stack_top`) of the stack the callback
     /// started on. Used to detect non-local jumps (`longjmp`) out of compiled code inside the
@@ -297,15 +423,16 @@ pub struct Context {
     pub cpu64: Cpu64,
 }
 
-const HEADER_BYTES: usize = 4 * std::mem::size_of::<u32>();
+const HEADER_BYTES: usize = std::mem::size_of::<u64>() + 4 * std::mem::size_of::<u32>();
 const ATTN_PAD: usize = HEADER_BYTES.next_multiple_of(std::mem::align_of::<CPU>()) - HEADER_BYTES;
 
 const _: () = {
     assert!(
-        std::mem::offset_of!(Context, jump_depth) as i64
+        std::mem::offset_of!(Context, host_stack_floor) as i64
             - std::mem::offset_of!(Context, cpu) as i64
-            == crate::exit_kind::JUMP_DEPTH_OFF
+            == crate::exit_kind::HOST_STACK_FLOOR_OFF
     );
+    assert!(std::mem::offset_of!(Context, host_stack_floor) % std::mem::align_of::<u64>() == 0);
     assert!(
         std::mem::offset_of!(Context, ret_flags_esp) as i64
             - std::mem::offset_of!(Context, cpu) as i64
@@ -852,6 +979,27 @@ impl Context {
         );
     }
 
+    /// Whether the current native host stack pointer has dropped below `host_stack_floor` (H387).
+    /// On `wasm32` (which cannot read its host stack), checks `depth >= interrupt::max_depth()`.
+    /// When called standalone outside a trampoline (`host_stack_floor == 0`), arms the floor once
+    /// so nested calls share the same budget.
+    #[inline(always)]
+    pub(crate) fn host_stack_low(&mut self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let floor = self.host_stack_floor;
+            if floor == 0 {
+                self.host_stack_floor = compute_host_stack_floor();
+                return false;
+            }
+            (host_sp() as u64) < floor
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            self.depth >= crate::interrupt::max_depth()
+        }
+    }
+
     /// A builtin (stdcall ContFn) reached by dispatch. It pops a return address and its
     /// arguments; run it against a marker return address and hand back the real one.
     /// At the depth bound it runs, unlike a translated function: it is a leaf of the guest's
@@ -861,79 +1009,6 @@ impl Context {
     /// COM method, is still interrupted: this is a guest call, its state is in the Context.
     /// So the trampoline never gets a builtin's address to call, only continuation builtins
     /// that guest code returns to (which pop nothing): `indirect32` (tests_refused.rs).
-    /// Whether `esp` and the last jump-depth restart `prev` lie in the same stack region
-    /// relative to the current TEB's `[StackLimit, StackBase]`. Switching between the thread's
-    /// TEB stack and another stack (fiber/alternate stack) returns `false` so a stack switch to
-    /// a lower address does not spuriously restart `jump_depth`. When no valid TEB bounds exist
-    /// (flat DOS, tests without TEB), returns `true` (strictly decreasing `esp` still bounds
-    /// restarts by the guest stack).
-    #[inline]
-    fn same_jump_stack(&self, prev: u32, esp: u32) -> bool {
-        let teb = self.cpu.regs.fs_base;
-        if teb >= 0x1000 {
-            let off = crate::memory::fold(teb) as usize;
-            if off
-                .checked_add(12)
-                .is_some_and(|e| e <= self.memory.bytes.len())
-            {
-                let base = self.memory.read::<u32>(teb + 0x04);
-                let limit = self.memory.read::<u32>(teb + 0x08);
-                if limit < base {
-                    let region = |sp: u32| {
-                        if sp < limit {
-                            0u8
-                        } else if sp <= base {
-                            1u8
-                        } else {
-                            2u8
-                        }
-                    };
-                    return region(prev) == region(esp);
-                }
-            }
-        }
-        true
-    }
-
-    /// Enter one nested indirect-jump or intra-frame-`ret` dispatch bounded by `limit` (H285,
-    /// H300, H348, H350).
-    ///
-    /// Restarts `jump_depth` at `1` and records `jump_depth_esp = esp` when starting a fresh
-    /// chain (`jump_depth == 0`) or when `esp` is strictly lower than the `esp` of the last
-    /// restart in the same stack region. Comparing against the last restart (not the previous
-    /// jump) ensures push/pop pairs and non-returning `call; pop; jmp` chains cannot reset
-    /// forever, while true guest recursion (including compiled register-form direct calls into
-    /// indirect tail-jump thunks) restarts naturally at each deeper frame. Returns `None` when
-    /// capped at `limit`.
-    #[inline]
-    pub(crate) fn enter_nested_jump(&mut self, limit: u32) -> Option<JumpDepthGuard> {
-        let esp = self.cpu.regs.esp;
-        let saved_depth = self.jump_depth;
-        let saved_esp = self.jump_depth_esp;
-        if saved_depth == 0
-            || (saved_esp != 0 && esp < saved_esp && self.same_jump_stack(saved_esp, esp))
-        {
-            self.jump_depth = 1;
-            self.jump_depth_esp = esp;
-            return Some(JumpDepthGuard {
-                depth_ptr: &raw mut self.jump_depth,
-                esp_ptr: &raw mut self.jump_depth_esp,
-                saved_depth,
-                saved_esp,
-            });
-        }
-        if saved_depth >= limit {
-            return None;
-        }
-        self.jump_depth = saved_depth + 1;
-        Some(JumpDepthGuard {
-            depth_ptr: &raw mut self.jump_depth,
-            esp_ptr: &raw mut self.jump_depth_esp,
-            saved_depth,
-            saved_esp,
-        })
-    }
-
     #[inline(never)]
     pub(crate) fn run_builtin(&mut self, b: ContFn, pc: u32) -> u32 {
         if self.depth >= crate::interrupt::max_depth()
@@ -1041,7 +1116,6 @@ impl Context {
             stack_top: 0,
             jumped: false,
             jump_frame: 0,
-            jump_depth_esp: 0,
             attention_esp: None,
             #[cfg(feature = "x64")]
             stack_top64: 0,
@@ -1049,7 +1123,8 @@ impl Context {
             attention_rsp: None,
             _cpu_align: [],
             _attn_pad: [0; ATTN_PAD],
-            jump_depth: 0,
+            host_stack_floor: 0,
+            _floor_pad: 0,
             ret_flags_esp: 0,
             attention: AtomicU32::new(0),
             depth: 0,

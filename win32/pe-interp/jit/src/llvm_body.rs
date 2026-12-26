@@ -27,7 +27,7 @@
 //! state holds the registers at every call.
 use super::*;
 use crate::calls::{Args, How, Leave, REGS, Row};
-use runtime::exit_kind::{ATTN_OFF, DEPTH_OFF, EXIT_CHUNK, EXIT_TERMINATE, JUMP_DEPTH_OFF};
+use runtime::exit_kind::{ATTN_OFF, DEPTH_OFF, EXIT_CHUNK, EXIT_TERMINATE, HOST_STACK_FLOOR_OFF};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Facts shared by all modules. A continuation identifies the activation
@@ -1069,58 +1069,54 @@ impl Lx<'_> {
     }
 
     /// Guard a non-tail cross-form jump (`call_tail_as_ret`, middle-entry/split-chunk jump,
-    /// `enter_mid`): unwind with `EXIT_UNWIND` when cross-form nesting reaches the bound.
-    /// Depth-checked rows count against `DEPTH_OFF` / `@tcir_max_depth`; native unchecked rows
-    /// count ONLY these nested cross-form jumps in `JUMP_DEPTH_OFF` (separate from `ctx.depth`
-    /// and without checking `ATTN_OFF`, H51). Returns the SSA name of the saved counter to
-    /// restore via `end_bounded_call`.
+    /// `enter_mid`): unwind with `EXIT_UNWIND` when nesting reaches the bound.
+    /// Depth-checked rows (`wasm32`, `X86_64_CHECKED`) count against `DEPTH_OFF` /
+    /// `@tcir_max_depth` and restore on return. Native unchecked rows compare the current host
+    /// stack pointer (`@llvm.stacksave.p0`) directly against `HOST_STACK_FLOOR_OFF`
+    /// (`Context::host_stack_floor`, H387) with zero restore cost on return (and without checking
+    /// `ATTN_OFF` or `DEPTH_OFF`, H51).
     fn begin_bounded_call(&mut self, regs: &Regs, pc: &str) -> String {
-        const MAX_NESTED_JUMP_DEPTH: u32 = 64;
-        let off = if self.row().depth_checked {
-            DEPTH_OFF
-        } else {
-            JUMP_DEPTH_OFF
-        };
         let (stop, on) = (self.fresh("stop"), self.fresh("on"));
-        let dp = format!("%{stop}dp");
-        let d = format!("%{stop}d");
-        let _ = writeln!(
-            self.body,
-            "  {dp} = getelementptr i8, ptr %st, i64 {off}\n  {d} = load i32, ptr {dp}, align 4, !tbaa !9"
-        );
         if self.row().depth_checked {
+            let dp = format!("%{stop}dp");
+            let d = format!("%{stop}d");
+            let _ = writeln!(
+                self.body,
+                "  {dp} = getelementptr i8, ptr %st, i64 {DEPTH_OFF}\n  {d} = load i32, ptr {dp}, align 4, !tbaa !9"
+            );
             let limit = self.limit();
             let _ = writeln!(
                 self.body,
                 "  %{stop}c = icmp uge i32 {d}, {limit}\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
             );
-        } else {
+            self.label(stop);
+            self.leave(regs, EXIT_UNWIND, pc);
+            self.label(on);
+            let d1 = self.fresh("d1");
             let _ = writeln!(
                 self.body,
-                "  %{stop}c = icmp uge i32 {d}, {MAX_NESTED_JUMP_DEPTH}\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
+                "  %{d1} = add i32 {d}, 1\n  store i32 %{d1}, ptr {dp}, align 4, !tbaa !9"
             );
+            return d;
         }
+        let _ = writeln!(
+            self.body,
+            "  %{stop}spp = call ptr @llvm.stacksave.p0()\n  %{stop}sp = ptrtoint ptr %{stop}spp to i64\n  %{stop}fp = getelementptr i8, ptr %st, i64 {HOST_STACK_FLOOR_OFF}\n  %{stop}fl = load i64, ptr %{stop}fp, align 8, !tbaa !9\n  %{stop}c = icmp ult i64 %{stop}sp, %{stop}fl\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
+        );
         self.label(stop);
         self.leave(regs, EXIT_UNWIND, pc);
         self.label(on);
-        let d1 = self.fresh("d1");
-        let _ = writeln!(
-            self.body,
-            "  %{d1} = add i32 {d}, 1\n  store i32 %{d1}, ptr {dp}, align 4, !tbaa !9"
-        );
-        d
+        String::new()
     }
 
     fn end_bounded_call(&mut self, res_st: &str, saved_depth: &str) {
-        let off = if self.row().depth_checked {
-            DEPTH_OFF
-        } else {
-            JUMP_DEPTH_OFF
-        };
+        if !self.row().depth_checked {
+            return;
+        }
         let tag = self.fresh("ed");
         let _ = writeln!(
             self.body,
-            "  %{tag}dp = getelementptr i8, ptr {res_st}, i64 {off}\n  store i32 {saved_depth}, ptr %{tag}dp, align 4, !tbaa !9"
+            "  %{tag}dp = getelementptr i8, ptr {res_st}, i64 {DEPTH_OFF}\n  store i32 {saved_depth}, ptr %{tag}dp, align 4, !tbaa !9"
         );
     }
 

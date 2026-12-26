@@ -20,15 +20,19 @@
 /// 6 added shared register-form indirect dispatch `@tr_via`; 7 adds the per-thread attention
 /// word (`ATTN_OFF`), `EXIT_TERMINATE`, in-place `tcir_attention`, and native depthless calls;
 /// 8 adds `RET_FLAGS_ESP_OFF` and `tcir_ret_flags_trap` for pointer-called flag-returning callees;
-/// 9 adds `JUMP_DEPTH_OFF` (`Context::jump_depth`) for native cross-form jump nesting bound.
-pub const ABI: u32 = 9;
+/// 9 adds `JUMP_DEPTH_OFF` (`Context::jump_depth`) for native cross-form jump nesting bound;
+/// 10 replaces `JUMP_DEPTH_OFF` with `HOST_STACK_FLOOR_OFF` (`Context::host_stack_floor`, a
+/// `u64` 24 bytes below `cpu`) to bound native nesting directly by the host stack pointer (H387).
+pub const ABI: u32 = 10;
 
-/// Where the native cross-form jump nesting counter (`Context::jump_depth`, a `u32`) is from the
-/// state pointer compiled code is given (`Context::cpu`'s address): 16 bytes below it on every
-/// target. Separate from `Context::depth` so callbacks and interpreter frames do not eat into
-/// the cross-form jump nesting bound (`begin_bounded_call`).
+/// Where the native host stack floor (`Context::host_stack_floor`, a `u64`) is from the state
+/// pointer compiled code is given (`Context::cpu`'s address): 24 bytes below it on every target,
+/// 8-byte aligned. Armed by the trampoline (`cpu_loop_inner`, `call_seh_handler`, `call_x64`,
+/// `enter_func`) to `host_sp - budget`; native nesting checks (`begin_bounded_call`, `tcir_jump`,
+/// `tcir_ret_dispatch`, `tcir_call`, `tcir_dispatch`, portable `finish`, and `interp`) compare
+/// the current host SP against this floor and unwind cleanly when below (H387).
 /// machine.rs lays `Context` out so and asserts it.
-pub const JUMP_DEPTH_OFF: i64 = -16;
+pub const HOST_STACK_FLOOR_OFF: i64 = -24;
 
 /// Where the returned-flags ESP mark (`Context::ret_flags_esp`, a `u32`) is from the state
 /// pointer compiled code is given (`Context::cpu`'s address): 12 bytes below it on every

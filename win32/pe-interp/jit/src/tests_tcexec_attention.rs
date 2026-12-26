@@ -647,14 +647,15 @@ fn case11_deep_recursion_and_mutual_cycle_cuts() {
     assert_eq!(l.ctx.depth, 0, "native calls do not touch Context::depth");
 }
 
-/// H51: on native unchecked rows, tail jumps (`tail_body`) and cross-form jumps do NOT check
-/// `ATTN_OFF` or unwind on pending attention (`compute_cycle_cuts` already covers every cycle
-/// with an in-place poll), while cross-form non-tail jumps still bound nesting via the dedicated
-/// `JUMP_DEPTH_OFF` counter (`Context::jump_depth`), independent of `Context::depth`.
+/// H51 / H387: on native unchecked rows, tail jumps (`tail_body`) and cross-form jumps do NOT
+/// check `ATTN_OFF` or unwind on pending attention (`compute_cycle_cuts` already covers every
+/// cycle with an in-place poll), while cross-form non-tail jumps bound nesting directly against
+/// `HOST_STACK_FLOOR_OFF` (`Context::host_stack_floor`, independent of `Context::depth`) via
+/// `@llvm.stacksave.p0()` without forcing a host frame pointer.
 #[test]
 fn h51_native_tail_jumps_ignore_attention_and_cross_form_jumps_bound_jump_depth() {
     use crate::tests_tcexec_fns::{assemble, blocks_of};
-    use runtime::exit_kind::EXIT_UNWIND;
+    use runtime::exit_kind::{EXIT_UNWIND, HOST_STACK_FLOOR_OFF};
 
     let _serial = crate::tests_exec::serial();
     // 1. Plain tail jump (`tail_body`): A tail-jumps to B. Pending attention must NOT cause an
@@ -752,10 +753,20 @@ fn h51_native_tail_jumps_ignore_attention_and_cross_form_jumps_bound_jump_depth(
     );
     assert!(
         !ac_text[0].contains(&format!("i64 {ATTN_OFF}"))
-            && !ac_text[0].contains(&format!("i64 {DEPTH_OFF}")),
-        "native begin_bounded_call must use JUMP_DEPTH_OFF, not ATTN_OFF/DEPTH_OFF:\n{}",
+            && !ac_text[0].contains(&format!("i64 {DEPTH_OFF}"))
+            && ac_text[0].contains(&format!("i64 {HOST_STACK_FLOOR_OFF}"))
+            && ac_text[0].contains("@llvm.stacksave.p0()"),
+        "native begin_bounded_call must compare @llvm.stacksave.p0() against HOST_STACK_FLOOR_OFF:\n{}",
         ac_text[0]
     );
+    // H387: verify `@llvm.stacksave.p0()` does not force a frame pointer (`movq %rsp, %rbp`) on x86-64.
+    if let Some(code) = crate::tests_calls::asm(&X86_64, &ac_text[0]) {
+        assert!(
+            !code.iter().any(|l| l.contains("movq\t%rsp, %rbp")),
+            "H387: @llvm.stacksave.p0() must not force a frame pointer on x86-64:\n{}",
+            code.join("\n")
+        );
+    }
     let ac_stubs = crate::tests_tcexec_fns::stubs(&BTreeSet::new());
     let mut ac_modules: Vec<&str> = ac_text.iter().map(String::as_str).collect();
     ac_modules.push(&ac_stubs);
@@ -773,7 +784,7 @@ fn h51_native_tail_jumps_ignore_attention_and_cross_form_jumps_bound_jump_depth(
     actx.cpu.regs.esp = STACK;
     actx.memory.write::<u32>(STACK, DONE);
     actx.depth = 100;
-    actx.jump_depth = 0;
+    actx.host_stack_floor = runtime::host_sp().saturating_sub(256 * 1024) as u64;
     actx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
     let mem = actx.memory.base_ptr();
     let st =
@@ -785,7 +796,6 @@ fn h51_native_tail_jumps_ignore_attention_and_cross_form_jumps_bound_jump_depth(
         actx.depth, 100,
         "begin_bounded_call must not touch ctx.depth"
     );
-    assert_eq!(actx.jump_depth, 0);
 
     // Subtest 2b: call_tail_as_ret (`tm_B` -> `tr_C`) completes even with pending attention.
     init(&mut actx, 0);
@@ -793,7 +803,7 @@ fn h51_native_tail_jumps_ignore_attention_and_cross_form_jumps_bound_jump_depth(
     actx.cpu.regs.esp = STACK;
     actx.memory.write::<u32>(STACK, DONE);
     actx.depth = 100;
-    actx.jump_depth = 0;
+    actx.host_stack_floor = runtime::host_sp().saturating_sub(256 * 1024) as u64;
     actx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
     let mem = actx.memory.base_ptr();
     let st =
@@ -802,11 +812,10 @@ fn h51_native_tail_jumps_ignore_attention_and_cross_form_jumps_bound_jump_depth(
     assert_eq!(unpack(raw), (0, DONE));
     assert_eq!(actx.cpu.regs.eax, 26);
     assert_eq!(actx.depth, 100);
-    assert_eq!(actx.jump_depth, 0);
 
     // 3. Cross-form jump loop: A (primary) jumps into middle of B (`tm_B`), and `tm_B` jumps
-    //    back to A (`call_tail_as_ret`). 200 iterations (> 64 bound) must unwind periodically
-    //    via `ctx.jump_depth` (ignoring `ctx.depth = 100`) instead of overflowing the host stack.
+    //    back to A (`call_tail_as_ret`). 5000 iterations must unwind periodically via
+    //    `ctx.host_stack_floor` (ignoring `ctx.depth = 100`) instead of overflowing the host stack.
     let cross_a = b(move |a| {
         let mut done = a.create_label();
         a.test(ecx, ecx)?;
@@ -873,12 +882,12 @@ fn h51_native_tail_jumps_ignore_attention_and_cross_form_jumps_bound_jump_depth(
     };
 
     init(&mut ctx, 0);
-    ctx.cpu.regs.ecx = 200;
+    ctx.cpu.regs.ecx = 5000;
     ctx.cpu.regs.eax = 0;
     ctx.cpu.regs.esp = STACK;
     ctx.memory.write::<u32>(STACK, DONE);
     ctx.depth = 100;
-    ctx.jump_depth = 0;
+    ctx.host_stack_floor = runtime::host_sp().saturating_sub(32 * 1024) as u64;
     ctx.attention.store(0, Ordering::Relaxed);
     let mut pc = CODE;
     let mut unwinds = 0u32;
@@ -891,20 +900,19 @@ fn h51_native_tail_jumps_ignore_attention_and_cross_form_jumps_bound_jump_depth(
         let res = unsafe { c_m.fns[idx](st, mem, pc) };
         let (kind, next) = unpack(res);
         assert_eq!(ctx.depth, 100, "ctx.depth must stay untouched");
-        assert_eq!(ctx.jump_depth, 0, "jump_depth must be restored on exit");
         if kind == 0 && next == DONE {
             break;
         }
         assert_eq!(kind, EXIT_UNWIND, "unexpected exit ({kind}, {next:#x})");
         unwinds += 1;
-        assert!(unwinds < 20, "too many unwinds");
+        assert!(unwinds < 200, "too many unwinds");
         pc = next;
     }
     assert!(
-        unwinds >= 3,
-        "expected periodic unwinds at jump_depth bound, got {unwinds}"
+        unwinds >= 2,
+        "expected periodic unwinds at host_stack_floor bound, got {unwinds}"
     );
-    assert_eq!(ctx.cpu.regs.eax, 200 * 3);
+    assert_eq!(ctx.cpu.regs.eax, 5000 * 3);
     assert_eq!(ctx.cpu.regs.ecx, 0);
 }
 
@@ -1138,15 +1146,22 @@ fn h348_register_form_direct_call_and_indirect_tail_jump_recursion() {
     lt.ctx.cpu.regs.esp = STACK;
     lt.ctx.memory.write::<u32>(STACK, DONE);
 
+    // Let `tcir_jump` arm the real `compute_host_stack_floor()` budget (~950 KiB on a 2 MiB test
+    // thread, up to 4 MiB on an 8 MiB main thread); 200 debug frames (~300 KiB) fit with 0 unwinds.
+    lt.ctx.host_stack_floor = 0;
     let dropped_before = runtime::interp_api::dropped_entries();
     let raw = run_body_raw(&mut lt, CODE);
     let dropped_after = runtime::interp_api::dropped_entries();
+    assert_ne!(
+        lt.ctx.host_stack_floor, 0,
+        "H387: tcir_jump must arm host_stack_floor lazily when entered standalone"
+    );
 
     let jump_calls = unsafe { *lt.m.calls[extern_index("tcir_jump")] };
     assert_eq!(
         unpack(raw),
         (0, DONE),
-        "H348: 200-level register-form direct-call + tcir_jump recursion must return cleanly"
+        "H348/H387: 200-level register-form direct-call + tcir_jump recursion must return cleanly"
     );
     assert_eq!(lt.ctx.cpu.regs.edx, 0);
     assert_eq!(lt.ctx.cpu.regs.ebx, 200);
@@ -1157,9 +1172,7 @@ fn h348_register_form_direct_call_and_indirect_tail_jump_recursion() {
     assert_eq!(
         dropped_after - dropped_before,
         0,
-        "H348: 200-level register-form recursion must drop zero entries to the interpreter"
+        "H348/H387: 200-level register-form recursion must drop zero entries to the interpreter"
     );
     assert!(!lt.ctx.unwinding);
-    assert_eq!(lt.ctx.jump_depth, 0);
-    assert_eq!(lt.ctx.jump_depth_esp, 0);
 }

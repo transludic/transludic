@@ -245,29 +245,6 @@ pub fn enter_dos(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
 
 #[inline(always)]
 fn run(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
-    #[cfg(not(target_family = "wasm"))]
-    struct JumpDepthGuard(*mut u32, *mut u32, u32, u32);
-    #[cfg(not(target_family = "wasm"))]
-    impl Drop for JumpDepthGuard {
-        #[inline(always)]
-        fn drop(&mut self) {
-            unsafe {
-                *self.0 = self.2;
-                *self.1 = self.3;
-            }
-        }
-    }
-    #[cfg(not(target_family = "wasm"))]
-    let _guard = {
-        let saved_jump_depth = ctx.jump_depth;
-        let saved_jump_esp = ctx.jump_depth_esp;
-        JumpDepthGuard(
-            &raw mut ctx.jump_depth,
-            &raw mut ctx.jump_depth_esp,
-            saved_jump_depth,
-            saved_jump_esp,
-        )
-    };
     let mem = ctx.memory.base_ptr();
     let st = cpu_ptr(ctx);
     let r = unsafe { t(st, mem, entry) };
@@ -308,31 +285,20 @@ pub(crate) unsafe fn enter_body(
         0
     };
     #[cfg(not(target_family = "wasm"))]
-    struct EnterGuard(*mut u32, *mut u32, *mut u32, u32, u32, u32);
+    struct EnterGuard(*mut u32, u32);
     #[cfg(not(target_family = "wasm"))]
     impl Drop for EnterGuard {
         #[inline(always)]
         fn drop(&mut self) {
             unsafe {
-                *self.0 = self.3;
-                *self.1 = self.4;
-                *self.2 = self.5;
+                *self.0 = self.1;
             }
         }
     }
     let saved_depth = ctx.depth;
-    let saved_jump_depth = ctx.jump_depth;
-    let saved_jump_esp = ctx.jump_depth_esp;
     ctx.depth = saved_depth + 1;
     #[cfg(not(target_family = "wasm"))]
-    let _guard = EnterGuard(
-        &raw mut ctx.depth,
-        &raw mut ctx.jump_depth,
-        &raw mut ctx.jump_depth_esp,
-        saved_depth,
-        saved_jump_depth,
-        saved_jump_esp,
-    );
+    let _guard = EnterGuard(&raw mut ctx.depth, saved_depth);
     let mem = ctx.memory.base_ptr();
     let st = cpu_ptr(ctx);
     let r = unsafe { enter(st, mem, entry, body) };
@@ -349,8 +315,6 @@ pub(crate) unsafe fn enter_body(
     #[cfg(target_family = "wasm")]
     {
         ctx.depth = saved_depth;
-        ctx.jump_depth = saved_jump_depth;
-        ctx.jump_depth_esp = saved_jump_esp;
     }
     ret
 }
@@ -528,16 +492,16 @@ fn finish(ctx: &mut Context, func: u32, r: u64) -> u32 {
             if ctx.is_return_from_x86(pc) {
                 return pc;
             }
-            // H297 + H300 + H348 + H350: cap nested portable EXIT_JUMP chains without consuming
-            // guest stack, restarting when ESP drops strictly lower in the same stack region,
-            // while still running builtins in place (machine.rs:795).
-            let Some(_guard) = ctx.enter_nested_jump(MAX_NESTED_DISPATCH_DEPTH) else {
+            // H297 + H300 + H387: bound nested portable EXIT_JUMP chains directly by the native
+            // host stack floor (or `depth >= max_depth()` on wasm32), while always running
+            // builtins in place (machine.rs:795).
+            if ctx.host_stack_low() {
                 if let Some(b) = ctx.lookup_builtin(pc) {
                     return ctx.run_builtin(b, pc);
                 }
                 ctx.unwinding = true;
                 return pc;
-            };
+            }
             ctx.dispatch(pc)
         }
         // Entered at a pc that is no entry of the function: whoever handed it over is wrong (the
@@ -721,8 +685,7 @@ pub unsafe extern "C-unwind" fn tcir_fpu_image(st: *mut u8, op: u32, addr: u32) 
 fn finish_callback_jump(
     ctx: &mut Context,
     saved_depth: u32,
-    saved_jump_depth: u32,
-    saved_jump_esp: u32,
+    saved_floor: u64,
     payload: Box<dyn std::any::Any + Send>,
 ) -> u64 {
     match payload.downcast::<crate::CallbackJump>() {
@@ -730,8 +693,7 @@ fn finish_callback_jump(
             jump.caught = true;
             let target = jump.target;
             ctx.depth = saved_depth;
-            ctx.jump_depth = saved_jump_depth;
-            ctx.jump_depth_esp = saved_jump_esp;
+            ctx.host_stack_floor = saved_floor;
             ctx.unwinding = false;
             ctx.jumped = false;
             ctx.jump_frame = 0;
@@ -764,21 +726,16 @@ fn catch_callback_jump(ctx: &mut Context, f: impl FnOnce(&mut Context) -> u64) -
             }
         }
         let saved_depth = ctx.depth;
-        let saved_jump_depth = ctx.jump_depth;
-        let saved_jump_esp = ctx.jump_depth_esp;
+        let saved_floor = ctx.host_stack_floor;
         ctx.callback_unwind_depth += 1;
         let _guard = DepthGuard(&raw mut ctx.callback_unwind_depth);
         let ctx_ptr = ctx as *mut Context;
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(unsafe { &mut *ctx_ptr })))
         {
             Ok(word) => word,
-            Err(payload) => finish_callback_jump(
-                unsafe { &mut *ctx_ptr },
-                saved_depth,
-                saved_jump_depth,
-                saved_jump_esp,
-                payload,
-            ),
+            Err(payload) => {
+                finish_callback_jump(unsafe { &mut *ctx_ptr }, saved_depth, saved_floor, payload)
+            }
         }
     }
 }
@@ -950,7 +907,15 @@ pub unsafe fn cached_leaf(st: *mut u8, pc: u32, f: FuncFn) -> u32 {
 /// `st` is the `st` a compiled function was entered with.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_dispatch(st: *mut u8, target: u32) -> u32 {
-    unsafe { ctx_of(st) }.dispatch(target)
+    let ctx = unsafe { ctx_of(st) };
+    if ctx.host_stack_low() {
+        if let Some(b) = ctx.lookup_builtin(target) {
+            return ctx.run_builtin(b, target);
+        }
+        ctx.unwinding = true;
+        return target;
+    }
+    ctx.dispatch(target)
 }
 
 // For bodies that call each other with the registers in host registers (theseus-jit
@@ -1017,6 +982,13 @@ pub unsafe extern "C-unwind" fn tcir_attention(st: *mut u8, pc: u32) -> u64 {
 pub unsafe extern "C-unwind" fn tcir_call(st: *mut u8, target: u32) -> u64 {
     let ctx = unsafe { ctx_of(st) };
     catch_callback_jump(ctx, |ctx| {
+        if ctx.host_stack_low() {
+            if let Some(b) = ctx.lookup_builtin(target) {
+                let pc = ctx.run_builtin(b, target);
+                return left(ctx, pc);
+            }
+            return crate::exit_kind::pack(EXIT_JUMP, target);
+        }
         if ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
             let word = crate::interrupt::serve_attention(ctx, target);
             if word != 0 {
@@ -1061,22 +1033,14 @@ pub unsafe extern "C-unwind" fn tcir_builtin(st: *mut u8, func: *const u8) -> u6
     })
 }
 
-/// Maximum nested indirect-jump (`tcir_jump`, H285), portable `EXIT_JUMP` (`finish`, H300),
-/// or intra-frame `push; ret` (`tcir_ret_dispatch`, H266) dispatches before falling back to the
-/// trampoline (matching `begin_bounded_call`'s `MAX_NESTED_JUMP_DEPTH = 64` in `theseus-jit`).
-/// Prevents unbounded host-stack growth on threaded code whose handlers chain indirect jumps or
-/// `push next; ret`.
-const MAX_NESTED_DISPATCH_DEPTH: u32 = 64;
-
 /// The jump to `target`, which has no body the compiled code knows.
 ///
 /// Rejects the host-callback stop marker (`RETURN_FROM_X86_ADDR32` / `Context::return_from_x86`,
 /// H294) as a clean `EXIT_RET | target` so callbacks ending in `pop ecx; add esp, n; jmp ecx`
-/// return to the host instead of panicking. Nested dispatches that do not consume guest stack
-/// are bounded at `MAX_NESTED_DISPATCH_DEPTH` via `enter_nested_jump` (H285, H348, H350); once
-/// capped, builtins still run in place at any depth (H297) and other targets return
-/// `EXIT_JUMP | target` out of the body (where `finish` handles the capped exit or dispatches
-/// again once a lower frame is reached).
+/// return to the host instead of panicking. Nested dispatches are bounded directly by the native
+/// host stack floor (`ctx.host_stack_low()`, H387; `depth >= max_depth()` on wasm32); once at the
+/// floor, builtins still run in place at any depth (H297) and other targets return
+/// `EXIT_JUMP | target` out of the body so the trampoline resumes on a fresh host stack.
 ///
 /// # Safety
 /// As for `tcir_left`.
@@ -1090,7 +1054,7 @@ pub unsafe extern "C-unwind" fn tcir_jump(st: *mut u8, target: u32) -> u64 {
         if ctx.is_return_from_x86(target) {
             return crate::exit_kind::pack(EXIT_RET, target);
         }
-        let Some(_guard) = ctx.enter_nested_jump(MAX_NESTED_DISPATCH_DEPTH) else {
+        if ctx.host_stack_low() {
             // H297: a builtin must never be handed to the trampoline (machine.rs:795); run it
             // in place at any depth.
             if let Some(b) = ctx.lookup_builtin(target) {
@@ -1098,7 +1062,7 @@ pub unsafe extern "C-unwind" fn tcir_jump(st: *mut u8, target: u32) -> u64 {
                 return left(ctx, pc);
             }
             return crate::exit_kind::pack(EXIT_JUMP, target);
-        };
+        }
         if ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
             let word = crate::interrupt::serve_attention(ctx, target);
             if word != 0 {
@@ -1115,10 +1079,10 @@ pub unsafe extern "C-unwind" fn tcir_jump(st: *mut u8, target: u32) -> u64 {
 ///
 /// Only dispatches when `target` is a dispatchable guest target (a translated entry, builtin,
 /// copied code, or executable interpreter address), does not escape an active attention callback,
-/// and `enter_nested_jump(MAX_NESTED_DISPATCH_DEPTH)` permits another nested dispatch (builtins
-/// still run in place at any depth, H297). Otherwise returns `EXIT_RET | target` so host
-/// callback sentinels, test stop addresses, and deep threaded chains leave the current frame
-/// cleanly instead of panicking or overflowing the host stack.
+/// and the host stack pointer is above `host_stack_floor` (H387; builtins still run in place at
+/// any depth, H297). Otherwise returns `EXIT_RET | target` so host callback sentinels, test stop
+/// addresses, and deep threaded chains leave the current frame cleanly instead of panicking or
+/// overflowing the host stack.
 ///
 /// # Safety
 /// As for `tcir_left`.
@@ -1132,14 +1096,14 @@ pub unsafe extern "C-unwind" fn tcir_ret_dispatch(st: *mut u8, target: u32) -> u
         if !ctx.can_dispatch(target) {
             return crate::exit_kind::pack(EXIT_RET, target);
         }
-        let Some(_guard) = ctx.enter_nested_jump(MAX_NESTED_DISPATCH_DEPTH) else {
+        if ctx.host_stack_low() {
             // H297: run builtins in place at any depth instead of handing them to the trampoline.
             if let Some(b) = ctx.lookup_builtin(target) {
                 let pc = ctx.run_builtin(b, target);
                 return left(ctx, pc);
             }
             return crate::exit_kind::pack(EXIT_RET, target);
-        };
+        }
         if ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
             let word = crate::interrupt::serve_attention(ctx, target);
             if word != 0 {

@@ -6079,6 +6079,9 @@ fn module_tc_inner(
     if s.contains("@llvm.experimental.noalias.scope.decl") {
         s += "declare void @llvm.experimental.noalias.scope.decl(metadata)\n";
     }
+    if s.contains("@llvm.stacksave.p0(") {
+        s += "declare ptr @llvm.stacksave.p0()\n";
+    }
     if s.contains("@tcir_parallel") {
         s += "@tcir_parallel = external hidden global i8\n";
     }

@@ -741,14 +741,16 @@ mod lock_note_tests {
 mod attention_tests {
     use super::*;
     use crate::Flags;
-    use crate::exit_kind::{ATTN_OFF, DEPTH_OFF, EXIT_JUMP, EXIT_TERMINATE, JUMP_DEPTH_OFF, pack};
+    use crate::exit_kind::{
+        ATTN_OFF, DEPTH_OFF, EXIT_JUMP, EXIT_TERMINATE, HOST_STACK_FLOOR_OFF, pack,
+    };
 
     #[test]
     fn context_attention_layout_and_registration() {
         assert_eq!(
-            std::mem::offset_of!(Context, jump_depth) as i64
+            std::mem::offset_of!(Context, host_stack_floor) as i64
                 - std::mem::offset_of!(Context, cpu) as i64,
-            JUMP_DEPTH_OFF
+            HOST_STACK_FLOOR_OFF
         );
         assert_eq!(
             std::mem::offset_of!(Context, attention) as i64

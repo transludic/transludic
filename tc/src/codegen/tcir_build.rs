@@ -45,8 +45,9 @@ use std::time::{Duration, Instant, SystemTime};
 /// time; 5: return word 0 and short cold edge; 6: shared `@tr_via` indirect dispatch;
 /// 7: per-thread attention word, `EXIT_TERMINATE`, and native depthless calls;
 /// 8: `RET_FLAGS_ESP_OFF` and `tcir_ret_flags_trap` for pointer-called flag-returning callees;
-/// 9: `JUMP_DEPTH_OFF` (`Context::jump_depth`) for native cross-form jump nesting bound).
-const FORMAT: &[u8] = b"tcir-obj 9";
+/// 9: `JUMP_DEPTH_OFF` (`Context::jump_depth`) for native cross-form jump nesting bound;
+/// 10: `HOST_STACK_FLOOR_OFF` (`Context::host_stack_floor`) bounding native nesting by host SP).
+const FORMAT: &[u8] = b"tcir-obj 10";
 
 const X86_FIXUP: &str = "-fixup-byte-word-insts=false";
 
