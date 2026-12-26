@@ -164,6 +164,7 @@ pub use hardlink::*;
 mod namedpipe_call;
 pub use namedpipe_call::*;
 mod ntquery_file;
+pub(crate) mod overlapped;
 pub(crate) use ntquery_file::nt_query_information_file;
 #[cfg(test)]
 mod tests_civ4_k32;
@@ -370,6 +371,10 @@ mod tests_nt_thread_priority;
 mod tests_nul_device;
 #[cfg(test)]
 mod tests_oem;
+#[cfg(test)]
+mod tests_overlapped;
+#[cfg(all(test, feature = "x64"))]
+mod tests_overlapped_x64;
 #[cfg(test)]
 mod tests_path_long;
 #[cfg(test)]

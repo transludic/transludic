@@ -15,7 +15,7 @@ use runtime::Context;
 
 use crate::{
     Ptr,
-    kernel32::{Object, lock},
+    kernel32::{Object, lock, overlapped::Overlapped},
 };
 
 pub type HANDLE = u32;
@@ -1575,8 +1575,7 @@ fn overlapped_pos(ctx: &Context, ov: u32, write: bool) -> Option<Result<SeekFrom
     const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
     const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
     (ov != 0).then(|| {
-        let raw = (ctx.memory.read::<u32>(ov.wrapping_add(8)) as u64
-            | (ctx.memory.read::<u32>(ov.wrapping_add(12)) as u64) << 32) as i64;
+        let raw = Overlapped::new(ctx, ov).offset(ctx) as i64;
         match raw {
             FILE_USE_FILE_POINTER_POSITION => Ok(SeekFrom::Current(0)),
             FILE_WRITE_TO_END_OF_FILE if write => Ok(SeekFrom::End(0)),
@@ -1615,9 +1614,9 @@ fn seek_overlapped(
 /// bytes) and its hEvent signaled, at the end of the file too (Wine 12: NtReadFile/NtWriteFile
 /// complete synchronous I/O in the call and set the event; kernel32_push_missing.c).
 fn overlapped_done(ctx: &mut Context, handle: u32, ov: u32, status: u32, bytes: u32) {
-    ctx.memory.write::<u32>(ov, status);
-    ctx.memory.write::<u32>(ov.wrapping_add(4), bytes);
-    let event = ctx.memory.read::<u32>(ov.wrapping_add(16));
+    let overlapped = Overlapped::new(ctx, ov);
+    overlapped.set_result(ctx, status, bytes);
+    let event = overlapped.event(ctx);
     // On Windows a set low bit in hEvent means "don't queue a completion packet" and Wine masks
     // it off; handles here are numbered 1, 2, 3..., so the low bit is part of the handle and is
     // kept (a completion port still gets the packet: iocp.rs `completed`, faked!).
@@ -1659,14 +1658,15 @@ pub fn GetOverlappedResult(
     bWait: bool,
 ) -> bool {
     let _ = hFile;
-    let mut status = ctx.memory.read::<u32>(lpOverlapped);
+    let overlapped = Overlapped::new(ctx, lpOverlapped);
+    let mut status = overlapped.status(ctx);
     if status == STATUS_PENDING {
         if !bWait {
             super::set_last_error(996); // ERROR_IO_INCOMPLETE
             return false;
         }
         if super::dirchanges::is_pending(lpOverlapped) {
-            let event = ctx.memory.read::<u32>(lpOverlapped.wrapping_add(16));
+            let event = overlapped.event(ctx);
             if event != 0 {
                 // Wine: GetOverlappedResultEx: WAIT_FAILED is FALSE as the wait left it; any
                 // other result but WAIT_OBJECT_0 is FALSE with that result as the last error.
@@ -1688,7 +1688,7 @@ pub fn GetOverlappedResult(
                     super::SleepEx(ctx, 1, false);
                 }
             }
-            status = ctx.memory.read::<u32>(lpOverlapped);
+            status = overlapped.status(ctx);
         } else {
             // Nothing here completes later: waiting would never end.
             log::warn!("GetOverlappedResult: waiting on an operation left pending");
@@ -1698,7 +1698,7 @@ pub fn GetOverlappedResult(
             );
         }
     }
-    let bytes = ctx.memory.read::<u32>(lpOverlapped.wrapping_add(4));
+    let bytes = overlapped.transferred(ctx);
     ctx.memory.write::<u32>(lpNumberOfBytesTransferred, bytes);
     // Wine: SetLastError(RtlNtStatusToDosError(status)); !status || status == STATUS_PENDING.
     super::set_last_error(status_to_error(status));

@@ -742,6 +742,38 @@ pub mod test_util {
         ctx
     }
 
+    /// A call from 64-bit code through a builtin's Win64 wrapper (`<name>_win64`), as translated
+    /// code makes it: the first four arguments in rcx, rdx, r8, r9, the others in 8-byte slots
+    /// above the 32 bytes of shadow space, the return address (RET) at [rsp]; rax is returned.
+    /// The context is a 64-bit program's from here on (long_mode).
+    #[cfg(feature = "x64")]
+    pub fn call_win64(ctx: &mut Context, wrapper: fn(&mut Context) -> Cont, args: &[u64]) -> u64 {
+        ctx.cpu.long_mode = true;
+        let slots = args.len().max(4) as u32;
+        // rsp is 16-byte aligned at a call, so 8 off a multiple of 16 at the callee's entry.
+        let sp = ((STACK - 8 * slots) & !15) - 8;
+        ctx.memory.write::<u64>(sp, RET as u64);
+        for k in 0..slots {
+            let value = args.get(k as usize).copied().unwrap_or(0);
+            match k {
+                0 => ctx.cpu64.regs.rcx = value,
+                1 => ctx.cpu64.regs.rdx = value,
+                2 => ctx.cpu64.regs.r8 = value,
+                3 => ctx.cpu64.regs.r9 = value,
+                _ => ctx.memory.write::<u64>(sp + 8 + 8 * k, value),
+            }
+        }
+        ctx.cpu64.regs.rsp = sp as u64;
+        // (The Cont back to RET isn't run: RET is for a stack that went wrong.)
+        wrapper(ctx);
+        assert_eq!(
+            ctx.cpu64.regs.rsp,
+            sp as u64 + 8,
+            "a Win64 wrapper pops its return address only"
+        );
+        ctx.cpu64.regs.rax
+    }
+
     /// This thread's CPU time (user and system). A test's bound on how long a computation of
     /// its own takes goes on this, not the wall clock: a loaded machine (buildq: nice 10,
     /// CPUWeight=1) that deschedules the thread, or quiet.sh freezing the slice, adds wall time
