@@ -3,6 +3,8 @@
 //! tools/wineprobe/glu32_stored_as_given.c under Wine 12. A real GLES 3 context (EGL
 //! surfaceless; skipped without one).
 
+#![cfg(not(target_family = "wasm"))]
+
 use glow::HasContext;
 
 use super::*;

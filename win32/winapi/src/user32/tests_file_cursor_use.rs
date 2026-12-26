@@ -7,8 +7,8 @@
 use runtime::Context;
 
 use crate::{
-    kernel32::{last_error, set_last_error, tests_view_sizes::ignored_in_own_process},
-    test_util::context_of,
+    kernel32::{last_error, set_last_error},
+    test_util::{context_of, in_own_process},
     user32::*,
 };
 
@@ -19,6 +19,24 @@ const BITMAP: u32 = 0x1_0500;
 const IMAGE_ICON: u32 = 1;
 const IMAGE_CURSOR: u32 = 2;
 const LR_COPYDELETEORG: u32 = 8;
+
+/// in_own_process for tests that are ignored: the process runs an ignored test too.
+fn ignored_in_own_process(test: &str, f: impl FnOnce()) {
+    const NAME: &str = "THESEUS_OWN_PROCESS_TEST";
+    if std::env::var_os(NAME).is_some() {
+        return in_own_process(test, f);
+    }
+    let test = test.strip_prefix("winapi::").unwrap_or(test);
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact", "--ignored", "--nocapture"])
+        .env(NAME, test)
+        .env("THESEUS_OWN_PROCESS_PARENT", std::process::id().to_string())
+        .env("THESEUS_HEADLESS", "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
+}
 
 /// The recorded file: 32 by 32, one bit a pixel, hot spot 5,6.
 fn file() -> Vec<u8> {

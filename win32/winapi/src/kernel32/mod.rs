@@ -449,7 +449,7 @@ mod tests_veh;
 #[cfg(test)]
 mod tests_view_set_back;
 #[cfg(test)]
-pub(crate) mod tests_view_sizes;
+mod tests_view_sizes;
 #[cfg(test)]
 mod tests_virtual_views;
 #[cfg(test)]

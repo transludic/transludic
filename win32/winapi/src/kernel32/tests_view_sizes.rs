@@ -16,7 +16,7 @@ const RECORDING: &str = include_str!("testdata/view_sizes.wine.txt");
 const PATH: u32 = 0x2_0000;
 
 /// in_own_process for tests that are ignored: the process runs an ignored test too.
-pub(crate) fn ignored_in_own_process(test: &str, f: impl FnOnce()) {
+fn ignored_in_own_process(test: &str, f: impl FnOnce()) {
     const NAME: &str = "THESEUS_OWN_PROCESS_TEST";
     if std::env::var_os(NAME).is_some() {
         return in_own_process(test, f);

@@ -3391,5 +3391,5 @@ pub fn glPopDebugGroup(_ctx: &mut Context) {}
 
 #[cfg(test)]
 mod tests_choose_pixel_format;
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
 mod tests_mipmap_formats;
