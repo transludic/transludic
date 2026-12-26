@@ -104,7 +104,9 @@ fn raw_value_of_an_object_is_refused() {
 }
 
 /// An annotation write that doesn't all land is reported (raw_room's stop), so the faked! site
-/// fires: 8 bytes to the scalar `ann1` keep the first 4.
+/// fires. The scalar `ann1` has one 16-byte slot, of which it keeps the first float: the padding
+/// after it is dropped as in an element of an array (raw_value_of_array_annotations), without a
+/// report.
 #[test]
 fn raw_value_past_an_annotation_is_reported() {
     let mut e = obj();
@@ -114,9 +116,60 @@ fn raw_value_past_an_annotation_is_reported() {
         .unwrap();
     assert_eq!(e.raw_room(ann1, 0, 4).unwrap(), (4, None));
     assert_eq!(
-        e.raw_room(ann1, 0, 8).unwrap(),
-        (4, Some(super::values::RawStop::Annotation))
+        e.raw_room(ann1, 0, 20).unwrap(),
+        (16, Some(super::values::RawStop::Annotation))
     );
     e.set_raw_value(ann1, &data(55, 2), 0).unwrap();
     assert_eq!(floats(&e, ann1), [55.0]);
+}
+
+/// Every row of Microsoft's d3dx9_27 for array annotations (probe d3dx9_effect_raw_annarr.c,
+/// `float a8[8]; float3 v3[2]; float4 v4[2]; float2x2 m2[2]; float4x4 m4[2]; float one`): an element
+/// takes a 16-byte slot, a matrix four, and the padding is dropped. Each write is on a fresh effect
+/// and followed by the values of all six.
+#[test]
+fn raw_value_of_array_annotations() {
+    let text = include_str!("testdata/raw_annotation_arrays.ms-d3dx9_27.txt");
+    let hex: String = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("fx.hex "))
+        .collect();
+    let fx: Vec<u8> = (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    let ann = |e: &Effect, name: &str| {
+        let an4 = by_name(e, None, "an4").unwrap();
+        e.get_annotation_by_name(&e.params[an4].annotations, name)
+            .unwrap()
+    };
+    let (mut e, mut write) = (Effect::parse(&fx).unwrap(), "");
+    let (mut writes, mut rows, mut wrong) = (0, 0, Vec::new());
+    for line in text.lines() {
+        if let Some(call) = line.strip_prefix("SetRawValue(") {
+            let (args, result) = call.split_once(")=").unwrap();
+            assert_eq!(result, "0");
+            let args: Vec<&str> = args.split(',').collect();
+            let (offset, bytes) = (args[1].parse().unwrap(), args[2].parse::<u32>().unwrap());
+            (e, write) = (Effect::parse(&fx).unwrap(), line);
+            let p = ann(&e, args[0]);
+            assert_eq!(
+                e.raw_room(p, offset, bytes as usize),
+                Ok((bytes as usize, None)),
+                "{line}"
+            );
+            e.set_raw_value(p, &data(1001, bytes / 4), offset).unwrap();
+            writes += 1;
+        } else if let Some(row) = line.strip_prefix("  ") {
+            let (head, values) = row.split_once(" =0 ").unwrap();
+            let name = head.split(' ').next().unwrap();
+            let values: Vec<f32> = values.split(' ').map(|v| v.parse().unwrap()).collect();
+            let ours = floats(&e, ann(&e, name));
+            if ours != values {
+                wrong.push(format!("{write}: {name} {ours:?}, recorded {values:?}"));
+            }
+            rows += 1;
+        }
+    }
+    assert_eq!((writes, rows), (12, 72));
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

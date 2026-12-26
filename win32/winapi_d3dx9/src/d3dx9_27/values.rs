@@ -489,6 +489,8 @@ impl Effect {
     /// the slots after it. Where it ends isn't settled: the write (sa[1],96,16) past its last slot
     /// returned S_OK with nothing visible changed and the probe's next call ended the process
     /// (exit 5); twelve other writes past the end in p6 returned S_OK and that probe ran on.
+    ///
+    /// Annotations aren't in it: each is an image of its own (`raw_layout_for`).
     fn build_raw_layout(&self) -> RawLayout {
         let mut tops: Vec<usize> = self
             .top
@@ -501,6 +503,23 @@ impl Effect {
             Some(PC_STRUCT) => 2,
             _ => 1,
         });
+        self.raw_layout_of(tops)
+    }
+
+    /// The image `p` is written in, and whether that is an annotation's own: the effect's, or for a
+    /// parameter that isn't in it the slots of `p` alone. An annotation's array elements and
+    /// matrices take the same 16-byte slots as the top-level ones
+    /// (testdata/raw_annotation_arrays.ms-d3dx9_27.txt).
+    fn raw_layout_for(&self, p: usize) -> (std::sync::Arc<RawLayout>, bool) {
+        let effect = self.raw_layout();
+        if effect.spans.get(p).copied().flatten().is_some() {
+            return (effect, false);
+        }
+        (std::sync::Arc::new(self.raw_layout_of(vec![p])), true)
+    }
+
+    /// The slots of `tops`, one after another (`build_raw_layout`).
+    fn raw_layout_of(&self, tops: Vec<usize>) -> RawLayout {
         let mut layout = RawLayout {
             leaves: Vec::new(),
             slots: 0,
@@ -546,9 +565,15 @@ impl Effect {
     }
 
     /// Where SetRawValue's bytes `offset..offset + len` of parameter `p` land in the raw value
-    /// image (`build_raw_layout`): from `offset` bytes into the image at `p`'s first slot, as far
+    /// image (`raw_layout_for`): from `offset` bytes into the image at `p`'s first slot, as far
     /// as the image goes. An object or a typed struct: D3DERR_INVALIDCALL.
-    fn raw_place(&self, layout: &RawLayout, p: usize, offset: u32, len: usize) -> R<RawPlace> {
+    fn raw_place(
+        &self,
+        (layout, annotation): (&RawLayout, bool),
+        p: usize,
+        offset: u32,
+        len: usize,
+    ) -> R<RawPlace> {
         let Some(q) = self.params.get(p) else {
             return Err(Fail::InvalidCall);
         };
@@ -564,26 +589,24 @@ impl Effect {
             start: 0,
             landed: 0,
             stop: None,
-            own: false,
         };
-        let Some((first, _)) = layout.spans.get(p).copied().flatten() else {
-            // A parameter that isn't in the image (an annotation): written into its own values.
-            let room: usize = match q.class {
-                PC_MATRIX_ROWS | PC_MATRIX_COLUMNS => 64,
-                PC_SCALAR | PC_VECTOR => q.bytes as usize,
-                _ => {
-                    return Ok(RawPlace {
-                        stop: (len != 0).then_some(RawStop::Annotation),
-                        ..none
-                    });
-                }
-            };
-            let landed = len.min(room.saturating_sub(offset as usize));
+        // A struct annotation was never recorded: nothing is written.
+        if annotation
+            && !matches!(
+                q.class,
+                PC_MATRIX_ROWS | PC_MATRIX_COLUMNS | PC_SCALAR | PC_VECTOR
+            )
+        {
             return Ok(RawPlace {
-                start: offset as usize,
-                landed,
-                stop: (landed < len).then_some(RawStop::Annotation),
-                own: true,
+                stop: (len != 0).then_some(RawStop::Annotation),
+                ..none
+            });
+        }
+        let Some((first, _)) = layout.spans.get(p).copied().flatten() else {
+            // Nothing in it has a value (a struct of objects).
+            return Ok(RawPlace {
+                stop: (len != 0).then_some(RawStop::End),
+                ..none
             });
         };
         let start = first.wrapping_shl(4).saturating_add(offset as usize);
@@ -595,16 +618,19 @@ impl Effect {
         Ok(RawPlace {
             start,
             landed,
-            stop: (landed < len).then_some(RawStop::End),
-            own: false,
+            stop: (landed < len).then_some(if annotation {
+                RawStop::Annotation
+            } else {
+                RawStop::End
+            }),
         })
     }
 
     /// How many of SetRawValue's `len` bytes at `offset` of `p` land (see `raw_place`), and why
     /// the rest don't: the caller reads no more than that from the guest.
     pub fn raw_room(&self, p: usize, offset: u32, len: usize) -> R<(usize, Option<RawStop>)> {
-        let layout = self.raw_layout();
-        self.raw_place(&layout, p, offset, len)
+        let (layout, annotation) = self.raw_layout_for(p);
+        self.raw_place((&layout, annotation), p, offset, len)
             .map(|w| (w.landed, w.stop))
     }
 
@@ -612,14 +638,8 @@ impl Effect {
     /// `build_raw_layout` for what lands where; the slots' padding bytes are dropped). Bytes past
     /// the image's end are dropped too; the caller logs that (`raw_room`).
     pub fn set_raw_value(&mut self, p: usize, data: &[u8], offset: u32) -> R<()> {
-        let layout = self.raw_layout();
-        let place = self.raw_place(&layout, p, offset, data.len())?;
-        if place.own {
-            let chunk = data.get(..place.landed).unwrap_or_default();
-            self.write_raw_leaf(p, place.start, chunk);
-            self.set_dirty(p);
-            return Ok(());
-        }
+        let (layout, annotation) = self.raw_layout_for(p);
+        let place = self.raw_place((&layout, annotation), p, offset, data.len())?;
         let mut touched: Vec<usize> = Vec::new();
         // The leaf the first byte is in, then each leaf after it in turn: one search, then a walk.
         let mut next = layout
@@ -695,8 +715,8 @@ pub enum RawStop {
     /// the process (exit 5); the twelve other writes past the end of p6 returned S_OK and the
     /// probe ran on.
     End,
-    /// An annotation's own values end, or it is an array or a struct, which isn't written at all.
-    /// Not recorded for Microsoft beyond a float4 and a scalar written inside their size.
+    /// Past the last slot of an annotation, or any byte for a struct annotation, which isn't
+    /// written at all. Neither is recorded for Microsoft's d3dx9_27.
     Annotation,
 }
 
@@ -719,10 +739,9 @@ struct RawLeaf {
 }
 
 /// Where SetRawValue's bytes land (`Effect::raw_place`): `landed` of them from byte `start` of
-/// the image, or of the parameter's own slots when `own` (a parameter outside the image).
+/// the image, the parameter's own one for an annotation (`Effect::raw_layout_for`).
 struct RawPlace {
     start: usize,
     landed: usize,
     stop: Option<RawStop>,
-    own: bool,
 }

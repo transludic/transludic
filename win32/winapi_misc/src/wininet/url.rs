@@ -103,30 +103,6 @@ fn hex_val(u: u16) -> Option<u8> {
     }
 }
 
-fn hex_digit(nibble: u8) -> u16 {
-    const HEX: [u16; 16] = [
-        b'0' as u16,
-        b'1' as u16,
-        b'2' as u16,
-        b'3' as u16,
-        b'4' as u16,
-        b'5' as u16,
-        b'6' as u16,
-        b'7' as u16,
-        b'8' as u16,
-        b'9' as u16,
-        b'A' as u16,
-        b'B' as u16,
-        b'C' as u16,
-        b'D' as u16,
-        b'E' as u16,
-        b'F' as u16,
-    ];
-    HEX.get(usize::from(nibble & 0x0f))
-        .copied()
-        .unwrap_or(b'0' as u16)
-}
-
 pub(super) fn to_ascii_lower(u: u16) -> u16 {
     if (b'A' as u16..=b'Z' as u16).contains(&u) {
         u.saturating_add(32)
@@ -184,55 +160,6 @@ pub(super) fn percent_decode(units: &[u16]) -> Vec<u16> {
     out
 }
 
-fn is_unsafe_url_char(ch: u16, spaces_only: bool, encode_percent: bool) -> bool {
-    if spaces_only {
-        return ch == b' ' as u16;
-    }
-    if ch == b'%' as u16 {
-        return encode_percent;
-    }
-    ch <= 0x20
-        || (0x7f..=0xff).contains(&ch)
-        || (ch <= 0x7f
-            && matches!(
-                ch as u8,
-                b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'[' | b']' | b'`'
-            ))
-}
-
-pub(super) fn percent_encode(
-    units: &[u16],
-    spaces_only: bool,
-    encode_percent: bool,
-    stop_on_extra: bool,
-    stop_on_hash_only_for_file: bool,
-    bash_as_slash: bool,
-) -> Vec<u16> {
-    let mut out = Vec::with_capacity(units.len());
-    let mut stopped = false;
-    for &raw_ch in units {
-        if stop_on_extra
-            && (raw_ch == b'?' as u16 || (raw_ch == b'#' as u16 && !stop_on_hash_only_for_file))
-        {
-            stopped = true;
-        }
-        let ch = if raw_ch == b'\\' as u16 && bash_as_slash && !stopped {
-            b'/' as u16
-        } else {
-            raw_ch
-        };
-        if !stopped && is_unsafe_url_char(ch, spaces_only, encode_percent) && ch <= 0xff {
-            let b = ch as u8;
-            out.push(b'%' as u16);
-            out.push(hex_digit(b >> 4));
-            out.push(hex_digit(b & 0x0f));
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
 pub(super) fn scheme_from_units(scheme: &[u16]) -> i32 {
     if eq_ascii_ci(scheme, b"ftp") {
         INTERNET_SCHEME_FTP
@@ -274,7 +201,7 @@ pub(super) fn is_scheme_char(u: u16) -> bool {
 // Wine: dlls/wininet/tests/internet.c test_InternetCanonicalizeUrlA (buffer sizes, NULL arguments),
 // dlls/wininet/tests/url.c InternetCanonicalizeUrl_test (flags). An empty URL succeeds, leaves
 // the length alone and writes one NUL to the buffer; a URL of only spaces gives length 0 (Wine runs:
-// canon_probe.wine.txt rows `E`, wininet_empty.wine.txt).
+// canon_probe.wine.txt rows `E`, empty_probe.wine.txt).
 #[win32_derive::dllexport]
 pub fn InternetCanonicalizeUrlW(
     ctx: &mut Context,
@@ -304,7 +231,7 @@ pub fn InternetCanonicalizeUrlW(
 
     if raw.is_empty() {
         // Nothing to canonicalize: TRUE, the length is left as it was and the buffer gets one NUL
-        // (wininet_empty.wine.txt: rows `X empty`, every flag set, lengths 1, 16 and 100).
+        // (empty_probe.wine.txt: rows `X empty`, every flag set, lengths 1, 16 and 100).
         if !write_wstr(ctx, lpszBuffer, &[]) {
             crate::guest::bad_pointer("InternetCanonicalizeUrlW", lpszBuffer);
             crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);

@@ -2343,7 +2343,7 @@ pub mod ID3DXEffect {
             ),
             Some(RawStop::Annotation) => crate::faked::faked!(
                 "d3dx9",
-                "ID3DXEffect::SetRawValue on an annotation: bytes past its scalar, vector or matrix storage, or any bytes for an array or struct annotation, dropped (Microsoft unrecorded)"
+                "ID3DXEffect::SetRawValue on an annotation: bytes past its last 16-byte slot, or any bytes for a struct annotation, dropped (Microsoft unrecorded)"
             ),
             None => {}
         }
