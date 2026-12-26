@@ -540,9 +540,10 @@ static ENTERED: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 const SEEN_FAST_SIZE: usize = 1024;
 
 thread_local! {
-    /// Recently entered addresses already in SEEN, direct-mapped (u32::MAX: none).
+    /// Recently entered addresses already in SEEN, direct-mapped (0: empty slot; pc 0 falls
+    /// through to SEEN). Zero-initialized so the 4 KiB table stays in `.bss` rather than `.data`.
     static SEEN_FAST: [std::cell::Cell<u32>; SEEN_FAST_SIZE] =
-        const { [const { std::cell::Cell::new(u32::MAX) }; SEEN_FAST_SIZE] };
+        const { [const { std::cell::Cell::new(0) }; SEEN_FAST_SIZE] };
     /// Addresses entered on this thread (a filter in front of ENTERED's lock).
     static SEEN: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
     /// Return addresses of interpreted calls that came back somewhere else (refused at the
@@ -1216,11 +1217,11 @@ pub fn run(ctx: &mut Context, pc: u32) -> u32 {
     }
     // SEEN_FAST filters SEEN's hash lookups (once an address is in SEEN, it stays).
     let k = (pc.wrapping_mul(0x9E37_79B1) >> (32 - SEEN_FAST_SIZE.trailing_zeros())) as usize;
-    if !SEEN_FAST.with(|f| f.get(k).is_some_and(|c| c.get() == pc)) {
+    if pc == 0 || !SEEN_FAST.with(|f| f.get(k).is_some_and(|c| c.get() == pc)) {
         if !SEEN.with(|s| s.borrow().contains(&pc)) {
             note_entry(ctx, pc);
         }
-        if SEEN.with(|s| s.borrow().contains(&pc)) {
+        if pc != 0 && SEEN.with(|s| s.borrow().contains(&pc)) {
             SEEN_FAST.with(|f| f.get(k).map(|c| c.set(pc)));
         }
     }
