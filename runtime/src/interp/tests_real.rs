@@ -334,26 +334,23 @@ fn real_mode_unhooked_div_overflow_truncates() {
     assert_eq!(ctx.cpu.regs.get_dx(), 0);
 }
 
-/// H167: when IVT[0] isn't hooked (e.g. a flat DPMI program running real-mode code via
-/// INT 31h/0301h with a protected-mode exception 0 handler installed via `set_divide_error_hook`),
-/// `div`, `idiv`, and `aam 0` must call `ctx.divide_error` instead of skipping straight to
-/// `default_divide_error`.
+/// H218: unhooked real-mode `div`, `idiv`, and `aam 0` must NOT invoke the protected-mode
+/// `ctx.divide_error` hook while still in real mode (doing so would clear IF, keep real_mode/
+/// segment registers mismatched, and truncate CS above 1 MB). Divide by zero stops aloud naming
+/// the linear faulting address; overflow truncates without invoking the PM hook.
 #[test]
-fn real_mode_unhooked_divide_calls_divide_error_hook() {
+fn real_mode_unhooked_divide_skips_pm_hook_and_stops_on_zero() {
     let _serial = super::tests::serial();
-    // Target recovery block at 1000:0020: mov ax, 0x7777; retf
-    let recover: &[u8] = &[0xb8, 0x77, 0x77, 0xcb];
-    let cases: &[(&str, &[u8], u32, u32, u16)] = &[
+    let zero_cases: &[(&str, &[u8], u32, u32)] = &[
         // 1000:0000: div cl (F6 F1) with cl = 0 (#DE zero)
-        ("div zero", &[0xf6, 0xf1, 0xcb], 0x000a, 0x0000, 0x0000),
-        // 1000:0000: idiv cl (F6 F9) with ax = 0x0100, cl = 1 (#DE overflow)
-        ("idiv overflow", &[0xf6, 0xf9, 0xcb], 0x0100, 0x0001, 0x0000),
+        ("div zero", &[0xf6, 0xf1, 0xcb], 0x000a, 0x0000),
+        // 1000:0000: idiv cl (F6 F9) with cl = 0 (#DE zero)
+        ("idiv zero", &[0xf6, 0xf9, 0xcb], 0x000a, 0x0000),
         // 1000:0000: aam 0 (D4 00) (#DE zero)
-        ("aam zero", &[0xd4, 0x00, 0xcb], 0x002a, 0x0000, 0x0000),
+        ("aam zero", &[0xd4, 0x00, 0xcb], 0x002a, 0x0000),
     ];
-    for &(name, code, eax, ecx, fault_ip) in cases {
-        let mut ctx = context(&[(0x10000, code), (0x10020, recover)]);
-        // Unhooked BIOS default IVT[0] = F000:FE00.
+    for &(name, code, eax, ecx) in zero_cases {
+        let mut ctx = context(&[(0x10000, code)]);
         ctx.memory.write::<u16>(0, 0xfe00);
         ctx.memory.write::<u16>(2, 0xf000);
         ctx.cpu.regs.eax = eax;
@@ -364,16 +361,36 @@ fn real_mode_unhooked_divide_calls_divide_error_hook() {
         ctx.push16(0xff60);
         let h = super::tests_ud::Handler::divide_error(0x10020);
         let mut host = Host(vec![]);
-        run_real(&mut ctx, 0x1000, 0, (0xf000, 0xff60), &mut host, 1000).unwrap();
-        assert_eq!(
-            h.seen(),
-            [(0x10000 + u32::from(fault_ip), eax, 0x00fc)],
-            "{name}: divide_error hook must be invoked with linear faulting IP"
+        let (msg, failure) = super::tests_ud::stopped(|| {
+            let _ = run_real(&mut ctx, 0x1000, 0, (0xf000, 0xff60), &mut host, 1000);
+        });
+        assert!(
+            h.seen().is_empty(),
+            "{name}: protected-mode divide_error hook must not be called in real mode"
         );
-        assert_eq!(
-            ctx.cpu.regs.get_ax(),
-            0x7777,
-            "{name}: must resume at hook target"
+        assert!(
+            msg.contains("0x10000"),
+            "{name}: stop message must name faulting address: {msg}"
         );
+        assert_eq!(failure, Some(("divide-error", 0x10000)), "{name}");
     }
+
+    // Overflow with PM hook installed: must not invoke PM hook; truncates quotient.
+    let mut ctx = context(&[(0x10000, &[0xf6, 0xf9, 0xcb])]);
+    ctx.memory.write::<u16>(0, 0xfe00);
+    ctx.memory.write::<u16>(2, 0xf000);
+    ctx.cpu.regs.eax = 0x0100;
+    ctx.cpu.regs.ecx = 1;
+    ctx.cpu.regs.ss = 0x5000;
+    ctx.cpu.regs.esp = 0x0100;
+    ctx.push16(0xf000);
+    ctx.push16(0xff60);
+    let h = super::tests_ud::Handler::divide_error(0x10020);
+    let mut host = Host(vec![]);
+    run_real(&mut ctx, 0x1000, 0, (0xf000, 0xff60), &mut host, 1000).unwrap();
+    assert!(
+        h.seen().is_empty(),
+        "idiv overflow: protected-mode divide_error hook must not be called in real mode"
+    );
+    assert_eq!(ctx.cpu.regs.get_ax(), 0);
 }

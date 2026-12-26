@@ -8920,6 +8920,13 @@ pub mod tcfn {
         // Where tc's blocks start, and the pieces after a call, a trap or a loop: entries, also
         // where another block that overlaps goes on after a rep movs (`inner`).
         let mut named: HashSet<u32> = order.iter().map(|&(pc, _)| pc).collect();
+        // H216: compiled `ffree st(0)` pops immediately without setting the interpreter's
+        // `FFREE_ST0_END` mark. If a function mixes any stepped `fincstp` with any compiled
+        // `ffree st(0)` not immediately paired with a compiled `fincstp` (e.g. `ffree st(0);
+        // ffree st(1); fincstp; fincstp`), stepping `fincstp` would over-pop; refuse the
+        // function aloud so the whole function runs in the interpreter instead.
+        let mut stepped_fincstp: Option<Instruction> = None;
+        let mut unpaired_compiled_ffree_st0 = false;
         for (pc, ins) in order {
             if ins.is_empty() {
                 continue;
@@ -8950,6 +8957,9 @@ pub mod tcfn {
                     is_trap(i)
                 };
                 if trap || f.stepped.contains(&i_pc) {
+                    if !trap && i.mnemonic() == Mnemonic::Fincstp && stepped_fincstp.is_none() {
+                        stepped_fincstp = Some(*i);
+                    }
                     // The block stops before it and leaves with EXIT_TRAP (End::Gap): the
                     // runtime does what the interpreter's step there does (tcir_trap), as Rust
                     // mode's translation gap comes to. The code after it, where a handler may
@@ -9021,6 +9031,15 @@ pub mod tcfn {
                         if let Some(why) = refused {
                             return Err(reject(&f, i, why));
                         }
+                        if super::is_ffree_st0(i) {
+                            let paired_next = ins.get(k + 1).is_some_and(|nxt| {
+                                nxt.mnemonic() == Mnemonic::Fincstp
+                                    && !f.stepped.contains(&f.ip_of(nxt))
+                            });
+                            if !paired_next {
+                                unpaired_compiled_ffree_st0 = true;
+                            }
+                        }
                         f.instrs.push(*i);
                         continue;
                     }
@@ -9047,6 +9066,9 @@ pub mod tcfn {
                 piece(&mut f, at, from, End::Stop(next))
                     .map_err(|()| reject(&f, &ins[0], TWICE))?;
             }
+        }
+        if let Some(fi) = stepped_fincstp.filter(|_| unpaired_compiled_ffree_st0) {
+            return Err(reject(&f, &fi, "unpaired fincstp with ffree st(0)"));
         }
         f.inner.retain(|pc| !named.contains(pc));
         // The element loops, after the blocks an address names, which keep their numbers.

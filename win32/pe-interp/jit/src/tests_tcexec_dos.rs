@@ -2420,3 +2420,164 @@ fn tc_dos_vga_planar_rep_string_ops() {
         },
     );
 }
+
+/// H216: combined compiled + stepped flat-DOS `fincstp` execution.
+/// - Lone `fincstp` steps cleanly after compiled `fld`s and pops 1.
+/// - Compiled paired `ffree st(0); fincstp` followed by a stepped `fincstp` pops 2.
+/// - Unpaired `ffree st(0); ffree st(1); fincstp; fincstp` is refused aloud by both
+///   `form_dos_steps` and `form_steps` instead of over-popping 3.
+#[test]
+fn tc_dos_fincstp_compiled_and_stepped() {
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+
+    use crate::tests_tcexec_fns::{CODE, assemble, blocks_of, init, load, stubs};
+    use crate::{front, ir, llvm};
+    use runtime::{Context, FuncFn};
+
+    if !alone("tc_dos_fincstp_compiled_and_stepped") {
+        return;
+    }
+
+    type TFn = unsafe extern "C-unwind" fn(*mut u8, *mut u8, u32) -> u64;
+    thread_local! {
+        static FNS: RefCell<HashMap<u32, (u32, TFn)>> = RefCell::default();
+    }
+    fn enter_entry(ctx: &mut Context, entry: u32) -> u32 {
+        let (func, t) = FNS.with_borrow(|f| f[&entry]);
+        runtime::tcir::enter(ctx, entry, func, t)
+    }
+
+    let run_case = |tag: &str, body: Asm, expect: &[f64]| {
+        let bytes = assemble(&body, CODE, tag);
+        let all: Vec<_> = blocks_of(&bytes, CODE, &[])
+            .into_iter()
+            .flat_map(|(_, v)| v)
+            .collect();
+        let mut stepped = HashSet::new();
+        let mut splits = Vec::new();
+        for (k, i) in all.iter().enumerate() {
+            let prev = k.checked_sub(1).map(|p| &all[p]);
+            if !front::tcfn::lowers_dos(i, prev) {
+                stepped.insert(i.ip32());
+                splits.push(i.next_ip32());
+            }
+        }
+        assert!(
+            !stepped.is_empty(),
+            "{tag}: expected at least one stepped fincstp"
+        );
+        let blocks = blocks_of(&bytes, CODE, &splits);
+        let refs: Vec<_> = blocks.iter().map(|(pc, v)| (*pc, &v[..])).collect();
+        let f = front::tcfn::form_dos_steps(CODE, &refs, false, stepped)
+            .unwrap_or_else(|e| panic!("{tag}: form_dos_steps failed: {e:?}"));
+        let r = front::tcfn::lower(&f).0;
+        ir::verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        let ll = llvm::module_tc_target(&[&r], &|_| None, false);
+        let Some(m) = load(&ll, &stubs(&Default::default()), tag, &[CODE]) else {
+            return;
+        };
+        let t = m.fns[0];
+        let mut entries: Vec<(u32, FuncFn)> = Vec::new();
+        FNS.with_borrow_mut(|map| {
+            map.clear();
+            for &(pc, _) in &blocks {
+                map.insert(pc, (CODE, t));
+                entries.push((pc, enter_entry as FuncFn));
+            }
+        });
+        entries.sort_by_key(|&(pc, _)| pc);
+        let entries: &'static [(u32, FuncFn)] = Box::leak(entries.into_boxed_slice());
+
+        let mut ctx = Context::new(
+            runtime::CPU::default(),
+            0,
+            0,
+            runtime::Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::made(entries),
+        );
+        init(&mut ctx, 0);
+        ctx.memory[CODE..][..bytes.len()].copy_from_slice(&bytes);
+        runtime::interp_api::add_code_range(CODE, CODE + bytes.len() as u32, true);
+        let ret = runtime::tcir::enter(&mut ctx, CODE, CODE, t);
+        assert_eq!(ret, DONE, "{tag}: return address");
+        assert_eq!(ctx.cpu.fpu.st_top, 8, "{tag}: x87 stack must end empty");
+        for (k, &want) in expect.iter().enumerate() {
+            let got = ctx.memory.read::<f64>(DATA + (k as u32) * 8);
+            assert_eq!(got, want, "{tag}: stored slot {k}");
+        }
+    };
+
+    // 1. Compiled `fld`s + stepped lone `fincstp` + compiled `fstp`s: pops exactly 1.
+    run_case(
+        "dos_lone_fincstp",
+        Box::new(|a: &mut CodeAssembler| {
+            a.fld1()?;
+            a.fld1()?;
+            a.fadd_2(st0, st1)?; // 2.0, 1.0
+            a.fld1()?;
+            a.fadd_2(st0, st1)?; // 3.0, 2.0, 1.0
+            a.fincstp()?; // stepped: pops 3.0
+            a.fstp(qword_ptr(esi))?;
+            a.fstp(qword_ptr(esi + 8))?;
+            a.ret()
+        }),
+        &[2.0, 1.0],
+    );
+
+    // 2. Compiled paired `ffree st(0); fincstp` + stepped `fincstp`: pops exactly 2.
+    run_case(
+        "dos_paired_then_lone_fincstp",
+        Box::new(|a: &mut CodeAssembler| {
+            a.fld1()?;
+            a.fld1()?;
+            a.fadd_2(st0, st1)?; // 2.0, 1.0
+            a.fld1()?;
+            a.fadd_2(st0, st1)?; // 3.0, 2.0, 1.0
+            a.ffree(st0)?;
+            a.fincstp()?; // paired: compiled (pops 3.0)
+            a.fincstp()?; // lone: stepped (pops 2.0)
+            a.fstp(qword_ptr(esi))?;
+            a.ret()
+        }),
+        &[1.0],
+    );
+
+    // 3. Unpaired `ffree st(0); ffree st(1); fincstp; fincstp`: must be refused aloud in both
+    //    flat DOS and 32-bit Windows so the interpreter runs the whole function (pops 2, never 3).
+    let bad_asm: Asm = Box::new(|a: &mut CodeAssembler| {
+        a.ffree(st0)?;
+        a.ffree(st1)?;
+        a.fincstp()?;
+        a.fincstp()?;
+        a.ret()
+    });
+    let bad = assemble(&bad_asm, CODE, "dos_unpaired_ffree_fincstp");
+    let all: Vec<_> = blocks_of(&bad, CODE, &[])
+        .into_iter()
+        .flat_map(|(_, v)| v)
+        .collect();
+    let stepped: HashSet<u32> = all
+        .iter()
+        .enumerate()
+        .filter(|&(k, i)| !front::tcfn::lowers_dos(i, k.checked_sub(1).map(|p| &all[p])))
+        .map(|(_, i)| i.ip32())
+        .collect();
+    let splits: Vec<u32> = all
+        .iter()
+        .filter(|i| stepped.contains(&i.ip32()))
+        .map(|i| i.next_ip32())
+        .collect();
+    let blocks = blocks_of(&bad, CODE, &splits);
+    let refs: Vec<_> = blocks.iter().map(|(pc, v)| (*pc, &v[..])).collect();
+    let err_dos = front::tcfn::form_dos_steps(CODE, &refs, false, stepped.clone())
+        .err()
+        .expect("flat DOS must refuse unpaired ffree st(0) + stepped fincstp");
+    assert_eq!(err_dos.why, "unpaired fincstp with ffree st(0)");
+    let err_win = front::tcfn::form_steps(CODE, &refs, stepped)
+        .err()
+        .expect("Win32 must refuse unpaired ffree st(0) + stepped fincstp");
+    assert_eq!(err_win.why, "unpaired fincstp with ffree st(0)");
+}

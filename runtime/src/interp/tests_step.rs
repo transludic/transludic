@@ -409,3 +409,22 @@ fn fincstp_stack_depth_and_ffree_mark_clearing() {
     );
     assert_eq!(ctx.cpu.fpu.get(0), 10.0);
 }
+
+/// H219: a lone `fincstp` in a 32-bit Windows program is listed in `steppable::ROWS` and
+/// steps cleanly through `step_win`, popping one item on a non-empty x87 stack and keeping
+/// an empty stack at `st_top == 8`.
+#[test]
+fn lone_fincstp_steps_in_windows() {
+    let _serial = serial();
+    let mut ctx = context(&[0xd9, 0xf7]);
+    ctx.cpu.fpu.push(1.5);
+    ctx.cpu.fpu.push(2.5);
+    assert_eq!(went(step_win(&mut ctx, CODE)), ("jump", CODE + 2));
+    assert_eq!(ctx.cpu.fpu.st_top, 7);
+    assert_eq!(ctx.cpu.fpu.get(0), 1.5);
+
+    let mut ctx = context(&[0xd9, 0xf7]);
+    assert_eq!(ctx.cpu.fpu.st_top, 8);
+    assert_eq!(went(step_win(&mut ctx, CODE)), ("jump", CODE + 2));
+    assert_eq!(ctx.cpu.fpu.st_top, 8);
+}

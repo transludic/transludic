@@ -448,8 +448,9 @@ fn flat_dos_fincstp_smc_branch_and_steps() {
         .expect("flat-DOS SMC jne near retarget must lower");
 
     // 3. Unlowerable flat-DOS instructions (`arpl`, `verr`, `verw`, `ud0`, `reservednop`,
-    //    standalone `fincstp`, and `ffree st(0); ffree st(1); fincstp; fincstp`) lower via
-    //    interpreter steps when `ir_steps` is active (matching 32-bit Windows).
+    //    standalone `fincstp`, and paired `ffree st(0); fincstp` followed by standalone
+    //    `fincstp`) lower via interpreter steps when `ir_steps` is active (matching 32-bit
+    //    Windows).
     for (name, bytes) in [
         ("arpl", &[0x63, 0xc0, 0xc3][..]),
         ("verr", &[0x0f, 0x00, 0xe0, 0xc3]),
@@ -458,8 +459,8 @@ fn flat_dos_fincstp_smc_branch_and_steps() {
         ("reservednop", &[0x0f, 0x1d, 0x3f, 0xc3]),
         ("fincstp", &[0xd9, 0xf7, 0xc3]),
         (
-            "ffree_ffree_fincstp_fincstp",
-            &[0xdd, 0xc0, 0xdd, 0xc1, 0xd9, 0xf7, 0xd9, 0xf7, 0xc3],
+            "paired_ffree_fincstp_then_fincstp",
+            &[0xdd, 0xc0, 0xd9, 0xf7, 0xd9, 0xf7, 0xc3],
         ),
     ] {
         let mut s = State {
@@ -491,6 +492,41 @@ fn flat_dos_fincstp_smc_branch_and_steps() {
             .flat_map(|b| &b.ops)
             .any(|op| matches!(op, ir::Op::Br(ir::Target::Out(e)) if e.kind == ir::EXIT_TRAP));
         assert!(has_trap, "flat-DOS {name} must emit EXIT_TRAP step");
+    }
+
+    // 4. H216: `ffree st(0); ffree st(1); fincstp; fincstp` mixes an unpaired compiled
+    //    `ffree st(0)` with stepped `fincstp`s, which would pop three times if compiled+stepped.
+    //    `try_ir` must refuse the whole function aloud (in both flat DOS and 32-bit Windows) so
+    //    F1 routes it to the interpreter instead.
+    let h216 = &[0xdd, 0xc0, 0xdd, 0xc1, 0xd9, 0xf7, 0xd9, 0xf7, 0xc3];
+    for flat_dos in [true, false] {
+        let mut s = State {
+            module: Module::Windows(WindowsModule {
+                bits: 32,
+                flat_dos,
+                image_base: 0x1000,
+                entry_point: 0x1000,
+                code_memory: 0x1000..0x2000,
+                ..Default::default()
+            }),
+            ir_steps: Some(super::Steps::default()),
+            ..Default::default()
+        };
+        s.mem.reserve("code".into(), 0x1000, 0x100);
+        s.mem.write_bytes(0x1000, h216);
+        s.gather(crate::Gather {
+            entry_points: vec![crate::EntryPoint::Single(crate::IP::Flat(0x1000))],
+            ..Default::default()
+        });
+        let p = super::func::partition(&s.blocks, &s.jump_targets, 0x1000, &[]);
+        let cg = CodeGen::new(&s, false, false, false);
+        let err = cg
+            .try_ir(&p.funcs[0], &p, &s.blocks)
+            .expect_err("ffree st(0); ffree st(1); fincstp; fincstp must be refused aloud");
+        assert_eq!(
+            err.0, "unpaired fincstp with ffree st(0)",
+            "flat_dos={flat_dos}: {err:?}"
+        );
     }
 }
 
