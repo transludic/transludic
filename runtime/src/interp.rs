@@ -1598,6 +1598,13 @@ mod tests_dropped;
 mod tests_epoch;
 #[cfg(test)]
 mod tests_exit_flags;
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_os = "linux",
+    not(any(feature = "guest-fold", feature = "null_page_check"))
+))]
+mod tests_fault_state;
 #[cfg(test)]
 mod tests_gp_fallback;
 #[cfg(test)]
