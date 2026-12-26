@@ -108,13 +108,16 @@ impl State {
         }
     }
 
-    /// What the low byte of register `r` can be.
+    /// What the low byte of register `r` can be. Two bounds that don't meet are of a path that never
+    /// runs: only the byte's own then (deusex-web issue 3429).
     fn byte(&self, r: usize) -> Range {
         let (b, all) = (self.vals[LOW + r], self.vals[r]);
-        match all.0 >= 0 && all.1 <= 0xff {
-            true => (b.0.max(all.0), b.1.min(all.1)),
-            false => (b.0.max(0), b.1.min(0xff)),
+        let own = (b.0.max(0), b.1.min(0xff));
+        if all.0 < 0 || all.1 > 0xff {
+            return own;
         }
+        let both = (own.0.max(all.0), own.1.min(all.1));
+        if both.0 <= both.1 { both } else { own }
     }
 
     /// Nothing is known of the value at `p` any more, nor of its low byte.
@@ -224,13 +227,17 @@ pub(crate) fn readonly(module: &Module, mem: &Memory, at: std::ops::Range<u32>) 
         && mem.mappings.vec().iter().any(image)
 }
 
-/// The addresses of the entries of `table` with an index in `index`: read-only ones.
+/// The addresses of the entries of `table` with an index in `index`: read-only ones, and at least
+/// one.
 pub(crate) fn entries(
     module: &Module,
     mem: &Memory,
     table: u32,
     (lo, hi): Range,
 ) -> Option<std::ops::Range<u32>> {
+    if lo > hi {
+        return None;
+    }
     let (lo, hi) = (lo as i64, hi as i64);
     let at = |n: i64| u32::try_from(table as i64 + 4 * n).ok();
     let at = at(lo)?..at(hi + 1)?;

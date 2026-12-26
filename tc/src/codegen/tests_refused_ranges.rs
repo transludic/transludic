@@ -308,6 +308,16 @@ fn shapes() -> Vec<Shape> {
             a.ja(to.out)?;
             jump(a, e, eax)?;
         }
+        // No value is both, so the jump never runs (issue 3429). The byte's bound is taken alone.
+        "compares_of_a_register_and_its_byte_that_do_not_meet" "y" |a, e, to| {
+            a.and(eax, 7)?;
+            a.cmp(eax, 2)?;
+            a.ja(to.out)?;
+            a.cmp(al, 3)?;
+            a.jne(to.out)?;
+            a.movzx(ecx, al)?;
+            jump(a, e, ecx)?;
+        }
         // Guards today's behaviour, and passes without the ranges of bytes too (issue 3429): the
         // comparison bounds the index on one of the two ways only.
         "compare_of_a_byte_on_one_of_two_ways" "n" |a, e, to| {
@@ -640,6 +650,16 @@ fn shapes() -> Vec<Shape> {
             return each_others_index(a, e, true);
         }
     }
+}
+
+/// Bounds that don't meet are of a path that never runs, not of a table with fewer than no entries.
+#[test]
+fn a_table_has_no_entries_between_bounds_that_do_not_meet() {
+    let p = program(vec![case("ret", &[], &[|a, _| a.ret()])]);
+    let s = gathered(&p, None, true);
+    let entries = |index| crate::gather::ranges::entries(&s.module, &s.mem, TABLES, index);
+    assert_eq!(entries((4, 4)), Some(TABLES + 16..TABLES + 20));
+    assert_eq!(entries((5, 4)), None);
 }
 
 #[test]
