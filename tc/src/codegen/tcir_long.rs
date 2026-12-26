@@ -72,7 +72,7 @@ fn builtin_entry(symbol: &str, func: &str) -> String {
 /// mode convention isn't this one.
 fn mode_check() -> String {
     format!(
-        "runtime::ir_mode_check!({});\nconst _: () = assert!(runtime::tcir_long::ABI == {ABI});",
+        "runtime::ir_mode_check!(long {});\nconst _: () = assert!(runtime::tcir_long::ABI == {ABI});",
         runtime::exit_kind::ABI
     )
 }
@@ -375,22 +375,22 @@ impl CodeGen<'_> {
         let dir = format!("{outdir}/ir");
         log::info!("{}", summary(&long));
         let (lowered, unlowered, gaps) = reports(&long);
-        if !long.refused.is_empty() {
-            // Nothing can run what isn't lowered: refresh all IR lists (N2) before stopping.
-            std::fs::create_dir_all(&dir)?;
-            write_if_changed(&format!("{dir}/lowered.txt"), lowered.as_bytes())?;
-            write_if_changed(&format!("{dir}/unlowered.txt"), unlowered.as_bytes())?;
-            write_if_changed(&format!("{dir}/gap_exits.txt"), gaps.as_bytes())?;
-            anyhow::bail!("{}", not_lowered(&long));
-        }
+        // H324: check refused functions and unmatched TC_HOOK entries together in a single stop
+        // (refreshing all IR lists before stopping so stale lists never stay on disk).
         let hooks = func::hooked_addrs()?;
+        let mut errs = Vec::new();
+        if !long.refused.is_empty() {
+            errs.push(not_lowered(&long));
+        }
         if let Err(err) = self.check_unmatched_hooks(&hooks, part) {
-            // N2: write the IR reports before stopping on an unmatched hook so old lists never stay.
+            errs.push(err.to_string());
+        }
+        if !errs.is_empty() {
             std::fs::create_dir_all(&dir)?;
             write_if_changed(&format!("{dir}/lowered.txt"), lowered.as_bytes())?;
             write_if_changed(&format!("{dir}/unlowered.txt"), unlowered.as_bytes())?;
             write_if_changed(&format!("{dir}/gap_exits.txt"), gaps.as_bytes())?;
-            return Err(err);
+            anyhow::bail!("{}", errs.join("\n"));
         }
         if long.funcs.is_empty() {
             tcir::clear_ir(outdir);

@@ -24,8 +24,6 @@ use crate::ir::*;
 
 #[path = "llvm_indirect.rs"]
 mod indirect;
-#[allow(unused_imports)]
-pub use body::intra_frame_ret_blocks;
 pub use body::{
     BodyFacts, compute_cycle_cuts, intra_frame_ret_blocks_with, prove_closed_callees,
     prove_normal_returns, prove_setjmp, prove_stack_switch, prove_unread_ret_addr,

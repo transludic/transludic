@@ -673,8 +673,9 @@ fn refused_and_unmatched_hooks_combined_and_long_refusal_refreshes_lowered() {
         );
     });
 
-    // N2 addendum: 64-bit module with one lowered (0x1000) and one refused (0x1020: iret / 0xcf)
-    // must overwrite stale ir/lowered.txt before stopping.
+    // N2 addendum + H324: 64-bit module with one lowered (0x1000), one refused (0x1020: iret),
+    // and an unmatched TC_HOOK (0xdead_beef) must overwrite stale ir/lowered.txt and report
+    // BOTH the refused function and the unmatched hook in a single stop.
     let state64 = make_state(
         64,
         &[(0x1000, &[0xb8, 1, 0, 0, 0, 0xc3]), (0x1020, &[0xcf])],
@@ -682,15 +683,17 @@ fn refused_and_unmatched_hooks_combined_and_long_refusal_refreshes_lowered() {
     std::fs::create_dir_all(dir.join("ir")).unwrap();
     std::fs::write(dir.join("ir/lowered.txt"), "stale_lowered64\n").unwrap();
     std::fs::write(dir.join("ir/unlowered.txt"), "stale_unlowered64\n").unwrap();
-    let mut cg64 = CodeGen::new(&state64, false, true, false);
-    let err = cg64
-        .gen_blocks(dir.to_str().unwrap())
-        .expect_err("64-bit refused function must stop tc")
-        .to_string();
-    assert!(
-        err.contains("1020"),
-        "unexpected 64-bit refusal error: {err}"
-    );
+    with_hooked_for_test(&[0xdead_beef], || {
+        let mut cg64 = CodeGen::new(&state64, false, true, false);
+        let err = cg64
+            .gen_blocks(dir.to_str().unwrap())
+            .expect_err("64-bit refused function + unmatched TC_HOOK must stop tc")
+            .to_string();
+        assert!(
+            err.contains("1020") && err.contains("0xdeadbeef"),
+            "H324: single 64-bit error must report both refused function and unmatched hook: {err}"
+        );
+    });
     let low64 = std::fs::read_to_string(dir.join("ir/lowered.txt"))
         .expect("64-bit ir/lowered.txt must be refreshed on refusal");
     assert!(

@@ -3529,7 +3529,7 @@ fn h277_h280_h283_intra_frame_ret_ebx_esi_div_and_leaf() {
         a.ret()
     });
     assert!(
-        crate::llvm::intra_frame_ret_blocks(&via_ebx)
+        crate::llvm::intra_frame_ret_blocks_with(&via_ebx, &|_| None)
             .into_iter()
             .any(|b| b),
         "H277: push; ret after restoring esp from ebx across call must be flagged"
@@ -3544,7 +3544,7 @@ fn h277_h280_h283_intra_frame_ret_ebx_esi_div_and_leaf() {
         a.ret()
     });
     assert!(
-        crate::llvm::intra_frame_ret_blocks(&via_esi)
+        crate::llvm::intra_frame_ret_blocks_with(&via_esi, &|_| None)
             .into_iter()
             .any(|b| b),
         "H277: push; ret after restoring esp from esi across call must be flagged"
@@ -3558,7 +3558,7 @@ fn h277_h280_h283_intra_frame_ret_ebx_esi_div_and_leaf() {
         a.ret()
     });
     assert!(
-        !crate::llvm::intra_frame_ret_blocks(&normal_ebx)
+        !crate::llvm::intra_frame_ret_blocks_with(&normal_ebx, &|_| None)
             .into_iter()
             .any(|b| b),
         "H277 negative: normal ret after restoring esp from ebx must NOT be flagged"
@@ -3571,7 +3571,7 @@ fn h277_h280_h283_intra_frame_ret_ebx_esi_div_and_leaf() {
         a.ret()
     });
     assert!(
-        crate::llvm::intra_frame_ret_blocks(&after_div)
+        crate::llvm::intra_frame_ret_blocks_with(&after_div, &|_| None)
             .into_iter()
             .any(|b| b),
         "H283: push; ret after idiv must still track ESP through LoadState(param_off(6))"
