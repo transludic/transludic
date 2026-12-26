@@ -50,8 +50,7 @@ fn replay(name: &str, heading: &'static str) {
             ordinals: &[],
             imports: &[],
             resources: 0..0,
-            blocks: &[],
-            funcs: &[],
+            funcs: runtime::CodeMap::EMPTY,
             init: |_, _, _| {},
         };
         crate::modules::set_modules_for_tests(&[Box::leak(Box::new(exe))]);
