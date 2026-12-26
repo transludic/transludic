@@ -759,11 +759,24 @@ fn h51_native_tail_jumps_ignore_attention_and_cross_form_jumps_bound_jump_depth(
         "native begin_bounded_call must compare @llvm.stacksave.p0() against HOST_STACK_FLOOR_OFF:\n{}",
         ac_text[0]
     );
-    // H387: verify `@llvm.stacksave.p0()` does not force a frame pointer (`movq %rsp, %rbp`) on x86-64.
+    // H387 / H448: verify `@llvm.stacksave.p0()` does not force a frame pointer on x86-64 or ARM64
+    // (`asm()` joins instruction tokens with single spaces).
     if let Some(code) = crate::tests_calls::asm(&X86_64, &ac_text[0]) {
         assert!(
-            !code.iter().any(|l| l.contains("movq\t%rsp, %rbp")),
-            "H387: @llvm.stacksave.p0() must not force a frame pointer on x86-64:\n{}",
+            !code.iter().any(|l| l.contains("movq %rsp, %rbp")),
+            "H387/H448: @llvm.stacksave.p0() must not force a frame pointer on x86-64:\n{}",
+            code.join("\n")
+        );
+    }
+    let mut ac_plan_arm = llvm::Indirect::new(&ac_regions, &[], |_| true);
+    ac_plan_arm.registers = Some(&crate::calls::ARM64);
+    let (_, arm_ll) = llvm::module_tc_linked(&ac_regions[0], &ac_by_pc, &ac_resolve, &ac_plan_arm);
+    if let Some(code) = crate::tests_calls::asm(&crate::calls::ARM64, &arm_ll.expect("arm64 row")) {
+        assert!(
+            !code
+                .iter()
+                .any(|l| l.contains("mov x29, sp") || l.contains("add x29, sp")),
+            "H387/H448: @llvm.stacksave.p0() must not force a frame pointer on ARM64:\n{}",
             code.join("\n")
         );
     }
@@ -1175,4 +1188,219 @@ fn h348_register_form_direct_call_and_indirect_tail_jump_recursion() {
         "H348/H387: 200-level register-form recursion must drop zero entries to the interpreter"
     );
     assert!(!lt.ctx.unwinding);
+}
+
+/// H448 (a, b, e): generated register-form code under `host_stack_floor`:
+/// - (a) cross-form jump (`tr_A -> tm_B`) followed by 100-level recursion (`C`),
+/// - (b) `S` (middle-entered) tail-jumps to `G` and `G` calls `S` 100 levels deep (> 64),
+/// - (e) 100-level recursion with indirect tail jump after switching to a lower guest stack.
+#[test]
+fn h448_generated_cross_form_cycle_and_lower_guest_stack_recursion() {
+    use crate::tests_tcexec_fns::{assemble, blocks_of};
+    use std::sync::atomic::AtomicUsize;
+    let _serial = crate::tests_exec::serial();
+    let host_row = crate::calls::Row::of(std::env::consts::ARCH).unwrap_or(&crate::calls::X86_64);
+
+    // (a) A (primary) -> B's middle body (`tm_B`) -> C (recursive 100 levels).
+    {
+        let b_mid = at(1) + 1;
+        let fa = b(move |a| a.jmp(b_mid as u64));
+        let fb = b(|a| {
+            a.nop()?;
+            a.call(at(2) as u64)?;
+            a.add(ebx, 1000)?;
+            a.ret()
+        });
+        let fc = b(|a| {
+            let mut done = a.create_label();
+            a.test(edx, edx)?;
+            a.jz(done)?;
+            a.dec(edx)?;
+            a.inc(ebx)?;
+            a.call(at(2) as u64)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        });
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
+        let ra = install_leaf(&mut ctx, at(0), fa);
+        let bytes_b = assemble(&fb, at(1), "h448_a_b");
+        ctx.memory.bytes[at(1) as usize..][..bytes_b.len()].copy_from_slice(&bytes_b);
+        let blocks_b = blocks_of(&bytes_b, at(1), &[b_mid]);
+        let refs_b: Vec<_> = blocks_b.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let rb = crate::front::tcfn::lower(&crate::front::tcfn::form(at(1), &refs_b).unwrap()).0;
+        let rc = install_leaf(&mut ctx, at(2), fc);
+        let regions = vec![ra, rb, rc];
+        let by_pc: HashMap<u32, &Region> = regions.iter().map(|r| (r.pc, r)).collect();
+        let mut plan = llvm::Indirect::new(&regions, &[], |_| true);
+        plan.registers = Some(host_row);
+        let resolve = |pc: u32| Some(format!("tcc_{:x}", if pc == b_mid { at(1) } else { pc }));
+        let text: Vec<String> = regions
+            .iter()
+            .map(|r| {
+                llvm::module_tc_linked(r, &by_pc, &resolve, &plan)
+                    .1
+                    .expect("native")
+            })
+            .collect();
+        assert!(text[0].contains(&format!("@tm_{:x}(", at(1))));
+        let stubs = crate::tests_tcexec_fns::stubs(&BTreeSet::new());
+        let mut mods: Vec<&str> = text.iter().map(String::as_str).collect();
+        mods.push(&stubs);
+        let Some(m) =
+            crate::tests_tcexec_fns::load_modules(&mods, "h448_a_cross_rec", &[CODE, at(1)])
+        else {
+            return;
+        };
+        init(&mut ctx, 0);
+        ctx.cpu.regs.edx = 100;
+        ctx.cpu.regs.ebx = 0;
+        ctx.cpu.regs.esp = STACK;
+        ctx.memory.write::<u32>(STACK, DONE);
+        ctx.host_stack_floor = runtime::host_sp().saturating_sub(256 * 1024) as u64;
+        let mem = ctx.memory.base_ptr();
+        let st = (&raw mut ctx.cpu) as *mut u8;
+        let raw = unsafe { (m.fns[0])(st, mem, CODE) };
+        assert_eq!(unpack(raw), (0, DONE), "H448(a) must complete cleanly");
+        assert_eq!(ctx.cpu.regs.ebx, 1100);
+        assert!(!ctx.unwinding);
+    }
+
+    // (b) S (`tm_S`) tail-jumps to G (`tr_G`) and G calls S (`tm_S`) 100 levels deep (> 64).
+    {
+        let s_mid = at(0) + 1;
+        let fn_s = b(|a| {
+            let mut done = a.create_label();
+            a.nop()?;
+            a.test(edx, edx)?;
+            a.jz(done)?;
+            a.dec(edx)?;
+            a.inc(ebx)?;
+            a.jmp(at(1) as u64)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        });
+        let fn_g = b(move |a| {
+            a.call(s_mid as u64)?;
+            a.ret()
+        });
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
+        let bytes_s = assemble(&fn_s, at(0), "h448_b_s");
+        ctx.memory.bytes[at(0) as usize..][..bytes_s.len()].copy_from_slice(&bytes_s);
+        let blocks_s = blocks_of(&bytes_s, at(0), &[s_mid]);
+        let refs_s: Vec<_> = blocks_s.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let rs = crate::front::tcfn::lower(&crate::front::tcfn::form(at(0), &refs_s).unwrap()).0;
+        let rg = install_leaf(&mut ctx, at(1), fn_g);
+        let regions = vec![rs, rg];
+        let by_pc: HashMap<u32, &Region> = regions.iter().map(|r| (r.pc, r)).collect();
+        let mut plan = llvm::Indirect::new(&regions, &[], |_| true);
+        plan.registers = Some(host_row);
+        let resolve = |pc: u32| Some(format!("tcc_{:x}", if pc == s_mid { at(0) } else { pc }));
+        let text: Vec<String> = regions
+            .iter()
+            .map(|r| {
+                llvm::module_tc_linked(r, &by_pc, &resolve, &plan)
+                    .1
+                    .expect("native")
+            })
+            .collect();
+        assert!(text[0].contains(&format!("@tr_{:x}(", at(1))));
+        assert!(text[1].contains(&format!("@tm_{:x}(", at(0))));
+        let stubs = crate::tests_tcexec_fns::stubs(&BTreeSet::new());
+        let mut mods: Vec<&str> = text.iter().map(String::as_str).collect();
+        mods.push(&stubs);
+        let Some(m) = crate::tests_tcexec_fns::load_modules(&mods, "h448_b_sg_cycle", &[at(1)])
+        else {
+            return;
+        };
+        init(&mut ctx, 0);
+        ctx.cpu.regs.edx = 100;
+        ctx.cpu.regs.ebx = 0;
+        ctx.cpu.regs.esp = STACK;
+        ctx.memory.write::<u32>(STACK, DONE);
+        ctx.host_stack_floor = runtime::host_sp().saturating_sub(256 * 1024) as u64;
+        let mem = ctx.memory.base_ptr();
+        let st = (&raw mut ctx.cpu) as *mut u8;
+        let raw = unsafe { (m.fns[0])(st, mem, at(1)) };
+        assert_eq!(
+            unpack(raw),
+            (0, DONE),
+            "H448(b): 100-level S->G->S cross-form cycle must complete cleanly"
+        );
+        assert_eq!(ctx.cpu.regs.ebx, 100);
+        assert!(!ctx.unwinding);
+    }
+
+    // (e) Switch to a lower guest stack (`STACK - 0x40000`), then recurse 100 levels with an
+    //     indirect tail jump (`tcir_jump`).
+    {
+        let switch_caller = b(|a| {
+            a.mov(esi, esp)?;
+            a.mov(esp, STACK - 0x40000)?;
+            a.call(at(1) as u64)?;
+            a.mov(esp, esi)?;
+            a.ret()
+        });
+        let rec = b(|a| {
+            let mut done = a.create_label();
+            a.test(edx, edx)?;
+            a.jz(done)?;
+            a.dec(edx)?;
+            a.inc(ebx)?;
+            a.call(at(2) as u64)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        });
+        let thunk = b(|a| {
+            a.mov(eax, dword_ptr(ecx))?;
+            a.jmp(dword_ptr(eax + 8))
+        });
+        let Some(mut lt) = link_native(
+            "h448_e_lower_stack_rec",
+            vec![switch_caller, rec, thunk],
+            Default::default(),
+        ) else {
+            return;
+        };
+        static REC_PTR: AtomicUsize = AtomicUsize::new(0);
+        REC_PTR.store(lt.m.fns[1] as *const () as usize, Ordering::Release);
+        fn dispatch_rec_e(ctx: &mut Context, entry: u32) -> u32 {
+            let f: runtime::tcir::TFn =
+                unsafe { std::mem::transmute(REC_PTR.load(Ordering::Acquire)) };
+            runtime::tcir::enter(ctx, entry, at(1), f)
+        }
+        static FUNCS_E: &[(u32, runtime::FuncFn)] = &[(at(1), dispatch_rec_e)];
+        lt.ctx.funcs = runtime::CodeMap::made(FUNCS_E);
+        lt.ctx.memory.write::<u32>(DATA, DATA + 16);
+        lt.ctx.memory.write::<u32>(DATA + 16 + 8, at(1));
+        init(&mut lt.ctx, 0);
+        lt.ctx.cpu.regs.ecx = DATA;
+        lt.ctx.cpu.regs.edx = 100;
+        lt.ctx.cpu.regs.ebx = 0;
+        lt.ctx.cpu.regs.esp = STACK;
+        lt.ctx.memory.write::<u32>(STACK, DONE);
+        lt.ctx.host_stack_floor = 0;
+        let raw = run_body_raw(&mut lt, CODE);
+        assert_eq!(
+            unpack(raw),
+            (0, DONE),
+            "H448(e): 100-level recursion after lower guest stack switch must complete cleanly"
+        );
+        assert_eq!(lt.ctx.cpu.regs.ebx, 100);
+        assert_eq!(lt.ctx.cpu.regs.esp, STACK + 4);
+        assert!(!lt.ctx.unwinding);
+    }
 }

@@ -58,11 +58,13 @@ pub struct Row {
     pub abi: Option<&'static str>,
     /// Whether calls and tail jumps check `Context::depth` against `@tcir_max_depth` and refuse
     /// with `EXIT_UNWIND`. True on wasm32 (fixed browser stack) and explicit checked-depth rows;
-    /// false on native x86-64/ARM64 where protected host stacks bound recursion and attention is
-    /// polled at loop headers and call-graph cycle cuts.
+    /// false on native x86-64/ARM64 where `Context::host_stack_floor` bounds host stack nesting
+    /// (unwinding outer frames to the trampoline only if the host stack actually runs out) and
+    /// attention is polled at loop headers and call-graph cycle cuts.
     pub depth_checked: bool,
     /// Whether ordinary call return addresses stay enterable in `K` (kept.rs). False on native
-    /// unchecked rows once all 5 unwind paths preserve live outer frames (eliminating ~98% of
+    /// unchecked rows (ordinary calls stay live; a rare refusal at `host_stack_floor` unwinds
+    /// outer frames and resumes dropped return addresses via the interpreter, eliminating ~98% of
     /// `tm_`), and false on wasm32 (which keeps outermost loop headers and recursive-function
     /// return entries instead). True only on explicit finite-depth checked rows (`X86_64_CHECKED`).
     pub resumes_at_returns: bool,

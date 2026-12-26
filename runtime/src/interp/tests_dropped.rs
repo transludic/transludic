@@ -550,10 +550,10 @@ fn intra_frame_push_ret_in_refused_function_stays_in_interpreter() {
 }
 
 /// H297, H300, H301, H302:
-/// - H297 (+ H285 builtin case): at `jump_depth == 64`, `tcir_jump`, `tcir_ret_dispatch`, and
+/// - H297 (+ H285 builtin case): below `host_stack_floor`, `tcir_jump`, `tcir_ret_dispatch`, and
 ///   portable `finish(EXIT_JUMP)` still run a builtin in place (never handing a builtin to the
 ///   trampoline), for both an ordinary import and a `longjmp`-style redirect builtin.
-/// - H300: portable `enter`/`finish` `EXIT_JUMP` caps 64 nested jumps and stops cleanly on
+/// - H300: portable `enter`/`finish` `EXIT_JUMP` unwinds at `host_stack_floor` and stops cleanly on
 ///   `RETURN_FROM_X86_ADDR32` and `Context::return_from_x86` block slots.
 /// - H301: 200 levels of recursion with one `tcir_jump` (`jmp [vtable+n]`) per level via
 ///   `tcir_call` / `shim` completes without unwinding or executing a single interpreter step.
@@ -835,7 +835,7 @@ fn h297_h300_h301_h302_jump_builtins_portable_recursion_and_cache() {
 ///   with 0 interpreter steps.
 /// - H387 + H389 (real interpreter `call h; h: pop eax; jmp eax`): all-interpreted non-returning
 ///   call/pop/jmp loop unwinds cleanly via `Flow::Call`'s `host_stack_floor` check and finishes
-///   5000 iterations through the trampoline without overflowing the host stack.
+///   1000 iterations through the trampoline without overflowing the host stack.
 /// - H387 (push/pop pair & fiber stack switches): `host_stack_floor` bounds `push/jmp`/`pop/jmp`
 ///   and cross-stack ping-pong uniformly without TEB heuristics, while trampoline re-arming
 ///   (`enter_func` / `cpu_loop` / `call_x64`) restores the enclosing floor on return.
@@ -1235,4 +1235,83 @@ fn h302_interp_flow_jump_checks_callback_marker_after_stay_miss() {
     }
 
     remove_code_range(0x10000, 0x11000);
+}
+
+/// H446 + H447: host stack floor budget (8 MiB reserve on >= 64 MiB stacks, half of remaining
+/// stack on smaller stacks, nested trampoline headroom), switched-stack bounds RAII guard
+/// (including unwind restoration), and floor refusal counter.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn h446_h447_host_stack_floor_budget_and_bounds_guard() {
+    use crate::machine::{
+        compute_floor_for, host_sp, host_stack_bounds_for, host_stack_floor_refusals,
+        push_host_stack_bounds,
+    };
+
+    // 1. H447 budget formula across large (>= 64 MiB), small, nested, and unknown stacks.
+    let lo256 = 0x1_0000_0000usize;
+    let hi256 = lo256 + (256 << 20);
+    assert_eq!(
+        compute_floor_for(hi256 - 4096, Some((lo256, hi256))),
+        (lo256 + (8 << 20)) as u64
+    );
+    assert_eq!(
+        compute_floor_for(hi256 - (120 << 20), Some((lo256, hi256))),
+        (lo256 + (8 << 20)) as u64
+    );
+    let sp10 = lo256 + (10 << 20);
+    assert_eq!(
+        compute_floor_for(sp10, Some((lo256, hi256))),
+        (sp10 - (5 << 20)) as u64
+    );
+    let lo8 = 0x2_0000_0000usize;
+    let hi8 = lo8 + (8 << 20);
+    let sp8 = hi8 - 4096;
+    assert_eq!(
+        compute_floor_for(sp8, Some((lo8, hi8))),
+        (sp8 - (sp8 - lo8) / 2) as u64
+    );
+    let foreign_sp = 0x5_0000_0000usize;
+    assert_eq!(
+        compute_floor_for(foreign_sp, Some((lo8, hi8))),
+        (foreign_sp - (512 << 10)) as u64
+    );
+
+    // 2. H446: `push_host_stack_bounds` overrides bounds when `sp` is inside and restores on
+    //    both normal drop and panic unwind.
+    let sp = host_sp();
+    let custom_lo = sp.saturating_sub(128 << 20);
+    let custom_hi = sp.saturating_add(4096);
+    let orig = host_stack_bounds_for(sp);
+    {
+        let _g = push_host_stack_bounds(custom_lo, custom_hi);
+        assert_eq!(host_stack_bounds_for(sp), Some((custom_lo, custom_hi)));
+    }
+    assert_eq!(host_stack_bounds_for(sp), orig);
+    let unwound = std::panic::catch_unwind(|| {
+        let _g = push_host_stack_bounds(custom_lo, custom_hi);
+        assert_eq!(host_stack_bounds_for(sp), Some((custom_lo, custom_hi)));
+        panic!("test unwind");
+    });
+    assert!(unwound.is_err());
+    assert_eq!(
+        host_stack_bounds_for(sp),
+        orig,
+        "H446: HostStackBoundsGuard must restore bounds on panic unwind"
+    );
+
+    // 3. H447: refusal counter increments when `host_stack_low` refuses.
+    let memory = Memory::leak_new(1 << 20);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        memory,
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    );
+    let before = host_stack_floor_refusals();
+    ctx.host_stack_floor = u64::MAX;
+    assert!(ctx.host_stack_low());
+    assert!(host_stack_floor_refusals() > before);
 }

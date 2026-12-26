@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[cfg(feature = "x64")]
 use crate::Regs64;
@@ -34,28 +34,82 @@ pub fn host_sp() -> usize {
     }
 }
 
-/// Lowest addressable byte of the current OS thread's stack, cached once per thread (0 if
-/// unavailable on this platform).
+/// Lowest and highest usable addresses `[lo, hi)` of the current OS thread's stack, cached once
+/// per thread (`(0, 0)` if unavailable on this platform).
 #[cfg(not(target_family = "wasm"))]
-fn host_stack_low_addr() -> usize {
+fn host_stack_os_bounds() -> (usize, usize) {
     thread_local! {
-        static STACK_LOW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static OS_BOUNDS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     }
-    STACK_LOW.with(|cell| {
+    OS_BOUNDS.with(|cell| {
         let cached = cell.get();
-        if cached != 0 {
+        if cached.0 != 0 {
             return cached;
         }
-        let lo = query_host_stack_low();
-        if lo != 0 {
-            cell.set(lo);
+        let b = query_host_stack_bounds();
+        if b.0 != 0 && b.0 < b.1 {
+            cell.set(b);
+            return b;
         }
-        lo
+        (0, 0)
     })
 }
 
+#[cfg(not(target_family = "wasm"))]
+thread_local! {
+    /// Custom host stack `[lo, hi)` bounds registered while running on a switched stack (e.g.
+    /// `host::stack::run_on_protected_stack` on Linux, H446).
+    static REGISTERED_STACK_BOUNDS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// RAII guard restoring the previous registered host stack bounds on drop or unwind (H446).
+pub struct HostStackBoundsGuard {
+    #[cfg(not(target_family = "wasm"))]
+    prev: (usize, usize),
+}
+
+impl Drop for HostStackBoundsGuard {
+    fn drop(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        REGISTERED_STACK_BOUNDS.with(|c| c.set(self.prev));
+    }
+}
+
+/// Register a switched host stack's usable `[lo, hi)` bounds for `compute_host_stack_floor`
+/// (H446). The returned guard restores the previous bounds on drop or unwind.
+pub fn push_host_stack_bounds(lo: usize, hi: usize) -> HostStackBoundsGuard {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let next = if lo != 0 && lo < hi { (lo, hi) } else { (0, 0) };
+        let prev = REGISTERED_STACK_BOUNDS.with(|c| c.replace(next));
+        HostStackBoundsGuard { prev }
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (lo, hi);
+        HostStackBoundsGuard {}
+    }
+}
+
+/// Usable `[lo, hi)` bounds of the host stack containing `sp`, or `None` if `sp` does not lie
+/// within either the registered switched stack or the OS thread's own stack (H446: never span
+/// foreign memory when running on an unregistered switched stack).
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn host_stack_bounds_for(sp: usize) -> Option<(usize, usize)> {
+    let reg = REGISTERED_STACK_BOUNDS.with(|c| c.get());
+    if reg.0 != 0 && reg.0 <= sp && sp < reg.1 {
+        return Some(reg);
+    }
+    let os = host_stack_os_bounds();
+    if os.0 != 0 && os.0 <= sp && sp < os.1 {
+        return Some(os);
+    }
+    None
+}
+
 #[cfg(target_os = "linux")]
-fn query_host_stack_low() -> usize {
+fn query_host_stack_bounds() -> (usize, usize) {
     #[repr(C, align(8))]
     struct PthreadAttr([u8; 128]);
     unsafe extern "C" {
@@ -73,16 +127,21 @@ fn query_host_stack_low() -> usize {
     let mut size: usize = 0;
     unsafe {
         if pthread_getattr_np(pthread_self(), &mut attr) != 0 {
-            return 0;
+            return (0, 0);
         }
         let ok = pthread_attr_getstack(&attr, &mut addr, &mut size) == 0;
         let _ = pthread_attr_destroy(&mut attr);
-        if ok { addr as usize } else { 0 }
+        if ok && size != 0 {
+            let lo = addr as usize;
+            (lo, lo.saturating_add(size))
+        } else {
+            (0, 0)
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
-fn query_host_stack_low() -> usize {
+fn query_host_stack_bounds() -> (usize, usize) {
     unsafe extern "C" {
         fn pthread_self() -> *mut core::ffi::c_void;
         fn pthread_get_stackaddr_np(thread: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
@@ -92,12 +151,12 @@ fn query_host_stack_low() -> usize {
         let t = pthread_self();
         let top = pthread_get_stackaddr_np(t) as usize;
         let size = pthread_get_stacksize_np(t);
-        top.saturating_sub(size)
+        (top.saturating_sub(size), top)
     }
 }
 
 #[cfg(windows)]
-fn query_host_stack_low() -> usize {
+fn query_host_stack_bounds() -> (usize, usize) {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
@@ -105,7 +164,7 @@ fn query_host_stack_low() -> usize {
     let mut low = 0usize;
     let mut high = 0usize;
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
-    low
+    (low, high)
 }
 
 #[cfg(not(any(
@@ -114,27 +173,62 @@ fn query_host_stack_low() -> usize {
     target_os = "macos",
     windows
 )))]
-fn query_host_stack_low() -> usize {
-    0
+fn query_host_stack_bounds() -> (usize, usize) {
+    (0, 0)
 }
 
-/// Compute a safe native host stack floor below the current host stack pointer: at most 4 MiB,
-/// capped at half of the remaining host thread stack above the thread stack's low end (or 512 KiB
-/// fallback when the OS stack bounds are unavailable). Works across 32-bit, 64-bit, DOS, fibers,
-/// stack switches, and nested callbacks without any per-call teardown (H387).
+/// Compute the host stack floor for `sp` given optional `[lo, hi)` usable stack bounds (H447):
+/// - On large stacks (`>= 64 MiB`, e.g. the 256 MiB protected stack), budget all but an 8 MiB
+///   reserve (and at least half of remaining stack so nested trampolines near the reserve still
+///   make progress).
+/// - On smaller stacks, budget half of the remaining stack (`(sp - lo) / 2`).
+/// - Without bounds containing `sp`, use a conservative 512 KiB fallback.
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+pub(crate) fn compute_floor_for(sp: usize, bounds: Option<(usize, usize)>) -> u64 {
+    const LARGE_STACK_MIN: usize = 64 << 20;
+    const LARGE_STACK_RESERVE: usize = 8 << 20;
+    const FALLBACK_HOST_STACK_BUDGET: usize = 512 << 10;
+    let budget = match bounds {
+        Some((lo, hi)) if lo <= sp && sp < hi => {
+            let total = hi - lo;
+            let rem = sp - lo;
+            if total >= LARGE_STACK_MIN {
+                rem.saturating_sub(LARGE_STACK_RESERVE).max(rem / 2)
+            } else {
+                rem / 2
+            }
+        }
+        _ => FALLBACK_HOST_STACK_BUDGET.min(sp / 2),
+    };
+    sp.saturating_sub(budget) as u64
+}
+
+/// Compute a safe native host stack floor below the current host stack pointer (H387, H446, H447).
 #[cfg(not(target_family = "wasm"))]
 #[inline]
 pub(crate) fn compute_host_stack_floor() -> u64 {
-    const MAX_HOST_STACK_BUDGET: usize = 4 << 20;
-    const FALLBACK_HOST_STACK_BUDGET: usize = 512 << 10;
     let sp = host_sp();
-    let lo = host_stack_low_addr();
-    let budget = if lo != 0 && sp > lo {
-        MAX_HOST_STACK_BUDGET.min((sp - lo) / 2)
-    } else {
-        FALLBACK_HOST_STACK_BUDGET.min(sp / 2)
-    };
-    sp.saturating_sub(budget) as u64
+    compute_floor_for(sp, host_stack_bounds_for(sp))
+}
+
+/// Total number of times a native dispatch or interpreter step refused to nest because the host
+/// stack pointer dropped below `Context::host_stack_floor` (H447).
+static HOST_STACK_FLOOR_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+pub fn host_stack_floor_refusals() -> u64 {
+    HOST_STACK_FLOOR_REFUSALS.load(Ordering::Relaxed)
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[cold]
+#[inline(never)]
+fn note_host_stack_floor_refusal(sp: usize, floor: u64) {
+    if HOST_STACK_FLOOR_REFUSALS.fetch_add(1, Ordering::Relaxed) == 0 {
+        log::warn!(
+            "host stack floor reached (sp={sp:#x} < floor={floor:#x}); unwinding to trampoline"
+        );
+    }
 }
 
 /// Arms `Context::host_stack_floor` for a trampoline invocation (`cpu_loop_inner`,
@@ -992,7 +1086,13 @@ impl Context {
                 self.host_stack_floor = compute_host_stack_floor();
                 return false;
             }
-            (host_sp() as u64) < floor
+            let sp = host_sp();
+            if (sp as u64) < floor {
+                note_host_stack_floor_refusal(sp, floor);
+                true
+            } else {
+                false
+            }
         }
         #[cfg(target_family = "wasm")]
         {

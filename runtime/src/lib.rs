@@ -72,6 +72,7 @@ pub use cold::{active as cold_active, hits as cold_hits, set_cold};
 pub use interp::{interp_enabled, set_heap_code as set_interp_heap_code, translation_gap};
 #[cfg(not(target_family = "wasm"))]
 pub use machine::host_sp;
+pub use machine::{HostStackBoundsGuard, host_stack_floor_refusals, push_host_stack_bounds};
 pub mod code_epoch;
 pub mod dos;
 pub mod interrupt;

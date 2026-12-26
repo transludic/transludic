@@ -45,6 +45,17 @@ static GUARDS: [GuardSlot; MAX_GUARDS] = [const { GuardSlot::new() }; MAX_GUARDS
 thread_local! {
     /// True while this host thread is executing on a registered protected host stack.
     static PROTECTED: Cell<bool> = const { Cell::new(false) };
+    /// Usable `[lo, hi)` bounds of a custom switched stack installed by `run_on_protected_stack`
+    /// on this thread (`(0, 0)` when running on the OS thread's own stack, H446).
+    static ACTIVE_STACK_BOUNDS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+/// Usable `[lo, hi)` bounds of the switched protected stack currently active on this thread, or
+/// `None` when running on the OS thread's normal stack (H446).
+#[inline]
+pub fn active_stack_bounds() -> Option<(usize, usize)> {
+    let (lo, hi) = ACTIVE_STACK_BOUNDS.with(|b| b.get());
+    (lo != 0 && lo < hi).then_some((lo, hi))
 }
 
 /// Whether the calling host thread is currently executing on a protected host stack meeting the
@@ -258,23 +269,43 @@ pub fn run_on_protected_stack<F: FnOnce() -> R, R>(f: F) -> Result<R, String> {
         f: Option<F>,
         res: Option<std::thread::Result<R>>,
         caller: libc::ucontext_t,
+        usable_lo: usize,
+        usable_hi: usize,
     }
     extern "C" fn entry<F: FnOnce() -> R, R>(hi: u32, lo: u32) {
         let ptr = (((hi as u64) << 32) | (lo as u64)) as usize as *mut State<F, R>;
         // SAFETY: `ptr` lives on the caller's stack, which remains paused until we swap back.
         let state = unsafe { &mut *ptr };
         let f = state.f.take().unwrap();
-        PROTECTED.with(|p| p.set(true));
+        struct StackReset {
+            prev_protected: bool,
+            prev_bounds: (usize, usize),
+        }
+        impl Drop for StackReset {
+            fn drop(&mut self) {
+                ACTIVE_STACK_BOUNDS.with(|b| b.set(self.prev_bounds));
+                PROTECTED.with(|p| p.set(self.prev_protected));
+            }
+        }
+        let _reset = StackReset {
+            prev_protected: PROTECTED.with(|p| p.replace(true)),
+            prev_bounds: ACTIVE_STACK_BOUNDS
+                .with(|b| b.replace((state.usable_lo, state.usable_hi))),
+        };
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-        PROTECTED.with(|p| p.set(false));
+        drop(_reset);
         state.res = Some(res);
         // Returning from makecontext resumes `uc_link` (&mut state.caller).
     }
 
+    let usable_lo = (base as usize) + guard;
+    let usable_hi = usable_lo + usable;
     let mut state = State::<_, R> {
         f: Some(f),
         res: None,
         caller: unsafe { std::mem::zeroed() },
+        usable_lo,
+        usable_hi,
     };
     let mut child: libc::ucontext_t = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::getcontext(&mut child) };

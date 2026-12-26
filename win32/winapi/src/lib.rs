@@ -579,6 +579,8 @@ pub fn start(ctx: &mut Context, exe: &EXEData) {
     #[cfg(not(target_family = "wasm"))]
     {
         if let Err(err) = host::stack::run_on_protected_stack(|| {
+            let _stack_bounds = host::stack::active_stack_bounds()
+                .map(|(lo, hi)| runtime::push_host_stack_bounds(lo, hi));
             ctx.call_guest(exe.entry_point, &[]);
         }) {
             log::warn!(

@@ -145,6 +145,22 @@ fn calls() -> Vec<Case> {
             a.sub(rax, r8)?;
             a.ret()
         }),
+        // H448 (d): 64-bit indirect tail-jump chain (> 64 steps) bounded by `host_stack_floor`.
+        case("indirect jump chain 64-bit", |a, _| {
+            let mut step = a.create_label();
+            let mut done = a.create_label();
+            a.mov(ecx, 120)?;
+            a.lea(r10, qword_ptr(step))?;
+            a.jmp(r10)?;
+            a.set_label(&mut step)?;
+            a.test(ecx, ecx)?;
+            a.jz(done)?;
+            a.dec(ecx)?;
+            a.inc(eax)?;
+            a.jmp(r10)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        }),
         case("call through memory", |a, l| {
             let mut f = a.create_label();
             a.mov(rsi, l.data + 0x100)?;
