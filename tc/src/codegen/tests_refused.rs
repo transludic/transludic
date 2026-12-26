@@ -16,6 +16,8 @@ mod chunk;
 mod elsewhere;
 #[path = "tests_refused_flags.rs"]
 mod flags;
+#[path = "tests_refused_ranges.rs"]
+mod ranges;
 #[path = "tests_refused_steps.rs"]
 mod steps;
 #[path = "tests_refused_table.rs"]
@@ -52,7 +54,7 @@ use tests_tcexec_refused_cpu::{FAULT, Regs, SIZE, differences, run};
 const IMAGE: u32 = 0x1_0000;
 /// Jump tables, 16 bytes each, from here to `CODE`.
 const TABLES: u32 = IMAGE + 0x1000;
-const CODE: u32 = IMAGE + 0x2000;
+const CODE: u32 = IMAGE + 0x3000;
 
 /// The cases' code and tables, and each function's address, by case.
 struct Program {
@@ -122,6 +124,11 @@ fn translate_with(
     steps: Option<super::Steps>,
     sse: bool,
 ) -> anyhow::Result<()> {
+    gathered(p, steps, sse).generate(false, true, false, out.to_str().unwrap())
+}
+
+/// `p` after discovery.
+fn gathered(p: &Program, steps: Option<super::Steps>, sse: bool) -> State {
     // As `tc --no-rustfmt --sse`, the options of the programs refusals.py reads.
     crate::RUSTFMT.store(false, std::sync::atomic::Ordering::Relaxed);
     crate::SSE32.store(sse, std::sync::atomic::Ordering::Relaxed);
@@ -161,7 +168,7 @@ fn translate_with(
             .collect(),
         ..Default::default()
     });
-    s.generate(false, true, false, out.to_str().unwrap())
+    s
 }
 
 /// Refusals by case, function, analysis: (case, function, analysis, reason).

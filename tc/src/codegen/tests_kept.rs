@@ -119,15 +119,18 @@ fn program_with(relocs: bool, more: &[(u32, &[u8])]) -> State {
     state
 }
 
-fn kept_of(state: &State, limit: Option<usize>) -> (func::Partition, Kept) {
+pub(super) fn kept_of(state: &State, limit: Option<usize>) -> (func::Partition, Kept) {
     kept_with(state, limit, true)
 }
 
 fn kept_with(state: &State, limit: Option<usize>, returns: bool) -> (func::Partition, Kept) {
+    let Module::Windows(m) = &state.module else {
+        unreachable!()
+    };
     let mut part = func::partition_selected(
         &state.blocks,
         &state.jump_targets,
-        A,
+        m.entry_point,
         &state.entries,
         |_| false,
         |_| false,

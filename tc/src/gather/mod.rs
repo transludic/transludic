@@ -7,6 +7,7 @@ mod coverage;
 mod flat_dos;
 mod ip;
 mod jump_table;
+pub(crate) mod ranges;
 mod report;
 mod steps;
 mod tables;
@@ -268,10 +269,10 @@ struct Traverse<'a> {
     /// Jump tables reached by a `call` rather than a `jmp`: their words are functions, not
     /// labels of the caller (issue 3130).
     called_tables: HashSet<u32>,
-    /// Tables reached by an indirect `jmp` whose target list is not trusted as complete
-    /// (H85 pre-shifted / register-loaded tables, or H90 writable-section tables): their
+    /// Tables reached by an indirect `jmp`, by its address, whose target list is not trusted as
+    /// complete (H85 pre-shifted / register-loaded tables, or H90 writable-section tables): their
     /// targets are not placed in `jump_targets`, so they stay `taken` for runtime dispatch.
-    incomplete_jmp_tables: HashSet<u32>,
+    incomplete_jmp_tables: HashMap<u32, u32>,
     /// Dispatches where a cross-block bound arrived via `edge_states32`, keyed by dispatch
     /// instruction `ip` so a later re-decode after block splitting replaces it (H103/H120).
     cross_block_bounds: HashMap<u32, CrossBlockBound>,
@@ -438,6 +439,7 @@ impl<'a> Traverse<'a> {
         self.split_at_continuations();
         self.split_after_steps();
         self.resolve_cross_block_bounds();
+        self.prove_tables();
         self.trim_adjacent_tables();
     }
 
@@ -470,6 +472,7 @@ impl<'a> Traverse<'a> {
         self.cross_block_bounds.remove(&ip);
         self.jump_table_of.remove(&ip);
         self.bounded_table_len.remove(&ip);
+        self.incomplete_jmp_tables.remove(&ip);
     }
 
     pub(super) fn record_cross_block_bound(
@@ -616,7 +619,7 @@ impl<'a> Traverse<'a> {
             let mut new_targets = Vec::new();
             for cb in self.cross_block_bounds.values() {
                 if is_verified(self, &unbounded, &preds, cb) {
-                    for (slot, t) in self.bounded_forward_slots(cb.table, cb.bound) {
+                    for (slot, t) in self.bounded_slots(cb.table, 0, cb.bound) {
                         if !self.blocks.contains_key(&t) && !self.queue.invalid.contains(&t) {
                             new_targets.push((cb.table, slot, t));
                         }
@@ -648,7 +651,7 @@ impl<'a> Traverse<'a> {
                 // Ensure `scanned_tables` and `table_ranges` reflect the full proven forward
                 // span (including tables starting with a non-code hole, H183/H193, and trailing
                 // non-code slots for writable-memory checks).
-                let slots = self.bounded_forward_slots(cb.table, cb.bound);
+                let slots = self.bounded_slots(cb.table, 0, cb.bound);
                 let (fwd_read, bwd_read) = {
                     let st = self.scanned_tables.entry(cb.table).or_default();
                     st.forward.extend(slots);
@@ -664,20 +667,21 @@ impl<'a> Traverse<'a> {
                     self.bounded_table_len.insert(
                         cb.ip,
                         jump_table::BoundedJump {
+                            first: 0,
                             len: cb.bound,
                             rel_base: None,
                         },
                     );
                     self.jump_table_of.insert(cb.ip, cb.table);
                 } else {
-                    self.incomplete_jmp_tables.insert(cb.table);
+                    self.incomplete_jmp_tables.insert(cb.ip, cb.table);
                 }
             } else {
                 unverified += 1;
                 if cb.is_call {
                     self.jump_table_of.insert(cb.ip, cb.table);
                 } else {
-                    self.incomplete_jmp_tables.insert(cb.table);
+                    self.incomplete_jmp_tables.insert(cb.ip, cb.table);
                 }
             }
         }
@@ -685,6 +689,59 @@ impl<'a> Traverse<'a> {
             "jump tables: cross-block bounds: {verified} verified (direct pred bounds), \
              {unverified} unverified (kept unbounded and incomplete)"
         );
+    }
+
+    /// 32-bit code: which jumps and calls through a table have a known index, and which one
+    /// (ranges.rs). For a jump that is the only bound believed. Cases the scan didn't get to are
+    /// decoded.
+    fn prove_tables(&mut self) {
+        if !matches!(self.module, Module::Windows(m) if m.bits == 32) {
+            return;
+        }
+        loop {
+            let mut entries: HashSet<u32> = self.taken().into_iter().collect();
+            entries.extend(self.imm_entries.iter().copied());
+            entries.extend(self.resolved_indirect.values().copied());
+            let blocks = self.blocks.iter().map(|(&at, b)| (at, b));
+            let targets = |at: u32| self.table_targets.get(self.jump_table_of.get(&at)?);
+            let sites = ranges::sites(self.module, self.mem, self.steps, blocks, entries, targets);
+            let mut again = false;
+            for s in sites {
+                if !s.call {
+                    self.bounded_table_len.remove(&s.at);
+                }
+                let Some((table, index)) = s.table else {
+                    continue;
+                };
+                if ranges::entries(self.module, self.mem, table, index).is_none() {
+                    continue;
+                }
+                let bound = jump_table::BoundedJump {
+                    first: index.0,
+                    len: (index.1 - index.0) as usize + 1,
+                    rel_base: None,
+                };
+                self.bounded_table_len.insert(s.at, bound);
+                // Its cases are no longer entered from anywhere (taken.rs).
+                again |= self.jump_table_of.insert(s.at, table).is_none();
+                self.incomplete_jmp_tables.remove(&s.at);
+                for (_, t) in self.bounded_slots(table, bound.first, bound.len) {
+                    let known = self.table_targets.entry(table).or_default();
+                    if !known.contains(&t) {
+                        known.push(t);
+                        self.mark_entry_edge(t);
+                        self.queue.enqueue(self.module.local_addr(t));
+                        again = true;
+                    }
+                }
+            }
+            if !again {
+                return;
+            }
+            self.drain();
+            self.split_at_continuations();
+            self.split_after_steps();
+        }
     }
 
     /// --scan-immediates: a code address pushed or stored by mov (a callback: `push offset f`

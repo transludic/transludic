@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use super::Traverse;
+use super::{Traverse, ranges};
 use crate::Module;
 
 /// How much of a jump/call table has been scanned so far (H123).
@@ -20,11 +20,13 @@ pub(super) struct SeenTable {
     pub(super) slots_read: usize,
 }
 
-/// Per-jump proven unsigned index bound (same-block, verified cross-block, or 64-bit).
+/// Per-jump proven index bound (ranges.rs; in 64-bit code from the jump's own block).
 /// Stored per dispatch instruction `ip` rather than per table so a bounded jump and an
 /// unbounded jump sharing a table never interfere in either discovery order (H192).
 #[derive(Clone, Copy)]
 pub(super) struct BoundedJump {
+    /// The first index: below 0 for `sub ecx, 4; jb ...; jmp [ecx*4 + table]`.
+    pub(super) first: i32,
     pub(super) len: usize,
     /// `Some(base)` for 64-bit relative offset tables; `None` for 32-bit absolute tables.
     pub(super) rel_base: Option<u32>,
@@ -185,12 +187,12 @@ impl<'a> Traverse<'a> {
         found
     }
 
-    /// Valid forward `(slot_addr, target)` pairs in the first `count` slots of `table`
+    /// Valid `(slot_addr, target)` pairs in the `count` slots of `table` from `first` on
     /// (for a proven same-block or verified cross-block bound, H103).
-    pub(super) fn bounded_forward_slots(&self, table: u32, count: usize) -> Vec<(u32, u32)> {
+    pub(super) fn bounded_slots(&self, table: u32, first: i32, count: usize) -> Vec<(u32, u32)> {
         let code = self.module.code_memory();
         let mut out = Vec::new();
-        let mut addr = table;
+        let mut addr = table.wrapping_add_signed(4 * first);
         for _ in 0..count {
             if addr as usize + 4 > self.mem.bytes.len() {
                 break;
@@ -205,14 +207,6 @@ impl<'a> Traverse<'a> {
             addr = next;
         }
         out
-    }
-
-    /// Valid forward targets in the first `count` slots of `table`.
-    pub(super) fn bounded_forward_targets(&self, table: u32, count: usize) -> Vec<u32> {
-        self.bounded_forward_slots(table, count)
-            .into_iter()
-            .map(|(_, target)| target)
-            .collect()
     }
 
     /// Valid forward targets in the first `count` slots of a 64-bit relative offset table.
@@ -241,27 +235,31 @@ impl<'a> Traverse<'a> {
         out
     }
 
-    /// Valid forward targets for a jump with proven bound `bj`.
+    /// Valid targets for a jump with proven bound `bj`.
     pub(super) fn bounded_targets_for(&self, table: u32, bj: BoundedJump) -> Vec<u32> {
         match bj.rel_base {
             Some(base) => self.bounded_rel_forward_targets(table, base, bj.len),
-            None => self.bounded_forward_targets(table, bj.len),
+            None => (self.bounded_slots(table, bj.first, bj.len).into_iter())
+                .map(|(_, target)| target)
+                .collect(),
         }
     }
 
     /// Whether `targets` are all the cases the jump at `jmp` has: its bound is proven and every
-    /// entry in the module's code is one of them. An entry that is no address in the code is no
-    /// case (log_skipped). A table without a bound ends for the scan at the first word that
-    /// doesn't look like a case, and that may be one.
+    /// entry is one of them, or no address of code. A table without a bound ends for the scan at
+    /// the first word that doesn't look like a case, and that may be one.
     pub(super) fn reads_whole_table(&self, jmp: u32, table: u32, targets: &[u32]) -> bool {
         let Some(&bj) = self.bounded_table_len.get(&jmp) else {
             return false;
         };
+        let Some(base) = bj.rel_base else {
+            let index = (bj.first, bj.first + bj.len as i32 - 1);
+            return ranges::reads_only(self.module, self.mem, table, index, targets);
+        };
         (0..bj.len as u32).all(|n| {
             let at = table.wrapping_add(4 * n);
             at as usize + 4 <= self.mem.bytes.len() && {
-                let word = self.mem.read::<u32>(at);
-                let target = bj.rel_base.unwrap_or(0).wrapping_add(word);
+                let target = base.wrapping_add(self.mem.read::<u32>(at));
                 targets.contains(&target) || !self.module.code_memory().contains(&target)
             }
         })
@@ -497,11 +495,14 @@ impl<'a> Traverse<'a> {
         // Per-table maximum proven forward bound (from per-jump `bounded_table_len`).
         let mut bounded_tables: HashMap<u32, usize> = HashMap::new();
         for (&jmp, &table) in &self.jump_table_of {
-            if let Some(&bj) = self.bounded_table_len.get(&jmp) {
+            if let Some(&bj) = self.bounded_table_len.get(&jmp)
+                && let len = (bj.first as i64 + bj.len as i64).max(0) as usize
+                && len > 0
+            {
                 bounded_tables
                     .entry(table)
-                    .and_modify(|m| *m = (*m).max(bj.len))
-                    .or_insert(bj.len);
+                    .and_modify(|m| *m = (*m).max(len))
+                    .or_insert(len);
             }
         }
         let is_forward_table = |table: u32, st: &ScannedTable| {

@@ -100,7 +100,7 @@ impl<'a> Traverse<'a> {
         // Words of a table reached by a `call`, or by an incomplete indirect `jmp` (H85/H90,
         // where the jump is not in `jump_table_of` and dispatches at run time), stay enterable
         // even when the table itself lives in a code section (and is in `data_ranges`).
-        for table in self.called_tables.iter().chain(&self.incomplete_jmp_tables) {
+        for table in (self.called_tables.iter()).chain(self.incomplete_jmp_tables.values()) {
             if let Some(targets) = self.table_targets.get(table) {
                 out.extend(targets.iter().copied());
             }

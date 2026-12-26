@@ -1870,7 +1870,7 @@ regs.esp = {stack_pointer:#x};
         }
         // A 64-bit module in IR mode (tcir_long.rs).
         let mut long_sel = tcir_long::selection(self)?;
-        let part = self.partition(
+        let mut part = self.partition(
             ir_sel,
             target(),
             func::keep_list().is_some(),
@@ -1916,6 +1916,40 @@ regs.esp = {stack_pointer:#x};
                 );
             }
         }
+        // Prune to profile (TC_KEEP_FUNCS): the functions outside the profile's closure.
+        if let (Some(keep), Some(_)) = (func::keep_list(), self.layout) {
+            self.cold = func::cold_functions(
+                &part,
+                blocks,
+                &self.call_guards,
+                keep,
+                self.module.entry_point().to_addr(),
+            );
+            log::info!(
+                "keep: {} of {} functions cold",
+                self.cold.len(),
+                part.funcs.len()
+            );
+        }
+        let kept = self.kept_entries(&part, blocks);
+        let mut wasm_kept = if self.module.segment_addressed() || self.module.bitness() == 64 {
+            kept.clone()
+        } else {
+            kept.for_wasm(&part, blocks)
+        };
+        // One that IR mode refuses gets no body in Rust mode: it runs in the interpreter.
+        let rust: std::collections::HashSet<u32> = (part.funcs.iter().map(|f| f.entry))
+            .filter(|e| self.cold.contains(e) || !ir_sel.is_some_and(|s| s.wants(*e, &part)))
+            .collect();
+        kept.recheck_tables(
+            self.module,
+            self.mem,
+            self.ir_steps,
+            blocks,
+            &wasm_kept,
+            &rust,
+            &mut part,
+        );
         let ret_depths = func::ret_depths(&part, blocks);
         self.cw_keeps = x87cw::keeps(&part, blocks, self.module.is_flat_dos());
         log::info!(
@@ -1926,7 +1960,6 @@ regs.esp = {stack_pointer:#x};
         if let Err(e) = func::write_funcs_map(outdir, &part, blocks, &ret_depths) {
             log::warn!("funcs.map: {e}");
         }
-        let kept = self.kept_entries(&part, blocks);
         kept.log();
         if let Err(e) = kept.write(outdir, &part) {
             log::warn!("kept.map: {e}");
@@ -1977,21 +2010,6 @@ regs.esp = {stack_pointer:#x};
                 self.blocks,
                 self.coverage_mode.is_counts(),
             ));
-        }
-        // Prune to profile (TC_KEEP_FUNCS): the functions outside the profile's closure.
-        if let (Some(keep), Some(_)) = (func::keep_list(), self.layout) {
-            self.cold = func::cold_functions(
-                &part,
-                blocks,
-                &self.call_guards,
-                keep,
-                self.module.entry_point().to_addr(),
-            );
-            log::info!(
-                "keep: {} of {} functions cold",
-                self.cold.len(),
-                part.funcs.len()
-            );
         }
         // Listed functions the list isn't what keeps in Rust mode: they aren't counted as excluded.
         // (A 64-bit one is tc's error in IR mode: tcir_long.rs.)
@@ -2219,14 +2237,18 @@ regs.esp = {stack_pointer:#x};
                 );
                 if let Some(kept) = &mut self.kept {
                     let switch = crate::llvm::prove_stack_switch(ir.regions.iter());
-                    let added_sj =
-                        kept.add_return_sites(&part, blocks, &marks.setjmp, kept::SETJMP);
-                    let added_sw = kept.add_return_sites(&part, blocks, &switch, kept::RETURN);
-                    let added_pf = kept.add_entries(
-                        &part,
-                        marks.pointer_flag_resumes.keys().copied(),
-                        kept::RETURN,
-                    );
+                    let resumes = &marks.pointer_flag_resumes;
+                    let add = |k: &mut kept::Kept| {
+                        [
+                            k.add_return_sites(&part, blocks, &marks.setjmp, kept::SETJMP),
+                            k.add_return_sites(&part, blocks, &switch, kept::RETURN),
+                            k.add_entries(&part, resumes.keys().copied(), kept::RETURN),
+                        ]
+                    };
+                    let [added_sj, added_sw, added_pf] = add(kept);
+                    // Not made anew from `kept`: it could have loop heads that the jump tables
+                    // weren't checked with (recheck_tables). What is added here follows a call.
+                    add(&mut wasm_kept);
                     if added_sj + added_sw + added_pf > 0 {
                         log::info!(
                             "kept entries: +{added_sj} setjmp return sites, +{added_sw} stack-switch return sites, +{added_pf} pointer-flag resume sites"
@@ -2240,12 +2262,7 @@ regs.esp = {stack_pointer:#x};
                     // native` and require depth-checked `wasm_kept` (recursive return sites and
                     // loop headers), while native `.ll-x86_64` / `.ll-aarch64` / `ir_funcs_native`
                     // continue to use native `kept`.
-                    self.wasm_kept =
-                        if !self.module.segment_addressed() && self.module.bitness() != 64 {
-                            Some(kept.for_wasm(&part, blocks))
-                        } else {
-                            Some(kept.clone())
-                        };
+                    self.wasm_kept = Some(wasm_kept);
                 }
                 self.returns_flags = Some(marks);
             }

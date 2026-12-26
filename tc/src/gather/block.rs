@@ -1161,13 +1161,14 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                         self.traverse.bounded_table_len.insert(
                             ft.ip,
                             super::jump_table::BoundedJump {
+                                first: 0,
                                 len: count,
                                 rel_base: None,
                             },
                         );
                         self.traverse.jump_table_of.insert(ft.ip, ft.table);
                     } else {
-                        self.traverse.incomplete_jmp_tables.insert(ft.table);
+                        self.traverse.incomplete_jmp_tables.insert(ft.ip, ft.table);
                     }
                 }
                 Some(IndexBound { count, origin }) => {
@@ -1198,7 +1199,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                     if complete {
                         self.traverse.jump_table_of.insert(ft.ip, ft.table);
                     } else {
-                        self.traverse.incomplete_jmp_tables.insert(ft.table);
+                        self.traverse.incomplete_jmp_tables.insert(ft.ip, ft.table);
                     }
                 }
             }
@@ -1222,6 +1223,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                     self.traverse.bounded_table_len.insert(
                         jmp,
                         super::jump_table::BoundedJump {
+                            first: 0,
                             len: k,
                             rel_base: Some(base),
                         },
@@ -1229,7 +1231,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
                 }
                 self.traverse.jump_table_of.insert(jmp, table);
             } else {
-                self.traverse.incomplete_jmp_tables.insert(table);
+                self.traverse.incomplete_jmp_tables.insert(jmp, table);
             }
         }
         for end in std::mem::take(&mut self.unrolled) {

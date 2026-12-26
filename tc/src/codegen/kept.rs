@@ -42,12 +42,15 @@
 //! bails out and resumes). It may not leave one of these out, and it may not hand a function
 //! a constant pc that isn't in the list: `need` is the check for both.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use iced_x86::{FlowControl, Mnemonic};
 
+use super::Steps;
 use super::func::{self, CallTarget, Partition};
-use crate::Block;
+use crate::gather::ranges;
+use crate::memory::Memory;
+use crate::{Block, Module};
 
 /// Why a block is kept; a block can have several reasons.
 pub const START: u8 = 1;
@@ -241,6 +244,63 @@ impl Kept {
         // Only blocks dispatch has a function for can be entered.
         why.retain(|a, _| part.owner.contains_key(a));
         Self::finish(part, why, whole_funcs)
+    }
+
+    /// Marks a jump through a table incomplete when dispatch enters a block between it and what
+    /// bounds its index (gather/ranges.rs): a block of this list or of `wasm`, the one for wasm; or
+    /// any block of a function that is in `rust`, those with a body in Rust mode, enterable at each,
+    /// or that the program may rewrite, as a rewritten branch leads anywhere in it. Returns the
+    /// calls through a table whose entries are all known, by the same rule.
+    pub fn recheck_tables(
+        &self,
+        module: &Module,
+        mem: &Memory,
+        steps: Option<&Steps>,
+        blocks: &HashMap<u32, Block>,
+        wasm: &Kept,
+        rust: &HashSet<u32>,
+        part: &mut Partition,
+    ) -> HashSet<u32> {
+        let mut calls = HashSet::new();
+        if !Steps::apply_to(module) {
+            return calls;
+        }
+        let rewritten = |b: &u32| {
+            let code = blocks.get(b).and_then(func::instrs).unwrap_or_default();
+            code.iter().any(|i| ranges::rewritten(module, &i.iced))
+        };
+        let any = part.funcs.iter();
+        let any = any.filter(|f| rust.contains(&f.entry) || f.blocks.iter().any(rewritten));
+        let any = any.flat_map(|f| &f.blocks);
+        let entries = (self.why.keys().chain(wasm.why.keys()).chain(any)).copied();
+        let code = blocks.iter().map(|(&at, b)| (at, b));
+        let sites = ranges::sites(module, mem, steps, code, entries.collect(), |at| {
+            part.jump_targets.get(&at)
+        });
+        let (mut all, mut whole) = (0, 0);
+        for s in sites {
+            let Some(known) = part.jump_targets.get(&s.at) else {
+                continue;
+            };
+            let read = (s.table)
+                .is_some_and(|(t, index)| ranges::reads_only(module, mem, t, index, known));
+            if s.call {
+                calls.extend(read.then_some(s.at));
+                continue;
+            }
+            all += 1;
+            if part.incomplete_jumps.contains(&s.at) {
+                continue;
+            }
+            if read {
+                whole += 1;
+            } else {
+                log::info!("jump at {:08x}: entered behind its table's bound", s.at);
+                part.incomplete_jumps.insert(s.at);
+            }
+        }
+        log::info!("jump tables: {whole} of {all} jumps are known to have no other cases");
+        calls
     }
 
     /// Every block stays enterable: for modules whose code addresses can't be told from

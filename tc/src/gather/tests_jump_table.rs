@@ -7,6 +7,7 @@
 //! And tables a call reads: their words are functions, a switch's are not.
 
 use super::tests_tables::{Layout, discover, gather, layout, module};
+use crate::State;
 
 /// A switch on eax over four cases, its table at 0x1040, zeros after it:
 ///   1010: 40 / c3                inc eax; ret             case 0
@@ -618,6 +619,152 @@ fn h90_writable_jump_table_is_not_complete() {
     assert!(rw_call.taken.contains(&0x1030) && rw_call.taken.contains(&0x1038));
 }
 
+fn windows(state: &mut State) -> &mut crate::WindowsModule {
+    let crate::Module::Windows(m) = &mut state.module else {
+        unreachable!()
+    };
+    m
+}
+
+/// `and eax, 1; jmp [eax*4 + table]`: whole in read-only memory, not in memory the program can
+/// write to.
+#[test]
+fn a_writable_table_with_a_known_index_may_have_other_cases() {
+    for writable in [false, true] {
+        let mut state = module(
+            0x1000..0x3000,
+            &[
+                (0x1000, &[0x83, 0xe0, 1, 0xff, 0x24, 0x85, 0, 0x50, 0, 0]),
+                (0x1030, &[0xf8, 0xc3]),
+                (0x1038, &[0xf9, 0xc3]),
+            ],
+        );
+        state.mem.reserve(".data".into(), 0x5000, 0x1000);
+        (state.mem).write_bytes(0x5000, &[0x30, 0x10, 0, 0, 0x38, 0x10, 0, 0]);
+        windows(&mut state)
+            .writable
+            .extend(writable.then_some(0x5000..0x6000));
+        assert_eq!(whole(state, 0x1003), !writable);
+    }
+}
+
+/// Whether discovery finds that the jump at `jmp` has no other cases than its table's.
+fn whole(state: State, jmp: u32) -> bool {
+    let (state, _) = discover(state, &[0x1000], &[]);
+    state.jump_targets.contains_key(&jmp) && !state.incomplete_jumps.contains(&jmp)
+}
+
+/// Two ways to `jmp [ecx*4 + 0x1100]`, one behind `and ecx, 3`, the other behind `and ecx, 7`: a
+/// table of eight is whole only if every entry is a case and none can be written to.
+/// 1000: test eax, eax; jz 1010        1005: and ecx, 7; jmp 1020
+/// 1010: and ecx, 3; jmp 1020
+#[test]
+fn a_table_two_masks_bound_needs_all_entries_of_the_wider() {
+    let case = |n: u32| 0x1040 + 8 * n;
+    // (entry 6, what the program can write to, whole)
+    let table = 0x1100;
+    let tries = [
+        (case(6), None, true),
+        // Nothing but zeros there.
+        (0x1200, None, false),
+        (case(6), Some(table + 24..table + 28), false),
+        (case(6), Some(table + 32..table + 36), true),
+    ];
+    for (six, writable, want) in tries {
+        let entries: Vec<u8> = (0..8)
+            .flat_map(|n| if n == 6 { six } else { case(n) }.to_le_bytes())
+            .collect();
+        let mut code: Vec<(u32, &[u8])> = vec![
+            (0x1000, &[0x85, 0xc0, 0x74, 0x0c, 0x90]),
+            (0x1005, &[0x83, 0xe1, 7, 0xeb, 0x16]),
+            (0x1010, &[0x83, 0xe1, 3, 0xeb, 0x0b]),
+            (0x1020, &[0xff, 0x24, 0x8d, 0, 0x11, 0, 0]),
+            (table, &entries),
+        ];
+        code.extend((0..8).map(|n| (case(n), &[0x40u8, 0xc3][..])));
+        let mut state = module(0x1000..0x3000, &code);
+        windows(&mut state).writable.extend(writable.clone());
+        assert_eq!(whole(state, 0x1020), want, "{six:x} {writable:x?}");
+    }
+}
+
+/// `and eax, 3; jmp [eax*4 + 0x1100]`, entry 0 of the table an address no case starts at. Where no
+/// code can be, that is no case: below 64 KB and, unless the exe takes more, from 2 GB on. In a
+/// DOS program there can be code anywhere.
+#[test]
+fn an_entry_is_no_case_where_windows_gives_no_memory() {
+    let headers = 0x6000;
+    let (exe, large, dll, dos) = (0, 1, 2, 3);
+    for (entry, whole_in) in [
+        (0x500u32, &[exe, large, dll][..]),
+        (0x9000_403a, &[exe]),
+        (0x20_0000, &[]),
+        // In the code, and nothing but zeros.
+        (0x1200, &[]),
+        (0x1030, &[exe, large, dll, dos]),
+    ] {
+        for kind in [exe, large, dll, dos] {
+            let entries: Vec<u8> = [entry, 0x1030, 0x1038, 0x1030]
+                .iter()
+                .flat_map(|t| t.to_le_bytes())
+                .collect();
+            let mut state = module(
+                0x1000..0x3000,
+                &[
+                    (0x1000, &[0x83, 0xe0, 3, 0xff, 0x24, 0x85, 0, 0x11, 0, 0]),
+                    (0x1030, &[0xf8, 0xc3]),
+                    (0x1038, &[0xf9, 0xc3]),
+                    (0x1100, &entries),
+                ],
+            );
+            state.mem.reserve("exe header".into(), headers, 0x1000);
+            state.mem.write_bytes(headers + 0x3c, &[0x80, 0, 0, 0]);
+            let flags = if kind == large { 0x122u16 } else { 0x102 };
+            (state.mem).write_bytes(headers + 0x80 + 0x16, &flags.to_le_bytes());
+            let m = windows(&mut state);
+            m.headers = headers..headers + 0x400;
+            m.is_dll = kind == dll;
+            m.flat_dos = kind == dos;
+            let want = whole_in.contains(&kind);
+            assert_eq!(whole(state, 0x1003), want, "{entry:x}, kind {kind}");
+        }
+    }
+}
+
+/// The loader writes to the import table wherever it is; nothing says which of a DOS program's
+/// data is written to.
+#[test]
+fn a_table_among_imports_or_in_dos_data_may_have_other_cases() {
+    for (import, dos, want) in [
+        (None, false, true),
+        (Some(0x5004), false, false),
+        (Some(0x5008), false, true),
+        (None, true, false),
+    ] {
+        let mut state = module(
+            0x1000..0x3000,
+            &[
+                (0x1000, &[0x83, 0xe0, 1, 0xff, 0x24, 0x85, 0, 0x50, 0, 0]),
+                (0x1030, &[0xf8, 0xc3]),
+                (0x1038, &[0xf9, 0xc3]),
+            ],
+        );
+        state.mem.reserve(".rdata".into(), 0x5000, 0x1000);
+        (state.mem).write_bytes(0x5000, &[0x30, 0x10, 0, 0, 0x38, 0x10, 0, 0]);
+        let m = windows(&mut state);
+        m.flat_dos = dos;
+        m.imports.extend(import.map(|iat_addr| crate::Import {
+            dll: "kernel32".into(),
+            func: "Sleep".into(),
+            iat_addr,
+            addr: 0,
+            data: false,
+            module: false,
+        }));
+        assert_eq!(whole(state, 0x1003), want, "{import:x?}, DOS {dos}");
+    }
+}
+
 /// H96 + H103: `cmp reg, limit` bounds survive the conditional branch that follows them
 /// (`ja`/`jae`/`jbe`, without falsely truncating on `je`), and for a scaled index whose limit is
 /// not a multiple of 4 (`cmp esi, 7`), the entry count is `(limit / 4) + 1 = 2`, not 8.
@@ -778,7 +925,12 @@ fn h103_cross_block_bound_does_not_truncate_later_unbounded_path() {
             "mismatched bounds: case {c:#x} must be discovered"
         );
     }
-    assert!(!state.jump_targets.contains_key(&0x1020));
+    // The larger one is the jump's (ranges.rs): the table is whole.
+    assert_eq!(
+        state.jump_targets.get(&0x1020).map(Vec::as_slice),
+        Some(&cases8[..])
+    );
+    assert!(!state.incomplete_jumps.contains(&0x1020));
 
     // 3. Both paths agree on `and ecx, 3; jmp 0x1020` and 0x1020 is not taken: once all
     //    branches are known, the verified shorter 4-entry table applies.
