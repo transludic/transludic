@@ -507,7 +507,12 @@ impl Formed {
                         ) =>
                 {
                     let k = slot(i.op0_register()).unwrap();
-                    let imm = i.immediate32() as i32;
+                    let imm = match i.op1_kind() {
+                        OpKind::Immediate8 => i.immediate8() as i32,
+                        OpKind::Immediate8to32 => i.immediate8to32(),
+                        OpKind::Immediate32 => i.immediate32() as i32,
+                        _ => unreachable!(),
+                    };
                     let delta = if i.mnemonic() == Add {
                         imm
                     } else {

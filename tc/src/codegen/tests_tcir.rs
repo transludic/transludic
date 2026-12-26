@@ -709,3 +709,37 @@ fn shared_entry_omits_x86_64_wrappers_and_keeps_mixed_and_wasm() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// H365: `direct_ret_pops` must sign-extend `OpKind::Immediate8to32` (`add esp, -8; add esp, 8;
+/// ret` has net pop `0`, not `256` from unsigned `immediate32()`).
+#[test]
+fn h365_direct_ret_pops_negative_imm8() {
+    use super::func;
+    use crate::{Block, BlockType, IP, Instr};
+    use std::collections::HashMap;
+
+    // 83 C4 F8 = add esp, -8; 83 C4 08 = add esp, 8; C3 = ret
+    let bytes = &[0x83u8, 0xc4, 0xf8, 0x83, 0xc4, 0x08, 0xc3];
+    let insns = iced_x86::Decoder::with_ip(32, bytes, 0x1000, 0)
+        .into_iter()
+        .map(|iced| Instr {
+            ip: IP::Flat(iced.ip32()),
+            iced,
+            hint: None,
+        })
+        .collect();
+    let blocks = HashMap::from([(
+        0x1000,
+        Block {
+            name: None,
+            ty: BlockType::Instrs(insns),
+        },
+    )]);
+    let part = func::partition(&blocks, &HashMap::new(), 0x1000, &[]);
+    let pops = func::direct_ret_pops(&part, &blocks, |_| false);
+    assert_eq!(
+        pops.get(&0x1000).copied(),
+        Some(0),
+        "H365: add esp, -8 + add esp, 8 must yield net pop 0, got {pops:?}"
+    );
+}

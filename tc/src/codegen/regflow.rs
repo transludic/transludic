@@ -179,8 +179,11 @@ impl<'a> Stack<'_, 'a> {
         let x = &i.iced;
         let m = x.mnemonic();
         let reg = |n: u32| (x.op_kind(n) == OpKind::Register).then(|| x.op_register(n));
-        let imm = matches!(x.op_kind(1), OpKind::Immediate8to32 | OpKind::Immediate32)
-            .then(|| x.immediate32() as i32);
+        let imm = match x.op_kind(1) {
+            OpKind::Immediate8to32 => Some(x.immediate8to32()),
+            OpKind::Immediate32 => Some(x.immediate32() as i32),
+            _ => None,
+        };
         let addr = |base: Option<i32>| {
             base.filter(|_| x.memory_index() == R::None)
                 .map(|b| b.wrapping_add(x.memory_displacement32() as i32))

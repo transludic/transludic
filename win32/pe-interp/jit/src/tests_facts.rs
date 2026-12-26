@@ -3758,3 +3758,41 @@ fn h351_doubt_blocks_trusting_pops_sum() {
         "H351: conflicting stack equations (doubt) must not produce Cleanup::Known"
     );
 }
+
+/// H365: `add esp, -4` uses `OpKind::Immediate8to32`, whose signed delta is `-4` (not `+252` from
+/// `immediate32()`). `front.rs` must track the signed delta so `add esp, -4; mov [esp], G;
+/// cmp eax, 5; ret` keeps `cmp` flags live into `EXIT_RET` even when `returns_flags == false`.
+#[test]
+fn h365_negative_imm8_add_esp_tracks_sign() {
+    let bytes = crate::tests_tcexec_fns::assemble(
+        &crate::tests_tcexec_fns::b(|a| {
+            // 83 C4 FC = add esp, -4 (OpKind::Immediate8to32)
+            a.add(esp, -4)?;
+            a.mov(dword_ptr(esp), G as u32)?;
+            a.cmp(eax, 5)?;
+            a.ret()
+        }),
+        F,
+        "h365_neg_imm8",
+    );
+    let blocks = crate::tests_tcexec_fns::blocks_of(&bytes, F, &[]);
+    let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let formed = crate::front::tcfn::form(F, &refs)
+        .unwrap()
+        .with_call_reads(HashSet::new(), false);
+    let (r, _) = crate::front::tcfn::lower(&formed);
+    let ret_exit = r
+        .blocks
+        .iter()
+        .find_map(|b| match b.ops.last() {
+            Some(crate::ir::Op::Br(crate::ir::Target::Out(x))) if x.kind == crate::ir::EXIT_RET => {
+                Some(x)
+            }
+            _ => None,
+        })
+        .expect("ret exit");
+    assert_ne!(
+        ret_exit.flags, 0,
+        "H365: add esp, -4 (Immediate8to32) must keep cmp flags live at intra-frame ret"
+    );
+}

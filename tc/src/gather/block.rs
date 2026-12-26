@@ -110,10 +110,10 @@ fn is_index_bound(instr: &iced_x86::Instruction) -> Option<(iced_x86::Register, 
     }
     let imm = match instr.op1_kind() {
         iced_x86::OpKind::Immediate8 => instr.immediate8() as u32,
-        iced_x86::OpKind::Immediate8to32 | iced_x86::OpKind::Immediate32 => instr.immediate32(),
-        iced_x86::OpKind::Immediate8to64 | iced_x86::OpKind::Immediate32to64 => {
-            u32::try_from(instr.immediate64()).ok()?
-        }
+        iced_x86::OpKind::Immediate8to32 => instr.immediate8to32() as u32,
+        iced_x86::OpKind::Immediate32 => instr.immediate32(),
+        iced_x86::OpKind::Immediate8to64 => u32::try_from(instr.immediate8to64() as u64).ok()?,
+        iced_x86::OpKind::Immediate32to64 => u32::try_from(instr.immediate32to64() as u64).ok()?,
         _ => return None,
     };
     // An `and` masks to 0..=mask, a `cmp` guards indices 0..=limit; both give
@@ -456,7 +456,8 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
         };
         let imm_u32 = |n: u32| match instr.op_kind(n) {
             OpKind::Immediate8 => Some(instr.immediate8() as u32),
-            OpKind::Immediate8to32 | OpKind::Immediate32 => Some(instr.immediate32()),
+            OpKind::Immediate8to32 => Some(instr.immediate8to32() as u32),
+            OpKind::Immediate32 => Some(instr.immediate32()),
             _ => None,
         };
 
@@ -1459,7 +1460,8 @@ pub(super) fn pred_self_edge_bound(
     };
     let imm_u32 = |instr: &iced_x86::Instruction, n: u32| match instr.op_kind(n) {
         OpKind::Immediate8 => Some(instr.immediate8() as u32),
-        OpKind::Immediate8to32 | OpKind::Immediate32 => Some(instr.immediate32()),
+        OpKind::Immediate8to32 => Some(instr.immediate8to32() as u32),
+        OpKind::Immediate32 => Some(instr.immediate32()),
         _ => None,
     };
 
