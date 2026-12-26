@@ -546,3 +546,259 @@ fn intra_frame_push_ret_in_refused_function_stays_in_interpreter() {
 
     remove_code_range(0x10000, 0x11000);
 }
+
+/// H297, H300, H301, H302:
+/// - H297 (+ H285 builtin case): at `jump_depth == 64`, `tcir_jump`, `tcir_ret_dispatch`, and
+///   portable `finish(EXIT_JUMP)` still run a builtin in place (never handing a builtin to the
+///   trampoline), for both an ordinary import and a `longjmp`-style redirect builtin.
+/// - H300: portable `enter`/`finish` `EXIT_JUMP` caps 64 nested jumps and stops cleanly on
+///   `RETURN_FROM_X86_ADDR32` and `Context::return_from_x86` block slots.
+/// - H301: 200 levels of recursion with one `tcir_jump` (`jmp [vtable+n]`) per level via
+///   `tcir_call` / `shim` completes without unwinding or executing a single interpreter step.
+/// - H302: `is_return_from_x86` answers from `func_cache` on any hit without `find_block`.
+#[test]
+fn h297_h300_h301_h302_jump_builtins_portable_recursion_and_cache() {
+    let _serial = serial();
+    const ORDINARY_BUILTIN: u32 = 0x7000_1000;
+    const LONGJMP_BUILTIN: u32 = 0x7000_2000;
+    const CUSTOM_MARKER: u32 = 0x00ff_ffe0;
+    const SETJMP_RESUME: u32 = 0x0002_3456;
+    const CALLER_RET: u32 = 0x0002_1111;
+    const PORTABLE_LOOP: u32 = 0x10600;
+    const REC_FN: u32 = 0x10620;
+    const THUNK_FN: u32 = 0x10640;
+
+    fn ordinary_import(ctx: &mut Context) -> crate::Cont {
+        assert_eq!(
+            ctx.pop32(),
+            crate::RETURN_FROM_X86_ADDR32,
+            "H297: builtin must run via run_builtin with marker return address"
+        );
+        ctx.cpu.regs.eax = 0x1234_5678;
+        crate::Cont(Context::return_from_x86, ctx.cont_pc)
+    }
+    fn longjmp_import(ctx: &mut Context) -> crate::Cont {
+        assert_eq!(
+            ctx.pop32(),
+            crate::RETURN_FROM_X86_ADDR32,
+            "H297: longjmp builtin must run via run_builtin with marker return address"
+        );
+        ctx.cpu.regs.eax = 42;
+        ctx.redirect = SETJMP_RESUME;
+        crate::Cont(Context::return_from_x86, ctx.cont_pc)
+    }
+
+    static PORTABLE_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    unsafe extern "C-unwind" fn portable_jump_body(_st: *mut u8, _mem: *mut u8, _pc: u32) -> u64 {
+        PORTABLE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::exit_kind::pack(crate::exit_kind::EXIT_JUMP, PORTABLE_LOOP)
+    }
+    fn portable_loop_fn(ctx: &mut Context, entry: u32) -> u32 {
+        crate::tcir::enter(ctx, entry, PORTABLE_LOOP, portable_jump_body)
+    }
+
+    // H301: 200-level recursion where each level makes a real guest call (`tcir_call` to THUNK_FN)
+    // and THUNK_FN does an indirect tail jump (`tcir_jump` to REC_FN).
+    static REC_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    fn rec_fn(ctx: &mut Context, entry: u32) -> u32 {
+        assert_eq!(entry, REC_FN);
+        REC_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ret = ctx.pop32();
+        if ctx.cpu.regs.ecx == 0 {
+            return ret;
+        }
+        ctx.cpu.regs.ecx -= 1;
+        ctx.cpu.regs.eax += 1;
+        ctx.push32(CALLER_RET);
+        let st = (&raw mut ctx.cpu) as *mut u8;
+        let word = unsafe { crate::tcir::tcir_call(st, THUNK_FN) };
+        assert_eq!(
+            word,
+            crate::exit_kind::pack(crate::exit_kind::EXIT_RET, CALLER_RET),
+            "H301: recursive call with one tcir_jump per level must not unwind"
+        );
+        ret
+    }
+    fn thunk_fn(ctx: &mut Context, entry: u32) -> u32 {
+        assert_eq!(entry, THUNK_FN);
+        let st = (&raw mut ctx.cpu) as *mut u8;
+        let word = unsafe { crate::tcir::tcir_jump(st, REC_FN) };
+        let (kind, pc) = crate::exit_kind::unpack(word);
+        assert_eq!(
+            kind,
+            crate::exit_kind::EXIT_RET,
+            "H301: tcir_jump inside recursion must not cap at depth 64"
+        );
+        pc
+    }
+
+    static BLOCKS: &[(u32, crate::ContFn)] = &[
+        (
+            crate::RETURN_FROM_X86_ADDR32,
+            Context::return_from_x86 as crate::ContFn,
+        ),
+        (CUSTOM_MARKER, Context::return_from_x86 as crate::ContFn),
+        (ORDINARY_BUILTIN, ordinary_import as crate::ContFn),
+        (LONGJMP_BUILTIN, longjmp_import as crate::ContFn),
+    ];
+    static FUNCS: &[(u32, FuncFn)] = &[
+        (PORTABLE_LOOP, portable_loop_fn),
+        (REC_FN, rec_fn),
+        (THUNK_FN, thunk_fn),
+    ];
+
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        crate::CodeMap::made(BLOCKS),
+        crate::CodeMap::made(FUNCS),
+    );
+    ctx.cpu.regs.esp = 0x80000;
+
+    // 1. H297: at jump_depth == 64, tcir_jump runs both an ordinary import and longjmp in place.
+    ctx.jump_depth = 64;
+    ctx.unwinding = false;
+    ctx.cpu.regs.eax = 0;
+    ctx.push32(CALLER_RET);
+    let w = unsafe { crate::tcir::tcir_jump((&raw mut ctx.cpu) as *mut u8, ORDINARY_BUILTIN) };
+    assert_eq!(
+        w,
+        crate::exit_kind::pack(crate::exit_kind::EXIT_RET, CALLER_RET)
+    );
+    assert_eq!(ctx.cpu.regs.eax, 0x1234_5678);
+    assert_eq!(ctx.cpu.regs.esp, 0x80000);
+    assert!(!ctx.unwinding);
+    assert_eq!(ctx.jump_depth, 64);
+
+    ctx.cpu.regs.eax = 0;
+    ctx.push32(CALLER_RET);
+    let w = unsafe { crate::tcir::tcir_jump((&raw mut ctx.cpu) as *mut u8, LONGJMP_BUILTIN) };
+    assert_eq!(
+        w,
+        crate::exit_kind::pack(crate::exit_kind::EXIT_JUMP, SETJMP_RESUME)
+    );
+    assert_eq!(ctx.cpu.regs.eax, 42);
+    assert_eq!(ctx.jump_depth, 64);
+
+    // H297 in tcir_ret_dispatch at jump_depth == 64 (ordinary import and longjmp).
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.cpu.regs.eax = 0;
+    ctx.push32(CALLER_RET);
+    let w =
+        unsafe { crate::tcir::tcir_ret_dispatch((&raw mut ctx.cpu) as *mut u8, ORDINARY_BUILTIN) };
+    assert_eq!(
+        w,
+        crate::exit_kind::pack(crate::exit_kind::EXIT_RET, CALLER_RET)
+    );
+    assert_eq!(ctx.cpu.regs.eax, 0x1234_5678);
+    assert_eq!(ctx.jump_depth, 64);
+
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.cpu.regs.eax = 0;
+    ctx.push32(CALLER_RET);
+    let w =
+        unsafe { crate::tcir::tcir_ret_dispatch((&raw mut ctx.cpu) as *mut u8, LONGJMP_BUILTIN) };
+    assert_eq!(
+        w,
+        crate::exit_kind::pack(crate::exit_kind::EXIT_JUMP, SETJMP_RESUME)
+    );
+    assert_eq!(ctx.cpu.regs.eax, 42);
+    assert_eq!(ctx.jump_depth, 64);
+
+    // H297 + H300 in portable finish(EXIT_JUMP) at jump_depth == 64.
+    unsafe extern "C-unwind" fn portable_ord(_st: *mut u8, _mem: *mut u8, _pc: u32) -> u64 {
+        crate::exit_kind::pack(crate::exit_kind::EXIT_JUMP, ORDINARY_BUILTIN)
+    }
+    unsafe extern "C-unwind" fn portable_ljmp(_st: *mut u8, _mem: *mut u8, _pc: u32) -> u64 {
+        crate::exit_kind::pack(crate::exit_kind::EXIT_JUMP, LONGJMP_BUILTIN)
+    }
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.cpu.regs.eax = 0;
+    ctx.unwinding = false;
+    ctx.push32(CALLER_RET);
+    let r = crate::tcir::enter(&mut ctx, 0x10680, 0x10680, portable_ord);
+    assert_eq!(r, CALLER_RET);
+    assert_eq!(ctx.cpu.regs.eax, 0x1234_5678);
+    assert!(!ctx.unwinding);
+
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.cpu.regs.eax = 0;
+    ctx.unwinding = false;
+    ctx.push32(CALLER_RET);
+    let r = crate::tcir::enter(&mut ctx, 0x10680, 0x10680, portable_ljmp);
+    assert_eq!(r, SETJMP_RESUME);
+    assert_eq!(ctx.cpu.regs.eax, 42);
+    assert!(ctx.unwinding);
+    ctx.unwinding = false;
+    ctx.jump_depth = 0;
+
+    // 2. H300: portable EXIT_JUMP caps at 64 nested dispatches and stops on callback markers.
+    PORTABLE_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+    let r = crate::tcir::enter(&mut ctx, PORTABLE_LOOP, PORTABLE_LOOP, portable_jump_body);
+    assert_eq!(r, PORTABLE_LOOP);
+    assert!(ctx.unwinding);
+    assert_eq!(ctx.jump_depth, 0);
+    assert_eq!(PORTABLE_HITS.load(std::sync::atomic::Ordering::Relaxed), 65);
+    ctx.unwinding = false;
+
+    for marker in [crate::RETURN_FROM_X86_ADDR32, CUSTOM_MARKER] {
+        ctx.cpu.regs.ebx = marker;
+        unsafe extern "C-unwind" fn portable_marker(st: *mut u8, _mem: *mut u8, _pc: u32) -> u64 {
+            let m = unsafe {
+                (*(st.sub(std::mem::offset_of!(Context, cpu)) as *const Context))
+                    .cpu
+                    .regs
+                    .ebx
+            };
+            crate::exit_kind::pack(crate::exit_kind::EXIT_JUMP, m)
+        }
+        let r = crate::tcir::enter(&mut ctx, 0x10690, 0x10690, portable_marker);
+        assert_eq!(
+            r, marker,
+            "H300: portable EXIT_JUMP must return callback marker {marker:#x} cleanly"
+        );
+        assert!(!ctx.unwinding);
+    }
+
+    // 3. H301: 200 levels of recursion with one tcir_jump per level, 0 interpreter steps.
+    crate::ircount::set_on(true);
+    let steps_before = crate::ircount::get(crate::ircount::STEP);
+    REC_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.cpu.regs.ecx = 200;
+    ctx.cpu.regs.eax = 0;
+    ctx.push32(CALLER_RET);
+    let r = unsafe { crate::tcir::shim((&raw mut ctx.cpu) as *mut u8, REC_FN, rec_fn) };
+    let steps_after = crate::ircount::get(crate::ircount::STEP);
+    crate::ircount::set_on(false);
+    assert_eq!(r, CALLER_RET);
+    assert_eq!(ctx.cpu.regs.eax, 200);
+    assert_eq!(REC_CALLS.load(std::sync::atomic::Ordering::Relaxed), 201);
+    assert_eq!(
+        steps_after, steps_before,
+        "H301: 200-level recursion with one indirect jump per level must execute 0 interpreter steps"
+    );
+    assert_eq!(ctx.jump_depth, 0);
+
+    // 4. H302: is_return_from_x86 answers from func_cache on any hit.
+    use crate::machine::{FuncCacheSlot, Target, func_slot};
+    // Cache hit with Target::Func at CUSTOM_MARKER address returns false (proves cache answered
+    // without falling through to find_block, which holds return_from_x86 at CUSTOM_MARKER).
+    ctx.func_cache[func_slot(CUSTOM_MARKER)] =
+        FuncCacheSlot::from_pair(CUSTOM_MARKER, Some(Target::Func(rec_fn, CUSTOM_MARKER)));
+    assert!(
+        !ctx.is_return_from_x86(CUSTOM_MARKER),
+        "H302: cached Target::Func hit must answer false without find_block"
+    );
+    // Cache hit with Target::Builtin(return_from_x86) returns true.
+    ctx.func_cache[func_slot(CUSTOM_MARKER)] = FuncCacheSlot::from_pair(
+        CUSTOM_MARKER,
+        Some(Target::Builtin(Context::return_from_x86 as crate::ContFn)),
+    );
+    assert!(
+        ctx.is_return_from_x86(CUSTOM_MARKER),
+        "H302: cached Target::Builtin(return_from_x86) hit must answer true"
+    );
+}

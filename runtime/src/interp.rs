@@ -1577,15 +1577,16 @@ fn body_from(
                     }
                 }
                 Flow::Jump(t) => {
-                    if ctx.is_return_from_x86(t) {
-                        return t;
-                    }
                     // A tail jump to a builtin (a COM method through its vtable, an import
                     // through a thunk), or out of the code the interpreter may run (copied
                     // code, or junk that should fail as unknown-addr): dispatch takes it from
                     // here.
                     let epoch = RANGE_GEN.load(Ordering::Relaxed);
                     if d.stay.get() != Some((t, epoch)) {
+                        // H294 + H302: check callback marker only on `d.stay` miss.
+                        if ctx.is_return_from_x86(t) {
+                            return t;
+                        }
                         if !stays(ctx, t) {
                             return ctx.dispatch(t);
                         }
@@ -1616,7 +1617,10 @@ fn body_from(
                 }
                 Flow::Call(t) => {
                     ctx.push32(next);
+                    // H301: a real guest call starts a fresh consecutive-jump budget.
+                    let _jump_guard = crate::machine::JumpDepthGuard::set(ctx, 0);
                     let r = ctx.dispatch(t);
+                    drop(_jump_guard);
                     if !came_back(ctx, r, next) {
                         note_resume(next);
                         return r;

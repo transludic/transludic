@@ -7,6 +7,27 @@ use crate::Regs64;
 use crate::codemap::{CodeMap, EnterFn, FuncEntry};
 use crate::{Cont, ContFn, Flags, FuncFn, Memory, Regs, SegOfs, fpu::FPU, mmx::MMX, segofs};
 
+/// Restores `Context::jump_depth` on return or unwind (H285, H300, H301).
+pub(crate) struct JumpDepthGuard(*mut u32, u32);
+
+impl JumpDepthGuard {
+    #[inline(always)]
+    pub(crate) fn set(ctx: &mut Context, value: u32) -> Self {
+        let saved = ctx.jump_depth;
+        ctx.jump_depth = value;
+        Self(&raw mut ctx.jump_depth, saved)
+    }
+}
+
+impl Drop for JumpDepthGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        unsafe {
+            *self.0 = self.1;
+        }
+    }
+}
+
 /// `repr(C)`: tc IR mode's compiled functions take it as their state struct (tcir.rs), the GPRs
 /// first and the flags word at 52.
 #[repr(C)]
@@ -714,6 +735,8 @@ impl Context {
     /// Whether `pc` is the host-callback stop marker (`RETURN_FROM_X86_ADDR32` or a block slot
     /// bound to `Context::return_from_x86`). Dispatching into it would hit `return_from_x86`'s
     /// bare `panic!()` instead of returning cleanly to the host callback caller (H269, H294).
+    /// Answers directly from `func_cache` on any hit to avoid `find_block` on hot indirect jumps
+    /// (H302).
     pub(crate) fn is_return_from_x86(&self, pc: u32) -> bool {
         if pc == crate::RETURN_FROM_X86_ADDR32 {
             return true;
@@ -721,12 +744,38 @@ impl Context {
         let slot = func_slot(pc);
         let s = self.func_cache[slot];
         if s.pc == pc
-            && let Some(Target::Builtin(b)) = s.target()
+            && let Some(t) = s.target()
         {
-            return std::ptr::fn_addr_eq(b, Context::return_from_x86 as ContFn);
+            return matches!(
+                t,
+                Target::Builtin(b) if std::ptr::fn_addr_eq(b, Context::return_from_x86 as ContFn)
+            );
         }
         self.find_block(pc)
             .is_some_and(|b| std::ptr::fn_addr_eq(b, Context::return_from_x86 as ContFn))
+    }
+
+    /// Look up `pc` as a stdcall builtin (`blocks` / `Target::Builtin`) without dispatching a
+    /// translated function or interpreter entry. Used when a nested indirect jump or intra-frame
+    /// `ret` hits the nesting cap so builtins still run in place via `run_builtin` instead of
+    /// being handed to the trampoline (H297, H300, `machine.rs:795`).
+    pub(crate) fn lookup_builtin(&mut self, pc: u32) -> Option<ContFn> {
+        let slot = func_slot(pc);
+        let s = self.func_cache[slot];
+        if s.pc == pc
+            && let Some(t) = s.target()
+        {
+            return match t {
+                Target::Builtin(b) => Some(b),
+                _ => None,
+            };
+        }
+        if self.find_func(pc).is_some() {
+            return None;
+        }
+        let b = self.find_block(pc)?;
+        self.func_cache[slot] = FuncCacheSlot::from_pair(pc, Some(Target::Builtin(b)));
+        Some(b)
     }
 
     /// Whether `dispatch(pc)` can handle `pc` (a translated entry, builtin, copied code, or an
@@ -796,6 +845,8 @@ impl Context {
     /// that guest code returns to (which pop nothing): `indirect32` (tests_refused.rs).
     #[inline(never)]
     pub(crate) fn run_builtin(&mut self, b: ContFn, pc: u32) -> u32 {
+        // H301: a builtin (and any guest callback it invokes) starts its own consecutive-jump budget.
+        let _jump_guard = JumpDepthGuard::set(self, 0);
         if self.depth >= crate::interrupt::max_depth()
             || self.attention.load(Ordering::Relaxed) != 0
         {

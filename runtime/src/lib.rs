@@ -594,8 +594,11 @@ impl Context {
         // calls unwind back here.
         let depth = self.depth;
         self.depth = depth.min(interrupt::max_depth().saturating_sub(1));
+        // H301: trampoline / callback entry starts with a fresh consecutive-jump budget.
+        let _jump_guard = crate::machine::JumpDepthGuard::set(self, 0);
         let ret = self.dispatch(pc);
         self.depth = depth;
+        drop(_jump_guard);
         if self.terminating {
             interrupt::on_terminated(self);
             return Cont(Context::return_from_x86, ret);
