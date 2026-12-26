@@ -606,11 +606,17 @@ pub(crate) fn load_modules_with_args(
         && opt_extra.is_empty()
         && llc_extra.is_empty()
         && std::env::var_os("THESEUS_TEST_V3").is_some();
+    let v3_triple = if cfg!(target_os = "macos") {
+        "-mtriple=x86_64-apple-darwin"
+    } else if cfg!(target_os = "windows") {
+        "-mtriple=x86_64-pc-windows-msvc"
+    } else {
+        "-mtriple=x86_64-unknown-linux-gnu"
+    };
+    let v3_opt = [v3_triple, "-mcpu=x86-64-v3"];
+    let v3_llc = [v3_triple, "-mcpu=x86-64-v3", "-fp-contract=off"];
     let (opt_extra, llc_extra): (&[&str], &[&str]) = if v3_env {
-        (
-            &["-mcpu=x86-64-v3"],
-            &["-mcpu=x86-64-v3", "-fp-contract=off"],
-        )
+        (&v3_opt, &v3_llc)
     } else {
         (opt_extra, llc_extra)
     };

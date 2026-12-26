@@ -275,13 +275,17 @@ impl Row {
         } else {
             ""
         };
-        // LLVM 21 X86FrameLowering emits an unaligned `pushq %rbp` (making RSP 8 mod 16 before
-        // `callq`) and an off-by-8 DWARF CFA escape when a `"no_callee_saved_registers"` body
-        // dynamically realigns RSP to 32 bytes (e.g. AVX2 256-bit stack temporaries). All tc
-        // allocas are <= 16-byte aligned, so `"no-realign-stack"` keeps 16-byte RSP and valid CFI
-        // while spilling 256-bit YMM values with unaligned `vmovups`/`vmovdqu`.
+        // LLVM saves RBP around a call that clobbers it (`"no_callee_saved_registers"`) with
+        // `pushq %rbp` plus an 8-byte alignment pad. With `"probe-stack"="inline-asm"`, that
+        // padding is a pseudo-instruction expanded only in prologues, so around calls it emits
+        // nothing — leaving RSP 8 mod 16 before `callq` and corrupting DWARF CFA. Any frame
+        // pointer in an x86-64 register body (dynamic 32-byte realignment for AVX2 256-bit
+        // temporaries, or `-frame-pointer=all` / `-frame-pointer=non-leaf`) triggers this fault.
+        // All tc allocas are <= 16-byte aligned, so `"no-realign-stack"` + `"frame-pointer"="none"`
+        // keeps 16-byte RSP and valid CFI while spilling 256-bit YMM values with unaligned
+        // `vmovups`/`vmovdqu` and ignoring `-frame-pointer=*` on register bodies.
         let no_realign = if self.arch == "x86_64" {
-            " \"no-realign-stack\""
+            " \"no-realign-stack\" \"frame-pointer\"=\"none\""
         } else {
             ""
         };

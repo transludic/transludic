@@ -1754,28 +1754,45 @@ fn x86_64_v3_live_256bit_across_body_call_and_unwind() {
         ret = X86_64.ret_normal("r", &ret_args, &res.fp),
     );
 
-    // Verify both sides:
-    // 1. Without `"no-realign-stack"`, LLVM 21 triggers dynamic 32-byte realignment (`$-32, %rsp`
-    //    and `pushq %rbp` before `callq`, which misaligns RSP by 8 bytes and corrupts CFA).
-    // 2. With `X86_64.define`'s `"no-realign-stack"`, LLVM spills 256-bit YMM values with
-    //    unaligned `vmovups`/`vmovdqu` and keeps 16-byte RSP alignment + exact `.cfi_def_cfa_offset`.
+    // Verify all sides:
+    // 1. LLVM saves RBP around calls that clobber it (`"no_callee_saved_registers"`) with
+    //    `pushq %rbp` plus an 8-byte pad, but under `"probe-stack"="inline-asm"` that pad is a
+    //    pseudo expanded only in prologues — so any frame pointer in a register body (dynamic
+    //    32-byte realignment OR `-frame-pointer=all`) misaligns RSP by 8 bytes and corrupts CFA.
+    // 2. With `X86_64.define`'s `"no-realign-stack" "frame-pointer"="none"`, LLVM spills 256-bit
+    //    YMM values using unaligned moves (no aligned `vmovaps`/`vmovapd`/`vmovdqa` stack moves),
+    //    keeps 16-byte RSP alignment + exact `.cfi_def_cfa_offset`, and ignores `-frame-pointer=all`.
     let asm_dir =
         std::env::temp_dir().join(format!("theseus-v3-256bit-check-{}", std::process::id()));
     std::fs::create_dir_all(&asm_dir).unwrap();
-    let compile_asm = |tag: &str, ir: &str| {
+    let triple = if cfg!(target_os = "macos") {
+        "-mtriple=x86_64-apple-darwin"
+    } else if cfg!(target_os = "windows") {
+        "-mtriple=x86_64-pc-windows-msvc"
+    } else {
+        "-mtriple=x86_64-unknown-linux-gnu"
+    };
+    let compile_asm = |tag: &str, ir: &str, extra_llc: &[&str]| {
         let ll_path = asm_dir.join(format!("{tag}.ll"));
         let bc_path = asm_dir.join(format!("{tag}.bc"));
         std::fs::write(&ll_path, ir).unwrap();
-        crate::tests_tcexec_opt::optimize(&opt, ir, &ll_path, &bc_path, &["-mcpu=x86-64-v3"]);
+        crate::tests_tcexec_opt::optimize(
+            &opt,
+            ir,
+            &ll_path,
+            &bc_path,
+            &[triple, "-mcpu=x86-64-v3"],
+        );
         let out = std::process::Command::new(&llc)
             .args(crate::tests_tcexec_opt::llc_args(ir))
             .args([
+                triple,
                 "-mcpu=x86-64-v3",
                 "-fp-contract=off",
                 "-relocation-model=pic",
-                "-o",
-                "-",
             ])
+            .args(extra_llc)
+            .args(["-o", "-"])
             .arg(&bc_path)
             .output()
             .unwrap();
@@ -1786,17 +1803,59 @@ fn x86_64_v3_live_256bit_across_body_call_and_unwind() {
         );
         String::from_utf8(out.stdout).unwrap()
     };
-    let asm_unsafe = compile_asm("realign", &caller_ir.replace(" \"no-realign-stack\"", ""));
-    assert!(
-        asm_unsafe.contains("$-32, %rsp") && asm_unsafe.contains("%ymm"),
-        "expected test IR without no-realign-stack to trigger 32-byte realignment:\n{asm_unsafe}"
+    let asm_realign = compile_asm(
+        "realign",
+        &caller_ir.replace(" \"no-realign-stack\"", ""),
+        &[],
     );
-    let asm = compile_asm("safe", &caller_ir);
+    assert!(
+        asm_realign.contains("$-32, %rsp") && asm_realign.contains("%ymm"),
+        "expected test IR without no-realign-stack to trigger 32-byte realignment:\n{asm_realign}"
+    );
+    let asm_fp_unsafe = compile_asm(
+        "fp_unsafe",
+        &caller_ir.replace(" \"frame-pointer\"=\"none\"", ""),
+        &["-frame-pointer=all"],
+    );
+    assert!(
+        asm_fp_unsafe.contains("pushq\t%rbp"),
+        "expected -frame-pointer=all without frame-pointer=none to emit frame pointer:\n{asm_fp_unsafe}"
+    );
+    let asm = compile_asm("safe", &caller_ir, &[]);
+    let asm_fp_ignored = compile_asm("fp_ignored", &caller_ir, &["-frame-pointer=all"]);
     let _ = std::fs::remove_dir_all(&asm_dir);
-    assert!(
-        asm.contains("%ymm") && !asm.contains("$-32, %rsp") && !asm.contains("pushq\t%rbp"),
-        "expected 256-bit YMM spills without dynamic 32-byte realignment:\n{asm}"
-    );
+    for (label, text) in [("default", &asm), ("-frame-pointer=all", &asm_fp_ignored)] {
+        assert!(
+            text.contains("%ymm") && !text.contains("$-32, %rsp") && !text.contains("pushq\t%rbp"),
+            "{label}: expected 256-bit YMM spills without frame pointer or 32-byte realignment:\n{text}"
+        );
+        // Refuse any 32-byte-aligned YMM stack move (`vmovaps`/`vmovapd`/`vmovdqa*` on RSP/RBP):
+        // stack is 16-byte aligned, so an aligned YMM move would fault on half of stack layouts.
+        let mut saw_unaligned_ymm_stack = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.contains("%ymm") || (!trimmed.contains("%rsp") && !trimmed.contains("%rbp"))
+            {
+                continue;
+            }
+            for aligned in ["vmovaps", "vmovapd", "vmovdqa"] {
+                assert!(
+                    !trimmed.starts_with(aligned),
+                    "{label}: forbidden aligned YMM stack move `{trimmed}`:\n{text}"
+                );
+            }
+            if trimmed.starts_with("vmovups")
+                || trimmed.starts_with("vmovupd")
+                || trimmed.starts_with("vmovdqu")
+            {
+                saw_unaligned_ymm_stack = true;
+            }
+        }
+        assert!(
+            saw_unaligned_ymm_stack,
+            "{label}: expected unaligned YMM stack spill/reload in test IR:\n{text}"
+        );
+    }
 
     let stubs = stubs(&BTreeSet::new());
     let Some(m) = load_modules_with_args(
@@ -1804,8 +1863,8 @@ fn x86_64_v3_live_256bit_across_body_call_and_unwind() {
         "body_v3_256bit_unwind",
         &[at(0)],
         false,
-        &["-mcpu=x86-64-v3"],
-        &["-mcpu=x86-64-v3", "-fp-contract=off"],
+        &[triple, "-mcpu=x86-64-v3"],
+        &[triple, "-mcpu=x86-64-v3", "-fp-contract=off"],
     ) else {
         return;
     };
@@ -1851,14 +1910,26 @@ fn x86_64_v3_live_256bit_across_body_call_and_unwind() {
     // 2. Panic/unwind path: ECX == 0 triggers divide-by-zero trap in `tr_1200` (calling Rust
     // `tcir_divide_error` which requires 16-byte RSP alignment for `movaps`), then unwinds a
     // Rust panic cleanly through `tr_1200` -> `tr_1000` (live 256-bit YMM spill + temp) ->
-    // `tcir_enter` -> `t_1000` -> `catch_unwind`.
-    let sentinel_a: u64 = 0x0123_4567_89ab_cdef;
-    let sentinel_b: u64 = 0xfedc_ba98_7654_3210;
+    // `tcir_enter` -> `t_1000` -> `catch_unwind`. Keep opaque runtime sentinels and a Drop
+    // guard live across the unwind so LLVM cannot constant-fold the post-unwind checks away.
+    let runtime_seed = (ctx.cpu.regs.ebx as u64) | ((ctx.cpu.regs.eax as u64) << 32);
+    let expected_a = runtime_seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x0123_4567_89ab_cdef;
+    let expected_b = runtime_seed.rotate_left(19) ^ 0xfedc_ba98_7654_3210;
+    let sentinel_a = std::hint::black_box(expected_a);
+    let sentinel_b = std::hint::black_box(expected_b);
+    let mut guard_dropped = false;
+    struct UnwindGuard<'a>(&'a mut bool);
+    impl Drop for UnwindGuard<'_> {
+        fn drop(&mut self) {
+            *self.0 = true;
+        }
+    }
     ctx.cpu.regs.eax = 42;
     ctx.cpu.regs.ecx = 0;
     ctx.cpu.regs.edx = 5;
     ctx.cpu.regs.esp = esp0;
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = UnwindGuard(&mut guard_dropped);
         runtime::tcir::enter(&mut ctx, at(0), at(0), m.fns[0])
     }));
     let payload = unwound.expect_err("expected divide-by-zero trap to unwind through v3 body");
@@ -1872,6 +1943,7 @@ fn x86_64_v3_live_256bit_across_body_call_and_unwind() {
         msg.to_ascii_lowercase().contains("div"),
         "unexpected unwind panic message: {msg:?}"
     );
-    assert_eq!(sentinel_a, 0x0123_4567_89ab_cdef);
-    assert_eq!(sentinel_b, 0xfedc_ba98_7654_3210);
+    assert!(guard_dropped, "unwind did not run inner Drop guard");
+    assert_eq!(std::hint::black_box(sentinel_a), expected_a);
+    assert_eq!(std::hint::black_box(sentinel_b), expected_b);
 }

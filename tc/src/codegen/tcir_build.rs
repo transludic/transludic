@@ -110,6 +110,22 @@ fn has_legacy_sse_asm(ir: &str) -> bool {
     false
 }
 
+/// Baseline x86-64 features guaranteed on all x86-64 CPUs (never need a startup check).
+const X86_64_BASELINE_FEATURES: &[&str] = &["fxsr", "sse", "sse2"];
+
+/// Rust target-default x86-64 features beyond baseline (`fxsr,sse,sse2`) that the OS/target
+/// already guarantees without any user `-C target-cpu` or `-C target-feature` flag
+/// (per `rustc --print cfg`).
+fn x86_64_target_default_features(target: &str) -> &'static [&'static str] {
+    if target.contains("-windows-") {
+        &["cmpxchg16b", "sse3"]
+    } else if target.contains("-apple-darwin") {
+        &["cmpxchg16b", "sse3", "ssse3", "sse4.1"]
+    } else {
+        &[]
+    }
+}
+
 /// CPUID / XCR0 feature bitmasks checked at process startup for non-baseline x86-64 builds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CpuCheckSpec {
@@ -120,19 +136,21 @@ pub struct CpuCheckSpec {
     pub names: Vec<&'static str>,
 }
 
-/// Required x86-64 CPUID bits for features forwarded from `CARGO_CFG_TARGET_FEATURE`.
-/// Returns `None` for portable baseline x86-64 builds and non-x86-64 targets (zero overhead).
+/// Required x86-64 CPUID bits for features forwarded from `CARGO_CFG_TARGET_FEATURE` beyond
+/// the target's own default feature set. Returns `None` for default builds (Linux, Windows,
+/// macOS) and non-x86-64 targets (zero overhead).
 pub fn cpu_check_spec(target: &str, features: &str) -> Option<CpuCheckSpec> {
     if !target.starts_with("x86_64-") {
         return None;
     }
+    let defaults = x86_64_target_default_features(target);
     let mut leaf1_ecx = 0u32;
     let mut leaf7_ebx = 0u32;
     let mut ext1_ecx = 0u32;
     let mut need_ymm = false;
     let mut names = Vec::new();
     for &(rust_name, _) in X86_64_FEATURES {
-        if !features.split(',').any(|f| f == rust_name) {
+        if defaults.contains(&rust_name) || !features.split(',').any(|f| f == rust_name) {
             continue;
         }
         names.push(rust_name);
@@ -179,12 +197,37 @@ pub fn cpu_check_spec(target: &str, features: &str) -> Option<CpuCheckSpec> {
     })
 }
 
+/// Enabled x86-64 `CARGO_CFG_TARGET_FEATURE` entries above x86-64-v3 (e.g. `avx512*`,
+/// `znver4`/`native` extensions) that are not verified by `cpu_check_spec` at startup.
+pub fn unchecked_x86_64_features<'a>(target: &str, features: &'a str) -> Vec<&'a str> {
+    if !target.starts_with("x86_64-") {
+        return Vec::new();
+    }
+    let spec = cpu_check_spec(target, features);
+    let checks_xsave = spec.as_ref().is_some_and(|s| s.need_ymm);
+    let defaults = x86_64_target_default_features(target);
+    let mut extra: Vec<&'a str> = features
+        .split(',')
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+        .filter(|f| {
+            !X86_64_BASELINE_FEATURES.contains(f)
+                && !defaults.contains(f)
+                && !X86_64_FEATURES.iter().any(|&(r, _)| r == *f)
+                && !(*f == "xsave" && checks_xsave)
+        })
+        .collect();
+    extra.sort_unstable();
+    extra.dedup();
+    extra
+}
+
 /// Baseline x86-64 LLVM IR (compiled with `-mcpu=x86-64`, no VEX/BMI/SSE4) that checks
 /// required CPUID/XGETBV bits before `main` and exits cleanly with status 1 instead of SIGILL.
 pub fn cpu_check_ir(target: &str, spec: &CpuCheckSpec) -> String {
     let list = spec.names.join(", ");
     let msg = format!(
-        "fatal: this binary requires x86-64 CPU features not supported by this host ({list}); rebuild without -C target-cpu=x86-64-v3\n"
+        "fatal: this binary requires x86-64 CPU features not supported by this host ({list})\n"
     );
     let msg_len = msg.len();
     let msg_lit: String = msg
@@ -917,9 +960,28 @@ impl Config {
 
     /// Extra llc options of a measurement build (TCIR_EXTRA_LLC), split at white space. They join
     /// `llc_args`, so every key covers them; without any the configuration stays as it was.
+    /// Frame-pointer flags (`-frame-pointer=all`, `-frame-pointer=non-leaf`) are refused on x86-64
+    /// because a frame pointer inside a register body with `"probe-stack"="inline-asm"` triggers
+    /// LLVM's unexpanded RBP-save padding pseudo around calls, misaligning RSP by 8 bytes.
     pub fn extra_llc(&mut self, options: &str) {
-        self.llc_args
-            .extend(options.split_whitespace().map(String::from));
+        let x86_64 = self
+            .opt_args
+            .iter()
+            .any(|a| a.starts_with("-mtriple=x86_64"));
+        for opt in options.split_whitespace() {
+            if x86_64
+                && let Some(val) = opt
+                    .strip_prefix("-frame-pointer=")
+                    .or_else(|| opt.strip_prefix("--frame-pointer="))
+                && val != "none"
+            {
+                panic!(
+                    "TCIR_EXTRA_LLC={opt} is unsupported on x86-64 register bodies: \
+                     a frame pointer with \"probe-stack\"=\"inline-asm\" misaligns RSP around calls"
+                );
+            }
+            self.llc_args.push(opt.to_string());
+        }
     }
 
     /// These modules already have explicit packed operations. SLP can
@@ -1690,6 +1752,13 @@ fn main() {
         let _ = std::fs::remove_file(out.join(format!("libtcir_cpu_{pkg}.a")));
         None
     };
+    let unchecked = unchecked_x86_64_features(&target, &features);
+    if !unchecked.is_empty() {
+        println!(
+            "cargo:warning=tcir: x86-64 startup CPU check covers up to x86-64-v3; unchecked target features: {}",
+            unchecked.join(", ")
+        );
+    }
     let hits = hits.into_inner();
     let compiled = lls.len() - hits;
     let evicted = match &cache {

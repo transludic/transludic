@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 use super::tcir::modules;
 use super::tcir_build::{
     Cache, Config, CpuCheckSpec, cpu_check_ir, cpu_check_spec, hash128, object_key,
+    unchecked_x86_64_features,
 };
 use crate::{front, ir};
 
@@ -607,15 +608,78 @@ define dso_local double @legacy_sse(double %a, double %b, double %c) {
             out_fail.status
         );
         assert!(
-            err.contains("fatal: this binary requires x86-64 CPU features") && err.contains("avx2"),
+            err.contains("fatal: this binary requires x86-64 CPU features")
+                && err.contains("avx2")
+                && !err.contains("-C target-cpu"),
             "unexpected cpu-check stderr: {err}"
         );
-        // Verify CpuCheckSpec helper returns None on baseline and non-x86 targets.
+        // Verify CpuCheckSpec helper returns None on default Linux/Windows/macOS and non-x86 targets,
+        // and only checks features beyond each target's own default.
         assert_eq!(cpu_check_spec(target, "fxsr,sse,sse2"), None);
+        assert_eq!(
+            cpu_check_spec("x86_64-pc-windows-msvc", "cmpxchg16b,fxsr,sse,sse2,sse3"),
+            None
+        );
+        assert_eq!(
+            cpu_check_spec(
+                "x86_64-apple-darwin",
+                "cmpxchg16b,fxsr,sse,sse2,sse3,ssse3,sse4.1"
+            ),
+            None
+        );
         assert_eq!(
             cpu_check_spec("aarch64-unknown-linux-gnu", v3_features),
             None
         );
+        let win_extra = cpu_check_spec(
+            "x86_64-pc-windows-msvc",
+            "cmpxchg16b,fxsr,sse,sse2,sse3,ssse3,sse4.2",
+        )
+        .unwrap();
+        assert_eq!(win_extra.names, vec!["ssse3", "sse4.2"]);
+        let mac_extra = cpu_check_spec(
+            "x86_64-apple-darwin",
+            "cmpxchg16b,fxsr,sse,sse2,sse3,ssse3,sse4.1,sse4.2,popcnt",
+        )
+        .unwrap();
+        assert_eq!(mac_extra.names, vec!["sse4.2", "popcnt"]);
+
+        // Verify unchecked above-v3 features warning (H459): empty for baseline/v3, lists avx512* for v4.
+        assert!(unchecked_x86_64_features(target, "fxsr,sse,sse2").is_empty());
+        assert!(unchecked_x86_64_features(target, v3_features).is_empty());
+        assert!(
+            unchecked_x86_64_features("x86_64-pc-windows-msvc", "cmpxchg16b,fxsr,sse,sse2,sse3")
+                .is_empty()
+        );
+        assert!(
+            unchecked_x86_64_features(
+                "x86_64-apple-darwin",
+                "cmpxchg16b,fxsr,sse,sse2,sse3,ssse3,sse4.1"
+            )
+            .is_empty()
+        );
+        let v4_features = format!("{v3_features},avx512bw,avx512cd,avx512dq,avx512f,avx512vl");
+        assert_eq!(
+            unchecked_x86_64_features(target, &v4_features),
+            vec!["avx512bw", "avx512cd", "avx512dq", "avx512f", "avx512vl"]
+        );
+        let v4_out = run(Command::new(&script)
+            .env("CARGO_MANIFEST_DIR", &d)
+            .env("CARGO_PKG_NAME", "v4test")
+            .env("TARGET", target)
+            .env("OUT_DIR", &out2)
+            .env("TCIR_LLVM_BIN", &bin)
+            .env("CARGO_CFG_TARGET_FEATURE", &v4_features)
+            .env("TCIR_CACHE", "0")
+            .env("TCIR_LLC_JOBS", "1")
+            .env("TCIR_THINLTO", "0")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("TCIR_EXTRA_LLC"));
+        assert!(
+            v4_out.contains("cargo:warning=tcir: x86-64 startup CPU check covers up to x86-64-v3; unchecked target features: avx512bw, avx512cd, avx512dq, avx512f, avx512vl"),
+            "expected build-time warning for unchecked above-v3 features:\n{v4_out}"
+        );
+
         let _ = CpuCheckSpec {
             leaf1_ecx: 0,
             leaf7_ebx: 0,
@@ -625,6 +689,20 @@ define dso_local double @legacy_sse(double %a, double %b, double %c) {
         };
     }
     fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+#[should_panic(expected = "frame-pointer")]
+fn extra_llc_refuses_frame_pointer_all_on_x86_64() {
+    let mut c = cfg();
+    c.extra_llc("-frame-pointer=all");
+}
+
+#[test]
+fn extra_llc_allows_frame_pointer_none_on_x86_64() {
+    let mut c = cfg();
+    c.extra_llc("-frame-pointer=none");
+    assert!(c.llc_args.iter().any(|a| a == "-frame-pointer=none"));
 }
 
 #[test]
