@@ -3589,3 +3589,82 @@ fn h277_h280_h283_intra_frame_ret_ebx_esi_div_and_leaf() {
     assert!(!crate::llvm::tc_return_leaf(&intra_leaf));
     assert!(crate::llvm::tc_return_leaf(&normal_leaf));
 }
+
+/// H299: `front.rs::exit_flags` must forget tracked registers (`ebx`/`esi`/`edi`) when written
+/// implicitly (e.g. `lodsd`, `rep movsd`, `cpuid`), so `mov esi, esp; lodsd; mov esp, esi; jmp eax`
+/// does not falsely treat `esp` as unchanged (`Exact(0)`) and drop arithmetic flags as a tail jump.
+#[test]
+fn h299_step_esp_clears_implicit_register_writes() {
+    use crate::ir::{EXIT_JUMP, P_FLAGS, Target};
+    let lower =
+        |body: Body| region_with(F, body, &[], |f| f.with_call_reads(HashSet::new(), false));
+    let jump_flags_op = |r: &Region| {
+        r.blocks
+            .iter()
+            .flat_map(|b| b.ops.iter().map(move |op| (b, op)))
+            .find_map(|(b, op)| match op {
+                Op::Br(Target::Out(x)) if x.kind == EXIT_JUMP => {
+                    Some(&b.ops[x.state[P_FLAGS as usize] as usize])
+                }
+                _ => None,
+            })
+            .unwrap()
+            .clone()
+    };
+
+    // 1. `lodsd` implicitly modifies `esi`.
+    let with_lodsd = lower(|a| {
+        a.mov(esi, esp)?;
+        a.lodsd()?;
+        a.mov(esp, esi)?;
+        a.cmp(edx, 1)?;
+        a.jmp(eax)
+    });
+    assert!(
+        !matches!(jump_flags_op(&with_lodsd), Op::Param(P_FLAGS)),
+        "H299: lodsd modifies esi so mov esp, esi; jmp eax must keep flags live (got {:?})",
+        jump_flags_op(&with_lodsd)
+    );
+
+    // 2. `rep movsd` (block-ending End::Rep*) implicitly modifies `esi` and `edi`.
+    let with_rep_movsd = lower(|a| {
+        a.mov(esi, esp)?;
+        a.rep().movsd()?;
+        a.mov(esp, esi)?;
+        a.cmp(edx, 1)?;
+        a.jmp(eax)
+    });
+    assert!(
+        !matches!(jump_flags_op(&with_rep_movsd), Op::Param(P_FLAGS)),
+        "H299: rep movsd modifies esi so mov esp, esi; jmp eax must keep flags live (got {:?})",
+        jump_flags_op(&with_rep_movsd)
+    );
+
+    // 3. `cpuid` implicitly writes `ebx`.
+    let with_cpuid = lower(|a| {
+        a.mov(ebx, esp)?;
+        a.cpuid()?;
+        a.mov(esp, ebx)?;
+        a.cmp(edx, 1)?;
+        a.jmp(eax)
+    });
+    assert!(
+        !matches!(jump_flags_op(&with_cpuid), Op::Param(P_FLAGS)),
+        "H299: cpuid modifies ebx so mov esp, ebx; jmp eax must keep flags live (got {:?})",
+        jump_flags_op(&with_cpuid)
+    );
+
+    // 4. Negative control: unmodified `mov esi, esp; mov esp, esi; cmp edx, 1; jmp eax` keeps
+    //    `esp == Exact(0)` (tail jump) and elides dead flags.
+    let unchanged = lower(|a| {
+        a.mov(esi, esp)?;
+        a.mov(esp, esi)?;
+        a.cmp(edx, 1)?;
+        a.jmp(eax)
+    });
+    assert!(
+        matches!(jump_flags_op(&unchanged), Op::Param(P_FLAGS)),
+        "H299 control: unchanged esi copy tail jump must still elide dead flags (got {:?})",
+        jump_flags_op(&unchanged)
+    );
+}

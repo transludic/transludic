@@ -448,7 +448,8 @@ impl Formed {
             Esp::Unknown,
         ]);
         let mut work = vec![0usize];
-        let step_esp = |i: &Instruction, st: &mut [Esp; 5]| {
+        let mut info = iced_x86::InstructionInfoFactory::new();
+        let mut step_esp = |i: &Instruction, st: &mut [Esp; 5]| {
             use Mnemonic::*;
             let imm_patched = self.imm_patched(i);
             let disp_patched = self.patched.get(&i.ip32()).is_some_and(|p| p.disp.1 != 0);
@@ -523,22 +524,19 @@ impl Formed {
                     st[1] = Esp::Unknown;
                 }
                 _ => {
-                    if i.op0_kind() == OpKind::Register
-                        && let Some(k) = sub_slot(i.op0_register())
-                    {
-                        st[k] = Esp::Unknown;
-                    }
-                    if matches!(i.mnemonic(), Xchg | Xadd | Cmpxchg)
-                        && i.op1_kind() == OpKind::Register
-                        && let Some(k) = sub_slot(i.op1_register())
-                    {
-                        st[k] = Esp::Unknown;
-                    }
-                    if matches!(i.mnemonic(), Enter | Push | Pop | Ret | Retf | Iretd) {
-                        st[0] = Esp::Unknown;
-                    }
-                    if matches!(i.mnemonic(), Enter) {
-                        st[1] = Esp::Unknown;
+                    // H299: clear any tracked register written explicitly or implicitly
+                    // (e.g. ESI/EDI by movs/lods/stos/scas/cmps, EBX by cpuid, ESP/EBP by enter).
+                    for u in info.info(i).used_registers() {
+                        if matches!(
+                            u.access(),
+                            iced_x86::OpAccess::Write
+                                | iced_x86::OpAccess::CondWrite
+                                | iced_x86::OpAccess::ReadWrite
+                                | iced_x86::OpAccess::ReadCondWrite
+                        ) && let Some(k) = sub_slot(u.register())
+                        {
+                            st[k] = Esp::Unknown;
+                        }
                     }
                 }
             }
@@ -605,6 +603,7 @@ impl Formed {
                     }
                 }
                 (End::Rep, Some(l)) => {
+                    step_esp(l, &mut st);
                     if let Some(s) = self.block_of(l.ip32(), b.frame) {
                         push_edge(s, st, &mut state, &mut work);
                     }
@@ -613,12 +612,14 @@ impl Formed {
                     }
                 }
                 (End::RepBulk(lp), Some(l)) => {
+                    step_esp(l, &mut st);
                     push_edge(lp, st, &mut state, &mut work);
                     if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
                         push_edge(s, st, &mut state, &mut work);
                     }
                 }
                 (End::RepLoop, Some(l)) => {
+                    step_esp(l, &mut st);
                     push_edge(bi, st, &mut state, &mut work);
                     if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
                         push_edge(s, st, &mut state, &mut work);
