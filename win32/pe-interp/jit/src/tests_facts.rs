@@ -3676,10 +3676,13 @@ fn h501_zeros_both_sides_from_params_stay_live() {
         out[0] = res;
         (out, None)
     });
-    // Also test `Or` of two dataflow-zero Params (previously dropped one side via `!zy`).
-    let (caller_or, _) = synthetic_call_region([(EBX, 0), (ESI, 0), (EDI, 0)], |ops, p| {
-        let res = ops.len() as V;
+    // Also test `Or` of two dataflow-zero Params fed into `And` with unknown EDI: before H501,
+    // `zeros(Or(p[EBX], p[ESI]))` was `!0 & !0 = !0`, so `And(or_res, p[EDI])` dropped EDI.
+    let (caller_or, _) = synthetic_call_region([(EBX, 0), (ESI, 0), (EBP, 0)], |ops, p| {
+        let or_res = ops.len() as V;
         ops.push(Op::Bin(Bin::Or, p[EBX], p[ESI]));
+        let res = ops.len() as V;
+        ops.push(Op::Bin(Bin::And, or_res, p[EDI]));
         let mut out = p;
         out[0] = res;
         (out, None)
@@ -3699,14 +3702,16 @@ fn h501_zeros_both_sides_from_params_stay_live() {
 
         let got_or = facts(&[caller_or.clone(), callee.clone()], opt);
         let site_or = &got_or.funcs[&F].sites[0];
+        let need_or = need | (1 << EDI);
         assert_eq!(
-            site_or.regs_after[0] & need,
-            need,
-            "{:?}: both-sides-zero Params dropped in Or",
+            site_or.regs_after[0] & need_or,
+            need_or,
+            "{:?}: Or of two dataflow-zero Params dropped EDI in consumer And",
             opt.mode
         );
         assert_eq!(site_or.bits_after[EBX], !0);
         assert_eq!(site_or.bits_after[ESI], !0);
+        assert_eq!(site_or.bits_after[EDI], !0);
     }
 }
 
@@ -3794,4 +3799,254 @@ fn h501_flags_taint_does_not_trust_dataflow_const_mask_or_shift() {
             opt.mode
         );
     }
+}
+
+#[test]
+fn h505_fill_regs_merges_all_and_cont_none() {
+    use crate::llvm::BodyFacts;
+    // Build a caller calling a dispatcher that shares `at` across multiple sites in `f.sites`:
+    // (a) narrow + ALL (both orders), (b) narrow + outside, (c) narrow + unlowered,
+    // (d) narrow + split, (e) narrow + unknown target, (f) cont_regs narrow + ALL / cont=None.
+    const DISP: u32 = 0x1800;
+    const NARROW: u32 = 0x2000;
+    const FULL: u32 = 0x3000;
+    const UNLOWERED: u32 = 0x4000;
+    let caller: Body = |a| {
+        a.push(ebx)?;
+        a.push(esi)?;
+        a.push(edi)?;
+        a.push(ebp)?;
+        a.call(DISP as u64)?;
+        a.pop(ebp)?;
+        a.pop(edi)?;
+        a.pop(esi)?;
+        a.pop(ebx)?;
+        a.ret()
+    };
+    let narrow: Body = |a| {
+        a.mov(eax, ecx)?;
+        a.ret()
+    };
+    let full: Body = |a| {
+        a.add(eax, ecx)?;
+        a.add(eax, edx)?;
+        a.add(eax, ebx)?;
+        a.add(eax, esi)?;
+        a.add(eax, edi)?;
+        a.add(eax, ebp)?;
+        a.ret()
+    };
+    let disp_body: Body = |a| a.jmp(dword_ptr(eax * 4 + 0x5000));
+    let jmp_at = ips(DISP, disp_body)[0];
+    let make = |arms: Vec<u32>| {
+        let disp = region_with(DISP, disp_body, &[], |f| {
+            f.with_jumps(HashMap::from([(jmp_at, arms.clone())]))
+        });
+        let regions = [
+            region(F, caller),
+            disp,
+            region(NARROW, narrow),
+            region(FULL, full),
+        ];
+        let mut analyzed = facts(&regions, STRICT);
+        let direct: BTreeSet<u32> = [F].into_iter().collect();
+        let callers = Callers {
+            open: &|_| false,
+            direct: &direct,
+            indirect: 0,
+            whole: &|_| None,
+        };
+        let mut bodies = BodyFacts::default();
+        bodies.fill_regs(&analyzed, &callers, SAVED | 0b101);
+        (analyzed.funcs.remove(&DISP).unwrap(), bodies)
+    };
+    // Both orders: narrow then full, and full then narrow.
+    for arms in [vec![NARROW, FULL], vec![FULL, NARROW]] {
+        let (_, bodies) = make(arms.clone());
+        assert_eq!(
+            bodies.call_regs.get(&(DISP, jmp_at)),
+            None,
+            "mixed narrow+ALL jump table {arms:x?} must widen to ALL"
+        );
+    }
+    // Narrow + unlowered (both orders).
+    for arms in [vec![NARROW, UNLOWERED], vec![UNLOWERED, NARROW]] {
+        let (_, bodies) = make(arms.clone());
+        assert_eq!(
+            bodies.call_regs.get(&(DISP, jmp_at)),
+            None,
+            "mixed narrow+unlowered jump table {arms:x?} must widen to ALL"
+        );
+    }
+    // Synthetic multi-site check for outside, split, unknown target, and cont_regs (ALL & cont=None).
+    let base_regions = [
+        region(F, caller),
+        region(NARROW, narrow),
+        region(FULL, full),
+    ];
+    let base = facts(&base_regions, STRICT);
+    let make_site = |at: u32,
+                     kind: SiteKind,
+                     target: Option<u32>,
+                     outside: Option<u32>,
+                     cont: Option<u32>,
+                     regs_after: [u8; 3]| Site {
+        at,
+        kind,
+        target,
+        reached: true,
+        esp_known: true,
+        flags_dead: false,
+        flags_carry_only: false,
+        cont,
+        after: [0; 3],
+        outside,
+        regs_after,
+        bits_after: [!0; 8],
+        esp: Some(0),
+        reread: 0,
+        pushed: 0,
+        popped: pops::Popped::Unknown,
+    };
+    let mut f_all = base.clone();
+    f_all.funcs.get_mut(&FULL).unwrap().split = true;
+    let disp_sites = vec![
+        // at 0x10: narrow + outside
+        make_site(0x10, SiteKind::Jump, Some(NARROW), None, None, [0; 3]),
+        make_site(0x10, SiteKind::Jump, Some(NARROW), Some(0), None, [0; 3]),
+        // at 0x20: narrow + split callee (FULL marked split above)
+        make_site(0x20, SiteKind::Jump, Some(NARROW), None, None, [0; 3]),
+        make_site(0x20, SiteKind::Jump, Some(FULL), None, None, [0; 3]),
+        // at 0x30: narrow + unknown target (None)
+        make_site(0x30, SiteKind::Jump, Some(NARROW), None, None, [0; 3]),
+        make_site(0x30, SiteKind::Jump, None, None, None, [0; 3]),
+        // at 0x40: call cont_regs narrow + cont_mask == ALL
+        make_site(
+            0x40,
+            SiteKind::Call,
+            Some(NARROW),
+            None,
+            Some(0x45),
+            [EAX, 0, 0],
+        ),
+        make_site(
+            0x40,
+            SiteKind::Call,
+            Some(NARROW),
+            None,
+            Some(0x45),
+            [ALL, 0, 0],
+        ),
+        // at 0x50: call cont_regs narrow + cont == None (and call_regs narrow + cont == None)
+        make_site(
+            0x50,
+            SiteKind::Call,
+            Some(NARROW),
+            None,
+            Some(0x55),
+            [EAX, 0, 0],
+        ),
+        make_site(0x50, SiteKind::Call, Some(NARROW), None, None, [0; 3]),
+    ];
+    f_all.funcs.get_mut(&F).unwrap().sites = disp_sites;
+    let direct: BTreeSet<u32> = [F].into_iter().collect();
+    let callers = Callers {
+        open: &|_| false,
+        direct: &direct,
+        indirect: 0,
+        whole: &|_| None,
+    };
+    let mut bodies = BodyFacts::default();
+    bodies.fill_regs(&f_all, &callers, SAVED | 0b101);
+    for at in [0x10, 0x20, 0x30, 0x50] {
+        assert_eq!(
+            bodies.call_regs.get(&(F, at)),
+            None,
+            "call_regs at {at:#x} must widen to ALL"
+        );
+    }
+    for at in [0x40, 0x50] {
+        assert_eq!(
+            bodies.cont_regs.get(&(F, at)),
+            None,
+            "cont_regs at {at:#x} must widen to ALL"
+        );
+    }
+}
+
+#[test]
+fn h506_dataflow_indirect_target_uses_pointer_rule() {
+    // `mov esi, G; call A; call esi` (and `jmp esi`): in the block after `call A`, `esi` is a
+    // dataflow-only Av::Const(G), not a syntactic constant. A middle entry can enter with another
+    // `esi`, so `Site.target` must be `None` and liveness must use the pointer rule.
+    const A: u32 = 0x3000;
+    let f_call: Body = |a| {
+        a.mov(esi, G)?;
+        a.call(A as u64)?;
+        a.call(esi)?;
+        a.ret()
+    };
+    let f_jmp: Body = |a| {
+        a.mov(esi, G)?;
+        a.call(A as u64)?;
+        a.jmp(esi)
+    };
+    let a_fn: Body = |a| {
+        a.add(eax, 1)?;
+        a.ret()
+    };
+    let g_fn: Body = |a| {
+        a.mov(eax, 7u32)?;
+        a.ret()
+    };
+    for (label, body) in [("call esi", f_call), ("jmp esi", f_jmp)] {
+        let regions = [region(F, body), region(A, a_fn), region(G, g_fn)];
+        for opt in [STRICT, PRIVATE] {
+            let got = facts(&regions, opt);
+            let f = &got.funcs[&F];
+            assert_eq!(
+                f.sites.len(),
+                2,
+                "{label} ({:?}): expected call A + indirect site",
+                opt.mode
+            );
+            assert_eq!(
+                f.sites[1].target, None,
+                "{label} ({:?}): dataflow Av::Const(G) in esi must not populate Site.target",
+                opt.mode
+            );
+            // Under POINTER_REGS_UNKNOWN, an indirect call/tail jump keeps ECX and EDX live.
+            let need = ECX | EDX;
+            assert_eq!(
+                f.sum.live & need,
+                need,
+                "{label} ({:?}): indirect call/jmp via dataflow const must use pointer liveness",
+                opt.mode
+            );
+        }
+    }
+}
+
+#[test]
+fn h507_div_select_preserves_wild() {
+    // Loading from memory sets `wild = true`; `div` emits `Select(div_bad, LoadState, old)` for
+    // surviving registers. That `Select` must preserve `wild` so `ret_wild` stays set.
+    let f: Body = |a| {
+        a.mov(ebx, dword_ptr(ecx))?;
+        a.xor(edx, edx)?;
+        a.div(esi)?;
+        a.mov(eax, ebx)?;
+        a.ret()
+    };
+    let got = facts(&[region(F, f)], STRICT);
+    assert_ne!(
+        got.funcs[&F].sum.ret_wild & EAX,
+        0,
+        "div-Select must propagate wild from memory load into returned EAX"
+    );
+    assert_ne!(
+        got.funcs[&F].sum.ret_wild & (1 << EBX),
+        0,
+        "div-Select must propagate wild from memory load into EBX"
+    );
 }

@@ -109,60 +109,74 @@ impl BodyFacts {
             if own_out != ALL {
                 self.ret_regs.insert(pc, own_out);
             }
+            let mut site_cont: BTreeMap<u32, u8> = BTreeMap::new();
+            let mut site_call: BTreeMap<u32, u8> = BTreeMap::new();
             for s in &f.sites {
-                if s.kind == SiteKind::Call && s.cont.is_some() {
-                    let cont_mask =
-                        (s.regs_after[0] | s.regs_after[1] | (s.regs_after[2] & own_out)) & ALL;
-                    if cont_mask != ALL {
-                        self.cont_regs
-                            .entry((pc, s.at))
-                            .and_modify(|m| *m |= cont_mask)
-                            .or_insert(cont_mask);
-                    }
+                if s.kind == SiteKind::Call {
+                    let cont_mask = if s.cont.is_some() {
+                        (s.regs_after[0] | s.regs_after[1] | (s.regs_after[2] & own_out)) & ALL
+                    } else {
+                        ALL
+                    };
+                    site_cont
+                        .entry(s.at)
+                        .and_modify(|m| *m |= cont_mask)
+                        .or_insert(cont_mask);
                 }
-                if s.outside.is_some() || (s.kind == SiteKind::Call && s.cont.is_none()) {
-                    continue;
-                }
-                let Some(t) = s.target else {
-                    continue;
-                };
-                let Some(callee) = facts.funcs.get(&t).filter(|g| !g.split) else {
-                    continue;
-                };
-                let through = callee.sum.through(0);
-                let mut in_mask = 0u8;
-                for k in 0..8 {
-                    if k == ESP {
-                        continue;
-                    }
-                    let bit = 1u8 << k;
-                    let callee_obs = (callee.sum.live | callee.sum.live_side) & bit != 0;
-                    let post_bits = match s.kind {
-                        SiteKind::Call => {
-                            s.bits_after[k]
-                                | if (s.regs_after[2] & own_out) & bit != 0 {
-                                    !0
-                                } else {
-                                    0
+                let in_mask =
+                    if s.outside.is_some() || (s.kind == SiteKind::Call && s.cont.is_none()) {
+                        ALL
+                    } else if let Some(callee) = s
+                        .target
+                        .and_then(|t| facts.funcs.get(&t))
+                        .filter(|g| !g.split)
+                    {
+                        let through = callee.sum.through(0);
+                        let mut m = 0u8;
+                        for k in 0..8 {
+                            if k == ESP {
+                                continue;
+                            }
+                            let bit = 1u8 << k;
+                            let callee_obs = (callee.sum.live | callee.sum.live_side) & bit != 0;
+                            let post_bits = match s.kind {
+                                SiteKind::Call => {
+                                    s.bits_after[k]
+                                        | if (s.regs_after[2] & own_out) & bit != 0 {
+                                            !0
+                                        } else {
+                                            0
+                                        }
                                 }
-                        }
-                        SiteKind::Jump => {
-                            if own_out & bit != 0 {
-                                !0
-                            } else {
-                                0
+                                SiteKind::Jump => {
+                                    if own_out & bit != 0 {
+                                        !0
+                                    } else {
+                                        0
+                                    }
+                                }
+                            };
+                            if callee_obs || (through[k] & post_bits != 0) {
+                                m |= bit;
                             }
                         }
+                        m
+                    } else {
+                        ALL
                     };
-                    if callee_obs || (through[k] & post_bits != 0) {
-                        in_mask |= bit;
-                    }
+                site_call
+                    .entry(s.at)
+                    .and_modify(|m| *m |= in_mask)
+                    .or_insert(in_mask);
+            }
+            for (at, mask) in site_cont {
+                if mask != ALL {
+                    self.cont_regs.insert((pc, at), mask);
                 }
-                if in_mask != ALL {
-                    self.call_regs
-                        .entry((pc, s.at))
-                        .and_modify(|m| *m |= in_mask)
-                        .or_insert(in_mask);
+            }
+            for (at, mask) in site_call {
+                if mask != ALL {
+                    self.call_regs.insert((pc, at), mask);
                 }
             }
         }

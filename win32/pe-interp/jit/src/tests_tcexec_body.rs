@@ -1578,7 +1578,7 @@ fn body_const_param_across_call_ut99_loop() {
         "EBX must remain live at the continuation (cont_regs={:?})",
         bodies.cont_regs
     );
-    let Some(mut l) = link_regions(
+    let mut l = link_regions(
         "body_ut99_loop",
         ctx,
         &regions,
@@ -1589,9 +1589,8 @@ fn body_const_param_across_call_ut99_loop() {
             plan.return_flags([at(0)].into_iter().collect());
             plan.read_flags(BTreeSet::new());
         },
-    ) else {
-        return;
-    };
+    )
+    .expect("LLVM tools required for body_const_param_across_call_ut99_loop");
     for start in [0x1000u32, 0x0100, 0x4000, 0x0001, 0x0000] {
         l.run(DONE, |ctx| {
             ctx.cpu.regs.eax = start;
@@ -1679,7 +1678,7 @@ fn body_dataflow_const_bin_and_zeros_survive_call() {
             install_leaf(&mut ctx, at(1), callee),
         ];
         let bodies = facts_with_regs(&regions);
-        let Some(mut l) = link_regions(
+        let mut l = link_regions(
             &format!("body_h501_{name}"),
             ctx,
             &regions,
@@ -1690,13 +1689,309 @@ fn body_dataflow_const_bin_and_zeros_survive_call() {
                 plan.return_flags([at(0)].into_iter().collect());
                 plan.read_flags(BTreeSet::new());
             },
-        ) else {
-            return;
-        };
+        )
+        .expect("LLVM tools required for body_dataflow_const_bin_and_zeros_survive_call");
         for start in [0u32, 0x1234_5678, 0xffff_fffe] {
             l.run(DONE, |ctx| {
                 ctx.cpu.regs.eax = start;
             });
         }
+    }
+}
+
+/// Install a function at `pc` with a jump-table target list at its first instruction (`jmp [mem]`),
+/// and write the jump table's 32-bit target words into guest memory at `table_addr`.
+fn install_jump_table(
+    ctx: &mut Context,
+    pc: u32,
+    body: Asm,
+    table_addr: u32,
+    arms: &[u32],
+) -> (Region, u32) {
+    let mut a = CodeAssembler::new(32).unwrap();
+    body(&mut a).unwrap();
+    let code = a.assemble(pc as u64).unwrap();
+    assert!(code.len() <= SPAN as usize);
+    ctx.memory.bytes[pc as usize..][..code.len()].copy_from_slice(&code);
+    for (k, &target) in arms.iter().enumerate() {
+        let off = table_addr as usize + k * 4;
+        ctx.memory.bytes[off..off + 4].copy_from_slice(&target.to_le_bytes());
+    }
+    let mut dec = iced_x86::Decoder::with_ip(32, &code, pc as u64, 0);
+    let insns: Vec<iced_x86::Instruction> = dec.iter().collect();
+    let jmp_at = insns.last().unwrap().ip32();
+    let f = crate::front::tcfn::form(pc, &[(pc, &insns)])
+        .unwrap()
+        .with_jumps(HashMap::from([(jmp_at, arms.to_vec())]));
+    let r = crate::front::tcfn::lower(&f).0;
+    crate::ir::verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    (r, jmp_at)
+}
+
+/// Regression test for issue 3461 (H505): a jump table sharing one `at` across a narrow arm
+/// (reading only ECX) and a full arm (reading all 7 non-ESP registers) must widen `call_regs`
+/// to ALL in BOTH orders, and execute identically to the interpreter.
+#[test]
+fn body_h505_jump_table_mixed_arms() {
+    let _serial = crate::tests_exec::serial();
+    const TABLE: u32 = DATA + 0x200;
+    for (label, arms) in [
+        ("narrow_then_full", [at(2), at(3)]),
+        ("full_then_narrow", [at(3), at(2)]),
+    ] {
+        // at(0) calls at(1) and only uses returned EAX, so own_out(at(1)) = EAX.
+        let caller = b(|a| {
+            a.push(ebx)?;
+            a.push(esi)?;
+            a.push(edi)?;
+            a.push(ebp)?;
+            a.call(at(1) as u64)?;
+            a.pop(ebp)?;
+            a.pop(edi)?;
+            a.pop(esi)?;
+            a.pop(ebx)?;
+            a.ret()
+        });
+        // at(1) computes EDX..EBP locally before the jump table: with H505 unfixed,
+        // `jump()` passes `undef` for them on the full arm and LLVM drops these loads.
+        let disp = b(|a| {
+            a.mov(edx, 0x1111_0001u32)?;
+            a.mov(ebx, 0x2222_0002u32)?;
+            a.mov(esi, 0x3333_0003u32)?;
+            a.mov(edi, 0x4444_0004u32)?;
+            a.mov(ebp, 0x5555_0005u32)?;
+            a.jmp(dword_ptr(eax * 4 + TABLE as i32))
+        });
+        let narrow = b(|a| {
+            a.mov(eax, ecx)?;
+            a.ret()
+        });
+        let full = b(|a| {
+            a.add(eax, ecx)?;
+            a.add(eax, edx)?;
+            a.add(eax, ebx)?;
+            a.add(eax, esi)?;
+            a.add(eax, edi)?;
+            a.add(eax, ebp)?;
+            a.ret()
+        });
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
+        let r0 = install_leaf(&mut ctx, at(0), caller);
+        let (r1, jmp_at) = install_jump_table(&mut ctx, at(1), disp, TABLE, &arms);
+        let r2 = install_leaf(&mut ctx, at(2), narrow);
+        let r3 = install_leaf(&mut ctx, at(3), full);
+        let regions = vec![r0, r1, r2, r3];
+        let bodies = facts_with_regs(&regions);
+        let got_mask = bodies.call_regs.get(&(at(1), jmp_at)).copied();
+        let mut l = link_regions(
+            &format!("body_h505_jt_{label}"),
+            ctx,
+            &regions,
+            &BTreeSet::new(),
+            |pc| pc,
+            |plan| {
+                plan.bodies = bodies;
+            },
+        )
+        .expect("LLVM tools required for body_h505_jump_table_mixed_arms");
+        for idx in [0u32, 1u32] {
+            l.run(DONE, |ctx| {
+                ctx.cpu.regs.eax = idx;
+            });
+        }
+        assert_eq!(
+            got_mask, None,
+            "{label}: mixed narrow+ALL jump table must widen call_regs to ALL"
+        );
+    }
+}
+
+/// Regression test for issue 3461 (H505): a `jcc` with two tail jumps sharing one `at` (taken
+/// `EXIT_JUMP` and fallthrough `EXIT_NEXT`) must widen `call_regs` to ALL in BOTH orders.
+#[test]
+fn body_h505_jcc_two_tail_jumps() {
+    let _serial = crate::tests_exec::serial();
+    for (label, narrow_taken) in [("narrow_taken", true), ("full_taken", false)] {
+        let narrow = b(|a| {
+            a.mov(eax, ecx)?;
+            a.ret()
+        });
+        let full = b(|a| {
+            a.add(eax, ecx)?;
+            a.add(eax, edx)?;
+            a.add(eax, ebx)?;
+            a.add(eax, esi)?;
+            a.add(eax, edi)?;
+            a.add(eax, ebp)?;
+            a.ret()
+        });
+        let caller = b(|a| {
+            a.push(ebx)?;
+            a.push(esi)?;
+            a.push(edi)?;
+            a.push(ebp)?;
+            a.call(at(1) as u64)?;
+            a.pop(ebp)?;
+            a.pop(edi)?;
+            a.pop(esi)?;
+            a.pop(ebx)?;
+            a.ret()
+        });
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
+        let r0 = install_leaf(&mut ctx, at(0), caller);
+        let disp_body = b(|a| {
+            a.mov(edx, 0x1010_0001u32)?;
+            a.mov(ebx, 0x2020_0002u32)?;
+            a.mov(esi, 0x3030_0003u32)?;
+            a.mov(edi, 0x4040_0004u32)?;
+            a.mov(ebp, 0x5050_0005u32)?;
+            a.test(eax, eax)?;
+            a.jnz(at(3) as u64)
+        });
+        let mut ca = CodeAssembler::new(32).unwrap();
+        disp_body(&mut ca).unwrap();
+        let disp_code = ca.assemble(at(1) as u64).unwrap();
+        ctx.memory.bytes[at(1) as usize..][..disp_code.len()].copy_from_slice(&disp_code);
+        let mut dec = iced_x86::Decoder::with_ip(32, &disp_code, at(1) as u64, 0);
+        let insns: Vec<iced_x86::Instruction> = dec.iter().collect();
+        let jnz_at = insns.last().unwrap().ip32();
+        let fall_pc = at(1) + disp_code.len() as u32;
+        let f1 = crate::front::tcfn::form(at(1), &[(at(1), &insns)]).unwrap();
+        let r1 = crate::front::tcfn::lower(&f1).0;
+        crate::ir::verify(&r1).unwrap();
+        llvm::tc_check(&r1).unwrap();
+        let (taken_body, fall_body) = if narrow_taken {
+            (narrow, full)
+        } else {
+            (full, narrow)
+        };
+        let r_fall = install_leaf(&mut ctx, fall_pc, fall_body);
+        let r3 = install_leaf(&mut ctx, at(3), taken_body);
+        let regions = vec![r0, r1, r3, r_fall];
+        let bodies = facts_with_regs(&regions);
+        let got_mask = bodies.call_regs.get(&(at(1), jnz_at)).copied();
+        let mut l = link_regions(
+            &format!("body_h505_jcc_{label}"),
+            ctx,
+            &regions,
+            &BTreeSet::new(),
+            |pc| pc,
+            |plan| {
+                plan.bodies = bodies;
+            },
+        )
+        .expect("LLVM tools required for body_h505_jcc_two_tail_jumps");
+        for flag in [0u32, 1u32] {
+            l.run(DONE, |ctx| {
+                ctx.cpu.regs.eax = flag;
+            });
+        }
+        assert_eq!(
+            got_mask, None,
+            "{label}: jcc tail jumps sharing at={jnz_at:#x} must widen call_regs to ALL"
+        );
+    }
+}
+
+/// Regression test for issue 3461 (H505): a jump table combining a narrow lowered arm and an
+/// unlowered arm (executed by the interpreter) must widen `call_regs` to ALL and match the
+/// interpreter on both arms.
+#[test]
+fn body_h505_jump_table_unlowered_arm() {
+    let _serial = crate::tests_exec::serial();
+    fn interp_entry(ctx: &mut Context, pc: u32) -> u32 {
+        crate::tests_tcexec_fns::interp_until(ctx, pc, 1000, None).unwrap()
+    }
+    const TABLE: u32 = DATA + 0x240;
+    for (label, arms) in [
+        ("narrow_then_unlowered", [at(2), at(3)]),
+        ("unlowered_then_narrow", [at(3), at(2)]),
+    ] {
+        let caller = b(|a| {
+            a.push(ebx)?;
+            a.push(esi)?;
+            a.push(edi)?;
+            a.push(ebp)?;
+            a.call(at(1) as u64)?;
+            a.pop(ebp)?;
+            a.pop(edi)?;
+            a.pop(esi)?;
+            a.pop(ebx)?;
+            a.ret()
+        });
+        let disp = b(|a| {
+            a.mov(edx, 0x1234_0001u32)?;
+            a.mov(ebx, 0x2345_0002u32)?;
+            a.mov(esi, 0x3456_0003u32)?;
+            a.mov(edi, 0x4567_0004u32)?;
+            a.mov(ebp, 0x5678_0005u32)?;
+            a.jmp(dword_ptr(eax * 4 + TABLE as i32))
+        });
+        let narrow = b(|a| {
+            a.mov(eax, ecx)?;
+            a.ret()
+        });
+        let unlowered = b(|a| {
+            a.add(eax, ecx)?;
+            a.add(eax, edx)?;
+            a.add(eax, ebx)?;
+            a.add(eax, esi)?;
+            a.add(eax, edi)?;
+            a.add(eax, ebp)?;
+            a.ret()
+        });
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
+        let r0 = install_leaf(&mut ctx, at(0), caller);
+        let (r1, jmp_at) = install_jump_table(&mut ctx, at(1), disp, TABLE, &arms);
+        let r2 = install_leaf(&mut ctx, at(2), narrow);
+        // Install at(3) in guest memory only (not lowered into `regions`).
+        let _ = install_leaf(&mut ctx, at(3), unlowered);
+        ctx.funcs = runtime::CodeMap::made(&[(at(3), interp_entry)]);
+        let regions = vec![r0, r1, r2];
+        let callees: BTreeSet<u32> = [at(3)].into_iter().collect();
+        let bodies = facts_with_regs(&regions);
+        let got_mask = bodies.call_regs.get(&(at(1), jmp_at)).copied();
+        let mut l = link_regions(
+            &format!("body_h505_unlow_{label}"),
+            ctx,
+            &regions,
+            &callees,
+            |pc| pc,
+            |plan| {
+                plan.bodies = bodies;
+            },
+        )
+        .expect("LLVM tools required for body_h505_jump_table_unlowered_arm");
+        for idx in [0u32, 1u32] {
+            l.run(DONE, |ctx| {
+                ctx.cpu.regs.eax = idx;
+            });
+        }
+        assert_eq!(
+            got_mask, None,
+            "{label}: jump table with unlowered arm must widen call_regs to ALL"
+        );
     }
 }

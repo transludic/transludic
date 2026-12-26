@@ -1,6 +1,7 @@
-//! Stack and call facts over all of a module's regions (deusex-web issue 2972): a census. Nothing
-//! reads these facts when code is generated; tc dumps them under TC_IR_FACTS (tc codegen
-//! tcir_facts.rs).
+//! Stack and call facts over all of a module's regions (deusex-web issue 2972). Code
+//! generation reads them for register-body calling conventions, live register masks, flag
+//! handoff, and x87 return depth (llvm_body.rs, tc codegen callflags.rs); tc also dumps
+//! them under TC_IR_FACTS (tc codegen tcir_facts.rs).
 //!
 //! **What a fact means.** A fact holds only for an activation that entered the region at its
 //! primary entry (`Region::pc`, as a direct call does) and has stayed inside the region since,
@@ -2856,6 +2857,7 @@ impl Walk<'_> {
                         && matches!(ops.get(*x as usize), Some(Op::LoadState(_)));
                     if div {
                         part = p(*y);
+                        wild = vals.wild(*y);
                     } else {
                         used.part(p(*c), !0);
                         if p(*x) == p(*y) {
@@ -3240,8 +3242,8 @@ impl Walk<'_> {
             // sibling chunk (front.rs `Formed::with_siblings`), as is EXIT_CHUNK (`with_chunks`);
             // one that pops its address is taken for the function's return (esp isn't the
             // function's entry esp in a chunk).
-            EXIT_RET | EXIT_CHUNK if self.r.split => match vals.at(x.pc) {
-                Av::Const(t) => {
+            EXIT_RET | EXIT_CHUNK if self.r.split => match vals.lit(x.pc) {
+                Some(t) => {
                     out.flag_use(FlagUse::Sibling, word, Why::Split);
                     out.siblings.push(t);
                 }
@@ -3255,8 +3257,8 @@ impl Walk<'_> {
                 out.flag_use(FlagUse::Pass, word, Why::FlagReturned)
             }
             EXIT_RET => out.flag_use(FlagUse::Read, word, Why::RetElsewhere),
-            EXIT_JUMP | EXIT_NEXT => match vals.at(x.pc) {
-                Av::Const(t) => match (self.callee)(t) {
+            EXIT_JUMP | EXIT_NEXT => match vals.lit(x.pc) {
+                Some(t) => match (self.callee)(t) {
                     Callee::Sum(s) => {
                         out.flag_use(FlagUse::Read, word & s.flags_read, Why::CalleeFlags(t));
                         out.flag_use(FlagUse::Side, word & s.flags_side, Why::CalleeFlags(t));
@@ -3358,8 +3360,8 @@ impl Walk<'_> {
             EXIT_RET | EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK if self.r.split => lose(X87_UNKNOWN, out),
             EXIT_RET => out.x87_rets.push(st),
             EXIT_JUMP | EXIT_NEXT => {
-                let target = match vals.at(x.pc) {
-                    Av::Const(t) => Some(t),
+                let target = match vals.lit(x.pc) {
+                    Some(t) => Some(t),
                     _ if self.opt.table_side && Self::table_default(x, ops) => return,
                     _ if x.incomplete => return lose(X87_UNKNOWN, out),
                     _ => None,
@@ -3406,7 +3408,6 @@ impl Walk<'_> {
         let srcs = vals.parts(&x.state);
         out.uses[READ].part(vals.part(x.pc), !0);
         let esp = vals.at(x.state[ESP]);
-        let pc = vals.at(x.pc);
         match x.kind {
             EXIT_RET | EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK if self.r.split => {
                 Self::everything(vals, &x.state, stored, out)
@@ -3420,8 +3421,8 @@ impl Walk<'_> {
                 }
             }
             EXIT_JUMP | EXIT_NEXT => {
-                let target = match pc {
-                    Av::Const(t) => Some(t),
+                let target = match vals.lit(x.pc) {
+                    Some(t) => Some(t),
                     _ if self.opt.table_side && Self::table_default(x, ops) => {
                         for l in srcs {
                             out.uses[SIDE].part(l, !0);
@@ -3498,9 +3499,9 @@ impl Walk<'_> {
                 // a jump out of it is a tail call as from any function. The front end leaves
                 // for a sibling and for an address out of a pointer with `EXIT_RET` too, or for
                 // a sibling with `EXIT_CHUNK`.
-                let target = match pc {
-                    Av::Const(_) if matches!(x.kind, EXIT_RET | EXIT_CHUNK) => return,
-                    Av::Const(t) => Some(t),
+                let target = match vals.lit(x.pc) {
+                    Some(_) if matches!(x.kind, EXIT_RET | EXIT_CHUNK) => return,
+                    Some(t) => Some(t),
                     _ if x.kind == EXIT_RET && Self::pops(x, ops) => return,
                     _ if self.opt.table_side && Self::table_default(x, ops) => return,
                     _ => None,
@@ -3546,7 +3547,7 @@ impl Walk<'_> {
             }
             EXIT_JUMP | EXIT_NEXT => {
                 out.reads |= read_bit(pc);
-                let Av::Const(t) = pc else {
+                let Some(t) = vals.lit(x.pc) else {
                     if self.opt.table_side && Self::table_default(x, ops) {
                         out.counts.side_table += 1;
                     } else {
@@ -3603,10 +3604,7 @@ impl Walk<'_> {
         // The return address the call pushes, over the one the function was entered with.
         out.counts.ret_slot_stores += regs[ESP].frame().is_some_and(|d| 0 < d && d < 8) as u32;
         let pc = vals.at(c.exit.pc);
-        let target = match pc {
-            Av::Const(t) => Some(t),
-            _ => None,
-        };
+        let target = vals.lit(c.exit.pc);
         out.sites.push(Site {
             at: c.exit.at,
             kind: SiteKind::Call,
