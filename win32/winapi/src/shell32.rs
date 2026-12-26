@@ -878,7 +878,7 @@ pub fn SHGetKnownFolderPath(
 /// ExtractIconExA and ExtractIconExW. The file is looked for as SearchPath does; one that isn't
 /// there is UINT_MAX (ERROR_FILE_NOT_FOUND), a directory has no icons (ERROR_PATH_NOT_FOUND):
 /// Wine run extracticon.c. A file stands for one icon, the application icon, as its resources
-/// aren't read.
+/// aren't read; it counts once with both arrays too (our choice: Wine counts 2).
 // Microsoft: ExtractIconExW, "Return value"
 // provenance: wine-informed dlls/shell32/iconcache.c ExtractIconExW
 fn extract_icon_ex(
@@ -951,6 +951,7 @@ fn is_directory(path: &str) -> bool {
 }
 
 /// ExtractIconExW: extracts large and/or small icons from an executable, DLL, or icon file.
+// Source: Wine run extracticon.c; Microsoft, ExtractIconExW.
 // provenance: wine-informed dlls/shell32/iconcache.c ExtractIconExW
 // Wine: dlls/shell32/iconcache.c ExtractIconExW
 #[win32_derive::dllexport]
@@ -973,6 +974,7 @@ pub fn ExtractIconExW(
 }
 
 /// ExtractIconExA: ANSI counterpart to `ExtractIconExW`.
+// Source: Wine run extracticon.c; Microsoft, ExtractIconExW.
 // provenance: wine-informed dlls/shell32/iconcache.c ExtractIconExA
 // Wine: dlls/shell32/iconcache.c ExtractIconExA
 #[win32_derive::dllexport]
@@ -1083,6 +1085,7 @@ fn find_executable(
 }
 
 /// FindExecutableA: resolves the executable associated with `lpFile`.
+// Source: Wine test dlls/shell32/tests/shlexec.c test_find_executable; Wine run shellfind.c.
 // provenance: wine-informed dlls/shell32/shlexec.c FindExecutableA
 // Wine: dlls/shell32/shlexec.c FindExecutableA
 #[win32_derive::dllexport]
@@ -1105,6 +1108,7 @@ pub fn FindExecutableA(ctx: &mut Context, lpFile: u32, lpDirectory: u32, lpResul
 }
 
 /// FindExecutableW: wide counterpart to `FindExecutableA`.
+// Source: Wine test dlls/shell32/tests/shlexec.c test_find_executable; Wine run shellfind.c.
 // provenance: wine-informed dlls/shell32/shlexec.c FindExecutableW
 // Wine: dlls/shell32/shlexec.c FindExecutableW
 #[win32_derive::dllexport]
@@ -1205,7 +1209,7 @@ fn is_virtual_item_list(mem: &runtime::Memory, pidl: u32) -> bool {
 /// SHGetSpecialFolderLocation: the folder's item list, freed with CoTaskMemFree. A folder that is
 /// no directory (My Computer, the recycle bin, ...) has one too; CSIDL_ALTSTARTUP,
 /// CSIDL_COMMON_ALTSTARTUP and CSIDL_RESOURCES_LOCALIZED are E_FAIL (Wine run shellfind.c).
-// Source: Wine test dlls/shell32/tests/shellpath.c requiredShellValues, test_PidlTypes, test_GUIDs
+// Wine: dlls/shell32/tests/shellpath.c requiredShellValues, test_PidlTypes, test_GUIDs
 // provenance: wine-informed dlls/shell32/shellpath.c SHGetSpecialFolderLocation
 #[win32_derive::dllexport]
 pub fn SHGetSpecialFolderLocation(
@@ -1234,7 +1238,10 @@ pub fn SHGetSpecialFolderLocation(
             if csidl & 0x8000 != 0 {
                 create_dirs(&path);
             }
-            let item_cb = path.len().saturating_add(2 + PIDL_MAGIC.len());
+            let item_cb = path
+                .len()
+                .saturating_add(PIDL_MAGIC.len())
+                .saturating_add(2);
             let Ok(item_cb) = u16::try_from(item_cb) else {
                 return E_INVALIDARG;
             };
@@ -1314,6 +1321,7 @@ fn sh_get_path_from_id_list(ctx: &mut Context, pidl: u32, psz_path: u32, wide: b
 }
 
 /// SHGetPathFromIDListA: converts an `ITEMIDLIST` to an ANSI file-system path.
+// Source: Microsoft, SHGetPathFromIDList (FALSE outside the file system).
 // provenance: wine-informed dlls/shell32/pidl.c SHGetPathFromIDListA
 // Wine: dlls/shell32/pidl.c SHGetPathFromIDListA
 #[win32_derive::dllexport]
@@ -1322,6 +1330,7 @@ pub fn SHGetPathFromIDListA(ctx: &mut Context, pidl: u32, pszPath: u32) -> bool 
 }
 
 /// SHGetPathFromIDListW: converts an `ITEMIDLIST` to a UTF-16 file-system path.
+// Source: Microsoft, SHGetPathFromIDList (FALSE outside the file system).
 // provenance: wine-informed dlls/shell32/pidl.c SHGetPathFromIDListW
 // Wine: dlls/shell32/pidl.c SHGetPathFromIDListW
 #[win32_derive::dllexport]

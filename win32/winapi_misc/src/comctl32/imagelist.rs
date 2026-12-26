@@ -884,8 +884,7 @@ pub fn ImageList_Copy(
 /// ImageList_BeginDrag: begins a drag with image `iTrack`, in a list of its own. FALSE while
 /// another drag is on, which stays as it is, and for an index past the images; a negative index
 /// is a drag without a picture.
-// Sources: Wine test dlls/comctl32/tests/imagelist.c test_begindrag; Wine run of the probe
-// imagelist.c.
+// Wine: dlls/comctl32/tests/imagelist.c test_begindrag; run of the probe imagelist.c
 // provenance: clean
 #[win32_derive::dllexport]
 pub fn ImageList_BeginDrag(
@@ -938,7 +937,7 @@ pub fn ImageList_BeginDrag(
 }
 
 /// ImageList_EndDrag: ends the current drag; its image list goes.
-// Source: Wine test dlls/comctl32/tests/imagelist.c test_begindrag (GetDragImage is NULL after).
+// Wine: dlls/comctl32/tests/imagelist.c test_begindrag (GetDragImage is NULL after)
 // provenance: clean
 #[win32_derive::dllexport]
 pub fn ImageList_EndDrag(_ctx: &mut Context) {
@@ -1040,8 +1039,8 @@ pub fn ImageList_GetDragImage(ctx: &mut Context, ppt: u32, pptHotspot: u32) -> u
 /// into the drag image; the drag's own hotspot stays. A later cursor image takes the place of
 /// the one before. An index without an image is merged as an empty one. FALSE without a drag or
 /// for a list that isn't there.
-// Sources: Wine test dlls/comctl32/tests/imagelist.c test_hotspot (size and hotspot); Wine run
-// of the probe imagelist.c (a second call, the indexes, the bad list).
+// Wine: dlls/comctl32/tests/imagelist.c test_hotspot (size and hotspot); run of the probe
+// imagelist.c (a second call, the indexes, the bad list)
 // provenance: clean
 #[win32_derive::dllexport]
 pub fn ImageList_SetDragCursorImage(

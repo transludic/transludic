@@ -57,7 +57,8 @@ pub fn WTSRegisterSessionNotification(ctx: &mut Context, hWnd: HWND, dwFlags: u3
 }
 
 /// WTSUnRegisterSessionNotification: takes back one registration of the window; FALSE with
-/// ERROR_NOT_FOUND when there is none left.
+/// ERROR_NOT_FOUND when there is none left (the error code is our choice).
+// Source: Microsoft, WTSRegisterSessionNotification, remarks (one unregister per register).
 // provenance: wine-informed dlls/wtsapi32/wtsapi32.c WTSUnRegisterSessionNotification
 // Wine: dlls/wtsapi32/wtsapi32.c WTSUnRegisterSessionNotification
 #[win32_derive::dllexport]

@@ -228,7 +228,8 @@ fn handles_that_are_no_window() {
 }
 
 /// The setting is the window's and goes with it, so a later window that gets the same handle
-/// starts without one. The destroyed window's handle is no window's (see above).
+/// starts without one. Wine run uxtheme.c ("window", "destroyed", "destroyed window"): S_OK and
+/// enabled, then not enabled, and the handle is no window's.
 #[test]
 fn the_setting_goes_with_the_window() {
     with_windows(

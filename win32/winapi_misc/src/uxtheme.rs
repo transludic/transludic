@@ -821,6 +821,7 @@ pub fn IsThemePartDefined(_ctx: &mut Context, hTheme: u32, iPartId: i32, iStateI
 /// which Microsoft documents the system's value.)
 // Sources: Microsoft, GetThemeSysBool; vssym32.h; last errors from a Wine run of the probe
 // uxtheme.c.
+// Wine: dlls/uxtheme/uxtheme.spec GetThemeSysBool (the export)
 // provenance: clean
 #[win32_derive::dllexport]
 pub fn GetThemeSysBool(_ctx: &mut Context, hTheme: u32, iBoolID: i32) -> bool {
@@ -858,6 +859,7 @@ pub fn GetThemeSysColorBrush(ctx: &mut Context, hTheme: u32, iColorID: i32) -> u
 /// STG_E_INVALIDPARAMETER for another id, E_POINTER without a buffer (our choice). (No theme is
 /// ever open: `hTheme` can only be NULL, for which Microsoft documents the system's font.)
 // Sources: Microsoft, GetThemeSysFont; a Wine run of the probe uxtheme.c.
+// Wine: dlls/uxtheme/uxtheme.spec GetThemeSysFont (the export)
 // provenance: clean
 #[win32_derive::dllexport]
 pub fn GetThemeSysFont(ctx: &mut Context, hTheme: u32, iFontID: i32, plf: u32) -> u32 {

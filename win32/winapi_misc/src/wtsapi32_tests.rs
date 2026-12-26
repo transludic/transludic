@@ -52,14 +52,14 @@ fn wts_session_notification_register_and_unregister() {
             assert!(!WTSRegisterSessionNotification(&mut ctx, hwnd, 2));
             assert_eq!(crate::kernel32::last_error(), ERROR_INVALID_PARAMETER);
 
-            // Unregistering before registering fails with ERROR_NOT_FOUND.
+            // Unregistering before registering fails (the code is our choice).
             crate::kernel32::set_last_error(0);
             assert!(!WTSUnRegisterSessionNotification(&mut ctx, hwnd));
             assert_eq!(crate::kernel32::last_error(), ERROR_NOT_FOUND);
 
             // Microsoft, WTSRegisterSessionNotification: "For every call to this function, there
             // must be a corresponding call to WTSUnRegisterSessionNotification". (Wine run
-            // smaller.c can't say: its unregister is always FALSE.)
+            // smaller.c differs: its unregister is always FALSE.)
             for flags in [NOTIFY_FOR_THIS_SESSION, NOTIFY_FOR_ALL_SESSIONS] {
                 assert!(WTSRegisterSessionNotification(&mut ctx, hwnd, flags));
             }

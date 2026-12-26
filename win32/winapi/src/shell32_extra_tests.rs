@@ -50,7 +50,9 @@ fn shell32_pidl_malloc_and_extract_icon_ex() {
             // SHGetMalloc rejects NULL with E_INVALIDARG.
             assert_eq!(SHGetMalloc(&mut ctx, 0), E_INVALIDARG);
 
-            // ExtractIconExW: count query (-1), extraction (0), missing file (u32::MAX).
+            // ExtractIconExW: count query (-1), extraction (0), missing file (u32::MAX: Wine run
+            // extracticon.c). One stand-in icon, counted once for both arrays, is our choice
+            // (that run: 2 for one icon with both arrays).
             let file_w = 0x1_1400;
             let large_out = 0x1_1600;
             let small_out = 0x1_1604;
@@ -272,7 +274,7 @@ fn extract_icon_ex_searches_for_the_file() {
             crate::guest::write_bytes(&mut ctx.memory, NAME, b"icons.dll\0");
             assert_eq!(ExtractIconExA(ctx, NAME, -1, 0, 0, 0), 1);
             let (n, large, small) = extract(ctx, "icons.dll", 0, 1);
-            assert_eq!(n, 1);
+            assert_eq!(n, 1); // Our choice; Wine counts 2 with both arrays.
             assert!(large[0] != 0 && large[0] != 0xbad && small[0] != 0 && small[0] != 0xbad);
 
             crate::kernel32::set_last_error(0);

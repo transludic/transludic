@@ -27,6 +27,7 @@ fn text(code: u32) -> Option<&'static str> {
 /// A NULL buffer, a zero length, a code outside MCIERR_BASE..=MCIERR_CUSTOM_DRIVER_BASE or one
 /// without a text is FALSE; else the text, cut to `uLength` - 1 bytes and NUL-terminated, and
 /// TRUE when LoadStringA copied at least one character.
+// Source for the codes with a text: Microsoft, MCIERR Return Values.
 // Wine: dlls/winmm/mci.c mciGetErrorStringA (LoadStringA(hWinMM32Instance, dwError, ...) > 0)
 #[win32_derive::dllexport]
 pub fn mciGetErrorStringA(ctx: &mut Context, dwError: u32, lpstrBuffer: u32, uLength: u32) -> bool {
@@ -47,6 +48,7 @@ pub fn mciGetErrorStringA(ctx: &mut Context, dwError: u32, lpstrBuffer: u32, uLe
 }
 
 /// mciGetErrorStringA's rules in UTF-16 units.
+// Source for the codes with a text: Microsoft, MCIERR Return Values.
 // Wine: dlls/winmm/mci.c mciGetErrorStringW (LoadStringW(hWinMM32Instance, wError, ...) > 0)
 #[win32_derive::dllexport]
 pub fn mciGetErrorStringW(ctx: &mut Context, wError: u32, lpstrBuffer: u32, uLength: u32) -> bool {
