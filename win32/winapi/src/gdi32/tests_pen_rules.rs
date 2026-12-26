@@ -431,6 +431,29 @@ fn dashes_at_corners() {
     replay("dashes_at_corners", "dashes at corners", as_recorded);
 }
 
+/// A dash that starts right at a corner, on every side of a rectangle and in both directions, lines
+/// that turn back and steps shorter than the pen: what a join has beyond the lines that meet there.
+#[test]
+fn rectangles_whose_dashes_start_at_corners() {
+    let name = "rectangles_whose_dashes_start_at_corners";
+    let heading = "rectangles whose dashes start at corners";
+    replay(name, heading, as_recorded);
+}
+
+/// ExtCreatePen's geometric pens, a pixel wide too: the brush fills up to the outline's left and
+/// top edges, which the gaps show, and each mix reaches a pixel once.
+#[test]
+fn a_geometric_pixels_inside() {
+    let heading = "a geometric pixel's inside";
+    replay("a_geometric_pixels_inside", heading, as_recorded);
+}
+
+#[test]
+fn wide_dashes_and_the_inside_by_mix() {
+    let heading = "wide dashes and the inside by mix";
+    replay("wide_dashes_and_the_inside_by_mix", heading, as_recorded);
+}
+
 /// A width in logical units is a whole number of pixels under one scale for both axes.
 #[test]
 fn pens_under_one_scale() {

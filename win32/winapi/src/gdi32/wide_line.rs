@@ -19,6 +19,7 @@
 // provenance-default: clean learn.microsoft.com "Geometric Wide Lines", ExtCreatePen, SetMiterLimit; Wine dlls/gdi32/tests/dib.c (wide pen hashes); the recordings
 
 use super::scan_fill::{Fix, Span};
+use crate::POINT;
 
 /// A point in device or world units.
 pub(crate) type P = (f64, f64);
@@ -28,6 +29,17 @@ pub(crate) type P = (f64, f64);
 pub(crate) struct Figure {
     pub points: Vec<P>,
     pub closed: bool,
+}
+
+impl Figure {
+    /// Its points as the nearest pixels.
+    pub(crate) fn pixels(&self) -> Vec<POINT> {
+        let near = |&(x, y): &P| POINT {
+            x: x.round() as i32,
+            y: y.round() as i32,
+        };
+        self.points.iter().map(near).collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,25 +129,10 @@ impl WidePen {
         .then_some(width)
     }
 
-    /// The smallest distance scan_fill.rs tells apart, a sixteenth of a pixel.
-    fn hair(&self) -> f64 {
-        1.0 / (16.0 * self.to_device.scale())
-    }
-
     /// How far a square cap goes past the line's end: half the width, in whole pixels if the
     /// width is.
     fn square_reach(&self) -> f64 {
         self.pixels().map_or(self.half, |w| (w / 2.0).floor())
-    }
-
-    /// How far a bevel's slanted edge starts from the corner. A pixel whose centre is on it is left
-    /// out on every side, not only on the right, and an odd pen's is at whole pixels like its
-    /// square cap (recorded: "round joins", "dashes at corners").
-    fn bevel_reach(&self) -> f64 {
-        let reach = self
-            .pixels()
-            .map_or(self.half, |w| (w / 2.0).floor().max(0.5));
-        reach - self.hair()
     }
 }
 
@@ -345,47 +342,54 @@ impl Outline<'_> {
         }
     }
 
-    /// The corner at `at` between directions `d0` and `d1`.
-    fn join(&mut self, at: P, d0: P, d1: P) {
-        let h = self.pen.half;
-        let round = self.pen.join == Join::Round;
-        if round && h * self.pen.to_device.scale() * (1.0 - half_turn(d0, d1)) > 1.0 / 32.0 {
-            self.disc(at);
-            return;
-        }
-        if !round {
-            self.inner_corner(at, d0, d1);
-        }
-        match miter(self.pen, at, d0, d1) {
-            Some(corners) => self.add(&corners),
-            None => {
-                let (a, b) = outer(at, d0, d1, h);
-                let (from, to) = (self.pen.to_device.apply(a), self.pen.to_device.apply(b));
-                let slanted = from.0 != to.0 && from.1 != to.1;
-                let (a, b) = if slanted && !round {
-                    outer(at, d0, d1, self.pen.bevel_reach())
-                } else {
-                    (a, b)
-                };
+    /// The corner at `at` between directions `d0`, of a line `length` long, and `d1`.
+    ///
+    /// Next to a bevel or miter the arriving line ends a pixel before the corner, both its sides,
+    /// and the leaving one starts at it: the join lies between those two outer points, and the
+    /// corner's other sides run from there to the inner ones. The lines cover these sides unless
+    /// one is shorter than the pen is wide or, before a dash that starts right at the corner, isn't
+    /// drawn. Between lines along the axes all the points are whole pixels, a half one up, as the
+    /// lines' own edges come out. Recorded for every turn: testdata/pen_rules.wine.txt "dashes at
+    /// corners", "rectangles whose dashes start at corners". (A curve's steps can be shorter than a
+    /// pixel; before the first one of a dash is a gap.)
+    fn join(&mut self, at: P, (d0, length): (P, f64), d1: P) {
+        let pen = self.pen;
+        let turn = half_turn(d0, d1);
+        let (a, b) = outer(at, d0, d1, pen.half);
+        if pen.join == Join::Round {
+            if pen.half * pen.to_device.scale() * (1.0 - turn) > 1.0 / 32.0 {
+                self.disc(at);
+            } else {
                 self.add(&[at, a, b]);
             }
+            return;
         }
-    }
-
-    /// The other three sides of the corner at `at`, between the ends of both lines. The lines cover
-    /// them unless one is shorter than the pen is wide, as next to a dash that starts at the corner.
-    /// The centres on the two edges between an outer and an inner side count, those of the edges'
-    /// ends don't (recorded: "dashes at corners").
-    fn inner_corner(&mut self, at: P, d0: P, d1: P) {
-        let h = self.pen.half;
-        let (a, b) = outer(at, d0, d1, h);
-        let (c, e) = outer(at, d0, d1, -h);
-        let more = self.pen.hair() * 1.5;
-        let between = |p: P, q: P| {
-            let middle = ((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0);
-            along(middle, unit(at, middle), more)
+        if turn > 1.0 - 1e-12 {
+            return; // straight on
+        }
+        let ahead = pen.to_device.apply(d0);
+        let back = (1.0 / ahead.0.hypot(ahead.1)).min(length);
+        let (c, e) = outer(at, d0, d1, -pen.half);
+        let (a, c) = (along(a, d0, -back), along(c, d0, -back));
+        let axial = |d: P| d.0 == 0.0 || d.1 == 0.0;
+        let whole = pen.pixels().is_some() && axial(d0) && axial(d1);
+        let put = |p: P| {
+            if whole {
+                ((p.0 + 0.5).floor(), (p.1 + 0.5).floor())
+            } else {
+                p
+            }
         };
-        self.add(&[a, at, b, between(b, c), c, e, between(e, a)]);
+        let tip = miter(pen, at, d0, d1).map(|[_, _, tip, _]| put(tip));
+        let [at, a, b, c, e] = [at, a, b, c, e].map(put);
+        match tip {
+            Some(tip) => self.add(&[at, a, tip, b]),
+            None => self.add(&[at, a, b]),
+        }
+        // (In two, as the sides cross at a slight turn, and what is wound the other way would take
+        // away from the lines.)
+        self.add(&[a, at, e]);
+        self.add(&[at, b, c, e]);
     }
 
     /// Widens one unbroken line or closed figure in world units. A dash that starts where one line
@@ -405,26 +409,27 @@ impl Outline<'_> {
             return;
         }
         let mut start = before;
-        let mut last = before.map(|d| (first, d)); // where the line has come to, and how
+        // Where the line has come to, and in which direction and how far from the last corner.
+        let mut last = before.map(|d| (first, (d, f64::INFINITY)));
         let close = closed.then_some(first);
         for &to in points.iter().skip(1).chain(close.iter()) {
             let from = last.map_or(first, |l| l.0);
             let d = unit(from, to);
             match last {
-                Some((_, before)) => self.join(from, before, d),
+                Some((_, line)) => self.join(from, line, d),
                 None => start = Some(d),
             }
             self.segment(from, to, d);
-            last = Some((to, d));
+            last = Some((to, (d, (to.0 - from.0).hypot(to.1 - from.1))));
         }
-        let (Some(start), Some((end, d))) = (start, last) else {
+        let (Some(start), Some((end, line))) = (start, last) else {
             return;
         };
         if closed {
-            self.join(first, d, start);
+            self.join(first, line, start);
         } else {
             self.cap(first, (-start.0, -start.1));
-            self.cap(end, d);
+            self.cap(end, line.0);
         }
     }
 }
@@ -859,5 +864,30 @@ mod tests {
         );
         p.to_device.a = 0.0;
         assert!(widen(&[], &p, ALL).is_none());
+    }
+
+    /// A join only adds: what any step of a curve covers by itself is there with the others too,
+    /// however slight the turns are.
+    #[test]
+    fn joins_take_no_pixel_from_a_curve() {
+        let curve = ellipse_points((48.0, 48.0), (30.0, 20.5), 0.0, -std::f64::consts::TAU);
+        for join in [Join::Miter, Join::Bevel] {
+            for width in [3.0, 4.0, 5.0, 9.0] {
+                let p = pen(width, Cap::Flat, join, &[]);
+                let whole = pixels(&curve, true, &p, ALL);
+                let there = |x: i32, y: i32| {
+                    let covers = |s: &Span| (s.0..s.2).contains(&x) && (s.1..s.3).contains(&y);
+                    whole.iter().any(covers)
+                };
+                for step in curve.windows(2) {
+                    for s in pixels(step, false, &p, ALL) {
+                        for y in s.1..s.3 {
+                            let gone = (s.0..s.2).find(|&x| !there(x, y));
+                            assert_eq!(gone, None, "{join:?} {width}, row {y}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

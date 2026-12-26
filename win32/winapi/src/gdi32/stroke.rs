@@ -310,16 +310,23 @@ impl Stroke {
         };
         let pen = DashPen::new(lengths, dash, gap);
         for f in figures {
-            let points: Vec<POINT> = f
-                .points
-                .iter()
-                .map(|&(x, y)| POINT {
-                    x: x.round() as i32,
-                    y: y.round() as i32,
-                })
-                .collect();
-            pen.draw(memory, &self.bmp, &self.clip, &points, f.closed);
+            pen.draw(memory, &self.bmp, &self.clip, &f.pixels(), f.closed);
         }
+    }
+
+    /// The pixels a wide or geometric pen covers along `figures`; None for another one.
+    fn edge(&self, figures: &[Figure]) -> Option<Vec<Span>> {
+        let lengths: &[u32] = match &self.kind {
+            PenKind::Wide(pen) => return Some(self.cover(pen, figures)),
+            PenKind::Hairline if is_geometric(&self.log) => &[],
+            PenKind::Dashed(lengths) if is_geometric(&self.log) => lengths,
+            _ => return None,
+        };
+        let pen = DashPen::new(lengths, (0, 0), None);
+        let spans = figures
+            .iter()
+            .flat_map(|f| pen.pixels(&self.bmp, &f.pixels(), f.closed));
+        Some(spans.collect())
     }
 
     fn lines(&self, memory: &mut runtime::Memory, figures: &[Figure]) {
@@ -340,9 +347,11 @@ impl Stroke {
         }
     }
 
-    /// Fills the inside of closed `figures` with the DC's brush and draws them with the pen. A
-    /// wide pen's pixels aren't filled first unless its mix replaces them, so that every mix
-    /// reaches each pixel once.
+    /// Fills the inside of closed `figures` with the DC's brush and draws them with the pen. The
+    /// inside has its left and top edges, which show in the gaps of a dashed pen. The pixels of a
+    /// wide or geometric pen aren't filled first unless its mix replaces them, so that every mix
+    /// reaches each pixel once (recorded: "a geometric pixel's inside", "wide dashes and the inside
+    /// by mix").
     fn shape(&self, memory: &mut runtime::Memory, figures: &[Figure], rule: FillRule) {
         if self.rop2 == R2_NOP {
             return;
@@ -352,19 +361,15 @@ impl Stroke {
             .map(|f| f.points.iter().map(|&(x, y)| Fix::new(x, y)).collect())
             .collect();
         let mut inside = fill_polygons(&polygons, rule, self.bounds());
-        let PenKind::Wide(pen) = &self.kind else {
+        let Some(mut edge) = self.edge(figures) else {
             self.brush(memory, &inside);
             self.lines(memory, figures);
             return;
         };
-        let edge = self.cover(pen, figures);
         if self.rop2 != R2_COPYPEN {
-            let left = region(&inside).combine(&region(&edge), RgnOp::Diff);
-            inside = left
-                .rects
-                .iter()
-                .map(|r| (r.left, r.top, r.right, r.bottom))
-                .collect();
+            let covered = region(&edge);
+            inside = spans(&region(&inside).combine(&covered, RgnOp::Diff));
+            edge = spans(&covered);
         }
         self.brush(memory, &inside);
         self.paint_spans(memory, &edge);
@@ -389,6 +394,14 @@ fn region(spans: &[Span]) -> Region {
         })
         .collect();
     Region::from_rects(&rects)
+}
+
+fn spans(region: &Region) -> Vec<Span> {
+    region
+        .rects
+        .iter()
+        .map(|r| (r.left, r.top, r.right, r.bottom))
+        .collect()
 }
 
 /// Draws `figures` with `hdc`'s pen, whatever its kind.
@@ -454,8 +467,10 @@ fn frame_sides(style: u32, kind: &PenKind, r: RECT) -> (P, P) {
 
 /// Rectangle with a pen that isn't plain: `r` is its device rectangle, not empty. The outline runs
 /// all the way round in the DC's arc direction (SetArcDirection), counterclockwise from the top
-/// right corner or clockwise from the bottom right one (recorded), and a rectangle of one pixel
-/// has none with a pen that thin (dib.c "rectangles").
+/// right corner or clockwise from the bottom right one (recorded), and a rectangle of one pixel has
+/// none with a pen that thin (dib.c "rectangles"). A geometric pen's inside is that of `shape`,
+/// however narrow the pen; a cosmetic one's lies within all four edges, so that a gap on the left
+/// or top stays as it is (recorded: "cosmetic pens").
 pub(crate) fn rectangle(memory: &mut runtime::Memory, hdc: HDC, r: RECT) {
     let Some(s) = Stroke::of(hdc) else { return };
     let ((l, t), (right, b)) = frame_sides(s.log.style, &s.kind, r);
@@ -467,7 +482,7 @@ pub(crate) fn rectangle(memory: &mut runtime::Memory, hdc: HDC, r: RECT) {
         points,
         closed: true,
     };
-    if matches!(s.kind, PenKind::Wide(_)) {
+    if matches!(s.kind, PenKind::Wide(_)) || is_geometric(&s.log) {
         s.shape(memory, &[outline], FillRule::Alternate);
         return;
     }

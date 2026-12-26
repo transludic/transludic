@@ -14,7 +14,7 @@
 
 use crate::POINT;
 
-use super::{Bitmap, draw_clip::DrawClip};
+use super::{Bitmap, draw_clip::DrawClip, scan_fill::Span};
 
 /// The pixels in a style unit.
 const UNIT: u32 = 3;
@@ -113,6 +113,37 @@ impl DashPen {
         points: &[POINT],
         closed: bool,
     ) {
+        self.walk(bmp, points, closed, |x, y, (and, xor)| {
+            if clip.contains(x, y) {
+                let pixel = (x, y, x.saturating_add(1), y.saturating_add(1));
+                super::fill::solid_rect(memory, bmp, pixel, and, xor);
+            }
+        });
+    }
+
+    /// The pixels `draw` reaches in `bmp`, neighbours in a row together. One that the lines come by
+    /// twice is there twice.
+    pub(crate) fn pixels(&self, bmp: &Bitmap, points: &[POINT], closed: bool) -> Vec<Span> {
+        let mut spans: Vec<Span> = Vec::new();
+        self.walk(bmp, points, closed, |x, y, _| {
+            let after = x.saturating_add(1);
+            match spans.last_mut() {
+                Some(s) if s.1 == y && s.2 == x => s.2 = after,
+                Some(s) if s.1 == y && s.0 == after => s.0 = x,
+                _ => spans.push((x, y, after, y.saturating_add(1))),
+            }
+        });
+        spans
+    }
+
+    /// Calls `pixel` with each pixel of `bmp` on the lines of `draw` and its masks.
+    fn walk(
+        &self,
+        bmp: &Bitmap,
+        points: &[POINT],
+        closed: bool,
+        mut pixel: impl FnMut(i32, i32, (u32, u32)),
+    ) {
         let (w, h) = (i64::from(bmp.width), i64::from(bmp.height));
         let mut steps = 0u64;
         let first = closed.then(|| points.first()).flatten();
@@ -122,11 +153,8 @@ impl DashPen {
                 let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) else {
                     return;
                 };
-                if let Some((and, xor)) = self.at(step)
-                    && clip.contains(x, y)
-                {
-                    let pixel = (x, y, x.saturating_add(1), y.saturating_add(1));
-                    super::fill::solid_rect(memory, bmp, pixel, and, xor);
+                if let Some(masks) = self.at(step) {
+                    pixel(x, y, masks);
                 }
             });
             steps = steps.saturating_add(u64::from(a.x.abs_diff(b.x).max(a.y.abs_diff(b.y))));
