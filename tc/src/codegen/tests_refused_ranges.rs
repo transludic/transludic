@@ -296,6 +296,28 @@ fn shapes() -> Vec<Shape> {
             block(a)?;
             jump(a, e, eax)?;
         }
+        // Whoever handles the divide error may go on with another ecx.
+        "bounded_before_a_divide" "n" |a, e, to| {
+            a.mov(ecx, eax)?;
+            a.and(ecx, 3)?;
+            a.xor(edx, edx)?;
+            a.div(edi)?;
+            jump(a, e, ecx)?;
+        }
+        "bounded_before_a_signed_divide" "n" |a, e, to| {
+            a.mov(ecx, eax)?;
+            a.and(ecx, 3)?;
+            a.cdq()?;
+            a.idiv(edi)?;
+            jump(a, e, ecx)?;
+        }
+        "bounded_after_a_divide" "y" |a, e, to| {
+            a.mov(ecx, eax)?;
+            a.xor(edx, edx)?;
+            a.div(edi)?;
+            a.and(ecx, 3)?;
+            jump(a, e, ecx)?;
+        }
         "written_after_the_compare" "n" |a, e, to| {
             a.cmp(eax, 3)?;
             a.ja(to.out)?;
@@ -654,6 +676,7 @@ fn child() {
         // code tc doesn't know, or behind the mask in that block: no block of the function either.
         let same_block = [
             "mask_in_the_same_block",
+            "bounded_after_a_divide",
             "entered_from_outside",
             "missed_case_behind_a_mask",
             "missed_case_inside",

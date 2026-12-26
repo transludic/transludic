@@ -7,9 +7,9 @@
 //!
 //! A range is an interval of signed 32-bit numbers. A branch narrows it as that branch reads the
 //! comparison (jb unsigned, jl signed). It ends at any write not followed here, one to a part of
-//! the register too; at a call, at an interpreter's step and at an instruction the program may write
-//! to for every register, those a callee keeps included; and at each block entered by something else
-//! than the branches seen (`entries`).
+//! the register too; at a call, a divide, an interpreter's step and an instruction the program may
+//! write to for every register, those a callee keeps included; and at each block entered by something
+//! else than the branches seen (`entries`).
 //!
 //! **Cases nobody found.** Such a case runs in the interpreter, with anything in the registers,
 //! and it may lead back to any block. Compiled code is entered again only at the blocks dispatch
@@ -433,8 +433,10 @@ impl Ranges<'_> {
                 i.flow_control(),
                 Next | UnconditionalBranch | ConditionalBranch | IndirectBranch | Return
             );
+            // The handler of a divide error may go on behind it with other registers.
+            let divides = matches!(i.mnemonic(), Mnemonic::Div | Mnemonic::Idiv);
             // A call, a trap, a step: what comes back has other registers.
-            if !branch || self.stepped.contains(&i.ip32()) || rewritten(self.module, i) {
+            if !branch || divides || self.stepped.contains(&i.ip32()) || rewritten(self.module, i) {
                 s = UNKNOWN;
                 pushed.clear();
             }
