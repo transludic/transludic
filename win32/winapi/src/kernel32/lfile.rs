@@ -211,7 +211,7 @@ fn exists(name: &str) -> bool {
 // provenance: wine-informed dlls/ntdll/loader.c RtlGetSearchPath
 /// The directories SearchPath looks in by default (Wine: RtlGetSearchPath): the program's
 /// directory, the current directory, the system and Windows directories, then PATH.
-fn default_search_path() -> Vec<String> {
+pub(crate) fn default_search_path() -> Vec<String> {
     let mut dirs = Vec::new();
     if let Some(exe) = super::dll::module_path(0) {
         if let Some((dir, _)) = exe.rsplit_once('\\') {
