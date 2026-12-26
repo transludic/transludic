@@ -1132,10 +1132,15 @@ pub const LOCKED_SUB: u32 = 1;
 pub const LOCKED_AND: u32 = 2;
 pub const LOCKED_OR: u32 = 3;
 pub const LOCKED_XOR: u32 = 4;
+pub const LOCKED_NEG: u32 = 5;
 
 /// The guest word at `addr` read, `f` applied and written back atomically: a CAS loop, as
 /// Rust mode's gen_locked runs it. The old value back.
-fn locked_rmw<T: crate::memory::AtomicWord>(m: &crate::Memory, addr: u32, f: impl Fn(T) -> T) -> T {
+pub(crate) fn locked_rmw<T: crate::memory::AtomicWord>(
+    m: &crate::Memory,
+    addr: u32,
+    f: impl Fn(T) -> T,
+) -> T {
     let mut old = m.atomic_load::<T>(addr);
     loop {
         match m.atomic_cas::<T>(addr, old, f(old)) {
@@ -1145,10 +1150,11 @@ fn locked_rmw<T: crate::memory::AtomicWord>(m: &crate::Memory, addr: u32, f: imp
     }
 }
 
-/// A lock-prefixed add, sub, and, or or xor (`op`, LOCKED_*; inc and dec are add and sub of 1)
-/// of `val`'s low `size` bytes into guest memory at `addr`, atomically (TC_ATOMICS: Rust mode's
-/// gen_locked, a CAS loop on `ctx.memory`). The old value back, zero-extended: compiled code
-/// computes the result and the flags from it, as Rust mode does after its loop.
+/// A lock-prefixed add, sub, and, or, xor or neg (`op`, LOCKED_*; inc/dec are add/sub of 1;
+/// not is xor of !0) of `val`'s low `size` bytes into guest memory at `addr`, atomically
+/// (TC_ATOMICS: Rust mode's gen_locked, a CAS loop on `ctx.memory`). The old value back,
+/// zero-extended: compiled code computes the result and the flags from it, as Rust mode does
+/// after its loop.
 ///
 /// # Safety
 /// `st` is the `st` a compiled function was entered with.
@@ -1166,7 +1172,9 @@ pub unsafe extern "C-unwind" fn tcir_locked(
         LOCKED_SUB => a.wrapping_sub(val),
         LOCKED_AND => a & val,
         LOCKED_OR => a | val,
-        _ => a ^ val,
+        LOCKED_XOR => a ^ val,
+        LOCKED_NEG => 0u32.wrapping_sub(a),
+        _ => unreachable!("tcir_locked: op {op}"),
     };
     match size {
         1 => locked_rmw::<u8>(m, addr, |a| f(a as u32) as u8) as u32,
