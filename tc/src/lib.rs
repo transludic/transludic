@@ -118,6 +118,8 @@ pub struct WindowsModule {
     /// address tells a switch table's entry (a label inside one function, reached by that
     /// function's own jump) from a pointer that names code from outside it (gather's `taken`).
     pub reloc_code: Vec<(u32, u32)>,
+    /// The other relocated words, which name data: (address of the word, value), sorted.
+    pub reloc_data: Vec<(u32, u32)>,
     /// Exported (name, address) pairs, and (ordinal, address) pairs.
     pub export_names: Vec<(String, u32)>,
     pub export_ordinals: Vec<(u32, u32)>,

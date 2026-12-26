@@ -341,12 +341,16 @@ fn load_pe(
     let mut reloc_pointers = Vec::new();
     let mut reloc_entries = Vec::new();
     let mut reloc_code = Vec::new();
+    // In address order, as `relocated`.
+    let mut reloc_data = Vec::new();
     for &at in &relocated {
         let v = mem.read::<u32>(at);
         // What the image names, in a data section too: gather's taken set keeps of these the
         // ones where code was decoded, whatever led there.
         if code.contains(&v) {
             reloc_code.push((at, v));
+        } else if f.bits == 32 {
+            reloc_data.push((at, v));
         }
         if !points_to_code(v) {
             continue;
@@ -407,6 +411,7 @@ fn load_pe(
         reloc_pointers,
         reloc_entries,
         reloc_code,
+        reloc_data,
         export_names,
         export_ordinals,
         image_size: f.opt_header.SizeOfImage,

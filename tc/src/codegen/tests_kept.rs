@@ -1486,11 +1486,21 @@ fn r9_adjacent_switch_tables_across_functions_pass_kept_entries_check() {
     let f1_code: &[u8] = &[
         0x83, 0xf8, 0x01, 0x77, 0x13, 0xff, 0x24, 0x85, 0x00, 0x11, 0x40, 0x00,
     ];
-    // F2 (0x401050): unbounded switch `jmp [ecx*4 + 0x401108]` immediately behind T1
-    let f2_code: &[u8] = &[0xff, 0x24, 0x8d, 0x08, 0x11, 0x40, 0x00];
+    // F2 (0x401050): unbounded switch `jmp [ecx*4 + 0x401108]` immediately behind T1. After `shr
+    // ecx, 3` it can't read T1; without it, or after `shr ecx, 1` (0x7fffffff * 4 is -4), it can, and
+    // F1's cases have to be entries (deusex-web issue 3445, gather/taken.rs).
+    let f2_jump: &[u8] = &[0xff, 0x24, 0x8d, 0x08, 0x11, 0x40, 0x00];
+    let f2_index: [(&[u8], bool); 3] = [
+        (&[0xc1, 0xe9, 0x03], false),
+        (&[], true),
+        (&[0xd1, 0xe9], true),
+    ];
     let case_body: &[u8] = &[0x40, 0xc3]; // inc eax; ret
 
-    for entries in [[F1, F2], [F2, F1]] {
+    let orders = [[F1, F2], [F2, F1]];
+    for (entries, (index, reads_t1)) in orders.into_iter().flat_map(|o| f2_index.map(|i| (o, i))) {
+        let f2_code = &[index, f2_jump].concat()[..];
+        let f2_jmp = F2 + index.len() as u32;
         let mut state = State::default();
         state.module = Module::Windows(WindowsModule {
             bits: 32,
@@ -1519,12 +1529,12 @@ fn r9_adjacent_switch_tables_across_functions_pass_kept_entries_check() {
         });
 
         assert_eq!(
-            state.jump_targets.get(&F2).map(Vec::as_slice),
+            state.jump_targets.get(&f2_jmp).map(Vec::as_slice),
             Some(&[F2_C0, F2_C1][..]),
             "order {entries:x?}: F2's adjacent table T2 must not bleed backward into F1's cases"
         );
         assert!(
-            state.incomplete_jumps.contains(&F2),
+            state.incomplete_jumps.contains(&f2_jmp),
             "order {entries:x?}: trimmed unbounded F2 must be marked incomplete"
         );
         assert!(
@@ -1547,9 +1557,11 @@ fn r9_adjacent_switch_tables_across_functions_pass_kept_entries_check() {
         // H215: F2's backward scan spilled into unrelated function F1's switch table and was
         // trimmed away; because F1_C0/F1_C1 belong to F1 (not F2), keeping them would force a
         // spurious `tm_*` second body on F1.
-        assert!(
-            !native.keeps(F1_C0) && !native.keeps(F1_C1),
-            "order {entries:x?}: trimming unrelated F1's slots off F2 must not force mid-entries on F1"
+        // Where F2 may read T1 after all, the trim says nothing about them.
+        assert_eq!(
+            [native.keeps(F1_C0), native.keeps(F1_C1)],
+            [reads_t1; 2],
+            "order {entries:x?}, {index:x?}: trimming unrelated F1's slots off F2 must not force mid-entries on F1"
         );
 
         let cg = super::CodeGen::new(&state, false, false, false);

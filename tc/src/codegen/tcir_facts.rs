@@ -180,12 +180,10 @@ fn in_image(image: &[u8], entries: &HashSet<u32>) -> HashSet<u32> {
         entries.iter().min().copied().unwrap_or(1),
         entries.iter().max().copied().unwrap_or(0),
     );
-    image
-        .windows(4)
-        .filter_map(|w| {
-            let v = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
-            (lo <= v && v <= hi && entries.contains(&v)).then_some(v)
-        })
+    let words = crate::gather::words_in(image, lo..hi.saturating_add(1));
+    words
+        .map(|(_, v)| v)
+        .filter(|v| entries.contains(v))
         .collect()
 }
 

@@ -626,8 +626,9 @@ fn shapes() -> Vec<Shape> {
             own[5] = missed;
             return Ok(own.to_vec());
         }
-        // The missed case is a block of the function, in front of the second jump.
-        "missed_case_inside" "ny" |a, e, to| {
+        // The missed case is a block of the function, in front of the second jump. The word past the
+        // table's known entries names it, so it can be entered with any index.
+        "missed_case_inside" "nn" |a, e, to| {
             let (mut other, mut inside) = (a.create_label(), a.create_label());
             a.test(bl, 1)?;
             a.jne(other)?;
@@ -733,14 +734,13 @@ fn child() {
             bad.push(format!("{}: {got}, not {}", c.name, want[k]));
         }
         let got = own().any(|(at, _)| rust.contains(at));
-        // Only where the mask is in the jump's own block. In the last two the missed case leads to
-        // code tc doesn't know, or behind the mask in that block: no block of the function either.
+        // Only where the mask is in the jump's own block. In the last one the missed case leads to
+        // code tc doesn't know.
         let same_block = [
             "mask_in_the_same_block",
             "bounded_after_a_divide",
             "entered_from_outside",
             "missed_case_behind_a_mask",
-            "missed_case_inside",
         ];
         if got != same_block.contains(&c.name) {
             bad.push(format!("{}: {got} in Rust mode", c.name));

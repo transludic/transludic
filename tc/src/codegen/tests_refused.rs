@@ -70,6 +70,12 @@ struct Program {
     writable: Vec<std::ops::Range<u32>>,
     /// tc --scan-memory: code addresses in the data are found.
     scan_memory: bool,
+    /// Where the code section starts: at `CODE`, or at `IMAGE` for a program with one section.
+    code: u32,
+    /// The end of the first section.
+    end: Option<u32>,
+    /// The relocated words: (its address, the code address it holds).
+    relocated: Vec<(u32, u32)>,
 }
 
 fn assemble(c: &Case, n: usize, env: &Env) -> (Vec<u8>, Vec<u32>) {
@@ -124,6 +130,9 @@ fn program(cases: Vec<Case>) -> Program {
         image,
         writable: vec![],
         scan_memory: false,
+        relocated: Vec::new(),
+        code: CODE,
+        end: None,
     }
 }
 
@@ -162,20 +171,21 @@ fn gathered(p: &Program, steps: Option<super::Steps>, sse: bool) -> State {
             bits: 32,
             image_base: IMAGE,
             entry_point: p.at[0][0],
-            code_memory: CODE..end,
+            code_memory: p.code..end,
             imports: imports.collect(),
             image_size: p.image.len() as u32,
             writable: p.writable.clone(),
+            reloc_code: p.relocated.clone(),
             ..Default::default()
         }),
         ir_steps: steps,
         ..Default::default()
     };
-    s.mem.reserve(
-        "image".into(),
-        IMAGE,
-        (p.image.len() as u32 + 0xfff) & !0xfff,
-    );
+    let sections = [IMAGE].into_iter().chain(p.end);
+    let ends = p.end.into_iter().chain([(end + 0xfff) & !0xfff]);
+    for (a, b) in sections.zip(ends) {
+        s.mem.reserve("image".into(), a, b - a);
+    }
     s.mem.write_bytes(IMAGE, &p.image);
     s.gather(Gather {
         entry_points: (p.at.iter().flatten())

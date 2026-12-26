@@ -21,6 +21,8 @@ mod tests_flat_dos;
 #[cfg(test)]
 mod tests_jump_table;
 #[cfg(test)]
+mod tests_named;
+#[cfg(test)]
 mod tests_pointer_tables;
 #[cfg(test)]
 mod tests_scan_headers;
@@ -34,6 +36,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 pub use ip::IP;
 pub use report::Report;
+pub(crate) use taken::words_in;
 
 use crate::{AddrInfo, Block, BlockType, Import, Module, State, memory::Memory};
 
@@ -101,6 +104,7 @@ impl Gather {
         traverse.warn_code_in_pointer_tables();
         traverse.report_coverage();
         let taken = traverse.taken();
+        traverse.log_words_in_code(&taken);
         let entries = std::mem::take(&mut traverse.imm_entries);
         let resolved = std::mem::take(&mut traverse.resolved_indirect);
         let report = traverse.generate_report();
@@ -277,6 +281,8 @@ struct Traverse<'a> {
     /// complete (H85 pre-shifted / register-loaded tables, or H90 writable-section tables): their
     /// targets are not placed in `jump_targets`, so they stay `taken` for runtime dispatch.
     incomplete_jmp_tables: HashMap<u32, u32>,
+    /// Tables whose cases other code may go to, by what names them (taken.rs, issue 3445).
+    used_tables: HashSet<u32>,
     /// Dispatches where a cross-block bound arrived via `edge_states32`, keyed by dispatch
     /// instruction `ip` so a later re-decode after block splitting replaces it (H103/H120).
     cross_block_bounds: HashMap<u32, CrossBlockBound>,
@@ -331,6 +337,7 @@ impl<'a> Traverse<'a> {
             table_ranges: Default::default(),
             called_tables: Default::default(),
             incomplete_jmp_tables: Default::default(),
+            used_tables: Default::default(),
             cross_block_bounds: HashMap::new(),
             bounded_table_len: HashMap::new(),
             trimmed_tables: HashMap::new(),
@@ -441,6 +448,7 @@ impl<'a> Traverse<'a> {
         // Split blocks before resolving cross-block bounds (H162/H190/H193), and run suspected-
         // neighbour trimming once at the very end when every table and bound is settled.
         self.split_at_continuations();
+        self.split_at_named();
         self.split_after_steps();
         self.resolve_cross_block_bounds();
         self.prove_tables();
@@ -644,6 +652,7 @@ impl<'a> Traverse<'a> {
             }
             self.drain();
             self.split_at_continuations();
+            self.split_at_named();
             self.split_after_steps();
         };
 
@@ -710,6 +719,15 @@ impl<'a> Traverse<'a> {
             let targets = |at: u32| self.table_targets.get(self.jump_table_of.get(&at)?);
             let sites = ranges::sites(self.module, self.mem, self.steps, blocks, entries, targets);
             let mut again = false;
+            // The jumps that read nothing in front of their table: the index isn't below 0, nor
+            // so high that the address wraps around.
+            let ahead = |(table, index): (u32, ranges::Range)| {
+                index.0 >= 0 && table as u64 + 4 * index.1 as u64 + 3 <= u32::MAX as u64
+            };
+            let forward: HashSet<u32> = (sites.iter())
+                .filter(|s| !s.call && s.table.is_some_and(ahead))
+                .map(|s| s.at)
+                .collect();
             for s in sites {
                 if !s.call {
                     self.bounded_table_len.remove(&s.at);
@@ -740,10 +758,16 @@ impl<'a> Traverse<'a> {
                 }
             }
             if !again {
-                return;
+                // Cases that other code may go to are entered from anywhere, which may leave
+                // another jump without its bound.
+                if !self.note_used_tables(&forward) {
+                    return;
+                }
+                continue;
             }
             self.drain();
             self.split_at_continuations();
+            self.split_at_named();
             self.split_after_steps();
             // A jump decoded again, its block being split, has only a bound to be looked at.
             self.resolve_cross_block_bounds();
