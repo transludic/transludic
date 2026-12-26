@@ -74,8 +74,8 @@ pub struct DC {
     /// fills polygons or tiles hatched/pattern brushes yet, so they are only kept and answered.
     /// Wine: dlls/win32u/dc.c set_initial_dc_state (ALTERNATE, 0,0).
     pub(crate) poly_fill_mode: i32,
-    /// SetArcDirection's direction (AD_COUNTERCLOCKWISE or AD_CLOCKWISE). Nothing draws arcs
-    /// yet, so it is only kept and answered. Wine: dlls/win32u/dc.c set_initial_dc_state
+    /// SetArcDirection's direction (AD_COUNTERCLOCKWISE or AD_CLOCKWISE), for Arc, RoundRect and
+    /// Rectangle (stroke.rs). Wine: dlls/win32u/dc.c set_initial_dc_state
     /// (AD_COUNTERCLOCKWISE).
     pub(crate) arc_direction: i32,
     pub(crate) brush_org: POINT,

@@ -154,14 +154,16 @@ pub(crate) fn pen_kind(log: &PenLog, mapping: &Mapping, miter_limit: f32) -> Pen
     })
 }
 
-/// Whether `log` draws nothing, or a solid line a pixel wide, as most pens do.
+/// Whether `log` draws nothing, or a solid line a pixel wide, as most pens do: a shape's own loops
+/// and box do for it. (A geometric pen's box is larger, however narrow it is: bounds.rs.)
 pub(crate) fn is_plain(log: &PenLog, mapping: &Mapping) -> bool {
     let style = log.style & PS_STYLE_MASK;
     (style == PS_SOLID && !log.ext && (log.width == 0 || log.width == 1 && mapping.is_identity()))
-        || matches!(
-            pen_kind(log, mapping, 1.0),
-            PenKind::Null | PenKind::Hairline
-        )
+        || match pen_kind(log, mapping, 1.0) {
+            PenKind::Null => true,
+            PenKind::Hairline => !is_geometric(log),
+            PenKind::Dashed(_) | PenKind::Wide(_) => false,
+        }
 }
 
 /// What a wide pen paints with.
@@ -184,6 +186,8 @@ struct Stroke {
     opaque: bool,
     org: POINT,
     clip: DrawClip,
+    /// SetArcDirection's AD_CLOCKWISE.
+    clockwise: bool,
 }
 
 impl Stroke {
@@ -205,6 +209,7 @@ impl Stroke {
             opaque: dc.bk_mode == super::text::OPAQUE,
             org: dc.brush_org,
             clip,
+            clockwise: dc.arc_direction == super::dc::AD_CLOCKWISE,
         })
     }
 
@@ -404,45 +409,62 @@ pub(crate) fn figure(points: &[POINT], closed: bool) -> Figure {
     }
 }
 
-/// The box a shape given by the device rectangle `r` (right and bottom excluded) is drawn along
-/// with pen `kind`: its outermost pixels' centres, and for a wide PS_INSIDEFRAME pen half the
-/// pen further in, so that the line stays inside the rectangle (CreatePen). The pen may come
-/// back narrower, to fit.
-fn frame(style: u32, kind: &mut PenKind, r: RECT) -> (P, P) {
-    let (l, t) = (f64::from(r.left), f64::from(r.top));
-    let (right, bottom) = (f64::from(r.right), f64::from(r.bottom));
-    let PenKind::Wide(pen) = kind else {
-        return ((l, t), (right - 1.0, bottom - 1.0));
-    };
-    if style & PS_STYLE_MASK != PS_INSIDEFRAME {
-        return ((l, t), (right - 1.0, bottom - 1.0));
-    }
-    let (ux, uy) = pen.to_device.unit_extent();
-    let room = ((right - l) / 2.0 / ux.max(1e-9)).min((bottom - t) / 2.0 / uy.max(1e-9));
-    pen.half = pen.half.min(room);
-    // (Half a pixel further: the rectangle's sides lie between pixel centres.)
-    let (x, y) = (pen.half * ux - 0.5, pen.half * uy - 0.5);
-    ((l + x, t + y), (right - 1.0 - x, bottom - 1.0 - y))
+/// How far inside its rectangle a shape is drawn with a wide PS_INSIDEFRAME pen of device width `w`,
+/// to stay in it (CreatePen): from the first pixel, and from the last.
+fn inside(w: i32) -> (i32, i32) {
+    (w >> 1, w.saturating_sub(1) >> 1)
 }
 
-/// Rectangle with a pen that isn't plain: `r` is its device rectangle, not empty; `corners` the
-/// four mapped corners when the transform turns or shears it. The outline runs from the top
-/// right by the top left all the way round, and a rectangle of one pixel has none with a pen
-/// that thin (dib.c "rectangles").
-pub(crate) fn rectangle(
-    memory: &mut runtime::Memory,
-    hdc: HDC,
-    r: RECT,
-    corners: Option<[POINT; 4]>,
-) {
-    let Some(mut s) = Stroke::of(hdc) else { return };
-    if let Some([a, b, c, d]) = corners {
-        s.shape(memory, &[figure(&[b, a, d, c], true)], FillRule::Alternate);
-        return;
+/// The box a shape given by the device rectangle `r` (right and bottom excluded) is drawn along
+/// with `kind`, a pen of `style`: its outermost pixels, or for a wide PS_INSIDEFRAME pen those
+/// further in. A pen wider than the rectangle keeps its width and the sides change places
+/// (recorded: "inside frames").
+fn frame(style: u32, kind: &PenKind, r: RECT) -> RECT {
+    let last = RECT {
+        left: r.left,
+        top: r.top,
+        right: r.right.saturating_sub(1),
+        bottom: r.bottom.saturating_sub(1),
+    };
+    let PenKind::Wide(pen) = kind else {
+        return last;
+    };
+    if style & PS_STYLE_MASK != PS_INSIDEFRAME {
+        return last;
     }
-    let ((l, t), (right, b)) = frame(s.log.style, &mut s.kind, r);
+    let (ux, uy) = pen.to_device.unit_extent();
+    let pixels = |u: f64| (2.0 * pen.half * u).round() as i32;
+    let ((l, right), (t, b)) = (inside(pixels(ux)), inside(pixels(uy)));
+    RECT {
+        left: last.left.saturating_add(l),
+        top: last.top.saturating_add(t),
+        right: last.right.saturating_sub(right),
+        bottom: last.bottom.saturating_sub(b),
+    }
+}
+
+/// `frame`'s sides as an outline's coordinates: left, top, right, bottom.
+fn frame_sides(style: u32, kind: &PenKind, r: RECT) -> (P, P) {
+    let f = frame(style, kind, r);
+    (
+        (f.left.into(), f.top.into()),
+        (f.right.into(), f.bottom.into()),
+    )
+}
+
+/// Rectangle with a pen that isn't plain: `r` is its device rectangle, not empty. The outline runs
+/// all the way round in the DC's arc direction (SetArcDirection), counterclockwise from the top
+/// right corner or clockwise from the bottom right one (recorded), and a rectangle of one pixel
+/// has none with a pen that thin (dib.c "rectangles").
+pub(crate) fn rectangle(memory: &mut runtime::Memory, hdc: HDC, r: RECT) {
+    let Some(s) = Stroke::of(hdc) else { return };
+    let ((l, t), (right, b)) = frame_sides(s.log.style, &s.kind, r);
+    let mut points = vec![(right, t), (l, t), (l, b), (right, b)];
+    if s.clockwise {
+        points.reverse();
+    }
     let outline = Figure {
-        points: vec![(right, t), (l, t), (l, b), (right, b)],
+        points,
         closed: true,
     };
     if matches!(s.kind, PenKind::Wide(_)) {
@@ -457,6 +479,15 @@ pub(crate) fn rectangle(
     s.lines(memory, &[outline]);
 }
 
+/// Rectangle in GM_ADVANCED: the polygon through its mapped `corners`, from the given left top one
+/// over the right top one, whatever the arc direction, and not drawn further in with a
+/// PS_INSIDEFRAME pen (recorded: "rectangles in GM_ADVANCED").
+pub(crate) fn rectangle_corners(memory: &mut runtime::Memory, hdc: HDC, corners: &[POINT; 4]) {
+    if let Some(s) = Stroke::of(hdc) {
+        s.shape(memory, &[figure(corners, true)], FillRule::Alternate);
+    }
+}
+
 /// RoundRect with a wide pen: `r` is its device rectangle, `corner` the width and height of the
 /// ellipse its corners are quarters of. False for another pen, which draws the caller's outline.
 pub(crate) fn wide_round_rect(
@@ -467,10 +498,10 @@ pub(crate) fn wide_round_rect(
     clockwise: bool,
 ) -> bool {
     use std::f64::consts::FRAC_PI_2;
-    let Some(mut s) = Stroke::of(hdc).filter(|s| matches!(s.kind, PenKind::Wide(_))) else {
+    let Some(s) = Stroke::of(hdc).filter(|s| matches!(s.kind, PenKind::Wide(_))) else {
         return false;
     };
-    let ((l, t), (right, b)) = frame(s.log.style, &mut s.kind, r);
+    let ((l, t), (right, b)) = frame_sides(s.log.style, &s.kind, r);
     let inset = (l - f64::from(r.left), t - f64::from(r.top));
     let rx = ((corner.0 - 1.0) / 2.0 - inset.0)
         .min((right - l) / 2.0)
@@ -509,10 +540,10 @@ pub(crate) fn wide_arc(
     clockwise: bool,
 ) -> bool {
     use std::f64::consts::TAU;
-    let Some(mut s) = Stroke::of(hdc).filter(|s| matches!(s.kind, PenKind::Wide(_))) else {
+    let Some(s) = Stroke::of(hdc).filter(|s| matches!(s.kind, PenKind::Wide(_))) else {
         return false;
     };
-    let ((l, t), (right, b)) = frame(s.log.style, &mut s.kind, r);
+    let ((l, t), (right, b)) = frame_sides(s.log.style, &s.kind, r);
     let c = ((l + right) / 2.0, (t + b) / 2.0);
     let radius = (((right - l) / 2.0).max(0.0), ((b - t) / 2.0).max(0.0));
     // Where a ray meets the ellipse, as its parameter.
@@ -544,7 +575,8 @@ pub(crate) fn wide_arc(
     true
 }
 
-/// Whether `hdc`'s pen isn't plain (is_plain): its lines come from this module.
+/// Whether `hdc`'s pen isn't plain (is_plain): its lines come from this module. A caller that has the
+/// pen's record and the mapping asks is_plain itself; this looks them up again.
 pub(crate) fn has_other_pen(hdc: HDC) -> bool {
     let Some((pen, mapping)) = super::lock().dcs.get(hdc).map(|dc| (dc.pen.0, dc.mapping)) else {
         return false;
@@ -552,25 +584,41 @@ pub(crate) fn has_other_pen(hdc: HDC) -> bool {
     super::pen::logpen_of(pen).is_some_and(|log| !is_plain(&log, &mapping))
 }
 
-/// The box a shape in device rectangle `r` marks: a pen that isn't plain reaches past it, unless
-/// it is a PS_INSIDEFRAME one.
+/// The box a shape in device rectangle `r` marks with `log`, a pen that isn't plain, in DC `dc`: it
+/// reaches past what it is drawn along, which for a PS_INSIDEFRAME pen lies further in unless
+/// the shape is `cornered` (rectangle_corners).
+pub(crate) fn pen_box(dc: &super::DC, log: &PenLog, r: RECT, cornered: bool) -> RECT {
+    let along = if cornered || log.style & PS_STYLE_MASK != PS_INSIDEFRAME {
+        r
+    } else {
+        let f = frame(log.style, &pen_kind(log, &dc.mapping, dc.miter_limit), r);
+        // (The sides of a rectangle narrower than the pen change places.)
+        RECT {
+            left: f.left.min(f.right),
+            top: f.top.min(f.bottom),
+            right: f.left.max(f.right).saturating_add(1),
+            bottom: f.top.max(f.bottom).saturating_add(1),
+        }
+    };
+    let by = super::bounds::pen_bounds_inflate(dc, Some(log));
+    RECT {
+        left: along.left.saturating_sub(by),
+        top: along.top.saturating_sub(by),
+        right: along.right.saturating_add(by),
+        bottom: along.bottom.saturating_add(by),
+    }
+}
+
+/// The box RoundRect or Arc marks in device rectangle `r`: pen_box's when the pen isn't plain
+/// (`other_pen`: has_other_pen).
 pub(crate) fn drawn_box(hdc: HDC, r: RECT, other_pen: bool) -> RECT {
     if !other_pen {
         return r;
     }
     let pen = super::lock().dcs.get(hdc).map(|dc| dc.pen.0);
-    let log = pen.and_then(super::pen::logpen_of);
-    let by = match &log {
-        Some(l) if l.style & PS_STYLE_MASK != PS_INSIDEFRAME => super::lock()
-            .dcs
-            .get(hdc)
-            .map_or(0, |dc| super::bounds::pen_bounds_inflate(dc, log.as_ref())),
-        _ => 0,
+    let Some(log) = pen.and_then(super::pen::logpen_of) else {
+        return r;
     };
-    RECT {
-        left: r.left.saturating_sub(by),
-        top: r.top.saturating_sub(by),
-        right: r.right.saturating_add(by),
-        bottom: r.bottom.saturating_add(by),
-    }
+    let gdi = super::lock();
+    gdi.dcs.get(hdc).map_or(r, |dc| pen_box(dc, &log, r, false))
 }
