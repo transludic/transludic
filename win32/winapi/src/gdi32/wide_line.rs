@@ -305,7 +305,7 @@ impl DashState<'_> {
 
     /// Moves on by `length` without drawing.
     fn skip(&mut self, length: f64) {
-        let mut rest = length % self.total;
+        let mut rest = length.rem_euclid(self.total); // (neither is negative)
         // (At most one turn of the pattern; the count also stops a pattern of nothing.)
         for _ in 0..=self.dashes.len() {
             if rest < self.left {
