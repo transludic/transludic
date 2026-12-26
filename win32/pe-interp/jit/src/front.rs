@@ -522,10 +522,11 @@ impl Formed {
             /// Whether `ret` at this ESP state may pop a return address written by the function
             /// itself (H273, H366, H403, H432, H434).
             ///
-            /// Accepted hand-written edge cases (H434/H470): flags dropped where ESP is unknown;
+            /// Accepted hand-written edge cases (H434/H470/H480): flags dropped where ESP is unknown;
             /// stores above `high` that are later popped into place; blocks behind a sibling-seeded
-            /// chunk block; partial/wider slot-0 writes and `pop dword [esp]`; slot-0 overwrites
-            /// after an unknown-pop call via string stores or copies of ESP.
+            /// chunk block; partial/wider slot-0 writes and `pop dword [esp]`; a return slot written
+            /// through `[ebp+4]` in a chunk; slot-0 overwrites after an unknown-pop call via string
+            /// stores or copies of ESP.
             fn may_be_intra(self, wrote_slot_0: bool) -> bool {
                 match self {
                     // H403 + H432: any `d < 0` pops a slot below entry ESP (including `push T;
@@ -665,9 +666,9 @@ impl Formed {
                     st[dst] = slot(i.memory_base()).map_or(Esp::Unknown, |b| st[b].add(disp));
                 }
                 Leave => {
-                    // H470: in a split chunk, EBP is unknown at chunk entry, so a normal
-                    // `leave; ret` epilogue restores the caller's frame cleanly rather than
-                    // counting as a dynamic-ESP `ret` in `unknown_esp_rets`.
+                    // H470 / H480: in a split chunk, EBP is unknown at chunk entry, so `leave`
+                    // resets ESP to a clean baseline (allowing a subsequent `cmp; push T; ret`
+                    // in the chunk to keep flags live instead of staying `Esp::Unknown`).
                     st[0] = if self.siblings.is_some() && st[1] == Esp::Unknown {
                         Esp::clean_call()
                     } else {
@@ -951,7 +952,9 @@ impl Formed {
                 }
                 if st[0].may_be_intra(wrote0) {
                     out.intra_rets.insert(l.ip32());
-                } else if st[0] == Esp::Unknown {
+                } else if st[0] == Esp::Unknown && self.siblings.is_none() {
+                    // H479: omit split chunks from the unknown-ESP warning count (EBP is unknown
+                    // at chunk entry so ordinary epilogues cannot be distinguished from dynamic ESP).
                     out.unknown_esp_rets += 1;
                 }
             }

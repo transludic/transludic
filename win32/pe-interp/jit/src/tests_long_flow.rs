@@ -145,7 +145,7 @@ fn calls() -> Vec<Case> {
             a.sub(rax, r8)?;
             a.ret()
         }),
-        // H448 (d): 64-bit indirect tail-jump chain (> 64 steps) bounded by `host_stack_floor`.
+        // Single-function indirect jump loop (lowers to an intra-function switch).
         case("indirect jump chain 64-bit", |a, _| {
             let mut step = a.create_label();
             let mut done = a.create_label();

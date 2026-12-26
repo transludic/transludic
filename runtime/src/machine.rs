@@ -1078,7 +1078,7 @@ impl Context {
     /// When called standalone outside a trampoline (`host_stack_floor == 0`), arms the floor once
     /// so nested calls share the same budget.
     #[inline(always)]
-    pub(crate) fn host_stack_low(&mut self) -> bool {
+    pub fn host_stack_low(&mut self) -> bool {
         #[cfg(not(target_family = "wasm"))]
         {
             let floor = self.host_stack_floor;

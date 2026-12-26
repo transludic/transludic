@@ -4189,39 +4189,70 @@ fn h430_cross_block_ret_slot_and_h434_store_above_slot0() {
         "H430: cross-block mov [esp], G must record G in ret_targets under Private"
     );
 
-    // 2. H470: `leave; ret` in a split chunk is NOT counted in `unknown_esp_rets`, whereas
-    //    dynamic `sub esp, eax; ret` IS counted.
-    let split_unknown_rets = |body: Body, name: &str| -> u32 {
+    // 2. H479 + H480: split chunks are omitted from `unknown_esp_rets` (whereas a non-split
+    //    `sub esp, eax; ret` IS counted), and `leave; cmp eax, 5; push G; ret` inside a split
+    //    chunk keeps flags live (`x.flags != 0`) because `leave` resets ESP to a clean baseline.
+    let lower_chunk_or_fn = |body: Body, name: &str, split: bool| -> crate::ir::Region {
         let bytes = crate::tests_tcexec_fns::assemble(&crate::tests_tcexec_fns::b(body), F, name);
         let blocks = crate::tests_tcexec_fns::blocks_of(&bytes, F, &[]);
         let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
-        let formed = crate::front::tcfn::form(F, &refs)
+        let mut formed = crate::front::tcfn::form(F, &refs)
             .unwrap()
-            .with_call_reads(HashSet::new(), false)
-            .with_chunks(HashMap::from([(0x1500, 0x1500)]), 0x0f00);
-        crate::front::tcfn::lower(&formed).0.unknown_esp_rets
+            .with_call_reads(HashSet::new(), false);
+        if split {
+            formed = formed.with_chunks(HashMap::from([(0x1500, 0x1500)]), 0x0f00);
+        }
+        crate::front::tcfn::lower(&formed).0
     };
     assert_eq!(
-        split_unknown_rets(
-            |a| {
-                a.leave()?;
-                a.ret()
-            },
-            "h470_split_leave_ret",
-        ),
-        0,
-        "H470: split-chunk leave; ret must not inflate unknown_esp_rets"
-    );
-    assert_eq!(
-        split_unknown_rets(
+        lower_chunk_or_fn(
             |a| {
                 a.sub(esp, eax)?;
                 a.ret()
             },
-            "h470_split_dynamic_esp_ret",
-        ),
+            "h479_split_dynamic_esp_ret",
+            true,
+        )
+        .unknown_esp_rets,
+        0,
+        "H479: split chunks must be omitted from unknown_esp_rets"
+    );
+    assert_eq!(
+        lower_chunk_or_fn(
+            |a| {
+                a.sub(esp, eax)?;
+                a.ret()
+            },
+            "h479_whole_dynamic_esp_ret",
+            false,
+        )
+        .unknown_esp_rets,
         1,
-        "H470: dynamic sub esp, eax; ret must still be counted in unknown_esp_rets"
+        "H479: non-split dynamic sub esp, eax; ret must still be counted in unknown_esp_rets"
+    );
+    let chunk_leave_push_ret = lower_chunk_or_fn(
+        |a| {
+            a.leave()?;
+            a.cmp(eax, 5)?;
+            a.push(G)?;
+            a.ret()
+        },
+        "h480_split_leave_cmp_push_ret",
+        true,
+    );
+    let chunk_leave_flags = chunk_leave_push_ret
+        .blocks
+        .iter()
+        .find_map(|b| match b.ops.last() {
+            Some(crate::ir::Op::Br(crate::ir::Target::Out(x))) if x.kind == crate::ir::EXIT_RET => {
+                Some(x.flags)
+            }
+            _ => None,
+        })
+        .expect("ret exit");
+    assert_ne!(
+        chunk_leave_flags, 0,
+        "H480: leave; cmp; push T; ret in a split chunk must keep flags live"
     );
 
     // 2. H434: after an unknown-pop call, `mov [esp + 4], eax; cmp eax, 5; ret` writes above

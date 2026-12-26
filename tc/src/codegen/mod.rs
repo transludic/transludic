@@ -1193,9 +1193,10 @@ regs.esp = {stack_pointer:#x};
         if self.module.segment_addressed() || self.module.bitness() == 64 {
             return kept::Kept::every(part);
         }
-        // Native unchecked rows do not check call depth on ordinary calls (only when the host
-        // stack pointer drops below `host_stack_floor`, where a refused call unwinds outer frames
-        // to the trampoline and any dropped return address falls back to the interpreter);
+        // Native unchecked rows do not check call depth or `host_stack_floor` on ordinary direct
+        // calls (only cross-form jumps, indirect jumps, and cycle-cut nesting sites check
+        // `host_stack_floor`, where a refusal unwinds outer frames to the trampoline and any
+        // dropped return address falls back to the interpreter);
         // ordinary return addresses are dropped from K (`X86_64.resumes_at_returns == false`),
         // while setjmp, stack-switch, taken/SEH/C++, whole, step, and Wasm outermost loop-header /
         // recursive entries are kept explicitly. Flat DOS still uses depth-checked `f_X` wrappers
