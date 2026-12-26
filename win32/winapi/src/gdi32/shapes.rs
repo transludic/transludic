@@ -196,7 +196,10 @@ fn draw_polylines(ctx: &mut Context, hdc: HDC, polylines: &[Vec<POINT>]) -> bool
         );
         return true;
     }
-    if super::stroke::has_other_pen(hdc) {
+    if pen_log
+        .as_ref()
+        .is_some_and(|log| !super::stroke::is_plain(log, &mapping))
+    {
         let figures: Vec<_> = mapped
             .iter()
             .map(|poly| super::stroke::figure(poly, false))
