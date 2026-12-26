@@ -275,8 +275,18 @@ impl Row {
         } else {
             ""
         };
+        // LLVM 21 X86FrameLowering emits an unaligned `pushq %rbp` (making RSP 8 mod 16 before
+        // `callq`) and an off-by-8 DWARF CFA escape when a `"no_callee_saved_registers"` body
+        // dynamically realigns RSP to 32 bytes (e.g. AVX2 256-bit stack temporaries). All tc
+        // allocas are <= 16-byte aligned, so `"no-realign-stack"` keeps 16-byte RSP and valid CFI
+        // while spilling 256-bit YMM values with unaligned `vmovups`/`vmovdqu`.
+        let no_realign = if self.arch == "x86_64" {
+            " \"no-realign-stack\""
+        } else {
+            ""
+        };
         format!(
-            "define {linkage}{}{} @{name}({}){}{probe}{more} {{\n",
+            "define {linkage}{}{} @{name}({}){}{probe}{no_realign}{more} {{\n",
             space(self.convention),
             self.result(),
             self.list(

@@ -28,6 +28,12 @@
 //! operation is followed by a check that gives a NaN x86's sign and payload.
 
 use crate::ir;
+
+// Shared single source of truth for legacy non-VEX SSE inline-asm mnemonics
+// (`tc/src/codegen/tcir_build.rs` `has_legacy_sse_asm`).
+#[path = "../../../../tc/src/codegen/tcir_build.rs"]
+#[allow(dead_code, clippy::all)]
+mod tcir_build;
 use crate::ir_long::*;
 use runtime::exit_kind::pack;
 use std::collections::{BTreeMap, BTreeSet};
@@ -612,22 +618,22 @@ impl<'a> Emit<'a> {
     /// `Op::Sse` on values of type `t`.
     fn sse(&mut self, me: &str, o: SseOp, t: Ty, a: &str, b: &str) {
         let ll = t.ll();
-        let name = match o {
-            SseOp::Add => "add",
-            SseOp::Sub => "sub",
-            SseOp::Mul => "mul",
-            SseOp::Div => "div",
-            SseOp::Sqrt => "sqrt",
-        };
+        let name = tcir_build::LEGACY_SSE_OPS[match o {
+            SseOp::Add => 0,
+            SseOp::Sub => 1,
+            SseOp::Mul => 2,
+            SseOp::Div => 3,
+            SseOp::Sqrt => 4,
+        }];
         if self.native {
             // The instruction: its NaNs are the processor's. The first operand is tied to the
             // destination, so that a commutative one keeps its operands' order.
-            let form = match (t.lane(), t.lanes()) {
-                (Ty::F32, 1) => "ss",
-                (Ty::F64, 1) => "sd",
-                (Ty::F32, _) => "ps",
-                _ => "pd",
-            };
+            let form = tcir_build::LEGACY_SSE_FORMS[match (t.lane(), t.lanes()) {
+                (Ty::F32, 1) => 0,
+                (Ty::F64, 1) => 1,
+                (Ty::F32, _) => 2,
+                _ => 3,
+            }];
             return self.line(if o == SseOp::Sqrt {
                 format!(r#"{me} = call {ll} asm "sqrt{form} $1, $0", "=x,x"({ll} {b})"#)
             } else {

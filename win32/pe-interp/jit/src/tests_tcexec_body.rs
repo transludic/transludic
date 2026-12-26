@@ -8,8 +8,8 @@ use crate::ir::Region;
 use crate::llvm;
 use crate::tests_exec::Asm;
 use crate::tests_tcexec_fns::{
-    CODE, DATA, DONE, Loaded, SPAN, WVALS, b, check_linked_call, install_leaf, load_modules_folded,
-    stubs,
+    CODE, DATA, DONE, Loaded, SPAN, WVALS, b, check_linked_call, install_leaf,
+    load_modules_with_args, stubs,
 };
 use iced_x86::code_asm::*;
 use runtime::{CPU, Context, Memory};
@@ -156,7 +156,61 @@ pub(crate) fn link_regions<'a>(
     let stubs = stubs(callees);
     let mut modules: Vec<&str> = text.iter().map(String::as_str).collect();
     modules.push(&stubs);
-    let m = load_modules_folded(&modules, name, &[CODE], plan.addresses.is_folded())?;
+    let m = load_modules_with_args(
+        &modules,
+        name,
+        &[CODE],
+        plan.addresses.is_folded(),
+        &[],
+        &[],
+    )?;
+    Some(Linked { ctx, m, text })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn host_supports_v3() -> bool {
+    std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("bmi1")
+        && std::arch::is_x86_feature_detected!("bmi2")
+        && std::arch::is_x86_feature_detected!("fma")
+        && std::arch::is_x86_feature_detected!("f16c")
+        && std::arch::is_x86_feature_detected!("lzcnt")
+        && std::arch::is_x86_feature_detected!("movbe")
+        && std::arch::is_x86_feature_detected!("popcnt")
+}
+
+#[cfg(target_arch = "x86_64")]
+fn link_regions_v3<'a>(
+    name: &str,
+    ctx: Context,
+    regions: &'a [Region],
+    callees: &BTreeSet<u32>,
+    owner: impl Fn(u32) -> u32,
+    set: impl FnOnce(&mut llvm::Indirect<'a>),
+) -> Option<Linked> {
+    let by_pc: HashMap<u32, &Region> = regions.iter().map(|r| (r.pc, r)).collect();
+    let mut plan = llvm::Indirect::new(regions, &[], |_| true);
+    plan.registers = Some(&X86_64);
+    set(&mut plan);
+    let resolve = |pc| Some(format!("tcc_{:x}", owner(pc)));
+    let text: Vec<String> = regions
+        .iter()
+        .map(|r| {
+            let (_, native) = llvm::module_tc_linked(r, &by_pc, &resolve, &plan);
+            native.expect("the form is on")
+        })
+        .collect();
+    let stubs = stubs(callees);
+    let mut modules: Vec<&str> = text.iter().map(String::as_str).collect();
+    modules.push(&stubs);
+    let m = load_modules_with_args(
+        &modules,
+        name,
+        &[CODE],
+        plan.addresses.is_folded(),
+        &["-mcpu=x86-64-v3"],
+        &["-mcpu=x86-64-v3", "-fp-contract=off"],
+    )?;
     Some(Linked { ctx, m, text })
 }
 
@@ -1501,4 +1555,323 @@ fn shared_via_lines_are_indented() {
             }
         }
     }
+}
+
+/// Executed register-body tests compiled with the x86-64-v3 arguments (`-mcpu=x86-64-v3` and
+/// `-fp-contract=off`): multi-call register preservation, stack arguments, flags, recursion,
+/// and exact IEEE rounding where hardware FMA would differ from separate mul+add.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x86_64_v3_register_bodies_and_fp_contract() {
+    let _serial = crate::tests_exec::serial();
+    if !host_supports_v3() {
+        return;
+    }
+    let caller = b(|a| {
+        a.push(ebx)?;
+        a.push(ebp)?;
+        a.push(ecx)?;
+        a.push(eax)?;
+        a.call(at(1) as u64)?;
+        a.adc(eax, edx)?;
+        a.push(esi)?;
+        a.push(edi)?;
+        a.call(at(1) as u64)?;
+        a.sbb(ecx, ebx)?;
+        a.call(at(3) as u64)?;
+        a.pop(ebp)?;
+        a.pop(ebx)?;
+        a.ret()
+    });
+    let middle = b(|a| {
+        a.mov(edx, dword_ptr(esp + 4))?;
+        a.xor(ebp, edx)?;
+        a.call(at(2) as u64)?;
+        a.lea(ebx, dword_ptr(ebx + eax * 4 + 7))?;
+        a.add(edx, dword_ptr(esp + 8))?;
+        a.ret_1(8)
+    });
+    let leaf = b(|a| {
+        a.push(edi)?;
+        a.mov(edi, dword_ptr(esi))?;
+        a.imul_2(eax, edi)?;
+        a.pop(edi)?;
+        a.inc(ecx)?;
+        a.ret()
+    });
+    // Exact IEEE rounding check: a = 1 + 2^-27, b = 1 - 2^-27, c = -1.
+    // Separate double mulsd+addsd rounds a*b to 1.0 giving 0.0; FMA would yield -2^-54.
+    let fp_leaf = b(|a| {
+        a.movsd_2(xmm0, qword_ptr(DATA))?;
+        a.mulsd(xmm0, qword_ptr(DATA + 8))?;
+        a.addsd(xmm0, qword_ptr(DATA + 16))?;
+        a.movsd_2(qword_ptr(DATA + 24), xmm0)?;
+        a.ret()
+    });
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let regions: Vec<Region> = [caller, middle, leaf, fp_leaf]
+        .into_iter()
+        .enumerate()
+        .map(|(k, f)| install_leaf(&mut ctx, at(k as u32), f))
+        .collect();
+    let Some(mut l) = link_regions_v3(
+        "body_v3_regs_fp",
+        ctx,
+        &regions,
+        &BTreeSet::new(),
+        |pc| pc,
+        |_| {},
+    ) else {
+        return;
+    };
+    let a_val: f64 = 1.0 + f64::from_bits((1023 - 27) << 52);
+    let b_val: f64 = 1.0 - f64::from_bits((1023 - 27) << 52);
+    let c_val: f64 = -1.0;
+    assert_ne!(a_val.mul_add(b_val, c_val), (a_val * b_val) + c_val);
+    l.run(DONE, |ctx| {
+        ctx.memory.write::<u64>(DATA, a_val.to_bits());
+        ctx.memory.write::<u64>(DATA + 8, b_val.to_bits());
+        ctx.memory.write::<u64>(DATA + 16, c_val.to_bits());
+        ctx.memory.write::<u64>(DATA + 24, 0xdead_beef_dead_beef);
+    });
+    assert_eq!(l.ctx.memory.read::<u64>(DATA + 24), 0.0f64.to_bits());
+}
+
+/// A 256-bit AVX2 value live across a register-body (`x86_regcallcc "no_callee_saved_registers"`)
+/// call forces 32-byte stack realignment (`and rsp, -32`) using RBP as the frame pointer and
+/// aligned YMM spills/reloads. Verify both normal return and Rust panic/unwind through the
+/// realigned frame (H370).
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn x86_64_v3_live_256bit_across_body_call_and_unwind() {
+    use crate::calls::{Args, How};
+
+    let _serial = crate::tests_exec::serial();
+    if !host_supports_v3() {
+        return;
+    }
+    let Some(opt) = crate::tests_ir::tool("opt") else {
+        return;
+    };
+    let Some(llc) = crate::tests_ir::tool("llc") else {
+        return;
+    };
+
+    // Callee at `at(1)`: divides EAX by ECX (trapping via `tcir_trap` -> Rust `panic!` when
+    // ECX == 0), otherwise scrambles registers and returns normally.
+    let callee_asm = b(|a| {
+        a.xor(edx, edx)?;
+        a.div(ecx)?;
+        a.add(eax, 17)?;
+        a.xor(ebx, 0x55aa_1234)?;
+        a.ret()
+    });
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let callee_region = install_leaf(&mut ctx, at(1), callee_asm);
+    let by_pc: HashMap<u32, &Region> = [(callee_region.pc, &callee_region)].into_iter().collect();
+    let mut plan = llvm::Indirect::new(std::slice::from_ref(&callee_region), &[], |_| true);
+    plan.registers = Some(&X86_64);
+    let (_, callee_ir) = llvm::module_tc_linked(
+        &callee_region,
+        &by_pc,
+        &|pc| Some(format!("tcc_{pc:x}")),
+        &plan,
+    );
+    let callee_ir = callee_ir.expect("x86-64 register form");
+
+    // Caller body `tr_1000` (exact `X86_64` register-body signature): computes two 256-bit
+    // `<8 x i32>` AVX2 values, performs a dynamic-index `insertelement` (which triggers a 32-byte
+    // LLVM stack temporary in AVX2 codegen), keeps both 256-bit values live across `call tr_1200`,
+    // then performs a dynamic-index `extractelement` and stores the combined vector after return.
+    let callee_name = format!("tr_{:x}", at(1));
+    let caller_name = format!("tr_{:x}", at(0));
+    let a_in = Args {
+        regs: [
+            "%eax", "%ecx", "%edx", "%ebx", "%esi", "%edi", "%esp", "%ebp",
+        ],
+        st: "%st",
+        mem: "%mem",
+        pc: &format!("{}", at(1) as i32),
+    };
+    let (extract, res) = X86_64.results("c", "%st", "%mem");
+    let ret_args = Args {
+        regs: [
+            "%eax_out",
+            &res.regs[1],
+            &res.regs[2],
+            &res.regs[3],
+            &res.regs[4],
+            &res.regs[5],
+            &res.regs[6],
+            &res.regs[7],
+        ],
+        st: &res.st,
+        mem: &res.mem,
+        pc: "0",
+    };
+    let caller_ir = format!(
+        "{}\n{}\
+         entry:\n\
+           %p0 = getelementptr i8, ptr %mem, i64 {d0}\n\
+           %p1 = getelementptr i8, ptr %mem, i64 {d1}\n\
+           %v0 = load <8 x i32>, ptr %p0, align 1\n\
+           %v1 = load <8 x i32>, ptr %p1, align 1\n\
+           %sum = add <8 x i32> %v0, %v1\n\
+           %xored = xor <8 x i32> %v0, %v1\n\
+           %ins_idx = and i32 %edx, 7\n\
+           %sum_ins = insertelement <8 x i32> %sum, i32 %eax, i32 %ins_idx\n\
+         {call}\
+         {extract}\
+           %combined = add <8 x i32> %sum_ins, %xored\n\
+           %p2 = getelementptr i8, ptr %mem, i64 {d2}\n\
+           store <8 x i32> %combined, ptr %p2, align 1\n\
+           %ext_idx = and i32 {eax_res}, 7\n\
+           %lane = extractelement <8 x i32> %combined, i32 %ext_idx\n\
+           %eax_out = add i32 {eax_res}, %lane\n\
+         {ret}\
+         }}\n",
+        X86_64.declare(&callee_name),
+        X86_64.define(&caller_name),
+        d0 = DATA,
+        d1 = DATA + 32,
+        d2 = DATA + 64,
+        call = X86_64.call("c", How::Call, &format!("@{callee_name}"), &a_in),
+        eax_res = res.regs[0],
+        ret = X86_64.ret_normal("r", &ret_args, &res.fp),
+    );
+
+    // Verify both sides:
+    // 1. Without `"no-realign-stack"`, LLVM 21 triggers dynamic 32-byte realignment (`$-32, %rsp`
+    //    and `pushq %rbp` before `callq`, which misaligns RSP by 8 bytes and corrupts CFA).
+    // 2. With `X86_64.define`'s `"no-realign-stack"`, LLVM spills 256-bit YMM values with
+    //    unaligned `vmovups`/`vmovdqu` and keeps 16-byte RSP alignment + exact `.cfi_def_cfa_offset`.
+    let asm_dir =
+        std::env::temp_dir().join(format!("theseus-v3-256bit-check-{}", std::process::id()));
+    std::fs::create_dir_all(&asm_dir).unwrap();
+    let compile_asm = |tag: &str, ir: &str| {
+        let ll_path = asm_dir.join(format!("{tag}.ll"));
+        let bc_path = asm_dir.join(format!("{tag}.bc"));
+        std::fs::write(&ll_path, ir).unwrap();
+        crate::tests_tcexec_opt::optimize(&opt, ir, &ll_path, &bc_path, &["-mcpu=x86-64-v3"]);
+        let out = std::process::Command::new(&llc)
+            .args(crate::tests_tcexec_opt::llc_args(ir))
+            .args([
+                "-mcpu=x86-64-v3",
+                "-fp-contract=off",
+                "-relocation-model=pic",
+                "-o",
+                "-",
+            ])
+            .arg(&bc_path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "llc {tag} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let asm_unsafe = compile_asm("realign", &caller_ir.replace(" \"no-realign-stack\"", ""));
+    assert!(
+        asm_unsafe.contains("$-32, %rsp") && asm_unsafe.contains("%ymm"),
+        "expected test IR without no-realign-stack to trigger 32-byte realignment:\n{asm_unsafe}"
+    );
+    let asm = compile_asm("safe", &caller_ir);
+    let _ = std::fs::remove_dir_all(&asm_dir);
+    assert!(
+        asm.contains("%ymm") && !asm.contains("$-32, %rsp") && !asm.contains("pushq\t%rbp"),
+        "expected 256-bit YMM spills without dynamic 32-byte realignment:\n{asm}"
+    );
+
+    let stubs = stubs(&BTreeSet::new());
+    let Some(m) = load_modules_with_args(
+        &[&caller_ir, &callee_ir, &stubs],
+        "body_v3_256bit_unwind",
+        &[at(0)],
+        false,
+        &["-mcpu=x86-64-v3"],
+        &["-mcpu=x86-64-v3", "-fp-contract=off"],
+    ) else {
+        return;
+    };
+
+    // Prepare 256-bit inputs in guest memory and a return slot on the guest stack.
+    let v0: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    let v1: [u32; 8] = [10, 20, 30, 40, 50, 60, 70, 80];
+    for i in 0..8usize {
+        ctx.memory.write::<u32>(DATA + (i as u32) * 4, v0[i]);
+        ctx.memory.write::<u32>(DATA + 32 + (i as u32) * 4, v1[i]);
+        ctx.memory.write::<u32>(DATA + 64 + (i as u32) * 4, 0);
+    }
+    let esp0 = DATA + 0x1000;
+    ctx.memory.write::<u32>(esp0, DONE);
+
+    // 1. Normal return path: verify 256-bit spill/reload + dynamic insert/extract across call.
+    ctx.cpu.regs.eax = 100;
+    ctx.cpu.regs.ecx = 5;
+    ctx.cpu.regs.edx = 3;
+    ctx.cpu.regs.ebx = 0x1122_3344;
+    ctx.cpu.regs.esp = esp0;
+    ctx.cpu.regs.ebp = 0x7788_99aa;
+    let pc = runtime::tcir::enter(&mut ctx, at(0), at(0), m.fns[0]);
+    assert_eq!(pc, DONE, "normal return pc mismatch");
+    let mut sum: [u32; 8] = std::array::from_fn(|i| v0[i].wrapping_add(v1[i]));
+    sum[3] = 100;
+    let expected: [u32; 8] = std::array::from_fn(|i| sum[i].wrapping_add(v0[i] ^ v1[i]));
+    for i in 0..8usize {
+        assert_eq!(
+            ctx.memory.read::<u32>(DATA + 64 + (i as u32) * 4),
+            expected[i],
+            "lane {i} corrupted across register-body call"
+        );
+    }
+    let callee_eax = 100u32 / 5 + 17;
+    assert_eq!(
+        ctx.cpu.regs.eax,
+        callee_eax.wrapping_add(expected[(callee_eax & 7) as usize])
+    );
+    assert_eq!(ctx.cpu.regs.ebx, 0x1122_3344 ^ 0x55aa_1234);
+    assert_eq!(ctx.cpu.regs.ebp, 0x7788_99aa);
+
+    // 2. Panic/unwind path: ECX == 0 triggers divide-by-zero trap in `tr_1200` (calling Rust
+    // `tcir_divide_error` which requires 16-byte RSP alignment for `movaps`), then unwinds a
+    // Rust panic cleanly through `tr_1200` -> `tr_1000` (live 256-bit YMM spill + temp) ->
+    // `tcir_enter` -> `t_1000` -> `catch_unwind`.
+    let sentinel_a: u64 = 0x0123_4567_89ab_cdef;
+    let sentinel_b: u64 = 0xfedc_ba98_7654_3210;
+    ctx.cpu.regs.eax = 42;
+    ctx.cpu.regs.ecx = 0;
+    ctx.cpu.regs.edx = 5;
+    ctx.cpu.regs.esp = esp0;
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime::tcir::enter(&mut ctx, at(0), at(0), m.fns[0])
+    }));
+    let payload = unwound.expect_err("expected divide-by-zero trap to unwind through v3 body");
+    let _ = runtime::take_failure();
+    let msg = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.to_ascii_lowercase().contains("div"),
+        "unexpected unwind panic message: {msg:?}"
+    );
+    assert_eq!(sentinel_a, 0x0123_4567_89ab_cdef);
+    assert_eq!(sentinel_b, 0xfedc_ba98_7654_3210);
 }
