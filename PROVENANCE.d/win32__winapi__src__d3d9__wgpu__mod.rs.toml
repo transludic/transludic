@@ -1,0 +1,12 @@
+# win32/winapi/src/d3d9/wgpu/mod.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/d3d9/wgpu/mod.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["rotate_surfaces_inner"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/wined3d/swapchain.c wined3d_swapchain_gl_rotate"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "rotate_surfaces_inner follow Wine (labelled, ticket 3398); the rest of the file is wine-informed or its own; rotate_surfaces_inner labelled as following Wine (ticket 3398)"

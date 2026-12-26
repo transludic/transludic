@@ -3,6 +3,22 @@
 // project's. See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/netapi32/netbios.c:
 //   Copyright (c) 2003 Juan Lang
+// Wine 12.0-rc1 dlls/dsrole/dsrole.c:
+//   Copyright 2001 Mike McCormack
+//   Copyright 2002 Andriy Palamarchuk
+//   Copyright 2003 Juan Lang
+//   Copyright 2005,2006 Paul Vriens
+//   Copyright 2006 Robert Reif
+//   Copyright 2013 Hans Leidekker for CodeWeavers
+//   Copyright 2020 Dmitry Timoshkov
+// Wine 12.0-rc1 dlls/netapi32/netapi32.c:
+//   Copyright 2001 Mike McCormack
+//   Copyright 2002 Andriy Palamarchuk
+//   Copyright 2003 Juan Lang
+//   Copyright 2005,2006 Paul Vriens
+//   Copyright 2006 Robert Reif
+//   Copyright 2013 Hans Leidekker for CodeWeavers
+//   Copyright 2020 Dmitry Timoshkov
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
@@ -146,6 +162,7 @@ pub fn NetApiBufferFree(ctx: &mut Context, Buffer: u32) -> u32 {
 // Wine: dlls/dsrole/dsrole.c DsRoleGetPrimaryDomainInformation (!Buffer or level outside 1..=3 ->
 // ERROR_INVALID_PARAMETER; *Buffer = NULL; level 1 -> standalone workstation; levels 2 & 3 ->
 // ERROR_CALL_NOT_IMPLEMENTED).
+// provenance: wine-port dlls/dsrole/dsrole.c DsRoleGetPrimaryDomainInformation (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn DsRoleGetPrimaryDomainInformation(
     ctx: &mut Context,
@@ -239,6 +256,7 @@ pub fn NetpGetComputerName(ctx: &mut Context, lpBuffer: u32) -> u32 {
 
 /// NetWkstaUserGetInfo: returns user/workstation info for levels 0, 1, and 1101 in a NetApiBuffer.
 // Wine: dlls/wkscli/wkscli.c NetWkstaUserGetInfo
+// provenance: wine-port dlls/netapi32/netapi32.c NetWkstaUserGetInfo (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn NetWkstaUserGetInfo(ctx: &mut Context, reserved: u32, level: u32, bufptr: u32) -> u32 {
     if reserved != 0 || bufptr == 0 {

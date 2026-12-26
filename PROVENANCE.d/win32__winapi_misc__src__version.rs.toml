@@ -1,0 +1,12 @@
+# win32/winapi_misc/src/version.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_misc/src/version.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["VerQueryValueW"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/kernelbase/version.c VersionInfo32_QueryValue"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "VerQueryValueW follow Wine (labelled, ticket 3398); the rest of the file is wine-informed or its own; VerQueryValueW labelled as following Wine (ticket 3398)"

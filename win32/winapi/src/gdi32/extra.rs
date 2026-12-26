@@ -1,3 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// CreateBitmapIndirect, CreateDIBitmap follow Wine's dlls/gdi32/objects.c, dlls/win32u/dib.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/gdi32/objects.c:
+//   Copyright 1993 Alexandre Julliard
+//   Copyright 2021 Jacek Caban for CodeWeavers
+// Wine 12.0-rc1 dlls/win32u/dib.c:
+//   Copyright 1993,1994  Alexandre Julliard
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! gdi32 functions Unreal's Window.dll and WinDrv.dll use: object creation for their
 //! windows (brushes, bitmaps, fonts) and the DIB section SoftDrv renders into.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
@@ -142,6 +153,7 @@ pub fn CreateBitmap(
 /// CreateBitmapIndirect: creates a bitmap from a BITMAP struct; NULL pointer or non-zero bmType
 /// fails with ERROR_INVALID_PARAMETER, and bmWidthBytes is ignored.
 // Wine: dlls/gdi32/objects.c CreateBitmapIndirect
+// provenance: wine-port dlls/gdi32/objects.c CreateBitmapIndirect (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn CreateBitmapIndirect(ctx: &mut Context, pbm: u32) -> HBITMAP {
     if pbm == 0 {
@@ -185,6 +197,8 @@ pub fn CreateBitmapIndirect(ctx: &mut Context, pbm: u32) -> HBITMAP {
     CreateBitmap(ctx, width, height, planes, bits_pixel, bits)
 }
 
+// provenance: wine-port dlls/gdi32/objects.c CreateDIBitmap (LGPL-2.1-or-later)
+// provenance: wine-port dlls/win32u/dib.c NtGdiCreateDIBitmapInternal (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn CreateDIBitmap(
     ctx: &mut Context,

@@ -1,3 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// VectorFromBstr, BstrFromVector, format_real_bstr, VariantChangeTypeEx follow Wine's dlls/oleaut32/safearray.c, dlls/oleaut32/vartype.c, dlls/oleaut32/variant.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/oleaut32/vartype.c:
+//   Copyright 2003 Jon Griffiths
+// Wine 12.0-rc1 dlls/oleaut32/variant.c:
+//   Copyright 1998 Jean-Claude Cote
+//   Copyright 2003 Jon Griffiths
+//   Copyright 2005 Daniel Remenak
+//   Copyright 2006 Google (Benjamin Arai)
+// Wine 12.0-rc1 dlls/oleaut32/safearray.c:
+//   Copyright 1999 Sylvain St-Germain
+//   Copyright 2002-2003 Marcus Meissner
+//   Copyright 2003 Jon Griffiths
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Variant type coercions (`VariantChangeTypeEx`, `VectorFromBstr`, `BstrFromVector`).
 // provenance-default: wine-informed (dlls/oleaut32/variant.c and safearray.c behaviour; own structure)
 
@@ -108,7 +125,7 @@ fn make_var(vt: u16, payload: u64) -> [u8; 16] {
 }
 
 /// VectorFromBstr (ordinal 413): creates a 1D `VT_UI1` SAFEARRAY holding the raw bytes of `bstr`.
-// provenance: wine-informed dlls/oleaut32/safearray.c VectorFromBstr
+// provenance: wine-port dlls/oleaut32/safearray.c VectorFromBstr (LGPL-2.1-or-later)
 // Wine: dlls/oleaut32/safearray.c VectorFromBstr
 #[win32_derive::dllexport]
 pub fn VectorFromBstr(ctx: &mut Context, bstr: u32, ppsa: u32) -> u32 {
@@ -158,7 +175,7 @@ pub fn ordinal413(ctx: &mut Context, bstr: u32, ppsa: u32) -> u32 {
 }
 
 /// BstrFromVector (ordinal 414): creates a BSTR from the raw bytes of a 1D 1-byte-element SAFEARRAY.
-// provenance: wine-informed dlls/oleaut32/safearray.c BstrFromVector
+// provenance: wine-port dlls/oleaut32/safearray.c BstrFromVector (LGPL-2.1-or-later)
 // Wine: dlls/oleaut32/safearray.c BstrFromVector
 #[win32_derive::dllexport]
 pub fn BstrFromVector(ctx: &mut Context, psa: u32, pbstr: u32) -> u32 {
@@ -269,7 +286,7 @@ enum Scalar {
 /// significant digits, `VarBstrFromR8` uses 15): behaves like C `%.7G`/`%.15G` with round-half-up
 /// on ties, expands scientific notation to fixed-point when `|exp| + extra_decimals < sig_digits`,
 /// and canonicalizes `"-0"` to `"0"`.
-// provenance: wine-informed dlls/oleaut32/vartype.c VARIANT_BstrFromReal
+// provenance: wine-port dlls/oleaut32/vartype.c VARIANT_BstrFromReal (LGPL-2.1-or-later)
 // Wine: dlls/oleaut32/vartype.c VARIANT_BstrFromReal
 pub(super) fn format_real_bstr(val: f64, sig_digits: usize) -> String {
     if !val.is_finite() {
@@ -629,7 +646,7 @@ fn commit_dest(
 /// `VT_BYREF` sources, supports array coercions (same-type `VT_ARRAY`, `VT_ARRAY|VT_UI1 <-> VT_BSTR`)
 /// and standard scalar coercions (`VT_EMPTY`, `VT_I1`/`I2`/`I4`/`I8`/`INT`, `VT_UI1`/`UI2`/`UI4`/`UI8`/`UINT`,
 /// `VT_R4`/`R8`, `VT_BOOL`, `VT_BSTR`). Supports in-place conversion (`pvargDest == pvargSrc`).
-// provenance: wine-informed dlls/oleaut32/variant.c VariantChangeTypeEx, VARIANT_CoerceArray, VARIANT_Coerce
+// provenance: wine-port dlls/oleaut32/variant.c VariantChangeTypeEx VARIANT_Coerce VARIANT_CoerceArray (LGPL-2.1-or-later)
 // Wine: dlls/oleaut32/variant.c VariantChangeTypeEx
 #[win32_derive::dllexport]
 pub fn VariantChangeTypeEx(

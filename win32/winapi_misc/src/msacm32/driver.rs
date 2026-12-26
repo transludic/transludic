@@ -1,4 +1,11 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// acmFormatEnumA follows Wine's dlls/msacm32/format.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/msacm32/format.c:
+//   Copyright 1998  Patrik Stridvall
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! ACM driver management and format enumeration (`acmDriverAddA`, `acmDriverClose`,
 //! `acmDriverDetailsA`, `acmDriverEnum`, `acmDriverOpen`, `acmFormatEnumA`, `DriverProc`).
 //! Consistent with `acmMetrics` (0 installable codecs reported), no external ACM drivers are
@@ -174,7 +181,7 @@ fn read_u16(ctx: &Context, addr: u32) -> Option<u16> {
 /// acmFormatEnumA: validates `pafd`, `fnCallback`, `cbStruct`, `fdwSupport`, `pwfx`, `cbwfx`,
 /// `fdwEnum` combinations, and `had`. With no external drivers registered, returns
 /// `MMSYSERR_NOERROR` without invoking the callback.
-// provenance: wine-informed dlls/msacm32/format.c acmFormatEnumA
+// provenance: wine-port dlls/msacm32/format.c acmFormatEnumW (LGPL-2.1-or-later)
 // Wine: dlls/msacm32/format.c:666-718 acmFormatEnumW (!pafd || !fnCallback ||
 // cbStruct < sizeof(ACMFORMATDETAILSA) || fdwSupport != 0 || !pwfx ||
 // (HARDWARE && !(INPUT|OUTPUT)) || (WFORMATTAG && dwFormatTag != pwfx->wFormatTag) ||

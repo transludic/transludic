@@ -5,6 +5,10 @@
 //   Copyright 1993 John Burton
 //   Copyright 1996, 2004 Alexandre Julliard
 //   Copyright 2008 Jeff Zaroyko
+// Wine 12.0-rc1 dlls/kernelbase/string.c:
+//   Copyright 2019 Nikolay Sivov for CodeWeavers
+// Wine 12.0-rc1 dlls/ntdll/unix/virtual.c:
+//   Copyright 1997, 2002, 2020 Alexandre Julliard
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
@@ -747,6 +751,7 @@ pub fn lstrcpynA(ctx: &mut Context, lpString1: u32, lpString2: u32, iMaxLength: 
 /// lstrcpynW: copies up to `iMaxLength - 1` UTF-16 code units from `lpString2` to `lpString1`
 /// and always writes a NUL terminator when `iMaxLength != 0`.
 // Wine: dlls/kernelbase/string.c KERNELBASE_lstrcpynW
+// provenance: wine-port dlls/kernelbase/string.c KERNELBASE_lstrcpynW (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn lstrcpynW(ctx: &mut Context, lpString1: u32, lpString2: u32, iMaxLength: i32) -> u32 {
     let mut count = iMaxLength as u32;
@@ -2076,6 +2081,7 @@ fn read_file_at(file: &mut host::fs::File, offset: u64, dst: &mut [u8]) {
 /// Core view mapping shared by MapViewOfFile and NtMapViewOfSection; returns `(addr, view_size)`
 /// where `view_size` is the actual mapped length rounded up to the guest page size (0 on failure).
 // Wine: dlls/ntdll/unix/virtual.c virtual_map_section, map_image_into_view
+// provenance: wine-port dlls/ntdll/unix/virtual.c map_image_into_view (LGPL-2.1-or-later)
 fn map_view_internal(
     ctx: &mut Context,
     hFileMappingObject: HANDLE,

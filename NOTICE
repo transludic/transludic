@@ -35,8 +35,12 @@ in their comments.
     dsound.rs
     dsound8.rs
     dsound_wine.rs
+    shell32.rs
     wing32.rs
+  win32/winapi/src/ole32_stg/:
+    storage.rs
   win32/winapi/src/advapi32/:
+    crypt.rs
     sddl.rs (when present)
   win32/winapi/src/d3d6/:
     d3d.rs
@@ -49,6 +53,8 @@ in their comments.
     ffp_wgsl.rs
     mod.rs
     stateblock.rs
+  win32/winapi/src/d3d9/wgpu/:
+    mod.rs
   win32/winapi/src/d3dim/:
     caps.rs (when present)
     d3d.rs (when present)
@@ -81,11 +87,16 @@ in their comments.
   win32/winapi/src/gdi32/:
     bitmap.rs
     bounds.rs
+    clip_region.rs
+    dibits.rs
     emf_play.rs
+    extra.rs
     font.rs
+    object.rs
     palette.rs
     pen.rs
     polygon_rgn_wine.rs
+    shapes.rs
     shapes_wine.rs
     stretch_wine.rs
     text.rs
@@ -130,27 +141,42 @@ in their comments.
     extra.rs
     listbox.rs
     mdi.rs
+    paint.rs
+    resource.rs
     text.rs
     unimpl.rs
+    window.rs
+    window_rgn.rs
     wnd.rs
   win32/winapi/src/winmm/:
     errtext_wine.rs (when present)
     mmio_wine.rs (when present)
+    play_sound.rs
   win32/winapi_misc/src/:
     comdlg32.rs
+    dbghelp.rs
     imagehlp.rs
     msacm32_adpcm_wine.rs (when present)
+    msvfw32.rs
     netapi32.rs
     rpcrt4.rs
+    setupapi.rs
     shlwapi.rs
     shlwapi_stream.rs
     urlmon.rs
+    version.rs
     wintrust.rs
+  win32/winapi_misc/src/msacm32/:
+    driver.rs
   win32/winapi_misc/src/oleaut32/:
+    date.rs
     numparse_wine.rs
+    safearray.rs
+    variant.rs
     variant_ops.rs
   win32/winapi_misc/src/shlwapi/:
     istream.rs
+    path.rs
     path_wine.rs
     printf_wine.rs
     string.rs

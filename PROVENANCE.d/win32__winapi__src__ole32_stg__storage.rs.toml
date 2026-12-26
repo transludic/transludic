@@ -1,0 +1,12 @@
+# win32/winapi/src/ole32_stg/storage.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/ole32_stg/storage.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["stg_open_storage_ex"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/ole32/storage32.c StgOpenStorageEx"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "stg_open_storage_ex follow Wine (labelled, ticket 3398); the rest of the file is wine-informed or its own; stg_open_storage_ex labelled as following Wine (ticket 3398)"

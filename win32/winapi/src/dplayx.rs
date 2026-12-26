@@ -74,6 +74,7 @@ const DPERR_INVALIDFLAGS: u32 = dphr(120);
 const DPERR_INVALIDOBJECT: u32 = dphr(130);
 const DPERR_INVALIDPARAMS: u32 = E_INVALIDARG;
 const DPERR_INVALIDGROUP: u32 = dphr(155);
+const DPERR_INVALIDPLAYER: u32 = dphr(150);
 const DPERR_OUTOFMEMORY: u32 = 0x8007_000e; // E_OUTOFMEMORY
 const DPERR_UNAVAILABLE: u32 = dphr(250);
 const DPERR_UNINITIALIZED: u32 = dphr(320);
@@ -414,9 +415,16 @@ mod dp {
         no_group("DeletePlayerFromGroup", group, DPERR_INVALIDGROUP)
     }
 
-    /// No group exists: DPERR_INVALIDGROUP (see `no_group`).
+    /// No group exists. Group 0 is DPERR_INVALIDPLAYER, as Wine answers it (ticket 1094: Wine
+    /// returns 0x88770096 for `DestroyGroup(0)`, not DPERR_INVALIDGROUP); any other id is
+    /// DPERR_INVALIDGROUP (see `no_group`). The ticket's review says a non-zero id
+    /// that names no group also gets 0x88770096 once a session exists. Here there is never a session and
+    /// no Wine run shows an answer before one, so the existing INVALIDGROUP answer stays (not run by us).
     // Wine: dlls/dplayx/dplay.c IDirectPlay4Impl_DestroyGroup, DP_IF_DestroyGroup
     pub fn DestroyGroup(_ctx: &mut Context, _this: u32, group: u32) -> u32 {
+        if group == 0 {
+            return DPERR_INVALIDPLAYER;
+        }
         no_group("DestroyGroup", group, DPERR_INVALIDGROUP)
     }
 
@@ -1188,9 +1196,15 @@ mod dpl {
         ctx.memory.write::<u32>(lplpDP, dp);
         // GetConnectionSettings(0, NULL, &size): this process's settings.
         let appid = process_id(ctx);
-        let conn = state(|s| s.apps.get(&appid).and_then(|a| a.conn.clone()));
-        let Some(conn) = conn else {
+        let app = state(|s| s.apps.get(&appid).map(|a| a.conn.clone()));
+        let Some(conn) = app else {
             return DPERR_NOTLOBBIED;
+        };
+        let Some(conn) = conn else {
+            // Lobbied without settings (ticket 1095): the size query gives 0, and Wine then reads
+            // the settings it doesn't have.
+            crate::faked::faked!(kind: "differs", "dplayx", "IDirectPlayLobby::Connect of a lobbied application without settings: DPERR_INVALIDPARAMS where Wine faults");
+            return DPERR_INVALIDPARAMS;
         };
         // Open(lpConn->lpSessionDesc, flags): its size is checked, then no provider.
         match conn.session {
@@ -1367,10 +1381,22 @@ mod dpl {
     ) -> u32 {
         let appid = if appid == 0 { process_id(ctx) } else { appid };
         let conn = state(|s| s.apps.get(&appid).map(|a| a.conn.clone()));
-        // Wine's lobby slot holds settings once SetConnectionSettings made it; a slot RunApplication
-        // reserves without settings doesn't happen here.
-        let Some(Some(conn)) = conn else {
+        // Not lobbied: DPERR_NOTLOBBIED. Lobbied by a SetConnectionSettings that failed after
+        // creating the application (ticket 1095), it has no settings: a size query answers
+        // DPERR_BUFFERTOOSMALL with a size of 0, as Wine's does.
+        let Some(conn) = conn else {
             return DPERR_NOTLOBBIED;
+        };
+        let Some(conn) = conn else {
+            if size == 0 {
+                crate::faked::faked!(kind: "differs", "dplayx", "IDirectPlayLobby::GetConnectionSettings(size NULL): DPERR_INVALIDPARAMS where Wine faults");
+                return DPERR_INVALIDPARAMS;
+            }
+            ctx.memory.write::<u32>(size, 0);
+            if data != 0 {
+                crate::faked::faked!(kind: "differs", "dplayx", "IDirectPlayLobby::GetConnectionSettings(buffer) of a lobbied application without settings: DPERR_BUFFERTOOSMALL (Wine copies settings it hasn't)");
+            }
+            return DPERR_BUFFERTOOSMALL;
         };
         if size == 0 {
             crate::faked::faked!(kind: "differs", "dplayx", "IDirectPlayLobby::GetConnectionSettings(size NULL): DPERR_INVALIDPARAMS where Wine faults");
@@ -5947,6 +5973,10 @@ pub mod IDirectPlayLobby3A {
 #[cfg(test)]
 #[path = "dplayx_retro_tests.rs"]
 mod retro_tests;
+
+#[cfg(test)]
+#[path = "tests_dplayx_group.rs"]
+mod tests_group;
 
 #[cfg(test)]
 mod tests {

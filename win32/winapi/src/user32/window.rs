@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// CloseWindow and OpenIcon follow Wine's dlls/user32/win.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/user32/win.c:
+//   Copyright 1993, 1994 Alexandre Julliard
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::{cell::RefCell, rc::Rc};
 
@@ -2617,6 +2625,7 @@ pub(crate) fn gdi_hidden_now() -> bool {
 
 /// Wine: dlls/user32/win.c CloseWindow: minimizes a top-level window via ShowWindow(SW_MINIMIZE);
 /// refuses child windows and invalid window handles.
+// provenance: wine-port dlls/user32/win.c CloseWindow (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn CloseWindow(ctx: &mut Context, hWnd: HWND) -> bool {
     const WS_CHILD: u32 = 0x4000_0000;
@@ -2635,6 +2644,7 @@ pub fn CloseWindow(ctx: &mut Context, hWnd: HWND) -> bool {
 
 /// Wine: dlls/user32/win.c OpenIcon: restores a minimized window via ShowWindow(SW_SHOWNORMAL);
 /// returns FALSE if the window is not minimized or invalid.
+// provenance: wine-port dlls/user32/win.c OpenIcon (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn OpenIcon(ctx: &mut Context, hWnd: HWND) -> bool {
     const SW_SHOWNORMAL: u32 = 1;

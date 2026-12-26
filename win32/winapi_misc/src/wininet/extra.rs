@@ -10,6 +10,8 @@
 //   Copyright 2006 Robert Shearman for CodeWeavers
 //   Copyright 2011 Jacek Caban for CodeWeavers
 //   Ulrich Czekalla, David Hammerton
+// Wine 12.0-rc1 dlls/wininet/dialogs.c:
+//   Copyright 2003 Mike McCormack for CodeWeavers Inc.
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
@@ -81,6 +83,8 @@ struct CookieEntry {
     name: String,
     value: String,
     secure: bool,
+    /// Seconds since 1970-01-01 UTC after which the cookie is gone; `None` for a session cookie.
+    expires: Option<i64>,
 }
 
 static COOKIES: Mutex<Vec<CookieEntry>> = Mutex::new(Vec::new());
@@ -89,6 +93,21 @@ fn cookies() -> std::sync::MutexGuard<'static, Vec<CookieEntry>> {
     COOKIES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Removes the cookies whose date is not after `now` (seconds since 1970-01-01 UTC).
+fn drop_expired(jar: &mut Vec<CookieEntry>, now: i64) {
+    jar.retain(|c| c.expires.is_none_or(|at| at > now));
+}
+
+/// A clock for tests that move time instead of waiting: `i64::MIN` is "use the host's clock".
+#[cfg(test)]
+static TEST_CLOCK: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+
+/// Sets (`Some`) or ends (`None`) the test clock `now_secs` reads, in seconds since 1970-01-01 UTC.
+#[cfg(test)]
+pub(super) fn set_test_clock(now: Option<i64>) {
+    TEST_CLOCK.store(now.unwrap_or(i64::MIN), std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Extract `(lowercase_host, dir_path, is_https)` for WinINet cookie matching.
@@ -183,22 +202,40 @@ fn cookie_path_matches(req_path: &str, cookie_path: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(cookie_path.as_bytes()))
 }
 
-/// Best-effort expiry check for `expires=<HTTP-date>`: returns `Some(true)` if the date is clearly
-/// in the past (year < 2000, e.g. 1970 deletion cookies), `Some(false)` for a future/valid date,
-/// or `None` if empty/unparseable (treated as a session cookie per Wine `tests/internet.c`).
-fn parse_cookie_expires(raw: &str) -> Option<bool> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
+/// What the `expires=` attribute of a cookie makes of it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Expiry {
+    /// The attribute has no value: the cookie lasts as long as the session.
+    Session,
+    /// The date has passed, or the text is not a date: the cookie is deleted.
+    Expired,
+    /// The cookie lasts until this many seconds after 1970-01-01 UTC.
+    At(i64),
+}
+
+/// The effect of `expires=<raw>` at time `now` (seconds since 1970). Only an attribute with nothing after
+/// the `=` makes a session cookie; text that is not a date, even blanks, is as good as a date in the past
+/// (tests_cookie_dates.rs replays runs of Wine 12.0-rc1 that show this).
+pub(super) fn expiry(raw: &str, now: i64) -> Expiry {
+    if raw.is_empty() {
+        return Expiry::Session;
     }
-    for tok in trimmed.split(|c: char| c.is_ascii_whitespace() || c == '-' || c == '/') {
-        if tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(year) = tok.parse::<u32>() {
-                return Some(year < 2000);
-            }
+    match super::cookie_date::parse(raw).and_then(|d| d.seconds()) {
+        Some(at) if at > now => Expiry::At(at),
+        _ => Expiry::Expired,
+    }
+}
+
+/// Seconds since 1970-01-01 UTC now.
+fn now_secs() -> i64 {
+    #[cfg(test)]
+    {
+        let t = TEST_CLOCK.load(std::sync::atomic::Ordering::SeqCst);
+        if t != i64::MIN {
+            return t;
         }
     }
-    None
+    (host::wall_clock().0 / 1000.0) as i64
 }
 
 fn read_user_u32(ctx: &Context, addr: u32) -> Option<u32> {
@@ -448,7 +485,7 @@ pub fn InternetWriteFile(
 
 /// InternetErrorDlg: validates hWnd/hRequest and handles dwError cases as Wine does; no
 /// interactive dialog is shown.
-// provenance: wine-informed dlls/wininet/dialogs.c InternetErrorDlg
+// provenance: wine-port dlls/wininet/dialogs.c InternetErrorDlg (LGPL-2.1-or-later)
 // Wine: dlls/wininet/dialogs.c:486-615 InternetErrorDlg (!hWnd && !(dwFlags & NO_UI) ->
 // ERROR_INVALID_HANDLE; unknown hRequest -> ERROR_INVALID_HANDLE; non-HTTP-request hRequest ->
 // ERROR_SUCCESS; dwError dispatch returns ERROR_CANCELLED for most errors even with NO_UI)
@@ -663,10 +700,11 @@ pub fn InternetSetCookieW(
 
     let mut domain = host.clone();
     let mut secure = false;
-    let mut expired = false;
+    let mut expires = None;
+    let mut delete = false;
 
-    for attr in parts {
-        let attr = attr.trim();
+    for raw_attr in parts {
+        let attr = raw_attr.trim();
         if attr.is_empty() {
             continue;
         }
@@ -689,15 +727,17 @@ pub fn InternetSetCookieW(
                 path = v.to_string();
             }
         } else if k.eq_ignore_ascii_case("expires") {
-            match parse_cookie_expires(v) {
-                Some(true) => expired = true,
-                Some(false) => {
+            let value = raw_attr.split_once('=').map_or("", |(_, v)| v);
+            match expiry(value, now_secs()) {
+                Expiry::Session => {}
+                Expiry::Expired => delete = true,
+                Expiry::At(at) => {
                     crate::faked::faked!(
                         "wininet",
                         "InternetSetCookieW: persistent expires attribute stored in memory only (not persisted to disk)"
                     );
+                    expires = Some(at);
                 }
-                None => {}
             }
         } else if k.eq_ignore_ascii_case("httponly") {
             crate::kernel32::set_last_error(ERROR_INVALID_OPERATION);
@@ -708,30 +748,28 @@ pub fn InternetSetCookieW(
     }
 
     let mut jar = cookies();
-    if expired {
-        jar.retain(|c| {
-            !(c.domain.eq_ignore_ascii_case(&domain)
-                && c.path.eq_ignore_ascii_case(&path)
-                && c.name == name)
-        });
-        return true;
-    }
-    if let Some(entry) = jar.iter_mut().find(|c| {
+    // Cookies are the same cookie when domain, path and name agree, names without case.
+    let same = |c: &CookieEntry| {
         c.domain.eq_ignore_ascii_case(&domain)
             && c.path.eq_ignore_ascii_case(&path)
-            && c.name == name
-    }) {
-        entry.value = value;
-        entry.secure = secure;
-    } else {
-        jar.push(CookieEntry {
-            domain,
-            path,
-            name,
-            value,
-            secure,
-        });
+            && c.name.eq_ignore_ascii_case(&name)
+    };
+    if delete {
+        jar.retain(|c| !same(c));
+        return true;
     }
+    // Setting a cookie again moves it to the end of the jar.
+    if let Some(at) = jar.iter().position(&same) {
+        jar.remove(at);
+    }
+    jar.push(CookieEntry {
+        domain,
+        path,
+        name,
+        value,
+        secure,
+        expires,
+    });
     true
 }
 
@@ -767,7 +805,9 @@ pub fn InternetGetCookieW(
         }
     };
     let joined: String = {
-        let jar = cookies();
+        let mut jar = cookies();
+        // A cookie whose date has passed since it was set is gone.
+        drop_expired(&mut jar, now_secs());
         let mut parts = Vec::new();
         for c in jar.iter() {
             if (!c.secure || is_https)

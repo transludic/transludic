@@ -1,4 +1,11 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// RoundRect, Arc follow Wine's dlls/win32u/dibdrv/graphics.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/win32u/dibdrv/graphics.c:
+//   Copyright 2011 Huw Davies
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! GDI vector shape primitives: Polyline, PolyPolyline, RoundRect, and Arc.
 // provenance-default: wine-informed dlls/win32u/painting.c NtGdiPolyPolyDraw, NtGdiRoundRect, NtGdiArcInternal; dlls/win32u/dibdrv/graphics.c dibdrv_PolyPolyline, dibdrv_RoundRect, dibdrv_Arc
 
@@ -316,6 +323,7 @@ pub fn PolyPolyline(ctx: &mut Context, hdc: HDC, apt: u32, asz: u32, csz: u32) -
 /// RoundRect: fills and outlines a rectangle with elliptical corners `(width, height)` using the
 /// DC's current brush and pen under ROP2 and clip region, updating bounds.
 // Wine: dlls/win32u/painting.c NtGdiRoundRect -> dlls/win32u/dibdrv/graphics.c dibdrv_RoundRect
+// provenance: wine-port dlls/win32u/dibdrv/graphics.c dibdrv_RoundRect (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn RoundRect(
     ctx: &mut Context,
@@ -519,6 +527,7 @@ pub fn RoundRect(
 /// through `(x1, y1)` and `(x2, y2)` in the DC's arc direction (`AD_COUNTERCLOCKWISE` or
 /// `AD_CLOCKWISE`), updating bounds.
 // Wine: dlls/win32u/painting.c NtGdiArcInternal -> dlls/win32u/dibdrv/graphics.c dibdrv_Arc
+// provenance: wine-port dlls/win32u/dibdrv/graphics.c dibdrv_Arc (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn Arc(
     ctx: &mut Context,

@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// redraw follows Wine's dlls/win32u/dce.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/win32u/dce.c:
+//   Copyright 1993, 1994, 1995, 2001, 2004, 2005, 2008 Alexandre Julliard
+//   Copyright 1996, 1997, 1999 Alex Korobka
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Update regions and WM_PAINT for every window, as Wine keeps them: the server's per-window
 //! update region and paint flags (server/window.c redraw_window, get_update_region,
 //! find_window_to_repaint) and win32u's painting calls on them (dlls/win32u/dce.c
@@ -358,6 +367,7 @@ fn subtree(hwnd: u32) -> Vec<u32> {
 /// desktop, whose children are every top-level window; an invalid one is FALSE with
 /// ERROR_INVALID_WINDOW_HANDLE. A rect is ordered first (order_rect), and an empty one changes
 /// nothing; a valid GDI region applies each of its rectangles (empty region changes nothing).
+// provenance: wine-port dlls/win32u/dce.c NtUserRedrawWindow (LGPL-2.1-or-later)
 pub fn redraw(ctx: &mut Context, hwnd: u32, rect: Option<RECT>, hrgn: u32, flags: u32) -> bool {
     let desktop = hwnd == 0 || hwnd == super::DESKTOP_HWND;
     if !desktop && !super::wnd::is_window(hwnd) {

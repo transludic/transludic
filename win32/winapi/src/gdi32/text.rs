@@ -4,6 +4,13 @@
 // Wine 12.0-rc1 dlls/win32u/font.c:
 //   Copyright 1993 Alexandre Julliard
 //   Copyright 2002,2003 Shachar Shemesh
+// Wine 12.0-rc1 dlls/gdi32/text.c:
+//   Copyright 1993 Alexandre Julliard
+//   Copyright 1997 Alex Korobka
+//   Copyright 2002,2003 Shachar Shemesh
+//   Copyright 2007 Maarten Lankhorst
+//   Copyright 2010 CodeWeavers, Aric Stewart
+//   -- Copyright (C) 1999-2005, ASMUS, Inc.
 // The parts derived from Wine are under the GNU Lesser General Public License,
 // version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
@@ -1118,6 +1125,7 @@ pub fn GetTextExtentPointA(ctx: &mut Context, hdc: HDC, lpString: u32, c: i32, p
 
 /// Wine: dlls/gdi32/text.c GdiGetCharDimensions: fills optional TEXTMETRICW and height,
 /// measures the 52-letter Latin alphabet, and returns `(sz.cx / 26 + 1) / 2` (0 on bad DC).
+// provenance: wine-port dlls/gdi32/text.c GdiGetCharDimensions (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn GdiGetCharDimensions(ctx: &mut Context, hdc: HDC, lptm: u32, height: u32) -> i32 {
     if lptm != 0 && !GetTextMetricsW(ctx, hdc, lptm) {

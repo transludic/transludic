@@ -87,51 +87,46 @@ fn struct_members_and_past_the_end() {
             vec![405, 406, 407, 408]
         ]
     );
-    // Past the effect's last value: what fits is written. Microsoft wraps the rest into sm,
-    // its storage's next (GetValue(sm) 503 5 9 13 504 ...: sm.mm's column 0 rows 0-1); ours
-    // drops it (logged as faked), so sm stays. Known divergence, issue 1238: when the sm
-    // assert fails the divergence is gone, assert Microsoft's sm instead.
+    // Past c: Microsoft's value image goes on into sm, the first struct (GetValue(sm) 503 5 9 13
+    // 504 6 10 14 ...: sm.mm's column 0 rows 0 and 1, the rest as before).
     raw(&mut e, "c", 501, 8, 16);
     let [sm_now, sa_now, a_now, b_now, c_now] = all(&e);
     assert_eq!(
         (sa_now, a_now, b_now, c_now),
         (sa, a, b, vec![405, 406, 501, 502])
     );
-    assert_eq!(sm_now, sm, "issue 1238 changed");
-    assert_ne!(sm_now.get(..4), Some(&[503, 5, 9, 13][..]));
+    #[rustfmt::skip]
+    let sm_after = [503, 5, 9, 13, 504, 6, 10, 14, 3, 7, 11, 15, 4, 8, 12, 16, 17, 18, 19, 20];
+    assert_eq!(sm_now, sm_after);
 }
 
-/// An oversize write into the last parameter. Ours writes c's own bytes and drops the rest: the
-/// storage after c (annotations, state values) is left alone by policy, and sm too, where
-/// Microsoft wraps c's excess (the probe's SetRawValue(c,8,16): sm.mm's floats 0 and 4 become
-/// 503 and 504). Known divergence, issue 1238.
+/// An oversize write from c through the structs after it: c, sm and sa in the value image
+/// (the probe's "SetRawValue(c,0,400)" on this effect: c 1001..1004, sm.mm 1005..1020, sm.v
+/// 1021..1024, sa 1025..1064); the rest of the 400 bytes isn't written (a faked! logs it).
 #[test]
-fn oversize_write_leaves_the_rest_of_storage() {
+fn oversize_write_runs_through_the_structs() {
     let mut e = Effect::parse(RAW_FX).unwrap();
     let c = p(&e, "c");
-    let c_end = e.params[c].data + e.params[c].bytes as usize;
-    let before = e.values.clone();
-    let (sa, a, b) = (value(&e, "sa"), value(&e, "a"), value(&e, "b"));
-    let sm = value(&e, "sm");
     assert_eq!(
-        e.raw_room(c, 0, 4096).unwrap(),
-        (16, Some(super::values::RawStop::End))
+        e.raw_room(c, 0, 400).unwrap(),
+        (16 + 80 + 160, Some(super::values::RawStop::End))
     );
-    let data: Vec<u8> = (0..1024u32)
-        .flat_map(|v| (v as f32).to_le_bytes())
-        .collect();
-    e.set_raw_value(c, &data, 0).unwrap();
-    assert_eq!(value(&e, "c"), vec![0, 1, 2, 3]);
-    assert_eq!(e.values.get(c_end..), before.get(c_end..));
-    // sa, a and b unchanged: our policy (Microsoft likely wraps through them as well; unprobed
-    // for this write: issue 1238).
+    raw(&mut e, "c", 1001, 0, 400);
+    assert_eq!(value(&e, "c"), vec![1001, 1002, 1003, 1004]);
+    let mm = |b: u32| t(b);
     assert_eq!(
-        (value(&e, "sa"), value(&e, "a"), value(&e, "b")),
-        (sa, a, b)
+        value(&e, "sm"),
+        [mm(1005), vec![1021, 1022, 1023, 1024]].concat()
     );
-    // The probe's write: c gets 501 502, Microsoft's sm gets 503 and 504.
-    raw(&mut e, "c", 501, 8, 16);
-    let sm_now = value(&e, "sm");
-    assert_eq!(sm_now, sm, "issue 1238 changed");
-    assert_ne!((sm_now.first(), sm_now.get(4)), (Some(&503), Some(&504)));
+    assert_eq!(
+        value(&e, "sa"),
+        [
+            mm(1025),
+            vec![1041, 1042, 1043, 1044],
+            mm(1045),
+            vec![1061, 1062, 1063, 1064]
+        ]
+        .concat()
+    );
+    assert_eq!((value(&e, "a"), value(&e, "b")), (vec![0; 16], vec![0; 4]));
 }

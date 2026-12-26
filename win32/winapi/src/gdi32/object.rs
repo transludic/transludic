@@ -1,4 +1,11 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// select_object follows Wine's dlls/win32u/bitmap.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/win32u/bitmap.c:
+//   Copyright 1993 Alexandre Julliard
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // default_palette, get_object_bitmaps_as_wine restate Wine's test data (found by the provenance
 // review, issue 628 follow-up); the rest is this project's.
 // Wine 12.0-rc1 dlls/gdi32/objects.c:
@@ -550,6 +557,7 @@ pub fn SelectObject(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
     prev
 }
 
+// provenance: wine-port dlls/win32u/bitmap.c NtGdiSelectBitmap (LGPL-2.1-or-later)
 fn select_object(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
     // Wine: dlls/gdi32/objects.c SelectObject: an unknown DC is NULL with ERROR_INVALID_HANDLE
     // (gdi32/dc.c get_dc_attr); an unknown object selects nothing (NULL).

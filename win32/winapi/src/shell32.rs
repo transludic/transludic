@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// sh_get_file_info follows Wine's dlls/shell32/shell32_main.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/shell32/shell32_main.c:
+//   Copyright 1998 Marcus Meissner
+//   Copyright 1998 Juergen Schmied (jsch)  *  <juergen.schmied@metronet.de>
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
@@ -288,6 +297,7 @@ fn write_fixed_str(mem: &mut runtime::Memory, addr: u32, cap_chars: usize, text:
 
 /// Shared implementation of SHGetFileInfoA and SHGetFileInfoW.
 // Wine: dlls/shell32/shell32_main.c SHGetFileInfoW, SHGetFileInfoA
+// provenance: wine-port dlls/shell32/shell32_main.c SHGetFileInfoW (LGPL-2.1-or-later)
 fn sh_get_file_info(
     ctx: &mut Context,
     psz_path: u32,

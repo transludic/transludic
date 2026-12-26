@@ -2,11 +2,11 @@
 path = "win32/winapi_misc/src/wininet/url_wine.rs"
 class = "wine-port"
 scope = "file"
-functions = ["parse_port", "default_port", "classify_file_url", "strip_localhost_prefix", "file_url_to_dos_path", "crack_file_url_dos_path", "write_component", "InternetCrackUrlW", "keeps_backslashes", "is_opaque_scheme", "is_path_sep", "split_scheme_prefix", "split_at_extra", "parse_file_target", "parse_url_for_canonicalize", "path_starts_with_dot_segment", "normalize_path_segments", "canonicalize_url_structure"]
+functions = ["parse_port", "default_port", "classify_file_url", "strip_localhost_prefix", "file_url_to_dos_path", "crack_file_url_dos_path", "write_component", "InternetCrackUrlW"]
 licence = "LGPL-2.1-or-later"
-upstream = ["wine-12.0-rc1 dlls/kernelbase/path.c PathCreateFromUrlW, rewrite_url", "wine-12.0-rc1 dlls/wininet/internet.c set_url_component, InternetCrackUrlW"]
+upstream = ["wine-12.0-rc1 dlls/kernelbase/path.c PathCreateFromUrlW", "wine-12.0-rc1 dlls/wininet/internet.c set_url_component, InternetCrackUrlW"]
 introduced_by = []
 found_by = "review"
 status = "tainted"
 replaced_by = {}
-note = "WinINet URL cracking, file: DOS/UNC path conversion, and structural URL canonicalization ported from Wine, isolated in its own LGPL module"
+note = "WinINet URL cracking and file: DOS/UNC path conversion ported from Wine, isolated in its own LGPL module"
