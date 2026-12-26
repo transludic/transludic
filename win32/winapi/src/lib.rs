@@ -65,6 +65,7 @@ pub mod dsound_propset;
 pub mod dxdiagn;
 pub mod faked;
 pub mod fxhash;
+pub mod gamma;
 pub mod gdi32;
 pub mod gil;
 pub mod gl;
@@ -244,6 +245,8 @@ pub const NO_GUEST_WRITE: &[&str] = &["winmm::timeGetTime", "kernel32::GetTickCo
 mod no_guest_write_tests;
 #[cfg(test)]
 mod tests_do_nothing_logged;
+#[cfg(test)]
+mod tests_gamma_ramp;
 
 /// What a builtin's body is (`EXPORT_KINDS`; the `<func>_STUB` constant `#[dllexport]` emits
 /// beside each function, see win32-derive's `stub_kind`).

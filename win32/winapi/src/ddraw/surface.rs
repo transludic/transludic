@@ -2150,9 +2150,11 @@ fn delete_attached_surface_inner(ctx: &mut Context, this: u32, attach: u32) -> D
     DD::OK
 }
 
-/// IDirectDrawGammaControl::GetGammaRamp. Wine: dlls/ddraw/surface.c
-/// ddraw_gamma_control_GetGammaRamp: NULL is DDERR_INVALIDPARAMS; a primary's ramp is the
-/// device's (the identity until SetGammaRamp), another surface's isn't written (an ERR there).
+/// IDirectDrawGammaControl::GetGammaRamp: the ramp of a primary surface, which is its DirectDraw
+/// object's (gamma.rs; the identity until SetGammaRamp). NULL is DDERR_INVALIDPARAMS; another
+/// surface has none to give (DD_OK, nothing written).
+/// https://learn.microsoft.com/en-us/windows/win32/api/ddraw/nf-ddraw-idirectdrawgammacontrol-getgammaramp
+// Header: ddraw.h
 pub fn get_gamma_ramp(ctx: &mut Context, this: u32, ramp: u32) -> DD {
     let (s, _) = surf!("GetGammaRamp", this);
     if ramp == 0 {
@@ -2162,44 +2164,33 @@ pub fn get_gamma_ramp(ctx: &mut Context, this: u32, ramp: u32) -> DD {
     if !caps_has(&s, DDSCAPS::PRIMARYSURFACE) {
         return DD::OK;
     }
-    let words: Vec<u16> = match &s.gamma {
-        Some(g) => g.clone(),
-        None => (0..3)
-            .flat_map(|_| (0..=255u8).map(|v| u16::from_le_bytes([v, v])))
-            .collect(),
-    };
-    if !crate::guest::write_bytes(&mut ctx.memory, ramp, words.as_bytes()) {
+    let words = crate::gamma::get(crate::gamma::Owner::Ddraw(s.ddraw_generation));
+    if !crate::gamma::write(&mut ctx.memory, ramp, &words) {
         crate::guest::bad_pointer("IDirectDrawGammaControl::GetGammaRamp", ramp);
         return DD::ERR_INVALIDPARAMS;
     }
     DD::OK
 }
 
-/// IDirectDrawGammaControl::SetGammaRamp. Wine: dlls/ddraw/surface.c
-/// ddraw_gamma_control_SetGammaRamp: NULL is DDERR_INVALIDPARAMS; a primary's ramp becomes the
-/// device's (kept and answered; the screen doesn't apply it here, faked); another surface's is
-/// ignored (an ERR there).
+/// IDirectDrawGammaControl::SetGammaRamp: "Sets the red, green, and blue gamma ramps for the
+/// primary surface", in force while its DirectDraw object has exclusive mode (gamma.rs). NULL is
+/// DDERR_INVALIDPARAMS; another surface's is ignored (DD_OK).
+/// https://learn.microsoft.com/en-us/windows/win32/api/ddraw/nf-ddraw-idirectdrawgammacontrol-setgammaramp
+// Header: ddraw.h
 pub fn set_gamma_ramp(ctx: &mut Context, this: u32, ramp: u32) -> DD {
     let (s, _) = surf!("SetGammaRamp", this);
     if ramp == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
-    if !caps_has(&s.borrow(), DDSCAPS::PRIMARYSURFACE) {
+    let s = s.borrow();
+    if !caps_has(&s, DDSCAPS::PRIMARYSURFACE) {
         return DD::OK;
     }
-    let Some(bytes) = crate::guest::bytes(&ctx.memory, ramp, 1536) else {
+    let Some(words) = crate::gamma::read(&ctx.memory, ramp) else {
         crate::guest::bad_pointer("IDirectDrawGammaControl::SetGammaRamp", ramp);
         return DD::ERR_INVALIDPARAMS;
     };
-    let words = bytes
-        .chunks_exact(2)
-        .map(|w| w.try_into().map_or(0, u16::from_le_bytes))
-        .collect();
-    crate::faked::faked!(
-        "ddraw",
-        "SetGammaRamp: the ramp is kept but the screen doesn't apply it"
-    );
-    s.borrow_mut().gamma = Some(words);
+    crate::gamma::set(crate::gamma::Owner::Ddraw(s.ddraw_generation), words);
     DD::OK
 }
 

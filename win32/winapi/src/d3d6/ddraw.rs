@@ -275,6 +275,7 @@ fn ddraw_release(ctx: &mut Context, this: u32) -> u32 {
         st.more_ddraws.retain(|&o| o != obj);
         let exclusive = if st.exclusive_owner == obj || st.exclusive_owner == 0 {
             st.exclusive_owner = 0;
+            crate::gamma::forget(crate::gamma::Owner::Ddraw6);
             st.exclusive_window.take()
         } else {
             None
@@ -346,6 +347,7 @@ fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u
             st.device_lost = false; // Wine: ddraw_set_cooperative_level, NOT_RESTORED
         }
         st.exclusive_owner = if new.is_some() { obj } else { 0 };
+        crate::gamma::set_fullscreen(crate::gamma::Owner::Ddraw6, new.is_some());
         std::mem::replace(&mut st.exclusive_window, new)
     };
     if old.is_some() && new.is_none() && flags & DDSCL_FULLSCREEN == 0 {
@@ -2496,8 +2498,9 @@ pub mod IDirectDrawClipper {
     }
 }
 
-/// IDirectDrawGammaControl: 5 methods. The ramp is kept (and logged); the renderer doesn't
-/// apply it yet.
+/// IDirectDrawGammaControl: 5 methods. One ramp for the screen, in force while an object has
+/// exclusive mode (gamma.rs).
+/// https://learn.microsoft.com/en-us/windows/win32/api/ddraw/nn-ddraw-idirectdrawgammacontrol
 pub mod IDirectDrawGammaControl {
     use super::*;
 
@@ -2545,35 +2548,28 @@ pub mod IDirectDrawGammaControl {
     }
 
     /// HRESULT (DWORD flags; DDGAMMARAMP *gamma_ramp)
+    // Header: ddraw.h
     #[win32_derive::dllexport]
     pub fn GetGammaRamp(ctx: &mut Context, _this: u32, _flags: u32, gamma_ramp: u32) -> u32 {
         note("IDirectDrawGammaControl::GetGammaRamp");
-        let ramp = lock().ramp.clone();
-        for i in 0..768u32 {
-            let v = match &ramp {
-                Some(r) => r[i as usize],
-                None => ((i % 256) * 257) as u16,
-            };
-            ctx.memory.write::<u16>(gamma_ramp + 2 * i, v);
+        let ramp = crate::gamma::get(crate::gamma::Owner::Ddraw6);
+        if !crate::gamma::write(&mut ctx.memory, gamma_ramp, &ramp) {
+            crate::guest::bad_pointer("IDirectDrawGammaControl::GetGammaRamp", gamma_ramp);
+            return DDERR_INVALIDPARAMS;
         }
         DD_OK
     }
 
     /// HRESULT (DWORD flags; DDGAMMARAMP *gamma_ramp)
+    // Header: ddraw.h
     #[win32_derive::dllexport]
     pub fn SetGammaRamp(ctx: &mut Context, _this: u32, _flags: u32, gamma_ramp: u32) -> u32 {
         note("IDirectDrawGammaControl::SetGammaRamp");
-        let ramp: Vec<u16> = (0..768u32)
-            .map(|i| ctx.memory.read::<u16>(gamma_ramp + 2 * i))
-            .collect();
-        log::info!(
-            "d3d6: SetGammaRamp: red {} {} {} {}",
-            ramp[0],
-            ramp[64],
-            ramp[128],
-            ramp[255]
-        );
-        lock().ramp = Some(ramp);
+        let Some(ramp) = crate::gamma::read(&ctx.memory, gamma_ramp) else {
+            crate::guest::bad_pointer("IDirectDrawGammaControl::SetGammaRamp", gamma_ramp);
+            return DDERR_INVALIDPARAMS;
+        };
+        crate::gamma::set(crate::gamma::Owner::Ddraw6, ramp);
         DD_OK
     }
 }

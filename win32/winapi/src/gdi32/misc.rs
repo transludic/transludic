@@ -153,6 +153,7 @@ pub enum GetDeviceCapsArg {
     DESKTOPVERTRES = 117,
     DESKTOPHORZRES = 118,
     BLTALIGNMENT = 119,
+    COLORMGMTCAPS = 121,
 }
 
 // provenance: wine-data dlls/win32u/driver.c nulldrv_GetDeviceCaps (the constants) (LGPL-2.1-or-later)
@@ -160,7 +161,7 @@ pub enum GetDeviceCapsArg {
 #[win32_derive::dllexport]
 pub fn GetDeviceCaps(_ctx: &mut Context, hdc: HDC, index: Result<GetDeviceCapsArg, u32>) -> i32 {
     // Wine: dlls/win32u/dc.c NtGdiGetDeviceCaps (the display driver's answers, nulldrv_GetDeviceCaps).
-    // An index not in the enum (SHADEBLENDCAPS 120, COLORMGMTCAPS 121, a garbage one): 0, as
+    // An index not in the enum (SHADEBLENDCAPS 120, a garbage one): 0, as
     // for the known ones not answered.
     if super::lock().dcs.get(hdc).is_none() {
         // (get_dc_ptr: an unknown DC is 0, ERROR_INVALID_HANDLE)
@@ -236,6 +237,8 @@ pub(crate) fn device_caps(index: GetDeviceCapsArg) -> i32 {
         // PC_POLYGON | PC_RECTANGLE | PC_WINDPOLYGON | PC_SCANLINE | PC_WIDE | PC_STYLED |
         // PC_WIDESTYLED | PC_INTERIORS
         POLYGONALCAPS => 255,
+        // CM_GAMMA_RAMP: SetDeviceGammaRamp works (Microsoft: GetDeviceCaps).
+        COLORMGMTCAPS => 2,
         _ => {
             log::warn!("GetDeviceCaps({index:?}): 0");
             0

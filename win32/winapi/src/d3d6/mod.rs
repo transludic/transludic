@@ -421,8 +421,6 @@ pub struct State {
     pub map_blend: Option<u32>,
     /// D3DRENDERSTATE_TEXTUREHANDLE.
     pub texture_handle: u32,
-    /// The gamma ramp (3 x 256 WORDs), if the program set one.
-    pub ramp: Option<Vec<u16>>,
     /// The d3d9 device state is initialized (`ensure_device`).
     pub device_ready: bool,
     /// Render targets' guest pixels as of their last Unlock (see Shadow): Unlock uploads only

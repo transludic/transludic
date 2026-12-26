@@ -407,6 +407,18 @@ impl Host {
         self.chan.lock().unwrap().send_async("guest_top", args);
     }
 
+    /// The display's gamma ramp from now on (gamma.rs; None: levels shown as they are): the page
+    /// (web/gamma.ts) looks the finished frame up in it as it draws the canvas, the frame already
+    /// shown too.
+    pub fn set_gamma(&self, lut: Option<host::Lut>) {
+        // (A copy: the page can't be handed a view of this memory for a call it answers later.)
+        let table = lut.map_or(JsValue::UNDEFINED, |lut| {
+            js_sys::Uint8Array::from(lut.bytes()).into()
+        });
+        let args = js_sys::Array::of1(&table);
+        self.chan.lock().unwrap().send_async("set_gamma", args);
+    }
+
     /// The program's heartbeat count (host::heartbeat): the page's telemetry reads it.
     pub fn heartbeat_counter(&self, count: &'static AtomicU32) {
         let args = js_sys::Array::of1(&JsValue::from(count.as_ptr() as u32));

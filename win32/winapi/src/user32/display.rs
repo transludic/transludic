@@ -94,6 +94,7 @@ pub fn set_mode(mode: Option<(u32, u32, u32)>) -> bool {
     if changed {
         // Wine: server/window.c: the desktop's resize resets the cursor clip rect.
         super::cursor_clip::reset_clip_cursor();
+        crate::gamma::mode_changed();
     }
     changed
 }

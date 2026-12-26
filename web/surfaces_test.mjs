@@ -20,6 +20,7 @@ const ts = async (name) => {
 };
 await ts("surfaces");
 await ts("present");
+await ts("gamma"); // present.ts: the gamma ramp (gamma.ts)
 writeFileSync(join(dir, "gpuloss.js"), "export function watchRestore() {} export function verifyWebGL() { return { ok: true }; }\n");
 writeFileSync(join(dir, "screen.js"), 'export const SCALE = "sharp"; export function fit() { return [0, 0, 1, 1]; } export function setGameSize() {}\n');
 writeFileSync(join(dir, "scalers.js"), "export const vertex = ''; export const sharp = '';\n");

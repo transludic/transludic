@@ -198,6 +198,7 @@ pub fn set_device_window(device: u32, window: Option<u32>) {
         None => {
             devices.remove(&device);
             set_device_fullscreen(device, false);
+            crate::gamma::forget(crate::gamma::Owner::Direct3d(device));
         }
     }
 }
@@ -216,6 +217,7 @@ pub fn set_device_fullscreen(device: u32, fullscreen: bool) {
     } else {
         let _ = FULLSCREEN_DEVICE.compare_exchange(device, 0, Relaxed, Relaxed);
     }
+    crate::gamma::set_fullscreen(crate::gamma::Owner::Direct3d(device), fullscreen);
 }
 
 /// A DirectDraw primary surface shows on the host window (see Window::flush).

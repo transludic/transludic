@@ -1,6 +1,10 @@
 //! Implementation of host interfaces using SDL.
 
-use std::{ffi::CString, mem::MaybeUninit};
+use std::{
+    ffi::CString,
+    mem::MaybeUninit,
+    sync::{Mutex, PoisonError},
+};
 
 use sdl3_sys as sdl;
 
@@ -351,6 +355,87 @@ impl MainThread {
     }
 }
 
+/// The gamma ramp in force (gamma.rs), looked up as a frame is shown.
+static GAMMA: Mutex<Option<host::Lut>> = Mutex::new(None);
+
+/// The renderer and texture last shown, for a ramp set while the program draws nothing new.
+/// Neither is ever destroyed (`Surface`, `Window`), and only SDL's thread uses them.
+struct Shown(
+    *mut sdl::render::SDL_Renderer,
+    *mut sdl::render::SDL_Texture,
+);
+unsafe impl Send for Shown {}
+static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
+
+/// Draw `texture` as `renderer`'s next frame, through the gamma ramp if there is one, and show it.
+unsafe fn show(renderer: *mut sdl::render::SDL_Renderer, texture: *mut sdl::render::SDL_Texture) {
+    unsafe {
+        // Ignore any alpha in the input when doing the final render copy.
+        check(sdl::render::SDL_SetTextureBlendMode(
+            texture,
+            sdl::blendmode::SDL_BlendMode::NONE,
+        ));
+        check(sdl::render::SDL_RenderTexture(
+            renderer,
+            texture,
+            std::ptr::null(),
+            std::ptr::null(),
+        ));
+        let gamma = GAMMA.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(lut) = gamma {
+            tone(renderer, &lut);
+        }
+        check(sdl::render::SDL_RenderPresent(renderer));
+    }
+}
+
+/// `renderer`'s drawn frame through `lut`: SDL has no gamma ramp of its own (SDL 3 dropped
+/// SDL_SetWindowGammaRamp), so its pixels are read back, looked up and drawn again.
+unsafe fn tone(renderer: *mut sdl::render::SDL_Renderer, lut: &host::Lut) {
+    unsafe {
+        let frame = read_frame(renderer);
+        if frame.is_null() {
+            return;
+        }
+        lut.apply(std::slice::from_raw_parts_mut(
+            (*frame).pixels as *mut u8,
+            (*frame).pitch as usize * (*frame).h as usize,
+        ));
+        let texture = check_ptr(sdl::render::SDL_CreateTextureFromSurface(renderer, frame));
+        sdl::surface::SDL_DestroySurface(frame);
+        check(sdl::render::SDL_SetTextureBlendMode(
+            texture,
+            sdl::blendmode::SDL_BlendMode::NONE,
+        ));
+        check(sdl::render::SDL_RenderTexture(
+            renderer,
+            texture,
+            std::ptr::null(),
+            std::ptr::null(),
+        ));
+        sdl::render::SDL_DestroyTexture(texture);
+    }
+}
+
+/// `renderer`'s frame as an RGBA surface, the caller's to destroy; null (logged) if it can't be
+/// read.
+unsafe fn read_frame(renderer: *mut sdl::render::SDL_Renderer) -> *mut sdl::surface::SDL_Surface {
+    unsafe {
+        let read = sdl::render::SDL_RenderReadPixels(renderer, std::ptr::null());
+        let frame = if read.is_null() {
+            read
+        } else {
+            sdl::surface::SDL_ConvertSurface(read, sdl::pixels::SDL_PIXELFORMAT_ABGR8888)
+        };
+        sdl::surface::SDL_DestroySurface(read); // (nothing for null)
+        if frame.is_null() {
+            let err = std::ffi::CStr::from_ptr(sdl::error::SDL_GetError()).to_string_lossy();
+            log::warn!("the window's frame can't be read back (no gamma ramp on it): {err}");
+        }
+        frame
+    }
+}
+
 pub struct Surface {
     /// null when running in headless mode
     texture: *mut sdl::render::SDL_Texture,
@@ -451,19 +536,10 @@ impl Window {
             // ));
             // check(sdl::render::SDL_RenderClear(self.renderer));
 
-            // Ignore any alpha in the input when doing the final render copy.
-            check(sdl::render::SDL_SetTextureBlendMode(
-                surface.texture,
-                sdl::blendmode::SDL_BlendMode::NONE,
-            ));
-            check(sdl::render::SDL_RenderTexture(
-                self.renderer,
-                surface.texture,
-                std::ptr::null(),
-                std::ptr::null(),
-            ));
-            check(sdl::render::SDL_RenderPresent(self.renderer));
+            show(self.renderer, surface.texture);
         }
+        *SHOWN.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(Shown(self.renderer, surface.texture));
     }
 }
 
@@ -599,6 +675,47 @@ impl Host {
         self.main_thread.get().create_window(title, width, height)
     }
 
+    /// The display's gamma ramp from now on (gamma.rs; None: levels shown as they are). The frame
+    /// already shown is shown again through it, except from a thread other than SDL's: the next
+    /// frame has it then.
+    pub fn set_gamma(&self, lut: Option<host::Lut>) {
+        *GAMMA.lock().unwrap_or_else(PoisonError::into_inner) = lut;
+        if !self.main_thread.is_current() {
+            return;
+        }
+        let shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(Shown(renderer, texture)) = *shown {
+            unsafe { show(renderer, texture) };
+        }
+    }
+
+    /// The window's last frame as shown: its size and RGBA pixels (None: headless, or nothing
+    /// shown yet). For tests, on SDL's software renderer, which keeps a frame after presenting it.
+    pub fn shown_pixels(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.main_thread.get();
+        let shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
+        let Shown(renderer, _) = (*shown).as_ref()?;
+        unsafe {
+            let frame = read_frame(*renderer);
+            if frame.is_null() {
+                return None;
+            }
+            let (w, h, pitch) = (
+                (*frame).w as usize,
+                (*frame).h as usize,
+                (*frame).pitch as usize,
+            );
+            let bytes = std::slice::from_raw_parts((*frame).pixels as *const u8, pitch * h);
+            let rgba = bytes
+                .chunks(pitch)
+                .flat_map(|row| &row[..w * 4])
+                .copied()
+                .collect();
+            sdl::surface::SDL_DestroySurface(frame);
+            Some((w as u32, h as u32, rgba))
+        }
+    }
+
     pub fn create_audio_stream(&self, spec: host::AudioSpec) -> AudioStream {
         // Under the virtual clock the stream drains by that clock, as a missing device's does:
         // a real device would drain by the wall clock, feeding it back into the program's timing
@@ -723,3 +840,7 @@ mod tests_ticker;
 #[cfg(test)]
 #[path = "sdl_tests_elsewhere.rs"]
 mod tests_elsewhere;
+
+#[cfg(test)]
+#[path = "sdl_tests_gamma.rs"]
+mod tests_gamma;
