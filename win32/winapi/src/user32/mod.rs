@@ -53,6 +53,8 @@ mod tests_fullscreen;
 #[cfg(test)]
 mod tests_gamma_objects;
 #[cfg(test)]
+mod tests_gamma_owners;
+#[cfg(test)]
 mod tests_gamma_ramp;
 #[cfg(test)]
 mod tests_registry_mode;

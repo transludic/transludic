@@ -23,8 +23,8 @@ pub enum Owner {
     Direct3d(u32),
     /// A DirectDraw object of the ddraw module (its generation).
     Ddraw(u64),
-    /// The d3d6 module's DirectDraw, whose objects share one screen.
-    Ddraw6,
+    /// A DirectDraw object of the d3d6 module (d3d6/ddraw.rs object_of's pointer).
+    Ddraw6(u32),
 }
 
 struct State {
@@ -68,8 +68,10 @@ fn change(f: impl FnOnce(&mut State)) {
     f(&mut st);
     let lut = st.in_force().and_then(host::Lut::new);
     if lut != st.shown {
-        // (With the lock held, so two threads' changes reach the host in order; the host calls
-        // nothing of the program's.)
+        // (With the lock held, so `shown` is what the host was sent last; the host calls nothing
+        // of the program's. In the browser each worker posts to the page on its own port, and the
+        // page may take two workers' ramps in the other order: which of two threads' ramps set
+        // at the same moment stays is open there, as it is on Windows.)
         host::host().set_gamma(lut.clone());
         st.shown = lut;
     }
