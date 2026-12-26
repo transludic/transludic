@@ -1,11 +1,15 @@
 //! What the analyses refuse or guess: `<out>/refused.tsv`, written with TC_DATAFLOW_STATS set
 //! (deusex-web issue 3010; doc/tcir-refusals/refusals.py reads it). One row per function
 //!
-//!     func  <entry>  <instructions>  <blocks>  <ir|rust>
+//! ```text
+//! func  <entry>  <instructions>  <blocks>  <ir|rust>
+//! ```
 //!
 //! and one per function, analysis, reason and address (the first of each reason)
 //!
-//!     why   <entry>  <analysis>      <reason>  <address or ->
+//! ```text
+//! why   <entry>  <analysis>      <reason>  <address or ->
+//! ```
 //!
 //! A split function's chunks count as one function, but for the lowering, which each chunk
 //! passes or fails on its own (`func` rows then name the chunk and its function).
@@ -18,11 +22,15 @@
 //! `<out>/x87calls.tsv`, to find guesses that are wrong: what each function does to the x87 stack
 //! as its code says (`Net`),
 //!
-//!     net   <entry>  <effect or ?>  <firm|guess>  <where its paths disagree, or ->
+//! ```text
+//! net   <entry>  <effect or ?>  <firm|guess>  <where its paths disagree, or ->
+//! ```
 //!
 //! firm if no guess is in it, and what follows each call suggests (`returns_float`):
 //!
-//!     call  <entry>  <address>  <callee, import's name or ->  <1 a float, 0 none>  <guess|known>
+//! ```text
+//! call  <entry>  <address>  <callee, import's name or ->  <1 a float, 0 none>  <guess|known>
+//! ```
 //!
 //! `guess` where FpuDepth goes by it.
 
