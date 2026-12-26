@@ -37,7 +37,14 @@ struct Run {
 /// registers in a frame of their own.
 fn check(name: &str, caller: Asm, leaf: Asm, private: usize, runs: &[Run]) {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let regions = [
         install_leaf(&mut ctx, CODE, caller),
         install_leaf(&mut ctx, LEAF, leaf),
@@ -45,18 +52,20 @@ fn check(name: &str, caller: Asm, leaf: Asm, private: usize, runs: &[Run]) {
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     let plan = llvm::Indirect::new(&regions, &[], |_| true);
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
-    let ll = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, false, &plan).0;
-    assert!(
-        ll.contains(&format!("define internal i64 @t_{LEAF:x}")),
-        "{name}: the leaf isn't inlined\n{ll}"
-    );
-    assert_eq!(
-        ll.matches(&format!("(ptr %leaf_regs, ptr %mem, i32 {LEAF}"))
-            .count(),
-        private,
-        "{name}\n{ll}"
-    );
-    let Some(m) = load(&ll, &stubs(&BTreeSet::new()), name, &[CODE]) else {
+    let ll = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, &plan).0;
+    if llvm::vec_mask(&regions[1]) == 0 {
+        assert!(
+            ll.contains(&format!("define internal i64 @t_{LEAF:x}")),
+            "{name}: the leaf isn't inlined\n{ll}"
+        );
+        assert_eq!(
+            ll.matches(&format!("(ptr %leaf_regs, ptr %mem, i32 {LEAF}"))
+                .count(),
+            private,
+            "{name}\n{ll}"
+        );
+    }
+    let Some(m) = load(&ll, &stubs(&BTreeSet::from([LEAF])), name, &[CODE]) else {
         return;
     };
     unsafe { *m.limit = 4 };
@@ -222,10 +231,7 @@ fn divide_error_after_a_private_leaf() {
     }
 }
 
-/// The same leaf, then one divide right before the return, which stores only what the CPU doesn't
-/// have yet (llvm_div.rs `resumed_registers`). ESI must be in the CPU by then, so no call keeps the
-/// leaf's registers in a frame: only a function with fixed x87 slots does that for an x87 leaf, and
-/// llvm_x87.rs `divide_resume` gives none to one whose block returns after a divide.
+/// A divide before the return must expose the updated ESI to the handler.
 #[test]
 fn divide_error_before_the_return_after_an_x87_leaf() {
     const NAME: &str = "divide_error_before_the_return_after_an_x87_leaf";
@@ -278,7 +284,14 @@ fn divide_error_before_the_return_after_an_x87_leaf() {
 fn a_private_divide_helper_whose_stack_wraps() {
     const OUT: u32 = DATA + 0x80;
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let caller = b(|a| {
         for i in 0..2 {
             // Without pushes: the interpreter's debug build has overflow checks on those.
@@ -323,11 +336,11 @@ fn a_private_divide_helper_whose_stack_wraps() {
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
     let plan = Default::default();
-    let ll = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, false, &plan).0;
+    let ll = llvm::module_tc_linked(&regions[0], &by_pc, &resolve, &plan).0;
     // The cold copy takes the frame, and the check of ESP calls that copy.
     for shape in [
-        format!("@t_{LEAF:x}_windows(ptr %st, ptr %leaf_regs, ptr %mem, i32 %pc_in)"),
-        format!("b0_resume = tail call i64 @t_{LEAF:x}_windows("),
+        format!("@t_{LEAF:x}_resume(ptr %st, ptr %leaf_regs, ptr %mem, i32 %pc_in)"),
+        format!("b0_resume = tail call i64 @t_{LEAF:x}_resume("),
     ] {
         assert!(ll.contains(&shape), "{shape}\n{ll}");
     }

@@ -283,12 +283,18 @@ impl<'a> CodeGen<'a> {
                     _ => format!("{d} = {{ let v = {s} as u64 as u128; v | v << 64 }};"),
                 });
             }
-            // MXCSR: round-to-nearest with all exceptions masked is all we model.
-            Stmxcsr => self.line(set_mem("u32".into(), self.gen_addr(instr), "0x1f80".into())),
-            // Not modelled: a value other than 0x1f80 is reported (runtime fpu.rs ldmxcsr).
+            // MXCSR load/store (F7): persist in `ctx.cpu.mxcsr` (masked with MXCSR_MASK 0xffbf);
+            // compiled conversions and arithmetic keep round-to-nearest.
+            Stmxcsr => self.line(set_mem(
+                "u32".into(),
+                self.gen_addr(instr),
+                "ctx.cpu.mxcsr".into(),
+            )),
             Ldmxcsr => {
                 let v = self.read_mem(instr, "u32");
-                self.line(format!("ldmxcsr({v});"));
+                self.line(format!(
+                    "{{ let v = {v}; ldmxcsr(v); ctx.cpu.mxcsr = v & 0xffbf; }}"
+                ));
             }
             _ => return false,
         }

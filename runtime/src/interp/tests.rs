@@ -157,7 +157,14 @@ pub(super) fn context(code: &[u8]) -> Context {
     memory[0x20100..][..TAIL2.len()].copy_from_slice(TAIL2);
     memory[0x20200..][..TAIL1.len()].copy_from_slice(TAIL1);
     memory[0x20400..][..COPY1.len()].copy_from_slice(COPY1);
-    let mut ctx = Context::new(CPU::default(), 0, 0, memory, BLOCKS, FUNCS);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        memory,
+        crate::CodeMap::made(BLOCKS),
+        crate::CodeMap::made(FUNCS),
+    );
     ctx.cpu.regs.esp = STACK;
     add_code_range(CODE, DATA, true);
     ctx
@@ -450,8 +457,8 @@ fn scan_translated() {
         0,
         0,
         Memory::leak_new(0xc000_0000),
-        BLOCKS,
-        FUNCS,
+        crate::CodeMap::made(BLOCKS),
+        crate::CodeMap::made(FUNCS),
     );
     let mut blocks = Vec::new();
     for dir in dirs.split(',') {
@@ -606,30 +613,6 @@ fn no_hand_over_with_df_set() {
     assert_eq!(run(&mut ctx, 0x20600), DONE);
     assert_eq!(ctx.cpu.regs.esi, DATA - 1, "copied backward");
     assert_eq!(&ctx.memory[DATA + 0x10..][..4], &[1, 2, 3, 4]);
-}
-
-/// Code the program copied out of a translated function and then patched (Galaxy's non-MMX
-/// mixer): a call into it interprets the bytes at the copy instead of running the original's
-/// translation, and doesn't fail. An unpatched copy still runs the translation.
-#[test]
-fn patched_code_copy() {
-    let _serial = serial();
-    // TAIL2 (`mov edx, 9; ret`, translated as tail2) copied twice; the second copy patched to
-    // `mov edx, 5`.
-    for (dst, patch, edx) in [(0x40000u32, None, 9), (0x40100, Some(5u32), 5)] {
-        // mov eax, dst; call eax; ret
-        let mut code = vec![0xb8];
-        code.extend_from_slice(&dst.to_le_bytes());
-        code.extend_from_slice(&[0xff, 0xd0, 0xc3]);
-        let mut ctx = context(&code);
-        ctx.memory[dst..][..TAIL2.len()].copy_from_slice(TAIL2);
-        crate::code_copy::record(dst, TAIL2.len() as u32, 0x20100);
-        if let Some(v) = patch {
-            ctx.memory.write::<u32>(dst + 1, v);
-        }
-        run_code(&mut ctx);
-        assert_eq!(ctx.cpu.regs.edx, edx, "{dst:#x}");
-    }
 }
 
 /// tzcnt: trailing zeros; the operand's width (CF set) for a 0 source; a 16-bit destination

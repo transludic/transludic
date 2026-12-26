@@ -94,7 +94,14 @@ fn inputs(form: usize, k: u64) -> ([u32; 4], u32) {
 /// `run` on every run of form `form` against the host CPU: the registers, the memory window
 /// (the word addressed and every other one) and the flags.
 fn check(what: &str, form: usize, mut run: impl FnMut(&mut Context)) {
-    let mut c = Context::new(CPU::default(), 0, 0, Memory::leak_new(0x1_0000), &[], &[]);
+    let mut c = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(0x1_0000),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    );
     c.memory.null_page = false;
     for k in 0..256u64 {
         let ([a, cx, d, b], old) = inputs(form, k);

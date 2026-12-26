@@ -89,7 +89,7 @@ fn custom_dmo_inplace_process_receives_buffer_pcm() {
                 (FN_DISCONTINUITY, dmo_discontinuity),
                 (FN_PROCESS, dmo_process),
             ]);
-            ctx.blocks = Box::leak(blocks.into_boxed_slice());
+            ctx.blocks = blocks;
 
             ctx.memory.write::<u32>(DMO_OBJ, DMO_VTBL);
             ctx.memory.write::<u32>(DMO_VTBL, FN_QI);

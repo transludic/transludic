@@ -14,7 +14,14 @@ fn dsp(c: &mut Context, bytes: &[u8]) {
 
 fn ctx() -> Context {
     let mem = Memory::leak_new(crate::REAL_MEMORY);
-    let mut c = Context::new(CPU::default(), 0, 1, mem, &[], &[]);
+    let mut c = Context::new(
+        CPU::default(),
+        0,
+        1,
+        mem,
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     crate::out(&mut c, 0x226, 1);
     crate::out(&mut c, 0x226, 0);
     let _ = crate::in_(&mut c, 0x22a); // the reset's AAh

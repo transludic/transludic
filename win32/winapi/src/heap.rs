@@ -8,9 +8,15 @@ use runtime::Memory;
 
 mod lfh;
 mod nodes;
+mod owner;
 #[cfg(test)]
 mod release_tests;
+#[cfg(test)]
+mod tests_perf_fix1_release;
 mod walk;
+
+pub use owner::Heap;
+pub(crate) use owner::{Guard, by_handle};
 
 use nodes::{FreeNode, Nodes};
 
@@ -19,7 +25,7 @@ use nodes::{FreeNode, Nodes};
 /// room, so its reservation follows what the program uses rather than a guess made up front
 /// (the guest memory's size, runtime GUEST_SIZE, must cover every heap's reservation).
 #[derive(Default)]
-pub struct Heap {
+pub struct Core {
     /// The first segment's address, which is also the heap's handle.
     pub addr: u32,
     desc: String,
@@ -29,10 +35,14 @@ pub struct Heap {
     /// Blocks of at least BIG bytes (growable heaps only), each in a range of its own, by the
     /// block's address: freed, the range goes to POOL rather than to this heap's free list.
     big: RefCell<std::collections::BTreeMap<u32, std::ops::Range<u32>>>,
+    /// True while `big` is non-empty (lets regular alloc/free skip borrowing `big`).
+    has_big: std::cell::Cell<bool>,
     /// The live blocks allocated with HEAP_ADD_USER_INFO (`alloc_padded`): each is PADDING bytes
     /// longer than its size, which `size` leaves out.
     padded: RefCell<std::collections::BTreeSet<u32>>,
-    /// HeapCreate's growable heaps (`Heap::created`): the size of the next segment, which
+    /// True while `padded` is non-empty (lets regular free/size skip borrowing `padded`).
+    has_padded: std::cell::Cell<bool>,
+    /// HeapCreate's growable heaps (`Core::created`): the size of the next segment, which
     /// doubles with each one up to WINE_MAX_GROW (Wine's subheap schedule); None for the others,
     /// whose segments are at least `grow`.
     next_grow: Option<std::cell::Cell<u32>>,
@@ -44,6 +54,8 @@ pub struct Heap {
     fixed: bool,
     /// HeapCreate's HEAP_NO_SERIALIZE: HeapSetInformation can't turn the LFH on.
     no_serialize: bool,
+    /// Stands in for a heap whose lists a panic may have left half written (`refused`).
+    refused: bool,
     /// Windows 2000/XP (NT 5.x): the LFH serves nothing until HeapSetInformation sets
     /// HeapCompatibilityInformation 2 (Vista and later: on by allocation pattern).
     lfh_opt_in: bool,
@@ -146,23 +158,26 @@ enum LiveBlock {
     Other,
 }
 
-impl Heap {
+impl Core {
     /// A heap of one fixed range (no growth).
     pub fn new(addr: u32, size: u32) -> Self {
-        Heap {
+        Core {
             addr,
             desc: String::new(),
             grow: 0,
             // The segment list: a Vec of ranges, one so far (more are pushed as the heap grows).
             #[allow(clippy::single_range_in_vec_init)]
-            segments: RefCell::new(vec![addr..addr + size]),
+            segments: RefCell::new(vec![addr..addr.wrapping_add(size)]),
             freelist: RefCell::new(FreeList::new(addr, size)),
             big: Default::default(),
+            has_big: Default::default(),
             padded: Default::default(),
+            has_padded: Default::default(),
             next_grow: None,
             segment_prot: None,
             fixed: false,
             no_serialize: false,
+            refused: false,
             lfh_opt_in: false,
             compat: Default::default(),
             lfh: None,
@@ -174,16 +189,16 @@ impl Heap {
     pub fn create(desc: &str, size: u32, grow: u32) -> Self {
         let size = runtime::round_to_page(size.max(0x1000));
         let addr = crate::kernel32::mappings().alloc_heap(desc.into(), size);
-        Heap::at(desc, addr, size, grow)
+        Core::at(desc, addr, size, grow)
     }
 
     /// A heap named `desc` over the `size` bytes already mapped at `addr` (HeapCreate's 64 KiB
     /// aligned reservation), growing by segments of at least `grow` bytes.
     pub fn at(desc: &str, addr: u32, size: u32, grow: u32) -> Self {
-        Heap {
+        Core {
             grow,
             desc: desc.into(),
-            ..Heap::new(addr, size)
+            ..Core::new(addr, size)
         }
     }
 
@@ -200,7 +215,7 @@ impl Heap {
         prot: u32,
     ) -> Self {
         let header = header.min(size);
-        Heap {
+        Core {
             desc: desc.into(),
             grow: if growable { WINE_INITIAL_GROW } else { 0 },
             next_grow: growable.then(|| std::cell::Cell::new(WINE_INITIAL_GROW)),
@@ -210,8 +225,25 @@ impl Heap {
                 addr.wrapping_add(header),
                 size.saturating_sub(header),
             )),
-            ..Heap::new(addr, size)
+            ..Core::new(addr, size)
         }
+    }
+
+    /// What takes the place of the heap `desc` at `addr` after a panic under its lock
+    /// (owner.rs, `Shell::refuse`): a heap with no memory that never grows, so it gives no block
+    /// and no address is one of its blocks.
+    fn refused(addr: u32, desc: &str) -> Self {
+        Core {
+            addr,
+            desc: format!("{desc}, refused after a panic"),
+            refused: true,
+            ..Core::default()
+        }
+    }
+
+    /// Whether this heap was damaged by a panic and refuses every call (`refused`).
+    pub fn is_refused(&self) -> bool {
+        self.refused
     }
 
     /// Whether the heap is HEAP_GROWABLE as Windows has it: all but HeapCreate's heaps with a
@@ -251,6 +283,7 @@ impl Heap {
             return None;
         }
         self.padded.borrow_mut().insert(addr);
+        self.has_padded.set(true);
         Some(addr)
     }
 
@@ -274,8 +307,21 @@ impl Heap {
         if self.grow != 0 && size >= BIG {
             return self.alloc_big(mem, size);
         }
-        if let Some(addr) = self.freelist.borrow_mut().alloc(mem, size) {
+        if let Some(addr) = self.freelist.borrow_mut().alloc_fast(mem, size) {
             return Some(addr);
+        }
+        self.backend_alloc_slow(mem, size)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn backend_alloc_slow(&self, mem: &mut Memory, size: u32) -> Option<u32> {
+        let (addr, drained) = self.freelist.borrow_mut().alloc_slow(mem, size);
+        if drained {
+            self.release_empty_segments();
+        }
+        if addr.is_some() {
+            return addr;
         }
         if self.grow == 0 {
             return None;
@@ -375,16 +421,18 @@ impl Heap {
         runtime::note_guest_top(start + range_size);
         let header = start.wrapping_add(LARGE_HEADER_AT);
         mem.write::<u32>(header, block | (block - 4 - requested));
-        self.big
-            .borrow_mut()
-            .insert(header + 4, start..start + range_size);
-        Some(header + 4)
+        self.big.borrow_mut().insert(
+            header.wrapping_add(4),
+            start..start.wrapping_add(range_size),
+        );
+        self.has_big.set(true);
+        Some(header.wrapping_add(4))
     }
 
     /// Whether `addr` can be a block of this heap: a big block's address, or one whose header
     /// (the 4 bytes before it) is in a segment. Checked before a block's header is trusted.
     pub fn owns(&self, addr: u32) -> bool {
-        self.big.borrow().contains_key(&addr) || self.in_segment(addr)
+        (self.has_big.get() && self.big.borrow().contains_key(&addr)) || self.in_segment(addr)
     }
 
     fn in_segment(&self, addr: u32) -> bool {
@@ -403,23 +451,24 @@ impl Heap {
     }
 
     fn live_block(&self, mem: &Memory, addr: u32) -> Option<LiveBlock> {
-        if self.big.borrow().contains_key(&addr) {
+        if addr & SLACK != 0 || addr < 4 {
+            return None;
+        }
+        if self.has_big.get() && self.big.borrow().contains_key(&addr) {
             return Some(LiveBlock::Other);
         }
         if let Some(live) = self.lfh_is_live(addr) {
             return live.then_some(LiveBlock::Other);
         }
-        let at = addr.checked_sub(4)?;
-        let segment = self
-            .segments
-            .borrow()
-            .iter()
-            .position(|r| r.contains(&at))?;
+        let at = addr.wrapping_sub(4);
+        let f = self.freelist.borrow();
+        let (segment, seg_end) = f.live_regular_start(at)?;
         let header = mem.read::<u32>(at);
         if header & BINNED != 0 {
             return None;
         }
-        if self.freelist.borrow().nodes.containing(at).is_some() {
+        let size = header & !SLACK;
+        if size < ALIGN || at.checked_add(size).is_none_or(|end| end > seg_end) {
             return None;
         }
         Some(LiveBlock::Regular { header, segment })
@@ -461,8 +510,7 @@ impl Heap {
     /// The bytes past its size the block at `addr` keeps: PADDING if it was allocated with
     /// HEAP_ADD_USER_INFO (`alloc_padded`), else 0.
     fn padding(&self, addr: u32) -> u32 {
-        let padded = self.padded.borrow();
-        if !padded.is_empty() && padded.contains(&addr) {
+        if self.has_padded.get() && self.padded.borrow().contains(&addr) {
             PADDING
         } else {
             0
@@ -620,9 +668,13 @@ impl Heap {
             return;
         }
         if new_block < old_block {
-            let tail = at + new_block;
-            mem.write::<u32>(tail, old_block - new_block);
-            self.freelist.borrow_mut().free(mem, tail + 4);
+            let tail = at.wrapping_add(new_block);
+            let tail_size = old_block.wrapping_sub(new_block);
+            mem.write::<u32>(tail, tail_size);
+            let trimmed = self.freelist.borrow_mut().free_tail(mem, tail, tail_size);
+            if trimmed {
+                self.release_empty_segments();
+            }
         }
     }
 
@@ -668,29 +720,94 @@ impl Heap {
     /// Retain the classification locally so a regular block needn't repeat
     /// the ownership, LFH and header checks.
     pub(crate) fn free_live(&self, mem: &mut Memory, addr: u32) -> bool {
-        match self.live_block(mem, addr) {
-            Some(LiveBlock::Regular { header, segment }) => {
-                self.padded.borrow_mut().remove(&addr);
-                self.free_regular(mem, addr, header, Some(segment));
+        if addr & SLACK != 0 || addr < 4 {
+            return false;
+        }
+        if self.has_big.get() && self.big.borrow().contains_key(&addr) {
+            self.free(mem, addr);
+            return true;
+        }
+        if let Some(live) = self.lfh_is_live(addr) {
+            if live {
+                self.free(mem, addr);
             }
-            Some(LiveBlock::Other) => self.free(mem, addr),
-            None => return false,
+            return live;
+        }
+        let at = addr.wrapping_sub(4);
+        let (header, segment, release_check) = {
+            let mut f = self.freelist.borrow_mut();
+            let Some((segment, seg_end)) = f.live_regular_start(at) else {
+                return false;
+            };
+            let header = mem.read::<u32>(at);
+            if header & BINNED != 0 {
+                return false;
+            }
+            let size = header & !SLACK;
+            if size < ALIGN || at.checked_add(size).is_none_or(|end| end > seg_end) {
+                return false;
+            }
+            if self.has_padded.get() {
+                let mut padded = self.padded.borrow_mut();
+                padded.remove(&addr);
+                if padded.is_empty() {
+                    self.has_padded.set(false);
+                }
+            }
+            let can_release = self.segment_prot.is_some() && segment != 0 && f.segs.len() > 1;
+            let large = can_release && !f.large.is_empty() && f.large.contains(&at);
+            let freed = f.free_header_checked(mem, at, size);
+            let release_check = match freed {
+                Freed::Trimmed if self.segment_prot.is_some() && f.segs.len() > 1 => {
+                    Some((false, Freed::Trimmed))
+                }
+                Freed::Range(node) if can_release => Some((large, Freed::Range(node))),
+                _ => None,
+            };
+            (header, segment, release_check)
+        };
+        if self.lfh.is_some() {
+            let size = (header & !SLACK).saturating_sub((header & SLACK).saturating_add(4));
+            self.lfh_count(size, false);
+        }
+        if let Some((large, freed)) = release_check {
+            self.finish_segment_release(Some(segment), at, large, freed);
         }
         true
     }
 
     pub fn free(&self, mem: &mut Memory, addr: u32) {
-        self.padded.borrow_mut().remove(&addr);
+        if self.has_padded.get() {
+            let mut padded = self.padded.borrow_mut();
+            padded.remove(&addr);
+            if padded.is_empty() {
+                self.has_padded.set(false);
+            }
+        }
         if self.lfh_free(mem, addr) {
             return;
         }
-        if let Some(range) = self.big.borrow_mut().remove(&addr) {
-            pool_give(range);
+        if self.has_big.get() {
+            let mut big = self.big.borrow_mut();
+            if let Some(range) = big.remove(&addr) {
+                if big.is_empty() {
+                    self.has_big.set(false);
+                }
+                drop(big);
+                pool_give(range);
+                return;
+            }
+        }
+        if addr & SLACK != 0 || addr < 4 {
+            log::error!("free of addr not on heap");
             return;
         }
         let at = addr.wrapping_sub(4);
-        if !self.segments.borrow().iter().any(|r| r.contains(&at)) {
-            log::error!("free of addr not on heap");
+        if self.freelist.borrow().live_regular_start(at).is_none() {
+            // (A refused heap said so once, when it was damaged.)
+            if !self.refused {
+                log::error!("free of addr not on heap");
+            }
             return;
         }
         let header = mem.read(at);
@@ -713,16 +830,31 @@ impl Heap {
         let at = addr.wrapping_sub(4);
         // The first segment owns the heap itself. A heap which has never
         // grown cannot give a segment back, regardless of the block size.
-        let can_release =
-            self.segment_prot.is_some() && segment != Some(0) && self.segments.borrow().len() > 1;
-        let mut f = self.freelist.borrow_mut();
-        let large = can_release && f.large.contains(&at);
-        let freed = f.free_header(mem, at, header);
-        if !can_release {
+        let has_grown = self.segment_prot.is_some() && self.segments.borrow().len() > 1;
+        let can_release = has_grown && segment != Some(0);
+        let (large, freed) = {
+            let mut f = self.freelist.borrow_mut();
+            let large = can_release && !f.large.is_empty() && f.large.contains(&at);
+            let freed = f.free_header(mem, at, header);
+            (large, freed)
+        };
+        match freed {
+            Freed::Trimmed if has_grown => self.release_empty_segments(),
+            Freed::Range(node) if can_release => {
+                self.finish_segment_release(segment, at, large, Freed::Range(node));
+            }
+            _ => {}
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_segment_release(&self, segment: Option<usize>, at: u32, large: bool, freed: Freed) {
+        if matches!(freed, Freed::Trimmed) {
+            self.release_empty_segments();
             return;
         }
-        // HeapFree already found the header's segment during validation.
-        // Freeing the block updates bins and free nodes, never the segments.
+        let f = self.freelist.borrow();
         let segments = self.segments.borrow();
         let Some(k) = segment.or_else(|| segments.iter().position(|r| r.contains(&at))) else {
             return;
@@ -733,16 +865,6 @@ impl Heap {
         let Some(r) = segments.get(k) else {
             return;
         };
-        // The segment is empty when one free range is all of its blocks' space. `live_block`
-        // found this block's header inside that space and in no free range, so no range was all
-        // of it then, and one that is now is the range this free made or extended: nothing to
-        // search for, and nothing at all for a block that went to a bin (no range changed).
-        // A block that wasn't checked, or a header in the segment's last bytes (past its
-        // blocks), has the range looked up.
-        // (After a stray free the list can hold overlapping ranges, and `live_block` looks only
-        // at the last one starting at or below the header: a range that is all of the segment
-        // can then exist already, and the search that ran after every free would have found
-        // it and released the segment here. It stays until a free makes it again.)
         let all = Self::segment_blocks(r);
         let node = match freed {
             Freed::Binned if segment.is_some() && all.range().contains(&at) => return,
@@ -821,6 +943,9 @@ impl Heap {
         };
         f.nodes.remove(pos);
         f.size = f.size.saturating_sub(node.size);
+        if k < f.segs.len() {
+            f.segs.remove(k);
+        }
         segments.remove(k);
         drop(f);
         drop(segments);
@@ -839,18 +964,116 @@ impl Heap {
         );
         pool_give(r);
     }
+
+    /// After `trim_bins` or `drain_all_bins` returns binned blocks to the free list, release any
+    /// grown segments that became empty (keeping at most one empty grown segment, matching
+    /// `release_empty_segment`).
+    #[cold]
+    #[inline(never)]
+    fn release_empty_segments(&self) {
+        if self.segment_prot.is_none() {
+            return;
+        }
+        let n = self.segments.borrow().len();
+        if n <= 1 {
+            return;
+        }
+        for k in (1..n).rev() {
+            let node = {
+                let segments = self.segments.borrow();
+                let Some(r) = segments.get(k) else {
+                    continue;
+                };
+                let f = self.freelist.borrow();
+                Self::empty_segment_node(&f, r)
+            };
+            if let Some(node) = node {
+                self.release_empty_segment(k, node, false);
+            }
+        }
+    }
 }
 
-/// Free blocks sorted by address (coalesced), plus bins of recently freed small blocks by exact
-/// size: programs free and allocate the same sizes over and over, and first-fit over a
-/// fragmented list (and a linear search to free) was a few percent of a game's frame. Binned
-/// blocks go back into the list when an allocation would otherwise fail.
+/// Per-segment start-bit metadata: one bit per 8-byte granule from the segment's first
+/// 4-mod-8 header. A bit is set iff a regular block header at that address is currently live
+/// or waiting in an exact-size bin (never inside a free range or in the interior of any block).
+struct SegStarts {
+    first: u32,
+    end: u32,
+    bits: Vec<u64>,
+}
+
+impl SegStarts {
+    fn new(start: u32, size: u32) -> Self {
+        let granules = size >> 3;
+        let end = start.wrapping_add(granules << 3);
+        let words = (granules as usize).saturating_add(63) >> 6;
+        SegStarts {
+            first: start,
+            end,
+            bits: vec![0u64; words],
+        }
+    }
+
+    #[inline(always)]
+    fn bit_pos(&self, at: u32) -> Option<(usize, u64)> {
+        if at < self.first || at >= self.end {
+            return None;
+        }
+        let off = at.wrapping_sub(self.first);
+        if off & SLACK != 0 {
+            return None;
+        }
+        let idx = (off >> 3) as usize;
+        Some((idx >> 6, 1u64.wrapping_shl((idx & 63) as u32)))
+    }
+
+    #[inline(always)]
+    fn has(&self, at: u32) -> bool {
+        let Some((w, mask)) = self.bit_pos(at) else {
+            return false;
+        };
+        self.bits.get(w).is_some_and(|&word| word & mask != 0)
+    }
+
+    #[inline(always)]
+    fn try_set(&mut self, at: u32) -> bool {
+        let Some((w, mask)) = self.bit_pos(at) else {
+            return false;
+        };
+        if let Some(word) = self.bits.get_mut(w) {
+            *word |= mask;
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn try_clear(&mut self, at: u32) -> bool {
+        let Some((w, mask)) = self.bit_pos(at) else {
+            return false;
+        };
+        if let Some(word) = self.bits.get_mut(w) {
+            *word &= !mask;
+        }
+        true
+    }
+}
+
+/// Free blocks sorted by address (coalesced), plus bins of recently freed small and medium
+/// blocks by exact size: programs free and allocate the same sizes over and over, and first-fit
+/// over a fragmented list (and a linear search to free) was a few percent of a game's frame.
+/// Binned blocks go back into the list when the retained-byte budget is exceeded or when an
+/// allocation would otherwise fail.
 #[derive(Default)]
 struct FreeList {
     nodes: Nodes,
     /// Exact block size divided by ALIGN. At most BIN_MAX / ALIGN + 1
-    /// entries, allocated only through the largest size freed so far.
+    /// entries, allocated lazily through the largest size freed so far.
     bins: Vec<Vec<u32>>,
+    /// Total bytes currently held across all exact-size bins.
+    binned_bytes: u32,
+    /// Start-bit bitmaps, one per segment (1-to-1 with `Core::segments`).
+    segs: Vec<SegStarts>,
     /// The headers of the live blocks allocated as large blocks (LARGE_BLOCK), which never grow
     /// in place (grow_in_place).
     large: std::collections::BTreeSet<u32>,
@@ -863,13 +1086,16 @@ struct FreeList {
     /// The first block's header (`summary`'s walk of the first segment starts there).
     first: u32,
     /// The data addresses of the busy blocks this list handed out, kept from the first
-    /// HeapValidate of a pointer on (Heap::is_busy_block builds it with one walk): None, and no
+    /// HeapValidate of a pointer on (Core::is_busy_block builds it with one walk): None, and no
     /// cost, for a heap that is never validated.
     busy: Option<std::collections::BTreeSet<u32>>,
 }
 
-/// Largest block (with its header) kept in a bin.
-const BIN_MAX: u32 = 1024;
+/// Largest block (with its header) kept in an exact-size bin: 16 KiB (2048 classes, lazily
+/// allocated) covers small and medium allocations (such as 1 KiB–16 KiB buffers) in O(1).
+const BIN_MAX: u32 = 16 * 1024;
+/// Minimum retained-byte budget before stale bins are trimmed back to the coalesced free list.
+const MIN_BIN_BUDGET: u32 = 128 * 1024;
 /// Set in the size header of a block waiting in a bin, so that freeing it again is caught
 /// (the sorted list catches that by address; a bin would hand the block out twice).
 const BINNED: u32 = 1 << 31;
@@ -896,16 +1122,26 @@ const LARGE_HEADER_AT: u32 = LARGE_ALIGN - 4;
 
 impl FreeList {
     fn new(addr: u32, size: u32) -> Self {
-        let start = addr + (4u32.wrapping_sub(addr) & SLACK);
-        let size = (size - (start - addr)) & !SLACK;
+        let start = addr.wrapping_add(4u32.wrapping_sub(addr) & SLACK);
+        let usable = size.saturating_sub(start.wrapping_sub(addr)) & !SLACK;
         let mut nodes = Nodes::default();
-        nodes.insert(nodes.lower_bound(start), FreeNode { addr: start, size });
+        if usable > 0 {
+            nodes.insert(
+                nodes.lower_bound(start),
+                FreeNode {
+                    addr: start,
+                    size: usable,
+                },
+            );
+        }
         FreeList {
             nodes,
             bins: Default::default(),
+            binned_bytes: 0,
+            segs: vec![SegStarts::new(start, usable)],
             large: Default::default(),
             base: addr,
-            size,
+            size: usable,
             top: addr,
             first: start,
             busy: None,
@@ -914,33 +1150,143 @@ impl FreeList {
 
     /// Another range of the heap's: free, after the blocks' alignment.
     fn add_segment(&mut self, mem: &mut Memory, addr: u32, size: u32) {
-        let start = addr + (4u32.wrapping_sub(addr) & SLACK);
-        let size = (size - (start - addr)) & !SLACK;
-        self.size += size;
-        mem.write::<u32>(start, size);
-        self.release(mem, start);
+        let start = addr.wrapping_add(4u32.wrapping_sub(addr) & SLACK);
+        let usable = size.saturating_sub(start.wrapping_sub(addr)) & !SLACK;
+        self.size = self.size.saturating_add(usable);
+        self.segs.push(SegStarts::new(start, usable));
+        if usable > 0 {
+            mem.write::<u32>(start, usable);
+            self.release(mem, start);
+        }
+    }
+
+    #[inline(always)]
+    fn live_regular_start(&self, at: u32) -> Option<(usize, u32)> {
+        if let Some(seg0) = self.segs.first()
+            && at >= seg0.first
+            && at < seg0.end
+        {
+            return seg0.has(at).then_some((0, seg0.end));
+        }
+        for (i, seg) in self.segs.iter().enumerate().skip(1) {
+            if at >= seg.first && at < seg.end {
+                return seg.has(at).then_some((i, seg.end));
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn set_start(&mut self, at: u32) {
+        if let Some(seg0) = self.segs.first_mut()
+            && seg0.try_set(at)
+        {
+            return;
+        }
+        for seg in self.segs.iter_mut().skip(1) {
+            if seg.try_set(at) {
+                return;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn clear_start(&mut self, at: u32) {
+        if let Some(seg0) = self.segs.first_mut()
+            && seg0.try_clear(at)
+        {
+            return;
+        }
+        for seg in self.segs.iter_mut().skip(1) {
+            if seg.try_clear(at) {
+                return;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn bin_budget(&self) -> u32 {
+        (self.size >> 3).max(MIN_BIN_BUDGET)
+    }
+
+    #[inline(always)]
+    fn note_top(&mut self, end: u32) {
+        if end > self.top {
+            let old = self.top;
+            self.top = end;
+            if (end >> 16) != (old >> 16) || old == self.base {
+                self.note_top_slow(old, end);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_top_slow(&self, old: u32, end: u32) {
+        if (end >> 24) != (old >> 24) {
+            log::info!(
+                "heap at {:#x}: in use up to {:#x} ({} MB reserved)",
+                self.base,
+                end,
+                self.size >> 20
+            );
+        }
+        runtime::note_guest_top(end);
     }
 
     #[inline]
-    fn alloc(&mut self, mem: &mut Memory, requested: u32) -> Option<u32> {
-        let size = requested.checked_add(4 + SLACK)? & !SLACK;
-        let addr = match self.bins.get_mut(bin_index(size)).and_then(Vec::pop) {
-            Some(addr) => addr,
-            None => self.take_node(mem, size)?,
-        };
-        mem.write::<u32>(addr, size | (size - 4 - requested));
+    fn finish_alloc(&mut self, mem: &mut Memory, requested: u32, size: u32, addr: u32) -> u32 {
+        mem.write::<u32>(addr, size | size.wrapping_sub(4).wrapping_sub(requested));
         if size >= LARGE_BLOCK {
             self.large.insert(addr);
         }
         if let Some(busy) = &mut self.busy {
             busy.insert(addr.wrapping_add(4));
         }
-        Some(addr + 4)
+        addr.wrapping_add(4)
+    }
+
+    #[inline]
+    fn alloc_fast(&mut self, mem: &mut Memory, requested: u32) -> Option<u32> {
+        let size = requested.checked_add(4 + SLACK)? & !SLACK;
+        let addr = if size <= BIN_MAX
+            && let Some(addr) = self.bins.get_mut(bin_index(size)).and_then(Vec::pop)
+        {
+            self.binned_bytes = self.binned_bytes.saturating_sub(size);
+            addr
+        } else if size < LARGE_BLOCK
+            && let Some(addr) = self.nodes.carve_front(size)
+        {
+            self.set_start(addr);
+            self.note_top(addr.wrapping_add(size));
+            addr
+        } else {
+            return None;
+        };
+        Some(self.finish_alloc(mem, requested, size, addr))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_slow(&mut self, mem: &mut Memory, requested: u32) -> (Option<u32>, bool) {
+        let Some(size) = requested.checked_add(4 + SLACK).map(|s| s & !SLACK) else {
+            return (None, false);
+        };
+        let (addr, drained) = self.take_node(mem, size);
+        let addr = addr.map(|a| self.finish_alloc(mem, requested, size, a));
+        (addr, drained)
+    }
+
+    #[inline]
+    fn alloc(&mut self, mem: &mut Memory, requested: u32) -> Option<u32> {
+        self.alloc_fast(mem, requested)
+            .or_else(|| self.alloc_slow(mem, requested).0)
     }
 
     /// The exact bin missed. Find or coalesce a node of the requested
-    /// block size and return its header address.
-    fn take_node(&mut self, mem: &mut Memory, size: u32) -> Option<u32> {
+    /// block size and return `(Some(header), drained_bins)`.
+    #[cold]
+    fn take_node(&mut self, mem: &mut Memory, size: u32) -> (Option<u32>, bool) {
         // A large block's data is 32-byte aligned, at 32 mod 64 (pad: the free bytes left before
         // its header); others take the first fit as it is.
         let pad = |a: u32| {
@@ -950,22 +1296,19 @@ impl FreeList {
                 0
             }
         };
-        let (pos, free) = match self
-            .nodes
-            .first_fit(size, |f| f.size >= size.saturating_add(pad(f.addr)))
-        {
-            Some(found) => found,
-            None if !self.bins.is_empty() => {
-                for addrs in std::mem::take(&mut self.bins) {
-                    for a in addrs {
-                        let s = mem.read::<u32>(a) & !BINNED;
-                        mem.write::<u32>(a, s);
-                        self.release(mem, a);
-                    }
+        let mut drained = false;
+        let (pos, free) = loop {
+            match self
+                .nodes
+                .first_fit(size, |f| f.size >= size.saturating_add(pad(f.addr)))
+            {
+                Some(found) => break found,
+                None if !drained && self.binned_bytes > 0 => {
+                    self.drain_all_bins(mem);
+                    drained = true;
                 }
-                return self.take_node(mem, size);
+                None => return (None, drained),
             }
-            None => return None,
         };
         let gap = pad(free.addr);
         // (The fit check above: gap + size <= free.size.)
@@ -992,20 +1335,76 @@ impl FreeList {
         } else {
             self.nodes.remove(pos);
         }
-        let end = addr.wrapping_add(size);
-        if end > self.top {
-            if (end >> 24) != (self.top >> 24) {
-                log::info!(
-                    "heap at {:#x}: in use up to {:#x} ({} MB reserved)",
-                    self.base,
-                    end,
-                    self.size >> 20
-                );
+        self.set_start(addr);
+        self.note_top(addr.wrapping_add(size));
+        (Some(addr), drained)
+    }
+
+    fn drain_all_bins(&mut self, mem: &mut Memory) {
+        self.binned_bytes = 0;
+        for addrs in std::mem::take(&mut self.bins) {
+            for a in addrs {
+                let s = mem.read::<u32>(a) & !BINNED;
+                mem.write::<u32>(a, s);
+                self.release(mem, a);
             }
-            self.top = end;
-            runtime::note_guest_top(end);
         }
-        Some(addr)
+    }
+
+    /// Reclaim stale binned blocks back to the coalesced free list when retained bytes exceed
+    /// the budget, draining larger bins first while keeping `keep_bin` hot unless it alone
+    /// exceeds the target.
+    #[cold]
+    #[inline(never)]
+    fn trim_bins(&mut self, mem: &mut Memory, keep_bin: usize) {
+        let target = self.bin_budget() >> 1;
+        for idx in (0..self.bins.len()).rev() {
+            if self.binned_bytes <= target {
+                break;
+            }
+            if idx == keep_bin {
+                continue;
+            }
+            let addrs = match self.bins.get_mut(idx) {
+                Some(v) if !v.is_empty() => std::mem::take(v),
+                _ => continue,
+            };
+            let class_bytes = (idx as u32).saturating_mul(ALIGN);
+            self.binned_bytes = self
+                .binned_bytes
+                .saturating_sub(class_bytes.saturating_mul(addrs.len() as u32));
+            for a in addrs {
+                let s = mem.read::<u32>(a) & !BINNED;
+                mem.write::<u32>(a, s);
+                self.release(mem, a);
+            }
+        }
+        if self.binned_bytes > target
+            && let Some(bin) = self.bins.get_mut(keep_bin)
+        {
+            let class_bytes = (keep_bin as u32).saturating_mul(ALIGN);
+            let drain_count = bin.len() >> 1;
+            if drain_count > 0 {
+                let mut drained = Vec::with_capacity(drain_count);
+                for _ in 0..drain_count {
+                    let Some(a) = bin.pop() else {
+                        break;
+                    };
+                    drained.push(a);
+                }
+                self.binned_bytes = self
+                    .binned_bytes
+                    .saturating_sub(class_bytes.saturating_mul(drained.len() as u32));
+                for a in drained {
+                    let s = mem.read::<u32>(a) & !BINNED;
+                    mem.write::<u32>(a, s);
+                    self.release(mem, a);
+                }
+            }
+        }
+        while self.bins.last().is_some_and(Vec::is_empty) {
+            self.bins.pop();
+        }
     }
 
     /// Grow the block with its header at `at` from `old_block` to `new_block` bytes (8-byte
@@ -1075,15 +1474,32 @@ impl FreeList {
             };
             // (Order kept: alloc pops the most recently freed block.)
             bin.remove(pos);
+            self.binned_bytes = self.binned_bytes.saturating_sub(s);
             mem.write::<u32>(cur, s);
             self.release(mem, cur);
         }
     }
 
     fn free(&mut self, mem: &mut Memory, addr: u32) {
-        let at = addr - 4;
+        let at = addr.wrapping_sub(4);
         let header = mem.read(at);
         self.free_header(mem, at, header);
+    }
+
+    /// Free the newly split tail of a shrunk block: its start bit is currently 0, so set it if
+    /// the tail enters an exact-size bin. Returns true if `trim_bins` ran.
+    fn free_tail(&mut self, mem: &mut Memory, addr: u32, size: u32) -> bool {
+        match self.free_header_checked(mem, addr, size) {
+            Freed::Binned => {
+                self.set_start(addr);
+                false
+            }
+            Freed::Trimmed => {
+                self.set_start(addr);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn free_header(&mut self, mem: &mut Memory, addr: u32, header: u32) -> Freed {
@@ -1091,30 +1507,45 @@ impl FreeList {
             log::warn!("ignoring double free");
             return Freed::Ignored;
         }
+        let size = header & !SLACK;
+        self.free_header_checked(mem, addr, size)
+    }
+
+    #[inline]
+    fn free_header_checked(&mut self, mem: &mut Memory, addr: u32, size: u32) -> Freed {
         if let Some(busy) = &mut self.busy {
             busy.remove(&addr.wrapping_add(4));
         }
         if !self.large.is_empty() {
             self.large.remove(&addr);
         }
-        let size = header & !SLACK;
-        if size <= BIN_MAX {
+        if size <= BIN_MAX && size >= ALIGN {
             mem.write::<u32>(addr, size | BINNED);
             // (size <= BIN_MAX: at most BIN_MAX / ALIGN + 1 bins.)
             let i = bin_index(size);
+            let trimmed = self.binned_bytes.saturating_add(size) > self.bin_budget();
+            if trimmed {
+                self.trim_bins(mem, i);
+            }
             if i >= self.bins.len() {
                 self.bins.resize_with(i.saturating_add(1), Vec::new);
             }
             if let Some(bin) = self.bins.get_mut(i) {
                 bin.push(addr);
+                self.binned_bytes = self.binned_bytes.saturating_add(size);
             }
-            return Freed::Binned;
+            return if trimmed {
+                Freed::Trimmed
+            } else {
+                Freed::Binned
+            };
         }
         self.release(mem, addr)
     }
 
     /// Return the block with its header at `addr` to the sorted list, coalescing.
     fn release(&mut self, mem: &mut Memory, addr: u32) -> Freed {
+        self.clear_start(addr);
         let size = mem.read::<u32>(addr) & !SLACK;
         let at = self.nodes.upper_bound(addr);
         let before = self.nodes.prev(at);
@@ -1163,6 +1594,9 @@ enum Freed {
     Ignored,
     /// The block waits in its size's bin: the free ranges are as they were.
     Binned,
+    /// The block waits in its size's bin, and `trim_bins` returned older binned blocks to the
+    /// free list (which may have emptied grown segments).
+    Trimmed,
     /// The block is in this free range (joined with the free ranges around it).
     Range(FreeNode),
 }
@@ -1202,7 +1636,7 @@ mod tests {
     #[test]
     fn aligned_with_exact_size() {
         let mut mem = make_memory();
-        let heap = Heap::new(BASE - 4, HEAP_SIZE + 4);
+        let heap = Core::new(BASE - 4, HEAP_SIZE + 4);
         for n in [5, 1, 12, 3] {
             let a = heap.alloc(&mut mem, n);
             assert_eq!(a % 8, 0, "{n}: {a:#x}");
@@ -1229,7 +1663,7 @@ mod tests {
     #[test]
     fn bins_keep_exact_sizes_lifo_and_stats() {
         let mut mem = Memory::leak_new(0x20000);
-        let heap = Heap::new(0x10000, 0x10000);
+        let heap = Core::new(0x10000, 0x10000);
         let before = heap.stats().1;
         let small = heap.alloc(&mut mem, 0);
         let a = heap.alloc(&mut mem, BIN_MAX - 4);
@@ -1249,7 +1683,7 @@ mod tests {
     #[test]
     fn allocations_keep_busy_and_large_indexes_across_bin_hits() {
         let mut mem = Memory::leak_new(0x110000);
-        let h = Heap::new(0x10000, 0x100000);
+        let h = Core::new(0x10000, 0x100000);
         let a = h.alloc(&mut mem, 5);
         assert!(h.is_busy_block(&mem, a));
         assert!(h.free_live(&mut mem, a));
@@ -1270,7 +1704,7 @@ mod tests {
     #[test]
     fn created_heap_keeps_its_only_segment() {
         let mut mem = Memory::leak_new(0x110000);
-        let h = Heap::created("test", 0x10000, 0x100000, 0x484, true, 4);
+        let h = Core::created("test", 0x10000, 0x100000, 0x484, true, 4);
         let initial = h.segments.borrow().clone();
         let small = h.alloc(&mut mem, 16);
         let large = h.alloc(&mut mem, LARGE_BLOCK);
@@ -1287,7 +1721,7 @@ mod tests {
     #[test]
     fn checked_free_keeps_validation_and_padding() {
         let mut mem = Memory::leak_new(0x20000);
-        let h = Heap::new(0x10000, 0x10000);
+        let h = Core::new(0x10000, 0x10000);
         for p in [0, 1, 0x10000, 0x20004, u32::MAX] {
             assert!(!h.free_live(&mut mem, p));
         }
@@ -1307,7 +1741,7 @@ mod tests {
     #[test]
     fn checked_free_rejects_invalid_group_pointers() {
         let mut mem = Memory::leak_new(0x20000);
-        let mut h = Heap::new(0x10000, 0x10000);
+        let mut h = Core::new(0x10000, 0x10000);
         h.lfh = Some(Default::default());
         for _ in 0..17 {
             let p = h.alloc(&mut mem, 8);
@@ -1477,6 +1911,88 @@ mod tests {
         let _ = (b, c);
     }
 
+    #[test]
+    fn medium_bins_up_to_16k_reuse_reject_interior_and_trim_budget() {
+        let mut mem = Memory::leak_new(0x10_0000);
+        mem.null_page = false;
+        let h = Core::new(0x1_0000, 0x8_0000);
+        // Medium sizes above the old 1 KiB cutoff (e.g. 1041..=1046 and 16 KiB - 4) hit exact
+        // LIFO bins, and interior / unaligned / double frees are rejected in O(1).
+        let a = h.alloc(&mut mem, 1041);
+        let b = h.alloc(&mut mem, 1044);
+        let c = h.alloc(&mut mem, BIN_MAX - 4);
+        assert!(!h.free_live(&mut mem, a + 1));
+        assert!(!h.free_live(&mut mem, a + 8));
+        assert!(!h.free_live(&mut mem, a + 1024));
+        assert!(h.free_live(&mut mem, a));
+        assert!(!h.free_live(&mut mem, a));
+        assert!(h.free_live(&mut mem, b));
+        assert!(h.free_live(&mut mem, c));
+        assert_eq!(h.alloc(&mut mem, 1042), b);
+        assert_eq!(h.size(&mut mem, b), 1042);
+        assert_eq!(h.alloc(&mut mem, 1043), a);
+        assert_eq!(h.alloc(&mut mem, BIN_MAX - 4), c);
+        assert!(h.free_live(&mut mem, a));
+        assert!(h.free_live(&mut mem, b));
+        assert!(h.free_live(&mut mem, c));
+
+        // Diverse medium sizes exceeding MIN_BIN_BUDGET trigger trimming so binned bytes stay
+        // bounded and coalesced space remains available without growing.
+        let mut ptrs = Vec::new();
+        for k in 0..48u32 {
+            let sz = 1024 + k * 256;
+            ptrs.push(h.alloc(&mut mem, sz));
+        }
+        for p in ptrs {
+            assert!(h.free_live(&mut mem, p));
+        }
+        let binned = h.freelist.borrow().binned_bytes;
+        let budget = h.freelist.borrow().bin_budget();
+        assert!(
+            binned <= budget,
+            "binned_bytes {binned} exceeded budget {budget}"
+        );
+        // Full coalesce succeeds when allocating nearly the whole heap.
+        let big = h.alloc(&mut mem, 0x7_f000);
+        assert!(h.is_live(&mem, big));
+        assert!(h.free_live(&mut mem, big));
+    }
+
+    #[test]
+    fn fast_carve_front_and_shrink_grow_preserve_start_bits() {
+        let mut mem = Memory::leak_new(0x10_0000);
+        mem.null_page = false;
+        let h = Core::new(0x1_0000, 0x4_0000);
+        // Sequential carve-front bump allocations (non-freeing workload).
+        let mut prev = 0u32;
+        for i in 0..512u32 {
+            let p = h.alloc(&mut mem, 16);
+            assert_eq!(p % 8, 0);
+            assert_eq!(h.size(&mut mem, p), 16);
+            assert!(h.is_live(&mem, p));
+            assert!(!h.is_live(&mem, p + 8));
+            if i > 0 {
+                assert_eq!(p, prev + 24);
+            }
+            prev = p;
+        }
+        // Shrink splits a tail that goes into a bin; its start bit is set and reusable.
+        let x = h.alloc(&mut mem, 120);
+        h.shrink(&mut mem, x, 16);
+        let tail = x + 24;
+        assert!(!h.is_live(&mem, tail)); // binned, not live
+        assert!(!h.free_live(&mut mem, tail));
+        let reused = h.alloc(&mut mem, 96);
+        assert_eq!(reused, tail);
+        assert!(h.is_live(&mem, reused));
+        // Grow x in place across freed binned neighbor: neighbor's start bit is cleared.
+        assert!(h.free_live(&mut mem, reused));
+        assert!(h.grow_in_place(&mut mem, x, 120));
+        assert!(!h.is_live(&mem, reused));
+        assert!(!h.free_live(&mut mem, reused));
+        assert!(h.free_live(&mut mem, x));
+    }
+
     /// The guest memory's mappings and POOL are global: the tests using them take turns.
     static GLOBAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -1492,7 +2008,7 @@ mod tests {
         m.set_limit(0x40_0000);
         *crate::kernel32::mappings() = m;
         crate::kernel32::mappings().alloc("low".into(), 0x1000);
-        let heap = Heap::create("test", 0x1000, 0x2000);
+        let heap = Core::create("test", 0x1000, 0x2000);
         let a = heap.alloc(&mut mem, 0x800);
         // Something else maps the memory after the first segment.
         crate::kernel32::mappings().alloc("other".into(), 0x1000);
@@ -1525,8 +2041,8 @@ mod tests {
         m.set_limit(0x400_0000);
         *crate::kernel32::mappings() = m;
         crate::kernel32::mappings().alloc("low".into(), 0x1000);
-        let a = Heap::create("a", 0x1000, 0x1000);
-        let b = Heap::create("b", 0x1000, 0x2000);
+        let a = Core::create("a", 0x1000, 0x1000);
+        let b = Core::create("b", 0x1000, 0x2000);
         let big = a.alloc(&mut mem, BIG + 0x2100);
         assert_eq!(big % 8, 0);
         assert_eq!(a.size(&mut mem, big), BIG + 0x2100);

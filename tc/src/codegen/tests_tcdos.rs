@@ -194,6 +194,30 @@ fn word_pop_in_function_mode() {
     }
 }
 
+/// A string op in function mode stores the flags in the Context, and a call doesn't: what clears
+/// the direction flag clears it there too, or a function entered in the middle would copy down.
+#[test]
+fn direction_flag_is_cleared_in_the_context_too() {
+    for (bytes, store) in [
+        (&[0xfc][..], "ctx.cpu.flags.remove(Flags::DF);"),
+        (&[0x9d], "ctx.cpu.flags = flags.to_flags();"),
+        (&[0xfd], ""),
+    ] {
+        let text = gen32_in(bytes, false);
+        let local = super::func::localize(&format!("{text}\n"), false, false, false);
+        assert!(
+            local.contains(" flags") || local.starts_with("flags"),
+            "{local}"
+        );
+        assert!(local.trim_end().ends_with(store), "{bytes:02x?}: {local}");
+        assert_eq!(
+            local.contains("ctx.cpu.flags"),
+            !store.is_empty(),
+            "{local}"
+        );
+    }
+}
+
 /// The text tc generates for the 32-bit instruction in `bytes` decoded at `ip`, by `cg`.
 fn gen_at(cg: &mut super::CodeGen, state: &crate::State, bytes: &[u8], ip: u32) -> String {
     let iced =

@@ -85,8 +85,7 @@ static IMAGE: runtime::ModuleData = runtime::ModuleData {
     ordinals: &[],
     imports: &[],
     resources: 0..0,
-    blocks: &[],
-    funcs: &[],
+    funcs: runtime::CodeMap::EMPTY,
     init: |_, _, _| {},
 };
 

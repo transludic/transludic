@@ -501,6 +501,7 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     host::init();
     runtime::set_tsc_source(|| host::host().time_ns());
     runtime::set_divide_error_hook(kernel32::seh_divide_error);
+    runtime::set_illegal_instruction_hook(kernel32::seh_illegal_instruction);
     program::hooks::install_all();
     crate::trace::init(&host::trace_spec());
 
@@ -527,8 +528,8 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
         lock.objects.add(kernel32::first_thread_object(1)).to_raw(),
         1,
         memory,
-        // The single exe's blocks with the reserved builtins (reserved.rs), as program::run's.
-        Box::leak(reserved::with_reserved(exe.blocks.to_vec()).into_boxed_slice()),
+        // With the reserved builtins (reserved.rs), as program::run's.
+        runtime::CodeMap::join([exe.blocks, reserved::BLOCKS]),
         exe.funcs,
     );
     runtime::interrupt::set_max_depth(crate::program::max_call_depth());
@@ -729,7 +730,14 @@ pub mod test_util {
         crate::trace::init("");
         let mut mem = Memory::leak_new(size);
         mem.null_page = false;
-        let mut ctx = Context::new(CPU::default(), 0, 1, mem, &BLOCKS, &[]);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            1,
+            mem,
+            runtime::CodeMap::made(&BLOCKS),
+            runtime::CodeMap::EMPTY,
+        );
         ctx.cpu.regs.esp = STACK;
         ctx
     }
@@ -937,9 +945,16 @@ pub mod test_util {
             }
             cmd.env(k, v);
         }
-        cmd.args([test, "--exact", "--test-threads=1", "--nocapture"])
-            .env("SDL_VIDEODRIVER", "dummy")
-            .env("SDL_AUDIODRIVER", "dummy");
+        // (--include-ignored: the parent may be an ignored test that was asked for.)
+        cmd.args([
+            test,
+            "--exact",
+            "--include-ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env("SDL_VIDEODRIVER", "dummy")
+        .env("SDL_AUDIODRIVER", "dummy");
         cmd
     }
 

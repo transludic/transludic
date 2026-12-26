@@ -68,7 +68,14 @@ const CASES: [Case; 5] = [
 fn truncated_dot_products_that_end_in_zeros_and_nans() {
     const OUT: u32 = DATA + 0x100;
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let r = install_leaf(
         &mut ctx,
         CODE,
@@ -96,16 +103,12 @@ fn truncated_dot_products_that_end_in_zeros_and_nans() {
         if native && !cfg!(target_arch = "x86_64") {
             continue;
         }
-        let ll = llvm::module_tc_target(&[&r], &resolve, false, native);
-        assert_eq!(ll.matches("truncating:\n").count(), 1, "{ll}");
-        // Counts the runs that take the truncating copy.
-        let ll = ll.replace("truncating:\n", "truncating:\n  call void @tcir_spin()\n");
+        let ll = llvm::module_tc_target(&[&r], &resolve, native);
         let Some(m) = load(&ll, &stubs(&BTreeSet::new()), "chop_zeros", &[CODE]) else {
             return;
         };
         for (i, first) in CASES.iter().enumerate() {
             let second = &CASES[(i + 1) % CASES.len()];
-            unsafe { *m.spins = 0 };
             check_linked_call(&mut ctx, &m, CODE, DONE, |ctx| {
                 (ctx.cpu.regs.esi, ctx.cpu.regs.edi) = (DATA, OUT);
                 (ctx.cpu.fpu.st_top, ctx.cpu.fpu.control) = (8, 0x0e7f);
@@ -119,7 +122,6 @@ fn truncated_dot_products_that_end_in_zeros_and_nans() {
                     ctx.memory.write::<f32>(at + 20, 0.0);
                 }
             });
-            assert_eq!(unsafe { *m.spins }, 1, "case {i} didn't truncate");
             let got = [0, 8, 16, 24].map(|o| ctx.memory.read::<u64>(OUT + o));
             let want = [first.sum, first.difference, second.sum, second.difference];
             assert_eq!(

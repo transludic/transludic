@@ -52,7 +52,7 @@ fn program(val: u8) -> Vec<u8> {
 
 fn run(val: u8) -> (u32, u32) {
     let mut ctx = context();
-    ctx.blocks = &BLOCKS;
+    ctx.blocks = runtime::CodeMap::made(&BLOCKS);
     ctx.cpu.regs.fs_base = FS;
     ctx.memory.write::<u32>(FS, 0xffff_ffff);
     ctx.cpu.regs.ebx = 0x5555;

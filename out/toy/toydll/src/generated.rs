@@ -232,16 +232,13 @@ pub fn f_1001060(ctx: &mut Context, entry: u32) -> u32 {
     }
 }
 
-const BLOCKS: [(u32, ContFn); 1] = [(runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86)];
 
-const FUNCS: [(u32, FuncFn); 6] = [
-    (0x1001000, f_1001000),
-    (0x1001020, f_1001020),
-    (0x1001040, f_1001040),
-    (0x1001060, f_1001060),
-    (0x1001067, f_1001060),
-    (0x1001077, f_1001060),
-];
+const FUNCS: runtime::CodeMap<FuncFn> = {
+static FNS: [FuncFn; 4] = [f_1001000, f_1001020, f_1001040, f_1001060];
+runtime::CodeMap(&[
+runtime::CodeTable { first: 0x10010, starts: &[0,6], rows: &[0x0,0x120,0x240,0x360,0x367,0x377,], fns: &FNS, ir: None },
+])
+};
 
 pub static MODULE: runtime::ModuleData = runtime::ModuleData {
     name: "toydll.dll",
@@ -266,7 +263,6 @@ pub static MODULE: runtime::ModuleData = runtime::ModuleData {
     ],
     imports: &[],
     resources: 0x0..0x0,
-    blocks: &BLOCKS,
-    funcs: &FUNCS,
+    funcs: FUNCS,
     init,
 };

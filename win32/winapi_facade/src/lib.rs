@@ -531,6 +531,7 @@ mod build_scan_tests {
             ],
         );
         let (kinds, table) = export_tables(&srcs);
+        let (kinds, pops) = kinds.split_once("EXPORT_POPS").unwrap();
         let keys: Vec<&str> = kinds
             .lines()
             .filter_map(|l| l.trim().strip_prefix("(\""))
@@ -543,6 +544,10 @@ mod build_scan_tests {
         assert!(
             kinds.contains("(\"adll::Alpha\", crate::adll::Alpha_STUB)"),
             "{kinds}"
+        );
+        assert!(
+            pops.contains("(\"adll::Alpha\", crate::adll::Alpha_POPS)"),
+            "{pops}"
         );
         assert!(
             table.contains("(\"mdll::Mid\", crate::mdll::Mid_stdcall as runtime::ContFn)"),

@@ -13,7 +13,7 @@
 //! Rate limit: each page logs once (it stays accessible afterwards); after `LOG_PAGES` pages
 //! only power-of-two counts are logged. `THESEUS_GUARD=0` turns it off. Linux only.
 
-use runtime::{ContFn, Memory, Regs};
+use runtime::{CodeMap, ContFn, Memory, Regs};
 
 /// How many pages log their first access before only counts are logged.
 pub const LOG_PAGES: u64 = 32;
@@ -25,7 +25,7 @@ pub fn pages_hit() -> u64 {
 
 /// Guard `mem` from guest address `from` (rounded up to a page) to 4 GiB. `blocks` (the
 /// program's translated code) names the guest block a fault's host pc is in.
-pub fn install(mem: &Memory, from: u32, blocks: &[(u32, ContFn)]) {
+pub fn install(mem: &Memory, from: u32, blocks: CodeMap<ContFn>) {
     if host::env_var("THESEUS_GUARD").as_deref() == Some("0") {
         return;
     }
@@ -44,6 +44,7 @@ pub fn set_regs(regs: &Regs) {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
+    use runtime::CodeTable;
     use std::fmt::Write;
     use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
@@ -53,15 +54,15 @@ mod imp {
     static BASE: AtomicUsize = AtomicUsize::new(0);
     static FROM: AtomicUsize = AtomicUsize::new(0);
     static TO: AtomicUsize = AtomicUsize::new(0);
-    /// (host address of a translated block, its guest address), sorted by host address.
-    static CODE: AtomicPtr<(usize, u32)> = AtomicPtr::new(std::ptr::null_mut());
+    /// The program's block tables.
+    static CODE: AtomicPtr<CodeTable<ContFn>> = AtomicPtr::new(std::ptr::null_mut());
     static CODE_LEN: AtomicUsize = AtomicUsize::new(0);
     static mut OLD_SEGV: Option<libc::sigaction> = None;
     static INSTALLED: std::sync::Once = std::sync::Once::new();
 
     const PAGE: usize = 0x1000;
 
-    pub fn install(mem: &Memory, from: u32, blocks: &[(u32, ContFn)]) {
+    pub fn install(mem: &Memory, from: u32, blocks: CodeMap<ContFn>) {
         let base = mem.as_ptr() as usize;
         let round = |a: usize| a.checked_add(PAGE - 1).map(|a| a & !(PAGE - 1));
         let from = base.checked_add(from as usize).and_then(round);
@@ -84,11 +85,8 @@ mod imp {
             log::warn!("dos: guest memory guard: mprotect failed");
             return;
         }
-        let mut code: Vec<(usize, u32)> = blocks.iter().map(|&(a, f)| (f as usize, a)).collect();
-        code.sort_unstable();
-        let code: &'static mut [(usize, u32)] = Box::leak(code.into_boxed_slice());
-        CODE_LEN.store(code.len(), Ordering::Relaxed);
-        CODE.store(code.as_mut_ptr(), Ordering::Relaxed);
+        CODE_LEN.store(blocks.0.len(), Ordering::Relaxed);
+        CODE.store(blocks.0.as_ptr().cast_mut(), Ordering::Relaxed);
         BASE.store(base, Ordering::Relaxed);
         TO.store(to, Ordering::Relaxed);
         FROM.store(from, Ordering::Release);
@@ -112,10 +110,12 @@ mod imp {
         if p.is_null() {
             return None;
         }
-        // Safety: leaked by install, never freed or changed after.
+        // Safety: a CodeMap's tables, never freed or changed.
         let code = unsafe { std::slice::from_raw_parts(p, CODE_LEN.load(Ordering::Relaxed)) };
-        let i = code.partition_point(|&(h, _)| h <= pc);
-        i.checked_sub(1).and_then(|i| code.get(i)).map(|&(_, g)| g)
+        (CodeMap(code).iter())
+            .filter(|&(_, f)| f as usize <= pc)
+            .max_by_key(|&(_, f)| f as usize)
+            .map(|(g, _)| g)
     }
 
     fn host_pc(uctx: *mut libc::c_void) -> usize {
@@ -228,7 +228,7 @@ mod imp {
     use std::sync::atomic::{AtomicPtr, AtomicU64};
     pub static PAGES: AtomicU64 = AtomicU64::new(0);
     pub static REGS: AtomicPtr<Regs> = AtomicPtr::new(std::ptr::null_mut());
-    pub fn install(_: &Memory, _: u32, _: &[(u32, ContFn)]) {}
+    pub fn install(_: &Memory, _: u32, _: CodeMap<ContFn>) {}
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -240,7 +240,7 @@ mod tests {
     #[test]
     fn access_past_layout_is_logged_once_per_page() {
         let mut mem = Memory::leak_new(1 << 20);
-        install(&mem, 0x10_0000, &[]);
+        install(&mem, 0x10_0000, CodeMap::EMPTY);
         let before = pages_hit();
         assert_eq!(mem.read::<u32>(0x20_0000), 0);
         assert_eq!(pages_hit(), before + 1);

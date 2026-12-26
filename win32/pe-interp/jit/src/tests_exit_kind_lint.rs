@@ -9,16 +9,28 @@
 //! - a small number shifted to the kind's place (`4 << 32`, `(4 as u64) << 32`);
 //! - a kind compared with a number in IR text (`icmp eq i64 %kind, 4`);
 //! - a result's high half compared with one in Rust (`r >> 32 == 4`, or in an assert_eq);
-//! - an exit kind defined again (`const EXIT_RET: u32 = 4;`): only exit_kind.rs has numbers.
+//! - an exit kind defined again (`const EXIT_RET: u32 = 4;`): only exit_kind.rs has numbers;
+//! - a result tested for kind 0 by its size in IR text (`icmp ult i64 %res, 4294967296`):
+//!   that was "go on" under the old numbering and is a return now. Told from a 4 GiB bound
+//!   by the value's name only (`result_name`).
 //!
-//! `1 << 32` and 4294967296 are left alone, being 4 GiB everywhere else, and so is a high
-//! half compared with 0 (an overflow test). Comment lines are skipped, and so is a line with
-//! the words `exit-kind-lint: ok` for a number that is right as it stands.
+//! `1 << 32` and 4294967296 are otherwise left alone, being 4 GiB everywhere else, and so is
+//! a high half compared with 0 (an overflow test), and a number that is one operand of
+//! arithmetic before the shift (`n * 4 << 32`). Comment lines are skipped, and so is a line
+//! with the words `exit-kind-lint: ok` for a number that is right as it stands.
+//!
+//! Right code it refuses all the same, each of which takes that comment (none is in the tree):
+//! a hex constant from 0x2_0000_0000 to 0xF_FFFF_FFFF (a 36-bit mask, an 8 GiB bound); a
+//! decimal between 2^32 and 2^36 on a line with `i64` in it; a high half compared with 1 to 15
+//! in ordinary 64-bit arithmetic (`if sum >> 32 == 1`); a constant of another meaning named
+//! `EXIT_<something>` with a number; an IR value with `kind` in its name compared with any
+//! number, 0 included (0 is EXIT_RET).
 //!
 //! What a scan of lines can't see: a kind compared after it was taken apart
 //! (`match kind { 4 => .. }`), a number stored as a JIT region's S_KIND, a shift split over
-//! two lines, and code that relied on the old kind 0 by writing no kind at all (a bare
-//! zero-extended pc meant "go on" and is a return now). Against those stands only the ABI
+//! two lines, a result under a name `result_name` doesn't know compared with 4 GiB, and code
+//! that relied on the old kind 0 by writing no kind at all (a bare zero-extended pc meant
+//! "go on" and is a return now). Against those stands only the ABI
 //! number in `runtime::ir_mode_check!`, which makes such a branch's generated code refuse to
 //! build, and the tests of whatever the branch added.
 
@@ -117,6 +129,25 @@ fn without_args(word: &str) -> String {
         .collect()
 }
 
+/// The name of the IR value `word`, format arguments taken out: `%kind`, `%{me}kind` and
+/// `{me}kind` (an argument that carries the `%`) are all `kind`. None for anything else.
+fn ir_name(word: &str) -> Option<String> {
+    if !word.starts_with(['%', '{']) {
+        return None;
+    }
+    Some(without_args(word).trim_start_matches('%').to_string())
+}
+
+/// Whether an IR value's name is one this code gives a compiled function's whole result:
+/// `r`, or a name ending in `res`, `result` or `packed`, digits after it aside.
+fn result_name(name: &str) -> bool {
+    let name = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    name == "r"
+        || ["res", "result", "packed"]
+            .iter()
+            .any(|s| name.ends_with(s))
+}
+
 /// What `line` does with an exit kind as a number, if anything.
 fn literal_kind(line: &str) -> Option<&'static str> {
     if line.trim_start().starts_with("//") || line.contains("exit-kind-lint: ok") {
@@ -140,7 +171,10 @@ fn literal_kind(line: &str) -> Option<&'static str> {
         if packed {
             return Some("a result with its kind written as a number");
         }
+        // `n * 4 << 32` shifts the product: `*`, `/`, `%`, `+` and `-` bind before `<<`.
+        let operand = before.trim_end().ends_with(['*', '/', '%', '+', '-']);
         if (2..16).contains(&v)
+            && !operand
             && let Some(by) = after_literal(before, after).and_then(|a| a.strip_prefix("<<"))
             && let Some(rest) = by.trim_start().strip_prefix("32")
             && !rest.starts_with(|c: char| c.is_ascii_digit())
@@ -148,11 +182,20 @@ fn literal_kind(line: &str) -> Option<&'static str> {
             return Some("a number shifted to the kind's place");
         }
         let b = before.trim_end();
+        // "Is the kind 0" as a size test of the whole result: below 4 GiB, or not.
+        if (v == 1 << 32 || v == u128::from(u32::MAX))
+            && !hex
+            && line.contains("icmp")
+            && let Some(operand) = b.strip_suffix(',')
+            && let Some(word) = operand.split_whitespace().last()
+            && ir_name(word).is_some_and(|n| result_name(&n))
+        {
+            return Some("a result tested for kind 0 by its size");
+        }
         if line.contains("icmp")
             && let Some(operand) = b.strip_suffix(',')
             && let Some(word) = operand.split_whitespace().last()
-            && without_args(word).starts_with('%')
-            && without_args(word).contains("kind")
+            && ir_name(word).is_some_and(|n| n.contains("kind"))
         {
             return Some("a kind compared with a number in IR text");
         }
@@ -186,11 +229,17 @@ fn the_scan_finds_a_literal_kind() {
         "    (3 << 32) | pc",
         "  %ok = icmp eq i64 %kind, 4",
         "  {me}ok = icmp ne i32 %{me}kind, 0",
+        "  {me}normal = icmp eq i64 {me}kind, 4",
         "if (r >> 32) as u32 == 4 {",
         "if r >> 32 != 4 {",
         "assert_eq!((x >> 32) as u32, 4, \"{name}\");",
         "const EXIT_RET: u32 = 4;",
         "    pub const EXIT_NEXT: u32 = 0;",
+        // The old test for kind 0, by the result's size.
+        "  %go = icmp ult i64 %r, 4294967296",
+        "  {me}go = icmp ult i64 {me}res, 4294967296",
+        "  %left = icmp uge i64 %result2, 4294967296",
+        "  %go = icmp ule i64 %{t}packed, 4294967295",
     ] {
         assert!(literal_kind(bad).is_some(), "not found in: {bad}");
     }
@@ -210,6 +259,11 @@ fn the_scan_finds_a_literal_kind() {
         "let x = (1u64 << 32 | 5) / d as u64;",
         "let carry = (1u64 << 32) as f64;",
         "        4294967296.0,",
+        "  {t}fits = icmp ult i64 {t}last, 4294967296",
+        "  %fits = icmp ult i64 %r4, 65536",
+        // A product shifted, not a kind.
+        "let wide = n * 4 << 32;",
+        "let wide = (base + 3) << 32;",
         // Another kind of kind, a 64-bit address, a format argument named kind.
         "if kind == 4 {",
         "const BASE: u64 = 0x1_4000_1000;",

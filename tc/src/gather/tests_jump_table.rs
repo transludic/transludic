@@ -3,8 +3,10 @@
 //! start with one; the scan took the zero for padding, ended an unbounded table there and
 //! left the cases after it to the interpreter. Each test lays a switch out by its encodings
 //! and compares the blocks discovery finds (start -> the addresses of its instructions).
+//!
+//! And tables a call reads: their words are functions, a switch's are not.
 
-use super::tests_tables::{Layout, discover, layout, module};
+use super::tests_tables::{Layout, discover, gather, layout, module};
 
 /// A switch on eax over four cases, its table at 0x1040, zeros after it:
 ///   1010: 40 / c3                inc eax; ret             case 0
@@ -131,5 +133,34 @@ fn zero_byte_that_does_not_start_code_ends_the_scan() {
         let (got, cases) = switch(false, case1);
         assert_eq!(got, blocks(false, false), "{case1:x?}");
         assert_eq!(cases, [0x1010]);
+    }
+}
+
+/// --scan-immediates makes the words of a table in data that a call reads functions of their
+/// own (recover_tables), one that other code jumps to as well; those of a jmp's table stay
+/// labels.
+///   1000: ff 14 85 00 50 00 00   call [eax*4 + 0x5000]    (ff 24 85: jmp)
+///   1007: c3                     ret
+///   1010: b9 01 00 00 00 / eb 01 mov ecx, 1; jmp 0x1018   function 0
+///   1018: 40 / c3                inc eax; ret             function 1
+///   5000: 10 10 00 00  18 10 00 00
+#[test]
+fn a_called_tables_words_are_functions() {
+    for (modrm, functions) in [(0x14, &[0x1010, 0x1018][..]), (0x24, &[])] {
+        let mut state = module(
+            0x1000..0x3000,
+            &[
+                (0x1000, &[0xff, modrm, 0x85, 0x00, 0x50, 0, 0, 0xc3]),
+                (0x1010, &[0xb9, 1, 0, 0, 0, 0xeb, 0x01, 0xcc, 0x40, 0xc3]),
+            ],
+        );
+        state.mem.reserve("data".into(), 0x5000, 0x1000);
+        state
+            .mem
+            .write_bytes(0x5000, &[0x10, 0x10, 0, 0, 0x18, 0x10, 0, 0]);
+        let mut g = gather(&mut state, &[0x1000], &[]);
+        g.scan_immediates = true;
+        state.gather(g);
+        assert_eq!(state.entries, functions, "{modrm:x}");
     }
 }

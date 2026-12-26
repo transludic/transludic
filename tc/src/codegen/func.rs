@@ -49,6 +49,9 @@ use super::structure;
 use super::{CodeGen, get_reg, long_mode};
 use crate::{Block, BlockType, Instr};
 
+#[path = "refused.rs"]
+pub(super) mod refused;
+
 pub struct Func {
     pub entry: u32,
     pub blocks: BTreeSet<u32>,
@@ -67,11 +70,16 @@ pub struct Partition {
 }
 
 /// Larger functions are split into consecutive chunks, each compiled as its own function,
-/// except for compact IR switches below. LLVM's time grows faster than linearly with function size
-/// (SoftDrv's 2127-block DrawComplexSurface took 20+ minutes on its own). A chunk can't be
-/// structured, and every call into a split function returns through the trampoline, so its
-/// caller resumes mid-function. Render's OccludeBsp has 485 blocks.
-const MAX_FUNC_BLOCKS: usize = 500;
+/// except for compact IR switches below and, with --target native, every function lowered to
+/// IR. rustc's time grows faster than linearly with function size (SoftDrv's 2127-block
+/// DrawComplexSurface took 20+ minutes on its own; opt and llc take its IR whole in under a
+/// minute), and in a browser a large body with many entries has more locals than its first
+/// compiler tier's frames bear. A split function costs run time: a chunk can't be structured,
+/// a jump into another chunk goes through the trampoline, and the first one after a call
+/// unwinds every caller, which resumes mid-function. (The trampoline also serves interrupts: a
+/// loop without calls in one function isn't interrupted, whatever its size.) Render's OccludeBsp
+/// has 485 blocks.
+pub(super) const MAX_FUNC_BLOCKS: usize = 500;
 
 thread_local! {
     /// Set while gen_func_instr catches a codegen panic, whose message the panic hook (see
@@ -231,16 +239,19 @@ pub fn partition(
         module_entry,
         extra_entries,
         |_| false,
+        |_| false,
         None,
     )
 }
 
+/// `whole`: the functions that stay whole at any size, unless `limit` sets one.
 pub(super) fn partition_selected(
     blocks: &HashMap<u32, Block>,
     jump_targets: &HashMap<u32, Vec<u32>>,
     module_entry: u32,
     extra_entries: &[u32],
     wants_ir: impl Fn(u32) -> bool,
+    whole: impl Fn(&Func) -> bool,
     limit: Option<usize>,
 ) -> Partition {
     let mut succs: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
@@ -330,8 +341,9 @@ pub(super) fn partition_selected(
     funcs.retain(|f| {
         if f.blocks.len() <= max
             || (limit.is_none()
-                && f.blocks.iter().copied().all(&wants_ir)
-                && compact_switch(f, blocks, &succs))
+                && (whole(f)
+                    || (f.blocks.iter().copied().all(&wants_ir)
+                        && compact_switch(f, blocks, &succs))))
         {
             return true;
         }
@@ -398,17 +410,51 @@ pub fn loop_heads(
     part: &Partition,
     blocks: &HashMap<u32, Block>,
 ) -> std::collections::HashSet<u32> {
-    let mut set = std::collections::HashSet::new();
-    for &b in &f.blocks {
-        if let Some(is) = instrs(&blocks[&b]) {
-            for t in edges(is, &part.jump_targets).0 {
-                if t <= b && f.blocks.contains(&t) {
-                    set.insert(t);
-                }
-            }
+    let code = pieces(f, blocks);
+    back_edges(&code, part).map(|(_, t)| t).collect()
+}
+
+/// The code of `f` by the blocks it has in the IR. front::tcfn::form starts a block after each
+/// call, trap and repeated string instruction inside a block of tc's, and where two of them start
+/// at one address it keeps the first, from the lowest of tc's blocks (the entry's before all): a
+/// jump to that address goes to the kept one, which may run on past the end of tc's block there,
+/// and jump back to itself (deusex-web issue 3037). So what is said about a function's loops
+/// goes by these.
+pub(super) fn pieces<'a>(f: &Func, blocks: &'a HashMap<u32, Block>) -> BTreeMap<u32, &'a [Instr]> {
+    let ends = |i: &Instr| {
+        matches!(
+            i.iced.flow_control(),
+            FlowControl::Call | FlowControl::IndirectCall
+        ) || crate::front::tcfn::is_trap(&i.iced)
+            || crate::front::tcfn::is_rep_string(&i.iced)
+    };
+    let mut order: Vec<u32> = f.blocks.iter().copied().collect();
+    order.sort_by_key(|&b| (b != f.entry, b));
+    let mut code = BTreeMap::new();
+    for b in order {
+        let mut at = b;
+        let mut rest = blocks.get(&b).and_then(instrs).unwrap_or(&[]);
+        while !rest.is_empty() {
+            let n = rest.iter().position(&ends).map_or(rest.len(), |k| k + 1);
+            let (piece, after) = rest.split_at(n);
+            code.entry(at).or_insert(piece);
+            at = piece[n - 1].next_ip().to_addr();
+            rest = after;
         }
     }
-    set
+    code
+}
+
+/// The jumps back in `code` (`pieces`), as the block each is in and the loop head it goes to.
+pub(super) fn back_edges(
+    code: &BTreeMap<u32, &[Instr]>,
+    part: &Partition,
+) -> impl Iterator<Item = (u32, u32)> {
+    code.iter().flat_map(move |(&b, is)| {
+        let mut to = edges(is, &part.jump_targets).0;
+        to.retain(|t| *t <= b && code.contains_key(t));
+        to.into_iter().map(move |t| (b, t))
+    })
 }
 
 impl CodeGen<'_> {
@@ -460,10 +506,9 @@ impl CodeGen<'_> {
         addr: u32,
     ) -> bool {
         let mut heads = self.barrier_heads.borrow_mut();
-        if heads.0 != f.entry || heads.1.is_empty() && f.entry != 0 {
-            *heads = (f.entry, barrier_heads(self.module, f, part, blocks));
-        }
-        heads.1.contains(&addr)
+        heads.take_if(|(entry, _)| *entry != f.entry);
+        let make = || (f.entry, barrier_heads(self.module, f, part, blocks));
+        heads.get_or_insert_with(make).1.contains(&addr)
     }
 
     /// Whether `addr` heads a loop that may wait for another thread with no call in it, and so
@@ -479,10 +524,9 @@ impl CodeGen<'_> {
             return None;
         }
         let mut heads = self.spin_heads.borrow_mut();
-        if heads.0 != f.entry || heads.1.is_empty() && f.entry != 0 {
-            *heads = (f.entry, spin_heads(f, part, blocks));
-        }
-        heads.1.get(&addr).copied()
+        heads.take_if(|(entry, _)| *entry != f.entry);
+        let make = || (f.entry, spin_heads(self.module, f, part, blocks));
+        heads.get_or_insert_with(make).1.get(&addr).copied()
     }
 
     /// What crosses calls and returns of the flags: nothing, by the ABI (SPILL_DF); in a flat
@@ -632,6 +676,13 @@ pub(super) fn localize(text: &str, mmx: bool, static_fpu: bool, x87p: bool) -> S
             "regs.spill{w}(&mut ctx.{cpu}.regs); ctx.cpu.flags = flags.to_flags();\n{text}regs.reload{w}(&ctx.{cpu}.regs); flags = LFlags::from_flags(ctx.cpu.flags);{x87p}\n"
         );
     }
+    // A string op leaves DF in the Context (above), and nothing stores the flags at a call: the
+    // instruction that clears it does so there too.
+    if text.contains("ctx.cpu.flags.set(Flags::DF, false);") {
+        out.push_str("CTX.cpu.flags.remove(Flags::DF);\n");
+    } else if text.contains("ctx.cpu.flags = Flags::from_bits_retain(") {
+        out.push_str("CTX.cpu.flags = flags.to_flags();\n");
+    }
     out.replace("ctx.memory.", "mem.")
         .replace("ctx.cpu64.regs", "regs")
         .replace("ctx.cpu.regs", "regs")
@@ -640,6 +691,7 @@ pub(super) fn localize(text: &str, mmx: bool, static_fpu: bool, x87p: bool) -> S
             "flags = LFlags::from_bits_retain(",
         )
         .replace("ctx.cpu.flags", "flags")
+        .replace("CTX.", "ctx.")
 }
 
 /// TC_SPIN_CHECK=0 turns the spin checks (spin_heads) off.
@@ -665,30 +717,21 @@ const SPIN_MAX: usize = 8;
 /// A loop is approximated by its head's address range: from the head to the furthest block that
 /// jumps back to it.
 pub(super) fn spin_heads(
+    module: &crate::Module,
     f: &Func,
     part: &Partition,
     blocks: &HashMap<u32, Block>,
 ) -> HashMap<u32, bool> {
-    let mut ends: BTreeMap<u32, u32> = BTreeMap::new();
-    for &b in &f.blocks {
-        if let Some(is) = blocks.get(&b).and_then(instrs) {
-            for t in edges(is, &part.jump_targets).0 {
-                if t <= b && f.blocks.contains(&t) {
-                    let e = ends.entry(t).or_insert(b);
-                    *e = (*e).max(b);
-                }
-            }
-        }
-    }
+    let code = pieces(f, blocks);
+    // By rising block: the last one stands.
+    let ends: BTreeMap<u32, u32> = back_edges(&code, part).map(|(b, t)| (t, b)).collect();
     let mut info = iced_x86::InstructionInfoFactory::new();
-    let mut waits = super::waits::Waits::new(f, part, blocks);
+    let mut waits = super::waits::Waits::new(module, f, part, blocks);
     let mut heads = HashMap::new();
     for (&head, &last) in &ends {
-        let body: Vec<&iced_x86::Instruction> = f
-            .blocks
+        let body: Vec<&iced_x86::Instruction> = code
             .range(head..=last)
-            .filter_map(|b| blocks.get(b).and_then(instrs))
-            .flatten()
+            .flat_map(|(_, is)| is.iter())
             .map(|i| &i.iced)
             .collect();
         if body.iter().any(|i| i.mnemonic() == Mnemonic::Pause) {
@@ -904,34 +947,45 @@ pub(super) fn barrier_heads(
     part: &Partition,
     blocks: &HashMap<u32, Block>,
 ) -> std::collections::HashSet<u32> {
+    loops(module, f, part, blocks)
+        .into_iter()
+        .filter(|(_, l)| l.barrier)
+        .map(|(head, _)| head)
+        .collect()
+}
+
+/// One loop of a function, as CodeGen::needs_barrier judges it.
+pub(super) struct Loop {
+    /// The furthest block that jumps back to the head.
+    pub last: u32,
+    pub barrier: bool,
+    /// What gives it a barrier, or what kind of loop goes without (needs_barrier's list).
+    pub why: &'static str,
+}
+
+/// Every loop of `f` that needs_barrier judges, by its head: the heads are `loop_heads`.
+pub(super) fn loops(
+    module: &crate::Module,
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+) -> BTreeMap<u32, Loop> {
     // Each loop head and the furthest block that jumps back to it.
-    let mut ends: BTreeMap<u32, u32> = BTreeMap::new();
-    for &b in &f.blocks {
-        if let Some(is) = blocks.get(&b).and_then(instrs) {
-            for t in edges(is, &part.jump_targets).0 {
-                if t <= b && f.blocks.contains(&t) {
-                    let e = ends.entry(t).or_insert(b);
-                    *e = (*e).max(b);
-                }
-            }
-        }
-    }
-    let mut set = std::collections::HashSet::new();
+    let code = pieces(f, blocks);
+    // By rising block: the last one stands.
+    let ends: BTreeMap<u32, u32> = back_edges(&code, part).map(|(b, t)| (t, b)).collect();
+    let mut set = BTreeMap::new();
     let mut info = iced_x86::InstructionInfoFactory::new();
-    let mut waits = super::waits::Waits::new(f, part, blocks);
+    let mut waits = super::waits::Waits::new(module, f, part, blocks);
     for (&head, &last) in &ends {
-        let body: Vec<&[Instr]> = f
-            .blocks
-            .range(head..=last)
-            .filter_map(|b| blocks.get(b).and_then(instrs))
-            .collect();
+        let body: Vec<&[Instr]> = code.range(head..=last).map(|(_, &is)| is).collect();
         let end = body
             .last()
             .and_then(|is| is.last())
             .map_or(last, |i| i.next_ip().to_addr());
         let inside = |t: u32| t >= head && t < end;
         let mut exits = false;
-        let mut needs = false;
+        let mut needs: Option<&'static str> = None;
         for is in &body {
             let lastf = is.last().map(|i| i.iced.flow_control());
             if matches!(
@@ -949,10 +1003,12 @@ pub(super) fn barrier_heads(
                 if matches!(
                     fc,
                     FlowControl::Call | FlowControl::IndirectCall | FlowControl::Interrupt
-                ) || shared_access(module, &i.iced)
-                    || i.iced.mnemonic() == Mnemonic::Pause
-                {
-                    needs = true;
+                ) {
+                    needs = needs.or(Some("call"));
+                } else if shared_access(module, &i.iced) {
+                    needs = needs.or(Some("global"));
+                } else if i.iced.mnemonic() == Mnemonic::Pause {
+                    needs = needs.or(Some("pause"));
                 }
             }
         }
@@ -964,11 +1020,22 @@ pub(super) fn barrier_heads(
             .map(|i| &i.iced)
             .collect();
         if spin_shape(&mut info, &flat) {
-            needs = true;
+            needs = needs.or(Some("spin"));
         }
-        if needs || !exits || waits.waits(head) {
-            set.insert(head);
+        if needs.is_none() && exits && waits.waits(head) {
+            needs = Some("wait");
         }
+        let why = needs.unwrap_or(if !exits {
+            "noexit"
+        } else if flat.iter().any(|i| stores_memory(&mut info, i)) {
+            "stores"
+        } else if flat.len() > SPIN_MAX {
+            "long"
+        } else {
+            "scan"
+        });
+        let barrier = needs.is_some() || !exits;
+        set.insert(head, Loop { last, barrier, why });
     }
     set
 }
@@ -1314,7 +1381,13 @@ fn returns_float(blocks: &HashMap<u32, Block>, following: &[Instr]) -> usize {
         // fnsave, which reinitializes the FPU once saved, replaces the stack: the call's result
         // doesn't matter. fnstenv and fxsave only store the state, leaving the stack as it is:
         // look on past them.
-        if replaces_fpu_stack(instr.iced.mnemonic()) {
+        // FXAM can ask whether an empty stack is empty.
+        if replaces_fpu_stack(instr.iced.mnemonic())
+            || matches!(
+                instr.iced.mnemonic(),
+                Mnemonic::Fxam | Mnemonic::Fninit | Mnemonic::Finit
+            )
+        {
             return 0;
         }
         if is_fpu_state_image(instr.iced.mnemonic()) {
@@ -1363,6 +1436,79 @@ fn function_has_mmx(f: &Func, blocks: &HashMap<u32, Block>) -> bool {
     })
 }
 
+fn function_fpu(
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    ret_depths: &HashMap<u32, usize>,
+    extra: Option<&mut HashMap<u32, usize>>,
+) -> Result<Option<FpuPlan>, &'static str> {
+    // A chunk of a split function uses the whole function's plan: a sibling chunk jumping
+    // in leaves the stack in ctx (goto), and the prologue takes it from there at the depth
+    // the plan has for the block it enters at.
+    let whole = whole_function(f, part);
+    let plan_of = match &whole {
+        Some(w) => Some(w),
+        None if part.split.contains_key(&f.entry) => None,
+        None => Some(f),
+    };
+    plan_of
+        .filter(|_| function_has_fpu(f, blocks))
+        .map(|pf| analyze_fpu_why(pf, part, blocks, ret_depths, extra))
+        .transpose()
+}
+
+/// Project Rust mode's plan onto the IR block entries, including splits within a block.
+pub(super) fn ir_depths(
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    ret_depths: &HashMap<u32, usize>,
+    pcs: impl Iterator<Item = u32>,
+) -> Option<HashMap<u32, usize>> {
+    let mut depths = pcs.map(|pc| (pc, 0)).collect();
+    let plan = function_fpu(f, part, blocks, ret_depths, Some(&mut depths)).ok()??;
+    for (pc, d) in &mut depths {
+        if let Some(&entry) = plan.depth_in.get(pc) {
+            *d = entry;
+        }
+    }
+    Some(depths)
+}
+
+/// Feed the JIT execution tests' decoded blocks through tc's production planner.
+#[doc(hidden)]
+pub fn x87_test_plan(
+    entry: u32,
+    code: &[(u32, Vec<iced_x86::Instruction>)],
+    jumps: &HashMap<u32, Vec<u32>>,
+    pcs: impl Iterator<Item = u32>,
+) -> Option<HashMap<u32, usize>> {
+    let blocks = code
+        .iter()
+        .map(|(pc, body)| {
+            (
+                *pc,
+                Block {
+                    name: None,
+                    ty: BlockType::Instrs(
+                        body.iter()
+                            .map(|&iced| Instr {
+                                ip: crate::IP::Flat(iced.ip32()),
+                                iced,
+                                hint: None,
+                            })
+                            .collect(),
+                    ),
+                },
+            )
+        })
+        .collect();
+    let part = partition_selected(&blocks, jumps, entry, &[], |_| true, |_| false, None);
+    let f = part.funcs.iter().find(|f| f.entry == entry)?;
+    ir_depths(f, &part, &blocks, &ret_depths(&part, &blocks), pcs)
+}
+
 /// Compute the static x87 plan for `f`, or None if its stack depth isn't consistent.
 fn analyze_fpu(
     f: &Func,
@@ -1370,7 +1516,7 @@ fn analyze_fpu(
     blocks: &HashMap<u32, Block>,
     ret_depths: &HashMap<u32, usize>,
 ) -> Option<FpuPlan> {
-    analyze_fpu_why(f, part, blocks, ret_depths).ok()
+    analyze_fpu_why(f, part, blocks, ret_depths, None).ok()
 }
 
 /// analyze_fpu, with the reason a plan was rejected.
@@ -1379,9 +1525,11 @@ fn analyze_fpu_why(
     part: &Partition,
     blocks: &HashMap<u32, Block>,
     ret_depths: &HashMap<u32, usize>,
+    extra: Option<&mut HashMap<u32, usize>>,
 ) -> Result<FpuPlan, &'static str> {
     let cfg = Cfg::new(f, blocks, &part.jump_targets);
     let mut a = FpuDepth {
+        extra,
         part,
         ret_depths,
         after_call: HashMap::new(),
@@ -1410,6 +1558,7 @@ fn reject(cfg: &Cfg, instr: &Instr, d: i32, why: &'static str) -> &'static str {
 
 /// The x87 stack depth at block entry: one consistent value, or the plan is rejected.
 struct FpuDepth<'p> {
+    extra: Option<&'p mut HashMap<u32, usize>>,
     part: &'p Partition,
     ret_depths: &'p HashMap<u32, usize>,
     after_call: HashMap<u32, usize>,
@@ -1426,7 +1575,23 @@ impl Analysis for FpuDepth<'_> {
         let block = cfg.code(b);
         let mut d = *depth as i32;
         for (k, instr) in block.iter().enumerate() {
+            // tcfn also splits at builtin calls, REP and traps.
+            if k != 0
+                && let Some(slot) = self
+                    .extra
+                    .as_deref_mut()
+                    .and_then(|m| m.get_mut(&instr.ip.to_addr()))
+            {
+                *slot = d as usize;
+            }
             let m = instr.iced.mnemonic();
+            if matches!(m, Mnemonic::Fninit | Mnemonic::Finit) {
+                d = 0;
+                continue;
+            }
+            if m == Mnemonic::Fxam && d == 0 {
+                return Err(reject(cfg, instr, d, "fxam examines the incoming stack"));
+            }
             if is_fpu_state_image(m) {
                 // fnsave empties the stack; the restores are assumed to bring back the depth
                 // they are at (fpu.rs checks it).
@@ -1628,6 +1793,27 @@ pub fn flag_modes(
         .filter_map(|t| part.owner.get(t))
         .map(|&o| part.split.get(&o).copied().unwrap_or(o))
         .collect();
+    // Direct calls and out-of-function jumps into the middle of a function (not to an entry):
+    // the callee/target is the block there, whose flags in are what the edge hands; its function
+    // returns for it.
+    let entries: HashSet<u32> = part.funcs.iter().map(|f| f.entry).collect();
+    let mut inner_calls: HashSet<u32> = part
+        .funcs
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .filter_map(|b| blocks.get(b).and_then(instrs))
+        .flatten()
+        .filter(|i| i.iced.mnemonic() == iced_x86::Mnemonic::Call)
+        .filter_map(|i| near_target(&i.iced))
+        .filter(|t| !entries.contains(t))
+        .collect();
+    for (targets, _) in exits.values() {
+        for &t in targets {
+            if !entries.contains(&t) && part.owner.contains_key(&t) {
+                inner_calls.insert(t);
+            }
+        }
+    }
     let mut readers = HashSet::new();
     let mut returners: HashSet<u32> = HashSet::new();
     loop {
@@ -1643,7 +1829,16 @@ pub fn flag_modes(
             if live.get(&f.entry).copied().unwrap_or(1) != 0 {
                 next.insert(f.entry);
             }
-            consumed.extend(c);
+            for &t in f.blocks.iter().filter(|t| inner_calls.contains(t)) {
+                if live.get(&t).copied().unwrap_or(1) != 0 {
+                    next.insert(t);
+                }
+            }
+            // A call into the middle of a function returns through that function's ret.
+            consumed.extend(c.into_iter().map(|t| match entries.contains(&t) {
+                true => t,
+                false => part.owner.get(&t).copied().unwrap_or(t),
+            }));
             indirect |= ind;
         }
         // Close over chunks split from a returning function (they return for it), the
@@ -1688,6 +1883,127 @@ pub fn flag_modes(
     }
 }
 
+fn flags_live_off() -> bool {
+    #[cfg(test)]
+    if let Some(on) = super::FLAGS_LIVE_TEST.get() {
+        return !on;
+    }
+    std::env::var("TC_FLAGS_LIVE").as_deref() == Ok("0")
+}
+
+/// Inter-procedural AF-only fixpoint (companion to `flag_modes`): returns `(af_entry, af_ret)`,
+/// where `af_entry` are functions/chunks/blocks that can reach an AF reader before AF is killed
+/// and `af_ret` are functions/chunks whose callers can read AF after calling them.
+pub fn af_modes(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    taken: &std::collections::HashSet<u32>,
+) -> (
+    std::collections::HashSet<u32>,
+    std::collections::HashSet<u32>,
+) {
+    use std::collections::HashSet;
+    let exits: HashMap<u32, (Vec<u32>, bool)> = part
+        .funcs
+        .iter()
+        .map(|f| {
+            let cfg = Cfg::new(f, blocks, &part.jump_targets);
+            (f.entry, super::flaglive::exits(&cfg))
+        })
+        .collect();
+    let taken_funcs: HashSet<u32> = taken
+        .iter()
+        .filter_map(|t| part.owner.get(t))
+        .map(|&o| part.split.get(&o).copied().unwrap_or(o))
+        .collect();
+    let entries: HashSet<u32> = part.funcs.iter().map(|f| f.entry).collect();
+    let mut inner_calls: HashSet<u32> = part
+        .funcs
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .filter_map(|b| blocks.get(b).and_then(instrs))
+        .flatten()
+        .filter(|i| i.iced.mnemonic() == iced_x86::Mnemonic::Call)
+        .filter_map(|i| near_target(&i.iced))
+        .filter(|t| !entries.contains(t))
+        .collect();
+    for (targets, _) in exits.values() {
+        for &t in targets {
+            if !entries.contains(&t) && part.owner.contains_key(&t) {
+                inner_calls.insert(t);
+            }
+        }
+    }
+    let mut readers = HashSet::new();
+    let mut returners: HashSet<u32> = HashSet::new();
+    loop {
+        let mut next = HashSet::new();
+        let mut consumed = HashSet::new();
+        let mut indirect = false;
+        // For split chunks with an unresolved indirect jump, conservatively seed AF if any
+        // sibling chunk in the same whole function already has AF live at entry.
+        let mut split_af: HashSet<u32> = HashSet::new();
+        for (&chunk, &whole) in &part.split {
+            if readers.contains(&chunk) {
+                split_af.insert(whole);
+            }
+        }
+        for f in &part.funcs {
+            let cfg = Cfg::new(f, blocks, &part.jump_targets);
+            let unknown_reads = part
+                .split
+                .get(&f.entry)
+                .is_some_and(|w| split_af.contains(w));
+            let (live, c, ind) =
+                super::flaglive::af_live_in_calls(&cfg, &readers, &returners, unknown_reads);
+            if live.get(&f.entry).copied().unwrap_or(false) {
+                next.insert(f.entry);
+            }
+            for &t in f.blocks.iter().filter(|t| inner_calls.contains(t)) {
+                if live.get(&t).copied().unwrap_or(false) {
+                    next.insert(t);
+                }
+            }
+            consumed.extend(c.into_iter().map(|t| match entries.contains(&t) {
+                true => t,
+                false => part.owner.get(&t).copied().unwrap_or(t),
+            }));
+            indirect |= ind;
+        }
+        let mut work: Vec<u32> = consumed.iter().copied().collect();
+        let mut taken_added = false;
+        loop {
+            if indirect && !taken_added {
+                taken_added = true;
+                work.extend(taken_funcs.iter().copied().filter(|&f| consumed.insert(f)));
+            }
+            let Some(f) = work.pop() else {
+                break;
+            };
+            let chunks = part
+                .split
+                .iter()
+                .filter(|&(_, &parent)| parent == f)
+                .map(|(&c, _)| c);
+            let (targets, unknown) = exits.get(&f).cloned().unwrap_or_default();
+            indirect |= unknown;
+            let owners = targets
+                .into_iter()
+                .map(|t| part.owner.get(&t).copied().unwrap_or(t));
+            for g in chunks.chain(owners).collect::<Vec<_>>() {
+                if consumed.insert(g) {
+                    work.push(g);
+                }
+            }
+        }
+        if next == readers && consumed == returners {
+            return (readers, returners);
+        }
+        readers = next;
+        returners = consumed;
+    }
+}
+
 /// flaglive::live_in_calls of one function (TC_FLAGS_LIVE=0: everything live).
 pub fn flags_live_in_calls(
     f: &Func,
@@ -1695,15 +2011,43 @@ pub fn flags_live_in_calls(
     blocks: &HashMap<u32, Block>,
     mode: &super::flaglive::CallFlags,
 ) -> (HashMap<u32, u32>, std::collections::HashSet<u32>, bool) {
-    if std::env::var("TC_FLAGS_LIVE").as_deref() == Ok("0") {
-        return (HashMap::new(), Default::default(), false);
+    if flags_live_off() {
+        let live = f
+            .blocks
+            .iter()
+            .map(|&b| (b, super::flaglive::ALL))
+            .collect();
+        if matches!(mode, super::flaglive::CallFlags::Abi) {
+            return (live, Default::default(), false);
+        }
+        let mut consumed = std::collections::HashSet::new();
+        let mut indirect = false;
+        for i in f
+            .blocks
+            .iter()
+            .filter_map(|b| blocks.get(b).and_then(instrs))
+            .flatten()
+            .filter(|i| i.iced.mnemonic() == Mnemonic::Call)
+        {
+            match near_target(&i.iced) {
+                Some(t) => {
+                    consumed.insert(t);
+                }
+                None => indirect = true,
+            }
+        }
+        return (live, consumed, indirect);
     }
     super::flaglive::live_in_calls(&Cfg::new(f, blocks, &part.jump_targets), mode)
 }
 
 fn flags_live_in(f: &Func, part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32, u32> {
-    if std::env::var("TC_FLAGS_LIVE").as_deref() == Ok("0") {
-        return HashMap::new();
+    if flags_live_off() {
+        return f
+            .blocks
+            .iter()
+            .map(|&b| (b, super::flaglive::ALL))
+            .collect();
     }
     super::flaglive::live_in(&Cfg::new(f, blocks, &part.jump_targets))
 }
@@ -2043,8 +2387,9 @@ impl<'a> CodeGen<'a> {
             Some(&o) if group(f.entry).is_some() && group(f.entry) == group(o) => {
                 format!("{spill} ctx.cpu.flags = flags.to_flags(); return {t:#x};")
             }
-            // Hot code never names cold code (TC_KEEP_FUNCS): dispatch takes it.
-            Some(&o) if self.cold_target(o) => {
+            // Hot code never names cold code (TC_KEEP_FUNCS), nor x86-64 IR functions (which
+            // have no per-function `f_X` wrapper): dispatch takes them.
+            Some(&o) if self.cold_target(o) || self.ir_lowered.contains(&o) => {
                 format!("{spill} ctx.cpu.flags = flags.to_flags(); return ctx.dispatch({t:#x});")
             }
             Some(&o) => format!(
@@ -2246,7 +2591,9 @@ impl<'a> CodeGen<'a> {
             return None;
         };
         let o = *part.owner.get(&c)?;
-        if self.cold_target(o) {
+        // A profile can name a block that isn't an entry (kept.rs), or an x86-64 IR function
+        // without a per-function `f_X` wrapper: dispatch's then.
+        if self.cold_target(o) || !self.is_entry(c) || self.ir_lowered.contains(&o) {
             return None;
         }
         let w = if part.split.contains_key(&o) || c != o {
@@ -2639,7 +2986,7 @@ impl<'a> CodeGen<'a> {
                     near_target(&last.iced).map(|t| resolve_call(blocks, t)),
                 ) {
                     (FlowControl::Call, Some(CallTarget::Code(t))) => match part.owner.get(&t) {
-                        Some(&o) if self.cold_target(o) => {
+                        Some(&o) if self.cold_target(o) || self.ir_lowered.contains(&o) => {
                             (format!("ctx.dispatch({t:#x})"), 0xff, false)
                         }
                         Some(&o) => {
@@ -2946,28 +3293,15 @@ impl<'a> CodeGen<'a> {
         blocks: &HashMap<u32, Block>,
         ret_depths: &HashMap<u32, usize>,
     ) -> bool {
-        // A chunk of a split function uses the whole function's plan: a sibling chunk jumping
-        // in leaves the stack in ctx (goto), and the prologue takes it from there at the depth
-        // the plan has for the block it enters at.
-        let whole = whole_function(f, part);
-        let plan_of = match &whole {
-            Some(w) => Some(w),
-            None if part.split.contains_key(&f.entry) => None,
-            None => Some(f),
-        };
-        let fpu = if let Some(pf) = plan_of.filter(|_| function_has_fpu(f, blocks)) {
-            match analyze_fpu_why(pf, part, blocks, ret_depths) {
-                Ok(p) => Some(p),
-                Err(why) => {
-                    if std::env::var_os("TC_FPU_DEBUG").is_some() {
-                        eprintln!("fpu {:x}: dynamic ({why})", f.entry);
-                    }
-                    *self.fpu_fallbacks.entry(why).or_default() += 1;
-                    None
+        let fpu = match function_fpu(f, part, blocks, ret_depths, None) {
+            Ok(p) => p,
+            Err(why) => {
+                if std::env::var_os("TC_FPU_DEBUG").is_some() {
+                    eprintln!("fpu {:x}: dynamic ({why})", f.entry);
                 }
+                *self.fpu_fallbacks.entry(why).or_default() += 1;
+                None
             }
-        } else {
-            None
         };
         let mmx = function_has_mmx(f, blocks);
         let x87p = function_has_fpu(f, blocks);
@@ -3045,17 +3379,21 @@ impl<'a> CodeGen<'a> {
     /// (see below), not just at return addresses.
     fn gen_prologue(&mut self, f: &Func, part: &Partition, mode: &FnMode, mid: bool) {
         // A chunk of a split function is entered mid-function from its siblings (goto stores
-        // the flags in ctx), where arithmetic flags may still be live; DF stays the ABI's 0.
+        // the flags in ctx), where arithmetic flags may still be live, and DF, which is clear
+        // at the function's own entry.
         // Likewise structured code entered mid-function (`mid`): its dispatcher form, entered
         // by a computed jump that left through dispatch, and the structured form itself,
         // entered from the dispatcher form (see gen_structured).
-        let ctx_flags = "{ let mut f = LFlags::from_flags(ctx.cpu.flags); f.df = false; f }";
+        let whole = part.split.get(&f.entry).unwrap_or(&f.entry);
+        let ctx_flags = format!(
+            "{{ let mut f = LFlags::from_flags(ctx.cpu.flags); if entry == {whole:#x} {{ f.df = false; }} f }}"
+        );
         // Flat DOS: flags read before they are set at the entry come from the caller (see
         // spill_flags).
         let entry_reads =
             self.module.is_flat_dos() && mode.flags_in.get(&f.entry).copied().unwrap_or(1) != 0;
         let flags = if part.split.contains_key(&f.entry) || entry_reads {
-            ctx_flags.to_string()
+            ctx_flags
         } else if mid {
             format!(
                 "if entry == {:#x} {{ LFlags::default() }} else {ctx_flags}",

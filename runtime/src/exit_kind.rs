@@ -15,8 +15,10 @@
 
 /// The number of the convention between tc's compiled code and this runtime. 1 (never written
 /// down) was EXIT_NEXT = 0 and EXIT_RET = 4; 2 loaded the call depth's offset from a global
-/// (`tcir_depth_off`).
-pub const ABI: u32 = 3;
+/// (`tcir_depth_off`); 3 had nothing of compiled code's below the call depth (`LEFT_OFF`);
+/// 4 used `LEFT_OFF` and `tcir_cold`; 5 returns word 0 for a normal return and drops `LEFT_OFF`;
+/// 6 adds shared register-form indirect dispatch `@tr_via` probing `func_cache` via `tcir_func_cache_off`.
+pub const ABI: u32 = 6;
 
 /// Where the call depth (`Context::depth`, a u32) is from the state pointer compiled code is
 /// given (`Context::cpu`'s address): just below it on every target, so a call's depth check is
@@ -69,8 +71,10 @@ pub const EXIT_CHUNK: u32 = 14;
 /// `pack` and `unpack` do the complement.
 ///
 /// Before anything produces it: one consumer takes a result's low half without testing the
-/// kind, the `leaf` path of the jit's `call_primary` (llvm_leaf.rs, a call of an inlined
-/// return-only body). Either such bodies never return EXIT_KEPT, or that path decodes it.
+/// kind, the `leaf` path of the jit's `call_primary` (llvm_leaf.rs). It is reached by calls
+/// of return-only bodies, which give EXIT_RET, and of guarded helpers, which have a `ret` of
+/// their own and can also give EXIT_UNWIND: both kinds keep the address in the low half.
+/// Either none of those bodies returns EXIT_KEPT, or that path decodes it.
 pub const EXIT_KEPT: u32 = u32::MAX;
 
 /// Every kind, with its name.
@@ -93,11 +97,16 @@ pub const ALL: [(u32, &str); 16] = [
     (EXIT_KEPT, "EXIT_KEPT"),
 ];
 
-// An ordinary return is the bare address, and no two kinds share a number.
+/// Every kind that travels in a word is below this (theseus-jit calls.rs, ARM64's packed word).
+pub const KINDS: u32 = 64;
+
+// An ordinary return is the bare address, no two kinds share a number, and each is below
+// KINDS.
 const _: () = {
     assert!(EXIT_RET == 0);
     let mut i = 0;
     while i < ALL.len() {
+        assert!(ALL[i].0 < KINDS || ALL[i].0 == EXIT_KEPT);
         let mut j = i + 1;
         while j < ALL.len() {
             assert!(ALL[i].0 != ALL[j].0);

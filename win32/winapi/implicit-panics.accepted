@@ -98,11 +98,6 @@ crash.rs::coverage_json::index::bits[k/8] 1
 crash.rs::fail_test::arith::runtime::guest_size()asu32+(16<<20) 1
 crash.rs::fail_test::explicit::panic!("THESEUS_FAIL_TEST:{kind}") 1
 crash.rs::fail_test::unwrap::FAIL_TEST.lock().unwrap() 1
-crash.rs::guard_guest::arith::(base+(1usize<<32)) 1
-crash.rs::guard_guest::arith::(base+mem.bytes.len()+(64<<10)+page-1) 1
-crash.rs::guard_guest::arith::from-base 1
-crash.rs::guard_guest::arith::to-base 1
-crash.rs::guard_guest::arith::to-from 1
 crash.rs::guard_guest::unwrap::GUARD.lock().unwrap() 1
 crash.rs::install::arith::now_ms()+(secs*1000.0)asu64 1
 crash.rs::install::unwrap::FAIL_TEST.lock().unwrap() 1
@@ -1225,29 +1220,17 @@ gl/state.rs::transpose::arith::(i%4)*4+i/4 1 # OpenGL front end / WebGPU layer (
 gl/state.rs::transpose::arith::i/4 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 gl/state.rs::transpose::index::m[(i%4)*4+i/4] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 handle.rs::V::reserve::arith::self.next.to_raw()+1 1
-heap.rs::FreeList::add_segment::arith::(size-(start-addr)) 1
-heap.rs::FreeList::add_segment::arith::addr+(4u32.wrapping_sub(addr)&SLACK) 1
-heap.rs::FreeList::add_segment::arith::self.size+=size 1
-heap.rs::FreeList::alloc::arith::(size-4-requested) 1
-heap.rs::FreeList::alloc::arith::addr+4 1
-heap.rs::FreeList::free::arith::addr-4 1
-heap.rs::FreeList::new::arith::(size-(start-addr)) 1
-heap.rs::FreeList::new::arith::addr+(4u32.wrapping_sub(addr)&SLACK) 1
+heap.rs::Core::alloc::explicit::panic!("heap{:#x}({})outofmemoryfor{size:#x}bytes",self.addr,self.desc) 1 # winapi's own allocations (dsound, winmm, hlocal, the CRT's malloc) abort with the heap's name when guest memory runs out; a program's HeapAlloc takes try_alloc and returns NULL (heap.rs::Heap:: until ticket 2977 renamed the type)
+heap.rs::Core::alloc_big::arith::(block-4-requested) 1 # block is requested + 4 rounded up to 8 (a checked add, two lines above) (heap.rs::Heap:: until ticket 2977 renamed the type)
+heap.rs::Core::alloc_big::arith::start+range_size 1 # the end of a range the pool or the mappings just gave: inside guest address space (heap.rs::Heap:: until ticket 2977 renamed the type)
+heap.rs::Core::big_blocks::arith::r.end-r.start 1 # a big block's range: made as start..start + size, and shrink only moves its end down to a page boundary past the block's header (heap.rs::Heap:: until ticket 2977 renamed the type)
+heap.rs::Core::shrink::arith::(new_block-4-size) 1 # new_block is size + 4 rounded up to 8 (heap.rs::Heap:: until ticket 2977 renamed the type)
+heap.rs::Core::shrink::arith::(size+4+SLACK) 1 # HeapReAlloc calls shrink only with a size no larger than the live block's own, which is below the block's size (heap.rs::Heap:: until ticket 2977 renamed the type)
+heap.rs::Core::shrink::arith::addr-4 1 # HeapReAlloc checked the block live first: its header is the 4 bytes before it, inside the heap (heap.rs::Heap:: until ticket 2977 renamed the type)
+heap.rs::Core::shrink::arith::at+new_block 1 # inside the old block: new_block <= old_block is asserted above (heap.rs::Heap:: until ticket 2977 renamed the type)
+heap.rs::Core::stats::arith::f.size+self.big_blocks().1 1 # bytes of the heap's segments plus its big blocks' ranges: disjoint parts of a 4 GiB address space (heap.rs::Heap:: until ticket 2977 renamed the type)
 heap.rs::FreeList::release::arith::addr+size 1
 heap.rs::FreeList::release::arith::prev.addr+prev.size 1
-heap.rs::Heap::alloc::explicit::panic!("heap{:#x}({})outofmemoryfor{size:#x}bytes",self.addr,self.desc) 1
-heap.rs::Heap::alloc_big::arith::(block-4-requested) 1
-heap.rs::Heap::alloc_big::arith::header+4 2
-heap.rs::Heap::alloc_big::arith::start+range_size 2
-heap.rs::Heap::big_blocks::arith::r.end-r.start 1
-heap.rs::Heap::new::arith::addr+size 1
-heap.rs::Heap::shrink::arith::(new_block-4-size) 1
-heap.rs::Heap::shrink::arith::(size+4+SLACK) 1
-heap.rs::Heap::shrink::arith::addr-4 1
-heap.rs::Heap::shrink::arith::at+new_block 2
-heap.rs::Heap::shrink::arith::old_block-new_block 1
-heap.rs::Heap::shrink::arith::tail+4 1
-heap.rs::Heap::stats::arith::f.size+self.big_blocks().1 1
 heap.rs::pool_give::arith::i+1 4
 heap.rs::pool_give::arith::i-1 2
 heap.rs::pool_give::index::pool[i+1] 2
@@ -1385,7 +1368,6 @@ kernel32/apc.rs::overlapped_offset::arith::overlapped+12 1
 kernel32/apc.rs::overlapped_offset::arith::overlapped+8 1
 kernel32/apc.rs::queue::unwrap::QUEUE.lock().unwrap() 1
 kernel32/apc.rs::run_apcs::unwrap::QUEUE.lock().unwrap() 1
-kernel32/dll.rs::Exports::module_handle::arith::MODULE_HANDLE_BASE+indexasu32 1
 kernel32/dll.rs::GetModuleFileNameA::arith::lpFilename.addr+iasu32 1
 kernel32/dll.rs::GetModuleFileNameW::arith::lpFilename.addr+2*iasu32 1
 kernel32/dll.rs::copy_module_path::arith::sizeasusize-1 1

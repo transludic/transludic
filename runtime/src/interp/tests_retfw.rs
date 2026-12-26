@@ -14,7 +14,14 @@ const CS: u16 = 0x1b;
 /// Runs the far return `code` with esp 0x8000 and the stack words `stack` from there; returns
 /// (eip, esp) after it.
 fn far_return(code: &[u8], stack: &[u16]) -> (u32, u32) {
-    let mut c = Context::new(CPU::default(), 0, 0, Memory::leak_new(0x1_0000), &[], &[]);
+    let mut c = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(0x1_0000),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    );
     c.cpu.regs.cs = CS;
     c.cpu.regs.esp = 0x8000;
     for (k, &w) in stack.iter().enumerate() {

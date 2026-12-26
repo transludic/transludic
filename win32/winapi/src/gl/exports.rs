@@ -87,12 +87,16 @@ pub fn wglGetExtensionsStringEXT(ctx: &mut Context) -> u32 {
     wglGetExtensionsStringARB(ctx, 0)
 }
 
-pub fn wglSwapIntervalEXT(_ctx: &mut Context, _interval: u32) -> u32 {
+// Wine: dlls/win32u/opengl.c win32u_wglSwapIntervalEXT;
+// dlls/win32u/window.c (win->swap_interval starts at 1; negative intervals are stored as-is).
+pub fn wglSwapIntervalEXT(_ctx: &mut Context, interval: u32) -> u32 {
+    crate::pace::set_wgl_swap_interval(interval as i32);
     1
 }
 
+// Wine: dlls/win32u/opengl.c win32u_wglGetSwapIntervalEXT.
 pub fn wglGetSwapIntervalEXT(_ctx: &mut Context) -> u32 {
-    0
+    crate::pace::wgl_swap_interval() as u32
 }
 
 // ---- Queries.
@@ -2612,6 +2616,9 @@ pub fn swap_buffers(ctx: &mut Context) {
     // and that thread can't run while this one holds the turn.
     crate::gil::yield_now();
     let presented = with(|f| f.swap()).is_some();
+    if presented {
+        crate::pace::before_present(ctx);
+    }
     if crate::user32::shown_by_page() {
         // In the browser the page shows the frame: it counts as presented (user32
         // present_shown), as Direct3D 9's and opengl32's do (issue 2556). With no front end

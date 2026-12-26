@@ -15,7 +15,14 @@ use crate::tests_tcexec_fns::CODE;
 fn tc_trap_not_counted() {
     // tcir_trap's other callers (the compiled tc_trap cases) run under the same lock.
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let traps: [(&str, &[u8]); 4] = [
         ("ud2", &[0x0f, 0x0b]),
         ("int3", &[0xcc]),

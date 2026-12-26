@@ -14,6 +14,7 @@ fn sbb_impl<I: Int>(x: I, y: I, b: bool, flags: &mut impl FlagSet) -> I {
     //   1  0  0  (neg - pos => positive)
     let of = ((x ^ y) & (x ^ result)).high_bit().is_one();
     flags.set(Flags::OF, of);
+    flags.set(Flags::AF, ((x ^ y ^ result).low_byte() & 0x10) != 0);
     flags.set(Flags::PF, result.low_byte().count_ones() % 2 == 0);
     result
 }
@@ -45,6 +46,7 @@ pub fn addc<I: Int>(x: I, y: I, z: I, flags: &mut impl FlagSet) -> I {
     //   1  1  0
     let of = ((x ^ !y) & (x ^ result)).high_bit().is_one();
     flags.set(Flags::OF, of);
+    flags.set(Flags::AF, ((x ^ y ^ result).low_byte() & 0x10) != 0);
     flags.set(Flags::PF, result.low_byte().count_ones() % 2 == 0);
     result
 }
@@ -56,6 +58,7 @@ pub fn and<I: Int>(x: I, y: I, flags: &mut impl FlagSet) -> I {
     flags.set(Flags::SF, result.high_bit().is_one());
     flags.set(Flags::OF, false);
     flags.set(Flags::CF, false);
+    flags.set(Flags::AF, false);
     flags.set(Flags::PF, result.low_byte().count_ones() % 2 == 0);
     result
 }
@@ -64,7 +67,7 @@ pub fn and<I: Int>(x: I, y: I, flags: &mut impl FlagSet) -> I {
 #[inline(always)]
 pub fn or<I: Int>(x: I, y: I, flags: &mut impl FlagSet) -> I {
     let result = x | y;
-    flags.remove(Flags::OF | Flags::CF);
+    flags.remove(Flags::OF | Flags::CF | Flags::AF);
     flags.set(Flags::SF, result.high_bit().is_one());
     flags.set(Flags::ZF, result.is_zero());
     flags.set(Flags::PF, result.low_byte().count_ones() % 2 == 0);
@@ -82,6 +85,7 @@ pub fn neg<I: Int>(x: I, flags: &mut impl FlagSet) -> I {
     // negation is still negative.
     let of = x.high_bit().is_one() && result.high_bit().is_one();
     flags.set(Flags::OF, of);
+    flags.set(Flags::AF, (x.low_byte() & 0x0f) != 0);
     flags.set(Flags::PF, result.low_byte().count_ones() % 2 == 0);
     result
 }
@@ -109,6 +113,7 @@ pub fn xor<I: Int>(x: I, y: I, flags: &mut impl FlagSet) -> I {
     // The OF and CF flags are cleared; the SF, ZF, and PF flags are set according to the result. The state of the AF flag is undefined.
     flags.remove(Flags::OF);
     flags.remove(Flags::CF);
+    flags.remove(Flags::AF);
     flags.set(Flags::ZF, result.is_zero());
     flags.set(Flags::SF, result.high_bit().is_one());
     flags.set(Flags::PF, result.low_byte().count_ones() % 2 == 0);
@@ -235,33 +240,81 @@ mod tests {
 
         let (result, flags) = neg8(0x01);
         assert_eq!(result, 0xff);
-        assert_eq!(flags.to_string(), "CF PF SF");
+        assert_eq!(flags.to_string(), "CF PF AF SF");
 
         let (result, flags) = neg8(0xff);
         assert_eq!(result, 0x01);
-        assert_eq!(flags.to_string(), "CF");
+        assert_eq!(flags.to_string(), "CF AF");
 
         let (result, flags) = neg8(0x80);
         assert_eq!(result, 0x80);
         assert_eq!(flags.to_string(), "CF SF OF");
+
+        let (result, flags) = neg8(0x10);
+        assert_eq!(result, 0xf0);
+        assert_eq!(flags.to_string(), "CF PF SF");
     }
 
     #[test]
     fn sbb_edge_cases() {
         let (result, flags) = sbb8(0x00, 0x7f, true);
         assert_eq!(result, 0x80);
-        assert_eq!(flags.to_string(), "CF SF");
+        assert_eq!(flags.to_string(), "CF AF SF");
 
         let (result, flags) = sbb8(0x80, 0x00, true);
         assert_eq!(result, 0x7f);
-        assert_eq!(flags.to_string(), "OF");
+        assert_eq!(flags.to_string(), "AF OF");
 
         let (result, flags) = sbb8(0x00, 0xff, true);
         assert_eq!(result, 0x00);
-        assert_eq!(flags.to_string(), "CF PF ZF");
+        assert_eq!(flags.to_string(), "CF PF AF ZF");
 
         let (result, flags) = sbb8(0x01, 0x00, true);
         assert_eq!(result, 0x00);
         assert_eq!(flags.to_string(), "PF ZF");
+    }
+
+    #[test]
+    fn af_exhaustive_u8() {
+        for x in 0u8..=255 {
+            // neg: AF iff low nibble != 0
+            let mut f = Flags::AF;
+            let _ = neg(x, &mut f);
+            assert_eq!(f.contains(Flags::AF), (x & 0x0f) != 0, "neg {x:#x}");
+
+            // inc: AF iff (x & 0xf) + 1 >= 16
+            let mut f = Flags::empty();
+            let _ = inc(x, &mut f);
+            assert_eq!(f.contains(Flags::AF), (x & 0x0f) == 0x0f, "inc {x:#x}");
+
+            // dec: AF iff (x & 0xf) == 0
+            let mut f = Flags::empty();
+            let _ = dec(x, &mut f);
+            assert_eq!(f.contains(Flags::AF), (x & 0x0f) == 0x00, "dec {x:#x}");
+
+            for y in 0u8..=255 {
+                for c in [0u8, 1u8] {
+                    // add / adc: AF iff (x & 0xf) + (y & 0xf) + c >= 16
+                    let want_add = (x & 0x0f) + (y & 0x0f) + c >= 0x10;
+                    let mut f = Flags::empty();
+                    let _ = addc(x, y, c, &mut f);
+                    assert_eq!(f.contains(Flags::AF), want_add, "addc({x:#x}, {y:#x}, {c})");
+                    let mut lf = crate::LFlags::from_flags(Flags::AF);
+                    let _ = addc(x, y, c, &mut lf);
+                    assert_eq!(lf.af, want_add, "LFlags addc({x:#x}, {y:#x}, {c})");
+
+                    // sub / sbb: AF iff (x & 0xf) < (y & 0xf) + c
+                    let want_sub = (x & 0x0f) < (y & 0x0f) + c;
+                    let mut f = Flags::empty();
+                    f.set(Flags::CF, c != 0);
+                    let _ = sbb(x, y, &mut f);
+                    assert_eq!(f.contains(Flags::AF), want_sub, "sbb({x:#x}, {y:#x}, {c})");
+                    let mut lf = crate::LFlags::from_flags(Flags::AF);
+                    lf.cf = c != 0;
+                    let _ = sbb(x, y, &mut lf);
+                    assert_eq!(lf.af, want_sub, "LFlags sbb({x:#x}, {y:#x}, {c})");
+                }
+            }
+        }
     }
 }

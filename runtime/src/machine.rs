@@ -4,18 +4,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "x64")]
 use crate::Regs64;
-use crate::codemap::Lookup;
+use crate::codemap::{CodeMap, EnterFn, FuncEntry};
 use crate::{Cont, ContFn, Flags, FuncFn, Memory, Regs, SegOfs, fpu::FPU, mmx::MMX, segofs};
 
 /// `repr(C)`: tc IR mode's compiled functions take it as their state struct (tcir.rs), the GPRs
 /// first and the flags word at 52.
 #[repr(C)]
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct CPU {
     pub regs: Regs,
     pub flags: Flags,
     pub fpu: FPU,
     pub mmx: MMX,
+    /// SSE control/status register (Intel SDM vol. 1 10.2.3), initialized to `0x1f80` (round to
+    /// nearest-even, all exceptions masked, FTZ/DAZ clear). Kept after `fpu` and `mmx` so all
+    /// `tcir.rs` struct offsets remain unchanged.
+    pub mxcsr: u32,
     pub real_mode: bool,
     /// Running 64-bit (x86-64) code (its registers are in `Context::cpu64`): stack slots 8
     /// bytes, builtins take the Win64 convention.
@@ -23,7 +27,26 @@ pub struct CPU {
     pub long_mode: bool,
 }
 
+impl Default for CPU {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            regs: Regs::default(),
+            flags: Flags::default(),
+            fpu: FPU::default(),
+            mmx: MMX::default(),
+            mxcsr: Self::MXCSR_DEFAULT,
+            real_mode: false,
+            #[cfg(feature = "x64")]
+            long_mode: false,
+        }
+    }
+}
+
 impl CPU {
+    /// Reset/default MXCSR value: round to nearest-even (RC = 00), all exceptions masked.
+    pub const MXCSR_DEFAULT: u32 = 0x1f80;
+
     /// Running 64-bit code: `long_mode`, or false in a build without the x64 feature, so that
     /// 32-bit-only builds compile the 64-bit paths out.
     #[inline(always)]
@@ -106,23 +129,24 @@ impl Default for BlockCache {
 fn dispatch_cache_key_and_target() {
     const PC: u32 = 0x1110;
     let mut ctx = crate::test_context();
-    ctx.funcs = &[(PC, |_, pc| pc + 1)];
+    ctx.funcs = CodeMap::made(&[(PC, |_, pc| pc + 1)]);
     let slot = func_slot(PC);
     // A matching key is insufficient when the slot has no entry yet.
-    ctx.func_cache[slot] = (PC, None);
+    ctx.func_cache[slot] = FuncCacheSlot::from_pair(PC, None);
     assert_eq!(ctx.dispatch(PC), PC + 1);
     // A stale target in a colliding slot must miss before dispatch.
-    ctx.func_cache[slot] = (PC + 1, Some(Target::Func(|_, _| 0, PC + 1)));
+    ctx.func_cache[slot] = FuncCacheSlot::from_pair(PC + 1, Some(Target::Func(|_, _| 0, PC + 1)));
     assert_eq!(ctx.dispatch(PC), PC + 1);
     // A cached jump thunk enters the resolved PC.
-    ctx.func_cache[slot] = (PC, Some(Target::Func(|_, entry| entry, PC + 0x20)));
+    ctx.func_cache[slot] =
+        FuncCacheSlot::from_pair(PC, Some(Target::Func(|_, entry| entry, PC + 0x20)));
     assert_eq!(ctx.dispatch(PC), PC + 0x20);
     fn builtin(ctx: &mut Context) -> Cont {
         ctx.pop32();
         ctx.cpu.regs.eax = 42;
         Cont(Context::return_from_x86, 0)
     }
-    ctx.func_cache[slot] = (PC, Some(Target::Builtin(builtin)));
+    ctx.func_cache[slot] = FuncCacheSlot::from_pair(PC, Some(Target::Builtin(builtin)));
     ctx.cpu.regs.esp = 0x8000;
     ctx.push32(PC + 0x40);
     assert_eq!(ctx.dispatch(PC), PC + 0x40);
@@ -136,8 +160,8 @@ fn indirect_cache_keeps_block_and_function_continuations_distinct() {
     const BLOCK: u32 = 0x1210;
     assert_eq!(BlockCache::slot(FUNC), BlockCache::slot(BLOCK));
     let mut ctx = crate::test_context();
-    ctx.funcs = &[(FUNC, |_, _| BLOCK)];
-    ctx.blocks = &[(BLOCK, Context::return_from_x86)];
+    ctx.funcs = CodeMap::made(&[(FUNC, |_, _| BLOCK)]);
+    ctx.blocks = CodeMap::made(&[(BLOCK, Context::return_from_x86)]);
     for _ in 0..2 {
         let entry = ctx.indirect32(FUNC);
         assert!(std::ptr::fn_addr_eq(entry.0, Context::enter_func as ContFn));
@@ -172,13 +196,13 @@ fn indirect_cache_keeps_block_and_function_continuations_distinct() {
 /// The two private fields before it put it there whatever `CPU`'s alignment is on the target.
 #[repr(C)]
 pub struct Context {
-    /// Small direct-mapped cache for `dispatch`.
-    pub func_cache: [(u32, Option<Target>); FUNC_CACHE],
+    /// Small direct-mapped cache for `dispatch` and x86-64 register-form `@tr_via`.
+    pub func_cache: [FuncCacheSlot; FUNC_CACHE],
     // TODO: we currently use a single leaked static memory to allow it to be shared between threads.
     pub memory: Memory<'static>,
     /// Nothing: the fields after it start at `CPU`'s alignment.
     _cpu_align: [CPU; 0],
-    /// All of an alignment step but `depth`'s four bytes.
+    /// All of an alignment step but the four bytes of `depth`.
     _depth_pad: [u8; DEPTH_PAD],
     /// Translated calls currently nested as host calls. A translated function (or a builtin
     /// reached by dispatch) entered at `interrupt::max_depth()` returns its own address to the
@@ -189,9 +213,9 @@ pub struct Context {
     pub depth: u32,
     pub cpu: CPU,
     pub recent: [ContFn; 4],
-    pub blocks: &'static [(u32, ContFn)],
+    pub blocks: CodeMap<ContFn>,
     /// Function mode: block address -> containing translated function (see EXEData::funcs).
-    pub funcs: &'static [(u32, FuncFn)],
+    pub funcs: CodeMap<FuncFn>,
     pub thread_handle: u32,
     pub thread_id: u32,
     pub cache: RefCell<BlockCache>,
@@ -200,15 +224,12 @@ pub struct Context {
     /// Set by a builtin that transfers control somewhere other than its return address
     /// (exception dispatch, longjmp); translated code checks it after every builtin call.
     pub redirect: u32,
-    /// A builtin's address, when dispatch has just refused the call at the depth bound
-    /// (`run_builtin`): the trampoline handed that address back must make the call, with the return
-    /// address still on the guest stack, and not treat it as a place code returned to
-    /// (`Context::resume`, which takes it). 0: none.
-    pub refused: u32,
     /// Set while a non-local transfer (a return to an unexpected address, or a builtin
     /// redirect) propagates up through translated frames, so that only the innermost frame
     /// writes its registers back (see tc --abi-trust). Cleared by the trampoline.
     pub unwinding: bool,
+    /// Shared LLVM entry adapter for `Target::Ir` cache hits (`IrBodies::enter`).
+    pub ir_enter: Option<EnterFn>,
     /// 64-bit code's registers (unused by 32-bit code).
     #[cfg(feature = "x64")]
     pub cpu64: Cpu64,
@@ -225,14 +246,132 @@ const _: () = assert!(
 /// looks the address up in the program's code index (codemap.rs).
 pub const FUNC_CACHE: usize = 4096;
 
+/// One direct-mapped slot of `Context::func_cache`: `#[repr(C)]` so compiled x86-64
+/// register-form indirect dispatch (`@tr_via`) can probe primary IR entries directly in
+/// register ABI without spilling guest registers or crossing into Rust.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FuncCacheSlot {
+    /// Cached guest PC key.
+    pub pc: u32,
+    /// `1` iff `ptr` is a direct-callable non-split primary `tr_X` IR body (`IR_FLAGS_CLEAR`,
+    /// returning word 0 on normal return); `2` iff `ptr` is a `ContFn` builtin callable via
+    /// `@tcir_builtin`; `0` otherwise. Combined with `pc` in one 64-bit load.
+    pub fast_ir: u32,
+    /// Raw target pointer (`*const u8` body / `FuncFn` / `ContFn` / null).
+    pub ptr: *const u8,
+    /// Resolved entry PC (for `Func` / `Ir`).
+    pub entry: u32,
+    /// 0 = Empty, 1 = Func, 2 = Ir, 3 = Builtin.
+    pub kind: u8,
+    /// `IR_FLAGS_*` when `kind == 2`.
+    pub flags: u8,
+    pub _pad: [u8; 2],
+}
+
+// SAFETY: `ptr` refers only to immutable static compiled functions or IR bodies (or null).
+unsafe impl Send for FuncCacheSlot {}
+unsafe impl Sync for FuncCacheSlot {}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<FuncCacheSlot>() == 24);
+    assert!(std::mem::offset_of!(FuncCacheSlot, pc) == 0);
+    assert!(std::mem::offset_of!(FuncCacheSlot, fast_ir) == 4);
+    assert!(std::mem::offset_of!(FuncCacheSlot, ptr) == 8);
+};
+
+impl FuncCacheSlot {
+    pub const EMPTY: Self = Self {
+        pc: 0,
+        fast_ir: 0,
+        ptr: std::ptr::null(),
+        entry: 0,
+        kind: 0,
+        flags: 0,
+        _pad: [0; 2],
+    };
+
+    #[inline(always)]
+    pub fn ir(pc: u32, body: *const u8, entry: u32, flags: u8) -> Self {
+        Self::from_pair(pc, Some(Target::Ir(body, entry, flags)))
+    }
+
+    #[inline(always)]
+    pub fn builtin(pc: u32, func: ContFn) -> Self {
+        Self::from_pair(pc, Some(Target::Builtin(func)))
+    }
+
+    #[inline(always)]
+    pub fn from_pair(pc: u32, target: Option<Target>) -> Self {
+        match target {
+            None => Self { pc, ..Self::EMPTY },
+            Some(Target::Func(f, entry)) => Self {
+                pc,
+                fast_ir: 0,
+                ptr: f as *const u8,
+                entry,
+                kind: 1,
+                flags: 0,
+                _pad: [0; 2],
+            },
+            Some(Target::Ir(body, entry, flags)) => Self {
+                pc,
+                // Non-split primary bodies (`tr_X`) with `IR_FLAGS_CLEAR` ignore `%pc_in`, read no
+                // caller flags, and return word 0 on normal return.
+                fast_ir: u32::from(!body.is_null() && flags == crate::codemap::IR_FLAGS_CLEAR),
+                ptr: body,
+                entry,
+                kind: 2,
+                flags,
+                _pad: [0; 2],
+            },
+            Some(Target::Builtin(b)) => Self {
+                pc,
+                fast_ir: 2,
+                ptr: b as *const u8,
+                entry: 0,
+                kind: 3,
+                flags: 0,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    #[inline(always)]
+    pub fn target(&self) -> Option<Target> {
+        match self.kind {
+            1 => Some(Target::Func(
+                // SAFETY: only `FuncCacheSlot::from_pair(Target::Func)` writes `kind == 1`.
+                unsafe { std::mem::transmute::<*const u8, FuncFn>(self.ptr) },
+                self.entry,
+            )),
+            2 => Some(Target::Ir(self.ptr, self.entry, self.flags)),
+            3 => Some(Target::Builtin(
+                // SAFETY: only `FuncCacheSlot::from_pair(Target::Builtin)` writes `kind == 3`.
+                unsafe { std::mem::transmute::<*const u8, ContFn>(self.ptr) },
+            )),
+            _ => None,
+        }
+    }
+}
+
 /// A cached dispatch target: a translated function and the address to enter it at (see
 /// `follow_thunks`), or a builtin reached through a pointer (e.g. GL entry points a driver got
 /// from GetProcAddress, called for every vertex).
 #[derive(Clone, Copy)]
 pub enum Target {
     Func(FuncFn, u32),
+    Ir(*const u8, u32, u8),
     Builtin(ContFn),
 }
+
+// SAFETY: `Target::Ir`'s pointer refers to immutable static compiled code.
+unsafe impl Send for Target {}
+unsafe impl Sync for Target {}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Target>() == 16);
 
 /// Whether dispatch enters code past `jmp rel32` thunks (`follow_thunks`); THESEUS_THUNKS=0
 /// turns it off (winapi), to compare with one binary.
@@ -253,10 +392,6 @@ static CODE_HOOK: OnceLock<(u32, u32, fn(u32))> = OnceLock::new();
 pub fn set_code_hook(lo: u32, hi: u32, hook: fn(u32)) {
     let _ = CODE_HOOK.set((lo, hi, hook));
 }
-
-/// Shared indexes for the sorted code tables.
-static FUNCS_INDEX: Lookup = Lookup::new();
-static BLOCKS_INDEX: Lookup = Lookup::new();
 
 /// Cache slot of an address. Function entries are mostly 16-byte aligned, but builtins are
 /// numbered consecutively and return addresses fall anywhere: mix all the bits (Fibonacci
@@ -308,22 +443,6 @@ impl Context {
         self.indirect_miss(addr, addr_str)
     }
 
-    /// Where the trampoline goes on after dispatch handed back `pc`. Mostly code that a `ret` or an
-    /// unwind went to: `indirect32`. But at the depth bound it can also be a builtin whose call was
-    /// refused (`refused`), and that call has yet to be made as translated code makes it, through
-    /// dispatch: `run_builtin` pops the return address the caller pushed, tells the builtin its
-    /// caller (`eip_context`) and follows its `redirect`. A raw builtin run as a Cont of its own,
-    /// as `indirect32` would give it, has neither (RaiseException, longjmp, _setjmp). The
-    /// builtins that code does return to (winapi's SEH_AFTER_HANDLER and others) are never
-    /// refused, have no return address on the stack, and stay `indirect32`'s.
-    pub(crate) fn resume(&mut self, pc: u32) -> Cont {
-        let refused = std::mem::take(&mut self.refused);
-        if refused != 0 && refused == pc {
-            return Cont(Context::enter_func, pc);
-        }
-        self.indirect32(pc)
-    }
-
     /// Keep lookup, code validation and diagnostics off cached jumps.
     #[cold]
     #[inline(never)]
@@ -338,7 +457,9 @@ impl Context {
             Cont(b, 0)
         } else if self.find_func(addr).is_some() || self.copied_code(addr).is_some() {
             Cont(Context::enter_func, addr)
-        } else if crate::interp::accepts(self, addr) {
+        } else if crate::interp::accepts(self, addr)
+            || crate::interp::try_accept_unregistered(self, addr).is_some()
+        {
             // Not translated: enter_func dispatches it, and dispatch interprets it. Callbacks
             // into untranslated code, and returns into interpreted code resumed by the
             // trampoline (after a call refused at the depth bound, an unwind), come this way.
@@ -359,17 +480,13 @@ impl Context {
 
     /// The block-mode block or builtin at `addr` (codemap.rs).
     pub fn find_block(&self, addr: u32) -> Option<ContFn> {
-        let i = match BLOCKS_INDEX.index_of(self.blocks) {
-            Some(index) => index.find(addr, |i| self.blocks[i].0)?,
-            None => self.blocks.binary_search_by_key(&addr, |(a, _)| *a).ok()?,
-        };
-        Some(self.blocks[i].1)
+        self.blocks.find(addr)
     }
 
     /// Function mode: the translated function containing block `addr` (codemap.rs), unless it
     /// is dropped from the code map for the interpreter (THESEUS_INTERP_FORCE) or is cold code
     /// not callable in this thread yet (cold.rs).
-    pub fn find_func(&self, addr: u32) -> Option<FuncFn> {
+    pub fn find_func(&self, addr: u32) -> Option<FuncEntry> {
         let f = self.find_func_raw(addr)?;
         if crate::interp::force_active() && crate::interp::forced(self.funcs, addr, f) {
             return None;
@@ -382,12 +499,8 @@ impl Context {
     }
 
     /// `find_func`, dropped functions included.
-    pub fn find_func_raw(&self, addr: u32) -> Option<FuncFn> {
-        let i = match FUNCS_INDEX.index_of(self.funcs) {
-            Some(index) => index.find(addr, |i| self.funcs[i].0)?,
-            None => self.funcs.binary_search_by_key(&addr, |(a, _)| *a).ok()?,
-        };
-        Some(self.funcs[i].1)
+    pub fn find_func_raw(&self, addr: u32) -> Option<FuncEntry> {
+        self.funcs.find_entry(addr)
     }
 
     /// Where control really goes from `pc`, function `f`: past `jmp rel32` instructions into
@@ -395,7 +508,7 @@ impl Context {
     /// exports through such thunks, so nearly every indirect call in Deus Ex lands on one;
     /// entering the code it leads to directly saves a translated function call per call. The
     /// jump changes nothing else (registers, flags, stack), so this is exact.
-    fn follow_thunks(&self, mut pc: u32, mut f: FuncFn) -> (FuncFn, u32) {
+    fn follow_thunks(&self, mut pc: u32, mut f: FuncEntry) -> (FuncEntry, u32) {
         if !FOLLOW_THUNKS.load(Ordering::Relaxed) {
             return (f, pc);
         }
@@ -407,8 +520,9 @@ impl Context {
                 .wrapping_add(5)
                 .wrapping_add(self.memory.read::<u32>(pc.wrapping_add(1)));
             match self.find_func(to) {
-                Some(g) => (f, pc) = (g, to),
-                None => break,
+                // A jump to a block without an entry stays in its function's translation.
+                Some(g) if !crate::interp::is_dropped_row(g) => (f, pc) = (g, to),
+                _ => break,
             }
         }
         (f, pc)
@@ -417,11 +531,19 @@ impl Context {
     /// Function mode: the translated function to run for block `addr`, and the block to enter
     /// it at (see `follow_thunks`).
     #[inline]
-    pub fn lookup_func(&mut self, addr: u32) -> Option<(FuncFn, u32)> {
+    pub fn lookup_func(&mut self, addr: u32) -> Option<(FuncEntry, u32)> {
         let slot = func_slot(addr);
-        if let (a, Some(Target::Func(f, entry))) = self.func_cache[slot] {
-            if a == addr {
-                return Some((f, entry));
+        let s = self.func_cache[slot];
+        if s.pc == addr {
+            match s.target() {
+                Some(Target::Func(f, entry)) => {
+                    return Some((FuncEntry::Rust(f), entry));
+                }
+                Some(Target::Ir(body, entry, flags)) => {
+                    let enter = self.ir_enter?;
+                    return Some((FuncEntry::Ir { enter, body, flags }, entry));
+                }
+                _ => {}
             }
         }
         let (f, entry) = self.follow_thunks(addr, self.find_func(addr)?);
@@ -430,8 +552,40 @@ impl Context {
                 hook(entry);
             }
         }
-        self.func_cache[slot] = (addr, Some(Target::Func(f, entry)));
+        let target = match f {
+            FuncEntry::Rust(g) => Target::Func(g, entry),
+            FuncEntry::Ir { enter, body, flags } => {
+                self.ir_enter = Some(enter);
+                Target::Ir(body, entry, flags)
+            }
+        };
+        self.func_cache[slot] = FuncCacheSlot::from_pair(addr, Some(target));
         Some((f, entry))
+    }
+
+    #[inline(never)]
+    fn call_ir(&mut self, body: *const u8, entry: u32, flags: u8) -> u32 {
+        #[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+        {
+            let enter = self.ir_enter.expect("Target::Ir without ir_enter");
+            crate::tcir::enter_body(self, entry, body, flags, enter)
+        }
+        #[cfg(any(feature = "guest-fold", feature = "null_page_check"))]
+        {
+            let _ = (body, entry, flags);
+            unreachable!("tcir disabled with guest-fold or null_page_check")
+        }
+    }
+
+    #[inline(always)]
+    fn call_entry(&mut self, f: FuncEntry, entry: u32) -> u32 {
+        match f {
+            FuncEntry::Rust(g) => g(self, entry),
+            FuncEntry::Ir { enter, body, flags } => {
+                self.ir_enter = Some(enter);
+                self.call_ir(body, entry, flags)
+            }
+        }
     }
 
     /// Function mode: transfer control to `pc` as `jmp` would, with the return address the
@@ -440,13 +594,14 @@ impl Context {
     #[inline(always)]
     pub fn dispatch(&mut self, pc: u32) -> u32 {
         // Fast path, inlined at every call site: a hit in the direct-mapped cache.
-        let (cached, target) = self.func_cache[func_slot(pc)];
-        if cached != pc {
+        let slot = self.func_cache[func_slot(pc)];
+        if slot.pc != pc {
             return self.dispatch_slow(pc);
         }
-        match target {
+        match slot.target() {
             Some(Target::Func(f, entry)) => f(self, entry),
-            Some(Target::Builtin(b)) => self.run_builtin(pc, b),
+            Some(Target::Ir(body, entry, flags)) => self.call_ir(body, entry, flags),
+            Some(Target::Builtin(b)) => self.run_builtin(b),
             None => self.dispatch_slow(pc),
         }
     }
@@ -464,23 +619,26 @@ impl Context {
     #[inline(never)]
     fn dispatch_slow(&mut self, pc: u32) -> u32 {
         if let Some((f, entry)) = self.lookup_func(pc) {
-            return f(self, entry);
+            return self.call_entry(f, entry);
         }
         if let Some(b) = self.find_block(pc) {
-            self.func_cache[func_slot(pc)] = (pc, Some(Target::Builtin(b)));
-            return self.run_builtin(pc, b);
+            self.func_cache[func_slot(pc)] = FuncCacheSlot::from_pair(pc, Some(Target::Builtin(b)));
+            return self.run_builtin(b);
         }
-        // Not cached under the copy's address: the copy is checked against the original once,
-        // and could be replaced later.
+        // Code the program copied from a translated function (code_copy.rs). Not cached under
+        // the copy's address: the copy is compared with the original at every dispatch.
         if let Some(src) = self.copied_code(pc) {
             if let Some((f, entry)) = self.lookup_func(src) {
-                return f(self, entry);
+                return self.call_entry(f, entry);
             }
         }
         // Code the translation doesn't have: the interpreter, cached like a translated
         // function (it revalidates the guest bytes it decoded as it goes).
-        if let Some(f) = crate::interp::entry(self, pc) {
-            self.func_cache[func_slot(pc)] = (pc, Some(Target::Func(f, pc)));
+        if let Some(f) = crate::interp::entry(self, pc)
+            .or_else(|| crate::interp::try_accept_unregistered(self, pc))
+        {
+            self.func_cache[func_slot(pc)] =
+                FuncCacheSlot::from_pair(pc, Some(Target::Func(f, pc)));
             return f(self, pc);
         }
         self.dump();
@@ -492,17 +650,39 @@ impl Context {
         );
     }
 
-    /// A builtin (stdcall ContFn) reached by dispatch, at `pc`. It pops a return address and its
+    /// A builtin (stdcall ContFn) reached by dispatch. It pops a return address and its
     /// arguments; run it against a marker return address and hand back the real one.
-    /// Refused at the depth bound like a translated function (tc's gen_wrapper), so a program
-    /// polling through a function pointer, e.g. a COM method, is still interrupted. The trampoline
-    /// then makes the call (`resume`).
+    /// At the depth bound it runs, unlike a translated function: it is a leaf of the guest's
+    /// calls (a callback inside it has a trampoline of its own, below the bound), and going
+    /// back to the trampoline would unwind the caller's compiled frames for it. A pending
+    /// interrupt is served right here, so a program polling through a function pointer, e.g. a
+    /// COM method, is still interrupted: this is a guest call, its state is in the Context.
+    /// So the trampoline never gets a builtin's address to call, only ones that code returns to
+    /// (winapi's SEH_AFTER_HANDLER), which pop nothing: `indirect32` (tests_refused.rs).
     #[inline(never)]
-    fn run_builtin(&mut self, pc: u32, b: ContFn) -> u32 {
+    pub(crate) fn run_builtin(&mut self, b: ContFn) -> u32 {
         if self.depth >= crate::interrupt::max_depth() {
-            self.refused = pc;
-            return pc;
+            return self.run_builtin_at_bound(b);
         }
+        self.run_builtin_now(b)
+    }
+
+    /// `run_builtin` where a translated function would go back to the trampoline.
+    #[cold]
+    #[inline(never)]
+    fn run_builtin_at_bound(&mut self, b: ContFn) -> u32 {
+        crate::interrupt::serve(self);
+        let ret = self.run_builtin_now(b);
+        // The handler may want the next one when the call it came before is over
+        // (interrupt::request_after_return), as Context::enter_func does it.
+        if crate::interrupt::take_after_return() {
+            crate::interrupt::request();
+        }
+        ret
+    }
+
+    #[inline(always)]
+    fn run_builtin_now(&mut self, b: ContFn) -> u32 {
         #[cfg(feature = "x64")]
         if self.cpu.long_mode {
             let ret = self.pop64() as u32;
@@ -523,8 +703,13 @@ impl Context {
     }
 
     /// Fresh per-thread state for the function-mode fields.
-    pub fn new_func_cache() -> [(u32, Option<Target>); FUNC_CACHE] {
-        [(0, None); FUNC_CACHE]
+    pub fn new_func_cache() -> [FuncCacheSlot; FUNC_CACHE] {
+        [FuncCacheSlot::EMPTY; FUNC_CACHE]
+    }
+
+    /// Invalidate all direct-mapped function/IR dispatch cache slots for this thread.
+    pub fn clear_func_cache(&mut self) {
+        self.func_cache.fill(FuncCacheSlot::EMPTY);
     }
 
     /// A thread's context: its CPU state and the program's code tables, the rest as at the
@@ -534,8 +719,8 @@ impl Context {
         thread_handle: u32,
         thread_id: u32,
         memory: Memory<'static>,
-        blocks: &'static [(u32, ContFn)],
-        funcs: &'static [(u32, FuncFn)],
+        blocks: CodeMap<ContFn>,
+        funcs: CodeMap<FuncFn>,
     ) -> Context {
         Context {
             cpu,
@@ -549,8 +734,8 @@ impl Context {
             recent: [Context::return_from_x86; 4],
             cont_pc: 0,
             redirect: 0,
-            refused: 0,
             unwinding: false,
+            ir_enter: funcs.ir_enter(),
             _cpu_align: [],
             _depth_pad: [0; DEPTH_PAD],
             depth: 0,
@@ -567,7 +752,7 @@ impl Context {
     pub fn try_proc_addr(&self, func: ContFn) -> Option<u32> {
         self.blocks
             .iter()
-            .find(|&(_, f)| std::ptr::fn_addr_eq(*f, func))
+            .find(|&(_, f)| std::ptr::fn_addr_eq(f, func))
             .map(|e| e.0)
     }
 }

@@ -40,7 +40,7 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use host::SingleThreader;
-use runtime::{CPU, Cont, Context, EXEData, Flags, Mappings, Memory, Regs};
+use runtime::{CPU, CodeMap, Cont, Context, EXEData, Flags, Mappings, Memory, Regs};
 
 /// DOS/4GW's selectors: flat code and data (base 0), the PSP and the environment.
 pub const SEL_CODE: u16 = 0x170;
@@ -94,6 +94,18 @@ pub const DEFAULT_TIMER: u32 = 0x000f_f010;
 /// a program's handler that doesn't handle the exception chains here (exc.rs; issue 1535). Under
 /// 1 MB beside the others, for the same reason: a program may read the code 0202h points at.
 pub const DEFAULT_EXCEPTION: u32 = 0x000f_f020;
+/// The blocks this layer adds to a program's.
+const HANDLERS: CodeMap<runtime::ContFn> = CodeMap(&[
+    runtime::code_table!(
+        runtime::ContFn,
+        [
+            (DEFAULT_HANDLER, default_handler as runtime::ContFn),
+            (DEFAULT_TIMER, default_timer),
+            (DEFAULT_EXCEPTION, default_exception),
+        ]
+    ),
+    runtime::RETURN_FROM_X86_ROW,
+]);
 /// The bytes at DEFAULT_HANDLER, DEFAULT_TIMER and DEFAULT_EXCEPTION. Never executed (the
 /// addresses are dispatch keys for default_handler, default_timer and default_exception); a
 /// program that looks sees a handler that isn't a bare IRET, as a DPMI host's default handlers,
@@ -294,7 +306,7 @@ fn set_cf(ctx: &mut Context, on: bool) {
 }
 
 /// The real-mode address vector `n` starts at (an iret of its own; setup_real_mode).
-pub fn bios_vector(n: u8) -> (u16, u16) {
+pub const fn bios_vector(n: u8) -> (u16, u16) {
     (0xf000, 0xfe00 + n as u16)
 }
 
@@ -518,6 +530,11 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     crate::install_panic_report();
     state().vga.title = window_title(host::env_var("THESEUS_TITLE"), title, exe_path);
     runtime::set_tsc_source(|| host::host().time_ns());
+    // THESEUS_IRCOUNT=<path>: executed guest instructions by how they ran, and the sites of
+    // rewritten code the interpreter ran, written there at exit (runtime ircount.rs).
+    if let Ok(path) = envvar::var("THESEUS_IRCOUNT") {
+        runtime::ircount::init(&path);
+    }
     #[cfg(not(target_family = "wasm"))]
     if let Some(secs) = envvar::var("THESEUS_EXIT_AFTER")
         .ok()
@@ -569,6 +586,8 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     let mut mappings = Mappings::default();
     mappings.set_limit(runtime::guest_size());
     (exe.init)(&mut regs, &mut memory, &mut mappings);
+    // The image as loaded tells code tc missed from code the program writes (interp/origin.rs).
+    runtime::interp_api::keep_image(&memory, &mappings);
     // Where the program's objects end: the PSP's 0x5c (DOS/4GW) tells Watcom's startup code.
     let top = mappings
         .vec()
@@ -592,16 +611,11 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
         int: interrupt,
         port_in: hw::port_in,
         port_out: hw::port_out,
+        descriptor: dpmi::descriptor,
     });
     runtime::set_divide_error_hook(exc::divide_error);
 
-    let mut blocks: Vec<(u32, runtime::ContFn)> = exe.blocks.to_vec();
-    blocks.push((runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86));
-    blocks.push((DEFAULT_HANDLER, default_handler));
-    blocks.push((DEFAULT_TIMER, default_timer));
-    blocks.push((DEFAULT_EXCEPTION, default_exception));
-    blocks.sort_by_key(|(a, _)| *a);
-    let blocks: &'static [(u32, runtime::ContFn)] = Box::leak(blocks.into_boxed_slice());
+    let blocks = CodeMap::join([exe.blocks, HANDLERS]);
     // Nothing is laid out past the image, the heap and the VBE framebuffer: accesses there log
     // natively what traps on the web (64 KB on, for reads that run a little past a block's end).
     let layout_top = top.max(heap_end).max(vga::LFB_BASE + vga::VRAM);
@@ -625,8 +639,13 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     };
     crate::guard::set_regs(&ctx.cpu.regs);
     ctx.call32_x86(entry, vec![]);
-    let code = state().exit_code.unwrap_or(0);
+    finish_entry_return(state().exit_code.unwrap_or(0));
+}
+
+/// Clean up when a flat DOS program returns from its entry point instead of calling int 21h 4Ch.
+fn finish_entry_return(code: u8) {
     crate::services::flush();
+    host::fs::store_open_files();
     log::info!("dos: program returned from its entry point (exit code {code})");
 }
 
@@ -688,6 +707,8 @@ fn end_web_run(code: u8, stop: fn(i32) -> !) -> ! {
 /// Tell the page the program ended by itself (the JSON of winapi crash.rs's kind "exit").
 pub fn report_exit(code: u8) {
     crate::note_ended();
+    // (Before the report: the page ends the program's workers when it gets it.)
+    host::fs::store_open_files();
     host::report(
         "fail",
         &format!("{{\"kind\":\"exit\",\"code\":{code},\"msg\":\"exit({code})\"}}"),
@@ -822,6 +843,7 @@ fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool, ds_es: (u16, u1
         runtime::dos::set_if(false);
     }
     (ctx.cpu.regs.ds, ctx.cpu.regs.es) = ds_es;
+    ctx.cpu.fpu.to_plain();
     ctx.cpu_loop(Cont(Context::enter_func, handler), esp);
     // Software interrupts return their results in the general registers and flags, but the
     // caller's segment registers are its own: `int` doesn't change them (the flat ds/es above
@@ -963,6 +985,7 @@ pub fn deliver_pending(ctx: &mut Context) {
         // installed one, otherwise its real-mode handler (DPMI 0.9, "Interrupts").
         let in_rm_code = dpmi::in_real_code();
         if ctx.cpu.real_mode && !in_rm_code {
+            ctx.cpu.fpu.to_plain();
             crate::irq16(ctx, vector);
         } else if handler == DEFAULT_HANDLER {
             dpmi::reflect_irq(ctx, vector);
@@ -1062,6 +1085,9 @@ mod svc_tests;
 
 #[cfg(test)]
 mod tests_exit;
+
+#[cfg(test)]
+mod tests_perf_fix1_exit;
 
 #[cfg(test)]
 mod tests {

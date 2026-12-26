@@ -1,12 +1,13 @@
-use crate::{Cont, Context, FuncFn, Memory, Regs, mapping::Mappings};
+use crate::{CodeMap, Cont, ContFn, FuncFn, Memory, Regs, mapping::Mappings};
 
 pub struct EXEData {
     pub image_base: u32,
     pub resources: std::ops::Range<u32>,
-    pub blocks: &'static [(u32, fn(&mut Context) -> Cont)],
-    /// Function mode: every translated block address and the function that contains it,
-    /// sorted by address. Empty for block-mode output.
-    pub funcs: &'static [(u32, FuncFn)],
+    /// The builtins it imports and, in block mode, its blocks.
+    pub blocks: CodeMap<ContFn>,
+    /// Function mode: every translated block address and the function that contains it. Empty
+    /// for block-mode output.
+    pub funcs: CodeMap<FuncFn>,
     pub init: fn(&mut Regs, &mut Memory, &mut Mappings),
     pub entry_point: Cont,
 }
@@ -33,9 +34,9 @@ pub struct ModuleData {
     /// before this module's).
     pub imports: &'static [&'static str],
     pub resources: std::ops::Range<u32>,
-    /// Builtins (system imports) this module calls, at their program-wide addresses.
-    pub blocks: &'static [(u32, fn(&mut Context) -> Cont)],
-    pub funcs: &'static [(u32, FuncFn)],
+    /// Every translated block address and the function that contains it, all inside the image.
+    /// (The builtins the modules import are the program's: winapi program.rs `run`.)
+    pub funcs: CodeMap<FuncFn>,
     /// Writes the image into guest memory and reserves its mappings.
     pub init: fn(&mut Regs, &mut Memory, &mut Mappings),
 }
@@ -56,6 +57,22 @@ pub fn register_data_import(iat: u32, dll: &'static str, name: &'static str) {
 #[cfg(feature = "x64")]
 pub fn take_data_imports() -> Vec<(u32, &'static str, &'static str)> {
     std::mem::take(&mut *DATA_IMPORTS.lock().unwrap())
+}
+
+/// Set by `no_sse`.
+pub(crate) static NO_SSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A module's init (generated, tc gen_init): the program was translated without tc --sse, so
+/// cpuid shows it a processor without SSE. The x64 feature alone doesn't say: a program that
+/// imports variables (DATA_IMPORTS) has it too.
+pub fn no_sse() {
+    NO_SSE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the processor shown to the compiled code has SSE.
+#[cfg(feature = "interp")]
+pub(crate) fn has_sse() -> bool {
+    cfg!(feature = "x64") && !NO_SSE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Modules whose image isn't in the program's binary (on the web, build-wasm.sh `split_image`:

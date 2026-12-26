@@ -65,7 +65,7 @@ pub struct ChildState {
 }
 
 /// MAXIMUM_SUSPEND_COUNT (winnt.h).
-const MAXIMUM_SUSPEND_COUNT: u32 = 127;
+pub(super) const MAXIMUM_SUSPEND_COUNT: u32 = 127;
 
 impl ChildState {
     /// SuspendThread on the child's thread handle: the previous count, or the Win32 error. The

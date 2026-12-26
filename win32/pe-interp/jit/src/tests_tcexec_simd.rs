@@ -10,7 +10,7 @@ use iced_x86::IcedError;
 use iced_x86::code_asm::*;
 
 use crate::tests_exec::{Asm, case};
-use crate::tests_tcexec_fns::{CODE, Fun, Hooks, SPAN, check, check_target, fun};
+use crate::tests_tcexec_fns::{CODE, Fun, Hooks, SPAN, check, check_hooked, check_target, fun};
 
 /// Singles the harness's data lacks: SNaNs (positive, negative), a negative QNaN, -1, -0, the
 /// smallest denormal, +inf, -inf.
@@ -429,7 +429,14 @@ fn interp_one(code: &[u8], x: u128, y: u128) -> u128 {
     use iced_x86::{Decoder, DecoderOptions};
     use runtime::interp_api::step_instr;
     use runtime::{CPU, Context, Memory};
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 16), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 16),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     ctx.cpu64.xmm[0] = x;
     ctx.cpu64.xmm[1] = y;
     let ins = Decoder::with_ip(32, code, 0x1000, DecoderOptions::NONE).decode();
@@ -499,7 +506,21 @@ fn comi_cases() -> Vec<(String, Asm)> {
 
 #[test]
 fn tc_simd_fcomi() {
-    run("tc_simd_fcomi", comi_cases(), 16);
+    let v = comi_cases()
+        .into_iter()
+        .map(|(n, body)| fun(&n, body, Vec::new()))
+        .collect();
+    check_hooked(
+        "tc_simd_fcomi",
+        v,
+        16,
+        &Hooks {
+            prep: &|_, ctx| {
+                ctx.cpu.flags = runtime::Flags::from_bits_retain(runtime::Flags::FIXED_1);
+            },
+            ..Hooks::none()
+        },
+    );
 }
 
 /// Every fcmovcc under flags from sahf (the data's bytes: CF, PF, ZF, SF in combination) and
@@ -577,9 +598,8 @@ fn misc_cases() -> Vec<(String, Asm)> {
             a.fnstsw(ax)?;
             a.ret()
         }),
-        case("ffree st(0), ffree st(2)", |a| {
+        case("ffree st(2)", |a| {
             a.ffree(st2)?;
-            a.ffree(st0)?;
             a.fnstsw(ax)?;
             a.ret()
         }),
@@ -627,6 +647,74 @@ fn misc_cases() -> Vec<(String, Asm)> {
 #[test]
 fn tc_simd_x87_misc() {
     run("tc_simd_x87_misc", misc_cases(), 16);
+
+    // Lone `ffree st(0)` deliberately differs between engines: compiled code pops st(0) (F2,
+    // needed by Build's slopevlin), whereas the interpreter marks slot 0 empty without popping
+    // (Intel SDM Vol. 2A FFREE). Verify both contracts explicitly across all 16 starting states.
+    use crate::tests_tcexec_fns::{assemble, blocks_of, init, interp_until, load, stubs};
+    use runtime::{CPU, Context, Memory};
+    use std::collections::BTreeSet;
+    let body = case("ffree st(0), ffree st(2)", |a| {
+        a.ffree(st2)?;
+        a.ffree(st0)?;
+        a.fnstsw(ax)?;
+        a.ret()
+    })
+    .1;
+    let bytes = assemble(&body, CODE, "tc_simd_x87_misc_ffree0");
+    let blocks = blocks_of(&bytes, CODE, &[]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        blocks.iter().map(|(pc, v)| (*pc, &v[..])).collect();
+    let formed = crate::front::tcfn::form(CODE, &refs).unwrap();
+    let (region, st) = crate::front::tcfn::lower(&formed);
+    assert_eq!(st.fallbacks, 0);
+    let ll = crate::llvm::module_tc(&[&region], &|_| None);
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_simd_x87_misc_ffree0",
+        &[CODE],
+    ) else {
+        return;
+    };
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    ctx.memory.bytes[CODE as usize..CODE as usize + bytes.len()].copy_from_slice(&bytes);
+    for k in 0..16 {
+        // Compiled path (F2): `ffree st(0)` pops once.
+        init(&mut ctx, k);
+        let init_top = ctx.cpu.fpu.st_top;
+        let init_cc = ctx.cpu.fpu.cc;
+        runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+        let want_compiled_top = (init_top + 1).min(8);
+        assert_eq!(ctx.cpu.fpu.st_top, want_compiled_top, "compiled run {k}");
+        assert_eq!(
+            ctx.cpu.regs.eax as u16,
+            init_cc | (((want_compiled_top & 7) as u16) << 11),
+            "compiled fnstsw run {k}"
+        );
+
+        // Interpreter path (Intel SDM): `ffree st(0)` keeps TOP and marks slot 0 empty.
+        init(&mut ctx, k);
+        interp_until(&mut ctx, CODE, 100, None).unwrap();
+        let want_interp_top = (init_top & 7) as u16;
+        assert_eq!(
+            ctx.cpu.regs.eax as u16,
+            init_cc | (want_interp_top << 11),
+            "interp fnstsw run {k}"
+        );
+        assert_eq!(
+            (ctx.cpu.fpu.tag_word() >> (2 * want_interp_top)) & 3,
+            3,
+            "interp slot 0 empty run {k}"
+        );
+    }
 }
 
 /// fxsave of the state as entered (the x87 stack, xmm0-7, MMX), then changes and fxrstor back,
@@ -792,7 +880,6 @@ fn tc_mixed_xmm_locals() {
             mixed_cases(),
             16,
             &Hooks::none(),
-            false,
             native,
             |ll| {
                 // The registers' own allocation, never passed to a call; an outlined window
@@ -802,7 +889,6 @@ fn tc_mixed_xmm_locals() {
                     !ll.lines()
                         .any(|s| s.contains("call ") && s.contains("ptr %vx"))
                 );
-                assert!(ll.contains("ptr %vst, ptr %xmmb"));
             },
         );
     }
@@ -862,27 +948,183 @@ fn tc_xmm_paths() {
                 std::slice::from_ref(&f),
                 16,
                 &Hooks::none(),
-                // Keep the loop in the ordinary multi-entry graph.
-                looped,
                 native,
                 |ll| {
-                    assert_eq!(ll.contains("label %b0, label %resume, !prof !5"), !join);
-                    assert_eq!(ll.contains("%vx = alloca"), join || looped);
-                    if !looped {
-                        assert!(ll.contains("ptr %vst, ptr %xmmb"));
-                    }
-                    let branch = ll
-                        .split_once("\nb1:\n")
-                        .unwrap()
-                        .1
-                        .split_once("\nb2:\n")
-                        .unwrap()
-                        .0;
-                    assert!(branch.contains("call i32 @tcc_"), "{branch}");
-                    assert_eq!(branch.contains("ptr %xmmb"), join);
+                    let block = |k: usize| {
+                        let (_, s) = ll.split_once(&format!("\nb{k}:\n")).unwrap();
+                        s.split_once(&format!("\nb{}:\n", k + 1)).unwrap().0
+                    };
+                    // The call, and what follows its return.
+                    let (call, after) = (block(1), block(2));
+                    assert!(call.contains("call i32 @tcc_"), "{call}");
+                    // Neither reads a register: only the way to a join that stores them
+                    // loads any.
+                    assert!(!call.contains("ptr %xmmb"), "{call}");
+                    assert_eq!(after.contains("ptr %xmmb"), join, "{after}");
                 },
             );
         }
+    }
+}
+
+/// Only what a function changed goes to the CPU's registers, and only what it reads comes
+/// back, where it reads it.
+#[test]
+fn tc_vec_edges() {
+    let f = fun(
+        "one register changed before a call, another read after it on one path",
+        Box::new(|a| {
+            let mut skip = a.create_label();
+            a.movss(xmm1, dword_ptr(esi))?;
+            a.call((CODE + SPAN) as u64)?;
+            a.test(ebx, 1)?;
+            a.jz(skip)?;
+            a.movups(xmmword_ptr(edi), xmm0)?;
+            a.set_label(&mut skip)?;
+            a.ret()
+        }),
+        vec![Box::new(|a| {
+            a.addps(xmm0, xmm1)?;
+            a.ret()
+        })],
+    );
+    check_target(
+        "tc_vec_edges",
+        std::slice::from_ref(&f),
+        16,
+        &Hooks::none(),
+        false,
+        |ll| {
+            let f = ll.split("\ndefine ").nth(1).unwrap();
+            let cpu = |s: &str| s.matches("i8, ptr %xmmb, i64").count();
+            // The prologue has only the block's address; xmm1 (movss clears it whole) is
+            // stored before the call, and xmm0 loaded by the block that stores it to memory.
+            let (entry, body) = f.split_once("\nb0:").unwrap();
+            assert_eq!(cpu(entry), 0, "{entry}");
+            assert_eq!(cpu(body), 2, "{body}");
+            let read = body
+                .split_once("\nb2:")
+                .unwrap()
+                .1
+                .split_once("\nb3:")
+                .unwrap()
+                .0;
+            assert_eq!(cpu(read), 1, "{read}");
+            assert!(read.contains("load <4 x float>"), "{read}");
+        },
+    );
+}
+
+/// The next of xorshift64 `s`, its top bits.
+pub(crate) fn vec_next(s: &mut u64) -> u32 {
+    *s ^= *s << 13;
+    *s ^= *s >> 7;
+    *s ^= *s << 17;
+    (*s >> 20) as u32
+}
+
+/// `n` random moves and integer operations on parts of xmm0-4 and memory at esi and edi.
+pub(crate) fn vec_ops(a: &mut CodeAssembler, s: &mut u64, n: u32) -> Result<(), IcedError> {
+    let regs = [xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7];
+    for _ in 0..n {
+        let (d, k) = (vec_next(s) % 4, vec_next(s) % 5);
+        let (x, y) = (regs[d as usize], regs[k as usize]);
+        let (from, to) = (esi + 4 * (vec_next(s) % 8), edi + 4 * (vec_next(s) % 40));
+        match vec_next(s) % 20 {
+            0 => a.movss(x, dword_ptr(from))?,
+            1 => a.movss(x, y)?,
+            2 => a.movss(dword_ptr(to), x)?,
+            3 => a.movups(x, xmmword_ptr(from))?,
+            4 => a.movups(xmmword_ptr(to), y)?,
+            5 => a.movaps(x, y)?,
+            6 => a.paddd(x, y)?,
+            7 => a.pxor(x, y)?,
+            8 => a.movlps(x, qword_ptr(from))?,
+            9 => a.movhps(x, qword_ptr(from))?,
+            10 => a.movlps(qword_ptr(to), y)?,
+            11 => a.movhps(qword_ptr(to), y)?,
+            12 => a.shufps(x, y, vec_next(s) & 0xff)?,
+            13 => a.movsd_2(x, y)?,
+            14 => a.andps(x, y)?,
+            15 => a.movd(x, eax)?,
+            16 => a.movd(eax, y)?,
+            17 => a.unpcklps(x, y)?,
+            18 => {
+                a.comisd(x, y)?;
+                a.setb(al)?
+            }
+            _ => a.xorps(x, x)?,
+        }
+    }
+    Ok(())
+}
+
+/// Two functions that write and read registers in parts, the first over branches, loops and
+/// calls of the second at `callee` (moves and integer operations: a NaN's bits would be
+/// anyone's). Each seventh callee touches no register.
+pub(crate) fn vec_flow_case(i: u32, callee: u32) -> [Asm; 2] {
+    use crate::tests_tcexec_fns::b;
+    let callee = callee as u64;
+    [
+        b(move |a| {
+            let mut s = 0x9e37_79b9_7f4a_7c15 ^ (i as u64 + 1) << 32;
+            let mut n = |m| vec_next(&mut s) % m;
+            let shape = n(8);
+            let counts: [u32; 6] = std::array::from_fn(|_| n(5));
+            let [mut top, mut other, mut join, mut out] = std::array::from_fn(|_| a.create_label());
+            vec_ops(a, &mut s, counts[0])?;
+            a.mov(ecx, 3)?;
+            a.set_label(&mut top)?;
+            vec_ops(a, &mut s, counts[1])?;
+            a.test(ebx, 1 << (i % 5))?;
+            a.jz(other)?;
+            vec_ops(a, &mut s, counts[2])?;
+            if shape & 1 != 0 {
+                a.call(callee)?;
+            }
+            vec_ops(a, &mut s, counts[3])?;
+            a.jmp(join)?;
+            a.set_label(&mut other)?;
+            vec_ops(a, &mut s, counts[4])?;
+            if shape & 2 != 0 {
+                a.call(callee)?;
+            }
+            a.test(edx, 2)?;
+            a.jz(out)?;
+            a.set_label(&mut join)?;
+            vec_ops(a, &mut s, counts[5])?;
+            if shape & 4 != 0 {
+                a.dec(ecx)?;
+                a.jnz(top)?;
+            }
+            a.set_label(&mut out)?;
+            a.ret()
+        }),
+        b(move |a| {
+            let mut s = 0x1234_5678_9abc_def1 ^ (i as u64 + 1) << 32;
+            if i % 7 == 6 {
+                a.add(edx, 3)?;
+                return a.ret();
+            }
+            a.push(eax)?;
+            let n = 1 + vec_next(&mut s) % 4;
+            vec_ops(a, &mut s, n)?;
+            a.pop(eax)?;
+            a.ret()
+        }),
+    ]
+}
+
+#[test]
+fn tc_vec_flow() {
+    let cases: Vec<Fun> = (0..160u32)
+        .map(|i| {
+            let [f, callee] = vec_flow_case(i, CODE + (2 * i + 1) * SPAN);
+            fun(&format!("parts of registers, {i}"), f, vec![callee])
+        })
+        .collect();
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        check_target("tc_vec_flow", &cases, 32, &Hooks::none(), native, |_| {});
     }
 }
 
@@ -1009,14 +1251,13 @@ fn tc_simd_cvt_native() {
             cvt_cases(),
             16,
             &Hooks::none(),
-            false,
             native,
             |ll| {
                 // The instructions themselves on x86-64; no libm rounding call either way
                 // there.
                 assert_eq!(ll.contains("call i32 @llvm.x86.sse.cvtss2si("), native);
                 assert_eq!(ll.contains("call i32 @llvm.x86.sse.cvttss2si("), native);
-                assert_eq!(ll.contains("@llvm.roundeven.f64(double %"), !native);
+                assert_eq!(ll.contains("@llvm.roundeven.f32(float %"), !native);
                 // The packed forms: the instructions on x86-64, four lanes of the same
                 // steps elsewhere.
                 assert_eq!(ll.contains("@llvm.x86.sse2.cvtps2dq(<4 x float> %"), native);
@@ -1024,7 +1265,12 @@ fn tc_simd_cvt_native() {
                     ll.contains("@llvm.x86.sse2.cvttps2dq(<4 x float> %"),
                     native
                 );
-                assert_eq!(ll.contains("@llvm.roundeven.v4f64(<4 x double> %"), !native);
+                assert_eq!(ll.contains("@llvm.roundeven.v4f32(<4 x float> %"), !native);
+                // No detour through doubles for a single, and one compare for the range.
+                assert!(
+                    !ll.contains("@llvm.roundeven.f64(double %") && !ll.contains("<4 x double>")
+                );
+                assert_eq!(ll.contains("fcmp olt <4 x float> %"), !native);
             },
         );
     }
@@ -1105,20 +1351,12 @@ fn tc_simd_packed_bits() {
             .into_iter()
             .map(|(n, body)| fun(&n, body, Vec::new()))
             .collect();
-        check_target(
-            "tc_simd_packed_bits",
-            v,
-            16,
-            &Hooks::none(),
-            false,
-            native,
-            |ll| {
-                for op in ["and", "or", "xor", "add", "sub"] {
-                    assert!(ll.contains(&format!(" = {op} <4 x i32> ")), "{op}");
-                    assert!(ll.contains(&format!(" = {op} <2 x i32> ")), "{op} mm");
-                }
-            },
-        );
+        check_target("tc_simd_packed_bits", v, 16, &Hooks::none(), native, |ll| {
+            for op in ["and", "or", "xor", "add", "sub"] {
+                assert!(ll.contains(&format!(" = {op} <4 x i32> ")), "{op}");
+                assert!(ll.contains(&format!(" = {op} <2 x i32> ")), "{op} mm");
+            }
+        });
     }
 }
 
@@ -1229,7 +1467,6 @@ fn tc_simd_packed_cmp_min() {
             v,
             16,
             &Hooks::none(),
-            false,
             native,
             |ll| {
                 for c in ["oeq", "olt", "ole", "uno", "une", "uge", "ugt", "ord"] {
@@ -1286,7 +1523,6 @@ fn tc_simd_packed_unpack() {
             v,
             16,
             &Hooks::none(),
-            false,
             native,
             |ll| {
                 for t in ["<16 x i8>", "<8 x i16>", "<8 x i8>", "<4 x i16>"] {
@@ -1361,21 +1597,13 @@ fn tc_simd_packed_mulw() {
             .into_iter()
             .map(|(n, body)| fun(&n, body, Vec::new()))
             .collect();
-        check_target(
-            "tc_simd_packed_mulw",
-            v,
-            16,
-            &Hooks::none(),
-            false,
-            native,
-            |ll| {
-                for t in ["<8 x i16>", "<4 x i16>"] {
-                    assert!(ll.contains(&format!(" = mul {t} ")), "{t}");
-                    assert!(ll.contains(&format!(" = sext {t} ")), "{t}");
-                    assert!(ll.contains(&format!(" = zext {t} ")), "{t}");
-                }
-            },
-        );
+        check_target("tc_simd_packed_mulw", v, 16, &Hooks::none(), native, |ll| {
+            for t in ["<8 x i16>", "<4 x i16>"] {
+                assert!(ll.contains(&format!(" = mul {t} ")), "{t}");
+                assert!(ll.contains(&format!(" = sext {t} ")), "{t}");
+                assert!(ll.contains(&format!(" = zext {t} ")), "{t}");
+            }
+        });
     }
 }
 
@@ -1429,7 +1657,6 @@ fn tc_simd_rt_f32_inline() {
             v,
             16,
             &Hooks::none(),
-            false,
             native,
             |ll| {
                 for t in ["tcir_rcp_tab", "tcir_rsqrt_tab"] {
@@ -1450,7 +1677,10 @@ fn load64_cases() -> Vec<(String, Asm)> {
     vec![
         case("load64 halves", |a| {
             for k in 0..8u32 {
-                a.mov(dword_ptr(edi + 0x40 + 4 * k), 0x3f80_0000u32 + 0x0101_0101 * k)?;
+                a.mov(
+                    dword_ptr(edi + 0x40 + 4 * k),
+                    0x3f80_0000u32 + 0x0101_0101 * k,
+                )?;
             }
             // A 16-byte store ends the dword stores' forwarding.
             a.movups(xmmword_ptr(edi + 0xb0), xmm7)?;
@@ -1501,6 +1731,14 @@ fn load64_cases() -> Vec<(String, Asm)> {
     ]
 }
 
+/// How many of the lines with `what` are the guest's: not a copy between the CPU's registers
+/// and the function's own (llvm_vec.rs `copy`, named `_vec`).
+fn guests(ll: &str, what: &str) -> usize {
+    ll.lines()
+        .filter(|l| l.contains(what) && !l.contains("_vec"))
+        .count()
+}
+
 #[test]
 fn tc_simd_load64() {
     for native in [false, cfg!(target_arch = "x86_64")] {
@@ -1508,18 +1746,10 @@ fn tc_simd_load64() {
             .into_iter()
             .map(|(n, body)| fun(&n, body, Vec::new()))
             .collect();
-        check_target(
-            "tc_simd_load64",
-            v,
-            16,
-            &Hooks::none(),
-            false,
-            native,
-            |ll| {
-                // Five half-register loads, two MOVQs and one after the 16-byte store.
-                assert_eq!(ll.matches("= load <2 x i32>, ptr").count(), 8);
-            },
-        );
+        check_target("tc_simd_load64", v, 16, &Hooks::none(), native, |ll| {
+            // Five half-register loads, two MOVQs and one after the 16-byte store.
+            assert_eq!(guests(ll, "= load <2 x i32>, ptr"), 8);
+        });
     }
 }
 
@@ -1545,9 +1775,124 @@ fn tc_simd_store64() {
             vec![fun(&name, body, Vec::new())],
             16,
             &Hooks::none(),
-            false,
             native,
-            |ll| assert_eq!(ll.matches("store <2 x i32> ").count(), 8),
+            |ll| assert_eq!(guests(ll, "store <2 x i32> "), 8),
+        );
+    }
+}
+
+fn mmx_native_cases() -> Vec<(String, Asm)> {
+    vec![
+        case("mmx pmaddwd reg and m64 with min*min wrap", |a| {
+            // Put 0x8000 in all 4 words at edi+0x40 to test wrapping overflow pair.
+            a.mov(dword_ptr(edi + 0x40), 0x8000_8000u32)?;
+            a.mov(dword_ptr(edi + 0x44), 0x8000_8000u32)?;
+            a.movq(mm0, qword_ptr(edi + 0x40))?;
+            a.pmaddwd(mm0, qword_ptr(edi + 0x40))?;
+            a.movq(qword_ptr(edi), mm0)?;
+            // General signed word products from harness data.
+            a.movq(mm1, qword_ptr(esi))?;
+            a.pmaddwd(mm1, qword_ptr(esi + 8))?;
+            a.movq(mm2, qword_ptr(esi + 16))?;
+            a.pmaddwd(mm2, mm1)?;
+            a.movq(qword_ptr(edi + 8), mm1)?;
+            a.movq(qword_ptr(edi + 16), mm2)?;
+            a.emms()?;
+            a.ret()
+        }),
+        case("pshufw pshuflw pshufhw vector shuffles", |a| {
+            a.pshufw(mm0, qword_ptr(esi), 0x1b)?;
+            a.pshufw(mm1, mm0, 0xe4)?;
+            a.pshufw(mm2, mm0, 0xff)?;
+            a.movq(qword_ptr(edi + 0x20), mm0)?;
+            a.movq(qword_ptr(edi + 0x28), mm1)?;
+            a.movq(qword_ptr(edi + 0x30), mm2)?;
+            a.pshuflw(xmm0, xmmword_ptr(esi), 0x1b)?;
+            a.pshufhw(xmm1, xmm0, 0xb1)?;
+            a.movups(xmmword_ptr(edi + 0x40), xmm0)?;
+            a.movups(xmmword_ptr(edi + 0x50), xmm1)?;
+            a.emms()?;
+            a.ret()
+        }),
+        case("mmx sprite blend loop", |a| {
+            let mut lp = a.create_label();
+            a.pxor(mm1, mm1)?;
+            a.mov(eax, 0x0080_0080u32)?;
+            a.movd(mm3, eax)?;
+            a.punpckldq(mm3, mm3)?;
+            a.mov(eax, 0x00ff_00ffu32)?;
+            a.movd(mm4, eax)?;
+            a.punpckldq(mm4, mm4)?;
+            a.mov(eax, 0x00c0_0080u32)?;
+            a.movd(mm5, eax)?;
+            a.punpckldq(mm5, mm5)?;
+            a.xor(ecx, ecx)?;
+            a.set_label(&mut lp)?;
+            a.mov(eax, dword_ptr(esi + ecx * 4))?;
+            a.mov(edx, dword_ptr(esi + ecx * 4 + 16))?;
+            a.movd(mm0, eax)?;
+            a.punpcklbw(mm0, mm1)?;
+            a.movq(mm2, mm0)?;
+            a.punpckhwd(mm2, mm0)?;
+            a.movq(mm6, mm2)?;
+            a.punpckhdq(mm6, mm2)?;
+            a.movq(mm2, mm6)?;
+            a.pmullw(mm0, mm5)?;
+            a.paddw(mm0, mm3)?;
+            a.psrlw(mm0, 8)?;
+            a.pmullw(mm0, mm2)?;
+            a.movq(mm6, mm4)?;
+            a.psubw(mm6, mm2)?;
+            a.movd(mm2, edx)?;
+            a.punpcklbw(mm2, mm1)?;
+            a.pmullw(mm2, mm6)?;
+            a.paddw(mm2, mm0)?;
+            a.paddw(mm2, mm3)?;
+            a.psrlw(mm2, 8)?;
+            a.packuswb(mm2, mm1)?;
+            a.movd(eax, mm2)?;
+            a.mov(dword_ptr(edi + ecx * 4 + 0x60), eax)?;
+            a.inc(ecx)?;
+            a.cmp(ecx, 4)?;
+            a.jne(lp)?;
+            a.emms()?;
+            a.ret()
+        }),
+    ]
+}
+
+/// MMX native SSA vector lowering (R9): `pmaddwd` (including -32768*-32768 + -32768*-32768
+/// wrapping to 0x80000000 and m64 memory loads), `pshufw`/`pshuflw`/`pshufhw` as vector
+/// shuffles, and a packed pixel-blend loop keeping MMX values as `<2 x i32>` vectors.
+#[test]
+fn tc_simd_mmx_native_vectors() {
+    for native in [false, cfg!(target_arch = "x86_64")] {
+        let v: Vec<Fun> = mmx_native_cases()
+            .into_iter()
+            .map(|(n, body)| fun(&n, body, Vec::new()))
+            .collect();
+        check_target(
+            "tc_simd_mmx_native_vectors",
+            v,
+            16,
+            &Hooks::none(),
+            native,
+            |ll| {
+                assert!(
+                    ll.contains("shufflevector <4 x i16>"),
+                    "missing <4 x i16> pshufw shuffle in\n{ll}"
+                );
+                assert!(
+                    ll.contains("shufflevector <8 x i16>"),
+                    "missing <8 x i16> pshuflw/pshufhw shuffle in\n{ll}"
+                );
+                if native {
+                    assert!(
+                        ll.contains("@llvm.x86.sse2.pmadd.wd("),
+                        "missing native pmaddwd intrinsic in\n{ll}"
+                    );
+                }
+            },
         );
     }
 }

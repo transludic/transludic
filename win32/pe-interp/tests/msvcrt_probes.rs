@@ -34,6 +34,11 @@ fn is_log_line(l: &str) -> bool {
 }
 
 fn run_probe(name: &str) {
+    run_probe_at(name, None);
+}
+
+/// With guest calls nested at most `depth` deep as host calls (Context::depth), if any.
+fn run_probe_at(name: &str, depth: Option<u32>) {
     let dir = probes();
     let exe = dir.join(format!("{name}.exe"));
     let want = std::fs::read_to_string(dir.join(format!("{name}.wine.txt"))).unwrap();
@@ -44,7 +49,11 @@ fn run_probe(name: &str) {
         .env("THESEUS_HEADLESS", "1")
         .env("SDL_VIDEODRIVER", "dummy")
         .env("SDL_AUDIODRIVER", "dummy")
-        .env("RUST_LOG", "off");
+        .env("RUST_LOG", "off")
+        .env_remove("THESEUS_MAX_DEPTH");
+    if let Some(depth) = depth {
+        cmd.env("THESEUS_MAX_DEPTH", depth.to_string());
+    }
     if let Some(d) = sdl_dir() {
         cmd.env("LD_LIBRARY_PATH", d);
     }
@@ -59,7 +68,7 @@ fn run_probe(name: &str) {
     assert_eq!(
         got,
         want,
-        "{name} under pe-interp (exit {:?}) differs from Wine 12; stderr:\n{}",
+        "{name} under pe-interp (depth bound {depth:?}, exit {:?}) differs from Wine 12; stderr:\n{}",
         out.status.code(),
         String::from_utf8_lossy(&out.stderr)
             .lines()
@@ -68,7 +77,11 @@ fn run_probe(name: &str) {
             .collect::<Vec<_>>()
             .join("\n")
     );
-    assert!(out.status.success(), "{name}: exit {:?}", out.status.code());
+    assert!(
+        out.status.success(),
+        "{name} (depth bound {depth:?}): exit {:?}",
+        out.status.code()
+    );
 }
 
 #[test]
@@ -79,4 +92,15 @@ fn msvcrt_cxx1() {
 #[test]
 fn msvcrt_seh1() {
     run_probe("msvcrt_seh1");
+}
+
+/// Calls refused at a low depth bound go on where Windows sends them, the builtins' among them
+/// (a raise, a frame handler): the output is the same.
+#[test]
+fn msvcrt_probes_at_low_depth_bounds() {
+    for depth in [1, 2, 3, 4, 8] {
+        for name in ["msvcrt_cxx1", "msvcrt_seh1"] {
+            run_probe_at(name, Some(depth));
+        }
+    }
 }

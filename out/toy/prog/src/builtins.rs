@@ -6,7 +6,7 @@ pub mod stubs {
 use runtime::{Cont, Context};
 }
 
-pub static BUILTINS: &[(u32, ContFn)] = &[
+const ROWS: [(u32, ContFn); 10] = [
 (0xfafb0000, winapi::kernel32::ExitProcess_stdcall as ContFn),
 (0xfafb0001, winapi::kernel32::GetModuleHandleA_stdcall as ContFn),
 (0xfafb0002, winapi::kernel32::GetProcAddress_stdcall as ContFn),
@@ -18,9 +18,15 @@ pub static BUILTINS: &[(u32, ContFn)] = &[
 (0xfafb0008, winapi::user32::MessageBoxA_stdcall as ContFn),
 (0xfafb0009, winapi::user32::wsprintfA_stdcall as ContFn),
 ];
+pub static BUILTINS: runtime::CodeMap<ContFn> = runtime::CodeMap(&[runtime::code_table!(ContFn, ROWS)]);
+
+const EXPORTS_0: winapi::kernel32::ModuleExports = winapi::module_exports!("user32", [
+("GetActiveWindow", 0xfafb0006),
+("GetLastActivePopup", 0xfafb0007),
+("MessageBoxA", 0xfafb0008),
+]);
+pub static EXPORTS: &[winapi::kernel32::ModuleExports] = &[EXPORTS_0];
 
 pub fn register() {
-winapi::kernel32::register_export("user32", "MessageBoxA", 0xfafb0008);
-winapi::kernel32::register_export("user32", "GetActiveWindow", 0xfafb0006);
-winapi::kernel32::register_export("user32", "GetLastActivePopup", 0xfafb0007);
+winapi::kernel32::add_exports(EXPORTS);
 }

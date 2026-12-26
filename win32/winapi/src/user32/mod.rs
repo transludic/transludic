@@ -238,6 +238,8 @@ mod tests_route_clock;
 #[cfg(test)]
 mod tests_screen_coords;
 #[cfg(test)]
+mod tests_send_registerclass;
+#[cfg(test)]
 mod tests_sendmessage;
 #[cfg(test)]
 mod tests_sendmessage_cleanup;

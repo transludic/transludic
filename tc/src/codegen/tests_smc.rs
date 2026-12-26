@@ -478,7 +478,7 @@ fn lower_ir(s: &State, entry: u32) -> Result<crate::ir::Region, &'static str> {
 
 /// Instructions the program rewrites, in the IR: a guard compares the bytes that decide them
 /// (codegen smc_byte_checks, as smc_cond does for Rust mode) and leaves for the interpreter on
-/// others (jit ir::EXIT_GUARD). What Rust mode runs a variant for stays Rust.
+/// others (jit ir::EXIT_GUARD). What Rust mode runs a variant for has IR blocks of its own.
 #[test]
 fn rewritten_site_in_ir() {
     use crate::front::ByteCheck;
@@ -564,20 +564,72 @@ fn rewritten_site_in_ir() {
         cg.smc_byte_checks(&odd, 0x1800),
         vec![c(0x1800, 2, 0xffff, 0x0190), c(0x1802, 1, 0xff, 0xc8)]
     );
-    // A constant store: Rust mode has the variant's translation; the function stays Rust.
+    // A constant store: the variant's translation too, beside the original.
     let s = state(
         &[0xc6, 0x05, 0x00, 0x18, 0x00, 0x00, 0x29, 0xc3], // mov byte [1800h], 29h
         &[(0x1800, &[0x01, 0xc8, 0xc3])],
     );
     assert_eq!(s.smc_sites[0].variants.len(), 2, "{:x?}", s.smc_sites);
-    assert_eq!(guards(&s, 0x1800), Err("smc site"));
-    // A rewritten terminator (ret): no guard for it in the IR.
+    assert_eq!(guards(&s, 0x1800), Ok(vec![0x1800]));
+    // The original, the variant and the ret after the site; one entry.
+    let r = lower_ir(&s, 0x1800).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((r.blocks.len(), r.entries.len()), (3, 1));
+    let has = |b: usize, op| {
+        let mut ops = r.blocks[b].ops.iter();
+        ops.any(|o| matches!(o, crate::ir::Op::Bin(x, ..) if *x == op))
+    };
+    use crate::ir::Bin;
+    assert!(has(0, Bin::Add) && !has(0, Bin::Sub));
+    assert!(has(1, Bin::Sub));
+    // A rewritten terminator (ret): guarded as the others.
     let s = state(
         &[0xa2, 0x02, 0x18, 0x00, 0x00, 0xc3],
         &[(0x1800, &[0x01, 0xc8, 0xc3])],
     );
     assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
-    assert_eq!(guards(&s, 0x1800), Err("smc site"));
+    assert_eq!(guards(&s, 0x1800), Ok(vec![0x1802]));
+}
+
+/// A site the IR can't take whole doesn't send the function back to Rust mode: a rewritten
+/// instruction left to an interpreter step has no guard (the step runs the bytes that are
+/// there), and a version the IR can't take is interpreted, as unknown bytes are.
+#[test]
+fn a_step_or_an_unlowered_version_stays_in_ir() {
+    use crate::ir::{EXIT_TRAP, Op, Target};
+    // `state`'s module is a flat DOS one, which has no steps: a Windows one here.
+    let steps = |s: &mut State| {
+        if let Module::Windows(m) = &mut s.module {
+            m.flat_dos = false;
+        }
+        s.ir_steps = Some(super::tcir_steps::Steps::default());
+    };
+    let traps = |r: &crate::ir::Region| {
+        let ops = r.blocks.iter().flat_map(|b| &b.ops);
+        ops.filter_map(|op| match op {
+            Op::Br(Target::Out(e)) if e.kind == EXIT_TRAP => Some(e.at),
+            _ => None,
+        })
+        .collect::<Vec<u32>>()
+    };
+    let guards = |r: &crate::ir::Region| super::tcir::guard_addrs(r).len();
+    // mov [1802h], al: the ModRM of `verr ax` (0f 00 e0), which is stepped.
+    let mut s = state(
+        &[0xa2, 0x02, 0x18, 0x00, 0x00, 0xc3],
+        &[(0x1800, &[0x0f, 0x00, 0xe0]), (0x1803, &[0x41, 0xc3])],
+    );
+    steps(&mut s);
+    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
+    let r = lower_ir(&s, 0x1800).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((traps(&r), guards(&r)), (vec![0x1800], 0));
+    // mov word [1801h], 0e000h: `imul eax, ecx` (0f af c1) becomes `verr ax`.
+    let mut s = state(
+        &[0x66, 0xc7, 0x05, 0x01, 0x18, 0x00, 0x00, 0x00, 0xe0, 0xc3],
+        &[(0x1800, &[0x0f, 0xaf, 0xc1, 0xc3])],
+    );
+    steps(&mut s);
+    assert_eq!(s.smc_sites[0].variants.len(), 2, "{:x?}", s.smc_sites);
+    let r = lower_ir(&s, 0x1800).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((traps(&r), guards(&r)), (vec![], 1));
 }
 
 /// The bytes smc_fixed_bytes frees must be bytes both generators read at run time (issue
@@ -659,13 +711,13 @@ fn a_store_into_a_baked_operand_is_a_site() {
         text.contains("return ctx.translation_gap_cont(0x1800, \"smc: "),
         "{text}"
     );
-    // mov byte [1801h], 10h: Rust mode has `aam 16` too; the function stays Rust.
+    // mov byte [1801h], 10h: `aam 16` too, in both.
     let s = state(
         &[0xc6, 0x05, 0x01, 0x18, 0x00, 0x00, 0x10, 0xc3],
         &[(0x1800, &[0xd4, 0x0a, 0x01, 0xc8, 0xc3])],
     );
     assert_eq!(s.smc_sites[0].variants.len(), 2, "{:x?}", s.smc_sites);
-    assert_eq!(guards(&s, 0x1800), Err("smc site"));
+    assert_eq!(guards(&s, 0x1800), Ok(vec![0x1800]));
     let text = block_text(&s, 0x1800);
     assert!(
         text.contains("runtime::aam(ctx.cpu.regs.eax, 0xa,"),

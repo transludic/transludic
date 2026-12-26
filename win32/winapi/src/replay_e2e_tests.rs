@@ -87,16 +87,13 @@ fn guest(ctx: &mut Context, _entry: u32) -> u32 {
 }
 
 fn context() -> Context {
-    let blocks: &'static [(u32, ContFn)] = Box::leak(Box::new([(BI, builtin as ContFn)]));
-    let funcs: &'static [(u32, runtime::FuncFn)] =
-        Box::leak(Box::new([(FN, guest as runtime::FuncFn)]));
     let mut ctx = Context::new(
         CPU::default(),
         0,
         0,
         Memory::leak_new(0x20_0000),
-        blocks,
-        funcs,
+        runtime::CodeMap::made(&[(BI, builtin as ContFn)]),
+        runtime::CodeMap::made(&[(FN, guest as runtime::FuncFn)]),
     );
     ctx.memory.write::<u32>(DATA, 5);
     ctx.memory.write::<u32>(UNREC, 0x1234);

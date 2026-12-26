@@ -20,7 +20,14 @@ impl RealHost for Halting {
 fn run_code(code: &[u8], host: &mut Halting) -> Result<u64, String> {
     let mut memory = Memory::leak_new(1 << 21);
     memory[0x10000..][..code.len()].copy_from_slice(code);
-    let mut ctx = Context::new(CPU::default(), 0, 0, memory, &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        memory,
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    );
     ctx.cpu.regs.ss = 0x5000;
     ctx.cpu.regs.esp = 0x0100;
     ctx.push16(0xf000);

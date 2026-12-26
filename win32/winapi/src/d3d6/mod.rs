@@ -2033,6 +2033,7 @@ pub fn present(ctx: &mut Context, rt: u32) {
     let mut st = d3d9::lock();
     let frame = backend::present(ctx, &mut st, obj);
     drop(st);
+    crate::pace::before_present(ctx);
     backend::show(ctx, frame);
     d3d9::frame_done(ctx);
 }

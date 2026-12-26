@@ -31,6 +31,9 @@ mod dosdev;
 mod env;
 mod event;
 mod expand_env_wine;
+pub mod export_table;
+#[cfg(test)]
+mod export_table_tests;
 mod extra;
 mod file;
 mod find_short_wine;
@@ -97,6 +100,7 @@ pub use dll::*;
 pub use dosdev::*;
 pub use env::*;
 pub use event::*;
+pub use export_table::ModuleExports;
 pub use extra::*;
 pub use file::*;
 pub use fls::*;
@@ -289,6 +293,8 @@ mod tests_heap_grow;
 #[cfg(test)]
 mod tests_heap_inplace;
 #[cfg(test)]
+mod tests_heap_own_lock;
+#[cfg(test)]
 mod tests_heap_ranges;
 #[cfg(test)]
 mod tests_heap_rtl;
@@ -380,6 +386,8 @@ mod tests_retro2;
 mod tests_rmdir;
 #[cfg(test)]
 mod tests_rsrc_bounds;
+#[cfg(test)]
+mod tests_self_suspend;
 #[cfg(test)]
 mod tests_session;
 #[cfg(test)]
