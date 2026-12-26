@@ -4,7 +4,9 @@
 //! URL_ESCAPE_UNSAFE. The ICU_* bits equal the URL_* bits, except that ICU_NO_ENCODE is the inverse of
 //! URL_ESCAPE_UNSAFE, so a row's URL_* flags translate to ICU flags by flipping that one bit. Rows for
 //! UrlCanonicalize without WININET_COMPATIBILITY or with URL_FILE_USE_PATHURL cannot be reached through
-//! the export and are not run (see questions.md).
+//! the export and are not run: the export always sets WININET_COMPATIBILITY and never sets
+//! URL_FILE_USE_PATHURL (about 320 rows; the three rows of the tables that still carry PATHURL are skipped
+//! in `check`).
 
 use super::*;
 
@@ -16,7 +18,7 @@ use super::canon::{EscapeFlags, escape};
 const URL_ESCAPE_UNSAFE: u32 = 0x2000_0000;
 const URL_WININET_COMPATIBILITY: u32 = 0x8000_0000;
 
-fn write_w(ctx: &mut Context, addr: u32, s: &str) {
+pub(super) fn write_w(ctx: &mut Context, addr: u32, s: &str) {
     let mut bytes = Vec::new();
     for u in s.encode_utf16() {
         bytes.extend_from_slice(&u.to_le_bytes());
@@ -25,7 +27,7 @@ fn write_w(ctx: &mut Context, addr: u32, s: &str) {
     assert!(crate::guest::write_bytes(&mut ctx.memory, addr, &bytes));
 }
 
-fn read_w(ctx: &Context, addr: u32) -> String {
+pub(super) fn read_w(ctx: &Context, addr: u32) -> String {
     let mut out = Vec::new();
     for i in 0..1024u32 {
         let u = ctx.memory.read::<u16>(addr + i * 2);
@@ -37,9 +39,21 @@ fn read_w(ctx: &Context, addr: u32) -> String {
     String::from_utf16_lossy(&out)
 }
 
-const URL_PTR: u32 = 0x2000;
-const LEN_PTR: u32 = 0x2f00;
-const OUT_BUF: u32 = 0x3000;
+pub(super) const URL_PTR: u32 = 0x2000;
+pub(super) const LEN_PTR: u32 = 0x2f00;
+pub(super) const OUT_BUF: u32 = 0x3000;
+
+/// InternetCanonicalizeUrlW(url, buf, &len, icu_flags) with a 1024-character buffer: the text and the
+/// length written back, or None when the call fails.
+pub(super) fn canon_icu(ctx: &mut Context, url: &str, icu: u32) -> Option<(String, u32)> {
+    write_w(ctx, URL_PTR, url);
+    ctx.memory.write::<u32>(LEN_PTR, 1024);
+    if InternetCanonicalizeUrlW(ctx, URL_PTR, OUT_BUF, LEN_PTR, icu) {
+        Some((read_w(ctx, OUT_BUF), ctx.memory.read::<u32>(LEN_PTR)))
+    } else {
+        None
+    }
+}
 
 /// Canonicalizes `url` as UrlCanonicalizeW(url, buf, &len, url_flags | URL_WININET_COMPATIBILITY) would.
 fn canon(ctx: &mut Context, url: &str, url_flags: u32) -> Option<String> {
@@ -53,21 +67,6 @@ fn canon(ctx: &mut Context, url: &str, url_flags: u32) -> Option<String> {
     }
 }
 
-/// Rows whose result differs from Wine's on purpose-less grounds: no rule found in the documentation or
-/// in the other rows explains them (questions.md, Q1 and Q2). A row listed here must still differ; one
-/// that starts to pass has to be taken off the list.
-const KNOWN_DIFFERENCES: &[(&str, u32)] = &[
-    // Q1: a backslash next to dots at the start of a rooted path in a scheme-less or unknown-scheme URL.
-    ("/\\././a", 0),
-    ("wine:/\\././a", 0),
-    ("/\\/././a", 0),
-    ("wine:/\\/././a", 0),
-    ("/\\/././a/", 0),
-    ("wine:/\\/././a/", 0),
-    // Q2: '#' then a backslash then '?' in a file: URL is not reordered.
-    ("file://a/b#\\?c\\d", 0x8000_0000),
-];
-
 fn check(ctx: &mut Context, url: &str, url_flags: u32, expect: &str, bad: &mut Vec<String>) {
     // InternetCanonicalizeUrl always sets WININET_COMPATIBILITY and cannot set URL_FILE_USE_PATHURL.
     const PATHURL: u32 = 0x0001_0000;
@@ -75,17 +74,6 @@ fn check(ctx: &mut Context, url: &str, url_flags: u32, expect: &str, bad: &mut V
         return;
     }
     let got = canon(ctx, url, url_flags | URL_WININET_COMPATIBILITY);
-    let known = KNOWN_DIFFERENCES
-        .iter()
-        .any(|&(u, f)| u == url && f == url_flags);
-    if known {
-        if got.as_deref() == Some(expect) {
-            bad.push(format!(
-                "{url:?} flags {url_flags:#x} now passes: take it off KNOWN_DIFFERENCES"
-            ));
-        }
-        return;
-    }
     if got.as_deref() != Some(expect) {
         bad.push(format!(
             "{url:?} flags {url_flags:#x}: expected {expect:?}, got {got:?}"
@@ -228,13 +216,12 @@ fn escape_rows_by_scheme() {
 
 #[test]
 fn canonicalize_default_flags_escape_by_scheme() {
-    // Default ICU flags (WININET_COMPATIBILITY | ESCAPE_UNSAFE): the rewritten URL goes through UrlEscapeW,
-    // whose rules depend on the scheme. Each expectation composes a canonicalize row with a TEST_ESCAPE row:
-    //  - network path: url.c:1800 (`\\a/b &c` -> `file://\\a\b &c`), TEST_ESCAPE `file://////foo/bar\baz` ->
-    //    `file://foo/bar/baz` (four slashes after `file:` fold to two, backslashes turn to slashes);
-    //  - '#' in file: and '&' anywhere: TEST_ESCAPE `file:///f o^&`{}|][\"<>\%o/b#a r\baz`;
-    //  - mailto: TEST_ESCAPE `mailto:fo/o@b\%a?\r.b#\az` -> `mailto:fo%2Fo@b%5C%a%3F%5Cr.b%23%5Caz`;
-    //  - `http:foo/bar` (no slash after the colon): TEST_ESCAPE `http:foo/bar\ba?z\` -> `http:foo%2Fbar%2Fba?z\`.
+    // Default ICU flags (WININET_COMPATIBILITY | ESCAPE_UNSAFE): each URL below is a row of the Wine probe
+    // (canon_probe.wine.txt, flags 00000000) and is replayed with the rest of them in tests_canon_probe.rs;
+    // they stay here as the readable examples of what the escaping stage does by scheme:
+    //  - a UNC path becomes `file://host/path` and its spaces and `&` are escaped;
+    //  - `#` in a file: path is escaped, `&` in an http path is escaped;
+    //  - mailto: escapes `?` too, and `http:foo/bar` (no slash after the colon) escapes the `/`.
     let mut ctx = crate::test_util::context();
     let mut bad = Vec::new();
     for (url, expect) in [

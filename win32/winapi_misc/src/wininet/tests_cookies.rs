@@ -1,4 +1,5 @@
-//! Cookie expiry and name matching, against Wine's dlls/wininet/cookie.c and tests/internet.c.
+//! Cookie expiry and name matching: the rows of Wine's dlls/wininet/tests/internet.c and runs of
+//! Wine 12.0-rc1 (cookie_dates_probe.wine.txt, replayed by tests_cookie_dates.rs).
 
 use super::*;
 use crate::kernel32::GetLastError;
@@ -29,14 +30,14 @@ fn read_w(ctx: &Context, addr: u32) -> String {
     String::from_utf16_lossy(&out)
 }
 
-fn set(ctx: &mut Context, url: &str, data: &str) -> bool {
+pub(super) fn set(ctx: &mut Context, url: &str, data: &str) -> bool {
     write_w(ctx, URL, url);
     write_w(ctx, DATA, data);
     InternetSetCookieW(ctx, URL, 0, DATA)
 }
 
 /// The cookie string for `url`, or the last error when there is none.
-fn get(ctx: &mut Context, url: &str) -> Result<String, u32> {
+pub(super) fn get(ctx: &mut Context, url: &str) -> Result<String, u32> {
     write_w(ctx, URL, url);
     ctx.memory.write::<u32>(LEN, 256);
     if InternetGetCookieW(ctx, URL, 0, BUF, LEN) {
@@ -46,9 +47,10 @@ fn get(ctx: &mut Context, url: &str) -> Result<String, u32> {
     }
 }
 
-const NO_MORE_ITEMS: u32 = 259;
+pub(super) const NO_MORE_ITEMS: u32 = 259;
 
-/// dlls/wininet/cookie.c:969-985, 1015-1050: an `expires` date before now deletes the cookie.
+/// An `expires` date before now deletes the cookie (tests/internet.c:734-741 sets dates in the past
+/// and reads nothing back).
 #[test]
 fn a_past_expiry_date_deletes_the_cookie() {
     let mut ctx = crate::test_util::context();
@@ -65,8 +67,8 @@ fn a_past_expiry_date_deletes_the_cookie() {
     }
 }
 
-/// dlls/wininet/tests/internet.c:730-748: a date far in the future keeps the cookie; an empty
-/// `expires=` is a session cookie.
+/// A date far in the future keeps the cookie; an empty `expires=` is a session cookie
+/// (tests/internet.c:734-748).
 #[test]
 fn future_and_empty_expiry_keep_the_cookie() {
     let mut ctx = crate::test_util::context();
@@ -80,8 +82,8 @@ fn future_and_empty_expiry_keep_the_cookie() {
     assert_eq!(get(&mut ctx, url).as_deref(), Ok("A=B; Q=R"));
 }
 
-/// dlls/wininet/cookie.c:267-274 find_cookie (wcsnicmp), 1048-1052: a cookie whose name differs
-/// only in case is replaced, and the new name is the one kept.
+/// A cookie whose name differs only in case is the same cookie, and the new spelling is the one kept
+/// (Wine 12.0-rc1: `foo=1`, `bar=2`, `FOO=3` read back as `bar=2; FOO=3`).
 #[test]
 fn cookie_names_compare_without_case() {
     let mut ctx = crate::test_util::context();
@@ -98,41 +100,22 @@ fn cookie_names_compare_without_case() {
     assert_eq!(get(&mut ctx, url), Err(NO_MORE_ITEMS));
 }
 
-/// dlls/wininet/cookie.c:567-573: reading deletes a cookie whose date has passed since it was set.
+/// A cookie whose date has passed since it was set is gone when it is read. The clock is moved, not
+/// waited for: `expire_cookies` is what a read does with the time of the read.
 #[test]
 fn an_expired_cookie_is_not_returned() {
     let mut ctx = crate::test_util::context();
     let url = "http://www.lapse.example/";
-    // Two seconds ahead keeps the set from seeing it as past even on a slow machine.
-    let (ms, _) = host::wall_clock();
-    let secs = (ms / 1000.0) as i64 + 2;
-    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // Civil date from days since 1970 (Gregorian).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let date = format!(
-        "{}, {:02}-{}-{} {:02}:{:02}:{:02} GMT",
-        DAYS[days.rem_euclid(7) as usize],
-        day,
-        MONTHS[(month - 1) as usize],
-        year,
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    );
-    assert!(set(&mut ctx, url, &format!("L=M; expires={date}")));
+    assert!(set(
+        &mut ctx,
+        url,
+        "L=M; expires=Mon, 01-Jun-2037 00:00:00 GMT"
+    ));
     assert_eq!(get(&mut ctx, url).as_deref(), Ok("L=M"));
-    std::thread::sleep(std::time::Duration::from_millis(3200));
+    // 2037-06-01 00:00:00 UTC is 2127427200 seconds after 1970; one second before it the cookie stays. The
+    // other tests' cookies end in 2038 and later, so moving the clock this far does not touch them.
+    super::extra::expire_cookies(2127427199);
+    assert_eq!(get(&mut ctx, url).as_deref(), Ok("L=M"));
+    super::extra::expire_cookies(2127427200);
     assert_eq!(get(&mut ctx, url), Err(NO_MORE_ITEMS));
 }

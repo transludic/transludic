@@ -1,9 +1,10 @@
 //! The two stages of `InternetCanonicalizeUrl`: structural canonicalization of the URL text, then
 //! escaping of unsafe characters.
 //!
-//! Written from Microsoft's documentation of UrlCanonicalize / InternetCanonicalizeUrl, RFC 3986 and the
-//! behaviour recorded in Wine's test tables (dlls/shlwapi/tests/url.c, dlls/wininet/tests/url.c and
-//! internet.c); the expected rows live in tests_canon_rows.rs.
+//! Written from the rows of Wine's test tables (dlls/shlwapi/tests/url.c, dlls/wininet/tests/url.c and
+//! internet.c; kept in tests_canon_rows.rs) and from runs of the probes tools/wineprobe/wininet_canon*.c
+//! under Wine 12.0-rc1, whose output (canon_probe.wine.txt, about 7000 rows) tests_canon_probe.rs replays.
+//! No documentation page was read for it.
 //!
 //! A URL is split into scheme, authority, path and extra information (query and fragment). What each step
 //! does depends on the kind of scheme, which `SCHEMES` and the `Rules` constants record as data:
@@ -11,7 +12,7 @@
 //!  - opaque schemes (mailto, javascript, ...): nothing is rewritten;
 //!  - file: and DOS/UNC paths: rewritten to the form `InternetCanonicalizeUrl` returns with
 //!    URL_WININET_COMPATIBILITY, `file://C:\dir\x` and `file://\\host\share\x`;
-//!  - mk: (Microsoft's moniker scheme), any unknown scheme and no scheme: each with its own rules.
+//!  - mk:, any unknown scheme and no scheme: each with its own rules.
 
 use super::url::{eq_ascii_ci, is_drive_spec, is_scheme_char, to_ascii_lower};
 
@@ -91,7 +92,9 @@ fn next(i: usize) -> usize {
 fn split_scheme(s: &[u16]) -> Option<(&[u16], &[u16])> {
     let colon = s.iter().position(|&c| c == b':' as u16)?;
     let scheme = sub(s, 0, colon);
-    if scheme.is_empty() || !scheme.iter().all(|&c| is_scheme_char(c)) {
+    // One character before the colon is not a scheme (`1:foo` stays as it is); a drive letter is handled
+    // before this is asked.
+    if scheme.len() < 2 || !scheme.iter().all(|&c| is_scheme_char(c)) {
         return None;
     }
     Some((scheme, from(s, next(colon))))
@@ -142,6 +145,8 @@ struct Rules {
     host_ends_at_extra: bool,
     /// `//` opens an authority (mk: has none unless the text starts with `@`).
     has_authority: bool,
+    /// A `\` right after a single leading `/` is dropped (`/\foo` is `/foo`).
+    drop_root_backslash: bool,
 }
 
 const NET_SLASH: Rules = Rules {
@@ -155,6 +160,7 @@ const NET_SLASH: Rules = Rules {
     swap_fragment_query: false,
     host_ends_at_extra: true,
     has_authority: true,
+    drop_root_backslash: false,
 };
 const NET_KEEP: Rules = Rules {
     backslash_to_slash: false,
@@ -165,8 +171,9 @@ const NET_KEEP: Rules = Rules {
     leave_leading_dots: true,
     lower_host: true,
     swap_fragment_query: false,
-    host_ends_at_extra: false,
+    host_ends_at_extra: true,
     has_authority: true,
+    drop_root_backslash: false,
 };
 const MK: Rules = Rules {
     backslash_to_slash: false,
@@ -179,6 +186,7 @@ const MK: Rules = Rules {
     swap_fragment_query: false,
     host_ends_at_extra: false,
     has_authority: false,
+    drop_root_backslash: false,
 };
 const GENERIC: Rules = Rules {
     backslash_to_slash: false,
@@ -191,6 +199,7 @@ const GENERIC: Rules = Rules {
     swap_fragment_query: true,
     host_ends_at_extra: true,
     has_authority: true,
+    drop_root_backslash: true,
 };
 
 /// A segment with the separator that follows it (none for the last segment).
@@ -350,6 +359,14 @@ fn canonicalize_hierarchical(body: &[u16], r: &Rules, no_meta: bool, at_host: bo
     } else {
         None
     };
+    if r.drop_root_backslash
+        && head_end.is_none()
+        && s.first() == Some(&SLASH)
+        && s.get(1) == Some(&BSLASH)
+    {
+        // Wine run: `/\foo` is `/foo`, `/\/./a` is `//a`.
+        s.remove(1);
+    }
     let head_len = head_end.unwrap_or(0);
     let mut out: Vec<u16> = sub(&s, 0, head_len).to_vec();
     if r.lower_host {
@@ -405,24 +422,32 @@ fn drive_prefix(s: &[u16]) -> Option<&[u16]> {
     if is_drive_spec(s) { s.get(..2) } else { None }
 }
 
-/// `.htm#` and `.html#` end the part of the path that dot segments are removed from.
-// Wine: dlls/shlwapi/tests/url.c file rows "b.html#c/../d\e" (kept) against "b.xhtml#...", "b.txt#..." (removed).
-fn html_fragment_end(region: &[u16]) -> usize {
-    let Some(hash) = region.iter().position(|&c| c == HASH) else {
-        return region.len();
+/// The `#` that starts the fragment of a file path: the last one directly after `.htm` or `.html`.
+/// What follows it is not touched; any other `#` is an ordinary character of the path. Only a `#` at
+/// `min_at` or later counts.
+// Wine run (wininet_canon*.c): `a.html#x/../y` is kept, `a.xhtml#x/../y` and `a.txt#x/../y` lose the
+// `..`; `a.html#x/../b.html#y` is `b.html#y`; `a.html#b.html#c?d` is `a.html#b.html?d#c`.
+fn html_fragment_start(region: &[u16], min_at: usize) -> Option<usize> {
+    let after_html = |hash: usize| {
+        let name = sub(region, 0, hash);
+        [&b".htm"[..], &b".html"[..]].iter().any(|ext| {
+            name.len() >= ext.len()
+                && eq_ascii_ci(from(name, name.len().saturating_sub(ext.len())), ext)
+        })
     };
-    let name = sub(region, 0, hash);
-    let ends_html = [&b".htm"[..], &b".html"[..]].iter().any(|ext| {
-        name.len() >= ext.len()
-            && eq_ascii_ci(from(name, name.len().saturating_sub(ext.len())), ext)
-    });
-    if ends_html { hash } else { region.len() }
+    region
+        .iter()
+        .enumerate()
+        .filter(|&(i, &c)| i >= min_at && c == HASH && after_html(i))
+        .map(|(i, _)| i)
+        .next_back()
 }
 
 /// `file:` URLs, drive paths (`C:\x`) and UNC paths (`\\host\x`). `after_colon` is what follows `file:`,
 /// or the whole text for the two path forms.
 // Wine: dlls/shlwapi/tests/url.c file_tests rows with URL_WININET_COMPATIBILITY,
-// dlls/wininet/tests/internet.c (file:///C:/Program%20Files... -> file://C:\Program Files\...).
+// dlls/wininet/tests/internet.c (file:///C:/Program%20Files... -> file://C:\Program Files\...);
+// the rest of the rules are from Wine runs (canon_probe.wine.txt).
 fn canonicalize_file(after_colon: &[u16], no_meta: bool) -> Vec<u16> {
     let seps = after_colon.iter().take_while(|&&c| is_sep(c)).count();
     let after = from(after_colon, seps);
@@ -434,22 +459,26 @@ fn canonicalize_file(after_colon: &[u16], no_meta: bool) -> Vec<u16> {
         },
         1 | 3 => local_root(after_colon),
         _ => {
-            // Two separators open an authority; more of them fold into those two.
-            let host_len = find(after, |c| is_sep(c) || c == QMARK || c == HASH);
+            // Two separators open an authority; more of them fold into those two. The host ends at the
+            // next separator or `?`, not at `#`.
+            let host_len = find(after, |c| is_sep(c) || c == QMARK);
             let host = sub(after, 0, host_len);
             let after_host = from(after, host_len);
-            if after_host.first() == Some(&HASH) {
-                (Root::Unc(host), after_host)
-            } else if let Some(d) = drive_prefix(host).filter(|d| d.len() == host.len()) {
-                (Root::Drive(d), after_host)
+            if let Some(d) = drive_prefix(host) {
+                // `file://c:foo/bar`: the host is a drive and the rest of it starts the path.
+                (Root::Drive(d), from(after, 2))
             } else if host.is_empty() || is_localhost(host) {
-                local_root(after_host)
+                after_localhost(after_host)
+            } else if let Some(d) = drive_after_one_separator(after_host) {
+                // `file://server/c:/x`: a drive right after the host wins over the host.
+                (Root::Drive(d), from(after_host, 3))
             } else {
                 (Root::Unc(host), after_host)
             }
         }
     };
-    let path = rewrite_file_path(path, &root, no_meta);
+    let hash_in_host = matches!(&root, Root::Unc(h) if h.contains(&HASH));
+    let path = rewrite_file_path(path, &root, no_meta, hash_in_host);
     let mut out = Vec::with_capacity(path.len().saturating_add(16));
     push_str(&mut out, "file:");
     match root {
@@ -479,47 +508,86 @@ fn local_root(text: &[u16]) -> (Root<'_>, &[u16]) {
     }
 }
 
-fn rewrite_file_path(path: &[u16], root: &Root, no_meta: bool) -> Vec<u16> {
-    // Query and what follows it are left alone; `#frag?query` becomes `?query#frag`.
-    let mut body = path.to_vec();
-    if let Some(h) = body.iter().position(|&c| c == HASH) {
-        let before_query = body.iter().position(|&c| c == QMARK).is_none_or(|q| q > h);
-        if before_query {
-            let mut tail = from(&body, h).to_vec();
-            swap_fragment_query(&mut tail);
-            body.truncate(h);
-            body.extend_from_slice(&tail);
-        }
+/// The text after `file://localhost` (or after an empty host): up to two separators may precede a drive;
+/// otherwise the first of two or more separators is used up and the rest stay.
+// Wine run: `file://localhost//c:/x` is `c:\x`, `file://localhost///c:/x` is `\\c:\x`,
+// `file://localhost//b` is `\b`, `file://localhost///b` is `\\b`.
+fn after_localhost(after_host: &[u16]) -> (Root<'_>, &[u16]) {
+    let lead = after_host.iter().take_while(|&&c| is_sep(c)).count();
+    if lead <= 2
+        && let Some(d) = drive_prefix(from(after_host, lead))
+    {
+        return (Root::Drive(d), from(after_host, lead.saturating_add(2)));
     }
-    let region_len = find(&body, |c| c == QMARK);
-    let mut region: Vec<u16> = sub(&body, 0, region_len).to_vec();
-    let extra = from(&body, region_len);
-    // After a .htm/.html file name, '#' ends the path: what follows is not touched.
-    let end = html_fragment_end(&region);
-    let untouched = from(&region, end).to_vec();
-    region.truncate(end);
-    for c in &mut region {
-        if *c == BSLASH {
-            *c = SLASH;
-        }
+    (Root::Local, from(after_host, usize::from(lead >= 2)))
+}
+
+/// `text` is one separator and then a drive (`/c:`): the drive.
+fn drive_after_one_separator(text: &[u16]) -> Option<&[u16]> {
+    if text.first().is_some_and(|&c| is_sep(c)) {
+        drive_prefix(from(text, 1))
+    } else {
+        None
     }
+}
+
+fn rewrite_file_path(path: &[u16], root: &Root, no_meta: bool, hash_in_host: bool) -> Vec<u16> {
+    // A drive-relative path ("C:dir") has no root: its first name is kept as it is.
+    let drive_relative =
+        matches!(root, Root::Drive(_)) && !path.first().is_some_and(|&c| is_sep(c));
+    // After a .htm/.html file name, `#` starts a fragment that is not touched and moves behind the query.
+    // In a drive-relative path ("C:x.html#y") the first name belongs to the drive and does not count.
+    let first_sep = find(path, is_sep);
+    let fragment_at = html_fragment_start(path, if drive_relative { first_sep } else { 0 });
+    let (head, fragment) = match fragment_at {
+        Some(h) => (sub(path, 0, h), from(path, h)),
+        None => (path, &[][..]),
+    };
+    // The query (from the first `?`) is left alone, in the head and in the fragment.
+    let query_at = find(head, |c| c == QMARK);
+    let (region_src, head_query) = (sub(head, 0, query_at), from(head, query_at));
+    let fragment_query_at = find(fragment, |c| c == QMARK);
+    let (fragment_head, fragment_query) = (
+        sub(fragment, 0, fragment_query_at),
+        from(fragment, fragment_query_at),
+    );
+    let mut region: Vec<u16> = region_src
+        .iter()
+        .map(|&c| if c == BSLASH { SLASH } else { c })
+        .collect();
     if !no_meta {
-        // A drive-relative path ("C:dir") has no root: its first name is kept as it is.
-        let drive_relative =
-            matches!(root, Root::Drive(_)) && !region.first().is_some_and(|&c| is_sep(c));
         region = simplify(&region, &FILE_RULES, true, drive_relative);
+        if matches!(root, Root::Relative) && region == [SLASH] {
+            // `file:a/..` and `file:.` are empty, not a root.
+            region.clear();
+        }
+    } else if !(drive_relative && !region.iter().any(|&c| is_sep(c)))
+        && ends_with_dot_segment(&region, &FILE_RULES)
+    {
+        // Wine run: with ICU_NO_META `file:///c:/a/..` is `file://c:\a\..\`.
+        region.push(SLASH);
     }
-    region.extend_from_slice(&untouched);
     if region.is_empty() && matches!(root, Root::Local | Root::Unc(_)) {
         region.push(SLASH);
     }
-    let hash = find(&region, |c| c == HASH);
+    // `/` becomes `\` up to the first `#` (a `#` in the host leaves all of them alone).
+    let hash = if hash_in_host {
+        0
+    } else {
+        find(&region, |c| c == HASH)
+    };
     for c in region.iter_mut().take(hash) {
         if *c == SLASH {
             *c = BSLASH;
         }
     }
-    region.extend_from_slice(extra);
+    if drive_relative && let Some(c) = region.iter_mut().find(|c| is_sep(**c)) {
+        // The first separator of a drive-relative path is converted even after a `#` in the first name.
+        *c = BSLASH;
+    }
+    region.extend_from_slice(head_query);
+    region.extend_from_slice(fragment_query);
+    region.extend_from_slice(fragment_head);
     region
 }
 
@@ -534,6 +602,7 @@ const FILE_RULES: Rules = Rules {
     swap_fragment_query: false,
     host_ends_at_extra: true,
     has_authority: true,
+    drop_root_backslash: false,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -641,6 +710,20 @@ fn push_percent(out: &mut Vec<u16>, c: u16) {
 fn escape_body(out: &mut Vec<u16>, body: &[u16], b: &Body, f: EscapeFlags) {
     let mut extra = false;
     for &raw in body {
+        if f.spaces_only {
+            // Only spaces are escaped, and `\` becomes `/` anywhere in the text where it does at all.
+            let c = if raw == BSLASH && b.backslash_to_slash {
+                SLASH
+            } else {
+                raw
+            };
+            if c == SPACE {
+                push_percent(out, c);
+            } else {
+                out.push(c);
+            }
+            continue;
+        }
         if extra {
             out.push(raw);
             continue;
@@ -672,25 +755,21 @@ fn escape_body(out: &mut Vec<u16>, body: &[u16], b: &Body, f: EscapeFlags) {
 // Wine: dlls/shlwapi/tests/url.c TEST_ESCAPE rows (UrlEscapeA), dlls/wininet/tests/url.c InternetCanonicalizeUrl_test.
 pub(super) fn escape(url: &[u16], f: EscapeFlags) -> Vec<u16> {
     let mut out = Vec::with_capacity(url.len().saturating_mul(2));
-    if f.spaces_only {
-        for &c in url {
-            if c == SPACE {
-                push_percent(&mut out, c);
-            } else {
-                out.push(c);
-            }
-        }
-        return out;
-    }
     let split = split_scheme(url);
     let (prefix, body, kind) = match split {
         Some((scheme, rest)) => (sub(url, 0, next(scheme.len())), rest, scheme_kind(scheme)),
         None => (&[][..], url, None),
     };
     out.extend_from_slice(prefix);
+    // Only http and https turn `\` into `/` here (gopher, news and the others did it in stage 1, in the
+    // part before `?` and `#`, and keep a later `\`).
+    let slashy = split
+        .is_some_and(|(scheme, _)| eq_ascii_ci(scheme, b"http") || eq_ascii_ci(scheme, b"https"));
+    let mailto = split.is_some_and(|(scheme, _)| eq_ascii_ci(scheme, b"mailto"));
     match kind {
         Some(Kind::File) => escape_file(&mut out, body, f),
-        Some(Kind::Opaque) => escape_body(
+        // mailto: alone escapes `/ \ ? #` as well; the other opaque schemes escape like any other.
+        Some(Kind::Opaque) if mailto => escape_body(
             &mut out,
             body,
             &Body {
@@ -701,16 +780,15 @@ pub(super) fn escape(url: &[u16], f: EscapeFlags) -> Vec<u16> {
             f,
         ),
         _ => {
-            let backslash_to_slash = kind == Some(Kind::NetSlash);
             let rooted = split.is_none()
                 || body.first() == Some(&SLASH)
-                || (backslash_to_slash && body.first() == Some(&BSLASH));
+                || (slashy && body.first() == Some(&BSLASH));
             escape_body(
                 &mut out,
                 body,
                 &Body {
                     mode: if rooted { Mode::Path } else { Mode::Segment },
-                    backslash_to_slash,
+                    backslash_to_slash: slashy,
                     hash_in_path: false,
                 },
                 f,

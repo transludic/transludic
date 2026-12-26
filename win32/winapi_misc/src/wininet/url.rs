@@ -1,5 +1,5 @@
 //! WinINet URL canonicalization pipeline and shared UTF-16 URL helpers
-//! (`InternetCanonicalizeUrlW`; URL cracking and structural canonicalization live in `url_wine`).
+//! (`InternetCanonicalizeUrlW`, whose two stages live in `canon.rs`; URL cracking lives in `url_wine`).
 // provenance-default: wine-informed (behaviour from Wine's wininet internet.c and kernelbase path.c)
 
 use runtime::Context;
@@ -271,9 +271,9 @@ pub(super) fn is_scheme_char(u: u16) -> bool {
 
 /// InternetCanonicalizeUrlW: the canonical form of a URL (trimmed, `.` and `..` segments removed,
 /// `file:` and DOS paths in WinINet's form), optionally decoded, then escaped (`canon.rs`).
-/// Microsoft: InternetCanonicalizeUrl documentation (flags, buffer length in and out).
 // Wine: dlls/wininet/tests/internet.c test_InternetCanonicalizeUrlA (buffer sizes, NULL arguments),
-// dlls/wininet/tests/url.c InternetCanonicalizeUrl_test (flags).
+// dlls/wininet/tests/url.c InternetCanonicalizeUrl_test (flags). An empty URL succeeds and leaves
+// the length alone, a URL of only spaces gives length 0: Wine run in wininet_canon.wine.txt, rows `E`.
 #[win32_derive::dllexport]
 pub fn InternetCanonicalizeUrlW(
     ctx: &mut Context,
@@ -301,6 +301,10 @@ pub fn InternetCanonicalizeUrlW(
         return false;
     };
 
+    if raw.is_empty() {
+        // Nothing to canonicalize: TRUE, and neither the buffer nor the length is touched.
+        return true;
+    }
     let rewritten = super::canon::canonicalize(&raw, dwFlags & ICU_NO_META != 0);
 
     let mut decoded = if dwFlags & ICU_DECODE != 0 {

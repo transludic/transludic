@@ -8,6 +8,7 @@
 use runtime::Context;
 
 mod canon;
+mod cookie_date;
 mod extra;
 pub use extra::*;
 mod url;
@@ -378,6 +379,14 @@ mod wininet_offline_tests;
 #[cfg(test)]
 #[path = "wininet/tests_canon.rs"]
 mod tests_canon;
+
+#[cfg(test)]
+#[path = "wininet/tests_canon_probe.rs"]
+mod tests_canon_probe;
+
+#[cfg(test)]
+#[path = "wininet/tests_cookie_dates.rs"]
+mod tests_cookie_dates;
 
 #[cfg(test)]
 #[path = "wininet/tests_cookies.rs"]
