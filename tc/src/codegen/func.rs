@@ -1351,7 +1351,7 @@ fn analyze_fpu_why(
     ret_depths: &HashMap<u32, usize>,
     extra: Option<&mut HashMap<u32, usize>>,
 ) -> Result<FpuPlan, &'static str> {
-    let cfg = Cfg::new(f, blocks, &part.jump_targets);
+    let cfg = Cfg::for_part(f, blocks, part);
     let mut a = FpuDepth {
         extra,
         part,
@@ -1608,7 +1608,7 @@ pub fn flag_modes(
         .funcs
         .iter()
         .map(|f| {
-            let cfg = Cfg::new(f, blocks, &part.jump_targets);
+            let cfg = Cfg::for_part(f, blocks, part);
             (f.entry, super::flaglive::exits(&cfg))
         })
         .collect();

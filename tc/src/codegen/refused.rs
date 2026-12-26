@@ -299,7 +299,7 @@ fn x87_calls(
         })
         .collect();
     let cfgs: Vec<Cfg> = (funcs.iter())
-        .map(|f| Cfg::new(f, blocks, &part.jump_targets))
+        .map(|f| Cfg::for_part(f, blocks, part))
         .collect();
     let mut known: HashMap<u32, Effect> = HashMap::new();
     for _ in 0..12 {
@@ -421,7 +421,7 @@ pub(in super::super) fn write(
             entry,
             blocks: blocks_of,
         };
-        let cfg = Cfg::new(&f, blocks, &part.jump_targets);
+        let cfg = Cfg::for_part(&f, blocks, part);
         rows.extend(depth(&cfg, part, ret_depths));
         rows.extend(guesses(&cfg, part, ret_depths));
     }
