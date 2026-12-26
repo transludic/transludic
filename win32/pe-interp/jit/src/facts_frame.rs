@@ -532,6 +532,7 @@ impl Frame {
             callee: &|_| Callee::None,
             outside: &|_| None,
             pops: None,
+            intra_ret: Vec::new(),
         };
         let found = walk.block(bi, st);
         Some(BlockScan {

@@ -1962,6 +1962,7 @@ struct Walk<'a> {
     callee: &'a dyn Fn(u32) -> Callee,
     outside: Outside<'a>,
     pops: Option<&'a pops::Solved>,
+    intra_ret: Vec<bool>,
 }
 
 /// The incoming flag bits a value may hold: bit `b` of the word is the value's bit
@@ -2546,7 +2547,7 @@ impl Walk<'_> {
                         stored: &stored,
                         x87: st,
                     };
-                    self.target(t, i, ops, &vals, &at, &mut out);
+                    self.target(bi, t, i, ops, &vals, &at, &mut out);
                     Av::Unknown(Why::Computed)
                 }
                 Op::Call(c) => {
@@ -3210,7 +3211,16 @@ impl Walk<'_> {
         }
     }
 
-    fn target(&self, t: &Target, i: usize, ops: &[Op], vals: &Vals, at: &Point, out: &mut Found) {
+    fn target(
+        &self,
+        bi: usize,
+        t: &Target,
+        i: usize,
+        ops: &[Op],
+        vals: &Vals,
+        at: &Point,
+        out: &mut Found,
+    ) {
         match t {
             Target::Block(e) => {
                 let (regs, via) = vals.state(&e.args);
@@ -3242,7 +3252,7 @@ impl Walk<'_> {
             }
             Target::Out(x) => {
                 self.exit_uses(x, ops, vals, at.stored, out);
-                self.exit_x87(x, ops, vals, at.x87, out);
+                self.exit_x87(bi, x, ops, vals, at.x87, out);
                 self.exit(x, i, ops, vals, out)
             }
         }
@@ -3272,12 +3282,20 @@ impl Walk<'_> {
 
     /// The x87 stack at a way out of the region: a return's depth, and what the code that goes
     /// on for the function may do to it.
-    fn exit_x87(&self, x: &Exit, ops: &[Op], vals: &Vals, st: Depth, out: &mut Found) {
+    fn exit_x87(&self, bi: usize, x: &Exit, ops: &[Op], vals: &Vals, st: Depth, out: &mut Found) {
         let lose = |why: u8, out: &mut Found| {
             out.x87_rets.push(depth(0, st.1 | why));
         };
         match x.kind {
             EXIT_RET | EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK if self.r.split => lose(X87_UNKNOWN, out),
+            // H273: an intra-frame `push target; ret` (or any ret not popping this frame's return
+            // address) jumps to an arbitrary target whose x87 stack effect is unknown.
+            EXIT_RET
+                if self.intra_ret.get(bi).copied().unwrap_or(false)
+                    || !Self::own_return(x, ops, vals) =>
+            {
+                lose(X87_UNKNOWN, out)
+            }
             EXIT_RET => out.x87_rets.push(st),
             EXIT_JUMP | EXIT_NEXT => {
                 let target = match vals.at(x.pc) {
@@ -3743,6 +3761,7 @@ fn function(
         callee,
         outside,
         pops,
+        intra_ret: crate::llvm::intra_frame_ret_blocks(r),
     };
     let mut states: Vec<Option<State>> = vec![None; n];
     let entry = r.blocks.iter().position(|b| b.pc == r.pc);

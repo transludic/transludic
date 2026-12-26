@@ -3428,3 +3428,88 @@ fn bits_not_used_change_nothing() {
         unused_bits_do_nothing(&[(CODE, body), (G, g)]);
     }
 }
+
+/// H273: an intra-frame `push target; ret` leaves x87 return depth unknown (both for the function
+/// itself and for any caller calling it), while a normal `ret` keeps its proven x87 return depth.
+#[test]
+fn h273_intra_frame_push_ret_loses_x87_depth() {
+    let intra: Body = |a| {
+        a.fld1()?;
+        a.push(G as u32)?;
+        a.ret()
+    };
+    let normal: Body = |a| {
+        a.fld1()?;
+        a.ret()
+    };
+    let (s, p) = both(intra);
+    for f in [&s, &p] {
+        assert_eq!(
+            f.sum.x87_ret_depth(),
+            None,
+            "H273: intra-frame push; ret must not claim a static x87 return depth"
+        );
+        assert_ne!(f.sum.x87_st & X87_UNKNOWN, 0);
+    }
+    let (ns, np) = both(normal);
+    for f in [&ns, &np] {
+        assert_eq!(
+            f.sum.x87_ret_depth(),
+            Some(1),
+            "normal ret must still prove its x87 return depth"
+        );
+        assert_eq!(f.sum.x87_st, 0);
+    }
+
+    // Caller calling `intra` must also treat post-call x87 depth as unknown.
+    let caller: Body = |a| {
+        a.call(G as u64)?;
+        a.ret()
+    };
+    let got = facts(&[region(F, caller), region(G, intra)], PRIVATE);
+    assert_eq!(got.funcs[&G].sum.x87_ret_depth(), None);
+    assert_eq!(got.funcs[&F].sum.x87_ret_depth(), None);
+    assert_ne!(got.funcs[&F].sum.x87_st & X87_UNKNOWN, 0);
+}
+
+/// H273 (`front.rs:603`): even when `returns_flags` is false, an intra-frame `push target; ret`
+/// must keep arithmetic flags live into `EXIT_RET` so a target reading flags sees the newly
+/// computed ones, while a normal `ret` still drops dead arithmetic flags.
+#[test]
+fn h273_intra_frame_push_ret_keeps_flags_live_in_front() {
+    use crate::ir::{EXIT_RET, P_FLAGS, Target};
+    let lower =
+        |body: Body| region_with(F, body, &[], |f| f.with_call_reads(HashSet::new(), false));
+    let intra = lower(|a| {
+        a.cmp(eax, 1)?;
+        a.push(G as u32)?;
+        a.ret()
+    });
+    let normal = lower(|a| {
+        a.cmp(eax, 1)?;
+        a.ret()
+    });
+    let ret_flags_op = |r: &Region| {
+        r.blocks
+            .iter()
+            .flat_map(|b| b.ops.iter().map(move |op| (b, op)))
+            .find_map(|(b, op)| match op {
+                Op::Br(Target::Out(x)) if x.kind == EXIT_RET => {
+                    Some(&b.ops[x.state[P_FLAGS as usize] as usize])
+                }
+                _ => None,
+            })
+            .unwrap()
+            .clone()
+    };
+    assert!(
+        !matches!(ret_flags_op(&intra), Op::Param(P_FLAGS)),
+        "H273: intra-frame push; ret must compute updated flags into EXIT_RET (got {:?})",
+        ret_flags_op(&intra)
+    );
+    assert!(
+        matches!(ret_flags_op(&normal), Op::Param(P_FLAGS)),
+        "normal ret with returns_flags=false must still elide dead cmp flags (got {:?})",
+        ret_flags_op(&normal)
+    );
+}

@@ -25,8 +25,8 @@ use crate::ir::*;
 #[path = "llvm_indirect.rs"]
 mod indirect;
 pub use body::{
-    BodyFacts, compute_cycle_cuts, prove_closed_callees, prove_normal_returns, prove_setjmp,
-    prove_stack_switch, prove_unread_ret_addr,
+    BodyFacts, compute_cycle_cuts, intra_frame_ret_blocks, prove_closed_callees,
+    prove_normal_returns, prove_setjmp, prove_stack_switch, prove_unread_ret_addr,
 };
 pub use indirect::{Callbacks, Indirect};
 

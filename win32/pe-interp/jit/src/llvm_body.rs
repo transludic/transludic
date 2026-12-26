@@ -4710,7 +4710,7 @@ pub fn prove_stack_switch<'a>(
 /// indicating an intra-frame `push target; ...; ret` while `[entry_esp]` is still live on the stack.
 /// Excludes normal epilogues (`ESP > entry_esp`), coroutine stack switches (`Foreign`), unknown
 /// stdcall post-call stacks (`AtLeast`), and dynamic stack allocations (`Stack`).
-pub(super) fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
+pub fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
     let n = r.blocks.len();
     let mut out = vec![false; n];
     if r.split

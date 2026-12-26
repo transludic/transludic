@@ -317,39 +317,138 @@ impl Formed {
         self.tail_jumps = jumps;
         self
     }
+}
 
+/// Per-region exit flag overrides computed before liveness:
+/// - `tail_jumps`: indirect jumps proven to leave at `entry_esp` (or known non-context Windows
+///   imports), where flags are dead.
+/// - `intra_rets`: `End::Ret` instructions that may execute as intra-frame `push target; ret`
+///   (`esp <= entry_esp` after the pop), where flags stay live even when `!returns_flags` (H273).
+#[derive(Default)]
+struct ExitFlags {
+    tail_jumps: HashSet<u32>,
+    intra_rets: HashSet<u32>,
+}
+
+impl Formed {
     /// Indirect jumps (`End::JmpInd` with no jump table) that are tail calls to a callee rather
-    /// than intra-function computed jumps or `longjmp`: those explicitly marked as non-context
-    /// Windows imports (`tail_jumps`), plus in a non-split function any `jmp reg` / `jmp [base+d]`
-    /// (no scaled index) where every reachable path from entry arrives with `esp == entry_esp`.
-    fn pointer_tail_jumps(&self) -> HashSet<u32> {
+    /// than intra-function computed jumps or `longjmp` (`tail_jumps`), plus `End::Ret` sites that
+    /// may be intra-frame `push target; ret` (`intra_rets`, H273).
+    fn exit_flags(&self) -> ExitFlags {
         let mut out = if self.call_reads.is_some() {
-            self.tail_jumps.clone()
+            ExitFlags {
+                tail_jumps: self.tail_jumps.clone(),
+                intra_rets: HashSet::new(),
+            }
         } else {
-            return HashSet::new();
+            return ExitFlags::default();
         };
         if self.siblings.is_some() {
             return out;
         }
-        let has_candidate = self.blocks.iter().any(|b| {
+        let has_tail_candidate = self.blocks.iter().any(|b| {
             b.frame == 0
                 && b.end == End::JmpInd
                 && b.to > b.from
                 && self.instrs.get(b.to - 1).is_some_and(|l| {
                     !self.jumps.contains_key(&l.ip32())
-                        && !out.contains(&l.ip32())
+                        && !out.tail_jumps.contains(&l.ip32())
                         && l.memory_index() == Register::None
                 })
         });
-        if !has_candidate {
+        let has_ret_candidate = !self.returns_flags
+            && self.blocks.iter().any(|b| {
+                b.frame == 0
+                    && b.end == End::Ret
+                    && b.to > b.from
+                    && self
+                        .instrs
+                        .get(b.to - 1)
+                        .is_some_and(|l| l.code() != Code::Iretd)
+            })
+            && self.instrs.iter().any(|i| {
+                matches!(
+                    i.mnemonic(),
+                    Mnemonic::Push
+                        | Mnemonic::Pusha
+                        | Mnemonic::Pushad
+                        | Mnemonic::Pushf
+                        | Mnemonic::Pushfd
+                        | Mnemonic::Sub
+                        | Mnemonic::Add
+                        | Mnemonic::Lea
+                )
+            });
+        if !has_tail_candidate && !has_ret_candidate {
             return out;
         }
-        // Forward tracking of (esp - entry_esp, ebp - entry_esp) per block.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Esp {
+            Exact(i32),
+            Range(i32, i32),
+            Unknown,
+        }
+        impl Esp {
+            fn add(self, d: i32) -> Self {
+                match self {
+                    Esp::Exact(x) => Esp::Exact(x.wrapping_add(d)),
+                    Esp::Range(lo, hi) => Esp::Range(lo.saturating_add(d), hi.saturating_add(d)),
+                    Esp::Unknown => Esp::Unknown,
+                }
+            }
+            fn join_into(self, other: Self) -> Self {
+                use Esp::*;
+                if self == other {
+                    return self;
+                }
+                match (self, other) {
+                    (Exact(a), Exact(b)) => Range(a.min(b), a.max(b)),
+                    (Exact(a), Range(lo, hi)) => Range(lo.min(a), hi.max(a)),
+                    (Range(lo, hi), Exact(a)) if a >= lo && a <= hi => Range(lo, hi),
+                    (Range(l1, h1), Range(l2, h2)) if l2 >= l1 && h2 <= h1 => Range(l1, h1),
+                    _ => Unknown,
+                }
+            }
+            fn may_be_intra(self) -> bool {
+                match self {
+                    Esp::Exact(d) => d <= 0,
+                    Esp::Range(lo, _) => lo <= 0,
+                    Esp::Unknown => false,
+                }
+            }
+        }
+        // Track offsets from entry ESP in [ESP, EBP, EBX, ESI, EDI].
+        let slot = |r: Register| -> Option<usize> {
+            match r {
+                Register::ESP => Some(0),
+                Register::EBP => Some(1),
+                Register::EBX => Some(2),
+                Register::ESI => Some(3),
+                Register::EDI => Some(4),
+                _ => None,
+            }
+        };
+        let sub_slot = |r: Register| -> Option<usize> {
+            match r {
+                Register::ESP | Register::SP => Some(0),
+                Register::EBP | Register::BP => Some(1),
+                Register::EBX | Register::BX | Register::BL | Register::BH => Some(2),
+                Register::ESI | Register::SI => Some(3),
+                Register::EDI | Register::DI => Some(4),
+                _ => None,
+            }
+        };
         let n = self.blocks.len();
-        let mut state: Vec<Option<(Option<i32>, Option<i32>)>> = vec![None; n];
-        state[0] = Some((Some(0), None));
+        let mut state: Vec<Option<[Esp; 5]>> = vec![None; n];
+        state[0] = Some([
+            Esp::Exact(0),
+            Esp::Unknown,
+            Esp::Unknown,
+            Esp::Unknown,
+            Esp::Unknown,
+        ]);
         let mut work = vec![0usize];
-        let step_esp = |i: &Instruction, esp: &mut Option<i32>, ebp: &mut Option<i32>| {
+        let step_esp = |i: &Instruction, st: &mut [Esp; 5]| {
             use Mnemonic::*;
             let imm_patched = self.imm_patched(i);
             let disp_patched = self.patched.get(&i.ip32()).is_some_and(|p| p.disp.1 != 0);
@@ -360,115 +459,108 @@ impl Formed {
                         Code::Push_r16 | Code::Push_rm16 | Code::Pushw_imm8 | Code::Push_imm16
                     ) =>
                 {
-                    *esp = esp.map(|d| d.wrapping_sub(4));
+                    st[0] = st[0].add(-4);
                 }
-                Pusha | Pushad => *esp = esp.map(|d| d.wrapping_sub(32)),
-                Pushfd => *esp = esp.map(|d| d.wrapping_sub(4)),
-                Pushf => *esp = esp.map(|d| d.wrapping_sub(2)),
+                Pusha | Pushad => st[0] = st[0].add(-32),
+                Pushfd => st[0] = st[0].add(-4),
+                Pushf => st[0] = st[0].add(-2),
                 Pop if i.op_count() == 1
                     && !matches!(i.code(), Code::Pop_r16 | Code::Pop_rm16)
                     && !(i.op0_kind() == OpKind::Register
                         && matches!(i.op0_register(), Register::ESP | Register::SP)) =>
                 {
-                    if i.op0_kind() == OpKind::Register && i.op0_register() == Register::EBP {
-                        *ebp = None;
+                    if i.op0_kind() == OpKind::Register
+                        && let Some(k) = sub_slot(i.op0_register())
+                    {
+                        st[k] = Esp::Unknown;
                     }
-                    *esp = esp.map(|d| d.wrapping_add(4));
+                    st[0] = st[0].add(4);
                 }
                 Popa | Popad => {
-                    *esp = esp.map(|d| d.wrapping_add(32));
-                    *ebp = None;
+                    st[0] = st[0].add(32);
+                    for s in &mut st[1..] {
+                        *s = Esp::Unknown;
+                    }
                 }
-                Popfd => *esp = esp.map(|d| d.wrapping_add(4)),
-                Popf => *esp = esp.map(|d| d.wrapping_add(2)),
+                Popfd => st[0] = st[0].add(4),
+                Popf => st[0] = st[0].add(2),
                 Add | Sub
                     if !imm_patched
                         && i.op0_kind() == OpKind::Register
-                        && i.op0_register() == Register::ESP
+                        && slot(i.op0_register()).is_some()
                         && matches!(
                             i.op1_kind(),
                             OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate32
                         ) =>
                 {
+                    let k = slot(i.op0_register()).unwrap();
                     let imm = i.immediate32() as i32;
-                    *esp = esp.map(|d| {
-                        if i.mnemonic() == Add {
-                            d.wrapping_add(imm)
-                        } else {
-                            d.wrapping_sub(imm)
-                        }
-                    });
+                    let delta = if i.mnemonic() == Add {
+                        imm
+                    } else {
+                        imm.wrapping_neg()
+                    };
+                    st[k] = st[k].add(delta);
                 }
                 Mov if i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register => {
-                    match (i.op0_register(), i.op1_register()) {
-                        (Register::EBP, Register::ESP) => *ebp = *esp,
-                        (Register::ESP, Register::EBP) => *esp = *ebp,
-                        (Register::ESP | Register::SP, _) => *esp = None,
-                        (Register::EBP | Register::BP, _) => *ebp = None,
-                        _ => {}
+                    if let Some(dst) = slot(i.op0_register()) {
+                        st[dst] = slot(i.op1_register()).map_or(Esp::Unknown, |src| st[src]);
+                    } else if let Some(dst) = sub_slot(i.op0_register()) {
+                        st[dst] = Esp::Unknown;
                     }
                 }
                 Lea if !disp_patched
                     && i.op0_kind() == OpKind::Register
-                    && i.op0_register() == Register::ESP
+                    && slot(i.op0_register()).is_some()
                     && i.memory_index() == Register::None =>
                 {
+                    let dst = slot(i.op0_register()).unwrap();
                     let disp = i.memory_displacement32() as i32;
-                    *esp = match i.memory_base() {
-                        Register::ESP => esp.map(|d| d.wrapping_add(disp)),
-                        Register::EBP => ebp.map(|d| d.wrapping_add(disp)),
-                        _ => None,
-                    };
+                    st[dst] = slot(i.memory_base()).map_or(Esp::Unknown, |b| st[b].add(disp));
                 }
                 Leave => {
-                    *esp = ebp.map(|d| d.wrapping_add(4));
-                    *ebp = None;
+                    st[0] = st[1].add(4);
+                    st[1] = Esp::Unknown;
                 }
                 _ => {
-                    let writes_reg = |r: Register| {
-                        (i.op0_kind() == OpKind::Register && i.op0_register() == r)
-                            || (matches!(i.mnemonic(), Xchg | Xadd | Cmpxchg)
-                                && i.op1_kind() == OpKind::Register
-                                && i.op1_register() == r)
-                    };
-                    if writes_reg(Register::ESP)
-                        || writes_reg(Register::SP)
-                        || matches!(i.mnemonic(), Enter | Push | Pop | Ret | Retf | Iretd)
+                    if i.op0_kind() == OpKind::Register
+                        && let Some(k) = sub_slot(i.op0_register())
                     {
-                        *esp = None;
+                        st[k] = Esp::Unknown;
                     }
-                    if writes_reg(Register::EBP)
-                        || writes_reg(Register::BP)
-                        || matches!(i.mnemonic(), Enter)
+                    if matches!(i.mnemonic(), Xchg | Xadd | Cmpxchg)
+                        && i.op1_kind() == OpKind::Register
+                        && let Some(k) = sub_slot(i.op1_register())
                     {
-                        *ebp = None;
+                        st[k] = Esp::Unknown;
+                    }
+                    if matches!(i.mnemonic(), Enter | Push | Pop | Ret | Retf | Iretd) {
+                        st[0] = Esp::Unknown;
+                    }
+                    if matches!(i.mnemonic(), Enter) {
+                        st[1] = Esp::Unknown;
                     }
                 }
             }
         };
-        let push_edge = |to: usize,
-                         next: (Option<i32>, Option<i32>),
-                         state: &mut [Option<(Option<i32>, Option<i32>)>],
-                         work: &mut Vec<usize>| {
-            match state[to] {
-                None => {
-                    state[to] = Some(next);
-                    work.push(to);
-                }
-                Some(old) => {
-                    let joined = (
-                        if old.0 == next.0 { old.0 } else { None },
-                        if old.1 == next.1 { old.1 } else { None },
-                    );
-                    if joined != old {
-                        state[to] = Some(joined);
+        let push_edge =
+            |to: usize, next: [Esp; 5], state: &mut [Option<[Esp; 5]>], work: &mut Vec<usize>| {
+                match &mut state[to] {
+                    None => {
+                        state[to] = Some(next);
                         work.push(to);
                     }
+                    Some(old) => {
+                        let joined = std::array::from_fn(|k| old[k].join_into(next[k]));
+                        if joined != *old {
+                            *old = joined;
+                            work.push(to);
+                        }
+                    }
                 }
-            }
-        };
+            };
         while let Some(bi) = work.pop() {
-            let Some((mut esp, mut ebp)) = state[bi] else {
+            let Some(mut st) = state[bi] else {
                 continue;
             };
             let b = &self.blocks[bi];
@@ -480,60 +572,62 @@ impl Formed {
                 instrs
             };
             for i in body {
-                step_esp(i, &mut esp, &mut ebp);
+                step_esp(i, &mut st);
             }
             let last = instrs.last();
             match (b.end, last) {
                 (End::Jcc, Some(l)) => {
                     if let Some(s) = self.block_of(l.near_branch32(), b.frame) {
-                        push_edge(s, (esp, ebp), &mut state, &mut work);
+                        push_edge(s, st, &mut state, &mut work);
                     }
                     if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
-                        push_edge(s, (esp, ebp), &mut state, &mut work);
+                        push_edge(s, st, &mut state, &mut work);
                     }
                 }
                 (End::Jmp, Some(l)) => {
                     if let Some(s) = self.block_of(l.near_branch32(), b.frame) {
-                        push_edge(s, (esp, ebp), &mut state, &mut work);
+                        push_edge(s, st, &mut state, &mut work);
                     }
                 }
                 (End::Stop(pc), _)
                     if self.tc && self.block_of(pc, b.frame).is_some_and(|s| s != bi) =>
                 {
                     if let Some(s) = self.block_of(pc, b.frame) {
-                        push_edge(s, (esp, ebp), &mut state, &mut work);
+                        push_edge(s, st, &mut state, &mut work);
                     }
                 }
                 (End::Call | End::CallInd, Some(l)) if self.tc => {
                     if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
-                        // Conservative across calls: callee cleanup unknown here.
-                        push_edge(s, (None, None), &mut state, &mut work);
+                        // Callee cleanup unknown for ESP; preserve ABI callee-saved EBP/EBX/ESI/EDI.
+                        let mut next = st;
+                        next[0] = Esp::Unknown;
+                        push_edge(s, next, &mut state, &mut work);
                     }
                 }
                 (End::Rep, Some(l)) => {
                     if let Some(s) = self.block_of(l.ip32(), b.frame) {
-                        push_edge(s, (esp, ebp), &mut state, &mut work);
+                        push_edge(s, st, &mut state, &mut work);
                     }
                     if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
-                        push_edge(s, (esp, ebp), &mut state, &mut work);
+                        push_edge(s, st, &mut state, &mut work);
                     }
                 }
                 (End::RepBulk(lp), Some(l)) => {
-                    push_edge(lp, (esp, ebp), &mut state, &mut work);
+                    push_edge(lp, st, &mut state, &mut work);
                     if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
-                        push_edge(s, (esp, ebp), &mut state, &mut work);
+                        push_edge(s, st, &mut state, &mut work);
                     }
                 }
                 (End::RepLoop, Some(l)) => {
-                    push_edge(bi, (esp, ebp), &mut state, &mut work);
+                    push_edge(bi, st, &mut state, &mut work);
                     if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
-                        push_edge(s, (esp, ebp), &mut state, &mut work);
+                        push_edge(s, st, &mut state, &mut work);
                     }
                 }
                 (End::JmpInd, Some(l)) if b.frame == 0 && self.jumps.contains_key(&l.ip32()) => {
                     for &t in &self.jumps[&l.ip32()] {
                         if let Some(s) = self.block_of(t, 0) {
-                            push_edge(s, (esp, ebp), &mut state, &mut work);
+                            push_edge(s, st, &mut state, &mut work);
                         }
                     }
                 }
@@ -541,24 +635,41 @@ impl Formed {
             }
         }
         for (bi, b) in self.blocks.iter().enumerate() {
-            if b.frame != 0 || b.end != End::JmpInd || b.to <= b.from {
+            if b.frame != 0 || b.to <= b.from {
                 continue;
             }
-            let Some((mut esp, mut ebp)) = state[bi] else {
+            if !matches!(b.end, End::JmpInd | End::Ret) {
+                continue;
+            }
+            let Some(mut st) = state[bi] else {
                 continue;
             };
             let instrs = &self.instrs[b.from..b.to];
             let Some((l, body)) = instrs.split_last() else {
                 continue;
             };
-            if self.jumps.contains_key(&l.ip32()) || l.memory_index() != Register::None {
-                continue;
-            }
             for i in body {
-                step_esp(i, &mut esp, &mut ebp);
+                step_esp(i, &mut st);
             }
-            if esp == Some(0) {
-                out.insert(l.ip32());
+            match b.end {
+                End::JmpInd
+                    if !self.jumps.contains_key(&l.ip32())
+                        && l.memory_index() == Register::None
+                        && st[0] == Esp::Exact(0) =>
+                {
+                    out.tail_jumps.insert(l.ip32());
+                }
+                End::Ret if !self.returns_flags && l.code() != Code::Iretd => {
+                    let ret_imm = if l.op_count() == 1 && l.op0_kind() == OpKind::Immediate16 {
+                        i32::from(l.immediate16())
+                    } else {
+                        0
+                    };
+                    if st[0].add(4 + ret_imm).may_be_intra() {
+                        out.intra_rets.insert(l.ip32());
+                    }
+                }
+                _ => {}
             }
         }
         out
@@ -588,7 +699,7 @@ impl Formed {
     /// `end`) reads: a call's callee, a jump table's other addresses, or a tail jump through a
     /// pointer/import. Every other way out reads all of them. Liveness (`liveness`) and the
     /// state the way out takes (`Fe::state`) both come from here.
-    fn need(&self, end: End, l: &Instruction, tail_jumps: &HashSet<u32>) -> u32 {
+    fn need(&self, end: End, l: &Instruction, exits: &ExitFlags) -> u32 {
         let Some(reads) = &self.call_reads else {
             return TRACKED;
         };
@@ -599,8 +710,15 @@ impl Formed {
             End::CallInd => 0,
             End::Call if reads.contains(&l.near_branch32()) => TRACKED,
             End::Call => 0,
-            // An iretd's flags are the runtime's to restore.
-            End::Ret if !self.returns_flags && l.code() != Code::Iretd => 0,
+            // An iretd's flags are the runtime's to restore; an intra-frame `push target; ret`
+            // keeps arithmetic flags live for its target (H273).
+            End::Ret
+                if !self.returns_flags
+                    && l.code() != Code::Iretd
+                    && !exits.intra_rets.contains(&l.ip32()) =>
+            {
+                0
+            }
             // A table's other addresses: none of its targets, so no code that reads what
             // the compare before the table left (Rust mode follows only the table's known
             // targets). A target another chunk or function has still reads them. Also a tail
@@ -611,7 +729,7 @@ impl Formed {
                         .jumps
                         .get(&l.ip32())
                         .is_some_and(|ts| ts.iter().all(|&t| self.block_of(t, 0).is_some()))
-                    || tail_jumps.contains(&l.ip32()) =>
+                    || exits.tail_jumps.contains(&l.ip32()) =>
             {
                 0
             }
@@ -1035,7 +1153,7 @@ pub fn code_ranges(mut spans: Vec<(u32, u32)>) -> Option<Vec<(u32, u32)>> {
 // ---- Flag liveness.
 
 /// Per block: the tracked flags live on entry.
-fn liveness(f: &Formed, tail_jumps: &HashSet<u32>) -> Vec<u32> {
+fn liveness(f: &Formed, tail_jumps: &ExitFlags) -> Vec<u32> {
     let n = f.blocks.len();
     // use: read before written in the block; def: written in it.
     let mut used = vec![0u32; n];
@@ -1075,7 +1193,7 @@ fn live_out(f: &Formed, (ss, need): &(Vec<(usize, bool)>, u32), live: &[u32]) ->
 }
 
 /// The tracked flags live before the `k`th instruction of block `bi`.
-fn live_within(f: &Formed, tail_jumps: &HashSet<u32>, live: &[u32], bi: usize, k: usize) -> u32 {
+fn live_within(f: &Formed, tail_jumps: &ExitFlags, live: &[u32], bi: usize, k: usize) -> u32 {
     let b = &f.blocks[bi];
     let (u, d) = flag_use(f, f.instrs.get(b.from + k..b.to).unwrap_or(&[]));
     u | (live_out(f, &f.succ(bi, tail_jumps), live) & !d)
@@ -1128,7 +1246,7 @@ impl Formed {
 
     /// Block `bi`'s successors in the region (and whether that edge is a back edge, which
     /// polls), and whether it may also leave the region.
-    fn succ(&self, bi: usize, tail_jumps: &HashSet<u32>) -> (Vec<(usize, bool)>, u32) {
+    fn succ(&self, bi: usize, tail_jumps: &ExitFlags) -> (Vec<(usize, bool)>, u32) {
         let Some(b) = self.blocks.get(bi) else {
             return (Vec::new(), TRACKED);
         };
@@ -1395,7 +1513,7 @@ struct Fe<'a> {
     /// `Formed::patched`, or a site version's own.
     patched: &'a HashMap<u32, Patched>,
     live: &'a [u32],
-    tail_jumps: &'a HashSet<u32>,
+    tail_jumps: &'a ExitFlags,
     bi: usize,
     frame: u32,
     /// The instructions of the block run before the one being lowered (an exit's `count`).
@@ -1411,7 +1529,7 @@ impl<'a> Fe<'a> {
     fn new(
         f: &'a Formed,
         live: &'a [u32],
-        tail_jumps: &'a HashSet<u32>,
+        tail_jumps: &'a ExitFlags,
         bi: usize,
         mode: X87Mode,
         unnoted: u8,
@@ -7127,7 +7245,7 @@ fn step(
 /// (ir::X87Mode; deusex-web issue 2620), checked at the entry (wasm.rs) and after whatever may
 /// change it (`Fe::mode_guard`).
 pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
-    let tail_jumps = f.pointer_tail_jumps();
+    let tail_jumps = f.exit_flags();
     let live = liveness(f, &tail_jumps);
     let mode = x87_mode(f, x);
     let writes_df = f.instrs.iter().any(|i| {

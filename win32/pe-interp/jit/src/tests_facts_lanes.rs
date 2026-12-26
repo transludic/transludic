@@ -477,3 +477,33 @@ fn mmx_words() {
     })])[&F];
     assert_eq!((f.reads, f.may), (1 << 32, 3 << 36));
 }
+
+/// H273: at a `ret` flagged intra-frame (`push target; ret`), every vector lane is live so a
+/// target reading xmm or mm lanes sees the updated values instead of stale CPU-state lanes. A
+/// normal `ret` with no reading caller still stores nothing.
+#[test]
+fn h273_intra_frame_push_ret_keeps_vector_lanes_live() {
+    let intra = &of(&[(F, |a| {
+        a.movss(xmm0, dword_ptr(DATA))?;
+        a.movq(mm0, qword_ptr(DATA))?;
+        a.push(G as u32)?;
+        a.ret()
+    })])[&F];
+    let expected = x(0, 15) | (3 << 32);
+    assert_eq!(
+        intra.sites[0].store, expected,
+        "H273: intra-frame push; ret must store updated xmm0 and mm0 lanes"
+    );
+    assert_eq!(intra.sites[0].kind, Kind::Jump);
+
+    let normal = &of(&[(F, |a| {
+        a.movss(xmm0, dword_ptr(DATA))?;
+        a.movq(mm0, qword_ptr(DATA))?;
+        a.ret()
+    })])[&F];
+    assert_eq!(
+        normal.sites[0].store, 0,
+        "normal ret with no reading caller must not be forced to store vector lanes"
+    );
+    assert_eq!(normal.sites[0].kind, Kind::Return);
+}
