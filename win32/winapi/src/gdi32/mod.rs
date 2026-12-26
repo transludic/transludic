@@ -244,6 +244,8 @@ mod tests_pen_alternate;
 #[cfg(test)]
 mod tests_pen_pictures;
 #[cfg(test)]
+mod tests_pen_rules;
+#[cfg(test)]
 mod tests_pens;
 #[cfg(test)]
 mod tests_rectangle;
