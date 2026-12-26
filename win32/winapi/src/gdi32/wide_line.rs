@@ -10,8 +10,13 @@
 //! limit times the width (SetMiterLimit).
 //!
 //! Every segment, join and cap is its own polygon, all wound the same way, so filling them by
-//! winding number paints their union once.
-// provenance-default: clean learn.microsoft.com "Geometric Wide Lines", ExtCreatePen, SetMiterLimit; Wine dlls/gdi32/tests/dib.c (wide pen hashes)
+//! winding number paints their union once. Two that touch have the same corners there, so no
+//! pixel falls between them.
+//!
+//! What the page leaves open is as a run of Wine 12.0-rc1 has it (testdata/pen_pictures.wine.txt,
+//! testdata/pen_rules.wine.txt): which pixels a round end has, how far a square one reaches, and what of
+//! a dash without length is drawn.
+// provenance-default: clean learn.microsoft.com "Geometric Wide Lines", ExtCreatePen, SetMiterLimit; Wine dlls/gdi32/tests/dib.c (wide pen hashes); the recordings
 
 use super::scan_fill::{Fix, Span};
 
@@ -49,6 +54,14 @@ pub(crate) struct Linear {
 }
 
 impl Linear {
+    /// The transform that changes nothing.
+    pub(crate) const SAME: Linear = Linear {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+    };
+
     fn apply(&self, (x, y): P) -> P {
         (self.a * x + self.c * y, self.b * x + self.d * y)
     }
@@ -75,7 +88,8 @@ impl Linear {
     }
 }
 
-/// A wide pen, in world units.
+/// A wide pen, in world units. With `to_device` the identity these are pixels, and a whole number
+/// of them has round ends that are the same on every side (`WidePen::pixels`).
 #[derive(Clone, Debug)]
 pub(crate) struct WidePen {
     /// Half its width.
@@ -86,6 +100,83 @@ pub(crate) struct WidePen {
     /// Dash, gap, dash, gap...: an even number of lengths, or none for a solid line.
     pub dashes: Vec<f64>,
     pub to_device: Linear,
+}
+
+/// The widest pen whose round ends are worked out pixel by pixel; a wider one, larger than the
+/// screen, has them from a polygon within a sixteenth of a pixel of the circle.
+const MOST_PIXELS: f64 = 4096.0;
+
+impl WidePen {
+    /// The pen's width if it is a whole number of pixels, the same in all directions.
+    fn pixels(&self) -> Option<f64> {
+        let Linear { a, b, c, d } = self.to_device;
+        let width = self.half * 2.0;
+        ((a, b, c, d) == (1.0, 0.0, 0.0, 1.0)
+            && width.fract() == 0.0
+            && (1.0..=MOST_PIXELS).contains(&width))
+        .then_some(width)
+    }
+
+    /// The smallest distance scan_fill.rs tells apart, a sixteenth of a pixel.
+    fn hair(&self) -> f64 {
+        1.0 / (16.0 * self.to_device.scale())
+    }
+
+    /// How far a square cap goes past the line's end: half the width, in whole pixels if the
+    /// width is.
+    fn square_reach(&self) -> f64 {
+        self.pixels().map_or(self.half, |w| (w / 2.0).floor())
+    }
+
+    /// How far a bevel's slanted edge starts from the corner. A pixel whose centre is on it is left
+    /// out on every side, not only on the right, and an odd pen's is at whole pixels like its
+    /// square cap (recorded: "round joins", "dashes at corners").
+    fn bevel_reach(&self) -> f64 {
+        let reach = self
+            .pixels()
+            .map_or(self.half, |w| (w / 2.0).floor().max(0.5));
+        reach - self.hair()
+    }
+}
+
+/// The outline of a round end `w` pixels wide (a whole number), from the centre of the pixel it is
+/// put on: `w` rows of `w` columns, the middle one or the one after the middle on that pixel. A
+/// column or row counts half a pixel less far from the middle than its centre is, along the
+/// longer of the two ways, and belongs to the end inside the circle through the outermost
+/// centres (the recording's "round ends"; the same for every width from 2 to 48).
+fn round_end(w: f64) -> Vec<Fix> {
+    let across = w - 1.0; // from the first centre to the last, in halves: the circle's radius
+    let inside = |x: f64, y: f64| {
+        let (x, y) = ((2.0 * x - across).abs(), (2.0 * y - across).abs());
+        let (long, short) = (x.max(y) - 1.0, x.min(y));
+        long <= 0.0 || long * long + short * short < across * across
+    };
+    // The left edge's corners, from the top down to the middle row.
+    let middle = (across / 2.0).floor();
+    let mut corners: Vec<P> = Vec::new();
+    let (mut left, mut row) = (middle, 0.0);
+    while row <= middle {
+        let before = left;
+        while left > 0.0 && inside(left - 1.0, row) {
+            left -= 1.0;
+        }
+        if row == 0.0 {
+            corners.push((left, row));
+        } else if left != before {
+            corners.extend([(before, row), (left, row)]);
+        }
+        row += 1.0;
+    }
+    // The other three quarters mirror this one.
+    let lower = corners.iter().rev().map(|&(x, y)| (x, w - y));
+    let half: Vec<P> = corners.iter().copied().chain(lower).collect();
+    let other = half.iter().rev().map(|&(x, y)| (w - x, y));
+    let centre = (w / 2.0).floor() + 0.5;
+    half.iter()
+        .copied()
+        .chain(other)
+        .map(|(x, y)| Fix::new(x - centre, y - centre))
+        .collect()
 }
 
 fn unit(a: P, b: P) -> P {
@@ -118,23 +209,66 @@ fn without_repeats(points: &[P], closed: bool) -> Vec<P> {
     out
 }
 
+/// The cosine of half the turn from direction `d0` to `d1`: the pen's width over the miter length.
+fn half_turn(d0: P, d1: P) -> f64 {
+    let dot = d0.0 * d1.0 + d0.1 * d1.1;
+    ((1.0 + dot) / 2.0).max(0.0).sqrt()
+}
+
+/// Where the outer sides of the lines arriving at `at` in direction `d0` and leaving in `d1` end,
+/// `half` from it: on the side the line turns away from.
+fn outer(at: P, d0: P, d1: P, half: f64) -> (P, P) {
+    let cross = d0.0 * d1.1 - d0.1 * d1.0;
+    let side = if cross > 0.0 { -half } else { half };
+    (
+        along(at, (-d0.1, d0.0), side),
+        along(at, (-d1.1, d1.0), side),
+    )
+}
+
+/// The corners of `pen`'s miter join at `at`: None for another join, and past the miter limit.
+fn miter(pen: &WidePen, at: P, d0: P, d1: P) -> Option<[P; 4]> {
+    let turn = half_turn(d0, d1);
+    if pen.join != Join::Miter || turn <= 1e-6 || 1.0 / turn > pen.miter_limit {
+        return None;
+    }
+    let (a, b) = outer(at, d0, d1, pen.half);
+    // Both sides' normals together point to the tip, 1 / (1 + cos) of their sum away.
+    let reach = 1.0 / (2.0 * turn * turn);
+    let tip = (
+        at.0 + (a.0 - at.0 + b.0 - at.0) * reach,
+        at.1 + (a.1 - at.1 + b.1 - at.1) * reach,
+    );
+    Some([at, a, tip, b])
+}
+
 struct Outline<'a> {
     pen: &'a WidePen,
     polygons: Vec<Vec<Fix>>,
-    /// The corners of a regular polygon standing in for the pen's circle.
-    circle: Vec<P>,
+    /// The pen's round end: by pixels, or a regular polygon in world units.
+    round: Round,
+}
+
+enum Round {
+    Pixels(Vec<Fix>),
+    Circle(Vec<P>),
 }
 
 impl Outline<'_> {
     /// Adds the polygon with world corners `corners`, wound the way all the others are.
     fn add(&mut self, corners: &[P]) {
-        let mut poly: Vec<Fix> = corners
+        let poly = corners
             .iter()
             .map(|&p| {
                 let (x, y) = self.pen.to_device.apply(p);
                 Fix::new(x, y)
             })
             .collect();
+        self.wind(poly);
+    }
+
+    /// Adds `poly`, turned round if it is wound the other way.
+    fn wind(&mut self, mut poly: Vec<Fix>) {
         let mut twice = 0i128;
         if let Some(&last) = poly.last() {
             let mut from = last;
@@ -154,23 +288,39 @@ impl Outline<'_> {
         self.polygons.push(poly);
     }
 
+    /// A round end, join or dot at `at`; a whole number of pixels wide it is on the nearest pixel.
     fn disc(&mut self, at: P) {
-        let corners: Vec<P> = self
-            .circle
-            .iter()
-            .map(|c| (at.0 + c.0, at.1 + c.1))
-            .collect();
-        self.add(&corners);
+        match &self.round {
+            Round::Pixels(edge) => {
+                let c = Fix::new((at.0 + 0.5).floor(), (at.1 + 0.5).floor());
+                let poly = edge
+                    .iter()
+                    .map(|e| Fix {
+                        x: c.x.saturating_add(e.x),
+                        y: c.y.saturating_add(e.y),
+                    })
+                    .collect();
+                self.wind(poly);
+            }
+            Round::Circle(circle) => {
+                let corners: Vec<P> = circle.iter().map(|c| (at.0 + c.0, at.1 + c.1)).collect();
+                self.add(&corners);
+            }
+        }
     }
 
+    /// The line from `a` to `b` in direction `d`. Its ends' middles are corners too, as they are of
+    /// the joins there.
     fn segment(&mut self, a: P, b: P, d: P) {
         let n = (-d.1, d.0);
         let h = self.pen.half;
         self.add(&[
             along(a, n, h),
             along(b, n, h),
+            b,
             along(b, n, -h),
             along(a, n, -h),
+            a,
         ]);
     }
 
@@ -178,71 +328,96 @@ impl Outline<'_> {
     fn cap(&mut self, at: P, d: P) {
         match self.pen.cap {
             Cap::Round => self.disc(at),
-            Cap::Square => self.segment(at, along(at, d, self.pen.half), d),
+            Cap::Square => self.segment(at, along(at, d, self.pen.square_reach()), d),
             Cap::Flat => {}
         }
     }
 
-    /// The outside of the corner at `at` between directions `d0` and `d1`.
-    fn join(&mut self, at: P, d0: P, d1: P) {
-        let cross = d0.0 * d1.1 - d0.1 * d1.0;
-        let dot = d0.0 * d1.0 + d0.1 * d1.1;
-        // 1 / sin of half the angle between the lines: the miter length over the width.
-        let half_turn = ((1.0 + dot) / 2.0).max(0.0).sqrt();
-        let h = self.pen.half;
-        if self.pen.join == Join::Round
-            && h * self.pen.to_device.scale() * (1.0 - half_turn) > 1.0 / 32.0
-        {
-            self.disc(at);
-            return;
-        }
-        // The normals on the outer side (the side the line turns away from).
-        let side = if cross > 0.0 { -h } else { h };
-        let (n0, n1) = ((-d0.1, d0.0), (-d1.1, d1.0));
-        let (a, b) = (along(at, n0, side), along(at, n1, side));
-        if self.pen.join == Join::Miter
-            && half_turn > 1e-6
-            && 1.0 / half_turn <= self.pen.miter_limit
-        {
-            let reach = side / (1.0 + dot);
-            let tip = (at.0 + (n0.0 + n1.0) * reach, at.1 + (n0.1 + n1.1) * reach);
-            self.add(&[at, a, tip, b]);
-        } else {
-            self.add(&[at, a, b]);
+    /// A dash without length at `at`, in a line of direction `d`: its two caps.
+    fn dot(&mut self, at: P, d: P) {
+        match self.pen.cap {
+            Cap::Round => self.disc(at),
+            Cap::Square => {
+                let reach = self.pen.square_reach();
+                self.segment(along(at, d, -reach), along(at, d, reach), d);
+            }
+            Cap::Flat => {}
         }
     }
 
-    /// Widens one unbroken line or closed figure in world units.
-    fn widen(&mut self, points: &[P], closed: bool) {
+    /// The corner at `at` between directions `d0` and `d1`.
+    fn join(&mut self, at: P, d0: P, d1: P) {
+        let h = self.pen.half;
+        let round = self.pen.join == Join::Round;
+        if round && h * self.pen.to_device.scale() * (1.0 - half_turn(d0, d1)) > 1.0 / 32.0 {
+            self.disc(at);
+            return;
+        }
+        if !round {
+            self.inner_corner(at, d0, d1);
+        }
+        match miter(self.pen, at, d0, d1) {
+            Some(corners) => self.add(&corners),
+            None => {
+                let (a, b) = outer(at, d0, d1, h);
+                let (from, to) = (self.pen.to_device.apply(a), self.pen.to_device.apply(b));
+                let slanted = from.0 != to.0 && from.1 != to.1;
+                let (a, b) = if slanted && !round {
+                    outer(at, d0, d1, self.pen.bevel_reach())
+                } else {
+                    (a, b)
+                };
+                self.add(&[at, a, b]);
+            }
+        }
+    }
+
+    /// The other three sides of the corner at `at`, between the ends of both lines. The lines cover
+    /// them unless one is shorter than the pen is wide, as next to a dash that starts at the corner.
+    /// The centres on the two edges between an outer and an inner side count, those of the edges'
+    /// ends don't (recorded: "dashes at corners").
+    fn inner_corner(&mut self, at: P, d0: P, d1: P) {
+        let h = self.pen.half;
+        let (a, b) = outer(at, d0, d1, h);
+        let (c, e) = outer(at, d0, d1, -h);
+        let more = self.pen.hair() * 1.5;
+        let between = |p: P, q: P| {
+            let middle = ((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0);
+            along(middle, unit(at, middle), more)
+        };
+        self.add(&[a, at, b, between(b, c), c, e, between(e, a)]);
+    }
+
+    /// Widens one unbroken line or closed figure in world units. A dash that starts where one line
+    /// of its figure ends has the direction of that one, `before`: its first corner is there, and
+    /// its first cap lies along it.
+    fn widen(&mut self, points: &[P], closed: bool, before: Option<P>) {
         let points = without_repeats(points, closed);
         let Some(&first) = points.first() else { return };
         if points.len() == 1 {
-            // A line of no length is its two caps: a dot, or a square lying along the axes.
-            match self.pen.cap {
-                Cap::Round => self.disc(first),
-                Cap::Square => {
-                    let h = self.pen.half;
-                    let d = (1.0, 0.0);
-                    self.segment(along(first, d, -h), along(first, d, h), d);
-                }
-                Cap::Flat => {}
+            match (before, self.pen.cap) {
+                (Some(d), _) => self.dot(first, d),
+                // A line of no length has no direction a square cap could lie along: only a
+                // round one is drawn.
+                (None, Cap::Round) => self.disc(first),
+                (None, _) => {}
             }
             return;
         }
-        let mut first_dir = None;
-        let mut last: Option<(P, P)> = None; // where the line has come to, and how
+        let mut start = before;
+        let mut last = before.map(|d| (first, d)); // where the line has come to, and how
         let close = closed.then_some(first);
         for &to in points.iter().skip(1).chain(close.iter()) {
             let from = last.map_or(first, |l| l.0);
             let d = unit(from, to);
             match last {
                 Some((_, before)) => self.join(from, before, d),
-                None => first_dir = Some(d),
+                None => start = Some(d),
             }
             self.segment(from, to, d);
             last = Some((to, d));
         }
-        let (Some(start), Some((end, d))) = (first_dir, last) else {
+        let (Some(start), Some((end, d))) = (start, last) else {
             return;
         };
         if closed {
@@ -254,8 +429,11 @@ impl Outline<'_> {
     }
 }
 
+/// Left, top, right and bottom.
+type Box4 = (f64, f64, f64, f64);
+
 /// The part of the device segment `a`..`b` inside the box, as fractions of its length.
-fn visible(a: P, b: P, (l, t, r, m): (f64, f64, f64, f64)) -> Option<(f64, f64)> {
+fn visible(a: P, b: P, (l, t, r, m): Box4) -> Option<(f64, f64)> {
     let (mut t0, mut t1) = (0.0f64, 1.0f64);
     for (p, d, lo, hi) in [(a.0, b.0 - a.0, l, r), (a.1, b.1 - a.1, t, m)] {
         if d == 0.0 {
@@ -294,6 +472,18 @@ impl DashState<'_> {
         self.index & 1 == 0
     }
 
+    /// The entry that is used up is over at `at`, on a line of direction `d`: a dash ends there, or
+    /// is there if it has no length.
+    fn turn(&mut self, cut: &mut Cut, at: P, d: P) {
+        if self.on() && cut.dash.points.is_empty() {
+            cut.start_dash(at, d);
+        }
+        if self.on() {
+            cut.end_dash();
+        }
+        self.next();
+    }
+
     fn next(&mut self) {
         self.index = self
             .index
@@ -318,94 +508,158 @@ impl DashState<'_> {
     }
 }
 
+/// What a dash pattern leaves of a figure: connected points.
+#[derive(Default)]
+struct Dash {
+    points: Vec<P>,
+    /// For one that starts where a line of the figure ends, or has no length: that line's direction.
+    before: Option<P>,
+}
+
+/// The dashes cut so far and the one being cut, which has no points between two.
+#[derive(Default)]
+struct Cut {
+    done: Vec<Dash>,
+    dash: Dash,
+}
+
+impl Cut {
+    fn end_dash(&mut self) {
+        if !self.dash.points.is_empty() {
+            self.done.push(std::mem::take(&mut self.dash));
+        }
+    }
+
+    /// Starts a dash at `at`, where a line of direction `d` ends or the dash does.
+    fn start_dash(&mut self, at: P, d: P) {
+        self.dash = Dash {
+            points: vec![at],
+            before: Some(d),
+        };
+    }
+}
+
+/// Whether the tip of `pen`'s miter join at `at` can reach the box `clip` (device units).
+fn miter_reaches(pen: &WidePen, clip: Box4, at: P, d0: P, d1: P) -> bool {
+    let Some(corners) = miter(pen, at, d0, d1) else {
+        return false;
+    };
+    let corners = corners.map(|p| pen.to_device.apply(p));
+    let past = |outside: fn(P, Box4) -> bool| corners.iter().all(|&p| outside(p, clip));
+    !(past(|p, c| p.0 < c.0)
+        || past(|p, c| p.0 > c.2)
+        || past(|p, c| p.1 < c.1)
+        || past(|p, c| p.1 > c.3))
+}
+
 /// `points` cut into its dashes, each a line of its own; a dash that runs through a closed
-/// figure's start is one line. Only the parts near `clip` (device units) are kept.
-fn cut_dashes(
-    points: &[P],
-    closed: bool,
-    pen: &WidePen,
-    clip: (f64, f64, f64, f64),
-) -> Vec<Vec<P>> {
+/// figure's start is one line. A dash has its corner and caps also where only its first point is on
+/// a line. Only what can reach `clip` (device units) is kept: the parts of the line within a pen's
+/// reach of it, and at a corner whose miter comes there a bit of both its lines, too short to show
+/// anything else.
+fn cut_dashes(points: &[P], closed: bool, pen: &WidePen, clip: Box4) -> Vec<Dash> {
     let mut state = DashState::new(&pen.dashes);
     // What rounding may leave of an entry at a corner.
     let speck = state.total * 1e-9;
-    let mut done: Vec<Vec<P>> = Vec::new();
-    let mut dash: Vec<P> = Vec::new();
+    let mut cut = Cut::default();
     let mut from_start = false;
     let Some(&first) = points.first() else {
-        return done;
+        return cut.done;
     };
-    let close = closed.then_some(first);
-    let mut from = first;
+    // A line's own pixels and its caps' lie within 1.42 half widths of it.
+    let margin = pen.half * pen.to_device.scale() * 1.5 + 2.0;
+    let near = (
+        clip.0 - margin,
+        clip.1 - margin,
+        clip.2 + margin,
+        clip.3 + margin,
+    );
+    let stub = pen.half * 0.05;
+    let corner = |at: P, d0: P, d1: P| miter_reaches(pen, clip, at, d0, d1);
+    let ring = points.iter().chain(closed.then_some(&first));
+    let next = ring.clone().skip(2).map(Some).chain([None]);
+    // The first line's direction, for a closed figure's last corner, which is its first.
+    let start_dir = points.get(1).map_or((0.0, 0.0), |&p| unit(first, p));
+    let mut at_corner = closed
+        && points
+            .last()
+            .is_some_and(|&p| corner(first, unit(p, first), start_dir));
     let mut begun = false;
-    for &to in points.iter().skip(1).chain(close.iter()) {
+    let mut windows: Vec<(f64, f64)> = Vec::with_capacity(3);
+    for ((&from, &to), after) in ring.clone().zip(ring.clone().skip(1)).zip(next) {
         let length = (to.0 - from.0).hypot(to.1 - from.1);
         let d = unit(from, to);
-        let seen = visible(pen.to_device.apply(from), pen.to_device.apply(to), clip);
-        let (t0, t1) = seen.map_or((0.0, 0.0), |(a, b)| (a * length, b * length));
-        if t0 > 0.0 || t1 <= t0 {
-            // The line comes into view on its way: what came before ended out of sight.
-            if !dash.is_empty() {
-                done.push(std::mem::take(&mut dash));
-            }
-            state.skip(t0);
+        windows.clear();
+        if at_corner {
+            windows.push((0.0, stub.min(length)));
         }
-        let mut s = t0;
-        while s < t1 {
-            if state.left <= speck && state.dashes.len() > 1 && state.total > 0.0 {
-                if state.left == 0.0 && state.on() && dash.is_empty() {
-                    // A dash of no length: its caps alone.
-                    done.push(vec![along(from, d, s)]);
-                }
-                if state.on() && !dash.is_empty() {
-                    done.push(std::mem::take(&mut dash));
-                }
-                state.next();
-                continue;
-            }
-            let e = (s + state.left).min(t1);
-            if state.on() {
-                if dash.is_empty() {
-                    from_start |= !begun && s == 0.0;
-                    dash.push(along(from, d, s));
-                }
-                dash.push(if e >= length { to } else { along(from, d, e) });
-            }
-            begun = true;
-            state.left -= e - s;
-            if e < t1 {
-                if state.on() && !dash.is_empty() {
-                    done.push(std::mem::take(&mut dash));
-                }
-                state.next();
-            }
-            s = e;
+        let seen = visible(pen.to_device.apply(from), pen.to_device.apply(to), near);
+        windows.extend(seen.map(|(a, b)| (a * length, b * length)));
+        at_corner = match after {
+            Some(&p) => corner(to, d, unit(to, p)),
+            None => closed && corner(to, d, start_dir),
+        };
+        if at_corner {
+            windows.push(((length - stub).max(0.0), length));
         }
-        if t1 < length || t1 <= t0 {
-            if !dash.is_empty() {
-                done.push(std::mem::take(&mut dash));
+        windows.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut s = 0.0;
+        for &(t0, t1) in &windows {
+            if t0 > s {
+                // Out of reach up to here.
+                cut.end_dash();
+                state.skip(t0 - s);
+                s = t0;
             }
-            state.skip(length - t1);
+            while t1 - s > speck {
+                if state.left <= speck {
+                    state.turn(&mut cut, along(from, d, s), d);
+                    continue;
+                }
+                let e = (s + state.left).min(t1);
+                if state.on() {
+                    if cut.dash.points.is_empty() {
+                        from_start |= !begun && s == 0.0;
+                        cut.dash.points.push(along(from, d, s));
+                    }
+                    let to_corner = length - e <= speck;
+                    let at = if to_corner { to } else { along(from, d, e) };
+                    cut.dash.points.push(at);
+                }
+                begun = true;
+                state.left = if e < t1 { 0.0 } else { state.left - (e - s) };
+                s = e;
+            }
         }
         begun = true;
-        from = to;
-    }
-    if !dash.is_empty() {
-        match done.first_mut() {
-            Some(head) if closed && from_start => {
-                dash.extend(head.iter().skip(1));
-                *head = dash;
+        if length - s > speck {
+            cut.end_dash();
+            state.skip(length - s);
+            continue;
+        }
+        // A dash that starts right here belongs to this line as well as the next.
+        for _ in 0..=state.dashes.len() {
+            if state.left > speck {
+                break;
             }
-            _ => done.push(dash),
+            state.turn(&mut cut, to, d);
+            if state.on() && state.left > speck {
+                cut.start_dash(to, d);
+            }
         }
     }
-    done
+    match cut.done.first_mut() {
+        Some(head) if closed && from_start && !cut.dash.points.is_empty() => {
+            cut.dash.points.extend(head.points.iter().skip(1));
+            *head = cut.dash;
+        }
+        _ => cut.end_dash(),
+    }
+    cut.done
 }
 
-/// The outline of `figures` drawn with `pen`, to be filled by winding number. Lines that can't
-/// reach the pixels of `clip` may be left out. None when the transform has no inverse.
-pub(crate) fn widen(figures: &[Figure], pen: &WidePen, clip: Span) -> Option<Vec<Vec<Fix>>> {
-    let back = pen.to_device.inverse()?;
+/// The corners, from the centre, of a regular polygon standing in for `pen`'s circle.
+fn circle(pen: &WidePen) -> Vec<P> {
     let radius = pen.half * pen.to_device.scale();
     // Enough corners to stay within a sixteenth of a pixel of the circle, with one at each of its
     // four ends.
@@ -417,27 +671,32 @@ pub(crate) fn widen(figures: &[Figure], pen: &WidePen, clip: Span) -> Option<Vec
         2.0
     };
     let corners = 4.0 * quarter;
-    let circle = (0..corners as u32)
+    (0..corners as u32)
         .map(|i| {
             let (s, c) = (f64::from(i) * std::f64::consts::TAU / corners).sin_cos();
             (pen.half * c, pen.half * s)
         })
-        .collect();
+        .collect()
+}
+
+/// The outline of `figures` drawn with `pen`, to be filled by winding number. Lines that can't
+/// reach the pixels of `clip` may be left out. None when the transform has no inverse.
+pub(crate) fn widen(figures: &[Figure], pen: &WidePen, clip: Span) -> Option<Vec<Vec<Fix>>> {
+    let back = pen.to_device.inverse()?;
+    let round = match pen.pixels() {
+        Some(w) => Round::Pixels(round_end(w)),
+        None => Round::Circle(circle(pen)),
+    };
     let mut out = Outline {
         pen,
         polygons: Vec::new(),
-        circle,
+        round,
     };
-    let reach = match pen.join {
-        Join::Miter => pen.miter_limit.max(1.5),
-        _ => 1.5,
-    };
-    let margin = radius * reach + 2.0;
-    let near = (
-        f64::from(clip.0) - margin,
-        f64::from(clip.1) - margin,
-        f64::from(clip.2) + margin,
-        f64::from(clip.3) + margin,
+    let clip = (
+        f64::from(clip.0),
+        f64::from(clip.1),
+        f64::from(clip.2),
+        f64::from(clip.3),
     );
     // A pattern finer than half a pixel can't be told from a solid line.
     let dashed = pen.dashes.iter().sum::<f64>() * pen.to_device.scale() > 0.5;
@@ -447,11 +706,11 @@ pub(crate) fn widen(figures: &[Figure], pen: &WidePen, clip: Span) -> Option<Vec
             .map(|&p| back.apply(p))
             .collect();
         if dashed && world.len() > 1 {
-            for dash in cut_dashes(&world, figure.closed, pen, near) {
-                out.widen(&dash, false);
+            for dash in cut_dashes(&world, figure.closed, pen, clip) {
+                out.widen(&dash.points, false, dash.before);
             }
         } else {
-            out.widen(&world, figure.closed);
+            out.widen(&world, figure.closed, None);
         }
     }
     Some(out.polygons)
@@ -481,13 +740,6 @@ mod tests {
     use super::super::scan_fill::{FillRule, fill_polygons};
     use super::*;
 
-    const SAME: Linear = Linear {
-        a: 1.0,
-        b: 0.0,
-        c: 0.0,
-        d: 1.0,
-    };
-
     fn pen(width: f64, cap: Cap, join: Join, dashes: &[f64]) -> WidePen {
         WidePen {
             half: width / 2.0,
@@ -495,7 +747,7 @@ mod tests {
             join,
             miter_limit: 10.0,
             dashes: dashes.to_vec(),
-            to_device: SAME,
+            to_device: Linear::SAME,
         }
     }
 

@@ -5,11 +5,15 @@
 //! CreatePen's styles hold for widths up to one device unit; wider, all but PS_NULL and
 //! PS_INSIDEFRAME are solid, with round caps and joins. ExtCreatePen's geometric pens take
 //! their style, caps, joins and brush at any width (CreatePen, ExtCreatePen). A width is in
-//! logical units and goes through the DC's mapping; width 0 is always one pixel.
+//! logical units and goes through the DC's mapping; width 0 is always one pixel. Under a mapping
+//! with one scale for all directions it is a whole number of pixels.
+//!
+//! What Microsoft's pages leave open is as a run of Wine 12.0-rc1 has it, recorded in
+//! testdata/pen_pictures.wine.txt and testdata/pen_rules.wine.txt ("recorded" below).
 //!
 //! The shapes come in device units as figures (wide_line.rs); scan_fill.rs finds their pixels,
 //! which are painted once whatever the overlaps, so every ROP2 mixes them once.
-// provenance-default: clean learn.microsoft.com CreatePen, ExtCreatePen, SetBkMode, SetROP2, SetMiterLimit, "Geometric Wide Lines"; Wine dlls/gdi32/tests/dib.c
+// provenance-default: clean learn.microsoft.com CreatePen, ExtCreatePen, SetBkMode, SetROP2, SetMiterLimit, SetArcDirection, "Geometric Wide Lines"; Wine dlls/gdi32/tests/dib.c; the recordings
 
 use crate::{
     POINT, RECT,
@@ -23,12 +27,13 @@ use super::{
     hatch::Hatch,
     mapping::Mapping,
     pen::{PS_ALTERNATE, PS_NULL, PS_SOLID, PS_STYLE_MASK, PenLog},
-    pen_dash::{DashPen, lengths},
+    pen_dash::{DashPen, lengths, less_caps},
     scan_fill::{FillRule, Fix, Span, fill_polygons},
     wide_line::{Cap, Figure, Join, Linear, P, WidePen, ellipse_points, widen},
 };
 
 const PS_INSIDEFRAME: u32 = 6;
+const PS_USERSTYLE: u32 = 7;
 const PS_TYPE_MASK: u32 = 0x000f_0000;
 const PS_GEOMETRIC: u32 = 0x0001_0000;
 const PS_ENDCAP_MASK: u32 = 0x0000_0f00;
@@ -62,6 +67,18 @@ fn linear(mapping: &Mapping) -> Linear {
     }
 }
 
+/// The scale of `m` if it is the same in all directions: a turn or a mirroring and one scale.
+fn even_scale(m: &Linear) -> Option<f64> {
+    let (sx, sy) = (m.a.hypot(m.b), m.c.hypot(m.d));
+    let same = |x: f64, y: f64| (x - y).abs() <= 1e-6 * sx.max(sy);
+    // (XFORM's numbers are floats; the two axes must be as long and at right angles.)
+    (sx > 0.0 && same(sx, sy) && same((m.a * m.c + m.b * m.d) / sx, 0.0)).then_some(sx)
+}
+
+fn is_geometric(log: &PenLog) -> bool {
+    log.ext && log.style & PS_TYPE_MASK == PS_GEOMETRIC
+}
+
 /// How pen `log` draws under `mapping`, with the DC's miter limit.
 pub(crate) fn pen_kind(log: &PenLog, mapping: &Mapping, miter_limit: f32) -> PenKind {
     let style = log.style & PS_STYLE_MASK;
@@ -69,8 +86,9 @@ pub(crate) fn pen_kind(log: &PenLog, mapping: &Mapping, miter_limit: f32) -> Pen
     if style == PS_NULL {
         return PenKind::Null;
     }
-    let geometric = log.ext && log.style & PS_TYPE_MASK == PS_GEOMETRIC;
+    let geometric = is_geometric(log);
     let to_device = linear(mapping);
+    let even = even_scale(&to_device);
     let scale = to_device.scale();
     // Up to one device unit after rounding.
     let thin = log.width == 0 || f64::from(log.width) * scale < 1.5;
@@ -81,31 +99,57 @@ pub(crate) fn pen_kind(log: &PenLog, mapping: &Mapping, miter_limit: f32) -> Pen
             PenKind::Dashed(lengths(style, &log.entries, None))
         };
     }
-    // A pen narrower than a pixel is drawn a pixel wide.
-    let width = f64::from(log.width).max(if scale > 0.0 { 1.0 / scale } else { 1.0 });
-    let (cap, join, dashes) = if geometric {
-        (
-            match log.style & PS_ENDCAP_MASK {
-                PS_ENDCAP_SQUARE => Cap::Square,
-                PS_ENDCAP_FLAT => Cap::Flat,
-                _ => Cap::Round,
-            },
-            match log.style & PS_JOIN_MASK {
-                PS_JOIN_BEVEL => Join::Bevel,
-                PS_JOIN_MITER => Join::Miter,
-                _ => Join::Round,
-            },
-            lengths(style, &log.entries, Some(log.width.max(1))),
-        )
-    } else {
-        (Cap::Round, Join::Round, Vec::new())
+    // The units the pen is worked out in: pixels, a whole number wide, when one scale does for
+    // all directions, else world units. (A pen narrower than a pixel is drawn a pixel wide.)
+    let world = f64::from(log.width);
+    let (width, unit, to_device) = match even {
+        Some(scale) => ((world * scale + 0.5).floor().max(1.0), scale, Linear::SAME),
+        None => {
+            let least = if scale > 0.0 { 1.0 / scale } else { 1.0 };
+            (world.max(least), 1.0, to_device)
+        }
     };
+    if !geometric {
+        return PenKind::Wide(WidePen {
+            half: width / 2.0,
+            cap: Cap::Round,
+            join: Join::Round,
+            miter_limit: miter_limit.into(),
+            dashes: Vec::new(),
+            to_device,
+        });
+    }
+    let user = style == PS_USERSTYLE;
+    // A user style's lengths are in logical units (ExtCreatePen), the others' count pen widths.
+    let one = if user { unit } else { width };
+    let mut dashes: Vec<f64> = lengths(style, &log.entries, Some(1))
+        .into_iter()
+        .map(|l| f64::from(l) * one)
+        .collect();
+    let one_pixel = even.is_some() && width == 1.0;
+    if one_pixel && log.brush_style == BS_SOLID {
+        // Dashes of a line a pixel wide, which caps make no longer (recorded).
+        return PenKind::Dashed(dashes.iter().map(|l| l.round() as u32).collect());
+    }
+    let cap = match log.style & PS_ENDCAP_MASK {
+        _ if one_pixel => Cap::Flat,
+        PS_ENDCAP_SQUARE => Cap::Square,
+        PS_ENDCAP_FLAT => Cap::Flat,
+        _ => Cap::Round,
+    };
+    if cap != Cap::Flat && !user {
+        less_caps(&mut dashes, width);
+    }
     PenKind::Wide(WidePen {
         half: width / 2.0,
         cap,
-        join,
+        join: match log.style & PS_JOIN_MASK {
+            PS_JOIN_BEVEL => Join::Bevel,
+            PS_JOIN_MITER => Join::Miter,
+            _ => Join::Round,
+        },
         miter_limit: miter_limit.into(),
-        dashes: dashes.into_iter().map(f64::from).collect(),
+        dashes,
         to_device,
     })
 }
@@ -191,8 +235,9 @@ impl Stroke {
         Some(rop2_masks(self.rop2, pixel))
     }
 
-    /// The masks of a gap or of the space between hatch lines: None in TRANSPARENT mode.
-    fn gap(&self) -> Option<(u32, u32)> {
+    /// The masks of the space between hatch lines or of a CreatePen pen's gaps: None in
+    /// TRANSPARENT mode.
+    fn background(&self) -> Option<(u32, u32)> {
         self.opaque.then(|| self.masks(self.bk)).flatten()
     }
 
@@ -201,7 +246,7 @@ impl Stroke {
             BS_SOLID => self.masks(self.log.color).map(Paint::Solid),
             BS_HATCHED => {
                 let line = self.masks(self.log.color)?;
-                match Hatch::new(self.log.hatch, line, self.gap()) {
+                match Hatch::new(self.log.hatch, line, self.background()) {
                     Some(h) => Some(Paint::Hatch(h)),
                     None => Some(Paint::Solid(line)),
                 }
@@ -252,10 +297,11 @@ impl Stroke {
         let Some(dash) = self.masks(self.log.color) else {
             return;
         };
-        let gap = if self.log.style & PS_STYLE_MASK == PS_ALTERNATE {
+        // "SetBkMode does not affect lines drawn using a pen created by the ExtCreatePen function."
+        let gap = if self.log.ext {
             None
         } else {
-            self.gap()
+            self.background()
         };
         let pen = DashPen::new(lengths, dash, gap);
         for f in figures {

@@ -266,10 +266,11 @@ fn geometric_caps_joins_and_miter_limit() {
             "a square cap is half a width long"
         );
         assert_eq!(p.column(12, 12..20), "#####...");
-        // A line without length: a dot of the caps.
+        // A line without length has no direction for a square cap; only a round one is drawn
+        // (recorded: testdata/pen_rules.wine.txt "round ends").
         p.clear();
         p.line(30, 10, 30, 10);
-        assert_eq!(p.count('#'), 36);
+        assert_eq!(p.count('#'), 0);
     });
 }
 

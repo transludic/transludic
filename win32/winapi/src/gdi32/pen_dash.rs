@@ -7,7 +7,9 @@
 //! long"). PS_DASH is then 18 pixels and a gap of 6, starting anew with each line and running on
 //! round the corners of a figure, the end point of each line left out: the hashes of the pixels
 //! Windows draws in Wine's dlls/gdi32/tests/dib.c ("clipped dashed ...", "rectangles") show it.
-//! The gaps have the background colour in OPAQUE mode and stay as they are in TRANSPARENT.
+//! The gaps have the background colour in OPAQUE mode and stay as they are in TRANSPARENT, and
+//! always with an ExtCreatePen pen ("SetBkMode does not affect lines drawn using a pen created by the
+//! ExtCreatePen function").
 // provenance-default: clean learn.microsoft.com "Styled Cosmetic Lines", GDIINFO, CreatePen, ExtCreatePen, SetBkMode; Wine dlls/gdi32/tests/dib.c
 
 use crate::POINT;
@@ -49,6 +51,20 @@ pub(crate) fn lengths(style: u32, entries: &[u32], geometric: Option<u32>) -> Ve
         .flatten()
         .map(|u| u.saturating_mul(one))
         .collect()
+}
+
+/// The dashes and gaps `lengths` of a predefined style with caps on every dash, `width` long
+/// together: the caps are part of a dash's length and its gap stays, so a dot is its caps alone. (Recorded:
+/// testdata/pen_pictures.wine.txt "geometric dashes by cap". A user style's lengths don't count
+/// the caps.)
+pub(crate) fn less_caps(lengths: &mut [f64], width: f64) {
+    for (i, l) in lengths.iter_mut().enumerate() {
+        *l = if i & 1 == 0 {
+            (*l - width).max(0.0)
+        } else {
+            *l + width
+        };
+    }
 }
 
 /// The dashes of a cosmetic pen and the masks its pixels are mixed with.
@@ -135,6 +151,13 @@ mod tests {
         );
         assert_eq!(lengths(PS_USERSTYLE, &[4, 1], None), [12, 3]);
         assert!(lengths(0, &[], None).is_empty());
+    }
+
+    #[test]
+    fn a_dash_with_caps_is_as_long_as_one_without() {
+        let mut dashdot = [15.0, 5.0, 5.0, 5.0];
+        less_caps(&mut dashdot, 5.0);
+        assert_eq!(dashdot, [10.0, 10.0, 0.0, 10.0]);
     }
 
     #[test]
