@@ -890,3 +890,157 @@ fn h284_portable_chkstk_returns_normally_without_nesting() {
     );
     assert_eq!(ctx.cpu.regs.esp, 0x80000 - 0x20);
 }
+
+/// H319: a loop calling a helper `H` whose slow path does `push 1; call g; add esp, 4; push T;
+/// ret` must not inline `H` as a guarded `%leaf_regs` helper (the leaf predicate must use the
+/// same callee-pop lookup as the emitter), and executing the loop in portable form must dispatch
+/// `T` with live registers and produce the exact result.
+#[test]
+fn h319_guarded_helper_after_call_push_ret_executes_correctly() {
+    let _serial = crate::tests_exec::serial();
+    const LOOP_PC: u32 = 0x10a00;
+    const HELPER: u32 = 0x10a80;
+    const CALLEE_G: u32 = 0x10ac0;
+    const TARGET_T: u32 = 0x10b00;
+
+    // LOOP: mov ebx, 2; again: mov ecx, ebx; dec ecx; call H; dec ebx; jnz again; ret
+    let loop_code = assemble(
+        &b(|a| {
+            let mut again = a.create_label();
+            a.mov(ebx, 2)?;
+            a.set_label(&mut again)?;
+            a.mov(ecx, ebx)?;
+            a.dec(ecx)?;
+            a.call(HELPER as u64)?;
+            a.dec(ebx)?;
+            a.jnz(again)?;
+            a.ret()
+        }),
+        LOOP_PC,
+        "h319_loop",
+    );
+    // H: test ecx, ecx; jz out; push 1; call g; add esp, 4; push T; ret; out: ret
+    let helper_code = assemble(
+        &b(|a| {
+            let mut out = a.create_label();
+            a.test(ecx, ecx)?;
+            a.jz(out)?;
+            a.push(1)?;
+            a.call(CALLEE_G as u64)?;
+            a.add(esp, 4)?;
+            a.push(TARGET_T)?;
+            a.ret()?;
+            a.set_label(&mut out)?;
+            a.ret()
+        }),
+        HELPER,
+        "h319_helper",
+    );
+    // g: inc eax; ret
+    let g_code = assemble(
+        &b(|a| {
+            a.inc(eax)?;
+            a.ret()
+        }),
+        CALLEE_G,
+        "h319_g",
+    );
+    // T: add eax, 10; ret
+    let t_code = assemble(
+        &b(|a| {
+            a.add(eax, 10)?;
+            a.ret()
+        }),
+        TARGET_T,
+        "h319_t",
+    );
+
+    let lower = |pc: u32, code: &[u8]| {
+        let blks = blocks_of(code, pc, &[]);
+        let refs: Vec<_> = blks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        front::tcfn::lower(&front::tcfn::form(pc, &refs).unwrap()).0
+    };
+    let all = [
+        lower(LOOP_PC, &loop_code),
+        lower(HELPER, &helper_code),
+        lower(CALLEE_G, &g_code),
+        lower(TARGET_T, &t_code),
+    ];
+    let by_pc: HashMap<u32, &ir::Region> = all.iter().map(|r| (r.pc, r)).collect();
+    let plan = llvm::Indirect::new(&all, &[], |_| true);
+    let resolve = |pc: u32| by_pc.contains_key(&pc).then(|| format!("tcc_{pc:x}"));
+    let ll_loop = llvm::module_tc_linked(&all[0], &by_pc, &resolve, &plan).0;
+    let ll_helper = llvm::module_tc_linked(&all[1], &by_pc, &resolve, &plan).0;
+    let ll_g = llvm::module_tc_linked(&all[2], &by_pc, &resolve, &plan).0;
+    let ll_t = llvm::module_tc_linked(&all[3], &by_pc, &resolve, &plan).0;
+
+    assert!(
+        !ll_loop.contains(&format!("@tl_{HELPER:x}(")),
+        "H319: helper with call + push/ret must not be inlined as a guarded leaf:\n{ll_loop}"
+    );
+    assert!(
+        ll_helper.contains("@tcir_ret_dispatch("),
+        "H319: helper must still emit @tcir_ret_dispatch for push T; ret:\n{ll_helper}"
+    );
+
+    let stub_ll = stubs(&BTreeSet::from([LOOP_PC, HELPER, CALLEE_G, TARGET_T]));
+    let Some(m) = load_modules(
+        &[
+            ll_loop.as_str(),
+            ll_helper.as_str(),
+            ll_g.as_str(),
+            ll_t.as_str(),
+            stub_ll.as_str(),
+        ],
+        "h319_guarded_helper",
+        &[LOOP_PC, HELPER, CALLEE_G, TARGET_T],
+    ) else {
+        return;
+    };
+    static FNS: Mutex<[usize; 4]> = Mutex::new([0; 4]);
+    *FNS.lock().unwrap() = [
+        m.fns[0] as usize,
+        m.fns[1] as usize,
+        m.fns[2] as usize,
+        m.fns[3] as usize,
+    ];
+    fn run_loop(ctx: &mut Context, entry: u32) -> u32 {
+        let f = unsafe { std::mem::transmute::<usize, runtime::tcir::TFn>(FNS.lock().unwrap()[0]) };
+        runtime::tcir::enter(ctx, entry, LOOP_PC, f)
+    }
+    fn run_helper(ctx: &mut Context, entry: u32) -> u32 {
+        let f = unsafe { std::mem::transmute::<usize, runtime::tcir::TFn>(FNS.lock().unwrap()[1]) };
+        runtime::tcir::enter(ctx, entry, HELPER, f)
+    }
+    fn run_g(ctx: &mut Context, entry: u32) -> u32 {
+        let f = unsafe { std::mem::transmute::<usize, runtime::tcir::TFn>(FNS.lock().unwrap()[2]) };
+        runtime::tcir::enter(ctx, entry, CALLEE_G, f)
+    }
+    fn run_t(ctx: &mut Context, entry: u32) -> u32 {
+        let f = unsafe { std::mem::transmute::<usize, runtime::tcir::TFn>(FNS.lock().unwrap()[3]) };
+        runtime::tcir::enter(ctx, entry, TARGET_T, f)
+    }
+    let rows: &'static [(u32, FuncFn)] = Box::leak(Box::new([
+        (LOOP_PC, run_loop as FuncFn),
+        (HELPER, run_helper as FuncFn),
+        (CALLEE_G, run_g as FuncFn),
+        (TARGET_T, run_t as FuncFn),
+    ]));
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::made(rows),
+    );
+    init(&mut ctx, 1);
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.cpu.regs.eax = 5;
+    ctx.push32(0x1f000);
+    let got = ctx.dispatch(LOOP_PC);
+    assert_eq!(got, 0x1f000, "H319: LOOP must return cleanly");
+    assert_eq!(ctx.cpu.regs.eax, 16, "H319: g (+1) + T (+10) on eax=5");
+    assert_eq!(ctx.cpu.regs.ebx, 0);
+    assert_eq!(ctx.cpu.regs.esp, 0x80000);
+}

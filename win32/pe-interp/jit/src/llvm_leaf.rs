@@ -135,13 +135,17 @@ const GUARDED_BLOCKS: usize = 10;
 /// character write that flushes a buffer. Require a direct nonrecursive
 /// call with a continuation, an independent RET path and forward edges.
 /// Only the nested call can observe its inlined caller's depth.
-pub(super) fn guarded(r: &Region) -> bool {
-    guarded_body(r, false)
+pub(super) fn guarded(r: &Region, callee_pop: &dyn Fn(u32) -> Option<i32>) -> bool {
+    guarded_body(r, false, callee_pop)
 }
 
 /// A direct tail jump can dispatch through the runtime. Such helpers
 /// need a real depth frame and full exit handling even when inlined.
-pub(super) fn guarded_body(r: &Region, allow_tail: bool) -> bool {
+pub(super) fn guarded_body(
+    r: &Region,
+    allow_tail: bool,
+    callee_pop: &dyn Fn(u32) -> Option<i32>,
+) -> bool {
     if r.split || r.hooked || r.blocks.len() > GUARDED_BLOCKS {
         return false;
     }
@@ -179,7 +183,10 @@ pub(super) fn guarded_body(r: &Region, allow_tail: bool) -> bool {
             }
         }
     }
-    call && returns && !body::intra_frame_ret_blocks(r).into_iter().any(|b| b)
+    call && returns
+        && !body::intra_frame_ret_blocks_with(r, callee_pop)
+            .into_iter()
+            .any(|b| b)
 }
 
 /// The entire primary entry is a jump with no guest effects. Its
@@ -485,6 +492,7 @@ pub(super) fn select<'a>(
     caller: &Region,
     by_pc: &HashMap<u32, &'a Region>,
     resolve: &dyn Fn(u32) -> Option<String>,
+    callee_pop: &dyn Fn(u32) -> Option<i32>,
 ) -> Vec<&'a Region> {
     // Large switches kept together past the ordinary split limit can
     // contain many calls to the same small integer helper. When
@@ -716,7 +724,7 @@ pub(super) fn select<'a>(
         {
             forwarding = Some((r, minimum == 1));
         }
-        let conditional = looped && guarded_body(r, n >= 2);
+        let conditional = looped && guarded_body(r, n >= 2, callee_pop);
         // A recursive loop can call one helper to update an object and
         // another to undo the update. Keep the guest registers visible
         // across both calls, including helpers with their own short loops.
@@ -915,8 +923,13 @@ fn independent_with(r: &Region, allow_strings: bool, allow_divide: bool) -> bool
 /// call and before a tail jump reaches the runtime. In a division helper,
 /// only an exceptional divide or periodic spin can reach the runtime.
 /// Keep both hooks on the real CPU, including any updates on resume.
-pub(super) fn guarded_regs(r: &Region, leaves: &[&Region]) -> bool {
-    guarded_body(r, true) && primary_entry(r, leaves, Addresses::Wrapping).is_none()
+pub(super) fn guarded_regs(
+    r: &Region,
+    leaves: &[&Region],
+    callee_pop: &dyn Fn(u32) -> Option<i32>,
+) -> bool {
+    guarded_body(r, true, callee_pop)
+        && primary_entry(r, leaves, Addresses::Wrapping, callee_pop).is_none()
         || division::inline_pair(r)
             && r.blocks.iter().flat_map(|b| &b.ops).all(|op| match op {
                 Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => e.poll.is_none(),
@@ -930,7 +943,12 @@ pub(super) fn guarded_regs(r: &Region, leaves: &[&Region]) -> bool {
 /// A private frame lets SROA forward a pure leaf's outputs to the
 /// continuation.
 /// Exclude callers with implicit register observers.
-pub(super) fn forwardable(r: &Region, leaves: &[&Region], allow_divide: bool) -> Vec<u32> {
+pub(super) fn forwardable(
+    r: &Region,
+    leaves: &[&Region],
+    allow_divide: bool,
+    callee_pop: &dyn Fn(u32) -> Option<i32>,
+) -> Vec<u32> {
     if leaves.is_empty() || !independent_with(r, false, allow_divide) {
         return Vec::new();
     }
@@ -945,7 +963,8 @@ pub(super) fn forwardable(r: &Region, leaves: &[&Region], allow_divide: bool) ->
     leaves
         .iter()
         .filter(|l| {
-            vec_mask(l) == 0 && inline_return(l) || vec_mask(r) == 0 && guarded_regs(l, leaves)
+            vec_mask(l) == 0 && inline_return(l)
+                || vec_mask(r) == 0 && guarded_regs(l, leaves, callee_pop)
         })
         .map(|l| l.pc)
         .collect()
@@ -1103,7 +1122,11 @@ impl Lx<'_> {
         // call enters its skipped frame itself. A direct tail jump uses
         // a real child frame, as on the non-recursive path.
         let recursive = self.self_loop.is_some();
-        let publish = recursive && self.leaves.iter().any(|l| l.pc == pc && guarded(l));
+        let publish = recursive
+            && self
+                .leaves
+                .iter()
+                .any(|l| l.pc == pc && guarded(l, &|t| self.ret_pop(t)));
         let (dp, restore) = if recursive {
             ("%depth_ptr".to_string(), "%outer".to_string())
         } else {
@@ -1123,7 +1146,7 @@ impl Lx<'_> {
         let args = if self
             .leaves
             .iter()
-            .any(|r| r.pc == pc && guarded_regs(r, self.leaves))
+            .any(|r| r.pc == pc && guarded_regs(r, self.leaves, &|t| self.ret_pop(t)))
         {
             if self.reusable.contains(&pc) {
                 format!("ptr %st, ptr {regs}, ptr %checked")
@@ -1527,7 +1550,7 @@ impl Lx<'_> {
             // selecting an unconditional join after the nested call,
             // which would only move work off the slow path.
             && (self.integer_leaf
-                || guarded(self.r)
+                || guarded(self.r, &|t| self.ret_pop(t))
                     && self.r.blocks[self.bi]
                         .ops
                         .iter()
