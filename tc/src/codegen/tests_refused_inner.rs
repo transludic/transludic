@@ -405,13 +405,15 @@ kinds! {
     ];
     a_function_at_a_computed_address_leaves_ecx_to_code_without_a_block: &[
         |a, e| {
-            // The last function, copied into the data.
+            // The last function, copied into the data. Its mov at 21 stores ecx there, not edx, so
+            // no compiled code reads ecx.
             a.push(esi)?;
             a.push(edi)?;
             a.mov(esi, e.at[3])?;
             a.mov(edi, DATA + 0x180)?;
             a.mov(ecx, 0x40)?;
             a.rep().movsb()?;
+            a.xor(byte_ptr(DATA + 0x180 + 22), 0x17 ^ 0x0f)?;
             a.pop(edi)?;
             a.pop(esi)?;
             a.mov(eax, DATA + 0x180)?;
@@ -434,7 +436,7 @@ kinds! {
             a.imul_3(ecx, edx, 77)?;
             computed(a, e.at[1])?;
             a.call(eax)?;
-            a.mov(dword_ptr(edi), ecx)?;
+            a.mov(dword_ptr(edi), edx)?;
             a.ret()
         },
     ];
