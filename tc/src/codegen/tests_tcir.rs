@@ -744,33 +744,101 @@ fn h365_direct_ret_pops_negative_imm8() {
     );
 }
 
-/// H389: verify that `finish_ir` merges `marks.bodies.ret_pop` with `Indirect::new`'s
-/// `plan.bodies.ret_pop` instead of overwriting `Indirect::new`'s entries (H351).
+/// H389 / H434: verify through `CodeGen::finish_ir` that `finish_ir` merges `marks.bodies.ret_pop`
+/// with `Indirect::new`'s `plan.bodies.ret_pop` instead of overwriting it (H351).
 #[test]
 fn h389_marks_bodies_merge_preserves_indirect_ret_pop() {
-    use crate::llvm::Indirect;
-    use std::collections::BTreeMap;
+    use crate::{Block, BlockType, IP, Instr};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-    // 0x1000: ret 8 (`C2 08 00`) — `Indirect::new` records `ret_pop[0x1000] = 8`.
-    let bytes = &[0xc2u8, 0x08, 0x00];
-    let insns: Vec<_> = iced_x86::Decoder::with_ip(32, bytes, 0x1000, 0)
-        .into_iter()
-        .collect();
-    let formed = crate::front::tcfn::form(0x1000, &[(0x1000, &insns[..])]).unwrap();
-    let (r, _) = crate::front::tcfn::lower(&formed);
-    let regions = [r];
-    let mut plan = Indirect::new(&regions, &[], |_| true);
-    assert_eq!(plan.bodies.ret_pop.get(&0x1000).copied(), Some(8));
+    // 0x1000: stdcall helper `ret 8` (`C2 08 00`) — `Indirect::new` records `ret_pop[0x1000] = 8`.
+    // 0x1010: `push 1; push 2; call 0x1000; push 0x1000; ret` — requires `ret_pop[0x1000] == 8`
+    //         in `plan.bodies` so `intra_frame_ret_blocks_with` emits `@tcir_ret_jump` for 0x1010.
+    let helper_bytes: &[u8] = &[0xc2, 0x08, 0x00];
+    let caller_bytes: &[u8] = &[
+        0x6a, 0x01, // push 1
+        0x6a, 0x02, // push 2
+        0xe8, 0xe7, 0xff, 0xff,
+        0xff, // call 0x1000 (from 0x1014 -> next 0x1019; 0x1000-0x1019 = -0x19)
+        0x68, 0x00, 0x10, 0x00, 0x00, // push 0x1000
+        0xc3, // ret
+    ];
+    let mut state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            entry_point: 0x1010,
+            code_memory: 0x1000..0x2000,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state.mem.reserve("code".into(), 0x1000, 0x1000);
+    state.mem.write_bytes(0x1000, helper_bytes);
+    state.mem.write_bytes(0x1010, caller_bytes);
+    let make_block = |pc: u32, bytes: &[u8]| {
+        let insns: Vec<_> = iced_x86::Decoder::with_ip(32, bytes, pc as u64, 0)
+            .into_iter()
+            .map(|iced| Instr {
+                ip: IP::Flat(iced.ip32()),
+                iced,
+                hint: None,
+            })
+            .collect();
+        Block {
+            name: None,
+            ty: BlockType::Instrs(insns),
+        }
+    };
+    state
+        .blocks
+        .insert(0x1000, make_block(0x1000, helper_bytes));
+    state
+        .blocks
+        .insert(0x1010, make_block(0x1010, &caller_bytes[..9]));
+    state
+        .blocks
+        .insert(0x1019, make_block(0x1019, &caller_bytes[9..]));
+    let funcs = vec![
+        super::func::Func {
+            entry: 0x1000,
+            blocks: BTreeSet::from([0x1000]),
+        },
+        super::func::Func {
+            entry: 0x1010,
+            blocks: BTreeSet::from([0x1010, 0x1019]),
+        },
+    ];
+    let part = super::func::Partition {
+        jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
+        owner: BTreeMap::from([(0x1000, 0x1000), (0x1010, 0x1010), (0x1019, 0x1010)]),
+        funcs,
+        emitted_blocks: 3,
+        split: HashMap::new(),
+    };
+    let dir = std::env::temp_dir().join(format!("tc-h389-merge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
 
-    // Simulate `marks.bodies` lacking 0x1000 while providing 0x2000 -> 4, exercising the real
-    // `tcir::merge_bodies` helper used by `finish_ir`.
-    let mut marks_bodies = crate::llvm::BodyFacts::default();
-    marks_bodies.ret_pop = BTreeMap::from([(0x2000, 4)]);
-    super::tcir::merge_bodies(&mut plan.bodies, marks_bodies);
-    assert_eq!(
-        plan.bodies.ret_pop.get(&0x1000).copied(),
-        Some(8),
-        "H351/H389: merging marks.bodies must keep Indirect::new's ret_pop[0x1000]"
+    let mut cg = CodeGen::new(&state, false, true, false);
+    let mut ir = super::tcir::Ir::default();
+    for f in &part.funcs {
+        let r = cg.try_ir(f, &part, &state.blocks).unwrap();
+        cg.ir_lowered.insert(f.entry);
+        cg.gen_ir_wrapper(f, &part, crate::llvm::tc_return_leaf(&r));
+        ir.lowered.push((f.entry, r.blocks.len(), 1));
+        ir.regions.push(r);
+    }
+    // Provide `returns_flags` whose `marks.bodies.ret_pop` is empty: `finish_ir` must merge with
+    // `Indirect::new`'s `ret_pop[0x1000] = 8` rather than overwriting `plan.bodies`.
+    cg.returns_flags = Some(super::callflags::Marks::default());
+    cg.finish_ir(dir.to_str().unwrap(), &ir, &part, None)
+        .unwrap();
+
+    let x64_caller = std::fs::read_to_string(dir.join("ir/t_1010.ll-x86_64")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        x64_caller.contains("@tcir_ret_jump("),
+        "H351/H389/H434: finish_ir must preserve Indirect::new's ret_pop[0x1000]=8 when merging marks.bodies:\n{x64_caller}"
     );
-    assert_eq!(plan.bodies.ret_pop.get(&0x2000).copied(), Some(4));
 }

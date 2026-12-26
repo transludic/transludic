@@ -917,6 +917,8 @@ pub struct Region {
     /// A `TC_HOOK` function: calls `tcir_entry_hook` at its primary entry before running its
     /// body, and is never inlined or bypassed by callers.
     pub hooked: bool,
+    /// Number of `ret` instructions where `front.rs` dropped flags because ESP was unknown (H433).
+    pub unknown_esp_rets: u32,
 }
 
 /// The x87 control words a region's ops that round by the control word (X87::Arith, fsqrt,

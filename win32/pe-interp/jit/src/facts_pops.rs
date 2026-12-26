@@ -85,7 +85,8 @@ pub struct Solved {
     pub own: BTreeSet<u32>,
     /// ebx, esi, edi and ebp come back (`kept` bits).
     kept: u8,
-    /// Two equations disagreed: nothing of them counts as proved.
+    /// Two equations disagreed while solving; diagnostic only (`sum`, `sites`, and `own` are
+    /// already cleared internally when equations conflict).
     pub doubt: bool,
 }
 

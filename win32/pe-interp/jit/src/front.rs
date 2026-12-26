@@ -340,6 +340,7 @@ impl Formed {
 struct ExitFlags {
     tail_jumps: HashSet<u32>,
     intra_rets: HashSet<u32>,
+    unknown_esp_rets: u32,
 }
 
 impl Formed {
@@ -351,6 +352,7 @@ impl Formed {
             ExitFlags {
                 tail_jumps: self.tail_jumps.clone(),
                 intra_rets: HashSet::new(),
+                unknown_esp_rets: 0,
             }
         } else {
             return ExitFlags::default();
@@ -402,13 +404,14 @@ impl Formed {
             /// baseline, `high` is the highest `rel` reached (cleanup high-water), and `wrote_at`
             /// is the highest `rel` written via `push` or a store to `[esp + disp]` (`i32::MIN`
             /// = none). A normal frameless epilogue (`add esp, N; pop reg; ret`) stays clean
-            /// (`rel >= high && wrote_at < rel`), while `push T; ret` or `mov [esp], T; ret`
-            /// after an unknown-pop call makes `rel < high || wrote_at >= rel` (H366 without
-            /// disabling dead-flag elimination on ordinary import/pointer callers).
+            /// (`rel >= high && !wrote_high`), while `push T; ret` or `mov [esp], T; ret`
+            /// after an unknown-pop call makes `rel < high || wrote_high` (H366/H434 without
+            /// disabling dead-flag elimination on ordinary import/pointer callers or stores above
+            /// the return slot).
             AfterCall {
                 rel: i32,
                 high: i32,
-                wrote_at: i32,
+                wrote_high: bool,
             },
             /// Normalized join of mismatching clean states (keeps lattice height finite).
             CleanJoin,
@@ -420,7 +423,7 @@ impl Formed {
                 Esp::AfterCall {
                     rel: 0,
                     high: 0,
-                    wrote_at: i32::MIN,
+                    wrote_high: false,
                 }
             }
             fn is_clean(self) -> bool {
@@ -430,8 +433,8 @@ impl Formed {
                     Esp::AfterCall {
                         rel,
                         high,
-                        wrote_at,
-                    } => rel >= high && wrote_at < rel,
+                        wrote_high,
+                    } => rel >= high && !wrote_high,
                     Esp::CleanJoin => true,
                     Esp::Unknown => false,
                 }
@@ -443,56 +446,60 @@ impl Formed {
                     Esp::AfterCall {
                         rel,
                         high,
-                        wrote_at,
+                        wrote_high,
                     } => {
                         let nr = rel.saturating_add(d);
-                        Esp::AfterCall {
-                            rel: nr,
-                            high: high.max(nr),
-                            wrote_at,
+                        if nr > high {
+                            Esp::AfterCall {
+                                rel: nr,
+                                high: nr,
+                                wrote_high: false,
+                            }
+                        } else {
+                            Esp::AfterCall {
+                                rel: nr,
+                                high,
+                                wrote_high,
+                            }
                         }
                     }
                     Esp::CleanJoin => Esp::AfterCall {
                         rel: d,
                         high: d.max(0),
-                        wrote_at: i32::MIN,
+                        wrote_high: false,
                     },
                     Esp::Unknown => Esp::Unknown,
                 }
             }
             fn push(self, bytes: i32) -> Self {
-                match self.add(-bytes) {
-                    Esp::AfterCall {
-                        rel,
-                        high,
-                        wrote_at,
-                    } => Esp::AfterCall {
-                        rel,
-                        high,
-                        wrote_at: wrote_at.max(rel),
-                    },
-                    other => other,
-                }
+                self.add(-bytes)
             }
-            fn write_esp(self, disp: Option<i32>) -> Self {
+            fn write_esp(self, disp: Option<i32>, size: i32) -> Self {
                 match (self, disp) {
                     (
                         Esp::AfterCall {
                             rel,
                             high,
-                            wrote_at,
+                            wrote_high,
                         },
                         Some(d),
-                    ) => Esp::AfterCall {
-                        rel,
-                        high,
-                        wrote_at: wrote_at.max(rel.saturating_add(d)),
-                    },
-                    (Esp::CleanJoin, Some(d)) => Esp::AfterCall {
-                        rel: 0,
-                        high: 0,
-                        wrote_at: d,
-                    },
+                    ) => {
+                        let at = rel.saturating_add(d);
+                        let hit = at < high.saturating_add(4) && at.saturating_add(size) > high;
+                        Esp::AfterCall {
+                            rel,
+                            high,
+                            wrote_high: wrote_high || hit,
+                        }
+                    }
+                    (Esp::CleanJoin, Some(d)) => {
+                        let hit = d < 4 && d.saturating_add(size) > 0;
+                        Esp::AfterCall {
+                            rel: 0,
+                            high: 0,
+                            wrote_high: hit,
+                        }
+                    }
                     (Esp::AfterCall { .. } | Esp::CleanJoin, None) => Esp::Unknown,
                     (other, _) => other,
                 }
@@ -512,22 +519,20 @@ impl Formed {
                     _ => Unknown,
                 }
             }
-            fn may_be_intra(self, ret_imm: i32, wrote_slot_0: bool) -> bool {
+            fn may_be_intra(self, wrote_slot_0: bool) -> bool {
                 match self {
-                    // H403: if the function itself wrote `[entry_esp + 0]` (e.g. `pop ecx; cmp;
-                    // push T; ret` or `cmp; mov [esp], T; ret`), `d == 0` is also intra-frame.
-                    Esp::Exact(d) => d.wrapping_add(4 + ret_imm) <= 0 || (d == 0 && wrote_slot_0),
-                    Esp::Range(lo, _) => {
-                        lo.saturating_add(4 + ret_imm) <= 0 || (lo <= 0 && wrote_slot_0)
-                    }
+                    // H403 + H432: any `d < 0` pops a slot below entry ESP (including `push T;
+                    // ret 4`), and `d == 0` is intra-frame when the function itself wrote slot 0.
+                    Esp::Exact(d) => d < 0 || (d == 0 && wrote_slot_0),
+                    Esp::Range(lo, _) => lo < 0 || (lo <= 0 && wrote_slot_0),
                     Esp::AfterCall {
                         rel,
                         high,
-                        wrote_at,
-                    } => rel < high || wrote_at >= rel,
+                        wrote_high,
+                    } => rel < high || wrote_high,
                     Esp::CleanJoin => false,
-                    // H366 scope cut: with unknown ESP we do not keep flags at `ret` (tc counts
-                    // and logs unknown-ESP rets once).
+                    // H366 scope cut: with unknown ESP we do not keep flags at `ret` (counted and
+                    // warned once per module, H433).
                     Esp::Unknown => false,
                 }
             }
@@ -690,7 +695,8 @@ impl Formed {
                         if m.base() == Register::ESP
                             && matches!(st[0], Esp::AfterCall { .. } | Esp::CleanJoin)
                         {
-                            st[0] = st[0].write_esp(disp);
+                            let sz = (m.memory_size().size() as i32).max(1);
+                            st[0] = st[0].write_esp(disp, sz);
                         }
                         if let Some(k) = slot(m.base())
                             && let Some(d) = disp
@@ -730,20 +736,23 @@ impl Formed {
                 }
             }
         };
-        let mut run_esp =
-            |use_callee_pops: bool, entry_esp: Esp| -> Vec<Option<([Esp; 5], bool)>> {
-                let mut state: Vec<Option<([Esp; 5], bool)>> = vec![None; n];
-                state[0] = Some((
-                    [
-                        entry_esp,
-                        Esp::Unknown,
-                        Esp::Unknown,
-                        Esp::Unknown,
-                        Esp::Unknown,
-                    ],
-                    false,
-                ));
-                let mut work = vec![0usize];
+        let mut run_esp = |use_callee_pops: bool,
+                           entry_esp: Esp|
+         -> Vec<Option<([Esp; 5], bool)>> {
+            let mut state: Vec<Option<([Esp; 5], bool)>> = vec![None; n];
+            state[0] = Some((
+                [
+                    entry_esp,
+                    Esp::Unknown,
+                    Esp::Unknown,
+                    Esp::Unknown,
+                    Esp::Unknown,
+                ],
+                false,
+            ));
+            let mut work = vec![0usize];
+            let mut seed_siblings = use_callee_pops && self.siblings.is_some();
+            loop {
                 while let Some(bi) = work.pop() {
                     let Some((mut st, mut wrote0)) = state[bi] else {
                         continue;
@@ -845,8 +854,37 @@ impl Formed {
                         _ => {}
                     }
                 }
-                state
-            };
+                // H431: in a split chunk, any block not reached from block 0 may still be
+                // entered from a sibling chunk; seed those blocks as clean and propagate.
+                if !seed_siblings {
+                    break;
+                }
+                seed_siblings = false;
+                for (bi, b) in self.blocks.iter().enumerate() {
+                    if state[bi].is_none()
+                        && b.frame == 0
+                        && b.end != End::RepLoop
+                        && !self.inner.contains(&b.pc)
+                    {
+                        state[bi] = Some((
+                            [
+                                Esp::clean_call(),
+                                Esp::Unknown,
+                                Esp::Unknown,
+                                Esp::Unknown,
+                                Esp::Unknown,
+                            ],
+                            false,
+                        ));
+                        work.push(bi);
+                    }
+                }
+                if work.is_empty() {
+                    break;
+                }
+            }
+            state
+        };
         let tail_state = has_tail_candidate.then(|| run_esp(false, Esp::Exact(0)));
         // H404: split chunks have unknown entry ESP, so start them at `clean_call()` rather than
         // skipping `intra_rets`: normal epilogues stay clean while `cmp; push T; ret` stays live.
@@ -897,13 +935,10 @@ impl Formed {
                 for i in body {
                     step_esp(i, &mut st, &mut wrote0);
                 }
-                let ret_imm = if l.op_count() == 1 && l.op0_kind() == OpKind::Immediate16 {
-                    i32::from(l.immediate16())
-                } else {
-                    0
-                };
-                if st[0].may_be_intra(ret_imm, wrote0) {
+                if st[0].may_be_intra(wrote0) {
                     out.intra_rets.insert(l.ip32());
+                } else if st[0] == Esp::Unknown {
+                    out.unknown_esp_rets += 1;
                 }
             }
         }
@@ -7513,6 +7548,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
         real: f.real.is_some(),
         rep_loops: Vec::new(),
         hooked: false,
+        unknown_esp_rets: tail_jumps.unknown_esp_rets,
     };
     let mut st = Stats::default();
     // The IR blocks within guest blocks (site versions, and the code after such a site), which

@@ -2026,7 +2026,7 @@ impl Lx<'_> {
         if x.kind == EXIT_RET
             && self.pointer_returns_flags
             && self.values.is_none()
-            && !(self.r.split && matches!(self.r.blocks[self.bi].ops[x.pc as usize], Op::Const(_)))
+            && !self.is_sibling_ret(x)
         {
             let esp = self.val(x.state[P_ESP as usize]);
             self.store_ret_flags_esp(&esp);

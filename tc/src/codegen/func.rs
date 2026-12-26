@@ -1862,8 +1862,8 @@ fn push_ret_exits(
 /// Known net stack-pop (`ret N`, bytes popped past the return address) of each non-split,
 /// non-hooked, non-patched 32-bit function whose reachable `ret`s (and direct tail jumps, H366)
 /// all agree on an exact `ESP = entry + d` with `d >= 0` (H320). Computed before IR lowering so
-/// `front::Formed` preserves exact `ESP` across direct calls and keeps flags dead on balanced
-/// frameless `ret`s while unknown-ESP `ret`s conservatively keep flags live (H366).
+/// `front::Formed` preserves exact `ESP` across direct calls and detects intra-frame `push; ret`
+/// / overwritten return slots (unknown-ESP `ret`s do not keep flags and are warned, H433).
 ///
 /// Uses a caller-dependency worklist (`O(N + E)`) and skips immediately only if the module
 /// contains no `ret` instructions (H368, H406).

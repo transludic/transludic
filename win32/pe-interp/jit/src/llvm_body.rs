@@ -1266,6 +1266,20 @@ impl Lx<'_> {
         self.leave_normalized_state(&res_regs, &res_st, &res_mem, &w, "%entry_ret");
     }
 
+    /// Whether `EXIT_RET` `x` in a split chunk is a sibling-chunk transfer (encoded by `front.rs`
+    /// as a constant `EXIT_RET` when `with_siblings` was used, or `EXIT_CHUNK` when `with_chunks`
+    /// was used) rather than a real `ret` or intra-frame `push T; ret` (H431).
+    pub(super) fn is_sibling_ret(&self, x: &Exit) -> bool {
+        self.r.split
+            && matches!(self.r.blocks[self.bi].ops[x.pc as usize], Op::Const(t) if {
+                if self.r.chunks.is_empty() {
+                    self.primary_target(Some(t)).is_none()
+                } else {
+                    self.r.chunks.contains_key(&t)
+                }
+            })
+    }
+
     /// Op::Br or Op::BrIf out of the function.
     pub(super) fn exit_body(&mut self, x: &Exit) {
         let regs = self.regs(&x.state);
@@ -1277,20 +1291,10 @@ impl Lx<'_> {
         let to = self.constant(x.pc);
         match x.kind {
             // The portable IR represents a transfer to a sibling as a constant RET, but only for
-            // sibling chunks (`r.chunks` when `with_chunks` was used, or a non-primary body when
-            // `with_siblings` left `r.chunks` empty). A real `push T; ret` inside a split chunk
-            // folds `x.pc` to `Const(T)` too and must NOT be treated as a sibling `EXIT_CHUNK`
-            // tail-call into a non-split primary body `tr_T` (which returns 0, not `EXIT_RET | pc`).
-            EXIT_RET
-                if self.r.split
-                    && to.is_some_and(|t| {
-                        if self.r.chunks.is_empty() {
-                            self.primary_target(Some(t)).is_none()
-                        } else {
-                            self.r.chunks.contains_key(&t)
-                        }
-                    }) =>
-            {
+            // sibling chunks (`is_sibling_ret`). A real `push T; ret` inside a split chunk folds
+            // `x.pc` to `Const(T)` too and must NOT be treated as a sibling `EXIT_CHUNK` tail-call
+            // into a non-split primary body `tr_T` (which returns 0, not `EXIT_RET | pc`).
+            EXIT_RET if self.is_sibling_ret(x) => {
                 self.jump(&regs, &flags, EXIT_CHUNK, &pc, to, x.flags != 0, None)
             }
             EXIT_RET => {
@@ -4875,9 +4879,10 @@ pub fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
 ///
 /// Scope note (H323, H366): intentionally skips flat DOS (`by_pc` / facts absent), pointer and
 /// import calls (unknown cleanup), and dynamic frames for the inline `@tcir_ret_jump` /
-/// `@tcir_ret_dispatch` fast path; control flow falls back to the runtime dispatcher, while flags
-/// stay sound because `front.rs` keeps flags live whenever ESP is unknown at `ret` and
-/// `leave_checked_ret` / portable `exit` spills `S_FLAGS` on the cold mismatch path.
+/// `@tcir_ret_dispatch` fast path; control flow falls back to the runtime dispatcher. For flags,
+/// `front.rs` keeps flags live where ESP is known or tracked after a call (`AfterCall`) and the
+/// return slot was written or pushed below entry, spilling `S_FLAGS` on the cold mismatch path in
+/// `leave_checked_ret` / portable `exit` (unknown-ESP `ret`s drop flags and are counted/warned).
 pub fn intra_frame_ret_blocks_with(
     r: &Region,
     callee_pop: &dyn Fn(u32) -> Option<i32>,

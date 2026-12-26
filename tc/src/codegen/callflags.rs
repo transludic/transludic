@@ -99,19 +99,9 @@ pub(super) fn marks(
         ..RULE.1
     };
     let facts = told.analyze(ir, options, RULE.2).0;
-    let unknown_esp_rets: u32 = facts
-        .funcs
-        .values()
-        .map(|f| {
-            f.counts
-                .rets
-                .saturating_sub(f.counts.rets_own + f.counts.rets_elsewhere)
-        })
-        .sum();
+    let unknown_esp_rets: u32 = ir.regions.iter().map(|r| r.unknown_esp_rets).sum();
     if unknown_esp_rets > 0 {
-        log::info!(
-            "tc IR: {unknown_esp_rets} ret(s) with unknown ESP (flags not kept unless slot written)"
-        );
+        log::warn!("tc IR: {unknown_esp_rets} ret(s) with unknown ESP (flags not kept; H366/H433)");
     }
     let lowered = |pc: &u32| facts.funcs.contains_key(pc);
     let reads = Reads::new(part, blocks, &lowered);

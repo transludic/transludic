@@ -866,6 +866,124 @@ fn h364_h366_h367_child() {
                 },
             ],
         ),
+        // 9. H430: `mov dword [esp], T` in block 0, `ret` in a DIFFERENT block `L`; both flags
+        //    into T and ECX returned by T must be preserved (facts carries ret_slot_written).
+        case(
+            "h430_mov_esp_ret_other_block",
+            &[],
+            &[
+                |a, e| {
+                    a.mov(eax, ecx)?;
+                    a.and(eax, 7)?;
+                    a.call(e.at[1] as u64)?;
+                    a.add(eax, ecx)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.ret()
+                },
+                |a, e| {
+                    a.call(e.at[2] as u64)?;
+                    a.ret()
+                },
+                |a, e| {
+                    let mut out = a.create_label();
+                    a.mov(dword_ptr(esp), e.at[3])?;
+                    a.cmp(eax, 5)?;
+                    a.jne(out)?;
+                    a.inc(edx)?;
+                    a.set_label(&mut out)?;
+                    a.ret()
+                },
+                |a, _| {
+                    let mut eq = a.create_label();
+                    a.mov(ecx, 0x4300)?;
+                    a.je(eq)?;
+                    a.mov(eax, 0x1300)?;
+                    a.ret()?;
+                    a.set_label(&mut eq)?;
+                    a.mov(eax, 0x8300)?;
+                    a.ret()
+                },
+            ],
+        ),
+        // 10. H431: split function where chunk 0 jumps directly to a block in chunk 1 that is NOT
+        //     chunk 1's block 0 (unreached from chunk 1's entry) and runs `cmp eax, 5; push T; ret`.
+        case(
+            "h431_split_sibling_entered_block_push_ret",
+            &[],
+            &[
+                |a, e| {
+                    a.mov(eax, ecx)?;
+                    a.and(eax, 7)?;
+                    a.call(e.at[1] as u64)?;
+                    a.add(eax, ecx)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.ret()
+                },
+                |a, e| {
+                    let mut early = a.create_label();
+                    let mut sib_entry = a.create_label();
+                    a.mov(ecx, 0x5555)?;
+                    a.cmp(eax, 8)?;
+                    a.jb(sib_entry)?;
+                    for _ in 0..505 {
+                        a.cmp(eax, 999)?;
+                        a.je(early)?;
+                    }
+                    a.set_label(&mut early)?;
+                    a.mov(eax, 1)?;
+                    a.ret()?;
+                    a.set_label(&mut sib_entry)?;
+                    a.cmp(eax, 5)?;
+                    a.push(e.at[2] as i32)?;
+                    a.ret()
+                },
+                |a, _| {
+                    let mut eq = a.create_label();
+                    a.mov(ecx, 0x4310)?;
+                    a.je(eq)?;
+                    a.mov(eax, 0x1400)?;
+                    a.ret()?;
+                    a.set_label(&mut eq)?;
+                    a.mov(eax, 0x8400)?;
+                    a.ret()
+                },
+            ],
+        ),
+        // 11. H432: `cmp eax, 5; push T; ret 4` (`d == -4`, `d + 4 + ret_imm == +4 > 0` yet `d < 0`
+        //     so slot is the function's own) must keep ZF live into T.
+        case(
+            "h432_push_ret_imm4",
+            &[],
+            &[
+                |a, e| {
+                    a.mov(eax, ecx)?;
+                    a.and(eax, 7)?;
+                    a.call(e.at[1] as u64)?;
+                    a.add(eax, ecx)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.ret()
+                },
+                |a, e| {
+                    a.call(e.at[2] as u64)?;
+                    a.ret()
+                },
+                |a, e| {
+                    a.cmp(eax, 5)?;
+                    a.push(e.at[3] as i32)?;
+                    a.ret_1(4)
+                },
+                |a, _| {
+                    let mut eq = a.create_label();
+                    a.mov(ecx, 0x4320)?;
+                    a.je(eq)?;
+                    a.mov(eax, 0x1500)?;
+                    a.ret()?;
+                    a.set_label(&mut eq)?;
+                    a.mov(eax, 0x8500)?;
+                    a.ret()
+                },
+            ],
+        ),
     ];
     let p = program(v);
     translate(&p, &out).unwrap();

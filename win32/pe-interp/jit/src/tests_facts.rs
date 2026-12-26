@@ -4138,3 +4138,88 @@ fn h367_h368_return_regs_targets_pushed_function_only() {
         "H368: constant push T; ret must NOT pollute indirect return_regs with ECX"
     );
 }
+
+/// H430 + H434: cross-block `mov [esp], T; ...; L: ret` marks `rets_elsewhere` (not `rets_own`),
+/// and a store above the return slot (`mov [esp + 4], eax`) after an unknown-pop call does NOT
+/// flag `intra_rets` in `front.rs` (keeping flags dead on a normal epilogue).
+#[test]
+fn h430_cross_block_ret_slot_and_h434_store_above_slot0() {
+    // 1. H430: `mov [esp], G; cmp eax, 5; jne L; inc edx; L: ret`
+    let r = region(F, |a| {
+        let mut l = a.create_label();
+        a.mov(dword_ptr(esp), G as u32)?;
+        a.cmp(eax, 5)?;
+        a.jne(l)?;
+        a.inc(edx)?;
+        a.set_label(&mut l)?;
+        a.ret()
+    });
+    let got = facts(
+        &[r],
+        Options {
+            pops: true,
+            ..PRIVATE
+        },
+    );
+    assert_eq!(
+        got.funcs[&F].counts.rets_own, 0,
+        "H430: cross-block mov [esp], G must not count ret in block L as rets_own"
+    );
+    assert_eq!(
+        got.funcs[&F].counts.rets_elsewhere, 1,
+        "H430: cross-block mov [esp], G must count ret in block L as rets_elsewhere"
+    );
+    assert!(
+        got.funcs[&F].ret_targets.contains(&G),
+        "H430: cross-block mov [esp], G must record G in ret_targets"
+    );
+
+    // 2. H434: after an unknown-pop call, `mov [esp + 4], eax; cmp eax, 5; ret` writes above
+    //    slot 0 and must keep flags dead (`x.flags == 0`), whereas `mov [esp], G` keeps them live.
+    let lower_ret_flags = |body: Body, name: &str| -> u32 {
+        let bytes = crate::tests_tcexec_fns::assemble(&crate::tests_tcexec_fns::b(body), F, name);
+        let blocks = crate::tests_tcexec_fns::blocks_of(&bytes, F, &[]);
+        let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let formed = crate::front::tcfn::form(F, &refs)
+            .unwrap()
+            .with_call_reads(HashSet::new(), false);
+        let (r, _) = crate::front::tcfn::lower(&formed);
+        r.blocks
+            .iter()
+            .find_map(|b| match b.ops.last() {
+                Some(crate::ir::Op::Br(crate::ir::Target::Out(x)))
+                    if x.kind == crate::ir::EXIT_RET =>
+                {
+                    Some(x.flags)
+                }
+                _ => None,
+            })
+            .expect("ret exit")
+    };
+    assert_eq!(
+        lower_ret_flags(
+            |a| {
+                a.call(edx)?;
+                a.mov(dword_ptr(esp + 4), eax)?;
+                a.cmp(eax, 5)?;
+                a.ret()
+            },
+            "h434_store_above_slot0",
+        ),
+        0,
+        "H434: store to [esp + 4] after call must not trigger intra_rets"
+    );
+    assert_ne!(
+        lower_ret_flags(
+            |a| {
+                a.call(edx)?;
+                a.mov(dword_ptr(esp), G as u32)?;
+                a.cmp(eax, 5)?;
+                a.ret()
+            },
+            "h434_store_at_slot0",
+        ),
+        0,
+        "H434: store to [esp] after call must still trigger intra_rets"
+    );
+}
