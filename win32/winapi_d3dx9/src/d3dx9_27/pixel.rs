@@ -1423,6 +1423,56 @@ fn is_pow2(v: u32) -> bool {
     v & v.wrapping_sub(1) == 0
 }
 
+/// Whether `load` of `src` into `dst` is d3dx_load_pixels_from_pixels' "Everything matches,
+/// simply copy the pixels": the same format and size, no colour key, no conversion flags
+/// (`filter` as the caller passed it) and block-aligned rectangles. Such a copy reads no palette.
+// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_load_pixels_from_pixels (lines 3207-3243)
+pub(super) fn is_plain_copy(
+    dst: &Px,
+    dd: &Desc,
+    src: &Px,
+    sd: &Desc,
+    mut filter: u32,
+    color_key: u32,
+) -> bool {
+    if sd.flags & FMT_PM_ALPHA != 0 {
+        filter |= D3DX_FILTER_PMA_IN;
+    }
+    if dd.flags & FMT_PM_ALPHA != 0 {
+        filter |= D3DX_FILTER_PMA_OUT;
+    }
+    let flags = conv_flags(filter);
+    let rect_size = |p: &Px| {
+        [
+            p.rect[2].wrapping_sub(p.rect[0]) as u32,
+            p.rect[3].wrapping_sub(p.rect[1]) as u32,
+            p.size[2],
+        ]
+    };
+    let ssize = if sd.compressed() {
+        rect_size(src)
+    } else {
+        src.size
+    };
+    let dsize = if dd.compressed() {
+        rect_size(dst)
+    } else {
+        dst.size
+    };
+    sd.id == dd.id
+        && dsize[0] == ssize[0]
+        && dsize[0] & (dd.bw.wrapping_sub(1)) == 0
+        && dsize[1] == ssize[1]
+        && dsize[1] & (dd.bh.wrapping_sub(1)) == 0
+        && dsize[2] == ssize[2]
+        && color_key == 0
+        && flags == 0
+        && src.rect[0] & (sd.bw as i32).wrapping_sub(1) == 0
+        && src.rect[1] & (sd.bh as i32).wrapping_sub(1) == 0
+        && dst.rect[0] & (dd.bw as i32).wrapping_sub(1) == 0
+        && dst.rect[1] & (dd.bh as i32).wrapping_sub(1) == 0
+}
+
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_load_pixels_from_pixels: a plain copy when nothing changes, else
 /// conversion (E_NOTIMPL from or to a packed format, or to an index or signed HILO format, as
 /// Wine), decompressing and recompressing DXT around it; filters NONE (convert), BOX (when
@@ -1464,19 +1514,7 @@ pub(super) fn load(
         dsize_aligned
     };
 
-    if sd.id == dd.id
-        && dsize[0] == ssize[0]
-        && dsize[0] & (dd.bw.wrapping_sub(1)) == 0
-        && dsize[1] == ssize[1]
-        && dsize[1] & (dd.bh.wrapping_sub(1)) == 0
-        && dsize[2] == ssize[2]
-        && color_key == 0
-        && flags == 0
-        && src.rect[0] & (sd.bw as i32).wrapping_sub(1) == 0
-        && src.rect[1] & (sd.bh as i32).wrapping_sub(1) == 0
-        && dst.rect[0] & (dd.bw as i32).wrapping_sub(1) == 0
-        && dst.rect[1] & (dd.bh as i32).wrapping_sub(1) == 0
-    {
+    if is_plain_copy(dst, dd, src, sd, filter, color_key) {
         copy_pixels(src, dst, ssize, sd);
         return Ok(());
     }
