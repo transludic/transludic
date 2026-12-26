@@ -26,7 +26,8 @@ Usage: audit-panics.py <generated dir> [--builtins <builtins.rs>] [--winapi <win
    memory scan decoded as code also land here (outsb, aas, arpl... at addresses that read as
    ASCII): check the address before implementing one. An ungated mnemonic that this checkout's tc
    now translates (named in tc/src/codegen) is marked STALE: retranslating fixes it (SSE in 32-bit
-   code: with --sse). Rewritten code (a gap for self-modified bytes) is counted apart. In IR mode
+   code: with --sse; system instructions in a flat DOS program: with TC_IR). Rewritten code (a gap
+   for self-modified bytes) is counted apart. In IR mode
    the functions tc couldn't lower, and so left as Rust text, are listed with the reason.
 2. Imports bound to panicking stubs (functions winapi doesn't have), by DLL.
 3. Imported winapi functions whose body has todo!/unimplemented!/panic! (comments ignored).
@@ -231,9 +232,12 @@ def main():
     codegen = pathlib.Path(__file__).resolve().parent / "tc/src/codegen"
     tc_src = " ".join(f.read_text(errors="replace") for f in codegen.glob("*.rs")
                       if not f.name.startswith("tests"))
-    # tc translates the names in tc_supported_dos only in a flat DOS program, whose module starts on DOS/4GW's selectors.
+    # tc translates some names only in a flat DOS program, whose module starts on DOS/4GW's selectors:
+    # tc_supported_dos's, and the word port strings (string.rs). A real-mode program's never get the note.
+    only_dos = "" if dos else "|dos"
+    tc_src = re.sub(rf"\bfn tc_supported_(?:real{only_dos})\b.*?\n\}}", "", tc_src, flags=re.S)
     if not dos:
-        tc_src = re.sub(r"\bfn tc_supported_dos\b.*?\n\}", "", tc_src, flags=re.S)
+        tc_src = re.sub(r"\b(?:Insw|Outsw)\b", "", tc_src)
     # (tc names the traps to leave them alone.)
     stale = {m for m in ungated if m not in TRAPS.values() and m not in ("Ud2", "Trap") and re.search(rf"\b{m}\b", tc_src)}
     print(f"1. instructions tc leaves untranslated: {sum(ops.values())} sites, {len(ops)} kinds; "
