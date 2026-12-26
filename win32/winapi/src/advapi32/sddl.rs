@@ -732,12 +732,25 @@ fn convert(ctx: &mut Context, s: Option<Vec<u16>>, revision: u32, sd: u32, ret_s
             return false;
         }
     };
+    if crate::guest::user_bytes(&ctx.memory, sd, 4).is_none()
+        || (ret_size != 0 && crate::guest::user_bytes(&ctx.memory, ret_size, 4).is_none())
+    {
+        crate::guest::bad_pointer(
+            "ConvertStringSecurityDescriptorToSecurityDescriptor",
+            if crate::guest::user_bytes(&ctx.memory, sd, 4).is_none() {
+                sd
+            } else {
+                ret_size
+            },
+        );
+        set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
+    }
     let block = crate::kernel32::LocalAlloc(ctx, LMEM_ZEROINIT, size);
     if block == 0 {
         set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return false;
     }
-    ctx.memory.write::<u32>(sd, block);
     let bytes = match parse_sd(&s, true) {
         Ok((_, bytes)) => bytes,
         Err(e) => {
@@ -746,11 +759,29 @@ fn convert(ctx: &mut Context, s: Option<Vec<u16>>, revision: u32, sd: u32, ret_s
             return false;
         }
     };
-    for (k, b) in bytes.iter().take(size as usize).enumerate() {
-        ctx.memory.write::<u8>(block.wrapping_add(k as u32), *b);
+    let n = (size as usize).min(bytes.len());
+    if let Some(slice) = bytes.get(..n)
+        && !crate::guest::write_user(&mut ctx.memory, block, slice)
+    {
+        crate::kernel32::LocalFree(ctx, block);
+        crate::guest::bad_pointer("ConvertStringSecurityDescriptorToSecurityDescriptor", block);
+        set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
     }
-    if ret_size != 0 {
-        ctx.memory.write::<u32>(ret_size, size);
+    if ret_size != 0 && !crate::guest::write_user(&mut ctx.memory, ret_size, &size.to_le_bytes()) {
+        crate::kernel32::LocalFree(ctx, block);
+        crate::guest::bad_pointer(
+            "ConvertStringSecurityDescriptorToSecurityDescriptor",
+            ret_size,
+        );
+        set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
+    }
+    if !crate::guest::write_user(&mut ctx.memory, sd, &block.to_le_bytes()) {
+        crate::kernel32::LocalFree(ctx, block);
+        crate::guest::bad_pointer("ConvertStringSecurityDescriptorToSecurityDescriptor", sd);
+        set_last_error(crate::guest::ERROR_NOACCESS);
+        return false;
     }
     true
 }

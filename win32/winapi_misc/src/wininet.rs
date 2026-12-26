@@ -7,14 +7,23 @@
 
 use runtime::Context;
 
+mod canon;
+mod cookie_date;
+mod extra;
+pub use extra::*;
+mod url;
+pub use url::*;
+mod url_wine;
+pub use url_wine::*;
+
 /// INTERNET_OPTION_PROXY.
-const INTERNET_OPTION_PROXY: u32 = 38;
+pub(super) const INTERNET_OPTION_PROXY: u32 = 38;
 /// INTERNET_OPEN_TYPE_DIRECT.
 const INTERNET_OPEN_TYPE_DIRECT: u32 = 1;
-const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-const ERROR_INVALID_PARAMETER: u32 = 87;
-const ERROR_INTERNET_INVALID_OPTION: u32 = 12009;
-const ERROR_INVALID_HANDLE: u32 = 6;
+pub(super) const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+pub(super) const ERROR_INVALID_PARAMETER: u32 = 87;
+pub(super) const ERROR_INTERNET_INVALID_OPTION: u32 = 12009;
+pub(super) const ERROR_INVALID_HANDLE: u32 = 6;
 
 /// InternetQueryOptionA. With no handle (the process's settings), INTERNET_OPTION_PROXY is
 /// INTERNET_PROXY_INFO { INTERNET_OPEN_TYPE_DIRECT, no proxy, no bypass list }: what Wine
@@ -35,8 +44,12 @@ pub fn InternetQueryOptionA(
     lpdwBufferLength: u32,
 ) -> bool {
     if hInternet != 0 {
-        if sessions().iter().any(|(h, _)| *h == hInternet) {
-            return session_query_option(ctx, dwOption, lpBuffer, lpdwBufferLength);
+        if let Some(kind) = handles()
+            .iter()
+            .find(|e| e.handle == hInternet)
+            .map(|e| e.kind)
+        {
+            return handle_query_option(ctx, kind, dwOption, lpBuffer, lpdwBufferLength);
         }
         // Not a handle of ours: Wine's get_handle_object finds none.
         log::warn!("InternetQueryOptionA({hInternet:#x}, option {dwOption}): no such handle");
@@ -69,18 +82,29 @@ pub fn InternetQueryOptionA(
 }
 
 /// INTERNET_OPTION_HANDLE_TYPE.
-const INTERNET_OPTION_HANDLE_TYPE: u32 = 9;
+pub(super) const INTERNET_OPTION_HANDLE_TYPE: u32 = 9;
 /// INTERNET_HANDLE_TYPE_INTERNET (an InternetOpen session).
-const INTERNET_HANDLE_TYPE_INTERNET: u32 = 1;
+pub(super) const INTERNET_HANDLE_TYPE_INTERNET: u32 = 1;
+/// INTERNET_HANDLE_TYPE_CONNECT_HTTP (an InternetConnect HTTP handle).
+pub(super) const INTERNET_HANDLE_TYPE_CONNECT_HTTP: u32 = 4;
+/// INTERNET_HANDLE_TYPE_HTTP_REQUEST (an HttpOpenRequest handle).
+pub(super) const INTERNET_HANDLE_TYPE_HTTP_REQUEST: u32 = 13;
 
-/// InternetQueryOptionA on a session: INTERNET_OPTION_HANDLE_TYPE; other options are refused
+/// InternetQueryOptionA on a live handle: INTERNET_OPTION_HANDLE_TYPE; other options are refused
 /// with ERROR_INTERNET_INVALID_OPTION and logged (Wine's APPINFO_QueryOption answers the user
 /// agent, the session's proxy and the connection options too, then falls back to the global
 /// options).
+// provenance: wine-informed dlls/wininet/internet.c APPINFO_QueryOption
 // Wine: dlls/wininet/internet.c APPINFO_QueryOption:1043-1051 (*size < sizeof(ULONG):
 // ERROR_INSUFFICIENT_BUFFER; else *size = 4, INTERNET_HANDLE_TYPE_INTERNET), INET_QueryOption
 // -> query_global_option.
-fn session_query_option(ctx: &mut Context, option: u32, buffer: u32, size: u32) -> bool {
+fn handle_query_option(
+    ctx: &mut Context,
+    kind: HandleKind,
+    option: u32,
+    buffer: u32,
+    size: u32,
+) -> bool {
     if size == 0 {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
@@ -100,30 +124,62 @@ fn session_query_option(ctx: &mut Context, option: u32, buffer: u32, size: u32) 
         crate::kernel32::set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return false;
     }
+    let htype = match kind {
+        HandleKind::Session => INTERNET_HANDLE_TYPE_INTERNET,
+        HandleKind::ConnectHttp => INTERNET_HANDLE_TYPE_CONNECT_HTTP,
+        HandleKind::HttpRequest => INTERNET_HANDLE_TYPE_HTTP_REQUEST,
+    };
     ctx.memory.write::<u32>(size, 4);
-    ctx.memory
-        .write::<u32>(buffer, INTERNET_HANDLE_TYPE_INTERNET);
+    ctx.memory.write::<u32>(buffer, htype);
     true
 }
 
 /// INTERNET_FLAG_ASYNC.
-const INTERNET_FLAG_ASYNC: u32 = 0x1000_0000;
+pub(super) const INTERNET_FLAG_ASYNC: u32 = 0x1000_0000;
 
-const ERROR_INTERNET_NAME_NOT_RESOLVED: u32 = 12007;
-const ERROR_INTERNET_INCORRECT_HANDLE_TYPE: u32 = 12018;
-const INTERNET_OPEN_TYPE_PROXY: u32 = 3;
+pub(super) const ERROR_INTERNET_NAME_NOT_RESOLVED: u32 = 12007;
+pub(super) const ERROR_INTERNET_INCORRECT_HANDLE_TYPE: u32 = 12018;
+pub(super) const ERROR_INTERNET_INCORRECT_HANDLE_STATE: u32 = 12019;
+pub(super) const INTERNET_OPEN_TYPE_PROXY: u32 = 3;
 /// INTERNET_INVALID_STATUS_CALLBACK, ((INTERNET_STATUS_CALLBACK)-1).
-const INTERNET_INVALID_STATUS_CALLBACK: u32 = u32::MAX;
+pub(super) const INTERNET_INVALID_STATUS_CALLBACK: u32 = u32::MAX;
 
-/// The open InternetOpen sessions (the only internet handles handed out): handle, status
-/// callback.
-static SESSIONS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HandleKind {
+    Session,
+    ConnectHttp,
+    HttpRequest,
+}
+
+pub(super) struct HandleEntry {
+    pub(super) handle: u32,
+    pub(super) parent: u32,
+    pub(super) kind: HandleKind,
+    pub(super) callback: u32,
+    pub(super) headers: Vec<(String, String)>,
+}
+
+/// Open WinINet handles (sessions, HTTP connections, HTTP requests).
+static HANDLES: std::sync::Mutex<Vec<HandleEntry>> = std::sync::Mutex::new(Vec::new());
 static NEXT_SESSION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-fn sessions() -> std::sync::MutexGuard<'static, Vec<(u32, u32)>> {
-    SESSIONS
+pub(super) fn handles() -> std::sync::MutexGuard<'static, Vec<HandleEntry>> {
+    HANDLES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(super) fn alloc_handle(kind: HandleKind, parent: u32) -> u32 {
+    let n = NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let h = 0x00cc_0004u32.wrapping_add(n.wrapping_mul(4));
+    handles().push(HandleEntry {
+        handle: h,
+        parent,
+        kind,
+        callback: 0,
+        headers: Vec::new(),
+    });
+    h
 }
 
 /// InternetOpenA: a session handle (nothing is contacted, on Windows either).
@@ -132,6 +188,7 @@ fn sessions() -> std::sync::MutexGuard<'static, Vec<(u32, u32)>> {
 /// ERROR_IO_PENDING and complete through the status callback; here they fail at once
 /// (offline) and no callback is made. INTERNET_FLAG_OFFLINE changes nothing (nothing is
 /// online).
+// provenance: wine-informed dlls/wininet/internet.c InternetOpenA
 // Wine: dlls/wininet/internet.c InternetOpenA -> InternetOpenW (INTERNET_SetLastError(0);
 // INTERNET_OPEN_TYPE_PROXY && !lpszProxy: ERROR_INVALID_PARAMETER; then a WH_HINIT object
 // keeping dwFlags; INTERNET_FLAG_ASYNC: res_to_le / INTERNET_AsyncCall)
@@ -165,32 +222,42 @@ pub fn InternetOpenA(
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let n = NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let h = 0x00cc_0004u32.wrapping_add(n.wrapping_mul(4));
-    sessions().push((h, 0));
-    h
+    alloc_handle(HandleKind::Session, 0)
 }
 
-/// InternetCloseHandle: an open session closes (TRUE); anything else is FALSE with
-/// ERROR_INVALID_HANDLE.
+/// InternetCloseHandle: closes an open handle and recursively invalidates all child connections
+/// and requests opened from it (TRUE); anything else is FALSE with ERROR_INVALID_HANDLE.
+// provenance: wine-informed dlls/wininet/internet.c InternetCloseHandle, invalidate_handle
 // Wine: dlls/wininet/internet.c InternetCloseHandle (get_handle_object fails:
-// ERROR_INVALID_HANDLE)
+// ERROR_INVALID_HANDLE; invalidate_handle recursively invalidates info->children)
 #[win32_derive::dllexport]
 pub fn InternetCloseHandle(_ctx: &mut Context, hInternet: u32) -> bool {
-    let mut s = sessions();
-    let before = s.len();
-    s.retain(|(h, _)| *h != hInternet);
-    if s.len() == before {
+    let mut s = handles();
+    if !s.iter().any(|e| e.handle == hInternet) {
         drop(s);
         crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
         return false;
     }
+    let mut closing = vec![hInternet];
+    loop {
+        let before = closing.len();
+        for e in s.iter() {
+            if e.parent != 0 && closing.contains(&e.parent) && !closing.contains(&e.handle) {
+                closing.push(e.handle);
+            }
+        }
+        if closing.len() == before {
+            break;
+        }
+    }
+    s.retain(|e| !closing.contains(&e.handle));
     true
 }
 
-/// InternetSetStatusCallback(A): the session's previous callback (NULL at first);
+/// InternetSetStatusCallback(A): the handle's previous callback (NULL at first);
 /// INTERNET_INVALID_STATUS_CALLBACK for a handle that isn't one. No status is ever reported
 /// (nothing is ever contacted).
+// provenance: wine-informed dlls/wininet/internet.c InternetSetStatusCallbackA
 // Wine: dlls/wininet/internet.c InternetSetStatusCallbackA (get_handle_object fails:
 // INTERNET_INVALID_STATUS_CALLBACK; set_status_callback returns the old one)
 #[win32_derive::dllexport]
@@ -199,8 +266,8 @@ pub fn InternetSetStatusCallback(
     hInternet: u32,
     lpfnInternetCallback: u32,
 ) -> u32 {
-    match sessions().iter_mut().find(|(h, _)| *h == hInternet) {
-        Some((_, cb)) => std::mem::replace(cb, lpfnInternetCallback),
+    match handles().iter_mut().find(|e| e.handle == hInternet) {
+        Some(entry) => std::mem::replace(&mut entry.callback, lpfnInternetCallback),
         None => INTERNET_INVALID_STATUS_CALLBACK,
     }
 }
@@ -209,6 +276,7 @@ pub fn InternetSetStatusCallback(
 /// ERROR_INTERNET_NAME_NOT_RESOLVED, what Windows answers offline (Wine's tests accept it in
 /// place of a connection). NULL URL: ERROR_INVALID_PARAMETER; a handle that isn't a session:
 /// ERROR_INTERNET_INCORRECT_HANDLE_TYPE.
+// provenance: wine-informed dlls/wininet/internet.c InternetOpenUrlA
 // Wine: dlls/wininet/internet.c InternetOpenUrlA -> InternetOpenUrlW (!lpszUrl:
 // ERROR_INVALID_PARAMETER; not WH_HINIT: ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
 // tests/http.c InternetOpenUrlA_test (offline: NULL, ERROR_INTERNET_NAME_NOT_RESOLVED)
@@ -227,7 +295,10 @@ pub fn InternetOpenUrlA(
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if !sessions().iter().any(|(h, _)| *h == hInternet) {
+    if !handles()
+        .iter()
+        .any(|e| e.handle == hInternet && e.kind == HandleKind::Session)
+    {
         crate::kernel32::set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE);
         return 0;
     }
@@ -245,12 +316,15 @@ pub fn InternetOpenUrlA(
 }
 
 /// InternetReadFile: NULL buffer or count: FALSE, ERROR_INVALID_PARAMETER (the count zeroed
-/// when given); a session can't be read (ERROR_INTERNET_INCORRECT_HANDLE_TYPE), and no URL or
-/// request handle exists here (anything else: ERROR_INVALID_HANDLE). FALSE either way.
+/// when given); an unsent HTTP request fails with ERROR_INTERNET_INCORRECT_HANDLE_STATE; a
+/// session or connection handle can't be read (ERROR_INTERNET_INCORRECT_HANDLE_TYPE); unknown
+/// handles fail with ERROR_INVALID_HANDLE.
+// provenance: wine-informed dlls/wininet/internet.c InternetReadFile, http.c HTTPREQ_ReadFile
 // Wine: dlls/wininet/internet.c InternetReadFile (!lpBuffer || !pdwNumOfBytesRead:
 // ERROR_INVALID_PARAMETER, *pdwNumOfBytesRead = 0; get_handle_object fails:
-// ERROR_INVALID_HANDLE); a session handle has no ReadFile in its vtable (APPINFOVtbl): res
-// stays ERROR_INTERNET_INCORRECT_HANDLE_TYPE
+// ERROR_INVALID_HANDLE); tests/http.c:884 (HTTP request not in readable state ->
+// ERROR_INTERNET_INCORRECT_HANDLE_STATE); session/connect has no ReadFile vtable entry ->
+// ERROR_INTERNET_INCORRECT_HANDLE_TYPE
 #[win32_derive::dllexport]
 pub fn InternetReadFile(
     ctx: &mut Context,
@@ -267,12 +341,16 @@ pub fn InternetReadFile(
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    let session = sessions().iter().any(|(h, _)| *h == hFile);
-    crate::kernel32::set_last_error(if session {
-        ERROR_INTERNET_INCORRECT_HANDLE_TYPE
-    } else {
-        ERROR_INVALID_HANDLE
-    });
+    let kind = handles().iter().find(|e| e.handle == hFile).map(|e| e.kind);
+    let err = match kind {
+        None => ERROR_INVALID_HANDLE,
+        Some(HandleKind::HttpRequest) => {
+            crate::guest::write_user(&mut ctx.memory, lpdwNumberOfBytesRead, &0u32.to_le_bytes());
+            ERROR_INTERNET_INCORRECT_HANDLE_STATE
+        }
+        Some(_) => ERROR_INTERNET_INCORRECT_HANDLE_TYPE,
+    };
+    crate::kernel32::set_last_error(err);
     false
 }
 
@@ -297,6 +375,25 @@ pub fn HttpQueryInfoA(
 #[cfg(test)]
 #[path = "wininet_offline_tests.rs"]
 mod wininet_offline_tests;
+
+#[cfg(test)]
+#[path = "wininet/tests_canon.rs"]
+mod tests_canon;
+
+#[cfg(test)]
+#[path = "wininet/tests_canon_probe.rs"]
+mod tests_canon_probe;
+
+#[cfg(test)]
+#[path = "wininet/tests_cookie_dates.rs"]
+mod tests_cookie_dates;
+
+#[cfg(test)]
+#[path = "wininet/tests_cookies.rs"]
+mod tests_cookies;
+#[cfg(test)]
+#[path = "wininet/tests_extra.rs"]
+mod tests_extra;
 
 #[cfg(test)]
 mod tests {

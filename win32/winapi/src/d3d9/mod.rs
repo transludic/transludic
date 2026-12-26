@@ -1,8 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
-// The function vdecl_convert_fvf is a port of Wine's FVF conversion; the rest is this
-// project's. See NOTICE and doc/LICENSING.md.
+// The functions vdecl_convert_fvf and clip_and_viewport_vertex (plus reset_states,
+// get_private_data, out_blob, Query::GetData) follow Wine; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/d3d9/vertexdeclaration.c:
 //   Copyright 2002-2003 Raphael Junqueira
+// Wine 12.0-rc1 dlls/wined3d/device.c:
+//   Copyright 2002 Lionel Ulmer
+//   Copyright 2002-2005 Jason Edmeades
+//   Copyright 2003-2004 Raphael Junqueira
+//   Copyright 2004 Christian Costa
+//   Copyright 2005 Oliver Stieber
+//   Copyright 2006-2008 Stefan Dösinger for CodeWeavers
+//   Copyright 2006-2008 Henri Verbeet
+//   Copyright 2007 Andrew Riedi
+//   Copyright 2009-2011 Henri Verbeet for CodeWeavers
+//   Copyright 2016, 2018 Józef Kucia for CodeWeavers
+//   Copyright 2020 Zebediah Figura
 // The parts derived from Wine are under the GNU Lesser General Public License,
 // version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
@@ -239,6 +252,19 @@ pub struct Object {
     pub size: u32,
     /// Guest memory behind Lock, allocated on the first lock (0 until then).
     pub data: u32,
+    /// Raw guest-heap pointer backing `data` (or a texture's `slab_base`) when aligned
+    /// inside a padded allocation; `0` when `data` itself is the heap block.
+    pub alloc_base: u32,
+    /// 2D and cube textures: byte size and aligned base address of the contiguous miptree slab
+    /// shared by `children` (0 until first child lock).
+    pub slab_size: u32,
+    pub slab_base: u32,
+    /// Surface level whose `data` points into its parent texture's contiguous miptree slab
+    /// at `slab_offset` (not individually freed by `heap_free`).
+    pub slab_backed: bool,
+    pub slab_offset: u32,
+    /// Managed texture level uploaded to GL (for whole-slab `drop_copies` eligibility).
+    pub uploaded_ok: bool,
     /// A texture's level surfaces (a cube texture's: face-major), a swap chain's back buffer.
     pub children: Vec<u32>,
     /// A level surface's texture.
@@ -260,6 +286,9 @@ pub struct Object {
     /// device's life (Wine: d3d9/device.c device_init, d3d9_device_Release). 0: none (a d3d8
     /// device's objects, which d3d8/mod.rs counts its own way; d3d6's; the IDirect3D9).
     pub owner: u32,
+    /// Monotonic device generation at creation (`State::device_gen`), distinguishing resources
+    /// created on an earlier destroyed device whose COM pointer was later reused by the heap.
+    pub owner_gen: u64,
     /// Surfaces and volumes: written in guest memory since the GL backend last uploaded them.
     pub dirty: bool,
     /// Monotonic counter bumped on every non-read-only CPU write to this surface/volume so
@@ -299,6 +328,13 @@ pub struct Object {
     pub gen_levels: u32,
     /// 2D and cube textures: SetAutoGenFilterType's filter (None: the default by usage).
     pub autogen_filter: Option<u32>,
+    /// D3DPOOL_DEFAULT offscreen-plain surface whose latest contents were written in GL by
+    /// StretchRect (Wine: dlls/d3d9/tests/visual.c stretchrect_test).
+    pub gl_written: bool,
+    /// Lockable depth surface (`D16_LOCKABLE`, `D32F_LOCKABLE`, `D32_LOCKABLE`) whose GPU
+    /// contents are newer than its guest copy (set by Clear/Draw/StretchRect, cleared on
+    /// read-back or CPU write so a second Lock without GPU writes preserves CPU edits).
+    pub depth_gpu_dirty: bool,
 }
 
 const D3DTEXF_NONE: u32 = 0;
@@ -347,6 +383,8 @@ pub struct State {
     pub objects: replica::Objects,
     pub d3d: u32,
     pub device: u32,
+    /// Monotonic generation incremented on every `CreateDevice`.
+    pub device_gen: u64,
     pub swapchain: u32,
     /// The D3DPRESENT_PARAMETERS the device was created (or last Reset) with.
     pub present_params: [u32; 14],
@@ -355,9 +393,8 @@ pub struct State {
     pub depth_stencil: u32,
     /// Between BeginScene and EndScene (wined3d's device->inScene).
     pub in_scene: bool,
-    /// Issued queries: the draw count at their D3DISSUE_BEGIN, and (once D3DISSUE_END has been
-    /// issued) their result.
-    pub queries: HashMap<u32, (u64, Option<u32>)>,
+    /// Issued queries: (draw count at BEGIN, sample count at BEGIN, result once END is issued).
+    pub queries: HashMap<u32, (u64, u64, Option<u64>)>,
     pub render_targets: [u32; 4],
     /// Direct3D immediate mode's colour key for the next draws (d3dim sets it per draw:
     /// D3DRENDERSTATE_COLORKEYENABLE with a stage-0 texture that has a source colour key): the
@@ -398,6 +435,9 @@ pub struct State {
     /// setting the device's state (Wine: device->recording, device->update_state).
     pub recording: Option<Box<StateBlock>>,
     pub palettes: replica::Synced<HashMap<u32, [[u8; 4]; 256]>>,
+    /// Per-palette monotonic write version (incremented on SetPaletteEntries) so backends
+    /// re-upload a palettised texture only when drawn with a changed palette index or version.
+    pub palette_versions: replica::Synced<HashMap<u32, u64>>,
     /// ddraw's screen palette (opaque) and the objects converted through it, as handed to the
     /// backend (backend::set_screen_palette; issue 503).
     pub screen_palette: replica::Synced<Option<([[u8; 4]; 256], Vec<u32>)>>,
@@ -441,6 +481,8 @@ pub struct State {
     pub viewport: [u32; 6],
     pub frames: u64,
     pub draws: u64,
+    /// Cumulative viewport/RT pixel area drawn, used by D3DQUERYTYPE_OCCLUSION.
+    pub draw_samples: u64,
     /// Managed texture levels uploaded as they are (exactly readable back), with the frame of
     /// the upload: their guest copies are freed once they stay unlocked a while (`drop_copies`).
     pub uploaded: Vec<(u32, u64)>,
@@ -592,6 +634,11 @@ fn rebuild_backend(ctx: &mut Context, width: u32, height: u32) -> bool {
     // The new backend starts without ddraw's screen palette (issue 503): hand it again.
     if let Some((entries, objs)) = (*st.screen_palette).clone() {
         backend::set_screen_palette(&entries, &objs);
+    }
+    // Hand the current texture palette back too: SetCurrentTexturePalette early-returns
+    // when the palette index is unchanged, so P8 textures would otherwise upload white.
+    if let Some(entries) = st.palettes.get(&st.current_palette) {
+        backend::set_palette(entries);
     }
     // Levels whose guest copy was freed (THESEUS_D3D9_COPIES=drop) have nothing to come back from.
     st.uploaded.clear();
@@ -971,11 +1018,9 @@ fn ignored_render_state(state: u32) -> Option<(&'static str, u32)> {
         // Applied by the GL backend (flat varyings), not by WebGPU.
         9 if backend::webgpu() => ("D3DRS_SHADEMODE", 2),
         128..=135 | 198..=205 => ("D3DRS_WRAPn", 0),
-        151 => ("D3DRS_VERTEXBLEND", 0),
-        // Applied by the WebGPU backend (clip distances; MRT write masks), not by GL.
-        152 if !backend::webgpu() => ("D3DRS_CLIPPLANEENABLE", 0),
-        156 => ("D3DRS_POINTSPRITEENABLE", 0),
-        157 => ("D3DRS_POINTSCALEENABLE", 0),
+        // Applied by the GL backend (gl_PointSize/gl_PointCoord), not by WebGPU (1px points).
+        156 if backend::webgpu() => ("D3DRS_POINTSPRITEENABLE", 0),
+        157 if backend::webgpu() => ("D3DRS_POINTSCALEENABLE", 0),
         163 => ("D3DRS_PATCHEDGESTYLE", 0),
         167 => ("D3DRS_INDEXEDVERTEXBLENDENABLE", 0),
         184 => ("D3DRS_ENABLEADAPTIVETESSELLATION", 0),
@@ -1115,12 +1160,12 @@ pub fn reset_states(st: &mut State, auto_depth: bool, width: u32, height: u32) {
     st.pixel_shader = 0;
 }
 
-/// Whether a surface lives in GL (render targets, depth buffers, back buffers) rather than in
-/// guest memory.
+/// Whether a surface lives in GL (render targets, depth buffers, back buffers, or offscreen-plain
+/// surfaces written in GL by StretchRect) rather than only in guest memory.
 fn gl_backed(st: &State, surface: u32) -> bool {
-    st.objects
-        .get(&surface)
-        .is_some_and(|o| o.usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL) != 0)
+    st.objects.get(&surface).is_some_and(|o| {
+        o.usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL) != 0 || o.gl_written
+    })
 }
 
 /// Before a Present takes the device's lock: wait for the page to finish the frames sent, with
@@ -1137,17 +1182,12 @@ fn wait_page() {
     crate::opengl32::remote::wait_idle();
 }
 
-/// MaxUserClipPlanes in the caps (device_caps) on the WebGPU backend.
+/// MaxUserClipPlanes in the caps (device_caps) on both GL and WebGPU backends.
 const MAX_USER_CLIP_PLANES: u32 = 6;
 
-/// MaxUserClipPlanes as the caps report it: the WebGPU backend's (wgpu, wgsl.rs CLIP); the GL
-/// backend has none.
+/// MaxUserClipPlanes as the caps report it (6 on both GL and WebGPU backends).
 fn max_user_clip_planes() -> u32 {
-    if backend::webgpu() {
-        MAX_USER_CLIP_PLANES
-    } else {
-        0
-    }
+    MAX_USER_CLIP_PLANES
 }
 
 /// The slot Set/GetClipPlane use for `index`: Wine's d3d9 min(index, max_user_clip_planes - 1),
@@ -1230,6 +1270,7 @@ pub fn create(ctx: &mut Context, kind: Kind, mut obj: Object) -> u32 {
             .is_some_and(|d| d.kind == Some(Kind::Device))
     {
         obj.owner = device;
+        obj.owner_gen = st.device_gen;
         if let Some(d) = st.objects.get_mut(&device) {
             d.refs = d.refs.saturating_add(1);
         }
@@ -1452,8 +1493,15 @@ pub(crate) fn free(ctx: &mut Context, this: u32) {
             st.device = 0;
         }
     }
-    if o.data != 0 {
-        heap_free(ctx, o.data);
+    if !o.slab_backed {
+        let ptr = if o.alloc_base != 0 {
+            o.alloc_base
+        } else {
+            o.data
+        };
+        if ptr != 0 {
+            heap_free(ctx, ptr);
+        }
     }
     let chain = o.kind == Some(Kind::SwapChain);
     for child in o.children {
@@ -1504,9 +1552,16 @@ fn available_texture_mem(st: &State) -> u32 {
     let mut standalone_target = false;
     let used = st
         .objects
-        .values()
-        .filter(|o| {
-            standalone_target |= !o.implicit
+        .iter()
+        .filter(|(h, o)| {
+            // Only count resources belonging to the current device so objects left bound on a
+            // previously destroyed device don't permanently drain a new device's video memory
+            // (Wine: dlls/d3d9/tests/device.c test_vidmem_accounting).
+            let same_device = st.device == 0
+                || (object_device(st, **h) == st.device
+                    && (st.device_gen == 0 || object_device_gen(st, **h) == st.device_gen));
+            standalone_target |= same_device
+                && !o.implicit
                 && !o.detached
                 && o.pool == D3DPOOL_DEFAULT
                 && o.kind == Some(Kind::Surface)
@@ -1515,7 +1570,8 @@ fn available_texture_mem(st: &State) -> u32 {
             // A device's own surfaces (back buffers, the automatic depth buffer: implicit) aren't
             // counted, as in Wine (dlls/wined3d/swapchain.c swapchain_create_texture makes them
             // with usage 0, no WINED3DUSAGE_VIDMEM_ACCOUNTING).
-            !o.implicit
+            same_device
+                && !o.implicit
                 && !o.detached
                 && o.pool == D3DPOOL_DEFAULT
                 && matches!(
@@ -1523,7 +1579,7 @@ fn available_texture_mem(st: &State) -> u32 {
                     Some(Kind::Surface | Kind::Volume | Kind::VertexBuffer | Kind::IndexBuffer)
                 )
         })
-        .fold(0u64, |n, o| n.saturating_add(u64::from(o.size)));
+        .fold(0u64, |n, (_, o)| n.saturating_add(u64::from(o.size)));
     if standalone_target {
         crate::faked::faked!(
             kind: "differs",
@@ -1720,12 +1776,116 @@ fn swapchain_fits(pp: &[u32; 14]) -> bool {
     fits
 }
 
+/// Convert an IEEE 754 f32 to IEEE 754 binary16 (round-to-nearest-even).
+pub(crate) fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x007f_ffff;
+    if exp == 0xff {
+        // Inf or NaN.
+        return sign
+            | 0x7c00
+            | if frac != 0 {
+                0x0200 | ((frac >> 13) as u16)
+            } else {
+                0
+            };
+    }
+    let unbiased = exp.wrapping_sub(127);
+    if unbiased > 15 {
+        return sign | 0x7c00;
+    }
+    if unbiased < -24 {
+        return sign;
+    }
+    if unbiased < -14 {
+        // Subnormal f16.
+        let mant = frac | 0x0080_0000;
+        let shift = (-14i32)
+            .wrapping_sub(unbiased)
+            .cast_unsigned()
+            .wrapping_add(13);
+        let half = 1u32.checked_shl(shift.saturating_sub(1)).unwrap_or(0);
+        let mask = 1u32.checked_shl(shift).unwrap_or(0).wrapping_sub(1);
+        let rem = mant & mask;
+        let mut out = mant.checked_shr(shift).unwrap_or(0);
+        if rem > half || (rem == half && (out & 1) != 0) {
+            out = out.wrapping_add(1);
+        }
+        return sign | (out as u16);
+    }
+    let h_exp = unbiased.wrapping_add(15).cast_unsigned();
+    let mut h_frac = frac >> 13;
+    let rem = frac & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && (h_frac & 1) != 0) {
+        h_frac = h_frac.wrapping_add(1);
+        if h_frac == 0x0400 {
+            let next_exp = h_exp.wrapping_add(1);
+            if next_exp >= 31 {
+                return sign | 0x7c00;
+            }
+            return sign | ((next_exp as u16) << 10);
+        }
+    }
+    sign | ((h_exp as u16) << 10) | (h_frac as u16)
+}
+
 // provenance: wine-informed dlls/wined3d/utils.c wined3d_format_convert_from_float
-/// D3DCOLOR `color` packed in `format`: (bytes per pixel, the pixel's little-endian value), for
-/// the normalised colour formats (each channel rounded to its bits, as Wine's
-/// wined3d_format_convert_from_float: c / 255 * max + 0.5); None for the others.
-pub(crate) fn fill_value(format: u32, color: u32) -> Option<(u32, u64)> {
+/// D3DCOLOR `color` packed in `format`: (bytes per pixel, the pixel's little-endian bytes), for
+/// normalised integer and float colour formats (integer channels rounded to their bits as Wine's
+/// wined3d_format_convert_from_float: c / 255 * max + 0.5); None for unsupported formats.
+// Wine: dlls/d3d9/tests/visual.c test_color_fill (integer and float format packing)
+pub(crate) fn fill_value(format: u32, color: u32) -> Option<(u32, [u8; 16])> {
     use format::fmt;
+    // D3DCOLOR: A8R8G8B8.
+    let c = [
+        (color >> 16) & 0xff,
+        (color >> 8) & 0xff,
+        color & 0xff,
+        color >> 24,
+    ];
+    let [r, g, b, a] = c.map(|v| v as f32 / 255.0);
+    match format {
+        fmt::R16F => {
+            let [r0, r1] = f32_to_f16(r).to_le_bytes();
+            return Some((2, [r0, r1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        }
+        fmt::G16R16F => {
+            let [r0, r1] = f32_to_f16(r).to_le_bytes();
+            let [g0, g1] = f32_to_f16(g).to_le_bytes();
+            return Some((4, [r0, r1, g0, g1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        }
+        fmt::A16B16G16R16F => {
+            let [r0, r1] = f32_to_f16(r).to_le_bytes();
+            let [g0, g1] = f32_to_f16(g).to_le_bytes();
+            let [b0, b1] = f32_to_f16(b).to_le_bytes();
+            let [a0, a1] = f32_to_f16(a).to_le_bytes();
+            return Some((8, [r0, r1, g0, g1, b0, b1, a0, a1, 0, 0, 0, 0, 0, 0, 0, 0]));
+        }
+        fmt::R32F => {
+            let [r0, r1, r2, r3] = r.to_le_bytes();
+            return Some((4, [r0, r1, r2, r3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        }
+        fmt::G32R32F => {
+            let [r0, r1, r2, r3] = r.to_le_bytes();
+            let [g0, g1, g2, g3] = g.to_le_bytes();
+            return Some((8, [r0, r1, r2, r3, g0, g1, g2, g3, 0, 0, 0, 0, 0, 0, 0, 0]));
+        }
+        fmt::A32B32G32R32F => {
+            let [r0, r1, r2, r3] = r.to_le_bytes();
+            let [g0, g1, g2, g3] = g.to_le_bytes();
+            let [b0, b1, b2, b3] = b.to_le_bytes();
+            let [a0, a1, a2, a3] = a.to_le_bytes();
+            return Some((
+                16,
+                [
+                    r0, r1, r2, r3, g0, g1, g2, g3, b0, b1, b2, b3, a0, a1, a2, a3,
+                ],
+            ));
+        }
+        _ => {}
+    }
     // (bytes, [(offset, bits) of red, green, blue, alpha]); bits 0: no such channel.
     let (bytes, ch): (u32, [(u32, u32); 4]) = match format {
         fmt::R8G8B8 => (3, [(16, 8), (8, 8), (0, 8), (0, 0)]),
@@ -1752,13 +1912,6 @@ pub(crate) fn fill_value(format: u32, color: u32) -> Option<(u32, u64)> {
         fmt::L16 => (2, [(0, 16), (0, 0), (0, 0), (0, 0)]),
         _ => return None,
     };
-    // D3DCOLOR: A8R8G8B8.
-    let c = [
-        (color >> 16) & 0xff,
-        (color >> 8) & 0xff,
-        color & 0xff,
-        color >> 24,
-    ];
     let mut v = 0u64;
     for (&c, &(offset, bits)) in c.iter().zip(&ch) {
         if bits != 0 {
@@ -1767,7 +1920,11 @@ pub(crate) fn fill_value(format: u32, color: u32) -> Option<(u32, u64)> {
             v |= q.checked_shl(offset).unwrap_or(0);
         }
     }
-    Some((bytes, v))
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
+    Some((
+        bytes,
+        [b0, b1, b2, b3, b4, b5, b6, b7, 0, 0, 0, 0, 0, 0, 0, 0],
+    ))
 }
 
 /// The number of levels of a full mip chain down to 1x1.
@@ -1814,6 +1971,28 @@ pub(crate) fn note_depth_upload_skipped(format: u32) {
     }
 }
 
+fn object_device(st: &State, handle: u32) -> u32 {
+    let Some(o) = st.objects.get(&handle) else {
+        return 0;
+    };
+    if o.parent != 0 {
+        st.objects.get(&o.parent).map_or(0, |p| p.owner)
+    } else {
+        o.owner
+    }
+}
+
+fn object_device_gen(st: &State, handle: u32) -> u64 {
+    let Some(o) = st.objects.get(&handle) else {
+        return 0;
+    };
+    if o.parent != 0 {
+        st.objects.get(&o.parent).map_or(0, |p| p.owner_gen)
+    } else {
+        o.owner_gen
+    }
+}
+
 /// Whether `format` and `(width, height)` are valid for creating a texture or offscreen plain
 /// surface of `rtype` in `pool` with `usage`.
 // Wine: dlls/d3d9/texture.c d3d9_texture_init, dlls/wined3d/texture.c wined3d_texture_init
@@ -1839,18 +2018,24 @@ fn texture_format_valid(
         return false;
     }
     let webgpu = backend::webgpu();
-    if rtype != D3DRTYPE_SURFACE && format_caps(format, webgpu).is_some_and(|c| c.depth_stencil) {
-        // Games create D3DPOOL_DEFAULT 2D and cube depth textures (e.g. D24S8, D16) with
-        // D3DUSAGE_DEPTHSTENCIL, usage 0, or D3DUSAGE_DYNAMIC without probing CheckDeviceFormat
-        // first (which refuses depth formats as textures because hardware shadow-map comparison
-        // isn't implemented). Allow valid DEFAULT 2D/cube depth textures as main does while
-        // still refusing volume depth textures, non-DEFAULT pools, RENDERTARGET, and
-        // DYNAMIC | DEPTHSTENCIL.
-        // Wine: dlls/d3d9/tests/device.c test_resource_access, dlls/wined3d/resource.c resource_init
-        return matches!(rtype, D3DRTYPE_TEXTURE | D3DRTYPE_CUBETEXTURE)
-            && pool == D3DPOOL_DEFAULT
-            && usage & D3DUSAGE_RENDERTARGET == 0
-            && (usage & D3DUSAGE_DEPTHSTENCIL == 0 || usage & D3DUSAGE_DYNAMIC == 0);
+    if format_caps(format, webgpu).is_some_and(|c| c.depth_stencil) {
+        if rtype == D3DRTYPE_SURFACE {
+            if usage & D3DUSAGE_DEPTHSTENCIL == 0 {
+                return false;
+            }
+        } else {
+            // Games create D3DPOOL_DEFAULT 2D and cube depth textures (e.g. D24S8, D16) with
+            // D3DUSAGE_DEPTHSTENCIL, usage 0, or D3DUSAGE_DYNAMIC without probing CheckDeviceFormat
+            // first (which refuses depth formats as textures because hardware shadow-map comparison
+            // isn't implemented). Allow valid DEFAULT 2D/cube depth textures as main does while
+            // still refusing volume depth textures, non-DEFAULT pools, RENDERTARGET, and
+            // DYNAMIC | DEPTHSTENCIL.
+            // Wine: dlls/d3d9/tests/device.c test_resource_access, dlls/wined3d/resource.c resource_init
+            return matches!(rtype, D3DRTYPE_TEXTURE | D3DRTYPE_CUBETEXTURE)
+                && pool == D3DPOOL_DEFAULT
+                && usage & D3DUSAGE_RENDERTARGET == 0
+                && (usage & D3DUSAGE_DEPTHSTENCIL == 0 || usage & D3DUSAGE_DYNAMIC == 0);
+        }
     }
     if pool != D3DPOOL_SCRATCH {
         let bind = usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL);
@@ -1861,7 +2046,48 @@ fn texture_format_valid(
     true
 }
 
+/// Whether a 2D or cube texture's entire contiguous miptree slab (+ 15 bytes for 16-byte
+/// alignment) fits in `u32` bytes without overflowing.
+// Wine: dlls/wined3d/texture.c wined3d_texture_init / dlls/d3d9/tests/device.c test_miptree_layout
+pub(crate) fn miptree_fits(
+    format: u32,
+    width: u32,
+    height: u32,
+    levels: u32,
+    usage: u32,
+    faces: u32,
+) -> bool {
+    if !image_fits(format, width, height, 1) {
+        return false;
+    }
+    let (levels, _) = texture_levels(width, height, 1, levels, usage, format);
+    let mut total = 0u32;
+    for _ in 0..faces {
+        for level in 0..levels {
+            let w = (width >> level).max(1);
+            let h = (height >> level).max(1);
+            if !image_fits(format, w, h, 1) {
+                return false;
+            }
+            let (_, bytes) = image_size(format, w, h);
+            let Some(next) = total.checked_add(bytes) else {
+                return false;
+            };
+            total = next;
+        }
+        if faces > 1 {
+            let Some(aligned) = total.checked_add(15).map(|v| v & !15) else {
+                return false;
+            };
+            total = aligned;
+        }
+    }
+    total.max(1).checked_add(15).is_some()
+}
+
 /// A texture of `faces` x `levels` surfaces (or volumes when depth > 1).
+/// 2D and cube textures lay out their mip levels (and cube faces, 16-byte aligned between faces)
+/// in a single contiguous slab allocated lazily on first lock, matching Wine's `test_miptree_layout`.
 #[allow(clippy::too_many_arguments)]
 fn create_texture(
     ctx: &mut Context,
@@ -1877,6 +2103,7 @@ fn create_texture(
 ) -> u32 {
     let (levels, gen_levels) = texture_levels(width, height, depth, levels, usage, format);
     let unlockable = pool == D3DPOOL_DEFAULT && usage & D3DUSAGE_DYNAMIC == 0;
+    let use_slab = matches!(kind, Kind::Texture | Kind::CubeTexture);
     let tex = create(
         ctx,
         kind,
@@ -1892,6 +2119,7 @@ fn create_texture(
         },
     );
     let mut children = Vec::new();
+    let mut slab_offset = 0u32;
     for _face in 0..faces {
         for level in 0..levels {
             let (w, h, d) = (
@@ -1902,18 +2130,32 @@ fn create_texture(
             let child = if kind == Kind::VolumeTexture {
                 let mut o = surface(w, h, format, usage, pool, tex);
                 o.depth = d;
-                o.size *= d;
+                o.size = o.size.saturating_mul(d);
                 o.unlockable = unlockable;
                 create(ctx, Kind::Volume, o)
             } else {
                 let mut o = surface(w, h, format, usage, pool, tex);
                 o.unlockable = unlockable;
+                if use_slab {
+                    o.slab_backed = true;
+                    o.slab_offset = slab_offset;
+                    slab_offset = slab_offset.saturating_add(o.size);
+                }
                 create(ctx, Kind::Surface, o)
             };
             children.push(child);
         }
+        if use_slab && faces > 1 {
+            // Wine: dlls/d3d9/tests/device.c test_miptree_layout (16-byte alignment between cube faces).
+            slab_offset = slab_offset.saturating_add(15) & !15;
+        }
     }
-    lock().objects.get_mut(&tex).unwrap().children = children;
+    if let Some(t) = lock().objects.get_mut(&tex) {
+        t.children = children;
+        if use_slab {
+            t.slab_size = slab_offset;
+        }
+    }
     tex
 }
 
@@ -1994,29 +2236,122 @@ pub(crate) fn ps3_position0_input(blob: &[u8]) -> bool {
     false
 }
 
-/// Back buffer `index` of swap chain `chain`: an additional chain's own, else the device's;
-/// None past the chain's BackBufferCount (at least 1). Every index below it is the one
-/// surface this device keeps per chain.
+/// Back buffer `index` of swap chain `chain`: each back buffer in the chain has its own surface
+/// handle so multi-backbuffer Present rotation (`test_flip`) preserves distinct contents per
+/// buffer (Wine: dlls/wined3d/swapchain.c wined3d_swapchain_get_back_buffer).
 // provenance: wine-informed dlls/wined3d/swapchain.c wined3d_swapchain_get_back_buffer
 fn chain_back_buffer(chain: u32, index: u32) -> Option<u32> {
     let state = lock();
-    let o = state.objects.get(&chain);
-    let (bb, count) = match o.and_then(|o| o.children.first().map(|&c| (c, &o.blob))) {
-        Some((c, blob)) => (c, blob.get(12..16)),
-        None => (state.backbuffer, None),
-    };
-    let count = match count {
-        Some(b) => u32::from_le_bytes(b.try_into().unwrap_or_default()),
-        None => state.present_params[3],
-    };
-    (index < count.max(1)).then_some(bb)
+    if let Some(o) = state.objects.get(&chain)
+        && !o.children.is_empty()
+    {
+        return o.children.get(index as usize).copied();
+    }
+    let count = state.present_params[3];
+    (index < count.max(1)).then_some(state.backbuffer)
+}
+
+/// Allocate a 16-byte-aligned guest buffer of `size` bytes, zero-filled.
+/// Returns `(raw_heap_ptr, aligned_ptr)`. Uses 32-bit guest virtual addresses only (no host
+/// page-size assumptions; safe on x86-64, ARM 16 KiB pages, and wasm32).
+fn alloc_aligned_16(ctx: &mut Context, size: u32) -> Option<(u32, u32)> {
+    let alloc_len = size.max(1).checked_add(15)?;
+    let raw = heap_alloc(ctx, alloc_len);
+    if raw == 0 {
+        return None;
+    }
+    let aligned = raw.checked_add(15).map(|v| v & !15)?;
+    if !crate::guest::fill(&mut ctx.memory, aligned, size as usize, 0) {
+        log::error!("d3d9: aligned data {aligned:#x}+{size:#x} isn't guest memory");
+        heap_free(ctx, raw);
+        return None;
+    }
+    Some((raw, aligned))
 }
 
 /// The guest memory behind a surface, volume or buffer (allocated on first use).
+/// 2D/cube texture mip levels share one contiguous 16-byte-aligned slab owned by the parent
+/// texture (Wine: `test_miptree_layout`); vertex buffers are 16-byte aligned
+/// (Wine: `test_vertex_buffer_alignment`).
 pub fn object_data(ctx: &mut Context, this: u32) -> Option<(u32, Object)> {
     let o = lock().objects.get(&this)?.clone();
     if o.data != 0 {
         return Some((o.data, o));
+    }
+    if o.slab_backed && o.parent != 0 {
+        let (slab_base, slab_size) = {
+            let st = lock();
+            let p = st.objects.get(&o.parent)?;
+            (p.slab_base, p.slab_size)
+        };
+        if slab_base == 0 {
+            let (raw, base) = alloc_aligned_16(ctx, slab_size)?;
+            let mut st = lock();
+            let children = match st.objects.get_mut(&o.parent) {
+                Some(p) if p.slab_base != 0 => {
+                    // Another thread already initialized the slab; discard our duplicate.
+                    let existing = p.slab_base;
+                    let data = existing.wrapping_add(o.slab_offset);
+                    if o.dropped {
+                        restore_copy(ctx, &mut st, this, &o, data);
+                    }
+                    let res = st.objects.get_mut(&this).map(|so| {
+                        so.data = data;
+                        (data, so.clone())
+                    });
+                    drop(st);
+                    heap_free(ctx, raw);
+                    return res;
+                }
+                Some(p) => {
+                    p.alloc_base = raw;
+                    p.slab_base = base;
+                    p.children.clone()
+                }
+                None => {
+                    drop(st);
+                    heap_free(ctx, raw);
+                    return None;
+                }
+            };
+            // Only restore the locked level now; dropped siblings keep `data = 0, dropped = true`
+            // and are fetched lazily into `slab_base + slab_offset` if/when locked later.
+            let mut restore_this = None;
+            for child in children {
+                if let Some(c) = st.objects.get_mut(&child) {
+                    let cdata = base.wrapping_add(c.slab_offset);
+                    if child == this {
+                        c.data = cdata;
+                        if c.dropped {
+                            restore_this = Some((c.clone(), cdata));
+                        }
+                    } else if !c.dropped {
+                        c.data = cdata;
+                    }
+                }
+            }
+            if let Some((co, cdata)) = restore_this {
+                restore_copy(ctx, &mut st, this, &co, cdata);
+            }
+            let so = st.objects.get(&this)?;
+            return Some((so.data, so.clone()));
+        }
+        let data = slab_base.wrapping_add(o.slab_offset);
+        let mut st = lock();
+        if o.dropped {
+            restore_copy(ctx, &mut st, this, &o, data);
+        }
+        let so = st.objects.get_mut(&this)?;
+        so.data = data;
+        return Some((data, so.clone()));
+    }
+    if o.kind == Some(Kind::VertexBuffer) {
+        let (raw, aligned) = alloc_aligned_16(ctx, o.size)?;
+        let mut st = lock();
+        let so = st.objects.get_mut(&this)?;
+        so.alloc_base = raw;
+        so.data = aligned;
+        return Some((aligned, so.clone()));
     }
     let data = heap_alloc(ctx, o.size);
     // (The heap's block is guest memory: a range outside it is a heap bug; no data then.)
@@ -2032,7 +2367,7 @@ pub fn object_data(ctx: &mut Context, this: u32) -> Option<(u32, Object)> {
     if o.dropped {
         restore_copy(ctx, &mut st, this, &o, data);
     }
-    let so = st.objects.get_mut(&this).unwrap();
+    let so = st.objects.get_mut(&this)?;
     so.data = data;
     Some((data, so.clone()))
 }
@@ -2095,6 +2430,75 @@ fn drop_copies(ctx: &mut Context) {
             .partition_point(|&(_, f)| f + COPY_FRAMES <= frame);
         let due: Vec<(u32, u64)> = st.uploaded.drain(..ready).collect();
         for (surface, _) in due {
+            let Some(slab_parent) = st.objects.get(&surface).map(|o| {
+                if o.slab_backed && o.parent != 0 {
+                    Some(o.parent)
+                } else {
+                    None
+                }
+            }) else {
+                continue;
+            };
+            if let Some(parent) = slab_parent {
+                let (slab_base, alloc_base, children) = match st.objects.get(&parent) {
+                    Some(p) if p.slab_base != 0 => (p.slab_base, p.alloc_base, p.children.clone()),
+                    _ => continue,
+                };
+                // Only drop a contiguous miptree slab when every level has been uploaded and is
+                // clean, unlocked, and not marked `keep`.
+                let all_ready = !children.is_empty()
+                    && children.iter().all(|c| {
+                        st.objects.get(c).is_some_and(|co| {
+                            co.data != 0 && co.uploaded_ok && !co.dirty && co.locks == 0 && !co.keep
+                        })
+                    });
+                if !all_ready {
+                    continue;
+                }
+                if copies_mode() == Some("verify") {
+                    for child in children {
+                        let Some(co) = st.objects.get(&child).cloned() else {
+                            continue;
+                        };
+                        let ok = read_level(ctx, &mut st, child, &co).is_some_and(|b| {
+                            crate::guest::bytes(&ctx.memory, co.data, co.size as usize)
+                                == Some(&b[..])
+                        });
+                        st.copies_dropped.0 = st.copies_dropped.0.saturating_add(1);
+                        if !ok {
+                            st.copies_restored = st.copies_restored.saturating_add(1);
+                            log::error!(
+                                "d3d9: texture level {child:#x} ({}x{}, format {:#x}) reads back differently",
+                                co.width,
+                                co.height,
+                                co.format
+                            );
+                        }
+                    }
+                    continue;
+                }
+                let ptr = if alloc_base != 0 {
+                    alloc_base
+                } else {
+                    slab_base
+                };
+                freed.push(ptr);
+                if let Some(p) = st.objects.get_mut(&parent) {
+                    p.alloc_base = 0;
+                    p.slab_base = 0;
+                }
+                for child in children {
+                    if let Some(co) = st.objects.get_mut(&child) {
+                        co.data = 0;
+                        co.dropped = true;
+                        co.uploaded_ok = false;
+                        let size = co.size as u64;
+                        st.copies_dropped.0 = st.copies_dropped.0.saturating_add(1);
+                        st.copies_dropped.1 = st.copies_dropped.1.saturating_add(size);
+                    }
+                }
+                continue;
+            }
             let Some(o) = st.objects.get_mut(&surface) else {
                 continue;
             };
@@ -2119,9 +2523,16 @@ fn drop_copies(ctx: &mut Context) {
                 }
                 continue;
             }
-            freed.push(o.data);
+            let ptr = if o.alloc_base != 0 {
+                o.alloc_base
+            } else {
+                o.data
+            };
+            freed.push(ptr);
             o.data = 0;
+            o.alloc_base = 0;
             o.dropped = true;
+            o.uploaded_ok = false;
             let size = o.size as u64;
             st.copies_dropped.0 += 1;
             st.copies_dropped.1 += size;
@@ -2260,6 +2671,10 @@ fn note_locked(this: u32, offset: u32, size: u32, flags: u32) {
             o.discarded = true;
             o.locked.clear();
         }
+        // Only the locked [offset, offset + size) range is uploaded on draw (matching main's
+        // upload budget; uploading whole buffers on partial locks causes extra GPU writes and
+        // WebGPU hazard submits). Writes outside the locked range (Wine:
+        // dlls/d3d9/tests/visual.c test_map_partial_range) are tracked as a separate ticket.
         let size = if size == 0 {
             o.size.saturating_sub(offset)
         } else {
@@ -2399,6 +2814,54 @@ pub(crate) fn unlock_rect_raw(surface: u32) {
     let _ = unlock_rect(surface);
 }
 
+/// Read a lockable depth surface (`D16_LOCKABLE`, `D32F_LOCKABLE`, `D32_LOCKABLE`) back from
+/// GL into its guest memory buffer (Wine: dlls/d3d9/tests/visual.c test_clear_different_size_surfaces).
+fn read_back_depth_surface(ctx: &mut Context, st: &mut State, surface: u32) {
+    const D3DFMT_D32_LOCKABLE: u32 = 84;
+    let Some(o) = st.objects.get(&surface).cloned() else {
+        return;
+    };
+    if o.data == 0 {
+        return;
+    }
+    let Some(depth) = backend::read_depth(ctx, st, surface) else {
+        return;
+    };
+    let (pitch, _) = image_size(o.format, o.width, o.height);
+    let w = o.width as usize;
+    let h = o.height as usize;
+    for y in 0..h {
+        let row_at = o.data.wrapping_add((y as u32).wrapping_mul(pitch));
+        for x in 0..w {
+            let Some(&z24) = depth.get(y.saturating_mul(w).saturating_add(x)) else {
+                break;
+            };
+            match o.format {
+                format::fmt::D16_LOCKABLE => {
+                    let v = u64::from(z24)
+                        .saturating_mul(65_535)
+                        .saturating_add(0x7f_ffff)
+                        .checked_div(0xff_ffff)
+                        .unwrap_or(0) as u16;
+                    let at = row_at.wrapping_add((x as u32).wrapping_mul(2));
+                    let _ = crate::guest::write_bytes(&mut ctx.memory, at, &v.to_le_bytes());
+                }
+                format::fmt::D32F_LOCKABLE => {
+                    let v = (z24 as f32 / 16_777_215.0).to_bits();
+                    let at = row_at.wrapping_add((x as u32).wrapping_mul(4));
+                    let _ = crate::guest::write_bytes(&mut ctx.memory, at, &v.to_le_bytes());
+                }
+                D3DFMT_D32_LOCKABLE => {
+                    let v = (z24 << 8) | (z24 >> 16);
+                    let at = row_at.wrapping_add((x as u32).wrapping_mul(4));
+                    let _ = crate::guest::write_bytes(&mut ctx.memory, at, &v.to_le_bytes());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 /// Internal StretchRect for d3d8::CopyRects, bypassing D3D9 pool/type restrictions.
 pub(crate) fn stretch_rect_raw(
     ctx: &Context,
@@ -2410,6 +2873,13 @@ pub(crate) fn stretch_rect_raw(
 ) {
     let mut st = lock();
     backend::stretch_rect(ctx, &mut st, src, sr, dst, dr, filter);
+    if let Some(o) = st.objects.get_mut(&dst) {
+        o.gl_written = true;
+        if o.usage & D3DUSAGE_DEPTHSTENCIL != 0 {
+            o.depth_gpu_dirty = true;
+        }
+        o.dirty = false;
+    }
     flag_autogen(&mut st, dst);
 }
 
@@ -2473,9 +2943,25 @@ fn lock_bits_inner(
     {
         let mut st = lock();
         if gl_backed(&st, surface) {
-            // GL holds a render target's contents.
-            backend::read_back(ctx, &mut st, surface, surface);
+            // GL holds a render target's, depth surface's, or StretchRect-written plain
+            // surface's contents.
+            let is_ds = o.usage & D3DUSAGE_DEPTHSTENCIL != 0;
+            let is_rt = o.usage & D3DUSAGE_RENDERTARGET != 0;
+            if is_ds {
+                if o.depth_gpu_dirty {
+                    read_back_depth_surface(ctx, &mut st, surface);
+                }
+            } else {
+                backend::read_back(ctx, &mut st, surface, surface);
+            }
             if let Some(o) = st.objects.get_mut(&surface) {
+                if is_ds {
+                    o.depth_gpu_dirty = false;
+                } else if !is_rt {
+                    // Plain surface written by StretchRect: guest copy is now current, so a
+                    // subsequent Lock without another StretchRect does not read back again.
+                    o.gl_written = false;
+                }
                 o.locks = o.locks.saturating_add(1);
                 o.lock_gen = o.lock_gen.wrapping_add(1);
                 // Wine: dlls/wined3d/texture.c texture_resource_sub_resource_map:
@@ -2737,6 +3223,39 @@ fn flag_autogen_rts(st: &mut State) {
     }
 }
 
+/// Rotate a multi-backbuffer swapchain's backing surfaces on Present (bb[0] <- bb[1] <- ...
+/// <- bb[n-1] <- bb[0]) while keeping all COM surface handles intact
+/// (Wine: dlls/wined3d/swapchain.c wined3d_swapchain_gl_rotate; dlls/d3d9/tests/visual.c test_flip).
+fn rotate_swapchain(ctx: &Context, st: &mut State, chain: u32) {
+    let Some(bbs) = st.objects.get(&chain).map(|o| o.children.clone()) else {
+        return;
+    };
+    if bbs.len() > 1 {
+        backend::rotate_surfaces(ctx, st, &bbs);
+    }
+}
+
+/// Whether a palettised texture (P8/A8P8, not a screen-palette surface) needs re-conversion
+/// because the active `(current_palette, palette_ver)` differs from its last upload, updating
+/// `uploaded` when it does (Wine: dlls/d3d8/tests/visual.c p8_texture_test).
+pub(crate) fn palette_needs_upload(
+    uploaded: &mut Option<(u32, u64)>,
+    format: u32,
+    is_screen: bool,
+    current_palette: u32,
+    palette_ver: u64,
+) -> bool {
+    if !matches!(format, fmt::P8 | fmt::A8P8) || is_screen {
+        return false;
+    }
+    let cur = (current_palette, palette_ver);
+    if *uploaded == Some(cur) {
+        return false;
+    }
+    *uploaded = Some(cur);
+    true
+}
+
 /// Bump the CPU-write generation for a surface/volume (never landing on 0, which backends use
 /// as "not yet uploaded").
 pub(crate) fn bump_data_gen(o: &mut Object) {
@@ -2818,20 +3337,33 @@ fn unlock_rect(surface: u32) -> bool {
     was
 }
 
-// provenance: wine-informed dlls/d3d9/surface.c d3d9_surface_UnlockRect
-/// UnlockRect's answer: D3D_OK, or for a surface that wasn't locked, D3D_OK if it is a 2D
-/// texture's level and D3DERR_INVALIDCALL otherwise (Wine: dlls/d3d9/surface.c
-/// d3d9_surface_UnlockRect, WINEDDERR_NOTLOCKED; d3d9 tests test_lockrect_invalid).
+// provenance: wine-informed dlls/d3d9/surface.c d3d9_surface_UnlockRect,
+// dlls/wined3d/texture.c texture_resource_sub_resource_unmap
+/// UnlockRect's answer: D3D_OK, or for a surface that wasn't locked:
+/// - D3D_OK if the surface's texture currently has a DC out (WINED3D_TEXTURE_DC_IN_USE:
+///   unmapping another face/level of the same texture succeeds without releasing the DC);
+/// - D3D_OK if it is a 2D texture's level;
+/// - D3DERR_INVALIDCALL otherwise (cube face, standalone surface; Wine: WINEDDERR_NOTLOCKED).
 fn unlock_rect_hr(surface: u32) -> u32 {
     if unlock_rect(surface) {
         return S_OK;
     }
-    let st = lock();
-    let parent = st.objects.get(&surface).map_or(0, |o| o.parent);
-    let texture = st
+    let mut st = lock();
+    if dc_out_on(&st, surface) {
+        flag_autogen(&mut st, surface);
+        return S_OK;
+    }
+    let (parent, unlockable) = st
         .objects
-        .get(&parent)
-        .is_some_and(|p| p.kind == Some(Kind::Texture));
+        .get(&surface)
+        .map_or((0, true), |o| (o.parent, o.unlockable));
+    // Wine: dlls/d3d9/tests/device.c test_resource_access: UnlockRect on a non-lockable 2D
+    // texture surface (D3DPOOL_DEFAULT without D3DUSAGE_DYNAMIC) returns D3DERR_INVALIDCALL.
+    let texture = !unlockable
+        && st
+            .objects
+            .get(&parent)
+            .is_some_and(|p| p.kind == Some(Kind::Texture));
     if texture { S_OK } else { D3DERR_INVALIDCALL }
 }
 
@@ -2903,6 +3435,10 @@ pub(crate) fn dc_bitmap(
     bmp.masks = masks;
     bmp.bgrx = true;
     bmp.dib = true;
+    // Surface DC bits belong to the surface, not a standalone CreateDIBSection (Wine:
+    // dlls/win32u/dib.c NtGdiDdDDICreateDCFromMemory: biSizeImage == 0, all 16-bit formats
+    // report BI_BITFIELDS with their RGB masks, and DeleteObject does not free the bits).
+    bmp.foreign_bits = true;
     if bit_count == 8 {
         bmp.palette = palette
             .map(|p| {
@@ -3736,7 +4272,11 @@ fn format_caps(format: u32, webgpu: bool) -> Option<FormatCaps> {
         render_target,
         depth_stencil: glf.depth,
         filter: !glf.depth && !float32,
-        blend: render_target && !float32,
+        // Native OpenGL supports blending on 32-bit float render targets; WebGL2 requires
+        // `EXT_float_blend` (not yet queried from the page) and WebGPU requires the optional
+        // `float32-blendable` feature (Wine: dlls/d3d9/tests/visual.c
+        // test_post_pixelshader_blending).
+        blend: render_target && (!float32 || (!webgpu && !cfg!(target_family = "wasm"))),
         vertex_texture: webgpu && !glf.depth,
         bump: matches!(format, V8U8 | L6V5U5 | X8L8V8U8 | Q8W8V8U8 | V16U16),
     })
@@ -3796,11 +4336,9 @@ fn check_format(
             (true, false)
         }
         VERTEXBUFFER | INDEXBUFFER => {
-            return if rt || ds || usage & !DYNAMIC != 0 {
-                D3DERR_NOTAVAILABLE
-            } else {
-                S_OK
-            };
+            // Wine: dlls/d3d9/tests/device.c test_check_device_format: Windows rejects
+            // D3DRTYPE_VERTEXBUFFER and D3DRTYPE_INDEXBUFFER with D3DERR_INVALIDCALL.
+            return D3DERR_INVALIDCALL;
         }
         _ => return D3DERR_INVALIDCALL,
     };
@@ -3830,7 +4368,12 @@ fn check_format(
     let Some(c) = format_caps(format, webgpu) else {
         return D3DERR_NOTAVAILABLE;
     };
-    // A plain surface (no usage) only needs to be blittable: any known format.
+    // Depth-stencil formats are not supported as plain surfaces without D3DUSAGE_DEPTHSTENCIL
+    // (Wine: dlls/d3d9/tests/device.c & dlls/d3d8/tests/device.c test_resource_format).
+    if rtype == SURFACE && !ds && c.depth_stencil {
+        return D3DERR_NOTAVAILABLE;
+    }
+    // A plain surface (no usage) only needs to be blittable: any non-depth known format.
     let need = [
         (sampled, c.texture),
         (rt, c.render_target),
@@ -3886,6 +4429,63 @@ fn check_format(
         return D3DOK_NOAUTOGEN;
     }
     S_OK
+}
+
+/// IDirect3D9::CheckDeviceFormatConversion: same-format conversion succeeds; cross-format
+/// conversion follows Wine's rule (refuse depth sources, sources without blit support, and
+/// destinations without a red channel), plus the `R32F -> R16F` exception checked by Wine's
+/// `dlls/d3d9/tests/visual.c test_format_conversion`.
+// Wine: dlls/d3d9/directx.c d3d9_CheckDeviceFormatConversion,
+// dlls/wined3d/directx.c wined3d_check_device_format_conversion,
+// dlls/d3d9/tests/visual.c test_format_conversion
+fn check_format_conversion(adapter: u32, src_format: u32, dst_format: u32) -> u32 {
+    use format::fmt::*;
+    if adapter != 0 {
+        return D3DERR_INVALIDCALL;
+    }
+    if src_format == dst_format {
+        return S_OK;
+    }
+    // Wine: dlls/d3d9/tests/visual.c test_format_conversion expects R32F -> R16F refused.
+    if src_format == R32F && dst_format == R16F {
+        return D3DERR_NOTAVAILABLE;
+    }
+    const YUY2: u32 = fourcc(b"YUY2");
+    const UYVY: u32 = fourcc(b"UYVY");
+    const R8G8_B8G8: u32 = fourcc(b"RGBG");
+    const G8R8_G8B8: u32 = fourcc(b"GRGB");
+    let src_ok = matches!(src_format, YUY2 | UYVY | R8G8_B8G8 | G8R8_G8B8)
+        || format::gl_format(src_format).is_some_and(|f| !f.depth);
+    let dst_ok = matches!(
+        dst_format,
+        R8G8B8
+            | A8R8G8B8
+            | X8R8G8B8
+            | R5G6B5
+            | X1R5G5B5
+            | A1R5G5B5
+            | A4R4G4B4
+            | R3G3B2
+            | A8R3G3B2
+            | X4R4G4B4
+            | A2B10G10R10
+            | A8B8G8R8
+            | X8B8G8R8
+            | G16R16
+            | A2R10G10B10
+            | A16B16G16R16
+            | R16F
+            | G16R16F
+            | A16B16G16R16F
+            | R32F
+            | G32R32F
+            | A32B32G32R32F
+    );
+    if src_ok && dst_ok {
+        S_OK
+    } else {
+        D3DERR_NOTAVAILABLE
+    }
 }
 
 /// D3DPRASTERCAPS_WFOG.
@@ -4505,17 +5105,19 @@ pub mod IDirect3D9 {
     }
 
     /// HRESULT (UINT Adapter; D3DDEVTYPE DeviceType; D3DFORMAT SourceFormat; D3DFORMAT TargetFormat)
+    // Wine: dlls/d3d9/directx.c d3d9_CheckDeviceFormatConversion,
+    // dlls/wined3d/directx.c wined3d_check_device_format_conversion
     #[win32_derive::dllexport]
     pub fn CheckDeviceFormatConversion(
         _ctx: &mut Context,
         _this: u32,
-        _Adapter: u32,
+        Adapter: u32,
         _DeviceType: u32,
-        _SourceFormat: u32,
-        _TargetFormat: u32,
+        SourceFormat: u32,
+        TargetFormat: u32,
     ) -> u32 {
         note("IDirect3D9::CheckDeviceFormatConversion");
-        S_OK
+        check_format_conversion(Adapter, SourceFormat, TargetFormat)
     }
 
     /// HRESULT (UINT Adapter; D3DDEVTYPE DeviceType; D3DCAPS9* pCaps)
@@ -4673,6 +5275,8 @@ pub mod IDirect3D9 {
         // calloc'd: dlls/wined3d/adapter_gl.c adapter_gl_create_device; softwareVertexProcessing).
         state.software_vp = false;
         state.device = device;
+        state.device_gen = state.device_gen.wrapping_add(1);
+        let dev_gen = state.device_gen;
         state.legacy_lighting = false; // a d3d8/d3d9 device (d3d6 and d3dim set their own)
         state.present_params = pp;
         state.creation = [Adapter, DeviceType, hFocusWindow, BehaviorFlags];
@@ -4687,6 +5291,7 @@ pub mod IDirect3D9 {
         for o in backbuffers.into_iter().chain([depth, swapchain]) {
             if let Some(o) = state.objects.get_mut(&o) {
                 o.owner = device;
+                o.owner_gen = dev_gen;
             }
         }
         state.cursor_visible = false;
@@ -5014,14 +5619,9 @@ pub mod IDirect3DDevice9 {
         }
         let valid = {
             let st = lock();
-            let (mode_w, mode_h) = if st.present_params[8] == 0
-                && st.present_params[0] != 0
-                && st.present_params[1] != 0
-            {
-                (st.present_params[0], st.present_params[1])
-            } else {
-                DESKTOP
-            };
+            // Compare against GetAdapterDisplayMode's mode (DESKTOP, since fullscreen doesn't
+            // resize the adapter mode; Wine: dlls/d3d9/tests/device.c test_cursor).
+            let (mode_w, mode_h) = DESKTOP;
             st.objects.get(&_pCursorBitmap).is_some_and(|o| {
                 o.format == D3DFMT_A8R8G8B8
                     && o.width.is_power_of_two()
@@ -5265,6 +5865,25 @@ pub mod IDirect3DDevice9 {
             let depth = create_implicit(ctx, Kind::Surface, ds);
             lock().auto_depth = depth;
         }
+        let need_bbs = {
+            let st = lock();
+            st.objects
+                .get(&st.swapchain)
+                .map_or(0, |o| (pp[3] as usize).saturating_sub(o.children.len()))
+        };
+        let mut added_bbs = Vec::with_capacity(need_bbs);
+        for _ in 0..need_bbs {
+            let mut bb = surface(
+                pp[0],
+                pp[1],
+                pp[2],
+                D3DUSAGE_RENDERTARGET,
+                D3DPOOL_DEFAULT,
+                0,
+            );
+            bb.unlockable = pp[11] & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER == 0;
+            added_bbs.push(create_implicit(ctx, Kind::Surface, bb));
+        }
         // The device window: the new hDeviceWindow, else the focus window (Wine:
         // dlls/wined3d/device.c wined3d_device_reset, device_window ? : focus_window).
         let focus = lock().creation[2];
@@ -5274,6 +5893,30 @@ pub mod IDirect3DDevice9 {
         }
         crate::user32::set_device_fullscreen(this, pp[8] == 0);
         let mut state = lock();
+        let dev = state.device;
+        let dev_gen = state.device_gen;
+        for &bb in &added_bbs {
+            if let Some(o) = state.objects.get_mut(&bb) {
+                o.owner = dev;
+                o.owner_gen = dev_gen;
+            }
+        }
+        let mut dropped_bbs = Vec::new();
+        let swapchain = state.swapchain;
+        if let Some(sc) = state.objects.get_mut(&swapchain) {
+            sc.children.extend_from_slice(&added_bbs);
+            while sc.children.len() > pp[3] as usize {
+                if let Some(extra) = sc.children.pop() {
+                    dropped_bbs.push(extra);
+                }
+            }
+        }
+        for &extra in &dropped_bbs {
+            if let Some(o) = state.objects.get_mut(&extra) {
+                o.implicit = false;
+                o.detached = true;
+            }
+        }
         state.present_params = pp;
         // Wine: device.c d3d9_device_reset: a block being recorded is dropped (state blocks the
         // program holds are kept, with what they hold; a lost device leaves them as they are:
@@ -5298,17 +5941,24 @@ pub mod IDirect3DDevice9 {
             o.detached = true;
         }
         let bound = bindings(&state);
-        // The back buffer and the automatic depth buffer take the new size: their GL storage
+        // All back buffers and the automatic depth buffer take the new size: their GL storage
         // is made again at next use, their guest memory at next lock.
         let mut old = Vec::new();
-        for (surface, format, unlockable) in [
-            (
-                state.backbuffer,
-                pp[2],
-                pp[11] & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER == 0,
-            ),
-            (state.auto_depth, pp[10], !depth_format_lockable(pp[10])),
-        ] {
+        let bbs: Vec<u32> = state
+            .objects
+            .get(&swapchain)
+            .map(|o| o.children.clone())
+            .unwrap_or_else(|| vec![state.backbuffer]);
+        let bb_unlockable = pp[11] & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER == 0;
+        for (surface, format, unlockable) in bbs
+            .into_iter()
+            .map(|bb| (bb, pp[2], bb_unlockable))
+            .chain(std::iter::once((
+                state.auto_depth,
+                pp[10],
+                !depth_format_lockable(pp[10]),
+            )))
+        {
             if let Some(o) = state.objects.get_mut(&surface) {
                 o.width = pp[0];
                 o.height = pp[1];
@@ -5336,12 +5986,17 @@ pub mod IDirect3DDevice9 {
         for o in recording.map(|b| b.held()).unwrap_or_default() {
             bind_unref(ctx, o);
         }
-        let unheld = lock()
-            .objects
-            .get(&dropped_depth)
-            .is_some_and(|o| o.refs == 0 && o.binds == 0);
-        if unheld {
-            free(ctx, dropped_depth);
+        for dropped in dropped_bbs
+            .into_iter()
+            .chain(std::iter::once(dropped_depth))
+        {
+            let unheld = lock()
+                .objects
+                .get(&dropped)
+                .is_some_and(|o| o.refs == 0 && o.binds == 0);
+            if unheld {
+                free(ctx, dropped);
+            }
         }
         S_OK
     }
@@ -5387,7 +6042,9 @@ pub mod IDirect3DDevice9 {
         st.chain_presents = 0;
         if !chained {
             let bb = st.backbuffer;
+            let chain = st.swapchain;
             let frame = backend::present(ctx, &mut st, bb);
+            rotate_swapchain(ctx, &mut st, chain);
             let (device, interval, hz) = (st.device, st.present_params[13], st.present_params[12]);
             drop(st);
             pacing::before_show(ctx, device, interval, hz);
@@ -5538,7 +6195,7 @@ pub mod IDirect3DDevice9 {
         {
             return D3DERR_INVALIDCALL;
         }
-        if !image_fits(Format, Width, Height, 1) {
+        if !miptree_fits(Format, Width, Height, Levels, Usage, 1) {
             log::warn!("d3d9: CreateTexture: a size beyond memory");
             return D3DERR_INVALIDCALL;
         }
@@ -5677,7 +6334,7 @@ pub mod IDirect3DDevice9 {
         {
             return D3DERR_INVALIDCALL;
         }
-        if !image_fits(Format, EdgeLength, EdgeLength, 1) {
+        if !miptree_fits(Format, EdgeLength, EdgeLength, Levels, Usage, 6) {
             log::warn!("d3d9: CreateCubeTexture: a size beyond memory");
             return D3DERR_INVALIDCALL;
         }
@@ -5983,7 +6640,7 @@ pub mod IDirect3DDevice9 {
         else {
             return D3DERR_INVALIDCALL;
         };
-        if so.format != dobj.format {
+        if so.format != dobj.format || so.locks != 0 || dobj.locks != 0 {
             return D3DERR_INVALIDCALL;
         }
         let rect = (src_rect != 0).then(|| ctx.memory.read::<[i32; 4]>(src_rect));
@@ -5997,6 +6654,17 @@ pub mod IDirect3DDevice9 {
         ) else {
             return D3DERR_INVALIDCALL;
         };
+        // If a prior StretchRect wrote to `dst_surface` on the GPU and this is a partial
+        // update, read back first so untouched pixels keep the StretchRect contents.
+        let full_overwrite =
+            rect.is_none() && point.is_none() && so.width == dobj.width && so.height == dobj.height;
+        if dobj.gl_written && !full_overwrite {
+            let mut st = lock();
+            backend::read_back(ctx, &mut st, dst_surface, dst_surface);
+            if let Some(o) = st.objects.get_mut(&dst_surface) {
+                o.gl_written = false;
+            }
+        }
         // (Rows within the surfaces' own heap blocks: a range outside the guest memory is a bug
         // of ours, failed as Wine fails a copy it can't make.)
         for (src_off, dst_off, len) in copy {
@@ -6010,6 +6678,7 @@ pub mod IDirect3DDevice9 {
         }
         let mut st = lock();
         if let Some(o) = st.objects.get_mut(&dst_surface) {
+            o.gl_written = false;
             mark_dirty(o);
         }
         flag_autogen(&mut st, dst_surface);
@@ -6268,11 +6937,23 @@ pub mod IDirect3DDevice9 {
             );
         }
         let mut st = lock();
-        // Wine: dlls/d3d9/device.c d3d9_device_StretchRect: both surfaces must be in
-        // D3DPOOL_DEFAULT; allowed (src, dst) combinations are RT->RT, Plain->Plain, Plain->RT,
-        // Texture->RT (D3DDEVCAPS2_CAN_STRETCHRECT_FROM_TEXTURES), and whole-surface DS->DS
-        // outside BeginScene/EndScene.
-        let valid = {
+        // Wine: dlls/d3d9/device.c d3d9_device_StretchRect, dlls/d3d9/tests/visual.c
+        // stretchrect_test: filter must be NONE/POINT/LINEAR; rects must be non-empty and
+        // within bounds (no flipped rects); both surfaces must be in D3DPOOL_DEFAULT; allowed
+        // (src, dst) combinations are RT->RT, same-size Plain->Plain, Plain->RT, Texture->RT,
+        // and whole-surface DS->DS outside BeginScene/EndScene.
+        let valid = if !matches!(filter, 0 | 1 | 2) {
+            false
+        } else {
+            let rect_ok = |r: Option<[i32; 4]>, w: u32, h: u32| {
+                r.is_none_or(|[l, t, rr, b]| {
+                    l >= 0 && t >= 0 && l < rr && t < b && rr <= w as i32 && b <= h as i32
+                })
+            };
+            let rect_size = |r: Option<[i32; 4]>, w: u32, h: u32| match r {
+                Some([l, t, rr, b]) => (rr.saturating_sub(l), b.saturating_sub(t)),
+                None => (w as i32, h as i32),
+            };
             let classify = |o: &Object| -> u8 {
                 if o.usage & D3DUSAGE_RENDERTARGET != 0 {
                     1
@@ -6286,10 +6967,17 @@ pub mod IDirect3DDevice9 {
             };
             match (st.objects.get(&src_surface), st.objects.get(&dst_surface)) {
                 (Some(so), Some(dobj))
-                    if so.pool == D3DPOOL_DEFAULT && dobj.pool == D3DPOOL_DEFAULT =>
+                    if so.pool == D3DPOOL_DEFAULT
+                        && dobj.pool == D3DPOOL_DEFAULT
+                        && rect_ok(sr, so.width, so.height)
+                        && rect_ok(dr, dobj.width, dobj.height) =>
                 {
                     match (classify(so), classify(dobj)) {
-                        (1, 1) | (4, 4) | (4, 1) | (3, 1) => true,
+                        (1, 1) | (4, 1) | (3, 1) => true,
+                        (4, 4) => {
+                            rect_size(sr, so.width, so.height)
+                                == rect_size(dr, dobj.width, dobj.height)
+                        }
                         (2, 2) => {
                             let full = |r: Option<[i32; 4]>, w: u32, h: u32| {
                                 r.is_none_or(|[l, t, rr, b]| {
@@ -6297,6 +6985,7 @@ pub mod IDirect3DDevice9 {
                                 })
                             };
                             !st.in_scene
+                                && so.format == dobj.format
                                 && so.width == dobj.width
                                 && so.height == dobj.height
                                 && full(sr, so.width, so.height)
@@ -6312,6 +7001,13 @@ pub mod IDirect3DDevice9 {
             return D3DERR_INVALIDCALL;
         }
         backend::stretch_rect(ctx, &mut st, src_surface, sr, dst_surface, dr, filter);
+        if let Some(o) = st.objects.get_mut(&dst_surface) {
+            o.gl_written = true;
+            if o.usage & D3DUSAGE_DEPTHSTENCIL != 0 {
+                o.depth_gpu_dirty = true;
+            }
+            o.dirty = false;
+        }
         flag_autogen(&mut st, dst_surface);
         backend::dump_surface(ctx, &mut st, dst_surface, "stretch");
         S_OK
@@ -6368,9 +7064,8 @@ pub mod IDirect3DDevice9 {
                 d
             } {
                 match fill_value(o.format, color) {
-                    Some((bytes, v)) => {
+                    Some((bytes, le)) => {
                         let (pitch, _) = image_size(o.format, o.width, o.height);
-                        let le = v.to_le_bytes();
                         let px = le.get(..bytes as usize).unwrap_or(&le);
                         let [l, t, rr, b] = r.unwrap_or([0, 0, o.width as i32, o.height as i32]);
                         let (x0, x1) = (l.max(0) as u32, (rr.max(0) as u32).min(o.width));
@@ -6387,7 +7082,7 @@ pub mod IDirect3DDevice9 {
                     }
                     None => crate::faked::faked!(
                         "d3d9",
-                        "ColorFill: an offscreen surface of this format (block, float or depth) left unfilled"
+                        "ColorFill: an offscreen surface of this format (block or depth) left unfilled"
                     ),
                 }
                 if let Some(o) = st.objects.get_mut(&surface) {
@@ -6423,7 +7118,9 @@ pub mod IDirect3DDevice9 {
         if pSharedHandle != 0 {
             return E_NOTIMPL;
         }
-        if Pool == D3DPOOL_MANAGED
+        if Width == 0
+            || Height == 0
+            || Pool == D3DPOOL_MANAGED
             || !texture_format_valid(D3DRTYPE_SURFACE, Width, Height, 0, Format, Pool)
         {
             return D3DERR_INVALIDCALL;
@@ -6648,6 +7345,14 @@ pub mod IDirect3DDevice9 {
             return D3DERR_INVALIDCALL;
         }
         backend::clear(ctx, &mut st, &r, flags, color, z, stencil);
+        if flags & (D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL) != 0 {
+            let ds = st.depth_stencil;
+            if st.objects.get(&ds).is_some_and(|o| !o.depth_gpu_dirty)
+                && let Some(o) = st.objects.get_mut(&ds)
+            {
+                o.depth_gpu_dirty = true;
+            }
+        }
         flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "clear");
@@ -6873,12 +7578,6 @@ pub mod IDirect3DDevice9 {
                     *d = p;
                 }
             }
-        }
-        if !backend::webgpu() {
-            crate::faked::faked!(
-                "d3d9",
-                "SetClipPlane: user clip planes not applied (GL backend)"
-            );
         }
         S_OK
     }
@@ -7309,6 +8008,14 @@ pub mod IDirect3DDevice9 {
         }
         let mut st = lock();
         st.palettes.insert(palette_idx, e);
+        let next_ver = st
+            .palette_versions
+            .get(&palette_idx)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1)
+            .max(1);
+        st.palette_versions.insert(palette_idx, next_ver);
         if st.current_palette == palette_idx {
             backend::set_palette(&e);
         }
@@ -7340,10 +8047,14 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT PaletteNumber)
+    // Wine: dlls/d3d9/device.c d3d9_device_SetCurrentTexturePalette
     #[win32_derive::dllexport]
     pub fn SetCurrentTexturePalette(_ctx: &mut Context, _this: u32, PaletteNumber: u32) -> u32 {
         note("IDirect3DDevice9::SetCurrentTexturePalette");
         let mut st = lock();
+        if st.current_palette == PaletteNumber {
+            return S_OK;
+        }
         st.current_palette = PaletteNumber;
         if let Some(e) = st.palettes.get(&PaletteNumber) {
             backend::set_palette(e);
@@ -7470,17 +8181,44 @@ pub mod IDirect3DDevice9 {
         }
     }
 
-    /// Unbind stream 0's vertex buffer and offset while preserving its stride (as Windows does
-    /// on DrawPrimitiveUP/DrawIndexedPrimitiveUP; Wine: d3d9/tests/device.c:3176-3178).
-    fn clear_stream0_vb(st: &mut State) -> u32 {
+    /// Clear stream 0's vertex buffer and offset. On a succeeded UP draw, Direct3D also zeroes
+    /// stream 0's stride; on a failed UP draw (missing vdecl), stride is preserved
+    /// (Wine: dlls/d3d9/tests/device.c test_null_stream_source).
+    fn clear_stream0_vb(st: &mut State, clear_stride: bool) -> u32 {
         if let Some(s) = st.streams.get_mut(&0) {
             let old = s.0;
             s.0 = 0;
             s.1 = 0;
+            if clear_stride {
+                s.2 = 0;
+            }
             old
         } else {
             0
         }
+    }
+
+    fn record_draw(st: &mut State) {
+        st.draws = st.draws.saturating_add(1);
+        let ds = st.depth_stencil;
+        if ds != 0
+            && st.objects.get(&ds).is_some_and(|o| !o.depth_gpu_dirty)
+            && let Some(o) = st.objects.get_mut(&ds)
+        {
+            o.depth_gpu_dirty = true;
+        }
+        // Synthetic occlusion sample estimate (real GPU occlusion queries are tracked as a
+        // separate ticket).
+        let (w, h) = if st.viewport[2] != 0 && st.viewport[3] != 0 {
+            (st.viewport[2], st.viewport[3])
+        } else if let Some(rt) = st.objects.get(&st.render_targets[0]) {
+            (rt.width, rt.height)
+        } else {
+            DESKTOP
+        };
+        st.draw_samples = st
+            .draw_samples
+            .saturating_add(u64::from(w).saturating_mul(u64::from(h)));
     }
 
     /// Validate shader stage, version, and constant register bounds for CreateVertexShader and
@@ -7572,7 +8310,7 @@ pub mod IDirect3DDevice9 {
         if missing_vdecl(&st) {
             return D3DERR_INVALIDCALL;
         }
-        st.draws += 1;
+        record_draw(&mut st);
         let d = backend::Draw {
             prim: PrimitiveType,
             count: PrimitiveCount,
@@ -7608,10 +8346,15 @@ pub mod IDirect3DDevice9 {
             return D3DERR_INVALIDCALL;
         }
         let mut st = lock();
-        if missing_vdecl(&st) || st.indices == 0 {
+        if missing_vdecl(&st) {
             return D3DERR_INVALIDCALL;
         }
-        st.draws += 1;
+        // Wine: dlls/d3d9/tests/device.c test_null_stream_source: with a valid vertex declaration
+        // and a NULL index buffer, DrawIndexedPrimitive succeeds as a no-op on Windows.
+        if st.indices == 0 {
+            return S_OK;
+        }
+        record_draw(&mut st);
         let d = backend::Draw {
             prim: PrimitiveType,
             count: primCount,
@@ -7646,12 +8389,12 @@ pub mod IDirect3DDevice9 {
         }
         let mut st = lock();
         if missing_vdecl(&st) {
-            let old = clear_stream0_vb(&mut st);
+            let old = clear_stream0_vb(&mut st, false);
             drop(st);
             rebind(ctx, old, 0);
             return D3DERR_INVALIDCALL;
         }
-        st.draws += 1;
+        record_draw(&mut st);
         let d = backend::Draw {
             prim: primitive_type,
             count: primitive_count,
@@ -7665,8 +8408,8 @@ pub mod IDirect3DDevice9 {
         flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "draw");
-        // As in Direct3D, the UP call unbinds stream 0's vertex buffer while preserving stride.
-        let old = clear_stream0_vb(&mut st);
+        // On a succeeded UP draw, Direct3D unbinds stream 0's VB and zeroes its offset & stride.
+        let old = clear_stream0_vb(&mut st, true);
         drop(st);
         rebind(ctx, old, 0);
         S_OK
@@ -7694,14 +8437,17 @@ pub mod IDirect3DDevice9 {
         }
         let mut st = lock();
         if missing_vdecl(&st) {
-            let old = [clear_stream0_vb(&mut st), std::mem::take(&mut st.indices)];
+            let old = [
+                clear_stream0_vb(&mut st, false),
+                std::mem::take(&mut st.indices),
+            ];
             drop(st);
             for o in old {
                 rebind(ctx, o, 0);
             }
             return D3DERR_INVALIDCALL;
         }
-        st.draws += 1;
+        record_draw(&mut st);
         let d = backend::Draw {
             prim: primitive_type,
             count: primitive_count,
@@ -7715,7 +8461,10 @@ pub mod IDirect3DDevice9 {
         flag_autogen_rts(&mut st);
         let rt = st.render_targets[0];
         backend::dump_surface(ctx, &mut st, rt, "draw");
-        let old = [clear_stream0_vb(&mut st), std::mem::take(&mut st.indices)];
+        let old = [
+            clear_stream0_vb(&mut st, true),
+            std::mem::take(&mut st.indices),
+        ];
         drop(st);
         for o in old {
             rebind(ctx, o, 0);
@@ -7724,36 +8473,40 @@ pub mod IDirect3DDevice9 {
     }
 
     /// HRESULT (UINT SrcStartIndex; UINT DestIndex; UINT VertexCount; IDirect3DVertexBuffer9* pDestBuffer; IDirect3DVertexDeclaration9* pVertexDecl; DWORD Flags)
+    // Wine: dlls/d3d9/device.c d3d9_device_ProcessVertices, dlls/wined3d/device.c
+    // wined3d_device_process_vertices / process_vertices_strided
     #[win32_derive::dllexport]
     pub fn ProcessVertices(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         _this: u32,
-        _SrcStartIndex: u32,
-        _DestIndex: u32,
-        _VertexCount: u32,
-        _pDestBuffer: u32,
-        _pVertexDecl: u32,
-        _Flags: u32,
+        SrcStartIndex: u32,
+        DestIndex: u32,
+        VertexCount: u32,
+        pDestBuffer: u32,
+        pVertexDecl: u32,
+        Flags: u32,
     ) -> u32 {
         note("IDirect3DDevice9::ProcessVertices");
         if super::tracing() {
             log::info!(
                 "trace IDirect3DDevice9::ProcessVertices SrcStartIndex={:#x} DestIndex={:#x} VertexCount={:#x} pDestBuffer={:#x} pVertexDecl={:#x} Flags={:#x}",
-                _SrcStartIndex,
-                _DestIndex,
-                _VertexCount,
-                _pDestBuffer,
-                _pVertexDecl,
-                _Flags
+                SrcStartIndex,
+                DestIndex,
+                VertexCount,
+                pDestBuffer,
+                pVertexDecl,
+                Flags
             );
         }
-        // Wine: dlls/d3d9/device.c d3d9_device_ProcessVertices transforms the vertices in
-        // software (wined3d_device_process_vertices); nothing here does.
-        crate::faked::faked!(
-            "d3d9",
-            "ProcessVertices: E_NOTIMPL, no software vertex processing (Wine transforms them)"
-        );
-        E_NOTIMPL
+        process_vertices(
+            ctx,
+            SrcStartIndex,
+            DestIndex,
+            VertexCount,
+            pDestBuffer,
+            pVertexDecl,
+            Flags,
+        )
     }
 
     /// HRESULT (const D3DVERTEXELEMENT9 *elements; IDirect3DVertexDeclaration9 **declaration)
@@ -8767,6 +9520,7 @@ pub mod IDirect3DSwapChain9 {
         };
         st.chain_presents = 1;
         let frame = backend::present(ctx, &mut st, bb);
+        rotate_swapchain(ctx, &mut st, this);
         let (device, interval, hz) = (st.device, st.present_params[13], st.present_params[12]);
         drop(st);
         pacing::before_show(ctx, device, interval, hz);
@@ -10123,7 +10877,22 @@ pub mod IDirect3DCubeTexture9 {
         // Wine: dlls/d3d9/texture.c d3d9_texture_cube_UnlockRect (an invalid face or level:
         // D3DERR_INVALIDCALL; else the surface's UnlockRect)
         match super::level(this, FaceType, Level) {
-            Some(s) => super::unlock_rect_hr(s),
+            Some(s) => {
+                let hr = super::unlock_rect_hr(s);
+                if hr == S_OK {
+                    return S_OK;
+                }
+                // Wine: dlls/d3d9/tests/device.c test_lockrect_invalid: D3D9 returns D3D_OK when
+                // unlocking an already-unlocked lockable cube texture via IDirect3DCubeTexture9,
+                // whereas D3D8 (dlls/d3d8/tests/device.c:5954) returns D3DERR_INVALIDCALL.
+                let st = lock();
+                let lockable = st.objects.get(&s).is_some_and(|o| !o.unlockable);
+                if !st.d3d8 && lockable {
+                    S_OK
+                } else {
+                    D3DERR_INVALIDCALL
+                }
+            }
             None => D3DERR_INVALIDCALL,
         }
     }
@@ -10804,16 +11573,26 @@ pub mod IDirect3DQuery9 {
         const D3DISSUE_BEGIN: u32 = 2;
         let mut st = lock();
         let draws = st.draws;
+        let samples = st.draw_samples;
         let occlusion = st.objects.get(&this).is_some_and(|o| o.format == 9);
-        let q = st.queries.entry(this).or_insert((draws, None));
+        let q = st.queries.entry(this).or_insert((draws, samples, None));
         if dwIssueFlags & D3DISSUE_BEGIN != 0 {
             // Building until its END: the last result is gone (wined3d's QUERY_BUILDING).
             q.0 = draws;
-            q.1 = None;
+            q.1 = samples;
+            q.2 = None;
         }
         if dwIssueFlags & D3DISSUE_END != 0 {
             let value = if !occlusion {
                 1
+            } else if samples > q.1 {
+                // Hardware occlusion queries (GL ARB_occlusion_query / WebGPU occlusionQuerySet)
+                // are tracked as a separate ticket.
+                crate::faked::faked!(
+                    "d3d9",
+                    "occlusion query: viewport area per draw instead of hardware sample count"
+                );
+                samples.saturating_sub(q.1)
             } else if draws > q.0 {
                 crate::faked::faked!(
                     "d3d9",
@@ -10823,7 +11602,7 @@ pub mod IDirect3DQuery9 {
             } else {
                 0
             };
-            q.1 = Some(value);
+            q.2 = Some(value);
         }
         S_OK
     }
@@ -10848,7 +11627,7 @@ pub mod IDirect3DQuery9 {
         // dwSize was); the memcpy into a buffer outside the memory faults (guest::bad_pointer,
         // D3DERR_INVALIDCALL).
         // Begun and not yet ended: building, S_FALSE (wined3d_query_get_data's QUERY_BUILDING).
-        let issued = lock().queries.get(&this).map(|q| q.1);
+        let issued = lock().queries.get(&this).map(|q| q.2);
         if issued == Some(None) {
             return S_FALSE;
         }
@@ -10869,7 +11648,7 @@ pub mod IDirect3DQuery9 {
         };
         if pData != 0 && dwSize != 0 {
             let mut out = [0u8; 24];
-            for (d, s) in out.iter_mut().zip(u32::to_le_bytes(value)) {
+            for (d, s) in out.iter_mut().zip(u64::to_le_bytes(value)) {
                 *d = s;
             }
             // wined3d keeps an occlusion count as 64 bits and copies min(size, 8) bytes of it
@@ -10916,12 +11695,463 @@ mod fog_source_tests;
 mod stateblock_tests;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests_canvas_frames;
+/// Byte size of a `D3DDECLTYPE` element (for software vertex processing strides/copies).
+fn decl_elem_bytes(ty: u8) -> u32 {
+    match ty {
+        0 => 4,                    // FLOAT1
+        1 => 8,                    // FLOAT2
+        2 => 12,                   // FLOAT3
+        3 => 16,                   // FLOAT4
+        4..=6 => 4,                // D3DCOLOR, UBYTE4, SHORT2
+        7 | 10 | 12 | 16 => 8,     // SHORT4, SHORT4N, USHORT4N, FLOAT16_4
+        8 | 9 | 11 | 13..=15 => 4, // UBYTE4N, SHORT2N, USHORT2N, UDEC3, DEC3N, FLOAT16_2
+        _ => 0,
+    }
+}
+
+// provenance: wine-port dlls/wined3d/device.c process_vertices_strided (LGPL-2.1-or-later)
+/// Clip-space guard test and viewport transform for software `ProcessVertices`.
+#[allow(clippy::too_many_arguments)]
+fn clip_and_viewport_vertex(
+    clip: [f32; 4],
+    do_clip: bool,
+    vx: f32,
+    vy: f32,
+    vw: f32,
+    vh: f32,
+    min_z: f32,
+    max_z: f32,
+) -> (f32, f32, f32, f32) {
+    const EPS: f32 = 1e-6;
+    let [x, y, z, w] = clip;
+    let unclipped = !do_clip
+        || (-w - EPS < x
+            && x <= w + EPS
+            && -w - EPS < y
+            && y <= w + EPS
+            && -EPS < z
+            && z <= w + EPS
+            && w > EPS);
+    if unclipped && w != 0.0 {
+        let inv_w = 1.0 / w;
+        (
+            (x * inv_w) * (vw * 0.5) + (vw * 0.5) + vx,
+            -(y * inv_w) * (vh * 0.5) + (vh * 0.5) + vy,
+            (z * inv_w) * (max_z - min_z) + min_z,
+            inv_w,
+        )
+    } else {
+        ((x + w) * 0.5, (y + w) * 0.5, z, w)
+    }
+}
+
+// provenance: wine-informed dlls/wined3d/device.c process_vertices_strided
+/// Software fixed-function vertex processing into a destination vertex buffer.
+// Wine: dlls/d3d9/device.c d3d9_device_ProcessVertices, dlls/wined3d/device.c
+// wined3d_device_process_vertices / process_vertices_strided
+fn process_vertices(
+    ctx: &mut Context,
+    src_start: u32,
+    dst_index: u32,
+    vertex_count: u32,
+    dst_buf: u32,
+    vdecl: u32,
+    flags: u32,
+) -> u32 {
+    use glbackend::{Element, mat_mul, rs, transform4};
+    use shader::usage;
+
+    const D3DPV_DONOTCOPYDATA: u32 = 1;
+    if dst_buf == 0 {
+        return D3DERR_INVALIDCALL;
+    }
+
+    // Snapshot destination/source layouts and pipeline state before touching guest memory.
+    let (
+        dst_elems,
+        dst_stride,
+        dst_size,
+        src_elems,
+        streams,
+        viewport,
+        mvp_mats,
+        blends,
+        do_clip,
+        lighting,
+        point_size_bits,
+        vs_bound,
+    ) = {
+        let st = lock();
+        let Some(dst_obj) = st
+            .objects
+            .get(&dst_buf)
+            .filter(|o| o.kind == Some(Kind::VertexBuffer))
+        else {
+            return D3DERR_INVALIDCALL;
+        };
+        let (dst_elems, dst_stride) = if vdecl != 0 {
+            let Some(decl_obj) = st
+                .objects
+                .get(&vdecl)
+                .filter(|o| o.kind == Some(Kind::VertexDeclaration))
+            else {
+                return D3DERR_INVALIDCALL;
+            };
+            let elems = glbackend::decl_elements(&decl_obj.blob);
+            let stride = elems
+                .iter()
+                .map(|e| e.offset.saturating_add(decl_elem_bytes(e.ty)))
+                .max()
+                .unwrap_or(0);
+            (elems, stride)
+        } else if dst_obj.format != 0 {
+            glbackend::fvf_elements(dst_obj.format)
+        } else {
+            return D3DERR_INVALIDCALL;
+        };
+        if dst_elems.is_empty() || dst_stride == 0 {
+            return D3DERR_INVALIDCALL;
+        }
+        let src_elems = match st.objects.get(&st.vertex_declaration) {
+            Some(o) if st.vertex_declaration != 0 && st.use_decl => {
+                glbackend::decl_elements(&o.blob)
+            }
+            _ => glbackend::fvf_elements(st.fvf).0,
+        };
+        let streams = st.streams.clone();
+        let viewport = st.viewport;
+        let world0 = st.transforms.get(&256).copied().unwrap_or(IDENTITY);
+        let view = st.transforms.get(&2).copied().unwrap_or(IDENTITY);
+        let proj = st.transforms.get(&3).copied().unwrap_or(IDENTITY);
+        let vp_mat = mat_mul(&view, &proj);
+        let blends = match st.render_states.get(rs::VERTEXBLEND).copied().unwrap_or(0) {
+            1 => 1usize,
+            2 => 2,
+            3 => 3,
+            _ => 0,
+        };
+        let mut mvp_mats = [IDENTITY; 4];
+        mvp_mats[0] = mat_mul(&world0, &vp_mat);
+        for (i, slot) in mvp_mats.iter_mut().enumerate().skip(1).take(blends) {
+            let w = st
+                .transforms
+                .get(&256u32.wrapping_add(i as u32))
+                .copied()
+                .unwrap_or(IDENTITY);
+            *slot = mat_mul(&w, &vp_mat);
+        }
+        let do_clip = st.render_states.get(rs::CLIPPING).copied().unwrap_or(1) != 0;
+        let lighting = st.render_states.get(rs::LIGHTING).copied().unwrap_or(0) != 0;
+        let point_size_bits = st
+            .render_states
+            .get(rs::POINTSIZE)
+            .copied()
+            .unwrap_or(1.0f32.to_bits());
+        let vs_bound = st.vertex_shader != 0
+            && st
+                .objects
+                .get(&st.vertex_shader)
+                .is_some_and(|o| o.kind == Some(Kind::VertexShader) && !o.blob.is_empty());
+        (
+            dst_elems,
+            dst_stride,
+            dst_obj.size,
+            src_elems,
+            streams,
+            viewport,
+            mvp_mats,
+            blends,
+            do_clip,
+            lighting,
+            point_size_bits,
+            vs_bound,
+        )
+    };
+
+    if vertex_count == 0 {
+        return S_OK;
+    }
+
+    let Some(dst_byte_off) = dst_index.checked_mul(dst_stride) else {
+        return D3DERR_INVALIDCALL;
+    };
+    let Some(total_dst_bytes) = vertex_count.checked_mul(dst_stride) else {
+        return D3DERR_INVALIDCALL;
+    };
+    if dst_byte_off
+        .checked_add(total_dst_bytes)
+        .is_none_or(|end| end > dst_size)
+    {
+        return D3DERR_INVALIDCALL;
+    }
+
+    // Never write past a declared output element's byte size: refuse compact/non-standard output
+    // element types cleanly before writing any vertex bytes.
+    let copy_data_pre = flags & 1 == 0;
+    for de in &dst_elems {
+        let supported = match (de.usage, de.index) {
+            (usage::POSITIONT, 0) => de.ty == 3, // D3DDECLTYPE_FLOAT4 (16 bytes)
+            (usage::POSITION, 0) => matches!(de.ty, 2 | 3), // FLOAT3 (12) or FLOAT4 (16)
+            (usage::PSIZE, 0) if copy_data_pre => de.ty == 0, // FLOAT1 (4 bytes)
+            (usage::NORMAL, 0) if copy_data_pre => de.ty == 2, // FLOAT3 (12 bytes)
+            (usage::COLOR, 0 | 1) if copy_data_pre => de.ty == 4, // D3DCOLOR (4 bytes)
+            (usage::TEXCOORD, _) if copy_data_pre => decl_elem_bytes(de.ty) > 0,
+            _ => true,
+        };
+        if !supported {
+            crate::faked::faked!(
+                "d3d9",
+                "ProcessVertices: unsupported compact destination vertex element type refused"
+            );
+            return D3DERR_INVALIDCALL;
+        }
+    }
+
+    if vs_bound {
+        crate::faked::faked!(
+            "d3d9",
+            "ProcessVertices: programmable vertex shader ignored, using fixed-function transform"
+        );
+    }
+    if lighting && dst_elems.iter().any(|e| e.usage == usage::COLOR) {
+        crate::faked::faked!(
+            "d3d9",
+            "ProcessVertices: software FFP lighting not computed, copying source/material color"
+        );
+    }
+
+    // Resolve destination and referenced source VB guest pointers.
+    let Some((dst_base, _)) = object_data(ctx, dst_buf) else {
+        return D3DERR_INVALIDCALL;
+    };
+    let mut stream_mem: HashMap<u32, (u32, u32, u32, u32)> = HashMap::default();
+    for e in &src_elems {
+        if stream_mem.contains_key(&e.stream) {
+            continue;
+        }
+        if let Some(&(vb, offset, stride)) = streams.get(&e.stream)
+            && vb != 0
+            && let Some((base, o)) = object_data(ctx, vb)
+        {
+            stream_mem.insert(e.stream, (base, offset, stride, o.size));
+        }
+    }
+
+    let find_src = |u: u8, idx: u8| -> Option<Element> {
+        src_elems
+            .iter()
+            .copied()
+            .find(|e| e.usage == u && e.index == idx)
+    };
+    let src_pos = find_src(usage::POSITION, 0);
+    let src_post = find_src(usage::POSITIONT, 0);
+    let src_bw = find_src(usage::BLENDWEIGHT, 0);
+    if src_pos.is_none() && src_post.is_none() {
+        return D3DERR_INVALIDCALL;
+    }
+    if let Some(pe) = src_pos.or(src_post)
+        && !stream_mem.contains_key(&pe.stream)
+    {
+        return D3DERR_INVALIDCALL;
+    }
+
+    let read_elem = |ctx: &Context, e: Element, v_idx: u32, len: u32| -> Option<Vec<u8>> {
+        let &(base, s_off, stride, buf_size) = stream_mem.get(&e.stream)?;
+        let rel = s_off
+            .checked_add(v_idx.checked_mul(stride)?)?
+            .checked_add(e.offset)?;
+        if rel.checked_add(len).is_none_or(|end| end > buf_size) {
+            return None;
+        }
+        let addr = base.checked_add(rel)?;
+        crate::guest::bytes(&ctx.memory, addr, len as usize).map(|s| s.to_vec())
+    };
+    let read_f32 = |bytes: &[u8], i: usize| -> f32 {
+        let start = i.saturating_mul(4);
+        bytes
+            .get(start..start.saturating_add(4))
+            .and_then(|s| s.try_into().ok())
+            .map_or(0.0, f32::from_le_bytes)
+    };
+
+    let vx = viewport[0] as f32;
+    let vy = viewport[1] as f32;
+    let vw = viewport[2] as f32;
+    let vh = viewport[3] as f32;
+    let min_z = f32::from_bits(viewport[4]);
+    let max_z = f32::from_bits(viewport[5]);
+    let copy_data = flags & D3DPV_DONOTCOPYDATA == 0;
+    for i in 0..vertex_count {
+        let Some(src_v) = src_start.checked_add(i) else {
+            return D3DERR_INVALIDCALL;
+        };
+        let (sx, sy, sz, rhw) = if let Some(pe) = src_pos {
+            let comps_bytes = if pe.ty == 3 { 16u32 } else { 12u32 };
+            let Some(pb) = read_elem(ctx, pe, src_v, comps_bytes) else {
+                return D3DERR_INVALIDCALL;
+            };
+            let p = [
+                read_f32(&pb, 0),
+                read_f32(&pb, 1),
+                read_f32(&pb, 2),
+                if comps_bytes == 16 {
+                    read_f32(&pb, 3)
+                } else {
+                    1.0
+                },
+            ];
+            let clip = if blends > 0 {
+                let mut bw = [0.0f32; 4];
+                if let Some(bwe) = src_bw {
+                    let bw_len = decl_elem_bytes(bwe.ty);
+                    if let Some(bb) = read_elem(ctx, bwe, src_v, bw_len) {
+                        if bwe.ty == 4
+                            && let [b0, b1, b2, b3, ..] = bb.as_slice()
+                        {
+                            // D3DCOLOR: B, G, R, A -> RGBA weights.
+                            bw = [
+                                *b2 as f32 / 255.0,
+                                *b1 as f32 / 255.0,
+                                *b0 as f32 / 255.0,
+                                *b3 as f32 / 255.0,
+                            ];
+                        } else {
+                            for (k, slot) in bw.iter_mut().take(blends).enumerate() {
+                                *slot = read_f32(&bb, k);
+                            }
+                        }
+                    }
+                }
+                let mut sum = 0.0f32;
+                for w in bw.iter().take(blends) {
+                    sum += *w;
+                }
+                if let Some(last) = bw.get_mut(blends) {
+                    *last = 1.0 - sum;
+                }
+                let mut acc = [0.0f32; 4];
+                for (mat, &weight) in mvp_mats.iter().zip(&bw).take(blends.saturating_add(1)) {
+                    let c = transform4(mat, p);
+                    for (a, cv) in acc.iter_mut().zip(c) {
+                        *a += weight * cv;
+                    }
+                }
+                acc
+            } else {
+                transform4(&mvp_mats[0], p)
+            };
+            clip_and_viewport_vertex(clip, do_clip, vx, vy, vw, vh, min_z, max_z)
+        } else if let Some(pe) = src_post {
+            let Some(pb) = read_elem(ctx, pe, src_v, 16) else {
+                return D3DERR_INVALIDCALL;
+            };
+            (
+                read_f32(&pb, 0),
+                read_f32(&pb, 1),
+                read_f32(&pb, 2),
+                read_f32(&pb, 3),
+            )
+        } else {
+            return D3DERR_INVALIDCALL;
+        };
+
+        let Some(dst_v_off) = dst_index
+            .checked_add(i)
+            .and_then(|idx| idx.checked_mul(dst_stride))
+            .and_then(|off| dst_base.checked_add(off))
+        else {
+            return D3DERR_INVALIDCALL;
+        };
+
+        for de in &dst_elems {
+            let Some(addr) = dst_v_off.checked_add(de.offset) else {
+                return D3DERR_INVALIDCALL;
+            };
+            let [x0, x1, x2, x3] = sx.to_le_bytes();
+            let [y0, y1, y2, y3] = sy.to_le_bytes();
+            let [z0, z1, z2, z3] = sz.to_le_bytes();
+            let [w0, w1, w2, w3] = rhw.to_le_bytes();
+            let out16 = [
+                x0, x1, x2, x3, y0, y1, y2, y3, z0, z1, z2, z3, w0, w1, w2, w3,
+            ];
+            let out12 = [x0, x1, x2, x3, y0, y1, y2, y3, z0, z1, z2, z3];
+            let elem_max = decl_elem_bytes(de.ty) as usize;
+            let write_bounded = |mem: &mut runtime::Memory, addr: u32, bytes: &[u8]| {
+                if let Some(slice) = bytes.get(..bytes.len().min(elem_max)) {
+                    let _ = crate::guest::write_bytes(mem, addr, slice);
+                }
+            };
+            match (de.usage, de.index) {
+                (usage::POSITIONT, 0) => {
+                    write_bounded(&mut ctx.memory, addr, &out16);
+                }
+                (usage::POSITION, 0) => {
+                    let bytes: &[u8] = if de.ty == 3 { &out16 } else { &out12 };
+                    write_bounded(&mut ctx.memory, addr, bytes);
+                }
+                (usage::PSIZE, 0) if copy_data => {
+                    let bytes = find_src(usage::PSIZE, 0)
+                        .and_then(|se| read_elem(ctx, se, src_v, 4))
+                        .unwrap_or_else(|| point_size_bits.to_le_bytes().to_vec());
+                    write_bounded(&mut ctx.memory, addr, &bytes);
+                }
+                (usage::NORMAL, 0) if copy_data => {
+                    if let Some(se) = find_src(usage::NORMAL, 0)
+                        && let Some(bytes) = read_elem(ctx, se, src_v, 12)
+                    {
+                        write_bounded(&mut ctx.memory, addr, &bytes);
+                    }
+                }
+                (usage::COLOR, idx @ (0 | 1)) if copy_data => {
+                    let default = if idx == 0 { 0xffff_ffffu32 } else { 0u32 };
+                    let bytes = find_src(usage::COLOR, idx)
+                        .and_then(|se| read_elem(ctx, se, src_v, 4))
+                        .unwrap_or_else(|| default.to_le_bytes().to_vec());
+                    write_bounded(&mut ctx.memory, addr, &bytes);
+                }
+                (usage::TEXCOORD, idx) if copy_data => {
+                    let want = decl_elem_bytes(de.ty);
+                    if want > 0 {
+                        let mut buf = vec![0u8; want as usize];
+                        if let Some(se) = find_src(usage::TEXCOORD, idx) {
+                            let have = decl_elem_bytes(se.ty).min(want);
+                            if have > 0
+                                && let Some(src_b) = read_elem(ctx, se, src_v, have)
+                            {
+                                for (d, &s) in buf.iter_mut().zip(&src_b) {
+                                    *d = s;
+                                }
+                            }
+                        }
+                        let _ = crate::guest::write_bytes(&mut ctx.memory, addr, &buf);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    note_locked(dst_buf, dst_byte_off, total_dst_bytes, 0);
+    unlock_buffer(dst_buf);
+    S_OK
+}
+
+#[cfg(test)]
+mod tests_buffer_present;
+#[cfg(test)]
+mod tests_clear_stretch;
+#[cfg(test)]
+mod tests_clip_planes;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests_d3d9_cs;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests_d3d9_replica;
 #[cfg(test)]
+mod tests_depth_bias;
+#[cfg(test)]
 mod tests_depth_textures;
+#[cfg(test)]
+mod tests_device_conformance;
 #[cfg(test)]
 mod tests_dirty_lod_stretch;
 #[cfg(test)]
@@ -10929,17 +12159,29 @@ mod tests_dirty_rect_mips;
 #[cfg(test)]
 mod tests_dx_review;
 #[cfg(test)]
+mod tests_ffp_fixes;
+#[cfg(test)]
+mod tests_float_color_fill;
+#[cfg(test)]
 mod tests_fog_caps;
 #[cfg(test)]
 mod tests_format_pitch;
+#[cfg(test)]
+mod tests_getdc_cube;
 #[cfg(test)]
 mod tests_l6v5u5;
 #[cfg(test)]
 mod tests_lockable_depth_faked;
 #[cfg(test)]
+mod tests_miptree_alignment;
+#[cfg(test)]
 mod tests_multidevice_view;
 #[cfg(test)]
+mod tests_point_sprites;
+#[cfg(test)]
 mod tests_present_cursor_validation;
+#[cfg(test)]
+mod tests_process_vertices;
 #[cfg(test)]
 mod tests_read_level_pitch;
 #[cfg(test)]
@@ -10947,13 +12189,19 @@ mod tests_replica_unit;
 #[cfg(test)]
 mod tests_resource_validation;
 #[cfg(test)]
+mod tests_shader_conformance;
+#[cfg(test)]
 mod tests_shader_decl_validation;
 #[cfg(test)]
 mod tests_shader_fixes;
 #[cfg(test)]
 mod tests_sysmem_upload_gen;
 #[cfg(test)]
+mod tests_texcoord_transform;
+#[cfg(test)]
 mod tests_trace_frames;
+#[cfg(test)]
+mod tests_vertex_blend;
 
 #[cfg(test)]
 mod edge_tests_autogen;

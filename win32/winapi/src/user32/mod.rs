@@ -388,7 +388,11 @@ pub use unimpl::*;
 mod wininfo;
 pub use wininfo::*;
 #[cfg(test)]
+mod edge_tests_load_bitmap;
+#[cfg(test)]
 mod tests_char_buff;
+#[cfg(test)]
+mod tests_civ4_user32;
 #[cfg(test)]
 mod tests_clipboard_destroy_c18;
 #[cfg(test)]
@@ -420,6 +424,8 @@ mod tests_stdctrl;
 #[cfg(test)]
 mod tests_stdctrl_class_c13;
 #[cfg(test)]
+mod tests_stdctrl_long_text;
+#[cfg(test)]
 mod tests_stdctrl_paint_c12;
 #[cfg(test)]
 mod tests_sysparams_c34;
@@ -431,5 +437,7 @@ mod tests_win_quickwins;
 mod tests_window_icon_c14;
 #[cfg(test)]
 mod tests_window_icons;
+#[cfg(test)]
+mod tests_window_rgn;
 #[cfg(test)]
 mod tests_wininfo;

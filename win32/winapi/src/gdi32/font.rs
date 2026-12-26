@@ -169,7 +169,7 @@ pub static FACES: &[Face] = &[
         500,
         false,
         false,
-        FF_DECORATIVE,
+        FF_DONTCARE,
         true,
         true,
     ),
@@ -506,6 +506,8 @@ struct AddedFace {
     refcount: u32,
     /// A bitmap face's sizes (a .fon's FNT fonts), in height order; empty for an outline face.
     strikes: &'static [Strike],
+    /// Raw OpenType VDMX table bytes if the font carries one (used for vertical metrics).
+    vdmx: Option<Arc<Vec<u8>>>,
 }
 
 static ADDED: Mutex<Vec<AddedFace>> = Mutex::new(Vec::new());
@@ -639,6 +641,10 @@ pub fn add_font_file(path: &str, data: Vec<u8>, private: bool) -> u32 {
             .into_iter()
             .any(|s| s.platform_id == ttf_parser::PlatformId::Windows && s.encoding_id == 0)
     });
+    let vdmx = f
+        .raw_face()
+        .table(ttf_parser::Tag::from_bytes(b"VDMX"))
+        .map(|b| Arc::new(b.to_vec()));
     let mut list = added();
     let file: &'static str =
         Box::leak(format!("<added {}>{path}", next_added_key()).into_boxed_str());
@@ -665,6 +671,7 @@ pub fn add_font_file(path: &str, data: Vec<u8>, private: bool) -> u32 {
         private,
         refcount: 1,
         strikes: &[],
+        vdmx,
     });
     1
 }
@@ -748,6 +755,7 @@ fn add_fon_file(path: &str, data: &[u8], private: bool) -> u32 {
             private,
             refcount: 1,
             strikes,
+            vdmx: None,
         });
         added_count = added_count.saturating_add(group.len() as u32);
     }
@@ -1003,6 +1011,8 @@ pub struct TextMetric {
     pub struck_out: u8,
     pub pitch_and_family: u8,
     pub charset: u8,
+    /// ANSI tmLastChar (TEXTMETRICA): for symbol fonts, min(usLastChar - usFirstChar + 0x20, 0xff).
+    pub ansi_last_char: u8,
 }
 
 /// A LOGFONT realised: its face, size and metrics (what a DC with the font selected measures
@@ -1621,6 +1631,89 @@ fn calc_ppem_for_height(m: &Metrics, height: i32) -> i64 {
     }
 }
 
+/// Raw VDMX table bytes for an added face, if present.
+fn vdmx_table(face: &Face) -> Option<Arc<Vec<u8>>> {
+    added()
+        .iter()
+        .find(|a| a.face.file == face.file)
+        .and_then(|a| a.vdmx.clone())
+}
+
+/// Look up vertical device metrics (ppem, yMax, yMin) for `lf_height` in an OpenType VDMX table
+/// at 1:1 device aspect ratio. Returns `None` when the table is malformed, has no matching
+/// non-zero-charset ratio group, or has no entry for `lf_height`.
+// provenance: wine-port dlls/win32u/freetype.c load_VDMX (LGPL-2.1-or-later)
+// Wine: dlls/win32u/freetype.c load_VDMX
+pub(crate) fn load_vdmx(vdmx: &[u8], lf_height: i32) -> Option<(i64, i32, i32)> {
+    let be16 = |at: usize| -> Option<u16> {
+        let b = vdmx.get(at..at.checked_add(2)?)?;
+        Some(u16::from_be_bytes([*b.first()?, *b.get(1)?]))
+    };
+    let num_ratios = usize::from(be16(4)?);
+    let mut group_off: Option<usize> = None;
+    for i in 0..num_ratios {
+        let off = 6usize.checked_add(i.checked_mul(4)?)?;
+        let b_charset = *vdmx.get(off)?;
+        let x_ratio = *vdmx.get(off.checked_add(1)?)?;
+        let y_start = *vdmx.get(off.checked_add(2)?)?;
+        let y_end = *vdmx.get(off.checked_add(3)?)?;
+        if b_charset == 0 {
+            continue;
+        }
+        let any_aspect = x_ratio == 0 && y_start == 0 && y_end == 0;
+        let aspect_1_1 = x_ratio == 1 && y_start <= 1 && y_end >= 1;
+        if any_aspect || aspect_1_1 {
+            let off_pos = 6usize
+                .checked_add(num_ratios.checked_mul(4)?)?
+                .checked_add(i.checked_mul(2)?)?;
+            group_off = Some(usize::from(be16(off_pos)?));
+            break;
+        }
+    }
+    let group_off = group_off?;
+    let recs = usize::from(be16(group_off)?);
+    let startsz = i64::from(*vdmx.get(group_off.checked_add(2)?)?);
+    let endsz = i64::from(*vdmx.get(group_off.checked_add(3)?)?);
+    let vtable = group_off.checked_add(4)?;
+    let entry = |j: usize| -> Option<(i64, i32, i32)> {
+        let p = vtable.checked_add(j.checked_mul(6)?)?;
+        let y_pel = i64::from(be16(p)?);
+        let y_max = i32::from(be16(p.checked_add(2)?)? as i16);
+        let y_min = i32::from(be16(p.checked_add(4)?)? as i16);
+        Some((y_pel, y_max, y_min))
+    };
+    if lf_height > 0 {
+        for j in 0..recs {
+            let (y_pel, y_max, y_min) = entry(j)?;
+            let span = y_max.saturating_sub(y_min);
+            if span == lf_height {
+                return (y_max != 0 && y_pel > 0).then_some((y_pel, y_max, y_min));
+            }
+            if span > lf_height {
+                let prev = j.checked_sub(1)?;
+                let (p_pel, p_max, p_min) = entry(prev)?;
+                return (p_max != 0 && p_pel > 0).then_some((p_pel, p_max, p_min));
+            }
+        }
+        None
+    } else {
+        let ppem = i64::from(lf_height).saturating_neg();
+        if ppem < startsz || ppem > endsz {
+            return None;
+        }
+        for j in 0..recs {
+            let (y_pel, y_max, y_min) = entry(j)?;
+            if y_pel > ppem {
+                return None;
+            }
+            if y_pel == ppem {
+                return (y_max != 0 && y_pel > 0).then_some((y_pel, y_max, y_min));
+            }
+        }
+        None
+    }
+}
+
 impl Realized {
     /// Realise `lf`: its face (find_face), size and metrics, from METRICS; the face's file is
     /// read when a glyph is first measured or drawn (data).
@@ -1644,9 +1737,12 @@ impl Realized {
         m: Metrics,
     ) -> Self {
         let bitmap = select_strike(strikes(face), lf.height);
-        let ppem = match bitmap {
-            Some((s, _)) => s.height as i64,
-            None => calc_ppem_for_height(&m, lf.height),
+        let (ppem, vdmx_y) = match bitmap {
+            Some((s, _)) => (s.height as i64, None),
+            None => match vdmx_table(face).and_then(|t| load_vdmx(&t, lf.height)) {
+                Some((p, y_max, y_min)) => (p, Some((y_max, y_min))),
+                None => (calc_ppem_for_height(&m, lf.height), None),
+            },
         };
         let units_per_em = m.upem.max(1);
         let em_scale = mul_div(ppem, 1 << 16, units_per_em);
@@ -1666,7 +1762,7 @@ impl Realized {
         };
         let tm = match bitmap {
             Some((s, _)) => r.bitmap_text_metrics(s),
-            None => r.text_metrics(&m),
+            None => r.text_metrics(&m, vdmx_y),
         };
         let (tm, x_scale) = r.scale_font_metrics(tm);
         r.tm = tm;
@@ -1754,6 +1850,7 @@ impl Realized {
             struck_out: if self.lf.strike_out != 0 { 255 } else { 0 },
             pitch_and_family: s.pitch_and_family,
             charset: s.charset,
+            ansi_last_char: s.last_char,
         }
     }
 
@@ -1773,7 +1870,7 @@ impl Realized {
 
     // provenance: wine-port dlls/win32u/freetype.c [freetype_set_outline_text_metrics] (LGPL-2.1-or-later)
     /// Wine: dlls/win32u/freetype.c freetype_set_outline_text_metrics (the TEXTMETRIC part).
-    fn text_metrics(&self, m: &Metrics) -> TextMetric {
+    fn text_metrics(&self, m: &Metrics, vdmx_y: Option<(i32, i32)>) -> TextMetric {
         let (hhea_ascent, hhea_descent, line_gap) = (m.hhea_ascent, m.hhea_descent, m.line_gap);
         let (ascent, descent) = if m.win_ascent.saturating_add(m.win_descent) == 0 {
             (hhea_ascent, hhea_descent.saturating_neg())
@@ -1781,14 +1878,21 @@ impl Realized {
             (m.win_ascent, m.win_descent)
         };
         let mut tm = TextMetric::default();
-        tm.ascent = self.scale(ascent) as i32;
-        tm.descent = self.scale(descent) as i32;
-        tm.internal_leading = self.scale(
-            ascent
-                .saturating_add(descent)
-                .saturating_sub(self.units_per_em),
-        ) as i32;
-        tm.height = tm.ascent.saturating_add(tm.descent);
+        if let Some((y_max, y_min)) = vdmx_y {
+            tm.ascent = y_max;
+            tm.descent = y_min.saturating_neg();
+            tm.height = tm.ascent.saturating_add(tm.descent);
+            tm.internal_leading = tm.height.saturating_sub(self.ppem as i32);
+        } else {
+            tm.ascent = self.scale(ascent) as i32;
+            tm.descent = self.scale(descent) as i32;
+            tm.internal_leading = self.scale(
+                ascent
+                    .saturating_add(descent)
+                    .saturating_sub(self.units_per_em),
+            ) as i32;
+            tm.height = tm.ascent.saturating_add(tm.descent);
+        }
         // MSDN: el = MAX(0, LineGap - ((WinAscent + WinDescent) - (Ascender - Descender)))
         tm.external_leading = self
             .scale(
@@ -1814,9 +1918,11 @@ impl Realized {
             tm.last_char = 0xf0ff;
             tm.break_char = 0x20;
             tm.default_char = 0x1f;
+            tm.ansi_last_char = last.saturating_sub(first).saturating_add(0x20).min(0xff) as u8;
         } else {
             tm.first_char = first.min(0xffff) as u16;
             tm.last_char = last.min(0xffff) as u16;
+            tm.ansi_last_char = last.min(0xff) as u8;
             tm.break_char = if first <= 1 {
                 first.saturating_add(2) as u16
             } else if first > 0xff {

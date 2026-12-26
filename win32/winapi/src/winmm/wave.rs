@@ -1581,3 +1581,7 @@ mod wave_format_tests;
 #[cfg(test)]
 #[path = "wave_review_tests.rs"]
 mod wave_review_tests;
+
+#[cfg(test)]
+#[path = "tests_wave_pcm1.rs"]
+mod tests_wave_pcm1;

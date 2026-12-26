@@ -1,0 +1,12 @@
+# win32/winapi_misc/src/oleaut32/numparse_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_misc/src/oleaut32/numparse_wine.rs"
+class = "wine-port"
+scope = "file"
+functions = ["parse_num_from_str", "num_from_parse_num", "parse_num_f64", "parse_num_for_vt", "decimal_digits_to_f64"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/oleaut32/variant.c VarParseNumFromStr VarNumFromParseNum"]
+introduced_by = ["9fcef7669"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "OLE Automation numeric string parser (VarParseNumFromStr and VarNumFromParseNum, NUMPRS_STD en-US syntax), isolated in its own LGPL module; variant.rs and variant_ops.rs call it."

@@ -392,6 +392,12 @@ pub fn FindWindowA(ctx: &mut Context, lpClassName: u32, lpWindowName: u32) -> HW
     super::find_window(ctx, 0, 0, lpClassName, lpWindowName, false)
 }
 
+// Wine: dlls/user32/win.c FindWindowW (FindWindowExW from the desktop)
+#[win32_derive::dllexport]
+pub fn FindWindowW(ctx: &mut Context, lpClassName: u32, lpWindowName: u32) -> HWND {
+    super::find_window(ctx, 0, 0, lpClassName, lpWindowName, true)
+}
+
 /// Wine: dlls/win32u/input.c get_active_window (NtUserGetGUIThreadInfo hwndActive): the
 /// calling thread's active window (activate.rs; before any activation, the host window).
 #[win32_derive::dllexport]

@@ -84,3 +84,82 @@ pub fn GetModuleInformation(
 pub fn GetProcessMemoryInfo(ctx: &mut Context, Process: u32, ppsmemCounters: u32, cb: u32) -> bool {
     crate::kernel32::K32GetProcessMemoryInfo(ctx, Process, ppsmemCounters, cb)
 }
+
+/// EnumProcessModules: kernel32's K32EnumProcessModules.
+// Wine: dlls/psapi/psapi.spec EnumProcessModules -> dlls/kernelbase/debug.c K32EnumProcessModules
+#[win32_derive::dllexport]
+pub fn EnumProcessModules(
+    ctx: &mut Context,
+    hProcess: u32,
+    lphModule: u32,
+    cb: u32,
+    lpcbNeeded: u32,
+) -> bool {
+    crate::kernel32::K32EnumProcessModules(ctx, hProcess, lphModule, cb, lpcbNeeded)
+}
+
+/// EmptyWorkingSet: kernel32's K32EmptyWorkingSet.
+// Wine: dlls/psapi/psapi.spec EmptyWorkingSet -> dlls/kernelbase/debug.c K32EmptyWorkingSet
+#[win32_derive::dllexport]
+pub fn EmptyWorkingSet(ctx: &mut Context, hProcess: u32) -> bool {
+    crate::kernel32::K32EmptyWorkingSet(ctx, hProcess)
+}
+
+/// GetMappedFileNameA: kernel32's K32GetMappedFileNameA.
+// Wine: dlls/psapi/psapi.spec GetMappedFileNameA -> dlls/kernelbase/debug.c K32GetMappedFileNameA
+#[win32_derive::dllexport]
+pub fn GetMappedFileNameA(
+    ctx: &mut Context,
+    hProcess: u32,
+    lpv: u32,
+    lpFilename: u32,
+    nSize: u32,
+) -> u32 {
+    crate::kernel32::K32GetMappedFileNameA(ctx, hProcess, lpv, lpFilename, nSize)
+}
+
+/// GetMappedFileNameW: kernel32's K32GetMappedFileNameW.
+// Wine: dlls/psapi/psapi.spec GetMappedFileNameW -> dlls/kernelbase/debug.c K32GetMappedFileNameW
+#[win32_derive::dllexport]
+pub fn GetMappedFileNameW(
+    ctx: &mut Context,
+    hProcess: u32,
+    lpv: u32,
+    lpFilename: u32,
+    nSize: u32,
+) -> u32 {
+    crate::kernel32::K32GetMappedFileNameW(ctx, hProcess, lpv, lpFilename, nSize)
+}
+
+/// GetModuleFileNameExA: kernel32's K32GetModuleFileNameExA.
+// Wine: dlls/psapi/psapi.spec GetModuleFileNameExA -> dlls/kernelbase/debug.c K32GetModuleFileNameExA
+#[win32_derive::dllexport]
+pub fn GetModuleFileNameExA(
+    ctx: &mut Context,
+    hProcess: u32,
+    hModule: u32,
+    lpFilename: u32,
+    nSize: u32,
+) -> u32 {
+    crate::kernel32::K32GetModuleFileNameExA(ctx, hProcess, hModule, lpFilename, nSize)
+}
+
+/// GetModuleFileNameExW: kernel32's K32GetModuleFileNameExW.
+// Wine: dlls/psapi/psapi.spec GetModuleFileNameExW -> dlls/kernelbase/debug.c K32GetModuleFileNameExW
+#[win32_derive::dllexport]
+pub fn GetModuleFileNameExW(
+    ctx: &mut Context,
+    hProcess: u32,
+    hModule: u32,
+    lpFilename: u32,
+    nSize: u32,
+) -> u32 {
+    crate::kernel32::K32GetModuleFileNameExW(ctx, hProcess, hModule, lpFilename, nSize)
+}
+
+/// QueryWorkingSet: kernel32's K32QueryWorkingSet.
+// Wine: dlls/psapi/psapi.spec QueryWorkingSet -> dlls/kernelbase/debug.c K32QueryWorkingSet
+#[win32_derive::dllexport]
+pub fn QueryWorkingSet(ctx: &mut Context, hProcess: u32, pv: u32, cb: u32) -> bool {
+    crate::kernel32::K32QueryWorkingSet(ctx, hProcess, pv, cb)
+}

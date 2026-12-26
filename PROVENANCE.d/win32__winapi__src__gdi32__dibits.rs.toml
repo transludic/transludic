@@ -1,0 +1,12 @@
+# win32/winapi/src/gdi32/dibits.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/gdi32/dibits.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["query"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/win32u/dib.c fill_query_info"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "query follow Wine (labelled, ticket 3398); the rest of the file is wine-informed or its own; query labelled as following Wine (ticket 3398)"

@@ -126,6 +126,26 @@ pub fn FindResourceW(
     kernel32::find_resource_addr(ctx, hModule, name, typ)
 }
 
+/// FindResourceExW: FindResourceW's lookup (note argument order: lpType before lpName;
+/// language is not filtered beyond the first language entry found, matching FindResourceExA).
+// Wine: dlls/kernelbase/loader.c FindResourceExW
+#[win32_derive::dllexport]
+pub fn FindResourceExW(
+    ctx: &mut Context,
+    hModule: HMODULE,
+    lpType: Ptr<u16>,
+    lpName: Ptr<u16>,
+    wLanguage: u16,
+) -> HRSRC {
+    if wLanguage != 0 {
+        crate::faked::faked!(
+            "kernel32",
+            "FindResourceExW: non-zero wLanguage ignored; returns first language entry"
+        );
+    }
+    FindResourceW(ctx, hModule, lpName, lpType)
+}
+
 #[win32_derive::dllexport]
 pub fn LoadResource(_ctx: &mut Context, _hModule: HMODULE, hResInfo: HRSRC) -> HGLOBAL {
     hResInfo

@@ -1,3 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// rotate_surfaces_inner follows Wine's dlls/wined3d/swapchain.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/wined3d/swapchain.c:
+//   Copyright 2002-2003 Jason Edmeades
+//   Copyright 2002-2003 Raphael Junqueira
+//   Copyright 2005 Oliver Stieber
+//   Copyright 2007-2008 Stefan Dösinger for CodeWeavers
+//   Copyright 2011 Henri Verbeet for CodeWeavers
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! The Direct3D 9 device's WebGPU backend, in the browser: the page runs WebGPU (web/webgpu.ts)
 //! from a command stream recorded here (crate::webgpu::rec). Where the GL backend (backend.rs) turns the
 //! device's state into GL calls per draw, this one turns it into a few encoder commands:
@@ -26,7 +38,7 @@ pub(crate) use crate::webgpu::rec::wait_idle;
 use super::backend::{Backend, Draw, Element, Frame, decl_elements, fvf_elements, rs, ss, tss};
 use super::ffp_wgsl;
 use super::format::{self, fmt};
-use super::glbackend as gl;
+use super::glbackend::{self as gl, invert, transform4, transpose};
 use super::pipeline::{self, PipelineKey};
 use super::shader::{self, usage};
 use super::{Kind, Object, State, ffp, glsl, wgsl};
@@ -77,6 +89,8 @@ struct Tex {
     base: u32,
     /// Per-subresource `Object::data_gen` last uploaded for D3DPOOL_SYSTEMMEM textures.
     uploaded_gen: Vec<u32>,
+    /// `(current_palette, palette_version)` last used to convert a P8/A8P8 texture.
+    uploaded_palette: Option<(u32, u64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -104,6 +118,8 @@ struct Module {
     inputs: Vec<(u8, u8, u8)>,
     /// Inline `def cN` constants for relative addressing.
     defs: Vec<(u16, [u32; 4])>,
+    /// True for ps_1_1..ps_1_4: clamp uploaded `ps_const_f` values once to [-1.0, 1.0].
+    clamp_consts: bool,
 }
 
 /// A vertex attribute as the pipeline sees it: (location, slot, WebGPU format, offset).
@@ -339,101 +355,6 @@ pub(super) fn overlay_defs(b: &mut [[u32; 4]], base: usize, n: usize, defs: &[(u
     }
 }
 
-/// The inverse of a 4x4 matrix (Direct3D's row-major layout, as `transforms` holds it), None
-/// when it is singular.
-fn invert(m: &[f32; 16]) -> Option<[f32; 16]> {
-    let m: [f64; 16] = m.map(|v| v as f64);
-    let mut inv = [0f64; 16];
-    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15]
-        + m[9] * m[7] * m[14]
-        + m[13] * m[6] * m[11]
-        - m[13] * m[7] * m[10];
-    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15]
-        - m[8] * m[7] * m[14]
-        - m[12] * m[6] * m[11]
-        + m[12] * m[7] * m[10];
-    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15]
-        + m[8] * m[7] * m[13]
-        + m[12] * m[5] * m[11]
-        - m[12] * m[7] * m[9];
-    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14]
-        - m[8] * m[6] * m[13]
-        - m[12] * m[5] * m[10]
-        + m[12] * m[6] * m[9];
-    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15]
-        - m[9] * m[3] * m[14]
-        - m[13] * m[2] * m[11]
-        + m[13] * m[3] * m[10];
-    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15]
-        + m[8] * m[3] * m[14]
-        + m[12] * m[2] * m[11]
-        - m[12] * m[3] * m[10];
-    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15]
-        - m[8] * m[3] * m[13]
-        - m[12] * m[1] * m[11]
-        + m[12] * m[3] * m[9];
-    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14]
-        + m[8] * m[2] * m[13]
-        + m[12] * m[1] * m[10]
-        - m[12] * m[2] * m[9];
-    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15]
-        + m[5] * m[3] * m[14]
-        + m[13] * m[2] * m[7]
-        - m[13] * m[3] * m[6];
-    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15]
-        - m[4] * m[3] * m[14]
-        - m[12] * m[2] * m[7]
-        + m[12] * m[3] * m[6];
-    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15]
-        + m[4] * m[3] * m[13]
-        + m[12] * m[1] * m[7]
-        - m[12] * m[3] * m[5];
-    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14]
-        - m[4] * m[2] * m[13]
-        - m[12] * m[1] * m[6]
-        + m[12] * m[2] * m[5];
-    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11]
-        - m[5] * m[3] * m[10]
-        - m[9] * m[2] * m[7]
-        + m[9] * m[3] * m[6];
-    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11]
-        + m[4] * m[3] * m[10]
-        + m[8] * m[2] * m[7]
-        - m[8] * m[3] * m[6];
-    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11]
-        - m[4] * m[3] * m[9]
-        - m[8] * m[1] * m[7]
-        + m[8] * m[3] * m[5];
-    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10]
-        + m[4] * m[2] * m[9]
-        + m[8] * m[1] * m[6]
-        - m[8] * m[2] * m[5];
-    let det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
-    if det.abs() < 1e-30 {
-        return None;
-    }
-    Some(inv.map(|v| (v / det) as f32))
-}
-
-fn transpose(m: &[f32; 16]) -> [f32; 16] {
-    let mut t = [0.0; 16];
-    for r in 0..4 {
-        for c in 0..4 {
-            t[c * 4 + r] = m[r * 4 + c];
-        }
-    }
-    t
-}
-
-/// Row vector `v` times matrix `m` (Direct3D's convention: v' = v M).
-fn transform4(m: &[f32; 16], v: [f32; 4]) -> [f32; 4] {
-    let mut o = [0.0; 4];
-    for (c, oc) in o.iter_mut().enumerate() {
-        *oc = (0..4).map(|r| v[r] * m[r * 4 + c]).sum();
-    }
-    o
-}
-
 /// The pipeline's vertex buffers as the page takes them: per slot its stride, attributes
 /// (location, format, offset) and, for slots in `steps`, "step":"instance".
 fn buffers_json(strides: &[u32], attrs: &[Attr], steps: u8) -> String {
@@ -507,7 +428,9 @@ fn mip_chain(w: u32, h: u32, levels: u32) -> Vec<(u32, u32, u32, u32)> {
 // provenance: wine-informed dlls/wined3d/ffp_gl.c state_depthbias
 /// A pipeline's depthBias and depthBiasSlopeScale from D3DRS_DEPTHBIAS and
 /// D3DRS_SLOPESCALEDEPTHBIAS (`bias`, float bits): Direct3D's bias is in depth units of [0, 1],
-/// WebGPU's in the depth format's steps; triangles only (WebGPU refuses it for points and lines).
+/// WebGPU's in the depth format's r-steps (16777215 for 24-bit unorm, 65535 for 16-bit unorm;
+/// unlike GL where `glPolygonOffset` varies by driver and is probed in `backend.rs`). Triangles
+/// only (WebGPU refuses it for points and lines).
 // Wine: dlls/wined3d/ffp_gl.c state_depthbias (the scale for the format's depth bits)
 fn depth_bias(bias: Option<super::pipeline::DepthBias>, format: &str, tri: bool) -> (i32, f32) {
     match bias.filter(|_| tri) {
@@ -767,6 +690,20 @@ impl Gpu {
                 }
             }
         }
+        let pal_ver = st
+            .palette_versions
+            .get(&st.current_palette)
+            .copied()
+            .unwrap_or(0);
+        let pal_changed = self.textures.get_mut(&owner).is_some_and(|t| {
+            super::palette_needs_upload(
+                &mut t.uploaded_palette,
+                o.format,
+                self.screen.contains(&owner),
+                st.current_palette,
+                pal_ver,
+            )
+        });
         let parts: Vec<u32> = if o.children.is_empty() {
             vec![owner]
         } else {
@@ -789,16 +726,18 @@ impl Gpu {
                 let Some(t) = self.textures.get_mut(&owner) else {
                     continue;
                 };
-                if !super::sysmem_needs_upload(&mut t.uploaded_gen, i, po.data_gen) {
+                if !super::sysmem_needs_upload(&mut t.uploaded_gen, i, po.data_gen) && !pal_changed
+                {
                     continue;
                 }
                 None
             } else {
-                if !po.dirty {
+                if !po.dirty && !pal_changed {
                     continue;
                 }
                 po.dirty = false;
-                po.dirty_rect.take()
+                let rect = po.dirty_rect.take();
+                if pal_changed { None } else { rect }
             };
             let po = po.clone();
             self.upload_level(ctx, owner, i as u32, per_face, &po, rect);
@@ -901,6 +840,7 @@ impl Gpu {
                 arrayed: true,
                 base,
                 uploaded_gen: Vec::new(),
+                uploaded_palette: None,
             });
         }
         let (dim, layers) = match ty {
@@ -949,6 +889,7 @@ impl Gpu {
             arrayed: false,
             base: 0,
             uploaded_gen: Vec::new(),
+            uploaded_palette: None,
         })
     }
 
@@ -1337,6 +1278,7 @@ impl Gpu {
                         links: t.links,
                         inputs: t.inputs,
                         defs: t.defs,
+                        clamp_consts: false,
                     },
                 )
             }
@@ -1344,6 +1286,7 @@ impl Gpu {
                 let sh = shader::parse(&shader::tokens(&st.objects.get(&obj)?.blob))
                     .map_err(|e| log::error!("d3d9: pixel shader {obj:#x}: {e}"))
                     .ok()?;
+                let clamp_consts = sh.version.num() < 0x0200;
                 let t = wgsl::pixel(&sh, k).ok()?;
                 // Texture types as the translation saw them (shader model 2+: its dcls).
                 let mut tex_types = k.tex_types;
@@ -1363,6 +1306,7 @@ impl Gpu {
                         links: [0; wgsl::LINKS],
                         inputs: Vec::new(),
                         defs: t.defs,
+                        clamp_consts,
                     },
                 )
             }
@@ -1380,6 +1324,7 @@ impl Gpu {
                         links: [0; wgsl::LINKS],
                         inputs: Vec::new(),
                         defs: Vec::new(),
+                        clamp_consts: false,
                     },
                 )
             }
@@ -1400,6 +1345,7 @@ impl Gpu {
                         links: [0; wgsl::LINKS],
                         inputs: Vec::new(),
                         defs: Vec::new(),
+                        clamp_consts: false,
                     },
                 )
             }
@@ -1640,26 +1586,42 @@ impl Gpu {
                         self.core.cur.ib = None;
                     }
                 }
+                // Only upload what this draw reads (`need`) of the ranges locked since. While
+                // the buffer stays mapped (`o.locks > 0`), keep `o.locked` intact so later draws
+                // under the same Lock see newly written vertices (Wine: dlls/d3d9/tests/visual.c
+                // test_draw_mapped_buffer).
                 let (lo, hi) = (
                     need.0.min(o.size),
                     need.0.saturating_add(need.1).min(o.size),
                 );
+                let still_locked = o.locks > 0;
                 let mut rest = Vec::new();
-                for (offset, len) in o.locked.drain(..) {
+                let ranges: Vec<(u32, u32)> = if still_locked {
+                    o.locked.clone()
+                } else {
+                    std::mem::take(&mut o.locked)
+                };
+                for (offset, len) in ranges {
                     let (a, b) = (offset.max(lo), (offset + len).min(hi));
                     if a >= b {
-                        rest.push((offset, len));
+                        if !still_locked {
+                            rest.push((offset, len));
+                        }
                         continue;
                     }
                     writes.push((a, b));
-                    if offset < a {
-                        rest.push((offset, a - offset));
-                    }
-                    if offset + len > b {
-                        rest.push((b, offset + len - b));
+                    if !still_locked {
+                        if offset < a {
+                            rest.push((offset, a - offset));
+                        }
+                        if offset + len > b {
+                            rest.push((b, offset + len - b));
+                        }
                     }
                 }
-                o.locked = rest;
+                if !still_locked {
+                    o.locked = rest;
+                }
                 h
             }
             None => {
@@ -1668,7 +1630,9 @@ impl Gpu {
                     K::Buffer,
                     &format!(r#"{{"size":{size4},"usage":{usage},"label":"d3d9 {obj:#x}"}}"#),
                 );
-                o.locked.clear();
+                if o.locks == 0 {
+                    o.locked.clear();
+                }
                 o.discarded = false;
                 writes.push((0, o.size));
                 self.buffers.insert(obj, (h, size4));
@@ -2614,14 +2578,16 @@ impl Gpu {
                 };
                 mat(&mut b, vs::WV, &wv);
                 mat(&mut b, vs::PROJ, &proj);
-                let nm = gl::normal_matrix(&wv);
-                for c in 0..3 {
-                    b[(vs::NORMAL + c) as usize] = f4([
-                        nm[c as usize * 3],
-                        nm[c as usize * 3 + 1],
-                        nm[c as usize * 3 + 2],
-                        0.0,
-                    ]);
+                if k.uses_normal() && k.vertex_blends == 0 {
+                    let nm = gl::normal_matrix(&wv, k.legacy_lighting);
+                    for c in 0..3 {
+                        b[(vs::NORMAL + c) as usize] = f4([
+                            nm[c as usize * 3],
+                            nm[c as usize * 3 + 1],
+                            nm[c as usize * 3 + 2],
+                            0.0,
+                        ]);
+                    }
                 }
                 b[vs::SCREEN as usize] = f4([
                     vx as f32,
@@ -2653,15 +2619,34 @@ impl Gpu {
                         }
                     }
                 }
+                if k.vertex_blends > 0 && size >= vs::BLEND_SIZE {
+                    for i in 1..=3u32 {
+                        let w = st
+                            .transforms
+                            .get(&256u32.wrapping_add(i))
+                            .copied()
+                            .unwrap_or(ident);
+                        let wv_i = gl::mat_mul(&w, &view);
+                        mat(
+                            &mut b,
+                            vs::WV_BLEND.wrapping_add(i.saturating_sub(1).wrapping_mul(4)),
+                            &wv_i,
+                        );
+                    }
+                }
                 b[vs::POINTSIZE as usize] = [
                     r[rs::POINTSIZE],
                     r[rs::POINTSIZE_MIN],
                     r[rs::POINTSIZE_MAX],
                     0,
                 ];
-                for i in 0..8u32 {
-                    let t = st.transforms.get(&(16 + i)).copied().unwrap_or(ident);
-                    mat(&mut b, vs::TEXMAT + 4 * i, &t);
+                if !k.rhw && k.texmat_mask != 0 {
+                    for i in 0..8u32 {
+                        if k.texmat_mask & (1 << i) != 0 {
+                            let t = gl::Backend::stage_texture_matrix(st, &k, i as usize);
+                            mat(&mut b, vs::TEXMAT + 4 * i, &t);
+                        }
+                    }
                 }
                 if size >= vs::LIT_SIZE && k.lighting {
                     let mut lights: Vec<_> = st.lights.iter().filter(|(_, l)| l.1).collect();
@@ -2737,9 +2722,14 @@ impl Gpu {
                 if let Some(k) = l.bump {
                     bump(&mut b, k as usize);
                 }
+                let clamp = self.modules.get(&key).is_some_and(|m| m.clamp_consts);
                 let n = (l.consts as usize).min(st.ps_const_f.len());
                 for (k, c) in st.ps_const_f[..n].iter().enumerate() {
-                    b[l.c as usize + k] = c.map(f32::to_bits);
+                    b[l.c as usize + k] = if clamp {
+                        c.map(|v| v.max(-1.0).min(1.0).to_bits())
+                    } else {
+                        c.map(f32::to_bits)
+                    };
                 }
                 if let Some(m) = self.modules.get(&key) {
                     overlay_defs(&mut b, l.c as usize, n, &m.defs);
@@ -2789,6 +2779,162 @@ fn keydump(frame: u64) -> bool {
         .is_some_and(|f| f == frame)
 }
 
+impl Gpu {
+    fn clear_with(
+        &mut self,
+        ctx: &Context,
+        st: &mut State,
+        rects: &[[i32; 4]],
+        flags: u32,
+        c: u32,
+        z: f32,
+        s: u32,
+    ) {
+        let emit_pass = |g: &mut Gpu,
+                         st: &mut State,
+                         colors: [u32; 4],
+                         depth: u32,
+                         pass_flags: u32,
+                         pass_color: u32| {
+            let Some((size, _, dformat, _)) = g.targets(ctx, st, colors, depth) else {
+                return;
+            };
+            let [vx, vy, vw, vh, _, _] = st.viewport;
+            let (mut a0, mut a1, mut a2, mut a3) = (
+                vx as i32,
+                vy as i32,
+                vx.saturating_add(vw) as i32,
+                vy.saturating_add(vh) as i32,
+            );
+            if st
+                .render_states
+                .get(rs::SCISSORTESTENABLE)
+                .copied()
+                .unwrap_or(0)
+                != 0
+            {
+                let [s0, s1, s2, s3] = st.scissor;
+                (a0, a1, a2, a3) = (a0.max(s0), a1.max(s1), a2.min(s2), a3.min(s3));
+            }
+            (a0, a1, a2, a3) = (
+                a0.max(0),
+                a1.max(0),
+                a2.min(size.0 as i32),
+                a3.min(size.1 as i32),
+            );
+            let mut f = pass_flags & 7;
+            match dformat {
+                None => f &= 1,
+                Some(df) if !df.contains("stencil") => f &= 3,
+                _ => {}
+            }
+            if f == 0 {
+                return;
+            }
+            // D3DRS_SRGBWRITEENABLE is intentionally not applied to Clear until draws encode sRGB
+            // writes as well (clear and draws must encode identically; tracked as a ticket).
+            let [c0, c1, c2, c3] = gl::color(pass_color);
+            let whole = [[a0, a1, a2, a3]];
+            let list: &[[i32; 4]] = if rects.is_empty() { &whole } else { rects };
+            for &[r0, r1, r2, r3] in list {
+                let l = r0.max(a0);
+                let t = r1.max(a1);
+                let rr = r2.min(a2);
+                let b = r3.min(a3);
+                if rr <= l || b <= t {
+                    continue;
+                }
+                let all = l == 0 && t == 0 && rr == size.0 as i32 && b == size.1 as i32;
+                let (x, y, w, h) = if all {
+                    (0, 0, 0, 0)
+                } else {
+                    (
+                        l as u32,
+                        t as u32,
+                        rr.saturating_sub(l) as u32,
+                        b.saturating_sub(t) as u32,
+                    )
+                };
+                g.core.emit(
+                    Op::Clear,
+                    &[
+                        f,
+                        c0.to_bits(),
+                        c1.to_bits(),
+                        c2.to_bits(),
+                        c3.to_bits(),
+                        z.max(0.0).min(1.0).to_bits(),
+                        s & 0xff,
+                        x,
+                        y,
+                        w,
+                        h,
+                    ],
+                );
+            }
+        };
+
+        let flags = if st.depth_stencil == 0 {
+            flags & 1
+        } else {
+            flags & 7
+        };
+        if flags == 0 {
+            return;
+        }
+        let mut rt_sizes = st
+            .render_targets
+            .iter()
+            .filter(|&&r| r != 0)
+            .filter_map(|r| st.objects.get(r).map(|o| (o.width, o.height)));
+        let first_rt = rt_sizes.next();
+        let same_rts = first_rt.is_some_and(|s0| rt_sizes.all(|s| s == s0));
+        let ds_size = st
+            .objects
+            .get(&st.depth_stencil)
+            .map(|o| (o.width, o.height));
+
+        // When all bound targets share one size (the common case), keep the draws' exact target
+        // set even for depth-only or color-only clears so mid-frame clears stay in the open
+        // WebGPU render pass without emitting Op::Targets.
+        if first_rt.is_some() && same_rts && (st.depth_stencil == 0 || first_rt == ds_size) {
+            emit_pass(self, st, st.render_targets, st.depth_stencil, flags, c);
+            return;
+        }
+        if first_rt.is_none() {
+            if flags & 6 != 0 && st.depth_stencil != 0 {
+                emit_pass(self, st, [0; 4], st.depth_stencil, flags & 6, c);
+            }
+            return;
+        }
+        // Mismatched sizes (e.g. a small RTT paired with a larger screen depth buffer, or MRT
+        // with differing target sizes):
+        // 1. If clearing depth/stencil and DS differs from RT0, clear the real depth buffer first
+        //    so a later full-size RT attaching the same DS sees the cleared depth
+        //    (Wine: dlls/d3d9/tests/visual.c test_clear_different_size_surfaces).
+        if flags & 6 != 0 && st.depth_stencil != 0 && first_rt != ds_size {
+            emit_pass(self, st, [0; 4], st.depth_stencil, flags & 6, c);
+        }
+        // 2. Also clear through the draws' target set so WebGPU's size-matched stand-in depth
+        //    buffer (`depth_subst`) is cleared with the same depth/stencil values that subsequent
+        //    draws will test against, leaving `cur.targets` ready for those draws.
+        if same_rts {
+            emit_pass(self, st, st.render_targets, st.depth_stencil, flags, c);
+        } else {
+            if flags & 1 != 0 {
+                for rt in st.render_targets {
+                    if rt != 0 {
+                        emit_pass(self, st, [rt, 0, 0, 0], 0, 1, c);
+                    }
+                }
+            }
+            if flags & 6 != 0 && st.depth_stencil != 0 {
+                emit_pass(self, st, st.render_targets, st.depth_stencil, flags & 6, c);
+            }
+        }
+    }
+}
+
 fn fog_param(st: &State) -> [f32; 4] {
     let r = &st.render_states;
     let (fs, fe, fd) = (
@@ -2798,6 +2944,69 @@ fn fog_param(st: &State) -> [f32; 4] {
     );
     let inv = if fe != fs { 1.0 / (fe - fs) } else { 0.0 };
     [fs, fe, fd, inv]
+}
+
+impl Gpu {
+    // provenance: wine-port dlls/wined3d/swapchain.c wined3d_swapchain_gl_rotate (LGPL-2.1-or-later)
+    fn rotate_surfaces_inner(&mut self, ctx: &Context, st: &mut State, surfaces: &[u32]) {
+        if surfaces.len() < 2 {
+            return;
+        }
+        for &s in surfaces {
+            let _ = self.attachment(ctx, st, s);
+        }
+        if !surfaces.iter().all(|s| self.textures.contains_key(s)) {
+            return;
+        }
+        // Wine: dlls/wined3d/swapchain.c wined3d_swapchain_gl_rotate
+        let Some(&first_id) = surfaces.first() else {
+            return;
+        };
+        let Some(first) = self.textures.remove(&first_id) else {
+            return;
+        };
+        let first_view = self.att_views.remove(&(first_id, 0, 0));
+        for pair in surfaces.windows(2) {
+            if let [dst, src] = *pair {
+                if let Some(next) = self.textures.remove(&src) {
+                    self.textures.insert(dst, next);
+                }
+                match self.att_views.remove(&(src, 0, 0)) {
+                    Some(v) => {
+                        self.att_views.insert((dst, 0, 0), v);
+                    }
+                    None => {
+                        self.att_views.remove(&(dst, 0, 0));
+                    }
+                }
+            }
+        }
+        if let Some(&last_id) = surfaces.last() {
+            self.textures.insert(last_id, first);
+            if let Some(v) = first_view {
+                self.att_views.insert((last_id, 0, 0), v);
+            } else {
+                self.att_views.remove(&(last_id, 0, 0));
+            }
+        }
+        self.core.cur.targets = None;
+    }
+
+    fn present_inner(&mut self, ctx: &Context, st: &mut State, backbuffer: u32) -> bool {
+        let Some((v, owner)) = self.attachment(ctx, st, backbuffer) else {
+            return false;
+        };
+        let Some(t) = self.textures.get(&owner) else {
+            return false;
+        };
+        let (w, h) = (t.width, t.height);
+        self.core.flush_data();
+        self.core.emit(Op::Present, &[v, w, h]);
+        self.core.drawn.clear();
+        self.core.count_frame();
+        self.core.flush_run();
+        true
+    }
 }
 
 impl Backend for WebGpu {
@@ -2917,73 +3126,7 @@ impl Backend for WebGpu {
         z: f32,
         s: u32,
     ) {
-        with(|g| {
-            let Some((size, _, dformat, _)) =
-                g.targets(ctx, st, st.render_targets, st.depth_stencil)
-            else {
-                return;
-            };
-            let [x, y, w, h, _, _] = st.viewport;
-            let mut area = [x as i32, y as i32, (x + w) as i32, (y + h) as i32];
-            if st.render_states[rs::SCISSORTESTENABLE] != 0 {
-                let sc = st.scissor;
-                area = [
-                    area[0].max(sc[0]),
-                    area[1].max(sc[1]),
-                    area[2].min(sc[2]),
-                    area[3].min(sc[3]),
-                ];
-            }
-            area = [
-                area[0].max(0),
-                area[1].max(0),
-                area[2].min(size.0 as i32),
-                area[3].min(size.1 as i32),
-            ];
-            let mut flags = flags & 7;
-            match dformat {
-                None => flags &= 1,
-                Some(f) if !f.contains("stencil") => flags &= 3,
-                _ => {}
-            }
-            if flags == 0 {
-                return;
-            }
-            let col = gl::color(c);
-            let whole = [area];
-            let list: &[[i32; 4]] = if rects.is_empty() { &whole } else { rects };
-            for r in list {
-                let l = r[0].max(area[0]);
-                let t = r[1].max(area[1]);
-                let rr = r[2].min(area[2]);
-                let b = r[3].min(area[3]);
-                if rr <= l || b <= t {
-                    continue;
-                }
-                let all = l == 0 && t == 0 && rr == size.0 as i32 && b == size.1 as i32;
-                let (x, y, w, h) = if all {
-                    (0, 0, 0, 0)
-                } else {
-                    (l as u32, t as u32, (rr - l) as u32, (b - t) as u32)
-                };
-                g.core.emit(
-                    Op::Clear,
-                    &[
-                        flags,
-                        col[0].to_bits(),
-                        col[1].to_bits(),
-                        col[2].to_bits(),
-                        col[3].to_bits(),
-                        z.clamp(0.0, 1.0).to_bits(),
-                        s & 0xff,
-                        x,
-                        y,
-                        w,
-                        h,
-                    ],
-                );
-            }
-        });
+        with(|g| g.clear_with(ctx, st, rects, flags, c, z, s));
     }
 
     fn color_fill(
@@ -3196,18 +3339,11 @@ impl Backend for WebGpu {
         crate::user32::script::probe_present(|x, y| pixel_of(ctx, st, backbuffer, x, y));
         // Whether a frame went out: not with no GPU or no back buffer to show (issue 2557).
         let presented = with(|g| {
-            let Some((v, owner)) = g.attachment(ctx, st, backbuffer) else {
-                return false;
-            };
-            let t = &g.textures[&owner];
-            let (w, h) = (t.width, t.height);
-            g.core.flush_data();
-            g.core.emit(Op::Present, &[v, w, h]);
-            g.core.drawn.clear();
-            g.core.count_frame();
-            g.core.flush_run();
-            g.core.rec.send(true);
-            true
+            let ok = g.present_inner(ctx, st, backbuffer);
+            if ok {
+                g.core.rec.send(true);
+            }
+            ok
         })
         .unwrap_or(false);
         // In the browser the page shows the frame; natively `show` reads it back. A present
@@ -3217,6 +3353,13 @@ impl Backend for WebGpu {
         } else {
             Frame::None
         }
+    }
+
+    fn rotate_surfaces(ctx: &Context, st: &mut State, surfaces: &[u32]) {
+        if surfaces.len() < 2 {
+            return;
+        }
+        with(|g| g.rotate_surfaces_inner(ctx, st, surfaces));
     }
 
     fn show(_ctx: &mut Context, frame: Frame) {
@@ -3245,6 +3388,13 @@ impl Backend for WebGpu {
     fn dump_unlocked(ctx: &Context, st: &State, surface: u32) {
         gl::dump_unlocked(ctx, st, surface)
     }
+}
+
+#[cfg(test)]
+pub(super) fn palette_for_test() -> Option<[[u8; 4]; 256]> {
+    GPU.lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|gpu| gpu.palette))
 }
 
 /// `surface`'s color (0xRRGGBB) at its pixel (x, y) from the top left, for a scripted wait
@@ -3815,6 +3965,461 @@ mod tests {
         assert_eq!(
             raw_texel(Ten, fmt::A2B10G10R10, v.to_le_bytes()),
             Some(v.to_le_bytes())
+        );
+    }
+
+    /// Decode `(Op::Targets args, Op::Clear args)` events recorded after `start_word`.
+    #[derive(Debug, PartialEq, Eq)]
+    enum ClearCmd {
+        Targets([u32; 7]),
+        Clear {
+            flags: u32,
+            r: u32,
+            g: u32,
+            b: u32,
+            z: u32,
+        },
+    }
+
+    fn decode_clear_cmds(words: &[u32]) -> Vec<ClearCmd> {
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < words.len() {
+            match words[i] {
+                1 => {
+                    // Op::Create(handle, kind, byte_len, bytes...)
+                    let blen = words.get(i + 3).copied().unwrap_or(0) as usize;
+                    i = i.saturating_add(4 + blen.div_ceil(4));
+                }
+                2 => i = i.saturating_add(2),
+                30 => {
+                    // Op::Targets(w, h, c0, c1, c2, c3, depth)
+                    out.push(ClearCmd::Targets([
+                        words[i + 1],
+                        words[i + 2],
+                        words[i + 3],
+                        words[i + 4],
+                        words[i + 5],
+                        words[i + 6],
+                        words[i + 7],
+                    ]));
+                    i = i.saturating_add(8);
+                }
+                31 => {
+                    // Op::Clear(flags, r, g, b, a, z, s, x, y, w, h)
+                    out.push(ClearCmd::Clear {
+                        flags: words[i + 1],
+                        r: words[i + 2],
+                        g: words[i + 3],
+                        b: words[i + 4],
+                        z: words[i + 6],
+                    });
+                    i = i.saturating_add(12);
+                }
+                op => panic!("unexpected op {op} in clear command stream"),
+            }
+        }
+        out
+    }
+
+    /// Z1: Clearing a small render target paired with a larger depth buffer clears the stand-in
+    /// depth buffer (`depth_subst`) that subsequent draws actually use, and leaves `cur.targets`
+    /// pointing at `(rt, depth_subst)`.
+    #[test]
+    fn clear_mismatched_sizes_clears_standin_depth_buffer() {
+        let ctx = crate::test_util::context();
+        let mut g = Gpu::new(64, 64);
+        let mut st = State::default();
+        super::super::reset_states(&mut st, true, 32, 32);
+        let (rt, ds) = (0x9500_0001, 0x9500_0002);
+        st.objects.insert(
+            rt,
+            super::super::surface(
+                32,
+                32,
+                fmt::A8R8G8B8,
+                super::super::D3DUSAGE_RENDERTARGET,
+                0,
+                0,
+            ),
+        );
+        st.objects.insert(
+            ds,
+            super::super::surface(
+                64,
+                64,
+                fmt::D24S8,
+                super::super::D3DUSAGE_DEPTHSTENCIL,
+                0,
+                0,
+            ),
+        );
+        st.render_targets = [rt, 0, 0, 0];
+        st.depth_stencil = ds;
+        st.viewport = [0, 0, 32, 32, 0, 1.0f32.to_bits()];
+
+        let start = g.core.rec.recorded().len();
+        g.clear_with(&ctx, &mut st, &[], 3, 0xff11_2233, 1.0, 0);
+        let cmds = decode_clear_cmds(&g.core.rec.recorded()[start..]);
+        let subst_view = g
+            .depth_subst
+            .get(&(ds, 32, 32))
+            .map(|&(_, v)| v)
+            .expect("clear must create/use the 32x32 stand-in depth buffer");
+        let rt_view = *g.att_views.get(&(rt, 0, 0)).expect("rt view");
+
+        // Must bind `(32x32, rt_view, ..., subst_view)` and clear both color and depth on it.
+        assert!(
+            cmds.windows(2).any(|w| {
+                w[0] == ClearCmd::Targets([32, 32, rt_view, 0, 0, 0, subst_view])
+                    && matches!(w[1], ClearCmd::Clear { flags: 3, z, .. } if z == 1.0f32.to_bits())
+            }),
+            "expected stand-in depth buffer clear in {cmds:?}"
+        );
+        assert_eq!(g.core.cur.targets.unwrap().depth, subst_view);
+    }
+
+    /// Z4 + Z3: Mid-frame depth-only and color-only clears with equal-sized RT and DS emit no
+    /// `Op::Targets` (staying in the open render pass), and `D3DRS_SRGBWRITEENABLE` does not
+    /// encode the clear color (matching draws).
+    #[test]
+    fn clear_equal_sizes_stays_in_open_pass_and_skips_srgb_encode() {
+        let ctx = crate::test_util::context();
+        let mut g = Gpu::new(64, 64);
+        let mut st = State::default();
+        super::super::reset_states(&mut st, true, 64, 64);
+        let (rt, ds) = (0x9500_0010, 0x9500_0011);
+        st.objects.insert(
+            rt,
+            super::super::surface(
+                64,
+                64,
+                fmt::A8R8G8B8,
+                super::super::D3DUSAGE_RENDERTARGET,
+                0,
+                0,
+            ),
+        );
+        st.objects.insert(
+            ds,
+            super::super::surface(
+                64,
+                64,
+                fmt::D24S8,
+                super::super::D3DUSAGE_DEPTHSTENCIL,
+                0,
+                0,
+            ),
+        );
+        st.render_targets = [rt, 0, 0, 0];
+        st.depth_stencil = ds;
+        st.viewport = [0, 0, 64, 64, 0, 1.0f32.to_bits()];
+        st.render_states[rs::SRGBWRITEENABLE] = 1;
+
+        // Simulate an already-open pass targeting (rt, ds) from an earlier draw.
+        let rts = st.render_targets;
+        g.targets(&ctx, &mut st, rts, ds).expect("targets");
+        let start = g.core.rec.recorded().len();
+
+        g.clear_with(&ctx, &mut st, &[], 2, 0, 1.0, 0); // depth-only mid-frame Clear
+        g.clear_with(&ctx, &mut st, &[], 1, 0x7f7f_7f7f, 1.0, 0); // color-only Clear
+        let cmds = decode_clear_cmds(&g.core.rec.recorded()[start..]);
+        let expected_ch = (0x7f as f32 / 255.0).to_bits();
+        assert_eq!(
+            cmds,
+            vec![
+                ClearCmd::Clear {
+                    flags: 2,
+                    r: 0.0f32.to_bits(),
+                    g: 0.0f32.to_bits(),
+                    b: 0.0f32.to_bits(),
+                    z: 1.0f32.to_bits(),
+                },
+                ClearCmd::Clear {
+                    flags: 1,
+                    r: expected_ch,
+                    g: expected_ch,
+                    b: expected_ch,
+                    z: 1.0f32.to_bits(),
+                },
+            ],
+            "equal-size clears must not emit Op::Targets and must not sRGB-encode clear color"
+        );
+    }
+
+    /// Z5: Two palettised (P8) textures drawn with two palettes upload once each, do not
+    /// re-upload when switching palettes between frames, and only the texture whose palette
+    /// entries actually change re-uploads on palette animation.
+    #[test]
+    fn paletted_textures_upload_only_when_own_palette_changes() {
+        let mut ctx = crate::test_util::context_of(4 << 20);
+        let mut g = Gpu::new(64, 64);
+        let mut st = State::default();
+        super::super::reset_states(&mut st, true, 64, 64);
+
+        let count_writes = |words: &[u32]| -> usize {
+            let mut n = 0usize;
+            let mut i = 0usize;
+            while i < words.len() {
+                match words[i] {
+                    1 => {
+                        let blen = words.get(i + 3).copied().unwrap_or(0) as usize;
+                        i = i.saturating_add(4 + blen.div_ceil(4));
+                    }
+                    21 => {
+                        // Op::WriteTexture(tex, mip, layer, x, y, w, h, d, bpr, rpi, byte_len, bytes...)
+                        n += 1;
+                        let blen = words.get(i + 11).copied().unwrap_or(0) as usize;
+                        i = i.saturating_add(12 + blen.div_ceil(4));
+                    }
+                    _ => break,
+                }
+            }
+            n
+        };
+
+        let (t0, t1) = (0x9500_0100, 0x9500_0101);
+        for (h, addr) in [(t0, 0x10_0000u32), (t1, 0x10_1000u32)] {
+            ctx.memory.write::<[u8; 16]>(addr, [1u8; 16]);
+            let mut obj = super::super::surface(4, 4, fmt::P8, 0, super::super::D3DPOOL_MANAGED, 0);
+            obj.kind = Some(Kind::Texture);
+            obj.data = addr;
+            obj.dirty = true;
+            st.objects.insert(h, obj);
+        }
+
+        let pal0 = [[255, 0, 0, 255]; 256];
+        let pal1 = [[0, 255, 0, 255]; 256];
+        st.palettes.insert(0, pal0);
+        st.palette_versions.insert(0, 1);
+        st.palettes.insert(1, pal1);
+        st.palette_versions.insert(1, 1);
+
+        // Frame 1: draw t0 with palette 0 (1 upload), draw t1 with palette 1 (1 upload).
+        st.current_palette = 0;
+        g.palette = pal0;
+        let s0 = g.core.rec.recorded().len();
+        g.texture(&ctx, &mut st, t0).expect("t0");
+        assert_eq!(count_writes(&g.core.rec.recorded()[s0..]), 1);
+
+        st.current_palette = 1;
+        g.palette = pal1;
+        let s1 = g.core.rec.recorded().len();
+        g.texture(&ctx, &mut st, t1).expect("t1");
+        assert_eq!(count_writes(&g.core.rec.recorded()[s1..]), 1);
+
+        // Frame 2: switching back to palette 0 for t0 and palette 1 for t1 uploads ZERO times!
+        st.current_palette = 0;
+        g.palette = pal0;
+        let s2 = g.core.rec.recorded().len();
+        g.texture(&ctx, &mut st, t0).expect("t0 repeat");
+        assert_eq!(count_writes(&g.core.rec.recorded()[s2..]), 0);
+
+        st.current_palette = 1;
+        g.palette = pal1;
+        let s3 = g.core.rec.recorded().len();
+        g.texture(&ctx, &mut st, t1).expect("t1 repeat");
+        assert_eq!(count_writes(&g.core.rec.recorded()[s3..]), 0);
+
+        // Palette animation on palette 0 only: t0 re-uploads once, t1 stays at 0 uploads.
+        let pal0_v2 = [[0, 0, 255, 255]; 256];
+        st.palettes.insert(0, pal0_v2);
+        st.palette_versions.insert(0, 2);
+        st.current_palette = 0;
+        g.palette = pal0_v2;
+        let s4 = g.core.rec.recorded().len();
+        g.texture(&ctx, &mut st, t0).expect("t0 animated");
+        assert_eq!(count_writes(&g.core.rec.recorded()[s4..]), 1);
+
+        st.current_palette = 1;
+        g.palette = pal1;
+        let s5 = g.core.rec.recorded().len();
+        g.texture(&ctx, &mut st, t1).expect("t1 unaffected");
+        assert_eq!(count_writes(&g.core.rec.recorded()[s5..]), 0);
+    }
+
+    /// Z7 + Z22: Partial lock on a D3DPOOL_DEFAULT buffer uploads only the locked range,
+    /// not the entire buffer, and triggers no hazard submit when an earlier draw read a
+    /// disjoint range.
+    #[test]
+    fn partial_lock_default_buffer_uploads_only_locked_range() {
+        let mut ctx = crate::test_util::context_of(4 << 20);
+        let mut g = Gpu::new(64, 64);
+        let mut st = State::default();
+        super::super::reset_states(&mut st, true, 64, 64);
+
+        let vb = 0x9500_0200;
+        let addr = 0x10_2000u32;
+        ctx.memory.write::<[u8; 64]>(addr, [0x55u8; 64]);
+        st.objects.insert(
+            vb,
+            super::super::Object {
+                kind: Some(Kind::VertexBuffer),
+                pool: super::super::D3DPOOL_DEFAULT,
+                size: 64,
+                data: addr,
+                ..Default::default()
+            },
+        );
+
+        // First sync creates buffer and uploads 0..64; record draw reading 0..16.
+        let h = g
+            .sync_buffer(&ctx, &mut st, vb, false, (0, 16))
+            .expect("vb");
+        g.core.flush_data();
+        assert_eq!(
+            g.core.drawn.get(&h).map(Vec::as_slice),
+            Some(&[(0, 16)][..])
+        );
+
+        // Simulate a partial lock at offset 32, len 16 (flags = 0), then unlock.
+        {
+            let o = st.objects.get_mut(&vb).unwrap();
+            o.locked.push((32, 16));
+        }
+        let start = g.core.rec.recorded().len();
+        g.sync_buffer(&ctx, &mut st, vb, false, (0, 64))
+            .expect("vb partial");
+        g.core.flush_data();
+        let words = g.core.rec.recorded()[start..].to_vec();
+
+        // Expect exactly one Op::WriteBuffer (20) at offset 32, byte length 16, and no Submit (32).
+        let mut wb = Vec::new();
+        let mut submits = 0usize;
+        let mut i = 0usize;
+        while i < words.len() {
+            match words[i] {
+                20 => {
+                    // Op::WriteBuffer(buf, off, len, bytes...)
+                    let buf = words[i + 1];
+                    let off = words[i + 2];
+                    let blen = words[i + 3];
+                    wb.push((buf, off, blen));
+                    i = i.saturating_add(4 + (blen as usize).div_ceil(4));
+                }
+                32 => {
+                    submits += 1;
+                    i += 1;
+                }
+                other => panic!("unexpected opcode {other} in partial buffer upload"),
+            }
+        }
+        assert_eq!(wb, vec![(h, 32, 16)]);
+        assert_eq!(submits, 0);
+    }
+
+    /// Z22: Rotating swapchain surfaces swaps both texture storage and attachment views so
+    /// subsequent Present shows the rotated surface handle and invalidates cached targets.
+    #[test]
+    fn rotate_surfaces_presents_rotated_backbuffer_view() {
+        let ctx = crate::test_util::context_of(4 << 20);
+        let mut g = Gpu::new(64, 64);
+        let mut st = State::default();
+        super::super::reset_states(&mut st, true, 64, 64);
+
+        let (bb0, bb1) = (0x9500_0210, 0x9500_0211);
+        for h in [bb0, bb1] {
+            let mut s = super::super::surface(
+                64,
+                64,
+                fmt::A8R8G8B8,
+                super::super::D3DUSAGE_RENDERTARGET,
+                super::super::D3DPOOL_DEFAULT,
+                0,
+            );
+            s.kind = Some(Kind::Surface);
+            st.objects.insert(h, s);
+        }
+
+        let (v0_before, _) = g.attachment(&ctx, &mut st, bb0).expect("bb0");
+        let (v1_before, _) = g.attachment(&ctx, &mut st, bb1).expect("bb1");
+        assert_ne!(v0_before, v1_before);
+
+        // Present before rotate -> emits Op::Present with v0_before.
+        let s0 = g.core.rec.recorded().len();
+        assert!(g.present_inner(&ctx, &mut st, bb0));
+        let rec0 = g.core.rec.recorded()[s0..].to_vec();
+        assert_eq!(rec0, vec![Op::Present as u32, v0_before, 64, 64]);
+
+        // Rotate [bb0, bb1] -> bb0 now owns v1_before's texture/view, cur.targets cleared.
+        g.targets(&ctx, &mut st, [bb0, 0, 0, 0], 0);
+        assert!(g.core.cur.targets.is_some());
+        g.rotate_surfaces_inner(&ctx, &mut st, &[bb0, bb1]);
+        assert!(g.core.cur.targets.is_none());
+
+        // Present bb0 after rotate -> emits Op::Present with v1_before!
+        let s1 = g.core.rec.recorded().len();
+        assert!(g.present_inner(&ctx, &mut st, bb0));
+        let rec1 = g.core.rec.recorded()[s1..].to_vec();
+        assert_eq!(rec1, vec![Op::Present as u32, v1_before, 64, 64]);
+    }
+
+    /// Z10: WebGPU `ps_block` clamps `st.ps_const_f` once at upload for `ps_1_x` modules
+    /// and leaves `ps_2_0+` modules unclamped.
+    #[test]
+    fn ps_block_clamps_uniform_constants_only_for_ps_1_x() {
+        use super::super::shader::{asm::*, op, reg};
+
+        let mut g = Gpu::new(64, 64);
+        let mut st = State::default();
+        super::super::reset_states(&mut st, true, 64, 64);
+        st.ps_const_f[0] = [2.5, -3.0, 0.25, 1.0];
+
+        let words_to_bytes =
+            |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let ps14_h = 0x9500_0301;
+        let ps20_h = 0x9500_0302;
+        st.objects.insert(
+            ps14_h,
+            super::super::Object {
+                kind: Some(Kind::PixelShader),
+                blob: words_to_bytes(&[
+                    ps(1, 4),
+                    ins(op::MOV),
+                    dst(reg::TEMP, 0, 0xf),
+                    src(reg::CONST, 0, "xyzw", 0),
+                    END,
+                ]),
+                ..Default::default()
+            },
+        );
+        st.objects.insert(
+            ps20_h,
+            super::super::Object {
+                kind: Some(Kind::PixelShader),
+                blob: words_to_bytes(&[
+                    ps(2, 0),
+                    ins(op::MOV) | (2 << 24),
+                    dst(reg::COLOROUT, 0, 0xf),
+                    src(reg::CONST, 0, "xyzw", 0),
+                    END,
+                ]),
+                ..Default::default()
+            },
+        );
+
+        let k14 = ModKey::Ps(ps14_h, glsl::PsKey::default());
+        let (size14, l14) = {
+            let m = g.module(&st, k14).expect("ps14 module");
+            assert!(m.clamp_consts);
+            (m.size, m.layout)
+        };
+        let b14 = g.ps_block(&st, k14, size14, &l14);
+        assert_eq!(
+            b14[l14.c as usize].map(f32::from_bits),
+            [1.0, -1.0, 0.25, 1.0]
+        );
+
+        let k20 = ModKey::Ps(ps20_h, glsl::PsKey::default());
+        let (size20, l20) = {
+            let m = g.module(&st, k20).expect("ps20 module");
+            assert!(!m.clamp_consts);
+            (m.size, m.layout)
+        };
+        let b20 = g.ps_block(&st, k20, size20, &l20);
+        assert_eq!(
+            b20[l20.c as usize].map(f32::from_bits),
+            [2.5, -3.0, 0.25, 1.0]
         );
     }
 }

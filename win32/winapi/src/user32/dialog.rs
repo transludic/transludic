@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// MapDialogRect follows Wine's dlls/user32/dialog.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/user32/dialog.c:
+//   Copyright 1993, 1994, 1996 Alexandre Julliard
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
@@ -1124,6 +1132,9 @@ struct DlgInfo {
     made: bool,
     /// The control the focus goes back to (Wine: hwndFocus; DEFDLG_SaveFocus/RestoreFocus).
     focus: u32,
+    /// Dialog base units (default 8x16 system font, overridden by dialog_create DS_SETFONT).
+    x_base_unit: i32,
+    y_base_unit: i32,
 }
 
 static DLG_INFO: std::sync::Mutex<Option<std::collections::HashMap<u32, DlgInfo>>> =
@@ -1146,8 +1157,20 @@ pub(crate) fn init_info(hwnd: u32, default_id: Option<u32>) {
                 ended: false,
                 made: false,
                 focus: 0,
+                x_base_unit: 8,
+                y_base_unit: 16,
             },
         )
+    });
+}
+
+/// Record the dialog template's computed base units (Wine: DIALOGINFO.xBaseUnit/yBaseUnit).
+pub(crate) fn set_base_units(hwnd: u32, bx: i32, by: i32) {
+    with_info(|m| {
+        if let Some(i) = m.get_mut(&hwnd) {
+            i.x_base_unit = bx;
+            i.y_base_unit = by;
+        }
     });
 }
 
@@ -1355,6 +1378,8 @@ pub(crate) fn def_dlg_proc(
                 ended: false,
                 made: false,
                 focus: 0,
+                x_base_unit: 8,
+                y_base_unit: 16,
             });
         });
     }
@@ -1402,6 +1427,8 @@ pub(crate) fn def_dlg_proc(
                             ended: false,
                             made: false,
                             focus: 0,
+                            x_base_unit: 8,
+                            y_base_unit: 16,
                         })
                         .id_result = w;
                 });
@@ -1486,18 +1513,15 @@ pub fn DefDlgProcW(ctx: &mut Context, hDlg: HWND, Msg: u32, wParam: u32, lParam:
     def_dlg_proc(ctx, hDlg.to_raw(), Msg, wParam, lParam, true)
 }
 
-/// Wine: dlls/user32/dialog.c IsDialogMessageW: FALSE for a message not for the dialog or one
-/// of its descendants. A WM_KEYDOWN asks the window WM_GETDLGCODE first: a navigation key it
-/// doesn't want (Tab without DLGC_WANTTAB, an arrow without DLGC_WANTARROWS, Enter, Escape,
-/// Cancel, Execute; none with DLGC_WANTMESSAGE) is the dialog's (dialog_key, which can say
-/// FALSE for Tab).
-/// Everything else is translated (TranslateMessage: a loop that hands every message to
-/// IsDialogMessage gets its WM_CHAR from it, issue 1163) and dispatched, TRUE. A key the
-/// dialog's is handled by dialog_key and neither translated nor dispatched (issue 1173).
-/// Mnemonics and the MSGF_DIALOGBOX hook aren't done (faked). Strict import gate (StarCraft):
-/// it was unimplemented.
-#[win32_derive::dllexport]
-pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -> bool {
+/// Shared body for IsDialogMessageA/W (Wine: dlls/user32/dialog.c IsDialogMessageW): returns
+/// FALSE for a message not targeting the dialog or one of its descendants. A WM_KEYDOWN asks
+/// the window WM_GETDLGCODE first: a navigation key it does not want (Tab without DLGC_WANTTAB,
+/// an arrow without DLGC_WANTARROWS, Enter, Escape, Cancel, Execute; none with
+/// DLGC_WANTMESSAGE) is handled by `dialog_key` and neither translated nor dispatched (issue
+/// 1173). Everything else is translated (TranslateMessage so a loop handing every message to
+/// IsDialogMessage gets its WM_CHAR, issue 1163) and dispatched, returning TRUE. Mnemonics and
+/// the MSGF_DIALOGBOX hook are not implemented (faked).
+fn is_dialog_message(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>, wide: bool) -> bool {
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_GETDLGCODE: u32 = 0x0087;
     const DLGC_WANTARROWS: u32 = 0x1;
@@ -1518,7 +1542,14 @@ pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -
     let Some((hwnd, message, wparam)) = crate::guest::user_bytes(&ctx.memory, lpMsg.addr, 28)
         .and_then(|b| Some((dword(b, 0)?, dword(b, 4)?, dword(b, 8)?)))
     else {
-        crate::guest::bad_pointer("IsDialogMessageA", lpMsg.addr);
+        crate::guest::bad_pointer(
+            if wide {
+                "IsDialogMessageW"
+            } else {
+                "IsDialogMessageA"
+            },
+            lpMsg.addr,
+        );
         return false;
     };
     let dlg = hDlg.to_raw();
@@ -1552,8 +1583,94 @@ pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -
         }
     }
     super::TranslateMessage(ctx, Ptr::new(lpMsg.addr));
-    super::DispatchMessageA(ctx, lpMsg);
+    if wide {
+        super::DispatchMessageW(ctx, lpMsg);
+    } else {
+        super::DispatchMessageA(ctx, lpMsg);
+    }
     true
+}
+
+/// ANSI variant of IsDialogMessageW (dispatches via DispatchMessageA).
+// Wine: dlls/user32/dialog.c IsDialogMessageA
+#[win32_derive::dllexport]
+pub fn IsDialogMessageA(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -> bool {
+    is_dialog_message(ctx, hDlg, lpMsg, false)
+}
+
+/// Wine: dlls/user32/dialog.c IsDialogMessageW.
+#[win32_derive::dllexport]
+pub fn IsDialogMessageW(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>) -> bool {
+    is_dialog_message(ctx, hDlg, lpMsg, true)
+}
+
+/// Wine: dlls/user32/dialog.c CheckRadioButton: sends BM_SETCHECK(BST_CHECKED) to child
+/// windows with id == `nIDCheckButton` and BM_SETCHECK(BST_UNCHECKED) to others in
+/// `nIDFirstButton..=nIDLastButton`.
+#[win32_derive::dllexport]
+pub fn CheckRadioButton(
+    ctx: &mut Context,
+    hDlg: HWND,
+    nIDFirstButton: i32,
+    nIDLastButton: i32,
+    nIDCheckButton: i32,
+) -> bool {
+    const BM_SETCHECK: u32 = 0x00f1;
+    const BST_UNCHECKED: u32 = 0;
+    const BST_CHECKED: u32 = 1;
+    const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+    let dlg = hDlg.to_raw();
+    if !super::wnd::is_window(dlg) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    }
+    let children: Vec<(u32, i32)> = {
+        let ws = super::state().windows.borrow();
+        let mut stack = vec![dlg];
+        let mut out = Vec::new();
+        while let Some(parent) = stack.pop() {
+            for (&h, w) in &ws.windows {
+                if w.parent == parent && h != parent {
+                    out.push((h, w.id as i32));
+                    stack.push(h);
+                }
+            }
+        }
+        out
+    };
+    for (child, id) in children {
+        if id >= nIDFirstButton && id <= nIDLastButton {
+            let state = if id == nIDCheckButton {
+                BST_CHECKED
+            } else {
+                BST_UNCHECKED
+            };
+            super::wnd::send_message(ctx, child, BM_SETCHECK, state, 0);
+        }
+    }
+    true
+}
+
+/// Wine: dlls/user32/dialog.c MapDialogRect: converts dialog template units in `lpRect` to
+/// pixels using the dialog's base units (`xBaseUnit / 4`, `yBaseUnit / 8`).
+// provenance: wine-port dlls/user32/dialog.c MapDialogRect (LGPL-2.1-or-later)
+#[win32_derive::dllexport]
+pub fn MapDialogRect(ctx: &mut Context, hDlg: HWND, lpRect: Ptr<crate::RECT>) -> bool {
+    let Some((bx, by)) = with_info(|m| {
+        m.get(&hDlg.to_raw())
+            .map(|i| (i.x_base_unit, i.y_base_unit))
+    }) else {
+        return false;
+    };
+    let Some(mut r) = lpRect.read(&ctx.memory) else {
+        crate::guest::bad_pointer("MapDialogRect", lpRect.addr);
+        return false;
+    };
+    r.left = super::dialog_create::mul_div(r.left, bx, 4);
+    r.right = super::dialog_create::mul_div(r.right, bx, 4);
+    r.top = super::dialog_create::mul_div(r.top, by, 8);
+    r.bottom = super::dialog_create::mul_div(r.bottom, by, 8);
+    lpRect.write(&mut ctx.memory, r).is_some()
 }
 
 /// IsDialogMessage's navigation key `vk` the window didn't want, for dialog `dlg`

@@ -1,9 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// TranslateMDISysAccel follows Wine's dlls/user32/mdi.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/user32/mdi.c:
+//   Copyright 1994, Bob Amstadt
+//   Copyright 1995,1996 Alex Korobka
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! MDI, the multiple-document interface: the MDIClient class's window procedure,
 //! DefFrameProcA/W, DefMDIChildProcA/W, CreateMDIWindowA/W and CreateWindowEx's WS_EX_MDICHILD
 //! rules (issue 1472: DefFrameProc was missing, so an MDI frame's WM_NCCREATE got 0 from the soft
 //! stub and its CreateWindowEx returned NULL).
 //!
-//! Our own structure, written from Wine's behaviour (dlls/user32/mdi.c, cited per function).
+//! Mostly our own structure, written from Wine's behaviour (dlls/user32/mdi.c, cited per
+//! function; `TranslateMDISysAccel` is marked `wine-port`).
 //! Each client's state (Wine's MDICLIENTINFO) is host-side, keyed by the client window, made at
 //! its WM_NCCREATE and dropped at its WM_DESTROY.
 //!
@@ -1395,4 +1405,63 @@ pub fn CreateMDIWindowW(
         true,
     )
     .map_or(0, |w| w.to_raw())
+}
+
+/// Wine: dlls/user32/mdi.c TranslateMDISysAccel: translates Ctrl+F6/Ctrl+Tab (with optional Shift)
+/// and Ctrl+F4/Ctrl+RButton into WM_SYSCOMMAND on the MDI client's active enabled child.
+// provenance: wine-port dlls/user32/mdi.c TranslateMDISysAccel (LGPL-2.1-or-later)
+#[win32_derive::dllexport]
+pub fn TranslateMDISysAccel(
+    ctx: &mut Context,
+    hWndClient: HWND,
+    lpMsg: crate::Ptr<super::MSG>,
+) -> bool {
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const VK_RBUTTON: u32 = 0x02;
+    const VK_TAB: u32 = 0x09;
+    const VK_SHIFT: u32 = 0x10;
+    const VK_CONTROL: u32 = 0x11;
+    const VK_MENU: u32 = 0x12;
+    const VK_F4: u32 = 0x73;
+    const VK_F6: u32 = 0x75;
+
+    let Some(raw) = crate::guest::user_bytes(&ctx.memory, lpMsg.addr, 28) else {
+        return false;
+    };
+    let dword = |at: usize| {
+        raw.get(at..at.saturating_add(4))
+            .and_then(|d| <[u8; 4]>::try_from(d).ok())
+            .map(u32::from_le_bytes)
+    };
+    let (Some(message), Some(wparam)) = (dword(4), dword(8)) else {
+        return false;
+    };
+    if message != WM_KEYDOWN && message != WM_SYSKEYDOWN {
+        return false;
+    }
+    let Some(ci) = info(hWndClient.to_raw()) else {
+        return false;
+    };
+    if ci.active == 0 || !super::IsWindowEnabled(ctx, h(ci.active)) {
+        return false;
+    }
+    let ctrl = (super::GetKeyState(ctx, VK_CONTROL) as u16) & 0x8000 != 0;
+    let alt = (super::GetKeyState(ctx, VK_MENU) as u16) & 0x8000 != 0;
+    if !ctrl || alt {
+        return false;
+    }
+    let sys_cmd = match wparam {
+        VK_F6 | VK_TAB => {
+            if (super::GetKeyState(ctx, VK_SHIFT) as u16) & 0x8000 != 0 {
+                SC_NEXTWINDOW
+            } else {
+                SC_PREVWINDOW
+            }
+        }
+        VK_F4 | VK_RBUTTON if is_close_enabled(ctx, ci.active, 0) => SC_CLOSE,
+        _ => return false,
+    };
+    send(ctx, ci.active, WM_SYSCOMMAND, sys_cmd, wparam);
+    true
 }

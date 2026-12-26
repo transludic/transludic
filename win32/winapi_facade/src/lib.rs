@@ -12,8 +12,8 @@ pub use d3dx9::d3dx9_27;
 pub use misc::{
     avifil32, avrt, clientsdk, comctl32, comdlg32, crtdll, crypt32, dbghelp, faultrep, imagehlp,
     iphlpapi, mapi32, mpr, msacm32, msacm32_adpcm_wine, mscoree, msvfw32, netapi32, oleacc,
-    oleaut32, pdh, powrprof, rpcrt4, setupapi, shfolder, shlwapi, tapi32, urlmon, uxtheme, version,
-    wininet, winspool, wintrust, wmvcore, wnaspi32, x3daudio1_1, xinput1_3,
+    oleaut32, pdh, powrprof, rpcrt4, setupapi, shfolder, shlwapi, shlwapi_stream, tapi32, urlmon,
+    uxtheme, version, wininet, winspool, wintrust, wmvcore, wnaspi32, x3daudio1_1, xinput1_3,
 };
 pub use winapi_core::*;
 
@@ -242,6 +242,15 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     // address). ddraw's importers renumber (tc sorts by name); d3d6's layouts gain it too.
     ("ddraw", &["DDrawWindowProc"]),
     ("d3d6", &["DDrawWindowProc"]),
+    // File-backed COM IStream for shlwapi's SHCreateStreamOnFile* (shlwapi_stream.rs), under its
+    // own pseudo-DLL "shlwapi_stream" so existing shlwapi importers keep their builtin numbering.
+    ("shlwapi_stream", shlwapi_stream::FileStream::EXPORTS),
+    // CoGetMalloc's singleton IMalloc COM interface (ole32/malloc.rs).
+    ("ole32", ole32::IMalloc::EXPORTS),
+    // CreateErrorInfo's COM interfaces (oleaut32/errorinfo.rs).
+    ("oleaut32", oleaut32::IErrorInfo::EXPORTS),
+    ("oleaut32", oleaut32::ICreateErrorInfo::EXPORTS),
+    ("oleaut32", oleaut32::ISupportErrorInfo::EXPORTS),
 ];
 
 /// Every dll's dynamic exports: DYNAMIC_EXPORTS, then the extern modules' (whose functions may
@@ -657,6 +666,27 @@ mod dsound {
                     .binary_search_by(|(k, _)| (*k).cmp("dsound::DirectSoundCreate"))
                     .is_ok()
             );
+        }
+
+        /// FileStream's COM methods are registered under the pseudo-DLL "shlwapi_stream" in both
+        /// DYNAMIC_EXPORTS and BUILTIN_TABLE so tc-translated games can opt in via
+        /// "dynamic shlwapi_stream".
+        #[test]
+        fn shlwapi_file_stream_exports_are_registered() {
+            let dyn_names: Vec<&str> = crate::dynamic_exports()
+                .filter(|(d, _)| *d == "shlwapi_stream")
+                .flat_map(|(_, n)| n.iter().copied())
+                .collect();
+            assert_eq!(dyn_names, crate::shlwapi_stream::FileStream::EXPORTS);
+            for method in crate::shlwapi_stream::FileStream::EXPORTS {
+                let key = format!("shlwapi_stream::{method}");
+                assert!(
+                    crate::BUILTIN_TABLE
+                        .binary_search_by(|(k, _)| (*k).cmp(key.as_str()))
+                        .is_ok(),
+                    "missing builtin {key}"
+                );
+            }
         }
     }
 }

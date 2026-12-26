@@ -340,6 +340,7 @@ macro_rules! synced {
                 autogen_dirty,
                 lights,
                 palettes,
+                palette_versions,
                 screen_palette,
                 textures,
                 streams,
@@ -369,7 +370,9 @@ impl Mirror {
             (($($f:ident),*), ($($g:ident),*)) => {
                 let State {
                     objects: _,
+                    device_gen: _,
                     queries: _,
+                    draw_samples: _,
                     cursor_visible: _,
                     cursor_set: _,
                     stateblocks: _,
@@ -576,6 +579,7 @@ impl Replica {
             }
             o.locked.clear();
             o.discarded = false;
+            o.depth_gpu_dirty = false;
             format!("{o:?}")
         };
         for (k, o) in game.objects.iter() {

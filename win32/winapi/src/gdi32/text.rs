@@ -4,6 +4,13 @@
 // Wine 12.0-rc1 dlls/win32u/font.c:
 //   Copyright 1993 Alexandre Julliard
 //   Copyright 2002,2003 Shachar Shemesh
+// Wine 12.0-rc1 dlls/gdi32/text.c:
+//   Copyright 1993 Alexandre Julliard
+//   Copyright 1997 Alex Korobka
+//   Copyright 2002,2003 Shachar Shemesh
+//   Copyright 2007 Maarten Lankhorst
+//   Copyright 2010 CodeWeavers, Aric Stewart
+//   -- Copyright (C) 1999-2005, ASMUS, Inc.
 // The parts derived from Wine are under the GNU Lesser General Public License,
 // version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
@@ -648,7 +655,13 @@ pub fn SetBkMode(_ctx: &mut Context, hdc: HDC, mode: i32) -> i32 {
     ) {
         return r as i32;
     }
-    set_dc_value(hdc, 0, |dc| std::mem::replace(&mut dc.bk_mode, mode) as u32) as i32
+    let mut state = gdi32::lock();
+    let Some(dc) = state.dcs.get_mut(hdc) else {
+        drop(state);
+        crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return 0;
+    };
+    std::mem::replace(&mut dc.bk_mode, mode)
 }
 
 // Wine: dlls/gdi32/dc.c GetBkMode
@@ -722,7 +735,12 @@ fn textmetric_a(tm: &TextMetric) -> Vec<u8> {
     let w = textmetric_w(tm);
     let mut v = w.get(..44).unwrap_or_default().to_vec();
     let (first, last) = if tm.charset == font::SYMBOL_CHARSET {
-        (0x1e, 0xff)
+        let last = if tm.ansi_last_char != 0 {
+            tm.ansi_last_char
+        } else {
+            0xff
+        };
+        (0x1e, last)
     } else if tm.pitch_and_family & 0x04 != 0 {
         // TMPF_TRUETYPE
         (
@@ -963,12 +981,17 @@ fn justify(advances: &mut [i32], is_break: impl Fn(usize) -> bool, extra: i32, r
     }
 }
 
-// Wine: dlls/gdi32/dc.c SetTextCharacterExtra (the previous value; 0x80000000 for a bad DC)
+// Wine: dlls/gdi32/dc.c SetTextCharacterExtra (the previous value; 0x80000000 for a bad DC,
+// Windows sets ERROR_INVALID_PARAMETER: gdi32 tests dc.c:94)
 #[win32_derive::dllexport]
 pub fn SetTextCharacterExtra(_ctx: &mut Context, hdc: HDC, extra: i32) -> i32 {
-    set_dc_value(hdc, 0x8000_0000, |dc| {
-        std::mem::replace(&mut dc.char_extra, extra) as u32
-    }) as i32
+    let mut state = gdi32::lock();
+    let Some(dc) = state.dcs.get_mut(hdc) else {
+        drop(state);
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0x8000_0000u32 as i32;
+    };
+    std::mem::replace(&mut dc.char_extra, extra)
 }
 
 // Wine: dlls/gdi32/dc.c GetTextCharacterExtra (0x80000000 for a bad DC)
@@ -1098,6 +1121,89 @@ pub fn GetTextExtentPointW(ctx: &mut Context, hdc: HDC, lpString: u32, c: i32, p
 #[win32_derive::dllexport]
 pub fn GetTextExtentPointA(ctx: &mut Context, hdc: HDC, lpString: u32, c: i32, psizl: u32) -> bool {
     GetTextExtentPoint32A(ctx, hdc, lpString, c, psizl)
+}
+
+/// Wine: dlls/gdi32/text.c GdiGetCharDimensions: fills optional TEXTMETRICW and height,
+/// measures the 52-letter Latin alphabet, and returns `(sz.cx / 26 + 1) / 2` (0 on bad DC).
+// provenance: wine-port dlls/gdi32/text.c GdiGetCharDimensions (LGPL-2.1-or-later)
+#[win32_derive::dllexport]
+pub fn GdiGetCharDimensions(ctx: &mut Context, hdc: HDC, lptm: u32, height: u32) -> i32 {
+    if lptm != 0 && !GetTextMetricsW(ctx, hdc, lptm) {
+        return 0;
+    }
+    let Some(f) = realize(&mut gdi32::lock(), hdc) else {
+        return 0;
+    };
+    let tm = f.tm();
+    let cy = tm.height;
+    if height != 0 && !guest::write_bytes(&mut ctx.memory, height, &cy.to_le_bytes()) {
+        guest::bad_pointer("GdiGetCharDimensions", height);
+        return 0;
+    }
+    const ALPHABET: [u32; 52] = [
+        b'a' as u32,
+        b'b' as u32,
+        b'c' as u32,
+        b'd' as u32,
+        b'e' as u32,
+        b'f' as u32,
+        b'g' as u32,
+        b'h' as u32,
+        b'i' as u32,
+        b'j' as u32,
+        b'k' as u32,
+        b'l' as u32,
+        b'm' as u32,
+        b'n' as u32,
+        b'o' as u32,
+        b'p' as u32,
+        b'q' as u32,
+        b'r' as u32,
+        b's' as u32,
+        b't' as u32,
+        b'u' as u32,
+        b'v' as u32,
+        b'w' as u32,
+        b'x' as u32,
+        b'y' as u32,
+        b'z' as u32,
+        b'A' as u32,
+        b'B' as u32,
+        b'C' as u32,
+        b'D' as u32,
+        b'E' as u32,
+        b'F' as u32,
+        b'G' as u32,
+        b'H' as u32,
+        b'I' as u32,
+        b'J' as u32,
+        b'K' as u32,
+        b'L' as u32,
+        b'M' as u32,
+        b'N' as u32,
+        b'O' as u32,
+        b'P' as u32,
+        b'Q' as u32,
+        b'R' as u32,
+        b'S' as u32,
+        b'T' as u32,
+        b'U' as u32,
+        b'V' as u32,
+        b'W' as u32,
+        b'X' as u32,
+        b'Y' as u32,
+        b'Z' as u32,
+    ];
+    let extra = gdi32::lock().dcs.get(hdc).map_or(0, |dc| dc.char_extra);
+    let mut cx = 0i32;
+    for a in f.advances(&ALPHABET) {
+        cx = cx.saturating_add(a.saturating_add(extra));
+    }
+    cx.checked_div(26)
+        .unwrap_or(0)
+        .saturating_add(1)
+        .checked_div(2)
+        .unwrap_or(0)
 }
 
 /// Wine: dlls/win32u/font.c NtGdiGetCharWidthW (last < first: FALSE).
@@ -1335,6 +1441,7 @@ pub fn GetGlyphOutlineW(
     let ch = uChar & 0xffff;
     enum Out {
         Error,
+        BitmapFont,
         Metrics(font::GlyphInfo),
         /// A bitmap's size and, when it was drawn, its bytes; a glyph without one (needed 0)
         /// is an error when there's a buffer.
@@ -1343,6 +1450,11 @@ pub fn GetGlyphOutlineW(
         Outline(font::GlyphInfo, Vec<u8>),
     }
     let out = with_face(hdc, |r, f| {
+        // Wine: dlls/gdi32/tests/font.c test_bitmap_font_metrics: GetGlyphOutline fails on
+        // raster/bitmap fonts with GDI_ERROR / ERROR_CAN_NOT_COMPLETE.
+        if r.bitmap.is_some() {
+            return Out::BitmapFont;
+        }
         let Some(f) = f else { return Out::Error };
         let g = if by_index {
             match r.glyph_for_index(f, ch) {
@@ -1377,6 +1489,10 @@ pub fn GetGlyphOutlineW(
     });
     let (info, ret) = match out {
         None | Some(Out::Error) => return GDI_ERROR,
+        Some(Out::BitmapFont) => {
+            crate::kernel32::set_last_error(1003); // ERROR_CAN_NOT_COMPLETE
+            return GDI_ERROR;
+        }
         Some(Out::Metrics(info)) => (info, 1),
         Some(Out::Bitmap(info, needed, bits)) => {
             let needed = u32::try_from(needed).unwrap_or(u32::MAX);
@@ -2875,7 +2991,7 @@ pub fn ExtTextOutW(
     c: u32,
     lpDx: u32,
 ) -> bool {
-    if c > i32::MAX as u32 {
+    if c > i32::MAX as u32 || (options & ETO_PDY != 0 && lpDx == 0) {
         return false;
     }
     if options & ETO_GLYPH_INDEX != 0 {
@@ -2913,7 +3029,7 @@ pub fn ExtTextOutA(
     c: u32,
     lpDx: u32,
 ) -> bool {
-    if c > i32::MAX as u32 {
+    if c > i32::MAX as u32 || (options & ETO_PDY != 0 && lpDx == 0) {
         return false;
     }
     if options & ETO_GLYPH_INDEX != 0 {
@@ -3238,11 +3354,16 @@ pub fn GetObjectType(_ctx: &mut Context, h: HGDIOBJ) -> u32 {
             Some(super::metafile::Recorder::Emf { .. }) => return 12,
             None => {}
         }
-        // (A display DC, CreateDC("DISPLAY") or GetDC(NULL), is OBJ_DC too: dcobj.rs.)
-        return if dc.hwnd == 0 && !dc.display {
-            OBJ_MEMDC
-        } else {
+        // (A display DC, CreateDC("DISPLAY") or GetDC(NULL), is OBJ_DC too: dcobj.rs.
+        // A CS_CLASSDC whose window was destroyed has dc.hwnd == 0 but is still a DCE: OBJ_DC.)
+        if dc.hwnd != 0 || dc.display {
+            return OBJ_DC;
+        }
+        drop(state);
+        return if crate::user32::dce::is_dce(h) {
             OBJ_DC
+        } else {
+            OBJ_MEMDC
         };
     }
     match state.objects.get(h) {

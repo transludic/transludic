@@ -1,0 +1,12 @@
+# win32/winapi_misc/src/shlwapi/tests_string_wine.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_misc/src/shlwapi/tests_string_wine.rs"
+class = "wine-data"
+scope = "partial"
+functions = ["run_printf_tests", "run_cmp_tests"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/shlwapi/tests/string.c test_printf_format", "wine-12.0-rc1 dlls/shlwapi/tests/string.c test_StrCmpLogicalW"]
+introduced_by = ["3893745a", "0c8ca52d"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "Wine test_printf_format and test_StrCmpLogicalW case tables copied from dlls/shlwapi/tests/string.c; the rest of the file is wine-informed"

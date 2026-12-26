@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// best_format follows Wine's dlls/opengl32/wgl.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Pixel formats and wglSwapBuffers (gdi32's ChoosePixelFormat, DescribePixelFormat,
 //! GetPixelFormat, SetPixelFormat and SwapBuffers call these, as Wine's gdi32/opengl.c does).
 //!
@@ -58,6 +64,35 @@ const fn format(depth: u8, stencil: u8) -> Pfd {
 }
 
 const FORMATS: [Pfd; 2] = [format(24, 8), format(0, 0)];
+
+/// Summary of one pixel format offered by `FORMATS`, for `WGL_ARB_pixel_format`
+/// (`opengl32_core::wglChoosePixelFormatARB` / `wglGetPixelFormatAttribivARB`).
+#[derive(Clone, Copy)]
+pub(crate) struct FormatInfo {
+    pub index: i32,
+    pub flags: u32,
+    pub color: u8,
+    pub alpha: u8,
+    pub depth: u8,
+    pub stencil: u8,
+}
+
+pub(crate) fn format_count() -> usize {
+    FORMATS.len()
+}
+
+pub(crate) fn format_info(index: i32) -> Option<FormatInfo> {
+    let i = usize::try_from(index).ok()?.checked_sub(1)?;
+    let f = FORMATS.get(i)?;
+    Some(FormatInfo {
+        index,
+        flags: f.flags,
+        color: f.color,
+        alpha: f.alpha,
+        depth: f.depth,
+        stencil: f.stencil,
+    })
+}
 
 /// Formats set on windows (by HWND) and on memory DCs (by HDC).
 static SET: Mutex<Option<HashMap<(bool, u32), i32>>> = Mutex::new(None);

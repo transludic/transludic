@@ -220,10 +220,14 @@ fn mta_ended_by_usage_revokes() {
                 1,
                 "the MTA lives on: still registered"
             );
-            crate::ole32::mta_usage(false);
+            crate::ole32::mta_usage_release(&mut ctx);
+            assert_eq!(
+                *calls.borrow(),
+                [CALLBACK_1, CALLBACK_1],
+                "released immediately when the last MTA hold drops"
+            );
             assert_eq!(CoInitializeEx(&mut ctx, 0, COINIT_MULTITHREADED), S_OK);
             assert_eq!(get(&mut ctx), REGDB_E_CLASSNOTREG);
-            assert_eq!(*calls.borrow(), [CALLBACK_1, CALLBACK_1], "released");
             CoUninitialize(&mut ctx);
         },
     );

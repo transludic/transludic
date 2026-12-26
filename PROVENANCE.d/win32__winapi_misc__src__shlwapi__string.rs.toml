@@ -1,0 +1,12 @@
+# win32/winapi_misc/src/shlwapi/string.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_misc/src/shlwapi/string.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["parse_i64_ex", "StrChrNW", "StrCmpW", "StrCmpIW", "StrCmpNA", "StrCmpNIA", "StrCmpNW", "StrCmpNIW", "IntlStrEqWorkerA", "IntlStrEqWorkerW", "StrDupA", "StrDupW", "SHStrDupA", "SHStrDupW", "wvnsprintf_impl", "wnsprintfA", "wnsprintfW"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/kernelbase/string.c StrToInt64ExW", "wine-12.0-rc1 dlls/kernelbase/string.c StrChrNW, StrCmpW, StrCmpIW, StrCmpNA, StrCmpNIA, StrCmpNW, StrCmpNIW, StrIsIntlEqualA, StrIsIntlEqualW, StrDupA, StrDupW", "wine-12.0-rc1 dlls/shcore/main.c SHStrDupA, SHStrDupW", "wine-12.0-rc1 dlls/shlwapi/shlwapi_main.c wvnsprintfA, wnsprintfA, wnsprintfW"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "parse_i64_ex follows Wine dlls/kernelbase/string.c StrToInt64ExW; the rest of the file is wine-informed; StrChrNW, StrCmpW, StrCmpIW, StrCmpNA, StrCmpNIA, StrCmpNW, StrCmpNIW, IntlStrEqWorkerA, IntlStrEqWorkerW, StrDupA, StrDupW, SHStrDupA, SHStrDupW, wvnsprintf_impl, wnsprintfA, wnsprintfW labelled as following Wine (ticket 3398)"

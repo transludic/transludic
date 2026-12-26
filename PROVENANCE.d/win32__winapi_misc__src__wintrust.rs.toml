@@ -2,11 +2,11 @@
 path = "win32/winapi_misc/src/wintrust.rs"
 class = "wine-port"
 scope = "partial"
-functions = ["WinVerifyTrust"]
+functions = ["WinVerifyTrust", "WTHelperGetProvSignerFromChain", "WTHelperGetProvCertFromChain"]
 licence = "LGPL-2.1-or-later"
-upstream = ["dlls/wintrust/wintrust_main.c WinVerifyTrust (lines 658-715)"]
+upstream = ["dlls/wintrust/wintrust_main.c WinVerifyTrust (lines 658-715)", "wine-12.0-rc1 dlls/wintrust/wintrust_main.c WTHelperGetProvSignerFromChain, WTHelperGetProvCertFromChain"]
 introduced_by = ["88d72676"]
 found_by = "review"
 status = "tainted"
 replaced_by = {}
-note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"
+note = "borderline items: see the inventory; found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit; WTHelperGetProvSignerFromChain, WTHelperGetProvCertFromChain labelled as following Wine (ticket 3398)"

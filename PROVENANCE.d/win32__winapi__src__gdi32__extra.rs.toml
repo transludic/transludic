@@ -1,0 +1,12 @@
+# win32/winapi/src/gdi32/extra.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/gdi32/extra.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["CreateBitmapIndirect", "CreateDIBitmap"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/gdi32/objects.c CreateBitmapIndirect, CreateDIBitmap", "wine-12.0-rc1 dlls/win32u/dib.c NtGdiCreateDIBitmapInternal"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "CreateBitmapIndirect, CreateDIBitmap follow Wine (labelled, ticket 3398); the rest of the file is wine-informed or its own; CreateBitmapIndirect, CreateDIBitmap labelled as following Wine (ticket 3398)"

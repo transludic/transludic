@@ -13,8 +13,28 @@
 
 use runtime::Context;
 
+mod istream;
+pub use istream::*;
+mod path;
+pub use path::*;
+mod path_wine;
+mod printf_wine;
+mod string;
+pub use string::*;
+mod url_assoc;
+pub use url_assoc::*;
 mod wide;
 pub use wide::*;
+
+#[cfg(test)]
+#[path = "shlwapi/tests_path_wine.rs"]
+mod path_wine_tests;
+#[cfg(test)]
+#[path = "shlwapi/tests_string_path.rs"]
+mod string_path_tests;
+#[cfg(test)]
+#[path = "shlwapi/tests_string_wine.rs"]
+mod string_wine_tests;
 
 /// `pszPath` advanced by `n` bytes (a position inside its string, which read_cstr found in
 /// guest memory, so this doesn't wrap; saturating if it would).

@@ -1,0 +1,12 @@
+# win32/winapi_misc/src/oleaut32/variant_ops.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_misc/src/oleaut32/variant_ops.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["VariantCopyInd", "VarBstrCmp", "VarBstrCat", "VarCat", "cmp_bstr_against_other", "choose_numeric_domain", "compare_numeric", "VarCmp"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/oleaut32/variant.c VariantCopyInd", "wine-12.0-rc1 dlls/oleaut32/vartype.c VarBstrCmp", "wine-12.0-rc1 dlls/oleaut32/vartype.c VarBstrCat", "wine-12.0-rc1 dlls/oleaut32/variant.c VarCat, VarCmp"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "VariantCopyInd and VarBstrCmp follow Wine; the rest of the file is wine-informed; VarBstrCat, VarCat, cmp_bstr_against_other, choose_numeric_domain, compare_numeric, VarCmp labelled as following Wine (ticket 3398)"

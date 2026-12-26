@@ -2,9 +2,9 @@
 path = "win32/winapi/src/d3d9/mod.rs"
 class = "wine-port"
 scope = "partial"
-functions = ["vdecl_convert_fvf", "reset_states", "get_private_data", "out_blob", "Query::GetData"]
+functions = ["vdecl_convert_fvf", "reset_states", "get_private_data", "out_blob", "Query::GetData", "clip_and_viewport_vertex"]
 licence = "LGPL-2.1-or-later"
-upstream = ["wine-12.0-rc1 dlls/d3d9/vertexdeclaration.c", "wine-12.0-rc1 dlls/d3d9 (out_blob, Query GetData: near-ports, the panicburn lane says)"]
+upstream = ["wine-12.0-rc1 dlls/d3d9/vertexdeclaration.c", "wine-12.0-rc1 dlls/d3d9 (out_blob, Query GetData: near-ports, the panicburn lane says)", "wine-12.0-rc1 dlls/wined3d/device.c process_vertices_strided"]
 introduced_by = ["7d3a876d"]
 found_by = "review"
 status = "tainted"

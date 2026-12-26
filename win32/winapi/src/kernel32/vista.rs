@@ -5,6 +5,10 @@
 //   Copyright 1993 John Burton
 //   Copyright 1996, 2004 Alexandre Julliard
 //   Copyright 2008 Jeff Zaroyko
+// Wine 12.0-rc1 dlls/kernelbase/string.c:
+//   Copyright 2019 Nikolay Sivov for CodeWeavers
+// Wine 12.0-rc1 dlls/ntdll/unix/virtual.c:
+//   Copyright 1997, 2002, 2020 Alexandre Julliard
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
@@ -741,6 +745,60 @@ pub fn lstrcpynA(ctx: &mut Context, lpString1: u32, lpString2: u32, iMaxLength: 
         i += 1;
     }
     ctx.memory.write::<u8>(lpString1 + i, 0);
+    lpString1
+}
+
+/// lstrcpynW: copies up to `iMaxLength - 1` UTF-16 code units from `lpString2` to `lpString1`
+/// and always writes a NUL terminator when `iMaxLength != 0`.
+// Wine: dlls/kernelbase/string.c KERNELBASE_lstrcpynW
+// provenance: wine-port dlls/kernelbase/string.c KERNELBASE_lstrcpynW (LGPL-2.1-or-later)
+#[win32_derive::dllexport]
+pub fn lstrcpynW(ctx: &mut Context, lpString1: u32, lpString2: u32, iMaxLength: i32) -> u32 {
+    let mut count = iMaxLength as u32;
+    if count == 0 {
+        return lpString1;
+    }
+    if lpString1 == 0 || (count > 1 && lpString2 == 0) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let mut i: u32 = 0;
+    while count > 1 {
+        let Some(src_off) = lpString2.checked_add(i.saturating_mul(2)) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let Some(src_bytes) = crate::guest::user_bytes(&ctx.memory, src_off, 2) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let Ok(pair) = <[u8; 2]>::try_from(src_bytes) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        let unit = u16::from_le_bytes(pair);
+        if unit == 0 {
+            break;
+        }
+        let Some(dst_off) = lpString1.checked_add(i.saturating_mul(2)) else {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        };
+        if !crate::guest::write_user(&mut ctx.memory, dst_off, &unit.to_le_bytes()) {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        i = i.saturating_add(1);
+        count = count.saturating_sub(1);
+    }
+    let Some(nul_off) = lpString1.checked_add(i.saturating_mul(2)) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if !crate::guest::write_user(&mut ctx.memory, nul_off, &0u16.to_le_bytes()) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     lpString1
 }
 
@@ -1628,6 +1686,30 @@ pub(super) fn view_of(addr: u32) -> Option<(u32, u32, u32)> {
         .map(|&(v, base, prot)| (v, base.wrapping_add(size_of(base)).wrapping_sub(v), prot))
 }
 
+/// File paths of live file-backed mapped views: `(view_addr, len, path)`.
+static VIEW_PATHS: Mutex<Vec<(u32, u32, String)>> = Mutex::new(Vec::new());
+
+/// The host/Windows file path backing a file-mapped view covering `addr`, if any.
+pub(super) fn mapped_view_path(addr: u32) -> Option<String> {
+    VIEW_PATHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|&&(v, len, _)| addr >= v && addr.wrapping_sub(v) < len)
+        .map(|(_, _, p)| p.clone())
+}
+
+/// Whether `addr` lies in a paging-file-backed shared memory view.
+pub(super) fn is_shared_view(addr: u32) -> bool {
+    let shared_views = SHARED_VIEWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let size_of = |base: u32| shared().iter().find(|e| e.0 == base).map_or(0, |e| e.1);
+    shared_views
+        .iter()
+        .any(|&(v, base, _)| v <= addr && addr >= base && addr.wrapping_sub(base) < size_of(base))
+}
+
 /// Whether `addr` is in a view of a file's mapping (an image's too), not the paging file's.
 pub(super) fn file_view(addr: u32) -> bool {
     VIEWS
@@ -1983,6 +2065,7 @@ fn read_file_at(file: &mut host::fs::File, offset: u64, dst: &mut [u8]) {
 /// Core view mapping shared by MapViewOfFile and NtMapViewOfSection; returns `(addr, view_size)`
 /// where `view_size` is the actual mapped length rounded up to the guest page size (0 on failure).
 // Wine: dlls/ntdll/unix/virtual.c virtual_map_section, map_image_into_view
+// provenance: wine-port dlls/ntdll/unix/virtual.c map_image_into_view (LGPL-2.1-or-later)
 fn map_view_internal(
     ctx: &mut Context,
     hFileMappingObject: HANDLE,
@@ -2155,15 +2238,24 @@ fn map_view_internal(
         read_file_at(file, offset, buf);
     }
     let _ = file.seek(SeekFrom::Start(pos));
+    let view_path =
+        super::file::handle_path(file_h.to_raw()).map(|p| p.to_string_lossy().into_owned());
     super::k32file3::view_mapped(hFileMappingObject.to_raw(), addr);
     drop(k);
     let mapped_len = runtime::round_to_page(alloc_len);
+    let view_len = if layout_image { mapped_len } else { alloc_len };
+    if let Some(path) = view_path {
+        VIEW_PATHS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((addr, view_len, path));
+    }
     VIEWS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push((
             addr,
-            if layout_image { mapped_len } else { alloc_len },
+            view_len,
             desc,
             view_protection(dwDesiredAccess),
             image,
@@ -2193,6 +2285,33 @@ pub fn MapViewOfFile(
     .0
 }
 
+// Wine: dlls/kernelbase/memory.c MapViewOfFileEx
+#[win32_derive::dllexport]
+pub fn MapViewOfFileEx(
+    ctx: &mut Context,
+    hFileMappingObject: HANDLE,
+    dwDesiredAccess: u32,
+    dwFileOffsetHigh: u32,
+    dwFileOffsetLow: u32,
+    dwNumberOfBytesToMap: u32,
+    lpBaseAddress: u32,
+) -> u32 {
+    if lpBaseAddress != 0 && lpBaseAddress & 0xffff != 0 {
+        set_last_error(1132); // ERROR_MAPPED_ALIGNMENT
+        return 0;
+    }
+    let offset = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
+    map_view_internal(
+        ctx,
+        hFileMappingObject,
+        dwDesiredAccess,
+        offset,
+        dwNumberOfBytesToMap,
+        (lpBaseAddress != 0).then_some(lpBaseAddress),
+    )
+    .0
+}
+
 /// UnmapViewOfFile. Wine: dlls/kernelbase/memory.c UnmapViewOfFile -> NtUnmapViewOfSection:
 /// an address in a view unmaps that view (dlls/ntdll/unix/virtual.c find_view); any other is
 /// STATUS_NOT_MAPPED_VIEW, ERROR_INVALID_ADDRESS (kernel32/tests/virtual.c 1150-1162: memory
@@ -2211,6 +2330,10 @@ pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
     {
         let (addr, len, desc, _, _) = views.remove(i);
         drop(views);
+        VIEW_PATHS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|&(v, _, _)| v != addr);
         super::k32file3::view_unmapped(addr);
         // A view's VirtualProtect ends with it (issue 1515).
         super::system::forget_protections(addr, len);

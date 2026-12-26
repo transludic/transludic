@@ -50,6 +50,9 @@ pub mod vs {
     /// User clip planes (eye space), after the lights: a block with clip planes is this long.
     pub const CLIP: u32 = 109;
     pub const CLIP_SIZE: u32 = 115;
+    /// Blended world-view matrices 1..=3 (D3DRS_VERTEXBLEND), 4 vec4s each.
+    pub const WV_BLEND: u32 = 115;
+    pub const BLEND_SIZE: u32 = 127;
 }
 
 /// The pixel block: wgsl.rs's header (alpha reference, fog color, fog parameters), the texture
@@ -126,6 +129,7 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
     );
     let names = [
         (attr::POSITION, "a_pos"),
+        (attr::BLENDWEIGHT, "a_blendweight"),
         (attr::NORMAL, "a_normal"),
         (attr::PSIZE, "a_psize"),
         (attr::DIFFUSE, "a_diffuse"),
@@ -155,6 +159,12 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
         }
     };
     input(&mut s, attr::POSITION, "a_pos", "vec4f(0.0, 0.0, 0.0, 1.0)");
+    input(
+        &mut s,
+        attr::BLENDWEIGHT,
+        "a_blendweight",
+        "vec4f(0.0, 0.0, 0.0, 0.0)",
+    );
     input(
         &mut s,
         attr::NORMAL,
@@ -201,13 +211,39 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
         }
         let _ = writeln!(s, "    o.pos = d3d_fixup(clip, {pf});");
     } else {
-        let _ = writeln!(
-            s,
-            "    var ec_pos = {} * vec4f(a_pos.xyz, 1.0);
+        if k.vertex_blends > 0 {
+            // provenance-begin: wine-port dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (LGPL-2.1-or-later)
+            let n = k.vertex_blends.min(3) as usize;
+            let _ = writeln!(s, "    var bw = a_blendweight{};", bgra(4));
+            let mut last = String::from("1.0");
+            for i in 0..n {
+                let _ = write!(last, " - bw[{i}]");
+            }
+            let _ = writeln!(s, "    bw[{n}] = {last};");
+            s.push_str("    let pos4 = vec4f(a_pos.xyz, 1.0);\n");
+            let _ = writeln!(s, "    var ec_pos = bw[0] * ({} * pos4);", mat4(vs::WV));
+            for i in 1..=n {
+                let _ = writeln!(
+                    s,
+                    "    ec_pos += bw[{i}] * ({} * pos4);",
+                    mat4(vs::WV_BLEND.wrapping_add((i as u32).saturating_sub(1).wrapping_mul(4)),)
+                );
+            }
+            let _ = writeln!(
+                s,
+                "    o.pos = d3d_fixup({} * ec_pos, {pf});",
+                mat4(vs::PROJ)
+            );
+            // provenance-end
+        } else {
+            let _ = writeln!(
+                s,
+                "    var ec_pos = {} * vec4f(a_pos.xyz, 1.0);
     o.pos = d3d_fixup({} * ec_pos, {pf});",
-            mat4(vs::WV),
-            mat4(vs::PROJ)
-        );
+                mat4(vs::WV),
+                mat4(vs::PROJ)
+            );
+        }
         // User clip planes: world-space planes carried to eye space on the CPU (the inverse
         // transpose of the view), against the eye position, as wined3d's fixed function does.
         // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader
@@ -216,14 +252,42 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
         s.push_str("    let d3d_ez = ec_pos.z;\n    ec_pos = ec_pos / ec_pos.w;\n");
     }
     s.push_str("    var normal = vec3f(0.0);\n");
-    if k.normal && !k.rhw {
-        let _ = writeln!(
-            s,
-            "    normal = mat3x3f({}.xyz, {}.xyz, {}.xyz) * a_normal.xyz;",
-            c(vs::NORMAL),
-            c(vs::NORMAL + 1),
-            c(vs::NORMAL + 2)
-        );
+    if k.uses_normal() {
+        if k.vertex_blends > 0 {
+            // provenance-begin: wine-port dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader (LGPL-2.1-or-later)
+            let n = k.vertex_blends.min(3) as usize;
+            let mat3_of = |at: u32| {
+                format!(
+                    "mat3x3f({}.xyz, {}.xyz, {}.xyz)",
+                    c(at),
+                    c(at.wrapping_add(1)),
+                    c(at.wrapping_add(2))
+                )
+            };
+            let _ = writeln!(
+                s,
+                "    normal = bw[0] * ({} * a_normal.xyz);",
+                mat3_of(vs::WV)
+            );
+            for i in 1..=n {
+                let _ = writeln!(
+                    s,
+                    "    normal += bw[{i}] * ({} * a_normal.xyz);",
+                    mat3_of(
+                        vs::WV_BLEND.wrapping_add((i as u32).saturating_sub(1).wrapping_mul(4)),
+                    )
+                );
+            }
+            // provenance-end
+        } else {
+            let _ = writeln!(
+                s,
+                "    normal = mat3x3f({}.xyz, {}.xyz, {}.xyz) * a_normal.xyz;",
+                c(vs::NORMAL),
+                c(vs::NORMAL + 1),
+                c(vs::NORMAL + 2)
+            );
+        }
         if k.normalize {
             s.push_str("    normal = ffp_normalize(normal);\n");
         }
@@ -361,36 +425,61 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
         let tg = k.texgen[i];
         // provenance-end
         let set = (tg & 15) as usize;
+        let has_mat = !k.rhw && (k.texmat_mask & (1 << i) != 0);
+        let dim = k.tex_dims.get(set).copied().unwrap_or(0);
         let coord = match tg >> 4 {
-            1 => "vec4f(normal, 1.0)".to_string(),
-            2 => "ec_pos".to_string(),
-            3 => "vec4f(reflect(ffp_normalize(ec_pos.xyz), normal), 1.0)".to_string(),
+            1 => {
+                if has_mat || k.rhw {
+                    "vec4f(normal, 1.0)".to_string()
+                } else {
+                    "vec4f(normal, 0.0)".to_string()
+                }
+            }
+            2 => {
+                if has_mat || k.rhw {
+                    "ec_pos".to_string()
+                } else {
+                    "vec4f(ec_pos.xyz, 0.0)".to_string()
+                }
+            }
+            3 => {
+                let w = if has_mat || k.rhw { "1.0" } else { "0.0" };
+                format!("vec4f(reflect(ffp_normalize(ec_pos.xyz), normal), {w})")
+            }
             4 => {
+                // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_vertex_shader
+                // (WINED3DTSS_TCI_SPHEREMAP uses r.z - 1.0 in D3D's left-handed eye space).
+                let expr = if has_mat {
+                    format!(
+                        "{} * vec4f(r.xy / m + 0.5, 0.0, 1.0)",
+                        mat4(vs::TEXMAT.wrapping_add((i as u32).wrapping_mul(4)))
+                    )
+                } else if k.rhw {
+                    "vec4f(r.xy / m + 0.5, 0.0, 1.0)".to_string()
+                } else {
+                    "vec4f(r.xy / m + 0.5, 0.0, 0.0)".to_string()
+                };
                 let _ = writeln!(
                     s,
-                    "    {{ let r = reflect(ffp_normalize(ec_pos.xyz), normal); let m = 2.0 * length(vec3f(r.xy, r.z + 1.0)); o.t{i} = vec4f(r.xy / m + 0.5, 0.0, 1.0); }}"
+                    "    {{ let r = reflect(ffp_normalize(ec_pos.xyz), normal); let m = 2.0 * length(vec3f(r.xy, r.z - 1.0)); o.t{i} = {expr}; }}"
                 );
                 continue;
             }
-            _ if set < k.tex_sets as usize => {
-                if k.tex_transform[i] >= 2 && !k.rhw {
-                    match k.tex_dims[set] {
-                        1 => format!("vec4f(a_tex{set}.x, 1.0, 0.0, 0.0)"),
-                        2 => format!("vec4f(a_tex{set}.xy, 1.0, 0.0)"),
-                        3 => format!("vec4f(a_tex{set}.xyz, 1.0)"),
-                        _ => format!("a_tex{set}"),
-                    }
-                } else {
+            _ if set < k.tex_sets as usize && dim > 0 => {
+                if has_mat || k.rhw || dim >= 4 {
                     format!("a_tex{set}")
+                } else {
+                    format!("vec4f(a_tex{set}.xyz, 0.0)")
                 }
             }
-            _ => "vec4f(0.0, 0.0, 0.0, 1.0)".to_string(),
+            _ if k.rhw => "vec4f(0.0, 0.0, 0.0, 1.0)".to_string(),
+            _ => "vec4f(0.0)".to_string(),
         };
-        if k.tex_transform[i] >= 2 && !k.rhw {
+        if has_mat {
             let _ = writeln!(
                 s,
                 "    o.t{i} = {} * {coord};",
-                mat4(vs::TEXMAT + 4 * i as u32)
+                mat4(vs::TEXMAT.wrapping_add((i as u32).wrapping_mul(4)))
             );
         } else {
             let _ = writeln!(s, "    o.t{i} = {coord};");
@@ -425,7 +514,9 @@ pub fn vertex(k: &VsKey, inp: &Inputs) -> (String, u32) {
     }
     // provenance-end
     s.push_str("    return o;\n}\n");
-    let size = if clip != 0 {
+    let size = if k.vertex_blends > 0 && !k.rhw {
+        vs::BLEND_SIZE
+    } else if clip != 0 {
         vs::CLIP_SIZE
     } else if k.lighting && !k.rhw {
         vs::LIT_SIZE
@@ -566,18 +657,25 @@ pub fn fragment(k: &PsKey) -> String {
             ) {
             let b = (i - 1) as u32;
             let m = p(ps::BUMPENV + b);
-            format!("vec4f({tc}.xy + mat2x2f({m}.xy, {m}.zw) * tex{b}.xy, {tc}.zw)")
+            if st.projected != 0 {
+                format!("vec4f({tc}.xy + (mat2x2f({m}.xy, {m}.zw) * tex{b}.xy) * {tc}.w, {tc}.zw)")
+            } else {
+                format!("vec4f({tc}.xy + mat2x2f({m}.xy, {m}.zw) * tex{b}.xy, {tc}.zw)")
+            }
         } else {
             tc
         };
         let (t, sm) = (format!("T{i}"), format!("S{i}"));
-        let uv = match (st.tex_type, st.projected) {
-            (0, 2) => format!("({coord}).xy / ({coord}).y"),
-            (0, 3) => format!("({coord}).xy / ({coord}).z"),
-            (0, 4) => format!("({coord}).xy / ({coord}).w"),
-            (0, _) => format!("({coord}).xy"),
-            (_, p) if p != 0 => format!("({coord}).xyz / ({coord}).w"),
-            _ => format!("({coord}).xyz"),
+        let uv = match (st.tex_type, st.projected != 0) {
+            (0, true) => {
+                format!("select(vec2f(0.0), ({coord}).xy / ({coord}).w, ({coord}).w != 0.0)")
+            }
+            (0, false) => format!("({coord}).xy"),
+            (1, _) => format!("({coord}).xyz"),
+            (_, true) => {
+                format!("select(vec3f(0.0), ({coord}).xyz / ({coord}).w, ({coord}).w != 0.0)")
+            }
+            (_, false) => format!("({coord}).xyz"),
         };
         let arr = if st.tex_type == 0 && st.fixup & wgsl::ARRAYED != 0 {
             format!(", {}", wgsl::layer(i as u16, ps::LAYERS))
@@ -606,6 +704,11 @@ pub fn fragment(k: &PsKey) -> String {
     for (i, st) in k.stages[..n].iter().enumerate() {
         if st.cop == top::DISABLE {
             break;
+        }
+        // Wine: dlls/wined3d/glsl_shader.c shader_glsl_generate_ffp_fragment_shader:
+        // bump-map stages skip both color and alpha ops.
+        if matches!(st.cop, top::BUMPENVMAP | top::BUMPENVMAPLUMINANCE) {
+            continue;
         }
         if st.cop == st.aop && st.carg == st.aarg && st.cop != top::DOTPRODUCT3 {
             op(&mut s, i, "", st.temp, st.cop, st.carg);
@@ -687,7 +790,6 @@ mod tests {
         k.lights[0] = 3;
         k.lights[1] = 2;
         k.tex_dims[0] = 2;
-        k.tex_transform[0] = 2;
         let inp = Inputs {
             present: 1 << attr::POSITION
                 | 1 << attr::NORMAL

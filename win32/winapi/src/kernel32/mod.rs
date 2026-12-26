@@ -54,7 +54,7 @@ mod lstrcatw_tests;
 pub(crate) mod mailslot;
 mod memstatus_wine;
 mod misc;
-pub(crate) mod ms_sort;
+pub mod ms_sort;
 pub(crate) mod ms_sort_table;
 mod mui;
 mod nls;
@@ -161,6 +161,8 @@ mod namedpipe_call;
 pub use namedpipe_call::*;
 mod ntquery_file;
 pub(crate) use ntquery_file::nt_query_information_file;
+#[cfg(test)]
+mod tests_civ4_k32;
 #[cfg(test)]
 mod tests_getfiletype;
 #[cfg(test)]
