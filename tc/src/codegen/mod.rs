@@ -2010,6 +2010,7 @@ regs.esp = {stack_pointer:#x};
         // Lower IR functions before generating Rust-mode bodies so Rust-mode callers know which
         // targets are lowered (their `f_X` wrappers are omitted on x86-64).
         let mut ir_leaves: HashMap<u32, bool> = HashMap::new();
+        let mut hooked_refused: Vec<String> = Vec::new();
         let register_form = ir_sel.is_some() && !self.module.is_flat_dos() && long_sel.is_none();
         if ir_sel.is_some() && long_sel.is_none() {
             for f in &part.funcs {
@@ -2052,6 +2053,15 @@ regs.esp = {stack_pointer:#x};
                                     ),
                                 }
                                 self.ir_refused.insert(f.entry);
+                                if func::is_hooked(f.entry) {
+                                    let detail = match at {
+                                        Some((a, m)) => {
+                                            format!("{:x} ({why} at {a:x} {m:?})", f.entry)
+                                        }
+                                        None => format!("{:x} ({why})", f.entry),
+                                    };
+                                    hooked_refused.push(detail);
+                                }
                                 if let Some(cov) = &mut self.coverage
                                     && let Some((addr, _)) = at
                                 {
@@ -2119,6 +2129,12 @@ regs.esp = {stack_pointer:#x};
                 }
             }
             self.cur_cold.set(false);
+        }
+        if !hooked_refused.is_empty() {
+            return Err(anyhow!(
+                "tc IR: TC_HOOK function(s) refused by IR mode (hook would never run): {}",
+                hooked_refused.join(", ")
+            ));
         }
         if let Some(long) = &mut long_sel {
             long.prepare_flags(&part, blocks);

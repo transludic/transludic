@@ -404,6 +404,9 @@ pub(super) struct Told<'b> {
     /// through pointers. Code of other images calls the exported functions.
     unseen_direct: BTreeSet<u32>,
     unseen_indirect: bool,
+    /// Direct callees/tail-jump targets of hooked functions (their replacements may call them
+    /// via `lift_call` and observe returned flags, registers, or lanes; H227).
+    pub(super) hooked_callees: BTreeSet<u32>,
     /// The table of those calls (`rustcalls.tsv`).
     rustcalls: String,
     /// Functions with a block that another function has too.
@@ -424,10 +427,29 @@ impl<'b> Told<'b> {
         let entries: HashSet<u32> = part.funcs.iter().map(|f| f.entry).collect();
         let windows = windows(part, blocks);
         let lowered: HashSet<u32> = ir.regions.iter().map(|r| r.pc).collect();
-        let mut unseen_direct: BTreeSet<u32> = exports.iter().copied().collect();
+        let hooked: HashSet<u32> = ir
+            .regions
+            .iter()
+            .filter(|r| r.hooked)
+            .map(|r| r.pc)
+            .collect();
+        // H227: a hooked function's replacement may call its own translated body (`run_translated`)
+        // and read any register, flag, or vector lane afterwards, and may call any of the hooked
+        // function's callees directly (`lift_call`).
+        let mut unseen_direct: BTreeSet<u32> = exports
+            .iter()
+            .copied()
+            .chain(hooked.iter().copied())
+            .collect();
+        let mut hooked_callees: BTreeSet<u32> = BTreeSet::new();
         let mut unseen_indirect = false;
         let mut rustcalls = String::from("caller\tat\tkind\ttarget\twindows\n");
-        for f in part.funcs.iter().filter(|f| !lowered.contains(&f.entry)) {
+        for f in part
+            .funcs
+            .iter()
+            .filter(|f| !lowered.contains(&f.entry) || hooked.contains(&f.entry))
+        {
+            let is_hooked = hooked.contains(&f.entry);
             for b in &f.blocks {
                 for i in blocks.get(b).and_then(func::instrs).unwrap_or(&[]) {
                     let at = i.ip.to_addr();
@@ -442,6 +464,9 @@ impl<'b> Told<'b> {
                     if name.is_none() {
                         unseen_indirect |= target.is_none();
                         unseen_direct.extend(target);
+                        if is_hooked {
+                            hooked_callees.extend(target);
+                        }
                     }
                     let _ = writeln!(
                         rustcalls,
@@ -465,7 +490,10 @@ impl<'b> Told<'b> {
         let mut sharing = BTreeSet::new();
         for fs in having.values().filter(|fs| fs.len() > 1) {
             sharing.extend(fs.iter().copied());
-            if fs.iter().any(|f| !lowered.contains(f)) {
+            if fs
+                .iter()
+                .any(|f| !lowered.contains(f) || hooked.contains(f))
+            {
                 unseen_direct.extend(fs.iter().copied());
             }
         }
@@ -481,6 +509,7 @@ impl<'b> Told<'b> {
             lowered,
             unseen_direct,
             unseen_indirect,
+            hooked_callees,
             rustcalls,
         }
     }
@@ -1374,5 +1403,161 @@ mod tests {
             !bodies.ret_regs.contains_key(&CALLEE),
             "CALLEE must keep all return registers live (omitted from narrowed ret_regs)"
         );
+    }
+
+    /// H227: a hooked function's replacement may call its own translated body (`run_translated`)
+    /// and read any register, flag, or vector lane afterwards, and may also call any callee of
+    /// the hooked function (`lift_call`). Both the hooked function itself and its callees must
+    /// therefore count as having unseen callers in `Told::new` and `callflags::marks`.
+    #[test]
+    fn hooked_function_and_its_callees_are_unseen_in_told() {
+        const ROOT: u32 = 0x1000;
+        const HOOKED: u32 = 0x1020;
+        const CALLEE: u32 = 0x1040;
+
+        // ROOT: call HOOKED; xor esi, esi; xor ebp, ebp; xor eax, eax; ret
+        let mut root_code = vec![0xe8];
+        root_code.extend(HOOKED.wrapping_sub(ROOT + 5).to_le_bytes());
+        root_code.extend([0x31, 0xf6, 0x31, 0xed, 0x31, 0xc0, 0xc3]);
+
+        // HOOKED: call CALLEE; xor esi, esi; xor ebp, ebp; xor eax, eax; ret
+        let mut hooked_code = vec![0xe8];
+        hooked_code.extend(CALLEE.wrapping_sub(HOOKED + 5).to_le_bytes());
+        hooked_code.extend([0x31, 0xf6, 0x31, 0xed, 0x31, 0xc0, 0xc3]);
+
+        // CALLEE: mov esi, 7; add eax, 1; ret
+        let callee_code: &[u8] = &[0xbe, 7, 0, 0, 0, 0x83, 0xc0, 0x01, 0xc3];
+
+        let mut state = crate::State {
+            module: crate::Module::Windows(crate::WindowsModule {
+                bits: 32,
+                entry_point: ROOT,
+                code_memory: 0x1000..0x2000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.mem.reserve("code".into(), 0x1000, 0x1000);
+        state.mem.write_bytes(ROOT, &root_code);
+        state.mem.write_bytes(HOOKED, &hooked_code);
+        state.mem.write_bytes(CALLEE, callee_code);
+
+        let mut blocks = HashMap::new();
+        let mut funcs = Vec::new();
+        let mut owner = BTreeMap::new();
+        for (entry, bytes) in [
+            (ROOT, root_code.as_slice()),
+            (HOOKED, hooked_code.as_slice()),
+            (CALLEE, callee_code),
+        ] {
+            let instrs = iced_x86::Decoder::with_ip(32, bytes, entry as u64, 0)
+                .into_iter()
+                .map(|iced| crate::Instr {
+                    ip: state.module.local_addr(iced.ip32()),
+                    iced,
+                    hint: None,
+                })
+                .collect();
+            blocks.insert(
+                entry,
+                Block {
+                    name: None,
+                    ty: crate::BlockType::Instrs(instrs),
+                },
+            );
+            owner.insert(entry, entry);
+            funcs.push(super::super::func::Func {
+                entry,
+                blocks: BTreeSet::from([entry]),
+            });
+        }
+        let part = Partition {
+            jump_targets: HashMap::new(),
+            incomplete_jumps: Default::default(),
+            emitted_blocks: blocks.len(),
+            funcs,
+            owner,
+            split: HashMap::new(),
+        };
+        let slots = HashMap::new();
+
+        // Control (no hook): neither HOOKED nor CALLEE is in unseen_direct, and both have
+        // narrowed ret_regs because ROOT and HOOKED overwrite esi/ebp/eax after the call.
+        let cg = super::super::CodeGen::new(&state, false, false, false);
+        let mut ir_plain = Ir::default();
+        for f in &part.funcs {
+            ir_plain
+                .regions
+                .push(cg.try_ir(f, &part, &blocks).expect("lowered"));
+        }
+        let told_plain = Told::new(&ir_plain, &part, &blocks, &state.mem.bytes, &[], &slots);
+        assert!(!told_plain.unseen_direct.contains(&HOOKED));
+        assert!(!told_plain.unseen_direct.contains(&CALLEE));
+        let facts_plain = told_plain.analyze(&ir_plain, RULE.1, RULE.2).0;
+        let mut bodies_plain = crate::llvm::BodyFacts::default();
+        told_plain.fill_body_regs(&facts_plain, &mut bodies_plain, Some(ROOT));
+        assert!(
+            bodies_plain.ret_regs.contains_key(&HOOKED)
+                && bodies_plain.ret_regs.contains_key(&CALLEE),
+            "control: unhooked HOOKED and CALLEE should have narrowed ret_regs"
+        );
+
+        // Hooked: HOOKED is marked `r.hooked = true`.
+        let mut ir_hooked = Ir::default();
+        super::super::func::with_hooked_for_test(&[HOOKED], || {
+            for f in &part.funcs {
+                ir_hooked
+                    .regions
+                    .push(cg.try_ir(f, &part, &blocks).expect("lowered"));
+            }
+        });
+        let told = Told::new(&ir_hooked, &part, &blocks, &state.mem.bytes, &[], &slots);
+        assert!(
+            told.unseen_direct.contains(&HOOKED),
+            "hooked function itself must be in unseen_direct (run_translated observer)"
+        );
+        assert!(
+            told.unseen_direct.contains(&CALLEE),
+            "callee of hooked function must be in unseen_direct (lift_call observer)"
+        );
+        assert!(told.hooked_callees.contains(&CALLEE));
+
+        let facts = told.analyze(&ir_hooked, RULE.1, RULE.2).0;
+        let mut bodies = crate::llvm::BodyFacts::default();
+        told.fill_body_regs(&facts, &mut bodies, Some(ROOT));
+        assert!(
+            !bodies.ret_regs.contains_key(&HOOKED),
+            "HOOKED must keep all return registers live after run_translated"
+        );
+        assert!(
+            !bodies.ret_regs.contains_key(&CALLEE),
+            "CALLEE must keep all return registers live for lift_call"
+        );
+        let ret_flags = told.return_flags(&facts, false);
+        assert_eq!(
+            ret_flags.need.get(&HOOKED).map(|&(bits, _)| bits),
+            Some(facts::FLAGS_IN)
+        );
+        assert_eq!(
+            ret_flags.need.get(&CALLEE).map(|&(bits, _)| bits),
+            Some(facts::FLAGS_IN)
+        );
+
+        // callflags::marks must also mark both HOOKED and CALLEE as returning flags even when
+        // func::flag_modes saw no flag reader in ROOT or HOOKED's translated body.
+        let empty_flags = (HashSet::new(), HashSet::new());
+        let marks = super::super::callflags::marks(
+            &ir_hooked,
+            &part,
+            &blocks,
+            &state.mem.bytes,
+            &[],
+            Some(ROOT),
+            &slots,
+            Some(&empty_flags),
+        )
+        .expect("callflags::marks");
+        assert!(marks.returned.contains(&HOOKED));
+        assert!(marks.returned.contains(&CALLEE));
     }
 }

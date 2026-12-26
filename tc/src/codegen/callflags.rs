@@ -152,6 +152,13 @@ pub(super) fn marks(
             returned.insert(r.pc);
         }
     }
+    // H227: a hooked function's replacement may call the hooked function's callees via
+    // `lift_call` and observe their returned flags; keep flags on return for those callees too.
+    for &pc in &told.hooked_callees {
+        if facts.funcs.contains_key(&pc) {
+            returned.insert(pc);
+        }
+    }
     let mut direction = direction_writers(part, blocks);
     direction.retain(lowered);
     returned.extend(&direction);

@@ -255,3 +255,63 @@ fn hooked_leaf_is_never_inlined() {
         );
     });
 }
+
+/// H226: if IR mode refuses a `TC_HOOK` function for any reason, `gen_blocks` must fail with a
+/// build error naming the function and refusal reason rather than routing it to
+/// `runtime::interp_api::refused` (where `entry_hook` would never run).
+#[test]
+fn hooked_and_refused_function_is_build_error() {
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
+    // 0x1000: inc eax; ret (normal lowered function)
+    // 0x1100: ffree st(0); ffree st(1); fincstp; fincstp; ret (refused by H216 even with steps)
+    let code: [(u32, &[u8]); 2] = [
+        (0x1000, &[0x40, 0xc3]),
+        (
+            0x1100,
+            &[0xdd, 0xc0, 0xdd, 0xc1, 0xd9, 0xf7, 0xd9, 0xf7, 0xc3],
+        ),
+    ];
+    let mut state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            image_base: 0x1000,
+            entry_point: 0x1000,
+            code_memory: 0x1000..0x2000,
+            ..Default::default()
+        }),
+        ir_steps: Some(super::Steps::default()),
+        strict_ir: false,
+        ..Default::default()
+    };
+    state.mem.reserve("code".into(), 0x1000, 0x200);
+    for (a, b) in &code {
+        state.mem.write_bytes(*a, b);
+    }
+    state.gather(Gather {
+        entry_points: vec![
+            EntryPoint::Single(IP::Flat(0x1000)),
+            EntryPoint::Single(IP::Flat(0x1100)),
+        ],
+        ..Default::default()
+    });
+    let sel_all = super::tcir::Selection {
+        all: true,
+        list: Default::default(),
+        skip: Default::default(),
+    };
+    let dir = std::env::temp_dir().join(format!("tc-h226-hook-refused-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let err = with_hooked_for_test(&[0x1100], || {
+        let mut cg = CodeGen::new(&state, false, true, false);
+        cg.ir_select = Some(&sel_all);
+        cg.gen_blocks(dir.to_str().unwrap())
+            .expect_err("refused TC_HOOK function must fail the build")
+    });
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("TC_HOOK") && msg.contains("1100") && msg.contains("unpaired fincstp"),
+        "error must name the hooked function and refusal reason: {msg}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
