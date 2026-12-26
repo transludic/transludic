@@ -397,6 +397,7 @@ pub fn FreePropVariantArray(ctx: &mut Context, cVariants: u32, rgvars: u32) -> u
     hr
 }
 
+// provenance: wine-port dlls/combase/combase.c PropVariantCopy (LGPL-2.1-or-later)
 fn prop_variant_copy_inner(ctx: &mut Context, pvarDest: u32, pvarSrc: u32, depth: usize) -> u32 {
     if pvarDest == 0 || pvarSrc == 0 {
         return E_INVALIDARG;

@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// InternetCanonicalizeUrlW follows Wine's dlls/kernelbase/path.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/kernelbase/path.c:
+//   Copyright 2018 Nikolay Sivov
+//   Copyright 2018 Zhiyi Zhang
+//   Copyright 2021-2023 Zebediah Figura
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! WinINet URL canonicalization pipeline and shared UTF-16 URL helpers
 //! (`InternetCanonicalizeUrlW`; URL cracking and structural canonicalization live in `url_wine`).
 // provenance-default: wine-informed (behaviour from Wine's wininet internet.c and kernelbase path.c)
@@ -271,7 +281,7 @@ pub(super) fn is_scheme_char(u: u16) -> bool {
 
 /// InternetCanonicalizeUrlW: canonicalizes a URL via Wine `UrlCanonicalizeW`
 /// (`URL_WININET_COMPATIBILITY`) and `UrlEscapeW` semantics.
-// provenance: wine-informed dlls/wininet/internet.c InternetCanonicalizeUrlW
+// provenance: wine-port dlls/kernelbase/path.c UrlCanonicalizeW (LGPL-2.1-or-later)
 // Wine: dlls/wininet/internet.c:2362-2425 InternetCanonicalizeUrlW + dlls/kernelbase/path.c
 // UrlCanonicalizeW (maps ICU_* flags, trims C0 controls, converts \ -> / and file: URLs,
 // preserves trailing slash after ./.., stops escaping at #/? for HTTP/HTTPS)

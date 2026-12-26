@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// num_colours, DrawDibBegin, DrawDibDraw follow Wine's dlls/msvfw32/drawdib.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! msvfw32.dll (Video for Windows): the installable-compressor API and the MCI video window.
 //! A browser page has no Video for Windows codecs installed (no drivers32 entries) and winapi
 //! has no MCI AVI player, so ICOpen finds no codec, as Wine on a machine without one, and
@@ -121,6 +127,7 @@ fn read_dib_info(mem: &runtime::Memory, lpbi: u32) -> Option<DibInfo> {
     })
 }
 
+// provenance: wine-port dlls/msvfw32/drawdib.c num_colours (LGPL-2.1-or-later)
 fn num_colours(info: &DibInfo) -> u32 {
     if info.clr_used != 0 {
         info.clr_used
@@ -303,6 +310,7 @@ pub fn DrawDibEnd(_ctx: &mut Context, hdd: u32) -> bool {
 
 /// DrawDibBegin: prepare a DrawDib context for drawing a DIB format onto `hdc`.
 // Wine: dlls/msvfw32/drawdib.c DrawDibBegin
+// provenance: wine-port dlls/msvfw32/drawdib.c DrawDibBegin (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn DrawDibBegin(
     ctx: &mut Context,
@@ -370,6 +378,7 @@ pub fn DrawDibBegin(
 /// DrawDibDraw: draw an uncompressed DIB onto `hdc` via StretchDIBits, keeping an owned copy
 /// of the last frame's header, colour table, and bits for `DDF_UPDATE` (as Wine's DIBSection).
 // Wine: dlls/msvfw32/drawdib.c DrawDibDraw
+// provenance: wine-port dlls/msvfw32/drawdib.c DrawDibDraw (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 #[allow(clippy::too_many_arguments)]
 pub fn DrawDibDraw(

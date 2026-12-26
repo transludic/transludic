@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// sndPlaySoundA, sndPlaySoundW follow Wine's dlls/winmm/playsound.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! PlaySound, ordinal 2 (PlaySoundA), and sndPlaySoundA/W.
 // provenance-default: wine-informed (dlls/winmm/winmm.spec, dlls/winmm/playsound.c)
 
@@ -34,6 +40,7 @@ pub fn ordinal2(ctx: &mut Context, pszSound: u32, hmod: HMODULE, fdwSound: u32) 
 
 /// sndPlaySoundA: masks flags to the sndPlaySound subset and forwards to PlaySoundA(pszSound, 0, flags).
 // Wine: dlls/winmm/playsound.c sndPlaySoundA
+// provenance: wine-port dlls/winmm/playsound.c sndPlaySoundA (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn sndPlaySoundA(ctx: &mut Context, pszSound: u32, fuSound: u32) -> bool {
     super::PlaySoundA(ctx, pszSound, 0, fuSound & SND_PLAY_SOUND_MASK)
@@ -41,6 +48,7 @@ pub fn sndPlaySoundA(ctx: &mut Context, pszSound: u32, fuSound: u32) -> bool {
 
 /// sndPlaySoundW: masks flags to the sndPlaySound subset and forwards to PlaySoundW(pszSound, 0, flags).
 // Wine: dlls/winmm/playsound.c sndPlaySoundW
+// provenance: wine-port dlls/winmm/playsound.c sndPlaySoundW (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn sndPlaySoundW(ctx: &mut Context, pszSound: u32, fuSound: u32) -> bool {
     super::PlaySoundW(ctx, pszSound, 0, fuSound & SND_PLAY_SOUND_MASK)

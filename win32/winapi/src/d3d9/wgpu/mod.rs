@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// rotate_surfaces_inner follows Wine's dlls/wined3d/swapchain.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! The Direct3D 9 device's WebGPU backend, in the browser: the page runs WebGPU (web/webgpu.ts)
 //! from a command stream recorded here (crate::webgpu::rec). Where the GL backend (backend.rs) turns the
 //! device's state into GL calls per draw, this one turns it into a few encoder commands:
@@ -2935,6 +2941,7 @@ fn fog_param(st: &State) -> [f32; 4] {
 }
 
 impl Gpu {
+    // provenance: wine-port dlls/wined3d/swapchain.c wined3d_swapchain_gl_rotate (LGPL-2.1-or-later)
     fn rotate_surfaces_inner(&mut self, ctx: &Context, st: &mut State, surfaces: &[u32]) {
         if surfaces.len() < 2 {
             return;

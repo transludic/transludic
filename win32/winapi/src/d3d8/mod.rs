@@ -829,6 +829,7 @@ fn volume_desc(ctx: &mut Context, volume: u32, desc: u32) -> u32 {
 /// cube texture faces validate rectangles against surface bounds and clear `locked` to (0, 0) on
 /// failure; 2D texture levels neither validate nor clear `locked` on failure
 /// (Wine: dlls/d3d8/surface.c d3d8_surface_LockRect, dlls/d3d8/tests/device.c test_lockrect_invalid).
+// provenance: wine-port dlls/d3d8/surface.c d3d8_surface_LockRect (LGPL-2.1-or-later)
 fn lock_rect(ctx: &mut Context, surface: u32, locked: u32, rect: u32, flags: u32) -> u32 {
     if locked == 0 {
         return D3DERR_INVALIDCALL;

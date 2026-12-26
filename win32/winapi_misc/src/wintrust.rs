@@ -417,6 +417,7 @@ pub fn WTHelperProvDataFromStateData(_ctx: &mut Context, hStateData: u32) -> u32
 /// WTHelperGetProvSignerFromChain: returns signer (or countersigner) `idxSigner` from
 /// `pProvData`, or NULL when out of range.
 // Wine: dlls/wintrust/wintrust_main.c WTHelperGetProvSignerFromChain
+// provenance: wine-port dlls/wintrust/wintrust_main.c WTHelperGetProvSignerFromChain (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn WTHelperGetProvSignerFromChain(
     ctx: &mut Context,
@@ -476,6 +477,7 @@ pub fn WTHelperGetProvSignerFromChain(
 /// WTHelperGetProvCertFromChain: returns certificate `idxCert` from `pSgnr`, or NULL when
 /// `pSgnr` is NULL or `idxCert` is out of range.
 // Wine: dlls/wintrust/wintrust_main.c WTHelperGetProvCertFromChain
+// provenance: wine-port dlls/wintrust/wintrust_main.c WTHelperGetProvCertFromChain (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn WTHelperGetProvCertFromChain(ctx: &mut Context, pSgnr: u32, idxCert: u32) -> u32 {
     if pSgnr == 0 {

@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// InvalidateRgn, ValidateRgn follow Wine's dlls/win32u/dce.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Per-window regions and region-based invalidation: SetWindowRgn, GetWindowRgn,
 //! InvalidateRgn, ValidateRgn.
 // provenance-default: wine-informed
@@ -115,6 +121,7 @@ pub fn SetWindowRgn(ctx: &mut Context, hWnd: HWND, hRgn: u32, bRedraw: bool) -> 
 /// Wine: dlls/win32u/dce.c NtUserInvalidateRgn: adds `hRgn` (or the entire client area when
 /// NULL) to the window's update region. Fails with ERROR_INVALID_WINDOW_HANDLE when `hWnd` is
 /// NULL or invalid.
+// provenance: wine-port dlls/win32u/dce.c NtUserInvalidateRgn (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn InvalidateRgn(ctx: &mut Context, hWnd: HWND, hRgn: u32, bErase: bool) -> bool {
     if hWnd.is_null() {
@@ -128,6 +135,7 @@ pub fn InvalidateRgn(ctx: &mut Context, hWnd: HWND, hRgn: u32, bErase: bool) -> 
 /// Wine: dlls/win32u/dce.c NtUserValidateRgn: removes `hRgn` (or the entire client area when
 /// NULL) from the window's update region. Fails with ERROR_INVALID_WINDOW_HANDLE when `hWnd`
 /// is NULL or invalid.
+// provenance: wine-port dlls/win32u/dce.c NtUserValidateRgn (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn ValidateRgn(ctx: &mut Context, hWnd: HWND, hRgn: u32) -> bool {
     if hWnd.is_null() {

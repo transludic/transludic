@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// default_search_path follows Wine's dlls/dbghelp/dbghelp.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! dbghelp.dll: the symbol handler as Windows runs it for a process whose modules have no
 //! symbols loaded. Crysis's CrySystem imports it for its crash and call stack reports (Crysis
 //! doesn't ship dbghelp.dll; Windows' own answers). SymInitialize and SymCleanup keep the list
@@ -46,6 +52,7 @@ fn initialized(hProcess: u32) -> bool {
 
 /// Build the default symbol search path: `.[;%_NT_SYMBOL_PATH%][;%_NT_ALT_SYMBOL_PATH%]`.
 // Wine: dlls/dbghelp/dbghelp.c make_default_search_path
+// provenance: wine-port dlls/dbghelp/dbghelp.c make_default_search_path (LGPL-2.1-or-later)
 fn default_search_path() -> String {
     let mut path = String::from(".");
     if let Some(sym) = crate::kernel32::env_get("_NT_SYMBOL_PATH")

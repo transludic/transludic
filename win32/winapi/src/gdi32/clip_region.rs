@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// SetMetaRgn follows Wine's dlls/win32u/clipping.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! A DC's clip region (Wine: dc->hClipRgn, device units): SelectClipRgn, ExtSelectClipRgn,
 //! IntersectClipRect, ExcludeClipRect, OffsetClipRgn, GetClipRgn, with SaveDC/RestoreDC
 //! keeping it. GetClipBox, PtVisible and RectVisible (clip.rs) see it, and drawing clips to it
@@ -474,6 +480,7 @@ pub fn GetRandomRgn(_ctx: &mut Context, hdc: HDC, hrgn: HGDIOBJ, iNum: i32) -> i
 /// meta region (or moves it there when no meta region is set), clears the clip region, and
 /// returns the new meta region's type (ERROR when neither clip nor meta region is set, or for an
 /// invalid DC: NtGdiGetRgnBox(dc->hMetaRgn, &dummy)).
+// provenance: wine-port dlls/win32u/clipping.c NtGdiSetMetaRgn (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn SetMetaRgn(_ctx: &mut Context, hdc: HDC) -> i32 {
     if gdi32::lock().dcs.get(hdc).is_none() {

@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// stg_open_storage_ex follows Wine's dlls/ole32/storage32.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (behaviour and error codes from Wine's dlls/ole32/storage32.c and dlls/ole32/stg_stream.c; own structure; the file format is ole32_cfb.rs, written from [MS-CFB])
 //! Structured storage: the IStorage, IStream and IEnumSTATSTG objects of StgCreateDocfile,
 //! StgOpenStorage and their ILockBytes forms (the exports are in ole32.rs), over the compound
@@ -885,7 +891,7 @@ pub fn stg_create_storage_ex(
 /// StgOpenStorageEx: opens an existing compound-file storage (`STGFMT_STORAGE`, `STGFMT_DOCFILE`,
 /// or `STGFMT_ANY`), validating `stgfmt`, `grfAttrs`, `reserved`, and `riid`, then delegating to
 /// `stg_open_storage`.
-// provenance: wine-informed dlls/ole32/storage32.c StgOpenStorageEx
+// provenance: wine-port dlls/ole32/storage32.c StgOpenStorageEx (LGPL-2.1-or-later)
 // Wine: dlls/ole32/storage32.c StgOpenStorageEx
 #[allow(clippy::too_many_arguments)]
 pub fn stg_open_storage_ex(

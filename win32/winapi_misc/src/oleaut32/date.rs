@@ -1,3 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// udate_from_date follows Wine's dlls/oleaut32/variant.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/oleaut32/variant.c:
+//   Copyright 1998 Jean-Claude Cote
+//   Copyright 2003 Jon Griffiths
+//   Copyright 2005 Daniel Remenak
+//   Copyright 2006 Google (Benjamin Arai)
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! OLE Automation date/time conversions: `VarDateFromUdateEx`, `VarDateFromUdate`,
 //! `VarUdateFromDate`, `SystemTimeToVariantTime`, `VariantTimeToSystemTime`,
 //! `DosDateTimeToVariantTime`, and `VariantTimeToDosDateTime`.
@@ -165,6 +176,7 @@ pub(super) fn date_from_udate(ud_in: UDate, flags: u32) -> Result<f64, u32> {
     Ok(date_val)
 }
 
+// provenance: wine-port dlls/oleaut32/variant.c VarUdateFromDate (LGPL-2.1-or-later)
 pub(super) fn udate_from_date(date_in: f64) -> Result<UDate, u32> {
     if !(date_in > (DATE_MIN - 1.0) && date_in < (DATE_MAX + 1.0)) {
         return Err(E_INVALIDARG);

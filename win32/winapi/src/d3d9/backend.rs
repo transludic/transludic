@@ -2664,6 +2664,7 @@ void main() { c = vec4(0.0, 0.0, 1.0, 1.0); }
     }
 
     // Wine: dlls/wined3d/utils.c get_texture_matrix
+    // provenance: wine-port dlls/wined3d/utils.c get_texture_matrix (LGPL-2.1-or-later)
     pub(super) fn stage_texture_matrix(st: &State, k: &ffp::VsKey, stage: usize) -> [f32; 16] {
         let ident = super::IDENTITY;
         let raw = st
@@ -4336,6 +4337,7 @@ pub(super) fn remap_fbo_keys<V>(
     }
 }
 
+// provenance: wine-port dlls/wined3d/swapchain.c wined3d_swapchain_gl_rotate (LGPL-2.1-or-later)
 fn rotate_surfaces_gx(gx: &Gx<'_>, st: &mut State, surfaces: &[u32]) {
     if surfaces.len() < 2 {
         return;

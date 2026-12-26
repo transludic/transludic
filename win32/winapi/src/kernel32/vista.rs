@@ -747,6 +747,7 @@ pub fn lstrcpynA(ctx: &mut Context, lpString1: u32, lpString2: u32, iMaxLength: 
 /// lstrcpynW: copies up to `iMaxLength - 1` UTF-16 code units from `lpString2` to `lpString1`
 /// and always writes a NUL terminator when `iMaxLength != 0`.
 // Wine: dlls/kernelbase/string.c KERNELBASE_lstrcpynW
+// provenance: wine-port dlls/kernelbase/string.c KERNELBASE_lstrcpynW (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn lstrcpynW(ctx: &mut Context, lpString1: u32, lpString2: u32, iMaxLength: i32) -> u32 {
     let mut count = iMaxLength as u32;
@@ -2060,6 +2061,7 @@ fn read_file_at(file: &mut host::fs::File, offset: u64, dst: &mut [u8]) {
 /// Core view mapping shared by MapViewOfFile and NtMapViewOfSection; returns `(addr, view_size)`
 /// where `view_size` is the actual mapped length rounded up to the guest page size (0 on failure).
 // Wine: dlls/ntdll/unix/virtual.c virtual_map_section, map_image_into_view
+// provenance: wine-port dlls/ntdll/unix/virtual.c map_image_into_view (LGPL-2.1-or-later)
 fn map_view_internal(
     ctx: &mut Context,
     hFileMappingObject: HANDLE,

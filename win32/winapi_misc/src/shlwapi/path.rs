@@ -1,4 +1,13 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// is_unc_server_share_w, is_relative_w, skip_root_w, PathFindFileNameW, PathFindExtensionW, PathAppendA, PathAppendW follow Wine's dlls/kernelbase/path.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/kernelbase/path.c:
+//   Copyright 2018 Nikolay Sivov
+//   Copyright 2018 Zhiyi Zhang
+//   Copyright 2021-2023 Zebediah Figura
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Common Shell Path helpers (`PathAppendA/W`, `PathCombineA/W`, `PathCanonicalizeA/W`,
 //! `PathFileExistsA/W`, `PathRemoveFileSpecA`, `PathAddBackslashA/W`, `PathFindFileNameW`,
 //! `PathFindExtensionW`, `PathRemoveExtensionA/W`, `PathIsUNCW`, `PathStripToRootW`,
@@ -107,6 +116,7 @@ pub(super) fn is_unc_w(s: &[u16]) -> bool {
 }
 
 /// Wine: dlls/kernelbase/path.c PathIsUNCServerShareW (`\\` followed by exactly one `\`).
+// provenance: wine-port dlls/kernelbase/path.c PathIsUNCServerShareW (LGPL-2.1-or-later)
 pub(super) fn is_unc_server_share_w(s: &[u16]) -> bool {
     if !is_unc_w(s) {
         return false;
@@ -124,6 +134,7 @@ pub(super) fn is_unc_server_share_w(s: &[u16]) -> bool {
 }
 
 /// Wine: dlls/kernelbase/path.c PathIsRelativeW.
+// provenance: wine-port dlls/kernelbase/path.c PathIsRelativeW (LGPL-2.1-or-later)
 pub(super) fn is_relative_w(s: &[u16]) -> bool {
     if s.is_empty() {
         return true;
@@ -180,6 +191,7 @@ pub(super) fn strip_to_root_vec(s: &mut Vec<u16>) -> bool {
 
 /// Offset past the root for `PathSkipRootA/W`: accepts only `X:\` and `\\server\share\`.
 // Wine: dlls/kernelbase/path.c PathSkipRootA, PathSkipRootW
+// provenance: wine-port dlls/kernelbase/path.c PathSkipRootW (LGPL-2.1-or-later)
 fn skip_root_w(s: &[u16]) -> Option<usize> {
     if s.is_empty() {
         return None;
@@ -200,6 +212,7 @@ fn skip_root_w(s: &[u16]) -> Option<usize> {
 
 /// PathFindFileNameW: start of filename component in UTF-16 path, or NULL.
 // Wine: dlls/kernelbase/path.c PathFindFileNameW
+// provenance: wine-port dlls/kernelbase/path.c PathFindFileNameW (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn PathFindFileNameW(ctx: &mut Context, pszPath: u32) -> u32 {
     let Some(s) = read_w(ctx, "PathFindFileNameW", pszPath) else {
@@ -221,6 +234,7 @@ pub fn PathFindFileNameW(ctx: &mut Context, pszPath: u32) -> u32 {
 
 /// PathFindExtensionW: pointer to extension '.' in UTF-16 path, or its NUL terminator, or NULL.
 // Wine: dlls/kernelbase/path.c PathFindExtensionW
+// provenance: wine-port dlls/kernelbase/path.c PathFindExtensionW (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn PathFindExtensionW(ctx: &mut Context, pszPath: u32) -> u32 {
     let Some(s) = read_w(ctx, "PathFindExtensionW", pszPath) else {
@@ -532,6 +546,7 @@ pub fn PathCombineW(ctx: &mut Context, pszDest: u32, pszDir: u32, pszFile: u32) 
 
 /// PathAppendA: appends `pszMore` to `pszPath` (inserting '\\' as needed and canonicalizing).
 // Wine: dlls/kernelbase/path.c PathAppendA (strips leading '\\' unless UNC, delegates to PathCombineA)
+// provenance: wine-port dlls/kernelbase/path.c PathAppendA (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn PathAppendA(ctx: &mut Context, pszPath: u32, pszMore: u32) -> bool {
     if pszPath == 0 || pszMore == 0 {
@@ -570,6 +585,7 @@ pub fn PathAppendA(ctx: &mut Context, pszPath: u32, pszMore: u32) -> bool {
 
 /// PathAppendW: wide variant of PathAppendA.
 // Wine: dlls/kernelbase/path.c PathAppendW (strips leading '\\' unless UNC, delegates to PathCombineW)
+// provenance: wine-port dlls/kernelbase/path.c PathAppendW (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn PathAppendW(ctx: &mut Context, pszPath: u32, pszMore: u32) -> bool {
     if pszPath == 0 || pszMore == 0 {

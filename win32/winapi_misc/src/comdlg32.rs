@@ -198,6 +198,7 @@ fn modal_dialog_cancel(ctx: &mut Context, ptr: u32, expected_size: u32, what: &s
 
 /// Shared parameter validation for `FindTextA/W` and `ReplaceTextA/W` matching Wine
 /// `dlls/comdlg32/finddlg.c:302-355` (`COMDLG32_FR_CheckPartial`).
+// provenance: wine-port dlls/comdlg32/finddlg.c COMDLG32_FR_CheckPartial (LGPL-2.1-or-later)
 fn find_replace_dialog(ctx: &mut Context, lpfr: u32, is_replace: bool, what: &str) -> u32 {
     if lpfr == 0 {
         set_extended_error(ctx, CDERR_INITIALIZATION);
@@ -247,6 +248,7 @@ fn find_replace_dialog(ctx: &mut Context, lpfr: u32, is_replace: bool, what: &st
 }
 
 /// Shared validation for `PageSetupDlgA/W` matching Wine `dlls/comdlg32/printdlg.c:3853-3905`.
+// provenance: wine-port dlls/comdlg32/printdlg.c pagesetup_common (LGPL-2.1-or-later)
 fn page_setup_dlg_common(ctx: &mut Context, lppsd: u32, what: &str) -> bool {
     if lppsd == 0 {
         set_extended_error(ctx, CDERR_INITIALIZATION);
@@ -442,7 +444,7 @@ pub fn GetFileTitleW(ctx: &mut Context, lpszFile: u32, Buf: u32, cchSize: u32) -
 }
 
 /// GetFileTitleA: ANSI counterpart of `GetFileTitleW`.
-// provenance: wine-informed dlls/comdlg32/filedlg.c GetFileTitleA
+// provenance: wine-port dlls/comdlg32/filedlg.c GetFileTitleA GetFileTitleW (LGPL-2.1-or-later)
 // Wine: dlls/comdlg32/filedlg.c GetFileTitleA
 #[win32_derive::dllexport]
 pub fn GetFileTitleA(ctx: &mut Context, lpszFile: u32, Buf: u32, cchSize: u32) -> i16 {
@@ -541,6 +543,7 @@ fn print_dlg_common(ctx: &mut Context, lppd: u32, what: &str) -> bool {
 }
 
 /// PrintDlgExA/W shared validation and no-printer failure.
+// provenance: wine-port dlls/comdlg32/printdlg.c PrintDlgExA (LGPL-2.1-or-later)
 fn print_dlg_ex_common(ctx: &mut Context, lppd: u32, what: &str) -> u32 {
     if lppd == 0 {
         return E_INVALIDARG;

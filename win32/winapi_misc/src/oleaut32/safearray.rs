@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// clear_elements, get, SafeArrayCreateEx, SafeArrayCreateVectorEx follow Wine's dlls/oleaut32/safearray.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! SAFEARRAYs (issues 2115 and its SafeArrayCopy follow-up): SafeArrayCreate(Ex),
 //! CreateVector(Ex), AllocDescriptor(Ex), AllocData, Destroy, DestroyData, DestroyDescriptor,
 //! Lock/Unlock, AccessData/UnaccessData, GetDim, GetElemsize, GetLBound, GetUBound, Put/GetElement,
@@ -236,6 +242,7 @@ fn refuse_records() -> u32 {
 /// Clears every element (SAFEARRAY_DestroyData from cell 0): interfaces Released, BSTRs
 /// freed, VARIANTs VariantClear'd; nothing for plain types or data already deleted.
 // Wine: dlls/oleaut32/safearray.c SAFEARRAY_DestroyData (ulStartCell past the count: E_UNEXPECTED)
+// provenance: wine-port dlls/oleaut32/safearray.c SAFEARRAY_DestroyData (LGPL-2.1-or-later)
 fn clear_elements(ctx: &mut Context, call: &str, psa: u32, d: Desc, start: u32) -> u32 {
     if d.data == 0 || d.features & FADF_DATADELETED != 0 {
         return S_OK;
@@ -760,6 +767,7 @@ pub fn SafeArrayGetElement(ctx: &mut Context, psa: u32, rgIndices: u32, pvData: 
     hr
 }
 
+// provenance: wine-port dlls/oleaut32/safearray.c SafeArrayGetElement (LGPL-2.1-or-later)
 fn get(ctx: &mut Context, psa: u32, d: Desc, src: u32, pvData: u32) -> u32 {
     if d.features & FADF_VARIANT != 0 {
         wr16(ctx, pvData, 0);
@@ -1606,6 +1614,7 @@ fn record_info_get_size(ctx: &mut Context, rec: u32) -> Option<u32> {
 /// a VT_RECORD array's IRecordInfo. VT_RECORD without an IRecordInfo is NULL; with one,
 /// queries `IRecordInfo::GetSize` and attaches it via `SafeArraySetRecordInfo`.
 // Wine: dlls/oleaut32/safearray.c SafeArrayCreateEx
+// provenance: wine-port dlls/oleaut32/safearray.c SafeArrayCreateEx (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn SafeArrayCreateEx(
     ctx: &mut Context,
@@ -1639,6 +1648,7 @@ pub fn SafeArrayCreateEx(
 /// SafeArrayCreateVectorEx (ordinal 43): SafeArrayCreateVector, with pvExtra an interface
 /// vector's IID or a VT_RECORD vector's IRecordInfo.
 // Wine: dlls/oleaut32/safearray.c SafeArrayCreateVectorEx
+// provenance: wine-port dlls/oleaut32/safearray.c SafeArrayCreateVectorEx (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn SafeArrayCreateVectorEx(
     ctx: &mut Context,

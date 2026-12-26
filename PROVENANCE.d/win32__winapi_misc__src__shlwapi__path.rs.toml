@@ -1,0 +1,12 @@
+# win32/winapi_misc/src/shlwapi/path.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_misc/src/shlwapi/path.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["is_unc_server_share_w", "is_relative_w", "skip_root_w", "PathFindFileNameW", "PathFindExtensionW", "PathAppendA", "PathAppendW"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/kernelbase/path.c PathIsUNCServerShareW, PathIsRelativeW, PathSkipRootW, PathFindFileNameW, PathFindExtensionW, PathAppendA, PathAppendW"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "is_unc_server_share_w, is_relative_w, skip_root_w, PathFindFileNameW, PathFindExtensionW, PathAppendA, PathAppendW follow Wine (labelled, ticket 3398); the rest of the file is wine-informed or its own; is_unc_server_share_w, is_relative_w, skip_root_w, PathFindFileNameW, PathFindExtensionW, PathAppendA, PathAppendW labelled as following Wine (ticket 3398)"

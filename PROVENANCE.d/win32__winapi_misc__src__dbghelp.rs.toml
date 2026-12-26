@@ -1,0 +1,12 @@
+# win32/winapi_misc/src/dbghelp.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_misc/src/dbghelp.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["default_search_path"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/dbghelp/dbghelp.c make_default_search_path"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "default_search_path follow Wine (labelled, ticket 3398); the rest of the file is wine-informed or its own; default_search_path labelled as following Wine (ticket 3398)"

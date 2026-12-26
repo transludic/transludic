@@ -1,0 +1,12 @@
+# win32/winapi_misc/src/oleaut32/variant.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_misc/src/oleaut32/variant.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["VectorFromBstr", "BstrFromVector", "format_real_bstr", "VariantChangeTypeEx"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/oleaut32/safearray.c VectorFromBstr, BstrFromVector", "wine-12.0-rc1 dlls/oleaut32/vartype.c VARIANT_BstrFromReal", "wine-12.0-rc1 dlls/oleaut32/variant.c VariantChangeTypeEx, VARIANT_Coerce, VARIANT_CoerceArray"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "VectorFromBstr, BstrFromVector, format_real_bstr, VariantChangeTypeEx follow Wine (labelled, ticket 3398); the rest of the file is wine-informed or its own; VectorFromBstr, BstrFromVector, format_real_bstr, VariantChangeTypeEx labelled as following Wine (ticket 3398)"

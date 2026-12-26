@@ -1,0 +1,12 @@
+# win32/winapi/src/shell32.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/shell32.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["sh_get_file_info"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/shell32/shell32_main.c SHGetFileInfoW"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "sh_get_file_info follow Wine (labelled, ticket 3398); the rest of the file is wine-informed or its own; sh_get_file_info labelled as following Wine (ticket 3398)"

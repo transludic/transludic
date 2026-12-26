@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// fixup_mask, is_wildcard, match_filename_part, dos_match follow Wine's dlls/kernelbase/file.c, dlls/ntdll/unix/file.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/kernelbase/file.c:
+//   Copyright 1993 John Burton
+//   Copyright 1996, 2004 Alexandre Julliard
+//   Copyright 2008 Jeff Zaroyko
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::io::{Read, Seek, SeekFrom, Write};
 

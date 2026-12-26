@@ -265,6 +265,7 @@ pub fn FillRect(ctx: &mut Context, hDC: HDC, lprc: Ptr<RECT>, hbr: u32) -> i32 {
 
 /// FrameRect: draws a 1-pixel border around `lprc` using `hbr` without filling the interior.
 // Wine: dlls/user32/uitools.c FrameRect
+// provenance: wine-port dlls/user32/uitools.c FrameRect (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn FrameRect(ctx: &mut Context, hDC: HDC, lprc: Ptr<RECT>, hbr: u32) -> i32 {
     const PATCOPY: u32 = 0x00f0_0021;
@@ -421,6 +422,7 @@ pub fn GrayStringW(
 /// AnimateWindow: shows or hides `hWnd` without visual animation frames, matching Wine's
 /// validation (invalid window or already in target visibility -> ERROR_INVALID_PARAMETER).
 // Wine: dlls/user32/win.c AnimateWindow
+// provenance: wine-port dlls/user32/win.c AnimateWindow (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn AnimateWindow(ctx: &mut Context, hWnd: HWND, _dwTime: u32, dwFlags: u32) -> bool {
     const AW_HIDE: u32 = 0x0001_0000;

@@ -448,7 +448,7 @@ pub fn InternetWriteFile(
 
 /// InternetErrorDlg: validates hWnd/hRequest and handles dwError cases as Wine does; no
 /// interactive dialog is shown.
-// provenance: wine-informed dlls/wininet/dialogs.c InternetErrorDlg
+// provenance: wine-port dlls/wininet/dialogs.c InternetErrorDlg (LGPL-2.1-or-later)
 // Wine: dlls/wininet/dialogs.c:486-615 InternetErrorDlg (!hWnd && !(dwFlags & NO_UI) ->
 // ERROR_INVALID_HANDLE; unknown hRequest -> ERROR_INVALID_HANDLE; non-HTTP-request hRequest ->
 // ERROR_SUCCESS; dwError dispatch returns ERROR_CANCELLED for most errors even with NO_UI)

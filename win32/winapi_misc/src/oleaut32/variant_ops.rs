@@ -326,7 +326,7 @@ pub fn ordinal116(ctx: &mut Context, boolIn: u16, lcid: u32, dwFlags: u32, pbstr
 }
 
 /// VarBstrCat (ordinal 313): concatenates two BSTRs byte-for-byte into a newly allocated BSTR.
-// provenance: wine-informed dlls/oleaut32/vartype.c VarBstrCat
+// provenance: wine-port dlls/oleaut32/vartype.c VarBstrCat (LGPL-2.1-or-later)
 // Wine: dlls/oleaut32/vartype.c VarBstrCat, oleaut32.spec 313 VarBstrCat
 #[win32_derive::dllexport]
 pub fn VarBstrCat(ctx: &mut Context, pbstrLeft: u32, pbstrRight: u32, pbstrOut: u32) -> u32 {
@@ -800,7 +800,7 @@ fn var_to_bstr(
 
 /// VarCat (ordinal 318): concatenates two variants into a `VT_BSTR` (or `VT_NULL` when both
 /// operands are `VT_NULL`).
-// provenance: wine-informed dlls/oleaut32/variant.c VarCat
+// provenance: wine-port dlls/oleaut32/variant.c VarCat (LGPL-2.1-or-later)
 // Wine: dlls/oleaut32/variant.c VarCat, oleaut32.spec 318 VarCat
 #[win32_derive::dllexport]
 pub fn VarCat(ctx: &mut Context, left: u32, right: u32, out: u32) -> u32 {
@@ -1005,6 +1005,7 @@ fn invert_cmp_order(ord: u32) -> u32 {
 
 /// Compare a `VT_BSTR` operand against a non-`VT_BSTR` operand, returning the ordering from
 /// the `bstr_op` perspective (or `CompareAsNumeric` when numeric coercion applies).
+// provenance: wine-port dlls/oleaut32/variant.c VarCmp (LGPL-2.1-or-later)
 fn cmp_bstr_against_other(
     ctx: &mut Context,
     bstr_op: &CmpOperand,
@@ -1060,6 +1061,7 @@ enum NumericDomain {
     Int64,
 }
 
+// provenance: wine-port dlls/oleaut32/variant.c VarCmp (LGPL-2.1-or-later)
 fn choose_numeric_domain(l_vt: u16, r_vt: u16) -> NumericDomain {
     let either = |vt| l_vt == vt || r_vt == vt;
     if either(VT_DECIMAL) {
@@ -1083,6 +1085,7 @@ fn compare_as_f64(ctx: &Context, lraw: &[u8; 16], rraw: &[u8; 16]) -> Result<u32
     Ok(cmp_ord(lf, rf))
 }
 
+// provenance: wine-port dlls/oleaut32/variant.c VarCmp (LGPL-2.1-or-later)
 fn compare_numeric(
     ctx: &Context,
     lraw: &[u8; 16],
@@ -1121,7 +1124,7 @@ fn compare_numeric(
 /// VarCmp (ordinal 176): compares two variants according to OLE Automation coercion rules,
 /// returning `VARCMP_LT` (0), `VARCMP_EQ` (1), `VARCMP_GT` (2), `VARCMP_NULL` (3), or an error
 /// HRESULT (`DISP_E_BADVARTYPE` / `DISP_E_TYPEMISMATCH`).
-// provenance: wine-informed dlls/oleaut32/variant.c VarCmp
+// provenance: wine-port dlls/oleaut32/variant.c VarCmp (LGPL-2.1-or-later)
 // Wine: dlls/oleaut32/variant.c VarCmp, oleaut32.spec 176 VarCmp
 #[win32_derive::dllexport]
 pub fn VarCmp(ctx: &mut Context, left: u32, right: u32, lcid: u32, flags: u32) -> u32 {

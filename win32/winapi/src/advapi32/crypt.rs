@@ -1,4 +1,9 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// acquire_context follows Wine's dlls/advapi32/crypt.c, dlls/rsaenh/rsaenh.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Pure-Rust in-memory CryptoAPI CSP (`PROV_RSA_FULL`, `PROV_RSA_AES`): provider contexts,
 //! key-container tracking, `CryptGenRandom`, and MD5 / SHA-1 / SHA-256 hashing.
 // provenance-default: wine-informed
@@ -305,6 +310,8 @@ fn alloc_provider_handle(ctx: &mut Context) -> (u32, bool) {
     }
 }
 
+// provenance: wine-port dlls/advapi32/crypt.c CryptAcquireContextW (LGPL-2.1-or-later)
+// provenance: wine-port dlls/rsaenh/rsaenh.c CPAcquireContext (LGPL-2.1-or-later)
 fn acquire_context(
     ctx: &mut Context,
     phProv: u32,

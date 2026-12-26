@@ -1118,6 +1118,7 @@ pub fn GetTextExtentPointA(ctx: &mut Context, hdc: HDC, lpString: u32, c: i32, p
 
 /// Wine: dlls/gdi32/text.c GdiGetCharDimensions: fills optional TEXTMETRICW and height,
 /// measures the 52-letter Latin alphabet, and returns `(sz.cx / 26 + 1) / 2` (0 on bad DC).
+// provenance: wine-port dlls/gdi32/text.c GdiGetCharDimensions (LGPL-2.1-or-later)
 #[win32_derive::dllexport]
 pub fn GdiGetCharDimensions(ctx: &mut Context, hdc: HDC, lptm: u32, height: u32) -> i32 {
     if lptm != 0 && !GetTextMetricsW(ctx, hdc, lptm) {
