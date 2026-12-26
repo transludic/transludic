@@ -591,6 +591,41 @@ pub fn D3DXVec4Transform(ctx: &mut Context, pOut: u32, pV: u32, pM: u32) -> u32 
     pOut
 }
 
+/// Whether Wine's answer for these arguments (`check_texture_requirements`, which the file loaders
+/// use and whose tests are Wine's own) differs from the `ours` that D3DXCheckTextureRequirements
+/// and D3DXCreateTexture work out: width, height, mip levels, format. `asked` holds the input of
+/// each, None for a NULL pointer. A refusal by Wine is a difference too.
+fn requirements_differ(
+    ctx: &mut Context,
+    device: u32,
+    asked: [Option<u32>; 4],
+    usage: u32,
+    pool: u32,
+    ours: [u32; 4],
+) -> bool {
+    let [mut w, mut h, mut m, mut f] = asked;
+    if texture::check_texture_requirements(
+        ctx,
+        device,
+        &mut w,
+        &mut h,
+        &mut m,
+        usage,
+        &mut f,
+        pool,
+        texture::D3DRTYPE_TEXTURE,
+    )
+    .is_err()
+    {
+        return true;
+    }
+    asked
+        .iter()
+        .zip([w, h, m, f])
+        .zip(ours)
+        .any(|((given, wine), ours)| given.is_some() && wine != Some(ours))
+}
+
 /// Fill in what D3DX_DEFAULT (or 0) leaves open: 256x256, a full mip chain, A8R8G8B8. Sizes are
 /// kept as they are: the device takes any size.
 ///
@@ -610,13 +645,6 @@ pub fn D3DXCheckTextureRequirements(
     _Pool: u32,
 ) -> u32 {
     note("D3DXCheckTextureRequirements");
-    crate::faked::faked!(
-        kind: "differs",
-        "d3dx9",
-        "D3DXCheckTextureRequirements: a size of 0 or D3DX_DEFAULT becomes 256 (Wine: 1 or the other size); an unsupported \
-         format is not replaced and a block-compressed size is not rounded to whole blocks, as \
-         Wine does (issue 341)"
-    );
     let get = |ctx: &Context, p: u32, default: u32| {
         if p == 0 {
             return default;
@@ -626,11 +654,25 @@ pub fn D3DXCheckTextureRequirements(
             v => v,
         }
     };
+    let given = |ctx: &Context, p: u32| (p != 0).then(|| ctx.memory.read::<u32>(p));
+    let asked = [
+        given(ctx, pWidth),
+        given(ctx, pHeight),
+        given(ctx, pNumMipLevels),
+        given(ctx, pFormat),
+    ];
     let w = get(ctx, pWidth, 256);
     let h = get(ctx, pHeight, 256);
     let full = 32 - w.max(h).leading_zeros();
     let levels = get(ctx, pNumMipLevels, full).min(full);
     let format = get(ctx, pFormat, d3d9::D3DFMT_A8R8G8B8);
+    if requirements_differ(ctx, _pDevice, asked, _Usage, _Pool, [w, h, levels, format]) {
+        crate::faked::faked!(
+            kind: "differs",
+            "d3dx9",
+            "D3DXCheckTextureRequirements: an answer that differs from Wine's (a NULL device or an unusable usage is accepted, a size of 0 or D3DX_DEFAULT becomes 256, a format the device lacks is kept, block sizes and the mip count are not adjusted; issue 341)"
+        );
+    }
     for (p, v) in [
         (pWidth, w),
         (pHeight, h),
@@ -660,13 +702,6 @@ pub fn D3DXCreateTexture(
     ppTexture: u32,
 ) -> u32 {
     note("D3DXCreateTexture");
-    crate::faked::faked!(
-        kind: "differs",
-        "d3dx9",
-        "D3DXCreateTexture: a size of 0 or D3DX_DEFAULT becomes 256 (Wine: 1 or the other size); an unsupported \
-         format is not replaced and a block-compressed size is not rounded to whole blocks, as \
-         Wine does (issue 341)"
-    );
     let w = if Width == 0 || Width == D3DX_DEFAULT {
         256
     } else {
@@ -687,6 +722,20 @@ pub fn D3DXCreateTexture(
     } else {
         Format
     };
+    // A level count of 0 asks for the whole chain, unless the texture makes its own.
+    let chain = if levels == 0 && Usage & texture::D3DUSAGE_AUTOGENMIPMAP == 0 {
+        32 - w.max(h).leading_zeros()
+    } else {
+        levels
+    };
+    let asked = [Some(Width), Some(Height), Some(MipLevels), Some(Format)];
+    if requirements_differ(ctx, pDevice, asked, Usage, Pool, [w, h, chain, format]) {
+        crate::faked::faked!(
+            kind: "differs",
+            "d3dx9",
+            "D3DXCreateTexture: an answer that differs from Wine's (a NULL device or an unusable usage is not refused, a size of 0 or D3DX_DEFAULT becomes 256, a format the device lacks is kept, block sizes and the mip count are not adjusted; issue 341)"
+        );
+    }
     d3d9::IDirect3DDevice9::CreateTexture(
         ctx, pDevice, w, h, levels, Usage, format, Pool, ppTexture, 0,
     )
