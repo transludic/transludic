@@ -12,6 +12,11 @@
 //   Copyright 2007 Henri Verbeet
 //   Copyright 2009 Vincent Povirk for CodeWeavers
 //   Copyright 2016 Dmitry Timoshkov
+// Wine 12.0-rc1 dlls/user32/uitools.c:
+//   Copyright 1997 Dimitrie O. Paun
+//   Copyright 1997 Bertho A. Stultiens
+// Wine 12.0-rc1 dlls/user32/win.c:
+//   Copyright 1993, 1994 Alexandre Julliard
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).

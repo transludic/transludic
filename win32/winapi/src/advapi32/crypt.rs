@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
 // acquire_context follows Wine's dlls/advapi32/crypt.c, dlls/rsaenh/rsaenh.c; the rest is this project's.
 // See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/advapi32/crypt.c:
+//   Copyright 1999 Ian Schmidt
+//   Copyright 2001 Travis Michielsen
+// Wine 12.0-rc1 dlls/rsaenh/rsaenh.c:
+//   Copyright 2002 TransGaming Technologies (David Hammerton)
+//   Copyright 2004 Mike McCormack for CodeWeavers
+//   Copyright 2004, 2005 Michael Jung
+//   Copyright 2007 Vijay Kiran Kamuju
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).

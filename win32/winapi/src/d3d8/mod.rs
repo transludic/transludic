@@ -3,6 +3,8 @@
 // is this project's. See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/d3d8/d3d8_main.c:
 //   Copyright 2005 Oliver Stieber
+// Wine 12.0-rc1 dlls/d3d8/surface.c:
+//   Copyright 2005 Oliver Stieber
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).

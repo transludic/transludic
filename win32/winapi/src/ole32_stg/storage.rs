@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
 // stg_open_storage_ex follows Wine's dlls/ole32/storage32.c; the rest is this project's.
 // See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/ole32/storage32.c:
+//   Copyright 1999 Francis Beaudet
+//   Copyright 1999 Sylvain St-Germain
+//   Copyright 1999 Thuy Nguyen
+//   Copyright 2005 Mike McCormack
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).

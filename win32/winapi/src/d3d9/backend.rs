@@ -9,6 +9,12 @@
 //   Copyright 2006-2008 Henri Verbeet
 //   Copyright 2007-2008 Stefan Dösinger for CodeWeavers
 //   Copyright 2009-2010 Henri Verbeet for CodeWeavers
+// Wine 12.0-rc1 dlls/wined3d/swapchain.c:
+//   Copyright 2002-2003 Jason Edmeades
+//   Copyright 2002-2003 Raphael Junqueira
+//   Copyright 2005 Oliver Stieber
+//   Copyright 2007-2008 Stefan Dösinger for CodeWeavers
+//   Copyright 2011 Henri Verbeet for CodeWeavers
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
 // SetupDiEnumDeviceInterfaces follows Wine's dlls/setupapi/devinst.c; the rest is this project's.
 // See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/setupapi/devinst.c:
+//   Copyright 2000 Andreas Mohr for CodeWeavers
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).

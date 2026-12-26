@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
 // VerQueryValueW follows Wine's dlls/kernelbase/version.c; the rest is this project's.
 // See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/kernelbase/version.c:
+//   Copyright 1996,1997 Marcus Meissner
+//   Copyright 1997 David Cuthbert
+//   Copyright 1999 Ulrich Weigand
+//   Copyright 2005 Paul Vriens
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).

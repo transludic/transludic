@@ -3,6 +3,22 @@
 // project's. See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/netapi32/netbios.c:
 //   Copyright (c) 2003 Juan Lang
+// Wine 12.0-rc1 dlls/dsrole/dsrole.c:
+//   Copyright 2001 Mike McCormack
+//   Copyright 2002 Andriy Palamarchuk
+//   Copyright 2003 Juan Lang
+//   Copyright 2005,2006 Paul Vriens
+//   Copyright 2006 Robert Reif
+//   Copyright 2013 Hans Leidekker for CodeWeavers
+//   Copyright 2020 Dmitry Timoshkov
+// Wine 12.0-rc1 dlls/netapi32/netapi32.c:
+//   Copyright 2001 Mike McCormack
+//   Copyright 2002 Andriy Palamarchuk
+//   Copyright 2003 Juan Lang
+//   Copyright 2005,2006 Paul Vriens
+//   Copyright 2006 Robert Reif
+//   Copyright 2013 Hans Leidekker for CodeWeavers
+//   Copyright 2020 Dmitry Timoshkov
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).

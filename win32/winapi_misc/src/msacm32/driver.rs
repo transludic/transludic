@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
 // acmFormatEnumA follows Wine's dlls/msacm32/format.c; the rest is this project's.
 // See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/msacm32/format.c:
+//   Copyright 1998  Patrik Stridvall
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).

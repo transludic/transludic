@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
 // redraw follows Wine's dlls/win32u/dce.c; the rest is this project's.
 // See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/win32u/dce.c:
+//   Copyright 1993, 1994, 1995, 2001, 2004, 2005, 2008 Alexandre Julliard
+//   Copyright 1996, 1997, 1999 Alex Korobka
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).

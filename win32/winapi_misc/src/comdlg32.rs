@@ -4,6 +4,14 @@
 // Wine 12.0-rc1 dlls/comdlg32/filedlg.c:
 //   Copyright 1999 Francois Boisvert
 //   Copyright 1999, 2000 Juergen Schmied
+// Wine 12.0-rc1 dlls/comdlg32/finddlg.c:
+//   Copyright 1998,1999 Bertho A. Stultiens
+// Wine 12.0-rc1 dlls/comdlg32/printdlg.c:
+//   Copyright 1994 Martin Ayotte
+//   Copyright 1996 Albrecht Kleine
+//   Copyright 1999 Klaas van Gend
+//   Copyright 2000 Huw D M Davies
+//   Copyright 2010 Vitaly Perov
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).

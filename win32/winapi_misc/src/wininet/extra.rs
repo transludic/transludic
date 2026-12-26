@@ -10,6 +10,8 @@
 //   Copyright 2006 Robert Shearman for CodeWeavers
 //   Copyright 2011 Jacek Caban for CodeWeavers
 //   Ulrich Czekalla, David Hammerton
+// Wine 12.0-rc1 dlls/wininet/dialogs.c:
+//   Copyright 2003 Mike McCormack for CodeWeavers Inc.
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).

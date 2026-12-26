@@ -3,6 +3,12 @@
 // See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/kernelbase/string.c:
 //   Copyright 2019 Nikolay Sivov for CodeWeavers
+// Wine 12.0-rc1 dlls/shcore/main.c:
+//   Copyright 2002 Jon Griffiths
+//   Copyright 2016 Sebastian Lackner
+// Wine 12.0-rc1 dlls/shlwapi/shlwapi_main.c:
+//   Copyright 1998 Marcus Meissner
+//   Copyright 1998 Juergen Schmied (jsch)
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).

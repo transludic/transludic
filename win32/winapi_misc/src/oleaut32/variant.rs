@@ -8,6 +8,10 @@
 //   Copyright 2003 Jon Griffiths
 //   Copyright 2005 Daniel Remenak
 //   Copyright 2006 Google (Benjamin Arai)
+// Wine 12.0-rc1 dlls/oleaut32/safearray.c:
+//   Copyright 1999 Sylvain St-Germain
+//   Copyright 2002-2003 Marcus Meissner
+//   Copyright 2003 Jon Griffiths
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).

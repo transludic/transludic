@@ -4,6 +4,8 @@
 // Wine 12.0-rc1 dlls/gdi32/objects.c:
 //   Copyright 1993 Alexandre Julliard
 //   Copyright 2021 Jacek Caban for CodeWeavers
+// Wine 12.0-rc1 dlls/win32u/dib.c:
+//   Copyright 1993,1994  Alexandre Julliard
 // The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
