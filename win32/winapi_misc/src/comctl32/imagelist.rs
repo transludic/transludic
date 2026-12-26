@@ -883,8 +883,9 @@ pub fn ImageList_Copy(
 
 /// ImageList_BeginDrag: begins a drag with image `iTrack`, in a list of its own. FALSE while
 /// another drag is on, which stays as it is, and for an index past the images; a negative index
-/// is a drag without a picture.
-// Wine: dlls/comctl32/tests/imagelist.c test_begindrag; run of the probe imagelist.c
+/// is a drag without a picture. The drag's list has no background colour, whatever `himlTrack`'s.
+// Wine: dlls/comctl32/tests/imagelist.c test_begindrag; runs of the probes imagelist.c and
+// comctl32_drag_colour.c (testdata/drag_colour.wine.txt)
 // provenance: clean
 #[win32_derive::dllexport]
 pub fn ImageList_BeginDrag(
@@ -912,7 +913,7 @@ pub fn ImageList_BeginDrag(
         cy: list.cy,
         flags: list.flags,
         _c_grow: 1,
-        bk_color: list.bk_color,
+        bk_color: CLR_NONE,
         overlay_images: [-1; MAX_OVERLAY_INDEX],
         images: vec![list.image(iTrack)],
     };
