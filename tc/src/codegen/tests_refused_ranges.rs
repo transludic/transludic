@@ -308,6 +308,8 @@ fn shapes() -> Vec<Shape> {
             a.ja(to.out)?;
             jump(a, e, eax)?;
         }
+        // Guards today's behaviour, and passes without the ranges of bytes too (issue 3429): the
+        // comparison bounds the index on one of the two ways only.
         "compare_of_a_byte_on_one_of_two_ways" "n" |a, e, to| {
             let mut there = a.create_label();
             a.test(bl, 1)?;
@@ -318,6 +320,7 @@ fn shapes() -> Vec<Shape> {
             a.movzx(ecx, al)?;
             jump(a, e, ecx)?;
         }
+        // Such a guard too: the byte isn't the one compared any more.
         "byte_written_after_the_compare" "n" |a, e, to| {
             a.cmp(al, 3)?;
             a.ja(to.out)?;
@@ -325,6 +328,7 @@ fn shapes() -> Vec<Shape> {
             a.movzx(eax, al)?;
             jump(a, e, eax)?;
         }
+        // Such a guard too: 0x80 to 0xff are below 3 as signed bytes.
         "signed_compare_of_a_byte" "n" |a, e, to| {
             a.cmp(al, 3)?;
             a.jg(to.out)?;
@@ -346,6 +350,8 @@ fn shapes() -> Vec<Shape> {
             a.idiv(edi)?;
             jump(a, e, ecx)?;
         }
+        // Guards today's behaviour, and passes without the divide's fix too: a bound found behind
+        // the divide still counts.
         "bounded_after_a_divide" "y" |a, e, to| {
             a.mov(ecx, eax)?;
             a.xor(edx, edx)?;
