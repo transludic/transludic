@@ -196,6 +196,8 @@ pub static STATE_TABLE: &[(StateClass, u32, &str)] = &{
         rs(152, "CLIPPLANEENABLE"),
         rs(154, "POINTSIZE"),
         rs(155, "POINTSIZE_MIN"),
+        // fx_2_0 lists the maximum here, after the minimum (issue 620).
+        rs(166, "POINTSIZE_MAX"),
         rs(156, "POINTSPRITEENABLE"),
         rs(157, "POINTSCALEENABLE"),
         rs(158, "POINTSCALE_A"),
@@ -205,7 +207,6 @@ pub static STATE_TABLE: &[(StateClass, u32, &str)] = &{
         rs(162, "MULTISAMPLEMASK"),
         rs(163, "PATCHEDGESTYLE"),
         rs(165, "DEBUGMONITORTOKEN"),
-        rs(166, "POINTSIZE_MAX"),
         rs(167, "INDEXEDVERTEXBLENDENABLE"),
         rs(168, "COLORWRITEENABLE"),
         rs(170, "TWEENFACTOR"),
@@ -431,6 +432,8 @@ pub struct Effect {
     pub light_updated: u32,
     pub current_material: [u32; 17],
     pub material_updated: bool,
+    /// The raw value image (values.rs `RawLayout`), worked out at the first SetRawValue.
+    pub raw_layout: std::sync::OnceLock<std::sync::Arc<super::values::RawLayout>>,
 }
 
 struct Reader<'a> {
@@ -1060,16 +1063,31 @@ impl Effect {
         if name.is_empty() {
             return None;
         }
-        let Some(parent) = parent else {
-            return self.names.get(name).copied();
+        // The name table has every full name as the effect spells it; a name it lacks may still
+        // reach an element by an index spelled with leading zeros or wrapped ("a[01]",
+        // "a[4294967297]"; issue 989).
+        let exact = match parent {
+            None => self.names.get(name).copied(),
+            Some(parent) => self.params[parent]
+                .full_name
+                .as_ref()
+                .and_then(|full| self.names.get(&format!("{full}.{name}")).copied()),
         };
-        if let Some(full) = &self.params[parent].full_name {
-            return self.names.get(&format!("{full}.{name}")).copied();
+        // Below an array only the table answers (its elements carry the array's own name, which
+        // isn't a parameter of it).
+        if exact.is_some()
+            || parent.is_some_and(|q| self.params.get(q).is_some_and(|x| x.element_count != 0))
+        {
+            return exact;
         }
         // Pass and technique annotations are not in the name table.
         let length = name.find(['[', '.']).unwrap_or(name.len());
         let (head, part) = name.split_at(length);
-        for &m in &self.params[parent].members {
+        let candidates = match parent {
+            None => &self.top,
+            Some(parent) => &self.params[parent].members,
+        };
+        for &m in candidates {
             let mp = &self.params[m];
             if mp.name == name {
                 return Some(m);
@@ -1086,13 +1104,24 @@ impl Effect {
     }
 
     fn get_parameter_element_by_name(&self, p: usize, name: &str) -> Option<usize> {
-        let digits: String = name.chars().take_while(|c| c.is_ascii_digit()).collect();
-        let element: u32 = digits.parse().unwrap_or(0);
-        let close = name.find(']')?;
-        if close == 0 || element >= self.params[p].element_count {
+        // Microsoft's d3dx9_27 (tools/wineprobe/d3dx9_effect_raw_names.ms-d3dx9_27.txt): the index
+        // is decimal digits, wrapping in 32 bits ("v3[4294967297]" is element 1), then ']';
+        // blanks, signs, letters or a missing ']' make no parameter. (Wine reads the index as C's
+        // atoi, so it accepts "v3[ 1]".)
+        let digits = name.bytes().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 || name.as_bytes().get(digits) != Some(&b']') {
             return None;
         }
-        let m = self.params[p].members[element as usize];
+        let element = name.bytes().take(digits).fold(0u32, |v, c| {
+            v.wrapping_mul(10)
+                .wrapping_add(u32::from(c.wrapping_sub(b'0')))
+        });
+        let close = digits;
+        let owner = self.params.get(p)?;
+        if element >= owner.element_count {
+            return None;
+        }
+        let m = *owner.members.get(element as usize)?;
         let rest = &name[close + 1..];
         match rest.as_bytes().first() {
             Some(b'.') => self.get_parameter_by_name(Some(m), &rest[1..]),

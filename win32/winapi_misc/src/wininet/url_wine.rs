@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-// provenance-file: wine-port dlls/kernelbase/path.c PathCreateFromUrlW, rewrite_url; dlls/wininet/internet.c set_url_component, InternetCrackUrlW (LGPL-2.1-or-later)
+// provenance-file: wine-port dlls/kernelbase/path.c PathCreateFromUrlW, UrlEscapeW; dlls/wininet/internet.c set_url_component, InternetCrackUrlW (LGPL-2.1-or-later)
 // Wine 12.0-rc1 dlls/kernelbase/path.c:
 //   Copyright 2018 Nikolay Sivov
 //   Copyright 2018 Zhiyi Zhang
@@ -13,9 +13,9 @@
 //   Ulrich Czekalla, Aric Stewart, David Hammerton
 // This file is under the GNU Lesser General Public License, version 2.1 or (at your option)
 // any later version, as Wine is (LICENSES/LGPL-2.1-or-later.txt).
-//! WinINet URL cracking (`InternetCrackUrlW`), `file:` DOS/UNC path conversion, and structural
-//! URL canonicalization ported from Wine's `dlls/wininet/internet.c` and
-//! `dlls/kernelbase/path.c`. Contained here so it can be replaced as a unit.
+//! WinINet URL cracking (`InternetCrackUrlW`) and `file:` DOS/UNC path conversion, ported from
+//! Wine's `dlls/wininet/internet.c` and `dlls/kernelbase/path.c`. Contained here so it can be
+//! replaced as a unit. (URL canonicalization is in canon.rs.)
 
 use runtime::Context;
 
@@ -25,10 +25,83 @@ use super::url::{
     INTERNET_DEFAULT_HTTPS_PORT, INTERNET_SCHEME_FILE, INTERNET_SCHEME_FTP, INTERNET_SCHEME_HTTP,
     INTERNET_SCHEME_HTTPS, INTERNET_SCHEME_JAVASCRIPT, INTERNET_SCHEME_MAILTO, INTERNET_SCHEME_RES,
     INTERNET_SCHEME_UNKNOWN, INTERNET_SCHEME_VBSCRIPT, SIZEOF_URL_COMPONENTSW, eq_ascii_ci,
-    is_drive_spec, is_scheme_char, is_slash, percent_decode, percent_encode, read_u32_le,
-    read_user_u32, read_wstr_bounded, scheme_from_units, to_ascii_lower, write_user_u16,
-    write_user_u32, write_wstr,
+    is_drive_spec, is_scheme_char, is_slash, percent_decode, read_u32_le, read_user_u32,
+    read_wstr_bounded, scheme_from_units, write_user_u16, write_user_u32, write_wstr,
 };
+
+fn hex_digit(nibble: u8) -> u16 {
+    const HEX: [u16; 16] = [
+        b'0' as u16,
+        b'1' as u16,
+        b'2' as u16,
+        b'3' as u16,
+        b'4' as u16,
+        b'5' as u16,
+        b'6' as u16,
+        b'7' as u16,
+        b'8' as u16,
+        b'9' as u16,
+        b'A' as u16,
+        b'B' as u16,
+        b'C' as u16,
+        b'D' as u16,
+        b'E' as u16,
+        b'F' as u16,
+    ];
+    HEX.get(usize::from(nibble & 0x0f))
+        .copied()
+        .unwrap_or(b'0' as u16)
+}
+
+fn is_unsafe_url_char(ch: u16, spaces_only: bool, encode_percent: bool) -> bool {
+    if spaces_only {
+        return ch == b' ' as u16;
+    }
+    if ch == b'%' as u16 {
+        return encode_percent;
+    }
+    ch <= 0x20
+        || (0x7f..=0xff).contains(&ch)
+        || (ch <= 0x7f
+            && matches!(
+                ch as u8,
+                b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'[' | b']' | b'`'
+            ))
+}
+
+/// Follows Wine's `UrlEscapeW`, narrowed to what `InternetCrackUrlW` asks for.
+fn percent_encode(
+    units: &[u16],
+    spaces_only: bool,
+    encode_percent: bool,
+    stop_on_extra: bool,
+    stop_on_hash_only_for_file: bool,
+    bash_as_slash: bool,
+) -> Vec<u16> {
+    let mut out = Vec::with_capacity(units.len());
+    let mut stopped = false;
+    for &raw_ch in units {
+        if stop_on_extra
+            && (raw_ch == b'?' as u16 || (raw_ch == b'#' as u16 && !stop_on_hash_only_for_file))
+        {
+            stopped = true;
+        }
+        let ch = if raw_ch == b'\\' as u16 && bash_as_slash && !stopped {
+            b'/' as u16
+        } else {
+            raw_ch
+        };
+        if !stopped && is_unsafe_url_char(ch, spaces_only, encode_percent) && ch <= 0xff {
+            let b = ch as u8;
+            out.push(b'%' as u16);
+            out.push(hex_digit(b >> 4));
+            out.push(hex_digit(b & 0x0f));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
 
 fn parse_port(units: &[u16]) -> u16 {
     let mut acc: u32 = 0;
@@ -482,443 +555,4 @@ pub fn InternetCrackUrlW(
     }
 
     true
-}
-
-/// Canonicalization root for `file:` / DOS / UNC URLs.
-enum FileRoot<'a> {
-    /// Local drive token (`C:`, `C|`, etc.), optionally followed by a separator.
-    Drive { token: &'a [u16], has_sep: bool },
-    /// UNC server name (`\\server\`).
-    Unc(&'a [u16]),
-    /// Root without drive or UNC host (`file://\`).
-    BareRoot,
-}
-
-/// Authority component of a hierarchical URL (`//host/`).
-struct UrlAuthority<'a> {
-    prefix_seps: [u16; 2],
-    host: &'a [u16],
-    trailing_sep: u16,
-}
-
-/// Structured representation of a URL prior to path-segment normalization.
-enum ParsedUrl<'a> {
-    Opaque {
-        scheme: &'a [u16],
-        scheme_id: i32,
-        payload: &'a [u16],
-    },
-    File {
-        root: FileRoot<'a>,
-        path: &'a [u16],
-        query: &'a [u16],
-    },
-    Hierarchical {
-        scheme: Option<&'a [u16]>,
-        scheme_id: i32,
-        authority: Option<UrlAuthority<'a>>,
-        leading_sep: Option<u16>,
-        path: &'a [u16],
-        extra: &'a [u16],
-    },
-}
-
-fn keeps_backslashes(scheme_id: i32) -> bool {
-    matches!(
-        scheme_id,
-        INTERNET_SCHEME_FTP | INTERNET_SCHEME_RES | INTERNET_SCHEME_UNKNOWN
-    )
-}
-
-fn is_opaque_scheme(scheme_id: i32) -> bool {
-    matches!(
-        scheme_id,
-        INTERNET_SCHEME_MAILTO | INTERNET_SCHEME_JAVASCRIPT | INTERNET_SCHEME_VBSCRIPT
-    )
-}
-
-fn is_path_sep(scheme_id: i32, c: u16) -> bool {
-    c == b'/' as u16 || (c == b'\\' as u16 && scheme_id != INTERNET_SCHEME_UNKNOWN)
-}
-
-fn split_scheme_prefix(url: &[u16]) -> Option<(&[u16], &[u16])> {
-    let n = url.iter().take_while(|&&c| is_scheme_char(c)).count();
-    if n >= 2 && url.get(n) == Some(&(b':' as u16)) {
-        Some((url.get(..n)?, url.get(n.saturating_add(1)..)?))
-    } else {
-        None
-    }
-}
-
-fn split_at_extra(tail: &[u16], stop_on_hash: bool) -> (&[u16], &[u16]) {
-    let pos = tail
-        .iter()
-        .position(|&c| c == b'?' as u16 || (stop_on_hash && c == b'#' as u16))
-        .unwrap_or(tail.len());
-    (
-        tail.get(..pos).unwrap_or(&[]),
-        tail.get(pos..).unwrap_or(&[]),
-    )
-}
-
-fn parse_file_target(after_scheme: &[u16]) -> ParsedUrl<'_> {
-    let slashes = after_scheme.iter().take_while(|&&c| is_slash(c)).count();
-    let mut rest = after_scheme;
-    let mut host: &[u16] = &[];
-
-    if slashes >= 2 {
-        // Skip two slashes (or all leading slashes if 4+ slashes precede the target).
-        let skip = if slashes >= 4 { slashes } else { 2 };
-        rest = after_scheme.get(skip..).unwrap_or(&[]);
-        let host_end = rest
-            .iter()
-            .position(|&c| is_slash(c) || c == b'?' as u16)
-            .unwrap_or(rest.len());
-        host = rest.get(..host_end).unwrap_or(&[]);
-        rest = rest.get(host_end..).unwrap_or(&[]);
-        if rest.first().is_some_and(|&c| is_slash(c)) {
-            rest = rest.get(1..).unwrap_or(&[]);
-        }
-    } else if slashes == 1 {
-        rest = after_scheme.get(1..).unwrap_or(&[]);
-    }
-
-    if eq_ascii_ci(host, b"localhost") {
-        host = &[];
-        if rest.first().is_some_and(|&c| is_slash(c)) {
-            rest = rest.get(1..).unwrap_or(&[]);
-        }
-    }
-
-    let (root, tail) = if host.len() >= 2 && is_drive_spec(host) {
-        (
-            FileRoot::Drive {
-                token: host,
-                has_sep: true,
-            },
-            rest,
-        )
-    } else if is_drive_spec(rest) {
-        let end = rest
-            .iter()
-            .position(|&c| is_slash(c) || c == b'?' as u16)
-            .unwrap_or(rest.len());
-        let token = rest.get(..end).unwrap_or(&[]);
-        let after = rest.get(end..).unwrap_or(&[]);
-        let (has_sep, rem) = if after.first().is_some_and(|&c| is_slash(c)) {
-            (true, after.get(1..).unwrap_or(&[]))
-        } else {
-            (false, after)
-        };
-        (FileRoot::Drive { token, has_sep }, rem)
-    } else if !host.is_empty() {
-        (FileRoot::Unc(host), rest)
-    } else {
-        (FileRoot::BareRoot, rest)
-    };
-
-    let (path, query) = split_at_extra(tail, false);
-    ParsedUrl::File { root, path, query }
-}
-
-fn parse_url_for_canonicalize(url: &[u16]) -> ParsedUrl<'_> {
-    if is_drive_spec(url) {
-        return parse_file_target(url);
-    }
-    if url.get(..2) == Some(&[b'\\' as u16, b'\\' as u16]) {
-        return parse_file_target(url);
-    }
-
-    let (scheme, scheme_id, rest) = match split_scheme_prefix(url) {
-        Some((s, tail)) => (Some(s), scheme_from_units(s), tail),
-        None => (None, INTERNET_SCHEME_UNKNOWN, url),
-    };
-
-    if is_opaque_scheme(scheme_id) {
-        return ParsedUrl::Opaque {
-            scheme: scheme.unwrap_or(&[]),
-            scheme_id,
-            payload: rest,
-        };
-    }
-
-    if scheme_id == INTERNET_SCHEME_FILE {
-        return parse_file_target(rest);
-    }
-
-    let preserve_bs = keeps_backslashes(scheme_id);
-    let has_two_seps = rest.first().is_some_and(|&c| is_path_sep(scheme_id, c))
-        && rest.get(1).is_some_and(|&c| is_path_sep(scheme_id, c));
-
-    if has_two_seps {
-        let s0 = rest.first().copied().unwrap_or(b'/' as u16);
-        let s1 = rest.get(1).copied().unwrap_or(b'/' as u16);
-        let prefix_seps = if preserve_bs {
-            [s0, s1]
-        } else {
-            [b'/' as u16, b'/' as u16]
-        };
-        let after = rest.get(2..).unwrap_or(&[]);
-        let host_end = after
-            .iter()
-            .position(|&c| {
-                c == b'/' as u16
-                    || c == b'?' as u16
-                    || c == b'#' as u16
-                    || (c == b'\\' as u16 && !preserve_bs)
-            })
-            .unwrap_or(after.len());
-        let host = after.get(..host_end).unwrap_or(&[]);
-        let after_host = after.get(host_end..).unwrap_or(&[]);
-        let (trailing_sep, tail) = match after_host.first().copied() {
-            Some(c) if is_slash(c) => (
-                if preserve_bs { c } else { b'/' as u16 },
-                after_host.get(1..).unwrap_or(&[]),
-            ),
-            _ => (b'/' as u16, after_host),
-        };
-        let (path, extra) = split_at_extra(tail, true);
-        return ParsedUrl::Hierarchical {
-            scheme,
-            scheme_id,
-            authority: Some(UrlAuthority {
-                prefix_seps,
-                host,
-                trailing_sep,
-            }),
-            leading_sep: None,
-            path,
-            extra,
-        };
-    }
-
-    let (leading_sep, tail) = if let Some(&c) = rest.first()
-        && is_path_sep(scheme_id, c)
-    {
-        if scheme_id == INTERNET_SCHEME_UNKNOWN {
-            let mut rem = rest.get(1..).unwrap_or(&[]);
-            if rem.first() == Some(&(b'\\' as u16)) {
-                rem = rem.get(1..).unwrap_or(&[]);
-            }
-            (Some(c), rem)
-        } else {
-            (None, rest)
-        }
-    } else {
-        (None, rest)
-    };
-
-    let (path, extra) = split_at_extra(tail, true);
-    ParsedUrl::Hierarchical {
-        scheme,
-        scheme_id,
-        authority: None,
-        leading_sep,
-        path,
-        extra,
-    }
-}
-
-struct Segment<'a> {
-    text: &'a [u16],
-    sep: Option<u16>,
-    locked: bool,
-}
-
-fn path_starts_with_dot_segment(path: &[u16], scheme_id: i32) -> bool {
-    let first_end = path
-        .iter()
-        .position(|&c| is_path_sep(scheme_id, c))
-        .unwrap_or(path.len());
-    let first = path.get(..first_end).unwrap_or(&[]);
-    first == [b'.' as u16] || first == [b'.' as u16, b'.' as u16]
-}
-
-fn normalize_path_segments(
-    path: &[u16],
-    scheme_id: i32,
-    default_sep: u16,
-    allow_parent_underflow: bool,
-    keep_dots: bool,
-    relative_unknown: bool,
-) -> Vec<u16> {
-    let preserve_bs = keeps_backslashes(scheme_id);
-    let norm_sep = |raw: u16| -> u16 { if preserve_bs { raw } else { default_sep } };
-
-    if relative_unknown {
-        let mut out = Vec::with_capacity(path.len());
-        if !keep_dots && path == [b'.' as u16] {
-            return out;
-        }
-        for &c in path {
-            if is_path_sep(scheme_id, c) {
-                out.push(norm_sep(c));
-            } else {
-                out.push(c);
-            }
-        }
-        return out;
-    }
-
-    let mut stack: Vec<Segment<'_>> = Vec::new();
-    let mut pos = 0usize;
-    while pos < path.len() {
-        let rem = path.get(pos..).unwrap_or(&[]);
-        let seg_len = rem
-            .iter()
-            .position(|&c| is_path_sep(scheme_id, c))
-            .unwrap_or(rem.len());
-        let text = rem.get(..seg_len).unwrap_or(&[]);
-        let raw_sep = rem.get(seg_len).copied();
-        pos = pos.saturating_add(seg_len);
-        if raw_sep.is_some() {
-            pos = pos.saturating_add(1);
-        }
-
-        let is_single_dot = text == [b'.' as u16];
-        let is_double_dot = text == [b'.' as u16, b'.' as u16];
-
-        if !keep_dots && is_single_dot {
-            continue;
-        }
-        if !keep_dots && is_double_dot {
-            if stack.last().is_some_and(|top| !top.locked) {
-                stack.pop();
-            } else if allow_parent_underflow {
-                stack.push(Segment {
-                    text,
-                    sep: Some(raw_sep.map_or(default_sep, norm_sep)),
-                    locked: true,
-                });
-            }
-            continue;
-        }
-
-        let mut sep = raw_sep.map(norm_sep);
-        if sep.is_none() && (is_single_dot || is_double_dot) && allow_parent_underflow {
-            sep = Some(default_sep);
-        }
-        stack.push(Segment {
-            text,
-            sep,
-            locked: false,
-        });
-    }
-
-    let mut out = Vec::with_capacity(path.len().saturating_add(2));
-    for seg in stack {
-        out.extend_from_slice(seg.text);
-        if let Some(s) = seg.sep {
-            out.push(s);
-        }
-    }
-    out
-}
-
-/// WinINet URL structural canonicalizer (scheme lowercasing, `file:` / DOS / UNC normalization,
-/// separator normalization, and dot-segment collapse).
-pub(super) fn canonicalize_url_structure(url: &[u16], keep_dots: bool) -> (Vec<u16>, i32) {
-    match parse_url_for_canonicalize(url) {
-        ParsedUrl::Opaque {
-            scheme,
-            scheme_id,
-            payload,
-        } => {
-            let mut out =
-                Vec::with_capacity(scheme.len().saturating_add(1).saturating_add(payload.len()));
-            for &c in scheme {
-                out.push(to_ascii_lower(c));
-            }
-            out.push(b':' as u16);
-            out.extend_from_slice(payload);
-            (out, scheme_id)
-        }
-        ParsedUrl::File { root, path, query } => {
-            let mut out = Vec::with_capacity(url.len().saturating_add(16));
-            for &b in b"file://" {
-                out.push(u16::from(b));
-            }
-            match root {
-                FileRoot::Drive { token, has_sep } => {
-                    out.extend_from_slice(token);
-                    if has_sep {
-                        out.push(b'\\' as u16);
-                    }
-                }
-                FileRoot::Unc(host) => {
-                    out.push(b'\\' as u16);
-                    out.push(b'\\' as u16);
-                    out.extend_from_slice(host);
-                    out.push(b'\\' as u16);
-                }
-                FileRoot::BareRoot => {
-                    out.push(b'\\' as u16);
-                }
-            }
-            let norm = normalize_path_segments(
-                path,
-                INTERNET_SCHEME_FILE,
-                b'\\' as u16,
-                true,
-                keep_dots,
-                false,
-            );
-            out.extend_from_slice(&norm);
-            out.extend_from_slice(query);
-            (out, INTERNET_SCHEME_FILE)
-        }
-        ParsedUrl::Hierarchical {
-            scheme,
-            scheme_id,
-            authority,
-            leading_sep,
-            path,
-            extra,
-        } => {
-            let mut out = Vec::with_capacity(url.len().saturating_add(16));
-            if let Some(s) = scheme {
-                for &c in s {
-                    out.push(to_ascii_lower(c));
-                }
-                out.push(b':' as u16);
-            }
-            let has_authority = authority.is_some();
-            if let Some(auth) = authority {
-                out.extend_from_slice(&auth.prefix_seps);
-                for &c in auth.host {
-                    out.push(if scheme_id == INTERNET_SCHEME_UNKNOWN {
-                        c
-                    } else {
-                        to_ascii_lower(c)
-                    });
-                }
-                out.push(auth.trailing_sep);
-            } else if let Some(sep) = leading_sep {
-                out.push(sep);
-            }
-
-            let allow_parent_underflow = scheme_id == INTERNET_SCHEME_UNKNOWN;
-            let relative_unknown =
-                scheme_id == INTERNET_SCHEME_UNKNOWN && !has_authority && leading_sep.is_none();
-            let preserve_leading_dots = has_authority
-                && !allow_parent_underflow
-                && path_starts_with_dot_segment(path, scheme_id);
-            let effective_keep_dots = keep_dots || preserve_leading_dots;
-
-            let norm = normalize_path_segments(
-                path,
-                scheme_id,
-                b'/' as u16,
-                allow_parent_underflow,
-                effective_keep_dots,
-                relative_unknown,
-            );
-            out.extend_from_slice(&norm);
-            if out.is_empty() && !path.is_empty() {
-                out.push(b'/' as u16);
-            }
-            out.extend_from_slice(extra);
-            (out, scheme_id)
-        }
-    }
 }

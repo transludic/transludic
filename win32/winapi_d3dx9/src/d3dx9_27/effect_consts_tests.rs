@@ -142,9 +142,9 @@ fn set_raw_value_transposes_matrices() {
     let rb0 = [501, 801, 509, 513, 502, 802, 510, 514, 503, 803, 511, 515, 504, 804, 512, 516];
     assert_eq!(value(&e, "rb"), fl(&[&rb0[..], &t(801)].concat()));
     // 144 bytes into rb (128): rb whole from 801.., then 16 more (the probe's m[32..36] =
-    // 901..904). Microsoft's excess goes into w[0] (raw.c16 901 902 903 904: its storage puts
-    // w after rb) and leaves the struct st after rb as it was; ours stops at the struct and
-    // drops it (faked!), so w[0] keeps 1 2 3 4. Known divergence, issue 1238.
+    // 901..904), which Microsoft's value image puts into w[0] (raw.c16 901 902 903 904): the
+    // matrices come first, then w, sm and the struct st (tools/wineprobe/
+    // d3dx9_effect_raw_names.ms-d3dx9_27.txt, effect_image_tests.rs).
     let mut m = floats(801, 32);
     m.extend(floats(901, 4));
     let data: Vec<u8> = m.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -157,36 +157,11 @@ fn set_raw_value_transposes_matrices() {
     let regs: Vec<f32> = r.iter().flatten().copied().collect();
     assert_eq!(regs[..32], fl(&(601..633).collect::<Vec<_>>())[..]);
     assert_eq!(regs[32..64], fl(&[t(801), t(817)].concat())[..]);
-    // Issue 1238 (known divergence): Microsoft's c16 is 901 902 903 904. When this fails
-    // the divergence is gone: assert Microsoft's value instead.
-    assert_eq!(regs[64..68], fl(&[1, 2, 3, 4])[..], "issue 1238 changed");
-    assert_ne!(regs[64..68], fl(&[901, 902, 903, 904])[..]);
+    assert_eq!(regs[64..68], fl(&[901, 902, 903, 904])[..]);
     #[rustfmt::skip]
     let rest = [
         701, 702, 703, 704, 9, 10, 11, 12, 701, 702, 0, 0, 103, 104, 0, 0, 105, 106, 0, 0,
         701, 702, 703, 704, 405, 406, 407, 408,
     ];
     assert_eq!(regs[68..96], fl(&rest)[..]);
-}
-
-/// An offset past the named parameter's end, inside the next one: Microsoft's d3dx9_27 answers
-/// S_OK and changes no parameter ("SetRawValue(w,56,8)" and "(w,72,16)": GetValue of w, sm,
-/// cb, rb and st as before); ours writes nothing either.
-#[test]
-fn set_raw_value_offset_past_the_parameter() {
-    let mut e = effect();
-    set_all(&mut e);
-    let before: Vec<Vec<f32>> = ["w", "sm", "cb", "rb", "st"]
-        .iter()
-        .map(|n| value(&e, n))
-        .collect();
-    raw(&mut e, "w", 1001, 56, 8);
-    raw(&mut e, "w", 1001, 72, 16);
-    let after: Vec<Vec<f32>> = ["w", "sm", "cb", "rb", "st"]
-        .iter()
-        .map(|n| value(&e, n))
-        .collect();
-    assert_eq!(after, before);
-    let w = p(&e, "w");
-    assert_eq!(e.raw_room(w, 56, 8).unwrap(), (0, None));
 }

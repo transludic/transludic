@@ -402,9 +402,14 @@ pub fn WSAAsyncGetHostByName(
     buf: u32,
     buflen: i32,
 ) -> u32 {
+    post_async_reply(hWnd, wMsg, WSANOTINITIALISED << 16) // MAKELPARAM(0, error)
+}
+
+/// Starts an async request: the handle, with the reply (wParam the handle, `lParam`) posted
+/// to `hWnd` at once. wsock32's null network answers through it too.
+pub(crate) fn post_async_reply(hWnd: u32, wMsg: u32, lParam: u32) -> u32 {
     let h = next_async_handle();
-    let reply = WSANOTINITIALISED << 16; // MAKELPARAM(0, error)
-    crate::user32::post_message(crate::HANDLE::from_raw(hWnd), wMsg, h, reply);
+    crate::user32::post_message(crate::HANDLE::from_raw(hWnd), wMsg, h, lParam);
     h
 }
 
