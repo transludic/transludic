@@ -57,21 +57,75 @@ fn functions(between: Body) -> [Body; 4] {
     ]
 }
 
+/// The function returned to adds 4 to ebp: the one in the middle, with a frame of its own, then
+/// reads its second argument where it read its first. The caller has changed that one in place.
+fn frames() -> [Body; 5] {
+    [
+        |a, e| {
+            a.push(edx)?;
+            a.add(dword_ptr(esp), 5)?;
+            a.push(ecx)?;
+            a.call(e.at[1] as u64)?;
+            a.pop(ecx)?;
+            a.pop(edx)?;
+            a.ret()
+        },
+        |a, e| {
+            a.push(ebp)?;
+            a.mov(ebp, esp)?;
+            a.call(e.at[2] as u64)?;
+            a.mov(eax, dword_ptr(ebp + 8))?;
+            a.mov(dword_ptr(edi), eax)?;
+            a.pop(ebp)?;
+            a.ret()
+        },
+        |a, e| {
+            a.push(e.at[4])?;
+            a.ret()
+        },
+        |a, e| {
+            a.push(ebp)?;
+            a.call(e.at[4] as u64)?;
+            a.pop(ebp)?;
+            a.ret()
+        },
+        |a, _| {
+            a.add(ebp, 4)?;
+            a.ret()
+        },
+    ]
+}
+
 #[test]
 fn code_returned_to_reads_an_argument() {
     in_child("elsewhere::child", &[]);
 }
 
 #[test]
-#[ignore = "the test above runs it, with tc's environment"]
+fn code_returned_to_changes_ebp() {
+    in_child("elsewhere::ebp_child", &[]);
+}
+
+#[test]
+#[ignore = "the first test above runs it, with tc's environment"]
 fn child() {
-    let Some(out) = std::env::var_os("TC_REFUSED_OUT").map(PathBuf::from) else {
-        return;
-    };
-    let p = program(vec![
+    run(vec![
         case("always", &[], &functions(always)),
         case("sometimes", &[], &functions(sometimes)),
     ]);
+}
+
+#[test]
+#[ignore = "the second test above runs it, with tc's environment"]
+fn ebp_child() {
+    run(vec![case("frames", &[], &frames())]);
+}
+
+fn run(cases: Vec<Case>) {
+    let Some(out) = std::env::var_os("TC_REFUSED_OUT").map(PathBuf::from) else {
+        return;
+    };
+    let p = program(cases);
     translate(&p, &out).unwrap();
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return;

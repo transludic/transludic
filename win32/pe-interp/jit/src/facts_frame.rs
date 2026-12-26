@@ -652,8 +652,11 @@ impl Facts {
                 if f.sum.kept & (1 << EBP) != 0 && f.sum.reads & (1 << EBP) == 0 {
                     return Some(pc);
                 }
+                // Nor is known what the code a `ret` to an address the function pushed goes on
+                // at does to EBP.
                 let ok = !f.own.states.is_empty()
                     && !f.own.has_any
+                    && f.counts.rets_elsewhere == 0
                     && f.live.fs_stores == 0
                     && !shares.contains(&pc)
                     && !(around.skip)(pc)
