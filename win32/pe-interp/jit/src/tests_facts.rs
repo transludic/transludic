@@ -3668,3 +3668,66 @@ fn h299_step_esp_clears_implicit_register_writes() {
         jump_flags_op(&unchanged)
     );
 }
+
+/// H303: `__SEH_epilog` (`pop ecx; pop edi; pop esi; pop ebx; leave; push ecx; ret`) is proved by
+/// `facts_pops` to return its caller's own return address (`Sum::Moved`), so it must keep its x87
+/// depth (`0`) and let `__try` callers returning float/double in `ST(0)` preserve `x87_ret_depth()
+/// == Some(1)`, while a real `push target; ret` still loses x87 depth.
+#[test]
+fn h303_seh_epilog_keeps_x87_return_depth() {
+    const H: u32 = 0x3000;
+    let seh_epilog: Body = |a| {
+        a.mov(ecx, dword_ptr(ebp - 0x10))?;
+        a.mov(dword_ptr(DATA), ecx)?;
+        a.pop(ecx)?;
+        a.pop(edi)?;
+        a.pop(esi)?;
+        a.pop(ebx)?;
+        a.leave()?;
+        a.push(ecx)?;
+        a.ret()
+    };
+    let try_float: Body = |a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, 0x10)?;
+        a.push(ebx)?;
+        a.push(esi)?;
+        a.push(edi)?;
+        a.fld(dword_ptr(DATA + 4))?;
+        a.call(G as u64)?;
+        a.ret()
+    };
+    let real_push_ret: Body = |a| {
+        a.fld1()?;
+        a.push(G as u32)?;
+        a.ret()
+    };
+    let opt = Options {
+        pops: true,
+        ..PRIVATE
+    };
+    let got = facts(
+        &[
+            region(F, try_float),
+            region(G, seh_epilog),
+            region(H, real_push_ret),
+        ],
+        opt,
+    );
+    assert_eq!(
+        got.funcs[&G].sum.x87_ret_depth(),
+        Some(0),
+        "H303: __SEH_epilog (Sum::Moved) must keep x87_ret_depth == Some(0)"
+    );
+    assert_eq!(
+        got.funcs[&F].sum.x87_ret_depth(),
+        Some(1),
+        "H303: __try caller of __SEH_epilog returning float must keep x87_ret_depth == Some(1)"
+    );
+    assert_eq!(
+        got.funcs[&H].sum.x87_ret_depth(),
+        None,
+        "H273: real push target; ret must still lose x87 depth"
+    );
+}

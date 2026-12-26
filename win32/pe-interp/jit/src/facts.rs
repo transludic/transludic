@@ -3288,11 +3288,16 @@ impl Walk<'_> {
         };
         match x.kind {
             EXIT_RET | EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK if self.r.split => lose(X87_UNKNOWN, out),
-            // H273: an intra-frame `push target; ret` (or any ret not popping this frame's return
-            // address) jumps to an arbitrary target whose x87 stack effect is unknown.
+            // H273 / H303: an intra-frame `push target; ret` (or any ret not popping this frame's
+            // return address) jumps to an arbitrary target whose x87 stack effect is unknown.
+            // A function whose returns are all proved by `facts_pops` to return the caller's own
+            // return address (`Sum::Moved`, e.g. `__SEH_epilog` / `_chkstk`) keeps its x87 depth.
             EXIT_RET
-                if self.intra_ret.get(bi).copied().unwrap_or(false)
-                    || !Self::own_return(x, ops, vals) =>
+                if !self
+                    .pops
+                    .is_some_and(|p| matches!(p.sum, pops::Sum::Moved(_)))
+                    && (self.intra_ret.get(bi).copied().unwrap_or(false)
+                        || !Self::own_return(x, ops, vals)) =>
             {
                 lose(X87_UNKNOWN, out)
             }
