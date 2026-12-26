@@ -11,9 +11,9 @@ use crate::ir::Region;
 use crate::llvm::{self, Addresses, BodyFacts};
 use crate::tests_exec::Asm;
 use crate::tests_facts::{Body, STRICT};
-use crate::tests_tcexec_body::{Linked, at, link_regions, none};
+use crate::tests_tcexec_body::{Linked, at, facts_with_regs, link_regions, none};
 use crate::tests_tcexec_fns::{
-    CODE, DATA, DONE, Hooks, b, check_frames, check_linked_rest, fun, install_leaf,
+    CODE, DATA, DONE, Hooks, b, check_frames, check_linked_rest, extern_index, fun, install_leaf,
 };
 use iced_x86::code_asm::*;
 use runtime::{CPU, Context, Memory};
@@ -984,4 +984,170 @@ fn folded_alloca_promotes_locals_and_folds_spills() {
             );
         }
     }
+}
+
+/// How many bytes the callers below ask `PROBE` for.
+const SIZE: u32 = DATA + 0x60;
+
+/// `_chkstk` as storm.dll has it (150278a0): touches each page of the EAX bytes it takes off esp, and
+/// goes back to its caller by `jmp eax`, with esp below what it was entered with (issue 3465).
+const PROBE: Body = |a| {
+    let (mut page, mut last) = (a.create_label(), a.create_label());
+    a.push(ecx)?;
+    a.mov(ecx, esp)?;
+    a.add(ecx, 8)?;
+    a.set_label(&mut page)?;
+    a.cmp(eax, 0x1000)?;
+    a.jb(last)?;
+    a.sub(ecx, 0x1000)?;
+    a.or(dword_ptr(ecx), 0)?;
+    a.sub(eax, 0x1000)?;
+    a.jmp(page)?;
+    a.set_label(&mut last)?;
+    a.sub(ecx, eax)?;
+    a.or(dword_ptr(ecx), 0)?;
+    a.mov(eax, esp)?;
+    a.mov(esp, ecx)?;
+    a.mov(ecx, dword_ptr(eax))?;
+    a.mov(eax, dword_ptr(eax + 4))?;
+    a.jmp(eax)
+};
+
+/// `tcir_jump` for these tests: the program goes on at `pc`, out of every function in progress.
+extern "C-unwind" fn away(_: *mut u8, pc: u32) -> u64 {
+    runtime::exit_kind::pack(crate::ir::EXIT_JUMP, pc)
+}
+
+/// `funs` linked with their own facts, as tc links them.
+fn link_probe(name: &str, funs: &[Body]) -> Option<(Linked, Vec<String>)> {
+    let facts = facts_with_regs(&build_regions(funs).1);
+    let mut linked = link_alloca(name, funs, facts, &|_| false)?;
+    let jump = extern_index("tcir_jump");
+    unsafe { *linked.0.m.ptrs[jump] = away as *const () as usize };
+    Some(linked)
+}
+
+/// Function 0 against the interpreter with stacks of no page, one and several: every call comes back
+/// where it was made, none through the runtime.
+fn run_probe(l: &mut Linked) {
+    for size in [0, 1, 3, 4, 0x64, 0xfff, 0x1000, 0x1004, 0x3210] {
+        l.run(DONE, |ctx| ctx.memory.write::<u32>(SIZE, size));
+    }
+    for name in ["tcir_jump", "tcir_call", "tcir_leave", "tcir_left"] {
+        assert_eq!(l.m.extern_calls(name), 0, "{name}");
+    }
+}
+
+/// A caller with a frame pointer, called itself by one that keeps a value on the stack.
+#[test]
+fn a_stack_probe_returns_to_its_caller() {
+    let _serial = crate::tests_exec::serial();
+    let outer: Body = |a| {
+        a.push(ebx)?;
+        a.push(edx)?;
+        a.call(at(1) as u64)?;
+        a.pop(edx)?;
+        a.add(eax, edx)?;
+        a.xor(ebx, eax)?;
+        a.mov(dword_ptr(DATA + 0x40), ebx)?;
+        a.pop(ebx)?;
+        a.ret()
+    };
+    let caller: Body = |a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.push(esi)?;
+        a.push(edi)?;
+        a.mov(esi, ecx)?;
+        a.mov(eax, dword_ptr(SIZE))?;
+        a.call(at(2) as u64)?;
+        // The new end of the stack, the register the probe gives back, and the caller's own.
+        a.mov(dword_ptr(esp), esi)?;
+        a.add(ecx, dword_ptr(esp))?;
+        a.lea(edi, dword_ptr(eax + ecx * 2))?;
+        a.sub(eax, esp)?;
+        a.add(eax, edi)?;
+        a.lea(esp, dword_ptr(ebp - 8))?;
+        a.pop(edi)?;
+        a.pop(esi)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    let Some((mut l, _)) = link_probe("probe_ebp", &[outer, caller, PROBE]) else {
+        return;
+    };
+    run_probe(&mut l);
+}
+
+/// As storm.dll's 150064e7: the return address stays on the stack, for the caller to take off.
+#[test]
+fn a_jump_back_that_leaves_the_return_address() {
+    let _serial = crate::tests_exec::serial();
+    let caller: Body = |a| {
+        a.push(ebx)?;
+        a.call(at(1) as u64)?;
+        a.pop(edx)?;
+        a.xor(edx, ecx)?;
+        a.pop(ebx)?;
+        a.ret()
+    };
+    let stays: Body = |a| {
+        a.add(ecx, 5)?;
+        a.mov(eax, dword_ptr(esp))?;
+        a.jmp(eax)
+    };
+    let Some((mut l, _)) = link_probe("probe_stays", &[caller, stays]) else {
+        return;
+    };
+    run_probe(&mut l);
+}
+
+/// A probe that finds another address where it was called from goes there, and not back.
+#[test]
+fn a_stack_probe_with_another_return_address() {
+    let _serial = crate::tests_exec::serial();
+    let caller: Body = |a| {
+        a.mov(edx, 1)?;
+        a.mov(eax, 0x20)?;
+        a.call(at(1) as u64)?;
+        a.mov(eax, 0xbad)?;
+        a.ret()
+    };
+    let probe: Body = |a| {
+        a.push(ecx)?;
+        a.lea(ecx, dword_ptr(esp + 8))?;
+        a.sub(ecx, eax)?;
+        a.mov(eax, esp)?;
+        // Which word this writes isn't known here, so the jump stays one to the return address.
+        a.mov(dword_ptr(eax + edx * 4), DATA)?;
+        a.mov(esp, ecx)?;
+        a.mov(ecx, dword_ptr(eax))?;
+        a.mov(eax, dword_ptr(eax + 4))?;
+        a.jmp(eax)
+    };
+    let funs = [caller, probe];
+    assert_eq!(facts_with_regs(&build_regions(&funs).1).to_ret.len(), 1);
+    let Some((mut l, _)) = link_probe("probe_elsewhere", &funs) else {
+        return;
+    };
+    l.run(DATA, none);
+    assert_ne!(l.m.extern_calls("tcir_jump"), 0);
+}
+
+/// wasm's one body for every entry: `%entry_ret` is the return address at the function's start only.
+#[test]
+fn a_stack_probe_entered_in_the_middle() {
+    let (_, regions) = build_regions(&[PROBE]);
+    let r = &regions[0];
+    let by_pc: HashMap<u32, &Region> = [(r.pc, r)].into_iter().collect();
+    let mut plan = llvm::Indirect::new(&regions, &[], |_| true);
+    plan.bodies = facts_with_regs(&regions);
+    plan.wasm = true;
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let text = llvm::module_tc_body(r, &by_pc, &resolve, &plan, &WASM32);
+    let lines: Vec<&str> = text.lines().collect();
+    let guarded = lines
+        .windows(2)
+        .any(|w| w[0].ends_with(", %entry_ret") && w[1].contains(" = and i1 %at_start, "));
+    assert!(guarded, "{text}");
 }

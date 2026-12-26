@@ -53,6 +53,8 @@ pub struct BodyFacts {
     /// 0..8, excluding ESP) observable on the normal continuation path. Missing entry: all GPRs
     /// live (`facts::ALL`).
     pub cont_regs: BTreeMap<(u32, u32), u8>,
+    /// Per jump `(caller_pc, site_at)` to the word at the entry esp (`facts::Site::to_ret`).
+    pub to_ret: BTreeSet<(u32, u32)>,
     /// Function entries that cut direct call / tail-jump / predicted-call cycles
     /// (`compute_cycle_cuts`). `None`: compute on demand from `by_pc` / the region itself.
     pub poll_entries: Option<BTreeSet<u32>>,
@@ -68,8 +70,8 @@ pub struct BodyFacts {
 }
 
 impl BodyFacts {
-    /// Populate `ret_regs`, `call_regs`, and `cont_regs` from whole-module register liveness
-    /// (`facts::Facts` + `facts::return_regs`). Sound under strict mode: never drops a register
+    /// Populate `to_ret`, and `ret_regs`, `call_regs`, and `cont_regs` from whole-module register
+    /// liveness (`facts::Facts` + `facts::return_regs`). Sound under strict mode: never drops a register
     /// read by the callee, exposed to memory, observable at any side exit (`live_side`), or
     /// partially/wholly passed through (`Summary::through`) to a post-call observer.
     pub fn fill_regs(
@@ -112,6 +114,9 @@ impl BodyFacts {
             let mut site_cont: BTreeMap<u32, u8> = BTreeMap::new();
             let mut site_call: BTreeMap<u32, u8> = BTreeMap::new();
             for s in &f.sites {
+                if s.to_ret {
+                    self.to_ret.insert((pc, s.at));
+                }
                 if s.kind == SiteKind::Call {
                     let cont_mask = if s.cont.is_some() {
                         (s.regs_after[0] | s.regs_after[1] | (s.regs_after[2] & own_out)) & ALL
@@ -1139,12 +1144,24 @@ impl Lx<'_> {
         self.leave_with_state(&res_regs, &res_st, &res_mem, &format!("%{tag}w"));
     }
 
+    /// The flags word a jump that may be the function's return leaves for the caller.
+    fn hand_ret_flags(&mut self, regs: &Regs, flags: &str) {
+        if self.returns_flags {
+            self.store_state(S_FLAGS, flags);
+        }
+        if self.pointer_returns_flags {
+            self.store_ret_flags_esp(&regs[ESP]);
+        }
+    }
+
     /// The program goes on at `pc`, outside this function. A tail jump to a lowered primary
     /// body runs in this host frame once its top-of-stack return address matches `%entry_ret`
     /// (proved statically when `returns_normal` holds). Otherwise, if ESP is above what it was
     /// at the function's entry the activation is over: a return by another way than `ret`
     /// (`pop ecx; jmp ecx`), or a longjmp, which goes up to the callers. Else it goes on in the
-    /// target's body or through `tcir_jump`.
+    /// target's body or through `tcir_jump`. A jump to the word at the entry esp
+    /// (`BodyFacts::to_ret`) is a return too with ESP at or below that (a stack probe), so it
+    /// asks for that first.
     fn jump(
         &mut self,
         regs: &Regs,
@@ -1202,6 +1219,28 @@ impl Lx<'_> {
             }
             return self.tail_body(regs, &name, pc);
         }
+        let to_ret = to.is_none()
+            && at.is_some_and(|at| {
+                (self.facts).is_some_and(|f| f.to_ret.contains(&(self.r.pc, at)))
+            });
+        if to_ret {
+            let (back, on) = (self.fresh("probed"), self.fresh("on"));
+            let _ = writeln!(self.body, "  %{back}r = icmp eq i32 {pc}, %entry_ret");
+            let cond = if has_mid {
+                let _ = writeln!(self.body, "  %{back}both = and i1 %at_start, %{back}r");
+                "both"
+            } else {
+                "r"
+            };
+            let _ = writeln!(
+                self.body,
+                "  br i1 %{back}{cond}, label %{back}, label %{on}, !prof !5"
+            );
+            self.label(back);
+            self.hand_ret_flags(regs, flags);
+            self.leave_normal(regs);
+            self.label(on);
+        }
         // Indirect jump, middle entry, split chunk, or unlowered target.
         let (up, on) = (self.fresh("up"), self.fresh("stay"));
         let t = format!("%{up}");
@@ -1222,12 +1261,9 @@ impl Lx<'_> {
         );
         self.label(up);
         if to.is_none() {
-            if self.returns_flags {
-                self.store_state(S_FLAGS, flags);
-            }
-            if self.pointer_returns_flags {
-                self.store_ret_flags_esp(&regs[ESP]);
-            }
+            self.hand_ret_flags(regs, flags);
+        }
+        if to.is_none() && !to_ret {
             // A return by `pop reg; jmp reg` matches the return address from entry.
             let (back, away) = (self.fresh("back"), self.fresh("away"));
             let _ = writeln!(

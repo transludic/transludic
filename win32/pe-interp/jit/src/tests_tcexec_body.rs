@@ -1130,7 +1130,7 @@ fn wasm_chunk_tail_call() {
 }
 
 /// Build strict `BodyFacts` (with `fill_regs`) for a set of regions whose entry point is `at(0)`.
-fn facts_with_regs(regions: &[Region]) -> llvm::BodyFacts {
+pub(crate) fn facts_with_regs(regions: &[Region]) -> llvm::BodyFacts {
     use crate::facts;
     let refs: Vec<&Region> = regions.iter().collect();
     let opt = facts::Options {

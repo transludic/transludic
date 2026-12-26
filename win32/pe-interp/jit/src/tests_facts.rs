@@ -3993,6 +3993,7 @@ fn h505_fill_regs_merges_all_and_cont_none() {
         reread: 0,
         pushed: 0,
         popped: pops::Popped::Unknown,
+        to_ret: false,
     };
     let mut f_all = base.clone();
     f_all.funcs.get_mut(&FULL).unwrap().split = true;
@@ -4382,6 +4383,46 @@ fn h509_frame_escape_in_callee_saved_reg_through_maybe_target() {
                 "{label} ({:?}): frame address in EBX passed to maybe target must escape",
                 opt.mode
             );
+        }
+    }
+}
+
+/// `Site::to_ret`: a jump to the word at the entry esp, wherever esp is by then, and no other.
+#[test]
+fn jumps_to_the_return_address() {
+    let cases: [(&str, bool, Body); 6] = [
+        ("a stack probe", true, |a| {
+            a.push(ecx)?;
+            a.lea(ecx, dword_ptr(esp + 8))?;
+            a.sub(ecx, eax)?;
+            a.mov(eax, esp)?;
+            a.mov(esp, ecx)?;
+            a.mov(ecx, dword_ptr(eax))?;
+            a.mov(eax, dword_ptr(eax + 4))?;
+            a.jmp(eax)
+        }),
+        ("the address left on the stack", true, |a| {
+            a.mov(eax, dword_ptr(esp))?;
+            a.jmp(eax)
+        }),
+        ("popped", true, |a| {
+            a.pop(ecx)?;
+            a.jmp(ecx)
+        }),
+        ("a register", false, |a| a.jmp(eax)),
+        ("an argument", false, |a| {
+            a.mov(eax, dword_ptr(esp + 4))?;
+            a.jmp(eax)
+        }),
+        ("a pointer in memory", false, |a| a.jmp(dword_ptr(DATA))),
+    ];
+    for (name, to_ret, body) in cases {
+        for opt in [STRICT, PRIVATE] {
+            let got = facts(&[region(F, body)], opt);
+            let sites = &got.funcs[&F].sites;
+            assert_eq!(sites.len(), 1, "{name}");
+            assert_eq!(sites[0].kind, SiteKind::Jump, "{name}");
+            assert_eq!(sites[0].to_ret, to_ret, "{name}, {:?}", opt.mode);
         }
     }
 }

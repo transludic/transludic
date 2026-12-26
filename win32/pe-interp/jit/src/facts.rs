@@ -948,6 +948,9 @@ pub struct Site {
     pub pushed: u32,
     /// A call: the bytes the callee takes off beyond its return address (`Options::pops`).
     pub popped: Popped,
+    /// A jump to the word at the entry esp: a return by another way than `ret`, wherever esp is
+    /// (a stack probe leaves it below, `mov eax, [eax+4]; jmp eax`), if nothing wrote the word.
+    pub to_ret: bool,
 }
 
 impl Site {
@@ -3594,6 +3597,10 @@ impl Walk<'_> {
             reread: 0,
             pushed: 0,
             popped: Popped::Unknown,
+            to_ret: matches!(
+                ops.get(x.pc as usize),
+                Some(Op::Load { size: 4, addr, .. }) if vals.at(*addr) == Av::Entry(ESP as u8, 0)
+            ),
         };
         match x.kind {
             EXIT_RET | EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK if self.r.split => {
@@ -3741,6 +3748,7 @@ impl Walk<'_> {
             pushed: regs[ESP]
                 .frame()
                 .map_or(0, |d| at.stored.words(d.saturating_sub(4))),
+            to_ret: false,
         });
         out.conts.push(c.cont.map(|b| b as usize));
         out.may_write |= written(&regs);
