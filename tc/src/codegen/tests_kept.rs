@@ -1541,12 +1541,12 @@ fn r9_adjacent_switch_tables_across_functions_pass_kept_entries_check() {
             &|_, _| kept::Leaves::No,
         );
         let wasm = native.for_wasm(&part, &state.blocks);
-        // H215: F2 is unbounded and trimmed F1_C0/F1_C1 from its backward scan; those valid-code
-        // targets stay kept so a real negative index (H182) dispatches to compiled code instead of
-        // the interpreter, while F2's own `jump_targets` stays [F2_C0, F2_C1].
+        // H215: F2's backward scan spilled into unrelated function F1's switch table and was
+        // trimmed away; because F1_C0/F1_C1 belong to F1 (not F2), keeping them would force a
+        // spurious `tm_*` second body on F1.
         assert!(
-            native.keeps(F1_C0) && native.keeps(F1_C1),
-            "order {entries:x?}: H215 keeps trimmed valid-code targets of unbounded F2"
+            !native.keeps(F1_C0) && !native.keeps(F1_C1),
+            "order {entries:x?}: trimming unrelated F1's slots off F2 must not force mid-entries on F1"
         );
 
         let cg = super::CodeGen::new(&state, false, false, false);
@@ -1970,7 +1970,10 @@ fn h215_trimmed_switch_targets_are_kept() {
         assert_ne!(native.why(c) & kept::OUTSIDE, 0);
     }
 
-    // Part 2: two separate functions F1 (jmp [eax*4+T]) and F2 (jmp [ecx*4+T+8]).
+    // Part 2: two separate functions F1 (jmp [eax*4+T]) and F2 (jmp [ecx*4+T+8]) with adjacent
+    // tables in memory. Trimming F2's slots off F1's unbounded table must NOT force spurious
+    // `OUTSIDE` mid-function entries onto F2 (which would emit a `tm_*` second body on F2), and
+    // vice versa.
     let mut s2 = State::default();
     s2.module = Module::Windows(WindowsModule {
         bits: 32,
@@ -2008,8 +2011,8 @@ fn h215_trimmed_switch_targets_are_kept() {
     );
     for c in [C0, C1, C2, C3] {
         assert!(
-            native2.keeps(c),
-            "H215 cross-function: trimmed real case {c:#x} must stay kept for dispatch"
+            !native2.keeps(c),
+            "H215 separate-function tables: trimmed target {c:#x} owned by another function must not force a mid-function entry"
         );
     }
 
