@@ -489,6 +489,13 @@ fn convert(data: Vec<u8>, format: u32, ty: u32, ifmt: u32, n: usize) -> Option<V
             }
             return convert(data, format, UNSIGNED_BYTE, ifmt, n);
         }
+    }
+    // Colours and depth of another type than the texture's are converted by value (24_8 has the
+    // depth and the stencil in one word, and is copied).
+    if !integer && ty != es_ty && ty != 0x84fa {
+        return super::texels::by_value(&data, (format, ty), (es_fmt, es_ty), n);
+    }
+    if ch == 0 {
         return (size == es_bpp).then_some(data);
     }
     let es_ch = match src_layout(es_fmt, es_ty) {
@@ -2370,6 +2377,24 @@ mod tests {
         // Signed normalized bytes: 127.
         let out = convert(vec![1, 2, 3], RGB, 0x1400, 0x8f97, 1).unwrap();
         assert_eq!(out, [1, 2, 3, 0x7f]);
+    }
+
+    /// An upload of another type than the texture's keeps its values (texels.rs has the cases).
+    #[test]
+    fn other_types_are_converted_by_value() {
+        let red = vec![255, 0, 0, 255];
+        let rgb565 = convert(red.clone(), RGBA, UNSIGNED_BYTE, 0x8d62, 1);
+        assert_eq!(rgb565, Some(0xf800u16.to_le_bytes().to_vec()));
+        let floats: Vec<u8> = [1f32, 0., 0., 1.]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        assert_eq!(convert(red, RGBA, UNSIGNED_BYTE, 0x8814, 1), Some(floats));
+        // Depth from bytes, and from floats of a depth texture's size.
+        let depth = Some(vec![0xff; 4]);
+        assert_eq!(convert(vec![0xff], 0x1902, UNSIGNED_BYTE, 0x81a6, 1), depth);
+        let one = 1f32.to_le_bytes().to_vec();
+        assert_eq!(convert(one, 0x1902, FLOAT, 0x81a6, 1), depth);
     }
 
     #[test]

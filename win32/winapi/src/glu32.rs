@@ -569,9 +569,10 @@ pub fn gluErrorString(ctx: &mut Context, error: u32) -> u32 {
 ///
 /// GLU 1.3 specification, 3.2, and the Khronos man page of gluBuild2DMipmaps: the image is read
 /// with the unpack state, scaled to a power of two that fits GL_MAX_TEXTURE_SIZE, and halved
-/// down to 1x1. GLU_INVALID_ENUM for a format or type that isn't legal, a packed type of another
-/// format included (Wine test dlls/glu32/tests/glu.c, on gluScaleImage; the man page says
-/// GLU_INVALID_OPERATION), before GLU_INVALID_VALUE for a size below 1.
+/// down to 1x1. The errors are those of the Wine runs glu32_stored_as_given.c
+/// (opengl32_core/testdata/mipmap_formats.wine.txt) and gluimage.c: GLU_INVALID_ENUM for a format
+/// or type that isn't legal, GLU_INVALID_VALUE for a packed type of another format (the man page
+/// says GLU_INVALID_OPERATION), and only then GLU_INVALID_VALUE for a size below 1.
 // provenance: clean
 #[win32_derive::dllexport]
 pub fn gluBuild2DMipmaps(
@@ -587,8 +588,8 @@ pub fn gluBuild2DMipmaps(
     let Some((upload_format, _)) = mipmap::upload_format(format) else {
         return GLU_INVALID_ENUM;
     };
-    if !mipmap::type_fits(format, type_) {
-        return GLU_INVALID_ENUM;
+    if let Some(error) = mipmap::type_error(format, type_) {
+        return error;
     }
     let (Ok(w @ 1..), Ok(h @ 1..)) = (u32::try_from(width), u32::try_from(height)) else {
         return GLU_INVALID_VALUE;
@@ -604,13 +605,18 @@ pub fn gluBuild2DMipmaps(
     else {
         return GLU_INVALID_VALUE;
     };
-    if format == GL_DEPTH_COMPONENT
-        || crate::opengl32_core::active() && mipmap::deeper_than_a_byte(type_)
-    {
+    if crate::opengl32_core::active() {
+        if mipmap::more_than_a_byte(type_) {
+            crate::faked::faked!(
+                kind: "differs",
+                "glu32",
+                "gluBuild2DMipmaps: the levels hold 8 bits a component, from 0 to 1, whatever the image and the texture have"
+            );
+        }
+    } else if format == GL_DEPTH_COMPONENT {
         crate::faked::faked!(
-            kind: "differs",
             "glu32",
-            "gluBuild2DMipmaps: components of more than 8 bits are reduced to 8"
+            "gluBuild2DMipmaps of GL_DEPTH_COMPONENT: no depth texture is made outside a core context"
         );
     }
     let Some(image) = mipmap::read(source, size, format, type_, &unpack) else {

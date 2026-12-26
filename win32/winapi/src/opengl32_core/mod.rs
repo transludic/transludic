@@ -13,6 +13,7 @@
 
 mod glsl;
 mod state;
+mod texels;
 
 use crate::Context;
 use crate::opengl32::render::Renderer;

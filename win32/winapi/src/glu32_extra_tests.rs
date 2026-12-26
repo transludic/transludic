@@ -243,9 +243,8 @@ fn build_status(ctx: &mut Context, w: i32, h: i32, format: u32, ty: u32) -> i32 
 }
 
 /// The formats gluBuild2DMipmaps takes are those the Khronos man page lists; an unknown format
-/// or type, and a packed type with another format than its own (Wine test dlls/glu32/tests/glu.c
-/// 75-80, on gluScaleImage), is GLU_INVALID_ENUM, also when the size is bad as well (the order
-/// the fix brief asks for).
+/// or type is GLU_INVALID_ENUM, also when the size is bad as well, and a packed type with another
+/// format than its own GLU_INVALID_VALUE (Wine run gluimage.c).
 #[test]
 fn mipmap_formats_and_types() {
     crate::test_util::in_own_process(
@@ -271,14 +270,18 @@ fn mipmap_formats_and_types() {
                 let status = build_status(ctx, 4, 4, format, GL_UNSIGNED_BYTE);
                 assert_eq!(status, 0, "{format:#x}");
             }
-            for (format, ty) in [
-                (0xdead, GL_UNSIGNED_BYTE),
-                (GL_RGBA, 0xdead),
-                (GL_RGBA, GL_UNSIGNED_BYTE_3_3_2),
+            for (format, ty, error) in [
+                (0xdead, GL_UNSIGNED_BYTE, GLU_INVALID_ENUM),
+                (GL_RGBA, 0xdead, GLU_INVALID_ENUM),
+                (0xdead, GL_UNSIGNED_BYTE_3_3_2, GLU_INVALID_ENUM),
+                (GL_RGBA, GL_UNSIGNED_BYTE_3_3_2, GLU_INVALID_VALUE),
+                (0x80e0, GL_UNSIGNED_BYTE_3_3_2, GLU_INVALID_VALUE), // GL_BGR
+                (0x1902, GL_UNSIGNED_BYTE_3_3_2, GLU_INVALID_VALUE), // GL_DEPTH_COMPONENT
+                (0x1900, 0x8367, GLU_INVALID_VALUE), // GL_COLOR_INDEX of 8_8_8_8_REV
             ] {
                 for h in [4, 0, -1] {
                     let status = build_status(ctx, 4, h, format, ty);
-                    assert_eq!(status, GLU_INVALID_ENUM, "{format:#x}/{ty:#x} 4x{h}");
+                    assert_eq!(status, error, "{format:#x}/{ty:#x} 4x{h}");
                 }
             }
             let status = build_status(ctx, 4, -1, GL_RGBA, GL_UNSIGNED_BYTE);

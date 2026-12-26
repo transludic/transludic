@@ -44,21 +44,30 @@ pub(super) fn upload_format(format: u32) -> Option<(u32, &'static [usize])> {
     })
 }
 
-/// Whether `ty` is a type of GLU 1.3 that a `format` image (one `upload_format` knows) can have:
-/// GL_BITMAP holds colour indexes only, a packed type three or four components.
-pub(super) fn type_fits(format: u32, ty: u32) -> bool {
+/// The GLU error of an image of type `ty` whose format is one `upload_format` knows, None for a
+/// type of GLU 1.3 that the format can have. A packed type belongs to formats of three or of four
+/// components: GLU_INVALID_VALUE with another. GL_BITMAP is for colour indexes, and that it is
+/// GLU_INVALID_ENUM with another format is our choice (Wine gives 0 and leaves a GL error).
+// Source: Wine run gluimage.c, every format with every type
+pub(super) fn type_error(format: u32, ty: u32) -> Option<i32> {
+    const GL_INVALID_OPERATION: u32 = 0x0502;
     match ty {
-        GL_BYTE..=GL_FLOAT => true,
-        unpack::HALF_FLOAT => false,
-        _ => unpack::check(format, ty).is_none(),
+        GL_BYTE..=GL_FLOAT => None,
+        unpack::HALF_FLOAT => Some(super::GLU_INVALID_ENUM),
+        _ => unpack::check(format, ty).map(|error| match error {
+            GL_INVALID_OPERATION => super::GLU_INVALID_VALUE,
+            _ => super::GLU_INVALID_ENUM,
+        }),
     }
 }
 
-/// Whether a component of the type can have more than 8 bits.
-pub(super) fn deeper_than_a_byte(ty: u32) -> bool {
+/// Whether a component of the type can have a value that an unsigned byte doesn't hold: more bits,
+/// or a negative one.
+pub(super) fn more_than_a_byte(ty: u32) -> bool {
     matches!(
         ty,
-        0x1402..=GL_FLOAT | unpack::UNSIGNED_INT_10_10_10_2 | unpack::UNSIGNED_INT_2_10_10_10_REV
+        GL_BYTE | 0x1402
+            ..=GL_FLOAT | unpack::UNSIGNED_INT_10_10_10_2 | unpack::UNSIGNED_INT_2_10_10_10_REV
     )
 }
 
