@@ -52,6 +52,8 @@ pub use hooks::{
 };
 /// The interpreter fallback: configuration and reports, set by the platform layer.
 pub mod interp_api {
+    /// The forms tc IR may leave to a one-instruction interpreter step (interp/steppable.rs).
+    pub use crate::interp::can_step;
     /// The block hook (JIT spike).
     pub use crate::interp::{
         BlockExit, BlockHookFn, Flow, Predecoded, accepts, back_edges, dropped, dropped_entries,
@@ -63,9 +65,8 @@ pub mod interp_api {
         set_force_suspended, set_heap_code, set_log, set_report, set_thread_exit_hook,
         thread_exiting,
     };
-    /// The forms tc IR may leave to a one-instruction interpreter step, and the state words
-    /// each reads and writes (interp/steppable.rs).
-    pub use crate::interp::{FLAGS_WORD, StepWords, can_step, step_words};
+    #[cfg(test)]
+    pub use crate::interp::{FLAGS_WORD, StepWords, step_words};
 }
 pub use codemap::{CodeMap, CodeTable, IrBodies};
 pub use cold::{active as cold_active, hits as cold_hits, set_cold};

@@ -8,10 +8,7 @@
 //! To add a form: its `Code` here and its bytes in tests_step_rows.rs `CASES`. The test fails
 //! for a row without a case.
 
-use iced_x86::{
-    Code, CpuidFeature, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess,
-    OpKind, Register,
-};
+use iced_x86::{Code, CpuidFeature, Instruction, Mnemonic, OpKind, Register};
 
 /// The listed forms, by iced-x86 `Code` (one per opcode and operand form; a register and a
 /// memory operand share one, and so do the plain and the lock-prefixed instruction).
@@ -126,6 +123,7 @@ pub fn is_sse(i: &Instruction) -> bool {
 
 /// The words of the compiled code's state a step works on: bits 0 to 7 the general registers
 /// by x86 number (EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI), bit 8 (`FLAGS_WORD`) the flags.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepWords {
     /// Words that must hold the program's values when the step runs.
@@ -134,7 +132,9 @@ pub struct StepWords {
     pub writes: u16,
 }
 
+#[cfg(test)]
 pub const FLAGS_WORD: u16 = 1 << 8;
+#[cfg(test)]
 const ALL_WORDS: u16 = 0x1ff;
 
 /// The state words the listed instruction `i` reads and writes when it is stepped (step.rs).
@@ -148,7 +148,9 @@ const ALL_WORDS: u16 = 0x1ff;
 /// - No listed form touches the MMX or XMM registers, the control words or the segment
 ///   selectors, and none writes FS's base (`Fincstp` updates only x87 TOP); an operand with an
 ///   fs override reads it.
+#[cfg(test)]
 pub fn step_words(i: &Instruction) -> StepWords {
+    use iced_x86::{FlowControl, InstructionInfoFactory, OpAccess};
     let all = matches!(
         i.flow_control(),
         FlowControl::Call | FlowControl::IndirectCall
