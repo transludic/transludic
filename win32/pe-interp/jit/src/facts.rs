@@ -3188,9 +3188,8 @@ impl Walk<'_> {
                     }
                 },
                 _ if self.opt.table_side && Self::table_default(x, ops) => {}
-                _ if self.opt.pointer_tails
-                    && (self.outside)(x.at).is_none()
-                    && vals.at(x.state[ESP]) == Av::Entry(ESP as u8, 0) =>
+                _ if (self.outside)(x.at).is_none()
+                    && self.pointer_tail(x, vals.at(x.state[ESP])) =>
                 {
                     let [read, side, pass] = self.opt.pointer;
                     out.flag_use(FlagUse::Read, word & read, Why::IndirectJump);
@@ -3283,6 +3282,7 @@ impl Walk<'_> {
                 let target = match vals.at(x.pc) {
                     Av::Const(t) => Some(t),
                     _ if self.opt.table_side && Self::table_default(x, ops) => return,
+                    _ if x.incomplete => return lose(X87_UNKNOWN, out),
                     _ => None,
                 };
                 let st = self.x87_after(target, x.at, st, out);
@@ -3315,6 +3315,13 @@ impl Walk<'_> {
         })
     }
 
+    /// The jump `x` through a pointer, with esp at the entry esp, is a tail call. Not one through
+    /// a table with a case nobody found: that is the function's own code, which reads and changes
+    /// what it likes (deusex-web issue 3429).
+    fn pointer_tail(&self, x: &Exit, esp: Av) -> bool {
+        self.opt.pointer_tails && !x.incomplete && esp == Av::Entry(ESP as u8, 0)
+    }
+
     /// The registers and stack bytes a way out of the region uses, shows or returns with.
     fn exit_uses(&self, x: &Exit, ops: &[Op], vals: &Vals, stored: &Stored, out: &mut Found) {
         let srcs = vals.parts(&x.state);
@@ -3344,8 +3351,7 @@ impl Walk<'_> {
                     }
                     _ => None,
                 };
-                // A jump through a pointer with esp at the entry esp: a tail call.
-                let tail = self.opt.pointer_tails && esp == Av::Entry(ESP as u8, 0);
+                let tail = self.pointer_tail(x, esp);
                 let Some(t) = self.takes(target, x.at, false, tail) else {
                     return Self::everything(vals, &x.state, stored, out);
                 };

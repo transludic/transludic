@@ -123,6 +123,36 @@ fn shapes() -> Vec<Shape> {
             table!(nothing, |a, _| a.mov(dword_ptr(edi), edx), nothing),
             None,
         ),
+        // Registers no function called through a pointer is taken to read: ebx and esi. With esp
+        // where the function was entered, the jump looks like a tail call through a pointer.
+        shape(
+            "ebx_read",
+            |a, e| {
+                a.push(ebx)?;
+                a.imul_3(ebx, edx, 77)?;
+                a.mov(ecx, eax)?;
+                a.and(ecx, 3)?;
+                a.call(e.at[1] as u64)?;
+                a.pop(ebx)?;
+                a.ret()
+            },
+            table!(nothing, |a, _| a.mov(dword_ptr(edi), ebx), nothing),
+            None,
+        ),
+        shape(
+            "esi_read",
+            |a, e| {
+                a.push(esi)?;
+                a.imul_3(esi, edx, 77)?;
+                a.mov(ecx, eax)?;
+                a.and(ecx, 3)?;
+                a.call(e.at[1] as u64)?;
+                a.pop(esi)?;
+                a.ret()
+            },
+            table!(nothing, |a, _| a.mov(dword_ptr(edi), esi), nothing),
+            None,
+        ),
         shape(
             "register_changed",
             |a, e| {
@@ -337,6 +367,8 @@ tests! {
     a_missed_case_reads_the_callers_vector_register: "vector_read",
     a_missed_case_changes_the_callers_vector_register: "vector_changed",
     a_missed_case_reads_the_callers_register: "register_read",
+    a_missed_case_reads_the_callers_ebx: "ebx_read",
+    a_missed_case_reads_the_callers_esi: "esi_read",
     a_missed_case_changes_the_callers_register: "register_changed",
     a_missed_case_reads_an_argument: "argument_read",
     a_missed_case_reads_the_functions_flags: "flags_of_the_function",
