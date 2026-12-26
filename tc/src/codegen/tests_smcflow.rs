@@ -75,7 +75,6 @@ fn lower_real_block(s: &crate::State, entry_ofs: u16) -> ir::Region {
     let part = super::func::Partition {
         jump_targets: HashMap::new(),
         incomplete_jumps: Default::default(),
-        trimmed_jump_targets: Default::default(),
         funcs: vec![super::func::Func {
             entry,
             blocks: BTreeSet::from([entry]),

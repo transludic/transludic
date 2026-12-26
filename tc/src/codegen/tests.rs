@@ -65,7 +65,6 @@ fn funcs_map() {
     let part = super::func::Partition {
         jump_targets: HashMap::new(),
         incomplete_jumps: Default::default(),
-        trimmed_jump_targets: Default::default(),
         funcs: vec![super::func::Func {
             entry: 0x1000,
             blocks: BTreeSet::from([0x1000, 0x1007]),
@@ -126,7 +125,6 @@ fn cold_functions_closure() {
     let part = super::func::Partition {
         jump_targets: HashMap::new(),
         incomplete_jumps: Default::default(),
-        trimmed_jump_targets: Default::default(),
         funcs: entries
             .iter()
             .map(|&e| super::func::Func {

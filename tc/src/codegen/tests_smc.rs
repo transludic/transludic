@@ -203,7 +203,6 @@ fn patch_table_operand_is_read_in_ir() {
     let part = super::func::Partition {
         jump_targets: HashMap::new(),
         incomplete_jumps: Default::default(),
-        trimmed_jump_targets: Default::default(),
         funcs: vec![super::func::Func {
             entry: 0x1840,
             blocks: BTreeSet::from([0x1840]),
@@ -270,7 +269,6 @@ fn lower_ir(s: &State, entry: u32) -> Result<crate::ir::Region, &'static str> {
     let part = super::func::Partition {
         jump_targets: HashMap::new(),
         incomplete_jumps: Default::default(),
-        trimmed_jump_targets: Default::default(),
         funcs: vec![super::func::Func {
             entry,
             blocks: BTreeSet::from([entry]),

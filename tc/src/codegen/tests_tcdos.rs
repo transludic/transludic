@@ -11,7 +11,6 @@ fn partition(funcs: &[(u32, &[u32])]) -> Partition {
     Partition {
         jump_targets: HashMap::new(),
         incomplete_jumps: Default::default(),
-        trimmed_jump_targets: Default::default(),
         funcs: funcs
             .iter()
             .map(|&(entry, b)| Func {

@@ -222,7 +222,6 @@ pub struct CodeGen<'a> {
     blocks: &'a HashMap<u32, Block>,
     jump_targets: &'a HashMap<u32, Vec<u32>>,
     incomplete_jumps: &'a std::collections::HashSet<u32>,
-    trimmed_jump_targets: &'a HashMap<u32, Vec<u32>>,
     /// Blocks that must start functions (State::entries).
     entries: &'a [u32],
     /// Blocks whose address is taken (State::taken) and the indirect jumps discovery resolved:
@@ -300,7 +299,6 @@ impl<'a> CodeGen<'a> {
             blocks: &state.blocks,
             jump_targets: &state.jump_targets,
             incomplete_jumps: &state.incomplete_jumps,
-            trimmed_jump_targets: &state.trimmed_jump_targets,
             entries: &state.entries,
             taken: &state.taken,
             resolved_indirect: &state.resolved_indirect,
@@ -695,11 +693,7 @@ regs.esp = {stack_pointer:#x};
                 |f| whole && !refused.contains(&f.entry),
                 limit,
             );
-            part.attach_trimmed(
-                self.incomplete_jumps.clone(),
-                self.trimmed_jump_targets.clone(),
-                self.blocks,
-            );
+            part.incomplete_jumps = self.incomplete_jumps.clone();
             if !whole {
                 return part;
             }

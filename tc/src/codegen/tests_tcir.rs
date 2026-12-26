@@ -99,7 +99,6 @@ fn ir_split_chunks() {
     let part = super::func::Partition {
         jump_targets: HashMap::new(),
         incomplete_jumps: Default::default(),
-        trimmed_jump_targets: Default::default(),
         funcs,
         owner,
         emitted_blocks: 5,
@@ -317,7 +316,6 @@ fn ir_patched_operands() {
         let part = super::func::Partition {
             jump_targets: HashMap::new(),
             incomplete_jumps: Default::default(),
-            trimmed_jump_targets: Default::default(),
             funcs: vec![super::func::Func {
                 entry,
                 blocks: BTreeSet::from([entry]),
@@ -607,7 +605,6 @@ fn shared_entry_omits_x86_64_wrappers_and_keeps_mixed_and_wasm() {
     let part = super::func::Partition {
         jump_targets: HashMap::new(),
         incomplete_jumps: Default::default(),
-        trimmed_jump_targets: Default::default(),
         owner: BTreeMap::from([(0x1000, 0x1000), (0x1010, 0x1010), (0x1020, 0x1020)]),
         funcs,
         emitted_blocks: 3,

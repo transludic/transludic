@@ -197,23 +197,6 @@ impl Kept {
                         {
                             *why.entry(t).or_default() |= OUTSIDE;
                         }
-                        // H215 / H243: trimmed targets already in `f.blocks` are restored directly
-                        // into `part.jump_targets[&at]` by `Partition::attach_trimmed` (direct
-                        // in-function switch arms, zero `tm_*` bloat). Keep only trimmed valid-code
-                        // targets residing in a sibling chunk of the same split function
-                        // (`!f.blocks.contains(&t) && group(o) == my_group`) as `OUTSIDE`.
-                        if part.incomplete_jumps.contains(&at)
-                            && let Some(trimmed) = part.trimmed_jump_targets.get(&at)
-                        {
-                            let my_group = group(f.entry);
-                            for &t in trimmed {
-                                if !f.blocks.contains(&t)
-                                    && part.owner.get(&t).is_some_and(|&o| group(o) == my_group)
-                                {
-                                    *why.entry(t).or_default() |= OUTSIDE;
-                                }
-                            }
-                        }
                         whole |= last.hint.is_none()
                             && !part.jump_targets.contains_key(&at)
                             && !resolved.contains_key(&at);

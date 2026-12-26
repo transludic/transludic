@@ -51,7 +51,6 @@ fn run_marks(code: Code) -> Result<callflags::Marks, String> {
     let part = Partition {
         jump_targets: HashMap::new(),
         incomplete_jumps: Default::default(),
-        trimmed_jump_targets: Default::default(),
         emitted_blocks: blocks.len(),
         funcs,
         owner,
