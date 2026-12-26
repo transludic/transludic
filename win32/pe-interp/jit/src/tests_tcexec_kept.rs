@@ -268,6 +268,14 @@ fn unwound_to_a_block_without_an_entry() {
 #[test]
 fn intra_frame_push_ret_resumes_compiled_caller() {
     let _serial = crate::tests_exec::serial();
+    push_ret_resumes_caller(false);
+    // The same behind a division: its error's handler reloads ESP and EBP, but the way on leaves
+    // them where they were (H499).
+    push_ret_resumes_caller(true);
+}
+
+/// `divides`: MID divides eax by 2 before it pushes the target.
+fn push_ret_resumes_caller(divides: bool) {
     const CALLER: u32 = 0x10000;
     const MID: u32 = 0x10100;
     const TARGET: u32 = 0x10200;
@@ -292,12 +300,19 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
     let caller_ret = CALLER + 1 + 5;
 
     // MID: push ebx; push esi; mov ebx, dword ptr [DATA]; push ebx; add eax, 7; ret
+    // (`divides`: mov ecx, dword ptr [DATA + 8]; cdq; idiv ecx after the load. By a constant it has no
+    // divide error)
     // (at `ret`: pops TARGET from [entry_esp - 12], leaving esp = entry_esp - 8 <= entry_esp)
     let mid_code = assemble(
-        &b(|a| {
+        &b(move |a| {
             a.push(ebx)?;
             a.push(esi)?;
             a.mov(ebx, dword_ptr(DATA))?;
+            if divides {
+                a.mov(ecx, dword_ptr(DATA + 8))?;
+                a.cdq()?;
+                a.idiv(ecx)?;
+            }
             a.push(ebx)?;
             a.add(eax, 7)?;
             a.ret()
@@ -455,7 +470,7 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
     ] {
         assert!(
             mid.contains(needle),
-            "{kind} MID (esp = entry_esp - 8 at ret) must emit {needle}:\n{mid}"
+            "{kind} MID (esp = entry_esp - 8 at ret, divides: {divides}) must emit {needle}:\n{mid}"
         );
         for (name, ll) in negatives {
             assert!(
@@ -488,7 +503,7 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
     ] {
         let Some(m) = load_modules(
             &mods,
-            &format!("r28_intra_push_ret_{kind}"),
+            &format!("r28_intra_push_ret_{kind}_{divides}"),
             &[CALLER, MID, TARGET],
         ) else {
             return;
@@ -532,6 +547,7 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
         let reset = |ctx: &mut Context| {
             init(ctx, 1);
             ctx.memory.write::<u32>(DATA, TARGET);
+            ctx.memory.write::<u32>(DATA + 8, 2);
             ctx.cpu.regs.eax = 10;
             ctx.cpu.regs.ebx = 0x1111_2222;
             ctx.cpu.regs.esi = 0x3333_4444;
@@ -544,7 +560,8 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
             ret = interp_until(&mut ctx, ret, 1000, None).unwrap();
         }
         let want = out(&ctx, ret);
-        assert_eq!(ctx.cpu.regs.eax, 10 + 7 + 50 + 100);
+        let quotient = if divides { 10 / 2 } else { 10 };
+        assert_eq!(ctx.cpu.regs.eax, quotient + 7 + 50 + 100);
 
         reset(&mut ctx);
         let dropped_before = runtime::interp_api::dropped_entries();

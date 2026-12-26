@@ -4820,6 +4820,7 @@ pub(super) fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
         let ops = &r.blocks[bi].ops;
         let mut vals = vec![Av::Foreign; ops.len()];
         let mut consts: Vec<Option<u32>> = vec![None; ops.len()];
+        let mut div_bad: Option<V> = None;
         for (vi, op) in ops.iter().enumerate() {
             let v = match *op {
                 Op::Param(k) if (k as usize) < 8 => st[k as usize],
@@ -4866,14 +4867,20 @@ pub(super) fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
                         Av::Foreign
                     }
                 }
-                Op::Select(_, a, b) => {
-                    // `after_divide_error` reloads ESP/EBP via `Select(bad, LoadState(6|7), cur)`;
-                    // the continuing path after a divide error only truncates the quotient without
-                    // moving ESP/EBP, so preserve the tracked stack offset.
-                    if matches!(ops[a as usize], Op::LoadState(P_ESP | 7)) {
+                Op::DivError { bad, .. } => {
+                    div_bad = Some(bad);
+                    Av::Foreign
+                }
+                Op::Select(c, a, b) => {
+                    // front.rs's `after_divide_error` reloads each register right in front of its
+                    // `Select(bad, LoadState(param_off(k)), cur)`; the way on after a divide error
+                    // leaves ESP and EBP where they were, so `cur`'s offset stays known.
+                    let stack = |off| off == param_off(P_ESP) || off == param_off(7);
+                    if div_bad == Some(c)
+                        && a as usize + 1 == vi
+                        && matches!(ops[a as usize], Op::LoadState(off) if stack(off))
+                    {
                         vals[b as usize]
-                    } else if matches!(ops[b as usize], Op::LoadState(P_ESP | 7)) {
-                        vals[a as usize]
                     } else {
                         vals[a as usize].join_into(vals[b as usize])
                     }
