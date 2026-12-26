@@ -479,4 +479,33 @@ fn r30_bounded_copy_lists_middle_block_back_edge() {
             "web/ir_loops.py must still reject an unlisted bounded-copy jump back"
         );
     }
+
+    // H279: `exit()` must classify the loop from the real x86 back edge (`write_pc`) rather than
+    // being affected by the synthetic bounded-copy back edge (`read_pc`), matching the baseline
+    // classification when bounded-copy back edges are absent.
+    let mut slots_r = r.clone();
+    slots_r.slots = 1;
+    assert!(crate::llvm::bounded_copy_back_edges(&slots_r).is_empty());
+    let baseline = looplist::line(f, &part, &blocks, &loops, &slots_r, &state.module);
+    let head_reason = |s: &str| {
+        s.split_whitespace()
+            .find(|tok| tok.starts_with("0:"))
+            .unwrap()
+            .split(':')
+            .nth(2)
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        head_reason(&line),
+        head_reason(&baseline),
+        "H279: bounded-copy back edge must not change the loop's exit reason: {line} vs {baseline}"
+    );
+    // H279: `bounded_copy_back_edges` must respect `r.real` and dead-block guards.
+    let mut real_r = r.clone();
+    real_r.real = true;
+    assert!(crate::llvm::bounded_copy_back_edges(&real_r).is_empty());
+    let mut dead_r = r.clone();
+    dead_r.entries.clear();
+    assert!(crate::llvm::bounded_copy_back_edges(&dead_r).is_empty());
 }

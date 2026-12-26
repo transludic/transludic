@@ -107,6 +107,7 @@ pub fn handed(ll: &str) -> BTreeSet<u32> {
             "@tcir_call(",
             "@tcir_jump(",
             "@tcir_ret_dispatch(",
+            "@tcir_ret_jump(",
         ] {
             if let Some((_, args)) = l.split_once(name) {
                 out.extend(constants(args).map(pc_of));
@@ -134,4 +135,28 @@ pub fn handed(ll: &str) -> BTreeSet<u32> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::handed;
+
+    /// H278: register bodies emit `@tcir_ret_jump(` (not `@tcir_ret_dispatch(`); `handed` must
+    /// extract constant PCs from both so kept-entry checks see constant push/ret targets.
+    #[test]
+    fn handed_extracts_tcir_ret_jump_targets() {
+        let ll = "\
+  %w1 = call i64 @tcir_ret_jump(ptr %st, ptr %mem, i32 4198432, i32 %esp, i32 %ret)\n\
+  %w2 = call i64 @tcir_ret_dispatch(ptr %st, ptr %mem, i32 4198464)\n\
+  %w3 = call i64 @tcir_ret_jump(ptr %st, ptr %mem, i32 %dyn, i32 %esp, i32 %ret)\n";
+        let got = handed(ll);
+        assert!(
+            got.contains(&0x401020),
+            "missing @tcir_ret_jump pc: {got:x?}"
+        );
+        assert!(
+            got.contains(&0x401040),
+            "missing @tcir_ret_dispatch pc: {got:x?}"
+        );
+    }
 }

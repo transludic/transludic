@@ -111,9 +111,6 @@ pub(super) fn refusal(r: &Region) -> Option<&'static str> {
 }
 
 fn return_body(r: &Region, integer: bool) -> bool {
-    if body::intra_frame_ret_blocks(r).into_iter().any(|b| b) {
-        return false;
-    }
     let allowed = if integer { integer_op } else { scalar };
     let mut returns = false;
     for op in r.blocks.iter().flat_map(|b| &b.ops) {
@@ -128,7 +125,8 @@ fn return_body(r: &Region, integer: bool) -> bool {
             _ => return false,
         }
     }
-    returns
+    // H280: run the ESP dataflow only after the cheap op scan confirms a return body.
+    returns && !body::intra_frame_ret_blocks(r).into_iter().any(|b| b)
 }
 
 const GUARDED_BLOCKS: usize = 10;
@@ -144,11 +142,7 @@ pub(super) fn guarded(r: &Region) -> bool {
 /// A direct tail jump can dispatch through the runtime. Such helpers
 /// need a real depth frame and full exit handling even when inlined.
 pub(super) fn guarded_body(r: &Region, allow_tail: bool) -> bool {
-    if r.split
-        || r.hooked
-        || r.blocks.len() > GUARDED_BLOCKS
-        || body::intra_frame_ret_blocks(r).into_iter().any(|b| b)
-    {
+    if r.split || r.hooked || r.blocks.len() > GUARDED_BLOCKS {
         return false;
     }
     let Some(&(_, entry)) = r.entries.iter().find(|&&(pc, _)| pc == r.pc) else {
@@ -185,7 +179,7 @@ pub(super) fn guarded_body(r: &Region, allow_tail: bool) -> bool {
             }
         }
     }
-    call && returns
+    call && returns && !body::intra_frame_ret_blocks(r).into_iter().any(|b| b)
 }
 
 /// The entire primary entry is a jump with no guest effects. Its

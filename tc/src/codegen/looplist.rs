@@ -455,10 +455,12 @@ pub(super) fn line(
     module: &crate::Module,
 ) -> String {
     let code = func::pieces(f, blocks);
-    let mut back = jumps_back(&code, part);
-    // R30: a bounded-copy prefix (llvm_bounded_copy.rs) starting in a middle block advances by at
-    // least one group before jumping straight back to the loop head; list that jump back next to
-    // the loop's own back edges when the head is a barrier-free loop.
+    let real_back = jumps_back(&code, part);
+    let mut back = real_back.clone();
+    // R30 / H279: a bounded-copy prefix (llvm_bounded_copy.rs) starting in a middle block advances
+    // by at least one group before jumping straight back to the loop head; list that jump back
+    // next to the loop's own back edges when the head is a barrier-free loop, while keeping
+    // `real_back` separate so `exit()` classifies the real x86 loop accurately.
     for (from, head) in crate::llvm::bounded_copy_back_edges(r) {
         if loops.get(&head).is_some_and(|l| !l.barrier) {
             back.entry(head).or_default().insert(from);
@@ -485,7 +487,7 @@ pub(super) fn line(
                 };
                 let _ = write!(s, ":bar-{why}");
             } else {
-                let tcs: Vec<u32> = from.iter().copied().collect();
+                let tcs: Vec<u32> = real_back[&b.pc].iter().copied().collect();
                 let (e, mem) = exit(
                     steps.get_or_insert_with(|| Steps::new(f, part, blocks)),
                     b.pc,
@@ -510,7 +512,7 @@ pub(super) fn line(
         }
     }
     for (from, to) in unseen(r, &back, &reps) {
-        let past = back.iter().find(|(h, jumps)| {
+        let past = real_back.iter().find(|(h, jumps)| {
             jumps.contains(&from) && func::edges(code[h], &part.jump_targets).0.contains(&to)
         });
         let _ = match past {

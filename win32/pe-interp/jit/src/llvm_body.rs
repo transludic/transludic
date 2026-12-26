@@ -4844,12 +4844,14 @@ pub fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
                     }
                 }
                 Op::Select(_, a, b) => {
-                    // `after_divide_error` reloads ESP/EBP via `Select(bad, LoadState(6|7), cur)`;
-                    // the continuing path after a divide error only truncates the quotient without
-                    // moving ESP/EBP, so preserve the tracked stack offset.
-                    if matches!(ops[a as usize], Op::LoadState(P_ESP | 7)) {
+                    // H283: `after_divide_error` reloads GPRs via
+                    // `Select(bad, LoadState(param_off(k)), cur)` where `param_off(k) = k * 4`;
+                    // the continuing path after a divide error only truncates the quotient
+                    // without moving ESP/EBP/callee-saved GPRs, so preserve the tracked offset.
+                    let is_gpr_reload = |v: V| matches!(ops[v as usize], Op::LoadState(off) if off < 32 && off % 4 == 0);
+                    if is_gpr_reload(a) {
                         vals[b as usize]
-                    } else if matches!(ops[b as usize], Op::LoadState(P_ESP | 7)) {
+                    } else if is_gpr_reload(b) {
                         vals[a as usize]
                     } else {
                         vals[a as usize].join_into(vals[b as usize])
@@ -4866,8 +4868,11 @@ pub fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
                             Av::Ebp(_) | Av::Stack => Av::Stack,
                             Av::Foreign => Av::Foreign,
                         };
-                        // ABI callee-saved frame pointer.
-                        next[7] = vals[c.exit.state[7] as usize];
+                        // H277: preserve all x86-32 ABI callee-saved GPRs:
+                        // ebx (3), esi (4), edi (5), ebp (7).
+                        for k in [3, 4, 5, 7] {
+                            next[k] = vals[c.exit.state[k] as usize];
+                        }
                         let to = to as usize;
                         match &mut states[to] {
                             None => {

@@ -3513,3 +3513,79 @@ fn h273_intra_frame_push_ret_keeps_flags_live_in_front() {
         ret_flags_op(&normal)
     );
 }
+
+/// H277, H280, H283: `intra_frame_ret_blocks` must track `esp` saved in callee-saved `ebx`/`esi`
+/// across a `call`, must preserve `esp` across `div`/`idiv`'s `Select(LoadState(param_off(k)))`,
+/// must NOT flag a normal epilogue restoring `esp` from `ebx`, and `tc_return_leaf` must reject
+/// intra-frame `push; ret` while keeping normal return leaves eligible.
+#[test]
+fn h277_h280_h283_intra_frame_ret_ebx_esi_div_and_leaf() {
+    let via_ebx = region(F, |a| {
+        a.mov(ebx, esp)?;
+        a.sub(esp, 16)?;
+        a.call(G as u64)?;
+        a.mov(esp, ebx)?;
+        a.push(G as u32)?;
+        a.ret()
+    });
+    assert!(
+        crate::llvm::intra_frame_ret_blocks(&via_ebx)
+            .into_iter()
+            .any(|b| b),
+        "H277: push; ret after restoring esp from ebx across call must be flagged"
+    );
+
+    let via_esi = region(F, |a| {
+        a.mov(esi, esp)?;
+        a.sub(esp, 16)?;
+        a.call(G as u64)?;
+        a.mov(esp, esi)?;
+        a.push(G as u32)?;
+        a.ret()
+    });
+    assert!(
+        crate::llvm::intra_frame_ret_blocks(&via_esi)
+            .into_iter()
+            .any(|b| b),
+        "H277: push; ret after restoring esp from esi across call must be flagged"
+    );
+
+    let normal_ebx = region(F, |a| {
+        a.mov(ebx, esp)?;
+        a.sub(esp, 16)?;
+        a.call(G as u64)?;
+        a.mov(esp, ebx)?;
+        a.ret()
+    });
+    assert!(
+        !crate::llvm::intra_frame_ret_blocks(&normal_ebx)
+            .into_iter()
+            .any(|b| b),
+        "H277 negative: normal ret after restoring esp from ebx must NOT be flagged"
+    );
+
+    let after_div = region(F, |a| {
+        a.cdq()?;
+        a.idiv(ecx)?;
+        a.push(G as u32)?;
+        a.ret()
+    });
+    assert!(
+        crate::llvm::intra_frame_ret_blocks(&after_div)
+            .into_iter()
+            .any(|b| b),
+        "H283: push; ret after idiv must still track ESP through LoadState(param_off(6))"
+    );
+
+    // H280: return_body / tc_return_leaf rejects intra-frame push; ret and accepts normal leaf.
+    let intra_leaf = region(F, |a| {
+        a.push(G as u32)?;
+        a.ret()
+    });
+    let normal_leaf = region(F, |a| {
+        a.add(eax, 1)?;
+        a.ret()
+    });
+    assert!(!crate::llvm::tc_return_leaf(&intra_leaf));
+    assert!(crate::llvm::tc_return_leaf(&normal_leaf));
+}
