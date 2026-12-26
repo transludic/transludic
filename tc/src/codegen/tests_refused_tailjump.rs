@@ -1,8 +1,8 @@
 //! A jump through a table tc doesn't follow to its end is the function's own code, not a tail
 //! call: a table in a writable section, an index multiplied before the jump, an address loaded
-//! first. A case nobody found, and a case another one falls into (which is no function's start),
-//! read the caller's registers, which no function called through a pointer is taken to read
-//! (deusex-web issue 3429).
+//! first, a table whose own address is in a register. A case nobody found, and a case another one
+//! falls into (which is no function's start), read the caller's registers, which no function called
+//! through a pointer is taken to read (deusex-web issue 3429).
 
 use super::tests_tcexec_refused_cases::{Body, case};
 use super::*;
@@ -23,6 +23,12 @@ fn dispatch(a: &mut CodeAssembler, e: &Env, form: &str) -> R {
         "loaded" => {
             a.mov(eax, dword_ptr(ecx * 4 + e.table))?;
             a.jmp(eax)
+        }
+        // The word is 0 in every run, which tc doesn't know: nor the table.
+        "based" => {
+            a.mov(eax, dword_ptr(DATA + 0xc0))?;
+            a.add(eax, e.table)?;
+            a.jmp(dword_ptr(eax + ecx * 4))
         }
         _ => a.jmp(dword_ptr(ecx * 4 + e.table)),
     }
@@ -100,6 +106,8 @@ kinds! {
     a_missed_case_of_a_multiplied_index_reads_esi: "multiplied", true, esi;
     a_missed_case_at_a_loaded_address_reads_ebx: "loaded", true, ebx;
     a_missed_case_at_a_loaded_address_reads_esi: "loaded", true, esi;
+    a_missed_case_of_a_table_in_a_register_reads_ebx: "based", true, ebx;
+    a_missed_case_of_a_table_in_a_register_reads_esi: "based", true, esi;
     a_case_fallen_into_of_a_writable_table_reads_ebx: "writable", false, ebx;
     a_case_fallen_into_of_a_writable_table_reads_esi: "writable", false, esi;
     a_case_fallen_into_of_a_multiplied_index_reads_ebx: "multiplied", false, ebx;

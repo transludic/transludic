@@ -318,11 +318,18 @@ impl Formed {
         self
     }
 
+    /// The jump `l` goes through a table with a case nobody may have found: one that is said to
+    /// (`incomplete_jumps`), or any with an index and no known targets (`jmp [ebx+ecx*4]`).
+    fn through_table(&self, l: &Instruction) -> bool {
+        self.incomplete_jumps.contains(&l.ip32())
+            || l.memory_index() != Register::None && !self.jumps.contains_key(&l.ip32())
+    }
+
     /// Indirect jumps (`End::JmpInd` with no jump table) that are tail calls to a callee rather
     /// than intra-function computed jumps or `longjmp`: those explicitly marked as non-context
     /// Windows imports (`tail_jumps`), plus in a non-split function any `jmp reg` / `jmp [base+d]`
     /// (no scaled index) where every reachable path from entry arrives with `esp == entry_esp`.
-    /// Not one through a table with a case nobody may have found (`incomplete_jumps`).
+    /// Not one through a table with a case nobody may have found (`through_table`).
     fn pointer_tail_jumps(&self) -> HashSet<u32> {
         let mut out = if self.call_reads.is_some() {
             self.tail_jumps.clone()
@@ -332,11 +339,8 @@ impl Formed {
         if self.siblings.is_some() {
             return out;
         }
-        let through_pointer = |l: &Instruction| {
-            !self.jumps.contains_key(&l.ip32())
-                && !self.incomplete_jumps.contains(&l.ip32())
-                && l.memory_index() == Register::None
-        };
+        let through_pointer =
+            |l: &Instruction| !self.jumps.contains_key(&l.ip32()) && !self.through_table(l);
         let has_candidate = self.blocks.iter().any(|b| {
             b.frame == 0
                 && b.end == End::JmpInd
@@ -2399,7 +2403,7 @@ impl<'a> Fe<'a> {
                     TRACKED
                 };
                 let mut x = self.exit_reading(need, kind, at, n, t, frame, 0);
-                if frame == 0 && self.f.incomplete_jumps.contains(&i.ip32()) {
+                if frame == 0 && self.f.through_table(i) {
                     x.incomplete = true;
                 }
                 self.emit(Op::Br(Target::Out(x)));
