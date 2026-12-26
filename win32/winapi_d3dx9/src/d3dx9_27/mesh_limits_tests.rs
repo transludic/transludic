@@ -66,6 +66,10 @@ fn create_mesh_limits() {
             (0x3fff_ffff, 3, BIT32 | SYSTEMMEM, E_OUTOFMEMORY),
             // 0x40000000 faces wrap the index buffer's size to 0: E_INVALIDARG.
             (0x4000_0000, 3, BIT32 | SYSTEMMEM, E_INVALIDARG),
+            // 0x80000000 faces wrap it to 0 as well (recorded in d3dx9_mesh_limits2); 0xc0000000
+            // is the same arithmetic, not recorded.
+            (0x8000_0000, 3, BIT32 | SYSTEMMEM, E_INVALIDARG),
+            (0xc000_0000, 3, BIT32 | SYSTEMMEM, E_INVALIDARG),
             // Microsoft answers S_OK for these two, because the size wraps to 12 and 8 bytes
             // (a mesh that claims faces its buffer lacks); ours refuses them.
             (0x4000_0001, 3, BIT32 | SYSTEMMEM, E_OUTOFMEMORY),
@@ -85,4 +89,52 @@ fn create_mesh_limits() {
             }
         }
     });
+}
+
+/// Sizes that wrap in 32 bits, as Microsoft's d3dx9_27 answered them in
+/// d3dx9_mesh_wrap.ms-d3dx9_27.txt (and d3dx9_mesh_limits2 for 0x80000000 faces): a vertex or
+/// index buffer whose byte size wraps to 0 is E_INVALIDARG with the out pointer NULL. Other
+/// wrapped sizes are taken. The cases ours doesn't take are listed with what ours answers.
+#[test]
+fn create_mesh_wrapped_buffer_sizes() {
+    in_own_process(
+        concat!(module_path!(), "::create_mesh_wrapped_buffer_sizes"),
+        || {
+            let mut ctx = setup();
+            let c = &mut ctx;
+            // (faces, vertices, vertex type: FLOAT1 4 bytes, FLOAT2 8, FLOAT3 12, FLOAT4 16;
+            // Microsoft's result; ours where it differs).
+            for (faces, verts, ty, want, ours) in [
+                (1, 0x4000_0000, 0, E_INVALIDARG, E_INVALIDARG),
+                (1, 0x4000_0001, 0, S_OK, S_OK),
+                (1, 0x2000_0000, 1, E_INVALIDARG, E_INVALIDARG),
+                (1, 0x1000_0000, 3, E_INVALIDARG, E_INVALIDARG),
+                (1, 0x5555_5556, 2, S_OK, S_OK),
+                (1, 0x8000_0000, 0, E_INVALIDARG, E_INVALIDARG),
+                (0x2000_0000, 3, 2, E_OUTOFMEMORY, E_OUTOFMEMORY),
+                (0x8000_0000, 3, 2, E_INVALIDARG, E_INVALIDARG),
+                (0xc000_0000, 3, 2, E_INVALIDARG, E_INVALIDARG),
+                (1, 0x3fff_ffff, 0, S_OK, S_OK),
+                (0x1555_5555, 3, 2, S_OK, E_OUTOFMEMORY),
+                (0x1555_5556, 3, 2, S_OK, E_OUTOFMEMORY),
+            ] {
+                let mut decl = vec![0u8; 16];
+                decl[4] = ty;
+                decl[8..16].copy_from_slice(&[0xff, 0, 0, 0, 17, 0, 0, 0]);
+                assert!(crate::guest::write_bytes(&mut c.memory, DECL, &decl));
+                c.memory.write::<u32>(OUT, 0x1234);
+                let hr = D3DXCreateMesh(c, faces, verts, BIT32 | SYSTEMMEM, DECL, DEV, OUT);
+                assert_eq!(
+                    hr, ours,
+                    "faces {faces:#x}, vertices {verts:#x}, type {ty}; Microsoft {want:#x}"
+                );
+                if hr != S_OK {
+                    assert_eq!(c.memory.read::<u32>(OUT), 0, "{faces:#x} {verts:#x}");
+                } else {
+                    let m = c.memory.read::<u32>(OUT);
+                    ID3DXMesh::Release(c, m);
+                }
+            }
+        },
+    );
 }

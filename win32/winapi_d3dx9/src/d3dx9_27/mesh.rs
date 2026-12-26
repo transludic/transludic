@@ -546,6 +546,18 @@ fn read_attrib(ctx: &Context, m: &Mesh) -> Vec<u32> {
     words(&read_vec(ctx, m.attrib, m.numfaces.wrapping_mul(4)))
 }
 
+/// Whether D3DXCreateMesh and D3DXCreateMeshFVF refuse these counts: a 16-bit mesh takes at most
+/// 0xfffe faces and 0xfffe vertices (0xffff is refused, where Wine takes any count), a 32-bit
+/// mesh fewer than 0xffffffff vertices (d3dx9_mesh_limits.ms-d3dx9_27.txt, issue 1213). Only
+/// those two calls are recorded; the clone and shape functions build their meshes without it.
+fn counts_refused(numfaces: u32, numvertices: u32, options: u32) -> bool {
+    if options & D3DXMESH_32BIT != 0 {
+        numvertices == u32::MAX
+    } else {
+        numfaces > 0xfffe || numvertices > 0xfffe
+    }
+}
+
 /// D3DXCreateMesh's work.
 // Wine: dlls/d3dx9_36/mesh.c D3DXCreateMesh
 fn create_mesh(
@@ -564,20 +576,11 @@ fn create_mesh(
     {
         return Err(D3DERR_INVALIDCALL);
     }
-    // Microsoft's d3dx9_27 (tools/wineprobe/d3dx9_mesh_limits.ms-d3dx9_27.txt): a 16-bit mesh
-    // takes at most 0xfffe faces and 0xfffe vertices (0xffff is refused, where Wine takes any
-    // count), a 32-bit mesh fewer than 0xffffffff vertices.
-    let limit_hit = if options & D3DXMESH_32BIT != 0 {
-        numvertices == u32::MAX
-    } else {
-        numfaces > 0xfffe || numvertices > 0xfffe
-    };
-    if limit_hit {
-        return Err(D3DERR_INVALIDCALL);
-    }
-    // A 32-bit mesh of 0x40000000 faces: the index buffer's byte size (faces * 12) wraps to 0,
-    // which the device refuses as E_INVALIDARG (the same recording). Past that Microsoft's
-    // sizes wrap to small buffers that it accepts; see the attribute table below.
+    // A 32-bit mesh whose index buffer's byte size (faces * 12) wraps to 0: E_INVALIDARG
+    // (d3dx9_mesh_limits.ms-d3dx9_27.txt: 0x40000000 faces; d3dx9_mesh_limits2: 0x80000000;
+    // 0xc0000000 is the same arithmetic, unrecorded). The answer is the device's, which the
+    // recording had under d3dx9. Other wrapped sizes make a smaller buffer than the mesh claims;
+    // see the attribute table below.
     if options & D3DXMESH_32BIT != 0 && numfaces.wrapping_mul(12) == 0 {
         return Err(E_INVALIDARG);
     }
@@ -651,6 +654,14 @@ fn create_mesh(
     })
     .unwrap_or(Err(E_OUTOFMEMORY))?;
     let vsize = decl_vertex_size(&decl, 0);
+    // The vertex buffer's byte size wrapping to 0 is E_INVALIDARG, as the index buffer's above
+    // (d3dx9_mesh_wrap.ms-d3dx9_27.txt: 0x40000000 vertices of 4 bytes, 0x20000000 of 8,
+    // 0x10000000 of 16, 0x80000000 of 4); other wrapped sizes make a smaller buffer than the
+    // mesh claims, which Microsoft takes (0x40000001 of 4 bytes, 0x55555556 of 12).
+    if vsize != 0 && numvertices.wrapping_mul(vsize) == 0 {
+        d3d9::release(ctx, vdecl);
+        return Err(E_INVALIDARG);
+    }
     let vb = match out_obj(ctx, |ctx, o| {
         D::CreateVertexBuffer(
             ctx,
@@ -689,24 +700,32 @@ fn create_mesh(
             return Err(hr);
         }
     };
-    // The bound first, then an allocation that can fail (Heap::alloc panics when full): Wine's
-    // E_OUTOFMEMORY for an attribute table that doesn't fit.
+    // The attribute table: 4 bytes a face. Its size wraps from 0x40000000 faces, and Microsoft
+    // takes those meshes (0x40000001 and 0x55555556 faces are S_OK with 12 and 8 byte buffers); a
+    // table smaller than the faces the mesh claims isn't safe to hand out, so they are refused.
+    // A table that doesn't fit the guest's heap is E_OUTOFMEMORY (Heap::alloc panics when full);
+    // Microsoft takes 0x15555555 and 0x15555556 faces (a table of about 1.4 GB), refuses
+    // 0x20000000 and 0x3fffffff of them with E_OUTOFMEMORY too.
     let bytes = numfaces.wrapping_mul(4);
     let attrib = if numfaces > 0x3fff_ffff {
-        // Only a 32-bit mesh gets here with more than 0x3fffffff faces, and the index buffer's
-        // byte size wrapped to something that a device accepted (faces of 0x40000000 and its
-        // multiples wrapped to 0 and were refused above). Microsoft's d3dx9_27 answers S_OK for
-        // 0x40000001 and 0x55555556 of them (12 and 8 byte buffers): a mesh claiming faces its
-        // buffers don't hold. Refused instead.
         crate::faked::faked!(
+            kind: "differs",
             "d3dx9",
-            "D3DXCreateMesh: a 32-bit mesh whose index buffer size wraps (more than 0x3fffffff faces) is refused with E_OUTOFMEMORY; Microsoft's returns S_OK for 0x40000001 and 0x55555556"
+            "D3DXCreateMesh: a 32-bit mesh of more than 0x3fffffff faces (an attribute table whose size wraps) is refused with E_OUTOFMEMORY; Microsoft's returns S_OK for 0x40000001 and 0x55555556"
         );
         None
     } else {
-        kernel32::lock()
+        let at = kernel32::lock()
             .process_heap
-            .try_alloc(&mut ctx.memory, bytes.max(4))
+            .try_alloc(&mut ctx.memory, bytes.max(4));
+        if at.is_none() {
+            crate::faked::faked!(
+                kind: "differs",
+                "d3dx9",
+                "D3DXCreateMesh: an attribute table that doesn't fit the guest's heap is E_OUTOFMEMORY; Microsoft's takes tables up to about 1.4 GB (0x15555555 faces)"
+            );
+        }
+        at
     };
     let Some(attrib) = attrib else {
         d3d9::release(ctx, ib);
@@ -747,7 +766,13 @@ fn out_mesh(ctx: &mut Context, r: Result<u32, u32>, out: u32) -> u32 {
             ctx.memory.write::<u32>(out, m);
             S_OK
         }
-        Err(hr) => hr,
+        Err(hr) => {
+            // Microsoft's NULLs the out pointer on E_OUTOFMEMORY and E_INVALIDARG (d3dx9_mesh_wrap).
+            if hr == E_OUTOFMEMORY || hr == E_INVALIDARG {
+                ctx.memory.write::<u32>(out, 0);
+            }
+            hr
+        }
     }
 }
 
@@ -769,7 +794,11 @@ pub fn D3DXCreateMesh(
         return D3DERR_INVALIDCALL;
     }
     let decl = read_decl(&ctx.memory, declaration);
-    let r = create_mesh(ctx, numfaces, numvertices, options, &decl, device);
+    let r = if counts_refused(numfaces, numvertices, options) {
+        Err(D3DERR_INVALIDCALL)
+    } else {
+        create_mesh(ctx, numfaces, numvertices, options, &decl, device)
+    };
     out_mesh(ctx, r, mesh)
 }
 
@@ -794,7 +823,11 @@ pub fn D3DXCreateMeshFVF(
     if mesh == 0 {
         return D3DERR_INVALIDCALL;
     }
-    let r = create_mesh(ctx, face_count, vertex_count, options, &decl, device);
+    let r = if counts_refused(face_count, vertex_count, options) {
+        Err(D3DERR_INVALIDCALL)
+    } else {
+        create_mesh(ctx, face_count, vertex_count, options, &decl, device)
+    };
     out_mesh(ctx, r, mesh)
 }
 
