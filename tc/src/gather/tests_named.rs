@@ -2,6 +2,8 @@
 //! block, the cases of a switch (taken.rs; deusex-web issue 3445). The code is laid out by its x86
 //! encodings; every word a test means is in it, and no other function's.
 
+use std::ops::Range;
+
 use super::{EntryPoint, Gather, IP, Traverse, words_in};
 use crate::{Module, State, WindowsModule};
 
@@ -9,15 +11,21 @@ const NOPS: [u8; 3] = [0x90; 3];
 
 /// Code at 0x401000 and data at 0x404000, 0x1000 bytes each, holding `pieces`.
 fn program(pieces: &[(u32, &[u8])]) -> State {
+    program_in(0x40_1000..0x40_2000, 0x40_4000..0x40_5000, pieces)
+}
+
+fn program_in(code: Range<u32>, data: Range<u32>, pieces: &[(u32, &[u8])]) -> State {
     let mut state = State::default();
+    let size = |r: &Range<u32>| r.end - r.start;
+    state.mem.reserve(".text".into(), code.start, size(&code));
+    state.mem.reserve(".data".into(), data.start, size(&data));
     state.module = Module::Windows(WindowsModule {
         bits: 32,
-        code_memory: 0x40_1000..0x40_2000,
-        entry_point: 0x40_1000,
+        entry_point: code.start,
+        code_memory: code,
+        initialized_data: vec![data],
         ..Default::default()
     });
-    state.mem.reserve(".text".into(), 0x40_1000, 0x1000);
-    state.mem.reserve(".data".into(), 0x40_4000, 0x1000);
     for (at, bytes) in pieces {
         state.mem.write_bytes(*at, bytes);
     }
@@ -182,6 +190,81 @@ fn a_word_in_the_resources_names_nothing() {
             false => (vec![0x40_1005, 0x40_1050, 0x40_1060], vec![]),
         };
         assert_eq!((blocks, taken), is, "{at:x}");
+    }
+}
+
+/// The end of a type's name reads as an address ("a@@" and its zero as 0x404061), and names
+/// nothing: neither where a block starts (the jump's target) nor in the middle of one (0x406161, the
+/// end of "aa@"). The rule is the name's alone: something else that ends so is an address, and so is
+/// one right behind the name, or behind a text of eight characters, which has no zero.
+///   40405c: mov eax, 1
+///   404061: inc eax
+///   404062: inc eax
+///   404063: ret
+///   404080: jmp 0x404061
+///   40615c: the same block
+#[test]
+fn a_type_s_name_names_nothing() {
+    let (block, code, data) = (0x40_4061u32, 0x40_4000..0x40_7000, 0x40_8000..0x40_9000);
+    let other = 0x40_6161u32;
+    let run = |at: u32, bytes: &[u8], relocated: Option<u32>, data: Range<u32>| {
+        let pieces: [(u32, &[u8]); 4] = [
+            (block - 5, &BLOCK),
+            (0x40_4080, &[0xeb, 0xdf]),
+            (other - 5, &BLOCK),
+            (at, bytes),
+        ];
+        let mut p = program_in(code.clone(), 0x40_8000..0x40_9000, &pieces);
+        let Module::Windows(m) = &mut p.module else {
+            unreachable!()
+        };
+        m.reloc_code.extend(relocated.map(|at| (at, block)));
+        m.initialized_data = vec![data];
+        let watched = [block, block + 1, other, other + 1];
+        found(&p, &[block - 5, 0x40_4080, other - 5], &watched).1
+    };
+    let join = |text: &[u8], v: u32| [text, &v.to_le_bytes()].concat();
+    let text = |s: &str| [s.as_bytes(), &[0]].concat();
+    for at in 0x40_8100..0x40_8104u32 {
+        let is = |bytes: &[u8], v: Vec<u32>| {
+            assert_eq!(run(at, bytes, None, data.clone()), v, "{at:x}: {bytes:x?}");
+        };
+        for kind in ["V", "U", "T", "W"] {
+            is(&text(&format!(".?A{kind}a@@")), vec![]);
+            is(&text(&format!(".?A{kind}?$list@Hb@std@@a@@")), vec![]);
+        }
+        // No name: another kind or start, a byte that isn't text, one "@" (0x406161 is in the
+        // middle of a block, which only an aligned word splits).
+        for no in [".?AXa@@", ".?BVa@@", "?AVa@@", ".?AV a@@", ".?AV\x7fa@@"] {
+            is(&text(no), vec![block]);
+        }
+        let aligned = |word: u32, v: u32| if word % 4 == 0 { vec![v] } else { vec![] };
+        is(&text(".?AVaa@"), aligned(at + 4, other));
+        // Behind the zero, and in the next aligned word, which is a pointer's usual place.
+        for name in [".?AVa@@", ".?AVab@@", ".?AVabc@@", ".?AVabcd@@"] {
+            let mut name = text(name);
+            is(&join(&name, block), vec![block]);
+            is(
+                &join(&name, block + 1),
+                aligned(at + name.len() as u32, block + 1),
+            );
+            while (at as usize + name.len()) % 4 != 0 {
+                name.push(0);
+            }
+            is(&join(&name, block + 1), vec![block + 1]);
+        }
+        // Behind eight characters without a zero.
+        for field in [b"TESTNAME", b"??AVab@@"] {
+            is(&join(field, block), vec![block]);
+            is(&join(field, block + 1), aligned(at + 8, block + 1));
+        }
+        // A relocated word is an address wherever it is.
+        let name = text(".?AVa@@");
+        assert_eq!(run(at, &name, Some(at + 4), data.clone()), [block]);
+        // The name must be in the initialized data, and all of it.
+        for part in [data.start..at + 7, at + 1..data.end, 0x40_9000..0x40_a000] {
+            assert_eq!(run(at, &name, None, part), [block]);
+        }
     }
 }
 

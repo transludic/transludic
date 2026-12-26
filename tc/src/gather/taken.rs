@@ -18,7 +18,8 @@
 //! relocations: the relocated words, nothing else in the image, but for a block that starts at an
 //! operand's value (`value`): it counts, relocated or not. Without: such an operand, and
 //! any four bytes of data, or of code nobody decoded, at any alignment, but not of the resources,
-//! which hold offsets.
+//! which hold offsets, or of the names of C++ types (`type_names`), whose end reads as an address
+//! around 0x404000 ("a@@" and its zero: 0x404061).
 //! Four bytes across the fields of decoded instructions are no address the program uses, unless what
 //! was decoded is a table of pointers taken for code. **Known limit:** those don't count, as there are
 //! far more of the first kind, and each costs a second body. The log names the aligned ones
@@ -80,6 +81,29 @@ pub(crate) fn words_in(image: &[u8], range: Range<u32>) -> impl Iterator<Item = 
         let v = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
         range.contains(&v).then_some((at as u32, v))
     })
+}
+
+/// The names of types that MSVC's C++ keeps for `typeid` and `catch` in `image` within `data`, each up
+/// to its zero, and that included: ".?A", the kind (V a class, U a struct, T a union, W an enum) and
+/// the type, which ends in "@@".
+fn type_names(image: &[u8], data: &Range<u32>) -> Vec<Range<u32>> {
+    let Some(bytes) = image.get(data.start as usize..data.end as usize) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + 4 < bytes.len() {
+        let text = &bytes[at..];
+        let is = text.starts_with(b".?A") && matches!(text[3], b'V' | b'U' | b'T' | b'W');
+        let name = text[4..].iter().take_while(|c| c.is_ascii_graphic());
+        let len = if is { 4 + name.count() } else { 0 };
+        if is && text[4..len].ends_with(b"@@") && text.get(len) == Some(&0) {
+            let start = data.start + at as u32;
+            out.push(start..start + len as u32 + 1);
+        }
+        at += len.max(1);
+    }
+    out
 }
 
 /// The code address `i` makes a value of: any 32-bit immediate, whichever instruction carries
@@ -187,9 +211,12 @@ impl<'a> Traverse<'a> {
             let n = decoded.partition_point(|&(start, _)| start < at + 4);
             n > 0 && decoded[n - 1].1 > at
         };
+        let names: Vec<Range<u32>> = (m.initialized_data.iter())
+            .flat_map(|data| type_names(&self.mem.bytes, data))
+            .collect();
         words_in(&self.mem.bytes, range)
             .filter(|&(at, _)| in_code(at) == code && !label(at))
-            .filter(|(at, _)| !resources.contains(at))
+            .filter(|(at, _)| !resources.contains(at) && !names.iter().any(|n| n.contains(at)))
             .collect()
     }
 

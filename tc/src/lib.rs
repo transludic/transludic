@@ -86,6 +86,8 @@ pub struct WindowsModule {
     /// `code_memory` runs from the first section that has one of them to the last, so data
     /// sections that lie between two code sections are inside it (Module::is_code).
     pub data_in_code: Vec<std::ops::Range<u32>>,
+    /// What the file holds of the sections flagged as initialized data and not as code.
+    pub initialized_data: Vec<std::ops::Range<u32>>,
     /// Tables of pointers inside the code: each run of three or more relocated dwords that
     /// follow one another 4 bytes apart, in address order (pointer_runs). An instruction has
     /// at most two 4-byte address fields (a displacement and an immediate, as in c7 05 disp32

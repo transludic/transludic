@@ -185,6 +185,7 @@ fn load_pe(
     mem.write_bytes(image_base, &buf[..0x1000.min(buf.len())]);
     let mut code_range = None;
     let mut data_sections = Vec::new();
+    let mut initialized_data = Vec::new();
     let mut writable = Vec::new();
     for (sec, file_range) in f.sections.iter().zip(file_ranges) {
         let addr = image_base + sec.VirtualAddress;
@@ -214,6 +215,9 @@ fn load_pe(
             }
         } else {
             data_sections.push(addr..addr + size);
+            if flags.contains(IMAGE_SCN::INITIALIZED_DATA) {
+                initialized_data.push(addr..addr + file_size);
+            }
         }
     }
 
@@ -400,6 +404,7 @@ fn load_pe(
         entry_point: image_base + f.opt_header.AddressOfEntryPoint,
         code_memory: code_range.unwrap(),
         data_in_code: data_sections,
+        initialized_data,
         pointer_tables,
         reloc_dir,
         // The loader maps one page for them ("exe header" above).
