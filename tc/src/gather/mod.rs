@@ -745,6 +745,8 @@ impl<'a> Traverse<'a> {
             self.drain();
             self.split_at_continuations();
             self.split_after_steps();
+            // A jump decoded again, its block being split, has only a bound to be looked at.
+            self.resolve_cross_block_bounds();
         }
     }
 

@@ -648,6 +648,47 @@ fn a_writable_table_with_a_known_index_may_have_other_cases() {
     }
 }
 
+/// A table's case that is found only when the index's bound is known (the entry before it is no
+/// code) has a jump of its own through a table the program can write to. That jump may have other
+/// cases too, and what the table holds counts as entered from anywhere.
+#[test]
+fn a_jump_found_with_a_table_s_bound_may_have_other_cases() {
+    let table: Vec<u8> = [0x1040u32, 0x1200, 0x1060, 0x1040]
+        .iter()
+        .flat_map(|t| t.to_le_bytes())
+        .collect();
+    // 1000: and eax, 3; test ebx, ebx; jz 1008
+    // 1007: nop
+    // 1008: nop; jmp [eax*4 + 0x1100]
+    let first = [
+        0x83, 0xe0, 3, 0x85, 0xdb, 0x74, 1, 0x90, 0x90, 0xff, 0x24, 0x85, 0, 0x11, 0, 0,
+    ];
+    // 1060: cmp ecx, 1; ja 106c
+    // 1065: jmp [ecx*4 + 0x5000]
+    // 106c: ret
+    let second = [
+        0x83, 0xf9, 1, 0x77, 7, 0xff, 0x24, 0x8d, 0, 0x50, 0, 0, 0xc3,
+    ];
+    let mut state = module(
+        0x1000..0x3000,
+        &[
+            (0x1000, &first),
+            (0x1040, &[0xf8, 0xc3]),
+            (0x1050, &[0xf8, 0xc3]),
+            (0x1058, &[0xf9, 0xc3]),
+            (0x1060, &second),
+            (0x1100, &table),
+        ],
+    );
+    state.mem.reserve(".data".into(), 0x5000, 0x1000);
+    (state.mem).write_bytes(0x5000, &[0x50, 0x10, 0, 0, 0x58, 0x10, 0, 0]);
+    windows(&mut state).writable.push(0x5000..0x6000);
+    let (state, _) = discover(state, &[0x1000], &[]);
+    assert!(state.blocks.contains_key(&0x1065), "the case was not found");
+    assert!(state.incomplete_jumps.contains(&0x1065));
+    assert!(state.taken.contains(&0x1050) && state.taken.contains(&0x1058));
+}
+
 /// Whether discovery finds that the jump at `jmp` has no other cases than its table's.
 fn whole(state: State, jmp: u32) -> bool {
     let (state, _) = discover(state, &[0x1000], &[]);
