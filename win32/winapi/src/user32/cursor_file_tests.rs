@@ -198,3 +198,34 @@ fn load_cursor_from_file_wine_cases() {
         },
     );
 }
+
+/// Wine run smaller.c: CopyIcon of a cursor from a file is a cursor of its own; it can be set,
+/// and stays when the original is destroyed. (There the destroyed one can't be copied any more,
+/// error 1402; DestroyCursor here frees no cursor from a file, which its faked line says.)
+#[test]
+fn a_file_cursor_can_be_copied() {
+    in_own_process(
+        concat!(module_path!(), "::a_file_cursor_can_be_copied"),
+        || {
+            let dir = std::env::temp_dir().join(format!("curfile-copy-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::env::set_current_dir(&dir).unwrap();
+            let mut ctx = context_of(0x20_0000);
+            let ctx = &mut ctx;
+            crate::kernel32::init_state(0, 0..0);
+            std::fs::write("good.cur", cur()).unwrap();
+            crate::guest::write_bytes(&mut ctx.memory, NAME, b"good.cur\0");
+            let original = LoadCursorFromFileA(ctx, NAME);
+            assert_ne!(original, 0);
+            let copy = CopyIcon(ctx, original);
+            assert!(copy != 0 && copy != original);
+            assert_eq!(DestroyCursor(ctx, original), 1);
+            SetCursor(ctx, copy);
+            assert_eq!(GetCursor(ctx), copy);
+            assert_ne!(CopyIcon(ctx, copy), 0);
+            SetCursor(ctx, 0);
+            assert_eq!(DestroyCursor(ctx, copy), 1);
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}

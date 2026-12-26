@@ -20,8 +20,8 @@
 #![allow(non_snake_case, unused_variables)]
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
-use std::sync::Mutex;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::{Arc, Mutex};
 
 use runtime::Context;
 
@@ -1499,8 +1499,9 @@ pub fn GetTempFileNameW(
 
 // --- file mappings --------------------------------------------------------------------------
 
-/// A file mapping: views are copies of the file, read when mapped (writes to a view aren't
-/// written back). A mapping backed by the paging file (CreateFileMapping of
+/// A file mapping: views are copies of the file, read when mapped (FlushViewOfFile writes a
+/// writable view's changes back, and the file's other writable views are given what it and
+/// WriteFile write: `show_in_views`). A mapping backed by the paging file (CreateFileMapping of
 /// INVALID_HANDLE_VALUE: shared memory) is guest memory allocated once, `memory`, which every
 /// view shows: there is one process, so all its views are the same bytes.
 pub struct FileMapping {
@@ -1688,6 +1689,27 @@ pub(super) fn view_of(addr: u32) -> Option<(u32, u32, u32)> {
 
 /// File paths of live file-backed mapped views: `(view_addr, len, path)`.
 static VIEW_PATHS: Mutex<Vec<(u32, u32, String)>> = Mutex::new(Vec::new());
+
+/// Where a live file-backed view's bytes came from, for FlushViewOfFile to write them back.
+#[derive(Clone)]
+struct ViewBacking {
+    view_addr: u32,
+    /// The bytes of the view read from the file (from `view_addr`).
+    file_len: u32,
+    /// The mapping's file handle, written through while it is still that file.
+    file_handle: HANDLE,
+    file_offset: u64,
+    /// Mapped PAGE_READWRITE or PAGE_EXECUTE_READWRITE (not write-copy, not an image).
+    writable: bool,
+    /// The file's host path, reopened once the handle is closed.
+    host_path: Option<std::path::PathBuf>,
+    /// A writable view's `file_len` bytes as they were read from the file or last written to it:
+    /// what differs from them in the view is what the program changed. Empty for other views.
+    /// Locked before the kernel32 state, never the other way round.
+    clean: Arc<Mutex<Vec<u8>>>,
+}
+
+static VIEW_BACKINGS: Mutex<Vec<ViewBacking>> = Mutex::new(Vec::new());
 
 /// The host/Windows file path backing a file-mapped view covering `addr`, if any.
 pub(super) fn mapped_view_path(addr: u32) -> Option<String> {
@@ -2022,11 +2044,6 @@ fn create_file_mapping(
     } else {
         None
     };
-    if flProtect & 0x0e != 0 {
-        log::warn!(
-            "CreateFileMappingA: protect {flProtect:#x}: writes to views aren't written back"
-        );
-    }
     let h = k.objects.add(Object::FileMapping(FileMapping {
         file: hFile,
         size,
@@ -2238,8 +2255,10 @@ fn map_view_internal(
         read_file_at(file, offset, buf);
     }
     let _ = file.seek(SeekFrom::Start(pos));
-    let view_path =
-        super::file::handle_path(file_h.to_raw()).map(|p| p.to_string_lossy().into_owned());
+    let view_prot = view_protection(dwDesiredAccess);
+    let writable = !image && matches!(view_prot, 0x04 | 0x40);
+    let host_path = super::file::handle_path(file_h.to_raw());
+    let view_path = host_path.as_ref().map(|p| p.to_string_lossy().into_owned());
     super::k32file3::view_mapped(hFileMappingObject.to_raw(), addr);
     drop(k);
     let mapped_len = runtime::round_to_page(alloc_len);
@@ -2250,17 +2269,86 @@ fn map_view_internal(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((addr, view_len, path));
     }
+    VIEW_BACKINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(ViewBacking {
+            view_addr: addr,
+            file_len: len,
+            file_handle: file_h,
+            file_offset: offset,
+            writable,
+            host_path,
+            // (map_view fills it, without the kernel32 lock.)
+            clean: Default::default(),
+        });
     VIEWS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push((
-            addr,
-            view_len,
-            desc,
-            view_protection(dwDesiredAccess),
-            image,
-        ));
+        .push((addr, view_len, desc, view_prot, image));
     (addr, mapped_len)
+}
+
+/// A copy of `bytes`, None when the host has no memory for it.
+fn copy_of(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(bytes.len()).ok()?;
+    copy.extend_from_slice(bytes);
+    Some(copy)
+}
+
+/// A view (its address and length, 0 if it can't be made), and for a writable view of a file the
+/// bytes that its changes are found by. The error is ERROR_NOT_ENOUGH_MEMORY when the host has no
+/// memory for those (Microsoft, MapViewOfFile: NULL, and GetLastError has the reason).
+fn map_view(
+    ctx: &mut Context,
+    mapping: HANDLE,
+    access: u32,
+    offset: u64,
+    size: u32,
+    base: Option<u32>,
+) -> (u32, u32) {
+    let made = map_view_internal(ctx, mapping, access, offset, size, base);
+    let backing = VIEW_BACKINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|b| made.0 != 0 && b.view_addr == made.0 && b.writable)
+        .cloned();
+    let Some(backing) = backing else {
+        return made;
+    };
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "MapViewOfFile: a writable view of a file is a copy, and only FlushViewOfFile writes its changes to the file (not UnmapViewOfFile, nor the program's end)"
+    );
+    if !remember_clean(&ctx.memory, &backing) {
+        UnmapViewOfFile(ctx, made.0);
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return (0, 0);
+    }
+    made
+}
+
+/// Gives a new view its `clean` bytes if it has none yet; false when the host has no memory for
+/// them. Not to be called with the kernel32 state locked.
+fn remember_clean(mem: &runtime::Memory, backing: &ViewBacking) -> bool {
+    let mut clean = backing
+        .clean
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !clean.is_empty() {
+        return true;
+    }
+    let bytes = crate::guest::bytes(mem, backing.view_addr, backing.file_len as usize);
+    match bytes.and_then(copy_of) {
+        Some(copy) => {
+            *clean = copy;
+            true
+        }
+        None => false,
+    }
 }
 
 // Wine: dlls/kernelbase/memory.c MapViewOfFile (MapViewOfFileEx, NtMapViewOfSection)
@@ -2274,7 +2362,7 @@ pub fn MapViewOfFile(
     dwNumberOfBytesToMap: u32,
 ) -> u32 {
     let offset = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
-    map_view_internal(
+    map_view(
         ctx,
         hFileMappingObject,
         dwDesiredAccess,
@@ -2301,7 +2389,7 @@ pub fn MapViewOfFileEx(
         return 0;
     }
     let offset = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
-    map_view_internal(
+    map_view(
         ctx,
         hFileMappingObject,
         dwDesiredAccess,
@@ -2318,7 +2406,7 @@ pub fn MapViewOfFileEx(
 /// from VirtualAlloc, an address inside it, 0xdeadbeef). A view of shared memory lets go of
 /// its hold on the memory; its last holder unmaps it.
 #[win32_derive::dllexport]
-pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
+pub fn UnmapViewOfFile(ctx: &mut Context, lpBaseAddress: u32) -> bool {
     const ERROR_INVALID_ADDRESS: u32 = 487;
     let a = lpBaseAddress;
     let mut views = VIEWS
@@ -2334,6 +2422,28 @@ pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|&(v, _, _)| v != addr);
+        let gone: Vec<ViewBacking> = {
+            let mut backings = VIEW_BACKINGS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (gone, kept) = std::mem::take(&mut *backings)
+                .into_iter()
+                .partition(|b| b.view_addr == addr);
+            *backings = kept;
+            gone
+        };
+        // Microsoft, UnmapViewOfFile: modified pages are written "lazily" after the unmapping.
+        let changed = gone
+            .iter()
+            .filter(|b| b.writable && forget_clean(&ctx.memory, b))
+            .count();
+        if changed != 0 {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "UnmapViewOfFile: changes to a file view that FlushViewOfFile didn't write are dropped"
+            );
+        }
         super::k32file3::view_unmapped(addr);
         // A view's VirtualProtect ends with it (issue 1515).
         super::system::forget_protections(addr, len);
@@ -2362,6 +2472,270 @@ pub fn UnmapViewOfFile(_ctx: &mut Context, lpBaseAddress: u32) -> bool {
     let len = base.wrapping_add(size_of(base)).wrapping_sub(view);
     super::system::forget_protections(view, len);
     shared_release(base)
+}
+
+/// Drops the `clean` bytes of a view that is being unmapped, so that nothing is written to its
+/// memory any more (`show_in_views`). Whether it has changes that were never written to its file.
+fn forget_clean(mem: &runtime::Memory, backing: &ViewBacking) -> bool {
+    let mut clean = backing
+        .clean
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clean = std::mem::take(&mut *clean);
+    crate::guest::bytes(mem, backing.view_addr, clean.len()).is_some_and(|now| now != &clean[..])
+}
+
+/// Whether a file has a writable view: whether `show_in_views` has anything to do.
+pub(super) fn has_writable_views() -> bool {
+    VIEW_BACKINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|b| b.writable)
+}
+
+/// The writable views of the file `path`.
+fn writable_views(path: &std::path::Path) -> Vec<ViewBacking> {
+    VIEW_BACKINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|b| b.writable && b.host_path.as_deref() == Some(path))
+        .cloned()
+        .collect()
+}
+
+/// WriteFile just wrote the `len` bytes at guest address `from` to the file `path` at `offset`:
+/// its writable views show them, whatever the program had there (Wine run flushview.c: "view shows
+/// WriteFile's data"). Not to be called with the kernel32 state locked.
+pub(super) fn show_in_views(
+    mem: &mut runtime::Memory,
+    path: &std::path::Path,
+    offset: u64,
+    (from, len): (u32, u32),
+) {
+    for view in writable_views(path) {
+        show_in_view(mem, &view, offset, (from, len), true);
+    }
+}
+
+/// Makes a view of a file show the `len` bytes at guest address `from`, just written to that file
+/// at `offset`. What the program changed in the view and hasn't flushed is replaced as well if
+/// `newest`, and else kept, to be written by the view's flush.
+fn show_in_view(
+    mem: &mut runtime::Memory,
+    view: &ViewBacking,
+    offset: u64,
+    (from, len): (u32, u32),
+    newest: bool,
+) {
+    // The part of the write that is in the view, as positions in the file.
+    let first = offset.max(view.file_offset);
+    let last = offset
+        .saturating_add(u64::from(len))
+        .min(view.file_offset.saturating_add(u64::from(view.file_len)));
+    let count = last.saturating_sub(first) as usize;
+    if count == 0 {
+        return;
+    }
+    let source = from.wrapping_add(first.saturating_sub(offset) as u32);
+    let at = first.saturating_sub(view.file_offset) as u32;
+    let Some(new) = crate::guest::bytes(mem, source, count).and_then(copy_of) else {
+        log::warn!("a view of a file misses {count} bytes just written: no memory to copy them");
+        return;
+    };
+    let mut clean = view
+        .clean
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clean = clean.get_mut(at as usize..(at as usize).saturating_add(count));
+    let shown = crate::guest::bytes_mut(mem, view.view_addr.wrapping_add(at), count);
+    // (No clean bytes: the view was unmapped in the meantime.)
+    if let (Some(clean), Some(shown)) = (clean, shown) {
+        for ((new, clean), shown) in new.iter().zip(clean).zip(shown) {
+            if newest || *shown == *clean {
+                *shown = *new;
+            }
+            *clean = *new;
+        }
+    }
+}
+
+/// The runs of bytes in which `now` differs from `then`, as `(start, end)` indexes.
+fn changed_runs(now: &[u8], then: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (i, _) in now
+        .iter()
+        .zip(then)
+        .enumerate()
+        .filter(|(_, (n, t))| n != t)
+    {
+        match runs.last_mut() {
+            Some((_, end)) if *end == i => *end = i.saturating_add(1),
+            _ => runs.push((i, i.saturating_add(1))),
+        }
+    }
+    runs
+}
+
+/// Write what the program changed in guest bytes `[start, end)` of a writable file view to the
+/// file: the bytes that differ from what was read or last written, as far as the file reaches (a
+/// view never extends its file). The view's handle is written through while it names the file the
+/// view was mapped from (its file position is kept); if that handle is closed, or can't write
+/// (the program opened the file again), the file is reopened by its host path. The bytes written,
+/// as `(start, end)` counted from `start`.
+fn flush_file_view_range(
+    mem: &runtime::Memory,
+    backing: &ViewBacking,
+    start: u32,
+    end: u32,
+) -> std::io::Result<Vec<(usize, usize)>> {
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "view out of range");
+    let first = start.checked_sub(backing.view_addr).ok_or_else(invalid)?;
+    let len = end.checked_sub(start).ok_or_else(invalid)? as usize;
+    let file_pos = backing
+        .file_offset
+        .checked_add(u64::from(first))
+        .ok_or_else(invalid)?;
+    let first = first as usize;
+    let mut clean = backing
+        .clean
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let clean = first
+        .checked_add(len)
+        .and_then(|last| clean.get_mut(first..last))
+        .ok_or_else(invalid)?;
+    let now = crate::guest::bytes(mem, start, len).ok_or_else(invalid)?;
+    let now = copy_of(now).ok_or(std::io::ErrorKind::OutOfMemory)?;
+    let runs = changed_runs(&now, clean);
+    if runs.is_empty() {
+        return Ok(runs);
+    }
+    let mut write_to = |file: &mut host::fs::File| -> std::io::Result<Vec<(usize, usize)>> {
+        let in_file = file.seek(SeekFrom::End(0))?.saturating_sub(file_pos);
+        let in_file = usize::try_from(in_file).unwrap_or(usize::MAX);
+        let mut written = Vec::new();
+        for &(from, to) in &runs {
+            let to = to.min(in_file);
+            let (Some(new), Some(old)) = (now.get(from..to), clean.get_mut(from..to)) else {
+                break; // Past the file's end, as are the runs after it.
+            };
+            file.seek(SeekFrom::Start(file_pos.saturating_add(from as u64)))?;
+            file.write_all(new)?;
+            for (old, &new) in old.iter_mut().zip(new) {
+                *old = new;
+            }
+            written.push((from, to));
+        }
+        file.flush()?;
+        Ok(written)
+    };
+    {
+        let mut k = lock();
+        let same_file = super::file::handle_path(backing.file_handle.to_raw())
+            .is_some_and(|p| backing.host_path.as_ref() == Some(&p));
+        if same_file && let Some(Object::File(file)) = k.objects.get_mut(backing.file_handle) {
+            let saved = file.stream_position();
+            let written = write_to(file);
+            if let Ok(pos) = saved {
+                let _ = file.seek(SeekFrom::Start(pos));
+            }
+            if written.is_ok() {
+                return written;
+            }
+        }
+    }
+    let path = backing.host_path.as_ref().ok_or_else(invalid)?;
+    write_to(&mut host::fs::OpenOptions::new().write(true).open(path)?)
+}
+
+/// FlushViewOfFile. Wine: NtFlushVirtualMemory rounds the address down to a page and needs
+/// `[address, address + size)` inside one view (else STATUS_INVALID_PARAMETER,
+/// ERROR_INVALID_PARAMETER); size 0 is the rest of the view. Any view or VirtualAlloc
+/// reservation flushes (kernelbase turns msync's STATUS_NOT_MAPPED_DATA into success). Pages are
+/// the guest's 4 KiB pages, whatever the host's page size.
+///
+/// Views here are copies of the file (map_view_internal), so what the program changed in the
+/// range is written to the file, and nothing else: Microsoft, FlushViewOfFile ("Dirty pages are
+/// those whose contents have changed since the file view was mapped"); tests_flush_view.rs. The
+/// file's other writable views get it, too (Wine run kernel32_view_set_back.c,
+/// testdata/view_set_back.wine.txt).
+// provenance: wine-informed dlls/kernelbase/memory.c FlushViewOfFile
+// Wine: dlls/kernelbase/memory.c FlushViewOfFile; dlls/ntdll/unix/virtual.c NtFlushVirtualMemory
+#[win32_derive::dllexport]
+pub fn FlushViewOfFile(ctx: &mut Context, lpBaseAddress: u32, dwNumberOfBytesToFlush: u32) -> bool {
+    const ERROR_WRITE_FAULT: u32 = 29;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const GUEST_PAGE: u64 = 0x1000;
+    let addr = lpBaseAddress & 0xffff_f000;
+    // u64: a range past 4 GiB is no view's.
+    let req_end = u64::from(addr).saturating_add(u64::from(dwNumberOfBytesToFlush));
+    let view = view_of(addr)
+        .map(|(v, len, _)| {
+            (
+                v,
+                u64::from(v).saturating_add(u64::from(runtime::round_to_page(len.max(1)))),
+            )
+        })
+        .or_else(|| {
+            super::vprot::reservation(addr)
+                .map(|(base, len)| (base, u64::from(base).saturating_add(len)))
+        });
+    let Some((view_addr, view_end)) = view else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    };
+    if req_end > view_end {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let backing = VIEW_BACKINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|b| b.view_addr == view_addr)
+        .cloned();
+    let Some(b) = backing.filter(|b| b.writable) else {
+        return true;
+    };
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "FlushViewOfFile: file views are copies, so ReadFile and other views don't see a view's changes before its flush, and a read-only view shows nothing written after it was mapped; only the bytes changed in the view are written"
+    );
+    let flush_end = if dwNumberOfBytesToFlush == 0 {
+        view_end
+    } else {
+        req_end.saturating_add(GUEST_PAGE - 1) & !(GUEST_PAGE - 1)
+    };
+    let file_end = u64::from(b.view_addr).saturating_add(u64::from(b.file_len));
+    let start = addr.max(b.view_addr);
+    let end = u32::try_from(flush_end.min(file_end)).unwrap_or(u32::MAX);
+    if end <= start {
+        return true;
+    }
+    let Ok(written) = flush_file_view_range(&ctx.memory, &b, start, end) else {
+        set_last_error(ERROR_WRITE_FAULT);
+        return false;
+    };
+    let Some(path) = b.host_path.as_deref() else {
+        return true;
+    };
+    let mut others = writable_views(path);
+    others.retain(|view| view.view_addr != b.view_addr);
+    for view in &others {
+        for &(from, to) in &written {
+            // (Offsets in a view, which is in guest memory: they fit.)
+            let (from, len) = (from as u32, to.saturating_sub(from) as u32);
+            let at = start.wrapping_add(from);
+            let offset = b
+                .file_offset
+                .saturating_add(u64::from(at.wrapping_sub(b.view_addr)));
+            show_in_view(&mut ctx.memory, view, offset, (at, len), false);
+        }
+    }
+    true
 }
 
 fn read_u16_le(d: &[u8], at: usize) -> Option<u16> {
@@ -2712,7 +3086,7 @@ pub(crate) fn nt_map_view_of_section(
     };
 
     let prev_err = super::last_error();
-    let (addr, mapped_len) = map_view_internal(
+    let (addr, mapped_len) = map_view(
         ctx,
         section,
         desired_access,

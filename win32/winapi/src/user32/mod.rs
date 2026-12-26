@@ -24,6 +24,8 @@ mod tests_dce;
 mod tests_dce_layout;
 #[cfg(test)]
 mod tests_dce_review;
+#[cfg(test)]
+mod tests_file_cursor_use;
 pub use dce::*;
 mod dde;
 mod dialog;
@@ -38,6 +40,7 @@ mod edit;
 mod extra;
 mod frame_control;
 pub(crate) mod fullscreen;
+pub mod gamma;
 #[cfg(test)]
 mod host_focus_tests;
 mod mfc;
@@ -49,6 +52,12 @@ mod tests_controls_review;
 mod tests_edit;
 #[cfg(test)]
 mod tests_fullscreen;
+#[cfg(test)]
+mod tests_gamma_objects;
+#[cfg(test)]
+mod tests_gamma_owners;
+#[cfg(test)]
+mod tests_gamma_ramp;
 #[cfg(test)]
 mod tests_registry_mode;
 #[cfg(test)]
@@ -171,6 +180,8 @@ mod tests_display_c17;
 mod tests_display_fixes;
 #[cfg(test)]
 mod tests_enum_display_settings;
+#[cfg(test)]
+mod tests_flash_invert_wait;
 #[cfg(test)]
 mod tests_foreground_lock;
 #[cfg(test)]
@@ -396,9 +407,15 @@ mod tests_char_buff;
 #[cfg(test)]
 mod tests_civ4_user32;
 #[cfg(test)]
+mod tests_class_extra;
+#[cfg(test)]
 mod tests_clipboard_destroy_c18;
 #[cfg(test)]
 mod tests_clipboard_extra;
+#[cfg(test)]
+mod tests_close_window;
+#[cfg(test)]
+mod tests_copy_icon;
 #[cfg(test)]
 mod tests_copy_icon_c16;
 #[cfg(test)]

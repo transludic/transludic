@@ -17,23 +17,22 @@ pub fn Rectangle(
     right: i32,
     bottom: i32,
 ) -> bool {
-    let (rect, rotated_corners, bmp, pen_handle, pen_color, bk, rop2) = {
+    let (rect, corners, bmp, pen_handle, pen_color, bk, rop2, mapping) = {
         let gdi = gdi32::lock();
         let Some(dc) = gdi.dcs.get(hdc) else {
             return false;
         };
-        // Wine: dibdrv/graphics.c dibdrv_Rectangle: under GM_ADVANCED the four corners go to
-        // dibdrv_PolyPolygon (lp_to_dp, no RTL correction), whose outline includes its right
-        // and bottom edges (add_pen_lines_bounds: each point's pixel).
-        let (rect, rotated_corners) = if dc.mapping.graphics_mode == super::mapping::GM_ADVANCED {
+        // In GM_ADVANCED the four corners are mapped one by one and joined as they come, the right
+        // and bottom ones with the others: Microsoft's SetGraphicsMode ("required if applications want
+        // to draw rectangles that are lower-right inclusive") and a run of Wine 12.0-rc1
+        // (testdata/pen_pictures.wine.txt "rectangles in GM_ADVANCED").
+        let (rect, corners) = if dc.mapping.graphics_mode == super::mapping::GM_ADVANCED {
             let corners = [(left, top), (right, top), (right, bottom), (left, bottom)]
                 .map(|(x, y)| dc.mapping.lp_to_dp(crate::POINT { x, y }));
             let xs = corners.map(|p| p.x);
             let ys = corners.map(|p| p.y);
             let min = |v: [i32; 4]| v.into_iter().min().unwrap_or(0);
             let max = |v: [i32; 4]| v.into_iter().max().unwrap_or(0);
-            let rotated =
-                (dc.mapping.world.m12 != 0.0 || dc.mapping.world.m21 != 0.0).then_some(corners);
             (
                 crate::RECT {
                     left: min(xs),
@@ -41,7 +40,7 @@ pub fn Rectangle(
                     right: max(xs).saturating_add(1),
                     bottom: max(ys).saturating_add(1),
                 },
-                rotated,
+                Some(corners),
             )
         } else {
             // Wine: dibdrv/graphics.c get_device_rect (lp_to_dp, then put in order; with
@@ -67,19 +66,33 @@ pub fn Rectangle(
         };
         (
             rect,
-            rotated_corners,
+            corners,
             dc.bitmap().clone(),
             dc.pen.0,
             dc.pen.1.0.as_win32(),
             dc.bk_color,
             dc.rop2(),
+            dc.mapping,
         )
     };
     if rect.left == rect.right || rect.top == rect.bottom {
         return true;
     }
+    let log = (!pen_handle.is_null())
+        .then(|| super::pen::logpen_of(pen_handle))
+        .flatten();
+    // A wide, dashed, hatched or patterned pen: stroke.rs draws with it, and it marks more.
+    let other_pen = log
+        .as_ref()
+        .filter(|log| !super::stroke::is_plain(log, &mapping));
+    let marked = match other_pen {
+        Some(log) => gdi32::lock().dcs.get(hdc).map_or(rect, |dc| {
+            super::stroke::pen_box(dc, log, rect, corners.is_some())
+        }),
+        None => rect,
+    };
     // Wine: dibdrv_Rectangle adds the rectangle to the DC's bounds (add_clipped_bounds).
-    super::bounds::add_clipped_bounds(hdc, rect);
+    super::bounds::add_clipped_bounds(hdc, marked);
     if bmp.pixels == 0 {
         crate::faked::faked!(
             "gdi32",
@@ -87,103 +100,25 @@ pub fn Rectangle(
         );
         return true;
     }
-    let (is_null_pen, alternate, pen_color) = if pen_handle.is_null() {
-        (false, false, pen_color)
-    } else if let Some(log) = super::pen::logpen_of(pen_handle) {
-        let style = log.style & super::pen::PS_STYLE_MASK;
-        let is_null = style == super::pen::PS_NULL;
-        let alternate = style == super::pen::PS_ALTERNATE;
-        if !is_null
-            && !alternate
-            && (log.width > 1 || (style != super::pen::PS_SOLID && style != 6))
-        {
-            crate::faked::faked!(
-                "gdi32",
-                "Rectangle with wide or styled pen: drawn as 1-pixel solid outline"
-            );
-        }
-        (is_null, alternate, log.color)
-    } else {
-        (false, false, pen_color)
-    };
-    if let Some([c0, c1, c2, c3]) = rotated_corners {
-        // Wine: dibdrv_Rectangle under rotated/sheared GM_ADVANCED draws the 4-sided polygon.
-        let edges = [(c0, c1), (c1, c2), (c2, c3), (c3, c0)];
-        let y_start = i64::from(rect.top).max(0);
-        let y_end = i64::from(rect.bottom).min(i64::from(bmp.height));
-        for y in y_start..y_end {
-            let mut xs = Vec::with_capacity(4);
-            for (a, b) in edges {
-                let (ay, by) = (i64::from(a.y), i64::from(b.y));
-                if (ay <= y && y < by) || (by <= y && y < ay) {
-                    let dy = by.saturating_sub(ay);
-                    if dy != 0 {
-                        let x = f64::from(a.x)
-                            + (y.saturating_sub(ay) as f64) * (f64::from(b.x) - f64::from(a.x))
-                                / (dy as f64);
-                        if x.is_finite() {
-                            xs.push(x.round() as i32);
-                        }
-                    }
-                }
-            }
-            xs.sort_unstable();
-            if let Ok(yi) = i32::try_from(y) {
-                for span in xs.chunks_exact(2) {
-                    if let (Some(&x0), Some(&x1)) = (span.first(), span.get(1))
-                        && x0 < x1
-                    {
-                        super::fill::fill_rect(
-                            &mut ctx.memory,
-                            hdc,
-                            (x0, yi, x1, yi.saturating_add(1)),
-                            rop2,
-                        );
-                    }
-                }
-            }
-        }
-        if is_null_pen || rop2 == super::fill::R2_NOP {
+    let style = log
+        .as_ref()
+        .map(|log| log.style & super::pen::PS_STYLE_MASK);
+    let is_null_pen = style == Some(super::pen::PS_NULL);
+    let alternate = style == Some(super::pen::PS_ALTERNATE);
+    let pen_color = log.as_ref().map_or(pen_color, |log| log.color);
+    let across = rect.right.wrapping_sub(rect.left);
+    let down = rect.bottom.wrapping_sub(rect.top);
+    if let Some(corners) = &corners {
+        // Turned or sheared, or flat: a flat one's outline runs there and back, and a point has
+        // none.
+        let turned = mapping.world.m12 != 0.0 || mapping.world.m21 != 0.0;
+        if other_pen.is_some() || turned || alternate || across == 1 || down == 1 {
+            super::stroke::rectangle_corners(&mut ctx.memory, hdc, corners);
             return true;
         }
-        let pixel = if matches!(
-            rop2,
-            super::fill::R2_BLACK | super::fill::R2_NOT | super::fill::R2_WHITE
-        ) {
-            Some(0)
-        } else {
-            super::fill::pixel_color(hdc, &bmp, pen_color, bk, true)
-        };
-        let Some(pixel) = pixel else {
-            crate::faked::faked!(
-                "gdi32",
-                "Rectangle pen outline into a bitmap of 8 bits or fewer without a colour table: nothing drawn"
-            );
-            return true;
-        };
-        let (and, xor) = super::fill::rop2_masks(rop2, pixel);
-        let clip = super::draw_clip::DrawClip::of(hdc);
-        let mut phase = 0u64;
-        for (a, b) in edges {
-            super::shapes::stroke_segment(
-                &mut ctx.memory,
-                &bmp,
-                &clip,
-                a,
-                b,
-                and,
-                xor,
-                alternate,
-                &mut phase,
-            );
-        }
+    } else if other_pen.is_some() || alternate || across == 1 && down == 1 && !is_null_pen {
+        super::stroke::rectangle(&mut ctx.memory, hdc, rect);
         return true;
-    }
-    if alternate {
-        crate::faked::faked!(
-            "gdi32",
-            "Rectangle with PS_ALTERNATE pen: drawn as solid outline"
-        );
     }
     let (x0, y0) = (rect.left, rect.top);
     let (x1, y1) = (rect.right.saturating_sub(1), rect.bottom.saturating_sub(1));
@@ -196,8 +131,14 @@ pub fn Rectangle(
         return true;
     }
     let (ix0, iy0) = (x0.saturating_add(1), y0.saturating_add(1));
-    if ix0 < x1 && iy0 < y1 {
-        super::fill::fill_rect(&mut ctx.memory, hdc, (ix0, iy0, x1, y1), rop2);
+    // GM_ADVANCED's polygon is filled under its left and top edges as well (recorded).
+    let inside = if corners.is_some() {
+        (x0, y0, x1, y1)
+    } else {
+        (ix0, iy0, x1, y1)
+    };
+    if inside.0 < x1 && inside.1 < y1 {
+        super::fill::fill_rect(&mut ctx.memory, hdc, inside, rop2);
     }
     if rop2 == super::fill::R2_NOP {
         return true;

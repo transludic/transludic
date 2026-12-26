@@ -7,12 +7,24 @@ pub use imagelist::*;
 mod propsheet;
 pub use propsheet::*;
 
-/// InitCommonControls, imported by ordinal: nothing to register.
+/// InitCommonControls, imported by ordinal.
+// Wine: dlls/comctl32/comctl32.spec InitCommonControls (ordinal 17)
+// provenance: clean (calls InitCommonControls)
 #[win32_derive::dllexport]
-pub fn ordinal17(_ctx: &mut Context) {}
+pub fn ordinal17(ctx: &mut Context) {
+    InitCommonControls(ctx)
+}
 
+/// InitCommonControls: registers nothing (user32's wnd.rs makes the classes on first use).
+// Header: commctrl.h InitCommonControls
 #[win32_derive::dllexport]
-pub fn InitCommonControls(_ctx: &mut Context) {}
+pub fn InitCommonControls(_ctx: &mut Context) {
+    crate::faked::faked!(
+        kind: "ignores",
+        "comctl32",
+        "InitCommonControls: registers nothing; user32 makes a common control's class when a window first uses it, most of them without the control's own drawing and messages"
+    );
+}
 
 /// ImageList_Destroy: TRUE for a live handle created by `ImageList_Create`/`Duplicate`/`Merge`,
 /// FALSE for NULL or a handle that isn't an image list (Wine's `is_valid`).
@@ -30,8 +42,20 @@ pub fn ImageList_Destroy(_ctx: &mut Context, himl: u32) -> bool {
 }
 
 #[cfg(test)]
+#[path = "comctl32/tests_init_common_controls.rs"]
+mod tests_init_common_controls;
+
+#[cfg(test)]
 #[path = "comctl32/tests_imagelist_propsheet.rs"]
 mod tests_imagelist_propsheet;
+
+#[cfg(test)]
+#[path = "comctl32/tests_imagelist_extra.rs"]
+mod tests_imagelist_extra;
+
+#[cfg(test)]
+#[path = "comctl32/tests_drag_colour.rs"]
+mod tests_drag_colour;
 
 #[cfg(test)]
 mod tests {

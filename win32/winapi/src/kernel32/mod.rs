@@ -271,6 +271,8 @@ mod tests_find_altname;
 #[cfg(test)]
 mod tests_find_file_times;
 #[cfg(test)]
+mod tests_flush_view;
+#[cfg(test)]
 mod tests_format_eaten;
 #[cfg(test)]
 mod tests_format_sysmsg;
@@ -452,6 +454,10 @@ mod tests_unc_short;
 mod tests_valloc_fileview;
 #[cfg(test)]
 mod tests_veh;
+#[cfg(test)]
+mod tests_view_set_back;
+#[cfg(test)]
+mod tests_view_sizes;
 #[cfg(test)]
 mod tests_virtual_views;
 #[cfg(test)]

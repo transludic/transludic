@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 
 mod frameclock;
 pub mod fs;
+mod gamma;
 #[cfg(not(target_family = "wasm"))]
 pub mod refresh;
 #[cfg(any(target_family = "wasm", test))]
@@ -26,6 +27,7 @@ pub use single_thread::SingleThreader;
 #[cfg(target_family = "wasm")]
 mod wasm;
 pub use frameclock::{FrameTimes, frame_busy_ms, frame_times};
+pub use gamma::{Lut, Ramp};
 #[cfg(target_family = "wasm")]
 pub use wasm::*;
 

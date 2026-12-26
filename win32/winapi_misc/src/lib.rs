@@ -58,5 +58,6 @@ pub mod winspool;
 pub mod wintrust;
 pub mod wmvcore;
 pub mod wnaspi32;
+pub mod wtsapi32;
 pub mod x3daudio1_1;
 pub mod xinput1_3;

@@ -28,8 +28,8 @@ pub struct Brush(pub COLORREF);
 pub struct Pen(pub COLORREF);
 
 // Wine: dlls/gdi32/objects.c CreatePen (a style outside PS_SOLID..PS_INSIDEFRAME is PS_SOLID),
-// dlls/win32u/pen.c NtGdiCreatePen (PS_NULL is the stock NULL_PEN). Any style and width make a
-// pen; LineTo draws every pen solid and one pixel wide (faked below).
+// dlls/win32u/pen.c NtGdiCreatePen (PS_NULL is the stock NULL_PEN). stroke.rs draws the styles
+// and widths.
 #[win32_derive::dllexport]
 pub fn CreatePen(
     _ctx: &mut Context,
@@ -46,13 +46,6 @@ pub fn CreatePen(
     };
     if style == PS_NULL {
         return GetStockObject(_ctx, Ok(GetStockObjectArg::NULL_PEN));
-    }
-    if style != 0 || cWidth.unsigned_abs() > 1 {
-        crate::faked::faked!(
-            kind: "flag",
-            "gdi32",
-            "CreatePen style other than PS_SOLID, or wider than 1: drawn solid, 1 pixel wide"
-        );
     }
     // Its LOGPEN as Wine's create_pen keeps it (pen.rs).
     gdi32::create_pen(style, cWidth, color)
@@ -377,6 +370,7 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
     // keeps its pixels; a DIB section's are released (Wine: dlls/win32u/dib.c DIB_DeleteObject).
     gdi32::forget_logbrush(ho);
     gdi32::forget_logpen(ho);
+    gdi32::forget_pen_pattern(ho);
     let dib_bits = match state.objects.remove(ho) {
         Some(Object::Bitmap(b)) if b.dib && !b.foreign_bits && b.pixels != 0 => Some(b.pixels),
         _ => None,

@@ -2,9 +2,9 @@
 path = "win32/winapi/src/glu32.rs"
 class = "other-SGI-B-2.0"
 scope = "partial"
-functions = ["perspective_matrix", "normalize3", "cross3", "look_at_rotation", "gluPerspective", "gluLookAt", "gluSphere"]
+functions = ["perspective_matrix", "normalize3", "cross3", "look_at_rotation", "gluPerspective", "gluLookAt", "gluUnProject", "gluSphere", "gluErrorString"]
 licence = "SGI-B-2.0"
-upstream = ["SGI GLU libutil/project.c, libutil/quad.c, as in Wine 12.0-rc1 dlls/glu32/project.c (gluPerspective, normalize, cross, gluLookAt) and dlls/glu32/quad.c (gluSphere)"]
+upstream = ["SGI GLU libutil/project.c, libutil/quad.c, as in Wine 12.0-rc1 dlls/glu32/project.c (gluPerspective, normalize, cross, gluLookAt) and dlls/glu32/quad.c (gluSphere)", "SGI GLU libutil/project.c gluUnProject and libutil/error.c gluErrorString (Mesa's GLU repository)"]
 introduced_by = ["6ed6ae82"]
 found_by = "review"
 status = "tainted"

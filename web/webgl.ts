@@ -9,6 +9,7 @@
 import { setGameSize } from "./screen.js";
 import { GlJournal } from "./gljournal.js";
 import { gpuLoss, showGpuBlocked, verifyWebGL, watchRestore } from "./gpuloss.js";
+import { GammaBlit, gammaWords } from "./gamma.js";
 import { hasEnvParam } from "./envname.js";
 import { readPixelsInto } from "./readpixels.js";
 
@@ -201,6 +202,8 @@ export class WebGL {
       if (!this.journal) void gpuLoss().lost("WebGL context", () => new Promise<boolean>((ok) => (this.restored = ok)));
     });
     canvas.addEventListener("webglcontextrestored", () => {
+      this.gamma = undefined;
+      this.shown = undefined;
       if (!this.journal) {
         this.forget();
         log("WebGL: context restored: the program's objects are made again by the program");
@@ -275,6 +278,45 @@ export class WebGL {
   /** ?glprof=copy: the copy commands run from. */
   private scratch = new Uint32Array(0);
 
+  /** The frame last presented (its framebuffer and size), until the program's next commands: what
+   * `reshow` shows again. */
+  private shown: [WebGLFramebuffer | null, number, number] | undefined;
+  /** The gamma ramp's copy to the canvas, made with the first ramp (and again after a lost
+   * context). */
+  private gamma: GammaBlit | undefined;
+
+  /** The gamma ramp changed: show the last frame through it. */
+  reshow() {
+    if (this.shown && !this.gl.isContextLost()) this.toCanvas(...this.shown);
+  }
+
+  /** Copy the finished frame, `w` x `h` in framebuffer `fb`, to the canvas, through the display's
+   * gamma ramp (gamma.ts). */
+  private toCanvas(fb: WebGLFramebuffer | null, w: number, h: number) {
+    const gl = this.gl;
+    if (this.scissor) gl.disable(gl.SCISSOR_TEST);
+    // Touch the canvas before the blit (an empty clear), then bind the frame for reading.
+    // Once a frame has been shown, the canvas's next command clears it first
+    // (preserveDrawingBuffer false). In a WebKitGTK window, when that clear happened in
+    // the blit itself, the blit read from the cleared canvas instead of the frame: right
+    // after it, the canvas and the bound read framebuffer both read black, and Thief's
+    // menus and mission showed black (Deus Ex didn't). Headless screenshots and
+    // ?glpreserve never showed it.
+    // The touch clears the depth plane, which the canvas doesn't have (depth: false), so
+    // it changes nothing: an empty mask did the same, but Chrome warns at each one and
+    // stops reporting GL errors after 256 (issue 2203: every presented frame).
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    const ramp = gammaWords();
+    // (Not on a lost context, which commands may still reach before the page hears of the loss:
+    // it shows nothing, and the program and textures made there would be null for good.)
+    if (ramp && !gl.isContextLost()) (this.gamma ??= new GammaBlit(gl, this.log)).show(fb, w, h, ramp);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb);
+    if (!ramp) gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fb);
+    if (this.scissor) gl.enable(gl.SCISSOR_TEST);
+  }
+
   /** Run the `len` words of commands at `ptr`. */
   run(ptr: number, len: number) {
     const buffer = this.memory.buffer;
@@ -285,6 +327,7 @@ export class WebGL {
     const fence = this.fence;
     const t0 = fence ? performance.now() : 0;
     this.presented = false;
+    this.shown = undefined;
     if (GL_PROF.has("copy")) {
       if (this.scratch.length < len) this.scratch = new Uint32Array(Math.max(len, this.scratch.length * 2));
       const at = ptr >>> 2;
@@ -647,23 +690,8 @@ export class WebGL {
         case 48: { // Present(framebuffer, width, height): show the finished frame drawn into it.
           this.presented = true;
           const [fb, w, h] = [o[u[p]!], i[p + 1]!, i[p + 2]!];
-          if (this.scissor) gl.disable(gl.SCISSOR_TEST);
-          // Touch the canvas before the blit (an empty clear), then bind the frame for reading.
-          // Once a frame has been shown, the canvas's next command clears it first
-          // (preserveDrawingBuffer false). In a WebKitGTK window, when that clear happened in
-          // the blit itself, the blit read from the cleared canvas instead of the frame: right
-          // after it, the canvas and the bound read framebuffer both read black, and Thief's
-          // menus and mission showed black (Deus Ex didn't). Headless screenshots and
-          // ?glpreserve never showed it.
-          // The touch clears the depth plane, which the canvas doesn't have (depth: false), so
-          // it changes nothing: an empty mask did the same, but Chrome warns at each one and
-          // stops reporting GL errors after 256 (issue 2203: every presented frame).
-          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-          gl.clear(gl.DEPTH_BUFFER_BIT);
-          gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fb);
-          gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
-          gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fb);
-          if (this.scissor) gl.enable(gl.SCISSOR_TEST);
+          this.toCanvas(fb, w, h);
+          this.shown = [fb, w, h];
           p += 3;
           break;
         }

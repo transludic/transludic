@@ -74,8 +74,8 @@ pub struct DC {
     /// fills polygons or tiles hatched/pattern brushes yet, so they are only kept and answered.
     /// Wine: dlls/win32u/dc.c set_initial_dc_state (ALTERNATE, 0,0).
     pub(crate) poly_fill_mode: i32,
-    /// SetArcDirection's direction (AD_COUNTERCLOCKWISE or AD_CLOCKWISE). Nothing draws arcs
-    /// yet, so it is only kept and answered. Wine: dlls/win32u/dc.c set_initial_dc_state
+    /// SetArcDirection's direction (AD_COUNTERCLOCKWISE or AD_CLOCKWISE), for Arc, RoundRect and
+    /// Rectangle (stroke.rs). Wine: dlls/win32u/dc.c set_initial_dc_state
     /// (AD_COUNTERCLOCKWISE).
     pub(crate) arc_direction: i32,
     pub(crate) brush_org: POINT,
@@ -109,6 +109,10 @@ pub struct DC {
     /// SetStretchBltMode's mode, which StretchBlt shrinks by (Wine: dlls/win32u/dc.c
     /// set_initial_dc_state, BLACKONWHITE).
     pub stretch_mode: i32,
+    /// SetMapperFlags' font mapper flags (Wine: dlls/win32u/dc.c set_initial_dc_state, 0).
+    pub(crate) mapper_flags: u32,
+    /// SetColorAdjustment / GetColorAdjustment (24-byte COLORADJUSTMENT, default identity).
+    pub(crate) color_adjustment: [u8; 24],
     /// The selected brush; null is the stock WHITE_BRUSH, a new DC's (Wine: dlls/win32u/dc.c
     /// set_initial_dc_state, GetStockObject(WHITE_BRUSH)). PatBlt fills with it (fill.rs).
     pub(crate) brush: HGDIOBJ,
@@ -145,6 +149,8 @@ pub(crate) struct SavedState {
     break_rem: i32,
     mapping: super::Mapping,
     stretch_mode: i32,
+    mapper_flags: u32,
+    color_adjustment: [u8; 24],
     brush: HGDIOBJ,
 }
 
@@ -170,6 +176,8 @@ impl DC {
             break_rem: self.break_rem,
             mapping: self.mapping,
             stretch_mode: self.stretch_mode,
+            mapper_flags: self.mapper_flags,
+            color_adjustment: self.color_adjustment,
             brush: self.brush,
         };
         self.saved.push(s);
@@ -205,12 +213,27 @@ impl DC {
             self.break_rem = s.break_rem;
             self.mapping = s.mapping;
             self.stretch_mode = s.stretch_mode;
+            self.mapper_flags = s.mapper_flags;
+            self.color_adjustment = s.color_adjustment;
             if live(s.brush) {
                 self.brush = s.brush;
             }
         }
         self.saved.truncate(level);
     }
+}
+
+/// Default identity COLORADJUSTMENT (caSize = 24, gammas = 10000, caReferenceWhite = 10000).
+pub(crate) fn default_color_adjustment() -> [u8; 24] {
+    let words: [u16; 12] = [24, 0, 0, 10000, 10000, 10000, 0, 10000, 0, 0, 0, 0];
+    let mut out = [0u8; 24];
+    for (to, w) in out
+        .iter_mut()
+        .zip(words.into_iter().flat_map(u16::to_le_bytes))
+    {
+        *to = w;
+    }
+    out
 }
 
 impl DC {
@@ -238,6 +261,8 @@ impl DC {
             display: false,
             miter_limit: 10.0,
             stretch_mode: super::BLACKONWHITE,
+            mapper_flags: 0,
+            color_adjustment: default_color_adjustment(),
             brush: HGDIOBJ::null(),
             bounds: super::bounds::RESET_BOUNDS,
             bounds_enabled: false,
@@ -582,9 +607,9 @@ fn first_true(mut a: i128, mut b: i128, pred: impl Fn(i128) -> bool) -> i128 {
 /// bres_line_with_bias). Like Wine, which clips the line to the clip region before stepping
 /// along it (objects.c clip_line), only the visible run is walked: the work is bounded by the
 /// bitmap, not by the program's coordinates (a LineTo to (0x7fffffff, 1) steps at most `w`
-/// points). Divergence: Wine breaks ties by its octant bias (objects.c get_bias); this rounds
-/// half down in every octant, so a line through an exact midpoint may take the other of its two
-/// pixels there.
+/// points). A line through the exact midpoint of two pixels takes the left or upper one,
+/// whichever way it runs ("Cosmetic Lines", learn.microsoft.com, windows-hardware/drivers/
+/// display: the grid intersect quantization rule; dib.c "more diagonal solid lines").
 // provenance: wine-informed dlls/win32u/dibdrv/objects.c solid_pen_line, bres_line_with_bias, clip_line
 fn for_each_line_point(from: POINT, to: POINT, w: i64, h: i64, mut plot: impl FnMut(i64, i64)) {
     for_each_line_point_stepped(from, to, w, h, |x, y, _| plot(x, y));
@@ -632,7 +657,9 @@ pub(super) fn for_each_line_point_stepped(
     if major == 0 {
         return;
     }
-    let half = major >> 1;
+    // (At a midpoint the minor step waits when it goes right or down, and is taken when it goes
+    // left or up.)
+    let half = (major >> 1).saturating_sub(i128::from(major & 1 == 0 && sn < 0));
     let k = |i: i128| -> i128 {
         let e = i.saturating_mul(minor).saturating_sub(half);
         if e <= 0 {
@@ -753,13 +780,11 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     // Wine: dibdrv_LineTo adds the line's extent to the bounds (add_pen_lines_bounds) whatever
     // the bitmap and pen, a NULL pen too.
     let inflate = super::bounds::pen_bounds_inflate(dc, pen_log.as_ref());
-    let line = super::bounds::line_bounds(
-        &[
-            dc.mapping.lp_to_dp(dc.pos),
-            dc.mapping.lp_to_dp(POINT { x, y }),
-        ],
-        inflate,
-    );
+    let ends = [
+        dc.mapping.lp_to_dp(dc.pos),
+        dc.mapping.lp_to_dp(POINT { x, y }),
+    ];
+    let line = super::bounds::line_bounds(&ends, inflate);
     let bounds_on = dc.bounds_enabled;
     if bounds_on {
         drop(state);
@@ -783,19 +808,30 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
         dc.pos = POINT { x, y };
         return true;
     }
+    if pen_log
+        .as_ref()
+        .is_some_and(|log| !super::stroke::is_plain(log, &dc.mapping))
+    {
+        // A wide, dashed, hatched or patterned pen.
+        dc.pos = POINT { x, y };
+        drop(state);
+        let figure = super::stroke::figure(&ends, false);
+        super::stroke::stroke_figures(&mut ctx.memory, hdc, &[figure]);
+        return true;
+    }
     if !bitmap.is_simple() {
         // Other depths (and bottom-up 32 bits): the pen's pixel as Wine's dibdrv pens take it
         // (dlls/win32u/dibdrv/objects.c get_pixel_color(..., TRUE): at 1 bpp, a colour that
         // isn't exactly black or white is the entry the background colour isn't), mixed by the
         // ROP2's masks (solid_pen_line, calc_and_xor_masks) one pixel at a time.
-        let (from, color, bk, rop2) = (dc.pos, dc.pen.1.0.0, dc.bk_color, dc.rop2);
+        let (color, bk, rop2) = (dc.pen.1.0.0, dc.bk_color, dc.rop2);
         dc.pos = POINT { x, y };
         drop(state);
         line_any_depth(
             ctx,
             hdc,
             &bitmap,
-            (from, POINT { x, y }),
+            ends.into(),
             color,
             bk,
             rop2 as u32,
@@ -816,7 +852,7 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     } else {
         pen
     };
-    let from = dc.pos;
+    let [from, to] = ends;
     dc.pos = POINT { x, y };
     // (Like Windows, the end point itself isn't drawn; points outside the bitmap are clipped.)
     let (w, h, stride) = (
@@ -829,7 +865,7 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     // get_clipped_rects); the position moves either way.
     let clip = super::draw_clip::DrawClip::of(hdc);
     let pixels = bitmap.pixels_mut(&mut ctx.memory);
-    for_each_line_point_stepped(from, POINT { x, y }, w, h, |px, py, step| {
+    for_each_line_point_stepped(from, to, w, h, |px, py, step| {
         if alternate && (step & 1) != 0 {
             return;
         }

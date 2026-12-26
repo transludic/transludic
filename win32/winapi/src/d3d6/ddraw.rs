@@ -5,6 +5,9 @@
 
 use super::*;
 use crate::com::{self, com_methods};
+use crate::user32::gamma;
+
+const DDCAPS2_PRIMARYGAMMA: u32 = 0x2_0000;
 
 /// DDCAPS (DirectX 6: 380 bytes, sized by its dwSize): a 3D card with 32 MB.
 fn fill_ddcaps(ctx: &mut Context, caps: u32) {
@@ -24,8 +27,14 @@ fn fill_ddcaps(ctx: &mut Context, caps: u32) {
         4,
         0x1 | 0x40 | 0x200 | 0x40_0000 | 0x400_0000 | 0x1000_0000 | 0x8000_0000,
     );
-    // dwCaps2: CANRENDERWINDOWED | WIDESURFACES | NOPAGELOCKREQUIRED | FLIPNOVSYNC
-    put(ctx, 8, 0x8_0000 | 0x1000 | 0x40_0000 | 0x800_0000);
+    // dwCaps2: CANRENDERWINDOWED | WIDESURFACES | NOPAGELOCKREQUIRED | FLIPNOVSYNC, and
+    // PRIMARYGAMMA, "Supports dynamic gamma ramps for the primary surface" (Microsoft, DDCAPS), as
+    // IDirectDrawGammaControl does.
+    put(
+        ctx,
+        8,
+        0x8_0000 | 0x1000 | 0x40_0000 | 0x800_0000 | DDCAPS2_PRIMARYGAMMA,
+    );
     put(ctx, 12, 0x200); // dwCKeyCaps: SRCBLT
     put(ctx, 56, 0x400 | 0x200 | 0x100); // dwZBufferBitDepths: 16, 24, 32
     put(ctx, 60, 32 << 20); // dwVidMemTotal
@@ -215,6 +224,20 @@ fn object_of(st: &State, this: u32) -> u32 {
     }
 }
 
+/// Whose ramp an IDirectDrawGammaControl sets: the DirectDraw object that made its primary
+/// surface, or None for another surface's. (A control with no surface behind it, which no program
+/// gets, is the first object's.)
+fn ramp_owner(control: u32) -> Option<gamma::Owner> {
+    let surface = surface_of(control);
+    let st = lock();
+    let object = match st.surfaces.get(&surface) {
+        Some(s) if s.caps & DDSCAPS_PRIMARYSURFACE != 0 => object_of(&st, s.creator_dd),
+        Some(_) => return None,
+        None => st.ddraw1,
+    };
+    Some(gamma::Owner::Ddraw6(object))
+}
+
 /// RestoreDisplayMode: DD_OK doing nothing unless the object set a mode since its last restore;
 /// DDERR_NOEXCLUSIVEMODE while another object is exclusive; else user32's display mode goes back
 /// to the registry's (Wine: dlls/ddraw/ddraw.c ddraw7_RestoreDisplayMode: DDRAW_RESTORE_MODE,
@@ -273,6 +296,8 @@ fn ddraw_release(ctx: &mut Context, this: u32) -> u32 {
             return left;
         }
         st.more_ddraws.retain(|&o| o != obj);
+        // (Another object's ramp stays: "set aside" while that one isn't full-screen.)
+        gamma::forget(gamma::Owner::Ddraw6(obj));
         let exclusive = if st.exclusive_owner == obj || st.exclusive_owner == 0 {
             st.exclusive_owner = 0;
             st.exclusive_window.take()
@@ -346,6 +371,7 @@ fn set_cooperative_level_inner(ctx: &mut Context, this: u32, hwnd: u32, flags: u
             st.device_lost = false; // Wine: ddraw_set_cooperative_level, NOT_RESTORED
         }
         st.exclusive_owner = if new.is_some() { obj } else { 0 };
+        gamma::set_fullscreen(gamma::Owner::Ddraw6(obj), new.is_some());
         std::mem::replace(&mut st.exclusive_window, new)
     };
     if old.is_some() && new.is_none() && flags & DDSCL_FULLSCREEN == 0 {
@@ -2496,8 +2522,9 @@ pub mod IDirectDrawClipper {
     }
 }
 
-/// IDirectDrawGammaControl: 5 methods. The ramp is kept (and logged); the renderer doesn't
-/// apply it yet.
+/// IDirectDrawGammaControl: 5 methods. One ramp for the screen, in force while an object has
+/// exclusive mode (user32/gamma.rs).
+/// https://learn.microsoft.com/en-us/windows/win32/api/ddraw/nn-ddraw-idirectdrawgammacontrol
 pub mod IDirectDrawGammaControl {
     use super::*;
 
@@ -2544,36 +2571,45 @@ pub mod IDirectDrawGammaControl {
         surface_release(ctx, surface_of(this))
     }
 
-    /// HRESULT (DWORD flags; DDGAMMARAMP *gamma_ramp)
+    /// HRESULT (DWORD flags; DDGAMMARAMP *gamma_ramp): the ramp of the primary surface; another
+    /// surface has none to give (DD_OK, nothing written). NULL is DDERR_INVALIDPARAMS.
+    // Wine: include/ddraw.h IDirectDrawGammaControl_GetGammaRamp (the public header)
+    // provenance: clean (Microsoft: IDirectDrawGammaControl::GetGammaRamp; the return values: a run of Wine 12)
     #[win32_derive::dllexport]
-    pub fn GetGammaRamp(ctx: &mut Context, _this: u32, _flags: u32, gamma_ramp: u32) -> u32 {
+    pub fn GetGammaRamp(ctx: &mut Context, this: u32, _flags: u32, gamma_ramp: u32) -> u32 {
         note("IDirectDrawGammaControl::GetGammaRamp");
-        let ramp = lock().ramp.clone();
-        for i in 0..768u32 {
-            let v = match &ramp {
-                Some(r) => r[i as usize],
-                None => ((i % 256) * 257) as u16,
-            };
-            ctx.memory.write::<u16>(gamma_ramp + 2 * i, v);
+        if gamma_ramp == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        let Some(owner) = ramp_owner(this) else {
+            return DD_OK;
+        };
+        if !gamma::write(&mut ctx.memory, gamma_ramp, &gamma::get(owner)) {
+            crate::guest::bad_pointer("IDirectDrawGammaControl::GetGammaRamp", gamma_ramp);
+            return DDERR_INVALIDPARAMS;
         }
         DD_OK
     }
 
-    /// HRESULT (DWORD flags; DDGAMMARAMP *gamma_ramp)
+    /// HRESULT (DWORD flags; DDGAMMARAMP *gamma_ramp): "Sets the red, green, and blue gamma ramps
+    /// for the primary surface", in force while its DirectDraw object is full-screen
+    /// (user32/gamma.rs); another surface's is ignored (DD_OK). NULL is DDERR_INVALIDPARAMS.
+    // Wine: include/ddraw.h IDirectDrawGammaControl_SetGammaRamp (the public header)
+    // provenance: clean (Microsoft: IDirectDrawGammaControl::SetGammaRamp; the return values: a run of Wine 12)
     #[win32_derive::dllexport]
-    pub fn SetGammaRamp(ctx: &mut Context, _this: u32, _flags: u32, gamma_ramp: u32) -> u32 {
+    pub fn SetGammaRamp(ctx: &mut Context, this: u32, _flags: u32, gamma_ramp: u32) -> u32 {
         note("IDirectDrawGammaControl::SetGammaRamp");
-        let ramp: Vec<u16> = (0..768u32)
-            .map(|i| ctx.memory.read::<u16>(gamma_ramp + 2 * i))
-            .collect();
-        log::info!(
-            "d3d6: SetGammaRamp: red {} {} {} {}",
-            ramp[0],
-            ramp[64],
-            ramp[128],
-            ramp[255]
-        );
-        lock().ramp = Some(ramp);
+        if gamma_ramp == 0 {
+            return DDERR_INVALIDPARAMS;
+        }
+        let Some(owner) = ramp_owner(this) else {
+            return DD_OK;
+        };
+        let Some(ramp) = gamma::read(&ctx.memory, gamma_ramp) else {
+            crate::guest::bad_pointer("IDirectDrawGammaControl::SetGammaRamp", gamma_ramp);
+            return DDERR_INVALIDPARAMS;
+        };
+        gamma::set(owner, ramp);
         DD_OK
     }
 }

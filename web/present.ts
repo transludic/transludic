@@ -15,6 +15,7 @@
 import { SCALE, fit, setGameSize } from "./screen.js";
 import * as shaders from "./scalers.js";
 import { verifyWebGL, watchRestore } from "./gpuloss.js";
+import { GAMMA_GLSL, gammaWords } from "./gamma.js";
 
 /** A texture and its size; a pass's output also has its framebuffer. */
 type Image = { tex: WebGLTexture; w: number; h: number };
@@ -38,6 +39,10 @@ void main() {
   if (flipY > 0.5) vTex.y = 1.0 - vTex.y;
   gl_Position = vec4(p, 0.0, 1.0);
 }`;
+
+/** The scaled frame (Source, the output's size) through the display's gamma ramp (gamma.ts). */
+const GAMMA = `${GAMMA_GLSL}
+void main() { FragColor = vec4(shown(texture(Source, vTex).rgb), 1.0); }`;
 
 /** Keep a copy of a surface's last pixels (and palette): uploaded at the next draw, and again after
  * a lost context (the program's buffer may be reused by then). Into the same arrays each frame. */
@@ -240,6 +245,12 @@ export class Presenter {
       this.release(...this.retired);
       this.retired = undefined;
     }
+    this.queueRedraw();
+  }
+
+  /** Draw the shown surface again at the display's next refresh (also when only the gamma ramp
+   * changed: a program fading its picture presents nothing meanwhile). */
+  queueRedraw() {
     if (this.queued) return;
     this.queued = true;
     requestAnimationFrame(() => {
@@ -299,13 +310,19 @@ export class Presenter {
         [last, filter] = [shaders.RCAS, n];
         break;
     }
+    // A gamma ramp acts on the picture as it is shown, after the scaler: one pass more.
+    const ramp = gammaWords();
+    if (ramp) {
+      src = this.pass(last, [[src, filter]], this.target("gamma", w, h));
+      [last, filter] = [GAMMA, n];
+    }
     // To the canvas: black bars, and the frame in its place (the canvas's rows run bottom up).
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.clearColor(0, 0, 0, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.viewport(x, canvas.height - y - h, w, h);
-    this.draw(last, [[src, filter]], w, h, true, {});
+    this.draw(last, [[src, filter]], w, h, true, {}, ramp);
   }
 
   /** The shown surface's RGBA pixels, top row first (for comparing scalers). */
@@ -354,8 +371,9 @@ export class Presenter {
   }
 
   /** Draw the triangle with shader `frag`: its inputs bound to units in order (the first is
-   * Source, whose size is SourceSize), OutputSize w×h, and `floats` as uniforms. */
-  private draw(frag: string, inputs: Input[], w: number, h: number, flipY: boolean, floats: Record<string, number>) {
+   * Source, whose size is SourceSize), OutputSize w×h, and `floats` as uniforms (and the gamma
+   * `ramp`, for GAMMA). */
+  private draw(frag: string, inputs: Input[], w: number, h: number, flipY: boolean, floats: Record<string, number>, ramp?: Uint32Array) {
     const gl = this.gl;
     const p = this.program(frag);
     gl.useProgram(p.program);
@@ -373,6 +391,7 @@ export class Presenter {
     gl.uniform2f(u("OutputSize"), w, h);
     gl.uniform1f(u("flipY"), flipY ? 1 : 0);
     for (const [name, v] of Object.entries(floats)) gl.uniform1f(u(name), v);
+    if (ramp) gl.uniform4uiv(u("Ramp"), ramp);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 

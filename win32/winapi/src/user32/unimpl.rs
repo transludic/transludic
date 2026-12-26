@@ -78,23 +78,15 @@ pub fn DialogBoxIndirectParamW(
 /// and no WM_NCACTIVATE is sent (faked); the caption counts as active for the thread's active
 /// window (activate.rs caption_active: a never-shown host window isn't).
 // provenance: wine-port dlls/win32u/window.c NtUserFlashWindowEx (LGPL-2.1-or-later)
-#[win32_derive::dllexport]
-pub fn FlashWindowEx(ctx: &mut Context, pfwi: u32) -> u32 {
-    const ERROR_NOACCESS: u32 = 998;
+fn flash_window_impl(ctx: &mut Context, hwnd: u32, flags: u32) -> u32 {
     const ERROR_INVALID_PARAMETER: u32 = 87;
-    if pfwi == 0 {
-        crate::kernel32::set_last_error(ERROR_NOACCESS);
-        return 0;
-    }
-    // FLASHWINFO: cbSize, hwnd, dwFlags, uCount, dwTimeout.
-    let [cb_size, hwnd, flags] = ctx.memory.read::<[u32; 3]>(pfwi);
-    if hwnd == 0 || cb_size != 20 || !super::wnd::is_window(hwnd) {
+    if hwnd == 0 || !super::wnd::is_window(hwnd) {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
     crate::faked::faked!(
         "user32",
-        "FlashWindowEx: nothing flashes and no WM_NCACTIVATE is sent"
+        "FlashWindow/FlashWindowEx: nothing flashes and no WM_NCACTIVATE is sent"
     );
     if super::IsIconic(ctx, super::HWND::from_raw(hwnd)) {
         return 1;
@@ -105,6 +97,38 @@ pub fn FlashWindowEx(ctx: &mut Context, pfwi: u32) -> u32 {
         super::activate::foreground_window() == hwnd
     };
     u32::from(active)
+}
+
+// Wine: dlls/win32u/window.c NtUserFlashWindowEx (as flash_window_impl above)
+// provenance: wine-port dlls/win32u/window.c NtUserFlashWindowEx (LGPL-2.1-or-later)
+#[win32_derive::dllexport]
+pub fn FlashWindowEx(ctx: &mut Context, pfwi: u32) -> u32 {
+    const ERROR_NOACCESS: u32 = 998;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    if pfwi == 0 {
+        crate::kernel32::set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
+    // FLASHWINFO: cbSize, hwnd, dwFlags, uCount, dwTimeout.
+    let [cb_size, hwnd, flags] = ctx.memory.read::<[u32; 3]>(pfwi);
+    if cb_size != 20 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    flash_window_impl(ctx, hwnd, flags)
+}
+
+/// Wine: dlls/user32/win.c FlashWindow: forwards to FlashWindowEx with FLASHW_ALL (if bInvert)
+/// or FLASHW_STOP (if !bInvert), uCount = 1, dwTimeout = 0.
+#[win32_derive::dllexport]
+pub fn FlashWindow(ctx: &mut Context, hWnd: super::HWND, bInvert: bool) -> u32 {
+    const FLASHW_ALL: u32 = 3;
+    const FLASHW_STOP: u32 = 0;
+    flash_window_impl(
+        ctx,
+        hWnd.to_raw(),
+        if bInvert { FLASHW_ALL } else { FLASHW_STOP },
+    )
 }
 
 static DOUBLE_CLICK_TIME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(500);

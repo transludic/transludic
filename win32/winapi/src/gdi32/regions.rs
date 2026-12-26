@@ -138,6 +138,16 @@ pub fn GetRegionData(ctx: &mut Context, hrgn: HRGN, nCount: u32, lpRgnData: u32)
     size
 }
 
+/// Wine: dlls/win32u/region.c NtGdiPtInRegion: TRUE when `(x, y)` lies inside one of the
+/// region's rectangles; FALSE for a non-region handle or an empty region.
+#[win32_derive::dllexport]
+pub fn PtInRegion(_ctx: &mut Context, hrgn: HRGN, x: i32, y: i32) -> bool {
+    let Some(r) = region(hrgn) else {
+        return false;
+    };
+    r.contains(x, y)
+}
+
 /// Wine: dlls/win32u/region.c NtGdiRectInRegion: TRUE when the rectangle (put in order)
 /// overlaps one of the region's rectangles, or, an empty one included, has its top-left corner
 /// in the region while overlapping its extents (not an intersection: an empty rectangle inside

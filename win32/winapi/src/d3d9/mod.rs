@@ -5653,6 +5653,10 @@ pub mod IDirect3DDevice9 {
                 _Flags
             );
         }
+        crate::faked::faked!(
+            "d3d9",
+            "SetCursorPosition: the device cursor isn't drawn, so nothing moves; the host's cursor stays where the player has it"
+        );
         0
     }
 
@@ -6122,44 +6126,61 @@ pub mod IDirect3DDevice9 {
         S_OK
     }
 
-    /// void (UINT swapchain_idx; DWORD flags; const D3DGAMMARAMP *ramp)
+    /// void (UINT iSwapChain; DWORD Flags; const D3DGAMMARAMP *pRamp)
+    ///
+    /// The ramp takes effect at once ("without waiting for vsync") while the device is
+    /// full-screen, and is kept until it is otherwise (user32/gamma.rs). No return value: nothing tells
+    /// the program of a ramp that can't be used.
+    /// https://learn.microsoft.com/en-us/windows/win32/api/d3d9/nf-d3d9-idirect3ddevice9-setgammaramp
+    // Wine: include/d3d9.h IDirect3DDevice9_SetGammaRamp (the public header)
+    // provenance: clean (Microsoft: IDirect3DDevice9::SetGammaRamp)
     #[win32_derive::dllexport]
     pub fn SetGammaRamp(
-        _ctx: &mut Context,
-        _this: u32,
-        _swapchain_idx: u32,
-        _flags: u32,
-        _ramp: u32,
+        ctx: &mut Context,
+        this: u32,
+        iSwapChain: u32,
+        Flags: u32,
+        pRamp: u32,
     ) -> u32 {
         note("IDirect3DDevice9::SetGammaRamp");
         if super::tracing() {
             log::info!(
-                "trace IDirect3DDevice9::SetGammaRamp swapchain_idx={:#x} flags={:#x} ramp={:#x}",
-                _swapchain_idx,
-                _flags,
-                _ramp
+                "trace IDirect3DDevice9::SetGammaRamp iSwapChain={iSwapChain:#x} Flags={Flags:#x} pRamp={pRamp:#x}"
             );
+        }
+        if iSwapChain != 0 {
+            crate::faked::faked!(
+                "d3d9",
+                "SetGammaRamp of a swap chain other than the device's own is ignored: there is one screen"
+            );
+            return 0;
+        }
+        match crate::user32::gamma::read(&ctx.memory, pRamp) {
+            Some(ramp) => {
+                crate::user32::gamma::set(crate::user32::gamma::Owner::Direct3d(this), ramp)
+            }
+            None => crate::guest::bad_pointer("IDirect3DDevice9::SetGammaRamp", pRamp),
         }
         0
     }
 
     /// void (UINT iSwapChain; D3DGAMMARAMP* pRamp)
+    ///
+    /// The device's own ramp: what it last set, else the identity.
+    /// https://learn.microsoft.com/en-us/windows/win32/api/d3d9/nf-d3d9-idirect3ddevice9-getgammaramp
+    // Wine: include/d3d9.h IDirect3DDevice9_GetGammaRamp (the public header)
+    // provenance: clean (Microsoft: IDirect3DDevice9::GetGammaRamp)
     #[win32_derive::dllexport]
-    pub fn GetGammaRamp(ctx: &mut Context, _this: u32, _iSwapChain: u32, pRamp: u32) -> u32 {
+    pub fn GetGammaRamp(ctx: &mut Context, this: u32, iSwapChain: u32, pRamp: u32) -> u32 {
         note("IDirect3DDevice9::GetGammaRamp");
         if super::tracing() {
             log::info!(
-                "trace IDirect3DDevice9::GetGammaRamp iSwapChain={:#x} pRamp={:#x}",
-                _iSwapChain,
-                pRamp
+                "trace IDirect3DDevice9::GetGammaRamp iSwapChain={iSwapChain:#x} pRamp={pRamp:#x}"
             );
         }
-        // D3DGAMMARAMP: three ramps of 256 WORDs, the identity.
-        for c in 0..3u32 {
-            for i in 0..256u32 {
-                ctx.memory
-                    .write::<u16>(pRamp + 512 * c + 2 * i, (i * 257) as u16);
-            }
+        let ramp = crate::user32::gamma::get(crate::user32::gamma::Owner::Direct3d(this));
+        if !crate::user32::gamma::write(&mut ctx.memory, pRamp, &ramp) {
+            crate::guest::bad_pointer("IDirect3DDevice9::GetGammaRamp", pRamp);
         }
         0
     }

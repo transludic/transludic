@@ -586,6 +586,15 @@ pub fn SymGetLineFromAddr(
     crate::dbghelp::SymFromAddr(ctx, hProcess, u64::from(dwAddr), pdwDisplacement, Line)
 }
 
+/// ImageNtHeader: validates the DOS/NT PE headers at `Base` and returns a pointer to
+/// `IMAGE_NT_HEADERS`, or NULL with `ERROR_BAD_EXE_FORMAT`.
+// provenance: wine-informed dlls/ntdll/loader.c RtlImageNtHeader
+// Wine: dlls/imagehlp/imagehlp.spec ImageNtHeader -> ntdll.RtlImageNtHeader
+#[win32_derive::dllexport]
+pub fn ImageNtHeader(ctx: &mut Context, Base: u32) -> u32 {
+    crate::dbghelp::ImageNtHeader(ctx, Base)
+}
+
 #[cfg(test)]
 #[path = "imagehlp_header_tests.rs"]
 mod header_tests;

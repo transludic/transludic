@@ -1,6 +1,11 @@
 //! Implementation of host interfaces using SDL.
 
-use std::{ffi::CString, mem::MaybeUninit};
+use std::{
+    ffi::CString,
+    mem::MaybeUninit,
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
+};
 
 use sdl3_sys as sdl;
 
@@ -336,6 +341,7 @@ impl MainThread {
     }
 
     pub fn poll(&self) -> Option<host::Message> {
+        show_new_ramp(RAMP_WAIT);
         let event = unsafe {
             let mut event = MaybeUninit::uninit();
             if !sdl::events::SDL_PollEvent(event.as_mut_ptr()) {
@@ -349,9 +355,16 @@ impl MainThread {
 
     pub fn wait(&self) -> host::Message {
         loop {
+            // (With a ramp still to be shown, no longer than until its time.)
+            let ramp = show_new_ramp(RAMP_WAIT);
             let event = unsafe {
                 let mut event = MaybeUninit::uninit();
-                if !sdl::events::SDL_WaitEvent(event.as_mut_ptr()) {
+                if let Some(left) = ramp {
+                    let ms = left.as_millis() as i32 + 1;
+                    if !sdl::events::SDL_WaitEventTimeout(event.as_mut_ptr(), ms) {
+                        continue;
+                    }
+                } else if !sdl::events::SDL_WaitEvent(event.as_mut_ptr()) {
                     panic!();
                 };
                 event.assume_init()
@@ -360,6 +373,111 @@ impl MainThread {
                 return msg;
             }
         }
+    }
+}
+
+/// The gamma ramp in force (gamma.rs), looked up as a frame is shown.
+static GAMMA: Mutex<Option<host::Lut>> = Mutex::new(None);
+
+/// The program's last frame, for a ramp set while it draws nothing new. Neither pointer is ever
+/// destroyed (`Surface`, `Window`), and only SDL's thread uses them.
+struct Shown {
+    renderer: *mut sdl::render::SDL_Renderer,
+    texture: *mut sdl::render::SDL_Texture,
+    /// When the program presented it.
+    at: Instant,
+    /// The ramp has changed since the window last showed it.
+    old_ramp: bool,
+}
+unsafe impl Send for Shown {}
+static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
+
+/// How long after a frame of the program's a new ramp waits for its next one, which shows it too.
+/// Each present waits for the display's refresh, so showing the old frame again between two would
+/// halve the frame rate of a program that fades with a ramp per frame. One that presents nothing
+/// for this long has its ramps shown at once, as a display does.
+const RAMP_WAIT: Duration = Duration::from_millis(100);
+
+/// Show the last frame again if the ramp has changed and the program has presented nothing for
+/// `wait`; else how long that still takes (None: nothing to show). On SDL's thread.
+fn show_new_ramp(wait: Duration) -> Option<Duration> {
+    let mut shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let frame = shown.as_mut().filter(|s| s.old_ramp)?;
+    let left = wait.saturating_sub(frame.at.elapsed());
+    if !left.is_zero() {
+        return Some(left);
+    }
+    frame.old_ramp = false;
+    unsafe { show(frame.renderer, frame.texture) };
+    None
+}
+
+/// Draw `texture` as `renderer`'s next frame, through the gamma ramp if there is one, and show it.
+unsafe fn show(renderer: *mut sdl::render::SDL_Renderer, texture: *mut sdl::render::SDL_Texture) {
+    unsafe {
+        // Ignore any alpha in the input when doing the final render copy.
+        check(sdl::render::SDL_SetTextureBlendMode(
+            texture,
+            sdl::blendmode::SDL_BlendMode::NONE,
+        ));
+        check(sdl::render::SDL_RenderTexture(
+            renderer,
+            texture,
+            std::ptr::null(),
+            std::ptr::null(),
+        ));
+        let gamma = GAMMA.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(lut) = gamma {
+            tone(renderer, &lut);
+        }
+        check(sdl::render::SDL_RenderPresent(renderer));
+    }
+}
+
+/// `renderer`'s drawn frame through `lut`: SDL has no gamma ramp of its own (SDL 3 dropped
+/// SDL_SetWindowGammaRamp), so its pixels are read back, looked up and drawn again.
+unsafe fn tone(renderer: *mut sdl::render::SDL_Renderer, lut: &host::Lut) {
+    unsafe {
+        let frame = read_frame(renderer);
+        if frame.is_null() {
+            return;
+        }
+        lut.apply(std::slice::from_raw_parts_mut(
+            (*frame).pixels as *mut u8,
+            (*frame).pitch as usize * (*frame).h as usize,
+        ));
+        let texture = check_ptr(sdl::render::SDL_CreateTextureFromSurface(renderer, frame));
+        sdl::surface::SDL_DestroySurface(frame);
+        check(sdl::render::SDL_SetTextureBlendMode(
+            texture,
+            sdl::blendmode::SDL_BlendMode::NONE,
+        ));
+        check(sdl::render::SDL_RenderTexture(
+            renderer,
+            texture,
+            std::ptr::null(),
+            std::ptr::null(),
+        ));
+        sdl::render::SDL_DestroyTexture(texture);
+    }
+}
+
+/// `renderer`'s frame as an RGBA surface, the caller's to destroy; null (logged) if it can't be
+/// read.
+unsafe fn read_frame(renderer: *mut sdl::render::SDL_Renderer) -> *mut sdl::surface::SDL_Surface {
+    unsafe {
+        let read = sdl::render::SDL_RenderReadPixels(renderer, std::ptr::null());
+        let frame = if read.is_null() {
+            read
+        } else {
+            sdl::surface::SDL_ConvertSurface(read, sdl::pixels::SDL_PIXELFORMAT_ABGR8888)
+        };
+        sdl::surface::SDL_DestroySurface(read); // (nothing for null)
+        if frame.is_null() {
+            let err = std::ffi::CStr::from_ptr(sdl::error::SDL_GetError()).to_string_lossy();
+            log::warn!("the window's frame can't be read back (no gamma ramp on it): {err}");
+        }
+        frame
     }
 }
 
@@ -452,6 +570,13 @@ impl Window {
         if self.window.is_null() {
             return;
         }
+        // (Before it is shown: a ramp another thread sets meanwhile is a new one.)
+        *SHOWN.lock().unwrap_or_else(PoisonError::into_inner) = Some(Shown {
+            renderer: self.renderer,
+            texture: surface.texture,
+            at: Instant::now(),
+            old_ramp: false,
+        });
         unsafe {
             // For debugging, can verify that the flip covers the entire canvas by starting with red:
             // check(sdl::render::SDL_SetRenderDrawColor(
@@ -463,18 +588,7 @@ impl Window {
             // ));
             // check(sdl::render::SDL_RenderClear(self.renderer));
 
-            // Ignore any alpha in the input when doing the final render copy.
-            check(sdl::render::SDL_SetTextureBlendMode(
-                surface.texture,
-                sdl::blendmode::SDL_BlendMode::NONE,
-            ));
-            check(sdl::render::SDL_RenderTexture(
-                self.renderer,
-                surface.texture,
-                std::ptr::null(),
-                std::ptr::null(),
-            ));
-            check(sdl::render::SDL_RenderPresent(self.renderer));
+            show(self.renderer, surface.texture);
         }
     }
 }
@@ -611,6 +725,56 @@ impl Host {
         self.main_thread.get().create_window(title, width, height)
     }
 
+    /// The display's gamma ramp from now on (gamma.rs; None: levels shown as they are). The
+    /// program's next frame has it. If none comes, the last one is shown again through it: at
+    /// once if the program has been presenting nothing (`RAMP_WAIT`), else when it next reads its
+    /// messages (`poll`, `wait`) after that time. From a thread other than SDL's it is always
+    /// SDL's thread that shows it.
+    pub fn set_gamma(&self, lut: Option<host::Lut>) {
+        *GAMMA.lock().unwrap_or_else(PoisonError::into_inner) = lut;
+        if let Some(shown) = &mut *SHOWN.lock().unwrap_or_else(PoisonError::into_inner) {
+            shown.old_ramp = true;
+        }
+        if self.main_thread.is_current() {
+            show_new_ramp(RAMP_WAIT);
+        }
+    }
+
+    /// The window's last frame as it stays if the program presents nothing more: its size and
+    /// RGBA pixels (None: headless, or nothing shown yet). A new ramp is shown first, without the
+    /// wait. For tests, on SDL's software renderer, which keeps a frame after presenting it.
+    pub fn shown_pixels(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.main_thread.get();
+        show_new_ramp(Duration::ZERO);
+        self.window_pixels()
+    }
+
+    /// The pixels in the window now (`shown_pixels`, but no new ramp is shown for it).
+    fn window_pixels(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.main_thread.get();
+        let shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
+        let renderer = shown.as_ref()?.renderer;
+        unsafe {
+            let frame = read_frame(renderer);
+            if frame.is_null() {
+                return None;
+            }
+            let (w, h, pitch) = (
+                (*frame).w as usize,
+                (*frame).h as usize,
+                (*frame).pitch as usize,
+            );
+            let bytes = std::slice::from_raw_parts((*frame).pixels as *const u8, pitch * h);
+            let rgba = bytes
+                .chunks(pitch)
+                .flat_map(|row| &row[..w * 4])
+                .copied()
+                .collect();
+            sdl::surface::SDL_DestroySurface(frame);
+            Some((w as u32, h as u32, rgba))
+        }
+    }
+
     pub fn create_audio_stream(&self, spec: host::AudioSpec) -> AudioStream {
         // Under the virtual clock the stream drains by that clock, as a missing device's does:
         // a real device would drain by the wall clock, feeding it back into the program's timing
@@ -735,3 +899,11 @@ mod tests_ticker;
 #[cfg(test)]
 #[path = "sdl_tests_elsewhere.rs"]
 mod tests_elsewhere;
+
+#[cfg(test)]
+#[path = "sdl_tests_gamma.rs"]
+mod tests_gamma;
+
+#[cfg(test)]
+#[path = "sdl_tests_gamma_wait.rs"]
+mod tests_gamma_wait;

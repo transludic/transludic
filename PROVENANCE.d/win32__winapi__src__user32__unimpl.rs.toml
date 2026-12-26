@@ -2,7 +2,7 @@
 path = "win32/winapi/src/user32/unimpl.rs"
 class = "wine-port"
 scope = "partial"
-functions = ["FlashWindowEx"]
+functions = ["FlashWindowEx", "flash_window_impl"]
 licence = "LGPL-2.1-or-later"
 upstream = ["wine-12.0-rc1 .spec files / include/", "wine-12.0-rc1 dlls/win32u/window.c NtUserFlashWindowEx"]
 introduced_by = ["54d61270"]

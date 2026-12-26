@@ -217,6 +217,64 @@ fn half(h: u16) -> f32 {
     }
 }
 
+/// One group as [r, g, b, a], its `comps` of `esize` bytes each (packed: together): a missing
+/// colour is 0, a missing alpha 1. Floats are as given, not clamped.
+fn colour(group: &[u8], comps: &[usize], esize: usize, ty: u32, swap: bool) -> [f32; 4] {
+    // [r, g, b, a, luminance]
+    let mut v = [0.0, 0.0, 0.0, 1.0, 0.0];
+    match packed(ty) {
+        Some((size, bits, rev)) => {
+            let x = element(group, size, swap);
+            let total: u32 = bits.iter().sum();
+            let mut below = 0;
+            for (&ci, &n) in comps.iter().zip(bits) {
+                let shift = if rev {
+                    below
+                } else {
+                    total.saturating_sub(below).saturating_sub(n)
+                };
+                below = below.saturating_add(n);
+                // n < 32 for every packed type; 32 would mean all bits.
+                let max = 1u32.checked_shl(n).unwrap_or(0).wrapping_sub(1);
+                if let Some(c) = v.get_mut(ci) {
+                    *c = ((x >> shift) & max) as f32 / max as f32;
+                }
+            }
+        }
+        None => {
+            let mut el = group;
+            for &ci in comps {
+                let Some((b, tail)) = el.split_at_checked(esize) else {
+                    break;
+                };
+                el = tail;
+                if let Some(c) = v.get_mut(ci) {
+                    *c = component(element(b, esize, swap), ty);
+                }
+            }
+        }
+    }
+    let [r, g, b, a, l] = v;
+    if comps.contains(&4) {
+        [l, l, l, a]
+    } else {
+        [r, g, b, a]
+    }
+}
+
+/// The groups of `data`, one after the other without padding, as [r, g, b, a] (see `colour`).
+/// None for an unsupported pair.
+pub fn colours(data: &[u8], format: u32, ty: u32) -> Option<impl Iterator<Item = [f32; 4]>> {
+    let comps = components(format)?;
+    let (gsize, esize) = group(format, ty)?;
+    let mut rest = data;
+    Some(std::iter::from_fn(move || {
+        let (g, tail) = rest.split_at_checked(gsize)?;
+        rest = tail;
+        Some(colour(g, comps, esize, ty, false))
+    }))
+}
+
 /// The rectangle's `data` (from `layout`'s first byte, `total` bytes long) as width x height
 /// RGBA8 pixels, bottom row first. None for an unsupported pair or short data.
 pub fn unpack(
@@ -239,47 +297,7 @@ pub fn unpack(
         let mut rest = line;
         while let Some((g, tail)) = rest.split_at_checked(gsize) {
             rest = tail;
-            // [r, g, b, a, luminance]; missing colour 0, missing alpha 1.
-            let mut v = [0.0, 0.0, 0.0, 1.0, 0.0];
-            match packed(ty) {
-                Some((size, bits, rev)) => {
-                    let x = element(g, size, s.swap_bytes);
-                    let total: u32 = bits.iter().sum();
-                    let mut below = 0;
-                    for (&ci, &n) in comps.iter().zip(bits) {
-                        let shift = if rev {
-                            below
-                        } else {
-                            total.saturating_sub(below).saturating_sub(n)
-                        };
-                        below = below.saturating_add(n);
-                        // n < 32 for every packed type; 32 would mean all bits.
-                        let max = 1u32.checked_shl(n).unwrap_or(0).wrapping_sub(1);
-                        if let Some(c) = v.get_mut(ci) {
-                            *c = ((x >> shift) & max) as f32 / max as f32;
-                        }
-                    }
-                }
-                None => {
-                    let mut el = g;
-                    for &ci in comps {
-                        let Some((b, tail)) = el.split_at_checked(esize) else {
-                            break;
-                        };
-                        el = tail;
-                        if let Some(c) = v.get_mut(ci) {
-                            *c = component(element(b, esize, s.swap_bytes), ty);
-                        }
-                    }
-                }
-            }
-            let [r, gr, b, a, l] = v;
-            let rgb = if comps.contains(&4) {
-                [l, l, l]
-            } else {
-                [r, gr, b]
-            };
-            for c in [rgb[0], rgb[1], rgb[2], a] {
+            for c in colour(g, comps, esize, ty, s.swap_bytes) {
                 // NaN clamps to 0 (Mesa: CLAMP then the float-to-ubyte conversion).
                 let c = if c.is_nan() { 0.0 } else { c.clamp(0.0, 1.0) };
                 out.push((c * 255.0).round() as u8);

@@ -8,8 +8,7 @@
 //! is into a monochrome device bitmap and is the DC's text colour (0 bits) and background colour
 //! (1 bits) anywhere else; a DIB_PAL_COLORS pattern's colour table is the DC's palette at fill
 //! time; other patterns have their own colours. Into a monochrome destination, colour patterns
-//! are dithered with Wine's 16x16 Bayer matrix. Hatched brushes aren't drawn here (fill.rs fakes
-//! them).
+//! are dithered with Wine's 16x16 Bayer matrix. Hatched brushes are hatch.rs's.
 // provenance-default: wine-informed dlls/win32u/brush.c store_brush_pattern, copy_bitmap, dlls/win32u/dib.c copy_packed_dib, bitmap_info_size, bitmapinfo_from_user_bitmapinfo, fill_color_table_from_pal_colors, dlls/win32u/dibdrv/objects.c select_pattern_brush, matching_pattern_format, create_pattern_brush_bits, dlls/win32u/dibdrv/primitives.c calc_brush_offset, pattern_rects_*, rgb_to_pixel_mono
 
 use crate::{

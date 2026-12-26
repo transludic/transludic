@@ -145,6 +145,7 @@ in their comments.
     resource.rs
     text.rs
     unimpl.rs
+    window.rs
     window_rgn.rs
     wnd.rs
   win32/winapi/src/winmm/:
@@ -225,12 +226,13 @@ coi-serviceworker v0.1.7 (Guido Zuidhof and contributors): MIT
 (LICENSES/MIT.txt), unmodified and minified.
   web/public/coi-serviceworker.min.js
 
-SGI GLU's matrix inverse (__gluInvertMatrixd), projection helpers, and sphere tessellation,
-as Wine carries them in dlls/glu32/project.c and dlls/glu32/quad.c: SGI Free Software
-License B, version 2.0 (LICENSES/SGI-B-2.0.txt; http://oss.sgi.com/projects/FreeB/).
+SGI GLU's matrix inverse (__gluInvertMatrixd), projection helpers and sphere tessellation
+(libutil/project.c and libutil/quad.c, which Wine carries in dlls/glu32), and its error texts
+(libutil/error.c, which Wine doesn't carry): SGI Free Software License B, version 2.0
+(LICENSES/SGI-B-2.0.txt; http://oss.sgi.com/projects/FreeB/).
   win32/winapi_d3dx9/src/d3dx9_27/mod.rs, win32/winapi/src/gl/state.rs (inverse),
   win32/winapi/src/glu32.rs (perspective_matrix, normalize3, cross3, look_at_rotation,
-  gluPerspective, gluLookAt, gluSphere)
+  gluPerspective, gluLookAt, gluUnProject, gluSphere, gluErrorString)
     Copyright (C) 1991-2000 Silicon Graphics, Inc. All Rights Reserved.
 
 OpenGL prototypes and enum values in win32/winapi/src/opengl32/compat.rs and

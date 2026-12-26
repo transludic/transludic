@@ -1,0 +1,22 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7AC40000: builtin
+# kernel32: build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 7B100000: builtin
+file 0x1800 mapping 0 protection 4 access 2 offset 0 bytes 0x1800: a view error 0
+file 0x1800 mapping 0 protection 4 access 2 offset 0 bytes 0x1801: NULL error 5
+file 0x1800 mapping 0 protection 4 access 2 offset 0 bytes 0x2000: NULL error 5
+file 0x1800 mapping 0 protection 4 access 2 offset 0 bytes 0x3000: NULL error 5
+file 0x1800 mapping 0 protection 2 access 4 offset 0 bytes 0x1800: a view error 0
+file 0x1800 mapping 0 protection 2 access 4 offset 0 bytes 0x1801: NULL error 5
+file 0x1800 mapping 0 protection 2 access 4 offset 0 bytes 0x2000: NULL error 5
+file 0x1800 mapping 0 protection 2 access 4 offset 0 bytes 0x3000: NULL error 5
+file 0x1800 mapping 0 protection 8 access 1 offset 0 bytes 0x1800: a view error 0
+file 0x1800 mapping 0 protection 8 access 1 offset 0 bytes 0x1801: NULL error 5
+file 0x1800 mapping 0 protection 8 access 1 offset 0 bytes 0x2000: NULL error 5
+file 0x1800 mapping 0 protection 8 access 1 offset 0 bytes 0x3000: NULL error 5
+file 0x1800 mapping 0x1000 protection 4 access 2 offset 0 bytes 0x1000: a view error 0
+file 0x1800 mapping 0x1000 protection 4 access 2 offset 0 bytes 0x1001: NULL error 5
+file 0x1800 mapping 0 protection 4 access 2 offset 0x10000 bytes 0: NULL error 87
+file 0x1800 mapping 0 protection 4 access 2 offset 0x10000 bytes 0x10: NULL error 87
+unmapped with a flush: X
+unmapped without a flush: X
+a view of 0x10 bytes, changed at 0x100, flushed: X

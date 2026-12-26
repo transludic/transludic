@@ -46,15 +46,6 @@ fn resolve_pen_stroke(
         let style = log.style & super::pen::PS_STYLE_MASK;
         let is_null = style == super::pen::PS_NULL;
         let alternate = style == super::pen::PS_ALTERNATE;
-        if !is_null
-            && !alternate
-            && (log.width > 1 || (style != super::pen::PS_SOLID && style != 6))
-        {
-            crate::faked::faked!(
-                "gdi32",
-                "vector shape with wide or styled pen: drawn as 1-pixel solid outline"
-            );
-        }
         (is_null, alternate, log.color)
     } else {
         (false, false, pen_color)
@@ -203,6 +194,17 @@ fn draw_polylines(ctx: &mut Context, hdc: HDC, polylines: &[Vec<POINT>]) -> bool
             "gdi32",
             "Polyline/PolyPolyline into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
         );
+        return true;
+    }
+    if pen_log
+        .as_ref()
+        .is_some_and(|log| !super::stroke::is_plain(log, &mapping))
+    {
+        let figures: Vec<_> = mapped
+            .iter()
+            .map(|poly| super::stroke::figure(poly, false))
+            .collect();
+        super::stroke::stroke_figures(&mut ctx.memory, hdc, &figures);
         return true;
     }
     let Some((and, xor, alternate)) =
@@ -383,12 +385,25 @@ pub fn RoundRect(
             "RoundRect under rotated or sheared GM_ADVANCED world transform: drawn axis-aligned"
         );
     }
-    super::bounds::add_clipped_bounds(hdc, rect);
+    let (other_pen, marked) = super::stroke::marked_box(hdc, rect, pen_handle, &mapping);
+    super::bounds::add_clipped_bounds(hdc, marked);
     if bmp.pixels == 0 {
         crate::faked::faked!(
             "gdi32",
             "RoundRect into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
         );
+        return true;
+    }
+    let clockwise = arc_dir == super::AD_CLOCKWISE;
+    if other_pen
+        && super::stroke::wide_round_rect(
+            &mut ctx.memory,
+            hdc,
+            rect,
+            (ew as f64, eh as f64),
+            clockwise,
+        )
+    {
         return true;
     }
     let Some(quad) = super::shapes_wine::zingl_ellipse_quadrant(ew, eh) else {
@@ -474,17 +489,15 @@ pub fn RoundRect(
         return true;
     };
 
-    let Some(clean) = super::shapes_wine::round_rect_outline(
-        rect,
-        w,
-        h,
-        ew,
-        eh,
-        &quad,
-        arc_dir == super::AD_CLOCKWISE,
-    ) else {
+    let Some(clean) = super::shapes_wine::round_rect_outline(rect, w, h, ew, eh, &quad, clockwise)
+    else {
         return false;
     };
+    if other_pen {
+        let outline = super::stroke::figure(&clean, true);
+        super::stroke::stroke_figures(&mut ctx.memory, hdc, &[outline]);
+        return true;
+    }
     if clean.len() == 1 {
         if let Some(&p) = clean.first() {
             plot_px(&mut ctx.memory, &bmp, &clip, p.x, p.y, and, xor);
@@ -573,12 +586,17 @@ pub fn Arc(
             "Arc under rotated or sheared GM_ADVANCED world transform: drawn axis-aligned"
         );
     }
-    super::bounds::add_clipped_bounds(hdc, rect);
+    let (other_pen, marked) = super::stroke::marked_box(hdc, rect, pen_handle, &mapping);
+    super::bounds::add_clipped_bounds(hdc, marked);
     if bmp.pixels == 0 {
         crate::faked::faked!(
             "gdi32",
             "Arc into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
         );
+        return true;
+    }
+    let clockwise = arc_dir == super::AD_CLOCKWISE;
+    if other_pen && super::stroke::wide_arc(&mut ctx.memory, hdc, rect, (p1, p2), clockwise) {
         return true;
     }
     let Some((and, xor, alternate)) =
@@ -594,13 +612,17 @@ pub fn Arc(
         plot_px(&mut ctx.memory, &bmp, &clip, rect.left, rect.top, and, xor);
         return true;
     }
-    let Some((pts, is_full_turn)) =
-        super::shapes_wine::arc_points(rect, w, h, p1, p2, arc_dir == super::AD_CLOCKWISE)
+    let Some((pts, is_full_turn)) = super::shapes_wine::arc_points(rect, w, h, p1, p2, clockwise)
     else {
         return false;
     };
 
     if pts.len() < 2 {
+        return true;
+    }
+    if other_pen {
+        let arc = super::stroke::figure(&pts, is_full_turn);
+        super::stroke::stroke_figures(&mut ctx.memory, hdc, &[arc]);
         return true;
     }
 

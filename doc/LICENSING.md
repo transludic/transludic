@@ -220,7 +220,8 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/ole32/propvariant.rs | `free_clipdata_payload`, `prop_variant_clear_inner` (port, in part); `prop_variant_copy_inner` (port, in part) | dlls/combase/combase.c |
 | win32/winapi/src/user32/extra.rs | `GrayStringW`, `DrawIconEx` (port, in part); `FrameRect`, `AnimateWindow` (port, in part) | dlls/user32/text.c, dlls/win32u/cursoricon.c, dlls/user32/uitools.c, dlls/user32/win.c |
 | win32/winapi/src/user32/mdi.rs | `TranslateMDISysAccel` (port, in part) | dlls/user32/mdi.c |
-| win32/winapi/src/user32/unimpl.rs | `FlashWindowEx` (port, in part) | dlls/win32u/window.c |
+| win32/winapi/src/user32/unimpl.rs | `FlashWindowEx`, `flash_window_impl` (port, in part) | dlls/win32u/window.c |
+| win32/winapi/src/user32/window.rs | `CloseWindow`, `OpenIcon` (port, in part) | dlls/user32/win.c |
 | win32/winapi_misc/src/comdlg32.rs | `extract_file_title`, `GetFileTitleW` (port, in part); `find_replace_dialog`, `page_setup_dlg_common`, `GetFileTitleA`, `print_dlg_ex_common` (port, in part) | dlls/comdlg32/filedlg.c, dlls/comdlg32/finddlg.c, dlls/comdlg32/printdlg.c |
 | win32/winapi_misc/src/oleaut32/variant_ops.rs | `VariantCopyInd`, `VarBstrCmp` (port, in part); `VarBstrCat`, `VarCat`, `cmp_bstr_against_other`, `choose_numeric_domain`, `compare_numeric`, `VarCmp` (port, in part) | dlls/oleaut32/variant.c, dlls/oleaut32/vartype.c |
 | win32/winapi_misc/src/shlwapi/istream.rs | `SHCreateStreamOnFileEx`, `SHCreateStreamOnFileW`, `SHCreateStreamOnFileA` (port, whole file) | dlls/shcore/main.c |
@@ -247,7 +248,7 @@ names, scoring constants or copied comments, so the file is listed.
 | web/public/coi-serviceworker.min.js | coi-serviceworker v0.1.7 (Guido Zuidhof), unmodified | MIT |
 | win32/winapi/src/msvcrt/undname.rs | LLVM's MicrosoftDemangle (llvm/lib/Demangle/MicrosoftDemangle.cpp, MicrosoftDemangleNodes.cpp); replaced the Wine undname.c port in 629e60b4, a clean-room rewrite whose evidence (the specification, the transcripts and their audit) is kept by the project | Apache-2.0 WITH LLVM-exception (LICENSES/LLVM-exception.txt) |
 | win32/winapi/src/fxhash.rs | rustc-hash's FxHash | MIT OR Apache-2.0 (used as Apache-2.0) |
-| win32/winapi_d3dx9/src/d3dx9_27/mod.rs, win32/winapi/src/gl/state.rs (`inverse`), win32/winapi/src/glu32.rs (`perspective_matrix`, `normalize3`, `cross3`, `look_at_rotation`, `gluPerspective`, `gluLookAt`, `gluSphere`) | SGI GLU's __gluInvertMatrixd, projection helpers, and gluSphere (libutil/project.c, libutil/quad.c; Wine carries them in dlls/glu32/project.c, quad.c). Issue 628 / LS4 | SGI-B-2.0 (LICENSES/SGI-B-2.0.txt) |
+| win32/winapi_d3dx9/src/d3dx9_27/mod.rs, win32/winapi/src/gl/state.rs (`inverse`), win32/winapi/src/glu32.rs (`perspective_matrix`, `normalize3`, `cross3`, `look_at_rotation`, `gluPerspective`, `gluLookAt`, `gluUnProject`, `gluSphere`, `gluErrorString`) | SGI GLU's __gluInvertMatrixd, projection helpers, gluSphere and gluErrorString (libutil/project.c, libutil/quad.c, libutil/error.c; Wine carries the first two in dlls/glu32, not error.c). Issue 628 / LS4 | SGI-B-2.0 (LICENSES/SGI-B-2.0.txt) |
 | win32/winapi/src/opengl32/lighting.rs, texenv.rs (when present; glcov2-fixes) | Mesa | MIT (in part) |
 | dos/src/flat/bios.rs, win32/winapi/src/kernel32/time.rs, kernel32/extra.rs, kernel32/wide.rs, win32/winapi/src/msvcrt/time.rs | Howard Hinnant's civil-date algorithms (days_from_civil, civil_from_days), "chrono-Compatible Low-Level Date Algorithms" | public domain ("Consider these donated to the public domain."; in part) |
 | third_party/libm | the Rust port of musl's libm | MIT |
