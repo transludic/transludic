@@ -501,3 +501,48 @@ fn tcir_jump_nesting_cap_and_callback_marker_jump() {
 
     remove_code_range(0x10000, 0x11000);
 }
+
+/// H282: an IR-refused function (`refused` row in `FUNCS`) executing an intra-frame `push self; ret`
+/// loop must stay inside the same interpreter activation rather than re-entering `refused` via
+/// `ctx.dispatch` and nesting up to 64 frames.
+#[test]
+fn intra_frame_push_ret_in_refused_function_stays_in_interpreter() {
+    let _serial = serial();
+    const REFUSED_LOOP: u32 = 0x10500;
+    const EXIT_DONE: u32 = 0x20300;
+
+    let mut memory = Memory::leak_new(1 << 20);
+    // REFUSED_LOOP: dec ecx; jz +6 (ret); push REFUSED_LOOP; ret; ret
+    let mut code = vec![0x49, 0x74, 0x06, 0x68];
+    code.extend(REFUSED_LOOP.to_le_bytes());
+    code.push(0xc3); // intra-frame ret -> REFUSED_LOOP
+    code.push(0xc3); // final ret -> EXIT_DONE
+    memory[REFUSED_LOOP..][..code.len()].copy_from_slice(&code);
+
+    static FUNCS: &[(u32, FuncFn)] = &[(REFUSED_LOOP, refused as FuncFn)];
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        memory,
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::made(FUNCS),
+    );
+    add_code_range(0x10000, 0x11000, true);
+
+    assert!(
+        !can_dispatch_intra_ret(&ctx, REFUSED_LOOP),
+        "H282: refused row must not dispatch recursively via can_dispatch_intra_ret"
+    );
+
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.cpu.regs.ecx = 100; // > 64: would hit the 64-frame cap if it nested!
+    ctx.push32(EXIT_DONE);
+    let r = refused(&mut ctx, REFUSED_LOOP);
+    assert_eq!(r, EXIT_DONE, "H282: refused loop must complete in place");
+    assert_eq!(ctx.cpu.regs.ecx, 0);
+    assert_eq!(ctx.cpu.regs.esp, 0x80000);
+    assert_eq!(ctx.jump_depth, 0);
+
+    remove_code_range(0x10000, 0x11000);
+}

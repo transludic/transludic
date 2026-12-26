@@ -65,6 +65,10 @@ pub struct BodyFacts {
     /// reads or a tail-jump that reads it. Direct callers may elide the 4-byte return-address
     /// store (`push_return`). `None`: compute on demand.
     pub no_ret_addr: Option<BTreeSet<u32>>,
+    /// Per non-split, non-hooked lowered function whose stack cleanup is statically known
+    /// (`facts::Cleanup::Known(n)` with `n >= 0`): bytes popped past the return address (`ret n`).
+    /// Used by `intra_frame_ret_blocks_with` (H281) to keep exact `ESP` after direct calls.
+    pub ret_pop: BTreeMap<u32, i32>,
 }
 
 impl BodyFacts {
@@ -267,7 +271,7 @@ enum Back {
 pub(super) type SpillGroups = Vec<(frame::SpillMasks, Vec<(String, Regs, String)>)>;
 
 /// Emit `%mem + zext(folded_or_raw(addr))` into `out`, returning the resulting pointer SSA name.
-fn emit_mem_ptr(out: &mut String, addr: &str, prefix: &str, folded: bool) -> String {
+pub(super) fn emit_mem_ptr(out: &mut String, addr: &str, prefix: &str, folded: bool) -> String {
     if folded {
         let mask = super::ranges::FOLD_MASK;
         let _ = writeln!(
@@ -710,11 +714,12 @@ impl Lx<'_> {
     /// promotes to `EXIT_JUMP | pc`, while `t_X` preserves `EXIT_RET` for standalone runs).
     /// On wasm's shared body, a middle entry still returns `EXIT_RET | pc`.
     ///
-    /// When `self.intra_ret` holds (`ESP` is derived from `entry_esp`/`entry_ebp` and not proved
-    /// `> entry_esp`, so not a stack-switch and not a normal `ret` epilogue), a mismatch with
-    /// `pc != 0` and `entry_esp - esp <= 1 MiB` is an intra-frame `push target; ...; ret` while
-    /// `[entry_esp]` is still live on the stack: dispatch `pc` via `@tcir_ret_jump` -> `tcir_ret_dispatch`
-    /// and normalize the returned word against `%entry_ret` so callers do not unwind.
+    /// When `self.intra_ret` holds (`ESP` is statically bounded at `<= entry_esp` via `Esp(d)` or
+    /// `Range(lo, hi)`, so not a stack switch, not an unknown stdcall stack, and not a normal
+    /// `ret` epilogue), a mismatch with `pc != 0` and `entry_esp - esp <= 1 MiB` is an intra-frame
+    /// `push target; ...; ret` while `[entry_esp]` is still live on the stack: dispatch `pc` via
+    /// `@tcir_ret_jump` -> `tcir_ret_dispatch` and normalize the returned word against `%entry_ret`
+    /// so callers do not unwind.
     fn leave_checked_ret(&mut self, regs: &Regs, pc: &str, flags: &str) {
         const INTRA_FRAME_LIMIT: u32 = 0x10_0000;
         let live = self.ret_live();
@@ -4705,12 +4710,134 @@ pub fn prove_stack_switch<'a>(
     switched
 }
 
+/// Fast single-region stack cleanup (`ret n` bytes past the return address) for a non-split,
+/// non-hooked call-free region whose reachable `EXIT_RET`s all agree on an exact `ESP = entry + d`
+/// with `d >= 4`, with no unknown jumps/traps/gaps/guards. Fallback for `intra_frame_ret_blocks_with`
+/// when module-wide `BodyFacts::ret_pop` is not populated (H281).
+pub fn direct_ret_pop(r: &Region) -> Option<i32> {
+    if r.split || r.hooked || r.blocks.is_empty() {
+        return None;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Esp {
+        Exact(i32),
+        Unknown,
+    }
+    let n = r.blocks.len();
+    let mut states: Vec<Option<[Esp; 8]>> = vec![None; n];
+    let s = start(r) as usize;
+    let mut entry = [Esp::Unknown; 8];
+    entry[ESP] = Esp::Exact(0);
+    states[s] = Some(entry);
+    let mut todo = vec![s];
+    let mut pop: Option<i32> = None;
+    while let Some(bi) = todo.pop() {
+        let Some(st) = states[bi] else { continue };
+        let ops = &r.blocks[bi].ops;
+        let mut vals = vec![Esp::Unknown; ops.len()];
+        let mut consts: Vec<Option<u32>> = vec![None; ops.len()];
+        for (vi, op) in ops.iter().enumerate() {
+            let v = match *op {
+                Op::Param(k) if (k as usize) < 8 => st[k as usize],
+                Op::Const(c) => {
+                    consts[vi] = Some(c);
+                    Esp::Unknown
+                }
+                Op::Bin(Bin::Add, a, b) => match (
+                    vals[a as usize],
+                    consts[b as usize],
+                    vals[b as usize],
+                    consts[a as usize],
+                ) {
+                    (Esp::Exact(d), Some(c), _, _) | (_, _, Esp::Exact(d), Some(c)) => {
+                        Esp::Exact(d.wrapping_add(c as i32))
+                    }
+                    _ => Esp::Unknown,
+                },
+                Op::Bin(Bin::Sub, a, b) => match (vals[a as usize], consts[b as usize]) {
+                    (Esp::Exact(d), Some(c)) => Esp::Exact(d.wrapping_sub(c as i32)),
+                    _ => Esp::Unknown,
+                },
+                Op::Select(_, a, b) => {
+                    let is_gpr_reload = |v: V| matches!(ops[v as usize], Op::LoadState(off) if off < 32 && off % 4 == 0);
+                    if is_gpr_reload(a) {
+                        vals[b as usize]
+                    } else if is_gpr_reload(b) {
+                        vals[a as usize]
+                    } else if vals[a as usize] == vals[b as usize] {
+                        vals[a as usize]
+                    } else {
+                        Esp::Unknown
+                    }
+                }
+                Op::Call(_) => return None,
+                Op::Br(ref t) | Op::BrIf(_, ref t) => {
+                    match t {
+                        Target::Block(e) => {
+                            let next = std::array::from_fn(|k| vals[e.args[k] as usize]);
+                            let to = e.to as usize;
+                            match &mut states[to] {
+                                None => {
+                                    states[to] = Some(next);
+                                    todo.push(to);
+                                }
+                                Some(old) => {
+                                    let joined = std::array::from_fn(|k| {
+                                        if old[k] == next[k] {
+                                            old[k]
+                                        } else {
+                                            Esp::Unknown
+                                        }
+                                    });
+                                    if joined != *old {
+                                        *old = joined;
+                                        todo.push(to);
+                                    }
+                                }
+                            }
+                        }
+                        Target::Out(x) if x.kind == EXIT_RET => {
+                            let Esp::Exact(d) = vals[x.state[ESP] as usize] else {
+                                return None;
+                            };
+                            if d < 4 {
+                                return None;
+                            }
+                            let p = d - 4;
+                            if pop.is_some_and(|prev| prev != p) {
+                                return None;
+                            }
+                            pop = Some(p);
+                        }
+                        Target::Out(x) if matches!(x.kind, EXIT_UNWIND | EXIT_ENTRY) => {}
+                        Target::Out(_) => return None,
+                    }
+                    Esp::Unknown
+                }
+                _ => Esp::Unknown,
+            };
+            vals[vi] = v;
+        }
+    }
+    pop
+}
+
 /// Per-block check for non-split regions: whether a block has an `EXIT_RET` whose final `ESP` is
 /// statically bounded at `<= entry_esp` (`Esp(d)` with `d <= 0` or `Range(lo, hi)` with `lo <= 0`),
 /// indicating an intra-frame `push target; ...; ret` while `[entry_esp]` is still live on the stack.
 /// Excludes normal epilogues (`ESP > entry_esp`), coroutine stack switches (`Foreign`), unknown
 /// stdcall post-call stacks (`AtLeast`), and dynamic stack allocations (`Stack`).
 pub fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
+    intra_frame_ret_blocks_with(r, &|_| None)
+}
+
+/// `intra_frame_ret_blocks`, using `callee_pop(target)` (bytes popped past the return address by a
+/// known direct callee, H281) to preserve exact `ESP` across direct calls instead of degrading to
+/// `AtLeast`.
+pub fn intra_frame_ret_blocks_with(
+    r: &Region,
+    callee_pop: &dyn Fn(u32) -> Option<i32>,
+) -> Vec<bool> {
     let n = r.blocks.len();
     let mut out = vec![false; n];
     if r.split
@@ -4861,12 +4988,22 @@ pub fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
                     if let Some(to) = c.cont {
                         let mut next = [Av::Foreign; 8];
                         // `c.exit.state[ESP]` is pre-call ESP (before `call` pushes the return
-                        // address); a normal `ret`/`ret k` pops `4 + k`, so post-call ESP is
-                        // `>= pre_call_esp` with an unknown upper bound (stdcall/cdecl).
-                        next[ESP] = match vals[c.exit.state[ESP] as usize] {
-                            Av::Esp(d) | Av::Range(d, _) | Av::AtLeast(d) => Av::AtLeast(d),
-                            Av::Ebp(_) | Av::Stack => Av::Stack,
-                            Av::Foreign => Av::Foreign,
+                        // address); when the callee's stack cleanup (`ret n`) is statically known
+                        // (H281), keep exact `Esp(d + n)` / `Range(lo + n, hi + n)`. Otherwise
+                        // fall back to `AtLeast(d)` so unknown stdcall callees never cause false
+                        // positives (H275).
+                        let pop = c
+                            .stack_adj
+                            .map(|n| n as i32)
+                            .or_else(|| consts[c.exit.pc as usize].and_then(callee_pop));
+                        next[ESP] = match (vals[c.exit.state[ESP] as usize], pop) {
+                            (Av::Esp(d), Some(p)) => Av::Esp(d.wrapping_add(p)),
+                            (Av::Range(lo, hi), Some(p)) => {
+                                Av::Range(lo.saturating_add(p), hi.saturating_add(p))
+                            }
+                            (Av::Esp(d) | Av::Range(d, _) | Av::AtLeast(d), _) => Av::AtLeast(d),
+                            (Av::Ebp(_) | Av::Stack, _) => Av::Stack,
+                            (Av::Foreign, _) => Av::Foreign,
                         };
                         // H277: preserve all x86-32 ABI callee-saved GPRs:
                         // ebx (3), esi (4), edi (5), ebp (7).

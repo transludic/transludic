@@ -1393,20 +1393,16 @@ impl EntryFrame {
 }
 
 /// Whether `t` is a translated entry or real builtin (not the host-callback stop marker
-/// `RETURN_FROM_X86_ADDR32` / `Context::return_from_x86` and not a `dropped` interpreter row)
-/// that intra-frame `Flow::Ret(t)` may dispatch directly.
+/// `RETURN_FROM_X86_ADDR32` / `Context::return_from_x86` and not a `dropped` or `refused`
+/// interpreter row, H282) that intra-frame `Flow::Ret(t)` may dispatch directly.
 fn can_dispatch_intra_ret(ctx: &Context, t: u32) -> bool {
-    if t == crate::RETURN_FROM_X86_ADDR32 || df_set(ctx) {
+    if ctx.is_return_from_x86(t) || df_set(ctx) {
         return false;
     }
-    if ctx.find_func(t).is_some_and(|e| match e {
-        crate::codemap::FuncEntry::Ir { .. } => true,
-        crate::codemap::FuncEntry::Rust(f) => !std::ptr::fn_addr_eq(f, dropped as FuncFn),
-    }) {
+    if ctx.find_func(t).is_some_and(|e| !is_dropped_row(e)) {
         return true;
     }
-    ctx.find_block(t)
-        .is_some_and(|b| !std::ptr::fn_addr_eq(b, Context::return_from_x86 as crate::ContFn))
+    ctx.find_block(t).is_some()
 }
 
 fn dispatch_intra_ret(ctx: &mut Context, t: u32) -> Option<u32> {

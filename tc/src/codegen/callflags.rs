@@ -227,6 +227,12 @@ pub(super) fn marks(
         if !r.hooked && f.sum.x87_ret_depth() == Some(1) && ir.depths.contains_key(&r.pc) {
             bodies.fp.insert(r.pc);
         }
+        if !r.hooked
+            && let facts::Cleanup::Known(n) = f.sum.cleanup
+            && n >= 0
+        {
+            bodies.ret_pop.insert(r.pc, n);
+        }
         let mut entries = BTreeMap::new();
         for site in &f.sites {
             if let Some(pc) = site.cont

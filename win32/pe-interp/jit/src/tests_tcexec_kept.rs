@@ -274,8 +274,10 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
     const NORMAL: u32 = 0x10300;
     const SWITCH: u32 = 0x10400;
     const DIV_FN: u32 = 0x10500;
+    const STDCALL_CALLEE: u32 = 0x10580;
     const STDCALL_CALLER: u32 = 0x10600;
     const BRANCH_SKIP: u32 = 0x10700;
+    const CALL_PUSH_RET: u32 = 0x10800;
 
     // CALLER: push esi; call MID; add eax, 100; pop esi; ret  (return address after call is unkept!)
     let caller_code = assemble(
@@ -355,17 +357,42 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
         "r28_div",
     );
 
-    // STDCALL_CALLER (negative check): push 1; call NORMAL; ret (stdcall callee pops args)
+    // STDCALL_CALLEE (H290): real stdcall callee `add eax, 1; ret 4` (pops 4 arg bytes).
+    let stdcall_callee_code = assemble(
+        &b(|a| {
+            a.add(eax, 1)?;
+            a.ret_1(4)
+        }),
+        STDCALL_CALLEE,
+        "r28_stdcall_callee",
+    );
+
+    // STDCALL_CALLER (negative check): push 1; call STDCALL_CALLEE; ret (stdcall callee pops args)
     let stdcall_code = assemble(
         &b(|a| {
             a.push(1)?;
-            a.call(NORMAL as u64)?;
+            a.call(STDCALL_CALLEE as u64)?;
             a.ret()
         }),
         STDCALL_CALLER,
         "r28_stdcall",
     );
     let stdcall_ret = STDCALL_CALLER + 2 + 5;
+
+    // CALL_PUSH_RET (H281 positive check): push 1; call NORMAL; add esp, 4; push TARGET; ret
+    // (`NORMAL` ends in plain `ret` with pop = 0, so post-call ESP stays exact and `push; ret` is flagged!)
+    let call_push_ret_code = assemble(
+        &b(|a| {
+            a.push(1)?;
+            a.call(NORMAL as u64)?;
+            a.add(esp, 4)?;
+            a.push(TARGET as u32)?;
+            a.ret()
+        }),
+        CALL_PUSH_RET,
+        "r28_call_push_ret",
+    );
+    let call_push_ret_cont = CALL_PUSH_RET + 2 + 5;
 
     // BRANCH_SKIP (negative check): if (eax & 1) add esp, 4; ret (esp in Range(4, 8))
     let branch_skip_code = assemble(
@@ -393,11 +420,22 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
     let r_normal = lower(NORMAL, &normal_code, &[]);
     let r_switch = lower(SWITCH, &switch_code, &[]);
     let r_div = lower(DIV_FN, &div_code, &[]);
+    let r_stdcall_callee = lower(STDCALL_CALLEE, &stdcall_callee_code, &[]);
     let r_stdcall = lower(STDCALL_CALLER, &stdcall_code, &[stdcall_ret]);
     let r_branch = lower(BRANCH_SKIP, &branch_skip_code, &[branch_done]);
+    let r_call_push_ret = lower(CALL_PUSH_RET, &call_push_ret_code, &[call_push_ret_cont]);
 
     let regs = [
-        r_caller, r_mid, r_target, r_normal, r_switch, r_div, r_stdcall, r_branch,
+        r_caller,
+        r_mid,
+        r_target,
+        r_normal,
+        r_switch,
+        r_div,
+        r_stdcall_callee,
+        r_stdcall,
+        r_branch,
+        r_call_push_ret,
     ];
     let by_pc: HashMap<u32, &ir::Region> = regs.iter().map(|r| (r.pc, r)).collect();
     let resolve = |pc: u32| by_pc.contains_key(&pc).then(|| format!("tcc_{pc:x}"));
@@ -416,8 +454,9 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
     let (ll_normal_p, ll_normal_r) = llvm::module_tc_linked(&regs[3], &by_pc, &resolve, &plan);
     let (ll_switch_p, ll_switch_r) = llvm::module_tc_linked(&regs[4], &by_pc, &resolve, &plan);
     let (ll_div_p, ll_div_r) = llvm::module_tc_linked(&regs[5], &by_pc, &resolve, &plan);
-    let (ll_stdcall_p, ll_stdcall_r) = llvm::module_tc_linked(&regs[6], &by_pc, &resolve, &plan);
-    let (ll_branch_p, ll_branch_r) = llvm::module_tc_linked(&regs[7], &by_pc, &resolve, &plan);
+    let (ll_stdcall_p, ll_stdcall_r) = llvm::module_tc_linked(&regs[7], &by_pc, &resolve, &plan);
+    let (ll_branch_p, ll_branch_r) = llvm::module_tc_linked(&regs[8], &by_pc, &resolve, &plan);
+    let (ll_cpr_p, ll_cpr_r) = llvm::module_tc_linked(&regs[9], &by_pc, &resolve, &plan);
     let ll_caller_r = ll_caller_r.unwrap();
     let ll_mid_r = ll_mid_r.unwrap();
     let ll_target_r = ll_target_r.unwrap();
@@ -426,12 +465,13 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
     let ll_div_r = ll_div_r.unwrap();
     let ll_stdcall_r = ll_stdcall_r.unwrap();
     let ll_branch_r = ll_branch_r.unwrap();
+    let ll_cpr_r = ll_cpr_r.unwrap();
 
-    for (kind, needle, mid, negatives) in [
+    for (kind, needle, positives, negatives) in [
         (
             "portable",
             "@tcir_ret_dispatch(",
-            &ll_mid_p,
+            [("MID", &ll_mid_p), ("CALL_PUSH_RET", &ll_cpr_p)],
             [
                 ("NORMAL", &ll_normal_p),
                 ("SWITCH", &ll_switch_p),
@@ -443,7 +483,7 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
         (
             "register",
             "@tcir_ret_jump(",
-            &ll_mid_r,
+            [("MID", &ll_mid_r), ("CALL_PUSH_RET", &ll_cpr_r)],
             [
                 ("NORMAL", &ll_normal_r),
                 ("SWITCH", &ll_switch_r),
@@ -453,10 +493,12 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
             ],
         ),
     ] {
-        assert!(
-            mid.contains(needle),
-            "{kind} MID (esp = entry_esp - 8 at ret) must emit {needle}:\n{mid}"
-        );
+        for (name, ll) in positives {
+            assert!(
+                ll.contains(needle),
+                "{kind} {name} must emit {needle}:\n{ll}"
+            );
+        }
         for (name, ll) in negatives {
             assert!(
                 !ll.contains(needle),
@@ -771,4 +813,80 @@ fn intra_frame_push_ret_unwind_cap_flat_dos_and_wasm() {
             );
         }
     }
+}
+
+/// H284: in portable form (all flat DOS code), a helper like `_chkstk` / `alloca` that lowers
+/// `esp` below `entry_esp` and copies `[entry_esp]` to `[esp]` before `ret` must compare the
+/// popped return address against `%entry_ret` and return normally to its caller instead of
+/// dispatching the caller's return address nested inside the helper via `@tcir_ret_dispatch`.
+#[test]
+fn h284_portable_chkstk_returns_normally_without_nesting() {
+    let _serial = crate::tests_exec::serial();
+    const CHKSTK: u32 = 0x10900;
+    const CALLER_RET: u32 = 0x10940;
+
+    // CHKSTK: sub esp, 0x20; mov eax, [esp + 0x20]; mov [esp], eax; ret
+    let chkstk_code = assemble(
+        &b(|a| {
+            a.sub(esp, 0x20)?;
+            a.mov(eax, dword_ptr(esp + 0x20))?;
+            a.mov(dword_ptr(esp), eax)?;
+            a.ret()
+        }),
+        CHKSTK,
+        "h284_chkstk",
+    );
+    let blks = blocks_of(&chkstk_code, CHKSTK, &[]);
+    let refs: Vec<_> = blks.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let r_chkstk = front::tcfn::lower(&front::tcfn::form(CHKSTK, &refs).unwrap()).0;
+    let ll = llvm::module_tc(&[&r_chkstk], &|_| None);
+    assert!(
+        ll.contains("%entry_ret") && ll.contains("@tcir_ret_dispatch("),
+        "H284: portable chkstk must compare popped pc against %entry_ret:\n{ll}"
+    );
+
+    let stub_ll = stubs(&BTreeSet::new());
+    let Some(m) = load_modules(
+        &[ll.as_str(), stub_ll.as_str()],
+        "h284_portable_chkstk",
+        &[CHKSTK],
+    ) else {
+        return;
+    };
+    static FN: Mutex<usize> = Mutex::new(0);
+    *FN.lock().unwrap() = m.fns[0] as usize;
+    fn run_chkstk(ctx: &mut Context, entry: u32) -> u32 {
+        let f = unsafe { std::mem::transmute::<usize, runtime::tcir::TFn>(*FN.lock().unwrap()) };
+        runtime::tcir::enter(ctx, entry, CHKSTK, f)
+    }
+    fn bad_caller_ret(ctx: &mut Context, _entry: u32) -> u32 {
+        ctx.cpu.regs.edx = 0xdead;
+        0x20000
+    }
+    let rows: &'static [(u32, FuncFn)] = Box::leak(Box::new([
+        (CHKSTK, run_chkstk as FuncFn),
+        (CALLER_RET, bad_caller_ret as FuncFn),
+    ]));
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::made(rows),
+    );
+    init(&mut ctx, 1);
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.cpu.regs.edx = 0;
+    ctx.push32(CALLER_RET);
+    let got = ctx.dispatch(CHKSTK);
+    assert_eq!(
+        got, CALLER_RET,
+        "H284: portable chkstk must return CALLER_RET directly"
+    );
+    assert_eq!(
+        ctx.cpu.regs.edx, 0,
+        "H284: portable chkstk must NOT nest into CALLER_RET"
+    );
+    assert_eq!(ctx.cpu.regs.esp, 0x80000 - 0x20);
 }

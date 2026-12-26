@@ -3761,7 +3761,13 @@ fn function(
         callee,
         outside,
         pops,
-        intra_ret: crate::llvm::intra_frame_ret_blocks(r),
+        intra_ret: crate::llvm::intra_frame_ret_blocks_with(r, &|t| match (callee)(t) {
+            Callee::Sum(s) => match s.cleanup {
+                Cleanup::Known(n) if n >= 0 => Some(n),
+                _ => None,
+            },
+            Callee::None => None,
+        }),
     };
     let mut states: Vec<Option<State>> = vec![None; n];
     let entry = r.blocks.iter().position(|b| b.pc == r.pc);

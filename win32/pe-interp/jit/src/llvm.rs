@@ -24,8 +24,10 @@ use crate::ir::*;
 
 #[path = "llvm_indirect.rs"]
 mod indirect;
+#[allow(unused_imports)]
+pub use body::intra_frame_ret_blocks;
 pub use body::{
-    BodyFacts, compute_cycle_cuts, intra_frame_ret_blocks, prove_closed_callees,
+    BodyFacts, compute_cycle_cuts, intra_frame_ret_blocks_with, prove_closed_callees,
     prove_normal_returns, prove_setjmp, prove_stack_switch, prove_unread_ret_addr,
 };
 pub use indirect::{Callbacks, Indirect};
@@ -2028,9 +2030,12 @@ impl Lx<'_> {
                 let esp = self.val(x.state[P_ESP as usize]);
                 let tag = self.fresh("ret_intra");
                 let (jump_lbl, ret_lbl) = (self.fresh("retjump"), self.fresh("retok"));
+                // H284: also compare `pc != %entry_ret` so helpers like `_chkstk` / `alloca`
+                // (`sub esp, N; mov eax, [esp+N]; mov [esp], eax; ret`) return normally instead
+                // of dispatching the caller's continuation nested inside the helper.
                 let _ = writeln!(
                     self.body,
-                    "  %{tag}st = icmp eq i32 %pc_in, {}\n  %{tag}df = sub i32 %e6, {esp}\n  %{tag}lo = icmp ule i32 %{tag}df, 1048576\n  %{tag}nz = icmp ne i32 {pc}, 0\n  %{tag}a = and i1 %{tag}st, %{tag}lo\n  %{tag}ok = and i1 %{tag}a, %{tag}nz\n  br i1 %{tag}ok, label %{jump_lbl}, label %{ret_lbl}, !prof !{{!\"branch_weights\", i32 1, i32 2000}}",
+                    "  %{tag}st = icmp eq i32 %pc_in, {}\n  %{tag}df = sub i32 %e6, {esp}\n  %{tag}lo = icmp ule i32 %{tag}df, 1048576\n  %{tag}ne = icmp ne i32 {pc}, %entry_ret\n  %{tag}nz = icmp ne i32 {pc}, 0\n  %{tag}a = and i1 %{tag}st, %{tag}lo\n  %{tag}c = and i1 %{tag}ne, %{tag}nz\n  %{tag}ok = and i1 %{tag}a, %{tag}c\n  br i1 %{tag}ok, label %{jump_lbl}, label %{ret_lbl}, !prof !{{!\"branch_weights\", i32 1, i32 2000}}",
                     self.r.pc as i32
                 );
                 self.label(jump_lbl);
@@ -7527,11 +7532,29 @@ fn emit_with<'a>(
     let fallback_facts = body::FallbackFacts::default();
     let separate_mid = matches!(mode, EntryMode::OtherEntry)
         && (links.row.is_none_or(|row| row.mid_apart) || links.internal_mid);
-    let intra_ret_blocks = if tc.is_some() && !r.split && values.is_none() && !separate_mid {
-        body::intra_frame_ret_blocks(r)
-    } else {
-        vec![false; r.blocks.len()]
-    };
+    let intra_ret_blocks =
+        if tc.is_some() && !r.split && !r.real && values.is_none() && !separate_mid {
+            body::intra_frame_ret_blocks_with(r, &|t| {
+                links
+                    .facts
+                    .and_then(|f| f.ret_pop.get(&t).copied())
+                    .or_else(|| {
+                        links
+                            .by_pc
+                            .and_then(|m| m.get(&t))
+                            .and_then(|cr| body::direct_ret_pop(cr))
+                    })
+            })
+        } else {
+            vec![false; r.blocks.len()]
+        };
+    if !bodies_form && intra_ret_blocks.iter().any(|&b| b) {
+        // H284: snapshot `[entry_esp]` at entry for the portable-form `pc != %entry_ret` check.
+        let mut er = String::new();
+        let p = body::emit_mem_ptr(&mut er, "%e6", "%er_", links.addresses.is_folded());
+        let _ = writeln!(er, "  %entry_ret = load i32, ptr {p}, align 1, !tbaa !4");
+        entry.insert_str(entry_zext_pos, &er);
+    }
     for bi in 0..r.blocks.len() {
         if !live[bi] {
             bodies.push((String::new(), Vec::new()));

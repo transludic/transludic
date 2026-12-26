@@ -611,7 +611,12 @@ pub fn analyze(regions: &[&Region], facts: &Facts, callers: &Callers) -> BTreeMa
     };
     for (pc, r) in &order {
         let (f, first) = base[pc];
-        let intra_ret = crate::llvm::intra_frame_ret_blocks(r);
+        let intra_ret = crate::llvm::intra_frame_ret_blocks_with(r, &|t| {
+            facts.funcs.get(&t).and_then(|ff| match ff.sum.cleanup {
+                super::Cleanup::Known(n) if n >= 0 => Some(n),
+                _ => None,
+            })
+        });
         for (bi, b) in r.blocks.iter().enumerate() {
             let konst = |v: V| match b.ops.get(v as usize) {
                 Some(Op::Const(c)) => Some(*c),
