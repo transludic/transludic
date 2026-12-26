@@ -1,5 +1,5 @@
 //! EnableThemeDialogTexture's setting of a window that was refused while it was created:
-//! testdata/uxtheme_refused_window.wine.txt, the output of deusex-web's
+//! uxtheme/testdata/uxtheme_refused_window.wine.txt, the output of deusex-web's
 //! tools/wineprobe/uxtheme_refused_window.c under Wine 12.
 
 use std::{cell::RefCell, rc::Rc};
@@ -7,7 +7,7 @@ use std::{cell::RefCell, rc::Rc};
 use super::*;
 use crate::test_util::{CALLBACK_4, ON_CALLBACK};
 
-const RECORDING: &str = include_str!("testdata/uxtheme_refused_window.wine.txt");
+const RECORDING: &str = include_str!("uxtheme/testdata/uxtheme_refused_window.wine.txt");
 const CLASS: u32 = 0x1_0000;
 const WNDCLASS: u32 = 0x1_0100;
 const WM_CREATE: u32 = 0x0001;

@@ -1011,7 +1011,7 @@ pub fn ExtractIconExA(
 /// PATH's; the program's own directory isn't searched. A name without an extension is tried with
 /// .pif, .com, .exe, .bat, .lnk and .cmd in each directory in turn, and as it is only when no
 /// directory has any of those.
-// Source: Wine runs shell32_find_executable.c (testdata/find_executable.wine.txt), shellfind.c,
+// Source: Wine runs shell32_find_executable.c (shell32/testdata/find_executable.wine.txt), shellfind.c,
 // shellfind2.c and shellfind3.c (Microsoft names no order)
 fn locate_program(name: &str, base: &str) -> Option<String> {
     let inside = |dir: &str| format!("{}\\{name}", dir.trim_end_matches(['\\', '/']));

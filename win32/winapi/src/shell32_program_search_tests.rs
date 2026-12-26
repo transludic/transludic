@@ -1,4 +1,4 @@
-//! Which file FindExecutable finds: the cases of testdata/find_executable.wine.txt, one test for
+//! Which file FindExecutable finds: the cases of shell32/testdata/find_executable.wine.txt, one test for
 //! each of its headings but the last. The recording is the output of deusex-web's
 //! tools/wineprobe/shell32_find_executable.c under Wine 12; its first comment explains the cases.
 //! Its last heading, screen savers, isn't replayed: whether a .scr has a program depends on the file
@@ -8,7 +8,7 @@ use runtime::Context;
 
 use super::FindExecutableA;
 
-const RECORDING: &str = include_str!("testdata/find_executable.wine.txt");
+const RECORDING: &str = include_str!("shell32/testdata/find_executable.wine.txt");
 const NAME: u32 = 0x1_0000;
 const DIR: u32 = 0x1_0400;
 const OUT: u32 = 0x1_0800;
