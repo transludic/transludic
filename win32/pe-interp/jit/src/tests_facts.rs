@@ -4386,6 +4386,44 @@ fn h509_frame_escape_in_callee_saved_reg_through_maybe_target() {
     }
 }
 
+/// A target that data flow alone knows may hand a stack address back, as one the call names may
+/// (`a_callee_that_hands_back_a_frame_pointer`): a load through it may be of an argument.
+#[test]
+fn a_maybe_target_that_hands_back_a_frame_pointer() {
+    const A: u32 = 0x3000;
+    // The target is below its caller, so its facts are there first.
+    let g: Body = |a| {
+        a.mov(esi, F)?;
+        a.call(A as u64)?;
+        a.call(esi)?;
+        a.mov(eax, dword_ptr(eax + 4))?;
+        a.ret()
+    };
+    let stack: Body = |a| {
+        a.lea(eax, dword_ptr(esp + 4))?;
+        a.ret()
+    };
+    let data: Body = |a| {
+        a.mov(eax, DATA)?;
+        a.ret()
+    };
+    for mode in [Mode::Strict, Mode::Private] {
+        // The function's own return says where esp is after the call.
+        let opt = Options {
+            mode,
+            pops: true,
+            ..STRICT
+        };
+        for (f, hands) in [(stack, true), (data, false)] {
+            let got = facts(&[region(F, f), region(G, g), region(A, |a| a.ret())], opt);
+            assert_eq!(got.funcs[&F].sum.ret_stack != 0, hands);
+            let gf = &got.funcs[&G];
+            assert_eq!((gf.sites[1].target, gf.sites[1].maybe), (None, Some(F)));
+            assert_eq!(gf.live.args_indexed, hands, "{mode:?}");
+        }
+    }
+}
+
 /// A target that data flow alone knows and that never returns doesn't say the call never does: the
 /// pointer may hold another function. What that does to the x87 stack isn't known.
 #[test]

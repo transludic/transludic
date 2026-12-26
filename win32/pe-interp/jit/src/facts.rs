@@ -3759,6 +3759,7 @@ impl Walk<'_> {
                             s.flags_pass |= ms.flags_pass;
                             s.reads |= ms.reads;
                             s.may_write |= ms.may_write;
+                            s.ret_stack |= ms.ret_stack;
                         }
                         Callee::None => {
                             s.flags_read = FLAGS_IN;

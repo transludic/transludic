@@ -271,6 +271,54 @@ fn leaf_locals_zero_guest_mem_x64_and_wasm() {
     l.run(DONE, none);
 }
 
+/// A call through a pointer whose target data flow alone knows, and that hands back the address of a
+/// slot (`lea eax, [esp + 4]`): the store through it is one to the slot, which so stays in memory.
+#[test]
+fn a_slot_s_address_from_a_maybe_target() {
+    let _serial = crate::tests_exec::serial();
+    let caller: Body = |a| {
+        a.sub(esp, 8)?;
+        a.mov(dword_ptr(esp), eax)?;
+        a.mov(dword_ptr(esp + 4), edx)?;
+        a.mov(esi, at(1))?;
+        a.call(at(2) as u64)?;
+        a.add(dword_ptr(esp), ecx)?;
+        a.call(esi)?;
+        a.mov(dword_ptr(eax), 0x55)?;
+        a.mov(ecx, dword_ptr(esp))?;
+        a.add(dword_ptr(esp), ecx)?;
+        a.mov(eax, dword_ptr(esp))?;
+        a.add(esp, 8)?;
+        a.ret()
+    };
+    // Calls the target itself first, whose facts so are there before the caller's.
+    let outer: Body = |a| {
+        a.call(at(1) as u64)?;
+        a.call(at(3) as u64)?;
+        a.ret()
+    };
+    let slot: Body = |a| {
+        a.lea(eax, dword_ptr(esp + 4))?;
+        a.ret()
+    };
+    let data: Body = |a| {
+        a.mov(eax, DATA + 0x20)?;
+        a.ret()
+    };
+    for (name, target, stays) in [
+        ("alloca_maybe_slot", slot, true),
+        ("alloca_maybe_data", data, false),
+    ] {
+        let funs: [Body; 4] = [outer, target, |a| a.ret(), caller];
+        let Some((mut l, wasm)) = link_alloca(name, &funs, BodyFacts::default(), &|_| false) else {
+            return;
+        };
+        l.run(DONE, none);
+        // (On x86-64 it stays in memory for either target.)
+        assert_eq!(!wasm[3].contains("%fslot_"), stays, "{name}: {}", wasm[3]);
+    }
+}
+
 /// Refused call at depth bound inside a promoted recursive frame: cold-exit materializer writes
 /// all live promoted slots back to guest `%mem` so the interpreter finishes with identical state!
 #[test]
