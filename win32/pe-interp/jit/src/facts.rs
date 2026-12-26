@@ -964,6 +964,8 @@ pub struct FuncFacts {
     /// Per register: why it isn't kept (None: kept).
     pub reg_why: [Option<Why>; 8],
     pub blocks: Vec<BlockFacts>,
+    /// Per block of `blocks`: what it does when a call through a pointer enters it.
+    pub enters: Vec<Enter>,
     pub counts: Counts,
     pub sites: Vec<Site>,
     /// The first reached block whose entry esp is unknown, and why.
@@ -1028,7 +1030,41 @@ pub struct LiveFacts {
     pub frame: Bytes,
 }
 
+/// What a callee a call through a pointer enters at `pc` does with what it is entered with, in
+/// the form of `Options::pointer`, `pointer_regs` and `pointer_pass`.
+#[derive(Clone, Copy, Debug)]
+pub struct Enter {
+    pub pc: u32,
+    pub flags: [u32; 3],
+    pub regs: [u8; 5],
+    pub pass: [u32; 8],
+}
+
 impl FuncFacts {
+    /// Where a call or jump through a pointer enters the function, if `open` says of each
+    /// address whether it is somewhere: at its start, and at any other block, whose return is
+    /// one of this function.
+    pub fn entered(&self, open: &dyn Fn(u32) -> bool) -> Vec<Enter> {
+        let s = &self.sum;
+        let start = Enter {
+            pc: self.pc,
+            flags: [s.flags_read, s.flags_side, s.flags_pass],
+            regs: [
+                s.live & !s.live_exposed,
+                s.live_side,
+                !s.must_write,
+                s.live_exposed,
+                s.ret_wild,
+            ],
+            pass: s.through(0),
+        };
+        let inner = self.enters.iter().filter(|e| e.pc != self.pc);
+        (std::iter::once(&start).chain(inner))
+            .filter(|e| open(e.pc))
+            .copied()
+            .collect()
+    }
+
     /// Every `ret` of the function pops the word at its entry esp, and no store of the
     /// function is shown to hit that word: none at a known offset to any byte of it (a push
     /// after the address was popped is one), no call that pushes its return address there. So
@@ -4074,6 +4110,27 @@ fn function(
             lv.args = 1 << 31;
         }
     }
+    let enters = (r.blocks.iter().enumerate())
+        .map(|(bi, b)| {
+            let (l, f) = (&uses[bi], &live[bi]);
+            let [used, side, same, seen] = regs_of(l);
+            // A block that is only entered by dispatch: what it calls wasn't looked at.
+            let wild = if states[bi].is_some() {
+                lv.ret_wild
+            } else {
+                0xff
+            };
+            Enter {
+                pc: b.pc,
+                flags: strict(f),
+                regs: [used, side, same | wild | !ALL, seen & !used, wild],
+                pass: std::array::from_fn(|k| match (wild | !ALL) >> k & 1 {
+                    0 => l[PASS + k].bits[k],
+                    _ => !0,
+                }),
+            }
+        })
+        .collect();
     let conts: BTreeSet<B> = r
         .blocks
         .iter()
@@ -4200,6 +4257,7 @@ fn function(
         sum,
         reg_why,
         blocks,
+        enters,
         counts,
         sites,
         esp_lost,
@@ -4485,9 +4543,9 @@ fn analyze_in(m: &Module, opt: Options, outside: Outside) -> Facts {
     }
 }
 
-/// The facts when a callee reached through a pointer is one of the functions `open` names
-/// (its address is somewhere: in the image, exported) or a Windows function, which reads the
-/// direction flag at most. `Options::pointer` is then what those functions do with the
+/// The facts when a callee reached through a pointer is one of the functions `open` names or a
+/// block of one (`FuncFacts::entered`; its address is somewhere: in the image, exported), or a
+/// Windows function, which reads the direction flag at most. `Options::pointer` is then what those functions do with the
 /// incoming flags: the smallest masks that agree with the facts they give, and at least
 /// `floor`. Returns the facts, the masks, and how many times the regions were analysed. The
 /// floor `[0; 3]` takes a function `open` names that isn't among the regions to read the
@@ -4518,21 +4576,12 @@ pub fn analyze_closed(
         rounds += 1;
         let (mut found, mut regs) = (opt.pointer, opt.pointer_regs);
         let mut pass = opt.pointer_pass;
-        for (_, f) in facts.funcs.iter().filter(|&(&pc, _)| open(pc)) {
-            let through = f.sum.through(0);
-            for k in 0..8 {
-                pass[k] |= through[k];
-            }
+        for e in facts.funcs.values().flat_map(|f| f.entered(open)) {
+            pass.iter_mut().zip(e.pass).for_each(|(a, b)| *a |= b);
+            regs.iter_mut().zip(e.regs).for_each(|(a, b)| *a |= b);
             if opt.pointer_flags {
-                found[0] |= f.sum.flags_read;
-                found[1] |= f.sum.flags_side;
-                found[2] |= f.sum.flags_pass;
+                found.iter_mut().zip(e.flags).for_each(|(a, b)| *a |= b);
             }
-            regs[0] |= f.sum.live & !f.sum.live_exposed;
-            regs[1] |= f.sum.live_side;
-            regs[2] |= !f.sum.must_write;
-            regs[3] |= f.sum.live_exposed;
-            regs[4] |= f.sum.ret_wild;
         }
         if found == opt.pointer && regs == opt.pointer_regs && pass == opt.pointer_pass {
             return (facts, found, rounds);
@@ -4599,8 +4648,8 @@ impl Reader {
 
 /// Who else may call into the regions.
 pub struct Callers<'a> {
-    /// A function whose address is somewhere a call or jump through a pointer can take it from
-    /// (in the image, exported).
+    /// A function's or a block's address that is somewhere a call or jump through a pointer
+    /// can take it from (in the image, exported).
     pub open: &'a dyn Fn(u32) -> bool,
     /// Addresses that code outside the regions calls or jumps to directly, with continuations
     /// nothing is known of.
@@ -4610,6 +4659,13 @@ pub struct Callers<'a> {
     pub indirect: u32,
     /// A chunk of a split function: the function's entry.
     pub whole: &'a dyn Fn(u32) -> Option<u32>,
+}
+
+impl Callers<'_> {
+    /// A call or jump through a pointer may enter `f`, at its start or in the middle.
+    pub fn enter(&self, f: &FuncFacts) -> bool {
+        !f.entered(self.open).is_empty()
+    }
 }
 
 /// The flags each function's normal returns must leave (`return_flags`).
@@ -4724,7 +4780,7 @@ pub fn return_flags(facts: &Facts, callers: &Callers) -> ReturnFlags {
                 Some(at) => Reader::Indirect(at),
                 None => Reader::Outside,
             };
-            for &pc in facts.funcs.keys().filter(|&&pc| (callers.open)(pc)) {
+            for (&pc, _) in facts.funcs.iter().filter(|(_, f)| callers.enter(f)) {
                 changed |= add(&mut need, pc, indirect, why);
             }
         }
@@ -4801,7 +4857,7 @@ pub fn return_regs(facts: &Facts, callers: &Callers, pointer: u8) -> (BTreeMap<u
                 changed |= add(&mut need, a, other);
             }
         }
-        for &pc in facts.funcs.keys().filter(|&&pc| (callers.open)(pc)) {
+        for (&pc, _) in facts.funcs.iter().filter(|(_, f)| callers.enter(f)) {
             changed |= add(&mut need, pc, indirect);
         }
         if !changed {

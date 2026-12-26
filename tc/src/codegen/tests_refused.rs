@@ -16,6 +16,8 @@ mod chunk;
 mod elsewhere;
 #[path = "tests_refused_flags.rs"]
 mod flags;
+#[path = "tests_refused_inner.rs"]
+mod inner;
 #[path = "tests_refused_ranges.rs"]
 mod ranges;
 #[path = "tests_refused_steps.rs"]
@@ -66,6 +68,8 @@ struct Program {
     image: Vec<u8>,
     /// The writable sections.
     writable: Vec<std::ops::Range<u32>>,
+    /// tc --scan-memory: code addresses in the data are found.
+    scan_memory: bool,
 }
 
 fn assemble(c: &Case, n: usize, env: &Env) -> (Vec<u8>, Vec<u32>) {
@@ -119,6 +123,7 @@ fn program(cases: Vec<Case>) -> Program {
         at,
         image,
         writable: vec![],
+        scan_memory: false,
     }
 }
 
@@ -176,6 +181,7 @@ fn gathered(p: &Program, steps: Option<super::Steps>, sse: bool) -> State {
         entry_points: (p.at.iter().flatten())
             .map(|&a| EntryPoint::Single(IP::Flat(a)))
             .collect(),
+        scan_memory: p.scan_memory,
         ..Default::default()
     });
     s

@@ -407,6 +407,8 @@ pub struct Ir {
     pub loops: String,
     /// The instructions left to an interpreter step (tcir_steps.rs).
     pub steps: Vec<super::tcir_steps::Site>,
+    /// The blocks whose address is taken (State::taken).
+    pub taken: Vec<u32>,
 }
 
 impl Ir {

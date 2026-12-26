@@ -2026,7 +2026,10 @@ regs.esp = {stack_pointer:#x};
         let mut cold_text = String::new();
         let mut cold_boundaries = vec![0usize];
         let mut static_fpu = 0;
-        let mut ir = tcir::Ir::default();
+        let mut ir = tcir::Ir {
+            taken: self.taken.to_vec(),
+            ..Default::default()
+        };
         // What a flat DOS module in IR mode has that isn't lowered: an error (tcir_dos.rs).
         let mut refused = tcir_dos::Refused::default();
         // Codegen gaps are caught per instruction (gen_instr_caught), which keeps their panics'

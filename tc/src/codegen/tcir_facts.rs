@@ -391,7 +391,8 @@ fn root_cols(facts: &Facts, pc: u32, why: Option<Why>) -> (String, String) {
 
 /// What the analysis is told of a module besides its regions.
 pub(super) struct Told<'b> {
-    /// Functions whose address is somewhere in the image's bytes, and the exported ones.
+    /// Functions whose address is somewhere in the image's bytes, blocks in the middle of one
+    /// whose address the program takes (deusex-web issue 3445), and the exported functions.
     taken: HashSet<u32>,
     exported: HashSet<u32>,
     /// The calls and jumps that end in a Windows function.
@@ -498,10 +499,11 @@ impl<'b> Told<'b> {
             }
         }
         unseen_direct.extend(in_image_rel(image, part, blocks, &lowered, &having));
+        let inner = ir.taken.iter().filter(|b| !entries.contains(b)).copied();
         Told {
             sharing: sharing.len(),
             split: &part.split,
-            taken: in_image(image, &entries),
+            taken: in_image(image, &entries).into_iter().chain(inner).collect(),
             exported: exports.iter().copied().collect(),
             windows,
             slots,
@@ -514,7 +516,8 @@ impl<'b> Told<'b> {
         }
     }
 
-    /// A call or jump through a pointer can take this function's address from somewhere.
+    /// A call or jump through a pointer can take this function's or block's address from
+    /// somewhere.
     pub(super) fn open(&self, pc: u32) -> bool {
         self.taken.contains(&pc) || self.exported.contains(&pc)
     }
@@ -886,18 +889,11 @@ pub(super) fn dump(
         // What the callees reached through pointers were taken to do with the registers.
         let pointer_regs = match pointers {
             Pointers::Unknown => facts::POINTER_REGS_UNKNOWN,
-            Pointers::Closed => facts.funcs.iter().filter(|&(&pc, _)| told.open(pc)).fold(
-                facts::POINTER_REGS_OUTSIDE,
-                |m, (_, f)| {
-                    [
-                        m[0] | f.sum.live & !f.sum.live_exposed,
-                        m[1] | f.sum.live_side,
-                        m[2] | !f.sum.must_write,
-                        m[3] | f.sum.live_exposed,
-                        m[4] | f.sum.ret_wild,
-                    ]
-                },
-            ),
+            Pointers::Closed => (facts.funcs.values())
+                .flat_map(|f| f.entered(&|pc| told.open(pc)))
+                .fold(facts::POINTER_REGS_OUTSIDE, |m, e| {
+                    std::array::from_fn(|k| m[k] | e.regs[k])
+                }),
         };
         if name == RULE.0 {
             for (pc, bits) in facts.flags_unfed(&ours, &|pc| told.open(pc)) {

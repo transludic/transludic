@@ -551,7 +551,7 @@ impl Frame {
 
 /// What the callers outside the regions and the setjmp family say (`Facts::frames`).
 pub struct Around<'a> {
-    /// The function's address is somewhere: a call through a pointer may reach it.
+    /// The function's or block's address is somewhere: a call through a pointer may reach it.
     pub open: &'a dyn Fn(u32) -> bool,
     /// Code outside the regions, of the same program, may call it.
     pub unseen: &'a dyn Fn(u32) -> bool,
@@ -603,7 +603,7 @@ impl Facts {
             let by = |n| pointer.get(&n).copied().unwrap_or(i32::MAX);
             let any = match f.sum.cleanup {
                 _ if (around.unseen)(pc) => 0,
-                _ if !(around.open)(pc) => i32::MAX,
+                _ if f.entered(around.open).is_empty() => i32::MAX,
                 Cleanup::Known(n) => by(Some(n)).min(by(None)),
                 _ => pointer.values().copied().min().unwrap_or(i32::MAX),
             };

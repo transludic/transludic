@@ -716,7 +716,7 @@ pub fn analyze(regions: &[&Region], facts: &Facts, callers: &Callers) -> BTreeMa
     };
     let open = order
         .iter()
-        .filter(|&(&pc, r)| r.hooked || (callers.open)(pc))
+        .filter(|&(pc, r)| r.hooked || facts.funcs.get(pc).is_some_and(|f| callers.enter(f)))
         .map(|(pc, _)| pc);
     for f in callers.direct.iter().chain(open).filter_map(|&t| of(t)) {
         ask(&mut m, f, EVERY);
