@@ -14,8 +14,11 @@
 //! jump table is known: a word in a recognised jump table is a label of that switch, not a
 //! name.
 //!
-//! Erring towards "taken" only costs speed. Missing one costs speed too, not correctness: a
-//! pc that reaches dispatch and isn't an entry runs in the interpreter to the next one.
+//! Erring towards "taken" only costs speed. Missing one can give a wrong value: IR mode goes by
+//! this set for what a call through a pointer hands over and gets back (codegen/tcir_facts.rs,
+//! deusex-web issue 3445). A block entered by an address this set lacks may find a register it
+//! reads never set, and one it returns, or its callee does, dropped. That the interpreter runs
+//! such a block when nothing else does doesn't help: its caller is compiled.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -84,8 +87,8 @@ impl<'a> Traverse<'a> {
                 out.extend(ins.iter().filter_map(|i| value(&i.iced, &code)));
             }
         }
-        // Without either, a code address written into data goes unseen. Its block is then no
-        // entry: still run when reached, but by the interpreter.
+        // Without either, a code address written into data goes unseen: its block is then no
+        // entry, and isn't counted as one that a pointer reaches (see above).
         if relocated.is_empty()
             && !self.gather.scan_memory
             && matches!(self.module, Module::Windows(_))
