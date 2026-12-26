@@ -1181,6 +1181,12 @@ pub fn CopyImage(
         }
         IMAGE_ICON | IMAGE_CURSOR => {
             let Some((orig_w, orig_h)) = icon_size(hImage) else {
+                if super::cursor_file::is_file_cursor(hImage) {
+                    crate::faked::faked!(
+                        "user32",
+                        "CopyImage: no copy of a cursor from LoadCursorFromFile (NULL, ERROR_INVALID_CURSOR_HANDLE)"
+                    );
+                }
                 crate::kernel32::set_last_error(ERROR_INVALID_CURSOR_HANDLE);
                 return 0;
             };

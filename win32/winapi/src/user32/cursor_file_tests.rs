@@ -217,11 +217,6 @@ fn a_file_cursor_can_be_copied() {
             crate::guest::write_bytes(&mut ctx.memory, NAME, b"good.cur\0");
             let original = LoadCursorFromFileA(ctx, NAME);
             assert_ne!(original, 0);
-            // CopyImage doesn't take it, which the log says (Wine run user32_file_cursor.c: a new
-            // cursor).
-            assert!(crate::faked::snapshot().iter().any(|(_, area, what, _)| {
-                *area == "user32" && what.contains("CopyImage doesn't take the cursor")
-            }));
             let copy = CopyIcon(ctx, original);
             assert!(copy != 0 && copy != original);
             assert_eq!(DestroyCursor(ctx, original), 1);

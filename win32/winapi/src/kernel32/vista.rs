@@ -2257,7 +2257,6 @@ fn map_view_internal(
     let _ = file.seek(SeekFrom::Start(pos));
     let view_prot = view_protection(dwDesiredAccess);
     let writable = !image && matches!(view_prot, 0x04 | 0x40);
-    let clean = if writable { buf.to_vec() } else { Vec::new() };
     let host_path = super::file::handle_path(file_h.to_raw());
     let view_path = host_path.as_ref().map(|p| p.to_string_lossy().into_owned());
     super::k32file3::view_mapped(hFileMappingObject.to_raw(), addr);
@@ -2280,7 +2279,8 @@ fn map_view_internal(
             file_offset: offset,
             writable,
             host_path,
-            clean: Arc::new(Mutex::new(clean)),
+            // (map_view fills it, without the kernel32 lock.)
+            clean: Default::default(),
         });
     VIEWS
         .lock()
