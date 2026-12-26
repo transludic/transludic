@@ -7153,6 +7153,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
         slots: 0,
         frames: f.frames.clone(),
         entries: Vec::new(),
+        stepped: f.stepped.clone(),
         x87: mode,
         dos: f.dos.is_some(),
         writes_df,

@@ -19,8 +19,11 @@
 //! An `__m128` or `__m64` argument or result, and the C runtime's `__libm_sse2_*` functions, go
 //! through pointers so.
 //!
-//! **Ways out that say nothing** (a trap, a guard, a divide error's handler, a call that returns
-//! elsewhere) aren't reads. The code may go on where it was, though: the cold path has to store
+//! **An interpreter step** (an `EXIT_TRAP` in `Region::stepped`) is one of those too: the
+//! instruction may be a call, and the function goes on after it by dispatch.
+//!
+//! **Ways out that say nothing** (another trap, a guard, a divide error's handler, a call that
+//! returns elsewhere) aren't reads. The code may go on where it was, though: the cold path has to store
 //! the words read from there on that the function changed and hasn't stored (`Func::words`).
 //!
 //! **The moves.** At every way out the runtime CPU has each word somebody still reads there. So
@@ -631,6 +634,7 @@ pub fn analyze(regions: &[&Region], facts: &Facts, callers: &Callers) -> BTreeMa
                 (EXIT_RET | EXIT_JUMP | EXIT_NEXT, None) if Walk::table_default(x, &b.ops) => {
                     Way::Side
                 }
+                (EXIT_TRAP, _) if r.stepped.contains(&x.at) => Way::Anything,
                 (EXIT_TRAP | EXIT_GUARD | EXIT_UNWIND | EXIT_ENTRY, _) => Way::Side,
                 _ => Way::Anything,
             };

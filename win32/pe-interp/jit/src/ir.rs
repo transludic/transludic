@@ -898,6 +898,9 @@ pub struct Region {
     /// with that block's parameters from the state struct; an entry pc not listed leaves with
     /// `EXIT_ENTRY`.
     pub entries: Vec<(u32, B)>,
+    /// tc: the instructions left to an interpreter step (front.rs `Formed::stepped`). An
+    /// `EXIT_TRAP` at one of them comes back, by dispatch.
+    pub stepped: std::collections::HashSet<u32>,
     /// The control words its x87 ops are emitted for (front.rs lower_cfg).
     pub x87: X87Mode,
     /// A flat DOS program's function (front_dos.rs): calls pass the flags both ways, and the

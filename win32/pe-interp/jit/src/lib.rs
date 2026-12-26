@@ -250,6 +250,8 @@ mod tests_native32;
 #[cfg(test)]
 mod tests_tcexec_steps;
 #[cfg(test)]
+mod tests_tcexec_stepvec;
+#[cfg(test)]
 mod tests_tcexec_storefault;
 #[cfg(test)]
 mod tests_tcexec_tablebase;
