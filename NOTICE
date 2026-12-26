@@ -183,7 +183,6 @@ in their comments.
     url_assoc.rs
   win32/winapi_misc/src/wininet/:
     extra.rs
-    url.rs
     url_wine.rs
 
 bcdec (Sergii Kudlai) and stb_dxt (Sean Barrett), as Wine carries them:
