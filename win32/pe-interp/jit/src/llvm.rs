@@ -1951,7 +1951,7 @@ impl Lx<'_> {
         if (x.flags == 0
             && !self.writes_direction
             && !(x.kind == EXIT_RET && self.pointer_returns_flags))
-            || (x.kind == EXIT_RET && !self.returns_flags)
+            || (x.kind == EXIT_RET && !self.returns_flags && (x.flags == 0 || intra_ret_portable))
         {
             self.commit_masked(&x.state, !(1 << P_FLAGS));
             intra_needs_flags = true;

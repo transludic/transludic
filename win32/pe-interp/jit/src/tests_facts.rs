@@ -3796,3 +3796,91 @@ fn h365_negative_imm8_add_esp_tracks_sign() {
         "H365: add esp, -4 (Immediate8to32) must keep cmp flags live at intra-frame ret"
     );
 }
+
+/// H367 + H368: `return_regs` propagates caller-live return registers (such as `ecx`) across
+/// `push T; ret` directly to the pushed target `T` (including after unknown-ESP calls) without
+/// adding `ecx` to unrelated address-taken / open functions (such as virtual methods).
+#[test]
+fn h367_h368_return_regs_targets_pushed_function_only() {
+    const CALLER: u32 = 0x1000;
+    const MID: u32 = 0x2000;
+    const TARGET: u32 = 0x3000;
+    const VIRTUAL: u32 = 0x4000;
+    const MID_UNK: u32 = 0x5000;
+    const TARGET_UNK: u32 = 0x6000;
+
+    let caller: Body = |a| {
+        a.call(MID as u64)?;
+        a.mov(eax, ecx)?;
+        a.call(MID_UNK as u64)?;
+        a.add(eax, ecx)?;
+        a.ret()
+    };
+    let mid: Body = |a| {
+        a.push(TARGET as i32)?;
+        a.ret()
+    };
+    // Truly unknown-ESP `ret` (`sub esp, edx` prevents `facts_pops` from placing `ret`) where
+    // `TARGET_UNK` was pushed earlier in the function.
+    let mid_unk: Body = |a| {
+        a.push(TARGET_UNK as i32)?;
+        a.sub(esp, edx)?;
+        a.xor(ecx, ecx)?;
+        a.ret()
+    };
+    let target: Body = |a| {
+        a.mov(ecx, 0x1234)?;
+        a.ret()
+    };
+    let target_unk: Body = |a| {
+        a.mov(ecx, 0x5678)?;
+        a.ret()
+    };
+    let vmethod: Body = |a| {
+        a.mov(eax, 1)?;
+        a.ret()
+    };
+
+    let all = facts(
+        &[
+            region(CALLER, caller),
+            region(MID, mid),
+            region(TARGET, target),
+            region(VIRTUAL, vmethod),
+            region(MID_UNK, mid_unk),
+            region(TARGET_UNK, target_unk),
+        ],
+        Options {
+            pops: true,
+            ..STRICT
+        },
+    );
+    let none = BTreeSet::new();
+    let callers = Callers {
+        open: &|pc| pc == VIRTUAL || pc == TARGET || pc == TARGET_UNK,
+        direct: &none,
+        indirect: 0,
+        whole: &|_| None,
+    };
+    let (need, indirect) = return_regs(&all, &callers, EAX);
+    assert_ne!(
+        need[&TARGET] & ECX,
+        0,
+        "H367: pushed target of push T; ret must preserve ECX"
+    );
+    assert_ne!(
+        need[&TARGET_UNK] & ECX,
+        0,
+        "H367: pushed target of unknown-ESP ret must preserve ECX"
+    );
+    assert_eq!(
+        need[&VIRTUAL] & ECX,
+        0,
+        "H368: unrelated open/virtual function must NOT gain ECX from push T; ret"
+    );
+    assert_eq!(
+        indirect & ECX,
+        0,
+        "H368: constant push T; ret must NOT pollute indirect return_regs with ECX"
+    );
+}

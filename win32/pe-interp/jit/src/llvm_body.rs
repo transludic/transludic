@@ -720,7 +720,7 @@ impl Lx<'_> {
     /// `push target; ...; ret` while `[entry_esp]` is still live on the stack: dispatch `pc` via
     /// `@tcir_ret_jump` -> `tcir_ret_dispatch` and normalize the returned word against `%entry_ret`
     /// so callers do not unwind.
-    fn leave_checked_ret(&mut self, regs: &Regs, pc: &str, flags: &str) {
+    fn leave_checked_ret(&mut self, regs: &Regs, pc: &str, flags: &str, store_wild_flags: bool) {
         const INTRA_FRAME_LIMIT: u32 = 0x10_0000;
         let live = self.ret_live();
         if self.intra_ret && !self.r.split && !self.is_separate_mid() {
@@ -801,6 +801,9 @@ impl Lx<'_> {
             };
             self.leave_normalized_state_fp(&res.regs, &res.st, &res.mem, &w, "%entry_ret", &rfp);
             self.label(out_bb);
+            if store_wild_flags {
+                self.store_state(S_FLAGS, flags);
+            }
             let _ = writeln!(
                 self.body,
                 "  %{tag}z = zext i32 {pc} to i64
@@ -824,7 +827,7 @@ impl Lx<'_> {
             self.body += &text;
             return;
         }
-        if live != crate::facts::ALL && !(self.mid && !self.row().mid_apart) {
+        if (live != crate::facts::ALL || store_wild_flags) && !(self.mid && !self.row().mid_apart) {
             let (ok_bb, wild_bb) = (self.fresh("retnorm"), self.fresh("retwild"));
             let tag = self.fresh("out");
             let fp = self.load_ret_fp(&tag);
@@ -839,6 +842,9 @@ impl Lx<'_> {
                 .ret_normal(&format!("{tag}n"), &call_args(&masked, "0"), &fp);
             self.body += &text;
             self.label(wild_bb);
+            if store_wild_flags {
+                self.store_state(S_FLAGS, flags);
+            }
             let _ = writeln!(
                 self.body,
                 "  %{tag}z = zext i32 {pc} to i64
@@ -855,6 +861,9 @@ impl Lx<'_> {
             );
             self.body += &text;
             return;
+        }
+        if store_wild_flags {
+            self.store_state(S_FLAGS, flags);
         }
         let tag = self.fresh("out");
         let fp = self.load_ret_fp(&tag);
@@ -1260,6 +1269,7 @@ impl Lx<'_> {
                 self.jump(&regs, &flags, EXIT_CHUNK, &pc, to, x.flags != 0, None)
             }
             EXIT_RET => {
+                let store_wild_flags = !self.returns_flags && x.flags != 0;
                 if self.returns_flags
                     && (x.flags != 0 || self.writes_direction || self.pointer_returns_flags)
                 {
@@ -1269,6 +1279,9 @@ impl Lx<'_> {
                     self.store_ret_flags_esp(&regs[ESP]);
                 }
                 if self.r.split || self.is_separate_mid() {
+                    if store_wild_flags {
+                        self.store_state(S_FLAGS, &flags);
+                    }
                     self.leave(&regs, EXIT_RET, &pc);
                 } else if self.returns_normal() {
                     let has_mid =
@@ -1292,7 +1305,7 @@ impl Lx<'_> {
                         self.leave_normal(&regs);
                     }
                 } else {
-                    self.leave_checked_ret(&regs, &pc, &flags);
+                    self.leave_checked_ret(&regs, &pc, &flags, store_wild_flags);
                 }
             }
             EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK => {
@@ -4835,9 +4848,11 @@ pub fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
 /// known direct callee, H281) to preserve exact `ESP` across direct calls instead of degrading to
 /// `AtLeast`.
 ///
-/// Scope note (H323): intentionally skips flat DOS (`by_pc` / facts absent), pointer and import
-/// calls (unknown cleanup), and dynamic frames; those stay sound and fall back to the runtime
-/// dispatcher if an intra-frame `push; ret` ever runs there.
+/// Scope note (H323, H366): intentionally skips flat DOS (`by_pc` / facts absent), pointer and
+/// import calls (unknown cleanup), and dynamic frames for the inline `@tcir_ret_jump` /
+/// `@tcir_ret_dispatch` fast path; control flow falls back to the runtime dispatcher, while flags
+/// stay sound because `front.rs` keeps flags live whenever ESP is unknown at `ret` and
+/// `leave_checked_ret` / portable `exit` spills `S_FLAGS` on the cold mismatch path.
 pub fn intra_frame_ret_blocks_with(
     r: &Region,
     callee_pop: &dyn Fn(u32) -> Option<i32>,

@@ -982,6 +982,14 @@ pub struct FuncFacts {
     pub live: LiveFacts,
     /// How the function returns (`Options::pops`).
     pub returns: pops::Sum,
+    /// Constant targets observed on non-own / split / unknown-ESP `ret` exits (`push T; ret`,
+    /// H367, H368), used by `return_regs` to propagate caller-live return registers only to the
+    /// pushed target functions instead of every open function.
+    pub ret_targets: BTreeSet<u32>,
+    /// True when a non-`Sum::Moved` `ret` pops a dynamic non-constant value pushed inside the
+    /// function (`push reg; ret`), so `return_regs` propagates return register liveness to open
+    /// functions.
+    pub ret_unknown: bool,
     own: frame::Own,
 }
 
@@ -1793,6 +1801,10 @@ struct Found {
     ebp_passed: Vec<(u32, u8, Option<i32>)>,
     /// Stores through the FS segment (the thread's exception handler list at `fs:[0]`).
     fs_stores: u32,
+    /// Constant targets observed on non-own / split / unknown-ESP `ret` exits (`push T; ret`).
+    ret_targets: Vec<u32>,
+    /// Dynamic non-constant `push reg; ret` observed in this block.
+    ret_unknown: bool,
     /// Registers a normal return of the function may leave with a value out of memory or a
     /// helper that the analysis doesn't follow.
     pass_wild: u8,
@@ -3429,6 +3441,17 @@ impl Walk<'_> {
             pushed: 0,
             popped: Popped::Unknown,
         };
+        let collect_pushed_consts = |r: &Region, targets: &mut Vec<u32>| {
+            for b in &r.blocks {
+                for op in &b.ops {
+                    if let Op::Store { size: 4, val, .. } = *op
+                        && let Some(Op::Const(t)) = b.ops.get(val as usize)
+                    {
+                        targets.push(*t);
+                    }
+                }
+            }
+        };
         match x.kind {
             EXIT_RET | EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK if self.r.split => {
                 out.lost.push((i, Why::Split));
@@ -3439,7 +3462,16 @@ impl Walk<'_> {
                 let target = match pc {
                     Av::Const(_) if matches!(x.kind, EXIT_RET | EXIT_CHUNK) => return,
                     Av::Const(t) => Some(t),
-                    _ if x.kind == EXIT_RET && Self::pops(x, ops) => return,
+                    _ if x.kind == EXIT_RET && Self::pops(x, ops) => {
+                        let before = out.ret_targets.len();
+                        collect_pushed_consts(self.r, &mut out.ret_targets);
+                        if !matches!(ops.get(x.pc as usize), Some(Op::Load { size: 4, .. }))
+                            && out.ret_targets.len() == before
+                        {
+                            out.ret_unknown = true;
+                        }
+                        return;
+                    }
                     _ if self.opt.table_side && Self::table_default(x, ops) => return,
                     _ => None,
                 };
@@ -3466,6 +3498,10 @@ impl Walk<'_> {
                     Some(Av::Unknown(_) | Av::Stack(_) | Av::Was(..))
                         if regs[ESP].why().is_some() =>
                     {
+                        // H367: unknown-ESP `ret` may pop a constant pushed earlier in this
+                        // function (`push T; call [import]; add esp, 4; ret`) even if
+                        // `facts_pops` assumed the `ret` popped `[entry_esp]`.
+                        collect_pushed_consts(self.r, &mut out.ret_targets);
                         // The function's equations place it (only when equations did not conflict).
                         if let Some(pops::Sum::Own(n)) =
                             self.pops.filter(|p| placed && !p.doubt).map(|p| p.sum)
@@ -3477,6 +3513,18 @@ impl Walk<'_> {
                     _ => {
                         out.counts.rets_elsewhere += 1;
                         out.lost.push((i, Why::RetElsewhere));
+                        match pc {
+                            Av::Const(t) => out.ret_targets.push(t),
+                            _ => {
+                                let before = out.ret_targets.len();
+                                if from.is_some() {
+                                    collect_pushed_consts(self.r, &mut out.ret_targets);
+                                }
+                                if out.ret_targets.len() == before {
+                                    out.ret_unknown = true;
+                                }
+                            }
+                        }
                         return;
                     }
                 }
@@ -3851,6 +3899,8 @@ fn function(
     };
     nowhere.regs[ESP] = Av::Stack(Why::Dispatch);
     nowhere.regs[EBP] = Av::Stack(Why::Dispatch);
+    let mut ret_targets = BTreeSet::new();
+    let mut ret_unknown = false;
     for (bi, st) in states.iter().enumerate() {
         let mut f = w.block(bi, st.as_ref().unwrap_or(&nowhere));
         uses.push(std::mem::take(&mut f.uses));
@@ -3935,6 +3985,8 @@ fn function(
         sites.append(&mut f.sites);
         conts.append(&mut f.conts);
         rets.append(&mut f.rets);
+        ret_targets.extend(f.ret_targets);
+        ret_unknown |= f.ret_unknown;
         x87_side |= f.x87_side;
         x87_low = x87_low.min(f.x87_low);
         for &d in f.x87_rets.iter().filter(|d| d.1 != X87_NONE) {
@@ -4233,7 +4285,11 @@ fn function(
         flags_live,
         siblings,
         live: lv,
-        returns: pops.map_or(pops::Sum::Unknown, |p| p.sum),
+        returns: pops
+            .filter(|p| !p.doubt)
+            .map_or(pops::Sum::Unknown, |p| p.sum),
+        ret_targets,
+        ret_unknown,
         own,
     }
 }
@@ -4796,17 +4852,6 @@ pub fn return_regs(facts: &Facts, callers: &Callers, pointer: u8) -> (BTreeMap<u
         changed
     }
     let mut indirect = pointer & ALL;
-    // A `ret` that pops another word (`push target; ret`, excluding `pops::Sum::Moved` helpers
-    // like `__SEH_epilog` / `_chkstk` that still return `[entry_esp]`) dispatches to an open
-    // function whose own `ret` returns directly to this function's caller: keep all return
-    // registers live on open functions so the target does not return `undef` in caller-live regs.
-    if facts
-        .funcs
-        .values()
-        .any(|f| f.counts.rets_elsewhere > 0 && !matches!(f.returns, pops::Sum::Moved(_)))
-    {
-        indirect |= ALL;
-    }
     loop {
         let mut changed = false;
         for (&pc, f) in &facts.funcs {
@@ -4823,6 +4868,21 @@ pub fn return_regs(facts: &Facts, callers: &Callers, pointer: u8) -> (BTreeMap<u
                         changed |= indirect | bits != indirect;
                         indirect |= bits;
                     }
+                }
+            }
+            // H367 + H368: propagate return register liveness across `push T; ret` directly to
+            // the pushed target(s) `T` (excluding `pops::Sum::Moved` helpers like `__SEH_epilog`
+            // / `_chkstk`), and into `indirect` only when a dynamic `push reg; ret` has no known
+            // constant target. Unrelated address-taken functions / virtual methods stay untouched.
+            if !matches!(f.returns, pops::Sum::Moved(_)) {
+                for &t in f.ret_targets.iter().chain(&f.siblings) {
+                    if let Some(target) = facts.func_of(t) {
+                        changed |= add(&mut need, target, own);
+                    }
+                }
+                if f.ret_unknown {
+                    changed |= indirect | own != indirect;
+                    indirect |= own;
                 }
             }
         }

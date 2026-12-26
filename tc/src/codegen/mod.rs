@@ -795,15 +795,24 @@ regs.esp = {stack_pointer:#x};
             };
             func::find_flag_readers(&part, blocks, &taken);
         } else if long_sel.is_none() && !self.module.is_dos() {
+            // Compute direct callee stack pops first so both `flag_modes` (for `push T; ret`
+            // edges, H367) and `front::Formed` (`intra_rets`, H366) reuse the same map (H368).
+            let pops_start = std::time::Instant::now();
+            self.ir_callee_pops =
+                func::direct_ret_pops(&part, blocks, |i| self.smc_offsets(i).is_some());
+            log::info!(
+                "tc IR: {} of {} functions have known direct ret pop ({} ms)",
+                self.ir_callee_pops.len(),
+                part.funcs.len(),
+                pops_start.elapsed().as_millis()
+            );
             // Compiled code hands no flags through a pointer (callflags.rs' scan), so no
             // address counts as taken.
             if let flaglive::CallFlags::Readers { entry, ret } =
-                func::flag_modes(&part, blocks, &Default::default())
+                func::flag_modes_with_pops(&part, blocks, &Default::default(), &self.ir_callee_pops)
             {
                 self.ir_call_flags = Some((entry, ret));
             }
-            self.ir_callee_pops =
-                func::direct_ret_pops(&part, blocks, |i| self.smc_offsets(i).is_some());
         }
         if self.coverage_mode.is_on() {
             self.coverage = Some(coverage::Coverage::with_counts(

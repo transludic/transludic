@@ -504,3 +504,195 @@ fn h320_h321_child() {
     let target = std::env::var("TC_REFUSED_TARGET");
     assert!(bad.is_empty(), "{target:?}:\n{}", bad.join("\n"));
 }
+
+/// H364, H366, H367:
+/// - H364: `call fetch; cmp al, 5; jmp edx` (indirect jump after a direct call with known pop)
+///   must NOT count as a flag-dropping tail call; `T`'s `je` sees `cmp al, 5`.
+/// - H366 (thunk): `push 1; call thunk; add esp, 4; cmp eax, 5; push T; ret` where `thunk` is
+///   `jmp real_g`.
+/// - H366 (indirect/import callee): `push 1; call eax; add esp, 4; cmp eax, 5; push T; ret` where
+///   callee pop is unknown (`End::CallInd`), so `front.rs` keeps flags live at `ret` and
+///   portable/register codegen spills `S_FLAGS` on the cold mismatch path for `T`.
+/// - H367 (flags returned by `T`): `call MID; jc is_lt` where `MID` clears CF and exits via
+///   `push T; ret`, and `T` sets CF via `cmp ecx, 4; ret` (`flag_modes` follows `push T; ret` so
+///   `T` stores flags on return).
+#[test]
+fn h364_h366_h367_flags_and_push_ret() {
+    for target in [HOST, "riscv64gc-unknown-linux-gnu"] {
+        in_child(
+            "flags::h364_h366_h367_child",
+            &[("TC_REFUSED_TARGET", target)],
+        );
+    }
+}
+
+#[test]
+#[ignore = "h364_h366_h367_flags_and_push_ret runs it, with tc's environment"]
+fn h364_h366_h367_child() {
+    use iced_x86::code_asm::{al, esp};
+    let Some(out) = std::env::var_os("TC_REFUSED_OUT").map(PathBuf::from) else {
+        return;
+    };
+    let v = vec![
+        // 1. H364: `call fetch; cmp al, 5; jmp edx` -> handler reads ZF.
+        case(
+            "h364_jmp_after_call",
+            &[],
+            &[
+                |a, e| {
+                    a.mov(eax, ecx)?;
+                    a.and(eax, 7)?;
+                    a.call(e.at[1] as u64)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.ret()
+                },
+                // fn 1 (MID): call fetch; cmp al, 5; jmp edx
+                |a, e| {
+                    a.call(e.at[2] as u64)?;
+                    a.cmp(al, 5)?;
+                    a.jmp(edx)
+                },
+                // fn 2 (fetch, known pop = 0): returns handler T in edx and eax+1 in eax
+                |a, e| {
+                    a.inc(eax)?;
+                    a.mov(edx, e.at[3])?;
+                    a.ret()
+                },
+                // fn 3 (T): reads ZF from MID's `cmp al, 5`
+                |a, _| {
+                    let mut eq = a.create_label();
+                    a.je(eq)?;
+                    a.mov(eax, 0x1111)?;
+                    a.ret()?;
+                    a.set_label(&mut eq)?;
+                    a.mov(eax, 0x9999)?;
+                    a.ret()
+                },
+            ],
+        ),
+        // 2. H366 (thunk callee): `push 1; call thunk; add esp, 4; cmp eax, 5; push T; ret`.
+        case(
+            "h366_thunk_callee",
+            &[],
+            &[
+                |a, e| {
+                    a.mov(eax, ecx)?;
+                    a.and(eax, 7)?;
+                    a.call(e.at[1] as u64)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.ret()
+                },
+                // fn 1 (MID)
+                |a, e| {
+                    a.push(1)?;
+                    a.call(e.at[2] as u64)?;
+                    a.add(esp, 4)?;
+                    a.cmp(eax, 5)?;
+                    a.push(e.at[4] as i32)?;
+                    a.ret()
+                },
+                // fn 2 (thunk): jmp real_g
+                |a, e| a.jmp(e.at[3] as u64),
+                // fn 3 (real_g): inc eax; ret
+                |a, _| {
+                    a.inc(eax)?;
+                    a.ret()
+                },
+                // fn 4 (T): reads ZF from MID's `cmp eax, 5`
+                |a, _| {
+                    let mut eq = a.create_label();
+                    a.je(eq)?;
+                    a.mov(eax, 0x2222)?;
+                    a.ret()?;
+                    a.set_label(&mut eq)?;
+                    a.mov(eax, 0x8888)?;
+                    a.ret()
+                },
+            ],
+        ),
+        // 3. H366 (unknown-pop indirect/import callee): `push 1; call edx; add esp, 4; cmp eax, 5; push T; ret`.
+        case(
+            "h366_indirect_callee",
+            &[],
+            &[
+                |a, e| {
+                    a.mov(eax, ecx)?;
+                    a.and(eax, 7)?;
+                    a.mov(edx, e.at[2])?;
+                    a.call(e.at[1] as u64)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.ret()
+                },
+                // fn 1 (MID): indirect call (`End::CallInd`) leaves ESP unknown before `push T; ret`
+                |a, e| {
+                    a.push(1)?;
+                    a.call(edx)?;
+                    a.add(esp, 4)?;
+                    a.cmp(eax, 5)?;
+                    a.push(e.at[3] as i32)?;
+                    a.ret()
+                },
+                // fn 2 (callee reached via pointer): inc eax; ret
+                |a, _| {
+                    a.inc(eax)?;
+                    a.ret()
+                },
+                // fn 3 (T): reads ZF from MID's `cmp eax, 5`
+                |a, _| {
+                    let mut eq = a.create_label();
+                    a.je(eq)?;
+                    a.mov(eax, 0x3333)?;
+                    a.ret()?;
+                    a.set_label(&mut eq)?;
+                    a.mov(eax, 0x7777)?;
+                    a.ret()
+                },
+            ],
+        ),
+        // 4. H367 (flags returned by T): `call MID; jc is_lt` where MID does `xor eax, eax; push T; ret`
+        //    and T computes `cmp edx, 4; ret` (also verifies ecx set by T survives).
+        case(
+            "h367_flags_returned_by_t",
+            &[],
+            &[
+                |a, e| {
+                    let mut lt = a.create_label();
+                    a.mov(edx, ecx)?;
+                    a.and(edx, 7)?;
+                    a.call(e.at[1] as u64)?;
+                    a.jc(lt)?;
+                    a.mov(eax, 0x4444)?;
+                    a.add(eax, ecx)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.ret()?;
+                    a.set_label(&mut lt)?;
+                    a.mov(eax, 0x6666)?;
+                    a.add(eax, ecx)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.ret()
+                },
+                // fn 1 (MID): clears CF, then transfers to T via `push T; ret`
+                |a, e| {
+                    a.xor(eax, eax)?;
+                    a.push(e.at[2] as i32)?;
+                    a.ret()
+                },
+                // fn 2 (T): sets CF (edx < 4) and sets ecx, then returns directly to caller
+                |a, _| {
+                    a.mov(ecx, 0x100)?;
+                    a.cmp(edx, 4)?;
+                    a.ret()
+                },
+            ],
+        ),
+    ];
+    let p = program(v);
+    translate(&p, &out).unwrap();
+
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let bad = run_all(&p, load(&out));
+    let target = std::env::var("TC_REFUSED_TARGET");
+    assert!(bad.is_empty(), "{target:?}:\n{}", bad.join("\n"));
+}
