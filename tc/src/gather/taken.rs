@@ -54,6 +54,8 @@
 //! So may a function that calls through a pointer while ebx, esi, edi or ebp holds an address in its own
 //! frame, if the callee uses it: that doesn't count as handing the address out. No compiler hands one over
 //! so, and nearly every function would lose the stack slots it keeps in registers.
+//! And so may an exported function that another image calls with a pointer into an argument it passes by
+//! value in the same call: only this image's calls are looked at for that.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
