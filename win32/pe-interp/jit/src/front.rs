@@ -355,19 +355,17 @@ impl Formed {
         } else {
             return ExitFlags::default();
         };
-        if self.siblings.is_some() {
-            return out;
-        }
-        let has_tail_candidate = self.blocks.iter().any(|b| {
-            b.frame == 0
-                && b.end == End::JmpInd
-                && b.to > b.from
-                && self.instrs.get(b.to - 1).is_some_and(|l| {
-                    !self.jumps.contains_key(&l.ip32())
-                        && !out.tail_jumps.contains(&l.ip32())
-                        && l.memory_index() == Register::None
-                })
-        });
+        let has_tail_candidate = self.siblings.is_none()
+            && self.blocks.iter().any(|b| {
+                b.frame == 0
+                    && b.end == End::JmpInd
+                    && b.to > b.from
+                    && self.instrs.get(b.to - 1).is_some_and(|l| {
+                        !self.jumps.contains_key(&l.ip32())
+                            && !out.tail_jumps.contains(&l.ip32())
+                            && l.memory_index() == Register::None
+                    })
+            });
         let has_ret_candidate = !self.returns_flags
             && self.blocks.iter().any(|b| {
                 b.frame == 0
@@ -389,7 +387,9 @@ impl Formed {
                         | Mnemonic::Sub
                         | Mnemonic::Add
                         | Mnemonic::Lea
-                )
+                ) || (i.op_count() > 0
+                    && i.op0_kind() == OpKind::Memory
+                    && i.memory_base() == Register::ESP)
             });
         if !has_tail_candidate && !has_ret_candidate {
             return out;
@@ -398,14 +398,103 @@ impl Formed {
         enum Esp {
             Exact(i32),
             Range(i32, i32),
+            /// Relative stack offset after an unknown-pop call: `rel` is the delta since the
+            /// baseline, `high` is the highest `rel` reached (cleanup high-water), and `wrote_at`
+            /// is the highest `rel` written via `push` or a store to `[esp + disp]` (`i32::MIN`
+            /// = none). A normal frameless epilogue (`add esp, N; pop reg; ret`) stays clean
+            /// (`rel >= high && wrote_at < rel`), while `push T; ret` or `mov [esp], T; ret`
+            /// after an unknown-pop call makes `rel < high || wrote_at >= rel` (H366 without
+            /// disabling dead-flag elimination on ordinary import/pointer callers).
+            AfterCall {
+                rel: i32,
+                high: i32,
+                wrote_at: i32,
+            },
+            /// Normalized join of mismatching clean states (keeps lattice height finite).
+            CleanJoin,
+            /// Truly dynamic ESP (e.g. `sub esp, eax`) or dirty mismatching join.
             Unknown,
         }
         impl Esp {
+            fn clean_call() -> Self {
+                Esp::AfterCall {
+                    rel: 0,
+                    high: 0,
+                    wrote_at: i32::MIN,
+                }
+            }
+            fn is_clean(self) -> bool {
+                match self {
+                    Esp::Exact(d) => d >= 0,
+                    Esp::Range(lo, _) => lo >= 0,
+                    Esp::AfterCall {
+                        rel,
+                        high,
+                        wrote_at,
+                    } => rel >= high && wrote_at < rel,
+                    Esp::CleanJoin => true,
+                    Esp::Unknown => false,
+                }
+            }
             fn add(self, d: i32) -> Self {
                 match self {
                     Esp::Exact(x) => Esp::Exact(x.wrapping_add(d)),
                     Esp::Range(lo, hi) => Esp::Range(lo.saturating_add(d), hi.saturating_add(d)),
+                    Esp::AfterCall {
+                        rel,
+                        high,
+                        wrote_at,
+                    } => {
+                        let nr = rel.saturating_add(d);
+                        Esp::AfterCall {
+                            rel: nr,
+                            high: high.max(nr),
+                            wrote_at,
+                        }
+                    }
+                    Esp::CleanJoin => Esp::AfterCall {
+                        rel: d,
+                        high: d.max(0),
+                        wrote_at: i32::MIN,
+                    },
                     Esp::Unknown => Esp::Unknown,
+                }
+            }
+            fn push(self, bytes: i32) -> Self {
+                match self.add(-bytes) {
+                    Esp::AfterCall {
+                        rel,
+                        high,
+                        wrote_at,
+                    } => Esp::AfterCall {
+                        rel,
+                        high,
+                        wrote_at: wrote_at.max(rel),
+                    },
+                    other => other,
+                }
+            }
+            fn write_esp(self, disp: Option<i32>) -> Self {
+                match (self, disp) {
+                    (
+                        Esp::AfterCall {
+                            rel,
+                            high,
+                            wrote_at,
+                        },
+                        Some(d),
+                    ) => Esp::AfterCall {
+                        rel,
+                        high,
+                        wrote_at: wrote_at.max(rel.saturating_add(d)),
+                    },
+                    (Esp::CleanJoin, Some(d)) => Esp::AfterCall {
+                        rel: 0,
+                        high: 0,
+                        wrote_at: d,
+                    },
+                    (Esp::AfterCall { .. } | Esp::CleanJoin, None) => Esp::Unknown,
+                    (other, _) => other,
                 }
             }
             fn join_into(self, other: Self) -> Self {
@@ -418,17 +507,28 @@ impl Formed {
                     (Exact(a), Range(lo, hi)) => Range(lo.min(a), hi.max(a)),
                     (Range(lo, hi), Exact(a)) if a >= lo && a <= hi => Range(lo, hi),
                     (Range(l1, h1), Range(l2, h2)) if l2 >= l1 && h2 <= h1 => Range(l1, h1),
+                    (Unknown, _) | (_, Unknown) => Unknown,
+                    (a, b) if a.is_clean() && b.is_clean() => CleanJoin,
                     _ => Unknown,
                 }
             }
-            fn may_be_intra(self) -> bool {
+            fn may_be_intra(self, ret_imm: i32, wrote_slot_0: bool) -> bool {
                 match self {
-                    Esp::Exact(d) => d <= 0,
-                    Esp::Range(lo, _) => lo <= 0,
-                    // H366: when ESP is unknown (after an import/pointer/thunk/unknown callee or
-                    // dynamic frame), conservatively keep arithmetic flags live at `ret` so an
-                    // intra-frame `push T; ret` cannot hand stale flags to `T`.
-                    Esp::Unknown => true,
+                    // H403: if the function itself wrote `[entry_esp + 0]` (e.g. `pop ecx; cmp;
+                    // push T; ret` or `cmp; mov [esp], T; ret`), `d == 0` is also intra-frame.
+                    Esp::Exact(d) => d.wrapping_add(4 + ret_imm) <= 0 || (d == 0 && wrote_slot_0),
+                    Esp::Range(lo, _) => {
+                        lo.saturating_add(4 + ret_imm) <= 0 || (lo <= 0 && wrote_slot_0)
+                    }
+                    Esp::AfterCall {
+                        rel,
+                        high,
+                        wrote_at,
+                    } => rel < high || wrote_at >= rel,
+                    Esp::CleanJoin => false,
+                    // H366 scope cut: with unknown ESP we do not keep flags at `ret` (tc counts
+                    // and logs unknown-ESP rets once).
+                    Esp::Unknown => false,
                 }
             }
         }
@@ -455,7 +555,7 @@ impl Formed {
         };
         let n = self.blocks.len();
         let mut info = iced_x86::InstructionInfoFactory::new();
-        let mut step_esp = |i: &Instruction, st: &mut [Esp; 5]| {
+        let mut step_esp = |i: &Instruction, st: &mut [Esp; 5], wrote_slot_0: &mut bool| {
             use Mnemonic::*;
             if st.iter().all(|&s| s == Esp::Unknown) {
                 return;
@@ -469,11 +569,30 @@ impl Formed {
                         Code::Push_r16 | Code::Push_rm16 | Code::Pushw_imm8 | Code::Push_imm16
                     ) =>
                 {
-                    st[0] = st[0].add(-4);
+                    st[0] = st[0].push(4);
+                    if matches!(st[0], Esp::Exact(0))
+                        || matches!(st[0], Esp::Range(lo, hi) if lo <= 0 && hi >= 0)
+                    {
+                        *wrote_slot_0 = true;
+                    }
                 }
-                Pusha | Pushad => st[0] = st[0].add(-32),
-                Pushfd => st[0] = st[0].add(-4),
-                Pushf => st[0] = st[0].add(-2),
+                Pusha | Pushad => {
+                    st[0] = st[0].push(32);
+                    if matches!(st[0], Esp::Exact(d) if d <= 0 && d + 32 > 0)
+                        || matches!(st[0], Esp::Range(lo, hi) if lo <= 0 && hi + 32 > 0)
+                    {
+                        *wrote_slot_0 = true;
+                    }
+                }
+                Pushfd => {
+                    st[0] = st[0].push(4);
+                    if matches!(st[0], Esp::Exact(0))
+                        || matches!(st[0], Esp::Range(lo, hi) if lo <= 0 && hi >= 0)
+                    {
+                        *wrote_slot_0 = true;
+                    }
+                }
+                Pushf => st[0] = st[0].push(2),
                 Pop if i.op_count() == 1
                     && !matches!(i.code(), Code::Pop_r16 | Code::Pop_rm16)
                     && !(i.op0_kind() == OpKind::Register
@@ -540,7 +659,8 @@ impl Formed {
                 _ => {
                     // H299: clear any tracked register written explicitly or implicitly
                     // (e.g. ESI/EDI by movs/lods/stos/scas/cmps, EBX by cpuid, ESP/EBP by enter).
-                    for u in info.info(i).used_registers() {
+                    let ins_info = info.info(i);
+                    for u in ins_info.used_registers() {
                         if matches!(
                             u.access(),
                             iced_x86::OpAccess::Write
@@ -552,142 +672,196 @@ impl Formed {
                             st[k] = Esp::Unknown;
                         }
                     }
-                }
-            }
-        };
-        let push_edge =
-            |to: usize, next: [Esp; 5], state: &mut [Option<[Esp; 5]>], work: &mut Vec<usize>| {
-                match &mut state[to] {
-                    None => {
-                        state[to] = Some(next);
-                        work.push(to);
-                    }
-                    Some(old) => {
-                        let joined = std::array::from_fn(|k| old[k].join_into(next[k]));
-                        if joined != *old {
-                            *old = joined;
-                            work.push(to);
+                    // H366 + H403: record stores to `[esp/ebp/ebx/esi/edi + disp]` so
+                    // `mov [esp], T; ret` marks slot 0 (when exact) or `wrote_at` (when after a
+                    // call or inside a split chunk).
+                    for m in ins_info.used_memory() {
+                        if !matches!(
+                            m.access(),
+                            iced_x86::OpAccess::Write
+                                | iced_x86::OpAccess::CondWrite
+                                | iced_x86::OpAccess::ReadWrite
+                                | iced_x86::OpAccess::ReadCondWrite
+                        ) {
+                            continue;
                         }
-                    }
-                }
-            };
-        let mut run_esp = |use_callee_pops: bool| -> Vec<Option<[Esp; 5]>> {
-            let mut state: Vec<Option<[Esp; 5]>> = vec![None; n];
-            state[0] = Some([
-                Esp::Exact(0),
-                Esp::Unknown,
-                Esp::Unknown,
-                Esp::Unknown,
-                Esp::Unknown,
-            ]);
-            let mut work = vec![0usize];
-            while let Some(bi) = work.pop() {
-                let Some(mut st) = state[bi] else {
-                    continue;
-                };
-                let b = &self.blocks[bi];
-                let instrs = self.instrs.get(b.from..b.to).unwrap_or(&[]);
-                let ends = !matches!(b.end, End::Stop(_) | End::Gap(_, _));
-                let body = if ends {
-                    instrs.split_last().map_or(&[][..], |(_, r)| r)
-                } else {
-                    instrs
-                };
-                for i in body {
-                    step_esp(i, &mut st);
-                }
-                let last = instrs.last();
-                match (b.end, last) {
-                    (End::Jcc, Some(l)) => {
-                        if let Some(s) = self.block_of(l.near_branch32(), b.frame) {
-                            push_edge(s, st, &mut state, &mut work);
+                        let disp = (i.memory_index() == Register::None && !disp_patched)
+                            .then(|| i.memory_displacement32() as i32);
+                        if m.base() == Register::ESP
+                            && matches!(st[0], Esp::AfterCall { .. } | Esp::CleanJoin)
+                        {
+                            st[0] = st[0].write_esp(disp);
                         }
-                        if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
-                            push_edge(s, st, &mut state, &mut work);
-                        }
-                    }
-                    (End::Jmp, Some(l)) => {
-                        if let Some(s) = self.block_of(l.near_branch32(), b.frame) {
-                            push_edge(s, st, &mut state, &mut work);
-                        }
-                    }
-                    (End::Stop(pc), _)
-                        if self.tc && self.block_of(pc, b.frame).is_some_and(|s| s != bi) =>
-                    {
-                        if let Some(s) = self.block_of(pc, b.frame) {
-                            push_edge(s, st, &mut state, &mut work);
-                        }
-                    }
-                    (End::Call, Some(l)) if self.tc => {
-                        if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
-                            // H364: use known direct callee pops for `intra_rets` only; for
-                            // `tail_jumps`, ESP stays unknown after a call so `call fetch; cmp;
-                            // jmp eax` never gets classified as a flag-dropping tail call.
-                            let mut next = st;
-                            next[0] = if use_callee_pops {
-                                match self.callee_pops.get(&l.near_branch32()).copied() {
-                                    Some(pop) => st[0].add(pop),
-                                    None => Esp::Unknown,
+                        if let Some(k) = slot(m.base())
+                            && let Some(d) = disp
+                        {
+                            match st[k] {
+                                Esp::Exact(b) if b.wrapping_add(d) == 0 => *wrote_slot_0 = true,
+                                Esp::Range(lo, hi)
+                                    if lo.saturating_add(d) <= 0 && hi.saturating_add(d) >= 0 =>
+                                {
+                                    *wrote_slot_0 = true
                                 }
-                            } else {
-                                Esp::Unknown
-                            };
-                            push_edge(s, next, &mut state, &mut work);
-                        }
-                    }
-                    (End::CallInd, Some(l)) if self.tc => {
-                        if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
-                            // Callee cleanup unknown for ESP; preserve ABI callee-saved EBP/EBX/ESI/EDI.
-                            let mut next = st;
-                            next[0] = Esp::Unknown;
-                            push_edge(s, next, &mut state, &mut work);
-                        }
-                    }
-                    (End::Rep, Some(l)) => {
-                        step_esp(l, &mut st);
-                        if let Some(s) = self.block_of(l.ip32(), b.frame) {
-                            push_edge(s, st, &mut state, &mut work);
-                        }
-                        if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
-                            push_edge(s, st, &mut state, &mut work);
-                        }
-                    }
-                    (End::RepBulk(lp), Some(l)) => {
-                        step_esp(l, &mut st);
-                        push_edge(lp, st, &mut state, &mut work);
-                        if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
-                            push_edge(s, st, &mut state, &mut work);
-                        }
-                    }
-                    (End::RepLoop, Some(l)) => {
-                        step_esp(l, &mut st);
-                        push_edge(bi, st, &mut state, &mut work);
-                        if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
-                            push_edge(s, st, &mut state, &mut work);
-                        }
-                    }
-                    (End::JmpInd, Some(l))
-                        if b.frame == 0 && self.jumps.contains_key(&l.ip32()) =>
-                    {
-                        for &t in &self.jumps[&l.ip32()] {
-                            if let Some(s) = self.block_of(t, 0) {
-                                push_edge(s, st, &mut state, &mut work);
+                                _ => {}
                             }
                         }
                     }
-                    _ => {}
                 }
             }
-            state
         };
-        let tail_state = has_tail_candidate.then(|| run_esp(false));
-        let intra_state = has_ret_candidate.then(|| run_esp(true));
+        let push_edge = |to: usize,
+                         next: ([Esp; 5], bool),
+                         state: &mut [Option<([Esp; 5], bool)>],
+                         work: &mut Vec<usize>| {
+            match &mut state[to] {
+                None => {
+                    state[to] = Some(next);
+                    work.push(to);
+                }
+                Some(old) => {
+                    let joined = (
+                        std::array::from_fn(|k| old.0[k].join_into(next.0[k])),
+                        old.1 || next.1,
+                    );
+                    if joined != *old {
+                        *old = joined;
+                        work.push(to);
+                    }
+                }
+            }
+        };
+        let mut run_esp =
+            |use_callee_pops: bool, entry_esp: Esp| -> Vec<Option<([Esp; 5], bool)>> {
+                let mut state: Vec<Option<([Esp; 5], bool)>> = vec![None; n];
+                state[0] = Some((
+                    [
+                        entry_esp,
+                        Esp::Unknown,
+                        Esp::Unknown,
+                        Esp::Unknown,
+                        Esp::Unknown,
+                    ],
+                    false,
+                ));
+                let mut work = vec![0usize];
+                while let Some(bi) = work.pop() {
+                    let Some((mut st, mut wrote0)) = state[bi] else {
+                        continue;
+                    };
+                    let b = &self.blocks[bi];
+                    let instrs = self.instrs.get(b.from..b.to).unwrap_or(&[]);
+                    let ends = !matches!(b.end, End::Stop(_) | End::Gap(_, _));
+                    let body = if ends {
+                        instrs.split_last().map_or(&[][..], |(_, r)| r)
+                    } else {
+                        instrs
+                    };
+                    for i in body {
+                        step_esp(i, &mut st, &mut wrote0);
+                    }
+                    let last = instrs.last();
+                    match (b.end, last) {
+                        (End::Jcc, Some(l)) => {
+                            if let Some(s) = self.block_of(l.near_branch32(), b.frame) {
+                                push_edge(s, (st, wrote0), &mut state, &mut work);
+                            }
+                            if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                                push_edge(s, (st, wrote0), &mut state, &mut work);
+                            }
+                        }
+                        (End::Jmp, Some(l)) => {
+                            if let Some(s) = self.block_of(l.near_branch32(), b.frame) {
+                                push_edge(s, (st, wrote0), &mut state, &mut work);
+                            }
+                        }
+                        (End::Stop(pc), _)
+                            if self.tc && self.block_of(pc, b.frame).is_some_and(|s| s != bi) =>
+                        {
+                            if let Some(s) = self.block_of(pc, b.frame) {
+                                push_edge(s, (st, wrote0), &mut state, &mut work);
+                            }
+                        }
+                        (End::Call, Some(l)) if self.tc => {
+                            if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                                // H364: use known direct callee pops for `intra_rets` only; for
+                                // `tail_jumps`, ESP stays unknown after a call so `call fetch; cmp;
+                                // jmp eax` never gets classified as a flag-dropping tail call.
+                                let mut next = st;
+                                next[0] = if use_callee_pops {
+                                    match self.callee_pops.get(&l.near_branch32()).copied() {
+                                        Some(pop) => st[0].add(pop),
+                                        None => Esp::clean_call(),
+                                    }
+                                } else {
+                                    Esp::Unknown
+                                };
+                                push_edge(s, (next, wrote0), &mut state, &mut work);
+                            }
+                        }
+                        (End::CallInd, Some(l)) if self.tc => {
+                            if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                                // Callee cleanup unknown for ESP; preserve ABI callee-saved EBP/EBX/ESI/EDI.
+                                let mut next = st;
+                                next[0] = if use_callee_pops {
+                                    Esp::clean_call()
+                                } else {
+                                    Esp::Unknown
+                                };
+                                push_edge(s, (next, wrote0), &mut state, &mut work);
+                            }
+                        }
+                        (End::Rep, Some(l)) => {
+                            step_esp(l, &mut st, &mut wrote0);
+                            if let Some(s) = self.block_of(l.ip32(), b.frame) {
+                                push_edge(s, (st, wrote0), &mut state, &mut work);
+                            }
+                            if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                                push_edge(s, (st, wrote0), &mut state, &mut work);
+                            }
+                        }
+                        (End::RepBulk(lp), Some(l)) => {
+                            step_esp(l, &mut st, &mut wrote0);
+                            push_edge(lp, (st, wrote0), &mut state, &mut work);
+                            if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                                push_edge(s, (st, wrote0), &mut state, &mut work);
+                            }
+                        }
+                        (End::RepLoop, Some(l)) => {
+                            step_esp(l, &mut st, &mut wrote0);
+                            push_edge(bi, (st, wrote0), &mut state, &mut work);
+                            if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                                push_edge(s, (st, wrote0), &mut state, &mut work);
+                            }
+                        }
+                        (End::JmpInd, Some(l))
+                            if b.frame == 0 && self.jumps.contains_key(&l.ip32()) =>
+                        {
+                            for &t in &self.jumps[&l.ip32()] {
+                                if let Some(s) = self.block_of(t, 0) {
+                                    push_edge(s, (st, wrote0), &mut state, &mut work);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                state
+            };
+        let tail_state = has_tail_candidate.then(|| run_esp(false, Esp::Exact(0)));
+        // H404: split chunks have unknown entry ESP, so start them at `clean_call()` rather than
+        // skipping `intra_rets`: normal epilogues stay clean while `cmp; push T; ret` stays live.
+        let intra_entry = if self.siblings.is_some() {
+            Esp::clean_call()
+        } else {
+            Esp::Exact(0)
+        };
+        let intra_state = has_ret_candidate.then(|| run_esp(true, intra_entry));
         if let Some(tail_state) = tail_state {
             for (bi, b) in self.blocks.iter().enumerate() {
                 if b.frame != 0 || b.to <= b.from || b.end != End::JmpInd {
                     continue;
                 }
-                let Some(mut st) = tail_state[bi] else {
+                let Some((mut st, mut wrote0)) = tail_state[bi] else {
                     continue;
                 };
                 let instrs = &self.instrs[b.from..b.to];
@@ -698,7 +872,7 @@ impl Formed {
                     continue;
                 }
                 for i in body {
-                    step_esp(i, &mut st);
+                    step_esp(i, &mut st, &mut wrote0);
                 }
                 if st[0] == Esp::Exact(0) {
                     out.tail_jumps.insert(l.ip32());
@@ -710,7 +884,7 @@ impl Formed {
                 if b.frame != 0 || b.to <= b.from || b.end != End::Ret {
                     continue;
                 }
-                let Some(mut st) = intra_state[bi] else {
+                let Some((mut st, mut wrote0)) = intra_state[bi] else {
                     continue;
                 };
                 let instrs = &self.instrs[b.from..b.to];
@@ -721,14 +895,14 @@ impl Formed {
                     continue;
                 }
                 for i in body {
-                    step_esp(i, &mut st);
+                    step_esp(i, &mut st, &mut wrote0);
                 }
                 let ret_imm = if l.op_count() == 1 && l.op0_kind() == OpKind::Immediate16 {
                     i32::from(l.immediate16())
                 } else {
                     0
                 };
-                if st[0].add(4 + ret_imm).may_be_intra() {
+                if st[0].may_be_intra(ret_imm, wrote0) {
                     out.intra_rets.insert(l.ip32());
                 }
             }

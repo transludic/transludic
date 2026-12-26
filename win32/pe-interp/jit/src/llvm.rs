@@ -1948,10 +1948,21 @@ impl Lx<'_> {
             && self.intra_ret
             && !self.r.split;
         let mut intra_needs_flags = false;
+        let wild_ret_flags_portable = self.tc.is_some()
+            && self.values.is_none()
+            && x.kind == EXIT_RET
+            && !self.returns_flags
+            && !self.writes_direction
+            && !self.pointer_returns_flags
+            && x.flags != 0
+            && !intra_ret_portable
+            && !self.r.split;
         if (x.flags == 0
             && !self.writes_direction
             && !(x.kind == EXIT_RET && self.pointer_returns_flags))
-            || (x.kind == EXIT_RET && !self.returns_flags && (x.flags == 0 || intra_ret_portable))
+            || (x.kind == EXIT_RET
+                && !self.returns_flags
+                && (x.flags == 0 || intra_ret_portable || wild_ret_flags_portable))
         {
             self.commit_masked(&x.state, !(1 << P_FLAGS));
             intra_needs_flags = true;
@@ -2075,6 +2086,21 @@ impl Lx<'_> {
                 self.label(ret_lbl);
                 self.ret_tc(x.kind, &pc);
             } else {
+                if wild_ret_flags_portable {
+                    // H366 scope cut: in portable form too, store live flags ONLY when the popped
+                    // return address differs from `%entry_ret`, never on normal return.
+                    let ft = self.fresh("retfl");
+                    let (fw_bb, fd_bb) = (self.fresh("retfl_store"), self.fresh("retfl_done"));
+                    let f = self.val(flags);
+                    let _ = writeln!(
+                        self.body,
+                        "  %{ft}ne = icmp ne i32 {pc}, %entry_ret\n  br i1 %{ft}ne, label %{fw_bb}, label %{fd_bb}, !prof !{{!\"branch_weights\", i32 1, i32 2000}}"
+                    );
+                    self.label(fw_bb);
+                    self.store_state(S_FLAGS, &f);
+                    let _ = writeln!(self.body, "  br label %{fd_bb}");
+                    self.label(fd_bb);
+                }
                 self.ret_tc(x.kind, &pc);
             }
             return;
@@ -7592,8 +7618,24 @@ fn emit_with<'a>(
         } else {
             vec![false; r.blocks.len()]
         };
-    if !bodies_form && intra_ret_blocks.iter().any(|&b| b) {
-        // H284: snapshot `[entry_esp]` at entry for the portable-form `pc != %entry_ret` check.
+    let fn_returns_flags = r.hooked
+        || guarded_regs
+        || values.is_some()
+        || links.returns_flags.is_none_or(|m| m.contains(&r.pc));
+    let has_ret_wild_flags = !bodies_form
+        && tc.is_some()
+        && !r.split
+        && !r.real
+        && values.is_none()
+        && !fn_returns_flags
+        && r.blocks.iter().any(|b| {
+            matches!(
+                b.ops.last(),
+                Some(Op::Br(Target::Out(x))) if x.kind == EXIT_RET && x.flags != 0
+            )
+        });
+    if !bodies_form && (intra_ret_blocks.iter().any(|&b| b) || has_ret_wild_flags) {
+        // H284 / H366: snapshot `[entry_esp]` at entry for portable `pc != %entry_ret` checks.
         let mut er = String::new();
         let p = body::emit_mem_ptr(&mut er, "%e6", "%er_", links.addresses.is_folded());
         let _ = writeln!(er, "  %entry_ret = load i32, ptr {p}, align 1, !tbaa !4");

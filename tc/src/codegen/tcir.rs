@@ -1540,11 +1540,7 @@ impl CodeGen<'_> {
             plan.direction = marks.direction;
             // H351: preserve single-region `direct_ret_pop` entries computed by `Indirect::new`
             // alongside `marks.bodies.ret_pop` instead of overwriting the map.
-            let prev_ret_pop = std::mem::take(&mut plan.bodies.ret_pop);
-            plan.bodies = marks.bodies;
-            for (pc, n) in prev_ret_pop {
-                plan.bodies.ret_pop.entry(pc).or_insert(n);
-            }
+            merge_bodies(&mut plan.bodies, marks.bodies);
             if let Some(kept) = kept {
                 for entries in plan.bodies.owners.values_mut() {
                     entries.retain(|pc, _| kept.keeps(*pc));
@@ -2021,6 +2017,16 @@ pub(super) fn wrote(names: &HashSet<String>) -> String {
 
 /// The generated crate's build.rs in IR mode (tcir_build.rs, written verbatim).
 pub(super) const BUILD_RS: &str = include_str!("tcir_build.rs");
+
+/// Replace `plan` with `marks`, keeping any single-region `ret_pop` entries computed by
+/// `Indirect::new` that `marks` did not already supply (H351).
+pub(super) fn merge_bodies(plan: &mut llvm::BodyFacts, marks: llvm::BodyFacts) {
+    let prev_ret_pop = std::mem::take(&mut plan.ret_pop);
+    *plan = marks;
+    for (pc, n) in prev_ret_pop {
+        plan.ret_pop.entry(pc).or_insert(n);
+    }
+}
 
 /// Removes what an earlier IR-mode run left in `outdir` (its `ir/` and the build.rs tc wrote),
 /// so a run with nothing lowered, or a Rust-mode run, doesn't link stale IR objects.

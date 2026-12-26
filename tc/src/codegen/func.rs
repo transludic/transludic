@@ -1577,23 +1577,10 @@ fn fpu_ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32
 }
 
 /// Per-function codegen settings.
-/// Flat DOS: the functions that read flags at their entry (see flaglive::CallFlags): those that
-/// do themselves, then those that call one of them first; and the functions whose callers
-/// read the flags they return (their ret keeps the flags live, issue 880); until nothing
-/// changes.
-pub fn find_flag_readers(
-    part: &Partition,
-    blocks: &HashMap<u32, Block>,
-    taken: &std::collections::HashSet<u32>,
-) {
-    let mode = flag_modes(part, blocks, taken);
-    *super::flaglive::CALL_FLAGS
-        .write()
-        .unwrap_or_else(|e| e.into_inner()) = mode;
-}
-
-/// find_flag_readers' fixpoint, without setting CALL_FLAGS. `taken`: the code addresses the
-/// program stores (an LE's fixups to code): the callees a call through a pointer may reach.
+/// Flag-reader and flag-returner fixpoint for flat DOS and Windows IR. `taken`: the code
+/// addresses the program stores (an LE's fixups to code): the callees a call through a pointer
+/// may reach.
+#[cfg(test)]
 pub fn flag_modes(
     part: &Partition,
     blocks: &HashMap<u32, Block>,
@@ -1854,6 +1841,7 @@ fn push_ret_exits(
                         reg_const.remove(&i.op0_register());
                     }
                 }
+                Mnemonic::Test | Mnemonic::Cmp => {}
                 _ => {
                     if i.op_count() > 0 && i.op0_kind() == OpKind::Register {
                         reg_const.remove(&i.op0_register());
@@ -1877,8 +1865,8 @@ fn push_ret_exits(
 /// `front::Formed` preserves exact `ESP` across direct calls and keeps flags dead on balanced
 /// frameless `ret`s while unknown-ESP `ret`s conservatively keep flags live (H366).
 ///
-/// Uses a caller-dependency worklist (`O(N + E)`) and skips the pass when no function in the
-/// module has a `ret` that can depend on callee pops (H368).
+/// Uses a caller-dependency worklist (`O(N + E)`) and skips immediately only if the module
+/// contains no `ret` instructions (H368, H406).
 pub fn direct_ret_pops(
     part: &Partition,
     blocks: &HashMap<u32, Block>,

@@ -743,3 +743,34 @@ fn h365_direct_ret_pops_negative_imm8() {
         "H365: add esp, -8 + add esp, 8 must yield net pop 0, got {pops:?}"
     );
 }
+
+/// H389: verify that `finish_ir` merges `marks.bodies.ret_pop` with `Indirect::new`'s
+/// `plan.bodies.ret_pop` instead of overwriting `Indirect::new`'s entries (H351).
+#[test]
+fn h389_marks_bodies_merge_preserves_indirect_ret_pop() {
+    use crate::llvm::Indirect;
+    use std::collections::BTreeMap;
+
+    // 0x1000: ret 8 (`C2 08 00`) — `Indirect::new` records `ret_pop[0x1000] = 8`.
+    let bytes = &[0xc2u8, 0x08, 0x00];
+    let insns: Vec<_> = iced_x86::Decoder::with_ip(32, bytes, 0x1000, 0)
+        .into_iter()
+        .collect();
+    let formed = crate::front::tcfn::form(0x1000, &[(0x1000, &insns[..])]).unwrap();
+    let (r, _) = crate::front::tcfn::lower(&formed);
+    let regions = [r];
+    let mut plan = Indirect::new(&regions, &[], |_| true);
+    assert_eq!(plan.bodies.ret_pop.get(&0x1000).copied(), Some(8));
+
+    // Simulate `marks.bodies` lacking 0x1000 while providing 0x2000 -> 4, exercising the real
+    // `tcir::merge_bodies` helper used by `finish_ir`.
+    let mut marks_bodies = crate::llvm::BodyFacts::default();
+    marks_bodies.ret_pop = BTreeMap::from([(0x2000, 4)]);
+    super::tcir::merge_bodies(&mut plan.bodies, marks_bodies);
+    assert_eq!(
+        plan.bodies.ret_pop.get(&0x1000).copied(),
+        Some(8),
+        "H351/H389: merging marks.bodies must keep Indirect::new's ret_pop[0x1000]"
+    );
+    assert_eq!(plan.bodies.ret_pop.get(&0x2000).copied(), Some(4));
+}

@@ -671,8 +671,9 @@ fn h364_h366_h367_child() {
                     a.mov(dword_ptr(edi), eax)?;
                     a.ret()
                 },
-                // fn 1 (MID): clears CF, then transfers to T via `push T; ret`
+                // fn 1 (MID): clobbers ecx and clears CF, then transfers to T via `push T; ret`
                 |a, e| {
+                    a.mov(ecx, 0x9999)?;
                     a.xor(eax, eax)?;
                     a.push(e.at[2] as i32)?;
                     a.ret()
@@ -681,6 +682,186 @@ fn h364_h366_h367_child() {
                 |a, _| {
                     a.mov(ecx, 0x100)?;
                     a.cmp(edx, 4)?;
+                    a.ret()
+                },
+            ],
+        ),
+        // 5. H401 (push reg; ret with unrelated constant store must preserve ECX in T):
+        //    C: call MID; add eax, ecx. MID: store 0 to stack; push eax; ret. T: mov ecx, 0x100; ret.
+        case(
+            "h401_push_reg_ret_preserves_ecx",
+            &[],
+            &[
+                |a, e| {
+                    a.mov(eax, e.at[2])?;
+                    a.call(e.at[1] as u64)?;
+                    a.add(eax, ecx)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.ret()
+                },
+                // fn 1 (MID): clobbers ecx and stores an unrelated constant 0 before `push eax; ret`.
+                |a, _| {
+                    a.mov(ecx, 0x7777)?;
+                    a.sub(esp, 4)?;
+                    a.mov(dword_ptr(esp), 0)?;
+                    a.add(esp, 4)?;
+                    a.push(eax)?;
+                    a.ret()
+                },
+                // fn 2 (T): reached ONLY via `push eax; ret`; writes ecx and eax.
+                |a, _| {
+                    a.mov(ecx, 0x1234)?;
+                    a.mov(eax, 0x5000)?;
+                    a.ret()
+                },
+            ],
+        ),
+        // 6. H403: `pop edx; cmp eax, 5; push T; ret` overwrites `[entry_esp]` (`ESP == 0`), so
+        //    both flags into T and ECX returned by T must be preserved.
+        case(
+            "h403_pop_push_slot0_ret",
+            &[],
+            &[
+                |a, e| {
+                    a.mov(eax, ecx)?;
+                    a.and(eax, 7)?;
+                    a.call(e.at[1] as u64)?;
+                    a.add(eax, ecx)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.ret()
+                },
+                // fn 1 (WRAP): pushes dummy return address above C's return address.
+                |a, e| {
+                    a.call(e.at[2] as u64)?;
+                    a.ret()
+                },
+                // fn 2 (MID): pops WRAP's return address, compares, pushes T at `[entry_esp]`, ret.
+                |a, e| {
+                    a.pop(edx)?;
+                    a.cmp(eax, 5)?;
+                    a.push(e.at[3] as i32)?;
+                    a.ret()
+                },
+                // fn 3 (T): reads ZF from MID's `cmp eax, 5` and returns ECX directly to C.
+                |a, _| {
+                    let mut eq = a.create_label();
+                    a.mov(ecx, 0x200)?;
+                    a.je(eq)?;
+                    a.mov(eax, 0x1100)?;
+                    a.ret()?;
+                    a.set_label(&mut eq)?;
+                    a.mov(eax, 0x9900)?;
+                    a.ret()
+                },
+            ],
+        ),
+        // 7. H403: `cmp eax, 5; mov dword [esp], T; ret` overwrites `[entry_esp]` in place.
+        case(
+            "h403_mov_esp_slot0_ret",
+            &[],
+            &[
+                |a, e| {
+                    a.mov(eax, ecx)?;
+                    a.and(eax, 7)?;
+                    a.call(e.at[1] as u64)?;
+                    a.add(eax, ecx)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.ret()
+                },
+                |a, e| {
+                    a.call(e.at[2] as u64)?;
+                    a.ret()
+                },
+                |a, e| {
+                    a.cmp(eax, 5)?;
+                    a.mov(dword_ptr(esp), e.at[3])?;
+                    a.ret()
+                },
+                |a, _| {
+                    let mut eq = a.create_label();
+                    a.mov(ecx, 0x300)?;
+                    a.je(eq)?;
+                    a.mov(eax, 0x1200)?;
+                    a.ret()?;
+                    a.set_label(&mut eq)?;
+                    a.mov(eax, 0x8800)?;
+                    a.ret()
+                },
+            ],
+        ),
+        // 7. H406: `mov eax, T; test eax, eax; push eax; ret` keeps T known through `test` so
+        //    `flag_modes` propagates `returns_flags` to T.
+        case(
+            "h406_mov_test_push_ret_flags",
+            &[],
+            &[
+                |a, e| {
+                    let mut lt = a.create_label();
+                    a.mov(edx, ecx)?;
+                    a.and(edx, 7)?;
+                    a.call(e.at[1] as u64)?;
+                    a.jc(lt)?;
+                    a.mov(eax, 0xaaaa)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.ret()?;
+                    a.set_label(&mut lt)?;
+                    a.mov(eax, 0xbbbb)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.ret()
+                },
+                // fn 1 (MID): `mov eax, T; test eax, eax; push eax; ret`
+                |a, e| {
+                    a.mov(eax, e.at[2])?;
+                    a.test(eax, eax)?;
+                    a.push(eax)?;
+                    a.ret()
+                },
+                // fn 2 (T): returns CF = (edx < 4)
+                |a, _| {
+                    a.cmp(edx, 4)?;
+                    a.ret()
+                },
+            ],
+        ),
+        // 8. H404: split function (> MAX_FUNC_BLOCKS = 500) whose tail chunk does
+        //    `cmp eax, 5; push T; ret`; both ZF into T and ECX returned by T must survive.
+        case(
+            "h404_split_chunk_push_ret",
+            &[],
+            &[
+                |a, e| {
+                    a.mov(eax, ecx)?;
+                    a.and(eax, 7)?;
+                    a.call(e.at[1] as u64)?;
+                    a.add(eax, ecx)?;
+                    a.mov(dword_ptr(edi), eax)?;
+                    a.ret()
+                },
+                // fn 1 (MID): 505 tiny blocks forcing `partition_selected` to split into chunks,
+                // ending in `cmp eax, 5; push T; ret` inside the tail chunk.
+                |a, e| {
+                    let mut early = a.create_label();
+                    a.mov(ecx, 0x5555)?;
+                    for _ in 0..505 {
+                        a.cmp(eax, 999)?;
+                        a.je(early)?;
+                    }
+                    a.cmp(eax, 5)?;
+                    a.push(e.at[2] as i32)?;
+                    a.ret()?;
+                    a.set_label(&mut early)?;
+                    a.mov(eax, 0)?;
+                    a.ret()
+                },
+                // fn 2 (T): reads ZF from tail chunk's `cmp eax, 5` and returns ECX to caller.
+                |a, _| {
+                    let mut eq = a.create_label();
+                    a.mov(ecx, 0x4040)?;
+                    a.je(eq)?;
+                    a.mov(eax, 0x1000)?;
+                    a.ret()?;
+                    a.set_label(&mut eq)?;
+                    a.mov(eax, 0x9000)?;
                     a.ret()
                 },
             ],

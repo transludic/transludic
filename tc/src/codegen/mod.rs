@@ -783,18 +783,7 @@ regs.esp = {stack_pointer:#x};
             log::warn!("kept.map: {e}");
         }
         self.kept = Some(kept);
-        if self.module.is_flat_dos() {
-            let taken: std::collections::HashSet<u32> = match &self.module {
-                Module::Windows(m) => m
-                    .reloc_pointers
-                    .iter()
-                    .chain(&m.reloc_entries)
-                    .copied()
-                    .collect(),
-                Module::DOS(_) => Default::default(),
-            };
-            func::find_flag_readers(&part, blocks, &taken);
-        } else if long_sel.is_none() && !self.module.is_dos() {
+        if !self.module.is_flat_dos() && long_sel.is_none() && !self.module.is_dos() {
             // Compute direct callee stack pops first so both `flag_modes` (for `push T; ret`
             // edges, H367) and `front::Formed` (`intra_rets`, H366) reuse the same map (H368).
             let pops_start = std::time::Instant::now();

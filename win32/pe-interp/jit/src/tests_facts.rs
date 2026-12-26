@@ -3732,30 +3732,285 @@ fn h303_seh_epilog_keeps_x87_return_depth() {
     );
 }
 
-/// H351: when `facts_pops` sets `doubt = true` (conflicting stack equations), `facts.rs` must not
-/// trust `pops::Sum::Own` or `pops::Sum::Moved` for return cleanup or x87 depth.
+/// H388: `facts_pops` discards `sum`/`own` uniformly for every consumer when the solver fails
+/// (`bounds` contradiction / non-convergence), while benign `apart` joins whose returning paths
+/// are proved (e.g. a non-returning unknown-callee branch set aside before `mov esp, ebp; pop ebp;
+/// ret`) keep their proved cleanup consistently across `facts_pops::solve` and `facts.rs`.
 #[test]
-fn h351_doubt_blocks_trusting_pops_sum() {
-    // Two paths into `ret` after an unknown indirect call disagree on stack adjustment (0 vs +4),
-    // forcing `facts_pops` to set `doubt = true`.
-    let conflicted: Body = |a| {
+fn h388_pops_sum_uniform_on_doubt_and_contradiction() {
+    // 1. Contradictory open-call stack bounds: `call eax` followed by `add esp, 4` joining back
+    //    to `entry` implies a negative callee pop (`y = -4 < x = 0`), failing `bounds()` and
+    //    discarding `sum`/`own` uniformly.
+    let bad_bounds: Body = |a| {
         let mut join = a.create_label();
-        a.call(eax)?;
         a.test(ecx, ecx)?;
         a.jz(join)?;
+        a.call(eax)?;
         a.add(esp, 4)?;
         a.set_label(&mut join)?;
         a.ret()
     };
-    let r = region(F, conflicted);
+    // 2. Benign `apart` join: one branch has an unbalanced unknown call, set aside into `apart`
+    //    (`doubt = true`), while `mov esp, ebp; pop ebp; ret` proves `Sum::Own(0)` on all
+    //    returning paths.
+    let benign_frame: Body = |a| {
+        let mut join = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.test(ecx, ecx)?;
+        a.jz(join)?;
+        a.push(1)?;
+        a.call(eax)?;
+        a.set_label(&mut join)?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
     let opt = Options {
         pops: true,
         ..PRIVATE
     };
-    let got = facts(&[r], opt);
+    let got_bad = facts(&[region(F, bad_bounds)], opt);
     assert!(
-        !matches!(got.funcs[&F].sum.cleanup, Cleanup::Known(_)),
-        "H351: conflicting stack equations (doubt) must not produce Cleanup::Known"
+        !matches!(got_bad.funcs[&F].sum.cleanup, Cleanup::Known(_)),
+        "H388: contradictory open-call bounds must not produce Cleanup::Known"
+    );
+    assert_eq!(got_bad.funcs[&F].returns, pops::Sum::Unknown);
+
+    let got_ok = facts(&[region(F, benign_frame)], opt);
+    assert_eq!(
+        got_ok.funcs[&F].sum.cleanup,
+        Cleanup::Known(0),
+        "H388: benign `apart` join with EBP epilogue must keep Cleanup::Known(0)"
+    );
+    assert_eq!(got_ok.funcs[&F].returns, pops::Sum::Own(0));
+}
+
+/// H366 negative test: an ordinary frameless function that calls an unknown indirect callee and
+/// tears down its stack (`add esp, 4; pop ebx; test eax, eax; ret`) must NOT mark `ret` as
+/// intra-frame (keeping dead-flag elimination intact so code size does not regress), whereas
+/// `push T; ret` or `mov [esp], T; ret` after the same call MUST keep flags live.
+#[test]
+fn h366_normal_import_caller_keeps_flags_dead_while_push_ret_keeps_live() {
+    let lower_ret_flags = |body: Body, name: &str| -> u32 {
+        let bytes = crate::tests_tcexec_fns::assemble(&crate::tests_tcexec_fns::b(body), F, name);
+        let blocks = crate::tests_tcexec_fns::blocks_of(&bytes, F, &[]);
+        let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let formed = crate::front::tcfn::form(F, &refs)
+            .unwrap()
+            .with_call_reads(HashSet::new(), false);
+        let (r, _) = crate::front::tcfn::lower(&formed);
+        r.blocks
+            .iter()
+            .find_map(|b| match b.ops.last() {
+                Some(crate::ir::Op::Br(crate::ir::Target::Out(x)))
+                    if x.kind == crate::ir::EXIT_RET =>
+                {
+                    Some(x.flags)
+                }
+                _ => None,
+            })
+            .expect("ret exit")
+    };
+    let normal_flags = lower_ret_flags(
+        |a| {
+            a.push(ebx)?;
+            a.push(1)?;
+            a.call(eax)?;
+            a.add(esp, 4)?;
+            a.pop(ebx)?;
+            a.test(eax, eax)?;
+            a.ret()
+        },
+        "h366_normal_import",
+    );
+    assert_eq!(
+        normal_flags, 0,
+        "normal frameless indirect-call epilogue must keep flags dead at ret"
+    );
+    let push_ret_flags = lower_ret_flags(
+        |a| {
+            a.push(1)?;
+            a.call(eax)?;
+            a.add(esp, 4)?;
+            a.cmp(eax, 5)?;
+            a.push(G as i32)?;
+            a.ret()
+        },
+        "h366_push_ret_import",
+    );
+    assert_ne!(
+        push_ret_flags, 0,
+        "push T; ret after unknown-pop call must keep flags live at ret"
+    );
+    let store_tos_flags = lower_ret_flags(
+        |a| {
+            a.call(eax)?;
+            a.cmp(eax, 5)?;
+            a.mov(dword_ptr(esp), G as u32)?;
+            a.ret()
+        },
+        "h366_store_tos_import",
+    );
+    assert_ne!(
+        store_tos_flags, 0,
+        "mov [esp], T; ret after unknown-pop call must keep flags live at ret"
+    );
+}
+
+/// H401, H403, H404:
+/// - H401: `mov [ebp-4], 0; push eax; ret` sets `ret_unknown = true` so `return_regs` preserves
+///   `ecx` in an open target `T` (an unrelated constant store must NOT clear `ret_unknown`).
+/// - H403: `pop ecx; cmp eax, 5; push G; ret` and `cmp eax, 5; mov [esp], G; ret` overwrite
+///   `[entry_esp + 0]` (`ESP == 0`), so both `front.rs` (flags live) and `facts.rs`
+///   (`ret_targets` includes `G`, NOT `rets_own`) must treat them as intra-frame `ret`s.
+/// - H404: split chunks do not skip `intra_rets` (`cmp eax, 5; push G; ret` keeps flags live;
+///   normal split-chunk epilogue keeps flags dead).
+#[test]
+fn h401_h403_h404_push_reg_slot0_and_split_chunk() {
+    // 1. H401: `mov [ebp-4], 0; push eax; ret` must still set `ret_unknown = true` and preserve
+    //    `ecx` in open function `T`.
+    const CALLER: u32 = 0x1000;
+    const MID: u32 = 0x1100;
+    const TARGET: u32 = 0x1200;
+    let r_caller = region(CALLER, |a| {
+        a.call(MID as u64)?;
+        a.add(eax, ecx)?;
+        a.ret()
+    });
+    let r_mid = region(MID, |a| {
+        a.mov(dword_ptr(ebp - 4), 0)?;
+        a.push(eax)?;
+        a.ret()
+    });
+    let r_target = region(TARGET, |a| {
+        a.mov(ecx, 1)?;
+        a.mov(eax, 2)?;
+        a.ret()
+    });
+    let opt = Options {
+        pops: true,
+        ..PRIVATE
+    };
+    let got = facts(&[r_caller, r_mid, r_target], opt);
+    assert!(
+        got.funcs[&MID].ret_unknown,
+        "H401: mov [ebp-4], 0; push eax; ret must set ret_unknown = true"
+    );
+    let empty = BTreeSet::new();
+    let (need, _) = return_regs(
+        &got,
+        &Callers {
+            open: &|pc| pc == TARGET,
+            direct: &empty,
+            indirect: 0,
+            whole: &|_| None,
+        },
+        0,
+    );
+    assert_ne!(
+        need[&TARGET] & (1 << ECX),
+        0,
+        "H401: TARGET reached by push eax; ret must keep ECX live"
+    );
+
+    // 2. H403: `pop edx; cmp eax, 5; push G; ret` and `cmp eax, 5; mov [esp], G; ret`.
+    let check_h403 = |body: Body, name: &str| {
+        let bytes = crate::tests_tcexec_fns::assemble(&crate::tests_tcexec_fns::b(body), F, name);
+        let blocks = crate::tests_tcexec_fns::blocks_of(&bytes, F, &[]);
+        let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let formed = crate::front::tcfn::form(F, &refs)
+            .unwrap()
+            .with_call_reads(HashSet::new(), false);
+        let (r, _) = crate::front::tcfn::lower(&formed);
+        let ret_flags = r
+            .blocks
+            .iter()
+            .find_map(|b| match b.ops.last() {
+                Some(crate::ir::Op::Br(crate::ir::Target::Out(x)))
+                    if x.kind == crate::ir::EXIT_RET =>
+                {
+                    Some(x.flags)
+                }
+                _ => None,
+            })
+            .expect("ret exit");
+        assert_ne!(ret_flags, 0, "H403 ({name}): flags must stay live at ret");
+        let f_facts = facts(&[r], opt);
+        assert!(
+            f_facts.funcs[&F].ret_targets.contains(&G),
+            "H403 ({name}): ret_targets must contain G, got {:?}",
+            f_facts.funcs[&F].ret_targets
+        );
+        assert_eq!(
+            f_facts.funcs[&F].counts.rets_own, 0,
+            "H403 ({name}): overwritten [entry_esp] must not count as rets_own"
+        );
+    };
+    check_h403(
+        |a| {
+            a.pop(edx)?;
+            a.cmp(eax, 5)?;
+            a.push(G as i32)?;
+            a.ret()
+        },
+        "h403_pop_push_ret",
+    );
+    check_h403(
+        |a| {
+            a.cmp(eax, 5)?;
+            a.mov(dword_ptr(esp), G as u32)?;
+            a.ret()
+        },
+        "h403_mov_esp_ret",
+    );
+
+    // 3. H404: split chunk with `cmp eax, 5; push G; ret` keeps flags live; normal split chunk
+    //    epilogue keeps flags dead.
+    let lower_split_ret_flags = |body: Body, name: &str| -> u32 {
+        let bytes = crate::tests_tcexec_fns::assemble(&crate::tests_tcexec_fns::b(body), F, name);
+        let blocks = crate::tests_tcexec_fns::blocks_of(&bytes, F, &[]);
+        let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let formed = crate::front::tcfn::form(F, &refs)
+            .unwrap()
+            .with_call_reads(HashSet::new(), false)
+            .with_chunks(HashMap::from([(0x1500, 0x1500)]), 0x0f00);
+        let (r, _) = crate::front::tcfn::lower(&formed);
+        r.blocks
+            .iter()
+            .find_map(|b| match b.ops.last() {
+                Some(crate::ir::Op::Br(crate::ir::Target::Out(x)))
+                    if x.kind == crate::ir::EXIT_RET =>
+                {
+                    Some(x.flags)
+                }
+                _ => None,
+            })
+            .expect("ret exit")
+    };
+    assert_ne!(
+        lower_split_ret_flags(
+            |a| {
+                a.cmp(eax, 5)?;
+                a.push(G as i32)?;
+                a.ret()
+            },
+            "h404_split_push_ret",
+        ),
+        0,
+        "H404: split chunk with cmp; push G; ret must keep flags live"
+    );
+    assert_eq!(
+        lower_split_ret_flags(
+            |a| {
+                a.pop(ebx)?;
+                a.test(eax, eax)?;
+                a.ret()
+            },
+            "h404_split_normal_ret",
+        ),
+        0,
+        "H404: normal split chunk epilogue must keep flags dead"
     );
 }
 
@@ -3820,11 +4075,10 @@ fn h367_h368_return_regs_targets_pushed_function_only() {
         a.push(TARGET as i32)?;
         a.ret()
     };
-    // Truly unknown-ESP `ret` (`sub esp, edx` prevents `facts_pops` from placing `ret`) where
-    // `TARGET_UNK` was pushed earlier in the function.
+    // Unknown-ESP `push TARGET_UNK; ret` (`sub esp, edx` leaves ESP unknown before `push TARGET_UNK`).
     let mid_unk: Body = |a| {
-        a.push(TARGET_UNK as i32)?;
         a.sub(esp, edx)?;
+        a.push(TARGET_UNK as i32)?;
         a.xor(ecx, ecx)?;
         a.ret()
     };

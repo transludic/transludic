@@ -863,7 +863,26 @@ impl Lx<'_> {
             return;
         }
         if store_wild_flags {
+            // H366 scope cut: store live flags ONLY on the mismatch path (never on normal return),
+            // including wasm shared middle bodies (`self.mid && !self.row().mid_apart`).
+            let (fw_bb, fd_bb) = (self.fresh("retfl"), self.fresh("retfl_done"));
+            let ft = self.fresh("fl");
+            let _ = writeln!(self.body, "  %{ft}ok = icmp eq i32 {pc}, %entry_ret");
+            if self.is_shared_mid() {
+                let _ = writeln!(
+                    self.body,
+                    "  %{ft}norm = and i1 %at_start, %{ft}ok\n  br i1 %{ft}norm, label %{fd_bb}, label %{fw_bb}, !prof !5"
+                );
+            } else {
+                let _ = writeln!(
+                    self.body,
+                    "  br i1 %{ft}ok, label %{fd_bb}, label %{fw_bb}, !prof !5"
+                );
+            }
+            self.label(fw_bb);
             self.store_state(S_FLAGS, flags);
+            let _ = writeln!(self.body, "  br label %{fd_bb}");
+            self.label(fd_bb);
         }
         let tag = self.fresh("out");
         let fp = self.load_ret_fp(&tag);
@@ -1158,9 +1177,7 @@ impl Lx<'_> {
         // Split chunk or separate middle body: %esp isn't the function's entry ESP.
         if kind == EXIT_CHUNK || self.r.split || self.is_separate_mid() {
             self.hand_flags(flags, flags_need && self.flags_in(to));
-            if kind != EXIT_CHUNK
-                && let Some((_, name)) = self.primary_target(to)
-            {
+            if let Some((_, name)) = self.primary_target(to) {
                 return self.call_tail_as_ret(regs, &name, pc);
             }
             let Some(name) = to.and_then(|to| self.body_of(to)) else {
@@ -1263,9 +1280,21 @@ impl Lx<'_> {
         self.materialize_slots(exit_plan.spill, &format!("{tag}fs"));
         let to = self.constant(x.pc);
         match x.kind {
-            // The portable IR represents a transfer to a sibling as a
-            // constant RET. A real RET gets its pc from the guest stack.
-            EXIT_RET if self.r.split && to.is_some() => {
+            // The portable IR represents a transfer to a sibling as a constant RET, but only for
+            // sibling chunks (`r.chunks` when `with_chunks` was used, or a non-primary body when
+            // `with_siblings` left `r.chunks` empty). A real `push T; ret` inside a split chunk
+            // folds `x.pc` to `Const(T)` too and must NOT be treated as a sibling `EXIT_CHUNK`
+            // tail-call into a non-split primary body `tr_T` (which returns 0, not `EXIT_RET | pc`).
+            EXIT_RET
+                if self.r.split
+                    && to.is_some_and(|t| {
+                        if self.r.chunks.is_empty() {
+                            self.primary_target(Some(t)).is_none()
+                        } else {
+                            self.r.chunks.contains_key(&t)
+                        }
+                    }) =>
+            {
                 self.jump(&regs, &flags, EXIT_CHUNK, &pc, to, x.flags != 0, None)
             }
             EXIT_RET => {
