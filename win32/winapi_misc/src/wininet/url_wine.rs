@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-// provenance-file: wine-port dlls/kernelbase/path.c PathCreateFromUrlW; dlls/wininet/internet.c set_url_component, InternetCrackUrlW (LGPL-2.1-or-later)
+// provenance-file: wine-port dlls/kernelbase/path.c PathCreateFromUrlW, UrlEscapeW; dlls/wininet/internet.c set_url_component, InternetCrackUrlW (LGPL-2.1-or-later)
 // Wine 12.0-rc1 dlls/kernelbase/path.c:
 //   Copyright 2018 Nikolay Sivov
 //   Copyright 2018 Zhiyi Zhang
@@ -25,10 +25,83 @@ use super::url::{
     INTERNET_DEFAULT_HTTPS_PORT, INTERNET_SCHEME_FILE, INTERNET_SCHEME_FTP, INTERNET_SCHEME_HTTP,
     INTERNET_SCHEME_HTTPS, INTERNET_SCHEME_JAVASCRIPT, INTERNET_SCHEME_MAILTO, INTERNET_SCHEME_RES,
     INTERNET_SCHEME_UNKNOWN, INTERNET_SCHEME_VBSCRIPT, SIZEOF_URL_COMPONENTSW, eq_ascii_ci,
-    is_drive_spec, is_scheme_char, is_slash, percent_decode, percent_encode, read_u32_le,
-    read_user_u32, read_wstr_bounded, scheme_from_units, write_user_u16, write_user_u32,
-    write_wstr,
+    is_drive_spec, is_scheme_char, is_slash, percent_decode, read_u32_le, read_user_u32,
+    read_wstr_bounded, scheme_from_units, write_user_u16, write_user_u32, write_wstr,
 };
+
+fn hex_digit(nibble: u8) -> u16 {
+    const HEX: [u16; 16] = [
+        b'0' as u16,
+        b'1' as u16,
+        b'2' as u16,
+        b'3' as u16,
+        b'4' as u16,
+        b'5' as u16,
+        b'6' as u16,
+        b'7' as u16,
+        b'8' as u16,
+        b'9' as u16,
+        b'A' as u16,
+        b'B' as u16,
+        b'C' as u16,
+        b'D' as u16,
+        b'E' as u16,
+        b'F' as u16,
+    ];
+    HEX.get(usize::from(nibble & 0x0f))
+        .copied()
+        .unwrap_or(b'0' as u16)
+}
+
+fn is_unsafe_url_char(ch: u16, spaces_only: bool, encode_percent: bool) -> bool {
+    if spaces_only {
+        return ch == b' ' as u16;
+    }
+    if ch == b'%' as u16 {
+        return encode_percent;
+    }
+    ch <= 0x20
+        || (0x7f..=0xff).contains(&ch)
+        || (ch <= 0x7f
+            && matches!(
+                ch as u8,
+                b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'[' | b']' | b'`'
+            ))
+}
+
+/// Follows Wine's `UrlEscapeW`, narrowed to what `InternetCrackUrlW` asks for.
+fn percent_encode(
+    units: &[u16],
+    spaces_only: bool,
+    encode_percent: bool,
+    stop_on_extra: bool,
+    stop_on_hash_only_for_file: bool,
+    bash_as_slash: bool,
+) -> Vec<u16> {
+    let mut out = Vec::with_capacity(units.len());
+    let mut stopped = false;
+    for &raw_ch in units {
+        if stop_on_extra
+            && (raw_ch == b'?' as u16 || (raw_ch == b'#' as u16 && !stop_on_hash_only_for_file))
+        {
+            stopped = true;
+        }
+        let ch = if raw_ch == b'\\' as u16 && bash_as_slash && !stopped {
+            b'/' as u16
+        } else {
+            raw_ch
+        };
+        if !stopped && is_unsafe_url_char(ch, spaces_only, encode_percent) && ch <= 0xff {
+            let b = ch as u8;
+            out.push(b'%' as u16);
+            out.push(hex_digit(b >> 4));
+            out.push(hex_digit(b & 0x0f));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
 
 fn parse_port(units: &[u16]) -> u16 {
     let mut acc: u32 = 0;
