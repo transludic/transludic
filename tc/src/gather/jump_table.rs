@@ -566,7 +566,9 @@ impl<'a> Traverse<'a> {
             };
             self.apply_table_slots(table, &fwd, &bwd);
             if !fwd_dropped.is_empty() || !bwd_dropped.is_empty() {
-                self.trimmed_tables.insert(table);
+                let mut dropped = fwd_dropped;
+                dropped.extend(bwd_dropped);
+                self.trimmed_tables.insert(table, dropped);
             }
         }
 

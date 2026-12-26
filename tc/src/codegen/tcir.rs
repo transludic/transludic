@@ -1171,15 +1171,18 @@ impl CodeGen<'_> {
             let Some(last) = is.last() else { continue };
             if let Some(ts) = part.jump_targets.get(&last.ip.to_addr()) {
                 let at = last.ip.to_addr();
-                // R9: an indirect-jump edge into another function's unkept block must go through
-                // the runtime dispatcher instead of handing an unkept constant PC to `kept.need`
-                // (or duplicating another function's unkept block inside this function).
+                // R9 / H214: an indirect-jump edge to a target NOT in `f.blocks` that belongs to
+                // another function's unkept block must go through the runtime dispatcher instead
+                // of handing an unkept constant PC to `kept.need`. Targets already in `f.blocks`
+                // are emitted as local branches inside `f` and must NOT be dropped (otherwise a
+                // non-owner sharing a switch block dispatches every case to a dropped entry).
                 let whole = |e: u32| part.split.get(&e).copied().unwrap_or(e);
                 let my_whole = whole(f.entry);
                 let mut filtered = Vec::with_capacity(ts.len());
                 let mut dropped_unkept = false;
                 for &t in ts {
-                    let other_fn = part.owner.get(&t).is_some_and(|&o| whole(o) != my_whole);
+                    let other_fn = !f.blocks.contains(&t)
+                        && part.owner.get(&t).is_some_and(|&o| whole(o) != my_whole);
                     let unkept_other = other_fn
                         && (self.kept.as_ref().is_some_and(|k| !k.keeps(t))
                             || self.wasm_kept.as_ref().is_some_and(|k| !k.keeps(t)));

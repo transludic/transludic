@@ -197,6 +197,17 @@ impl Kept {
                         {
                             *why.entry(t).or_default() |= OUTSIDE;
                         }
+                        // H215: targets trimmed off an adjacent jump table (incomplete_jumps) may
+                        // still be real cases (e.g. overlapping interior tables H181 or negative
+                        // indices H182). Keep every trimmed valid-code target enterable so runtime
+                        // dispatch reaches compiled code instead of falling back to the interpreter.
+                        if part.incomplete_jumps.contains(&at)
+                            && let Some(trimmed) = part.trimmed_jump_targets.get(&at)
+                        {
+                            for &t in trimmed {
+                                *why.entry(t).or_default() |= OUTSIDE;
+                            }
+                        }
                         whole |= last.hint.is_none()
                             && !part.jump_targets.contains_key(&at)
                             && !resolved.contains_key(&at);

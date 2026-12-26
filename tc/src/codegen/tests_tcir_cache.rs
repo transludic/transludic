@@ -52,6 +52,7 @@ fn ir_modules_check_the_runtime_features() {
     let part = super::func::Partition {
         jump_targets: Default::default(),
         incomplete_jumps: Default::default(),
+        trimmed_jump_targets: Default::default(),
         funcs: Vec::new(),
         owner: Default::default(),
         emitted_blocks: 0,
@@ -1077,6 +1078,7 @@ fn static_callback_shim_compares_the_target() {
     let part = super::func::Partition {
         jump_targets: Default::default(),
         incomplete_jumps: Default::default(),
+        trimmed_jump_targets: Default::default(),
         funcs: Vec::new(),
         owner: [0x1000, 0x2000, 0x4000, 0x5000]
             .into_iter()

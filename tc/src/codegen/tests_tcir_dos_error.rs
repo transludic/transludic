@@ -48,6 +48,7 @@ fn every_place_is_listed() {
     let part = Partition {
         jump_targets: HashMap::new(),
         incomplete_jumps: Default::default(),
+        trimmed_jump_targets: Default::default(),
         funcs,
         owner,
         emitted_blocks: 4,

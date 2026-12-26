@@ -62,6 +62,9 @@ pub struct Partition {
     /// Jump-table dispatches in `jump_targets` whose target list is incomplete (trimmed against
     /// a suspected neighbour): their fallback exit to the dispatcher is reachable (H181/H182).
     pub incomplete_jumps: HashSet<u32>,
+    /// Trimmed valid-code targets per incomplete jump-table dispatch (H215): kept enterable in
+    /// `Kept::new` so real cases cut off by `trim_adjacent_tables` stay compiled.
+    pub trimmed_jump_targets: HashMap<u32, Vec<u32>>,
     pub funcs: Vec<Func>,
     /// block address -> entry of the function that dispatch uses for it
     pub owner: BTreeMap<u32, u32>,
@@ -394,6 +397,7 @@ pub(super) fn partition_selected(
     Partition {
         jump_targets: jump_targets.clone(),
         incomplete_jumps: HashSet::new(),
+        trimmed_jump_targets: HashMap::new(),
         funcs,
         owner,
         emitted_blocks,

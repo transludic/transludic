@@ -30,6 +30,7 @@ fn only_valid_predictions_are_called_by_their_bodies() {
     let part = crate::codegen::func::Partition {
         jump_targets: Default::default(),
         incomplete_jumps: Default::default(),
+        trimmed_jump_targets: Default::default(),
         funcs: Vec::new(),
         owner,
         emitted_blocks: 0,

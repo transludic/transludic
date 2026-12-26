@@ -65,6 +65,7 @@ fn lower_real(blocks_bytes: &[(u16, &[u8])]) -> ir::Region {
     let part = Partition {
         jump_targets: HashMap::new(),
         incomplete_jumps: Default::default(),
+        trimmed_jump_targets: Default::default(),
         funcs: vec![Func {
             entry,
             blocks: addrs,
@@ -190,6 +191,7 @@ fn real_mode_smc_aam_and_immediate() {
     let part = Partition {
         jump_targets: HashMap::new(),
         incomplete_jumps: Default::default(),
+        trimmed_jump_targets: Default::default(),
         funcs: vec![Func {
             entry,
             blocks: [entry].into_iter().collect(),
@@ -218,6 +220,7 @@ fn real_mode_refused_reports_every_instruction() {
     let part = Partition {
         jump_targets: HashMap::new(),
         incomplete_jumps: Default::default(),
+        trimmed_jump_targets: Default::default(),
         funcs: vec![Func {
             entry,
             blocks: [entry].into_iter().collect(),

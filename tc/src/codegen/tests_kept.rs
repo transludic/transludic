@@ -124,7 +124,7 @@ fn kept_of(state: &State, limit: Option<usize>) -> (func::Partition, Kept) {
 }
 
 fn kept_with(state: &State, limit: Option<usize>, returns: bool) -> (func::Partition, Kept) {
-    let part = func::partition_selected(
+    let mut part = func::partition_selected(
         &state.blocks,
         &state.jump_targets,
         A,
@@ -133,6 +133,8 @@ fn kept_with(state: &State, limit: Option<usize>, returns: bool) -> (func::Parti
         |_| false,
         limit,
     );
+    part.incomplete_jumps = state.incomplete_jumps.clone();
+    part.trimmed_jump_targets = state.trimmed_jump_targets.clone();
     let kept = Kept::new(
         &part,
         &state.blocks,
@@ -1527,7 +1529,9 @@ fn r9_adjacent_switch_tables_across_functions_pass_kept_entries_check() {
             "order {entries:x?}: bounded F1 must remain complete"
         );
 
-        let part = func::partition(&state.blocks, &state.jump_targets, entries[0], &[]);
+        let mut part = func::partition(&state.blocks, &state.jump_targets, entries[0], &[]);
+        part.incomplete_jumps = state.incomplete_jumps.clone();
+        part.trimmed_jump_targets = state.trimmed_jump_targets.clone();
         let native = Kept::new(
             &part,
             &state.blocks,
@@ -1537,9 +1541,12 @@ fn r9_adjacent_switch_tables_across_functions_pass_kept_entries_check() {
             &|_, _| kept::Leaves::No,
         );
         let wasm = native.for_wasm(&part, &state.blocks);
+        // H215: F2 is unbounded and trimmed F1_C0/F1_C1 from its backward scan; those valid-code
+        // targets stay kept so a real negative index (H182) dispatches to compiled code instead of
+        // the interpreter, while F2's own `jump_targets` stays [F2_C0, F2_C1].
         assert!(
-            !native.keeps(F1_C0) && !native.keeps(F1_C1),
-            "order {entries:x?}: F1's internal switch cases must stay unkept"
+            native.keeps(F1_C0) && native.keeps(F1_C1),
+            "order {entries:x?}: H215 keeps trimmed valid-code targets of unbounded F2"
         );
 
         let cg = super::CodeGen::new(&state, false, false, false);
@@ -1577,10 +1584,9 @@ fn r9_adjacent_switch_tables_across_functions_pass_kept_entries_check() {
     }
 }
 
-/// R9 root-cause fix: when a switch jump table contains an edge into another function's unkept
-/// block, IR lowering omits that unkept cross-function arm and marks the fallback exit
-/// `incomplete` (with flags preserved) so the edge goes through the runtime dispatcher instead
-/// of failing `kept.need`.
+/// R9 / H214: a jump-table target owned by another function and unkept there is kept locally
+/// when it is already in this function's own `f.blocks` (H214), and only omitted to the runtime
+/// dispatcher when it lies outside `f.blocks` (R9 defensive guard).
 #[test]
 fn r9_cross_function_unkept_jump_table_arm_dispatches_cleanly() {
     const F1: u32 = 0x401000;
@@ -1633,8 +1639,9 @@ fn r9_cross_function_unkept_jump_table_arm_dispatches_cleanly() {
         ..Default::default()
     });
 
-    // F2's jump table directly lists F1_C0 (owned by F1 and unkept in F1).
-    let part = func::partition(&state.blocks, &state.jump_targets, F1, &[F1, F2]);
+    // F2's jump table lists F1_C0 (owned by F1 and unkept in F1), and partition includes F1_C0
+    // in F2.blocks.
+    let mut part = func::partition(&state.blocks, &state.jump_targets, F1, &[F1, F2]);
     assert_eq!(part.owner.get(&F1_C0), Some(&F1));
     assert_eq!(part.owner.get(&F2_C0), Some(&F2));
     assert!(
@@ -1642,6 +1649,11 @@ fn r9_cross_function_unkept_jump_table_arm_dispatches_cleanly() {
             .get(&F2)
             .is_some_and(|ts| ts.contains(&F1_C0)),
         "setup: F2's jump table should include cross-function block F1_C0"
+    );
+    let f2 = part.funcs.iter().find(|f| f.entry == F2).unwrap();
+    assert!(
+        f2.blocks.contains(&F1_C0),
+        "setup: partition puts shared switch case F1_C0 inside F2.blocks"
     );
 
     let native = Kept::new(
@@ -1661,13 +1673,75 @@ fn r9_cross_function_unkept_jump_table_arm_dispatches_cleanly() {
     let mut cg = super::CodeGen::new(&state, false, false, false);
     cg.kept = Some(native.clone());
     cg.wasm_kept = Some(wasm.clone());
+
+    // Part 1 (H214): because F1_C0 is in F2.blocks, F2 lowers it as a local block (no incomplete
+    // fallback and no cross-function handoff).
     let regions: Vec<_> = part
         .funcs
         .iter()
         .map(|f| cg.try_ir(f, &part, &state.blocks).unwrap())
         .collect();
     let f2_region = regions.iter().find(|r| r.pc == F2).unwrap();
-    let fallback_exit = f2_region
+    assert!(
+        f2_region.blocks.iter().any(|b| b.pc == F1_C0),
+        "H214: F2 must emit F1_C0 locally when F1_C0 is in F2.blocks"
+    );
+    let has_incomplete = f2_region.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+        matches!(
+            op,
+            crate::ir::Op::Br(crate::ir::Target::Out(x)) if x.incomplete
+        )
+    });
+    assert!(
+        !has_incomplete,
+        "H214: F2 must not drop its own local block F1_C0 to an incomplete fallback"
+    );
+
+    let resolve = |t: u32| part.owner.get(&t).map(|o| format!("tcc_{o:x}"));
+    let make_plan = |p: &func::Partition| {
+        let mut plan = crate::llvm::Indirect::default();
+        plan.registers = Some(&crate::calls::X86_64);
+        plan.kept = Some(
+            p.funcs
+                .iter()
+                .map(|f| (f.entry, native.list(f.entry).iter().copied().collect()))
+                .collect(),
+        );
+        plan.kept_wasm = Some(
+            p.funcs
+                .iter()
+                .map(|f| (f.entry, wasm.list(f.entry).iter().copied().collect()))
+                .collect(),
+        );
+        plan
+    };
+    for (name, ll) in super::tcir::modules_for(&regions, &resolve, make_plan(&part), None) {
+        let target_kept = super::tcir::target_kept_for(&name, Some(&native), Some(&wasm)).unwrap();
+        for pc in crate::llvm::handed(&ll) {
+            assert_ne!(pc, F1_C0, "{name} must keep F1_C0 local, not hand it off");
+            assert_eq!(
+                target_kept.need(&part, pc),
+                Ok(()),
+                "{name} handed unkept pc {pc:#x}"
+            );
+        }
+    }
+
+    // Part 2 (R9 defensive guard): if F1_C0 is NOT in F2.blocks and is unkept in F1, F2 must omit
+    // F1_C0 from its inline compare chain and mark the fallback exit incomplete with flags live.
+    part.funcs
+        .iter_mut()
+        .find(|f| f.entry == F2)
+        .unwrap()
+        .blocks
+        .remove(&F1_C0);
+    let regions_outside: Vec<_> = part
+        .funcs
+        .iter()
+        .map(|f| cg.try_ir(f, &part, &state.blocks).unwrap())
+        .collect();
+    let f2_outside = regions_outside.iter().find(|r| r.pc == F2).unwrap();
+    let fallback_exit = f2_outside
         .blocks
         .iter()
         .flat_map(|b| &b.ops)
@@ -1675,10 +1749,122 @@ fn r9_cross_function_unkept_jump_table_arm_dispatches_cleanly() {
             crate::ir::Op::Br(crate::ir::Target::Out(x)) if x.incomplete => Some(x),
             _ => None,
         })
-        .expect("F2 must have an incomplete fallback exit for the omitted cross-function arm");
+        .expect(
+            "R9: F2 must emit an incomplete fallback when an unkept target is outside f.blocks",
+        );
     assert_ne!(
         fallback_exit.flags, 0,
         "incomplete fallback exit must preserve flags"
+    );
+    for (name, ll) in super::tcir::modules_for(&regions_outside, &resolve, make_plan(&part), None) {
+        let target_kept = super::tcir::target_kept_for(&name, Some(&native), Some(&wasm)).unwrap();
+        for pc in crate::llvm::handed(&ll) {
+            assert_ne!(
+                pc, F1_C0,
+                "{name} must dispatch unkept outside F1_C0 instead of handing it directly"
+            );
+            assert_eq!(
+                target_kept.need(&part, pc),
+                Ok(()),
+                "{name} handed unkept pc {pc:#x}"
+            );
+        }
+    }
+}
+
+/// H214: two functions reaching the same bounded `jmp [eax*4+T]` switch block share the switch
+/// and all of its cases in `f.blocks`, while only the first function owns the cases. The
+/// non-owner must keep every case in its own `f.blocks` locally (never dropping them to an
+/// unkept runtime dispatch).
+#[test]
+fn h214_shared_switch_keeps_local_cases_for_non_owner() {
+    const F1: u32 = 0x401000;
+    const F2: u32 = 0x401010;
+    const SW: u32 = 0x401020;
+    const DEF: u32 = 0x401038;
+    const C0: u32 = 0x401040;
+    const C1: u32 = 0x401048;
+    const T: u32 = 0x401100;
+
+    // F1: inc eax; jmp SW (+0x1d from 0x401003)
+    let f1_code: &[u8] = &[0x40, 0xeb, 0x1d];
+    // F2: dec eax; jmp SW (+0x0d from 0x401013)
+    let f2_code: &[u8] = &[0x48, 0xeb, 0x0d];
+    // SW (0x401020): cmp eax, 1 (3B); ja DEF (0x401038, +0x13 from 0x401025);
+    //                jmp [eax*4 + T] (7B)
+    let sw_code: &[u8] = &[
+        0x83, 0xf8, 0x01, 0x77, 0x13, 0xff, 0x24, 0x85, 0x00, 0x11, 0x40, 0x00,
+    ];
+    let mut table = Vec::new();
+    for target in [C0, C1] {
+        table.extend(target.to_le_bytes());
+    }
+
+    let mut state = State::default();
+    state.module = Module::Windows(WindowsModule {
+        bits: 32,
+        image_base: 0x400000,
+        entry_point: F1,
+        code_memory: 0x401000..0x402000,
+        reloc_code: vec![(T, C0), (T + 4, C1)],
+        ..Default::default()
+    });
+    state.mem.reserve("code".into(), 0x401000, 0x1000);
+    state.mem.write_bytes(F1, f1_code);
+    state.mem.write_bytes(F2, f2_code);
+    state.mem.write_bytes(SW, sw_code);
+    state.mem.write_bytes(DEF, &[0x31, 0xc0, 0xc3]);
+    state.mem.write_bytes(C0, &[0xb8, 1, 0, 0, 0, 0xc3]);
+    state.mem.write_bytes(C1, &[0xb8, 2, 0, 0, 0, 0xc3]);
+    state.mem.write_bytes(T, &table);
+
+    state.gather(Gather {
+        entry_points: vec![
+            EntryPoint::Single(IP::Flat(F1)),
+            EntryPoint::Single(IP::Flat(F2)),
+        ],
+        ..Default::default()
+    });
+
+    let mut part = func::partition(&state.blocks, &state.jump_targets, F1, &[F1, F2]);
+    part.incomplete_jumps = state.incomplete_jumps.clone();
+    part.trimmed_jump_targets = state.trimmed_jump_targets.clone();
+    assert_eq!(part.owner.get(&C0), Some(&F1));
+    assert_eq!(part.owner.get(&C1), Some(&F1));
+    let f2 = part.funcs.iter().find(|f| f.entry == F2).unwrap();
+    assert!(f2.blocks.contains(&C0) && f2.blocks.contains(&C1));
+
+    let native = Kept::new(
+        &part,
+        &state.blocks,
+        &state.taken,
+        &state.resolved_indirect,
+        false,
+        &|_, _| kept::Leaves::No,
+    );
+    let wasm = native.for_wasm(&part, &state.blocks);
+    assert!(!native.keeps(C0) && !native.keeps(C1));
+
+    let mut cg = super::CodeGen::new(&state, false, false, false);
+    cg.kept = Some(native.clone());
+    cg.wasm_kept = Some(wasm.clone());
+    let regions: Vec<_> = part
+        .funcs
+        .iter()
+        .map(|f| cg.try_ir(f, &part, &state.blocks).unwrap())
+        .collect();
+    let f2_region = regions.iter().find(|r| r.pc == F2).unwrap();
+    assert!(
+        f2_region.blocks.iter().any(|b| b.pc == C0) && f2_region.blocks.iter().any(|b| b.pc == C1),
+        "H214: non-owner F2 must keep both shared switch cases in its own IR"
+    );
+    assert!(
+        !f2_region
+            .blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .any(|op| matches!(op, crate::ir::Op::Br(crate::ir::Target::Out(x)) if x.incomplete)),
+        "H214: bounded shared switch in F2 must stay complete"
     );
 
     let resolve = |t: u32| part.owner.get(&t).map(|o| format!("tcc_{o:x}"));
@@ -1699,15 +1885,192 @@ fn r9_cross_function_unkept_jump_table_arm_dispatches_cleanly() {
     for (name, ll) in super::tcir::modules_for(&regions, &resolve, plan, None) {
         let target_kept = super::tcir::target_kept_for(&name, Some(&native), Some(&wasm)).unwrap();
         for pc in crate::llvm::handed(&ll) {
-            assert_ne!(
-                pc, F1_C0,
-                "{name} must dispatch unkept F1_C0 instead of handing it directly"
-            );
-            assert_eq!(
-                target_kept.need(&part, pc),
-                Ok(()),
-                "{name} handed unkept pc {pc:#x}"
-            );
+            assert_ne!(pc, C0);
+            assert_ne!(pc, C1);
+            assert_eq!(target_kept.need(&part, pc), Ok(()), "{name} -> {pc:#x}");
         }
+    }
+}
+
+/// H215: targets trimmed off an unbounded jump table by `trim_adjacent_tables` (H181 overlapping
+/// interior tables `jmp [eax*4+T]` beside `jmp [ecx*4+T+8]`) must stay in `Kept` so any real case
+/// cut off by the trim dispatches to compiled code rather than falling back to the interpreter.
+#[test]
+fn h215_trimmed_switch_targets_are_kept() {
+    const F: u32 = 0x401000;
+    const J1: u32 = 0x401004; // jmp [eax*4 + T]
+    const J2: u32 = 0x401010; // jmp [ecx*4 + T + 8]
+    const C0: u32 = 0x401040;
+    const C1: u32 = 0x401048;
+    const C2: u32 = 0x401050;
+    const C3: u32 = 0x401058;
+    const T: u32 = 0x401100;
+
+    let mut table = Vec::new();
+    for target in [C0, C1, C2, C3] {
+        table.extend(target.to_le_bytes());
+    }
+    let case_body: &[u8] = &[0x40, 0xc3];
+
+    // Part 1: same function F reaches both overlapping unbounded switches (J1 and J2).
+    // F: test edx, edx (2B); jnz J2 (+0x0c from 0x401004); jmp [eax*4 + T] (7B)
+    let f_code: &[u8] = &[
+        0x85, 0xd2, 0x75, 0x0c, 0xff, 0x24, 0x85, 0x00, 0x11, 0x40, 0x00,
+    ];
+    let j2_code: &[u8] = &[0xff, 0x24, 0x8d, 0x08, 0x11, 0x40, 0x00];
+
+    let mut state = State::default();
+    state.module = Module::Windows(WindowsModule {
+        bits: 32,
+        image_base: 0x400000,
+        entry_point: F,
+        code_memory: 0x401000..0x402000,
+        reloc_code: vec![(T, C0), (T + 4, C1), (T + 8, C2), (T + 12, C3)],
+        ..Default::default()
+    });
+    state.mem.reserve("code".into(), 0x401000, 0x1000);
+    state.mem.write_bytes(F, f_code);
+    state.mem.write_bytes(J2, j2_code);
+    for c in [C0, C1, C2, C3] {
+        state.mem.write_bytes(c, case_body);
+    }
+    state.mem.write_bytes(T, &table);
+    state.gather(Gather {
+        entry_points: vec![EntryPoint::Single(IP::Flat(F))],
+        ..Default::default()
+    });
+
+    assert!(state.incomplete_jumps.contains(&J1));
+    assert!(state.incomplete_jumps.contains(&J2));
+    assert_eq!(
+        state.trimmed_jump_targets.get(&J1).map(Vec::as_slice),
+        Some(&[C2, C3][..])
+    );
+    assert_eq!(
+        state.trimmed_jump_targets.get(&J2).map(Vec::as_slice),
+        Some(&[C0, C1][..])
+    );
+
+    let mut part = func::partition(&state.blocks, &state.jump_targets, F, &[F]);
+    part.incomplete_jumps = state.incomplete_jumps.clone();
+    part.trimmed_jump_targets = state.trimmed_jump_targets.clone();
+    let native = Kept::new(
+        &part,
+        &state.blocks,
+        &state.taken,
+        &state.resolved_indirect,
+        false,
+        &|_, _| kept::Leaves::No,
+    );
+    for c in [C0, C1, C2, C3] {
+        assert!(
+            native.keeps(c),
+            "H215 intra-function: trimmed real case {c:#x} must be kept in F"
+        );
+        assert_ne!(native.why(c) & kept::OUTSIDE, 0);
+    }
+
+    // Part 2: two separate functions F1 (jmp [eax*4+T]) and F2 (jmp [ecx*4+T+8]).
+    let mut s2 = State::default();
+    s2.module = Module::Windows(WindowsModule {
+        bits: 32,
+        image_base: 0x400000,
+        entry_point: J1,
+        code_memory: 0x401000..0x402000,
+        reloc_code: vec![(T, C0), (T + 4, C1), (T + 8, C2), (T + 12, C3)],
+        ..Default::default()
+    });
+    s2.mem.reserve("code".into(), 0x401000, 0x1000);
+    s2.mem
+        .write_bytes(J1, &[0xff, 0x24, 0x85, 0x00, 0x11, 0x40, 0x00]);
+    s2.mem.write_bytes(J2, j2_code);
+    for c in [C0, C1, C2, C3] {
+        s2.mem.write_bytes(c, case_body);
+    }
+    s2.mem.write_bytes(T, &table);
+    s2.gather(Gather {
+        entry_points: vec![
+            EntryPoint::Single(IP::Flat(J1)),
+            EntryPoint::Single(IP::Flat(J2)),
+        ],
+        ..Default::default()
+    });
+    let mut part2 = func::partition(&s2.blocks, &s2.jump_targets, J1, &[J1, J2]);
+    part2.incomplete_jumps = s2.incomplete_jumps.clone();
+    part2.trimmed_jump_targets = s2.trimmed_jump_targets.clone();
+    let native2 = Kept::new(
+        &part2,
+        &s2.blocks,
+        &s2.taken,
+        &s2.resolved_indirect,
+        false,
+        &|_, _| kept::Leaves::No,
+    );
+    for c in [C0, C1, C2, C3] {
+        assert!(
+            native2.keeps(c),
+            "H215 cross-function: trimmed real case {c:#x} must stay kept for dispatch"
+        );
+    }
+
+    // Part 3: when both adjacent switches are bounded, neither is incomplete and internal cases
+    // stay unkept.
+    const B1: u32 = 0x401000;
+    const B2: u32 = 0x401020;
+    const BDEF: u32 = 0x401038;
+    let mut s3 = State::default();
+    s3.module = Module::Windows(WindowsModule {
+        bits: 32,
+        image_base: 0x400000,
+        entry_point: B1,
+        code_memory: 0x401000..0x402000,
+        reloc_code: vec![(T, C0), (T + 4, C1), (T + 8, C2), (T + 12, C3)],
+        ..Default::default()
+    });
+    s3.mem.reserve("code".into(), 0x401000, 0x1000);
+    // B1 (0x401000): cmp eax, 1; ja BDEF (+0x33 from 0x401005); jmp [eax*4 + T]
+    s3.mem.write_bytes(
+        B1,
+        &[
+            0x83, 0xf8, 0x01, 0x77, 0x33, 0xff, 0x24, 0x85, 0x00, 0x11, 0x40, 0x00,
+        ],
+    );
+    // B2 (0x401020): cmp ecx, 1; ja BDEF (+0x13 from 0x401025); jmp [ecx*4 + T + 8]
+    s3.mem.write_bytes(
+        B2,
+        &[
+            0x83, 0xf9, 0x01, 0x77, 0x13, 0xff, 0x24, 0x8d, 0x08, 0x11, 0x40, 0x00,
+        ],
+    );
+    s3.mem.write_bytes(BDEF, &[0x31, 0xc0, 0xc3]);
+    for c in [C0, C1, C2, C3] {
+        s3.mem.write_bytes(c, case_body);
+    }
+    s3.mem.write_bytes(T, &table);
+    s3.gather(Gather {
+        entry_points: vec![
+            EntryPoint::Single(IP::Flat(B1)),
+            EntryPoint::Single(IP::Flat(B2)),
+        ],
+        ..Default::default()
+    });
+    assert!(s3.incomplete_jumps.is_empty());
+    assert!(s3.trimmed_jump_targets.is_empty());
+    let mut part3 = func::partition(&s3.blocks, &s3.jump_targets, B1, &[B1, B2]);
+    part3.incomplete_jumps = s3.incomplete_jumps.clone();
+    part3.trimmed_jump_targets = s3.trimmed_jump_targets.clone();
+    let native3 = Kept::new(
+        &part3,
+        &s3.blocks,
+        &s3.taken,
+        &s3.resolved_indirect,
+        false,
+        &|_, _| kept::Leaves::No,
+    );
+    for c in [C0, C1, C2, C3] {
+        assert!(
+            !native3.keeps(c),
+            "bounded adjacent tables must keep internal case {c:#x} unkept"
+        );
     }
 }

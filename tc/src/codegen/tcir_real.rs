@@ -244,6 +244,7 @@ pub(super) fn partition_real(
     let part = Partition {
         jump_targets: jump_targets.clone(),
         incomplete_jumps: HashSet::new(),
+        trimmed_jump_targets: HashMap::new(),
         funcs,
         owner,
         emitted_blocks,

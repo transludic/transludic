@@ -21,6 +21,7 @@ fn part(entries: &[u32], split: &[(u32, u32)]) -> Partition {
     Partition {
         jump_targets: HashMap::new(),
         incomplete_jumps: Default::default(),
+        trimmed_jump_targets: Default::default(),
         funcs: entries
             .iter()
             .map(|&entry| Func {
