@@ -1925,7 +1925,7 @@ pub fn flag_modes(
         .funcs
         .iter()
         .map(|f| {
-            let cfg = Cfg::new(f, blocks, &part.jump_targets);
+            let cfg = Cfg::for_part(f, blocks, part);
             (f.entry, super::flaglive::exits(&cfg))
         })
         .collect();

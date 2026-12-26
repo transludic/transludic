@@ -249,6 +249,24 @@ impl<'a> Traverse<'a> {
         }
     }
 
+    /// Whether `targets` are all the cases the jump at `jmp` has: its bound is proven and every
+    /// entry in the module's code is one of them. An entry that is no address in the code is no
+    /// case (log_skipped). A table without a bound ends for the scan at the first word that
+    /// doesn't look like a case, and that may be one.
+    pub(super) fn reads_whole_table(&self, jmp: u32, table: u32, targets: &[u32]) -> bool {
+        let Some(&bj) = self.bounded_table_len.get(&jmp) else {
+            return false;
+        };
+        (0..bj.len as u32).all(|n| {
+            let at = table.wrapping_add(4 * n);
+            at as usize + 4 <= self.mem.bytes.len() && {
+                let word = self.mem.read::<u32>(at);
+                let target = bj.rel_base.unwrap_or(0).wrapping_add(word);
+                targets.contains(&target) || !self.module.code_memory().contains(&target)
+            }
+        })
+    }
+
     /// Read consecutive code pointers from `table`, stepping by `direction`
     /// entries. Without a known length, stops at the first value that isn't
     /// plausible code; with one, reads exactly that many and skips the rest.

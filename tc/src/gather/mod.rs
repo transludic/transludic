@@ -103,6 +103,15 @@ impl Gather {
         let entries = std::mem::take(&mut traverse.imm_entries);
         let resolved = std::mem::take(&mut traverse.resolved_indirect);
         let report = traverse.generate_report();
+        // The tables' dispatches that are jumps; the others are calls.
+        let jumps: HashSet<u32> = (traverse.blocks.values())
+            .filter_map(|b| match &b.ty {
+                BlockType::Instrs(is) => is.last(),
+                _ => None,
+            })
+            .filter(|i| i.iced.flow_control() == iced_x86::FlowControl::IndirectBranch)
+            .map(|i| i.ip.to_addr())
+            .collect();
         let mut jump_targets = HashMap::new();
         let mut incomplete_jumps = HashSet::new();
         let mut trimmed_jump_targets: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -132,6 +141,12 @@ impl Gather {
                     .collect();
                 t.sort();
                 t.dedup();
+                // Not a call: nothing in the caller goes by its known targets alone, but for
+                // the flags they return, and those the call checks (issue 3130).
+                if jumps.contains(&jmp) && !traverse.reads_whole_table(jmp, table, &t) {
+                    log::info!("jump at {jmp:08x}: the table at {table:08x} may have more cases");
+                    incomplete_jumps.insert(jmp);
+                }
                 jump_targets.insert(jmp, t);
             }
         }
