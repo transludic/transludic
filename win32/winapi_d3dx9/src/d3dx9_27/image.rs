@@ -100,6 +100,19 @@ pub(super) fn next_mip(s: [u32; 3]) -> [u32; 3] {
     s.map(|v| (v >> 1).max(1))
 }
 
+/// Loop turns the level sums took on this thread (tests bound the work the declared count costs).
+#[cfg(test)]
+thread_local! {
+    pub(super) static LEVEL_STEPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// One turn of a level sum's loop, counted in tests.
+#[inline]
+fn count_level_step() {
+    #[cfg(test)]
+    LEVEL_STEPS.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
 // provenance: wine-port dlls/d3dx9_36/d3dx_helpers.c d3dx_calculate_layer_pixels_size (lines 529-555) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
 /// Wine: dlls/d3dx9_36/d3dx_helpers.c d3dx_calculate_layer_pixels_size (uint32 arithmetic).
 pub(super) fn layer_size(id: Id, size: [u32; 3], mips: u32) -> u32 {
@@ -107,6 +120,7 @@ pub(super) fn layer_size(id: Id, size: [u32; 3], mips: u32) -> u32 {
     let mut dims = size;
     let mut total = 0u32;
     for left in (0..mips).rev() {
+        count_level_step();
         let (_, slice) = d.pitch_size(dims[0], dims[1]);
         let level = slice.wrapping_mul(dims[2]);
         total = total.wrapping_add(level);
@@ -130,6 +144,7 @@ fn layer_size_levels(id: Id, size: [u32; 3], mips: u32) -> u64 {
     let mut dims = size;
     let mut total = 0u64;
     for left in (0..mips).rev() {
+        count_level_step();
         let (_, slice) = d.pitch_size(dims[0], dims[1]);
         let level = u64::from(slice.wrapping_mul(dims[2]));
         total = total.saturating_add(level);

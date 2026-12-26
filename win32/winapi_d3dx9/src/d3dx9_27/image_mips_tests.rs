@@ -1,12 +1,11 @@
 //! A DDS header's mip count beyond the levels its size has (issue 1214). Microsoft's d3dx9_27
 //! takes a 4x4 X8R8G8B8 file declaring 4, 10 or 40 levels when the file holds them (levels
 //! past 1x1x1 are 4 bytes each), refuses one too short for its levels, and refuses 0xffffffff
-//! levels, without counting them one by one. Expected values: the native DLL's answers in
+//! levels, without counting them one by one (the tests count the loop's turns). Expected values: the native DLL's answers in
 //! tools/wineprobe/d3dx9_dds_mips.ms-d3dx9_27.txt (probe d3dx9_dds_mips.c); the volume and cube
 //! files follow from the same sizes (no recording).
 
 use super::image;
-use std::time::{Duration, Instant};
 
 const INVALIDDATA: u32 = image::D3DXERR_INVALIDDATA;
 const DDSD_DEPTH: u32 = 0x80_0000;
@@ -54,7 +53,7 @@ fn cube(mips: u32, size: usize) -> Vec<u8> {
 
 /// What D3DXGetImageInfoFromFileInMemory (init with info_only) and the pixel load answer.
 fn check(v: &[u8], want_mips: Option<u32>, what: &str) {
-    let start = Instant::now();
+    image::LEVEL_STEPS.with(|c| c.set(0));
     for info_only in [true, false] {
         match (image::init(v, 0, info_only), want_mips) {
             (Ok(img), Some(m)) => assert_eq!(img.info().unwrap()[3], m, "{what}"),
@@ -62,11 +61,10 @@ fn check(v: &[u8], want_mips: Option<u32>, what: &str) {
             (r, w) => panic!("{what}: {:?} where {w:?} was wanted", r.err()),
         }
     }
-    assert!(
-        start.elapsed() < Duration::from_secs(60),
-        "{what}: took {:?}",
-        start.elapsed()
-    );
+    // The level sums stop at 1x1x1: a 4x4x4 volume has 3 levels before it, 6 faces of them, and
+    // each of the two loads sums a few times, whatever count the header declares.
+    let steps = image::LEVEL_STEPS.with(|c| c.get());
+    assert!(steps <= 400, "{what}: {steps} level steps");
 }
 
 /// The probe's cases: 3 levels are 84 bytes; each further level is 4 more.
