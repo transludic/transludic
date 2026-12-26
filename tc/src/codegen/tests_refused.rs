@@ -24,6 +24,8 @@ mod steps;
 mod table;
 #[path = "tests_refused_tablecall.rs"]
 mod tablecall;
+#[path = "tests_refused_tailjump.rs"]
+mod tailjump;
 #[path = "../../../win32/pe-interp/jit/src/tests_child.rs"]
 mod tests_child;
 #[allow(dead_code)] // what only theseus-jit's harness reads
@@ -62,6 +64,8 @@ struct Program {
     at: Vec<Vec<u32>>,
     /// From IMAGE.
     image: Vec<u8>,
+    /// The writable sections.
+    writable: Vec<std::ops::Range<u32>>,
 }
 
 fn assemble(c: &Case, n: usize, env: &Env) -> (Vec<u8>, Vec<u32>) {
@@ -110,7 +114,12 @@ fn program(cases: Vec<Case>) -> Program {
         at.push(env.at);
     }
     assert!(IMAGE + (image.len() as u32) < DATA);
-    Program { cases, at, image }
+    Program {
+        cases,
+        at,
+        image,
+        writable: vec![],
+    }
 }
 
 fn translate(p: &Program, out: &Path) -> anyhow::Result<()> {
@@ -151,6 +160,7 @@ fn gathered(p: &Program, steps: Option<super::Steps>, sse: bool) -> State {
             code_memory: CODE..end,
             imports: imports.collect(),
             image_size: p.image.len() as u32,
+            writable: p.writable.clone(),
             ..Default::default()
         }),
         ir_steps: steps,

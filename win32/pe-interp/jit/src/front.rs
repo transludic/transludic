@@ -322,6 +322,7 @@ impl Formed {
     /// than intra-function computed jumps or `longjmp`: those explicitly marked as non-context
     /// Windows imports (`tail_jumps`), plus in a non-split function any `jmp reg` / `jmp [base+d]`
     /// (no scaled index) where every reachable path from entry arrives with `esp == entry_esp`.
+    /// Not one through a table with a case nobody may have found (`incomplete_jumps`).
     fn pointer_tail_jumps(&self) -> HashSet<u32> {
         let mut out = if self.call_reads.is_some() {
             self.tail_jumps.clone()
@@ -331,15 +332,17 @@ impl Formed {
         if self.siblings.is_some() {
             return out;
         }
+        let through_pointer = |l: &Instruction| {
+            !self.jumps.contains_key(&l.ip32())
+                && !self.incomplete_jumps.contains(&l.ip32())
+                && l.memory_index() == Register::None
+        };
         let has_candidate = self.blocks.iter().any(|b| {
             b.frame == 0
                 && b.end == End::JmpInd
                 && b.to > b.from
-                && self.instrs.get(b.to - 1).is_some_and(|l| {
-                    !self.jumps.contains_key(&l.ip32())
-                        && !out.contains(&l.ip32())
-                        && l.memory_index() == Register::None
-                })
+                && (self.instrs.get(b.to - 1))
+                    .is_some_and(|l| through_pointer(l) && !out.contains(&l.ip32()))
         });
         if !has_candidate {
             return out;
@@ -551,7 +554,7 @@ impl Formed {
             let Some((l, body)) = instrs.split_last() else {
                 continue;
             };
-            if self.jumps.contains_key(&l.ip32()) || l.memory_index() != Register::None {
+            if !through_pointer(l) {
                 continue;
             }
             for i in body {

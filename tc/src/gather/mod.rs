@@ -151,6 +151,10 @@ impl Gather {
                 jump_targets.insert(jmp, t);
             }
         }
+        // Through a table with a case nobody may have found: the cases are the function's own code
+        // (deusex-web issue 3429).
+        let rest = traverse.incomplete_jmp_tables.keys();
+        incomplete_jumps.extend(rest.filter(|at| jumps.contains(at)));
         let blocks = traverse.blocks.into_iter().collect();
         (
             blocks,
