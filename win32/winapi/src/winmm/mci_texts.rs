@@ -9,7 +9,8 @@ const MCIERR_BASE: u32 = 256;
 
 /// The message for an MCIERR code of mmsystem.h, or None for a code without one: anything
 /// outside the range, the unnamed gaps inside it, and MCIERR_CUSTOM_DRIVER_BASE, which marks the
-/// start of the codes private to a driver and names no error.
+/// start of the codes private to a driver and names no error. MCIERR_NO_IDENTITY (94) isn't on
+/// Microsoft's pages, so it has none either.
 pub(super) fn text(code: u32) -> Option<&'static str> {
     let msg = match code.checked_sub(MCIERR_BASE)? {
         1 => "The device ID is not valid. Use the ID the device was given when it was opened.",
@@ -90,7 +91,6 @@ pub(super) fn text(code: u32) -> Option<&'static str> {
         91 => "The window could not be created or used.",
         92 => "Reading from the file failed. Check that the file and any network link are intact.",
         93 => "Writing to the file failed. Check the free disk space and any network link.",
-        94 => "MCI could not determine the identity of the calling program.",
         _ => return None,
     };
     Some(msg)

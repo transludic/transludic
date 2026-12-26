@@ -57,19 +57,17 @@ fn wts_session_notification_register_and_unregister() {
             assert!(!WTSUnRegisterSessionNotification(&mut ctx, hwnd));
             assert_eq!(crate::kernel32::last_error(), ERROR_NOT_FOUND);
 
-            // Valid register + re-register + unregister + double-unregister.
-            assert!(WTSRegisterSessionNotification(
-                &mut ctx,
-                hwnd,
-                NOTIFY_FOR_THIS_SESSION
-            ));
-            assert!(WTSRegisterSessionNotification(
-                &mut ctx,
-                hwnd,
-                NOTIFY_FOR_ALL_SESSIONS
-            ));
+            // Microsoft, WTSRegisterSessionNotification: "For every call to this function, there
+            // must be a corresponding call to WTSUnRegisterSessionNotification". (Wine run
+            // smaller.c can't say: its unregister is always FALSE.)
+            for flags in [NOTIFY_FOR_THIS_SESSION, NOTIFY_FOR_ALL_SESSIONS] {
+                assert!(WTSRegisterSessionNotification(&mut ctx, hwnd, flags));
+            }
             assert!(WTSUnRegisterSessionNotification(&mut ctx, hwnd));
+            assert!(WTSUnRegisterSessionNotification(&mut ctx, hwnd));
+            crate::kernel32::set_last_error(0);
             assert!(!WTSUnRegisterSessionNotification(&mut ctx, hwnd));
+            assert_eq!(crate::kernel32::last_error(), ERROR_NOT_FOUND);
 
             // Ex variants reject non-local server handles and accept 0.
             assert!(!WTSRegisterSessionNotificationEx(&mut ctx, 1, hwnd, 0));
@@ -77,6 +75,11 @@ fn wts_session_notification_register_and_unregister() {
             assert!(WTSRegisterSessionNotificationEx(&mut ctx, 0, hwnd, 0));
             assert!(!WTSUnRegisterSessionNotificationEx(&mut ctx, 1, hwnd));
             assert!(WTSUnRegisterSessionNotificationEx(&mut ctx, 0, hwnd));
+
+            // A window's registrations go with it.
+            assert!(WTSRegisterSessionNotification(&mut ctx, hwnd, 0));
+            assert!(crate::user32::DestroyWindow(&mut ctx, hwnd));
+            assert!(registrations().is_empty());
         },
     );
 }

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 AND SGI-B-2.0
 // `perspective_matrix`, `normalize3`, `cross3`, `look_at_rotation`, `gluPerspective`,
 // `gluLookAt`, `gluUnProject`, `gluSphere` and `gluErrorString` follow SGI GLU (libutil/project.c,
-// libutil/quad.c and libutil/error.c; Wine carries the first two in dlls/glu32), under the SGI Free Software
-// License B, version 2.0; the rest is Apache-2.0. See NOTICE and doc/LICENSING.md.
+// libutil/quad.c and libutil/error.c; Wine carries the first two in dlls/glu32, not error.c), under
+// the SGI Free Software License B, version 2.0; the rest is Apache-2.0. See NOTICE and
+// doc/LICENSING.md.
 // SGI GLU libutil/project.c, libutil/quad.c, libutil/error.c:
 //   Copyright (C) 1991-2000 Silicon Graphics, Inc. All Rights Reserved.
 // The permission notice: LICENSES/SGI-B-2.0.txt (http://oss.sgi.com/projects/FreeB/).
@@ -465,6 +466,7 @@ pub fn gluProject(
 /// Map window coordinates back to object coordinates: GL_TRUE, or GL_FALSE for a matrix without an
 /// inverse and for a point at infinity. A viewport without a size is no failure (Wine run
 /// gluimage.c; GLU 1.3 specification).
+// provenance: other-SGI-B-2.0 SGI GLU libutil/project.c gluUnProject (SGI-B-2.0)
 // SGI GLU: libutil/project.c gluUnProject (the steps; the matrix inverse is our own)
 // Wine: dlls/glu32/glu32.spec gluUnProject (the export)
 #[win32_derive::dllexport]
@@ -516,6 +518,7 @@ pub fn gluUnProject(
 
 /// Return a NUL-terminated ASCII description of a GL or GLU error code, or NULL for unknown codes.
 /// SGI's texts for the tessellator and NURBS codes are left out: glu32 has neither here.
+// provenance: other-SGI-B-2.0 SGI GLU libutil/error.c gluErrorString (SGI-B-2.0)
 // SGI GLU: libutil/error.c gluErrorString (codes and texts)
 // Wine: dlls/glu32/glu32.spec gluErrorString (the export)
 #[win32_derive::dllexport]

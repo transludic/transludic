@@ -11,6 +11,19 @@ fn kept(len: u32) -> usize {
     usize::try_from(len).unwrap_or(usize::MAX).saturating_sub(1)
 }
 
+/// The text for a code. The one code of mmsystem.h that Microsoft's pages have no text for says so.
+fn text(code: u32) -> Option<&'static str> {
+    const MCIERR_NO_IDENTITY: u32 = 256 + 94;
+    if code == MCIERR_NO_IDENTITY {
+        crate::faked::faked!(
+            kind: "differs",
+            "winmm",
+            "mciGetErrorString(MCIERR_NO_IDENTITY): FALSE, no documented text is known for it"
+        );
+    }
+    super::mci_texts::text(code)
+}
+
 /// A NULL buffer, a zero length, a code outside MCIERR_BASE..=MCIERR_CUSTOM_DRIVER_BASE or one
 /// without a text is FALSE; else the text, cut to `uLength` - 1 bytes and NUL-terminated, and
 /// TRUE when LoadStringA copied at least one character.
@@ -20,7 +33,7 @@ pub fn mciGetErrorStringA(ctx: &mut Context, dwError: u32, lpstrBuffer: u32, uLe
     if lpstrBuffer == 0 || uLength == 0 {
         return false;
     }
-    let Some(text) = super::mci_texts::text(dwError) else {
+    let Some(text) = text(dwError) else {
         return false;
     };
     let mut bytes: Vec<u8> = text.bytes().take(kept(uLength)).collect();
@@ -40,7 +53,7 @@ pub fn mciGetErrorStringW(ctx: &mut Context, wError: u32, lpstrBuffer: u32, uLen
     if lpstrBuffer == 0 || uLength == 0 {
         return false;
     }
-    let Some(text) = super::mci_texts::text(wError) else {
+    let Some(text) = text(wError) else {
         return false;
     };
     let units: Vec<u16> = text.encode_utf16().take(kept(uLength)).collect();
