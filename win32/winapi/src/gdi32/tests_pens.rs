@@ -193,9 +193,10 @@ fn user_styles_run_on_along_a_polyline() {
         // An odd number of entries: the second time round, dashes and gaps change places.
         p.ext(PS_USERSTYLE, 1, SOLID, &[2, 1, 1]);
         p.polyline(&[(0, 0), (20, 0), (20, 20)]);
-        // 6 on, 3 off, 3 on, 6 off, 3 on, 3 off.
-        assert_eq!(p.row(0, 0..20), "######ooo###oooooo##");
-        assert_eq!(p.column(20, 0..20), "#ooo######ooo###oooo");
+        // 6 on, 3 off, 3 on, 6 off, 3 on, 3 off; the gaps stay as they were, in OPAQUE mode too
+        // (the same case is recorded in testdata/pen_pictures.wine.txt).
+        assert_eq!(p.row(0, 0..20), "######...###......##");
+        assert_eq!(p.column(20, 0..20), "#...######...###....");
         // PS_ALTERNATE: every other pixel, and nothing between.
         p.clear();
         p.ext(PS_ALTERNATE, 1, SOLID, &[]);

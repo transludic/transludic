@@ -212,6 +212,8 @@ mod tests_dib_pal_colors;
 #[cfg(test)]
 mod tests_exttextout_pdy;
 #[cfg(test)]
+mod tests_far_dashes;
+#[cfg(test)]
 mod tests_fix_brush_org;
 #[cfg(test)]
 mod tests_font_conformance;
@@ -239,6 +241,8 @@ mod tests_pattern_brush;
 mod tests_pen;
 #[cfg(test)]
 mod tests_pen_alternate;
+#[cfg(test)]
+mod tests_pen_pictures;
 #[cfg(test)]
 mod tests_pens;
 #[cfg(test)]
