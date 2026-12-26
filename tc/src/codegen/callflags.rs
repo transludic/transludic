@@ -195,7 +195,7 @@ pub(super) fn marks(
     let links_eh = |f: &facts::FuncFacts| {
         f.live.fs_stores != 0
             || f.sites.iter().any(|s| {
-                s.target.is_some_and(|t| facts.links_handler(t))
+                s.any_target().is_some_and(|t| facts.links_handler(t))
                     || told
                         .windows
                         .get(&s.at)
@@ -232,7 +232,7 @@ pub(super) fn marks(
                     .windows
                     .get(&site.at)
                     .is_some_and(|name| func::returns_twice(name))
-                    || site.target.is_some_and(|t| setjmp.contains(&t)))
+                    || site.any_target().is_some_and(|t| setjmp.contains(&t)))
             {
                 let offset = r
                     .entries

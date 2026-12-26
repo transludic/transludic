@@ -632,6 +632,13 @@ impl Facts {
                         if n.is_none_or(|n| n <= 0 || at < n) {
                             again |= lower(at, pointer.entry(n).or_insert(i32::MAX));
                         }
+                        if let Some(g) = s
+                            .maybe
+                            .and_then(|t| self.func_of(t))
+                            .filter(|g| self.funcs.contains_key(g))
+                        {
+                            again |= lower(at, direct.entry(g).or_insert(i32::MAX));
+                        }
                         continue;
                     };
                     if let Some(g) = self.func_of(t).filter(|g| self.funcs.contains_key(g)) {
@@ -663,7 +670,7 @@ impl Facts {
                     && f.counts.div_errors == 0
                     && f.counts.side_gap == 0
                     && f.counts.side_guard == 0
-                    && !f.sites.iter().filter_map(|s| s.target).any(links)
+                    && !f.sites.iter().filter_map(|s| s.any_target()).any(links)
                     && f.own.ebp_deps.is_some();
                 ok.then_some(pc)
             })
@@ -694,7 +701,7 @@ impl Facts {
                         && !(around.skip)(pc)
                         && (hides & ARGS != 0)
                         && !f.live.args_indexed
-                        && !f.sites.iter().filter_map(|s| s.target).any(links);
+                        && !f.sites.iter().filter_map(|s| s.any_target()).any(links);
                     let mut reach = if clean {
                         f.own
                             .top
@@ -810,7 +817,7 @@ impl Facts {
                     && f.counts.rets_elsewhere == 0
                     && f.counts.side_gap == 0
                     && f.counts.side_guard == 0
-                    && !f.sites.iter().filter_map(|s| s.target).any(links)
+                    && !f.sites.iter().filter_map(|s| s.any_target()).any(links)
                     && f.sites.iter().all(|s| {
                         s.outside.is_none()
                             && s.target.is_some()
@@ -845,7 +852,7 @@ impl Facts {
                     && f.live.fs_stores == 0
                     && !shares.contains(&pc)
                     && !(around.skip)(pc)
-                    && !f.sites.iter().filter_map(|s| s.target).any(links)
+                    && !f.sites.iter().filter_map(|s| s.any_target()).any(links)
             })
             .map(|(&pc, f)| {
                 let mut hides = f.own.hides_with(&keeps_ebp);

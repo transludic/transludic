@@ -3948,6 +3948,7 @@ fn h505_fill_regs_merges_all_and_cont_none() {
         at,
         kind,
         target,
+        maybe: None,
         reached: true,
         esp_known: true,
         flags_dead: false,
@@ -4103,4 +4104,253 @@ fn h507_div_select_preserves_wild() {
         0,
         "div-Select must propagate wild from memory load into EBX"
     );
+}
+
+#[test]
+fn h509_unlowered_maybe_target_reads_everything() {
+    // `mov esi, UNLOWERED; call A; call esi` (and `jmp esi`): `esi` holds a dataflow-only
+    // Av::Const(UNLOWERED) across `call A`. Under `analyze_closed`, even though `Site.target` is
+    // None (pointer rule applies), the site must ALSO join with `UNLOWERED` (unlowered => reads
+    // everything, including EBX and all arithmetic flags).
+    const A: u32 = 0x3000;
+    const UNLOWERED: u32 = 0x9000;
+    let a_fn: Body = |a| a.ret();
+    let open_fn: Body = |a| {
+        a.add(eax, 1)?;
+        a.ret()
+    };
+    let f_call: Body = |a| {
+        a.mov(esi, UNLOWERED)?;
+        a.call(A as u64)?;
+        a.call(esi)?;
+        a.ret()
+    };
+    let f_jmp: Body = |a| {
+        a.mov(esi, UNLOWERED)?;
+        a.call(A as u64)?;
+        a.jmp(esi)
+    };
+    for (label, body) in [("call esi", f_call), ("jmp esi", f_jmp)] {
+        let regions = [region(F, body), region(A, a_fn), region(G, open_fn)];
+        let refs: Vec<&Region> = regions.iter().collect();
+        for mut opt in [STRICT, PRIVATE] {
+            opt.pointer_tails = true;
+            let (got, _, _) = analyze_closed(
+                &refs,
+                opt,
+                &|_| None,
+                &|pc| pc == G,
+                [0; 3],
+                POINTER_REGS_OUTSIDE,
+            );
+            let f = &got.funcs[&F];
+            assert_eq!(f.sites[1].target, None, "{label} ({:?})", opt.mode);
+            assert_eq!(
+                f.sites[1].maybe,
+                Some(UNLOWERED),
+                "{label} ({:?}): dataflow target must be recorded in Site.maybe",
+                opt.mode
+            );
+            assert_ne!(
+                f.sum.live & (1 << EBX),
+                0,
+                "{label} ({:?}): unlowered dataflow target must keep EBX live (got live={:#x})",
+                opt.mode,
+                f.sum.live
+            );
+            assert_eq!(
+                f.sum.flags_read & ARITH,
+                ARITH,
+                "{label} ({:?}): unlowered dataflow target must read all arithmetic flags",
+                opt.mode
+            );
+        }
+    }
+}
+
+#[test]
+fn h509_maybe_target_triggers_eh_prolog_guard() {
+    // Calling a lowered EH prologue helper (`links_handler == true`) via a dataflow constant in
+    // `esi` must still trigger the `links_handler` guard in `facts.frames`.
+    const A: u32 = 0x3000;
+    const EH: u32 = 0x4000;
+    let a_fn: Body = |a| a.ret();
+    let eh_fn: Body = |a| {
+        a.mov(dword_ptr(0).fs(), esp)?;
+        a.mov(ebp, esp)?;
+        a.ret()
+    };
+    let f_fn: Body = |a| {
+        a.sub(esp, 8)?;
+        a.mov(dword_ptr(esp), eax)?;
+        a.mov(esi, EH)?;
+        a.call(A as u64)?;
+        a.call(esi)?;
+        a.mov(eax, dword_ptr(esp))?;
+        a.add(esp, 8)?;
+        a.ret()
+    };
+    let regions = [region(F, f_fn), region(A, a_fn), region(EH, eh_fn)];
+    let refs: Vec<&Region> = regions.iter().collect();
+    let (got, _, _) = analyze_closed(
+        &refs,
+        PRIVATE,
+        &|_| None,
+        &|_| false,
+        [0; 3],
+        POINTER_REGS_OUTSIDE,
+    );
+    assert!(
+        got.links_handler(EH),
+        "EH helper must satisfy links_handler"
+    );
+    assert_eq!(got.funcs[&F].sites[1].target, None);
+    assert_eq!(got.funcs[&F].sites[1].maybe, Some(EH));
+    assert_eq!(got.funcs[&F].sites[1].any_target(), Some(EH));
+    let around = frame::Around {
+        open: &|_| false,
+        unseen: &|_| false,
+        skip: &|_| false,
+    };
+    let frames = got.frames(PRIVATE, &around);
+    assert!(
+        !frames.contains_key(&F),
+        "caller of links_handler via dataflow call esi must be excluded from frames"
+    );
+}
+
+#[test]
+fn h509_return_regs_and_flags_reach_non_open_maybe_target() {
+    // Non-open callee `T` reached via `mov esi, T; call A; call esi`, where the continuation reads
+    // returned `EBX` and `CF`. Both `T` (via `maybe`) and `OPEN` (via the pointer rule) must
+    // receive `EBX` in `return_regs` and `CF` in `return_flags`.
+    const A: u32 = 0x3000;
+    const T: u32 = 0x4000;
+    const OPEN: u32 = 0x5000;
+    let a_fn: Body = |a| a.ret();
+    let t_fn: Body = |a| {
+        a.mov(ebx, 7u32)?;
+        a.add(eax, 1)?;
+        a.ret()
+    };
+    let open_fn: Body = |a| {
+        a.mov(ebx, 9u32)?;
+        a.add(eax, 2)?;
+        a.ret()
+    };
+    let f_fn: Body = |a| {
+        a.mov(esi, T)?;
+        a.call(A as u64)?;
+        a.call(esi)?;
+        a.mov(eax, ebx)?;
+        a.adc(eax, 0)?;
+        a.ret()
+    };
+    let regions = [
+        region(F, f_fn),
+        region(A, a_fn),
+        region(T, t_fn),
+        region(OPEN, open_fn),
+    ];
+    let refs: Vec<&Region> = regions.iter().collect();
+    let open = |pc: u32| pc == OPEN;
+    let (got, _, _) = analyze_closed(
+        &refs,
+        STRICT,
+        &|_| None,
+        &open,
+        [0; 3],
+        POINTER_REGS_OUTSIDE,
+    );
+    let direct = BTreeSet::new();
+    let callers = Callers {
+        open: &open,
+        direct: &direct,
+        indirect: 0,
+        whole: &|_| None,
+    };
+    let (rregs, _) = return_regs(&got, &callers, 0);
+    let rflags = return_flags(&got, &callers);
+    assert_ne!(
+        rregs[&T] & (1 << EBX),
+        0,
+        "return_regs must reach non-open maybe target T (got {:#x})",
+        rregs[&T]
+    );
+    assert_ne!(
+        rregs[&OPEN] & (1 << EBX),
+        0,
+        "return_regs must still reach open target via pointer rule (got {:#x})",
+        rregs[&OPEN]
+    );
+    assert_ne!(
+        rflags.need[&T].0 & CF,
+        0,
+        "return_flags must reach non-open maybe target T (got {:#x})",
+        rflags.need[&T].0
+    );
+    assert_ne!(
+        rflags.need[&OPEN].0 & CF,
+        0,
+        "return_flags must still reach open target via pointer rule (got {:#x})",
+        rflags.need[&OPEN].0
+    );
+}
+
+#[test]
+fn h509_frame_escape_in_callee_saved_reg_through_maybe_target() {
+    // A frame address passed in `ebx` (callee-saved, outside `SCRATCH`) across a dataflow
+    // `call esi` must still escape when the maybe target reads `ebx` (lowered) or is unlowered.
+    const A: u32 = 0x3000;
+    const T_LOW: u32 = 0x4000;
+    const T_UNLOW: u32 = 0x9000;
+    let a_fn: Body = |a| a.ret();
+    let t_fn: Body = |a| {
+        a.mov(eax, dword_ptr(ebx))?;
+        a.ret()
+    };
+    let make_f = |target: u32| -> Region {
+        let mut ca = CodeAssembler::new(32).unwrap();
+        ca.sub(esp, 8).unwrap();
+        ca.mov(dword_ptr(esp), 1u32).unwrap();
+        ca.lea(ebx, dword_ptr(esp)).unwrap();
+        ca.mov(esi, target).unwrap();
+        ca.call(A as u64).unwrap();
+        ca.call(esi).unwrap();
+        ca.mov(eax, dword_ptr(esp)).unwrap();
+        ca.add(esp, 8).unwrap();
+        ca.ret().unwrap();
+        let bytes = ca.assemble(F as u64).unwrap();
+        let insns: Vec<iced_x86::Instruction> = iced_x86::Decoder::with_ip(32, &bytes, F as u64, 0)
+            .into_iter()
+            .collect();
+        let form = front::tcfn::form(F, &[(F, &insns)]).unwrap();
+        front::tcfn::lower(&form).0
+    };
+    for (label, target, include_t) in [
+        ("lowered_reads_ebx", T_LOW, true),
+        ("unlowered", T_UNLOW, false),
+    ] {
+        let mut regions = vec![make_f(target), region(A, a_fn)];
+        if include_t {
+            regions.push(region(T_LOW, t_fn));
+        }
+        let refs: Vec<&Region> = regions.iter().collect();
+        for opt in [STRICT, PRIVATE] {
+            let (got, _, _) = analyze_closed(
+                &refs,
+                opt,
+                &|_| None,
+                &|_| false,
+                [0; 3],
+                POINTER_REGS_OUTSIDE,
+            );
+            let f = &got.funcs[&F];
+            assert!(
+                !f.live.escaped_at.is_empty(),
+                "{label} ({:?}): frame address in EBX passed to maybe target must escape",
+                opt.mode
+            );
+        }
+    }
 }

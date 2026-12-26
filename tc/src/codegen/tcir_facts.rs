@@ -581,7 +581,7 @@ impl<'b> Told<'b> {
             facts.funcs[&pc].sites.iter().any(|s| {
                 self.windows.get(&s.at).is_some_and(|n| {
                     super::func::returns_twice(n) || super::func::links_eh_frame(n)
-                }) || s.target.is_some_and(|t| setjmp.contains(&t))
+                }) || s.any_target().is_some_and(|t| setjmp.contains(&t))
             })
         };
         let around = facts::frame::Around {

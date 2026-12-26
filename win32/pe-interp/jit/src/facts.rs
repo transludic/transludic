@@ -905,8 +905,11 @@ pub struct Site {
     /// The guest instruction's address.
     pub at: u32,
     pub kind: SiteKind,
-    /// The target, when it is a constant.
+    /// The target, when it is a syntactic constant (`vals.lit`).
     pub target: Option<u32>,
+    /// Dataflow-only constant target (`Av::Const` when `target` is `None`): reached on the
+    /// primary path, while a middle entry may call or jump elsewhere.
+    pub maybe: Option<u32>,
     /// On a path from the primary entry.
     pub reached: bool,
     /// esp at the call is a known frame address.
@@ -948,6 +951,11 @@ pub struct Site {
 }
 
 impl Site {
+    /// Any known target — syntactic (`target`) or dataflow-only (`maybe`).
+    pub fn any_target(&self) -> Option<u32> {
+        self.target.or(self.maybe)
+    }
+
     /// The arithmetic flags of the callee's that the continuation may read or leave with before
     /// it overwrites them, not counting those it only hands to its own return.
     pub fn reads_after(&self) -> u32 {
@@ -1972,6 +1980,26 @@ impl Takes {
         through: [!0; 8],
         returns: true,
     };
+
+    fn join(self, other: Self) -> Self {
+        let bits = |t: &Takes, k: usize| {
+            if (t.live | t.seen) & (1 << k) != 0 {
+                t.live_bits[k]
+            } else {
+                0
+            }
+        };
+        Takes {
+            live: self.live | other.live,
+            live_bits: std::array::from_fn(|k| bits(&self, k) | bits(&other, k)),
+            seen: self.seen | other.seen,
+            wild: self.wild | other.wild,
+            side: self.side | other.side,
+            args: self.args | other.args,
+            through: std::array::from_fn(|k| self.through[k] | other.through[k]),
+            returns: self.returns || other.returns,
+        }
+    }
 }
 
 /// The size of the access `access` finds.
@@ -2088,6 +2116,17 @@ impl Vals {
 
     fn lit(&self, v: V) -> Option<u32> {
         self.lit.get(v as usize).copied().flatten()
+    }
+
+    /// Syntactic constant target (`target`) and, when absent, any dataflow-only `Av::Const`
+    /// target (`maybe`).
+    fn maybe_target(&self, v: V) -> (Option<u32>, Option<u32>) {
+        let target = self.lit(v);
+        let maybe = match self.at(v) {
+            Av::Const(t) if target.is_none() => Some(t),
+            _ => None,
+        };
+        (target, maybe)
     }
 
     fn through(&self, v: V) -> bool {
@@ -3193,6 +3232,25 @@ impl Walk<'_> {
         }
     }
 
+    /// Like `takes`, joining the pointer rule with a dataflow-only `maybe` target so neither
+    /// a middle entry's arbitrary target nor the primary path's target (which may not be open or
+    /// lowered) is under-approximated.
+    fn takes_joined(
+        &self,
+        target: Option<u32>,
+        maybe: Option<u32>,
+        at: u32,
+        call: bool,
+        pointer: bool,
+    ) -> Option<Takes> {
+        if target.is_some() || maybe.is_none() {
+            return self.takes(target, at, call, pointer);
+        }
+        let p = self.takes(None, at, call, pointer)?;
+        let t = self.takes(maybe, at, call, false)?;
+        Some(p.join(t))
+    }
+
     /// The callee's reads of its arguments, with its entry esp at `esp` (an offset from this
     /// function's entry esp); `top`: where an unknown number of them ends at the latest.
     fn takes_args(args: u32, esp: Option<i32>, top: i32, stored: &Stored, out: &mut Found) {
@@ -3261,28 +3319,46 @@ impl Walk<'_> {
                 out.flag_use(FlagUse::Pass, word, Why::FlagReturned)
             }
             EXIT_RET => out.flag_use(FlagUse::Read, word, Why::RetElsewhere),
-            EXIT_JUMP | EXIT_NEXT => match vals.lit(x.pc) {
-                Some(t) => match (self.callee)(t) {
-                    Callee::Sum(s) => {
-                        out.flag_use(FlagUse::Read, word & s.flags_read, Why::CalleeFlags(t));
-                        out.flag_use(FlagUse::Side, word & s.flags_side, Why::CalleeFlags(t));
-                        out.flag_use(FlagUse::Pass, word & s.flags_pass, Why::CalleeFlags(t));
+            EXIT_JUMP | EXIT_NEXT => {
+                let (target, maybe) = vals.maybe_target(x.pc);
+                match target {
+                    Some(t) => match (self.callee)(t) {
+                        Callee::Sum(s) => {
+                            out.flag_use(FlagUse::Read, word & s.flags_read, Why::CalleeFlags(t));
+                            out.flag_use(FlagUse::Side, word & s.flags_side, Why::CalleeFlags(t));
+                            out.flag_use(FlagUse::Pass, word & s.flags_pass, Why::CalleeFlags(t));
+                        }
+                        Callee::None => {
+                            out.flag_use(FlagUse::Read, word & said, Why::TailNotLowered(t))
+                        }
+                    },
+                    None if maybe.is_none()
+                        && self.opt.table_side
+                        && Self::table_default(x, ops) => {}
+                    None => {
+                        let [mut read, mut side, mut pass] = if (self.outside)(x.at).is_none()
+                            && self.pointer_tail(x, vals.at(x.state[ESP]))
+                        {
+                            self.opt.pointer
+                        } else {
+                            [said, 0, 0]
+                        };
+                        if let Some(m) = maybe {
+                            match (self.callee)(m) {
+                                Callee::Sum(s) => {
+                                    read |= s.flags_read;
+                                    side |= s.flags_side;
+                                    pass |= s.flags_pass;
+                                }
+                                Callee::None => read |= said,
+                            }
+                        }
+                        out.flag_use(FlagUse::Read, word & read, Why::IndirectJump);
+                        out.flag_use(FlagUse::Side, word & side, Why::IndirectJump);
+                        out.flag_use(FlagUse::Pass, word & pass, Why::IndirectJump);
                     }
-                    Callee::None => {
-                        out.flag_use(FlagUse::Read, word & said, Why::TailNotLowered(t))
-                    }
-                },
-                _ if self.opt.table_side && Self::table_default(x, ops) => {}
-                _ if (self.outside)(x.at).is_none()
-                    && self.pointer_tail(x, vals.at(x.state[ESP])) =>
-                {
-                    let [read, side, pass] = self.opt.pointer;
-                    out.flag_use(FlagUse::Read, word & read, Why::IndirectJump);
-                    out.flag_use(FlagUse::Side, word & side, Why::IndirectJump);
-                    out.flag_use(FlagUse::Pass, word & pass, Why::IndirectJump);
                 }
-                _ => out.flag_use(FlagUse::Read, word & said, Why::IndirectJump),
-            },
+            }
             EXIT_TRAP => {
                 let seen = (self.outside)(x.at).unwrap_or(FLAGS_IN);
                 out.flag_use(FlagUse::Side, word & seen, Why::SideExit)
@@ -3354,6 +3430,22 @@ impl Walk<'_> {
         }
     }
 
+    fn x87_after_joined(
+        &self,
+        target: Option<u32>,
+        maybe: Option<u32>,
+        at: u32,
+        st: Depth,
+        out: &mut Found,
+    ) -> Depth {
+        if target.is_some() || maybe.is_none() {
+            return self.x87_after(target, at, st, out);
+        }
+        let p = self.x87_after(None, at, st, out);
+        let t = self.x87_after(maybe, at, st, out);
+        depth(0, p.1 | t.1)
+    }
+
     /// The x87 stack at a way out of the region: a return's depth, and what the code that goes
     /// on for the function may do to it.
     fn exit_x87(&self, x: &Exit, ops: &[Op], vals: &Vals, st: Depth, out: &mut Found) {
@@ -3364,13 +3456,18 @@ impl Walk<'_> {
             EXIT_RET | EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK if self.r.split => lose(X87_UNKNOWN, out),
             EXIT_RET => out.x87_rets.push(st),
             EXIT_JUMP | EXIT_NEXT => {
-                let target = match vals.lit(x.pc) {
-                    Some(t) => Some(t),
-                    _ if self.opt.table_side && Self::table_default(x, ops) => return,
-                    _ if x.incomplete => return lose(X87_UNKNOWN, out),
-                    _ => None,
-                };
-                let st = self.x87_after(target, x.at, st, out);
+                let (target, maybe) = vals.maybe_target(x.pc);
+                if target.is_none()
+                    && maybe.is_none()
+                    && self.opt.table_side
+                    && Self::table_default(x, ops)
+                {
+                    return;
+                }
+                if target.is_none() && x.incomplete {
+                    return lose(X87_UNKNOWN, out);
+                }
+                let st = self.x87_after_joined(target, maybe, x.at, st, out);
                 out.x87_rets.push(st);
             }
             // A breakpoint.
@@ -3425,18 +3522,19 @@ impl Walk<'_> {
                 }
             }
             EXIT_JUMP | EXIT_NEXT => {
-                let target = match vals.lit(x.pc) {
-                    Some(t) => Some(t),
-                    _ if self.opt.table_side && Self::table_default(x, ops) => {
-                        for l in srcs {
-                            out.uses[SIDE].part(l, !0);
-                        }
-                        return;
+                let (target, maybe) = vals.maybe_target(x.pc);
+                if target.is_none()
+                    && maybe.is_none()
+                    && self.opt.table_side
+                    && Self::table_default(x, ops)
+                {
+                    for l in srcs {
+                        out.uses[SIDE].part(l, !0);
                     }
-                    _ => None,
-                };
+                    return;
+                }
                 let tail = self.pointer_tail(x, esp);
-                let Some(t) = self.takes(target, x.at, false, tail) else {
+                let Some(t) = self.takes_joined(target, maybe, x.at, false, tail) else {
                     return Self::everything(vals, &x.state, stored, out);
                 };
                 for (k, l) in srcs.iter().enumerate() {
@@ -3478,10 +3576,11 @@ impl Walk<'_> {
         );
         let (mut regs, via) = vals.state(&x.state);
         let pc = vals.at(x.pc);
-        let jump = |target| Site {
+        let jump = |target, maybe| Site {
             at: x.at,
             kind: SiteKind::Jump,
             target,
+            maybe,
             reached: true,
             esp_known: regs[ESP].frame().is_some(),
             flags_dead: false,
@@ -3503,14 +3602,20 @@ impl Walk<'_> {
                 // a jump out of it is a tail call as from any function. The front end leaves
                 // for a sibling and for an address out of a pointer with `EXIT_RET` too, or for
                 // a sibling with `EXIT_CHUNK`.
-                let target = match vals.lit(x.pc) {
+                let (target, maybe) = vals.maybe_target(x.pc);
+                let (target, maybe) = match target {
                     Some(_) if matches!(x.kind, EXIT_RET | EXIT_CHUNK) => return,
-                    Some(t) => Some(t),
-                    _ if x.kind == EXIT_RET && Self::pops(x, ops) => return,
-                    _ if self.opt.table_side && Self::table_default(x, ops) => return,
-                    _ => None,
+                    Some(t) => (Some(t), None),
+                    None if x.kind == EXIT_RET && Self::pops(x, ops) => return,
+                    None if maybe.is_none()
+                        && self.opt.table_side
+                        && Self::table_default(x, ops) =>
+                    {
+                        return;
+                    }
+                    None => (None, maybe),
                 };
-                out.sites.push(jump(target));
+                out.sites.push(jump(target, maybe));
                 out.conts.push(None);
             }
             EXIT_RET => {
@@ -3551,18 +3656,19 @@ impl Walk<'_> {
             }
             EXIT_JUMP | EXIT_NEXT => {
                 out.reads |= read_bit(pc);
-                let Some(t) = vals.lit(x.pc) else {
-                    if self.opt.table_side && Self::table_default(x, ops) {
+                let (target, maybe) = vals.maybe_target(x.pc);
+                let Some(t) = target else {
+                    if maybe.is_none() && self.opt.table_side && Self::table_default(x, ops) {
                         out.counts.side_table += 1;
                     } else {
-                        out.sites.push(jump(None));
+                        out.sites.push(jump(None, maybe));
                         out.conts.push(None);
                         out.lost.push((i, Why::IndirectJump));
                     }
                     return;
                 };
                 out.counts.tails += 1;
-                out.sites.push(jump(Some(t)));
+                out.sites.push(jump(Some(t), None));
                 out.conts.push(None);
                 out.may_write |= written(&regs);
                 let Callee::Sum(s) = (self.callee)(t) else {
@@ -3608,11 +3714,12 @@ impl Walk<'_> {
         // The return address the call pushes, over the one the function was entered with.
         out.counts.ret_slot_stores += regs[ESP].frame().is_some_and(|d| 0 < d && d < 8) as u32;
         let pc = vals.at(c.exit.pc);
-        let target = vals.lit(c.exit.pc);
+        let (target, maybe) = vals.maybe_target(c.exit.pc);
         out.sites.push(Site {
             at: c.exit.at,
             kind: SiteKind::Call,
             target,
+            maybe,
             reached: true,
             esp_known: regs[ESP].frame().is_some(),
             flags_dead: c.flags_dead,
@@ -3644,6 +3751,22 @@ impl Walk<'_> {
                 out.counts.calls_indirect += 1;
                 let mut s = Summary::unknown(Why::IndirectCall);
                 [s.flags_read, s.flags_side, s.flags_pass] = self.opt.pointer;
+                if let Some(m) = maybe {
+                    match (self.callee)(m) {
+                        Callee::Sum(ms) => {
+                            s.flags_read |= ms.flags_read;
+                            s.flags_side |= ms.flags_side;
+                            s.flags_pass |= ms.flags_pass;
+                            s.reads |= ms.reads;
+                            s.may_write |= ms.may_write;
+                        }
+                        Callee::None => {
+                            s.flags_read = FLAGS_IN;
+                            s.reads = ALL;
+                            s.may_write = ALL;
+                        }
+                    }
+                }
                 (s, Some(Why::IndirectCall))
             }
             Some(t) => {
@@ -3657,14 +3780,18 @@ impl Walk<'_> {
                 }
             }
         };
-        let x87_st = self.x87_after(target, c.exit.at, at.x87, out);
+        let x87_st = self.x87_after_joined(target, maybe, c.exit.at, at.x87, out);
         if c.cont.is_none() {
             // What runs after the callee isn't in the region.
             out.x87_rets.push(depth(0, x87_st.1 | X87_UNKNOWN));
         }
         // A Windows function: it reads what it is said to, and returns none of them.
         if let (Some(said), Some(_)) = ((self.outside)(c.exit.at), unknown) {
-            [s.flags_read, s.flags_side, s.flags_pass] = [said & FLAGS_IN, 0, 0];
+            if maybe.is_none() {
+                [s.flags_read, s.flags_side, s.flags_pass] = [said & FLAGS_IN, 0, 0];
+            } else {
+                s.flags_read |= said & FLAGS_IN;
+            }
         }
         out.may_write |= s.may_write;
         out.reads |= passed(&regs, s.reads);
@@ -3675,11 +3802,18 @@ impl Walk<'_> {
         out.flag_use(FlagUse::Read, word & s.flags_read, flags_why);
         out.flag_use(FlagUse::Side, word & s.flags_side, flags_why);
         // A stack address in a register the callee may read. A callee nothing is known of is
-        // taken to read eax, ecx and edx (register arguments), not the ones it has to keep.
-        let reads = match unknown {
+        // taken to read eax, ecx and edx (register arguments), not the ones it has to keep;
+        // a dataflow `maybe` target also joins what that target may read.
+        let mut reads = match unknown {
             Some(_) => SCRATCH,
             None => s.reads | s.live,
         };
+        if let Some(m) = maybe {
+            reads |= match (self.callee)(m) {
+                Callee::Sum(ms) => ms.reads | ms.live | ms.live_side,
+                Callee::None => ALL,
+            };
+        }
         for k in (0..8).filter(|&k| k != ESP && reads & (1 << k) != 0 && regs[k].stacky()) {
             let at = regs[k].frame().or(regs[k].was());
             if k == EBP
@@ -3699,7 +3833,7 @@ impl Walk<'_> {
         let srcs = vals.parts(&c.exit.state);
         out.uses[READ].part(vals.part(c.exit.pc), !0);
         let takes = self
-            .takes(target, c.exit.at, true, true)
+            .takes_joined(target, maybe, c.exit.at, true, true)
             .unwrap_or(Takes::ANYTHING);
         for (k, l) in srcs.iter().enumerate() {
             if takes.live & (1 << k) != 0 {
@@ -4806,6 +4940,9 @@ pub fn return_flags(facts: &Facts, callers: &Callers) -> ReturnFlags {
                         if bits & ARITH != 0 {
                             indirect_at.get_or_insert(s.at);
                         }
+                        if let Some(t) = s.maybe.and_then(|t| facts.func_of(t)) {
+                            changed |= add(&mut need, t, bits, why);
+                        }
                     }
                 }
             }
@@ -4889,6 +5026,9 @@ pub fn return_regs(facts: &Facts, callers: &Callers, pointer: u8) -> (BTreeMap<u
                     None => {
                         changed |= indirect | bits != indirect;
                         indirect |= bits;
+                        if let Some(t) = s.maybe.and_then(|t| facts.func_of(t)) {
+                            changed |= add(&mut need, t, bits);
+                        }
                     }
                 }
             }
