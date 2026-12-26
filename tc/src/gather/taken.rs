@@ -34,9 +34,10 @@
 //! the run time has to catch these too (issue 3445).
 //!
 //! The cases of a table that is completely known are the switch's own, unless something else names
-//! the table, or a jump may read on into it from the table next to it (`note_used_tables`). Where two
-//! such jumps' tables are neighbours, neither is completely known, and neither's cases are opened for
-//! the other: that, too, is for the run time to catch.
+//! the table (`note_used_tables`). **Known limit:** the jump of a table that isn't completely known
+//! may read on into its neighbour, or back into it. The neighbour's cases aren't opened for that, be
+//! the neighbour completely known or not: such a jump would open every table beside its own, and no
+//! program is known to do it. The run time has to catch this as well.
 //!
 //! Erring towards "taken" only costs speed. Missing one can give a wrong value: IR mode goes by
 //! this set for what a call through a pointer hands over and gets back (codegen/tcir_facts.rs). A
@@ -292,10 +293,9 @@ impl<'a> Traverse<'a> {
     /// table or an address inside it. Whether there are more than were known.
     ///
     /// A switch's own jump doesn't count: the cases found are its known targets. (C libraries'
-    /// memcpy has two tables that overlap.) One with a case nobody may have found uses the complete
-    /// tables that its own lies in, the ones that follow without a gap, and the ones in front but for
-    /// the jumps in `forward`, which are known to read nothing there: its own table may go on in them.
-    pub(super) fn note_used_tables(&mut self, forward: &HashSet<u32>) -> bool {
+    /// memcpy has two tables that overlap.) Nor does the jump of one with a case nobody may have found,
+    /// though its table may go on in the next one (the known limit in the module comment).
+    pub(super) fn note_used_tables(&mut self) -> bool {
         let Some(m) = self.pointers_matter() else {
             return false;
         };
@@ -354,33 +354,6 @@ impl<'a> Traverse<'a> {
         }
         for (t, _) in complete.values().filter(|(t, _)| used.contains(t)) {
             log::debug!("taken: other code names the table {t:08x}");
-        }
-        for (&jmp, &t) in self.jump_table_of.iter().chain(&self.incomplete_jmp_tables) {
-            if complete.contains_key(&jmp) {
-                continue;
-            }
-            let scanned = self.table_ranges.get(&t).into_iter().flatten();
-            let mut hi = scanned.clone().map(|r| r.end).fold(t, u32::max);
-            let mut lo = match forward.contains(&jmp) {
-                true => t,
-                false => scanned.map(|r| r.start).fold(t, u32::min),
-            };
-            let mut left: Vec<&(u32, Range<u32>)> = complete.values().collect();
-            loop {
-                let next = left.iter().position(|(_, r)| {
-                    r.end > t && r.start <= hi
-                        || !forward.contains(&jmp) && r.start < t && r.end >= lo
-                });
-                let Some(next) = next else {
-                    break;
-                };
-                let (other, r) = left.swap_remove(next);
-                log::debug!(
-                    "taken: jump at {jmp:08x}: its table {t:08x} may go on into {other:08x}"
-                );
-                used.insert(*other);
-                (lo, hi) = (lo.min(r.start), hi.max(r.end));
-            }
         }
         let before = self.used_tables.len();
         self.used_tables.extend(used);

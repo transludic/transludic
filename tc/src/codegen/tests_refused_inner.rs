@@ -51,17 +51,6 @@ fn switch(a: &mut CodeAssembler, e: &Env, first: Body, inner: Body) -> R {
     Ok(())
 }
 
-/// A switch with two cases, its table (`child` writes it) right in front of the harness's. Its
-/// index is 2, which tc doesn't know: the first case of the other table.
-fn runs_on(a: &mut CodeAssembler, e: &Env) -> R {
-    a.mov(eax, dword_ptr(DATA + 0xc0))?;
-    a.mov(eax, dword_ptr(eax * 4 + e.table - 12))?;
-    a.jmp(dword_ptr(eax * 4 + e.table - 8))?;
-    a.ret()?;
-    a.nop()?;
-    a.ret()
-}
-
 /// Calls the block. The word at esi + 0xc0 is 0 in every run, which tc doesn't know: without it
 /// the call is a direct one to tc. The table holds the address.
 fn call(a: &mut CodeAssembler, e: &Env) -> R {
@@ -238,28 +227,6 @@ kinds! {
     ];
     a_case_called_through_the_switch_s_table_reads_ebx: reads!(ebx, switch);
     a_case_called_through_the_switch_s_table_returns_registers: returns!(switch);
-    a_case_that_the_table_in_front_runs_into_reads_ebx: &[
-        |a, e| outer(a, e, ebx),
-        |a, e| {
-            switch(a, e, |a, _| a.mov(ebx, dword_ptr(esp)), |a, _| {
-                a.mov(dword_ptr(RESULT), ebx)
-            })
-        },
-        direct,
-        runs_on,
-    ];
-    a_case_that_the_table_in_front_runs_into_returns_registers: &[
-        |a, e| {
-            a.call(e.at[3] as u64)?;
-            a.mov(dword_ptr(edi), eax)?;
-            a.mov(dword_ptr(edi + 4), ecx)?;
-            a.mov(dword_ptr(edi + 8), edx)?;
-            a.ret()
-        },
-        |a, e| switch(a, e, NOTHING, three),
-        direct,
-        runs_on,
-    ];
 }
 
 #[test]
@@ -280,7 +247,7 @@ fn child() {
         .iter()
         .map(|w| u32::from_le_bytes(*w));
     let mut addresses: Vec<u32> = entries.chain(p.at[0].iter().copied()).collect();
-    addresses.extend(TABLES - 16..TABLES + 16);
+    addresses.extend(TABLES..TABLES + 16);
     if kind.contains("table_taken_for_code") {
         // The table alone names the block, not the harness's.
         p.image[(TABLES - IMAGE) as usize..][..16].fill(0);
@@ -290,17 +257,6 @@ fn child() {
     }
     if kind.contains("a_section_s_end") {
         p.end = Some(TABLES + 4);
-    }
-    if kind.contains("the_table_in_front") {
-        let table = (TABLES - IMAGE) as usize;
-        let at = p.at[0][3];
-        let code = &p.image[(at - IMAGE) as usize..];
-        let jump = code.windows(3).position(|w| w == [0xff, 0x24, 0x85]);
-        let case = at + jump.unwrap() as u32 + 7;
-        addresses.extend([case, case + 1]);
-        for (n, v) in [2, case, case + 1].into_iter().enumerate() {
-            p.image[table - 12 + 4 * n..][..4].copy_from_slice(&v.to_le_bytes());
-        }
     }
     if std::env::var("TC_REFUSED_RELOCATED").unwrap() == "all" {
         let words = crate::gather::words_in(&p.image, IMAGE..CODE + 0x1000);

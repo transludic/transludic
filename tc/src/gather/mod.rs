@@ -719,15 +719,6 @@ impl<'a> Traverse<'a> {
             let targets = |at: u32| self.table_targets.get(self.jump_table_of.get(&at)?);
             let sites = ranges::sites(self.module, self.mem, self.steps, blocks, entries, targets);
             let mut again = false;
-            // The jumps that read nothing in front of their table: the index isn't below 0, nor
-            // so high that the address wraps around.
-            let ahead = |(table, index): (u32, ranges::Range)| {
-                index.0 >= 0 && table as u64 + 4 * index.1 as u64 + 3 <= u32::MAX as u64
-            };
-            let forward: HashSet<u32> = (sites.iter())
-                .filter(|s| !s.call && s.table.is_some_and(ahead))
-                .map(|s| s.at)
-                .collect();
             for s in sites {
                 if !s.call {
                     self.bounded_table_len.remove(&s.at);
@@ -760,7 +751,7 @@ impl<'a> Traverse<'a> {
             if !again {
                 // Cases that other code may go to are entered from anywhere, which may leave
                 // another jump without its bound.
-                if !self.note_used_tables(&forward) {
+                if !self.note_used_tables() {
                     return;
                 }
                 continue;
