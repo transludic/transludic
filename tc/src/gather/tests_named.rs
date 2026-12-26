@@ -312,7 +312,7 @@ fn with_relocations_only_a_relocated_word_names_an_address() {
 }
 
 /// A table of pointers that was taken for code. Its relocated words count. Without relocations their
-/// bytes are those of instructions, and don't (the known limit in taken.rs); aligned, the log has them.
+/// bytes are those of instructions, and don't (taken.rs); aligned, the log has them.
 ///   401010: 30 10                xor [eax], dl     (the table: 0x401030)
 ///   401012: 40                   inc eax
 ///   401013: 00 90 90 90 90 90    add [eax - 0x6f6f6f70], dl
@@ -542,8 +542,9 @@ fn neighbours_at(index: &[u8], relocated: bool, nops: u32) -> Vec<usize> {
         .collect()
 }
 
-/// The known limit in taken.rs: a jump that may read on behind its table, or in front of it, opens no
-/// case of the switches whose tables are there. The run time has to stop it.
+/// As taken.rs says: a jump that may read on behind its table, or in front of it, opens no case of
+/// the switches whose tables are there. Going to one is right all the same
+/// (codegen/tests_refused_inner.rs, `a_case_that_the_table_in_front_runs_into_*`).
 #[test]
 fn the_neighbours_of_an_incomplete_table_stay_closed() {
     // and eax, 1; shr eax, 3; shr eax, 1 and shr eax, 2 (0x3fffffff * 4 is -4); nothing.

@@ -76,7 +76,6 @@ fn run_marks(code: Code) -> Result<callflags::Marks, String> {
         &blocks,
         &image,
         &exports,
-        None,
         &HashMap::new(),
         cg.ir_call_flags.as_ref(),
         &Default::default(),

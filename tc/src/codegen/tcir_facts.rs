@@ -387,6 +387,17 @@ fn root_cols(facts: &Facts, pc: u32, why: Option<Why>) -> (String, String) {
     }
 }
 
+/// Where a call or jump through a pointer may enter, for what it hands over and gets back: every
+/// block of every function. The image doesn't show every address (one computed at run time, a case
+/// of a table that another switch reads on into), and code that tc has no block for calls whatever
+/// it likes, run by the interpreter (MinGW's landing pads). So each block finds every register its
+/// callers had, and each function gives every register and vector word back: the block may be slow,
+/// never wrong (deusex-web issue 3445). Accepted limit: arithmetic flags after a call from code
+/// without a block, as no compiler keeps a comparison over a call.
+fn anywhere(_: u32) -> bool {
+    true
+}
+
 /// What the analysis is told of a module besides its regions.
 pub(super) struct Told<'b> {
     /// Functions whose address is somewhere in the image's bytes, blocks in the middle of one
@@ -515,7 +526,8 @@ impl<'b> Told<'b> {
     }
 
     /// A call or jump through a pointer can take this function's or block's address from
-    /// somewhere.
+    /// somewhere: who is warned of and refused goes by this. What code hands over and gets back
+    /// goes by `anywhere`.
     pub(super) fn open(&self, pc: u32) -> bool {
         self.taken.contains(&pc) || self.exported.contains(&pc)
     }
@@ -542,9 +554,7 @@ impl<'b> Told<'b> {
         let said_at = |at: u32| self.said_at(at);
         match pointers {
             Pointers::Unknown => (facts::analyze(&regions, opt, &said_at), opt.pointer, 1),
-            Pointers::Closed => {
-                facts::analyze_closed(&regions, opt, &said_at, &|pc| self.open(pc), [0; 3])
-            }
+            Pointers::Closed => facts::analyze_closed(&regions, opt, &said_at, &anywhere, [0; 3]),
         }
     }
 
@@ -568,62 +578,45 @@ impl<'b> Told<'b> {
             })
         };
         let around = facts::frame::Around {
-            open: &|pc| self.open(pc),
+            open: &anywhere,
             unseen: &|pc| {
                 self.unseen_direct.contains(&pc) && !self.exported.contains(&pc)
-                    || self.unseen_indirect && self.open(pc)
+                    || self.unseen_indirect
             },
             skip: &skip,
         };
         facts.frames(opt, &around)
     }
 
-    /// Populate register liveness masks (`ret_regs`, `call_regs`, `cont_regs`) on `bodies`
-    /// from the strict whole-module `facts`. Outside callers (exports, unlowered code, module
-    /// entry point) and Windows callbacks (returning `EAX:EDX` and preserving `SAVED`) are
-    /// accounted for conservatively.
-    pub(super) fn fill_body_regs(
-        &self,
-        facts: &Facts,
-        bodies: &mut crate::llvm::BodyFacts,
-        entry_point: Option<u32>,
-    ) {
-        let mut direct = self.unseen_direct.clone();
-        direct.extend(entry_point);
+    /// Populate register liveness masks (`call_regs`, `cont_regs`) on `bodies` from the strict
+    /// whole-module `facts`. Every function gives back every register (`anywhere`), ecx too: GCC
+    /// reads one after a call when it knows that the callee leaves it alone. So `ret_regs` stays
+    /// empty.
+    pub(super) fn fill_body_regs(&self, facts: &Facts, bodies: &mut crate::llvm::BodyFacts) {
         let callers = Callers {
-            open: &|pc| self.open(pc),
-            direct: &direct,
+            open: &anywhere,
+            direct: &self.unseen_direct,
             indirect: 0,
             whole: &|pc| self.split.get(&pc).copied(),
         };
-        let pointer = if self.unseen_indirect {
-            facts::ALL
-        } else {
-            facts::SAVED | 0b101
-        };
-        bodies.fill_regs(facts, &callers, pointer);
+        bodies.fill_regs(facts, &callers, facts::ALL);
     }
 
-    /// The registers something after a normal return of each function may use, and those the
-    /// continuations of calls through pointers use. Code that wasn't seen is taken to use
-    /// every register it gets back (`seen_only` off) or none; a caller outside the image (a
-    /// Windows function calling a callback) uses eax and edx, the result.
+    /// For the census: the registers something after a normal return of each function may use, and
+    /// those the continuations of calls through pointers use, with the code that wasn't seen taken
+    /// to use every register it gets back (`seen_only` off; so it is translated) or none, but for
+    /// eax and edx, the result that a Windows function gets from a callback.
     fn return_regs(&self, facts: &Facts, seen_only: bool) -> (BTreeMap<u32, u8>, u8) {
         let nothing = BTreeSet::new();
+        let (direct, pointer) = match seen_only {
+            true => (&nothing, 0b101),
+            false => (&self.unseen_direct, facts::ALL),
+        };
         let callers = Callers {
-            open: &|pc| self.open(pc),
-            direct: if seen_only {
-                &nothing
-            } else {
-                &self.unseen_direct
-            },
+            open: &anywhere,
+            direct,
             indirect: 0,
             whole: &|pc| self.split.get(&pc).copied(),
-        };
-        let result = 0b101;
-        let pointer = match self.unseen_indirect && !seen_only {
-            true => facts::ALL,
-            false => result,
         };
         facts::return_regs(facts, &callers, pointer)
     }
@@ -633,7 +626,7 @@ impl<'b> Told<'b> {
     pub(super) fn lanes(&self, ir: &Ir, facts: &Facts) -> BTreeMap<u32, facts::lanes::Func> {
         let regions: Vec<&crate::ir::Region> = ir.regions.iter().collect();
         let callers = Callers {
-            open: &|pc| self.open(pc),
+            open: &anywhere,
             direct: &self.unseen_direct,
             indirect: 0,
             whole: &|pc| self.split.get(&pc).copied(),
@@ -648,7 +641,7 @@ impl<'b> Told<'b> {
         facts::return_flags(
             facts,
             &Callers {
-                open: &|pc| self.open(pc),
+                open: &anywhere,
                 direct: if seen_only {
                     &nothing
                 } else {
@@ -667,8 +660,8 @@ impl<'b> Told<'b> {
 /// The flags facts of a module's lowered functions that generated code may rely on (PLAN.md
 /// C3), by the rules settled in ticket 2972:
 /// - strict frame (nothing read from guest memory is trusted);
-/// - a callee reached through a pointer is a function whose address is in the image's bytes
-///   or exported, with its own facts, or any other (a Windows function, a function that wasn't
+/// - a callee reached through a pointer is any function or block of one (`anywhere`), with its
+///   own facts, or any other (a Windows function, a function that wasn't
 ///   lowered, another image's, code found at run time); no arithmetic flags go to one or come
 ///   back from it (`dump` logs the functions that would miss one: `facts::Facts::flags_unfed`);
 /// - a jump through a pointer where esp is shown to be the entry esp is a tail call to such a
@@ -888,7 +881,7 @@ pub(super) fn dump(
         let pointer_regs = match pointers {
             Pointers::Unknown => facts::POINTER_REGS_UNKNOWN,
             Pointers::Closed => (facts.funcs.values())
-                .flat_map(|f| f.entered(&|pc| told.open(pc)))
+                .flat_map(|f| f.entered(&anywhere))
                 .fold(facts::POINTER_REGS_OUTSIDE, |m, e| {
                     std::array::from_fn(|k| m[k] | e.regs[k])
                 }),
@@ -1183,6 +1176,13 @@ mod tests {
     /// The rules of `FlagFacts`, each on a function of a made-up module.
     #[test]
     fn flag_facts_rules() {
+        rules_with(false);
+        rules_with(true);
+    }
+
+    /// `pointer`: with a call through a pointer that reads the carry it gets back. It may be from any
+    /// function.
+    fn rules_with(pointer: bool) {
         use crate::codegen::CodeGen;
         use crate::codegen::func::Func;
         use crate::{BlockType, Instr, Module, State, WindowsModule};
@@ -1247,15 +1247,17 @@ mod tests {
         func(ZERO, &[(ZERO, &[0x31, 0xc0, 0xc3])]);
         func(EXPORTED, &[(EXPORTED, &[0x31, 0xc0, 0xc3])]);
         func(RET, &[(RET, &[0xc3])]);
-        func(
-            POINTER,
-            &[
-                (POINTER, &[0xff, 0xd0]),
-                (POINTER + 2, &[0x72, 0x01]),
-                (POINTER + 4, &[0xc3]),
-                (POINTER + 5, &[0xc3]),
-            ],
-        );
+        if pointer {
+            func(
+                POINTER,
+                &[
+                    (POINTER, &[0xff, 0xd0]),
+                    (POINTER + 2, &[0x72, 0x01]),
+                    (POINTER + 4, &[0xc3]),
+                    (POINTER + 5, &[0xc3]),
+                ],
+            );
+        }
         func(TAKEN, &[(TAKEN, &[0x31, 0xc0, 0xc3])]);
         let mut owner = BTreeMap::new();
         for f in &funcs {
@@ -1285,17 +1287,15 @@ mod tests {
         assert!(ff.kills_incoming(ADD));
         assert_eq!(ff.after_return(ADD) & facts::ARITH, 1);
         // A breakpoint after the call is no reader.
-        assert!(!ff.needed_at_return(ZERO));
+        assert_eq!(ff.needed_at_return(ZERO), pointer);
         assert!(ff.kills_incoming(BREAK));
         // Code of another image may read what an exported function returns with.
         assert!(ff.needed_at_return(EXPORTED));
         // No caller at all; it returns with the flags it got.
-        assert!(!ff.needed_at_return(RET));
+        assert_eq!(ff.needed_at_return(RET), pointer);
         assert!(!ff.kills_incoming(RET));
-        assert!(!ff.needed_at_return(CALL));
-        // The continuation of a call through a pointer reads the carry: of the functions
-        // whose address is somewhere.
-        assert!(ff.needed_at_return(TAKEN));
+        assert_eq!(ff.needed_at_return(CALL), pointer);
+        assert_eq!(ff.needed_at_return(TAKEN), pointer);
         // Not a lowered function: everything is needed, nothing is killed.
         assert_eq!(ff.after_return(0x5000), facts::FLAGS_IN);
         assert!(!ff.kills_incoming(0x5000));
@@ -1394,7 +1394,7 @@ mod tests {
         );
         let facts = told.analyze(&ir, RULE.1, RULE.2).0;
         let mut bodies = crate::llvm::BodyFacts::default();
-        told.fill_body_regs(&facts, &mut bodies, Some(CALLER));
+        told.fill_body_regs(&facts, &mut bodies);
         assert!(
             !bodies.ret_regs.contains_key(&CALLEE),
             "CALLEE must keep all return registers live (omitted from narrowed ret_regs)"
@@ -1478,8 +1478,8 @@ mod tests {
         };
         let slots = HashMap::new();
 
-        // Control (no hook): neither HOOKED nor CALLEE is in unseen_direct, and both have
-        // narrowed ret_regs because ROOT and HOOKED overwrite esi/ebp/eax after the call.
+        // Control (no hook): neither HOOKED nor CALLEE is in unseen_direct, and nothing reads
+        // the flags they return. (Every register goes back either way: `anywhere`.)
         let cg = super::super::CodeGen::new(&state, false, false, false);
         let mut ir_plain = Ir::default();
         for f in &part.funcs {
@@ -1491,13 +1491,11 @@ mod tests {
         assert!(!told_plain.unseen_direct.contains(&HOOKED));
         assert!(!told_plain.unseen_direct.contains(&CALLEE));
         let facts_plain = told_plain.analyze(&ir_plain, RULE.1, RULE.2).0;
-        let mut bodies_plain = crate::llvm::BodyFacts::default();
-        told_plain.fill_body_regs(&facts_plain, &mut bodies_plain, Some(ROOT));
-        assert!(
-            bodies_plain.ret_regs.contains_key(&HOOKED)
-                && bodies_plain.ret_regs.contains_key(&CALLEE),
-            "control: unhooked HOOKED and CALLEE should have narrowed ret_regs"
-        );
+        let flags_plain = told_plain.return_flags(&facts_plain, false);
+        for pc in [HOOKED, CALLEE] {
+            let bits = flags_plain.need.get(&pc).map(|&(bits, _)| bits);
+            assert_eq!(bits, Some(0), "control: unhooked {pc:x}");
+        }
 
         // Hooked: HOOKED is marked `r.hooked = true`.
         let mut ir_hooked = Ir::default();
@@ -1521,7 +1519,7 @@ mod tests {
 
         let facts = told.analyze(&ir_hooked, RULE.1, RULE.2).0;
         let mut bodies = crate::llvm::BodyFacts::default();
-        told.fill_body_regs(&facts, &mut bodies, Some(ROOT));
+        told.fill_body_regs(&facts, &mut bodies);
         assert!(
             !bodies.ret_regs.contains_key(&HOOKED),
             "HOOKED must keep all return registers live after run_translated"
@@ -1543,19 +1541,24 @@ mod tests {
         // callflags::marks must also mark both HOOKED and CALLEE as returning flags even when
         // func::flag_modes saw no flag reader in ROOT or HOOKED's translated body.
         let empty_flags = (HashSet::new(), HashSet::new());
-        let marks = super::super::callflags::marks(
-            &ir_hooked,
-            &part,
-            &blocks,
-            &state.mem.bytes,
-            &[],
-            Some(ROOT),
-            &slots,
-            Some(&empty_flags),
-            &HashSet::new(),
-        )
-        .expect("callflags::marks");
-        assert!(marks.returned.contains(&HOOKED));
-        assert!(marks.returned.contains(&CALLEE));
+        let returned = |ir: &Ir| {
+            super::super::callflags::marks(
+                ir,
+                &part,
+                &blocks,
+                &state.mem.bytes,
+                &[],
+                &slots,
+                Some(&empty_flags),
+                &HashSet::new(),
+            )
+            .expect("callflags::marks")
+            .returned
+        };
+        let (plain, hooked) = (returned(&ir_plain), returned(&ir_hooked));
+        for pc in [HOOKED, CALLEE] {
+            assert!(!plain.contains(&pc), "control: unhooked {pc:x}");
+            assert!(hooked.contains(&pc), "{pc:x}");
+        }
     }
 }

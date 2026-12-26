@@ -19,32 +19,36 @@
 //! operand's value (`value`): it counts, relocated or not. Without: such an operand, and
 //! any four bytes of data, or of code nobody decoded, at any alignment, but not of the resources,
 //! which hold offsets, or of the names of C++ types (`type_names`), whose end reads as an address
-//! around 0x404000 ("a@@" and its zero: 0x404061).
+//! around 0x404000 ("a@@" and its zero: 0x404061). One relocated word is enough for the first: an
+//! image whose relocations say only a part (a dump of a packed program, with the packer's) has the
+//! other words uncounted.
 //! Four bytes across the fields of decoded instructions are no address the program uses, unless what
-//! was decoded is a table of pointers taken for code. **Known limit:** those don't count, as there are
-//! far more of the first kind, and each costs a second body. The log names the aligned ones
-//! (`log_words_in_code`); a program that goes there has to be stopped at run time (issue 3445).
+//! was decoded is a table of pointers taken for code. Those don't count, as there are far more of the
+//! first kind, and each costs a second body. The log names the aligned ones (`log_words_in_code`).
 //!
 //! An address in the middle of a block ends the block there (`split_at_named`), if an instruction
 //! starts at it. Only a whole operand, a relocated word or an aligned one of data does that: numbers and
 //! letters read as addresses at every other place, and a split costs speed where a loop runs over it.
 //! An unaligned pointer to the middle of a block (in packed data) therefore gets no block, and an
-//! address inside an instruction gets none either: neither has a row in the code map. Going there
-//! stops the program, or runs the interpreter where there is one, which may find a register never set:
-//! the run time has to catch these too (issue 3445).
+//! address inside an instruction gets none either: neither has a row in the code map.
 //!
 //! The cases of a table that is completely known are the switch's own, unless something else names
-//! the table (`note_used_tables`). **Known limit:** the jump of a table that isn't completely known
-//! may read on into its neighbour, or back into it. The neighbour's cases aren't opened for that, be
-//! the neighbour completely known or not: such a jump would open every table beside its own, and no
-//! program is known to do it. The run time has to catch this as well.
+//! the table (`note_used_tables`). The jump of a table that isn't completely known may read on into its
+//! neighbour, or back into it. The neighbour's cases aren't opened for that, be the neighbour
+//! completely known or not: such a jump would open every table beside its own. Of a table that isn't
+//! completely known and that something names, only the cases before its neighbour are opened, not those
+//! `trim_adjacent_tables` split off. And a word that the first look at a table read as an entry, before
+//! its bound was known, stays an entry: a pointer that lies right behind the table doesn't count.
 //!
-//! Erring towards "taken" only costs speed. Missing one can give a wrong value: IR mode goes by
-//! this set for what a call through a pointer hands over and gets back (codegen/tcir_facts.rs). A
-//! block entered by an address this set lacks may find a register it reads never set, and one it
-//! returns, or its callee does, dropped. That the interpreter runs such a block when nothing else
-//! does doesn't help: its caller is compiled. Never seen: an address only made at run time (a table
-//! of offsets, such as the landing pads of MinGW's C++).
+//! Erring either way costs speed, never a wrong value. A block that counts as taken without need has
+//! an entry, which its function's code is worse for. One that this set lacks (each kind above, or an
+//! address only made at run time, such as MinGW's landing pads, from a table of offsets) has none: the
+//! interpreter runs it from the image, with a line in the log. It finds every register its caller had,
+//! and the functions it calls or returns for give every one back (`anywhere` in codegen/tcir_facts.rs).
+//! **Known limits:** a build without the interpreter stops there. Arithmetic flags aren't kept over a call
+//! that code without a block makes, as no compiler reads them there. And a function that such code hands
+//! an address in the arguments it passes may read an old value there, if it both writes that argument and
+//! reads it through the pointer (known from reading only).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
@@ -223,7 +227,7 @@ impl<'a> Traverse<'a> {
 
     /// The aligned words across the fields of decoded instructions that hold the address of an
     /// instruction which nothing opens, with that address: where a table of pointers was taken for
-    /// code, its entries (the known limit in the module comment). `taken`: sorted.
+    /// code, its entries (the module comment says why). `taken`: sorted.
     pub(super) fn words_in_code(&self, taken: &[u32]) -> Vec<(u32, u32)> {
         let Some(m) = self.pointers_matter() else {
             return Vec::new();
@@ -294,7 +298,7 @@ impl<'a> Traverse<'a> {
     ///
     /// A switch's own jump doesn't count: the cases found are its known targets. (C libraries'
     /// memcpy has two tables that overlap.) Nor does the jump of one with a case nobody may have found,
-    /// though its table may go on in the next one (the known limit in the module comment).
+    /// though its table may go on in the next one (see the module comment).
     pub(super) fn note_used_tables(&mut self) -> bool {
         let Some(m) = self.pointers_matter() else {
             return false;
@@ -406,7 +410,7 @@ impl<'a> Traverse<'a> {
         // Words of a table reached by a `call`, or by an incomplete indirect `jmp` (H85/H90,
         // where the jump is not in `jump_table_of` and dispatches at run time), stay enterable
         // even when the table itself lives in a code section (and is in `data_ranges`).
-        // So do those of a table that something else uses.
+        // So do those of a table that something else uses, but for the split off ones.
         let called = (self.called_tables.iter()).chain(self.incomplete_jmp_tables.values());
         for table in called.chain(&self.used_tables) {
             if let Some(targets) = self.table_targets.get(table) {
