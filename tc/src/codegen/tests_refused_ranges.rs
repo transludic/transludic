@@ -296,6 +296,41 @@ fn shapes() -> Vec<Shape> {
             block(a)?;
             jump(a, e, eax)?;
         }
+        "compare_of_a_byte" "y" |a, e, to| {
+            a.cmp(al, 3)?;
+            a.ja(to.out)?;
+            a.movzx(ecx, al)?;
+            jump(a, e, ecx)?;
+        }
+        "compare_of_an_extended_byte" "y" |a, e, to| {
+            a.movzx(eax, al)?;
+            a.cmp(al, 3)?;
+            a.ja(to.out)?;
+            jump(a, e, eax)?;
+        }
+        "compare_of_a_byte_on_one_of_two_ways" "n" |a, e, to| {
+            let mut there = a.create_label();
+            a.test(bl, 1)?;
+            a.je(there)?;
+            a.cmp(al, 3)?;
+            a.ja(to.out)?;
+            a.set_label(&mut there)?;
+            a.movzx(ecx, al)?;
+            jump(a, e, ecx)?;
+        }
+        "byte_written_after_the_compare" "n" |a, e, to| {
+            a.cmp(al, 3)?;
+            a.ja(to.out)?;
+            a.add(al, 2)?;
+            a.movzx(eax, al)?;
+            jump(a, e, eax)?;
+        }
+        "signed_compare_of_a_byte" "n" |a, e, to| {
+            a.cmp(al, 3)?;
+            a.jg(to.out)?;
+            a.movzx(eax, al)?;
+            jump(a, e, eax)?;
+        }
         // Whoever handles the divide error may go on with another ecx.
         "bounded_before_a_divide" "n" |a, e, to| {
             a.mov(ecx, eax)?;

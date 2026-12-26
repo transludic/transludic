@@ -7,9 +7,9 @@
 //!
 //! A range is an interval of signed 32-bit numbers. A branch narrows it as that branch reads the
 //! comparison (jb unsigned, jl signed). It ends at any write not followed here, one to a part of
-//! the register too; at a call, a divide, an interpreter's step and an instruction the program may
-//! write to for every register, those a callee keeps included; and at each block entered by something
-//! else than the branches seen (`entries`).
+//! the register too (al, cl, dl and bl have ranges of their own); at a call, a divide, an
+//! interpreter's step and an instruction the program may write to for every register, those a callee
+//! keeps included; and at each block entered by something else than the branches seen (`entries`).
 //!
 //! **Cases nobody found.** Such a case runs in the interpreter, with anything in the registers,
 //! and it may lead back to any block. Compiled code is entered again only at the blocks dispatch
@@ -48,11 +48,13 @@ fn range(lo: i64, hi: i64) -> Range {
 
 /// The place in `State::vals` of the one word on the stack that is followed.
 const CELL: usize = 8;
+/// And of al; behind it cl, dl, bl.
+const LOW: usize = 9;
 
 #[derive(Clone, PartialEq)]
 struct State {
-    /// The registers', then `cell`'s.
-    vals: [Range; 9],
+    /// The registers', then `cell`'s, then the low bytes', 0 to 255 (`ANY` is that too).
+    vals: [Range; LOW + 4],
     /// A word a comparison read, by its base register (esp, ebp) and offset; until any store.
     cell: Option<(usize, u32)>,
     /// The flags are those of comparing (the value at a place + .1) with .2.
@@ -60,13 +62,18 @@ struct State {
 }
 
 const UNKNOWN: State = State {
-    vals: [ANY; 9],
+    vals: [ANY; LOW + 4],
     cell: None,
     flags: None,
 };
 
 fn gpr32(r: Register) -> Option<usize> {
     r.is_gpr32().then(|| r.number())
+}
+
+/// Of al, cl, dl and bl: the register it is a part of.
+fn low(r: Register) -> Option<usize> {
+    (r.is_gpr8() && r.number() < 4).then(|| r.number())
 }
 
 /// The word on the stack operand `n` is.
@@ -83,7 +90,10 @@ impl State {
     /// Where operand `n` is, if it is followed.
     fn place(&self, i: &Instruction, n: u32) -> Option<usize> {
         match i.op_kind(n) {
-            OpKind::Register => gpr32(i.op_register(n)),
+            OpKind::Register => {
+                let r = i.op_register(n);
+                gpr32(r).or_else(|| Some(LOW + low(r)?))
+            }
             _ => cell(i, n).filter(|c| self.cell == Some(*c)).map(|_| CELL),
         }
     }
@@ -98,10 +108,23 @@ impl State {
         }
     }
 
-    /// Nothing is known of the value at `p` any more.
+    /// What the low byte of register `r` can be.
+    fn byte(&self, r: usize) -> Range {
+        let (b, all) = (self.vals[LOW + r], self.vals[r]);
+        match all.0 >= 0 && all.1 <= 0xff {
+            true => (b.0.max(all.0), b.1.min(all.1)),
+            false => (b.0.max(0), b.1.min(0xff)),
+        }
+    }
+
+    /// Nothing is known of the value at `p` any more, nor of its low byte.
     fn lose(&mut self, p: usize) {
         self.vals[p] = ANY;
         self.flags = self.flags.filter(|f| f.0 != p);
+        if p < 4 {
+            self.vals[LOW + p] = ANY;
+            self.flags = self.flags.filter(|f| f.0 != LOW + p);
+        }
         if p == CELL || self.cell.is_some_and(|c| c.0 == p) {
             self.cell = None;
             self.vals[CELL] = ANY;
@@ -123,7 +146,15 @@ impl State {
         let (add, k) = (add as i64, k as i64);
         // The compared value as a signed number. What an unsigned comparison lets through is one
         // interval of those only if it is all below 2^31 or all from there on.
+        let signed = [
+            ConditionCode::l,
+            ConditionCode::le,
+            ConditionCode::ge,
+            ConditionCode::g,
+        ];
         let (lo, hi) = match i.condition_code() {
+            // Of a byte that is its top bit.
+            c if p >= LOW && signed.contains(&c) => return s,
             ConditionCode::b if k > 0 => (0, k - 1),
             ConditionCode::be if k >= 0 => (0, k),
             ConditionCode::ae if k < 0 => (k, -1),
@@ -135,11 +166,21 @@ impl State {
             ConditionCode::e => (k, k),
             _ => return s,
         };
-        let had = s.vals[p];
         let now = range(lo - add, hi - add);
-        let both = (had.0.max(now.0), had.1.min(now.1));
-        if both.0 <= both.1 {
-            s.vals[p] = both;
+        let mut narrow = |p: usize| {
+            let had = s.vals[p];
+            let both = (had.0.max(now.0), had.1.min(now.1));
+            if both.0 <= both.1 {
+                s.vals[p] = both;
+            }
+        };
+        narrow(p);
+        // The register is its low byte.
+        if let Some(r) = p.checked_sub(LOW)
+            && self.vals[r].0 >= 0
+            && self.vals[r].1 <= 0xff
+        {
+            narrow(r);
         }
         s
     }
@@ -313,6 +354,11 @@ pub(crate) fn sites<'a>(
 impl Ranges<'_> {
     /// What the byte operand 1 of `i` can be. Of a table read by a known index: its bytes.
     fn byte(&self, i: &Instruction, s: &State) -> Range {
+        if i.op1_kind() == OpKind::Register
+            && let Some(r) = low(i.op1_register())
+        {
+            return s.byte(r);
+        }
         let index = match (i.memory_base(), i.memory_index()) {
             _ if i.op1_kind() != OpKind::Memory => None,
             (r, Register::None) => gpr32(r),
@@ -341,13 +387,15 @@ impl Ranges<'_> {
         let ((al, ah), (bl, bh)) = ((a.0 as i64, a.1 as i64), (b.0 as i64, b.1 as i64));
         let mut to = two.then(|| i.op0_register()).and_then(gpr32);
         let same = to.is_some() && i.op1_kind() == OpKind::Register && s.place(i, 1) == to;
+        let mut byte = None;
         let new = match i.mnemonic() {
-            Mov if i.op0_register().is_gpr8() && i.op0_register().number() < 4 => {
-                // The low byte. The register is known only if its other bytes, which stay, are
-                // zero.
+            Mov if low(i.op0_register()).is_some() => {
+                // The register is known only if its other bytes, which stay, are zero.
                 let full = i.op0_register().number();
                 to = (s.vals[full].0 >= 0 && s.vals[full].1 <= 0xff).then_some(full);
-                self.byte(i, s)
+                let new = self.byte(i, s);
+                byte = Some((full, new));
+                new
             }
             Mov => b,
             Movzx if i.code() == Op::Movzx_r32_rm8 => self.byte(i, s),
@@ -367,7 +415,7 @@ impl Ranges<'_> {
                 (n, false) => (0, (u32::MAX >> n) as i32),
             },
             Inc | Dec | Neg | Pop => {
-                to = s.place(i, 0).filter(|&p| p != CELL);
+                to = s.place(i, 0).filter(|&p| p < CELL);
                 match i.mnemonic() {
                     Inc => range(al + 1, ah + 1),
                     Dec => range(al - 1, ah - 1),
@@ -410,6 +458,9 @@ impl Ranges<'_> {
         }
         if let Some(to) = to.filter(|_| written) {
             s.vals[to] = new;
+        }
+        if let Some((r, new)) = byte {
+            s.vals[LOW + r] = new;
         }
         if i.rflags_modified() != 0 {
             s.flags = compared;
