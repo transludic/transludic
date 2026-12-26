@@ -432,6 +432,8 @@ pub struct Effect {
     pub light_updated: u32,
     pub current_material: [u32; 17],
     pub material_updated: bool,
+    /// The raw value image (values.rs `RawLayout`), worked out at the first SetRawValue.
+    pub raw_layout: std::sync::OnceLock<std::sync::Arc<super::values::RawLayout>>,
 }
 
 struct Reader<'a> {
@@ -1071,10 +1073,10 @@ impl Effect {
                 .as_ref()
                 .and_then(|full| self.names.get(&format!("{full}.{name}")).copied()),
         };
-        // Below a parameter that has a full name only the table answers (an array's elements
-        // carry the array's own name, which isn't a parameter of it).
+        // Below an array only the table answers (its elements carry the array's own name, which
+        // isn't a parameter of it).
         if exact.is_some()
-            || parent.is_some_and(|q| self.params.get(q).is_some_and(|x| x.full_name.is_some()))
+            || parent.is_some_and(|q| self.params.get(q).is_some_and(|x| x.element_count != 0))
         {
             return exact;
         }

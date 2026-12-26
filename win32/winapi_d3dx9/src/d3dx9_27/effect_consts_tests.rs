@@ -165,25 +165,3 @@ fn set_raw_value_transposes_matrices() {
     ];
     assert_eq!(regs[68..96], fl(&rest)[..]);
 }
-
-/// An offset past the named parameter's end, inside the next one: Microsoft's d3dx9_27 answers
-/// S_OK and changes no parameter ("SetRawValue(w,56,8)" and "(w,72,16)": GetValue of w, sm,
-/// cb, rb and st as before); ours writes nothing either.
-#[test]
-fn set_raw_value_offset_past_the_parameter() {
-    let mut e = effect();
-    set_all(&mut e);
-    let before: Vec<Vec<f32>> = ["w", "sm", "cb", "rb", "st"]
-        .iter()
-        .map(|n| value(&e, n))
-        .collect();
-    raw(&mut e, "w", 1001, 56, 8);
-    raw(&mut e, "w", 1001, 72, 16);
-    let after: Vec<Vec<f32>> = ["w", "sm", "cb", "rb", "st"]
-        .iter()
-        .map(|n| value(&e, n))
-        .collect();
-    assert_eq!(after, before);
-    let w = p(&e, "w");
-    assert_eq!(e.raw_room(w, 56, 8).unwrap(), (0, None));
-}

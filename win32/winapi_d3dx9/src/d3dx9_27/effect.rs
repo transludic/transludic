@@ -2320,12 +2320,12 @@ pub mod ID3DXEffect {
             return D3DERR_INVALIDCALL;
         }
         // Microsoft's d3dx9_27 writes past the parameter's end on into the values after it
-        // (set_raw_value; tools/wineprobe/d3dx9_effect_raw_names.ms-d3dx9_27.txt): only an unknown
-        // parameter, an object or a typed struct is refused before the read. Data past the
-        // guest memory faults (guest::bad_pointer), all `bytes` of it as Microsoft reads them,
-        // when any byte lands; only those (raw_room) are copied, never a guest-sized buffer.
-        // When none lands (an offset past the parameter), nothing is read: S_OK whatever
-        // `data` is (whether Microsoft reads it then isn't probed).
+        // (set_raw_value; effect_order_rows_data.rs): only an unknown parameter, an object or a
+        // typed struct is refused before the read. Data past the guest memory faults
+        // (guest::bad_pointer), all `bytes` of it as Microsoft reads them, when any byte lands;
+        // only those (raw_room) are copied, never a guest-sized buffer. When none lands (a write
+        // of no bytes), nothing is read: S_OK whatever `data` is (whether Microsoft reads it then
+        // isn't probed).
         let (room, stop) = match on_param(ctx, this, parameter, |fx, p| {
             fx.raw_room(p, byte_offset, bytes as usize)
         }) {
@@ -2339,7 +2339,7 @@ pub mod ID3DXEffect {
         if stop.is_some() {
             crate::faked::faked!(
                 "d3dx9",
-                "ID3DXEffect::SetRawValue past the end of the effect's values: the rest dropped (Microsoft writes on past its storage)"
+                "ID3DXEffect::SetRawValue past the end of the effect's values: the rest dropped (Microsoft answers S_OK, its probe died in the next call)"
             );
         }
         let src = if room == 0 {

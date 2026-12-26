@@ -465,17 +465,30 @@ impl Effect {
         Ok(self.at(p, 0))
     }
 
-    /// The leaves of the effect's raw value image in Microsoft's d3dx9_27 order, each with the
-    /// 16-byte slots it takes. SetRawValue and its GetValue read-back treat the effect's values as
-    /// the image of the constant registers (tools/wineprobe/d3dx9_effect_raw_names.ms-d3dx9_27.txt,
-    /// d3dx9_effect_raw_order and d3dx9_effect_consts, issues 976 and 1238):
-    /// - the top-level parameters in three groups, each in declaration order: matrices, then
-    ///   scalars and vectors (and arrays of them), then structs (and arrays of them);
+    /// The effect's raw value image (`RawLayout`), worked out on first use and kept: an effect's
+    /// parameters don't change after it is parsed.
+    fn raw_layout(&self) -> std::sync::Arc<RawLayout> {
+        self.raw_layout
+            .get_or_init(|| std::sync::Arc::new(self.build_raw_layout()))
+            .clone()
+    }
+
+    /// The raw value image in Microsoft's d3dx9_27 order. SetRawValue and its GetValue read-back
+    /// treat the effect's values as the image of the constant registers (the recordings of
+    /// effect_order_rows_data.rs, issues 976 and 1238):
+    /// - the top-level parameters in three groups, each in declaration order: matrices (the
+    ///   order of m44, m33, r33, m22 and m43 is the declaration order), then scalars and vectors
+    ///   (and arrays of them), then structs (and arrays of them);
     /// - a struct's members and an array's elements in order;
-    /// - a scalar or vector (each array element) takes one slot, a matrix four (one per column,
-    ///   whatever its size, as float2x2 in a struct shows), `m[r][c]` at float `4 * c + r`.
-    /// Objects are not in the image (where Microsoft puts them isn't recorded).
-    fn raw_image(&self) -> Vec<RawLeaf> {
+    /// - a scalar or vector (each array element) takes one 16-byte slot, a matrix four, one per
+    ///   column whatever its size (float3x3, float2x2 and float4x3 at the top level, float2x2,
+    ///   float3x2 and float4x4 in structs), `m[r][c]` at float `4 * c + r` of the slots;
+    /// - an object (texture, sampler, string) takes none: the vectors around it follow one
+    ///   another.
+    /// The image has no bound per parameter: an offset beyond a parameter's own size goes on into
+    /// the slots after it. Where it ends isn't recorded: a write past its last slot returned S_OK
+    /// with nothing visible changed, and the probe's next call ended the process (exit 5).
+    fn build_raw_layout(&self) -> RawLayout {
         let mut tops: Vec<usize> = self
             .top
             .iter()
@@ -487,17 +500,28 @@ impl Effect {
             Some(PC_STRUCT) => 2,
             _ => 1,
         });
-        let mut image = Vec::new();
-        let mut slot = 0usize;
-        let mut stack: Vec<usize> = Vec::new();
+        let mut layout = RawLayout {
+            leaves: Vec::new(),
+            slots: 0,
+            spans: vec![None; self.params.len()],
+        };
+        // (parameter, its members already pushed, the slot it began at)
+        let mut stack: Vec<(usize, bool, usize)> = Vec::new();
         for top in tops {
-            stack.push(top);
-            while let Some(l) = stack.pop() {
+            stack.push((top, false, layout.slots));
+            while let Some((l, entered, first)) = stack.pop() {
                 let Some(y) = self.params.get(l) else {
                     continue;
                 };
+                if entered {
+                    if let Some(span) = layout.spans.get_mut(l) {
+                        *span = Some((first, layout.slots));
+                    }
+                    continue;
+                }
                 if !y.members.is_empty() {
-                    stack.extend(y.members.iter().rev());
+                    stack.push((l, true, layout.slots));
+                    stack.extend(y.members.iter().rev().map(|&m| (m, false, 0)));
                     continue;
                 }
                 let slots = match y.class {
@@ -505,25 +529,25 @@ impl Effect {
                     PC_SCALAR | PC_VECTOR => 1,
                     _ => continue,
                 };
-                image.push(RawLeaf { leaf: l, slot });
-                slot = slot.saturating_add(slots);
+                let first = layout.slots;
+                layout.slots = first.saturating_add(slots);
+                layout.leaves.push(RawLeaf {
+                    leaf: l,
+                    slot: first,
+                    slots,
+                });
+                if let Some(span) = layout.spans.get_mut(l) {
+                    *span = Some((first, layout.slots));
+                }
             }
         }
-        image.push(RawLeaf {
-            leaf: usize::MAX,
-            slot,
-        });
-        image
+        layout
     }
 
     /// Where SetRawValue's bytes `offset..offset + len` of parameter `p` land in the raw value
-    /// image (`raw_image`): from `offset` bytes into the image at `p`'s first leaf, as far as the
-    /// image goes. An offset past the end of `p`'s own slots changes nothing (S_OK):
-    /// "SetRawValue(w,56,8)" and "(w,72,16)" on a 48-byte w, "(v3,40,8)" on a float3[2] of 32
-    /// bytes in slots, where an offset equal to the size writes on into the next parameter
-    /// ("(v3,32,8)"; unrecorded for a member handle, whose own size is used).
-    /// An object or a typed struct: D3DERR_INVALIDCALL.
-    fn raw_place(&self, p: usize, offset: u32, len: usize) -> R<RawPlace> {
+    /// image (`build_raw_layout`): from `offset` bytes into the image at `p`'s first slot, as far
+    /// as the image goes. An object or a typed struct: D3DERR_INVALIDCALL.
+    fn raw_place(&self, layout: &RawLayout, p: usize, offset: u32, len: usize) -> R<RawPlace> {
         let Some(q) = self.params.get(p) else {
             return Err(Fail::InvalidCall);
         };
@@ -531,102 +555,89 @@ impl Effect {
             crate::faked::faked!(
                 kind: "differs",
                 "d3dx9",
-                "ID3DXEffect::SetRawValue of an object or typed struct: D3DERR_INVALIDCALL (Wine: E_NOTIMPL; Microsoft unrecorded)"
+                "ID3DXEffect::SetRawValue of an object or typed struct: D3DERR_INVALIDCALL (Wine: E_NOTIMPL; Microsoft answers S_OK and overwrites the object's storage)"
             );
             return Err(Fail::InvalidCall);
         }
-        let image = self.raw_image();
-        let end = image.last().map_or(0, |l| l.slot).saturating_mul(16);
-        // p's leaves are the image's run from its first leaf to the first leaf after them.
-        let mut leaves: Vec<usize> = Vec::new();
-        let mut stack = vec![p];
-        while let Some(l) = stack.pop() {
-            match self.params.get(l) {
-                Some(y) if !y.members.is_empty() => stack.extend(y.members.iter().rev()),
-                Some(_) => leaves.push(l),
-                None => {}
-            }
-        }
-        leaves.sort_unstable();
-        let mut in_image = image
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| leaves.binary_search(&r.leaf).is_ok());
-        let first = in_image.next();
-        let count = first.map_or(0, |_| in_image.count().saturating_add(1));
-        let none = |start: usize| RawPlace {
-            image: Vec::new(),
-            start,
+        let none = RawPlace {
+            start: 0,
             landed: 0,
             stop: None,
+            own: false,
         };
-        let Some((at, f)) = first else {
-            return Ok(none(0));
+        let Some((first, _)) = layout.spans.get(p).copied().flatten() else {
+            // A parameter that isn't in the image (an annotation): written into its own values.
+            let slots: usize = match q.class {
+                PC_MATRIX_ROWS | PC_MATRIX_COLUMNS => 4,
+                PC_SCALAR | PC_VECTOR => 1,
+                _ => return Ok(none),
+            };
+            let landed = len.min(slots.wrapping_shl(4).saturating_sub(offset as usize));
+            return Ok(RawPlace {
+                start: offset as usize,
+                landed,
+                stop: None,
+                own: true,
+            });
         };
-        let size = image
-            .get(at.saturating_add(count))
-            .map_or(0, |next| next.slot.saturating_sub(f.slot))
-            .saturating_mul(16);
-        let start = f.slot.saturating_mul(16).saturating_add(offset as usize);
-        if offset as usize > size || len == 0 {
-            return Ok(none(start));
+        let start = first.wrapping_shl(4).saturating_add(offset as usize);
+        let end = layout.slots.wrapping_shl(4);
+        if len == 0 {
+            return Ok(none);
         }
         let landed = len.min(end.saturating_sub(start));
         Ok(RawPlace {
-            image,
             start,
             landed,
             stop: (landed < len).then_some(RawStop::End),
+            own: false,
         })
     }
 
     /// How many of SetRawValue's `len` bytes at `offset` of `p` land (see `raw_place`), and why
     /// the rest don't: the caller reads no more than that from the guest.
     pub fn raw_room(&self, p: usize, offset: u32, len: usize) -> R<(usize, Option<RawStop>)> {
-        self.raw_place(p, offset, len).map(|w| (w.landed, w.stop))
+        let layout = self.raw_layout();
+        self.raw_place(&layout, p, offset, len)
+            .map(|w| (w.landed, w.stop))
     }
 
     /// SetRawValue: `data` written into the raw value image at `offset` bytes into `p` (see
-    /// `raw_image` for what lands where; the slots' padding bytes are dropped). Bytes past the
-    /// image's end are dropped too; the caller logs that (`raw_room`).
+    /// `build_raw_layout` for what lands where; the slots' padding bytes are dropped). Bytes past
+    /// the image's end are dropped too; the caller logs that (`raw_room`).
     pub fn set_raw_value(&mut self, p: usize, data: &[u8], offset: u32) -> R<()> {
-        let place = self.raw_place(p, offset, data.len())?;
+        let layout = self.raw_layout();
+        let place = self.raw_place(&layout, p, offset, data.len())?;
+        if place.own {
+            let chunk = data.get(..place.landed).unwrap_or_default();
+            self.write_raw_leaf(p, place.start, chunk);
+            self.set_dirty(p);
+            return Ok(());
+        }
         let mut touched: Vec<usize> = Vec::new();
-        for (i, &b) in data.iter().take(place.landed).enumerate() {
-            let at = place.start.saturating_add(i);
-            // The last image entry is the end marker, never a leaf.
-            let idx = place
-                .image
-                .partition_point(|r| r.slot.saturating_mul(16) <= at)
-                .saturating_sub(1);
-            let Some(r) = place.image.get(idx).filter(|r| r.leaf != usize::MAX) else {
-                continue;
+        // The leaf the first byte is in, then each leaf after it in turn: one search, then a walk.
+        let mut next = layout
+            .leaves
+            .partition_point(|r| r.slot.saturating_add(r.slots).wrapping_shl(4) <= place.start);
+        let (mut at, mut done) = (place.start, 0usize);
+        while done < place.landed {
+            let Some(r) = layout.leaves.get(next) else {
+                break;
             };
-            let Some(q) = self.params.get(r.leaf) else {
-                continue;
-            };
-            let rel = at.saturating_sub(r.slot.saturating_mul(16));
-            // The float of the leaf's slots this byte is in, and the leaf's own float for it.
-            let (float, byte) = (rel >> 2, rel & 3);
-            let own = match q.class {
-                PC_MATRIX_ROWS | PC_MATRIX_COLUMNS => {
-                    let (col, row) = (float >> 2, float & 3);
-                    (col < q.columns as usize && row < q.rows as usize)
-                        .then(|| row.saturating_mul(q.columns as usize).saturating_add(col))
-                }
-                _ => (float < (q.bytes as usize) >> 2).then_some(float),
-            };
-            let Some(own) = own else { continue };
-            let off = q
-                .data
-                .saturating_add(own.saturating_mul(4))
-                .saturating_add(byte);
-            if let Some(v) = self.values.get_mut(off) {
-                *v = b;
-            }
-            if touched.last() != Some(&r.leaf) {
+            let rel = at.saturating_sub(r.slot.wrapping_shl(4));
+            let n = r
+                .slots
+                .wrapping_shl(4)
+                .saturating_sub(rel)
+                .min(place.landed.saturating_sub(done));
+            let from = done.min(data.len());
+            let chunk = data.get(from..from.saturating_add(n)).unwrap_or_default();
+            if self.write_raw_leaf(r.leaf, rel, chunk) {
                 touched.push(r.leaf);
             }
+            at = at.saturating_add(n);
+            done = done.saturating_add(n);
+            next = next.saturating_add(1);
         }
         if touched.is_empty() {
             self.set_dirty(p);
@@ -636,27 +647,71 @@ impl Effect {
         }
         Ok(())
     }
+
+    /// `bytes` into the slots of `leaf` from byte `rel` of them; whether any byte reached the
+    /// leaf's own values (a float of the slots a smaller matrix or vector doesn't have is dropped).
+    fn write_raw_leaf(&mut self, leaf: usize, rel: usize, bytes: &[u8]) -> bool {
+        let Some(q) = self.params.get(leaf) else {
+            return false;
+        };
+        let (class, rows, columns, size, data) = (q.class, q.rows, q.columns, q.bytes, q.data);
+        let mut any = false;
+        for (i, &b) in bytes.iter().enumerate() {
+            let at = rel.saturating_add(i);
+            // The float of the leaf's slots this byte is in, and the leaf's own float for it.
+            let (float, byte) = (at >> 2, at & 3);
+            let own = match class {
+                PC_MATRIX_ROWS | PC_MATRIX_COLUMNS => {
+                    let (col, row) = (float >> 2, float & 3);
+                    (col < columns as usize && row < rows as usize)
+                        .then(|| row.saturating_mul(columns as usize).saturating_add(col))
+                }
+                _ => (float < (size as usize) >> 2).then_some(float),
+            };
+            let Some(own) = own else { continue };
+            let off = data
+                .saturating_add(own.saturating_mul(4))
+                .saturating_add(byte);
+            if let Some(v) = self.values.get_mut(off) {
+                *v = b;
+                any = true;
+            }
+        }
+        any
+    }
 }
 
 /// Why SetRawValue's bytes didn't all land (`Effect::raw_room`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RawStop {
-    /// Past the last slot of the raw value image. Microsoft's would write on past its storage.
+    /// Past the last slot of the raw value image: dropped here, where Microsoft's d3dx9_27
+    /// answered S_OK with nothing visible changed and then ended the probe in its next call.
     End,
 }
 
-/// One leaf of the raw value image: the leaf's parameter and its first 16-byte slot (the last
-/// entry has no leaf, `usize::MAX`: the slot after the last).
+/// The raw value image of an effect (`Effect::build_raw_layout`): its leaves in image order, the
+/// slots in all, and for each parameter the slots it covers (first, one past the last), None for
+/// one not in the image.
+#[derive(Clone, Debug, Default)]
+pub struct RawLayout {
+    leaves: Vec<RawLeaf>,
+    slots: usize,
+    spans: Vec<Option<(usize, usize)>>,
+}
+
+/// One leaf of the raw value image: the leaf's parameter, its first 16-byte slot and how many it takes.
+#[derive(Clone, Debug)]
 struct RawLeaf {
     leaf: usize,
     slot: usize,
+    slots: usize,
 }
 
 /// Where SetRawValue's bytes land (`Effect::raw_place`): `landed` of them from byte `start` of
-/// the image (`image` is empty when none do).
+/// the image, or of the parameter's own slots when `own` (a parameter outside the image).
 struct RawPlace {
-    image: Vec<RawLeaf>,
     start: usize,
     landed: usize,
     stop: Option<RawStop>,
+    own: bool,
 }

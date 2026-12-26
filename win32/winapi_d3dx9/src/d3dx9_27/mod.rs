@@ -45,6 +45,10 @@ mod effect_consts_test_data;
 #[cfg(test)]
 mod effect_consts_tests;
 #[cfg(test)]
+mod effect_image2_test_data;
+#[cfg(test)]
+mod effect_image2_tests;
+#[cfg(test)]
 mod effect_image_tests;
 #[cfg(test)]
 mod effect_misc_test_data;
@@ -56,6 +60,10 @@ mod effect_mixed_rows_data;
 mod effect_mixed_test_data;
 #[cfg(test)]
 mod effect_names_tests;
+#[cfg(test)]
+mod effect_order_rows_data;
+#[cfg(test)]
+mod effect_order_rows_tests;
 #[cfg(test)]
 mod effect_pres_tests;
 #[cfg(test)]
@@ -298,12 +306,14 @@ pub(super) fn query(
         ctx.memory.write::<u32>(out, this);
         return S_OK;
     }
-    if let Some(r) = crate::guest::bytes(&ctx.memory, riid, 16) {
-        log::warn!(
-            "d3dx: QueryInterface {}: E_NOINTERFACE",
-            crate::faked::guid_text(&<[u8; 16]>::try_from(r).unwrap_or_default())
-        );
-    }
+    // The object's own interface names the refusal in the registry (iids.rs spells "IID_ID3DXFont").
+    let own = iids.first().and_then(crate::faked::guid_name);
+    crate::faked::qi_refused(
+        &ctx.memory,
+        "d3dx9",
+        own.map_or("d3dx9 object", |n| n.trim_start_matches("IID_")),
+        riid,
+    );
     if null_on_miss {
         ctx.memory.write::<u32>(out, 0);
     }
@@ -1626,15 +1636,15 @@ pub mod ID3DXEffectCompiler {
                 // The game dereferences the buffer without checking: hand it the source, as
                 // before, which D3DXCreateEffect then fails to find compiled.
                 if effect != 0 {
+                    let buf = match new_buffer(ctx, &source) {
+                        Ok(b) => b,
+                        Err(hr) => return hr,
+                    };
                     PASSED_THROUGH
                         .lock()
                         .unwrap()
                         .get_or_insert_with(Default::default)
                         .insert(store::fnv64(&source, store::FNV_SEED));
-                    let buf = match new_buffer(ctx, &source) {
-                        Ok(b) => b,
-                        Err(hr) => return hr,
-                    };
                     ctx.memory.write::<u32>(effect, buf);
                 }
                 S_OK
