@@ -271,6 +271,38 @@ fn with_params<R>(f: impl FnOnce(&mut SysParams) -> R) -> R {
     f(sp)
 }
 
+/// SPI_GETFLATMENU's value (uxtheme's GetThemeSysBool answers with it).
+pub fn flat_menus() -> bool {
+    const SPI_GETFLATMENU: u32 = 0x1022;
+    bool_flag_slot(SPI_GETFLATMENU)
+        .and_then(|(slot, _)| with_params(|sp| sp.bool_flags.get(slot).copied()))
+        .unwrap_or(false)
+}
+
+/// The fonts of SPI_GETNONCLIENTMETRICS, and SPI_GETICONTITLELOGFONT's.
+pub enum SystemFont {
+    Caption,
+    SmallCaption,
+    Menu,
+    Status,
+    MessageBox,
+    IconTitle,
+}
+
+/// Writes a system font as it is now, a program's changes included, as a LOGFONTW; false for a
+/// bad pointer (uxtheme's GetThemeSysFont).
+pub fn write_system_font(ctx: &mut Context, font: SystemFont, plf: u32) -> bool {
+    let logfont = with_params(|sp| match font {
+        SystemFont::Caption => sp.ncm.caption_font.clone(),
+        SystemFont::SmallCaption => sp.ncm.sm_caption_font.clone(),
+        SystemFont::Menu => sp.ncm.menu_font.clone(),
+        SystemFont::Status => sp.ncm.status_font.clone(),
+        SystemFont::MessageBox => sp.ncm.message_font.clone(),
+        SystemFont::IconTitle => sp.icon_font.clone(),
+    });
+    logfont.write(&mut ctx.memory, plf, true)
+}
+
 /// Primary monitor's work area (SPI_GETWORKAREA and GetMonitorInfo rcWork).
 pub(super) fn work_area() -> RECT {
     with_params(|sp| {

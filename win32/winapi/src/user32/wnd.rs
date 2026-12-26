@@ -1583,6 +1583,31 @@ fn free_window(ctx: &mut Context, hwnd: u32, depth: u32) {
     }
 }
 
+/// What `add_destroy_hook` registered.
+static DESTROY_HOOKS: std::sync::Mutex<Vec<fn(u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers a function to be called with the handle of every window that has been destroyed, for
+/// what other DLLs keep per window. One registered twice is called once. It gets no Context: it
+/// can't call the program.
+pub fn add_destroy_hook(hook: fn(u32)) {
+    let mut hooks = DESTROY_HOOKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !hooks.iter().any(|h| *h as usize == hook as usize) {
+        hooks.push(hook);
+    }
+}
+
+fn run_destroy_hooks(hwnd: u32) {
+    let hooks = DESTROY_HOOKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    for hook in hooks {
+        hook(hwnd);
+    }
+}
+
 /// Forget `hwnd`: its menu (for a window that isn't a child), properties, text, capture and
 /// focus, and the window itself.
 fn forget_window(ctx: &mut Context, hwnd: u32) {
@@ -1629,6 +1654,7 @@ fn forget_window(ctx: &mut Context, hwnd: u32) {
     super::mfc::forget_scroll_bars(hwnd);
     super::dialog::forget(hwnd);
     super::message::drop_window_messages(hwnd);
+    run_destroy_hooks(hwnd);
     host_window_gone(ctx, hwnd);
 }
 
