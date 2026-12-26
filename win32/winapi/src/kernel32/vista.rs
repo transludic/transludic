@@ -2353,15 +2353,21 @@ pub fn UnmapViewOfFile(ctx: &mut Context, lpBaseAddress: u32) -> bool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|&(v, _, _)| v != addr);
-        let backing = {
+        let gone: Vec<ViewBacking> = {
             let mut backings = VIEW_BACKINGS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let i = backings.iter().position(|b| b.view_addr == addr);
-            i.map(|i| backings.swap_remove(i))
+            let (gone, kept) = std::mem::take(&mut *backings)
+                .into_iter()
+                .partition(|b| b.view_addr == addr);
+            *backings = kept;
+            gone
         };
         // Microsoft, UnmapViewOfFile: modified pages are written "lazily" after the unmapping.
-        if backing.is_some_and(|b| b.writable && view_changed(&ctx.memory, &b)) {
+        if gone
+            .iter()
+            .any(|b| b.writable && view_changed(&ctx.memory, b))
+        {
             crate::faked::faked!(
                 kind: "differs",
                 "kernel32",
@@ -2468,7 +2474,9 @@ fn flush_file_view_range(
             };
             file.seek(SeekFrom::Start(file_pos.saturating_add(from as u64)))?;
             file.write_all(new)?;
-            old.copy_from_slice(new);
+            for (old, &new) in old.iter_mut().zip(new) {
+                *old = new;
+            }
         }
         file.flush()
     };

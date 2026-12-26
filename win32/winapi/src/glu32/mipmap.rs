@@ -181,12 +181,12 @@ impl Image {
             for (y, down) in lines {
                 let start = y.checked_mul(row)?;
                 let line = self.bytes.get(start..start.checked_add(row)?)?;
-                for (sum, texels) in sums.chunks_exact_mut(n).zip(&across) {
+                let new_texels = across.iter().flat_map(|t| (0..n).map(move |c| (c, t)));
+                for (sum, (component, texels)) in sums.iter_mut().zip(new_texels) {
                     for &(x, weight) in texels {
-                        let old = line.iter().skip(x.saturating_mul(n));
-                        for (s, &c) in sum.iter_mut().zip(old) {
-                            *s += f32::from(c) * weight * down;
-                        }
+                        let at = x.saturating_mul(n).saturating_add(component);
+                        let old = line.get(at).copied().unwrap_or(0);
+                        *sum += f32::from(old) * weight * down;
                     }
                 }
             }

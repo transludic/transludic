@@ -303,7 +303,7 @@ fn flush_writes_only_what_the_view_changed() {
             );
             poke(&mut ctx, a + 20, b"C");
             assert!(FlushViewOfFile(&mut ctx, a, 0));
-            want[10..15].copy_from_slice(b"WRITE");
+            want.splice(10..15, *b"WRITE");
             want[20] = b'C';
             assert_eq!(std::fs::read(&host).unwrap(), want, "after WriteFile");
 
