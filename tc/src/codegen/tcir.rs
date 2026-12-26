@@ -1538,7 +1538,13 @@ impl CodeGen<'_> {
             plan.words = Some(marks.words);
             plan.frames = Some(marks.frames);
             plan.direction = marks.direction;
+            // H351: preserve single-region `direct_ret_pop` entries computed by `Indirect::new`
+            // alongside `marks.bodies.ret_pop` instead of overwriting the map.
+            let prev_ret_pop = std::mem::take(&mut plan.bodies.ret_pop);
             plan.bodies = marks.bodies;
+            for (pc, n) in prev_ret_pop {
+                plan.bodies.ret_pop.entry(pc).or_insert(n);
+            }
             if let Some(kept) = kept {
                 for entries in plan.bodies.owners.values_mut() {
                     entries.retain(|pc, _| kept.keeps(*pc));

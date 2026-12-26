@@ -3295,7 +3295,7 @@ impl Walk<'_> {
             EXIT_RET
                 if !self
                     .pops
-                    .is_some_and(|p| matches!(p.sum, pops::Sum::Moved(_)))
+                    .is_some_and(|p| !p.doubt && matches!(p.sum, pops::Sum::Moved(_)))
                     && (self.intra_ret.get(bi).copied().unwrap_or(false)
                         || !Self::own_return(x, ops, vals)) =>
             {
@@ -3466,8 +3466,9 @@ impl Walk<'_> {
                     Some(Av::Unknown(_) | Av::Stack(_) | Av::Was(..))
                         if regs[ESP].why().is_some() =>
                     {
-                        // The function's equations place it.
-                        if let Some(pops::Sum::Own(n)) = self.pops.filter(|_| placed).map(|p| p.sum)
+                        // The function's equations place it (only when equations did not conflict).
+                        if let Some(pops::Sum::Own(n)) =
+                            self.pops.filter(|p| placed && !p.doubt).map(|p| p.sum)
                         {
                             out.counts.rets_own += 1;
                             regs[ESP] = Av::Entry(ESP as u8, n.wrapping_add(4));

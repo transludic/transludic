@@ -3731,3 +3731,30 @@ fn h303_seh_epilog_keeps_x87_return_depth() {
         "H273: real push target; ret must still lose x87 depth"
     );
 }
+
+/// H351: when `facts_pops` sets `doubt = true` (conflicting stack equations), `facts.rs` must not
+/// trust `pops::Sum::Own` or `pops::Sum::Moved` for return cleanup or x87 depth.
+#[test]
+fn h351_doubt_blocks_trusting_pops_sum() {
+    // Two paths into `ret` after an unknown indirect call disagree on stack adjustment (0 vs +4),
+    // forcing `facts_pops` to set `doubt = true`.
+    let conflicted: Body = |a| {
+        let mut join = a.create_label();
+        a.call(eax)?;
+        a.test(ecx, ecx)?;
+        a.jz(join)?;
+        a.add(esp, 4)?;
+        a.set_label(&mut join)?;
+        a.ret()
+    };
+    let r = region(F, conflicted);
+    let opt = Options {
+        pops: true,
+        ..PRIVATE
+    };
+    let got = facts(&[r], opt);
+    assert!(
+        !matches!(got.funcs[&F].sum.cleanup, Cleanup::Known(_)),
+        "H351: conflicting stack equations (doubt) must not produce Cleanup::Known"
+    );
+}

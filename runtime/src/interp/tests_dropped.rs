@@ -1158,3 +1158,63 @@ fn h349_h350_jump_depth_esp_builtins_nonreturning_calls_and_fibers() {
 
     remove_code_range(0x10000, 0x11000);
 }
+
+/// H302 + H351: interpreter `Flow::Jump` caches in-range targets in `d.stay` and checks
+/// `is_return_from_x86` on a `d.stay` miss: executing an indirect `jmp eax` first to a normal
+/// in-range code target (populating `d.stay`) and then to `RETURN_FROM_X86_ADDR32` and a
+/// `return_from_x86` block slot must miss `d.stay` and return each callback marker cleanly.
+#[test]
+fn h302_interp_flow_jump_checks_callback_marker_after_stay_miss() {
+    let _serial = serial();
+    const JMP_SITE: u32 = 0x10900;
+    const NORMAL_DST: u32 = 0x10910;
+    const CUSTOM_MARKER: u32 = 0x00ff_ffd0;
+    const CALLER_RET: u32 = 0x0003_2222;
+
+    let mut memory = Memory::leak_new(1 << 20);
+    // JMP_SITE: jmp eax (FF E0)
+    memory[JMP_SITE..][..2].copy_from_slice(&[0xff, 0xe0]);
+    // NORMAL_DST: mov edx, 0x55; ret
+    memory[NORMAL_DST..][..6].copy_from_slice(&[0xba, 0x55, 0x00, 0x00, 0x00, 0xc3]);
+
+    static BLOCKS: &[(u32, crate::ContFn)] = &[
+        (
+            crate::RETURN_FROM_X86_ADDR32,
+            Context::return_from_x86 as crate::ContFn,
+        ),
+        (CUSTOM_MARKER, Context::return_from_x86 as crate::ContFn),
+    ];
+
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        memory,
+        crate::CodeMap::made(BLOCKS),
+        crate::CodeMap::EMPTY,
+    );
+    add_code_range(0x10000, 0x11000, true);
+
+    // First run: jmp eax -> NORMAL_DST (stays in interpreter, populates `d.stay` cache slot).
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.push32(CALLER_RET);
+    ctx.cpu.regs.eax = NORMAL_DST;
+    ctx.cpu.regs.edx = 0;
+    let r = run(&mut ctx, JMP_SITE);
+    assert_eq!(r, CALLER_RET);
+    assert_eq!(ctx.cpu.regs.edx, 0x55);
+
+    // Second and third runs: same `jmp eax` instruction now targets callback markers; must miss
+    // `d.stay`, hit `is_return_from_x86`, and return the marker cleanly without panicking.
+    for marker in [crate::RETURN_FROM_X86_ADDR32, CUSTOM_MARKER] {
+        ctx.cpu.regs.esp = 0x80000;
+        ctx.cpu.regs.eax = marker;
+        let r = run(&mut ctx, JMP_SITE);
+        assert_eq!(
+            r, marker,
+            "H302: interpreter Flow::Jump must return callback marker {marker:#x} on d.stay miss"
+        );
+    }
+
+    remove_code_range(0x10000, 0x11000);
+}
