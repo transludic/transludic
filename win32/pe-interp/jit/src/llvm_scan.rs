@@ -4,6 +4,7 @@ use super::*;
 
 #[path = "llvm_bounded_copy.rs"]
 mod bounded;
+pub use bounded::back_edges as bounded_copy_back_edges;
 #[path = "llvm_strcmp.rs"]
 mod strcmp;
 

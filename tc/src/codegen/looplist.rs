@@ -455,7 +455,15 @@ pub(super) fn line(
     module: &crate::Module,
 ) -> String {
     let code = func::pieces(f, blocks);
-    let back = jumps_back(&code, part);
+    let mut back = jumps_back(&code, part);
+    // R30: a bounded-copy prefix (llvm_bounded_copy.rs) starting in a middle block advances by at
+    // least one group before jumping straight back to the loop head; list that jump back next to
+    // the loop's own back edges when the head is a barrier-free loop.
+    for (from, head) in crate::llvm::bounded_copy_back_edges(r) {
+        if loops.get(&head).is_some_and(|l| !l.barrier) {
+            back.entry(head).or_default().insert(from);
+        }
+    }
     let reps = reps(f, blocks);
     let mut steps: Option<Steps> = None;
     let mut waits = super::waits::Waits::new(module, f, part, blocks);

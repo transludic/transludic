@@ -331,3 +331,152 @@ fn rep_bulk_short_loops_are_marked_rep_short_and_bounded() {
         "RepLoop token must only carry :rep-short: {line}"
     );
 }
+
+/// R30: a loop of two ways round whose bounded-copy prefix (`llvm_bounded_copy.rs`) starts in the
+/// middle block (`head -> read -> [escape ->] write -> head`) has a second jump back to `head`
+/// from `read` (after advancing by at least one group). `looplist::line` must list `read`'s PC
+/// beside `write`'s PC on `head`'s entry in `loops.txt`, while `web/ir_loops.py` still refuses
+/// any unlisted back edge.
+#[test]
+fn r30_bounded_copy_lists_middle_block_back_edge() {
+    use iced_x86::code_asm::*;
+    const BASE: u32 = 0x1000;
+    const D: i32 = 0x10_0000;
+    let mut a = CodeAssembler::new(32).unwrap();
+    let mut head = a.create_label();
+    let mut read = a.create_label();
+    let mut write = a.create_label();
+    let mut done = a.create_label();
+    // head: if (ecx >= [ebp+D+24]) goto done;
+    a.set_label(&mut head).unwrap();
+    a.cmp(ecx, dword_ptr(ebp + (D + 24))).unwrap();
+    a.jae(done).unwrap();
+    // read (middle block): load *cursor, inc cursor, load byte, inc ecx, branch to write or escape
+    a.set_label(&mut read).unwrap();
+    a.mov(edx, dword_ptr(ebp + (D - 8))).unwrap();
+    a.inc(dword_ptr(ebp + (D - 8))).unwrap();
+    a.mov(dl, byte_ptr(edx)).unwrap();
+    a.inc(ecx).unwrap();
+    a.cmp(dl, 0x0a).unwrap();
+    a.jne(write).unwrap();
+    // escape arm (second way round): store CR, advance eax/edi, fall into write
+    a.mov(byte_ptr(eax), 0x0d).unwrap();
+    a.inc(eax).unwrap();
+    a.inc(edi).unwrap();
+    // write: reload spill, store byte, advance eax/edi, if (edi < 64) goto head
+    a.set_label(&mut write).unwrap();
+    a.mov(ebx, dword_ptr(ebp + (D - 40))).unwrap();
+    a.mov(byte_ptr(eax), dl).unwrap();
+    a.inc(eax).unwrap();
+    a.inc(edi).unwrap();
+    a.cmp(edi, 64).unwrap();
+    a.jl(head).unwrap();
+    a.set_label(&mut done).unwrap();
+    a.test(ebx, ebx).unwrap();
+    a.ret().unwrap();
+    let res = a
+        .assemble_options(
+            BASE as u64,
+            iced_x86::BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
+        )
+        .unwrap();
+    let head_pc = res.label_ip(&head).unwrap() as u32;
+    let read_pc = res.label_ip(&read).unwrap() as u32;
+    let write_pc = res.label_ip(&write).unwrap() as u32;
+    let done_pc = res.label_ip(&done).unwrap() as u32;
+    let code = res.inner.code_buffer;
+    let end_pc = BASE + code.len() as u32;
+
+    // Split into basic blocks matching discovery's block boundaries.
+    let escape_pc = {
+        let mut d = iced_x86::Decoder::with_ip(32, &code, BASE as u64, 0);
+        let mut esc = 0u32;
+        while d.can_decode() {
+            let i = d.decode();
+            if i.ip32() >= read_pc
+                && i.ip32() < write_pc
+                && i.flow_control() == iced_x86::FlowControl::ConditionalBranch
+            {
+                esc = i.next_ip32();
+                break;
+            }
+        }
+        esc
+    };
+    assert!(head_pc < read_pc && read_pc < escape_pc && escape_pc < write_pc && write_pc < done_pc);
+
+    let (state, blocks) = program(
+        &[(BASE, code)],
+        &[
+            (head_pc, read_pc),
+            (read_pc, escape_pc),
+            (escape_pc, write_pc),
+            (write_pc, done_pc),
+            (done_pc, end_pc),
+        ],
+    );
+    let part = func::partition(&blocks, &HashMap::new(), BASE, &[]);
+    let f = &part.funcs[0];
+    super::LOOP_BARRIER_TEST.set(Some(true));
+    let r = CodeGen::new(&state, false, true, false)
+        .try_ir(f, &part, &blocks)
+        .unwrap();
+    super::LOOP_BARRIER_TEST.set(None);
+    let loops = func::loops(&state.module, f, &part, &blocks);
+    assert!(
+        loops.get(&head_pc).is_some_and(|l| !l.barrier),
+        "setup: head must be a barrier-free loop"
+    );
+
+    let ll = crate::llvm::module_tc(&[&r], &|_| None);
+    assert!(
+        ll.contains("_bounded"),
+        "setup: bounded-copy prefix must fire on the two-way middle-block loop:\n{ll}"
+    );
+    let line = looplist::line(f, &part, &blocks, &loops, &r, &state.module);
+    assert!(
+        !line.contains('!'),
+        "R30: unexpected unseen edge in loops.txt: {line}"
+    );
+    let want_from = format!(":{read_pc:x},{write_pc:x}");
+    assert!(
+        line.contains(&want_from),
+        "R30: loops.txt must list middle block {read_pc:x} beside {write_pc:x}: {line}"
+    );
+
+    // Check directly with web/ir_loops.py: passes with `read_pc` listed, and still fails when
+    // `read_pc` is stripped from `loops.txt`.
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/ir_loops.py");
+    if script.exists() {
+        let dir = std::env::temp_dir().join(format!("tc-r30-looplist-{}", std::process::id()));
+        let ir_dir = dir.join("ir");
+        std::fs::create_dir_all(&ir_dir).unwrap();
+        std::fs::write(ir_dir.join("t_1000.ll"), &ll).unwrap();
+        std::fs::write(ir_dir.join("loops.txt"), &line).unwrap();
+        std::fs::write(ir_dir.join("lowered.txt"), "1000 5 0\n").unwrap();
+        let ok = std::process::Command::new("python3")
+            .arg(&script)
+            .arg(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            ok.status.success(),
+            "web/ir_loops.py rejected R30 output:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&ok.stdout),
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        // Removing `read_pc` must still be flagged as `unseen`.
+        let stripped = line.replacen(&want_from, &format!(":{write_pc:x}"), 1);
+        std::fs::write(ir_dir.join("loops.txt"), &stripped).unwrap();
+        let bad = std::process::Command::new("python3")
+            .arg(&script)
+            .arg(&dir)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !bad.status.success(),
+            "web/ir_loops.py must still reject an unlisted bounded-copy jump back"
+        );
+    }
+}

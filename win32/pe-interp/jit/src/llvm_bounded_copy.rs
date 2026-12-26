@@ -183,6 +183,30 @@ fn recognize(r: &Region, from: B, to: B) -> Option<Transfer> {
     })
 }
 
+/// `(from_pc, head_pc)` back edges added by `prefix` when a bounded copy runs on an edge
+/// `from -> to` and jumps straight back to `head` after advancing by at least one group
+/// (`ir/loops.txt`, R30).
+pub fn back_edges(r: &Region) -> Vec<(u32, u32)> {
+    if r.split || r.slots != 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (from, blk) in r.blocks.iter().enumerate() {
+        for op in &blk.ops {
+            let (Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))) = op else {
+                continue;
+            };
+            if let Some(t) = recognize(r, from as B, e.to) {
+                let head_pc = r.blocks[t.head as usize].pc;
+                if head_pc <= blk.pc {
+                    out.push((blk.pc, head_pc));
+                }
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn prefix(lx: &mut Lx<'_>, to: B, args: &[String]) {
     if lx.r.split
         || lx.r.slots != 0

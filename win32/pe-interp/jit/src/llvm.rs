@@ -52,6 +52,7 @@ mod frame;
 #[path = "llvm_real.rs"]
 mod real;
 pub use entries::handed;
+pub use scan::bounded_copy_back_edges;
 #[path = "llvm_leaf.rs"]
 mod leaf;
 #[path = "llvm_predicate.rs"]
