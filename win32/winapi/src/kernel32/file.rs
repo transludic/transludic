@@ -3185,11 +3185,15 @@ mod tests {
 }
 
 /// One program: no other process to keep out of a file's byte range.
-/// Byte-range locks, by file handle: (start, end) as Wine's server keeps them (end = start +
-/// count; an end of 0 reaches the end of any file). Wine keeps them per file (inode), so a
-/// second handle to the same file sees the first one's locks; winapi keeps them per handle
+/// Byte-range locks, by file handle: (handle, start, end) as Wine's server keeps them (end =
+/// start + count; an end of 0 reaches the end of any file). Wine keeps them per file (inode),
+/// so a second handle to the same file sees the first one's locks; winapi keeps them per handle
 /// (counted as faked when a lock is taken). A handle's locks go when it is closed
 /// (`drop_file_locks`).
+///
+/// Shared and exclusive locks are one kind of entry: a new exclusive one may overlap none, and a
+/// shared one may overlap the shared ones and its own handle's exclusive ones (Microsoft's
+/// "LockFileEx function (fileapi.h)"), which per handle is all of them.
 static FILE_LOCKS: std::sync::Mutex<Vec<(u32, u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
 pub(crate) fn drop_file_locks(handle: u32) {
@@ -3211,6 +3215,65 @@ fn is_disk_file(h: u32) -> bool {
     )
 }
 
+/// The range of `count` bytes at `start` as the table keeps it, or None with the last error for
+/// one that wraps.
+fn lock_range(start: u64, count: u64) -> Option<(u64, u64)> {
+    let end = start.wrapping_add(count);
+    if end != 0 && end < start {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return None;
+    }
+    Some((start, end))
+}
+
+/// Add a lock of `handle` to the table. An exclusive one is refused (false) where the handle
+/// holds any lock over the range.
+fn take_lock(handle: u32, (start, end): (u64, u64), exclusive: bool) -> bool {
+    let mut locks = FILE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    if exclusive
+        && locks
+            .iter()
+            .any(|&(h, s, e)| h == handle && lock_overlaps((s, e), start, end))
+    {
+        return false;
+    }
+    locks.push((handle, start, end));
+    drop(locks);
+    crate::faked::faked!(
+        "kernel32",
+        "LockFile: byte-range locks are per handle (Wine's are per file: another handle isn't blocked); ReadFile and WriteFile don't look at them"
+    );
+    true
+}
+
+/// Remove one lock of exactly that range, else false with ERROR_NOT_LOCKED.
+fn release_lock(handle: u32, (start, end): (u64, u64)) -> bool {
+    let mut locks = FILE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    match locks
+        .iter()
+        .position(|&(h, s, e)| h == handle && s == start && e == end)
+    {
+        Some(i) => {
+            locks.remove(i);
+            true
+        }
+        None => {
+            drop(locks);
+            super::set_last_error(158); // ERROR_NOT_LOCKED
+            false
+        }
+    }
+}
+
+/// True for a handle of a disk file; else false with the last error.
+fn check_lockable(handle: u32) -> bool {
+    let disk = is_disk_file(handle);
+    if !disk {
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+    }
+    disk
+}
+
 /// LockFile. Wine: dlls/kernelbase/file.c LockFile (NtLockFile, exclusive, fail immediately)
 /// and server/fd.c lock_fd: a range that wraps is ERROR_INVALID_PARAMETER; one overlapping a
 /// lock is ERROR_LOCK_VIOLATION (STATUS_FILE_LOCK_CONFLICT); a handle that isn't a disk file is
@@ -3224,38 +3287,22 @@ pub fn LockFile(
     nNumberOfBytesToLockLow: u32,
     nNumberOfBytesToLockHigh: u32,
 ) -> bool {
-    if !is_disk_file(hFile) {
-        super::set_last_error(
-            if hFile == STDIN_HFILE || hFile == STDOUT_HFILE || hFile == STDERR_HFILE {
-                1 // ERROR_INVALID_FUNCTION
-            } else {
-                6 // ERROR_INVALID_HANDLE
-            },
-        );
+    if hFile == STDIN_HFILE || hFile == STDOUT_HFILE || hFile == STDERR_HFILE {
+        super::set_last_error(1); // ERROR_INVALID_FUNCTION
+        return false;
+    }
+    if !check_lockable(hFile) {
         return false;
     }
     let start = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
     let count = (nNumberOfBytesToLockHigh as u64) << 32 | nNumberOfBytesToLockLow as u64;
-    let end = start.wrapping_add(count);
-    if end != 0 && end < start {
-        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+    let Some(range) = lock_range(start, count) else {
         return false;
-    }
-    let mut locks = FILE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-    if locks
-        .iter()
-        .any(|&(h, s, e)| h == hFile && lock_overlaps((s, e), start, end))
-    {
-        drop(locks);
+    };
+    if !take_lock(hFile, range, true) {
         super::set_last_error(33); // ERROR_LOCK_VIOLATION
         return false;
     }
-    locks.push((hFile, start, end));
-    drop(locks);
-    crate::faked::faked!(
-        "kernel32",
-        "LockFile: byte-range locks are per handle (Wine's are per file: another handle isn't blocked)"
-    );
     true
 }
 
@@ -3271,28 +3318,96 @@ pub fn UnlockFile(
     nNumberOfBytesToUnlockLow: u32,
     nNumberOfBytesToUnlockHigh: u32,
 ) -> bool {
-    if !is_disk_file(hFile) {
-        super::set_last_error(6); // ERROR_INVALID_HANDLE
+    if !check_lockable(hFile) {
         return false;
     }
     let start = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
     let count = (nNumberOfBytesToUnlockHigh as u64) << 32 | nNumberOfBytesToUnlockLow as u64;
-    let end = start.wrapping_add(count);
-    let mut locks = FILE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-    match locks
-        .iter()
-        .position(|&(h, s, e)| h == hFile && s == start && e == end)
-    {
-        Some(i) => {
-            locks.remove(i);
-            true
+    release_lock(hFile, (start, start.wrapping_add(count)))
+}
+
+const LOCKFILE_FAIL_IMMEDIATELY: u32 = 1;
+const LOCKFILE_EXCLUSIVE_LOCK: u32 = 2;
+
+/// LockFileEx (Microsoft's "LockFileEx function (fileapi.h)"): the range starts at the
+/// OVERLAPPED's Offset. A conflicting request fails with ERROR_LOCK_VIOLATION under
+/// LOCKFILE_FAIL_IMMEDIATELY and else waits until the range is free. A granted one completes
+/// the OVERLAPPED. probe/lockfileex.c has the errors of bad arguments.
+#[win32_derive::dllexport]
+pub fn LockFileEx(
+    ctx: &mut Context,
+    hFile: u32,
+    dwFlags: u32,
+    dwReserved: u32,
+    nNumberOfBytesToLockLow: u32,
+    nNumberOfBytesToLockHigh: u32,
+    lpOverlapped: u32,
+) -> bool {
+    if !check_lockable(hFile) {
+        return false;
+    }
+    // "must have been created with either the GENERIC_READ or GENERIC_WRITE access right"
+    if file_access_error(hFile, false).is_some() && file_access_error(hFile, true).is_some() {
+        super::set_last_error(5); // ERROR_ACCESS_DENIED
+        return false;
+    }
+    if dwReserved != 0 || lpOverlapped == 0 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    let start = Overlapped::new(ctx, lpOverlapped).offset(ctx);
+    let count = (nNumberOfBytesToLockHigh as u64) << 32 | nNumberOfBytesToLockLow as u64;
+    let Some(range) = lock_range(start, count) else {
+        return false;
+    };
+    let exclusive = dwFlags & LOCKFILE_EXCLUSIVE_LOCK != 0;
+    let mut waiting = false;
+    while !take_lock(hFile, range, exclusive) {
+        if dwFlags & LOCKFILE_FAIL_IMMEDIATELY != 0 {
+            super::set_last_error(33); // ERROR_LOCK_VIOLATION
+            return false;
         }
-        None => {
-            drop(locks);
-            super::set_last_error(158); // ERROR_NOT_LOCKED
-            false
+        if !waiting {
+            waiting = true;
+            log::warn!("LockFileEx({hFile:#x}): waiting for a lock over {range:#x?} to go");
+            if super::iocb::is_overlapped(hFile) {
+                crate::faked::faked!(
+                    "kernel32",
+                    "LockFileEx on an overlapped handle waits in the call for a conflicting lock (Windows returns ERROR_IO_PENDING)"
+                );
+            }
+        }
+        // No lock of ours is held here (GetOverlappedResult's wait).
+        super::SleepEx(ctx, 1, false);
+        if !check_lockable(hFile) {
+            return false; // closed while waiting
         }
     }
+    overlapped_done(ctx, hFile, lpOverlapped, 0, 0);
+    true
+}
+
+/// UnlockFileEx (Microsoft's "UnlockFileEx function (fileapi.h)"): removes the lock of exactly
+/// that range from the OVERLAPPED's Offset.
+#[win32_derive::dllexport]
+pub fn UnlockFileEx(
+    ctx: &mut Context,
+    hFile: u32,
+    dwReserved: u32,
+    nNumberOfBytesToUnlockLow: u32,
+    nNumberOfBytesToUnlockHigh: u32,
+    lpOverlapped: u32,
+) -> bool {
+    if !check_lockable(hFile) {
+        return false;
+    }
+    if dwReserved != 0 || lpOverlapped == 0 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    let start = Overlapped::new(ctx, lpOverlapped).offset(ctx);
+    let count = (nNumberOfBytesToUnlockHigh as u64) << 32 | nNumberOfBytesToUnlockLow as u64;
+    release_lock(hFile, (start, start.wrapping_add(count)))
 }
 
 #[cfg(test)]

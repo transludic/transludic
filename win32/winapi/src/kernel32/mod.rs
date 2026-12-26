@@ -342,6 +342,10 @@ mod tests_load_imports;
 #[cfg(test)]
 mod tests_locale_enum;
 #[cfg(test)]
+mod tests_lockfileex;
+#[cfg(all(test, feature = "x64"))]
+mod tests_lockfileex_x64;
+#[cfg(test)]
 mod tests_mailslot;
 #[cfg(test)]
 mod tests_mapping_protect;
