@@ -192,6 +192,8 @@ ret_to_a_pushed_address	0	calling convention	returns to another address
 ret_to_a_pushed_address	0	direct call	call
 ret_to_a_pushed_address	0	return flags	a callee does
 ret_to_a_pushed_address	1	calling convention	returns to another address
+ret_to_a_pushed_address	1	direct call	intra-frame ret
+ret_to_a_pushed_address	1	leaf	intra-frame ret
 ret_to_a_pushed_address	1	return flags	returns to another address
 round_after_a_jump_through_a_register	0	control word	calls a function that may change it
 round_after_a_jump_through_a_register	0	direct call	call

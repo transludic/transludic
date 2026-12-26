@@ -273,6 +273,9 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
     const TARGET: u32 = 0x10200;
     const NORMAL: u32 = 0x10300;
     const SWITCH: u32 = 0x10400;
+    const DIV_FN: u32 = 0x10500;
+    const STDCALL_CALLER: u32 = 0x10600;
+    const BRANCH_SKIP: u32 = 0x10700;
 
     // CALLER: push esi; call MID; add eax, 100; pop esi; ret  (return address after call is unkept!)
     let caller_code = assemble(
@@ -339,6 +342,46 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
         "r28_switch",
     );
 
+    // DIV_FN (negative check): push ebx; cdq; idiv ecx; pop ebx; ret (divide error select)
+    let div_code = assemble(
+        &b(|a| {
+            a.push(ebx)?;
+            a.cdq()?;
+            a.idiv(ecx)?;
+            a.pop(ebx)?;
+            a.ret()
+        }),
+        DIV_FN,
+        "r28_div",
+    );
+
+    // STDCALL_CALLER (negative check): push 1; call NORMAL; ret (stdcall callee pops args)
+    let stdcall_code = assemble(
+        &b(|a| {
+            a.push(1)?;
+            a.call(NORMAL as u64)?;
+            a.ret()
+        }),
+        STDCALL_CALLER,
+        "r28_stdcall",
+    );
+    let stdcall_ret = STDCALL_CALLER + 2 + 5;
+
+    // BRANCH_SKIP (negative check): if (eax & 1) add esp, 4; ret (esp in Range(4, 8))
+    let branch_skip_code = assemble(
+        &b(|a| {
+            let mut done = a.create_label();
+            a.test(eax, 1)?;
+            a.jz(done)?;
+            a.add(esp, 4)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        }),
+        BRANCH_SKIP,
+        "r28_branch_skip",
+    );
+    let branch_done = BRANCH_SKIP + 5 + 2 + 3;
+
     let lower = |pc: u32, bytes: &[u8], splits: &[u32]| {
         let blks = blocks_of(bytes, pc, splits);
         let refs: Vec<_> = blks.iter().map(|(p, v)| (*p, &v[..])).collect();
@@ -349,8 +392,13 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
     let r_target = lower(TARGET, &target_code, &[]);
     let r_normal = lower(NORMAL, &normal_code, &[]);
     let r_switch = lower(SWITCH, &switch_code, &[]);
+    let r_div = lower(DIV_FN, &div_code, &[]);
+    let r_stdcall = lower(STDCALL_CALLER, &stdcall_code, &[stdcall_ret]);
+    let r_branch = lower(BRANCH_SKIP, &branch_skip_code, &[branch_done]);
 
-    let regs = [r_caller, r_mid, r_target, r_normal, r_switch];
+    let regs = [
+        r_caller, r_mid, r_target, r_normal, r_switch, r_div, r_stdcall, r_branch,
+    ];
     let by_pc: HashMap<u32, &ir::Region> = regs.iter().map(|r| (r.pc, r)).collect();
     let resolve = |pc: u32| by_pc.contains_key(&pc).then(|| format!("tcc_{pc:x}"));
     let mut plan = llvm::Indirect::new(&regs, &[], |_| true);
@@ -367,40 +415,54 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
     let (ll_target_p, ll_target_r) = llvm::module_tc_linked(&regs[2], &by_pc, &resolve, &plan);
     let (ll_normal_p, ll_normal_r) = llvm::module_tc_linked(&regs[3], &by_pc, &resolve, &plan);
     let (ll_switch_p, ll_switch_r) = llvm::module_tc_linked(&regs[4], &by_pc, &resolve, &plan);
+    let (ll_div_p, ll_div_r) = llvm::module_tc_linked(&regs[5], &by_pc, &resolve, &plan);
+    let (ll_stdcall_p, ll_stdcall_r) = llvm::module_tc_linked(&regs[6], &by_pc, &resolve, &plan);
+    let (ll_branch_p, ll_branch_r) = llvm::module_tc_linked(&regs[7], &by_pc, &resolve, &plan);
     let ll_caller_r = ll_caller_r.unwrap();
     let ll_mid_r = ll_mid_r.unwrap();
     let ll_target_r = ll_target_r.unwrap();
     let ll_normal_r = ll_normal_r.unwrap();
     let ll_switch_r = ll_switch_r.unwrap();
+    let ll_div_r = ll_div_r.unwrap();
+    let ll_stdcall_r = ll_stdcall_r.unwrap();
+    let ll_branch_r = ll_branch_r.unwrap();
 
-    for (kind, needle, mid, normal, switch) in [
+    for (kind, needle, mid, negatives) in [
         (
             "portable",
             "@tcir_ret_dispatch(",
             &ll_mid_p,
-            &ll_normal_p,
-            &ll_switch_p,
+            [
+                ("NORMAL", &ll_normal_p),
+                ("SWITCH", &ll_switch_p),
+                ("DIV_FN", &ll_div_p),
+                ("STDCALL_CALLER", &ll_stdcall_p),
+                ("BRANCH_SKIP", &ll_branch_p),
+            ],
         ),
         (
             "register",
             "@tcir_ret_jump(",
             &ll_mid_r,
-            &ll_normal_r,
-            &ll_switch_r,
+            [
+                ("NORMAL", &ll_normal_r),
+                ("SWITCH", &ll_switch_r),
+                ("DIV_FN", &ll_div_r),
+                ("STDCALL_CALLER", &ll_stdcall_r),
+                ("BRANCH_SKIP", &ll_branch_r),
+            ],
         ),
     ] {
         assert!(
             mid.contains(needle),
             "{kind} MID (esp = entry_esp - 8 at ret) must emit {needle}:\n{mid}"
         );
-        assert!(
-            !normal.contains(needle),
-            "{kind} NORMAL (esp = entry_esp + 4 at ret) must NOT emit {needle}:\n{normal}"
-        );
-        assert!(
-            !switch.contains(needle),
-            "{kind} SWITCH (foreign esp at ret) must NOT emit {needle}:\n{switch}"
-        );
+        for (name, ll) in negatives {
+            assert!(
+                !ll.contains(needle),
+                "{kind} {name} must NOT emit {needle}:\n{ll}"
+            );
+        }
     }
 
     let stub_ll = stubs(&[MID, TARGET].into());
@@ -499,5 +561,214 @@ fn intra_frame_push_ret_resumes_compiled_caller() {
             "{kind} R28: caller must resume natively after intra-frame push; ret with 0 dropped entries"
         );
         assert_eq!((ctx.depth, ctx.cpu.regs.esp), (0, STACK + 4));
+    }
+}
+
+/// H266, H268: unwind out of an intra-frame `push; ret` target (portable / flat DOS and register
+/// forms), bounded nesting cap on compiled `push self; ret`, and wasm32 shared-mid lowering.
+#[test]
+fn intra_frame_push_ret_unwind_cap_flat_dos_and_wasm() {
+    let _serial = crate::tests_exec::serial();
+    const CALLER: u32 = 0x10800;
+    const MID: u32 = 0x10900;
+    const UNWIND_TARGET: u32 = 0x10a00;
+    const ESCAPE_PC: u32 = 0x10b00;
+    const SELF_CHAIN: u32 = 0x10c00;
+
+    // CALLER: call MID; mov eax, 0xbad; ret  (must NOT run `mov eax, 0xbad` when target unwinds!)
+    let caller_code = assemble(
+        &b(|a| {
+            a.call(MID as u64)?;
+            a.mov(eax, 0xbad)?;
+            a.ret()
+        }),
+        CALLER,
+        "h268_caller",
+    );
+    let caller_ret = CALLER + 5;
+
+    // MID: push ebx; mov ebx, [DATA]; push ebx; ret  (esp = entry_esp - 4 <= entry_esp)
+    let mid_code = assemble(
+        &b(|a| {
+            a.push(ebx)?;
+            a.mov(ebx, dword_ptr(DATA))?;
+            a.push(ebx)?;
+            a.ret()
+        }),
+        MID,
+        "h268_mid",
+    );
+
+    // SELF_CHAIN: push SELF_CHAIN; ret  (threaded self-dispatch capped at 64 host frames)
+    let self_code = assemble(
+        &b(|a| {
+            a.push(SELF_CHAIN)?;
+            a.ret()
+        }),
+        SELF_CHAIN,
+        "h266_self",
+    );
+
+    let lower = |pc: u32, bytes: &[u8], splits: &[u32], dos: bool| {
+        let blks = blocks_of(bytes, pc, splits);
+        let refs: Vec<_> = blks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let mut r = front::tcfn::lower(&front::tcfn::form(pc, &refs).unwrap()).0;
+        r.dos = dos;
+        r
+    };
+
+    // 1. H268 + flat DOS: portable form maps EXIT_JUMP from tcir_ret_dispatch to EXIT_UNWIND.
+    let r_mid_dos = lower(MID, &mid_code, &[], true);
+    let by_pc_dos: HashMap<u32, &ir::Region> = [(r_mid_dos.pc, &r_mid_dos)].into();
+    let resolve_dos = |pc: u32| by_pc_dos.contains_key(&pc).then(|| format!("tcc_{pc:x}"));
+    let plan_dos = llvm::Indirect::new(std::slice::from_ref(&r_mid_dos), &[], |_| true);
+    let (ll_mid_dos, _) = llvm::module_tc_linked(&r_mid_dos, &by_pc_dos, &resolve_dos, &plan_dos);
+    assert!(
+        ll_mid_dos.contains("@tcir_ret_dispatch("),
+        "flat DOS portable MID must emit @tcir_ret_dispatch:\n{ll_mid_dos}"
+    );
+    assert!(
+        ll_mid_dos.contains(&format!(
+            ", {}",
+            u64::from(runtime::exit_kind::EXIT_UNWIND) << 32
+        )),
+        "H268: portable intra-frame ret must remap EXIT_JUMP to EXIT_UNWIND:\n{ll_mid_dos}"
+    );
+
+    // 2. Wasm32 shared-mid lowering of MID passes IR check (and llc when available).
+    let r_mid_wasm = lower(MID, &mid_code, &[], false);
+    let by_pc_w: HashMap<u32, &ir::Region> = [(r_mid_wasm.pc, &r_mid_wasm)].into();
+    let resolve_w = |pc: u32| by_pc_w.contains_key(&pc).then(|| format!("tcc_{pc:x}"));
+    let mut plan_w = llvm::Indirect::new(std::slice::from_ref(&r_mid_wasm), &[], |_| true);
+    plan_w.registers = Some(&crate::calls::WASM32);
+    let (_, ll_mid_wasm) = llvm::module_tc_linked(&r_mid_wasm, &by_pc_w, &resolve_w, &plan_w);
+    let ll_mid_wasm = ll_mid_wasm.expect("wasm32 register body");
+    assert!(
+        ll_mid_wasm.contains("@tcir_ret_jump("),
+        "wasm32 MID must emit @tcir_ret_jump:\n{ll_mid_wasm}"
+    );
+    assert!(
+        ll_mid_wasm.contains("%at_start"),
+        "wasm32 shared-mid MID must guard @tcir_ret_jump with %at_start:\n{ll_mid_wasm}"
+    );
+    let _ = crate::llvm::check::module(ll_mid_wasm);
+
+    // 3. Execute H268 unwind (portable + register) and H266 cap (register) natively.
+    let r_caller = lower(CALLER, &caller_code, &[caller_ret], false);
+    let r_mid = lower(MID, &mid_code, &[], false);
+    let r_self = lower(SELF_CHAIN, &self_code, &[], false);
+    let regs = [r_caller, r_mid, r_self];
+    let by_pc: HashMap<u32, &ir::Region> = regs.iter().map(|r| (r.pc, r)).collect();
+    let resolve = |pc: u32| by_pc.contains_key(&pc).then(|| format!("tcc_{pc:x}"));
+    let mut plan = llvm::Indirect::new(&regs, &[], |_| true);
+    plan.registers = Some(&crate::calls::X86_64);
+    plan.kept = Some(
+        regs.iter()
+            .map(|r| (r.pc, BTreeSet::from([r.pc])))
+            .collect(),
+    );
+    let (ll_caller_p, ll_caller_r) = llvm::module_tc_linked(&regs[0], &by_pc, &resolve, &plan);
+    let (ll_mid_p, ll_mid_r) = llvm::module_tc_linked(&regs[1], &by_pc, &resolve, &plan);
+    let (_ll_self_p, ll_self_r) = llvm::module_tc_linked(&regs[2], &by_pc, &resolve, &plan);
+    let (ll_caller_r, ll_mid_r, ll_self_r) =
+        (ll_caller_r.unwrap(), ll_mid_r.unwrap(), ll_self_r.unwrap());
+    let stub_ll = stubs(&[MID, SELF_CHAIN].into());
+
+    for (kind, mods) in [
+        (
+            "portable",
+            vec![
+                ll_caller_p.as_str(),
+                ll_mid_p.as_str(),
+                ll_self_r.as_str(),
+                stub_ll.as_str(),
+            ],
+        ),
+        (
+            "register",
+            vec![
+                ll_caller_r.as_str(),
+                ll_mid_r.as_str(),
+                ll_self_r.as_str(),
+                stub_ll.as_str(),
+            ],
+        ),
+    ] {
+        let Some(m) = load_modules(
+            &mods,
+            &format!("h268_h266_{kind}"),
+            &[CALLER, MID, SELF_CHAIN],
+        ) else {
+            return;
+        };
+        static FNS: Mutex<[usize; 3]> = Mutex::new([0; 3]);
+        *FNS.lock().unwrap() = [m.fns[0] as usize, m.fns[1] as usize, m.fns[2] as usize];
+        static SELF_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        fn run_caller(ctx: &mut Context, entry: u32) -> u32 {
+            let f =
+                unsafe { std::mem::transmute::<usize, runtime::tcir::TFn>(FNS.lock().unwrap()[0]) };
+            runtime::tcir::enter(ctx, entry, CALLER, f)
+        }
+        fn run_mid(ctx: &mut Context, entry: u32) -> u32 {
+            let f =
+                unsafe { std::mem::transmute::<usize, runtime::tcir::TFn>(FNS.lock().unwrap()[1]) };
+            runtime::tcir::enter(ctx, entry, MID, f)
+        }
+        fn run_unwind(ctx: &mut Context, entry: u32) -> u32 {
+            assert_eq!(entry, UNWIND_TARGET);
+            ctx.cpu.regs.eax = 0x7777;
+            ctx.unwinding = true;
+            ESCAPE_PC
+        }
+        fn run_self(ctx: &mut Context, entry: u32) -> u32 {
+            assert_eq!(entry, SELF_CHAIN);
+            SELF_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let f =
+                unsafe { std::mem::transmute::<usize, runtime::tcir::TFn>(FNS.lock().unwrap()[2]) };
+            runtime::tcir::enter(ctx, entry, SELF_CHAIN, f)
+        }
+        let rows: &'static [(u32, FuncFn)] = Box::leak(Box::new([
+            (CALLER, run_caller as FuncFn),
+            (MID, run_mid as FuncFn),
+            (UNWIND_TARGET, run_unwind as FuncFn),
+            (SELF_CHAIN, run_self as FuncFn),
+        ]));
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::made(rows),
+        );
+        init(&mut ctx, 1);
+        ctx.memory.write::<u32>(DATA, UNWIND_TARGET);
+        ctx.cpu.regs.eax = 0;
+        ctx.unwinding = false;
+        let got = ctx.dispatch(CALLER);
+        assert_eq!(got, ESCAPE_PC, "{kind} H268: must unwind to ESCAPE_PC");
+        assert!(
+            ctx.unwinding,
+            "{kind} H268: ctx.unwinding must stay set across intra-frame ret unwind"
+        );
+        assert_eq!(
+            ctx.cpu.regs.eax, 0x7777,
+            "{kind} H268: CALLER must not resume after target unwound"
+        );
+        assert_eq!(ctx.jump_depth, 0);
+
+        if kind == "register" {
+            SELF_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+            init(&mut ctx, 1);
+            ctx.unwinding = false;
+            let got = ctx.dispatch(SELF_CHAIN);
+            assert_eq!(got, SELF_CHAIN, "H266: capped push self; ret must unwind");
+            assert_eq!(ctx.jump_depth, 0, "H266: jump_depth must be restored");
+            assert_eq!(
+                SELF_HITS.load(std::sync::atomic::Ordering::Relaxed),
+                65,
+                "H266: outer frame + 64 nested dispatches"
+            );
+        }
     }
 }

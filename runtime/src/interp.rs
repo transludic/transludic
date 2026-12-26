@@ -1373,8 +1373,68 @@ pub fn resumed(pc: u32) {
 /// `>= 0xfffe_fffc`, completely disjoint from `0..=INTRA_FRAME_LIMIT`.
 const INTRA_FRAME_LIMIT: u32 = 0x10_0000;
 
+/// Maximum nested intra-frame `ret` dispatches out of the interpreter before unwinding to the
+/// trampoline (matching `tcir_ret_dispatch` and `begin_bounded_call`).
+const MAX_NESTED_RET_DISPATCH_DEPTH: u32 = 64;
+
+/// Entry stack snapshot `(entry_esp, entry_ret)` for distinguishing normal returns whose `esp`
+/// moved below `entry_esp` (e.g. `_chkstk`, `alloca`, `__SEH_prolog`) from intra-frame
+/// `push target; ...; ret`.
+#[derive(Clone, Copy)]
+struct EntryFrame {
+    esp: u32,
+    ret: Option<u32>,
+}
+
+impl EntryFrame {
+    fn is_intra_ret(self, esp: u32, target: u32) -> bool {
+        self.esp.wrapping_sub(esp) <= INTRA_FRAME_LIMIT && Some(target) != self.ret && target != 0
+    }
+}
+
+/// Whether `t` is a translated entry or real builtin (not the host-callback stop marker
+/// `RETURN_FROM_X86_ADDR32` / `Context::return_from_x86` and not a `dropped` interpreter row)
+/// that intra-frame `Flow::Ret(t)` may dispatch directly.
+fn can_dispatch_intra_ret(ctx: &Context, t: u32) -> bool {
+    if t == crate::RETURN_FROM_X86_ADDR32 || df_set(ctx) {
+        return false;
+    }
+    if ctx.find_func(t).is_some_and(|e| match e {
+        crate::codemap::FuncEntry::Ir { .. } => true,
+        crate::codemap::FuncEntry::Rust(f) => !std::ptr::fn_addr_eq(f, dropped as FuncFn),
+    }) {
+        return true;
+    }
+    ctx.find_block(t)
+        .is_some_and(|b| !std::ptr::fn_addr_eq(b, Context::return_from_x86 as crate::ContFn))
+}
+
+fn dispatch_intra_ret(ctx: &mut Context, t: u32) -> Option<u32> {
+    struct RetDepthGuard(*mut u32, u32);
+    impl Drop for RetDepthGuard {
+        #[inline(always)]
+        fn drop(&mut self) {
+            unsafe {
+                *self.0 = self.1;
+            }
+        }
+    }
+    if ctx.jump_depth >= MAX_NESTED_RET_DISPATCH_DEPTH || !can_dispatch_intra_ret(ctx, t) {
+        return None;
+    }
+    let saved = ctx.jump_depth;
+    ctx.jump_depth = saved + 1;
+    let _guard = RetDepthGuard(&raw mut ctx.jump_depth, saved);
+    Some(ctx.dispatch(t))
+}
+
 fn body(ctx: &mut Context, pc: u32) -> u32 {
-    body_from(ctx, pc, None, Some(ctx.cpu.regs.esp))
+    let esp = ctx.cpu.regs.esp;
+    let ret = (esp as usize)
+        .checked_add(4)
+        .filter(|&end| end <= ctx.memory.bytes.len())
+        .map(|_| ctx.memory.read::<u32>(esp));
+    body_from(ctx, pc, None, Some(EntryFrame { esp, ret }))
 }
 
 /// Whether a call dispatched from here, which ended at `r`, returned to `next`, the address
@@ -1390,7 +1450,7 @@ fn came_back(ctx: &Context, r: u32, next: u32) -> bool {
 /// Where a block hook's exit goes, handled as the interpreter handles the same flow from a
 /// step (the block loop below; without its per-instruction `stay` cache): Ok(the next block
 /// head), or Err(what `body` returns).
-fn hook_exit(ctx: &mut Context, x: &BlockExit, entry_esp: Option<u32>) -> Result<u32, u32> {
+fn hook_exit(ctx: &mut Context, x: &BlockExit, entry: Option<EntryFrame>) -> Result<u32, u32> {
     match x.flow {
         Flow::Next => Ok(x.next),
         Flow::Jump(t) => {
@@ -1417,9 +1477,13 @@ fn hook_exit(ctx: &mut Context, x: &BlockExit, entry_esp: Option<u32>) -> Result
         }
         Flow::Ret(t) => {
             // Intra-frame `push label; jmp helper; ...; ret` pops a target pushed inside this
-            // activation while the caller's return address is still on the stack (`esp <= entry_esp`).
-            // Keep executing in this activation instead of returning prematurely and unwinding callers.
-            if entry_esp.is_some_and(|e| e.wrapping_sub(ctx.cpu.regs.esp) <= INTRA_FRAME_LIMIT) {
+            // activation while the caller's return address is still on the stack (`esp <= entry_esp`
+            // and `t != entry_ret`). Keep executing in this activation instead of returning
+            // prematurely and unwinding callers.
+            if entry.is_some_and(|e| e.is_intra_ret(ctx.cpu.regs.esp, t)) {
+                if can_dispatch_intra_ret(ctx, t) {
+                    return Err(dispatch_intra_ret(ctx, t).unwrap_or(t));
+                }
                 if stays(ctx, t) {
                     if t <= x.at {
                         back_edge();
@@ -1429,9 +1493,6 @@ fn hook_exit(ctx: &mut Context, x: &BlockExit, entry_esp: Option<u32>) -> Result
                         return Err(t);
                     }
                     return Ok(t);
-                }
-                if ctx.find_block(t).is_some() && !df_set(ctx) {
-                    return Err(ctx.dispatch(t));
                 }
             }
             Err(t)
@@ -1443,7 +1504,7 @@ fn body_from(
     ctx: &mut Context,
     mut pc: u32,
     pending: Option<BlockExit>,
-    entry_esp: Option<u32>,
+    entry: Option<EntryFrame>,
 ) -> u32 {
     let mut first = pending.is_none();
     let count = stats::on();
@@ -1473,7 +1534,7 @@ fn body_from(
             if count {
                 stats::instrs(x.instrs);
             }
-            match hook_exit(ctx, &x, entry_esp) {
+            match hook_exit(ctx, &x, entry) {
                 Ok(next) => pc = next,
                 Err(r) => return r,
             }
@@ -1565,11 +1626,13 @@ fn body_from(
                 Flow::Ret(t) => {
                     // Intra-frame `push label; jmp helper; ...; ret` pops a target pushed inside
                     // this activation while the caller's return address is still on the stack
-                    // (`esp <= entry_esp`). Stay in this activation (or dispatch to a translated
-                    // continuation) instead of returning prematurely and unwinding all callers.
-                    if entry_esp
-                        .is_some_and(|e| e.wrapping_sub(ctx.cpu.regs.esp) <= INTRA_FRAME_LIMIT)
-                    {
+                    // (`esp <= entry_esp` and `t != entry_ret`). Stay in this activation (or
+                    // dispatch to a translated continuation) instead of returning prematurely and
+                    // unwinding all callers.
+                    if entry.is_some_and(|e| e.is_intra_ret(ctx.cpu.regs.esp, t)) {
+                        if can_dispatch_intra_ret(ctx, t) {
+                            return dispatch_intra_ret(ctx, t).unwrap_or(t);
+                        }
                         if stays(ctx, t) {
                             if t <= at {
                                 back_edge();
@@ -1581,9 +1644,6 @@ fn body_from(
                             pc = t;
                             head = true;
                             break;
-                        }
-                        if ctx.find_block(t).is_some() && !df_set(ctx) {
-                            return ctx.dispatch(t);
                         }
                     }
                     return t;

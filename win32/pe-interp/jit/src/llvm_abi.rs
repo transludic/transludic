@@ -65,9 +65,6 @@ pub(super) fn summary_why(r: &Region) -> Result<Summary, &'static str> {
     if r.blocks.len() > 64 {
         return Err("more than 64 blocks");
     }
-    if body::intra_frame_ret_blocks(r).into_iter().any(|b| b) {
-        return Err("intra-frame ret");
-    }
     let entry = r.entries.iter().find(|e| e.0 == r.pc);
     let entry = entry.ok_or("no primary entry")?.1 as usize;
     let mut incoming = vec![None; r.blocks.len()];
@@ -151,6 +148,9 @@ pub(super) fn summary_why(r: &Region) -> Result<Summary, &'static str> {
         }
     }
     let Defs { may, must } = returns.ok_or("no return")?;
+    if body::intra_frame_ret_blocks(r).into_iter().any(|b| b) {
+        return Err("intra-frame ret");
+    }
     Ok(Summary { live, may, must })
 }
 

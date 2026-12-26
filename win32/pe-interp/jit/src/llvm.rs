@@ -1929,15 +1929,15 @@ impl Lx<'_> {
             && x.kind == EXIT_RET
             && self.intra_ret
             && !self.r.split;
-        if !intra_ret_portable
-            && ((x.flags == 0
-                && !self.writes_direction
-                && !(x.kind == EXIT_RET && self.pointer_returns_flags))
-                || (x.kind == EXIT_RET && !self.returns_flags))
+        let mut intra_needs_flags = false;
+        if (x.flags == 0
+            && !self.writes_direction
+            && !(x.kind == EXIT_RET && self.pointer_returns_flags))
+            || (x.kind == EXIT_RET && !self.returns_flags)
         {
             self.commit_masked(&x.state, !(1 << P_FLAGS));
-        } else if !intra_ret_portable
-            && self.guarded_return
+            intra_needs_flags = true;
+        } else if self.guarded_return
             && x.kind == EXIT_RET
             && (merged
                 || !matches!(
@@ -2034,9 +2034,14 @@ impl Lx<'_> {
                     self.r.pc as i32
                 );
                 self.label(jump_lbl);
+                if intra_needs_flags {
+                    let f = self.val(flags);
+                    self.store_state(S_FLAGS, &f);
+                }
                 let _ = writeln!(
                     self.body,
-                    "  %{tag}w = call i64 @tcir_ret_dispatch(ptr %st, i32 {pc})\n  ret i64 %{tag}w"
+                    "  %{tag}w = call i64 @tcir_ret_dispatch(ptr %st, i32 {pc})\n  %{tag}k = lshr i64 %{tag}w, 32\n  %{tag}j = icmp eq i64 %{tag}k, {EXIT_JUMP}\n  %{tag}b = and i64 %{tag}w, 4294967295\n  %{tag}up = or i64 %{tag}b, {}\n  %{tag}r = select i1 %{tag}j, i64 %{tag}up, i64 %{tag}w\n  ret i64 %{tag}r",
+                    u64::from(EXIT_UNWIND) << 32
                 );
                 self.label(ret_lbl);
                 self.ret_tc(x.kind, &pc);
@@ -7425,12 +7430,13 @@ fn emit_with<'a>(
     }
     let mut leave_spills: body::SpillGroups = Vec::new();
     let fallback_facts = body::FallbackFacts::default();
-    let intra_ret_blocks =
-        if tc.is_some() && !r.split && values.is_none() && !matches!(mode, EntryMode::OtherEntry) {
-            body::intra_frame_ret_blocks(r)
-        } else {
-            vec![false; r.blocks.len()]
-        };
+    let separate_mid = matches!(mode, EntryMode::OtherEntry)
+        && (links.row.is_none_or(|row| row.mid_apart) || links.internal_mid);
+    let intra_ret_blocks = if tc.is_some() && !r.split && values.is_none() && !separate_mid {
+        body::intra_frame_ret_blocks(r)
+    } else {
+        vec![false; r.blocks.len()]
+    };
     for bi in 0..r.blocks.len() {
         if !live[bi] {
             bodies.push((String::new(), Vec::new()));

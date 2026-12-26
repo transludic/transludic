@@ -283,3 +283,121 @@ fn intra_frame_push_ret_stays_in_interpreter() {
 
     remove_code_range(0x10000, 0x11000);
 }
+
+/// H266, H269, H270: edge cases of intra-frame `push; ret` in the interpreter and `tcir_ret_dispatch`:
+/// - H270: `_chkstk`-like helpers that move `esp` below `entry_esp` and return to `[entry_esp]`
+///   must still return normally rather than continuing inside the helper's activation.
+/// - H269: `RETURN_FROM_X86_ADDR32` (`Context::return_from_x86` in `blocks`) is never dispatchable
+///   by `can_dispatch` or intra-frame `Flow::Ret`, so a callback thunk returning to the marker
+///   stops cleanly instead of panicking in `return_from_x86`.
+/// - H266: threaded `push self; ret` chains hit the 64-frame cap in both `tcir_ret_dispatch` and
+///   `interp::run`, unwinding cleanly and restoring `ctx.jump_depth`.
+#[test]
+fn intra_frame_push_ret_chkstk_marker_and_cap() {
+    let _serial = serial();
+    const CHKSTK: u32 = 0x10300;
+    const CALLER_RET: u32 = 0x10340; // inside CODE_PAGES!
+    const THUNK: u32 = 0x10360;
+    const SELF_LOOP: u32 = 0x10380;
+
+    let mut memory = Memory::leak_new(1 << 20);
+    // CHKSTK: sub esp, 0x20; mov eax, [esp+0x20]; mov [esp], eax; ret
+    // (returns to entry_ret with esp = entry_esp - 0x1c <= entry_esp!)
+    memory[CHKSTK..][..11].copy_from_slice(&[
+        0x83, 0xec, 0x20, // sub esp, 0x20
+        0x8b, 0x44, 0x24, 0x20, // mov eax, [esp + 0x20]
+        0x89, 0x04, 0x24, // mov [esp], eax
+        0xc3, // ret
+    ]);
+    // CALLER_RET: if wrongly executed inside CHKSTK, writes edx = 0xbad and loops.
+    memory[CALLER_RET..][..6].copy_from_slice(&[0xba, 0xad, 0x0b, 0x00, 0x00, 0xc3]);
+
+    // THUNK (H269): pop eax; push 0x1234; push eax; ret
+    // (returns to eax = RETURN_FROM_X86_ADDR32 while esp == entry_esp - 4 <= entry_esp!)
+    memory[THUNK..][..8].copy_from_slice(&[
+        0x58, // pop eax
+        0x68, 0x34, 0x12, 0x00, 0x00, // push 0x1234
+        0x50, // push eax
+        0xc3, // ret
+    ]);
+
+    // SELF_LOOP (H266): push SELF_LOOP; ret  (dispatches translated SELF_LOOP recursively!)
+    let mut self_code = vec![0x68];
+    self_code.extend(SELF_LOOP.to_le_bytes());
+    self_code.push(0xc3);
+    memory[SELF_LOOP..][..self_code.len()].copy_from_slice(&self_code);
+
+    static HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    fn self_trampoline(ctx: &mut Context, entry: u32) -> u32 {
+        assert_eq!(entry, SELF_LOOP);
+        HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        run(ctx, SELF_LOOP)
+    }
+
+    static BLOCKS: &[(u32, crate::ContFn)] = &[(
+        crate::RETURN_FROM_X86_ADDR32,
+        Context::return_from_x86 as crate::ContFn,
+    )];
+    static FUNCS: &[(u32, FuncFn)] = &[(SELF_LOOP, self_trampoline)];
+
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        memory,
+        crate::CodeMap::made(BLOCKS),
+        crate::CodeMap::made(FUNCS),
+    );
+    add_code_range(0x10000, 0x11000, true);
+
+    // 1. H270: _chkstk returns CALLER_RET directly instead of executing CALLER_RET inside CHKSTK.
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.cpu.regs.edx = 0;
+    ctx.push32(CALLER_RET);
+    let r = run(&mut ctx, CHKSTK);
+    assert_eq!(r, CALLER_RET);
+    assert_eq!(ctx.cpu.regs.edx, 0, "_chkstk must not run caller code");
+    assert_eq!(ctx.cpu.regs.esp, 0x80000 - 0x20);
+
+    // 2. H269: can_dispatch refuses RETURN_FROM_X86_ADDR32, and thunk returns it without panic.
+    assert!(!ctx.can_dispatch(crate::RETURN_FROM_X86_ADDR32));
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.push32(crate::RETURN_FROM_X86_ADDR32);
+    let r = run(&mut ctx, THUNK);
+    assert_eq!(r, crate::RETURN_FROM_X86_ADDR32);
+    assert_eq!(ctx.cpu.regs.esp, 0x80000 - 4);
+    let st = (&raw mut ctx.cpu) as *mut u8;
+    let w = unsafe { crate::tcir::tcir_ret_dispatch(st, crate::RETURN_FROM_X86_ADDR32) };
+    assert_eq!(
+        w,
+        crate::exit_kind::pack(crate::exit_kind::EXIT_RET, crate::RETURN_FROM_X86_ADDR32)
+    );
+
+    // 3. H266: recursive intra-frame dispatch via interp and tcir_ret_dispatch stops at the cap
+    //    and restores ctx.jump_depth to 0.
+    HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.push32(DONE);
+    // `self_trampoline` -> `run(SELF_LOOP)` -> `push SELF_LOOP; ret` -> `dispatch_intra_ret(SELF_LOOP)`
+    let r = self_trampoline(&mut ctx, SELF_LOOP);
+    assert_eq!(r, SELF_LOOP);
+    assert_eq!(ctx.jump_depth, 0);
+    assert_eq!(
+        HITS.load(std::sync::atomic::Ordering::Relaxed),
+        MAX_NESTED_RET_DISPATCH_DEPTH + 1
+    );
+
+    // Also test tcir_ret_dispatch cap directly when already at jump_depth == 64.
+    ctx.jump_depth = MAX_NESTED_RET_DISPATCH_DEPTH;
+    let st2 = (&raw mut ctx.cpu) as *mut u8;
+    let w = unsafe { crate::tcir::tcir_ret_dispatch(st2, SELF_LOOP) };
+    assert_eq!(
+        w,
+        crate::exit_kind::pack(crate::exit_kind::EXIT_RET, SELF_LOOP)
+    );
+    assert_eq!(ctx.jump_depth, MAX_NESTED_RET_DISPATCH_DEPTH);
+    ctx.jump_depth = 0;
+    assert_eq!(ctx.jump_depth, 0);
+
+    remove_code_range(0x10000, 0x11000);
+}

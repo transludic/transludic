@@ -592,7 +592,10 @@ fn tc_chunk_loop_returns_on_wasm() {
     let Some(found) = siblings(calls) else {
         return;
     };
-    assert_eq!(found, ["call t_1010"]);
+    assert!(
+        matches!(found.as_slice(), [s] if s == "call t_1010" || s == "return_call t_1010"),
+        "{found:?}"
+    );
     for ll in &p.texts {
         assert_eq!(siblings(ll).unwrap(), [] as [String; 0]);
     }

@@ -380,6 +380,9 @@ fn return_word_zero_near_misses() {
 
     // 2. `push target; ret` thunk.
     {
+        // Out-of-bounds stop address: never dispatchable even if another test set
+        // `CODE_PAGES` or `set_heap_code(true)` in this process.
+        const STOP: u32 = 0xdead_0000;
         let caller = b(|a| {
             a.call(at(1) as u64)?;
             a.add(eax, 7)?;
@@ -387,7 +390,7 @@ fn return_word_zero_near_misses() {
         });
         let thunk = b(|a| {
             a.add(eax, 3)?;
-            a.push(at(2))?;
+            a.push(STOP)?;
             a.ret()
         });
         let target = b(|a| {
@@ -404,8 +407,8 @@ fn return_word_zero_near_misses() {
         assert!(l.text[1].contains("%entry_ret"), "{}", l.text[1]);
         // target IS proved normal_ret (no %entry_ret load in tr_).
         assert!(!l.text[2].contains("%entry_ret"), "{}", l.text[2]);
-        // thunk must leave to target (at(2)) rather than returning word 0 to caller!
-        l.run(at(2), none);
+        // thunk must leave to STOP rather than returning word 0 to caller!
+        l.run(STOP, none);
     }
 
     // 3a. Callee overwriting `[ebp+4]` (its own return address through EBP).

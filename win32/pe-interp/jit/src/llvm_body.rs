@@ -4706,18 +4706,27 @@ pub fn prove_stack_switch<'a>(
 }
 
 /// Per-block check for non-split regions: whether a block has an `EXIT_RET` whose final `ESP` is
-/// derived from `entry_esp` / `entry_ebp` (NOT a coroutine stack switch) and NOT statically proved
-/// strictly greater than `entry_esp` (so it may be an intra-frame `push target; ...; ret` leaving
-/// `esp <= entry_esp` while `[entry_esp]` is still live).
+/// statically bounded at `<= entry_esp` (`Esp(d)` with `d <= 0` or `Range(lo, hi)` with `lo <= 0`),
+/// indicating an intra-frame `push target; ...; ret` while `[entry_esp]` is still live on the stack.
+/// Excludes normal epilogues (`ESP > entry_esp`), coroutine stack switches (`Foreign`), unknown
+/// stdcall post-call stacks (`AtLeast`), and dynamic stack allocations (`Stack`).
 pub(super) fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
     let n = r.blocks.len();
     let mut out = vec![false; n];
-    if r.split || n == 0 {
+    if r.split
+        || n == 0
+        || !r.blocks.iter().any(|b| {
+            b.ops
+                .iter()
+                .any(|op| matches!(op, Op::Store { .. } | Op::Store64(..) | Op::Store128(..)))
+        })
+    {
         return out;
     }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Av {
         Esp(i32),
+        Range(i32, i32),
         AtLeast(i32),
         Ebp(i32),
         Stack,
@@ -4727,23 +4736,51 @@ pub(super) fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
         fn stacky(self) -> bool {
             !matches!(self, Av::Foreign)
         }
-        fn join(self, other: Av) -> Av {
+        /// Monotone join into `self` with bounded lattice height (`Esp -> Range -> AtLeast/Stack`)
+        /// so loops that adjust `ESP` always converge in O(1) steps per block.
+        fn join_into(self, other: Av) -> Av {
             use Av::*;
             if self == other {
                 return self;
             }
             match (self, other) {
-                (Esp(a), AtLeast(b)) | (AtLeast(b), Esp(a)) if a == b => AtLeast(a),
-                (Esp(a) | AtLeast(a), Esp(b) | AtLeast(b)) if a > 0 && b > 0 => AtLeast(1),
+                (Esp(a), Esp(b)) => Range(a.min(b), a.max(b)),
+                (Esp(a), Range(lo, hi)) => Range(lo.min(a), hi.max(a)),
+                (Range(lo, hi), Esp(a)) => {
+                    if a >= lo && a <= hi {
+                        Range(lo, hi)
+                    } else if a < lo {
+                        Stack
+                    } else {
+                        AtLeast(lo)
+                    }
+                }
+                (Range(l1, h1), Range(l2, h2)) => {
+                    if l2 >= l1 && h2 <= h1 {
+                        Range(l1, h1)
+                    } else if l2 < l1 {
+                        Stack
+                    } else {
+                        AtLeast(l1)
+                    }
+                }
+                (Esp(a) | Range(a, _), AtLeast(b)) => AtLeast(a.min(b)),
+                (AtLeast(a), Esp(b) | Range(b, _) | AtLeast(b)) => {
+                    if b >= a {
+                        AtLeast(a)
+                    } else {
+                        Stack
+                    }
+                }
                 (a, b) if a.stacky() || b.stacky() => Stack,
                 _ => Foreign,
             }
         }
         fn may_be_intra(self) -> bool {
             match self {
-                Av::Esp(d) | Av::AtLeast(d) => d <= 0,
-                Av::Stack => true,
-                Av::Ebp(_) | Av::Foreign => false,
+                Av::Esp(d) => d <= 0,
+                Av::Range(lo, _) => lo <= 0,
+                Av::AtLeast(_) | Av::Ebp(_) | Av::Stack | Av::Foreign => false,
             }
         }
     }
@@ -4773,6 +4810,9 @@ pub(super) fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
                         (Av::Esp(d), Some(c), _, _) | (_, _, Av::Esp(d), Some(c)) => {
                             Av::Esp(d.wrapping_add(c as i32))
                         }
+                        (Av::Range(lo, hi), Some(c), _, _) | (_, _, Av::Range(lo, hi), Some(c)) => {
+                            Av::Range(lo.saturating_add(c as i32), hi.saturating_add(c as i32))
+                        }
                         (Av::AtLeast(d), Some(c), _, _) | (_, _, Av::AtLeast(d), Some(c)) => {
                             Av::AtLeast(d.saturating_add(c as i32))
                         }
@@ -4787,6 +4827,9 @@ pub(super) fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
                     let (va, vb) = (vals[a as usize], vals[b as usize]);
                     match (va, consts[b as usize]) {
                         (Av::Esp(d), Some(c)) => Av::Esp(d.wrapping_sub(c as i32)),
+                        (Av::Range(lo, hi), Some(c)) => {
+                            Av::Range(lo.saturating_sub(c as i32), hi.saturating_sub(c as i32))
+                        }
                         (Av::AtLeast(d), Some(c)) => Av::AtLeast(d.saturating_sub(c as i32)),
                         (Av::Ebp(d), Some(c)) => Av::Ebp(d.wrapping_sub(c as i32)),
                         _ if va.stacky() || vb.stacky() => Av::Stack,
@@ -4800,15 +4843,26 @@ pub(super) fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
                         Av::Foreign
                     }
                 }
-                Op::Select(_, a, b) => vals[a as usize].join(vals[b as usize]),
+                Op::Select(_, a, b) => {
+                    // `after_divide_error` reloads ESP/EBP via `Select(bad, LoadState(6|7), cur)`;
+                    // the continuing path after a divide error only truncates the quotient without
+                    // moving ESP/EBP, so preserve the tracked stack offset.
+                    if matches!(ops[a as usize], Op::LoadState(P_ESP | 7)) {
+                        vals[b as usize]
+                    } else if matches!(ops[b as usize], Op::LoadState(P_ESP | 7)) {
+                        vals[a as usize]
+                    } else {
+                        vals[a as usize].join_into(vals[b as usize])
+                    }
+                }
                 Op::Call(ref c) => {
                     if let Some(to) = c.cont {
                         let mut next = [Av::Foreign; 8];
                         // `c.exit.state[ESP]` is pre-call ESP (before `call` pushes the return
                         // address); a normal `ret`/`ret k` pops `4 + k`, so post-call ESP is
-                        // `>= pre_call_esp`.
+                        // `>= pre_call_esp` with an unknown upper bound (stdcall/cdecl).
                         next[ESP] = match vals[c.exit.state[ESP] as usize] {
-                            Av::Esp(d) | Av::AtLeast(d) => Av::AtLeast(d),
+                            Av::Esp(d) | Av::Range(d, _) | Av::AtLeast(d) => Av::AtLeast(d),
                             Av::Ebp(_) | Av::Stack => Av::Stack,
                             Av::Foreign => Av::Foreign,
                         };
@@ -4821,7 +4875,7 @@ pub(super) fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
                                 todo.push(to);
                             }
                             Some(old) => {
-                                let joined = std::array::from_fn(|k| old[k].join(next[k]));
+                                let joined = std::array::from_fn(|k| old[k].join_into(next[k]));
                                 if joined != *old {
                                     *old = joined;
                                     todo.push(to);
@@ -4842,7 +4896,7 @@ pub(super) fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
                                     todo.push(to);
                                 }
                                 Some(old) => {
-                                    let joined = std::array::from_fn(|k| old[k].join(next[k]));
+                                    let joined = std::array::from_fn(|k| old[k].join_into(next[k]));
                                     if joined != *old {
                                         *old = joined;
                                         todo.push(to);
