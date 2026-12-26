@@ -204,8 +204,8 @@ fn find_executable_gives_the_full_path() {
     );
 }
 
-/// Wine run shellfind3.c: a name without an extension is tried with .pif, .com, .exe and .bat in
-/// each directory in turn, then as it is, then with .cmd.
+/// Wine runs shellfind3.c and shell32_find_executable.c: a name without an extension is tried with
+/// .pif, .com, .exe, .bat, .lnk and .cmd in each directory in turn, and only then as it is.
 #[test]
 fn find_executable_tries_the_extensions_of_programs() {
     in_empty_dir(
@@ -222,8 +222,6 @@ fn find_executable_tries_the_extensions_of_programs() {
                 assert_eq!(find(ctx, "multi", None), (33, first.clone()));
                 std::fs::remove_file(crate::kernel32::resolve_path(&first)).unwrap();
             }
-            assert_eq!(find(ctx, "multi", None), none(31));
-            std::fs::remove_file(crate::kernel32::resolve_path("multi")).unwrap();
             let last = (33, here(ctx, "multi.cmd"));
             assert_eq!(find(ctx, "multi", None), last);
 

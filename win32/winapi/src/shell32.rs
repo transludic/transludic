@@ -1006,28 +1006,27 @@ pub fn ExtractIconExA(
     extract_icon_ex(ctx, &path, nIconIndex, phiconLarge, phiconSmall, nIcons)
 }
 
-/// Where FindExecutable's file is, in full: a name with a path is looked for there (one starting
-/// with ".\\" or "..\\" from `base`), any other in SearchPath's directories with `base` for the
-/// current one. A name without an extension is first tried with those of programs in each
-/// directory in turn, then as it is, then with ".cmd".
-// Source: Wine runs shellfind.c, shellfind2.c, shellfind3.c (Microsoft names no order)
+/// Where FindExecutable's file is, in full. A name with a directory is looked for there and nowhere
+/// else (a relative one from `base`), any other in `base`, the system and Windows directories and
+/// PATH's; the program's own directory isn't searched. A name without an extension is tried with
+/// .pif, .com, .exe, .bat, .lnk and .cmd in each directory in turn, and as it is only when no
+/// directory has any of those.
+// Source: Wine runs shell32_find_executable.c (testdata/find_executable.wine.txt), shellfind.c,
+// shellfind2.c and shellfind3.c (Microsoft names no order)
 fn locate_program(name: &str, base: &str) -> Option<String> {
-    let from_base = |rel: &str| format!("{}\\{rel}", base.trim_end_matches(['\\', '/']));
+    let inside = |dir: &str| format!("{}\\{name}", dir.trim_end_matches(['\\', '/']));
     let is_rooted = name.starts_with(['\\', '/']) || name.as_bytes().get(1) == Some(&b':');
-    let is_dotted = [".\\", "./", "..\\", "../"]
-        .iter()
-        .any(|dots| name.starts_with(dots));
     let places: Vec<String> = if is_rooted {
         vec![name.to_string()]
-    } else if is_dotted {
-        vec![from_base(name)]
+    } else if name.contains(['\\', '/']) {
+        vec![inside(base)]
     } else {
-        crate::kernel32::default_search_path()
-            .iter()
-            .map(|dir| match dir.as_str() {
-                "." => from_base(name),
-                dir => format!("{}\\{name}", dir.trim_end_matches(['\\', '/'])),
-            })
+        std::iter::once(inside(base))
+            .chain(
+                crate::kernel32::system_search_path()
+                    .iter()
+                    .map(|dir| inside(dir)),
+            )
             .collect()
     };
     let first_with = |extensions: &[&str]| {
@@ -1042,9 +1041,7 @@ fn locate_program(name: &str, base: &str) -> Option<String> {
     if last.is_empty() || last.contains('.') {
         return first_with(&[""]);
     }
-    first_with(&[".pif", ".com", ".exe", ".bat"])
-        .or_else(|| first_with(&[""]))
-        .or_else(|| first_with(&[".cmd"]))
+    first_with(&[".pif", ".com", ".exe", ".bat", ".lnk", ".cmd"]).or_else(|| first_with(&[""]))
 }
 
 /// FindExecutableA and FindExecutableW: the full path of a program, or SE_ERR_NOASSOC for a file

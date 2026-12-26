@@ -219,8 +219,18 @@ pub(crate) fn default_search_path() -> Vec<String> {
         }
     }
     dirs.push(".".to_string());
-    dirs.push(super::wide::SYSTEM_DIR.to_string());
-    dirs.push(super::wide::WINDOWS_DIR.to_string());
+    dirs.extend(system_search_path());
+    dirs
+}
+
+// provenance: wine-informed dlls/ntdll/loader.c RtlGetSearchPath
+/// The end of `default_search_path`, after the program's and the current directory: the system and
+/// Windows directories, then PATH's.
+pub(crate) fn system_search_path() -> Vec<String> {
+    let mut dirs = vec![
+        super::wide::SYSTEM_DIR.to_string(),
+        super::wide::WINDOWS_DIR.to_string(),
+    ];
     if let Some(path) = super::env::env_get("PATH") {
         dirs.extend(
             path.split(';')
