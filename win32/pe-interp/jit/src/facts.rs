@@ -3443,7 +3443,7 @@ impl Walk<'_> {
         }
         let p = self.x87_after(None, at, st, out);
         let t = self.x87_after(maybe, at, st, out);
-        depth(0, p.1 | t.1)
+        depth_join(p, t)
     }
 
     /// The x87 stack at a way out of the region: a return's depth, and what the code that goes

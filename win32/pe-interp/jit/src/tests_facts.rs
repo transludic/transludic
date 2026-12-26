@@ -4354,3 +4354,34 @@ fn h509_frame_escape_in_callee_saved_reg_through_maybe_target() {
         }
     }
 }
+
+/// A target that data flow alone knows and that never returns doesn't say the call never does: the
+/// pointer may hold another function. What that does to the x87 stack isn't known.
+#[test]
+fn x87_after_a_maybe_target_that_never_returns() {
+    // Below F: its facts are there when F is looked at.
+    const T: u32 = 0x800;
+    const A: u32 = 0x3000;
+    let t: Body = |a| a.ud2();
+    let f: Body = |a| {
+        let mut l = a.create_label();
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.mov(esi, T)?;
+        a.call(A as u64)?;
+        a.call(esi)?;
+        a.ret()?;
+        a.set_label(&mut l)?;
+        a.fld1()?;
+        a.ret()
+    };
+    let r = [region(T, t), region(F, f), region(A, |a| a.ret())];
+    let refs: Vec<&Region> = r.iter().collect();
+    // T's trap is said to be a breakpoint: nothing goes on for T.
+    let outside = |at: u32| (at == T).then_some(0);
+    let regs = POINTER_REGS_OUTSIDE;
+    let got = analyze_closed(&refs, PRIVATE, &outside, &|_| false, [0; 3], regs).0;
+    let of = |pc: u32| got.funcs[&pc].sum.x87_st;
+    assert_eq!(of(T), X87_NONE);
+    assert_ne!(of(F) & X87_POINTER, 0);
+}
