@@ -745,6 +745,7 @@ pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
     ("tcir_call", "i64", &["ptr", "i32"]),
     ("tcir_entry_hook", "i64", &["ptr", "i32"]),
     ("tcir_jump", "i64", &["ptr", "i32"]),
+    ("tcir_ret_dispatch", "i64", &["ptr", "i32"]),
     ("tcir_leave", "i64", &["ptr", "i32", "i32"]),
 ];
 
@@ -804,6 +805,7 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
         call_out as *const () as usize,
         t::tcir_entry_hook as *const () as usize,
         t::tcir_jump as *const () as usize,
+        t::tcir_ret_dispatch as *const () as usize,
         t::tcir_leave as *const () as usize,
     ]
 }

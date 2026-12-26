@@ -311,6 +311,10 @@ fn runtime_fns() -> Vec<(&'static str, usize)> {
         ("tcir_builtin", t::tcir_builtin as *const () as usize),
         ("tcir_call", t::tcir_call as *const () as usize),
         ("tcir_jump", t::tcir_jump as *const () as usize),
+        (
+            "tcir_ret_dispatch",
+            t::tcir_ret_dispatch as *const () as usize,
+        ),
         ("tcir_leave", t::tcir_leave as *const () as usize),
         ("tcir_bcd", runtime::tcir_bcd as *const () as usize),
     ]

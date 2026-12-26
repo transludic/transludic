@@ -134,6 +134,7 @@ pub const ROWS: &[Row] = &[
     pure("tcir_recursion_room"),
     uses("tcir_rep_movs", COPY | FLAGS, COPY),
     uses("tcir_rep_stos", EAX | ECX | EDI | FLAGS, ECX | EDI),
+    guest("tcir_ret_dispatch"),
     guest("tcir_ret_flags_trap"),
     pure("tcir_rsqrtss"),
     // A suspended thread waits in it (kernel32's hook); it reads no guest CPU state.

@@ -193,3 +193,93 @@ fn builtin_at_the_bound() {
         assert_eq!(after, want);
     }
 }
+
+/// R28: an interpreted function doing intra-frame `push label; jmp helper; ...; ret` (where
+/// `ret` pops a label pushed below `entry_esp` while the caller's return address is still on the
+/// stack) must stay inside the interpreter activation rather than returning prematurely and
+/// unwinding callers. A normal `ret` or unwind (`esp > entry_esp`) still returns immediately.
+#[test]
+fn intra_frame_push_ret_stays_in_interpreter() {
+    let _serial = serial();
+    const FN: u32 = 0x10200;
+    const RESUME: u32 = 0x10212;
+    const HELPER: u32 = 0x10230;
+    const TAIL_PUSH: u32 = 0x10250;
+    const UNWIND_FN: u32 = 0x10270;
+
+    let mut memory = Memory::leak_new(1 << 20);
+    // FN (0x10200):
+    //   mov ecx, 3               ; b9 03 00 00 00 (5B -> 0x10205)
+    // LOOP_HEAD (0x10205):
+    //   push RESUME              ; 68 12 02 01 00 (5B -> 0x1020a)
+    //   jmp HELPER (+0x21)       ; e9 21 00 00 00 (5B -> 0x1020f)
+    //   nop; nop; nop            ; 90 90 90       (3B -> 0x10212)
+    // RESUME (0x10212):
+    //   dec ecx                  ; 49             (1B)
+    //   jnz LOOP_HEAD (-0x10)    ; 75 f0          (2B)
+    //   ret                      ; c3             (1B)
+    let mut main_code = Vec::new();
+    main_code.extend([0xb9, 3, 0, 0, 0]);
+    main_code.push(0x68);
+    main_code.extend(RESUME.to_le_bytes());
+    main_code.push(0xe9);
+    main_code.extend(HELPER.wrapping_sub(0x1020f).to_le_bytes());
+    main_code.extend([0x90, 0x90, 0x90]);
+    assert_eq!(FN + main_code.len() as u32, RESUME);
+    main_code.extend([0x49, 0x75, 0xf0, 0xc3]);
+    memory[FN..][..main_code.len()].copy_from_slice(&main_code);
+
+    // HELPER (0x10230): add eax, ecx; ret  (pops RESUME with esp == entry_esp!)
+    memory[HELPER..][..3].copy_from_slice(&[0x01, 0xc8, 0xc3]);
+
+    // TAIL_PUSH (0x10250): push KEPT; ret  (tail-jumps into translated function KEPT)
+    let mut tail_code = vec![0x68];
+    tail_code.extend(KEPT.to_le_bytes());
+    tail_code.push(0xc3);
+    memory[TAIL_PUSH..][..tail_code.len()].copy_from_slice(&tail_code);
+
+    // UNWIND_FN (0x10270): add esp, 4; ret  (pops caller's caller at entry_esp + 4, esp > entry_esp)
+    memory[UNWIND_FN..][..4].copy_from_slice(&[0x83, 0xc4, 0x04, 0xc3]);
+
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        memory,
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::made(ROWS),
+    );
+    add_code_range(0x10000, 0x11000, true);
+
+    // 1. Intra-frame `push RESUME; jmp HELPER; ...; ret` loops 3 times and returns DONE in one call.
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.cpu.regs.eax = 0;
+    ctx.push32(DONE);
+    let r = run(&mut ctx, FN);
+    assert_eq!(r, DONE, "must not return prematurely at RESUME");
+    assert_eq!(ctx.cpu.regs.eax, 6);
+    assert_eq!(ctx.cpu.regs.esp, 0x80000);
+
+    // 2. Intra-frame `push KEPT; ret` dispatches translated KEPT and returns DONE.
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.cpu.regs.edx = 0;
+    ctx.push32(DONE);
+    let r = run(&mut ctx, TAIL_PUSH);
+    assert_eq!(r, DONE);
+    assert_eq!(ctx.cpu.regs.edx, 90);
+    assert_eq!(ctx.cpu.regs.esp, 0x80000);
+
+    // 3. Negative case: unwinding above entry_esp (`esp > entry_esp`) returns immediately.
+    const OUTER_RET: u32 = 0x10212; // valid code address inside CODE_PAGES!
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.push32(OUTER_RET);
+    ctx.push32(DONE);
+    let r = run(&mut ctx, UNWIND_FN);
+    assert_eq!(
+        r, OUTER_RET,
+        "ret above entry_esp must unwind out immediately even when target is valid code"
+    );
+    assert_eq!(ctx.cpu.regs.esp, 0x80000);
+
+    remove_code_range(0x10000, 0x11000);
+}

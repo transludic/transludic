@@ -65,6 +65,9 @@ pub(super) fn summary_why(r: &Region) -> Result<Summary, &'static str> {
     if r.blocks.len() > 64 {
         return Err("more than 64 blocks");
     }
+    if body::intra_frame_ret_blocks(r).into_iter().any(|b| b) {
+        return Err("intra-frame ret");
+    }
     let entry = r.entries.iter().find(|e| e.0 == r.pc);
     let entry = entry.ok_or("no primary entry")?.1 as usize;
     let mut incoming = vec![None; r.blocks.len()];
@@ -231,18 +234,23 @@ mod tests {
             Op::X87(X87::StoreF64(5)),
             Op::X87(X87::Pop),
             Op::StoreState(S_FCC, 3),
-            Op::Br(Target::Out(Exit {
-                kind: EXIT_RET,
-                pc: 6,
-                at: 0,
-                count: 0,
-                frame: 0,
-                next: 0,
-                flags: u32::MAX,
-                incomplete: false,
-                state,
-            })),
         ]);
+        let c4 = ops.len() as V;
+        ops.push(Op::Const(4));
+        let sp = ops.len() as V;
+        ops.push(Op::Bin(Bin::Add, 6, c4));
+        state[6] = sp;
+        ops.push(Op::Br(Target::Out(Exit {
+            kind: EXIT_RET,
+            pc: 6,
+            at: 0,
+            count: 0,
+            frame: 0,
+            next: 0,
+            flags: u32::MAX,
+            incomplete: false,
+            state,
+        })));
         let mut r = Region {
             entries: vec![(0, 0)],
             blocks: vec![Block { pc: 0, ops }],
@@ -295,8 +303,13 @@ mod tests {
         let mut again = same;
         again[1] = 3;
         body.push(Op::BrIf(1, edge(1, again)));
+        let c4 = body.len() as V;
+        body.push(Op::Const(4));
+        let sp = body.len() as V;
+        body.push(Op::Bin(Bin::Add, 6, c4));
         let mut state = same;
         state[0] = 2;
+        state[6] = sp;
         body.push(Op::Br(Target::Out(Exit {
             kind: EXIT_RET,
             pc: 6,
@@ -315,8 +328,8 @@ mod tests {
         };
         let s = summary(&r).unwrap();
         assert_eq!(s.live, (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6));
-        assert_eq!(s.may, 1 | (1 << 1) | (1 << 3));
-        assert_eq!(s.must, 1);
+        assert_eq!(s.may, 1 | (1 << 1) | (1 << 3) | (1 << 6));
+        assert_eq!(s.must, 1 | (1 << 6));
         assert_eq!(s.overwritten(), 1);
         assert_eq!(s.preserved(), GPRS & !s.may);
         r.split = true;
@@ -402,13 +415,17 @@ impl Signature {
         if offsets.contains(&None) {
             return Err("block the entry doesn't reach");
         }
+        let pop = pop.ok_or("no return")?;
+        if pop <= 0 {
+            return Err("intra-frame ret");
+        }
         Ok(Self {
             pc: r.pc,
             entry,
             inputs,
             outputs: s.may | 1 << P_FLAGS,
             result: results.trailing_zeros(),
-            pop: pop.ok_or("no return")?,
+            pop,
             words: [None; 2],
         })
     }

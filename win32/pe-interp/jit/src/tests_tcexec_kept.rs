@@ -12,7 +12,7 @@ use runtime::{CPU, Context, FuncFn, Memory};
 
 use crate::tests_tcexec_fns::{
     CODE, DATA, Hooks, SPAN, STACK, assemble, b, blocks_of, check_target, diff, fun, init,
-    interp_until, load, lower_leaf, out, stubs,
+    interp_until, load, load_modules, lower_leaf, out, stubs,
 };
 use crate::{front, ir, llvm};
 
@@ -254,5 +254,250 @@ fn unwound_to_a_block_without_an_entry() {
                 }
             }
         }
+    }
+}
+
+/// R28: a compiled caller (whose return address is NOT a kept entry) calls a compiled callee that
+/// pushes callee-saved registers and executes an intra-frame `push target; ...; ret` (`esp <= entry_esp`)
+/// into a second compiled function `target`, which pops the saved registers and executes `ret`
+/// back to the caller. The callee must redirect via `@tcir_ret_jump` and normalize the returned
+/// address back to word 0 so the caller resumes natively with zero dropped entries.
+///
+/// Also verifies that `intra_frame_ret_blocks` does NOT emit `@tcir_ret_jump` for normal
+/// `esp > entry_esp` epilogues or for coroutine stack switches (`mov esp, [mem]; ret`).
+#[test]
+fn intra_frame_push_ret_resumes_compiled_caller() {
+    let _serial = crate::tests_exec::serial();
+    const CALLER: u32 = 0x10000;
+    const MID: u32 = 0x10100;
+    const TARGET: u32 = 0x10200;
+    const NORMAL: u32 = 0x10300;
+    const SWITCH: u32 = 0x10400;
+
+    // CALLER: push esi; call MID; add eax, 100; pop esi; ret  (return address after call is unkept!)
+    let caller_code = assemble(
+        &b(|a| {
+            a.push(esi)?;
+            a.call(MID as u64)?;
+            a.add(eax, 100)?;
+            a.pop(esi)?;
+            a.ret()
+        }),
+        CALLER,
+        "r28_caller",
+    );
+    let caller_ret = CALLER + 1 + 5;
+
+    // MID: push ebx; push esi; mov ebx, dword ptr [DATA]; push ebx; add eax, 7; ret
+    // (at `ret`: pops TARGET from [entry_esp - 12], leaving esp = entry_esp - 8 <= entry_esp)
+    let mid_code = assemble(
+        &b(|a| {
+            a.push(ebx)?;
+            a.push(esi)?;
+            a.mov(ebx, dword_ptr(DATA))?;
+            a.push(ebx)?;
+            a.add(eax, 7)?;
+            a.ret()
+        }),
+        MID,
+        "r28_mid",
+    );
+
+    // TARGET: add eax, 50; pop esi; pop ebx; ret  (pops CALLER's return address at entry_esp!)
+    let target_code = assemble(
+        &b(|a| {
+            a.add(eax, 50)?;
+            a.pop(esi)?;
+            a.pop(ebx)?;
+            a.ret()
+        }),
+        TARGET,
+        "r28_target",
+    );
+
+    // NORMAL (negative check): push ebp; mov ebp, esp; add eax, 1; mov esp, ebp; pop ebp; ret
+    let normal_code = assemble(
+        &b(|a| {
+            a.push(ebp)?;
+            a.mov(ebp, esp)?;
+            a.add(eax, 1)?;
+            a.mov(esp, ebp)?;
+            a.pop(ebp)?;
+            a.ret()
+        }),
+        NORMAL,
+        "r28_normal",
+    );
+
+    // SWITCH (negative check): mov esp, dword ptr [DATA + 4]; ret (coroutine stack switch!)
+    let switch_code = assemble(
+        &b(|a| {
+            a.mov(esp, dword_ptr(DATA + 4))?;
+            a.ret()
+        }),
+        SWITCH,
+        "r28_switch",
+    );
+
+    let lower = |pc: u32, bytes: &[u8], splits: &[u32]| {
+        let blks = blocks_of(bytes, pc, splits);
+        let refs: Vec<_> = blks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        front::tcfn::lower(&front::tcfn::form(pc, &refs).unwrap()).0
+    };
+    let r_caller = lower(CALLER, &caller_code, &[caller_ret]);
+    let r_mid = lower(MID, &mid_code, &[]);
+    let r_target = lower(TARGET, &target_code, &[]);
+    let r_normal = lower(NORMAL, &normal_code, &[]);
+    let r_switch = lower(SWITCH, &switch_code, &[]);
+
+    let regs = [r_caller, r_mid, r_target, r_normal, r_switch];
+    let by_pc: HashMap<u32, &ir::Region> = regs.iter().map(|r| (r.pc, r)).collect();
+    let resolve = |pc: u32| by_pc.contains_key(&pc).then(|| format!("tcc_{pc:x}"));
+    let mut plan = llvm::Indirect::new(&regs, &[], |_| true);
+    plan.registers = Some(&crate::calls::X86_64);
+    // Start-only kept entries: caller_ret is NOT kept!
+    plan.kept = Some(
+        regs.iter()
+            .map(|r| (r.pc, BTreeSet::from([r.pc])))
+            .collect(),
+    );
+
+    let (ll_caller_p, ll_caller_r) = llvm::module_tc_linked(&regs[0], &by_pc, &resolve, &plan);
+    let (ll_mid_p, ll_mid_r) = llvm::module_tc_linked(&regs[1], &by_pc, &resolve, &plan);
+    let (ll_target_p, ll_target_r) = llvm::module_tc_linked(&regs[2], &by_pc, &resolve, &plan);
+    let (ll_normal_p, ll_normal_r) = llvm::module_tc_linked(&regs[3], &by_pc, &resolve, &plan);
+    let (ll_switch_p, ll_switch_r) = llvm::module_tc_linked(&regs[4], &by_pc, &resolve, &plan);
+    let ll_caller_r = ll_caller_r.unwrap();
+    let ll_mid_r = ll_mid_r.unwrap();
+    let ll_target_r = ll_target_r.unwrap();
+    let ll_normal_r = ll_normal_r.unwrap();
+    let ll_switch_r = ll_switch_r.unwrap();
+
+    for (kind, needle, mid, normal, switch) in [
+        (
+            "portable",
+            "@tcir_ret_dispatch(",
+            &ll_mid_p,
+            &ll_normal_p,
+            &ll_switch_p,
+        ),
+        (
+            "register",
+            "@tcir_ret_jump(",
+            &ll_mid_r,
+            &ll_normal_r,
+            &ll_switch_r,
+        ),
+    ] {
+        assert!(
+            mid.contains(needle),
+            "{kind} MID (esp = entry_esp - 8 at ret) must emit {needle}:\n{mid}"
+        );
+        assert!(
+            !normal.contains(needle),
+            "{kind} NORMAL (esp = entry_esp + 4 at ret) must NOT emit {needle}:\n{normal}"
+        );
+        assert!(
+            !switch.contains(needle),
+            "{kind} SWITCH (foreign esp at ret) must NOT emit {needle}:\n{switch}"
+        );
+    }
+
+    let stub_ll = stubs(&[MID, TARGET].into());
+    for (kind, mods) in [
+        (
+            "portable",
+            [
+                ll_caller_p.as_str(),
+                ll_mid_p.as_str(),
+                ll_target_p.as_str(),
+                stub_ll.as_str(),
+            ],
+        ),
+        (
+            "register",
+            [
+                ll_caller_r.as_str(),
+                ll_mid_r.as_str(),
+                ll_target_r.as_str(),
+                stub_ll.as_str(),
+            ],
+        ),
+    ] {
+        let Some(m) = load_modules(
+            &mods,
+            &format!("r28_intra_push_ret_{kind}"),
+            &[CALLER, MID, TARGET],
+        ) else {
+            return;
+        };
+
+        static FNS: Mutex<[usize; 3]> = Mutex::new([0; 3]);
+        *FNS.lock().unwrap() = [m.fns[0] as usize, m.fns[1] as usize, m.fns[2] as usize];
+        fn run_caller(ctx: &mut Context, entry: u32) -> u32 {
+            let f =
+                unsafe { std::mem::transmute::<usize, runtime::tcir::TFn>(FNS.lock().unwrap()[0]) };
+            runtime::tcir::enter(ctx, entry, CALLER, f)
+        }
+        fn run_mid(ctx: &mut Context, entry: u32) -> u32 {
+            let f =
+                unsafe { std::mem::transmute::<usize, runtime::tcir::TFn>(FNS.lock().unwrap()[1]) };
+            runtime::tcir::enter(ctx, entry, MID, f)
+        }
+        fn run_target(ctx: &mut Context, entry: u32) -> u32 {
+            let f =
+                unsafe { std::mem::transmute::<usize, runtime::tcir::TFn>(FNS.lock().unwrap()[2]) };
+            runtime::tcir::enter(ctx, entry, TARGET, f)
+        }
+        let rows: &'static [(u32, FuncFn)] = Box::leak(Box::new([
+            (CALLER, run_caller as FuncFn),
+            (caller_ret, dropped as FuncFn),
+            (MID, run_mid as FuncFn),
+            (TARGET, run_target as FuncFn),
+        ]));
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::made(rows),
+        );
+        ctx.memory.bytes[CALLER as usize..][..caller_code.len()].copy_from_slice(&caller_code);
+        ctx.memory.bytes[MID as usize..][..mid_code.len()].copy_from_slice(&mid_code);
+        ctx.memory.bytes[TARGET as usize..][..target_code.len()].copy_from_slice(&target_code);
+
+        let reset = |ctx: &mut Context| {
+            init(ctx, 1);
+            ctx.memory.write::<u32>(DATA, TARGET);
+            ctx.cpu.regs.eax = 10;
+            ctx.cpu.regs.ebx = 0x1111_2222;
+            ctx.cpu.regs.esi = 0x3333_4444;
+            ctx.unwinding = false;
+        };
+        reset(&mut ctx);
+        let sentinel = ctx.memory.read::<u32>(STACK);
+        let mut ret = CALLER;
+        while ret != sentinel {
+            ret = interp_until(&mut ctx, ret, 1000, None).unwrap();
+        }
+        let want = out(&ctx, ret);
+        assert_eq!(ctx.cpu.regs.eax, 10 + 7 + 50 + 100);
+
+        reset(&mut ctx);
+        let dropped_before = runtime::interp_api::dropped_entries();
+        let got = ctx.dispatch(CALLER);
+        let dropped_after = runtime::interp_api::dropped_entries();
+        let bad = diff(&out(&ctx, got), &want, 0);
+        assert!(
+            bad.is_empty(),
+            "{kind}: compiled mismatch vs interpreter: {bad:?}"
+        );
+        assert_eq!(
+            dropped_after - dropped_before,
+            0,
+            "{kind} R28: caller must resume natively after intra-frame push; ret with 0 dropped entries"
+        );
+        assert_eq!((ctx.depth, ctx.cpu.regs.esp), (0, STACK + 4));
     }
 }

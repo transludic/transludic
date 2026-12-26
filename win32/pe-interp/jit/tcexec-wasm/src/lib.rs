@@ -395,7 +395,7 @@ pub extern "C" fn tcx_extern() -> usize {
         tcir_rcpss tcir_rsqrtss tcir_f2xm1 tcir_fscale tcir_fyl2x tcir_fyl2xp1 tcir_fpu_image
         tcir_xchg tcir_x87 tcir_fist tcir_locked tcir_port_in tcir_rep_movs tcir_rep_stos
         tcir_cmpxchg tcir_cmpxchg8b tcir_divide_error tcir_trap tcir_ret_flags_trap tcir_fprem tcir_fprem_cc tcir_ldmxcsr tcir_maskmov
-        tcir_attention tcir_left)
+        tcir_attention tcir_left tcir_ret_dispatch)
 }
 
 /// The runtime's layout values the stubs define for a module (tests_tcexec_fns.rs `stubs`

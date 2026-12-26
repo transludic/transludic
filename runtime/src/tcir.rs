@@ -1056,6 +1056,37 @@ pub unsafe extern "C-unwind" fn tcir_jump(st: *mut u8, target: u32) -> u64 {
     })
 }
 
+/// Dispatch an intra-frame `ret` target (`esp <= entry_esp`, `target != entry_ret`) while the
+/// current frame's `[entry_esp]` is still live on the guest stack.
+///
+/// Only dispatches when `target` is a dispatchable guest target (a translated entry, builtin,
+/// copied code, or executable interpreter address) and does not escape an active attention
+/// callback. Otherwise returns `EXIT_RET | target` so host callback sentinels and test stop
+/// addresses unwind cleanly instead of panicking on an unknown address.
+///
+/// # Safety
+/// As for `tcir_left`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_ret_dispatch(st: *mut u8, target: u32) -> u64 {
+    let ctx = unsafe { ctx_of(st) };
+    catch_callback_jump(ctx, |ctx| {
+        if ctx.escaped_attention(target) {
+            return crate::exit_kind::pack(EXIT_JUMP, target);
+        }
+        if !ctx.can_dispatch(target) {
+            return crate::exit_kind::pack(EXIT_RET, target);
+        }
+        if ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            let word = crate::interrupt::serve_attention(ctx, target);
+            if word != 0 {
+                return word;
+            }
+        }
+        let pc = ctx.dispatch(target);
+        left(ctx, pc)
+    })
+}
+
 /// Out of a body at `pc` with a `kind` that is the runtime's to deal with: EXIT_TRAP, EXIT_GAP,
 /// EXIT_GUARD, EXIT_ENTRY (which doesn't return).
 ///

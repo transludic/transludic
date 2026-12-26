@@ -100,6 +100,9 @@ pub(super) fn refusal(r: &Region) -> Option<&'static str> {
             _ => "other op",
         });
     }
+    if body::intra_frame_ret_blocks(r).into_iter().any(|b| b) {
+        return Some("intra-frame ret");
+    }
     Some(if return_body(r, false) {
         "too large"
     } else {
@@ -108,6 +111,9 @@ pub(super) fn refusal(r: &Region) -> Option<&'static str> {
 }
 
 fn return_body(r: &Region, integer: bool) -> bool {
+    if body::intra_frame_ret_blocks(r).into_iter().any(|b| b) {
+        return false;
+    }
     let allowed = if integer { integer_op } else { scalar };
     let mut returns = false;
     for op in r.blocks.iter().flat_map(|b| &b.ops) {
@@ -138,7 +144,11 @@ pub(super) fn guarded(r: &Region) -> bool {
 /// A direct tail jump can dispatch through the runtime. Such helpers
 /// need a real depth frame and full exit handling even when inlined.
 pub(super) fn guarded_body(r: &Region, allow_tail: bool) -> bool {
-    if r.split || r.hooked || r.blocks.len() > GUARDED_BLOCKS {
+    if r.split
+        || r.hooked
+        || r.blocks.len() > GUARDED_BLOCKS
+        || body::intra_frame_ret_blocks(r).into_iter().any(|b| b)
+    {
         return false;
     }
     let Some(&(_, entry)) = r.entries.iter().find(|&&(pc, _)| pc == r.pc) else {

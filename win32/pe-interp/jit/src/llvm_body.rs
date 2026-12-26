@@ -709,8 +709,116 @@ impl Lx<'_> {
     /// popped 0, and `EXIT_RET | pc` on any other mismatch (which a compiled caller's `come_back`
     /// promotes to `EXIT_JUMP | pc`, while `t_X` preserves `EXIT_RET` for standalone runs).
     /// On wasm's shared body, a middle entry still returns `EXIT_RET | pc`.
-    fn leave_checked_ret(&mut self, regs: &Regs, pc: &str) {
+    ///
+    /// When `self.intra_ret` holds (`ESP` is derived from `entry_esp`/`entry_ebp` and not proved
+    /// `> entry_esp`, so not a stack-switch and not a normal `ret` epilogue), a mismatch with
+    /// `pc != 0` and `entry_esp - esp <= 1 MiB` is an intra-frame `push target; ...; ret` while
+    /// `[entry_esp]` is still live on the stack: dispatch `pc` via `@tcir_ret_jump` -> `tcir_ret_dispatch`
+    /// and normalize the returned word against `%entry_ret` so callers do not unwind.
+    fn leave_checked_ret(&mut self, regs: &Regs, pc: &str, flags: &str) {
+        const INTRA_FRAME_LIMIT: u32 = 0x10_0000;
         let live = self.ret_live();
+        if self.intra_ret && !self.r.split && !self.is_separate_mid() {
+            let (ok_bb, wild_bb, redir_bb, out_bb) = (
+                self.fresh("retnorm"),
+                self.fresh("retwild"),
+                self.fresh("retredir"),
+                self.fresh("retout"),
+            );
+            let tag = self.fresh("out");
+            let fp = self.load_ret_fp(&tag);
+            let _ = writeln!(
+                self.body,
+                "  %{tag}ok = icmp eq i32 {pc}, %entry_ret\n  br i1 %{tag}ok, label %{ok_bb}, label %{wild_bb}, !prof !5"
+            );
+            self.label(ok_bb);
+            if self.is_shared_mid() {
+                let _ = writeln!(
+                    self.body,
+                    "  %{tag}nz0 = zext i32 {pc} to i64\n  %{tag}nw0 = select i1 %at_start, i64 0, i64 %{tag}nz0"
+                );
+                let text = self.row().ret_word(
+                    &format!("{tag}n"),
+                    &call_args(regs, "0"),
+                    &format!("%{tag}nw0"),
+                    &fp,
+                );
+                self.body += &text;
+            } else {
+                let masked = Self::mask_regs(regs, live);
+                let text = self
+                    .row()
+                    .ret_normal(&format!("{tag}n"), &call_args(&masked, "0"), &fp);
+                self.body += &text;
+            }
+            self.label(wild_bb);
+            let _ = writeln!(
+                self.body,
+                "  %{tag}delta = sub i32 %esp, {}\n  %{tag}in = icmp ule i32 %{tag}delta, {INTRA_FRAME_LIMIT}\n  %{tag}nzp = icmp ne i32 {pc}, 0\n  %{tag}go0 = and i1 %{tag}in, %{tag}nzp",
+                regs[ESP]
+            );
+            let go = if self.is_shared_mid() {
+                let _ = writeln!(self.body, "  %{tag}go = and i1 %at_start, %{tag}go0");
+                format!("%{tag}go")
+            } else {
+                format!("%{tag}go0")
+            };
+            let _ = writeln!(
+                self.body,
+                "  br i1 {go}, label %{redir_bb}, label %{out_bb}"
+            );
+            self.label(redir_bb);
+            self.store_state(S_FLAGS, flags);
+            let row = self.row();
+            let ctag = self.fresh("rj");
+            self.body += &row.call(&ctag, How::Call, "@tcir_ret_jump", &call_args(regs, pc));
+            let (rtext, res) = row.results(&ctag, "%st", "%mem");
+            self.body += &rtext;
+            self.body += &row.word(&ctag);
+            let w = format!("%{ctag}w64");
+            let rfp = if self.vmask & TC_X87 != 0
+                && self.facts.is_some_and(|f| f.fp.contains(&self.r.pc))
+            {
+                let ftag = format!("{tag}rfp");
+                let _ = writeln!(
+                    self.body,
+                    "  %{ftag}vst = getelementptr inbounds i8, ptr {}, i64 {TC_FPU_ST}
+  %{ftag}top = getelementptr i8, ptr {}, i64 {TC_FPU_TOP}
+  %{ftag}v = load i32, ptr %{ftag}top, align 4
+  %{ftag}i = and i32 %{ftag}v, 7
+  %{ftag}p = getelementptr double, ptr %{ftag}vst, i32 %{ftag}i
+  %{ftag} = load double, ptr %{ftag}p, align 8",
+                    res.st, res.st
+                );
+                format!("%{ftag}")
+            } else {
+                "poison".into()
+            };
+            self.leave_normalized_state_fp(&res.regs, &res.st, &res.mem, &w, "%entry_ret", &rfp);
+            self.label(out_bb);
+            let _ = writeln!(
+                self.body,
+                "  %{tag}z = zext i32 {pc} to i64
+  %{tag}z0 = icmp eq i32 {pc}, 0
+  %{tag}j = or i64 %{tag}z, {}
+  %{tag}nz = select i1 %{tag}z0, i64 %{tag}j, i64 %{tag}z",
+                u64::from(EXIT_JUMP) << 32
+            );
+            let out_w = if self.is_shared_mid() {
+                let _ = writeln!(
+                    self.body,
+                    "  %{tag}mw = select i1 %at_start, i64 %{tag}nz, i64 %{tag}z"
+                );
+                format!("%{tag}mw")
+            } else {
+                format!("%{tag}nz")
+            };
+            let text = self
+                .row()
+                .ret_word(&format!("{tag}w"), &call_args(regs, "0"), &out_w, &fp);
+            self.body += &text;
+            return;
+        }
         if live != crate::facts::ALL && !(self.mid && !self.row().mid_apart) {
             let (ok_bb, wild_bb) = (self.fresh("retnorm"), self.fresh("retwild"));
             let tag = self.fresh("out");
@@ -783,7 +891,7 @@ impl Lx<'_> {
 
     /// Out of a body with explicit `st`, `mem`, and packed exit word (used inside sub-branches
     /// where emitting `STATE_MARK` would not dominate later blocks).
-    fn leave_with_state(&mut self, regs: &Regs, st: &str, mem: &str, word: &str) {
+    fn leave_with_state_fp(&mut self, regs: &Regs, st: &str, mem: &str, word: &str, fp: &str) {
         let tag = self.fresh("out");
         let args = Args {
             regs: regs.each_ref().map(String::as_str),
@@ -791,24 +899,29 @@ impl Lx<'_> {
             mem,
             pc: "0",
         };
-        let text = self.row().ret_word(&tag, &args, word, "poison");
+        let text = self.row().ret_word(&tag, &args, word, fp);
         self.body += &text;
+    }
+
+    fn leave_with_state(&mut self, regs: &Regs, st: &str, mem: &str, word: &str) {
+        self.leave_with_state_fp(regs, st, mem, word, "poison");
     }
 
     /// Out of a primary body with a packed word from the runtime or a middle/split body: an
     /// `EXIT_RET` matching `expected` (an i32 operand, usually `%entry_ret`) becomes 0, and a
     /// mismatching 0 becomes `EXIT_JUMP | 0`. On wasm's shared body, a middle entry leaves the
     /// word as-is.
-    fn leave_normalized_state(
+    fn leave_normalized_state_fp(
         &mut self,
         regs: &Regs,
         st: &str,
         mem: &str,
         word: &str,
         expected: &str,
+        fp: &str,
     ) {
         if self.r.split || self.is_separate_mid() {
-            return self.leave_with_state(regs, st, mem, word);
+            return self.leave_with_state_fp(regs, st, mem, word, fp);
         }
         let tag = self.fresh("norm");
         let _ = writeln!(
@@ -829,7 +942,18 @@ impl Lx<'_> {
         } else {
             format!("%{tag}w")
         };
-        self.leave_with_state(regs, st, mem, &out);
+        self.leave_with_state_fp(regs, st, mem, &out, fp);
+    }
+
+    fn leave_normalized_state(
+        &mut self,
+        regs: &Regs,
+        st: &str,
+        mem: &str,
+        word: &str,
+        expected: &str,
+    ) {
+        self.leave_normalized_state_fp(regs, st, mem, word, expected, "poison");
     }
 
     fn leave_normalized(&mut self, regs: &Regs, word: &str) {
@@ -1163,7 +1287,7 @@ impl Lx<'_> {
                         self.leave_normal(&regs);
                     }
                 } else {
-                    self.leave_checked_ret(&regs, &pc);
+                    self.leave_checked_ret(&regs, &pc, &flags);
                 }
             }
             EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK => {
@@ -2907,6 +3031,38 @@ pub(super) fn attention_helper(row: &Row) -> String {
     s + "}\n\n"
 }
 
+/// Shared cold trampoline for intra-frame `push target; ...; ret` dispatches: stores the 8 GPRs
+/// to `%st`, calls `tcir_ret_dispatch(st, pc)`, reloads the 8 GPRs, and returns the exit word.
+pub(super) fn ret_jump_helper(row: &Row) -> String {
+    let mut s = String::new();
+    if row.arch == "x86_64" {
+        s += "$tcir_ret_jump = comdat any\n";
+        s += &row.define_as("tcir_ret_jump", "weak_odr hidden ", " noinline cold comdat");
+    } else {
+        s += &row.define_as("tcir_ret_jump", "internal ", " noinline cold");
+    }
+    s += "entry:\n";
+    for (k, r) in REGS.iter().enumerate() {
+        let off = param_off(k as u32);
+        let _ = writeln!(
+            s,
+            "  %{r}_sp = getelementptr inbounds i8, ptr %st, i64 {off}\n  store i32 %{r}, ptr %{r}_sp, align 4, !tbaa !2"
+        );
+    }
+    s += "  %w = call i64 @tcir_ret_dispatch(ptr %st, i32 %pc_in)\n";
+    let mut out_regs: [String; 8] = Default::default();
+    for (k, r) in REGS.iter().enumerate() {
+        let off = param_off(k as u32);
+        let _ = writeln!(
+            s,
+            "  %{r}_lp = getelementptr inbounds i8, ptr %st, i64 {off}\n  %{r}_o = load i32, ptr %{r}_lp, align 4, !tbaa !2"
+        );
+        out_regs[k] = format!("%{r}_o");
+    }
+    s += &row.ret_word("o", &call_args(&out_regs, "0"), "%w", "poison");
+    s + "}\n\n"
+}
+
 /// The declarations a module of bodies needs: not of what it has itself.
 pub(super) fn declarations(text: &str, decls: &mut Vec<String>) {
     let name = |line: &str| Some(line.split_once('@')?.1.split_once('(')?.0.to_string());
@@ -2920,6 +3076,7 @@ pub(super) fn declarations(text: &str, decls: &mut Vec<String>) {
         "declare i64 @tcir_leave(ptr, i32, i32)",
         "declare i64 @tcir_call(ptr, i32)",
         "declare i64 @tcir_jump(ptr, i32)",
+        "declare i64 @tcir_ret_dispatch(ptr, i32)",
         "declare i64 @tcir_left(ptr, i32)",
     ] {
         if name(d).is_some_and(|n| text.contains(&format!("@{n}("))) {
@@ -4546,6 +4703,168 @@ pub fn prove_stack_switch<'a>(
         }
     }
     switched
+}
+
+/// Per-block check for non-split regions: whether a block has an `EXIT_RET` whose final `ESP` is
+/// derived from `entry_esp` / `entry_ebp` (NOT a coroutine stack switch) and NOT statically proved
+/// strictly greater than `entry_esp` (so it may be an intra-frame `push target; ...; ret` leaving
+/// `esp <= entry_esp` while `[entry_esp]` is still live).
+pub(super) fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
+    let n = r.blocks.len();
+    let mut out = vec![false; n];
+    if r.split || n == 0 {
+        return out;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Av {
+        Esp(i32),
+        AtLeast(i32),
+        Ebp(i32),
+        Stack,
+        Foreign,
+    }
+    impl Av {
+        fn stacky(self) -> bool {
+            !matches!(self, Av::Foreign)
+        }
+        fn join(self, other: Av) -> Av {
+            use Av::*;
+            if self == other {
+                return self;
+            }
+            match (self, other) {
+                (Esp(a), AtLeast(b)) | (AtLeast(b), Esp(a)) if a == b => AtLeast(a),
+                (Esp(a) | AtLeast(a), Esp(b) | AtLeast(b)) if a > 0 && b > 0 => AtLeast(1),
+                (a, b) if a.stacky() || b.stacky() => Stack,
+                _ => Foreign,
+            }
+        }
+        fn may_be_intra(self) -> bool {
+            match self {
+                Av::Esp(d) | Av::AtLeast(d) => d <= 0,
+                Av::Stack => true,
+                Av::Ebp(_) | Av::Foreign => false,
+            }
+        }
+    }
+
+    let mut states: Vec<Option<[Av; 8]>> = vec![None; n];
+    let s = start(r) as usize;
+    let mut entry = [Av::Foreign; 8];
+    entry[ESP] = Av::Esp(0);
+    entry[7] = Av::Ebp(0);
+    states[s] = Some(entry);
+    let mut todo = vec![s];
+    while let Some(bi) = todo.pop() {
+        let Some(st) = states[bi] else { continue };
+        let ops = &r.blocks[bi].ops;
+        let mut vals = vec![Av::Foreign; ops.len()];
+        let mut consts: Vec<Option<u32>> = vec![None; ops.len()];
+        for (vi, op) in ops.iter().enumerate() {
+            let v = match *op {
+                Op::Param(k) if (k as usize) < 8 => st[k as usize],
+                Op::Const(c) => {
+                    consts[vi] = Some(c);
+                    Av::Foreign
+                }
+                Op::Bin(Bin::Add, a, b) => {
+                    let (va, vb) = (vals[a as usize], vals[b as usize]);
+                    match (va, consts[b as usize], vb, consts[a as usize]) {
+                        (Av::Esp(d), Some(c), _, _) | (_, _, Av::Esp(d), Some(c)) => {
+                            Av::Esp(d.wrapping_add(c as i32))
+                        }
+                        (Av::AtLeast(d), Some(c), _, _) | (_, _, Av::AtLeast(d), Some(c)) => {
+                            Av::AtLeast(d.saturating_add(c as i32))
+                        }
+                        (Av::Ebp(d), Some(c), _, _) | (_, _, Av::Ebp(d), Some(c)) => {
+                            Av::Ebp(d.wrapping_add(c as i32))
+                        }
+                        _ if va.stacky() || vb.stacky() => Av::Stack,
+                        _ => Av::Foreign,
+                    }
+                }
+                Op::Bin(Bin::Sub, a, b) => {
+                    let (va, vb) = (vals[a as usize], vals[b as usize]);
+                    match (va, consts[b as usize]) {
+                        (Av::Esp(d), Some(c)) => Av::Esp(d.wrapping_sub(c as i32)),
+                        (Av::AtLeast(d), Some(c)) => Av::AtLeast(d.saturating_sub(c as i32)),
+                        (Av::Ebp(d), Some(c)) => Av::Ebp(d.wrapping_sub(c as i32)),
+                        _ if va.stacky() || vb.stacky() => Av::Stack,
+                        _ => Av::Foreign,
+                    }
+                }
+                Op::Bin(Bin::And, a, b) => {
+                    if vals[a as usize].stacky() || vals[b as usize].stacky() {
+                        Av::Stack
+                    } else {
+                        Av::Foreign
+                    }
+                }
+                Op::Select(_, a, b) => vals[a as usize].join(vals[b as usize]),
+                Op::Call(ref c) => {
+                    if let Some(to) = c.cont {
+                        let mut next = [Av::Foreign; 8];
+                        // `c.exit.state[ESP]` is pre-call ESP (before `call` pushes the return
+                        // address); a normal `ret`/`ret k` pops `4 + k`, so post-call ESP is
+                        // `>= pre_call_esp`.
+                        next[ESP] = match vals[c.exit.state[ESP] as usize] {
+                            Av::Esp(d) | Av::AtLeast(d) => Av::AtLeast(d),
+                            Av::Ebp(_) | Av::Stack => Av::Stack,
+                            Av::Foreign => Av::Foreign,
+                        };
+                        // ABI callee-saved frame pointer.
+                        next[7] = vals[c.exit.state[7] as usize];
+                        let to = to as usize;
+                        match &mut states[to] {
+                            None => {
+                                states[to] = Some(next);
+                                todo.push(to);
+                            }
+                            Some(old) => {
+                                let joined = std::array::from_fn(|k| old[k].join(next[k]));
+                                if joined != *old {
+                                    *old = joined;
+                                    todo.push(to);
+                                }
+                            }
+                        }
+                    }
+                    Av::Foreign
+                }
+                Op::Br(ref t) | Op::BrIf(_, ref t) => {
+                    match t {
+                        Target::Block(e) => {
+                            let next = std::array::from_fn(|k| vals[e.args[k] as usize]);
+                            let to = e.to as usize;
+                            match &mut states[to] {
+                                None => {
+                                    states[to] = Some(next);
+                                    todo.push(to);
+                                }
+                                Some(old) => {
+                                    let joined = std::array::from_fn(|k| old[k].join(next[k]));
+                                    if joined != *old {
+                                        *old = joined;
+                                        todo.push(to);
+                                    }
+                                }
+                            }
+                        }
+                        Target::Out(x) if x.kind == EXIT_RET => {
+                            if vals[x.state[ESP] as usize].may_be_intra() {
+                                out[bi] = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    Av::Foreign
+                }
+                _ => Av::Foreign,
+            };
+            vals[vi] = v;
+        }
+    }
+    out
 }
 
 /// Compute the inter-procedural call / tail-jump / predicted-call cycle cut set over `regions`:

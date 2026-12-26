@@ -715,6 +715,25 @@ impl Context {
         self.dispatch(pc)
     }
 
+    /// Whether `dispatch(pc)` can handle `pc` (a translated entry, builtin, copied code, or an
+    /// executable interpreter address) without panicking on an unknown address.
+    pub(crate) fn can_dispatch(&self, pc: u32) -> bool {
+        let slot = func_slot(pc);
+        let s = self.func_cache[slot];
+        if s.pc == pc && s.target().is_some() {
+            return true;
+        }
+        if self.find_func(pc).is_some() || self.find_block(pc).is_some() {
+            return true;
+        }
+        if let Some(src) = self.copied_code(pc)
+            && self.find_func(src).is_some()
+        {
+            return true;
+        }
+        crate::interp::entry(self, pc).is_some()
+    }
+
     #[cold]
     #[inline(never)]
     fn dispatch_slow(&mut self, pc: u32) -> u32 {

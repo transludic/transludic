@@ -1334,7 +1334,7 @@ fn back_edge() {
 /// returns: the return address, or an address to resume at (see `note_resume`).
 pub fn resume(ctx: &mut Context, x: BlockExit) -> u32 {
     ctx.depth += 1;
-    let r = body_from(ctx, x.next, Some(x));
+    let r = body_from(ctx, x.next, Some(x), None);
     ctx.depth -= 1;
     r
 }
@@ -1367,8 +1367,14 @@ pub fn resumed(pc: u32) {
     note_resume(pc);
 }
 
+/// Maximum frame depth below `entry_esp` treated as an intra-frame `push target; ...; ret`
+/// rather than a return to a caller or an unwind above `entry_esp`. Normal returns (`ret [imm16]`)
+/// leave `esp = entry_esp + 4 + imm16`, whose wrapping difference `entry_esp.wrapping_sub(esp)` is
+/// `>= 0xfffe_fffc`, completely disjoint from `0..=INTRA_FRAME_LIMIT`.
+const INTRA_FRAME_LIMIT: u32 = 0x10_0000;
+
 fn body(ctx: &mut Context, pc: u32) -> u32 {
-    body_from(ctx, pc, None)
+    body_from(ctx, pc, None, Some(ctx.cpu.regs.esp))
 }
 
 /// Whether a call dispatched from here, which ended at `r`, returned to `next`, the address
@@ -1384,7 +1390,7 @@ fn came_back(ctx: &Context, r: u32, next: u32) -> bool {
 /// Where a block hook's exit goes, handled as the interpreter handles the same flow from a
 /// step (the block loop below; without its per-instruction `stay` cache): Ok(the next block
 /// head), or Err(what `body` returns).
-fn hook_exit(ctx: &mut Context, x: &BlockExit) -> Result<u32, u32> {
+fn hook_exit(ctx: &mut Context, x: &BlockExit, entry_esp: Option<u32>) -> Result<u32, u32> {
     match x.flow {
         Flow::Next => Ok(x.next),
         Flow::Jump(t) => {
@@ -1409,11 +1415,36 @@ fn hook_exit(ctx: &mut Context, x: &BlockExit) -> Result<u32, u32> {
             }
             Ok(x.next)
         }
-        Flow::Ret(t) => Err(t),
+        Flow::Ret(t) => {
+            // Intra-frame `push label; jmp helper; ...; ret` pops a target pushed inside this
+            // activation while the caller's return address is still on the stack (`esp <= entry_esp`).
+            // Keep executing in this activation instead of returning prematurely and unwinding callers.
+            if entry_esp.is_some_and(|e| e.wrapping_sub(ctx.cpu.regs.esp) <= INTRA_FRAME_LIMIT) {
+                if stays(ctx, t) {
+                    if t <= x.at {
+                        back_edge();
+                    }
+                    if t <= x.at && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
+                        note_resume(t);
+                        return Err(t);
+                    }
+                    return Ok(t);
+                }
+                if ctx.find_block(t).is_some() && !df_set(ctx) {
+                    return Err(ctx.dispatch(t));
+                }
+            }
+            Err(t)
+        }
     }
 }
 
-fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 {
+fn body_from(
+    ctx: &mut Context,
+    mut pc: u32,
+    pending: Option<BlockExit>,
+    entry_esp: Option<u32>,
+) -> u32 {
     let mut first = pending.is_none();
     let count = stats::on();
     let hook = BLOCK_HOOK.load(Ordering::Relaxed);
@@ -1442,7 +1473,7 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
             if count {
                 stats::instrs(x.instrs);
             }
-            match hook_exit(ctx, &x) {
+            match hook_exit(ctx, &x, entry_esp) {
                 Ok(next) => pc = next,
                 Err(r) => return r,
             }
@@ -1531,7 +1562,32 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                     head = true;
                     break;
                 }
-                Flow::Ret(t) => return t,
+                Flow::Ret(t) => {
+                    // Intra-frame `push label; jmp helper; ...; ret` pops a target pushed inside
+                    // this activation while the caller's return address is still on the stack
+                    // (`esp <= entry_esp`). Stay in this activation (or dispatch to a translated
+                    // continuation) instead of returning prematurely and unwinding all callers.
+                    if entry_esp
+                        .is_some_and(|e| e.wrapping_sub(ctx.cpu.regs.esp) <= INTRA_FRAME_LIMIT)
+                    {
+                        if stays(ctx, t) {
+                            if t <= at {
+                                back_edge();
+                            }
+                            if t <= at && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
+                                note_resume(t);
+                                return t;
+                            }
+                            pc = t;
+                            head = true;
+                            break;
+                        }
+                        if ctx.find_block(t).is_some() && !df_set(ctx) {
+                            return ctx.dispatch(t);
+                        }
+                    }
+                    return t;
+                }
             }
         }
         last = Some(blk);

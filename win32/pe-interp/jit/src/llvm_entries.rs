@@ -102,7 +102,12 @@ pub(super) fn named(text: &str, pcs: &BTreeSet<u32>) -> BTreeSet<u32> {
 pub fn handed(ll: &str) -> BTreeSet<u32> {
     let mut out = BTreeSet::new();
     for l in ll.lines() {
-        for name in ["@tcir_dispatch(", "@tcir_call(", "@tcir_jump("] {
+        for name in [
+            "@tcir_dispatch(",
+            "@tcir_call(",
+            "@tcir_jump(",
+            "@tcir_ret_dispatch(",
+        ] {
             if let Some((_, args)) = l.split_once(name) {
                 out.extend(constants(args).map(pc_of));
             }

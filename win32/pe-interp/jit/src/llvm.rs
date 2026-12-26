@@ -548,6 +548,8 @@ struct Lx<'a> {
     mid: bool,
     /// Separate internal middle body paired with a promoted wasm primary body.
     internal_mid: bool,
+    /// This block has an `EXIT_RET` whose `ESP` may be `<= entry_esp` (intra-frame `push; ret`).
+    intra_ret: bool,
     /// Shared cold materialization blocks for promoted local frame slots.
     leave_spills: &'a mut body::SpillGroups,
     facts: Option<&'a BodyFacts>,
@@ -1921,13 +1923,20 @@ impl Lx<'_> {
         }
         let flags = x.state[P_FLAGS as usize];
         let merged = self.late.get(&self.bi).is_some_and(|p| p.returning);
-        if (x.flags == 0
-            && !self.writes_direction
-            && !(x.kind == EXIT_RET && self.pointer_returns_flags))
-            || (x.kind == EXIT_RET && !self.returns_flags)
+        let intra_ret_portable = self.tc.is_some()
+            && self.values.is_none()
+            && x.kind == EXIT_RET
+            && self.intra_ret
+            && !self.r.split;
+        if !intra_ret_portable
+            && ((x.flags == 0
+                && !self.writes_direction
+                && !(x.kind == EXIT_RET && self.pointer_returns_flags))
+                || (x.kind == EXIT_RET && !self.returns_flags))
         {
             self.commit_masked(&x.state, !(1 << P_FLAGS));
-        } else if self.guarded_return
+        } else if !intra_ret_portable
+            && self.guarded_return
             && x.kind == EXIT_RET
             && (merged
                 || !matches!(
@@ -2014,6 +2023,22 @@ impl Lx<'_> {
                 && let Some(chunk) = self.chunk_target(to)
             {
                 self.chunk_jump(chunk, to);
+            } else if intra_ret_portable {
+                let esp = self.val(x.state[P_ESP as usize]);
+                let tag = self.fresh("ret_intra");
+                let (jump_lbl, ret_lbl) = (self.fresh("retjump"), self.fresh("retok"));
+                let _ = writeln!(
+                    self.body,
+                    "  %{tag}st = icmp eq i32 %pc_in, {}\n  %{tag}df = sub i32 %e6, {esp}\n  %{tag}lo = icmp ule i32 %{tag}df, 1048576\n  %{tag}nz = icmp ne i32 {pc}, 0\n  %{tag}a = and i1 %{tag}st, %{tag}lo\n  %{tag}ok = and i1 %{tag}a, %{tag}nz\n  br i1 %{tag}ok, label %{jump_lbl}, label %{ret_lbl}, !prof !{{!\"branch_weights\", i32 1, i32 2000}}",
+                    self.r.pc as i32
+                );
+                self.label(jump_lbl);
+                let _ = writeln!(
+                    self.body,
+                    "  %{tag}w = call i64 @tcir_ret_dispatch(ptr %st, i32 {pc})\n  ret i64 %{tag}w"
+                );
+                self.label(ret_lbl);
+                self.ret_tc(x.kind, &pc);
             } else {
                 self.ret_tc(x.kind, &pc);
             }
@@ -5690,6 +5715,9 @@ fn module_tc_inner(
         if s.contains("@tcir_attn_slow(") {
             s += &body::attention_helper(row);
         }
+        if s.contains("@tcir_ret_jump(") {
+            s += &body::ret_jump_helper(row);
+        }
         body::declarations(&s, &mut decls);
     }
     for r in regions.iter().filter(|_| links.row.is_none()) {
@@ -5727,6 +5755,9 @@ fn module_tc_inner(
             leaves,
             links,
         );
+    }
+    if links.row.is_none() && s.contains("@tcir_ret_dispatch(") {
+        s += "declare i64 @tcir_ret_dispatch(ptr, i32)\n";
     }
     for d in decls {
         let _ = writeln!(s, "{d}");
@@ -7393,6 +7424,12 @@ fn emit_with<'a>(
     }
     let mut leave_spills: body::SpillGroups = Vec::new();
     let fallback_facts = body::FallbackFacts::default();
+    let intra_ret_blocks =
+        if tc.is_some() && !r.split && values.is_none() && !matches!(mode, EntryMode::OtherEntry) {
+            body::intra_frame_ret_blocks(r)
+        } else {
+            vec![false; r.blocks.len()]
+        };
     for bi in 0..r.blocks.len() {
         if !live[bi] {
             bodies.push((String::new(), Vec::new()));
@@ -7495,6 +7532,7 @@ fn emit_with<'a>(
             flag_returns: links.returns_flags,
             mid: matches!(mode, EntryMode::OtherEntry),
             internal_mid: links.internal_mid,
+            intra_ret: intra_ret_blocks[bi],
             leave_spills: &mut leave_spills,
             facts: links.facts,
             fallback_facts: &fallback_facts,
