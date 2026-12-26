@@ -401,3 +401,103 @@ fn intra_frame_push_ret_chkstk_marker_and_cap() {
 
     remove_code_range(0x10000, 0x11000);
 }
+
+/// H285 & H294: `tcir_jump` caps nested indirect jumps at 64 frames (returning `EXIT_JUMP | target`
+/// and restoring `ctx.jump_depth` to 0), and both `tcir_jump` and the interpreter's `Flow::Jump`
+/// return the host-callback stop marker (`RETURN_FROM_X86_ADDR32` or a `return_from_x86` block
+/// slot) cleanly instead of dispatching into `return_from_x86`'s panic.
+#[test]
+fn tcir_jump_nesting_cap_and_callback_marker_jump() {
+    let _serial = serial();
+    const JUMP_LOOP: u32 = 0x10400;
+    const CB_THUNK: u32 = 0x10420;
+    const CUSTOM_MARKER: u32 = 0x00ff_fff0;
+
+    let mut memory = Memory::leak_new(1 << 20);
+    // CB_THUNK (H294): pop ecx; add esp, 4; jmp ecx
+    memory[CB_THUNK..][..6].copy_from_slice(&[
+        0x59, // pop ecx
+        0x83, 0xc4, 0x04, // add esp, 4
+        0xff, 0xe1, // jmp ecx
+    ]);
+
+    static HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    fn jump_chain(ctx: &mut Context, entry: u32) -> u32 {
+        assert_eq!(entry, JUMP_LOOP);
+        HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let st = (&raw mut ctx.cpu) as *mut u8;
+        let word = unsafe { crate::tcir::tcir_jump(st, JUMP_LOOP) };
+        let (kind, pc) = crate::exit_kind::unpack(word);
+        if kind == crate::exit_kind::EXIT_JUMP {
+            ctx.unwinding = true;
+        }
+        pc
+    }
+
+    static BLOCKS: &[(u32, crate::ContFn)] = &[
+        (
+            crate::RETURN_FROM_X86_ADDR32,
+            Context::return_from_x86 as crate::ContFn,
+        ),
+        (CUSTOM_MARKER, Context::return_from_x86 as crate::ContFn),
+    ];
+    static FUNCS: &[(u32, FuncFn)] = &[(JUMP_LOOP, jump_chain)];
+
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        memory,
+        crate::CodeMap::made(BLOCKS),
+        crate::CodeMap::made(FUNCS),
+    );
+    add_code_range(0x10000, 0x11000, true);
+
+    // 1. H285: nested `tcir_jump` chain caps at 64 nested dispatches and restores `jump_depth`.
+    HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+    let st = (&raw mut ctx.cpu) as *mut u8;
+    let word = unsafe { crate::tcir::tcir_jump(st, JUMP_LOOP) };
+    assert_eq!(
+        word,
+        crate::exit_kind::pack(crate::exit_kind::EXIT_JUMP, JUMP_LOOP)
+    );
+    assert_eq!(ctx.jump_depth, 0);
+    assert_eq!(HITS.load(std::sync::atomic::Ordering::Relaxed), 64);
+
+    // Also direct check when already at depth 64.
+    ctx.jump_depth = 64;
+    let st2 = (&raw mut ctx.cpu) as *mut u8;
+    let word2 = unsafe { crate::tcir::tcir_jump(st2, JUMP_LOOP) };
+    assert_eq!(
+        word2,
+        crate::exit_kind::pack(crate::exit_kind::EXIT_JUMP, JUMP_LOOP)
+    );
+    assert_eq!(ctx.jump_depth, 64);
+    ctx.jump_depth = 0;
+
+    // 2. H294: `tcir_jump` returns `EXIT_RET | marker` without panicking for both sentinels.
+    for marker in [crate::RETURN_FROM_X86_ADDR32, CUSTOM_MARKER] {
+        let st = (&raw mut ctx.cpu) as *mut u8;
+        let w = unsafe { crate::tcir::tcir_jump(st, marker) };
+        assert_eq!(
+            w,
+            crate::exit_kind::pack(crate::exit_kind::EXIT_RET, marker),
+            "H294: tcir_jump must return EXIT_RET for callback marker {marker:#x}"
+        );
+    }
+
+    // 3. H294: interpreter `Flow::Jump` (`pop ecx; add esp, 4; jmp ecx`) returns cleanly.
+    for marker in [crate::RETURN_FROM_X86_ADDR32, CUSTOM_MARKER] {
+        ctx.cpu.regs.esp = 0x80000;
+        ctx.push32(0x1234_5678); // arg popped by `add esp, 4`
+        ctx.push32(marker);
+        let r = run(&mut ctx, CB_THUNK);
+        assert_eq!(
+            r, marker,
+            "H294: interpreter Flow::Jump must return callback marker {marker:#x}"
+        );
+        assert_eq!(ctx.cpu.regs.esp, 0x80000);
+    }
+
+    remove_code_range(0x10000, 0x11000);
+}

@@ -1031,7 +1031,29 @@ pub unsafe extern "C-unwind" fn tcir_builtin(st: *mut u8, func: *const u8) -> u6
     })
 }
 
+/// Maximum nested indirect-jump (`tcir_jump`, H285) or intra-frame `push; ret`
+/// (`tcir_ret_dispatch`, H266) dispatches before falling back to the trampoline (matching
+/// `begin_bounded_call`'s `MAX_NESTED_JUMP_DEPTH = 64` in `theseus-jit`). Prevents unbounded
+/// host-stack growth on threaded code whose handlers chain indirect jumps or `push next; ret`.
+const MAX_NESTED_DISPATCH_DEPTH: u32 = 64;
+
+struct JumpDepthGuard(*mut u32, u32);
+impl Drop for JumpDepthGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        unsafe {
+            *self.0 = self.1;
+        }
+    }
+}
+
 /// The jump to `target`, which has no body the compiled code knows.
+///
+/// Rejects the host-callback stop marker (`RETURN_FROM_X86_ADDR32` / `Context::return_from_x86`,
+/// H294) as a clean `EXIT_RET | target` so callbacks ending in `pop ecx; add esp, n; jmp ecx`
+/// return to the host instead of panicking, and caps nested dispatches at
+/// `MAX_NESTED_DISPATCH_DEPTH` (H285), returning `EXIT_JUMP | target` to unwind cleanly to the
+/// trampoline.
 ///
 /// # Safety
 /// As for `tcir_left`.
@@ -1042,28 +1064,32 @@ pub unsafe extern "C-unwind" fn tcir_jump(st: *mut u8, target: u32) -> u64 {
         if ctx.escaped_attention(target) {
             return crate::exit_kind::pack(EXIT_JUMP, target);
         }
+        if ctx.is_return_from_x86(target) {
+            return crate::exit_kind::pack(EXIT_RET, target);
+        }
+        if ctx.jump_depth >= MAX_NESTED_DISPATCH_DEPTH {
+            return crate::exit_kind::pack(EXIT_JUMP, target);
+        }
         if ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
             let word = crate::interrupt::serve_attention(ctx, target);
             if word != 0 {
                 return word;
             }
         }
+        let saved = ctx.jump_depth;
+        ctx.jump_depth = saved + 1;
+        let _guard = JumpDepthGuard(&raw mut ctx.jump_depth, saved);
         let pc = ctx.dispatch(target);
         left(ctx, pc)
     })
 }
-
-/// Maximum nested intra-frame `push; ret` dispatches before falling back to `EXIT_RET | target`
-/// (matching `begin_bounded_call`'s `MAX_NESTED_JUMP_DEPTH = 64` in `theseus-jit`). Prevents
-/// unbounded host-stack growth on threaded code whose handlers chain `push next; ret`.
-const MAX_NESTED_RET_DISPATCH_DEPTH: u32 = 64;
 
 /// Dispatch an intra-frame `ret` target (`esp <= entry_esp`, `target != entry_ret`) while the
 /// current frame's `[entry_esp]` is still live on the guest stack.
 ///
 /// Only dispatches when `target` is a dispatchable guest target (a translated entry, builtin,
 /// copied code, or executable interpreter address), does not escape an active attention callback,
-/// and `ctx.jump_depth < MAX_NESTED_RET_DISPATCH_DEPTH`. Otherwise returns `EXIT_RET | target`
+/// and `ctx.jump_depth < MAX_NESTED_DISPATCH_DEPTH`. Otherwise returns `EXIT_RET | target`
 /// so host callback sentinels, test stop addresses, and deep threaded chains unwind cleanly to
 /// the trampoline instead of panicking or overflowing the host stack.
 ///
@@ -1071,21 +1097,12 @@ const MAX_NESTED_RET_DISPATCH_DEPTH: u32 = 64;
 /// As for `tcir_left`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_ret_dispatch(st: *mut u8, target: u32) -> u64 {
-    struct RetDepthGuard(*mut u32, u32);
-    impl Drop for RetDepthGuard {
-        #[inline(always)]
-        fn drop(&mut self) {
-            unsafe {
-                *self.0 = self.1;
-            }
-        }
-    }
     let ctx = unsafe { ctx_of(st) };
     catch_callback_jump(ctx, |ctx| {
         if ctx.escaped_attention(target) {
             return crate::exit_kind::pack(EXIT_JUMP, target);
         }
-        if !ctx.can_dispatch(target) || ctx.jump_depth >= MAX_NESTED_RET_DISPATCH_DEPTH {
+        if !ctx.can_dispatch(target) || ctx.jump_depth >= MAX_NESTED_DISPATCH_DEPTH {
             return crate::exit_kind::pack(EXIT_RET, target);
         }
         if ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
@@ -1096,7 +1113,7 @@ pub unsafe extern "C-unwind" fn tcir_ret_dispatch(st: *mut u8, target: u32) -> u
         }
         let saved = ctx.jump_depth;
         ctx.jump_depth = saved + 1;
-        let _guard = RetDepthGuard(&raw mut ctx.jump_depth, saved);
+        let _guard = JumpDepthGuard(&raw mut ctx.jump_depth, saved);
         let pc = ctx.dispatch(target);
         left(ctx, pc)
     })

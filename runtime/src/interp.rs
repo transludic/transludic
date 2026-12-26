@@ -1454,6 +1454,9 @@ fn hook_exit(ctx: &mut Context, x: &BlockExit, entry: Option<EntryFrame>) -> Res
     match x.flow {
         Flow::Next => Ok(x.next),
         Flow::Jump(t) => {
+            if ctx.is_return_from_x86(t) {
+                return Err(t);
+            }
             if !stays(ctx, t) {
                 return Err(ctx.dispatch(t));
             }
@@ -1578,6 +1581,9 @@ fn body_from(
                     }
                 }
                 Flow::Jump(t) => {
+                    if ctx.is_return_from_x86(t) {
+                        return t;
+                    }
                     // A tail jump to a builtin (a COM method through its vtable, an import
                     // through a thunk), or out of the code the interpreter may run (copied
                     // code, or junk that should fail as unknown-addr): dispatch takes it from

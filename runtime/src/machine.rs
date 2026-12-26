@@ -711,28 +711,37 @@ impl Context {
         self.dispatch(pc)
     }
 
-    /// Whether `dispatch(pc)` can handle `pc` (a translated entry, builtin, copied code, or an
-    /// executable interpreter address) without panicking on an unknown address or entering the
-    /// host-callback stop marker (`RETURN_FROM_X86_ADDR32` / `Context::return_from_x86`).
-    pub(crate) fn can_dispatch(&self, pc: u32) -> bool {
+    /// Whether `pc` is the host-callback stop marker (`RETURN_FROM_X86_ADDR32` or a block slot
+    /// bound to `Context::return_from_x86`). Dispatching into it would hit `return_from_x86`'s
+    /// bare `panic!()` instead of returning cleanly to the host callback caller (H269, H294).
+    pub(crate) fn is_return_from_x86(&self, pc: u32) -> bool {
         if pc == crate::RETURN_FROM_X86_ADDR32 {
-            return false;
+            return true;
         }
         let slot = func_slot(pc);
         let s = self.func_cache[slot];
         if s.pc == pc
-            && let Some(t) = s.target()
+            && let Some(Target::Builtin(b)) = s.target()
         {
-            return !matches!(
-                t,
-                Target::Builtin(b) if std::ptr::fn_addr_eq(b, Context::return_from_x86 as ContFn)
-            );
+            return std::ptr::fn_addr_eq(b, Context::return_from_x86 as ContFn);
         }
-        if self.find_func(pc).is_some()
-            || self
-                .find_block(pc)
-                .is_some_and(|b| !std::ptr::fn_addr_eq(b, Context::return_from_x86 as ContFn))
-        {
+        self.find_block(pc)
+            .is_some_and(|b| std::ptr::fn_addr_eq(b, Context::return_from_x86 as ContFn))
+    }
+
+    /// Whether `dispatch(pc)` can handle `pc` (a translated entry, builtin, copied code, or an
+    /// executable interpreter address) without panicking on an unknown address or entering the
+    /// host-callback stop marker (`RETURN_FROM_X86_ADDR32` / `Context::return_from_x86`).
+    pub(crate) fn can_dispatch(&self, pc: u32) -> bool {
+        if self.is_return_from_x86(pc) {
+            return false;
+        }
+        let slot = func_slot(pc);
+        let s = self.func_cache[slot];
+        if s.pc == pc && s.target().is_some() {
+            return true;
+        }
+        if self.find_func(pc).is_some() || self.find_block(pc).is_some() {
             return true;
         }
         if let Some(src) = self.copied_code(pc)
