@@ -84,6 +84,38 @@ fn computed(a: &mut CodeAssembler, v: u32) -> R {
     a.add(eax, dword_ptr(DATA + 0xc0))
 }
 
+/// Where a test puts code: no block of tc's.
+const COPY: u32 = DATA + 0x180;
+
+/// Copies 0x40 bytes of the code at `from` there. The test changes a byte of the copy, so that tc's
+/// code isn't run for it (runtime/src/code_copy.rs), behind the first 16, so that the interpreter
+/// knows it for code.
+fn copies(a: &mut CodeAssembler, from: u32) -> R {
+    a.push(esi)?;
+    a.push(edi)?;
+    a.mov(esi, from)?;
+    a.mov(edi, COPY)?;
+    a.mov(ecx, 0x40)?;
+    a.rep().movsb()?;
+    a.pop(edi)?;
+    a.pop(esi)
+}
+
+/// 20 bytes of code: what the test changes stands behind them.
+fn in_front(a: &mut CodeAssembler) -> R {
+    a.mov(dword_ptr(RESULT + 0x10), 5)?;
+    a.mov(dword_ptr(RESULT + 0x14), 6)
+}
+
+/// Hands the function that calls the code a value in ebx, and reads none back. No block of these
+/// modules reads ebx before it writes it, so tc has to take it from what isn't a block.
+fn gives_ebx(a: &mut CodeAssembler, e: &Env) -> R {
+    a.imul_3(ebx, edx, 77)?;
+    a.call(e.at[3] as u64)?;
+    a.mov(ebx, 1)?;
+    a.ret()
+}
+
 /// f's direct caller, which overwrites everything f returns.
 fn direct(a: &mut CodeAssembler, e: &Env) -> R {
     a.call(e.at[1] as u64)?;
@@ -326,6 +358,36 @@ kinds! {
         |a, e| f(a, e, NOTHING, |a, _| a.movq(mm2, mmword_ptr(esi))),
         direct,
     ];
+    a_block_s_middle_at_a_computed_address_reads_ebx: &[
+        gives_ebx,
+        |a, e| whole(a, e, |a, _| a.mov(ebx, dword_ptr(esp)), |a, _| a.mov(dword_ptr(RESULT), ebx)),
+        direct,
+        |a, e| {
+            computed(a, e.at[1] + 13)?;
+            a.call(eax)?;
+            a.ret()
+        },
+    ];
+    a_copy_of_code_reads_ebx: &[
+        |a, e| {
+            // The last function's: its mov stores ebx there, not edx.
+            copies(a, e.at[4])?;
+            a.xor(byte_ptr(COPY + 21), 0x15 ^ 0x1d)?;
+            gives_ebx(a, e)
+        },
+        |a, _| a.ret(),
+        direct,
+        |a, _| {
+            computed(a, COPY)?;
+            a.call(eax)?;
+            a.ret()
+        },
+        |a, _| {
+            in_front(a)?;
+            a.mov(dword_ptr(RESULT), edx)?;
+            a.ret()
+        },
+    ];
     a_function_at_a_computed_address_reads_ebx: &[
         |a, e| outer(a, e, ebx),
         |a, _| {
@@ -407,16 +469,9 @@ kinds! {
         |a, e| {
             // The last function, copied into the data. Its mov at 21 stores ecx there, not edx, so
             // no compiled code reads ecx.
-            a.push(esi)?;
-            a.push(edi)?;
-            a.mov(esi, e.at[3])?;
-            a.mov(edi, DATA + 0x180)?;
-            a.mov(ecx, 0x40)?;
-            a.rep().movsb()?;
-            a.xor(byte_ptr(DATA + 0x180 + 22), 0x17 ^ 0x0f)?;
-            a.pop(edi)?;
-            a.pop(esi)?;
-            a.mov(eax, DATA + 0x180)?;
+            copies(a, e.at[3])?;
+            a.xor(byte_ptr(COPY + 22), 0x17 ^ 0x0f)?;
+            a.mov(eax, COPY)?;
             a.add(eax, dword_ptr(DATA + 0xc0))?;
             a.call(eax)?;
             a.ret()

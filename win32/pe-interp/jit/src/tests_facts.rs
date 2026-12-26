@@ -1715,7 +1715,14 @@ fn flags_a_function_is_entered_with() {
             pointer_flags,
             ..STRICT
         };
-        let (all, ..) = analyze_closed(&refs, opt, &|_| None, &|pc| pc == V, [0; 3]);
+        let (all, ..) = analyze_closed(
+            &refs,
+            opt,
+            &|_| None,
+            &|pc| pc == V,
+            [0; 3],
+            POINTER_REGS_OUTSIDE,
+        );
         assert_eq!(entered(&all), BTreeMap::from([(F, f), (V, CF)]));
         // Nobody can hand V its carry.
         let need = return_flags(&all, &nobody);
@@ -1941,7 +1948,14 @@ fn callees_through_pointers() {
     assert_eq!(open.funcs[&F].sites[0].after[0] & ARITH, ARITH);
     // Only G can be called through a pointer: nobody reads G's flags (the callee through the
     // pointer overwrites them), and the continuation reads the flags of the call through it.
-    let (closed, masks, rounds) = analyze_closed(&refs, PRIVATE, &|_| None, &|pc| pc == G, [0; 3]);
+    let (closed, masks, rounds) = analyze_closed(
+        &refs,
+        PRIVATE,
+        &|_| None,
+        &|pc| pc == G,
+        [0; 3],
+        POINTER_REGS_OUTSIDE,
+    );
     assert_eq!(masks, [DF, 0, DF]);
     assert_eq!(rounds, 2);
     let sites = &closed.funcs[&F].sites;
@@ -1958,8 +1972,14 @@ fn callees_through_pointers() {
     assert_eq!(need.need[&G].0 & ARITH, 1 << 6);
     assert_eq!(need.need[&H].0 & ARITH, 0);
     // H too: it reads the carry, so a call through a pointer may.
-    let (closed, masks, rounds) =
-        analyze_closed(&refs, PRIVATE, &|_| None, &|pc| pc == G || pc == H, [0; 3]);
+    let (closed, masks, rounds) = analyze_closed(
+        &refs,
+        PRIVATE,
+        &|_| None,
+        &|pc| pc == G || pc == H,
+        [0; 3],
+        POINTER_REGS_OUTSIDE,
+    );
     assert_eq!(masks, [DF | 1, 0, DF | 1]);
     assert_eq!(rounds, 2);
     assert_eq!(
@@ -1973,8 +1993,14 @@ fn callees_through_pointers() {
     };
     let regions = [region(F, f), region(G, g), region(H, pass)];
     let refs: Vec<&Region> = regions.iter().collect();
-    let (closed, masks, _) =
-        analyze_closed(&refs, PRIVATE, &|_| None, &|pc| pc == G || pc == H, [0; 3]);
+    let (closed, masks, _) = analyze_closed(
+        &refs,
+        PRIVATE,
+        &|_| None,
+        &|pc| pc == G || pc == H,
+        [0; 3],
+        POINTER_REGS_OUTSIDE,
+    );
     assert_eq!(masks.map(|m| m & ARITH), [0, 0, ARITH]);
     assert_eq!(closed.funcs[&F].sites[0].after[0] & ARITH, 1 << 6);
 }
@@ -2372,7 +2398,14 @@ fn callees_through_pointers_and_registers() {
     let got = facts(&regions, PRIVATE);
     assert_eq!(got.funcs[&F].sum.live, ALL & !ECX);
     let refs = regions.iter().collect::<Vec<_>>();
-    let (closed, ..) = analyze_closed(&refs, PRIVATE, &|_| None, &|pc| pc == G, [0; 3]);
+    let (closed, ..) = analyze_closed(
+        &refs,
+        PRIVATE,
+        &|_| None,
+        &|pc| pc == G,
+        [0; 3],
+        POINTER_REGS_OUTSIDE,
+    );
     checked(&closed);
     // eax is the target; esi goes in ecx; edx is what a callee outside may use.
     assert_eq!(closed.funcs[&F].sum.live, EAX | EDX | 1 << ESI);
@@ -2411,7 +2444,14 @@ fn results_of_callees_outside() {
     };
     let r = [region(F, g)];
     let refs = r.iter().collect::<Vec<_>>();
-    let (closed, ..) = analyze_closed(&refs, PRIVATE, &|_| None, &|_| false, [0; 3]);
+    let (closed, ..) = analyze_closed(
+        &refs,
+        PRIVATE,
+        &|_| None,
+        &|_| false,
+        [0; 3],
+        POINTER_REGS_OUTSIDE,
+    );
     // It may take register arguments in eax, ecx and edx.
     assert_eq!(closed.funcs[&F].sum.live, EAX | ECX | EDX | 1 << ESI);
     assert_eq!(closed.funcs[&F].sum.must_write, EAX | ECX | EDX);
@@ -2434,7 +2474,14 @@ fn exposed_stays_apart_through_callers() {
     };
     let r = [region(F, f), region(G, g)];
     let refs = r.iter().collect::<Vec<_>>();
-    let (closed, ..) = analyze_closed(&refs, PRIVATE, &|_| None, &|_| false, [0; 3]);
+    let (closed, ..) = analyze_closed(
+        &refs,
+        PRIVATE,
+        &|_| None,
+        &|_| false,
+        [0; 3],
+        POINTER_REGS_OUTSIDE,
+    );
     checked(&closed);
     for pc in [F, G] {
         let s = closed.funcs[&pc].sum;
@@ -2458,7 +2505,14 @@ fn exposed_stays_apart_through_callers() {
     };
     let r = [region(F, f), region(G, g)];
     let refs = r.iter().collect::<Vec<_>>();
-    let (closed, ..) = analyze_closed(&refs, PRIVATE, &|_| None, &|_| false, [0; 3]);
+    let (closed, ..) = analyze_closed(
+        &refs,
+        PRIVATE,
+        &|_| None,
+        &|_| false,
+        [0; 3],
+        POINTER_REGS_OUTSIDE,
+    );
     checked(&closed);
     for pc in [F, G] {
         let s = closed.funcs[&pc].sum;

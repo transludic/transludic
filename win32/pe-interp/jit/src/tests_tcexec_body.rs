@@ -1146,7 +1146,15 @@ fn facts_with_regs(regions: &[Region]) -> llvm::BodyFacts {
         pointer_pass: facts::POINTER_PASS_UNKNOWN,
         pops: true,
     };
-    let analyzed = facts::analyze_closed(&refs, opt, &|_| None, &|_| false, [0; 3]).0;
+    let analyzed = facts::analyze_closed(
+        &refs,
+        opt,
+        &|_| None,
+        &|_| false,
+        [0; 3],
+        facts::POINTER_REGS_OUTSIDE,
+    )
+    .0;
     let direct: BTreeSet<u32> = [at(0)].into_iter().collect();
     let callers = facts::Callers {
         open: &|_| false,

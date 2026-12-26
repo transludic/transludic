@@ -45,10 +45,15 @@
 //! address only made at run time, such as MinGW's landing pads, from a table of offsets) has none: the
 //! interpreter runs it from the image, with a line in the log. It finds every register its caller had,
 //! and the functions it calls or returns for give every one back (`anywhere` in codegen/tcir_facts.rs).
-//! **Known limits:** a build without the interpreter stops there. Arithmetic flags aren't kept over a call
-//! that code without a block makes, as no compiler reads them there. And a function that such code hands
-//! an address in the arguments it passes may read an old value there, if it both writes that argument and
-//! reads it through the pointer (known from reading only).
+//! **Known limits:** a build without the interpreter stops there. Arithmetic flags don't go through such
+//! an address either way: a block entered by it finds none of its caller's (only code written by hand
+//! hands any over), and code without a block finds none of its callee's, as no compiler reads them there.
+//! And a function that such code hands an address in the arguments it passes may find an old value
+//! there, if it writes the argument by its name and reads it through the pointer, or the other way
+//! round (known from reading only).
+//! So may a function that calls through a pointer while ebx, esi, edi or ebp holds an address in its own
+//! frame, if the callee uses it: that doesn't count as handing the address out. No compiler hands one over
+//! so, and nearly every function would lose the stack slots it keeps in registers.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;

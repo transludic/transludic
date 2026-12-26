@@ -554,7 +554,14 @@ impl<'b> Told<'b> {
         let said_at = |at: u32| self.said_at(at);
         match pointers {
             Pointers::Unknown => (facts::analyze(&regions, opt, &said_at), opt.pointer, 1),
-            Pointers::Closed => facts::analyze_closed(&regions, opt, &said_at, &anywhere, [0; 3]),
+            Pointers::Closed => facts::analyze_closed(
+                &regions,
+                opt,
+                &said_at,
+                &anywhere,
+                [0; 3],
+                facts::POINTER_REGS_ANYWHERE,
+            ),
         }
     }
 
@@ -882,7 +889,7 @@ pub(super) fn dump(
             Pointers::Unknown => facts::POINTER_REGS_UNKNOWN,
             Pointers::Closed => (facts.funcs.values())
                 .flat_map(|f| f.entered(&anywhere))
-                .fold(facts::POINTER_REGS_OUTSIDE, |m, e| {
+                .fold(facts::POINTER_REGS_ANYWHERE, |m, e| {
                     std::array::from_fn(|k| m[k] | e.regs[k])
                 }),
         };

@@ -218,6 +218,10 @@ pub const POINTER_REGS_UNKNOWN: [u8; 5] = [0xff, 0xff, 0xff, 0, 0xff];
 /// returns with its own in them, so what the caller had there doesn't come back (as it is
 /// said to return none of the arithmetic flags). A Windows function called directly too.
 pub const POINTER_REGS_OUTSIDE: [u8; 5] = [SCRATCH, 0, !SCRATCH, 0, 0];
+/// The same when it may be code nobody looked at: a function that wasn't lowered, code without a
+/// block, the middle of a block. That may use any register. The rest is as above: a register the
+/// callee uses reaches it with all its bits, so nobody has to know whether it comes back.
+pub const POINTER_REGS_ANYWHERE: [u8; 5] = [ALL, 0, !SCRATCH, 0, 0];
 
 /// `Options::pointer_pass` when nothing is known of the callees reached through pointers.
 pub const POINTER_PASS_UNKNOWN: [u32; 8] = [!0; 8];
@@ -4586,9 +4590,10 @@ fn analyze_in(m: &Module, opt: Options, outside: Outside) -> Facts {
 
 /// The facts when a callee reached through a pointer is one of the functions `open` names or a
 /// block of one (`FuncFacts::entered`; its address is somewhere: in the image, exported), or a
-/// Windows function, which reads the direction flag at most. `Options::pointer` is then what those functions do with the
-/// incoming flags: the smallest masks that agree with the facts they give, and at least
-/// `floor`. Returns the facts, the masks, and how many times the regions were analysed. The
+/// Windows function, which reads the direction flag at most. `Options::pointer` is then what
+/// those functions do with the incoming flags: the smallest masks that agree with the facts they
+/// give, and at least `floor`; `Options::pointer_regs` the same for the registers, and at least
+/// `regs`. Returns the facts, the flags' masks, and how many times the regions were analysed. The
 /// floor `[0; 3]` takes a function `open` names that isn't among the regions to read the
 /// direction flag only, like any other target outside them; `POINTER_UNKNOWN` takes it to read
 /// everything. A jump through a pointer stays what it was: its target needn't be a function.
@@ -4598,12 +4603,13 @@ pub fn analyze_closed(
     outside: Outside,
     open: &dyn Fn(u32) -> bool,
     floor: [u32; 3],
+    regs: [u8; 5],
 ) -> (Facts, [u32; 3], u32) {
     opt.pointer = [floor[0] | DF, floor[1], floor[2]];
     opt.pointer_regs = if floor == POINTER_UNKNOWN {
         POINTER_REGS_UNKNOWN
     } else {
-        POINTER_REGS_OUTSIDE
+        regs
     };
     opt.pointer_pass = if floor == POINTER_UNKNOWN {
         POINTER_PASS_UNKNOWN
