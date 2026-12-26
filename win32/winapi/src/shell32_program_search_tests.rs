@@ -1,6 +1,8 @@
 //! Which file FindExecutable finds: the cases of testdata/find_executable.wine.txt, one test for
-//! each of its headings. The recording is the output of deusex-web's
+//! each of its headings but the last. The recording is the output of deusex-web's
 //! tools/wineprobe/shell32_find_executable.c under Wine 12; its first comment explains the cases.
+//! Its last heading, screen savers, isn't replayed: whether a .scr has a program depends on the file
+//! types a system has registered, and Windows registers that one.
 
 use runtime::Context;
 
@@ -142,13 +144,5 @@ fn a_name_with_a_directory() {
     replay(
         concat!(module_path!(), "::a_name_with_a_directory"),
         "== a name with a directory",
-    );
-}
-
-#[test]
-fn a_screen_saver_is_no_program() {
-    replay(
-        concat!(module_path!(), "::a_screen_saver_is_no_program"),
-        "== screen savers",
     );
 }
