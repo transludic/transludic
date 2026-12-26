@@ -48,6 +48,11 @@ pub(super) fn by_value(
                 let v = r | g | (fixed(b, 31.) << 1) | fixed(a, 1.);
                 out.extend((v as u16).to_le_bytes());
             }
+            unpack::UNSIGNED_INT_2_10_10_10_REV => {
+                let (r, g) = (fixed(r, 1023.), fixed(g, 1023.) << 10);
+                let v = r | g | (fixed(b, 1023.) << 20) | (fixed(a, 3.) << 30);
+                out.extend(v.to_le_bytes());
+            }
             // Depth in the high 24 bits; the stencil isn't given: 0.
             UNSIGNED_INT_24_8 => out.extend((fixed(r, 16_777_215.) << 8).to_le_bytes()),
             _ => {
@@ -103,6 +108,8 @@ mod tests {
         assert_eq!(into(e::RGB, 0x8363), shorts(&[0xf800, 0x001f]));
         assert_eq!(into(e::RGBA, 0x8033), shorts(&[0xf00f, 0x00f3]));
         assert_eq!(into(e::RGBA, 0x8034), shorts(&[0xf801, 0x003e]));
+        let of_words = [0xc000_03ffu32, 0x7ff0_0000].map(u32::to_le_bytes);
+        assert_eq!(into(e::RGBA, 0x8368), of_words.concat());
         assert_eq!(into(e::RGBA, e::BYTE), [127, 0, 0, 127, 0, 0, 127, 25]);
         let of_floats = floats(&[1., 0., 0., 1., 0., 0., 1., 0.2]);
         assert_eq!(into(e::RGBA, e::FLOAT), of_floats);

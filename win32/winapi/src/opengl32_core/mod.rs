@@ -239,6 +239,12 @@ pub fn active() -> bool {
     ACTIVE.get()
 }
 
+/// Whether a texture of the internal format `ifmt` gets its levels here (state::no_format says it
+/// when not).
+pub(crate) fn has_format(ifmt: u32) -> bool {
+    state::es_format(state::sized(ifmt)).is_some()
+}
+
 /// Run `f` on the core state and the renderer.
 fn with<R: Default>(f: impl FnOnce(&mut Core, &mut Renderer) -> R) -> R {
     crate::opengl32::GL.with_borrow_mut(|g| {
@@ -996,7 +1002,7 @@ pub mod shared {
                 return;
             };
             let Some((f, t, _, _)) = state::es_format(ifmt) else {
-                return warn_once(format!("texture format {ifmt:#x} not in WebGL2"));
+                return state::no_format(ifmt);
             };
             if level == 0 {
                 state::note_texture_size(w, h);

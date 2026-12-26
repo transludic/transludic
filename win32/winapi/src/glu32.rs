@@ -606,7 +606,9 @@ pub fn gluBuild2DMipmaps(
         return GLU_INVALID_VALUE;
     };
     if crate::opengl32_core::active() {
-        if mipmap::more_than_a_byte(type_) {
+        if mipmap::more_than_a_byte(type_)
+            && crate::opengl32_core::has_format(internalFormat as u32)
+        {
             crate::faked::faked!(
                 kind: "differs",
                 "glu32",
@@ -615,6 +617,7 @@ pub fn gluBuild2DMipmaps(
         }
     } else if format == GL_DEPTH_COMPONENT {
         crate::faked::faked!(
+            kind: "differs",
             "glu32",
             "gluBuild2DMipmaps of GL_DEPTH_COMPONENT: no depth texture is made outside a core context"
         );
