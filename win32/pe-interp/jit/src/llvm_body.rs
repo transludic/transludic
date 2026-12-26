@@ -4633,13 +4633,36 @@ pub fn prove_stack_switch<'a>(
             let Some(st) = states[bi] else { continue };
             let ops = &r.blocks[bi].ops;
             let mut stacky = vec![false; ops.len()];
+            let mut div_bad: Option<V> = None;
             for (vi, op) in ops.iter().enumerate() {
                 let s = match op {
                     Op::Param(k) if (*k as usize) < 8 => st[*k as usize],
                     Op::Bin(Bin::Add | Bin::Sub | Bin::And, a, b) => {
                         stacky[*a as usize] || stacky[*b as usize]
                     }
-                    Op::Select(_, a, b) => stacky[*a as usize] && stacky[*b as usize],
+                    Op::DivError { bad, .. } => {
+                        div_bad = Some(*bad);
+                        false
+                    }
+                    Op::Select(c, a, b) => {
+                        // `after_divide_error` rebuilds each GPR right after `Op::DivError` as
+                        // `rt = LoadState(param_off(k)); Select(bad, rt, cur)`. Follow `cur` so
+                        // functions containing `div`/`idiv` are not falsely marked as stack
+                        // switchers: a handler that unwinds exits via `EXIT_UNWIND` (never
+                        // `EXIT_RET`), and one that repairs and continues returns to the caller's
+                        // return address (with any `at` retry stepping through the interpreter).
+                        if div_bad == Some(*c)
+                            && *a as usize + 1 == vi
+                            && matches!(
+                                ops.get(*a as usize),
+                                Some(Op::LoadState(off)) if *off < 4 * 8 && *off % 4 == 0
+                            )
+                        {
+                            stacky[*b as usize]
+                        } else {
+                            stacky[*a as usize] && stacky[*b as usize]
+                        }
+                    }
                     Op::Call(c) => {
                         if let Some(to) = c.cont {
                             let mut next = [false; 8];

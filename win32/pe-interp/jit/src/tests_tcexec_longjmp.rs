@@ -1716,6 +1716,202 @@ fn step7b_native_omits_tm_and_detects_stack_switch() {
     l.run(DONE, none);
 }
 
+/// H490: `prove_stack_switch` must follow the `cur` arm of `after_divide_error`'s
+/// `Select(bad, LoadState(param_off(k)), cur)` so functions with `div`/`idiv` are NOT falsely
+/// classified as stack switchers (avoiding useless `@tm_X` second bodies in their callers),
+/// while genuine stack switchers (`mov esp, [x]; ret`, `idiv` + `mov esp, [x]; ret`, or an
+/// unrelated `Select(_, LoadState, esp)`) remain flagged. Also executes a caller with NO `@tm_X`
+/// calling an `idiv` callee under a divide-error handler that repairs the divisor and continues
+/// (both `Some(next)` in-place continuation and `Some(at)` retry continuation).
+#[test]
+fn h490_div_callee_not_stack_switcher_and_repaired_div_continues() {
+    use crate::tests_tcexec::{DivMode, with_div_mode};
+    use crate::tests_tcexec_fns::{check_linked_call, check_linked_rest, install_leaf};
+    use runtime::{CPU, Memory};
+    use std::collections::BTreeSet;
+
+    let _serial = crate::tests_exec::serial();
+
+    // 0: caller -> calls idiv callee at(1), adds 10, returns.
+    let caller = b(|a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.call(at(1) as u64)?;
+        a.add(eax, 10)?;
+        a.pop(ebp)?;
+        a.ret()
+    });
+    // 1: normal callee containing `idiv ecx`.
+    let idiv_callee = b(|a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.cdq()?;
+        a.idiv(ecx)?;
+        a.pop(ebp)?;
+        a.ret()
+    });
+    // 2: genuine stack switcher (`mov esp, [DATA+0x40]; ret`).
+    let switcher = b(|a| {
+        a.mov(ecx, esp)?;
+        a.mov(esp, dword_ptr(DATA + 0x40))?;
+        a.mov(dword_ptr(DATA + 0x40), ecx)?;
+        a.ret()
+    });
+    // 3: stack switcher that ALSO executes `idiv` — must STILL be flagged!
+    let idiv_and_switch = b(|a| {
+        a.cdq()?;
+        a.idiv(ecx)?;
+        a.mov(esp, dword_ptr(DATA + 0x40))?;
+        a.ret()
+    });
+
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let regions = vec![
+        install_leaf(&mut ctx, at(0), caller),
+        install_leaf(&mut ctx, at(1), idiv_callee),
+        install_leaf(&mut ctx, at(2), switcher),
+        install_leaf(&mut ctx, at(3), idiv_and_switch),
+    ];
+
+    // 4: synthetic region with a non-DivError `Select(cond, LoadState(S_ESP), esp)` — must STILL
+    //    be flagged as a stack switcher (only `after_divide_error`'s Select is exempted).
+    let mut non_div_select = crate::ir::Region {
+        pc: at(4),
+        entries: vec![(at(4), 0)],
+        blocks: vec![crate::ir::Block {
+            pc: at(4),
+            ops: vec![
+                crate::ir::Op::Param(0),                // 0: eax (cond)
+                crate::ir::Op::Param(crate::ir::P_ESP), // 1: esp
+                crate::ir::Op::LoadState(4 * 6),        // 2: LoadState(S_ESP)
+                crate::ir::Op::Select(0, 2, 1),         // 3: arbitrary Select(eax, LoadState, esp)
+                crate::ir::Op::Const(DONE),             // 4: ret pc
+                crate::ir::Op::Br(crate::ir::Target::Out(crate::ir::Exit {
+                    kind: crate::ir::EXIT_RET,
+                    at: at(4),
+                    count: 1,
+                    pc: 4,
+                    frame: 0,
+                    next: 0,
+                    flags: 0,
+                    incomplete: false,
+                    state: [0, 0, 0, 0, 0, 0, 3, 0, 0],
+                })),
+            ],
+        }],
+        ..Default::default()
+    };
+    non_div_select.split = false;
+
+    let mut all_regions = regions.clone();
+    all_regions.push(non_div_select);
+    let sw = crate::llvm::prove_stack_switch(&all_regions);
+    assert!(
+        !sw.contains(&at(1)),
+        "H490: normal idiv callee must NOT be in stack-switcher set: {sw:x?}"
+    );
+    assert!(
+        !sw.contains(&at(0)),
+        "H490: caller must NOT be in stack-switcher set: {sw:x?}"
+    );
+    assert!(
+        sw.contains(&at(2)),
+        "H490: `mov esp, [x]; ret` must STILL be in stack-switcher set: {sw:x?}"
+    );
+    assert!(
+        sw.contains(&at(3)),
+        "H490: `idiv` + `mov esp, [x]; ret` must STILL be in stack-switcher set: {sw:x?}"
+    );
+    assert!(
+        sw.contains(&at(4)),
+        "H490: arbitrary Select(cond, LoadState, esp) must STILL be flagged: {sw:x?}"
+    );
+
+    // Link caller + idiv_callee with start-only `kept` (because `prove_stack_switch` did NOT
+    // mark `at(1)`), and verify the caller emits NO `@tm_1000` second body.
+    let Some(mut l) = crate::tests_tcexec_body::link_regions(
+        "h490_div_no_tm",
+        ctx,
+        &regions[..2],
+        &BTreeSet::new(),
+        |pc| pc,
+        |plan| {
+            plan.kept = Some(HashMap::from([
+                (at(0), BTreeSet::from([at(0)])),
+                (at(1), BTreeSet::from([at(1)])),
+            ]));
+        },
+    ) else {
+        return;
+    };
+    assert!(
+        !l.text[0].contains("@tm_1000("),
+        "H490: caller of idiv callee must omit @tm_1000:\n{}",
+        l.text[0]
+    );
+
+    // Normal non-zero division matches interpreter.
+    check_linked_call(&mut l.ctx, &l.m, CODE, DONE, |c| {
+        c.cpu.regs.eax = 42;
+        c.cpu.regs.ecx = 6;
+    });
+    assert_eq!(l.ctx.cpu.regs.eax, 17);
+
+    // Executed soundness test A: divide-by-zero handler repairs the divisor in place (`ecx = 3`,
+    // writes repaired quotient/remainder `eax = 42/3 = 14`, `edx = 0`) and continues at `next`
+    // (`Some(next)`), returning through `after_divide_error` straight back to caller (no `@tm_1000`).
+    fn repair_continue_next(ctx: &mut Context, _at: u32, next: u32, zero: bool) -> Option<u32> {
+        assert!(zero);
+        ctx.cpu.regs.ecx = 3;
+        ctx.cpu.regs.eax = ((ctx.cpu.regs.eax as i32) / 3) as u32;
+        ctx.cpu.regs.edx = 0;
+        Some(next)
+    }
+    let calls_next = with_div_mode(DivMode::Custom(repair_continue_next), || {
+        check_linked_call(&mut l.ctx, &l.m, CODE, DONE, |c| {
+            c.cpu.regs.eax = 42;
+            c.cpu.regs.ecx = 0;
+        });
+    });
+    assert_eq!(
+        calls_next, 2,
+        "both compiled and oracle must hit divide handler"
+    );
+    assert_eq!(l.ctx.cpu.regs.eax, 24);
+
+    // Executed soundness test B: divide-by-zero handler repairs the divisor (`ecx = 3`) and
+    // resumes at the faulting `idiv` instruction itself (`Some(at)`), re-executing `idiv` and
+    // returning cleanly to the caller even though caller has NO `@tm_1000` second body.
+    fn repair_retry_at(ctx: &mut Context, at: u32, _next: u32, zero: bool) -> Option<u32> {
+        assert!(zero);
+        ctx.cpu.regs.ecx = 3;
+        Some(at)
+    }
+    let mut left_at = 0;
+    let calls_at = with_div_mode(DivMode::Custom(repair_retry_at), || {
+        left_at = check_linked_rest(&mut l.ctx, &l.m, CODE, |c| {
+            c.cpu.regs.eax = 42;
+            c.cpu.regs.ecx = 0;
+        });
+    });
+    assert_eq!(
+        calls_at, 2,
+        "both compiled and oracle must hit divide handler"
+    );
+    assert!(
+        left_at > at(1) && left_at < at(2),
+        "retry-at handler must unwind at idiv inside callee, got {left_at:#x}"
+    );
+    assert_eq!(l.ctx.cpu.regs.eax, 24);
+}
+
 /// H23: `prove_unread_ret_addr` must NOT elide storing the return address when a callee escapes
 /// a stack-derived pointer via `Op::Store` (e.g. `push ebp; mov ebp, esp; push ebp; call Walk`
 /// where `Walk` reads `[[ebp]+4]`) or via a register argument to `Op::Call` (`lea ecx, [esp-4];
