@@ -27,7 +27,7 @@ use std::sync::Mutex;
 use runtime::Context;
 
 use super::fx::{self, Effect, Op};
-use super::values::Fail;
+use super::values::{Fail, RawStop};
 use crate::{
     com::{self, com_methods, note},
     d3d9, kernel32,
@@ -2336,11 +2336,16 @@ pub mod ID3DXEffect {
             crate::guest::bad_pointer("ID3DXEffect::SetRawValue", data);
             return D3DERR_INVALIDCALL;
         }
-        if stop.is_some() {
-            crate::faked::faked!(
+        match stop {
+            Some(RawStop::End) => crate::faked::faked!(
                 "d3dx9",
-                "ID3DXEffect::SetRawValue past the end of the effect's values: the rest dropped (Microsoft answers S_OK, its probe died in the next call)"
-            );
+                "ID3DXEffect::SetRawValue past the end of the effect's values: the rest dropped (Microsoft answers S_OK; its probe's next call ended the process after one such write)"
+            ),
+            Some(RawStop::Annotation) => crate::faked::faked!(
+                "d3dx9",
+                "ID3DXEffect::SetRawValue on an annotation: bytes past its scalar, vector or matrix storage, or any bytes for an array or struct annotation, dropped (Microsoft unrecorded)"
+            ),
+            None => {}
         }
         let src = if room == 0 {
             Vec::new()

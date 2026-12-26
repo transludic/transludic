@@ -549,7 +549,8 @@ fn read_attrib(ctx: &Context, m: &Mesh) -> Vec<u32> {
 /// Whether D3DXCreateMesh and D3DXCreateMeshFVF refuse these counts: a 16-bit mesh takes at most
 /// 0xfffe faces and 0xfffe vertices (0xffff is refused, where Wine takes any count), a 32-bit
 /// mesh fewer than 0xffffffff vertices (d3dx9_mesh_limits.ms-d3dx9_27.txt, issue 1213). Only
-/// those two calls are recorded; the clone and shape functions build their meshes without it.
+/// D3DXCreateMesh is recorded; D3DXCreateMeshFVF takes the same limits by assumption, and the
+/// clone and shape functions build their meshes without it.
 fn counts_refused(numfaces: u32, numvertices: u32, options: u32) -> bool {
     if options & D3DXMESH_32BIT != 0 {
         numvertices == u32::MAX
@@ -578,7 +579,7 @@ fn create_mesh(
     }
     // A 32-bit mesh whose index buffer's byte size (faces * 12) wraps to 0: E_INVALIDARG
     // (d3dx9_mesh_limits.ms-d3dx9_27.txt: 0x40000000 faces; d3dx9_mesh_limits2: 0x80000000;
-    // 0xc0000000 is the same arithmetic, unrecorded). The answer is the device's, which the
+    // d3dx9_mesh_wrap2.ms-d3dx9_27.txt: 0xc0000000). The answer is the device's, which the
     // recording had under d3dx9. Other wrapped sizes make a smaller buffer than the mesh claims;
     // see the attribute table below.
     if options & D3DXMESH_32BIT != 0 && numfaces.wrapping_mul(12) == 0 {
@@ -655,7 +656,7 @@ fn create_mesh(
     .unwrap_or(Err(E_OUTOFMEMORY))?;
     let vsize = decl_vertex_size(&decl, 0);
     // The vertex buffer's byte size wrapping to 0 is E_INVALIDARG, as the index buffer's above
-    // (d3dx9_mesh_wrap.ms-d3dx9_27.txt: 0x40000000 vertices of 4 bytes, 0x20000000 of 8,
+    // (d3dx9_mesh_wrap2.ms-d3dx9_27.txt: 0x40000000 vertices of 4 bytes, 0x20000000 of 8,
     // 0x10000000 of 16, 0x80000000 of 4); other wrapped sizes make a smaller buffer than the
     // mesh claims, which Microsoft takes (0x40000001 of 4 bytes, 0x55555556 of 12).
     if vsize != 0 && numvertices.wrapping_mul(vsize) == 0 {
@@ -718,7 +719,8 @@ fn create_mesh(
         let at = kernel32::lock()
             .process_heap
             .try_alloc(&mut ctx.memory, bytes.max(4));
-        if at.is_none() {
+        // Microsoft's E_OUTOFMEMORY from 0x20000000 faces on is the same answer (recorded).
+        if at.is_none() && numfaces < 0x2000_0000 {
             crate::faked::faked!(
                 kind: "differs",
                 "d3dx9",
@@ -760,15 +762,24 @@ fn create_mesh(
     Ok(obj)
 }
 
-fn out_mesh(ctx: &mut Context, r: Result<u32, u32>, out: u32) -> u32 {
+/// `null_on_failure`: D3DXCreateMesh and D3DXCreateMeshFVF write NULL to `out` on E_OUTOFMEMORY and
+/// E_INVALIDARG (recorded); the clones leave the caller's pointer alone when they fail (not
+/// recorded).
+pub(super) fn out_mesh(
+    ctx: &mut Context,
+    r: Result<u32, u32>,
+    out: u32,
+    null_on_failure: bool,
+) -> u32 {
     match r {
         Ok(m) => {
             ctx.memory.write::<u32>(out, m);
             S_OK
         }
         Err(hr) => {
-            // Microsoft's NULLs the out pointer on E_OUTOFMEMORY and E_INVALIDARG (d3dx9_mesh_wrap).
-            if hr == E_OUTOFMEMORY || hr == E_INVALIDARG {
+            // d3dx9_mesh_wrap2.ms-d3dx9_27.txt: D3DXCreateMesh NULLs the out pointer on
+            // E_OUTOFMEMORY and E_INVALIDARG.
+            if null_on_failure && (hr == E_OUTOFMEMORY || hr == E_INVALIDARG) {
                 ctx.memory.write::<u32>(out, 0);
             }
             hr
@@ -799,7 +810,7 @@ pub fn D3DXCreateMesh(
     } else {
         create_mesh(ctx, numfaces, numvertices, options, &decl, device)
     };
-    out_mesh(ctx, r, mesh)
+    out_mesh(ctx, r, mesh, true)
 }
 
 /// HRESULT (DWORD face_count; DWORD vertex_count; DWORD options; DWORD fvf;
@@ -828,7 +839,7 @@ pub fn D3DXCreateMeshFVF(
     } else {
         create_mesh(ctx, face_count, vertex_count, options, &decl, device)
     };
-    out_mesh(ctx, r, mesh)
+    out_mesh(ctx, r, mesh, true)
 }
 
 /// HRESULT (ID3DXBaseMesh *mesh_in; DWORD attribute_id; DWORD ib_flags;
@@ -2646,7 +2657,7 @@ pub mod ID3DXMesh {
             return D3DERR_INVALIDCALL;
         }
         let r = super::clone_mesh(ctx, this, options, &decl, device);
-        out_mesh(ctx, r, clone_mesh)
+        out_mesh(ctx, r, clone_mesh, false)
     }
 
     /// HRESULT (DWORD options; const D3DVERTEXELEMENT9 *declaration;
@@ -2667,7 +2678,7 @@ pub mod ID3DXMesh {
         }
         let decl = read_decl(&ctx.memory, declaration);
         let r = super::clone_mesh(ctx, this, options, &decl, device);
-        out_mesh(ctx, r, clone_mesh)
+        out_mesh(ctx, r, clone_mesh, false)
     }
 
     /// HRESULT (IDirect3DVertexBuffer9 **vertex_buffer)

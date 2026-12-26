@@ -66,8 +66,8 @@ fn create_mesh_limits() {
             (0x3fff_ffff, 3, BIT32 | SYSTEMMEM, E_OUTOFMEMORY),
             // 0x40000000 faces wrap the index buffer's size to 0: E_INVALIDARG.
             (0x4000_0000, 3, BIT32 | SYSTEMMEM, E_INVALIDARG),
-            // 0x80000000 faces wrap it to 0 as well (recorded in d3dx9_mesh_limits2); 0xc0000000
-            // is the same arithmetic, not recorded.
+            // 0x80000000 faces wrap it to 0 as well (recorded in d3dx9_mesh_limits2); so do
+            // 0xc0000000 (d3dx9_mesh_wrap2.ms-d3dx9_27.txt).
             (0x8000_0000, 3, BIT32 | SYSTEMMEM, E_INVALIDARG),
             (0xc000_0000, 3, BIT32 | SYSTEMMEM, E_INVALIDARG),
             // Microsoft answers S_OK for these two, because the size wraps to 12 and 8 bytes
@@ -92,7 +92,7 @@ fn create_mesh_limits() {
 }
 
 /// Sizes that wrap in 32 bits, as Microsoft's d3dx9_27 answered them in
-/// d3dx9_mesh_wrap.ms-d3dx9_27.txt (and d3dx9_mesh_limits2 for 0x80000000 faces): a vertex or
+/// d3dx9_mesh_wrap2.ms-d3dx9_27.txt (and d3dx9_mesh_limits2 for 0x80000000 faces): a vertex or
 /// index buffer whose byte size wraps to 0 is E_INVALIDARG with the out pointer NULL. Other
 /// wrapped sizes are taken. The cases ours doesn't take are listed with what ours answers.
 #[test]
@@ -137,4 +137,55 @@ fn create_mesh_wrapped_buffer_sizes() {
             }
         },
     );
+}
+
+/// How often a faked! site of area d3dx9 whose text starts with `what` has been hit.
+fn hits(what: &str) -> u64 {
+    crate::faked::snapshot()
+        .iter()
+        .filter(|s| s.1 == "d3dx9" && s.2.starts_with(what))
+        .map(|s| s.3)
+        .sum()
+}
+
+/// Only meshes where ours answers E_OUTOFMEMORY and Microsoft S_OK are recorded as differing:
+/// 0x20000000 and 0x3fffffff faces are E_OUTOFMEMORY in both (d3dx9_mesh_wrap2.ms-d3dx9_27.txt).
+#[test]
+fn create_mesh_differs_only_where_microsoft_answers_s_ok() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::create_mesh_differs_only_where_microsoft_answers_s_ok"
+        ),
+        || {
+            let mut ctx = setup();
+            let c = &mut ctx;
+            let what = "D3DXCreateMesh:";
+            let before = hits(what);
+            for faces in [0x2000_0000, 0x3fff_ffff] {
+                let hr = D3DXCreateMesh(c, faces, 3, BIT32 | SYSTEMMEM, DECL, DEV, OUT);
+                assert_eq!(hr, E_OUTOFMEMORY, "{faces:#x}");
+            }
+            assert_eq!(hits(what), before);
+            let hr = D3DXCreateMesh(c, 0x1555_5555, 3, BIT32 | SYSTEMMEM, DECL, DEV, OUT);
+            assert_eq!(hr, E_OUTOFMEMORY);
+            assert_eq!(hits(what), before + 1);
+        },
+    );
+}
+
+/// D3DXCreateMesh writes NULL to the out pointer when it fails with E_OUTOFMEMORY or
+/// E_INVALIDARG (recorded); the clone calls leave the caller's pointer alone (not recorded).
+#[test]
+fn out_pointer_after_a_failed_create_or_clone() {
+    let mut ctx = setup();
+    let c = &mut ctx;
+    for hr in [E_OUTOFMEMORY, E_INVALIDARG] {
+        c.memory.write::<u32>(OUT, 0x1234);
+        assert_eq!(out_mesh(c, Err(hr), OUT, true), hr);
+        assert_eq!(c.memory.read::<u32>(OUT), 0, "create {hr:#x}");
+        c.memory.write::<u32>(OUT, 0x1234);
+        assert_eq!(out_mesh(c, Err(hr), OUT, false), hr);
+        assert_eq!(c.memory.read::<u32>(OUT), 0x1234, "clone {hr:#x}");
+    }
 }

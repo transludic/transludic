@@ -486,8 +486,9 @@ impl Effect {
     /// - an object (texture, sampler, string) takes none: the vectors around it follow one
     ///   another.
     /// The image has no bound per parameter: an offset beyond a parameter's own size goes on into
-    /// the slots after it. Where it ends isn't recorded: a write past its last slot returned S_OK
-    /// with nothing visible changed, and the probe's next call ended the process (exit 5).
+    /// the slots after it. Where it ends isn't settled: the write (sa[1],96,16) past its last slot
+    /// returned S_OK with nothing visible changed and the probe's next call ended the process
+    /// (exit 5); twelve other writes past the end in p6 returned S_OK and that probe ran on.
     fn build_raw_layout(&self) -> RawLayout {
         let mut tops: Vec<usize> = self
             .top
@@ -555,7 +556,7 @@ impl Effect {
             crate::faked::faked!(
                 kind: "differs",
                 "d3dx9",
-                "ID3DXEffect::SetRawValue of an object or typed struct: D3DERR_INVALIDCALL (Wine: E_NOTIMPL; Microsoft answers S_OK and overwrites the object's storage)"
+                "ID3DXEffect::SetRawValue of an object or typed struct: D3DERR_INVALIDCALL (Wine: E_NOTIMPL; Microsoft answers S_OK for a texture, sampler and string, and the texture's and string's later reads fail; a typed struct was not probed)"
             );
             return Err(Fail::InvalidCall);
         }
@@ -567,16 +568,21 @@ impl Effect {
         };
         let Some((first, _)) = layout.spans.get(p).copied().flatten() else {
             // A parameter that isn't in the image (an annotation): written into its own values.
-            let slots: usize = match q.class {
-                PC_MATRIX_ROWS | PC_MATRIX_COLUMNS => 4,
-                PC_SCALAR | PC_VECTOR => 1,
-                _ => return Ok(none),
+            let room: usize = match q.class {
+                PC_MATRIX_ROWS | PC_MATRIX_COLUMNS => 64,
+                PC_SCALAR | PC_VECTOR => q.bytes as usize,
+                _ => {
+                    return Ok(RawPlace {
+                        stop: (len != 0).then_some(RawStop::Annotation),
+                        ..none
+                    });
+                }
             };
-            let landed = len.min(slots.wrapping_shl(4).saturating_sub(offset as usize));
+            let landed = len.min(room.saturating_sub(offset as usize));
             return Ok(RawPlace {
                 start: offset as usize,
                 landed,
-                stop: None,
+                stop: (landed < len).then_some(RawStop::Annotation),
                 own: true,
             });
         };
@@ -684,9 +690,14 @@ impl Effect {
 /// Why SetRawValue's bytes didn't all land (`Effect::raw_room`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RawStop {
-    /// Past the last slot of the raw value image: dropped here, where Microsoft's d3dx9_27
-    /// answered S_OK with nothing visible changed and then ended the probe in its next call.
+    /// Past the last slot of the raw value image: dropped here. Microsoft's d3dx9_27 answered S_OK
+    /// with nothing visible changed for a write at (sa[1],96,16), and its probe's next call ended
+    /// the process (exit 5); the twelve other writes past the end of p6 returned S_OK and the
+    /// probe ran on.
     End,
+    /// An annotation's own values end, or it is an array or a struct, which isn't written at all.
+    /// Not recorded for Microsoft beyond a float4 and a scalar written inside their size.
+    Annotation,
 }
 
 /// The raw value image of an effect (`Effect::build_raw_layout`): its leaves in image order, the

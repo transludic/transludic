@@ -88,8 +88,8 @@ fn raw_value_of_an_annotation() {
 }
 
 /// Ours refuses SetRawValue on an object (a texture, sampler or string); Microsoft's answered
-/// S_OK for all three and overwrote the object's storage: GetParameterDesc("t") failed after
-/// (t,0,16) and the probe died in the next GetValue(str) after (str,0,4).
+/// S_OK for all three. After (t,0,16) its GetParameterDesc("t") failed, and the probe died in
+/// a later GetValue(str) after (str,0,4); the sampler's write showed no change.
 #[test]
 fn raw_value_of_an_object_is_refused() {
     let mut e = obj();
@@ -101,4 +101,22 @@ fn raw_value_of_an_object_is_refused() {
             "{name}"
         );
     }
+}
+
+/// An annotation write that doesn't all land is reported (raw_room's stop), so the faked! site
+/// fires: 8 bytes to the scalar `ann1` keep the first 4.
+#[test]
+fn raw_value_past_an_annotation_is_reported() {
+    let mut e = obj();
+    let an4 = by_name(&e, None, "an4").unwrap();
+    let ann1 = e
+        .get_annotation_by_name(&e.params[an4].annotations, "ann1")
+        .unwrap();
+    assert_eq!(e.raw_room(ann1, 0, 4).unwrap(), (4, None));
+    assert_eq!(
+        e.raw_room(ann1, 0, 8).unwrap(),
+        (4, Some(super::values::RawStop::Annotation))
+    );
+    e.set_raw_value(ann1, &data(55, 2), 0).unwrap();
+    assert_eq!(floats(&e, ann1), [55.0]);
 }
