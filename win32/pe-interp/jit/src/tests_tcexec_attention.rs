@@ -1077,3 +1077,89 @@ fn iat_call_loop_elides_redundant_attention_poll() {
         );
     }
 }
+
+/// H348: generated register-form code with 200 levels of recursion where each level makes a
+/// compiled direct call (`@tr_<thunk>`) to a thunk that tail-jumps via `jmp [eax+8]`
+/// (`@tcir_jump`) back to the recursive function must complete without capping at 64 or
+/// executing a single interpreter step.
+#[test]
+fn h348_register_form_direct_call_and_indirect_tail_jump_recursion() {
+    use std::sync::atomic::AtomicUsize;
+
+    let _serial = crate::tests_exec::serial();
+    // fn 0 (rec, at(0)): if edx == 0 return; dec edx; inc ebx; call at(1); ret
+    let rec = b(|a| {
+        let mut done = a.create_label();
+        a.test(edx, edx)?;
+        a.jz(done)?;
+        a.dec(edx)?;
+        a.inc(ebx)?;
+        a.call(at(1) as u64)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    // fn 1 (thunk, at(1)): mov eax, [ecx]; jmp dword ptr [eax+8]
+    let thunk = b(|a| {
+        a.mov(eax, dword_ptr(ecx))?;
+        a.jmp(dword_ptr(eax + 8))
+    });
+    let Some(mut lt) = link_native("h348_reg_rec_thunk", vec![rec, thunk], Default::default())
+    else {
+        return;
+    };
+    assert!(
+        lt.text[0].contains(&format!("@tr_{:x}(", at(1))) && !lt.text[0].contains("@tcir_call("),
+        "rec must emit a compiled direct register-form call to thunk:\n{}",
+        lt.text[0]
+    );
+    assert!(
+        lt.text[1].contains("@tcir_jump("),
+        "thunk must emit @tcir_jump for jmp [eax+8]:\n{}",
+        lt.text[1]
+    );
+
+    static ENTRY_PTR: AtomicUsize = AtomicUsize::new(0);
+    ENTRY_PTR.store(lt.m.fns[0] as *const () as usize, Ordering::Release);
+    fn dispatch_rec(ctx: &mut Context, entry: u32) -> u32 {
+        let f: runtime::tcir::TFn =
+            unsafe { std::mem::transmute(ENTRY_PTR.load(Ordering::Acquire)) };
+        runtime::tcir::enter(ctx, entry, CODE, f)
+    }
+    static FUNCS: &[(u32, runtime::FuncFn)] = &[(CODE, dispatch_rec)];
+    lt.ctx.funcs = runtime::CodeMap::made(FUNCS);
+
+    // Object at DATA points to vtable at DATA + 16; vtable[2] (+8) holds rec (CODE).
+    lt.ctx.memory.write::<u32>(DATA, DATA + 16);
+    lt.ctx.memory.write::<u32>(DATA + 16 + 8, CODE);
+    init(&mut lt.ctx, 0);
+    lt.ctx.cpu.regs.ecx = DATA;
+    lt.ctx.cpu.regs.edx = 200;
+    lt.ctx.cpu.regs.ebx = 0;
+    lt.ctx.cpu.regs.esp = STACK;
+    lt.ctx.memory.write::<u32>(STACK, DONE);
+
+    let dropped_before = runtime::interp_api::dropped_entries();
+    let raw = run_body_raw(&mut lt, CODE);
+    let dropped_after = runtime::interp_api::dropped_entries();
+
+    let jump_calls = unsafe { *lt.m.calls[extern_index("tcir_jump")] };
+    assert_eq!(
+        unpack(raw),
+        (0, DONE),
+        "H348: 200-level register-form direct-call + tcir_jump recursion must return cleanly"
+    );
+    assert_eq!(lt.ctx.cpu.regs.edx, 0);
+    assert_eq!(lt.ctx.cpu.regs.ebx, 200);
+    assert_eq!(
+        jump_calls, 200,
+        "thunk must invoke @tcir_jump once per recursive level"
+    );
+    assert_eq!(
+        dropped_after - dropped_before,
+        0,
+        "H348: 200-level register-form recursion must drop zero entries to the interpreter"
+    );
+    assert!(!lt.ctx.unwinding);
+    assert_eq!(lt.ctx.jump_depth, 0);
+    assert_eq!(lt.ctx.jump_depth_esp, 0);
+}

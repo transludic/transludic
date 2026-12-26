@@ -7,15 +7,28 @@ use crate::Regs64;
 use crate::codemap::{CodeMap, EnterFn, FuncEntry};
 use crate::{Cont, ContFn, Flags, FuncFn, Memory, Regs, SegOfs, fpu::FPU, mmx::MMX, segofs};
 
-/// Restores `Context::jump_depth` on return or unwind (H285, H300, H301).
-pub(crate) struct JumpDepthGuard(*mut u32, u32);
+/// Restores `Context::jump_depth` and `Context::jump_depth_esp` on return or unwind (H285, H300,
+/// H348, H350).
+pub(crate) struct JumpDepthGuard {
+    depth_ptr: *mut u32,
+    esp_ptr: *mut u32,
+    saved_depth: u32,
+    saved_esp: u32,
+}
 
 impl JumpDepthGuard {
     #[inline(always)]
-    pub(crate) fn set(ctx: &mut Context, value: u32) -> Self {
-        let saved = ctx.jump_depth;
-        ctx.jump_depth = value;
-        Self(&raw mut ctx.jump_depth, saved)
+    pub(crate) fn reset(ctx: &mut Context) -> Self {
+        let saved_depth = ctx.jump_depth;
+        let saved_esp = ctx.jump_depth_esp;
+        ctx.jump_depth = 0;
+        ctx.jump_depth_esp = 0;
+        Self {
+            depth_ptr: &raw mut ctx.jump_depth,
+            esp_ptr: &raw mut ctx.jump_depth_esp,
+            saved_depth,
+            saved_esp,
+        }
     }
 }
 
@@ -23,7 +36,8 @@ impl Drop for JumpDepthGuard {
     #[inline(always)]
     fn drop(&mut self) {
         unsafe {
-            *self.0 = self.1;
+            *self.depth_ptr = self.saved_depth;
+            *self.esp_ptr = self.saved_esp;
         }
     }
 }
@@ -262,6 +276,10 @@ pub struct Context {
     /// Target stack frame (`ebp` for `__except`, `save_esp` for C++ catch) of an in-flight
     /// exception transfer whose temporary `esp` is still on the handler stack below `target_esp`.
     pub jump_frame: u32,
+    /// Guest `esp` at the last restart of `jump_depth` (H348, H350). A nested indirect jump or
+    /// intra-frame `ret` restarts `jump_depth` only when guest `esp` is strictly lower than this
+    /// address within the same stack region; restored alongside `jump_depth` on return/unwind.
+    pub jump_depth_esp: u32,
     /// `(target_esp, stack_hi)` of the active attention callback's trampoline (`cpu_loop`),
     /// where `stack_hi` is the upper bound (`StackBase` / `stack_top`) of the stack the callback
     /// started on. Used to detect non-local jumps (`longjmp`) out of compiled code inside the
@@ -843,10 +861,81 @@ impl Context {
     /// COM method, is still interrupted: this is a guest call, its state is in the Context.
     /// So the trampoline never gets a builtin's address to call, only continuation builtins
     /// that guest code returns to (which pop nothing): `indirect32` (tests_refused.rs).
+    /// Whether `esp` and the last jump-depth restart `prev` lie in the same stack region
+    /// relative to the current TEB's `[StackLimit, StackBase]`. Switching between the thread's
+    /// TEB stack and another stack (fiber/alternate stack) returns `false` so a stack switch to
+    /// a lower address does not spuriously restart `jump_depth`. When no valid TEB bounds exist
+    /// (flat DOS, tests without TEB), returns `true` (strictly decreasing `esp` still bounds
+    /// restarts by the guest stack).
+    #[inline]
+    fn same_jump_stack(&self, prev: u32, esp: u32) -> bool {
+        let teb = self.cpu.regs.fs_base;
+        if teb >= 0x1000 {
+            let off = crate::memory::fold(teb) as usize;
+            if off
+                .checked_add(12)
+                .is_some_and(|e| e <= self.memory.bytes.len())
+            {
+                let base = self.memory.read::<u32>(teb + 0x04);
+                let limit = self.memory.read::<u32>(teb + 0x08);
+                if limit < base {
+                    let region = |sp: u32| {
+                        if sp < limit {
+                            0u8
+                        } else if sp <= base {
+                            1u8
+                        } else {
+                            2u8
+                        }
+                    };
+                    return region(prev) == region(esp);
+                }
+            }
+        }
+        true
+    }
+
+    /// Enter one nested indirect-jump or intra-frame-`ret` dispatch bounded by `limit` (H285,
+    /// H300, H348, H350).
+    ///
+    /// Restarts `jump_depth` at `1` and records `jump_depth_esp = esp` when starting a fresh
+    /// chain (`jump_depth == 0`) or when `esp` is strictly lower than the `esp` of the last
+    /// restart in the same stack region. Comparing against the last restart (not the previous
+    /// jump) ensures push/pop pairs and non-returning `call; pop; jmp` chains cannot reset
+    /// forever, while true guest recursion (including compiled register-form direct calls into
+    /// indirect tail-jump thunks) restarts naturally at each deeper frame. Returns `None` when
+    /// capped at `limit`.
+    #[inline]
+    pub(crate) fn enter_nested_jump(&mut self, limit: u32) -> Option<JumpDepthGuard> {
+        let esp = self.cpu.regs.esp;
+        let saved_depth = self.jump_depth;
+        let saved_esp = self.jump_depth_esp;
+        if saved_depth == 0
+            || (saved_esp != 0 && esp < saved_esp && self.same_jump_stack(saved_esp, esp))
+        {
+            self.jump_depth = 1;
+            self.jump_depth_esp = esp;
+            return Some(JumpDepthGuard {
+                depth_ptr: &raw mut self.jump_depth,
+                esp_ptr: &raw mut self.jump_depth_esp,
+                saved_depth,
+                saved_esp,
+            });
+        }
+        if saved_depth >= limit {
+            return None;
+        }
+        self.jump_depth = saved_depth + 1;
+        Some(JumpDepthGuard {
+            depth_ptr: &raw mut self.jump_depth,
+            esp_ptr: &raw mut self.jump_depth_esp,
+            saved_depth,
+            saved_esp,
+        })
+    }
+
     #[inline(never)]
     pub(crate) fn run_builtin(&mut self, b: ContFn, pc: u32) -> u32 {
-        // H301: a builtin (and any guest callback it invokes) starts its own consecutive-jump budget.
-        let _jump_guard = JumpDepthGuard::set(self, 0);
         if self.depth >= crate::interrupt::max_depth()
             || self.attention.load(Ordering::Relaxed) != 0
         {
@@ -952,6 +1041,7 @@ impl Context {
             stack_top: 0,
             jumped: false,
             jump_frame: 0,
+            jump_depth_esp: 0,
             attention_esp: None,
             #[cfg(feature = "x64")]
             stack_top64: 0,

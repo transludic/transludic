@@ -1406,21 +1406,17 @@ fn can_dispatch_intra_ret(ctx: &Context, t: u32) -> bool {
 }
 
 fn dispatch_intra_ret(ctx: &mut Context, t: u32) -> Option<u32> {
-    struct RetDepthGuard(*mut u32, u32);
-    impl Drop for RetDepthGuard {
-        #[inline(always)]
-        fn drop(&mut self) {
-            unsafe {
-                *self.0 = self.1;
-            }
-        }
-    }
-    if ctx.jump_depth >= MAX_NESTED_RET_DISPATCH_DEPTH || !can_dispatch_intra_ret(ctx, t) {
+    if !can_dispatch_intra_ret(ctx, t) {
         return None;
     }
-    let saved = ctx.jump_depth;
-    ctx.jump_depth = saved + 1;
-    let _guard = RetDepthGuard(&raw mut ctx.jump_depth, saved);
+    let Some(_guard) = ctx.enter_nested_jump(MAX_NESTED_RET_DISPATCH_DEPTH) else {
+        // H349: a builtin must never be handed to the trampoline (machine.rs:795); run it
+        // in place at any depth, as tcir_jump / tcir_ret_dispatch do.
+        if let Some(b) = ctx.lookup_builtin(t) {
+            return Some(ctx.run_builtin(b, t));
+        }
+        return None;
+    };
     Some(ctx.dispatch(t))
 }
 
@@ -1617,10 +1613,7 @@ fn body_from(
                 }
                 Flow::Call(t) => {
                     ctx.push32(next);
-                    // H301: a real guest call starts a fresh consecutive-jump budget.
-                    let _jump_guard = crate::machine::JumpDepthGuard::set(ctx, 0);
                     let r = ctx.dispatch(t);
-                    drop(_jump_guard);
                     if !came_back(ctx, r, next) {
                         note_resume(next);
                         return r;

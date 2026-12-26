@@ -597,15 +597,15 @@ fn h297_h300_h301_h302_jump_builtins_portable_recursion_and_cache() {
         crate::tcir::enter(ctx, entry, PORTABLE_LOOP, portable_jump_body)
     }
 
-    // H301: 200-level recursion where each level makes a real guest call (`tcir_call` to THUNK_FN)
-    // and THUNK_FN does an indirect tail jump (`tcir_jump` to REC_FN).
+    // H301: 200-level recursion where each level keeps its guest stack frame (return address on
+    // guest stack) while making a guest call to THUNK_FN, which does an indirect tail jump
+    // (`tcir_jump`) back to REC_FN.
     static REC_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     fn rec_fn(ctx: &mut Context, entry: u32) -> u32 {
         assert_eq!(entry, REC_FN);
         REC_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let ret = ctx.pop32();
         if ctx.cpu.regs.ecx == 0 {
-            return ret;
+            return ctx.pop32();
         }
         ctx.cpu.regs.ecx -= 1;
         ctx.cpu.regs.eax += 1;
@@ -617,7 +617,7 @@ fn h297_h300_h301_h302_jump_builtins_portable_recursion_and_cache() {
             crate::exit_kind::pack(crate::exit_kind::EXIT_RET, CALLER_RET),
             "H301: recursive call with one tcir_jump per level must not unwind"
         );
-        ret
+        ctx.pop32()
     }
     fn thunk_fn(ctx: &mut Context, entry: u32) -> u32 {
         assert_eq!(entry, THUNK_FN);
@@ -801,4 +801,360 @@ fn h297_h300_h301_h302_jump_builtins_portable_recursion_and_cache() {
         ctx.is_return_from_x86(CUSTOM_MARKER),
         "H302: cached Target::Builtin(return_from_x86) hit must answer true"
     );
+}
+
+/// H349 & H350:
+/// - H349: interpreter `dispatch_intra_ret` (`push <builtin>; ret`) at `jump_depth == 64` runs
+///   both an ordinary import and a `longjmp` redirect builtin in place rather than handing the
+///   builtin's address to the trampoline.
+/// - H350 (portable recursion): 200-level recursion through portable `finish(EXIT_JUMP)` completes
+///   with 0 interpreter steps.
+/// - H350 (non-returning `call [h]; h: pop eax; jmp eax`): guest ESP stays constant, so dropping
+///   call-site resets bounds both `tcir_call`+`tcir_jump` and interpreter `Flow::Call`+`tcir_jump`
+///   chains at 64.
+/// - H350 (push/pop pair): comparing against the last restart ESP (not the previous jump) bounds
+///   `push; jmp A` / `pop; jmp B` at 64 after at most one restart.
+/// - H350 (fibers & stack switches): switching across TEB `[StackLimit, StackBase]` does not
+///   restart `jump_depth`, ping-ponging between two stacks caps at 64, and recursion inside a
+///   single fiber stack restarts normally.
+#[test]
+fn h349_h350_jump_depth_esp_builtins_nonreturning_calls_and_fibers() {
+    let _serial = serial();
+    const ORDINARY_BUILTIN: u32 = 0x7000_3000;
+    const LONGJMP_BUILTIN: u32 = 0x7000_4000;
+    const SETJMP_RESUME: u32 = 0x0003_4567;
+    const CALLER_RET: u32 = 0x0003_1111;
+    const INTERP_ORD: u32 = 0x10700;
+    const INTERP_LJMP: u32 = 0x10720;
+    const INTERP_NONRET: u32 = 0x10740;
+    const NONRET_FN: u32 = 0x10760;
+    const PUSH_JMP_A: u32 = 0x10780;
+    const POP_JMP_B: u32 = 0x107a0;
+    const PORT_REC: u32 = 0x107c0;
+    const PORT_THUNK: u32 = 0x107e0;
+    const PING_A: u32 = 0x10800;
+    const PING_B: u32 = 0x10820;
+
+    fn ordinary_import(ctx: &mut Context) -> crate::Cont {
+        assert_eq!(
+            ctx.pop32(),
+            crate::RETURN_FROM_X86_ADDR32,
+            "H349: builtin must run via run_builtin with marker return address"
+        );
+        ctx.cpu.regs.eax = 0xdead_beef;
+        crate::Cont(Context::return_from_x86, ctx.cont_pc)
+    }
+    fn longjmp_import(ctx: &mut Context) -> crate::Cont {
+        assert_eq!(
+            ctx.pop32(),
+            crate::RETURN_FROM_X86_ADDR32,
+            "H349: longjmp builtin must run via run_builtin with marker return address"
+        );
+        ctx.cpu.regs.eax = 77;
+        ctx.redirect = SETJMP_RESUME;
+        crate::Cont(Context::return_from_x86, ctx.cont_pc)
+    }
+
+    // H350 non-returning `call [h]; h: pop eax; jmp eax` (ESP returns to entry ESP before jump).
+    static NONRET_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static NONRET_TARGET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    const NONRET_CALLER: u32 = 0x10750;
+    fn nonret_caller(ctx: &mut Context, entry: u32) -> u32 {
+        assert_eq!(entry, NONRET_CALLER);
+        ctx.push32(CALLER_RET);
+        let st = (&raw mut ctx.cpu) as *mut u8;
+        let word = unsafe { crate::tcir::tcir_call(st, NONRET_FN) };
+        let (kind, pc) = crate::exit_kind::unpack(word);
+        if kind == crate::exit_kind::EXIT_JUMP {
+            ctx.unwinding = true;
+        }
+        pc
+    }
+    fn nonret_handler(ctx: &mut Context, entry: u32) -> u32 {
+        assert_eq!(entry, NONRET_FN);
+        NONRET_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _discarded_ret = ctx.pop32();
+        let next_caller = NONRET_TARGET.load(std::sync::atomic::Ordering::Relaxed);
+        let st = (&raw mut ctx.cpu) as *mut u8;
+        let word = unsafe { crate::tcir::tcir_jump(st, next_caller) };
+        let (kind, pc) = crate::exit_kind::unpack(word);
+        if kind == crate::exit_kind::EXIT_JUMP {
+            ctx.unwinding = true;
+        }
+        pc
+    }
+
+    // H350 push/pop pair: A pushes 4 bytes and jumps to B; B pops 4 bytes and jumps to A.
+    static PUSHPOP_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    fn push_jmp_a(ctx: &mut Context, _entry: u32) -> u32 {
+        PUSHPOP_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ctx.push32(0x1111);
+        let st = (&raw mut ctx.cpu) as *mut u8;
+        let word = unsafe { crate::tcir::tcir_jump(st, POP_JMP_B) };
+        let (kind, pc) = crate::exit_kind::unpack(word);
+        if kind == crate::exit_kind::EXIT_JUMP {
+            ctx.unwinding = true;
+        }
+        pc
+    }
+    fn pop_jmp_b(ctx: &mut Context, _entry: u32) -> u32 {
+        PUSHPOP_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = ctx.pop32();
+        let st = (&raw mut ctx.cpu) as *mut u8;
+        let word = unsafe { crate::tcir::tcir_jump(st, PUSH_JMP_A) };
+        let (kind, pc) = crate::exit_kind::unpack(word);
+        if kind == crate::exit_kind::EXIT_JUMP {
+            ctx.unwinding = true;
+        }
+        pc
+    }
+
+    // H350 portable recursion through `finish(EXIT_JUMP)`.
+    static PORT_REC_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    unsafe extern "C-unwind" fn port_thunk_body(_st: *mut u8, _mem: *mut u8, _pc: u32) -> u64 {
+        crate::exit_kind::pack(crate::exit_kind::EXIT_JUMP, PORT_REC)
+    }
+    fn port_thunk(ctx: &mut Context, entry: u32) -> u32 {
+        crate::tcir::enter(ctx, entry, PORT_THUNK, port_thunk_body)
+    }
+    fn port_rec(ctx: &mut Context, _entry: u32) -> u32 {
+        PORT_REC_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if ctx.cpu.regs.ecx == 0 {
+            return ctx.pop32();
+        }
+        ctx.cpu.regs.ecx -= 1;
+        ctx.cpu.regs.eax += 1;
+        ctx.push32(CALLER_RET);
+        let r = ctx.dispatch(PORT_THUNK);
+        assert_eq!(
+            r, CALLER_RET,
+            "H350: portable EXIT_JUMP recursion must not cap at depth 64"
+        );
+        ctx.pop32()
+    }
+
+    // H350 stack ping-pong without TEB: A switches ESP to 0x40000 and jumps to B; B switches ESP
+    // back to 0x80000 and jumps to A.
+    static PING_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    fn ping_a(ctx: &mut Context, _entry: u32) -> u32 {
+        PING_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ctx.cpu.regs.esp = 0x40000;
+        let st = (&raw mut ctx.cpu) as *mut u8;
+        let word = unsafe { crate::tcir::tcir_jump(st, PING_B) };
+        let (kind, pc) = crate::exit_kind::unpack(word);
+        if kind == crate::exit_kind::EXIT_JUMP {
+            ctx.unwinding = true;
+        }
+        pc
+    }
+    fn ping_b(ctx: &mut Context, _entry: u32) -> u32 {
+        PING_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ctx.cpu.regs.esp = 0x80000;
+        let st = (&raw mut ctx.cpu) as *mut u8;
+        let word = unsafe { crate::tcir::tcir_jump(st, PING_A) };
+        let (kind, pc) = crate::exit_kind::unpack(word);
+        if kind == crate::exit_kind::EXIT_JUMP {
+            ctx.unwinding = true;
+        }
+        pc
+    }
+
+    let mut memory = Memory::leak_new(1 << 20);
+    // INTERP_ORD: push ORDINARY_BUILTIN; ret (intra-frame push/ret to ordinary builtin)
+    let mut ord_code = Vec::new();
+    ord_code.push(0x68);
+    ord_code.extend_from_slice(&ORDINARY_BUILTIN.to_le_bytes());
+    ord_code.push(0xc3);
+    memory[INTERP_ORD..][..ord_code.len()].copy_from_slice(&ord_code);
+
+    // INTERP_LJMP: push LONGJMP_BUILTIN; ret (intra-frame push/ret to longjmp builtin)
+    let mut ljmp_code = Vec::new();
+    ljmp_code.push(0x68);
+    ljmp_code.extend_from_slice(&LONGJMP_BUILTIN.to_le_bytes());
+    ljmp_code.push(0xc3);
+    memory[INTERP_LJMP..][..ljmp_code.len()].copy_from_slice(&ljmp_code);
+
+    // INTERP_NONRET: call NONRET_FN (interpreter Flow::Call -> pop -> tcir_jump(INTERP_NONRET))
+    let mut nonret_code = Vec::new();
+    nonret_code.push(0xe8); // call rel32 -> NONRET_FN
+    let rel = NONRET_FN.wrapping_sub(INTERP_NONRET + 5);
+    nonret_code.extend_from_slice(&rel.to_le_bytes());
+    memory[INTERP_NONRET..][..nonret_code.len()].copy_from_slice(&nonret_code);
+
+    static BLOCKS: &[(u32, crate::ContFn)] = &[
+        (
+            crate::RETURN_FROM_X86_ADDR32,
+            Context::return_from_x86 as crate::ContFn,
+        ),
+        (ORDINARY_BUILTIN, ordinary_import as crate::ContFn),
+        (LONGJMP_BUILTIN, longjmp_import as crate::ContFn),
+    ];
+    static FUNCS: &[(u32, FuncFn)] = &[
+        (NONRET_CALLER, nonret_caller),
+        (NONRET_FN, nonret_handler),
+        (PUSH_JMP_A, push_jmp_a),
+        (POP_JMP_B, pop_jmp_b),
+        (PORT_REC, port_rec),
+        (PORT_THUNK, port_thunk),
+        (PING_A, ping_a),
+        (PING_B, ping_b),
+    ];
+
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        memory,
+        crate::CodeMap::made(BLOCKS),
+        crate::CodeMap::made(FUNCS),
+    );
+    add_code_range(0x10000, 0x11000, true);
+
+    // 1. H349: interpreter dispatch_intra_ret runs both builtins in place at jump_depth == 64.
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.push32(CALLER_RET);
+    ctx.cpu.regs.eax = 0;
+    ctx.unwinding = false;
+    ctx.jump_depth = 64;
+    ctx.jump_depth_esp = 0;
+    let r = run(&mut ctx, INTERP_ORD);
+    assert_eq!(
+        r, CALLER_RET,
+        "H349: interpreter push/ret to builtin at cap must run builtin in place and return caller's ret"
+    );
+    assert_eq!(ctx.cpu.regs.eax, 0xdead_beef);
+    assert_eq!(ctx.cpu.regs.esp, 0x80000);
+    assert_eq!(ctx.jump_depth, 64);
+
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.push32(CALLER_RET);
+    ctx.cpu.regs.eax = 0;
+    ctx.unwinding = false;
+    let r = run(&mut ctx, INTERP_LJMP);
+    assert_eq!(
+        r, SETJMP_RESUME,
+        "H349: interpreter push/ret to longjmp builtin at cap must run builtin in place"
+    );
+    assert_eq!(ctx.cpu.regs.eax, 77);
+    assert!(ctx.unwinding);
+    ctx.unwinding = false;
+    ctx.jump_depth = 0;
+    ctx.jump_depth_esp = 0;
+
+    // 2. H350: portable EXIT_JUMP recursion (200 levels) completes with 0 interpreter steps.
+    crate::ircount::set_on(true);
+    let steps_before = crate::ircount::get(crate::ircount::STEP);
+    PORT_REC_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.cpu.regs.ecx = 200;
+    ctx.cpu.regs.eax = 0;
+    ctx.push32(CALLER_RET);
+    let r = port_rec(&mut ctx, PORT_REC);
+    let steps_after = crate::ircount::get(crate::ircount::STEP);
+    crate::ircount::set_on(false);
+    assert_eq!(r, CALLER_RET);
+    assert_eq!(ctx.cpu.regs.eax, 200);
+    assert_eq!(
+        PORT_REC_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        201
+    );
+    assert_eq!(steps_after, steps_before);
+    assert_eq!(ctx.jump_depth, 0);
+    assert_eq!(ctx.jump_depth_esp, 0);
+
+    // 3. H350: non-returning `call [h]; h: pop eax; jmp eax` caps at 64 (both tcir_call and interp Flow::Call).
+    NONRET_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+    NONRET_TARGET.store(NONRET_CALLER, std::sync::atomic::Ordering::Relaxed);
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.unwinding = false;
+    let r = nonret_caller(&mut ctx, NONRET_CALLER);
+    assert_eq!(r, NONRET_CALLER);
+    assert!(ctx.unwinding);
+    assert_eq!(
+        NONRET_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        65,
+        "H350: non-returning tcir_call + pop + tcir_jump must hit the 64 cap"
+    );
+    assert_eq!(ctx.cpu.regs.esp, 0x80000);
+    assert_eq!(ctx.jump_depth, 0);
+    assert_eq!(ctx.jump_depth_esp, 0);
+
+    NONRET_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+    NONRET_TARGET.store(INTERP_NONRET, std::sync::atomic::Ordering::Relaxed);
+    ctx.cpu.regs.esp = 0x80000;
+    ctx.unwinding = false;
+    let r = run(&mut ctx, INTERP_NONRET);
+    assert_eq!(r, INTERP_NONRET);
+    assert_eq!(
+        NONRET_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        65,
+        "H350: interpreter Flow::Call must not reset jump_depth for non-returning call/pop/jmp"
+    );
+    assert_eq!(ctx.cpu.regs.esp, 0x80000);
+    assert_eq!(ctx.jump_depth, 0);
+    assert_eq!(ctx.jump_depth_esp, 0);
+    ctx.unwinding = false;
+
+    // 4. H350: push/pop pair restarts at most once (on first ESP drop) and then hits the 64 cap.
+    PUSHPOP_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+    ctx.cpu.regs.esp = 0x80000;
+    let w = unsafe { crate::tcir::tcir_jump((&raw mut ctx.cpu) as *mut u8, PUSH_JMP_A) };
+    assert_eq!(
+        crate::exit_kind::unpack(w).0,
+        crate::exit_kind::EXIT_JUMP,
+        "H350: push/pop pair must hit the 64 cap"
+    );
+    // Initial jump at 0x80000 sets (1, 0x80000), first push lowers ESP to 0x7fffc and restarts
+    // once to (1, 0x7fffc), then 63 more hops reach depth 64 -> 65 handler activations total.
+    assert_eq!(PUSHPOP_HITS.load(std::sync::atomic::Ordering::Relaxed), 65);
+    assert_eq!(ctx.jump_depth, 0);
+    assert_eq!(ctx.jump_depth_esp, 0);
+
+    // 5. H350: fiber / stack-switch checks.
+    // (a) Without TEB, ping-ponging between 0x80000 and 0x40000 restarts at most once and caps at 64.
+    PING_HITS.store(0, std::sync::atomic::Ordering::Relaxed);
+    ctx.cpu.regs.fs_base = 0;
+    ctx.cpu.regs.esp = 0x80000;
+    let w = unsafe { crate::tcir::tcir_jump((&raw mut ctx.cpu) as *mut u8, PING_A) };
+    assert_eq!(crate::exit_kind::unpack(w).0, crate::exit_kind::EXIT_JUMP);
+    assert_eq!(PING_HITS.load(std::sync::atomic::Ordering::Relaxed), 65);
+    assert_eq!(ctx.jump_depth, 0);
+    assert_eq!(ctx.jump_depth_esp, 0);
+
+    // (b) With TEB [StackLimit=0x40000, StackBase=0x80000], switching off the TEB stack onto a
+    // lower fiber stack (0x20000) does NOT restart `jump_depth`, whereas recursing deeper within
+    // the same stack region (TEB or fiber) DOES restart.
+    const TEB: u32 = 0x2000;
+    ctx.cpu.regs.fs_base = TEB;
+    ctx.memory.write::<u32>(TEB + 0x04, 0x80000); // StackBase
+    ctx.memory.write::<u32>(TEB + 0x08, 0x40000); // StackLimit
+
+    ctx.cpu.regs.esp = 0x70000;
+    let g0 = ctx.enter_nested_jump(64).expect("fresh jump on TEB stack");
+    assert_eq!((ctx.jump_depth, ctx.jump_depth_esp), (1, 0x70000));
+    // Switch to fiber stack below StackLimit: must NOT restart.
+    ctx.cpu.regs.esp = 0x20000;
+    let g1 = ctx.enter_nested_jump(64).expect("cross-stack increments");
+    assert_eq!((ctx.jump_depth, ctx.jump_depth_esp), (2, 0x70000));
+    drop(g1);
+    // Stay on TEB stack and go deeper: MUST restart.
+    ctx.cpu.regs.esp = 0x6fff0;
+    let g2 = ctx.enter_nested_jump(64).expect("same TEB stack restarts");
+    assert_eq!((ctx.jump_depth, ctx.jump_depth_esp), (1, 0x6fff0));
+    drop(g2);
+    drop(g0);
+    assert_eq!((ctx.jump_depth, ctx.jump_depth_esp), (0, 0));
+
+    // Inside a custom fiber stack (both ESPs below StackLimit): strictly deeper ESP restarts.
+    ctx.cpu.regs.esp = 0x20000;
+    let f0 = ctx.enter_nested_jump(64).expect("fresh jump on fiber");
+    assert_eq!((ctx.jump_depth, ctx.jump_depth_esp), (1, 0x20000));
+    ctx.cpu.regs.esp = 0x1fff0;
+    let f1 = ctx.enter_nested_jump(64).expect("deeper on same fiber");
+    assert_eq!((ctx.jump_depth, ctx.jump_depth_esp), (1, 0x1fff0));
+    drop(f1);
+    drop(f0);
+    assert_eq!((ctx.jump_depth, ctx.jump_depth_esp), (0, 0));
+
+    remove_code_range(0x10000, 0x11000);
 }
