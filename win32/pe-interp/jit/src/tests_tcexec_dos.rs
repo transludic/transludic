@@ -28,6 +28,12 @@ const SEL_FS: u16 = 0x108;
 const SEL_GS: u16 = 0x110;
 const SEL_DS: u16 = 0x118;
 const SEL_SS: u16 = 0x120;
+const SEL_CODE_RO: u16 = 0x128;
+const SEL_DATA_RO: u16 = 0x130;
+const SEL_RING0: u16 = 0x138;
+const SEL_CALLGATE: u16 = 0x140;
+const SEL_TSS32: u16 = 0x148;
+const SEL_CONF_CODE: u16 = 0x150;
 const BASES: [(u16, u32); 6] = [
     (FLAT, 0),
     (SEL_ES, 0x40),
@@ -121,11 +127,18 @@ fn on_out(ctx: &mut Context, port: u16, size: usize, v: u32) {
     note(ctx, "out", port as u32, size as u32, v);
 }
 
-/// The selectors' descriptors: es's a 4 GB data segment, fs's a 16-bit one of 64 KB; no others.
+/// The selectors' descriptors: es's a 4 GB data segment, fs's a 16-bit one of 64 KB, plus
+/// extra descriptors for verr/verw/lar/lsl privilege and system-type tests; no others.
 fn descriptor(sel: u16) -> Option<dos::Descriptor> {
     let (limit, rights) = match sel {
         SEL_ES => (0xffff_ffff, 0x00c0_f200),
         SEL_FS => (0x0000_ffff, 0x0000_f300),
+        SEL_CODE_RO => (0xffff_ffff, 0x00c0_fa00),
+        SEL_DATA_RO => (0xffff_ffff, 0x00c0_f000),
+        SEL_RING0 => (0xffff_ffff, 0x00c0_9200),
+        SEL_CALLGATE => (0x0000_0000, 0x0000_ec00),
+        SEL_TSS32 => (0x0000_0067, 0x0000_e900),
+        SEL_CONF_CODE => (0xffff_ffff, 0x00c0_9e00),
         _ => return None,
     };
     Some(dos::Descriptor { limit, rights })
@@ -2580,4 +2593,200 @@ fn tc_dos_fincstp_compiled_and_stepped() {
         .err()
         .expect("Win32 must refuse unpaired ffree st(0) + stepped fincstp");
     assert_eq!(err_win.why, "unpaired fincstp with ffree st(0)");
+}
+
+/// Compiled flat-DOS `verr`/`verw` followed by `jz`/`jnz` (H519): compiled code hands off to
+/// the interpreter step for `verr`/`verw`, resumes compiled code at the branch with exact ZF
+/// and preserved CF, and branches identically to the DOS descriptor table.
+#[test]
+fn tc_dos_verr_verw_compiled_branch() {
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+
+    use runtime::FuncFn;
+
+    use crate::tests_tcexec_fns::{CODE, assemble, blocks_of, init, load, stubs};
+    use crate::{front, ir, llvm};
+
+    if !alone("tc_dos_verr_verw_compiled_branch") {
+        return;
+    }
+
+    type TFn = unsafe extern "C-unwind" fn(*mut u8, *mut u8, u32) -> u64;
+    thread_local! {
+        static FNS: RefCell<HashMap<u32, (u32, TFn)>> = RefCell::default();
+    }
+    fn enter_entry(ctx: &mut Context, entry: u32) -> u32 {
+        let (func, t) = FNS.with_borrow(|f| f[&entry]);
+        runtime::tcir::enter(ctx, entry, func, t)
+    }
+
+    let body: Asm = Box::new(|a: &mut CodeAssembler| {
+        let mut unreadable = a.create_label();
+        let mut after_verr = a.create_label();
+        let mut unwritable = a.create_label();
+        let mut done = a.create_label();
+        a.stc()?;
+        a.verr(dx)?;
+        a.setc(cl)?; // CF must survive the stepped verr
+        a.jnz(unreadable)?; // ZF=0 => unreadable
+        a.mov(eax, 1)?;
+        a.jmp(after_verr)?;
+        a.set_label(&mut unreadable)?;
+        a.mov(eax, 2)?;
+        a.set_label(&mut after_verr)?;
+        a.clc()?;
+        a.verw(dx)?;
+        a.setc(ch)?; // CF=0 must survive the stepped verw
+        a.jz(unwritable)?; // ZF=1 => writable (jump taken); invert test to exercise both jz and jnz
+        a.mov(ebx, 20)?;
+        a.jmp(done)?;
+        a.set_label(&mut unwritable)?;
+        a.mov(ebx, 10)?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+
+    let bytes = assemble(&body, CODE, "dos_verr_verw_branch");
+    let all: Vec<_> = blocks_of(&bytes, CODE, &[])
+        .into_iter()
+        .flat_map(|(_, v)| v)
+        .collect();
+    let mut stepped = HashSet::new();
+    let mut splits = Vec::new();
+    for (k, i) in all.iter().enumerate() {
+        let prev = k.checked_sub(1).map(|p| &all[p]);
+        if !front::tcfn::lowers_dos(i, prev) {
+            stepped.insert(i.ip32());
+            splits.push(i.next_ip32());
+        }
+    }
+    assert_eq!(stepped.len(), 2, "expected verr and verw to be stepped");
+    let blocks = blocks_of(&bytes, CODE, &splits);
+    let refs: Vec<_> = blocks.iter().map(|(pc, v)| (*pc, &v[..])).collect();
+    let f = front::tcfn::form_dos_steps(CODE, &refs, false, stepped)
+        .unwrap_or_else(|e| panic!("form_dos_steps failed: {e:?}"));
+    let r = front::tcfn::lower(&f).0;
+    ir::verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    let ll = llvm::module_tc_target(&[&r], &|_| None, false);
+    let Some(m) = load(&ll, &stubs(&Default::default()), "dos_verr_verw", &[CODE]) else {
+        return;
+    };
+    let t = m.fns[0];
+    let mut entries: Vec<(u32, FuncFn)> = Vec::new();
+    FNS.with_borrow_mut(|map| {
+        map.clear();
+        for &(pc, _) in &blocks {
+            map.insert(pc, (CODE, t));
+            entries.push((pc, enter_entry as FuncFn));
+        }
+    });
+    entries.sort_by_key(|&(pc, _)| pc);
+    let entries: &'static [(u32, FuncFn)] = Box::leak(entries.into_boxed_slice());
+
+    let mut ctx = Context::new(
+        runtime::CPU::default(),
+        0,
+        0,
+        runtime::Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::made(entries),
+    );
+    ctx.memory[CODE..][..bytes.len()].copy_from_slice(&bytes);
+    runtime::interp_api::add_code_range(CODE, CODE + bytes.len() as u32, true);
+
+    let cases = [
+        ("writable data", SEL_ES, 1u32, 10u32),
+        ("read-only data", SEL_DATA_RO, 1, 20),
+        ("readable code", SEL_CODE_RO, 1, 20),
+        ("conforming ring-0 code", SEL_CONF_CODE, 1, 20),
+        ("ring-0 non-conforming data", SEL_RING0, 2, 20),
+        ("32-bit call gate", SEL_CALLGATE, 2, 20),
+        ("32-bit TSS", SEL_TSS32, 2, 20),
+        ("unallocated", SEL_GS, 2, 20),
+        ("null", 0u16, 2, 20),
+    ];
+    for (what, sel, want_eax, want_ebx) in cases {
+        init(&mut ctx, 0);
+        ctx.cpu.regs.edx = 0x1234_0000 | sel as u32;
+        ctx.cpu.regs.ecx = 0x5555_ffff;
+        let ret = runtime::tcir::enter(&mut ctx, CODE, CODE, t);
+        assert_eq!(ret, DONE, "{what}: return address");
+        assert_eq!(ctx.cpu.regs.eax, want_eax, "{what}: verr branch");
+        assert_eq!(ctx.cpu.regs.ebx, want_ebx, "{what}: verw branch");
+        assert_eq!(ctx.cpu.regs.ecx & 0xffff, 0x0001, "{what}: CF preserved");
+    }
+}
+
+/// Compiled flat-DOS `lar` and `lsl` enforce privilege and system-descriptor type lists
+/// (Intel SDM vol. 2A Tables 3-54 and 3-56; H519).
+#[test]
+fn tc_dos_lar_lsl_rights() {
+    if !alone("tc_dos_lar_lsl_rights") {
+        return;
+    }
+    const SELS: [u16; 7] = [
+        SEL_ES,
+        SEL_RING0,
+        SEL_CALLGATE,
+        SEL_TSS32,
+        SEL_CONF_CODE,
+        SEL_GS,
+        0,
+    ];
+    let body = case("lar and lsl rights", |a| {
+        a.cmp(eax, eax)?; // ZF=1 before lar
+        a.db(&[0x0f, 0x02, 0xc1])?; // lar eax, ecx
+        a.sete(byte_ptr(esi + 0x40))?;
+        a.cmp(edx, edx)?; // ZF=1 before lsl
+        a.db(&[0x0f, 0x03, 0xd1])?; // lsl edx, ecx
+        a.sete(byte_ptr(esi + 0x41))?;
+        a.ret()
+    });
+    run(
+        "tc_dos_lar_lsl_rights",
+        false,
+        one(body),
+        |k, ctx| {
+            ctx.cpu.regs.ecx = SELS[k % SELS.len()] as u32;
+        },
+        &|_, k, p, e| {
+            let mut bad = Vec::new();
+            let sel = SELS[k % SELS.len()];
+            let (want_lar, want_lsl): (Option<u32>, Option<u32>) = match sel {
+                SEL_ES => (Some(0x00c0_f200), Some(0xffff_ffff)),
+                SEL_RING0 => (None, None),
+                SEL_CALLGATE => (Some(0x0000_ec00), None),
+                SEL_TSS32 => (Some(0x0000_e900), Some(0x0000_0067)),
+                SEL_CONF_CODE => (Some(0x00c0_9e00), Some(0xffff_ffff)),
+                _ => (None, None),
+            };
+            want(
+                &mut bad,
+                "eax (lar)",
+                e.out.regs[EAX],
+                want_lar.unwrap_or(p.regs[EAX]),
+            );
+            want(
+                &mut bad,
+                "edx (lsl)",
+                e.out.regs[EDX],
+                want_lsl.unwrap_or(p.regs[EDX]),
+            );
+            want(
+                &mut bad,
+                "lar ZF",
+                e.mem(DATA + 0x40, 1),
+                u32::from(want_lar.is_some()),
+            );
+            want(
+                &mut bad,
+                "lsl ZF",
+                e.mem(DATA + 0x41, 1),
+                u32::from(want_lsl.is_some()),
+            );
+            bad
+        },
+    );
 }
