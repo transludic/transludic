@@ -334,7 +334,7 @@ fn recorded(text: &str) -> Vec<(&str, &str, Vec<&str>)> {
             heading = h;
         } else if let Some(case) = line.strip_prefix("case ") {
             let at = case.find(" [").unwrap_or(case.len());
-            let (case, said) = case.split_at(at);
+            let (case, said) = case.split_at_checked(at).unwrap_or((case, ""));
             found.push((heading, case, vec![said]));
         } else if let Some((_, _, lines)) = found.last_mut() {
             lines.push(line);
@@ -409,7 +409,8 @@ fn capped_dots_come_at_every_step() {
                 let Some((at, dot)) = line.rsplit_once(' ') else {
                     return (*line).to_owned();
                 };
-                let (dot, more) = dot.split_at(dot.find('=').unwrap_or(dot.len()));
+                let at_mark = dot.find('=').unwrap_or(dot.len());
+                let (dot, more) = dot.split_at_checked(at_mark).unwrap_or((dot, ""));
                 let gap = ".".repeat(step - dot.len());
                 format!("{at} {}{more}", vec![dot; dots].join(gap.as_str()))
             };
