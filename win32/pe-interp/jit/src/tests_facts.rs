@@ -863,6 +863,37 @@ fn incomplete_jump_table_is_not_table_default() {
     assert_eq!(f.lost(), Some(Why::IndirectJump));
 }
 
+/// The case of a table that nobody found is the function's own code, not a function called at its end
+/// (deusex-web issue 3429): it may read ebx and the flags, and change the x87 stack. The registers show
+/// only under this mask: tc's own takes any callee behind a pointer to read them all.
+#[test]
+fn incomplete_jump_table_is_no_tail_call() {
+    let body: Body = |a| {
+        a.jmp(dword_ptr(eax * 4 + 0x5000))?;
+        a.mov(eax, 1u32)?;
+        a.ret()?;
+        a.mov(eax, 2u32)?;
+        a.ret()
+    };
+    let at = ips(F, body);
+    let arms = [at[1], at[3]];
+    let r = [region_with(F, body, &arms, |f| {
+        f.with_jumps(HashMap::from([(at[0], arms.to_vec())]))
+            .with_incomplete_jumps(HashSet::from([at[0]]))
+    })];
+    let opt = Options {
+        pointer_tails: true,
+        ..PRIVATE
+    };
+    let refs: Vec<&Region> = r.iter().collect();
+    let regs = POINTER_REGS_OUTSIDE;
+    let got = analyze_closed(&refs, opt, &|_| None, &|_| false, [0; 3], regs).0;
+    let s = got.funcs[&F].sum;
+    assert_eq!(s.flags_read & ARITH, ARITH, "the flags");
+    assert_ne!(s.live & (1 << EBX), 0, "the registers");
+    assert_ne!(s.x87_st & X87_UNKNOWN, 0, "the x87 stack");
+}
+
 /// A table's target that is another function: the jump to it is a tail call of that function,
 /// not the way out the table never takes.
 #[test]
