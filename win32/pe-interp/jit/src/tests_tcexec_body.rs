@@ -1502,3 +1502,201 @@ fn shared_via_lines_are_indented() {
         }
     }
 }
+
+/// Regression test for issue 3457 (H501, UT99 `MSVCRT.dll!__mtold12`): a constant held in a
+/// callee-saved register (`ebx = 0x8000`) across a direct call and tested (`test ebx, eax`) at
+/// the bottom of a loop must stay live across the call rather than becoming `undef`.
+#[test]
+fn body_const_param_across_call_ut99_loop() {
+    let _serial = crate::tests_exec::serial();
+    // at(0): exact UT99 MSVCRT.dll!__mtold12 shape (`push ebx; mov ebx, 0x8000; loop: call at(1);
+    // test ebx, eax; jnz done; dec ecx; jnz loop; done: mov eax, ecx; pop ebx; ret`).
+    // Because `pop ebx` kills `ebx` before `ret`, `ebx` is NOT live via `PASS` after the call —
+    // only `test ebx, eax` keeps it live.
+    let caller = b(|a| {
+        let mut loop_top = a.create_label();
+        let mut done = a.create_label();
+        a.push(ebx)?;
+        a.mov(ebx, 0x8000u32)?;
+        a.mov(ecx, 16u32)?;
+        a.set_label(&mut loop_top)?;
+        a.call(at(1) as u64)?;
+        a.test(ebx, eax)?;
+        a.jnz(done)?;
+        a.dec(ecx)?;
+        a.jnz(loop_top)?;
+        a.set_label(&mut done)?;
+        a.mov(eax, ecx)?;
+        a.pop(ebx)?;
+        a.ret()
+    });
+    // at(1): shifts eax left by 1, preserving ebx and ecx (like `__shl_12`).
+    let callee = b(|a| {
+        a.shl(eax, 1)?;
+        a.ret()
+    });
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let regions = vec![
+        install_leaf(&mut ctx, at(0), caller),
+        install_leaf(&mut ctx, at(1), callee),
+    ];
+    let bodies = facts_with_regs(&regions);
+    let call_at = regions[0]
+        .blocks
+        .iter()
+        .find_map(|b| match b.ops.last() {
+            Some(crate::ir::Op::Call(c)) => Some(c.exit.at),
+            _ => None,
+        })
+        .unwrap();
+    assert_ne!(
+        bodies
+            .call_regs
+            .get(&(at(0), call_at))
+            .copied()
+            .unwrap_or(0xff)
+            & (1 << 3),
+        0,
+        "EBX must remain live across the call (call_regs={:?})",
+        bodies.call_regs
+    );
+    assert_ne!(
+        bodies
+            .cont_regs
+            .get(&(at(0), call_at))
+            .copied()
+            .unwrap_or(0xff)
+            & (1 << 3),
+        0,
+        "EBX must remain live at the continuation (cont_regs={:?})",
+        bodies.cont_regs
+    );
+    let Some(mut l) = link_regions(
+        "body_ut99_loop",
+        ctx,
+        &regions,
+        &BTreeSet::new(),
+        |pc| pc,
+        |plan| {
+            plan.bodies = bodies;
+            plan.return_flags([at(0)].into_iter().collect());
+            plan.read_flags(BTreeSet::new());
+        },
+    ) else {
+        return;
+    };
+    for start in [0x1000u32, 0x0100, 0x4000, 0x0001, 0x0000] {
+        l.run(DONE, |ctx| {
+            ctx.cpu.regs.eax = start;
+        });
+    }
+}
+
+/// Regression test for issue 3457 (H501): dataflow constants in `add`, `and 0`, `or -1`, and
+/// both-sides-zero `and` across a call must execute identically to the interpreter.
+#[test]
+fn body_dataflow_const_bin_and_zeros_survive_call() {
+    let _serial = crate::tests_exec::serial();
+    let cases: Vec<(&str, Asm)> = vec![
+        (
+            "add_two_const_params",
+            b(|a| {
+                a.push(ebx)?;
+                a.push(esi)?;
+                a.mov(ebx, 13u32)?;
+                a.mov(esi, 29u32)?;
+                a.call(at(1) as u64)?;
+                a.lea(ebx, ebx + esi)?;
+                a.add(eax, ebx)?;
+                a.pop(esi)?;
+                a.pop(ebx)?;
+                a.ret()
+            }),
+        ),
+        (
+            "and_zero_param",
+            b(|a| {
+                a.push(ebx)?;
+                a.xor(ebx, ebx)?;
+                a.call(at(1) as u64)?;
+                a.and(eax, ebx)?;
+                a.pop(ebx)?;
+                a.ret()
+            }),
+        ),
+        (
+            "or_neg1_param",
+            b(|a| {
+                a.push(ebx)?;
+                a.mov(ebx, !0u32)?;
+                a.call(at(1) as u64)?;
+                a.or(eax, ebx)?;
+                a.pop(ebx)?;
+                a.ret()
+            }),
+        ),
+        (
+            "both_sides_zero_params",
+            b(|a| {
+                a.push(ebx)?;
+                a.push(esi)?;
+                a.xor(ebx, ebx)?;
+                a.xor(esi, esi)?;
+                a.call(at(1) as u64)?;
+                a.or(ebx, 0)?;
+                a.or(esi, 0)?;
+                a.and(ebx, esi)?;
+                a.mov(eax, ebx)?;
+                a.pop(esi)?;
+                a.pop(ebx)?;
+                a.ret()
+            }),
+        ),
+    ];
+    for (name, caller) in cases {
+        // Helper callee preserves all callee-saved registers and mixes EAX.
+        let callee = b(|a| {
+            a.add(eax, 3)?;
+            a.ret()
+        });
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
+        let regions = vec![
+            install_leaf(&mut ctx, at(0), caller),
+            install_leaf(&mut ctx, at(1), callee),
+        ];
+        let bodies = facts_with_regs(&regions);
+        let Some(mut l) = link_regions(
+            &format!("body_h501_{name}"),
+            ctx,
+            &regions,
+            &BTreeSet::new(),
+            |pc| pc,
+            |plan| {
+                plan.bodies = bodies;
+                plan.return_flags([at(0)].into_iter().collect());
+                plan.read_flags(BTreeSet::new());
+            },
+        ) else {
+            return;
+        };
+        for start in [0u32, 0x1234_5678, 0xffff_fffe] {
+            l.run(DONE, |ctx| {
+                ctx.cpu.regs.eax = start;
+            });
+        }
+    }
+}

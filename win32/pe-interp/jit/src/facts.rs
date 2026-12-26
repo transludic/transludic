@@ -2069,6 +2069,8 @@ struct Vals {
     zone: Vec<u8>,
     /// Out of memory or a helper's state by a way the analysis doesn't follow.
     wild: Vec<bool>,
+    /// Syntactic constant value (only from `Op::Const` and pure ops on such, never from data flow).
+    lit: Vec<Option<u32>>,
 }
 
 impl Vals {
@@ -2077,6 +2079,10 @@ impl Vals {
             .get(v as usize)
             .copied()
             .unwrap_or(Av::Unknown(Why::Computed))
+    }
+
+    fn lit(&self, v: V) -> Option<u32> {
+        self.lit.get(v as usize).copied().flatten()
     }
 
     fn through(&self, v: V) -> bool {
@@ -2234,6 +2240,7 @@ impl Walk<'_> {
             zeros: Vec::with_capacity(ops.len()),
             zone: Vec::with_capacity(ops.len()),
             wild: Vec::with_capacity(ops.len()),
+            lit: Vec::with_capacity(ops.len()),
         };
         let mut mem = input.mem.clone();
         let mut stored = Stored::default();
@@ -2635,9 +2642,52 @@ impl Walk<'_> {
                     }
                 }
             }
+            // Syntactic constant: known purely from constants in the emitted code (`Op::Const`
+            // and pure operations on them), never from data flow (`Param`, frame load, state
+            // load, or a call's result). Only a syntactic constant may justify treating another
+            // operand or bit as unused (`undef`) in emitted IR.
+            let lit = |v: V| vals.lit(v);
+            let lit_val: Option<u32> = match op {
+                Op::Const(c) => Some(*c),
+                Op::Bin(Bin::Xor | Bin::Sub, x, y) if x == y => Some(0),
+                Op::Bin(Bin::And, x, y) if lit(*x) == Some(0) || lit(*y) == Some(0) => Some(0),
+                Op::Bin(Bin::Or, x, y) if lit(*x) == Some(!0) || lit(*y) == Some(!0) => Some(!0),
+                Op::Bin(b, x, y) => match (lit(*x), lit(*y)) {
+                    (Some(p), Some(q)) => match b {
+                        Bin::Add => Some(p.wrapping_add(q)),
+                        Bin::Sub => Some(p.wrapping_sub(q)),
+                        Bin::And => Some(p & q),
+                        Bin::Or => Some(p | q),
+                        Bin::Xor => Some(p ^ q),
+                        Bin::Mul => Some(p.wrapping_mul(q)),
+                        Bin::Shl if q < 32 => Some(p << q),
+                        Bin::ShrU if q < 32 => Some(p >> q),
+                        Bin::ShrS if q < 32 => Some(((p as i32) >> q) as u32),
+                        Bin::Eq => Some((p == q) as u32),
+                        Bin::Ne => Some((p != q) as u32),
+                        Bin::LtU => Some((p < q) as u32),
+                        Bin::LeU => Some((p <= q) as u32),
+                        Bin::GtU => Some((p > q) as u32),
+                        Bin::GeU => Some((p >= q) as u32),
+                        Bin::LtS => Some(((p as i32) < (q as i32)) as u32),
+                        Bin::LeS => Some(((p as i32) <= (q as i32)) as u32),
+                        Bin::GtS => Some(((p as i32) > (q as i32)) as u32),
+                        Bin::GeS => Some(((p as i32) >= (q as i32)) as u32),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                Op::Eqz(x) => lit(*x).map(|c| (c == 0) as u32),
+                Op::Select(c, x, y) => match lit(*c) {
+                    Some(0) => lit(*y),
+                    Some(_) => lit(*x),
+                    None => None,
+                },
+                _ => None,
+            };
             // The incoming flags: the word through the ops that keep its bits apart (masks,
-            // shifts by a constant, or, xor, select); any other use reads the bits the value
-            // holds. Edges, exits and calls account for their state themselves.
+            // shifts by a syntactic constant, or, xor, select); any other use reads the bits
+            // the value holds. Edges, exits and calls account for their state themselves.
             let t = |v: V| vals.taint(v);
             let mut read = |bits: u32| out.flag_use(FlagUse::Read, bits, Why::FlagRead);
             let ft = match op {
@@ -2646,22 +2696,22 @@ impl Walk<'_> {
                 // incoming word still.
                 Op::LoadState(S_FLAGS) => Taint::word(helper_flags.unwrap_or(FLAGS_IN)),
                 Op::Bin(Bin::Xor | Bin::Sub, x, y) if x == y => Taint::NONE,
-                Op::Bin(b @ (Bin::And | Bin::Or | Bin::Xor), x, y) => match (b, a(*x), a(*y)) {
-                    (Bin::And, _, Av::Const(c)) => t(*x).and(c),
-                    (Bin::And, Av::Const(c), _) => t(*y).and(c),
-                    // Any other mask keeps each bit in its place too: the carry out of
-                    // `adc eax, 0` is the carry in where the sum wraps, a shift by cl of zero
-                    // leaves the word as it was.
-                    _ => t(*x).with(t(*y)).unwrap_or_else(|| {
-                        read(t(*x).bits | t(*y).bits);
-                        Taint::NONE
-                    }),
-                },
-                Op::Bin(b @ (Bin::Shl | Bin::ShrU | Bin::ShrS), x, y) => match a(*y) {
+                Op::Bin(b @ (Bin::And | Bin::Or | Bin::Xor), x, y) => {
+                    match (b, lit(*x), lit(*y)) {
+                        (Bin::And, _, Some(c)) => t(*x).and(c),
+                        (Bin::And, Some(c), _) => t(*y).and(c),
+                        // Any other mask keeps each bit in its place too: the carry out of
+                        // `adc eax, 0` is the carry in where the sum wraps, a shift by cl of zero
+                        // leaves the word as it was.
+                        _ => t(*x).with(t(*y)).unwrap_or_else(|| {
+                            read(t(*x).bits | t(*y).bits);
+                            Taint::NONE
+                        }),
+                    }
+                }
+                Op::Bin(b @ (Bin::Shl | Bin::ShrU | Bin::ShrS), x, y) => match lit(*y) {
                     // An arithmetic shift of a value with a bit at the top spreads it.
-                    Av::Const(c)
-                        if c < 32 && !(*b == Bin::ShrS && t(*x).and(1 << 31).bits != 0) =>
-                    {
+                    Some(c) if c < 32 && !(*b == Bin::ShrS && t(*x).and(1 << 31).bits != 0) => {
                         t(*x).down(if *b == Bin::Shl { -(c as i8) } else { c as i8 })
                     }
                     _ => {
@@ -2738,14 +2788,14 @@ impl Walk<'_> {
             let private = mode == Mode::Private;
             let mut used = Live::default();
             let mut part: Part = None;
-            let zeros = match (op, val) {
-                (_, Av::Const(c)) => !c,
+            let zeros = match (op, lit_val) {
+                (_, Some(c)) => !c,
                 (Op::Bin(Bin::And, x, y), _) => vals.zeros(*x) | vals.zeros(*y),
                 (Op::Bin(Bin::Or | Bin::Xor, x, y), _) | (Op::Select(_, x, y), _) => {
                     vals.zeros(*x) & vals.zeros(*y)
                 }
-                (Op::Bin(Bin::Shl, x, y), _) => match a(*y) {
-                    Av::Const(c) if c < 32 => vals.zeros(*x) << c | !(!0u32 << c),
+                (Op::Bin(Bin::Shl, x, y), _) => match lit(*y) {
+                    Some(c) if c < 32 => vals.zeros(*x) << c | !(!0u32 << c),
                     _ => 0,
                 },
                 (
@@ -2765,21 +2815,15 @@ impl Walk<'_> {
                 Op::Param(k) if (*k as usize) < 8 => part = Some((Loc::Reg(*k as u8), !0)),
                 Op::Br(_) | Op::Call(_) => {}
                 Op::BrIf(c, _) => used.part(p(*c), !0),
-                // A constant whatever the inputs are (`xor eax, eax`, `and eax, 0`, `or eax, -1`,
-                // or constant-folded constants). Keep `(Entry(k, p) - Entry(k, q))` marking its
-                // inputs live so passing `undef` for a dead register cannot break under inlining.
-                Op::Bin(b, x, y)
-                    if matches!(val, Av::Const(_))
-                        && (matches!(b, Bin::Xor | Bin::Sub) && x == y
-                            || matches!(a(*x), Av::Const(_)) && matches!(a(*y), Av::Const(_))
-                            || *b == Bin::And
-                                && (a(*x) == Av::Const(0) || a(*y) == Av::Const(0))
-                            || *b == Bin::Or
-                                && (a(*x) == Av::Const(!0) || a(*y) == Av::Const(!0))) => {}
-                // The bits a constant mask lets through are the input's.
-                Op::Bin(Bin::And, x, y) => match (a(*x), a(*y)) {
-                    (_, Av::Const(c)) => part = masked(p(*x), c),
-                    (Av::Const(c), _) => part = masked(p(*y), c),
+                // A syntactic constant whatever the other operand holds (`xor eax, eax`,
+                // `and eax, 0`, `or eax, -1`, or constant ops on syntactic constants). Never
+                // drop an operand based on a dataflow-only `Av::Const`: the emitted IR still
+                // reads the register or slot, so passing `undef` for it would miscompile.
+                Op::Bin(..) if lit_val.is_some() => {}
+                // The bits a syntactic constant mask lets through are the input's.
+                Op::Bin(Bin::And, x, y) => match (lit(*x), lit(*y)) {
+                    (_, Some(c)) => part = masked(p(*x), c),
+                    (Some(c), _) => part = masked(p(*y), c),
                     _ => {
                         used.part(p(*x), !vals.zeros(*y));
                         used.part(p(*y), !vals.zeros(*x));
@@ -2813,9 +2857,7 @@ impl Walk<'_> {
                     if div {
                         part = p(*y);
                     } else {
-                        if !forwards {
-                            used.part(p(*c), !0);
-                        }
+                        used.part(p(*c), !0);
                         if p(*x) == p(*y) {
                             part = p(*x);
                         } else {
@@ -2984,6 +3026,7 @@ impl Walk<'_> {
             vals.zeros.push(zeros);
             vals.zone.push(zone);
             vals.wild.push(wild);
+            vals.lit.push(lit_val);
         }
         out
     }

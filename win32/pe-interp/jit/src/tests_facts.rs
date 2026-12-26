@@ -3428,3 +3428,370 @@ fn bits_not_used_change_nothing() {
         unused_bits_do_nothing(&[(CODE, body), (G, g)]);
     }
 }
+
+/// Build a minimal two-block region with a direct call from block 0 to `G` continuing at block 1,
+/// where block 0 loads constants into registers and block 1 executes `cont_ops` on its `Op::Param`s.
+fn synthetic_call_region(
+    init_regs: [(usize, u32); 3],
+    cont_ops: impl FnOnce(&mut Vec<Op>, [V; 9]) -> ([V; 9], Option<V>),
+) -> (Region, Region) {
+    use crate::ir::{Block, Call, Conv, EXIT_CALL, EXIT_NEXT, EXIT_RET, Exit, NP, P_ESP, P_FLAGS};
+
+    // Block 0: set constant registers and call G, continuing at block 1.
+    let mut b0 = Vec::new();
+    let mut p0 = [0 as V; NP];
+    for k in 0..NP {
+        p0[k] = b0.len() as V;
+        b0.push(Op::Param(k as u32));
+    }
+    let mut call_state = p0;
+    for (k, val) in init_regs {
+        let cv = b0.len() as V;
+        b0.push(Op::Const(val));
+        call_state[k] = cv;
+    }
+    let target = b0.len() as V;
+    b0.push(Op::Const(G));
+    b0.push(Op::Call(Box::new(Call {
+        conv: Conv::Unknown,
+        stack_adj: None,
+        exit: Exit {
+            kind: EXIT_CALL,
+            at: F + 0x10,
+            count: 1,
+            pc: target,
+            frame: 0,
+            next: F + 0x20,
+            flags: 0,
+            state: call_state,
+            incomplete: false,
+        },
+        cont: Some(1),
+        flags_dead: false,
+        flags_carry_only: false,
+        after: EXIT_NEXT,
+    })));
+
+    // Block 1: continuation after call to G.
+    let mut b1 = Vec::new();
+    let mut p1 = [0 as V; NP];
+    for k in 0..NP {
+        p1[k] = b1.len() as V;
+        b1.push(Op::Param(k as u32));
+    }
+    let (mut ret_state, branch_cond) = cont_ops(&mut b1, p1);
+    let ret_pc = b1.len() as V;
+    b1.push(Op::Load {
+        size: 4,
+        signed: false,
+        addr: p1[P_ESP as usize],
+    });
+    let four = b1.len() as V;
+    b1.push(Op::Const(4));
+    let next_esp = b1.len() as V;
+    b1.push(Op::Bin(Bin::Add, p1[P_ESP as usize], four));
+    ret_state[P_ESP as usize] = next_esp;
+    if let Some(cond) = branch_cond {
+        let zero = b1.len() as V;
+        b1.push(Op::Const(0));
+        let mut alt = ret_state;
+        alt[0] = zero;
+        b1.push(Op::BrIf(
+            cond,
+            ir::Target::Out(Exit {
+                kind: EXIT_RET,
+                at: F + 0x28,
+                count: 1,
+                pc: ret_pc,
+                frame: 0,
+                next: 0,
+                flags: 0,
+                state: alt,
+                incomplete: false,
+            }),
+        ));
+    }
+    b1.push(Op::Br(ir::Target::Out(Exit {
+        kind: EXIT_RET,
+        at: F + 0x30,
+        count: 1,
+        pc: ret_pc,
+        frame: 0,
+        next: 0,
+        flags: 0,
+        state: ret_state,
+        incomplete: false,
+    })));
+
+    let caller = Region {
+        pc: F,
+        blocks: vec![
+            Block { pc: F, ops: b0 },
+            Block {
+                pc: F + 0x20,
+                ops: b1,
+            },
+        ],
+        entries: vec![(F, 0), (F + 0x20, 1)],
+        ..Region::default()
+    };
+    ir::verify(&caller).unwrap();
+    // Callee G preserves all registers (plain `ret`).
+    let callee = region(G, |a| a.ret());
+    let _ = P_FLAGS;
+    (caller, callee)
+}
+
+#[test]
+fn h501_dataflow_const_in_and_keeps_operand_live() {
+    // UT99 MSVCRT.dll!__mtold12 shape: ebx = 0x8000 across a call, then `test ebx, eax`.
+    let f: Body = |a| {
+        let mut loop_top = a.create_label();
+        let mut done = a.create_label();
+        a.mov(ebx, 0x8000u32)?;
+        a.mov(ecx, 4u32)?;
+        a.set_label(&mut loop_top)?;
+        a.call(G as u64)?;
+        a.test(ebx, eax)?;
+        a.jnz(done)?;
+        a.dec(ecx)?;
+        a.jnz(loop_top)?;
+        a.set_label(&mut done)?;
+        a.mov(eax, ecx)?;
+        a.ret()
+    };
+    let g: Body = |a| {
+        a.shl(eax, 1)?;
+        a.ret()
+    };
+    let regions = [region(F, f), region(G, g)];
+    for opt in [STRICT, PRIVATE] {
+        let got = facts(&regions, opt);
+        let site = &got.funcs[&F].sites[0];
+        assert_ne!(
+            site.regs_after[0] & (1 << EBX),
+            0,
+            "{:?}: EBX holding dataflow Av::Const(0x8000) dropped by And",
+            opt.mode
+        );
+        assert_eq!(site.bits_after[EBX], !0, "{:?}", opt.mode);
+    }
+}
+
+#[test]
+fn h501_dataflow_const_in_bin_shortcut_keeps_operands_live() {
+    let g: Body = |a| {
+        a.add(eax, 1)?;
+        a.ret()
+    };
+    // 1. Two dataflow Av::Const Params added after a call (`lea ebx, [ebx + esi]`, no flags).
+    let f_add: Body = |a| {
+        a.mov(ebx, 13u32)?;
+        a.mov(esi, 29u32)?;
+        a.call(G as u64)?;
+        a.lea(ebx, ebx + esi)?;
+        a.mov(eax, ebx)?;
+        a.ret()
+    };
+    // 2. `and eax, ebx` where ebx is dataflow Av::Const(0).
+    let f_and0: Body = |a| {
+        a.xor(ebx, ebx)?;
+        a.call(G as u64)?;
+        a.and(eax, ebx)?;
+        a.ret()
+    };
+    // 3. `or eax, ebx` where ebx is dataflow Av::Const(!0).
+    let f_or1: Body = |a| {
+        a.mov(ebx, !0u32)?;
+        a.call(G as u64)?;
+        a.or(eax, ebx)?;
+        a.ret()
+    };
+    // 4. Private-frame slot holding a constant loaded back into `and eax, ebx`.
+    let f_slot: Body = |a| {
+        a.push(0x8000u32 as i32)?;
+        a.call(G as u64)?;
+        a.pop(ebx)?;
+        a.and(eax, ebx)?;
+        a.ret()
+    };
+    let gr = region(G, g);
+    for opt in [STRICT, PRIVATE] {
+        let got_add = facts(&[region(F, f_add), gr.clone()], opt);
+        let need_add = (1 << EBX) | (1 << ESI);
+        assert_eq!(
+            got_add.funcs[&F].sites[0].regs_after[0] & need_add,
+            need_add,
+            "{:?}: add of two dataflow Av::Const Params dropped inputs",
+            opt.mode
+        );
+
+        let got_and0 = facts(&[region(F, f_and0), gr.clone()], opt);
+        let need_and0 = EAX | (1 << EBX);
+        assert_eq!(
+            got_and0.funcs[&F].sites[0].regs_after[0] & need_and0,
+            need_and0,
+            "{:?}: and with dataflow Av::Const(0) Param dropped inputs",
+            opt.mode
+        );
+
+        let got_or1 = facts(&[region(F, f_or1), gr.clone()], opt);
+        let need_or1 = EAX | (1 << EBX);
+        assert_eq!(
+            got_or1.funcs[&F].sites[0].regs_after[0] & need_or1,
+            need_or1,
+            "{:?}: or with dataflow Av::Const(!0) Param dropped inputs",
+            opt.mode
+        );
+
+        let got_slot = facts(&[region(F, f_slot), gr.clone()], opt);
+        assert_ne!(
+            got_slot.funcs[&F].sites[0].regs_after[0] & EAX,
+            0,
+            "{:?}: and with private-frame constant slot dropped EAX",
+            opt.mode
+        );
+        assert_eq!(
+            got_slot.funcs[&F].sites[0].bits_after[0], !0,
+            "{:?}: and with private-frame constant slot narrowed EAX bits",
+            opt.mode
+        );
+    }
+}
+
+#[test]
+fn h501_zeros_both_sides_from_params_stay_live() {
+    // Both operands have zero bits only from dataflow Av::Const Params (wrapped in `or _, 0` so
+    // `val` is Av::Unknown and `And` hits the `!vals.zeros(*y)` / `!vals.zeros(*x)` fallback).
+    let (caller_and, callee) = synthetic_call_region([(EBX, 0), (ESI, 0), (EDI, 0)], |ops, p| {
+        let z = ops.len() as V;
+        ops.push(Op::Const(0));
+        let x = ops.len() as V;
+        ops.push(Op::Bin(Bin::Or, p[EBX], z));
+        let y = ops.len() as V;
+        ops.push(Op::Bin(Bin::Or, p[ESI], z));
+        let res = ops.len() as V;
+        ops.push(Op::Bin(Bin::And, x, y));
+        let mut out = p;
+        out[0] = res;
+        (out, None)
+    });
+    // Also test `Or` of two dataflow-zero Params (previously dropped one side via `!zy`).
+    let (caller_or, _) = synthetic_call_region([(EBX, 0), (ESI, 0), (EDI, 0)], |ops, p| {
+        let res = ops.len() as V;
+        ops.push(Op::Bin(Bin::Or, p[EBX], p[ESI]));
+        let mut out = p;
+        out[0] = res;
+        (out, None)
+    });
+    for opt in [STRICT, PRIVATE] {
+        let got_and = facts(&[caller_and.clone(), callee.clone()], opt);
+        let site = &got_and.funcs[&F].sites[0];
+        let need = (1 << EBX) | (1 << ESI);
+        assert_eq!(
+            site.regs_after[0] & need,
+            need,
+            "{:?}: both-sides-zero Params dropped in And (undef & undef)",
+            opt.mode
+        );
+        assert_eq!(site.bits_after[EBX], !0);
+        assert_eq!(site.bits_after[ESI], !0);
+
+        let got_or = facts(&[caller_or.clone(), callee.clone()], opt);
+        let site_or = &got_or.funcs[&F].sites[0];
+        assert_eq!(
+            site_or.regs_after[0] & need,
+            need,
+            "{:?}: both-sides-zero Params dropped in Or",
+            opt.mode
+        );
+        assert_eq!(site_or.bits_after[EBX], !0);
+        assert_eq!(site_or.bits_after[ESI], !0);
+    }
+}
+
+#[test]
+fn h501_shl_by_dataflow_const_does_not_drop_bits() {
+    // ECX holds 16 only via dataflow; `shl(eax, ecx)` must not grant `zeros = 0xffff` to narrow
+    // EDX's live bits in `and(edx, shl(eax, ecx))`.
+    let (caller, callee) = synthetic_call_region([(1, 16), (EBX, 0), (ESI, 0)], |ops, p| {
+        let shifted = ops.len() as V;
+        ops.push(Op::Bin(Bin::Shl, p[0], p[1]));
+        let res = ops.len() as V;
+        ops.push(Op::Bin(Bin::And, p[2], shifted));
+        let mut out = p;
+        out[0] = res;
+        (out, None)
+    });
+    for opt in [STRICT, PRIVATE] {
+        let got = facts(&[caller.clone(), callee.clone()], opt);
+        let site = &got.funcs[&F].sites[0];
+        assert_eq!(
+            site.bits_after[2], !0,
+            "{:?}: Shl by dataflow Av::Const Param narrowed EDX bits in And",
+            opt.mode
+        );
+    }
+}
+
+#[test]
+fn h501_select_with_equal_dataflow_consts_keeps_condition_live() {
+    // EBX and ESI both hold dataflow Av::Const(5), so `Select(ecx, ebx, esi)` sets `forwards`.
+    // The condition ECX must still be marked live in `uses`.
+    let (caller, callee) = synthetic_call_region([(EBX, 5), (ESI, 5), (EDI, 0)], |ops, p| {
+        let res = ops.len() as V;
+        ops.push(Op::Select(p[1], p[EBX], p[ESI]));
+        let mut out = p;
+        out[0] = res;
+        (out, None)
+    });
+    for opt in [STRICT, PRIVATE] {
+        let got = facts(&[caller.clone(), callee.clone()], opt);
+        let site = &got.funcs[&F].sites[0];
+        assert_ne!(
+            site.regs_after[0] & ECX,
+            0,
+            "{:?}: Select with equal dataflow Av::Const arms dropped condition ECX",
+            opt.mode
+        );
+    }
+}
+
+#[test]
+fn h501_flags_taint_does_not_trust_dataflow_const_mask_or_shift() {
+    use crate::ir::P_FLAGS;
+    // Masking incoming flags by a dataflow-only Av::Const Param (EBX = DF) must not drop ARITH
+    // flags from `Site::after[0]`.
+    let (caller_and, callee) = synthetic_call_region([(EBX, DF), (1, 6), (ESI, 0)], |ops, p| {
+        let masked = ops.len() as V;
+        ops.push(Op::Bin(Bin::And, p[P_FLAGS as usize], p[EBX]));
+        (p, Some(masked))
+    });
+    // Shifting incoming flags by a dataflow-only Av::Const Param (ECX = 12) must not drop ARITH.
+    let (caller_shl, _) = synthetic_call_region([(EBX, DF), (1, 12), (ESI, 0)], |ops, p| {
+        let shifted = ops.len() as V;
+        ops.push(Op::Bin(Bin::ShrU, p[P_FLAGS as usize], p[1]));
+        let one = ops.len() as V;
+        ops.push(Op::Const(1));
+        let bit = ops.len() as V;
+        ops.push(Op::Bin(Bin::And, shifted, one));
+        (p, Some(bit))
+    });
+    for opt in [STRICT, PRIVATE] {
+        let got_and = facts(&[caller_and.clone(), callee.clone()], opt);
+        assert_eq!(
+            got_and.funcs[&F].sites[0].after[0] & ARITH,
+            ARITH,
+            "{:?}: flags And with dataflow Av::Const Param dropped ARITH flags",
+            opt.mode
+        );
+
+        let got_shl = facts(&[caller_shl.clone(), callee.clone()], opt);
+        assert_eq!(
+            got_shl.funcs[&F].sites[0].after[0] & ARITH,
+            ARITH,
+            "{:?}: flags ShrU with dataflow Av::Const Param dropped ARITH flags",
+            opt.mode
+        );
+    }
+}
