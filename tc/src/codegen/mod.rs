@@ -916,13 +916,20 @@ regs.esp = {stack_pointer:#x};
         if long_sel.is_none() {
             tcir_steps::mark_reach(&mut ir.steps, self.module, &part, blocks);
             self.write_lists(outdir, &ir, &part, blocks)?;
+            // N8: report refused and unmatched TC_HOOK entries together in a single stop.
+            let mut hook_errs = Vec::new();
             if !hooked_refused.is_empty() {
-                return Err(anyhow!(
+                hook_errs.push(format!(
                     "tc IR: TC_HOOK function(s) refused by IR mode (hook would never run): {}",
                     hooked_refused.join(", ")
                 ));
             }
-            self.check_unmatched_hooks(&hooks, &part)?;
+            if let Err(err) = self.check_unmatched_hooks(&hooks, &part) {
+                hook_errs.push(err.to_string());
+            }
+            if !hook_errs.is_empty() {
+                return Err(anyhow!("{}", hook_errs.join("\n")));
+            }
             // After the reports (ir/unlowered.txt). With --strict-ir / TC_IR_STRICT=1, any
             // refused function is a build error naming every such function (H191); without it,
             // refused functions run in the interpreter (F1 / R4).

@@ -104,7 +104,19 @@ macro_rules! ir_mode_check {
              (runtime exit_kind.rs ABI): translate the program again with this tree's tc"
         );
     };
-    ($(dos $(planar)?)? $(real)? $($abi:literal)?) => {
+    (dos $(planar)? $($abi:literal)?) => {
+        compile_error!(
+            "this DOS module's compiled IR doesn't do what the runtime feature tso-atomic adds \
+             to memory accesses; turn off tso-atomic."
+        );
+    };
+    (real $($abi:literal)?) => {
+        compile_error!(
+            "this real-mode module's compiled IR doesn't do what the runtime feature tso-atomic \
+             adds to memory accesses; turn off tso-atomic."
+        );
+    };
+    ($($abi:literal)?) => {
         compile_error!(
             "this module was compiled without TC_TSO, which doesn't do what the runtime feature \
              tso-atomic adds to memory accesses; translate with TC_TSO=on or turn off tso-atomic."
@@ -132,7 +144,19 @@ macro_rules! ir_mode_check {
              (runtime exit_kind.rs ABI): translate the program again with this tree's tc"
         );
     };
-    ($(tso)? $(dos $(planar)?)? $(real)? $($abi:literal)?) => {
+    (dos $(planar)? $($abi:literal)?) => {
+        compile_error!(
+            "this DOS module's compiled IR doesn't fold guest addresses for the runtime feature \
+             guest-fold; turn off guest-fold."
+        );
+    };
+    (real $($abi:literal)?) => {
+        compile_error!(
+            "this real-mode module's compiled IR doesn't fold guest addresses for the runtime \
+             feature guest-fold; turn off guest-fold."
+        );
+    };
+    ($(tso)? $($abi:literal)?) => {
         compile_error!(
             "this module was compiled without TC_FOLD_LOW=1, which doesn't fold guest addresses \
              for the runtime feature guest-fold; translate with TC_FOLD_LOW=1 or turn off \
@@ -161,7 +185,19 @@ macro_rules! ir_mode_check {
              tso-atomic adds to memory accesses; translate with TC_TSO=on or turn off tso-atomic."
         );
     };
-    ($(tso)? $(dos $(planar)?)? $(real)? $($abi:literal)?) => {
+    (dos $(planar)? $($abi:literal)?) => {
+        compile_error!(
+            "this DOS module's compiled IR doesn't support the runtime features guest-fold and \
+             tso-atomic; turn off guest-fold and tso-atomic."
+        );
+    };
+    (real $($abi:literal)?) => {
+        compile_error!(
+            "this real-mode module's compiled IR doesn't support the runtime features guest-fold \
+             and tso-atomic; turn off guest-fold and tso-atomic."
+        );
+    };
+    ($(tso)? $($abi:literal)?) => {
         compile_error!(
             "this module was compiled without TC_FOLD_LOW=1, which doesn't fold guest addresses \
              for the runtime feature guest-fold; translate with TC_FOLD_LOW=1 or turn off \
@@ -347,6 +383,23 @@ mod tests {
                 !ok && err.contains("guest-fold"),
                 "{c} under guest-fold+tso-atomic: {err}"
             );
+        }
+        // N5: DOS and real-mode modules must not advise TC_TSO=on or TC_FOLD_LOW=1.
+        let real = &format!("ir_mode_check!(real {abi});");
+        let (ok, err) = build(&[], real);
+        assert!(ok, "real without features: {err}");
+        for m in [dos, dos_planar, real] {
+            for fs in [
+                &["tso-atomic"][..],
+                &["guest-fold"][..],
+                &["guest-fold", "tso-atomic"][..],
+            ] {
+                let (ok, err) = build(fs, m);
+                assert!(
+                    !ok && !err.contains("TC_TSO") && !err.contains("TC_FOLD_LOW"),
+                    "N5: {m} under {fs:?} must not suggest TC_TSO or TC_FOLD_LOW: {err}"
+                );
+            }
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

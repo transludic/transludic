@@ -254,12 +254,13 @@ fn tc_fails_with_the_whole_list_of_what_is_not_lowered() {
         lines[3].starts_with("  function 1010: 1014 rdtsc") && lines[3].ends_with(": no test"),
         "{e}"
     );
-    // The list is in the file too; nothing else is written.
-    let files: Vec<String> = std::fs::read_dir(dir.join("ir"))
+    // The report lists are refreshed (N2), and no `.ll` modules or build.rs are written.
+    let mut files: Vec<String> = std::fs::read_dir(dir.join("ir"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
         .collect();
-    assert_eq!(files, ["unlowered.txt"]);
+    files.sort();
+    assert_eq!(files, ["gap_exits.txt", "lowered.txt", "unlowered.txt"]);
     let _ = std::fs::remove_dir_all(&dir);
 
     // Everything lowered: no error.

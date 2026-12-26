@@ -262,9 +262,23 @@ fn patched_branch_displacement_is_a_variant() {
     assert_eq!(versions.other.len(), 1);
     assert_eq!(versions.other[0].checks.len(), 1);
     assert_eq!(versions.other[0].checks[0].val, 0x0d7f);
+    let target_blk =
+        r.blocks
+            .iter()
+            .position(|b| b.pc == 0x1810)
+            .expect("retarget target 0x1810 must be lowered inside the region") as u32;
+    let branches_to_target = r.blocks.iter().any(|b| {
+        b.ops.iter().any(|op| {
+            matches!(
+                op,
+                Op::Br(ir::Target::Block(e)) | Op::BrIf(_, ir::Target::Block(e))
+                    if e.to == target_blk
+            )
+        })
+    });
     assert!(
-        r.blocks.iter().any(|b| b.pc == 0x1810),
-        "retarget target 0x1810 must be lowered inside the region"
+        branches_to_target,
+        "N6: retargeted variant must emit an in-region branch to 0x1810 (block {target_blk})"
     );
     let guards = super::tcir::guard_addrs(&r);
     assert!(guards.contains(&0x1801), "{guards:x?}");
@@ -317,5 +331,29 @@ fn constant_register_store_makes_a_variant() {
         r.blocks.len() >= 3,
         "original + variant + continuation blocks expected, got {}",
         r.blocks.len()
+    );
+}
+
+/// N7: a shift with placeholder count >= 0x20 (`shl eax, 0x20`, patched at run time in Build's
+/// and System Shock's mappers) is detected by `detect_smc` and lowered in IR to read the shift
+/// count byte from memory rather than baking the constant.
+#[test]
+fn placeholder_shift_count_is_read() {
+    // shl eax, 0x20; ret (count byte at 0x1802)
+    let s = state(&[0xc3], &[(0x1800, &[0xc1, 0xe0, 0x20, 0xc3])]);
+    let (_, r) = lower_func(&s, 0x1800);
+    let loads = const_loads(&r);
+    assert!(
+        loads.contains(&(0x1802, 1)),
+        "placeholder shift count >= 0x20 must be loaded from 0x1802 in IR: {loads:x?}"
+    );
+
+    // Control: normal `shl eax, 8; ret` bakes the immediate with no guest memory load.
+    let s_norm = state(&[0xc3], &[(0x1800, &[0xc1, 0xe0, 0x08, 0xc3])]);
+    let (_, r_norm) = lower_func(&s_norm, 0x1800);
+    assert!(
+        const_loads(&r_norm).is_empty(),
+        "ordinary shift count must not emit a memory load: {:x?}",
+        const_loads(&r_norm)
     );
 }

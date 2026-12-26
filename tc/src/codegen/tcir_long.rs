@@ -376,9 +376,11 @@ impl CodeGen<'_> {
         log::info!("{}", summary(&long));
         let (lowered, unlowered, gaps) = reports(&long);
         if !long.refused.is_empty() {
-            // Nothing can run what isn't lowered: the list, in the file and as tc's error.
+            // Nothing can run what isn't lowered: refresh all IR lists (N2) before stopping.
             std::fs::create_dir_all(&dir)?;
+            write_if_changed(&format!("{dir}/lowered.txt"), lowered.as_bytes())?;
             write_if_changed(&format!("{dir}/unlowered.txt"), unlowered.as_bytes())?;
+            write_if_changed(&format!("{dir}/gap_exits.txt"), gaps.as_bytes())?;
             anyhow::bail!("{}", not_lowered(&long));
         }
         let hooks = func::hooked_addrs()?;
