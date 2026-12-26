@@ -2011,6 +2011,7 @@ pub fn WriteFile(
         }
         return r.is_some() as u32;
     }
+    let has_views = super::vista::has_writable_views();
     let mut kernel32 = lock_io(hFile);
     if matches!(
         kernel32.objects.get(crate::HANDLE::from_raw(hFile)),
@@ -2055,7 +2056,17 @@ pub fn WriteFile(
     }
     match file.write_all(buf) {
         Ok(()) => {
+            let end = has_views.then(|| file.stream_position());
             drop(kernel32);
+            // The file's views show what was written (Wine run kernel32_view_set_back.c,
+            // kernel32/testdata/view_set_back.wine.txt).
+            if let Some(Ok(end)) = end
+                && let Some(path) = handle_path(hFile)
+            {
+                let start = end.saturating_sub(u64::from(nNumberOfBytesToWrite));
+                let written = (lpBuffer.addr, nNumberOfBytesToWrite);
+                super::vista::show_in_views(&mut ctx.memory, &path, start, written);
+            }
             if nNumberOfBytesToWrite != 0 {
                 use super::change::*;
                 notify_handle(

@@ -267,7 +267,7 @@ fn flush_never_extends_the_file() {
 
 /// Microsoft, FlushViewOfFile: "Dirty pages are those whose contents have changed since the file
 /// view was mapped", and only those are written. Wine run flushview.c: both views' changes reach
-/// the file, and what WriteFile wrote after the mapping stays.
+/// the file, what WriteFile wrote after the mapping stays, and the views show both.
 #[test]
 fn flush_writes_only_what_the_view_changed() {
     in_own_process(
@@ -282,6 +282,7 @@ fn flush_writes_only_what_the_view_changed() {
 
             poke(&mut ctx, a, b"A");
             assert!(FlushViewOfFile(&mut ctx, a, 0));
+            assert_eq!(crate::guest::bytes(&ctx.memory, b, 2), Some(&b"Aa"[..]));
             poke(&mut ctx, b + 100, b"B");
             assert!(FlushViewOfFile(&mut ctx, b, 0));
             want[0] = b'A';
@@ -301,6 +302,10 @@ fn flush_writes_only_what_the_view_changed() {
                 ),
                 0
             );
+            for view in [a, b] {
+                let shown = crate::guest::bytes(&ctx.memory, view + 9, 7);
+                assert_eq!(shown, Some(&b"aWRITEa"[..]));
+            }
             poke(&mut ctx, a + 20, b"C");
             assert!(FlushViewOfFile(&mut ctx, a, 0));
             want.splice(10..15, *b"WRITE");
