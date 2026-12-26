@@ -87,6 +87,9 @@ pub struct Solved {
     kept: u8,
     /// Two equations disagreed: nothing of them counts as proved.
     pub doubt: bool,
+    /// May return with a dynamically lowered esp (`Sum::Moved(None)` or `Sum::Unknown` via a
+    /// computed exit or dynamic stack move): callers' joins must not place esp behind it.
+    moves: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +183,7 @@ enum Key {
 struct Vars {
     ids: HashMap<Key, u32>,
     up: Vec<(u32, i32)>,
+    keys: Vec<Key>,
 }
 
 impl Vars {
@@ -187,16 +191,26 @@ impl Vars {
         Vars {
             ids: HashMap::from([(Key::Entry, 0)]),
             up: vec![(0, 0)],
+            keys: vec![Key::Entry],
         }
     }
 
     fn var(&mut self, k: Key) -> Val {
-        let up = &mut self.up;
+        let (up, keys) = (&mut self.up, &mut self.keys);
         let v = *self.ids.entry(k).or_insert_with(|| {
-            up.push((up.len() as u32, 0));
-            up.len() as u32 - 1
+            let id = up.len() as u32;
+            up.push((id, 0));
+            keys.push(k);
+            id
         });
         self.norm(Val::At(Base::Stack(v), 0))
+    }
+
+    fn root(&self, mut v: u32) -> u32 {
+        while self.up[v as usize].0 != v {
+            v = self.up[v as usize].0;
+        }
+        v
     }
 
     fn norm(&self, v: Val) -> Val {
@@ -339,8 +353,9 @@ struct Pass {
     calls: Vec<(u32, Option<i32>, Val, Option<Val>)>,
     open: Vec<Open>,
     rets: Vec<Ret>,
-    /// Jumps out: the address, esp, the target's sum.
-    tails: Vec<(u32, Val, Sum)>,
+    /// Jumps out: the address, esp, the target's sum, and whether the exit may return with a
+    /// dynamically lowered esp.
+    tails: Vec<(u32, Val, Sum, bool)>,
     kept: u8,
 }
 
@@ -349,7 +364,7 @@ struct Func<'a> {
     vars: Vars,
     syms: &'a mut Syms,
     outside: Outside<'a>,
-    sums: &'a dyn Fn(u32) -> (Sum, u8),
+    sums: &'a dyn Fn(u32) -> (Sum, u8, bool),
     at: &'a HashMap<u32, usize>,
     regions: &'a [&'a Region],
 }
@@ -527,23 +542,23 @@ impl Func<'_> {
         }
     }
 
-    fn sum_of(&self, at: u32, pc: Val) -> (Option<Popped>, Option<u32>, u8) {
+    fn sum_of(&self, at: u32, pc: Val) -> (Option<Popped>, Option<u32>, u8, bool) {
         let slot = match self.syms.origin(pc) {
             Some(From::Global(c)) => (self.outside)(c),
             _ => None,
         };
         if let Some(p) = (self.outside)(at).and_then(told).or(slot.and_then(told)) {
-            return (Some(p), None, SAVED);
+            return (Some(p), None, SAVED, false);
         }
         let Val::Const(t) = pc else {
-            return (None, None, SAVED);
+            return (None, None, SAVED, false);
         };
-        let (sum, kept) = (self.sums)(t);
+        let (sum, kept, moves) = (self.sums)(t);
         match sum {
-            Sum::Own(n) => (Some(Popped::Proved(n)), None, kept),
-            Sum::NoReturn => (Some(Popped::NoReturn), None, kept),
-            Sum::Moved(n) => (n.map(Popped::Proved), Some(t), kept),
-            Sum::Unknown => (None, None, kept),
+            Sum::Own(n) => (Some(Popped::Proved(n)), None, kept, false),
+            Sum::NoReturn => (Some(Popped::NoReturn), None, kept, false),
+            Sum::Moved(n) => (n.map(Popped::Proved), Some(t), kept, n.is_none()),
+            Sum::Unknown => (None, None, kept, moves),
         }
     }
 
@@ -554,7 +569,7 @@ impl Func<'_> {
         };
         let (at, before) = (c.exit.at, self.vars.norm(st.regs[ESP]));
         let pc = self.vars.norm(vals[c.exit.pc as usize]);
-        let (known, moved, kept) = self.sum_of(at, pc);
+        let (known, moved, kept, moves) = self.sum_of(at, pc);
         if known == Some(Popped::NoReturn) {
             return Back::Gone;
         }
@@ -594,7 +609,7 @@ impl Func<'_> {
                         Val::At(Base::Sym(s), 0) => Some(s),
                         _ => None,
                     },
-                    pops: moved.is_none(),
+                    pops: moved.is_none() && !moves,
                 });
             }
         }
@@ -672,7 +687,7 @@ impl Func<'_> {
                         if let Some(cont) = c.cont {
                             to.push((cont as usize, s));
                         } else if let Some(out) = out.as_deref_mut() {
-                            out.tails.push((c.exit.at, Val::Top, Sum::Unknown));
+                            out.tails.push((c.exit.at, Val::Top, Sum::Unknown, true));
                         }
                     }
                 }
@@ -713,14 +728,20 @@ impl Func<'_> {
                 if !matches!(pc, Val::Const(_)) && Walk::table_default(x, ops) {
                     return;
                 }
-                let (known, moved, kept) = self.sum_of(x.at, pc);
+                let (known, moved, kept, tail_moves) = self.sum_of(x.at, pc);
                 let sum = match known {
                     Some(Popped::Proved(n)) if moved.is_none() => Sum::Own(n),
                     Some(Popped::NoReturn) => return,
                     _ => Sum::Unknown,
                 };
+                // A computed exit (e.g. `jmp eax` in a stack probe) may return to the caller with
+                // a lowered esp; an IAT jump thunk (`From::Global`) behaves as an ordinary callee.
+                let computed = known.is_none()
+                    && !matches!(pc, Val::Const(_))
+                    && !matches!(self.syms.origin(pc), Some(From::Global(_)));
+                let lowers = computed || tail_moves || moved.is_some();
                 out.kept &= kept & self.back(&regs);
-                out.tails.push((x.at, regs[ESP], sum));
+                out.tails.push((x.at, regs[ESP], sum, lowers));
             }
             _ => {}
         }
@@ -908,6 +929,71 @@ fn guess(vars: &mut Vars, open: &[Open], votes: &HashMap<u32, BTreeMap<i32, u32>
     }
 }
 
+/// Which dynamic stack base a `Vars` root counts from. A join only equates two stack addresses
+/// that share one base: paths behind a dynamic move (`Key::Moved`, `Sum::Moved(None)`, or a
+/// `Sum::Unknown` callee with a computed exit) get their own base and cannot be placed by a join
+/// against a path that skipped them, while ordinary unknown/pointer calls preserve their base.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Anchor {
+    Bot,
+    One(u32),
+    Many,
+}
+
+fn join_anchor(dst: &mut Anchor, src: Anchor) -> bool {
+    let next = match (*dst, src) {
+        (Anchor::Bot, x) | (x, Anchor::Bot) => x,
+        (Anchor::One(a), Anchor::One(b)) if a == b => Anchor::One(a),
+        _ => Anchor::Many,
+    };
+    let changed = next != *dst;
+    *dst = next;
+    changed
+}
+
+fn anchors(vars: &Vars, pass: &Pass, apart: &BTreeSet<usize>) -> Vec<Anchor> {
+    let n = vars.up.len();
+    let ordinary_after: BTreeSet<u32> = pass
+        .open
+        .iter()
+        .filter(|o| o.pops && vars.stack(o.before).is_some())
+        .map(|o| o.at)
+        .collect();
+    let mut a = vec![Anchor::Bot; n];
+    for (v, &k) in vars.keys.iter().enumerate() {
+        let r = vars.root(v as u32) as usize;
+        let seed = match k {
+            Key::Entry => Anchor::One(0),
+            Key::Phi(to, reg) if reg as usize == ESP && !apart.contains(&(to as usize)) => {
+                Anchor::Bot
+            }
+            Key::After(at) if ordinary_after.contains(&at) => Anchor::Bot,
+            _ => Anchor::One(v as u32),
+        };
+        join_anchor(&mut a[r], seed);
+    }
+    let mut changed = true;
+    while std::mem::take(&mut changed) {
+        for o in pass.open.iter().filter(|o| o.pops) {
+            let Some((after, _)) = vars.stack(o.after) else {
+                continue;
+            };
+            let src = vars
+                .stack(o.before)
+                .map_or(Anchor::Many, |(b, _)| a[b as usize]);
+            changed |= join_anchor(&mut a[after as usize], src);
+        }
+        for &(_to, into, inc) in pass.joins.iter().filter(|j| !apart.contains(&j.0)) {
+            let Some((i, _)) = vars.stack(into) else {
+                continue;
+            };
+            let src = vars.stack(inc).map_or(Anchor::Many, |(b, _)| a[b as usize]);
+            changed |= join_anchor(&mut a[i as usize], src);
+        }
+    }
+    a
+}
+
 /// One function; `votes`: what each method popped at the calls that prove it, to guess by. With
 /// the result, what its own calls prove.
 fn function(
@@ -919,9 +1005,11 @@ fn function(
     // and isn't known not to.
     let mut apart: BTreeSet<usize> = BTreeSet::new();
     let mut pass;
+    let mut anchor;
     let mut rounds = 0;
     loop {
         pass = f.pass();
+        anchor = anchors(&f.vars, &pass, &apart);
         rounds += 1;
         if rounds > 64 {
             doubt = true;
@@ -930,6 +1018,16 @@ fn function(
         let mut new = false;
         let mut wrong = None;
         for &(to, a, b) in pass.joins.iter().filter(|j| !apart.contains(&j.0)) {
+            let same = match (f.vars.stack(a), f.vars.stack(b)) {
+                (Some((ra, _)), Some((rb, _))) => matches!(
+                    (anchor[ra as usize], anchor[rb as usize]),
+                    (Anchor::One(x), Anchor::One(y)) if x == y
+                ),
+                _ => false,
+            };
+            if !same {
+                continue;
+            }
             match f.vars.equal(a, b) {
                 Ok(n) => new |= n,
                 Err(()) => wrong = wrong.or(Some(to)),
@@ -951,7 +1049,10 @@ fn function(
             .map(|r| r.from);
         let jumps = pass.tails.iter().filter(|t| matches!(t.2, Sum::Own(_)));
         for esp in unplaced.chain(jumps.map(|t| t.1)) {
-            if f.vars.stack(esp).is_some_and(|x| x.0 != 0) {
+            if f.vars
+                .stack(esp)
+                .is_some_and(|x| x.0 != 0 && anchor[x.0 as usize] == Anchor::One(0))
+            {
                 new |= f.vars.equal(esp, ENTRY).unwrap_or(false);
             }
         }
@@ -965,7 +1066,9 @@ fn function(
                 let mut slots = r.saved.iter().filter(|s| s.1 as usize == k && s.0.0 == 0);
                 let from = Val::At(Base::Stack(v), d);
                 if let (Some(s), None) = (slots.next(), slots.next())
-                    && f.vars.stack(from).is_some_and(|x| x.0 != 0)
+                    && f.vars
+                        .stack(from)
+                        .is_some_and(|x| x.0 != 0 && anchor[x.0 as usize] == Anchor::One(0))
                 {
                     let to = Val::At(Base::Stack(0), s.0.1);
                     new |= f.vars.equal(from, to).unwrap_or(false);
@@ -985,6 +1088,9 @@ fn function(
     let vars = &f.vars;
     let mut own = BTreeSet::new();
     let mut sum: Option<Sum> = None;
+    let mut saw_moved = false;
+    let mut tail_lowers = false;
+    let mut ret_lowers = false;
     let mut add = |s: Sum| {
         sum = Some(match (sum, s) {
             (None, s) => s,
@@ -998,20 +1104,33 @@ fn function(
             own.insert(r.at);
             add(match vars.placed(r.esp) {
                 Some(d) => Sum::Own(d.wrapping_sub(4)),
-                None => Sum::Moved(None),
+                None => {
+                    saw_moved = true;
+                    Sum::Moved(None)
+                }
             });
         } else if r.word == Some(RET) {
+            saw_moved = true;
             add(Sum::Moved(vars.placed(r.esp).map(|d| d.wrapping_sub(4))));
         } else {
             add(Sum::Unknown);
+            if r.word.is_some()
+                || vars
+                    .stack(r.from)
+                    .is_none_or(|(v, _)| anchor[v as usize] != Anchor::One(0))
+            {
+                ret_lowers = true;
+            }
         }
     }
-    for &(at, esp, s) in &pass.tails {
+    for &(at, esp, s, lowers) in &pass.tails {
         if vars.placed(esp) == Some(0) {
             own.insert(at);
             add(s);
+            tail_lowers |= lowers;
         } else {
             add(Sum::Unknown);
+            tail_lowers = true;
         }
     }
     let place = |v: Val| vars.placed(v).filter(|_| !doubt);
@@ -1046,12 +1165,16 @@ fn function(
             },
         );
     }
+    let sum = sum.unwrap_or(Sum::NoReturn);
+    let moves = matches!(sum, Sum::Moved(None))
+        || (sum == Sum::Unknown && (saw_moved || tail_lowers || ret_lowers));
     let solved = Solved {
-        sum: sum.unwrap_or(Sum::NoReturn),
+        sum,
         sites,
         own,
         kept: pass.kept,
         doubt,
+        moves,
     };
     (solved, shown)
 }
@@ -1100,13 +1223,14 @@ pub(super) fn solve(
         own: BTreeSet::new(),
         kept: ALL,
         doubt: false,
+        moves: false,
     };
     let mut syms = Syms::default();
-    let mut sums: Vec<(Sum, u8)> = vec![(Sum::Unknown, ALL); regions.len()];
+    let mut sums: Vec<(Sum, u8, bool)> = vec![(Sum::Unknown, ALL, false); regions.len()];
     let mut out: Vec<Solved> = vec![nothing.clone(); regions.len()];
     let mut votes: HashMap<u32, BTreeMap<i32, u32>> = HashMap::new();
     let mut one = |v: usize,
-                   sums: &[(Sum, u8)],
+                   sums: &[(Sum, u8, bool)],
                    what: &mut dyn FnMut(&mut Func) -> (Solved, Vec<(u32, i32)>)| {
         what(&mut Func {
             r: regions[v],
@@ -1116,7 +1240,7 @@ pub(super) fn solve(
             sums: &|t| {
                 at.get(&t)
                     .filter(|&&i| !regions[i].hooked)
-                    .map_or((Sum::Unknown, SAVED), |&i| sums[i])
+                    .map_or((Sum::Unknown, SAVED, false), |&i| sums[i])
             },
             at,
             regions,
@@ -1133,7 +1257,7 @@ pub(super) fn solve(
                 by = by_operand(f);
                 (nothing.clone(), Vec::new())
             });
-            sums[v] = (by, ALL);
+            sums[v] = (by, ALL, false);
         }
         let mut shown = Vec::new();
         for round in 0.. {
@@ -1147,7 +1271,7 @@ pub(super) fn solve(
                 } else {
                     Sum::Unknown
                 };
-                sums[v] = (now, s.kept & had.1);
+                sums[v] = (now, s.kept & had.1, s.moves || had.2);
                 changed |= sums[v] != had;
                 out[v] = Solved { sum: now, ..s };
                 shown.extend(n);

@@ -1151,3 +1151,199 @@ fn a_stack_probe_entered_in_the_middle() {
         .any(|w| w[0].ends_with(", %entry_ret") && w[1].contains(" = and i1 %at_start, "));
     assert!(guarded, "{text}");
 }
+
+/// H518 helpers: exact shape of `probe.c`'s `cond_alloca` / `cond_jmp_probe` / `cond_sub`.
+/// Without the fix, `facts_pops` falsely places `esp` at join block `J`, so `llvm_frame`
+/// rewrites `push [ebp+12]` relative to `%esp` and reads `n` bytes below the real argument
+/// whenever `n > 0`.
+fn run_h518_cond_case(name: &str, funs: &[Body]) {
+    let _serial = crate::tests_exec::serial();
+    let Some((mut l, _)) = link_probe(name, funs) else {
+        panic!("{name}: link_probe failed (missing llvm tools?)");
+    };
+    for size in [0u32, 0x20, 0x40, 0x1040] {
+        l.run(DONE, |ctx| {
+            ctx.memory.write::<u32>(SIZE, size);
+        });
+    }
+}
+
+const H518_OUTER: Body = |a| {
+    a.push(0x3333_0000)?;
+    a.push(dword_ptr(SIZE))?;
+    a.call(at(1) as u64)?;
+    a.add(esp, 8)?;
+    a.ret()
+};
+
+const H518_HELPER: Body = |a| {
+    a.mov(eax, dword_ptr(esp + 4))?;
+    a.add(eax, 10)?;
+    a.ret()
+};
+
+const H518_CALLER_CALL: Body = |a| {
+    let mut j = a.create_label();
+    let mut k = a.create_label();
+    a.push(ebp)?;
+    a.mov(ebp, esp)?;
+    a.sub(esp, 8)?;
+    a.mov(dword_ptr(ebp - 4), 0)?;
+    a.mov(eax, dword_ptr(ebp + 8))?;
+    a.test(eax, eax)?;
+    a.je(j)?;
+    a.call(at(3) as u64)?;
+    a.mov(eax, esp)?;
+    a.mov(dword_ptr(ebp - 4), eax)?;
+    a.mov(dword_ptr(eax + 12), 5)?;
+    a.set_label(&mut j)?;
+    a.push(dword_ptr(ebp + 12))?;
+    a.call(at(2) as u64)?;
+    a.add(esp, 4)?;
+    a.mov(ecx, dword_ptr(ebp - 4))?;
+    a.test(ecx, ecx)?;
+    a.je(k)?;
+    a.add(eax, dword_ptr(ecx + 12))?;
+    a.set_label(&mut k)?;
+    a.mov(esp, ebp)?;
+    a.pop(ebp)?;
+    a.ret()
+};
+
+#[test]
+fn h518_cond_moved_none_matches_interpreter() {
+    let alloca_ret: Body = |a| {
+        a.pop(ecx)?;
+        a.sub(esp, eax)?;
+        a.push(ecx)?;
+        a.ret()
+    };
+    run_h518_cond_case(
+        "h518_moved_none",
+        &[H518_OUTER, H518_CALLER_CALL, H518_HELPER, alloca_ret],
+    );
+}
+
+#[test]
+fn h518_cond_computed_exit_matches_interpreter() {
+    // Form 2: `PROBE` (`jmp eax`-based Storm `_chkstk`, `Sum::Unknown` with computed exit).
+    // Without H518, `facts_pops` falsely places `esp` after `call PROBE` via the join at `J`,
+    // so `esp + 12` looks like `entry_esp + 4` (arg 0 -> `!alias.scope`), while reloading `esp`
+    // from `[ebp - 4]` after an opaque call gives `!noalias` on `[ecx + 12]`, letting LLVM
+    // forward `0x1234` past `mov [esp + 12], 5` instead of returning `5`.
+    let caller_computed: Body = |a| {
+        let mut j = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, 4)?;
+        a.mov(dword_ptr(ebp - 4), 0)?;
+        a.mov(eax, dword_ptr(ebp + 8))?;
+        a.test(eax, eax)?;
+        a.je(j)?;
+        a.call(at(3) as u64)?;
+        a.mov(dword_ptr(ebp - 4), esp)?;
+        a.call(at(2) as u64)?;
+        a.mov(ecx, dword_ptr(ebp - 4))?;
+        a.mov(dword_ptr(ecx + 12), 0x1234)?;
+        a.mov(dword_ptr(esp + 12), 5)?;
+        a.mov(eax, dword_ptr(ecx + 12))?;
+        a.set_label(&mut j)?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    run_h518_cond_case(
+        "h518_computed_exit",
+        &[H518_OUTER, caller_computed, H518_HELPER, PROBE],
+    );
+}
+
+#[test]
+fn h518_cond_key_moved_matches_interpreter() {
+    let caller_inline: Body = |a| {
+        let mut j = a.create_label();
+        let mut k = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, 8)?;
+        a.mov(dword_ptr(ebp - 4), 0)?;
+        a.mov(eax, dword_ptr(ebp + 8))?;
+        a.test(eax, eax)?;
+        a.je(j)?;
+        a.sub(esp, eax)?;
+        a.mov(eax, esp)?;
+        a.mov(dword_ptr(ebp - 4), eax)?;
+        a.mov(dword_ptr(eax + 12), 5)?;
+        a.set_label(&mut j)?;
+        a.push(dword_ptr(ebp + 12))?;
+        a.call(at(2) as u64)?;
+        a.add(esp, 4)?;
+        a.mov(ecx, dword_ptr(ebp - 4))?;
+        a.test(ecx, ecx)?;
+        a.je(k)?;
+        a.add(eax, dword_ptr(ecx + 12))?;
+        a.set_label(&mut k)?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    run_h518_cond_case("h518_key_moved", &[H518_OUTER, caller_inline, H518_HELPER]);
+}
+
+#[test]
+fn h518_cond_pointer_call_keeps_join_and_frame() {
+    let _serial = crate::tests_exec::serial();
+    let ptr_target: Body = |a| {
+        a.mov(eax, 7)?;
+        a.ret()
+    };
+    let caller_ptr: Body = |a| {
+        let mut j = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, 8)?;
+        a.mov(dword_ptr(ebp - 4), 0x123)?;
+        a.mov(eax, dword_ptr(ebp + 8))?;
+        a.test(eax, eax)?;
+        a.je(j)?;
+        a.call(dword_ptr(DATA + 0x20))?;
+        a.mov(dword_ptr(ebp - 4), eax)?;
+        a.set_label(&mut j)?;
+        a.push(dword_ptr(ebp + 12))?;
+        a.call(at(2) as u64)?;
+        a.add(esp, 4)?;
+        a.add(eax, dword_ptr(ebp - 4))?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    let (mut ctx, regions) = build_regions(&[H518_OUTER, caller_ptr, H518_HELPER]);
+    install_leaf(&mut ctx, at(3), Box::new(ptr_target));
+    let ctrl_frames = analyze_frames(&regions, &|_| false);
+    assert!(
+        ctrl_frames.get(&at(1)).is_some_and(|fr| fr.hides_locals()),
+        "ordinary conditional pointer call must keep promoted local slots"
+    );
+    let bodies = facts_with_regs(&regions);
+    let callees: BTreeSet<u32> = [at(3)].into_iter().collect();
+    let Some(mut l) = link_regions(
+        "h518_ptr_control",
+        ctx,
+        &regions,
+        &callees,
+        |pc| pc,
+        |p| {
+            p.frames = Some(ctrl_frames);
+            p.addresses = Addresses::Flat;
+            p.bodies = bodies;
+        },
+    ) else {
+        panic!("h518_ptr_control: link_regions failed");
+    };
+    for flag in [0u32, 1u32] {
+        l.run(DONE, |ctx| {
+            ctx.memory.write::<u32>(SIZE, flag);
+            ctx.memory.write::<u32>(DATA + 0x20, at(3));
+        });
+    }
+}
