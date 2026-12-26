@@ -39,8 +39,8 @@ pub(super) static ROWS: &[Code] = {
         Rcr_rm8_1, Rcr_rm8_imm8, Rcr_rm8_CL, Rcr_rm16_1, Rcr_rm16_imm8, Rcr_rm16_CL,
         Rcr_rm32_1, Rcr_rm32_imm8, Rcr_rm32_CL,
         Popaw, Push_imm16, Pushw_imm8, Prefetchw_m8,
-        // A selector's test before it is loaded (Red Alert's saved context; issue 2958).
-        Verr_rm16, Verr_r32m16,
+        // A selector's test before it is loaded (Red Alert, DOS extenders; issue 2958, H516).
+        Verr_rm16, Verr_r32m16, Verw_rm16, Verw_r32m16,
         // Standalone fincstp (paired `ffree st(0); fincstp` is lowered directly; H219).
         Fincstp,
         // Ordinary forms, for code whose bytes are only known at run time (a rewritten site's

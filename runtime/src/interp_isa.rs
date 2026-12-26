@@ -172,6 +172,43 @@ fn readable_selector(sel: u16) -> bool {
     matches!(sel & !3, 0x18 | 0x20 | 0x38)
 }
 
+/// verw's answer for `sel` in a 32-bit Windows program: flat data (20h) and the thread's
+/// segment (38h) are writable; code (18h) is never writable (Intel SDM vol. 2C VERW).
+fn writable_selector(sel: u16) -> bool {
+    matches!(sel & !3, 0x20 | 0x38)
+}
+
+/// verr/verw's answer for `sel` in a flat DOS program from the DOS host's descriptors
+/// (Intel SDM vol. 2C VERR/VERW): null or missing descriptor and system segments (S = 0)
+/// fail; non-conforming segments require CPL (3) <= DPL and RPL <= DPL; data segments are
+/// readable and writable iff W (bit 1) is set; code segments are readable iff R (bit 1) is
+/// set and never writable.
+fn dos_selector_ok(sel: u16, write: bool) -> bool {
+    if sel & 0xfffc == 0 {
+        return false;
+    }
+    let Some(desc) = crate::dos::descriptor(sel) else {
+        return false;
+    };
+    let access = (desc.rights >> 8) as u8;
+    if access & 0x10 == 0 {
+        return false;
+    }
+    let is_code = access & 0x08 != 0;
+    let conforming = is_code && access & 0x04 != 0;
+    let dpl = (access >> 5) & 3;
+    let rpl = (sel & 3) as u8;
+    const CPL: u8 = 3;
+    if !conforming && (CPL > dpl || rpl > dpl) {
+        return false;
+    }
+    if write {
+        !is_code && access & 0x02 != 0
+    } else {
+        !is_code || access & 0x02 != 0
+    }
+}
+
 /// Why an SSE instruction is an invalid opcode without the `x64` feature.
 #[cfg(not(feature = "x64"))]
 const NO_SSE: &str = "SSE needs the runtime's x64 feature (its XMM registers), as tc --sse does";
@@ -1596,11 +1633,19 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             }
             ctx.cpu.flags.set(Flags::ZF, eq);
         }
-        // ZF alone. The selectors are a 32-bit Windows program's; a DOS extender's or a 64-bit
-        // program's would need tables of their own, and nothing there has asked.
-        Verr if !ctx.cpu.long_mode() && !ctx.cpu.real_mode && !crate::dos::installed() => {
+        // ZF alone (Intel SDM vol. 2C VERR/VERW). 32-bit Windows uses its three fixed
+        // descriptors; flat DOS queries the DOS host's descriptor table.
+        Verr | Verw if !ctx.cpu.long_mode() && !ctx.cpu.real_mode => {
             let sel = get(ctx, i, 0) as u16;
-            ctx.cpu.flags.set(Flags::ZF, readable_selector(sel));
+            let write = i.mnemonic() == Verw;
+            let ok = if crate::dos::installed() {
+                dos_selector_ok(sel, write)
+            } else if write {
+                writable_selector(sel)
+            } else {
+                readable_selector(sel)
+            };
+            ctx.cpu.flags.set(Flags::ZF, ok);
         }
         // A spin-wait loop's pause: the turn to a thread waiting for it, as tc emits
         // runtime::spin_wait() for it.

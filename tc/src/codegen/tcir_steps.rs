@@ -159,7 +159,7 @@ fn kind(i: &Instruction, prev: Option<&Instruction>, dos: bool) -> Kind {
         Kind::NoSse
     } else if absent(i) {
         Kind::NoCpu
-    } else if !can_step(i) || (dos && i.mnemonic() == iced_x86::Mnemonic::Verr) {
+    } else if !can_step(i) {
         Kind::Stops
     } else if lowered(i, prev, dos) {
         Kind::Forced

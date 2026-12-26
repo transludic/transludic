@@ -351,6 +351,10 @@ const CASES: &[(&str, &[u8])] = &[
     ("verr cx", &[0x66, 0x0f, 0x00, 0xe1]),
     ("verr word ptr [esi]", &[0x0f, 0x00, 0x26]),
     ("verr word ptr [esi] (66)", &[0x66, 0x0f, 0x00, 0x26]),
+    ("verw ecx", &[0x0f, 0x00, 0xe9]),
+    ("verw cx", &[0x66, 0x0f, 0x00, 0xe9]),
+    ("verw word ptr [esi]", &[0x0f, 0x00, 0x2e]),
+    ("verw word ptr [esi] (66)", &[0x66, 0x0f, 0x00, 0x2e]),
     ("fincstp", &[0xd9, 0xf7]),
 ];
 
@@ -501,7 +505,7 @@ impl Start {
             }
             // A selector that names no segment on either side (`verr_by_the_segments_role` has
             // the others): null, or past the end of this processor's descriptor table.
-            Verr => {
+            Verr | Verw => {
                 let v = rng.next();
                 let sel = if v & 0x100 == 0 {
                     v & 3
@@ -809,9 +813,9 @@ fn rows_touch_the_words_they_say() {
     }
 }
 
-/// verr of the selectors a 32-bit Windows program holds, by what the segment is: the numbers
-/// differ from this Linux process's, the descriptors' kind and privilege level don't. The
-/// processor's answer for its own selector is the expected one for the program's.
+/// verr and verw of the selectors a 32-bit Windows program holds, by what the segment is: the
+/// numbers differ from this Linux process's, the descriptors' kind and privilege level don't.
+/// The processor's answer for its own selector is the expected one for the program's.
 #[test]
 fn verr_by_the_segments_role() {
     let _serial = super::tests::serial();
@@ -820,21 +824,28 @@ fn verr_by_the_segments_role() {
     let mut ctx = guest();
     let mut rng = Rng(0x2958);
     // (the segment, the program's selector, this process's: __USER32_CS, __USER_DS and the
-    // thread's descriptor, set_thread_area)
+    // thread's descriptor, set_thread_area; readable, writable)
     let roles = [
-        ("flat code", 0x1b, 0x23, true),
-        ("flat data", 0x23, 0x2b, true),
-        ("the thread's", 0x3b, thread, true),
-        ("flat code, RPL 0", 0x18, 0x20, true),
-        ("flat data, RPL 0", 0x20, 0x28, true),
-        ("the thread's, RPL 0", 0x38, thread & !3, true),
-        ("null", 0, 0, false),
-        ("null, RPL 3", 3, 3, false),
-        ("past the table", 0xfffb, 0xfffb, false),
-        ("no local table", 0x1f, 0x1f, false),
+        ("flat code", 0x1b, 0x23, true, false),
+        ("flat data", 0x23, 0x2b, true, true),
+        ("the thread's", 0x3b, thread, true, true),
+        ("flat code, RPL 0", 0x18, 0x20, true, false),
+        ("flat data, RPL 0", 0x20, 0x28, true, true),
+        ("the thread's, RPL 0", 0x38, thread & !3, true, true),
+        ("null", 0, 0, false, false),
+        ("null, RPL 3", 3, 3, false, false),
+        ("past the table", 0xfffb, 0xfffb, false, false),
+        ("no local table", 0x1f, 0x1f, false, false),
     ];
-    for (what, windows, here, readable) in roles {
-        for bytes in [&[0x0f, 0x00, 0xe1][..], &[0x0f, 0x00, 0x26]] {
+    let ops: [(&[u8], bool); 4] = [
+        (&[0x0f, 0x00, 0xe1], false), // verr ecx
+        (&[0x0f, 0x00, 0x26], false), // verr word ptr [esi]
+        (&[0x0f, 0x00, 0xe9], true),  // verw ecx
+        (&[0x0f, 0x00, 0x2e], true),  // verw word ptr [esi]
+    ];
+    for (what, windows, here, readable, writable) in roles {
+        for (bytes, write) in ops {
+            let expected = if write { writable } else { readable };
             for zf in [0, ZF] {
                 let mut start = Start::new(&mut rng);
                 start.flags = start.flags & !ZF | zf;
@@ -845,7 +856,11 @@ fn verr_by_the_segments_role() {
                 };
                 let (theirs, ours) = (with(here), with(windows));
                 let want = on_processor(&n, bytes, &theirs, ARITH | DF);
-                assert_eq!(want.flags & ZF != 0, readable, "{what}: the processor");
+                assert_eq!(
+                    want.flags & ZF != 0,
+                    expected,
+                    "{what} {bytes:02x?}: the processor"
+                );
                 let got = by_step(&mut ctx, bytes, &ours, ARITH | DF);
                 assert_eq!(got.flags, want.flags, "{what} {bytes:02x?}: flags");
                 assert_eq!((got.regs, got.went), (ours.regs, want.went), "{what}");

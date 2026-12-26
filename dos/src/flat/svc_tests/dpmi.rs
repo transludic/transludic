@@ -205,6 +205,150 @@ fn int31_000b_000c_descriptor() {
         call(&mut c, 0x000c);
         assert!(!cf(&c));
         assert_eq!(base(sel), 0x0020_0000);
+        // SEL_CODE reports a readable code descriptor (0xFA), and 0009h updates access rights.
+        c.cpu.regs.set_bx(SEL_CODE);
+        call(&mut c, 0x000b);
+        assert!(!cf(&c));
+        assert_eq!(c.memory.bytes[0x2005], 0xfa);
+        c.cpu.regs.set_bx(sel);
+        c.cpu.regs.set_cx(u16::from_le_bytes([0xf0, 0xc0]));
+        call(&mut c, 0x0009);
+        assert!(!cf(&c));
+        call(&mut c, 0x000b);
+        assert!(!cf(&c));
+        assert_eq!(c.memory.bytes[0x2005], 0xf0);
+        assert_eq!(c.memory.bytes[0x2006], 0xcf);
+    });
+}
+
+/// VERR and VERW in flat DOS answer from the DOS host's descriptor table (Intel SDM vol. 2C
+/// VERR/VERW; H516): readable read-only data, writable data, readable/execute-only/conforming
+/// code, ring-0/system descriptors, and null/freed/unallocated selectors, for both register
+/// and memory operands, changing only ZF.
+#[test]
+fn verr_verw_dos_selectors() {
+    run(|| {
+        let mut c = ctx();
+        runtime::dos::set_hooks(runtime::dos::Hooks {
+            int: crate::flat::interrupt,
+            port_in: crate::flat::hw::port_in,
+            port_out: crate::flat::hw::port_out,
+            descriptor: crate::flat::dpmi::descriptor,
+        });
+        let alloc = |c: &mut Context| -> u16 {
+            c.cpu.regs.set_cx(1);
+            call(c, 0x0000);
+            assert!(!cf(c));
+            c.cpu.regs.get_ax()
+        };
+        let set_access = |c: &mut Context, sel: u16, access: u8| {
+            c.cpu.regs.set_bx(sel);
+            c.cpu.regs.set_cx(u16::from_le_bytes([access, 0xc0]));
+            call(c, 0x0009);
+            assert!(!cf(c));
+        };
+
+        let rw_data = alloc(&mut c);
+        let ro_data = alloc(&mut c);
+        set_access(&mut c, ro_data, 0xf0); // present, DPL 3, S=1, data, W=0
+        let xo_code = alloc(&mut c);
+        set_access(&mut c, xo_code, 0xf8); // present, DPL 3, S=1, code, R=0
+        let conf_code = alloc(&mut c);
+        set_access(&mut c, conf_code, 0x9e); // present, DPL 0, S=1, conforming readable code
+        let ring0_data = alloc(&mut c);
+        set_access(&mut c, ring0_data, 0x92); // present, DPL 0, S=1, writable data (CPL 3 > DPL 0)
+        let sys_desc = alloc(&mut c);
+        set_access(&mut c, sys_desc, 0xe9); // present, DPL 3, S=0 (system TSS)
+        // Alias of SEL_CODE is writable data (DPMI 000Ah); allocate before freeing `freed`
+        // so `freed` stays unallocated.
+        c.cpu.regs.set_bx(SEL_CODE);
+        call(&mut c, 0x000a);
+        assert!(!cf(&c));
+        let code_alias = c.cpu.regs.get_ax();
+        let freed = alloc(&mut c);
+        c.cpu.regs.set_bx(freed);
+        call(&mut c, 0x0001);
+        assert!(!cf(&c));
+
+        let cases = [
+            ("SEL_DATA (writable data)", SEL_DATA, true, true),
+            ("allocated writable data", rw_data, true, true),
+            ("code alias (writable data)", code_alias, true, true),
+            ("read-only data", ro_data, true, false),
+            ("SEL_CODE (readable code)", SEL_CODE, true, false),
+            ("execute-only code", xo_code, false, false),
+            ("conforming ring-0 readable code", conf_code, true, false),
+            ("non-conforming ring-0 data", ring0_data, false, false),
+            ("system descriptor (S=0)", sys_desc, false, false),
+            ("null selector 0", 0x0000, false, false),
+            ("null selector 3", 0x0003, false, false),
+            ("freed selector", freed, false, false),
+            ("unallocated selector", 0x1234, false, false),
+            ("past-table selector", 0xfffb, false, false),
+        ];
+
+        // 0x4000: verr dx; ret (0f 00 e2 c3), 0x4010: verw dx; ret (0f 00 ea c3),
+        // 0x4020: verr word ptr [esi]; ret (0f 00 26 c3),
+        // 0x4030: verw word ptr [esi]; ret (0f 00 2e c3).
+        let forms: [(u32, &[u8], bool); 4] = [
+            (0x4000, &[0x0f, 0x00, 0xe2, 0xc3], false),
+            (0x4010, &[0x0f, 0x00, 0xea, 0xc3], true),
+            (0x4020, &[0x0f, 0x00, 0x26, 0xc3], false),
+            (0x4030, &[0x0f, 0x00, 0x2e, 0xc3], true),
+        ];
+        for (pc, bytes, _) in forms {
+            c.memory.bytes[pc as usize..pc as usize + bytes.len()].copy_from_slice(bytes);
+        }
+
+        const OTHER_FLAGS: Flags = Flags::CF
+            .union(Flags::PF)
+            .union(Flags::SF)
+            .union(Flags::OF)
+            .union(Flags::DF);
+        let gprs = |c: &Context| {
+            let r = &c.cpu.regs;
+            [r.eax, r.ecx, r.edx, r.ebx, r.esi, r.edi, r.esp, r.ebp]
+        };
+        for (what, sel, readable, writable) in cases {
+            for (pc, bytes, write) in forms {
+                let want_zf = if write { writable } else { readable };
+                for init_zf in [false, true] {
+                    let mut flags = OTHER_FLAGS;
+                    flags.set(Flags::ZF, init_zf);
+                    c.cpu.flags = flags;
+                    c.cpu.regs.eax = 0x1111_2222;
+                    c.cpu.regs.ecx = 0x3333_4444;
+                    c.cpu.regs.edx = 0x5a5a_0000 | sel as u32;
+                    c.cpu.regs.ebx = 0x7777_8888;
+                    c.cpu.regs.esi = 0x4100;
+                    c.cpu.regs.edi = 0x9999_aaaa;
+                    c.cpu.regs.esp = 0x5000;
+                    c.cpu.regs.ebp = 0xbbbb_cccc;
+                    c.memory.write::<u32>(0x4100, 0xa5a5_0000 | sel as u32);
+                    c.memory
+                        .write::<u32>(0x5000, runtime::RETURN_FROM_X86_ADDR32);
+                    let mut want_gprs = gprs(&c);
+                    want_gprs[6] = 0x5004; // ret popped the return address
+                    let next = runtime::interp_api::refused(&mut c, pc);
+                    assert_eq!(
+                        next,
+                        runtime::RETURN_FROM_X86_ADDR32,
+                        "{what} {bytes:02x?}: next pc"
+                    );
+                    assert_eq!(
+                        c.cpu.flags.contains(Flags::ZF),
+                        want_zf,
+                        "{what} {bytes:02x?} init_zf={init_zf}: ZF"
+                    );
+                    assert_eq!(
+                        c.cpu.flags & OTHER_FLAGS,
+                        OTHER_FLAGS,
+                        "{what} {bytes:02x?}: other flags changed"
+                    );
+                    assert_eq!(gprs(&c), want_gprs, "{what} {bytes:02x?}: regs changed");
+                }
+            }
+        }
     });
 }
 

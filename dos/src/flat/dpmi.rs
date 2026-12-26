@@ -7,23 +7,23 @@ use runtime::Context;
 
 use super::{SEL_CODE, SEL_DATA, SEL_ENV, SEL_PSP, bios, int21, set_cf, state, todo_once};
 
-/// Every descriptor's access byte (present, ring 3, writable data) and its flags with the
-/// limit's high four bits (4 KB granularity, 32-bit, limit FFFFFh: 4 GB).
-const ACCESS: u8 = 0xf2;
+/// Default descriptor access bytes (present, ring 3, S=1): writable data (0xF2) and readable
+/// non-conforming code (0xFA), plus flags with the limit's high four bits (4 KB granularity,
+/// 32-bit, limit FFFFFh: 4 GB).
+const ACCESS_DATA: u8 = 0xf2;
+const ACCESS_CODE: u8 = 0xfa;
 const FLAGS_LIMIT: u8 = 0xcf;
 
-/// What lsl and lar answer for `sel` (runtime::dos::descriptor): the descriptor int 31h 000Bh
-/// gives, by the Intel SDM's definitions (vol. 2A LAR, LSL): the limit in bytes, with page
-/// granularity the raw limit << 12 | FFFh; the rights, the second dword & 00F0FF00h (the
-/// limit's bits, 16 to 19, are undefined there: 0 here).
+/// What lsl, lar, verr and verw answer for `sel` (runtime::dos::descriptor): the descriptor
+/// int 31h 000Bh gives, by the Intel SDM's definitions (vol. 2A LAR, LSL): the limit in bytes,
+/// with page granularity the raw limit << 12 | FFFh; the rights, the second dword & 00F0FF00h
+/// (the limit's bits, 16 to 19, are undefined there: 0 here).
 pub fn descriptor(sel: u16) -> Option<runtime::dos::Descriptor> {
-    state()
-        .selectors
-        .has(sel)
-        .then_some(runtime::dos::Descriptor {
-            limit: 0xffff_ffff,
-            rights: (FLAGS_LIMIT as u32 & 0xf0) << 16 | (ACCESS as u32) << 8,
-        })
+    let (access, flags) = state().selectors.rights(sel)?;
+    Some(runtime::dos::Descriptor {
+        limit: 0xffff_ffff,
+        rights: (flags as u32 & 0xf0) << 16 | (access as u32) << 8,
+    })
 }
 
 /// LDT selectors handed out by DPMI (0000h, 0002h, 000Ah, 0100h) and int 21h 48h, from 0x200 up
@@ -32,6 +32,10 @@ pub fn descriptor(sel: u16) -> Option<runtime::dos::Descriptor> {
 pub struct Selectors {
     /// Descriptors in use, by index (selector >> 3).
     used: Vec<bool>,
+    /// Access-rights byte (byte 5 of each descriptor), by index.
+    access: Vec<u8>,
+    /// Flags and high limit nibble (byte 6 of each descriptor), by index.
+    flags: Vec<u8>,
     /// 0002h's selectors by real-mode segment: the same segment always gets the same one, and
     /// they are never freed (as the DPMI spec says).
     by_segment: std::collections::HashMap<u16, u16>,
@@ -51,11 +55,20 @@ impl Selectors {
 
     pub fn new() -> Self {
         let mut used = vec![false; Self::COUNT];
+        let mut access = vec![ACCESS_DATA; Self::COUNT];
+        let flags = vec![FLAGS_LIMIT; Self::COUNT];
         for sel in Self::FIXED {
-            used[(sel >> 3) as usize] = true;
+            if let Some(u) = used.get_mut((sel >> 3) as usize) {
+                *u = true;
+            }
+        }
+        if let Some(a) = access.get_mut((SEL_CODE >> 3) as usize) {
+            *a = ACCESS_CODE;
         }
         Selectors {
             used,
+            access,
+            flags,
             by_segment: Default::default(),
         }
     }
@@ -67,6 +80,34 @@ impl Selectors {
     /// Whether `sel` has a descriptor: a fixed one, or one handed out.
     pub fn has(&self, sel: u16) -> bool {
         self.used.get((sel >> 3) as usize).is_some_and(|&u| u)
+    }
+
+    /// The `(access, flags)` bytes of `sel` if allocated.
+    pub fn rights(&self, sel: u16) -> Option<(u8, u8)> {
+        let i = (sel >> 3) as usize;
+        if *self.used.get(i)? {
+            Some((*self.access.get(i)?, *self.flags.get(i)?))
+        } else {
+            None
+        }
+    }
+
+    /// Update the `(access, flags)` bytes of an allocated selector. When `keep_limit_hi` is set
+    /// (DPMI 0009h), only the high nibble of `flags` is replaced.
+    pub fn set_rights(&mut self, sel: u16, access: u8, flags: u8, keep_limit_hi: bool) {
+        let i = (sel >> 3) as usize;
+        if self.used.get(i).copied() == Some(true) {
+            if let Some(a) = self.access.get_mut(i) {
+                *a = access;
+            }
+            if let Some(f) = self.flags.get_mut(i) {
+                *f = if keep_limit_hi {
+                    (flags & 0xf0) | (*f & 0x0f)
+                } else {
+                    flags
+                };
+            }
+        }
     }
 
     /// `n` consecutive selectors (the lowest free run): the first, or None if none are left.
@@ -82,6 +123,12 @@ impl Selectors {
             if run == n {
                 let first = i + 1 - n;
                 self.used[first..=i].fill(true);
+                if let Some(s) = self.access.get_mut(first..=i) {
+                    s.fill(ACCESS_DATA);
+                }
+                if let Some(s) = self.flags.get_mut(first..=i) {
+                    s.fill(FLAGS_LIMIT);
+                }
                 return Some(Self::sel(first));
             }
         }
@@ -917,11 +964,11 @@ pub fn int31(ctx: &mut Context) {
         }
         // Set limit: nothing checks it.
         0x0008 => {}
-        // Set access rights (CL the access byte, CH the byte with D in bit 6): nothing checks
-        // them, but 16-bit code is reported.
+        // Set access rights (CL the access byte, CH the byte with D in bit 6).
         0x0009 => {
             let sel = ctx.cpu.regs.get_bx();
             let [access, flags] = ctx.cpu.regs.get_cx().to_le_bytes();
+            state().selectors.set_rights(sel, access, flags, true);
             note_code16(sel, runtime::dos::seg_base_of(sel), access, flags);
         }
         // Create an alias descriptor (same base).
@@ -938,14 +985,19 @@ pub fn int31(ctx: &mut Context) {
         }
         // Get descriptor: an 8-byte descriptor at es:edi.
         0x000b => {
-            let base = runtime::dos::seg_base_of(ctx.cpu.regs.get_bx());
+            let sel = ctx.cpu.regs.get_bx();
+            let (access, flags_limit) = state()
+                .selectors
+                .rights(sel)
+                .unwrap_or((ACCESS_DATA, FLAGS_LIMIT));
+            let base = runtime::dos::seg_base_of(sel);
             let at = ctx.cpu.regs.edi.wrapping_add(ctx.seg_base(0));
             let m = &mut ctx.memory;
             m.write::<u16>(at, 0xffff);
             m.write::<u16>(at + 2, base as u16);
             m.write::<u8>(at + 4, (base >> 16) as u8);
-            m.write::<u8>(at + 5, ACCESS);
-            m.write::<u8>(at + 6, FLAGS_LIMIT);
+            m.write::<u8>(at + 5, access);
+            m.write::<u8>(at + 6, flags_limit);
             m.write::<u8>(at + 7, (base >> 24) as u8);
         }
         // Set descriptor from es:edi.
@@ -960,6 +1012,7 @@ pub fn int31(ctx: &mut Context) {
             let flags = m.read::<u8>(at.wrapping_add(6));
             let sel = ctx.cpu.regs.get_bx();
             runtime::dos::set_seg_base(sel, base);
+            state().selectors.set_rights(sel, access, flags, false);
             note_code16(sel, base, access, flags);
         }
         // Allocate conventional memory: bx paragraphs -> ax segment, dx selector.
