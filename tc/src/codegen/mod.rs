@@ -1941,7 +1941,7 @@ regs.esp = {stack_pointer:#x};
         let rust: std::collections::HashSet<u32> = (part.funcs.iter().map(|f| f.entry))
             .filter(|e| self.cold.contains(e) || !ir_sel.is_some_and(|s| s.wants(*e, &part)))
             .collect();
-        kept.recheck_tables(
+        let whole_calls = kept.recheck_tables(
             self.module,
             self.mem,
             self.ir_steps,
@@ -2226,6 +2226,7 @@ regs.esp = {stack_pointer:#x};
                     Some(self.module.entry_point().to_addr()),
                     &slots,
                     self.ir_call_flags.as_ref(),
+                    &whole_calls,
                 )
                 .map_err(anyhow::Error::msg)?;
                 log::info!(

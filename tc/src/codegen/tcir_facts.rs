@@ -1558,6 +1558,7 @@ mod tests {
             Some(ROOT),
             &slots,
             Some(&empty_flags),
+            &HashSet::new(),
         )
         .expect("callflags::marks");
         assert!(marks.returned.contains(&HOOKED));

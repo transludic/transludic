@@ -79,16 +79,18 @@ fn marks_with(
     rust: &[u32],
     steps: Option<Steps>,
 ) -> Result<callflags::Marks, String> {
-    marks_tables(code, split, rust, steps, &[])
+    marks_tables(code, split, rust, steps, &[], &[])
 }
 
-/// `tables`: the calls through a table and the targets the scan read there.
+/// `tables`: the calls through a table and the targets the scan read there; `whole`: those of them
+/// that are known to go nowhere else.
 fn marks_tables(
     code: Code,
     split: &[(u32, u32)],
     rust: &[u32],
     steps: Option<Steps>,
     tables: &[(u32, &[u32])],
+    whole: &[u32],
 ) -> Result<callflags::Marks, String> {
     let mut state = State {
         module: Module::Windows(WindowsModule {
@@ -131,6 +133,7 @@ fn marks_tables(
         None,
         &HashMap::new(),
         flags,
+        &whole.iter().copied().collect(),
     )
 }
 
@@ -657,7 +660,7 @@ fn a_function_in_no_table_reading_flags_warns() {
             (at + 10, &[0xc3]),
         ]
     });
-    let warnings = |callers: usize| {
+    let warnings = |callers: usize, whole: &[u32]| {
         let mut code: Vec<(u32, &[(u32, &[u8])])> = vec![
             (CLC, &[(CLC, &[0xf8, 0xc3])]),
             (STC, &[(STC, &[0xf9, 0xc3])]),
@@ -667,26 +670,33 @@ fn a_function_in_no_table_reading_flags_warns() {
         let tables: Vec<(u32, &[u32])> = (CALLERS[..callers].iter())
             .map(|&at| (at, &[CLC, STC][..]))
             .collect();
-        let m = marks_tables(&code, &[], &[], None, &tables).unwrap();
+        let m = marks_tables(&code, &[], &[], None, &tables, whole).unwrap();
         assert_eq!(
             m.pointer_flag_calls,
             CALLERS[..callers].iter().copied().collect()
         );
         m.warnings
     };
-    let one = warnings(1);
+    let one = warnings(1, &[]);
     assert_eq!(one.len(), 1, "{one:?}");
     assert!(
         one[0].starts_with("function 0x1080: the flags CF are read at entry")
             && one[0].ends_with("calls through a table at 0x1090"),
         "{one:?}"
     );
-    let four = warnings(4);
+    let four = warnings(4, &[]);
     assert!(
         four.len() == 1 && four[0].ends_with("at 0x1090, 0x10a0, 0x10b0 and 1 more"),
         "{four:?}"
     );
-    assert!(warnings(0).is_empty());
+    assert!(warnings(0, &[]).is_empty());
+    // Only those that may go elsewhere are named.
+    let two = warnings(4, &[CALLERS[0], CALLERS[2]]);
+    assert!(
+        two.len() == 1 && two[0].ends_with("calls through a table at 0x10a0, 0x10c0"),
+        "{two:?}"
+    );
+    assert!(warnings(4, &CALLERS).is_empty());
 }
 
 /// A call through a discovered table whose targets are lowered and define the read flags is
@@ -748,6 +758,7 @@ fn flags_from_a_called_table_marks_callees_and_call() {
             None,
             &HashMap::new(),
             cg.ir_call_flags.as_ref(),
+            &Default::default(),
         );
         (res, modes)
     };

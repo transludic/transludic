@@ -32,7 +32,7 @@ use super::tcir_facts::{RULE, Told};
 use super::tcir_steps::Kind;
 use crate::{Block, Instr};
 use iced_x86::{FlowControl, Mnemonic, Register, RflagsBits};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The lowered functions with flags that cross a call.
 #[derive(Default, Debug)]
@@ -73,12 +73,10 @@ thread_local! {
 
 /// func::flag_modes' sets: the functions a direct call hands the flags (`entry`), and those whose
 /// callers read the flags after the call (`ret`).
-pub(super) type CallReads = (
-    std::collections::HashSet<u32>,
-    std::collections::HashSet<u32>,
-);
+pub(super) type CallReads = (HashSet<u32>, HashSet<u32>);
 
-/// The marks of a module, or what the scan found.
+/// The marks of a module, or what the scan found. `whole`: the calls through a table that is known
+/// to have no other entries (Kept::recheck_tables).
 pub(super) fn marks(
     ir: &Ir,
     part: &Partition,
@@ -88,6 +86,7 @@ pub(super) fn marks(
     entry_point: Option<u32>,
     slots: &HashMap<u32, u32>,
     flags: Option<&CallReads>,
+    whole: &HashSet<u32>,
 ) -> Result<Marks, String> {
     let told = Told::new(ir, part, blocks, image, exports, slots);
     // The context a divide error's handler gets is no reader: natively it holds the callee's
@@ -105,7 +104,7 @@ pub(super) fn marks(
     // for code, and would stop there. It says what it reads, and the program is built.
     let stops = ir.steps.iter().filter(|s| s.kind == Kind::Stops);
     let stops: BTreeSet<u32> = stops.map(|s| s.func).collect();
-    let (undefined, warnings) = reads.undefined(&lowered, &|pc| told.open(pc));
+    let (undefined, warnings) = reads.undefined(&lowered, &|pc| told.open(pc), whole);
     let (warned, undefined): (Vec<_>, Vec<_>) = undefined
         .into_iter()
         .partition(|(f, _, _)| stops.contains(f));
@@ -484,13 +483,14 @@ impl<'a> Reads<'a> {
 
     /// The flags read where nothing defines them, by `(function, site_ip, message)`, plus
     /// warnings for address-taken functions reading flags at entry when the module has an
-    /// unresolved pointer call or a call through a table: the scan may have ended before the
-    /// table did (issue 3429). `lowered`: the functions in IR mode. `open`: functions whose
-    /// address is taken or exported (may be called via a pointer).
+    /// unresolved pointer call or a call through a table that isn't in `whole`: the scan may have
+    /// ended before the table did (issue 3429). `lowered`: the functions in IR mode. `open`:
+    /// functions whose address is taken or exported (may be called via a pointer).
     fn undefined(
         &self,
         lowered: &dyn Fn(&u32) -> bool,
         open: &dyn Fn(u32) -> bool,
+        whole: &HashSet<u32>,
     ) -> (Vec<(u32, Option<u32>, String)>, Vec<String>) {
         let mut found = BTreeSet::new();
         let mut warnings = BTreeSet::new();
@@ -505,7 +505,8 @@ impl<'a> Reads<'a> {
                         direct_targets.insert(t);
                     }
                     Callee::Table(ts) if lowered(&f.entry) => {
-                        table_calls.insert(i.ip.to_addr());
+                        let at = Some(i.ip.to_addr());
+                        table_calls.extend(at.filter(|at| !whole.contains(at)));
                         table_targets.extend(ts);
                     }
                     Callee::Table(_) => {}
@@ -885,7 +886,7 @@ pub(super) fn check_long_undefined(
 ) -> Result<Vec<String>, String> {
     let reads = Reads::new(part, blocks, lowered);
     let cold_calls = noreturn_cold_calls(part, blocks);
-    let (undefined, warnings) = reads.undefined(lowered, open);
+    let (undefined, warnings) = reads.undefined(lowered, open, &HashSet::new());
     let (warned, undefined): (Vec<_>, Vec<_>) = undefined
         .into_iter()
         .partition(|(f, at, _)| gaps.contains(f) || at.is_some_and(|ip| cold_calls.contains(&ip)));
