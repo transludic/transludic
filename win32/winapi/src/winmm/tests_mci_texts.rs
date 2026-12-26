@@ -9,12 +9,13 @@ use super::*;
 const MCIERR_BASE: u32 = 256;
 const MCIERR_CUSTOM_DRIVER_BASE: u32 = MCIERR_BASE + 256;
 
-/// Every MCIERR code mmsystem.h defines that names an error, as offsets from MCIERR_BASE.
+/// Every MCIERR code mmsystem.h defines that names an error, as offsets from MCIERR_BASE, but
+/// MCIERR_NO_IDENTITY (94), which Microsoft's pages have no text for.
 const HEADER_CODES: &[u32] = &[
     1, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 28,
     30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53,
     54, 55, 56, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 80, 81, 82, 83, 84, 85, 86, 87, 90, 91, 92,
-    93, 94,
+    93,
 ];
 
 const BUF: u32 = 0x3000;
@@ -163,4 +164,23 @@ fn get_error_string_null_buffer() {
     assert!(!mciGetErrorStringA(ctx, MCIERR_BASE + 7, 0, 128));
     assert!(!mciGetErrorStringW(ctx, MCIERR_BASE + 7, 0, 128));
     assert!(!mciGetErrorStringA(ctx, 0, 0, 128));
+}
+
+/// MCIERR_NO_IDENTITY is in mmsystem.h but not on Microsoft's "MCIERR Return Values" pages: no
+/// text of our own for it, and a line that says so.
+#[test]
+fn no_identity_has_no_text() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::no_identity_has_no_text"), || {
+        let mut ctx = crate::test_util::context();
+        let ctx = &mut ctx;
+        let code = MCIERR_BASE + 94;
+        assert!(crate::guest::write_bytes(&mut ctx.memory, BUF, b"keep\0"));
+        assert!(!mciGetErrorStringA(ctx, code, BUF, 128));
+        assert!(!mciGetErrorStringW(ctx, code, BUF, 128));
+        assert_eq!(narrow(ctx), "keep");
+        let logged = crate::faked::snapshot()
+            .into_iter()
+            .any(|(kind, _, what, _)| kind == "differs" && what.contains("MCIERR_NO_IDENTITY"));
+        assert!(logged);
+    });
 }

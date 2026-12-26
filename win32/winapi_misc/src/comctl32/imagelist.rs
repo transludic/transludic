@@ -35,9 +35,45 @@ struct ImageList {
     images: Vec<u32>,
 }
 
-#[derive(Clone, Copy)]
+impl ImageList {
+    /// The image at `index`; 0, no picture, where there is none.
+    fn image(&self, index: i32) -> u32 {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| self.images.get(i).copied())
+            .unwrap_or(0)
+    }
+
+    /// A list (without a handle yet) of one image: image `i` of this list with image `j` of
+    /// `other` over it at (dx, dy), as large as the two together. None for an empty size.
+    fn merged(&self, i: i32, other: &Self, j: i32, (dx, dy): (i32, i32)) -> Option<Self> {
+        let side = |own: i32, others: i32, at: i32| {
+            let end = own.max(at.saturating_add(others));
+            Some(end.saturating_sub(at.min(0))).filter(|&side| side > 0)
+        };
+        let picture = match self.image(i) {
+            0 => other.image(j),
+            image => image,
+        };
+        Some(Self {
+            handle: 0,
+            cx: side(self.cx, other.cx, dx)?,
+            cy: side(self.cy, other.cy, dy)?,
+            flags: self.flags | other.flags | 1, // ILC_MASK
+            _c_grow: 1,
+            bk_color: CLR_NONE,
+            overlay_images: [-1; MAX_OVERLAY_INDEX],
+            images: vec![picture],
+        })
+    }
+}
+
+/// The drag BeginDrag began. (Where both are locked, DRAG_STATE is locked before IMAGE_LISTS.)
 struct DragState {
+    /// The list GetDragImage gives: the tracked image, with the cursor image once there is one.
     himl: u32,
+    /// The tracked image alone; every cursor image is merged with this one.
+    tracked: ImageList,
     dx_hotspot: i32,
     dy_hotspot: i32,
     x: i32,
@@ -386,43 +422,15 @@ pub fn ImageList_Merge(
         return 0;
     }
     let mut guard = lists();
-    let info1 = guard.iter().find(|il| il.handle == himl1).map(|il| {
-        let img = usize::try_from(i1)
-            .ok()
-            .and_then(|s| il.images.get(s).copied())
-            .unwrap_or(0);
-        (il.cx, il.cy, il.flags, img)
-    });
-    let info2 = guard.iter().find(|il| il.handle == himl2).map(|il| {
-        let img = usize::try_from(i2)
-            .ok()
-            .and_then(|s| il.images.get(s).copied())
-            .unwrap_or(0);
-        (il.cx, il.cy, il.flags, img)
-    });
-    let (Some((cx1, cy1, flags1, img1)), Some((cx2, cy2, flags2, img2))) = (info1, info2) else {
+    let find = |himl: u32| guard.iter().find(|il| il.handle == himl);
+    let (Some(first), Some(second)) = (find(himl1), find(himl2)) else {
         return 0;
     };
-    let min_x = 0i32.min(dx);
-    let max_x = cx1.max(dx.saturating_add(cx2));
-    let min_y = 0i32.min(dy);
-    let max_y = cy1.max(dy.saturating_add(cy2));
-    let cx_dst = max_x.saturating_sub(min_x);
-    let cy_dst = max_y.saturating_sub(min_y);
-    if cx_dst <= 0 || cy_dst <= 0 {
+    let Some(merged) = first.merged(i1, second, i2, (dx, dy)) else {
         return 0;
-    }
+    };
     let handle = alloc_handle();
-    guard.push(ImageList {
-        handle,
-        cx: cx_dst,
-        cy: cy_dst,
-        flags: flags1 | flags2 | 1, // ILC_MASK
-        _c_grow: 1,
-        bk_color: CLR_NONE,
-        overlay_images: [-1; MAX_OVERLAY_INDEX],
-        images: vec![if img1 != 0 { img1 } else { img2 }],
-    });
+    guard.push(ImageList { handle, ..merged });
     drop(guard);
     crate::faked::faked!(
         "comctl32",
@@ -768,7 +776,9 @@ pub fn ImageList_GetBkColor(_ctx: &mut Context, himl: u32) -> u32 {
         .map_or(CLR_NONE, |il| il.bk_color)
 }
 
-/// ImageList_SetOverlayImage: maps a 1-based overlay slot (`1..=15`) to an image index.
+/// ImageList_SetOverlayImage: maps a 1-based overlay slot (`1..=15`) to an image index. Image -1
+/// (none) and the index one past the last image are taken too (Wine run of the probe
+/// imagelist.c; Microsoft's page says nothing of either).
 // provenance: wine-informed dlls/comctl32/imagelist.c ImageList_SetOverlayImage
 // Wine: dlls/comctl32/imagelist.c ImageList_SetOverlayImage
 #[win32_derive::dllexport]
@@ -778,12 +788,9 @@ pub fn ImageList_SetOverlayImage(
     iImage: i32,
     iOverlay: i32,
 ) -> bool {
-    if himl == 0 || !(1..=MAX_OVERLAY_INDEX as i32).contains(&iOverlay) || iImage < 0 {
+    if himl == 0 || !(1..=MAX_OVERLAY_INDEX as i32).contains(&iOverlay) || iImage < -1 {
         return false;
     }
-    let Ok(slot) = usize::try_from(iImage) else {
-        return false;
-    };
     let Ok(ov_idx) = usize::try_from(iOverlay.saturating_sub(1)) else {
         return false;
     };
@@ -791,7 +798,7 @@ pub fn ImageList_SetOverlayImage(
     let Some(il) = guard.iter_mut().find(|il| il.handle == himl) else {
         return false;
     };
-    if slot >= il.images.len() {
+    if usize::try_from(iImage).is_ok_and(|image| image > il.images.len()) {
         return false;
     }
     if let Some(ov) = il.overlay_images.get_mut(ov_idx) {
@@ -874,9 +881,12 @@ pub fn ImageList_Copy(
     true
 }
 
-/// ImageList_BeginDrag: begins a tracked drag image operation.
-// provenance: wine-informed dlls/comctl32/imagelist.c ImageList_BeginDrag
-// Wine: dlls/comctl32/imagelist.c ImageList_BeginDrag
+/// ImageList_BeginDrag: begins a drag with image `iTrack`, in a list of its own. FALSE while
+/// another drag is on, which stays as it is, and for an index past the images; a negative index
+/// is a drag without a picture. The drag's list has no background colour, whatever `himlTrack`'s.
+// Wine: dlls/comctl32/tests/imagelist.c test_begindrag; runs of the probes imagelist.c and
+// comctl32_drag_colour.c (testdata/drag_colour.wine.txt)
+// provenance: clean
 #[win32_derive::dllexport]
 pub fn ImageList_BeginDrag(
     _ctx: &mut Context,
@@ -885,22 +895,33 @@ pub fn ImageList_BeginDrag(
     dxHotspot: i32,
     dyHotspot: i32,
 ) -> bool {
-    if himlTrack == 0 || iTrack < 0 {
+    let mut drag = drag_state();
+    if drag.is_some() {
         return false;
     }
-    let Ok(slot) = usize::try_from(iTrack) else {
+    let mut guard = lists();
+    let Some(list) = guard.iter().find(|il| il.handle == himlTrack) else {
         return false;
     };
-    let valid = lists()
-        .iter()
-        .find(|il| il.handle == himlTrack)
-        .is_some_and(|il| slot < il.images.len());
-    if !valid {
+    if usize::try_from(iTrack).is_ok_and(|image| image >= list.images.len()) {
         return false;
     }
-    let mut drag = drag_state();
+    let himl = alloc_handle();
+    let tracked = ImageList {
+        handle: himl,
+        cx: list.cx,
+        cy: list.cy,
+        flags: list.flags,
+        _c_grow: 1,
+        bk_color: CLR_NONE,
+        overlay_images: [-1; MAX_OVERLAY_INDEX],
+        images: vec![list.image(iTrack)],
+    };
+    guard.push(tracked.clone());
+    drop(guard);
     *drag = Some(DragState {
-        himl: himlTrack,
+        himl,
+        tracked,
         dx_hotspot: dxHotspot,
         dy_hotspot: dyHotspot,
         x: 0,
@@ -916,12 +937,14 @@ pub fn ImageList_BeginDrag(
     true
 }
 
-/// ImageList_EndDrag: ends the current drag image operation.
-// provenance: wine-informed dlls/comctl32/imagelist.c ImageList_EndDrag
-// Wine: dlls/comctl32/imagelist.c ImageList_EndDrag
+/// ImageList_EndDrag: ends the current drag; its image list goes.
+// Wine: dlls/comctl32/tests/imagelist.c test_begindrag (GetDragImage is NULL after)
+// provenance: clean
 #[win32_derive::dllexport]
 pub fn ImageList_EndDrag(_ctx: &mut Context) {
-    *drag_state() = None;
+    if let Some(state) = drag_state().take() {
+        destroy(state.himl);
+    }
 }
 
 /// ImageList_DragEnter: locks updates to `hwndLock` and records the initial drag position.
@@ -940,18 +963,17 @@ pub fn ImageList_DragEnter(_ctx: &mut Context, hwndLock: u32, x: i32, y: i32) ->
     true
 }
 
-/// ImageList_DragLeave: unlocks `hwndLock` and hides the drag image.
+/// ImageList_DragLeave: unlocks `hwndLock` and hides the drag image. TRUE without a drag too
+/// (Wine run of the probe imagelist.c).
 // provenance: wine-informed dlls/comctl32/imagelist.c ImageList_DragLeave
 // Wine: dlls/comctl32/imagelist.c ImageList_DragLeave
 #[win32_derive::dllexport]
 pub fn ImageList_DragLeave(_ctx: &mut Context, hwndLock: u32) -> bool {
     let _ = hwndLock;
-    let mut drag = drag_state();
-    let Some(state) = drag.as_mut() else {
-        return false;
-    };
-    state.hwnd_lock = 0;
-    state.visible = false;
+    if let Some(state) = drag_state().as_mut() {
+        state.hwnd_lock = 0;
+        state.visible = false;
+    }
     true
 }
 
@@ -987,36 +1009,40 @@ pub fn ImageList_DragShowNolock(_ctx: &mut Context, fShow: bool) -> bool {
 // Wine: dlls/comctl32/imagelist.c ImageList_GetDragImage
 #[win32_derive::dllexport]
 pub fn ImageList_GetDragImage(ctx: &mut Context, ppt: u32, pptHotspot: u32) -> u32 {
-    let state = *drag_state();
-    let Some(state) = state else {
-        return 0;
+    let (himl, at, hotspot) = match &*drag_state() {
+        Some(s) => (s.himl, (s.x, s.y), (s.dx_hotspot, s.dy_hotspot)),
+        None => return 0,
     };
     if ppt != 0 {
         let mut buf = [0u8; 8];
-        for (d, s) in buf.iter_mut().take(4).zip(state.x.to_le_bytes()) {
+        for (d, s) in buf.iter_mut().take(4).zip(at.0.to_le_bytes()) {
             *d = s;
         }
-        for (d, s) in buf.iter_mut().skip(4).zip(state.y.to_le_bytes()) {
+        for (d, s) in buf.iter_mut().skip(4).zip(at.1.to_le_bytes()) {
             *d = s;
         }
         let _ = crate::guest::write_user(&mut ctx.memory, ppt, &buf);
     }
     if pptHotspot != 0 {
         let mut buf = [0u8; 8];
-        for (d, s) in buf.iter_mut().take(4).zip(state.dx_hotspot.to_le_bytes()) {
+        for (d, s) in buf.iter_mut().take(4).zip(hotspot.0.to_le_bytes()) {
             *d = s;
         }
-        for (d, s) in buf.iter_mut().skip(4).zip(state.dy_hotspot.to_le_bytes()) {
+        for (d, s) in buf.iter_mut().skip(4).zip(hotspot.1.to_le_bytes()) {
             *d = s;
         }
         let _ = crate::guest::write_user(&mut ctx.memory, pptHotspot, &buf);
     }
-    state.himl
+    himl
 }
 
-/// ImageList_SetDragCursorImage: updates the active drag hotspot when a drag is active.
-// provenance: wine-informed dlls/comctl32/imagelist.c ImageList_SetDragCursorImage
-// Wine: dlls/comctl32/imagelist.c ImageList_SetDragCursorImage
+/// ImageList_SetDragCursorImage: merges image `iDrag` of `himlDrag`, at (dxHotspot, dyHotspot),
+/// into the drag image; the drag's own hotspot stays. A later cursor image takes the place of
+/// the one before. An index without an image is merged as an empty one. FALSE without a drag or
+/// for a list that isn't there.
+// Wine: dlls/comctl32/tests/imagelist.c test_hotspot (size and hotspot); run of the probe
+// imagelist.c (a second call, the indexes, the bad list)
+// provenance: clean
 #[win32_derive::dllexport]
 pub fn ImageList_SetDragCursorImage(
     _ctx: &mut Context,
@@ -1025,24 +1051,30 @@ pub fn ImageList_SetDragCursorImage(
     dxHotspot: i32,
     dyHotspot: i32,
 ) -> bool {
-    if himlDrag == 0 || iDrag < 0 {
-        return false;
-    }
-    let Ok(slot) = usize::try_from(iDrag) else {
+    let drag = drag_state();
+    let Some(state) = drag.as_ref() else {
         return false;
     };
-    let valid = lists()
+    let mut guard = lists();
+    let Some(merged) = guard
         .iter()
         .find(|il| il.handle == himlDrag)
-        .is_some_and(|il| slot < il.images.len());
-    if !valid {
-        return false;
-    }
-    let mut drag = drag_state();
-    let Some(state) = drag.as_mut() else {
+        .and_then(|cursor| {
+            state
+                .tracked
+                .merged(0, cursor, iDrag, (dxHotspot, dyHotspot))
+        })
+    else {
         return false;
     };
-    state.dx_hotspot = dxHotspot;
-    state.dy_hotspot = dyHotspot;
+    let handle = state.himl;
+    guard.retain(|il| il.handle != handle);
+    guard.push(ImageList { handle, ..merged });
+    drop(guard);
+    drop(drag);
+    crate::faked::faked!(
+        "comctl32",
+        "ImageList_SetDragCursorImage: the drag image grows for the cursor image, but their pixels aren't composited"
+    );
     true
 }

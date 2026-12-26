@@ -20,6 +20,8 @@ const E_HANDLE: u32 = 0x8007_0006;
 const E_INVALIDARG: u32 = 0x8007_0057;
 const E_PROP_ID_UNSUPPORTED: u32 = 0x8007_0490;
 const STG_E_INVALIDPARAMETER: u32 = 0x8003_0057;
+/// HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE).
+const E_INVALID_WINDOW: u32 = 0x8007_0578;
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
 
 const STAP_ALLOW_NONCLIENT: u32 = 1;
@@ -29,7 +31,8 @@ const STAP_ALLOW_CONTROLS: u32 = 2;
 const ETDT_DISABLE: u32 = 0x0000_0001;
 const ETDT_VALIDBITS: u32 = 0x0000_000f;
 
-const TMT_FLATMENUS: i32 = 1002;
+// vssym32.h.
+const TMT_FLATMENUS: i32 = 1001;
 const TMT_CAPTIONFONT: i32 = 801;
 const TMT_SMALLCAPTIONFONT: i32 = 802;
 const TMT_MENUFONT: i32 = 803;
@@ -39,7 +42,7 @@ const TMT_ICONTITLEFONT: i32 = 806;
 
 static APP_PROPERTIES: AtomicU32 = AtomicU32::new(STAP_ALLOW_NONCLIENT | STAP_ALLOW_CONTROLS);
 /// The windows whose dialog texture is on, by window handle. A window not in the set has it off,
-/// as every window has until EnableThemeDialogTexture turns it on.
+/// as every window has until EnableThemeDialogTexture turns it on; a destroyed one leaves the set.
 static DIALOG_TEXTURE: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 
 fn with_dialog_texture<R>(f: impl FnOnce(&mut HashSet<u32>) -> R) -> R {
@@ -48,6 +51,10 @@ fn with_dialog_texture<R>(f: impl FnOnce(&mut HashSet<u32>) -> R) -> R {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let set = guard.get_or_insert_with(HashSet::new);
     f(set)
+}
+
+fn window_destroyed(hwnd: u32) {
+    with_dialog_texture(|on| on.remove(&hwnd));
 }
 
 /// Shared classic-mode response for functions requiring an open `HTHEME` handle.
@@ -225,18 +232,20 @@ pub fn SetThemeAppProperties(_ctx: &mut Context, dwFlags: u32) {
 /// Only the four bits ETDT_DISABLE..ETDT_USEAEROWIZARDTABTEXTURE count. With none of them (flags
 /// 0, or only bits outside ETDT_VALIDBITS) the setting stays as it was; otherwise the texture is
 /// off when ETDT_DISABLE is among them, and on when it is not (so ETDT_USETABTEXTURE alone turns
-/// it on, ETDT_DISABLE | ETDT_ENABLE turns it off). A NULL window is E_HANDLE. Any other handle
-/// is accepted, a window that is not a dialog included.
+/// it on, ETDT_DISABLE | ETDT_ENABLE turns it off). A handle that isn't a window's is
+/// HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE), unless the flags ask for nothing; a window
+/// needn't be a dialog. The setting goes with the window.
 // provenance: clean MSDN EnableThemeDialogTexture; expected values from dlls/uxtheme/tests/system.c
-// test_EnableThemeDialogTexture (flag combinations, invalid_flag_tests)
+// test_EnableThemeDialogTexture (flag combinations, invalid_flag_tests) and a Wine run of the
+// probe uxtheme.c (handles that are no window)
 #[win32_derive::dllexport]
-pub fn EnableThemeDialogTexture(_ctx: &mut Context, hwnd: u32, dwFlags: u32) -> u32 {
-    if hwnd == 0 {
-        return E_HANDLE;
-    }
+pub fn EnableThemeDialogTexture(ctx: &mut Context, hwnd: u32, dwFlags: u32) -> u32 {
     let bits = dwFlags & ETDT_VALIDBITS;
     if bits == 0 {
         return S_OK;
+    }
+    if !crate::user32::IsWindow(ctx, crate::user32::HWND::from_raw(hwnd)) {
+        return E_INVALID_WINDOW;
     }
     if bits & ETDT_DISABLE != 0 {
         with_dialog_texture(|on| on.remove(&hwnd));
@@ -245,6 +254,7 @@ pub fn EnableThemeDialogTexture(_ctx: &mut Context, hwnd: u32, dwFlags: u32) -> 
             "uxtheme",
             "EnableThemeDialogTexture: the on/off state is kept for IsThemeDialogTextureEnabled, but no visual-style texture is drawn behind the dialog"
         );
+        crate::user32::add_destroy_hook(window_destroyed);
         with_dialog_texture(|on| on.insert(hwnd));
     }
     S_OK
@@ -806,19 +816,22 @@ pub fn IsThemePartDefined(_ctx: &mut Context, hTheme: u32, iPartId: i32, iStateI
     false
 }
 
-/// GetThemeSysBool: classic-mode system boolean query (TMT_FLATMENUS -> FALSE; unknown ->
-/// STG_E_INVALIDPARAMETER).
-// provenance: wine-informed dlls/uxtheme/metric.c GetThemeSysBool
-// Wine: dlls/uxtheme/metric.c GetThemeSysBool
+/// GetThemeSysBool: the system's flat menu setting for TMT_FLATMENUS, last error 0; any other id
+/// is FALSE with STG_E_INVALIDPARAMETER. (No theme is ever open: `hTheme` can only be NULL, for
+/// which Microsoft documents the system's value.)
+// Sources: Microsoft, GetThemeSysBool; vssym32.h; last errors from a Wine run of the probe
+// uxtheme.c.
+// Wine: dlls/uxtheme/uxtheme.spec GetThemeSysBool (the export)
+// provenance: clean
 #[win32_derive::dllexport]
 pub fn GetThemeSysBool(_ctx: &mut Context, hTheme: u32, iBoolID: i32) -> bool {
     let _ = hTheme;
-    crate::kernel32::set_last_error(0);
-    if iBoolID == TMT_FLATMENUS {
+    if iBoolID != TMT_FLATMENUS {
+        crate::kernel32::set_last_error(STG_E_INVALIDPARAMETER);
         return false;
     }
-    crate::kernel32::set_last_error(STG_E_INVALIDPARAMETER);
-    false
+    crate::kernel32::set_last_error(0);
+    crate::user32::flat_menus()
 }
 
 /// GetThemeSysColor: returns the classic system color via `user32::GetSysColor`.
@@ -841,43 +854,30 @@ pub fn GetThemeSysColorBrush(ctx: &mut Context, hTheme: u32, iColorID: i32) -> u
     crate::gdi32::CreateSolidBrush(ctx, color).to_raw()
 }
 
-/// GetThemeSysFont: writes a classic UI `LOGFONTW` (92 bytes) for standard `TMT_*FONT` IDs.
-// provenance: wine-informed dlls/uxtheme/metric.c GetThemeSysFont
-// Wine: dlls/uxtheme/metric.c GetThemeSysFont
+/// GetThemeSysFont: the system's font of a TMT_*FONT id as a LOGFONTW: the one
+/// SPI_GETNONCLIENTMETRICS or SPI_GETICONTITLELOGFONT gives, a program's changes included.
+/// STG_E_INVALIDPARAMETER for another id, E_POINTER without a buffer (our choice). (No theme is
+/// ever open: `hTheme` can only be NULL, for which Microsoft documents the system's font.)
+// Sources: Microsoft, GetThemeSysFont; a Wine run of the probe uxtheme.c.
+// Wine: dlls/uxtheme/uxtheme.spec GetThemeSysFont (the export)
+// provenance: clean
 #[win32_derive::dllexport]
 pub fn GetThemeSysFont(ctx: &mut Context, hTheme: u32, iFontID: i32, plf: u32) -> u32 {
+    use crate::user32::SystemFont;
     let _ = hTheme;
     if plf == 0 {
         return E_POINTER;
     }
-    let weight: i32 = match iFontID {
-        TMT_CAPTIONFONT | TMT_SMALLCAPTIONFONT => 700, // FW_BOLD
-        TMT_MENUFONT | TMT_STATUSFONT | TMT_MSGBOXFONT | TMT_ICONTITLEFONT => 400, // FW_NORMAL
+    let font = match iFontID {
+        TMT_CAPTIONFONT => SystemFont::Caption,
+        TMT_SMALLCAPTIONFONT => SystemFont::SmallCaption,
+        TMT_MENUFONT => SystemFont::Menu,
+        TMT_STATUSFONT => SystemFont::Status,
+        TMT_MSGBOXFONT => SystemFont::MessageBox,
+        TMT_ICONTITLEFONT => SystemFont::IconTitle,
         _ => return STG_E_INVALIDPARAMETER,
     };
-    let mut lf = [0u8; 92];
-    let put_i32 = |buf: &mut [u8], off: usize, val: i32| {
-        if let Some(dst) = buf.get_mut(off..off.saturating_add(4)) {
-            for (d, s) in dst.iter_mut().zip(val.to_le_bytes()) {
-                *d = s;
-            }
-        }
-    };
-    put_i32(&mut lf, 0, -11); // lfHeight (8pt at 96 DPI)
-    put_i32(&mut lf, 16, weight); // lfWeight
-    if let Some(b) = lf.get_mut(23) {
-        *b = 1; // DEFAULT_CHARSET
-    }
-    let face: Vec<u16> = "MS Shell Dlg\0".encode_utf16().collect();
-    for (idx, unit) in face.iter().enumerate() {
-        let off = 28usize.saturating_add(idx.saturating_mul(2));
-        if let Some(dst) = lf.get_mut(off..off.saturating_add(2)) {
-            for (d, s) in dst.iter_mut().zip(unit.to_le_bytes()) {
-                *d = s;
-            }
-        }
-    }
-    if !crate::guest::write_user(&mut ctx.memory, plf, &lf) {
+    if !crate::user32::write_system_font(ctx, font, plf) {
         crate::guest::bad_pointer("GetThemeSysFont", plf);
         return E_INVALIDARG;
     }
@@ -947,3 +947,7 @@ mod tests;
 #[cfg(test)]
 #[path = "uxtheme_dialog_tests.rs"]
 mod tests_dialog;
+
+#[cfg(test)]
+#[path = "uxtheme_refused_window_tests.rs"]
+mod tests_refused_window;

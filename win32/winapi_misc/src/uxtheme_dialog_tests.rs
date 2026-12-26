@@ -38,11 +38,40 @@ const INVALID_FLAG_TESTS: [(u32, bool); 7] = [
     (!ETDT_VALIDBITS_ALL | ETDT_DISABLE, false),
 ];
 
-// Each test uses window handles of its own range: the settings are global.
-const FRESH: u32 = 0x7100_0000;
-const INVALID: u32 = 0x7200_0000;
-const PAIRS: u32 = 0x7300_0000;
-const MISC: u32 = 0x7400_0000;
+/// HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE).
+const NOT_A_WINDOW: u32 = 0x8007_0578;
+
+/// Runs `body` in a process of its own that can make windows.
+fn with_windows(name: &str, body: fn(&mut Context)) {
+    crate::test_util::in_own_process(name, || {
+        let mut ctx = crate::test_util::context_of(4 << 20);
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
+        crate::guest::write_bytes(&mut ctx.memory, 0x2_0000, b"STATIC\0");
+        body(&mut ctx);
+    });
+}
+
+/// A new window. (The Wine test does the same with a STATIC window and with dialogs.)
+fn window(ctx: &mut Context) -> u32 {
+    let hwnd = crate::user32::CreateWindowExA(
+        ctx,
+        0,
+        crate::Ptr::new(0x2_0000),
+        crate::Ptr::new(0x2_0000),
+        0,
+        0,
+        0,
+        <crate::user32::CW as crate::FromABIParam>::from_abi(100),
+        <crate::user32::CW as crate::FromABIParam>::from_abi(100),
+        crate::user32::HWND::from_raw(0),
+        0,
+        0,
+        crate::Ptr::new(0),
+    );
+    assert_ne!(hwnd.to_raw(), 0);
+    hwnd.to_raw()
+}
 
 #[test]
 fn flag_values_match_the_header() {
@@ -52,119 +81,172 @@ fn flag_values_match_the_header() {
 
 #[test]
 fn texture_is_off_by_default() {
-    let mut ctx = crate::test_util::context();
-    assert!(!IsThemeDialogTextureEnabled(&mut ctx, FRESH));
-    assert!(!IsThemeDialogTextureEnabled(&mut ctx, FRESH + 1));
+    with_windows(
+        concat!(module_path!(), "::texture_is_off_by_default"),
+        |ctx| {
+            let w = window(ctx);
+            assert!(!IsThemeDialogTextureEnabled(ctx, w));
+        },
+    );
 }
 
 #[test]
 fn enable_and_disable_return_s_ok_and_take_effect_at_once() {
-    let mut ctx = crate::test_util::context();
-    let w = MISC;
-    assert!(!IsThemeDialogTextureEnabled(&mut ctx, w));
-    assert_eq!(
-        EnableThemeDialogTexture(&mut ctx, w, ETDT_ENABLE | ETDT_USETABTEXTURE),
-        S_OK
+    with_windows(
+        concat!(
+            module_path!(),
+            "::enable_and_disable_return_s_ok_and_take_effect_at_once"
+        ),
+        |ctx| {
+            let w = window(ctx);
+            assert!(!IsThemeDialogTextureEnabled(ctx, w));
+            assert_eq!(
+                EnableThemeDialogTexture(ctx, w, ETDT_ENABLE | ETDT_USETABTEXTURE),
+                S_OK
+            );
+            assert!(IsThemeDialogTextureEnabled(ctx, w));
+            assert_eq!(EnableThemeDialogTexture(ctx, w, ETDT_DISABLE), S_OK);
+            assert!(!IsThemeDialogTextureEnabled(ctx, w));
+            assert_eq!(EnableThemeDialogTexture(ctx, w, ETDT_ENABLE), S_OK);
+            assert!(IsThemeDialogTextureEnabled(ctx, w));
+            assert_eq!(EnableThemeDialogTexture(ctx, w, ETDT_USETABTEXTURE), S_OK);
+            assert!(IsThemeDialogTextureEnabled(ctx, w));
+            assert_eq!(
+                EnableThemeDialogTexture(ctx, w, ETDT_ENABLE | ETDT_USEAEROWIZARDTABTEXTURE),
+                S_OK
+            );
+            assert!(IsThemeDialogTextureEnabled(ctx, w));
+            assert_eq!(EnableThemeDialogTexture(ctx, w, ETDT_DISABLE), S_OK);
+            assert!(!IsThemeDialogTextureEnabled(ctx, w));
+        },
     );
-    assert!(IsThemeDialogTextureEnabled(&mut ctx, w));
-    assert_eq!(EnableThemeDialogTexture(&mut ctx, w, ETDT_DISABLE), S_OK);
-    assert!(!IsThemeDialogTextureEnabled(&mut ctx, w));
-    assert_eq!(EnableThemeDialogTexture(&mut ctx, w, ETDT_ENABLE), S_OK);
-    assert!(IsThemeDialogTextureEnabled(&mut ctx, w));
-    assert_eq!(
-        EnableThemeDialogTexture(&mut ctx, w, ETDT_USETABTEXTURE),
-        S_OK
-    );
-    assert!(IsThemeDialogTextureEnabled(&mut ctx, w));
-    assert_eq!(
-        EnableThemeDialogTexture(&mut ctx, w, ETDT_ENABLE | ETDT_USEAEROWIZARDTABTEXTURE),
-        S_OK
-    );
-    assert!(IsThemeDialogTextureEnabled(&mut ctx, w));
-    assert_eq!(EnableThemeDialogTexture(&mut ctx, w, ETDT_DISABLE), S_OK);
-    assert!(!IsThemeDialogTextureEnabled(&mut ctx, w));
 }
 
 #[test]
 fn invalid_flags_on_a_fresh_window() {
-    let mut ctx = crate::test_util::context();
-    for (i, &(flag, enabled)) in INVALID_FLAG_TESTS.iter().enumerate() {
-        let w = INVALID + i as u32;
-        assert_eq!(
-            EnableThemeDialogTexture(&mut ctx, w, flag),
-            S_OK,
-            "{flag:#x}"
-        );
-        assert_eq!(
-            IsThemeDialogTextureEnabled(&mut ctx, w),
-            enabled,
-            "flag {flag:#x}"
-        );
-    }
+    with_windows(
+        concat!(module_path!(), "::invalid_flags_on_a_fresh_window"),
+        |ctx| {
+            for (flag, enabled) in INVALID_FLAG_TESTS {
+                let w = window(ctx);
+                assert_eq!(EnableThemeDialogTexture(ctx, w, flag), S_OK, "{flag:#x}");
+                assert_eq!(
+                    IsThemeDialogTextureEnabled(ctx, w),
+                    enabled,
+                    "flag {flag:#x}"
+                );
+            }
+        },
+    );
 }
 
 #[test]
 fn every_pair_of_flags() {
-    let mut ctx = crate::test_util::context();
-    for (i, &first) in FLAGS.iter().enumerate() {
-        for (j, &second) in FLAGS.iter().enumerate() {
-            let w = PAIRS + (i * FLAGS.len() + j) as u32;
-            assert_eq!(EnableThemeDialogTexture(&mut ctx, w, first), S_OK);
-            // Non-zero flags without ETDT_DISABLE turn the texture on.
-            let after_first = first & ETDT_DISABLE == 0 && first != 0;
-            assert_eq!(
-                IsThemeDialogTextureEnabled(&mut ctx, w),
-                after_first,
-                "{first:#x}"
-            );
-            assert_eq!(EnableThemeDialogTexture(&mut ctx, w, second), S_OK);
-            // Zero flags leave the previous setting; any others replace it.
-            let after_second = if second != 0 {
-                second & ETDT_DISABLE == 0
-            } else {
-                after_first
-            };
-            assert_eq!(
-                IsThemeDialogTextureEnabled(&mut ctx, w),
-                after_second,
-                "{first:#x} to {second:#x}"
-            );
+    with_windows(concat!(module_path!(), "::every_pair_of_flags"), |ctx| {
+        for first in FLAGS {
+            for second in FLAGS {
+                let w = window(ctx);
+                assert_eq!(EnableThemeDialogTexture(ctx, w, first), S_OK);
+                // Non-zero flags without ETDT_DISABLE turn the texture on.
+                let after_first = first & ETDT_DISABLE == 0 && first != 0;
+                assert_eq!(
+                    IsThemeDialogTextureEnabled(ctx, w),
+                    after_first,
+                    "{first:#x}"
+                );
+                assert_eq!(EnableThemeDialogTexture(ctx, w, second), S_OK);
+                // Zero flags leave the previous setting; any others replace it.
+                let after_second = if second != 0 {
+                    second & ETDT_DISABLE == 0
+                } else {
+                    after_first
+                };
+                assert_eq!(
+                    IsThemeDialogTextureEnabled(ctx, w),
+                    after_second,
+                    "{first:#x} to {second:#x}"
+                );
+            }
         }
-    }
+    });
 }
 
 #[test]
 fn flags_outside_the_valid_bits_leave_the_setting() {
-    let mut ctx = crate::test_util::context();
-    let w = MISC + 1;
-    assert_eq!(EnableThemeDialogTexture(&mut ctx, w, ETDT_ENABLETAB), S_OK);
-    assert_eq!(
-        EnableThemeDialogTexture(&mut ctx, w, !ETDT_VALIDBITS_ALL),
-        S_OK
+    with_windows(
+        concat!(
+            module_path!(),
+            "::flags_outside_the_valid_bits_leave_the_setting"
+        ),
+        |ctx| {
+            let w = window(ctx);
+            assert_eq!(EnableThemeDialogTexture(ctx, w, ETDT_ENABLETAB), S_OK);
+            assert_eq!(EnableThemeDialogTexture(ctx, w, !ETDT_VALIDBITS_ALL), S_OK);
+            assert!(IsThemeDialogTextureEnabled(ctx, w));
+            assert_eq!(
+                EnableThemeDialogTexture(ctx, w, !ETDT_VALIDBITS_ALL | ETDT_DISABLE),
+                S_OK
+            );
+            assert!(!IsThemeDialogTextureEnabled(ctx, w));
+        },
     );
-    assert!(IsThemeDialogTextureEnabled(&mut ctx, w));
-    assert_eq!(
-        EnableThemeDialogTexture(&mut ctx, w, !ETDT_VALIDBITS_ALL | ETDT_DISABLE),
-        S_OK
-    );
-    assert!(!IsThemeDialogTextureEnabled(&mut ctx, w));
 }
 
 #[test]
 fn windows_keep_separate_settings() {
-    let mut ctx = crate::test_util::context();
-    let (a, b) = (MISC + 2, MISC + 3);
-    assert_eq!(EnableThemeDialogTexture(&mut ctx, a, ETDT_ENABLETAB), S_OK);
-    assert!(IsThemeDialogTextureEnabled(&mut ctx, a));
-    assert!(!IsThemeDialogTextureEnabled(&mut ctx, b));
+    with_windows(
+        concat!(module_path!(), "::windows_keep_separate_settings"),
+        |ctx| {
+            let (a, b) = (window(ctx), window(ctx));
+            assert_eq!(EnableThemeDialogTexture(ctx, a, ETDT_ENABLETAB), S_OK);
+            assert!(IsThemeDialogTextureEnabled(ctx, a));
+            assert!(!IsThemeDialogTextureEnabled(ctx, b));
+        },
+    );
 }
 
+/// Wine run uxtheme.c ("NULL window", "no window"): flags that ask for a setting need a window;
+/// flags that ask for nothing are S_OK with any handle.
 #[test]
-fn null_window() {
-    let mut ctx = crate::test_util::context();
-    assert_eq!(
-        EnableThemeDialogTexture(&mut ctx, 0, ETDT_ENABLETAB),
-        E_HANDLE
+fn handles_that_are_no_window() {
+    with_windows(
+        concat!(module_path!(), "::handles_that_are_no_window"),
+        |ctx| {
+            for hwnd in [0, 0xdead_bee0] {
+                for flags in [ETDT_ENABLETAB, ETDT_DISABLE] {
+                    assert_eq!(
+                        EnableThemeDialogTexture(ctx, hwnd, flags),
+                        NOT_A_WINDOW,
+                        "{hwnd:#x} {flags:#x}"
+                    );
+                }
+                assert_eq!(EnableThemeDialogTexture(ctx, hwnd, 0), S_OK, "{hwnd:#x}");
+                assert!(!IsThemeDialogTextureEnabled(ctx, hwnd), "{hwnd:#x}");
+            }
+        },
     );
-    assert!(!IsThemeDialogTextureEnabled(&mut ctx, 0));
+}
+
+/// The setting is the window's and goes with it, so a later window that gets the same handle
+/// starts without one. Wine run uxtheme.c ("window", "destroyed", "destroyed window"): S_OK and
+/// enabled, then not enabled, and the handle is no window's.
+#[test]
+fn the_setting_goes_with_the_window() {
+    with_windows(
+        concat!(module_path!(), "::the_setting_goes_with_the_window"),
+        |ctx| {
+            let w = window(ctx);
+            assert_eq!(EnableThemeDialogTexture(ctx, w, ETDT_ENABLETAB), S_OK);
+            assert!(crate::user32::DestroyWindow(
+                ctx,
+                crate::user32::HWND::from_raw(w)
+            ));
+            assert!(!IsThemeDialogTextureEnabled(ctx, w));
+            assert_eq!(
+                EnableThemeDialogTexture(ctx, w, ETDT_ENABLETAB),
+                NOT_A_WINDOW
+            );
+            assert!(!with_dialog_texture(|on| on.contains(&w)));
+        },
+    );
 }

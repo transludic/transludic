@@ -13,6 +13,7 @@
 
 mod glsl;
 mod state;
+mod texels;
 
 use crate::Context;
 use crate::opengl32::render::Renderer;
@@ -236,6 +237,12 @@ thread_local! {
 /// Whether a core-profile context is current: opengl32's shared GL 1.1 entry points hand over.
 pub fn active() -> bool {
     ACTIVE.get()
+}
+
+/// Whether a texture of the internal format `ifmt` gets its levels here (state::no_format says it
+/// when not).
+pub(crate) fn has_format(ifmt: u32) -> bool {
+    state::es_format(state::sized(ifmt)).is_some()
 }
 
 /// Run `f` on the core state and the renderer.
@@ -884,6 +891,20 @@ pub mod shared {
         });
     }
 
+    /// `pixel_store`'s unpack state for two dimensions, the alignment first. (The core front has
+    /// no GL_UNPACK_SWAP_BYTES.)
+    pub fn unpack_store() -> (u32, crate::opengl32::unpack::Store) {
+        let [align, row_length, skip_rows, skip_pixels, ..] =
+            with(|c, _| c.unpack).map(|v| v.max(0) as u32);
+        let store = crate::opengl32::unpack::Store {
+            swap_bytes: false,
+            row_length,
+            skip_rows,
+            skip_pixels,
+        };
+        (align.max(1), store)
+    }
+
     pub fn draw_arrays(ctx: &Context, mode: u32, first: i32, count: i32, instances: i32) {
         with(|c, r| {
             if c.prepare(ctx, r) {
@@ -981,7 +1002,7 @@ pub mod shared {
                 return;
             };
             let Some((f, t, _, _)) = state::es_format(ifmt) else {
-                return warn_once(format!("texture format {ifmt:#x} not in WebGL2"));
+                return state::no_format(ifmt);
             };
             if level == 0 {
                 state::note_texture_size(w, h);
@@ -3377,3 +3398,5 @@ pub fn glPopDebugGroup(_ctx: &mut Context) {}
 
 #[cfg(test)]
 mod tests_choose_pixel_format;
+#[cfg(test)]
+mod tests_mipmap_formats;

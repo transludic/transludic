@@ -49,16 +49,6 @@ fn uxtheme_classic_mode_core_and_properties() {
     assert_eq!(GetThemeAppProperties(&mut ctx), 0x7);
     SetThemeAppProperties(&mut ctx, orig);
 
-    // EnableThemeDialogTexture / IsThemeDialogTextureEnabled
-    let hwnd = 0x4242;
-    assert_eq!(EnableThemeDialogTexture(&mut ctx, 0, 2), E_HANDLE);
-    assert!(!IsThemeDialogTextureEnabled(&mut ctx, 0));
-    assert!(!IsThemeDialogTextureEnabled(&mut ctx, hwnd));
-    assert_eq!(EnableThemeDialogTexture(&mut ctx, hwnd, 2 | 4), S_OK);
-    assert!(IsThemeDialogTextureEnabled(&mut ctx, hwnd));
-    assert_eq!(EnableThemeDialogTexture(&mut ctx, hwnd, 1), S_OK); // ETDT_DISABLE
-    assert!(!IsThemeDialogTextureEnabled(&mut ctx, hwnd));
-
     // BufferedPaintInit / UnInit
     assert_eq!(BufferedPaintInit(&mut ctx), S_OK);
     assert_eq!(BufferedPaintUnInit(&mut ctx), S_OK);
@@ -158,11 +148,6 @@ fn uxtheme_classic_mode_draw_query_and_sys_metrics() {
     assert_eq!(crate::kernel32::last_error(), 0);
 
     // Classic-mode system metric fallbacks work even with hTheme == NULL.
-    assert!(!GetThemeSysBool(&mut ctx, 0, TMT_FLATMENUS));
-    assert_eq!(crate::kernel32::last_error(), 0);
-    assert!(!GetThemeSysBool(&mut ctx, 0, 9999));
-    assert_eq!(crate::kernel32::last_error(), STG_E_INVALIDPARAMETER);
-
     let btn_face = GetThemeSysColor(&mut ctx, 0, 15); // COLOR_BTNFACE
     assert_eq!(btn_face, crate::user32::GetSysColor(&mut ctx, 15));
     let brush = GetThemeSysColorBrush(&mut ctx, 0, 15);
@@ -175,19 +160,114 @@ fn uxtheme_classic_mode_draw_query_and_sys_metrics() {
     let cx = GetThemeSysSize(&mut ctx, 0, 2); // SM_CXVSCROLL
     assert_eq!(cx, crate::user32::GetSystemMetrics(&mut ctx, 2));
 
-    assert_eq!(GetThemeSysFont(&mut ctx, 0, TMT_CAPTIONFONT, 0), E_POINTER);
-    assert_eq!(
-        GetThemeSysFont(&mut ctx, 0, 9999, 0x2400),
-        STG_E_INVALIDPARAMETER
-    );
-    assert_eq!(GetThemeSysFont(&mut ctx, 0, TMT_CAPTIONFONT, 0x2400), S_OK);
-    assert_eq!(ctx.memory.read::<i32>(0x2400), -11);
-    assert_eq!(ctx.memory.read::<i32>(0x2410), 700);
-    assert_eq!(
-        ctx.memory.read_wstr(0x241c).to_string_lossy(),
-        "MS Shell Dlg"
-    );
-
     assert_eq!(GetThemeSysInt(&mut ctx, 0, 1301, 0x2000), E_HANDLE);
     assert_eq!(GetThemeSysString(&mut ctx, 0, 1401, 0x2000, 32), E_HANDLE);
+}
+
+const OUT: u32 = 0x2000;
+
+/// Runs `body` in a process of its own: the system parameters are global.
+fn with_system(name: &str, body: fn(&mut Context)) {
+    crate::test_util::in_own_process(name, || {
+        crate::kernel32::init_state(0, 0..0);
+        body(&mut crate::test_util::context());
+    });
+}
+
+/// Microsoft, GetThemeSysBool: with a NULL theme the system's value. vssym32.h: TMT_FLATMENUS is
+/// 1001. Wine run uxtheme.c ("flat 0", "flat 1"): the values and last errors, 1002's included.
+#[test]
+fn flat_menus_are_the_systems() {
+    with_system(
+        concat!(module_path!(), "::flat_menus_are_the_systems"),
+        |ctx| {
+            const SPI_SETFLATMENU: u32 = 0x1023;
+            assert_eq!(TMT_FLATMENUS, 1001);
+            for on in [true, false] {
+                assert!(crate::user32::SystemParametersInfoW(
+                    ctx,
+                    SPI_SETFLATMENU,
+                    0,
+                    u32::from(on),
+                    0
+                ));
+                crate::kernel32::set_last_error(5);
+                assert_eq!(GetThemeSysBool(ctx, 0, 1001), on);
+                assert_eq!(crate::kernel32::last_error(), 0);
+                assert!(!GetThemeSysBool(ctx, 0, 1002));
+                assert_eq!(crate::kernel32::last_error(), STG_E_INVALIDPARAMETER);
+            }
+        },
+    );
+}
+
+/// The six fonts GetThemeSysFont and SystemParametersInfoW give, by id: the caption, small
+/// caption, menu, status and message fonts of NONCLIENTMETRICSW, then the icon title font.
+fn fonts(ctx: &mut Context) -> Vec<([u8; 92], [u8; 92])> {
+    const NCM: u32 = 0x2800;
+    const SIZE: u32 = 500;
+    let mut all = Vec::new();
+    for (id, at) in (801..).zip([24, 124, 224, 316, 408, 0]) {
+        ctx.memory.write::<[u8; 92]>(OUT, [0xcc; 92]);
+        assert_eq!(GetThemeSysFont(ctx, 0, id, OUT), S_OK, "{id}");
+        let theme = ctx.memory.read(OUT);
+        ctx.memory.write::<u32>(NCM, SIZE);
+        let (action, param) = if at == 0 { (31, 92) } else { (41, SIZE) };
+        assert!(crate::user32::SystemParametersInfoW(
+            ctx, action, param, NCM, 0
+        ));
+        all.push((theme, ctx.memory.read(NCM + at)));
+    }
+    all
+}
+
+/// Microsoft, GetThemeSysFont: with a NULL theme the system's font. Wine run uxtheme.c: the
+/// fonts SPI_GETNONCLIENTMETRICS and SPI_GETICONTITLELOGFONT give, also after a program has
+/// changed them.
+#[test]
+fn system_fonts_are_the_systems() {
+    with_system(
+        concat!(module_path!(), "::system_fonts_are_the_systems"),
+        |ctx| {
+            const NEW: u32 = 0x2800;
+            for (id, (theme, system)) in (801..).zip(fonts(ctx)) {
+                assert_eq!(theme, system, "{id}");
+            }
+            // Every font another height: -21 for the caption font to -26 for the icon titles.
+            ctx.memory.write::<u32>(NEW, 500);
+            assert!(crate::user32::SystemParametersInfoW(ctx, 41, 500, NEW, 0));
+            for (height, at) in (21..).zip([24, 124, 224, 316, 408]) {
+                ctx.memory.write::<i32>(NEW + at, -height);
+            }
+            assert!(crate::user32::SystemParametersInfoW(ctx, 42, 500, NEW, 0));
+            assert!(crate::user32::SystemParametersInfoW(ctx, 31, 92, NEW, 0));
+            ctx.memory.write::<i32>(NEW, -26);
+            assert!(crate::user32::SystemParametersInfoW(ctx, 34, 92, NEW, 0));
+            for (height, (theme, system)) in (21i32..).zip(fonts(ctx)) {
+                assert_eq!(theme[..4], (-height).to_le_bytes());
+                assert_eq!(theme, system, "{height}");
+            }
+        },
+    );
+}
+
+/// Wine run uxtheme.c: ids 800 and 807 to 811 are STG_E_INVALIDPARAMETER, nothing written. A NULL
+/// buffer is E_POINTER (our choice: Wine's crashes).
+#[test]
+fn ids_that_are_no_system_font() {
+    with_system(
+        concat!(module_path!(), "::ids_that_are_no_system_font"),
+        |ctx| {
+            ctx.memory.write::<u32>(OUT, 0xcccc_cccc);
+            for id in [800, 807, 811, 9999] {
+                assert_eq!(
+                    GetThemeSysFont(ctx, 0, id, OUT),
+                    STG_E_INVALIDPARAMETER,
+                    "{id}"
+                );
+            }
+            assert_eq!(ctx.memory.read::<u32>(OUT), 0xcccc_cccc);
+            assert_eq!(GetThemeSysFont(ctx, 0, TMT_CAPTIONFONT, 0), E_POINTER);
+        },
+    );
 }

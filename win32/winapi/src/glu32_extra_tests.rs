@@ -3,6 +3,7 @@ use super::*;
 const GL_PROJECTION: u32 = 0x1701;
 const GL_PROJECTION_MATRIX: u32 = 0x0BA7;
 const GL_TEXTURE_2D: u32 = 0x0DE1;
+const GL_RGBA: u32 = 0x1908;
 
 fn write_f64_slice(ctx: &mut Context, addr: u32, vals: &[f64]) {
     let mut bytes = Vec::with_capacity(vals.len() * 8);
@@ -178,6 +179,114 @@ fn glu_ortho2d_quadric_setters_error_string_and_mipmaps() {
                 ),
                 GLU_INVALID_ENUM
             );
+        },
+    );
+}
+
+const MODEL: u32 = 0x1_0000;
+const PROJECTION: u32 = 0x1_0100;
+const VIEWPORT: u32 = 0x1_0200;
+const OBJECT: u32 = 0x1_0300;
+
+/// gluUnProject of the point (75, 50, 0.5) of a 100x100 window (normalized (0.5, 0, 0)) through
+/// a diagonal matrix.
+fn unproject_diagonal(ctx: &mut Context, diagonal: [f64; 4]) -> Option<[f64; 3]> {
+    let mut projection = [0.0; 16];
+    let mut model = [0.0; 16];
+    for (i, d) in diagonal.into_iter().enumerate() {
+        projection[5 * i] = d;
+        model[5 * i] = 1.0;
+    }
+    write_f64_slice(ctx, MODEL, &model);
+    write_f64_slice(ctx, PROJECTION, &projection);
+    ctx.memory.write::<[i32; 4]>(VIEWPORT, [0, 0, 100, 100]);
+    let (x, y, z) = (OBJECT, OBJECT + 8, OBJECT + 16);
+    let found = gluUnProject(ctx, 75.0, 50.0, 0.5, MODEL, PROJECTION, VIEWPORT, x, y, z);
+    (found == 1).then(|| [x, y, z].map(|a| ctx.memory.read::<f64>(a)))
+}
+
+/// GLU 1.3 specification, gluUnProject: it fails when the matrix can't be inverted. Small
+/// entries can be: the values are the arithmetic of the definition. (75 of 100 is 0.5 of the
+/// range -1..1.)
+#[test]
+fn unproject_fails_only_for_a_singular_matrix() {
+    let mut ctx = crate::test_util::context_of(0x4_0000);
+    let near = |got: Option<[f64; 3]>, x: f64| {
+        let [gx, gy, gz] = got.expect("invertible");
+        assert!((gx / x - 1.0).abs() < 1e-9, "{gx}, expected {x}");
+        assert_eq!([gy, gz], [0.0, 0.0]);
+    };
+    near(
+        unproject_diagonal(&mut ctx, [1e-20, 1e-20, 1.0, 1.0]),
+        0.5e20,
+    );
+    // The same matrix times 1e-30: the point doesn't change, for w is scaled as well.
+    near(
+        unproject_diagonal(&mut ctx, [1e-50, 1e-50, 1e-30, 1e-30]),
+        0.5e20,
+    );
+    assert_eq!(unproject_diagonal(&mut ctx, [1.0, 0.0, 1.0, 1.0]), None);
+    // Wine run gluimage.c: nor is a viewport without a width a failure.
+    unproject_diagonal(&mut ctx, [1.0; 4]).unwrap();
+    ctx.memory.write::<[i32; 4]>(VIEWPORT, [0, 0, 0, 100]);
+    let (x, y, z) = (OBJECT, OBJECT + 8, OBJECT + 16);
+    let found = gluUnProject(
+        &mut ctx, 75.0, 50.0, 0.5, MODEL, PROJECTION, VIEWPORT, x, y, z,
+    );
+    assert_eq!(found, 1);
+}
+
+/// gluBuild2DMipmaps of a 4x4 image, or of another size, with a current GL context.
+fn build_status(ctx: &mut Context, w: i32, h: i32, format: u32, ty: u32) -> i32 {
+    const IMAGE: u32 = 0x4000;
+    gluBuild2DMipmaps(ctx, GL_TEXTURE_2D, 4, w, h, format, ty, IMAGE)
+}
+
+/// The formats gluBuild2DMipmaps takes are those the Khronos man page lists; an unknown format
+/// or type is GLU_INVALID_ENUM, also when the size is bad as well, and a packed type with another
+/// format than its own GLU_INVALID_VALUE (Wine run gluimage.c).
+#[test]
+fn mipmap_formats_and_types() {
+    crate::test_util::in_own_process(
+        concat!(module_path!(), "::mipmap_formats_and_types"),
+        || {
+            const GL_UNSIGNED_BYTE_3_3_2: u32 = 0x8032;
+            let _g = crate::gl::exports::TEST_SERIAL
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut ctx = crate::test_util::context_of(0x4_0000);
+            let ctx = &mut ctx;
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x1_0000, 0x2_0000);
+            crate::gl::exports::fresh();
+            crate::gl::make_current(true);
+
+            // GL_COLOR_INDEX, GL_DEPTH_COMPONENT, GL_RED .. GL_LUMINANCE_ALPHA, GL_BGR, GL_BGRA.
+            for format in [0x1900, 0x1902]
+                .into_iter()
+                .chain(0x1903..=0x190a)
+                .chain([0x80e0, 0x80e1])
+            {
+                let status = build_status(ctx, 4, 4, format, GL_UNSIGNED_BYTE);
+                assert_eq!(status, 0, "{format:#x}");
+            }
+            for (format, ty, error) in [
+                (0xdead, GL_UNSIGNED_BYTE, GLU_INVALID_ENUM),
+                (GL_RGBA, 0xdead, GLU_INVALID_ENUM),
+                (0xdead, GL_UNSIGNED_BYTE_3_3_2, GLU_INVALID_ENUM),
+                (GL_RGBA, GL_UNSIGNED_BYTE_3_3_2, GLU_INVALID_VALUE),
+                (0x80e0, GL_UNSIGNED_BYTE_3_3_2, GLU_INVALID_VALUE), // GL_BGR
+                (0x1902, GL_UNSIGNED_BYTE_3_3_2, GLU_INVALID_VALUE), // GL_DEPTH_COMPONENT
+                (0x1900, 0x8367, GLU_INVALID_VALUE), // GL_COLOR_INDEX of 8_8_8_8_REV
+            ] {
+                for h in [4, 0, -1] {
+                    let status = build_status(ctx, 4, h, format, ty);
+                    assert_eq!(status, error, "{format:#x}/{ty:#x} 4x{h}");
+                }
+            }
+            let status = build_status(ctx, 4, -1, GL_RGBA, GL_UNSIGNED_BYTE);
+            assert_eq!(status, GLU_INVALID_VALUE);
+            crate::gl::make_current(false);
         },
     );
 }

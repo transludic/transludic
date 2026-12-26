@@ -885,9 +885,12 @@ pub fn SHGetKnownFolderPath(
 // Each reports the call and returns its failure value, or succeeds silently where doing
 // nothing is right.
 
-/// Shared implementation of `ExtractIconExA`/`ExtractIconExW`.
+/// ExtractIconExA and ExtractIconExW. The file is looked for as SearchPath does; one that isn't
+/// there is UINT_MAX (ERROR_FILE_NOT_FOUND), a directory has no icons (ERROR_PATH_NOT_FOUND):
+/// Wine run extracticon.c. A file stands for one icon, the application icon, as its resources
+/// aren't read; it counts once with both arrays too (our choice: Wine counts 2).
+// Microsoft: ExtractIconExW, "Return value"
 // provenance: wine-informed dlls/shell32/iconcache.c ExtractIconExW
-// Wine: dlls/shell32/iconcache.c ExtractIconExW -> user32 PrivateExtractIconExW
 fn extract_icon_ex(
     ctx: &mut Context,
     path: &str,
@@ -899,47 +902,66 @@ fn extract_icon_ex(
     if path.is_empty() {
         return 0;
     }
-    let host_path = crate::kernel32::resolve_path(path);
-    if !host::fs::exists(&host_path) {
-        return u32::MAX;
+    let arrays = [phicon_large, phicon_small];
+    let count_only = arrays == [0, 0];
+    if n_icons != 0 {
+        for array in arrays.into_iter().filter(|&a| a != 0) {
+            if !crate::guest::write_user(&mut ctx.memory, array, &0u32.to_le_bytes()) {
+                crate::guest::bad_pointer("ExtractIconEx", array);
+                return 0;
+            }
+        }
     }
-    if n_icon_index == -1 && phicon_large == 0 && phicon_small == 0 {
+    let Some(found) = crate::kernel32::search_path(None, path, None) else {
+        crate::kernel32::set_last_error(2); // ERROR_FILE_NOT_FOUND
+        return u32::MAX;
+    };
+    if is_directory(&found) {
+        crate::kernel32::set_last_error(3); // ERROR_PATH_NOT_FOUND
+        return 0;
+    }
+    if n_icon_index == -1 && count_only {
         crate::faked::faked!(
             "shell32",
             "ExtractIconEx(-1): reports 1 stand-in icon for existing file without parsing PE icon resources"
         );
         return 1;
     }
-    if n_icons == 0 || (phicon_large == 0 && phicon_small == 0) {
+    if n_icons == 0 || count_only {
         return 0;
     }
     if n_icon_index > 0 {
+        crate::faked::faked!(
+            "shell32",
+            "ExtractIconEx: no icon for an index above 0 (the file's icon resources aren't read)"
+        );
         return 0;
+    }
+    if n_icons > 1 {
+        crate::faked::faked!(
+            "shell32",
+            "ExtractIconEx: one icon for nIcons above 1 (the file's icon resources aren't read)"
+        );
     }
     crate::faked::faked!(
         "shell32",
         "ExtractIconEx: returns stand-in application icon handle for existing file"
     );
     let icon = crate::user32::LoadIconA(ctx, 0, crate::Ptr::new(32512));
-    let mut written = 0u32;
-    if phicon_large != 0 {
-        if !crate::guest::write_user(&mut ctx.memory, phicon_large, &icon.to_le_bytes()) {
-            crate::guest::bad_pointer("ExtractIconEx", phicon_large);
-            return 0;
-        }
-        written = 1;
+    for array in arrays.into_iter().filter(|&a| a != 0) {
+        crate::guest::write_user(&mut ctx.memory, array, &icon.to_le_bytes());
     }
-    if phicon_small != 0 {
-        if !crate::guest::write_user(&mut ctx.memory, phicon_small, &icon.to_le_bytes()) {
-            crate::guest::bad_pointer("ExtractIconEx", phicon_small);
-            return 0;
-        }
-        written = 1;
-    }
-    written
+    1
+}
+
+/// Whether a guest path names a directory.
+fn is_directory(path: &str) -> bool {
+    let attributes = crate::kernel32::file_attributes(path);
+    attributes != u32::MAX && attributes & 0x10 != 0 // FILE_ATTRIBUTE_DIRECTORY
 }
 
 /// ExtractIconExW: extracts large and/or small icons from an executable, DLL, or icon file.
+// Source: Wine run extracticon.c; Microsoft, ExtractIconExW.
 // provenance: wine-informed dlls/shell32/iconcache.c ExtractIconExW
 // Wine: dlls/shell32/iconcache.c ExtractIconExW
 #[win32_derive::dllexport]
@@ -962,6 +984,7 @@ pub fn ExtractIconExW(
 }
 
 /// ExtractIconExA: ANSI counterpart to `ExtractIconExW`.
+// Source: Wine run extracticon.c; Microsoft, ExtractIconExW.
 // provenance: wine-informed dlls/shell32/iconcache.c ExtractIconExA
 // Wine: dlls/shell32/iconcache.c ExtractIconExA
 #[win32_derive::dllexport]
@@ -983,9 +1006,48 @@ pub fn ExtractIconExA(
     extract_icon_ex(ctx, &path, nIconIndex, phiconLarge, phiconSmall, nIcons)
 }
 
-/// Shared implementation of `FindExecutableA`/`FindExecutableW`.
+/// Where FindExecutable's file is, in full. A name with a directory is looked for there and nowhere
+/// else (a relative one from `base`), any other in `base`, the system and Windows directories and
+/// PATH's; the program's own directory isn't searched. A name without an extension is tried with
+/// .pif, .com, .exe, .bat, .lnk and .cmd in each directory in turn, and as it is only when no
+/// directory has any of those.
+// Source: Wine runs shell32_find_executable.c (shell32/testdata/find_executable.wine.txt), shellfind.c,
+// shellfind2.c and shellfind3.c (Microsoft names no order)
+fn locate_program(name: &str, base: &str) -> Option<String> {
+    let inside = |dir: &str| format!("{}\\{name}", dir.trim_end_matches(['\\', '/']));
+    let is_rooted = name.starts_with(['\\', '/']) || name.as_bytes().get(1) == Some(&b':');
+    let places: Vec<String> = if is_rooted {
+        vec![name.to_string()]
+    } else if name.contains(['\\', '/']) {
+        vec![inside(base)]
+    } else {
+        std::iter::once(inside(base))
+            .chain(
+                crate::kernel32::system_search_path()
+                    .iter()
+                    .map(|dir| inside(dir)),
+            )
+            .collect()
+    };
+    let first_with = |extensions: &[&str]| {
+        places.iter().find_map(|place| {
+            extensions.iter().find_map(|ext| {
+                let candidate = crate::kernel32::full_path(&format!("{place}{ext}"));
+                (crate::kernel32::file_attributes(&candidate) != u32::MAX).then_some(candidate)
+            })
+        })
+    };
+    let last = name.rsplit(['\\', '/']).next().unwrap_or(name);
+    if last.is_empty() || last.contains('.') {
+        return first_with(&[""]);
+    }
+    first_with(&[".pif", ".com", ".exe", ".bat", ".lnk", ".cmd"]).or_else(|| first_with(&[""]))
+}
+
+/// FindExecutableA and FindExecutableW: the full path of a program, or SE_ERR_NOASSOC for a file
+/// of another type or a directory.
+// Source: Wine test dlls/shell32/tests/shlexec.c test_find_executable; Wine run shellfind.c
 // provenance: wine-informed dlls/shell32/shlexec.c FindExecutableW
-// Wine: dlls/shell32/shlexec.c FindExecutableA, FindExecutableW
 fn find_executable(
     ctx: &mut Context,
     file: Option<String>,
@@ -1000,31 +1062,26 @@ fn find_executable(
     if lp_result != 0 {
         write_fixed_str(&mut ctx.memory, lp_result, 260, "", wide);
     }
-    let Some(file) = file else {
+    let Some(file) = file.filter(|f| !f.is_empty() && lp_result != 0) else {
         return SE_ERR_FNF;
     };
-    if file.is_empty() || lp_result == 0 {
+    // The directory given stands in for the current one if it is there.
+    let base = dir
+        .filter(|d| !d.is_empty() && is_directory(d))
+        .unwrap_or_else(|| ".".to_string());
+    let Some(found) = locate_program(&file, &base) else {
         return SE_ERR_FNF;
-    }
-    let combined = if file.contains(':') || file.starts_with(['\\', '/']) {
-        file
-    } else if let Some(d) = dir.filter(|s| !s.is_empty()) {
-        format!("{}\\{file}", d.trim_end_matches(['\\', '/']))
-    } else {
-        file
     };
-    let host_path = crate::kernel32::resolve_path(&combined);
-    if !host::fs::exists(&host_path) || host::fs::is_dir(&host_path) {
-        return SE_ERR_FNF;
+    if is_directory(&found) {
+        return SE_ERR_NOASSOC;
     }
-    let is_exe = combined.rsplit_once('.').is_some_and(|(_, ext)| {
-        matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "exe" | "com" | "bat" | "cmd" | "pif" | "scr"
-        )
+    let is_program = found.rsplit_once('.').is_some_and(|(_, ext)| {
+        ["exe", "com", "bat", "cmd", "pif", "scr"]
+            .iter()
+            .any(|program| ext.eq_ignore_ascii_case(program))
     });
-    if is_exe {
-        write_fixed_str(&mut ctx.memory, lp_result, 260, &combined, wide);
+    if is_program {
+        write_fixed_str(&mut ctx.memory, lp_result, 260, &found, wide);
         return SUCCESS_HINSTANCE;
     }
     crate::faked::faked!(
@@ -1035,6 +1092,7 @@ fn find_executable(
 }
 
 /// FindExecutableA: resolves the executable associated with `lpFile`.
+// Source: Wine test dlls/shell32/tests/shlexec.c test_find_executable; Wine run shellfind.c.
 // provenance: wine-informed dlls/shell32/shlexec.c FindExecutableA
 // Wine: dlls/shell32/shlexec.c FindExecutableA
 #[win32_derive::dllexport]
@@ -1057,6 +1115,7 @@ pub fn FindExecutableA(ctx: &mut Context, lpFile: u32, lpDirectory: u32, lpResul
 }
 
 /// FindExecutableW: wide counterpart to `FindExecutableA`.
+// Source: Wine test dlls/shell32/tests/shlexec.c test_find_executable; Wine run shellfind.c.
 // provenance: wine-informed dlls/shell32/shlexec.c FindExecutableW
 // Wine: dlls/shell32/shlexec.c FindExecutableW
 #[win32_derive::dllexport]
@@ -1109,9 +1168,56 @@ pub fn SHGetMalloc(ctx: &mut Context, ppMalloc: u32) -> u32 {
     crate::ole32::CoGetMalloc(ctx, 1 /* MEMCTX_TASK */, ppMalloc)
 }
 
-/// SHGetSpecialFolderLocation: returns a `CoTaskMemAlloc`-allocated `ITEMIDLIST` for `nFolder`.
+/// The item list of a folder that isn't part of the file system: its GUID's item, for the control
+/// panel and the printers after My Computer's. None for any other CSIDL.
+///
+/// An item is its size (20), a type, a zero byte and the GUID; an empty item ends the list (Wine
+/// run shellfind2.c). The types are PT_GUID and PT_SHELLEXT of Wine test
+/// dlls/shell32/tests/shellpath.c (test_PidlTypes), the GUIDs the CLSID_* of include/shlguid.h.
+fn virtual_item_list(csidl: u32) -> Option<Vec<u8>> {
+    const PT_GUID: u8 = 0x1f;
+    const PT_SHELLEXT: u8 = 0x2e;
+    const MY_COMPUTER: (u8, u128) = (PT_GUID, 0x20d04fe0_3aea_1069_a2d8_08002b30309d);
+    let internet = (PT_GUID, 0x871c5380_42a0_1069_a2ea_08002b30309d);
+    let control_panel = (PT_SHELLEXT, 0x21ec2020_3aea_1069_a2dd_08002b30309d);
+    let printers = (PT_SHELLEXT, 0x2227a280_3aea_1069_a2de_08002b30309d);
+    let recycle_bin = (PT_GUID, 0x645ff040_5081_101b_9f08_00aa002f954e);
+    let network = (PT_GUID, 0x208d2c60_3aea_1069_a2d7_08002b30309d);
+    let items = match csidl {
+        0x01 => vec![internet],                   // CSIDL_INTERNET
+        0x03 => vec![MY_COMPUTER, control_panel], // CSIDL_CONTROLS
+        0x04 => vec![MY_COMPUTER, printers],      // CSIDL_PRINTERS
+        0x0a => vec![recycle_bin],                // CSIDL_BITBUCKET
+        0x11 => vec![MY_COMPUTER],                // CSIDL_DRIVES
+        0x12 => vec![network],                    // CSIDL_NETWORK
+        _ => return None,
+    };
+    let mut list = Vec::new();
+    for (kind, guid) in items {
+        list.extend_from_slice(&[20, 0, kind, 0]);
+        // In memory a GUID's first three groups are little-endian.
+        list.extend_from_slice(&((guid >> 96) as u32).to_le_bytes());
+        list.extend_from_slice(&((guid >> 80) as u16).to_le_bytes());
+        list.extend_from_slice(&((guid >> 64) as u16).to_le_bytes());
+        list.extend_from_slice(&(guid as u64).to_be_bytes());
+    }
+    list.extend_from_slice(&[0, 0]);
+    Some(list)
+}
+
+/// Whether the item list at `pidl` is one that `virtual_item_list` makes.
+fn is_virtual_item_list(mem: &runtime::Memory, pidl: u32) -> bool {
+    [0x01, 0x03, 0x04, 0x0a, 0x11, 0x12]
+        .into_iter()
+        .filter_map(virtual_item_list)
+        .any(|list| crate::guest::user_bytes(mem, pidl, list.len()) == Some(&list[..]))
+}
+
+/// SHGetSpecialFolderLocation: the folder's item list, freed with CoTaskMemFree. A folder that is
+/// no directory (My Computer, the recycle bin, ...) has one too; CSIDL_ALTSTARTUP,
+/// CSIDL_COMMON_ALTSTARTUP and CSIDL_RESOURCES_LOCALIZED are E_FAIL (Wine run shellfind.c).
+// Wine: dlls/shell32/tests/shellpath.c requiredShellValues, test_PidlTypes, test_GUIDs
 // provenance: wine-informed dlls/shell32/shellpath.c SHGetSpecialFolderLocation
-// Wine: dlls/shell32/shellpath.c SHGetSpecialFolderLocation
 #[win32_derive::dllexport]
 pub fn SHGetSpecialFolderLocation(
     ctx: &mut Context,
@@ -1128,38 +1234,31 @@ pub fn SHGetSpecialFolderLocation(
         return E_INVALIDARG;
     }
     let csidl = nFolder as u32;
-    let folder = match csidl_folder(csidl & 0xff) {
-        Some(f) => f,
-        None => return E_INVALIDARG,
-    };
-    let mut pidl_bytes: Vec<u8> = Vec::new();
-    match folder {
-        Folder::Path(path) => {
+    let pidl_bytes = match virtual_item_list(csidl & 0xff) {
+        Some(list) => list,
+        None => {
+            let path = match csidl_folder(csidl & 0xff) {
+                Some(Folder::Path(path)) => path,
+                Some(Folder::Virtual) => return 0x8000_4005, // E_FAIL
+                None => return E_INVALIDARG,
+            };
             if csidl & 0x8000 != 0 {
                 create_dirs(&path);
             }
-            let path_bytes = path.as_bytes();
-            let Some(item_cb) = u16::try_from(
-                2usize
-                    .saturating_add(PIDL_MAGIC.len())
-                    .saturating_add(path_bytes.len()),
-            )
-            .ok() else {
+            let item_cb = path
+                .len()
+                .saturating_add(PIDL_MAGIC.len())
+                .saturating_add(2);
+            let Ok(item_cb) = u16::try_from(item_cb) else {
                 return E_INVALIDARG;
             };
-            pidl_bytes.extend_from_slice(&item_cb.to_le_bytes());
-            pidl_bytes.extend_from_slice(PIDL_MAGIC);
-            pidl_bytes.extend_from_slice(path_bytes);
-            pidl_bytes.extend_from_slice(&0u16.to_le_bytes()); // terminator
+            let mut list = item_cb.to_le_bytes().to_vec();
+            list.extend_from_slice(PIDL_MAGIC);
+            list.extend_from_slice(path.as_bytes());
+            list.extend_from_slice(&[0, 0]); // terminator
+            list
         }
-        Folder::Virtual => {
-            // Virtual folder with no file-system path: tagged empty item + terminator.
-            let item_cb: u16 = 6;
-            pidl_bytes.extend_from_slice(&item_cb.to_le_bytes());
-            pidl_bytes.extend_from_slice(b"THSV");
-            pidl_bytes.extend_from_slice(&0u16.to_le_bytes());
-        }
-    }
+    };
     let Ok(alloc_len) = u32::try_from(pidl_bytes.len()) else {
         return E_OUTOFMEMORY;
     };
@@ -1216,8 +1315,9 @@ fn sh_get_path_from_id_list(ctx: &mut Context, pidl: u32, psz_path: u32, wide: b
         }
         return false;
     }
-    if item.get(2..6) == Some(b"THSV".as_slice()) {
-        // Virtual folder has no filesystem path.
+    if is_virtual_item_list(&ctx.memory, pidl) {
+        // Microsoft, SHGetPathFromIDList: FALSE for a location outside the file system. (Wine run
+        // shellfind.c: Wine gives "::{guid}" and TRUE for CSIDL_INTERNET and CSIDL_NETWORK.)
         return false;
     }
     crate::faked::faked!(
@@ -1228,6 +1328,7 @@ fn sh_get_path_from_id_list(ctx: &mut Context, pidl: u32, psz_path: u32, wide: b
 }
 
 /// SHGetPathFromIDListA: converts an `ITEMIDLIST` to an ANSI file-system path.
+// Source: Microsoft, SHGetPathFromIDList (FALSE outside the file system).
 // provenance: wine-informed dlls/shell32/pidl.c SHGetPathFromIDListA
 // Wine: dlls/shell32/pidl.c SHGetPathFromIDListA
 #[win32_derive::dllexport]
@@ -1236,6 +1337,7 @@ pub fn SHGetPathFromIDListA(ctx: &mut Context, pidl: u32, pszPath: u32) -> bool 
 }
 
 /// SHGetPathFromIDListW: converts an `ITEMIDLIST` to a UTF-16 file-system path.
+// Source: Microsoft, SHGetPathFromIDList (FALSE outside the file system).
 // provenance: wine-informed dlls/shell32/pidl.c SHGetPathFromIDListW
 // Wine: dlls/shell32/pidl.c SHGetPathFromIDListW
 #[win32_derive::dllexport]
@@ -1399,6 +1501,10 @@ mod csidl_tests;
 #[cfg(test)]
 #[path = "shell32_extra_tests.rs"]
 mod extra_tests;
+
+#[cfg(test)]
+#[path = "shell32_program_search_tests.rs"]
+mod program_search_tests;
 
 #[cfg(test)]
 mod folder_tests {

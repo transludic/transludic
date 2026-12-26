@@ -191,3 +191,169 @@ fn flush_view_writes_back_writable_file_view_and_validates_ranges() {
         },
     );
 }
+
+const PATH: u32 = 0x2_0000;
+const BUF: u32 = 0x2_1000;
+const COUNT: u32 = 0x2_2000;
+const READ: u32 = 0x8000_0000; // GENERIC_READ
+const READ_WRITE: u32 = 0xc000_0000; // GENERIC_READ | GENERIC_WRITE
+
+/// A guest with `content` in C:\TEMP\mapped.bin. The host's path of that file, and of the
+/// directory to remove at the end.
+fn guest_with_file(content: &[u8]) -> (runtime::Context, std::path::PathBuf, std::path::PathBuf) {
+    let mut ctx = context();
+    ctx.memory = runtime::Memory::leak_new(0x40_0000);
+    ctx.memory.null_page = true;
+    let dir = super::test_tmpdir::fresh_dir("winapi-flushview");
+    std::fs::create_dir_all(dir.join("TEMP")).unwrap();
+    crate::kernel32::init_state(0, 0..0);
+    {
+        let mut m = crate::kernel32::mappings();
+        m.set_limit(0x40_0000);
+        m.reserve_at("null".into(), 0, 0x1_0000);
+    }
+    let host = dir.join("TEMP").join("mapped.bin");
+    std::fs::write(&host, content).unwrap();
+    write_cstr(&mut ctx.memory, PATH, "C:\\TEMP\\mapped.bin");
+    (ctx, host, dir)
+}
+
+fn open(ctx: &mut runtime::Context, access: u32) -> HANDLE {
+    let h = CreateFileA(
+        ctx,
+        Ptr::new(PATH),
+        access,
+        3, // FILE_SHARE_READ | FILE_SHARE_WRITE
+        Ptr::new(0),
+        Ok(CreationDisposition::OPEN_EXISTING),
+        0x80,
+        0,
+    );
+    assert_ne!(h.to_raw(), u32::MAX);
+    h
+}
+
+fn poke(ctx: &mut runtime::Context, addr: u32, bytes: &[u8]) {
+    assert!(crate::guest::write_bytes(&mut ctx.memory, addr, bytes));
+}
+
+/// Wine run flushtail.c: a view of a whole 31-byte file, bytes 3 and 40 changed, flushed with 0
+/// and with 0x1000 bytes: the file stays 31 bytes long and has only the first change. The view
+/// here is made with 0x1000 bytes to map, the review's case (Wine run flushview.c: Wine refuses
+/// a view larger than the mapping, ours makes it).
+#[test]
+fn flush_never_extends_the_file() {
+    in_own_process(
+        concat!(module_path!(), "::flush_never_extends_the_file"),
+        || {
+            let content = b"0123456789012345678901234567890";
+            let (mut ctx, host, dir) = guest_with_file(content);
+            let f = open(&mut ctx, READ_WRITE);
+            let m = CreateFileMappingA(&mut ctx, f, 0, 0x04, 0, 0, 0);
+            let view = MapViewOfFile(&mut ctx, m, 0x02, 0, 0, 0x1000);
+            assert_ne!(view, 0);
+            poke(&mut ctx, view + 3, b"X");
+            poke(&mut ctx, view + 40, b"Y");
+            let mut want = content.to_vec();
+            want[3] = b'X';
+            for size in [0, 0x1000] {
+                assert!(FlushViewOfFile(&mut ctx, view, size));
+                assert_eq!(std::fs::read(&host).unwrap(), want, "flush of {size:#x}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+/// Microsoft, FlushViewOfFile: "Dirty pages are those whose contents have changed since the file
+/// view was mapped", and only those are written. Wine run flushview.c: both views' changes reach
+/// the file, what WriteFile wrote after the mapping stays, and the views show both.
+#[test]
+fn flush_writes_only_what_the_view_changed() {
+    in_own_process(
+        concat!(module_path!(), "::flush_writes_only_what_the_view_changed"),
+        || {
+            let (mut ctx, host, dir) = guest_with_file(&[b'a'; 300]);
+            let f = open(&mut ctx, READ_WRITE);
+            let m = CreateFileMappingA(&mut ctx, f, 0, 0x04, 0, 0, 0);
+            let a = MapViewOfFile(&mut ctx, m, 0x02, 0, 0, 0);
+            let b = MapViewOfFile(&mut ctx, m, 0x02, 0, 0, 0);
+            let mut want = vec![b'a'; 300];
+
+            poke(&mut ctx, a, b"A");
+            assert!(FlushViewOfFile(&mut ctx, a, 0));
+            assert_eq!(crate::guest::bytes(&ctx.memory, b, 2), Some(&b"Aa"[..]));
+            poke(&mut ctx, b + 100, b"B");
+            assert!(FlushViewOfFile(&mut ctx, b, 0));
+            want[0] = b'A';
+            want[100] = b'B';
+            assert_eq!(std::fs::read(&host).unwrap(), want, "two views");
+
+            SetFilePointer(&mut ctx, f, 10, Ptr::new(0), Ok(MoveMethod::FILE_BEGIN));
+            poke(&mut ctx, BUF, b"WRITE");
+            assert_ne!(
+                WriteFile(
+                    &mut ctx,
+                    f.to_raw(),
+                    Ptr::new(BUF),
+                    5,
+                    Ptr::new(COUNT),
+                    Ptr::new(0)
+                ),
+                0
+            );
+            for view in [a, b] {
+                let shown = crate::guest::bytes(&ctx.memory, view + 9, 7);
+                assert_eq!(shown, Some(&b"aWRITEa"[..]));
+            }
+            poke(&mut ctx, a + 20, b"C");
+            assert!(FlushViewOfFile(&mut ctx, a, 0));
+            want.splice(10..15, *b"WRITE");
+            want[20] = b'C';
+            assert_eq!(std::fs::read(&host).unwrap(), want, "after WriteFile");
+
+            // A byte changed, flushed, and changed back is a change since the last flush.
+            poke(&mut ctx, a + 2, b"Q");
+            assert!(FlushViewOfFile(&mut ctx, a, 0));
+            poke(&mut ctx, a + 2, b"a");
+            assert!(FlushViewOfFile(&mut ctx, a, 0));
+            assert_eq!(std::fs::read(&host).unwrap(), want, "changed back");
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}
+
+/// Wine run flushview.c: the program closes the file's handle and opens the file for reading
+/// under the same handle value; the old view still flushes.
+#[test]
+fn flush_survives_a_read_only_reopen_under_the_same_handle() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::flush_survives_a_read_only_reopen_under_the_same_handle"
+        ),
+        || {
+            let (mut ctx, host, dir) = guest_with_file(&[b'a'; 300]);
+            let f = open(&mut ctx, READ_WRITE);
+            let m = CreateFileMappingA(&mut ctx, f, 0, 0x04, 0, 0, 0);
+            let view = MapViewOfFile(&mut ctx, m, 0x02, 0, 0, 0);
+            assert!(CloseHandle(&mut ctx, f));
+            // Our handle values count up, so the reopened file is moved to the old value.
+            let again = open(&mut ctx, READ);
+            {
+                let mut k = crate::kernel32::lock();
+                let file = k.objects.remove(again).unwrap();
+                k.objects.set(f, file);
+            }
+            super::file::defer_close_for_mapping(again.to_raw(), f.to_raw());
+            poke(&mut ctx, view + 21, b"D");
+            SetLastError(&mut ctx, 0);
+            assert!(FlushViewOfFile(&mut ctx, view, 0));
+            assert_eq!(GetLastError(&mut ctx), 0);
+            let mut want = vec![b'a'; 300];
+            want[21] = b'D';
+            assert_eq!(std::fs::read(&host).unwrap(), want);
+            let _ = std::fs::remove_dir_all(&dir);
+        },
+    );
+}

@@ -27,6 +27,8 @@ pub(crate) mod egl;
 mod front;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod glcov_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod glu_mipmap_tests;
 mod imm;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod index_tests;
@@ -1977,6 +1979,30 @@ pub fn glDrawPixels(ctx: &mut Context, width: i32, height: i32, format: u32, ty:
         return draw_pixels_run(width, height, format, ty, image.as_deref());
     }
     draw_pixels_run(width, height, format, ty, image.as_deref());
+}
+
+/// The current front's glPixelStorei unpack state: the alignment and the rest.
+pub(crate) fn unpack_state() -> (u32, unpack::Store) {
+    if crate::opengl32_core::active() {
+        crate::opengl32_core::shared::unpack_store()
+    } else if crate::gl::active() {
+        crate::gl::exports::unpack_store()
+    } else {
+        front::unpack_store()
+    }
+}
+
+/// GL_MAX_TEXTURE_SIZE of the current front.
+pub(crate) fn max_texture_size() -> u32 {
+    if crate::opengl32_core::active() {
+        crate::opengl32_core::shared::get_integers(GL_MAX_TEXTURE_SIZE)
+            .and_then(|v| u32::try_from(*v.first()?).ok())
+            .unwrap_or(front::MAX_TEXTURE_SIZE as u32)
+    } else if crate::gl::active() {
+        4096
+    } else {
+        front::MAX_TEXTURE_SIZE as u32
+    }
 }
 
 /// glDrawPixels' rectangle as RGBA8, read with the current unpack state; None when there is

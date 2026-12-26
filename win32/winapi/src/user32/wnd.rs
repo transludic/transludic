@@ -1221,8 +1221,7 @@ pub(crate) fn create_window_ex_plain(
     ) else {
         // (Wine: free_window_handle only; the caller's hMenu is untouched.)
         log::warn!("CreateWindowEx: creation refused by a WH_CBT hook");
-        state().windows.borrow_mut().windows.remove(&hwnd);
-        crate::kernel32::xproc::window_destroyed(hwnd);
+        drop_unmade_window(hwnd);
         return Some(HWND::null());
     };
     // A hook that destroyed the window: Wine's get_win_ptr after the hook fails, NULL.
@@ -1250,8 +1249,7 @@ pub(crate) fn create_window_ex_plain(
     ] = cs;
     let [h, w, y, x] = [h as i32, w as i32, y as i32, x as i32];
     if cs_menu != menu && has_menu && cs_menu != 0 && !super::menu::is_menu(cs_menu) {
-        state().windows.borrow_mut().windows.remove(&hwnd);
-        crate::kernel32::xproc::window_destroyed(hwnd);
+        drop_unmade_window(hwnd);
         crate::kernel32::set_last_error(1401); // ERROR_INVALID_MENU_HANDLE
         return Some(HWND::null());
     }
@@ -1365,6 +1363,7 @@ pub(crate) fn create_window_ex_plain(
             crate::kernel32::xproc::window_destroyed(hwnd);
             ws.client.remove(&hwnd);
         }
+        run_destroy_hooks(hwnd);
         super::activate::forget(hwnd);
         // The window's menu goes with it (Wine: the failed creation's NtUserDestroyWindow,
         // destroy_window's NtUserDestroyMenu).
@@ -1583,6 +1582,40 @@ fn free_window(ctx: &mut Context, hwnd: u32, depth: u32) {
     }
 }
 
+/// What `add_destroy_hook` registered.
+static DESTROY_HOOKS: std::sync::Mutex<Vec<fn(u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers a function to be called with the handle of every window that has been destroyed or
+/// was refused while it was created, for what other DLLs keep per window. One registered twice is
+/// called once. It gets no Context: it can't call the program.
+pub fn add_destroy_hook(hook: fn(u32)) {
+    let mut hooks = DESTROY_HOOKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !hooks.iter().any(|h| *h as usize == hook as usize) {
+        hooks.push(hook);
+    }
+}
+
+fn run_destroy_hooks(hwnd: u32) {
+    let hooks = DESTROY_HOOKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    for hook in hooks {
+        hook(hwnd);
+    }
+}
+
+/// A window that didn't get as far as its first message (a WH_CBT hook refused it, or gave it a
+/// menu that is none) goes again. The hook has had its handle, so other DLLs may keep something
+/// for it.
+fn drop_unmade_window(hwnd: u32) {
+    state().windows.borrow_mut().windows.remove(&hwnd);
+    crate::kernel32::xproc::window_destroyed(hwnd);
+    run_destroy_hooks(hwnd);
+}
+
 /// Forget `hwnd`: its menu (for a window that isn't a child), properties, text, capture and
 /// focus, and the window itself.
 fn forget_window(ctx: &mut Context, hwnd: u32) {
@@ -1629,6 +1662,7 @@ fn forget_window(ctx: &mut Context, hwnd: u32) {
     super::mfc::forget_scroll_bars(hwnd);
     super::dialog::forget(hwnd);
     super::message::drop_window_messages(hwnd);
+    run_destroy_hooks(hwnd);
     host_window_gone(ctx, hwnd);
 }
 
@@ -3025,8 +3059,7 @@ pub fn create_dialog(
     let cs = [param, 0, 0, parent, 0, 0, 0, 0, WS_POPUP, 0, atom as u32, 0];
     let Some(hooked) = cbt_create(ctx, hwnd, false, cs) else {
         log::warn!("CreateDialogParam: creation refused by a WH_CBT hook");
-        state().windows.borrow_mut().windows.remove(&hwnd);
-        crate::kernel32::xproc::window_destroyed(hwnd);
+        drop_unmade_window(hwnd);
         return HWND::null();
     };
     // A hook that destroyed the dialog: NULL (Wine: create_window's get_win_ptr fails).
