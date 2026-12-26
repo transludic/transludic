@@ -5,8 +5,8 @@ use super::*;
 /// include/tapi.h:89 LINEERR_INVALPOINTER.
 const INVALPOINTER: u32 = 0x8000_0035;
 
-/// Microsoft lineNegotiateAPIVersion: a NULL `lpdwAPIVersion` is LINEERR_INVALPOINTER, and nothing
-/// is written anywhere.
+/// A NULL `lpdwAPIVersion` is LINEERR_INVALPOINTER (ticket 1259), and nothing is written anywhere. No
+/// Windows or Wine run was made of this call.
 #[test]
 fn a_null_version_pointer_is_invalid() {
     let mut ctx = crate::test_util::context();

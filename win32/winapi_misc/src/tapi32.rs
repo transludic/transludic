@@ -171,8 +171,8 @@ pub fn lineNegotiateAPIVersion(
     lpdwAPIVersion: u32,
     lpExtensionID: u32,
 ) -> u32 {
-    // A NULL or unwritable out pointer is LINEERR_INVALPOINTER (Microsoft, lineNegotiateAPIVersion:
-    // "One or more of the specified pointer parameters are invalid"; ticket 1259).
+    // A NULL or unwritable out pointer is LINEERR_INVALPOINTER (ticket 1259; this answer has not been
+    // compared with a Windows or Wine run).
     if lpdwAPIVersion == 0
         || !crate::guest::write_user(
             &mut ctx.memory,
