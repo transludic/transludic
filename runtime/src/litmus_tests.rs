@@ -87,36 +87,6 @@ const ROWS: &[(&str, &str, &str)] = &[
         "let new = new.unwrap_or(old);",
         "interp locked op: CAS(old, new or old)",
     ),
-    (
-        "tc/src/codegen/misc.rs",
-        "Mfence if self.atomics_on() => {\n                self.line(\"std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);\")",
-        "tc mfence: dmb ish",
-    ),
-    (
-        "tc/src/codegen/mod.rs",
-        "let __t = ctx.memory.atomic_swap::<{t}>({addr}, {}); {} }}",
-        "tc xchg: atomic_swap",
-    ),
-    (
-        "tc/src/codegen/mod.rs",
-        "let __old = ctx.memory.atomic_fetch_add::<{t}>({addr}, __s);",
-        "tc lock xadd: atomic_fetch_add",
-    ),
-    (
-        "tc/src/codegen/mod.rs",
-        "let __old = ctx.memory.atomic_cmpxchg::<{t}>({addr}, __a, __s);",
-        "tc lock cmpxchg: atomic_cmpxchg",
-    ),
-    (
-        "tc/src/codegen/mod.rs",
-        "let mut __old: {t} = ctx.memory.atomic_load::<{t}>(__a); loop {{",
-        "tc other locked ops: atomic_load",
-    ),
-    (
-        "tc/src/codegen/mod.rs",
-        "match ctx.memory.atomic_cas::<{t}>(__a, __old, __new) {{ Ok(_) => break,",
-        "tc other locked ops: CAS loop",
-    ),
     // The JIT's refusals (front.rs jit_supported; tests_xchg_lock.rs checks what it answers):
     // these run in the interpreter's arms above.
     (

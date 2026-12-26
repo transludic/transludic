@@ -104,11 +104,6 @@ fn every_place_is_listed() {
 #[test]
 fn refused_function_falls_back_to_interpreter_and_strict_ir_fails() {
     super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
-    let sel = super::tcir::Selection {
-        all: true,
-        list: Default::default(),
-        skip: Default::default(),
-    };
 
     for flat_dos in [false, true] {
         // Two functions:
@@ -147,7 +142,6 @@ fn refused_function_falls_back_to_interpreter_and_strict_ir_fails() {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         let mut cg = CodeGen::new(&state, false, true, false);
-        cg.ir_select = Some(&sel);
         cg.gen_blocks(dir.to_str().unwrap())
             .unwrap_or_else(|e| panic!("flat_dos={flat_dos} non-strict must succeed: {e}"));
         let gen_rs = &cg.buf;
@@ -182,7 +176,6 @@ fn refused_function_falls_back_to_interpreter_and_strict_ir_fails() {
         let _ = std::fs::remove_dir_all(&dir_strict);
         std::fs::create_dir_all(dir_strict.join("src")).unwrap();
         let mut cg_strict = CodeGen::new(&state, false, true, false);
-        cg_strict.ir_select = Some(&sel);
         let err = cg_strict
             .gen_blocks(dir_strict.to_str().unwrap())
             .expect_err("strict_ir must fail on refused function");
@@ -197,9 +190,8 @@ fn refused_function_falls_back_to_interpreter_and_strict_ir_fails() {
     }
 }
 
-/// H191: `--strict-ir` / `TC_IR_STRICT=1` must reject EVERY non-IR body and name every non-IR
-/// function in the error: `TC_IR_SKIP`, cold `TC_KEEP_FUNCS`, `TC_IR` list omission,
-/// whole-module kept-out-of-IR blockers (`--trace`, `TC_FOLD_LOW` on flat DOS), and `TC_HOOK`.
+/// H191: `--strict-ir` / `TC_IR_STRICT=1` must reject whole-module blockers (`--trace`,
+/// `TC_FOLD_LOW` on flat DOS) and name the blocker in the error.
 #[test]
 fn strict_ir_rejects_every_non_ir_body() {
     super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -231,118 +223,32 @@ fn strict_ir_rejects_every_non_ir_body() {
         dir
     };
 
-    // 1. TC_IR_SKIP: function 0x1100 skipped must fail and name 1100.
+    // Whole-module blockers: `--trace` (Win32) and `TC_FOLD_LOW` (flat DOS) must both fail
+    // and name the blocker.
     let state = make_state(false);
-    let sel_skip = super::tcir::Selection {
-        all: true,
-        list: Default::default(),
-        skip: [0x1100].into_iter().collect(),
-    };
-    let dir = tmp("skip");
-    let mut cg = CodeGen::new(&state, false, true, false);
-    cg.ir_select = Some(&sel_skip);
-    let msg = cg
-        .gen_blocks(dir.to_str().unwrap())
-        .expect_err("strict_ir must reject TC_IR_SKIP")
-        .to_string();
-    assert!(
-        msg.contains("TC_IR_SKIP") && msg.contains("1100"),
-        "TC_IR_SKIP error must name 1100: {msg}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-
-    // 2. Cold TC_KEEP_FUNCS: function 0x1100 marked cold must fail and name 1100.
-    let sel_all = super::tcir::Selection {
-        all: true,
-        list: Default::default(),
-        skip: Default::default(),
-    };
-    let dir = tmp("cold");
-    let mut cg = CodeGen::new(&state, false, true, false);
-    cg.ir_select = Some(&sel_all);
-    cg.cold.insert(0x1100);
-    let msg = cg
-        .gen_blocks(dir.to_str().unwrap())
-        .expect_err("strict_ir must reject cold functions")
-        .to_string();
-    assert!(
-        msg.contains("TC_KEEP_FUNCS") && msg.contains("1100"),
-        "cold error must name 1100: {msg}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-
-    // 3. TC_IR list omission: only 0x1000 selected -> 0x1100 is non-IR, must fail and name 1100.
-    let sel_list = super::tcir::Selection {
-        all: false,
-        list: [0x1000].into_iter().collect(),
-        skip: Default::default(),
-    };
-    let dir = tmp("list");
-    let mut cg = CodeGen::new(&state, false, true, false);
-    cg.ir_select = Some(&sel_list);
-    let msg = cg
-        .gen_blocks(dir.to_str().unwrap())
-        .expect_err("strict_ir must reject unselected functions")
-        .to_string();
-    assert!(
-        msg.contains("1100") && msg.contains("not selected"),
-        "list error must name 1100: {msg}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-
-    // 4. Whole-module kept-out-of-IR blockers: `--trace` (Win32) and `TC_FOLD_LOW` (flat DOS)
-    //    must both fail and name EVERY non-IR function (1000 and 1100).
     let dir = tmp("trace");
     let mut cg = CodeGen::new(&state, true, true, false);
-    cg.ir_select = Some(&sel_all);
     let msg = cg
         .gen_blocks(dir.to_str().unwrap())
         .expect_err("strict_ir must reject --trace whole-module blocker")
         .to_string();
     assert!(
-        msg.contains("--trace") && msg.contains("1000") && msg.contains("1100"),
-        "--trace blocker error must name blocker and all functions: {msg}"
+        msg.contains("--trace"),
+        "--trace blocker error must name blocker: {msg}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 
     let dos_state = make_state(true);
     let dir = tmp("dos-fold");
     let mut cg = CodeGen::new(&dos_state, false, true, false);
-    cg.ir_select = Some(&sel_all);
     cg.fold_low = true;
     let msg = cg
         .gen_blocks(dir.to_str().unwrap())
         .expect_err("strict_ir must reject flat-DOS TC_FOLD_LOW whole-module blocker")
         .to_string();
     assert!(
-        msg.contains("TC_FOLD_LOW") && msg.contains("1000") && msg.contains("1100"),
-        "flat-DOS TC_FOLD_LOW blocker error must name blocker and all functions: {msg}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-
-    // 5. No TC_IR selection (`ir_select = None`) and non-function block mode (`functions = false`)
-    //    must both fail and name all non-IR functions/blocks.
-    let dir = tmp("no-ir");
-    let mut cg = CodeGen::new(&state, false, true, false);
-    let msg = cg
-        .gen_blocks(dir.to_str().unwrap())
-        .expect_err("strict_ir must reject running without TC_IR")
-        .to_string();
-    assert!(
-        msg.contains("TC_IR") && msg.contains("1000") && msg.contains("1100"),
-        "missing TC_IR error must name all functions: {msg}"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-
-    let dir = tmp("block-mode");
-    let mut cg = CodeGen::new(&state, false, false, false);
-    let msg = cg
-        .gen_blocks(dir.to_str().unwrap())
-        .expect_err("strict_ir must reject block mode")
-        .to_string();
-    assert!(
-        msg.contains("block mode") && msg.contains("1000") && msg.contains("1100"),
-        "block mode error must name all blocks: {msg}"
+        msg.contains("TC_FOLD_LOW"),
+        "flat-DOS TC_FOLD_LOW blocker error must name blocker: {msg}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -369,17 +275,11 @@ fn strict_ir_accepts_ir_lowered_tc_hook() {
         state.mem.write_bytes(*a, b);
     }
     state.blocks = super::tests::blocks32(&code);
-    let sel_all = super::tcir::Selection {
-        all: true,
-        list: Default::default(),
-        skip: Default::default(),
-    };
     let dir = std::env::temp_dir().join(format!("tc-h191-hook-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("src")).unwrap();
     super::func::with_hooked_for_test(&[0x1100], || {
         let mut cg = CodeGen::new(&state, false, true, false);
-        cg.ir_select = Some(&sel_all);
         cg.gen_blocks(dir.to_str().unwrap())
             .expect("strict_ir accepts F5 IR-lowered TC_HOOK with zero Rust bodies");
     });

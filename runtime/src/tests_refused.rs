@@ -346,7 +346,6 @@ fn h42_catch_callback_jump_restores_depth_and_clears_jump_frame() {
 /// `runtime::interp_api::refused` on both 32-bit Windows and flat-DOS targets, staying in the
 /// interpreter across internal loops/branches (`is_dropped_row`), calling compiled helpers
 /// through `FUNCS`, and returning the exact result without requiring `add_code_range`.
-#[cfg(feature = "interp")]
 #[test]
 fn f1_refused_function_runs_in_interpreter_win32_and_flat_dos() {
     use std::sync::atomic::{AtomicU32, Ordering};

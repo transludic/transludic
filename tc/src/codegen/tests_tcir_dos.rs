@@ -559,3 +559,139 @@ fn flat_dos_keeps_call_return_entries() {
         "Win32 native must keep dropping ordinary call return address 0x1005"
     );
 }
+
+/// R7 (issue 2309): under `TC_ATOMICS=1`, flat DOS `xchg` and `lock add` stay plain loads/stores
+/// (no `Op::Swap`/`Op::Locked`) so `--vga-planar` routes accesses to 0xA0000 through the VGA
+/// planar helpers, while Win32 `xchg` still emits `Op::Swap` / `@tcir_xchg`.
+#[test]
+fn dos_xchg_and_lock_stay_plain_under_tc_atomics() {
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
+    // xchg [0xA0000], al; ret / lock add [0xA0000], al; ret
+    let xchg_code: [(u32, &[u8]); 1] = [(0x1000, &[0x86, 0x05, 0x00, 0x00, 0x0a, 0x00, 0xc3])];
+    let lock_code: [(u32, &[u8]); 1] =
+        [(0x1000, &[0xf0, 0x00, 0x05, 0x00, 0x00, 0x0a, 0x00, 0xc3])];
+    let part = partition(&[(0x1000, &[0x1000])], &[]);
+
+    let is_atomic = |o: &ir::Op| matches!(o, ir::Op::Swap { .. } | ir::Op::Locked { .. });
+
+    super::ATOMICS_TEST.set(Some(true));
+    let mut dos_state = module(true);
+    dos_state.vga_planar = true;
+    let xchg_blocks = super::tests::blocks32(&xchg_code);
+    let lock_blocks = super::tests::blocks32(&lock_code);
+    let dos_xchg = CodeGen::new(&dos_state, false, false, false)
+        .try_ir(&part.funcs[0], &part, &xchg_blocks)
+        .unwrap();
+    let dos_lock = CodeGen::new(&dos_state, false, false, false)
+        .try_ir(&part.funcs[0], &part, &lock_blocks)
+        .unwrap();
+    let win_state = module(false);
+    let win_xchg = CodeGen::new(&win_state, false, false, false)
+        .try_ir(&part.funcs[0], &part, &xchg_blocks)
+        .unwrap();
+    super::ATOMICS_TEST.set(None);
+
+    assert_eq!(count(&dos_xchg, is_atomic), 0, "flat DOS xchg stays plain");
+    assert_eq!(
+        count(&dos_lock, is_atomic),
+        0,
+        "flat DOS lock add stays plain"
+    );
+    assert_eq!(count(&win_xchg, is_atomic), 1, "Win32 xchg is atomic");
+
+    let dos_ll = crate::llvm::module_tc_dos_planar(
+        &[&dos_xchg],
+        &|_| None,
+        false,
+        None,
+        crate::llvm::Addresses::Flat,
+        true,
+    );
+    assert!(!dos_ll.contains("call i32 @tcir_xchg("), "{dos_ll}");
+    assert!(
+        dos_ll.contains("call i32 @tcir_vga_read_1(")
+            && dos_ll.contains("call void @tcir_vga_write_1("),
+        "flat DOS planar xchg must go through VGA helpers: {dos_ll}"
+    );
+    let win_ll = crate::llvm::module_tc(&[&win_xchg], &|_| None);
+    assert!(win_ll.contains("call i32 @tcir_xchg("), "{win_ll}");
+}
+
+/// R7 (issues 1767, 891): in flat DOS IR, `lss esp` adds `SegBase(SS)` while `lss eax` loads the
+/// raw offset without `SegBase`; `mov ss, dx; mov esp, eax` pairs only when immediately adjacent
+/// in the same block.
+#[test]
+fn lss_and_mov_ss_stack_switch_rules() {
+    // lss esp, [0x442400]; ret vs lss eax, [0x442400]; ret
+    let lss_esp = lower(&[(0x1000, &[0x0f, 0xb2, 0x25, 0x00, 0x24, 0x44, 0x00, 0xc3])]);
+    assert_eq!(count(&lss_esp, is_base), 1, "lss esp must add SS base");
+    let lss_eax = lower(&[(0x1000, &[0x0f, 0xb2, 0x05, 0x00, 0x24, 0x44, 0x00, 0xc3])]);
+    assert_eq!(count(&lss_eax, is_base), 0, "lss eax must load raw offset");
+
+    // Adjacent `mov ss, dx; mov esp, eax; ret` adds SS base.
+    let adj = lower(&[(0x1000, &[0x8e, 0xd2, 0x89, 0xc4, 0xc3])]);
+    assert_eq!(
+        count(&adj, is_base),
+        1,
+        "adjacent mov ss; mov esp must add SS base"
+    );
+    // Separated by nop: `mov ss, dx; nop; mov esp, eax; ret` does NOT add SS base.
+    let gap = lower(&[(0x1000, &[0x8e, 0xd2, 0x90, 0x89, 0xc4, 0xc3])]);
+    assert_eq!(
+        count(&gap, is_base),
+        0,
+        "non-adjacent mov ss; nop; mov esp must not add SS base"
+    );
+    // Across a jump into another block: `mov ss, dx; jmp 0x1010` / `0x1010: mov esp, eax; ret`.
+    let xblk = lower(&[
+        (0x1000, &[0x8e, 0xd2, 0xeb, 0x0c]),
+        (0x1010, &[0x89, 0xc4, 0xc3]),
+    ]);
+    assert_eq!(
+        count(&xblk, is_base),
+        0,
+        "cross-block mov ss -> mov esp must not add SS base"
+    );
+}
+
+/// R7 (issue 1502 & `tests_addr16`): `67 F3 6E` (`addr16 rep outsb`) sets `STR_ADDR16` on
+/// `Op::Dos { id: STR_IO }`, while `F3 6E` clears it; `67 26 lea eax, es:[bx+1]` adds no segment
+/// base, while `67 26 cmp byte ptr es:[bx], 77h` adds `SegBase(ES)`.
+#[test]
+fn addr16_rep_outsb_and_lea_rules() {
+    let str_io_flags = |bytes: &[u8]| -> u32 {
+        let r = lower(&[(0x1000, bytes)]);
+        for b in &r.blocks {
+            for op in &b.ops {
+                if let ir::Op::Dos {
+                    id: runtime::tcir_dos::STR_IO,
+                    a,
+                    ..
+                } = *op
+                    && let ir::Op::Const(how) = b.ops[a as usize]
+                {
+                    return how;
+                }
+            }
+        }
+        panic!("missing STR_IO op for {bytes:x?}");
+    };
+    let how16 = str_io_flags(&[0x67, 0xf3, 0x6e, 0xc3]);
+    let how32 = str_io_flags(&[0xf3, 0x6e, 0xc3]);
+    assert_ne!(
+        how16 & runtime::tcir_dos::STR_ADDR16,
+        0,
+        "67 F3 6E must set STR_ADDR16: {how16:#x}"
+    );
+    assert_eq!(
+        how32 & runtime::tcir_dos::STR_ADDR16,
+        0,
+        "F3 6E must clear STR_ADDR16: {how32:#x}"
+    );
+
+    // 67 26 8D 47 01: lea eax, es:[bx+1] -> no SegBase; 67 26 80 3F 77: cmp es:[bx], 77h -> SegBase.
+    let lea16 = lower(&[(0x1000, &[0x67, 0x26, 0x8d, 0x47, 0x01, 0xc3])]);
+    assert_eq!(count(&lea16, is_base), 0, "67 26 lea takes no segment base");
+    let cmp16 = lower(&[(0x1000, &[0x67, 0x26, 0x80, 0x3f, 0x77, 0xc3])]);
+    assert_eq!(count(&cmp16, is_base), 1, "67 26 cmp es:[bx] adds ES base");
+}

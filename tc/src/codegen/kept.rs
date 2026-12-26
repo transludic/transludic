@@ -469,6 +469,7 @@ impl Kept {
     }
 
     /// Why `pc` is kept (START, RETURN, ...): 0 for a block that isn't.
+    #[cfg(test)]
     pub fn why(&self, pc: u32) -> u8 {
         self.why.get(&pc).copied().unwrap_or(0)
     }

@@ -37,6 +37,6 @@ fn the_ir_takes_the_remaining_ordinary_forms() {
         &[0x66, 0x68, 0x34, 0x12],
         &[0x66, 0x6a, 0x80],
     ] {
-        assert_eq!(translated(form).1, Ok(()), "{form:x?}");
+        assert_eq!(translated(form), Ok(()), "{form:x?}");
     }
 }

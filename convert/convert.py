@@ -243,6 +243,8 @@ def stage_check(r, work):
         comps = tool_version(["rustup", "+nightly", "component", "list", "--installed"]) or ""
         if "rust-src" not in comps:
             problems.append("rust-src for nightly: rustup component add rust-src --toolchain nightly")
+        if "llvm-tools" not in comps:
+            problems.append("llvm-tools for nightly: rustup component add llvm-tools --toolchain nightly")
         targets = tool_version(["rustup", "+nightly", "target", "list", "--installed"]) or ""
         if "wasm32-unknown-unknown" not in targets:
             problems.append("the wasm target: rustup target add wasm32-unknown-unknown --toolchain nightly")

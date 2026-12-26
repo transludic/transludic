@@ -118,13 +118,8 @@ impl Refused {
     }
 }
 
-/// Why the function (or chunk) at this entry of the partition isn't even tried, if it isn't.
-type LeftOut<'a> = Box<dyn Fn(u32, &Partition) -> Option<&'static str> + 'a>;
-
 /// A run of the long pipeline over a module's functions.
-pub(super) struct Long<'a> {
-    /// What `TC_IR` and `TC_IR_SKIP` leave out. It counts as not lowered.
-    left_out: LeftOut<'a>,
+pub(super) struct Long {
     funcs: Vec<ir_long::Func>,
     /// entry, blocks, instructions
     lowered: Vec<(u32, usize, usize)>,
@@ -138,10 +133,9 @@ pub(super) struct Long<'a> {
     keep_flags: BTreeSet<u32>,
 }
 
-impl<'a> Long<'a> {
-    fn new(left_out: LeftOut<'a>) -> Self {
+impl Long {
+    fn new() -> Self {
         Long {
-            left_out,
             funcs: Vec::new(),
             lowered: Vec::new(),
             refused: Vec::new(),
@@ -159,7 +153,7 @@ impl<'a> Long<'a> {
 
     #[cfg(test)]
     pub(super) fn all() -> Self {
-        Long::new(Box::new(|_, _| None))
+        Long::new()
     }
 
     #[cfg(test)]
@@ -171,33 +165,22 @@ impl<'a> Long<'a> {
     pub(super) fn refused_reasons(&self) -> Vec<&'static str> {
         self.refused.iter().map(|(_, r)| r.why).collect()
     }
-
-    fn picked_by(sel: &'a tcir::Selection) -> Self {
-        Long::new(Box::new(move |pc, part| {
-            if sel.excludes(pc, part) {
-                Some("excluded (TC_IR_SKIP)")
-            } else {
-                (!sel.wants(pc, part)).then_some("not selected (TC_IR)")
-            }
-        }))
-    }
 }
 
-/// The run for this module: 64-bit code in IR mode. An error with the instrumentation that
-/// only Rust mode has.
-pub(super) fn selection<'a>(cg: &CodeGen<'a>) -> Result<Option<Long<'a>>> {
-    let Some(sel) = cg.ir_select.filter(|_| super::long_mode()) else {
+/// The run for this module: 64-bit code in IR mode. An error with unsupported instrumentation.
+pub(super) fn selection(cg: &CodeGen<'_>) -> Result<Option<Long>> {
+    if !super::long_mode() {
         return Ok(None);
-    };
-    let rust_only = [
+    }
+    let unsupported = [
         ("a call profile", func::call_profile_on()),
         ("--trace", cg.trace),
         ("TC_FOLD_LOW", cg.fold_low),
     ];
-    if let Some((what, _)) = rust_only.iter().find(|(_, on)| *on) {
-        anyhow::bail!("TC_IR with {what}: 64-bit code compiled through the IR doesn't have it");
+    if let Some((what, _)) = unsupported.iter().find(|(_, on)| *on) {
+        anyhow::bail!("{what}: 64-bit code compiled through the IR doesn't have it");
     }
-    Ok(Some(Long::picked_by(sel)))
+    Ok(Some(Long::new()))
 }
 
 impl CodeGen<'_> {
@@ -285,12 +268,12 @@ impl CodeGen<'_> {
                 Callee::Builtin(symbol)
             }
         };
-        // What Rust mode's call does (func.rs: the builtin a thunk jumps to, the function
-        // that owns the target, or dispatch for cold and unknown code).
+        // Resolve direct calls: the builtin a thunk jumps to, the function that owns the target,
+        // or dispatch for unknown code.
         let direct = |t: u32| match func::resolve_call(blocks, t) {
             CallTarget::Builtin(name) => Target::Builtin(builtin(name)),
             CallTarget::Code(t) => match part.owner.get(&t) {
-                Some(&owner) if !self.cold.contains(&owner) => Target::Func { owner, pc: t },
+                Some(&owner) => Target::Func { owner, pc: t },
                 _ => Target::Dispatch,
             },
         };
@@ -350,13 +333,6 @@ impl CodeGen<'_> {
         blocks: &HashMap<u32, Block>,
     ) -> bool {
         let _at = tcir::At("lowering", f.entry);
-        // What the 32-bit pipeline leaves to Rust mode: what TC_IR doesn't pick, what
-        // TC_IR_SKIP lists, and tc's cold functions (TC_KEEP_FUNCS).
-        let cold = self.cur_cold.get().then_some("cold function");
-        if let Some(why) = (long.left_out)(f.entry, part).or(cold) {
-            long.refused.push((f.entry, Refused::plain(why)));
-            return false;
-        }
         let r = match self.lower_long(long, f, part, blocks) {
             Ok(r) => r,
             Err(all) => {
@@ -384,7 +360,6 @@ impl CodeGen<'_> {
         let whole = part.split.get(&f.entry).copied().unwrap_or(f.entry);
         self.line(wrapper(f.entry, whole, long.keep_flags.contains(&f.entry)));
         long.funcs.push(r);
-        *self.struct_stats.entry("ir").or_default() += 1;
         true
     }
 
@@ -399,11 +374,21 @@ impl CodeGen<'_> {
     ) -> Result<Vec<String>> {
         let dir = format!("{outdir}/ir");
         log::info!("{}", summary(&long));
+        let (lowered, unlowered, gaps) = reports(&long);
         if !long.refused.is_empty() {
             // Nothing can run what isn't lowered: the list, in the file and as tc's error.
             std::fs::create_dir_all(&dir)?;
-            write_if_changed(&format!("{dir}/unlowered.txt"), reports(&long).1.as_bytes())?;
+            write_if_changed(&format!("{dir}/unlowered.txt"), unlowered.as_bytes())?;
             anyhow::bail!("{}", not_lowered(&long));
+        }
+        let hooks = func::hooked_addrs()?;
+        if let Err(err) = self.check_unmatched_hooks(&hooks, part) {
+            // N2: write the IR reports before stopping on an unmatched hook so old lists never stay.
+            std::fs::create_dir_all(&dir)?;
+            write_if_changed(&format!("{dir}/lowered.txt"), lowered.as_bytes())?;
+            write_if_changed(&format!("{dir}/unlowered.txt"), unlowered.as_bytes())?;
+            write_if_changed(&format!("{dir}/gap_exits.txt"), gaps.as_bytes())?;
+            return Err(err);
         }
         if long.funcs.is_empty() {
             tcir::clear_ir(outdir);
@@ -478,7 +463,6 @@ impl CodeGen<'_> {
         for (symbol, func) in long.builtins.borrow().iter() {
             self.line(builtin_entry(symbol, func));
         }
-        let (lowered, unlowered, gaps) = reports(&long);
         write_if_changed(&format!("{dir}/lowered.txt"), lowered.as_bytes())?;
         write_if_changed(&format!("{dir}/unlowered.txt"), unlowered.as_bytes())?;
         write_if_changed(&format!("{dir}/gap_exits.txt"), gaps.as_bytes())?;

@@ -836,3 +836,74 @@ fn real_smc_miss_handback() {
     assert_cpu_eq("smc_miss", &ir_ctx, &ref_ctx, &[]);
     assert_eq!(ir_ctx.cpu.regs.eax & 0xffff, 119, "10 + 9 + 100 = 119");
 }
+
+/// 8. R7 (`tests.rs::smsw_pe_by_mode` & `tests.rs::real_mode_interrupt_flag`, issue 497):
+///    real-mode `smsw` reports PE=0 (`0x0032`) to both register and memory (unlike protected
+///    mode's `0x0033`), and `cli`/`sti`/`pushf`/`popf`/`pushfd`/`popfd` round-trip the virtual
+///    interrupt flag (IF, bit 9) through `runtime::dos`.
+#[test]
+fn real_smsw_and_interrupt_flag() {
+    let _g = serial();
+    // 0100: mov di, 0040h
+    //       smsw ax; smsw word ptr [di]
+    //       cli; pushf; pop bx       (bx has IF=0)
+    //       sti; pushf; pop cx       (cx has IF=1)
+    //       cli; push cx; popf       (restores IF=1)
+    //       pushfd; pop edx          (edx has IF=1)
+    //       push bx; popf            (restores IF=0)
+    //       ret
+    #[rustfmt::skip]
+    let blocks: &[(u16, &[u8])] = &[(
+        0x100,
+        &[
+            0xbf, 0x40, 0x00,       // mov di, 0040h
+            0x0f, 0x01, 0xe0,       // smsw ax
+            0x0f, 0x01, 0x25,       // smsw word ptr [di]
+            0xfa, 0x9c, 0x5b,       // cli; pushf; pop bx
+            0xfb, 0x9c, 0x59,       // sti; pushf; pop cx
+            0xfa, 0x51, 0x9d,       // cli; push cx; popf
+            0x66, 0x9c, 0x66, 0x5a, // pushfd; pop edx
+            0x53, 0x9d,             // push bx; popf
+            0xc3,                   // ret
+        ],
+    )];
+    let r = build_region(CS_MAIN, blocks, HashMap::new(), HashMap::new());
+    let fns = compile_real(&[r.clone()], "smsw_if");
+
+    let mut ir_ctx = make_real_ctx();
+    load_code(&mut ir_ctx, CS_MAIN, blocks);
+    ir_ctx
+        .memory
+        .write::<u32>(segofs(DS_SEG, 0x0040), 0xdead_beef);
+    ir_ctx.push16(DONE_OFS);
+
+    run_compiled_real(
+        &mut ir_ctx,
+        &[r],
+        &fns,
+        segofs(CS_MAIN, 0x100),
+        segofs(CS_MAIN, DONE_OFS),
+    );
+
+    // Real-mode smsw: PE (bit 0) clear -> 0x0032; memory store writes only 16 bits.
+    assert_eq!(ir_ctx.cpu.regs.eax & 0xffff, 0x0032, "real-mode smsw ax");
+    assert_eq!(
+        ir_ctx.memory.read::<u32>(segofs(DS_SEG, 0x0040)),
+        0xdead_0032,
+        "real-mode smsw [di] writes 16-bit 0x0032"
+    );
+    // IF (bit 9, 0x200) toggled by cli/sti and round-tripped by pushf/popf/pushfd.
+    assert_eq!(ir_ctx.cpu.regs.ebx & 0x200, 0, "after cli, pushf sees IF=0");
+    assert_ne!(ir_ctx.cpu.regs.ecx & 0x200, 0, "after sti, pushf sees IF=1");
+    assert_ne!(
+        ir_ctx.cpu.regs.edx & 0x200,
+        0,
+        "popf with IF=1 restores IF for pushfd"
+    );
+    assert_eq!(
+        runtime::dos::if_bit(),
+        0,
+        "final popf with IF=0 leaves virtual IF clear"
+    );
+    runtime::dos::set_if(true);
+}

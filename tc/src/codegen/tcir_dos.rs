@@ -20,12 +20,6 @@ pub struct Refused {
 }
 
 impl Refused {
-    /// Record a whole-function reason keeping `entry` out of IR (e.g. `TC_HOOK`, `TC_IR_SKIP`,
-    /// cold `TC_KEEP_FUNCS`, or not selected by a `TC_IR` list).
-    pub fn add_whole(&mut self, entry: u32, why: &'static str) {
-        self.whole.entry(why).or_default().insert(entry);
-    }
-
     /// `f`, which `try_ir` refused for `why`: every instruction of it that would be, excluding
     /// addresses already handled as interpreter steps (`stepped`).
     pub fn add(

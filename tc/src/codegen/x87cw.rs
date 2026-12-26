@@ -161,6 +161,7 @@ fn needs(
 
 /// The entries of this module's functions that keep the control word (module doc), of a flat
 /// DOS program if `flat_dos`.
+#[cfg(test)]
 pub fn keeps(part: &Partition, blocks: &HashMap<u32, Block>, flat_dos: bool) -> HashSet<u32> {
     keeps_noting(part, blocks, flat_dos, &mut |_, _, _| {})
 }

@@ -18,10 +18,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Why the interpreter runs from an address.
-#[cfg_attr(
-    any(not(feature = "interp"), feature = "null_page_check"),
-    allow(dead_code)
-)]
+#[cfg_attr(feature = "null_page_check", allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Why {
     /// A byte check in compiled code found other bytes.

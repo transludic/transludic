@@ -67,11 +67,6 @@ pub fn mode() -> Mode {
     }
 }
 
-/// TC_COVERAGE=counts: hit counts rather than a flag.
-fn counts() -> bool {
-    mode().is_counts()
-}
-
 /// Linker symbol name for a module's coverage byte array (unique per module hash).
 pub fn symbol(hash: u64) -> String {
     format!("tcir_cov_{hash:016x}")
@@ -87,10 +82,6 @@ pub struct Coverage {
 }
 
 impl Coverage {
-    pub fn new(blocks: impl Iterator<Item = u32>, code: &HashMap<u32, Block>) -> Self {
-        Self::with_counts(blocks, code, counts())
-    }
-
     pub fn with_counts(
         blocks: impl Iterator<Item = u32>,
         code: &HashMap<u32, Block>,
@@ -152,20 +143,6 @@ impl Coverage {
             {
                 self.gaps.insert(b);
             }
-        }
-    }
-
-    /// The statement that marks block `addr` as run. Counts builds also charge the block's
-    /// instruction count to the runtime's budget (so splitting a block, as a new entry does,
-    /// leaves the budget's run the same).
-    pub fn mark(&self, addr: u32) -> String {
-        let Some(i) = self.index.get(&addr) else {
-            panic!("coverage: block {addr:#x} has no index");
-        };
-        if self.counts {
-            format!("cv({i}, {});", self.sizes[&addr])
-        } else {
-            format!("cv({i});")
         }
     }
 }

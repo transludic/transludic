@@ -435,6 +435,15 @@ impl CodeGen<'_> {
 
     /// Generate a real-mode 16-bit DOS module entirely in IR mode (`TC_IR=...`).
     pub(super) fn gen_real_ir(&mut self, outdir: &str) -> Result<Vec<String>> {
+        tcir::check_ir_env()?;
+        let hooks = func::hooked_addrs()?;
+        if !hooks.is_empty() {
+            let list: Vec<String> = hooks.iter().map(|a| format!("{a:#x}")).collect();
+            bail!(
+                "TC_HOOK is not supported in real-mode DOS (no hook dispatch): {}",
+                list.join(", ")
+            );
+        }
         if self
             .blocks
             .values()
@@ -464,16 +473,6 @@ impl CodeGen<'_> {
             part.funcs.len(),
             part.owner.len()
         );
-        if let Some(sel) = self.ir_select {
-            let unmatched = sel.unmatched(&part, self.layout);
-            if !unmatched.is_empty() {
-                bail!(
-                    "TC_IR_SKIP: {} entries match no function: {}",
-                    unmatched.len(),
-                    unmatched.join(", ")
-                );
-            }
-        }
         if self.coverage_mode.is_on() {
             self.coverage = Some(super::coverage::Coverage::with_counts(
                 part.owner.keys().copied(),
@@ -531,7 +530,7 @@ impl CodeGen<'_> {
             boundaries.push(self.buf.len());
         }
         let funcs_text = std::mem::replace(&mut self.buf, module_buf);
-        let parts = self.write_parts(outdir, funcs_text, &boundaries, "part", false)?;
+        let parts = self.write_parts(outdir, funcs_text, &boundaries)?;
 
         // Write LLVM IR files + build.rs.
         let dir = format!("{outdir}/ir");
@@ -593,6 +592,7 @@ impl CodeGen<'_> {
         if let Some(cov) = self.coverage.take() {
             self.gen_coverage(outdir, &part, cov)?;
         }
+        let _ = std::fs::remove_file(format!("{outdir}/cold.funcs"));
         self.real_ir = true;
         Ok(parts)
     }

@@ -104,18 +104,6 @@ try {
   assert.equal(r.rc, 1, r.out);
   assert.match(r.out, /no target_features section/);
 
-  // --features-of: the same program built in Rust mode has the same features, in any order.
-  const rust = write("rust.wasm", module(features([...PAGE].reverse()), names(["main"])));
-  r = check(clean, "--features-of", rust);
-  assert.equal(r.rc, 0, r.out);
-  const fewer = write("fewer.wasm", module(names(fns), features(PAGE.slice(1))));
-  r = check(clean, "--features-of", fewer);
-  assert.equal(r.rc, 1, r.out);
-  assert.match(r.out, /features differ from .*fewer\.wasm's: more \['atomics'\], fewer \[\]/);
-  r = check(fewer, "--features-of", clean);
-  assert.equal(r.rc, 1, r.out);
-  assert.match(r.out, /more \[\], fewer \['atomics'\]/);
-
   // Not a module it can read: status 2, never 0.
   for (const [name, bytes] of [
     ["text.txt", Buffer.from("not wasm")],
@@ -127,8 +115,6 @@ try {
   }
   assert.equal(check(join(tmp, "missing.wasm")).rc, 2);
   assert.equal(check().rc, 2);
-  assert.equal(check(clean, "--features-of").rc, 2);
-  assert.equal(check(clean, "--features-of", join(tmp, "missing.wasm")).rc, 2);
 
   // --- build-wasm.sh ---
   // A scratch checkout: the real build-wasm.sh and wasm_check.py, programs that are only a

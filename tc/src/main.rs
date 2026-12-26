@@ -96,16 +96,9 @@ struct Args {
     #[argh(option, long = "extern", from_str_fn(parse_extern))]
     externs: Vec<(IP, Option<String>)>,
 
-    /// emit output that traces each basic block as it's executed
-    #[argh(switch)]
-    trace: bool,
     /// translate whole functions (registers in locals, native calls) instead of single blocks
     #[argh(switch)]
     functions: bool,
-    /// with --functions: assume callees preserve ebx/esi/edi/ebp and take no arguments in
-    /// them, so only eax/ecx/edx/esp cross calls (unsafe for hand-written asm conventions)
-    #[argh(switch)]
-    abi_trust: bool,
     /// route every import to a generated stub that panics (for translating a module whose
     /// imports winapi doesn't provide, e.g. to check that its code translates and compiles)
     #[argh(switch)]
@@ -229,6 +222,9 @@ fn run() -> anyhow::Result<()> {
                 out: out.clone(),
             },
         );
+    }
+    if args.report_dos_services.is_none() {
+        tc::check_ir_env()?;
     }
     let buf = std::fs::read(&args.exe).unwrap();
     if args.exe.to_ascii_lowercase().ends_with(".com") {
@@ -402,7 +398,7 @@ fn run() -> anyhow::Result<()> {
     // Before discovery, which splits blocks after the instructions IR mode steps: without --sse
     // the SSE ones are among them.
     tc::SSE32.store(args.sse, std::sync::atomic::Ordering::Relaxed);
-    if args.functions {
+    if !state.module.segment_addressed() {
         state.ir_steps = tc::Steps::from_env();
     }
     state.gather(tc::Gather {
@@ -421,20 +417,16 @@ fn run() -> anyhow::Result<()> {
     if let Some(t) = args.target {
         tc::TARGET.set(t).unwrap();
     }
-    if args.trace && !matches!(state.module, Module::DOS(_)) {
-        // The traces are DOSBox-format state dumps (Context::dump_dosbox).
-        anyhow::bail!("--trace is only supported for DOS modules");
-    }
     if let Some(path) = &args.smc_sites_file {
         state.smc_observed = parse_smc_sites(&std::fs::read_to_string(path)?)
             .map_err(|err| anyhow::anyhow!("{path}: {err}"))?;
     }
     // Code only a patched branch reaches (Thief II's span loop retargets a jg to code no
     // other path jumps to): gather again with those targets, so the branch's variant leaves
-    // for translated code there. Function mode only (block mode interprets the variant), and
-    // as weak candidates: a target from a byte-scan false positive is validated like any
-    // other code pointer, and never becomes a (forced) entry point.
-    let missing = if args.functions {
+    // for translated code there. Non-real-mode only, and as weak candidates: a target from a
+    // byte-scan false positive is validated like any other code pointer, and never becomes a
+    // (forced) entry point.
+    let missing = if !state.module.segment_addressed() {
         state.smc_missing_targets()
     } else {
         Vec::new()
@@ -454,7 +446,7 @@ fn run() -> anyhow::Result<()> {
             candidates,
         });
     }
-    state.generate(args.trace, args.functions, args.abi_trust, &args.out)
+    state.generate(false, args.functions, false, &args.out)
 }
 
 /// Whether `buf` is a PE image (MZ header pointing at a "PE\0\0" signature), whatever its

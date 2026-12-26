@@ -112,7 +112,6 @@ fn code_of(range: &[u8]) -> &[u8] {
 /// address it runs at (a call of the next instruction, an operand relative to rip). `blocks`: the
 /// offsets its translated blocks start at, in order. The code is decoded from those, so that a
 /// jump table between them isn't taken for code. `bits`: the code's bitness.
-#[cfg(feature = "interp")]
 fn own_code(range: &[u8], blocks: &[u32], bits: u32) -> Option<u32> {
     use iced_x86::{Decoder, DecoderOptions, FlowControl};
     let (mut end, mut far) = (0, 0);
@@ -149,12 +148,6 @@ fn own_code(range: &[u8], blocks: &[u32], bits: u32) -> Option<u32> {
         }
     }
     (far < end).then_some(end as u32)
-}
-
-/// Without the interpreter there is no decoder, and nothing to run another function's copy.
-#[cfg(not(feature = "interp"))]
-fn own_code(_: &[u8], _: &[u32], _: u32) -> Option<u32> {
-    None
 }
 
 /// What the search makes of the bytes at an address.
@@ -431,7 +424,6 @@ mod tests {
     }
 
     /// The functions that do the same wherever their bytes are, and the length of their code.
-    #[cfg(feature = "interp")]
     #[test]
     fn functions_that_stay_inside() {
         let cases: &[(&[u8], &[u32], Option<u32>)] = &[
@@ -477,7 +469,6 @@ mod tests {
     /// Review R1 (issue 3146): a jump that begins like a thunk is not its copy, and a copy of
     /// the thunk itself jumps elsewhere than the thunk. A last byte that looks like padding is
     /// compared too.
-    #[cfg(feature = "interp")]
     #[test]
     fn a_jump_is_no_copy_of_a_thunk() {
         const THUNK: u32 = 0x4000;
@@ -519,7 +510,6 @@ mod tests {
 
     /// LONG with its second block dropped (no entry): still one function of 40 bytes, and a
     /// copy changed behind that block is no whole copy (review 2.1).
-    #[cfg(feature = "interp")]
     #[test]
     fn a_dropped_block_is_part_of_its_function() {
         static DROPS: &[(u32, FuncFn)] = &[
@@ -545,7 +535,6 @@ mod tests {
 
     /// H186: an IR-refused function (`interp::refused`) must still bound the preceding
     /// function's run and start a run of its own, unlike `interp::dropped` intra-function blocks.
-    #[cfg(feature = "interp")]
     #[test]
     fn a_refused_function_bounds_runs_and_keeps_its_own_run() {
         const REFUSED: u32 = LONG + 0x30;

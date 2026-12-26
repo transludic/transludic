@@ -10,7 +10,6 @@ use runtime::SegOfs;
 
 use super::CodeGen;
 use super::func::{Func, Partition};
-use super::tcir::Selection;
 use super::tcir_dos::Refused;
 use crate::{Block, BlockType, DOSModule, IP, Instr, Module, State, ir};
 
@@ -146,22 +145,6 @@ fn real_mode_loop_head_polls() {
     );
 }
 
-/// Rust block mode lowers `loope` (#3074) to `ctx.loope16` (default) and `ctx.loope32` (`67h`).
-#[test]
-fn real_mode_rust_codegen_loope() {
-    let s = real_state(&[
-        (0x100, &[0xe1, 0xfe]),       // loope 0100h
-        (0x102, &[0x67, 0xe1, 0xfd]), // addr32 loope 0102h
-        (0x105, &[0xc3]),
-    ]);
-    let mut cg = CodeGen::new(&s, false, false, false);
-    cg.gen_block(&s.blocks[&(BASE + 0x100)]);
-    assert!(cg.buf.contains("ctx.loope16("), "{}", cg.buf);
-    cg.buf.clear();
-    cg.gen_block(&s.blocks[&(BASE + 0x102)]);
-    assert!(cg.buf.contains("ctx.loope32("), "{}", cg.buf);
-}
-
 /// Real-mode SMC (#2982, #3095): a store into `aam`'s baked immediate or an opcode populates
 /// `smc_real_sites`, and real-mode IR emits `EXIT_GUARD` byte checks on it; a store into a
 /// normal immediate (`add ax, imm16`) goes into `smc_writable16` and reads from memory.
@@ -240,7 +223,7 @@ fn real_mode_refused_reports_every_instruction() {
     assert!(msg.contains("verw bx at 10103 in function 10100"), "{msg}");
 }
 
-/// Full `gen_file` on a real-mode DOS module with `ir_select` emits `enter_real`, `FUNCS`,
+/// Full `gen_file` on a real-mode DOS module emits `enter_real`, `FUNCS`,
 /// `ir_mode_check!(real ...)`, `ir/t_*.ll`, `ir/lowered.txt`, `ir/unlowered.txt`, and `build.rs`.
 #[test]
 fn real_mode_gen_file_emits_ir_crate() {
@@ -251,14 +234,20 @@ fn real_mode_gen_file_emits_ir_crate() {
     ]);
     let dir = std::env::temp_dir().join(format!("tc-real-ir-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let sel = Selection {
-        all: true,
-        list: Default::default(),
-        skip: Default::default(),
-    };
+    // X2: stale cold.funcs and cold_NN.rs from a prior run must be deleted in real mode too.
+    std::fs::create_dir_all(dir.join("src/generated")).unwrap();
+    std::fs::write(dir.join("cold.funcs"), "10100\n").unwrap();
+    std::fs::write(dir.join("src/generated/cold_00.rs"), "// stale\n").unwrap();
     let mut cg = CodeGen::new(&s, false, false, false);
-    cg.ir_select = Some(&sel);
     cg.gen_file(dir.to_str().unwrap()).expect("gen_file");
+    assert!(
+        !dir.join("cold.funcs").exists(),
+        "stale cold.funcs must be deleted in real mode"
+    );
+    assert!(
+        !dir.join("src/generated/cold_00.rs").exists(),
+        "stale cold_00.rs must be deleted in real mode"
+    );
 
     let generated = std::fs::read_to_string(dir.join("src/generated.rs")).unwrap();
     assert!(

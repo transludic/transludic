@@ -16,14 +16,6 @@ use super::dataflow::{Analysis, Cfg, backward};
 use iced_x86::{Mnemonic, RflagsBits};
 use std::collections::HashMap;
 
-/// The flags tracked, as iced RflagsBits, with their LFlags field names.
-pub const FLAGS: [(u32, &str); 5] = [
-    (RflagsBits::CF, "cf"),
-    (RflagsBits::PF, "pf"),
-    (RflagsBits::ZF, "zf"),
-    (RflagsBits::SF, "sf"),
-    (RflagsBits::OF, "of"),
-];
 const ALL: u32 = RflagsBits::CF | RflagsBits::PF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
 
 struct FlagLive<'m> {
@@ -185,6 +177,7 @@ fn ends_return(cfg: &Cfg, b: u32) -> bool {
 }
 
 /// Flags live at the start of each block (RflagsBits), under CALL_FLAGS.
+#[cfg(test)]
 pub fn live_in(cfg: &Cfg) -> HashMap<u32, u32> {
     let mode = CALL_FLAGS.read().unwrap_or_else(|e| e.into_inner());
     live_in_calls(cfg, &mode).0
@@ -203,14 +196,4 @@ pub fn live_in_calls(
     };
     let live = backward(cfg, &mut a).unwrap_or_default();
     (live, a.consumed, a.consumed_indirect)
-}
-
-/// Statements killing the flags dead on entry to `t` (live_in as from `live_in`).
-pub fn kill_dead(live_in: &HashMap<u32, u32>, t: u32) -> String {
-    let live = live_in.get(&t).copied().unwrap_or(ALL);
-    FLAGS
-        .iter()
-        .filter(|(bit, _)| live & bit == 0)
-        .map(|(_, name)| format!("flags.{name} = false; "))
-        .collect()
 }
