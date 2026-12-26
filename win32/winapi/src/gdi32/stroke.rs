@@ -192,8 +192,13 @@ struct Stroke {
 
 impl Stroke {
     fn of(hdc: HDC) -> Option<Stroke> {
-        let pen = super::lock().dcs.get(hdc).map(|dc| dc.pen.0)?;
-        let log = super::pen::logpen_of(pen)?;
+        let (pen, color) = super::lock()
+            .dcs
+            .get(hdc)
+            .map(|dc| (dc.pen.0, dc.pen.1.0))?;
+        // (A new DC's pen has no handle: its default, solid and one pixel wide.)
+        let log =
+            super::pen::logpen_of(pen).unwrap_or_else(|| PenLog::cosmetic(PS_SOLID, 0, color));
         let clip = DrawClip::of(hdc);
         let gdi = super::lock();
         let dc = gdi.dcs.get(hdc)?;
@@ -546,7 +551,9 @@ pub(crate) fn wide_round_rect(
 }
 
 /// Arc with a wide pen: the ellipse in device rectangle `r`, from the ray through `from` to the
-/// one through `to`. False for another pen, which draws the caller's points.
+/// one through `to`. False for another pen, which draws the caller's points. A PS_INSIDEFRAME pen
+/// wider than the rectangle draws nothing; one only higher than it does (recorded:
+/// "inside frames"; Wine's heap is damaged by the latter with pens some 6 pixels too wide).
 pub(crate) fn wide_arc(
     memory: &mut runtime::Memory,
     hdc: HDC,
@@ -559,8 +566,11 @@ pub(crate) fn wide_arc(
         return false;
     };
     let ((l, t), (right, b)) = frame_sides(s.log.style, &s.kind, r);
+    if right < l {
+        return true;
+    }
     let c = ((l + right) / 2.0, (t + b) / 2.0);
-    let radius = (((right - l) / 2.0).max(0.0), ((b - t) / 2.0).max(0.0));
+    let radius = ((right - l) / 2.0, (b - t).abs() / 2.0);
     // Where a ray meets the ellipse, as its parameter.
     let angle = |p: POINT| {
         let x = (f64::from(p.x) - c.0) * radius.1;

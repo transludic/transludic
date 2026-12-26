@@ -60,7 +60,7 @@ pub struct PenLog {
 
 impl PenLog {
     /// Wine: create_pen's logpen (the caller has checked the style).
-    fn cosmetic(style: u32, width: i32, color: COLORREF) -> Self {
+    pub(crate) fn cosmetic(style: u32, width: i32, color: COLORREF) -> Self {
         let (width, color) = if style == PS_NULL {
             (1, 0)
         } else {
