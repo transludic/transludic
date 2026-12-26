@@ -70,8 +70,9 @@ fn p8_without_palette_is_copied() {
     );
 }
 
-/// A conversion needs the palette (Wine reads it and faults on NULL): a destination of another
-/// format, or a colour key, is still refused here.
+/// A conversion to another colour format needs the palette (Wine reads it and faults on NULL): still
+/// refused here. A P8 destination that needs a conversion (a colour key) is E_NOTIMPL, as no P8
+/// conversion is supported, whatever the palette.
 #[test]
 fn p8_without_palette_is_not_converted() {
     in_own_process(
@@ -81,7 +82,7 @@ fn p8_without_palette_is_not_converted() {
             let argb = surface(0x9000_0002, 2, 2, D3DFMT_A8R8G8B8);
             assert_eq!(load(&mut ctx, argb, 0), D3DERR_INVALIDCALL);
             let dst = surface(0x9000_0003, 2, 2, D3DFMT_P8);
-            assert_eq!(load(&mut ctx, dst, 0x00ff_ffff), D3DERR_INVALIDCALL);
+            assert_eq!(load(&mut ctx, dst, 0x00ff_ffff), E_NOTIMPL);
         },
     );
 }

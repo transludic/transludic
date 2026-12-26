@@ -322,11 +322,13 @@ pub(super) fn load_surface_from_memory(
         return D3DERR_INVALIDCALL;
     }
     if sd.index()
+        && !dd.index()
         && src.palette.is_none()
         && !pixel::is_plain_copy(&dst, &dd, &src, sd, filter, color_key)
     {
-        // Wine reads the NULL palette of a converted index source and faults; a plain copy
-        // (d3dx_load_pixels_from_pixels' "Everything matches") never looks at it.
+        // A converted index source needs its palette (Wine reads the NULL one and faults); a
+        // plain copy never looks at it, and an index destination is refused by the conversion
+        // itself (E_NOTIMPL) before the palette matters.
         unlock(ctx, dst_surface);
         return D3DERR_INVALIDCALL;
     }
