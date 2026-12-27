@@ -547,7 +547,9 @@ struct Lx<'a> {
     flag_returns: Option<&'a std::collections::BTreeSet<u32>>,
     /// This is the body for the middle: %esp isn't what it was at the function's start.
     mid: bool,
-    /// Separate internal middle body paired with a promoted wasm primary body.
+    /// Primary `!mid_apart` body dispatching middle entries to its paired `internal @tm_X`.
+    wasm_mid_dispatch: bool,
+    /// Separate internal middle body paired with a promoted or loop-split `!mid_apart` primary body.
     internal_mid: bool,
     /// This block has an `EXIT_RET` whose `ESP` may be `<= entry_esp` (intra-frame `push; ret`).
     intra_ret: bool,
@@ -7024,7 +7026,12 @@ fn emit_with<'a>(
         let pred = if links.wasm_mid_dispatch {
             let row = links.row.unwrap();
             let regs: [String; 8] = crate::calls::REGS.map(|r| format!("%{r}"));
-            let has_mid = r.entries.iter().any(|e| e.0 != r.pc);
+            let has_mid = r.entries.iter().any(|e| {
+                e.0 != r.pc
+                    && links
+                        .narrow
+                        .is_none_or(|n| n.pc != r.pc || n.enter.contains(&e.0))
+            });
             let _ = writeln!(
                 entry,
                 "  %at_start = icmp eq i32 %pc_in, {}\n  br i1 %at_start, label %start, label %mid_tramp, !prof !5\nmid_tramp:",
@@ -7635,6 +7642,7 @@ fn emit_with<'a>(
             writes_direction: links.writes_direction || (r.dos && r.writes_df),
             flag_returns: links.returns_flags,
             mid: matches!(mode, EntryMode::OtherEntry),
+            wasm_mid_dispatch: links.wasm_mid_dispatch,
             internal_mid: links.internal_mid,
             intra_ret: intra_ret_blocks[bi],
             leave_spills: &mut leave_spills,

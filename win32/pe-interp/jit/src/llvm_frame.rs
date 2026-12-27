@@ -158,6 +158,175 @@ pub(super) fn will_promote(
     Promote::build(of, r, live, &[], &[], caller_saved_abi, &no_polls).is_some()
 }
 
+fn is_mem_store(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Store { .. }
+            | Op::Store64(..)
+            | Op::Store128(..)
+            | Op::X87(X87::StoreF64(_))
+            | Op::MaskMov { .. }
+            | Op::Swap { .. }
+            | Op::Locked { .. }
+            | Op::CmpXchg { .. }
+            | Op::CmpXchg8 { .. }
+            | Op::RepStr { .. }
+    )
+}
+
+/// Strongly connected component id for each block of `r` that lies on a directed cycle
+/// (SCC size > 1 or self-edge), or `None` for acyclic blocks. Iterative Tarjan SCC.
+fn loop_sccs(r: &Region) -> Vec<Option<usize>> {
+    let n = r.blocks.len();
+    let succs: Vec<Vec<usize>> = r
+        .blocks
+        .iter()
+        .map(|b| {
+            b.ops
+                .iter()
+                .flat_map(next)
+                .filter_map(|to| ((to as usize) < n).then_some(to as usize))
+                .collect()
+        })
+        .collect();
+    let mut index = 0usize;
+    let mut disc = vec![0usize; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan = Vec::new();
+    let mut scc_of = vec![None; n];
+    let mut next_scc = 0usize;
+    let mut dfs: Vec<(usize, usize)> = Vec::new();
+    for start in 0..n {
+        if disc[start] != 0 {
+            continue;
+        }
+        index += 1;
+        disc[start] = index;
+        low[start] = index;
+        tarjan.push(start);
+        on_stack[start] = true;
+        dfs.push((start, 0));
+        while let Some(&mut (u, ref mut ei)) = dfs.last_mut() {
+            if *ei < succs[u].len() {
+                let v = succs[u][*ei];
+                *ei += 1;
+                if disc[v] == 0 {
+                    index += 1;
+                    disc[v] = index;
+                    low[v] = index;
+                    tarjan.push(v);
+                    on_stack[v] = true;
+                    dfs.push((v, 0));
+                } else if on_stack[v] {
+                    low[u] = low[u].min(disc[v]);
+                }
+            } else {
+                dfs.pop();
+                if let Some(&(p, _)) = dfs.last() {
+                    low[p] = low[p].min(low[u]);
+                }
+                if low[u] == disc[u] {
+                    let mut comp = Vec::new();
+                    while let Some(w) = tarjan.pop() {
+                        on_stack[w] = false;
+                        comp.push(w);
+                        if w == u {
+                            break;
+                        }
+                    }
+                    if comp.len() > 1 || succs[u].contains(&u) {
+                        for w in comp {
+                            scc_of[w] = Some(next_scc);
+                        }
+                        next_scc += 1;
+                    }
+                }
+            }
+        }
+    }
+    scc_of
+}
+
+/// Whether a `!row.mid_apart` body (e.g. `wasm32`) should split its start (`@tr_X`) from an
+/// internal middle-entry body (`internal @tm_X`) so the ordinary start path keeps full frame
+/// facts (local promotion, `Touch::Slot` addressing, or `!alias.scope`/`!noalias` inside a loop).
+pub(super) fn worth_wasm_split(
+    of: Option<&Frame>,
+    r: &Region,
+    kept_mid: &[usize],
+    live: &[bool],
+    caller_saved_abi: bool,
+) -> bool {
+    if will_promote(of, r, live, caller_saved_abi) {
+        return true;
+    }
+    if kept_mid.is_empty() {
+        return false;
+    }
+    let Some(of) = of else {
+        return false;
+    };
+    let mut entries = Vec::with_capacity(kept_mid.len() + 1);
+    entries.push(body::start(r) as usize);
+    entries.extend_from_slice(kept_mid);
+    let Some(mid) = of.mid_frame(r, &entries) else {
+        return false;
+    };
+    let scc_of = loop_sccs(r);
+    let check_alias = of.any() && r.pc >= FIRST;
+    // Per loop SCC: (has_hidden, has_other, has_store) across live mid_reached blocks.
+    let mut scc_alias: BTreeMap<usize, (bool, bool, bool)> = BTreeMap::new();
+    for (bi, b) in r.blocks.iter().enumerate() {
+        let Some(scc) = scc_of[bi] else {
+            continue;
+        };
+        if !live.get(bi).copied().unwrap_or(false) || !mid.reached(bi) {
+            continue;
+        }
+        let orig = of.accesses(r, bi);
+        // (a) A live mid_reached loop block loses a `Touch::Slot` with known `of.esp(b.pc)`.
+        if of.esp(b.pc).is_some() {
+            let orig_slots: Vec<V> = orig
+                .iter()
+                .filter_map(|&(v, _, t)| matches!(t, Touch::Slot(..)).then_some(v))
+                .collect();
+            if !orig_slots.is_empty() {
+                if mid.esp(bi).is_none() {
+                    return true;
+                }
+                let mid_accesses = mid.accesses(r, bi);
+                if orig_slots.iter().any(|&v| {
+                    !mid_accesses
+                        .iter()
+                        .any(|&(mv, _, mt)| mv == v && matches!(mt, Touch::Slot(..)))
+                }) {
+                    return true;
+                }
+            }
+        }
+        // (b) When `of.any() && r.pc >= FIRST`, the mid_reached loop blocks contain a hidden
+        // access, a `Touch::Other`, and a memory store.
+        if check_alias {
+            let entry = scc_alias.entry(scc).or_default();
+            for &(_, _, touch) in &orig {
+                if of.hides(touch) {
+                    entry.0 = true;
+                } else if matches!(touch, Touch::Other) {
+                    entry.1 = true;
+                }
+            }
+            if b.ops.iter().any(is_mem_store) {
+                entry.2 = true;
+            }
+            if entry.0 && entry.1 && entry.2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn promotable_access(op: &Op) -> Option<(bool, u8)> {
     match op {
         Op::Load { size, .. } if matches!(*size, 1 | 2 | 4) => Some((false, *size)),

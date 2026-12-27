@@ -688,7 +688,7 @@ impl Lx<'_> {
     }
 
     fn ret_live(&self) -> u8 {
-        if self.r.split || self.r.dos || self.r.hooked || (self.mid && self.row().mid_apart) {
+        if self.r.split || self.r.dos || self.r.hooked || self.is_separate_mid() {
             return crate::facts::ALL;
         }
         self.facts
@@ -697,7 +697,7 @@ impl Lx<'_> {
     }
 
     fn call_live(&self, at: u32) -> u8 {
-        if self.r.split || self.r.dos || self.r.hooked || (self.mid && self.row().mid_apart) {
+        if self.r.split || self.r.dos || self.r.hooked || self.is_separate_mid() {
             return crate::facts::ALL;
         }
         self.facts
@@ -706,7 +706,7 @@ impl Lx<'_> {
     }
 
     fn cont_live(&self, at: u32) -> u8 {
-        if self.r.split || self.r.dos || self.r.hooked || (self.mid && self.row().mid_apart) {
+        if self.r.split || self.r.dos || self.r.hooked || self.is_separate_mid() {
             return crate::facts::ALL;
         }
         self.facts
@@ -838,7 +838,7 @@ impl Lx<'_> {
             self.body += &text;
             return;
         }
-        if live != crate::facts::ALL && !(self.mid && !self.row().mid_apart) {
+        if live != crate::facts::ALL && !self.is_shared_mid() {
             let (ok_bb, wild_bb) = (self.fresh("retnorm"), self.fresh("retwild"));
             let tag = self.fresh("out");
             let fp = self.load_ret_fp(&tag);
@@ -1368,7 +1368,10 @@ impl Lx<'_> {
                     let row = self.row();
                     let name = if x.next == self.r.pc {
                         symbol(self.r.pc)
-                    } else if self.frame.has_promoted() || self.internal_mid {
+                    } else if self.frame.has_promoted()
+                        || self.wasm_mid_dispatch
+                        || self.internal_mid
+                    {
                         mid_symbol(self.r.pc)
                     } else {
                         other_entries(row, self.r.pc)
@@ -1441,7 +1444,7 @@ impl Lx<'_> {
         let tag = self.fresh("own");
         let pc = self.r.pc;
         let row = self.row();
-        let name = if self.frame.has_promoted() || self.internal_mid {
+        let name = if self.frame.has_promoted() || self.wasm_mid_dispatch || self.internal_mid {
             mid_symbol(pc)
         } else {
             other_entries(row, pc)
@@ -1496,7 +1499,7 @@ impl Lx<'_> {
         let em_tag = self.fresh("em");
         self.materialize_slots(spill, &em_tag);
         self.store_state(S_FLAGS, &args[FLAGS]);
-        let name = if self.frame.has_promoted() || self.internal_mid {
+        let name = if self.frame.has_promoted() || self.wasm_mid_dispatch || self.internal_mid {
             mid_symbol(self.r.pc)
         } else {
             other_entries(self.row(), self.r.pc)
@@ -1681,7 +1684,7 @@ impl Lx<'_> {
                 "  br i1 {here}, label %{mid_go}, label %{mid_pass}, !prof !19"
             );
             self.label(mid_go);
-            let name = if self.frame.has_promoted() || self.internal_mid {
+            let name = if self.frame.has_promoted() || self.wasm_mid_dispatch || self.internal_mid {
                 mid_symbol(pc)
             } else {
                 other_entries(row, pc)
@@ -2277,7 +2280,11 @@ impl Lx<'_> {
         let fpc = self.r.pc;
         if self.facts.is_some_and(|f| f.owner(fpc)) {
             let row = self.row();
-            let name = other_entries(row, fpc);
+            let name = if self.frame.has_promoted() || self.wasm_mid_dispatch || self.internal_mid {
+                mid_symbol(fpc)
+            } else {
+                other_entries(row, fpc)
+            };
             let _ = writeln!(
                 self.body,
                 "  %{tag}kind = lshr i64 {ares}, 32
@@ -2293,17 +2300,19 @@ impl Lx<'_> {
 {tag}resume:",
                 out_regs[ESP], out_regs[7]
             );
-            if self.mid && row.mid_apart {
+            if self.is_separate_mid() {
+                self.use_body(&name);
                 self.body += &row.call(
                     &tag,
                     How::Jump,
                     &format!("@{name}"),
                     &call_args(&out_regs, &format!("%{tag}pc")),
                 );
-            } else if self.mid && !row.mid_apart {
+            } else if self.is_shared_mid() {
                 let (rs, rm) = (self.fresh("res_s"), self.fresh("res_m"));
                 let _ = writeln!(self.body, "  br i1 %at_start, label %{rs}, label %{rm}");
                 self.label(rm);
+                self.use_body(&name);
                 self.body += &row.call(
                     &format!("{tag}m"),
                     How::Jump,
@@ -2611,14 +2620,27 @@ pub(super) fn emit_bodies(
             ..links
         };
         let live_all = vec![true; r.blocks.len()];
-        let promote = !r.hooked
-            && frame::will_promote(
+        let kept = |pc: &u32| {
+            links
+                .narrow
+                .is_none_or(|n| n.pc != r.pc || n.enter.contains(pc))
+        };
+        let kept_mid: Vec<usize> = r
+            .entries
+            .iter()
+            .filter(|&&(pc, _)| pc != r.pc && kept(&pc))
+            .map(|&(_, b)| b as usize)
+            .collect();
+        let split = !r.hooked
+            && !r.split
+            && frame::worth_wasm_split(
                 links.frames.and_then(|f| f.get(&r.pc)),
                 r,
+                &kept_mid,
                 &live_all,
                 row.arch != "wasm32",
             );
-        if promote {
+        if split {
             let plan = (vec_mask(r) & TC_X87 == 0)
                 .then(|| primary_entry(r, &[], links.addresses))
                 .flatten();
@@ -2630,11 +2652,18 @@ pub(super) fn emit_bodies(
                 ..links
             };
             emit_with(&mut first, r, tc, decls, mode, native_sse, &[], prim_links);
-            let resumes = first.contains(&format!("@{}(", mid_symbol(r.pc)));
+            let mid_call = format!("@{}(", mid_symbol(r.pc));
+            let resumes = first.contains(&mid_call);
+            let start_arg = format!(", i32 {})", r.pc as i32);
+            let start_arg_lead = format!(", i32 {}, i64 ", r.pc as i32);
+            let needs_mid_start = links.facts.is_some_and(|f| f.owner(r.pc))
+                || first.lines().any(|l| {
+                    l.contains(&mid_call) && (l.contains(&start_arg) || l.contains(&start_arg_lead))
+                });
             *out += &first;
             if resumes {
                 let mid_links = Links {
-                    mid_start: true,
+                    mid_start: needs_mid_start,
                     internal_mid: true,
                     ..links
                 };
