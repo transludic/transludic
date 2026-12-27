@@ -315,7 +315,9 @@ fn real_mode_int0_divide_by_zero_overflow_and_aam0() {
 }
 
 #[test]
-fn real_mode_unhooked_div_overflow_truncates() {
+/// F16: a quotient overflow with IVT[0] still the BIOS stub stops, naming the faulting cs:ip, as DOS
+/// ends the program ("Divide overflow"); it isn't truncated.
+fn real_mode_unhooked_div_overflow_stops() {
     // 1000:0000: mov dx, 1; mov ax, 5; mov bx, 1; div bx; retf
     let prog = &[
         0xba, 0x01, 0x00, 0xb8, 0x05, 0x00, 0xbb, 0x01, 0x00, 0xf7, 0xf3, 0xcb,
@@ -329,15 +331,17 @@ fn real_mode_unhooked_div_overflow_truncates() {
     ctx.push16(0xf000);
     ctx.push16(0xff60);
     let mut host = Host(vec![]);
-    run_real(&mut ctx, 0x1000, 0, (0xf000, 0xff60), &mut host, 1000).unwrap();
+    let e = run_real(&mut ctx, 0x1000, 0, (0xf000, 0xff60), &mut host, 1000).unwrap_err();
+    assert!(e.contains("1000:0009"), "{e}");
+    // The fault leaves the registers as they were.
     assert_eq!(ctx.cpu.regs.get_ax(), 5);
-    assert_eq!(ctx.cpu.regs.get_dx(), 0);
+    assert_eq!(ctx.cpu.regs.get_dx(), 1);
 }
 
 /// H218: unhooked real-mode `div`, `idiv`, and `aam 0` must NOT invoke the protected-mode
 /// `ctx.divide_error` hook while still in real mode (doing so would clear IF, keep real_mode/
-/// segment registers mismatched, and truncate CS above 1 MB). Divide by zero stops aloud naming
-/// the linear faulting address; overflow truncates without invoking the PM hook.
+/// segment registers mismatched, and truncate CS above 1 MB). Divide by zero and overflow stop
+/// (F16), naming the faulting address, without invoking the PM hook.
 #[test]
 fn real_mode_unhooked_divide_skips_pm_hook_and_stops_on_zero() {
     let _serial = super::tests::serial();
@@ -348,6 +352,8 @@ fn real_mode_unhooked_divide_skips_pm_hook_and_stops_on_zero() {
         ("idiv zero", &[0xf6, 0xf9, 0xcb], 0x000a, 0x0000),
         // 1000:0000: aam 0 (D4 00) (#DE zero)
         ("aam zero", &[0xd4, 0x00, 0xcb], 0x002a, 0x0000),
+        // 1000:0000: idiv cl (F6 F9), 256 / 1 (#DE overflow)
+        ("idiv overflow", &[0xf6, 0xf9, 0xcb], 0x0100, 0x0001),
     ];
     for &(name, code, eax, ecx) in zero_cases {
         let mut ctx = context(&[(0x10000, code)]);
@@ -361,36 +367,55 @@ fn real_mode_unhooked_divide_skips_pm_hook_and_stops_on_zero() {
         ctx.push16(0xff60);
         let h = super::tests_ud::Handler::divide_error(0x10020);
         let mut host = Host(vec![]);
-        let (msg, failure) = super::tests_ud::stopped(|| {
-            let _ = run_real(&mut ctx, 0x1000, 0, (0xf000, 0xff60), &mut host, 1000);
-        });
+        crate::take_failure();
+        let msg =
+            run_real(&mut ctx, 0x1000, 0, (0xf000, 0xff60), &mut host, 1000).expect_err("stops");
+        let failure = crate::take_failure();
         assert!(
             h.seen().is_empty(),
             "{name}: protected-mode divide_error hook must not be called in real mode"
         );
         assert!(
-            msg.contains("0x10000"),
+            msg.contains("1000:0000"),
             "{name}: stop message must name faulting address: {msg}"
         );
         assert_eq!(failure, Some(("divide-error", 0x10000)), "{name}");
     }
+}
 
-    // Overflow with PM hook installed: must not invoke PM hook; truncates quotient.
-    let mut ctx = context(&[(0x10000, &[0xf6, 0xf9, 0xcb])]);
-    ctx.memory.write::<u16>(0, 0xfe00);
-    ctx.memory.write::<u16>(2, 0xf000);
-    ctx.cpu.regs.eax = 0x0100;
-    ctx.cpu.regs.ecx = 1;
+#[test]
+fn real_mode_pushf_popf_masking() {
+    // 16-bit real mode:
+    // push 0; popf; pushf; pop ax;
+    // push 0xffff; popf; pushf; pop bx;
+    // pushd 0xffffffff; popfd; pushfd; pop ecx;
+    // retf
+    const CODE: &[u8] = &[
+        0x6a, 0x00, 0x9d, 0x9c, 0x58, // push 0; popf; pushf; pop ax
+        0x68, 0xff, 0xff, 0x9d, 0x9c, 0x5b, // push 0xffff; popf; pushf; pop bx
+        0x66, 0x6a, 0xff, 0x66, 0x9d, 0x66, 0x9c, 0x66,
+        0x59, // pushd -1; popfd; pushfd; pop ecx
+        0xcb, // retf
+    ];
+    let mut ctx = context(&[(0x10000, CODE)]);
     ctx.cpu.regs.ss = 0x5000;
     ctx.cpu.regs.esp = 0x0100;
     ctx.push16(0xf000);
     ctx.push16(0xff60);
-    let h = super::tests_ud::Handler::divide_error(0x10020);
     let mut host = Host(vec![]);
     run_real(&mut ctx, 0x1000, 0, (0xf000, 0xff60), &mut host, 1000).unwrap();
-    assert!(
-        h.seen().is_empty(),
-        "idiv overflow: protected-mode divide_error hook must not be called in real mode"
+    assert_eq!(
+        ctx.cpu.regs.get_ax(),
+        0x0002,
+        "push 0; popf; pushf -> bit 1 = 1"
     );
-    assert_eq!(ctx.cpu.regs.get_ax(), 0);
+    assert_eq!(
+        ctx.cpu.regs.get_bx(),
+        0x7fd7,
+        "push 0xffff; popf; pushf -> all low non-reserved bits + bit 1"
+    );
+    assert_eq!(
+        ctx.cpu.regs.ecx, 0x0024_7fd7,
+        "pushd -1; popfd; pushfd -> user+IF+IOPL+bit1, VM/RF/reserved cleared"
+    );
 }

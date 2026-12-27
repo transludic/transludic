@@ -181,6 +181,33 @@ pub(crate) fn icon_size(hicon: u32) -> Option<(i32, i32)> {
     None
 }
 
+/// Bitmaps and dimensions `(mask, color, width, height)` of a real icon created with
+/// `CreateIconIndirect` (None for stand-ins or invalid handles).
+pub(super) fn icon_bitmaps(hicon: u32) -> Option<(u32, u32, i32, i32)> {
+    if hicon == 0 || is_freed(hicon) {
+        return None;
+    }
+    let (mask, color) = {
+        let map = icons();
+        let icon = map.get(&hicon)?;
+        (icon.mask, icon.color)
+    };
+    if color != 0 {
+        let (w, h, _) = bitmap_size(color)?;
+        Some((mask, color, w as i32, h as i32))
+    } else {
+        let (w, h, _) = bitmap_size(mask)?;
+        Some((mask, 0, w as i32, (h >> 1) as i32))
+    }
+}
+
+/// Whether `hicon` is a registered stand-in handle from LoadIcon/LoadCursor/LoadImage.
+pub(super) fn is_standin_icon(hicon: u32) -> bool {
+    hicon != 0
+        && !is_freed(hicon)
+        && (standins().by_handle.contains_key(&hicon) || (hicon >> 16) == 0xc)
+}
+
 /// Bitmap `h`'s width, height, bits a pixel, DIB flag, 16-bit masks, and palette, if it is a bitmap.
 fn bitmap_meta(h: u32) -> Option<(u32, u32, u8, bool, [u32; 3], Vec<gdi32::COLORREF>)> {
     match gdi32::lock().objects.get(HANDLE::from_raw(h)) {
@@ -276,19 +303,94 @@ fn bitmap_size(h: u32) -> Option<(u32, u32, u8)> {
     }
 }
 
+/// Decodes bitmap `src` into a new 32-bpp display-compatible DDB when SelectObject refuses
+/// `src` (non-1bpp/non-32bpp DDB or already selected), matching Wine's GetDIBits fallback in
+/// stretch_blt_icon without requiring temporary guest buffers.
+fn decode_bitmap_to_32bpp(ctx: &mut Context, src: u32) -> HANDLE {
+    let bmp = match gdi32::lock().objects.get(HANDLE::from_raw(src)) {
+        Some(gdi32::Object::Bitmap(b)) => b.clone(),
+        _ => return HANDLE::null(),
+    };
+    let (w, h) = (bmp.width, bmp.height);
+    if w == 0 || h == 0 {
+        return HANDLE::null();
+    }
+    let tmp = gdi32::new_bitmap(ctx, w, h);
+    if tmp.is_null() {
+        return HANDLE::null();
+    }
+    if bmp.pixels == 0 {
+        return tmp;
+    }
+    // The gdi32 lock ends with this statement: DeleteObject takes it again.
+    let dst = match gdi32::lock().objects.get(tmp) {
+        Some(gdi32::Object::Bitmap(b)) => Some((b.pixels, b.stride())),
+        _ => None,
+    };
+    let Some((dst_pixels, dst_stride)) = dst else {
+        DeleteObject(ctx, tmp);
+        return HANDLE::null();
+    };
+    let Some(src_bytes) =
+        crate::guest::bytes(&ctx.memory, bmp.pixels, bmp.pixels_len()).map(<[u8]>::to_vec)
+    else {
+        DeleteObject(ctx, tmp);
+        return HANDLE::null();
+    };
+    let Ok(w_usize) = usize::try_from(w) else {
+        DeleteObject(ctx, tmp);
+        return HANDLE::null();
+    };
+    let Some(row_bytes) = w_usize.checked_mul(4) else {
+        DeleteObject(ctx, tmp);
+        return HANDLE::null();
+    };
+    let mut rgba = vec![0u8; row_bytes];
+    let mut bgrx = vec![0u8; row_bytes];
+    for y in 0..h {
+        let stored_y = if bmp.is_bottom_up {
+            h.saturating_sub(1).saturating_sub(y)
+        } else {
+            y
+        };
+        bmp.read_pixels(&src_bytes, stored_y, 0, w, &mut rgba);
+        for (s, d) in rgba.chunks_exact(4).zip(bgrx.chunks_exact_mut(4)) {
+            if let ([r, g, b, _], [db, dg, dr, dx]) = (s, d) {
+                *db = *b;
+                *dg = *g;
+                *dr = *r;
+                *dx = 0;
+            }
+        }
+        let dst_at = u64::from(dst_pixels)
+            .saturating_add(u64::from(y).saturating_mul(u64::from(dst_stride)));
+        if let Ok(at) = u32::try_from(dst_at) {
+            crate::guest::write_bytes(&mut ctx.memory, at, &bgrx);
+        }
+    }
+    tmp
+}
+
 /// Bitmap `src` (width x height) stretched into `hdc_dst`'s (0, 0, w, h).
 // Wine: dlls/user32/cursoricon.c stretch_blt_icon
 fn stretch_blt_icon(ctx: &mut Context, hdc_dst: HDC, w: i32, h: i32, src: u32, sw: i32, sh: i32) {
     let hdc = CreateCompatibleDC(ctx, HDC::null());
-    if SelectObject(ctx, hdc, HANDLE::from_raw(src)).is_null() {
-        // Wine copies such a bitmap (one selected into another DC) through GetDIBits and
-        // StretchDIBits instead.
-        crate::faked::faked!(
-            "user32",
-            "CreateIconIndirect: a bitmap that can't be selected isn't copied into the icon (Wine: GetDIBits + StretchDIBits)"
-        );
-    } else {
+    let prev = SelectObject(ctx, hdc, HANDLE::from_raw(src));
+    if !prev.is_null() {
         StretchBlt(ctx, hdc_dst, 0, 0, w, h, hdc, 0, 0, sw, sh, SRCCOPY);
+        SelectObject(ctx, hdc, prev);
+    } else {
+        // Wine: dlls/user32/cursoricon.c stretch_blt_icon falls back to GetDIBits + StretchDIBits
+        // when SelectObject refuses the source (non-display-depth DDB or already selected).
+        let tmp = decode_bitmap_to_32bpp(ctx, src);
+        if !tmp.is_null() {
+            let prev = SelectObject(ctx, hdc, tmp);
+            if !prev.is_null() {
+                StretchBlt(ctx, hdc_dst, 0, 0, w, h, hdc, 0, 0, sw, sh, SRCCOPY);
+                SelectObject(ctx, hdc, prev);
+            }
+            DeleteObject(ctx, tmp);
+        }
     }
     DeleteDC(ctx, hdc);
 }
@@ -746,9 +848,14 @@ fn copy_icon_or_cursor_sized(
     let found = icons()
         .get(&h_icon)
         .map(|i| (i.is_icon, i.hotspot, i.mask, i.color));
+    // Looked up in a statement of its own: making the icon runs without the table's lock.
+    let standin = match found {
+        Some(_) => None,
+        None => standins().by_handle.get(&h_icon).cloned(),
+    };
     let (is_icon, hotspot, mask, color, owns_source) = if let Some(icon) = found {
         (icon.0, icon.1, icon.2, icon.3, false)
-    } else if let Some(standin) = standins().by_handle.get(&h_icon).cloned() {
+    } else if let Some(standin) = standin {
         if let Some((is_icon, hotspot, mask, color)) = resolve_standin(ctx, &standin, target_size) {
             (is_icon, hotspot, mask, color, true)
         } else {
@@ -932,6 +1039,39 @@ pub(crate) fn get_window_icon(ctx: &mut Context, hwnd: u32, icon_type: u32) -> u
     }
 }
 
+/// Wine: dlls/user32/cursoricon.c CopyIcon: duplicates an icon or cursor handle with its
+/// original dimensions and type. Handles both CreateIconIndirect icons and LoadIcon/LoadCursor
+/// stand-in handles, and LoadCursorFromFile's (Wine run of the probe smaller.c: a new cursor).
+// provenance: wine-informed dlls/user32/cursoricon.c CopyIcon
+#[win32_derive::dllexport]
+pub fn CopyIcon(ctx: &mut Context, hIcon: u32) -> u32 {
+    const IMAGE_ICON: u32 = 1;
+    const IMAGE_CURSOR: u32 = 2;
+    if hIcon == 0 || is_freed(hIcon) {
+        crate::kernel32::set_last_error(ERROR_INVALID_CURSOR_HANDLE);
+        return 0;
+    }
+    if let Some(copy) = super::cursor_file::copy(hIcon) {
+        return copy;
+    }
+    let is_icon = if let Some(icon) = icons().get(&hIcon) {
+        icon.is_icon
+    } else if let Some(standin) = standins().by_handle.get(&hIcon) {
+        standin.is_icon
+    } else {
+        crate::kernel32::set_last_error(ERROR_INVALID_CURSOR_HANDLE);
+        return 0;
+    };
+    CopyImage(
+        ctx,
+        hIcon,
+        if is_icon { IMAGE_ICON } else { IMAGE_CURSOR },
+        0,
+        0,
+        0,
+    )
+}
+
 /// Wine: dlls/user32/cursoricon.c CopyImage.
 #[win32_derive::dllexport]
 pub fn CopyImage(
@@ -983,10 +1123,25 @@ pub fn CopyImage(
                 }
                 return 0;
             }
-            let old_src = SelectObject(ctx, src_dc, HANDLE::from_raw(hImage));
+            let mut tmp_src = HANDLE::null();
+            let mut old_src = SelectObject(ctx, src_dc, HANDLE::from_raw(hImage));
+            if old_src.is_null() {
+                tmp_src = decode_bitmap_to_32bpp(ctx, hImage);
+                if !tmp_src.is_null() {
+                    old_src = SelectObject(ctx, src_dc, tmp_src);
+                }
+                if old_src.is_null() {
+                    if !tmp_src.is_null() {
+                        DeleteObject(ctx, tmp_src);
+                    }
+                    DeleteDC(ctx, src_dc);
+                    DeleteDC(ctx, dst_dc);
+                    return 0;
+                }
+            }
             // Wine: dlls/user32/cursoricon.c CopyImage: LR_MONOCHROME is ignored when
             // LR_CREATEDIBSECTION is present.
-            let dst = if want_dib {
+            let mut dst = if want_dib {
                 create_dib_for_copy(ctx, dst_dc, w, h, bpp, masks, &palette)
             } else if fuFlags & LR_MONOCHROME != 0 || bpp == 1 {
                 CreateBitmap(ctx, w, h, 1, 1, 0)
@@ -995,16 +1150,28 @@ pub fn CopyImage(
             };
             if !dst.is_null() {
                 let old_dst = SelectObject(ctx, dst_dc, dst);
-                if w == sw as i32 && h == sh as i32 {
-                    BitBlt(ctx, dst_dc, 0, 0, w, h, src_dc, 0, 0, SRCCOPY);
+                if old_dst.is_null() {
+                    DeleteObject(ctx, dst);
+                    dst = HANDLE::null();
                 } else {
-                    StretchBlt(
-                        ctx, dst_dc, 0, 0, w, h, src_dc, 0, 0, sw as i32, sh as i32, SRCCOPY,
-                    );
+                    let ok = if w == sw as i32 && h == sh as i32 {
+                        BitBlt(ctx, dst_dc, 0, 0, w, h, src_dc, 0, 0, SRCCOPY)
+                    } else {
+                        StretchBlt(
+                            ctx, dst_dc, 0, 0, w, h, src_dc, 0, 0, sw as i32, sh as i32, SRCCOPY,
+                        )
+                    };
+                    SelectObject(ctx, dst_dc, old_dst);
+                    if !ok {
+                        DeleteObject(ctx, dst);
+                        dst = HANDLE::null();
+                    }
                 }
-                SelectObject(ctx, dst_dc, old_dst);
             }
             SelectObject(ctx, src_dc, old_src);
+            if !tmp_src.is_null() {
+                DeleteObject(ctx, tmp_src);
+            }
             DeleteDC(ctx, src_dc);
             DeleteDC(ctx, dst_dc);
             if !dst.is_null() && fuFlags & LR_COPYDELETEORG != 0 {
@@ -1014,6 +1181,12 @@ pub fn CopyImage(
         }
         IMAGE_ICON | IMAGE_CURSOR => {
             let Some((orig_w, orig_h)) = icon_size(hImage) else {
+                if super::cursor_file::is_file_cursor(hImage) {
+                    crate::faked::faked!(
+                        "user32",
+                        "CopyImage: no copy of a cursor from LoadCursorFromFile (NULL, ERROR_INVALID_CURSOR_HANDLE)"
+                    );
+                }
                 crate::kernel32::set_last_error(ERROR_INVALID_CURSOR_HANDLE);
                 return 0;
             };
@@ -1123,16 +1296,30 @@ fn copy_bitmap(ctx: &mut Context, bitmap: u32) -> u32 {
     let (w, h) = (w as i32, h as i32);
     let src = CreateCompatibleDC(ctx, HDC::null());
     let dst = CreateCompatibleDC(ctx, HDC::null());
-    SelectObject(ctx, src, HANDLE::from_raw(bitmap));
+    let prev_src = SelectObject(ctx, src, HANDLE::from_raw(bitmap));
+    if prev_src.is_null() {
+        DeleteDC(ctx, dst);
+        DeleteDC(ctx, src);
+        return decode_bitmap_to_32bpp(ctx, bitmap).to_raw();
+    }
     let copy = if bpp == 1 {
         CreateBitmap(ctx, w, h, 1, 1, 0)
     } else {
         CreateCompatibleBitmap(ctx, src, w, h)
     };
     if !copy.is_null() {
-        SelectObject(ctx, dst, copy);
+        let prev_dst = SelectObject(ctx, dst, copy);
+        if prev_dst.is_null() {
+            DeleteObject(ctx, copy);
+            SelectObject(ctx, src, prev_src);
+            DeleteDC(ctx, dst);
+            DeleteDC(ctx, src);
+            return 0;
+        }
         BitBlt(ctx, dst, 0, 0, w, h, src, 0, 0, SRCCOPY);
+        SelectObject(ctx, dst, prev_dst);
     }
+    SelectObject(ctx, src, prev_src);
     DeleteDC(ctx, dst);
     DeleteDC(ctx, src);
     copy.to_raw()

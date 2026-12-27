@@ -115,11 +115,13 @@ fn run(
                 .into_iter()
                 .map(|s| format!("interp: {s}")),
         );
-        // The harness compares CF PF ZF SF OF; AF, DF and ID too (both runs keep them).
-        let more = AF | DF | ID;
+        // The harness compares CF PF ZF SF OF; DF and ID too (both runs keep them).
+        // Compiled code omits unread AF (D2) while the interpreter computes it per SDM;
+        // tests with an AF reader (BCD, lahf) check AF in their own oracle.
+        let more = DF | ID;
         if c.flags & more != i.flags & more {
             bad.push(format!(
-                "AF DF ID: compiled {:#x}, interp {:#x}",
+                "DF ID: compiled {:#x}, interp {:#x}",
                 c.flags & more,
                 i.flags & more
             ));
@@ -282,12 +284,12 @@ fn tc_ops2_flags_image() {
             a.ret()
         })],
         |k, ctx| {
-            let v = mix(k, 2) as u32 & SETTABLE;
+            let v = (mix(k, 2) as u32 & SETTABLE) | runtime::Flags::FIXED_1;
             ctx.memory.write::<u32>(IN, v);
         },
         |_, p, c| {
             let mut bad = Vec::new();
-            let v = word(&p.mem, IN).unwrap_or(0);
+            let v = word(&p.mem, IN).unwrap_or(0) & SETTABLE;
             let host = native_flags(v) & SETTABLE;
             want(&mut bad, "host image", host, v);
             want(
@@ -672,7 +674,7 @@ fn tc_ops2_bcd() {
     );
 }
 
-/// Each aaa .. das execution is noted (runtime ops/bcd.rs: AF isn't modelled), and the shared
+/// Each aaa .. das execution is noted (runtime ops/bcd.rs), and the shared
 /// helper (`tcir_bcd`) packs `bcd`'s eax and flags.
 #[test]
 fn bcd_notes_each_execution() {
@@ -681,6 +683,146 @@ fn bcd_notes_each_execution() {
     assert!(runtime::af_notes() > before);
     let (want_eax, flags, _) = sdm_bcd("aaa", 0x0000_000a, 0);
     assert_eq!(x, (flags as u64) << 32 | want_eax as u64);
+}
+
+/// Multi-instruction AF + BCD sequences, compiled and interpreted: add/aaa, sub/aas, add/daa,
+/// sub/das, the hex-digit idiom `cmp al, 10; sbb al, 0x69; das`, cross-block `add; jmp; aaa`,
+/// `lahf`/`sahf` with AF, and `ucomiss`/`ucomisd` clearing AF.
+#[test]
+fn tc_ops2_af_and_bcd_sequences() {
+    let cases = vec![
+        case("add_aaa", |a| {
+            a.add(al, bl)?;
+            a.aaa()?;
+            a.ret()
+        }),
+        case("sub_aas", |a| {
+            a.sub(al, bl)?;
+            a.aas()?;
+            a.ret()
+        }),
+        case("add_daa", |a| {
+            a.add(al, bl)?;
+            a.daa()?;
+            a.ret()
+        }),
+        case("sub_das", |a| {
+            a.sub(al, bl)?;
+            a.das()?;
+            a.ret()
+        }),
+        case("hex_das", |a| {
+            a.and(eax, 0x0f)?;
+            a.cmp(al, 10)?;
+            a.sbb(al, 0x69)?;
+            a.das()?;
+            a.ret()
+        }),
+        case("cross_block_aaa", |a| {
+            let mut l = a.create_label();
+            a.add(al, bl)?;
+            a.jmp(l)?;
+            a.nop()?;
+            a.set_label(&mut l)?;
+            a.aaa()?;
+            a.ret()
+        }),
+        case("af_lahf_sahf_ucomi", |a| {
+            a.add(al, bl)?;
+            a.lahf()?;
+            a.mov(ecx, eax)?;
+            a.neg(bl)?;
+            a.lahf()?;
+            a.mov(edx, eax)?;
+            a.mov(eax, ecx)?;
+            a.sahf()?;
+            a.ucomiss(xmm0, xmm1)?;
+            a.lahf()?;
+            a.ret()
+        }),
+    ];
+    run(
+        "tc_ops2_af_and_bcd_sequences",
+        cases,
+        |k, ctx| {
+            let r = mix(k, 17);
+            ctx.cpu.regs.eax = (r as u32) & 0xffff;
+            ctx.cpu.regs.ebx = ((r >> 16) as u32) & 0xff;
+            ctx.cpu.flags = runtime::Flags::from_bits_retain(((r >> 24) as u32) & BCD_IN);
+        },
+        |name, p, c| {
+            let mut bad = Vec::new();
+            let a = p.regs[0] as u8;
+            let b = p.regs[3] as u8;
+            match name {
+                "add_aaa" | "cross_block_aaa" => {
+                    let sum = a.wrapping_add(b);
+                    let af = if ((a ^ b ^ sum) & 0x10) != 0 { AF } else { 0 };
+                    let acc = (p.regs[0] & !0xff) | sum as u32;
+                    let (want_eax, f, defined) = sdm_bcd("aaa", acc, af);
+                    want(&mut bad, "eax", c.regs[0], want_eax);
+                    want(&mut bad, "flags", c.flags & defined, f & defined);
+                }
+                "sub_aas" => {
+                    let diff = a.wrapping_sub(b);
+                    let af = if ((a ^ b ^ diff) & 0x10) != 0 { AF } else { 0 };
+                    let acc = (p.regs[0] & !0xff) | diff as u32;
+                    let (want_eax, f, defined) = sdm_bcd("aas", acc, af);
+                    want(&mut bad, "eax", c.regs[0], want_eax);
+                    want(&mut bad, "flags", c.flags & defined, f & defined);
+                }
+                "add_daa" => {
+                    let (sum, cf) = a.overflowing_add(b);
+                    let fl =
+                        if cf { CF } else { 0 } | if ((a ^ b ^ sum) & 0x10) != 0 { AF } else { 0 };
+                    let acc = (p.regs[0] & !0xff) | sum as u32;
+                    let (want_eax, f, defined) = sdm_bcd("daa", acc, fl);
+                    want(&mut bad, "eax", c.regs[0], want_eax);
+                    want(&mut bad, "flags", c.flags & defined, f & defined);
+                }
+                "sub_das" => {
+                    let (diff, cf) = a.overflowing_sub(b);
+                    let fl =
+                        if cf { CF } else { 0 } | if ((a ^ b ^ diff) & 0x10) != 0 { AF } else { 0 };
+                    let acc = (p.regs[0] & !0xff) | diff as u32;
+                    let (want_eax, f, defined) = sdm_bcd("das", acc, fl);
+                    want(&mut bad, "eax", c.regs[0], want_eax);
+                    want(&mut bad, "flags", c.flags & defined, f & defined);
+                }
+                "hex_das" => {
+                    const HEX: &[u8] = b"0123456789ABCDEF";
+                    want(&mut bad, "al", c.regs[0] as u8, HEX[(a & 0x0f) as usize]);
+                }
+                "af_lahf_sahf_ucomi" => {
+                    let sum = a.wrapping_add(b);
+                    let want_af1 = ((a ^ b ^ sum) & 0x10) != 0;
+                    want(
+                        &mut bad,
+                        "lahf add AF",
+                        ((c.regs[1] >> 8) & 0x10) != 0,
+                        want_af1,
+                    );
+                    want(
+                        &mut bad,
+                        "lahf add bit1",
+                        ((c.regs[1] >> 8) & 0x02) != 0,
+                        true,
+                    );
+                    let want_af2 = (b & 0x0f) != 0;
+                    want(
+                        &mut bad,
+                        "lahf neg AF",
+                        ((c.regs[2] >> 8) & 0x10) != 0,
+                        want_af2,
+                    );
+                    want(&mut bad, "ucomiss clears AF", c.flags & AF, 0);
+                    want(&mut bad, "lahf ucomiss AF", (c.regs[0] >> 8) & 0x10, 0);
+                }
+                _ => {}
+            }
+            bad
+        },
+    );
 }
 
 // ---- lock-prefixed read-modify-writes (host CPU).

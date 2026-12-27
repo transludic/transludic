@@ -102,11 +102,14 @@ pub(super) fn marks(
         log::warn!("tc IR: {unknown_esp_rets} ret(s) with unknown ESP (flags not kept; H366/H433)");
     }
     let lowered = |pc: &u32| facts.funcs.contains_key(pc);
-    let reads = Reads::new(part, blocks, &lowered);
     // A function with an instruction the runtime doesn't step is mostly data that discovery took
     // for code, and would stop there. It says what it reads, and the program is built.
     let stops = ir.steps.iter().filter(|s| s.kind == Kind::Stops);
     let stops: BTreeSet<u32> = stops.map(|s| s.func).collect();
+    // Functions that aren't lowered or that stop don't contribute to any callee's `after` set, so
+    // their reads aren't blamed on an unrelated callee.
+    let active = |pc: &u32| lowered(pc) && !stops.contains(pc);
+    let reads = Reads::new(part, blocks, &active);
     let (undefined, warnings) = reads.undefined(&lowered, &|pc| told.open(pc), whole);
     let (warned, undefined): (Vec<_>, Vec<_>) = undefined
         .into_iter()
@@ -298,9 +301,13 @@ pub(super) fn marks(
     })
 }
 
-/// The arithmetic flags, as iced names them (tc has no AF).
-const ARITH: u32 =
-    RflagsBits::CF | RflagsBits::PF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
+/// The arithmetic flags, as iced names them.
+const ARITH: u32 = RflagsBits::CF
+    | RflagsBits::PF
+    | RflagsBits::AF
+    | RflagsBits::ZF
+    | RflagsBits::SF
+    | RflagsBits::OF;
 
 /// What the code from some point on does with the flags it finds there.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -318,6 +325,8 @@ enum Callee {
     Table(Vec<u32>),
     /// Through an unknown pointer, or into Windows.
     Open,
+    /// A builtin call that never returns (`ExitProcess`, `exit`, ...).
+    NoReturn,
 }
 
 /// Who reads which flags: from the x86 instructions, over the whole module.
@@ -335,7 +344,7 @@ impl<'a> Reads<'a> {
     fn new(
         part: &'a Partition,
         blocks: &'a HashMap<u32, Block>,
-        lowered: &dyn Fn(&u32) -> bool,
+        active: &dyn Fn(&u32) -> bool,
     ) -> Reads<'a> {
         let mut r = Reads {
             part,
@@ -360,22 +369,24 @@ impl<'a> Reads<'a> {
         loop {
             let mut more: Vec<(u32, u32)> = Vec::new();
             for f in &part.funcs {
+                if !active(&f.entry) {
+                    continue;
+                }
                 let own = r.after(f.entry);
-                let reads = if lowered(&f.entry) { ARITH } else { 0 };
                 for code in f.blocks.iter().filter_map(|b| r.code(*b)) {
                     r.walk(code, &mut |_, callee, then| match callee {
                         Callee::Code(t) => {
-                            more.push((t, then.read & reads | then.pass & own));
+                            more.push((t, then.read | then.pass & own));
                         }
                         Callee::Table(ts) => {
-                            let bits = then.read & reads | then.pass & own;
+                            let bits = then.read | then.pass & own;
                             if bits != 0 {
                                 for t in ts {
                                     more.push((t, bits));
                                 }
                             }
                         }
-                        Callee::Open => {}
+                        Callee::Open | Callee::NoReturn => {}
                     });
                     // A jump into another function: that one returns for this. (A block of
                     // this one can have another function as its owner.)
@@ -421,12 +432,17 @@ impl<'a> Reads<'a> {
     }
 
     fn callee(&self, call: &Instr) -> Callee {
-        if call.hint.is_some() {
-            return Callee::Open;
+        if let Some(hint) = &call.hint {
+            return if super::pops::no_return(hint) {
+                Callee::NoReturn
+            } else {
+                Callee::Open
+            };
         }
         if let Some(t) = func::near_target(&call.iced) {
             return match func::resolve_call(self.blocks, t) {
                 CallTarget::Code(t) => Callee::Code(t),
+                CallTarget::Builtin(name) if super::pops::no_return(name) => Callee::NoReturn,
                 CallTarget::Builtin(_) => Callee::Open,
             };
         }
@@ -462,9 +478,14 @@ impl<'a> Reads<'a> {
             match i.iced.flow_control() {
                 FlowControl::Call | FlowControl::IndirectCall => {
                     let callee = self.callee(i);
+                    if matches!(callee, Callee::NoReturn) {
+                        now = Fate::default();
+                        continue;
+                    }
                     let first = match &callee {
                         Callee::Code(t) => of(*t),
                         Callee::Table(_) | Callee::Open => Fate::default(),
+                        Callee::NoReturn => unreachable!(),
                     };
                     call(i, callee, now);
                     now = Fate {
@@ -483,7 +504,14 @@ impl<'a> Reads<'a> {
                 Mnemonic::Pushf | Mnemonic::Pushfd | Mnemonic::Pushfq => 0,
                 _ => i.iced.rflags_read() & ARITH,
             };
-            let written = i.iced.rflags_modified();
+            let written = if matches!(
+                i.iced.mnemonic(),
+                Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
+            ) {
+                i.iced.rflags_modified() & !RflagsBits::AF
+            } else {
+                i.iced.rflags_modified()
+            };
             now.read = read | now.read & !written;
             now.pass &= !written;
         }
@@ -526,7 +554,7 @@ impl<'a> Reads<'a> {
                     {
                         has_pointer_call = true;
                     }
-                    Callee::Open => {}
+                    Callee::Open | Callee::NoReturn => {}
                 });
                 for t in self.successors(code) {
                     if !f.blocks.contains(&t) {
@@ -579,7 +607,8 @@ impl<'a> Reads<'a> {
                 && open(f.entry)
                 && !direct_targets.contains(&f.entry)
             {
-                let bits = self.entry.get(&f.entry).copied().unwrap_or_default().read;
+                let bits =
+                    self.entry.get(&f.entry).copied().unwrap_or_default().read & !RflagsBits::AF;
                 if bits != 0 {
                     warnings.insert(format!(
                         "function {:#x}: {} read at entry of a pointer-called function, \
@@ -590,6 +619,9 @@ impl<'a> Reads<'a> {
                 }
             }
             let mut report = |i: &Instr, bits: u32, what: &str| {
+                // G2: leave AF out of undefined-flag refusals (AF after an opaque call is
+                // architectural noise like `lahf`/`pushfd` or unanalyzed data, not an ABI flag).
+                let bits = bits & !RflagsBits::AF;
                 if bits != 0 {
                     let at = i.ip.to_addr();
                     let what = format!(
@@ -605,6 +637,7 @@ impl<'a> Reads<'a> {
                 let end = code.last().map(|i| (i, i.iced.flow_control()));
                 if let Some((i, FlowControl::IndirectBranch)) = end
                     && self.successors(code).is_empty()
+                    && !i.hint.as_deref().is_some_and(super::pops::no_return)
                 {
                     report(i, own, "jump through a pointer or into Windows");
                 }
@@ -639,6 +672,7 @@ impl<'a> Reads<'a> {
                             }
                         }
                         Callee::Table(_) => {}
+                        Callee::NoReturn => {}
                         Callee::Code(t) => {
                             // Without an owner it is no code tc has: garbage, or a call that
                             // the interpreter takes.
@@ -765,6 +799,7 @@ pub(super) fn list(
                         });
                         ("table", targets.join(","), joined(bits & pass, "+"))
                     }
+                    Callee::NoReturn => return,
                     Callee::Open => {
                         let builtin =
                             || match func::resolve_call(blocks, func::near_target(&i.iced)?) {
@@ -818,6 +853,7 @@ fn joined(bits: u32, sep: &str) -> String {
     let all = [
         (RflagsBits::CF, "CF"),
         (RflagsBits::PF, "PF"),
+        (RflagsBits::AF, "AF"),
         (RflagsBits::ZF, "ZF"),
         (RflagsBits::SF, "SF"),
         (RflagsBits::OF, "OF"),

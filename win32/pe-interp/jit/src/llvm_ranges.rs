@@ -366,7 +366,7 @@ pub(super) struct LoopBases {
     const_accesses: HashMap<(usize, V), (u32, u32, IdxExt, u64)>,
     /// Inclusive `[min_ea, max_ea]` byte start addresses for each `const_accesses` entry.
     const_extrema: HashMap<(usize, V), (u64, u64)>,
-    guards: HashMap<(usize, B), GuardedLoop>,
+    pub(super) guards: HashMap<(usize, B), GuardedLoop>,
     guarded_accesses: HashMap<(usize, V), (B, u32, Option<(u32, u32, IdxExt)>, i32)>,
     dom_u32: HashMap<(usize, u32), (u32, u32)>,
     /// Per-block bitmask of GPR params used with `IdxExt::Zext` in proved accesses.
@@ -2125,7 +2125,8 @@ impl ByteBases {
         // the first iteration, with its actual incoming register values.
         let pc = c.r.blocks[self.head as usize].pc;
         if c.row.is_some() {
-            c.enter_mid(args, pc);
+            let spill = c.frame.edge_enter_mid_spill(c.at);
+            c.enter_mid(args, pc, spill);
             c.label("lookup_start".into());
             return;
         }
@@ -2289,7 +2290,8 @@ impl Lx<'_> {
         let b = &self.r.blocks[bi];
         if self.row.is_some() {
             let args: Vec<_> = (0..NP).map(|k| format!("%b{bi}_p{k}")).collect();
-            return self.enter_mid(&args, b.pc);
+            let spill = self.frame.enter_mid_spill();
+            return self.enter_mid(&args, b.pc, spill);
         }
         for k in 0..NP as u32 {
             if self.dirty & (1 << k) != 0 {
@@ -2388,7 +2390,8 @@ impl Lx<'_> {
         self.label(fail);
         let pc = self.r.blocks[head as usize].pc;
         if self.row.is_some() {
-            self.enter_mid(args, pc);
+            let spill = self.frame.edge_enter_mid_spill(self.at);
+            self.enter_mid(args, pc, spill);
         } else {
             for (k, arg) in args.iter().enumerate() {
                 self.store_state(param_off(k as u32), arg);

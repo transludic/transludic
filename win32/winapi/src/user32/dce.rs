@@ -624,6 +624,27 @@ pub fn is_dce(hdc: HDC) -> bool {
     dces().iter().any(|d| d.hdc == hdc)
 }
 
+/// Wine: free_dce for an unregistered class: deletes its CS_CLASSDC entry and underlying GDI DC.
+pub fn forget_class(class_id: u32) {
+    let mut removed = Vec::new();
+    let mut list = dces();
+    list.retain_mut(|d| {
+        if d.kind == Kind::Class(class_id) {
+            removed.push((d.hdc, std::mem::take(&mut d.clip_rgn)));
+            return false;
+        }
+        true
+    });
+    drop(list);
+    let mut gdi = gdi32::lock();
+    for (hdc, rgn) in removed {
+        gdi.release_dc(hdc);
+        if rgn != 0 {
+            gdi.objects.remove(gdi32::HGDIOBJ::from_raw(rgn));
+        }
+    }
+}
+
 /// Wine: free_dce for a destroyed window: its own DC is deleted, a class DC it holds is let
 /// go (it keeps its attributes), and cache DCs it holds are released and disabled.
 pub fn forget_window(hwnd: u32) {

@@ -13,6 +13,7 @@ import { transformWithOxc } from "vite";
 const dir = mkdtempSync(join(tmpdir(), "presentfree-test-"));
 const src = readFileSync(new URL("./present.ts", import.meta.url), "utf8");
 writeFileSync(join(dir, "present.js"), (await transformWithOxc(src, "present.ts", { lang: "ts" })).code);
+writeFileSync(join(dir, "gamma.js"), (await transformWithOxc(readFileSync(new URL("./gamma.ts", import.meta.url), "utf8"), "gamma.ts", { lang: "ts" })).code);
 writeFileSync(join(dir, "gpuloss.js"), "export function watchRestore() {} export function verifyWebGL() { return { ok: true }; }\n");
 writeFileSync(join(dir, "screen.js"), 'export const SCALE = "sharp"; export function fit() { return [0, 0, 1, 1]; } export function setGameSize() {}\n');
 writeFileSync(join(dir, "scalers.js"), "export const vertex = ''; export const sharp = '';\n");

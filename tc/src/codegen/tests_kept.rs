@@ -1153,6 +1153,7 @@ fn h104_executed_post_call_loop_steps_independent_of_n() {
                     runtime::interp_api::Flow::Jump(t)
                     | runtime::interp_api::Flow::Call(t)
                     | runtime::interp_api::Flow::Ret(t) => t,
+                    _ => panic!("no fault and no 16-bit call in this loop"),
                 };
                 steps += 1;
             }

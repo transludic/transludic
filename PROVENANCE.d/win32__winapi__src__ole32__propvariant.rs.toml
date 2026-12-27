@@ -1,0 +1,12 @@
+# win32/winapi/src/ole32/propvariant.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/ole32/propvariant.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["free_clipdata_payload", "prop_variant_clear_inner", "prop_variant_copy_inner"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/combase/combase.c propvar_free_cf_array, PropVariantClear", "wine-12.0-rc1 dlls/combase/combase.c PropVariantCopy"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "free_clipdata_payload and prop_variant_clear_inner follow Wine dlls/combase/combase.c; the rest of the file is wine-informed; prop_variant_copy_inner labelled as following Wine (ticket 3398)"

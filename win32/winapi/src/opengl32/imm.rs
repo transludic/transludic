@@ -49,15 +49,15 @@ fn ni(c: u32) -> f32 {
 /// there), so it is kept for glGet(GL_CURRENT_INDEX).
 #[win32_derive::dllexport(nolock)]
 pub fn glIndexf(_ctx: &mut Context, c: f32) {
+    if list::save(move |x| glIndexf(x, c)) {
+        return;
+    }
     if crate::gl::active() {
         // The compatibility front keeps no index: registered, never silent.
         crate::faked::faked!(
             "opengl32",
             "glIndex on the compatibility front: index not kept"
         );
-        return;
-    }
-    if list::save(move |x| glIndexf(x, c)) {
         return;
     }
     set_index(c);
@@ -68,11 +68,11 @@ pub fn glIndexf(_ctx: &mut Context, c: f32) {
 /// the flag is kept for glGet(GL_EDGE_FLAG).
 #[win32_derive::dllexport(nolock)]
 pub fn glEdgeFlag(_ctx: &mut Context, flag: u32) {
-    if crate::gl::active() {
-        crate::faked::faked!("opengl32", "glEdgeFlag on the compatibility front: ignored");
+    if list::save(move |x| glEdgeFlag(x, flag)) {
         return;
     }
-    if list::save(move |x| glEdgeFlag(x, flag)) {
+    if crate::gl::active() {
+        crate::faked::faked!("opengl32", "glEdgeFlag on the compatibility front: ignored");
         return;
     }
     set_edge_flag(flag as u8 != 0);
@@ -815,26 +815,18 @@ pub fn glIndexubv(ctx: &mut Context, v: u32) {
     glIndexub(ctx, c);
 }
 
-// ---- Display lists (GL 1.1 spec 5.4; the state and rules are list.rs). The compatibility
-// front has none: there they stay unimplemented (registered).
+// ---- Display lists (GL 1.1 spec 5.4; the state and rules are list.rs), shared by both the
+// GL 1.x front and the compatibility front (gl/).
 
 // Mesa: mesa/main/dlist.c _mesa_NewList
 #[win32_derive::dllexport(nolock)]
 pub fn glNewList(_ctx: &mut Context, name: u32, mode: u32) {
-    if crate::gl::active() {
-        crate::unimplemented_call!("opengl32!glNewList", 0u32, name, mode);
-        return;
-    }
     list::new_list(name, mode);
 }
 
 // Mesa: mesa/main/dlist.c _mesa_EndList
 #[win32_derive::dllexport(nolock)]
 pub fn glEndList(_ctx: &mut Context) {
-    if crate::gl::active() {
-        crate::unimplemented_call!("opengl32!glEndList", 0u32);
-        return;
-    }
     list::end_list();
 }
 
@@ -842,10 +834,6 @@ pub fn glEndList(_ctx: &mut Context) {
 // Mesa: mesa/main/dlist.c _mesa_CallList
 #[win32_derive::dllexport(nolock)]
 pub fn glCallList(ctx: &mut Context, name: u32) {
-    if crate::gl::active() {
-        crate::unimplemented_call!("opengl32!glCallList", 0u32, name);
-        return;
-    }
     if list::save(move |c| glCallList(c, name)) {
         return;
     }
@@ -855,12 +843,9 @@ pub fn glCallList(ctx: &mut Context, name: u32) {
 /// glCallLists (5.4): `n` names of type `ty` at `lists`, each added to glListBase's value when
 /// the call runs. GL_2_BYTES..GL_4_BYTES are big-endian byte groups; floats are truncated
 /// (Mesa: main/dlist.c translate_id). Compiled with the names read now.
+// Mesa: mesa/main/dlist.c _mesa_CallLists
 #[win32_derive::dllexport(nolock)]
 pub fn glCallLists(ctx: &mut Context, n: i32, ty: u32, lists: u32) {
-    if crate::gl::active() {
-        crate::unimplemented_call!("opengl32!glCallLists", 0u32, n as u32, ty, lists);
-        return;
-    }
     let size = match ty {
         0x1400 | 0x1401 => 1,                   // GL_BYTE, GL_UNSIGNED_BYTE
         0x1402 | 0x1403 | 0x1407 => 2,          // GL_SHORT, GL_UNSIGNED_SHORT, GL_2_BYTES
@@ -915,10 +900,6 @@ fn call_lists(ctx: &mut Context, ids: &[u32]) {
 // Mesa: mesa/main/dlist.c _mesa_ListBase
 #[win32_derive::dllexport(nolock)]
 pub fn glListBase(_ctx: &mut Context, base: u32) {
-    if crate::gl::active() {
-        crate::unimplemented_call!("opengl32!glListBase", 0u32, base);
-        return;
-    }
     if list::save(move |c| glListBase(c, base)) {
         return;
     }
@@ -930,28 +911,18 @@ pub fn glListBase(_ctx: &mut Context, base: u32) {
 // Mesa: mesa/main/dlist.c _mesa_GenLists
 #[win32_derive::dllexport(nolock)]
 pub fn glGenLists(_ctx: &mut Context, range: i32) -> u32 {
-    if crate::gl::active() {
-        return crate::unimplemented_call!("opengl32!glGenLists", 0u32, range as u32);
-    }
     list::gen_lists(range)
 }
 
 // Mesa: mesa/main/dlist.c _mesa_DeleteLists
 #[win32_derive::dllexport(nolock)]
 pub fn glDeleteLists(_ctx: &mut Context, first: u32, range: i32) {
-    if crate::gl::active() {
-        crate::unimplemented_call!("opengl32!glDeleteLists", 0u32, first, range as u32);
-        return;
-    }
     list::delete_lists(first, range);
 }
 
 // Mesa: mesa/main/dlist.c _mesa_IsList
 #[win32_derive::dllexport(nolock)]
 pub fn glIsList(_ctx: &mut Context, name: u32) -> u32 {
-    if crate::gl::active() {
-        return crate::unimplemented_call!("opengl32!glIsList", 0u32, name);
-    }
     list::is_list(name) as u32
 }
 
@@ -962,6 +933,9 @@ pub fn glIsList(_ctx: &mut Context, name: u32) -> u32 {
 #[win32_derive::dllexport(nolock)]
 pub fn glRectf(_ctx: &mut Context, x1: f32, y1: f32, x2: f32, y2: f32) {
     if crate::gl::active() {
+        if list::save(move |c| glRectf(c, x1, y1, x2, y2)) || !list::outside_begin_end() {
+            return;
+        }
         crate::gl::exports::glBegin(_ctx, 9);
         for (x, y) in [(x1, y1), (x2, y1), (x2, y2), (x1, y2)] {
             crate::gl::exports::glVertex2f(_ctx, x, y);
@@ -1030,13 +1004,14 @@ pub fn glRectsv(ctx: &mut Context, v1: u32, v2: u32) {
 /// glRasterPos4f: the current raster position (front.rs raster_pos). Pixel drawing at it
 /// (glDrawPixels, glBitmap) is a registered gap; the position, its validity, color, texture
 /// coordinates and distance are kept and read back.
+// Mesa: mesa/main/rastpos.c _mesa_RasterPos4f
 #[win32_derive::dllexport(nolock)]
 pub fn glRasterPos4f(_ctx: &mut Context, x: f32, y: f32, z: f32, w: f32) {
     if crate::gl::active() {
-        crate::faked::faked!(
-            "opengl32",
-            "glRasterPos on the compatibility front: no raster position"
-        );
+        if list::save(move |c| glRasterPos4f(c, x, y, z, w)) || !list::outside_begin_end() {
+            return;
+        }
+        crate::gl::exports::raster_pos(x, y, z, w);
         return;
     }
     raster_pos(x, y, z, w);

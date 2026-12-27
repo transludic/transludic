@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// FlashWindowEx follows Wine's dlls/win32u/window.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/win32u/window.c:
+//   Copyright 1993, 1994 Alexandre Julliard
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Functions winapi doesn't implement (generated from Wine's .spec argument lists for
 //! Warcraft II Remastered's imports): each reports the call and returns its failure
 //! value, or succeeds silently where doing nothing is right.
@@ -69,23 +77,16 @@ pub fn DialogBoxIndirectParamW(
 /// !WIN_NCACTIVATED for dwFlags set); dwFlags 0 is Wine's foreground test. Nothing flashes here
 /// and no WM_NCACTIVATE is sent (faked); the caption counts as active for the thread's active
 /// window (activate.rs caption_active: a never-shown host window isn't).
-#[win32_derive::dllexport(nolock)]
-pub fn FlashWindowEx(ctx: &mut Context, pfwi: u32) -> u32 {
-    const ERROR_NOACCESS: u32 = 998;
+// provenance: wine-port dlls/win32u/window.c NtUserFlashWindowEx (LGPL-2.1-or-later)
+fn flash_window_impl(ctx: &mut Context, hwnd: u32, flags: u32) -> u32 {
     const ERROR_INVALID_PARAMETER: u32 = 87;
-    if pfwi == 0 {
-        crate::kernel32::set_last_error(ERROR_NOACCESS);
-        return 0;
-    }
-    // FLASHWINFO: cbSize, hwnd, dwFlags, uCount, dwTimeout.
-    let [cb_size, hwnd, flags] = ctx.memory.read::<[u32; 3]>(pfwi);
-    if hwnd == 0 || cb_size != 20 || !super::wnd::is_window(hwnd) {
+    if hwnd == 0 || !super::wnd::is_window(hwnd) {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
     crate::faked::faked!(
         "user32",
-        "FlashWindowEx: nothing flashes and no WM_NCACTIVATE is sent"
+        "FlashWindow/FlashWindowEx: nothing flashes and no WM_NCACTIVATE is sent"
     );
     if super::IsIconic(ctx, super::HWND::from_raw(hwnd)) {
         return 1;
@@ -96,6 +97,38 @@ pub fn FlashWindowEx(ctx: &mut Context, pfwi: u32) -> u32 {
         super::activate::foreground_window() == hwnd
     };
     u32::from(active)
+}
+
+// Wine: dlls/win32u/window.c NtUserFlashWindowEx (as flash_window_impl above)
+// provenance: wine-port dlls/win32u/window.c NtUserFlashWindowEx (LGPL-2.1-or-later)
+#[win32_derive::dllexport(nolock)]
+pub fn FlashWindowEx(ctx: &mut Context, pfwi: u32) -> u32 {
+    const ERROR_NOACCESS: u32 = 998;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    if pfwi == 0 {
+        crate::kernel32::set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
+    // FLASHWINFO: cbSize, hwnd, dwFlags, uCount, dwTimeout.
+    let [cb_size, hwnd, flags] = ctx.memory.read::<[u32; 3]>(pfwi);
+    if cb_size != 20 {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    flash_window_impl(ctx, hwnd, flags)
+}
+
+/// Wine: dlls/user32/win.c FlashWindow: forwards to FlashWindowEx with FLASHW_ALL (if bInvert)
+/// or FLASHW_STOP (if !bInvert), uCount = 1, dwTimeout = 0.
+#[win32_derive::dllexport(nolock)]
+pub fn FlashWindow(ctx: &mut Context, hWnd: super::HWND, bInvert: bool) -> u32 {
+    const FLASHW_ALL: u32 = 3;
+    const FLASHW_STOP: u32 = 0;
+    flash_window_impl(
+        ctx,
+        hWnd.to_raw(),
+        if bInvert { FLASHW_ALL } else { FLASHW_STOP },
+    )
 }
 
 static DOUBLE_CLICK_TIME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(500);
@@ -286,11 +319,6 @@ pub fn SetLayeredWindowAttributes(
         "SetLayeredWindowAttributes: no transparency (TRUE)"
     );
     0x1
-}
-
-#[win32_derive::dllexport(nolock)]
-pub fn SetWindowRgn(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
-    crate::unimplemented_call!("user32!SetWindowRgn", 0x0u32, a0, a1, a2)
 }
 
 #[win32_derive::dllexport(nolock)]

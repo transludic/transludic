@@ -1,3 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// redraw follows Wine's dlls/win32u/dce.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/win32u/dce.c:
+//   Copyright 1993, 1994, 1995, 2001, 2004, 2005, 2008 Alexandre Julliard
+//   Copyright 1996, 1997, 1999 Alex Korobka
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! Update regions and WM_PAINT for every window, as Wine keeps them: the server's per-window
 //! update region and paint flags (server/window.c redraw_window, get_update_region,
 //! find_window_to_repaint) and win32u's painting calls on them (dlls/win32u/dce.c
@@ -403,44 +412,89 @@ fn subtree(hwnd: u32) -> Vec<u32> {
 /// dlls/win32u/dce.c NtUserRedrawWindow (and redraw_window_rects): a null window is the
 /// desktop, whose children are every top-level window; an invalid one is FALSE with
 /// ERROR_INVALID_WINDOW_HANDLE. A rect is ordered first (order_rect), and an empty one changes
-/// nothing; a region is taken as the whole window (faked: no regions here).
+/// nothing; a valid GDI region applies each of its rectangles (empty region changes nothing).
+// provenance: wine-port dlls/win32u/dce.c NtUserRedrawWindow (LGPL-2.1-or-later)
 pub fn redraw(ctx: &mut Context, hwnd: u32, rect: Option<RECT>, hrgn: u32, flags: u32) -> bool {
-    let rect = if hrgn != 0 {
-        crate::faked::faked!(
-            "user32",
-            "RedrawWindow: a region counts as the whole window"
-        );
-        None
-    } else {
-        rect.map(|r| RECT {
-            left: r.left.min(r.right),
-            top: r.top.min(r.bottom),
-            right: r.left.max(r.right),
-            bottom: r.top.max(r.bottom),
-        })
-    };
     let desktop = hwnd == 0 || hwnd == super::DESKTOP_HWND;
     if !desktop && !super::wnd::is_window(hwnd) {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return false;
     }
-    if rect.is_some_and(|r| is_empty(&r)) {
-        // (An empty rect: the server crops it to nothing.)
-    } else if desktop {
-        // The desktop has no update region of its own here; its children follow unless
-        // RDW_NOCHILDREN (the desktop clips its children: only with RDW_ALLCHILDREN).
-        if flags & RDW_NOCHILDREN == 0 && flags & RDW_ALLCHILDREN != 0 {
-            let child_flags = if flags & RDW_INVALIDATE != 0 {
-                flags | RDW_FRAME | RDW_ERASE
-            } else {
-                flags
-            };
-            for top in top_levels() {
-                redraw_window(top, None, child_flags);
-            }
+    enum Area {
+        Whole,
+        Empty,
+        Rects(Vec<RECT>),
+    }
+    let area = if hrgn != 0 {
+        let rgn = match crate::gdi32::lock()
+            .objects
+            .get(crate::gdi32::HGDIOBJ::from_raw(hrgn))
+        {
+            Some(crate::gdi32::Object::Region(r)) => Some(r.rects.clone()),
+            _ => None,
+        };
+        match rgn {
+            Some(rects) if rects.is_empty() => Area::Empty,
+            Some(rects) => Area::Rects(rects),
+            None => return false,
+        }
+    } else if let Some(r) = rect {
+        let ordered = RECT {
+            left: r.left.min(r.right),
+            top: r.top.min(r.bottom),
+            right: r.left.max(r.right),
+            bottom: r.top.max(r.bottom),
+        };
+        if is_empty(&ordered) {
+            Area::Empty
+        } else {
+            Area::Rects(vec![ordered])
         }
     } else {
-        redraw_window(hwnd, rect, flags);
+        Area::Whole
+    };
+    match area {
+        Area::Empty => {
+            // (An empty rect or NULLREGION: the server crops it to nothing.)
+        }
+        Area::Whole => {
+            if desktop {
+                // The desktop has no update region of its own here; its children follow unless
+                // RDW_NOCHILDREN (the desktop clips its children: only with RDW_ALLCHILDREN).
+                if flags & RDW_NOCHILDREN == 0 && flags & RDW_ALLCHILDREN != 0 {
+                    let child_flags = if flags & RDW_INVALIDATE != 0 {
+                        flags | RDW_FRAME | RDW_ERASE
+                    } else {
+                        flags
+                    };
+                    for top in top_levels() {
+                        redraw_window(top, None, child_flags);
+                    }
+                }
+            } else {
+                redraw_window(hwnd, None, flags);
+            }
+        }
+        Area::Rects(rects) => {
+            if desktop {
+                if flags & RDW_NOCHILDREN == 0 && flags & RDW_ALLCHILDREN != 0 {
+                    let child_flags = if flags & RDW_INVALIDATE != 0 {
+                        flags | RDW_FRAME | RDW_ERASE
+                    } else {
+                        flags
+                    };
+                    for top in top_levels() {
+                        for r in &rects {
+                            redraw_window(top, Some(*r), child_flags);
+                        }
+                    }
+                }
+            } else {
+                for r in &rects {
+                    redraw_window(hwnd, Some(*r), flags);
+                }
+            }
+        }
     }
     let roots = if desktop { top_levels() } else { vec![hwnd] };
     if flags & RDW_UPDATENOW != 0 {

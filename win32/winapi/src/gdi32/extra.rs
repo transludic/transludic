@@ -1,3 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// CreateBitmapIndirect, CreateDIBitmap follow Wine's dlls/gdi32/objects.c, dlls/win32u/dib.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/gdi32/objects.c:
+//   Copyright 1993 Alexandre Julliard
+//   Copyright 2021 Jacek Caban for CodeWeavers
+// Wine 12.0-rc1 dlls/win32u/dib.c:
+//   Copyright 1993,1994  Alexandre Julliard
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! gdi32 functions Unreal's Window.dll and WinDrv.dll use: object creation for their
 //! windows (brushes, bitmaps, fonts) and the DIB section SoftDrv renders into.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
@@ -139,10 +150,59 @@ pub fn CreateBitmap(
     hbm
 }
 
+/// CreateBitmapIndirect: creates a bitmap from a BITMAP struct; NULL pointer or non-zero bmType
+/// fails with ERROR_INVALID_PARAMETER, and bmWidthBytes is ignored.
+// Wine: dlls/gdi32/objects.c CreateBitmapIndirect
+// provenance: wine-port dlls/gdi32/objects.c CreateBitmapIndirect (LGPL-2.1-or-later)
+#[win32_derive::dllexport(nolock)]
+pub fn CreateBitmapIndirect(ctx: &mut Context, pbm: u32) -> HBITMAP {
+    if pbm == 0 {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HBITMAP::null();
+    }
+    let Some(bytes) = crate::guest::bytes(&ctx.memory, pbm, 24) else {
+        crate::guest::bad_pointer("CreateBitmapIndirect", pbm);
+        kernel32::set_last_error(87);
+        return HBITMAP::null();
+    };
+    let read_i32 = |off: usize| -> i32 {
+        bytes
+            .get(off..off.saturating_add(4))
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(0, i32::from_le_bytes)
+    };
+    let read_u16 = |off: usize| -> u16 {
+        bytes
+            .get(off..off.saturating_add(2))
+            .and_then(|b| <[u8; 2]>::try_from(b).ok())
+            .map_or(0, u16::from_le_bytes)
+    };
+    let read_u32 = |off: usize| -> u32 {
+        bytes
+            .get(off..off.saturating_add(4))
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(0, u32::from_le_bytes)
+    };
+    let bm_type = read_i32(0);
+    if bm_type != 0 {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HBITMAP::null();
+    }
+    let width = read_i32(4);
+    let height = read_i32(8);
+    // bmWidthBytes at offset 12 is ignored by Windows and Wine.
+    let planes = u32::from(read_u16(16));
+    let bits_pixel = u32::from(read_u16(18));
+    let bits = read_u32(20);
+    CreateBitmap(ctx, width, height, planes, bits_pixel, bits)
+}
+
+// provenance: wine-port dlls/gdi32/objects.c CreateDIBitmap (LGPL-2.1-or-later)
+// provenance: wine-port dlls/win32u/dib.c NtGdiCreateDIBitmapInternal (LGPL-2.1-or-later)
 #[win32_derive::dllexport(nolock)]
 pub fn CreateDIBitmap(
     ctx: &mut Context,
-    _hdc: HDC,
+    hdc: HDC,
     pbmih: u32,
     flInit: u32,
     pjBits: u32,
@@ -152,7 +212,10 @@ pub fn CreateDIBitmap(
     // Wine: dlls/gdi32/objects.c CreateDIBitmap: no header, or a header of neither size, or a
     // JPEG/PNG one, is NULL; a 0 width or height is the default bitmap (the stock 1x1 one).
     // Then dlls/win32u/dib.c NtGdiCreateDIBitmapInternal: a usage past DIB_PAL_INDICES or a
-    // negative width is NULL, and CBM_INIT sets the bits (set_di_bits).
+    // negative width is NULL; NULL hdc or a monochrome memory DC yields a 1-bpp DDB, while every
+    // colour DC (display DC even in 8-bpp mode, or memory DC holding any >1-bpp bitmap/DIB)
+    // yields a 32-bpp DDB matching CreateCompatibleBitmap so SetDIBits/BitBlt/SelectObject work;
+    // and CBM_INIT copies the pixels via set_di_bits, deleting the bitmap on failure.
     const CBM_INIT: u32 = 4;
     const BI_JPEG: u32 = 4;
     const BI_PNG: u32 = 5;
@@ -169,19 +232,43 @@ pub fn CreateDIBitmap(
     if iUsage > DIB_PAL_INDICES || w < 0 {
         return HBITMAP::null();
     }
+    let bpp: u8 = if hdc.is_null() {
+        1
+    } else {
+        let is_dce = crate::user32::dce::is_dce(hdc);
+        let gdi = gdi32::lock();
+        let Some(dc) = gdi.dcs.get(hdc) else {
+            return HBITMAP::null();
+        };
+        if dc.display || dc.hwnd != 0 || is_dce || dc.bitmap().bit_count > 1 {
+            32
+        } else {
+            1
+        }
+    };
+    let abs_w = w.unsigned_abs();
+    let abs_h = h.unsigned_abs();
+    let hbm = new_bitmap_of(ctx, abs_w, abs_h, bpp);
+    if hbm.is_null() {
+        return HBITMAP::null();
+    }
     if flInit & CBM_INIT != 0 {
-        // (set_di_bits: an invalid BITMAPINFO is ERROR_INVALID_PARAMETER.)
-        let _ = pjBits;
-        if !dib_header(&ctx.memory, pbmi).is_some_and(|i| i.valid_format(true)) {
-            crate::kernel32::set_last_error(87);
+        let lines = gdi32::SetDIBits(
+            ctx,
+            hdc,
+            hbm,
+            0,
+            abs_h,
+            Ptr::new(pjBits),
+            Ptr::new(pbmi),
+            iUsage,
+        );
+        if lines == 0 {
+            gdi32::DeleteObject(ctx, hbm);
             return HBITMAP::null();
         }
-        crate::faked::faked!(
-            "gdi32",
-            "CreateDIBitmap(CBM_INIT): the bits aren't copied in"
-        );
     }
-    new_bitmap(ctx, w.unsigned_abs(), h.unsigned_abs())
+    hbm
 }
 
 /// A DIB the application draws into directly: its pixels live in guest memory and are
@@ -367,7 +454,7 @@ pub fn PatBlt(ctx: &mut Context, hdc: HDC, x: i32, y: i32, w: i32, h: i32, rop: 
     let rop2 = gdi32::fill::rop2_from_rop3(rop);
     let (x0, x1) = bounding(p0.x, p1.x);
     let (y0, y1) = bounding(p0.y, p1.y);
-    gdi32::fill::fill_rect(&mut ctx.memory, hdc, (x0, y0, x1, y1), rop2);
+    gdi32::fill::pat_blt(&mut ctx.memory, hdc, (x0, y0, x1, y1), rop2);
     true
 }
 

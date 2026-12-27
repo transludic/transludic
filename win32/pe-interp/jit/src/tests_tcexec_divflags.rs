@@ -132,6 +132,7 @@ fn flags_across_a_divide() {
                         let r = &mut ctx.cpu.regs;
                         (r.eax, r.ebx) = (MINUEND[k / 4] as u32, SUBTRAHEND[k / 4] as u32);
                         r.ecx = DIVISOR[k % 4] as u32;
+                        ctx.cpu.flags = runtime::Flags::from_bits_retain(runtime::Flags::FIXED_1);
                         if df(k) {
                             ctx.cpu.flags |= runtime::Flags::DF;
                         }
@@ -148,8 +149,7 @@ fn flags_across_a_divide() {
                             let (got, want) = match case {
                                 Case::Setp => (c.regs[3], (moved & !0xff) | pf),
                                 Case::Jp => (c.regs[5], DATA + 0x100 + (1 - pf)),
-                                // The runtime has no AF (runtime/src/flags.rs): bit 4 is left out.
-                                Case::Lahf => (c.regs[0] >> 8 & 0xef, flags & 0xef),
+                                Case::Lahf => (c.regs[0] >> 8 & 0xff, flags),
                                 Case::Xmm | Case::X87 => return Vec::new(),
                             };
                             if got == want {

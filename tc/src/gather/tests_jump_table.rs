@@ -3,6 +3,8 @@
 //! start with one; the scan took the zero for padding, ended an unbounded table there and
 //! left the cases after it to the interpreter. Each test lays a switch out by its encodings
 //! and compares the blocks discovery finds (start -> the addresses of its instructions).
+//!
+//! And tables a call reads: their words are functions, a switch's are not.
 
 //! And tables a call reads: their words are functions, a switch's are not.
 

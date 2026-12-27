@@ -10,7 +10,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use iced_x86::FlowControl;
+use iced_x86::{Decoder, DecoderOptions, FlowControl};
 
 use crate::{Context, Mappings, Memory};
 
@@ -24,6 +24,87 @@ struct Object {
 static IMAGE: Mutex<Vec<Object>> = Mutex::new(Vec::new());
 /// Whether IMAGE holds anything.
 static KEPT: AtomicBool = AtomicBool::new(false);
+
+/// Original code-section bytes for Windows modules (registered via `keep_code_range`), kept
+/// separately from DOS `IMAGE` so `step_one` can tell overwritten traps/stepped instructions
+/// apart from unchanged ones without changing DOS `note_entry` reporting.
+static CODE_SNAPSHOT: Mutex<Vec<Object>> = Mutex::new(Vec::new());
+static HAS_CODE_SNAPSHOT: AtomicBool = AtomicBool::new(false);
+
+/// Keeps the loaded code bytes in `[lo, hi)` for `step_one` overwrite detection (P16).
+pub fn keep_code_range(memory: &Memory, lo: u32, hi: u32) {
+    let size = hi.saturating_sub(lo);
+    if size == 0 {
+        return;
+    }
+    let at = crate::fold(lo) as usize;
+    let bytes = memory
+        .bytes
+        .get(at..at.saturating_add(size as usize))
+        .unwrap_or_default();
+    let used = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+    let obj = Object {
+        addr: lo,
+        size,
+        bytes: bytes.get(..used).unwrap_or_default().into(),
+    };
+    let mut snap = CODE_SNAPSHOT.lock().unwrap();
+    snap.retain(|o| !(o.addr == lo && o.size == size));
+    snap.push(obj);
+    HAS_CODE_SNAPSHOT.store(true, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(super) fn clear_code_ranges() {
+    let mut snap = CODE_SNAPSHOT.lock().unwrap();
+    snap.clear();
+    HAS_CODE_SNAPSHOT.store(false, Ordering::Relaxed);
+}
+
+fn snapshot_bytes_at(objects: &[Object], pc: u32) -> Option<([u8; 15], usize)> {
+    let o = objects
+        .iter()
+        .rev()
+        .find(|o| pc.checked_sub(o.addr).is_some_and(|off| off < o.size))?;
+    let off = (pc - o.addr) as usize;
+    let avail = (o.size as usize - off).min(15);
+    let mut buf = [0u8; 15];
+    for (k, slot) in buf[..avail].iter_mut().enumerate() {
+        *slot = o.bytes.get(off + k).copied().unwrap_or(0);
+    }
+    Some((buf, avail))
+}
+
+/// True if `pc` lies in a recorded loaded code image and the instruction bytes currently in
+/// `ctx.memory` at `pc` differ from the loaded bytes (P16).
+#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+pub(super) fn step_bytes_changed(ctx: &Context, pc: u32) -> bool {
+    let orig = if HAS_CODE_SNAPSHOT.load(Ordering::Relaxed) {
+        let snap = CODE_SNAPSHOT.lock().unwrap();
+        snapshot_bytes_at(&snap, pc)
+    } else {
+        None
+    }
+    .or_else(|| {
+        if KEPT.load(Ordering::Relaxed) {
+            let image = IMAGE.lock().unwrap();
+            snapshot_bytes_at(&image, pc)
+        } else {
+            None
+        }
+    });
+    let Some((orig_buf, avail)) = orig else {
+        return false;
+    };
+    let orig_len = Decoder::with_ip(32, &orig_buf[..avail], pc as u64, DecoderOptions::NONE)
+        .decode()
+        .len()
+        .max(1);
+    let (cur_ins, cur_bytes) = super::decode_at(ctx, pc);
+    let cur_len = cur_ins.len().max(1);
+    let n = orig_len.max(cur_len).min(avail);
+    orig_buf[..n] != cur_bytes[..n]
+}
 
 /// Keeps the program's image (`mappings`' sections) as `memory` holds it now: call it once the
 /// image is in place, before any of its code runs. It replaces an image kept before.

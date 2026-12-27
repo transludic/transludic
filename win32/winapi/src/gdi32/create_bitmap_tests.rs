@@ -21,11 +21,9 @@ fn setup() -> Context {
     ctx
 }
 
-/// GetDIBits of `hbm`, selected into a memory DC as opengl.c's is, into a top-down 32-bit
-/// BI_RGB DIB of w x h: the pixels' low 24 bits.
+/// GetDIBits of `hbm` into a top-down 32-bit BI_RGB DIB of w x h: the pixels' low 24 bits.
 fn read_back(ctx: &mut Context, hbm: HBITMAP, w: i32, h: i32) -> Vec<u32> {
     let dc = gdi32::CreateCompatibleDC(ctx, HDC::null());
-    assert!(!gdi32::SelectObject(ctx, dc, hbm.into()).is_null());
     ctx.memory
         .write::<[u32; 3]>(INFO, [40, w as u32, (-h) as u32]);
     ctx.memory.write::<[u16; 2]>(INFO + 12, [1, 32]);

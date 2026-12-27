@@ -67,14 +67,17 @@ def encodings(value):
     the linker leaves a relocated one)."""
     out = set()
     signed = value - (1 << 32) if value >> 31 else value
-    for v in (value, signed):
+    for v, is_signed in ((value, False), (signed, True)):
         padded = [v >> 7 * k & 0x7F for k in range(5)]
-        if v is value:
+        if not is_signed:
             padded[4] &= 0x0F
         out.add(bytes([x | 0x80 for x in padded[:4]] + [padded[4]]))
         for n in range(1, 5):
             rest = v >> 7 * n
-            if rest == 0 and (v is value or not padded[n - 1] & 0x40) or rest == -1 and padded[n - 1] & 0x40:
+            if (
+                rest == 0 and (not is_signed or not padded[n - 1] & 0x40)
+                or is_signed and rest == -1 and padded[n - 1] & 0x40
+            ):
                 out.add(bytes([x | 0x80 for x in padded[:n - 1]] + [padded[n - 1]]))
                 break
     return out

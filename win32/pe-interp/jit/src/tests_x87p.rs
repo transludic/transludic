@@ -162,7 +162,9 @@ pub(crate) fn copy_exit(x: &BlockExit) -> BlockExit {
         flow: match x.flow {
             Flow::Next => Flow::Next,
             Flow::Jump(t) => Flow::Jump(t),
+            Flow::Fault(t) => Flow::Fault(t),
             Flow::Call(t) => Flow::Call(t),
+            Flow::Call16(t) => Flow::Call16(t),
             Flow::Ret(t) => Flow::Ret(t),
         },
         instrs: x.instrs,

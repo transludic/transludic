@@ -1,3 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// GrayStringW and DrawIconEx follow Wine's dlls/user32/text.c and dlls/win32u/cursoricon.c;
+// the rest is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/user32/text.c:
+//   Copyright 1993, 1994 Alexandre Julliard
+//   Copyright 2002 Bill Medland
+// Wine 12.0-rc1 dlls/win32u/cursoricon.c:
+//   Copyright 1995 Alexandre Julliard
+//   Copyright 1996 Martin Von Loewis
+//   Copyright 1997 Alex Korobka
+//   Copyright 1998 Turchanov Sergey
+//   Copyright 2007 Henri Verbeet
+//   Copyright 2009 Vincent Povirk for CodeWeavers
+//   Copyright 2016 Dmitry Timoshkov
+// Wine 12.0-rc1 dlls/user32/uitools.c:
+//   Copyright 1997 Dimitrie O. Paun
+//   Copyright 1997 Bertho A. Stultiens
+// Wine 12.0-rc1 dlls/user32/win.c:
+//   Copyright 1993, 1994 Alexandre Julliard
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! The rest of the user32 surface Unreal's Window.dll and WinDrv.dll import: menus, text,
 //! class longs, clipboard and hotkeys. None of it is visible here (there's no window chrome
 //! or text rendering), so these keep the application's bookkeeping consistent and do
@@ -245,6 +267,195 @@ pub fn FillRect(ctx: &mut Context, hDC: HDC, lprc: Ptr<RECT>, hbr: u32) -> i32 {
     1
 }
 
+/// FrameRect: draws a 1-pixel border around `lprc` using `hbr` without filling the interior.
+// Wine: dlls/user32/uitools.c FrameRect
+// provenance: wine-port dlls/user32/uitools.c FrameRect (LGPL-2.1-or-later)
+#[win32_derive::dllexport(nolock)]
+pub fn FrameRect(ctx: &mut Context, hDC: HDC, lprc: Ptr<RECT>, hbr: u32) -> i32 {
+    const PATCOPY: u32 = 0x00f0_0021;
+    let Some(r) = lprc.read(&ctx.memory) else {
+        return 0;
+    };
+    if r.left >= r.right || r.top >= r.bottom {
+        return 0;
+    }
+    let prev = gdi32::SelectObject(ctx, hDC, gdi32::HGDIOBJ::from_raw(hbr));
+    if prev.is_null() {
+        return 0;
+    }
+    let w = r.right.wrapping_sub(r.left);
+    let h = r.bottom.wrapping_sub(r.top);
+    gdi32::PatBlt(ctx, hDC, r.left, r.top, 1, h, PATCOPY);
+    gdi32::PatBlt(ctx, hDC, r.right.wrapping_sub(1), r.top, 1, h, PATCOPY);
+    gdi32::PatBlt(ctx, hDC, r.left, r.top, w, 1, PATCOPY);
+    gdi32::PatBlt(ctx, hDC, r.left, r.bottom.wrapping_sub(1), w, 1, PATCOPY);
+    gdi32::SelectObject(ctx, hDC, prev);
+    1
+}
+
+/// GrayStringW: draws grayed text (or custom output via `lpOutputFunc`) into `hDC` using an
+/// offscreen monochrome bitmap and `hBrush`.
+// provenance: wine-port dlls/user32/text.c GrayStringW, TEXT_GrayString (LGPL-2.1-or-later)
+// Wine: dlls/user32/text.c GrayStringW
+#[win32_derive::dllexport(nolock)]
+pub fn GrayStringW(
+    ctx: &mut Context,
+    hDC: HDC,
+    hBrush: u32,
+    lpOutputFunc: u32,
+    lpData: u32,
+    nCount: i32,
+    X: i32,
+    Y: i32,
+    nWidth: i32,
+    nHeight: i32,
+) -> bool {
+    const OBJ_FONT: u32 = 6;
+    const PATCOPY: u32 = 0x00f0_0021;
+    const ROP_DSPDXAX: u32 = 0x00e2_0746;
+    if hDC.is_null() {
+        return false;
+    }
+    let mut units: Vec<u16> = Vec::new();
+    let cch = if nCount == 0 && lpData != 0 {
+        let mut at = lpData;
+        while let Some(pair) = crate::guest::user_bytes(&ctx.memory, at, 2) {
+            let Ok(b) = <[u8; 2]>::try_from(pair) else {
+                break;
+            };
+            let u = u16::from_le_bytes(b);
+            if u == 0 {
+                break;
+            }
+            units.push(u);
+            at = at.wrapping_add(2);
+            if units.len() >= 0x1_0000 {
+                break;
+            }
+        }
+        units.len() as i32
+    } else {
+        if nCount > 0 && lpData != 0 {
+            for i in 0..(nCount as u32).min(0x1_0000) {
+                let Some(pair) = crate::guest::user_bytes(
+                    &ctx.memory,
+                    lpData.wrapping_add(i.wrapping_mul(2)),
+                    2,
+                ) else {
+                    break;
+                };
+                if let Ok(b) = <[u8; 2]>::try_from(pair) {
+                    units.push(u16::from_le_bytes(b));
+                }
+            }
+        }
+        nCount
+    };
+    let mut cx = nWidth;
+    let mut cy = nHeight;
+    if (cx == 0 || cy == 0) && cch != -1 {
+        if cx == 0 {
+            let cps: Vec<u32> = units.iter().map(|&u| u32::from(u)).collect();
+            cx = super::text::text_width(hDC, &cps).max(1);
+        }
+        if cy == 0 {
+            cy = gdi32::dc_text_metrics(hDC)
+                .map(|m| m.height)
+                .unwrap_or(16)
+                .max(1);
+        }
+    }
+    let mem_dc = gdi32::CreateCompatibleDC(ctx, hDC);
+    if mem_dc.is_null() {
+        return false;
+    }
+    let bmp_w = cx.max(1);
+    let bmp_h = cy.max(1);
+    let hbm = gdi32::CreateBitmap(ctx, bmp_w, bmp_h, 1, 1, 0);
+    let old_bm = gdi32::SelectObject(ctx, mem_dc, hbm);
+    let black = gdi32::GetStockObject(ctx, crate::FromABIParam::from_abi(4)); // BLACK_BRUSH
+    let old_br = gdi32::SelectObject(ctx, mem_dc, black);
+    gdi32::PatBlt(ctx, mem_dc, 0, 0, bmp_w, bmp_h, PATCOPY);
+    if !old_br.is_null() {
+        gdi32::SelectObject(ctx, mem_dc, old_br);
+    }
+    gdi32::SetTextColor(ctx, mem_dc, 0x00ff_ffff);
+    gdi32::SetBkColor(ctx, mem_dc, 0);
+    let font = gdi32::GetCurrentObject(ctx, hDC, OBJ_FONT);
+    let old_font = if !font.is_null() {
+        gdi32::SelectObject(ctx, mem_dc, font)
+    } else {
+        gdi32::HGDIOBJ::null()
+    };
+    let retval = if lpOutputFunc != 0 {
+        let f = ctx.indirect32(lpOutputFunc);
+        ctx.call_guest(f, &[mem_dc.to_raw(), lpData, cch as u32]) != 0
+    } else if lpData != 0 && cch > 0 {
+        gdi32::TextOutW(ctx, mem_dc, 0, 0, lpData, cch)
+    } else {
+        true
+    };
+    if !old_font.is_null() {
+        gdi32::SelectObject(ctx, mem_dc, old_font);
+    }
+    let prev_br = if hBrush != 0 {
+        gdi32::SelectObject(ctx, hDC, gdi32::HGDIOBJ::from_raw(hBrush))
+    } else {
+        gdi32::HGDIOBJ::null()
+    };
+    let fg = gdi32::SetTextColor(ctx, hDC, 0);
+    let bg = gdi32::SetBkColor(ctx, hDC, 0x00ff_ffff);
+    crate::faked::faked!(
+        "user32",
+        "GrayStringW: draws solid text with brush/DC colors without 55AA dither pattern pass"
+    );
+    gdi32::BitBlt(ctx, hDC, X, Y, bmp_w, bmp_h, mem_dc, 0, 0, ROP_DSPDXAX);
+    gdi32::SetTextColor(ctx, hDC, fg);
+    gdi32::SetBkColor(ctx, hDC, bg);
+    if !prev_br.is_null() {
+        gdi32::SelectObject(ctx, hDC, prev_br);
+    }
+    if !old_bm.is_null() {
+        gdi32::SelectObject(ctx, mem_dc, old_bm);
+    }
+    gdi32::DeleteObject(ctx, hbm);
+    gdi32::DeleteDC(ctx, mem_dc);
+    retval
+}
+
+/// AnimateWindow: shows or hides `hWnd` without visual animation frames, matching Wine's
+/// validation (invalid window or already in target visibility -> ERROR_INVALID_PARAMETER).
+// Wine: dlls/user32/win.c AnimateWindow
+// provenance: wine-port dlls/user32/win.c AnimateWindow (LGPL-2.1-or-later)
+#[win32_derive::dllexport(nolock)]
+pub fn AnimateWindow(ctx: &mut Context, hWnd: HWND, _dwTime: u32, dwFlags: u32) -> bool {
+    const AW_HIDE: u32 = 0x0001_0000;
+    const AW_ACTIVATE: u32 = 0x0002_0000;
+    const SW_HIDE: u32 = 0;
+    const SW_SHOW: u32 = 5;
+    const SW_SHOWNA: u32 = 8;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+
+    let hide = dwFlags & AW_HIDE != 0;
+    if !super::wnd::is_window(hWnd.to_raw()) || (!hide == super::IsWindowVisible(ctx, hWnd)) {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let cmd = if hide {
+        SW_HIDE
+    } else if dwFlags & AW_ACTIVATE != 0 {
+        SW_SHOW
+    } else {
+        SW_SHOWNA
+    };
+    crate::faked::faked!(
+        "user32",
+        "AnimateWindow: shows/hides immediately without timed visual animation frames"
+    );
+    super::ShowWindow(ctx, hWnd, cmd);
+    true
+}
+
 #[win32_derive::dllexport(nolock)]
 pub fn DrawEdge(_ctx: &mut Context, _hdc: u32, _qrc: u32, _edge: u32, _grfFlags: u32) -> bool {
     true
@@ -252,6 +463,142 @@ pub fn DrawEdge(_ctx: &mut Context, _hdc: u32, _qrc: u32, _edge: u32, _grfFlags:
 
 #[win32_derive::dllexport(nolock)]
 pub fn DrawIcon(_ctx: &mut Context, _hDC: u32, _X: i32, _Y: i32, _hIcon: u32) -> bool {
+    true
+}
+
+/// DrawIconEx: draws an icon or cursor into `hdc`, optionally filling a background brush and
+/// scaling to `(cxWidth, cyWidth)`. Real icons from CreateIconIndirect are blitted via GDI
+/// StretchBlt; stand-in resource handles fill the background brush if given and return TRUE.
+// provenance: wine-port dlls/win32u/cursoricon.c NtUserDrawIconEx (LGPL-2.1-or-later)
+// Wine: dlls/win32u/cursoricon.c NtUserDrawIconEx
+#[win32_derive::dllexport(nolock)]
+pub fn DrawIconEx(
+    ctx: &mut Context,
+    hdc: HDC,
+    xLeft: i32,
+    yTop: i32,
+    hIcon: u32,
+    cxWidth: i32,
+    cyWidth: i32,
+    _istepIfAniCur: u32,
+    hbrFlickerFreeDraw: u32,
+    diFlags: u32,
+) -> bool {
+    const DI_MASK: u32 = 0x0001;
+    const DI_IMAGE: u32 = 0x0002;
+    const DI_DEFAULTSIZE: u32 = 0x0008;
+    const SRCCOPY: u32 = 0x00cc_0020;
+    const SRCAND: u32 = 0x0088_00c6;
+    const SRCINVERT: u32 = 0x0066_0046;
+    const PATCOPY: u32 = 0x00f0_0021;
+    const ERROR_INVALID_CURSOR_HANDLE: u32 = 1402;
+
+    let real = super::cursoricon::icon_bitmaps(hIcon);
+    let standin = real.is_none() && super::cursoricon::is_standin_icon(hIcon);
+    if real.is_none() && !standin {
+        crate::kernel32::set_last_error(ERROR_INVALID_CURSOR_HANDLE);
+        return false;
+    }
+
+    let mem_dc = gdi32::CreateCompatibleDC(ctx, hdc);
+    if mem_dc.is_null() {
+        return false;
+    }
+
+    let (src_w, src_h) = match real {
+        Some((_, _, bw, bh)) => (bw, bh),
+        None => (
+            super::misc::system_metric(11),
+            super::misc::system_metric(12),
+        ),
+    };
+    let width = if cxWidth != 0 {
+        cxWidth
+    } else if diFlags & DI_DEFAULTSIZE != 0 {
+        super::misc::system_metric(11)
+    } else {
+        src_w
+    };
+    let height = if cyWidth != 0 {
+        cyWidth
+    } else if diFlags & DI_DEFAULTSIZE != 0 {
+        super::misc::system_metric(12)
+    } else {
+        src_h
+    };
+
+    if hbrFlickerFreeDraw != 0 {
+        let is_brush = matches!(
+            gdi32::lock()
+                .objects
+                .get(gdi32::HGDIOBJ::from_raw(hbrFlickerFreeDraw)),
+            Some(gdi32::Object::Brush(_))
+        );
+        if is_brush {
+            let prev = gdi32::SelectObject(ctx, hdc, gdi32::HGDIOBJ::from_raw(hbrFlickerFreeDraw));
+            gdi32::PatBlt(ctx, hdc, xLeft, yTop, width, height, PATCOPY);
+            if !prev.is_null() {
+                gdi32::SelectObject(ctx, hdc, prev);
+            }
+        }
+    }
+
+    if let Some((mask, color, bw, bh)) = real {
+        let prev_fg = gdi32::SetTextColor(ctx, hdc, 0);
+        let prev_bg = gdi32::SetBkColor(ctx, hdc, 0x00ff_ffff);
+        if diFlags & DI_MASK != 0 && mask != 0 {
+            let rop = if diFlags & DI_IMAGE != 0 {
+                SRCAND
+            } else {
+                SRCCOPY
+            };
+            let prev = gdi32::SelectObject(ctx, mem_dc, gdi32::HGDIOBJ::from_raw(mask));
+            gdi32::StretchBlt(
+                ctx, hdc, xLeft, yTop, width, height, mem_dc, 0, 0, bw, bh, rop,
+            );
+            if !prev.is_null() {
+                gdi32::SelectObject(ctx, mem_dc, prev);
+            }
+        }
+        if diFlags & DI_IMAGE != 0 {
+            let rop = if diFlags & DI_MASK != 0 {
+                SRCINVERT
+            } else {
+                SRCCOPY
+            };
+            let (bmp, sy) = if color != 0 { (color, 0) } else { (mask, bh) };
+            if bmp != 0 {
+                let prev = gdi32::SelectObject(ctx, mem_dc, gdi32::HGDIOBJ::from_raw(bmp));
+                gdi32::StretchBlt(
+                    ctx, hdc, xLeft, yTop, width, height, mem_dc, 0, sy, bw, bh, rop,
+                );
+                if !prev.is_null() {
+                    gdi32::SelectObject(ctx, mem_dc, prev);
+                }
+            }
+        }
+        gdi32::SetTextColor(ctx, hdc, prev_fg);
+        gdi32::SetBkColor(ctx, hdc, prev_bg);
+    } else {
+        crate::faked::faked!(
+            "user32",
+            "DrawIconEx: stand-in resource icon has no bitmap pixels to draw (TRUE)"
+        );
+    }
+
+    gdi32::DeleteDC(ctx, mem_dc);
+    true
+}
+
+/// PlaySoundEvent: legacy Windows 9x/NT internal user32 sound-event trigger; no host system
+/// event audio is played.
+// Wine: dlls/user32/user32.spec PlaySoundEvent (stub)
+#[win32_derive::dllexport(nolock)]
+pub fn PlaySoundEvent(_ctx: &mut Context, _idEvent: u32) -> bool {
+    crate::faked::faked!(
+        "user32",
+        "PlaySoundEvent: no system event audio playback (TRUE)"
+    );
     true
 }
 

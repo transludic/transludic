@@ -45,6 +45,7 @@ fn hooks() -> &'static Hooks {
 
 #[inline(never)]
 pub fn int(ctx: &mut Context, n: u8, next_ip: u32) {
+    ctx.cpu.fpu.to_plain();
     (hooks().int)(ctx, n, next_ip)
 }
 

@@ -177,19 +177,17 @@ pub mod IDirect3D8 {
         const D3DFMT_R5G6B5: u32 = 23;
         const D3DFMT_X1R5G5B5: u32 = 24;
         const D3DFMT_A1R5G5B5: u32 = 25;
+        // Wine: dlls/d3d8/directx.c d3d8_CheckDeviceType, dlls/d3d8/tests/device.c
+        // test_display_formats: unlike D3D9, D3D8 does not allow format conversion or
+        // D3DFMT_UNKNOWN back buffers even in windowed mode; BackBufferFormat must match
+        // DisplayFormat or its alpha sibling.
         let allowed = match DisplayFormat {
             D3DFMT_X8R8G8B8 => {
-                BackBufferFormat == D3DFMT_X8R8G8B8
-                    || BackBufferFormat == D3DFMT_A8R8G8B8
-                    || (Windowed != 0 && BackBufferFormat == 0)
+                BackBufferFormat == D3DFMT_X8R8G8B8 || BackBufferFormat == D3DFMT_A8R8G8B8
             }
-            D3DFMT_R5G6B5 => {
-                BackBufferFormat == D3DFMT_R5G6B5 || (Windowed != 0 && BackBufferFormat == 0)
-            }
+            D3DFMT_R5G6B5 => BackBufferFormat == D3DFMT_R5G6B5,
             D3DFMT_X1R5G5B5 => {
-                BackBufferFormat == D3DFMT_X1R5G5B5
-                    || BackBufferFormat == D3DFMT_A1R5G5B5
-                    || (Windowed != 0 && BackBufferFormat == 0)
+                BackBufferFormat == D3DFMT_X1R5G5B5 || BackBufferFormat == D3DFMT_A1R5G5B5
             }
             _ => false,
         };
@@ -642,6 +640,21 @@ pub mod IDirect3DDevice8 {
         dirty_region: u32,
     ) -> u32 {
         note("IDirect3DDevice8::Present");
+        // Wine: dlls/d3d8/tests/device.c test_destroyed_window: presenting to a destroyed window
+        // returns D3DERR_INVALIDCALL in D3D8 (D3D9 succeeds).
+        let hwnd = if dst_window_override != 0 {
+            dst_window_override
+        } else {
+            let st = d3d9::lock();
+            if st.present_params[7] != 0 {
+                st.present_params[7]
+            } else {
+                st.creation[2]
+            }
+        };
+        if hwnd != 0 && !crate::user32::IsWindow(ctx, crate::user32::HWND::from_raw(hwnd)) {
+            return D3DERR_INVALIDCALL;
+        }
         d3d9::IDirect3DDevice9::Present(
             ctx,
             this,
@@ -713,12 +726,15 @@ pub mod IDirect3DDevice8 {
         ppTexture: u32,
     ) -> u32 {
         note("IDirect3DDevice8::CreateTexture");
-        // Wine: d3d8_device_CreateTexture, d3d8_texture_2d_init: no format, or D3DUSAGE_WRITEONLY,
-        // is D3DERR_INVALIDCALL (clearing *ppTexture first).
+        // Wine: d3d8_device_CreateTexture, dlls/d3d8/tests/device.c test_format_unknown:
+        // D3DFMT_UNKNOWN returns D3DERR_INVALIDCALL without overwriting *ppTexture.
+        if Format == 0 {
+            return D3DERR_INVALIDCALL;
+        }
         if ppTexture != 0 {
             ctx.memory.write::<u32>(ppTexture, 0);
         }
-        if Format == 0 || Usage & D3DUSAGE_WRITEONLY != 0 {
+        if Usage & D3DUSAGE_WRITEONLY != 0 {
             return D3DERR_INVALIDCALL;
         }
         d3d9::IDirect3DDevice9::CreateTexture(
@@ -741,14 +757,15 @@ pub mod IDirect3DDevice8 {
         ppVolumeTexture: u32,
     ) -> u32 {
         note("IDirect3DDevice8::CreateVolumeTexture");
-        // Wine: d3d8_device_CreateVolumeTexture, d3d8_texture_3d_init: no format, WRITEONLY, or a
-        // render target or depth stencil usage is D3DERR_INVALIDCALL.
+        // Wine: d3d8_device_CreateVolumeTexture, dlls/d3d8/tests/device.c test_format_unknown:
+        // D3DFMT_UNKNOWN returns D3DERR_INVALIDCALL without overwriting *ppVolumeTexture.
+        if Format == 0 {
+            return D3DERR_INVALIDCALL;
+        }
         if ppVolumeTexture != 0 {
             ctx.memory.write::<u32>(ppVolumeTexture, 0);
         }
-        if Format == 0
-            || Usage & (D3DUSAGE_WRITEONLY | D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL) != 0
-        {
+        if Usage & (D3DUSAGE_WRITEONLY | D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL) != 0 {
             return D3DERR_INVALIDCALL;
         }
         d3d9::IDirect3DDevice9::CreateVolumeTexture(
@@ -779,11 +796,15 @@ pub mod IDirect3DDevice8 {
         ppCubeTexture: u32,
     ) -> u32 {
         note("IDirect3DDevice8::CreateCubeTexture");
-        // Wine: d3d8_device_CreateCubeTexture, d3d8_texture_cube_init.
+        // Wine: d3d8_device_CreateCubeTexture, dlls/d3d8/tests/device.c test_format_unknown:
+        // D3DFMT_UNKNOWN returns D3DERR_INVALIDCALL without overwriting *ppCubeTexture.
+        if Format == 0 {
+            return D3DERR_INVALIDCALL;
+        }
         if ppCubeTexture != 0 {
             ctx.memory.write::<u32>(ppCubeTexture, 0);
         }
-        if Format == 0 || Usage & D3DUSAGE_WRITEONLY != 0 {
+        if Usage & D3DUSAGE_WRITEONLY != 0 {
             return D3DERR_INVALIDCALL;
         }
         d3d9::IDirect3DDevice9::CreateCubeTexture(
@@ -869,12 +890,13 @@ pub mod IDirect3DDevice8 {
         ppSurface: u32,
     ) -> u32 {
         note("IDirect3DDevice8::CreateRenderTarget");
-        // Wine: d3d8_device_CreateRenderTarget: no format is D3DERR_INVALIDCALL; no quality levels.
-        if ppSurface != 0 {
-            ctx.memory.write::<u32>(ppSurface, 0);
-        }
+        // Wine: d3d8_device_CreateRenderTarget, dlls/d3d8/tests/device.c test_format_unknown:
+        // D3DFMT_UNKNOWN returns D3DERR_INVALIDCALL without overwriting *ppSurface.
         if Format == 0 {
             return D3DERR_INVALIDCALL;
+        }
+        if ppSurface != 0 {
+            ctx.memory.write::<u32>(ppSurface, 0);
         }
         // No multisample type is available (CheckDeviceMultiSampleType), and d3d8 returns
         // wined3d's refusal unmapped: D3DERR_NOTAVAILABLE after *ppSurface = NULL (Wine:
@@ -916,12 +938,13 @@ pub mod IDirect3DDevice8 {
         ppSurface: u32,
     ) -> u32 {
         note("IDirect3DDevice8::CreateDepthStencilSurface");
-        // Wine: d3d8_device_CreateDepthStencilSurface (no discard flag in d3d8).
-        if ppSurface != 0 {
-            ctx.memory.write::<u32>(ppSurface, 0);
-        }
+        // Wine: d3d8_device_CreateDepthStencilSurface, dlls/d3d8/tests/device.c
+        // test_format_unknown: D3DFMT_UNKNOWN returns D3DERR_INVALIDCALL without overwriting *ppSurface.
         if Format == 0 {
             return D3DERR_INVALIDCALL;
+        }
+        if ppSurface != 0 {
+            ctx.memory.write::<u32>(ppSurface, 0);
         }
         // No multisample type is available (CheckDeviceMultiSampleType), and d3d8 returns
         // wined3d's refusal unmapped: D3DERR_NOTAVAILABLE after *ppSurface = NULL (Wine:
@@ -955,29 +978,66 @@ pub mod IDirect3DDevice8 {
     #[win32_derive::dllexport]
     pub fn CreateImageSurface(
         ctx: &mut Context,
-        this: u32,
+        _this: u32,
         Width: u32,
         Height: u32,
         Format: u32,
         ppSurface: u32,
     ) -> u32 {
         note("IDirect3DDevice8::CreateImageSurface");
-        // Wine: d3d8_device_CreateImageSurface: a surface the CPU maps (d3d9's
-        // CreateOffscreenPlainSurface in D3DPOOL_SYSTEMMEM).
+        // Wine: dlls/d3d8/device.c d3d8_device_CreateImageSurface, dlls/d3d8/tests/device.c
+        // test_surface_alignment: image surfaces report Pool == D3DPOOL_SYSTEMMEM, but format
+        // creation checks behave like D3DPOOL_SCRATCH (core D3D8 formats including YUY2/UYVY
+        // succeed regardless of driver texture support; unknown extension FOURCCs fail).
         if ppSurface == 0 {
             return D3DERR_INVALIDCALL;
         }
         ctx.memory.write::<u32>(ppSurface, 0);
-        d3d9::IDirect3DDevice9::CreateOffscreenPlainSurface(
-            ctx,
-            this,
-            Width,
-            Height,
+        const D3DFMT_YUY2: u32 = u32::from_le_bytes(*b"YUY2");
+        const D3DFMT_UYVY: u32 = u32::from_le_bytes(*b"UYVY");
+        const D3DFMT_DXT1: u32 = u32::from_le_bytes(*b"DXT1");
+        const D3DFMT_DXT2: u32 = u32::from_le_bytes(*b"DXT2");
+        const D3DFMT_DXT3: u32 = u32::from_le_bytes(*b"DXT3");
+        const D3DFMT_DXT4: u32 = u32::from_le_bytes(*b"DXT4");
+        const D3DFMT_DXT5: u32 = u32::from_le_bytes(*b"DXT5");
+        // Core D3D8 non-depth image surface formats (d3d8types.h): color, palette, luminance,
+        // bump, YUV, and DXT1-5. Depth-stencil, index/vertex, and unknown formats are rejected.
+        let core_fmt = matches!(
             Format,
-            D3DPOOL_SYSTEMMEM,
-            ppSurface,
-            0,
-        )
+            20..=36
+                | 40
+                | 41
+                | 50..=52
+                | 60..=65
+                | 67
+                | 81
+                | D3DFMT_YUY2
+                | D3DFMT_UYVY
+                | D3DFMT_DXT1
+                | D3DFMT_DXT2
+                | D3DFMT_DXT3
+                | D3DFMT_DXT4
+                | D3DFMT_DXT5
+        );
+        let dxt_misaligned = matches!(
+            Format,
+            D3DFMT_DXT1 | D3DFMT_DXT2 | D3DFMT_DXT3 | D3DFMT_DXT4 | D3DFMT_DXT5
+        ) && (Width & 3 != 0 || Height & 3 != 0);
+        if Width == 0
+            || Height == 0
+            || !core_fmt
+            || dxt_misaligned
+            || !d3d9::image_fits(Format, Width, Height, 1)
+        {
+            return D3DERR_INVALIDCALL;
+        }
+        let s = d3d9::create(
+            ctx,
+            Kind::Surface,
+            d3d9::surface(Width, Height, Format, 0, D3DPOOL_SYSTEMMEM, 0),
+        );
+        ctx.memory.write::<u32>(ppSurface, s);
+        S_OK
     }
 
     /// HRESULT (IDirect3DSurface8 *src_surface; const RECT *src_rects; UINT rect_count; IDirect3DSurface8 *dst_surface; const POINT *dst_points)
@@ -3043,7 +3103,15 @@ pub mod IDirect3DCubeTexture8 {
         flags: u32,
     ) -> u32 {
         note("IDirect3DCubeTexture8::LockRect");
-        d3d9::IDirect3DCubeTexture9::LockRect(ctx, this, face, level, locked_rect, rect, flags)
+        match d3d9::level(this, face, level) {
+            Some(surface) => super::lock_rect(ctx, surface, locked_rect, rect, flags),
+            None => {
+                if locked_rect != 0 {
+                    ctx.memory.write::<[u32; 2]>(locked_rect, [0, 0]);
+                }
+                D3DERR_INVALIDCALL
+            }
+        }
     }
 
     /// HRESULT (D3DCUBEMAP_FACES  FaceType; UINT  Level)

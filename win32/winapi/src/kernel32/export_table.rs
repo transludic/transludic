@@ -15,19 +15,32 @@ pub struct ModuleExports {
 }
 
 impl ModuleExports {
-    fn name(&self, i: usize) -> &'static str {
-        let start = i.checked_sub(1).map_or(0, |before| self.ends[before].0);
-        &self.names[start as usize..self.ends[i].0 as usize]
+    /// The name and the address of the export at `i`. None past the last one, and where `ends`
+    /// doesn't fit `names`, which no table from `module_exports!` has.
+    fn export(&self, i: usize) -> Option<(&'static str, u32)> {
+        let start = match i.checked_sub(1) {
+            Some(before) => self.ends.get(before)?.0,
+            None => 0,
+        };
+        let &(end, addr) = self.ends.get(i)?;
+        Some((self.names.get(start as usize..end as usize)?, addr))
     }
 
     /// The address of the export `name`.
     pub fn find(&self, name: &str) -> Option<u32> {
-        let (mut lo, mut hi) = (0, self.ends.len());
+        let (mut lo, mut hi) = (0usize, self.ends.len());
         while lo < hi {
-            let mid = (lo + hi) / 2;
-            match self.name(mid).cmp(name) {
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Equal => return Some(self.ends[mid].1),
+            let mid = lo.midpoint(hi);
+            let Some((at, addr)) = self.export(mid) else {
+                log::error!(
+                    "{}: its export table is wrong at entry {mid}: {name} not found",
+                    self.dll
+                );
+                return None;
+            };
+            match at.cmp(name) {
+                std::cmp::Ordering::Less => lo = mid.saturating_add(1),
+                std::cmp::Ordering::Equal => return Some(addr),
                 std::cmp::Ordering::Greater => hi = mid,
             }
         }
@@ -62,57 +75,71 @@ macro_rules! module_exports {
 
 /// Whether `a` sorts before `b`, as `str`'s order has it.
 const fn before(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut i = 0;
-    while i < a.len() && i < b.len() {
-        if a[i] != b[i] {
-            return a[i] < b[i];
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    while let ([x, after_x @ ..], [y, after_y @ ..]) = (a, b) {
+        if *x != *y {
+            return *x < *y;
         }
-        i += 1;
+        (a, b) = (after_x, after_y);
     }
     a.len() < b.len()
 }
 
 /// For `module_exports!`: the length of ModuleExports::names.
-pub const fn names_len(exports: &[(&str, u32)]) -> usize {
-    let (mut len, mut i) = (0, 0);
-    while i < exports.len() {
-        assert!(
-            i == 0 || before(exports[i - 1].0, exports[i].0),
-            "exports out of order"
-        );
-        len += exports[i].0.len();
-        i += 1;
+pub const fn names_len(mut exports: &[(&str, u32)]) -> usize {
+    let mut len = 0usize;
+    while let [(name, _), rest @ ..] = exports {
+        if let [(next, _), ..] = rest {
+            assert!(before(name, next), "exports out of order");
+        }
+        // (No array has the length this stops at.)
+        len = len.saturating_add(name.len());
+        exports = rest;
     }
     len
 }
 
-/// For `module_exports!`: ModuleExports::names.
-pub const fn names<const LEN: usize>(exports: &[(&str, u32)]) -> [u8; LEN] {
+/// For `module_exports!`: ModuleExports::names. A LEN that isn't `names_len` doesn't compile.
+pub const fn names<const LEN: usize>(mut exports: &[(&str, u32)]) -> [u8; LEN] {
     let mut names = [0; LEN];
-    let (mut at, mut i) = (0, 0);
-    while i < exports.len() {
-        let name = exports[i].0.as_bytes();
-        let mut j = 0;
-        while j < name.len() {
-            names[at] = name[j];
-            at += 1;
-            j += 1;
+    let mut left: &mut [u8] = &mut names;
+    while let [(name, _), rest @ ..] = exports {
+        let mut bytes = name.as_bytes();
+        while let [byte, more @ ..] = bytes {
+            let [to, after @ ..] = left else {
+                break;
+            };
+            *to = *byte;
+            left = after;
+            bytes = more;
         }
-        i += 1;
+        assert!(bytes.is_empty(), "the names are longer than LEN");
+        exports = rest;
     }
+    assert!(left.is_empty(), "the names are shorter than LEN");
     names
 }
 
-/// For `module_exports!`: ModuleExports::ends.
-pub const fn ends<const N: usize>(exports: &[(&str, u32)]) -> [(u32, u32); N] {
+/// For `module_exports!`: ModuleExports::ends. An N that isn't the number of exports doesn't
+/// compile.
+pub const fn ends<const N: usize>(mut exports: &[(&str, u32)]) -> [(u32, u32); N] {
     let mut ends = [(0, 0); N];
-    let (mut at, mut i) = (0, 0);
-    while i < N {
-        at += exports[i].0.len();
-        ends[i] = (at as u32, exports[i].1);
-        i += 1;
+    let mut left: &mut [(u32, u32)] = &mut ends;
+    let mut at = 0usize;
+    while let [(name, addr), rest @ ..] = exports {
+        let [end, after @ ..] = left else {
+            break;
+        };
+        at = at.saturating_add(name.len());
+        assert!(at <= u32::MAX as usize, "the names are too long");
+        *end = (at as u32, *addr);
+        left = after;
+        exports = rest;
     }
+    assert!(
+        exports.is_empty() && left.is_empty(),
+        "N is not the number of exports"
+    );
     ends
 }
 

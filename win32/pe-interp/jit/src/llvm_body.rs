@@ -1150,7 +1150,8 @@ impl Lx<'_> {
     }
 
     /// From a middle body or split chunk, jump to a non-split primary body `name`: translate
-    /// its normal return word `0` back into `EXIT_RET | [regs[ESP]]`.
+    /// its normal return word `0` back into `EXIT_RET | [regs[ESP]]`. Because this is a real
+    /// host call rather than a tail call, count call depth and unwind at the limit.
     fn call_tail_as_ret(&mut self, regs: &Regs, name: &str, pc: &str) {
         let saved_depth = self.begin_bounded_call(regs, pc);
         let tag = self.fresh("tret");
@@ -1216,11 +1217,11 @@ impl Lx<'_> {
         let has_mid = self.is_shared_mid() && self.r.entries.iter().any(|e| e.0 != self.r.pc);
         // Tail jump to a non-split primary body.
         if let Some((_, name)) = self.primary_target(to) {
+            self.hand_flags(flags, flags_need && self.flags_in(to));
             if has_mid {
                 let (js, jm) = (self.fresh("js"), self.fresh("jm"));
                 let _ = writeln!(self.body, "  br i1 %at_start, label %{js}, label %{jm}");
                 self.label(jm);
-                self.hand_flags(flags, flags_need && self.flags_in(to));
                 self.call_tail_as_ret(regs, &name, pc);
                 self.label(js);
             }
@@ -1236,7 +1237,6 @@ impl Lx<'_> {
                 self.leave(regs, EXIT_JUMP, pc);
                 self.label(on);
             }
-            self.hand_flags(flags, flags_need && self.flags_in(to));
             if let Some(site_at) = at {
                 let live = self.call_live(site_at);
                 if live != crate::facts::ALL {
@@ -1300,6 +1300,9 @@ impl Lx<'_> {
             self.label(back);
             self.leave_normal(regs);
             self.label(away);
+        }
+        if to.is_some() || !self.returns_flags {
+            self.hand_flags(flags, flags_need && self.flags_in(to));
         }
         self.leave(regs, EXIT_JUMP, pc);
         self.label(on);
@@ -1525,19 +1528,9 @@ impl Lx<'_> {
     }
 
     /// On at the block at `pc`, where a plan of this body doesn't hold, in the body that takes
-    /// the function's other entries. `args` are the block's parameters.
-    pub(super) fn enter_mid(&mut self, args: &[String], pc: u32) {
-        self.enter_mid_with_spill(args, pc, self.frame.enter_mid_spill());
-    }
-
-    /// Like `enter_mid`, with an explicit promoted-frame spill mask (e.g. `call_plan.cold_spill`
-    /// after a call whose `pre_spill` already wrote caller-visible slots to guest memory).
-    pub(super) fn enter_mid_with_spill(
-        &mut self,
-        args: &[String],
-        pc: u32,
-        spill: frame::SpillMasks,
-    ) {
+    /// the function's other entries. `args` are the block's parameters; `spill` is the promoted
+    /// frame slot mask to materialize at this guard point.
+    pub(super) fn enter_mid(&mut self, args: &[String], pc: u32, spill: super::frame::SpillMasks) {
         debug_assert_eq!(self.vmask, 0);
         let regs: Regs = std::array::from_fn(|k| args[k].clone());
         let em_tag = self.fresh("em");
@@ -2230,7 +2223,7 @@ impl Lx<'_> {
                     self.carry_rest(carried, &format!("{tag}to"));
                     let mut osr_args: Vec<String> = regs.iter().cloned().collect();
                     osr_args.push(flags.clone());
-                    self.enter_mid_with_spill(&osr_args, next, call_plan.cold_spill);
+                    self.enter_mid(&osr_args, next, call_plan.cold_spill);
                     self.label(osr_ok);
                 }
                 self.carry_back(carried, &format!("{tag}vi"), to);
@@ -2385,7 +2378,7 @@ impl Lx<'_> {
             self.label(osr_mt);
             let mut osr_args: Vec<String> = out_regs.iter().cloned().collect();
             osr_args.push(out_flags.clone());
-            self.enter_mid_with_spill(&osr_args, pc, (0, 0));
+            self.enter_mid(&osr_args, pc, (0, 0));
             self.label(osr_ok);
         }
         self.reload_slots(poll_plan.reload, &format!("{tag}mr"));
@@ -3160,6 +3153,19 @@ pub(super) fn ret_jump_helper(row: &Row) -> String {
     s + "}\n\n"
 }
 
+/// `module` without its declarations of what `more`, the text to append to it, defines: LLVM
+/// refuses a module that has both.
+pub(super) fn undeclared(module: &str, more: &str) -> String {
+    let defined: std::collections::HashSet<&str> = (more.lines())
+        .filter_map(check::introduced)
+        .filter_map(|(name, defines)| defines.then_some(name))
+        .collect();
+    let stays = |line: &&str| {
+        check::introduced(line).is_none_or(|(name, defines)| defines || !defined.contains(name))
+    };
+    module.split_inclusive('\n').filter(stays).collect()
+}
+
 /// The declarations a module of bodies needs: not of what it has itself.
 pub(super) fn declarations(text: &str, decls: &mut Vec<String>) {
     let name = |line: &str| Some(line.split_once('@')?.1.split_once('(')?.0.to_string());
@@ -3456,6 +3462,42 @@ pub fn prove_normal_returns<'a>(regions: impl IntoIterator<Item = &'a Region>) -
                             check_escape(v, &mut st, &mut bad, &mut max_arg);
                             Av::Other
                         }
+                        Op::Store64(addr, vs) => {
+                            check_store_addr(
+                                vals[*addr as usize],
+                                Some(8),
+                                &mut st,
+                                &mut bad,
+                                &mut max_arg,
+                            );
+                            for &v in vs {
+                                check_escape(vals[v as usize], &mut st, &mut bad, &mut max_arg);
+                            }
+                            Av::Other
+                        }
+                        Op::Store128(addr, vs) => {
+                            check_store_addr(
+                                vals[*addr as usize],
+                                Some(16),
+                                &mut st,
+                                &mut bad,
+                                &mut max_arg,
+                            );
+                            for &v in vs {
+                                check_escape(vals[v as usize], &mut st, &mut bad, &mut max_arg);
+                            }
+                            Av::Other
+                        }
+                        Op::X87(X87::StoreF64(addr)) => {
+                            check_store_addr(
+                                vals[*addr as usize],
+                                Some(8),
+                                &mut st,
+                                &mut bad,
+                                &mut max_arg,
+                            );
+                            Av::Other
+                        }
                         Op::RepStr { state, .. } => {
                             check_store_addr(
                                 vals[state[EDI] as usize],
@@ -3489,42 +3531,6 @@ pub fn prove_normal_returns<'a>(regions: impl IntoIterator<Item = &'a Region>) -
                             Av::Other
                         }
                         Op::CmpXchg8 { addr, .. } => {
-                            check_store_addr(
-                                vals[*addr as usize],
-                                Some(8),
-                                &mut st,
-                                &mut bad,
-                                &mut max_arg,
-                            );
-                            Av::Other
-                        }
-                        Op::Store64(addr, vs) => {
-                            check_store_addr(
-                                vals[*addr as usize],
-                                Some(8),
-                                &mut st,
-                                &mut bad,
-                                &mut max_arg,
-                            );
-                            for &v in vs {
-                                check_escape(vals[v as usize], &mut st, &mut bad, &mut max_arg);
-                            }
-                            Av::Other
-                        }
-                        Op::Store128(addr, vs) => {
-                            check_store_addr(
-                                vals[*addr as usize],
-                                Some(16),
-                                &mut st,
-                                &mut bad,
-                                &mut max_arg,
-                            );
-                            for &v in vs {
-                                check_escape(vals[v as usize], &mut st, &mut bad, &mut max_arg);
-                            }
-                            Av::Other
-                        }
-                        Op::X87(X87::StoreF64(addr)) => {
                             check_store_addr(
                                 vals[*addr as usize],
                                 Some(8),

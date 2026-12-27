@@ -33,6 +33,8 @@ impl<T> Shared<T> {
 struct Ctx {
     group: u32,
     owner: Option<ThreadId>,
+    /// The guest thread it is current on, 0 for none (`owner_conflict`).
+    owner_tid: u32,
     // None exactly while loaded by the owner.
     saved: Option<Box<(CtxState, list::ListContext)>>,
 }
@@ -56,6 +58,8 @@ static REG: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
 thread_local! {
     static CURRENT: Cell<u32> = const { Cell::new(0) };
     pub(super) static DC: Cell<u32> = const { Cell::new(0) };
+    /// The guest thread id `make_current_on` last ran with here.
+    static TID: Cell<u32> = const { Cell::new(0) };
 }
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
@@ -78,6 +82,7 @@ pub fn create() -> u32 {
         Ctx {
             group: h,
             owner: None,
+            owner_tid: 0,
             saved: Some(Box::default()),
         },
     );
@@ -113,6 +118,50 @@ pub fn busy(h: u32) -> bool {
         .is_some_and(|c| c.owner.is_some() && h != current())
 }
 
+/// True when `h` is current on a guest thread other than `tid` (Wine: ERROR_BUSY). `busy` asks
+/// the same of the host thread, which still holds the context's state.
+// provenance: wine-informed dlls/opengl32/wgl.c wglMakeContextCurrentARB wglDeleteContext
+pub fn owner_conflict(h: u32, tid: u32) -> bool {
+    registry()
+        .ctxs
+        .get(&h)
+        .is_some_and(|c| c.owner_tid != 0 && c.owner_tid != tid)
+}
+
+/// Clear ownership for any GL 1.x context held by `tid` (used when another thread terminates
+/// `tid`). `tid` gives the state back itself where it stops (`thread_exiting`); until then
+/// `make_current` refuses the context, so wglMakeCurrent still answers ERROR_BUSY after
+/// TerminateThread (Windows: the context is free at once), while wglDeleteContext works
+/// (tests_wgl_busy::terminated_threads_context_is_busy_until_the_thread_stops).
+// provenance: wine-informed dlls/opengl32/wgl.c DLL_THREAD_DETACH
+pub fn release_owner(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    for c in registry().ctxs.values_mut() {
+        if c.owner_tid == tid {
+            c.owner_tid = 0;
+            c.owner = None;
+        }
+    }
+}
+
+/// Release any GL 1.x context current on the exiting thread `tid`, the calling one (Wine:
+/// `wgl.c` `DLL_THREAD_DETACH` clears thread ownership so another thread never gets
+/// `ERROR_BUSY`).
+// provenance: wine-informed dlls/opengl32/wgl.c DLL_THREAD_DETACH
+pub fn thread_exiting(tid: u32) {
+    release();
+    DC.set(0);
+    release_owner(tid);
+}
+
+/// Whether `h` is a live context anywhere in the process.
+#[cfg(test)]
+pub fn exists_global(h: u32) -> bool {
+    is_context(h)
+}
+
 fn select_group(mut objects: Group, mut lists: list::Lists) {
     GL.with_borrow_mut(|g| {
         if let Some(g) = g.as_mut() {
@@ -124,7 +173,10 @@ fn select_group(mut objects: Group, mut lists: list::Lists) {
 
 /// Exchange the incoming and outgoing contexts without holding the registry lock
 /// across any GL command. A failed claim leaves the caller's current context intact.
-pub fn make_current(h: u32) -> bool {
+/// `tid`: the calling guest thread, recorded as the context's owner.
+// provenance: wine-informed dlls/opengl32/wgl.c wglMakeContextCurrentARB
+pub fn make_current_on(h: u32, tid: u32) -> bool {
+    TID.set(tid);
     let old = current();
     if old == h {
         return true;
@@ -147,6 +199,7 @@ pub fn make_current(h: u32) -> bool {
             return false;
         };
         c.owner = Some(std::thread::current().id());
+        c.owner_tid = tid;
         (state, objects, lists)
     };
     GL.with_borrow_mut(|g| {
@@ -170,16 +223,24 @@ pub fn make_current(h: u32) -> bool {
     if let Some(outgoing) = registry().ctxs.get_mut(&old) {
         outgoing.saved = Some(state);
         outgoing.owner = None;
+        outgoing.owner_tid = 0;
     }
     true
+}
+
+/// `make_current_on` for the guest thread this host thread last made one current for.
+pub fn make_current(h: u32) -> bool {
+    make_current_on(h, TID.get())
 }
 
 pub fn release() -> bool {
     current() != 0 && make_current(0)
 }
 
+/// Whether a context is current; GL calls without one are reported (module comment).
+// provenance: wine-informed dlls/opengl32/wgl.c
 pub fn check_current() {
-    if current() == 0 && any() {
+    if !crate::opengl32_core::active() && !crate::gl::active() && any() && current() == 0 {
         crate::faked::faked!(
             "opengl32",
             "GL call with no context current: applied to the thread's scratch state (Windows ignores it)"

@@ -261,12 +261,22 @@ pub(crate) fn load_image_path(
 pub(crate) const BIOS: CodeMap<runtime::ContFn> = CodeMap(&[
     runtime::code_table!(runtime::ContFn, {
         let mut rows = [(0, BIOS_STUBS[0][0]); 256];
-        let mut n = 0;
-        while n < rows.len() {
-            let (seg, ofs) = flat::bios_vector(n as u8);
-            rows[n] = (seg as u32 * 16 + ofs as u32, BIOS_STUBS[n / 16][n % 16]);
-            n += 1;
+        let all = BIOS_STUBS;
+        let mut stubs: &[runtime::ContFn] = all.as_flattened();
+        let mut left: &mut [(u32, runtime::ContFn)] = &mut rows;
+        let mut n = 0u8;
+        while let [stub, more @ ..] = stubs {
+            let [row, after @ ..] = left else {
+                break;
+            };
+            let (seg, ofs) = flat::bios_vector(n);
+            *row = (runtime::segofs(seg, ofs), *stub);
+            left = after;
+            stubs = more;
+            // (From 255, the last, to 0.)
+            n = n.wrapping_add(1);
         }
+        assert!(left.is_empty() && stubs.is_empty(), "a stub per vector");
         rows
     }),
     runtime::code_table!(

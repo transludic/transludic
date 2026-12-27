@@ -27,6 +27,8 @@ mod tcir_steps;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_af_entry;
+#[cfg(test)]
 mod tests_callflags;
 #[cfg(test)]
 mod tests_dsbase;
@@ -35,7 +37,23 @@ mod tests_kept;
 #[cfg(test)]
 mod tests_looplist;
 #[cfg(test)]
+mod tests_perf_fix1_p17;
+#[cfg(test)]
+mod tests_perf_fix1_p18;
+#[cfg(test)]
+mod tests_perf_fix1_p19;
+#[cfg(test)]
+mod tests_perf_fix1_p32;
+#[cfg(test)]
+mod tests_perf_fix1_p34;
+#[cfg(test)]
+mod tests_perf_fix1_p35;
+#[cfg(test)]
+mod tests_perf_fix1_p37;
+#[cfg(test)]
 mod tests_perf_fix1_p6;
+#[cfg(test)]
+mod tests_perf_fix1_p7;
 #[cfg(test)]
 mod tests_plain_locks;
 #[cfg(test)]
@@ -72,6 +90,8 @@ mod tests_tcir_exclude;
 mod tests_tcir_extra_llc;
 #[cfg(test)]
 mod tests_tcir_femms;
+#[cfg(test)]
+mod tests_tcir_first;
 #[cfg(test)]
 mod tests_tcir_forms2;
 #[cfg(test)]
@@ -207,6 +227,8 @@ thread_local! {
     pub(super) static ATOMICS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Tests: TC_LOOP_BARRIER for this thread's code generation (Some), whatever the environment.
     pub(super) static LOOP_BARRIER_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Tests: TC_FLAGS_LIVE for this thread's code generation (Some), whatever the environment.
+    pub(super) static FLAGS_LIVE_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) enum IatBuiltin {
@@ -247,6 +269,9 @@ pub struct CodeGen<'a> {
     /// `entry`) and those whose callers read the flags after the call (`ret`), set before any
     /// function is lowered (front::Formed::with_call_reads). None: every call reads them.
     ir_call_flags: Option<callflags::CallReads>,
+    /// Companion AF-only `(af_entry, af_ret)` sets from `func::af_modes` (`with_af_reads`),
+    /// keeping AF propagation exact without adding AF overhead to CF/ZF-only cross-call traffic.
+    ir_af_flags: Option<callflags::CallReads>,
     /// IR in a 32-bit Windows image: known net `ret N` stack cleanup of direct callees
     /// (`func::direct_ret_pops`), passed to `front::Formed::with_callee_pops` (H320).
     ir_callee_pops: HashMap<u32, i32>,
@@ -324,6 +349,7 @@ impl<'a> CodeGen<'a> {
             wasm_kept: None,
             returns_flags: None,
             ir_call_flags: None,
+            ir_af_flags: None,
             ir_callee_pops: HashMap::new(),
             vga_planar: state.vga_planar,
             strict_ir: state.strict_ir,
@@ -815,6 +841,12 @@ regs.esp = {stack_pointer:#x};
             {
                 self.ir_call_flags = Some((entry, ret));
             }
+            self.ir_af_flags = Some(func::af_modes(
+                &part,
+                blocks,
+                &Default::default(),
+                &self.ir_callee_pops,
+            ));
         }
         if self.coverage_mode.is_on() {
             self.coverage = Some(coverage::Coverage::with_counts(

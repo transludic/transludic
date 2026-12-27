@@ -2,9 +2,9 @@
 //! (deusex-web issue 2942). LLVM accepts a call through an opaque pointer whose arguments
 //! don't match, so opt and llc don't report one, and running it is undefined. `mismatches`
 //! compares the text. It also names a function that is called but not in the module, a value
-//! defined twice (issues 2949, 2946), a function that a module has twice (issue 2965) and a value
-//! or label used without being defined (issue 3033), which opt reports without saying what is
-//! missing.
+//! defined twice (issues 2949, 2946), a function or global that a module has twice (issue 2965)
+//! and a value or label used without being defined (issue 3033), which opt reports without saying
+//! what is missing.
 //!
 //! `module` runs it on every module that tc's back ends write, in every build: a game is
 //! translated by a release build. The call strings that write `ptr %st, ptr %mem` out by hand
@@ -48,6 +48,25 @@ fn arguments(text: &str) -> Vec<&str> {
     args.into_iter()
         .filter_map(|a| a.split_whitespace().next())
         .collect()
+}
+
+/// The symbol that a line of a module introduces at top level, a function or a global, and whether
+/// the line defines it or only declares it.
+pub(crate) fn introduced(line: &str) -> Option<(&str, bool)> {
+    if let Some(global) = line.strip_prefix('@') {
+        let (name, value) = global.split_once(" = ")?;
+        let linkage = value.split(['"', '{', '[']).next()?.split_whitespace();
+        let external = linkage
+            .take_while(|word| !matches!(*word, "global" | "constant" | "alias"))
+            .any(|word| matches!(word, "external" | "extern_weak"));
+        return Some((name, !external));
+    }
+    let defines = line.starts_with("define ");
+    if !defines && !line.starts_with("declare ") {
+        return None;
+    }
+    let (name, _) = line.split_once('@')?.1.split_once('(')?;
+    Some((name, defines))
 }
 
 /// What the names of compiled functions and of their helpers start with: a function and its other
@@ -154,9 +173,9 @@ pub(crate) fn undefined(ll: &str) -> Vec<String> {
 
 /// The calls whose arguments aren't the ones their function takes, in count or in type, or whose
 /// function the module doesn't have, the declarations that differ from another module's
-/// definition, the functions a module defines or declares more than once (its calls aren't
-/// compared then), the values defined twice and the values used but not defined; and how many
-/// calls were compared.
+/// definition, the functions and globals a module defines or declares more than once (a function's
+/// calls aren't compared then), the values defined twice and the values used but not defined; and
+/// how many calls were compared.
 pub(crate) fn mismatches(modules: &[&str]) -> (Vec<String>, usize) {
     let (mut bad, mut calls) = (Vec::new(), 0);
     let mut own = Vec::new();
@@ -183,8 +202,13 @@ pub(crate) fn mismatches(modules: &[&str]) -> (Vec<String>, usize) {
                 public.insert(*name, args.clone());
             }
         }
-        // opt: "invalid redefinition of function".
-        let twice = again.iter();
+        // opt: "invalid redefinition of function", "redefinition of global".
+        let mut seen = BTreeSet::new();
+        let twice: BTreeSet<&str> = (text.lines())
+            .filter_map(introduced)
+            .filter_map(|(name, _)| (!seen.insert(name)).then_some(name))
+            .collect();
+        let twice = twice.into_iter();
         bad.extend(twice.map(|name| format!("a module defines or declares @{name} twice")));
         own.push((uses, signatures, again));
     }

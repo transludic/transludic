@@ -387,9 +387,10 @@ pub(super) fn exit(f: &Steps, head: u32, from: &[u32]) -> (Exit, bool) {
     (best, mem)
 }
 
-/// A repeated string instruction that front::tcfn gives a block of its own.
+/// A repeated string instruction that front::tcfn gives a self-loop block of its own (both
+/// `End::Rep` and `End::RepBulk`'s inline `End::RepLoop`).
 fn is_rep(i: &iced_x86::Instruction) -> bool {
-    tcfn::is_rep_string(i) && !tcfn::is_rep_bulk(i)
+    tcfn::is_rep_string(i)
 }
 
 /// The blocks whose jumps back tc counted for each head (func::loops).

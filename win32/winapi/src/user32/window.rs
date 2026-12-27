@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// CloseWindow and OpenIcon follow Wine's dlls/user32/win.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/user32/win.c:
+//   Copyright 1993, 1994 Alexandre Julliard
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::collections::BTreeMap;
 
@@ -239,6 +247,7 @@ pub fn set_device_window(device: u32, window: Option<u32>) {
         None => {
             st.devices_3d.remove(&device);
             set_device_fullscreen(device, false);
+            crate::user32::gamma::forget(crate::user32::gamma::Owner::Direct3d(device));
         }
     }
 }
@@ -257,6 +266,7 @@ pub fn set_device_fullscreen(device: u32, fullscreen: bool) {
     } else {
         let _ = FULLSCREEN_DEVICE.compare_exchange(device, 0, Relaxed, Relaxed);
     }
+    crate::user32::gamma::set_fullscreen(crate::user32::gamma::Owner::Direct3d(device), fullscreen);
 }
 
 /// A DirectDraw primary surface shows on the host window (see Window::flush).
@@ -1475,6 +1485,16 @@ pub(super) fn def_window_proc_w_inner(
     0
 }
 
+/// Logs a class background brush with a hatch or pattern: an erase paints its one colour.
+fn plain_background(brush: gdi32::HGDIOBJ) {
+    if gdi32::logbrush_of(brush).is_some_and(|lb| lb.style != 0 && lb.style != 1) {
+        crate::faked::faked!(
+            "user32",
+            "class background with a hatched or pattern brush: erased in one colour"
+        );
+    }
+}
+
 /// The window's class background: the legacy class's brush, or a table window's class
 /// hbrBackground (a COLOR_* + 1 value, or a brush handle). Wine: dlls/win32u/defwnd.c
 /// default_window_proc WM_ERASEBKGND (GetClassLongPtr(GCLP_HBRBACKGROUND)).
@@ -1487,6 +1507,7 @@ fn class_background(ctx: &mut Context, hwnd: HWND) -> Option<COLORREF> {
             let c = super::GetSysColor(ctx, (hbr as i32).wrapping_sub(1));
             return Some(COLORREF::from_rgb(c as u8, (c >> 8) as u8, (c >> 16) as u8));
         }
+        plain_background(gdi32::HGDIOBJ::from_raw(hbr));
         return match gdi32::lock().objects.get(gdi32::HGDIOBJ::from_raw(hbr)) {
             Some(gdi32::Object::Brush(brush)) => Some(brush.0.clone()),
             _ => None,
@@ -1628,6 +1649,7 @@ pub fn RegisterClassW(ctx: &mut Context, lpWndClass: Ptr<WNDCLASS>) -> u16 {
     } else {
         // Wine keeps hbrBackground as given (win32u class.c): a handle that isn't a brush
         // erases nothing (NtGdiFillRgn with it fails), so no background here.
+        plain_background(wndclass.hbrBackground);
         match gdi32::lock().objects.get(wndclass.hbrBackground) {
             Some(gdi32::Object::Brush(brush)) => Some(brush.clone()),
             _ => {
@@ -2704,4 +2726,41 @@ pub(crate) fn gdi_hidden_now() -> bool {
     st.window
         .as_ref()
         .is_some_and(|h| h.gdi_hidden_in(&st.devices_3d, &st.windows))
+}
+
+/// Wine: dlls/user32/win.c CloseWindow: minimizes a top-level window via ShowWindow(SW_MINIMIZE);
+/// refuses child windows and invalid window handles.
+// provenance: wine-port dlls/user32/win.c CloseWindow (LGPL-2.1-or-later)
+#[win32_derive::dllexport]
+pub fn CloseWindow(ctx: &mut Context, hWnd: HWND) -> bool {
+    const WS_CHILD: u32 = 0x4000_0000;
+    const SW_MINIMIZE: u32 = 6;
+    const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+    let Some(style) = super::wnd::with_window(hWnd, |w| w.style) else {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    };
+    if style & WS_CHILD != 0 {
+        return false;
+    }
+    ShowWindow(ctx, hWnd, SW_MINIMIZE);
+    true
+}
+
+/// Wine: dlls/user32/win.c OpenIcon: restores a minimized window via ShowWindow(SW_SHOWNORMAL);
+/// returns FALSE if the window is not minimized or invalid.
+// provenance: wine-port dlls/user32/win.c OpenIcon (LGPL-2.1-or-later)
+#[win32_derive::dllexport]
+pub fn OpenIcon(ctx: &mut Context, hWnd: HWND) -> bool {
+    const SW_SHOWNORMAL: u32 = 1;
+    const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+    if !super::wnd::is_window(hWnd.to_raw()) {
+        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    }
+    if !super::IsIconic(ctx, hWnd) {
+        return false;
+    }
+    ShowWindow(ctx, hWnd, SW_SHOWNORMAL);
+    true
 }

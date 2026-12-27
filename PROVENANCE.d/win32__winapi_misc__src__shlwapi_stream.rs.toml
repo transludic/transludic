@@ -1,0 +1,12 @@
+# win32/winapi_misc/src/shlwapi_stream.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi_misc/src/shlwapi_stream.rs"
+class = "wine-port"
+scope = "file"
+functions = ["Read", "Write", "SetSize", "CopyTo", "Stat", "create_file_stream"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/shcore/main.c filestream_Read, filestream_Write, filestream_SetSize, filestream_CopyTo, filestream_Stat, SHCreateStreamOnFileEx"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "File-backed COM IStream implementation for SHCreateStreamOnFile* ported from Wine dlls/shcore/main.c"

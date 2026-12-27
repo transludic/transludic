@@ -1,0 +1,12 @@
+# win32/winapi/src/user32/mdi.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/user32/mdi.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["TranslateMDISysAccel"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/user32/mdi.c TranslateMDISysAccel"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "TranslateMDISysAccel follows Wine dlls/user32/mdi.c; the rest of the file is wine-informed"

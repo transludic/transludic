@@ -154,11 +154,66 @@ pub(crate) fn sleep_until_frame(ctx: &mut Context, target: u64) {
     });
 }
 
+#[cfg(not(target_family = "wasm"))]
+static SWAP_INTERVAL_ZERO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(target_family = "wasm"))]
+static SWAP_INTERVAL_ZERO_NOTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(target_family = "wasm"))]
+fn note_swap_interval_zero_if_capped() {
+    use std::sync::atomic::Ordering;
+    if SWAP_INTERVAL_ZERO.load(Ordering::Relaxed)
+        && !SWAP_INTERVAL_ZERO_NOTED.load(Ordering::Relaxed)
+        && !SWAP_INTERVAL_ZERO_NOTED.swap(true, Ordering::Relaxed)
+    {
+        crate::faked::faked!(
+            kind: "differs",
+            "opengl32",
+            "wglSwapIntervalEXT(0): SwapBuffers is still paced by the frame cap (Wine: swap interval 0)"
+        );
+    }
+}
+
+/// Current WGL swap interval (Wine: `dlls/win32u/window.c` initializes `win->swap_interval = 1`;
+/// `dlls/win32u/opengl.c` `win32u_wglSwapIntervalEXT` stores any `int`, including negative
+/// intervals, and `win32u_wglGetSwapIntervalEXT` returns it).
+static WGL_SWAP_INTERVAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+
+/// Store and record a WGL swap interval request (starting at 1; negative intervals stored as
+/// Wine's `win32u_wglSwapIntervalEXT` does).
+pub(crate) fn set_wgl_swap_interval(interval: i32) {
+    WGL_SWAP_INTERVAL.store(interval, std::sync::atomic::Ordering::Relaxed);
+    note_wgl_swap_interval(interval);
+}
+
+/// Return the stored WGL swap interval (defaults to 1).
+pub(crate) fn wgl_swap_interval() -> i32 {
+    WGL_SWAP_INTERVAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Record a WGL swap interval request. If the program asks for no wait (0) while native frame
+/// pacing is active, keep the cap and log the difference once via `faked!`.
+pub(crate) fn note_wgl_swap_interval(interval: i32) {
+    #[cfg(target_family = "wasm")]
+    let _ = interval;
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let zero = interval == 0;
+        SWAP_INTERVAL_ZERO.store(zero, std::sync::atomic::Ordering::Relaxed);
+        if zero && host::refresh::frame_cap_period_ns() != 0 {
+            note_swap_interval_zero_if_capped();
+        }
+    }
+}
+
 /// Native frame-rate pacing before showing a presented frame (`D3D6/DDraw::Flip`, `SwapBuffers`;
 /// `D3D9`/`D3D8` compose this with `PresentationInterval` in `d3d9::pacing`).
 ///
-/// Zero-cost no-op on wasm, under `THESEUS_VCLOCK=1`, when `THESEUS_MAX_FPS=0`, or in headless /
-/// `SDL_VIDEODRIVER=dummy` / `THESEUS_VSYNC=0` runs without an explicit `THESEUS_MAX_FPS`.
+/// Zero-cost no-op on wasm, under `THESEUS_VCLOCK=1`, when `THESEUS_MAX_FPS=0`, when the display's
+/// refresh rate is unknown, or in headless / `SDL_VIDEODRIVER=dummy` / `THESEUS_VSYNC=0` runs
+/// without an explicit `THESEUS_MAX_FPS`.
 pub fn before_present(ctx: &mut Context) {
     #[cfg(target_family = "wasm")]
     let _ = ctx;
@@ -168,6 +223,7 @@ pub fn before_present(ctx: &mut Context) {
         if period == 0 {
             return;
         }
+        note_swap_interval_zero_if_capped();
         let now = host::refresh::now_ns();
         let (target, anchor) = frame_deadline(FRAME_DEADLINE.get(), period, now);
         FRAME_DEADLINE.set(Some(anchor));
@@ -278,3 +334,7 @@ mod tests_seen;
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "pace_tests_frame_cap.rs"]
 mod tests_frame_cap;
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "pace_perf_fix1_tests.rs"]
+mod tests_perf_fix1_pace;

@@ -141,6 +141,7 @@ pub const ROWS: &[Row] = &[
     pure("tcir_safepoint"),
     // Another thread may take the turn; its registers are its own.
     pure("tcir_spin"),
+    pure("tcir_stmxcsr"),
     guest("tcir_trap"),
     pure("tcir_vga_read_1"),
     pure("tcir_vga_read_2"),

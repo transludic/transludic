@@ -1648,6 +1648,11 @@ impl Fx<'_> {
             }
             Op::Spin(_) => unreachable!("wasm: spin checks are tc only"),
             Op::Barrier => unreachable!("wasm: loop barriers are tc only"),
+            Op::Stmxcsr => {
+                self.i(I::LocalGet(0));
+                self.i(I::I32Load(ma(S_MXCSR as u64, 2)));
+                self.i(I::LocalSet(lv));
+            }
             Op::Rdtsc
             | Op::RdtscHi(_)
             | Op::Bcd { .. }

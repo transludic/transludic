@@ -306,25 +306,42 @@ pub(super) fn mark_reach(
     }
 }
 
-/// What the build log says of the sites that stop the program in code `Reach::Direct`: how many,
-/// the first few, and how many others there are. None without such a site.
+/// What the build log says of the sites that stop the program in code `Reach::Direct` (or,
+/// without any, in code `Reach::Pointer`): how many, the first few, and how many others there
+/// are. None without a direct or pointer-reached site.
 pub(super) fn stops_warning(sites: &[Site]) -> Option<String> {
     const NAMED: usize = 8;
     let stops = || sites.iter().filter(|s| s.kind == Kind::Stops);
     let direct = || stops().filter(|s| s.reach == Reach::Direct);
     let n = direct().count();
+    if n > 0 {
+        let named: Vec<String> = direct()
+            .take(NAMED)
+            .map(|s| format!("{:x} {}", s.at, s.text))
+            .collect();
+        let more = if n > NAMED { ", ..." } else { "" };
+        return Some(format!(
+            "tc IR: THE PROGRAM STOPS at {n} instructions it reaches by calls and jumps, if they \
+             run (neither the IR nor the interpreter step has them): {}{more} ({} more in code \
+             only pointers or a scan led to)",
+            named.join(", "),
+            stops().count() - n
+        ));
+    }
+    let pointer = || stops().filter(|s| s.reach == Reach::Pointer);
+    let n = pointer().count();
     if n == 0 {
         return None;
     }
-    let named: Vec<String> = direct()
+    let named: Vec<String> = pointer()
         .take(NAMED)
         .map(|s| format!("{:x} {}", s.at, s.text))
         .collect();
     let more = if n > NAMED { ", ..." } else { "" };
     Some(format!(
-        "tc IR: THE PROGRAM STOPS at {n} instructions it reaches by calls and jumps, if they run \
-         (neither the IR nor the interpreter step has them): {}{more} ({} more in code only \
-         pointers or a scan led to)",
+        "tc IR: the program may stop at {n} instructions reached only through pointers, if they \
+         run (neither the IR nor the interpreter step has them): {}{more} ({} more in code only a \
+         scan led to)",
         named.join(", "),
         stops().count() - n
     ))

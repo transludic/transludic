@@ -67,6 +67,10 @@ fn is_prefixed_volume(s: &[u16]) -> bool {
     })
 }
 
+pub(super) fn remove_file_spec_pub(s: &[u16]) -> Option<usize> {
+    remove_file_spec(s)
+}
+
 /// PathRemoveFileSpecW's cut: the index to write the NUL at, or None (FALSE, path unchanged).
 // Wine: dlls/kernelbase/path.c PathRemoveFileSpecW (the root end, then the last '\\' after it;
 // a doubled separator before that '\\' goes too; else the path is cut at the root's end)

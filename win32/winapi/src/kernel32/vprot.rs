@@ -194,6 +194,16 @@ pub fn protect(addr: u32, size: u32, prot: u32) -> Option<Result<u32, u32>> {
     Some(Ok(old))
 }
 
+/// The whole reservation holding `addr`: (base, length in bytes).
+pub fn reservation(addr: u32) -> Option<(u32, u64)> {
+    let r = regions();
+    let base = region_of(&r, addr)?;
+    let len = u64::try_from(r.get(&base)?.pages.len())
+        .ok()?
+        .checked_mul(u64::from(PAGE))?;
+    Some((base, len))
+}
+
 /// What VirtualQuery reports for an address inside a reservation.
 #[derive(Debug, PartialEq)]
 pub struct Info {

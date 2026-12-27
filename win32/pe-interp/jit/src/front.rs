@@ -207,6 +207,11 @@ pub struct Formed {
     /// func::flag_modes' `ret`), so its returns hand them back. Else a return reads none:
     /// llvm.rs stores no flags at one (callflags.rs' marks, which tc checks are among these).
     returns_flags: bool,
+    /// Companion AF-only cross-function sets (`tc func::af_modes`): direct callees/jumps/chunks
+    /// that can read AF at entry, and whether a caller can read AF after this function returns.
+    /// None: intra-function D2 behavior (zero overhead on non-AF exits).
+    af_reads: Option<HashSet<u32>>,
+    returns_af: bool,
     /// tc, a Windows image: indirect jumps (`End::JmpInd`) known to be tail calls into Windows
     /// imports (not context-restoring ones), by instruction address. Combined with ESP-balanced
     /// pointer tail jumps in `pointer_tail_jumps()`.
@@ -315,6 +320,14 @@ impl Formed {
         self
     }
 
+    /// tc, a Windows image: direct callees/jumps/chunks that can read AF at entry (`reads`),
+    /// and whether a caller can read AF after this function returns (`returns_af`).
+    pub fn with_af_reads(mut self, reads: HashSet<u32>, returns_af: bool) -> Self {
+        self.af_reads = Some(reads);
+        self.returns_af = returns_af;
+        self
+    }
+
     /// tc, a Windows image: indirect jumps (`End::JmpInd`) known to target non-context Windows
     /// imports (`jmp [iat]`).
     pub fn with_tail_jumps(mut self, jumps: HashSet<u32>) -> Self {
@@ -351,6 +364,228 @@ struct ExitFlags {
 }
 
 impl Formed {
+    /// True if any address-taken block inside this function reads arithmetic flags at its start.
+    /// Such a function may be using an un-tabled `jmp reg` / `jmp [mem]` as an intra-function
+    /// computed jump into flag-reading code (e.g. an unrolled `adc` chain) rather than a tail call.
+    ///
+    /// `pointer_tail_jumps` asks only when the function has such a jump, by register or through
+    /// memory. If the function also computes with one of its labels, the jump may go to any of
+    /// its instructions, back from the label too, and into the middle of a block: then a flag
+    /// reader anywhere counts.
+    fn has_address_taken_flag_reader(&self) -> bool {
+        let n = self.blocks.len();
+        let mut has_pred = vec![false; n];
+        let mut min_pc = u32::MAX;
+        let mut max_end = 0u32;
+        for (bi, b) in self.blocks.iter().enumerate() {
+            if b.frame == 0 && b.to > b.from {
+                min_pc = min_pc.min(b.pc);
+                if let Some(last) = self.instrs.get(b.to - 1) {
+                    max_end = max_end.max(last.next_ip32());
+                }
+            }
+            let last = self
+                .instrs
+                .get(b.to.wrapping_sub(1))
+                .filter(|_| b.to > b.from);
+            let mark = |pc: u32, has_pred: &mut [bool]| {
+                if let Some(s) = self.block_of(pc, b.frame) {
+                    has_pred[s] = true;
+                }
+            };
+            match (b.end, last) {
+                (End::Jcc, Some(l)) => {
+                    mark(l.near_branch32(), &mut has_pred);
+                    mark(l.next_ip32(), &mut has_pred);
+                }
+                (End::Jmp, Some(l)) => mark(l.near_branch32(), &mut has_pred),
+                (End::Stop(pc) | End::Gap(pc, _), _) if self.tc => {
+                    if let Some(s) = self.block_of(pc, b.frame)
+                        && s != bi
+                    {
+                        has_pred[s] = true;
+                    }
+                }
+                (End::Call | End::CallInd, Some(l)) if self.tc => {
+                    mark(l.next_ip32(), &mut has_pred)
+                }
+                (End::Rep, Some(l)) => {
+                    mark(l.ip32(), &mut has_pred);
+                    mark(l.next_ip32(), &mut has_pred);
+                }
+                (End::RepBulk(lp), Some(l)) => {
+                    has_pred[lp] = true;
+                    mark(l.next_ip32(), &mut has_pred);
+                }
+                (End::RepLoop, Some(l)) => {
+                    has_pred[bi] = true;
+                    mark(l.next_ip32(), &mut has_pred);
+                }
+                (End::JmpInd, Some(l)) if b.frame == 0 => {
+                    if let Some(ts) = self.jumps.get(&l.ip32()) {
+                        for &t in ts {
+                            mark(t, &mut has_pred);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut taken_pcs = HashSet::new();
+        let mut min_indexed: Option<u32> = None;
+        let mut mark_indexed = |addr: u32| {
+            min_indexed = Some(min_indexed.map_or(addr, |m| m.min(addr)));
+        };
+        let mut any_instr_taken = false;
+        if min_pc < max_end {
+            for i in &self.instrs {
+                for op in 0..i.op_count() {
+                    if i.op_kind(op) == OpKind::Immediate32 {
+                        let imm = i.immediate32();
+                        if imm >= min_pc && imm < max_end {
+                            taken_pcs.insert(imm);
+                            if matches!(i.mnemonic(), Mnemonic::Add) {
+                                mark_indexed(imm);
+                                any_instr_taken = true;
+                            } else if matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Sub)
+                                && i.op0_kind() == OpKind::Register
+                            {
+                                any_instr_taken = true;
+                            }
+                        }
+                    }
+                }
+                if i.mnemonic() == Mnemonic::Lea
+                    || (0..i.op_count()).any(|op| i.op_kind(op) == OpKind::Memory)
+                {
+                    let disp = i.memory_displacement32();
+                    if disp >= min_pc && disp < max_end {
+                        taken_pcs.insert(disp);
+                        let indexed =
+                            i.memory_base() != Register::None || i.memory_index() != Register::None;
+                        if indexed {
+                            mark_indexed(disp);
+                            any_instr_taken = true;
+                        } else if i.mnemonic() == Mnemonic::Lea {
+                            any_instr_taken = true;
+                        }
+                    }
+                }
+            }
+        }
+        let mut taken = vec![false; n];
+        let mut any_taken = false;
+        for (bi, b) in self.blocks.iter().enumerate() {
+            if b.frame == 0
+                && b.end != End::RepLoop
+                && !self.inner.contains(&b.pc)
+                && (any_instr_taken
+                    || (bi > 0 && !has_pred[bi])
+                    || taken_pcs.contains(&b.pc)
+                    || min_indexed.is_some_and(|m| b.pc >= m))
+            {
+                taken[bi] = true;
+                any_taken = true;
+            }
+        }
+        if !any_taken {
+            return false;
+        }
+        let mut used = vec![0u32; n];
+        let mut def = vec![0u32; n];
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut out_need = vec![0u32; n];
+        for (bi, b) in self.blocks.iter().enumerate() {
+            let is = self.instrs.get(b.from..b.to).unwrap_or(&[]);
+            (used[bi], def[bi]) = flag_use(self, is);
+            let last = is.last();
+            let add =
+                |pc: u32, succ: &mut Vec<usize>, need: &mut u32| match self.block_of(pc, b.frame) {
+                    Some(s) => succ.push(s),
+                    None if self.tc => *need |= self.need_jump(pc, b.frame),
+                    None => {}
+                };
+            let succ = &mut succs[bi];
+            let need = &mut out_need[bi];
+            match (b.end, last) {
+                (End::Jcc, Some(l)) => {
+                    add(l.near_branch32(), succ, need);
+                    add(l.next_ip32(), succ, need);
+                }
+                (End::Jmp, Some(l)) => add(l.near_branch32(), succ, need),
+                (End::Stop(pc) | End::Gap(pc, _), _) if self.tc => match self.block_of(pc, b.frame)
+                {
+                    Some(s) if s != bi => succ.push(s),
+                    _ => *need |= self.need_jump(pc, b.frame),
+                },
+                (End::Call, Some(l)) if self.tc => {
+                    if self
+                        .call_reads
+                        .as_ref()
+                        .is_some_and(|r| r.contains(&l.near_branch32()))
+                    {
+                        *need |= TRACKED;
+                    }
+                }
+                (End::Rep, Some(l)) => {
+                    add(l.ip32(), succ, need);
+                    add(l.next_ip32(), succ, need);
+                }
+                (End::RepBulk(lp), Some(l)) => {
+                    succ.push(lp);
+                    add(l.next_ip32(), succ, need);
+                }
+                (End::RepLoop, Some(l)) => {
+                    succ.push(bi);
+                    add(l.next_ip32(), succ, need);
+                }
+                (End::JmpInd, Some(l)) if b.frame == 0 => {
+                    if let Some(ts) = self.jumps.get(&l.ip32()) {
+                        for &t in ts {
+                            if let Some(s) = self.block_of(t, 0) {
+                                succ.push(s);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut live = vec![0u32; n];
+        loop {
+            let mut changed = false;
+            for bi in (0..n).rev() {
+                let mut out = out_need[bi];
+                for &s in &succs[bi] {
+                    out |= live[s];
+                }
+                let v = used[bi] | (out & !def[bi]);
+                if v != live[bi] {
+                    live[bi] = v;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if (0..n).any(|bi| taken[bi] && live[bi] != 0) {
+            return true;
+        }
+        // A flag set earlier in a block hides its later readers from the block's start.
+        any_instr_taken
+            && self.blocks.iter().enumerate().any(|(bi, b)| {
+                let mut need = succs[bi].iter().fold(out_need[bi], |o, &s| o | live[s]);
+                let is = self.instrs.get(b.from..b.to).unwrap_or(&[]);
+                b.frame == 0
+                    && is.iter().rev().any(|i| {
+                        let (used, def) = flag_use(self, std::slice::from_ref(i));
+                        need = used | (need & !def);
+                        need != 0
+                    })
+            })
+    }
+
     /// Indirect jumps (`End::JmpInd` with no jump table) that are tail calls to a callee rather
     /// than intra-function computed jumps or `longjmp` (`tail_jumps`), plus `End::Ret` sites that
     /// may be intra-frame `push target; ret` (`intra_rets`, H273).
@@ -400,6 +635,8 @@ impl Formed {
                     && i.op0_kind() == OpKind::Memory
                     && i.memory_base() == Register::ESP)
             });
+        // A jump that may go to a flag reader inside the function is no tail call (P5, U1).
+        let has_tail_candidate = has_tail_candidate && !self.has_address_taken_flag_reader();
         if !has_tail_candidate && !has_ret_candidate {
             return out;
         }
@@ -1018,16 +1255,83 @@ impl Formed {
             // targets). A target another chunk or function has still reads them. Also a tail
             // jump through a pointer at entry ESP or into a Windows import.
             End::JmpInd
-                if !self.incomplete_jumps.contains(&l.ip32())
-                    && self
-                        .jumps
-                        .get(&l.ip32())
-                        .is_some_and(|ts| ts.iter().all(|&t| self.block_of(t, 0).is_some()))
-                    || exits.tail_jumps.contains(&l.ip32()) =>
+                if self.jumps.get(&l.ip32()).is_some_and(|ts| {
+                    !self.incomplete_jumps.contains(&l.ip32())
+                        && !ts.is_empty()
+                        && ts.iter().all(|&t| self.block_of(t, 0).is_some())
+                }) || exits.tail_jumps.contains(&l.ip32()) =>
             {
                 0
             }
             _ => TRACKED,
+        }
+    }
+
+    /// Whether an external direct jump or fall-through leaving the region to `pc` reads AF.
+    fn af_need_jump(&self, pc: u32, frame: u32) -> bool {
+        if frame != 0 {
+            return false;
+        }
+        match &self.af_reads {
+            Some(reads) => reads.contains(&pc),
+            None => self.sibling(pc).is_some(),
+        }
+    }
+
+    /// Whether the way out at the end of `l` (of `end`) reads AF.
+    fn af_need(&self, end: End, l: &Instruction, tail_jumps: &ExitFlags) -> bool {
+        let Some(reads) = &self.af_reads else {
+            return false;
+        };
+        match end {
+            End::CallInd => false,
+            End::Call => reads.contains(&l.near_branch32()),
+            End::Ret => self.returns_af && l.code() != Code::Iretd,
+            End::JmpInd => {
+                if let Some(ts) = self.jumps.get(&l.ip32()).filter(|ts| !ts.is_empty()) {
+                    ts.iter()
+                        .any(|&t| self.block_of(t, 0).is_none() && reads.contains(&t))
+                        || self.incomplete_jumps.contains(&l.ip32())
+                            && (self.returns_af || reads.contains(&l.ip32()))
+                } else if tail_jumps.tail_jumps.contains(&l.ip32()) {
+                    false
+                } else {
+                    self.returns_af || reads.contains(&l.ip32())
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether any external exit of block `bi` reads AF (mirroring `Formed::succ`).
+    fn af_out(&self, bi: usize, tail_jumps: &ExitFlags) -> bool {
+        let Some(b) = self.blocks.get(bi) else {
+            return false;
+        };
+        let last = self
+            .instrs
+            .get(b.to.wrapping_sub(1))
+            .filter(|_| b.to > b.from);
+        match (b.end, last) {
+            (End::Jcc, Some(l)) if self.tc => [l.near_branch32(), l.next_ip32()]
+                .into_iter()
+                .any(|pc| self.block_of(pc, b.frame).is_none() && self.af_need_jump(pc, b.frame)),
+            (End::Jmp, Some(l)) if self.tc => {
+                let t = l.near_branch32();
+                self.block_of(t, b.frame).is_none() && self.af_need_jump(t, b.frame)
+            }
+            (End::Call | End::CallInd, Some(l)) if self.tc => self.af_need(b.end, l, tail_jumps),
+            (End::Stop(pc), Some(_))
+                if self.tc && !self.block_of(pc, b.frame).is_some_and(|s| s != bi) =>
+            {
+                self.af_need_jump(pc, b.frame)
+            }
+            (End::Rep | End::RepBulk(_) | End::RepLoop, Some(l)) if self.tc => {
+                let next = l.next_ip32();
+                self.block_of(next, b.frame).is_none() && self.af_need_jump(next, b.frame)
+            }
+            (End::Ret | End::JmpInd, Some(l)) if self.tc => self.af_need(b.end, l, tail_jumps),
+            _ => false,
         }
     }
 
@@ -1258,11 +1562,7 @@ fn decode(
             FlowControl::IndirectBranch if ind_operand_ok(&i) && i.mnemonic() == Mnemonic::Jmp => {
                 Some(End::JmpInd)
             }
-            FlowControl::Return
-                if i.mnemonic() == Mnemonic::Ret
-                    && matches!(i.op_count(), 0 | 1)
-                    && (i.op_count() == 0 || i.op0_kind() == OpKind::Immediate16) =>
-            {
+            FlowControl::Return if matches!(i.code(), Code::Retnd | Code::Retnd_imm16) => {
                 Some(End::Ret)
             }
             _ => return End::Stop(at),
@@ -1309,6 +1609,8 @@ pub fn form(
         real: None,
         call_reads: None,
         returns_flags: true,
+        af_reads: None,
+        returns_af: false,
         tail_jumps: HashSet::new(),
         callee_pops: HashMap::new(),
         stepped: HashSet::new(),
@@ -1446,6 +1748,127 @@ pub fn code_ranges(mut spans: Vec<(u32, u32)>) -> Option<Vec<(u32, u32)>> {
 }
 
 // ---- Flag liveness.
+
+/// Whether `i` reads AF (`aaa`, `aas`, `daa`, `das`, `lahf`, `pushf`, `pushfd`; D2).
+fn reads_af(i: &Instruction) -> bool {
+    matches!(
+        i.mnemonic(),
+        Mnemonic::Aaa
+            | Mnemonic::Aas
+            | Mnemonic::Daa
+            | Mnemonic::Das
+            | Mnemonic::Lahf
+            | Mnemonic::Pushf
+            | Mnemonic::Pushfd
+    )
+}
+
+/// Whether `i` unconditionally overwrites AF (matching `tc::codegen::flaglive::kills_af`).
+/// When `div_kills` is false (`f.call_reads.is_none()`), `div`/`idiv` do not kill AF because a
+/// divide-error handler observes the incoming flags (matching `flag_use`).
+fn kills_af(i: &Instruction, imm_patched: bool, div_kills: bool) -> bool {
+    use Mnemonic::*;
+    if i.has_rep_prefix() || i.has_repne_prefix() {
+        return false;
+    }
+    match i.mnemonic() {
+        Shl | Sal | Shr | Sar | Shld | Shrd => {
+            !imm_patched
+                && i.op_count() >= 2
+                && i.op_kind(i.op_count() - 1) == OpKind::Immediate8
+                && (i.immediate8() & 31) != 0
+        }
+        Div | Idiv => div_kills,
+        Add | Adc | Sub | Sbb | Inc | Dec | Neg | Cmp | Xadd | Cmpxchg | Cmpsb | Cmpsw | Cmpsd
+        | Scasb | Scasw | Scasd | And | Or | Xor | Test | Mul | Imul | Sahf | Popf | Popfd
+        | Iretd | Ucomiss | Ucomisd | Comiss | Comisd | Fcomi | Fcomip | Fucomi | Fucomip | Aaa
+        | Aas | Daa | Das | Aam | Aad => true,
+        _ => false,
+    }
+}
+
+/// Per block: whether an AF reader (`reads_af`) is reachable from block entry before AF is
+/// unconditionally overwritten (`kills_af`). Seeds from external exits only when `with_af_reads`
+/// marks that callee/jump/return as reading AF (preserving D2's zero-overhead rule).
+fn af_liveness(f: &Formed, tail_jumps: &ExitFlags) -> Vec<bool> {
+    let n = f.blocks.len();
+    let div_kills = f.call_reads.is_some();
+    let mut reads = vec![false; n];
+    let mut kills = vec![false; n];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let is = f.instrs.get(b.from..b.to).unwrap_or(&[]);
+        for i in is {
+            if reads_af(i) {
+                reads[bi] = true;
+                break;
+            }
+            if kills_af(i, f.imm_patched(i), div_kills) {
+                kills[bi] = true;
+                break;
+            }
+        }
+        if !reads[bi] && !kills[bi] {
+            if f.af_out(bi, tail_jumps) {
+                reads[bi] = true;
+            } else if f.tc && matches!(b.end, End::Call | End::CallInd) {
+                // In tc mode a non-AF-reading call reloads flags after returning; pre-call
+                // arithmetic does not feed an AF reader (e.g. a CPUID `pushfd`) after the call.
+                kills[bi] = true;
+            }
+        }
+    }
+    let succs: Vec<Vec<usize>> = (0..n)
+        .map(|bi| {
+            f.succ(bi, tail_jumps)
+                .0
+                .into_iter()
+                .map(|(s, _)| s)
+                .collect()
+        })
+        .collect();
+    let mut live = reads.clone();
+    loop {
+        let mut changed = false;
+        for bi in (0..n).rev() {
+            let v = reads[bi] || (!kills[bi] && succs[bi].iter().any(|&s| live[s]));
+            if v != live[bi] {
+                live[bi] = v;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    live
+}
+
+/// Whether an AF reader is reachable after instruction `after_k` (0-based exclusive) of block `bi`.
+fn af_live_after(
+    f: &Formed,
+    tail_jumps: &ExitFlags,
+    af_in: &[bool],
+    bi: usize,
+    after_k: usize,
+) -> bool {
+    let b = &f.blocks[bi];
+    let div_kills = f.call_reads.is_some();
+    for i in f.instrs.get(b.from + after_k..b.to).unwrap_or(&[]) {
+        if reads_af(i) {
+            return true;
+        }
+        if kills_af(i, f.imm_patched(i), div_kills) {
+            return false;
+        }
+    }
+    if f.af_out(bi, tail_jumps) {
+        return true;
+    }
+    if f.tc && matches!(b.end, End::Call | End::CallInd) {
+        return false;
+    }
+    f.succ(bi, tail_jumps).0.iter().any(|&(s, _)| af_in[s])
+}
 
 /// Per block: the tracked flags live on entry.
 fn liveness(f: &Formed, tail_jumps: &ExitFlags) -> Vec<u32> {
@@ -1750,6 +2173,7 @@ struct Aff {
 
 const CF: u32 = 1;
 const PF: u32 = 1 << 2;
+const AF: u32 = 1 << 4;
 const ZF: u32 = 1 << 6;
 const SF: u32 = 1 << 7;
 const OF: u32 = 1 << 11;
@@ -1779,6 +2203,8 @@ struct Fe<'a> {
     /// changes the SSA index and automatically invalidates this shortcut.
     flag_base: Option<(V, V)>,
     pending: Option<Pending>,
+    /// Whether an AF reader (`reads_af`) is reachable from `pending` before AF is overwritten.
+    pending_af: bool,
     /// `pending` is already folded into `flags`. Set only by `cur_flags`, cleared by every new
     /// pending computation (`set_pending`). It was the folded computation's result value, which
     /// two computations can share (issue 2185: `cmp x, 0` folds `x - 0` to `x`, the result of
@@ -1796,6 +2222,11 @@ struct Fe<'a> {
     xmm: [Option<V>; 64],
     /// The vector registers the lowered code used (bit r: register r, as `xmm`).
     xmm_used: u32,
+    /// Compile-time MMX-mode tracking within a block so cold `fnsave`/`fnstenv`/`fxsave`
+    /// images match the interpreter's x87/MMX tag and exponent transitions (E7.1) without
+    /// emitting any IR on hot MMX instructions.
+    mmx_mode: bool,
+    mmx_dirty: u8,
     /// The region's x87 mode (ir::X87Mode): not Generic, the block checks it (`mode_guard`).
     mode: X87Mode,
     /// The control word may have changed since the block's start or its last check (a fldcw, a
@@ -1808,6 +2239,7 @@ struct Fe<'a> {
     /// `Formed::patched`, or a site version's own.
     patched: &'a HashMap<u32, Patched>,
     live: &'a [u32],
+    af_in: &'a [bool],
     tail_jumps: &'a ExitFlags,
     bi: usize,
     frame: u32,
@@ -1824,6 +2256,7 @@ impl<'a> Fe<'a> {
     fn new(
         f: &'a Formed,
         live: &'a [u32],
+        af_in: &'a [bool],
         tail_jumps: &'a ExitFlags,
         bi: usize,
         mode: X87Mode,
@@ -1835,6 +2268,7 @@ impl<'a> Fe<'a> {
             flags: None,
             flag_base: None,
             pending: None,
+            pending_af: false,
             applied: false,
             from_state: false,
             aff: HashMap::new(),
@@ -1842,6 +2276,8 @@ impl<'a> Fe<'a> {
             stores: Vec::new(),
             xmm: [None; 64],
             xmm_used: 0,
+            mmx_mode: false,
+            mmx_dirty: 0,
             mode,
             dirty: false,
             unnoted,
@@ -1849,12 +2285,23 @@ impl<'a> Fe<'a> {
             f,
             patched: &f.patched,
             live,
+            af_in,
             tail_jumps,
             bi,
             frame: f.blocks[bi].frame,
             n: 0,
             rep_self: None,
         }
+    }
+
+    fn af_live_after(&self) -> bool {
+        af_live_after(
+            self.f,
+            self.tail_jumps,
+            self.af_in,
+            self.bi,
+            self.n as usize + 1,
+        )
     }
 
     /// `i`'s immediate is read from the code bytes (`Formed::with_patched`).
@@ -1973,8 +2420,8 @@ impl<'a> Fe<'a> {
         f
     }
 
-    /// The flags word with the pending computation done (CF PF ZF SF OF; the model has no
-    /// AF). The pending record stays, for fused conditions.
+    /// The flags word with the pending computation done (CF PF AF ZF SF OF).
+    /// The pending record stays, for fused conditions.
     fn cur_flags(&mut self) -> V {
         let Some(p) = self.pending else {
             return self.old_flags();
@@ -2065,6 +2512,17 @@ impl<'a> Fe<'a> {
             bits = self.bin(Bin::Or, bits, o);
         }
         let mut mask = PF | ZF | SF | OF;
+        if self.pending_af {
+            if matches!(p.kind, Fk::Add | Fk::Adc | Fk::Sub | Fk::Sbb) {
+                let x = self.bin(Bin::Xor, p.a, p.b);
+                let x = self.bin(Bin::Xor, x, p.r);
+                let af = self.binc(Bin::And, x, AF);
+                bits = self.bin(Bin::Or, bits, af);
+                mask |= AF;
+            } else if p.kind == Fk::Logic {
+                mask |= AF;
+            }
+        }
         if !p.keep_cf {
             mask |= CF;
             if let Some(cf) = cf {
@@ -2090,11 +2548,14 @@ impl<'a> Fe<'a> {
     /// A new flag computation, not yet in `flags`.
     fn set_pending(&mut self, p: Pending) {
         self.pending = Some(p);
+        self.pending_af = self.af_live_after();
         self.applied = false;
     }
 
-    /// The state as block arguments. Only internal edges may discard tracked flags.
-    fn state(&mut self, live: u32) -> [V; NP] {
+    /// The state as block arguments. Only internal edges may discard tracked flags; when
+    /// `af_live` is true (e.g. `clc; daa` where `live == 0` for `TRACKED`), materialize pending
+    /// flags so AF is preserved even while the five tracked flags are masked away.
+    fn state(&mut self, live: u32, af_live: bool) -> [V; NP] {
         let mut s = [0; NP];
         for (k, r) in [
             Register::EAX,
@@ -2113,33 +2574,38 @@ impl<'a> Fe<'a> {
                 *x = self.reg32(r);
             }
         }
-        let flags = if live == 0 {
+        let flags = if live == 0 && !af_live {
             self.old_flags()
         } else {
             self.cur_flags()
         };
         s[P_FLAGS as usize] = if self.f.tc && live == 0 {
-            // A masked PHI can still carry the previous trip's entire
-            // arithmetic chain. Forward the original word when possible.
-            let base = self.untracked_source(flags);
-            // At a jump table whose unknown-target exit observes flags,
-            // mask dead case edges so a later PHI cannot keep the incoming
-            // comparison live on every dispatch.
-            let jmp_ind_needs = self.f.blocks[self.bi].end == End::JmpInd
-                && self
-                    .f
-                    .instrs
-                    .get(self.f.blocks[self.bi].to.wrapping_sub(1))
-                    .is_none_or(|l| self.f.need(End::JmpInd, l, self.tail_jumps) != 0);
-            if matches!(self.ops[base as usize], Op::Param(P_FLAGS)) && !jmp_ind_needs {
-                base
+            if af_live {
+                // Keep AF and untracked bits while still dropping dead CF/PF/ZF/SF/OF.
+                self.binc(Bin::And, flags, !(CF | PF | ZF | SF | OF))
             } else {
-                self.binc(Bin::And, base, !(CF | PF | ZF | SF | OF))
+                // A masked PHI can still carry the previous trip's entire
+                // arithmetic chain. Forward the original word when possible.
+                let base = self.untracked_source(flags);
+                // At a jump table whose unknown-target exit observes flags,
+                // mask dead case edges so a later PHI cannot keep the incoming
+                // comparison live on every dispatch.
+                let jmp_ind_needs = self.f.blocks[self.bi].end == End::JmpInd
+                    && self
+                        .f
+                        .instrs
+                        .get(self.f.blocks[self.bi].to.wrapping_sub(1))
+                        .is_none_or(|l| self.f.need(End::JmpInd, l, self.tail_jumps) != 0);
+                if matches!(self.ops[base as usize], Op::Param(P_FLAGS)) && !jmp_ind_needs {
+                    base
+                } else {
+                    self.binc(Bin::And, base, !(CF | PF | ZF | SF | OF))
+                }
             }
         } else if self.f.tc && live != TRACKED {
             // Map iced's liveness bits to EFLAGS. Mask even a previous word
             // materialised by inc/dec so LLVM can drop e.g. parity when only
-            // carry crosses an edge. DF and all untracked bits pass through.
+            // carry crosses an edge. DF, AF and all untracked bits pass through.
             let mut keep = !(CF | PF | ZF | SF | OF);
             for (bit, mask) in [
                 (RflagsBits::CF, CF),
@@ -2160,14 +2626,15 @@ impl<'a> Fe<'a> {
     }
 
     fn exit(&mut self, kind: u32, at: u32, count: u32, pc: V, frame: u32, next: u32) -> Exit {
-        self.exit_reading(TRACKED, kind, at, count, pc, frame, next)
+        self.exit_reading(TRACKED, false, kind, at, count, pc, frame, next)
     }
 
-    /// `exit`, for a way out that reads only the flags `need` (`Formed::need`).
+    /// `exit`, for a way out that reads only the flags `need` (`Formed::need`) and optionally AF.
     #[allow(clippy::too_many_arguments)]
     fn exit_reading(
         &mut self,
         need: u32,
+        af_live: bool,
         kind: u32,
         at: u32,
         count: u32,
@@ -2175,7 +2642,7 @@ impl<'a> Fe<'a> {
         frame: u32,
         next: u32,
     ) -> Exit {
-        let state = self.state(need);
+        let state = self.state(need, af_live);
         Exit {
             kind,
             at,
@@ -2221,9 +2688,10 @@ impl<'a> Fe<'a> {
     /// doesn't poll (tc's don't).
     fn edge(&mut self, to: usize, count: u32) -> Target {
         let live = self.live.get(to).copied().unwrap_or(TRACKED);
+        let af_live = self.af_in.get(to).copied().unwrap_or(false);
         Target::Block(Edge {
             to: to as B,
-            args: self.state(live),
+            args: self.state(live, af_live),
             count,
             poll: None,
         })
@@ -2239,10 +2707,16 @@ impl<'a> Fe<'a> {
                     Box::new(self.exit(EXIT_POLL, at, count, t, frame, 0))
                 });
                 let live = self.live.get(to).copied().unwrap_or(TRACKED);
-                let mut args = self.state(live);
+                let af_live = self.af_in.get(to).copied().unwrap_or(false);
+                let mut args = self.state(live, af_live);
                 // The poll just cached the full flags in old_flags(). Keep
                 // that snapshot for the poll, off the ordinary loop path.
-                if live == 0 && to == self.bi && poll.is_some() && self.reuse_entry_flags() {
+                if live == 0
+                    && !af_live
+                    && to == self.bi
+                    && poll.is_some()
+                    && self.reuse_entry_flags()
+                {
                     args[P_FLAGS as usize] = self.param(P_FLAGS);
                 }
                 Target::Block(Edge {
@@ -2262,8 +2736,9 @@ impl<'a> Fe<'a> {
                 } else {
                     TRACKED
                 };
+                let af_live = self.f.tc && self.f.af_need_jump(pc, frame);
                 let t = self.c(pc);
-                Target::Out(self.exit_reading(need, kind, at, count, t, frame, 0))
+                Target::Out(self.exit_reading(need, af_live, kind, at, count, t, frame, 0))
             }
         }
     }
@@ -2330,13 +2805,17 @@ impl<'a> Fe<'a> {
                     }))
             && let Some(p) = self.pending
             && matches!(p.kind, Fk::Sub | Fk::Logic)
-            && !self
-                .f
-                .block_of(pc, frame)
-                .is_some_and(|b| self.live.get(b) == Some(&0))
+            && !self.f.block_of(pc, frame).is_some_and(|b| {
+                self.live.get(b) == Some(&0) && !self.af_in.get(b).copied().unwrap_or(false)
+            })
         {
             let old = self.old_flags();
-            let mask = PF | ZF | SF | OF | if p.keep_cf { 0 } else { CF };
+            let mask = PF
+                | ZF
+                | SF
+                | OF
+                | if self.pending_af { AF } else { 0 }
+                | if p.keep_cf { 0 } else { CF };
             let kept = self.binc(Bin::And, old, !mask);
             self.flags = Some(self.binc(Bin::Or, kept, PF | ZF));
             self.pending = None;
@@ -2383,15 +2862,15 @@ impl<'a> Fe<'a> {
     /// The same check, on to IR block `to` (another version's) with the state as it is.
     fn or_else(&mut self, checks: &[ByteCheck], n: u32, to: usize) {
         if let Some(bad) = self.rewritten(checks) {
-            let t = self.within(to, TRACKED, n);
+            let t = self.within(to, TRACKED, true, n);
             self.emit(Op::BrIf(bad, t));
         }
     }
 
     /// The edge to IR block `to` within this guest block, `n` instructions into it, where the
-    /// flags `live` are.
-    fn within(&mut self, to: usize, live: u32, n: u32) -> Target {
-        let args = self.state(live);
+    /// flags `live` (and optionally AF) are live.
+    fn within(&mut self, to: usize, live: u32, af_live: bool, n: u32) -> Target {
+        let args = self.state(live, af_live);
         Target::Block(Edge {
             to: to as B,
             args,
@@ -2421,7 +2900,7 @@ impl<'a> Fe<'a> {
     }
 
     fn fallback(&mut self, k: u32, count: u32) {
-        let state = self.state(TRACKED);
+        let state = self.state(TRACKED, false);
         self.emit(Op::Fallback {
             k,
             count,
@@ -2470,7 +2949,12 @@ impl<'a> Fe<'a> {
                     TRACKED
                 }
             });
-        let state = self.state(need);
+        let af_live = self
+            .f
+            .block_of(next, self.frame)
+            .and_then(|b| self.af_in.get(b).copied())
+            .unwrap_or_else(|| self.f.tc && self.f.af_need_jump(next, self.frame));
+        let state = self.state(need, af_live);
         self.emit(Op::RepStr {
             movs,
             size: string_size(i),
@@ -2520,7 +3004,12 @@ impl<'a> Fe<'a> {
         } else {
             TRACKED
         };
-        let f = if after == 0 {
+        let af_after = if std::ptr::eq(self.patched, &self.f.patched) {
+            self.af_live_after()
+        } else {
+            false
+        };
+        let f = if after == 0 && !af_after {
             self.old_flags()
         } else {
             self.cur_flags()
@@ -2583,8 +3072,9 @@ impl<'a> Fe<'a> {
             } else {
                 TRACKED
             };
+            let af_live = self.f.tc && last.is_some() && self.f.af_need_jump(pc, frame);
             let t = self.c(pc);
-            let x = self.exit_reading(need, kind, at, n, t, frame, 0);
+            let x = self.exit_reading(need, af_live, kind, at, n, t, frame, 0);
             self.emit(Op::Br(Target::Out(x)));
             return;
         };
@@ -2669,7 +3159,8 @@ impl<'a> Fe<'a> {
                     self.ind_target(i)
                 };
                 let need = self.f.need(end, i, self.tail_jumps);
-                let exit = self.exit_reading(need, EXIT_CALL, at, n, target, frame, next);
+                let af_live = self.f.tc && self.f.af_need(end, i, self.tail_jumps);
+                let exit = self.exit_reading(need, af_live, EXIT_CALL, at, n, target, frame, next);
                 let cont = if self.f.tc {
                     self.f.block_of(next, frame).map(|b| b as B)
                 } else {
@@ -2680,13 +3171,17 @@ impl<'a> Fe<'a> {
                     Some(to) if cont.is_none() => to,
                     _ => EXIT_NEXT,
                 };
+                let cont_af =
+                    cont.is_some_and(|b| self.af_in.get(b as usize).copied().unwrap_or(false));
                 self.emit(Op::Call(Box::new(Call {
                     conv: Conv::Unknown,
                     stack_adj: None,
                     exit,
-                    flags_dead: cont.is_some_and(|b| self.live.get(b as usize) == Some(&0)),
+                    flags_dead: cont.is_some_and(|b| self.live.get(b as usize) == Some(&0))
+                        && !cont_af,
                     flags_carry_only: cont
-                        .is_some_and(|b| self.live.get(b as usize) == Some(&RflagsBits::CF)),
+                        .is_some_and(|b| self.live.get(b as usize) == Some(&RflagsBits::CF))
+                        && !cont_af,
                     cont,
                     after,
                 })));
@@ -2703,7 +3198,9 @@ impl<'a> Fe<'a> {
                 // irops: retf (tc only) to cs itself: eip popped, then the selector's dword
                 // (Intel SDM vol. 2B RET). Another selector leaves before anything is popped:
                 // the interpreter's step there reports it (runtime interp_isa.rs retf_far).
+                // iretd (tc only) ignores the selector in Windows mode and restores EFLAGS.
                 let far = i.mnemonic() == Mnemonic::Retf;
+                let iretd = i.code() == Code::Iretd;
                 if far {
                     let at_sel = self.binc(Bin::Add, esp, 4);
                     let sel = self.load(4, false, at_sel);
@@ -2715,14 +3212,18 @@ impl<'a> Fe<'a> {
                     self.emit(Op::BrIf(other, Target::Out(x)));
                 }
                 let t = self.load(4, false, esp);
+                if iretd {
+                    let at_f = self.binc(Bin::Add, esp, 8);
+                    let v = self.load(4, false, at_f);
+                    self.flags = Some(v);
+                    self.pending = None;
+                    self.applied = false;
+                }
                 let imm = if i.op_count() == 1 {
                     i.immediate16() as u32
                 } else {
                     0
                 };
-                // irops: iretd (tc only): eip popped, then cs and eflags dropped unread, as
-                // Rust mode's and the interpreter's (tc codegen func.rs; runtime interp_isa.rs
-                // control_flow).
                 let imm = match i.code() {
                     Code::Iretd => 8,
                     _ if far => imm.wrapping_add(4),
@@ -2745,7 +3246,8 @@ impl<'a> Fe<'a> {
                 } else {
                     TRACKED
                 };
-                let x = self.exit_reading(need, EXIT_RET, at, n, t, frame, 0);
+                let af_live = frame == 0 && self.f.tc && self.f.af_need(end, i, self.tail_jumps);
+                let x = self.exit_reading(need, af_live, EXIT_RET, at, n, t, frame, 0);
                 self.emit(Op::Br(Target::Out(x)));
             }
             End::JmpInd if frame != 0 => {
@@ -2754,7 +3256,7 @@ impl<'a> Fe<'a> {
                 // and the call's frame returns where the builtin returned (to the inline
                 // caller when that is the address its call pushed). Declined, the jump leaves.
                 let t = self.ind_target(i);
-                let state = self.state(TRACKED);
+                let state = self.state(TRACKED, false);
                 let done = self.emit(Op::Ext { target: t, state });
                 self.reload();
                 let declined = self.emit(Op::Eqz(done));
@@ -2808,7 +3310,8 @@ impl<'a> Fe<'a> {
                 } else {
                     TRACKED
                 };
-                let mut x = self.exit_reading(need, kind, at, n, t, frame, 0);
+                let af_live = frame == 0 && self.f.tc && self.f.af_need(end, i, self.tail_jumps);
+                let mut x = self.exit_reading(need, af_live, kind, at, n, t, frame, 0);
                 if frame == 0 && self.f.through_table(i) {
                     x.incomplete = true;
                 }
@@ -2845,7 +3348,7 @@ impl<'a> Fe<'a> {
                     let more = self.bin(Bin::Ne, c, zero);
                     let go = self.bin(Bin::And, on, more);
                     let again = match self.rep_self {
-                        Some(to) => self.within(to, self.live[self.bi], n),
+                        Some(to) => self.within(to, self.live[self.bi], self.af_in[self.bi], n),
                         None => self.target(pc, frame, EXIT_JUMP, pc, n),
                     };
                     self.emit(Op::BrIf(go, again));
@@ -2866,7 +3369,7 @@ impl<'a> Fe<'a> {
                         self.emit(Op::BrIf(stop, done));
                     }
                     let again = match self.rep_self {
-                        Some(to) => self.within(to, self.live[self.bi], n),
+                        Some(to) => self.within(to, self.live[self.bi], self.af_in[self.bi], n),
                         None => self.target(pc, frame, EXIT_JUMP, pc, n),
                     };
                     self.emit(Op::Br(again));
@@ -3325,8 +3828,8 @@ impl<'a> Fe<'a> {
     }
 
     /// The SSE forms `supported` admits (`is_sse`), as the interpreter runs them (runtime
-    /// interp_isa.rs sse): no alignment check for movaps/movdqa, round to nearest whatever
-    /// MXCSR says (ldmxcsr is a no-op there).
+    /// interp_isa.rs sse): no alignment check for movaps/movdqa; compiled SSE rounds to nearest
+    /// while `ldmxcsr`/`stmxcsr` live in `cpu64.mxcsr`.
     fn sse(&mut self, i: &Instruction, addr: Option<V>) {
         use Mnemonic::*;
         let m = i.mnemonic();
@@ -3535,7 +4038,8 @@ impl<'a> Fe<'a> {
                 let v = self.emit(Op::Select(lt, lt, v));
                 let v = self.emit(Op::Select(un, c45, v));
                 let f = self.cur_flags();
-                let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF));
+                let af = if self.af_live_after() { AF } else { 0 };
+                let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF | af));
                 self.flags = Some(self.bin(Bin::Or, kept, v));
                 self.pending = None;
                 self.applied = false;
@@ -3862,7 +4366,8 @@ impl<'a> Fe<'a> {
                 self.xset(d, 0, m);
                 self.xset(d, 1, m);
             }
-            // irsimd: MXCSR isn't modelled: the runtime reports a mode it ignores.
+            // irsimd: persists guest MXCSR in cpu.mxcsr (masked by MXCSR_MASK) and reports
+            // unmodelled modes via tcir_ldmxcsr (F7).
             Ldmxcsr_m32 => {
                 let a = at(self, 0);
                 let v = self.load(4, false, a);
@@ -3896,7 +4401,8 @@ impl<'a> Fe<'a> {
                 self.xmm_used |= 1 << d;
                 let v = self.emit(Op::Sd(Sd::Cmp(d, s)));
                 let f = self.cur_flags();
-                let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF));
+                let af = if self.af_live_after() { AF } else { 0 };
+                let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF | af));
                 self.flags = Some(self.bin(Bin::Or, kept, v));
                 self.pending = None;
                 self.applied = false;
@@ -3918,10 +4424,11 @@ impl<'a> Fe<'a> {
                 let f = self.emit(Op::I32ToF32(v));
                 self.xset(d, 0, f);
             }
-            // The interpreter's MXCSR is always the default (ldmxcsr is a no-op there).
+            // stmxcsr: reads `ctx.cpu.mxcsr` (F7).
             Stmxcsr_m32 => {
                 let a = at(self, 0);
-                let v = self.c(0x1f80);
+                self.xmm_used |= MXCSR_USED;
+                let v = self.emit(Op::Stmxcsr);
                 self.store(4, a, v);
             }
             Cvttsd2si_r32_xmmm64 | Cvtsd2si_r32_xmmm64 => {
@@ -4082,7 +4589,8 @@ impl<'a> Fe<'a> {
             Mnemonic::Fcomi | Mnemonic::Fcomip | Mnemonic::Fucomi | Mnemonic::Fucomip => {
                 let v = self.emit(Op::X87(X87::Comi(sti(1))));
                 let f = self.cur_flags();
-                let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF));
+                let af = if self.af_live_after() { AF } else { 0 };
+                let kept = self.binc(Bin::And, f, !(CF | PF | ZF | SF | OF | af));
                 self.flags = Some(self.bin(Bin::Or, kept, v));
                 self.pending = None;
                 self.applied = false;
@@ -4361,27 +4869,26 @@ impl<'a> Fe<'a> {
                 self.emit(Op::StoreState(S_FCC, z));
                 let e = self.c(8);
                 self.emit(Op::StoreState(S_FTOP, e));
+                self.mmx_mode = false;
+                self.mmx_dirty = 0;
             }
             // irsimd: `ffree st(0)` is a pop and `ffree st(i)` (i > 0) nothing; a fincstp right
-            // after `ffree st(0)` is part of that pop (runtime interp_isa.rs FFREE_ST0_END, tc
-            // fpu.rs; the model has no tags). `step` and `tcfn::form` admit no other fincstp.
+            // after `ffree st(0)` is part of that pop (the compiled code has no tags). `step` and
+            // `tcfn::form` admit no other fincstp.
             Ffree_sti => {
                 if sti(0) == 0 {
                     self.emit(Op::X87(X87::Pop));
                 }
             }
             Fincstp => {}
-            // ffreep st(i): st(i) freed, then a pop; the model has no tags, so the pop
-            // (runtime interp_isa.rs Ffreep).
+            // ffreep st(i): st(i) freed, then a pop; compiled code has no tags, so the pop.
             Ffreep_sti => {
                 self.emit(Op::X87(X87::Pop));
             }
             // fneni, fndisi: the 8087's interrupt mask; a no-op from the 80287 on (the host
             // runs them as such: tc_native_x87_more).
             Fneni | Fndisi => {}
-            // fdecstp: TOP - 1 mod 8 (Intel SDM vol. 2A FDECSTP), on the model's top
-            // (runtime fpu.rs FPU::decstp: physical register j is st[j], an empty stack's 8 is
-            // TOP 0).
+            // fdecstp: TOP - 1 mod 8 (Intel SDM vol. 2A FDECSTP), on the model's top.
             Fdecstp => {
                 let top = self.emit(Op::LoadState(S_FTOP));
                 let t = self.binc(Bin::Add, top, 7);
@@ -4453,7 +4960,18 @@ impl<'a> Fe<'a> {
                     _ => FpuImage::Rstor(wide),
                 };
                 let a0 = a(self, 0);
+                if self.mmx_mode && matches!(k, FpuImage::Save(_) | FpuImage::Stenv(_)) {
+                    let z = self.c(0);
+                    self.emit(Op::FpuImage(FpuImage::MmxSync(self.mmx_dirty), z));
+                }
                 self.emit(Op::FpuImage(k, a0));
+                if matches!(
+                    k,
+                    FpuImage::Save(_) | FpuImage::Rstor(_) | FpuImage::Ldenv(_)
+                ) {
+                    self.mmx_mode = false;
+                    self.mmx_dirty = 0;
+                }
                 self.mem.clear();
                 // frstor rewrites the eight MMX registers from the image's (runtime fpu.rs
                 // load_stack): what the front end holds of them (lanes 32-63) goes (issue 2881).
@@ -4464,17 +4982,23 @@ impl<'a> Fe<'a> {
                 }
             }
             // irsimd: fxsave, fxrstor: the 512-byte image through the same helper (runtime
-            // fpu.rs Context::fxsave, fxrstor: x87, MMX, xmm0-7; MXCSR stored as 0x1f80, and
-            // fxrstor's reported when it asks for what the model ignores). fxrstor rewrites the
-            // xmm registers: what the front end holds of them goes.
+            // fpu.rs Context::fxsave, fxrstor: x87, MMX, xmm0-7, and MXCSR stored from / restored
+            // into `cpu64.mxcsr`). fxrstor rewrites the xmm registers: what the front end holds of
+            // them goes.
             Fxsave_m512byte => {
                 let a0 = a(self, 0);
+                if self.mmx_mode {
+                    let z = self.c(0);
+                    self.emit(Op::FpuImage(FpuImage::MmxSync(self.mmx_dirty), z));
+                }
                 self.emit(Op::FpuImage(FpuImage::FxSave, a0));
                 self.mem.clear();
             }
             Fxrstor_m512byte => {
                 let a0 = a(self, 0);
                 self.emit(Op::FpuImage(FpuImage::FxRstor, a0));
+                self.mmx_mode = false;
+                self.mmx_dirty = 0;
                 self.mem.clear();
                 self.xmm = [None; 64];
             }
@@ -4501,7 +5025,9 @@ impl<'a> Fe<'a> {
     /// them: CF = the bit, the other flags kept; then set, cleared or flipped. A register or
     /// immediate offset into a register or memory operand is taken modulo its width; a register
     /// offset into memory is bit-string addressing, signed (a 16-bit register's as an i16),
-    /// the dword at the operand's address + (offset >> 5) * 4 and its bit offset & 31.
+    /// touching a word of the operand's size (Intel SDM vol. 2A BT: 2 bytes at
+    /// addr + (offset >> 4) * 2 with bit offset & 15, or 4 bytes at addr + (offset >> 5) * 4
+    /// with bit offset & 31).
     fn bit_test(&mut self, i: &Instruction, addr: Option<V>) {
         let m = i.mnemonic();
         let size = op_size(i, 0);
@@ -4515,11 +5041,12 @@ impl<'a> Fe<'a> {
             } else {
                 off
             };
-            let dw = self.binc(Bin::ShrS, off, 5);
-            let dw = self.binc(Bin::Shl, dw, 2);
-            let at = self.bin(Bin::Add, addr.expect("memory operand"), dw);
-            let v = self.load(4, false, at);
-            (Some(at), v, self.binc(Bin::And, off, 31))
+            let (shift, scale, mask) = if size == 2 { (4, 1, 15) } else { (5, 2, 31) };
+            let word = self.binc(Bin::ShrS, off, shift);
+            let word = self.binc(Bin::Shl, word, scale);
+            let at = self.bin(Bin::Add, addr.expect("memory operand"), word);
+            let v = self.load(size, false, at);
+            (Some(at), v, self.binc(Bin::And, off, mask))
         } else {
             let v = self.read(i, 0, size, addr);
             let n = self.read(i, 1, size, addr);
@@ -4547,7 +5074,7 @@ impl<'a> Fe<'a> {
             _ => self.bin(Bin::Xor, v, b),
         };
         match at {
-            Some(at) => self.store(4, at, new),
+            Some(at) => self.store(size, at, new),
             None => self.write(i, 0, size, addr, new),
         }
     }
@@ -5994,6 +6521,14 @@ impl<'a> Fe<'a> {
                     self.ea(i)
                 }
             });
+        let uses_mmx =
+            (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Register && i.op_register(n).is_mm());
+        if uses_mmx {
+            self.mmx_mode = true;
+            if i.op0_kind() == OpKind::Register && i.op0_register().is_mm() {
+                self.mmx_dirty |= 1u8 << (i.op0_register() as u8 - Register::MM0 as u8);
+            }
+        }
         match m {
             // Before is_sse: the string movsd and cmpsd share the SSE mnemonics.
             _ if is_string(i) => self.string_step(i),
@@ -6198,14 +6733,16 @@ impl<'a> Fe<'a> {
                     n: 0,
                 });
             }
-            // Double shifts, 32-bit, by imm8 or cl (runtime ops/shift.rs shld, shrd): n = count
-            // & 31; n = 0 changes nothing. Else CF the last bit out of the destination, SF ZF
-            // PF from the result, AF kept, and OF only at n = 1 (shld: the destination's top two
-            // bits differ; shrd: its sign changed), kept at other counts. Counts masked to 5
-            // bits, so the shifts stay defined at n = 0 (whose result is then dropped).
+            // Double shifts, 16- or 32-bit, by imm8 or cl (runtime ops/shift.rs shld, shrd,
+            // shld16, shrd16): n = count & 31; n = 0 changes nothing. Else CF the last bit out of
+            // the destination, SF ZF PF from the result, AF kept, and OF only at n = 1 (shld: the
+            // destination's top two bits differ; shrd: its sign changed), kept at other counts.
+            // Counts masked to 5 bits, so the shifts stay defined at n = 0 (whose result is then
+            // dropped). For 16-bit operands, rotating the 32-bit (dst<<16)|src (shld) or
+            // (src<<16)|dst (shrd) matches both the SDM for 1..=16 and shld16/shrd16 for 17..=31.
             Shld | Shrd => {
-                let x = self.read(i, 0, 4, addr);
-                let y = self.read(i, 1, 4, addr);
+                let x = self.read(i, 0, size, addr);
+                let y = self.read(i, 1, size, addr);
                 let cnt = if i.op2_kind() == OpKind::Register {
                     self.get_reg(Register::CL)
                 } else {
@@ -6215,7 +6752,29 @@ impl<'a> Fe<'a> {
                 let (zero, one, w) = (self.c(0), self.c(1), self.c(32));
                 let inv = self.bin(Bin::Sub, w, n);
                 let inv = self.binc(Bin::And, inv, 31);
-                let (r, cf, of) = if m == Shld {
+                let (r, cf, of) = if size == 2 {
+                    if m == Shld {
+                        let xhi = self.binc(Bin::Shl, x, 16);
+                        let wide = self.bin(Bin::Or, xhi, y);
+                        let h = self.bin(Bin::Shl, wide, n);
+                        let l = self.bin(Bin::ShrU, wide, inv);
+                        let rot = self.bin(Bin::Or, h, l);
+                        let r = self.binc(Bin::ShrU, rot, 16);
+                        let cf = self.binc(Bin::And, rot, 1);
+                        let t = self.bin(Bin::Xor, x, r);
+                        (r, cf, self.binc(Bin::ShrU, t, 15))
+                    } else {
+                        let yhi = self.binc(Bin::Shl, y, 16);
+                        let wide = self.bin(Bin::Or, yhi, x);
+                        let l = self.bin(Bin::ShrU, wide, n);
+                        let h = self.bin(Bin::Shl, wide, inv);
+                        let rot = self.bin(Bin::Or, l, h);
+                        let r = self.binc(Bin::And, rot, 0xffff);
+                        let cf = self.binc(Bin::ShrU, rot, 31);
+                        let t = self.bin(Bin::Xor, x, r);
+                        (r, cf, self.binc(Bin::ShrU, t, 15))
+                    }
+                } else if m == Shld {
                     let h = self.bin(Bin::Shl, x, n);
                     let l = self.bin(Bin::ShrU, y, inv);
                     let r = self.bin(Bin::Or, h, l);
@@ -6238,9 +6797,9 @@ impl<'a> Fe<'a> {
                 };
                 let nz = self.bin(Bin::Ne, n, zero);
                 let r = self.emit(Op::Select(nz, r, x));
-                self.write(i, 0, 4, addr, r);
+                self.write(i, 0, size, addr, r);
                 let zf = self.bin(Bin::Eq, r, zero);
-                let sf = self.binc(Bin::ShrU, r, 31);
+                let sf = self.binc(Bin::ShrU, r, size as u32 * 8 - 1);
                 let lo = self.binc(Bin::And, r, 0xff);
                 let pc = self.emit(Op::Popcnt(lo));
                 let podd = self.binc(Bin::And, pc, 1);
@@ -6747,7 +7306,7 @@ impl<'a> Fe<'a> {
                 };
                 let bad = self.emit(Op::Eqz(ok));
                 if self.f.tc {
-                    let state = self.state(self.f.fault_need());
+                    let state = self.state(self.f.fault_need(), false);
                     let (at, next) = if self.f.real.is_some() {
                         (i.ip16() as u32, i.next_ip16() as u32)
                     } else {
@@ -7023,7 +7582,11 @@ impl<'a> Fe<'a> {
             // leaving the registers' contents undefined); mfence a fence where Rust mode emits
             // one. Our cpuid reports no 3DNow!, so only code that doesn't ask reaches a femms
             // (tc codegen/mmx.rs).
-            Sfence | Lfence | Emms | Femms => {}
+            Sfence | Lfence => {}
+            Emms | Femms => {
+                self.mmx_mode = false;
+                self.mmx_dirty = 0;
+            }
             Mfence => {
                 if self.f.atomics {
                     // A load after the fence reads memory, not a store from before it: another
@@ -7065,26 +7628,25 @@ impl<'a> Fe<'a> {
                 };
                 self.flags = Some(f);
             }
-            // SF ZF PF CF from ah (bits 7, 6, 2, 0), the others kept (runtime interp_isa.rs
+            // SF ZF AF PF CF from ah (bits 7, 6, 4, 2, 0), the others kept (runtime interp_isa.rs
             // Sahf; fnstsw ax; sahf is the x87 compare idiom).
             Sahf => {
                 let f = self.cur_flags();
-                let kept = self.binc(Bin::And, f, !(SF | ZF | PF | CF));
+                let kept = self.binc(Bin::And, f, !(SF | ZF | AF | PF | CF));
                 let eax = self.reg32(Register::EAX);
                 let ah = self.binc(Bin::ShrU, eax, 8);
-                let bits = self.binc(Bin::And, ah, SF | ZF | PF | CF);
+                let bits = self.binc(Bin::And, ah, SF | ZF | AF | PF | CF);
                 self.flags = Some(self.bin(Bin::Or, kept, bits));
                 self.pending = None;
                 self.applied = false;
             }
-            // ah = SF ZF 0 AF 0 PF 1 CF (Intel SDM vol. 2A LAHF), AF as 0: the flags model
-            // has no AF (runtime interp_isa.rs Lahf, Rust mode's misc.rs). The flags stay.
+            // ah = SF ZF 0 AF 0 PF 1 CF (Intel SDM vol. 2A LAHF). The flags stay.
             Lahf => {
                 let f = self.cur_flags();
                 self.flags = Some(f);
                 self.pending = None;
                 self.applied = false;
-                let bits = self.binc(Bin::And, f, SF | ZF | PF | CF);
+                let bits = self.binc(Bin::And, f, SF | ZF | AF | PF | CF);
                 let ah = self.binc(Bin::Or, bits, 2);
                 self.set_reg(Register::AH, ah);
             }
@@ -7104,10 +7666,9 @@ impl<'a> Fe<'a> {
                 let v = self.c(if r.size() == 2 { 0x0033 } else { 0x8001_0033 });
                 self.set_reg(r, v);
             }
-            // The flags word as the interpreter keeps it pushed, and popped back whole (runtime
-            // interp_isa.rs Pushfd, Popfd; Rust mode's ctx.cpu.flags.bits()). pushfw (66 9c)
-            // pushes its low half, a word (Intel SDM vol. 2B PUSHF). Not in a DOS program,
-            // whose IF is runtime::dos's: tc keeps those in Rust mode.
+            // pushf(d): pushes the flags word as it is (short compiled form, G13; exact
+            // architectural masking stays in the interpreter). pushfw (66 9c) pushes the low 16
+            // bits. Not in a DOS program, whose IF is runtime::dos's (front_dos.rs).
             Pushf | Pushfd => {
                 let n = if m == Pushf { 2 } else { 4 };
                 let f = self.cur_flags();
@@ -7183,7 +7744,7 @@ impl<'a> Fe<'a> {
             // delivered in place as div's (Intel SDM vol. 2A AAM: #DE for an immediate of 0).
             Aam if i.immediate8() == 0 => {
                 let (bad, y) = (self.c(1), self.c(0));
-                let state = self.state(self.f.fault_need());
+                let state = self.state(self.f.fault_need(), false);
                 self.emit(Op::DivError {
                     bad,
                     y,
@@ -7210,7 +7771,6 @@ impl<'a> Fe<'a> {
             }
             Out | Cli | Sti => {}
             Aam | Aad => {
-                const AF: u32 = 1 << 4;
                 let d = i.immediate8() as u32;
                 let eax = self.reg32(Register::EAX);
                 let al = self.binc(Bin::And, eax, 0xff);
@@ -7251,7 +7811,7 @@ impl<'a> Fe<'a> {
                 });
             }
             // aaa, aas, daa, das: the runtime's helper (ops/bcd.rs, as the interpreter and Rust
-            // mode run them), which notes each execution (AF isn't modelled).
+            // mode run them); af_liveness ensures AF is materialized when reachable here (D2).
             Aaa | Aas | Daa | Das => {
                 let op = match m {
                     Aaa => runtime::BCD_AAA,
@@ -7511,7 +8071,17 @@ fn step(
             // fincstp cannot be lowered safely without x87 tags and is left to the interpreter).
             && (i.mnemonic() != Mnemonic::Fincstp || prev.is_some_and(is_ffree_st0))
     } else {
+        let is_ffree0 =
+            |x: &Instruction| x.code() == Code::Ffree_sti && x.op0_register() == Register::ST0;
         jit_supported(i)
+            || (is_ffree0(i)
+                && body
+                    .get(k + 1)
+                    .is_some_and(|n| n.mnemonic() == Mnemonic::Fincstp))
+            || (i.mnemonic() == Mnemonic::Fincstp
+                && k.checked_sub(1)
+                    .and_then(|p| body.get(p))
+                    .is_some_and(is_ffree0))
     };
     if ok {
         if fe.dirty && rounds(i) {
@@ -7542,6 +8112,7 @@ fn step(
 pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
     let tail_jumps = f.exit_flags();
     let live = liveness(f, &tail_jumps);
+    let af_in = af_liveness(f, &tail_jumps);
     let mode = x87_mode(f, x);
     let writes_df = f.instrs.iter().any(|i| {
         matches!(
@@ -7581,7 +8152,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
     // follow the guest blocks' own; none is an entry.
     let mut inner: Vec<Block> = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
-        let mut fe = Fe::new(f, &live, &tail_jumps, bi, mode, x.unnoted);
+        let mut fe = Fe::new(f, &live, &af_in, &tail_jumps, bi, mode, x.unnoted);
         let cov = if b.end != End::RepLoop && !f.inner.contains(&b.pc) {
             f.coverage.get(&b.pc).copied()
         } else {
@@ -7623,13 +8194,13 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                 pc: b.pc,
                 ops: Vec::new(),
             });
-            let t = fe.within(rep_bi, live[bi], 0);
+            let t = fe.within(rep_bi, live[bi], af_in[bi], 0);
             fe.emit(Op::Br(t));
             r.blocks.push(Block {
                 pc: b.pc,
                 ops: fe.ops,
             });
-            fe = Fe::new(f, &live, &tail_jumps, bi, mode, x.unnoted);
+            fe = Fe::new(f, &live, &af_in, &tail_jumps, bi, mode, x.unnoted);
             fe.rep_self = Some(rep_bi);
             slot = Some(inner_idx);
         }
@@ -7652,6 +8223,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                     let to = |n: usize| f.blocks.len() + n;
                     let next = k + v.len;
                     let live_after = live_within(f, &tail_jumps, &live, bi, next);
+                    let af_after = af_live_after(f, &tail_jumps, &af_in, bi, next);
                     let pc = |i: Option<&Instruction>| i.map_or(b.pc, |x| f.ip_of(x));
                     inner.extend(v.other.iter().map(|_| Block {
                         pc: i_pc,
@@ -7667,10 +8239,10 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                         step(&mut fe, &mut st, b, body, n, orig_prev, i, &mut run);
                         orig_prev = Some(i);
                     }
-                    let t = fe.within(to(after), live_after, next as u32);
+                    let t = fe.within(to(after), live_after, af_after, next as u32);
                     fe.emit(Op::Br(t));
                     for (n, o) in v.other.iter().enumerate() {
-                        let mut e = Fe::new(f, &live, &tail_jumps, bi, mode, x.unnoted);
+                        let mut e = Fe::new(f, &live, &af_in, &tail_jumps, bi, mode, x.unnoted);
                         (e.patched, e.dirty) = (&o.patched, fe.dirty);
                         if n + 1 < v.other.len() {
                             e.or_else(&o.checks, k as u32, to(first + n + 1));
@@ -7684,12 +8256,12 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                             ver_prev = Some(i);
                         }
                         st.fallbacks += es.fallbacks;
-                        let t = e.within(to(after), live_after, next as u32);
+                        let t = e.within(to(after), live_after, af_after, next as u32);
                         e.emit(Op::Br(t));
                         st.xmm |= e.xmm_used;
                         inner[first + n].ops = e.ops;
                     }
-                    let mut e = Fe::new(f, &live, &tail_jumps, bi, mode, x.unnoted);
+                    let mut e = Fe::new(f, &live, &af_in, &tail_jumps, bi, mode, x.unnoted);
                     e.dirty = fe.dirty;
                     let done = std::mem::replace(&mut fe, e);
                     st.xmm |= done.xmm_used;
@@ -7724,7 +8296,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                     let to = |n: usize| f.blocks.len() + n;
                     fe.or_else(c, at_end, to(first));
                     for (n, o) in v.other.iter().enumerate() {
-                        let mut e = Fe::new(f, &live, &tail_jumps, bi, mode, x.unnoted);
+                        let mut e = Fe::new(f, &live, &af_in, &tail_jumps, bi, mode, x.unnoted);
                         if n + 1 < v.other.len() {
                             e.or_else(&o.checks, at_end, to(first + n + 1));
                         } else {
@@ -7799,6 +8371,8 @@ pub struct Stats {
 
 /// Stats::xmm's bit for the x87 stack.
 pub const X87_USED: u32 = 1 << 16;
+/// Stats::xmm's bit for MXCSR (copied into `ir::S_MXCSR` for regions that execute `stmxcsr`).
+pub const MXCSR_USED: u32 = 1 << 17;
 
 /// An op after which the code may not run on to the next instruction: a call (the callee may
 /// unwind), a divide error, a fallback, an exit; ends a counted run (`Op::Count`).
@@ -8368,10 +8942,10 @@ pub fn supported(i: &Instruction) -> bool {
             (4 | 2, OpKind::Memory) => true,
             _ => false,
         },
-        Lea => i.op0_register().is_gpr32(),
-        // r/m32, r32, imm8 or cl (the interpreter has no 16-bit form).
+        Lea => i.op0_register().is_gpr32() || i.op0_register().is_gpr16(),
+        // r/m16, r16 or r/m32, r32, by imm8 or cl.
         Shld | Shrd => {
-            op_size(i, 0) == 4
+            matches!(op_size(i, 0), 2 | 4)
                 && (i.op2_kind() == OpKind::Immediate8
                     || i.op2_kind() == OpKind::Register && i.op2_register() == Register::CL)
         }
@@ -9008,16 +9582,10 @@ pub mod tcfn {
             // in Rust mode and the interpreter (tc codegen func.rs indirect_target; runtime
             // interp_isa.rs control_flow).
             FlowControl::IndirectBranch if i.code() == Code::Jmp_m1632 && mem_ok(i) => End::JmpInd,
-            FlowControl::Return
-                if i.mnemonic() == Mnemonic::Ret
-                    && matches!(i.op_count(), 0 | 1)
-                    && (i.op_count() == 0 || i.op0_kind() == OpKind::Immediate16) =>
-            {
-                End::Ret
-            }
+            FlowControl::Return if matches!(i.code(), Code::Retnd | Code::Retnd_imm16) => End::Ret,
             // irops: a far return with 32-bit operands.
             FlowControl::Return if matches!(i.code(), Code::Retfd | Code::Retfd_imm16) => End::Ret,
-            // irops: iretd, the return Rust mode makes of it (eip, then 8 bytes dropped).
+            // irops: iretd (pops eip, ignores selector in Windows mode, restores eflags).
             FlowControl::Return if i.code() == Code::Iretd => End::Ret,
             _ => return Some(Err(())),
         }))
@@ -9320,6 +9888,8 @@ pub mod tcfn {
             real: in_real,
             call_reads: None,
             returns_flags: true,
+            af_reads: None,
+            returns_af: false,
             tail_jumps: HashSet::new(),
             callee_pops: HashMap::new(),
             stepped,

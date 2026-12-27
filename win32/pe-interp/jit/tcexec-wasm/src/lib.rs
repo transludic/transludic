@@ -183,9 +183,14 @@ fn interp_until(
         let next = ins.next_ip32();
         match step_instr(ctx, &ins) {
             Flow::Next => pc = next,
-            Flow::Jump(t) => pc = t,
+            Flow::Jump(t) | Flow::Fault(t) => pc = t,
             Flow::Call(t) => {
                 ctx.push32(next);
+                depth += 1;
+                pc = t;
+            }
+            Flow::Call16(t) => {
+                ctx.push16_flat(next as u16);
                 depth += 1;
                 pc = t;
             }
@@ -205,7 +210,10 @@ fn interp_until(
 /// the interpreter, as tests_tcexec_fns.rs `callee`.
 unsafe extern "C" fn callee(st: *mut u8, target: u32) -> u32 {
     let ctx = unsafe { &mut *(st.sub(std::mem::offset_of!(Context, cpu)) as *mut Context) };
-    interp_until(ctx, target, 100_000, None).unwrap_or_else(|e| panic!("callee {target:#x}: {e}"))
+    let r = interp_until(ctx, target, 100_000, None)
+        .unwrap_or_else(|e| panic!("callee {target:#x}: {e}"));
+    ctx.cpu.fpu.to_plain();
+    r
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tcx_callee() -> usize {
@@ -394,14 +402,14 @@ pub extern "C" fn tcx_extern() -> usize {
     entries!(name: tcir_recursion_room tcir_call_skipped tcir_call_nested tcir_finish tcir_rdtsc
         tcir_rcpss tcir_rsqrtss tcir_f2xm1 tcir_fscale tcir_fyl2x tcir_fyl2xp1 tcir_fpu_image
         tcir_xchg tcir_x87 tcir_fist tcir_locked tcir_port_in tcir_rep_movs tcir_rep_stos
-        tcir_cmpxchg tcir_cmpxchg8b tcir_divide_error tcir_trap tcir_ret_flags_trap tcir_fprem tcir_fprem_cc tcir_ldmxcsr tcir_maskmov
-        tcir_attention tcir_left tcir_ret_dispatch)
+        tcir_cmpxchg tcir_cmpxchg8b tcir_divide_error tcir_trap tcir_ret_flags_trap tcir_fprem tcir_fprem_cc tcir_ldmxcsr tcir_stmxcsr tcir_maskmov
+        tcir_attention tcir_left tcir_ret_dispatch tcir_builtin)
 }
 
 /// The runtime's layout values the stubs define for a module (tests_tcexec_fns.rs `stubs`
 /// bakes the build host's): 0 `tcir_xmm_off`, 1 `tcir_fpu_cw_off`, 2 `tcir_mmx_off`,
-/// 3 `tcir_mmx_stride`. (The call depth has no entry: it is at a fixed place below the state
-/// pointer on every target, runtime exit_kind.rs DEPTH_OFF.)
+/// 3 `tcir_mmx_stride`, 4 `tcir_func_cache_off`. (The call depth has no entry: it is at a fixed
+/// place below the state pointer on every target, runtime exit_kind.rs DEPTH_OFF.)
 #[unsafe(no_mangle)]
 pub extern "C" fn tcx_layout(which: u32) -> i64 {
     use runtime::tcir as t;
@@ -410,6 +418,7 @@ pub extern "C" fn tcx_layout(which: u32) -> i64 {
         1 => t::tcir_fpu_cw_off as i64,
         2 => t::tcir_mmx_off as i64,
         3 => t::tcir_mmx_stride as i64,
+        4 => t::tcir_func_cache_off as i64,
         _ => panic!("tcx_layout {which}"),
     }
 }

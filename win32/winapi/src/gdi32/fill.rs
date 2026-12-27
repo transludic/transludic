@@ -2,7 +2,7 @@
 //! (PatBlt), at every DIB depth: Wine's dibdrv solid fill. A rop2 becomes AND and XOR masks of
 //! the brush's pixel (dlls/win32u/dibdrv/dibdrv.h calc_and_xor_masks), and each destination
 //! pixel becomes (pixel & and) ^ xor (dlls/win32u/dibdrv/primitives.c solid_rects_*).
-//! Pattern brushes tile their pattern (pattern.rs); hatched brushes aren't drawn (faked!).
+//! Pattern brushes tile their pattern (pattern.rs), hatched ones their hatch (hatch.rs).
 // provenance-default: wine-informed dlls/win32u/dibdrv/graphics.c dibdrv_PatBlt, dlls/win32u/dibdrv/objects.c get_pixel_color, make_rgb_colorref, solid_brush, dlls/win32u/dibdrv/primitives.c colorref_to_pixel_*, solid_rects_*
 
 use crate::{
@@ -16,6 +16,7 @@ pub(crate) const R2_NOP: u32 = 11;
 pub(crate) const R2_WHITE: u32 = 16;
 const BS_SOLID: u32 = 0;
 const BS_NULL: u32 = 1;
+const BS_HATCHED: u32 = 2;
 const BS_PATTERN: u32 = 3;
 const BS_DIBPATTERN: u32 = 5;
 
@@ -225,14 +226,37 @@ pub(crate) fn rop3(code: u8, p: u32, s: u32, d: u32) -> u32 {
 }
 
 /// Fills the device rectangle from (x0, y0) to (x1, y1) (either corner first) of `hdc`'s bitmap
-/// with its brush under `rop2`, clipped to the bitmap and clip region (draw_clip.rs). R2_BLACK, R2_WHITE, R2_NOT and R2_NOP
-/// don't use the brush (Wine dibdrv_PatBlt's shortcuts); a BS_NULL brush draws nothing (Wine's
-/// null_brush).
+/// with its brush under `rop2`, clipped to the bitmap and clip region (draw_clip.rs), as a
+/// shape's inside is filled: a hollow brush draws nothing, whatever the mix (recorded:
+/// testdata/pen_pictures.wine.txt "a hollow brush under other mixes", PaintRgn's likewise).
 pub(crate) fn fill_rect(
+    memory: &mut runtime::Memory,
+    hdc: HDC,
+    rect: (i32, i32, i32, i32),
+    rop2: u32,
+) {
+    fill_with(memory, hdc, rect, rop2, false);
+}
+
+/// PatBlt's fill: as fill_rect, but R2_BLACK, R2_WHITE and R2_NOT (BLACKNESS, WHITENESS,
+/// DSTINVERT) don't use the brush, so a hollow one makes no difference to them (recorded:
+/// testdata/pen_rules.wine.txt "a hollow brush").
+pub(crate) fn pat_blt(
+    memory: &mut runtime::Memory,
+    hdc: HDC,
+    rect: (i32, i32, i32, i32),
+    rop2: u32,
+) {
+    let brushless = matches!(rop2, R2_BLACK | R2_NOT | R2_WHITE);
+    fill_with(memory, hdc, rect, rop2, brushless);
+}
+
+fn fill_with(
     memory: &mut runtime::Memory,
     hdc: HDC,
     (x0, y0, x1, y1): (i32, i32, i32, i32),
     rop2: u32,
+    brushless: bool,
 ) {
     let (bmp, brush, bk, text, org, pin) = {
         let mut state = gdi32::lock();
@@ -247,11 +271,13 @@ pub(crate) fn fill_rect(
     if rop2 == R2_NOP {
         return;
     }
-    let pixel = if matches!(rop2, R2_BLACK | R2_NOT | R2_WHITE) {
+    let brush_color = !matches!(rop2, R2_BLACK | R2_NOT | R2_WHITE);
+    let pixel = if brushless {
         0
     } else {
         match selected_logbrush(brush) {
             Some(lb) if lb.style == BS_NULL => return,
+            _ if !brush_color => 0,
             Some(lb) if lb.style == BS_SOLID => {
                 let Some(p) = pixel_color(hdc, &bmp, lb.color, bk, true) else {
                     crate::faked::faked!(
@@ -286,8 +312,16 @@ pub(crate) fn fill_rect(
                 pin.release_mem(memory);
                 return;
             }
+            Some(lb) if lb.style == BS_HATCHED => {
+                let ordered = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+                super::hatch::fill_hatched(memory, hdc, &bmp, lb, ordered, rop2);
+                return;
+            }
             Some(_) => {
-                crate::faked::faked!("gdi32", "brush fill with a hatched brush: nothing drawn");
+                crate::faked::faked!(
+                    "gdi32",
+                    "brush fill with a brush of an unknown style: nothing drawn"
+                );
                 return;
             }
             None => {

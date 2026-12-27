@@ -75,7 +75,7 @@ pub fn refusals(r: &Region) -> Vec<(&'static str, &'static str)> {
     abi::refusals(r)
 }
 
-pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare double @tcir_x87(i32, i32, double, double)\ndeclare i32 @tcir_divide_error(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_trap(ptr, i32)\n@tcir_count = external global [5 x i64]\ndeclare i64 @tcir_fist(i32, i32, double)\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\ndeclare i64 @tcir_bcd(i32, i32, i32, i32)\ndeclare i32 @tcir_locked(ptr, i32, i32, i32, i32)\ndeclare i32 @tcir_port_in(i32)\ndeclare float @llvm.sqrt.f32(float)\ndeclare double @tcir_fprem(double, double, i32)\ndeclare i32 @tcir_fprem_cc(double, double, i32)\ndeclare void @tcir_ldmxcsr(i32)\ndeclare void @tcir_maskmov(ptr, i32, i32, i32)\ndeclare <8 x i8> @llvm.sadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.sadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.ssub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.ssub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.uadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.uadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <4 x i16> @llvm.uadd.sat.v4i16(<4 x i16>, <4 x i16>)\ndeclare <8 x i16> @llvm.uadd.sat.v8i16(<8 x i16>, <8 x i16>)\ndeclare <8 x i8> @llvm.usub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.usub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umin.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umin.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umax.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umax.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i16> @llvm.smin.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smin.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i16> @llvm.smax.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smax.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i32> @llvm.abs.v8i32(<8 x i32>, i1)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\ndeclare i32 @tcir_cmpxchg(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_cmpxchg8b(ptr, i32, i64, i64)\ndeclare void @tcir_rep_movs(ptr, i32, i32)\ndeclare void @tcir_rep_stos(ptr, i32)\n";
+pub const HEADER: &str = "declare i32 @jit_fallback(ptr, i32)\ndeclare i32 @jit_ext(ptr, i32)\ndeclare i32 @jit_poll(ptr)\ndeclare i32 @jit_call(ptr, ptr, i32, i32)\ndeclare i32 @tcir_dispatch(ptr, i32)\ndeclare void @tcir_spin()\ndeclare i64 @tcir_rdtsc()\ndeclare i32 @tcir_rcpss(i32)\ndeclare i32 @tcir_rsqrtss(i32)\ndeclare double @tcir_f2xm1(double)\ndeclare double @tcir_fscale(double, double)\ndeclare double @tcir_fyl2x(double, double)\ndeclare double @tcir_fyl2xp1(double, double)\ndeclare void @tcir_fpu_image(ptr, i32, i32)\ndeclare double @tcir_x87(i32, i32, double, double)\ndeclare i32 @tcir_divide_error(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_trap(ptr, i32)\n@tcir_count = external global [5 x i64]\ndeclare i64 @tcir_fist(i32, i32, double)\ndeclare i32 @tcir_xchg(ptr, i32, i32, i32)\ndeclare i32 @llvm.ctpop.i32(i32)\ndeclare i32 @llvm.fptosi.sat.i32.f32(float)\ndeclare double @llvm.roundeven.f64(double)\ndeclare double @llvm.floor.f64(double)\ndeclare double @llvm.ceil.f64(double)\ndeclare double @llvm.trunc.f64(double)\ndeclare double @llvm.fabs.f64(double)\ndeclare i32 @llvm.fptosi.sat.i32.f64(double)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare double @llvm.sqrt.f64(double)\ndeclare double @llvm.sin.f64(double)\ndeclare double @llvm.powi.f64.i32(double, i32)\ndeclare double @llvm.cos.f64(double)\ndeclare double @tan(double)\ndeclare double @atan2(double, double)\ndeclare i64 @tcir_bcd(i32, i32, i32, i32)\ndeclare i32 @tcir_locked(ptr, i32, i32, i32, i32)\ndeclare i32 @tcir_port_in(i32)\ndeclare float @llvm.sqrt.f32(float)\ndeclare double @tcir_fprem(double, double, i32)\ndeclare i32 @tcir_fprem_cc(double, double, i32)\ndeclare void @tcir_ldmxcsr(ptr, i32)\ndeclare i32 @tcir_stmxcsr(ptr)\ndeclare void @tcir_maskmov(ptr, i32, i32, i32)\ndeclare <8 x i8> @llvm.sadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.sadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.ssub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.ssub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.uadd.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.uadd.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <4 x i16> @llvm.uadd.sat.v4i16(<4 x i16>, <4 x i16>)\ndeclare <8 x i16> @llvm.uadd.sat.v8i16(<8 x i16>, <8 x i16>)\ndeclare <8 x i8> @llvm.usub.sat.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.usub.sat.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umin.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umin.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i8> @llvm.umax.v8i8(<8 x i8>, <8 x i8>)\ndeclare <16 x i8> @llvm.umax.v16i8(<16 x i8>, <16 x i8>)\ndeclare <8 x i16> @llvm.smin.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smin.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i16> @llvm.smax.v8i16(<8 x i16>, <8 x i16>)\ndeclare <16 x i16> @llvm.smax.v16i16(<16 x i16>, <16 x i16>)\ndeclare <8 x i32> @llvm.abs.v8i32(<8 x i32>, i1)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\ndeclare i32 @tcir_cmpxchg(ptr, i32, i32, i32, i32)\ndeclare i64 @tcir_cmpxchg8b(ptr, i32, i64, i64)\ndeclare void @tcir_rep_movs(ptr, i32, i32)\ndeclare void @tcir_rep_stos(ptr, i32)\n";
 pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n!2 = !{!1, !1, i64 0}\n!3 = !{!\"guest\", !0, i64 0}\n!4 = !{!3, !3, i64 0}\n";
 
 /// A whole module: HEADER, the regions, FOOTER.
@@ -147,7 +147,8 @@ fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
         | Op::Count(_)
         | Op::Cov { .. }
         | Op::DosDue
-        | Op::Rdtsc => {}
+        | Op::Rdtsc
+        | Op::Stmxcsr => {}
         Op::StoreState(_, v)
         | Op::StoreSlot(_, v)
         | Op::Eqz(v)
@@ -2240,14 +2241,11 @@ impl Lx<'_> {
                 {
                     let ops = &self.r.blocks[self.bi].ops;
                     for k in 0..8usize {
-                        if hi_only & (1 << k) != 0 {
-                            if let Some(prev) = lo16_overwrite(ops, e.args[k]) {
-                                args[k] = self.val(prev);
-                            } else if e.to as usize <= self.bi {
-                                let t = self.fresh("hi");
-                                let _ = writeln!(self.body, "  %{t} = and i32 {}, -65536", args[k]);
-                                args[k] = format!("%{t}");
-                            }
+                        if hi_only & (1 << k) != 0
+                            && let Some(prev) = lo16_overwrite(ops, e.args[k])
+                            && !self.fold.skip.contains(&(prev as usize))
+                        {
+                            args[k] = self.val(prev);
                         }
                     }
                 }
@@ -3444,7 +3442,10 @@ impl Lx<'_> {
                     // irsimd: ldmxcsr.
                     Op::Ldmxcsr(x) => {
                         let x = self.val(*x);
-                        let _ = writeln!(self.body, "  call void @tcir_ldmxcsr(i32 {x})");
+                        let _ = writeln!(self.body, "  call void @tcir_ldmxcsr(ptr %st, i32 {x})");
+                    }
+                    Op::Stmxcsr => {
+                        let _ = writeln!(self.body, "  {me} = call i32 @tcir_stmxcsr(ptr %st)");
                     }
                     Op::RtF32(f, x) => {
                         let x = self.val(*x);
@@ -5705,45 +5706,23 @@ fn emit_linked(
     check::module(ll)
 }
 
-/// Shared LLVM entry adapter `@tcir_enter` plus the compact 4-byte PC-relative offset table
-/// `@{table_sym}` for all `bodies` (`tr_X` / `tm_X`) of a register-form module, appended to one
-/// `.ll-x86_64` / `.ll-aarch64` module. Declares only bodies not already defined or declared in
-/// `existing`, and strips any earlier `declare` of `@tcir_enter`, `@tr_via`, or `@tr_via_iat`
-/// from `existing` so their `define`s do not collide when the first function itself calls them.
+/// `module`, one `.ll-x86_64` module of a register-form program, finished with what the program
+/// has once: the shared LLVM entry adapter `@tcir_enter`, the compact 4-byte PC-relative offset
+/// table `@{table_sym}` for all `bodies` (`tr_X` / `tm_X`), and the stubs `@tr_via` and
+/// `@tr_via_iat`. Declares only bodies that `module` neither defines nor declares, and drops
+/// `module`'s own declarations of what is defined here: its functions may call the stubs.
 pub fn tcir_enter_table(
     row: &crate::calls::Row,
     table_sym: &str,
     bodies: &[String],
     iat_table_sym: Option<&str>,
-    existing: &mut String,
+    module: &str,
     folded: bool,
-) {
-    let strip = |line: &str| {
-        line.starts_with("declare ")
-            && (line.contains("@tcir_enter(")
-                || line.contains("@tr_via(")
-                || (iat_table_sym.is_some() && line.contains("@tr_via_iat(")))
-    };
-    if existing.lines().any(strip) {
-        let mut cleaned = String::with_capacity(existing.len());
-        for line in existing.lines() {
-            if !strip(line) {
-                cleaned.push_str(line);
-                cleaned.push('\n');
-            }
-        }
-        *existing = cleaned;
-    }
-    let mut known = std::collections::HashSet::new();
-    for line in existing.lines() {
-        if line.starts_with("define ") || line.starts_with("declare ") {
-            if let Some((_, rest)) = line.split_once('@')
-                && let Some((name, _)) = rest.split_once('(')
-            {
-                known.insert(name);
-            }
-        }
-    }
+) -> String {
+    let mut known: std::collections::HashSet<&str> = (module.lines())
+        .filter_map(check::introduced)
+        .map(|(name, _)| name)
+        .collect();
     let mut out = String::new();
     for sym in bodies {
         if known.insert(sym.as_str()) {
@@ -5764,12 +5743,12 @@ pub fn tcir_enter_table(
     }
     out += "], align 4\n";
     out += &body::shared_enter(row);
-    out += &body::shared_via(row, existing, folded);
+    out += &body::shared_via(row, module, folded);
     if let Some(iat_sym) = iat_table_sym {
-        let combined = format!("{existing}\n{out}");
+        let combined = format!("{module}\n{out}");
         out += &body::shared_via_iat(row, iat_sym, &combined, folded);
     }
-    *existing += &out;
+    check::module(body::undeclared(module, &out) + &out)
 }
 
 /// Standalone `@tcir_enter` definition (for JIT execution tests that invoke register-form bodies).
@@ -7349,7 +7328,8 @@ fn emit_with<'a>(
         _ => None,
     };
     let r = divided.as_ref().map_or(r, |(_, copy)| copy);
-    let modes = predicate::rounding(r);
+    let entry_blocks: Vec<usize> = incoming.keys().copied().collect();
+    let modes = predicate::rounding(r, &entry_blocks);
     let lo16 = live_lo16(r);
     let f32_plan = depths
         .filter(|_| tc.is_some())
@@ -7513,31 +7493,6 @@ fn emit_with<'a>(
             }
         }
     }
-    let caller_saved_abi = links.row.is_some_and(|row| row.arch != "wasm32");
-    let frame = (!vga_planar && !r.hooked)
-        .then(|| links.frames.and_then(|f| f.get(&r.pc)))
-        .flatten()
-        .map(|f| {
-            frame::Words::new(
-                f,
-                r,
-                matches!(mode, EntryMode::OtherEntry),
-                bodies_form,
-                caller_saved_abi,
-                &live,
-                &preserve_blocks,
-                &skip_ops,
-                &polled,
-            )
-        });
-    let enable_zext_phis = tc.is_some()
-        && links.row.is_none_or(|row| row.arch != "wasm32")
-        && values.is_none()
-        && self_loop.is_none()
-        && tail.is_none()
-        && divided.is_none();
-    let need_entry_esp =
-        bodies_form && frame.is_some() && links.row.is_none_or(|row| row.arch != "wasm32");
     let entry_targets: std::collections::HashSet<usize> = incoming.keys().copied().collect();
     let can_guard_loops = tc.is_some()
         && vmask == 0
@@ -7574,6 +7529,47 @@ fn emit_with<'a>(
     } else {
         ranges::LoopBases::default()
     };
+    let mut guard_edges: Vec<(usize, B)> = loop_bases.guards.keys().copied().collect();
+    if let Some(bb) = byte_bases {
+        for (bi, b) in r.blocks.iter().enumerate() {
+            if bi != bb.head as usize
+                && b.ops.iter().any(|op| {
+                    matches!(
+                        op,
+                        Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) if e.to == bb.head
+                    )
+                })
+            {
+                guard_edges.push((bi, bb.head));
+            }
+        }
+    }
+    let caller_saved_abi = links.row.is_some_and(|row| row.arch != "wasm32");
+    let frame = (!vga_planar && !r.hooked)
+        .then(|| links.frames.and_then(|f| f.get(&r.pc)))
+        .flatten()
+        .map(|f| {
+            frame::Words::new(
+                f,
+                r,
+                matches!(mode, EntryMode::OtherEntry),
+                bodies_form,
+                caller_saved_abi,
+                &live,
+                &preserve_blocks,
+                &skip_ops,
+                &guard_edges,
+                &polled,
+            )
+        });
+    let enable_zext_phis = tc.is_some()
+        && links.row.is_none_or(|row| row.arch != "wasm32")
+        && values.is_none()
+        && self_loop.is_none()
+        && tail.is_none()
+        && divided.is_none();
+    let need_entry_esp =
+        bodies_form && frame.is_some() && links.row.is_none_or(|row| row.arch != "wasm32");
     let zext_plan = if tc.is_some() {
         ranges::ZextPlan::analyze(
             r,

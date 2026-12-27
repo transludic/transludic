@@ -4064,6 +4064,10 @@ fn tc_x87_window_trig() {
         a.fstp(qword_ptr(edi))?;
         a.ret()
     });
+    // Finite values with |x| >= 2^63 (such as f64::MAX) intentionally differ: the interpreter
+    // sets C2 and leaves st(0) unchanged (Intel SDM Vol. 2A), while compiled code calls libm
+    // directly without a range guard (D1). Use 2^62 in the differential matrix and check
+    // f64::MAX's dual contract explicitly below.
     let values = [
         0.0,
         -0.0,
@@ -4072,7 +4076,7 @@ fn tc_x87_window_trig() {
         3.25,
         std::f64::consts::FRAC_PI_2,
         f64::from_bits(1),
-        f64::MAX,
+        (1u64 << 62) as f64,
         f64::INFINITY,
         f64::from_bits(0xfff0_0000_0000_0123),
     ];
@@ -4089,6 +4093,69 @@ fn tc_x87_window_trig() {
             ..Hooks::none()
         },
         |_| {},
+    );
+
+    // Explicitly verify f64::MAX (>= 2^63) under both engines: compiled runs libm (D1),
+    // interpreter preserves f64::MAX with C2=1 so fpatan(MAX, MAX) = pi/4 -> tan = 1.0 (SDM).
+    use crate::tests_tcexec_fns::{CODE, assemble, blocks_of, init, interp_until, load, stubs};
+    use runtime::{CPU, Context, Memory};
+    use std::collections::BTreeSet;
+    let body2 = case("window trig max", |a| {
+        a.fld(qword_ptr(esi))?;
+        a.fsin()?;
+        a.fld(qword_ptr(esi))?;
+        a.fcos()?;
+        a.fpatan()?;
+        a.fptan()?;
+        a.fstp(st0)?;
+        a.fstp(qword_ptr(edi))?;
+        a.ret()
+    })
+    .1;
+    let bytes = assemble(&body2, CODE, "tc_x87_window_trig_max");
+    let blocks = blocks_of(&bytes, CODE, &[]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        blocks.iter().map(|(pc, v)| (*pc, &v[..])).collect();
+    let formed = crate::front::tcfn::form(CODE, &refs).unwrap();
+    let (region, st) = crate::front::tcfn::lower(&formed);
+    assert_eq!(st.fallbacks, 0);
+    let ll = crate::llvm::module_tc(&[&region], &|_| None);
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_x87_window_trig_max",
+        &[CODE],
+    ) else {
+        return;
+    };
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    ctx.memory.bytes[CODE as usize..CODE as usize + bytes.len()].copy_from_slice(&bytes);
+    init(&mut ctx, 0);
+    ctx.cpu.fpu.control = 0x027f;
+    ctx.memory.write::<f64>(DATA, f64::MAX);
+    runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+    let want_compiled = f64::MAX.sin().atan2(f64::MAX.cos()).tan();
+    assert_eq!(
+        ctx.memory.read::<u64>(DATA + 0x100),
+        want_compiled.to_bits(),
+        "compiled window trig on f64::MAX (D1)"
+    );
+    init(&mut ctx, 0);
+    ctx.cpu.fpu.control = 0x027f;
+    ctx.memory.write::<f64>(DATA, f64::MAX);
+    interp_until(&mut ctx, CODE, 100, None).unwrap();
+    let want_interp = f64::MAX.atan2(f64::MAX).tan();
+    assert_eq!(
+        ctx.memory.read::<u64>(DATA + 0x100),
+        want_interp.to_bits(),
+        "interpreter window trig on f64::MAX (SDM)"
     );
 }
 

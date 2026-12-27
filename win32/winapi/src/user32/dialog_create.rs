@@ -259,7 +259,7 @@ fn centred(lo: i32, hi: i32, size: i32) -> i32 {
 }
 
 /// MulDiv for positive divisors: a * b / c rounded half away from zero.
-fn mul_div(a: i32, b: i32, c: i32) -> i32 {
+pub(super) fn mul_div(a: i32, b: i32, c: i32) -> i32 {
     let n = i64::from(a).saturating_mul(i64::from(b));
     let c = i64::from(c);
     let half = c.checked_div(2).unwrap_or(0);
@@ -682,6 +682,7 @@ fn make(
         }
     }
     super::dialog::init_info(dlg, default_id);
+    super::dialog::set_base_units(dlg, bx, by);
     super::dialog::mark_made(dlg);
     Some(dlg)
 }

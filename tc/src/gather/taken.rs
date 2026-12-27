@@ -12,7 +12,7 @@
 //!
 //! Everything is recorded where discovery finds it and judged once at the end, when every
 //! jump table is known: a word in a recognised jump table is a label of that switch, not a
-//! name.
+//! name. Unless a call reads the table: what it calls comes in through dispatch.
 //!
 //! What counts as written down in a 32-bit Windows module (deusex-web issue 3445). With
 //! relocations: the relocated words, nothing else in the image, but for a block that starts at an

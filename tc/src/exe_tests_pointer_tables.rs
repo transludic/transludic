@@ -31,10 +31,10 @@ const SECTIONS: [(&[u8], u32, u32, u32); 3] = [
     (b".reloc", 0x1_2000, 0x200, 0x4200_0040),
 ];
 
-/// The relocation directory: 60 bytes.
+/// The relocation directory: 68 bytes.
 ///   page 0x1000:   0x000, 0x008, 0x010, padding
 ///   page 0x10000:  0x011, 0x01d, 0x030, 0x034, 0x038, 0x042, 0x046, 0x083, 0x087, 0x08b,
-///                  0x091, padding
+///                  0x091, 0x103, 0x120, 0x124, 0x128, padding
 ///   page 0x11000:  0x001, padding
 /// The padding before the last block and that block's page RVA are the bytes 00 00 | 00 10
 /// 01 00: read as a dword one byte in, 0x01100000, the address of .text's first byte.
@@ -44,12 +44,12 @@ const RELOCS: [(u32, &[u16]); 3] = [
         0x1_0000,
         &[
             0x3011, 0x301d, 0x3030, 0x3034, 0x3038, 0x3042, 0x3046, 0x3083, 0x3087, 0x308b, 0x3091,
-            0,
+            0x3103, 0x3120, 0x3124, 0x3128, 0,
         ],
     ),
     (0x1_1000, &[0x3001, 0]),
 ];
-const RELOCS_SIZE: u32 = 60;
+const RELOCS_SIZE: u32 = 68;
 
 /// A PE32 image at 0x10f0000, its entry point at T+0x10 (T = 0x1100000, .text; D = 0x10f1000,
 /// .data). `*` marks a relocated dword.
@@ -60,7 +60,7 @@ const RELOCS_SIZE: u32 = 60;
 ///   T+18: 77 08                    ja T+0x22
 ///   T+1a: ff 24 8d 30 00 10 01     jmp [ecx*4+T+0x30*]
 ///   T+21: cc
-///   T+22: c3                       ret
+///   T+22: e9 d9 00 00 00           jmp T+0x100
 ///   T+30: T+0x50*, T+0x60*, T+0x70*                   the switch's table: three in a row
 ///   T+40: c7 05 20 10 0f 01 50 00 10 01
 ///                                  mov dword [D+0x20*], T+0x50*   two in a row: an instruction
@@ -71,6 +71,12 @@ const RELOCS_SIZE: u32 = 60;
 ///   T+87: T+0x50*, T+0x60*                            displacement and two entries, three in a row
 ///   T+90: 68 60 00 10 01           push T+0x60*
 ///   T+95: c3                       ret
+///   T+100: 2e ff 96 20 01 10 01    call cs:[esi+T+0x120*]
+///   T+107: eb 37                   jmp T+0x140
+///   T+120: T+0x141*, T+0x150*, T+0x60*                the call's table: three in a row
+///   T+140: 43                      inc ebx            runs into the table's first function
+///   T+141: 40 / c3                 inc eax; ret
+///   T+150: 00 c8 / c3              add al, cl; ret    its second starts with a zero byte
 ///   T+1000: b8 50 00 10 01         mov eax, T+0x50*   a relocation on .text's second page
 ///   T+1005: c3                     ret
 ///   D+00: T+0x60*                  a code pointer in data
@@ -129,7 +135,7 @@ fn image() -> Vec<u8> {
     }
     let (data, text, reloc) = (raw[0], raw[1], raw[2]);
     #[rustfmt::skip]
-    let code: [(usize, &[u8]); 11] = [
+    let code: [(usize, &[u8]); 14] = [
         (0x00, &[0x33, 0xc0, 0xc3]),
         (0x10, &[
             0xb8, 0x34, 0x00, 0x10, 0x01,
@@ -137,9 +143,9 @@ fn image() -> Vec<u8> {
             0x77, 0x08,
             0xff, 0x24, 0x8d, 0x30, 0x00, 0x10, 0x01,
             0xcc,
-            0xc3,
+            0xe9, 0xd9, 0x00, 0x00, 0x00,
         ]),
-        (0x23, &[0xcc; 13]),
+        (0x27, &[0xcc; 9]),
         (0x3c, &[0xcc; 4]),
         (0x40, &[0xc7, 0x05, 0x20, 0x10, 0x0f, 0x01, 0x50, 0x00, 0x10, 0x01, 0xc3]),
         (0x50, &[0xc3]),
@@ -147,6 +153,9 @@ fn image() -> Vec<u8> {
         (0x70, &[0xeb, 0x0e]),
         (0x80, &[0xff, 0x24, 0x8d, 0x87, 0x00, 0x10, 0x01]),
         (0x8f, &[0xcc, 0x68, 0x60, 0x00, 0x10, 0x01, 0xc3]),
+        (0x100, &[0x2e, 0xff, 0x96, 0x20, 0x01, 0x10, 0x01, 0xeb, 0x37]),
+        (0x140, &[0x43, 0x40, 0xc3]),
+        (0x150, &[0x00, 0xc8, 0xc3]),
         (0x1000, &[0xb8, 0x50, 0x00, 0x10, 0x01, 0xc3]),
     ];
     for (at, bytes) in code {
@@ -158,6 +167,9 @@ fn image() -> Vec<u8> {
         (0x38, T + 0x70),
         (0x87, T + 0x50),
         (0x8b, T + 0x60),
+        (0x120, T + 0x141),
+        (0x124, T + 0x150),
+        (0x128, T + 0x60),
     ] {
         w32(&mut f, text + at, v);
     }
@@ -198,13 +210,15 @@ fn the_image_is_as_described() {
             assert!((BASE..BASE + 0x1_3000).contains(&v), "{at:x}: {v:x}");
         }
     }
-    assert_eq!(mem.read::<u32>(R + 48), 0x1_1000);
-    assert_eq!(mem.read::<u32>(R + 47), T);
+    assert_eq!(mem.read::<u32>(R + 56), 0x1_1000);
+    assert_eq!(mem.read::<u32>(R + 55), T);
 }
 
 /// The runs: three relocated dwords 4 bytes apart are a table, two are not (an instruction's
 /// displacement and immediate), and 5 bytes apart is not in a row.
 #[test]
+// Comparing single-range slices against `pointer_runs` output.
+#[allow(clippy::single_range_in_vec_init)]
 fn three_relocated_dwords_in_a_row_are_a_table() {
     let code = |a: u32| (0x1000..0x2000).contains(&a);
     let runs = |relocated: &[u32]| pointer_runs(relocated, code);
@@ -237,13 +251,16 @@ fn three_relocated_dwords_in_a_row_are_a_table() {
     );
 }
 
-/// The loaded image's tables: the switch's three entries, and the jmp's displacement with the
-/// two entries that follow it. The mov's displacement and immediate are no table. The
+/// The loaded image's tables: the switch's three entries, the jmp's displacement with the
+/// two entries that follow it, and the three the call reads. The mov's displacement and immediate are no table. The
 /// directory's range is the header's.
 #[test]
 fn the_loader_finds_the_tables_and_the_directory() {
     let (_, m) = load();
-    assert_eq!(m.pointer_tables, [T + 0x30..T + 0x3c, T + 0x83..T + 0x8f]);
+    assert_eq!(
+        m.pointer_tables,
+        [T + 0x30..T + 0x3c, T + 0x83..T + 0x8f, T + 0x120..T + 0x12c]
+    );
     assert_eq!(m.reloc_dir, R..R + RELOCS_SIZE);
     let module = Module::Windows(m);
     for (at, table) in [
@@ -269,17 +286,23 @@ fn the_loader_finds_the_tables_and_the_directory() {
 /// Relocated pointers. Into a table they are no code pointers: the mov's immediate T+0x34
 /// (stored in code) is no candidate, and D+8's T+0x38 (stored in data) is no entry point. The
 /// tables' own entries stay candidates, with the other operands that point to code; D's
-/// pointer to T+0x60 stays an entry point.
+/// pointer to T+0x60 stays an entry point, and so do the entries of the table called through
+/// [esi+T+0x120], exact code addresses.
 #[test]
 fn a_relocated_pointer_into_a_table_is_no_code_pointer() {
     let (_, m) = load();
-    assert_eq!(m.reloc_entries, [T + 0x60]);
-    assert_eq!(m.reloc_pointers, [T + 0x50, T + 0x60, T + 0x70]);
+    assert_eq!(m.reloc_entries, [T + 0x60, T + 0x141, T + 0x150]);
+    assert_eq!(
+        m.reloc_pointers,
+        [T + 0x50, T + 0x60, T + 0x70, T + 0x141, T + 0x150]
+    );
 }
 
 /// The loaded image through discovery with the immediate and memory scans on, given what
 /// main.rs gives it. No block starts inside a table, and none at T, which only the
-/// directory's bytes name; the code that jumps and the tables lead to is all there.
+/// directory's bytes name; the code that jumps and the tables lead to is all there. The
+/// called table's functions are entries, though other code runs into one and the other starts
+/// with a zero byte: a mere candidate is dropped for either.
 #[test]
 fn discovery_over_the_loaded_image() {
     let (mem, m) = load();
@@ -313,5 +336,9 @@ fn discovery_over_the_loaded_image() {
     assert!(!blocks.contains(&T), "{blocks:x?}");
     for at in [T + 0x10, T + 0x22, T + 0x50, T + 0x60, T + 0x70, T + 0x80] {
         assert!(blocks.contains(&at), "{at:x}: {blocks:x?}");
+    }
+    for at in [T + 0x141, T + 0x150] {
+        assert!(blocks.contains(&at), "{at:x}: {blocks:x?}");
+        assert!(state.taken.contains(&at), "{at:x}: {:x?}", state.taken);
     }
 }

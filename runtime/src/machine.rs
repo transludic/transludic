@@ -266,12 +266,16 @@ impl Drop for HostStackFloorGuard {
 /// `repr(C)`: tc IR mode's compiled functions take it as their state struct (tcir.rs), the GPRs
 /// first and the flags word at 52.
 #[repr(C)]
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct CPU {
     pub regs: Regs,
     pub flags: Flags,
     pub fpu: FPU,
     pub mmx: MMX,
+    /// SSE control/status register (Intel SDM vol. 1 10.2.3), initialized to `0x1f80` (round to
+    /// nearest-even, all exceptions masked, FTZ/DAZ clear). Kept after `fpu` and `mmx` so all
+    /// `tcir.rs` struct offsets remain unchanged.
+    pub mxcsr: u32,
     pub real_mode: bool,
     /// Running 64-bit (x86-64) code (its registers are in `Context::cpu64`): stack slots 8
     /// bytes, builtins take the Win64 convention.
@@ -279,7 +283,26 @@ pub struct CPU {
     pub long_mode: bool,
 }
 
+impl Default for CPU {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            regs: Regs::default(),
+            flags: Flags::default(),
+            fpu: FPU::default(),
+            mmx: MMX::default(),
+            mxcsr: Self::MXCSR_DEFAULT,
+            real_mode: false,
+            #[cfg(feature = "x64")]
+            long_mode: false,
+        }
+    }
+}
+
 impl CPU {
+    /// Reset/default MXCSR value: round to nearest-even (RC = 00), all exceptions masked.
+    pub const MXCSR_DEFAULT: u32 = 0x1f80;
+
     /// Running 64-bit code: `long_mode`, or false in a build without the x64 feature, so that
     /// 32-bit-only builds compile the 64-bit paths out.
     #[inline(always)]
@@ -760,7 +783,9 @@ impl Context {
             Cont(Context::enter_real, addr)
         } else if self.find_func(addr).is_some() || self.copied_code(addr).is_some() {
             Cont(Context::enter_func, addr)
-        } else if crate::interp::accepts(self, addr) {
+        } else if crate::interp::accepts(self, addr)
+            || crate::interp::try_accept_unregistered(self, addr).is_some()
+        {
             // Not translated: enter_func dispatches it, and dispatch interprets it. Callbacks
             // into untranslated code, and returns into interpreted code resumed by the
             // trampoline (after a call refused at the depth bound, an unwind), come this way.
@@ -1059,7 +1084,9 @@ impl Context {
         }
         // Code the translation doesn't have: the interpreter, cached like a translated
         // function (it revalidates the guest bytes it decoded as it goes).
-        if let Some(f) = crate::interp::entry(self, pc) {
+        if let Some(f) = crate::interp::entry(self, pc)
+            .or_else(|| crate::interp::try_accept_unregistered(self, pc))
+        {
             self.func_cache[func_slot(pc)] =
                 FuncCacheSlot::from_pair(pc, Some(Target::Func(f, pc)));
             return f(self, pc);

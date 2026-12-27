@@ -1,8 +1,7 @@
 //! Logical brushes as Wine keeps them (a LOGBRUSH per brush: CreateBrushIndirect,
 //! CreateHatchBrush, GetObject's description), UnrealizeObject, and GetNearestColor (the colour
 //! a DC's bitmap can hold). A pattern brush keeps a copy of its pattern (pattern.rs), which
-//! fills (PatBlt, FillRect) tile; hatches paint solid (faked where such a brush is made). The
-//! Longest Journey's MFC reaches these.
+//! fills tile (fill.rs); hatches are drawn by hatch.rs. The Longest Journey's MFC reaches these.
 // provenance-default: wine-informed dlls/gdi32/objects.c, dlls/win32u/brush.c, dlls/win32u/gdiobj.c, dlls/win32u/palette.c, dlls/win32u/dibdrv/primitives.c
 
 use std::collections::BTreeMap;
@@ -102,13 +101,9 @@ fn add_brush(color: COLORREF, lb: LogBrush) -> HGDIOBJ {
     h
 }
 
-/// A new pattern brush described by `lb`, with its pattern. Its colour (what fills other than
-/// PatBlt and FillRect paint with it) is mid-grey.
+/// A new pattern brush described by `lb`, with its pattern. Its colour (all a window class's
+/// background takes of it) is mid-grey.
 fn add_pattern_brush(lb: LogBrush, pattern: Option<Pattern>) -> HGDIOBJ {
-    crate::faked::faked!(
-        "gdi32",
-        "pattern brush: PatBlt and FillRect tile its pattern; other fills (Rectangle, Polygon, ExtFloodFill...) paint it mid-grey"
-    );
     if pattern.is_none() {
         crate::faked::faked!(
             "gdi32",
@@ -176,7 +171,7 @@ pub fn CreateDIBPatternBrushPt(ctx: &mut Context, lpPackedDIB: u32, iUsage: u32)
 /// Wine: dlls/gdi32/objects.c CreateHatchBrush -> dlls/win32u/brush.c
 /// NtGdiCreateHatchBrushInternal and store_brush_pattern: a style past HS_DIAGCROSS is a solid
 /// brush (style BS_SOLID, hatch 0), one from HS_API_MAX on is refused (NULL, last error left
-/// alone). The hatch lines aren't drawn: the brush paints its colour (faked).
+/// alone). hatch.rs draws the six hatches.
 #[win32_derive::dllexport(nolock)]
 pub fn CreateHatchBrush(_ctx: &mut Context, iHatch: u32, color: COLORREF) -> HGDIOBJ {
     if iHatch >= HS_API_MAX {
@@ -192,10 +187,6 @@ pub fn CreateHatchBrush(_ctx: &mut Context, iHatch: u32, color: COLORREF) -> HGD
             },
         );
     }
-    crate::faked::faked!(
-        "gdi32",
-        "hatched brush (CreateHatchBrush, BS_HATCHED): the hatch isn't drawn, it paints solid in its colour"
-    );
     add_brush(
         color,
         LogBrush {
@@ -239,6 +230,14 @@ pub fn CreateBrushIndirect(ctx: &mut Context, plbrush: u32) -> HGDIOBJ {
         }
         _ => HGDIOBJ::null(),
     }
+}
+
+/// Wine: dlls/gdi32/dc.c FixBrushOrgEx: since Windows 2000 this is a no-op returning FALSE
+/// without modifying `*lppt` or the DC's brush origin.
+#[win32_derive::dllexport(nolock)]
+pub fn FixBrushOrgEx(_ctx: &mut Context, _hdc: HDC, _x: i32, _y: i32, _lppt: u32) -> bool {
+    crate::wine_noop!("dlls/gdi32/dc.c FixBrushOrgEx");
+    false
 }
 
 /// Wine: dlls/win32u/gdiobj.c NtGdiUnrealizeObject: TRUE for any GDI object (brushes and the

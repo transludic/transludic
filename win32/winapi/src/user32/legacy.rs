@@ -136,6 +136,36 @@ pub fn CharLowerA(ctx: &mut Context, lpsz: u32) -> u32 {
     char_case_a(ctx, lpsz, true, "CharLowerA")
 }
 
+/// CharUpperW: single UTF-16 character when high word is 0, else in-place NUL-terminated
+/// UTF-16 string uppercasing.
+// Wine: dlls/kernelbase/string.c CharUpperW
+#[win32_derive::dllexport]
+pub fn CharUpperW(ctx: &mut Context, lpsz: u32) -> u32 {
+    if lpsz >> 16 == 0 {
+        return u32::from(crate::kernel32::case_map(lpsz as u16, false));
+    }
+    let mut at = lpsz;
+    loop {
+        let Some(bytes) = crate::guest::user_bytes_mut(&mut ctx.memory, at, 2) else {
+            crate::guest::bad_pointer("CharUpperW", at);
+            return 0;
+        };
+        let Ok(arr) = <[u8; 2]>::try_from(&*bytes) else {
+            return 0;
+        };
+        let u = u16::from_le_bytes(arr);
+        if u == 0 {
+            break;
+        }
+        let mapped = crate::kernel32::case_map(u, false).to_le_bytes();
+        for (d, s) in bytes.iter_mut().zip(mapped.iter()) {
+            *d = *s;
+        }
+        at = at.wrapping_add(2);
+    }
+    lpsz
+}
+
 // provenance: wine-informed dlls/kernelbase/string.c CharLowerBuffA, CharUpperBuffA (LGPL-2.1-or-later)
 /// CharLowerBuffA/CharUpperBuffA: `len` bytes mapped in place, NULs included (Wine: through
 /// MultiByteToWideChar(CP_ACP), the Unicode case map and back; one byte per character in
@@ -256,6 +286,23 @@ pub fn CharNextA(ctx: &mut Context, lpsz: u32) -> u32 {
         lpsz
     } else {
         lpsz.wrapping_add(1)
+    }
+}
+
+/// CharNextW: advances by one UTF-16 code unit unless already pointing at NUL.
+// Wine: dlls/kernelbase/string.c CharNextW
+#[win32_derive::dllexport]
+pub fn CharNextW(ctx: &mut Context, lpsz: u32) -> u32 {
+    let Some(bytes) = crate::guest::user_bytes(&ctx.memory, lpsz, 2) else {
+        return lpsz;
+    };
+    let Ok(arr) = <[u8; 2]>::try_from(bytes) else {
+        return lpsz;
+    };
+    if u16::from_le_bytes(arr) == 0 {
+        lpsz
+    } else {
+        lpsz.wrapping_add(2)
     }
 }
 

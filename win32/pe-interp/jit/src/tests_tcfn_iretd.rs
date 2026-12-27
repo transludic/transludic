@@ -1,9 +1,6 @@
-//! tc IR's iretd (deusex-web issue 2968): a return that pops eip and drops the next two dwords,
-//! the code selector and the eflags image (Intel SDM vol. 2A IRET/IRETD, 32-bit operand size:
-//! EIP, CS and EFLAGS are popped, 12 bytes). tc's Rust mode and the interpreter don't load the
-//! two (tc codegen func.rs; runtime interp_isa.rs control_flow): in a Windows program the
-//! instruction only turns up where a scan took data for code (the two programs below), and a
-//! function the IR takes must do what Rust mode's does.
+//! tc IR's iretd (deusex-web issue 2968): a return that pops eip, ignores the code selector in
+//! flat Windows code, and restores eflags from the stack image (Intel SDM vol. 2A IRET/IRETD,
+//! 32-bit operand size: EIP, CS and EFLAGS are popped, 12 bytes).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -65,6 +62,18 @@ fn tc_iretd_forms() {
         .err()
         .expect("refused");
     assert_eq!(e.why, "control flow");
+    // 16-bit near ret (66 c3 / 66 c2 iw) pops 2 bytes: refused so interpreter runs it (E5.2).
+    for (bytes, code) in [
+        (&[0x66, 0xc3][..], Code::Retnw),
+        (&[0x66, 0xc2, 0x04, 0x00][..], Code::Retnw_imm16),
+    ] {
+        let rw = tc_blocks(&[(0x1000, bytes)]);
+        assert_eq!(rw[0].1[0].code(), code);
+        let e = front::tcfn::form(0x1000, &[(0x1000, &rw[0].1[..])])
+            .err()
+            .expect("retnw refused");
+        assert_eq!(e.why, "control flow");
+    }
 }
 
 /// Run against the interpreter. The body rebuilds the frame an interrupt leaves: the caller's
@@ -91,7 +100,7 @@ fn tc_iretd_returns() {
             Vec::new(),
         ),
         fun(
-            "iretd, selector 0x33, flags image 0",
+            "iretd, selector 0x33, restores flags image 0 after stc",
             b(|a| {
                 a.pop(eax)?;
                 a.push(0)?;
@@ -102,11 +111,24 @@ fn tc_iretd_returns() {
             }),
             Vec::new(),
         ),
+        fun(
+            "iretd to cs, restores flags image 0x43 (CF|ZF)",
+            b(|a| {
+                a.pop(eax)?;
+                a.push(0x43)?;
+                a.push(cs)?;
+                a.push(eax)?;
+                a.clc()?;
+                a.db(&[0xcf])
+            }),
+            Vec::new(),
+        ),
     ];
     // Each run's start: esp, ecx, edx and the selectors.
     type Pre = (u32, u32, u32, [u16; 6]);
     let pre: RefCell<HashMap<usize, Pre>> = RefCell::new(HashMap::new());
     let prep = |k: usize, ctx: &mut runtime::Context| {
+        ctx.cpu.flags = runtime::Flags::from_bits_retain(runtime::Flags::FIXED_1);
         let g = &mut ctx.cpu.regs;
         g.ecx = (k as u32).wrapping_mul(0x9e37_79b9) >> 28;
         g.edx = 7;
@@ -124,10 +146,19 @@ fn tc_iretd_returns() {
             if o.sregs != sregs {
                 bad.push(format!("{who}: selectors {:x?}", o.sregs));
             }
-            // cmp ecx, edx: CF is the borrow (Intel SDM vol. 2A CMP); stc sets it.
-            let cf = name.contains("0x33") || c0 < d0;
+            // iretd restores EFLAGS from the stack image (Intel SDM vol. 2A IRET/IRETD).
+            let cf = if name.contains("image 0 ") {
+                false
+            } else if name.contains("0x43") {
+                true
+            } else {
+                c0 < d0
+            };
             if (o.flags & CF != 0) != cf {
                 bad.push(format!("{who}: CF {}, want {cf}", o.flags & CF));
+            }
+            if name.contains("0x43") && (o.flags & 0x40) == 0 {
+                bad.push(format!("{who}: ZF not restored ({:#x})", o.flags));
             }
         }
         bad

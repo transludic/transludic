@@ -5,8 +5,9 @@ use crate::SingleThreader;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-/// The voluntary context switches (wakeups) of this process's thread named `ticker` so far.
-fn ticker_wakeups() -> u64 {
+/// The voluntary context switches (wakeups) of this process's thread named `ticker` so far;
+/// None while the thread hasn't started under its name.
+fn try_ticker_wakeups() -> Option<u64> {
     for t in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
         let comm = std::fs::read_to_string(t.path().join("comm")).unwrap_or_default();
         if comm.trim() == "ticker" {
@@ -15,10 +16,14 @@ fn ticker_wakeups() -> u64 {
                 .lines()
                 .find(|l| l.starts_with("voluntary_ctxt_switches:"))
                 .unwrap();
-            return line.split(':').nth(1).unwrap().trim().parse().unwrap();
+            return Some(line.split(':').nth(1).unwrap().trim().parse().unwrap());
         }
     }
-    panic!("no ticker thread");
+    None
+}
+
+fn ticker_wakeups() -> u64 {
+    try_ticker_wakeups().expect("no ticker thread")
 }
 
 fn ticks() -> u32 {
@@ -49,6 +54,11 @@ fn ticker_sleeps_until_due() {
         headless: true,
     };
     host.start_ticker(&REQ, &DUE, 8);
+    // On a loaded machine the new thread can take longer than 20 ms to run at all (issue 3399).
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while try_ticker_wakeups().is_none() && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     std::thread::sleep(Duration::from_millis(20));
     // Nothing due: no wakeups (polling, ~300 in 300 ms).
     let w = ticker_wakeups();

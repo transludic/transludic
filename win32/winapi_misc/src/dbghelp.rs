@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// default_search_path follows Wine's dlls/dbghelp/dbghelp.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/dbghelp/dbghelp.c:
+//   Copyright (C) 2004, Eric Pouech
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! dbghelp.dll: the symbol handler as Windows runs it for a process whose modules have no
 //! symbols loaded. Crysis's CrySystem imports it for its crash and call stack reports (Crysis
 //! doesn't ship dbghelp.dll; Windows' own answers). SymInitialize and SymCleanup keep the list
@@ -15,16 +23,22 @@ use std::sync::atomic::{AtomicU32, Ordering};
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_BAD_EXE_FORMAT: u32 = 193;
 /// HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED): MiniDumpWriteDump's last error is an HRESULT.
 const HRESULT_NOT_SUPPORTED: u32 = 0x8007_0032;
 
-/// Process handles SymInitialize was called for (and SymCleanup not yet).
-static PROCESSES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+struct ProcessEntry {
+    handle: u32,
+    search_path: String,
+}
+
+/// Process handles SymInitialize/SymInitializeW was called for (and SymCleanup not yet).
+static PROCESSES: Mutex<Vec<ProcessEntry>> = Mutex::new(Vec::new());
 /// SymSetOptions' options; SYMOPT_UNDNAME before any SymSetOptions.
 // Wine: dlls/dbghelp/dbghelp.c dbghelp_options = SYMOPT_UNDNAME
 static OPTIONS: AtomicU32 = AtomicU32::new(2);
 
-fn processes() -> std::sync::MutexGuard<'static, Vec<u32>> {
+fn processes() -> std::sync::MutexGuard<'static, Vec<ProcessEntry>> {
     PROCESSES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -32,8 +46,107 @@ fn processes() -> std::sync::MutexGuard<'static, Vec<u32>> {
 
 /// Wine's process_find_by_handle: an uninitialized process is ERROR_INVALID_HANDLE.
 fn initialized(hProcess: u32) -> bool {
-    let found = processes().contains(&hProcess);
+    let found = processes().iter().any(|p| p.handle == hProcess);
     if !found {
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+    }
+    found
+}
+
+/// Build the default symbol search path: `.[;%_NT_SYMBOL_PATH%][;%_NT_ALT_SYMBOL_PATH%]`.
+// Wine: dlls/dbghelp/dbghelp.c make_default_search_path
+// provenance: wine-port dlls/dbghelp/dbghelp.c make_default_search_path (LGPL-2.1-or-later)
+fn default_search_path() -> String {
+    let mut path = String::from(".");
+    if let Some(sym) = crate::kernel32::env_get("_NT_SYMBOL_PATH")
+        && !sym.is_empty()
+    {
+        path.push(';');
+        path.push_str(&sym);
+    }
+    if let Some(alt) = crate::kernel32::env_get("_NT_ALT_SYMBOL_PATH")
+        && !alt.is_empty()
+    {
+        path.push(';');
+        path.push_str(&alt);
+    }
+    path
+}
+
+fn read_guest_wstr(mem: &runtime::Memory, addr: u32) -> Option<String> {
+    if addr == 0 {
+        return None;
+    }
+    let mut units = Vec::new();
+    let mut cur = addr;
+    loop {
+        let bytes = crate::guest::user_bytes(mem, cur, 2)?;
+        let b0 = *bytes.first()?;
+        let b1 = *bytes.get(1)?;
+        let unit = u16::from_le_bytes([b0, b1]);
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+        cur = cur.checked_add(2)?;
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn read_guest_ansi(mem: &runtime::Memory, addr: u32) -> Option<String> {
+    if addr < crate::guest::NULL_PAGE_END {
+        return None;
+    }
+    let bytes = crate::guest::cstr(mem, addr)?;
+    let units: Vec<u16> = bytes
+        .iter()
+        .map(|&b| crate::kernel32::cp1252_to_unicode(b))
+        .collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn sym_initialize_inner(
+    hProcess: u32,
+    user_search_path: Option<String>,
+    fInvadeProcess: bool,
+) -> bool {
+    let mut p = processes();
+    if p.iter().any(|entry| entry.handle == hProcess) {
+        return true;
+    }
+    if fInvadeProcess {
+        crate::faked::faked!(
+            "dbghelp",
+            "SymInitialize(fInvadeProcess): loads no modules, so no symbols (Wine loads the process's modules)"
+        );
+    }
+    let search_path = user_search_path.unwrap_or_else(default_search_path);
+    p.push(ProcessEntry {
+        handle: hProcess,
+        search_path,
+    });
+    true
+}
+
+fn sym_set_search_path_inner(hProcess: u32, search_path: Option<String>) -> bool {
+    let mut p = processes();
+    let Some(entry) = p.iter_mut().find(|entry| entry.handle == hProcess) else {
+        drop(p);
+        crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    };
+    entry.search_path = search_path.unwrap_or_else(default_search_path);
+    true
+}
+
+fn sym_get_search_path_string(hProcess: u32) -> Option<String> {
+    let p = processes();
+    let found = p
+        .iter()
+        .find(|entry| entry.handle == hProcess)
+        .map(|entry| entry.search_path.clone());
+    drop(p);
+    if found.is_none() {
         crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
     }
     found
@@ -44,27 +157,145 @@ fn no_module() {
     crate::kernel32::set_last_error(ERROR_MOD_NOT_FOUND);
 }
 
-/// SymInitialize: TRUE; a process already initialized stays so (TRUE, as native does). No module
+/// SymInitializeW: TRUE; a process already initialized stays so (TRUE, as native does). No module
 /// is loaded, even with fInvadeProcess (faked: Wine loads the process's modules then).
 // provenance: wine-informed dlls/dbghelp/dbghelp.c SymInitializeW
 // Wine: dlls/dbghelp/dbghelp.c SymInitializeW (already initialized: TRUE); dlls/dbghelp/tests/dbghelp.c
 #[win32_derive::dllexport]
-pub fn SymInitialize(
-    _ctx: &mut Context,
+pub fn SymInitializeW(
+    ctx: &mut Context,
     hProcess: u32,
     UserSearchPath: u32,
     fInvadeProcess: bool,
 ) -> bool {
-    let _ = UserSearchPath;
-    if fInvadeProcess {
-        crate::faked::faked!(
-            "dbghelp",
-            "SymInitialize(fInvadeProcess): loads no modules, so no symbols (Wine loads the process's modules)"
-        );
+    let path = if UserSearchPath != 0 {
+        let Some(s) = read_guest_wstr(&ctx.memory, UserSearchPath) else {
+            crate::guest::bad_pointer("SymInitializeW", UserSearchPath);
+            return false;
+        };
+        Some(s)
+    } else {
+        None
+    };
+    sym_initialize_inner(hProcess, path, fInvadeProcess)
+}
+
+/// SymInitialize: TRUE; a process already initialized stays so (TRUE, as native does). No module
+/// is loaded, even with fInvadeProcess (faked: Wine loads the process's modules then).
+// provenance: wine-informed dlls/dbghelp/dbghelp.c SymInitialize
+// Wine: dlls/dbghelp/dbghelp.c SymInitialize, SymInitializeW; dlls/dbghelp/tests/dbghelp.c
+#[win32_derive::dllexport]
+pub fn SymInitialize(
+    ctx: &mut Context,
+    hProcess: u32,
+    UserSearchPath: u32,
+    fInvadeProcess: bool,
+) -> bool {
+    let path = if UserSearchPath != 0 {
+        let Some(s) = read_guest_ansi(&ctx.memory, UserSearchPath) else {
+            crate::guest::bad_pointer("SymInitialize", UserSearchPath);
+            return false;
+        };
+        Some(s)
+    } else {
+        None
+    };
+    sym_initialize_inner(hProcess, path, fInvadeProcess)
+}
+
+/// SymSetSearchPathW: sets the process's symbol search path, or resets it to the default when
+/// `SearchPath` is NULL.
+// provenance: wine-informed dlls/dbghelp/dbghelp.c SymSetSearchPathW
+// Wine: dlls/dbghelp/dbghelp.c SymSetSearchPathW (NULL -> make_default_search_path)
+#[win32_derive::dllexport]
+pub fn SymSetSearchPathW(ctx: &mut Context, hProcess: u32, SearchPath: u32) -> bool {
+    let path = if SearchPath != 0 {
+        let Some(s) = read_guest_wstr(&ctx.memory, SearchPath) else {
+            crate::guest::bad_pointer("SymSetSearchPathW", SearchPath);
+            return false;
+        };
+        Some(s)
+    } else {
+        None
+    };
+    sym_set_search_path_inner(hProcess, path)
+}
+
+/// SymSetSearchPath: ANSI version of `SymSetSearchPathW`.
+// provenance: wine-informed dlls/dbghelp/dbghelp.c SymSetSearchPath
+// Wine: dlls/dbghelp/dbghelp.c SymSetSearchPath
+#[win32_derive::dllexport]
+pub fn SymSetSearchPath(ctx: &mut Context, hProcess: u32, SearchPath: u32) -> bool {
+    let path = if SearchPath != 0 {
+        let Some(s) = read_guest_ansi(&ctx.memory, SearchPath) else {
+            crate::guest::bad_pointer("SymSetSearchPath", SearchPath);
+            return false;
+        };
+        Some(s)
+    } else {
+        None
+    };
+    sym_set_search_path_inner(hProcess, path)
+}
+
+/// SymGetSearchPathW: copies the process's symbol search path (UTF-16, NUL-terminated,
+/// truncated to `SearchPathLength` WCHARs) into `SearchPath`.
+// provenance: wine-informed dlls/dbghelp/dbghelp.c SymGetSearchPathW
+// Wine: dlls/dbghelp/dbghelp.c SymGetSearchPathW (lstrcpynW)
+#[win32_derive::dllexport]
+pub fn SymGetSearchPathW(
+    ctx: &mut Context,
+    hProcess: u32,
+    SearchPath: u32,
+    SearchPathLength: u32,
+) -> bool {
+    let Some(path) = sym_get_search_path_string(hProcess) else {
+        return false;
+    };
+    if SearchPathLength == 0 {
+        return true;
     }
-    let mut p = processes();
-    if !p.contains(&hProcess) {
-        p.push(hProcess);
+    let max_units = SearchPathLength.saturating_sub(1) as usize;
+    let out: Vec<u8> = path
+        .encode_utf16()
+        .take(max_units)
+        .chain(std::iter::once(0u16))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    if !crate::guest::write_user(&mut ctx.memory, SearchPath, &out) {
+        crate::guest::bad_pointer("SymGetSearchPathW", SearchPath);
+        return false;
+    }
+    true
+}
+
+/// SymGetSearchPath: copies the process's symbol search path (ANSI, NUL-terminated, truncated
+/// to `SearchPathLength` bytes) into `SearchPath`.
+// provenance: wine-informed dlls/dbghelp/dbghelp.c SymGetSearchPath
+// Wine: dlls/dbghelp/dbghelp.c SymGetSearchPath
+#[win32_derive::dllexport]
+pub fn SymGetSearchPath(
+    ctx: &mut Context,
+    hProcess: u32,
+    SearchPath: u32,
+    SearchPathLength: u32,
+) -> bool {
+    let Some(path) = sym_get_search_path_string(hProcess) else {
+        return false;
+    };
+    if SearchPathLength == 0 {
+        return true;
+    }
+    let max_bytes = SearchPathLength.saturating_sub(1) as usize;
+    let mut out: Vec<u8> = path
+        .encode_utf16()
+        .map(|u| crate::kernel32::unicode_to_cp1252(u).unwrap_or(b'?'))
+        .take(max_bytes)
+        .collect();
+    out.push(0);
+    if !crate::guest::write_user(&mut ctx.memory, SearchPath, &out) {
+        crate::guest::bad_pointer("SymGetSearchPath", SearchPath);
+        return false;
     }
     true
 }
@@ -76,7 +307,7 @@ pub fn SymInitialize(
 #[win32_derive::dllexport]
 pub fn SymCleanup(_ctx: &mut Context, hProcess: u32) -> bool {
     let mut p = processes();
-    match p.iter().position(|&h| h == hProcess) {
+    match p.iter().position(|entry| entry.handle == hProcess) {
         Some(i) => {
             p.remove(i);
             true
@@ -290,10 +521,46 @@ pub fn MiniDumpWriteDump(
     false
 }
 
+/// ImageNtHeader: validates the DOS ("MZ") and NT ("PE\0\0") headers at `Base` in guest memory
+/// and returns the guest address of `IMAGE_NT_HEADERS`, or NULL with `ERROR_BAD_EXE_FORMAT`.
+// provenance: wine-informed dlls/ntdll/loader.c RtlImageNtHeader
+// Wine: dlls/dbghelp/dbghelp.spec ImageNtHeader -> ntdll.RtlImageNtHeader
+#[win32_derive::dllexport]
+pub fn ImageNtHeader(ctx: &mut Context, Base: u32) -> u32 {
+    let valid_nt = (|| -> Option<u32> {
+        let dos = crate::guest::user_bytes(&ctx.memory, Base, 0x40)?;
+        if dos.get(..2) != Some(b"MZ".as_slice()) {
+            return None;
+        }
+        let lfanew = dos
+            .get(0x3c..0x40)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_le_bytes)?;
+        let nt = Base.checked_add(lfanew)?;
+        let sig = crate::guest::user_bytes(&ctx.memory, nt, 4)?;
+        (sig == b"PE\0\0").then_some(nt)
+    })();
+    match valid_nt {
+        Some(nt) => nt,
+        None => {
+            crate::kernel32::set_last_error(ERROR_BAD_EXE_FORMAT);
+            0
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "dbghelp_tests.rs"]
 mod tests;
 
 #[cfg(test)]
+#[path = "dbghelp_image_nt_header_tests.rs"]
+mod nt_header_tests;
+
+#[cfg(test)]
 #[path = "dbghelp_stackwalk_tests.rs"]
 mod stackwalk_tests;
+
+#[cfg(test)]
+#[path = "dbghelp_search_path_tests.rs"]
+mod search_path_tests;

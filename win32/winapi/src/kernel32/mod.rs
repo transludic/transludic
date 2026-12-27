@@ -32,6 +32,8 @@ mod env;
 mod event;
 mod expand_env_wine;
 pub mod export_table;
+#[cfg(test)]
+mod export_table_tests;
 mod extra;
 mod file;
 mod find_short_wine;
@@ -55,7 +57,7 @@ mod lstrcatw_tests;
 pub(crate) mod mailslot;
 mod memstatus_wine;
 mod misc;
-pub(crate) mod ms_sort;
+pub mod ms_sort;
 pub(crate) mod ms_sort_table;
 mod mui;
 mod nls;
@@ -174,6 +176,8 @@ mod nolock_tests;
 mod ntquery_file;
 pub(crate) use ntquery_file::nt_query_information_file;
 #[cfg(test)]
+mod tests_civ4_k32;
+#[cfg(test)]
 mod tests_getfiletype;
 #[cfg(test)]
 mod tests_heap_user_info_realloc;
@@ -276,6 +280,8 @@ mod tests_event_handoff;
 mod tests_find_altname;
 #[cfg(test)]
 mod tests_find_file_times;
+#[cfg(test)]
+mod tests_flush_view;
 #[cfg(test)]
 mod tests_format_eaten;
 #[cfg(test)]
@@ -458,6 +464,10 @@ mod tests_unc_short;
 mod tests_valloc_fileview;
 #[cfg(test)]
 mod tests_veh;
+#[cfg(test)]
+mod tests_view_set_back;
+#[cfg(test)]
+mod tests_view_sizes;
 #[cfg(test)]
 mod tests_virtual_views;
 #[cfg(test)]

@@ -644,8 +644,13 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     };
     crate::guard::set_regs(&ctx.cpu.regs);
     ctx.call32_x86(entry, vec![]);
-    let code = state().exit_code.unwrap_or(0);
+    finish_entry_return(state().exit_code.unwrap_or(0));
+}
+
+/// Clean up when a flat DOS program returns from its entry point instead of calling int 21h 4Ch.
+fn finish_entry_return(code: u8) {
     crate::services::flush();
+    host::fs::store_open_files();
     log::info!("dos: program returned from its entry point (exit code {code})");
 }
 
@@ -707,6 +712,8 @@ fn end_web_run(code: u8, stop: fn(i32) -> !) -> ! {
 /// Tell the page the program ended by itself (the JSON of winapi crash.rs's kind "exit").
 pub fn report_exit(code: u8) {
     crate::note_ended();
+    // (Before the report: the page ends the program's workers when it gets it.)
+    host::fs::store_open_files();
     host::report(
         "fail",
         &format!("{{\"kind\":\"exit\",\"code\":{code},\"msg\":\"exit({code})\"}}"),
@@ -841,6 +848,7 @@ fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool, ds_es: (u16, u1
         runtime::dos::set_if(false);
     }
     (ctx.cpu.regs.ds, ctx.cpu.regs.es) = ds_es;
+    ctx.cpu.fpu.to_plain();
     if hw {
         ctx.cpu_loop_on_stack(Cont(Context::enter_func, handler), esp, ISR_STACK.1);
     } else {
@@ -986,6 +994,7 @@ pub fn deliver_pending(ctx: &mut Context) {
         // installed one, otherwise its real-mode handler (DPMI 0.9, "Interrupts").
         let in_rm_code = dpmi::in_real_code();
         if ctx.cpu.real_mode && !in_rm_code {
+            ctx.cpu.fpu.to_plain();
             crate::irq16(ctx, vector);
         } else if handler == DEFAULT_HANDLER {
             dpmi::reflect_irq(ctx, vector);
@@ -1085,6 +1094,9 @@ pub(crate) mod svc_tests;
 
 #[cfg(test)]
 mod tests_exit;
+
+#[cfg(test)]
+mod tests_perf_fix1_exit;
 
 #[cfg(test)]
 mod tests {

@@ -356,12 +356,14 @@ fn load_pe(
         } else if f.bits == 32 {
             reloc_data.push((at, v));
         }
-        if !points_to_code(v) {
+        if !is_code(v) {
             continue;
         }
         if !is_code(at) {
             // Stored in data (vtables, initializer and callback tables): an exact code address.
-            reloc_entries.push(v);
+            if points_to_code(v) {
+                reloc_entries.push(v);
+            }
             continue;
         }
         // Stored in code: an instruction operand, which may also be the address of data in
@@ -370,7 +372,8 @@ fn load_pe(
         // - the displacement of [index*scale+disp32] (ModRM mod 00 rm 100, SIB base 101);
         // - the displacement of an indirect call or jmp through [reg+disp32] (FF /2, FF /4,
         //   ModRM mod 10, with or without SIB): a table of code pointers, whose entries are
-        //   exact code addresses (RA95's `call cs:[esi+5a88cc]`).
+        //   exact code addresses (RA95's `call cs:[esi+5a88cc]`). It is in pointer_tables when
+        //   it has three entries or more, so this comes before points_to_code.
         let byte = |back: u32| mem.read::<u8>(at.wrapping_sub(back));
         let (modrm, sib) = (byte(2), byte(1));
         if modrm & 0xc7 == 0x04 && sib & 7 == 5 {
@@ -389,7 +392,9 @@ fn load_pe(
             }
             continue;
         }
-        reloc_pointers.push(v);
+        if points_to_code(v) {
+            reloc_pointers.push(v);
+        }
     }
     reloc_pointers.sort();
     reloc_pointers.dedup();

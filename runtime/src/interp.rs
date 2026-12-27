@@ -49,7 +49,7 @@ mod origin;
 mod real;
 mod steppable;
 pub use isa::Flow;
-pub use origin::keep_image;
+pub use origin::{keep_code_range, keep_image};
 pub use real::{RealHost, run_real, run_real_miss};
 use steppable::absent;
 pub use steppable::{FLAGS_WORD, StepWords, can_step, step_words};
@@ -325,6 +325,65 @@ pub fn entry(ctx: &Context, pc: u32) -> Option<FuncFn> {
         run
     };
     accepts(ctx, pc).then_some(f)
+}
+
+/// Cold-path fallback before panicking with "jmp to unknown addr" (T4 / P13): when `pc` points
+/// into readable guest memory (e.g. a modified heap stub too short for `code_copy` to match a
+/// translated function) and the bytes decode cleanly as 32-bit x86 code (not zeroed memory or
+/// trap padding), register its 4 KiB page and interpret it.
+#[cold]
+#[inline(never)]
+pub fn try_accept_unregistered(ctx: &Context, pc: u32) -> Option<FuncFn> {
+    if !interp_enabled() || ctx.cpu.long_mode() || ctx.cpu.real_mode || pc < 0x1000 {
+        return None;
+    }
+    let start = crate::fold(pc) as usize;
+    let avail = ctx.memory.bytes.len().checked_sub(start)?;
+    if avail == 0 {
+        return None;
+    }
+    let slice = &ctx.memory.bytes[start..start + avail.min(64)];
+    if slice.len() >= 2 && slice[0] == 0 && slice[1] == 0 {
+        return None;
+    }
+    let mut dec = iced_x86::Decoder::with_ip(32, slice, pc as u64, iced_x86::DecoderOptions::NONE);
+    let mut count = 0u32;
+    let mut zero_run = 0u32;
+    let mut saw_flow = false;
+    while dec.can_decode() && count < 8 {
+        let ins = dec.decode();
+        if ins.is_invalid()
+            || matches!(
+                ins.mnemonic(),
+                iced_x86::Mnemonic::Int3
+                    | iced_x86::Mnemonic::Ud2
+                    | iced_x86::Mnemonic::Hlt
+                    | iced_x86::Mnemonic::Into
+            )
+        {
+            return None;
+        }
+        let off = ins.ip32().wrapping_sub(pc) as usize;
+        if off + 1 < slice.len() && slice[off] == 0 && slice[off + 1] == 0 {
+            zero_run += 1;
+            if zero_run >= 2 {
+                return None;
+            }
+        } else {
+            zero_run = 0;
+        }
+        count += 1;
+        if ins.flow_control() != iced_x86::FlowControl::Next {
+            saw_flow = true;
+            break;
+        }
+    }
+    if count == 0 || (!saw_flow && count < 2) {
+        return None;
+    }
+    let page = pc & !0xfff;
+    add_code_range(page, page.saturating_add(0x1000), false);
+    entry(ctx, pc)
 }
 
 /// `run` for an address the translation doesn't have, while THESEUS_IRCOUNT is set: its entries
@@ -1226,6 +1285,7 @@ pub fn run(ctx: &mut Context, pc: u32) -> u32 {
     }
     let hook = ENTRY_HOOK.load(Ordering::Relaxed);
     if !hook.is_null() {
+        ctx.cpu.fpu.to_plain();
         let f: EntryHookFn = unsafe { std::mem::transmute(hook) };
         if let Some(r) = f(ctx, pc) {
             return r;
@@ -1271,6 +1331,7 @@ fn cold_entry(ctx: &mut Context, pc: u32) -> Option<u32> {
         ctx.func_cache = Context::new_func_cache();
         *ctx.cache.borrow_mut() = Default::default();
         clear_blocks();
+        ctx.cpu.fpu.to_plain();
         return Some(ctx.dispatch(pc));
     }
     crate::cold::hit(pc);
@@ -1379,6 +1440,8 @@ const INTRA_FRAME_LIMIT: u32 = 0x10_0000;
 /// so the trampoline resumes on a fresh host stack.
 #[inline]
 fn dispatch_bounded(ctx: &mut Context, t: u32) -> Result<u32, u32> {
+    // Either way the x87 state leaves the interpreter: to `t`'s code, or to the trampoline.
+    ctx.cpu.fpu.to_plain();
     if ctx.host_stack_low() {
         if let Some(b) = ctx.lookup_builtin(t) {
             return Ok(ctx.run_builtin(b, t));
@@ -1449,8 +1512,9 @@ fn came_back(ctx: &Context, r: u32, next: u32) -> bool {
 fn hook_exit(ctx: &mut Context, x: &BlockExit, entry: Option<EntryFrame>) -> Result<u32, u32> {
     match x.flow {
         Flow::Next => Ok(x.next),
-        Flow::Jump(t) => {
+        Flow::Jump(t) | Flow::Fault(t) => {
             if ctx.is_return_from_x86(t) {
+                ctx.cpu.fpu.to_plain();
                 return Err(t);
             }
             if !stays(ctx, t) {
@@ -1461,6 +1525,7 @@ fn hook_exit(ctx: &mut Context, x: &BlockExit, entry: Option<EntryFrame>) -> Res
             }
             if t <= x.at && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
                 note_resume(t);
+                ctx.cpu.fpu.to_plain();
                 return Err(t);
             }
             Ok(t)
@@ -1476,11 +1541,29 @@ fn hook_exit(ctx: &mut Context, x: &BlockExit, entry: Option<EntryFrame>) -> Res
             };
             if !came_back(ctx, r, x.next) {
                 note_resume(x.next);
+                ctx.cpu.fpu.to_plain();
+                return Err(r);
+            }
+            Ok(x.next)
+        }
+        Flow::Call16(t) => {
+            ctx.push16_flat(x.next as u16);
+            let r = match dispatch_bounded(ctx, t) {
+                Ok(r) => r,
+                Err(target) => {
+                    note_resume(x.next);
+                    return Err(target);
+                }
+            };
+            if !came_back(ctx, r, x.next) {
+                note_resume(x.next);
+                ctx.cpu.fpu.to_plain();
                 return Err(r);
             }
             Ok(x.next)
         }
         Flow::Ret(t) => {
+            ctx.cpu.fpu.to_plain();
             // Intra-frame `push label; jmp helper; ...; ret` pops a target pushed inside this
             // activation while the caller's return address is still on the stack (`esp <= entry_esp`
             // and `t != entry_ret`). Keep executing in this activation instead of returning
@@ -1582,7 +1665,7 @@ fn body_from(
                         break;
                     }
                 }
-                Flow::Jump(t) => {
+                Flow::Jump(t) | Flow::Fault(t) => {
                     // A tail jump to a builtin (a COM method through its vtable, an import
                     // through a thunk), or out of the code the interpreter may run (copied
                     // code, or junk that should fail as unknown-addr): dispatch takes it from
@@ -1591,6 +1674,7 @@ fn body_from(
                     if d.stay.get() != Some((t, epoch)) {
                         // H294 + H302: check callback marker only on `d.stay` miss.
                         if ctx.is_return_from_x86(t) {
+                            ctx.cpu.fpu.to_plain();
                             return t;
                         }
                         if !stays(ctx, t) {
@@ -1615,6 +1699,7 @@ fn body_from(
                     }
                     if t <= at && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
                         note_resume(t);
+                        ctx.cpu.fpu.to_plain();
                         return t;
                     }
                     pc = t;
@@ -1632,6 +1717,25 @@ fn body_from(
                     };
                     if !came_back(ctx, r, next) {
                         note_resume(next);
+                        ctx.cpu.fpu.to_plain();
+                        return r;
+                    }
+                    pc = next;
+                    head = true;
+                    break;
+                }
+                Flow::Call16(t) => {
+                    ctx.push16_flat(next as u16);
+                    let r = match dispatch_bounded(ctx, t) {
+                        Ok(r) => r,
+                        Err(target) => {
+                            note_resume(next);
+                            return target;
+                        }
+                    };
+                    if !came_back(ctx, r, next) {
+                        note_resume(next);
+                        ctx.cpu.fpu.to_plain();
                         return r;
                     }
                     pc = next;
@@ -1639,6 +1743,7 @@ fn body_from(
                     break;
                 }
                 Flow::Ret(t) => {
+                    ctx.cpu.fpu.to_plain();
                     // Intra-frame `push label; jmp helper; ...; ret` pops a target pushed inside
                     // this activation while the caller's return address is still on the stack
                     // (`esp <= entry_esp` and `t != entry_ret`). Stay in this activation (or
@@ -1678,6 +1783,8 @@ pub(crate) mod tests;
     not(feature = "null_page_check")
 ))]
 mod tests_addr16;
+#[cfg(test)]
+mod tests_af_flags;
 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
 mod tests_bit_strings;
 #[cfg(test)]
@@ -1687,6 +1794,10 @@ mod tests_cache;
 mod tests_child;
 #[cfg(test)]
 mod tests_code_copy;
+#[cfg(test)]
+mod tests_cpuid_sse3;
+#[cfg(test)]
+mod tests_ctrl_audit;
 #[cfg(test)]
 mod tests_divide;
 #[cfg(test)]
@@ -1699,10 +1810,21 @@ mod tests_dropped;
 mod tests_epoch;
 #[cfg(test)]
 mod tests_exit_flags;
+#[cfg(all(
+    test,
+    target_arch = "x86_64",
+    target_os = "linux",
+    not(any(feature = "guest-fold", feature = "null_page_check"))
+))]
+mod tests_fault_state;
+#[cfg(test)]
+mod tests_gp_fallback;
 #[cfg(test)]
 mod tests_hook_heads;
 #[cfg(test)]
 mod tests_ircount;
+#[cfg(test)]
+mod tests_iretd_flags;
 #[cfg(test)]
 mod tests_locked;
 #[cfg(all(test, target_arch = "x86_64"))]
@@ -1710,11 +1832,17 @@ mod tests_maskmov;
 #[cfg(test)]
 mod tests_mfence;
 #[cfg(test)]
+mod tests_mxcsr_daz;
+#[cfg(test)]
 mod tests_operands;
 #[cfg(test)]
 mod tests_origin;
 #[cfg(test)]
 mod tests_real;
+#[cfg(test)]
+mod tests_real_de;
+#[cfg(test)]
+mod tests_real_g8;
 #[cfg(test)]
 mod tests_real_hlt;
 #[cfg(test)]
@@ -1729,8 +1857,12 @@ mod tests_retfw_tc;
 mod tests_retro;
 #[cfg(test)]
 mod tests_smc;
-#[cfg(all(test, not(feature = "null_page_check")))]
+#[cfg(all(test, feature = "x64"))]
+mod tests_sse_no_flag;
+#[cfg(all(test, not(any(feature = "guest-fold", feature = "null_page_check"))))]
 mod tests_step;
+#[cfg(all(test, not(any(feature = "guest-fold", feature = "null_page_check"))))]
+mod tests_step_fixes;
 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
 mod tests_step_native32;
 #[cfg(all(
@@ -1741,7 +1873,15 @@ mod tests_step_native32;
 ))]
 mod tests_step_rows;
 #[cfg(test)]
+mod tests_string16_wrap;
+#[cfg(test)]
 mod tests_ud;
+#[cfg(test)]
+mod tests_unreal_mode;
+#[cfg(test)]
+mod tests_win_far;
+#[cfg(test)]
+mod tests_x87_handover;
 #[cfg(test)]
 mod tests_x87pc;
 #[cfg(test)]

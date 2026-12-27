@@ -38,6 +38,8 @@ pub mod tcir_real;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests_fpu_native;
 #[cfg(test)]
+mod tests_perf_fix1_t4;
+#[cfg(test)]
 mod tests_seg_bases;
 pub mod vga_planar;
 mod x87_fns;
@@ -58,10 +60,10 @@ pub mod interp_api {
         edges_to_spin, entry_hooked, resume, resumed, set_block_hook, step_instr, translated_at,
     };
     pub use crate::interp::{
-        EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, keep_image, refused,
-        remove_code_range, run_real, run_real_miss, set_enabled, set_entry_hook, set_force,
-        set_force_suspended, set_heap_code, set_log, set_report, set_thread_exit_hook,
-        thread_exiting,
+        EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, keep_code_range,
+        keep_image, refused, remove_code_range, run_real, run_real_miss, set_enabled,
+        set_entry_hook, set_force, set_force_suspended, set_heap_code, set_log, set_report,
+        set_thread_exit_hook, thread_exiting,
     };
     /// The forms tc IR may leave to a one-instruction interpreter step, and the state words
     /// each reads and writes (interp/steppable.rs).
@@ -122,13 +124,14 @@ pub use exe::{
 #[cfg(feature = "x64")]
 pub use exe::{register_data_import, take_data_imports};
 pub use fault::{
-    DivideErrorHook, IllegalInstructionHook, Trap64Hook, default_divide_error,
-    set_divide_error_hook, set_illegal_instruction_hook, set_trap64_hook,
+    DivideErrorHook, GeneralProtectionHook, IllegalInstructionHook, Trap64Hook,
+    default_divide_error, set_divide_error_hook, set_general_protection_hook,
+    set_illegal_instruction_hook, set_trap64_hook,
 };
 pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{
-    FPU, FakedFn, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow, fpu_stack_underflow,
-    ldmxcsr, set_faked,
+    FPU, FakedFn, MXCSR_MASK, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow,
+    fpu_stack_underflow, ldmxcsr, set_faked,
 };
 pub use fpu_pc::{
     NoticeFn, X87PcScope, add_slow, div_slow, f32_slow, mul_slow, note_control, round_cw,
@@ -865,6 +868,8 @@ pub(crate) fn test_context() -> Context {
     )
 }
 
+#[cfg(test)]
+mod tests_read_low;
 #[cfg(test)]
 mod tests_refused;
 

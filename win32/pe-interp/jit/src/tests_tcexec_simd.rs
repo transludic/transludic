@@ -10,7 +10,7 @@ use iced_x86::IcedError;
 use iced_x86::code_asm::*;
 
 use crate::tests_exec::{Asm, case};
-use crate::tests_tcexec_fns::{CODE, Fun, Hooks, SPAN, check, check_target, fun};
+use crate::tests_tcexec_fns::{CODE, Fun, Hooks, SPAN, check, check_hooked, check_target, fun};
 
 /// Singles the harness's data lacks: SNaNs (positive, negative), a negative QNaN, -1, -0, the
 /// smallest denormal, +inf, -inf.
@@ -506,7 +506,21 @@ fn comi_cases() -> Vec<(String, Asm)> {
 
 #[test]
 fn tc_simd_fcomi() {
-    run("tc_simd_fcomi", comi_cases(), 16);
+    let v = comi_cases()
+        .into_iter()
+        .map(|(n, body)| fun(&n, body, Vec::new()))
+        .collect();
+    check_hooked(
+        "tc_simd_fcomi",
+        v,
+        16,
+        &Hooks {
+            prep: &|_, ctx| {
+                ctx.cpu.flags = runtime::Flags::from_bits_retain(runtime::Flags::FIXED_1);
+            },
+            ..Hooks::none()
+        },
+    );
 }
 
 /// Every fcmovcc under flags from sahf (the data's bytes: CF, PF, ZF, SF in combination) and
@@ -584,9 +598,8 @@ fn misc_cases() -> Vec<(String, Asm)> {
             a.fnstsw(ax)?;
             a.ret()
         }),
-        case("ffree st(0), ffree st(2)", |a| {
+        case("ffree st(2)", |a| {
             a.ffree(st2)?;
-            a.ffree(st0)?;
             a.fnstsw(ax)?;
             a.ret()
         }),
@@ -634,6 +647,74 @@ fn misc_cases() -> Vec<(String, Asm)> {
 #[test]
 fn tc_simd_x87_misc() {
     run("tc_simd_x87_misc", misc_cases(), 16);
+
+    // Lone `ffree st(0)` deliberately differs between engines: compiled code pops st(0) (F2,
+    // needed by Build's slopevlin), whereas the interpreter marks slot 0 empty without popping
+    // (Intel SDM Vol. 2A FFREE). Verify both contracts explicitly across all 16 starting states.
+    use crate::tests_tcexec_fns::{assemble, blocks_of, init, interp_until, load, stubs};
+    use runtime::{CPU, Context, Memory};
+    use std::collections::BTreeSet;
+    let body = case("ffree st(0), ffree st(2)", |a| {
+        a.ffree(st2)?;
+        a.ffree(st0)?;
+        a.fnstsw(ax)?;
+        a.ret()
+    })
+    .1;
+    let bytes = assemble(&body, CODE, "tc_simd_x87_misc_ffree0");
+    let blocks = blocks_of(&bytes, CODE, &[]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        blocks.iter().map(|(pc, v)| (*pc, &v[..])).collect();
+    let formed = crate::front::tcfn::form(CODE, &refs).unwrap();
+    let (region, st) = crate::front::tcfn::lower(&formed);
+    assert_eq!(st.fallbacks, 0);
+    let ll = crate::llvm::module_tc(&[&region], &|_| None);
+    let Some(m) = load(
+        &ll,
+        &stubs(&BTreeSet::new()),
+        "tc_simd_x87_misc_ffree0",
+        &[CODE],
+    ) else {
+        return;
+    };
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    ctx.memory.bytes[CODE as usize..CODE as usize + bytes.len()].copy_from_slice(&bytes);
+    for k in 0..16 {
+        // Compiled path (F2): `ffree st(0)` pops once.
+        init(&mut ctx, k);
+        let init_top = ctx.cpu.fpu.st_top;
+        let init_cc = ctx.cpu.fpu.cc;
+        runtime::tcir::enter(&mut ctx, CODE, CODE, m.fns[0]);
+        let want_compiled_top = (init_top + 1).min(8);
+        assert_eq!(ctx.cpu.fpu.st_top, want_compiled_top, "compiled run {k}");
+        assert_eq!(
+            ctx.cpu.regs.eax as u16,
+            init_cc | (((want_compiled_top & 7) as u16) << 11),
+            "compiled fnstsw run {k}"
+        );
+
+        // Interpreter path (Intel SDM): `ffree st(0)` keeps TOP and marks slot 0 empty.
+        init(&mut ctx, k);
+        interp_until(&mut ctx, CODE, 100, None).unwrap();
+        let want_interp_top = (init_top & 7) as u16;
+        assert_eq!(
+            ctx.cpu.regs.eax as u16,
+            init_cc | (want_interp_top << 11),
+            "interp fnstsw run {k}"
+        );
+        assert_eq!(
+            (ctx.cpu.fpu.tag_word() >> (2 * want_interp_top)) & 3,
+            3,
+            "interp slot 0 empty run {k}"
+        );
+    }
 }
 
 /// fxsave of the state as entered (the x87 stack, xmm0-7, MMX), then changes and fxrstor back,

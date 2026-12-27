@@ -387,7 +387,8 @@ pub struct Core {
 }
 
 /// Sized internal formats as GLES takes them: the format and type to upload with, bytes per
-/// pixel, and whether it's an integer format.
+/// pixel, and whether it's an integer format. (Khronos, OpenGL ES 3.0 glTexImage2D, the table of
+/// sized internal formats.)
 pub fn es_format(ifmt: u32) -> Option<(u32, u32, u32, bool)> {
     const RGBA: u32 = 0x1908;
     const RGB: u32 = 0x1907;
@@ -406,6 +407,10 @@ pub fn es_format(ifmt: u32) -> Option<(u32, u32, u32, bool)> {
         0x8056 => (RGBA, 0x8033, 2, false),      // RGBA4
         0x8057 => (RGBA, 0x8034, 2, false),      // RGB5_A1
         0x8f97 => (RGBA, 0x1400, 4, false),      // RGBA8_SNORM
+        0x8f96 => (RGB, 0x1400, 3, false),       // RGB8_SNORM
+        0x8f95 => (RG, 0x1400, 2, false),        // RG8_SNORM
+        0x8f94 => (RED, 0x1400, 1, false),       // R8_SNORM
+        0x8059 => (RGBA, 0x8368, 4, false),      // RGB10_A2
         0x8232 => (RED_INT, UB, 1, true),        // R8UI
         0x8231 => (RED_INT, 0x1400, 1, true),    // R8I
         0x8234 => (RED_INT, 0x1403, 2, true),    // R16UI
@@ -420,6 +425,10 @@ pub fn es_format(ifmt: u32) -> Option<(u32, u32, u32, bool)> {
         0x8814 => (RGBA, FLOAT, 16, false),      // RGBA32F
         0x822d => (RED, 0x140b, 2, false),       // R16F
         0x881a => (RGBA, 0x140b, 8, false),      // RGBA16F
+        0x822f => (RG, 0x140b, 4, false),        // RG16F
+        0x881b => (RGB, 0x140b, 6, false),       // RGB16F
+        0x8c3a => (RGB, 0x140b, 6, false),       // R11F_G11F_B10F
+        0x8c3d => (RGB, 0x140b, 6, false),       // RGB9_E5
         0x81a6 => (0x1902, 0x1405, 4, false),    // DEPTH_COMPONENT24
         0x81a5 => (0x1902, 0x1403, 2, false),    // DEPTH_COMPONENT16
         0x8cac => (0x1902, FLOAT, 4, false),     // DEPTH_COMPONENT32F
@@ -428,21 +437,44 @@ pub fn es_format(ifmt: u32) -> Option<(u32, u32, u32, bool)> {
     })
 }
 
-/// A sized format for an unsized one (glTexImage2D's internalformat).
+/// A sized format GLES has for one of glTexImage2D's internalformats: for an unsized one, and one
+/// with the same components for those that only desktop GL has. Those of more than 8 bits get half
+/// floats, which near 1 have 11 bits (R16: 8 bits).
 pub fn sized(ifmt: u32) -> u32 {
     match ifmt {
-        0x1908 | 4 => 0x8058,      // RGBA -> RGBA8
-        0x1907 | 3 => 0x8051,      // RGB -> RGB8
-        0x8227 | 2 => 0x822b,      // RG -> RG8
-        0x1903 | 1 => 0x8229,      // RED -> R8
-        0x1902 | 0x81a7 => 0x81a6, // DEPTH_COMPONENT(32) -> 24
-        0x84f9 => 0x88f0,          // DEPTH_STENCIL
-        0x8c40 => 0x8c41,          // SRGB -> SRGB8
-        0x8c42 => 0x8c43,          // SRGB_ALPHA
-        0x805b => 0x881a,          // RGBA16 (unorm, not in ES) -> RGBA16F
+        0x1908 | 4 => 0x8058,                        // RGBA -> RGBA8
+        0x1907 | 3 => 0x8051,                        // RGB -> RGB8
+        0x8227 | 2 => 0x822b,                        // RG -> RG8
+        0x1903 | 1 => 0x8229,                        // RED -> R8
+        0x1902 | 0x81a7 => 0x81a6,                   // DEPTH_COMPONENT(32) -> 24
+        0x84f9 => 0x88f0,                            // DEPTH_STENCIL
+        0x8c40 => 0x8c41,                            // SRGB -> SRGB8
+        0x8c42 => 0x8c43,                            // SRGB_ALPHA
+        0x805b => 0x881a,                            // RGBA16 (unorm, not in ES) -> RGBA16F
+        0x805a | 0x8f9b => 0x881a,                   // RGBA12, RGBA16_SNORM
+        0x8052 | 0x8053 | 0x8054 | 0x8f9a => 0x881b, // RGB10, RGB12, RGB16, RGB16_SNORM -> RGB16F
+        0x822c | 0x8f99 => 0x822f,                   // RG16, RG16_SNORM -> RG16F
+        0x8f98 => 0x822d,                            // R16_SNORM -> R16F
+        0x2a10 | 0x804f | 0x8050 => 0x8d62,          // R3_G3_B2, RGB4, RGB5 -> RGB565
+        0x8055 => 0x8056,                            // RGBA2 -> RGBA4
+        0x8225 => 0x8229, // COMPRESSED_RED, of the implementation's choice: not compressed
+        0x8226 => 0x822b, // COMPRESSED_RG
+        0x84ed => 0x8051, // COMPRESSED_RGB
+        0x84ee => 0x8058, // COMPRESSED_RGBA
+        0x8c48 => 0x8c41, // COMPRESSED_SRGB
+        0x8c49 => 0x8c43, // COMPRESSED_SRGB_ALPHA
         0x8229 | 0x822a => 0x8229, // R16 -> R8 (precision loss)
         f => f,
     }
+}
+
+/// Says that a texture of a sized format es_format doesn't know gets no levels.
+pub fn no_format(ifmt: u32) {
+    crate::faked::hit_dyn(
+        "faked",
+        "opengl32",
+        &format!("a texture of format {ifmt:#x} in a core context: no GLES 3.0 format, no levels"),
+    );
 }
 
 /// A client pixel layout: (channels, bytes per channel), or None (packed types: bytes per pixel
@@ -460,7 +492,8 @@ fn src_layout(format: u32, ty: u32) -> Option<(u32, u32)> {
         0x1402 | 0x1403 | 0x140b => 2,
         0x1404 | 0x1405 | 0x1406 => 4,
         // Packed: one value per pixel.
-        0x8367 | 0x8035 | 0x84fa => return Some((0, 4)), // 8_8_8_8_REV, 8_8_8_8, 24_8
+        // 8_8_8_8_REV, 8_8_8_8, 24_8, 2_10_10_10_REV
+        0x8367 | 0x8035 | 0x84fa | 0x8368 => return Some((0, 4)),
         0x8363 | 0x8033 | 0x8034 => return Some((0, 2)),
         _ => return None,
     };
@@ -489,6 +522,14 @@ fn convert(data: Vec<u8>, format: u32, ty: u32, ifmt: u32, n: usize) -> Option<V
             }
             return convert(data, format, UNSIGNED_BYTE, ifmt, n);
         }
+    }
+    // Colours and depth of another type than the texture's are converted by value, and so is a
+    // packed type whose components are in another order (24_8 has the depth and the stencil in one
+    // word, and is copied).
+    if !integer && (ty != es_ty || ch == 0) && ty != 0x84fa {
+        return super::texels::by_value(&data, (format, ty), (es_fmt, es_ty), n);
+    }
+    if ch == 0 {
         return (size == es_bpp).then_some(data);
     }
     let es_ch = match src_layout(es_fmt, es_ty) {
@@ -966,7 +1007,7 @@ impl Core {
         };
         let ifmt = sized(ifmt);
         if es_format(ifmt).is_none() {
-            warn_once(format!("texture format {ifmt:#x} not in WebGL2"));
+            no_format(ifmt);
         }
         // An image stored smaller than the program was told (host_texture.rs) may be about to
         // be uploaded to this texture: its storage is made at the first use, at the image's
@@ -2370,6 +2411,68 @@ mod tests {
         // Signed normalized bytes: 127.
         let out = convert(vec![1, 2, 3], RGB, 0x1400, 0x8f97, 1).unwrap();
         assert_eq!(out, [1, 2, 3, 0x7f]);
+    }
+
+    /// An upload of another type than the texture's keeps its values (texels.rs has the cases).
+    #[test]
+    fn other_types_are_converted_by_value() {
+        let red = vec![255, 0, 0, 255];
+        let rgb565 = convert(red.clone(), RGBA, UNSIGNED_BYTE, 0x8d62, 1);
+        assert_eq!(rgb565, Some(0xf800u16.to_le_bytes().to_vec()));
+        let floats: Vec<u8> = [1f32, 0., 0., 1.]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        assert_eq!(convert(red, RGBA, UNSIGNED_BYTE, 0x8814, 1), Some(floats));
+        // Depth from bytes, and from floats of a depth texture's size.
+        let depth = Some(vec![0xff; 4]);
+        assert_eq!(convert(vec![0xff], 0x1902, UNSIGNED_BYTE, 0x81a6, 1), depth);
+        let one = 1f32.to_le_bytes().to_vec();
+        assert_eq!(convert(one, 0x1902, FLOAT, 0x81a6, 1), depth);
+    }
+
+    /// A packed type in the texture's own order is copied, in another order converted.
+    #[test]
+    fn packed_components_keep_their_order() {
+        // Red 1023, green 0, blue 512, alpha 3.
+        let word = 0xe000_03ffu32.to_le_bytes().to_vec();
+        let same = convert(word.clone(), RGBA, 0x8368, 0x8059, 1);
+        assert_eq!(same, Some(word.clone()));
+        let swapped = convert(word, BGRA, 0x8368, 0x8059, 1);
+        assert_eq!(swapped, Some(0xfff0_0200u32.to_le_bytes().to_vec()));
+    }
+
+    /// Every sized colour format of core OpenGL that isn't an integer one, and every generic
+    /// compressed one, has a GLES format here.
+    #[test]
+    fn every_colour_format_of_core_opengl_has_one() {
+        let one_and_two = [
+            0x8229, 0x8f94, 0x822a, 0x8f98, 0x822d, 0x822e, 0x8225, // R8 .. COMPRESSED_RED
+            0x822b, 0x8f95, 0x822c, 0x8f99, 0x822f, 0x8230, 0x8226, // RG8 .. COMPRESSED_RG
+        ];
+        let three = [
+            0x2a10, 0x804f, 0x8050, 0x8d62, 0x8051, 0x8f96, 0x8052, // R3_G3_B2 .. RGB10
+            0x8053, 0x8054, 0x8f9a, 0x8c41, 0x881b, 0x8815, 0x8c3a, // RGB12 .. R11F_G11F_B10F
+            0x8c3d, 0x84ed, 0x8c48, // RGB9_E5, COMPRESSED_RGB, COMPRESSED_SRGB
+        ];
+        let four = [
+            0x8055, 0x8056, 0x8057, 0x8058, 0x8f97, 0x8059, 0x805a, // RGBA2 .. RGBA12
+            0x805b, 0x8f9b, 0x8c43, 0x881a, 0x8814, 0x84ee,
+            0x8c49, // RGBA16 .. COMPRESSED_SRGB_ALPHA
+        ];
+        for format in one_and_two.into_iter().chain(three).chain(four) {
+            let es = es_format(sized(format)).filter(|f| !f.3);
+            let Some((es_fmt, es_ty, size, _)) = es else {
+                panic!("{format:#x}");
+            };
+            let made = convert(vec![0xff; 4], RGBA, UNSIGNED_BYTE, sized(format), 1);
+            let len = made.map(|m| m.len());
+            assert_eq!(
+                len,
+                Some(size as usize),
+                "{format:#x} {es_fmt:#x}/{es_ty:#x}"
+            );
+        }
     }
 
     #[test]

@@ -343,6 +343,7 @@ pub(crate) fn begin(
     (at, e): (u32, u32),
     first: &Out,
     heads: &std::collections::BTreeSet<u32>,
+    frames: bool,
 ) -> Case {
     let Some(root) = root() else {
         return Case(None);
@@ -380,7 +381,7 @@ pub(crate) fn begin(
     let heads: Vec<String> = heads.iter().map(u32::to_string).collect();
     let (tsc_calls, tsc_last) = runtime::tsc_state();
     let head = format!(
-        "{{\"f\": {}, \"k\": {k}, \"sym\": \"t_{at:x}\", \"e\": {e}, \"leaves\": {}, \"sites\": [{}], \
+        "{{\"f\": {}, \"k\": {k}, \"sym\": \"t_{at:x}\", \"e\": {e}, \"leaves\": {}, \"frames\": {frames}, \"sites\": [{}], \
          \"spin\": {}, \"count\": {}, \"parallel\": {parallel}, \"pc_force\": {pc_force}, \
          \"limit\": {limit}, \"tsc\": [{tsc_calls}, \"{tsc_last}\"], \"div\": {}, \"s0\": {}, \"pages\": {}, \"first\": {}, \
          \"requests\": {requests}, \"heads\": [{}]",
@@ -411,17 +412,25 @@ impl Case {
         called: u64,
         (c, i): (&Out, &Out),
         mask: u32,
+        cc_mask: u16,
         (stored, steps): (u8, u64),
     ) {
         let Some((dir, head, mem)) = self.0 else {
             return;
         };
         let (kind, pc) = runtime::exit_kind::unpack(x);
+        let fp_slots: Vec<String> = i
+            .fp_stores
+            .iter()
+            .filter(|&&(_, w)| stored & w != 0)
+            .map(|&(off, w)| format!("[{off},{w}]"))
+            .collect();
         let line = format!(
-            "{head}, \"x\": [{kind}, {pc}], \"called\": {called}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"nan\": [{}, {stored}], \"steps\": {steps}, \"beyond\": {}}}\n",
+            "{head}, \"x\": [{kind}, {pc}], \"called\": {called}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"cc_mask\": {cc_mask}, \"nan\": [{}, {stored}], \"fp\": [{}], \"steps\": {steps}, \"beyond\": {}}}\n",
             hex(&bytes(c)),
             hex(&bytes(i)),
             c.plain_fp,
+            fp_slots.join(","),
             beyond(mem),
         );
         append(&dir.join("cases.jsonl"), &line);
@@ -443,13 +452,20 @@ impl Case {
             Some((kind, at)) => format!("[{}, {at}]", quoted(kind)),
             None => "null".to_string(),
         };
+        let fp_slots: Vec<String> = i
+            .fp_stores
+            .iter()
+            .filter(|&&(_, w)| c.plain_fp & w != 0)
+            .map(|&(off, w)| format!("[{off},{w}]"))
+            .collect();
         let line = format!(
-            "{head}, \"trap\": {}, \"failure\": {failure}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"nan\": [{}, {}], \"beyond\": {}}}\n",
+            "{head}, \"trap\": {}, \"failure\": {failure}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"nan\": [{}, {}], \"fp\": [{}], \"beyond\": {}}}\n",
             quoted(text),
             hex(&bytes(c)),
             hex(&bytes(i)),
             c.plain_fp,
             c.plain_fp,
+            fp_slots.join(","),
             beyond(mem),
         );
         append(&dir.join("cases.jsonl"), &line);

@@ -42,7 +42,12 @@ pub use unimpl::*;
 mod errtext_wine;
 mod mmio_wine;
 pub use mmio_wine::*;
+mod mci_err;
+pub use mci_err::*;
+mod mci_texts;
 mod nodev;
+#[cfg(test)]
+mod tests_do_nothing_logged;
 pub use nodev::*;
 
 #[cfg(test)]
@@ -60,3 +65,19 @@ mod tests_mcistring;
 #[cfg(test)]
 #[path = "nolock_audio_tests.rs"]
 mod nolock_audio_tests;
+
+#[cfg(test)]
+#[path = "tests_mci_texts.rs"]
+mod tests_mci_texts;
+
+#[cfg(test)]
+#[path = "tests_mci_sysinfo.rs"]
+mod tests_mci_sysinfo;
+
+#[cfg(test)]
+#[path = "tests_midi_in.rs"]
+mod tests_midi_in;
+
+#[cfg(test)]
+#[path = "tests_sndplaysound.rs"]
+mod tests_sndplaysound;

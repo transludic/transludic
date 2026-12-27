@@ -442,6 +442,7 @@ pub fn get_caps(ctx: &mut Context, this: u32, driver: u32, hel: u32) -> DD {
     const DDCAPS_COLORKEY: u32 = 0x0040_0000;
     const DDCAPS_PALETTE: u32 = 0x8000;
     const DDCAPS_ALIGNSTRIDE: u32 = 0x0000_0080;
+    const DDCAPS2_PRIMARYGAMMA: u32 = 0x2_0000;
     const DDCKEYCAPS_SRCBLT: u32 = 0x200;
     const DDCKEYCAPS_DESTBLT: u32 = 0x2;
     // DDCAPS_DX7 is 380 bytes: dwSize, dwCaps, dwCaps2, dwCKeyCaps, dwFXCaps, dwFXAlphaCaps,
@@ -457,6 +458,9 @@ pub fn get_caps(ctx: &mut Context, this: u32, driver: u32, hel: u32) -> DD {
         4,
         DDCAPS_BLT | DDCAPS_BLTCOLORFILL | DDCAPS_COLORKEY | DDCAPS_PALETTE | DDCAPS_ALIGNSTRIDE,
     );
+    // "Supports dynamic gamma ramps for the primary surface" (Microsoft, DDCAPS), as
+    // IDirectDrawGammaControl does, in both blocks and whatever driver was asked for (recorded).
+    put(8, DDCAPS2_PRIMARYGAMMA);
     put(12, DDCKEYCAPS_SRCBLT | DDCKEYCAPS_DESTBLT);
     put(
         24,

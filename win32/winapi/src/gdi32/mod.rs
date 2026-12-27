@@ -4,11 +4,17 @@ use crate::{ABIReturn, FromABIParam, HANDLE, handle::Handles, locked_state::Lock
 
 mod bitmap;
 pub use bitmap::*;
+mod blends;
+pub use blends::*;
 mod dc;
 mod fon;
 pub mod font;
 mod text;
 pub use dc::*;
+#[cfg(test)]
+mod tests_dc_conformance;
+#[cfg(test)]
+mod tests_dc_errors;
 #[cfg(test)]
 mod tests_dc_state;
 #[cfg(test)]
@@ -118,6 +124,8 @@ pub struct State {
     /// (WindowFromDC, SwapBuffers, wglMakeCurrent) until the window goes. Bounded, as Wine's
     /// DCE cache is.
     pub released: std::collections::VecDeque<(u32, u32)>,
+    /// Stock 1x1 monochrome default bitmap (Wine: STOCK_LAST + 1, DEFAULT_BITMAP).
+    pub(crate) default_bitmap: HBITMAP,
     /// Guest pixel buffer addresses currently pinned by in-flight GDI drawing/blitting (H55).
     pub(crate) pinned_pixels: Vec<(u32, usize)>,
     /// Retired pixel buffers waiting for their pin count to reach zero before freeing (H55).
@@ -270,13 +278,18 @@ pub fn lock() -> Lock {
         &STATE,
         crate::gil::lock_audit::GDI32,
         "gdi32::STATE",
-        || State {
+        || {
             // avoid low-numbered object handles to avoid conflicting with COLOR_* constants for HBRUSH
-            objects: Handles::new(0x1000),
-            dcs: Default::default(),
-            released: Default::default(),
-            pinned_pixels: Vec::new(),
-            retired_pixels: Vec::new(),
+            let mut objects = Handles::new(0x1000);
+            let default_bitmap = object::init_default_bitmap(&mut objects);
+            State {
+                objects,
+                dcs: Default::default(),
+                released: Default::default(),
+                default_bitmap,
+                pinned_pixels: Vec::new(),
+                retired_pixels: Vec::new(),
+            }
         },
     )
 }
@@ -363,6 +376,12 @@ pub use ddb_bits::*;
 pub(crate) mod draw_clip;
 mod refusals;
 mod shape_refusals;
+mod shapes;
+mod shapes_wine;
+#[cfg(test)]
+mod tests_bitmap_indirect;
+#[cfg(test)]
+mod tests_blends;
 #[cfg(test)]
 mod tests_blt_rop;
 #[cfg(test)]
@@ -377,8 +396,11 @@ mod tests_metafile_clip;
 mod tests_mono_blit;
 #[cfg(test)]
 mod tests_shape_refusals;
+#[cfg(test)]
+mod tests_shapes;
 pub use refusals::*;
 pub use shape_refusals::*;
+pub use shapes::*;
 mod clip;
 pub use clip::*;
 mod brush;
@@ -391,10 +413,24 @@ mod font_language_tests;
 mod pattern;
 mod pen;
 pub use pen::*;
+mod ext_pen;
+pub use ext_pen::*;
+mod hatch;
 #[cfg(test)]
 mod nolock_gdi_tests;
+mod pen_dash;
+mod scan_fill;
+mod stroke;
 #[cfg(test)]
 mod tests_brush;
+#[cfg(test)]
+mod tests_char_dimensions;
+#[cfg(test)]
+mod tests_color_space;
+#[cfg(test)]
+mod tests_compat_dc;
+#[cfg(test)]
+mod tests_create_dibitmap;
 #[cfg(test)]
 mod tests_current_object;
 #[cfg(test)]
@@ -404,6 +440,16 @@ mod tests_ddraw_dc_pitch;
 #[cfg(test)]
 mod tests_dib_pal_colors;
 #[cfg(test)]
+mod tests_exttextout_pdy;
+#[cfg(test)]
+mod tests_far_dashes;
+#[cfg(test)]
+mod tests_fix_brush_org;
+#[cfg(test)]
+mod tests_font_conformance;
+#[cfg(test)]
+mod tests_gdi_misc_apis;
+#[cfg(test)]
 mod tests_gdifix;
 #[cfg(test)]
 mod tests_get_pixel;
@@ -412,7 +458,11 @@ mod tests_glyph_a_cp;
 #[cfg(test)]
 mod tests_glyph_cp;
 #[cfg(test)]
+mod tests_hatch;
+#[cfg(test)]
 mod tests_memory_dib;
+#[cfg(test)]
+mod tests_meta_random_rgn;
 #[cfg(test)]
 mod tests_patblt;
 #[cfg(test)]
@@ -420,9 +470,27 @@ mod tests_pattern_brush;
 #[cfg(test)]
 mod tests_pen;
 #[cfg(test)]
+mod tests_pen_alternate;
+#[cfg(test)]
+mod tests_pen_pictures;
+#[cfg(test)]
+mod tests_pen_rules;
+#[cfg(test)]
+mod tests_pens;
+#[cfg(test)]
+mod tests_rectangle;
+#[cfg(test)]
+mod tests_reset_dc;
+#[cfg(test)]
+mod tests_resize_palette;
+#[cfg(test)]
 mod tests_screen_dc_draw;
 #[cfg(test)]
+mod tests_select_bitmap;
+#[cfg(test)]
 mod tests_set_pixel;
+#[cfg(test)]
+mod tests_stretch_rop;
 #[cfg(test)]
 mod tests_strict_gate;
 #[cfg(test)]
@@ -433,3 +501,4 @@ mod tests_text_cp;
 mod tests_text_cp_bench;
 #[cfg(test)]
 mod tests_wmf_caps;
+mod wide_line;

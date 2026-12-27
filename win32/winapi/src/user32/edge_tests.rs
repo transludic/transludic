@@ -610,3 +610,254 @@ fn load_image_bitmap_from_file() {
         },
     );
 }
+
+/// N1: LoadBitmapA and LoadImageA produce 32-bit display-compatible bitmaps (or real DIB
+/// sections with LR_CREATEDIBSECTION) for 4-, 8-, 16-, and 24-bit bitmap resources so
+/// SelectObject accepts them on a 32-bit display and BitBlt copies their pixels.
+#[test]
+fn load_bitmap_and_load_image_resources_select_and_blit() {
+    use crate::{
+        Ptr, gdi32,
+        handle::HANDLE,
+        kernel32,
+        test_util::{context_with, in_own_process},
+    };
+    const SRCCOPY: u32 = 0x00cc_0020;
+    const LR_CREATEDIBSECTION: u32 = 0x2000;
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::load_bitmap_and_load_image_resources_select_and_blit"
+        ),
+        || {
+            let mut ctx = context_with(0x40_0000);
+            let ctx = &mut ctx;
+            kernel32::init_state(0, 0..0);
+            kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
+            kernel32::mappings().set_limit(0x40_0000);
+
+            // Helper: build a .rsrc directory containing one RT_BITMAP (2) resource id 101.
+            let install_bitmap_rsrc = |ctx: &mut runtime::Context, dib_bytes: &[u8]| {
+                let rsrc_at = 0x2_0000u32;
+                let data_at = 0x2_1000u32;
+                assert!(crate::guest::write_bytes(
+                    &mut ctx.memory,
+                    data_at,
+                    dib_bytes
+                ));
+                let mut v = Vec::new();
+                let mut dir = |v: &mut Vec<u8>, name: u32, off: u32| {
+                    v.extend_from_slice(&[0; 12]);
+                    v.extend_from_slice(&0u16.to_le_bytes());
+                    v.extend_from_slice(&1u16.to_le_bytes());
+                    v.extend_from_slice(&name.to_le_bytes());
+                    v.extend_from_slice(&off.to_le_bytes());
+                };
+                dir(&mut v, 2, 0x8000_0018); // RT_BITMAP
+                dir(&mut v, 101, 0x8000_0030); // resource id 101
+                dir(&mut v, 0x409, 0x48);
+                for x in [data_at, dib_bytes.len() as u32, 0, 0] {
+                    v.extend_from_slice(&x.to_le_bytes());
+                }
+                assert!(crate::guest::write_bytes(&mut ctx.memory, rsrc_at, &v));
+                kernel32::lock().resources = rsrc_at..rsrc_at + v.len() as u32;
+            };
+
+            // Destination 2x2 top-down 32-bit DIB section for verifying BitBlt pixels.
+            let dst_dc = gdi32::CreateCompatibleDC(ctx, HANDLE::null());
+            let mut dst_bi = Vec::new();
+            for v in [40u32, 2, (-2i32) as u32] {
+                dst_bi.extend_from_slice(&v.to_le_bytes());
+            }
+            dst_bi.extend_from_slice(&1u16.to_le_bytes());
+            dst_bi.extend_from_slice(&32u16.to_le_bytes());
+            dst_bi.extend_from_slice(&[0; 24]);
+            assert!(crate::guest::write_bytes(
+                &mut ctx.memory,
+                0x3_0000,
+                &dst_bi
+            ));
+            let dst_dib = gdi32::CreateDIBSection(
+                ctx,
+                dst_dc,
+                Ptr::new(0x3_0000),
+                0,
+                Ptr::new(0x3_0100),
+                0,
+                0,
+            );
+            assert!(!dst_dib.is_null());
+            gdi32::SelectObject(ctx, dst_dc, dst_dib);
+            let dst_bits = ctx.memory.read::<u32>(0x3_0100);
+            assert_ne!(dst_bits, 0);
+
+            let make_header = |bpp: u16, clr_used: u32| -> Vec<u8> {
+                let mut b = Vec::new();
+                for v in [40u32, 2, 2] {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+                b.extend_from_slice(&1u16.to_le_bytes());
+                b.extend_from_slice(&bpp.to_le_bytes());
+                for v in [0u32, 0, 0, 0, clr_used, 0] {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+                b
+            };
+
+            // Bottom-up 2x2 DIBs: stored row 0 = bottom (y=1), stored row 1 = top (y=0).
+            // Top-left (0,0) = red (0x00ff0000 in BGRX), top-right (1,0) = green (0x0000ff00),
+            // bottom-left (0,1) = blue (0x000000ff), bottom-right (1,1) = white (0x00ffffff).
+            // 1) 4-bit indexed DIB.
+            let mut dib4 = make_header(4, 4);
+            dib4.extend_from_slice(&[0x00, 0x00, 0xff, 0]); // 0: red
+            dib4.extend_from_slice(&[0x00, 0xff, 0x00, 0]); // 1: green
+            dib4.extend_from_slice(&[0xff, 0x00, 0x00, 0]); // 2: blue
+            dib4.extend_from_slice(&[0xff, 0xff, 0xff, 0]); // 3: white
+            dib4.extend_from_slice(&[0x23, 0, 0, 0]); // bottom row: idx 2 (blue), idx 3 (white)
+            dib4.extend_from_slice(&[0x01, 0, 0, 0]); // top row: idx 0 (red), idx 1 (green)
+
+            // 2) 8-bit indexed DIB.
+            let mut dib8 = make_header(8, 4);
+            dib8.extend_from_slice(&[0x00, 0x00, 0xff, 0]); // 0: red
+            dib8.extend_from_slice(&[0x00, 0xff, 0x00, 0]); // 1: green
+            dib8.extend_from_slice(&[0xff, 0x00, 0x00, 0]); // 2: blue
+            dib8.extend_from_slice(&[0xff, 0xff, 0xff, 0]); // 3: white
+            dib8.extend_from_slice(&[2, 3, 0, 0]); // bottom row: blue, white
+            dib8.extend_from_slice(&[0, 1, 0, 0]); // top row: red, green
+
+            // 3) 16-bit 5-5-5 BI_RGB DIB.
+            let mut dib16 = make_header(16, 0);
+            let rgb555 = |r: u16, g: u16, b: u16| -> [u8; 2] {
+                (((r & 31) << 10) | ((g & 31) << 5) | (b & 31)).to_le_bytes()
+            };
+            dib16.extend_from_slice(&rgb555(0, 0, 31)); // bottom-left: blue
+            dib16.extend_from_slice(&rgb555(31, 31, 31)); // bottom-right: white
+            dib16.extend_from_slice(&rgb555(31, 0, 0)); // top-left: red
+            dib16.extend_from_slice(&rgb555(0, 31, 0)); // top-right: green
+
+            // 4) 24-bit BGR DIB (stride 8: 6 bytes + 2 padding).
+            let mut dib24 = make_header(24, 0);
+            dib24.extend_from_slice(&[0xff, 0x00, 0x00, 0xff, 0xff, 0xff, 0, 0]); // bottom: blue, white
+            dib24.extend_from_slice(&[0x00, 0x00, 0xff, 0x00, 0xff, 0x00, 0, 0]); // top: red, green
+
+            let bm_out = 0x3_0200u32;
+            let src_dc = gdi32::CreateCompatibleDC(ctx, HANDLE::null());
+
+            for (bpp, dib_bytes) in [(4u16, dib4), (8, dib8), (16, dib16), (24, dib24)] {
+                install_bitmap_rsrc(ctx, &dib_bytes);
+
+                // LoadBitmapA -> 32-bit DDB accepted by SelectObject and drawn by BitBlt.
+                let h_lb = HANDLE::from_raw(crate::user32::LoadBitmapA(ctx, 0, 101));
+                assert!(!h_lb.is_null(), "LoadBitmapA {bpp}bpp");
+                assert_eq!(gdi32::GetObjectA(ctx, h_lb, 84, bm_out), 24);
+                assert_eq!(
+                    ctx.memory.read::<u16>(bm_out + 18),
+                    32,
+                    "LoadBitmapA {bpp}bpp depth"
+                );
+                let prev = gdi32::SelectObject(ctx, src_dc, h_lb);
+                assert!(!prev.is_null(), "SelectObject refused LoadBitmapA {bpp}bpp");
+                assert!(crate::guest::write_bytes(
+                    &mut ctx.memory,
+                    dst_bits,
+                    &[0; 16]
+                ));
+                assert!(gdi32::BitBlt(
+                    ctx, dst_dc, 0, 0, 2, 2, src_dc, 0, 0, SRCCOPY
+                ));
+                assert_eq!(
+                    ctx.memory.read::<u32>(dst_bits) & 0xff_ffff,
+                    0x00ff_0000,
+                    "LoadBitmapA {bpp}bpp (0,0) red"
+                );
+                assert_eq!(
+                    ctx.memory.read::<u32>(dst_bits + 4) & 0xff_ffff,
+                    0x0000_ff00,
+                    "LoadBitmapA {bpp}bpp (1,0) green"
+                );
+                assert_eq!(
+                    ctx.memory.read::<u32>(dst_bits + 8) & 0xff_ffff,
+                    0x0000_00ff,
+                    "LoadBitmapA {bpp}bpp (0,1) blue"
+                );
+                assert_eq!(
+                    ctx.memory.read::<u32>(dst_bits + 12) & 0xff_ffff,
+                    0x00ff_ffff,
+                    "LoadBitmapA {bpp}bpp (1,1) white"
+                );
+                gdi32::SelectObject(ctx, src_dc, prev);
+                assert!(gdi32::DeleteObject(ctx, h_lb));
+
+                // LoadImageA (no LR_CREATEDIBSECTION) -> 32-bit DDB.
+                let h_li = crate::user32::LoadImageA(ctx, 0, Ptr::new(101), 0, 0, 0, 0);
+                assert!(!h_li.is_null(), "LoadImageA {bpp}bpp");
+                assert_eq!(gdi32::GetObjectA(ctx, h_li, 84, bm_out), 24);
+                assert_eq!(
+                    ctx.memory.read::<u16>(bm_out + 18),
+                    32,
+                    "LoadImageA {bpp}bpp depth"
+                );
+                let prev = gdi32::SelectObject(ctx, src_dc, h_li);
+                assert!(!prev.is_null(), "SelectObject refused LoadImageA {bpp}bpp");
+                assert!(crate::guest::write_bytes(
+                    &mut ctx.memory,
+                    dst_bits,
+                    &[0; 16]
+                ));
+                assert!(gdi32::BitBlt(
+                    ctx, dst_dc, 0, 0, 2, 2, src_dc, 0, 0, SRCCOPY
+                ));
+                assert_eq!(
+                    ctx.memory.read::<u32>(dst_bits) & 0xff_ffff,
+                    0x00ff_0000,
+                    "LoadImageA {bpp}bpp (0,0) red"
+                );
+                assert_eq!(
+                    ctx.memory.read::<u32>(dst_bits + 12) & 0xff_ffff,
+                    0x00ff_ffff,
+                    "LoadImageA {bpp}bpp (1,1) white"
+                );
+                gdi32::SelectObject(ctx, src_dc, prev);
+                assert!(gdi32::DeleteObject(ctx, h_li));
+
+                // LoadImageA (LR_CREATEDIBSECTION) -> real DIB section keeping source bpp.
+                let h_dib =
+                    crate::user32::LoadImageA(ctx, 0, Ptr::new(101), 0, 0, 0, LR_CREATEDIBSECTION);
+                assert!(!h_dib.is_null(), "LoadImageA LR_CREATEDIBSECTION {bpp}bpp");
+                assert_eq!(gdi32::GetObjectA(ctx, h_dib, 84, bm_out), 84);
+                assert_eq!(
+                    ctx.memory.read::<u16>(bm_out + 18),
+                    bpp,
+                    "DIB section {bpp}bpp depth"
+                );
+                assert_ne!(ctx.memory.read::<u32>(bm_out + 20), 0, "DIB section bmBits");
+                let prev = gdi32::SelectObject(ctx, src_dc, h_dib);
+                assert!(!prev.is_null(), "SelectObject refused DIB section {bpp}bpp");
+                assert!(crate::guest::write_bytes(
+                    &mut ctx.memory,
+                    dst_bits,
+                    &[0; 16]
+                ));
+                assert!(gdi32::BitBlt(
+                    ctx, dst_dc, 0, 0, 2, 2, src_dc, 0, 0, SRCCOPY
+                ));
+                assert_eq!(
+                    ctx.memory.read::<u32>(dst_bits) & 0xff_ffff,
+                    0x00ff_0000,
+                    "DIB section {bpp}bpp (0,0) red"
+                );
+                assert_eq!(
+                    ctx.memory.read::<u32>(dst_bits + 8) & 0xff_ffff,
+                    0x0000_00ff,
+                    "DIB section {bpp}bpp (0,1) blue"
+                );
+                gdi32::SelectObject(ctx, src_dc, prev);
+                assert!(gdi32::DeleteObject(ctx, h_dib));
+            }
+
+            gdi32::DeleteDC(ctx, src_dc);
+            gdi32::DeleteDC(ctx, dst_dc);
+            gdi32::DeleteObject(ctx, dst_dib);
+        },
+    );
+}

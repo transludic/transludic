@@ -431,6 +431,7 @@ d3d9/ffp_wgsl.rs::mat4::arith::n+3 1
 d3d9/ffp_wgsl.rs::samplers::slice::k.stages[..n] 1
 d3d9/ffp_wgsl.rs::vertex::arith::attr::TEXCOORD0+i 2
 d3d9/ffp_wgsl.rs::vertex::arith::vs::CLIP+n 1  # constant-bounded: vs::CLIP (109) + a plane number < 6
+d3d9/ffp_wgsl.rs::vertex::arith::vs::CLIP+n 1 # constant-bounded: vs::CLIP (109) + a plane number < 6
 d3d9/ffp_wgsl.rs::vertex::arith::vs::L_AMBIENT+i 1
 d3d9/ffp_wgsl.rs::vertex::arith::vs::L_ATT+i 1
 d3d9/ffp_wgsl.rs::vertex::arith::vs::L_DIFFUSE+i 1
@@ -632,6 +633,8 @@ d3d9/mod.rs::drop_copies::index::st.uploaded[0] 1
 d3d9/mod.rs::drop_copies::slice-api::.drain(..ready) 1
 d3d9/mod.rs::frame_done::arith::state.frames+=1 1
 d3d9/mod.rs::full_chain::arith::32-width.max(height).max(depth).max(1).leading_zeros() 1
+d3d9/mod.rs::level::arith::(face*levels+level) 1
+d3d9/mod.rs::level::div::o.children.len()asu32/faces 1
 d3d9/mod.rs::level_count::div::o.children.len()asu32/faces 1
 d3d9/mod.rs::level_locked::arith::(face*levels+level) 1
 d3d9/mod.rs::level_locked::div::o.children.len()asu32/faces 1
@@ -640,6 +643,8 @@ d3d9/mod.rs::memstat::arith::e.1+=o.sizeasu64 1
 d3d9/mod.rs::memstat::arith::e.2+=1 1
 d3d9/mod.rs::memstat::arith::total.0+=1 1
 d3d9/mod.rs::memstat::arith::total.1+=o.sizeasu64 1
+d3d9/mod.rs::note_locked::arith::(last.0+last.1).max(off+len)-last.0 1
+d3d9/mod.rs::note_locked::arith::last.0+last.1 1
 d3d9/mod.rs::note_locked_locked::arith::(last.0+last.1).max(off+len)-last.0 1
 d3d9/mod.rs::note_locked_locked::arith::last.0+last.1 1
 d3d9/mod.rs::read_decl::arith::addr+8*i 1
@@ -721,6 +726,7 @@ d3d9/wgpu/mod.rs::Gpu::draw::arith::t+2 2
 d3d9/wgpu/mod.rs::Gpu::draw::arith::verts*isz 1
 d3d9/wgpu/mod.rs::Gpu::draw::arith::vm.links.iter().filter(|&&c|c!=0).count()+wgsl::clip_vec4s(k.clip) 1  # constant-bounded: two counts of at most 3 (LINKS)
 d3d9/wgpu/mod.rs::Gpu::draw::arith::wgsl::VERTEX_SAMPLER_SLOTasusize+n 2  # constant-bounded: 16 + a vertex sampler number < 4
+d3d9/wgpu/mod.rs::Gpu::draw::arith::wgsl::VERTEX_SAMPLER_SLOTasusize+n 2 # constant-bounded: 16 + a vertex sampler number < 4
 d3d9/wgpu/mod.rs::Gpu::draw::index::inp.kinds[lasusize] 1
 d3d9/wgpu/mod.rs::Gpu::draw::index::ix[0] 1
 d3d9/wgpu/mod.rs::Gpu::draw::index::ix[t+1] 1
@@ -737,7 +743,9 @@ d3d9/wgpu/mod.rs::Gpu::draw::index::st.objects[&ib] 1
 d3d9/wgpu/mod.rs::Gpu::draw::index::st.objects[&obj] 1
 d3d9/wgpu/mod.rs::Gpu::draw::index::st.objects[&st.indices] 1
 d3d9/wgpu/mod.rs::Gpu::draw::index::st.render_states[rs::CLIPPING] 1  # constant-bounded: a render state constant < 256; render_states has 256
+d3d9/wgpu/mod.rs::Gpu::draw::index::st.render_states[rs::CLIPPING] 1 # constant-bounded: a render state constant < 256; render_states has 256
 d3d9/wgpu/mod.rs::Gpu::draw::index::st.render_states[rs::CLIPPLANEENABLE] 1  # constant-bounded: a render state constant < 256; render_states has 256
+d3d9/wgpu/mod.rs::Gpu::draw::index::st.render_states[rs::CLIPPLANEENABLE] 1 # constant-bounded: a render state constant < 256; render_states has 256
 d3d9/wgpu/mod.rs::Gpu::draw::index::st.sampler_states[n] 2
 d3d9/wgpu/mod.rs::Gpu::draw::index::st.stage_states[i] 1
 d3d9/wgpu/mod.rs::Gpu::draw::index::st.streams[&s] 1
@@ -749,8 +757,11 @@ d3d9/wgpu/mod.rs::Gpu::draw::unwrap::d.up.unwrap() 1
 d3d9/wgpu/mod.rs::Gpu::draw::unwrap::streams.iter().position(|&s|s==e.stream).unwrap() 1
 d3d9/wgpu/mod.rs::Gpu::draw::unwrap::vertex_format(e.ty).unwrap() 1
 d3d9/wgpu/mod.rs::Gpu::gen_mips::arith::base+face 2  # constant-bounded: l in 1..levels (<= 14, a mip chain of a size <= 8192 per side); base is 0 (AUTOGENMIPMAP textures are never array layers) + face < 6
+d3d9/wgpu/mod.rs::Gpu::gen_mips::arith::base+face 2 # constant-bounded: l in 1..levels (<= 14, a mip chain of a size <= 8192 per side); base is 0 (AUTOGENMIPMAP textures are never array layers) + face < 6
 d3d9/wgpu/mod.rs::Gpu::gen_mips::arith::l-1 1  # constant-bounded: l in 1..levels (<= 14, a mip chain of a size <= 8192 per side); base is 0 (AUTOGENMIPMAP textures are never array layers) + face < 6
+d3d9/wgpu/mod.rs::Gpu::gen_mips::arith::l-1 1 # constant-bounded: l in 1..levels (<= 14, a mip chain of a size <= 8192 per side); base is 0 (AUTOGENMIPMAP textures are never array layers) + face < 6
 d3d9/wgpu/mod.rs::Gpu::gen_mips::arith::lasu32+1 1  # constant-bounded: l in 1..levels (<= 14, a mip chain of a size <= 8192 per side); base is 0 (AUTOGENMIPMAP textures are never array layers) + face < 6
+d3d9/wgpu/mod.rs::Gpu::gen_mips::arith::lasu32+1 1 # constant-bounded: l in 1..levels (<= 14, a mip chain of a size <= 8192 per side); base is 0 (AUTOGENMIPMAP textures are never array layers) + face < 6
 d3d9/wgpu/mod.rs::Gpu::make_texture::arith::o.children.len()asu32/6 1
 d3d9/wgpu/mod.rs::Gpu::make_texture::index::["2d","cube","3d"][tyasusize] 1
 d3d9/wgpu/mod.rs::Gpu::make_texture::unwrap::format::gl_format(fmt::A8R8G8B8).unwrap() 1
@@ -799,6 +810,7 @@ d3d9/wgpu/mod.rs::Gpu::targets::index::key.colors[i] 1
 d3d9/wgpu/mod.rs::Gpu::targets::index::owners[i] 1
 d3d9/wgpu/mod.rs::Gpu::targets::index::self.textures[&owner] 2
 d3d9/wgpu/mod.rs::Gpu::texture::arith::parts.len()asu32/6 1  # constant-bounded: a division by the constant 6
+d3d9/wgpu/mod.rs::Gpu::texture::arith::parts.len()asu32/6 1 # constant-bounded: a division by the constant 6
 d3d9/wgpu/mod.rs::Gpu::upload_level::arith::(slice*depth) 1
 d3d9/wgpu/mod.rs::Gpu::upload_level::arith::bh*4 1
 d3d9/wgpu/mod.rs::Gpu::upload_level::arith::bw*4 1
@@ -819,6 +831,7 @@ d3d9/wgpu/mod.rs::Gpu::vs_block::arith::(vs::L_SPECULAR+n) 1
 d3d9/wgpu/mod.rs::Gpu::vs_block::arith::(vs::L_SPOT+n) 1
 d3d9/wgpu/mod.rs::Gpu::vs_block::arith::(vs::NORMAL+c) 1
 d3d9/wgpu/mod.rs::Gpu::vs_block::arith::1+n 1  # constant-bounded: 1 + a plane number < 6
+d3d9/wgpu/mod.rs::Gpu::vs_block::arith::1+n 1 # constant-bounded: 1 + a plane number < 6
 d3d9/wgpu/mod.rs::Gpu::vs_block::arith::12+c 1
 d3d9/wgpu/mod.rs::Gpu::vs_block::arith::4+c 1
 d3d9/wgpu/mod.rs::Gpu::vs_block::arith::8+c 1
@@ -900,7 +913,9 @@ d3d9/wgpu/mod.rs::WebGpu::stretch_rect::unwrap::gl::surface_place(st,dst).unwrap
 d3d9/wgpu/mod.rs::WebGpu::stretch_rect::unwrap::gl::surface_place(st,src).unwrap() 1
 d3d9/wgpu/mod.rs::anisotropy::index::s[f] 1  # constant-bounded: f is a MAG/MIN/MIPFILTER constant (< 14); s has 14 sampler states
 d3d9/wgpu/mod.rs::child_place::div::i%n 1  # constant-bounded: n = per_face.max(1) >= 1
+d3d9/wgpu/mod.rs::child_place::div::i%n 1 # constant-bounded: n = per_face.max(1) >= 1
 d3d9/wgpu/mod.rs::child_place::div::i/n 1  # constant-bounded: n = per_face.max(1) >= 1
+d3d9/wgpu/mod.rs::child_place::div::i/n 1 # constant-bounded: n = per_face.max(1) >= 1
 d3d9/wgpu/mod.rs::cmp::arith::(f.clamp(1,8)-1) 1
 d3d9/wgpu/mod.rs::cmp::index::CMP[(f.clamp(1,8)-1)asusize] 1
 d3d9/wgpu/mod.rs::depth_range::clamp::.clamp(minz,1.0) 1  # bounded: minz is clamped into [0, 1] (NaN as 0) first, so clamp(minz, 1.0) has ordered bounds
@@ -909,11 +924,13 @@ d3d9/wgpu/mod.rs::fog_param::index::r[rs::FOGDENSITY] 1
 d3d9/wgpu/mod.rs::fog_param::index::r[rs::FOGEND] 1
 d3d9/wgpu/mod.rs::fog_param::index::r[rs::FOGSTART] 1
 d3d9/wgpu/mod.rs::mip_chain::arith::l-1 2  # constant-bounded: l runs from 1
+d3d9/wgpu/mod.rs::mip_chain::arith::l-1 2 # constant-bounded: l runs from 1
 d3d9/wgpu/mod.rs::restride::arith::out.len()+(toasusize-v.len()) 1  # bounded: callers pass at most SCRATCH_BYTES (4 MB; they check) and from >= 1, to = from padded <= from + 3: capacity and length <= 4 * 4 MB + to, inside 32 bits; to >= each chunk's length
 d3d9/wgpu/mod.rs::restride::div::bytes.len()/fromasusize*toasusize+toasusize 1  # bounded: callers pass at most SCRATCH_BYTES (4 MB; they check) and from >= 1, to = from padded <= from + 3: capacity and length <= 4 * 4 MB + to, inside 32 bits; to >= each chunk's length
 d3d9/wgpu/mod.rs::restride::slice-api::.chunks(fromasusize) 1  # bounded: callers pass at most SCRATCH_BYTES (4 MB; they check) and from >= 1, to = from padded <= from + 3: capacity and length <= 4 * 4 MB + to, inside 32 bits; to >= each chunk's length
 d3d9/wgpu/mod.rs::sampler_types::index::tex_types[d.reg.numasusize&15] 1  # constant-bounded: the register number & 15; tex_types is [u8; 16]
 d3d9/wgpu/mod.rs::target_state::arith::(4*i) 1  # constant-bounded: i < 4 color targets: shift <= 12
+d3d9/wgpu/mod.rs::target_state::arith::(4*i) 1 # constant-bounded: i < 4 color targets: shift <= 12
 d3d9/wgpu/mod.rs::transform4::arith::r*4+c 1  # constant-bounded: [f32; 16] matrix and [f32; 4] vector, r and c < 4
 d3d9/wgpu/mod.rs::transform4::index::m[r*4+c] 1  # constant-bounded: [f32; 16] matrix and [f32; 4] vector, r and c < 4
 d3d9/wgpu/mod.rs::transform4::index::v[r] 1  # constant-bounded: [f32; 16] matrix and [f32; 4] vector, r and c < 4
@@ -926,6 +943,7 @@ d3d9/wgsl.rs::Gen::arith::index::a[k] 1
 d3d9/wgsl.rs::Gen::arith::index::i.src[k] 1
 d3d9/wgsl.rs::Gen::arith::unwrap::i.dst.unwrap() 2
 d3d9/wgsl.rs::Gen::call::arith::depth+1 1  # constant-bounded: the call depth is capped at 8
+d3d9/wgsl.rs::Gen::call::arith::depth+1 1 # constant-bounded: the call depth is capped at 8
 d3d9/wgsl.rs::Gen::const_name::arith::nasi32-1 1
 d3d9/wgsl.rs::Gen::const_name::arith::r.numasusize+1 1
 d3d9/wgsl.rs::Gen::const_name::index::XYZW[rel.compasusize] 1
@@ -956,9 +974,12 @@ d3d9/wgsl.rs::Gen::tex::arith::self.texm_row+=1 1
 d3d9/wgsl.rs::Gen::tex::arith::sn+self.slot_base 2  # bounded: a register number (11 bits, <= 2047) + slot_base (0 or 16) in u16
 d3d9/wgsl.rs::Gen::tex::index::XYZW[row] 1
 d3d9/wgsl.rs::Gen::tex::index::self.ps_key.fixups[snasusize&15] 4  # constant-bounded: the sampler number & 15; the arrays have 16
+d3d9/wgsl.rs::Gen::tex::index::self.ps_key.fixups[snasusize&15] 4 # constant-bounded: the sampler number & 15; the arrays have 16
 d3d9/wgsl.rs::Gen::tex::index::self.ps_key.tex_types[snasusize&15] 2  # constant-bounded: the sampler number & 15; the arrays have 16
+d3d9/wgsl.rs::Gen::tex::index::self.ps_key.tex_types[snasusize&15] 2 # constant-bounded: the sampler number & 15; the arrays have 16
 d3d9/wgsl.rs::Gen::tex::index::self.texm_regs[row] 1
 d3d9/wgsl.rs::clip_distances::arith::4*kasu32+c 1  # constant-bounded: 4 * k + c with k < 2, c < 4
+d3d9/wgsl.rs::clip_distances::arith::4*kasu32+c 1 # constant-bounded: 4 * k + c with k < 2, c < 4
 d3d9/wgsl.rs::layer::arith::nasu32/4 1
 d3d9/wgsl.rs::layer::arith::row+nasu32/4 1
 d3d9/wgsl.rs::layout::arith::at+=1 1
@@ -968,14 +989,21 @@ d3d9/wgsl.rs::layout::arith::at-1 1
 d3d9/wgsl.rs::layout::arith::at-16 2
 d3d9/wgsl.rs::new_gen::index::g.ps_key.tex_types[d.reg.numasusize&15] 1
 d3d9/wgsl.rs::pred_cond::index::XYZW[p.swizzle[k]asusize] 1  # constant-bounded: a swizzle component (2 bits) and k < 4; XYZW has 4
+d3d9/wgsl.rs::pred_cond::index::XYZW[p.swizzle[k]asusize] 1 # constant-bounded: a swizzle component (2 bits) and k < 4; XYZW has 4
 d3d9/wgsl.rs::pred_cond::index::p.swizzle[k] 1  # constant-bounded: a swizzle component (2 bits) and k < 4; XYZW has 4
+d3d9/wgsl.rs::pred_cond::index::p.swizzle[k] 1 # constant-bounded: a swizzle component (2 bits) and k < 4; XYZW has 4
 d3d9/wgsl.rs::sm3_links::index::links[k] 1  # constant-bounded: k < LINKS (3), the links array's length
 d3d9/wgsl.rs::swz_str::index::XYZW[kasusize] 1
 d3d9/wgsl.rs::texture_decls_at::arith::2*slot 1  # constant-bounded: n < 16 (the arrays have 16) + base 0 or 16: binding 2 * slot + 1 < 64
+d3d9/wgsl.rs::texture_decls_at::arith::2*slot 1 # constant-bounded: n < 16 (the arrays have 16) + base 0 or 16: binding 2 * slot + 1 < 64
 d3d9/wgsl.rs::texture_decls_at::arith::2*slot+1 1  # constant-bounded: n < 16 (the arrays have 16) + base 0 or 16: binding 2 * slot + 1 < 64
+d3d9/wgsl.rs::texture_decls_at::arith::2*slot+1 1 # constant-bounded: n < 16 (the arrays have 16) + base 0 or 16: binding 2 * slot + 1 < 64
 d3d9/wgsl.rs::texture_decls_at::arith::base+n 1  # constant-bounded: n < 16 (the arrays have 16) + base 0 or 16: binding 2 * slot + 1 < 64
+d3d9/wgsl.rs::texture_decls_at::arith::base+n 1 # constant-bounded: n < 16 (the arrays have 16) + base 0 or 16: binding 2 * slot + 1 < 64
 d3d9/wgsl.rs::texture_decls_at::index::fixups[n] 1  # constant-bounded: n < 16 (the arrays have 16) + base 0 or 16: binding 2 * slot + 1 < 64
+d3d9/wgsl.rs::texture_decls_at::index::fixups[n] 1 # constant-bounded: n < 16 (the arrays have 16) + base 0 or 16: binding 2 * slot + 1 < 64
 d3d9/wgsl.rs::texture_decls_at::index::tex_types[n] 1  # constant-bounded: n < 16 (the arrays have 16) + base 0 or 16: binding 2 * slot + 1 < 64
+d3d9/wgsl.rs::texture_decls_at::index::tex_types[n] 1 # constant-bounded: n < 16 (the arrays have 16) + base 0 or 16: binding 2 * slot + 1 < 64
 d3d9/wgsl.rs::vertex_conv::arith::1+k 1  # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 d3d9/wgsl.rs::vertex_conv::arith::1+missing.len()asu32 1  # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 d3d9/wgsl.rs::vertex_conv::arith::clip_row+clip_rows 1  # constant-bounded: clip rows (<= 6) after the block's base row
@@ -1586,6 +1614,8 @@ interp.rs::register_exe::arith::base+0x3c 1
 interp.rs::register_exe::arith::pe+0x50 1
 kernel32/apc.rs::ReadFileEx::arith::lpOverlapped+4 1
 kernel32/apc.rs::ReadFileEx::arith::n+1 1
+kernel32/apc.rs::ReadFileEx::arith::total+=n 1
+kernel32/apc.rs::ReadFileEx::slice::buf[total..] 1
 kernel32/apc.rs::overlapped_offset::arith::overlapped+12 1
 kernel32/apc.rs::overlapped_offset::arith::overlapped+8 1
 kernel32/apc.rs::queue::unwrap::QUEUE.lock().unwrap() 1
@@ -1611,6 +1641,7 @@ kernel32/event.rs::WaitForMultipleObjectsEx::slice::handles[..n] 2
 kernel32/event.rs::WaitNotify::wait::arith::((ms%1000)aslibc::c_long)*1_000_000 1
 kernel32/event.rs::WaitNotify::wait::arith::(ms/1000) 1
 kernel32/event.rs::add_ref::arith::*refs+=1 1
+kernel32/event.rs::close::arith::*refs-=1 1
 kernel32/event.rs::close_deferred_with::arith::*refs-=1 1
 kernel32/event.rs::named::arith::*refs+=1 1
 kernel32/event.rs::thread_ended::arith::t.refs-=1 1
@@ -1685,8 +1716,10 @@ kernel32/file.rs::CloseHandle::unwrap::ECHO.lock().unwrap() 1
 kernel32/file.rs::FindNextFileA::arith::find.index+=1 1
 kernel32/file.rs::GetCurrentDirectoryA::arith::bytes.len()+1 1
 kernel32/file.rs::GetCurrentDirectoryA::arith::bytes.len()asu32+1 1
+kernel32/file.rs::ReadFile::arith::total+=n 1
 kernel32/file.rs::WriteFile::unwrap::ECHO.lock().unwrap() 1
 kernel32/file.rs::add_path_redirect::unwrap::PATH_REDIRECTS.lock().unwrap() 1
+kernel32/file.rs::create_file::unwrap::ECHO.lock().unwrap() 1
 kernel32/file.rs::drive_letter::index::b[0] 2
 kernel32/file.rs::drive_letter::index::b[1] 1
 kernel32/file.rs::fill::arith::*total+=n 1
@@ -1747,6 +1780,13 @@ kernel32/seh.rs::RtlUnwind::arith::base+o 1
 kernel32/seh.rs::RtlUnwind::arith::ctx_addr+CONTEXT_SIZE 1
 kernel32/seh.rs::RtlUnwind::arith::frame+4 1
 kernel32/seh.rs::RtlUnwind::arith::record+4 2
+kernel32/seh.rs::call_handler::arith::base+RECORD_SIZE 1
+kernel32/seh.rs::call_handler::arith::base+RECORD_SIZE+CONTEXT_SIZE 1
+kernel32/seh.rs::call_handler::arith::d+4 1
+kernel32/seh.rs::call_handler::arith::frame+4 1
+kernel32/seh.rs::call_handler::arith::state+4 1
+kernel32/seh.rs::call_handler::arith::state+STATE_DISPATCHER_FRAME 1
+kernel32/seh.rs::call_handler::explicit::panic!("unhandled{what}") 1
 kernel32/seh.rs::describe::arith::ct+4 1
 kernel32/seh.rs::describe::arith::record+12 1
 kernel32/seh.rs::describe::arith::record+16 1
@@ -1761,15 +1801,33 @@ kernel32/seh.rs::describe::unwrap::write!(s,"exception{code:#010x}at{address:#x}
 kernel32/seh.rs::dispatch_nested::explicit::panic!("exceptionhandlerdisposition{verdict}for{}",describe(ctx,base)) 1
 kernel32/seh.rs::dispatch_nested::explicit::panic!("handlercontinuedanoncontinuable{}",describe(ctx,base)) 1
 kernel32/seh.rs::dispatch_nested::explicit::panic!("unhandled{what}") 1
+kernel32/seh.rs::seh_after_handler::arith::base+4 1
+kernel32/seh.rs::seh_after_handler::arith::base+RECORD_SIZE 1
+kernel32/seh.rs::seh_after_handler::arith::base+RECORD_SIZE+CONTEXT_SIZE 1
+kernel32/seh.rs::seh_after_handler::arith::state+STATE_DISPATCHER_FRAME 1
+kernel32/seh.rs::seh_after_handler::explicit::panic!("exceptionhandlerdisposition{d}for{}",describe(ctx,base)) 1
+kernel32/seh.rs::seh_after_handler::explicit::panic!("handlercontinuedanoncontinuable{}",describe(ctx,base)) 1
 kernel32/seh.rs::tests::exception_description::slice-api::.copy_from_slice(ty.as_bytes()) 1  # a unit test's own fixed addresses and string
 kernel32/seh.rs::veh64_after_handler::explicit::unreachable!("veh64_after_handlercalledwithoutfeaturex64") 1
 kernel32/seh.rs::write_context::arith::at+o 2
 kernel32/state.rs::init_state::unwrap::STATE.lock().unwrap() 1
 kernel32/state.rs::mappings::unwrap::MAPPINGS.lock().unwrap() 1
+kernel32/sync.rs::LeaveCriticalSection::arith::cs+CS_OWNER 2
+kernel32/sync.rs::LeaveCriticalSection::arith::cs+CS_RECURSION 2
 kernel32/sync.rs::cs_reacquire::arith::HELD.get()+n-1 1
+kernel32/sync.rs::cs_reacquire::arith::cs+CS_RECURSION 1
+kernel32/sync.rs::cs_release_all::arith::cs+CS_OWNER 2
+kernel32/sync.rs::cs_release_all::arith::cs+CS_RECURSION 2
+kernel32/sync.rs::cs_try::arith::cs+CS_OWNER 2
+kernel32/sync.rs::cs_try::arith::cs+CS_RECURSION 3
+kernel32/sync.rs::cs_try::arith::n+1 1
 kernel32/sync.rs::lock_taken::arith::HELD.get()+1 1
+kernel32/sync.rs::srw_try::arith::v+2 1
 kernel32/system.rs::VerSetConditionMask::arith::(3*bit) 1
 kernel32/tests_heap_validate.rs::heap_stdcall_from_interpreted_code::slice-api::.copy_from_slice(&ops) 1  # a unit test's own fixed code address and byte array
+kernel32/thread.rs::TlsFree::index::Ptr::<TEB>::new(teb_addr).aligned_mut(&mutctx.memory).TlsSlots[dwTlsIndexasusize] 1
+kernel32/thread.rs::TlsGetValue::index::teb(ctx).TlsSlots[dwTlsIndexasusize] 1
+kernel32/thread.rs::TlsSetValue::index::teb_mut(ctx).TlsSlots[dwTlsIndexasusize] 1
 kernel32/thread.rs::init_static_tls::arith::base+m.read::<u32>(base+0x3c) 1
 kernel32/thread.rs::init_static_tls::arith::base+rva 1
 kernel32/thread.rs::init_static_tls::arith::d+12 1
@@ -2181,18 +2239,24 @@ opengl32/mod.rs::glGetFloatv::arith::params+4*iasu32 1
 opengl32/mod.rs::glGetIntegerv::arith::params+4*iasu32 1
 opengl32/mod.rs::glGetString::arith::addr+kasu32 1
 opengl32/mod.rs::glGetString::index::s.strings[i] 3
+opengl32/mod.rs::glGetString::unwrap::STATE.lock().unwrap() 1
+opengl32/mod.rs::wglGetCurrentDC::unwrap::STATE.lock().unwrap() 1
 opengl32/pack.rs::pack::slice-api::.chunks_exact(src_row) 1  # readback packing: each chunk size is checked non-zero (row, pixel, size from a supported format/type; w >= 1) before chunking
 opengl32/pack.rs::pack::slice-api::.chunks_mut(pixel) 1  # readback packing: each chunk size is checked non-zero (row, pixel, size from a supported format/type; w >= 1) before chunking
 opengl32/pack.rs::pack::slice-api::.chunks_mut(row) 1  # readback packing: each chunk size is checked non-zero (row, pixel, size from a supported format/type; w >= 1) before chunking
 opengl32/pack.rs::pack::slice-api::.chunks_mut(size) 1  # readback packing: each chunk size is checked non-zero (row, pixel, size from a supported format/type; w >= 1) before chunking
 opengl32/remote.rs::Gl::call_bytes::arith::at+bytes.len().div_ceil(4) 1
 opengl32/remote.rs::Gl::call_bytes::arith::cmds.len()*4 1
+opengl32/remote.rs::Gl::handle::arith::self.handles.get()+1 1
 opengl32/remote.rs::Gl::handle::unwrap::NonZeroU32::new(h).unwrap() 1
+opengl32/remote.rs::Gl::read_pixels::index::BUSY[slot] 1
 opengl32/remote.rs::Gl::send::arith::cmds.len()*4 1
 opengl32/remote.rs::Gl::send::arith::frames+frameasu32 1
 opengl32/remote.rs::Gl::send::arith::total+bytesasu64 1
 opengl32/remote.rs::Gl::send::arith::total/100/1024 1
 opengl32/remote.rs::Gl::send::arith::waited+(host::host().time_ns()-start) 1
+opengl32/remote.rs::Gl::send::index::BUSY[slot] 1
+opengl32/remote.rs::Gl::send::index::BUSY[slot^1] 1
 opengl32/remote.rs::Gl::uniform_matrix_4_f32_slice::slice::v[..16] 1
 opengl32/render.rs::Renderer::bind::unwrap::gl.create_texture().unwrap() 1
 opengl32/render.rs::Renderer::bind_read::arith::h*k 1
@@ -2207,6 +2271,7 @@ opengl32/render.rs::Renderer::scissor::arith::height*k 1
 opengl32/render.rs::Renderer::scissor::arith::width*k 1
 opengl32/render.rs::Renderer::scissor::arith::x*k 1
 opengl32/render.rs::Renderer::scissor::arith::y*k 1
+opengl32/render.rs::Renderer::upload::unwrap::self.textures.get_mut(&name).unwrap() 1
 opengl32/render.rs::Renderer::viewport::arith::height*k 1
 opengl32/render.rs::Renderer::viewport::arith::width*k 1
 opengl32/render.rs::Renderer::viewport::arith::x*k 1
@@ -2704,6 +2769,8 @@ user32/input.rs::Input::set_buttons::index::self.mouse.buttons[index] 2
 user32/input.rs::Input::set_buttons::index::self.mouse.pressed[index] 1
 user32/input.rs::Input::set_key::index::self.async_pressed[vkeyasusize] 1
 user32/input.rs::Input::set_key::index::self.keys[vkeyasusize] 1
+user32/input.rs::Mouse::at::arith::(hasi32-1) 1
+user32/input.rs::Mouse::at::arith::(wasi32-1) 1
 user32/input.rs::Mouse::at_in::arith::(hasi32-1) 1
 user32/input.rs::Mouse::at_in::arith::(wasi32-1) 1
 user32/input.rs::Mouse::buttons_first::index::seen[i] 1  # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
@@ -2716,6 +2783,24 @@ user32/input.rs::vkey_scancode::arith::first+iasu8 1
 user32/input.rs::vkey_to_char::arith::(vkey-b'0') 1
 user32/input.rs::vkey_to_char::arith::b'0'+(vkey-0x60) 1
 user32/input.rs::vkey_to_char::index::b")!@#$%^&*("[(vkey-b'0')asusize] 1
+user32/message.rs::MessageQueue::cursor_to::arith::(4*w.max(h)asi32) 2
+user32/message.rs::MessageQueue::cursor_to::arith::(dx.abs().max(dy.abs())+*STEP-1)/*STEP 1
+user32/message.rs::MessageQueue::cursor_to::arith::(hasi32-1) 1
+user32/message.rs::MessageQueue::cursor_to::arith::(wasi32-1) 1
+user32/message.rs::MessageQueue::cursor_to::arith::x-fx 1
+user32/message.rs::MessageQueue::cursor_to::arith::x0+far 1
+user32/message.rs::MessageQueue::cursor_to::arith::x0-far 1
+user32/message.rs::MessageQueue::cursor_to::arith::x0-x 1
+user32/message.rs::MessageQueue::cursor_to::arith::y-fy 1
+user32/message.rs::MessageQueue::cursor_to::arith::y0+far 1
+user32/message.rs::MessageQueue::cursor_to::arith::y0-far 1
+user32/message.rs::MessageQueue::cursor_to::arith::y0-y 1
+user32/message.rs::MessageQueue::cursor_to::div::dx*i/n 1
+user32/message.rs::MessageQueue::cursor_to::div::dy*i/n 1
+user32/message.rs::MessageQueue::cursor_to::div::sx+dx*i/n 1
+user32/message.rs::MessageQueue::cursor_to::div::sy+dy*i/n 1
+user32/message.rs::MessageQueue::msg_from_message::explicit::unreachable!("convertedinenqueue_message") 1
+user32/message.rs::MessageQueue::msg_from_message::explicit::unreachable!() 1
 user32/message.rs::State::cursor_to::arith::(4*w.max(h)asi32) 2
 user32/message.rs::State::cursor_to::arith::(dx.abs().max(dy.abs())+*STEP-1)/*STEP 1
 user32/message.rs::State::cursor_to::arith::(hasi32-1) 1
@@ -2739,13 +2824,16 @@ user32/message.rs::dinput_reads::arith::left-=dinput_gain(v,k) 1  # cursor warp 
 user32/message.rs::dinput_reads::arith::v+1 1  # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
 user32/message.rs::dinput_reads::arith::v+=1 1  # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
 user32/message.rs::message_stamp_in::arith::(ns/1_000_000) 1
+user32/message.rs::peek_message::index::queue.messages[i] 1
 user32/message.rs::peek_message::index::st.message_queue.messages[i] 1
+user32/message.rs::peek_message::unwrap::queue.messages.remove(i).unwrap() 1
 user32/message.rs::peek_message::unwrap::st.message_queue.messages.remove(i).unwrap() 1
 user32/message.rs::run_pump_hooks::index::PUMP_HOOKS.lock().unwrap()[i] 1
 user32/message.rs::take_view_scroll::unwrap::VIEW_SCROLL.lock().unwrap() 1
 user32/misc.rs::KillTimer::unwrap::TIMERS.lock().unwrap() 1
 user32/misc.rs::SetTimer::unwrap::(1..).find(|i|!timers.iter().any(|t|t.hwnd==0&&t.id==*i)).unwrap() 1
 user32/misc.rs::SetTimer::unwrap::TIMERS.lock().unwrap() 1
+user32/misc.rs::now_ms::arith::(crate::idle::clock_ns()/1_000_000) 1
 user32/misc.rs::now_ms::arith::(ns/1_000_000) 1
 user32/rawinput.rs::GetRawInputBuffer::arith::(i+1)*4 1
 user32/rawinput.rs::GetRawInputBuffer::arith::i*4 1
@@ -2932,6 +3020,9 @@ webgpu/rec.rs::Rec::call_bytes::arith::c.len()*4 1  # OpenGL front end / WebGPU 
 webgpu/rec.rs::Rec::handle::arith::self.handles.get()+1 1  # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/rec.rs::Rec::read_ptr::arith::(r.len()-1) 1  # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/rec.rs::Rec::send::arith::self.words.get()+c.len()asu64 1  # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/rec.rs::Rec::send::index::BUSY[slot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/rec.rs::Rec::send::index::BUSY[slot^1] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
+webgpu/rec.rs::Rec::sync::index::BUSY[slot] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 webgpu/rec.rs::json_str::arith::s.len()+2 1  # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 winmm/mod.rs::state::unwrap::STATE.lock().unwrap() 1
 winmm/time.rs::timeGetDevCaps::arith::ptc+4 1

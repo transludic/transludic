@@ -1,0 +1,15 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 79F50000: builtin
+# user32: build_module Loaded L"C:\\windows\\system32\\user32.dll" at 7A630000: builtin
+the cursor: info 1 icon 0 hot 5,6 mask 32x64 colour 0
+CopyIcon: info 1 icon 0 hot 5,6 mask 32x64 colour 0
+CopyImage 0x0: a new handle
+CopyImage 0x0: info 1 icon 0 hot 5,6 mask 32x64 colour 0
+CopyImage as an icon: a new handle
+CopyImage LR_COPYDELETEORG: a new handle
+the original after LR_COPYDELETEORG: info 0 error 1402
+DestroyCursor: 1 error 0
+a destroyed cursor: info 0 error 1402
+CopyIcon of a destroyed cursor: NULL error 1402
+CopyImage of a destroyed cursor: NULL error 1402
+DestroyCursor again: 0

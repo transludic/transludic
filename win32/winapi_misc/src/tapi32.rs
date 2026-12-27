@@ -9,6 +9,8 @@
 use runtime::Context;
 
 const LINEERR_OPERATIONFAILED: u32 = 0x8000_0048;
+// include/tapi.h:89
+const LINEERR_INVALPOINTER: u32 = 0x8000_0035;
 
 /// lineInitialize: success with no lines. Wine's stub returns 0 and leaves both out-parameters
 /// as they were; here the device count is written as 0, so a program that reads it without
@@ -169,15 +171,17 @@ pub fn lineNegotiateAPIVersion(
     lpdwAPIVersion: u32,
     lpExtensionID: u32,
 ) -> u32 {
-    if lpdwAPIVersion != 0
-        && !crate::guest::write_user(
+    // A NULL or unwritable out pointer is LINEERR_INVALPOINTER (ticket 1259; this answer has not been
+    // compared with a Windows or Wine run).
+    if lpdwAPIVersion == 0
+        || !crate::guest::write_user(
             &mut ctx.memory,
             lpdwAPIVersion,
             &dwAPIHighVersion.to_le_bytes(),
         )
     {
         crate::guest::bad_pointer("lineNegotiateAPIVersion", lpdwAPIVersion);
-        return 0x8000_0035; // LINEERR_INVALPOINTER
+        return LINEERR_INVALPOINTER;
     }
     crate::faked::faked!(
         "tapi32",
@@ -322,3 +326,7 @@ mod wine_tests {
         assert_eq!(GetLastError(&mut ctx), 0xdeadbeef);
     }
 }
+
+#[cfg(test)]
+#[path = "tests_tapi32.rs"]
+mod tests_tapi32;

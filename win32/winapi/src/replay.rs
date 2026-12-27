@@ -73,9 +73,9 @@ const TOUCH_MAX: usize = 4096;
 
 // ------------------------------------------------------------------------------- the format
 
-/// The architectural state a corpus entry records (32-bit code: GPRs, EFLAGS, fs base, x87,
-/// MMX; xmm0-15 in builds with the x64 feature, else zeros).
-#[derive(Clone, Default, Debug, PartialEq)]
+/// The architectural state a corpus entry records (32-bit code: GPRs, EFLAGS, fs base, x87 in
+/// plain form, MMX; xmm0-15 in builds with the x64 feature, else zeros; MXCSR).
+#[derive(Clone, Debug, PartialEq)]
 pub struct State {
     /// eax ecx edx ebx esp ebp esi edi
     pub r: [u32; 8],
@@ -88,6 +88,24 @@ pub struct State {
     pub st: [u64; 8],
     pub mm: [u64; 8],
     pub xmm: [u128; 16],
+    pub mxcsr: u32,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            r: [0; 8],
+            eflags: 0,
+            fs_base: 0,
+            fpu_control: 0,
+            fpu_cc: 0,
+            st_top: 0,
+            st: [0; 8],
+            mm: [0; 8],
+            xmm: [0; 16],
+            mxcsr: 0x1f80,
+        }
+    }
 }
 
 pub const EAX: usize = 0;
@@ -166,6 +184,9 @@ fn write_state(out: &mut String, tag: &str, s: &State) {
     for v in s.xmm {
         let _ = write!(out, " {v:x}");
     }
+    if s.mxcsr != 0x1f80 {
+        let _ = write!(out, " mxcsr {:x}", s.mxcsr);
+    }
     out.push('\n');
 }
 
@@ -197,6 +218,12 @@ fn parse_state(words: &[&str]) -> Option<State> {
     expect(&mut it, "xmm")?;
     for v in s.xmm.iter_mut() {
         *v = num(&mut it)?;
+    }
+    if let Some(tag) = it.next() {
+        if tag != "mxcsr" {
+            return None;
+        }
+        s.mxcsr = num(&mut it)? as u32;
     }
     Some(s)
 }
@@ -463,7 +490,8 @@ pub fn median(v: &[u64]) -> u64 {
 
 // ------------------------------------------------------------------------------- state access
 
-fn state_of(ctx: &Context) -> State {
+fn state_of(ctx: &mut Context) -> State {
+    ctx.cpu.fpu.to_plain();
     let c = &ctx.cpu;
     let g = &c.regs;
     #[allow(unused_mut)]
@@ -484,6 +512,7 @@ fn state_of(ctx: &Context) -> State {
             c.mmx.mm0, c.mmx.mm1, c.mmx.mm2, c.mmx.mm3, c.mmx.mm4, c.mmx.mm5, c.mmx.mm6, c.mmx.mm7,
         ],
         xmm,
+        mxcsr: c.mxcsr,
     }
 }
 
@@ -493,10 +522,12 @@ fn set_state(ctx: &mut Context, s: &State) {
     [g.eax, g.ecx, g.edx, g.ebx, g.esp, g.ebp, g.esi, g.edi] = s.r;
     g.fs_base = s.fs_base;
     c.flags = runtime::Flags::from_bits_retain(s.eflags);
+    c.fpu.init();
     c.fpu.control = s.fpu_control;
     c.fpu.cc = s.fpu_cc;
     c.fpu.st_top = (s.st_top as usize).min(8);
     c.fpu.st = s.st.map(f64::from_bits);
+    c.mxcsr = s.mxcsr & runtime::MXCSR_MASK;
     let m = &mut c.mmx;
     [m.mm0, m.mm1, m.mm2, m.mm3, m.mm4, m.mm5, m.mm6, m.mm7] = s.mm;
     #[cfg(feature = "x64")]
@@ -1263,7 +1294,8 @@ fn capture_child(
             e.calls.len()
         );
     }
-    if let Some(why) = check(&e, &pre, ret2, &state_of(ctx), ctx.memory.bytes) {
+    let got = state_of(ctx);
+    if let Some(why) = check(&e, &pre, ret2, &got, ctx.memory.bytes) {
         return format!("drop verify mismatch: {why}");
     }
     // 3. Write it: the pages, then the entry under the first free number (create_new).
@@ -1494,7 +1526,8 @@ fn replay_child(
                 e.calls.len()
             );
         }
-        if let Some(why) = check(&e, &pre, ret, &state_of(ctx), ctx.memory.bytes) {
+        let got = state_of(ctx);
+        if let Some(why) = check(&e, &pre, ret, &got, ctx.memory.bytes) {
             return format!("{name} FAIL mismatch (run {rep}): {why}");
         }
         cy.push(c1);
@@ -1519,6 +1552,10 @@ fn replay_child(
 #[cfg(test)]
 #[path = "replay_e2e_tests.rs"]
 mod e2e_tests;
+
+#[cfg(test)]
+#[path = "replay_state_tests.rs"]
+mod tests_replay_state;
 
 #[cfg(test)]
 mod tests {

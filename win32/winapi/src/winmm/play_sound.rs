@@ -1,8 +1,29 @@
-//! PlaySound (Crysis imports it by this name): winmm.dll's PlaySoundA under a second name.
-// provenance-default: wine-informed (dlls/winmm/winmm.spec: PlaySound is PlaySoundA)
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// sndPlaySoundA, sndPlaySoundW follow Wine's dlls/winmm/playsound.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/winmm/playsound.c:
+//   Copyright 1993 Martin Ayotte
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
+//! PlaySound, ordinal 2 (PlaySoundA), and sndPlaySoundA/W.
+// provenance-default: wine-informed (dlls/winmm/winmm.spec, dlls/winmm/playsound.c)
 
 use crate::kernel32::HMODULE;
 use runtime::Context;
+
+/// Flags accepted by sndPlaySoundA/W before forwarding to PlaySoundA/W
+/// (SND_RESOURCE | SND_ALIAS_ID | SND_FILENAME | SND_ASYNC | SND_LOOP | SND_MEMORY |
+/// SND_NODEFAULT | SND_NOSTOP | SND_SYNC; notably masks out SND_PURGE).
+// Wine: dlls/winmm/playsound.c sndPlaySoundA, sndPlaySoundW
+const SND_PLAY_SOUND_MASK: u32 = 0x0004_0004 // SND_RESOURCE
+    | 0x0011_0000 // SND_ALIAS_ID
+    | 0x0002_0000 // SND_FILENAME
+    | 0x0000_0001 // SND_ASYNC
+    | 0x0000_0008 // SND_LOOP
+    | 0x0000_0004 // SND_MEMORY
+    | 0x0000_0002 // SND_NODEFAULT
+    | 0x0000_0010; // SND_NOSTOP
 
 /// PlaySound: PlaySoundA, so no sound plays here: stopping succeeds, an SND_ASYNC sound is
 /// TRUE unplayed and anything else FALSE, each reported as faked by PlaySoundA.
@@ -10,6 +31,29 @@ use runtime::Context;
 #[win32_derive::dllexport(nolock)]
 pub fn PlaySound(ctx: &mut Context, pszSound: u32, hmod: HMODULE, fdwSound: u32) -> bool {
     super::PlaySoundA(ctx, pszSound, hmod, fdwSound)
+}
+
+/// Ordinal 2: PlaySoundA exported by ordinal in winmm.dll.
+// Wine: dlls/winmm/winmm.spec "2 stdcall -noname PlaySoundA(ptr long long)"
+#[win32_derive::dllexport]
+pub fn ordinal2(ctx: &mut Context, pszSound: u32, hmod: HMODULE, fdwSound: u32) -> bool {
+    super::PlaySoundA(ctx, pszSound, hmod, fdwSound)
+}
+
+/// sndPlaySoundA: masks flags to the sndPlaySound subset and forwards to PlaySoundA(pszSound, 0, flags).
+// Wine: dlls/winmm/playsound.c sndPlaySoundA
+// provenance: wine-port dlls/winmm/playsound.c sndPlaySoundA (LGPL-2.1-or-later)
+#[win32_derive::dllexport]
+pub fn sndPlaySoundA(ctx: &mut Context, pszSound: u32, fuSound: u32) -> bool {
+    super::PlaySoundA(ctx, pszSound, 0, fuSound & SND_PLAY_SOUND_MASK)
+}
+
+/// sndPlaySoundW: masks flags to the sndPlaySound subset and forwards to PlaySoundW(pszSound, 0, flags).
+// Wine: dlls/winmm/playsound.c sndPlaySoundW
+// provenance: wine-port dlls/winmm/playsound.c sndPlaySoundW (LGPL-2.1-or-later)
+#[win32_derive::dllexport]
+pub fn sndPlaySoundW(ctx: &mut Context, pszSound: u32, fuSound: u32) -> bool {
+    super::PlaySoundW(ctx, pszSound, 0, fuSound & SND_PLAY_SOUND_MASK)
 }
 
 #[cfg(test)]

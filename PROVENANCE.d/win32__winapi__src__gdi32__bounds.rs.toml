@@ -1,0 +1,12 @@
+# win32/winapi/src/gdi32/bounds.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/gdi32/bounds.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["pen_device_width", "pen_bounds_inflate", "line_bounds"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/win32u/dibdrv/graphics.c add_pen_lines_bounds", "wine-12.0-rc1 dlls/win32u/dibdrv/objects.c get_pen_device_width"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "Wide-pen bounds width/inflation helpers follow Wine dibdrv; the rest of the file is wine-informed"

@@ -17,6 +17,7 @@ use iced_x86::{FlowControl, Mnemonic};
 
 use super::CodeGen;
 use super::func::{self, Func, Partition};
+use crate::layout::Layout;
 use crate::{Block, IP, front, ir, llvm, write_if_changed};
 
 /// Rust-mode-only environment variables that are refused aloud so recipes or scripts cannot
@@ -207,42 +208,67 @@ pub(super) fn flat_addresses(
     }
 }
 
-/// Whether the PE module imports an API that can change memory page protections or resolve
-/// one dynamically. Without any of these (in a standalone non-SMC 32-bit EXE), read-only PE
-/// sections cannot become writable at run time.
-fn may_virtual_protect(m: &crate::WindowsModule) -> bool {
-    m.imports.iter().any(|imp| {
-        let f = imp.func.as_str();
-        [
-            "VirtualProtect",
-            "VirtualProtectEx",
-            "NtProtectVirtualMemory",
-            "ZwProtectVirtualMemory",
-            "GetProcAddress",
-            "LoadLibraryA",
-            "LoadLibraryW",
-            "LoadLibraryExA",
-            "LoadLibraryExW",
-            "LdrGetProcedureAddress",
-            "LdrLoadDll",
-        ]
+/// Whether an import (`dll`, `func`) can change memory page protections, write across
+/// read-only mappings, or resolve an API dynamically. Imports by ordinal of `kernel32` or
+/// `ntdll` count too since their ordinal may be `VirtualProtect` or `WriteProcessMemory`.
+fn import_may_virtual_protect(dll: &str, func: &str) -> bool {
+    let stem = dll.rsplit_once('.').map_or(dll, |(s, _)| s);
+    let is_ordinal = func
+        .strip_prefix("ordinal")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    if is_ordinal && (stem.eq_ignore_ascii_case("kernel32") || stem.eq_ignore_ascii_case("ntdll")) {
+        return true;
+    }
+    [
+        "VirtualProtect",
+        "VirtualProtectEx",
+        "NtProtectVirtualMemory",
+        "ZwProtectVirtualMemory",
+        "WriteProcessMemory",
+        "NtWriteVirtualMemory",
+        "ZwWriteVirtualMemory",
+        "GetProcAddress",
+        "LoadLibraryA",
+        "LoadLibraryW",
+        "LoadLibraryExA",
+        "LoadLibraryExW",
+        "LdrGetProcedureAddress",
+        "LdrLoadDll",
+    ]
+    .iter()
+    .any(|api| func.eq_ignore_ascii_case(api))
+}
+
+/// Whether this PE module or any module in the layout imports an API that can change memory
+/// page protections, write read-only memory, or resolve one dynamically. Without any of these
+/// (in a non-SMC 32-bit EXE), read-only PE sections cannot be modified at run time.
+fn may_virtual_protect(m: &crate::WindowsModule, layout: Option<&Layout>) -> bool {
+    m.imports
         .iter()
-        .any(|api| f.eq_ignore_ascii_case(api))
-    })
+        .any(|imp| import_may_virtual_protect(&imp.dll, &imp.func))
+        || layout.is_some_and(|l| {
+            l.modules.iter().any(|lm| {
+                lm.imports
+                    .iter()
+                    .any(|(dll, func)| import_may_virtual_protect(dll, func))
+            })
+        })
 }
 
 /// Provably immutable guest address ranges of a 32-bit Windows EXE (non-writable mapped PE
 /// sections minus headers, relocations, writable/SMC ranges, and IAT slots). Empty for DOS,
-/// 64-bit, DLL, SMC, or images that import protection-changing / dynamic-lookup APIs.
+/// 64-bit, DLL, SMC, or programs where any module imports protection-changing, cross-write,
+/// dynamic-lookup, or kernel32/ntdll ordinal APIs.
 pub(super) fn readonly_ranges(
     module: &crate::Module,
     mappings: &[runtime::Mapping],
     smc: bool,
+    layout: Option<&Layout>,
 ) -> Vec<std::ops::Range<u32>> {
     let crate::Module::Windows(m) = module else {
         return Vec::new();
     };
-    if m.flat_dos || m.bits != 32 || m.is_dll || smc || may_virtual_protect(m) {
+    if m.flat_dos || m.bits != 32 || m.is_dll || smc || may_virtual_protect(m, layout) {
         return Vec::new();
     }
     let img_end = m.image_base.saturating_add(m.image_size);
@@ -1222,6 +1248,22 @@ impl CodeGen<'_> {
             }
             None => formed,
         };
+        let formed = match &self.ir_af_flags {
+            Some((af_entry, af_ret)) => {
+                let owner = part.split.get(&f.entry).copied().unwrap_or(f.entry);
+                let returns_af = af_ret.contains(&f.entry) || af_ret.contains(&owner);
+                let mut af_reads: HashSet<u32> = af_entry.iter().copied().collect();
+                // For a split chunk with an unresolved indirect jump, keep AF live across it if
+                // any sibling chunk reads AF at entry.
+                if let Some((sib_blocks, _)) = &siblings
+                    && sib_blocks.keys().any(|pc| af_entry.contains(pc))
+                {
+                    af_reads.extend(&unknown_jumps);
+                }
+                formed.with_af_reads(af_reads, returns_af)
+            }
+            None => formed,
+        };
         let formed = match siblings {
             Some((blocks, whole)) => formed.with_chunks(blocks, whole),
             None => formed,
@@ -1464,7 +1506,8 @@ impl CodeGen<'_> {
             )
         };
         let smc = self.layout.as_ref().is_some_and(|(l, i)| l.modules[*i].smc);
-        plan.ro_ranges = readonly_ranges(self.module, self.mem.mappings.vec(), smc);
+        let layout = self.layout.map(|(l, _)| l);
+        plan.ro_ranges = readonly_ranges(self.module, self.mem.mappings.vec(), smc, layout);
         plan.depths = Some(&ir.depths);
         plan.wasm = target == Some(super::Target::Wasm);
         let tso_setting = parse_tso(std::env::var("TC_TSO").ok().as_deref());
@@ -1696,21 +1739,21 @@ impl CodeGen<'_> {
                 (!iat_fns.is_empty()).then(|| format!("tcir_iat_{first_pc:x}"))
             };
             if !bodies.is_empty() {
-                llvm::tcir_enter_table(
+                first_ll = llvm::tcir_enter_table(
                     &crate::calls::X86_64,
                     &table_sym,
                     &bodies,
                     iat_table_sym.as_deref(),
-                    &mut first_ll,
+                    &first_ll,
                     folded,
                 );
                 if let Some((_, ref arm_name, mut arm_ll)) = first_arm64.take() {
-                    llvm::tcir_enter_table(
+                    arm_ll = llvm::tcir_enter_table(
                         &crate::calls::ARM64,
                         &table_sym,
                         &bodies,
                         iat_table_sym.as_deref(),
-                        &mut arm_ll,
+                        &arm_ll,
                         folded,
                     );
                     write_if_changed(&format!("{dir}/{arm_name}"), arm_ll.as_bytes())?;
@@ -2291,25 +2334,27 @@ mod tests {
             ..Default::default()
         };
         // Clean 32-bit EXE: .text + .rdata minus the 4-byte IAT slot at 0x403100.
-        let ro = readonly_ranges(&crate::Module::Windows(base_mod()), &mappings, false);
+        let ro = readonly_ranges(&crate::Module::Windows(base_mod()), &mappings, false, None);
         assert_eq!(ro, vec![0x40_1000..0x40_3100, 0x40_3104..0x40_4000]);
 
         // SMC, DLL, flat DOS, 64-bit, or VirtualProtect/GetProcAddress imports all disable it.
-        assert!(readonly_ranges(&crate::Module::Windows(base_mod()), &mappings, true).is_empty());
+        assert!(
+            readonly_ranges(&crate::Module::Windows(base_mod()), &mappings, true, None).is_empty()
+        );
         let mut dll = base_mod();
         dll.is_dll = true;
-        assert!(readonly_ranges(&crate::Module::Windows(dll), &mappings, false).is_empty());
+        assert!(readonly_ranges(&crate::Module::Windows(dll), &mappings, false, None).is_empty());
         let mut fdos = base_mod();
         fdos.flat_dos = true;
-        assert!(readonly_ranges(&crate::Module::Windows(fdos), &mappings, false).is_empty());
+        assert!(readonly_ranges(&crate::Module::Windows(fdos), &mappings, false, None).is_empty());
         let mut m64 = base_mod();
         m64.bits = 64;
-        assert!(readonly_ranges(&crate::Module::Windows(m64), &mappings, false).is_empty());
+        assert!(readonly_ranges(&crate::Module::Windows(m64), &mappings, false, None).is_empty());
         for api in ["VirtualProtect", "GetProcAddress", "LoadLibraryA"] {
             let mut m = base_mod();
             m.imports.push(imp(api, 0x40_3104));
             assert!(
-                readonly_ranges(&crate::Module::Windows(m), &mappings, false).is_empty(),
+                readonly_ranges(&crate::Module::Windows(m), &mappings, false, None).is_empty(),
                 "{api} must disable readonly_ranges"
             );
         }

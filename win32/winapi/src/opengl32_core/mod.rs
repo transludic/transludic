@@ -13,6 +13,7 @@
 
 mod glsl;
 mod state;
+mod texels;
 
 use crate::Context;
 use crate::opengl32::render::Renderer;
@@ -230,12 +231,17 @@ pub const EXPORTS: &[&str] = &[
 thread_local! {
     static CORE: RefCell<Option<Core>> = const { RefCell::new(None) };
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
-    static SWAP_INTERVAL: Cell<i32> = const { Cell::new(1) };
 }
 
 /// Whether a core-profile context is current: opengl32's shared GL 1.1 entry points hand over.
 pub fn active() -> bool {
     ACTIVE.get()
+}
+
+/// Whether a texture of the internal format `ifmt` gets its levels here (state::no_format says it
+/// when not).
+pub(crate) fn has_format(ifmt: u32) -> bool {
+    state::es_format(state::sized(ifmt)).is_some()
 }
 
 /// Run `f` on the core state and the renderer.
@@ -443,7 +449,108 @@ fn wgl_extensions(ctx: &mut Context) -> u32 {
     ADDR.get()
 }
 
-/// One pixel format (gdi32's): RGBA8, depth 24, stencil 8, double-buffered.
+/// Query one `WGL_ARB_pixel_format` attribute for a `pixelformat::FormatInfo`.
+/// Wine: dlls/opengl32/wgl.c wglGetPixelFormatAttribivARB.
+fn pixel_format_attrib(info: &crate::opengl32::pixelformat::FormatInfo, attr: u32) -> Option<i32> {
+    const PFD_DOUBLEBUFFER: u32 = 0x1;
+    const PFD_STEREO: u32 = 0x2;
+    const PFD_DRAW_TO_WINDOW: u32 = 0x4;
+    const PFD_DRAW_TO_BITMAP: u32 = 0x8;
+    const PFD_SUPPORT_GDI: u32 = 0x10;
+    const PFD_SUPPORT_OPENGL: u32 = 0x20;
+    Some(match attr {
+        0x2000 => crate::opengl32::pixelformat::format_count() as i32, // WGL_NUMBER_PIXEL_FORMATS_ARB
+        0x2001 => i32::from(info.flags & PFD_DRAW_TO_WINDOW != 0),     // WGL_DRAW_TO_WINDOW_ARB
+        0x2002 => i32::from(info.flags & PFD_DRAW_TO_BITMAP != 0),     // WGL_DRAW_TO_BITMAP_ARB
+        0x2003 => 0x2027,     // WGL_ACCELERATION_ARB: WGL_FULL_ACCELERATION_ARB
+        0x2004..=0x2006 => 0, // NEED_PALETTE, NEED_SYSTEM_PALETTE, SWAP_LAYER_BUFFERS
+        0x2007 => 0x2028,     // WGL_SWAP_METHOD_ARB: WGL_SWAP_EXCHANGE_ARB
+        0x2008..=0x200e => 0, // OVERLAYS, UNDERLAYS, TRANSPARENT, SHARE_*
+        0x200f => i32::from(info.flags & PFD_SUPPORT_GDI != 0), // WGL_SUPPORT_GDI_ARB
+        0x2010 => i32::from(info.flags & PFD_SUPPORT_OPENGL != 0), // WGL_SUPPORT_OPENGL_ARB
+        0x2011 => i32::from(info.flags & PFD_DOUBLEBUFFER != 0), // WGL_DOUBLE_BUFFER_ARB
+        0x2012 => i32::from(info.flags & PFD_STEREO != 0), // WGL_STEREO_ARB
+        0x2013 => 0x202b,     // WGL_PIXEL_TYPE_ARB: WGL_TYPE_RGBA_ARB
+        0x2014 => i32::from(info.color), // WGL_COLOR_BITS_ARB
+        0x2015 => 8,          // WGL_RED_BITS_ARB
+        0x2016 => 16,         // WGL_RED_SHIFT_ARB
+        0x2017 => 8,          // WGL_GREEN_BITS_ARB
+        0x2018 => 8,          // WGL_GREEN_SHIFT_ARB
+        0x2019 => 8,          // WGL_BLUE_BITS_ARB
+        0x201a => 0,          // WGL_BLUE_SHIFT_ARB
+        0x201b => i32::from(info.alpha), // WGL_ALPHA_BITS_ARB
+        0x201c => 24,         // WGL_ALPHA_SHIFT_ARB
+        0x201d..=0x2021 => 0, // WGL_ACCUM_*_BITS_ARB
+        0x2022 => i32::from(info.depth), // WGL_DEPTH_BITS_ARB
+        0x2023 => i32::from(info.stencil), // WGL_STENCIL_BITS_ARB
+        0x2024 => 0,          // WGL_AUX_BUFFERS_ARB
+        0x202d => 0,          // WGL_DRAW_TO_PBUFFER_ARB (no pbuffers)
+        0x202e..=0x2030 => 0, // WGL_MAX_PBUFFER_PIXELS/WIDTH/HEIGHT_ARB
+        0x2037..=0x203b => 0, // WGL_TRANSPARENT_RED/GREEN/BLUE/ALPHA/INDEX_VALUE_ARB
+        0x2041 | 0x2042 => 0, // WGL_SAMPLE_BUFFERS_ARB, WGL_SAMPLES_ARB
+        0x2070 | 0x2071 => 0, // WGL_BIND_TO_TEXTURE_RGB/RGBA_ARB
+        0x20a0 | 0x20a1 => 0, // WGL_BIND_TO_TEXTURE_RECTANGLE_RGB/RGBA_NV
+        0x20a9 => 0,          // WGL_FRAMEBUFFER_SRGB_CAPABLE_ARB
+        0x20b0 => 0,          // WGL_FLOAT_COMPONENTS_NV
+        _ => return None,
+    })
+}
+
+/// Match one pixel format against a list of `WGL_ARB_pixel_format` `(attr, val)` requirements.
+/// Spec: WGL_ARB_pixel_format; Wine: dlls/opengl32/wgl.c wglChoosePixelFormatARB.
+fn pixel_format_matches(
+    info: &crate::opengl32::pixelformat::FormatInfo,
+    reqs: &[(u32, i32)],
+) -> bool {
+    const WGL_SWAP_EXCHANGE_ARB: i32 = 0x2028;
+    const WGL_SWAP_UNDEFINED_ARB: i32 = 0x202a;
+    for &(k, v) in reqs {
+        let Some(actual) = pixel_format_attrib(info, k) else {
+            return false;
+        };
+        let ok = match k {
+            // Exact boolean attributes.
+            0x2001
+            | 0x2002
+            | 0x2004..=0x2006
+            | 0x200a
+            | 0x200f..=0x2012
+            | 0x202d
+            | 0x2070
+            | 0x2071
+            | 0x20a0
+            | 0x20a1
+            | 0x20a9
+            | 0x20b0 => (v != 0) == (actual != 0),
+            // Swap method: EXCHANGE also satisfies UNDEFINED; COPY (0x2029) does not match.
+            0x2007 => v == WGL_SWAP_EXCHANGE_ARB || v == WGL_SWAP_UNDEFINED_ARB,
+            // Exact enum attributes (acceleration, pixel type).
+            0x2003 | 0x2013 => v == actual,
+            // Minimum-bit / count attributes.
+            0x2008
+            | 0x2009
+            | 0x2014
+            | 0x2015
+            | 0x2017
+            | 0x2019
+            | 0x201b
+            | 0x201d..=0x2024
+            | 0x202e..=0x2030
+            | 0x2041
+            | 0x2042 => actual >= v,
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Filter `opengl32::pixelformat::FORMATS` by the requested `WGL_ARB_pixel_format` attributes,
+/// ordered by ascending depth/stencil per WGL_ARB_pixel_format (Wine: tests/opengl.c:4997, 5021, 5042).
+// Wine: dlls/opengl32/wgl.c wglChoosePixelFormatARB
+// provenance: wine-informed dlls/opengl32/wgl.c wglChoosePixelFormatARB
 #[win32_derive::dllexport]
 pub fn wglChoosePixelFormatARB(
     ctx: &mut Context,
@@ -454,15 +561,65 @@ pub fn wglChoosePixelFormatARB(
     formats: u32,
     count: u32,
 ) -> bool {
-    if max > 0 && formats != 0 {
-        ctx.memory.write::<u32>(formats, 1);
+    if count == 0 {
+        return false;
     }
-    if count != 0 {
-        ctx.memory.write::<u32>(count, (max > 0) as u32);
+    let mut reqs: Vec<(u32, i32)> = Vec::new();
+    if iattribs != 0 {
+        for i in 0..256u32 {
+            let p = iattribs.wrapping_add(i.wrapping_mul(8));
+            let k = ctx.memory.read::<u32>(p);
+            if k == 0 {
+                break;
+            }
+            let v = ctx.memory.read::<i32>(p.wrapping_add(4));
+            reqs.push((k, v));
+        }
     }
+    if fattribs != 0 {
+        for i in 0..256u32 {
+            let p = fattribs.wrapping_add(i.wrapping_mul(8));
+            let k = ctx.memory.read::<f32>(p);
+            if k == 0.0 || !k.is_finite() {
+                break;
+            }
+            let v = ctx.memory.read::<f32>(p.wrapping_add(4));
+            reqs.push((k as u32, v as i32));
+        }
+    }
+    // Wine: dlls/opengl32/wgl.c:2106-2112: unknown attributes return FALSE and leave the
+    // last error unchanged (0xC007000D belongs to wglGetPixelFormatAttribivARB; Y11).
+    if let Some(sample) = crate::opengl32::pixelformat::format_info(1)
+        && reqs
+            .iter()
+            .any(|&(k, _)| pixel_format_attrib(&sample, k).is_none())
+    {
+        return false;
+    }
+    let total = crate::opengl32::pixelformat::format_count();
+    let mut matched: Vec<crate::opengl32::pixelformat::FormatInfo> = (1..=total)
+        .filter_map(|i| crate::opengl32::pixelformat::format_info(i as i32))
+        .filter(|info| pixel_format_matches(info, &reqs))
+        .collect();
+    // WGL_ARB_pixel_format ordering: smaller depth/stencil first (Wine tests/opengl.c:4997).
+    matched.sort_by_key(|f| (f.depth, f.stencil, f.index));
+    let out_len = if formats != 0 {
+        matched.len().min(max as usize)
+    } else {
+        matched.len()
+    };
+    if formats != 0 {
+        for (i, f) in matched.iter().take(out_len).enumerate() {
+            let dst = formats.wrapping_add((i as u32).wrapping_mul(4));
+            ctx.memory.write::<i32>(dst, f.index);
+        }
+    }
+    ctx.memory.write::<u32>(count, out_len as u32);
     true
 }
 
+// Wine: dlls/opengl32/wgl.c wglGetPixelFormatAttribivARB
+// provenance: wine-informed dlls/opengl32/wgl.c wglGetPixelFormatAttribivARB
 #[win32_derive::dllexport]
 pub fn wglGetPixelFormatAttribivARB(
     ctx: &mut Context,
@@ -473,37 +630,48 @@ pub fn wglGetPixelFormatAttribivARB(
     attribs: u32,
     values: u32,
 ) -> bool {
+    if n > 0 && (attribs == 0 || values == 0) {
+        return false;
+    }
+    const ERROR_INVALID_DATA: u32 = 0xC007_000D; // Wine: dlls/opengl32/wgl.c:2179
+    let info = crate::opengl32::pixelformat::format_info(format);
     for i in 0..n {
-        let v = match ctx.memory.read::<u32>(attribs + 4 * i) {
-            0x2000 => 1,                            // NUMBER_PIXEL_FORMATS
-            0x2001 | 0x2010 | 0x2011 => 1,          // DRAW_TO_WINDOW, SUPPORT_OPENGL, DOUBLE_BUFFER
-            0x2003 => 0x2027,                       // ACCELERATION: FULL
-            0x2013 => 0x202b,                       // PIXEL_TYPE: RGBA
-            0x2014 => 32,                           // COLOR_BITS
-            0x2015 | 0x2017 | 0x2019 | 0x201b => 8, // RED, GREEN, BLUE, ALPHA bits
-            0x2016 => 16,                           // RED_SHIFT
-            0x2018 => 8,                            // GREEN_SHIFT
-            0x201c => 24,                           // ALPHA_SHIFT
-            0x2022 => 24,                           // DEPTH_BITS
-            0x2023 => 8,                            // STENCIL_BITS
-            0x2007 => 0x2028,                       // SWAP_METHOD: EXCHANGE
-            _ => 0,
+        let attr = ctx
+            .memory
+            .read::<u32>(attribs.wrapping_add(i.wrapping_mul(4)));
+        let v = if attr == 0x2000 {
+            crate::opengl32::pixelformat::format_count() as i32
+        } else {
+            let Some(ref info) = info else {
+                crate::kernel32::set_last_error(ERROR_INVALID_DATA);
+                return false;
+            };
+            let Some(val) = pixel_format_attrib(info, attr) else {
+                crate::kernel32::set_last_error(ERROR_INVALID_DATA);
+                return false;
+            };
+            val
         };
-        ctx.memory.write::<u32>(values + 4 * i, v);
+        ctx.memory
+            .write::<i32>(values.wrapping_add(i.wrapping_mul(4)), v);
     }
     true
 }
 
+// Wine: dlls/win32u/opengl.c win32u_wglSwapIntervalEXT;
+// dlls/win32u/window.c (win->swap_interval starts at 1; negative intervals are stored as-is).
 #[win32_derive::dllexport]
 pub fn wglSwapIntervalEXT(_ctx: &mut Context, interval: i32) -> bool {
-    // Frames are paced by the page (and natively not at all): kept for the query.
-    SWAP_INTERVAL.set(interval);
+    // On the web frames are paced by the page; natively SwapBuffers paces to the display's
+    // refresh rate (when known) or THESEUS_MAX_FPS via pace::before_present: kept for the query.
+    crate::pace::set_wgl_swap_interval(interval);
     true
 }
 
+// Wine: dlls/win32u/opengl.c win32u_wglGetSwapIntervalEXT.
 #[win32_derive::dllexport]
 pub fn wglGetSwapIntervalEXT(_ctx: &mut Context) -> i32 {
-    SWAP_INTERVAL.get()
+    crate::pace::wgl_swap_interval()
 }
 
 /// wglGetProcAddress (opengl32): this module's entry points, which `dynamic opengl32_core`
@@ -726,6 +894,20 @@ pub mod shared {
         });
     }
 
+    /// `pixel_store`'s unpack state for two dimensions, the alignment first. (The core front has
+    /// no GL_UNPACK_SWAP_BYTES.)
+    pub fn unpack_store() -> (u32, crate::opengl32::unpack::Store) {
+        let [align, row_length, skip_rows, skip_pixels, ..] =
+            with(|c, _| c.unpack).map(|v| v.max(0) as u32);
+        let store = crate::opengl32::unpack::Store {
+            swap_bytes: false,
+            row_length,
+            skip_rows,
+            skip_pixels,
+        };
+        (align.max(1), store)
+    }
+
     pub fn draw_arrays(ctx: &Context, mode: u32, first: i32, count: i32, instances: i32) {
         with(|c, r| {
             if c.prepare(ctx, r) {
@@ -823,7 +1005,7 @@ pub mod shared {
                 return;
             };
             let Some((f, t, _, _)) = state::es_format(ifmt) else {
-                return warn_once(format!("texture format {ifmt:#x} not in WebGL2"));
+                return state::no_format(ifmt);
             };
             if level == 0 {
                 state::note_texture_size(w, h);
@@ -3216,3 +3398,8 @@ pub fn glPushDebugGroup(_ctx: &mut Context, source: u32, id: u32, length: i32, m
 
 #[win32_derive::dllexport]
 pub fn glPopDebugGroup(_ctx: &mut Context) {}
+
+#[cfg(test)]
+mod tests_choose_pixel_format;
+#[cfg(test)]
+mod tests_mipmap_formats;

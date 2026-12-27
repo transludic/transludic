@@ -5,9 +5,12 @@
 // (what Microsoft documents of HeapAlloc); a new heap over a range hands out the same first
 // block as the new heap before it over that range did.
 
-use super::{Heap, by_handle, shell_at};
-use crate::test_util::in_own_process;
+use super::{Guard, Heap, by_handle, shell_at};
+use crate::Ptr;
+use crate::kernel32::*;
+use crate::test_util::{context_with, in_own_process};
 use runtime::Memory;
+use std::sync::Mutex;
 
 const MEMORY: usize = 0x60_0000;
 const A: u32 = 0x2_0000;
@@ -155,8 +158,82 @@ fn a_second_lock_by_its_holder_fails_loudly() {
     );
 }
 
-/// A panic while a heap's lock is held (a half-written free list or header) stops later calls on
-/// that heap, as it stops later kernel32 calls under the state lock (review heap-2977 M3).
+/// The error lines logged in this (own-process) test.
+static ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct Errors;
+
+impl log::Log for Errors {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+    fn log(&self, r: &log::Record) {
+        if r.level() == log::Level::Error {
+            errors().push(r.args().to_string());
+        }
+    }
+    fn flush(&self) {}
+}
+
+fn errors() -> std::sync::MutexGuard<'static, Vec<String>> {
+    ERRORS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+const PROCESS_HEAP: u32 = 0x20_0000;
+/// Guest memory of the tests' own, for the structures the calls fill.
+const SCRATCH: u32 = 0x10_0000;
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_NOACCESS: u32 = 998;
+/// A last error no call sets.
+const UNTOUCHED: u32 = 0xdead_beef;
+
+/// kernel32 with a process heap and room for HeapCreate's, and the error lines collected.
+fn process() -> runtime::Context {
+    const SIZE: usize = 0x800_0000;
+    let ctx = context_with(SIZE);
+    assert!(log::set_logger(&Errors).is_ok());
+    log::set_max_level(log::LevelFilter::Error);
+    init_state(0x40_0000, 0..0);
+    let mut m = mappings();
+    m.set_limit(SIZE);
+    assert!(m.reserve_at("null".into(), 0, 0x1_0000));
+    assert!(m.reserve_at("scratch".into(), SCRATCH, 0x1_0000));
+    assert!(m.reserve_at("heap".into(), PROCESS_HEAP, 0x4_0000));
+    drop(m);
+    lock().process_heap = Heap::new(PROCESS_HEAP, 0x4_0000);
+    ctx
+}
+
+/// A panic in the middle of an update of the heap: its lists are left borrowed for good, so
+/// anything that looks at one of them afterwards, to read or to write, panics too.
+fn damage(heap: Guard) {
+    let update = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        std::mem::forget(heap.freelist.borrow_mut());
+        std::mem::forget(heap.segments.borrow_mut());
+        std::mem::forget(heap.big.borrow_mut());
+        std::mem::forget(heap.padded.borrow_mut());
+        panic!("in the middle of an update");
+    }));
+    assert!(update.is_err());
+}
+
+/// `call`'s result and the last error it leaves (UNTOUCHED: it set none).
+fn outcome<T>(call: impl FnOnce() -> T) -> (T, u32) {
+    set_last_error(UNTOUCHED);
+    let result = call();
+    (result, last_error())
+}
+
+/// After a panic under a heap's lock (its free list or a header may be half written) every call
+/// on that heap fails the way Microsoft documents it to fail, none panics, and nothing reads or
+/// writes the heap. Other heaps work on, the damaged one can be destroyed, and a heap made after
+/// it, in the same shell, works. It is logged once.
+// Expected results: Microsoft's documentation of each function's failure (NULL, FALSE, -1; a
+// HeapWalk that fails is not one that reached the end, ERROR_NO_MORE_ITEMS). The last errors are
+// the ones these functions already leave for a full heap (HeapAlloc), a stray pointer
+// (HeapFree, HeapSize) and a handle that is no heap (the others); HeapValidate sets none.
 #[test]
 fn a_panic_under_a_heaps_lock_stops_its_later_calls() {
     in_own_process(
@@ -165,21 +242,247 @@ fn a_panic_under_a_heaps_lock_stops_its_later_calls() {
             "::a_panic_under_a_heaps_lock_stops_its_later_calls"
         ),
         || {
-            let heap = Heap::new(A, 0x1_0000);
-            let mut mem = memory();
-            assert_ne!(heap.alloc(&mut mem, 16), 0);
-            let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _held = heap.lock();
-                panic!("in the middle of an update");
-            }));
-            assert!(poisoned.is_err());
-            let later = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                heap.alloc(&mut memory(), 16)
-            }));
-            assert!(
-                later.is_err(),
-                "a heap call went on after a panic under its lock"
+            let mut ctx = process();
+            let ctx = &mut ctx;
+            let none = HEAP_FLAGS::empty();
+            let heap = HeapCreate(ctx, 0, 0, 0);
+            let other = HeapCreate(ctx, 0, 0, 0);
+            let p = HeapAlloc(ctx, heap, none, 100);
+            let padded = HeapAlloc(ctx, heap, HEAP_FLAGS::ADD_USER_INFO, 24);
+            let mut o = HeapAlloc(ctx, other, none, 100);
+            assert!(p != 0 && padded != 0 && o != 0);
+            assert!(vprot::query(heap).is_some());
+            fill(&mut ctx.memory, p, 100, 0x5a);
+            assert!(HeapLock(ctx, heap));
+            damage(by_handle(heap).unwrap());
+            let bytes = |ctx: &runtime::Context| {
+                crate::guest::bytes(&ctx.memory, heap, 0x1_0000).map(<[u8]>::to_vec)
+            };
+            let before = bytes(ctx);
+
+            // (First, while this thread still has the program's HeapLock: another one's call fails
+            // instead of waiting for it.)
+            let memory = ctx.memory.unsafe_clone();
+            let thread = std::thread::spawn(move || {
+                let mut ctx = context_with(0x1_0000);
+                ctx.memory = memory;
+                ctx.thread_id = 7;
+                HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 16)
+            });
+            assert!(matches!(thread.join(), Ok(0)));
+            let bad_handle = (false, ERROR_INVALID_HANDLE);
+            assert_eq!(outcome(|| HeapUnlock(ctx, heap)), bad_handle);
+            assert_eq!(outcome(|| HeapLock(ctx, heap)), bad_handle);
+
+            // Twice: the first call on the heap and any later one.
+            for _ in 0..2 {
+                for flags in [
+                    none,
+                    HEAP_FLAGS::NO_SERIALIZE,
+                    HEAP_FLAGS::ZERO_MEMORY,
+                    HEAP_FLAGS::ADD_USER_INFO,
+                    HEAP_FLAGS::GENERATE_EXCEPTIONS,
+                ] {
+                    for size in [0, 16, 100, 0x8_0000, 48 << 20, u32::MAX] {
+                        assert_eq!(
+                            outcome(|| HeapAlloc(ctx, heap, flags, size)),
+                            (0, ERROR_NOT_ENOUGH_MEMORY),
+                            "HeapAlloc({size:#x})"
+                        );
+                    }
+                }
+                for flags in [
+                    none,
+                    HEAP_FLAGS::REALLOC_IN_PLACE_ONLY,
+                    HEAP_FLAGS::GENERATE_EXCEPTIONS,
+                ] {
+                    for (block, size) in [(p, 0), (p, 50), (p, 100), (p, 5000), (padded, 4000)] {
+                        assert_eq!(
+                            outcome(|| HeapReAlloc(ctx, heap, flags, Ptr::new(block), size)),
+                            (0, ERROR_NOT_ENOUGH_MEMORY),
+                            "HeapReAlloc({block:#x}, {size})"
+                        );
+                    }
+                }
+                for block in [p, padded] {
+                    assert_eq!(
+                        outcome(|| HeapFree(ctx, heap, 0, Ptr::new(block))),
+                        (false, ERROR_INVALID_PARAMETER)
+                    );
+                    assert_eq!(
+                        outcome(|| HeapSize(ctx, heap, 0, Ptr::new(block))),
+                        (u32::MAX, ERROR_INVALID_PARAMETER)
+                    );
+                }
+                for block in [0, p, padded] {
+                    assert_eq!(
+                        outcome(|| HeapValidate(ctx, heap, 0, block)),
+                        (false, UNTOUCHED)
+                    );
+                }
+                assert_eq!(outcome(|| HeapCompact(ctx, heap, 0)).0, 0);
+                // HeapWalk from the start and from the block, HeapSummary, HeapCompatibility-
+                // Information; ntdll's walk and user info.
+                for data in [0, p] {
+                    ctx.memory.write::<u32>(SCRATCH, data);
+                    ctx.memory.write::<u32>(SCRATCH + 8, 0x0004_0000);
+                    assert_eq!(outcome(|| HeapWalk(ctx, heap, SCRATCH)), bad_handle);
+                    assert_eq!(
+                        crate::ntdll::RtlWalkHeap(ctx, heap, SCRATCH),
+                        0xc000_0008 // STATUS_INVALID_HANDLE
+                    );
+                    assert_eq!(ctx.memory.read::<u32>(SCRATCH), data);
+                }
+                ctx.memory.write::<u32>(SCRATCH, 20);
+                assert_eq!(outcome(|| HeapSummary(ctx, heap, 0, SCRATCH)), bad_handle);
+                assert_eq!(
+                    outcome(|| HeapQueryInformation(ctx, heap, 0, SCRATCH, 4, 0)),
+                    (false, ERROR_NOACCESS)
+                );
+                ctx.memory.write::<u32>(SCRATCH, 2);
+                assert_eq!(
+                    outcome(|| HeapSetInformation(ctx, heap, 0, SCRATCH, 4)),
+                    bad_handle
+                );
+                let (value, flags) = (SCRATCH + 16, SCRATCH + 20);
+                assert!(!crate::ntdll::RtlGetUserInfoHeap(
+                    ctx, heap, 0, padded, value, flags
+                ));
+                assert!(!crate::ntdll::RtlSetUserValueHeap(ctx, heap, 0, padded, 9));
+                assert!(!crate::ntdll::RtlSetUserFlagsHeap(
+                    ctx, heap, 0, padded, 0, 0x200
+                ));
+                // memstat's numbers: no memory.
+                let stat = crate::hooks::heaps().into_iter().find(|h| h.addr == heap);
+                let stat = stat.expect("the heap is still listed");
+                assert_eq!(stat.stats, (0, 0, 0));
+                assert!(stat.segments.is_empty() && stat.big_ranges.is_empty());
+                assert_eq!(GetProcessHeaps(ctx, 0, 0), 3);
+
+                // The other heap.
+                fill(&mut ctx.memory, o, 100, 0xa5);
+                let q = HeapReAlloc(ctx, other, none, Ptr::new(o), 5000);
+                assert_eq!(HeapSize(ctx, other, 0, Ptr::new(q)), 5000);
+                let r = HeapReAlloc(ctx, other, none, Ptr::new(q), 100);
+                assert_eq!(r, q);
+                assert!(filled(&ctx.memory, r, 100, 0xa5));
+                assert!(HeapValidate(ctx, other, 0, r) && HeapValidate(ctx, other, 0, 0));
+                assert!(HeapFree(ctx, other, 0, Ptr::new(r)));
+                o = HeapAlloc(ctx, other, none, 100);
+                assert_eq!(HeapSize(ctx, other, 0, Ptr::new(o)), 100);
+            }
+            // Nothing wrote to the damaged heap's memory.
+            assert!(filled(&ctx.memory, p, 100, 0x5a));
+            assert!(bytes(ctx) == before);
+            assert_eq!(errors().len(), 1, "{:?}", *errors());
+
+            // Destroyed, it is no heap any more, and its shell serves the next one.
+            let shell = std::ptr::from_ref(shell_at(heap).unwrap());
+            assert!(HeapDestroy(ctx, heap));
+            assert!(vprot::query(heap).is_none());
+            assert!(by_handle(heap).is_none());
+            assert_eq!(
+                outcome(|| HeapAlloc(ctx, heap, none, 16)),
+                (0, ERROR_INVALID_HANDLE)
             );
+            assert_eq!(outcome(|| HeapDestroy(ctx, heap)), bad_handle);
+            let next = HeapCreate(ctx, 0, 0, 0);
+            let n = HeapAlloc(ctx, next, HEAP_FLAGS::ZERO_MEMORY, 100);
+            assert_ne!(n, 0);
+            assert!(std::ptr::eq(shell, shell_at(next).unwrap()));
+            assert_eq!(HeapSize(ctx, next, 0, Ptr::new(n)), 100);
+            assert!(HeapValidate(ctx, next, 0, 0));
+            assert!(HeapFree(ctx, next, 0, Ptr::new(n)));
+            assert!(HeapDestroy(ctx, next) && HeapDestroy(ctx, other));
+            assert_eq!(errors().len(), 1, "{:?}", *errors());
+        },
+    );
+}
+
+/// The process heap damaged the same way: the Global and Local functions, which keep their
+/// blocks there, fail as Microsoft documents (NULL; GlobalFree the handle it was given;
+/// GlobalSize 0), the blocks' bytes stay readable, and a heap HeapCreate made works.
+#[test]
+fn a_panic_under_the_process_heaps_lock_stops_the_global_functions() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::a_panic_under_the_process_heaps_lock_stops_the_global_functions"
+        ),
+        || {
+            let mut ctx = process();
+            let ctx = &mut ctx;
+            let (fixed, moveable) = (GMEM::empty(), GMEM::MOVEABLE);
+            let f = GlobalAlloc(ctx, fixed, 100);
+            let m = GlobalAlloc(ctx, moveable, 100);
+            assert!(f != 0 && m != 0);
+            let block = GlobalLock(ctx, m);
+            fill(&mut ctx.memory, block, 100, 0x5a);
+            assert!(!GlobalUnlock(ctx, m));
+            let process = GetProcessHeap(ctx);
+            assert_eq!(HeapSize(ctx, process, 0, Ptr::new(f)), 100);
+            damage(by_handle(process).unwrap());
+
+            let full = (0, ERROR_NOT_ENOUGH_MEMORY);
+            for _ in 0..2 {
+                assert_eq!(
+                    outcome(|| HeapAlloc(ctx, process, HEAP_FLAGS::empty(), 8)),
+                    full
+                );
+                assert_eq!(outcome(|| GlobalAlloc(ctx, fixed, 8)), full);
+                assert_eq!(outcome(|| GlobalAlloc(ctx, moveable, 8)), full);
+                assert_eq!(
+                    outcome(|| GlobalReAlloc(ctx, f, 200, fixed)),
+                    (0, ERROR_INVALID_HANDLE)
+                );
+                for size in [0, 50, 200] {
+                    assert_eq!(outcome(|| GlobalReAlloc(ctx, m, size, moveable)), full);
+                }
+                for h in [f, m] {
+                    assert_eq!(
+                        outcome(|| GlobalFree(ctx, Ptr::new(h))),
+                        (h, ERROR_INVALID_HANDLE)
+                    );
+                    assert_eq!(GlobalSize(ctx, h), 0);
+                }
+                assert_eq!(outcome(|| GlobalHandle(ctx, f)), (0, ERROR_INVALID_HANDLE));
+                assert_eq!(GlobalLock(ctx, m), block);
+                assert!(filled(&ctx.memory, block, 100, 0x5a));
+                assert!(!GlobalUnlock(ctx, m));
+            }
+            // What the DLLs' own code calls.
+            assert_eq!(lock().process_heap.try_alloc(&mut ctx.memory, 8), None);
+            lock().process_heap.free(&mut ctx.memory, f);
+            assert_eq!(errors().len(), 1, "{:?}", *errors());
+
+            let heap = HeapCreate(ctx, 0, 0, 0);
+            assert_ne!(HeapAlloc(ctx, heap, HEAP_FLAGS::empty(), 100), 0);
+        },
+    );
+}
+
+/// A damaged heap that is dropped without a call on it since (dsound's or winmm's private one):
+/// its lists aren't looked at, and the heap that gets its shell works.
+#[test]
+fn a_damaged_heap_is_dropped_unread() {
+    in_own_process(
+        concat!(module_path!(), "::a_damaged_heap_is_dropped_unread"),
+        || {
+            let mut mem = memory();
+            let heap = Heap::new(A, 0x1_0000);
+            let first = heap.alloc(&mut mem, 16);
+            damage(heap.registered());
+            let shell = heap.shell;
+            drop(heap);
+            assert!(by_handle(A).is_none());
+            let next = Heap::new(A, 0x1_0000);
+            assert!(std::ptr::eq(shell, next.shell));
+            assert!(!next.is_refused());
+            assert_eq!(next.alloc(&mut mem, 16), first);
+
+            damage(next.lock());
+            assert!(next.is_refused() && next.destroy().is_empty());
+            assert_eq!(Heap::new(A, 0x1_0000).alloc(&mut mem, 16), first);
         },
     );
 }

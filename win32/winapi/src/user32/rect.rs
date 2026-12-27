@@ -155,3 +155,25 @@ pub fn SubtractRect(
     }
     true
 }
+
+/// Wine: dlls/user32/uitools.c InvertRect: inverts the pixels inside `lprc` via PatBlt(DSTINVERT).
+#[win32_derive::dllexport]
+pub fn InvertRect(ctx: &mut Context, hDC: crate::gdi32::HDC, lprc: Ptr<RECT>) -> bool {
+    const DSTINVERT: u32 = 0x0055_0009;
+    if lprc.addr == 0 {
+        return false;
+    }
+    let Some(r) = lprc.read(&ctx.memory) else {
+        crate::guest::bad_pointer("InvertRect", lprc.addr);
+        return false;
+    };
+    crate::gdi32::PatBlt(
+        ctx,
+        hDC,
+        r.left,
+        r.top,
+        r.right.wrapping_sub(r.left),
+        r.bottom.wrapping_sub(r.top),
+        DSTINVERT,
+    )
+}

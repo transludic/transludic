@@ -269,6 +269,11 @@ impl Rec {
         host::host().wait_gl(self.busy.flag(slot));
         let _ = slot;
     }
+
+    #[cfg(test)]
+    pub fn recorded(&self) -> Vec<u32> {
+        self.cmds.borrow().clone()
+    }
 }
 
 /// JSON string escaping for labels and shader text.

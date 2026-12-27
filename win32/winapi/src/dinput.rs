@@ -980,6 +980,11 @@ pub mod IDirectInputDevice {
         _pvRef: u32,
         _dwFlags: u32,
     ) -> u32 {
+        // (Here, not left to dllexport's wrapper: dinput8.rs's EnumObjects calls this directly.)
+        crate::faked::faked!(
+            "dinput",
+            "IDirectInputDevice::EnumObjects: calls back for no object, so the program finds no axis, button or key on the device"
+        );
         DI_OK
     }
 

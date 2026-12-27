@@ -754,7 +754,7 @@ impl Fe<'_> {
                 let d = self.read(i, 0, 1, None);
                 if self.const_of(d) == Some(0) {
                     let (bad, y) = (self.c(1), self.c(0));
-                    let state = self.state(TRACKED);
+                    let state = self.state(TRACKED, false);
                     self.emit(Op::DivError {
                         bad,
                         y,
@@ -793,7 +793,7 @@ impl Fe<'_> {
                 } else {
                     // Patched AAM base (#2982): check for 0 -> INT 0 (#3157), else divide.
                     let bad = self.emit(Op::Eqz(d));
-                    let state = self.state(TRACKED);
+                    let state = self.state(TRACKED, false);
                     self.emit(Op::DivError {
                         bad,
                         y: d,
@@ -896,7 +896,7 @@ impl Fe<'_> {
                 return;
             }
             let t = self.c(pc);
-            let x = self.exit_reading(TRACKED, EXIT_NEXT, at, n, t, frame, 0);
+            let x = self.exit_reading(TRACKED, false, EXIT_NEXT, at, n, t, frame, 0);
             self.emit(Op::Br(Target::Out(x)));
             return;
         };
@@ -947,7 +947,7 @@ impl Fe<'_> {
                     let sel_v = self.c(sel);
                     self.set_sreg(Register::CS, sel_v);
                     let target = self.c((sel << 4) + off);
-                    let x = self.exit_reading(TRACKED, EXIT_JUMP, at, n, target, frame, 0);
+                    let x = self.exit_reading(TRACKED, false, EXIT_JUMP, at, n, target, frame, 0);
                     self.emit(Op::Br(Target::Out(x)));
                 }
                 _ => {
@@ -962,14 +962,14 @@ impl Fe<'_> {
                         let vec = self.read(i, 0, 1, None);
                         let next16 = self.c(i.next_ip16() as u32);
                         let dst = self.call_dos(INT, vec, next16);
-                        let x = self.exit_reading(TRACKED, EXIT_JUMP, at, n, dst, frame, 0);
+                        let x = self.exit_reading(TRACKED, false, EXIT_JUMP, at, n, dst, frame, 0);
                         self.emit(Op::Br(Target::Out(x)));
                     }
                     Mnemonic::Int3 => {
                         let vec = self.c(3);
                         let next16 = self.c(i.next_ip16() as u32);
                         let dst = self.call_dos(INT, vec, next16);
-                        let x = self.exit_reading(TRACKED, EXIT_JUMP, at, n, dst, frame, 0);
+                        let x = self.exit_reading(TRACKED, false, EXIT_JUMP, at, n, dst, frame, 0);
                         self.emit(Op::Br(Target::Out(x)));
                     }
                     Mnemonic::Into => {
@@ -980,7 +980,7 @@ impl Fe<'_> {
                         let vec = self.c(4);
                         let next16 = self.c(i.next_ip16() as u32);
                         let dst = self.call_dos(INT, vec, next16);
-                        let x = self.exit_reading(TRACKED, EXIT_JUMP, at, n, dst, frame, 0);
+                        let x = self.exit_reading(TRACKED, false, EXIT_JUMP, at, n, dst, frame, 0);
                         self.emit(Op::Br(Target::Out(x)));
                     }
                     _ if matches!(i.code(), Code::Jmp_m1616 | Code::Jmp_m1632) => {
@@ -993,7 +993,8 @@ impl Fe<'_> {
                         self.set_sreg(Register::CS, sel);
                         let base = self.binc(Bin::Shl, sel, 4);
                         let target = self.bin(Bin::Add, base, off16);
-                        let x = self.exit_reading(TRACKED, EXIT_JUMP, at, n, target, frame, 0);
+                        let x =
+                            self.exit_reading(TRACKED, false, EXIT_JUMP, at, n, target, frame, 0);
                         self.emit(Op::Br(Target::Out(x)));
                     }
                     _ => {
@@ -1016,7 +1017,8 @@ impl Fe<'_> {
                             let tg = self.target(pc, frame, EXIT_JUMP, at, n);
                             self.emit(Op::BrIf(same, tg));
                         }
-                        let x = self.exit_reading(TRACKED, EXIT_JUMP, at, n, target, frame, 0);
+                        let x =
+                            self.exit_reading(TRACKED, false, EXIT_JUMP, at, n, target, frame, 0);
                         self.emit(Op::Br(Target::Out(x)));
                     }
                 }
@@ -1042,7 +1044,8 @@ impl Fe<'_> {
                         let sel_v = self.c(sel);
                         self.set_sreg(Register::CS, sel_v);
                         let target = self.c((sel << 4) + off);
-                        let x = self.exit_reading(TRACKED, EXIT_JUMP, at, n, target, frame, 0);
+                        let x =
+                            self.exit_reading(TRACKED, false, EXIT_JUMP, at, n, target, frame, 0);
                         self.emit(Op::Br(Target::Out(x)));
                     }
                     OpKind::NearBranch16 | OpKind::NearBranch32 => {
@@ -1054,7 +1057,8 @@ impl Fe<'_> {
                         let ret_ip = self.c(i.next_ip16() as u32);
                         self.real_push(sz, ret_ip);
                         let target = self.c(self.f.near_of(i));
-                        let x = self.exit_reading(TRACKED, EXIT_JUMP, at, n, target, frame, 0);
+                        let x =
+                            self.exit_reading(TRACKED, false, EXIT_JUMP, at, n, target, frame, 0);
                         self.emit(Op::Br(Target::Out(x)));
                     }
                     _ if matches!(i.code(), Code::Call_m1616 | Code::Call_m1632) => {
@@ -1071,7 +1075,8 @@ impl Fe<'_> {
                         self.set_sreg(Register::CS, sel);
                         let base = self.binc(Bin::Shl, sel, 4);
                         let target = self.bin(Bin::Add, base, off16);
-                        let x = self.exit_reading(TRACKED, EXIT_JUMP, at, n, target, frame, 0);
+                        let x =
+                            self.exit_reading(TRACKED, false, EXIT_JUMP, at, n, target, frame, 0);
                         self.emit(Op::Br(Target::Out(x)));
                     }
                     _ => {
@@ -1089,7 +1094,8 @@ impl Fe<'_> {
                         let cs = self.get_sreg(Register::CS);
                         let base = self.binc(Bin::Shl, cs, 4);
                         let target = self.bin(Bin::Add, base, off16);
-                        let x = self.exit_reading(TRACKED, EXIT_JUMP, at, n, target, frame, 0);
+                        let x =
+                            self.exit_reading(TRACKED, false, EXIT_JUMP, at, n, target, frame, 0);
                         self.emit(Op::Br(Target::Out(x)));
                     }
                 }
@@ -1162,7 +1168,7 @@ impl Fe<'_> {
                     }
                     _ => unreachable!("real End::Ret code {:?}", i.code()),
                 };
-                let x = self.exit_reading(TRACKED, EXIT_RET, at, n, target, frame, 0);
+                let x = self.exit_reading(TRACKED, false, EXIT_RET, at, n, target, frame, 0);
                 self.emit(Op::Br(Target::Out(x)));
             }
             End::Rep => {

@@ -94,18 +94,27 @@ fn normalize_module_name(name: &str) -> String {
 }
 
 impl Exports {
-    /// The module of that name (lowercase, without ".dll"), added if there is none.
-    fn module(&mut self, name: std::borrow::Cow<'static, str>) -> &mut Module {
-        let index = self.modules.iter().position(|m| m.name == name);
-        let index = index.unwrap_or_else(|| {
-            self.modules.push(Module {
-                name,
-                table: None,
-                added: Vec::new(),
-            });
-            self.modules.len() - 1
-        });
-        &mut self.modules[index]
+    /// Change the module of that name (lowercase, without ".dll"), added if there is none.
+    fn with_module(
+        &mut self,
+        name: std::borrow::Cow<'static, str>,
+        change: impl FnOnce(&mut Module),
+    ) {
+        if let Some(module) = self.modules.iter_mut().find(|m| m.name == name) {
+            return change(module);
+        }
+        let mut module = Module {
+            name,
+            table: None,
+            added: Vec::new(),
+        };
+        change(&mut module);
+        self.modules.push(module);
+    }
+
+    /// The handle of the module at `index`.
+    fn handle_of(index: usize) -> Option<HMODULE> {
+        MODULE_HANDLE_BASE.checked_add(u32::try_from(index).ok()?)
     }
 
     fn by_handle(&self, hmodule: HMODULE) -> Option<&Module> {
@@ -117,18 +126,18 @@ impl Exports {
 impl DLLs for Exports {
     fn add_exports(&mut self, tables: &'static [ModuleExports]) {
         for t in tables {
-            self.module(t.dll.into()).table = Some(*t);
+            self.with_module(t.dll.into(), |m| m.table = Some(*t));
         }
     }
 
     fn register_export(&mut self, dll: &str, func: &str, addr: u32) {
-        self.module(normalize_module_name(dll).into())
-            .added
-            .push((func.to_string(), addr));
+        self.with_module(normalize_module_name(dll).into(), |m| {
+            m.added.push((func.to_string(), addr))
+        });
     }
 
     fn register_module(&mut self, dll: &str) {
-        self.module(normalize_module_name(dll).into());
+        self.with_module(normalize_module_name(dll).into(), |_| {});
     }
 
     fn load_library(&mut self, filename: &str) -> HMODULE {
@@ -141,7 +150,7 @@ impl DLLs for Exports {
     fn module_handle(&self, name: &str) -> Option<HMODULE> {
         let name = normalize_module_name(name);
         let index = self.modules.iter().position(|module| module.name == name)?;
-        Some(MODULE_HANDLE_BASE + index as u32)
+        Self::handle_of(index)
     }
 
     fn module_name(&self, hmodule: HMODULE) -> Option<String> {
@@ -150,7 +159,7 @@ impl DLLs for Exports {
 
     fn module_of_address(&self, addr: u32) -> Option<HMODULE> {
         let index = self.modules.iter().position(|m| m.has_address(addr))?;
-        Some(MODULE_HANDLE_BASE + index as u32)
+        Self::handle_of(index)
     }
 
     fn get_proc_address(&mut self, hmodule: HMODULE, proc_name: &str) -> u32 {

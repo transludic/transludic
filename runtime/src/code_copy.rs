@@ -54,44 +54,86 @@ static COPIES: Mutex<Copies> = Mutex::new(Copies {
     missed: BTreeMap::new(),
 });
 
+/// One run of consecutive blocks belonging to the same code-map function (plus any `dropped`
+/// non-entry rows immediately following it).
+struct Run {
+    start: u32,
+    last: u32,
+    upper: u32,
+    keep: bool,
+    blocks_start: u32,
+    blocks_end: u32,
+}
+
 /// The translated functions as address ranges: each run of the table's blocks that belong to one
-/// function, from its first block to where the next run starts. The last block's own end isn't
-/// known here, so a run with no neighbour ends with the page its last block starts in. A block
-/// without an entry (interp.rs `dropped`) names no function: it is part of the run before it,
-/// and starts none. A run may so take in another function's block where two functions'
-/// blocks meet; never too few bytes, which would take a copy changed behind them for whole.
+/// function, from its first block to where the next run starts (clamped at search time to the
+/// last block's own end). A block without an entry (interp.rs `dropped`) names no function: it is
+/// part of the run before it, and starts none. `IR_FLAGS_KEEP` rows (middle entries, split chunks)
+/// start their own runs unless they share a function id with the run before them, and are joined
+/// onto the preceding run at search time only when that run's code actually reaches them.
 struct Runs {
     /// The function table the runs describe (a program has one).
     table: usize,
-    runs: Box<[(u32, u32)]>,
+    runs: Box<[Run]>,
+    /// Every block row in the table: `(addr, is_dropped)`, grouped by run.
+    blocks: Box<[(u32, bool)]>,
 }
 
 static RUNS: OnceLock<Runs> = OnceLock::new();
 
-fn runs_of(funcs: CodeMap<FuncFn>) -> Box<[(u32, u32)]> {
-    // (first block, last block, function id)
-    let mut runs: Vec<(u32, u32, usize)> = Vec::new();
+fn build_runs(funcs: CodeMap<FuncFn>) -> Runs {
+    // (first block, last block, function id, keep, blocks_start, blocks_end)
+    let mut raw: Vec<(u32, u32, usize, bool, u32, u32)> = Vec::new();
+    let mut blocks: Vec<(u32, bool)> = Vec::new();
     for (addr, f) in funcs.iter_entries() {
-        let cont = crate::interp::is_only_dropped_row(f)
-            || matches!(
-                f,
-                crate::codemap::FuncEntry::Ir {
-                    flags: crate::codemap::IR_FLAGS_KEEP,
-                    ..
-                }
-            );
-        match runs.last_mut() {
-            Some((_, last, g)) if cont || *g == f.id() => *last = addr,
-            _ if cont => {}
-            _ => runs.push((addr, addr, f.id())),
+        let dropped = crate::interp::is_only_dropped_row(f);
+        let keep = matches!(
+            f,
+            crate::codemap::FuncEntry::Ir {
+                flags: crate::codemap::IR_FLAGS_KEEP,
+                ..
+            }
+        );
+        match raw.last_mut() {
+            Some((_, last, g, _, _, blocks_end)) if dropped || *g == f.id() => {
+                blocks.push((addr, dropped));
+                *last = addr;
+                *blocks_end = blocks.len() as u32;
+            }
+            _ if dropped => {}
+            _ => {
+                let blocks_start = blocks.len() as u32;
+                blocks.push((addr, dropped));
+                raw.push((addr, addr, f.id(), keep, blocks_start, blocks.len() as u32));
+            }
         }
     }
-    let end = |i: usize| {
-        let page_end = (runs[i].1 | 0xfff).saturating_add(1);
-        runs.get(i + 1)
-            .map_or(page_end, |next| next.0.min(page_end))
-    };
-    (0..runs.len()).map(|i| (runs[i].0, end(i))).collect()
+    let runs = (0..raw.len())
+        .map(|i| {
+            let (start, last, _, keep, blocks_start, blocks_end) = raw[i];
+            let page_end = (last | 0xfff).saturating_add(1);
+            let upper = raw.get(i + 1).map_or(page_end, |next| next.0.min(page_end));
+            Run {
+                start,
+                last,
+                upper,
+                keep,
+                blocks_start,
+                blocks_end,
+            }
+        })
+        .collect();
+    Runs {
+        table: funcs.id(),
+        runs,
+        blocks: blocks.into_boxed_slice(),
+    }
+}
+
+#[cfg(test)]
+fn runs_of(funcs: CodeMap<FuncFn>) -> Box<[(u32, u32)]> {
+    let table = build_runs(funcs);
+    table.runs.iter().map(|r| (r.start, r.upper)).collect()
 }
 
 /// The bytes of a function's range that are its code: without the padding after it (int3, nop
@@ -188,6 +230,14 @@ impl Context {
         self.funcs.on_page(addr)
     }
 
+    fn code_bits(&self) -> u32 {
+        match (self.cpu.long_mode(), self.cpu.real_mode) {
+            (true, _) => 64,
+            (_, true) => 16,
+            _ => 32,
+        }
+    }
+
     /// `own_code` of the function whose range is [start, end). Decoded each time a whole copy is
     /// found: that is rare, and costs little beside the search.
     fn own_len(&self, start: u32, end: u32) -> Option<u32> {
@@ -197,63 +247,190 @@ impl Context {
             .take_while(|a| *a < end)
             .map(|a| a - start)
             .collect();
-        let bits = match (self.cpu.long_mode(), self.cpu.real_mode) {
-            (true, _) => 64,
-            (_, true) => 16,
-            _ => 32,
-        };
-        own_code(self.code_at(start, end - start), &blocks, bits)
+        own_code(self.code_at(start, end - start), &blocks, self.code_bits())
     }
 
-    /// The function whose code is at `pc`: every run of the table is compared with the bytes
-    /// there. A copy must match a function whole, and no other function may begin with as many
-    /// of the bytes at `pc` (a longer function that begins like a shorter one, or two alike).
-    /// And it must do the same at `pc` as where it is (`own_code`).
+    /// Whether the decoded code of `blocks` in `[start, end)` falls through or branches into the
+    /// immediately following `[end, next_end)` `IR_FLAGS_KEEP` run (same function's middle entry
+    /// or split chunk).
+    fn reaches_next(&self, start: u32, blocks: &[(u32, bool)], end: u32, next_end: u32) -> bool {
+        use iced_x86::{Decoder, DecoderOptions, FlowControl};
+        let bits = self.code_bits();
+        let range = self.code_at(start, end.saturating_sub(start));
+        let end_off = u64::from(end.saturating_sub(start));
+        let next_end_off = u64::from(next_end.saturating_sub(start));
+        for (k, &(block, _)) in blocks.iter().enumerate() {
+            let mut at = u64::from(block.saturating_sub(start));
+            let stop = blocks
+                .get(k + 1)
+                .map_or(end_off, |&(b, _)| u64::from(b.saturating_sub(start)));
+            let mut fell_through = true;
+            while at < stop {
+                let Some(code) = range.get(at as usize..) else {
+                    fell_through = false;
+                    break;
+                };
+                let i = Decoder::with_ip(bits, code, at, DecoderOptions::NONE).decode();
+                if i.is_invalid() || i.code() == iced_x86::Code::Int3 {
+                    fell_through = false;
+                    break;
+                }
+                let next = at + i.len() as u64;
+                let near = i.near_branch_target();
+                match i.flow_control() {
+                    FlowControl::Next | FlowControl::IndirectCall | FlowControl::Exception => {
+                        if i.code() == iced_x86::Code::Ud2 {
+                            fell_through = false;
+                            break;
+                        }
+                    }
+                    FlowControl::Interrupt => {}
+                    FlowControl::Return | FlowControl::IndirectBranch => {
+                        fell_through = false;
+                        break;
+                    }
+                    FlowControl::UnconditionalBranch => {
+                        if !i.is_jmp_far() && near >= end_off && near < next_end_off {
+                            return true;
+                        }
+                        fell_through = false;
+                        break;
+                    }
+                    FlowControl::ConditionalBranch => {
+                        if near >= end_off && near < next_end_off {
+                            return true;
+                        }
+                    }
+                    FlowControl::Call => {
+                        if !i.is_call_far() && near >= end_off && near < next_end_off {
+                            return true;
+                        }
+                    }
+                    FlowControl::XbeginXabortXend => {
+                        fell_through = false;
+                        break;
+                    }
+                }
+                at = next;
+            }
+            if fell_through && at >= end_off {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The end of the last block starting at `last_block` (at most `upper`): stops at the end of a
+    /// non-fallthrough terminator (`ret`, `jmp`, indirect `jmp`, `ud2`) or before `int3` / invalid
+    /// bytes, so trailing data or untranslated code before the next run or page end isn't taken as
+    /// part of the function.
+    fn last_block_end(&self, last_block: u32, upper: u32) -> u32 {
+        use iced_x86::{Decoder, DecoderOptions, FlowControl};
+        let bits = self.code_bits();
+        let code = self.code_at(last_block, upper.saturating_sub(last_block));
+        let mut at = 0usize;
+        while at < code.len() {
+            let i = Decoder::with_ip(bits, &code[at..], at as u64, DecoderOptions::NONE).decode();
+            if i.is_invalid() || i.code() == iced_x86::Code::Int3 {
+                break;
+            }
+            at += i.len();
+            if matches!(
+                i.flow_control(),
+                FlowControl::Return
+                    | FlowControl::UnconditionalBranch
+                    | FlowControl::IndirectBranch
+            ) || i.code() == iced_x86::Code::Ud2
+            {
+                break;
+            }
+        }
+        last_block.saturating_add(at as u32)
+    }
+
+    /// The function or inner block whose code is at `pc`: every block start of the table is
+    /// compared with the bytes there. A copy must match a function/block whole, and no other may
+    /// begin with as many of the bytes at `pc` (a longer function that begins like a shorter one,
+    /// or two alike). And it must do the same at `pc` as where it is (`own_code`). Any match of
+    /// `PROBE` or more bytes (even on a tie) is `Found::Like`, so copied code runs in the
+    /// interpreter instead of failing as unknown.
     fn search(&self, pc: u32) -> Found {
-        let cached = RUNS.get_or_init(|| Runs {
-            table: self.funcs.id(),
-            runs: runs_of(self.funcs),
-        });
+        let cached = RUNS.get_or_init(|| build_runs(self.funcs));
         let own;
-        let runs = if cached.table == self.funcs.id() {
-            &cached.runs
+        let table = if cached.table == self.funcs.id() {
+            cached
         } else {
             // (Another table than the program's first: tests.)
-            own = runs_of(self.funcs);
+            own = build_runs(self.funcs);
             &own
         };
         let Some(&first) = self.code_at(pc, 1).first() else {
             return Found::Nothing;
         };
-        // The longest common beginning: its length, the function, the end of its range, whether
-        // that is all of the function, and how many functions share it.
-        let mut best = (0usize, (0u32, 0u32), 0u32, false);
-        let mut ties = 0;
-        for &(start, end) in runs.iter() {
-            let range = self.code_at(start, end - start);
-            if range.first() != Some(&first) {
+        // The longest common beginning: its length, the block and end of its range, code length,
+        // whether that is all of the block/function, whether the block is dropped, and how many
+        // share it.
+        let mut best = (0usize, (0u32, 0u32), 0u32, false, false);
+        let mut ties = 0usize;
+        for (i, run) in table.runs.iter().enumerate() {
+            let blocks = &table.blocks[run.blocks_start as usize..run.blocks_end as usize];
+            if !blocks
+                .iter()
+                .any(|&(b, _)| self.code_at(b, 1).first() == Some(&first))
+            {
                 continue;
             }
-            let code = code_of(range);
-            if code.is_empty() {
-                continue;
+            let mut last_block = run.last;
+            let mut upper = run.upper;
+            let mut j = i + 1;
+            while let Some(next) = table.runs.get(j) {
+                if !next.keep || next.start != upper {
+                    break;
+                }
+                let cur_blocks =
+                    &table.blocks[run.blocks_start as usize..table.runs[j - 1].blocks_end as usize];
+                if !self.reaches_next(run.start, cur_blocks, upper, next.upper) {
+                    break;
+                }
+                last_block = next.last;
+                upper = next.upper;
+                j += 1;
             }
-            let here = self.code_at(pc, code.len() as u32);
-            let same = code.iter().zip(here).take_while(|(a, b)| a == b).count();
-            if same > best.0 {
-                best = (same, (start, end), code.len() as u32, same == code.len());
-                ties = 1;
-            } else if same == best.0 {
-                ties += 1;
-                // Of two that match as far, the whole one is named.
-                if same == code.len() && !best.3 {
-                    best = (same, (start, end), code.len() as u32, true);
+            let end = self.last_block_end(last_block, upper);
+            for &(b, is_dropped) in blocks {
+                let range = self.code_at(b, end.saturating_sub(b));
+                if range.first() != Some(&first) {
+                    continue;
+                }
+                let code = code_of(range);
+                if code.is_empty() {
+                    continue;
+                }
+                let here = self.code_at(pc, code.len() as u32);
+                let same = code.iter().zip(here).take_while(|(a, b)| a == b).count();
+                if same > best.0 {
+                    best = (
+                        same,
+                        (b, end),
+                        code.len() as u32,
+                        same == code.len(),
+                        is_dropped,
+                    );
+                    ties = 1;
+                } else if same == best.0 {
+                    ties += 1;
+                    // Of two that match as far, the whole one is named.
+                    if same == code.len() && !best.3 {
+                        best = (same, (b, end), code.len() as u32, true, is_dropped);
+                    } else if !best.3 {
+                        best.2 = best.2.max(code.len() as u32);
+                    }
                 }
             }
         }
-        let (same, (src, end), len, whole) = best;
+        let (same, (src, end), len, whole, is_dropped) = best;
         match (whole, ties) {
-            (true, 1) => match self.own_len(src, end) {
+            (true, 1) if !is_dropped => match self.own_len(src, end) {
                 // (Its last instruction may end in bytes that `code_of` took for padding.)
                 Some(own) if self.code_at(src, own) == self.code_at(pc, own) => Found::Copy {
                     src,
@@ -262,7 +439,7 @@ impl Context {
                 _ => Found::Like { src, len },
             },
             (true, _) => Found::Like { src, len },
-            (false, 1) if same >= PROBE => Found::Like { src, len },
+            (false, _) if same >= PROBE => Found::Like { src, len },
             _ => Found::Nothing,
         }
     }
@@ -326,6 +503,10 @@ impl Context {
         None
     }
 }
+
+#[cfg(test)]
+#[path = "tests_perf_fix1_code_copy.rs"]
+mod tests_perf_fix1_code_copy;
 
 #[cfg(test)]
 mod tests {

@@ -7,8 +7,10 @@
 use runtime::Context;
 
 const XUSER_MAX_COUNT: u32 = 4;
+const XUSER_INDEX_ANY: u32 = 0x0000_00ff;
 const ERROR_BAD_ARGUMENTS: u32 = 160;
 const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
+const ERROR_EMPTY: u32 = 4306;
 
 fn no_controller() {
     crate::faked::faked!(
@@ -89,6 +91,136 @@ pub fn ordinal4(ctx: &mut Context, dwUserIndex: u32, dwFlags: u32, pCapabilities
     XInputGetCapabilities(ctx, dwUserIndex, dwFlags, pCapabilities)
 }
 
+/// XInputEnable: enables or disables XInput reporting; no-op with no controllers connected.
+// Wine: dlls/xinput1_3/main.c XInputEnable (loops over controllers 0..XUSER_MAX_COUNT, skips
+// disconnected slots).
+#[win32_derive::dllexport]
+pub fn XInputEnable(_ctx: &mut Context, enable: u32) {
+    let _ = enable;
+    no_controller();
+}
+
+/// Ordinal 5 (xinput1_3.spec): XInputEnable.
+// Wine: dlls/xinput1_3/xinput1_3.spec "5 stdcall XInputEnable(long)" -> main.c XInputEnable.
+#[win32_derive::dllexport]
+pub fn ordinal5(ctx: &mut Context, enable: u32) {
+    XInputEnable(ctx, enable);
+}
+
+/// XInputGetDSoundAudioDeviceGuids: ERROR_BAD_ARGUMENTS for invalid index or NULL GUID pointers,
+/// ERROR_DEVICE_NOT_CONNECTED for pads 0-3 with no controller connected.
+// Wine: dlls/xinput1_3/main.c XInputGetDSoundAudioDeviceGuids (index >= XUSER_MAX_COUNT ||
+// !render_guid || !capture_guid -> ERROR_BAD_ARGUMENTS; no device -> ERROR_DEVICE_NOT_CONNECTED).
+#[win32_derive::dllexport]
+pub fn XInputGetDSoundAudioDeviceGuids(
+    _ctx: &mut Context,
+    dwUserIndex: u32,
+    pDSoundRenderGuid: u32,
+    pDSoundCaptureGuid: u32,
+) -> u32 {
+    if dwUserIndex >= XUSER_MAX_COUNT || pDSoundRenderGuid == 0 || pDSoundCaptureGuid == 0 {
+        return ERROR_BAD_ARGUMENTS;
+    }
+    no_controller();
+    ERROR_DEVICE_NOT_CONNECTED
+}
+
+/// Ordinal 6 (xinput1_3.spec): XInputGetDSoundAudioDeviceGuids.
+// Wine: dlls/xinput1_3/xinput1_3.spec "6 stdcall XInputGetDSoundAudioDeviceGuids(long ptr ptr)"
+// -> main.c XInputGetDSoundAudioDeviceGuids.
+#[win32_derive::dllexport]
+pub fn ordinal6(
+    ctx: &mut Context,
+    dwUserIndex: u32,
+    pDSoundRenderGuid: u32,
+    pDSoundCaptureGuid: u32,
+) -> u32 {
+    XInputGetDSoundAudioDeviceGuids(ctx, dwUserIndex, pDSoundRenderGuid, pDSoundCaptureGuid)
+}
+
+/// XInputGetBatteryInformation: ERROR_BAD_ARGUMENTS past pad 3, ERROR_DEVICE_NOT_CONNECTED for
+/// pads 0-3 (leaving *pBatteryInformation untouched).
+// Wine: dlls/xinput1_3/main.c XInputGetBatteryInformation (index >= XUSER_MAX_COUNT ->
+// ERROR_BAD_ARGUMENTS; no device -> ERROR_DEVICE_NOT_CONNECTED).
+#[win32_derive::dllexport]
+pub fn XInputGetBatteryInformation(
+    _ctx: &mut Context,
+    dwUserIndex: u32,
+    devType: u32,
+    pBatteryInformation: u32,
+) -> u32 {
+    let _ = (devType, pBatteryInformation);
+    if dwUserIndex >= XUSER_MAX_COUNT {
+        return ERROR_BAD_ARGUMENTS;
+    }
+    no_controller();
+    ERROR_DEVICE_NOT_CONNECTED
+}
+
+/// Ordinal 7 (xinput1_3.spec): XInputGetBatteryInformation.
+// Wine: dlls/xinput1_3/xinput1_3.spec "7 stdcall XInputGetBatteryInformation(long long ptr)"
+// -> main.c XInputGetBatteryInformation.
+#[win32_derive::dllexport]
+pub fn ordinal7(
+    ctx: &mut Context,
+    dwUserIndex: u32,
+    devType: u32,
+    pBatteryInformation: u32,
+) -> u32 {
+    XInputGetBatteryInformation(ctx, dwUserIndex, devType, pBatteryInformation)
+}
+
+/// XInputGetKeystroke: ERROR_BAD_ARGUMENTS for invalid index, ERROR_EMPTY for XUSER_INDEX_ANY
+/// when no pad has events, ERROR_DEVICE_NOT_CONNECTED for pads 0-3 with no controller connected.
+// Wine: dlls/xinput1_3/main.c XInputGetKeystroke (index >= XUSER_MAX_COUNT && index !=
+// XUSER_INDEX_ANY -> ERROR_BAD_ARGUMENTS; XUSER_INDEX_ANY loops 0..4 and returns ERROR_EMPTY;
+// pad 0..4 delegates to check_for_keystroke -> xinput_get_state -> ERROR_DEVICE_NOT_CONNECTED).
+#[win32_derive::dllexport]
+pub fn XInputGetKeystroke(
+    _ctx: &mut Context,
+    dwUserIndex: u32,
+    dwReserved: u32,
+    pKeystroke: u32,
+) -> u32 {
+    let _ = (dwReserved, pKeystroke);
+    if dwUserIndex >= XUSER_MAX_COUNT && dwUserIndex != XUSER_INDEX_ANY {
+        return ERROR_BAD_ARGUMENTS;
+    }
+    no_controller();
+    if dwUserIndex == XUSER_INDEX_ANY {
+        return ERROR_EMPTY;
+    }
+    ERROR_DEVICE_NOT_CONNECTED
+}
+
+/// Ordinal 8 (xinput1_3.spec): XInputGetKeystroke.
+// Wine: dlls/xinput1_3/xinput1_3.spec "8 stdcall XInputGetKeystroke(long long ptr)" -> main.c
+// XInputGetKeystroke.
+#[win32_derive::dllexport]
+pub fn ordinal8(ctx: &mut Context, dwUserIndex: u32, dwReserved: u32, pKeystroke: u32) -> u32 {
+    XInputGetKeystroke(ctx, dwUserIndex, dwReserved, pKeystroke)
+}
+
+/// XInputGetStateEx: identical to XInputGetState with no controller connected (returns
+/// ERROR_BAD_ARGUMENTS for NULL state or index >= XUSER_MAX_COUNT, ERROR_DEVICE_NOT_CONNECTED
+/// for pads 0-3).
+// Wine: dlls/xinput1_3/main.c XInputGetStateEx -> xinput_get_state.
+#[win32_derive::dllexport]
+pub fn XInputGetStateEx(ctx: &mut Context, dwUserIndex: u32, pState: u32) -> u32 {
+    XInputGetState(ctx, dwUserIndex, pState)
+}
+
+/// Ordinal 100 (xinput1_3.spec): XInputGetStateEx.
+// Wine: dlls/xinput1_3/xinput1_3.spec "100 stdcall XInputGetStateEx(long ptr)" -> main.c
+// XInputGetStateEx.
+#[win32_derive::dllexport]
+pub fn ordinal100(ctx: &mut Context, dwUserIndex: u32, pState: u32) -> u32 {
+    XInputGetStateEx(ctx, dwUserIndex, pState)
+}
+
+#[cfg(test)]
+#[path = "xinput1_3_extra_tests.rs"]
+mod xinput1_3_extra_tests;
 #[cfg(test)]
 #[path = "xinput1_3_tests.rs"]
 mod xinput1_3_tests;

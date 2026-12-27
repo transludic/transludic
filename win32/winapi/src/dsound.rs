@@ -2376,6 +2376,9 @@ pub mod IDirectSound {
     #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         let (left, buffers) = device::release_device(this);
+        // Dropping the last DirectSound device releases its MTA usage hold; revoke any
+        // ended MTA immediately rather than waiting for the next CoInitialize/CoUninitialize.
+        crate::ole32::revoke_ended(ctx);
         // Its buffers go with it, playing or not, with any interfaces still held (issue 1777).
         for buffer in buffers {
             super::IDirectSoundBuffer::destroy_with_device(ctx, buffer);

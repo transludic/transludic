@@ -344,6 +344,7 @@ fn runtime_fns() -> Vec<(&'static str, usize)> {
         ("tcir_fprem", t::tcir_fprem as *const () as usize),
         ("tcir_fprem_cc", t::tcir_fprem_cc as *const () as usize),
         ("tcir_ldmxcsr", t::tcir_ldmxcsr as *const () as usize),
+        ("tcir_stmxcsr", t::tcir_stmxcsr as *const () as usize),
         ("tcir_maskmov", t::tcir_maskmov as *const () as usize),
         ("tcir_attention", t::tcir_attention as *const () as usize),
         ("tcir_left", t::tcir_left as *const () as usize),
@@ -442,7 +443,7 @@ fn generated(out: &Path) -> String {
         .collect()
 }
 
-fn tool(name: &str) -> Option<PathBuf> {
+pub(super) fn tool(name: &str) -> Option<PathBuf> {
     let dir = std::env::var_os("TCIR_LLVM_BIN")
         .map(PathBuf::from)
         .or_else(|| {

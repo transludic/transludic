@@ -601,8 +601,9 @@ fn crash_context() -> (u32, u32) {
 /// behind it (runtime memory.rs). On the web such an access lands in the host's own memory past
 /// the guest's (or traps past the wasm memory), so a native run catches what a web run would
 /// corrupt silently. The fault is reported as a failure of kind "guest-range" with the guest
-/// address, then the program aborts. THESEUS_GUARD=0 turns it off. (The null page can't be
-/// guarded the same way: the allocation doesn't start on a page boundary.) The reserve before
+/// address, then the program aborts. THESEUS_GUARD=0 turns it off. (The null page is left
+/// readable: only whole pages can be guarded, and guest address 0 is at the start of one only if
+/// the allocator puts it there. glibc puts it 16 bytes past one.) The reserve before
 /// guest address 0 (runtime NATIVE_GUARD) is where compiled code's `[r - c]` lands when the sum
 /// wraps to the top of the address space: guarded and reported as that top is.
 #[cfg(target_os = "linux")]
@@ -610,36 +611,33 @@ pub fn guard_guest(mem: &Memory) {
     if host::env_var("THESEUS_GUARD").as_deref() == Some("0") {
         return;
     }
-    let page = 0x1000usize;
     let base = mem.as_ptr() as usize;
-    // Host addresses, page aligned, inside the allocation.
-    let from = (base + mem.bytes.len() + (64 << 10) + page - 1) & !(page - 1);
-    let to = (base + (1usize << 32)) & !(page - 1);
+    let guard = Guard::new(base, mem.bytes.len());
+    let [(from, to), (front, null)] = guard.ranges;
     // Safety: whole pages inside the guest memory's own allocation, which nothing else uses.
-    let r = unsafe { libc::mprotect(from as *mut libc::c_void, to - from, libc::PROT_NONE) };
+    let r = unsafe {
+        libc::mprotect(
+            from as *mut libc::c_void,
+            to.wrapping_sub(from),
+            libc::PROT_NONE,
+        )
+    };
     if r != 0 {
         log::warn!("guest memory guard: mprotect failed");
         return;
     }
-    // The reserve's whole pages: the same distance from `base` as the guest's top 64 KiB, less
-    // 4 GiB, so the same few bytes before a page boundary stay readable in both. (`base` is
-    // NATIVE_GUARD, 16 pages, past the allocation's start: neither difference wraps.)
-    let front = base
-        .wrapping_sub(runtime::NATIVE_GUARD)
-        .next_multiple_of(page);
-    let null = base & !(page - 1);
     // Safety: as above.
-    let len = null.wrapping_sub(front);
-    let r = unsafe { libc::mprotect(front as *mut libc::c_void, len, libc::PROT_NONE) };
+    let r = unsafe {
+        libc::mprotect(
+            front as *mut libc::c_void,
+            null.wrapping_sub(front),
+            libc::PROT_NONE,
+        )
+    };
     if r != 0 {
         log::warn!("guest memory guard: mprotect of the reserve before address 0 failed");
     }
-    // Distances from `base`, those below it modulo 2^64; on_fault reports them modulo 2^32.
-    let below = |a: usize| a.wrapping_sub(base);
-    *GUARD.lock().unwrap() = Some((
-        base,
-        vec![(from - base, to - base), (below(front), below(null))],
-    ));
+    *GUARD.lock().unwrap() = Some(guard);
     install_fault_handler();
 }
 
@@ -662,8 +660,48 @@ pub fn install_fault_handler() {
     });
 }
 
+/// What guard_guest protects, as host addresses.
 #[cfg(target_os = "linux")]
-static GUARD: std::sync::Mutex<Option<(usize, Vec<(usize, usize)>)>> = std::sync::Mutex::new(None);
+struct Guard {
+    /// Where guest address 0 is.
+    base: usize,
+    /// Whole pages inside the guest memory's allocation, start and end: those past the guest
+    /// memory, and those of the reserve before address 0.
+    ranges: [(usize, usize); 2],
+}
+
+#[cfg(target_os = "linux")]
+impl Guard {
+    fn new(base: usize, len: usize) -> Guard {
+        let page = 0x1000usize;
+        let from = base
+            .wrapping_add(len)
+            .wrapping_add(64 << 10)
+            .next_multiple_of(page);
+        let to = base.wrapping_add(1usize << 32) & !(page - 1);
+        // The same distance from `base` as the guest's top 64 KiB, less 4 GiB, so the same few
+        // bytes before a page boundary stay readable in both. (`base` is NATIVE_GUARD, 16 pages,
+        // past the allocation's start: neither difference wraps.)
+        let front = base
+            .wrapping_sub(runtime::NATIVE_GUARD)
+            .next_multiple_of(page);
+        let null = base & !(page - 1);
+        Guard {
+            base,
+            ranges: [(from, to), (front, null)],
+        }
+    }
+
+    /// The guest address of a fault at host address `at`, if it is one of the guard's: below
+    /// address 0, the one the guest's wrapping sum gives.
+    fn guest_address(&self, at: usize) -> Option<u32> {
+        let hit = self.ranges.iter().any(|&(f, t)| (f..t).contains(&at));
+        hit.then_some(at.wrapping_sub(self.base) as u32)
+    }
+}
+
+#[cfg(target_os = "linux")]
+static GUARD: std::sync::Mutex<Option<Guard>> = std::sync::Mutex::new(None);
 #[cfg(target_os = "linux")]
 static mut OLD_SEGV: Option<libc::sigaction> = None;
 #[cfg(target_os = "linux")]
@@ -682,14 +720,10 @@ extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_
             libc::abort();
         }
     }
-    let hit = GUARD.try_lock().ok().and_then(|g| {
-        let (base, ranges) = g.as_ref()?;
-        let off = at.wrapping_sub(*base);
-        ranges
-            .iter()
-            .any(|&(f, t)| (f..t).contains(&off))
-            .then_some(off as u32)
-    });
+    let hit = GUARD
+        .try_lock()
+        .ok()
+        .and_then(|g| g.as_ref()?.guest_address(at));
     if let Some(off) = hit {
         ENDED.store(true, Ordering::Relaxed);
         let what = "past the guest memory (runtime GUEST_SIZE)";
@@ -735,6 +769,10 @@ mod null_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "crash_guard_tests.rs"]
 mod guard_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "crash_perf_fix1_tests.rs"]
+mod tests_perf_fix1_crash;
 
 #[cfg(test)]
 mod tests {

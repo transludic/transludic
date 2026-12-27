@@ -156,6 +156,10 @@ impl DirectDraw {
         } else {
             let _ = EXCLUSIVE_DDRAW.compare_exchange(self.generation, 0, Relaxed, Relaxed);
         }
+        crate::user32::gamma::set_fullscreen(
+            crate::user32::gamma::Owner::Ddraw(self.generation),
+            flags & 0x10 != 0,
+        );
         // Before the program has a host window (Halo asks for DDSCL_NORMAL with no window, to
         // read the video memory), there is none to keep: the display stays the desktop's.
         self.window = window;
@@ -1214,7 +1218,6 @@ fn create_one_surface(
         refs: 1,
         ifaces,
         iface_refs,
-        gamma: None,
         version: params.iface,
         dd_version: 1,
         serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -1320,8 +1323,6 @@ pub struct Surface {
     pub ifaces: PerIface<6>,
     /// Each interface's own reference count (Wine: ref1 .. ref7); `refs` is their sum.
     pub iface_refs: PerIface<6>,
-    /// SetGammaRamp's ramp (768 words: red, green, blue), None for the identity.
-    pub gamma: Option<Vec<u16>>,
     /// The interface the surface was created as (Wine: surface->version).
     pub version: SurfIface,
     /// The attached clipper's COM pointer (SetClipper), holding a reference on it.
@@ -2464,6 +2465,7 @@ pub fn another_exclusive(this: u32) -> bool {
 /// SetCooperativeLevel(NULL, DDSCL_NORMAL) clears exclusive_ddraw if it was this object).
 fn drop_exclusive(generation: u64) {
     let _ = EXCLUSIVE_DDRAW.compare_exchange(generation, 0, Relaxed, Relaxed);
+    crate::user32::gamma::forget(crate::user32::gamma::Owner::Ddraw(generation));
 }
 
 /// IDirectDraw*::Release's export: ddraw_release, then the WM_DISPLAYCHANGE of a display mode

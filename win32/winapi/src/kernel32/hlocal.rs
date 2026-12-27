@@ -345,6 +345,12 @@ pub(crate) fn local_free(ctx: &mut Context, h: u32) -> u32 {
     }
     if let Some(mem) = mem_from_handle_locked(&hl, ctx, h) {
         let p = ptr_of(ctx, mem);
+        if p != 0 && lock().process_heap.is_refused() {
+            // Microsoft's GlobalFree: the handle and an error when the block can't be freed.
+            // (The process heap after a panic under its lock: heap/owner.rs.)
+            super::set_last_error(ERROR_INVALID_HANDLE);
+            return h;
+        }
         if p != 0 {
             drop_owner_locked(&mut hl, p, h);
             let _ = lock().process_heap.free_live(&mut ctx.memory, p);
@@ -536,6 +542,11 @@ fn local_realloc_locked(hl: &mut HLocal, ctx: &mut Context, h: u32, size: u32, f
     if flags & LMEM_MOVEABLE != 0 && !locked {
         // Only a live block is freed (Wine's HeapFree validates): an entry whose block the
         // program already HeapFreed must not free it again (a double free corrupts the heap).
+        if old != 0 && lock().process_heap.is_refused() {
+            // (As in local_free: the block can't be given back, so the handle keeps it.)
+            super::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
         if old != 0 {
             drop_owner_locked(hl, old, h);
             let _ = lock().process_heap.free_live(&mut ctx.memory, old);

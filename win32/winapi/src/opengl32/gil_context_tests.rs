@@ -36,6 +36,44 @@ fn another_threads_current_context_is_busy() {
     );
 }
 
+/// wglMakeCurrent's own answer in that case (tests_wgl_busy::
+/// terminated_threads_context_is_busy_until_the_thread_stops has the rest).
+#[test]
+fn terminated_threads_context_is_error_busy_until_it_stops() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::terminated_threads_context_is_error_busy_until_it_stops"
+        ),
+        || {
+            let Some(mut ctx) = setup() else { return };
+            let dc = memory_dc(&mut ctx);
+            let h = wglCreateContext(&mut ctx, dc);
+            assert_ne!(h, 0);
+            let (held_tx, held) = std::sync::mpsc::channel();
+            let (stop, stop_rx) = std::sync::mpsc::channel::<()>();
+            let tid = ctx.thread_id.wrapping_add(1);
+            let worker = std::thread::spawn(move || {
+                let mut worker = context_with(0x10_0000);
+                worker.thread_id = tid;
+                assert!(wglMakeCurrent(&mut worker, dc, h));
+                held_tx.send(()).unwrap();
+                stop_rx.recv().unwrap();
+                contexts::thread_exiting(tid);
+            });
+            held.recv().unwrap();
+            contexts::release_owner(tid);
+            crate::kernel32::set_last_error(0);
+            assert!(!wglMakeCurrent(&mut ctx, dc, h));
+            assert_eq!(crate::kernel32::last_error(), 170); // ERROR_BUSY
+            stop.send(()).unwrap();
+            worker.join().unwrap();
+            assert!(wglMakeCurrent(&mut ctx, dc, h));
+            assert!(wglDeleteContext(&mut ctx, h));
+        },
+    );
+}
+
 #[test]
 fn released_context_draws_on_a_worker() {
     in_own_process(

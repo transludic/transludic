@@ -299,17 +299,15 @@ fn with_window_text_rect<R>(
             f(ctx, at, at.wrapping_add(16), text.len() as i32)
         }));
     }
-    // Bind outside `if let` so `kernel32::STATE` is dropped before running `f` and freeing `at`
-    // (H141).
-    let scratch = u32::try_from(full_bytes)
-        .ok()
-        .and_then(|len_u32| {
-            crate::kernel32::lock()
-                .process_heap
-                .try_alloc(&mut ctx.memory, len_u32)
-        })
-        .filter(|&a| a != 0);
-    if let Some(at) = scratch {
+    // Bind outside `if let`: the kernel32 lock ends with this statement, before `f` (it draws,
+    // which locks kernel32 again) and before `at` is freed (H141).
+    let block = u32::try_from(full_bytes).ok().and_then(|len| {
+        crate::kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, len)
+            .filter(|&a| a != 0)
+    });
+    if let Some(at) = block {
         let bytes = build(&text);
         crate::guest::write_bytes(&mut ctx.memory, at, &bytes);
         let r = f(ctx, at, at.wrapping_add(16), text.len() as i32);

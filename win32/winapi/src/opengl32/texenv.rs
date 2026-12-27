@@ -115,6 +115,10 @@ fn command(target: u32, pname: u32, p: [f32; 4]) {
     if !list::outside_begin_end() {
         return;
     }
+    if crate::gl::active() {
+        crate::gl::exports::tex_env_values(target, pname, p);
+        return;
+    }
     set(target, pname, p);
 }
 
@@ -126,23 +130,13 @@ fn count(pname: u32) -> u32 {
 
 // Mesa: mesa/main/texenv.c _mesa_TexEnvf
 #[win32_derive::dllexport(nolock)]
-pub fn glTexEnvf(ctx: &mut Context, target: u32, pname: u32, param: f32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexEnvf(ctx, target as _, pname as _, param as _);
-        return;
-    }
+pub fn glTexEnvf(_ctx: &mut Context, target: u32, pname: u32, param: f32) {
     command(target, pname, [param, 0., 0., 0.]);
 }
 
 // Mesa: mesa/main/texenv.c _mesa_TexEnvi
 #[win32_derive::dllexport(nolock)]
-pub fn glTexEnvi(ctx: &mut Context, target: u32, pname: u32, param: i32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexEnvi(ctx, target as _, pname as _, param as _);
-        return;
-    }
+pub fn glTexEnvi(_ctx: &mut Context, target: u32, pname: u32, param: i32) {
     // Mesa _mesa_TexEnvi: (GLfloat) param.
     command(target, pname, [param as f32, 0., 0., 0.]);
 }
@@ -150,11 +144,6 @@ pub fn glTexEnvi(ctx: &mut Context, target: u32, pname: u32, param: i32) {
 // Mesa: mesa/main/texenv.c _mesa_TexEnvfv
 #[win32_derive::dllexport(nolock)]
 pub fn glTexEnvfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexEnvfv(ctx, target as _, pname as _, params as _);
-        return;
-    }
     let mut p = [0f32; 4];
     for (i, v) in (0..count(pname)).zip(p.iter_mut()) {
         *v = ctx
@@ -167,11 +156,6 @@ pub fn glTexEnvfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
 // Mesa: mesa/main/texenv.c _mesa_TexEnviv
 #[win32_derive::dllexport(nolock)]
 pub fn glTexEnviv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexEnviv(ctx, target as _, pname as _, params as _);
-        return;
-    }
     // Mesa _mesa_TexEnviv: the color by INT_TO_FLOAT, anything else (GLfloat) param[0].
     let mut p = [0f32; 4];
     for (i, v) in (0..count(pname)).zip(p.iter_mut()) {
@@ -213,8 +197,19 @@ fn get(target: u32, pname: u32) -> Option<Value> {
 #[win32_derive::dllexport(nolock)]
 pub fn glGetTexEnvfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     if crate::gl::active() {
-        // compat:
-        crate::unimplemented_call!("opengl32!glGetTexEnvfv", 0u32, target, pname, params);
+        if !list::outside_begin_end() {
+            return;
+        }
+        match crate::gl::exports::get_tex_env(target, pname) {
+            Some((true, c)) => {
+                for (i, x) in (0u32..).zip(c) {
+                    ctx.memory
+                        .write::<f32>(params.wrapping_add(i.wrapping_mul(4)), x);
+                }
+            }
+            Some((false, v)) => ctx.memory.write::<f32>(params, v[0]),
+            None => list::error(list::GL_INVALID_ENUM),
+        }
         return;
     }
     match get(target, pname) {
@@ -233,8 +228,19 @@ pub fn glGetTexEnvfv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
 #[win32_derive::dllexport(nolock)]
 pub fn glGetTexEnviv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     if crate::gl::active() {
-        // compat:
-        crate::unimplemented_call!("opengl32!glGetTexEnviv", 0u32, target, pname, params);
+        if !list::outside_begin_end() {
+            return;
+        }
+        match crate::gl::exports::get_tex_env(target, pname) {
+            Some((true, c)) => {
+                for (i, x) in (0u32..).zip(c) {
+                    ctx.memory
+                        .write::<i32>(params.wrapping_add(i.wrapping_mul(4)), float_to_int(x));
+                }
+            }
+            Some((false, v)) => ctx.memory.write::<i32>(params, v[0] as i32),
+            None => list::error(list::GL_INVALID_ENUM),
+        }
         return;
     }
     match get(target, pname) {
@@ -259,7 +265,9 @@ pub fn glGetTexLevelParameteriv(
     params: u32,
 ) {
     if crate::gl::active() {
-        // compat:
+        if !list::outside_begin_end() {
+            return;
+        }
         crate::gl::exports::glGetTexLevelParameteriv(
             ctx,
             target as _,
@@ -284,15 +292,23 @@ pub fn glGetTexLevelParameterfv(
     params: u32,
 ) {
     if crate::gl::active() {
-        // compat:
-        crate::unimplemented_call!(
-            "opengl32!glGetTexLevelParameterfv",
-            0u32,
-            target,
-            level as u32,
-            pname,
-            params
-        );
+        if !list::outside_begin_end() {
+            return;
+        }
+        // Mesa: main/texparam.c get_tex_level_parameter: a negative or out-of-range level
+        // sets GL_INVALID_VALUE and writes nothing.
+        let Some(v) = crate::gl::with(|f| {
+            if level < 0 || f.bad_level(target, level as u32) {
+                f.set_error(list::GL_INVALID_VALUE);
+                None
+            } else {
+                Some(f.level_parameter(target, level as u32, pname))
+            }
+        })
+        .flatten() else {
+            return;
+        };
+        ctx.memory.write::<f32>(params, v as f32);
         return;
     }
     if let Some(v) = front::tex_level_parameter(target, level, pname) {

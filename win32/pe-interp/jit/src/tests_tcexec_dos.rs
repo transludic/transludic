@@ -808,12 +808,12 @@ fn tc_dos_interrupt_flag() {
             a.sti()?;
             a.pushfd()?;
             a.int(0x80)?; // on
-            for v in [0, 0x200] {
+            for v in [0x0002, 0x0202] {
                 a.push(v)?;
                 a.popfd()?;
                 a.int(0x80)?; // off, on
             }
-            for v in [0, 0x200] {
+            for v in [0x0002, 0x0202] {
                 let [lo, hi] = (v as u16).to_le_bytes();
                 a.db(&[0x66, 0x68, lo, hi])?; // pushw v
                 a.popf()?;
@@ -831,7 +831,9 @@ fn tc_dos_interrupt_flag() {
             a.pop(ebx)?;
             a.ret()
         })),
-        none,
+        |_, ctx| {
+            ctx.cpu.flags = Flags::from_bits_retain(Flags::FIXED_1);
+        },
         &|_, _, _, e| {
             let mut bad = Vec::new();
             let on: Vec<bool> = e.calls.iter().map(|c| c.enabled).collect();
@@ -1311,7 +1313,13 @@ fn tc_dos_far_returns() {
             want(&mut bad, "to", e.out.ret, DONE);
             want(&mut bad, "esp", e.out.regs[ESP], STACK - 0x40 + pops);
             want(&mut bad, "eax", e.out.regs[EAX], 0x1357);
-            want(&mut bad, "CF", e.out.flags & 1, 1);
+            // iretd restores EFLAGS from the stack image (0x202 -> CF=0); retf preserves CF=1.
+            want(
+                &mut bad,
+                "CF",
+                e.out.flags & 1,
+                if name == "iretd" { 0 } else { 1 },
+            );
             bad
         },
     );

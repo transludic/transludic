@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// fixup_mask, is_wildcard, match_filename_part, dos_match follow Wine's dlls/kernelbase/file.c, dlls/ntdll/unix/file.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/kernelbase/file.c:
+//   Copyright 1993 John Burton
+//   Copyright 1996, 2004 Alexandre Julliard
+//   Copyright 2008 Jeff Zaroyko
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -2208,6 +2218,7 @@ pub fn WriteFile(
         }
         return r.is_some() as u32;
     }
+    let has_views = super::vista::has_writable_views();
     let kernel32 = lock_io(hFile);
     if matches!(
         kernel32.objects.get(crate::HANDLE::from_raw(hFile)),
@@ -2251,17 +2262,31 @@ pub fn WriteFile(
     if echo {
         host::host().console_write(buf);
     }
+    let mut end = None;
     let res = host_io(|| {
         let mut f = file.get();
         if offset.is_some() && !seek_overlapped(&mut *f, offset, "WriteFile", hFile) {
             return Err(None);
         }
-        f.write_all(buf).map_err(Some)
+        f.write_all(buf).map_err(Some)?;
+        if has_views {
+            end = f.stream_position().ok();
+        }
+        Ok::<(), Option<std::io::Error>>(())
     });
     drop(waiting);
     finish_nolock_io();
     match res {
         Ok(()) => {
+            // The file's views show what was written (Wine run kernel32_view_set_back.c,
+            // kernel32/testdata/view_set_back.wine.txt).
+            if let Some(end) = end
+                && let Some(path) = handle_path(hFile)
+            {
+                let start = end.saturating_sub(u64::from(nNumberOfBytesToWrite));
+                let written = (lpBuffer.addr, nNumberOfBytesToWrite);
+                super::vista::show_in_views(&mut ctx.memory, &path, start, written);
+            }
             if nNumberOfBytesToWrite != 0 {
                 runtime::tso_bulk_acquire();
             }
@@ -2506,9 +2531,12 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     if always_open(raw) {
         return true;
     }
-    if super::console::close_buffer(raw) || super::selfproc::close(raw) {
+    if super::console::close_buffer(raw)
+        || super::selfproc::close(raw)
+        || crate::advapi32::close_token(raw)
+    {
         super::handleinfo::forget_flags(raw);
-        return true; // a CreateConsoleScreenBuffer handle, or OpenProcess of this process
+        return true; // a CreateConsoleScreenBuffer handle, OpenProcess of this process, or advapi32 token
     }
     // Serialize with any in-flight I/O and hold the `kernel32::State` lock across both the
     // duplicate check and object detach so a concurrent `DuplicateHandle` cannot slip in between

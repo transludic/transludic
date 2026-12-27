@@ -1,0 +1,60 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7A700000: builtin
+# shell32: build_module Loaded L"C:\\windows\\system32\\shell32.dll" at 7AD50000: builtin
+== the bare name and .cmd
+case k: cwd/k cwd/k.cmd
+33 cwd\k.cmd
+case k: cwd/k cwd/k.cmd cwd/k.lnk
+31 []
+case k: cwd/k cwd/k.lnk
+31 []
+case k: cwd/k.lnk
+31 []
+case k: cwd/k.scr
+2 []
+case k: cwd/k cwd/k.scr
+31 []
+== .cmd in the first place, another extension in a later one
+case k: cwd/k.cmd path/k.exe
+33 cwd\k.cmd
+case k: cwd/k.cmd path/k.bat
+33 cwd\k.cmd
+case k: given/k.cmd path/k.exe +dir
+33 given\k.cmd
+case k: path/k.cmd
+33 path\k.cmd
+== the program's own directory
+case k.exe: own/k.exe
+2 []
+case k: own/k.exe
+2 []
+case k.exe: own/k.exe cwd/k.exe
+33 cwd\k.exe
+case k: own/k.exe cwd/k.exe
+33 cwd\k.exe
+case k.exe: own/k.exe given/k.exe +dir
+33 given\k.exe
+case k.exe: own/k.exe path/k.exe
+33 path\k.exe
+case k.exe: own/k.exe +dir
+2 []
+== a name with a directory
+case sub\k.exe: path/sub/k.exe
+2 []
+case sub\k: path/sub/k.exe
+2 []
+case sub\k.exe: own/sub/k.exe
+2 []
+case sub\k.exe: own/sub/k.exe cwd/sub/k.exe
+33 cwd\sub\k.exe
+case sub\k.exe: path/sub/k.exe given/sub/k.exe +dir
+33 given\sub\k.exe
+case sub\k: cwd/sub/k cwd/sub/k.cmd
+33 cwd\sub\k.cmd
+case sub\k.exe: cwd/sub/k.exe +dir
+2 []
+case k.exe: cwd/k.exe +dir
+2 []
+== screen savers
+case k.scr: cwd/k.scr
+31 []

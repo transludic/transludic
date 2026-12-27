@@ -16,7 +16,9 @@ use iced_x86::{ConditionCode, Instruction, MemorySize, Mnemonic, OpKind, Registe
 
 use super::steppable::{has_xmm, sse_without_xmm};
 use crate::fault::{divide_truncated, set_quotient};
-use crate::fpu::{FPU, ldmxcsr};
+use crate::fpu::FPU;
+#[cfg(feature = "x64")]
+use crate::fpu::ldmxcsr;
 use crate::ops::*;
 #[allow(unused_imports)]
 use crate::sse::*;
@@ -26,22 +28,14 @@ use crate::{Context, Flags};
 pub enum Flow {
     Next,
     Jump(u32),
+    /// A fault delivered to a platform handler (e.g. `#GP(0)`): transfers control to the
+    /// handler and unwinds out of `step_one` (`TrapGo::Unwind`).
+    Fault(u32),
     Call(u32),
+    /// 16-bit near/far call in 32-bit code (`66 E8`, `66 FF /2`, `66 9A`, `66 FF /3`):
+    /// pushes 2-byte return IP (`next as u16`) instead of 4-byte EIP.
+    Call16(u32),
     Ret(u32),
-}
-
-thread_local! {
-    /// The end of the last `ffree st(0)` interpreted (carried across consecutive `ffree st(i)`):
-    /// a `fincstp` right there is part of that pop (tc fpu.rs FFREE_ST0_END). Cleared on every
-    /// interpreted instruction so it never leaks across branches or loops.
-    static FFREE_ST0_END: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
-}
-
-/// Consume the pending `ffree st(0)` mark for `ip`: always clears the mark and returns whether
-/// `ip` immediately follows that `ffree st(0)` (possibly after `ffree st(i)` for `i > 0`).
-#[inline(always)]
-fn take_ffree_st0(ip: u32) -> bool {
-    FFREE_ST0_END.with(|e| e.replace(None)) == Some(ip)
 }
 
 #[cfg(test)]
@@ -119,6 +113,82 @@ pub(super) fn illegal(ctx: &mut Context, i: &Instruction, why: &str) -> u32 {
     unimplemented(ctx, i, why)
 }
 
+/// A general protection fault `#GP(code)` at `i` (e.g. unaligned 16-byte SSE/FXSAVE access or
+/// reserved MXCSR bits). Delivers via `Context::general_protection` when a hook is installed;
+/// otherwise logs a warning once per address (like `default_divide_error` for overflow) and
+/// returns `None` so execution continues as at 64f95f635.
+#[cold]
+#[inline(never)]
+pub(super) fn gp_fault(ctx: &mut Context, i: &Instruction, code: u32, why: &str) -> Option<u32> {
+    let ip = i.ip32();
+    if let Some(to) = ctx.general_protection(ip, code) {
+        return Some(to);
+    }
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u32>>> =
+        std::sync::Mutex::new(None);
+    let first = SEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(std::collections::HashSet::new)
+        .insert(ip);
+    if first {
+        log::warn!(
+            "#GP({code}) at {ip:#x} ({:?}): {why} with no handler; continuing",
+            i.mnemonic()
+        );
+    }
+    None
+}
+
+/// One-time warning when SSE executes in the interpreter on an `x64` build whose executable was
+/// translated without `tc --sse` (`!crate::exe::has_sse()`). Execution continues as at 64f95f635.
+#[cfg(feature = "x64")]
+#[cold]
+#[inline(never)]
+fn note_sse_no_flag(i: &Instruction) {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u32>>> =
+        std::sync::Mutex::new(None);
+    let ip = i.ip32();
+    let first = SEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(std::collections::HashSet::new)
+        .insert(ip);
+    if first {
+        log::warn!(
+            "SSE {:?} at {ip:#x} in a program translated without tc --sse; running anyway",
+            i.mnemonic()
+        );
+    }
+}
+
+/// `#GP(0)` for a misaligned 16-byte SSE/SSE2/SSE3 or `FXSAVE`/`FXRSTOR` memory access.
+#[cold]
+#[inline(never)]
+fn gp_unaligned(ctx: &mut Context, i: &Instruction, addr: u32) -> Option<u32> {
+    gp_fault(
+        ctx,
+        i,
+        0,
+        &format!("unaligned 16-byte memory access at {addr:#x}"),
+    )
+}
+
+/// Whether `i` has a memory operand requiring 16-byte alignment (Intel SDM Vol. 2A/2B: `#GP(0)`
+/// on misaligned 128-bit SSE/SSE2/SSE3 memory operands and `FXSAVE`/`FXRSTOR`; excludes
+/// unaligned `MOVUPS`, `MOVUPD`, `MOVDQU`, `LDDQU`, and `MASKMOVDQU`).
+fn needs_align16(i: &Instruction) -> bool {
+    use Mnemonic::*;
+    match i.mnemonic() {
+        Fxsave | Fxsave64 | Fxrstor | Fxrstor64 => true,
+        Movups | Movupd | Movdqu | Lddqu | Maskmovdqu => false,
+        _ => {
+            i.memory_size().size() == 16
+                && (0..i.op_count()).any(|n| i.op_kind(n) == OpKind::Memory)
+        }
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// `note_absent`'s reports on this thread, for tests_ud.rs.
@@ -149,12 +219,30 @@ fn note_absent(ctx: &Context, i: &Instruction, why: &str) {
     ABSENT_NOTED.with(|n| n.borrow_mut().push(what));
 }
 
-/// Whether `i` is an invalid opcode whatever the build: bytes that are no instruction, ud2, and
-/// the instructions of extensions cpuid doesn't report (steppable.rs `absent`: SSSE3 and up, and
-/// xgetbv). What `illegal` says of it where nothing delivers the fault.
+/// Whether `i` has an illegal LOCK prefix (Intel SDM vol. 2A LOCK): LOCK is valid only on
+/// the listed read-modify-write instructions with a memory destination (operand 0, or either
+/// operand for XCHG). Any other LOCK prefix raises #UD.
+pub(super) fn invalid_lock(i: &Instruction) -> bool {
+    use Mnemonic::*;
+    if !i.has_lock_prefix() {
+        return false;
+    }
+    match i.mnemonic() {
+        Add | Adc | And | Btc | Btr | Bts | Cmpxchg | Cmpxchg8b | Dec | Inc | Neg | Not | Or
+        | Sbb | Sub | Xadd | Xor => i.op0_kind() != OpKind::Memory,
+        Xchg => i.op0_kind() != OpKind::Memory && i.op1_kind() != OpKind::Memory,
+        _ => true,
+    }
+}
+
+/// Whether `i` is an invalid opcode whatever the build: bytes that are no instruction, ud2,
+/// an illegal LOCK prefix, and the instructions of extensions cpuid doesn't report
+/// (steppable.rs `absent`: SSSE3 and up, and xgetbv). What `illegal` says of it where nothing
+/// delivers the fault.
 pub(super) fn raises_ud(i: &Instruction) -> Option<&'static str> {
     match i.mnemonic() {
         Mnemonic::INVALID | Mnemonic::Ud2 => Some(""),
+        _ if invalid_lock(i) => Some("invalid LOCK prefix"),
         _ if super::absent(i) => {
             Some("cpuid doesn't report its extension, so it is an invalid opcode")
         }
@@ -313,6 +401,50 @@ thread_local! {
     static LOCKED: std::cell::Cell<Option<(u32, Option<u32>)>> = const { std::cell::Cell::new(None) };
 }
 
+/// Read `size` bytes (1, 2, or 4) from real-mode `seg:off`, wrapping at 64 KB (E8.4).
+pub(super) fn read_real_seg(ctx: &Context, seg: u16, off: u16, size: u32) -> u32 {
+    if off <= 0xffffu16.saturating_sub(size as u16 - 1) {
+        let a = crate::segofs::segofs(seg, off);
+        match size {
+            1 => ctx.memory.read::<u8>(a) as u32,
+            2 => ctx.memory.read::<u16>(a) as u32,
+            _ => ctx.memory.read::<u32>(a),
+        }
+    } else {
+        let mut buf = [0u8; 4];
+        for k in 0..size {
+            buf[k as usize] = ctx
+                .memory
+                .read::<u8>(crate::segofs::segofs(seg, off.wrapping_add(k as u16)));
+        }
+        match size {
+            1 => buf[0] as u32,
+            2 => u16::from_le_bytes([buf[0], buf[1]]) as u32,
+            _ => u32::from_le_bytes(buf),
+        }
+    }
+}
+
+/// Write `size` bytes (1, 2, or 4) to real-mode `seg:off`, wrapping at 64 KB (E8.4).
+pub(super) fn write_real_seg(ctx: &mut Context, seg: u16, off: u16, size: u32, v: u32) {
+    if off <= 0xffffu16.saturating_sub(size as u16 - 1) {
+        let a = crate::segofs::segofs(seg, off);
+        match size {
+            1 => ctx.memory.write::<u8>(a, v as u8),
+            2 => ctx.memory.write::<u16>(a, v as u16),
+            _ => ctx.memory.write::<u32>(a, v),
+        }
+    } else {
+        let buf = v.to_le_bytes();
+        for k in 0..size {
+            ctx.memory.write::<u8>(
+                crate::segofs::segofs(seg, off.wrapping_add(k as u16)),
+                buf[k as usize],
+            );
+        }
+    }
+}
+
 /// Operand `n` as an integer of up to 32 bits (zero-extended).
 pub fn get_any(ctx: &Context, i: &Instruction, n: u32) -> u32 {
     match i.op_kind(n) {
@@ -321,12 +453,20 @@ pub fn get_any(ctx: &Context, i: &Instruction, n: u32) -> u32 {
             if let Some((old, _)) = LOCKED.get() {
                 return old;
             }
+            let size = size_of_any(i, n);
+            if !matches!(size, 1 | 2 | 4) {
+                unimplemented(ctx, i, "operand size");
+            }
+            if ctx.cpu.real_mode && addr16(i) {
+                let seg = reg_get(ctx, i.memory_segment()) as u16;
+                let off = ea_offset_any(ctx, i) as u16;
+                return read_real_seg(ctx, seg, off, size);
+            }
             let a = ea_any(ctx, i);
-            match size_of_any(i, n) {
+            match size {
                 1 => ctx.memory.read::<u8>(a) as u32,
                 2 => ctx.memory.read::<u16>(a) as u32,
-                4 => ctx.memory.read::<u32>(a),
-                _ => unimplemented(ctx, i, "operand size"),
+                _ => ctx.memory.read::<u32>(a),
             }
         }
         OpKind::Immediate8 => i.immediate8() as u32,
@@ -346,12 +486,21 @@ pub fn set_any(ctx: &mut Context, i: &Instruction, n: u32, v: u32) {
                 LOCKED.set(Some((old, Some(v))));
                 return;
             }
+            let size = size_of_any(i, n);
+            if !matches!(size, 1 | 2 | 4) {
+                unimplemented(ctx, i, "operand size");
+            }
+            if ctx.cpu.real_mode && addr16(i) {
+                let seg = reg_get(ctx, i.memory_segment()) as u16;
+                let off = ea_offset_any(ctx, i) as u16;
+                write_real_seg(ctx, seg, off, size, v);
+                return;
+            }
             let a = ea_any(ctx, i);
-            match size_of_any(i, n) {
+            match size {
                 1 => ctx.memory.write::<u8>(a, v as u8),
                 2 => ctx.memory.write::<u16>(a, v as u16),
-                4 => ctx.memory.write::<u32>(a, v),
-                _ => unimplemented(ctx, i, "operand size"),
+                _ => ctx.memory.write::<u32>(a, v),
             }
         }
         _ => unimplemented(ctx, i, "destination kind"),
@@ -480,6 +629,8 @@ pub struct Pre {
     mnemonic: Mnemonic,
     /// A lock prefix or xchg: `locked_step` may run it, with LOCKED set.
     lockish: bool,
+    /// Memory operand requires 16-byte alignment (`#GP(0)` when `ea & 15 != 0`, E7.2).
+    align16: bool,
 }
 
 impl Pre {
@@ -530,6 +681,7 @@ impl Pre {
             mem,
             mnemonic: i.mnemonic(),
             lockish: i.has_lock_prefix() || i.mnemonic() == Mnemonic::Xchg,
+            align16: needs_align16(i),
         }
     }
 }
@@ -642,6 +794,11 @@ pub fn get(ctx: &Context, i: &Dec, n: u32) -> u32 {
             {
                 return old;
             }
+            if ctx.cpu.real_mode && addr16(i.instr) {
+                let seg = reg_get(ctx, i.memory_segment()) as u16;
+                let off = ea_offset_any(ctx, i.instr) as u16;
+                return read_real_seg(ctx, seg, off, size as u32);
+            }
             let a = ea(ctx, i);
             match size {
                 1 => ctx.memory.read::<u8>(a) as u32,
@@ -663,6 +820,12 @@ pub fn set(ctx: &mut Context, i: &Dec, n: u32, v: u32) {
                 && let Some((old, _)) = LOCKED.get()
             {
                 LOCKED.set(Some((old, Some(v))));
+                return;
+            }
+            if ctx.cpu.real_mode && addr16(i.instr) {
+                let seg = reg_get(ctx, i.memory_segment()) as u16;
+                let off = ea_offset_any(ctx, i.instr) as u16;
+                write_real_seg(ctx, seg, off, size as u32, v);
                 return;
             }
             let a = ea(ctx, i);
@@ -694,15 +857,14 @@ fn get_int(ctx: &Context, i: &Dec, n: u32) -> i64 {
 
 // ---- Conditions.
 
-/// The flags pushf(d) pushes: with a flat DOS program's IF (runtime::dos) as bit 9 (Intel SDM
-/// vol. 2B PUSHF: IF is eflags bit 9; issue 1743).
+/// The flags pushf(d) pushes: bit 1 always 1, reserved bits and VM/RF cleared (Intel SDM
+/// vol. 2B PUSHF/PUSHFD), with a flat DOS program's IF (runtime::dos) as bit 9 (issue 1743).
 fn pushed_flags(ctx: &Context) -> u32 {
-    let bits = ctx.cpu.flags.bits();
+    let mut bits = ctx.cpu.flags.bits();
     if crate::dos::installed() {
-        (bits & !0x200) | crate::dos::if_bit()
-    } else {
-        bits
+        bits = (bits & !Flags::IF_BIT) | crate::dos::if_bit();
     }
+    Flags::pushed_image(bits)
 }
 
 /// popf(d) of `v` in a flat DOS program: its bit 9 sets runtime::dos's IF.
@@ -759,10 +921,11 @@ macro_rules! by_size {
     };
 }
 
-/// `dst = op(dst, src)` at the operand size (tc math.rs's binary operations).
-fn binop(ctx: &mut Context, i: &Dec, m: Mnemonic) -> u32 {
+/// `dst = op(dst, src)` at the operand size (tc math.rs's binary operations), updating a
+/// caller-owned `Flags` copy so memory-destination stores can commit flags only after the
+/// store succeeds (E8.1).
+fn binop(ctx: &Context, i: &Dec, m: Mnemonic, f: &mut Flags) -> u32 {
     let (x, y) = (get(ctx, i, 0), get(ctx, i, 1));
-    let f = &mut ctx.cpu.flags;
     // Shift and rotate counts are a byte (cl or an immediate).
     let n = y as u8;
     use Mnemonic::*;
@@ -786,7 +949,6 @@ fn binop(ctx: &mut Context, i: &Dec, m: Mnemonic) -> u32 {
 
 /// One instruction, decoded but not predecoded (real.rs, tests): its `Pre` is made here.
 pub fn step(ctx: &mut Context, i: &Instruction) -> Flow {
-    let prev_ffree_st0 = take_ffree_st0(i.ip32());
     let pre = Pre::new(i);
     step_class(
         ctx,
@@ -794,7 +956,6 @@ pub fn step(ctx: &mut Context, i: &Instruction) -> Flow {
             instr: i,
             pre: &pre,
         },
-        prev_ffree_st0,
     )
     .0
 }
@@ -813,8 +974,11 @@ pub mod class {
 }
 
 /// `step`, and which handler ran the instruction (`class`; UNKNOWN for a locked step).
-fn step_class(ctx: &mut Context, i: &Dec, prev_ffree_st0: bool) -> (Flow, u8) {
+fn step_class(ctx: &mut Context, i: &Dec) -> (Flow, u8) {
     use class::*;
+    if invalid_lock(i) {
+        return (Flow::Jump(illegal(ctx, i, "invalid LOCK prefix")), UNKNOWN);
+    }
     if i.pre.lockish && crate::interrupt::atomic_locked() && locked_step(ctx, i) {
         return (Flow::Next, UNKNOWN);
     }
@@ -835,8 +999,25 @@ fn step_class(ctx: &mut Context, i: &Dec, prev_ffree_st0: bool) -> (Flow, u8) {
             UNKNOWN,
         );
         #[cfg(feature = "x64")]
-        if sse(ctx, i) {
-            return (Flow::Next, SSE);
+        if let Some(why) = raises_ud(i) {
+            return (Flow::Jump(illegal(ctx, i, why)), UNKNOWN);
+        }
+        #[cfg(feature = "x64")]
+        if !crate::exe::has_sse() {
+            note_sse_no_flag(i);
+        }
+        #[cfg(feature = "x64")]
+        if i.pre.align16 {
+            let a = ea(ctx, i);
+            if a & 15 != 0
+                && let Some(to) = gp_unaligned(ctx, i, a)
+            {
+                return (Flow::Fault(to), UNKNOWN);
+            }
+        }
+        #[cfg(feature = "x64")]
+        if let Some(flow) = sse(ctx, i) {
+            return (flow, SSE);
         }
     }
     if math(ctx, i) {
@@ -848,8 +1029,19 @@ fn step_class(ctx: &mut Context, i: &Dec, prev_ffree_st0: bool) -> (Flow, u8) {
     if misc(ctx, i) {
         return (Flow::Next, MISC);
     }
-    if fpu(ctx, i, prev_ffree_st0) {
-        return (Flow::Next, FPU);
+    if i.pre.align16 {
+        if let Some(why) = raises_ud(i) {
+            return (Flow::Jump(illegal(ctx, i, why)), UNKNOWN);
+        }
+        let a = ea(ctx, i);
+        if a & 15 != 0
+            && let Some(to) = gp_unaligned(ctx, i, a)
+        {
+            return (Flow::Fault(to), UNKNOWN);
+        }
+    }
+    if let Some(flow) = fpu(ctx, i) {
+        return (flow, FPU);
     }
     if mmx(ctx, i) {
         return (Flow::Next, MMX);
@@ -867,7 +1059,6 @@ fn step_class(ctx: &mut Context, i: &Dec, prev_ffree_st0: bool) -> (Flow, u8) {
 /// runs and the hint is learned again.
 pub fn step_hinted(ctx: &mut Context, i: &Dec, hint: &std::cell::Cell<u8>) -> Flow {
     crate::ircount::step(Some(i.ip32()));
-    let prev_ffree_st0 = take_ffree_st0(i.ip32());
     use class::*;
     let h = hint.get();
     // With parallel threads (atomic_locked), a lock-prefixed instruction or xchg always goes
@@ -875,14 +1066,22 @@ pub fn step_hinted(ctx: &mut Context, i: &Dec, hint: &std::cell::Cell<u8>) -> Fl
     // declined once (an operand in the VGA window, a shape it doesn't take) a MATH or MISC hint
     // was learned, and taking that hint at an ordinary address would skip the atomic path.
     if h != UNKNOWN && !(i.pre.lockish && crate::interrupt::atomic_locked()) {
+        if i.pre.align16 {
+            let a = ea(ctx, i);
+            if a & 15 != 0
+                && let Some(to) = gp_unaligned(ctx, i, a)
+            {
+                return Flow::Fault(to);
+            }
+        }
         let done = match h {
             CONTROL => control_flow(ctx, i),
             DIVIDE => divide(ctx, i),
-            SSE => sse(ctx, i).then_some(Flow::Next),
+            SSE => sse(ctx, i),
             MATH => math(ctx, i).then_some(Flow::Next),
             STRING => string(ctx, i).then_some(Flow::Next),
             MISC => misc(ctx, i).then_some(Flow::Next),
-            FPU => fpu(ctx, i, prev_ffree_st0).then_some(Flow::Next),
+            FPU => fpu(ctx, i),
             MMX => mmx(ctx, i).then_some(Flow::Next),
             _ => None,
         };
@@ -890,7 +1089,7 @@ pub fn step_hinted(ctx: &mut Context, i: &Dec, hint: &std::cell::Cell<u8>) -> Fl
             return flow;
         }
     }
-    let (flow, c) = step_class(ctx, i, prev_ffree_st0);
+    let (flow, c) = step_class(ctx, i);
     if c != UNKNOWN {
         hint.set(c);
     }
@@ -911,36 +1110,149 @@ fn loop_counts_cx(i: &Instruction) -> bool {
     )
 }
 
+/// Whether a near call/jmp in 32-bit mode uses a 16-bit operand size (`66` prefix).
+fn is_branch16(i: &Dec) -> bool {
+    i.op0_kind() == OpKind::NearBranch16
+        || (i.op0_kind() != OpKind::NearBranch32 && size_of(i, 0) == 2)
+}
+
+/// Target `(selector, offset)` of a far `JMP` or `CALL` (`m16:32`, `m16:16`, `ptr16:32`, `ptr16:16`).
+fn far_target(ctx: &Context, i: &Dec) -> (u16, u32) {
+    use iced_x86::Code;
+    match i.code() {
+        Code::Jmp_ptr1632 | Code::Call_ptr1632 => (i.far_branch_selector(), i.far_branch32()),
+        Code::Jmp_ptr1616 | Code::Call_ptr1616 => {
+            (i.far_branch_selector(), i.far_branch16() as u32)
+        }
+        Code::Jmp_m1632 | Code::Call_m1632 => {
+            let a = ea(ctx, i);
+            let ofs = ctx.memory.read::<u32>(a);
+            let sel = ctx.memory.read::<u16>(a.wrapping_add(4));
+            (sel, ofs)
+        }
+        _ => {
+            let a = ea(ctx, i);
+            let ofs = ctx.memory.read::<u16>(a) as u32;
+            let sel = ctx.memory.read::<u16>(a.wrapping_add(2));
+            (sel, ofs)
+        }
+    }
+}
+
 /// jmp/call/ret, conditional jumps and loops (tc control_flow.rs and func.rs).
 fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
     use Mnemonic::*;
+    use iced_x86::Code;
     let target = |ctx: &Context| match i.op0_kind() {
         OpKind::NearBranch32 => i.near_branch32(),
+        OpKind::NearBranch16 => i.near_branch16() as u32,
         _ => get(ctx, i, 0),
     };
+    let near_branch = |i: &Instruction| match i.op0_kind() {
+        OpKind::NearBranch16 => i.near_branch16() as u32,
+        _ => i.near_branch32(),
+    };
     Some(match i.mnemonic() {
-        // irops: a far jump through memory (`jmp m16:32`, ff /5) in a Windows program: to the
-        // pointer's offset dword. The selector word after it is not read, as translated code
-        // doesn't (tc codegen func.rs indirect_target; issue 2968). A flat DOS program's is
-        // not taken (the operand read below names it); real mode has its own (interp/real.rs).
-        Jmp if i.code() == iced_x86::Code::Jmp_m1632 && !crate::dos::installed() => {
-            Flow::Jump(ctx.memory.read::<u32>(ea(ctx, i)))
+        // Far jump (m16:32, m16:16, ptr16:32, ptr16:16): in Windows mode ignore the selector as
+        // at 64f95f635 (Windows code is flat and regs.cs is 0); in flat DOS mode add the
+        // selector's base.
+        Jmp if matches!(
+            i.code(),
+            Code::Jmp_m1632 | Code::Jmp_m1616 | Code::Jmp_ptr1632 | Code::Jmp_ptr1616
+        ) =>
+        {
+            if !crate::dos::installed() {
+                let ofs = match i.code() {
+                    Code::Jmp_m1632 => ctx.memory.read::<u32>(ea(ctx, i)),
+                    Code::Jmp_m1616 => ctx.memory.read::<u16>(ea(ctx, i)) as u32,
+                    Code::Jmp_ptr1632 => i.far_branch32(),
+                    _ => i.far_branch16() as u32,
+                };
+                Flow::Jump(ofs)
+            } else {
+                let (sel, ofs) = far_target(ctx, i);
+                Flow::Jump(ofs.wrapping_add(crate::dos::seg_base_of(sel)))
+            }
         }
-        Jmp => Flow::Jump(target(ctx)),
-        Call => Flow::Call(target(ctx)),
+        Jmp => {
+            let t = target(ctx);
+            Flow::Jump(if is_branch16(i) { t & 0xffff } else { t })
+        }
+        // Far call (m16:32, m16:16, ptr16:32, ptr16:16): ignore the selector in Windows mode,
+        // apply selector base in flat DOS mode; push CS slot (4 bytes for 32-bit, 2 bytes for
+        // 16-bit), then caller pushes return EIP/IP.
+        Call if matches!(
+            i.code(),
+            Code::Call_m1632 | Code::Call_m1616 | Code::Call_ptr1632 | Code::Call_ptr1616
+        ) =>
+        {
+            let wide = matches!(i.code(), Code::Call_m1632 | Code::Call_ptr1632);
+            let ofs = if !crate::dos::installed() {
+                match i.code() {
+                    Code::Call_m1632 => ctx.memory.read::<u32>(ea(ctx, i)),
+                    Code::Call_m1616 => ctx.memory.read::<u16>(ea(ctx, i)) as u32,
+                    Code::Call_ptr1632 => i.far_branch32(),
+                    _ => i.far_branch16() as u32,
+                }
+            } else {
+                let (sel, ofs) = far_target(ctx, i);
+                ofs.wrapping_add(crate::dos::seg_base_of(sel))
+            };
+            if wide {
+                ctx.push32(ctx.cpu.regs.cs as u32);
+                Flow::Call(ofs)
+            } else {
+                ctx.push16_flat(ctx.cpu.regs.cs);
+                Flow::Call16(ofs & 0xffff)
+            }
+        }
+        Call => {
+            let t = target(ctx);
+            if is_branch16(i) {
+                Flow::Call16(t & 0xffff)
+            } else {
+                Flow::Call(t)
+            }
+        }
         Ret => {
-            let t = ctx.pop32();
+            let o16 = matches!(i.code(), Code::Retnw | Code::Retnw_imm16);
+            let t = if o16 {
+                ctx.pop16_flat() as u32
+            } else {
+                ctx.pop32()
+            };
             if i.op_count() == 1 {
                 ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(i.immediate16() as u32);
             }
             Flow::Ret(t)
         }
-        // A protected-mode interrupt handler's return (an interpreted AIL/32 driver's IRQ
-        // handler): eip, then cs and eflags, which the caller restores, as translated iretd
-        // does (tc codegen func.rs).
+        // Protected-mode interrupt return (Intel SDM vol. 2A IRET/IRETD, same privilege level):
+        // pops EIP, CS (ignored in flat Windows/DOS code), and EFLAGS (12 bytes for IRETD; 6 bytes
+        // for 16-bit IRETW), and restores EFLAGS (plus DOS IF when installed).
         Iretd => {
-            let t = ctx.pop32();
-            ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(8);
+            let esp = ctx.cpu.regs.esp;
+            let t = ctx.memory.read::<u32>(esp);
+            let eflags = ctx.memory.read::<u32>(esp.wrapping_add(8));
+            ctx.cpu.regs.esp = esp.wrapping_add(12);
+            popped_if(eflags, i);
+            ctx.cpu.flags = Flags::from_bits_retain(Flags::popped_32(
+                ctx.cpu.flags.bits(),
+                eflags,
+                crate::dos::installed(),
+            ));
+            Flow::Ret(t)
+        }
+        Iret => {
+            let esp = ctx.cpu.regs.esp;
+            let t = ctx.memory.read::<u16>(esp) as u32;
+            let flags16 = ctx.memory.read::<u16>(esp.wrapping_add(4)) as u32;
+            ctx.cpu.regs.esp = esp.wrapping_add(6);
+            popped_if(flags16, i);
+            ctx.cpu.flags = Flags::from_bits_retain(Flags::popped_16(
+                ctx.cpu.flags.bits(),
+                flags16 as u16,
+                crate::dos::installed(),
+            ));
             Flow::Ret(t)
         }
         // irops: a far return (Intel SDM vol. 2B RET, same privilege level): eip, then the
@@ -953,10 +1265,7 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
         // 0000FFFFH; CS <- Pop() (16-bit); then ESP <- ESP + SRC (imm16). So eip is the
         // zero-extended IP, the selector is the word after it, and the pops take 4 bytes.
         Retf => {
-            let o16 = matches!(
-                i.code(),
-                iced_x86::Code::Retfw | iced_x86::Code::Retfw_imm16
-            );
+            let o16 = matches!(i.code(), Code::Retfw | Code::Retfw_imm16);
             let esp = ctx.cpu.regs.esp;
             let sel = if o16 {
                 ctx.memory.read::<u16>(esp.wrapping_add(2))
@@ -967,22 +1276,22 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
                 retf_far(ctx, i, sel);
             }
             let t = if o16 {
-                ctx.pop16_flat() as u32
+                ctx.memory.read::<u16>(esp) as u32
             } else {
-                ctx.pop32()
+                ctx.memory.read::<u32>(esp)
             };
             let n = if i.op_count() == 1 {
                 i.immediate16() as u32
             } else {
                 0
             };
-            let cs_slot = if o16 { 2 } else { 4 };
-            ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_add(cs_slot).wrapping_add(n);
+            let pops = if o16 { 4u32 } else { 8u32 };
+            ctx.cpu.regs.esp = esp.wrapping_add(pops).wrapping_add(n);
             Flow::Ret(t)
         }
         Jo | Jno | Jb | Jae | Je | Jne | Jbe | Ja | Js | Jns | Jp | Jnp | Jl | Jge | Jle | Jg => {
             if cond(ctx, i.condition_code()) {
-                Flow::Jump(i.near_branch32())
+                Flow::Jump(near_branch(i))
             } else {
                 Flow::Next
             }
@@ -995,7 +1304,7 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
                 c & 0xffff == 0
             };
             if zero {
-                Flow::Jump(i.near_branch32())
+                Flow::Jump(near_branch(i))
             } else {
                 Flow::Next
             }
@@ -1022,7 +1331,7 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
                     _ => true,
                 };
             if go {
-                Flow::Jump(i.near_branch32())
+                Flow::Jump(near_branch(i))
             } else {
                 Flow::Next
             }
@@ -1033,19 +1342,26 @@ fn control_flow(ctx: &mut Context, i: &Dec) -> Option<Flow> {
 
 // irops: retf, aam/aad and aaa/aas/daa/das (runtime ops/bcd.rs).
 
-/// retf to selector `sel`, not cs, in a Win32 program: other code segments aren't modelled, so
-/// it is reported (THESEUS_FAIL kind `retf-far`) and stops, as `unimplemented` does.
+/// Far transfer (`retf`, `iretd`, `jmp far`, `call far`) to selector `sel`, not cs, in a Win32
+/// program: other code segments aren't modelled, so it is reported (THESEUS_FAIL kind
+/// `retf-far`) and stops, as `unimplemented` does.
 #[cold]
 #[inline(never)]
-fn retf_far(ctx: &Context, i: &Instruction, sel: u16) -> ! {
+fn far_transfer_err(ctx: &Context, i: &Instruction, kind: &str, sel: u16) -> ! {
     ctx.dump();
     let ip = i.ip32();
     crate::note_failure("retf-far", ip);
     panic!(
-        "interp: retf at {ip:#x} to selector {sel:#x}, cs is {:#x}: other code segments are \
+        "interp: {kind} at {ip:#x} to selector {sel:#x}, cs is {:#x}: other code segments are \
          not modelled",
         ctx.cpu.regs.cs
     );
+}
+
+#[cold]
+#[inline(never)]
+fn retf_far(ctx: &Context, i: &Instruction, sel: u16) -> ! {
+    far_transfer_err(ctx, i, "retf", sel)
 }
 
 /// The decimal adjusts (runtime ops/bcd.rs). aam with imm8 0 is a divide error, which goes to
@@ -1122,30 +1438,43 @@ fn math(ctx: &mut Context, i: &Dec) -> bool {
     let m = i.mnemonic();
     match m {
         And | Or | Add | Sub | Sbb | Xor | Shl | Sal | Shr | Sar | Rol | Ror | Rcl | Rcr => {
-            let v = binop(ctx, i, m);
+            let mut f = ctx.cpu.flags;
+            let v = binop(ctx, i, m, &mut f);
             set(ctx, i, 0, v);
+            ctx.cpu.flags = f;
         }
         Adc => {
-            let carry = ctx.cpu.flags.contains(Flags::CF) as u32;
+            let mut f = ctx.cpu.flags;
+            let carry = f.contains(Flags::CF) as u32;
             let (x, y) = (get(ctx, i, 0), get(ctx, i, 1));
-            let f = &mut ctx.cpu.flags;
             let v = by_size!(size_of(i, 0), ctx, i, |T| addc(
-                x as T, y as T, carry as T, f
+                x as T, y as T, carry as T, &mut f
             ));
             set(ctx, i, 0, v);
+            ctx.cpu.flags = f;
         }
         Shld | Shrd => {
-            if size_of(i, 0) != 4 {
-                unimplemented(ctx, i, "16-bit form (tc has none)");
-            }
             let (x, y, n) = (get(ctx, i, 0), get(ctx, i, 1), get(ctx, i, 2) as u8);
-            let f = &mut ctx.cpu.flags;
-            let v = if m == Shld {
-                shld(x, y, n, f)
-            } else {
-                shrd(x, y, n, f)
+            let mut f = ctx.cpu.flags;
+            let v = match size_of(i, 0) {
+                2 => {
+                    if m == Shld {
+                        shld16(x as u16, y as u16, n, &mut f) as u32
+                    } else {
+                        shrd16(x as u16, y as u16, n, &mut f) as u32
+                    }
+                }
+                4 => {
+                    if m == Shld {
+                        shld(x, y, n, &mut f)
+                    } else {
+                        shrd(x, y, n, &mut f)
+                    }
+                }
+                _ => unimplemented(ctx, i, "shld/shrd operand size"),
             };
             set(ctx, i, 0, v);
+            ctx.cpu.flags = f;
         }
         Mul => {
             let y = get(ctx, i, 0);
@@ -1200,13 +1529,14 @@ fn math(ctx: &mut Context, i: &Dec) -> bool {
         }
         Neg | Dec | Inc => {
             let x = get(ctx, i, 0);
-            let f = &mut ctx.cpu.flags;
+            let mut f = ctx.cpu.flags;
             let v = by_size!(size_of(i, 0), ctx, i, |T| match m {
-                Neg => neg(x as T, f),
-                Dec => dec(x as T, f),
-                _ => inc(x as T, f),
+                Neg => neg(x as T, &mut f),
+                Dec => dec(x as T, &mut f),
+                _ => inc(x as T, &mut f),
             });
             set(ctx, i, 0, v);
+            ctx.cpu.flags = f;
         }
         _ => return false,
     }
@@ -1216,7 +1546,41 @@ fn math(ctx: &mut Context, i: &Dec) -> bool {
 /// String instructions through the runtime's own (tc string.rs, 32-bit code).
 fn string(ctx: &mut Context, i: &Dec) -> bool {
     use Mnemonic::*;
-    let seg = || reg_get(ctx, i.memory_segment()) as u16;
+    let m = i.mnemonic();
+    if !matches!(
+        m,
+        Movsb
+            | Movsw
+            | Movsd
+            | Stosb
+            | Stosw
+            | Stosd
+            | Lodsb
+            | Lodsw
+            | Lodsd
+            | Cmpsb
+            | Cmpsw
+            | Cmpsd
+            | Scasb
+            | Scasw
+            | Scasd
+    ) {
+        return false;
+    }
+    let size = match m {
+        Movsb | Stosb | Lodsb | Cmpsb | Scasb => 1,
+        Movsw | Stosw | Lodsw | Cmpsw | Scasw => 2,
+        _ => 4,
+    };
+    let seg_base = |ctx: &Context, r: Register| {
+        if ctx.cpu.real_mode {
+            crate::segofs::segofs(reg_get(ctx, r) as u16, 0)
+        } else {
+            segment_base(ctx, r)
+        }
+    };
+    let addr16 =
+        (0..i.op_count()).any(|k| matches!(i.op_kind(k), OpKind::MemorySegSI | OpKind::MemoryESDI));
     let rep = i.has_rep_prefix() || i.has_repne_prefix();
     let cond_rep = i.has_repe_prefix() || i.has_repne_prefix();
     let rep_kind = if i.has_repe_prefix() {
@@ -1224,24 +1588,73 @@ fn string(ctx: &mut Context, i: &Dec) -> bool {
     } else {
         Rep::REPNE
     };
-    match i.mnemonic() {
-        Movsb | Movsw | Movsd => {
-            let s = seg();
-            if rep {
-                ctx.rep_movs32(i.memory_size().size() as u32, s);
-            } else {
-                match i.mnemonic() {
-                    Movsb => ctx.movsb(s),
-                    Movsw => ctx.movsw(s),
-                    _ => ctx.movsd(s),
+    if addr16 {
+        let dst_base = seg_base(ctx, Register::ES);
+        match m {
+            Movsb | Movsw | Movsd => {
+                let sb = seg_base(ctx, i.memory_segment());
+                if rep {
+                    ctx.rep16(Rep::REP, |ctx: &mut Context| {
+                        ctx.movs16_base(size, sb, dst_base)
+                    });
+                } else {
+                    ctx.movs16_base(size, sb, dst_base);
                 }
+            }
+            Stosb | Stosw | Stosd => {
+                if rep {
+                    ctx.rep16(Rep::REP, |ctx: &mut Context| {
+                        ctx.stos16_base(size, dst_base)
+                    });
+                } else {
+                    ctx.stos16_base(size, dst_base);
+                }
+            }
+            Lodsb | Lodsw | Lodsd => {
+                let sb = seg_base(ctx, i.memory_segment());
+                if rep {
+                    ctx.rep16(Rep::REP, |ctx: &mut Context| ctx.lods16_base(size, sb));
+                } else {
+                    ctx.lods16_base(size, sb);
+                }
+            }
+            Cmpsb | Cmpsw | Cmpsd => {
+                let sb = seg_base(ctx, i.memory_segment());
+                if cond_rep {
+                    ctx.rep16(rep_kind, |ctx: &mut Context| {
+                        ctx.cmps16_base(size, sb, dst_base)
+                    });
+                } else {
+                    ctx.cmps16_base(size, sb, dst_base);
+                }
+            }
+            Scasb | Scasw | Scasd => {
+                if cond_rep {
+                    ctx.rep16(rep_kind, |ctx: &mut Context| {
+                        ctx.scas16_base(size, dst_base)
+                    });
+                } else {
+                    ctx.scas16_base(size, dst_base);
+                }
+            }
+            _ => unreachable!(),
+        }
+        return true;
+    }
+    match m {
+        Movsb | Movsw | Movsd => {
+            let sb = seg_base(ctx, i.memory_segment());
+            if rep {
+                ctx.rep_movs32_base_interp(size, sb);
+            } else {
+                ctx.movs32_base(size, sb);
             }
         }
         Stosb | Stosw | Stosd => {
             if rep {
-                ctx.rep_stos32(i.memory_size().size() as u32);
+                ctx.rep_stos32_interp(size);
             } else {
-                match i.mnemonic() {
+                match m {
                     Stosb => ctx.stosb(),
                     Stosw => ctx.stosw(),
                     _ => ctx.stosd(),
@@ -1249,33 +1662,23 @@ fn string(ctx: &mut Context, i: &Dec) -> bool {
             }
         }
         Lodsb | Lodsw | Lodsd => {
-            let s = seg();
-            let f = match i.mnemonic() {
-                Lodsb => Context::lodsb,
-                Lodsw => Context::lodsw,
-                _ => Context::lodsd,
-            };
+            let sb = seg_base(ctx, i.memory_segment());
             if rep {
-                ctx.rep32(Rep::REP, |ctx: &mut Context| f(ctx, s));
+                ctx.rep32(Rep::REP, |ctx: &mut Context| ctx.lods32_base(size, sb));
             } else {
-                f(ctx, s);
+                ctx.lods32_base(size, sb);
             }
         }
         Cmpsb | Cmpsw | Cmpsd => {
-            let s = seg();
-            let f = match i.mnemonic() {
-                Cmpsb => Context::cmpsb,
-                Cmpsw => Context::cmpsw,
-                _ => Context::cmpsd,
-            };
+            let sb = seg_base(ctx, i.memory_segment());
             if cond_rep {
-                ctx.rep32(rep_kind, |ctx: &mut Context| f(ctx, s));
+                ctx.rep32(rep_kind, |ctx: &mut Context| ctx.cmps32_base(size, sb));
             } else {
-                f(ctx, s);
+                ctx.cmps32_base(size, sb);
             }
         }
         Scasb | Scasw | Scasd => {
-            let f = match i.mnemonic() {
+            let f = match m {
                 Scasb => Context::scasb,
                 Scasw => Context::scasw,
                 _ => Context::scasd,
@@ -1286,7 +1689,7 @@ fn string(ctx: &mut Context, i: &Dec) -> bool {
                 f(ctx);
             }
         }
-        _ => return false,
+        _ => unreachable!(),
     }
     true
 }
@@ -1306,6 +1709,8 @@ fn bit_offset(ctx: &Context, i: &Dec) -> i32 {
 /// The word of the bit string bt* addresses with a register index, and the bit in it: a word of
 /// the operand's size, the signed offset / the operand's bits away (Intel SDM vol. 2A BT: 2
 /// bytes at the effective address + 2 * (BitOffset DIV 16), or 4 at + 4 * (BitOffset DIV 32)).
+/// Under 16-bit addressing (`addr16`), the signed byte delta wraps within the 64 KB segment
+/// offset before adding the segment base (Intel SDM vol. 1 3.3.6, 3.7.5).
 fn bit_word(ctx: &Context, i: &Dec) -> (u32, u32) {
     let off = bit_offset(ctx, i);
     let (words, bit) = if size_of(i, 0) == 2 {
@@ -1313,7 +1718,19 @@ fn bit_word(ctx: &Context, i: &Dec) -> (u32, u32) {
     } else {
         ((off >> 5) * 4, off & 31)
     };
-    (ea(ctx, i).wrapping_add(words as u32), bit as u32)
+    let offset = ea_offset(ctx, i).wrapping_add(words as u32);
+    let offset = if addr16(i.instr) {
+        offset & 0xffff
+    } else {
+        offset
+    };
+    let at = if ctx.cpu.real_mode {
+        let seg = reg_get(ctx, i.memory_segment()) as u16;
+        crate::segofs::segofs(seg, 0).wrapping_add(offset)
+    } else {
+        offset.wrapping_add(segment_base(ctx, i.memory_segment()))
+    };
+    (at, bit as u32)
 }
 
 /// A locked instruction (or xchg with memory, locked by definition) on its memory operand, done
@@ -1327,6 +1744,9 @@ fn bit_word(ctx: &Context, i: &Dec) -> (u32, u32) {
 /// planes). The null-page check is Memory::atomic_*'s. Only in parallel mode (step).
 pub(crate) fn locked_step(ctx: &mut Context, i: &Dec) -> bool {
     use Mnemonic::*;
+    if invalid_lock(i) {
+        return false;
+    }
     let Some(m) = (0..i.op_count()).find(|&n| i.op_kind(n) == OpKind::Memory) else {
         return false;
     };
@@ -1478,13 +1898,28 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             }
         }
         Pop => {
-            // pop [esp+n] addresses with esp already incremented, as the translation does
-            // (it pops first, then computes the address).
-            let v = match size_of(i, 0) {
-                2 => ctx.pop16_flat() as u32,
-                _ => ctx.pop32(),
+            // pop [esp+n] addresses with esp already incremented (Intel SDM POP), but ESP is
+            // committed only after a memory destination write succeeds (E8.1).
+            let size = size_of(i, 0);
+            let old_esp = ctx.cpu.regs.esp;
+            let (v, new_esp) = match size {
+                2 => (
+                    ctx.memory.read::<u16>(old_esp) as u32,
+                    old_esp.wrapping_add(2),
+                ),
+                _ => (ctx.memory.read::<u32>(old_esp), old_esp.wrapping_add(4)),
             };
-            set(ctx, i, 0, v);
+            if i.op_kind(0) == OpKind::Memory {
+                let a = ea_with_esp(ctx, i, new_esp);
+                match size {
+                    2 => ctx.memory.write::<u16>(a, v as u16),
+                    _ => ctx.memory.write::<u32>(a, v),
+                }
+                ctx.cpu.regs.esp = new_esp;
+            } else {
+                ctx.cpu.regs.esp = new_esp;
+                set(ctx, i, 0, v);
+            }
         }
         Pushad => ctx.pushad(),
         Popad => ctx.popad(),
@@ -1494,16 +1929,44 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         // les/lds/lfs/lgs/lss r, m16:32 (m16:16 under 66): the offset, then the selector (Intel
         // SDM vol. 2 LDS/LES/LFS/LGS/LSS). AIL/32's A32SBDG.DLL takes far pointers with les.
         Les | Lds | Lfs | Lgs | Lss => {
-            let a = ea(ctx, i);
             let wide = size_of(i, 0) == 4;
-            let off = if wide {
-                ctx.memory.read::<u32>(a)
+            let sz = if wide { 4u32 } else { 2u32 };
+            let (off, sel) = if ctx.cpu.real_mode && addr16(i.instr) {
+                let seg = reg_get(ctx, i.memory_segment()) as u16;
+                let base_off = ea_offset_any(ctx, i.instr) as u16;
+                (
+                    read_real_seg(ctx, seg, base_off, sz),
+                    read_real_seg(ctx, seg, base_off.wrapping_add(sz as u16), 2) as u16,
+                )
+            } else if addr16(i) {
+                let base = segment_base(ctx, i.memory_segment());
+                let base_off = ea_offset_any(ctx, i.instr) as u16;
+                let read16 = |o: u16| -> u16 {
+                    if o == 0xffff {
+                        let lo = ctx.memory.read::<u8>(base.wrapping_add(0xffff));
+                        let hi = ctx.memory.read::<u8>(base);
+                        u16::from_le_bytes([lo, hi])
+                    } else {
+                        ctx.memory.read::<u16>(base.wrapping_add(o as u32))
+                    }
+                };
+                let off = if wide {
+                    read16(base_off) as u32 | (read16(base_off.wrapping_add(2)) as u32) << 16
+                } else {
+                    read16(base_off) as u32
+                };
+                let sel = read16(base_off.wrapping_add(sz as u16));
+                (off, sel)
             } else {
-                ctx.memory.read::<u16>(a) as u32
+                let a = ea(ctx, i);
+                let off = if wide {
+                    ctx.memory.read::<u32>(a)
+                } else {
+                    ctx.memory.read::<u16>(a) as u32
+                };
+                let sel = ctx.memory.read::<u16>(a.wrapping_add(sz));
+                (off, sel)
             };
-            let sel = ctx
-                .memory
-                .read::<u16>(a.wrapping_add(if wide { 4 } else { 2 }));
             let seg = match m {
                 Les => Register::ES,
                 Lds => Register::DS,
@@ -1543,20 +2006,24 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         }
         Cmove | Cmovne | Cmovb | Cmovae | Cmova | Cmovbe | Cmovs | Cmovns | Cmovl | Cmovge
         | Cmovg | Cmovle | Cmovo | Cmovno | Cmovp | Cmovnp => {
-            // The destination is written whether or not the condition holds.
+            // Intel SDM vol. 2A CMOVcc (Operation: temp := SRC; IF condition THEN DEST := temp):
+            // memory operands are always read regardless of the condition.
+            let src = get(ctx, i, 1);
+            let dst = get(ctx, i, 0);
             let v = if cond(ctx, i.condition_code()) {
-                get(ctx, i, 1)
+                src
             } else {
-                get(ctx, i, 0)
+                dst
             };
             set(ctx, i, 0, v);
         }
         Xadd => {
             let (old, other) = (get(ctx, i, 0), get(ctx, i, 1));
-            let f = &mut ctx.cpu.flags;
-            let sum = by_size!(size_of(i, 0), ctx, i, |T| add(old as T, other as T, f));
+            let mut f = ctx.cpu.flags;
+            let sum = by_size!(size_of(i, 0), ctx, i, |T| add(old as T, other as T, &mut f));
             // Memory first: the source register may be in its address, which the processor
-            // forms once. A register last: xadd eax, eax leaves the sum (SDM vol. 2D XADD).
+            // forms once, and flags/registers commit only after the store succeeds (E8.1).
+            // A register last: xadd eax, eax leaves the sum (SDM vol. 2D XADD).
             if i.op_kind(0) == OpKind::Memory {
                 set(ctx, i, 0, sum);
                 set(ctx, i, 1, old);
@@ -1564,6 +2031,7 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
                 set(ctx, i, 1, old);
                 set(ctx, i, 0, sum);
             }
+            ctx.cpu.flags = f;
         }
         Cmpxchg => {
             let acc = match size_of(i, 0) {
@@ -1573,13 +2041,18 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             };
             let (d, s) = (get(ctx, i, 0), get(ctx, i, 1));
             let a = reg_get(ctx, acc);
-            let f = &mut ctx.cpu.flags;
-            let _ = by_size!(size_of(i, 0), ctx, i, |T| sub(a as T, d as T, f));
-            if ctx.cpu.flags.contains(Flags::ZF) {
+            let mut f = ctx.cpu.flags;
+            let _ = by_size!(size_of(i, 0), ctx, i, |T| sub(a as T, d as T, &mut f));
+            if f.contains(Flags::ZF) {
                 set(ctx, i, 0, s);
             } else {
+                // Intel SDM vol. 2A CMPXCHG: writes DEST back even on mismatch ("DEST := DEST").
+                if i.op_kind(0) == OpKind::Memory {
+                    set(ctx, i, 0, d);
+                }
                 reg_set(ctx, acc, d);
             }
+            ctx.cpu.flags = f;
         }
         // Not in tc (no translation has needed it): edx:eax against the qword; equal, it gets
         // ecx:ebx and ZF, else edx:eax gets it. (Not atomic, as cmpxchg isn't.)
@@ -1592,6 +2065,8 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
                 let n = (r.ecx as u64) << 32 | r.ebx as u64;
                 ctx.memory.write::<u64>(a, n);
             } else {
+                // Intel SDM vol. 2A CMPXCHG8B: writes the read value back even on mismatch.
+                ctx.memory.write::<u64>(a, v);
                 ctx.cpu.regs.set_edx_eax(v);
             }
             ctx.cpu.flags.set(Flags::ZF, eq);
@@ -1636,13 +2111,22 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             };
             set(ctx, i, 0, v);
         }
+        Leave if i.code() == iced_x86::Code::Leavew => ctx.leave16_flat(),
         Leave => ctx.leave(),
         // irops: any nesting level (runtime ops/misc.rs enter).
+        Enter if i.code() == iced_x86::Code::Enterw_imm16_imm8 => {
+            ctx.enter16_flat(i.immediate16(), i.immediate8_2nd())
+        }
         Enter => ctx.enter(i.immediate16(), i.immediate8_2nd()),
         Xchg => {
             let (a, b) = (get(ctx, i, 0), get(ctx, i, 1));
-            set(ctx, i, 0, b);
-            set(ctx, i, 1, a);
+            if i.op_kind(1) == OpKind::Memory {
+                set(ctx, i, 1, a);
+                set(ctx, i, 0, b);
+            } else {
+                set(ctx, i, 0, b);
+                set(ctx, i, 1, a);
+            }
         }
         Not => {
             let v = !get(ctx, i, 0);
@@ -1666,20 +2150,20 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
                 } else {
                     ctx.memory.read::<u32>(at)
                 };
-                ctx.cpu.flags.set(Flags::CF, (v >> bit) & 1 != 0);
                 if m != Bt && word {
                     ctx.memory.write::<u16>(at, apply(v, bit) as u16);
                 } else if m != Bt {
                     ctx.memory.write::<u32>(at, apply(v, bit));
                 }
+                ctx.cpu.flags.set(Flags::CF, (v >> bit) & 1 != 0);
             } else {
                 let size = size_of(i, 0) * 8;
                 let bit = get(ctx, i, 1) % size;
                 let v = get(ctx, i, 0);
-                ctx.cpu.flags.set(Flags::CF, (v >> bit) & 1 != 0);
                 if m != Bt {
                     set(ctx, i, 0, apply(v, bit));
                 }
+                ctx.cpu.flags.set(Flags::CF, (v >> bit) & 1 != 0);
             }
         }
         Bsf | Bsr => {
@@ -1696,8 +2180,10 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
                 set(ctx, i, 0, index);
             }
         }
-        // tzcnt (BMI1): trailing zeros, the operand's width for 0; CF for a 0 source, ZF for a 0
-        // result (as tc's codegen/misc.rs).
+        // tzcnt (BMI1, F3 0F BC): trailing zeros, the operand's width for 0; CF for a 0 source,
+        // ZF for a 0 result (as tc's codegen/misc.rs and jit front.rs). Deliberately kept as
+        // BMI1 TZCNT even though cpuid leaf 0 max leaf is 1 (BMI1 = 0): Wine's d3d9 tests emit
+        // tzcnt without a BMI1 CPUID check (commit 0f5c42ed9; tests::tzcnt, tc_bit_scans).
         Tzcnt => {
             let size = size_of(i, 0) * 8;
             let v = get(ctx, i, 1);
@@ -1713,6 +2199,7 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         Lahf => {
             let ah = (flag(ctx, Flags::SF) as u32) << 7
                 | (flag(ctx, Flags::ZF) as u32) << 6
+                | (flag(ctx, Flags::AF) as u32) << 4
                 | (flag(ctx, Flags::PF) as u32) << 2
                 | 2
                 | flag(ctx, Flags::CF) as u32;
@@ -1723,6 +2210,7 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             let f = &mut ctx.cpu.flags;
             f.set(Flags::SF, ah & 0x80 != 0);
             f.set(Flags::ZF, ah & 0x40 != 0);
+            f.set(Flags::AF, ah & 0x10 != 0);
             f.set(Flags::PF, ah & 0x04 != 0);
             f.set(Flags::CF, ah & 0x01 != 0);
         }
@@ -1736,13 +2224,20 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
         Popf => {
             let v = ctx.pop16_flat();
             popped_if(v as u32, i);
-            ctx.cpu.flags =
-                Flags::from_bits_retain((ctx.cpu.flags.bits() & 0xffff_0000) | v as u32);
+            ctx.cpu.flags = Flags::from_bits_retain(Flags::popped_16(
+                ctx.cpu.flags.bits(),
+                v,
+                crate::dos::installed(),
+            ));
         }
         Popfd => {
             let v = ctx.pop32();
             popped_if(v, i);
-            ctx.cpu.flags = Flags::from_bits_retain(v);
+            ctx.cpu.flags = Flags::from_bits_retain(Flags::popped_32(
+                ctx.cpu.flags.bits(),
+                v,
+                crate::dos::installed(),
+            ));
         }
         Cbw => {
             let v = ctx.cpu.regs.get_al() as i8 as i16 as u16;
@@ -1758,8 +2253,10 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             ctx.cpu.regs.set_edx_eax(v);
         }
         Bswap => {
+            // Intel SDM vol. 2A BSWAP: 16-bit register operand is undefined; real Intel/AMD
+            // processors zero the low 16 bits while preserving the upper 16 bits.
             let v = match size_of(i, 0) {
-                2 => (get(ctx, i, 0) as u16).swap_bytes() as u32,
+                2 => 0,
                 _ => get(ctx, i, 0).swap_bytes(),
             };
             set(ctx, i, 0, v);
@@ -1799,17 +2296,72 @@ fn misc(ctx: &mut Context, i: &Dec) -> bool {
             crate::dos::int(ctx, i.immediate8(), i.next_ip32());
         }
         Xlatb => {
-            let s = reg_get(ctx, i.memory_segment()) as u16;
-            ctx.xlat(s);
+            let base = if ctx.cpu.real_mode {
+                crate::segofs::segofs(reg_get(ctx, i.memory_segment()) as u16, 0)
+            } else {
+                segment_base(ctx, i.memory_segment())
+            };
+            ctx.xlat_base(base, i.memory_base() == Register::BX);
         }
         _ => return false,
     }
     true
 }
 
+/// Effective offset evaluated with `ESP` substituted by `new_esp`, without mutating `ctx`.
+pub(super) fn ea_offset_with_esp_any(ctx: &Context, i: &Instruction, new_esp: u32) -> u32 {
+    if i.memory_base() != Register::ESP
+        && i.memory_index() != Register::ESP
+        && i.memory_base() != Register::SP
+        && i.memory_index() != Register::SP
+    {
+        return ea_offset_any(ctx, i);
+    }
+    let mut regs = ctx.cpu.regs;
+    regs.esp = new_esp;
+    let get_r = |r: Register| -> u32 {
+        if let Some((n, shift, mask)) = gpr_part(r) {
+            (gpr(&regs, n) >> shift) & mask
+        } else {
+            reg_get(ctx, r)
+        }
+    };
+    let mut a = i.memory_displacement32();
+    if i.memory_base() != Register::None {
+        a = a.wrapping_add(get_r(i.memory_base()));
+    }
+    if i.memory_index() != Register::None {
+        a = a.wrapping_add(get_r(i.memory_index()).wrapping_mul(i.memory_index_scale()));
+    }
+    if addr16(i) { a & 0xffff } else { a }
+}
+
+/// `ea` evaluated with `ESP` substituted by `new_esp`, without mutating `ctx.cpu.regs.esp`
+/// (used by `POP [mem]` so `POP [ESP+n]` uses post-increment ESP while remaining fault-atomic).
+pub(super) fn ea_with_esp_any(ctx: &Context, i: &Instruction, new_esp: u32) -> u32 {
+    let a = ea_offset_with_esp_any(ctx, i, new_esp);
+    if ctx.cpu.real_mode {
+        let seg = reg_get(ctx, i.memory_segment()) as u16;
+        crate::segofs::segofs(seg, 0).wrapping_add(a)
+    } else {
+        a.wrapping_add(segment_base(ctx, i.memory_segment()))
+    }
+}
+
+fn ea_with_esp(ctx: &Context, i: &Dec, new_esp: u32) -> u32 {
+    if i.memory_base() != Register::ESP
+        && i.memory_index() != Register::ESP
+        && i.memory_base() != Register::SP
+        && i.memory_index() != Register::SP
+    {
+        return ea(ctx, i);
+    }
+    ea_with_esp_any(ctx, i.instr, new_esp)
+}
+
 /// lea's address: the offset without a segment base (tc gen_addr_offset applies fs's base to
 /// lea too, but compilers never emit lea with an fs override).
-fn ea_offset_any(ctx: &Context, i: &Instruction) -> u32 {
+pub(super) fn ea_offset_any(ctx: &Context, i: &Instruction) -> u32 {
     let mut a = i.memory_displacement32();
     if i.memory_base() != Register::None {
         a = a.wrapping_add(reg_get(ctx, i.memory_base()));
@@ -1823,7 +2375,7 @@ fn ea_offset_any(ctx: &Context, i: &Instruction) -> u32 {
 /// Whether the memory operand uses 16-bit addressing (real-mode code without an address-size
 /// prefix, 32-bit code with one: [bx+si+disp16] and the like), whose offset wraps at 64K before
 /// the segment's base is added (Intel SDM vol. 1 3.3.6, 3.7.5; tests_addr16.rs, the processor).
-fn addr16(i: &Instruction) -> bool {
+pub(super) fn addr16(i: &Instruction) -> bool {
     let wide = |r: Register| r != Register::None && r.size() == 4;
     !wide(i.memory_base()) && !wide(i.memory_index()) && i.memory_displ_size() <= 2
 }
@@ -1919,7 +2471,7 @@ fn fpu_store_int(ctx: &mut Context, i: &Dec, v: i64) {
     }
 }
 
-fn fpu(ctx: &mut Context, i: &Dec, prev_ffree_st0: bool) -> bool {
+fn fpu(ctx: &mut Context, i: &Dec) -> Option<Flow> {
     use Mnemonic::*;
     let m = i.mnemonic();
     let st0 = |ctx: &Context| ctx.cpu.fpu.get(0);
@@ -2054,16 +2606,43 @@ fn fpu(ctx: &mut Context, i: &Dec, prev_ffree_st0: bool) -> bool {
             ctx.cpu.fpu.pop();
         }
         Fptan => {
-            ctx.cpu.fpu.set(0, st0(ctx).tan());
-            ctx.cpu.fpu.push(1.0);
+            let x = st0(ctx);
+            if FPU::trig_out_of_range(x) {
+                ctx.cpu.fpu.cc |= crate::fpu::Status::C2.bits();
+            } else {
+                ctx.cpu.fpu.cc &= !crate::fpu::Status::C2.bits();
+                ctx.cpu.fpu.set(0, x.tan());
+                ctx.cpu.fpu.push(1.0);
+            }
         }
         Fchs => ctx.cpu.fpu.set(0, -st0(ctx)),
-        Fsin => ctx.cpu.fpu.set(0, st0(ctx).sin()),
-        Fcos => ctx.cpu.fpu.set(0, st0(ctx).cos()),
+        Fsin => {
+            let x = st0(ctx);
+            if FPU::trig_out_of_range(x) {
+                ctx.cpu.fpu.cc |= crate::fpu::Status::C2.bits();
+            } else {
+                ctx.cpu.fpu.cc &= !crate::fpu::Status::C2.bits();
+                ctx.cpu.fpu.set(0, x.sin());
+            }
+        }
+        Fcos => {
+            let x = st0(ctx);
+            if FPU::trig_out_of_range(x) {
+                ctx.cpu.fpu.cc |= crate::fpu::Status::C2.bits();
+            } else {
+                ctx.cpu.fpu.cc &= !crate::fpu::Status::C2.bits();
+                ctx.cpu.fpu.set(0, x.cos());
+            }
+        }
         Fsincos => {
             let x = st0(ctx);
-            ctx.cpu.fpu.set(0, x.sin());
-            ctx.cpu.fpu.push(x.cos());
+            if FPU::trig_out_of_range(x) {
+                ctx.cpu.fpu.cc |= crate::fpu::Status::C2.bits();
+            } else {
+                ctx.cpu.fpu.cc &= !crate::fpu::Status::C2.bits();
+                ctx.cpu.fpu.set(0, x.sin());
+                ctx.cpu.fpu.push(x.cos());
+            }
         }
         // PC and RC (fpu_pc.rs, issue 2463). A NaN result is x86's, not the host's or the build's:
         // quiet(x) for a NaN, else the default NaN (fsqrt of a negative); probed with the host's
@@ -2116,6 +2695,7 @@ fn fpu(ctx: &mut Context, i: &Dec, prev_ffree_st0: bool) -> bool {
         Fcomi | Fcomip | Fucomi | Fucomip => {
             let (a, b) = (fpu_get(ctx, i, 0), fpu_get(ctx, i, 1));
             crate::ucomi(a, b, &mut ctx.cpu.flags);
+            ctx.cpu.fpu.cc &= !crate::fpu::Status::C1.bits();
             if matches!(m, Fcomip | Fucomip) {
                 ctx.cpu.fpu.pop();
             }
@@ -2140,30 +2720,12 @@ fn fpu(ctx: &mut Context, i: &Dec, prev_ffree_st0: bool) -> bool {
             set(ctx, i, 0, v);
         }
         Fnclex | Fnop => {}
-        // `ffree st(0)` is a pop, and a `fincstp` right after it part of that pop (see tc
-        // fpu.rs); `ffree st(i)` for i > 0 does nothing, except carrying a pending `ffree st(0)`
-        // mark across consecutive `ffree st(i)` instructions (e.g. `ffree st(0); ffree st(1);
-        // fincstp; fincstp`) so the first `fincstp` does not double-pop `st(0)` while the second
-        // pops `st(1)`.
-        Ffree if i.op0_register() == Register::ST0 => {
-            FFREE_ST0_END.with(|e| e.set(Some(i.next_ip32())));
-            ctx.cpu.fpu.pop();
-        }
-        Ffree => {
-            if prev_ffree_st0 {
-                FFREE_ST0_END.with(|e| e.set(Some(i.next_ip32())));
-            }
-        }
-        Fincstp if prev_ffree_st0 => {}
-        // Standalone `fincstp`: advance TOP by one (pop) without wrapping an empty stack
-        // (`st_top == 8`) to nearly full (`1`), which would silently drop subsequent `fld`s.
-        Fincstp => ctx.cpu.fpu.pop(),
-        // ffreep st(i): the register freed (no tags in the model), then a pop.
-        Ffreep => ctx.cpu.fpu.pop(),
+        Ffree => ctx.cpu.fpu.free(st_index(i.op0_register())),
+        Ffreep => ctx.cpu.fpu.freep(st_index(i.op0_register())),
+        Fincstp => ctx.cpu.fpu.incstp(),
         // fneni, fndisi: the 8087's interrupt mask; no-ops from the 80287 on.
         Fneni | Fndisi => {}
-        // fdecstp: TOP - 1 mod 8 (an empty stack's 8 is TOP 0, so 7).
-        Fdecstp => ctx.cpu.fpu.st_top = (ctx.cpu.fpu.st_top + 7) & 7,
+        Fdecstp => ctx.cpu.fpu.decstp(),
         Fxtract => ctx.cpu.fpu.fxtract(),
         Fbld => {
             let a = ea(ctx, i);
@@ -2174,11 +2736,7 @@ fn fpu(ctx: &mut Context, i: &Dec, prev_ffree_st0: bool) -> bool {
             ctx.fbstp(a);
         }
         // Intel SDM FNINIT: the status word is cleared, condition codes included (issue 908).
-        Fninit => {
-            ctx.cpu.fpu.set_control(0x037f);
-            ctx.cpu.fpu.cc = 0;
-            ctx.cpu.fpu.st_top = 8;
-        }
+        Fninit => ctx.cpu.fpu.init(),
         // The environment and state images, through the runtime's (as tc). The 16-bit operand
         // size forms store the 14/94-byte formats.
         Fnstenv | Fstenv | Fldenv | Fnsave | Fsave | Frstor => {
@@ -2197,6 +2755,12 @@ fn fpu(ctx: &mut Context, i: &Dec, prev_ffree_st0: bool) -> bool {
         }
         Fxrstor | Fxrstor64 => {
             let a = ea(ctx, i);
+            let mxcsr = ctx.memory.read::<u32>(a.wrapping_add(24));
+            if mxcsr & !crate::fpu::MXCSR_MASK != 0
+                && let Some(to) = gp_fault(ctx, i, 0, &format!("unsupported MXCSR bits {mxcsr:#x}"))
+            {
+                return Some(Flow::Fault(to));
+            }
             ctx.fxrstor(a);
         }
         Fnstcw => {
@@ -2213,9 +2777,9 @@ fn fpu(ctx: &mut Context, i: &Dec, prev_ffree_st0: bool) -> bool {
             let v = st0(ctx).atan2(t);
             ctx.cpu.fpu.set(0, v);
         }
-        _ => return false,
+        _ => return None,
     }
-    true
+    Some(Flow::Next)
 }
 
 // ---- MMX, and the SSE2 integer forms on XMM registers (tc mmx.rs).
@@ -2384,6 +2948,29 @@ fn maskmov_at(ctx: &Context, i: &Dec) -> u32 {
     at.wrapping_add(segment_base(ctx, seg))
 }
 
+/// Execute `maskmovq` / `maskmovdqu`, wrapping `DI` at 16 bits (`0xFFFF -> 0x0000`) when using
+/// 16-bit addressing (`OpKind::MemorySegDI`, E8.4).
+fn do_maskmov(ctx: &mut Context, i: &Dec, v: u128, mask: u128, n: u32) {
+    if i.op0_kind() == OpKind::MemorySegDI {
+        let di = ctx.cpu.regs.edi as u16;
+        let seg = i.memory_segment();
+        let base = if ctx.cpu.real_mode {
+            crate::segofs::segofs(reg_get(ctx, seg) as u16, 0)
+        } else {
+            segment_base(ctx, seg)
+        };
+        for k in 0..n {
+            if mask >> (8 * k + 7) & 1 != 0 {
+                let off = di.wrapping_add(k as u16) as u32;
+                ctx.memory
+                    .write::<u8>(base.wrapping_add(off), (v >> (8 * k)) as u8);
+            }
+        }
+    } else {
+        let at = maskmov_at(ctx, i);
+        ctx.maskmov(at, v, mask, n);
+    }
+}
 /// The MMX forms; the XMM forms are `xmm_int`'s.
 fn mmx(ctx: &mut Context, i: &Dec) -> bool {
     use Mnemonic::*;
@@ -2423,7 +3010,10 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
             mset(ctx, i, 0, v);
         }
         // femms (0f 0e, AMD 3DNow!): emms, but for leaving the registers' contents undefined.
-        Emms | Femms => {}
+        Emms | Femms => {
+            ctx.cpu.fpu.emms();
+            return true;
+        }
         Pshufw => {
             let v = pshufw(mget(ctx, i, 1), i.immediate8());
             mset(ctx, i, 0, v);
@@ -2442,8 +3032,7 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
         }
         Maskmovq => {
             let (v, mask) = (m64_to_u64(mget(ctx, i, 1)), m64_to_u64(mget(ctx, i, 2)));
-            let at = maskmov_at(ctx, i);
-            ctx.maskmov(at, v as u128, mask as u128, 8);
+            do_maskmov(ctx, i, v as u128, mask as u128, 8);
         }
         #[cfg(feature = "x64")]
         Maskmovdqu => {
@@ -2451,8 +3040,8 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
                 xmm_reg(ctx, i.op1_register()),
                 xmm_reg(ctx, i.op_register(2)),
             );
-            let at = maskmov_at(ctx, i);
-            ctx.maskmov(at, v, mask, 16);
+            do_maskmov(ctx, i, v, mask, 16);
+            return true;
         }
         #[cfg(feature = "x64")]
         Movdq2q => {
@@ -2471,7 +3060,11 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
                 OpKind::Register => xmm_reg(ctx, i.op1_register()) as u64,
                 _ => get_mem64(ctx, i),
             };
-            let v = m64(cvtps2pi(src, m == Cvtps2pi));
+            let v = m64(if m == Cvtps2pi {
+                cvtps2pi_mxcsr(src, ctx.cpu.mxcsr)
+            } else {
+                cvtps2pi(src, false)
+            });
             mset(ctx, i, 0, v);
         }
         // The SSE2 forms between doubles and an MMX register (66 0f 2a, 66 0f 2d, 66 0f 2c):
@@ -2488,7 +3081,7 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
         Cvtpd2pi | Cvttpd2pi => {
             let src = xget(ctx, i, 1);
             let v = if m == Cvtpd2pi {
-                cvtpd2dq(src)
+                cvtpd2dq_mxcsr(src, ctx.cpu.mxcsr)
             } else {
                 cvttpd2dq(src)
             };
@@ -2545,6 +3138,16 @@ fn mmx(ctx: &mut Context, i: &Dec) -> bool {
             };
             mset(ctx, i, 0, v);
         }
+    }
+    // Intel SDM Vol. 1 §9.6: any MMX instruction referencing an MMX register transitions x87 to
+    // MMX state (TOP = 0, all 8 tags valid; written MMX slot gets 0xffff exponent in images).
+    let uses_mmx = (0..i.op_count())
+        .any(|n| i.op_kind(n) == OpKind::Register && mm_index(i.op_register(n)).is_some());
+    if uses_mmx {
+        let written = (i.op0_kind() == OpKind::Register)
+            .then(|| mm_index(i.op0_register()))
+            .flatten();
+        ctx.cpu.fpu.enter_mmx(written);
     }
     true
 }
@@ -2625,17 +3228,17 @@ fn xset_scalar(ctx: &mut Context, i: &Dec, double: bool, v: f64) {
 }
 
 #[cfg(not(feature = "x64"))]
-fn sse(ctx: &mut Context, i: &Dec) -> bool {
+fn sse(ctx: &mut Context, i: &Dec) -> Option<Flow> {
     unimplemented(ctx, i, NO_SSE)
 }
 
 #[cfg(not(feature = "x64"))]
 fn xmm_int(ctx: &mut Context, i: &Dec) -> bool {
-    sse(ctx, i)
+    unimplemented(ctx, i, NO_SSE)
 }
 
 #[cfg(feature = "x64")]
-fn sse(ctx: &mut Context, i: &Dec) -> bool {
+fn sse(ctx: &mut Context, i: &Dec) -> Option<Flow> {
     use Mnemonic::*;
     let m = i.mnemonic();
     let is_xmm = |n: u32| i.op_kind(n) == OpKind::Register && i.op_register(n).is_xmm();
@@ -2813,9 +3416,13 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
             xset_scalar(ctx, i, double, v);
         }
         Cvttss2si | Cvttsd2si | Cvtss2si | Cvtsd2si => {
-            let round = matches!(m, Cvtss2si | Cvtsd2si);
             let v = xscalar(ctx, i, 1, double);
-            set(ctx, i, 0, cvt_i32(v, round));
+            let res = if matches!(m, Cvtss2si | Cvtsd2si) {
+                cvt_i32_mxcsr(v, ctx.cpu.mxcsr)
+            } else {
+                cvt_i32(v, false)
+            };
+            set(ctx, i, 0, res);
         }
         Cvtss2sd => {
             let v = xscalar(ctx, i, 1, false);
@@ -2877,23 +3484,23 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
         Sqrtps | Sqrtpd | Rcpps | Rsqrtps | Cvtps2pd | Cvtpd2ps | Cvtdq2ps | Cvttps2dq
         | Cvtps2dq | Cvtdq2pd | Cvttpd2dq | Cvtpd2dq | Movsldup | Movshdup => {
             let v = xget(ctx, i, 1);
-            let f: fn(u128) -> u128 = match m {
-                Sqrtps => sqrtps,
-                Sqrtpd => sqrtpd,
-                Rcpps => rcpps,
-                Rsqrtps => rsqrtps,
-                Cvtps2pd => cvtps2pd,
-                Cvtpd2ps => cvtpd2ps,
-                Cvtdq2ps => cvtdq2ps,
-                Cvttps2dq => cvttps2dq,
-                Cvtps2dq => cvtps2dq,
-                Cvtdq2pd => cvtdq2pd,
-                Cvttpd2dq => cvttpd2dq,
-                Cvtpd2dq => cvtpd2dq,
-                Movsldup => movsldup,
-                _ => movshdup,
+            let r = match m {
+                Sqrtps => sqrtps(v),
+                Sqrtpd => sqrtpd(v),
+                Rcpps => rcpps(v),
+                Rsqrtps => rsqrtps(v),
+                Cvtps2pd => cvtps2pd(v),
+                Cvtpd2ps => cvtpd2ps(v),
+                Cvtdq2ps => cvtdq2ps(v),
+                Cvttps2dq => cvttps2dq(v),
+                Cvtps2dq => cvtps2dq_mxcsr(v, ctx.cpu.mxcsr),
+                Cvtdq2pd => cvtdq2pd(v),
+                Cvttpd2dq => cvttpd2dq(v),
+                Cvtpd2dq => cvtpd2dq_mxcsr(v, ctx.cpu.mxcsr),
+                Movsldup => movsldup(v),
+                _ => movshdup(v),
             };
-            xmm_set_reg(ctx, i.op0_register(), f(v));
+            xmm_set_reg(ctx, i.op0_register(), r);
         }
         Shufps | Shufpd | Cmpps | Cmppd => {
             let (a, b) = (xget(ctx, i, 0), xget(ctx, i, 1));
@@ -2932,7 +3539,7 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
                 let v = if high { (x >> 64) as u64 } else { x as u64 };
                 let a = ea(ctx, i);
                 ctx.memory.write::<u64>(a, v);
-                return true;
+                return Some(Flow::Next);
             }
             let d = xmm_reg(ctx, i.op0_register());
             let s = xget(ctx, i, 1);
@@ -2950,16 +3557,21 @@ fn sse(ctx: &mut Context, i: &Dec) -> bool {
         }
         Stmxcsr => {
             let a = ea(ctx, i);
-            ctx.memory.write::<u32>(a, 0x1f80);
+            ctx.memory.write::<u32>(a, ctx.cpu.mxcsr);
         }
-        // Not modelled: a value other than 0x1f80 is reported (runtime fpu.rs ldmxcsr).
         Ldmxcsr => {
             let v = get(ctx, i, 0);
+            if v & !crate::fpu::MXCSR_MASK != 0
+                && let Some(to) = gp_fault(ctx, i, 0, &format!("unsupported MXCSR bits {v:#x}"))
+            {
+                return Some(Flow::Fault(to));
+            }
+            ctx.cpu.mxcsr = v & crate::fpu::MXCSR_MASK;
             ldmxcsr(v);
         }
-        _ => return false,
+        _ => return None,
     }
-    true
+    Some(Flow::Next)
 }
 
 /// The SSE2 integer forms of the MMX instructions, on XMM registers (tc mmx.rs, wide).

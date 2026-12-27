@@ -1,4 +1,4 @@
-//! Liveness of the arithmetic flags (CF PF ZF SF OF) over a function.
+//! Liveness of the arithmetic flags (CF PF AF ZF SF OF) over a function.
 //!
 //! Every flag is a local that flows around the function's `loop { match pc }`, so LLVM keeps
 //! each one computed after every arithmetic instruction: it can't see that the next block
@@ -16,7 +16,13 @@ use super::dataflow::{Analysis, Cfg, backward};
 use iced_x86::{Mnemonic, RflagsBits};
 use std::collections::HashMap;
 
-const ALL: u32 = RflagsBits::CF | RflagsBits::PF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
+/// Arithmetic flags including AF: tracked in `FlagLive`.
+pub(super) const ALL: u32 = RflagsBits::CF
+    | RflagsBits::PF
+    | RflagsBits::AF
+    | RflagsBits::ZF
+    | RflagsBits::SF
+    | RflagsBits::OF;
 
 struct FlagLive<'m> {
     mode: &'m CallFlags,
@@ -108,10 +114,17 @@ impl Analysis for FlagLive<'_> {
             }
             let kills = if may_keep_flags(x) {
                 0
+            } else if matches!(
+                x.mnemonic(),
+                Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
+            ) {
+                // Runtime and JIT bit-test instructions preserve AF.
+                x.rflags_modified() & !RflagsBits::AF
             } else {
                 x.rflags_modified()
             };
-            *s = (*s & !kills) | (x.rflags_read() & ALL);
+            let reads = x.rflags_read() & ALL;
+            *s = (*s & !kills) | reads;
         }
         Ok(())
     }
@@ -187,6 +200,153 @@ pub fn live_in_calls(
 ) -> (HashMap<u32, u32>, std::collections::HashSet<u32>, bool) {
     let mut a = FlagLive {
         mode,
+        consumed: Default::default(),
+        consumed_indirect: false,
+    };
+    let live = backward(cfg, &mut a).unwrap_or_default();
+    (live, a.consumed, a.consumed_indirect)
+}
+
+/// Whether `x` reads AF (`aaa`, `aas`, `daa`, `das`, `lahf`, `pushf`, `pushfd`; D2).
+pub(super) fn reads_af(x: &iced_x86::Instruction) -> bool {
+    matches!(
+        x.mnemonic(),
+        Mnemonic::Aaa
+            | Mnemonic::Aas
+            | Mnemonic::Daa
+            | Mnemonic::Das
+            | Mnemonic::Lahf
+            | Mnemonic::Pushf
+            | Mnemonic::Pushfd
+    )
+}
+
+/// Whether `x` unconditionally overwrites AF (matching `front.rs::kills_af`).
+pub(super) fn kills_af(x: &iced_x86::Instruction) -> bool {
+    use Mnemonic::*;
+    if x.has_rep_prefix() || x.has_repne_prefix() || may_keep_flags(x) {
+        return false;
+    }
+    matches!(
+        x.mnemonic(),
+        Add | Adc
+            | Sub
+            | Sbb
+            | Inc
+            | Dec
+            | Neg
+            | Cmp
+            | Xadd
+            | Cmpxchg
+            | Cmpsb
+            | Cmpsw
+            | Cmpsd
+            | Scasb
+            | Scasw
+            | Scasd
+            | And
+            | Or
+            | Xor
+            | Test
+            | Shl
+            | Sal
+            | Shr
+            | Sar
+            | Shld
+            | Shrd
+            | Mul
+            | Imul
+            | Div
+            | Idiv
+            | Sahf
+            | Popf
+            | Popfd
+            | Iretd
+            | Ucomiss
+            | Ucomisd
+            | Comiss
+            | Comisd
+            | Fcomi
+            | Fcomip
+            | Fucomi
+            | Fucomip
+            | Aaa
+            | Aas
+            | Daa
+            | Das
+            | Aam
+            | Aad
+    )
+}
+
+struct AfLive<'m> {
+    entry: &'m std::collections::HashSet<u32>,
+    ret: &'m std::collections::HashSet<u32>,
+    unknown_reads: bool,
+    consumed: std::collections::HashSet<u32>,
+    consumed_indirect: bool,
+}
+
+impl Analysis for AfLive<'_> {
+    type State = bool;
+    type Err = ();
+    fn transfer(&mut self, cfg: &Cfg, b: u32, s: &mut bool) -> Result<(), ()> {
+        if cfg
+            .succs(b)
+            .iter()
+            .any(|t| !cfg.f.blocks.contains(t) && self.entry.contains(t))
+            || (ends_unknown(cfg, b) && (self.unknown_reads || self.ret.contains(&cfg.f.entry)))
+            || (ends_return(cfg, b) && self.ret.contains(&cfg.f.entry))
+        {
+            *s = true;
+        }
+        for i in cfg.code(b).iter().rev() {
+            let x = &i.iced;
+            if x.mnemonic() == Mnemonic::Call {
+                if *s {
+                    match super::func::near_target(x) {
+                        Some(t) => {
+                            self.consumed.insert(t);
+                        }
+                        None => self.consumed_indirect = true,
+                    }
+                }
+                *s = super::func::near_target(x).is_some_and(|t| self.entry.contains(&t));
+                continue;
+            }
+            // G11: only `reads_af` marks AF live (not `int` or `smc::in_site`), while an SMC
+            // site does not kill an already-live AF since a patched variant may preserve it.
+            if super::smc::in_site(x.ip32()) {
+                continue;
+            }
+            if reads_af(x) {
+                *s = true;
+            } else if kills_af(x) {
+                *s = false;
+            }
+        }
+        Ok(())
+    }
+    fn join(&mut self, into: &mut bool, s: &bool) -> Result<bool, ()> {
+        let old = *into;
+        *into |= *s;
+        Ok(*into != old)
+    }
+}
+
+/// 1-bit AF-only backward liveness over `cfg`, returning per-block entry AF liveness, direct
+/// call targets whose callers read AF after the call, and whether AF is live after an indirect
+/// call. Keeps D2's zero-overhead invariant by isolating AF from CF/ZF-only cross-call traffic.
+pub fn af_live_in_calls(
+    cfg: &Cfg,
+    entry: &std::collections::HashSet<u32>,
+    ret: &std::collections::HashSet<u32>,
+    unknown_reads: bool,
+) -> (HashMap<u32, bool>, std::collections::HashSet<u32>, bool) {
+    let mut a = AfLive {
+        entry,
+        ret,
+        unknown_reads,
         consumed: Default::default(),
         consumed_indirect: false,
     };

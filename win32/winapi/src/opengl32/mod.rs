@@ -11,7 +11,7 @@ use crate::Context;
 use std::sync::Mutex;
 
 mod compat;
-mod contexts;
+pub(crate) mod contexts;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod copytex_tests;
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -27,6 +27,8 @@ pub(crate) mod egl;
 mod front;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod glcov_tests;
+#[cfg(all(test, not(target_family = "wasm")))]
+mod glu_mipmap_tests;
 mod imm;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod index_tests;
@@ -44,6 +46,18 @@ pub(crate) mod render;
 mod switch_tests;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests_canvas_frames;
+#[cfg(test)]
+mod tests_clip_planes;
+#[cfg(test)]
+mod tests_initial_viewport;
+#[cfg(test)]
+mod tests_no_context;
+#[cfg(test)]
+mod tests_opengl_review;
+#[cfg(test)]
+mod tests_wgl_busy;
+#[cfg(test)]
+mod tests_wgl_get_proc;
 mod texenv;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod texfloat_tests;
@@ -471,21 +485,37 @@ const GL_VENDOR: u32 = 0x1f00;
 const GL_MAX_TEXTURE_SIZE: u32 = 0x0d33;
 const GL_MAX_TEXTURE_UNITS_ARB: u32 = 0x84e2;
 
+/// Whether this thread has a current OpenGL context (Wine: dlls/opengl32/wgl.c;
+/// tests/opengl.c:3151, 4618, 6168, 6182-6184).
+// provenance: wine-informed dlls/opengl32/wgl.c
+fn has_current_context() -> bool {
+    if crate::opengl32_core::active() || crate::gl::active() {
+        return true;
+    }
+    if contexts::any() {
+        return contexts::current() != 0;
+    }
+    // Unit tests install GL directly without calling wglCreateContext.
+    GL.with_borrow(|g| g.is_some())
+}
+
 /// GL_VENDOR, GL_RENDERER, GL_VERSION, GL_EXTENSIONS. No extensions: single texture units,
 /// no paletted textures, plain RGBA uploads.
 // Mesa: mesa/main/getstring.c _mesa_GetString
+// Wine: dlls/opengl32/wgl.c (NULL with no current context)
 #[win32_derive::dllexport(nolock)]
 pub fn glGetString(ctx: &mut Context, name: u32) -> u32 {
-    if crate::gl::active() {
-        // compat:
-        return crate::gl::exports::glGetString(ctx, name as _);
+    if !has_current_context() {
+        return 0;
     }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::get_string(ctx, name);
     }
-
     if !list::outside_begin_end() {
         return 0;
+    }
+    if crate::gl::active() {
+        return crate::gl::exports::glGetString(ctx, name as _);
     }
     let i = name.wrapping_sub(GL_VENDOR) as usize;
     let text: &[u8] = match i {
@@ -511,11 +541,6 @@ pub fn glGetString(ctx: &mut Context, name: u32) -> u32 {
 // Mesa: main/get.c _mesa_GetIntegerv (masks, stencil, front face, line width, hints as set)
 #[win32_derive::dllexport(nolock)]
 pub fn glGetIntegerv(ctx: &mut Context, pname: u32, params: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glGetIntegerv(ctx, pname as _, params as _);
-        return;
-    }
     if crate::opengl32_core::active() {
         let v = crate::opengl32_core::shared::get_integers(pname).unwrap_or(vec![0]);
         for (i, x) in v.iter().enumerate() {
@@ -524,6 +549,10 @@ pub fn glGetIntegerv(ctx: &mut Context, pname: u32, params: u32) {
         return;
     }
     if !list::outside_begin_end() {
+        return;
+    }
+    if crate::gl::active() {
+        crate::gl::exports::glGetIntegerv(ctx, pname as _, params as _);
         return;
     }
     if let Some(v) = front::get(pname) {
@@ -587,11 +616,6 @@ fn get_values(
 // Mesa: mesa/main/get.c _mesa_GetFloatv
 #[win32_derive::dllexport(nolock)]
 pub fn glGetFloatv(ctx: &mut Context, pname: u32, params: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glGetFloatv(ctx, pname as _, params as _);
-        return;
-    }
     if crate::opengl32_core::active() {
         let v = crate::opengl32_core::shared::get(pname).unwrap_or(vec![0.]);
         for (i, x) in v.iter().enumerate() {
@@ -602,6 +626,10 @@ pub fn glGetFloatv(ctx: &mut Context, pname: u32, params: u32) {
     if !list::outside_begin_end() {
         return;
     }
+    if crate::gl::active() {
+        crate::gl::exports::glGetFloatv(ctx, pname as _, params as _);
+        return;
+    }
     get_values(ctx, pname, params, 4, |ctx, a, v| {
         ctx.memory.write::<f32>(a, v as f32)
     });
@@ -610,12 +638,11 @@ pub fn glGetFloatv(ctx: &mut Context, pname: u32, params: u32) {
 // Mesa: mesa/main/get.c _mesa_GetDoublev
 #[win32_derive::dllexport(nolock)]
 pub fn glGetDoublev(ctx: &mut Context, pname: u32, params: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glGetDoublev(ctx, pname as _, params as _);
+    if !list::outside_begin_end() {
         return;
     }
-    if !list::outside_begin_end() {
+    if crate::gl::active() {
+        crate::gl::exports::glGetDoublev(ctx, pname as _, params as _);
         return;
     }
     get_values(ctx, pname, params, 8, |ctx, a, v| {
@@ -626,11 +653,6 @@ pub fn glGetDoublev(ctx: &mut Context, pname: u32, params: u32) {
 // Mesa: main/get.c _mesa_GetBooleanv (any nonzero value is GL_TRUE)
 #[win32_derive::dllexport(nolock)]
 pub fn glGetBooleanv(ctx: &mut Context, pname: u32, params: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glGetBooleanv(ctx, pname as _, params as _);
-        return;
-    }
     if crate::opengl32_core::active() {
         let v = crate::opengl32_core::shared::get(pname).unwrap_or(vec![0.]);
         for (i, x) in v.iter().enumerate() {
@@ -641,6 +663,10 @@ pub fn glGetBooleanv(ctx: &mut Context, pname: u32, params: u32) {
     if !list::outside_begin_end() {
         return;
     }
+    if crate::gl::active() {
+        crate::gl::exports::glGetBooleanv(ctx, pname as _, params as _);
+        return;
+    }
     get_values(ctx, pname, params, 1, |ctx, a, v| {
         ctx.memory.write::<u8>(a, (v != 0.) as u8)
     });
@@ -649,16 +675,14 @@ pub fn glGetBooleanv(ctx: &mut Context, pname: u32, params: u32) {
 // Mesa: mesa/main/texobj.c _mesa_GenTextures
 #[win32_derive::dllexport(nolock)]
 pub fn glGenTextures(ctx: &mut Context, n: i32, textures: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glGenTextures(ctx, n as _, textures as _);
-        return;
-    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::gen_textures(ctx, n, textures);
     }
-
     if !list::outside_begin_end() {
+        return;
+    }
+    if crate::gl::active() {
+        crate::gl::exports::glGenTextures(ctx, n as _, textures as _);
         return;
     }
     let count = n.max(0) as u32;
@@ -676,15 +700,21 @@ pub fn glGenTextures(ctx: &mut Context, n: i32, textures: u32) {
     }
 }
 
-// Mesa: mesa/main/getstring.c _mesa_GetError
+// Mesa: mesa/main/errors.c _mesa_GetError
+// Wine: dlls/opengl32/wgl.c (GL_INVALID_OPERATION with no current context)
 #[win32_derive::dllexport(nolock)]
 pub fn glGetError(_ctx: &mut Context) -> u32 {
-    if crate::gl::active() {
-        // compat:
-        return crate::gl::exports::glGetError(_ctx);
+    if !has_current_context() {
+        return list::GL_INVALID_OPERATION;
     }
     if crate::opengl32_core::active() {
         return 0;
+    }
+    if crate::gl::active() {
+        if !list::outside_begin_end() {
+            return 0;
+        }
+        return crate::gl::exports::glGetError(_ctx);
     }
     // The GL 1.x front's error flag (list.rs; GL 1.1 spec 2.5).
     list::get_error()
@@ -693,16 +723,14 @@ pub fn glGetError(_ctx: &mut Context) -> u32 {
 // Mesa: main/enable.c _mesa_IsEnabled
 #[win32_derive::dllexport(nolock)]
 pub fn glIsEnabled(_ctx: &mut Context, cap: u32) -> u32 {
-    if crate::gl::active() {
-        // compat:
-        return crate::gl::exports::glIsEnabled(_ctx, cap as _);
-    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::is_enabled(cap);
     }
-
     if !list::outside_begin_end() {
         return 0;
+    }
+    if crate::gl::active() {
+        return crate::gl::exports::glIsEnabled(_ctx, cap as _);
     }
     front::is_enabled(cap) as u32
 }
@@ -710,16 +738,14 @@ pub fn glIsEnabled(_ctx: &mut Context, cap: u32) -> u32 {
 // Mesa: mesa/main/texobj.c _mesa_IsTexture
 #[win32_derive::dllexport(nolock)]
 pub fn glIsTexture(_ctx: &mut Context, texture: u32) -> u32 {
-    if crate::gl::active() {
-        // compat:
-        return crate::gl::exports::glIsTexture(_ctx, texture as _);
-    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::is_texture(texture) as u32;
     }
-
     if !list::outside_begin_end() {
         return 0;
+    }
+    if crate::gl::active() {
+        return crate::gl::exports::glIsTexture(_ctx, texture as _);
     }
     front::is_texture(texture) as u32
 }
@@ -747,9 +773,6 @@ pub(crate) fn create_context(_ctx: &mut Context, hdc: Option<u32>) -> u32 {
         crate::gl::create(w, h);
         return HGLRC;
     }
-    if !ensure_front() {
-        return 0;
-    }
     if let Some(hdc) = hdc {
         if !dc_usable(hdc) {
             crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
@@ -760,6 +783,11 @@ pub(crate) fn create_context(_ctx: &mut Context, hdc: Option<u32>) -> u32 {
             crate::kernel32::set_last_error(2000); // ERROR_INVALID_PIXEL_FORMAT
             return 0;
         }
+    }
+    // Each context its own state and share group (contexts.rs; Wine: wgl.c
+    // wglCreateContextAttribsARB, alloc_client_context).
+    if !ensure_front() {
+        return 0;
     }
     contexts::create()
 }
@@ -786,12 +814,6 @@ fn ensure_front() -> bool {
     })
 }
 
-/// A guest thread may exit without an explicit wglMakeCurrent(NULL, NULL).
-pub(crate) fn release_thread_context() {
-    contexts::release();
-    contexts::DC.set(0);
-}
-
 fn create_renderer() -> Result<Renderer, String> {
     let (w, h) = FRONT_SIZE
         .get()
@@ -814,9 +836,13 @@ fn create_renderer() -> Result<Renderer, String> {
 
 // provenance: wine-informed dlls/opengl32/wgl.c wglDeleteContext
 #[win32_derive::dllexport(nolock)]
-pub fn wglDeleteContext(_ctx: &mut Context, hglrc: u32) -> bool {
-    // Wine: wgl.c wglDeleteContext: ERROR_INVALID_HANDLE for a handle that isn't a context;
-    // the current context is released first.
+pub fn wglDeleteContext(ctx: &mut Context, hglrc: u32) -> bool {
+    // Wine: wgl.c wglDeleteContext: a context current on another thread is ERROR_BUSY (170);
+    // ERROR_INVALID_HANDLE for a handle that isn't a context; the current context is released first.
+    if hglrc != 0 && contexts::owner_conflict(hglrc, ctx.thread_id) {
+        crate::kernel32::set_last_error(170); // ERROR_BUSY
+        return false;
+    }
     if !gl1() && hglrc == HGLRC {
         // The compatibility front's contexts (gl/) share this one handle: once none is live
         // it isn't a context, and the next wglCreateContext is a new one.
@@ -833,7 +859,7 @@ pub fn wglDeleteContext(_ctx: &mut Context, hglrc: u32) -> bool {
                     "wglDeleteContext of a compat context while another is live: the current one stays current"
                 );
             } else {
-                crate::gl::make_current(false);
+                crate::gl::make_current_on(false, ctx.thread_id);
                 contexts::DC.set(0);
             }
         }
@@ -858,11 +884,16 @@ pub fn wglDeleteContext(_ctx: &mut Context, hglrc: u32) -> bool {
 
 // provenance: wine-informed dlls/opengl32/wgl.c wglMakeCurrent
 #[win32_derive::dllexport(nolock)]
-pub fn wglMakeCurrent(_ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
-    // Wine: wgl.c wglMakeCurrent / wglMakeContextCurrentARB: NULL, NULL with none current and
-    // a handle that isn't a context are ERROR_INVALID_HANDLE, a DC without a pixel format
-    // ERROR_INVALID_PIXEL_FORMAT (win32u/opengl.c); a refused call leaves the current context
-    // current (tests/opengl.c:4589-4600), so it's validated before anything is switched.
+pub fn wglMakeCurrent(ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
+    // Wine: wgl.c wglMakeCurrent / wglMakeContextCurrentARB: a context current on another thread
+    // is ERROR_BUSY (170); NULL, NULL with none current and a handle that isn't a context are
+    // ERROR_INVALID_HANDLE, a DC without a pixel format ERROR_INVALID_PIXEL_FORMAT
+    // (win32u/opengl.c); a refused call leaves the current context current
+    // (tests/opengl.c:4589-4600), so it's validated before anything is switched.
+    if hglrc != 0 && contexts::owner_conflict(hglrc, ctx.thread_id) {
+        crate::kernel32::set_last_error(170); // ERROR_BUSY
+        return false;
+    }
     if gl1() && hglrc != crate::opengl32_core::HGLRC_CORE {
         if hglrc == 0 {
             let was_current = crate::opengl32_core::active() || contexts::current() != 0;
@@ -897,15 +928,28 @@ pub fn wglMakeCurrent(_ctx: &mut Context, hdc: u32, hglrc: u32) -> bool {
             if !ensure_front() {
                 return false;
             }
-            if !contexts::make_current(hglrc) {
+            if !contexts::make_current_on(hglrc, ctx.thread_id) {
                 crate::kernel32::set_last_error(170); // ERROR_BUSY
                 return false;
             }
             front::reclaim_from_core();
+            // GL 1.1 spec 2.10.1 / 4.1.2 (Wine: dlls/win32u/opengl.c): on a context's first
+            // wglMakeCurrent to a window DC, initial viewport and scissor match the window's
+            // client rectangle (Wine tests/opengl.c:4327, 4503).
+            if let Some(hwnd) = pixelformat::dc_window(hdc)
+                && hwnd != 0
+            {
+                let r = crate::user32::client_rect_of(crate::user32::HWND::from_raw(hwnd));
+                let w = r.right.saturating_sub(r.left).max(0);
+                let h = r.bottom.saturating_sub(r.top).max(0);
+                front::init_viewport_scissor(w, h);
+            }
         }
     }
+    // Takes the shared GLES context from the GL 1.x front (front::lend_to_core) if it had it.
     crate::opengl32_core::make_current(hglrc);
-    crate::gl::make_current(!gl1() && hglrc == HGLRC);
+    // The compatibility front's one handle; GL 1.x front handles count from the same number.
+    crate::gl::make_current_on(!gl1() && hglrc == HGLRC, ctx.thread_id);
     contexts::DC.set(if hglrc == 0 { 0 } else { hdc });
     true
 }
@@ -1095,8 +1139,8 @@ pub fn wglSwapLayerBuffers(ctx: &mut Context, hdc: u32, planes: u32) -> bool {
 }
 
 /// Font display lists. Wine builds them from GetGlyphOutline (bitmaps through glBitmap, outlines
-/// through GLU tessellation); winapi has neither display lists (glNewList) nor drawn bitmaps, so
-/// it refuses: FALSE, the failure Wine returns, and a faked-registry entry because it does less.
+/// through GLU tessellation); winapi lacks drawn glBitmap and GLU tessellation, so it refuses:
+/// FALSE, the failure Wine returns, and a faked-registry entry because it does less.
 /// Wine: dlls/opengl32/wgl.c wglUseFontBitmaps_common, wglUseFontOutlines_common.
 #[win32_derive::dllexport(nolock)]
 pub fn wglUseFontBitmapsA(
@@ -1109,7 +1153,7 @@ pub fn wglUseFontBitmapsA(
     let _ = (hdc, first, count, list_base);
     crate::faked::faked!(
         "opengl32",
-        "wglUseFontBitmapsA refused (FALSE): no display lists or glBitmap drawing"
+        "wglUseFontBitmapsA refused (FALSE): no GetGlyphOutline or glBitmap drawing"
     );
     false
 }
@@ -1132,7 +1176,7 @@ pub fn wglUseFontOutlinesA(
     );
     crate::faked::faked!(
         "opengl32",
-        "wglUseFontOutlinesA refused (FALSE): no display lists or GLU tessellation"
+        "wglUseFontOutlinesA refused (FALSE): no GetGlyphOutline or GLU tessellation"
     );
     false
 }
@@ -1166,9 +1210,15 @@ pub fn wglGetProcAddress(ctx: &mut Context, name: u32) -> u32 {
     // 1.1 with no GL extensions, so GL functions are NULL (1.1's own are opengl32 exports, never
     // returned here); its WGL extensions (opengl32_core's WGL_EXTENSIONS, how a program reaches
     // wglCreateContextAttribsARB) are given. A core context gets its GL 4.6 entry points.
-    // Wine: wgl.c wglGetProcAddress: NULL with no context current.
+    // Wine: wgl.c wglGetProcAddress: NULL with no context current, and NULL on a memory DC
+    // (Windows' generic bitmap renderer has no WGL extensions; tests/opengl.c:2679, 2681).
     if !crate::opengl32_core::active() && contexts::current() == 0 {
         log::trace!("wglGetProcAddress({name}): no context current");
+        return 0;
+    }
+    let cur_dc = contexts::DC.get();
+    if !crate::opengl32_core::active() && pixelformat::dc_window(cur_dc) == Some(0) {
+        log::trace!("wglGetProcAddress({name}): memory DC has no extensions");
         return 0;
     }
     if !crate::opengl32_core::active() && !name.starts_with("wgl") {
@@ -1216,67 +1266,69 @@ pub fn glTexImage1D(
     crate::faked::faked!("opengl32", "glTexImage1D: no 1D textures, nothing uploaded");
 }
 
-#[win32_derive::dllexport(nolock)]
-pub fn glTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+/// GL_TEXTURE_BORDER_COLOR copied by value at call/compile time (GL 1.1 spec 5.4).
+fn tex_border_cmd(target: u32, color: [f32; 4]) {
+    if list::save(move |_| tex_border_cmd(target, color)) || !list::outside_begin_end() {
+        return;
+    }
     if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexParameteriv(_ctx, a0 as _, a1 as _, a2 as _);
+        crate::gl::exports::tex_parameter_border(target, color);
         return;
     }
-    // GL_TEXTURE_BORDER_COLOR has four values: the GL 1.x front has no borders (registered);
-    // every other parameter has one, set as glTexParameteri sets it (which compiles it with
-    // its value, 5.4). Mesa: main/texparam.c _mesa_TexParameteriv.
-    if a1 == 0x1004 {
-        if list::save(move |c| glTexParameteriv(c, a0, a1, 0)) || !list::outside_begin_end() {
-            return;
-        }
-        crate::faked::faked!(
-            "opengl32",
-            "glTexParameteriv/fv GL_TEXTURE_BORDER_COLOR ignored on the GL 1.x front"
-        );
-        return;
-    }
-    let v = _ctx.memory.read::<i32>(a2);
-    glTexParameteri(_ctx, a0, a1, v);
-}
-
-#[win32_derive::dllexport(nolock)]
-pub fn glTexParameterfv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexParameterfv(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
-    // Compiled with its pointer: the GL 1.x front doesn't read the values (a registered gap).
-    if list::save(move |c| glTexParameterfv(c, a0, a1, a2)) {
-        return;
-    }
-    if !list::outside_begin_end() {
-        return;
-    }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
     crate::faked::faked!(
         "opengl32",
-        "glTexParameteriv/fv ignored on the GL 1.x front"
+        "glTexParameteriv/fv GL_TEXTURE_BORDER_COLOR ignored on the GL 1.x front"
     );
+}
+
+// Mesa: main/texparam.c _mesa_TexParameteriv
+#[win32_derive::dllexport(nolock)]
+pub fn glTexParameteriv(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    // GL_TEXTURE_BORDER_COLOR has four values; copy them at compile/call time (GL 1.1 spec 5.4).
+    // Signed ints map [-2^31, 2^31 - 1] to [-1, 1] (GL 1.1 table 2.6).
+    if a1 == 0x1004 {
+        let color: [f32; 4] = std::array::from_fn(|i| {
+            ctx.memory
+                .read::<i32>(a2.wrapping_add((i as u32).wrapping_mul(4))) as f32
+                / i32::MAX as f32
+        });
+        tex_border_cmd(a0, color);
+        return;
+    }
+    let v = ctx.memory.read::<i32>(a2);
+    glTexParameteri(ctx, a0, a1, v);
+}
+
+// Mesa: main/texparam.c _mesa_TexParameterfv
+#[win32_derive::dllexport(nolock)]
+pub fn glTexParameterfv(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+    // Copy parameter values at compile/call time (GL 1.1 spec 5.4; Mesa main/dlist.c).
+    if a1 == 0x1004 {
+        let color: [f32; 4] = std::array::from_fn(|i| {
+            ctx.memory
+                .read::<f32>(a2.wrapping_add((i as u32).wrapping_mul(4)))
+        });
+        tex_border_cmd(a0, color);
+        return;
+    }
+    let v = ctx.memory.read::<f32>(a2);
+    glTexParameterf(ctx, a0, a1, v);
 }
 
 // Mesa: main/stencil.c _mesa_ClearStencil
 #[win32_derive::dllexport(nolock)]
 pub fn glClearStencil(_ctx: &mut Context, a0: i32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glClearStencil(_ctx, a0 as _);
-        return;
-    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::clear_stencil(a0);
     }
-
     if list::save(move |c| glClearStencil(c, a0)) {
         return;
     }
     if !list::outside_begin_end() {
+        return;
+    }
+    if crate::gl::active() {
+        crate::gl::exports::glClearStencil(_ctx, a0 as _);
         return;
     }
     front::clear_stencil(a0);
@@ -1285,11 +1337,6 @@ pub fn glClearStencil(_ctx: &mut Context, a0: i32) {
 // Mesa: mesa/main/matrix.c _mesa_LoadMatrixd
 #[win32_derive::dllexport(nolock)]
 pub fn glLoadMatrixd(ctx: &mut Context, a0: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glLoadMatrixd(ctx, a0 as _);
-        return;
-    }
     let v: [f32; 16] = std::array::from_fn(|i| {
         ctx.memory
             .read::<f64>(a0.wrapping_add((i as u32).wrapping_mul(8))) as f32
@@ -1300,11 +1347,6 @@ pub fn glLoadMatrixd(ctx: &mut Context, a0: u32) {
 // Mesa: mesa/main/matrix.c _mesa_MultMatrixd
 #[win32_derive::dllexport(nolock)]
 pub fn glMultMatrixd(ctx: &mut Context, a0: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glMultMatrixd(ctx, a0 as _);
-        return;
-    }
     let v: [f32; 16] = std::array::from_fn(|i| {
         ctx.memory
             .read::<f64>(a0.wrapping_add((i as u32).wrapping_mul(8))) as f32
@@ -1315,44 +1357,24 @@ pub fn glMultMatrixd(ctx: &mut Context, a0: u32) {
 // Mesa: mesa/main/matrix.c _mesa_Translated
 #[win32_derive::dllexport(nolock)]
 pub fn glTranslated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTranslated(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
     front::matrix_cmd(front::translation(a0 as f32, a1 as f32, a2 as f32), false);
 }
 
 // Mesa: mesa/main/matrix.c _mesa_Scalef
 #[win32_derive::dllexport(nolock)]
 pub fn glScalef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glScalef(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
     front::matrix_cmd(front::scaling(a0, a1, a2), false);
 }
 
 // Mesa: mesa/main/matrix.c _mesa_Scaled
 #[win32_derive::dllexport(nolock)]
 pub fn glScaled(_ctx: &mut Context, a0: f64, a1: f64, a2: f64) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glScaled(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
     front::matrix_cmd(front::scaling(a0 as f32, a1 as f32, a2 as f32), false);
 }
 
 // Mesa: mesa/main/matrix.c _mesa_Rotatef
 #[win32_derive::dllexport(nolock)]
 pub fn glRotatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glRotatef(_ctx, a0 as _, a1 as _, a2 as _, a3 as _);
-        return;
-    }
     let m = front::rotation(a0 as f64, a1 as f64, a2 as f64, a3 as f64);
     front::matrix_cmd(m.unwrap_or(front::IDENTITY), false);
 }
@@ -1360,11 +1382,6 @@ pub fn glRotatef(_ctx: &mut Context, a0: f32, a1: f32, a2: f32, a3: f32) {
 // Mesa: mesa/main/matrix.c _mesa_Rotated
 #[win32_derive::dllexport(nolock)]
 pub fn glRotated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64, a3: f64) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glRotated(_ctx, a0 as _, a1 as _, a2 as _, a3 as _);
-        return;
-    }
     let m = front::rotation(a0, a1, a2, a3);
     front::matrix_cmd(m.unwrap_or(front::IDENTITY), false);
 }
@@ -1372,19 +1389,17 @@ pub fn glRotated(_ctx: &mut Context, a0: f64, a1: f64, a2: f64, a3: f64) {
 // Mesa: main/blend.c _mesa_ColorMask
 #[win32_derive::dllexport(nolock)]
 pub fn glColorMask(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glColorMask(_ctx, a0 as _, a1 as _, a2 as _, a3 as _);
-        return;
-    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::color_mask([a0 != 0, a1 != 0, a2 != 0, a3 != 0]);
     }
-
     if list::save(move |c| glColorMask(c, a0, a1, a2, a3)) {
         return;
     }
     if !list::outside_begin_end() {
+        return;
+    }
+    if crate::gl::active() {
+        crate::gl::exports::glColorMask(_ctx, a0 as _, a1 as _, a2 as _, a3 as _);
         return;
     }
     front::color_mask([a0 != 0, a1 != 0, a2 != 0, a3 != 0]);
@@ -1393,15 +1408,14 @@ pub fn glColorMask(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) {
 // Mesa: mesa/main/light.c _mesa_ShadeModel
 #[win32_derive::dllexport(nolock)]
 pub fn glShadeModel(_ctx: &mut Context, a0: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glShadeModel(_ctx, a0 as _);
-        return;
-    }
     if list::save(move |c| glShadeModel(c, a0)) {
         return;
     }
     if !list::outside_begin_end() {
+        return;
+    }
+    if crate::gl::active() {
+        crate::gl::exports::glShadeModel(_ctx, a0 as _);
         return;
     }
     front::shade_model(a0);
@@ -1410,19 +1424,17 @@ pub fn glShadeModel(_ctx: &mut Context, a0: u32) {
 // Mesa: main/polygon.c _mesa_FrontFace
 #[win32_derive::dllexport(nolock)]
 pub fn glFrontFace(_ctx: &mut Context, a0: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glFrontFace(_ctx, a0 as _);
-        return;
-    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::front_face(a0);
     }
-
     if list::save(move |c| glFrontFace(c, a0)) {
         return;
     }
     if !list::outside_begin_end() {
+        return;
+    }
+    if crate::gl::active() {
+        crate::gl::exports::glFrontFace(_ctx, a0 as _);
         return;
     }
     front::front_face(a0);
@@ -1431,15 +1443,14 @@ pub fn glFrontFace(_ctx: &mut Context, a0: u32) {
 // Mesa: main/hint.c _mesa_Hint (stores the mode; drawing ignores it)
 #[win32_derive::dllexport(nolock)]
 pub fn glHint(_ctx: &mut Context, a0: u32, a1: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glHint(_ctx, a0 as _, a1 as _);
-        return;
-    }
     if list::save(move |c| glHint(c, a0, a1)) {
         return;
     }
     if !list::outside_begin_end() {
+        return;
+    }
+    if crate::gl::active() {
+        crate::gl::exports::glHint(_ctx, a0 as _, a1 as _);
         return;
     }
     // GL 1.x front: hints don't change drawing (GL 1.5 5.6 lets an implementation ignore
@@ -1450,16 +1461,14 @@ pub fn glHint(_ctx: &mut Context, a0: u32, a1: u32) {
 // Mesa: mesa/main/pixelstore.c _mesa_PixelStorei
 #[win32_derive::dllexport(nolock)]
 pub fn glPixelStorei(_ctx: &mut Context, pname: u32, value: i32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glPixelStorei(_ctx, pname as _, value as _);
-        return;
-    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::pixel_store(pname, value);
     }
-
     if !list::outside_begin_end() {
+        return;
+    }
+    if crate::gl::active() {
+        crate::gl::exports::glPixelStorei(_ctx, pname as _, value as _);
         return;
     }
     front::pixel_store(pname, value);
@@ -1489,8 +1498,15 @@ pub fn glReadPixels(
     ty: u32,
     pixels: u32,
 ) {
+    if crate::opengl32_core::active() {
+        return crate::opengl32_core::shared::read_pixels(
+            ctx, x, y, width, height, format, ty, pixels,
+        );
+    }
+    if !list::outside_begin_end() {
+        return;
+    }
     if crate::gl::active() {
-        // compat:
         crate::gl::exports::glReadPixels(
             ctx,
             x as _,
@@ -1503,39 +1519,30 @@ pub fn glReadPixels(
         );
         return;
     }
-    if crate::opengl32_core::active() {
-        return crate::opengl32_core::shared::read_pixels(
-            ctx, x, y, width, height, format, ty, pixels,
-        );
-    }
-
-    if !list::outside_begin_end() {
-        return;
-    }
     front::read_pixels(ctx, x, y, width, height, format, ty, pixels);
 }
 
+// Mesa: main/context.c _mesa_Flush
 #[win32_derive::dllexport(nolock)]
 pub fn glFlush(_ctx: &mut Context) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glFlush(_ctx);
+    if !list::outside_begin_end() {
         return;
     }
-    if !list::outside_begin_end() {
+    if crate::gl::active() {
+        crate::gl::exports::glFlush(_ctx);
         return;
     }
     // GL 1.x front: nothing to do; draws reach GLES when made (Mesa: main/context.c _mesa_Flush only flushes the driver).
 }
 
+// Mesa: main/context.c _mesa_Finish
 #[win32_derive::dllexport(nolock)]
 pub fn glFinish(_ctx: &mut Context) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glFinish(_ctx);
+    if !list::outside_begin_end() {
         return;
     }
-    if !list::outside_begin_end() {
+    if crate::gl::active() {
+        crate::gl::exports::glFinish(_ctx);
         return;
     }
     // GL 1.x front: nothing to do; every readback flushes first (Mesa: main/context.c _mesa_Finish waits for the driver).
@@ -1551,48 +1558,29 @@ fn fog_cmd(pname: u32, v: Vec<f32>) {
     if !list::outside_begin_end() {
         return;
     }
+    if crate::gl::active() {
+        crate::gl::exports::fog_values(pname, &v);
+        return;
+    }
     front::fog(pname, &v);
 }
 
-/// Fog on the GL 1.x front (front.rs fog); the compatibility front has none yet.
+/// Fog on both the GL 1.x front (`front::fog`) and the compatibility front (`gl::exports::fog_values`).
 /// Mesa: main/fog.c _mesa_Fogfv.
 #[win32_derive::dllexport(nolock)]
 pub fn glFogf(_ctx: &mut Context, a0: u32, a1: f32) {
-    if crate::gl::active() {
-        crate::faked::faked!(
-            "gl",
-            "fog (glFog*): ignored on the compatibility front, nothing is fogged (GL 1.1 spec 3.9)"
-        );
-        return;
-    }
     fog_cmd(a0, vec![a1]);
 }
 
-/// Fog on the GL 1.x front (front.rs fog); the compatibility front has none yet.
-/// Mesa: main/fog.c _mesa_Fogfv.
+/// Fog on both fronts. Mesa: main/fog.c _mesa_Fogfv.
 #[win32_derive::dllexport(nolock)]
 pub fn glFogi(_ctx: &mut Context, a0: u32, a1: i32) {
-    if crate::gl::active() {
-        crate::faked::faked!(
-            "gl",
-            "fog (glFog*): ignored on the compatibility front, nothing is fogged (GL 1.1 spec 3.9)"
-        );
-        return;
-    }
     fog_cmd(a0, vec![a1 as f32]);
 }
 
-/// Fog on the GL 1.x front (front.rs fog); the compatibility front has none yet.
-/// Mesa: main/fog.c _mesa_Fogfv.
+/// Fog on both fronts. Mesa: main/fog.c _mesa_Fogfv.
 #[win32_derive::dllexport(nolock)]
 pub fn glFogfv(ctx: &mut Context, a0: u32, a1: u32) {
-    if crate::gl::active() {
-        crate::faked::faked!(
-            "gl",
-            "fog (glFog*): ignored on the compatibility front, nothing is fogged (GL 1.1 spec 3.9)"
-        );
-        return;
-    }
     let n: u32 = if a0 == 0x0b66 { 4 } else { 1 };
     let v: Vec<f32> = (0..n)
         .map(|i| ctx.memory.read::<f32>(a1.wrapping_add(i.wrapping_mul(4))))
@@ -1600,17 +1588,9 @@ pub fn glFogfv(ctx: &mut Context, a0: u32, a1: u32) {
     fog_cmd(a0, v);
 }
 
-/// Fog on the GL 1.x front (front.rs fog); the compatibility front has none yet.
-/// Mesa: main/fog.c _mesa_Fogfv.
+/// Fog on both fronts. Mesa: main/fog.c _mesa_Fogfv.
 #[win32_derive::dllexport(nolock)]
 pub fn glFogiv(ctx: &mut Context, a0: u32, a1: u32) {
-    if crate::gl::active() {
-        crate::faked::faked!(
-            "gl",
-            "fog (glFog*): ignored on the compatibility front, nothing is fogged (GL 1.1 spec 3.9)"
-        );
-        return;
-    }
     // Colours as integers map [-2^31, 2^31 - 1] to [-1, 1] (GL 1.1 spec 2.13, table 2.6).
     let n: u32 = if a0 == 0x0b66 { 4 } else { 1 };
     let v: Vec<f32> = (0..n)
@@ -1629,52 +1609,50 @@ pub fn glFogiv(ctx: &mut Context, a0: u32, a1: u32) {
 // Mesa: main/lines.c _mesa_LineWidth (width <= 0: GL_INVALID_VALUE, unchanged)
 #[win32_derive::dllexport(nolock)]
 pub fn glLineWidth(_ctx: &mut Context, a0: f32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glLineWidth(_ctx, a0 as _);
-        return;
-    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::line_width(a0);
     }
-
     if list::save(move |c| glLineWidth(c, a0)) {
         return;
     }
     if !list::outside_begin_end() {
         return;
     }
+    if crate::gl::active() {
+        crate::gl::exports::glLineWidth(_ctx, a0 as _);
+        return;
+    }
     front::line_width(a0);
 }
 
+// Mesa: main/points.c _mesa_PointSize
 #[win32_derive::dllexport(nolock)]
 pub fn glPointSize(_ctx: &mut Context, a0: f32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glPointSize(_ctx, a0 as _);
-        return;
-    }
     if list::save(move |c| glPointSize(c, a0)) {
         return;
     }
     if !list::outside_begin_end() {
         return;
     }
+    if crate::gl::active() {
+        crate::gl::exports::glPointSize(_ctx, a0 as _);
+        return;
+    }
     // Known gap on the GL 1.x front (front.rs): registered, never silent.
     crate::faked::faked!("opengl32", "glPointSize ignored on the GL 1.x front");
 }
 
+// Mesa: main/polygon.c _mesa_PolygonMode
 #[win32_derive::dllexport(nolock)]
 pub fn glPolygonMode(_ctx: &mut Context, a0: u32, a1: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glPolygonMode(_ctx, a0 as _, a1 as _);
-        return;
-    }
     if list::save(move |c| glPolygonMode(c, a0, a1)) {
         return;
     }
     if !list::outside_begin_end() {
+        return;
+    }
+    if crate::gl::active() {
+        crate::gl::exports::glPolygonMode(_ctx, a0 as _, a1 as _);
         return;
     }
     // Known gap on the GL 1.x front (front.rs): registered, never silent.
@@ -1684,10 +1662,13 @@ pub fn glPolygonMode(_ctx: &mut Context, a0: u32, a1: u32) {
     );
 }
 
+// Mesa: main/varray.c _mesa_NormalPointer
 #[win32_derive::dllexport(nolock)]
 pub fn glNormalPointer(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {
+    if !list::outside_begin_end() {
+        return;
+    }
     if crate::gl::active() {
-        // compat:
         crate::gl::exports::glNormalPointer(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
@@ -1695,67 +1676,59 @@ pub fn glNormalPointer(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {
     crate::faked::faked!("opengl32", "glNormalPointer ignored on the GL 1.x front");
 }
 
+// Mesa: main/attrib.c _mesa_PushAttrib
 #[win32_derive::dllexport(nolock)]
 pub fn glPushAttrib(_ctx: &mut Context, a0: u32) {
-    if crate::gl::active() {
-        crate::faked::faked!(
-            "opengl32",
-            "attribute stack on the compatibility front: not saved"
-        );
-        return;
-    }
     if list::save(move |c| glPushAttrib(c, a0)) {
         return;
     }
     if !list::outside_begin_end() {
         return;
     }
+    if crate::gl::active() {
+        crate::gl::exports::glPushAttrib(_ctx, a0);
+        return;
+    }
     front::push_attrib(a0);
 }
 
+// Mesa: main/attrib.c _mesa_PopAttrib
 #[win32_derive::dllexport(nolock)]
 pub fn glPopAttrib(_ctx: &mut Context) {
-    if crate::gl::active() {
-        crate::faked::faked!(
-            "opengl32",
-            "attribute stack on the compatibility front: not saved"
-        );
-        return;
-    }
     if list::save(move |c| glPopAttrib(c)) {
         return;
     }
     if !list::outside_begin_end() {
         return;
     }
+    if crate::gl::active() {
+        crate::gl::exports::glPopAttrib(_ctx);
+        return;
+    }
     front::pop_attrib();
 }
 
+/// Mesa: main/attrib.c _mesa_PushClientAttrib (never compiled into display lists).
 #[win32_derive::dllexport(nolock)]
 pub fn glPushClientAttrib(_ctx: &mut Context, a0: u32) {
     if !list::outside_begin_end() {
         return;
     }
     if crate::gl::active() {
-        crate::faked::faked!(
-            "opengl32",
-            "client attribute stack on the compatibility front: not saved"
-        );
+        crate::gl::exports::glPushClientAttrib(_ctx, a0);
         return;
     }
     front::push_client_attrib(a0);
 }
 
+/// Mesa: main/attrib.c _mesa_PopClientAttrib (never compiled into display lists).
 #[win32_derive::dllexport(nolock)]
 pub fn glPopClientAttrib(_ctx: &mut Context) {
     if !list::outside_begin_end() {
         return;
     }
     if crate::gl::active() {
-        crate::faked::faked!(
-            "opengl32",
-            "client attribute stack on the compatibility front: not saved"
-        );
+        crate::gl::exports::glPopClientAttrib(_ctx);
         return;
     }
     front::pop_client_attrib();
@@ -1764,19 +1737,17 @@ pub fn glPopClientAttrib(_ctx: &mut Context) {
 // Mesa: main/stencil.c _mesa_StencilFunc (both faces)
 #[win32_derive::dllexport(nolock)]
 pub fn glStencilFunc(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glStencilFunc(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::stencil_func(a0, a1, a2);
     }
-
     if list::save(move |c| glStencilFunc(c, a0, a1, a2)) {
         return;
     }
     if !list::outside_begin_end() {
+        return;
+    }
+    if crate::gl::active() {
+        crate::gl::exports::glStencilFunc(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
     front::stencil_func(a0, a1, a2);
@@ -1785,19 +1756,17 @@ pub fn glStencilFunc(_ctx: &mut Context, a0: u32, a1: i32, a2: u32) {
 // Mesa: main/stencil.c _mesa_StencilOp (both faces)
 #[win32_derive::dllexport(nolock)]
 pub fn glStencilOp(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glStencilOp(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::stencil_op(a0, a1, a2);
     }
-
     if list::save(move |c| glStencilOp(c, a0, a1, a2)) {
         return;
     }
     if !list::outside_begin_end() {
+        return;
+    }
+    if crate::gl::active() {
+        crate::gl::exports::glStencilOp(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
     front::stencil_op(a0, a1, a2);
@@ -1806,48 +1775,57 @@ pub fn glStencilOp(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
 // Mesa: main/stencil.c _mesa_StencilMask (both faces)
 #[win32_derive::dllexport(nolock)]
 pub fn glStencilMask(_ctx: &mut Context, a0: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glStencilMask(_ctx, a0 as _);
-        return;
-    }
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::stencil_mask(a0);
     }
-
     if list::save(move |c| glStencilMask(c, a0)) {
         return;
     }
     if !list::outside_begin_end() {
         return;
     }
+    if crate::gl::active() {
+        crate::gl::exports::glStencilMask(_ctx, a0 as _);
+        return;
+    }
     front::stencil_mask(a0);
 }
 
+// Mesa: main/texparam.c _mesa_GetTexParameteriv
 #[win32_derive::dllexport(nolock)]
-pub fn glGetTexParameteriv(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
+pub fn glGetTexParameteriv(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     if !list::outside_begin_end() {
         return;
     }
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
+    if crate::gl::active() {
+        crate::gl::exports::glGetTexParameteriv(ctx, a0, a1, a2);
+        return;
+    }
+    // GL 1.x front: validate GL 1.1 target/pname (GL 1.1 spec 6.1.3).
+    if !matches!(a0, 0x0DE0 | 0x0DE1) {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    if !matches!(a1, 0x1004 | 0x2800..=0x2803 | 0x8066 | 0x8067) {
+        return list::error(list::GL_INVALID_ENUM);
+    }
+    // Known gap: no GL 1.x implementation yet; registered, never silent.
     crate::faked::faked!(
         "opengl32",
-        "glGetTexParameteriv: nothing written, the caller reads its own buffer"
+        "glGetTexParameteriv on GL 1.x front: nothing written, the caller reads its own buffer"
     );
 }
 
 // Mesa: main/buffers.c _mesa_ReadBuffer (front.rs read_buffer)
 #[win32_derive::dllexport(nolock)]
 pub fn glReadBuffer(_ctx: &mut Context, a0: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glReadBuffer(_ctx, a0 as _);
-        return;
-    }
     if list::save(move |c| glReadBuffer(c, a0)) {
         return;
     }
     if !list::outside_begin_end() {
+        return;
+    }
+    if crate::gl::active() {
+        crate::gl::exports::glReadBuffer(_ctx, a0 as _);
         return;
     }
     front::read_buffer(a0);
@@ -1856,59 +1834,58 @@ pub fn glReadBuffer(_ctx: &mut Context, a0: u32) {
 // Mesa: main/buffers.c _mesa_DrawBuffer (front.rs draw_buffer)
 #[win32_derive::dllexport(nolock)]
 pub fn glDrawBuffer(_ctx: &mut Context, a0: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glDrawBuffer(_ctx, a0 as _);
-        return;
-    }
     if list::save(move |c| glDrawBuffer(c, a0)) {
         return;
     }
     if !list::outside_begin_end() {
         return;
     }
+    if crate::gl::active() {
+        crate::gl::exports::glDrawBuffer(_ctx, a0 as _);
+        return;
+    }
     front::draw_buffer(a0);
 }
 
+// Mesa: main/varray.c _mesa_LockArraysEXT
 #[win32_derive::dllexport(nolock)]
 pub fn glLockArraysEXT(_ctx: &mut Context, a0: i32, a1: i32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glLockArraysEXT(_ctx, a0 as _, a1 as _);
+    if !list::outside_begin_end() {
         return;
     }
-    if !list::outside_begin_end() {
+    if crate::gl::active() {
+        crate::gl::exports::glLockArraysEXT(_ctx, a0 as _, a1 as _);
         return;
     }
     // GL 1.x front: nothing to do; locking is a hint, arrays are read at draw time (Mesa: main/varray.c _mesa_LockArraysEXT only records the range).
 }
 
+// Mesa: main/varray.c _mesa_UnlockArraysEXT
 #[win32_derive::dllexport(nolock)]
 pub fn glUnlockArraysEXT(_ctx: &mut Context) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glUnlockArraysEXT(_ctx);
+    if !list::outside_begin_end() {
         return;
     }
-    if !list::outside_begin_end() {
+    if crate::gl::active() {
+        crate::gl::exports::glUnlockArraysEXT(_ctx);
         return;
     }
     // GL 1.x front: nothing to do; locking is a hint (Mesa: main/varray.c _mesa_UnlockArraysEXT).
 }
 
+// Mesa: main/texstate.c _mesa_ActiveTexture
 #[win32_derive::dllexport(nolock)]
 pub fn glActiveTextureARB(_ctx: &mut Context, a0: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glActiveTextureARB(_ctx, a0 as _);
-        return;
-    }
     if list::save(move |c| glActiveTextureARB(c, a0)) {
         return;
     }
     if !list::outside_begin_end() {
         return;
     }
+    if crate::gl::active() {
+        crate::gl::exports::glActiveTextureARB(_ctx, a0 as _);
+        return;
+    }
     // Known gap on the GL 1.x front (front.rs): registered, never silent.
     crate::faked::faked!(
         "opengl32",
@@ -1916,16 +1893,16 @@ pub fn glActiveTextureARB(_ctx: &mut Context, a0: u32) {
     );
 }
 
+// Mesa: main/texstate.c _mesa_ClientActiveTexture
 #[win32_derive::dllexport(nolock)]
 pub fn glClientActiveTextureARB(_ctx: &mut Context, a0: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glClientActiveTextureARB(_ctx, a0 as _);
-        return;
-    }
     if !list::outside_begin_end() {
         return;
     }
+    if crate::gl::active() {
+        crate::gl::exports::glClientActiveTextureARB(_ctx, a0 as _);
+        return;
+    }
     // Known gap on the GL 1.x front (front.rs): registered, never silent.
     crate::faked::faked!(
         "opengl32",
@@ -1933,28 +1910,14 @@ pub fn glClientActiveTextureARB(_ctx: &mut Context, a0: u32) {
     );
 }
 
+// Mesa: main/vtxfmt.c MultiTexCoord2fARB
 #[win32_derive::dllexport(nolock)]
 pub fn glMultiTexCoord2fARB(_ctx: &mut Context, a0: u32, a1: f32, a2: f32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glMultiTexCoord2fARB(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
     if list::save(move |c| glMultiTexCoord2fARB(c, a0, a1, a2)) {
         return;
     }
-    // Known gap on the GL 1.x front (front.rs): registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "multitexture (glActiveTextureARB, glClientActiveTextureARB, glMultiTexCoord2f[v]ARB) ignored on the GL 1.x front: unit 0 only"
-    );
-}
-
-#[win32_derive::dllexport(nolock)]
-pub fn glMultiTexCoord2fvARB(_ctx: &mut Context, a0: u32, a1: u32) {
     if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glMultiTexCoord2fvARB(_ctx, a0 as _, a1 as _);
+        crate::gl::exports::glMultiTexCoord2fARB(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
     // Known gap on the GL 1.x front (front.rs): registered, never silent.
@@ -1962,6 +1925,14 @@ pub fn glMultiTexCoord2fvARB(_ctx: &mut Context, a0: u32, a1: u32) {
         "opengl32",
         "multitexture (glActiveTextureARB, glClientActiveTextureARB, glMultiTexCoord2f[v]ARB) ignored on the GL 1.x front: unit 0 only"
     );
+}
+
+// Mesa: main/vtxfmt.c MultiTexCoord2fvARB
+#[win32_derive::dllexport(nolock)]
+pub fn glMultiTexCoord2fvARB(ctx: &mut Context, a0: u32, a1: u32) {
+    let s = ctx.memory.read::<f32>(a1);
+    let t = ctx.memory.read::<f32>(a1.wrapping_add(4));
+    glMultiTexCoord2fARB(ctx, a0, s, t);
 }
 
 #[win32_derive::dllexport(nolock)]
@@ -1973,18 +1944,18 @@ pub fn glColorTableEXT(_ctx: &mut Context, a0: u32, a1: u32, a2: i32, a3: u32, a
     );
 }
 
+// Mesa: main/texobj.c _mesa_PrioritizeTextures
 #[win32_derive::dllexport(nolock)]
 pub fn glPrioritizeTextures(_ctx: &mut Context, a0: i32, a1: u32, a2: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glPrioritizeTextures(_ctx, a0 as _, a1 as _, a2 as _);
-        return;
-    }
     // Compiled with its pointer: the GL 1.x front doesn't read the values (a registered gap).
     if list::save(move |c| glPrioritizeTextures(c, a0, a1, a2)) {
         return;
     }
     if !list::outside_begin_end() {
+        return;
+    }
+    if crate::gl::active() {
+        crate::gl::exports::glPrioritizeTextures(_ctx, a0 as _, a1 as _, a2 as _);
         return;
     }
     // A negative n is GL_INVALID_VALUE (Mesa: main/texobj.c _mesa_PrioritizeTextures).
@@ -2020,10 +1991,15 @@ pub fn glBitmap(_ctx: &mut Context, a0: i32, a1: i32, a2: f32, a3: f32, a4: f32,
 // Mesa: mesa/main/drawpix.c _mesa_DrawPixels
 #[win32_derive::dllexport(nolock)]
 pub fn glDrawPixels(ctx: &mut Context, width: i32, height: i32, format: u32, ty: u32, pixels: u32) {
-    if crate::gl::active() || crate::opengl32_core::active() {
+    if crate::opengl32_core::active() {
+        if list::save(move |c| glDrawPixels(c, width, height, format, ty, pixels))
+            || !list::outside_begin_end()
+        {
+            return;
+        }
         crate::faked::faked!(
             "opengl32",
-            "glDrawPixels on the compatibility or core front: nothing is drawn (GL 1.1 spec 3.6.4)"
+            "glDrawPixels on the core front: nothing is drawn (GL 1.1 spec 3.6.4)"
         );
         return;
     }
@@ -2037,6 +2013,30 @@ pub fn glDrawPixels(ctx: &mut Context, width: i32, height: i32, format: u32, ty:
         return draw_pixels_run(width, height, format, ty, image.as_deref());
     }
     draw_pixels_run(width, height, format, ty, image.as_deref());
+}
+
+/// The current front's glPixelStorei unpack state: the alignment and the rest.
+pub(crate) fn unpack_state() -> (u32, unpack::Store) {
+    if crate::opengl32_core::active() {
+        crate::opengl32_core::shared::unpack_store()
+    } else if crate::gl::active() {
+        crate::gl::exports::unpack_store()
+    } else {
+        front::unpack_store()
+    }
+}
+
+/// GL_MAX_TEXTURE_SIZE of the current front.
+pub(crate) fn max_texture_size() -> u32 {
+    if crate::opengl32_core::active() {
+        crate::opengl32_core::shared::get_integers(GL_MAX_TEXTURE_SIZE)
+            .and_then(|v| u32::try_from(*v.first()?).ok())
+            .unwrap_or(front::MAX_TEXTURE_SIZE as u32)
+    } else if crate::gl::active() {
+        4096
+    } else {
+        front::MAX_TEXTURE_SIZE as u32
+    }
 }
 
 /// glDrawPixels' rectangle as RGBA8, read with the current unpack state; None when there is
@@ -2060,16 +2060,25 @@ fn draw_pixels_image(
     if pixels == 0 {
         return None;
     }
-    if width > front::MAX_TEXTURE_SIZE || height > front::MAX_TEXTURE_SIZE {
-        // Known gap: the rectangle is drawn as one GLES texture, at most GL_MAX_TEXTURE_SIZE
-        // (2048) on a side; Mesa draws any size in tiles (st_cb_drawpixels.c).
+    let max_tex = if crate::gl::active() {
+        4096
+    } else {
+        front::MAX_TEXTURE_SIZE
+    };
+    if width > max_tex || height > max_tex {
+        // Known gap: the rectangle is drawn as one texture, at most GL_MAX_TEXTURE_SIZE
+        // on a side; Mesa draws any size in tiles (st_cb_drawpixels.c).
         crate::faked::faked!(
             "opengl32",
-            "glDrawPixels wider or taller than 2048 pixels on the GL 1.x front: nothing is drawn"
+            "glDrawPixels wider or taller than GL_MAX_TEXTURE_SIZE: nothing is drawn"
         );
         return None;
     }
-    let (align, store) = front::unpack_store();
+    let (align, store) = if crate::gl::active() {
+        crate::gl::exports::unpack_store()
+    } else {
+        front::unpack_store()
+    };
     let (w, h) = (width as u32, height as u32);
     let Some((_, _, total)) = unpack::layout(w, h, format, ty, align, &store) else {
         list::error(list::GL_INVALID_VALUE);
@@ -2102,7 +2111,11 @@ fn draw_pixels_run(width: i32, height: i32, format: u32, ty: u32, image: Option<
         return;
     }
     if let Some(rgba) = image {
-        front::draw_pixels(width, height, rgba);
+        if crate::gl::active() {
+            crate::gl::exports::draw_pixels(width, height, rgba);
+        } else {
+            front::draw_pixels(width, height, rgba);
+        }
     }
 }
 
@@ -2191,3 +2204,5 @@ mod gil_present_tests;
 
 #[cfg(test)]
 mod nolock_gl_tests;
+#[cfg(test)]
+mod tests_compat_dlist;

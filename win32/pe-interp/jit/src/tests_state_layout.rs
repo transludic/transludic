@@ -35,6 +35,7 @@ fn the_state_fields_do_not_overlap() {
         ("S_FCW", S_FCW, 4),
         ("S_FCWNOTE", S_FCWNOTE, 4),
         ("S_RETS", S_RETS, 4 * RETS),
+        ("S_MXCSR", S_MXCSR, 4),
     ];
     // The x87 operands (8 bytes each, f64 bits) after the chain's words, before the vector registers.
     assert_eq!(S_X87B, S_X87A + 8, "S_X87A is 8 bytes");

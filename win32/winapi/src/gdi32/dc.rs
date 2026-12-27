@@ -74,8 +74,8 @@ pub struct DC {
     /// fills polygons or tiles hatched/pattern brushes yet, so they are only kept and answered.
     /// Wine: dlls/win32u/dc.c set_initial_dc_state (ALTERNATE, 0,0).
     pub(crate) poly_fill_mode: i32,
-    /// SetArcDirection's direction (AD_COUNTERCLOCKWISE or AD_CLOCKWISE). Nothing draws arcs
-    /// yet, so it is only kept and answered. Wine: dlls/win32u/dc.c set_initial_dc_state
+    /// SetArcDirection's direction (AD_COUNTERCLOCKWISE or AD_CLOCKWISE), for Arc, RoundRect and
+    /// Rectangle (stroke.rs). Wine: dlls/win32u/dc.c set_initial_dc_state
     /// (AD_COUNTERCLOCKWISE).
     pub(crate) arc_direction: i32,
     pub(crate) brush_org: POINT,
@@ -109,6 +109,10 @@ pub struct DC {
     /// SetStretchBltMode's mode, which StretchBlt shrinks by (Wine: dlls/win32u/dc.c
     /// set_initial_dc_state, BLACKONWHITE).
     pub stretch_mode: i32,
+    /// SetMapperFlags' font mapper flags (Wine: dlls/win32u/dc.c set_initial_dc_state, 0).
+    pub(crate) mapper_flags: u32,
+    /// SetColorAdjustment / GetColorAdjustment (24-byte COLORADJUSTMENT, default identity).
+    pub(crate) color_adjustment: [u8; 24],
     /// The selected brush; null is the stock WHITE_BRUSH, a new DC's (Wine: dlls/win32u/dc.c
     /// set_initial_dc_state, GetStockObject(WHITE_BRUSH)). PatBlt fills with it (fill.rs).
     pub(crate) brush: HGDIOBJ,
@@ -145,6 +149,8 @@ pub(crate) struct SavedState {
     break_rem: i32,
     mapping: super::Mapping,
     stretch_mode: i32,
+    mapper_flags: u32,
+    color_adjustment: [u8; 24],
     brush: HGDIOBJ,
 }
 
@@ -170,6 +176,8 @@ impl DC {
             break_rem: self.break_rem,
             mapping: self.mapping,
             stretch_mode: self.stretch_mode,
+            mapper_flags: self.mapper_flags,
+            color_adjustment: self.color_adjustment,
             brush: self.brush,
         };
         self.saved.push(s);
@@ -205,12 +213,27 @@ impl DC {
             self.break_rem = s.break_rem;
             self.mapping = s.mapping;
             self.stretch_mode = s.stretch_mode;
+            self.mapper_flags = s.mapper_flags;
+            self.color_adjustment = s.color_adjustment;
             if live(s.brush) {
                 self.brush = s.brush;
             }
         }
         self.saved.truncate(level);
     }
+}
+
+/// Default identity COLORADJUSTMENT (caSize = 24, gammas = 10000, caReferenceWhite = 10000).
+pub(crate) fn default_color_adjustment() -> [u8; 24] {
+    let words: [u16; 12] = [24, 0, 0, 10000, 10000, 10000, 0, 10000, 0, 0, 0, 0];
+    let mut out = [0u8; 24];
+    for (to, w) in out
+        .iter_mut()
+        .zip(words.into_iter().flat_map(u16::to_le_bytes))
+    {
+        *to = w;
+    }
+    out
 }
 
 impl DC {
@@ -238,6 +261,8 @@ impl DC {
             display: false,
             miter_limit: 10.0,
             stretch_mode: super::BLACKONWHITE,
+            mapper_flags: 0,
+            color_adjustment: default_color_adjustment(),
             brush: HGDIOBJ::null(),
             bounds: super::bounds::RESET_BOUNDS,
             bounds_enabled: false,
@@ -249,34 +274,30 @@ impl DC {
     pub fn bitmap(&self) -> &Arc<Bitmap> {
         &self.bitmap.1
     }
+
+    pub(crate) fn rop2(&self) -> u32 {
+        self.rop2 as u32
+    }
 }
 
-// Wine: dlls/win32u/dc.c NtGdiCreateCompatibleDC (a 1x1 monochrome default bitmap)
+// Wine: dlls/win32u/dc.c NtGdiCreateCompatibleDC (selects the stock 1x1 monochrome default
+// bitmap; a non-NULL hdc must be a live non-WMF DC, else NULL)
 #[win32_derive::dllexport(nolock)]
 pub fn CreateCompatibleDC(_ctx: &mut Context, hdc: HDC) -> HDC {
-    // 1x1 monochrome bitmap
-    let bitmap = Bitmap {
-        width: 1,
-        height: 1,
-        is_bottom_up: false,
-        bit_count: 1,
-        palette: Box::new([COLORREF::default()]),
-        pixels: 0,
-        bgrx: false,
-        masks: crate::bitmap_format::MASKS_555,
-        bitfields: false,
-        dib: false,
-        foreign_bits: false,
-        pitch: None,
-    };
-    let new_hdc = gdi32::lock().new_memory_dc(bitmap);
-    if hdc.is_null() {
-        // memory DC compatible with screen
-        new_hdc
-    } else {
-        // memory DC compatible with hdc
-        new_hdc
+    if !hdc.is_null() {
+        let valid = gdi32::lock().dcs.get(hdc).is_some()
+            && super::metafile::meta_kind(hdc) != Some(super::metafile::MetaKind::Wmf);
+        if !valid {
+            return HDC::null();
+        }
     }
+    let mut gdi = gdi32::lock();
+    let hbm = gdi.default_bitmap;
+    let Some(gdi32::Object::Bitmap(bitmap)) = gdi.objects.get(hbm) else {
+        return HDC::null();
+    };
+    let dc = DC::new(hbm, bitmap.clone());
+    gdi.dcs.add(dc)
 }
 
 /// Wine: dlls/gdi32/dc.c DeleteDC (get_dc_attr: an unknown DC is FALSE with
@@ -586,11 +607,21 @@ fn first_true(mut a: i128, mut b: i128, pred: impl Fn(i128) -> bool) -> i128 {
 /// bres_line_with_bias). Like Wine, which clips the line to the clip region before stepping
 /// along it (objects.c clip_line), only the visible run is walked: the work is bounded by the
 /// bitmap, not by the program's coordinates (a LineTo to (0x7fffffff, 1) steps at most `w`
-/// points). Divergence: Wine breaks ties by its octant bias (objects.c get_bias); this rounds
-/// half down in every octant, so a line through an exact midpoint may take the other of its two
-/// pixels there.
+/// points). A line through the exact midpoint of two pixels takes the left or upper one,
+/// whichever way it runs ("Cosmetic Lines", learn.microsoft.com, windows-hardware/drivers/
+/// display: the grid intersect quantization rule; dib.c "more diagonal solid lines").
 // provenance: wine-informed dlls/win32u/dibdrv/objects.c solid_pen_line, bres_line_with_bias, clip_line
 fn for_each_line_point(from: POINT, to: POINT, w: i64, h: i64, mut plot: impl FnMut(i64, i64)) {
+    for_each_line_point_stepped(from, to, w, h, |x, y, _| plot(x, y));
+}
+
+pub(super) fn for_each_line_point_stepped(
+    from: POINT,
+    to: POINT,
+    w: i64,
+    h: i64,
+    mut plot: impl FnMut(i64, i64, i128),
+) {
     let (x0, y0) = (from.x as i128, from.y as i128);
     let (dx, dy) = (
         (to.x as i128).saturating_sub(x0),
@@ -626,7 +657,9 @@ fn for_each_line_point(from: POINT, to: POINT, w: i64, h: i64, mut plot: impl Fn
     if major == 0 {
         return;
     }
-    let half = major >> 1;
+    // (At a midpoint the minor step waits when it goes right or down, and is taken when it goes
+    // left or up.)
+    let half = (major >> 1).saturating_sub(i128::from(major & 1 == 0 && sn < 0));
     let k = |i: i128| -> i128 {
         let e = i.saturating_mul(minor).saturating_sub(half);
         if e <= 0 {
@@ -676,7 +709,7 @@ fn for_each_line_point(from: POINT, to: POINT, w: i64, h: i64, mut plot: impl Fn
     for i in lo..hi {
         let (m, n) = (m0.saturating_add(sm.saturating_mul(i)), n(i));
         let (x, y) = if ax >= ay { (m, n) } else { (n, m) };
-        plot(x as i64, y as i64);
+        plot(x as i64, y as i64, i);
     }
 }
 
@@ -684,7 +717,8 @@ fn for_each_line_point(from: POINT, to: POINT, w: i64, h: i64, mut plot: impl Fn
 /// (the end point not drawn) inside the bitmap and the DC's clip region set to the pen's pixel
 /// under the ROP2. Nothing for a bitmap without pixels (issue 1857) or a pen colour the bitmap
 /// can't hold (8 bits or fewer without a colour table).
-// provenance: wine-informed dlls/win32u/dibdrv/objects.c solid_pen_line, get_pixel_color
+// provenance: wine-informed dlls/win32u/dibdrv/objects.c solid_pen_line, dashed_pen_lines, get_pixel_color
+#[allow(clippy::too_many_arguments)]
 fn line_any_depth(
     ctx: &mut Context,
     hdc: HDC,
@@ -693,6 +727,7 @@ fn line_any_depth(
     color: u32,
     bk: u32,
     rop2: u32,
+    alternate: bool,
 ) {
     if bitmap.pixels == 0 {
         crate::faked::faked!(
@@ -711,7 +746,10 @@ fn line_any_depth(
     let (and, xor) = super::fill::rop2_masks(rop2, pixel);
     let clip = super::draw_clip::DrawClip::of(hdc);
     let (w, h) = (i64::from(bitmap.width), i64::from(bitmap.height));
-    for_each_line_point(from, to, w, h, |px, py| {
+    for_each_line_point_stepped(from, to, w, h, |px, py, step| {
+        if alternate && (step & 1) != 0 {
+            return;
+        }
         let (Ok(px), Ok(py)) = (i32::try_from(px), i32::try_from(py)) else {
             return;
         };
@@ -722,15 +760,18 @@ fn line_any_depth(
     });
 }
 
-// provenance: wine-informed dlls/gdi32/painting.c LineTo, dlls/win32u/dibdrv/objects.c solid_pen_line
+// provenance: wine-informed dlls/gdi32/painting.c LineTo, dlls/win32u/dibdrv/objects.c solid_pen_line, dashed_pen_lines
 #[win32_derive::dllexport(nolock)]
 pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     // A PS_NULL pen draws nothing (Wine: dlls/win32u/dibdrv/objects.c null_pen_lines); the
     // bounds and the position still move. (Before the lock: logpen_of takes it.)
     let pen = gdi32::lock().dcs.get(hdc).map(|dc| dc.pen.0);
-    let null_pen = pen
-        .and_then(super::pen::logpen_of)
-        .is_some_and(|l| l.style & 0xf == 5); // PS_NULL
+    let pen_log = pen.and_then(super::pen::logpen_of);
+    let pen_style = pen_log.as_ref().map_or(super::pen::PS_SOLID, |l| {
+        l.style & super::pen::PS_STYLE_MASK
+    });
+    let null_pen = pen_style == super::pen::PS_NULL;
+    let alternate = pen_style == super::pen::PS_ALTERNATE;
     let mut state = gdi32::lock();
     // Wine: dlls/gdi32/painting.c LineTo (an unknown DC: FALSE).
     let Some(dc) = state.dcs.get_mut(hdc) else {
@@ -738,10 +779,12 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     };
     // Wine: dibdrv_LineTo adds the line's extent to the bounds (add_pen_lines_bounds) whatever
     // the bitmap and pen, a NULL pen too.
-    let line = super::bounds::line_bounds(&[
+    let inflate = super::bounds::pen_bounds_inflate(dc, pen_log.as_ref());
+    let ends = [
         dc.mapping.lp_to_dp(dc.pos),
         dc.mapping.lp_to_dp(POINT { x, y }),
-    ]);
+    ];
+    let line = super::bounds::line_bounds(&ends, inflate);
     let bounds_on = dc.bounds_enabled;
     if bounds_on {
         drop(state);
@@ -765,12 +808,23 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
         dc.pos = POINT { x, y };
         return true;
     }
+    if pen_log
+        .as_ref()
+        .is_some_and(|log| !super::stroke::is_plain(log, &dc.mapping))
+    {
+        // A wide, dashed, hatched or patterned pen.
+        dc.pos = POINT { x, y };
+        drop(state);
+        let figure = super::stroke::figure(&ends, false);
+        super::stroke::stroke_figures(&mut ctx.memory, hdc, &[figure]);
+        return true;
+    }
     if !bitmap.is_simple() {
         // Other depths (and bottom-up 32 bits): the pen's pixel as Wine's dibdrv pens take it
         // (dlls/win32u/dibdrv/objects.c get_pixel_color(..., TRUE): at 1 bpp, a colour that
         // isn't exactly black or white is the entry the background colour isn't), mixed by the
         // ROP2's masks (solid_pen_line, calc_and_xor_masks) one pixel at a time.
-        let (from, color, bk, rop2) = (dc.pos, dc.pen.1.0.0, dc.bk_color, dc.rop2);
+        let (color, bk, rop2) = (dc.pen.1.0.0, dc.bk_color, dc.rop2);
         dc.pos = POINT { x, y };
         let pin = state.pin_pixels(&[bitmap.pixels]);
         drop(state);
@@ -778,10 +832,11 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
             ctx,
             hdc,
             &bitmap,
-            (from, POINT { x, y }),
+            ends.into(),
             color,
             bk,
             rop2 as u32,
+            alternate,
         );
         pin.release(ctx);
         return true;
@@ -799,7 +854,7 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     } else {
         pen
     };
-    let from = dc.pos;
+    let [from, to] = ends;
     dc.pos = POINT { x, y };
     // (Like Windows, the end point itself isn't drawn; points outside the bitmap are clipped.)
     let (w, h, stride) = (
@@ -813,7 +868,10 @@ pub fn LineTo(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     // get_clipped_rects); the position moves either way.
     let clip = super::draw_clip::DrawClip::of(hdc);
     let pixels = bitmap.pixels_mut(&mut ctx.memory);
-    for_each_line_point(from, POINT { x, y }, w, h, |px, py| {
+    for_each_line_point_stepped(from, to, w, h, |px, py, step| {
+        if alternate && (step & 1) != 0 {
+            return;
+        }
         if !clip.contains(
             i32::try_from(px).unwrap_or(i32::MAX),
             i32::try_from(py).unwrap_or(i32::MAX),
