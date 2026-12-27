@@ -975,10 +975,31 @@ pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
     }
     let mut st = state();
     match port {
-        0x00..=0x0f | 0x80..=0x8f | 0xc0..=0xdf => st.sb.dma.out(port, v),
+        0x00..=0x0f | 0x80..=0x8f | 0xc0..=0xdf => {
+            st.sb.dma.out(port, v);
+            if matches!(port, 0x0a | 0xd4) && st.sb.work_ready() && !st.hw.pic.masked(sb::IRQ) {
+                runtime::interrupt::request();
+            }
+        }
         // PIC commands: EOIs, OCW3, initialization.
-        0x20 | 0xa0 => st.hw.pic.command((port == 0xa0) as usize, v),
-        0x21 | 0xa1 => st.hw.pic.data((port == 0xa1) as usize, v),
+        0x20 | 0xa0 => {
+            st.hw.pic.command((port == 0xa0) as usize, v);
+            if st.hw.pic.in_service == 0
+                && ((st.sb.irq_raised() && !st.hw.pic.masked(sb::IRQ))
+                    || (!st.hw.kbd_queue.is_empty() && !st.hw.pic.masked(1)))
+            {
+                runtime::interrupt::request();
+            }
+        }
+        0x21 | 0xa1 => {
+            st.hw.pic.data((port == 0xa1) as usize, v);
+            if st.hw.pic.in_service == 0
+                && ((st.sb.irq_raised() && !st.hw.pic.masked(sb::IRQ))
+                    || (!st.hw.kbd_queue.is_empty() && !st.hw.pic.masked(1)))
+            {
+                runtime::interrupt::request();
+            }
+        }
         0x40..=0x43 => {
             st.hw.pit.out(port, v);
             let hw = &st.hw;
@@ -999,7 +1020,15 @@ pub fn port_out(ctx: &mut Context, port: u16, size: usize, value: u32) {
             let ticks = st.hw.pit.delivered;
             st.sb.fm.write(port, v, ticks)
         }
-        0x224..=0x22f => st.sb.out(port, v),
+        0x224..=0x22f => {
+            let was_ready = st.sb.work_ready();
+            st.sb.out(port, v);
+            if (st.sb.irq_raised() || (!was_ready && st.sb.work_ready()))
+                && !st.hw.pic.masked(sb::IRQ)
+            {
+                runtime::interrupt::request();
+            }
+        }
         0x3c0 => {
             if !st.vga.attr_flip {
                 st.vga.attr_index = v;

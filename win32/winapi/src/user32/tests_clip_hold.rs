@@ -39,7 +39,7 @@ fn context() -> Context {
     crate::kernel32::init_state(0, 0..0);
     crate::user32::set_mode(Some((640, 480, 32)));
     create_host_window("clip", 640, 480);
-    crate::user32::state().input.borrow_mut().mouse.dinput = true;
+    crate::user32::lock().input.mouse.dinput = true;
     ctx
 }
 
@@ -69,23 +69,17 @@ fn event(ctx: &mut Context, flags: u32, dx: i32, dy: i32) {
 
 /// What DirectInput's GetDeviceState reports next: the motion since its last read.
 fn motion() -> (i32, i32) {
-    crate::user32::state()
-        .input
-        .borrow_mut()
-        .mouse
-        .take_motion()
+    crate::user32::lock().input.mouse.take_motion()
 }
 
 fn host_move(x: i32, y: i32) {
-    let mouse = crate::user32::state().input.borrow().mouse.at(x, y);
-    let mut queue = crate::user32::state().message_queue.borrow_mut();
-    queue.enqueue_message(host::Message::MouseMove(mouse));
+    let mouse = crate::user32::lock().input.mouse.at_in(x, y, (640, 480));
+    crate::user32::enqueue_host_message(host::Message::MouseMove(mouse));
 }
 
 /// Relative motion, as the page sends it under pointer lock.
 fn host_motion(dx: i32, dy: i32) {
-    let mut queue = crate::user32::state().message_queue.borrow_mut();
-    queue.enqueue_message(host::Message::MouseMotion(dx, dy));
+    crate::user32::enqueue_host_message(host::Message::MouseMotion(dx, dy));
 }
 
 /// Every queued mouse or raw input message (message, lParam), removed.
@@ -206,10 +200,7 @@ fn relative_motion_keeps_its_size_at_the_edge() {
         || {
             let mut ctx = context();
             let ctx = &mut ctx;
-            crate::user32::state()
-                .input
-                .borrow_mut()
-                .set_buffer_size(false, 64);
+            crate::user32::lock().input.set_buffer_size(false, 64);
             clip(ctx, Some([100, 100, 200, 200]));
             set(ctx, 199, 150);
             motion();
@@ -222,12 +213,10 @@ fn relative_motion_keeps_its_size_at_the_edge() {
             host_motion(-10, 0);
             assert_eq!(get(ctx), (189, 155));
             assert_eq!(motion(), (-10, 0));
-            let (events, _) = crate::user32::state().input.borrow_mut().take_events(
-                false,
-                usize::MAX,
-                false,
-                false,
-            );
+            let (events, _) =
+                crate::user32::lock()
+                    .input
+                    .take_events(false, usize::MAX, false, false);
             // DIMOFS_X 0, DIMOFS_Y 4 (dinput.h).
             let sum = |ofs: u32| -> i32 {
                 events

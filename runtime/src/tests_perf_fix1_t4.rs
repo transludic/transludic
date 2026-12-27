@@ -59,3 +59,25 @@ fn zeroed_unregistered_page_still_panics() {
         .write::<[u8; 4]>(0x71000, [0xcc, 0xcc, 0xcc, 0xcc]);
     assert!(crate::interp::try_accept_unregistered(&ctx, 0x71000).is_none());
 }
+
+/// Code in a block the program freed or shrank away isn't accepted again, though its bytes are
+/// still there; once the page is registered anew it is.
+#[test]
+fn removed_code_page_is_not_accepted_again() {
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(0x10_0000),
+        CodeMap::EMPTY,
+        CodeMap::EMPTY,
+    );
+    // A page no other test of this process uses: add eax, 42; ret.
+    let pc: u32 = 0x9_3000;
+    ctx.memory.write::<[u8; 4]>(pc, [0x83, 0xc0, 0x2a, 0xc3]);
+    crate::interp::add_code_range(pc, pc + 0x1000, false);
+    crate::interp::remove_code_range(pc, pc + 0x1000);
+    assert!(crate::interp::try_accept_unregistered(&ctx, pc).is_none());
+    crate::interp::add_code_range(pc, pc + 0x1000, false);
+    assert!(crate::interp::entry(&ctx, pc).is_some());
+}

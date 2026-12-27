@@ -47,6 +47,7 @@ fn every_place_is_listed() {
         .collect();
     let part = Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         funcs,
         owner,
         emitted_blocks: 4,
@@ -55,9 +56,10 @@ fn every_place_is_listed() {
     let cg = CodeGen::new(&state, false, false, false);
     let mut refused = Refused::default();
     assert_eq!(refused.error(), None);
+    let no_steps = std::collections::HashSet::new();
     for f in &part.funcs {
         if let Err(why) = cg.try_ir(f, &part, &blocks) {
-            refused.add(f, &blocks, why);
+            refused.add(f, &blocks, why, true, &no_steps);
         }
     }
     let e = refused.error().expect("an error");
@@ -72,7 +74,225 @@ fn every_place_is_listed() {
         "{e}"
     );
     // A whole function's reason has no instruction.
-    refused.add(&part.funcs[2], &blocks, ("verify", None));
+    refused.add(&part.funcs[2], &blocks, ("verify", None), true, &no_steps);
     let e = refused.error().unwrap();
     assert!(e.ends_with("\n  verify: functions 1200"), "{e}");
+    // Stepped instructions are not listed as refusal errors when a function is refused for
+    // another instruction (tcir_dos.rs:46 nit).
+    let mut refused_stepped = Refused::default();
+    let stepped = std::collections::HashSet::from([0x1101]);
+    refused_stepped.add(
+        &part.funcs[1],
+        &blocks,
+        ("control flow", Some((0x1106, iced_x86::Mnemonic::Ret))),
+        true,
+        &stepped,
+    );
+    let e = refused_stepped.error().unwrap();
+    assert!(e.contains("retw at 1106"), "{e}");
+    assert!(
+        !e.contains("verw bx at 1101"),
+        "stepped instruction must not be named as refusal error: {e}"
+    );
+}
+
+/// F1 (R4 / R14): when IR mode refuses a function (e.g. `step inside a block`, which cannot be
+/// handled by a single-instruction step), 32-bit Windows and flat DOS both emit an interpreter
+/// fallback wrapper (`runtime::interp_api::refused`) instead of a Rust body when `strict_ir` is
+/// false, and fail translation naming the refused function when `strict_ir` is true.
+#[test]
+fn refused_function_falls_back_to_interpreter_and_strict_ir_fails() {
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    for flat_dos in [false, true] {
+        // Two functions:
+        // - 0x1000: lowered IR function (`inc eax; ret`)
+        // - 0x1100: refused with `"step inside a block"` (`verr ax; ret` in a single unsplit
+        //   block while `ir_steps` is active — mimics a whole-function refusal that a single
+        //   step cannot handle).
+        let code: [(u32, &[u8]); 2] =
+            [(0x1000, &[0x40, 0xc3]), (0x1100, &[0x0f, 0x00, 0xe0, 0xc3])];
+
+        // 1. Default (`strict_ir = false`): succeeds, no Rust body for 0x1100, routes to
+        //    `runtime::interp_api::refused`.
+        let mut state = State {
+            module: Module::Windows(WindowsModule {
+                bits: 32,
+                flat_dos,
+                image_base: 0x1000,
+                entry_point: 0x1000,
+                code_memory: 0x1000..0x2000,
+                ..Default::default()
+            }),
+            ir_steps: Some(super::Steps::default()),
+            strict_ir: false,
+            ..Default::default()
+        };
+        state.mem.reserve("code".into(), 0x1000, 0x200);
+        for (a, b) in &code {
+            state.mem.write_bytes(*a, b);
+        }
+        state.blocks = super::tests::blocks32(&code);
+        let dir = std::env::temp_dir().join(format!(
+            "tc-ir-f1-fallback-{}-{}",
+            std::process::id(),
+            flat_dos as u8
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let mut cg = CodeGen::new(&state, false, true, false);
+        cg.gen_blocks(dir.to_str().unwrap())
+            .unwrap_or_else(|e| panic!("flat_dos={flat_dos} non-strict must succeed: {e}"));
+        let gen_rs = &cg.buf;
+        assert!(
+            gen_rs.contains(
+                "pub fn f_1100(ctx: &mut Context, entry: u32) -> u32 { runtime::interp_api::refused(ctx, entry) }"
+            ),
+            "flat_dos={flat_dos}: refused function must emit interpreter fallback wrapper: {gen_rs}"
+        );
+        assert!(
+            gen_rs.contains("runtime::interp_api::refused"),
+            "flat_dos={flat_dos}: FUNCS must map refused blocks to runtime::interp_api::refused: {gen_rs}"
+        );
+        assert!(
+            !gen_rs.contains("verr"),
+            "flat_dos={flat_dos}: refused function must not emit Rust-mode code: {gen_rs}"
+        );
+        let unlowered = std::fs::read_to_string(dir.join("ir/unlowered.txt")).unwrap();
+        assert!(
+            unlowered.contains("1100 step inside a block 1100 Verr"),
+            "flat_dos={flat_dos}: unlowered.txt must record refused function: {unlowered}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // 2. Strict (`strict_ir = true`): fails translation naming function 1100 and reason.
+        state.strict_ir = true;
+        let dir_strict = std::env::temp_dir().join(format!(
+            "tc-ir-f1-strict-{}-{}",
+            std::process::id(),
+            flat_dos as u8
+        ));
+        let _ = std::fs::remove_dir_all(&dir_strict);
+        std::fs::create_dir_all(dir_strict.join("src")).unwrap();
+        let mut cg_strict = CodeGen::new(&state, false, true, false);
+        let err = cg_strict
+            .gen_blocks(dir_strict.to_str().unwrap())
+            .expect_err("strict_ir must fail on refused function");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("function 1100")
+                && msg.contains("verr ax at 1100")
+                && msg.contains("step inside a block"),
+            "flat_dos={flat_dos}: strict error must name function, instruction, and reason: {msg}"
+        );
+        std::fs::remove_dir_all(&dir_strict).unwrap();
+    }
+}
+
+/// H191: `--strict-ir` / `TC_IR_STRICT=1` must reject whole-module blockers (`--trace`,
+/// `TC_FOLD_LOW` on flat DOS) and name the blocker in the error.
+#[test]
+fn strict_ir_rejects_every_non_ir_body() {
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
+    let code: [(u32, &[u8]); 2] = [(0x1000, &[0x40, 0xc3]), (0x1100, &[0x48, 0xc3])];
+    let make_state = |flat_dos: bool| {
+        let mut state = State {
+            module: Module::Windows(WindowsModule {
+                bits: 32,
+                flat_dos,
+                image_base: 0x1000,
+                entry_point: 0x1000,
+                code_memory: 0x1000..0x2000,
+                ..Default::default()
+            }),
+            strict_ir: true,
+            ..Default::default()
+        };
+        state.mem.reserve("code".into(), 0x1000, 0x200);
+        for (a, b) in &code {
+            state.mem.write_bytes(*a, b);
+        }
+        state.blocks = super::tests::blocks32(&code);
+        state
+    };
+    let tmp = |tag: &str| {
+        let dir = std::env::temp_dir().join(format!("tc-h191-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        dir
+    };
+
+    // Whole-module blockers: `--trace` (Win32) and `TC_FOLD_LOW` (flat DOS) must both fail
+    // and name the blocker.
+    let state = make_state(false);
+    let dir = tmp("trace");
+    let mut cg = CodeGen::new(&state, true, true, false);
+    let msg = cg
+        .gen_blocks(dir.to_str().unwrap())
+        .expect_err("strict_ir must reject --trace whole-module blocker")
+        .to_string();
+    assert!(
+        msg.contains("--trace"),
+        "--trace blocker error must name blocker: {msg}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dos_state = make_state(true);
+    let dir = tmp("dos-fold");
+    let mut cg = CodeGen::new(&dos_state, false, true, false);
+    cg.fold_low = true;
+    let msg = cg
+        .gen_blocks(dir.to_str().unwrap())
+        .expect_err("strict_ir must reject flat-DOS TC_FOLD_LOW whole-module blocker")
+        .to_string();
+    assert!(
+        msg.contains("TC_FOLD_LOW"),
+        "flat-DOS TC_FOLD_LOW blocker error must name blocker: {msg}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// H191 + F5: with `TC_HOOK` lowered in IR mode, `--strict-ir` succeeds with zero Rust bodies
+/// and emits `@tcir_entry_hook` in the hooked function's IR module.
+#[test]
+fn strict_ir_accepts_ir_lowered_tc_hook() {
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
+    let code: [(u32, &[u8]); 2] = [(0x1000, &[0x40, 0xc3]), (0x1100, &[0x48, 0xc3])];
+    let mut state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            image_base: 0x1000,
+            entry_point: 0x1000,
+            code_memory: 0x1000..0x2000,
+            ..Default::default()
+        }),
+        strict_ir: true,
+        ..Default::default()
+    };
+    state.mem.reserve("code".into(), 0x1000, 0x200);
+    for (a, b) in &code {
+        state.mem.write_bytes(*a, b);
+    }
+    state.blocks = super::tests::blocks32(&code);
+    let dir = std::env::temp_dir().join(format!("tc-h191-hook-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    super::func::with_hooked_for_test(&[0x1100], || {
+        let mut cg = CodeGen::new(&state, false, true, false);
+        cg.gen_blocks(dir.to_str().unwrap())
+            .expect("strict_ir accepts F5 IR-lowered TC_HOOK with zero Rust bodies");
+    });
+    let ll = std::fs::read_to_string(dir.join("ir/t_1100.ll")).unwrap();
+    assert!(
+        ll.contains("@tcir_entry_hook("),
+        "hooked function 1100 must lower to IR with @tcir_entry_hook: {ll}"
+    );
+    let unlowered = std::fs::read_to_string(dir.join("ir/unlowered.txt")).unwrap();
+    assert!(
+        unlowered
+            .lines()
+            .all(|l| l.is_empty() || l.starts_with('#')),
+        "expected zero unlowered functions under strict_ir + TC_HOOK: {unlowered}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

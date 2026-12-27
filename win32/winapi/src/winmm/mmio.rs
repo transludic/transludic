@@ -193,7 +193,7 @@ fn mci_send_command(ctx: &mut Context, mciId: u32, uMsg: u32, dwParam1: u32, dwP
 /// MCI_ALL_DEVICE_ID 0 (nothing open), MCI_SYSINFO as mci_sysinfo, any other command to
 /// MCI_ALL_DEVICE_ID MCIERR_CANNOT_USE_ALL.
 // Wine: dlls/winmm/mci.c mciSendCommandA -> MCI_SendCommand
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mciSendCommandA(
     ctx: &mut Context,
     mciId: u32,
@@ -207,7 +207,7 @@ pub fn mciSendCommandA(
 /// mciSendCommandW: wide counterpart of mciSendCommandA (same 32-bit parameter block layouts for
 /// MCI_OPEN and MCI_SYSINFO).
 // Wine: dlls/winmm/mci.c mciSendCommandW -> MCI_SendCommand
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mciSendCommandW(
     ctx: &mut Context,
     mciId: u32,
@@ -221,7 +221,7 @@ pub fn mciSendCommandW(
 /// mciGetDeviceIDA: returns MCI_ALL_DEVICE_ID (0xffff) for "all" (case-insensitive), and 0 for
 /// any other name since no MCI devices are open.
 // Wine: dlls/winmm/mci.c mciGetDeviceIDA -> mciGetDeviceIDW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mciGetDeviceIDA(ctx: &mut Context, lpstrName: u32) -> u32 {
     if lpstrName == 0 {
         return 0;
@@ -257,7 +257,7 @@ pub fn mciGetDeviceIDA(ctx: &mut Context, lpstrName: u32) -> u32 {
 /// A non-NULL return buffer of non-zero length holds "" when no text was returned.
 // provenance: wine-informed dlls/winmm/tests/mci.c and mcicda.c expectations (LGPL-2.1-or-later)
 // Wine: dlls/winmm/mci.c mciSendStringA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mciSendStringA(
     ctx: &mut Context,
     lpstrCommand: u32,

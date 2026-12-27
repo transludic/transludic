@@ -1398,8 +1398,11 @@ impl<'a> Waits<'a> {
     fn test(&mut self, i: &Instruction, s: &State) -> Test {
         if i.flow_control() == FlowControl::IndirectBranch {
             return Test::Answer(match i.op0_kind() {
-                // A jump table, whose entries tc has taken for constants (func::edges).
-                OpKind::Memory if self.part.jump_targets.contains_key(&i.ip32()) => {
+                // A complete jump table, whose entries tc has taken for constants (func::edges).
+                OpKind::Memory
+                    if self.part.jump_targets.contains_key(&i.ip32())
+                        && !self.part.incomplete_jumps.contains(&i.ip32()) =>
+                {
                     let [base, index] = self.address(i, s);
                     self.ids.whole(&[base, index].concat())
                 }

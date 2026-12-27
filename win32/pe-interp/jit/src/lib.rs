@@ -173,6 +173,8 @@ mod tests_tcexec_alloca;
 #[cfg(test)]
 mod tests_tcexec_asm;
 #[cfg(test)]
+mod tests_tcexec_attention;
+#[cfg(test)]
 mod tests_tcexec_barrier;
 #[cfg(test)]
 mod tests_tcexec_body;
@@ -186,6 +188,8 @@ mod tests_tcexec_chop;
 mod tests_tcexec_chunks;
 #[cfg(test)]
 mod tests_tcexec_countdown;
+#[cfg(test)]
+mod tests_tcexec_coverage;
 #[cfg(test)]
 mod tests_tcexec_decided;
 #[cfg(test)]
@@ -216,6 +220,8 @@ mod tests_tcexec_gate;
 mod tests_tcexec_guardedregs;
 #[cfg(test)]
 mod tests_tcexec_handflags;
+#[cfg(test)]
+mod tests_tcexec_hook;
 #[cfg(test)]
 mod tests_tcexec_kept;
 #[cfg(test)]
@@ -261,6 +267,8 @@ mod tests_tcexec_products;
 #[cfg(test)]
 mod tests_tcexec_ranges;
 #[cfg(test)]
+mod tests_tcexec_real;
+#[cfg(test)]
 mod tests_tcexec_rebind;
 #[cfg(test)]
 mod tests_tcexec_refused;
@@ -291,6 +299,8 @@ mod tests_tcexec_stepkinds;
 mod tests_native32;
 #[cfg(test)]
 mod tests_tcexec_steps;
+#[cfg(test)]
+mod tests_tcexec_stepvec;
 #[cfg(test)]
 mod tests_tcexec_storefault;
 #[cfg(test)]
@@ -344,7 +354,11 @@ mod tests_tcgeneric;
 #[cfg(test)]
 mod tests_tcwasm;
 #[cfg(test)]
+mod tests_tso;
+#[cfg(test)]
 mod tests_tso_fence;
+#[cfg(test)]
+mod tests_tso_litmus;
 #[cfg(test)]
 mod tests_vecpointer;
 #[cfg(test)]

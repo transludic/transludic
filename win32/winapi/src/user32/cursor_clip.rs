@@ -4,7 +4,7 @@
 
 use runtime::Context;
 
-use crate::{Ptr, RECT, user32::state};
+use crate::{Ptr, RECT, user32::lock};
 
 /// The cursor's clip rect (ClipCursor), None: not clipped, the virtual screen.
 static CLIP_CURSOR: std::sync::Mutex<Option<RECT>> = std::sync::Mutex::new(None);
@@ -46,12 +46,13 @@ fn clip_rect() -> Option<RECT> {
 }
 
 /// Where a cursor put at the canvas point (x, y) (as input.mouse keeps it; the clip rect is in
-/// screen coordinates) is held. Callers may hold the input state, not the window's.
-pub(crate) fn hold_canvas(x: i32, y: i32) -> (i32, i32) {
+/// screen coordinates) is held. `origin`: window.rs canvas_origin_in, which the caller, holding
+/// user32's lock, has at hand.
+pub(crate) fn hold_canvas(origin: (i32, i32), x: i32, y: i32) -> (i32, i32) {
     let Some(r) = clip_rect() else {
         return (x, y);
     };
-    let (ox, oy) = super::window::canvas_origin();
+    let (ox, oy) = origin;
     let (sx, sy) = held(&r, x.saturating_add(ox), y.saturating_add(oy));
     (sx.saturating_sub(ox), sy.saturating_sub(oy))
 }
@@ -68,7 +69,7 @@ pub(crate) fn reset_clip_cursor() {
 /// Wine: dlls/win32u/input.c NtUserClipCursor: a rect with left > right or top > bottom fails;
 /// else (server/queue.c set_clip_rectangle) it's cut to the virtual screen, the whole virtual
 /// screen when nothing is left; NULL: the virtual screen (no clip).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ClipCursor(ctx: &mut Context, lpRect: Ptr<RECT>) -> bool {
     let new = if lpRect.addr == 0 {
         None
@@ -100,14 +101,16 @@ pub fn ClipCursor(ctx: &mut Context, lpRect: Ptr<RECT>) -> bool {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = new;
     // The cursor comes inside at once (input.c 6401-6404).
     if new.is_some() {
-        state().input.borrow_mut().mouse.hold();
+        let mut st = lock();
+        let origin = super::window::canvas_origin_in(&st);
+        st.input.mouse.hold(origin);
     }
     true
 }
 
 /// Wine: dlls/win32u/input.c NtUserGetClipCursor (get_clip_cursor: the desktop's clip rect,
 /// the virtual screen when unclipped); FALSE for a NULL rect.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetClipCursor(ctx: &mut Context, lpRect: Ptr<RECT>) -> bool {
     if lpRect.addr == 0 {
         return false;

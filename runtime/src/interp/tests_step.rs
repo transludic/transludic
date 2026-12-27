@@ -329,3 +329,107 @@ fn a_dos_programs_traps_are_unchanged() {
     assert_eq!(went(dos_trap(&mut ctx, CODE)), ("jump", CODE + 2));
     assert_eq!(ctx.cpu.regs.ecx, 0x4433_2211);
 }
+
+/// `dos_trap` and `step_win` as `step_at` hands them back to compiled code.
+fn step_dos(ctx: &mut Context, pc: u32) -> TrapGo {
+    let go = dos_trap(ctx, pc);
+    ctx.cpu.fpu.to_plain();
+    go
+}
+fn step_windows(ctx: &mut Context, pc: u32) -> TrapGo {
+    let go = step_win(ctx, pc);
+    ctx.cpu.fpu.to_plain();
+    go
+}
+
+/// H184 & H204: `ffree st(0); ffree st(1); fincstp; fincstp` followed by `fld` pops exactly two
+/// values (on both 2-item and 3-item stacks) without corrupting `st_top` or dropping the later
+/// `fld`; standalone `fincstp` on an empty stack keeps `st_top == 8`; and a
+/// `fincstp` stepped after other instructions still pops the value above the freed one.
+#[test]
+fn fincstp_stack_depth_and_ffree_mark_clearing() {
+    let _serial = serial();
+    // 1. Two-item stack: `ffree st(0); ffree st(1); fincstp; fincstp; fld qword [esi]; ret`.
+    let seq = [
+        0xdd, 0xc0, // ffree st(0)
+        0xdd, 0xc1, // ffree st(1)
+        0xd9, 0xf7, // fincstp
+        0xd9, 0xf7, // fincstp
+        0xdd, 0x06, // fld qword [esi]
+        0xc3, // ret
+    ];
+    let mut ctx = context(&seq);
+    ctx.cpu.regs.esi = DATA;
+    ctx.memory.write::<f64>(DATA, 42.5);
+    ctx.cpu.fpu.push(1.0);
+    ctx.cpu.fpu.push(2.0);
+    ctx.push32(DONE);
+    assert_eq!(super::run(&mut ctx, CODE), DONE);
+    assert_eq!(
+        ctx.cpu.fpu.st_top, 7,
+        "2-item stack + 2 pops + 1 fld -> 1 item"
+    );
+    assert_eq!(ctx.cpu.fpu.get(0), 42.5, "later fld must not be dropped");
+
+    // 2. Three-item stack: same sequence pops top two, leaving 1.0 under the newly loaded 42.5.
+    let mut ctx = context(&seq);
+    ctx.cpu.regs.esi = DATA;
+    ctx.memory.write::<f64>(DATA, 42.5);
+    ctx.cpu.fpu.push(1.0);
+    ctx.cpu.fpu.push(2.0);
+    ctx.cpu.fpu.push(3.0);
+    ctx.push32(DONE);
+    assert_eq!(super::run(&mut ctx, CODE), DONE);
+    assert_eq!(
+        ctx.cpu.fpu.st_top, 6,
+        "3-item stack + 2 pops + 1 fld -> 2 items"
+    );
+    assert_eq!(ctx.cpu.fpu.get(0), 42.5);
+    assert_eq!(ctx.cpu.fpu.get(1), 1.0);
+
+    // 3. Standalone `fincstp` on an empty stack must stay empty (st_top == 8), allowing 8 flds.
+    let mut ctx = context(&[0xd9, 0xf7]);
+    assert_eq!(ctx.cpu.fpu.st_top, 8);
+    assert_eq!(went(step_dos(&mut ctx, CODE)), ("jump", CODE + 2));
+    assert_eq!(ctx.cpu.fpu.st_top, 8, "fincstp on empty stack must stay 8");
+    for k in 0..8 {
+        ctx.cpu.fpu.push(k as f64);
+    }
+    assert_eq!(ctx.cpu.fpu.st_top, 0);
+    assert_eq!(ctx.cpu.fpu.get(0), 7.0);
+
+    // 4. `ffree st(0)`, another instruction, then the `fincstp` stepped by itself: it is a pop.
+    let mut ctx = context(&[
+        0xdd, 0xc0, // CODE+0: ffree st(0)
+        0xd9, 0xf7, // CODE+2: fincstp
+        0x90, // CODE+4: nop
+    ]);
+    ctx.cpu.fpu.push(10.0);
+    ctx.cpu.fpu.push(20.0);
+    ctx.cpu.fpu.push(30.0);
+    assert_eq!(went(step_dos(&mut ctx, CODE)), ("jump", CODE + 2));
+    assert_eq!(ctx.cpu.fpu.st_top, 6);
+    assert_eq!(went(step_dos(&mut ctx, CODE + 4)), ("jump", CODE + 5));
+    assert_eq!(went(step_dos(&mut ctx, CODE + 2)), ("jump", CODE + 4));
+    assert_eq!(ctx.cpu.fpu.st_top, 7, "the lone fincstp pops");
+    assert_eq!(ctx.cpu.fpu.get(0), 10.0);
+}
+
+/// H219: a lone `fincstp` in a 32-bit Windows program is listed in `steppable::ROWS` and
+/// steps cleanly, popping one item on a non-empty x87 stack and keeping
+/// an empty stack at `st_top == 8`.
+#[test]
+fn lone_fincstp_steps_in_windows() {
+    let _serial = serial();
+    let mut ctx = context(&[0xd9, 0xf7]);
+    ctx.cpu.fpu.push(1.5);
+    ctx.cpu.fpu.push(2.5);
+    assert_eq!(went(step_windows(&mut ctx, CODE)), ("jump", CODE + 2));
+    assert_eq!(ctx.cpu.fpu.st_top, 7);
+    assert_eq!(ctx.cpu.fpu.get(0), 1.5);
+
+    let mut ctx = context(&[0xd9, 0xf7]);
+    assert_eq!(ctx.cpu.fpu.st_top, 8);
+    assert_eq!(went(step_windows(&mut ctx, CODE)), ("jump", CODE + 2));
+    assert_eq!(ctx.cpu.fpu.st_top, 8);
+}

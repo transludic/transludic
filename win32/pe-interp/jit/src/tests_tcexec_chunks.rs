@@ -592,7 +592,10 @@ fn tc_chunk_loop_returns_on_wasm() {
     let Some(found) = siblings(calls) else {
         return;
     };
-    assert_eq!(found, ["call t_1010"]);
+    assert!(
+        matches!(found.as_slice(), [s] if s == "call t_1010" || s == "return_call t_1010"),
+        "{found:?}"
+    );
     for ll in &p.texts {
         assert_eq!(siblings(ll).unwrap(), [] as [String; 0]);
     }
@@ -948,7 +951,10 @@ fn tc_chunk_jump_needs_a_named_lowered_sibling() {
         2,
         "{x}"
     );
-    assert!(x.contains(&format!("declare dso_local i64 @t_{:x}(ptr, ptr, i32)", rb.pc)));
+    assert!(x.contains(&format!(
+        "declare dso_local i64 @t_{:x}(ptr, ptr, i32)",
+        rb.pc
+    )));
     assert!(x.contains("@tcir_after_return = external hidden global i8"));
     assert!(!ll.contains(TAIL) && !ll.contains("tcir_after_return"));
     // Chunk B jumps nowhere: one text.

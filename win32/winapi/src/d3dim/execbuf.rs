@@ -91,13 +91,11 @@ pub fn create(ctx: &mut Context, device: u32, desc: u32) -> Result<u32, u32> {
         own = true;
     }
     d[1] |= D3DDEB_LPDATA;
-    let this = unsafe {
-        new_iface(
-            ctx,
-            &mut *std::ptr::addr_of_mut!(IDirect3DExecuteBuffer::VTABLE),
-            IDirect3DExecuteBuffer::EXPORTS,
-        )
-    };
+    let this = new_iface(
+        ctx,
+        std::ptr::addr_of_mut!(IDirect3DExecuteBuffer::VTABLE),
+        IDirect3DExecuteBuffer::EXPORTS,
+    );
     let Some(this) = this else {
         if own {
             heap_free(ctx, d[4]);

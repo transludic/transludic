@@ -1,4 +1,4 @@
-#![cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+#![cfg(not(feature = "null_page_check"))]
 
 use runtime::tcir::tcir_x87;
 

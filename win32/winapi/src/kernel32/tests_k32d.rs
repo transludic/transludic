@@ -34,8 +34,9 @@ const UNREGISTER: u32 = 2;
 static MODE: AtomicU32 = AtomicU32::new(SIGNAL);
 const LIMIT: u32 = 100_000;
 static COUNT: AtomicU32 = AtomicU32::new(0);
-/// The wait's handle as RegisterWaitForSingleObjectEx returned it (u32::MAX before that).
-static WAIT_H: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Guest address where `RegisterWaitForSingleObject` stores the wait handle before starting
+/// the wait thread (u32::MAX before that), matching Wine's `test_RegisterWaitForSingleObject`.
+const WAIT_SLOT: u32 = 0x3120;
 /// What UNREGISTER callbacks saw: (wait handle, UnregisterWait's result, its last error).
 static UNREGISTERED: std::sync::Mutex<Vec<(u32, bool, u32)>> = std::sync::Mutex::new(Vec::new());
 /// The AFTER_WAIT hook's event (set as a wait returns; 0: the hook does nothing).
@@ -74,12 +75,15 @@ fn install_callback() {
                         super::SetEvent(ctx, HANDLE::from_raw(FIRST.load(SeqCst)));
                     }
                     if n == LIMIT {
-                        assert!(super::UnregisterWait(ctx, WAIT_H.load(SeqCst)));
+                        assert!(super::UnregisterWait(
+                            ctx,
+                            ctx.memory.read::<u32>(WAIT_SLOT)
+                        ));
                         super::SetEvent(ctx, event);
                     }
                 }
                 _ => {
-                    let h = WAIT_H.load(SeqCst);
+                    let h = ctx.memory.read::<u32>(WAIT_SLOT);
                     set_last_error(0);
                     let ok = super::UnregisterWait(ctx, h);
                     UNREGISTERED.lock().unwrap().push((h, ok, last_error()));
@@ -144,16 +148,18 @@ fn signalled_wait_does_not_starve_others() {
             let done = event(ctx, false, false);
             let first = event(ctx, true, false);
             FIRST.store(first.to_raw(), SeqCst);
-            let w = super::RegisterWaitForSingleObjectEx(
+            ctx.memory.write::<u32>(WAIT_SLOT, u32::MAX);
+            assert!(super::RegisterWaitForSingleObject(
                 ctx,
+                Ptr::new(WAIT_SLOT),
                 handle,
                 crate::test_util::CALLBACK_2,
                 done.to_raw(),
                 u32::MAX,
                 0,
-            );
+            ));
+            let w = HANDLE::from_raw(ctx.memory.read::<u32>(WAIT_SLOT));
             assert!(!w.is_null());
-            WAIT_H.store(w.to_raw(), SeqCst);
             assert_eq!(super::WaitForSingleObject(ctx, first, INFINITE), 0);
             let seen = COUNT.load(SeqCst);
             assert!(seen > 0, "the wait thread never ran");
@@ -332,17 +338,18 @@ fn unregister_from_the_callback() {
             let complete = event(ctx, false, false);
             for i in 0..100 {
                 assert!(super::SetEvent(ctx, handle));
-                WAIT_H.store(u32::MAX, SeqCst);
-                let w = super::RegisterWaitForSingleObjectEx(
+                ctx.memory.write::<u32>(WAIT_SLOT, u32::MAX);
+                assert!(super::RegisterWaitForSingleObject(
                     ctx,
+                    Ptr::new(WAIT_SLOT),
                     handle,
                     crate::test_util::CALLBACK_2,
                     complete.to_raw(),
                     u32::MAX,
                     8 | 4,
-                );
+                ));
+                let w = HANDLE::from_raw(ctx.memory.read::<u32>(WAIT_SLOT));
                 assert!(!w.is_null());
-                WAIT_H.store(w.to_raw(), SeqCst);
                 assert_eq!(
                     super::WaitForSingleObject(ctx, complete, INFINITE),
                     0,
@@ -391,6 +398,14 @@ fn unregister_does_not_wait_for_the_wait_thread() {
                 0,
             );
             assert!(!w.is_null());
+            // The timer is set while the wait thread already sleeps in its wait, made with the
+            // winapi lock (gil::wait_until): setting it ends that sleep too.
+            wait_until(
+                ctx,
+                "the wait thread's wait",
+                crate::gil::has_signal_waiters,
+            );
+            super::Sleep(ctx, 50);
             crate::winmm::hold_pass_with_a_due_timer(99, crate::test_util::CALLBACK_A);
             crate::winmm::thread_exiting(99);
             // The wait thread runs the due timer, whose callback blocks on the section.

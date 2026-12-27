@@ -13,7 +13,7 @@ fn known_dc(hdc: HDC) -> bool {
 /// Wine: dlls/win32u/painting.c NtGdiEllipse -> dibdrv/graphics.c dibdrv_Ellipse (the pen's
 /// outline and the brush's fill of the ellipse in the rect): an unknown DC is FALSE, anything
 /// else TRUE. Nothing is drawn here (faked), and no bounds are added (bounds.rs's faked line).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn Ellipse(_ctx: &mut Context, hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> bool {
     if !known_dc(hdc) {
         return false;
@@ -29,7 +29,7 @@ pub fn Ellipse(_ctx: &mut Context, hdc: HDC, left: i32, top: i32, right: i32, bo
 /// dibdrv_PolyPolygon: an unknown DC is FALSE, and so is a polygon of fewer than 2 points;
 /// otherwise TRUE. Nothing is drawn here (faked); points that can't be read are FALSE (Wine
 /// faults).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn Polygon(ctx: &mut Context, hdc: HDC, points: u32, count: i32) -> bool {
     if !known_dc(hdc) || count < 2 {
         return false;

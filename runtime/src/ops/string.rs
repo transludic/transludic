@@ -196,6 +196,7 @@ impl Context {
             && !crate::vga_planar::overlaps(ls, n)
             && !crate::vga_planar::overlaps(ld, n)
         {
+            crate::memory::tso_bulk_release();
             #[cfg(not(target_arch = "wasm32"))]
             if PAGED {
                 let shift = size.trailing_zeros();
@@ -239,6 +240,7 @@ impl Context {
                     set_reg_volatile(&mut self.cpu.regs.edi, cur_edi);
                     set_reg_volatile(&mut self.cpu.regs.ecx, remaining);
                 }
+                crate::memory::tso_bulk_acquire();
                 if cfg!(feature = "seg-bases") {
                     crate::dos::copied(ld, n as u32);
                 }
@@ -246,6 +248,7 @@ impl Context {
             }
             let nb = n as usize;
             self.memory.bytes.copy_within(s..s + nb, d);
+            crate::memory::tso_bulk_acquire();
             let by = if down {
                 (n as u32).wrapping_neg()
             } else {
@@ -259,6 +262,10 @@ impl Context {
             }
             return;
         }
+        let non_empty = self.cpu.regs.ecx != 0;
+        if !cfg!(feature = "tso-atomic") && non_empty {
+            crate::memory::tso_bulk_release();
+        }
         match size {
             1 => self.rep32(Rep::REP, |ctx: &mut Context| {
                 ctx.movs_base::<u8, false>(sb, db)
@@ -269,6 +276,9 @@ impl Context {
             _ => self.rep32(Rep::REP, |ctx: &mut Context| {
                 ctx.movs_base::<u32, false>(sb, db)
             }),
+        }
+        if !cfg!(feature = "tso-atomic") && non_empty {
+            crate::memory::tso_bulk_acquire();
         }
     }
 
@@ -320,6 +330,7 @@ impl Context {
             && d as u64 + n <= self.memory.bytes.len() as u64
             && !crate::vga_planar::overlaps(ld, n)
         {
+            crate::memory::tso_bulk_release();
             let v = self.cpu.regs.eax.to_le_bytes();
             #[cfg(not(target_arch = "wasm32"))]
             if PAGED {
@@ -377,6 +388,9 @@ impl Context {
             self.cpu.regs.ecx = 0;
             return;
         }
+        if !cfg!(feature = "tso-atomic") && self.cpu.regs.ecx != 0 {
+            crate::memory::tso_bulk_release();
+        }
         match size {
             1 => self.rep32(Rep::REP, Context::stosb),
             2 => self.rep32(Rep::REP, Context::stosw),
@@ -400,6 +414,9 @@ impl Context {
     /// `mask` has its top bit set, stored at the linear address `at`; the other bytes of memory
     /// aren't touched.
     pub fn maskmov(&mut self, at: u32, v: u128, mask: u128, n: u32) {
+        if !cfg!(feature = "tso-atomic") && n != 0 {
+            crate::memory::tso_bulk_release();
+        }
         for k in 0..n {
             if mask >> (8 * k + 7) & 1 != 0 {
                 self.memory
@@ -862,13 +879,22 @@ impl Context {
             && (d <= s || d >= s + n)
         {
             let (su, du, nu) = (s as usize, d as usize, n as usize);
+            crate::memory::tso_bulk_release();
             self.memory.bytes.copy_within(su..su + nu, du);
+            crate::memory::tso_bulk_acquire();
             self.cpu64.regs.rsi = s + n;
             self.cpu64.regs.rdi = d + n;
             self.cpu64.regs.rcx = 0;
             return;
         }
+        let non_empty = self.cpu64.regs.rcx != 0;
+        if !cfg!(feature = "tso-atomic") && non_empty {
+            crate::memory::tso_bulk_release();
+        }
         self.rep64(Rep::REP, |ctx: &mut Context| ctx.movs64(size));
+        if !cfg!(feature = "tso-atomic") && non_empty {
+            crate::memory::tso_bulk_acquire();
+        }
     }
 
     /// `rep stos` counterpart of `rep_movs64` (MSVC's inlined memset is `rep stosb`).
@@ -889,6 +915,7 @@ impl Context {
             && d >= 0x1000
             && d.saturating_add(n) <= self.memory.bytes.len() as u64
         {
+            crate::memory::tso_bulk_release();
             let v = self.cpu64.regs.rax.to_le_bytes();
             let dst = &mut self.memory.bytes[d as usize..d as usize + n as usize];
             let sz = size as usize;
@@ -901,6 +928,9 @@ impl Context {
             self.cpu64.regs.rdi = d + n;
             self.cpu64.regs.rcx = 0;
             return;
+        }
+        if !cfg!(feature = "tso-atomic") && self.cpu64.regs.rcx != 0 {
+            crate::memory::tso_bulk_release();
         }
         self.rep64(Rep::REP, |ctx: &mut Context| ctx.stos64(size));
     }

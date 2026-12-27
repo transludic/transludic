@@ -383,9 +383,13 @@ struct Obj {
 
 static OBJS: Mutex<Vec<Obj>> = Mutex::new(Vec::new());
 
-fn objs() -> std::sync::MutexGuard<'static, Vec<Obj>> {
-    OBJS.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn objs() -> crate::gil::lock_audit::RankedMutexGuard<Vec<Obj>> {
+    let audit = crate::gil::lock_audit::push(crate::gil::lock_audit::DSOUND_AUX, "dsdmo::OBJS");
+    crate::gil::lock_audit::RankedMutexGuard::new(
+        OBJS.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        audit,
+    )
 }
 
 /// `f` on the object `this` is an interface of.
@@ -401,49 +405,30 @@ pub fn is_ours(this: u32) -> bool {
     with(this, |_| ()).is_some()
 }
 
-/// A vtable of `dll`'s `methods`, built on first use (as com::new_object builds one).
-fn vtable(ctx: &mut Context, vt: &mut u32, methods: &[&str]) -> u32 {
-    if *vt == 0 {
-        let addr = crate::kernel32::lock()
-            .process_heap
-            .alloc(&mut ctx.memory, (methods.len() as u32).saturating_mul(4));
-        for (i, name) in methods.iter().enumerate() {
-            let m = crate::kernel32::lookup_export(DLL, name).unwrap_or(0);
-            ctx.memory
-                .write::<u32>(addr.wrapping_add((i as u32).wrapping_mul(4)), m);
-        }
-        *vt = addr;
-    }
-    *vt
-}
-
 /// A new object of class `class` (one reference), as `fx`'s interface pointers; or
 /// REGDB_E_CLASSNOTREG when this layout has no "dynamic dsdmo" (logged by com::can_make's
 /// caller, com::try_new_object's message).
 fn new_obj(ctx: &mut Context, class: usize, from: Option<&Obj>) -> Result<[u32; 3], u32> {
-    // SAFETY: the vtables are only written here and by generated code, on the emulated thread.
-    let (vm, vp, vf) = unsafe {
-        (
-            &mut *std::ptr::addr_of_mut!(IMediaObject::VTABLE),
-            &mut *std::ptr::addr_of_mut!(IMediaObjectInPlace::VTABLE),
-            if class == I3DL2 {
-                &mut *std::ptr::addr_of_mut!(IDirectSoundFXI3DL2Reverb::VTABLE)
-            } else {
-                &mut *std::ptr::addr_of_mut!(IDirectSoundFX::VTABLE)
-            },
-        )
-    };
+    let (vm, vp, vf) = (
+        std::ptr::addr_of_mut!(IMediaObject::VTABLE),
+        std::ptr::addr_of_mut!(IMediaObjectInPlace::VTABLE),
+        if class == I3DL2 {
+            std::ptr::addr_of_mut!(IDirectSoundFXI3DL2Reverb::VTABLE)
+        } else {
+            std::ptr::addr_of_mut!(IDirectSoundFX::VTABLE)
+        },
+    );
     let fx_methods = if class == I3DL2 {
         IDirectSoundFXI3DL2Reverb::EXPORTS
     } else {
         IDirectSoundFX::EXPORTS
     };
     let all = [
-        (&*vm, IMediaObject::EXPORTS),
-        (&*vp, IMediaObjectInPlace::EXPORTS),
-        (&*vf, fx_methods),
+        (crate::com::load_vtable(vm), IMediaObject::EXPORTS),
+        (crate::com::load_vtable(vp), IMediaObjectInPlace::EXPORTS),
+        (crate::com::load_vtable(vf), fx_methods),
     ];
-    if !all.iter().all(|(vt, m)| crate::com::can_make(DLL, **vt, m)) {
+    if !all.iter().all(|&(vt, m)| crate::com::can_make(DLL, vt, m)) {
         crate::faked::faked!(
             kind: "class",
             "com",
@@ -451,11 +436,14 @@ fn new_obj(ctx: &mut Context, class: usize, from: Option<&Obj>) -> Result<[u32; 
         );
         return Err(crate::com::REGDB_E_CLASSNOTREG);
     }
-    let tables = [
-        vtable(ctx, vm, IMediaObject::EXPORTS),
-        vtable(ctx, vp, IMediaObjectInPlace::EXPORTS),
-        vtable(ctx, vf, fx_methods),
-    ];
+    // SAFETY: `vm`, `vp`, and `vf` are `&raw mut` pointers to static `u32` vtable slots.
+    let tables = unsafe {
+        [
+            crate::com::ensure_vtable_ptr_optional(ctx, DLL, vm, IMediaObject::EXPORTS),
+            crate::com::ensure_vtable_ptr_optional(ctx, DLL, vp, IMediaObjectInPlace::EXPORTS),
+            crate::com::ensure_vtable_ptr_optional(ctx, DLL, vf, fx_methods),
+        ]
+    };
     let Some(base) = crate::kernel32::lock()
         .process_heap
         .try_alloc(&mut ctx.memory, 12)
@@ -875,26 +863,26 @@ pub mod IMediaObject {
 
     // provenance: clean (Microsoft: IUnknown::QueryInterface)
     // Wine: include/mediaobj.idl IMediaObject::QueryInterface (the interface) (dlls/dsdmo/tests/dsdmo.c checks)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         query(ctx, this, riid, ppvObject)
     }
     // provenance: clean (Microsoft: IUnknown::AddRef)
     // Wine: include/mediaobj.idl IMediaObject::AddRef (the interface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         add_ref(this)
     }
     // provenance: clean (Microsoft: IUnknown::Release)
     // Wine: include/mediaobj.idl IMediaObject::Release (the interface) (dlls/dsdmo/tests/dsdmo.c checks)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         release(ctx, this)
     }
     /// One input stream, one output stream.
     // provenance: clean (Microsoft: IMediaObject::GetStreamCount)
     // Wine: include/mediaobj.idl IMediaObject::GetStreamCount (the interface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetStreamCount(
         ctx: &mut Context,
         this: u32,
@@ -909,29 +897,29 @@ pub mod IMediaObject {
         S_OK
     }
     // Wine: include/mediaobj.idl IMediaObject::GetInputStreamInfo; not provided here: E_NOTIMPL, logged (faked)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetInputStreamInfo(_ctx: &mut Context, _this: u32, _i: u32, _pdwFlags: u32) -> u32 {
         not_provided("GetInputStreamInfo")
     }
     // Wine: include/mediaobj.idl IMediaObject::GetOutputStreamInfo; not provided here: E_NOTIMPL, logged (faked)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetOutputStreamInfo(_ctx: &mut Context, _this: u32, _i: u32, _pdwFlags: u32) -> u32 {
         not_provided("GetOutputStreamInfo")
     }
     // Wine: include/mediaobj.idl IMediaObject::GetInputType; not provided here: E_NOTIMPL, logged (faked)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetInputType(_ctx: &mut Context, _this: u32, _i: u32, _t: u32, _pmt: u32) -> u32 {
         not_provided("GetInputType")
     }
     // Wine: include/mediaobj.idl IMediaObject::GetOutputType; not provided here: E_NOTIMPL, logged (faked)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetOutputType(_ctx: &mut Context, _this: u32, _i: u32, _t: u32, _pmt: u32) -> u32 {
         not_provided("GetOutputType")
     }
     /// Validated (`accepts`), and for the output, the same format as the input.
     // provenance: clean (Microsoft: IMediaObject::SetInputType; dsdmo.c test_media_types)
     // Wine: include/mediaobj.idl IMediaObject::SetInputType (the interface) (dlls/dsdmo/tests/dsdmo.c checks)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetInputType(
         ctx: &mut Context,
         this: u32,
@@ -943,7 +931,7 @@ pub mod IMediaObject {
     }
     // provenance: clean (Microsoft: IMediaObject::SetOutputType; dsdmo.c test_media_types)
     // Wine: include/mediaobj.idl IMediaObject::SetOutputType (the interface) (dlls/dsdmo/tests/dsdmo.c checks)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetOutputType(
         ctx: &mut Context,
         this: u32,
@@ -955,7 +943,7 @@ pub mod IMediaObject {
     }
     // provenance: clean (Microsoft: IMediaObject::GetInputCurrentType)
     // Wine: include/mediaobj.idl IMediaObject::GetInputCurrentType (the interface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetInputCurrentType(
         ctx: &mut Context,
         this: u32,
@@ -966,7 +954,7 @@ pub mod IMediaObject {
     }
     // provenance: clean (Microsoft: IMediaObject::GetOutputCurrentType)
     // Wine: include/mediaobj.idl IMediaObject::GetOutputCurrentType (the interface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetOutputCurrentType(
         ctx: &mut Context,
         this: u32,
@@ -976,7 +964,7 @@ pub mod IMediaObject {
         current_type(ctx, this, true, dwOutputStreamIndex, pmt)
     }
     // Wine: include/mediaobj.idl IMediaObject::GetInputSizeInfo; not provided here: E_NOTIMPL, logged (faked)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetInputSizeInfo(
         _ctx: &mut Context,
         _this: u32,
@@ -988,7 +976,7 @@ pub mod IMediaObject {
         not_provided("GetInputSizeInfo")
     }
     // Wine: include/mediaobj.idl IMediaObject::GetOutputSizeInfo; not provided here: E_NOTIMPL, logged (faked)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetOutputSizeInfo(
         _ctx: &mut Context,
         _this: u32,
@@ -999,12 +987,12 @@ pub mod IMediaObject {
         not_provided("GetOutputSizeInfo")
     }
     // Wine: include/mediaobj.idl IMediaObject::GetInputMaxLatency; not provided here: E_NOTIMPL, logged (faked)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetInputMaxLatency(_ctx: &mut Context, _this: u32, _i: u32, _prt: u32) -> u32 {
         not_provided("GetInputMaxLatency")
     }
     // Wine: include/mediaobj.idl IMediaObject::SetInputMaxLatency; not provided here: E_NOTIMPL, logged (faked)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetInputMaxLatency(
         _ctx: &mut Context,
         _this: u32,
@@ -1017,14 +1005,14 @@ pub mod IMediaObject {
     /// Nothing is buffered (in place only): nothing to drop.
     // provenance: clean (Microsoft: IMediaObject::Flush)
     // Wine: include/mediaobj.idl IMediaObject::Flush (the interface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Flush(_ctx: &mut Context, this: u32) -> u32 {
         if is_ours(this) { S_OK } else { E_POINTER }
     }
     /// The pass-through keeps no state between buffers: nothing to reset.
     // provenance: clean (Microsoft: IMediaObject::Discontinuity)
     // Wine: include/mediaobj.idl IMediaObject::Discontinuity (the interface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Discontinuity(_ctx: &mut Context, this: u32, dwInputStreamIndex: u32) -> u32 {
         if dwInputStreamIndex != 0 {
             DMO_E_INVALIDSTREAMINDEX
@@ -1037,7 +1025,7 @@ pub mod IMediaObject {
     /// Needs the types set (DMO_E_TYPE_NOT_SET); the pass-through needs no resources.
     // provenance: clean (Microsoft: IMediaObject::AllocateStreamingResources)
     // Wine: include/mediaobj.idl IMediaObject::AllocateStreamingResources (the interface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AllocateStreamingResources(_ctx: &mut Context, this: u32) -> u32 {
         with(this, |o| {
             if o.input.is_some() && o.output.is_some() {
@@ -1050,17 +1038,17 @@ pub mod IMediaObject {
     }
     // provenance: clean (Microsoft: IMediaObject::FreeStreamingResources)
     // Wine: include/mediaobj.idl IMediaObject::FreeStreamingResources (the interface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn FreeStreamingResources(_ctx: &mut Context, this: u32) -> u32 {
         if is_ours(this) { S_OK } else { E_POINTER }
     }
     // Wine: include/mediaobj.idl IMediaObject::GetInputStatus; not provided here: E_NOTIMPL, logged (faked)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetInputStatus(_ctx: &mut Context, _this: u32, _i: u32, _pdwFlags: u32) -> u32 {
         not_provided("GetInputStatus")
     }
     // Wine: include/mediaobj.idl IMediaObject::ProcessInput; not provided here: E_NOTIMPL, logged (faked)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn ProcessInput(
         _ctx: &mut Context,
         _this: u32,
@@ -1075,7 +1063,7 @@ pub mod IMediaObject {
         not_provided("ProcessInput")
     }
     // Wine: include/mediaobj.idl IMediaObject::ProcessOutput; not provided here: E_NOTIMPL, logged (faked)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn ProcessOutput(
         _ctx: &mut Context,
         _this: u32,
@@ -1089,7 +1077,7 @@ pub mod IMediaObject {
     /// The object's state is under OBJS' lock on every call: nothing more to hold.
     // provenance: clean (Microsoft: IMediaObject::Lock)
     // Wine: include/mediaobj.idl IMediaObject::Lock (the interface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Lock(_ctx: &mut Context, this: u32, _bLock: u32) -> u32 {
         if is_ours(this) { S_OK } else { E_POINTER }
     }
@@ -1115,19 +1103,19 @@ pub mod IMediaObjectInPlace {
 
     // provenance: clean (Microsoft: IUnknown::QueryInterface)
     // Wine: include/mediaobj.idl IMediaObjectInPlace::QueryInterface (the interface) (dlls/dsdmo/tests/dsdmo.c checks)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         query(ctx, this, riid, ppvObject)
     }
     // provenance: clean (Microsoft: IUnknown::AddRef)
     // Wine: include/mediaobj.idl IMediaObjectInPlace::AddRef (the interface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         add_ref(this)
     }
     // provenance: clean (Microsoft: IUnknown::Release)
     // Wine: include/mediaobj.idl IMediaObjectInPlace::Release (the interface) (dlls/dsdmo/tests/dsdmo.c checks)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         release(ctx, this)
     }
@@ -1137,7 +1125,7 @@ pub mod IMediaObjectInPlace {
     /// set (DMO_E_TYPE_NOT_SET).
     // provenance: clean (Microsoft: IMediaObjectInPlace::Process)
     // Wine: include/mediaobj.idl IMediaObjectInPlace::Process (the interface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Process(
         _ctx: &mut Context,
         this: u32,
@@ -1165,7 +1153,7 @@ pub mod IMediaObjectInPlace {
     /// A new object of the same class with the same parameters and types.
     // provenance: clean (Microsoft: IMediaObjectInPlace::Clone)
     // Wine: include/mediaobj.idl IMediaObjectInPlace::Clone (the interface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Clone(ctx: &mut Context, this: u32, ppMediaObject: u32) -> u32 {
         if ppMediaObject == 0 {
             return E_POINTER;
@@ -1194,7 +1182,7 @@ pub mod IMediaObjectInPlace {
     /// No latency (nothing is held back).
     // provenance: clean (Microsoft: IMediaObjectInPlace::GetLatency)
     // Wine: include/mediaobj.idl IMediaObjectInPlace::GetLatency (the interface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetLatency(ctx: &mut Context, this: u32, pLatencyTime: u32) -> u32 {
         if !is_ours(this) || pLatencyTime == 0 {
             return E_POINTER;
@@ -1224,32 +1212,32 @@ pub mod IDirectSoundFX {
 
     // provenance: clean (Microsoft: IUnknown::QueryInterface)
     // Wine: include/dsound.h IDirectSoundFX::QueryInterface (the interface) (dlls/dsdmo/tests/dsdmo.c checks)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         query(ctx, this, riid, ppvObject)
     }
     // provenance: clean (Microsoft: IUnknown::AddRef)
     // Wine: include/dsound.h IDirectSoundFX::AddRef (the interface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         add_ref(this)
     }
     // provenance: clean (Microsoft: IUnknown::Release)
     // Wine: include/dsound.h IDirectSoundFX::Release (the interface) (dlls/dsdmo/tests/dsdmo.c checks)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         release(ctx, this)
     }
     /// Each field in its documented range, else E_INVALIDARG and nothing changes.
     // provenance: clean (Microsoft: IDirectSoundFXParamEq8::SetAllParameters and the others)
     // Wine: include/dsound.h IDirectSoundFX::SetAllParameters (the interface) (dlls/dsdmo/tests/dsdmo.c checks)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetAllParameters(ctx: &mut Context, this: u32, pcParams: u32) -> u32 {
         set_params(ctx, this, pcParams)
     }
     // provenance: clean (Microsoft: IDirectSoundFXParamEq8::GetAllParameters and the others)
     // Wine: include/dsound.h IDirectSoundFX::GetAllParameters (the interface) (dlls/dsdmo/tests/dsdmo.c checks)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetAllParameters(ctx: &mut Context, this: u32, pParams: u32) -> u32 {
         get_params(ctx, this, pParams)
     }
@@ -1278,31 +1266,31 @@ pub mod IDirectSoundFXI3DL2Reverb {
 
     // provenance: clean (Microsoft: IUnknown::QueryInterface)
     // Wine: include/dsound.h IDirectSoundFXI3DL2Reverb::QueryInterface (the interface) (dlls/dsdmo/tests/dsdmo.c checks)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         query(ctx, this, riid, ppvObject)
     }
     // provenance: clean (Microsoft: IUnknown::AddRef)
     // Wine: include/dsound.h IDirectSoundFXI3DL2Reverb::AddRef (the interface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         add_ref(this)
     }
     // provenance: clean (Microsoft: IUnknown::Release)
     // Wine: include/dsound.h IDirectSoundFXI3DL2Reverb::Release (the interface) (dlls/dsdmo/tests/dsdmo.c checks)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         release(ctx, this)
     }
     // provenance: clean (Microsoft: IDirectSoundFXI3DL2Reverb8::SetAllParameters)
     // Wine: include/dsound.h IDirectSoundFXI3DL2Reverb::SetAllParameters (the interface) (dlls/dsdmo/tests/dsdmo.c checks)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetAllParameters(ctx: &mut Context, this: u32, pcDsFxI3DL2Reverb: u32) -> u32 {
         set_params(ctx, this, pcDsFxI3DL2Reverb)
     }
     // provenance: clean (Microsoft: IDirectSoundFXI3DL2Reverb8::GetAllParameters)
     // Wine: include/dsound.h IDirectSoundFXI3DL2Reverb::GetAllParameters (the interface) (dlls/dsdmo/tests/dsdmo.c checks)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetAllParameters(ctx: &mut Context, this: u32, pDsFxI3DL2Reverb: u32) -> u32 {
         get_params(ctx, this, pDsFxI3DL2Reverb)
     }
@@ -1310,7 +1298,7 @@ pub mod IDirectSoundFXI3DL2Reverb {
     /// the preset's parameters; the preset table isn't provided, so they stay (logged).
     // provenance: clean (Microsoft: IDirectSoundFXI3DL2Reverb8::SetPreset)
     // Wine: include/dsound.h IDirectSoundFXI3DL2Reverb::SetPreset (the interface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetPreset(_ctx: &mut Context, this: u32, dwPreset: u32) -> u32 {
         if dwPreset > PRESET_MAX {
             return E_INVALIDARG;
@@ -1327,7 +1315,7 @@ pub mod IDirectSoundFXI3DL2Reverb {
     }
     // provenance: clean (Microsoft: IDirectSoundFXI3DL2Reverb8::GetPreset)
     // Wine: include/dsound.h IDirectSoundFXI3DL2Reverb::GetPreset (the interface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetPreset(ctx: &mut Context, this: u32, pdwPreset: u32) -> u32 {
         let Some(p) = with(this, |o| o.preset) else {
             return E_POINTER;
@@ -1343,7 +1331,7 @@ pub mod IDirectSoundFXI3DL2Reverb {
     /// DSFX_I3DL2REVERB_QUALITY_MIN..MAX, else E_INVALIDARG.
     // provenance: clean (Microsoft: IDirectSoundFXI3DL2Reverb8::SetQuality)
     // Wine: include/dsound.h IDirectSoundFXI3DL2Reverb::SetQuality (the interface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn SetQuality(_ctx: &mut Context, this: u32, lQuality: u32) -> u32 {
         if lQuality as i32 > QUALITY_MAX as i32 || (lQuality as i32) < 0 {
             return E_INVALIDARG;
@@ -1352,7 +1340,7 @@ pub mod IDirectSoundFXI3DL2Reverb {
     }
     // provenance: clean (Microsoft: IDirectSoundFXI3DL2Reverb8::GetQuality)
     // Wine: include/dsound.h IDirectSoundFXI3DL2Reverb::GetQuality (the interface)
-    #[win32_derive::dllexport]
+    #[win32_derive::dllexport(nolock)]
     pub fn GetQuality(ctx: &mut Context, this: u32, plQuality: u32) -> u32 {
         let Some(q) = with(this, |o| o.quality) else {
             return E_POINTER;

@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 
 use runtime::Context;
 
-use crate::user32::{WM, state};
+use crate::user32::{WM, lock};
 
 /// "Key is down" bit, both in GetKeyState's result and in a DirectInput device
 /// state array.
@@ -238,9 +238,8 @@ impl Mouse {
         buttons
     }
 
-    /// The cursor at (x, y), kept inside the window, with the buttons held as they are.
-    pub fn at(&self, x: i32, y: i32) -> host::MouseMessage {
-        let (w, h) = crate::user32::host_window_size().unwrap_or((640, 480));
+    /// The cursor at (x, y), kept inside a window of `size`, with the buttons held as they are.
+    pub fn at_in(&self, x: i32, y: i32, (w, h): (u32, u32)) -> host::MouseMessage {
         host::MouseMessage {
             // (max(0): a window 0 pixels wide must not make clamp panic, min > max.)
             x: x.clamp(0, (w as i32 - 1).max(0)) as u32,
@@ -251,11 +250,29 @@ impl Mouse {
         }
     }
 
+    /// The cursor at (x, y), kept inside the window, with the buttons held as they are.
+    pub fn at(&self, x: i32, y: i32) -> host::MouseMessage {
+        self.at_in(
+            x,
+            y,
+            crate::user32::host_window_size().unwrap_or((640, 480)),
+        )
+    }
+
+    /// The cursor moved by (dx, dy) from where it is, kept inside a window of `size`.
+    pub fn moved_in(&self, dx: i32, dy: i32, size: (u32, u32)) -> host::MouseMessage {
+        // (Saturating: a motion that would overflow is clamped to the window anyway.)
+        self.at_in(self.x.saturating_add(dx), self.y.saturating_add(dy), size)
+    }
+
     /// The cursor moved by (dx, dy) from where it is, kept inside the window, with the
     /// buttons held as they are.
     pub fn moved(&self, dx: i32, dy: i32) -> host::MouseMessage {
-        // (Saturating: a motion that would overflow is clamped to the window anyway.)
-        self.at(self.x.saturating_add(dx), self.y.saturating_add(dy))
+        self.moved_in(
+            dx,
+            dy,
+            crate::user32::host_window_size().unwrap_or((640, 480)),
+        )
     }
 
     /// Whether the program draws its own cursor from relative motion: it hid the system
@@ -281,9 +298,9 @@ impl Mouse {
     }
 
     /// Keep the cursor inside the clip rect (ClipCursor), with no relative motion: what it held
-    /// back stays in `host_ahead`.
-    pub fn hold(&mut self) {
-        let (x, y) = super::cursor_clip::hold_canvas(self.x, self.y);
+    /// back stays in `host_ahead`. `origin`: window.rs canvas_origin_in, of the same lock hold.
+    pub fn hold(&mut self, origin: (i32, i32)) {
+        let (x, y) = super::cursor_clip::hold_canvas(origin, self.x, self.y);
         self.host_ahead = (
             self.host_ahead.0.saturating_add(self.x.saturating_sub(x)),
             self.host_ahead.1.saturating_add(self.y.saturating_sub(y)),
@@ -848,9 +865,10 @@ impl Input {
         }
     }
 
-    pub fn on_mouse(&mut self, mouse: &host::MouseMessage) {
+    /// `origin`: window.rs canvas_origin_in, for the clip rect (MouseState::hold).
+    pub fn on_mouse(&mut self, mouse: &host::MouseMessage, origin: (i32, i32)) {
         self.move_to(mouse.x as i32, mouse.y as i32);
-        self.mouse.hold();
+        self.mouse.hold(origin);
         self.set_buttons(mouse.buttons, mouse.time);
     }
 
@@ -875,8 +893,8 @@ impl Input {
                     sequence,
                 });
             }
-            self.mouse.dx += dx;
-            self.mouse.dy += dy;
+            self.mouse.dx = self.mouse.dx.saturating_add(dx);
+            self.mouse.dy = self.mouse.dy.saturating_add(dy);
         }
         self.mouse.have_position = true;
         self.mouse.x = x;
@@ -1004,7 +1022,7 @@ impl Input {
 /// DirectInput reads state without touching the message queue, so it calls
 /// this first to avoid reporting a stale keyboard.
 pub fn pump_host_input() {
-    state().message_queue.borrow_mut().poll_host_all();
+    super::message::poll_host_all();
 }
 
 fn vkey_to_char(vkey: u8, shift: bool, caps: bool) -> Option<u8> {
@@ -1109,9 +1127,9 @@ fn mods_of(key: impl Fn(u8) -> u8) -> Mods {
 /// The character a WM_KEYDOWN translates to, or None for keys that produce no
 /// text. Used by TranslateMessage.
 pub fn char_for_key(vkey: u8) -> Option<u8> {
-    let input = state().input.borrow();
+    let st = lock();
     let m = mods_of(|vk| {
-        let k = input.msg_key_state(vk);
+        let k = st.input.msg_key_state(vk);
         (if k & KEY_DOWN != 0 { 0x80 } else { 0 }) | (k & KEY_TOGGLED != 0) as u8
     });
     vkey_to_char_mods(vkey, m)
@@ -1175,7 +1193,7 @@ fn vkey_scancode(vkey: u8) -> u8 {
     }
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn MapVirtualKeyA(_ctx: &mut Context, uCode: u32, uMapType: u32) -> u32 {
     match uMapType {
         0 => vkey_scancode(uCode as u8) as u32, // MAPVK_VK_TO_VSC
@@ -1218,7 +1236,8 @@ pub fn MapVirtualKeyA(_ctx: &mut Context, uCode: u32, uMapType: u32) -> u32 {
 }
 
 /// MapVirtualKeyExA: MapVirtualKeyA, for the one (US) layout there is.
-#[win32_derive::dllexport]
+// Wine: dlls/user32/input.c MapVirtualKeyExA
+#[win32_derive::dllexport(nolock)]
 pub fn MapVirtualKeyExA(ctx: &mut Context, uCode: u32, uMapType: u32, _dwhkl: u32) -> u32 {
     MapVirtualKeyA(ctx, uCode, uMapType)
 }
@@ -1481,7 +1500,7 @@ fn us_vk_key_scan(ch: u16) -> i16 {
 }
 
 /// Wine: dlls/user32/input.c VkKeyScanW -> NtUserVkKeyScanEx with the (US) layout.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn VkKeyScanW(_ctx: &mut Context, ch: u16) -> i16 {
     us_vk_key_scan(ch)
 }
@@ -1489,7 +1508,7 @@ pub fn VkKeyScanW(_ctx: &mut Context, ch: u16) -> i16 {
 /// Wine: dlls/user32/input.c VkKeyScanA: the character through the ANSI code page (1252, single
 /// byte: no lead bytes; ASCII stays ASCII and 0x80-0xff become characters past ASCII, which no
 /// US key types), then VkKeyScanW.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn VkKeyScanA(_ctx: &mut Context, ch: u32) -> i16 {
     // A CHAR argument: its stack slot's low byte.
     let ch = ch as u8;
@@ -1501,13 +1520,13 @@ pub fn VkKeyScanA(_ctx: &mut Context, ch: u32) -> i16 {
 }
 
 /// Wine: dlls/user32/input.c VkKeyScanExA; every layout handle is the US layout here.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn VkKeyScanExA(ctx: &mut Context, ch: u32, _dwhkl: u32) -> i16 {
     VkKeyScanA(ctx, ch)
 }
 
 /// Wine: dlls/win32u/input.c NtUserVkKeyScanEx; every layout handle is the US layout here.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn VkKeyScanExW(ctx: &mut Context, ch: u16, _dwhkl: u32) -> i16 {
     VkKeyScanW(ctx, ch)
 }
@@ -1527,7 +1546,7 @@ fn key_char(ctx: &Context, virt: u32, scan: u32, state: u32) -> Option<u8> {
 /// or 0 with an empty string; 0 for a NULL state or a zero size (nothing written). Every
 /// layout is the US one, which has no dead keys (no -1 or 2+).
 // Wine: dlls/win32u/input.c NtUserToUnicodeEx (the kbdus_tables path)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ToUnicodeEx(
     ctx: &mut Context,
     wVirtKey: u32,
@@ -1550,7 +1569,7 @@ pub fn ToUnicodeEx(
 }
 
 /// Wine: dlls/user32/input.c ToUnicode (ToUnicodeEx with the thread's layout).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ToUnicode(
     ctx: &mut Context,
     wVirtKey: u32,
@@ -1573,7 +1592,8 @@ pub fn ToUnicode(
 }
 
 /// ToAsciiEx: ToAscii, for the one (US) layout there is.
-#[win32_derive::dllexport]
+// Wine: dlls/user32/input.c ToAsciiEx
+#[win32_derive::dllexport(nolock)]
 pub fn ToAsciiEx(
     ctx: &mut Context,
     uVirtKey: u32,
@@ -1591,7 +1611,7 @@ pub fn ToAsciiEx(
 /// state or a key-up scan code (bit 15; Wine's ToAsciiEx goes through NtUserToUnicodeEx).
 // Wine: dlls/win32u/input.c NtUserToUnicodeEx (0 for a NULL state) and
 // kbd_tables_vkey_to_wchar with the US tables; dlls/user32/tests/input.c test_ToAscii.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ToAscii(
     ctx: &mut Context,
     uVirtKey: u32,
@@ -1617,16 +1637,13 @@ pub fn ToAscii(
 /// main one, the state of the thread's input, synced with the desktop's first (thread_input.rs), after the
 /// input the program synthesized is taken in (Wine's server updates the desktop's state as
 /// SendInput/keybd_event returns).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetKeyState(ctx: &mut Context, nVirtKey: u32) -> i16 {
     let state = if ctx.thread_id == super::message::MAIN_THREAD_ID {
-        state().input.borrow().msg_key_state(nVirtKey as u8)
+        lock().input.msg_key_state(nVirtKey as u8)
     } else {
         super::message::take_injected_input();
-        state()
-            .input
-            .borrow_mut()
-            .thread_key_state(ctx.thread_id, nVirtKey as u8)
+        lock().input.thread_key_state(ctx.thread_id, nVirtKey as u8)
     };
     (state & (KEY_DOWN | KEY_TOGGLED)) as i8 as i16
 }
@@ -1635,31 +1652,36 @@ pub fn GetKeyState(ctx: &mut Context, nVirtKey: u32) -> i16 {
 /// tap no call saw latched down once (see Input::async_key_state).
 // Wine: dlls/win32u/input.c NtUserGetAsyncKeyState (a key outside 0..255 returns 0; events are
 // pumped first, check_for_events).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetAsyncKeyState(_ctx: &mut Context, vKey: u32) -> i16 {
     if vKey >= 256 {
         return 0;
     }
     pump_host_input();
     let now = host::host().time();
-    state().input.borrow_mut().async_key_state(vKey, now) as i16
+    lock().input.async_key_state(vKey, now) as i16
 }
 
 /// The key states as of the last key message the program took, as GetKeyState reports
 /// them (not the physical states, which GetAsyncKeyState reports).
 // Wine: dlls/win32u/input.c NtUserGetKeyboardState (each byte masked to 0x81).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 // On a thread other than the main one: its input's state, unsynced (thread_input.rs).
 pub fn GetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
-    let input = state().input.borrow();
-    let thread =
-        (ctx.thread_id != super::message::MAIN_THREAD_ID).then(|| input.thread_keys(ctx.thread_id));
+    let keys: [u8; 256] = {
+        let st = lock();
+        if ctx.thread_id != super::message::MAIN_THREAD_ID {
+            st.input.thread_keys(ctx.thread_id)
+        } else {
+            let mut k = [0u8; 256];
+            for vkey in 0..256usize {
+                k[vkey] = st.input.msg_key_state(vkey as u8);
+            }
+            k
+        }
+    };
     for vkey in 0..256u32 {
-        let key = match &thread {
-            Some(keys) => keys.get(vkey as usize).copied().unwrap_or(0),
-            None => input.msg_key_state(vkey as u8),
-        };
-        ctx.memory[lpKeyState + vkey] = key & (KEY_DOWN | KEY_TOGGLED);
+        ctx.memory[lpKeyState + vkey] = keys[vkey as usize] & (KEY_DOWN | KEY_TOGGLED);
     }
     true
 }
@@ -1668,7 +1690,7 @@ pub fn GetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
 /// Wine: dlls/win32u/input.c NtUserSetKeyboardState (server/queue.c set_key_state copies the 256
 /// bytes into the thread's input state: the main thread's msg_keys, another thread's input's
 /// (thread_input.rs)).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
     let Some(bytes) = crate::guest::user_bytes(&ctx.memory, lpKeyState, 256) else {
         crate::guest::bad_pointer("SetKeyboardState", lpKeyState);
@@ -1678,17 +1700,15 @@ pub fn SetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
         return false;
     };
     if ctx.thread_id == super::message::MAIN_THREAD_ID {
-        state().input.borrow_mut().set_msg_keys(keys);
+        lock().input.set_msg_keys(keys);
     } else {
-        state()
-            .input
-            .borrow_mut()
-            .set_thread_keys(ctx.thread_id, keys);
+        lock().input.set_thread_keys(ctx.thread_id, keys);
     }
     true
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/user32/input.c MapVirtualKeyW
+#[win32_derive::dllexport(nolock)]
 pub fn MapVirtualKeyW(ctx: &mut Context, uCode: u32, uMapType: u32) -> u32 {
     MapVirtualKeyA(ctx, uCode, uMapType)
 }
@@ -1697,6 +1717,11 @@ pub fn MapVirtualKeyW(ctx: &mut Context, uCode: u32, uMapType: u32) -> u32 {
 /// the message queue takes it as host input (poll_host), so window messages, GetKeyState,
 /// GetAsyncKeyState and DirectInput see it as they see the user's.
 static INJECTED: std::sync::Mutex<VecDeque<Injected>> = std::sync::Mutex::new(VecDeque::new());
+static HAS_INJECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn has_injected() -> bool {
+    HAS_INJECTED.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// One piece of synthesized input.
 pub(super) enum Injected {
@@ -1713,6 +1738,7 @@ pub(super) enum Injected {
 /// The synthesized input not yet taken (message.rs's poll).
 pub(super) fn take_injected() -> Vec<Injected> {
     let mut q = INJECTED.lock().unwrap_or_else(|e| e.into_inner());
+    HAS_INJECTED.store(false, std::sync::atomic::Ordering::Release);
     if q.is_empty() {
         return Vec::new();
     }
@@ -1817,10 +1843,10 @@ fn key_input(vk: u16, scan: u16, flags: u32) -> Option<Injected> {
         // Wine: server/queue.c queue_keyboard_message: the keypad's digits with NumLock on
         // and no shift held (shift un-NumLocks the keypad: its cursor keys).
         let (numlock, shift) = {
-            let input = state().input.borrow();
+            let st = lock();
             (
-                input.key_state(0x90) & KEY_TOGGLED != 0,
-                input.key_state(0x10) & KEY_DOWN != 0,
+                st.input.key_state(0x90) & KEY_TOGGLED != 0,
+                st.input.key_state(0x10) & KEY_DOWN != 0,
             )
         };
         let v = match numpad_digit(scancode) {
@@ -1952,10 +1978,9 @@ fn mouse_input(
 /// Tests: `msg` arrives from the host, as the queue's next poll takes it.
 #[cfg(test)]
 pub(crate) fn inject_host(msg: host::Message) {
-    INJECTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back(Injected::Host(msg, true));
+    let mut q = INJECTED.lock().unwrap_or_else(|e| e.into_inner());
+    q.push_back(Injected::Host(msg, true));
+    HAS_INJECTED.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Queue synthesized input (`inputs`, in order) and take it into the input state at once, as
@@ -1964,15 +1989,12 @@ fn inject(inputs: Vec<Injected>) {
     if inputs.is_empty() {
         return;
     }
-    INJECTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .extend(inputs);
-    // (try: a SendInput from inside a message dispatch that holds the queue is taken at the
-    // queue's next poll.)
-    if let Ok(mut queue) = state().message_queue.try_borrow_mut() {
-        queue.poll_host_all();
+    {
+        let mut q = INJECTED.lock().unwrap_or_else(|e| e.into_inner());
+        q.extend(inputs);
+        HAS_INJECTED.store(true, std::sync::atomic::Ordering::Release);
     }
+    super::message::poll_host_all();
 }
 
 /// sizeof(INPUT) on i386: the type, then the largest of MOUSEINPUT (24 bytes), KEYBDINPUT and
@@ -1982,7 +2004,7 @@ const INPUT_SIZE: u32 = 28;
 // Wine: dlls/win32u/input.c NtUserSendInput: a size other than sizeof(INPUT) and a count of 0
 // are ERROR_INVALID_PARAMETER, a NULL array ERROR_NOACCESS (all returning 0); INPUT_HARDWARE
 // stops there with ERROR_CALL_NOT_IMPLEMENTED; the result is how many were sent.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SendInput(ctx: &mut Context, cInputs: u32, pInputs: u32, cbSize: i32) -> u32 {
     if cbSize as u32 != INPUT_SIZE || cInputs == 0 {
         crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
@@ -1992,7 +2014,7 @@ pub fn SendInput(ctx: &mut Context, cInputs: u32, pInputs: u32, cbSize: i32) -> 
         crate::kernel32::set_last_error(998); // ERROR_NOACCESS
         return 0;
     }
-    let mut held = state().input.borrow().mouse.held();
+    let mut held = lock().input.mouse.held();
     let hooked = !super::hooks::ll_chain(ctx, WH_MOUSE_LL).is_empty();
     let mut out = Vec::new();
     let mut sent = 0;
@@ -2042,7 +2064,7 @@ pub fn SendInput(ctx: &mut Context, cInputs: u32, pInputs: u32, cbSize: i32) -> 
 }
 
 // Wine: dlls/user32/input.c keybd_event (one INPUT_KEYBOARD through SendInput).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn keybd_event(_ctx: &mut Context, bVk: u32, bScan: u32, dwFlags: u32, _dwExtraInfo: u32) {
     // (BYTE arguments: their low bytes.)
     inject(
@@ -2053,7 +2075,7 @@ pub fn keybd_event(_ctx: &mut Context, bVk: u32, bScan: u32, dwFlags: u32, _dwEx
 }
 
 // Wine: dlls/user32/input.c mouse_event (one INPUT_MOUSE through SendInput).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn mouse_event(
     ctx: &mut Context,
     dwFlags: u32,
@@ -2062,7 +2084,7 @@ pub fn mouse_event(
     dwData: u32,
     dwExtraInfo: u32,
 ) {
-    let mut held = state().input.borrow().mouse.held();
+    let mut held = lock().input.mouse.held();
     let inputs = mouse_input(dx as i32, dy as i32, dwData, dwFlags, &mut held);
     let raw = raw_mouse(&inputs, dwFlags, dwData, dwExtraInfo);
     inject_mouse(ctx, inputs, raw, dwData, 0, dwExtraInfo);
@@ -2101,8 +2123,8 @@ fn inject_mouse(
     }
     // (Canvas coordinates, as the input state keeps them; the hook gets screen ones.)
     let (cx, cy) = {
-        let mouse = &state().input.borrow().mouse;
-        (mouse.x, mouse.y)
+        let st = lock();
+        (st.input.mouse.x, st.input.mouse.y)
     };
     let (x, y) = inputs
         .iter()
@@ -2187,8 +2209,11 @@ fn inject_mouse(
         // A hook that moved the cursor (SetCursorPos) doesn't change where the move ends.
         let msg = match msg {
             host::Message::MouseMotion(..) => {
-                let mouse = &state().input.borrow().mouse;
-                host::Message::MouseMotion(x.wrapping_sub(mouse.x), y.wrapping_sub(mouse.y))
+                let st = lock();
+                host::Message::MouseMotion(
+                    x.wrapping_sub(st.input.mouse.x),
+                    y.wrapping_sub(st.input.mouse.y),
+                )
             }
             msg => msg,
         };
@@ -2207,8 +2232,8 @@ fn raw_mouse(
     extra: u32,
 ) -> Option<super::rawinput::RawEvent> {
     let (cx, cy) = {
-        let mouse = &state().input.borrow().mouse;
-        (mouse.x, mouse.y)
+        let st = lock();
+        (st.input.mouse.x, st.input.mouse.y)
     };
     let (x, y) = inputs
         .iter()

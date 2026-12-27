@@ -250,10 +250,10 @@ pub mod IDirectInput8 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        made(com::new_object(
+        made(com::new_object_ptr(
             ctx,
             DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
+            std::ptr::addr_of_mut!(VTABLE),
             EXPORTS,
         ))
     }
@@ -637,10 +637,10 @@ pub mod IDirectInputDevice8 {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        made(com::new_object(
+        made(com::new_object_ptr(
             ctx,
             DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
+            std::ptr::addr_of_mut!(VTABLE),
             EXPORTS,
         ))
     }

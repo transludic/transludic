@@ -249,10 +249,7 @@ fn is_dialog_message_tab_on_non_dialog() {
             );
 
             // Shift+Tab with the focus on hDlg: GetNextDlgTabItem(hDlg, NULL, TRUE) is NULL.
-            state()
-                .input
-                .borrow_mut()
-                .retrieved(WM_KEYDOWN, 0x10, 0x002a_0001);
+            lock().input.retrieved(WM_KEYDOWN, 0x10, 0x002a_0001);
             assert!(GetKeyState(ctx, 0x10) as u16 & 0x8000 != 0);
             assert!(!tab(ctx, with_stop), "Shift+Tab");
         },
@@ -348,10 +345,7 @@ fn is_dialog_message_navigation_commands() {
 /// Shift down (true) or up, as GetKeyState sees it.
 fn shift(down: bool) {
     let message = if down { WM_KEYDOWN } else { 0x0101 }; // WM_KEYUP
-    state()
-        .input
-        .borrow_mut()
-        .retrieved(message, 0x10, 0x002a_0001);
+    lock().input.retrieved(message, 0x10, 0x002a_0001);
 }
 
 /// The messages' lParams (Wine: IsDialogMessageW): Tab on a dialog is WM_NEXTDLGCTL(Shift's

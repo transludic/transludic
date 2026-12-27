@@ -167,12 +167,15 @@ fn rows_follow_the_pitch() {
                 );
             }
         }
-        let (d, _) = surface_of(dst).expect("dst");
-        let rgba = d
-            .borrow()
-            .to_rgba(&ctx.memory, &None)
-            .expect("frame")
-            .into_owned();
+        let (d_addr, _) = surface_of(dst).expect("dst");
+        let rgba = {
+            let dd = super::lock();
+            dd.surface(d_addr)
+                .expect("dst surface")
+                .to_rgba(&ctx.memory, None)
+                .expect("frame")
+                .into_owned()
+        };
         assert_eq!(rgba.len(), 3 * 2 * 4);
         // (0,1) is 0x44: blue 0x44, alpha 0xff.
         assert_eq!(&rgba[12..16], &[0, 0, 0x44, 0xff]);

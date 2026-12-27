@@ -68,18 +68,22 @@ fn get_device_data_maps_custom_format_and_skips_unmapped_objects() {
             assert_eq!(IDirectInputDevice::Acquire(ctx, MOUSE), DI_OK);
 
             {
-                let mut input = user32::state().input.borrow_mut();
+                let mut u32_st = user32::lock();
+                let input = &mut u32_st.input;
                 input.set_buffer_size(false, 16);
                 // Anchor initial position, then move by (dx=10, dy=20) and press left button.
                 input.move_to(0, 0);
                 input.move_to(10, 20);
-                input.on_mouse(&host::MouseMessage {
-                    x: 10,
-                    y: 20,
-                    button: host::MouseButton::Left,
-                    buttons: host::MouseButton::Left,
-                    time: Some(100),
-                });
+                input.on_mouse(
+                    &host::MouseMessage {
+                        x: 10,
+                        y: 20,
+                        button: host::MouseButton::Left,
+                        buttons: host::MouseButton::Left,
+                        time: Some(100),
+                    },
+                    (0, 0),
+                );
             }
 
             // Peek 1 event: should see X axis mapped to ofs 4, without draining.
@@ -127,7 +131,8 @@ fn get_device_data_maps_custom_format_and_skips_unmapped_objects() {
             assert_eq!(IDirectInputDevice::Acquire(ctx, KBD), DI_OK);
 
             {
-                let mut input = user32::state().input.borrow_mut();
+                let mut u32_st = user32::lock();
+                let input = &mut u32_st.input;
                 input.set_buffer_size(true, 16);
                 input.on_key(
                     &host::KeyMessage {
@@ -166,7 +171,8 @@ fn get_device_data_maps_custom_format_and_skips_unmapped_objects() {
 
             // 3. NULL rgdod with !peek and finite *pdwInOut drains only that many mapped events.
             {
-                let mut input = user32::state().input.borrow_mut();
+                let mut u32_st = user32::lock();
+                let input = &mut u32_st.input;
                 input.on_key(
                     &host::KeyMessage {
                         scancode: 0x20,
@@ -217,7 +223,8 @@ fn get_device_data_maps_custom_format_and_skips_unmapped_objects() {
 
             // 4. R15: DIGDD_PEEK with count == 0 must write 0 bytes and report count 0.
             {
-                let mut input = user32::state().input.borrow_mut();
+                let mut u32_st = user32::lock();
+                let input = &mut u32_st.input;
                 input.on_key(
                     &host::KeyMessage {
                         scancode: 0x20,
@@ -257,27 +264,34 @@ fn get_device_data_maps_custom_format_and_skips_unmapped_objects() {
             assert_eq!(IDirectInputDevice::SetDataFormat(ctx, MOUSE, DF), DI_OK);
             assert_eq!(IDirectInputDevice::Acquire(ctx, MOUSE), DI_OK);
             {
-                let mut input = user32::state().input.borrow_mut();
+                let mut u32_st = user32::lock();
+                let input = &mut u32_st.input;
                 input.set_buffer_size(false, 8);
                 // Clear previous button state, anchor, then generate 20 moves (40 axis deltas).
-                input.on_mouse(&host::MouseMessage {
-                    x: 0,
-                    y: 0,
-                    button: host::MouseButton::Left,
-                    buttons: host::MouseButton::empty(),
-                    time: Some(400),
-                });
+                input.on_mouse(
+                    &host::MouseMessage {
+                        x: 0,
+                        y: 0,
+                        button: host::MouseButton::Left,
+                        buttons: host::MouseButton::empty(),
+                        time: Some(400),
+                    },
+                    (0, 0),
+                );
                 input.set_buffer_size(false, 8);
                 for step in 1..=20 {
                     input.move_to(step * 2, step * 3);
                 }
-                input.on_mouse(&host::MouseMessage {
-                    x: 40,
-                    y: 60,
-                    button: host::MouseButton::Right,
-                    buttons: host::MouseButton::Right,
-                    time: Some(450),
-                });
+                input.on_mouse(
+                    &host::MouseMessage {
+                        x: 40,
+                        y: 60,
+                        button: host::MouseButton::Right,
+                        buttons: host::MouseButton::Right,
+                        time: Some(450),
+                    },
+                    (0, 0),
+                );
             }
             ctx.memory.write::<u32>(COUNT, 8);
             assert_eq!(

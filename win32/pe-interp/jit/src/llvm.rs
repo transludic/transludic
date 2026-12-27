@@ -24,7 +24,10 @@ use crate::ir::*;
 
 #[path = "llvm_indirect.rs"]
 mod indirect;
-pub use body::{BodyFacts, prove_normal_returns};
+pub use body::{
+    BodyFacts, compute_cycle_cuts, intra_frame_ret_blocks_with, prove_closed_callees,
+    prove_normal_returns, prove_setjmp, prove_stack_switch, prove_unread_ret_addr,
+};
 pub use indirect::{Callbacks, Indirect};
 
 #[path = "llvm_abi.rs"]
@@ -46,7 +49,10 @@ mod dos;
 mod entries;
 #[path = "llvm_frame.rs"]
 mod frame;
+#[path = "llvm_real.rs"]
+mod real;
 pub use entries::handed;
+pub use scan::bounded_copy_back_edges;
 #[path = "llvm_leaf.rs"]
 mod leaf;
 #[path = "llvm_predicate.rs"]
@@ -59,6 +65,8 @@ mod recurrence;
 mod reduce;
 #[path = "llvm_scan.rs"]
 mod scan;
+#[path = "llvm_tso.rs"]
+mod tso;
 #[path = "llvm_vec.rs"]
 mod vec_state;
 
@@ -73,11 +81,35 @@ pub const FOOTER: &str = "!0 = !{!\"jit tbaa\"}\n!1 = !{!\"state\", !0, i64 0}\n
 /// A whole module: HEADER, the regions, FOOTER.
 pub fn module(regions: &[&Region]) -> String {
     let mut s = String::from(HEADER);
+    cov_decls(&mut s, regions, None);
     for r in regions {
         emit(&mut s, r);
     }
     s += FOOTER;
     s
+}
+
+/// Emit coverage global / tick declarations only when at least one region contains `Op::Cov`.
+fn cov_decls(s: &mut String, regions: &[&Region], cov_sym: Option<&str>) {
+    let mut has_cov = false;
+    let mut has_tick = false;
+    for r in regions {
+        for op in r.blocks.iter().flat_map(|b| &b.ops) {
+            if let Op::Cov { tick, .. } = op {
+                has_cov = true;
+                if *tick > 0 {
+                    has_tick = true;
+                }
+            }
+        }
+    }
+    if has_cov {
+        let sym = cov_sym.unwrap_or("tcir_cov");
+        let _ = writeln!(s, "@{sym} = external global [0 x i8]");
+        if has_tick {
+            *s += "declare void @tcir_cov_tick(i64)\n";
+        }
+    }
 }
 
 /// FYL2X and FYL2XP1 have a separate Pop in the IR.
@@ -113,6 +145,7 @@ fn inputs(op: &Op, mut use_v: impl FnMut(V)) {
         | Op::Barrier
         | Op::Fence
         | Op::Count(_)
+        | Op::Cov { .. }
         | Op::DosDue
         | Op::Rdtsc
         | Op::Stmxcsr => {}
@@ -274,6 +307,25 @@ pub enum Addresses {
     Flat,
     /// Flat, after comparing it with Wrapping: a difference traps.
     Checked,
+    /// `guest-fold` (`TC_FOLD_LOW=1`, runtime `FOLD_MASK = 0x1fff_ffff`):
+    /// every guest effective address is masked modulo 512 MiB (`& 0x1fff_ffff`)
+    /// before indexing `%mem`. Constant bases and proven fold-safe loop/bounded
+    /// ranges fold at compile time or at a preheader guard without crossing a
+    /// 512 MiB boundary.
+    Folded,
+}
+
+impl Addresses {
+    /// True for `Flat` and `Checked`, where a small constant displacement `c`
+    /// may be added outside the 32-bit guest sum without folding.
+    pub fn is_flat(self) -> bool {
+        matches!(self, Self::Flat | Self::Checked)
+    }
+
+    /// True for `Folded` (`guest-fold`, 512 MiB mask `0x1fff_ffff`).
+    pub fn is_folded(self) -> bool {
+        matches!(self, Self::Folded)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -297,6 +349,12 @@ struct Links<'a> {
     carry_returns: &'a [u32],
     /// `Indirect::returns_flags`.
     returns_flags: Option<&'a std::collections::BTreeSet<u32>>,
+    /// `Indirect::pointer_flag_calls`.
+    pointer_flag_calls: Option<&'a std::collections::BTreeSet<u32>>,
+    /// `Indirect::pointer_flag_resumes`.
+    pointer_flag_resumes: Option<&'a std::collections::BTreeMap<u32, u32>>,
+    /// `Indirect::pointer_returns_flags`.
+    pointer_returns_flags: Option<&'a std::collections::BTreeSet<u32>>,
     /// Only a linked tc translation can call another LLVM definition.
     by_pc: Option<&'a HashMap<u32, &'a Region>>,
     /// Registers travel in host registers between the functions (llvm_body.rs), as calls are
@@ -318,14 +376,36 @@ struct Links<'a> {
     /// Emit `tm_X` with `internal` linkage (paired with `wasm_mid_dispatch`).
     internal_mid: bool,
     facts: Option<&'a BodyFacts>,
+    /// Cached known stack-pop amounts for direct callees (H322), shared by both portable and
+    /// register-form lowering.
+    ret_pops: Option<&'a std::collections::BTreeMap<u32, i32>>,
     addresses: Addresses,
     /// Provably immutable PE read-only section ranges (`Indirect::ro_ranges`).
     ro_ranges: &'a [std::ops::Range<u32>],
     /// The text is for wasm alone (`Indirect::wasm`).
     wasm: bool,
+    /// Emit software TSO memory ordering on escaped guest accesses (`Indirect::tso`).
+    tso: bool,
+    /// Per-function TSO lowering mode selected for the current emitted body.
+    tso_mode: tso::TsoMode,
+    /// Optional internal clone suffix (`"st"` or `"tso"`) for split call-free TSO bodies.
+    tso_suffix: Option<&'static str>,
+    /// Flat-DOS Mode X (`tc --vga-planar`, issue #2852): guard guest memory accesses against
+    /// `0xA0000..0xB0000` when `@tcir_vga_planar_active != 0`.
+    vga_planar: bool,
     /// A chunk of a split function enters its siblings by tail calls (llvm_chunk.rs): only in
     /// the text for a target that has them.
     chunk_tail: bool,
+    /// Module coverage byte array symbol name (`tcir_cov_<hash>`) when `TC_COVERAGE` is active.
+    cov_sym: Option<&'a str>,
+}
+
+impl Links<'_> {
+    pub(super) fn ret_pop(&self, t: u32) -> Option<i32> {
+        self.facts
+            .and_then(|f| f.ret_pop.get(&t).copied())
+            .or_else(|| self.ret_pops.and_then(|m| m.get(&t).copied()))
+    }
 }
 
 /// A word of the runtime that compiled code reads and another thread may write. Nothing else is
@@ -348,6 +428,10 @@ pub(crate) enum Shared {
     /// from then on (runtime interrupt.rs ATOMIC_LOCKED), and no loop waits for it to change: a
     /// read before the loop is as good as one in it.
     Parallel,
+    /// `tcir_vga_planar_active`: Mode X planar video memory is active (runtime vga_planar.rs
+    /// `ACTIVE`). Checked only on the cold path when a flat-DOS `--vga-planar` access falls
+    /// inside `0xA0000..0xB0000`.
+    VgaPlanarActive,
 }
 
 /// The load of a shared word: its instruction, up to the metadata.
@@ -370,12 +454,21 @@ pub(crate) fn shared_load(word: Shared, wasm: bool) -> &'static str {
         (Shared::Requests, true) => "load volatile i32, ptr @tcir_safepoint_requests, align 4",
         (Shared::Parallel, false) => "load atomic i8, ptr @tcir_parallel monotonic, align 1",
         (Shared::Parallel, true) => "load volatile i8, ptr @tcir_parallel, align 1",
+        (Shared::VgaPlanarActive, false) => {
+            "load atomic i8, ptr @tcir_vga_planar_active monotonic, align 1"
+        }
+        (Shared::VgaPlanarActive, true) => "load volatile i8, ptr @tcir_vga_planar_active, align 1",
     }
 }
 
 struct Lx<'a> {
     /// The text is for wasm alone (`Indirect::wasm`).
     wasm: bool,
+    /// Flat-DOS Mode X (`--vga-planar`, issue #2852): guard guest memory accesses overlapping
+    /// `0xA0000..0xB0000`. Always false for Win32 and non-planar DOS modules.
+    vga_planar: bool,
+    /// Module coverage array symbol name (`tcir_cov_<hash>` or default `tcir_cov`).
+    cov_sym: &'a str,
     depths: Option<&'a HashMap<u32, usize>>,
     depth: Option<usize>,
     bad_depth: bool,
@@ -454,6 +547,11 @@ struct Lx<'a> {
     carry_returns: &'a [u32],
     /// Something may read the flags this function returns with.
     returns_flags: bool,
+    /// This function may return flags through a pointer/table call and must stamp
+    /// `Context::ret_flags_esp` with its post-`ret` ESP at `ret`.
+    pointer_returns_flags: bool,
+    /// Indirect (table) call PCs whose returned flags are read by this caller.
+    pointer_flag_calls: Option<&'a std::collections::BTreeSet<u32>>,
     /// As in `Links`.
     row: Option<&'static crate::calls::Row>,
     reads_flags: Option<&'a std::collections::BTreeSet<u32>>,
@@ -463,9 +561,14 @@ struct Lx<'a> {
     mid: bool,
     /// Separate internal middle body paired with a promoted wasm primary body.
     internal_mid: bool,
+    /// This block has an `EXIT_RET` whose `ESP` may be `<= entry_esp` (intra-frame `push; ret`).
+    intra_ret: bool,
     /// Shared cold materialization blocks for promoted local frame slots.
     leave_spills: &'a mut body::SpillGroups,
     facts: Option<&'a BodyFacts>,
+    ret_pops: Option<&'a std::collections::BTreeMap<u32, i32>>,
+    fallback_facts: &'a body::FallbackFacts,
+    narrow: Option<&'a entries::Narrow<'a>>,
     guarded_return: bool,
     /// Guest PCs whose dispatch-cache hits can be reused in this invocation.
     reusable: &'a [u32],
@@ -489,6 +592,8 @@ struct Lx<'a> {
     self_loop: Option<recurrence::SelfLoop>,
     /// Earlier divide blocks whose normal flag input can omit arithmetic bits.
     div_merges: &'a mut std::collections::BTreeSet<usize>,
+    /// Blocks with an attention poll at entry (excluded from `late` flags and `div_merges`).
+    polled: &'a std::collections::BTreeSet<usize>,
     /// Base registers checked for non-wrapping guest displacements.
     linear_bases: u32,
     /// tc: the C entry of the function owning a direct call's target, if any.
@@ -507,6 +612,11 @@ struct Lx<'a> {
     fast_suffix: Option<&'static str>,
     /// Keep the original guest accesses on a loop with no scheduler check.
     preserve_accesses: bool,
+    /// Software TSO lowering mode for this body (`llvm_tso.rs`).
+    tso_mode: tso::TsoMode,
+    /// Internal clone suffix (`"st"` or `"tso"`) for split call-free bodies, so self-calls stay
+    /// inside the same variant.
+    tso_suffix: Option<&'static str>,
 }
 
 /// F32ToI32[Near] on its own saturates and maps NaNs to zero. A native
@@ -538,6 +648,12 @@ fn indefinite_use(ops: &[Op], index: usize, x: V) -> Option<usize> {
 }
 
 impl Lx<'_> {
+    pub(super) fn ret_pop(&self, t: u32) -> Option<i32> {
+        self.facts
+            .and_then(|f| f.ret_pop.get(&t).copied())
+            .or_else(|| self.ret_pops.and_then(|m| m.get(&t).copied()))
+    }
+
     /// `shared_load` for this module's target.
     pub(super) fn shared_load(&self, word: Shared) -> &'static str {
         shared_load(word, self.wasm)
@@ -638,14 +754,21 @@ impl Lx<'_> {
         );
     }
     /// Store `{me}n` (type `t`) at `{me}p` when the i1 `{me}c` holds.
-    fn store_on(&mut self, me: &str, t: &str) {
+    fn store_on(&mut self, op_idx: usize, addr: V, me: &str, t: &str, size: u8) {
         let (yes, go) = (self.fresh("cxs"), self.fresh("cxg"));
         let _ = writeln!(self.body, "  br i1 {me}c, label %{yes}, label %{go}");
         self.label(yes);
-        let _ = writeln!(
-            self.body,
-            "  store {t} {me}n, ptr {me}p, align 1, !tbaa !4\n  br label %{go}"
+        self.emit_guest_store(
+            op_idx,
+            addr,
+            &format!("{me}p"),
+            t,
+            &format!("{me}n"),
+            size,
+            "",
+            "",
         );
+        let _ = writeln!(self.body, "  br label %{go}");
         self.label(go);
     }
     /// The pointer and offset a state word is at: `%st`, or in tc functions the locals.
@@ -904,13 +1027,25 @@ impl Lx<'_> {
                         "  {me}yw = load i64, ptr %fslot_{}, align 8\n  {me}y = bitcast i64 {me}yw to double",
                         slot.id
                     );
+                } else if self.vga_may_hit(a, 8) {
+                    let tag = self.frame.of(self.at);
+                    let ro = self.ro_load_tag(a, 8);
+                    self.vga_load_i64(a, me, &format!("{me}yw"), false, "", &tag, &ro);
+                    let _ = writeln!(self.body, "  {me}y = bitcast i64 {me}yw to double");
                 } else {
                     let p = self.guest_ptr(a, me, true);
                     let tag = self.frame.of(self.at);
                     let ro = self.ro_load_tag(a, 8);
-                    let _ = writeln!(
-                        self.body,
-                        "  {me}y = load double, ptr {p}, align 1, !tbaa !4{tag}{ro}"
+                    self.emit_guest_load(
+                        self.at,
+                        a,
+                        &p,
+                        "double",
+                        8,
+                        "",
+                        &tag,
+                        ro,
+                        &format!("{me}y"),
                     );
                 }
             }
@@ -1168,19 +1303,44 @@ impl Lx<'_> {
                     }
                     return;
                 }
-                let p = self.guest_ptr(addr, me, true);
                 let vol = self.guest_volatile();
                 let tag = self.frame.of(self.at);
-                let src = if load { vol } else { "" };
+                if self.vga_may_hit(addr, 8) {
+                    if load {
+                        let ro = self.ro_load_tag(addr, 8);
+                        self.vga_load_i64(addr, me, &format!("{me}dw"), false, vol, &tag, &ro);
+                        let _ = writeln!(self.body, "  {me}d = bitcast i64 {me}dw to double");
+                        if let Some(d) = self.depth {
+                            self.bad_depth |= d >= 8;
+                            let _ = writeln!(self.body, "  store double {me}d, ptr %f{d}, align 8");
+                            self.depth = Some(d + 1);
+                        } else {
+                            self.x87_push(&format!("{me}d"), &format!("{me}_"));
+                        }
+                    } else {
+                        self.st_ptr(0, &format!("{me}st"));
+                        let _ = writeln!(
+                            self.body,
+                            "  {me}d = load double, ptr {me}st, align 8\n  {me}dw = bitcast double {me}d to i64"
+                        );
+                        self.vga_store_i64(addr, &format!("{me}dw"), me, false, vol, &tag);
+                    }
+                    return;
+                }
+                let p = self.guest_ptr(addr, me, true);
                 let ro = if load { self.ro_load_tag(addr, 8) } else { "" };
-                let from = if load {
-                    format!("{p}, align 1, !tbaa !4{tag}{ro}")
-                } else {
-                    self.st_ptr(0, &format!("{me}st"));
-                    format!("{me}st, align 8")
-                };
-                let _ = writeln!(self.body, "  {me}d = load {src}double, ptr {from}");
                 if load {
+                    self.emit_guest_load(
+                        self.at,
+                        addr,
+                        &p,
+                        "double",
+                        8,
+                        vol,
+                        &tag,
+                        ro,
+                        &format!("{me}d"),
+                    );
                     if let Some(d) = self.depth {
                         self.bad_depth |= d >= 8;
                         let _ = writeln!(self.body, "  store double {me}d, ptr %f{d}, align 8");
@@ -1189,9 +1349,17 @@ impl Lx<'_> {
                         self.x87_push(&format!("{me}d"), &format!("{me}_"));
                     }
                 } else {
-                    let _ = writeln!(
-                        self.body,
-                        "  store {vol}double {me}d, ptr {p}, align 1, !tbaa !4{tag}"
+                    self.st_ptr(0, &format!("{me}st"));
+                    let _ = writeln!(self.body, "  {me}d = load double, ptr {me}st, align 8");
+                    self.emit_guest_store(
+                        self.at,
+                        addr,
+                        &p,
+                        "double",
+                        &format!("{me}d"),
+                        8,
+                        vol,
+                        &tag,
                     );
                 }
             }
@@ -1775,8 +1943,34 @@ impl Lx<'_> {
         }
         let flags = x.state[P_FLAGS as usize];
         let merged = self.late.get(&self.bi).is_some_and(|p| p.returning);
-        if (x.flags == 0 && !self.writes_direction) || (x.kind == EXIT_RET && !self.returns_flags) {
+        let intra_ret_portable = self.tc.is_some()
+            && self.values.is_none()
+            && x.kind == EXIT_RET
+            && self.intra_ret
+            && !self.r.split;
+        let mut intra_needs_flags = false;
+        let wild_ret_flags_portable = self.tc.is_some()
+            && self.values.is_none()
+            && x.kind == EXIT_RET
+            && !self.returns_flags
+            && self.r.drop_ret_flags
+            && !self.writes_direction
+            && !self.pointer_returns_flags
+            && x.flags != 0
+            && !intra_ret_portable
+            && !self.r.split;
+        if (x.flags == 0
+            && !self.writes_direction
+            && !(x.kind == EXIT_RET && self.pointer_returns_flags))
+            || (x.kind == EXIT_RET
+                && !self.returns_flags
+                && (!self.r.drop_ret_flags
+                    || x.flags == 0
+                    || intra_ret_portable
+                    || wild_ret_flags_portable))
+        {
             self.commit_masked(&x.state, !(1 << P_FLAGS));
+            intra_needs_flags = true;
         } else if self.guarded_return
             && x.kind == EXIT_RET
             && (merged
@@ -1834,6 +2028,14 @@ impl Lx<'_> {
         } else {
             self.commit_state(&x.state);
         }
+        if x.kind == EXIT_RET
+            && self.pointer_returns_flags
+            && self.values.is_none()
+            && !self.is_sibling_ret(x)
+        {
+            let esp = self.val(x.state[P_ESP as usize]);
+            self.store_ret_flags_esp(&esp);
+        }
         if let Some(sig) = self.values {
             return self.return_values(sig, x);
         }
@@ -1856,7 +2058,54 @@ impl Lx<'_> {
                 && let Some(chunk) = self.chunk_target(to)
             {
                 self.chunk_jump(chunk, to);
+            } else if intra_ret_portable {
+                let esp = self.val(x.state[P_ESP as usize]);
+                let tag = self.fresh("ret_intra");
+                let (jump_lbl, ret_lbl) = (self.fresh("retjump"), self.fresh("retok"));
+                // H284: also compare `pc != %entry_ret` so helpers like `_chkstk` / `alloca`
+                // (`sub esp, N; mov eax, [esp+N]; mov [esp], eax; ret`) return normally instead
+                // of dispatching the caller's continuation nested inside the helper.
+                let _ = writeln!(
+                    self.body,
+                    "  %{tag}st = icmp eq i32 %pc_in, {}\n  %{tag}df = sub i32 %e6, {esp}\n  %{tag}lo = icmp ule i32 %{tag}df, 1048576\n  %{tag}ne = icmp ne i32 {pc}, %entry_ret\n  %{tag}nz = icmp ne i32 {pc}, 0\n  %{tag}a = and i1 %{tag}st, %{tag}lo\n  %{tag}c = and i1 %{tag}ne, %{tag}nz\n  %{tag}ok = and i1 %{tag}a, %{tag}c\n  br i1 %{tag}ok, label %{jump_lbl}, label %{ret_lbl}, !prof !{{!\"branch_weights\", i32 1, i32 2000}}",
+                    self.r.pc as i32
+                );
+                self.label(jump_lbl);
+                if intra_needs_flags {
+                    let f = self.val(flags);
+                    self.store_state(S_FLAGS, &f);
+                }
+                let private = self.private_regs;
+                if private {
+                    self.dispatch_state(false);
+                }
+                let _ = writeln!(
+                    self.body,
+                    "  %{tag}w = call i64 @tcir_ret_dispatch(ptr %st, i32 {pc})\n  %{tag}k = lshr i64 %{tag}w, 32\n  %{tag}j = icmp eq i64 %{tag}k, {EXIT_JUMP}\n  %{tag}b = and i64 %{tag}w, 4294967295\n  %{tag}up = or i64 %{tag}b, {}\n  %{tag}r = select i1 %{tag}j, i64 %{tag}up, i64 %{tag}w",
+                    u64::from(EXIT_UNWIND) << 32
+                );
+                if private {
+                    self.dispatch_state(true);
+                }
+                let _ = writeln!(self.body, "  ret i64 %{tag}r");
+                self.label(ret_lbl);
+                self.ret_tc(x.kind, &pc);
             } else {
+                if wild_ret_flags_portable {
+                    // H366 scope cut: in portable form too, store live flags ONLY when the popped
+                    // return address differs from `%entry_ret`, never on normal return.
+                    let ft = self.fresh("retfl");
+                    let (fw_bb, fd_bb) = (self.fresh("retfl_store"), self.fresh("retfl_done"));
+                    let f = self.val(flags);
+                    let _ = writeln!(
+                        self.body,
+                        "  %{ft}ne = icmp ne i32 {pc}, %entry_ret\n  br i1 %{ft}ne, label %{fw_bb}, label %{fd_bb}, !prof !{{!\"branch_weights\", i32 1, i32 2000}}"
+                    );
+                    self.label(fw_bb);
+                    self.store_state(S_FLAGS, &f);
+                    let _ = writeln!(self.body, "  br label %{fd_bb}");
+                    self.label(fd_bb);
+                }
                 self.ret_tc(x.kind, &pc);
             }
             return;
@@ -2148,7 +2397,7 @@ impl Lx<'_> {
         let mut products = None;
         let mask = self.native_sse.then(|| reduce::word_mask(&b.ops)).flatten();
         let saved_fold = std::mem::take(&mut self.fold);
-        if self.can_write_addr_cache() && self.guest_volatile().is_empty() {
+        if self.can_write_addr_cache() && self.guest_volatile().is_empty() && !self.vga_planar {
             let mut blocked = std::collections::HashSet::new();
             if let Some(sig) = self.values
                 && self.bi == sig.entry
@@ -2600,6 +2849,20 @@ impl Lx<'_> {
                             );
                         }
                     }
+                    Op::Cov { idx, tick } => {
+                        let sym = self.cov_sym;
+                        if *tick == 0 {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}p = getelementptr i8, ptr @{sym}, i64 {idx}\n  store i8 1, ptr {me}p, align 1"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}p = getelementptr i8, ptr @{sym}, i64 {idx}\n  {me}v = load i8, ptr {me}p, align 1\n  {me}i = add i8 {me}v, 1\n  {me}s = icmp eq i8 {me}v, -1\n  {me}n = select i1 {me}s, i8 -1, i8 {me}i\n  store i8 {me}n, ptr {me}p, align 1\n  call void @tcir_cov_tick(i64 {tick})"
+                            );
+                        }
+                    }
                     Op::Fence => {
                         let _ = writeln!(self.body, "  fence seq_cst");
                     }
@@ -2610,7 +2873,13 @@ impl Lx<'_> {
                             "  {me} = call i32 @tcir_xchg(ptr %st, i32 {size}, i32 {a}, i32 {v})"
                         );
                     }
-                    Op::Dos { .. } | Op::DosDue | Op::SegBase(_) => self.dos_op(&me, op),
+                    Op::Dos { .. } | Op::DosDue | Op::SegBase(_) => {
+                        if self.r.real {
+                            self.real_dos_op(&me, op);
+                        } else {
+                            self.dos_op(&me, op);
+                        }
+                    }
                     Op::PortIn(p) => {
                         let p = self.val(*p);
                         let _ = writeln!(self.body, "  {me} = call i32 @tcir_port_in(i32 {p})");
@@ -2643,6 +2912,16 @@ impl Lx<'_> {
                                 self.body,
                                 "  {me} = call i32 @tcir_cmpxchg(ptr %st, i32 {size}, i32 {a}, i32 {e}, i32 {n})"
                             );
+                        } else if self.vga_may_hit(*addr, u32::from(*size)) {
+                            let t = ["", "i8", "i16", "", "i32"][*size as usize];
+                            self.vga_load_scalar(*addr, *size, &me, "", "", "");
+                            let old = if *size == 4 {
+                                format!("  {me} = add i32 {me}l, 0")
+                            } else {
+                                format!("  {me} = zext {t} {me}l to i32")
+                            };
+                            let _ = writeln!(self.body, "{old}\n  {me}c = icmp eq i32 {me}, {e}");
+                            self.vga_store_on(*addr, *size, &me, &n);
                         } else {
                             let t = ["", "i8", "i16", "", "i32"][*size as usize];
                             let (new, old) = if *size == 4 {
@@ -2656,11 +2935,27 @@ impl Lx<'_> {
                                     format!("  {me} = zext {t} {me}l to i32"),
                                 )
                             };
+                            let a = self.fold_i32(&a, &format!("{me}af"));
                             let _ = writeln!(
                                 self.body,
-                                "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  {me}l = load {t}, ptr {me}p, align 1, !tbaa !4\n{old}\n{new}\n  {me}c = icmp eq i32 {me}, {e}"
+                                "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a"
                             );
-                            self.store_on(&me, t);
+                            self.emit_guest_load(
+                                v,
+                                *addr,
+                                &format!("{me}p"),
+                                t,
+                                *size,
+                                "",
+                                "",
+                                "",
+                                &format!("{me}l"),
+                            );
+                            let _ = writeln!(
+                                self.body,
+                                "{old}\n{new}\n  {me}c = icmp eq i32 {me}, {e}"
+                            );
+                            self.store_on(v, *addr, &me, t, *size);
                         }
                     }
                     Op::CmpXchg8 {
@@ -2682,12 +2977,29 @@ impl Lx<'_> {
                                 self.body,
                                 "  {me}t = call i64 @tcir_cmpxchg8b(ptr %st, i32 {a}, i64 {me}e, i64 {me}n)"
                             );
+                        } else if self.vga_may_hit(*addr, 8) {
+                            self.vga_load_i64(*addr, &me, &format!("{me}t"), false, "", "", "");
+                            let _ = writeln!(self.body, "  {me}c = icmp eq i64 {me}t, {me}e");
+                            self.vga_store_on(*addr, 8, &me, &format!("{me}n"));
                         } else {
+                            let a = self.fold_i32(&a, &format!("{me}af"));
                             let _ = writeln!(
                                 self.body,
-                                "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a\n  {me}t = load i64, ptr {me}p, align 1, !tbaa !4\n  {me}c = icmp eq i64 {me}t, {me}e"
+                                "  {me}a = zext i32 {a} to i64\n  {me}p = getelementptr i8, ptr %mem, i64 {me}a"
                             );
-                            self.store_on(&me, "i64");
+                            self.emit_guest_load(
+                                v,
+                                *addr,
+                                &format!("{me}p"),
+                                "i64",
+                                8,
+                                "",
+                                "",
+                                "",
+                                &format!("{me}t"),
+                            );
+                            let _ = writeln!(self.body, "  {me}c = icmp eq i64 {me}t, {me}e");
+                            self.store_on(v, *addr, &me, "i64", 8);
                         }
                         let _ = writeln!(self.body, "  {me} = trunc i64 {me}t to i32");
                     }
@@ -2802,22 +3114,54 @@ impl Lx<'_> {
                         let _ = writeln!(self.body, "{w}");
                     }
                     Op::Load128(addr) | Op::Store128(addr, _) => {
-                        let p = self.wide_ptr(*addr, &me);
                         let vol = self.guest_volatile();
                         let tag = self.frame.of(v);
-                        if let Op::Store128(_, lanes) = op {
-                            let values = lanes.map(|v| self.val(v));
-                            let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
-                            let _ = writeln!(
-                                self.body,
-                                "  store {vol}<4 x i32> {vec}, ptr {p}, align 1, !tbaa !4{tag}"
-                            );
+                        if self.vga_may_hit(*addr, 16) {
+                            if let Op::Store128(_, lanes) = op {
+                                let values = lanes.map(|v| self.val(v));
+                                let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
+                                self.vga_store_v4i32(*addr, &vec, &me, vol, &tag);
+                            } else {
+                                let ro = self.ro_load_tag(*addr, 16);
+                                self.vga_load_v4i32(*addr, &me, vol, &tag, &ro);
+                                let _ = writeln!(
+                                    self.body,
+                                    "  {me} = extractelement <4 x i32> {me}v, i32 0"
+                                );
+                            }
                         } else {
-                            let ro = self.ro_load_tag(*addr, 16);
-                            let _ = writeln!(
-                                self.body,
-                                "  {me}v = load {vol}<4 x i32>, ptr {p}, align 1, !tbaa !4{tag}{ro}\n  {me} = extractelement <4 x i32> {me}v, i32 0"
-                            );
+                            let p = self.wide_ptr(*addr, &me);
+                            if let Op::Store128(_, lanes) = op {
+                                let values = lanes.map(|v| self.val(v));
+                                let vec = pack_lanes(&mut self.body, &format!("{me}lane"), &values);
+                                self.emit_guest_store(
+                                    v,
+                                    *addr,
+                                    &p,
+                                    "<4 x i32>",
+                                    &vec,
+                                    16,
+                                    vol,
+                                    &tag,
+                                );
+                            } else {
+                                let ro = self.ro_load_tag(*addr, 16);
+                                self.emit_guest_load(
+                                    v,
+                                    *addr,
+                                    &p,
+                                    "<4 x i32>",
+                                    16,
+                                    vol,
+                                    &tag,
+                                    ro,
+                                    &format!("{me}v"),
+                                );
+                                let _ = writeln!(
+                                    self.body,
+                                    "  {me} = extractelement <4 x i32> {me}v, i32 0"
+                                );
+                            }
                         }
                     }
                     Op::Store64(addr, lanes) => {
@@ -2836,14 +3180,16 @@ impl Lx<'_> {
                                     slot.id
                                 );
                             }
+                        } else if self.vga_may_hit(*addr, 8) {
+                            let vol = self.guest_volatile();
+                            let tag = self.frame.of(v);
+                            let _ = writeln!(self.body, "  {me}w = bitcast <2 x i32> {vec} to i64");
+                            self.vga_store_i64(*addr, &format!("{me}w"), &me, true, vol, &tag);
                         } else {
                             let p = self.wide_ptr(*addr, &me);
                             let vol = self.guest_volatile();
                             let tag = self.frame.of(v);
-                            let _ = writeln!(
-                                self.body,
-                                "  store {vol}<2 x i32> {vec}, ptr {p}, align 1, !tbaa !4{tag}"
-                            );
+                            self.emit_guest_store(v, *addr, &p, "<2 x i32>", &vec, 8, vol, &tag);
                         }
                     }
                     Op::Load64(addr) => {
@@ -2853,18 +3199,42 @@ impl Lx<'_> {
                                 "  {me}w = load i64, ptr %fslot_{}, align 8\n  {me}v = bitcast i64 {me}w to <2 x i32>\n  {me} = extractelement <2 x i32> {me}v, i32 0",
                                 slot.id
                             );
+                        } else if self.vga_may_hit(*addr, 8) {
+                            let vol = self.guest_volatile();
+                            let tag = self.frame.of(v);
+                            let ro = self.ro_load_tag(*addr, 8);
+                            self.vga_load_i64(*addr, &me, &format!("{me}w"), true, vol, &tag, &ro);
+                            let _ = writeln!(
+                                self.body,
+                                "  {me}v = bitcast i64 {me}w to <2 x i32>\n  {me} = extractelement <2 x i32> {me}v, i32 0"
+                            );
                         } else {
                             let p = self.wide_ptr(*addr, &me);
                             let vol = self.guest_volatile();
                             let tag = self.frame.of(v);
                             let ro = self.ro_load_tag(*addr, 8);
+                            self.emit_guest_load(
+                                v,
+                                *addr,
+                                &p,
+                                "<2 x i32>",
+                                8,
+                                vol,
+                                &tag,
+                                ro,
+                                &format!("{me}v"),
+                            );
                             let _ = writeln!(
                                 self.body,
-                                "  {me}v = load {vol}<2 x i32>, ptr {p}, align 1, !tbaa !4{tag}{ro}\n  {me} = extractelement <2 x i32> {me}v, i32 0"
+                                "  {me} = extractelement <2 x i32> {me}v, i32 0"
                             );
                         }
                     }
                     Op::Load { size, signed, addr } => {
+                        if self.r.real {
+                            self.real_load(&me, *size, *signed, *addr);
+                            break 'op;
+                        }
                         if let Some(sig) = self.values
                             && self.bi == sig.entry
                             && let Some(arg) = sig.words.iter().position(|&op| op == Some(v))
@@ -2879,14 +3249,26 @@ impl Lx<'_> {
                                 "  {me}l = load {t}, ptr %fslot_{}, align {}",
                                 slot.id, slot.size
                             );
+                        } else if self.vga_may_hit(*addr, u32::from(*size)) {
+                            let vol = self.guest_volatile();
+                            let tag = self.frame.of(v);
+                            let ro = self.ro_load_tag(*addr, u32::from(*size));
+                            self.vga_load_scalar(*addr, *size, &me, vol, &tag, &ro);
                         } else {
                             let p = self.guest_ptr(*addr, &me, false);
                             let vol = self.guest_volatile();
                             let tag = self.frame.of(v);
                             let ro = self.ro_load_tag(*addr, u32::from(*size));
-                            let _ = writeln!(
-                                self.body,
-                                "  {me}l = load {vol}{t}, ptr {p}, align 1, !tbaa !4{tag}{ro}"
+                            self.emit_guest_load(
+                                v,
+                                *addr,
+                                &p,
+                                t,
+                                *size,
+                                vol,
+                                &tag,
+                                ro,
+                                &format!("{me}l"),
                             );
                         }
                         if self
@@ -2915,6 +3297,10 @@ impl Lx<'_> {
                         }
                     }
                     Op::Store { size, addr, val } => {
+                        if self.r.real {
+                            self.real_store(&me, *size, *addr, *val);
+                            break 'op;
+                        }
                         let t = ["", "i8", "i16", "", "i32"][*size as usize];
                         let x = self.val(*val);
                         if let Some(slot) = self.frame.promoted(v) {
@@ -2938,15 +3324,16 @@ impl Lx<'_> {
                                     slot.id
                                 );
                             }
+                        } else if self.vga_may_hit(*addr, u32::from(*size)) {
+                            let vol = self.guest_volatile();
+                            let tag = self.frame.of(v);
+                            self.vga_store_scalar(*addr, *size, &x, &me, vol, &tag);
                         } else {
                             let p = self.guest_ptr(*addr, &me, false);
                             let vol = self.guest_volatile();
                             let tag = self.frame.of(v);
                             if *size == 4 {
-                                let _ = writeln!(
-                                    self.body,
-                                    "  store {vol}i32 {x}, ptr {p}, align 1, !tbaa !4{tag}"
-                                );
+                                self.emit_guest_store(v, *addr, &p, "i32", &x, 4, vol, &tag);
                                 if self.fast.is_empty()
                                     && self.link.and_then(ranges::Link::store) == Some(v)
                                 {
@@ -2957,9 +3344,16 @@ impl Lx<'_> {
                                     );
                                 }
                             } else {
-                                let _ = writeln!(
-                                    self.body,
-                                    "  {me}t = trunc i32 {x} to {t}\n  store {vol}{t} {me}t, ptr {p}, align 1, !tbaa !4{tag}"
+                                let _ = writeln!(self.body, "  {me}t = trunc i32 {x} to {t}");
+                                self.emit_guest_store(
+                                    v,
+                                    *addr,
+                                    &p,
+                                    t,
+                                    &format!("{me}t"),
+                                    *size,
+                                    vol,
+                                    &tag,
                                 );
                             }
                         }
@@ -2968,22 +3362,31 @@ impl Lx<'_> {
                         let _ = writeln!(self.body, "  call void @tcir_spin()");
                     }
                     Op::Barrier => {
-                        // Rust mode's `runtime::loop_barrier()`: compiler_fence, then one relaxed
-                        // load and a cold call that returns. Nothing is spilled for it: the hook
-                        // reads no guest CPU state (winapi gil.rs safepoint), as in Rust mode.
-                        let (go, sp) = (self.fresh("bag"), self.fresh("bas"));
-                        let load = self.shared_load(Shared::Requests);
-                        let _ = writeln!(
-                            self.body,
-                            "  fence syncscope(\"singlethread\") seq_cst\n  {me}q = {load}\n  {me}z = icmp eq i32 {me}q, 0\n  br i1 {me}z, label %{go}, label %{sp}, !prof !5"
-                        );
-                        self.label(sp);
-                        let bar_plan = self.frame.barrier_plan(v);
-                        self.materialize_slots(bar_plan.spill, &format!("{}bs", &me[1..]));
-                        let _ = writeln!(self.body, "  call void @tcir_safepoint()");
-                        self.reload_slots(bar_plan.reload, &format!("{}br", &me[1..]));
-                        let _ = writeln!(self.body, "  br label %{go}");
-                        self.label(go);
+                        if self.row.is_some_and(|row| !row.depth_checked) && !self.r.dos {
+                            // Native unchecked rows fold the loop barrier into the block's
+                            // attention poll (`emit_attention_poll` emits the compiler fence and
+                            // polls `ctx.attention`, which serves `ATTN_SUSPEND` without a second
+                            // load/branch per iteration).
+                            debug_assert!(self.polled.contains(&self.bi));
+                        } else {
+                            // Rust mode's `runtime::loop_barrier()`: compiler_fence, then one
+                            // relaxed load and a cold call that returns. Nothing is spilled for
+                            // it: the hook reads no guest CPU state (winapi gil.rs safepoint), as
+                            // in Rust mode.
+                            let (go, sp) = (self.fresh("bag"), self.fresh("bas"));
+                            let load = self.shared_load(Shared::Requests);
+                            let _ = writeln!(
+                                self.body,
+                                "  fence syncscope(\"singlethread\") seq_cst\n  {me}q = {load}\n  {me}z = icmp eq i32 {me}q, 0\n  br i1 {me}z, label %{go}, label %{sp}, !prof !5"
+                            );
+                            self.label(sp);
+                            let bar_plan = self.frame.barrier_plan(v);
+                            self.materialize_slots(bar_plan.spill, &format!("{}bs", &me[1..]));
+                            let _ = writeln!(self.body, "  call void @tcir_safepoint()");
+                            self.reload_slots(bar_plan.reload, &format!("{}br", &me[1..]));
+                            let _ = writeln!(self.body, "  br label %{go}");
+                            self.label(go);
+                        }
                     }
                     Op::Rdtsc => {
                         let _ = writeln!(
@@ -3036,7 +3439,7 @@ impl Lx<'_> {
                             "  call void @tcir_maskmov(ptr %st, i32 {a}, i32 {v}, i32 {m})"
                         );
                     }
-                    // irsimd: ldmxcsr / stmxcsr (F7).
+                    // irsimd: ldmxcsr.
                     Op::Ldmxcsr(x) => {
                         let x = self.val(*x);
                         let _ = writeln!(self.body, "  call void @tcir_ldmxcsr(ptr %st, i32 {x})");
@@ -3120,6 +3523,11 @@ impl Lx<'_> {
                         next,
                         state,
                     } => {
+                        if self.r.real {
+                            merged_until =
+                                self.real_div_error(&me, v, end, *bad, *y, *op, *at, *next, state);
+                            break 'op;
+                        }
                         // Rust mode's divide-error path (tc func.rs func_divide_error): the state
                         // and the vector locals to the runtime CPU, Context::divide_error
                         // (`tcir_divide_error`), then on at `next` with the runtime CPU's vector
@@ -3172,6 +3580,7 @@ impl Lx<'_> {
                             self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
                         }
                         self.label(back);
+                        self.emit_tso_reload();
                         self.reload_slots(div_plan.reload, &format!("{tag}dfr"));
                         self.vec_back();
                         self.reload_fcc(&format!("{tag}rfcc"));
@@ -3201,6 +3610,7 @@ impl Lx<'_> {
                                     (merged_until + 1) as V,
                                 ) {
                                 if self.vmask == 0
+                                    && !self.polled.contains(&self.bi)
                                     && matches!(ops[*value as usize], Op::Param(P_FLAGS))
                                 {
                                     self.div_merges.insert(self.bi);
@@ -3241,7 +3651,12 @@ impl Lx<'_> {
                         // what comes back from the state after it (Fe::rep_bulk).
                         // Not in a DOS program: its es and ds have a selector's base, and a copy
                         // into the frame buffer is counted (the runtime's dos::copied).
-                        let join = self.native_sse && !self.r.dos && (!*movs || *seg == 3);
+                        // Not under Addresses::Folded: string ops must fold and check 512 MiB
+                        // fold-boundary contiguity via runtime's tcir_rep_movs/tcir_rep_stos.
+                        let join = self.native_sse
+                            && !(self.r.dos || self.r.real)
+                            && !self.addresses.is_folded()
+                            && (!*movs || *seg == 3);
                         let (host, call, done) =
                             (self.fresh("reph"), self.fresh("repc"), self.fresh("repd"));
                         if join {
@@ -3361,6 +3776,7 @@ impl Lx<'_> {
                         self.store_state(S_KIND, &format!("{EXIT_FLOW}"));
                         let _ = writeln!(self.body, "  ret i32 0");
                         self.label(go);
+                        self.emit_tso_reload();
                     }
                     Op::Ext { target, state } => {
                         for (j, &x) in state.iter().enumerate() {
@@ -3369,6 +3785,7 @@ impl Lx<'_> {
                         }
                         let t = self.val(*target);
                         let _ = writeln!(self.body, "  {me} = call i32 @jit_ext(ptr %st, i32 {t})");
+                        self.emit_tso_reload();
                     }
                     Op::BrIf(c, t) => {
                         self.emit_cond_i1(*c, &me);
@@ -3438,8 +3855,15 @@ impl Lx<'_> {
     }
 
     fn dead_return(&self, c: &Call, pc: u32) -> Option<u32> {
-        let dead = c.flags_dead && self.dead_returns.is_some_and(|s| s.contains(&pc));
-        let carry = self.private_regs && c.flags_carry_only && self.carry_returns.contains(&pc);
+        if self.is_pointer_flag_call(c.exit.at) {
+            return None;
+        }
+        let hooked = self
+            .by_pc
+            .is_some_and(|m| m.get(&pc).is_some_and(|r| r.hooked));
+        let dead = !hooked && c.flags_dead && self.dead_returns.is_some_and(|s| s.contains(&pc));
+        let carry =
+            !hooked && self.private_regs && c.flags_carry_only && self.carry_returns.contains(&pc);
         (c.cont.is_some() && (dead || carry)).then_some(c.exit.next)
     }
 
@@ -3464,8 +3888,9 @@ impl Lx<'_> {
         // Neither kind of guarded helper may inline another helper:
         // mutual calls would introduce a cycle of alwaysinline bodies.
         let guarded = self.callback_body
-            || self.leaves.iter().any(|r| r.pc == self.r.pc) && leaf::guarded_body(self.r, true);
-        let nested = guarded && leaf::guarded(self.r);
+            || self.leaves.iter().any(|r| r.pc == self.r.pc)
+                && leaf::guarded_body(self.r, true, &|t| self.ret_pop(t));
+        let nested = guarded && leaf::guarded(self.r, &|t| self.ret_pop(t));
         let inline = target
             .filter(|_| !guarded && self.tail.is_none())
             .and_then(|pc| self.leaves.iter().copied().find(|r| r.pc == pc));
@@ -3486,7 +3911,9 @@ impl Lx<'_> {
         // A guarded helper may call out, even when its own mask is zero.
         let returns = inline.is_some_and(leaf::inline_return);
         let integer = c.cont.is_some() && returns && inline.is_some_and(|r| vec_mask(r) == 0);
+        let ptr_flag_call = target.is_none() && self.is_pointer_flag_call(c.exit.at);
         let callback = self.forward_callbacks
+            && !ptr_flag_call
             && !self.indirect.is_empty()
             && c.cont.is_some()
             && !nested
@@ -3505,7 +3932,7 @@ impl Lx<'_> {
         // state has `vmask` 0 in any function.
         let conditional = vec_mask(self.r) == 0
             && c.cont.is_some()
-            && inline.is_some_and(|r| leaf::guarded_regs(r, self.leaves));
+            && inline.is_some_and(|r| leaf::guarded_regs(r, self.leaves, &|t| self.ret_pop(t)));
         let forward = (self.can_forward && (integer || conditional)) || callback;
         if forward {
             self.private_regs = true;
@@ -3533,15 +3960,27 @@ impl Lx<'_> {
         let esp = self.val(c.exit.state[6]);
         let _ = writeln!(self.body, "  {me}sp = sub i32 {esp}, 4");
         let slot = self.return_slot(c.exit.state[6], &me);
-        let _ = writeln!(
-            self.body,
-            "  store i32 {next}, ptr {slot}, align 1, !tbaa !4"
-        );
+        if self.vga_planar {
+            self.vga_store_raw_u32(
+                &format!("{me}sp"),
+                &next.to_string(),
+                &format!("{me}ret"),
+                &slot,
+            );
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  store i32 {next}, ptr {slot}, align 1, !tbaa !4"
+            );
+        }
         if fast.is_none() {
             self.store_state(param_off(6), &format!("{me}sp"));
         }
         self.spill_fpu(&me[1..]);
         self.vec_out();
+        if ptr_flag_call {
+            self.store_ret_flags_esp("0");
+        }
         let t = self.val(c.exit.pc);
         let mut direct_values = None;
         if let Some(sig) = fast {
@@ -3551,7 +3990,14 @@ impl Lx<'_> {
                 self.invalidate_indirect();
             }
             let expected = self.dead_return(c, leaf.pc);
-            self.call_primary(me, leaf.pc, c, returns || leaf::guarded(leaf), expected, 0);
+            self.call_primary(
+                me,
+                leaf.pc,
+                c,
+                returns || leaf::guarded(leaf, &|t| self.ret_pop(t)),
+                expected,
+                0,
+            );
         } else if let Some(r) = primary {
             self.invalidate_indirect();
             let expected = self.dead_return(c, r.pc);
@@ -3640,6 +4086,7 @@ impl Lx<'_> {
         }
         self.ret_tc(EXIT_UNWIND, &format!("{me}r"));
         self.label(go);
+        self.emit_tso_reload();
         match c.cont {
             Some(cont) => {
                 self.reload_fcc(&format!("{}rfcc", &me[1..]));
@@ -3662,6 +4109,9 @@ impl Lx<'_> {
                         })
                         .collect()
                 });
+                if ptr_flag_call {
+                    self.check_ret_flags_esp(c.exit.at, &args[6]);
+                }
                 if self.tail.is_some() {
                     // Only the normal return reaches here. The outer epilogue
                     // will compute its flags from its own pre-cleanup ESP.
@@ -3670,11 +4120,49 @@ impl Lx<'_> {
                 }
                 self.edge(cont, args);
             }
-            None => match self.chunk_target(c.exit.next) {
-                Some(chunk) if c.after == EXIT_CHUNK => self.chunk_jump(chunk, c.exit.next),
-                _ => self.ret_tc(c.after, &format!("{next}")),
-            },
+            None => {
+                if ptr_flag_call {
+                    let post_esp = self.load_state(param_off(6));
+                    self.check_ret_flags_esp(c.exit.at, &post_esp);
+                }
+                match self.chunk_target(c.exit.next) {
+                    Some(chunk) if c.after == EXIT_CHUNK => self.chunk_jump(chunk, c.exit.next),
+                    _ => self.ret_tc(c.after, &format!("{next}")),
+                }
+            }
         }
+    }
+
+    pub(super) fn is_pointer_flag_call(&self, at: u32) -> bool {
+        self.pointer_flag_calls.is_some_and(|m| m.contains(&at))
+    }
+
+    pub(super) fn store_ret_flags_esp(&mut self, val: &str) {
+        let p = self.fresh("rfe");
+        let off = runtime::exit_kind::RET_FLAGS_ESP_OFF;
+        let _ = writeln!(
+            self.body,
+            "  %{p} = getelementptr i8, ptr %st, i64 {off}\n  store i32 {val}, ptr %{p}, align 4, !tbaa !2"
+        );
+    }
+
+    pub(super) fn check_ret_flags_esp(&mut self, call_at: u32, esp: &str) {
+        let p = self.fresh("rfp");
+        let v = self.fresh("rfv");
+        let ok = self.fresh("rfok");
+        let bad = self.fresh("rfbad");
+        let off = runtime::exit_kind::RET_FLAGS_ESP_OFF;
+        let _ = writeln!(
+            self.body,
+            "  %{p} = getelementptr i8, ptr %st, i64 {off}\n  %{v} = load i32, ptr %{p}, align 4, !tbaa !2\n  %{ok}_eq = icmp eq i32 %{v}, {esp}\n  br i1 %{ok}_eq, label %{ok}, label %{bad}, !prof !5"
+        );
+        self.label(bad);
+        let _ = writeln!(
+            self.body,
+            "  call void @tcir_ret_flags_trap(ptr %st, i32 {}, i32 {esp})\n  unreachable",
+            call_at as i32
+        );
+        self.label(ok);
     }
 }
 
@@ -4891,9 +5379,22 @@ pub fn module_tc_addressed(
     depths: Option<&HashMap<u32, HashMap<u32, usize>>>,
     addresses: Addresses,
 ) -> String {
+    module_tc_dos_planar(regions, resolve, native_sse, depths, addresses, false)
+}
+
+/// As `module_tc_addressed`, with optional flat-DOS `vga_planar` (Mode X) guards.
+pub fn module_tc_dos_planar(
+    regions: &[&Region],
+    resolve: &dyn Fn(u32) -> Option<String>,
+    native_sse: bool,
+    depths: Option<&HashMap<u32, HashMap<u32, usize>>>,
+    addresses: Addresses,
+    vga_planar: bool,
+) -> String {
     let links = Links {
         depths,
         addresses,
+        vga_planar,
         ..Links::default()
     };
     check::module(module_tc_inner(regions, resolve, native_sse, &[], links))
@@ -4932,6 +5433,10 @@ pub fn module_tc_registers_frames(
     addresses: Addresses,
 ) -> String {
     let by_pc = regions.iter().map(|&r| (r.pc, r)).collect();
+    let ret_pops: std::collections::BTreeMap<u32, i32> = regions
+        .iter()
+        .filter_map(|&r| Some((r.pc, body::direct_ret_pop(r)?)))
+        .collect();
     check::module(module_tc_inner(
         regions,
         resolve,
@@ -4944,6 +5449,7 @@ pub fn module_tc_registers_frames(
             reads_flags,
             predicted,
             frames,
+            ret_pops: Some(&ret_pops),
             addresses,
             wasm: row.arch == "wasm32",
             ..Links::default()
@@ -4957,6 +5463,17 @@ pub fn tc_return_leaf(r: &Region) -> bool {
     leaf::eligible(r)
 }
 
+/// Portable `.ll` module only (without building the register-form x86-64 body), for callers
+/// emitting per-target register-form bodies with distinct `plan.tso` flags.
+pub fn module_tc_portable(
+    r: &Region,
+    by_pc: &HashMap<u32, &Region>,
+    resolve: &dyn Fn(u32) -> Option<String>,
+    plan: &Indirect<'_>,
+) -> String {
+    module_tc_linked_opt(r, by_pc, resolve, plan, false).0
+}
+
 /// A tc module with one public function and optional internal leaves.
 /// Both variants include the same dependencies for the object cache.
 pub fn module_tc_linked(
@@ -4965,10 +5482,23 @@ pub fn module_tc_linked(
     resolve: &dyn Fn(u32) -> Option<String>,
     plan: &Indirect<'_>,
 ) -> (String, Option<String>) {
+    module_tc_linked_opt(r, by_pc, resolve, plan, true)
+}
+
+fn module_tc_linked_opt(
+    r: &Region,
+    by_pc: &HashMap<u32, &Region>,
+    resolve: &dyn Fn(u32) -> Option<String>,
+    plan: &Indirect<'_>,
+    with_native: bool,
+) -> (String, Option<String>) {
     // A flat DOS callee reads and returns the flags and is entered by its address: no private
     // leaves, and no narrower protocol.
-    let by_pc = Some(by_pc).filter(|_| !r.dos);
-    let mut regions = by_pc.map_or_else(Vec::new, |by_pc| leaf::select(r, by_pc, resolve));
+    let by_pc = Some(by_pc).filter(|_| !(r.dos || r.real));
+    let callee_pop = |t| plan.bodies.ret_pop.get(&t).copied();
+    let mut regions = by_pc.map_or_else(Vec::new, |by_pc| {
+        leaf::select(r, by_pc, resolve, &callee_pop)
+    });
     let sites = plan.sites.get(&r.pc);
     if let Some(sites) = sites {
         for &body in sites.values().flatten() {
@@ -4982,7 +5512,7 @@ pub fn module_tc_linked(
         .blocks
         .iter()
         .flat_map(|b| &b.ops)
-        .any(|op| matches!(op, Op::Count(_)));
+        .any(|op| matches!(op, Op::Count(_) | Op::Cov { .. }));
     // These are private copies in this module only. Keep the public
     // entry and all calls through the dispatch cache on the full ABI.
     let mut carry_returns = Vec::new();
@@ -5002,13 +5532,14 @@ pub fn module_tc_linked(
         }
     }
     let reusable = sites
-        .map(|s| indirect::reusable(r, s, &regions[1..]))
+        .map(|s| indirect::reusable(r, s, &regions[1..], &callee_pop))
         .unwrap_or_default();
     let links = Links {
         narrow: None,
         depths: plan.depths,
         reusable: &reusable,
         caller: (!counted).then_some(r),
+        ret_pops: Some(&plan.bodies.ret_pop),
 
         sites,
         profiled: (!plan.profiled.is_empty()).then_some(&plan.profiled),
@@ -5020,13 +5551,31 @@ pub fn module_tc_linked(
         addresses: plan.addresses,
         ro_ranges: &plan.ro_ranges,
         wasm: plan.wasm,
+        tso: plan.tso,
+        tso_mode: if plan.tso && !r.dos && tso::has_guest_mem(r) {
+            tso::TsoMode::Dynamic
+        } else {
+            tso::TsoMode::Off
+        },
+        vga_planar: plan.vga_planar,
+        cov_sym: plan.cov_sym.as_deref(),
+        writes_direction: plan.direction.contains(&r.pc) || (r.dos && r.writes_df),
         returns_flags: plan.returns_flags.as_ref(),
         reads_flags: plan.reads_flags.as_ref(),
+        pointer_flag_calls: (!plan.pointer_flag_calls.is_empty())
+            .then_some(&plan.pointer_flag_calls),
+        pointer_flag_resumes: (!plan.pointer_flag_resumes.is_empty())
+            .then_some(&plan.pointer_flag_resumes),
+        pointer_returns_flags: (!plan.pointer_returns_flags.is_empty())
+            .then_some(&plan.pointer_returns_flags),
         ..Links::default()
     };
     let emit =
         |native, regions: &[&Region], links| emit_linked(r, resolve, plan, native, regions, links);
     let ll = emit(false, &regions, links);
+    if !with_native || plan.wasm {
+        return (ll, None);
+    }
     if let (Some(row), Some(by_pc)) = (plan.registers, by_pc) {
         return (ll, Some(module_tc_body(r, by_pc, resolve, plan, row)));
     }
@@ -5072,7 +5621,7 @@ pub fn module_tc_linked(
     // rep movs and rep stos: the host's own (Op::RepStr's lowering).
     let reps = regions
         .iter()
-        .filter(|r| !r.dos)
+        .filter(|r| !(r.dos || r.real))
         .flat_map(|r| &r.blocks)
         .flat_map(|b| &b.ops)
         .any(|op| matches!(op, Op::RepStr { .. }));
@@ -5112,7 +5661,12 @@ fn emit_linked(
     regions: &[&Region],
     links: Links<'_>,
 ) -> String {
-    let mut enter = plan.entries_of(r);
+    let use_wasm_kept = links.row.map_or(true, |row| row.depth_checked);
+    let mut enter = if use_wasm_kept {
+        plan.entries_of_wasm(r)
+    } else {
+        plan.entries_of(r)
+    };
     let ll = loop {
         let narrow = enter.as_ref().map(|enter| entries::Narrow {
             pc: r.pc,
@@ -5163,6 +5717,7 @@ pub fn tcir_enter_table(
     bodies: &[String],
     iat_table_sym: Option<&str>,
     module: &str,
+    folded: bool,
 ) -> String {
     let mut known: std::collections::HashSet<&str> = (module.lines())
         .filter_map(check::introduced)
@@ -5188,10 +5743,10 @@ pub fn tcir_enter_table(
     }
     out += "], align 4\n";
     out += &body::shared_enter(row);
-    out += &body::shared_via(row, module);
+    out += &body::shared_via(row, module, folded);
     if let Some(iat_sym) = iat_table_sym {
         let combined = format!("{module}\n{out}");
-        out += &body::shared_via_iat(row, iat_sym, &combined);
+        out += &body::shared_via_iat(row, iat_sym, &combined, folded);
     }
     check::module(body::undeclared(module, &out) + &out)
 }
@@ -5203,12 +5758,17 @@ pub fn tcir_enter_only(row: &crate::calls::Row) -> String {
 
 /// Standalone `@tr_via` definition (for JIT execution tests that invoke register-form bodies).
 pub fn tcir_via_only(row: &crate::calls::Row, existing: &str) -> String {
-    body::shared_via(row, existing)
+    body::shared_via(row, existing, false)
+}
+
+/// Standalone `@tr_via` definition with explicit `folded` flag (`Addresses::Folded`).
+pub fn tcir_via_folded(row: &crate::calls::Row, existing: &str, folded: bool) -> String {
+    body::shared_via(row, existing, folded)
 }
 
 /// Standalone `@tr_via_iat` definition (for JIT execution tests verifying direct IAT dispatch).
 pub fn tcir_via_iat_only(row: &crate::calls::Row, iat_table_sym: &str, existing: &str) -> String {
-    body::shared_via_iat(row, iat_table_sym, existing)
+    body::shared_via_iat(row, iat_table_sym, existing, false)
 }
 
 /// Register form for one target, sharing the portable module's resolution and kept entries.
@@ -5231,13 +5791,22 @@ pub fn module_tc_body(
         by_pc: Some(by_pc),
         returns_flags: plan.returns_flags.as_ref(),
         reads_flags: plan.reads_flags.as_ref(),
+        pointer_flag_calls: (!plan.pointer_flag_calls.is_empty())
+            .then_some(&plan.pointer_flag_calls),
+        pointer_flag_resumes: (!plan.pointer_flag_resumes.is_empty())
+            .then_some(&plan.pointer_flag_resumes),
+        pointer_returns_flags: (!plan.pointer_returns_flags.is_empty())
+            .then_some(&plan.pointer_returns_flags),
         words: plan.words.as_ref(),
         frames: plan.frames.as_ref(),
-        writes_direction: plan.direction.contains(&r.pc),
+        writes_direction: plan.direction.contains(&r.pc) || (r.dos && r.writes_df),
         facts: Some(&plan.bodies),
         addresses: plan.addresses,
         ro_ranges: &plan.ro_ranges,
         wasm: plan.wasm,
+        tso: plan.tso,
+        vga_planar: plan.vga_planar,
+        cov_sym: plan.cov_sym.as_deref(),
         ..Links::default()
     };
     emit_linked(r, resolve, plan, row.arch == "x86_64", &[r], links)
@@ -5252,6 +5821,7 @@ fn module_tc_inner(
 ) -> String {
     let sites = links.sites;
     let mut s = String::from(HEADER);
+    cov_decls(&mut s, regions, links.cov_sym);
     let mut decls = Vec::new();
     if regions.iter().any(|r| vec_mask(r) & 0xff != 0) {
         s += "@tcir_xmm_off = external global i64\n";
@@ -5285,24 +5855,35 @@ fn module_tc_inner(
                 dead_returns: links.dead_returns,
                 addresses: links.addresses,
                 wasm: links.wasm,
+                tso: links.tso,
+                tso_mode: links.tso_mode,
+                vga_planar: links.vga_planar,
                 returns_flags: links.returns_flags,
+                cov_sym: links.cov_sym,
                 ..Links::default()
             },
         );
     }
-    if links.row.is_some() {
+    if let Some(row) = links.row {
         for r in regions {
             body::emit_bodies(&mut s, r, resolve, &mut decls, native_sse, links);
+        }
+        if s.contains("@tcir_attn_slow(") {
+            s += &body::attention_helper(row);
+        }
+        if s.contains("@tcir_ret_jump(") {
+            s += &body::ret_jump_helper(row);
         }
         body::declarations(&s, &mut decls);
     }
     for r in regions.iter().filter(|_| links.row.is_none()) {
         // A flat DOS function has its one general entry.
-        let primary = (vec_mask(r) & TC_X87 == 0 && !r.dos)
+        let primary = (vec_mask(r) & TC_X87 == 0 && !(r.dos || r.real))
             .then(|| {
-                primary_entry(r, leaves, links.addresses).or_else(|| {
+                let callee_pop = |t| links.ret_pop(t);
+                primary_entry(r, leaves, links.addresses, &callee_pop).or_else(|| {
                     let sites = sites.filter(|_| r.pc == regions[0].pc)?;
-                    indirect::callback_entry(r, sites, leaves)
+                    indirect::callback_entry(r, sites, leaves, &callee_pop)
                 })
             })
             .flatten();
@@ -5331,6 +5912,9 @@ fn module_tc_inner(
             leaves,
             links,
         );
+    }
+    if links.row.is_none() && s.contains("@tcir_ret_dispatch(") {
+        s += "declare i64 @tcir_ret_dispatch(ptr, i32)\n";
     }
     for d in decls {
         let _ = writeln!(s, "{d}");
@@ -5365,6 +5949,12 @@ fn module_tc_inner(
                 v.join(", ")
             );
         }
+    }
+    if s.contains("@tcir_entry_hook(") {
+        s += "declare i64 @tcir_entry_hook(ptr, i32)\n";
+    }
+    if s.contains("@tcir_ret_flags_trap(") {
+        s += "declare void @tcir_ret_flags_trap(ptr, i32, i32) cold noreturn\n";
     }
     for (name, sig) in [
         (
@@ -5472,11 +6062,17 @@ fn module_tc_inner(
     if s.contains("@llvm.experimental.noalias.scope.decl") {
         s += "declare void @llvm.experimental.noalias.scope.decl(metadata)\n";
     }
+    if s.contains("@llvm.stacksave.p0(") {
+        s += "declare ptr @llvm.stacksave.p0()\n";
+    }
     if s.contains("@tcir_parallel") {
         s += "@tcir_parallel = external hidden global i8\n";
     }
     if s.contains("@tcir_seg_bases") {
         s += "@tcir_seg_bases = external hidden global [8192 x i32]\n";
+    }
+    if s.contains("@tcir_vga_planar_active") {
+        s += "@tcir_vga_planar_active = external hidden global i8\n";
     }
     let limit = s.contains("@tcir_max_depth");
     if limit || (links.row.is_some() && s.contains("!tbaa !9")) {
@@ -5780,8 +6376,13 @@ fn byte_index_loop(r: &Region) -> Option<usize> {
 /// header, hiding constant trip counts and pointer relationships. Keep a
 /// single-entry version for selected loops and direct recursion. Bound
 /// cloning to short functions, leaving large dispatchers alone.
-fn primary_entry(r: &Region, leaves: &[&Region], addresses: Addresses) -> Option<usize> {
-    if r.entries.len() < 2 || r.blocks.len() > 32 {
+fn primary_entry(
+    r: &Region,
+    leaves: &[&Region],
+    addresses: Addresses,
+    callee_pop: &dyn Fn(u32) -> Option<i32>,
+) -> Option<usize> {
+    if r.hooked || r.entries.len() < 2 || r.blocks.len() > 32 {
         return None;
     }
     let mask = vec_mask(r);
@@ -5812,7 +6413,8 @@ fn primary_entry(r: &Region, leaves: &[&Region], addresses: Addresses) -> Option
     if !r.split
         && mask == 0
         && ops <= recursion_limit
-        && recurrence::self_loop(r, entry, leaves).is_some()
+        && !addresses.is_folded()
+        && recurrence::self_loop(r, entry, leaves, callee_pop).is_some()
     {
         return Some(entry);
     }
@@ -5872,7 +6474,7 @@ fn primary_entry(r: &Region, leaves: &[&Region], addresses: Addresses) -> Option
                         && let Op::Const(t) = b.ops[c.exit.pc as usize]
                         && let Some(l) = leaves.iter().find(|l| l.pc == t)
                     {
-                        nested |= short && leaf::guarded(l)
+                        nested |= short && leaf::guarded(l, callee_pop)
                             || ops <= 1024
                                 && leaf::inline_return(l)
                                 && vec_mask(l) == 0
@@ -6017,7 +6619,7 @@ fn direct_entry<'a>(
                 .blocks
                 .iter()
                 .flat_map(|b| &b.ops)
-                .any(|op| matches!(op, Op::Count(_)))
+                .any(|op| matches!(op, Op::Count(_) | Op::Cov { .. }))
     })
 }
 
@@ -6073,25 +6675,31 @@ fn emit_with<'a>(
         .dead_returns
         .is_some_and(|targets| targets.contains(&r.pc))
         || links.carry_returns.contains(&r.pc))
+        && !r.hooked
         && !matches!(mode, EntryMode::OtherEntry);
     let callback_body = sites.is_some_and(|m| m.values().flatten().any(|b| b.pc == r.pc));
+    let callee_pop = |t| links.ret_pop(t);
     // Keep large callback copies out of the cold resume dispatcher.
     let sites = sites.filter(|s| {
         !leaves.iter().any(|l| l.pc == r.pc)
             && (!matches!(mode, EntryMode::OtherEntry)
                 || s.values()
                     .flatten()
-                    .all(|l| leaf::eligible(l) || leaf::guarded(l)))
+                    .all(|l| leaf::eligible(l) || leaf::guarded(l, &callee_pop)))
     });
     // their private registers at that boundary. Use the existing proof
     // for divide-fault reloads on paths leading to these callbacks.
     let guarded_compare = vec_mask(r) == 0
-        && sites.is_some_and(|s| s.values().flatten().any(|l| leaf::guarded_regs(l, leaves)));
+        && sites.is_some_and(|s| {
+            s.values()
+                .flatten()
+                .any(|l| leaf::guarded_regs(l, leaves, &callee_pop))
+        });
     let bodies_form = links.row.is_some();
     let forwarded = if bodies_form {
         Vec::new()
     } else {
-        leaf::forwardable(r, leaves, guarded_compare)
+        leaf::forwardable(r, leaves, guarded_compare, &callee_pop)
     };
     let resumed = if tc.is_some()
         && !bodies_form
@@ -6112,7 +6720,7 @@ fn emit_with<'a>(
     let mut guarded_sites = Vec::new();
     let mut late_call_flags = Vec::new();
     if let Some(sites) = integer_sites {
-        let callbacks = indirect::callback_loops(r, sites, leaves, &forwarded);
+        let callbacks = indirect::callback_loops(r, sites, leaves, &forwarded, &callee_pop);
         private_callbacks = callbacks.private;
         guarded_sites = callbacks.guarded;
         late_call_flags = callbacks.late;
@@ -6150,8 +6758,9 @@ fn emit_with<'a>(
         EntryMode::Values(sig) => Some(sig),
         _ => None,
     };
-    let guarded_regs =
-        !bodies_form && leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_regs(r, leaves);
+    let guarded_regs = !bodies_form
+        && leaves.iter().any(|l| l.pc == r.pc)
+        && leaf::guarded_regs(r, leaves, &callee_pop);
     // A chunk jump is a `musttail` call: only from the function `t_<pc>` itself, whose
     // prototype its siblings share (the last tc arm of `head` below). With a primary entry
     // that function is the primary form; the body for the other entries (`_resume`) keeps
@@ -6174,66 +6783,14 @@ fn emit_with<'a>(
     } else {
         ("ptr %st", "%st")
     };
-    let mut eargs = Vec::new();
-    if bodies_form {
-        if links.facts.is_some_and(|f| f.owner(r.pc)) {
-            if matches!(mode, EntryMode::OtherEntry)
-                || (!links.row.unwrap().mid_apart && !links.wasm_mid_dispatch)
-            {
-                let _ = writeln!(
-                    entry,
-                    "  %activation = call i64 @frame_{:x}(i32 %pc_in, i32 %esp, i32 %ebp)",
-                    r.pc
-                );
-            } else {
-                entry += "  %activation = zext i32 %esp to i64\n";
-            }
-        }
-        eargs.extend(crate::calls::REGS.map(|r| format!("%{r}")));
-        let start = !matches!(mode, EntryMode::OtherEntry) && !r.split;
-        let read = !start || links.reads_flags.is_none_or(|m| m.contains(&r.pc));
-        if read && !links.wasm_mid_dispatch {
-            let _ = writeln!(
-                entry,
-                "  %eflags_p = getelementptr inbounds i8, ptr %st, i64 {S_FLAGS}\n  %eflags = load i32, ptr %eflags_p, align 4, !tbaa !2"
-            );
-        }
-        eargs.push(if read { "%eflags" } else { "0" }.into());
-    }
-    for k in (0..NP as u32).filter(|_| !bodies_form) {
-        if let Some(sig) = values {
-            eargs.push(if sig.inputs & (1 << k) != 0 {
-                format!("%e{k}")
-            } else {
-                "0".into()
-            });
-            continue;
-        }
-        let off = param_off(k);
-        let _ = writeln!(
-            entry,
-            "  %e_p{k} = getelementptr inbounds i8, ptr {regs}, i64 {off}\n  %e{k} = load i32, ptr %e_p{k}, align 4, !tbaa !2"
-        );
-        eargs.push(format!("%e{k}"));
-    }
-    let entry_regs: [String; 8] = std::array::from_fn(|k| eargs[k].clone());
-    let entry_zext_pos = entry.len();
-    for s in 0..r.slots {
-        let _ = writeln!(entry, "  %slot{s} = alloca i32, align 4");
-    }
-    // The spin checks' count (ir::Op::Spin), from 0 at every entry.
-    if r.blocks
-        .iter()
-        .any(|b| b.ops.iter().any(|o| matches!(o, Op::Spin(false))))
-    {
-        let _ = writeln!(
-            entry,
-            "  %spins = alloca i32, align 4\n  store i32 0, ptr %spins, align 4"
-        );
-    }
+    let hook_entry = r.hooked
+        && tc.is_some()
+        && values.is_none()
+        && (!matches!(mode, EntryMode::OtherEntry)
+            || (bodies_form && !links.row.unwrap().mid_apart && !links.internal_mid));
     let vmask = if tc.is_some() { vec_mask(r) } else { 0 };
     let vectors = vmask & (TC_MM | 0xff) != 0;
-    let integer_leaf = tc.is_some() && vmask == 0 && !r.dos && leaf::eligible(r);
+    let integer_leaf = tc.is_some() && vmask == 0 && !(r.dos || r.real) && leaf::eligible(r);
     let big_switch = tc.is_some()
         && !r.split
         && !matches!(mode, EntryMode::OtherEntry)
@@ -6248,54 +6805,272 @@ fn emit_with<'a>(
         });
     let local_fcc = tc.is_some()
         && !bodies_form
-        && !r.dos
+        && !(r.dos || r.real)
         && vmask & TC_X87 != 0
         && r.blocks
             .iter()
             .flat_map(|b| &b.ops)
             .any(|op| matches!(op, Op::LoadState(S_FCC) | Op::StoreState(S_FCC, _)));
-    if vmask != 0 {
-        if vmask & TC_MM != 0 {
-            let _ = writeln!(entry, "  %vs = alloca [64 x i8], align 16");
+    let need_topb = vmask & TC_X87 != 0
+        && r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+            predicate::conversion(op)
+                || matches!(
+                    op,
+                    Op::LoadState(S_FCC | S_FCW)
+                        | Op::StoreState(S_FCC | S_FCW, _)
+                        | Op::FpuImage(..)
+                )
+        });
+    let mut eargs = Vec::new();
+    let entry_label: &str;
+    let entry_regs: [String; 8];
+    let entry_zext_pos: usize;
+    if hook_entry {
+        entry_label = "hook_cont";
+        // Keep all static allocas in the LLVM `entry:` block before branching on the hook.
+        for s in 0..r.slots {
+            let _ = writeln!(entry, "  %slot{s} = alloca i32, align 4");
         }
-        if vmask & TC_X87 != 0 {
-            let _ = writeln!(
-                entry,
-                "  %vst = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_ST}"
-            );
-        }
-        if vmask & 0xff != 0 {
-            let _ = writeln!(entry, "  %vx = alloca [128 x i8], align 16");
-            let _ = writeln!(
-                entry,
-                "  %xmmo = load i64, ptr @tcir_xmm_off, align 8\n  %xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"
-            );
-        }
-        if vmask & TC_X87 != 0
-            && r.blocks.iter().flat_map(|b| &b.ops).any(|op| {
-                predicate::conversion(op)
-                    || matches!(
-                        op,
-                        Op::LoadState(S_FCC | S_FCW)
-                            | Op::StoreState(S_FCC | S_FCW, _)
-                            | Op::FpuImage(..)
-                    )
-            })
+        if r.blocks
+            .iter()
+            .any(|b| b.ops.iter().any(|o| matches!(o, Op::Spin(false))))
         {
             let _ = writeln!(
                 entry,
-                "  %topb = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_TOP}\n  %fccb = getelementptr inbounds ptr, ptr %topb, i32 1"
+                "  %spins = alloca i32, align 4\n  store i32 0, ptr %spins, align 4"
             );
-            if local_fcc {
-                let _ = writeln!(
-                    entry,
-                    "  %fcc = alloca i16, align 2\n  %fcc_in = load i16, ptr %fccb, align 2, !tbaa !2\n  store i16 %fcc_in, ptr %fcc, align 2"
-                );
+        }
+        if vmask != 0 {
+            if vmask & TC_MM != 0 {
+                let _ = writeln!(entry, "  %vs = alloca [64 x i8], align 16");
+            }
+            if vmask & 0xff != 0 {
+                let _ = writeln!(entry, "  %vx = alloca [128 x i8], align 16");
+            }
+            if need_topb && local_fcc {
+                let _ = writeln!(entry, "  %fcc = alloca i16, align 2");
+            }
+            if depths.is_some() {
+                for k in 0..8 {
+                    let _ = writeln!(entry, "  %f{k} = alloca double, align 8");
+                }
             }
         }
-        if depths.is_some() {
-            for k in 0..8 {
-                let _ = writeln!(entry, "  %f{k} = alloca double, align 8");
+        if bodies_form {
+            let row = links.row.unwrap();
+            let shared_mid = !row.mid_apart;
+            if shared_mid {
+                let _ = writeln!(
+                    entry,
+                    "  %at_start = icmp eq i32 %pc_in, {}\n  br i1 %at_start, label %hook_chk, label %hook_cont, !prof !5\nhook_chk:",
+                    r.pc as i32
+                );
+            }
+            for (k, reg) in crate::calls::REGS.iter().enumerate() {
+                let off = param_off(k as u32);
+                let _ = writeln!(
+                    entry,
+                    "  %hp{k} = getelementptr inbounds i8, ptr %st, i64 {off}\n  store i32 %{reg}, ptr %hp{k}, align 4, !tbaa !2"
+                );
+            }
+            let _ = writeln!(
+                entry,
+                "  %hook_w = call i64 @tcir_entry_hook(ptr %st, i32 {})",
+                r.pc as i32
+            );
+            let mut hook_regs: [String; 8] = std::array::from_fn(|k| format!("%hr{k}"));
+            for (k, hr) in hook_regs.iter().enumerate() {
+                let off = param_off(k as u32);
+                let _ = writeln!(
+                    entry,
+                    "  %hrp{k} = getelementptr inbounds i8, ptr %st, i64 {off}\n  {hr} = load i32, ptr %hrp{k}, align 4, !tbaa !2"
+                );
+            }
+            let _ = writeln!(
+                entry,
+                "  %hook_hit = icmp slt i64 %hook_w, 0\n  br i1 %hook_hit, label %hook_ret, label %hook_cont\nhook_ret:\n  %hook_u = and i64 %hook_w, 9223372036854775807"
+            );
+            let out_word = if r.split {
+                "%hook_u"
+            } else {
+                let _ = writeln!(
+                    entry,
+                    "  %hook_ez = zext i32 %entry_ret to i64\n  %hook_ok = icmp eq i64 %hook_u, %hook_ez\n  %hook_z0 = icmp eq i64 %hook_u, 0\n  %hook_nz = select i1 %hook_z0, i64 {}, i64 %hook_u\n  %hook_out = select i1 %hook_ok, i64 0, i64 %hook_nz",
+                    u64::from(EXIT_JUMP) << 32
+                );
+                "%hook_out"
+            };
+            let ret_args = crate::calls::Args {
+                regs: hook_regs.each_ref().map(String::as_str),
+                st: "%st",
+                mem: "%mem",
+                pc: "0",
+            };
+            entry += &row.ret_word("hookout", &ret_args, out_word, "poison");
+            entry += "hook_cont:\n";
+            if shared_mid {
+                for (k, reg) in crate::calls::REGS.iter().enumerate() {
+                    let _ = writeln!(
+                        entry,
+                        "  %he{k} = phi i32 [ %{reg}, %entry ], [ %hr{k}, %hook_chk ]"
+                    );
+                    hook_regs[k] = format!("%he{k}");
+                }
+            }
+            if links.facts.is_some_and(|f| f.owner(r.pc)) {
+                if shared_mid {
+                    let _ = writeln!(
+                        entry,
+                        "  %activation = call i64 @frame_{:x}(i32 %pc_in, i32 {}, i32 {})",
+                        r.pc, hook_regs[6], hook_regs[7]
+                    );
+                } else {
+                    let _ = writeln!(entry, "  %activation = zext i32 {} to i64", hook_regs[6]);
+                }
+            }
+            eargs.extend(hook_regs.iter().cloned());
+            let _ = writeln!(
+                entry,
+                "  %eflags_p = getelementptr inbounds i8, ptr %st, i64 {S_FLAGS}\n  %eflags = load i32, ptr %eflags_p, align 4, !tbaa !2"
+            );
+            eargs.push("%eflags".into());
+            entry_regs = hook_regs;
+        } else {
+            let _ = writeln!(
+                entry,
+                "  %hook_at = icmp eq i32 %pc_in, {}\n  br i1 %hook_at, label %hook_chk, label %hook_cont, !prof !5\nhook_chk:\n  %hook_w = call i64 @tcir_entry_hook(ptr %st, i32 {})\n  %hook_hit = icmp slt i64 %hook_w, 0\n  br i1 %hook_hit, label %hook_ret, label %hook_cont\nhook_ret:\n  %hook_u = and i64 %hook_w, 9223372036854775807\n  %hook_k = lshr i64 %hook_u, 32\n  %hook_j = icmp eq i64 %hook_k, {EXIT_JUMP}\n  %hook_b = and i64 %hook_u, 4294967295\n  %hook_up = or i64 %hook_b, {}\n  %hook_r = select i1 %hook_j, i64 %hook_up, i64 %hook_u\n  ret i64 %hook_r\nhook_cont:",
+                r.pc as i32,
+                r.pc as i32,
+                u64::from(EXIT_UNWIND) << 32
+            );
+            for k in 0..NP as u32 {
+                let off = param_off(k);
+                let _ = writeln!(
+                    entry,
+                    "  %e_p{k} = getelementptr inbounds i8, ptr {regs}, i64 {off}\n  %e{k} = load i32, ptr %e_p{k}, align 4, !tbaa !2"
+                );
+                eargs.push(format!("%e{k}"));
+            }
+            entry_regs = std::array::from_fn(|k| eargs[k].clone());
+        }
+        entry_zext_pos = entry.len();
+        if vmask != 0 {
+            if vmask & TC_X87 != 0 {
+                let _ = writeln!(
+                    entry,
+                    "  %vst = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_ST}"
+                );
+            }
+            if vmask & 0xff != 0 {
+                let _ = writeln!(
+                    entry,
+                    "  %xmmo = load i64, ptr @tcir_xmm_off, align 8\n  %xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"
+                );
+            }
+            if need_topb {
+                let _ = writeln!(
+                    entry,
+                    "  %topb = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_TOP}\n  %fccb = getelementptr inbounds ptr, ptr %topb, i32 1"
+                );
+                if local_fcc {
+                    let _ = writeln!(
+                        entry,
+                        "  %fcc_in = load i16, ptr %fccb, align 2, !tbaa !2\n  store i16 %fcc_in, ptr %fcc, align 2"
+                    );
+                }
+            }
+        }
+    } else {
+        entry_label = "entry";
+        if bodies_form {
+            if links.facts.is_some_and(|f| f.owner(r.pc)) {
+                if matches!(mode, EntryMode::OtherEntry)
+                    || (!links.row.unwrap().mid_apart && !links.wasm_mid_dispatch)
+                {
+                    let _ = writeln!(
+                        entry,
+                        "  %activation = call i64 @frame_{:x}(i32 %pc_in, i32 %esp, i32 %ebp)",
+                        r.pc
+                    );
+                } else {
+                    entry += "  %activation = zext i32 %esp to i64\n";
+                }
+            }
+            eargs.extend(crate::calls::REGS.map(|r| format!("%{r}")));
+            let start = !matches!(mode, EntryMode::OtherEntry) && !r.split;
+            let read = !start || links.reads_flags.is_none_or(|m| m.contains(&r.pc));
+            if read && !links.wasm_mid_dispatch {
+                let _ = writeln!(
+                    entry,
+                    "  %eflags_p = getelementptr inbounds i8, ptr %st, i64 {S_FLAGS}\n  %eflags = load i32, ptr %eflags_p, align 4, !tbaa !2"
+                );
+            }
+            eargs.push(if read { "%eflags" } else { "0" }.into());
+        }
+        for k in (0..NP as u32).filter(|_| !bodies_form) {
+            if let Some(sig) = values {
+                eargs.push(if sig.inputs & (1 << k) != 0 {
+                    format!("%e{k}")
+                } else {
+                    "0".into()
+                });
+                continue;
+            }
+            let off = param_off(k);
+            let _ = writeln!(
+                entry,
+                "  %e_p{k} = getelementptr inbounds i8, ptr {regs}, i64 {off}\n  %e{k} = load i32, ptr %e_p{k}, align 4, !tbaa !2"
+            );
+            eargs.push(format!("%e{k}"));
+        }
+        entry_regs = std::array::from_fn(|k| eargs[k].clone());
+        entry_zext_pos = entry.len();
+        for s in 0..r.slots {
+            let _ = writeln!(entry, "  %slot{s} = alloca i32, align 4");
+        }
+        // The spin checks' count (ir::Op::Spin), from 0 at every entry.
+        if r.blocks
+            .iter()
+            .any(|b| b.ops.iter().any(|o| matches!(o, Op::Spin(false))))
+        {
+            let _ = writeln!(
+                entry,
+                "  %spins = alloca i32, align 4\n  store i32 0, ptr %spins, align 4"
+            );
+        }
+        if vmask != 0 {
+            if vmask & TC_MM != 0 {
+                let _ = writeln!(entry, "  %vs = alloca [64 x i8], align 16");
+            }
+            if vmask & TC_X87 != 0 {
+                let _ = writeln!(
+                    entry,
+                    "  %vst = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_ST}"
+                );
+            }
+            if vmask & 0xff != 0 {
+                let _ = writeln!(entry, "  %vx = alloca [128 x i8], align 16");
+                let _ = writeln!(
+                    entry,
+                    "  %xmmo = load i64, ptr @tcir_xmm_off, align 8\n  %xmmb = getelementptr inbounds i8, ptr %st, i64 %xmmo"
+                );
+            }
+            if need_topb {
+                let _ = writeln!(
+                    entry,
+                    "  %topb = getelementptr inbounds i8, ptr %st, i64 {TC_FPU_TOP}\n  %fccb = getelementptr inbounds ptr, ptr %topb, i32 1"
+                );
+                if local_fcc {
+                    let _ = writeln!(
+                        entry,
+                        "  %fcc = alloca i16, align 2\n  %fcc_in = load i16, ptr %fccb, align 2, !tbaa !2\n  store i16 %fcc_in, ptr %fcc, align 2"
+                    );
+                }
+            }
+            if depths.is_some() {
+                for k in 0..8 {
+                    let _ = writeln!(entry, "  %f{k} = alloca double, align 8");
+                }
             }
         }
     }
@@ -6354,7 +7129,7 @@ fn emit_with<'a>(
             }
             "start"
         } else {
-            "entry"
+            entry_label
         };
         exchange(&mut entry, depth_at(r.pc).unwrap_or(0), true, "take");
         entered.push((entry.len(), b as usize));
@@ -6370,11 +7145,17 @@ fn emit_with<'a>(
             "  %primary = icmp eq i32 %pc_in, {}\n  br i1 %primary, label %b{b}, label %other, !prof !5\nother:\n  %ret = tail call i64 @t_{:x}_resume({params}, ptr %mem, i32 %pc_in)\n  ret i64 %ret",
             r.pc as i32, r.pc
         );
-        incoming.entry(b).or_default().push(("entry".into(), eargs));
+        incoming
+            .entry(b)
+            .or_default()
+            .push((entry_label.into(), eargs));
     } else if r.entries.is_empty() {
         entered.push((entry.len(), 0));
         let _ = writeln!(entry, "  br label %b0");
-        incoming.entry(0).or_default().push(("entry".into(), eargs));
+        incoming
+            .entry(0)
+            .or_default()
+            .push((entry_label.into(), eargs));
     } else {
         // A large jump table otherwise needs two dispatches on every
         // ordinary call: a sparse search for the initial guest PC, then
@@ -6394,11 +7175,11 @@ fn emit_with<'a>(
             incoming
                 .entry(0)
                 .or_default()
-                .push(("entry".into(), eargs.clone()));
+                .push((entry_label.into(), eargs.clone()));
             entries = &entries[1..];
             "resume"
         } else {
-            "entry"
+            entry_label
         };
         // With their places in the whole list.
         let entries: Vec<(usize, u32, B)> = match narrow {
@@ -6412,7 +7193,10 @@ fn emit_with<'a>(
         let cases: Vec<String> = entries
             .iter()
             .map(|&(_, pc, b)| {
-                let prefix = if vectors || depth_at(pc).unwrap_or(0) > 0 {
+                let ptr_resume = links
+                    .pointer_flag_resumes
+                    .is_some_and(|m| m.contains_key(&pc));
+                let prefix = if ptr_resume || vectors || depth_at(pc).unwrap_or(0) > 0 {
                     "take"
                 } else {
                     "b"
@@ -6447,11 +7231,26 @@ fn emit_with<'a>(
         for &(_, pc, b) in &entries {
             let mut dispatch = dispatch.to_owned();
             let d = depth_at(pc).unwrap_or(0);
-            if vectors || d > 0 {
+            let call_at = links.pointer_flag_resumes.and_then(|m| m.get(&pc)).copied();
+            if call_at.is_some() || vectors || d > 0 {
                 dispatch = format!("take{b}");
                 let _ = writeln!(entry, "{dispatch}:");
-                exchange(&mut entry, d, true, &dispatch);
-                entered.push((entry.len(), b as usize));
+                if let Some(call_at) = call_at {
+                    let ok = format!("take{b}_rfok");
+                    let bad = format!("take{b}_rfbad");
+                    let esp = &eargs[6];
+                    let off = runtime::exit_kind::RET_FLAGS_ESP_OFF;
+                    let _ = writeln!(
+                        entry,
+                        "  %{dispatch}_rfp = getelementptr i8, ptr %st, i64 {off}\n  %{dispatch}_rfv = load i32, ptr %{dispatch}_rfp, align 4, !tbaa !2\n  %{dispatch}_rfeq = icmp eq i32 %{dispatch}_rfv, {esp}\n  br i1 %{dispatch}_rfeq, label %{ok}, label %{bad}, !prof !5\n{bad}:\n  call void @tcir_ret_flags_trap(ptr %st, i32 {}, i32 {esp})\n  unreachable\n{ok}:",
+                        call_at as i32
+                    );
+                    dispatch = ok;
+                }
+                if vectors || d > 0 {
+                    exchange(&mut entry, d, true, &dispatch);
+                    entered.push((entry.len(), b as usize));
+                }
                 let _ = writeln!(entry, "  br label %b{b}");
             }
             incoming
@@ -6480,9 +7279,21 @@ fn emit_with<'a>(
             );
         }
     }
+    let vga_planar = links.vga_planar && r.dos;
     // A recursive call folded into a loop enters the function without flags: never one that
     // reads its caller's.
-    let folds = !r.split && !bodies_form && links.reads_flags.is_none_or(|m| !m.contains(&r.pc));
+    let has_cov = r
+        .blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .any(|op| matches!(op, Op::Cov { .. }));
+    let folds = !vga_planar
+        && !has_cov
+        && !r.split
+        && !r.hooked
+        && !bodies_form
+        && !links.addresses.is_folded()
+        && links.reads_flags.is_none_or(|m| !m.contains(&r.pc));
     let (recurrence, tail) = match mode {
         EntryMode::Primary(entry) if folds => {
             let plans = (recurrence::plan(r, entry), recurrence::tail(r, entry));
@@ -6504,7 +7315,7 @@ fn emit_with<'a>(
                 && recurrence.is_none()
                 && links.by_pc.is_some_and(|m| m.contains_key(&r.pc)) =>
         {
-            recurrence::self_loop(r, i, leaves)
+            recurrence::self_loop(r, i, leaves, &callee_pop)
                 .filter(|_| tc.and_then(|resolve| resolve(r.pc)) == Some(format!("tcc_{:x}", r.pc)))
         }
         _ => None,
@@ -6558,7 +7369,7 @@ fn emit_with<'a>(
     };
     let repeated_divisor = native_sse.then(|| division::repeated_divisor(r)).flatten();
     let lookup_loop = match mode {
-        EntryMode::Primary(entry) if vmask == 0 => ranges::lookup_loop(r, entry),
+        EntryMode::Primary(entry) if vmask == 0 && !vga_planar => ranges::lookup_loop(r, entry),
         _ => None,
     };
     // A primary integer lookup can contain several already-unrolled
@@ -6566,6 +7377,7 @@ fn emit_with<'a>(
     let byte_latch = match mode {
         EntryMode::Primary(_)
             if vmask == 0
+                && !vga_planar
                 && !guarded_regs
                 && !borrowed_check
                 && !r.split
@@ -6578,14 +7390,16 @@ fn emit_with<'a>(
         _ => None,
     };
     let byte_bases = lookup_loop
-        .filter(|_| !guarded_regs && !borrowed_check)
+        .filter(|_| !guarded_regs && !borrowed_check && !vga_planar && !links.addresses.is_folded())
         .and_then(|edge| ranges::ByteBases::find(r, edge));
     let move_loop = match mode {
-        EntryMode::Primary(_) if vmask == 0 => conditional_move_loop(r),
+        EntryMode::Primary(_) if vmask == 0 && !vga_planar => conditional_move_loop(r),
         _ => None,
     };
     let exchange = match mode {
-        EntryMode::Primary(entry) if vmask == 0 && self_loop.is_none() => {
+        EntryMode::Primary(entry)
+            if vmask == 0 && self_loop.is_none() && !vga_planar && !has_cov =>
+        {
             reduce::Exchange::find(r, entry)
         }
         _ => None,
@@ -6610,7 +7424,8 @@ fn emit_with<'a>(
             };
             let guarded = !bodies_form
                 && (callback_body
-                    || leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_body(r, true));
+                    || leaves.iter().any(|l| l.pc == r.pc)
+                        && leaf::guarded_body(r, true, &callee_pop));
             c.cont.is_some()
                 && !guarded
                 && match leaves.iter().find(|l| l.pc == pc) {
@@ -6634,15 +7449,30 @@ fn emit_with<'a>(
         }
     }
     let mut link_slots = Vec::new();
-    let predict = tc.is_some() && vmask == 0 && matches!(mode, EntryMode::Normal);
+    let predict = tc.is_some() && vmask == 0 && !vga_planar && matches!(mode, EntryMode::Normal);
     let live = if bodies_form {
         body::reachable(r, incoming.keys().copied().chain(copies..r.blocks.len()))
     } else {
         vec![true; r.blocks.len()]
     };
+    let polled = if let Some(row) = links.row {
+        body::poll_blocks(
+            r,
+            links.by_pc,
+            links.facts,
+            links.predicted,
+            links.iat_calls,
+            row,
+            matches!(mode, EntryMode::OtherEntry),
+        )
+    } else {
+        std::collections::BTreeSet::new()
+    };
     let preserve_blocks: Vec<bool> = (0..r.blocks.len())
         .map(|bi| {
-            tc.is_some()
+            !vga_planar
+                && !has_cov
+                && tc.is_some()
                 && (reduce::fill(&r.blocks[bi], bi as B).is_some()
                     || reduce::descending(&r.blocks[bi], bi as B).is_some())
         })
@@ -6715,19 +7545,23 @@ fn emit_with<'a>(
         }
     }
     let caller_saved_abi = links.row.is_some_and(|row| row.arch != "wasm32");
-    let frame = (links.frames.and_then(|f| f.get(&r.pc))).map(|f| {
-        frame::Words::new(
-            f,
-            r,
-            matches!(mode, EntryMode::OtherEntry),
-            bodies_form,
-            caller_saved_abi,
-            &live,
-            &preserve_blocks,
-            &skip_ops,
-            &guard_edges,
-        )
-    });
+    let frame = (!vga_planar && !r.hooked)
+        .then(|| links.frames.and_then(|f| f.get(&r.pc)))
+        .flatten()
+        .map(|f| {
+            frame::Words::new(
+                f,
+                r,
+                matches!(mode, EntryMode::OtherEntry),
+                bodies_form,
+                caller_saved_abi,
+                &live,
+                &preserve_blocks,
+                &skip_ops,
+                &guard_edges,
+                &polled,
+            )
+        });
     let enable_zext_phis = tc.is_some()
         && links.row.is_none_or(|row| row.arch != "wasm32")
         && values.is_none()
@@ -6742,8 +7576,9 @@ fn emit_with<'a>(
             links.addresses,
             enable_zext_phis,
             incoming.keys().copied(),
-            need_entry_esp,
+            need_entry_esp && !links.addresses.is_folded(),
             &loop_bases.zext_indices,
+            &polled,
         )
     } else {
         ranges::ZextPlan::empty(r.blocks.len())
@@ -6777,6 +7612,39 @@ fn emit_with<'a>(
         }
     }
     let mut leave_spills: body::SpillGroups = Vec::new();
+    let fallback_facts = body::FallbackFacts::default();
+    let separate_mid = matches!(mode, EntryMode::OtherEntry)
+        && (links.row.is_none_or(|row| row.mid_apart) || links.internal_mid);
+    let intra_ret_blocks =
+        if tc.is_some() && !r.split && !r.real && values.is_none() && !separate_mid {
+            body::intra_frame_ret_blocks_with(r, &callee_pop)
+        } else {
+            vec![false; r.blocks.len()]
+        };
+    let fn_returns_flags = r.hooked
+        || guarded_regs
+        || values.is_some()
+        || links.returns_flags.is_none_or(|m| m.contains(&r.pc));
+    let has_ret_wild_flags = !bodies_form
+        && tc.is_some()
+        && !r.split
+        && !r.real
+        && values.is_none()
+        && !fn_returns_flags
+        && r.drop_ret_flags
+        && r.blocks.iter().any(|b| {
+            matches!(
+                b.ops.last(),
+                Some(Op::Br(Target::Out(x))) if x.kind == EXIT_RET && x.flags != 0
+            )
+        });
+    if !bodies_form && (intra_ret_blocks.iter().any(|&b| b) || has_ret_wild_flags) {
+        // H284 / H366: snapshot `[entry_esp]` at entry for portable `pc != %entry_ret` checks.
+        let mut er = String::new();
+        let p = body::emit_mem_ptr(&mut er, "%e6", "%er_", links.addresses.is_folded());
+        let _ = writeln!(er, "  %entry_ret = load i32, ptr {p}, align 1, !tbaa !4");
+        entry.insert_str(entry_zext_pos, &er);
+    }
     for bi in 0..r.blocks.len() {
         if !live[bi] {
             bodies.push((String::new(), Vec::new()));
@@ -6799,13 +7667,13 @@ fn emit_with<'a>(
             && ops
                 .iter()
                 .any(|op| matches!(op, Op::Packed { wide: true, op, .. } if !op.is_mask()))
-            && !ops
-                .iter()
-                .any(|op| op.is_helper() || matches!(op, Op::Call(_) | Op::Spin(_)));
+            && !ops.iter().any(|op| {
+                op.is_helper() || matches!(op, Op::Call(_) | Op::Spin(_) | Op::Cov { .. })
+            });
         // A periodic handoff looks costly to LLVM, even in an otherwise
         // register-only loop. Pair iterations to expose short recurrences.
         // Each original handoff test still runs at its original position.
-        let unroll_spin = tc.is_some() && reduce::register_spin(ops);
+        let unroll_spin = tc.is_some() && !has_cov && reduce::register_spin(ops);
         // Extra return blocks have a synthetic predecessor. Commit
         // every register there and let LLVM remove redundant stores.
         let write = writes
@@ -6816,7 +7684,7 @@ fn emit_with<'a>(
                 pending: u32::MAX,
                 resumed: 0,
             });
-        let apart = if links.addresses == Addresses::Wrapping || links.row.is_some() {
+        let apart = if !links.addresses.is_flat() || links.row.is_some() {
             ranges::Apart::default()
         } else {
             ranges::neighbours_apart(&r.blocks[bi])
@@ -6828,10 +7696,14 @@ fn emit_with<'a>(
             links.addresses,
             &apart,
             zext_plan.phis[bi],
-            need_entry_esp && zext_plan.entry_mask & (1 << P_ESP) != 0,
+            need_entry_esp
+                && !links.addresses.is_folded()
+                && zext_plan.entry_mask & (1 << P_ESP) != 0,
         );
         let mut lx = Lx {
             wasm: links.wasm,
+            vga_planar,
+            cov_sym: links.cov_sym.unwrap_or("tcir_cov"),
             depths,
             depth: depth_at(r.blocks[bi].pc),
             bad_depth: false,
@@ -6861,17 +7733,26 @@ fn emit_with<'a>(
             dead_returns: links.dead_returns,
             carry_returns: links.carry_returns,
             // A private register frame and a returned value are the caller's to interpret.
-            returns_flags: guarded_regs
+            returns_flags: r.hooked
+                || guarded_regs
                 || values.is_some()
                 || links.returns_flags.is_none_or(|m| m.contains(&r.pc)),
+            pointer_returns_flags: links
+                .pointer_returns_flags
+                .is_some_and(|m| m.contains(&r.pc)),
+            pointer_flag_calls: links.pointer_flag_calls,
             row: links.row,
             reads_flags: links.reads_flags,
-            writes_direction: links.writes_direction,
+            writes_direction: links.writes_direction || (r.dos && r.writes_df),
             flag_returns: links.returns_flags,
             mid: matches!(mode, EntryMode::OtherEntry),
             internal_mid: links.internal_mid,
+            intra_ret: intra_ret_blocks[bi],
+            ret_pops: links.ret_pops,
             leave_spills: &mut leave_spills,
             facts: links.facts,
+            fallback_facts: &fallback_facts,
+            narrow: links.narrow,
             guarded_return,
             forward_callbacks: private_callbacks.get(bi).is_some_and(Option::is_some)
                 || guarded_sites.get(bi) == Some(&true),
@@ -6897,6 +7778,7 @@ fn emit_with<'a>(
             tail,
             self_loop,
             div_merges: &mut div_merges,
+            polled: &polled,
             linear_bases: 0,
             addresses: links.addresses,
             ro_ranges: links.ro_ranges,
@@ -6926,17 +7808,23 @@ fn emit_with<'a>(
             fast: 0..0,
             fast_suffix: None,
             preserve_accesses: preserve_blocks[bi],
+            tso_mode: links.tso_mode,
+            tso_suffix: links.tso_suffix,
         };
-        if byte_latch == Some(bi)
-            || (matches!(mode, EntryMode::Primary(i) if i == bi)
-                && r.blocks.len() == 2
-                && lx.vmask == 0
-                && lx.tail.is_none()
-                && recurrence.is_none()
-                // A wrap can resume the multi-entry copy only at native
-                // depth. It cannot abandon pending local continuations.
-                && self_loop.is_none()
-                && ranges::stack_frame(&r.blocks[bi]))
+        if polled.contains(&bi) {
+            lx.emit_attention_poll(bi);
+        }
+        if !r.real
+            && (byte_latch == Some(bi)
+                || (matches!(mode, EntryMode::Primary(i) if i == bi)
+                    && r.blocks.len() == 2
+                    && lx.vmask == 0
+                    && lx.tail.is_none()
+                    && recurrence.is_none()
+                    // A wrap can resume the multi-entry copy only at native
+                    // depth. It cannot abandon pending local continuations.
+                    && self_loop.is_none()
+                    && ranges::stack_frame(&r.blocks[bi])))
         {
             lx.check_displacements();
         }
@@ -6951,14 +7839,16 @@ fn emit_with<'a>(
                 lx.ops(ops.len() - 1..ops.len());
             }
             EntryMode::Normal
-                if lx.vmask == 0 && links.caller.and_then(|c| lx.product_loop(c)).is_some() => {}
-            _ if lx.target_table().is_some() => {}
+                if !r.real
+                    && lx.vmask == 0
+                    && links.caller.and_then(|c| lx.product_loop(c)).is_some() => {}
+            _ if !r.real && lx.target_table().is_some() => {}
             _ => {
                 if tc.is_some() && lx.vmask & 0xff != 0 && lx.body.is_empty() {
                     lx.copy_vector_prefix(ops);
                 }
                 if lx.vmask == 0
-                    && !r.dos
+                    && !(r.dos || r.real)
                     && let Some((first, c)) = lx.flag_suffix(ops)
                 {
                     lx.ops(0..first);
@@ -7029,6 +7919,15 @@ fn emit_with<'a>(
                 }
                 // Bodies are externally linked within the generated image.
                 // Direct calls need no indirection through the GOT.
+                _ if links.tso_suffix.is_some() => (
+                    format!("{}_{}", body::symbol(r.pc), links.tso_suffix.unwrap()),
+                    "internal ",
+                    if links.tso_suffix == Some("tso") {
+                        " noinline"
+                    } else {
+                        ""
+                    },
+                ),
                 _ => (body::symbol(r.pc), "dso_local ", ""),
             };
             row.define_as(&name, linkage, more).trim_end().to_string()
@@ -7078,12 +7977,9 @@ fn emit_with<'a>(
         "a chunk that jumps to its siblings isn't the plain function: {head}"
     );
     let mut extra_blocks = match (links.row, frame.as_ref().and_then(|f| f.promote.as_ref())) {
-        (Some(row), Some(p)) if !leave_spills.is_empty() => body::emit_spill_blocks(
-            row,
-            &p.slots,
-            links.addresses == Addresses::Flat,
-            &leave_spills,
-        ),
+        (Some(row), Some(p)) if !leave_spills.is_empty() => {
+            body::emit_spill_blocks(row, &p.slots, links.addresses, &leave_spills)
+        }
         _ => Vec::new(),
     };
     let mut texts: Vec<&mut String> = bodies
@@ -7091,11 +7987,18 @@ fn emit_with<'a>(
         .map(|(body, _)| body)
         .chain(extra_blocks.iter_mut())
         .collect();
-    body::prepend_entry_ret(links.row, r.pc, &mut entry, &texts);
+    body::prepend_entry_ret(links.row, r.pc, links.addresses, &mut entry, &texts);
     body::thread_state(links.row, &mut entry, &mut texts);
     let _ = writeln!(out, "{head}\nentry:");
     if let Some(p) = frame.as_ref().and_then(|f| f.promote.as_ref()) {
         *out += &p.allocas();
+    }
+    if links.tso_mode == tso::TsoMode::Dynamic {
+        let load = shared_load(Shared::Parallel, links.wasm);
+        let _ = writeln!(
+            out,
+            "  %tso_flag = alloca i1, align 1\n  %tso_p0 = {load}\n  %tso_v0 = icmp ne i8 %tso_p0, 0\n  store i1 %tso_v0, ptr %tso_flag, align 1"
+        );
     }
     if f32_plan.as_ref().is_some_and(X87F32Plan::any_narrow) {
         for k in 0..8 {
@@ -7117,20 +8020,25 @@ fn emit_with<'a>(
     let _ = writeln!(out, "{entry}");
     for (bi, (body, cold_flags)) in bodies.iter().enumerate().filter(|(bi, _)| live[*bi]) {
         let _ = writeln!(out, "b{bi}:");
+        let is_polled = polled.contains(&bi);
         let inc = incoming.get(&bi).map_or(&[][..], |v| &v[..]);
-        let wide = tc.and_then(|_| reduce::WideSum::find(&r.blocks[bi].ops, bi, inc));
+        let wide = (!is_polled && !vga_planar && !has_cov)
+            .then(|| tc.and_then(|_| reduce::WideSum::find(&r.blocks[bi].ops, bi, inc)))
+            .flatten();
         let mut truncs = Vec::new();
         for k in 0..NP {
             if wide.as_ref().is_some_and(|w| w.replaces(k)) {
                 continue;
             }
-            if k == P_FLAGS as usize
+            if !is_polled
+                && k == P_FLAGS as usize
                 && let Some(plan) = late.get(&bi)
             {
-                plan.emit(out, bi, inc, cold_flags.is_empty());
+                plan.emit_phis(out, bi, inc);
                 continue;
             }
-            if k == P_FLAGS as usize
+            if !is_polled
+                && k == P_FLAGS as usize
                 && wide.is_none()
                 && inc.len() > 1
                 && !grow_flags.is_empty()
@@ -7138,15 +8046,20 @@ fn emit_with<'a>(
             {
                 continue;
             }
+            let pname = if is_polled {
+                format!("%b{bi}_pin{k}")
+            } else {
+                format!("%b{bi}_p{k}")
+            };
             if inc.is_empty() {
                 // Unreachable block: its parameters are undefined.
-                let _ = writeln!(out, "  %b{bi}_p{k} = add i32 0, 0");
-                if k < 8 && zext_plan.phis[bi] & (1 << k) != 0 {
+                let _ = writeln!(out, "  {pname} = add i32 0, 0");
+                if !is_polled && k < 8 && zext_plan.phis[bi] & (1 << k) != 0 {
                     let _ = writeln!(out, "  %b{bi}_p{k}z = add i64 0, 0");
                 }
                 continue;
             }
-            if k < 8 && zext_plan.phis[bi] & (1 << k) != 0 {
+            if !is_polled && k < 8 && zext_plan.phis[bi] & (1 << k) != 0 {
                 let inc_z = &incoming_z[&bi];
                 let list: Vec<String> = inc_z
                     .iter()
@@ -7160,22 +8073,28 @@ fn emit_with<'a>(
                 .iter()
                 .map(|(l, a)| format!("[ {}, %{l} ]", a[k]))
                 .collect();
-            let _ = writeln!(out, "  %b{bi}_p{k} = phi i32 {}", list.join(", "));
-        }
-        for k in truncs {
-            let _ = writeln!(out, "  %b{bi}_p{k} = trunc i64 %b{bi}_p{k}z to i32");
+            let _ = writeln!(out, "  {pname} = phi i32 {}", list.join(", "));
         }
         if let Some(wide) = wide {
             wide.emit(out, bi, inc);
         }
-        if div_merges.contains(&bi) && !late.contains_key(&bi) {
+        for k in truncs {
+            let _ = writeln!(out, "  %b{bi}_p{k} = trunc i64 %b{bi}_p{k}z to i32");
+        }
+        let late_plan = (!is_polled).then(|| late.get(&bi)).flatten();
+        if let Some(plan) = late_plan
+            && cold_flags.is_empty()
+        {
+            plan.emit_shared(out);
+        }
+        if !is_polled && div_merges.contains(&bi) && late_plan.is_none() {
             let _ = writeln!(out, "  %b{bi}_preserved = add i32 %b{bi}_p{P_FLAGS}, 0");
         }
         let mut start = 0;
         for (i, &at) in cold_flags.iter().enumerate() {
             out.push_str(&body[start..at]);
             start = at;
-            if let Some(plan) = late.get(&bi) {
+            if let Some(plan) = late_plan {
                 plan.cold_copy(out, r, i);
             } else {
                 let _ = writeln!(

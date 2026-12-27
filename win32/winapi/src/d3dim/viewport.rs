@@ -20,13 +20,11 @@ const D3DCLEAR_ZBUFFER: u32 = 2;
 // provenance: wine-port dlls/ddraw/viewport.c d3d3_CreateViewport (LGPL-2.1-or-later)
 /// Wine: d3d3_CreateViewport + d3d_viewport_init: one reference, no data set.
 pub fn create(ctx: &mut Context) -> Option<u32> {
-    let this = unsafe {
-        new_iface(
-            ctx,
-            &mut *std::ptr::addr_of_mut!(IDirect3DViewport3::VTABLE),
-            IDirect3DViewport3::EXPORTS,
-        )
-    }?;
+    let this = new_iface(
+        ctx,
+        std::ptr::addr_of_mut!(IDirect3DViewport3::VTABLE),
+        IDirect3DViewport3::EXPORTS,
+    )?;
     let mut st = lock();
     st.viewports.insert(
         this,
@@ -165,12 +163,14 @@ fn check_rect(st: &State, dev: u32, x: u32, y: u32, w: u32, h: u32) -> Result<()
     if d.version <= 1 {
         return Ok(());
     }
-    let Some(s) = crate::ddraw::ddraw::surface_of(d.target).map(|(s, _)| s) else {
+    let Some((addr, _)) = crate::ddraw::ddraw::surface_of(d.target) else {
         return Err(DDERR_INVALIDCAPS);
     };
-    let (tw, th) = {
-        let s = s.borrow();
-        (s.width, s.height)
+    let Some((tw, th)) = ({
+        let dd = crate::ddraw::lock();
+        dd.surface(addr).map(|s| (s.width, s.height))
+    }) else {
+        return Err(DDERR_INVALIDCAPS);
     };
     if !bound(x, w, tw) || !bound(y, h, th) {
         return Err(DDERR_INVALIDPARAMS);

@@ -211,7 +211,7 @@ fn with_file<R>(handle: u32, f: impl FnOnce(&mut host::fs::File) -> R) -> Option
     // (After a ReadFile of the handle waiting for a download: kernel32::lock_io.)
     let mut k = kernel32::lock_io(handle);
     match k.objects.get_mut(crate::HANDLE::from_raw(handle)) {
-        Some(Object::File(file)) => Some(f(file)),
+        Some(Object::File(file)) => Some(f(&mut file.get())),
         _ => None,
     }
 }
@@ -635,7 +635,10 @@ fn open(ctx: &mut Context, path: &str, mode: &str) -> Option<(i32, u32)> {
     };
     match opts.open(&host_path) {
         Ok(file) => {
-            let h = kernel32::lock().objects.add(Object::File(file)).to_raw();
+            let h = kernel32::lock()
+                .objects
+                .add(Object::File(file.into()))
+                .to_raw();
             let fd = new_fd(ctx, Target::File(h), text, append);
             Some((fd, stream))
         }
@@ -1671,7 +1674,10 @@ fn sopen(ctx: &mut Context, path: &str, oflag: i32, shflag: i32, pmode: i32) -> 
     };
     match opts.open(host_path) {
         Ok(file) => {
-            let h = kernel32::lock().objects.add(Object::File(file)).to_raw();
+            let h = kernel32::lock()
+                .objects
+                .add(Object::File(file.into()))
+                .to_raw();
             let fd = new_fd(ctx, Target::File(h), text, oflag & O_APPEND != 0);
             let access = match oflag & 3 {
                 0 => 1,

@@ -575,13 +575,7 @@ fn canvas_dialog_controls_do_not_paint_into_host_window() {
                 HWND::null(),
                 0,
             );
-            let pixels_addr = super::state()
-                .window
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .borrow_mut()
-                .ensure_pixels(ctx);
+            let pixels_addr = super::lock().window.as_mut().unwrap().ensure_pixels(ctx);
             let sentinel = 0x1122_3344u32;
             let count = 120usize * 80usize;
             for i in 0..count {
@@ -625,13 +619,7 @@ fn canvas_dialog_controls_do_not_paint_into_host_window() {
             // Show the dialog via dialog_canvas, then trigger button/static state & paint msgs.
             super::dialog_canvas::begin(ctx, dlg.to_raw());
             assert_eq!(
-                super::state()
-                    .window
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .borrow()
-                    .pixels,
+                super::lock().window.as_ref().unwrap().pixels,
                 Some(pixels_addr),
                 "dialog_canvas::begin must keep the program's host pixel buffer intact"
             );
@@ -767,6 +755,56 @@ fn shrunk_canvas_dialog_controls_clear_repaint_on_wm_paint() {
             super::dialog_canvas::end(ctx, dlg.to_raw());
             DestroyWindow(ctx, dlg);
             DestroyWindow(ctx, app);
+        },
+    );
+}
+
+/// H141: Painting a `STATIC` control whose text exceeds 0x1000 UTF-16 bytes (>2,040 chars) takes
+/// the process-heap scratch path in `with_window_text_rect`; `kernel32::STATE` must be dropped
+/// before running `DrawTextW` and before freeing the scratch block.
+#[test]
+fn h141_static_long_text_paint_releases_kernel32_lock() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::h141_static_long_text_paint_releases_kernel32_lock"
+        ),
+        || {
+            let mut ctx_val = context_of(0x40_0000);
+            let ctx = &mut ctx_val;
+            setup(ctx);
+            let parent = create_win(
+                ctx,
+                b"Static",
+                b"Parent",
+                WS_POPUP | WS_VISIBLE,
+                200,
+                100,
+                HWND::null(),
+                0,
+            );
+            let st = create_win(
+                ctx,
+                b"Static",
+                b"short",
+                WS_CHILD | WS_VISIBLE | SS_LEFT,
+                180,
+                80,
+                parent,
+                1,
+            );
+            // 2,500 chars -> 16 + 5,000 = 5,016 bytes > 0x1000 -> forces process_heap scratch.
+            let long_addr = 0x2_0000u32;
+            let long_text = vec![b'A'; 2500];
+            write_cstr(ctx, long_addr, &long_text);
+            assert!(SetWindowTextA(ctx, st, Ptr::new(long_addr)));
+
+            let (dc, bmp) = make_mem_dc(ctx, 180, 80, 0x00ff_ffff);
+            let _ = SendMessageA(ctx, st, WM_PRINTCLIENT, dc.to_raw(), 0);
+            gdi32::DeleteObject(ctx, bmp);
+            gdi32::DeleteDC(ctx, dc);
+            DestroyWindow(ctx, st);
+            DestroyWindow(ctx, parent);
         },
     );
 }

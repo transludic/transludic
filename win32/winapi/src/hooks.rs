@@ -6,9 +6,11 @@
 //! program doesn't fill doesn't compile.
 
 use std::ops::Range;
-use std::sync::{MutexGuard, OnceLock};
+use std::sync::OnceLock;
 
 use runtime::{Context, Mappings, Memory};
+
+use crate::gil::lock_audit::RankedMutexGuard;
 
 /// One heap's numbers, for memstat: heap::Heap's stats (size, free, top), segments (range, free
 /// bytes), big blocks' ranges and (count, bytes), with its address and description.
@@ -49,7 +51,7 @@ pub struct Hooks {
     /// kernel32: ExitProcess.
     pub exit_process: fn(&mut Context, u32) -> u32,
     /// kernel32: the process's guest mappings.
-    pub mappings: fn() -> MutexGuard<'static, Mappings>,
+    pub mappings: fn() -> RankedMutexGuard<Mappings>,
     /// kernel32: the address registered for a function with register_export, if any.
     pub lookup_export: fn(&str, &str) -> Option<u32>,
     /// kernel32: allocate from the process heap.
@@ -150,7 +152,7 @@ pub fn exit_process(ctx: &mut Context, code: u32) -> u32 {
     (get().exit_process)(ctx, code)
 }
 
-pub fn mappings() -> MutexGuard<'static, Mappings> {
+pub fn mappings() -> RankedMutexGuard<Mappings> {
     (get().mappings)()
 }
 

@@ -12,10 +12,22 @@
 
 #[path = "tests_refused_chunk.rs"]
 mod chunk;
+#[path = "tests_refused_elsewhere.rs"]
+mod elsewhere;
 #[path = "tests_refused_flags.rs"]
 mod flags;
+#[path = "tests_refused_inner.rs"]
+mod inner;
+#[path = "tests_refused_ranges.rs"]
+mod ranges;
 #[path = "tests_refused_steps.rs"]
 mod steps;
+#[path = "tests_refused_table.rs"]
+mod table;
+#[path = "tests_refused_tablecall.rs"]
+mod tablecall;
+#[path = "tests_refused_tailjump.rs"]
+mod tailjump;
 #[path = "../../../win32/pe-interp/jit/src/tests_child.rs"]
 mod tests_child;
 #[allow(dead_code)] // what only theseus-jit's harness reads
@@ -46,7 +58,7 @@ use tests_tcexec_refused_cpu::{FAULT, Regs, SIZE, differences, run};
 const IMAGE: u32 = 0x1_0000;
 /// Jump tables, 16 bytes each, from here to `CODE`.
 const TABLES: u32 = IMAGE + 0x1000;
-const CODE: u32 = IMAGE + 0x2000;
+const CODE: u32 = IMAGE + 0x3000;
 
 /// The cases' code and tables, and each function's address, by case.
 struct Program {
@@ -54,6 +66,16 @@ struct Program {
     at: Vec<Vec<u32>>,
     /// From IMAGE.
     image: Vec<u8>,
+    /// The writable sections.
+    writable: Vec<std::ops::Range<u32>>,
+    /// tc --scan-memory: code addresses in the data are found.
+    scan_memory: bool,
+    /// Where the code section starts: at `CODE`, or at `IMAGE` for a program with one section.
+    code: u32,
+    /// The end of the first section.
+    end: Option<u32>,
+    /// The relocated words: (its address, the code address it holds).
+    relocated: Vec<(u32, u32)>,
 }
 
 fn assemble(c: &Case, n: usize, env: &Env) -> (Vec<u8>, Vec<u32>) {
@@ -102,7 +124,16 @@ fn program(cases: Vec<Case>) -> Program {
         at.push(env.at);
     }
     assert!(IMAGE + (image.len() as u32) < DATA);
-    Program { cases, at, image }
+    Program {
+        cases,
+        at,
+        image,
+        writable: vec![],
+        scan_memory: false,
+        relocated: Vec::new(),
+        code: CODE,
+        end: None,
+    }
 }
 
 fn translate(p: &Program, out: &Path) -> anyhow::Result<()> {
@@ -116,6 +147,11 @@ fn translate_with(
     steps: Option<super::Steps>,
     sse: bool,
 ) -> anyhow::Result<()> {
+    gathered(p, steps, sse).generate(false, true, false, out.to_str().unwrap())
+}
+
+/// `p` after discovery.
+fn gathered(p: &Program, steps: Option<super::Steps>, sse: bool) -> State {
     // As `tc --no-rustfmt --sse`, the options of the programs refusals.py reads.
     crate::RUSTFMT.store(false, std::sync::atomic::Ordering::Relaxed);
     crate::SSE32.store(sse, std::sync::atomic::Ordering::Relaxed);
@@ -135,27 +171,30 @@ fn translate_with(
             bits: 32,
             image_base: IMAGE,
             entry_point: p.at[0][0],
-            code_memory: CODE..end,
+            code_memory: p.code..end,
             imports: imports.collect(),
             image_size: p.image.len() as u32,
+            writable: p.writable.clone(),
+            reloc_code: p.relocated.clone(),
             ..Default::default()
         }),
         ir_steps: steps,
         ..Default::default()
     };
-    s.mem.reserve(
-        "image".into(),
-        IMAGE,
-        (p.image.len() as u32 + 0xfff) & !0xfff,
-    );
+    let sections = [IMAGE].into_iter().chain(p.end);
+    let ends = p.end.into_iter().chain([(end + 0xfff) & !0xfff]);
+    for (a, b) in sections.zip(ends) {
+        s.mem.reserve("image".into(), a, b - a);
+    }
     s.mem.write_bytes(IMAGE, &p.image);
     s.gather(Gather {
         entry_points: (p.at.iter().flatten())
             .map(|&a| EntryPoint::Single(IP::Flat(a)))
             .collect(),
+        scan_memory: p.scan_memory,
         ..Default::default()
     });
-    s.generate(false, true, false, out.to_str().unwrap())
+    s
 }
 
 /// Refusals by case, function, analysis: (case, function, analysis, reason).
@@ -284,6 +323,10 @@ fn runtime_fns() -> Vec<(&'static str, usize)> {
             t::tcir_divide_error as *const () as usize,
         ),
         ("tcir_trap", t::tcir_trap as *const () as usize),
+        (
+            "tcir_ret_flags_trap",
+            t::tcir_ret_flags_trap as *const () as usize,
+        ),
         ("tcir_spin", t::tcir_spin as *const () as usize),
         ("tcir_safepoint", t::tcir_safepoint as *const () as usize),
         ("tcir_rdtsc", t::tcir_rdtsc as *const () as usize),
@@ -303,10 +346,15 @@ fn runtime_fns() -> Vec<(&'static str, usize)> {
         ("tcir_ldmxcsr", t::tcir_ldmxcsr as *const () as usize),
         ("tcir_stmxcsr", t::tcir_stmxcsr as *const () as usize),
         ("tcir_maskmov", t::tcir_maskmov as *const () as usize),
+        ("tcir_attention", t::tcir_attention as *const () as usize),
         ("tcir_left", t::tcir_left as *const () as usize),
         ("tcir_builtin", t::tcir_builtin as *const () as usize),
         ("tcir_call", t::tcir_call as *const () as usize),
         ("tcir_jump", t::tcir_jump as *const () as usize),
+        (
+            "tcir_ret_dispatch",
+            t::tcir_ret_dispatch as *const () as usize,
+        ),
         ("tcir_leave", t::tcir_leave as *const () as usize),
         ("tcir_bcd", runtime::tcir_bcd as *const () as usize),
     ]

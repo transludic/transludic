@@ -514,3 +514,103 @@ fn tc_rewritten_aam_base() {
         },
     );
 }
+
+/// H184 & H185: `ffree st(0); fincstp` inside an SMC version must check the version's own
+/// preceding instruction (not the instruction before the site) and emit a single pop with zero
+/// fallbacks, matching the interpreter; while `ffree st(0); ffree st(1); fincstp; fincstp`
+/// (and standalone `fincstp`) must be refused by `tcfn::form` / `lowers` / `lowers_dos`.
+#[test]
+fn tc_smc_version_ffree_fincstp_and_non_pair_refused() {
+    // 1. H184: `ffree st(0); ffree st(1); fincstp; fincstp; fld qword [esi]; ret` is refused
+    //    (not lowered as an unsound standalone fincstp) in both Windows and flat-DOS modes.
+    let bytes = [
+        0xdd, 0xc0, // ffree st(0)
+        0xdd, 0xc1, // ffree st(1)
+        0xd9, 0xf7, // fincstp
+        0xd9, 0xf7, // fincstp
+        0xdd, 0x06, // fld qword [esi]
+        0xc3, // ret
+    ];
+    let mut dec = Decoder::with_ip(32, &bytes, CODE as u64, DecoderOptions::NONE);
+    let mut instrs = Vec::new();
+    while dec.can_decode() {
+        instrs.push(dec.decode());
+    }
+    assert!(crate::front::tcfn::lowers(&instrs[0], None));
+    assert!(crate::front::tcfn::lowers(&instrs[1], Some(&instrs[0])));
+    assert!(!crate::front::tcfn::lowers(&instrs[2], Some(&instrs[1])));
+    assert!(!crate::front::tcfn::lowers(&instrs[3], Some(&instrs[2])));
+    assert!(!crate::front::tcfn::lowers_dos(
+        &instrs[2],
+        Some(&instrs[1])
+    ));
+    assert!(!crate::front::tcfn::lowers_dos(
+        &instrs[3],
+        Some(&instrs[2])
+    ));
+    assert!(crate::front::tcfn::form(CODE, &[(CODE, &instrs)]).is_err());
+    assert!(crate::front::tcfn::form_dos(CODE, &[(CODE, &instrs)], false).is_err());
+    assert!(
+        crate::front::tcfn::blockers(&[(CODE, &instrs)])
+            .iter()
+            .any(|(_, m)| *m == iced_x86::Mnemonic::Fincstp)
+    );
+    assert!(
+        crate::front::tcfn::blockers_dos(&[(CODE, &instrs)])
+            .iter()
+            .any(|r| r.mnemonic == iced_x86::Mnemonic::Fincstp)
+    );
+
+    // 2. H185: An SMC site whose original is `fstp st(0); nop; nop` (DD D8 90 90) and whose
+    //    alternate version is `ffree st(0); fincstp` (DD C0 D9 F7) must lower both versions
+    //    cleanly (1 pop, 0 fallbacks) and match the interpreter on every run.
+    //    Layout after 5-byte call to patcher:
+    //      +5  fninit (DB E3)
+    //      +7  fld dword [esi] (D9 06)
+    //      +9  fld dword [esi+4] (D9 46 04)
+    //      +12 fld dword [esi+8] (D9 46 08)
+    //      +15 SITE (4 bytes): orig = fstp st(0); nop; nop, alt = ffree st(0); fincstp
+    //      +19 fstp dword [esi+12] (D9 5E 0C)   -- reads old st(1), fails if double-popped
+    //      +22 fld dword [esi] (D9 06)
+    //      +24 fstp dword [esi+16] (D9 5E 10)   -- fails if stack wrapped nearly full
+    //      +27 fstp dword [esi+20] (D9 5E 14)   -- reads old st(2)
+    //      +30 ret (C3)
+    const SITE: u32 = CODE + 15;
+    let orig = [0xdd, 0xd8, 0x90, 0x90];
+    let alt = [0xdd, 0xc0, 0xd9, 0xf7];
+    let checks = vec![(SITE, version(SITE, &orig, &[]).checks)];
+    let versions = vec![(
+        SITE,
+        Versions {
+            len: 3,
+            other: vec![version(SITE, &alt, &[])],
+        },
+    )];
+    let body: Asm = Box::new(move |a: &mut CodeAssembler| {
+        a.call(CODE as u64 + SPAN as u64)?;
+        a.db(&[0xdb, 0xe3, 0xd9, 0x06, 0xd9, 0x46, 0x04, 0xd9, 0x46, 0x08])?;
+        a.db(&orig)?;
+        a.db(&[
+            0xd9, 0x5e, 0x0c, 0xd9, 0x06, 0xd9, 0x5e, 0x10, 0xd9, 0x5e, 0x14, 0xc3,
+        ])
+    });
+    let patcher: Asm = Box::new(move |a: &mut CodeAssembler| {
+        let mut use_alt = a.create_label();
+        let mut done = a.create_label();
+        a.test(ebx, 1)?;
+        a.jnz(use_alt)?;
+        a.mov(dword_ptr(SITE as i32), u32::from_le_bytes(orig))?;
+        a.jmp(done)?;
+        a.set_label(&mut use_alt)?;
+        a.mov(dword_ptr(SITE as i32), u32::from_le_bytes(alt))?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    let f = Fun {
+        writable: true,
+        site: Some((checks, 0)),
+        versions,
+        ..fun("smc ffree fincstp", body, vec![patcher])
+    };
+    check("smc ffree fincstp", vec![f], 4);
+}

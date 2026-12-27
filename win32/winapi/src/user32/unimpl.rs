@@ -15,7 +15,8 @@
 
 use runtime::Context;
 
-#[win32_derive::dllexport]
+// Wine: dlls/user32/cursoricon.c CreateIconFromResource
+#[win32_derive::dllexport(nolock)]
 pub fn CreateIconFromResource(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
     crate::unimplemented_call!("user32!CreateIconFromResource", 0x0u32, a0, a1, a2, a3)
 }
@@ -37,7 +38,7 @@ fn destroy_cursor(handle: u32, what: &str) -> u32 {
 }
 
 /// Wine: dlls/user32/cursoricon.c DestroyCursor (NtUserDestroyCursor); see destroy_cursor.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DestroyCursor(ctx: &mut Context, hCursor: u32) -> u32 {
     // CreateIconIndirect's icons are freed (cursoricon.rs).
     if let Some(r) = super::cursoricon::destroy(ctx, hCursor) {
@@ -47,7 +48,7 @@ pub fn DestroyCursor(ctx: &mut Context, hCursor: u32) -> u32 {
 }
 
 /// Wine: dlls/user32/cursoricon.c DestroyIcon (NtUserDestroyCursor); see destroy_cursor.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DestroyIcon(ctx: &mut Context, hIcon: u32) -> u32 {
     // CreateIconIndirect's icons are freed (cursoricon.rs).
     if let Some(r) = super::cursoricon::destroy(ctx, hIcon) {
@@ -56,7 +57,8 @@ pub fn DestroyIcon(ctx: &mut Context, hIcon: u32) -> u32 {
     destroy_cursor(hIcon, "DestroyIcon")
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/user32/dialog.c DialogBoxIndirectParamW
+#[win32_derive::dllexport(nolock)]
 pub fn DialogBoxIndirectParamW(
     _ctx: &mut Context,
     a0: u32,
@@ -101,7 +103,7 @@ fn flash_window_impl(ctx: &mut Context, hwnd: u32, flags: u32) -> u32 {
 
 // Wine: dlls/win32u/window.c NtUserFlashWindowEx (as flash_window_impl above)
 // provenance: wine-port dlls/win32u/window.c NtUserFlashWindowEx (LGPL-2.1-or-later)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn FlashWindowEx(ctx: &mut Context, pfwi: u32) -> u32 {
     const ERROR_NOACCESS: u32 = 998;
     const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -120,7 +122,7 @@ pub fn FlashWindowEx(ctx: &mut Context, pfwi: u32) -> u32 {
 
 /// Wine: dlls/user32/win.c FlashWindow: forwards to FlashWindowEx with FLASHW_ALL (if bInvert)
 /// or FLASHW_STOP (if !bInvert), uCount = 1, dwTimeout = 0.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn FlashWindow(ctx: &mut Context, hWnd: super::HWND, bInvert: bool) -> u32 {
     const FLASHW_ALL: u32 = 3;
     const FLASHW_STOP: u32 = 0;
@@ -158,7 +160,7 @@ pub(super) fn mouse_buttons_swapped_set(swap: bool) -> bool {
 
 /// Wine: dlls/win32u/sysparams.c NtUserGetDoubleClickTime: SPI_GETDOUBLECLICKTIME, whose
 /// default (DoubleClickSpeed, no registry value) is 500 ms.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetDoubleClickTime(_ctx: &mut Context) -> u32 {
     double_click_time_get()
 }
@@ -180,7 +182,7 @@ pub fn SwapMouseButton(_ctx: &mut Context, fSwap: bool) -> bool {
 
 /// Wine: dlls/win32u/input.c NtUserGetKeyboardLayout: the thread's layout, US English
 /// (0x04090409) here, the one layout there is (LoadKeyboardLayoutEx).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetKeyboardLayout(_ctx: &mut Context, _a0: u32) -> u32 {
     0x4090409
 }
@@ -191,7 +193,7 @@ pub fn GetKeyboardLayout(_ctx: &mut Context, _a0: u32) -> u32 {
 /// semi-stub LoadKeyboardLayoutW returns its locale's default layout.
 // Wine: dlls/user32/input.c LoadKeyboardLayoutEx (`if (!layout) return NULL;`, then
 // LoadKeyboardLayoutW's "returning default layout"); tests/input.c test_LoadKeyboardLayoutEx.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadKeyboardLayoutEx(ctx: &mut Context, layout: u32, _name: u32, _flags: u32) -> u32 {
     if layout == 0 {
         return 0;
@@ -205,7 +207,7 @@ pub fn LoadKeyboardLayoutEx(ctx: &mut Context, layout: u32, _name: u32, _flags: 
 
 /// Wine: dlls/user32/message.c GetMessageExtraInfo: the extra info of the input message the
 /// thread last retrieved (SendInput's dwExtraInfo). Input carries none here: 0 (faked).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMessageExtraInfo(_ctx: &mut Context) -> u32 {
     crate::faked::faked!(
         "user32",
@@ -214,12 +216,14 @@ pub fn GetMessageExtraInfo(_ctx: &mut Context) -> u32 {
     0x0
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/user32/input.c GetRawInputDeviceInfoA
+#[win32_derive::dllexport(nolock)]
 pub fn GetRawInputDeviceInfoA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
     crate::unimplemented_call!("user32!GetRawInputDeviceInfoA", 0x0u32, a0, a1, a2, a3)
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/win32u/rawinput.c NtUserGetRawInputDeviceList
+#[win32_derive::dllexport(nolock)]
 pub fn GetRawInputDeviceList(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("user32!GetRawInputDeviceList", 0xffffffffu32, a0, a1, a2)
 }
@@ -283,7 +287,7 @@ fn register_device_notification(ctx: &Context, recipient: u32, filter: u32, flag
 }
 
 /// Wine: dlls/user32/input.c RegisterDeviceNotificationA (forwards to RegisterDeviceNotificationW).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn RegisterDeviceNotificationA(
     ctx: &mut Context,
     hRecipient: u32,
@@ -295,7 +299,7 @@ pub fn RegisterDeviceNotificationA(
 
 /// Wine: dlls/user32/input.c RegisterDeviceNotificationW: validates flags, window recipient,
 /// and DEV_BROADCAST_HDR type, returning a tracked HDEVNOTIFY handle.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn RegisterDeviceNotificationW(
     ctx: &mut Context,
     hRecipient: u32,
@@ -305,7 +309,7 @@ pub fn RegisterDeviceNotificationW(
     register_device_notification(ctx, hRecipient, NotificationFilter, Flags)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetLayeredWindowAttributes(
     _ctx: &mut Context,
     _a0: u32,
@@ -321,7 +325,7 @@ pub fn SetLayeredWindowAttributes(
     0x1
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn TrackMouseEvent(_ctx: &mut Context, _a0: u32) -> u32 {
     // (Issue 1031: unlogged.)
     crate::faked::faked!(
@@ -333,7 +337,7 @@ pub fn TrackMouseEvent(_ctx: &mut Context, _a0: u32) -> u32 {
 
 /// Wine: dlls/user32/input.c UnregisterDeviceNotification (I_ScUnregisterDeviceNotification:
 /// removes a registered HDEVNOTIFY and returns TRUE; FALSE with ERROR_INVALID_HANDLE otherwise).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn UnregisterDeviceNotification(_ctx: &mut Context, Handle: u32) -> u32 {
     const ERROR_INVALID_HANDLE: u32 = 6;
     let mut handles = DEV_NOTIFY_HANDLES

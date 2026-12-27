@@ -105,6 +105,11 @@ pub struct State {
     pub start_ns: u64,
     /// PEB->LdrData (ldr.rs), 0 before init_process.
     pub ldr_data: u32,
+    /// Threads currently parked in parallel per-object/WFMO waits (for `QueueUserAPC`,
+    /// `TerminateThread`, `ResumeThread`, and `winmm` timer deadline wakeups without global
+    /// `SIGNALS`). The bool records whether the waiter runs winmm timers (`!in_critical_section()
+    /// && !winmm::in_timer()`).
+    pub parked_waiters: Vec<(u32, std::sync::Arc<kernel32::event::WaitNotify>, bool)>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -114,9 +119,15 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// nothing may lock State while holding it.
 static MAPPINGS: Mutex<Mappings> = Mutex::new(Mappings::new());
 
-pub fn mappings() -> std::sync::MutexGuard<'static, Mappings> {
-    crate::gil::check_held("kernel32 mappings");
-    MAPPINGS.lock().unwrap()
+pub type MappingsGuard = crate::gil::lock_audit::RankedMutexGuard<Mappings>;
+
+pub fn mappings() -> MappingsGuard {
+    // Self-locked under `MAPPINGS` (rank 60); safe for `dllexport(nolock)` callers.
+    let audit = crate::gil::lock_audit::push(
+        crate::gil::lock_audit::MAPPINGS_POOL_VPROT,
+        "kernel32::MAPPINGS",
+    );
+    MappingsGuard::new(MAPPINGS.lock().unwrap(), audit)
 }
 
 /// The program's image base, or `None` before init_state (unit tests without a process).
@@ -162,6 +173,7 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
         objects: Handles::kernel(0x1000),
         start_ns: host::host().time_ns(),
         ldr_data: 0,
+        parked_waiters: Vec::new(),
     });
 }
 
@@ -174,10 +186,10 @@ pub fn lock() -> Lock {
 // frequent heap calls without forcing inlining across all of kernel32.
 #[inline(always)]
 pub(super) fn lock_inline() -> Lock {
-    crate::gil::check_held("kernel32 state");
+    // Self-locked under `STATE` (rank 40); safe for `dllexport(nolock)` callers.
     #[cfg(test)]
     LOCKS_TAKEN.set(LOCKS_TAKEN.get() + 1);
-    LockedState::from(&STATE)
+    LockedState::from_ranked(&STATE, crate::gil::lock_audit::KERNEL32, "kernel32::STATE")
 }
 
 #[cfg(test)]

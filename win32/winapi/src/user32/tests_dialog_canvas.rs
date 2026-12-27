@@ -164,16 +164,7 @@ fn canvas_tap_clicks_button() {
             real();
             let mut ctx = context();
             with_hook(&mut ctx, |ctx, dlg| {
-                let host = HWND::from_raw(
-                    state()
-                        .window
-                        .borrow()
-                        .as_ref()
-                        .unwrap()
-                        .borrow()
-                        .hwnd
-                        .to_raw(),
-                );
+                let host = HWND::from_raw(lock().window.as_ref().unwrap().hwnd.to_raw());
                 let (x, y, w, h) = on_canvas(ctx, dlg, IDNO as i32);
                 let at = ((y + h / 2) as u32) << 16 | (x + w / 2) as u32;
                 PostMessageA(ctx, host, WM_LBUTTONDOWN, 1, 1 << 16 | 1);
@@ -264,16 +255,7 @@ fn with_cbt(ctx: &mut Context, f: impl Fn(&mut Context, u32, u32, u32) -> u32 + 
 }
 
 fn host(_ctx: &mut Context) -> HWND {
-    HWND::from_raw(
-        state()
-            .window
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .borrow()
-            .hwnd
-            .to_raw(),
-    )
+    HWND::from_raw(lock().window.as_ref().unwrap().hwnd.to_raw())
 }
 
 fn is_box(ctx: &mut Context, dlg: HWND) -> bool {
@@ -502,7 +484,7 @@ fn idle_modal_loop_dispatches_nothing() {
         || {
             real();
             let mut ctx = context();
-            assert!(state().window.borrow().is_none());
+            assert!(lock().window.is_none());
             with_hook(&mut ctx, |ctx, dlg| {
                 const MSGP: u32 = 0x1_a000;
                 const PM_REMOVE: u32 = 1;

@@ -59,6 +59,9 @@ pub(super) fn summary_why(r: &Region) -> Result<Summary, &'static str> {
     if r.split {
         return Err("split function");
     }
+    if r.hooked {
+        return Err("hooked");
+    }
     if r.blocks.len() > 64 {
         return Err("more than 64 blocks");
     }
@@ -145,6 +148,9 @@ pub(super) fn summary_why(r: &Region) -> Result<Summary, &'static str> {
         }
     }
     let Defs { may, must } = returns.ok_or("no return")?;
+    if body::intra_frame_ret_blocks(r).into_iter().any(|b| b) {
+        return Err("intra-frame ret");
+    }
     Ok(Summary { live, may, must })
 }
 
@@ -155,6 +161,7 @@ fn barrier(op: &Op) -> &'static str {
         Op::Call(_) => "call",
         Op::DivError { .. } | Op::Div { .. } => "division",
         Op::Spin(_) => "loop that may wait",
+        Op::Barrier => "loop barrier",
         Op::X87(_) => "x87",
         Op::LoadState(k) | Op::StoreState(k, _) if *k <= S_FLAGS => "register read from the CPU",
         Op::LoadState(_) | Op::StoreState(..) => "x87 or vector state",
@@ -228,17 +235,23 @@ mod tests {
             Op::X87(X87::StoreF64(5)),
             Op::X87(X87::Pop),
             Op::StoreState(S_FCC, 3),
-            Op::Br(Target::Out(Exit {
-                kind: EXIT_RET,
-                pc: 6,
-                at: 0,
-                count: 0,
-                frame: 0,
-                next: 0,
-                flags: u32::MAX,
-                state,
-            })),
         ]);
+        let c4 = ops.len() as V;
+        ops.push(Op::Const(4));
+        let sp = ops.len() as V;
+        ops.push(Op::Bin(Bin::Add, 6, c4));
+        state[6] = sp;
+        ops.push(Op::Br(Target::Out(Exit {
+            kind: EXIT_RET,
+            pc: 6,
+            at: 0,
+            count: 0,
+            frame: 0,
+            next: 0,
+            flags: u32::MAX,
+            incomplete: false,
+            state,
+        })));
         let mut r = Region {
             entries: vec![(0, 0)],
             blocks: vec![Block { pc: 0, ops }],
@@ -291,8 +304,13 @@ mod tests {
         let mut again = same;
         again[1] = 3;
         body.push(Op::BrIf(1, edge(1, again)));
+        let c4 = body.len() as V;
+        body.push(Op::Const(4));
+        let sp = body.len() as V;
+        body.push(Op::Bin(Bin::Add, 6, c4));
         let mut state = same;
         state[0] = 2;
+        state[6] = sp;
         body.push(Op::Br(Target::Out(Exit {
             kind: EXIT_RET,
             pc: 6,
@@ -301,6 +319,7 @@ mod tests {
             frame: 0,
             next: 0,
             flags: u32::MAX,
+            incomplete: false,
             state,
         })));
         let mut r = Region {
@@ -310,8 +329,8 @@ mod tests {
         };
         let s = summary(&r).unwrap();
         assert_eq!(s.live, (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6));
-        assert_eq!(s.may, 1 | (1 << 1) | (1 << 3));
-        assert_eq!(s.must, 1);
+        assert_eq!(s.may, 1 | (1 << 1) | (1 << 3) | (1 << 6));
+        assert_eq!(s.must, 1 | (1 << 6));
         assert_eq!(s.overwritten(), 1);
         assert_eq!(s.preserved(), GPRS & !s.may);
         r.split = true;
@@ -397,13 +416,17 @@ impl Signature {
         if offsets.contains(&None) {
             return Err("block the entry doesn't reach");
         }
+        let pop = pop.ok_or("no return")?;
+        if pop <= 0 {
+            return Err("intra-frame ret");
+        }
         Ok(Self {
             pc: r.pc,
             entry,
             inputs,
             outputs: s.may | 1 << P_FLAGS,
             result: results.trailing_zeros(),
-            pop: pop.ok_or("no return")?,
+            pop,
             words: [None; 2],
         })
     }
@@ -439,6 +462,7 @@ pub(super) fn signatures(
     regions: &[Region],
     summaries: &HashMap<u32, Summary>,
     available: &impl Fn(u32) -> bool,
+    callee_pop: &dyn Fn(u32) -> Option<i32>,
 ) -> HashMap<u32, Signature> {
     let by_pc: HashMap<_, _> = regions.iter().map(|r| (r.pc, r)).collect();
     let mut signatures = HashMap::new();
@@ -456,9 +480,12 @@ pub(super) fn signatures(
                 continue;
             }
             let inline = selected.get_or_insert_with(|| {
-                leaf::select(caller, &by_pc, &|p| {
-                    available(p).then(|| format!("tcc_{p:x}"))
-                })
+                leaf::select(
+                    caller,
+                    &by_pc,
+                    &|p| available(p).then(|| format!("tcc_{p:x}")),
+                    callee_pop,
+                )
             });
             if !inline.iter().any(|r| r.pc == pc)
                 && let Some(mut sig) = Signature::new(by_pc[&pc], summary)
@@ -528,10 +555,14 @@ impl Lx<'_> {
         let p = self.guest_ptr(addr, me, false);
         self.cache_write = prev_cache;
         let ty = if size == 4 { "i32" } else { "i8" };
-        let _ = writeln!(
-            self.body,
-            "  {me}read = load volatile {ty}, ptr {p}, align 1, !tbaa !4"
-        );
+        if matches!(self.tso_mode, tso::TsoMode::Always | tso::TsoMode::Dynamic) {
+            self.emit_ordered_load(addr, &p, ty, size, "volatile ", "", &format!("{me}read"));
+        } else {
+            let _ = writeln!(
+                self.body,
+                "  {me}read = load volatile {ty}, ptr {p}, align 1, !tbaa !4"
+            );
+        }
         let shared_value = if size == 4 {
             format!("{me}read")
         } else {
@@ -539,12 +570,13 @@ impl Lx<'_> {
             let _ = writeln!(self.body, "  {me}wide = zext i8 {me}read to i32");
             format!("{me}wide")
         };
+        let shared_end = self.cur.clone();
         let _ = writeln!(self.body, "  br label %{join}");
         self.label(join);
         let mask = if size == 4 { -1 } else { 255 };
         let _ = writeln!(
             self.body,
-            "  {me}arg = phi i32 [ %word{arg}, %{current} ], [ {shared_value}, %{shared} ]\n  {me} = and i32 {me}arg, {mask}"
+            "  {me}arg = phi i32 [ %word{arg}, %{current} ], [ {shared_value}, %{shared_end} ]\n  {me} = and i32 {me}arg, {mask}"
         );
     }
 

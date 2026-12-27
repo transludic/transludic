@@ -23,6 +23,7 @@ fn module(flat_dos: bool) -> State {
 fn partition(funcs: &[(u32, &[u32])], split: &[(u32, u32)]) -> Partition {
     Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         funcs: funcs
             .iter()
             .map(|&(entry, b)| Func {
@@ -257,9 +258,9 @@ fn ds_base_where_the_function_loads_ds() {
     }
 }
 
-/// The generated crate: every function through `enter_with_flags` (the flags pass both ways), calls
-/// through the callees' wrappers (no function's body or facts in another's module), and the
-/// runtime asked whether it can run them.
+/// The generated crate: every function through `enter_dos` (all flags including DF pass both
+/// ways), calls through the callees' wrappers (no function's body or facts in another's module),
+/// and the runtime asked whether it can run them.
 #[test]
 fn wrappers_and_modules() {
     let state = module(true);
@@ -294,12 +295,12 @@ fn wrappers_and_modules() {
         .unwrap();
     for f in &part.funcs {
         let want = format!(
-            "runtime::tcir::enter_with_flags(ctx, entry, {0:#x}, t_{0:x})",
+            "runtime::tcir::enter_dos(ctx, entry, {0:#x}, t_{0:x})",
             f.entry
         );
         assert_eq!(cg.buf.matches(&want).count(), 1, "{want}: {}", cg.buf);
     }
-    for other in ["call_leaf", "tcir::enter("] {
+    for other in ["call_leaf", "tcir::enter(", "tcir::enter_with_flags("] {
         assert!(!cg.buf.contains(other), "{other}: {}", cg.buf);
     }
     let check = format!(
@@ -310,5 +311,386 @@ fn wrappers_and_modules() {
     let caller = std::fs::read_to_string(dir.join("ir/t_1000.ll")).unwrap();
     assert!(caller.contains("call i32 @tcc_1010(") || caller.contains("@tcc_1010(ptr"));
     assert!(!caller.contains("@t_1010("), "{caller}");
+    // Non-planar DOS builds must emit zero VGA planar checks.
+    assert!(!caller.contains("tcir_vga_"), "{caller}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `--vga-planar` emits cold VGA planar guards and `ir_mode_check!(dos planar ABI)` for flat
+/// DOS modules, while non-planar DOS and Win32 modules emit zero VGA planar checks (issue #2852).
+#[test]
+fn vga_planar_emits_guards_only_when_enabled() {
+    // 0x1000: mov al, [esi]; mov [edi], al; ret
+    let code: [(u32, &[u8]); 1] = [(0x1000, &[0x8a, 0x06, 0x88, 0x07, 0xc3])];
+    let blocks = super::tests::blocks32(&code);
+    let part = partition(&[(0x1000, &[0x1000])], &[]);
+
+    for (flat_dos, vga_planar) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut state = module(flat_dos);
+        state.vga_planar = vga_planar;
+        let mut cg = CodeGen::new(&state, false, false, false);
+        let mut ir = super::tcir::Ir::default();
+        let f = &part.funcs[0];
+        let r = cg.try_ir(f, &part, &blocks).unwrap();
+        cg.gen_ir_wrapper(f, &part, crate::llvm::tc_return_leaf(&r));
+        ir.regions.push(r);
+        let dir = std::env::temp_dir().join(format!(
+            "tc-ir-vga-{}-{}-{}",
+            std::process::id(),
+            flat_dos as u8,
+            vga_planar as u8
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        cg.finish_ir(dir.to_str().unwrap(), &ir, &part, None)
+            .unwrap();
+        let ll = std::fs::read_to_string(dir.join("ir/t_1000.ll")).unwrap();
+        let expect_guards = flat_dos && vga_planar;
+        assert_eq!(
+            ll.contains("@tcir_vga_planar_active"),
+            expect_guards,
+            "flat_dos={flat_dos} vga_planar={vga_planar}: {ll}"
+        );
+        assert_eq!(
+            ll.contains("@tcir_vga_read_1"),
+            expect_guards,
+            "flat_dos={flat_dos} vga_planar={vga_planar}: {ll}"
+        );
+        assert_eq!(
+            ll.contains("@tcir_vga_write_1"),
+            expect_guards,
+            "flat_dos={flat_dos} vga_planar={vga_planar}: {ll}"
+        );
+        let want_check = if expect_guards {
+            format!(
+                "runtime::ir_mode_check!(dos planar {});\n",
+                runtime::exit_kind::ABI
+            )
+        } else if flat_dos {
+            format!(
+                "runtime::ir_mode_check!(dos {});\n",
+                runtime::exit_kind::ABI
+            )
+        } else {
+            format!("runtime::ir_mode_check!({});\n", runtime::exit_kind::ABI)
+        };
+        assert!(
+            cg.buf.contains(&want_check),
+            "flat_dos={flat_dos} vga_planar={vga_planar}: want {want_check:?} in {}",
+            cg.buf
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// R14 & H184: paired `ffree st(0); fincstp` lowers directly, standalone `fincstp` is left to
+/// interpreter steps (never silently mis-popped), flat-DOS SMC branch-retarget (`jne near`)
+/// lowers, and flat-DOS interpreter-step fallback (`arpl`, `verr`, `verw`, `ud0`, `reservednop`,
+/// standalone `fincstp`) all lower cleanly.
+#[test]
+fn flat_dos_fincstp_smc_branch_and_steps() {
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
+    // 1a. Paired `ffree st(0); fincstp` (DD C0 D9 F7) lowers directly as a single X87::Pop.
+    let r = lower(&[(0x1000, &[0xdd, 0xc0, 0xd9, 0xf7, 0xc3])]);
+    let pops = r
+        .blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .filter(|op| matches!(op, ir::Op::X87(ir::X87::Pop)))
+        .count();
+    assert_eq!(pops, 1, "ffree st(0); fincstp must emit exactly one Pop");
+    // 1b. Standalone `fincstp` and `ffree st(0); ffree st(1); fincstp; fincstp` are refused
+    //     without `ir_steps` (H184).
+    for bytes in [
+        &[0xd9, 0xf7, 0xc3][..],
+        &[0xdd, 0xc0, 0xdd, 0xc1, 0xd9, 0xf7, 0xd9, 0xf7, 0xc3],
+    ] {
+        let s = module(true);
+        let blks = super::tests::blocks32(&[(0x1000, bytes)]);
+        let p = partition(&[(0x1000, &[0x1000])], &[]);
+        assert!(
+            CodeGen::new(&s, false, false, false)
+                .try_ir(&p.funcs[0], &p, &blks)
+                .is_err(),
+            "non-pair fincstp must not be lowered without ir_steps"
+        );
+    }
+
+    // 2. Flat-DOS SMC branch retarget (`jne near`, SiteEmit::Check -> n == 0): must lower
+    //    both the original and alternate `jne near` targets instead of refusing `jne`.
+    //    0x1000: test eax, eax; jne near +0x0a (0x1012)
+    //    0x1008: mov eax, 1; ret
+    //    0x100e: mov eax, 2; ret
+    //    0x1014: mov eax, 3; ret
+    let orig_jne = [0x0f, 0x85, 0x06, 0x00, 0x00, 0x00]; // target 0x100e
+    let alt_jne = [0x0f, 0x85, 0x0c, 0x00, 0x00, 0x00]; // target 0x1014
+    let mut state = module(true);
+    let mut blk0 = vec![0x85, 0xc0]; // test eax, eax
+    blk0.extend_from_slice(&orig_jne);
+    let code: [(u32, &[u8]); 4] = [
+        (0x1000, &blk0),
+        (0x1008, &[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]),
+        (0x100e, &[0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3]),
+        (0x1014, &[0xb8, 0x03, 0x00, 0x00, 0x00, 0xc3]),
+    ];
+    state.mem.reserve("code".into(), 0x1000, 0x100);
+    for (addr, bytes) in &code {
+        state.mem.write_bytes(*addr, bytes);
+    }
+    state.smc_sites.push(crate::SmcSite {
+        start: 0x1002,
+        end: 0x1008,
+        variants: vec![orig_jne.to_vec(), alt_jne.to_vec()],
+    });
+    let blocks = super::tests::blocks32(&code);
+    let part = partition(&[(0x1000, &[0x1000, 0x1008, 0x100e, 0x1014])], &[]);
+    let cg = CodeGen::new(&state, false, false, false);
+    cg.try_ir(&part.funcs[0], &part, &blocks)
+        .expect("flat-DOS SMC jne near retarget must lower");
+
+    // 3. Unlowerable flat-DOS instructions (`arpl`, `verr`, `verw`, `ud0`, `reservednop`,
+    //    standalone `fincstp`, and paired `ffree st(0); fincstp` followed by standalone
+    //    `fincstp`) lower via interpreter steps when `ir_steps` is active (matching 32-bit
+    //    Windows).
+    for (name, bytes) in [
+        ("arpl", &[0x63, 0xc0, 0xc3][..]),
+        ("verr", &[0x0f, 0x00, 0xe0, 0xc3]),
+        ("verw", &[0x0f, 0x00, 0xeb, 0xc3]),
+        ("ud0", &[0x0f, 0xff, 0xc0]),
+        ("reservednop", &[0x0f, 0x1d, 0x3f, 0xc3]),
+        ("fincstp", &[0xd9, 0xf7, 0xc3]),
+        (
+            "paired_ffree_fincstp_then_fincstp",
+            &[0xdd, 0xc0, 0xd9, 0xf7, 0xd9, 0xf7, 0xc3],
+        ),
+    ] {
+        let mut s = State {
+            module: Module::Windows(WindowsModule {
+                bits: 32,
+                flat_dos: true,
+                image_base: 0x1000,
+                entry_point: 0x1000,
+                code_memory: 0x1000..0x2000,
+                ..Default::default()
+            }),
+            ir_steps: Some(super::Steps::default()),
+            ..Default::default()
+        };
+        s.mem.reserve("code".into(), 0x1000, 0x100);
+        s.mem.write_bytes(0x1000, bytes);
+        s.gather(crate::Gather {
+            entry_points: vec![crate::EntryPoint::Single(crate::IP::Flat(0x1000))],
+            ..Default::default()
+        });
+        let p = super::func::partition(&s.blocks, &s.jump_targets, 0x1000, &[]);
+        let cg = CodeGen::new(&s, false, false, false);
+        let r = cg
+            .try_ir(&p.funcs[0], &p, &s.blocks)
+            .unwrap_or_else(|e| panic!("flat-DOS {name} should step cleanly: {e:?}"));
+        let has_trap = r
+            .blocks
+            .iter()
+            .flat_map(|b| &b.ops)
+            .any(|op| matches!(op, ir::Op::Br(ir::Target::Out(e)) if e.kind == ir::EXIT_TRAP));
+        assert!(has_trap, "flat-DOS {name} must emit EXIT_TRAP step");
+    }
+
+    // 4. H216: `ffree st(0); ffree st(1); fincstp; fincstp` mixes an unpaired compiled
+    //    `ffree st(0)` with stepped `fincstp`s, which would pop three times if compiled+stepped.
+    //    `try_ir` must refuse the whole function aloud (in both flat DOS and 32-bit Windows) so
+    //    F1 routes it to the interpreter instead.
+    let h216 = &[0xdd, 0xc0, 0xdd, 0xc1, 0xd9, 0xf7, 0xd9, 0xf7, 0xc3];
+    for flat_dos in [true, false] {
+        let mut s = State {
+            module: Module::Windows(WindowsModule {
+                bits: 32,
+                flat_dos,
+                image_base: 0x1000,
+                entry_point: 0x1000,
+                code_memory: 0x1000..0x2000,
+                ..Default::default()
+            }),
+            ir_steps: Some(super::Steps::default()),
+            ..Default::default()
+        };
+        s.mem.reserve("code".into(), 0x1000, 0x100);
+        s.mem.write_bytes(0x1000, h216);
+        s.gather(crate::Gather {
+            entry_points: vec![crate::EntryPoint::Single(crate::IP::Flat(0x1000))],
+            ..Default::default()
+        });
+        let p = super::func::partition(&s.blocks, &s.jump_targets, 0x1000, &[]);
+        let cg = CodeGen::new(&s, false, false, false);
+        let err = cg
+            .try_ir(&p.funcs[0], &p, &s.blocks)
+            .expect_err("ffree st(0); ffree st(1); fincstp; fincstp must be refused aloud");
+        assert_eq!(
+            err.0, "unpaired fincstp with ffree st(0)",
+            "flat_dos={flat_dos}: {err:?}"
+        );
+    }
+}
+
+/// R15: flat-DOS modules use depth-checked `f_X` wrappers unwound on hardware timer ticks
+/// (`MAX_DEPTH = 0`), so `kept_entries` must keep ordinary call return addresses (`kept::RETURN`)
+/// while Win32 modules continue to drop them per `X86_64.resumes_at_returns`.
+#[test]
+fn flat_dos_keeps_call_return_entries() {
+    // 0x1000: call 0x1010 (5 bytes); 0x1005: inc eax; ret. 0x1010: dec eax; ret.
+    let code: [(u32, &[u8]); 3] = [
+        (0x1000, &[0xe8, 0x0b, 0x00, 0x00, 0x00]),
+        (0x1005, &[0x40, 0xc3]),
+        (0x1010, &[0x48, 0xc3]),
+    ];
+    let blocks = super::tests::blocks32(&code);
+    let part = partition(&[(0x1000, &[0x1000, 0x1005]), (0x1010, &[0x1010])], &[]);
+
+    let dos_state = module(true);
+    let dos_kept = CodeGen::new(&dos_state, false, false, false).kept_entries(&part, &blocks);
+    assert!(
+        dos_kept.keeps(0x1005),
+        "flat DOS must keep call return address 0x1005 in Kept"
+    );
+
+    let win_state = module(false);
+    let win_kept = CodeGen::new(&win_state, false, false, false).kept_entries(&part, &blocks);
+    assert!(
+        !win_kept.keeps(0x1005),
+        "Win32 native must keep dropping ordinary call return address 0x1005"
+    );
+}
+
+/// R7 (issue 2309): under `TC_ATOMICS=1`, flat DOS `xchg` and `lock add` stay plain loads/stores
+/// (no `Op::Swap`/`Op::Locked`) so `--vga-planar` routes accesses to 0xA0000 through the VGA
+/// planar helpers, while Win32 `xchg` still emits `Op::Swap` / `@tcir_xchg`.
+#[test]
+fn dos_xchg_and_lock_stay_plain_under_tc_atomics() {
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
+    // xchg [0xA0000], al; ret / lock add [0xA0000], al; ret
+    let xchg_code: [(u32, &[u8]); 1] = [(0x1000, &[0x86, 0x05, 0x00, 0x00, 0x0a, 0x00, 0xc3])];
+    let lock_code: [(u32, &[u8]); 1] =
+        [(0x1000, &[0xf0, 0x00, 0x05, 0x00, 0x00, 0x0a, 0x00, 0xc3])];
+    let part = partition(&[(0x1000, &[0x1000])], &[]);
+
+    let is_atomic = |o: &ir::Op| matches!(o, ir::Op::Swap { .. } | ir::Op::Locked { .. });
+
+    super::ATOMICS_TEST.set(Some(true));
+    let mut dos_state = module(true);
+    dos_state.vga_planar = true;
+    let xchg_blocks = super::tests::blocks32(&xchg_code);
+    let lock_blocks = super::tests::blocks32(&lock_code);
+    let dos_xchg = CodeGen::new(&dos_state, false, false, false)
+        .try_ir(&part.funcs[0], &part, &xchg_blocks)
+        .unwrap();
+    let dos_lock = CodeGen::new(&dos_state, false, false, false)
+        .try_ir(&part.funcs[0], &part, &lock_blocks)
+        .unwrap();
+    let win_state = module(false);
+    let win_xchg = CodeGen::new(&win_state, false, false, false)
+        .try_ir(&part.funcs[0], &part, &xchg_blocks)
+        .unwrap();
+    super::ATOMICS_TEST.set(None);
+
+    assert_eq!(count(&dos_xchg, is_atomic), 0, "flat DOS xchg stays plain");
+    assert_eq!(
+        count(&dos_lock, is_atomic),
+        0,
+        "flat DOS lock add stays plain"
+    );
+    assert_eq!(count(&win_xchg, is_atomic), 1, "Win32 xchg is atomic");
+
+    let dos_ll = crate::llvm::module_tc_dos_planar(
+        &[&dos_xchg],
+        &|_| None,
+        false,
+        None,
+        crate::llvm::Addresses::Flat,
+        true,
+    );
+    assert!(!dos_ll.contains("call i32 @tcir_xchg("), "{dos_ll}");
+    assert!(
+        dos_ll.contains("call i32 @tcir_vga_read_1(")
+            && dos_ll.contains("call void @tcir_vga_write_1("),
+        "flat DOS planar xchg must go through VGA helpers: {dos_ll}"
+    );
+    let win_ll = crate::llvm::module_tc(&[&win_xchg], &|_| None);
+    assert!(win_ll.contains("call i32 @tcir_xchg("), "{win_ll}");
+}
+
+/// R7 (issues 1767, 891): in flat DOS IR, `lss esp` adds `SegBase(SS)` while `lss eax` loads the
+/// raw offset without `SegBase`; `mov ss, dx; mov esp, eax` pairs only when immediately adjacent
+/// in the same block.
+#[test]
+fn lss_and_mov_ss_stack_switch_rules() {
+    // lss esp, [0x442400]; ret vs lss eax, [0x442400]; ret
+    let lss_esp = lower(&[(0x1000, &[0x0f, 0xb2, 0x25, 0x00, 0x24, 0x44, 0x00, 0xc3])]);
+    assert_eq!(count(&lss_esp, is_base), 1, "lss esp must add SS base");
+    let lss_eax = lower(&[(0x1000, &[0x0f, 0xb2, 0x05, 0x00, 0x24, 0x44, 0x00, 0xc3])]);
+    assert_eq!(count(&lss_eax, is_base), 0, "lss eax must load raw offset");
+
+    // Adjacent `mov ss, dx; mov esp, eax; ret` adds SS base.
+    let adj = lower(&[(0x1000, &[0x8e, 0xd2, 0x89, 0xc4, 0xc3])]);
+    assert_eq!(
+        count(&adj, is_base),
+        1,
+        "adjacent mov ss; mov esp must add SS base"
+    );
+    // Separated by nop: `mov ss, dx; nop; mov esp, eax; ret` does NOT add SS base.
+    let gap = lower(&[(0x1000, &[0x8e, 0xd2, 0x90, 0x89, 0xc4, 0xc3])]);
+    assert_eq!(
+        count(&gap, is_base),
+        0,
+        "non-adjacent mov ss; nop; mov esp must not add SS base"
+    );
+    // Across a jump into another block: `mov ss, dx; jmp 0x1010` / `0x1010: mov esp, eax; ret`.
+    let xblk = lower(&[
+        (0x1000, &[0x8e, 0xd2, 0xeb, 0x0c]),
+        (0x1010, &[0x89, 0xc4, 0xc3]),
+    ]);
+    assert_eq!(
+        count(&xblk, is_base),
+        0,
+        "cross-block mov ss -> mov esp must not add SS base"
+    );
+}
+
+/// R7 (issue 1502 & `tests_addr16`): `67 F3 6E` (`addr16 rep outsb`) sets `STR_ADDR16` on
+/// `Op::Dos { id: STR_IO }`, while `F3 6E` clears it; `67 26 lea eax, es:[bx+1]` adds no segment
+/// base, while `67 26 cmp byte ptr es:[bx], 77h` adds `SegBase(ES)`.
+#[test]
+fn addr16_rep_outsb_and_lea_rules() {
+    let str_io_flags = |bytes: &[u8]| -> u32 {
+        let r = lower(&[(0x1000, bytes)]);
+        for b in &r.blocks {
+            for op in &b.ops {
+                if let ir::Op::Dos {
+                    id: runtime::tcir_dos::STR_IO,
+                    a,
+                    ..
+                } = *op
+                    && let ir::Op::Const(how) = b.ops[a as usize]
+                {
+                    return how;
+                }
+            }
+        }
+        panic!("missing STR_IO op for {bytes:x?}");
+    };
+    let how16 = str_io_flags(&[0x67, 0xf3, 0x6e, 0xc3]);
+    let how32 = str_io_flags(&[0xf3, 0x6e, 0xc3]);
+    assert_ne!(
+        how16 & runtime::tcir_dos::STR_ADDR16,
+        0,
+        "67 F3 6E must set STR_ADDR16: {how16:#x}"
+    );
+    assert_eq!(
+        how32 & runtime::tcir_dos::STR_ADDR16,
+        0,
+        "F3 6E must clear STR_ADDR16: {how32:#x}"
+    );
+
+    // 67 26 8D 47 01: lea eax, es:[bx+1] -> no SegBase; 67 26 80 3F 77: cmp es:[bx], 77h -> SegBase.
+    let lea16 = lower(&[(0x1000, &[0x67, 0x26, 0x8d, 0x47, 0x01, 0xc3])]);
+    assert_eq!(count(&lea16, is_base), 0, "67 26 lea takes no segment base");
+    let cmp16 = lower(&[(0x1000, &[0x67, 0x26, 0x80, 0x3f, 0x77, 0xc3])]);
+    assert_eq!(count(&cmp16, is_base), 1, "67 26 cmp es:[bx] adds ES base");
 }

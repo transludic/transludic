@@ -56,6 +56,18 @@ pub struct Row {
     /// What opt and llc need beside the generated crate's own arguments: features, and an ABI.
     pub features: &'static str,
     pub abi: Option<&'static str>,
+    /// Whether calls and tail jumps check `Context::depth` against `@tcir_max_depth` and refuse
+    /// with `EXIT_UNWIND`. True on wasm32 (fixed browser stack) and explicit checked-depth rows;
+    /// false on native x86-64/ARM64 where `Context::host_stack_floor` bounds host stack nesting
+    /// (unwinding outer frames to the trampoline only if the host stack actually runs out) and
+    /// attention is polled at loop headers and call-graph cycle cuts.
+    pub depth_checked: bool,
+    /// Whether ordinary call return addresses stay enterable in `K` (kept.rs). False on native
+    /// unchecked rows (ordinary calls stay live; a rare refusal at `host_stack_floor` unwinds
+    /// outer frames and resumes dropped return addresses via the interpreter, eliminating ~98% of
+    /// `tm_`), and false on wasm32 (which keeps outermost loop headers and recursive-function
+    /// return entries instead). True only on explicit finite-depth checked rows (`X86_64_CHECKED`).
+    pub resumes_at_returns: bool,
 }
 
 pub const X86_64: Row = Row {
@@ -69,6 +81,16 @@ pub const X86_64: Row = Row {
     mid_section: " section \".text.unlikely.mid\"",
     features: "",
     abi: None,
+    depth_checked: false,
+    resumes_at_returns: false,
+};
+
+/// x86-64 register form with per-call depth counter and refused exits preserved (for finite
+/// `THESEUS_MAX_DEPTH` / `ucdiff` / explicit depth-bound tests).
+pub const X86_64_CHECKED: Row = Row {
+    depth_checked: true,
+    resumes_at_returns: true,
+    ..X86_64
 };
 
 pub const ARM64: Row = Row {
@@ -82,6 +104,8 @@ pub const ARM64: Row = Row {
     mid_section: "",
     features: "",
     abi: None,
+    depth_checked: false,
+    resumes_at_returns: false,
 };
 
 pub const WASM32: Row = Row {
@@ -95,6 +119,8 @@ pub const WASM32: Row = Row {
     mid_section: "",
     features: "+multivalue,+tail-call",
     abi: Some("experimental-mv"),
+    depth_checked: true,
+    resumes_at_returns: false,
 };
 
 pub const ROWS: [&Row; 3] = [&X86_64, &ARM64, &WASM32];
@@ -156,6 +182,17 @@ impl Row {
         self.returns_state
     }
 
+    /// Whether the exit kind and pc are packed in the upper halves of ESP and EDI.
+    pub fn packed(&self) -> bool {
+        self.packed
+    }
+
+    /// Whether this target uses the shared `@tcir_enter` / `@tr_via` / `@tr_via_iat` entry model
+    /// (native x86-64 and ARM64 register-form bodies, omitting per-function `t_X` wrappers).
+    pub fn native_shared_entry(&self) -> bool {
+        self.arch == "x86_64" || self.arch == "aarch64"
+    }
+
     /// Whether guest register `r` comes back with something in its upper half. Only these are
     /// i64: a value a function never touched would need its upper half cleared to be one.
     fn wide(&self, r: usize) -> bool {
@@ -203,7 +240,7 @@ impl Row {
 
     /// `declare` of the body `name`.
     pub fn declare(&self, name: &str) -> String {
-        let vis = if self.arch == "x86_64" {
+        let vis = if self.native_shared_entry() {
             "hidden"
         } else {
             "dso_local"
@@ -225,16 +262,23 @@ impl Row {
     }
 
     /// `define` with a linkage (a trailing space included) and further attributes (a leading
-    /// one).
+    /// one). Native unchecked rows add `"probe-stack"="inline-asm"` so any frame larger than a
+    /// page probes downward instead of jumping over the stack guard.
     pub fn define_as(&self, name: &str, linkage: &str, more: &str) -> String {
-        let linkage = if (linkage.is_empty() || linkage == "dso_local ") && self.arch == "x86_64" {
-            "hidden "
-        } else {
-            linkage
-        };
+        let linkage =
+            if (linkage.is_empty() || linkage == "dso_local ") && self.native_shared_entry() {
+                "hidden "
+            } else {
+                linkage
+            };
         let regs = REGS.map(|r| format!(" %{r}"));
+        let probe = if !self.depth_checked {
+            " \"probe-stack\"=\"inline-asm\""
+        } else {
+            ""
+        };
         format!(
-            "define {linkage}{}{} @{name}({}){}{more} {{\n",
+            "define {linkage}{}{} @{name}({}){}{probe}{more} {{\n",
             space(self.convention),
             self.result(),
             self.list(

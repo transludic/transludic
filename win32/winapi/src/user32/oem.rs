@@ -92,7 +92,7 @@ fn len_with_nul(ctx: &Context, call: &str, s: u32) -> Option<u32> {
 
 /// Wine: dlls/user32/lstr.c CharToOemBuffA: FALSE for a NULL source or destination; else the
 /// `len` bytes converted ANSI -> Unicode -> OEM with code page 437's best fit (WideCharToMultiByte), TRUE.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CharToOemBuffA(ctx: &mut Context, lpszSrc: u32, lpszDst: u32, cchDstLength: u32) -> bool {
     convert(
         ctx,
@@ -105,7 +105,7 @@ pub fn CharToOemBuffA(ctx: &mut Context, lpszSrc: u32, lpszDst: u32, cchDstLengt
 }
 
 /// Wine: dlls/user32/lstr.c CharToOemA: CharToOemBuffA over the string and its NUL.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CharToOemA(ctx: &mut Context, pSrc: u32, pDst: u32) -> bool {
     if pSrc == 0 || pDst == 0 {
         return false;
@@ -117,7 +117,7 @@ pub fn CharToOemA(ctx: &mut Context, pSrc: u32, pDst: u32) -> bool {
 }
 
 /// Wine: dlls/user32/lstr.c OemToCharBuffA: OEM -> Unicode -> ANSI, as CharToOemBuffA.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn OemToCharBuffA(ctx: &mut Context, lpszSrc: u32, lpszDst: u32, cchDstLength: u32) -> bool {
     convert(
         ctx,
@@ -130,7 +130,7 @@ pub fn OemToCharBuffA(ctx: &mut Context, lpszSrc: u32, lpszDst: u32, cchDstLengt
 }
 
 /// Wine: dlls/user32/lstr.c OemToCharA: OemToCharBuffA over the string and its NUL.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn OemToCharA(ctx: &mut Context, pSrc: u32, pDst: u32) -> bool {
     if pSrc == 0 || pDst == 0 {
         return false;
@@ -164,7 +164,7 @@ fn wlen_with_nul(ctx: &Context, call: &str, s: u32) -> Option<u32> {
 /// Wine: dlls/user32/lstr.c CharToOemBuffW: FALSE for a NULL source or destination; else
 /// WideCharToMultiByte(CP_OEMCP, 0, s, len, d, len * 2, "_", NULL): one byte per character,
 /// embedded NULs too, '_' for a character code page 437 lacks; TRUE.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CharToOemBuffW(ctx: &mut Context, lpszSrc: u32, lpszDst: u32, cchDstLength: u32) -> bool {
     if lpszSrc == 0 || lpszDst == 0 {
         return false;
@@ -191,7 +191,7 @@ pub fn CharToOemBuffW(ctx: &mut Context, lpszSrc: u32, lpszDst: u32, cchDstLengt
 }
 
 /// Wine: dlls/user32/lstr.c CharToOemW: CharToOemBuffW over the string and its NUL.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CharToOemW(ctx: &mut Context, pSrc: u32, pDst: u32) -> bool {
     if pSrc == 0 || pDst == 0 {
         return false;
@@ -205,7 +205,7 @@ pub fn CharToOemW(ctx: &mut Context, pSrc: u32, pDst: u32) -> bool {
 /// Wine: dlls/user32/lstr.c OemToCharBuffW: FALSE for a NULL source or destination; else
 /// MultiByteToWideChar(CP_OEMCP, MB_PRECOMPOSED | MB_USEGLYPHCHARS, s, len, d, len): one
 /// character per byte, the glyph characters for the control bytes; TRUE.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn OemToCharBuffW(ctx: &mut Context, lpszSrc: u32, lpszDst: u32, cchDstLength: u32) -> bool {
     if lpszSrc == 0 || lpszDst == 0 {
         return false;
@@ -236,7 +236,7 @@ pub fn OemToCharBuffW(ctx: &mut Context, lpszSrc: u32, lpszDst: u32, cchDstLengt
 }
 
 /// Wine: dlls/user32/lstr.c OemToCharW: OemToCharBuffW over the string and its NUL.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn OemToCharW(ctx: &mut Context, pSrc: u32, pDst: u32) -> bool {
     if pSrc == 0 || pDst == 0 {
         return false;

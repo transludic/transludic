@@ -83,13 +83,12 @@ fn custom_dmo_inplace_process_receives_buffer_pcm() {
             let mut ctx = context_with(0x4_0000);
             crate::kernel32::init_state(0, 0..0);
             crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x1_0000, 0x2_0000);
-            let blocks = crate::reserved::with_reserved(vec![
+            ctx.blocks = crate::reserved::with_reserved(vec![
                 (FN_QI, dmo_qi as runtime::ContFn),
                 (FN_RELEASE, dmo_release),
                 (FN_DISCONTINUITY, dmo_discontinuity),
                 (FN_PROCESS, dmo_process),
             ]);
-            ctx.blocks = blocks;
 
             ctx.memory.write::<u32>(DMO_OBJ, DMO_VTBL);
             ctx.memory.write::<u32>(DMO_VTBL, FN_QI);
@@ -103,15 +102,21 @@ fn custom_dmo_inplace_process_receives_buffer_pcm() {
                 .write::<[u8; 4]>(PCM_ADDR, [0xad, 0x10, 0xda, 0x7a]);
             dsound::insert_test_buffer_with_pcm(BUF_OBJ, PCM_ADDR, 64);
 
-            FX.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((
-                    BUF_OBJ,
-                    vec![Filter {
+            {
+                let mut fx = lock_fx();
+                let id = fx.next_id;
+                fx.next_id = fx.next_id.wrapping_add(1);
+                fx.entries.push(FxEntry {
+                    id,
+                    buffer: BUF_OBJ,
+                    filters: vec![Filter {
                         clsid: [0x11; 16],
                         obj: DMO_OBJ,
                     }],
-                ));
+                    in_use: 0,
+                    retired: false,
+                });
+            }
 
             fx_discontinuity(&mut ctx, BUF_OBJ);
             assert_eq!(GOT_DISC.load(Ordering::Relaxed), 1);

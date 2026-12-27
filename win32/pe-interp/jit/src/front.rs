@@ -30,6 +30,10 @@ use crate::ir::*;
 mod dos;
 pub use dos::{dos_lowers, loads_ds};
 
+#[path = "front_real.rs"]
+mod real;
+pub use real::real_lowers;
+
 pub const MAX_INSTRS_PER_BLOCK: usize = 64;
 pub const MAX_BLOCKS: usize = 48;
 pub const MAX_INSTRS: usize = 768;
@@ -110,9 +114,9 @@ enum End {
     /// and only from its head, so it is in no index and is no entry of the function; it has
     /// the instruction's pc and comes after every block an address names.
     RepLoop,
-    /// tc: a block stopped before the trap at `pc` (its own start, or after its instructions):
-    /// leaves with EXIT_TRAP there.
-    Gap(u32),
+    /// tc: a block stopped before the trap at `.0` (its own start, or after its instructions),
+    /// with the next instruction at `.1`: leaves with EXIT_TRAP there.
+    Gap(u32, u32),
 }
 
 struct SBlock {
@@ -145,6 +149,10 @@ pub struct Formed {
     /// tc: the known targets of a jump-table `jmp` (by its address); its block branches to
     /// those that are blocks of the function, and any other address leaves with `EXIT_JUMP`.
     jumps: HashMap<u32, Vec<u32>>,
+    /// tc: indirect jumps in `jumps` whose target list is incomplete (trimmed against a
+    /// suspected neighbour or with unkept cross-function targets routed to the dispatcher):
+    /// the fallback exit is reachable and must keep all flags/regs/x87 (`Exit::incomplete`).
+    incomplete_jumps: HashSet<u32>,
     /// tc: the loop heads with a spin check (`ir::Op::Spin`), true for every time round.
     spins: HashMap<u32, bool>,
     /// tc: the loop heads with a loop barrier (`ir::Op::Barrier`).
@@ -169,6 +177,10 @@ pub struct Formed {
     /// tc: TC_IR_COUNT, the counted build: each straight run of code adds its guest
     /// instructions to the runtime's executed-instruction counters (`ir::Op::Count`).
     count: bool,
+    /// tc: TC_COVERAGE=1 / TC_COVERAGE=counts: guest block entry pc -> (coverage byte index,
+    /// tick). `tick == 0` stores 1 (`TC_COVERAGE=1`); `tick > 0` saturating-increments the byte
+    /// up to 255 and charges `tick` guest instructions to `tcir_cov_tick` (`TC_COVERAGE=counts`).
+    coverage: HashMap<u32, (u32, u32)>,
     /// tc: the instructions whose operands the program may patch, by address (Rust mode's
     /// smc_offsets: a writable section's, and detect_smc's): their displacement and first
     /// immediate are read from the code bytes at run time, as Rust mode reads them (get_op,
@@ -182,6 +194,8 @@ pub struct Formed {
     versions: HashMap<u32, Versions>,
     /// tc: a flat DOS module's function (front_dos.rs).
     dos: Option<dos::DosForm>,
+    /// tc: a real-mode 16-bit DOS module's function (front_real.rs).
+    real: Option<real::RealForm>,
     /// tc, a Windows image: the functions whose entry reads arithmetic flags a direct call
     /// hands them (tc func::flag_modes: they read them before writing them, or pass them back
     /// to a caller that reads them after the call). A way out through a call to any other
@@ -202,6 +216,10 @@ pub struct Formed {
     /// imports (not context-restoring ones), by instruction address. Combined with ESP-balanced
     /// pointer tail jumps in `pointer_tail_jumps()`.
     tail_jumps: HashSet<u32>,
+    /// tc, a Windows image: known net stack-pop (`ret N`, bytes popped past the return address)
+    /// of direct callees (`func::direct_ret_pops`), so `exit_flags()` preserves ESP tracking
+    /// across direct calls and flags intra-frame `push; ret` exits after a call (H320).
+    callee_pops: HashMap<u32, i32>,
     /// tc: the instructions left to an interpreter step (`tcfn::form_steps`), by address. Each
     /// block that reaches one leaves there with `EXIT_TRAP`, which comes back: whatever reads
     /// the region must take such an exit as reading and writing all the state (the registers,
@@ -317,6 +335,35 @@ impl Formed {
         self
     }
 
+    /// The jump `l` goes through a table with a case nobody may have found: one that is said to
+    /// (`incomplete_jumps`), or any with an index and no known targets (`jmp [ebx+ecx*4]`).
+    fn through_table(&self, l: &Instruction) -> bool {
+        self.incomplete_jumps.contains(&l.ip32())
+            || l.memory_index() != Register::None && !self.jumps.contains_key(&l.ip32())
+    }
+
+    /// tc, a Windows image: known `ret N` stack cleanup (bytes past the return address) of direct
+    /// callees (`callee_pops`), used by `exit_flags()` to preserve ESP tracking across direct
+    /// calls (H320).
+    pub fn with_callee_pops(mut self, pops: HashMap<u32, i32>) -> Self {
+        self.callee_pops = pops;
+        self
+    }
+}
+
+/// Per-region exit flag overrides computed before liveness:
+/// - `tail_jumps`: indirect jumps proven to leave at `entry_esp` (or known non-context Windows
+///   imports), where flags are dead.
+/// - `intra_rets`: `End::Ret` instructions that may execute as intra-frame `push target; ret`
+///   (`esp <= entry_esp` after the pop), where flags stay live even when `!returns_flags` (H273).
+#[derive(Default)]
+struct ExitFlags {
+    tail_jumps: HashSet<u32>,
+    intra_rets: HashSet<u32>,
+    unknown_esp_rets: u32,
+}
+
+impl Formed {
     /// True if any address-taken block inside this function reads arithmetic flags at its start.
     /// Such a function may be using an un-tabled `jmp reg` / `jmp [mem]` as an intra-function
     /// computed jump into flag-reading code (e.g. an unrolled `adc` chain) rather than a tail call.
@@ -352,7 +399,7 @@ impl Formed {
                     mark(l.next_ip32(), &mut has_pred);
                 }
                 (End::Jmp, Some(l)) => mark(l.near_branch32(), &mut has_pred),
-                (End::Stop(pc) | End::Gap(pc), _) if self.tc => {
+                (End::Stop(pc) | End::Gap(pc, _), _) if self.tc => {
                     if let Some(s) = self.block_of(pc, b.frame)
                         && s != bi
                     {
@@ -466,7 +513,8 @@ impl Formed {
                     add(l.next_ip32(), succ, need);
                 }
                 (End::Jmp, Some(l)) => add(l.near_branch32(), succ, need),
-                (End::Stop(pc) | End::Gap(pc), _) if self.tc => match self.block_of(pc, b.frame) {
+                (End::Stop(pc) | End::Gap(pc, _), _) if self.tc => match self.block_of(pc, b.frame)
+                {
                     Some(s) if s != bi => succ.push(s),
                     _ => *need |= self.need_jump(pc, b.frame),
                 },
@@ -539,38 +587,236 @@ impl Formed {
     }
 
     /// Indirect jumps (`End::JmpInd` with no jump table) that are tail calls to a callee rather
-    /// than intra-function computed jumps or `longjmp`: those explicitly marked as non-context
-    /// Windows imports (`tail_jumps`), plus in a non-split function any `jmp reg` / `jmp [base+d]`
-    /// (no scaled index) where every reachable path from entry arrives with `esp == entry_esp`.
-    fn pointer_tail_jumps(&self) -> HashSet<u32> {
+    /// than intra-function computed jumps or `longjmp` (`tail_jumps`), plus `End::Ret` sites that
+    /// may be intra-frame `push target; ret` (`intra_rets`, H273).
+    fn exit_flags(&self) -> ExitFlags {
         let mut out = if self.call_reads.is_some() {
-            self.tail_jumps.clone()
+            ExitFlags {
+                tail_jumps: self.tail_jumps.clone(),
+                intra_rets: HashSet::new(),
+                unknown_esp_rets: 0,
+            }
         } else {
-            return HashSet::new();
+            return ExitFlags::default();
         };
-        if self.siblings.is_some() {
+        // Not one through a table with a case nobody may have found (3429).
+        let through_pointer =
+            |l: &Instruction| !self.jumps.contains_key(&l.ip32()) && !self.through_table(l);
+        let has_tail_candidate = self.siblings.is_none()
+            && self.blocks.iter().any(|b| {
+                b.frame == 0
+                    && b.end == End::JmpInd
+                    && b.to > b.from
+                    && (self.instrs.get(b.to - 1))
+                        .is_some_and(|l| through_pointer(l) && !out.tail_jumps.contains(&l.ip32()))
+            });
+        let has_ret_candidate = !self.returns_flags
+            && self.blocks.iter().any(|b| {
+                b.frame == 0
+                    && b.end == End::Ret
+                    && b.to > b.from
+                    && self
+                        .instrs
+                        .get(b.to - 1)
+                        .is_some_and(|l| l.code() != Code::Iretd)
+            })
+            && self.instrs.iter().any(|i| {
+                matches!(
+                    i.mnemonic(),
+                    Mnemonic::Push
+                        | Mnemonic::Pusha
+                        | Mnemonic::Pushad
+                        | Mnemonic::Pushf
+                        | Mnemonic::Pushfd
+                        | Mnemonic::Sub
+                        | Mnemonic::Add
+                        | Mnemonic::Lea
+                ) || (i.op_count() > 0
+                    && i.op0_kind() == OpKind::Memory
+                    && i.memory_base() == Register::ESP)
+            });
+        // A jump that may go to a flag reader inside the function is no tail call (P5, U1).
+        let has_tail_candidate = has_tail_candidate && !self.has_address_taken_flag_reader();
+        if !has_tail_candidate && !has_ret_candidate {
             return out;
         }
-        let has_candidate = self.blocks.iter().any(|b| {
-            b.frame == 0
-                && b.end == End::JmpInd
-                && b.to > b.from
-                && self.instrs.get(b.to - 1).is_some_and(|l| {
-                    !self.jumps.contains_key(&l.ip32())
-                        && !out.contains(&l.ip32())
-                        && l.memory_index() == Register::None
-                })
-        });
-        if !has_candidate || self.has_address_taken_flag_reader() {
-            return out;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Esp {
+            Exact(i32),
+            Range(i32, i32),
+            /// Relative stack offset after an unknown-pop call: `rel` is the delta since the
+            /// baseline, `high` is the highest `rel` reached (cleanup high-water), and `wrote_at`
+            /// is the highest `rel` written via `push` or a store to `[esp + disp]` (`i32::MIN`
+            /// = none). A normal frameless epilogue (`add esp, N; pop reg; ret`) stays clean
+            /// (`rel >= high && !wrote_high`), while `push T; ret` or `mov [esp], T; ret`
+            /// after an unknown-pop call makes `rel < high || wrote_high` (H366/H434 without
+            /// disabling dead-flag elimination on ordinary import/pointer callers or stores above
+            /// the return slot).
+            AfterCall {
+                rel: i32,
+                high: i32,
+                wrote_high: bool,
+            },
+            /// Normalized join of mismatching clean states (keeps lattice height finite).
+            CleanJoin,
+            /// Truly dynamic ESP (e.g. `sub esp, eax`) or dirty mismatching join.
+            Unknown,
         }
-        // Forward tracking of (esp - entry_esp, ebp - entry_esp) per block.
+        impl Esp {
+            fn clean_call() -> Self {
+                Esp::AfterCall {
+                    rel: 0,
+                    high: 0,
+                    wrote_high: false,
+                }
+            }
+            fn is_clean(self) -> bool {
+                match self {
+                    Esp::Exact(d) => d >= 0,
+                    Esp::Range(lo, _) => lo >= 0,
+                    Esp::AfterCall {
+                        rel,
+                        high,
+                        wrote_high,
+                    } => rel >= high && !wrote_high,
+                    Esp::CleanJoin => true,
+                    Esp::Unknown => false,
+                }
+            }
+            fn add(self, d: i32) -> Self {
+                match self {
+                    Esp::Exact(x) => Esp::Exact(x.wrapping_add(d)),
+                    Esp::Range(lo, hi) => Esp::Range(lo.saturating_add(d), hi.saturating_add(d)),
+                    Esp::AfterCall {
+                        rel,
+                        high,
+                        wrote_high,
+                    } => {
+                        let nr = rel.saturating_add(d);
+                        if nr > high {
+                            Esp::AfterCall {
+                                rel: nr,
+                                high: nr,
+                                wrote_high: false,
+                            }
+                        } else {
+                            Esp::AfterCall {
+                                rel: nr,
+                                high,
+                                wrote_high,
+                            }
+                        }
+                    }
+                    Esp::CleanJoin => Esp::AfterCall {
+                        rel: d,
+                        high: d.max(0),
+                        wrote_high: false,
+                    },
+                    Esp::Unknown => Esp::Unknown,
+                }
+            }
+            fn push(self, bytes: i32) -> Self {
+                self.add(-bytes)
+            }
+            fn write_esp(self, disp: Option<i32>, size: i32) -> Self {
+                match (self, disp) {
+                    (
+                        Esp::AfterCall {
+                            rel,
+                            high,
+                            wrote_high,
+                        },
+                        Some(d),
+                    ) => {
+                        let at = rel.saturating_add(d);
+                        let hit = at < high.saturating_add(4) && at.saturating_add(size) > high;
+                        Esp::AfterCall {
+                            rel,
+                            high,
+                            wrote_high: wrote_high || hit,
+                        }
+                    }
+                    (Esp::CleanJoin, Some(d)) => {
+                        let hit = d < 4 && d.saturating_add(size) > 0;
+                        Esp::AfterCall {
+                            rel: 0,
+                            high: 0,
+                            wrote_high: hit,
+                        }
+                    }
+                    (Esp::AfterCall { .. } | Esp::CleanJoin, None) => Esp::Unknown,
+                    (other, _) => other,
+                }
+            }
+            fn join_into(self, other: Self) -> Self {
+                use Esp::*;
+                if self == other {
+                    return self;
+                }
+                match (self, other) {
+                    (Exact(a), Exact(b)) => Range(a.min(b), a.max(b)),
+                    (Exact(a), Range(lo, hi)) => Range(lo.min(a), hi.max(a)),
+                    (Range(lo, hi), Exact(a)) if a >= lo && a <= hi => Range(lo, hi),
+                    (Range(l1, h1), Range(l2, h2)) if l2 >= l1 && h2 <= h1 => Range(l1, h1),
+                    (Unknown, _) | (_, Unknown) => Unknown,
+                    (a, b) if a.is_clean() && b.is_clean() => CleanJoin,
+                    _ => Unknown,
+                }
+            }
+            /// Whether `ret` at this ESP state may pop a return address written by the function
+            /// itself (H273, H366, H403, H432, H434).
+            ///
+            /// Accepted hand-written edge cases (H434/H470/H480): flags dropped where ESP is unknown;
+            /// stores above `high` that are later popped into place; blocks behind a sibling-seeded
+            /// chunk block; partial/wider slot-0 writes and `pop dword [esp]`; a return slot written
+            /// through `[ebp+4]` in a chunk; slot-0 overwrites after an unknown-pop call via string
+            /// stores or copies of ESP.
+            fn may_be_intra(self, wrote_slot_0: bool) -> bool {
+                match self {
+                    // H403 + H432: any `d < 0` pops a slot below entry ESP (including `push T;
+                    // ret 4`), and `d == 0` is intra-frame when the function itself wrote slot 0.
+                    Esp::Exact(d) => d < 0 || (d == 0 && wrote_slot_0),
+                    Esp::Range(lo, _) => lo < 0 || (lo <= 0 && wrote_slot_0),
+                    Esp::AfterCall {
+                        rel,
+                        high,
+                        wrote_high,
+                    } => rel < high || wrote_high,
+                    Esp::CleanJoin => false,
+                    // H366 scope cut: with unknown ESP we do not keep flags at `ret` (counted and
+                    // warned once per module, H433).
+                    Esp::Unknown => false,
+                }
+            }
+        }
+        // Track offsets from entry ESP in [ESP, EBP, EBX, ESI, EDI].
+        let slot = |r: Register| -> Option<usize> {
+            match r {
+                Register::ESP => Some(0),
+                Register::EBP => Some(1),
+                Register::EBX => Some(2),
+                Register::ESI => Some(3),
+                Register::EDI => Some(4),
+                _ => None,
+            }
+        };
+        let sub_slot = |r: Register| -> Option<usize> {
+            match r {
+                Register::ESP | Register::SP => Some(0),
+                Register::EBP | Register::BP => Some(1),
+                Register::EBX | Register::BX | Register::BL | Register::BH => Some(2),
+                Register::ESI | Register::SI => Some(3),
+                Register::EDI | Register::DI => Some(4),
+                _ => None,
+            }
+        };
         let n = self.blocks.len();
-        let mut state: Vec<Option<(Option<i32>, Option<i32>)>> = vec![None; n];
-        state[0] = Some((Some(0), None));
-        let mut work = vec![0usize];
-        let step_esp = |i: &Instruction, esp: &mut Option<i32>, ebp: &mut Option<i32>| {
+        let mut info = iced_x86::InstructionInfoFactory::new();
+        let mut step_esp = |i: &Instruction, st: &mut [Esp; 5], wrote_slot_0: &mut bool| {
             use Mnemonic::*;
+            if st.iter().all(|&s| s == Esp::Unknown) {
+                return;
+            }
             let imm_patched = self.imm_patched(i);
             let disp_patched = self.patched.get(&i.ip32()).is_some_and(|p| p.disp.1 != 0);
             match i.mnemonic() {
@@ -580,205 +826,381 @@ impl Formed {
                         Code::Push_r16 | Code::Push_rm16 | Code::Pushw_imm8 | Code::Push_imm16
                     ) =>
                 {
-                    *esp = esp.map(|d| d.wrapping_sub(4));
+                    st[0] = st[0].push(4);
+                    if matches!(st[0], Esp::Exact(0))
+                        || matches!(st[0], Esp::Range(lo, hi) if lo <= 0 && hi >= 0)
+                    {
+                        *wrote_slot_0 = true;
+                    }
                 }
-                Pusha | Pushad => *esp = esp.map(|d| d.wrapping_sub(32)),
-                Pushfd => *esp = esp.map(|d| d.wrapping_sub(4)),
-                Pushf => *esp = esp.map(|d| d.wrapping_sub(2)),
+                Pusha | Pushad => {
+                    st[0] = st[0].push(32);
+                    if matches!(st[0], Esp::Exact(d) if d <= 0 && d + 32 > 0)
+                        || matches!(st[0], Esp::Range(lo, hi) if lo <= 0 && hi + 32 > 0)
+                    {
+                        *wrote_slot_0 = true;
+                    }
+                }
+                Pushfd => {
+                    st[0] = st[0].push(4);
+                    if matches!(st[0], Esp::Exact(0))
+                        || matches!(st[0], Esp::Range(lo, hi) if lo <= 0 && hi >= 0)
+                    {
+                        *wrote_slot_0 = true;
+                    }
+                }
+                Pushf => st[0] = st[0].push(2),
                 Pop if i.op_count() == 1
                     && !matches!(i.code(), Code::Pop_r16 | Code::Pop_rm16)
                     && !(i.op0_kind() == OpKind::Register
                         && matches!(i.op0_register(), Register::ESP | Register::SP)) =>
                 {
-                    if i.op0_kind() == OpKind::Register && i.op0_register() == Register::EBP {
-                        *ebp = None;
+                    if i.op0_kind() == OpKind::Register
+                        && let Some(k) = sub_slot(i.op0_register())
+                    {
+                        st[k] = Esp::Unknown;
                     }
-                    *esp = esp.map(|d| d.wrapping_add(4));
+                    st[0] = st[0].add(4);
                 }
                 Popa | Popad => {
-                    *esp = esp.map(|d| d.wrapping_add(32));
-                    *ebp = None;
+                    st[0] = st[0].add(32);
+                    for s in &mut st[1..] {
+                        *s = Esp::Unknown;
+                    }
                 }
-                Popfd => *esp = esp.map(|d| d.wrapping_add(4)),
-                Popf => *esp = esp.map(|d| d.wrapping_add(2)),
+                Popfd => st[0] = st[0].add(4),
+                Popf => st[0] = st[0].add(2),
                 Add | Sub
                     if !imm_patched
                         && i.op0_kind() == OpKind::Register
-                        && i.op0_register() == Register::ESP
+                        && slot(i.op0_register()).is_some()
                         && matches!(
                             i.op1_kind(),
                             OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate32
                         ) =>
                 {
-                    let imm = i.immediate32() as i32;
-                    *esp = esp.map(|d| {
-                        if i.mnemonic() == Add {
-                            d.wrapping_add(imm)
-                        } else {
-                            d.wrapping_sub(imm)
-                        }
-                    });
+                    let k = slot(i.op0_register()).unwrap();
+                    let imm = match i.op1_kind() {
+                        OpKind::Immediate8 => i.immediate8() as i32,
+                        OpKind::Immediate8to32 => i.immediate8to32(),
+                        OpKind::Immediate32 => i.immediate32() as i32,
+                        _ => unreachable!(),
+                    };
+                    let delta = if i.mnemonic() == Add {
+                        imm
+                    } else {
+                        imm.wrapping_neg()
+                    };
+                    st[k] = st[k].add(delta);
                 }
                 Mov if i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register => {
-                    match (i.op0_register(), i.op1_register()) {
-                        (Register::EBP, Register::ESP) => *ebp = *esp,
-                        (Register::ESP, Register::EBP) => *esp = *ebp,
-                        (Register::ESP | Register::SP, _) => *esp = None,
-                        (Register::EBP | Register::BP, _) => *ebp = None,
-                        _ => {}
+                    if let Some(dst) = slot(i.op0_register()) {
+                        st[dst] = slot(i.op1_register()).map_or(Esp::Unknown, |src| st[src]);
+                    } else if let Some(dst) = sub_slot(i.op0_register()) {
+                        st[dst] = Esp::Unknown;
                     }
                 }
                 Lea if !disp_patched
                     && i.op0_kind() == OpKind::Register
-                    && i.op0_register() == Register::ESP
+                    && slot(i.op0_register()).is_some()
                     && i.memory_index() == Register::None =>
                 {
+                    let dst = slot(i.op0_register()).unwrap();
                     let disp = i.memory_displacement32() as i32;
-                    *esp = match i.memory_base() {
-                        Register::ESP => esp.map(|d| d.wrapping_add(disp)),
-                        Register::EBP => ebp.map(|d| d.wrapping_add(disp)),
-                        _ => None,
-                    };
+                    st[dst] = slot(i.memory_base()).map_or(Esp::Unknown, |b| st[b].add(disp));
                 }
                 Leave => {
-                    *esp = ebp.map(|d| d.wrapping_add(4));
-                    *ebp = None;
+                    // H470 / H480: in a split chunk, EBP is unknown at chunk entry, so `leave`
+                    // resets ESP to a clean baseline (allowing a subsequent `cmp; push T; ret`
+                    // in the chunk to keep flags live instead of staying `Esp::Unknown`).
+                    st[0] = if self.siblings.is_some() && st[1] == Esp::Unknown {
+                        Esp::clean_call()
+                    } else {
+                        st[1].add(4)
+                    };
+                    st[1] = Esp::Unknown;
                 }
                 _ => {
-                    let writes_reg = |r: Register| {
-                        (i.op0_kind() == OpKind::Register && i.op0_register() == r)
-                            || (matches!(i.mnemonic(), Xchg | Xadd | Cmpxchg)
-                                && i.op1_kind() == OpKind::Register
-                                && i.op1_register() == r)
-                    };
-                    if writes_reg(Register::ESP)
-                        || writes_reg(Register::SP)
-                        || matches!(i.mnemonic(), Enter | Push | Pop | Ret | Retf | Iretd)
-                    {
-                        *esp = None;
+                    // H299: clear any tracked register written explicitly or implicitly
+                    // (e.g. ESI/EDI by movs/lods/stos/scas/cmps, EBX by cpuid, ESP/EBP by enter).
+                    let ins_info = info.info(i);
+                    for u in ins_info.used_registers() {
+                        if matches!(
+                            u.access(),
+                            iced_x86::OpAccess::Write
+                                | iced_x86::OpAccess::CondWrite
+                                | iced_x86::OpAccess::ReadWrite
+                                | iced_x86::OpAccess::ReadCondWrite
+                        ) && let Some(k) = sub_slot(u.register())
+                        {
+                            st[k] = Esp::Unknown;
+                        }
                     }
-                    if writes_reg(Register::EBP)
-                        || writes_reg(Register::BP)
-                        || matches!(i.mnemonic(), Enter)
-                    {
-                        *ebp = None;
+                    // H366 + H403: record stores to `[esp/ebp/ebx/esi/edi + disp]` so
+                    // `mov [esp], T; ret` marks slot 0 (when exact) or `wrote_at` (when after a
+                    // call or inside a split chunk).
+                    for m in ins_info.used_memory() {
+                        if !matches!(
+                            m.access(),
+                            iced_x86::OpAccess::Write
+                                | iced_x86::OpAccess::CondWrite
+                                | iced_x86::OpAccess::ReadWrite
+                                | iced_x86::OpAccess::ReadCondWrite
+                        ) {
+                            continue;
+                        }
+                        let disp = (i.memory_index() == Register::None && !disp_patched)
+                            .then(|| i.memory_displacement32() as i32);
+                        if m.base() == Register::ESP
+                            && matches!(st[0], Esp::AfterCall { .. } | Esp::CleanJoin)
+                        {
+                            let sz = (m.memory_size().size() as i32).max(1);
+                            st[0] = st[0].write_esp(disp, sz);
+                        }
+                        if let Some(k) = slot(m.base())
+                            && let Some(d) = disp
+                        {
+                            match st[k] {
+                                Esp::Exact(b) if b.wrapping_add(d) == 0 => *wrote_slot_0 = true,
+                                Esp::Range(lo, hi)
+                                    if lo.saturating_add(d) <= 0 && hi.saturating_add(d) >= 0 =>
+                                {
+                                    *wrote_slot_0 = true
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
             }
         };
         let push_edge = |to: usize,
-                         next: (Option<i32>, Option<i32>),
-                         state: &mut [Option<(Option<i32>, Option<i32>)>],
+                         next: ([Esp; 5], bool),
+                         state: &mut [Option<([Esp; 5], bool)>],
                          work: &mut Vec<usize>| {
-            match state[to] {
+            match &mut state[to] {
                 None => {
                     state[to] = Some(next);
                     work.push(to);
                 }
                 Some(old) => {
                     let joined = (
-                        if old.0 == next.0 { old.0 } else { None },
-                        if old.1 == next.1 { old.1 } else { None },
+                        std::array::from_fn(|k| old.0[k].join_into(next.0[k])),
+                        old.1 || next.1,
                     );
-                    if joined != old {
-                        state[to] = Some(joined);
+                    if joined != *old {
+                        *old = joined;
                         work.push(to);
                     }
                 }
             }
         };
-        while let Some(bi) = work.pop() {
-            let Some((mut esp, mut ebp)) = state[bi] else {
-                continue;
-            };
-            let b = &self.blocks[bi];
-            let instrs = self.instrs.get(b.from..b.to).unwrap_or(&[]);
-            let ends = !matches!(b.end, End::Stop(_) | End::Gap(_));
-            let body = if ends {
-                instrs.split_last().map_or(&[][..], |(_, r)| r)
-            } else {
-                instrs
-            };
-            for i in body {
-                step_esp(i, &mut esp, &mut ebp);
-            }
-            let last = instrs.last();
-            match (b.end, last) {
-                (End::Jcc, Some(l)) => {
-                    if let Some(s) = self.block_of(l.near_branch32(), b.frame) {
-                        push_edge(s, (esp, ebp), &mut state, &mut work);
+        let mut run_esp = |use_callee_pops: bool,
+                           entry_esp: Esp|
+         -> Vec<Option<([Esp; 5], bool)>> {
+            let mut state: Vec<Option<([Esp; 5], bool)>> = vec![None; n];
+            state[0] = Some((
+                [
+                    entry_esp,
+                    Esp::Unknown,
+                    Esp::Unknown,
+                    Esp::Unknown,
+                    Esp::Unknown,
+                ],
+                false,
+            ));
+            let mut work = vec![0usize];
+            let mut seed_siblings = use_callee_pops && self.siblings.is_some();
+            loop {
+                while let Some(bi) = work.pop() {
+                    let Some((mut st, mut wrote0)) = state[bi] else {
+                        continue;
+                    };
+                    let b = &self.blocks[bi];
+                    let instrs = self.instrs.get(b.from..b.to).unwrap_or(&[]);
+                    let ends = !matches!(b.end, End::Stop(_) | End::Gap(_, _));
+                    let body = if ends {
+                        instrs.split_last().map_or(&[][..], |(_, r)| r)
+                    } else {
+                        instrs
+                    };
+                    for i in body {
+                        step_esp(i, &mut st, &mut wrote0);
                     }
-                    if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
-                        push_edge(s, (esp, ebp), &mut state, &mut work);
-                    }
-                }
-                (End::Jmp, Some(l)) => {
-                    if let Some(s) = self.block_of(l.near_branch32(), b.frame) {
-                        push_edge(s, (esp, ebp), &mut state, &mut work);
-                    }
-                }
-                (End::Stop(pc), _)
-                    if self.tc && self.block_of(pc, b.frame).is_some_and(|s| s != bi) =>
-                {
-                    if let Some(s) = self.block_of(pc, b.frame) {
-                        push_edge(s, (esp, ebp), &mut state, &mut work);
-                    }
-                }
-                (End::Call | End::CallInd, Some(l)) if self.tc => {
-                    if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
-                        // Conservative across calls: callee cleanup unknown here.
-                        push_edge(s, (None, None), &mut state, &mut work);
-                    }
-                }
-                (End::Rep, Some(l)) => {
-                    if let Some(s) = self.block_of(l.ip32(), b.frame) {
-                        push_edge(s, (esp, ebp), &mut state, &mut work);
-                    }
-                    if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
-                        push_edge(s, (esp, ebp), &mut state, &mut work);
-                    }
-                }
-                (End::RepBulk(lp), Some(l)) => {
-                    push_edge(lp, (esp, ebp), &mut state, &mut work);
-                    if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
-                        push_edge(s, (esp, ebp), &mut state, &mut work);
-                    }
-                }
-                (End::RepLoop, Some(l)) => {
-                    push_edge(bi, (esp, ebp), &mut state, &mut work);
-                    if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
-                        push_edge(s, (esp, ebp), &mut state, &mut work);
-                    }
-                }
-                (End::JmpInd, Some(l)) if b.frame == 0 && self.jumps.contains_key(&l.ip32()) => {
-                    for &t in &self.jumps[&l.ip32()] {
-                        if let Some(s) = self.block_of(t, 0) {
-                            push_edge(s, (esp, ebp), &mut state, &mut work);
+                    let last = instrs.last();
+                    match (b.end, last) {
+                        (End::Jcc, Some(l)) => {
+                            if let Some(s) = self.block_of(l.near_branch32(), b.frame) {
+                                push_edge(s, (st, wrote0), &mut state, &mut work);
+                            }
+                            if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                                push_edge(s, (st, wrote0), &mut state, &mut work);
+                            }
                         }
+                        (End::Jmp, Some(l)) => {
+                            if let Some(s) = self.block_of(l.near_branch32(), b.frame) {
+                                push_edge(s, (st, wrote0), &mut state, &mut work);
+                            }
+                        }
+                        (End::Stop(pc), _)
+                            if self.tc && self.block_of(pc, b.frame).is_some_and(|s| s != bi) =>
+                        {
+                            if let Some(s) = self.block_of(pc, b.frame) {
+                                push_edge(s, (st, wrote0), &mut state, &mut work);
+                            }
+                        }
+                        (End::Call, Some(l)) if self.tc => {
+                            if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                                // H364: use known direct callee pops for `intra_rets` only; for
+                                // `tail_jumps`, ESP stays unknown after a call so `call fetch; cmp;
+                                // jmp eax` never gets classified as a flag-dropping tail call.
+                                let mut next = st;
+                                next[0] = if use_callee_pops {
+                                    match self.callee_pops.get(&l.near_branch32()).copied() {
+                                        Some(pop) => st[0].add(pop),
+                                        None => Esp::clean_call(),
+                                    }
+                                } else {
+                                    Esp::Unknown
+                                };
+                                push_edge(s, (next, wrote0), &mut state, &mut work);
+                            }
+                        }
+                        (End::CallInd, Some(l)) if self.tc => {
+                            if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                                // Callee cleanup unknown for ESP; preserve ABI callee-saved EBP/EBX/ESI/EDI.
+                                let mut next = st;
+                                next[0] = if use_callee_pops {
+                                    Esp::clean_call()
+                                } else {
+                                    Esp::Unknown
+                                };
+                                push_edge(s, (next, wrote0), &mut state, &mut work);
+                            }
+                        }
+                        (End::Rep, Some(l)) => {
+                            step_esp(l, &mut st, &mut wrote0);
+                            if let Some(s) = self.block_of(l.ip32(), b.frame) {
+                                push_edge(s, (st, wrote0), &mut state, &mut work);
+                            }
+                            if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                                push_edge(s, (st, wrote0), &mut state, &mut work);
+                            }
+                        }
+                        (End::RepBulk(lp), Some(l)) => {
+                            step_esp(l, &mut st, &mut wrote0);
+                            push_edge(lp, (st, wrote0), &mut state, &mut work);
+                            if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                                push_edge(s, (st, wrote0), &mut state, &mut work);
+                            }
+                        }
+                        (End::RepLoop, Some(l)) => {
+                            step_esp(l, &mut st, &mut wrote0);
+                            push_edge(bi, (st, wrote0), &mut state, &mut work);
+                            if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                                push_edge(s, (st, wrote0), &mut state, &mut work);
+                            }
+                        }
+                        (End::JmpInd, Some(l))
+                            if b.frame == 0 && self.jumps.contains_key(&l.ip32()) =>
+                        {
+                            for &t in &self.jumps[&l.ip32()] {
+                                if let Some(s) = self.block_of(t, 0) {
+                                    push_edge(s, (st, wrote0), &mut state, &mut work);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                _ => {}
+                // H431: in a split chunk, any block not reached from block 0 may still be
+                // entered from a sibling chunk; seed those blocks as clean and propagate.
+                if !seed_siblings {
+                    break;
+                }
+                seed_siblings = false;
+                for (bi, b) in self.blocks.iter().enumerate() {
+                    if state[bi].is_none()
+                        && b.frame == 0
+                        && b.end != End::RepLoop
+                        && !self.inner.contains(&b.pc)
+                    {
+                        state[bi] = Some((
+                            [
+                                Esp::clean_call(),
+                                Esp::Unknown,
+                                Esp::Unknown,
+                                Esp::Unknown,
+                                Esp::Unknown,
+                            ],
+                            false,
+                        ));
+                        work.push(bi);
+                    }
+                }
+                if work.is_empty() {
+                    break;
+                }
+            }
+            state
+        };
+        let tail_state = has_tail_candidate.then(|| run_esp(false, Esp::Exact(0)));
+        // H404: split chunks have unknown entry ESP, so start them at `clean_call()` rather than
+        // skipping `intra_rets`: normal epilogues stay clean while `cmp; push T; ret` stays live.
+        let intra_entry = if self.siblings.is_some() {
+            Esp::clean_call()
+        } else {
+            Esp::Exact(0)
+        };
+        let intra_state = has_ret_candidate.then(|| run_esp(true, intra_entry));
+        if let Some(tail_state) = tail_state {
+            for (bi, b) in self.blocks.iter().enumerate() {
+                if b.frame != 0 || b.to <= b.from || b.end != End::JmpInd {
+                    continue;
+                }
+                let Some((mut st, mut wrote0)) = tail_state[bi] else {
+                    continue;
+                };
+                let instrs = &self.instrs[b.from..b.to];
+                let Some((l, body)) = instrs.split_last() else {
+                    continue;
+                };
+                if !through_pointer(l) {
+                    continue;
+                }
+                for i in body {
+                    step_esp(i, &mut st, &mut wrote0);
+                }
+                if st[0] == Esp::Exact(0) {
+                    out.tail_jumps.insert(l.ip32());
+                }
             }
         }
-        for (bi, b) in self.blocks.iter().enumerate() {
-            if b.frame != 0 || b.end != End::JmpInd || b.to <= b.from {
-                continue;
-            }
-            let Some((mut esp, mut ebp)) = state[bi] else {
-                continue;
-            };
-            let instrs = &self.instrs[b.from..b.to];
-            let Some((l, body)) = instrs.split_last() else {
-                continue;
-            };
-            if self.jumps.contains_key(&l.ip32()) || l.memory_index() != Register::None {
-                continue;
-            }
-            for i in body {
-                step_esp(i, &mut esp, &mut ebp);
-            }
-            if esp == Some(0) {
-                out.insert(l.ip32());
+        if let Some(intra_state) = intra_state {
+            for (bi, b) in self.blocks.iter().enumerate() {
+                if b.frame != 0 || b.to <= b.from || b.end != End::Ret {
+                    continue;
+                }
+                let Some((mut st, mut wrote0)) = intra_state[bi] else {
+                    continue;
+                };
+                let instrs = &self.instrs[b.from..b.to];
+                let Some((l, body)) = instrs.split_last() else {
+                    continue;
+                };
+                if self.returns_flags || l.code() == Code::Iretd {
+                    continue;
+                }
+                for i in body {
+                    step_esp(i, &mut st, &mut wrote0);
+                }
+                if st[0].may_be_intra(wrote0) {
+                    out.intra_rets.insert(l.ip32());
+                } else if st[0] == Esp::Unknown && self.siblings.is_none() {
+                    // H479: omit split chunks from the unknown-ESP warning count (EBP is unknown
+                    // at chunk entry so ordinary epilogues cannot be distinguished from dynamic ESP).
+                    out.unknown_esp_rets += 1;
+                }
             }
         }
         out
@@ -808,7 +1230,7 @@ impl Formed {
     /// `end`) reads: a call's callee, a jump table's other addresses, or a tail jump through a
     /// pointer/import. Every other way out reads all of them. Liveness (`liveness`) and the
     /// state the way out takes (`Fe::state`) both come from here.
-    fn need(&self, end: End, l: &Instruction, tail_jumps: &HashSet<u32>) -> u32 {
+    fn need(&self, end: End, l: &Instruction, exits: &ExitFlags) -> u32 {
         let Some(reads) = &self.call_reads else {
             return TRACKED;
         };
@@ -819,16 +1241,25 @@ impl Formed {
             End::CallInd => 0,
             End::Call if reads.contains(&l.near_branch32()) => TRACKED,
             End::Call => 0,
-            // An iretd's flags are the runtime's to restore.
-            End::Ret if !self.returns_flags && l.code() != Code::Iretd => 0,
+            // An iretd's flags are the runtime's to restore; an intra-frame `push target; ret`
+            // keeps arithmetic flags live for its target (H273).
+            End::Ret
+                if !self.returns_flags
+                    && l.code() != Code::Iretd
+                    && !exits.intra_rets.contains(&l.ip32()) =>
+            {
+                0
+            }
             // A table's other addresses: none of its targets, so no code that reads what
             // the compare before the table left (Rust mode follows only the table's known
             // targets). A target another chunk or function has still reads them. Also a tail
             // jump through a pointer at entry ESP or into a Windows import.
             End::JmpInd
                 if self.jumps.get(&l.ip32()).is_some_and(|ts| {
-                    !ts.is_empty() && ts.iter().all(|&t| self.block_of(t, 0).is_some())
-                }) || tail_jumps.contains(&l.ip32()) =>
+                    !self.incomplete_jumps.contains(&l.ip32())
+                        && !ts.is_empty()
+                        && ts.iter().all(|&t| self.block_of(t, 0).is_some())
+                }) || exits.tail_jumps.contains(&l.ip32()) =>
             {
                 0
             }
@@ -848,19 +1279,28 @@ impl Formed {
     }
 
     /// Whether the way out at the end of `l` (of `end`) reads AF.
-    fn af_need(&self, end: End, l: &Instruction, tail_jumps: &HashSet<u32>) -> bool {
+    fn af_need(&self, end: End, l: &Instruction, tail_jumps: &ExitFlags) -> bool {
         let Some(reads) = &self.af_reads else {
             return false;
         };
         match end {
             End::CallInd => false,
             End::Call => reads.contains(&l.near_branch32()),
-            End::Ret => self.returns_af && l.code() != Code::Iretd,
+            // `push T; ret` within the function (H273) goes on at T: AF counts there if the
+            // function reads it at all.
+            End::Ret => {
+                l.code() != Code::Iretd
+                    && (self.returns_af
+                        || tail_jumps.intra_rets.contains(&l.ip32())
+                            && self.instrs.iter().any(reads_af))
+            }
             End::JmpInd => {
                 if let Some(ts) = self.jumps.get(&l.ip32()).filter(|ts| !ts.is_empty()) {
                     ts.iter()
                         .any(|&t| self.block_of(t, 0).is_none() && reads.contains(&t))
-                } else if tail_jumps.contains(&l.ip32()) {
+                        || self.incomplete_jumps.contains(&l.ip32())
+                            && (self.returns_af || reads.contains(&l.ip32()))
+                } else if tail_jumps.tail_jumps.contains(&l.ip32()) {
                     false
                 } else {
                     self.returns_af || reads.contains(&l.ip32())
@@ -871,7 +1311,7 @@ impl Formed {
     }
 
     /// Whether any external exit of block `bi` reads AF (mirroring `Formed::succ`).
-    fn af_out(&self, bi: usize, tail_jumps: &HashSet<u32>) -> bool {
+    fn af_out(&self, bi: usize, tail_jumps: &ExitFlags) -> bool {
         let Some(b) = self.blocks.get(bi) else {
             return false;
         };
@@ -922,9 +1362,50 @@ impl Formed {
         self
     }
 
+    /// Linear address of instruction `i` (`(CS << 4) + ip16` in real mode, else `ip32`).
+    pub(super) fn ip_of(&self, i: &Instruction) -> u32 {
+        match &self.real {
+            Some(r) => r.lin(i.ip16()),
+            None => i.ip32(),
+        }
+    }
+
+    /// Linear address of the instruction following `i`.
+    pub(super) fn next_of(&self, i: &Instruction) -> u32 {
+        match &self.real {
+            Some(r) => r.lin(i.next_ip16()),
+            None => i.next_ip32(),
+        }
+    }
+
+    /// Linear target of a direct near branch `i`.
+    pub(super) fn near_of(&self, i: &Instruction) -> u32 {
+        match &self.real {
+            Some(r) => {
+                let off = if i.op0_kind() == OpKind::NearBranch32 {
+                    i.near_branch32() as u16
+                } else {
+                    i.near_branch16()
+                };
+                r.lin(off)
+            }
+            None => i.near_branch32(),
+        }
+    }
+
+    /// Linear code address at byte offset `off` inside instruction `i`.
+    pub(super) fn real_code_at(&self, i: &Instruction, off: u8) -> u32 {
+        match &self.real {
+            Some(r) => r.lin(i.ip16().wrapping_add(off as u16)),
+            None => i.ip32().wrapping_add(off as u32),
+        }
+    }
+
     /// `i`'s immediate is read from the code bytes (with_patched).
     fn imm_patched(&self, i: &Instruction) -> bool {
-        self.patched.get(&i.ip32()).is_some_and(|p| p.imm.1 != 0)
+        self.patched
+            .get(&self.ip_of(i))
+            .is_some_and(|p| p.imm.1 != 0)
     }
 
     /// xchg with memory and mfence as Rust mode's TC_ATOMICS code (gen_locked, misc.rs).
@@ -936,6 +1417,13 @@ impl Formed {
     /// The counted build (TC_IR_COUNT): executed guest instructions by how they run.
     pub fn with_count(mut self, on: bool) -> Self {
         self.count = on;
+        self
+    }
+
+    /// tc: mark each listed guest block at its entry (`ir::Op::Cov`), storing 1 (`tick == 0`) or
+    /// saturating-incrementing and charging `tick` instructions to `tcir_cov_tick` (`tick > 0`).
+    pub fn with_coverage(mut self, coverage: HashMap<u32, (u32, u32)>) -> Self {
+        self.coverage = coverage;
         self
     }
 
@@ -972,6 +1460,13 @@ impl Formed {
                 (at, v)
             })
             .collect();
+        self
+    }
+
+    /// Indirect jumps in `jumps` whose target list is not proven complete (tc): their fallback
+    /// exit stays live (preserving flags, registers, and x87 for the dispatcher).
+    pub fn with_incomplete_jumps(mut self, jumps: HashSet<u32>) -> Self {
+        self.incomplete_jumps = jumps;
         self
     }
 
@@ -1105,6 +1600,7 @@ pub fn form(
         tc: false,
         inner: HashSet::new(),
         jumps: HashMap::new(),
+        incomplete_jumps: HashSet::new(),
         spins: HashMap::new(),
         barriers: HashSet::new(),
         cpuid: None,
@@ -1112,15 +1608,18 @@ pub fn form(
         siblings: None,
         chunk_jumps: None,
         count: false,
+        coverage: HashMap::new(),
         patched: HashMap::new(),
         checks: HashMap::new(),
         versions: HashMap::new(),
         dos: None,
+        real: None,
         call_reads: None,
         returns_flags: true,
         af_reads: None,
         returns_af: false,
         tail_jumps: HashSet::new(),
+        callee_pops: HashMap::new(),
         stepped: HashSet::new(),
     };
     let mut child: HashMap<(u32, u32), u32> = HashMap::new();
@@ -1298,7 +1797,7 @@ fn kills_af(i: &Instruction, imm_patched: bool, div_kills: bool) -> bool {
 /// Per block: whether an AF reader (`reads_af`) is reachable from block entry before AF is
 /// unconditionally overwritten (`kills_af`). Seeds from external exits only when `with_af_reads`
 /// marks that callee/jump/return as reading AF (preserving D2's zero-overhead rule).
-fn af_liveness(f: &Formed, tail_jumps: &HashSet<u32>) -> Vec<bool> {
+fn af_liveness(f: &Formed, tail_jumps: &ExitFlags) -> Vec<bool> {
     let n = f.blocks.len();
     let div_kills = f.call_reads.is_some();
     let mut reads = vec![false; n];
@@ -1354,7 +1853,7 @@ fn af_liveness(f: &Formed, tail_jumps: &HashSet<u32>) -> Vec<bool> {
 /// Whether an AF reader is reachable after instruction `after_k` (0-based exclusive) of block `bi`.
 fn af_live_after(
     f: &Formed,
-    tail_jumps: &HashSet<u32>,
+    tail_jumps: &ExitFlags,
     af_in: &[bool],
     bi: usize,
     after_k: usize,
@@ -1379,7 +1878,7 @@ fn af_live_after(
 }
 
 /// Per block: the tracked flags live on entry.
-fn liveness(f: &Formed, tail_jumps: &HashSet<u32>) -> Vec<u32> {
+fn liveness(f: &Formed, tail_jumps: &ExitFlags) -> Vec<u32> {
     let n = f.blocks.len();
     // use: read before written in the block; def: written in it.
     let mut used = vec![0u32; n];
@@ -1419,7 +1918,7 @@ fn live_out(f: &Formed, (ss, need): &(Vec<(usize, bool)>, u32), live: &[u32]) ->
 }
 
 /// The tracked flags live before the `k`th instruction of block `bi`.
-fn live_within(f: &Formed, tail_jumps: &HashSet<u32>, live: &[u32], bi: usize, k: usize) -> u32 {
+fn live_within(f: &Formed, tail_jumps: &ExitFlags, live: &[u32], bi: usize, k: usize) -> u32 {
     let b = &f.blocks[bi];
     let (u, d) = flag_use(f, f.instrs.get(b.from + k..b.to).unwrap_or(&[]));
     u | (live_out(f, &f.succ(bi, tail_jumps), live) & !d)
@@ -1430,8 +1929,15 @@ fn flag_use(f: &Formed, is: &[Instruction]) -> (u32, u32) {
     let (mut u, mut d) = (0u32, 0u32);
     for i in is {
         // The guard before a rewritten instruction leaves with the flags as they are.
-        if f.checks.contains_key(&i.ip32()) {
+        if f.checks.contains_key(&f.ip_of(i)) {
             u |= TRACKED & !d;
+        }
+        if f.real.is_some()
+            && let Some((reads, writes)) = real::flag_use(i)
+        {
+            u |= reads & !d;
+            d |= writes;
+            continue;
         }
         if f.dos.is_some()
             && let Some((reads, writes)) = dos::flag_use(i)
@@ -1447,7 +1953,7 @@ fn flag_use(f: &Formed, is: &[Instruction]) -> (u32, u32) {
         // the handler's context is no reader, as callflags.rs takes it (`fault_flags`):
         // natively it has the flags, and no compiler's handler looks at them.
         if (matches!(i.mnemonic(), Mnemonic::Div | Mnemonic::Idiv)
-            || (i.mnemonic() == Mnemonic::Aam && i.immediate8() == 0))
+            || (i.mnemonic() == Mnemonic::Aam && (i.immediate8() == 0 || f.imm_patched(i))))
             && f.call_reads.is_none()
         {
             u |= TRACKED & !d;
@@ -1465,7 +1971,7 @@ impl Formed {
 
     /// Block `bi`'s successors in the region (and whether that edge is a back edge, which
     /// polls), and whether it may also leave the region.
-    fn succ(&self, bi: usize, tail_jumps: &HashSet<u32>) -> (Vec<(usize, bool)>, u32) {
+    fn succ(&self, bi: usize, tail_jumps: &ExitFlags) -> (Vec<(usize, bool)>, u32) {
         let Some(b) = self.blocks.get(bi) else {
             return (Vec::new(), TRACKED);
         };
@@ -1483,8 +1989,9 @@ impl Formed {
         };
         match (b.end, last) {
             (End::Jcc, Some(l)) => {
-                let t = l.near_branch32();
-                for (pc, polls) in [(t, is_back(t, l.ip32())), (l.next_ip32(), false)] {
+                let t = self.near_of(l);
+                let ip = self.ip_of(l);
+                for (pc, polls) in [(t, is_back(t, ip)), (self.next_of(l), false)] {
                     match self.block_of(pc, b.frame) {
                         Some(s) => v.push((s, polls)),
                         None if self.tc => need |= self.need_jump(pc, b.frame),
@@ -1493,16 +2000,24 @@ impl Formed {
                 }
             }
             (End::Jmp, Some(l)) => {
-                let t = l.near_branch32();
-                match self.block_of(t, b.frame) {
-                    Some(s) => v.push((s, is_back(t, l.ip32()))),
-                    None if self.tc => need |= self.need_jump(t, b.frame),
-                    None => out = TRACKED,
+                if self.real.is_some()
+                    && matches!(l.op0_kind(), OpKind::FarBranch16 | OpKind::FarBranch32)
+                {
+                    need |= TRACKED;
+                } else {
+                    let t = self.near_of(l);
+                    match self.block_of(t, b.frame) {
+                        Some(s) => v.push((s, is_back(t, self.ip_of(l)))),
+                        None if self.tc => need |= self.need_jump(t, b.frame),
+                        None => out = TRACKED,
+                    }
                 }
             }
             (End::Call | End::CallInd, Some(l)) if self.tc => {
                 need |= self.need(b.end, l, tail_jumps);
-                if let Some(s) = self.block_of(l.next_ip32(), b.frame) {
+                if self.real.is_none()
+                    && let Some(s) = self.block_of(self.next_of(l), b.frame)
+                {
                     v.push((s, false));
                 }
             }
@@ -1517,34 +2032,45 @@ impl Formed {
             }
             (End::Call, Some(l)) => add(self.callee(b.frame, l), false),
             (End::Rep, Some(l)) => {
-                add(self.block_of(l.ip32(), b.frame), true);
-                match self.block_of(l.next_ip32(), b.frame) {
+                let (ip, next) = (self.ip_of(l), self.next_of(l));
+                add(self.block_of(ip, b.frame), true);
+                match self.block_of(next, b.frame) {
                     Some(s) => v.push((s, false)),
-                    None if self.tc => need |= self.need_jump(l.next_ip32(), b.frame),
+                    None if self.tc => need |= self.need_jump(next, b.frame),
                     None => out = TRACKED,
                 }
             }
             (End::RepBulk(lp), Some(l)) => {
                 add(Some(lp), false);
-                match self.block_of(l.next_ip32(), b.frame) {
+                let next = self.next_of(l);
+                match self.block_of(next, b.frame) {
                     Some(s) => v.push((s, false)),
-                    None if self.tc => need |= self.need_jump(l.next_ip32(), b.frame),
+                    None if self.tc => need |= self.need_jump(next, b.frame),
                     None => out = TRACKED,
                 }
             }
             (End::RepLoop, Some(l)) => {
                 add(Some(bi), true);
-                match self.block_of(l.next_ip32(), b.frame) {
+                let next = self.next_of(l);
+                match self.block_of(next, b.frame) {
                     Some(s) => v.push((s, false)),
-                    None if self.tc => need |= self.need_jump(l.next_ip32(), b.frame),
+                    None if self.tc => need |= self.need_jump(next, b.frame),
                     None => out = TRACKED,
                 }
             }
-            (End::JmpInd, Some(l)) if b.frame == 0 && self.jumps.contains_key(&l.ip32()) => {
+            (End::JmpInd, Some(l)) if self.real.is_some() && l.mnemonic() == Mnemonic::Into => {
+                need |= TRACKED;
+                let next = self.next_of(l);
+                if let Some(s) = self.block_of(next, 0) {
+                    v.push((s, false));
+                }
+            }
+            (End::JmpInd, Some(l)) if b.frame == 0 && self.jumps.contains_key(&self.ip_of(l)) => {
+                let ip = self.ip_of(l);
                 need |= self.need(b.end, l, tail_jumps);
-                for &t in &self.jumps[&l.ip32()] {
+                for &t in &self.jumps[&ip] {
                     if let Some(s) = self.block_of(t, 0) {
-                        v.push((s, is_back(t, l.ip32())));
+                        v.push((s, is_back(t, ip)));
                     }
                 }
             }
@@ -1721,11 +2247,14 @@ struct Fe<'a> {
     patched: &'a HashMap<u32, Patched>,
     live: &'a [u32],
     af_in: &'a [bool],
-    tail_jumps: &'a HashSet<u32>,
+    tail_jumps: &'a ExitFlags,
     bi: usize,
     frame: u32,
     /// The instructions of the block run before the one being lowered (an exit's `count`).
     n: u32,
+    /// When `End::Rep` is split into an inner block so `Op::Cov` runs once on block entry rather
+    /// than on every string element, this is the inner block's index for the per-element back-edge.
+    rep_self: Option<usize>,
 }
 
 impl<'a> Fe<'a> {
@@ -1735,7 +2264,7 @@ impl<'a> Fe<'a> {
         f: &'a Formed,
         live: &'a [u32],
         af_in: &'a [bool],
-        tail_jumps: &'a HashSet<u32>,
+        tail_jumps: &'a ExitFlags,
         bi: usize,
         mode: X87Mode,
         unnoted: u8,
@@ -1768,6 +2297,7 @@ impl<'a> Fe<'a> {
             bi,
             frame: f.blocks[bi].frame,
             n: 0,
+            rep_self: None,
         }
     }
 
@@ -1783,7 +2313,9 @@ impl<'a> Fe<'a> {
 
     /// `i`'s immediate is read from the code bytes (`Formed::with_patched`).
     fn imm_patched(&self, i: &Instruction) -> bool {
-        self.patched.get(&i.ip32()).is_some_and(|p| p.imm.1 != 0)
+        self.patched
+            .get(&self.f.ip_of(i))
+            .is_some_and(|p| p.imm.1 != 0)
     }
 
     fn emit(&mut self, op: Op) -> V {
@@ -2126,6 +2658,7 @@ impl<'a> Fe<'a> {
             frame,
             next,
             flags: need,
+            incomplete: false,
             state,
         }
     }
@@ -2513,10 +3046,14 @@ impl<'a> Fe<'a> {
 
     /// The block's control-flow instruction (its last), `n` instructions into the block.
     fn terminate(&mut self, end: End, last: Option<&Instruction>, n: u32) {
+        if self.f.real.is_some() {
+            self.terminate_real(end, last, n);
+            return;
+        }
         let frame = self.frame;
-        if let End::Gap(pc) = end {
+        if let End::Gap(pc, next) = end {
             let t = self.c(pc);
-            let x = self.exit(EXIT_TRAP, pc, n, t, frame, 0);
+            let x = self.exit(EXIT_TRAP, pc, n, t, frame, next);
             self.emit(Op::Br(Target::Out(x)));
             return;
         }
@@ -2781,7 +3318,10 @@ impl<'a> Fe<'a> {
                     TRACKED
                 };
                 let af_live = frame == 0 && self.f.tc && self.f.af_need(end, i, self.tail_jumps);
-                let x = self.exit_reading(need, af_live, kind, at, n, t, frame, 0);
+                let mut x = self.exit_reading(need, af_live, kind, at, n, t, frame, 0);
+                if frame == 0 && self.f.through_table(i) {
+                    x.incomplete = true;
+                }
                 self.emit(Op::Br(Target::Out(x)));
             }
             End::Rep => {
@@ -2814,7 +3354,10 @@ impl<'a> Fe<'a> {
                     };
                     let more = self.bin(Bin::Ne, c, zero);
                     let go = self.bin(Bin::And, on, more);
-                    let again = self.target(pc, frame, EXIT_JUMP, pc, n);
+                    let again = match self.rep_self {
+                        Some(to) => self.within(to, self.live[self.bi], self.af_in[self.bi], n),
+                        None => self.target(pc, frame, EXIT_JUMP, pc, n),
+                    };
                     self.emit(Op::BrIf(go, again));
                     self.set_pending(p);
                     let done = self.target(next, frame, EXIT_NEXT, pc, n);
@@ -2832,7 +3375,10 @@ impl<'a> Fe<'a> {
                         let done = self.target(next, frame, EXIT_NEXT, pc, n);
                         self.emit(Op::BrIf(stop, done));
                     }
-                    let again = self.target(pc, frame, EXIT_JUMP, pc, n);
+                    let again = match self.rep_self {
+                        Some(to) => self.within(to, self.live[self.bi], self.af_in[self.bi], n),
+                        None => self.target(pc, frame, EXIT_JUMP, pc, n),
+                    };
                     self.emit(Op::Br(again));
                 }
             }
@@ -2879,7 +3425,7 @@ impl<'a> Fe<'a> {
                 let again = self.edge(self.bi, n);
                 self.emit(Op::Br(again));
             }
-            End::Stop(_) | End::Gap(_) => {}
+            End::Stop(_) | End::Gap(_, _) => {}
         }
     }
 
@@ -3013,6 +3559,9 @@ impl<'a> Fe<'a> {
 
     /// The address an operand names: its offset (`ea_offset`) plus the FS base for `fs:`.
     fn ea(&mut self, i: &Instruction) -> V {
+        if self.f.real.is_some() {
+            return self.real_ea(i);
+        }
         if self.f.dos.is_some() {
             return self.dos_ea(i);
         }
@@ -3068,7 +3617,7 @@ impl<'a> Fe<'a> {
     /// The two dwords at `addr` as one 8-byte load (tc), unless an earlier store in the block
     /// forwards either: None then, and the caller loads them one at a time.
     fn load64(&mut self, addr: V) -> Option<[V; 2]> {
-        if !self.f.tc {
+        if !self.f.tc || self.f.real.is_some() {
             return None;
         }
         let f = self.aff(addr);
@@ -3087,6 +3636,12 @@ impl<'a> Fe<'a> {
     }
 
     fn store64(&mut self, addr: V, lanes: [V; 2]) {
+        if self.f.real.is_some() {
+            self.store(4, addr, lanes[0]);
+            let hi = self.binc(Bin::Add, addr, 4);
+            self.store(4, hi, lanes[1]);
+            return;
+        }
         // The high dword follows the low one even at the end of the
         // guest address space. A separate guest add could wrap to zero.
         self.mem.clear();
@@ -3104,9 +3659,23 @@ impl<'a> Fe<'a> {
         ));
     }
 
+    fn vga_may_hit(&self, addr: V, size: u32) -> bool {
+        if !self.f.dos.as_ref().is_some_and(|d| d.vga_planar) {
+            return false;
+        }
+        if let Some(k) = self.const_of(addr) {
+            let extra = size.saturating_sub(1);
+            return k.wrapping_sub(0xA0000 - extra) < 0x10000 + extra;
+        }
+        true
+    }
+
     fn load(&mut self, size: u8, signed: bool, addr: V) -> V {
         let f = self.aff(addr);
-        if !signed && let Some(&(_, _, v)) = self.mem.iter().find(|(a, s, _)| *a == f && *s == size)
+        if self.f.real.is_none()
+            && !signed
+            && !self.vga_may_hit(addr, u32::from(size))
+            && let Some(&(_, _, v)) = self.mem.iter().find(|(a, s, _)| *a == f && *s == size)
         {
             return if size == 4 {
                 v
@@ -4311,8 +4880,8 @@ impl<'a> Fe<'a> {
                 self.mmx_dirty = 0;
             }
             // irsimd: `ffree st(0)` is a pop and `ffree st(i)` (i > 0) nothing; a fincstp right
-            // after `ffree st(0)` is part of that pop (tc fpu.rs; compiled code has no tags).
-            // `lower_fn` admits no other fincstp.
+            // after `ffree st(0)` is part of that pop (the compiled code has no tags). `step` and
+            // `tcfn::form` admit no other fincstp.
             Ffree_sti => {
                 if sti(0) == 0 {
                     self.emit(Op::X87(X87::Pop));
@@ -5802,8 +6371,8 @@ impl<'a> Fe<'a> {
     /// A patched instruction's immediate (Formed::patched), from its code bytes as Rust mode's
     /// get_op reads it: imm8, imm16, imm32 as they are, an imm8 sign-extended to the operand.
     fn patched_imm(&mut self, i: &Instruction, n: u32, size: u8) -> V {
-        let o = self.patched[&i.ip32()].imm.0;
-        let at = self.c(i.ip32().wrapping_add(o as u32));
+        let o = self.patched[&self.f.ip_of(i)].imm.0;
+        let at = self.c(self.f.real_code_at(i, o));
         match i.op_kind(n) {
             OpKind::Immediate8 => self.load(1, false, at),
             OpKind::Immediate16 => self.load(2, false, at),
@@ -5940,6 +6509,9 @@ impl<'a> Fe<'a> {
     }
 
     fn lower(&mut self, i: &Instruction) {
+        if self.f.real.is_some() && self.real(i) {
+            return;
+        }
         if self.f.dos.is_some() && self.dos(i) {
             return;
         }
@@ -6742,12 +7314,17 @@ impl<'a> Fe<'a> {
                 let bad = self.emit(Op::Eqz(ok));
                 if self.f.tc {
                     let state = self.state(self.f.fault_need(), false);
+                    let (at, next) = if self.f.real.is_some() {
+                        (i.ip16() as u32, i.next_ip16() as u32)
+                    } else {
+                        (i.ip32(), i.next_ip32())
+                    };
                     self.emit(Op::DivError {
                         bad,
                         y,
                         op: size as u32 | (signed as u32) << 8,
-                        at: i.ip32(),
-                        next: i.next_ip32(),
+                        at,
+                        next,
                         state,
                     });
                 } else {
@@ -7465,13 +8042,23 @@ fn fill(r: &mut Region, inner: &mut [Block], slot: Option<usize>, pc: u32, ops: 
     }
 }
 
+/// Whether `i` is `ffree st(0)`, which already emits `X87::Pop` so an immediately following
+/// `fincstp` in the same straight-line run is part of that pop.
+fn is_ffree_st0(i: &Instruction) -> bool {
+    i.code() == Code::Ffree_sti && i.op0_register() == Register::ST0
+}
+
 /// Lower `i`, the `k`th instruction of block `b`'s `body` (or a version's in its place).
+/// `prev` is the instruction that immediately precedes `i` in the same run (`body` or the SMC
+/// version's `o.instrs`), or `None` at a block head or after an SMC version merge.
+#[allow(clippy::too_many_arguments)]
 fn step(
     fe: &mut Fe<'_>,
     st: &mut Stats,
     b: &SBlock,
     body: &[Instruction],
     k: usize,
+    prev: Option<&Instruction>,
     i: &Instruction,
     run: &mut Run,
 ) {
@@ -7485,14 +8072,11 @@ fn step(
     // div and idiv: tc only (Op::Div). A divide error leaves at the instruction, which
     // in a JIT region may be its first: the JIT falls back on them instead.
     let ok = if f.tc {
-        (supported(i) || f.dos.is_some())
+        (supported(i) || f.dos.is_some() || f.real.is_some())
             && (i.mnemonic() != Mnemonic::Cpuid || f.cpuid.is_some())
-            // irsimd: fincstp only as the second half of `ffree st(0); fincstp` (the
-            // interpreter runs no other: the model has no tags).
-            && (i.mnemonic() != Mnemonic::Fincstp
-                || k.checked_sub(1).and_then(|p| body.get(p)).is_some_and(|p| {
-                    p.code() == Code::Ffree_sti && p.op0_register() == Register::ST0
-                }))
+            // irsimd: fincstp only as the second half of `ffree st(0); fincstp` (a standalone
+            // fincstp cannot be lowered safely without x87 tags and is left to the interpreter).
+            && (i.mnemonic() != Mnemonic::Fincstp || prev.is_some_and(is_ffree_st0))
     } else {
         let is_ffree0 =
             |x: &Instruction| x.code() == Code::Ffree_sti && x.op0_register() == Register::ST0;
@@ -7508,7 +8092,7 @@ fn step(
     };
     if ok {
         if fe.dirty && rounds(i) {
-            fe.mode_guard(before(b, body, k), k as u32, i.ip32());
+            fe.mode_guard(before(b, body, k), k as u32, f.ip_of(i));
         }
         st.lowered += 1;
         fe.n = k as u32;
@@ -7533,10 +8117,21 @@ fn step(
 /// (ir::X87Mode; deusex-web issue 2620), checked at the entry (wasm.rs) and after whatever may
 /// change it (`Fe::mode_guard`).
 pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
-    let tail_jumps = f.pointer_tail_jumps();
+    let tail_jumps = f.exit_flags();
     let live = liveness(f, &tail_jumps);
     let af_in = af_liveness(f, &tail_jumps);
     let mode = x87_mode(f, x);
+    let writes_df = f.instrs.iter().any(|i| {
+        matches!(
+            i.mnemonic(),
+            Mnemonic::Cld
+                | Mnemonic::Std
+                | Mnemonic::Popf
+                | Mnemonic::Popfd
+                | Mnemonic::Iret
+                | Mnemonic::Iretd
+        )
+    });
     let mut r = Region {
         pc: f.pc,
         split: f.siblings.is_some(),
@@ -7549,8 +8144,15 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
         slots: 0,
         frames: f.frames.clone(),
         entries: Vec::new(),
+        stepped: f.stepped.clone(),
         x87: mode,
         dos: f.dos.is_some(),
+        writes_df,
+        real: f.real.is_some(),
+        rep_loops: Vec::new(),
+        hooked: false,
+        unknown_esp_rets: tail_jumps.unknown_esp_rets,
+        drop_ret_flags: !f.returns_flags,
     };
     let mut st = Stats::default();
     // The IR blocks within guest blocks (site versions, and the code after such a site), which
@@ -7558,6 +8160,15 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
     let mut inner: Vec<Block> = Vec::new();
     for (bi, b) in f.blocks.iter().enumerate() {
         let mut fe = Fe::new(f, &live, &af_in, &tail_jumps, bi, mode, x.unnoted);
+        let cov = if b.end != End::RepLoop && !f.inner.contains(&b.pc) {
+            f.coverage.get(&b.pc).copied()
+        } else {
+            None
+        };
+        // TC_COVERAGE: mark the guest block at its entry, before any barrier or spin check.
+        if let Some((idx, tick)) = cov {
+            fe.emit(Op::Cov { idx, tick });
+        }
         // A loop barrier is the head block's first op, as Rust mode's `runtime::loop_barrier()`
         // comes before its spin check and its code. `fe.mem` is empty here (a block's own).
         if f.barriers.contains(&b.pc) {
@@ -7570,7 +8181,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
             fe.emit(Op::Spin(every));
         }
         let instrs = f.instrs.get(b.from..b.to).unwrap_or(&[]);
-        let ends = !matches!(b.end, End::Stop(_) | End::Gap(_));
+        let ends = !matches!(b.end, End::Stop(_) | End::Gap(_, _));
         let body = if ends {
             instrs.split_last().map_or(&[][..], |(_, rest)| rest)
         } else {
@@ -7580,13 +8191,35 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
         let mut run: Run = None;
         // The IR block being filled: `inner`'s, or the guest block's own.
         let mut slot: Option<usize> = None;
+        // When a guest block begins with `End::Rep` (`rep scas`/`rep cmps`/`rep lods`), split
+        // the element loop into an inner block so the per-element back-edge does not re-execute
+        // `Op::Cov` on every character/element.
+        if b.end == End::Rep && cov.is_some() {
+            let inner_idx = inner.len();
+            let rep_bi = f.blocks.len() + inner_idx;
+            inner.push(Block {
+                pc: b.pc,
+                ops: Vec::new(),
+            });
+            let t = fe.within(rep_bi, live[bi], af_in[bi], 0);
+            fe.emit(Op::Br(t));
+            r.blocks.push(Block {
+                pc: b.pc,
+                ops: fe.ops,
+            });
+            fe = Fe::new(f, &live, &af_in, &tail_jumps, bi, mode, x.unnoted);
+            fe.rep_self = Some(rep_bi);
+            slot = Some(inner_idx);
+        }
         let mut k = 0;
+        let mut prev: Option<&Instruction> = None;
         while let Some(i) = body.get(k) {
             // Before the instruction's own count: what the guard hands to the interpreter,
             // the interpreter counts.
-            if let Some(c) = f.checks.get(&i.ip32()) {
+            let i_pc = f.ip_of(i);
+            if let Some(c) = f.checks.get(&i_pc) {
                 run = None;
-                if let Some(v) = f.versions.get(&i.ip32())
+                if let Some(v) = f.versions.get(&i_pc)
                     && k + v.len <= body.len()
                     && v.len != 0
                 {
@@ -7598,9 +8231,9 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                     let next = k + v.len;
                     let live_after = live_within(f, &tail_jumps, &live, bi, next);
                     let af_after = af_live_after(f, &tail_jumps, &af_in, bi, next);
-                    let pc = |i: Option<&Instruction>| i.map_or(b.pc, Instruction::ip32);
+                    let pc = |i: Option<&Instruction>| i.map_or(b.pc, |x| f.ip_of(x));
                     inner.extend(v.other.iter().map(|_| Block {
-                        pc: i.ip32(),
+                        pc: i_pc,
                         ops: Vec::new(),
                     }));
                     inner.push(Block {
@@ -7608,8 +8241,10 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                         ops: Vec::new(),
                     });
                     fe.or_else(c, k as u32, to(first));
+                    let mut orig_prev = prev;
                     for (n, i) in body.iter().enumerate().take(next).skip(k) {
-                        step(&mut fe, &mut st, b, body, n, i, &mut run);
+                        step(&mut fe, &mut st, b, body, n, orig_prev, i, &mut run);
+                        orig_prev = Some(i);
                     }
                     let t = fe.within(to(after), live_after, af_after, next as u32);
                     fe.emit(Op::Br(t));
@@ -7619,11 +8254,13 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                         if n + 1 < v.other.len() {
                             e.or_else(&o.checks, k as u32, to(first + n + 1));
                         } else {
-                            e.guard(i.ip32(), k as u32, &o.checks);
+                            e.guard(i_pc, k as u32, &o.checks);
                         }
                         let (mut run, mut es) = (None, Stats::default());
+                        let mut ver_prev = prev;
                         for i in &o.instrs {
-                            step(&mut e, &mut es, b, body, k, i, &mut run);
+                            step(&mut e, &mut es, b, body, k, ver_prev, i, &mut run);
+                            ver_prev = Some(i);
                         }
                         st.fallbacks += es.fallbacks;
                         let t = e.within(to(after), live_after, af_after, next as u32);
@@ -7638,12 +8275,14 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                     fill(&mut r, &mut inner, slot, b.pc, done.ops);
                     slot = Some(after);
                     run = None;
+                    prev = None;
                     k = next;
                     continue;
                 }
-                fe.guard(i.ip32(), k as u32, c);
+                fe.guard(i_pc, k as u32, c);
             }
-            step(&mut fe, &mut st, b, body, k, i, &mut run);
+            step(&mut fe, &mut st, b, body, k, prev, i, &mut run);
+            prev = Some(i);
             k += 1;
         }
         // The guard of the block's last instruction, as the body's. Its other versions are the
@@ -7654,10 +8293,11 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
         if ends
             && b.end != End::RepLoop
             && let Some(last) = instrs.last()
-            && let Some(c) = f.checks.get(&last.ip32())
+            && let Some(c) = f.checks.get(&f.ip_of(last))
         {
+            let last_pc = f.ip_of(last);
             run = None;
-            match f.versions.get(&last.ip32()) {
+            match f.versions.get(&last_pc) {
                 Some(v) if v.len == 1 && !v.other.is_empty() && !rep => {
                     let first = inner.len();
                     let to = |n: usize| f.blocks.len() + n;
@@ -7667,19 +8307,19 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                         if n + 1 < v.other.len() {
                             e.or_else(&o.checks, at_end, to(first + n + 1));
                         } else {
-                            e.guard(last.ip32(), at_end, &o.checks);
+                            e.guard(last_pc, at_end, &o.checks);
                         }
                         if f.count {
                             e.emit(Op::Count([1, 0]));
                         }
                         e.terminate(b.end, o.instrs.first(), instrs.len() as u32);
                         inner.push(Block {
-                            pc: last.ip32(),
+                            pc: last_pc,
                             ops: e.ops,
                         });
                     }
                 }
-                _ => fe.guard(last.ip32(), at_end, c),
+                _ => fe.guard(last_pc, at_end, c),
             }
         }
         if f.count && ends {
@@ -7704,7 +8344,7 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
                 && !f.succ(bi, &tail_jumps).0.is_empty()
                 && let Some(last) = instrs.last()
             {
-                fe.mode_guard(before(b, body, body.len()), at_end, last.ip32());
+                fe.mode_guard(before(b, body, body.len()), at_end, f.ip_of(last));
             }
         }
         fe.terminate(b.end, instrs.last(), instrs.len() as u32);
@@ -7714,6 +8354,9 @@ pub fn lower_cfg(f: &Formed, x: X87Cfg) -> (Region, Stats) {
     r.blocks.append(&mut inner);
     if let Some(d) = &f.dos {
         dos::poll_loop_heads(f, d, &mut r);
+    }
+    if let Some(rf) = &f.real {
+        real::poll_loop_heads(f, rf, &mut r);
     }
     st.ops = r.blocks.iter().map(|b| b.ops.len() as u32).sum();
     (r, st)
@@ -8991,20 +9634,41 @@ pub mod tcfn {
         )
     }
 
+    /// Whether `i` is a trap in a flat DOS module (`dos::is_trap`: traps excluding int/ins/outs).
+    pub fn is_trap_dos(i: &Instruction) -> bool {
+        dos::is_trap(i)
+    }
+
     /// Whether the front end takes `i` in a Windows module, as a trap or lowered; `prev` is the
     /// instruction before it in its block. What it doesn't take can only be stepped
     /// (`form_steps`).
     pub fn lowers(i: &Instruction, prev: Option<&Instruction>) -> bool {
         let i = &tc_flat_segment(*i);
-        // fincstp only as the second half of `ffree st(0); fincstp` (`lower`).
+        // fincstp only as the second half of `ffree st(0); fincstp` (`step`).
         if i.mnemonic() == Mnemonic::Fincstp {
-            return prev
-                .is_some_and(|p| p.code() == Code::Ffree_sti && p.op0_register() == Register::ST0);
+            return prev.is_some_and(super::is_ffree_st0);
         }
         is_trap(i)
             || is_rep_string(i)
             || match end_of(i) {
                 None => super::supported(i),
+                Some(end) => end.is_ok(),
+            }
+    }
+
+    /// Whether the front end takes `i` in a flat DOS module, as a trap or lowered; `prev` is the
+    /// instruction before it in its block. What it doesn't take can only be stepped
+    /// (`form_dos_steps`).
+    pub fn lowers_dos(i: &Instruction, prev: Option<&Instruction>) -> bool {
+        if i.mnemonic() == Mnemonic::Fincstp {
+            return prev.is_some_and(super::is_ffree_st0);
+        }
+        let kind = dos::bare(i);
+        dos::is_trap(i)
+            || is_rep_bulk(&kind)
+            || is_rep_string(&kind)
+            || match dos::end_of(i, end_of) {
+                None => dos::refused(i).is_none(),
                 Some(end) => end.is_ok(),
             }
     }
@@ -9023,13 +9687,21 @@ pub mod tcfn {
     /// flow"), not only the first: what keeps a function out of IR mode (tc's coverage report).
     pub fn blockers(blocks: &[(u32, &[Instruction])]) -> Vec<(&'static str, Mnemonic)> {
         let mut v = Vec::new();
-        for i in blocks.iter().flat_map(|(_, is)| is.iter()) {
-            let i = &tc_flat_segment(*i);
-            match end_of(i) {
-                _ if is_trap(i) || is_rep_string(i) => {}
-                None if !supported(i) => v.push((unsupported(i), i.mnemonic())),
-                Some(Err(())) => v.push(("control flow", i.mnemonic())),
-                _ => {}
+        for (_, is) in blocks {
+            for (k, i) in is.iter().enumerate() {
+                let prev = k.checked_sub(1).map(|p| &is[p]);
+                let i = &tc_flat_segment(*i);
+                match end_of(i) {
+                    _ if is_trap(i) || is_rep_string(i) => {}
+                    None if !supported(i)
+                        || (i.mnemonic() == Mnemonic::Fincstp
+                            && !prev.is_some_and(super::is_ffree_st0)) =>
+                    {
+                        v.push((unsupported(i), i.mnemonic()))
+                    }
+                    Some(Err(())) => v.push(("control flow", i.mnemonic())),
+                    _ => {}
+                }
             }
         }
         v
@@ -9037,18 +9709,53 @@ pub mod tcfn {
 
     /// `blockers` in a flat DOS module, with their addresses: tc's error lists them.
     pub fn blockers_dos(blocks: &[(u32, &[Instruction])]) -> Vec<Reject> {
+        let mut v = Vec::new();
+        for (_, is) in blocks {
+            for (k, i) in is.iter().enumerate() {
+                if dos::is_trap(i) || is_rep_string(&dos::bare(i)) {
+                    continue;
+                }
+                let prev = k.checked_sub(1).map(|p| &is[p]);
+                let why = match dos::end_of(i, end_of) {
+                    None => {
+                        if i.mnemonic() == Mnemonic::Fincstp
+                            && !prev.is_some_and(super::is_ffree_st0)
+                        {
+                            "unsupported"
+                        } else if let Some(w) = dos::refused(i) {
+                            w
+                        } else {
+                            continue;
+                        }
+                    }
+                    Some(Err(())) => "control flow",
+                    Some(Ok(_)) => continue,
+                };
+                v.push(Reject {
+                    at: i.ip32(),
+                    mnemonic: i.mnemonic(),
+                    why,
+                });
+            }
+        }
+        v
+    }
+
+    /// `blockers` in a real-mode 16-bit DOS module, with linear addresses.
+    pub fn blockers_real(seg: u16, blocks: &[(u32, &[Instruction])]) -> Vec<Reject> {
+        let lin = |i: &Instruction| ((seg as u32) << 4) + (i.ip16() as u32);
         blocks
             .iter()
             .flat_map(|(_, is)| is.iter())
-            .filter(|i| !dos::is_trap(i) && !is_rep_string(&dos::bare(i)))
+            .filter(|i| !real::is_trap(i) && !real::is_real_rep_string(i))
             .filter_map(|i| {
-                let why = match dos::end_of(i, end_of) {
-                    None => dos::refused(i)?,
+                let why = match real::end_of(i) {
+                    None => real::refused(i)?,
                     Some(Err(())) => "control flow",
                     Some(Ok(_)) => return None,
                 };
                 Some(Reject {
-                    at: i.ip32(),
+                    at: lin(i),
                     mnemonic: i.mnemonic(),
                     why,
                 })
@@ -9106,7 +9813,7 @@ pub mod tcfn {
         blocks: &[(u32, &[Instruction])],
         stepped: HashSet<u32>,
     ) -> Result<Formed, Reject> {
-        form_in(entry, blocks, None, stepped)
+        form_in(entry, blocks, None, None, stepped)
     }
 
     /// `form` for a flat DOS module's function (front_dos.rs). `ds_moves`: it loads ds
@@ -9116,10 +9823,37 @@ pub mod tcfn {
         blocks: &[(u32, &[Instruction])],
         ds_moves: bool,
     ) -> Result<Formed, Reject> {
+        form_dos_steps(entry, blocks, ds_moves, HashSet::new())
+    }
+
+    /// `form_dos`, with the instructions at `stepped` left to the interpreter one at a time
+    /// (as `form_steps`): each ends its block as a trap does (`End::Gap`).
+    pub fn form_dos_steps(
+        entry: u32,
+        blocks: &[(u32, &[Instruction])],
+        ds_moves: bool,
+        stepped: HashSet<u32>,
+    ) -> Result<Formed, Reject> {
         form_in(
             entry,
             blocks,
             Some(dos::DosForm::new(ds_moves)),
+            None,
+            stepped,
+        )
+    }
+
+    /// `form` for a real-mode 16-bit DOS module's function (front_real.rs) in segment `seg`.
+    pub fn form_real(
+        entry: u32,
+        seg: u16,
+        blocks: &[(u32, &[Instruction])],
+    ) -> Result<Formed, Reject> {
+        form_in(
+            entry,
+            blocks,
+            None,
+            Some(real::RealForm::new(seg)),
             HashSet::new(),
         )
     }
@@ -9128,9 +9862,11 @@ pub mod tcfn {
         entry: u32,
         blocks: &[(u32, &[Instruction])],
         in_dos: Option<dos::DosForm>,
+        in_real: Option<real::RealForm>,
         stepped: HashSet<u32>,
     ) -> Result<Formed, Reject> {
         let is_dos = in_dos.is_some();
+        let is_real = in_real.is_some();
         let mut f = Formed {
             pc: entry,
             instrs: Vec::new(),
@@ -9143,6 +9879,7 @@ pub mod tcfn {
             tc: true,
             inner: HashSet::new(),
             jumps: HashMap::new(),
+            incomplete_jumps: HashSet::new(),
             spins: HashMap::new(),
             barriers: HashSet::new(),
             cpuid: None,
@@ -9150,19 +9887,22 @@ pub mod tcfn {
             siblings: None,
             chunk_jumps: None,
             count: false,
+            coverage: HashMap::new(),
             patched: HashMap::new(),
             checks: HashMap::new(),
             versions: HashMap::new(),
             dos: in_dos,
+            real: in_real,
             call_reads: None,
             returns_flags: true,
             af_reads: None,
             returns_af: false,
             tail_jumps: HashSet::new(),
+            callee_pops: HashMap::new(),
             stepped,
         };
-        let reject = |i: &Instruction, why| Reject {
-            at: i.ip32(),
+        let reject = |f: &Formed, i: &Instruction, why| Reject {
+            at: f.ip_of(i),
             mnemonic: i.mnemonic(),
             why,
         };
@@ -9174,6 +9914,13 @@ pub mod tcfn {
         // Where tc's blocks start, and the pieces after a call, a trap or a loop: entries, also
         // where another block that overlaps goes on after a rep movs (`inner`).
         let mut named: HashSet<u32> = order.iter().map(|&(pc, _)| pc).collect();
+        // H216: compiled `ffree st(0)` pops immediately without setting the interpreter's
+        // `FFREE_ST0_END` mark. If a function mixes any stepped `fincstp` with any compiled
+        // `ffree st(0)` not immediately paired with a compiled `fincstp` (e.g. `ffree st(0);
+        // ffree st(1); fincstp; fincstp`), stepping `fincstp` would over-pop; refuse the
+        // function aloud so the whole function runs in the interpreter instead.
+        let mut stepped_fincstp: Option<Instruction> = None;
+        let mut unpaired_compiled_ffree_st0 = false;
         for (pc, ins) in order {
             if ins.is_empty() {
                 continue;
@@ -9181,24 +9928,46 @@ pub mod tcfn {
             let mut at = pc;
             let mut from = f.instrs.len();
             for (k, i) in ins.iter().enumerate() {
-                let i = &if is_dos { *i } else { tc_flat_segment(*i) };
+                let i = &if is_dos || is_real {
+                    *i
+                } else {
+                    tc_flat_segment(*i)
+                };
+                let i_pc = f.ip_of(i);
+                let i_next = f.next_of(i);
                 // What the instruction is, whatever its operand's segment and addressing.
-                let kind = if is_dos { dos::bare(i) } else { *i };
-                let trap = if is_dos { dos::is_trap(i) } else { is_trap(i) };
-                if trap || f.stepped.contains(&i.ip32()) {
+                let kind = if is_dos {
+                    dos::bare(i)
+                } else if is_real {
+                    real::bare(i)
+                } else {
+                    *i
+                };
+                let trap = if is_real {
+                    real::is_trap(i)
+                } else if is_dos {
+                    dos::is_trap(i)
+                } else {
+                    is_trap(i)
+                };
+                if trap || f.stepped.contains(&i_pc) {
+                    if !trap && i.mnemonic() == Mnemonic::Fincstp && stepped_fincstp.is_none() {
+                        stepped_fincstp = Some(*i);
+                    }
                     // The block stops before it and leaves with EXIT_TRAP (End::Gap): the
                     // runtime does what the interpreter's step there does (tcir_trap), as Rust
                     // mode's translation gap comes to. The code after it, where a handler may
                     // resume, starts a block. (An EXIT_NEXT at the trap would have the
                     // interpreter step it, or, at the start of one of tc's blocks, a dispatch
                     // entry of this function, come straight back.)
-                    piece(&mut f, at, from, End::Gap(i.ip32())).map_err(|()| reject(i, TWICE))?;
-                    at = i.next_ip32();
+                    piece(&mut f, at, from, End::Gap(i_pc, i_next))
+                        .map_err(|()| reject(&f, i, TWICE))?;
+                    at = i_next;
                     from = f.instrs.len();
                     named.insert(at);
                     continue;
                 }
-                if is_rep_bulk(&kind) {
+                if !is_real && is_rep_bulk(&kind) {
                     // It ends the block it is in (End::RepBulk), so a count the block set is
                     // known where it is tested; the code after it starts another, which is
                     // no entry unless tc's block ends here too (`inner`). Its element loop's
@@ -9206,67 +9975,94 @@ pub mod tcfn {
                     f.instrs.push(*i);
                     let head = f.blocks.len();
                     piece(&mut f, at, from, End::RepBulk(usize::MAX))
-                        .map_err(|()| reject(i, TWICE))?;
+                        .map_err(|()| reject(&f, i, TWICE))?;
                     if f.blocks.len() > head {
                         loops.push(head);
                     }
-                    at = i.next_ip32();
+                    at = i_next;
                     from = f.instrs.len();
                     if k + 1 < ins.len() {
                         f.inner.insert(at);
                     }
                     continue;
                 }
-                if is_rep_string(&kind) {
+                if (is_real && real::is_real_rep_string(i)) || (!is_real && is_rep_string(&kind)) {
                     // A block of its own, looping on itself (End::Rep); the block so far falls
                     // into it, the code after it starts another.
-                    if at != i.ip32() {
-                        piece(&mut f, at, from, End::Stop(i.ip32()))
-                            .map_err(|()| reject(i, TWICE))?;
+                    if at != i_pc {
+                        piece(&mut f, at, from, End::Stop(i_pc))
+                            .map_err(|()| reject(&f, i, TWICE))?;
                     }
                     let rep = f.instrs.len();
                     f.instrs.push(*i);
-                    piece(&mut f, i.ip32(), rep, End::Rep).map_err(|()| reject(i, TWICE))?;
-                    at = i.next_ip32();
+                    piece(&mut f, i_pc, rep, End::Rep).map_err(|()| reject(&f, i, TWICE))?;
+                    at = i_next;
                     from = f.instrs.len();
                     named.insert(at);
                     continue;
                 }
-                let end = if is_dos {
+                let end = if is_real {
+                    real::end_of(i)
+                } else if is_dos {
                     dos::end_of(i, end_of)
                 } else {
                     end_of(i)
                 };
                 let end = match end {
                     None => {
-                        let refused = if is_dos {
+                        let refused = if i.mnemonic() == Mnemonic::Fincstp
+                            && (f.instrs.len() <= from
+                                || !super::is_ffree_st0(&f.instrs[f.instrs.len() - 1]))
+                        {
+                            Some("unsupported")
+                        } else if is_real {
+                            real::refused(i)
+                        } else if is_dos {
                             dos::refused(i)
                         } else {
                             (!supported(i)).then(|| unsupported(i))
                         };
                         if let Some(why) = refused {
-                            return Err(reject(i, why));
+                            return Err(reject(&f, i, why));
+                        }
+                        if super::is_ffree_st0(i) {
+                            let paired_next = ins.get(k + 1).is_some_and(|nxt| {
+                                nxt.mnemonic() == Mnemonic::Fincstp
+                                    && !f.stepped.contains(&f.ip_of(nxt))
+                            });
+                            if !paired_next {
+                                unpaired_compiled_ffree_st0 = true;
+                            }
                         }
                         f.instrs.push(*i);
                         continue;
                     }
-                    Some(Err(())) => return Err(reject(i, "control flow")),
+                    Some(Err(())) => return Err(reject(&f, i, "control flow")),
                     Some(Ok(e)) => e,
                 };
                 f.instrs.push(*i);
-                piece(&mut f, at, from, end).map_err(|()| reject(i, TWICE))?;
-                at = i.next_ip32();
+                piece(&mut f, at, from, end).map_err(|()| reject(&f, i, TWICE))?;
+                at = i_next;
                 from = f.instrs.len();
                 named.insert(at);
-                if k + 1 < ins.len() && !matches!(end, End::Call | End::CallInd) {
-                    return Err(reject(i, "code after a branch"));
+                let real_int = is_real
+                    && matches!(
+                        i.mnemonic(),
+                        Mnemonic::Int | Mnemonic::Int3 | Mnemonic::Into
+                    );
+                if k + 1 < ins.len() && !matches!(end, End::Call | End::CallInd) && !real_int {
+                    return Err(reject(&f, i, "code after a branch"));
                 }
             }
             if from < f.instrs.len() {
                 // Falls through to the next block.
-                let next = f.instrs.last().map_or(at, |l| l.next_ip32());
-                piece(&mut f, at, from, End::Stop(next)).map_err(|()| reject(&ins[0], TWICE))?;
+                let next = f.instrs.last().map_or(at, |l| f.next_of(l));
+                piece(&mut f, at, from, End::Stop(next))
+                    .map_err(|()| reject(&f, &ins[0], TWICE))?;
             }
+        }
+        if let Some(fi) = stepped_fincstp.filter(|_| unpaired_compiled_ffree_st0) {
+            return Err(reject(&f, &fi, "unpaired fincstp with ffree st(0)"));
         }
         f.inner.retain(|pc| !named.contains(pc));
         // The element loops, after the blocks an address names, which keep their numbers.
@@ -9306,6 +10102,13 @@ pub mod tcfn {
             .enumerate()
             .filter(|(_, b)| b.end != End::RepLoop && !f.inner.contains(&b.pc))
             .map(|(k, b)| (b.pc, k as B))
+            .collect();
+        r.rep_loops = f
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.end == End::RepLoop)
+            .map(|(k, _)| k as B)
             .collect();
         (r, st)
     }

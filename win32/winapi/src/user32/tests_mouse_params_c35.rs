@@ -41,13 +41,10 @@ fn swap_mouse_button_swaps_messages_and_double_click_logs_faked() {
                 };
 
             // Default (unswapped): Left down -> WM_LBUTTONDOWN + MK_LBUTTON.
-            state()
-                .message_queue
-                .borrow_mut()
-                .enqueue_message(host::Message::MouseDown(mk_mouse(
-                    host::MouseButton::Left,
-                    host::MouseButton::Left,
-                )));
+            super::message::enqueue_host_message(host::Message::MouseDown(mk_mouse(
+                host::MouseButton::Left,
+                host::MouseButton::Left,
+            )));
             assert!(PeekMessageA(
                 ctx,
                 Ptr::new(msg_addr),
@@ -65,13 +62,10 @@ fn swap_mouse_button_swaps_messages_and_double_click_logs_faked() {
             // SwapMouseButton(TRUE): Left down -> WM_RBUTTONDOWN + MK_RBUTTON;
             // Right up -> WM_LBUTTONUP.
             assert!(!SwapMouseButton(ctx, true));
-            state()
-                .message_queue
-                .borrow_mut()
-                .enqueue_message(host::Message::MouseDown(mk_mouse(
-                    host::MouseButton::Left,
-                    host::MouseButton::Left,
-                )));
+            super::message::enqueue_host_message(host::Message::MouseDown(mk_mouse(
+                host::MouseButton::Left,
+                host::MouseButton::Left,
+            )));
             assert!(PeekMessageA(
                 ctx,
                 Ptr::new(msg_addr),
@@ -91,13 +85,10 @@ fn swap_mouse_button_swaps_messages_and_double_click_logs_faked() {
                 "SwapMouseButton(TRUE) must swap MK_LBUTTON/MK_RBUTTON in wParam"
             );
 
-            state()
-                .message_queue
-                .borrow_mut()
-                .enqueue_message(host::Message::MouseUp(mk_mouse(
-                    host::MouseButton::Right,
-                    host::MouseButton::empty(),
-                )));
+            super::message::enqueue_host_message(host::Message::MouseUp(mk_mouse(
+                host::MouseButton::Right,
+                host::MouseButton::empty(),
+            )));
             assert!(PeekMessageA(
                 ctx,
                 Ptr::new(msg_addr),

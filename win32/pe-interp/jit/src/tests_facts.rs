@@ -824,6 +824,76 @@ fn jump_table() {
     assert_eq!(facts(&r, lost).funcs[&F].lost(), Some(Why::IndirectJump));
 }
 
+/// H181/H182: an incomplete jump table (marked via `with_incomplete_jumps`) preserves flags on
+/// its fallback exit and is NOT treated as an unreachable `table_default` by `facts`.
+#[test]
+fn incomplete_jump_table_is_not_table_default() {
+    let body: Body = |a| {
+        a.cmp(eax, 1u32)?;
+        a.jmp(dword_ptr(eax * 4 + 0x5000))?;
+        a.mov(eax, 1u32)?;
+        a.ret()?;
+        a.mov(eax, 2u32)?;
+        a.ret()
+    };
+    let at = ips(F, body);
+    let arms = [at[2], at[4]];
+    let r = [region_with(F, body, &arms, |f| {
+        f.with_jumps(HashMap::from([(at[1], arms.to_vec())]))
+            .with_incomplete_jumps(HashSet::from([at[1]]))
+    })];
+    let fallback = r[0]
+        .blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .find_map(|op| match op {
+            crate::ir::Op::Br(crate::ir::Target::Out(x)) if x.incomplete => Some(x),
+            _ => None,
+        })
+        .expect("incomplete jump must mark its fallback exit incomplete");
+    assert_ne!(
+        fallback.flags, 0,
+        "incomplete jump fallback must keep arithmetic flags live"
+    );
+    let f = &facts(&r, STRICT).funcs[&F];
+    assert_eq!(
+        f.counts.side_table, 0,
+        "incomplete jump fallback must not be treated as table_default"
+    );
+    assert_eq!(f.lost(), Some(Why::IndirectJump));
+}
+
+/// The case of a table that nobody found is the function's own code, not a function called at its end
+/// (deusex-web issue 3429): it may read ebx and the flags, and change the x87 stack. The registers show
+/// only under this mask: tc's own takes any callee behind a pointer to read them all.
+#[test]
+fn incomplete_jump_table_is_no_tail_call() {
+    let body: Body = |a| {
+        a.jmp(dword_ptr(eax * 4 + 0x5000))?;
+        a.mov(eax, 1u32)?;
+        a.ret()?;
+        a.mov(eax, 2u32)?;
+        a.ret()
+    };
+    let at = ips(F, body);
+    let arms = [at[1], at[3]];
+    let r = [region_with(F, body, &arms, |f| {
+        f.with_jumps(HashMap::from([(at[0], arms.to_vec())]))
+            .with_incomplete_jumps(HashSet::from([at[0]]))
+    })];
+    let opt = Options {
+        pointer_tails: true,
+        ..PRIVATE
+    };
+    let refs: Vec<&Region> = r.iter().collect();
+    let regs = POINTER_REGS_OUTSIDE;
+    let got = analyze_closed(&refs, opt, &|_| None, &|_| false, [0; 3], regs).0;
+    let s = got.funcs[&F].sum;
+    assert_eq!(s.flags_read & ARITH, ARITH, "the flags");
+    assert_ne!(s.live & (1 << EBX), 0, "the registers");
+    assert_ne!(s.x87_st & X87_UNKNOWN, 0, "the x87 stack");
+}
+
 /// A table's target that is another function: the jump to it is a tail call of that function,
 /// not the way out the table never takes.
 #[test]
@@ -1676,7 +1746,14 @@ fn flags_a_function_is_entered_with() {
             pointer_flags,
             ..STRICT
         };
-        let (all, ..) = analyze_closed(&refs, opt, &|_| None, &|pc| pc == V, [0; 3]);
+        let (all, ..) = analyze_closed(
+            &refs,
+            opt,
+            &|_| None,
+            &|pc| pc == V,
+            [0; 3],
+            POINTER_REGS_OUTSIDE,
+        );
         assert_eq!(entered(&all), BTreeMap::from([(F, f), (V, CF)]));
         // Nobody can hand V its carry.
         let need = return_flags(&all, &nobody);
@@ -1902,7 +1979,14 @@ fn callees_through_pointers() {
     assert_eq!(open.funcs[&F].sites[0].after[0] & ARITH, ARITH);
     // Only G can be called through a pointer: nobody reads G's flags (the callee through the
     // pointer overwrites them), and the continuation reads the flags of the call through it.
-    let (closed, masks, rounds) = analyze_closed(&refs, PRIVATE, &|_| None, &|pc| pc == G, [0; 3]);
+    let (closed, masks, rounds) = analyze_closed(
+        &refs,
+        PRIVATE,
+        &|_| None,
+        &|pc| pc == G,
+        [0; 3],
+        POINTER_REGS_OUTSIDE,
+    );
     assert_eq!(masks, [DF, 0, DF]);
     assert_eq!(rounds, 2);
     let sites = &closed.funcs[&F].sites;
@@ -1919,8 +2003,14 @@ fn callees_through_pointers() {
     assert_eq!(need.need[&G].0 & ARITH, 1 << 6);
     assert_eq!(need.need[&H].0 & ARITH, 0);
     // H too: it reads the carry, so a call through a pointer may.
-    let (closed, masks, rounds) =
-        analyze_closed(&refs, PRIVATE, &|_| None, &|pc| pc == G || pc == H, [0; 3]);
+    let (closed, masks, rounds) = analyze_closed(
+        &refs,
+        PRIVATE,
+        &|_| None,
+        &|pc| pc == G || pc == H,
+        [0; 3],
+        POINTER_REGS_OUTSIDE,
+    );
     assert_eq!(masks, [DF | 1, 0, DF | 1]);
     assert_eq!(rounds, 2);
     assert_eq!(
@@ -1934,8 +2024,14 @@ fn callees_through_pointers() {
     };
     let regions = [region(F, f), region(G, g), region(H, pass)];
     let refs: Vec<&Region> = regions.iter().collect();
-    let (closed, masks, _) =
-        analyze_closed(&refs, PRIVATE, &|_| None, &|pc| pc == G || pc == H, [0; 3]);
+    let (closed, masks, _) = analyze_closed(
+        &refs,
+        PRIVATE,
+        &|_| None,
+        &|pc| pc == G || pc == H,
+        [0; 3],
+        POINTER_REGS_OUTSIDE,
+    );
     assert_eq!(masks.map(|m| m & ARITH), [0, 0, ARITH]);
     assert_eq!(closed.funcs[&F].sites[0].after[0] & ARITH, 1 << 6);
 }
@@ -2333,7 +2429,14 @@ fn callees_through_pointers_and_registers() {
     let got = facts(&regions, PRIVATE);
     assert_eq!(got.funcs[&F].sum.live, ALL & !ECX);
     let refs = regions.iter().collect::<Vec<_>>();
-    let (closed, ..) = analyze_closed(&refs, PRIVATE, &|_| None, &|pc| pc == G, [0; 3]);
+    let (closed, ..) = analyze_closed(
+        &refs,
+        PRIVATE,
+        &|_| None,
+        &|pc| pc == G,
+        [0; 3],
+        POINTER_REGS_OUTSIDE,
+    );
     checked(&closed);
     // eax is the target; esi goes in ecx; edx is what a callee outside may use.
     assert_eq!(closed.funcs[&F].sum.live, EAX | EDX | 1 << ESI);
@@ -2372,7 +2475,14 @@ fn results_of_callees_outside() {
     };
     let r = [region(F, g)];
     let refs = r.iter().collect::<Vec<_>>();
-    let (closed, ..) = analyze_closed(&refs, PRIVATE, &|_| None, &|_| false, [0; 3]);
+    let (closed, ..) = analyze_closed(
+        &refs,
+        PRIVATE,
+        &|_| None,
+        &|_| false,
+        [0; 3],
+        POINTER_REGS_OUTSIDE,
+    );
     // It may take register arguments in eax, ecx and edx.
     assert_eq!(closed.funcs[&F].sum.live, EAX | ECX | EDX | 1 << ESI);
     assert_eq!(closed.funcs[&F].sum.must_write, EAX | ECX | EDX);
@@ -2395,7 +2505,14 @@ fn exposed_stays_apart_through_callers() {
     };
     let r = [region(F, f), region(G, g)];
     let refs = r.iter().collect::<Vec<_>>();
-    let (closed, ..) = analyze_closed(&refs, PRIVATE, &|_| None, &|_| false, [0; 3]);
+    let (closed, ..) = analyze_closed(
+        &refs,
+        PRIVATE,
+        &|_| None,
+        &|_| false,
+        [0; 3],
+        POINTER_REGS_OUTSIDE,
+    );
     checked(&closed);
     for pc in [F, G] {
         let s = closed.funcs[&pc].sum;
@@ -2419,7 +2536,14 @@ fn exposed_stays_apart_through_callers() {
     };
     let r = [region(F, f), region(G, g)];
     let refs = r.iter().collect::<Vec<_>>();
-    let (closed, ..) = analyze_closed(&refs, PRIVATE, &|_| None, &|_| false, [0; 3]);
+    let (closed, ..) = analyze_closed(
+        &refs,
+        PRIVATE,
+        &|_| None,
+        &|_| false,
+        [0; 3],
+        POINTER_REGS_OUTSIDE,
+    );
     checked(&closed);
     for pc in [F, G] {
         let s = closed.funcs[&pc].sum;
@@ -3388,4 +3512,1902 @@ fn bits_not_used_change_nothing() {
     for body in bodies {
         unused_bits_do_nothing(&[(CODE, body), (G, g)]);
     }
+}
+
+/// Build a minimal two-block region with a direct call from block 0 to `G` continuing at block 1,
+/// where block 0 loads constants into registers and block 1 executes `cont_ops` on its `Op::Param`s.
+fn synthetic_call_region(
+    init_regs: [(usize, u32); 3],
+    cont_ops: impl FnOnce(&mut Vec<Op>, [V; 9]) -> ([V; 9], Option<V>),
+) -> (Region, Region) {
+    use crate::ir::{Block, Call, Conv, EXIT_CALL, EXIT_NEXT, EXIT_RET, Exit, NP, P_ESP, P_FLAGS};
+
+    // Block 0: set constant registers and call G, continuing at block 1.
+    let mut b0 = Vec::new();
+    let mut p0 = [0 as V; NP];
+    for k in 0..NP {
+        p0[k] = b0.len() as V;
+        b0.push(Op::Param(k as u32));
+    }
+    let mut call_state = p0;
+    for (k, val) in init_regs {
+        let cv = b0.len() as V;
+        b0.push(Op::Const(val));
+        call_state[k] = cv;
+    }
+    let target = b0.len() as V;
+    b0.push(Op::Const(G));
+    b0.push(Op::Call(Box::new(Call {
+        conv: Conv::Unknown,
+        stack_adj: None,
+        exit: Exit {
+            kind: EXIT_CALL,
+            at: F + 0x10,
+            count: 1,
+            pc: target,
+            frame: 0,
+            next: F + 0x20,
+            flags: 0,
+            state: call_state,
+            incomplete: false,
+        },
+        cont: Some(1),
+        flags_dead: false,
+        flags_carry_only: false,
+        after: EXIT_NEXT,
+    })));
+
+    // Block 1: continuation after call to G.
+    let mut b1 = Vec::new();
+    let mut p1 = [0 as V; NP];
+    for k in 0..NP {
+        p1[k] = b1.len() as V;
+        b1.push(Op::Param(k as u32));
+    }
+    let (mut ret_state, branch_cond) = cont_ops(&mut b1, p1);
+    let ret_pc = b1.len() as V;
+    b1.push(Op::Load {
+        size: 4,
+        signed: false,
+        addr: p1[P_ESP as usize],
+    });
+    let four = b1.len() as V;
+    b1.push(Op::Const(4));
+    let next_esp = b1.len() as V;
+    b1.push(Op::Bin(Bin::Add, p1[P_ESP as usize], four));
+    ret_state[P_ESP as usize] = next_esp;
+    if let Some(cond) = branch_cond {
+        let zero = b1.len() as V;
+        b1.push(Op::Const(0));
+        let mut alt = ret_state;
+        alt[0] = zero;
+        b1.push(Op::BrIf(
+            cond,
+            ir::Target::Out(Exit {
+                kind: EXIT_RET,
+                at: F + 0x28,
+                count: 1,
+                pc: ret_pc,
+                frame: 0,
+                next: 0,
+                flags: 0,
+                state: alt,
+                incomplete: false,
+            }),
+        ));
+    }
+    b1.push(Op::Br(ir::Target::Out(Exit {
+        kind: EXIT_RET,
+        at: F + 0x30,
+        count: 1,
+        pc: ret_pc,
+        frame: 0,
+        next: 0,
+        flags: 0,
+        state: ret_state,
+        incomplete: false,
+    })));
+
+    let caller = Region {
+        pc: F,
+        blocks: vec![
+            Block { pc: F, ops: b0 },
+            Block {
+                pc: F + 0x20,
+                ops: b1,
+            },
+        ],
+        entries: vec![(F, 0), (F + 0x20, 1)],
+        ..Region::default()
+    };
+    ir::verify(&caller).unwrap();
+    // Callee G preserves all registers (plain `ret`).
+    let callee = region(G, |a| a.ret());
+    let _ = P_FLAGS;
+    (caller, callee)
+}
+
+#[test]
+fn h501_dataflow_const_in_and_keeps_operand_live() {
+    // UT99 MSVCRT.dll!__mtold12 shape: ebx = 0x8000 across a call, then `test ebx, eax`.
+    let f: Body = |a| {
+        let mut loop_top = a.create_label();
+        let mut done = a.create_label();
+        a.mov(ebx, 0x8000u32)?;
+        a.mov(ecx, 4u32)?;
+        a.set_label(&mut loop_top)?;
+        a.call(G as u64)?;
+        a.test(ebx, eax)?;
+        a.jnz(done)?;
+        a.dec(ecx)?;
+        a.jnz(loop_top)?;
+        a.set_label(&mut done)?;
+        a.mov(eax, ecx)?;
+        a.ret()
+    };
+    let g: Body = |a| {
+        a.shl(eax, 1)?;
+        a.ret()
+    };
+    let regions = [region(F, f), region(G, g)];
+    for opt in [STRICT, PRIVATE] {
+        let got = facts(&regions, opt);
+        let site = &got.funcs[&F].sites[0];
+        assert_ne!(
+            site.regs_after[0] & (1 << EBX),
+            0,
+            "{:?}: EBX holding dataflow Av::Const(0x8000) dropped by And",
+            opt.mode
+        );
+        assert_eq!(site.bits_after[EBX], !0, "{:?}", opt.mode);
+    }
+}
+
+#[test]
+fn h501_dataflow_const_in_bin_shortcut_keeps_operands_live() {
+    let g: Body = |a| {
+        a.add(eax, 1)?;
+        a.ret()
+    };
+    // 1. Two dataflow Av::Const Params added after a call (`lea ebx, [ebx + esi]`, no flags).
+    let f_add: Body = |a| {
+        a.mov(ebx, 13u32)?;
+        a.mov(esi, 29u32)?;
+        a.call(G as u64)?;
+        a.lea(ebx, ebx + esi)?;
+        a.mov(eax, ebx)?;
+        a.ret()
+    };
+    // 2. `and eax, ebx` where ebx is dataflow Av::Const(0).
+    let f_and0: Body = |a| {
+        a.xor(ebx, ebx)?;
+        a.call(G as u64)?;
+        a.and(eax, ebx)?;
+        a.ret()
+    };
+    // 3. `or eax, ebx` where ebx is dataflow Av::Const(!0).
+    let f_or1: Body = |a| {
+        a.mov(ebx, !0u32)?;
+        a.call(G as u64)?;
+        a.or(eax, ebx)?;
+        a.ret()
+    };
+    // 4. Private-frame slot holding a constant loaded back into `and eax, ebx`.
+    let f_slot: Body = |a| {
+        a.push(0x8000u32 as i32)?;
+        a.call(G as u64)?;
+        a.pop(ebx)?;
+        a.and(eax, ebx)?;
+        a.ret()
+    };
+    let gr = region(G, g);
+    for opt in [STRICT, PRIVATE] {
+        let got_add = facts(&[region(F, f_add), gr.clone()], opt);
+        let need_add = (1 << EBX) | (1 << ESI);
+        assert_eq!(
+            got_add.funcs[&F].sites[0].regs_after[0] & need_add,
+            need_add,
+            "{:?}: add of two dataflow Av::Const Params dropped inputs",
+            opt.mode
+        );
+
+        let got_and0 = facts(&[region(F, f_and0), gr.clone()], opt);
+        let need_and0 = EAX | (1 << EBX);
+        assert_eq!(
+            got_and0.funcs[&F].sites[0].regs_after[0] & need_and0,
+            need_and0,
+            "{:?}: and with dataflow Av::Const(0) Param dropped inputs",
+            opt.mode
+        );
+
+        let got_or1 = facts(&[region(F, f_or1), gr.clone()], opt);
+        let need_or1 = EAX | (1 << EBX);
+        assert_eq!(
+            got_or1.funcs[&F].sites[0].regs_after[0] & need_or1,
+            need_or1,
+            "{:?}: or with dataflow Av::Const(!0) Param dropped inputs",
+            opt.mode
+        );
+
+        let got_slot = facts(&[region(F, f_slot), gr.clone()], opt);
+        assert_ne!(
+            got_slot.funcs[&F].sites[0].regs_after[0] & EAX,
+            0,
+            "{:?}: and with private-frame constant slot dropped EAX",
+            opt.mode
+        );
+        assert_eq!(
+            got_slot.funcs[&F].sites[0].bits_after[0], !0,
+            "{:?}: and with private-frame constant slot narrowed EAX bits",
+            opt.mode
+        );
+    }
+}
+
+#[test]
+fn h501_zeros_both_sides_from_params_stay_live() {
+    // Both operands have zero bits only from dataflow Av::Const Params (wrapped in `or _, 0` so
+    // `val` is Av::Unknown and `And` hits the `!vals.zeros(*y)` / `!vals.zeros(*x)` fallback).
+    let (caller_and, callee) = synthetic_call_region([(EBX, 0), (ESI, 0), (EDI, 0)], |ops, p| {
+        let z = ops.len() as V;
+        ops.push(Op::Const(0));
+        let x = ops.len() as V;
+        ops.push(Op::Bin(Bin::Or, p[EBX], z));
+        let y = ops.len() as V;
+        ops.push(Op::Bin(Bin::Or, p[ESI], z));
+        let res = ops.len() as V;
+        ops.push(Op::Bin(Bin::And, x, y));
+        let mut out = p;
+        out[0] = res;
+        (out, None)
+    });
+    // Also test `Or` of two dataflow-zero Params fed into `And` with unknown EDI: before H501,
+    // `zeros(Or(p[EBX], p[ESI]))` was `!0 & !0 = !0`, so `And(or_res, p[EDI])` dropped EDI.
+    let (caller_or, _) = synthetic_call_region([(EBX, 0), (ESI, 0), (EBP, 0)], |ops, p| {
+        let or_res = ops.len() as V;
+        ops.push(Op::Bin(Bin::Or, p[EBX], p[ESI]));
+        let res = ops.len() as V;
+        ops.push(Op::Bin(Bin::And, or_res, p[EDI]));
+        let mut out = p;
+        out[0] = res;
+        (out, None)
+    });
+    for opt in [STRICT, PRIVATE] {
+        let got_and = facts(&[caller_and.clone(), callee.clone()], opt);
+        let site = &got_and.funcs[&F].sites[0];
+        let need = (1 << EBX) | (1 << ESI);
+        assert_eq!(
+            site.regs_after[0] & need,
+            need,
+            "{:?}: both-sides-zero Params dropped in And (undef & undef)",
+            opt.mode
+        );
+        assert_eq!(site.bits_after[EBX], !0);
+        assert_eq!(site.bits_after[ESI], !0);
+
+        let got_or = facts(&[caller_or.clone(), callee.clone()], opt);
+        let site_or = &got_or.funcs[&F].sites[0];
+        let need_or = need | (1 << EDI);
+        assert_eq!(
+            site_or.regs_after[0] & need_or,
+            need_or,
+            "{:?}: Or of two dataflow-zero Params dropped EDI in consumer And",
+            opt.mode
+        );
+        assert_eq!(site_or.bits_after[EBX], !0);
+        assert_eq!(site_or.bits_after[ESI], !0);
+        assert_eq!(site_or.bits_after[EDI], !0);
+    }
+}
+
+#[test]
+fn h501_shl_by_dataflow_const_does_not_drop_bits() {
+    // ECX holds 16 only via dataflow; `shl(eax, ecx)` must not grant `zeros = 0xffff` to narrow
+    // EDX's live bits in `and(edx, shl(eax, ecx))`.
+    let (caller, callee) = synthetic_call_region([(1, 16), (EBX, 0), (ESI, 0)], |ops, p| {
+        let shifted = ops.len() as V;
+        ops.push(Op::Bin(Bin::Shl, p[0], p[1]));
+        let res = ops.len() as V;
+        ops.push(Op::Bin(Bin::And, p[2], shifted));
+        let mut out = p;
+        out[0] = res;
+        (out, None)
+    });
+    for opt in [STRICT, PRIVATE] {
+        let got = facts(&[caller.clone(), callee.clone()], opt);
+        let site = &got.funcs[&F].sites[0];
+        assert_eq!(
+            site.bits_after[2], !0,
+            "{:?}: Shl by dataflow Av::Const Param narrowed EDX bits in And",
+            opt.mode
+        );
+    }
+}
+
+#[test]
+fn h501_select_with_equal_dataflow_consts_keeps_condition_live() {
+    // EBX and ESI both hold dataflow Av::Const(5), so `Select(ecx, ebx, esi)` sets `forwards`.
+    // The condition ECX must still be marked live in `uses`.
+    let (caller, callee) = synthetic_call_region([(EBX, 5), (ESI, 5), (EDI, 0)], |ops, p| {
+        let res = ops.len() as V;
+        ops.push(Op::Select(p[1], p[EBX], p[ESI]));
+        let mut out = p;
+        out[0] = res;
+        (out, None)
+    });
+    for opt in [STRICT, PRIVATE] {
+        let got = facts(&[caller.clone(), callee.clone()], opt);
+        let site = &got.funcs[&F].sites[0];
+        assert_ne!(
+            site.regs_after[0] & ECX,
+            0,
+            "{:?}: Select with equal dataflow Av::Const arms dropped condition ECX",
+            opt.mode
+        );
+    }
+}
+
+#[test]
+fn h501_flags_taint_does_not_trust_dataflow_const_mask_or_shift() {
+    use crate::ir::P_FLAGS;
+    // Masking incoming flags by a dataflow-only Av::Const Param (EBX = DF) must not drop ARITH
+    // flags from `Site::after[0]`.
+    let (caller_and, callee) = synthetic_call_region([(EBX, DF), (1, 6), (ESI, 0)], |ops, p| {
+        let masked = ops.len() as V;
+        ops.push(Op::Bin(Bin::And, p[P_FLAGS as usize], p[EBX]));
+        (p, Some(masked))
+    });
+    // Shifting incoming flags by a dataflow-only Av::Const Param (ECX = 12) must not drop ARITH.
+    let (caller_shl, _) = synthetic_call_region([(EBX, DF), (1, 12), (ESI, 0)], |ops, p| {
+        let shifted = ops.len() as V;
+        ops.push(Op::Bin(Bin::ShrU, p[P_FLAGS as usize], p[1]));
+        let one = ops.len() as V;
+        ops.push(Op::Const(1));
+        let bit = ops.len() as V;
+        ops.push(Op::Bin(Bin::And, shifted, one));
+        (p, Some(bit))
+    });
+    for opt in [STRICT, PRIVATE] {
+        let got_and = facts(&[caller_and.clone(), callee.clone()], opt);
+        assert_eq!(
+            got_and.funcs[&F].sites[0].after[0] & ARITH,
+            ARITH,
+            "{:?}: flags And with dataflow Av::Const Param dropped ARITH flags",
+            opt.mode
+        );
+
+        let got_shl = facts(&[caller_shl.clone(), callee.clone()], opt);
+        assert_eq!(
+            got_shl.funcs[&F].sites[0].after[0] & ARITH,
+            ARITH,
+            "{:?}: flags ShrU with dataflow Av::Const Param dropped ARITH flags",
+            opt.mode
+        );
+    }
+}
+
+#[test]
+fn h505_fill_regs_merges_all_and_cont_none() {
+    use crate::llvm::BodyFacts;
+    // Build a caller calling a dispatcher that shares `at` across multiple sites in `f.sites`:
+    // (a) narrow + ALL (both orders), (b) narrow + outside, (c) narrow + unlowered,
+    // (d) narrow + split, (e) narrow + unknown target, (f) cont_regs narrow + ALL / cont=None.
+    const DISP: u32 = 0x1800;
+    const NARROW: u32 = 0x2000;
+    const FULL: u32 = 0x3000;
+    const UNLOWERED: u32 = 0x4000;
+    let caller: Body = |a| {
+        a.push(ebx)?;
+        a.push(esi)?;
+        a.push(edi)?;
+        a.push(ebp)?;
+        a.call(DISP as u64)?;
+        a.pop(ebp)?;
+        a.pop(edi)?;
+        a.pop(esi)?;
+        a.pop(ebx)?;
+        a.ret()
+    };
+    let narrow: Body = |a| {
+        a.mov(eax, ecx)?;
+        a.ret()
+    };
+    let full: Body = |a| {
+        a.add(eax, ecx)?;
+        a.add(eax, edx)?;
+        a.add(eax, ebx)?;
+        a.add(eax, esi)?;
+        a.add(eax, edi)?;
+        a.add(eax, ebp)?;
+        a.ret()
+    };
+    let disp_body: Body = |a| a.jmp(dword_ptr(eax * 4 + 0x5000));
+    let jmp_at = ips(DISP, disp_body)[0];
+    let make = |arms: Vec<u32>| {
+        let disp = region_with(DISP, disp_body, &[], |f| {
+            f.with_jumps(HashMap::from([(jmp_at, arms.clone())]))
+        });
+        let regions = [
+            region(F, caller),
+            disp,
+            region(NARROW, narrow),
+            region(FULL, full),
+        ];
+        let mut analyzed = facts(&regions, STRICT);
+        let direct: BTreeSet<u32> = [F].into_iter().collect();
+        let callers = Callers {
+            open: &|_| false,
+            direct: &direct,
+            indirect: 0,
+            whole: &|_| None,
+        };
+        let mut bodies = BodyFacts::default();
+        bodies.fill_regs(&analyzed, &callers, SAVED | 0b101);
+        (analyzed.funcs.remove(&DISP).unwrap(), bodies)
+    };
+    // Both orders: narrow then full, and full then narrow.
+    for arms in [vec![NARROW, FULL], vec![FULL, NARROW]] {
+        let (_, bodies) = make(arms.clone());
+        assert_eq!(
+            bodies.call_regs.get(&(DISP, jmp_at)),
+            None,
+            "mixed narrow+ALL jump table {arms:x?} must widen to ALL"
+        );
+    }
+    // Narrow + unlowered (both orders).
+    for arms in [vec![NARROW, UNLOWERED], vec![UNLOWERED, NARROW]] {
+        let (_, bodies) = make(arms.clone());
+        assert_eq!(
+            bodies.call_regs.get(&(DISP, jmp_at)),
+            None,
+            "mixed narrow+unlowered jump table {arms:x?} must widen to ALL"
+        );
+    }
+    // Synthetic multi-site check for outside, split, unknown target, and cont_regs (ALL & cont=None).
+    let base_regions = [
+        region(F, caller),
+        region(NARROW, narrow),
+        region(FULL, full),
+    ];
+    let base = facts(&base_regions, STRICT);
+    let make_site = |at: u32,
+                     kind: SiteKind,
+                     target: Option<u32>,
+                     outside: Option<u32>,
+                     cont: Option<u32>,
+                     regs_after: [u8; 3]| Site {
+        at,
+        kind,
+        target,
+        maybe: None,
+        reached: true,
+        esp_known: true,
+        flags_dead: false,
+        flags_carry_only: false,
+        cont,
+        after: [0; 3],
+        outside,
+        regs_after,
+        bits_after: [!0; 8],
+        esp: Some(0),
+        reread: 0,
+        pushed: 0,
+        popped: pops::Popped::Unknown,
+        to_ret: false,
+    };
+    let mut f_all = base.clone();
+    f_all.funcs.get_mut(&FULL).unwrap().split = true;
+    let disp_sites = vec![
+        // at 0x10: narrow + outside
+        make_site(0x10, SiteKind::Jump, Some(NARROW), None, None, [0; 3]),
+        make_site(0x10, SiteKind::Jump, Some(NARROW), Some(0), None, [0; 3]),
+        // at 0x20: narrow + split callee (FULL marked split above)
+        make_site(0x20, SiteKind::Jump, Some(NARROW), None, None, [0; 3]),
+        make_site(0x20, SiteKind::Jump, Some(FULL), None, None, [0; 3]),
+        // at 0x30: narrow + unknown target (None)
+        make_site(0x30, SiteKind::Jump, Some(NARROW), None, None, [0; 3]),
+        make_site(0x30, SiteKind::Jump, None, None, None, [0; 3]),
+        // at 0x40: call cont_regs narrow + cont_mask == ALL
+        make_site(
+            0x40,
+            SiteKind::Call,
+            Some(NARROW),
+            None,
+            Some(0x45),
+            [EAX, 0, 0],
+        ),
+        make_site(
+            0x40,
+            SiteKind::Call,
+            Some(NARROW),
+            None,
+            Some(0x45),
+            [ALL, 0, 0],
+        ),
+        // at 0x50: call cont_regs narrow + cont == None (and call_regs narrow + cont == None)
+        make_site(
+            0x50,
+            SiteKind::Call,
+            Some(NARROW),
+            None,
+            Some(0x55),
+            [EAX, 0, 0],
+        ),
+        make_site(0x50, SiteKind::Call, Some(NARROW), None, None, [0; 3]),
+    ];
+    f_all.funcs.get_mut(&F).unwrap().sites = disp_sites;
+    let direct: BTreeSet<u32> = [F].into_iter().collect();
+    let callers = Callers {
+        open: &|_| false,
+        direct: &direct,
+        indirect: 0,
+        whole: &|_| None,
+    };
+    let mut bodies = BodyFacts::default();
+    bodies.fill_regs(&f_all, &callers, SAVED | 0b101);
+    for at in [0x10, 0x20, 0x30, 0x50] {
+        assert_eq!(
+            bodies.call_regs.get(&(F, at)),
+            None,
+            "call_regs at {at:#x} must widen to ALL"
+        );
+    }
+    for at in [0x40, 0x50] {
+        assert_eq!(
+            bodies.cont_regs.get(&(F, at)),
+            None,
+            "cont_regs at {at:#x} must widen to ALL"
+        );
+    }
+}
+
+#[test]
+fn h506_dataflow_indirect_target_uses_pointer_rule() {
+    // `mov esi, G; call A; call esi` (and `jmp esi`): in the block after `call A`, `esi` is a
+    // dataflow-only Av::Const(G), not a syntactic constant. A middle entry can enter with another
+    // `esi`, so `Site.target` must be `None` and liveness must use the pointer rule.
+    const A: u32 = 0x3000;
+    let f_call: Body = |a| {
+        a.mov(esi, G)?;
+        a.call(A as u64)?;
+        a.call(esi)?;
+        a.ret()
+    };
+    let f_jmp: Body = |a| {
+        a.mov(esi, G)?;
+        a.call(A as u64)?;
+        a.jmp(esi)
+    };
+    let a_fn: Body = |a| {
+        a.add(eax, 1)?;
+        a.ret()
+    };
+    let g_fn: Body = |a| {
+        a.mov(eax, 7u32)?;
+        a.ret()
+    };
+    for (label, body) in [("call esi", f_call), ("jmp esi", f_jmp)] {
+        let regions = [region(F, body), region(A, a_fn), region(G, g_fn)];
+        for opt in [STRICT, PRIVATE] {
+            let got = facts(&regions, opt);
+            let f = &got.funcs[&F];
+            assert_eq!(
+                f.sites.len(),
+                2,
+                "{label} ({:?}): expected call A + indirect site",
+                opt.mode
+            );
+            assert_eq!(
+                f.sites[1].target, None,
+                "{label} ({:?}): dataflow Av::Const(G) in esi must not populate Site.target",
+                opt.mode
+            );
+            // Under POINTER_REGS_UNKNOWN, an indirect call/tail jump keeps ECX and EDX live.
+            let need = ECX | EDX;
+            assert_eq!(
+                f.sum.live & need,
+                need,
+                "{label} ({:?}): indirect call/jmp via dataflow const must use pointer liveness",
+                opt.mode
+            );
+        }
+    }
+}
+
+#[test]
+fn h507_div_select_preserves_wild() {
+    // Loading from memory sets `wild = true`; `div` emits `Select(div_bad, LoadState, old)` for
+    // surviving registers. That `Select` must preserve `wild` so `ret_wild` stays set.
+    let f: Body = |a| {
+        a.mov(ebx, dword_ptr(ecx))?;
+        a.xor(edx, edx)?;
+        a.div(esi)?;
+        a.mov(eax, ebx)?;
+        a.ret()
+    };
+    let got = facts(&[region(F, f)], STRICT);
+    assert_ne!(
+        got.funcs[&F].sum.ret_wild & EAX,
+        0,
+        "div-Select must propagate wild from memory load into returned EAX"
+    );
+    assert_ne!(
+        got.funcs[&F].sum.ret_wild & (1 << EBX),
+        0,
+        "div-Select must propagate wild from memory load into EBX"
+    );
+}
+
+#[test]
+fn h509_unlowered_maybe_target_reads_everything() {
+    // `mov esi, UNLOWERED; call A; call esi` (and `jmp esi`): `esi` holds a dataflow-only
+    // Av::Const(UNLOWERED) across `call A`. Under `analyze_closed`, even though `Site.target` is
+    // None (pointer rule applies), the site must ALSO join with `UNLOWERED` (unlowered => reads
+    // everything, including EBX and all arithmetic flags).
+    const A: u32 = 0x3000;
+    const UNLOWERED: u32 = 0x9000;
+    let a_fn: Body = |a| a.ret();
+    let open_fn: Body = |a| {
+        a.add(eax, 1)?;
+        a.ret()
+    };
+    let f_call: Body = |a| {
+        a.mov(esi, UNLOWERED)?;
+        a.call(A as u64)?;
+        a.call(esi)?;
+        a.ret()
+    };
+    let f_jmp: Body = |a| {
+        a.mov(esi, UNLOWERED)?;
+        a.call(A as u64)?;
+        a.jmp(esi)
+    };
+    for (label, body) in [("call esi", f_call), ("jmp esi", f_jmp)] {
+        let regions = [region(F, body), region(A, a_fn), region(G, open_fn)];
+        let refs: Vec<&Region> = regions.iter().collect();
+        for mut opt in [STRICT, PRIVATE] {
+            opt.pointer_tails = true;
+            let (got, _, _) = analyze_closed(
+                &refs,
+                opt,
+                &|_| None,
+                &|pc| pc == G,
+                [0; 3],
+                POINTER_REGS_OUTSIDE,
+            );
+            let f = &got.funcs[&F];
+            assert_eq!(f.sites[1].target, None, "{label} ({:?})", opt.mode);
+            assert_eq!(
+                f.sites[1].maybe,
+                Some(UNLOWERED),
+                "{label} ({:?}): dataflow target must be recorded in Site.maybe",
+                opt.mode
+            );
+            assert_ne!(
+                f.sum.live & (1 << EBX),
+                0,
+                "{label} ({:?}): unlowered dataflow target must keep EBX live (got live={:#x})",
+                opt.mode,
+                f.sum.live
+            );
+            assert_eq!(
+                f.sum.flags_read & ARITH,
+                ARITH,
+                "{label} ({:?}): unlowered dataflow target must read all arithmetic flags",
+                opt.mode
+            );
+        }
+    }
+}
+
+#[test]
+fn h509_maybe_target_triggers_eh_prolog_guard() {
+    // Calling a lowered EH prologue helper (`links_handler == true`) via a dataflow constant in
+    // `esi` must still trigger the `links_handler` guard in `facts.frames`.
+    const A: u32 = 0x3000;
+    const EH: u32 = 0x4000;
+    let a_fn: Body = |a| a.ret();
+    let eh_fn: Body = |a| {
+        a.mov(dword_ptr(0).fs(), esp)?;
+        a.mov(ebp, esp)?;
+        a.ret()
+    };
+    let f_fn: Body = |a| {
+        a.sub(esp, 8)?;
+        a.mov(dword_ptr(esp), eax)?;
+        a.mov(esi, EH)?;
+        a.call(A as u64)?;
+        a.call(esi)?;
+        a.mov(eax, dword_ptr(esp))?;
+        a.add(esp, 8)?;
+        a.ret()
+    };
+    let regions = [region(F, f_fn), region(A, a_fn), region(EH, eh_fn)];
+    let refs: Vec<&Region> = regions.iter().collect();
+    let (got, _, _) = analyze_closed(
+        &refs,
+        PRIVATE,
+        &|_| None,
+        &|_| false,
+        [0; 3],
+        POINTER_REGS_OUTSIDE,
+    );
+    assert!(
+        got.links_handler(EH),
+        "EH helper must satisfy links_handler"
+    );
+    assert_eq!(got.funcs[&F].sites[1].target, None);
+    assert_eq!(got.funcs[&F].sites[1].maybe, Some(EH));
+    assert_eq!(got.funcs[&F].sites[1].any_target(), Some(EH));
+    let around = frame::Around {
+        open: &|_| false,
+        unseen: &|_| false,
+        skip: &|_| false,
+    };
+    let frames = got.frames(PRIVATE, &around);
+    assert!(
+        !frames.contains_key(&F),
+        "caller of links_handler via dataflow call esi must be excluded from frames"
+    );
+}
+
+#[test]
+fn h509_return_regs_and_flags_reach_non_open_maybe_target() {
+    // Non-open callee `T` reached via `mov esi, T; call A; call esi`, where the continuation reads
+    // returned `EBX` and `CF`. Both `T` (via `maybe`) and `OPEN` (via the pointer rule) must
+    // receive `EBX` in `return_regs` and `CF` in `return_flags`.
+    const A: u32 = 0x3000;
+    const T: u32 = 0x4000;
+    const OPEN: u32 = 0x5000;
+    let a_fn: Body = |a| a.ret();
+    let t_fn: Body = |a| {
+        a.mov(ebx, 7u32)?;
+        a.add(eax, 1)?;
+        a.ret()
+    };
+    let open_fn: Body = |a| {
+        a.mov(ebx, 9u32)?;
+        a.add(eax, 2)?;
+        a.ret()
+    };
+    let f_fn: Body = |a| {
+        a.mov(esi, T)?;
+        a.call(A as u64)?;
+        a.call(esi)?;
+        a.mov(eax, ebx)?;
+        a.adc(eax, 0)?;
+        a.ret()
+    };
+    let regions = [
+        region(F, f_fn),
+        region(A, a_fn),
+        region(T, t_fn),
+        region(OPEN, open_fn),
+    ];
+    let refs: Vec<&Region> = regions.iter().collect();
+    let open = |pc: u32| pc == OPEN;
+    let (got, _, _) = analyze_closed(
+        &refs,
+        STRICT,
+        &|_| None,
+        &open,
+        [0; 3],
+        POINTER_REGS_OUTSIDE,
+    );
+    let direct = BTreeSet::new();
+    let callers = Callers {
+        open: &open,
+        direct: &direct,
+        indirect: 0,
+        whole: &|_| None,
+    };
+    let (rregs, _) = return_regs(&got, &callers, 0);
+    let rflags = return_flags(&got, &callers);
+    assert_ne!(
+        rregs[&T] & (1 << EBX),
+        0,
+        "return_regs must reach non-open maybe target T (got {:#x})",
+        rregs[&T]
+    );
+    assert_ne!(
+        rregs[&OPEN] & (1 << EBX),
+        0,
+        "return_regs must still reach open target via pointer rule (got {:#x})",
+        rregs[&OPEN]
+    );
+    assert_ne!(
+        rflags.need[&T].0 & CF,
+        0,
+        "return_flags must reach non-open maybe target T (got {:#x})",
+        rflags.need[&T].0
+    );
+    assert_ne!(
+        rflags.need[&OPEN].0 & CF,
+        0,
+        "return_flags must still reach open target via pointer rule (got {:#x})",
+        rflags.need[&OPEN].0
+    );
+}
+
+#[test]
+fn h509_frame_escape_in_callee_saved_reg_through_maybe_target() {
+    // A frame address passed in `ebx` (callee-saved, outside `SCRATCH`) across a dataflow
+    // `call esi` must still escape when the maybe target reads `ebx` (lowered) or is unlowered.
+    const A: u32 = 0x3000;
+    const T_LOW: u32 = 0x4000;
+    const T_UNLOW: u32 = 0x9000;
+    let a_fn: Body = |a| a.ret();
+    let t_fn: Body = |a| {
+        a.mov(eax, dword_ptr(ebx))?;
+        a.ret()
+    };
+    let make_f = |target: u32| -> Region {
+        let mut ca = CodeAssembler::new(32).unwrap();
+        ca.sub(esp, 8).unwrap();
+        ca.mov(dword_ptr(esp), 1u32).unwrap();
+        ca.lea(ebx, dword_ptr(esp)).unwrap();
+        ca.mov(esi, target).unwrap();
+        ca.call(A as u64).unwrap();
+        ca.call(esi).unwrap();
+        ca.mov(eax, dword_ptr(esp)).unwrap();
+        ca.add(esp, 8).unwrap();
+        ca.ret().unwrap();
+        let bytes = ca.assemble(F as u64).unwrap();
+        let insns: Vec<iced_x86::Instruction> = iced_x86::Decoder::with_ip(32, &bytes, F as u64, 0)
+            .into_iter()
+            .collect();
+        let form = front::tcfn::form(F, &[(F, &insns)]).unwrap();
+        front::tcfn::lower(&form).0
+    };
+    for (label, target, include_t) in [
+        ("lowered_reads_ebx", T_LOW, true),
+        ("unlowered", T_UNLOW, false),
+    ] {
+        let mut regions = vec![make_f(target), region(A, a_fn)];
+        if include_t {
+            regions.push(region(T_LOW, t_fn));
+        }
+        let refs: Vec<&Region> = regions.iter().collect();
+        for opt in [STRICT, PRIVATE] {
+            let (got, _, _) = analyze_closed(
+                &refs,
+                opt,
+                &|_| None,
+                &|_| false,
+                [0; 3],
+                POINTER_REGS_OUTSIDE,
+            );
+            let f = &got.funcs[&F];
+            assert!(
+                !f.live.escaped_at.is_empty(),
+                "{label} ({:?}): frame address in EBX passed to maybe target must escape",
+                opt.mode
+            );
+        }
+    }
+}
+
+/// `Site::to_ret`: a jump to the word at the entry esp, wherever esp is by then, and no other.
+#[test]
+fn jumps_to_the_return_address() {
+    let cases: [(&str, bool, Body); 6] = [
+        ("a stack probe", true, |a| {
+            a.push(ecx)?;
+            a.lea(ecx, dword_ptr(esp + 8))?;
+            a.sub(ecx, eax)?;
+            a.mov(eax, esp)?;
+            a.mov(esp, ecx)?;
+            a.mov(ecx, dword_ptr(eax))?;
+            a.mov(eax, dword_ptr(eax + 4))?;
+            a.jmp(eax)
+        }),
+        ("the address left on the stack", true, |a| {
+            a.mov(eax, dword_ptr(esp))?;
+            a.jmp(eax)
+        }),
+        ("popped", true, |a| {
+            a.pop(ecx)?;
+            a.jmp(ecx)
+        }),
+        ("a register", false, |a| a.jmp(eax)),
+        ("an argument", false, |a| {
+            a.mov(eax, dword_ptr(esp + 4))?;
+            a.jmp(eax)
+        }),
+        ("a pointer in memory", false, |a| a.jmp(dword_ptr(DATA))),
+    ];
+    for (name, to_ret, body) in cases {
+        for opt in [STRICT, PRIVATE] {
+            let got = facts(&[region(F, body)], opt);
+            let sites = &got.funcs[&F].sites;
+            assert_eq!(sites.len(), 1, "{name}");
+            assert_eq!(sites[0].kind, SiteKind::Jump, "{name}");
+            assert_eq!(sites[0].to_ret, to_ret, "{name}, {:?}", opt.mode);
+        }
+    }
+}
+
+/// A target that data flow alone knows may hand a stack address back, as one the call names may
+/// (`a_callee_that_hands_back_a_frame_pointer`): a load through it may be of an argument.
+#[test]
+fn a_maybe_target_that_hands_back_a_frame_pointer() {
+    const A: u32 = 0x3000;
+    // The target is below its caller, so its facts are there first.
+    let g: Body = |a| {
+        a.mov(esi, F)?;
+        a.call(A as u64)?;
+        a.call(esi)?;
+        a.mov(eax, dword_ptr(eax + 4))?;
+        a.ret()
+    };
+    let stack: Body = |a| {
+        a.lea(eax, dword_ptr(esp + 4))?;
+        a.ret()
+    };
+    let data: Body = |a| {
+        a.mov(eax, DATA)?;
+        a.ret()
+    };
+    for mode in [Mode::Strict, Mode::Private] {
+        // The function's own return says where esp is after the call.
+        let opt = Options {
+            mode,
+            pops: true,
+            ..STRICT
+        };
+        for (f, hands) in [(stack, true), (data, false)] {
+            let got = facts(&[region(F, f), region(G, g), region(A, |a| a.ret())], opt);
+            assert_eq!(got.funcs[&F].sum.ret_stack != 0, hands);
+            let gf = &got.funcs[&G];
+            assert_eq!((gf.sites[1].target, gf.sites[1].maybe), (None, Some(F)));
+            assert_eq!(gf.live.args_indexed, hands, "{mode:?}");
+        }
+    }
+}
+
+/// A target that data flow alone knows and that never returns doesn't say the call never does: the
+/// pointer may hold another function. What that does to the x87 stack isn't known.
+#[test]
+fn x87_after_a_maybe_target_that_never_returns() {
+    // Below F: its facts are there when F is looked at.
+    const T: u32 = 0x800;
+    const A: u32 = 0x3000;
+    let t: Body = |a| a.ud2();
+    let f: Body = |a| {
+        let mut l = a.create_label();
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.mov(esi, T)?;
+        a.call(A as u64)?;
+        a.call(esi)?;
+        a.ret()?;
+        a.set_label(&mut l)?;
+        a.fld1()?;
+        a.ret()
+    };
+    let r = [region(T, t), region(F, f), region(A, |a| a.ret())];
+    let refs: Vec<&Region> = r.iter().collect();
+    // T's trap is said to be a breakpoint: nothing goes on for T.
+    let outside = |at: u32| (at == T).then_some(0);
+    let regs = POINTER_REGS_OUTSIDE;
+    let got = analyze_closed(&refs, PRIVATE, &outside, &|_| false, [0; 3], regs).0;
+    let of = |pc: u32| got.funcs[&pc].sum.x87_st;
+    assert_eq!(of(T), X87_NONE);
+    assert_ne!(of(F) & X87_POINTER, 0);
+}
+
+/// H273: an intra-frame `push target; ret` leaves x87 return depth unknown (both for the function
+/// itself and for any caller calling it), while a normal `ret` keeps its proven x87 return depth.
+#[test]
+fn h273_intra_frame_push_ret_loses_x87_depth() {
+    let intra: Body = |a| {
+        a.fld1()?;
+        a.push(G as u32)?;
+        a.ret()
+    };
+    let normal: Body = |a| {
+        a.fld1()?;
+        a.ret()
+    };
+    let (s, p) = both(intra);
+    for f in [&s, &p] {
+        assert_eq!(
+            f.sum.x87_ret_depth(),
+            None,
+            "H273: intra-frame push; ret must not claim a static x87 return depth"
+        );
+        assert_ne!(f.sum.x87_st & X87_UNKNOWN, 0);
+    }
+    let (ns, np) = both(normal);
+    for f in [&ns, &np] {
+        assert_eq!(
+            f.sum.x87_ret_depth(),
+            Some(1),
+            "normal ret must still prove its x87 return depth"
+        );
+        assert_eq!(f.sum.x87_st, 0);
+    }
+
+    // Caller calling `intra` must also treat post-call x87 depth as unknown.
+    let caller: Body = |a| {
+        a.call(G as u64)?;
+        a.ret()
+    };
+    let got = facts(&[region(F, caller), region(G, intra)], PRIVATE);
+    assert_eq!(got.funcs[&G].sum.x87_ret_depth(), None);
+    assert_eq!(got.funcs[&F].sum.x87_ret_depth(), None);
+    assert_ne!(got.funcs[&F].sum.x87_st & X87_UNKNOWN, 0);
+}
+
+/// H273 (`front.rs:603`): even when `returns_flags` is false, an intra-frame `push target; ret`
+/// must keep arithmetic flags live into `EXIT_RET` so a target reading flags sees the newly
+/// computed ones, while a normal `ret` still drops dead arithmetic flags.
+#[test]
+fn h273_intra_frame_push_ret_keeps_flags_live_in_front() {
+    use crate::ir::{EXIT_RET, P_FLAGS, Target};
+    let lower =
+        |body: Body| region_with(F, body, &[], |f| f.with_call_reads(HashSet::new(), false));
+    let intra = lower(|a| {
+        a.cmp(eax, 1)?;
+        a.push(G as u32)?;
+        a.ret()
+    });
+    let normal = lower(|a| {
+        a.cmp(eax, 1)?;
+        a.ret()
+    });
+    let ret_flags_op = |r: &Region| {
+        r.blocks
+            .iter()
+            .flat_map(|b| b.ops.iter().map(move |op| (b, op)))
+            .find_map(|(b, op)| match op {
+                Op::Br(Target::Out(x)) if x.kind == EXIT_RET => {
+                    Some(&b.ops[x.state[P_FLAGS as usize] as usize])
+                }
+                _ => None,
+            })
+            .unwrap()
+            .clone()
+    };
+    assert!(
+        !matches!(ret_flags_op(&intra), Op::Param(P_FLAGS)),
+        "H273: intra-frame push; ret must compute updated flags into EXIT_RET (got {:?})",
+        ret_flags_op(&intra)
+    );
+    assert!(
+        matches!(ret_flags_op(&normal), Op::Param(P_FLAGS)),
+        "normal ret with returns_flags=false must still elide dead cmp flags (got {:?})",
+        ret_flags_op(&normal)
+    );
+}
+
+/// H277, H280, H283: `intra_frame_ret_blocks` must track `esp` saved in callee-saved `ebx`/`esi`
+/// across a `call`, must preserve `esp` across `div`/`idiv`'s `Select(LoadState(param_off(k)))`,
+/// must NOT flag a normal epilogue restoring `esp` from `ebx`, and `tc_return_leaf` must reject
+/// intra-frame `push; ret` while keeping normal return leaves eligible.
+#[test]
+fn h277_h280_h283_intra_frame_ret_ebx_esi_div_and_leaf() {
+    let via_ebx = region(F, |a| {
+        a.mov(ebx, esp)?;
+        a.sub(esp, 16)?;
+        a.call(G as u64)?;
+        a.mov(esp, ebx)?;
+        a.push(G as u32)?;
+        a.ret()
+    });
+    assert!(
+        crate::llvm::intra_frame_ret_blocks_with(&via_ebx, &|_| None)
+            .into_iter()
+            .any(|b| b),
+        "H277: push; ret after restoring esp from ebx across call must be flagged"
+    );
+
+    let via_esi = region(F, |a| {
+        a.mov(esi, esp)?;
+        a.sub(esp, 16)?;
+        a.call(G as u64)?;
+        a.mov(esp, esi)?;
+        a.push(G as u32)?;
+        a.ret()
+    });
+    assert!(
+        crate::llvm::intra_frame_ret_blocks_with(&via_esi, &|_| None)
+            .into_iter()
+            .any(|b| b),
+        "H277: push; ret after restoring esp from esi across call must be flagged"
+    );
+
+    let normal_ebx = region(F, |a| {
+        a.mov(ebx, esp)?;
+        a.sub(esp, 16)?;
+        a.call(G as u64)?;
+        a.mov(esp, ebx)?;
+        a.ret()
+    });
+    assert!(
+        !crate::llvm::intra_frame_ret_blocks_with(&normal_ebx, &|_| None)
+            .into_iter()
+            .any(|b| b),
+        "H277 negative: normal ret after restoring esp from ebx must NOT be flagged"
+    );
+
+    let after_div = region(F, |a| {
+        a.cdq()?;
+        a.idiv(ecx)?;
+        a.push(G as u32)?;
+        a.ret()
+    });
+    assert!(
+        crate::llvm::intra_frame_ret_blocks_with(&after_div, &|_| None)
+            .into_iter()
+            .any(|b| b),
+        "H283: push; ret after idiv must still track ESP through LoadState(param_off(6))"
+    );
+
+    // The same with esp kept in ebx, esi or edi over the divide: every register is reloaded after a
+    // divide error, not only esp and ebp.
+    let kept_over_div: [(&str, fn(&mut CodeAssembler) -> Result<(), IcedError>); 3] = [
+        ("ebx", |a| {
+            a.mov(ebx, esp)?;
+            a.sub(esp, 16)?;
+            a.cdq()?;
+            a.idiv(ecx)?;
+            a.mov(esp, ebx)?;
+            a.push(G as u32)?;
+            a.ret()
+        }),
+        ("esi", |a| {
+            a.mov(esi, esp)?;
+            a.sub(esp, 16)?;
+            a.cdq()?;
+            a.idiv(ecx)?;
+            a.mov(esp, esi)?;
+            a.push(G as u32)?;
+            a.ret()
+        }),
+        ("edi", |a| {
+            a.mov(edi, esp)?;
+            a.sub(esp, 16)?;
+            a.cdq()?;
+            a.idiv(ecx)?;
+            a.mov(esp, edi)?;
+            a.push(G as u32)?;
+            a.ret()
+        }),
+    ];
+    for (keep, body) in kept_over_div {
+        assert!(
+            crate::llvm::intra_frame_ret_blocks_with(&region(F, body), &|_| None)
+                .into_iter()
+                .any(|b| b),
+            "push; ret with esp kept in {keep} over an idiv"
+        );
+    }
+
+    // H280: return_body / tc_return_leaf rejects intra-frame push; ret and accepts normal leaf.
+    let intra_leaf = region(F, |a| {
+        a.push(G as u32)?;
+        a.ret()
+    });
+    let normal_leaf = region(F, |a| {
+        a.add(eax, 1)?;
+        a.ret()
+    });
+    assert!(!crate::llvm::tc_return_leaf(&intra_leaf));
+    assert!(crate::llvm::tc_return_leaf(&normal_leaf));
+}
+
+/// H299: `front.rs::exit_flags` must forget tracked registers (`ebx`/`esi`/`edi`) when written
+/// implicitly (e.g. `lodsd`, `rep movsd`, `cpuid`), so `mov esi, esp; lodsd; mov esp, esi; jmp eax`
+/// does not falsely treat `esp` as unchanged (`Exact(0)`) and drop arithmetic flags as a tail jump.
+#[test]
+fn h299_step_esp_clears_implicit_register_writes() {
+    use crate::ir::{EXIT_JUMP, P_FLAGS, Target};
+    let lower =
+        |body: Body| region_with(F, body, &[], |f| f.with_call_reads(HashSet::new(), false));
+    let jump_flags_op = |r: &Region| {
+        r.blocks
+            .iter()
+            .flat_map(|b| b.ops.iter().map(move |op| (b, op)))
+            .find_map(|(b, op)| match op {
+                Op::Br(Target::Out(x)) if x.kind == EXIT_JUMP => {
+                    Some(&b.ops[x.state[P_FLAGS as usize] as usize])
+                }
+                _ => None,
+            })
+            .unwrap()
+            .clone()
+    };
+
+    // 1. `lodsd` implicitly modifies `esi`.
+    let with_lodsd = lower(|a| {
+        a.mov(esi, esp)?;
+        a.lodsd()?;
+        a.mov(esp, esi)?;
+        a.cmp(edx, 1)?;
+        a.jmp(eax)
+    });
+    assert!(
+        !matches!(jump_flags_op(&with_lodsd), Op::Param(P_FLAGS)),
+        "H299: lodsd modifies esi so mov esp, esi; jmp eax must keep flags live (got {:?})",
+        jump_flags_op(&with_lodsd)
+    );
+
+    // 2. `rep movsd` (block-ending End::Rep*) implicitly modifies `esi` and `edi`.
+    let with_rep_movsd = lower(|a| {
+        a.mov(esi, esp)?;
+        a.rep().movsd()?;
+        a.mov(esp, esi)?;
+        a.cmp(edx, 1)?;
+        a.jmp(eax)
+    });
+    assert!(
+        !matches!(jump_flags_op(&with_rep_movsd), Op::Param(P_FLAGS)),
+        "H299: rep movsd modifies esi so mov esp, esi; jmp eax must keep flags live (got {:?})",
+        jump_flags_op(&with_rep_movsd)
+    );
+
+    // 3. `cpuid` implicitly writes `ebx`.
+    let with_cpuid = lower(|a| {
+        a.mov(ebx, esp)?;
+        a.cpuid()?;
+        a.mov(esp, ebx)?;
+        a.cmp(edx, 1)?;
+        a.jmp(eax)
+    });
+    assert!(
+        !matches!(jump_flags_op(&with_cpuid), Op::Param(P_FLAGS)),
+        "H299: cpuid modifies ebx so mov esp, ebx; jmp eax must keep flags live (got {:?})",
+        jump_flags_op(&with_cpuid)
+    );
+
+    // 4. Negative control: unmodified `mov esi, esp; mov esp, esi; cmp edx, 1; jmp eax` keeps
+    //    `esp == Exact(0)` (tail jump) and elides dead flags.
+    let unchanged = lower(|a| {
+        a.mov(esi, esp)?;
+        a.mov(esp, esi)?;
+        a.cmp(edx, 1)?;
+        a.jmp(eax)
+    });
+    assert!(
+        matches!(jump_flags_op(&unchanged), Op::Param(P_FLAGS)),
+        "H299 control: unchanged esi copy tail jump must still elide dead flags (got {:?})",
+        jump_flags_op(&unchanged)
+    );
+}
+
+/// H303: `__SEH_epilog` (`pop ecx; pop edi; pop esi; pop ebx; leave; push ecx; ret`) is proved by
+/// `facts_pops` to return its caller's own return address (`Sum::Moved`), so it must keep its x87
+/// depth (`0`) and let `__try` callers returning float/double in `ST(0)` preserve `x87_ret_depth()
+/// == Some(1)`, while a real `push target; ret` still loses x87 depth.
+#[test]
+fn h303_seh_epilog_keeps_x87_return_depth() {
+    const H: u32 = 0x3000;
+    let seh_epilog: Body = |a| {
+        a.mov(ecx, dword_ptr(ebp - 0x10))?;
+        a.mov(dword_ptr(DATA), ecx)?;
+        a.pop(ecx)?;
+        a.pop(edi)?;
+        a.pop(esi)?;
+        a.pop(ebx)?;
+        a.leave()?;
+        a.push(ecx)?;
+        a.ret()
+    };
+    let try_float: Body = |a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, 0x10)?;
+        a.push(ebx)?;
+        a.push(esi)?;
+        a.push(edi)?;
+        a.fld(dword_ptr(DATA + 4))?;
+        a.call(G as u64)?;
+        a.ret()
+    };
+    let real_push_ret: Body = |a| {
+        a.fld1()?;
+        a.push(G as u32)?;
+        a.ret()
+    };
+    let opt = Options {
+        pops: true,
+        ..PRIVATE
+    };
+    let got = facts(
+        &[
+            region(F, try_float),
+            region(G, seh_epilog),
+            region(H, real_push_ret),
+        ],
+        opt,
+    );
+    assert_eq!(
+        got.funcs[&G].sum.x87_ret_depth(),
+        Some(0),
+        "H303: __SEH_epilog (Sum::Moved) must keep x87_ret_depth == Some(0)"
+    );
+    assert_eq!(
+        got.funcs[&F].sum.x87_ret_depth(),
+        Some(1),
+        "H303: __try caller of __SEH_epilog returning float must keep x87_ret_depth == Some(1)"
+    );
+    assert_eq!(
+        got.funcs[&H].sum.x87_ret_depth(),
+        None,
+        "H273: real push target; ret must still lose x87 depth"
+    );
+}
+
+/// H388: `facts_pops` discards `sum`/`own` uniformly for every consumer when the solver fails
+/// (`bounds` contradiction / non-convergence), while benign `apart` joins whose returning paths
+/// are proved (e.g. a non-returning unknown-callee branch set aside before `mov esp, ebp; pop ebp;
+/// ret`) keep their proved cleanup consistently across `facts_pops::solve` and `facts.rs`.
+#[test]
+fn h388_pops_sum_uniform_on_doubt_and_contradiction() {
+    // 1. Contradictory open-call stack bounds: `call eax` followed by `add esp, 4` joining back
+    //    to `entry` implies a negative callee pop (`y = -4 < x = 0`), failing `bounds()` and
+    //    discarding `sum`/`own` uniformly.
+    let bad_bounds: Body = |a| {
+        let mut join = a.create_label();
+        a.test(ecx, ecx)?;
+        a.jz(join)?;
+        a.call(eax)?;
+        a.add(esp, 4)?;
+        a.set_label(&mut join)?;
+        a.ret()
+    };
+    // 2. Benign `apart` join: one branch has an unbalanced unknown call, set aside into `apart`
+    //    (`doubt = true`), while `mov esp, ebp; pop ebp; ret` proves `Sum::Own(0)` on all
+    //    returning paths.
+    let benign_frame: Body = |a| {
+        let mut join = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.test(ecx, ecx)?;
+        a.jz(join)?;
+        a.push(1)?;
+        a.call(eax)?;
+        a.set_label(&mut join)?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    let opt = Options {
+        pops: true,
+        ..PRIVATE
+    };
+    let got_bad = facts(&[region(F, bad_bounds)], opt);
+    assert!(
+        !matches!(got_bad.funcs[&F].sum.cleanup, Cleanup::Known(_)),
+        "H388: contradictory open-call bounds must not produce Cleanup::Known"
+    );
+    assert_eq!(got_bad.funcs[&F].returns, pops::Sum::Unknown);
+
+    let got_ok = facts(&[region(F, benign_frame)], opt);
+    assert_eq!(
+        got_ok.funcs[&F].sum.cleanup,
+        Cleanup::Known(0),
+        "H388: benign `apart` join with EBP epilogue must keep Cleanup::Known(0)"
+    );
+    assert_eq!(got_ok.funcs[&F].returns, pops::Sum::Own(0));
+}
+
+/// H366 negative test: an ordinary frameless function that calls an unknown indirect callee and
+/// tears down its stack (`add esp, 4; pop ebx; test eax, eax; ret`) must NOT mark `ret` as
+/// intra-frame (keeping dead-flag elimination intact so code size does not regress), whereas
+/// `push T; ret` or `mov [esp], T; ret` after the same call MUST keep flags live.
+#[test]
+fn h366_normal_import_caller_keeps_flags_dead_while_push_ret_keeps_live() {
+    let lower_ret_flags = |body: Body, name: &str| -> u32 {
+        let bytes = crate::tests_tcexec_fns::assemble(&crate::tests_tcexec_fns::b(body), F, name);
+        let blocks = crate::tests_tcexec_fns::blocks_of(&bytes, F, &[]);
+        let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let formed = crate::front::tcfn::form(F, &refs)
+            .unwrap()
+            .with_call_reads(HashSet::new(), false);
+        let (r, _) = crate::front::tcfn::lower(&formed);
+        r.blocks
+            .iter()
+            .find_map(|b| match b.ops.last() {
+                Some(crate::ir::Op::Br(crate::ir::Target::Out(x)))
+                    if x.kind == crate::ir::EXIT_RET =>
+                {
+                    Some(x.flags)
+                }
+                _ => None,
+            })
+            .expect("ret exit")
+    };
+    let normal_flags = lower_ret_flags(
+        |a| {
+            a.push(ebx)?;
+            a.push(1)?;
+            a.call(eax)?;
+            a.add(esp, 4)?;
+            a.pop(ebx)?;
+            a.test(eax, eax)?;
+            a.ret()
+        },
+        "h366_normal_import",
+    );
+    assert_eq!(
+        normal_flags, 0,
+        "normal frameless indirect-call epilogue must keep flags dead at ret"
+    );
+    let push_ret_flags = lower_ret_flags(
+        |a| {
+            a.push(1)?;
+            a.call(eax)?;
+            a.add(esp, 4)?;
+            a.cmp(eax, 5)?;
+            a.push(G as i32)?;
+            a.ret()
+        },
+        "h366_push_ret_import",
+    );
+    assert_ne!(
+        push_ret_flags, 0,
+        "push T; ret after unknown-pop call must keep flags live at ret"
+    );
+    let store_tos_flags = lower_ret_flags(
+        |a| {
+            a.call(eax)?;
+            a.cmp(eax, 5)?;
+            a.mov(dword_ptr(esp), G as u32)?;
+            a.ret()
+        },
+        "h366_store_tos_import",
+    );
+    assert_ne!(
+        store_tos_flags, 0,
+        "mov [esp], T; ret after unknown-pop call must keep flags live at ret"
+    );
+}
+
+/// H401, H403, H404:
+/// - H401: `mov [ebp-4], 0; push eax; ret` sets `ret_unknown = true` so `return_regs` preserves
+///   `ecx` in an open target `T` (an unrelated constant store must NOT clear `ret_unknown`).
+/// - H403: `pop ecx; cmp eax, 5; push G; ret` and `cmp eax, 5; mov [esp], G; ret` overwrite
+///   `[entry_esp + 0]` (`ESP == 0`), so both `front.rs` (flags live) and `facts.rs`
+///   (`ret_targets` includes `G`, NOT `rets_own`) must treat them as intra-frame `ret`s.
+/// - H404: split chunks do not skip `intra_rets` (`cmp eax, 5; push G; ret` keeps flags live;
+///   normal split-chunk epilogue keeps flags dead).
+#[test]
+fn h401_h403_h404_push_reg_slot0_and_split_chunk() {
+    // 1. H401: `mov [ebp-4], 0; push eax; ret` must still set `ret_unknown = true` and preserve
+    //    `ecx` in open function `T`.
+    const CALLER: u32 = 0x1000;
+    const MID: u32 = 0x1100;
+    const TARGET: u32 = 0x1200;
+    let r_caller = region(CALLER, |a| {
+        a.call(MID as u64)?;
+        a.add(eax, ecx)?;
+        a.ret()
+    });
+    let r_mid = region(MID, |a| {
+        a.mov(dword_ptr(ebp - 4), 0)?;
+        a.push(eax)?;
+        a.ret()
+    });
+    let r_target = region(TARGET, |a| {
+        a.mov(ecx, 1)?;
+        a.mov(eax, 2)?;
+        a.ret()
+    });
+    let opt = Options {
+        pops: true,
+        ..PRIVATE
+    };
+    let got = facts(&[r_caller, r_mid, r_target], opt);
+    assert!(
+        got.funcs[&MID].ret_unknown,
+        "H401: mov [ebp-4], 0; push eax; ret must set ret_unknown = true"
+    );
+    let empty = BTreeSet::new();
+    let (need, _) = return_regs(
+        &got,
+        &Callers {
+            open: &|pc| pc == TARGET,
+            direct: &empty,
+            indirect: 0,
+            whole: &|_| None,
+        },
+        0,
+    );
+    assert_ne!(
+        need[&TARGET] & (1 << ECX),
+        0,
+        "H401: TARGET reached by push eax; ret must keep ECX live"
+    );
+
+    // 2. H403: `pop edx; cmp eax, 5; push G; ret` and `cmp eax, 5; mov [esp], G; ret`.
+    let check_h403 = |body: Body, name: &str| {
+        let bytes = crate::tests_tcexec_fns::assemble(&crate::tests_tcexec_fns::b(body), F, name);
+        let blocks = crate::tests_tcexec_fns::blocks_of(&bytes, F, &[]);
+        let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let formed = crate::front::tcfn::form(F, &refs)
+            .unwrap()
+            .with_call_reads(HashSet::new(), false);
+        let (r, _) = crate::front::tcfn::lower(&formed);
+        let ret_flags = r
+            .blocks
+            .iter()
+            .find_map(|b| match b.ops.last() {
+                Some(crate::ir::Op::Br(crate::ir::Target::Out(x)))
+                    if x.kind == crate::ir::EXIT_RET =>
+                {
+                    Some(x.flags)
+                }
+                _ => None,
+            })
+            .expect("ret exit");
+        assert_ne!(ret_flags, 0, "H403 ({name}): flags must stay live at ret");
+        let f_facts = facts(&[r], opt);
+        assert!(
+            f_facts.funcs[&F].ret_targets.contains(&G),
+            "H403 ({name}): ret_targets must contain G, got {:?}",
+            f_facts.funcs[&F].ret_targets
+        );
+        assert_eq!(
+            f_facts.funcs[&F].counts.rets_own, 0,
+            "H403 ({name}): overwritten [entry_esp] must not count as rets_own"
+        );
+    };
+    check_h403(
+        |a| {
+            a.pop(edx)?;
+            a.cmp(eax, 5)?;
+            a.push(G as i32)?;
+            a.ret()
+        },
+        "h403_pop_push_ret",
+    );
+    check_h403(
+        |a| {
+            a.cmp(eax, 5)?;
+            a.mov(dword_ptr(esp), G as u32)?;
+            a.ret()
+        },
+        "h403_mov_esp_ret",
+    );
+
+    // 3. H404: split chunk with `cmp eax, 5; push G; ret` keeps flags live; normal split chunk
+    //    epilogue keeps flags dead.
+    let lower_split_ret_flags = |body: Body, name: &str| -> u32 {
+        let bytes = crate::tests_tcexec_fns::assemble(&crate::tests_tcexec_fns::b(body), F, name);
+        let blocks = crate::tests_tcexec_fns::blocks_of(&bytes, F, &[]);
+        let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let formed = crate::front::tcfn::form(F, &refs)
+            .unwrap()
+            .with_call_reads(HashSet::new(), false)
+            .with_chunks(HashMap::from([(0x1500, 0x1500)]), 0x0f00);
+        let (r, _) = crate::front::tcfn::lower(&formed);
+        r.blocks
+            .iter()
+            .find_map(|b| match b.ops.last() {
+                Some(crate::ir::Op::Br(crate::ir::Target::Out(x)))
+                    if x.kind == crate::ir::EXIT_RET =>
+                {
+                    Some(x.flags)
+                }
+                _ => None,
+            })
+            .expect("ret exit")
+    };
+    assert_ne!(
+        lower_split_ret_flags(
+            |a| {
+                a.cmp(eax, 5)?;
+                a.push(G as i32)?;
+                a.ret()
+            },
+            "h404_split_push_ret",
+        ),
+        0,
+        "H404: split chunk with cmp; push G; ret must keep flags live"
+    );
+    assert_eq!(
+        lower_split_ret_flags(
+            |a| {
+                a.pop(ebx)?;
+                a.test(eax, eax)?;
+                a.ret()
+            },
+            "h404_split_normal_ret",
+        ),
+        0,
+        "H404: normal split chunk epilogue must keep flags dead"
+    );
+}
+
+/// H365: `add esp, -4` uses `OpKind::Immediate8to32`, whose signed delta is `-4` (not `+252` from
+/// `immediate32()`). `front.rs` must track the signed delta so `add esp, -4; mov [esp], G;
+/// cmp eax, 5; ret` keeps `cmp` flags live into `EXIT_RET` even when `returns_flags == false`.
+#[test]
+fn h365_negative_imm8_add_esp_tracks_sign() {
+    let bytes = crate::tests_tcexec_fns::assemble(
+        &crate::tests_tcexec_fns::b(|a| {
+            // 83 C4 FC = add esp, -4 (OpKind::Immediate8to32)
+            a.add(esp, -4)?;
+            a.mov(dword_ptr(esp), G as u32)?;
+            a.cmp(eax, 5)?;
+            a.ret()
+        }),
+        F,
+        "h365_neg_imm8",
+    );
+    let blocks = crate::tests_tcexec_fns::blocks_of(&bytes, F, &[]);
+    let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let formed = crate::front::tcfn::form(F, &refs)
+        .unwrap()
+        .with_call_reads(HashSet::new(), false);
+    let (r, _) = crate::front::tcfn::lower(&formed);
+    let ret_exit = r
+        .blocks
+        .iter()
+        .find_map(|b| match b.ops.last() {
+            Some(crate::ir::Op::Br(crate::ir::Target::Out(x))) if x.kind == crate::ir::EXIT_RET => {
+                Some(x)
+            }
+            _ => None,
+        })
+        .expect("ret exit");
+    assert_ne!(
+        ret_exit.flags, 0,
+        "H365: add esp, -4 (Immediate8to32) must keep cmp flags live at intra-frame ret"
+    );
+}
+
+/// H367 + H368: `return_regs` propagates caller-live return registers (such as `ecx`) across
+/// `push T; ret` directly to the pushed target `T` (including after unknown-ESP calls) without
+/// adding `ecx` to unrelated address-taken / open functions (such as virtual methods).
+#[test]
+fn h367_h368_return_regs_targets_pushed_function_only() {
+    const CALLER: u32 = 0x1000;
+    const MID: u32 = 0x2000;
+    const TARGET: u32 = 0x3000;
+    const VIRTUAL: u32 = 0x4000;
+    const MID_UNK: u32 = 0x5000;
+    const TARGET_UNK: u32 = 0x6000;
+
+    let caller: Body = |a| {
+        a.call(MID as u64)?;
+        a.mov(eax, ecx)?;
+        a.call(MID_UNK as u64)?;
+        a.add(eax, ecx)?;
+        a.ret()
+    };
+    let mid: Body = |a| {
+        a.push(TARGET as i32)?;
+        a.ret()
+    };
+    // Unknown-ESP `push TARGET_UNK; ret` (`sub esp, edx` leaves ESP unknown before `push TARGET_UNK`).
+    let mid_unk: Body = |a| {
+        a.sub(esp, edx)?;
+        a.push(TARGET_UNK as i32)?;
+        a.xor(ecx, ecx)?;
+        a.ret()
+    };
+    let target: Body = |a| {
+        a.mov(ecx, 0x1234)?;
+        a.ret()
+    };
+    let target_unk: Body = |a| {
+        a.mov(ecx, 0x5678)?;
+        a.ret()
+    };
+    let vmethod: Body = |a| {
+        a.mov(eax, 1)?;
+        a.ret()
+    };
+
+    let all = facts(
+        &[
+            region(CALLER, caller),
+            region(MID, mid),
+            region(TARGET, target),
+            region(VIRTUAL, vmethod),
+            region(MID_UNK, mid_unk),
+            region(TARGET_UNK, target_unk),
+        ],
+        Options {
+            pops: true,
+            ..STRICT
+        },
+    );
+    let none = BTreeSet::new();
+    let callers = Callers {
+        open: &|pc| pc == VIRTUAL || pc == TARGET || pc == TARGET_UNK,
+        direct: &none,
+        indirect: 0,
+        whole: &|_| None,
+    };
+    let (need, indirect) = return_regs(&all, &callers, EAX);
+    assert_ne!(
+        need[&TARGET] & ECX,
+        0,
+        "H367: pushed target of push T; ret must preserve ECX"
+    );
+    assert_ne!(
+        need[&TARGET_UNK] & ECX,
+        0,
+        "H367: pushed target of unknown-ESP ret must preserve ECX"
+    );
+    assert_eq!(
+        need[&VIRTUAL] & ECX,
+        0,
+        "H368: unrelated open/virtual function must NOT gain ECX from push T; ret"
+    );
+    assert_eq!(
+        indirect & ECX,
+        0,
+        "H368: constant push T; ret must NOT pollute indirect return_regs with ECX"
+    );
+}
+
+/// H430 + H434 + H468 + H470: cross-block `mov [esp], T; ...; L: ret` marks `rets_elsewhere`
+/// (not `rets_own`) even under `Mode::Strict` (where `State::mem` is not tracked, H468), a store
+/// above the return slot (`mov [esp + 4], eax`) after an unknown-pop call does NOT flag
+/// `intra_rets` in `front.rs`, and `leave; ret` in a split chunk is excluded from
+/// `unknown_esp_rets` (H470).
+#[test]
+fn h430_cross_block_ret_slot_and_h434_store_above_slot0() {
+    // 1. H430 / H468: `mov [esp], G; cmp eax, 5; jne L; inc edx; L: ret` under `Mode::Strict`
+    //    (same mode `tc` uses in `RULE`: `vals.through` is false, so only function-wide
+    //    `State::ret_slot_written` catches the overwrite in block L).
+    let r = region(F, |a| {
+        let mut l = a.create_label();
+        a.mov(dword_ptr(esp), G as u32)?;
+        a.cmp(eax, 5)?;
+        a.jne(l)?;
+        a.inc(edx)?;
+        a.set_label(&mut l)?;
+        a.ret()
+    });
+    let got_strict = facts(
+        std::slice::from_ref(&r),
+        Options {
+            pops: true,
+            ..STRICT
+        },
+    );
+    assert_eq!(
+        got_strict.funcs[&F].counts.rets_own, 0,
+        "H430/H468: cross-block mov [esp], G must not count ret in block L as rets_own under Strict"
+    );
+    assert_eq!(
+        got_strict.funcs[&F].counts.rets_elsewhere, 1,
+        "H430/H468: cross-block mov [esp], G must count ret in block L as rets_elsewhere under Strict"
+    );
+    assert!(
+        got_strict.funcs[&F].ret_unknown,
+        "H430/H468: cross-block mov [esp], G under Strict must set ret_unknown so T keeps ECX"
+    );
+    let got_priv = facts(
+        &[r],
+        Options {
+            pops: true,
+            ..PRIVATE
+        },
+    );
+    assert!(
+        got_priv.funcs[&F].ret_targets.contains(&G),
+        "H430: cross-block mov [esp], G must record G in ret_targets under Private"
+    );
+
+    // 2. H479 + H480: split chunks are omitted from `unknown_esp_rets` (whereas a non-split
+    //    `sub esp, eax; ret` IS counted), and `leave; cmp eax, 5; push G; ret` inside a split
+    //    chunk keeps flags live (`x.flags != 0`) because `leave` resets ESP to a clean baseline.
+    let lower_chunk_or_fn = |body: Body, name: &str, split: bool| -> crate::ir::Region {
+        let bytes = crate::tests_tcexec_fns::assemble(&crate::tests_tcexec_fns::b(body), F, name);
+        let blocks = crate::tests_tcexec_fns::blocks_of(&bytes, F, &[]);
+        let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let mut formed = crate::front::tcfn::form(F, &refs)
+            .unwrap()
+            .with_call_reads(HashSet::new(), false);
+        if split {
+            formed = formed.with_chunks(HashMap::from([(0x1500, 0x1500)]), 0x0f00);
+        }
+        crate::front::tcfn::lower(&formed).0
+    };
+    assert_eq!(
+        lower_chunk_or_fn(
+            |a| {
+                a.sub(esp, eax)?;
+                a.ret()
+            },
+            "h479_split_dynamic_esp_ret",
+            true,
+        )
+        .unknown_esp_rets,
+        0,
+        "H479: split chunks must be omitted from unknown_esp_rets"
+    );
+    assert_eq!(
+        lower_chunk_or_fn(
+            |a| {
+                a.sub(esp, eax)?;
+                a.ret()
+            },
+            "h479_whole_dynamic_esp_ret",
+            false,
+        )
+        .unknown_esp_rets,
+        1,
+        "H479: non-split dynamic sub esp, eax; ret must still be counted in unknown_esp_rets"
+    );
+    let chunk_leave_push_ret = lower_chunk_or_fn(
+        |a| {
+            a.leave()?;
+            a.cmp(eax, 5)?;
+            a.push(G)?;
+            a.ret()
+        },
+        "h480_split_leave_cmp_push_ret",
+        true,
+    );
+    let chunk_leave_flags = chunk_leave_push_ret
+        .blocks
+        .iter()
+        .find_map(|b| match b.ops.last() {
+            Some(crate::ir::Op::Br(crate::ir::Target::Out(x))) if x.kind == crate::ir::EXIT_RET => {
+                Some(x.flags)
+            }
+            _ => None,
+        })
+        .expect("ret exit");
+    assert_ne!(
+        chunk_leave_flags, 0,
+        "H480: leave; cmp; push T; ret in a split chunk must keep flags live"
+    );
+
+    // 2. H434: after an unknown-pop call, `mov [esp + 4], eax; cmp eax, 5; ret` writes above
+    //    slot 0 and must keep flags dead (`x.flags == 0`), whereas `mov [esp], G` keeps them live.
+    let lower_ret_flags = |body: Body, name: &str| -> u32 {
+        let bytes = crate::tests_tcexec_fns::assemble(&crate::tests_tcexec_fns::b(body), F, name);
+        let blocks = crate::tests_tcexec_fns::blocks_of(&bytes, F, &[]);
+        let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let formed = crate::front::tcfn::form(F, &refs)
+            .unwrap()
+            .with_call_reads(HashSet::new(), false);
+        let (r, _) = crate::front::tcfn::lower(&formed);
+        r.blocks
+            .iter()
+            .find_map(|b| match b.ops.last() {
+                Some(crate::ir::Op::Br(crate::ir::Target::Out(x)))
+                    if x.kind == crate::ir::EXIT_RET =>
+                {
+                    Some(x.flags)
+                }
+                _ => None,
+            })
+            .expect("ret exit")
+    };
+    assert_eq!(
+        lower_ret_flags(
+            |a| {
+                a.call(edx)?;
+                a.mov(dword_ptr(esp + 4), eax)?;
+                a.cmp(eax, 5)?;
+                a.ret()
+            },
+            "h434_store_above_slot0",
+        ),
+        0,
+        "H434: store to [esp + 4] after call must not trigger intra_rets"
+    );
+    assert_ne!(
+        lower_ret_flags(
+            |a| {
+                a.call(edx)?;
+                a.mov(dword_ptr(esp), G as u32)?;
+                a.cmp(eax, 5)?;
+                a.ret()
+            },
+            "h434_store_at_slot0",
+        ),
+        0,
+        "H434: store to [esp] after call must still trigger intra_rets"
+    );
 }

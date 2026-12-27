@@ -5,7 +5,7 @@ use runtime::Context;
 
 const DMLERR_SYS_ERROR: u32 = 0x400f;
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DdeInitializeA(
     ctx: &mut Context,
     pidInst: u32,
@@ -21,17 +21,20 @@ pub fn DdeInitializeA(
     DMLERR_SYS_ERROR
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/user32/dde_misc.c DdeUninitialize (no DDE here, see the top)
+#[win32_derive::dllexport(nolock)]
 pub fn DdeUninitialize(_ctx: &mut Context, _idInst: u32) -> bool {
     true
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/user32/dde_misc.c DdeCreateStringHandleA (no DDE here, see the top)
+#[win32_derive::dllexport(nolock)]
 pub fn DdeCreateStringHandleA(_ctx: &mut Context, _idInst: u32, _psz: u32, _iCodePage: i32) -> u32 {
     0
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/user32/dde_misc.c DdeQueryStringA (no DDE here, see the top)
+#[win32_derive::dllexport(nolock)]
 pub fn DdeQueryStringA(
     _ctx: &mut Context,
     _idInst: u32,
@@ -43,7 +46,8 @@ pub fn DdeQueryStringA(
     0
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/user32/dde_server.c DdeNameService (no DDE here, see the top)
+#[win32_derive::dllexport(nolock)]
 pub fn DdeNameService(
     _ctx: &mut Context,
     _idInst: u32,
@@ -54,7 +58,8 @@ pub fn DdeNameService(
     0
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/user32/dde_client.c DdeConnect (no DDE here, see the top)
+#[win32_derive::dllexport(nolock)]
 pub fn DdeConnect(
     _ctx: &mut Context,
     _idInst: u32,
@@ -65,12 +70,14 @@ pub fn DdeConnect(
     0
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/user32/dde_client.c DdeDisconnect (no DDE here, see the top)
+#[win32_derive::dllexport(nolock)]
 pub fn DdeDisconnect(_ctx: &mut Context, _hConv: u32) -> bool {
     false
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/user32/dde_client.c DdeClientTransaction (no DDE here, see the top)
+#[win32_derive::dllexport(nolock)]
 pub fn DdeClientTransaction(
     _ctx: &mut Context,
     _pData: u32,
@@ -85,12 +92,14 @@ pub fn DdeClientTransaction(
     0
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/user32/dde_misc.c DdeAccessData (no DDE here, see the top)
+#[win32_derive::dllexport(nolock)]
 pub fn DdeAccessData(_ctx: &mut Context, _hData: u32, _pcbDataSize: u32) -> u32 {
     0
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/user32/dde_misc.c DdeUnaccessData (no DDE here, see the top)
+#[win32_derive::dllexport(nolock)]
 pub fn DdeUnaccessData(_ctx: &mut Context, _hData: u32) -> bool {
     false
 }

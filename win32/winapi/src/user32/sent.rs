@@ -677,7 +677,7 @@ pub(crate) fn receiver_gone(tid: u32) {
 /// InSendMessage: whether this thread is running a message another thread sent it
 /// (SendMessage, SendNotifyMessage or SendMessageCallback). Wine: dlls/user32/message.c
 /// InSendMessage (InSendMessageEx & (ISMEX_SEND | ISMEX_NOTIFY | ISMEX_CALLBACK)).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn InSendMessage(_ctx: &mut Context) -> bool {
     receive_flags() & (ISMEX_SEND | ISMEX_NOTIFY | ISMEX_CALLBACK) != 0
 }
@@ -686,14 +686,14 @@ pub fn InSendMessage(_ctx: &mut Context) -> bool {
 /// sent that this thread is running (with ISMEX_REPLIED after ReplyMessage), ISMEX_NOSEND
 /// otherwise. Wine: dlls/user32/message.c InSendMessageEx -> NtUserGetThreadState
 /// (UserThreadStateInSendMessage: get_send_message_flags).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn InSendMessageEx(_ctx: &mut Context, _lpReserved: u32) -> u32 {
     receive_flags()
 }
 
 /// ReplyMessage: see `reply_message`. Wine: dlls/user32/message.c ReplyMessage ->
 /// NtUserReplyMessage.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ReplyMessage(_ctx: &mut Context, lResult: u32) -> bool {
     reply_message(lResult)
 }
@@ -771,7 +771,7 @@ fn send_message_callback(
 }
 
 // Wine: dlls/user32/message.c SendMessageCallbackW -> NtUserMessageCall(NtUserSendMessageCallback)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SendMessageCallbackW(
     ctx: &mut Context,
     hWnd: super::HWND,
@@ -794,7 +794,7 @@ pub fn SendMessageCallbackW(
 }
 
 // Wine: dlls/user32/message.c SendMessageCallbackA (the A message's kind goes along)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SendMessageCallbackA(
     ctx: &mut Context,
     hWnd: super::HWND,

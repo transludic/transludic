@@ -277,7 +277,9 @@ impl kernel32::State {
 // MSDN: "A pseudo handle is a special constant, currently (HANDLE)-1, that is interpreted as the current process handle."
 pub const CURRENT_PROCESS_HANDLE: HANDLE = -1i32 as u32;
 
-#[win32_derive::dllexport]
+// Wine: dlls/kernel32/process.c KERNEL32_GetCurrentProcess ((HANDLE)~0).
+// Lock-free in parallel mode (nolock, issue 2011): a constant.
+#[win32_derive::dllexport(nolock)]
 pub fn GetCurrentProcess(_ctx: &mut Context) -> HANDLE {
     CURRENT_PROCESS_HANDLE
 }
@@ -563,7 +565,7 @@ pub fn DuplicateHandle(
     } else {
         hSourceHandle
     };
-    let (target, counted) = if src == CURRENT_PROCESS_HANDLE {
+    let (target, counted, added_in_lock) = if src == CURRENT_PROCESS_HANDLE {
         // Wine: server/handle.c dup_handle turns GetCurrentProcess() into a real process handle.
         if lpTargetHandle == 0 {
             return true;
@@ -583,9 +585,9 @@ pub fn DuplicateHandle(
         return true;
     } else if src == CURRENT_THREAD {
         // The current thread's own handle (Windows and Wine give a real one).
-        (ctx.thread_handle, true)
+        (ctx.thread_handle, true, false)
     } else if (0xF11E_0001..=0xF11E_0003).contains(&src) {
-        (src, false) // the standard handles: no object, always open
+        (src, false, false) // the standard handles: no object, always open
     } else if let Some(access) = super::selfproc::granted(src) {
         // OpenProcess of this process: a new handle, with the same or the requested access.
         // Wine: server/handle.c DECL_HANDLER(dup_handle) (DUPLICATE_SAME_ACCESS keeps it)
@@ -621,10 +623,13 @@ pub fn DuplicateHandle(
             .objects
             .alias_access(h)
             .and_then(|access| k.objects.alias(h, access));
-        drop(k);
         if let Some(d) = dup {
-            kernel32::add_ref(d);
+            let resolved = k.objects.resolve(d);
+            if let Some(refs) = k.objects.get_mut(resolved).and_then(Object::refs) {
+                *refs += 1;
+            }
         }
+        drop(k);
         dup
     } {
         // DUPLICATE_CLOSE_SOURCE closes the source.
@@ -664,7 +669,7 @@ pub fn DuplicateHandle(
                         "DuplicateHandle without DUPLICATE_SAME_ACCESS: a duplicate of an object other than a mutex, semaphore or waitable timer keeps all access, not dwDesiredAccess"
                     );
                 }
-                if o.refs().is_some() {
+                let is_counted = if let Some(refs) = o.refs() {
                     // A counted object (event, semaphore, thread...): the duplicate is the same
                     // handle value with one more reference (Windows gives a new one).
                     crate::faked::faked!(
@@ -672,32 +677,46 @@ pub fn DuplicateHandle(
                         "kernel32",
                         "DuplicateHandle of an event, semaphore or thread: the duplicate has the source's value (each still needs its own CloseHandle)"
                     );
-                }
-                (src, o.refs().is_some())
+                    // Increment under the same `kernel32::State` lock so a concurrent
+                    // `CloseHandle` cannot destroy the object between lookup and add_ref (H29).
+                    if dwOptions & DUPLICATE_CLOSE_SOURCE == 0 {
+                        *refs += 1;
+                    }
+                    true
+                } else {
+                    if src != CURRENT_PROCESS_HANDLE && !(0xF11E_0001..=0xF11E_0003).contains(&src)
+                    {
+                        crate::faked::faked!(
+                            kind: "differs",
+                            "kernel32",
+                            "DuplicateHandle of a file handle: the duplicate has the source's value (each still needs its own CloseHandle)"
+                        );
+                        // Record the duplicate under the same `kernel32::State` lock that
+                        // `CloseHandle` holds across `take_duplicate` + `close_deferred_with` (H29).
+                        if dwOptions & DUPLICATE_CLOSE_SOURCE == 0 {
+                            super::file::note_duplicate(src);
+                        }
+                    }
+                    false
+                };
+                (src, is_counted, true)
             }
         }
     };
     if lpTargetHandle != 0
         && !crate::guest::write_bytes(&mut ctx.memory, lpTargetHandle, &target.to_le_bytes())
     {
+        if added_in_lock && dwOptions & DUPLICATE_CLOSE_SOURCE == 0 {
+            if counted {
+                kernel32::close(crate::HANDLE::from_raw(target));
+            } else if src != CURRENT_PROCESS_HANDLE && !(0xF11E_0001..=0xF11E_0003).contains(&src) {
+                super::file::take_duplicate(src);
+            }
+        }
         crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
         return false;
     }
-    if !counted && src != CURRENT_PROCESS_HANDLE && !(0xF11E_0001..=0xF11E_0003).contains(&src) {
-        // The duplicate is the same handle value (Windows gives a new one): counted, so the
-        // file stays open until each copy is closed.
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "DuplicateHandle of a file handle: the duplicate has the source's value (each still needs its own CloseHandle)"
-        );
-        if dwOptions & DUPLICATE_CLOSE_SOURCE == 0 {
-            super::file::note_duplicate(src);
-        }
-    }
-    // DUPLICATE_CLOSE_SOURCE: the source's reference becomes the duplicate's, so the count stays
-    // (the same handle). Otherwise both must be closed before the object goes.
-    if dwOptions & DUPLICATE_CLOSE_SOURCE == 0 || src == CURRENT_THREAD {
+    if !added_in_lock && (dwOptions & DUPLICATE_CLOSE_SOURCE == 0 || src == CURRENT_THREAD) {
         kernel32::add_ref(crate::HANDLE::from_raw(target));
     }
     let keep_protect = if target == src {
@@ -746,7 +765,8 @@ fn teb_of(ctx: &Context, fs: u32) -> Option<u32> {
     (peb != 0).then_some(peb)
 }
 
-#[win32_derive::dllexport]
+// Wine: include/winbase.h GetProcessHeap (the PEB's ProcessHeap)
+#[win32_derive::dllexport(nolock)]
 pub fn GetProcessHeap(_ctx: &mut Context) -> HANDLE {
     lock().process_heap.addr
 }

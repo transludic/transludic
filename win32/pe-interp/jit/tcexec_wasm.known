@@ -1,0 +1,32 @@
+# tcexec_wasm.sh: what a run of all the tests must come to. Anything else is FAIL.
+#   runs <n>                       at least so many recorded runs repeated as wasm
+#   failed <test> <runs> <issue>   exactly so many failed runs of that test; fewer is FAIL too: take the line out
+runs 526271
+# The runner has no DOS state (hooks, selector bases, interrupt handler): every run of these fails.
+failed tc_dos_addr16 64 3421
+failed tc_dos_addr16_host 64 3421
+failed tc_dos_df_across_calls 128 3421
+failed tc_dos_ds_moves 64 3421
+failed tc_dos_ds_moves_host 64 3421
+failed tc_dos_far_pointers 64 3421
+failed tc_dos_far_pointers_host 64 3421
+failed tc_dos_frame_copies 64 3421
+failed tc_dos_frame_copies_host 64 3421
+failed tc_dos_int 64 3421
+failed tc_dos_int_host 64 3421
+failed tc_dos_int_vectors 64 3421
+failed tc_dos_int_vectors_host 64 3421
+failed tc_dos_interrupt_flag 64 3421
+failed tc_dos_interrupt_flag_host 64 3421
+failed tc_dos_long_strings 64 3421
+failed tc_dos_long_strings_host 64 3421
+failed tc_dos_loop_head 64 3421
+failed tc_dos_loop_head_host 64 3421
+failed tc_dos_loop_waits 64 3421
+failed tc_dos_loop_waits_host 64 3421
+failed tc_dos_ports 64 3421
+failed tc_dos_ports_host 64 3421
+failed tc_dos_segment_bases 64 3421
+failed tc_dos_segment_bases_host 64 3421
+failed tc_dos_strings 64 3421
+failed tc_dos_strings_host 64 3421

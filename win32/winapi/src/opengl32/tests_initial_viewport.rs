@@ -6,7 +6,7 @@ use super::*;
 
 #[cfg(not(target_family = "wasm"))]
 fn window_dc(ctx: &mut Context, hwnd_raw: u32, w: i32, h: i32) -> u32 {
-    crate::user32::state().windows.borrow_mut().windows.insert(
+    crate::user32::lock().windows.windows.insert(
         hwnd_raw,
         crate::user32::WndInfo {
             class: 0xc000,

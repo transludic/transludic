@@ -22,13 +22,11 @@ pub const MAX_ACTIVE_LIGHTS: u32 = 32;
 // provenance: wine-port dlls/ddraw/light.c d3d3_CreateLight (LGPL-2.1-or-later)
 /// Wine: d3d3_CreateLight + d3d_light_init: one reference.
 pub fn create(ctx: &mut Context) -> Option<u32> {
-    let this = unsafe {
-        new_iface(
-            ctx,
-            &mut *std::ptr::addr_of_mut!(IDirect3DLight::VTABLE),
-            IDirect3DLight::EXPORTS,
-        )
-    }?;
+    let this = new_iface(
+        ctx,
+        std::ptr::addr_of_mut!(IDirect3DLight::VTABLE),
+        IDirect3DLight::EXPORTS,
+    )?;
     let mut st = lock();
     st.lights.insert(
         this,

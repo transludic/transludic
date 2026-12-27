@@ -378,6 +378,34 @@ fn play_discontinuity_and_removal() {
     );
 }
 
+/// H140: `fx_discontinuity` must drop `kernel32::STATE` before invoking guest DMO methods or
+/// freeing scratch on a buffer that has PCM data.
+#[test]
+fn h140_setfx_and_play_with_buffer_data_releases_kernel32_lock() {
+    with_dmo(
+        concat!(
+            module_path!(),
+            "::h140_setfx_and_play_with_buffer_data_releases_kernel32_lock"
+        ),
+        8,
+        FX,
+        |ctx, dmo| {
+            // Give the buffer live PCM bytes so `fx_discontinuity` allocates scratch and queries
+            // each effect's `IMediaObjectInPlace` interface.
+            let pcm_addr = 0x5800;
+            ctx.memory[pcm_addr..][..64].fill(0x80);
+            lock().buffers.get_mut(&THIS).unwrap().addr = pcm_addr;
+
+            assert_eq!(set_fx(ctx, &[TEST_CLSID]).0, OK);
+            assert_eq!(IDirectSoundBuffer::Play(ctx, THIS, 0, 0, 0), DS_OK);
+            assert_eq!(dmo.borrow().discontinuities, 1);
+            assert_eq!(IDirectSoundBuffer::Stop(ctx, THIS), DS_OK);
+            assert_eq!(SetFX(ctx, THIS, 0, 0, 0), OK);
+            assert_eq!(dmo.borrow().refs, 0);
+        },
+    );
+}
+
 /// dsound8.c:1638-1653: a locked or playing buffer is DSERR_INVALIDCALL with the result codes
 /// left as they were (Windows; Wine writes DSFXR_UNKNOWN).
 #[test]

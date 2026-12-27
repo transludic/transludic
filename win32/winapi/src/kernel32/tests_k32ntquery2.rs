@@ -553,7 +553,7 @@ fn standard_and_msvcrt_handles_are_refused_reported() {
             let path = drive.join("TEMP").join("crt.dat");
             std::fs::write(&path, b"crt").unwrap();
             let file = host::fs::OpenOptions::new().read(true).open(&path).unwrap();
-            let h = lock().objects.add(Object::File(file)).to_raw();
+            let h = lock().objects.add(Object::File(file.into())).to_raw();
             let crt_what = "of a file msvcrt's fopen/_open opened";
             assert_eq!(hits(crt_what), 0);
             assert_eq!(

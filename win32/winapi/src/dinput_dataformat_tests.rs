@@ -88,7 +88,7 @@ fn custom_data_format_overlapped_slider_and_pov() {
                 repeat: false,
                 time: None,
             };
-            user32::state().input.borrow_mut().on_key(&key, true);
+            user32::lock().input.on_key(&key, true);
             ctx.memory.write::<[u8; 8]>(STATE, [0xff; 8]);
             assert_eq!(
                 IDirectInputDevice::GetDeviceState(ctx, DEV, 8, STATE),

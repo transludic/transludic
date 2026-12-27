@@ -42,8 +42,12 @@ use std::time::{Duration, Instant, SystemTime};
 /// Bumped whenever what goes into an object changes outside the key's inputs, and with the
 /// IR calling convention (runtime exit_kind.rs ABI; 2: EXIT_RET is 0; 3: the call depth at a
 /// fixed offset; 4: the x87 lowering of Rust mode's static plan, rounding decided at translation
-/// time; 5: return word 0 and short cold edge; 6: shared `@tr_via` register-form indirect dispatch).
-const FORMAT: &[u8] = b"tcir-obj 6";
+/// time; 5: return word 0 and short cold edge; 6: shared `@tr_via` indirect dispatch;
+/// 7: per-thread attention word, `EXIT_TERMINATE`, and native depthless calls;
+/// 8: `RET_FLAGS_ESP_OFF` and `tcir_ret_flags_trap` for pointer-called flag-returning callees;
+/// 9: `JUMP_DEPTH_OFF` (`Context::jump_depth`) for native cross-form jump nesting bound;
+/// 10: `HOST_STACK_FLOOR_OFF` (`Context::host_stack_floor`) bounding native nesting by host SP).
+const FORMAT: &[u8] = b"tcir-obj 10";
 
 const X86_FIXUP: &str = "-fixup-byte-word-insts=false";
 
@@ -54,9 +58,45 @@ fn is_x86(target: &str) -> bool {
     )
 }
 
-/// Targets that support parallel ThinLTO partial linking (`lld -r` with ELF or wasm).
+fn is_aarch64(target: &str) -> bool {
+    target.starts_with("aarch64-") || target.starts_with("arm64-")
+}
+
+fn is_darwin_arm64(target: &str) -> bool {
+    is_aarch64(target) && target.contains("-apple-darwin")
+}
+
+fn macos_version() -> String {
+    let raw = std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_default();
+    let raw = raw.trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return "11.0.0".to_string();
+    }
+    match raw.matches('.').count() {
+        0 => format!("{raw}.0.0"),
+        1 => format!("{raw}.0"),
+        _ => raw.to_string(),
+    }
+}
+
+fn llvm_triple(target: &str) -> String {
+    if target.starts_with("wasm32") {
+        "wasm32-unknown-unknown".to_string()
+    } else if target == "aarch64-apple-darwin" {
+        format!("arm64-apple-macosx{}", macos_version())
+    } else if let Some(rest) = target.strip_prefix("aarch64-apple-darwin") {
+        format!("arm64-apple-darwin{rest}")
+    } else {
+        target.to_owned()
+    }
+}
+
+/// Targets that support parallel ThinLTO partial linking (`lld -r` on Linux ELF and wasm32,
+/// or Apple `ld -r -lto_library` on macOS ARM64 hosts).
 pub fn thinlto_supported(target: &str) -> bool {
-    target.starts_with("wasm32-") || target.contains("-linux-")
+    target.starts_with("wasm32-")
+        || target.contains("-linux-")
+        || (cfg!(target_os = "macos") && is_darwin_arm64(target))
 }
 
 /// A 128-bit hash: two SipHash-2-4 (a fixed, specified function) under distinct fixed keys, over
@@ -479,12 +519,14 @@ impl Config {
     }
 
     pub fn for_target(target: &str, features: &str, version: String) -> Self {
+        assert!(
+            !target.contains("-apple-ios"),
+            "iOS targets are not supported: {target}"
+        );
         let wasm = target.starts_with("wasm32");
-        let triple = if wasm {
-            "wasm32-unknown-unknown".to_string()
-        } else {
-            target.to_owned()
-        };
+        let aarch64 = is_aarch64(target);
+        let darwin_arm64 = is_darwin_arm64(target);
+        let triple = llvm_triple(target);
         let mut llc_args = vec![
             "-O2".to_string(),
             "-filetype=obj".to_string(),
@@ -505,8 +547,8 @@ impl Config {
         // later call. After O2 the latter use often lives in a PHI at a
         // join. Split critical edges so sink can put parity and the other
         // flag calculations on just the edge that needs them. Fold back
-        // the empty splits. Keep this to the target measured so far.
-        let pipeline = if target.starts_with("x86_64-") {
+        // the empty splits.
+        let pipeline = if target.starts_with("x86_64-") || aarch64 {
             X86_64_PASSES
         } else if wasm {
             // llc gives each value that is live across a critical edge a wasm local of
@@ -531,6 +573,34 @@ impl Config {
                 if features.split(',').any(|f| f == name) {
                     let llvm = if name == "bmi1" { "bmi" } else { name };
                     attrs.push(format!("+{llvm}"));
+                }
+            }
+            if !attrs.is_empty() {
+                let flag = format!("-mattr={}", attrs.join(","));
+                opt_args.push(flag.clone());
+                llc_args.push(flag);
+            }
+        } else if darwin_arm64 {
+            // Baseline Apple Silicon microarchitecture and ISA (v8.5-A, LSE, RCPC, dotprod, FP16).
+            opt_args.push("-mcpu=apple-m1".into());
+            llc_args.push("-mcpu=apple-m1".into());
+        } else if aarch64 {
+            let mut attrs = Vec::new();
+            for (rust_name, llvm_name) in [
+                ("crc", "crc"),
+                ("lse", "lse"),
+                ("rdm", "rdm"),
+                ("rcpc", "rcpc"),
+                ("rcpc2", "rcpc-immo"),
+                ("dotprod", "dotprod"),
+                ("fp16", "fullfp16"),
+                ("bf16", "bf16"),
+                ("i8mm", "i8mm"),
+                ("sve", "sve"),
+                ("sve2", "sve2"),
+            ] {
+                if features.split(',').any(|f| f == rust_name) {
+                    attrs.push(format!("+{llvm_name}"));
                 }
             }
             if !attrs.is_empty() {
@@ -569,12 +639,19 @@ impl Config {
             return None;
         }
         let text = std::str::from_utf8(ir).ok()?;
+        let x86 = self
+            .opt_args
+            .iter()
+            .any(|a| a.starts_with("-mtriple=x86_64"));
         let pipeline = module_pipeline(text);
         let exchange = exchange_pass(text);
         let machine = if self.llc_args.is_empty() {
             [None, None]
         } else {
-            [placement_pass(text), reduction_pass(text)]
+            [
+                placement_pass(text),
+                x86.then(|| reduction_pass(text)).flatten(),
+            ]
         };
         let bounded = !self.llc_args.is_empty() && text.contains("!tc.bounded.switch ");
         if pipeline.is_none()
@@ -926,7 +1003,61 @@ pub fn wasm_frame(obj: &[u8]) -> Option<u32> {
     Some(max)
 }
 
-fn partial_link(bin: &Path, out: &Path, threads: usize, target: &str, wasm_bodies: bool) {
+fn llvm_major(ver: &str) -> Option<u32> {
+    let rest = ver.split("LLVM version ").nth(1)?;
+    rest.split('.').next()?.parse().ok()
+}
+
+/// Find a `libLTO.dylib` compatible with `opt`'s LLVM version for macOS Mach-O ThinLTO.
+fn darwin_liblto(bin: &Path, opt_ver: &str) -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") || !Path::new("/usr/bin/ld").is_file() {
+        return None;
+    }
+    if let Some(p) = bin.parent().map(|p| p.join("lib/libLTO.dylib"))
+        && p.is_file()
+    {
+        return Some(p);
+    }
+    let want = llvm_major(opt_ver);
+    for dir in ["/opt/homebrew/opt/llvm", "/usr/local/opt/llvm"] {
+        let root = Path::new(dir);
+        let lib = root.join("lib/libLTO.dylib");
+        let alt_opt = root.join("bin/opt");
+        if lib.is_file() && alt_opt.is_file() && llvm_major(&version(&alt_opt)) >= want {
+            return Some(lib);
+        }
+    }
+    None
+}
+
+fn partial_link(
+    bin: &Path,
+    out: &Path,
+    threads: usize,
+    target: &str,
+    wasm_bodies: bool,
+    liblto: Option<&Path>,
+) {
+    if let Some(liblto) = liblto {
+        let ver = macos_version();
+        let st = Command::new("/usr/bin/ld")
+            .current_dir(out)
+            .args([
+                "-arch",
+                "arm64",
+                "-platform_version",
+                "macos",
+                &ver,
+                &ver,
+                "-lto_library",
+            ])
+            .arg(liblto)
+            .args(["-r", "-filelist", "tcir-objs.rsp", "-o", "tcir-thin.o"])
+            .status()
+            .expect("Mach-O ThinLTO requires /usr/bin/ld");
+        assert!(st.success(), "TCIR Mach-O ThinLTO partial link failed");
+        return;
+    }
     let wasm = target.starts_with("wasm32");
     let mut lld = if wasm {
         if let Some(path) = [bin.join("wasm-ld")].into_iter().find(|p| p.is_file()) {
@@ -976,12 +1107,24 @@ fn version(tool: &Path) -> String {
 /// Select before hashing. Both variants have the same object filename,
 /// and every cross build still sees the portable source by default.
 pub fn module_sources(dir: &Path, target: &str) -> Vec<PathBuf> {
+    let checked = std::env::var("TCIR_CHECKED_DEPTH").is_ok_and(|v| v == "1");
+    module_sources_with(dir, target, checked)
+}
+
+/// Like `module_sources`, with `checked` (`TCIR_CHECKED_DEPTH=1`) passed explicitly so tests can
+/// check both modes for x86-64 and ARM64 without mutating process environment variables.
+pub fn module_sources_with(dir: &Path, target: &str, checked: bool) -> Vec<PathBuf> {
     let mut lls = Vec::new();
     let mut native = HashSet::new();
+    // TCIR_CHECKED_DEPTH=1 builds keep the checked depth-counter path (for ucdiff / finite
+    // THESEUS_MAX_DEPTH runs) by selecting the portable checked `.ll` modules on both x86-64 and
+    // ARM64 (paired with `cargo:rustc-cfg=tcir_checked_depth` so generated Rust matches).
     let variant = if target.starts_with("wasm32-") {
         "ll-wasm32"
-    } else if target.starts_with("x86_64-") {
+    } else if target.starts_with("x86_64-") && !checked {
         "ll-x86_64"
+    } else if is_aarch64(target) && !checked {
+        "ll-aarch64"
     } else {
         ""
     };
@@ -1011,14 +1154,20 @@ fn main() {
     let out = PathBuf::from(env("OUT_DIR"));
     let target = env("TARGET");
     println!("cargo:rerun-if-changed=ir");
+    println!("cargo:rustc-check-cfg=cfg(tcir_checked_depth)");
+    if std::env::var("TCIR_CHECKED_DEPTH").is_ok_and(|v| v == "1") {
+        println!("cargo:rustc-cfg=tcir_checked_depth");
+    }
     for v in [
         // Target CPU and feature flags determine CARGO_CFG_TARGET_FEATURE.
         // Re-evaluate it before choosing cached objects after a flag change.
         "RUSTFLAGS",
         "CARGO_ENCODED_RUSTFLAGS",
+        "MACOSX_DEPLOYMENT_TARGET",
         "TCIR_LLVM_BIN",
         "TCIR_LLC_JOBS",
         "TCIR_THINLTO",
+        "TCIR_CHECKED_DEPTH",
         "TCIR_EXTRA_LLC",
         "TCIR_CACHE",
         "TCIR_CACHE_DIR",
@@ -1027,12 +1176,13 @@ fn main() {
     ] {
         println!("cargo:rerun-if-env-changed={v}");
     }
-    let thin = match std::env::var("TCIR_THINLTO").ok().as_deref() {
+    let thin_env = std::env::var("TCIR_THINLTO").ok();
+    let mut thin = match thin_env.as_deref() {
         Some("0") => false,
         Some("1") => {
             assert!(
                 thinlto_supported(&target),
-                "TCIR_THINLTO=1 requires a Linux ELF or wasm32 target, got {target}"
+                "TCIR_THINLTO=1 requires a Linux ELF, wasm32, or macOS ARM64 target, got {target}"
             );
             true
         }
@@ -1056,8 +1206,23 @@ fn main() {
     };
     let lls = module_sources(&dir, &target);
     let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
-    let x86_64 = target.starts_with("x86_64-");
-    let mut cfg = Config::for_target(&target, &features, version(&bin.join("opt")));
+    let native_ir = target.starts_with("x86_64-") || is_aarch64(&target);
+    let opt_ver = version(&bin.join("opt"));
+    let liblto = if thin && is_darwin_arm64(&target) {
+        let found = darwin_liblto(&bin, &opt_ver);
+        if found.is_none() {
+            if thin_env.as_deref() == Some("1") {
+                panic!(
+                    "TCIR_THINLTO=1 on macOS requires libLTO.dylib alongside TCIR_LLVM_BIN or in /opt/homebrew/opt/llvm/lib"
+                );
+            }
+            thin = false;
+        }
+        found
+    } else {
+        None
+    };
+    let mut cfg = Config::for_target(&target, &features, opt_ver);
     let wasm_bodies = lls
         .iter()
         .any(|p| p.extension().is_some_and(|s| s == "ll-wasm32"));
@@ -1115,8 +1280,8 @@ fn main() {
                 loop {
                     let k = next.fetch_add(1, Ordering::Relaxed);
                     let Some(ll) = lls.get(k) else { return };
-                    // Always read for an x86-64 variant (only an x86-64 build lists one).
-                    let text = (thin || cache.is_some() || x86_64).then(|| {
+                    // Always read for native register-form targets (for_module / separate_loops).
+                    let text = (thin || cache.is_some() || native_ir).then(|| {
                         std::fs::read(ll).unwrap_or_else(|e| panic!("{}: {e}", ll.display()))
                     });
                     let native = text.as_deref().is_some_and(|t| native_variant(ll, t));
@@ -1187,7 +1352,7 @@ fn main() {
         .collect();
     std::fs::write(&rsp, list).expect("tcir-objs.rsp");
     let members = if thin && !objs.is_empty() {
-        partial_link(&bin, &out, threads, &target, wasm_bodies);
+        partial_link(&bin, &out, threads, &target, wasm_bodies, liblto.as_deref());
         measure(&out.join("tcir-thin.o"));
         "tcir-thin.o"
     } else {

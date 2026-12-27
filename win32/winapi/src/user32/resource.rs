@@ -31,7 +31,7 @@ fn standin_name(ctx: &Context, addr: u32, wide: bool) -> Option<super::cursorico
 }
 
 // Wine: dlls/user32/cursoricon.c LoadCursorA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadCursorA(ctx: &mut Context, hInstance: HINSTANCE, lpCursorName: Ptr<u8>) -> HCURSOR {
     // Cursors and icons aren't drawn; a stable non-null handle per (module, type, name, size)
     // is enough, and we record its resource origin so CopyImage can resolve the PE resource.
@@ -46,7 +46,7 @@ pub fn LoadCursorA(ctx: &mut Context, hInstance: HINSTANCE, lpCursorName: Ptr<u8
 }
 
 // Wine: dlls/user32/cursoricon.c LoadIconA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadIconA(ctx: &mut Context, hInstance: HINSTANCE, lpIconName: Ptr<u8>) -> HICON {
     // Cursors and icons aren't drawn; a stable non-null handle per (module, type, name, size)
     // is enough, and we record its resource origin so CopyImage can resolve the PE resource.
@@ -118,7 +118,7 @@ impl ResName {
 /// any other type, as Wine's.
 // Wine: dlls/user32/cursoricon.c LoadImageA, LoadImageW (IMAGE_BITMAP -> BITMAP_Load,
 // IMAGE_ICON/IMAGE_CURSOR -> CURSORICON_Load, others 0)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadImageA(
     ctx: &mut Context,
     hInst: HINSTANCE,
@@ -677,7 +677,7 @@ pub type HMENU = u32;
 /// translate yet), or null with the lookup's error (ERROR_RESOURCE_DATA_NOT_FOUND,
 /// ERROR_RESOURCE_TYPE_NOT_FOUND or ERROR_RESOURCE_NAME_NOT_FOUND).
 // Wine: dlls/user32/resource.c LoadAcceleratorsA (LoadAcceleratorsW of the resource).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadAcceleratorsA(ctx: &mut Context, hInstance: HINSTANCE, lpTableName: u32) -> HACCEL {
     let name_s;
     let name = if lpTableName >> 16 == 0 {
@@ -698,7 +698,7 @@ pub fn LoadAcceleratorsA(ctx: &mut Context, hInstance: HINSTANCE, lpTableName: u
 
 /// LoadAcceleratorsW: UTF-16 counterpart of LoadAcceleratorsA.
 // Wine: dlls/user32/resource.c LoadAcceleratorsW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadAcceleratorsW(
     ctx: &mut Context,
     hInstance: HINSTANCE,
@@ -712,7 +712,7 @@ pub fn LoadAcceleratorsW(
 }
 
 // Wine: dlls/user32/cursoricon.c LoadCursorW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadCursorW(ctx: &mut Context, hInstance: HINSTANCE, lpCursorName: Ptr<u16>) -> HCURSOR {
     // Cursors and icons aren't drawn; a stable non-null handle per (module, type, name, size)
     // is enough, and we record its resource origin so CopyImage can resolve the PE resource.
@@ -727,7 +727,7 @@ pub fn LoadCursorW(ctx: &mut Context, hInstance: HINSTANCE, lpCursorName: Ptr<u1
 }
 
 // Wine: dlls/user32/cursoricon.c LoadIconW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadIconW(ctx: &mut Context, hInstance: HINSTANCE, lpIconName: Ptr<u16>) -> HICON {
     // Cursors and icons aren't drawn; a stable non-null handle per (module, type, name, size)
     // is enough, and we record its resource origin so CopyImage can resolve the PE resource.
@@ -817,7 +817,7 @@ fn string_bytes(ctx: &Context, hInstance: HINSTANCE, uID: u32) -> Option<Vec<u8>
     None
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadStringW(
     ctx: &mut Context,
     hInstance: HINSTANCE,
@@ -878,7 +878,7 @@ pub fn LoadStringW(
 /// LoadStringA: the string from `hInstance`'s string table (the exe's, or a DLL's of the
 /// program: Halo keeps its UI strings in Strings.dll), converted to the ANSI code page (only
 /// Latin-1 is mapped; anything else becomes '?'). 0 if there is no such string.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadStringA(
     ctx: &mut Context,
     hInstance: HINSTANCE,

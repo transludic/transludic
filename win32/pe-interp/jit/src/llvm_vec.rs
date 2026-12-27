@@ -330,6 +330,14 @@ impl Flow {
     pub(super) fn kept(&self, b: usize) -> bool {
         self.kept[b]
     }
+
+    /// At the start of block `bi`: `(spill, reload)` lanes for an in-place attention poll.
+    /// Only live lanes are spilled/reloaded so dead vector writes (e.g. `vector_words_nobody_reads`)
+    /// generate no vector state copies.
+    pub(super) fn block_start_lanes(&self, bi: usize) -> (Lanes, Lanes) {
+        let s = &self.starts[bi];
+        (s.dirty & s.live, s.live & !s.pending)
+    }
 }
 
 /// Copies `lanes` between the runtime CPU and the function's own registers, each register's
@@ -417,6 +425,10 @@ impl Lx<'_> {
             let tag = self.fresh("vec");
             copy(&mut self.body, lanes, into, &tag);
         }
+    }
+
+    pub(super) fn vec_copy_lanes(&mut self, lanes: Lanes, into: bool) {
+        self.vec_copy(lanes, into);
     }
 
     /// Before the operation at `self.at`: the pending dwords it reads.

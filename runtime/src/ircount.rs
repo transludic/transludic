@@ -42,10 +42,7 @@ static ON: AtomicBool = AtomicBool::new(false);
 static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Whether the interpreter counts its steps.
-#[cfg_attr(
-    any(feature = "guest-fold", feature = "null_page_check"),
-    allow(dead_code)
-)]
+#[cfg_attr(feature = "null_page_check", allow(dead_code))]
 pub(crate) fn on() -> bool {
     ON.load(Ordering::Relaxed)
 }
@@ -62,7 +59,6 @@ pub fn add(class: usize, n: u64) {
 /// while THESEUS_IRCOUNT is set: `HEAP` for a `pc` in run-time code, else `STEP`. So does an
 /// instruction tc IR leaves to a step (interp/step.rs); the trap forms it ran before steps count
 /// as a helper's instead.
-#[cfg_attr(not(feature = "interp"), allow(dead_code))]
 #[inline]
 pub(crate) fn step(pc: Option<u32>) {
     if ON.load(Ordering::Relaxed) {
@@ -70,24 +66,21 @@ pub(crate) fn step(pc: Option<u32>) {
     }
 }
 
-#[cfg_attr(not(feature = "interp"), allow(dead_code))]
 #[cold]
 fn step_on(pc: Option<u32>) {
     crate::smc_miss::step();
-    #[cfg(feature = "interp")]
     if pc.is_some_and(crate::interp::run_time_code) {
         return add(HEAP, 1);
     }
-    let _ = pc;
     add(STEP, 1);
 }
 
-#[cfg(all(test, feature = "interp"))]
+#[cfg(test)]
 pub(crate) fn get(class: usize) -> u64 {
     tcir_count[class].load(Ordering::Relaxed)
 }
 
-#[cfg(all(test, feature = "interp"))]
+#[cfg(test)]
 pub(crate) fn set_on(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
@@ -143,7 +136,11 @@ mod tests {
             classes,
             ["inline", "helper", "step", "rust", "heap", "guard"]
         );
-        assert!(sites.iter().all(|n| ["site", "entry"].contains(n)));
+        assert!(
+            sites
+                .iter()
+                .all(|n| ["site", "entry", "dropped", "refused"].contains(n))
+        );
         assert!(r.lines().take(6).all(|l| {
             l.split(' ')
                 .nth(1)

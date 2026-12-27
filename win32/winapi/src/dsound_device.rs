@@ -35,8 +35,16 @@ struct Device {
 
 static DEVICES: Mutex<Vec<Device>> = Mutex::new(Vec::new());
 
+fn lock_devices() -> crate::gil::lock_audit::RankedMutexGuard<Vec<Device>> {
+    let audit = crate::gil::lock_audit::push(crate::gil::lock_audit::DSOUND_AUX, "dsound::DEVICES");
+    crate::gil::lock_audit::RankedMutexGuard::new(
+        DEVICES.lock().unwrap_or_else(|e| e.into_inner()),
+        audit,
+    )
+}
+
 fn with<R>(obj: u32, f: impl FnOnce(&mut Device, bool) -> R) -> Option<R> {
-    let mut all = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = lock_devices();
     all.iter_mut()
         .find(|d| d.obj == obj || (d.unk != 0 && d.unk == obj))
         .map(|d| {
@@ -48,7 +56,7 @@ fn with<R>(obj: u32, f: impl FnOnce(&mut Device, bool) -> R) -> Option<R> {
 /// A new object counted once; `initialized` as DirectSoundCreate leaves it (true) or
 /// CoCreateInstance (false).
 pub(crate) fn register(obj: u32, initialized: bool) {
-    let mut all = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = lock_devices();
     for d in all.iter().filter(|d| d.obj == obj || d.unk == obj) {
         if d.initialized {
             crate::ole32::mta_usage(false);
@@ -106,7 +114,7 @@ pub(crate) fn primary(obj: u32) -> u32 {
 
 /// The cooperative level of the device whose primary buffer `buffer` is (None: not known).
 pub(crate) fn priolevel_of_primary(buffer: u32) -> Option<u32> {
-    let all = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+    let all = lock_devices();
     all.iter()
         .find(|d| d.primary == buffer && buffer != 0)
         .map(|d| d.priolevel)
@@ -116,9 +124,31 @@ pub(crate) fn set_primary(obj: u32, buffer: u32) {
     with(obj, |d, _| d.primary = buffer);
 }
 
+/// Atomically set `obj`'s primary buffer to `buffer` if it does not already have a live one.
+/// Returns `Some(existing)` if another thread already installed a live primary buffer, or `None`
+/// after installing `buffer` (and adopting it on `obj`).
+pub(crate) fn set_primary_if_absent(
+    obj: u32,
+    buffer: u32,
+    is_live: impl FnOnce(u32) -> bool,
+) -> Option<u32> {
+    let mut all = lock_devices();
+    let d = all
+        .iter_mut()
+        .find(|d| d.obj == obj || (d.unk != 0 && d.unk == obj))?;
+    if d.primary != 0 && is_live(d.primary) {
+        return Some(d.primary);
+    }
+    d.primary = buffer;
+    if !d.buffers.contains(&buffer) {
+        d.buffers.push(buffer);
+    }
+    None
+}
+
 /// A buffer gone: no device's primary or buffer any more.
 pub(crate) fn forget_buffer(buffer: u32) {
-    let mut all = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = lock_devices();
     for d in all.iter_mut() {
         if d.primary == buffer {
             d.primary = 0;
@@ -163,7 +193,7 @@ pub(crate) fn release(obj: u32) -> u32 {
 /// even when buffers are playing", dsound.c:205-210).
 // Wine: dlls/dsound/dsound.c DirectSoundDevice_Release
 pub(crate) fn release_device(obj: u32) -> (u32, Vec<u32>) {
-    let mut all = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = lock_devices();
     let Some(d) = all
         .iter_mut()
         .find(|d| d.obj == obj || (d.unk != 0 && d.unk == obj))
@@ -195,13 +225,13 @@ pub(crate) fn release_device(obj: u32) -> (u32, Vec<u32>) {
 /// Whether a device is open (made and not released to 0): its output runs while it is, playing
 /// silence when none of its buffers plays.
 pub(crate) fn any_open() -> bool {
-    !DEVICES.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    !lock_devices().is_empty()
 }
 
 /// How many devices the table holds (tests: it shrinks as they are released).
 #[cfg(test)]
 pub(crate) fn count() -> usize {
-    DEVICES.lock().unwrap_or_else(|e| e.into_inner()).len()
+    lock_devices().len()
 }
 
 /// The object's separate IUnknown and whether this call counted the reference handed out: made
@@ -210,22 +240,45 @@ pub(crate) fn count() -> usize {
 /// IUnknown, not counted here (the caller AddRefs it).
 // Wine: dlls/dsound/dsound.c IUnknownImpl_QueryInterface (IID_IUnknown: &This->IUnknown_inner)
 pub(crate) fn unknown(ctx: &mut Context, obj: u32) -> (u32, bool) {
-    let have = with(obj, |d, _| d.unk);
+    let have = with(obj, |d, _| {
+        if d.unk != 0 {
+            d.unk_refs = d.unk_refs.saturating_add(1);
+        }
+        d.unk
+    });
     match have {
         None => (obj, false),
         Some(0) => {
             let vtable = crate::Ptr::<u32>::new(obj).read(&ctx.memory).unwrap_or(0);
             let unk = super::IDirectSound::new(ctx);
             let _ = crate::Ptr::<u32>::new(unk).write(&mut ctx.memory, vtable);
-            with(obj, |d, _| {
-                d.unk = unk;
-                d.unk_refs = 1;
+            let stored = with(obj, |d, _| {
+                if d.unk != 0 {
+                    d.unk_refs = d.unk_refs.saturating_add(1);
+                    (d.unk, true)
+                } else {
+                    d.unk = unk;
+                    d.unk_refs = 1;
+                    (unk, false)
+                }
             });
-            (unk, true)
+            match stored {
+                Some((res, duplicate)) => {
+                    if duplicate {
+                        crate::kernel32::lock()
+                            .process_heap
+                            .free(&mut ctx.memory, unk);
+                    }
+                    (res, true)
+                }
+                None => {
+                    crate::kernel32::lock()
+                        .process_heap
+                        .free(&mut ctx.memory, unk);
+                    (obj, false)
+                }
+            }
         }
-        Some(unk) => {
-            add_ref(unk);
-            (unk, true)
-        }
+        Some(unk) => (unk, true),
     }
 }

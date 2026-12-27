@@ -64,6 +64,7 @@ fn af_reading_entry_functions_get_read_mark() {
     }
     let part = Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         emitted_blocks: blocks.len(),
         funcs,
         owner,
@@ -75,7 +76,8 @@ fn af_reading_entry_functions_get_read_mark() {
     else {
         unreachable!("expected CallFlags::Readers");
     };
-    let (af_entry, _af_ret) = super::func::af_modes(&part, &blocks, &Default::default());
+    let (af_entry, _af_ret) =
+        super::func::af_modes(&part, &blocks, &Default::default(), &Default::default());
 
     assert!(
         !entry.contains(&0x1000),
@@ -124,9 +126,9 @@ fn af_reading_entry_functions_get_read_mark() {
         &blocks,
         &image,
         &exports,
-        None,
         &HashMap::new(),
         cg.ir_call_flags.as_ref(),
+        &Default::default(),
     )
     .expect("callflags::marks");
     assert!(!marks.read.contains(&0x1000));
@@ -198,13 +200,15 @@ fn af_modes_cross_function_and_split_chunks() {
     }
     let part = Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         emitted_blocks: blocks.len(),
         funcs,
         owner,
         split: HashMap::from([(0x2050, 0x2050), (0x2060, 0x2050)]),
     };
 
-    let (af_entry, af_ret) = super::func::af_modes(&part, &blocks, &Default::default());
+    let (af_entry, af_ret) =
+        super::func::af_modes(&part, &blocks, &Default::default(), &Default::default());
     assert!(af_entry.contains(&0x2020), "aaa_callee reads AF at entry");
     assert!(
         !af_entry.contains(&0x2000),
@@ -277,6 +281,7 @@ fn callflags_allows_undefined_af_after_indirect_call() {
         )]);
         let part = Partition {
             jump_targets: HashMap::new(),
+            incomplete_jumps: Default::default(),
             emitted_blocks: 1,
             funcs: vec![Func {
                 entry: 0x3000,
@@ -289,8 +294,17 @@ fn callflags_allows_undefined_af_after_indirect_call() {
         let mut ir = Ir::default();
         ir.regions
             .push(cg.try_ir(&part.funcs[0], &part, &blocks).expect("lowered"));
-        let marks = callflags::marks(&ir, &part, &blocks, &[], &[], None, &HashMap::new(), None)
-            .unwrap_or_else(|e| panic!("{name}: expected build to succeed, got error: {e}"));
+        let marks = callflags::marks(
+            &ir,
+            &part,
+            &blocks,
+            &[],
+            &[],
+            &HashMap::new(),
+            None,
+            &Default::default(),
+        )
+        .unwrap_or_else(|e| panic!("{name}: expected build to succeed, got error: {e}"));
         assert!(
             marks.warnings.is_empty(),
             "{name}: expected no undefined-AF warning, got: {:?}",
@@ -299,32 +313,12 @@ fn callflags_allows_undefined_af_after_indirect_call() {
     }
 }
 
-/// G3, G11, G12: `kill_dead` clears `flags.af` when AF is dead (preserving it when live or
-/// unknown), `AfLive` ignores `int` without an AF reader, and `kills_af` covers `xadd`,
+/// G11, G12: `AfLive` ignores `int` without an AF reader, and `kills_af` covers `xadd`,
 /// `cmpxchg`, non-rep `cmps`/`scas`, nonzero-const shifts, `mul`/`div` while leaving out `rep`,
 /// variable/zero counts, and `bt`/`bts`/`btr`/`btc`.
 #[test]
-fn g3_g11_g12_af_kill_dead_and_kills_af() {
-    use super::flaglive::{af_live_in_calls, kill_dead, kills_af};
-    use iced_x86::RflagsBits;
-
-    // G3: kill_dead clears flags.af when AF is dead, preserves it when live or unknown.
-    let live = HashMap::from([(0x1000u32, RflagsBits::CF), (0x1010u32, RflagsBits::AF)]);
-    assert!(
-        kill_dead(&live, 0x1000).contains("flags.af = false;"),
-        "dead AF must be cleared: {}",
-        kill_dead(&live, 0x1000)
-    );
-    assert!(
-        !kill_dead(&live, 0x1010).contains("flags.af"),
-        "live AF must be kept: {}",
-        kill_dead(&live, 0x1010)
-    );
-    assert!(
-        !kill_dead(&live, 0x9999).contains("flags.af"),
-        "unknown block defaults to ALL (AF live): {}",
-        kill_dead(&live, 0x9999)
-    );
+fn g11_g12_af_kills_af() {
+    use super::flaglive::{af_live_in_calls, kills_af};
 
     // G12: kills_af accepts xadd, cmpxchg, non-rep cmps/scas, nonzero-const shifts, mul/div,
     // and rejects rep forms, variable/zero shift counts, and bt/bts/btr/btc.
@@ -394,4 +388,101 @@ fn g3_g11_g12_af_kill_dead_and_kills_af() {
         Some(false),
         "int 21h without an AF reader must not mark AF live"
     );
+}
+
+/// Functions called through a table: a caller that reads AF after the call makes each of them
+/// return it, a target that begins with `aaa` (AF undefined there) doesn't fail the build, and
+/// AF alone doesn't make the call one that stops when its target returns no flags.
+#[test]
+fn af_and_calls_through_a_table() {
+    let caller = |last: u8| vec![0xffu8, 0x14, 0x85, 0x00, 0x70, 0x00, 0x00, last, 0xc3];
+    // (what follows the call, the targets' first instruction, af_modes `ret` has the targets)
+    for (name, last, first, returns_af) in [
+        ("call [t+eax*4]; lahf", 0x9fu8, &[0x00u8, 0xd8][..], true),
+        ("call [t+eax*4]; aaa", 0x37, &[0x00, 0xd8], true),
+        ("call [t+eax*4]; nop, targets aaa", 0x90, &[0x37], false),
+    ] {
+        let target = [first, &[0xc3]].concat();
+        let funcs_code = [
+            (0x6000u32, caller(last)),
+            (0x6010, target.clone()),
+            (0x6020, target),
+        ];
+        let mut state = State {
+            module: Module::Windows(WindowsModule {
+                bits: 32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.mem.reserve("code".into(), 0x6000, 0x1000);
+        let mut blocks = HashMap::new();
+        let mut funcs = Vec::new();
+        let mut owner = BTreeMap::new();
+        for (pc, bytes) in &funcs_code {
+            let pc = *pc;
+            state.mem.write_bytes(pc, bytes);
+            let instrs = iced_x86::Decoder::with_ip(32, bytes, pc as u64, 0)
+                .into_iter()
+                .map(|iced| Instr {
+                    ip: state.module.local_addr(iced.ip32()),
+                    iced,
+                    hint: None,
+                })
+                .collect();
+            blocks.insert(
+                pc,
+                Block {
+                    name: None,
+                    ty: BlockType::Instrs(instrs),
+                },
+            );
+            owner.insert(pc, pc);
+            funcs.push(Func {
+                entry: pc,
+                blocks: BTreeSet::from([pc]),
+            });
+        }
+        let part = Partition {
+            jump_targets: HashMap::from([(0x6000, vec![0x6010, 0x6020])]),
+            incomplete_jumps: Default::default(),
+            emitted_blocks: blocks.len(),
+            funcs,
+            owner,
+            split: HashMap::new(),
+        };
+        let (_, af_ret) =
+            super::func::af_modes(&part, &blocks, &Default::default(), &Default::default());
+        for t in [0x6010, 0x6020] {
+            assert_eq!(af_ret.contains(&t), returns_af, "{name}: {t:#x}");
+        }
+        // `lahf` reads the other flags too: only the AF-only cases say anything here.
+        if last == 0x9f {
+            continue;
+        }
+        let super::flaglive::CallFlags::Readers { entry, ret } =
+            super::func::flag_modes(&part, &blocks, &Default::default())
+        else {
+            unreachable!("expected CallFlags::Readers");
+        };
+        let mut cg = CodeGen::new(&state, false, false, false);
+        cg.ir_call_flags = Some((entry, ret));
+        let mut ir = Ir::default();
+        for f in &part.funcs {
+            ir.regions
+                .push(cg.try_ir(f, &part, &blocks).expect("lowered"));
+        }
+        let marks = callflags::marks(
+            &ir,
+            &part,
+            &blocks,
+            &[],
+            &[],
+            &HashMap::new(),
+            cg.ir_call_flags.as_ref(),
+            &Default::default(),
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(marks.pointer_flag_calls.is_empty(), "{name}");
+    }
 }

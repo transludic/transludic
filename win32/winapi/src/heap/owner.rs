@@ -102,6 +102,7 @@ impl Shell {
             self.holder.load(Ordering::Relaxed) != thread_mark(),
             "a heap's lock taken again by the thread that holds it"
         );
+        let audit = crate::gil::lock_audit::push(crate::gil::lock_audit::HEAP_SHELL, "heap::Shell");
         let slot = match self.slot.lock() {
             Ok(slot) => slot,
             Err(poisoned) => self.refuse(poisoned.into_inner()),
@@ -112,6 +113,7 @@ impl Shell {
             slot,
             #[cfg(debug_assertions)]
             shell: self,
+            _audit: audit,
         }
     }
 
@@ -148,6 +150,7 @@ pub struct Guard {
     slot: MutexGuard<'static, Slot>,
     #[cfg(debug_assertions)]
     shell: &'static Shell,
+    _audit: crate::gil::lock_audit::Guard,
 }
 
 impl Deref for Guard {

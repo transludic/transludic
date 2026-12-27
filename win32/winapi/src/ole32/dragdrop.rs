@@ -178,6 +178,11 @@ pub fn RegisterDragDrop(ctx: &mut Context, hwnd: u32, pDropTarget: u32) -> u32 {
     S_OK
 }
 
+/// Run once, when RevokeDragDrop has found the window's target.
+#[cfg(test)]
+pub(super) static TEST_TARGET_FOUND: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
 /// RevokeDragDrop: removes the registered `IDropTarget` from `hwnd` and releases its reference.
 // provenance: wine-informed dlls/ole32/ole2.c RevokeDragDrop
 // Wine: dlls/ole32/ole2.c RevokeDragDrop
@@ -190,11 +195,21 @@ pub fn RevokeDragDrop(ctx: &mut Context, hwnd: u32) -> u32 {
     let Some(atom) = crate::kernel32::find_global_atom(PROP_DROP_TARGET) else {
         return DRAGDROP_E_NOTREGISTERED;
     };
-    let target = user32::GetPropW(ctx, h, u32::from(atom));
+    // Whoever removes the property has its reference: of two threads, one.
+    let target = user32::RemovePropW(ctx, h, u32::from(atom));
     if target == 0 {
         return DRAGDROP_E_NOTREGISTERED;
     }
-    user32::RemovePropW(ctx, h, u32::from(atom));
+    #[cfg(test)]
+    {
+        let hook = TEST_TARGET_FOUND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
     guest_method(ctx, target, SLOT_RELEASE, &[]);
     S_OK
 }

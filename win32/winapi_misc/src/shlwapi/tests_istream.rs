@@ -294,3 +294,40 @@ fn run_istream_tests() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Two threads release a stream's two references, the second right after the first: each gets the
+/// count that its own call left.
+#[test]
+fn stream_release_from_two_threads() {
+    let test = concat!(module_path!(), "::stream_release_from_two_threads");
+    crate::test_util::in_own_process(test, || {
+        const PATH: u32 = 0x2000;
+        const OUT: u32 = 0x2200;
+        let dir = std::env::temp_dir().join(format!("shlwapi-release-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        let mut ctx = crate::test_util::context();
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
+        VTABLE.store(0x5000, Ordering::Relaxed);
+        crate::guest::write_bytes(&mut ctx.memory, PATH, b"release.bin\0");
+        assert_eq!(
+            SHCreateStreamOnFileA(&mut ctx, PATH, STGM_READWRITE | STGM_CREATE, OUT),
+            S_OK
+        );
+        let stream = ctx.memory.read::<u32>(OUT);
+        assert_eq!(FileStream::AddRef(&mut ctx, stream), 2);
+        let mut other = crate::test_util::context();
+        other.memory = ctx.memory.unsafe_clone();
+        other.thread_id = 2;
+        let (left, second_left) = std::sync::mpsc::channel();
+        *FileStream::TEST_RELEASED.lock().unwrap() = Some(Box::new(move || {
+            std::thread::spawn(move || left.send(FileStream::Release(&mut other, stream)).unwrap())
+                .join()
+                .unwrap();
+        }));
+        assert_eq!(FileStream::Release(&mut ctx, stream), 1);
+        assert_eq!(second_left.recv().unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
