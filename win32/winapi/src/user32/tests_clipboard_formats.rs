@@ -395,12 +395,9 @@ fn a_thread_that_ends_leaves_the_clipboard_closed() {
 }
 
 #[test]
-fn bitmap_formats_are_listed_but_not_converted() {
+fn a_broken_dib_is_listed_but_not_converted() {
     in_own_process(
-        concat!(
-            module_path!(),
-            "::bitmap_formats_are_listed_but_not_converted"
-        ),
+        concat!(module_path!(), "::a_broken_dib_is_listed_but_not_converted"),
         || {
             let mut ctx = setup();
             let ctx = &mut ctx;
@@ -408,7 +405,7 @@ fn bitmap_formats_are_listed_but_not_converted() {
             assert_eq!(CountClipboardFormats(ctx), 3);
             assert!(OpenClipboard(ctx, HWND::null()));
             assert_eq!(formats(ctx), [CF_DIB, CF_BITMAP, CF_DIBV5]);
-            // A difference from Windows, which converts them: logged.
+            // The block is no DIB (its header size is 0): nothing to convert, logged.
             assert_eq!(GetClipboardData(ctx, CF_BITMAP), 0);
             assert_eq!(GetClipboardData(ctx, CF_DIBV5), 0);
             assert!(CloseClipboard(ctx));
