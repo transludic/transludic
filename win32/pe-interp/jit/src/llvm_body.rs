@@ -5108,12 +5108,9 @@ pub fn intra_frame_ret_blocks_with(
                 Op::Select(c, a, b) => {
                     // front.rs's `after_divide_error` reloads each register right in front of its
                     // `Select(bad, LoadState(param_off(k)), cur)`; the way on after a divide error
-                    // leaves ESP and EBP where they were, so `cur`'s offset stays known.
-                    let stack = |off| off == param_off(P_ESP) || off == param_off(7);
-                    if div_bad == Some(c)
-                        && a as usize + 1 == vi
-                        && matches!(ops[a as usize], Op::LoadState(off) if stack(off))
-                    {
+                    // moves none of them, so `cur`'s offset stays known.
+                    let reload = |v: V| matches!(ops[v as usize], Op::LoadState(off) if off < 32 && off % 4 == 0);
+                    if div_bad == Some(c) && a as usize + 1 == vi && reload(a) {
                         vals[b as usize]
                     } else {
                         vals[a as usize].join_into(vals[b as usize])

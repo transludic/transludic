@@ -4644,6 +4644,46 @@ fn h277_h280_h283_intra_frame_ret_ebx_esi_div_and_leaf() {
         "H283: push; ret after idiv must still track ESP through LoadState(param_off(6))"
     );
 
+    // The same with esp kept in ebx, esi or edi over the divide: every register is reloaded after a
+    // divide error, not only esp and ebp.
+    let kept_over_div: [(&str, fn(&mut CodeAssembler) -> Result<(), IcedError>); 3] = [
+        ("ebx", |a| {
+            a.mov(ebx, esp)?;
+            a.sub(esp, 16)?;
+            a.cdq()?;
+            a.idiv(ecx)?;
+            a.mov(esp, ebx)?;
+            a.push(G as u32)?;
+            a.ret()
+        }),
+        ("esi", |a| {
+            a.mov(esi, esp)?;
+            a.sub(esp, 16)?;
+            a.cdq()?;
+            a.idiv(ecx)?;
+            a.mov(esp, esi)?;
+            a.push(G as u32)?;
+            a.ret()
+        }),
+        ("edi", |a| {
+            a.mov(edi, esp)?;
+            a.sub(esp, 16)?;
+            a.cdq()?;
+            a.idiv(ecx)?;
+            a.mov(esp, edi)?;
+            a.push(G as u32)?;
+            a.ret()
+        }),
+    ];
+    for (keep, body) in kept_over_div {
+        assert!(
+            crate::llvm::intra_frame_ret_blocks_with(&region(F, body), &|_| None)
+                .into_iter()
+                .any(|b| b),
+            "push; ret with esp kept in {keep} over an idiv"
+        );
+    }
+
     // H280: return_body / tc_return_leaf rejects intra-frame push; ret and accepts normal leaf.
     let intra_leaf = region(F, |a| {
         a.push(G as u32)?;
