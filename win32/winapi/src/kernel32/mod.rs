@@ -62,6 +62,8 @@ pub(crate) mod ms_sort_table;
 mod mui;
 mod nls;
 pub mod osversion;
+#[cfg(feature = "x64")]
+mod peb64;
 pub(crate) mod pipe;
 mod process;
 mod profile_wine;

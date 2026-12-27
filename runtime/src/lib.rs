@@ -56,12 +56,13 @@ pub use hooks::{
 pub mod interp_api {
     /// The block hook (JIT spike).
     pub use crate::interp::{
-        BlockExit, BlockHookFn, Flow, Predecoded, accepts, back_edges, dropped, dropped_entries,
-        edges_to_spin, entry_hooked, resume, resumed, set_block_hook, step_instr, translated_at,
+        BlockExit, BlockHookFn, Engine64, Flow, Predecoded, accepts, back_edges, dropped,
+        dropped_entries, edges_to_spin, entry_hooked, resume, resumed, set_block_hook, step_instr,
+        translated_at,
     };
     pub use crate::interp::{
         EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, keep_code_range,
-        keep_image, refused, remove_code_range, run_real, run_real_miss, set_enabled,
+        keep_image, refused, remove_code_range, run_real, run_real_miss, set_enabled, set_engine64,
         set_entry_hook, set_force, set_force_suspended, set_heap_code, set_log, set_report,
         set_thread_exit_hook, thread_exiting,
     };
@@ -277,8 +278,15 @@ impl Context {
     pub fn call_x64(&mut self, f: Cont, args: &[u64]) {
         let rsp = self.cpu64.regs.rsp;
         let slots = args.len().max(4) as u64;
+        // A builtin that calls back may have data of its own below esp (call_builtin64).
+        let esp = self.cpu.regs.esp as u64;
+        let free = if esp < rsp && rsp - esp < 0x1_0000 {
+            esp
+        } else {
+            rsp
+        };
         // At the call, rsp is 16-byte aligned with the arguments' slots at [rsp].
-        let mut sp = (rsp - 8 * slots) & !15;
+        let mut sp = (free - 8 * slots) & !15;
         for (i, &a) in args.iter().enumerate() {
             match i {
                 0 => self.cpu64.regs.rcx = a,

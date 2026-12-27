@@ -84,6 +84,8 @@ pub struct State {
     pub heaps: CreatedHeaps,
     pub process_heap: Heap,
     pub image_base: u32,
+    /// The 64-bit program's PEB (peb64.rs), 0 before init_process and in 32-bit programs.
+    pub peb64: u32,
     pub resources: std::ops::Range<u32>,
     pub command_line: CommandLine,
     pub environ: Cell<u32>,
@@ -155,6 +157,7 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
     let mut state = STATE.lock().unwrap();
     *state = Some(State {
         image_base,
+        peb64: 0,
         resources,
         heaps: CreatedHeaps::default(),
         process_heap: Default::default(),

@@ -259,6 +259,9 @@ pub fn add_code_range(lo: u32, hi: u32, image: bool) {
         REMOVED_PAGES[(page / 64) as usize].fetch_and(!(1 << (page % 64)), Ordering::Relaxed);
     }
     ANY_RANGE.store(true, Ordering::Relaxed);
+    if let Some(engine) = ENGINE64.get() {
+        (engine.code)(lo, hi);
+    }
     if image {
         IMAGE_RANGES.lock().unwrap().push((lo, hi));
     }
@@ -313,17 +316,42 @@ fn plausible(ctx: &Context, pc: u32) -> bool {
         .any(|&p| ctx.funcs.on_page(p << 12))
 }
 
-/// Whether the interpreter takes `pc`: on, 32-bit code, and plausibly code. Never in a program
-/// running in real mode: `run` decodes 32-bit code at a linear address, and the 16-bit code there
-/// would run as other instructions (deusex-web issue 3073). Real-mode code under a flat DOS
+/// What runs 64-bit code that isn't translated (pe-interp installs one: the processor itself,
+/// src/direct.rs; later an interpreter). Without one, `accepts` refuses 64-bit code.
+pub struct Engine64 {
+    /// `run`'s contract: run from an address, with the registers in `ctx.cpu64`, and return the
+    /// address the program goes on at.
+    pub run: FuncFn,
+    /// [lo, hi) became code (`add_code_range`).
+    pub code: fn(u32, u32),
+}
+
+static ENGINE64: OnceLock<Engine64> = OnceLock::new();
+
+/// Install the engine for 64-bit code, before the program's modules are registered. False if
+/// there is one already.
+pub fn set_engine64(engine: Engine64) -> bool {
+    ENGINE64.set(engine).is_ok()
+}
+
+/// Whether the interpreter takes `pc`: on, 32-bit code (64-bit code goes to `Engine64`), and
+/// plausibly code. Never in a program running in real mode: `run` decodes 32-bit code at a linear
+/// address, and the 16-bit code there would run as other instructions (deusex-web issue 3073). Real-mode code under a flat DOS
 /// program has its own interpreter (interp/real.rs `run_real`), which doesn't ask here.
 pub fn accepts(ctx: &Context, pc: u32) -> bool {
-    interp_enabled() && !ctx.cpu.long_mode() && !ctx.cpu.real_mode && plausible(ctx, pc)
+    if ctx.cpu.long_mode() {
+        return ENGINE64.get().is_some() && plausible(ctx, pc);
+    }
+    interp_enabled() && !ctx.cpu.real_mode && plausible(ctx, pc)
 }
 
 /// The interpreter as a dispatch target for `pc` (dispatch caches it like a translated function),
 /// or None if it won't take it.
 pub fn entry(ctx: &Context, pc: u32) -> Option<FuncFn> {
+    if ctx.cpu.long_mode() {
+        let engine = ENGINE64.get()?;
+        return accepts(ctx, pc).then_some(engine.run);
+    }
     let f: FuncFn = if crate::ircount::on() {
         run_counted
     } else {

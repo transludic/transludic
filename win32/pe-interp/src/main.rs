@@ -1,4 +1,4 @@
-//! pe-interp: run a 32-bit Windows exe without translating it. The exe is loaded at run time
+//! pe-interp: run a Windows exe without translating it. (A 64-bit exe: at the end.) The exe is loaded at run time
 //! (its sections mapped as tc maps them, its imports bound to winapi's builtins by name), and
 //! all of its code runs in the runtime's interpreter (feature `interp`): the program has no
 //! translated code, so every address dispatch reaches is interpreted. One build serves any
@@ -41,8 +41,18 @@
 //!   (pe-interp's default feature x64, which also gives the interpreter SSE and cpuid SSE2);
 //!   without it their slots stay 0 and the loader says so.
 //! - Speed: the interpreter, not compiled code. Wine's tests are mostly checks that run once.
+//!
+//! **64-bit programs** (PE32+) load the same way, below the guest memory's end, and call the
+//! builtins' `_win64` entries (calls64.rs). Their code runs on the processor for now (direct.rs,
+//! x86-64 Linux only; deusex-web plans/NATIVE64.md).
+
+#[cfg(feature = "x64")]
+mod calls64;
+#[cfg(all(feature = "x64", target_os = "linux", target_arch = "x86_64"))]
+mod direct;
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use runtime::{CodeMap, Cont, ContFn, Context, Mapping, Mappings, Memory, ModuleData, Regs};
 
@@ -53,6 +63,51 @@ include!(concat!(env!("OUT_DIR"), "/stubs.rs"));
 const BUILTIN_BASE: u32 = 0xfafb_0000;
 /// Where missing import N's entry lives.
 const STUB_BASE: u32 = 0xfaf0_0000;
+/// In a 64-bit program the addresses of both are this far apart, so that each has room for code
+/// (direct.rs); in a 32-bit one, 1.
+const SPACING64: u32 = 16;
+/// The program is 64-bit (its exe's machine type).
+static WIDE: AtomicBool = AtomicBool::new(false);
+
+fn wide() -> bool {
+    WIDE.load(Ordering::Relaxed)
+}
+
+fn spacing() -> u32 {
+    if wide() { SPACING64 } else { 1 }
+}
+
+/// The address of builtin `i` of winapi's table.
+fn builtin_at(i: usize) -> u32 {
+    BUILTIN_BASE + i as u32 * spacing()
+}
+
+/// The address of missing import `k`'s entry.
+fn stub_at(k: usize) -> u32 {
+    STUB_BASE + k as u32 * spacing()
+}
+
+/// `builtin_at` the other way round.
+#[cfg(feature = "x64")]
+fn builtin_index(at: u32) -> Option<usize> {
+    let i = (at.checked_sub(BUILTIN_BASE)? / spacing()) as usize;
+    (i < winapi::BUILTIN_TABLE.len() && builtin_at(i) == at).then_some(i)
+}
+
+#[cfg(feature = "x64")]
+fn stub_index(at: u32) -> Option<usize> {
+    let k = (at.checked_sub(STUB_BASE)? / spacing()) as usize;
+    (k < STUBS.len() && stub_at(k) == at).then_some(k)
+}
+
+/// Builtin `i`'s entry for this program.
+fn builtin_entry(i: usize) -> ContFn {
+    #[cfg(feature = "x64")]
+    if wide() {
+        return winapi::BUILTIN_TABLE64[i].unwrap_or(calls64::no_entry);
+    }
+    winapi::BUILTIN_TABLE[i].1
+}
 
 /// The modules' images, as they go into guest memory (`init`).
 static IMAGES: OnceLock<Vec<Image>> = OnceLock::new();
@@ -125,6 +180,15 @@ fn missing_call(index: usize, ctx: &mut Context) -> Cont {
     winapi::kernel32::set_last_error(120); // ERROR_CALL_NOT_IMPLEMENTED
     ctx.cpu.regs.eax = fail;
     ctx.cpu.regs.edx = 0;
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        // The caller removes the arguments.
+        ctx.cpu64.regs.rax = u64::from(fail);
+        let rsp = ctx.cpu64.regs.rsp;
+        let ret = ctx.memory.read::<u64>(rsp as u32) as u32;
+        ctx.cpu64.regs.rsp = rsp.wrapping_add(8);
+        return ctx.indirect32(ret);
+    }
     let esp = ctx.cpu.regs.esp;
     let ret = ctx.memory.read::<u32>(esp);
     ctx.cpu.regs.esp = esp.wrapping_add(4 + pop);
@@ -180,7 +244,7 @@ impl SoftExports {
             }
             None => return None,
         };
-        Some(STUB_BASE + u32::try_from(k).ok()?)
+        Some(stub_at(k))
     }
 }
 
@@ -266,6 +330,15 @@ fn rd32(b: &[u8], off: u32) -> Result<u32, String> {
         .ok_or_else(|| format!("read past the image at {off:#x}"))
 }
 
+fn rd64(b: &[u8], off: u32) -> Result<u64, String> {
+    Ok(u64::from(rd32(b, off)?) | u64::from(rd32(b, off.wrapping_add(4))?) << 32)
+}
+
+fn wr64(b: &mut [u8], off: u32, v: u64) -> Result<(), String> {
+    wr32(b, off, v as u32)?;
+    wr32(b, off.wrapping_add(4), (v >> 32) as u32)
+}
+
 fn wr32(b: &mut [u8], off: u32, v: u32) -> Result<(), String> {
     let o = off as usize;
     b.get_mut(o..o + 4)
@@ -328,7 +401,10 @@ struct Pe {
     host_path: std::path::PathBuf,
     /// Its Windows path, when a layout gives one (else from the host path: `guest_path`).
     guest: Option<String>,
-    preferred: u32,
+    /// ImageBase; below 4 GiB in a 32-bit module.
+    preferred: u64,
+    /// PE32+: a 64-bit module.
+    wide: bool,
     image: Vec<u8>,
     sections: Vec<(u32, u32, String)>,
     entry: u32,
@@ -351,13 +427,21 @@ fn parse_pe(name: String, host_path: std::path::PathBuf, file: &[u8]) -> Result<
     let opt_size = rd16(f, pe + 20)? as u32;
     let characteristics = rd16(f, pe + 22)?;
     let opt = pe + 24;
-    if machine != 0x14c || rd16(f, opt)? != 0x10b {
-        return Err(format!(
-            "machine {machine:#x}: only 32-bit x86 (PE32) modules are supported"
-        ));
-    }
+    let wide = match (machine, rd16(f, opt)?) {
+        (0x14c, 0x10b) => false,
+        (0x8664, 0x20b) => true,
+        _ => {
+            return Err(format!(
+                "machine {machine:#x}: only x86 (PE32) and x64 (PE32+) modules are supported"
+            ));
+        }
+    };
     let entry = rd32(f, opt + 16)?;
-    let preferred = rd32(f, opt + 28)?;
+    let preferred = if wide {
+        rd64(f, opt + 24)?
+    } else {
+        u64::from(rd32(f, opt + 28)?)
+    };
     let section_alignment = rd32(f, opt + 32)?;
     // SizeOfImage rounded up to max(SectionAlignment - 1, page mask) + 1, as a section is
     // (Wine: server/mapping.c get_image_params' map_size).
@@ -366,9 +450,11 @@ fn parse_pe(name: String, host_path: std::path::PathBuf, file: &[u8]) -> Result<
         .checked_add(size_mask)
         .map_or(0, |s| s & !size_mask);
     let header_size = rd32(f, opt + 60)?;
-    let ndirs = rd32(f, opt + 92)?.min(16);
+    // NumberOfRvaAndSizes, after four stack and heap sizes that are 8 bytes in PE32+.
+    let count = opt + if wide { 108 } else { 92 };
+    let ndirs = rd32(f, count)?.min(16);
     let dirs = (0..ndirs)
-        .map(|i| Ok((rd32(f, opt + 96 + 8 * i)?, rd32(f, opt + 100 + 8 * i)?)))
+        .map(|i| Ok((rd32(f, count + 4 + 8 * i)?, rd32(f, count + 8 + 8 * i)?)))
         .collect::<Result<Vec<_>, String>>()?;
     if size == 0 || size > 0x2000_0000 {
         return Err(format!("image size {size:#x}"));
@@ -434,6 +520,7 @@ fn parse_pe(name: String, host_path: std::path::PathBuf, file: &[u8]) -> Result<
         host_path,
         guest: None,
         preferred,
+        wide,
         image,
         sections,
         entry,
@@ -469,30 +556,38 @@ fn read_imports(pe: &Pe) -> Result<Vec<Import>, String> {
         let mut e = if ilt != 0 { ilt } else { iat };
         let mut slot = iat;
         loop {
-            let v = rd32(img, e)?;
+            let (v, by_ordinal) = if pe.wide {
+                let v = rd64(img, e)?;
+                (v, v >> 63 != 0)
+            } else {
+                let v = rd32(img, e)?;
+                (u64::from(v), v >> 31 != 0)
+            };
             if v == 0 {
                 break;
             }
-            let func = if v & 0x8000_0000 != 0 {
+            let func = if by_ordinal {
                 format!("ordinal{}", v & 0xffff)
             } else {
-                cstr(img, v + 2)?
+                cstr(img, (v as u32).wrapping_add(2))?
             };
             out.push(Import {
                 dll: dll.clone(),
                 func,
                 slot,
             });
-            e += 4;
-            slot += 4;
+            let size = if pe.wide { 8 } else { 4 };
+            e += size;
+            slot += size;
         }
         d += 20;
     }
     Ok(out)
 }
 
-/// Apply the base relocations for a move by `delta`.
-fn relocate(pe: &mut Pe, delta: u32) -> Result<(), String> {
+/// Apply the base relocations for a move to `base`.
+fn relocate(pe: &mut Pe, base: u32) -> Result<(), String> {
+    let delta = u64::from(base).wrapping_sub(pe.preferred);
     let (rva, size) = dir(pe, 5);
     if rva == 0 {
         return Err(format!("{}: moved, but it has no relocations", pe.name));
@@ -511,12 +606,23 @@ fn relocate(pe: &mut Pe, delta: u32) -> Result<(), String> {
                 3 => {
                     let off = page + (e & 0xfff) as u32;
                     let v = rd32(&pe.image, off)?;
-                    wr32(&mut pe.image, off, v.wrapping_add(delta))?;
+                    wr32(&mut pe.image, off, v.wrapping_add(delta as u32))?;
+                }
+                // IMAGE_REL_BASED_DIR64
+                10 if pe.wide => {
+                    let off = page + (e & 0xfff) as u32;
+                    let v = rd64(&pe.image, off)?;
+                    wr64(&mut pe.image, off, v.wrapping_add(delta))?;
                 }
                 t => return Err(format!("{}: relocation type {t}", pe.name)),
             }
         }
         at += block;
+    }
+    if pe.wide {
+        // The loader updates ImageBase in the mapped header of an image it moves.
+        let at = rd32(&pe.image, 0x3c)? + 24 + 24;
+        wr64(&mut pe.image, at, u64::from(base))?;
     }
     Ok(())
 }
@@ -710,6 +816,23 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
     if pes[0].is_dll {
         return Err("a DLL, not an exe".into());
     }
+    WIDE.store(pes[0].wide, Ordering::Relaxed);
+    if wide()
+        && !cfg!(all(
+            feature = "x64",
+            target_os = "linux",
+            target_arch = "x86_64"
+        ))
+    {
+        return Err("a 64-bit program needs x86-64 Linux and feature x64".into());
+    }
+    let same_bits = |pe: Pe| {
+        if pe.wide == wide() {
+            Ok(pe)
+        } else {
+            Err("not of the program's machine type".to_string())
+        }
+    };
     let have = |pes: &[Pe], name: &str| pes.iter().any(|p| file_key(&p.name) == file_key(name));
     // THESEUS_PE_LAYOUT=<file>: a tc layout's modules (`<host path> <Windows path>`, host paths
     // relative to the file; catalog/<game>/<game>.layout), with their Windows paths.
@@ -745,7 +868,10 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(dll_name(&name));
-            match read(&host).and_then(|f| parse_pe(name, host.clone(), &f)) {
+            match read(&host)
+                .and_then(|f| parse_pe(name, host.clone(), &f))
+                .and_then(same_bits)
+            {
                 // Another exe (a layout made for a patched copy of this one) isn't a module, but
                 // its Windows path is the exe's (Hitman's .exe.orig beside the patched exe).
                 Ok(pe) if !pe.is_dll => {
@@ -803,7 +929,10 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
         let Some(path) = found else {
             continue; // bound to stubs below
         };
-        match read(&path).and_then(|f| parse_pe(file_name(&path), path.clone(), &f)) {
+        match read(&path)
+            .and_then(|f| parse_pe(file_name(&path), path.clone(), &f))
+            .and_then(same_bits)
+        {
             Ok(pe) => {
                 queue.extend(pe.imports.iter().map(|i| i.dll.clone()));
                 pes.push(pe);
@@ -823,15 +952,17 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
                 && (b as u64 + size as u64) <= limit
                 && placed.iter().all(|&(lo, hi)| b >= hi || b + size <= lo)
         };
-        let base = if free(pe.preferred, &placed) {
-            pe.preferred
-        } else if i == 0 {
+        let preferred = u32::try_from(pe.preferred).unwrap_or(0);
+        let base = if free(preferred, &placed) {
+            preferred
+        } else if i == 0 && !pe.wide {
             return Err(format!(
                 "exe at {:#x}+{size:#x} doesn't fit the guest memory (rebasing an exe isn't supported)",
                 pe.preferred
             ));
         } else {
-            let mut b = 0x1000_0000u32;
+            // (A 64-bit exe prefers an address above 4 GiB, so it always moves.)
+            let mut b = if i == 0 { 0x40_0000u32 } else { 0x1000_0000 };
             while !free(b, &placed) {
                 b = b.wrapping_add(0x10000);
                 if b as u64 + size as u64 > limit {
@@ -844,12 +975,12 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
         bases.push(base);
     }
     for (pe, &base) in pes.iter_mut().zip(&bases) {
-        if base != pe.preferred {
+        if u64::from(base) != pe.preferred {
             eprintln!(
                 "pe-interp: {} at {base:#x} (prefers {:#x})",
                 pe.name, pe.preferred
             );
-            relocate(pe, base.wrapping_sub(pe.preferred))?;
+            relocate(pe, base)?;
         }
     }
 
@@ -919,7 +1050,7 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
                 builtin_dlls.push(stem.clone());
             }
             if let Some(&i) = index.get(format!("{module}::{func}").as_str()) {
-                return Ok(BUILTIN_BASE + i as u32);
+                return Ok(builtin_at(i));
             }
             // A C++-mangled export (msvcrt's operator new...): its builtin carries tc's
             // rust_name of it, found through the exact table rather than the lossy mapping.
@@ -927,7 +1058,7 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
                 && let Some(rust) = winapi::msvcrt::mangled_export(func)
                 && let Some(&i) = index.get(format!("msvcrt::{rust}").as_str())
             {
-                return Ok(BUILTIN_BASE + i as u32);
+                return Ok(builtin_at(i));
             }
         }
         let name = format!("{stem}!{func}");
@@ -941,7 +1072,7 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
         if k >= STUBS.len() {
             return Err(format!("more than {} missing imports", STUBS.len()));
         }
-        Ok(STUB_BASE + k as u32)
+        Ok(stub_at(k))
     }
     let mut data_imports: Vec<(u32, &'static str, &'static str)> = Vec::new();
     let mut binds: Vec<Vec<(u32, u32)>> = Vec::new();
@@ -988,7 +1119,11 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
     let _ = DATA_IMPORTS.set(data_imports);
     for (i, (mut pe, base)) in pes.into_iter().zip(bases.iter().copied()).enumerate() {
         for &(slot, addr) in &binds[i] {
-            wr32(&mut pe.image, slot, addr)?;
+            if pe.wide {
+                wr64(&mut pe.image, slot, u64::from(addr))?;
+            } else {
+                wr32(&mut pe.image, slot, addr)?;
+            }
         }
         let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
         let (by_name, by_ord) = &exports[i];
@@ -1049,15 +1184,19 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
     let mut builtins: Vec<(u32, ContFn)> = winapi::BUILTIN_TABLE
         .iter()
         .enumerate()
-        .map(|(i, &(_, f))| (BUILTIN_BASE + i as u32, f))
+        .map(|(i, _)| (builtin_at(i), builtin_entry(i)))
         .collect();
     // The whole pool: GetProcAddress misses take stubs past the static imports' (SoftExports).
-    builtins.extend(
-        STUBS
-            .iter()
-            .enumerate()
-            .map(|(k, &f)| (STUB_BASE + k as u32, f)),
-    );
+    builtins.extend(STUBS.iter().enumerate().map(|(k, &f)| (stub_at(k), f)));
+    #[cfg(all(feature = "x64", target_os = "linux", target_arch = "x86_64"))]
+    if wide() {
+        winapi::program::set_x64();
+        // The processor's lock prefix is atomic, whatever the program's.
+        for m in &modules {
+            runtime::interrupt::note_atomic_locks(m.name);
+        }
+        direct::install(builtins.iter().map(|&(at, _)| at).collect());
+    }
     let builtins = CodeMap::made(&builtins);
     let _ = SOFT.set(soft_imports());
     let _ = SOFT_GPA.set(envvar::var_os("THESEUS_SOFT_GPA").is_some());
@@ -1074,7 +1213,7 @@ fn no_write_builtins() -> Vec<u32> {
         .iter()
         .filter_map(|name| {
             let i = winapi::BUILTIN_TABLE.iter().position(|(n, _)| n == name)?;
-            Some(BUILTIN_BASE + i as u32)
+            Some(builtin_at(i))
         })
         .collect()
 }
@@ -1121,7 +1260,7 @@ fn register() {
         for (i, (name, _)) in winapi::BUILTIN_TABLE.iter().enumerate() {
             if let Some((m, func)) = name.split_once("::")
                 && m == module
-                && !winapi::WIN64_ONLY.contains(name)
+                && (wide() || !winapi::WIN64_ONLY.contains(name))
             {
                 // An msvcrt builtin from another runtime (msvcr80's _set_invalid_parameter_handler,
                 // msvcr70/71's __security_error_handler) isn't an export of this one.
@@ -1133,7 +1272,7 @@ fn register() {
                 {
                     continue;
                 }
-                winapi::kernel32::register_export(dll, func, BUILTIN_BASE + i as u32);
+                winapi::kernel32::register_export(dll, func, builtin_at(i));
             }
         }
         winapi::kernel32::register_module(dll);
@@ -1142,8 +1281,7 @@ fn register() {
         let Some((dll, func)) = name.split_once("::") else {
             continue;
         };
-        // The programs here are 32-bit.
-        if winapi::WIN64_ONLY.contains(name) {
+        if !wide() && winapi::WIN64_ONLY.contains(name) {
             continue;
         }
         // A function that is a whole stub isn't exported (GetProcAddress answers NULL, as a
@@ -1158,7 +1296,7 @@ fn register() {
         if dll == "msvcrt" && !winapi::msvcrt::exported_in(func, 0) {
             continue;
         }
-        winapi::kernel32::register_export(dll, func, BUILTIN_BASE + i as u32);
+        winapi::kernel32::register_export(dll, func, builtin_at(i));
     }
     // msvcrt's C++ exports under their mangled names, for GetProcAddress (msvcp's heap
     // initialisation looks up operator new/delete so), on msvcrt and the DLLs aliased to it.
@@ -1174,7 +1312,7 @@ fn register() {
         for (mangled, rust) in winapi::msvcrt::MANGLED_EXPORTS {
             let key = format!("msvcrt::{rust}");
             if let Some(i) = winapi::BUILTIN_TABLE.iter().position(|(n, _)| *n == key) {
-                winapi::kernel32::register_export(dll, mangled, BUILTIN_BASE + i as u32);
+                winapi::kernel32::register_export(dll, mangled, builtin_at(i));
             }
         }
     }
