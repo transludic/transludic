@@ -62,6 +62,12 @@ fn layouts_32() {
         assert_eq!(dword(&ctx, OUT), 68);
         untouched(&ctx, OUT + 68, 16, "STARTUPINFOA");
 
+        // MEMORYSTATUS is 32 bytes, all DWORDs.
+        poison(&mut ctx, OUT, 64);
+        GlobalMemoryStatus(&mut ctx, OUT);
+        assert_eq!((dword(&ctx, OUT), dword(&ctx, OUT + 4)), (32, 25));
+        untouched(&ctx, OUT + 32, 16, "MEMORYSTATUS");
+
         // TOKEN_USER: the SID follows the 8-byte SID_AND_ATTRIBUTES.
         poison(&mut ctx, OUT, 96);
         assert!(GetTokenInformation(&mut ctx, TOKEN, 1, OUT, 64, 0x3000));
@@ -126,6 +132,30 @@ mod x64 {
             let total = qword(&ctx, OUT + 40);
             assert_eq!(total, top - 0x1_0000 + 1);
             assert!(qword(&ctx, OUT + 48) <= total);
+        });
+    }
+
+    /// MEMORYSTATUS, 56 bytes: two DWORDs and six SIZE_Ts.
+    #[test]
+    fn memory_status() {
+        in_own_process(concat!(module_path!(), "::memory_status"), || {
+            let mut ctx = process();
+            poison(&mut ctx, OUT, 72);
+            call_win64(&mut ctx, GlobalMemoryStatus_win64, &[OUT.into()]);
+            assert_eq!((dword(&ctx, OUT), dword(&ctx, OUT + 4)), (56, 25));
+            let sizes = [0, 1, 2, 3, 4, 5].map(|i| qword(&ctx, OUT + 8 + 8 * i));
+            assert_eq!(
+                sizes,
+                [
+                    256 << 20,
+                    192 << 20,
+                    512 << 20,
+                    384 << 20,
+                    0x7ffe_0000,
+                    0x6000_0000
+                ]
+            );
+            untouched(&ctx, OUT + 56, 16, "MEMORYSTATUS");
         });
     }
 
