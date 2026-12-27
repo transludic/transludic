@@ -70,12 +70,9 @@ pub(super) fn add_made(list: &mut Vec<Entry>) -> u32 {
             }
         }
     }
-    // (Metafiles aren't converted into each other, so neither is listed for the other.)
-    if has(list, CF_METAFILEPICT) != has(list, CF_ENHMETAFILE) {
-        crate::faked::faked!(
-            "user32",
-            "CF_METAFILEPICT and CF_ENHMETAFILE aren't made of each other: the other isn't listed"
-        );
+    // (Listed for each other as Windows does; made_data has no conversion.)
+    if let Some(source) = set_one(list, &[CF_ENHMETAFILE, CF_METAFILEPICT]) {
+        add.extend([CF_ENHMETAFILE, CF_METAFILEPICT].map(|f| (f, source)));
     }
     if let Some(source) = set_one(list, &[CF_DIB, CF_DIBV5, CF_BITMAP]) {
         add.extend([CF_BITMAP, CF_DIB, CF_DIBV5].map(|f| (f, source)));
@@ -209,6 +206,11 @@ pub(super) fn made_data(ctx: &mut Context, source: u32, h: u32, format: u32) -> 
         };
     }
     if !text.contains(&source) || !text.contains(&format) {
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "GetClipboardData: metafiles aren't converted into each other (NULL)"
+        );
         return 0;
     }
     let Some(bytes) = global_bytes(ctx, h) else {

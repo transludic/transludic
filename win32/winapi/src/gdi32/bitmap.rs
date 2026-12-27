@@ -207,7 +207,7 @@ enum DstFormat {
     Rgb32,
     /// A 1-bit DDB: white where the source colour is `bg`, black elsewhere.
     MonoDdb { bg: [u8; 3] },
-    /// A 1-bit DIB: its nearest colour table entry.
+    /// A 1-bit bitmap (a DIB or the device's): its nearest colour table entry.
     Mono1,
     /// 4, 8, 16 or 24 bits, or 32 with a colour table: the source is converted to the
     /// destination's pixel values first, and those are what a stretch and a ROP combine.
