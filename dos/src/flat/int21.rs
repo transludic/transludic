@@ -940,9 +940,12 @@ fn resize_break(ctx: &mut Context, pages: u32) {
         Some(end) if end <= limit => {
             // set_floor also gives the heap back on a shrink; an image reaching past the
             // heap's first block needs nothing reserved.
+            let from = st.heap.floor();
             let floored = st.heap.set_floor(end) || end <= st.prog_top;
             drop(st);
             if floored {
+                // Pages of a freed 0501h block may hold code again (nothing if the break shrank).
+                runtime::interp_api::add_code_range(from, end, false);
                 runtime::note_guest_top(end);
                 ok(ctx);
             } else {

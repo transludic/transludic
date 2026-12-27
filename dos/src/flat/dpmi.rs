@@ -278,6 +278,11 @@ impl Arena {
         self.used.first().map_or(self.end, |&(a, _)| a)
     }
 
+    /// Where blocks begin: the program's break, once it is in the range.
+    pub fn floor(&self) -> u32 {
+        self.start
+    }
+
     /// Keep blocks at or above `addr` (clamped to the range): the program's break is `addr`.
     /// False, and nothing changed, if a block is below it.
     pub fn set_floor(&mut self, addr: u32) -> bool {

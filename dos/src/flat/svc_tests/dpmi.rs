@@ -682,6 +682,36 @@ fn int31_0500_agrees_with_cmos() {
     });
 }
 
+/// The program's break grown over a freed 0501h block (int 21h 4Ah): code read there runs.
+#[test]
+fn int21_4a_code_in_a_freed_blocks_pages_runs() {
+    run(|| {
+        let mut c = ctx();
+        c.cpu.regs.set_bx(0);
+        c.cpu.regs.set_cx(0x1000);
+        call(&mut c, 0x0501);
+        assert!(!cf(&c));
+        let at = (c.cpu.regs.get_bx() as u32) << 16 | c.cpu.regs.get_cx() as u32;
+        assert_eq!(at, state().heap.base(), "the lowest block");
+        call(&mut c, 0x0502); // (SI:DI is the handle 0501h returned.)
+        assert!(!cf(&c));
+        assert!(!runtime::interp_api::accepts(&c, at), "freed");
+
+        c.set_sreg(0, SEL_DATA);
+        c.cpu.regs.ebx = (at >> 12) + 1;
+        c.cpu.regs.eax = 0x4a00;
+        crate::flat::int21::int21(&mut c);
+        assert!(!cf(&c));
+        // add eax, 0x1234; ret
+        c.memory.bytes[at as usize..][..6].copy_from_slice(&[0x05, 0x34, 0x12, 0, 0, 0xc3]);
+        c.cpu.regs.esp = 0x5_0000;
+        c.memory.write::<u32>(0x5_0000, 0xdead_beef);
+        c.cpu.regs.eax = 1;
+        assert_eq!(c.dispatch(at), 0xdead_beef);
+        assert_eq!(c.cpu.regs.eax, 0x1235);
+    });
+}
+
 /// 0501h allocations are registered as plausible interpreter code ranges so dynamically loaded
 /// drivers/overlays execute in the interpreter instead of panicking with `unknown addr`; 0503h
 /// updates the range on grow/shrink/move and 0502h unregisters it on free (issue #3136).
