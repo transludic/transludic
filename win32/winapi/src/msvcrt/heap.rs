@@ -4,7 +4,7 @@
 
 use runtime::Context;
 
-use crate::kernel32;
+use crate::{Uptr, kernel32};
 
 /// Allocate `size` bytes, 16-byte aligned; 0 (errno ENOMEM) if the heap can't.
 pub(super) fn alloc(ctx: &mut Context, size: u32) -> u32 {
@@ -33,6 +33,69 @@ pub(super) fn release(ctx: &mut Context, p: u32) {
         let raw = ctx.memory.read::<u32>(p - 8);
         kernel32::lock().process_heap.free(&mut ctx.memory, raw);
     }
+}
+
+/// `alloc` with an alignment of the program's choosing (a power of two, 16 at least), in the
+/// same kind of block, so that `release` and `size_of` serve it too.
+fn alloc_aligned(ctx: &mut Context, size: u64, alignment: u64) -> u32 {
+    if !alignment.is_power_of_two() {
+        super::set_errno(ctx, super::EINVAL);
+        return 0;
+    }
+    let alignment = alignment.max(16);
+    // Room for the 8-byte header and for moving up to the next boundary.
+    let total = size
+        .checked_add(alignment)
+        .and_then(|n| n.checked_add(8))
+        .and_then(|n| u32::try_from(n).ok());
+    let raw = total.and_then(|total| {
+        kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, total)
+    });
+    let Some(raw) = raw else {
+        super::set_errno(ctx, super::ENOMEM);
+        return 0;
+    };
+    // (Both fit 32 bits, as their sum does.)
+    let (size, mask) = (size as u32, (alignment as u32).wrapping_sub(1));
+    let p = raw.wrapping_add(8).wrapping_add(mask) & !mask;
+    ctx.memory.write::<u32>(p.wrapping_sub(8), raw);
+    ctx.memory.write::<u32>(p.wrapping_sub(4), size);
+    p
+}
+
+/// Microsoft's _aligned_malloc: EINVAL and NULL unless `alignment` is a power of two.
+#[win32_derive::dllexport(cdecl)]
+pub fn _aligned_malloc(ctx: &mut Context, size: Uptr, alignment: Uptr) -> u32 {
+    alloc_aligned(ctx, size.0, alignment.0)
+}
+
+#[win32_derive::dllexport(cdecl)]
+pub fn _aligned_free(ctx: &mut Context, p: u32) {
+    release(ctx, p);
+}
+
+/// _aligned_realloc: NULL allocates, size 0 frees; a failure leaves the block as it was.
+#[win32_derive::dllexport(cdecl)]
+pub fn _aligned_realloc(ctx: &mut Context, p: u32, size: Uptr, alignment: Uptr) -> u32 {
+    if p == 0 {
+        return alloc_aligned(ctx, size.0, alignment.0);
+    }
+    if size.0 == 0 {
+        release(ctx, p);
+        return 0;
+    }
+    let old = size_of(ctx, p);
+    let q = alloc_aligned(ctx, size.0, alignment.0);
+    if q != 0 {
+        let n = u64::from(old).min(size.0) as u32 as usize;
+        if !crate::guest::copy(&mut ctx.memory, q, p, n) {
+            log::error!("_aligned_realloc: block {p:#x}+{n:#x} isn't guest memory");
+        }
+        release(ctx, p);
+    }
+    q
 }
 
 #[win32_derive::dllexport(cdecl)]
