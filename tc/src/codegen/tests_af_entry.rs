@@ -389,3 +389,100 @@ fn g11_g12_af_kills_af() {
         "int 21h without an AF reader must not mark AF live"
     );
 }
+
+/// Functions called through a table: a caller that reads AF after the call makes each of them
+/// return it, a target that begins with `aaa` (AF undefined there) doesn't fail the build, and
+/// AF alone doesn't make the call one that stops when its target returns no flags.
+#[test]
+fn af_and_calls_through_a_table() {
+    let caller = |last: u8| vec![0xffu8, 0x14, 0x85, 0x00, 0x70, 0x00, 0x00, last, 0xc3];
+    // (what follows the call, the targets' first instruction, af_modes `ret` has the targets)
+    for (name, last, first, returns_af) in [
+        ("call [t+eax*4]; lahf", 0x9fu8, &[0x00u8, 0xd8][..], true),
+        ("call [t+eax*4]; aaa", 0x37, &[0x00, 0xd8], true),
+        ("call [t+eax*4]; nop, targets aaa", 0x90, &[0x37], false),
+    ] {
+        let target = [first, &[0xc3]].concat();
+        let funcs_code = [
+            (0x6000u32, caller(last)),
+            (0x6010, target.clone()),
+            (0x6020, target),
+        ];
+        let mut state = State {
+            module: Module::Windows(WindowsModule {
+                bits: 32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        state.mem.reserve("code".into(), 0x6000, 0x1000);
+        let mut blocks = HashMap::new();
+        let mut funcs = Vec::new();
+        let mut owner = BTreeMap::new();
+        for (pc, bytes) in &funcs_code {
+            let pc = *pc;
+            state.mem.write_bytes(pc, bytes);
+            let instrs = iced_x86::Decoder::with_ip(32, bytes, pc as u64, 0)
+                .into_iter()
+                .map(|iced| Instr {
+                    ip: state.module.local_addr(iced.ip32()),
+                    iced,
+                    hint: None,
+                })
+                .collect();
+            blocks.insert(
+                pc,
+                Block {
+                    name: None,
+                    ty: BlockType::Instrs(instrs),
+                },
+            );
+            owner.insert(pc, pc);
+            funcs.push(Func {
+                entry: pc,
+                blocks: BTreeSet::from([pc]),
+            });
+        }
+        let part = Partition {
+            jump_targets: HashMap::from([(0x6000, vec![0x6010, 0x6020])]),
+            incomplete_jumps: Default::default(),
+            emitted_blocks: blocks.len(),
+            funcs,
+            owner,
+            split: HashMap::new(),
+        };
+        let (_, af_ret) =
+            super::func::af_modes(&part, &blocks, &Default::default(), &Default::default());
+        for t in [0x6010, 0x6020] {
+            assert_eq!(af_ret.contains(&t), returns_af, "{name}: {t:#x}");
+        }
+        // `lahf` reads the other flags too: only the AF-only cases say anything here.
+        if last == 0x9f {
+            continue;
+        }
+        let super::flaglive::CallFlags::Readers { entry, ret } =
+            super::func::flag_modes(&part, &blocks, &Default::default())
+        else {
+            unreachable!("expected CallFlags::Readers");
+        };
+        let mut cg = CodeGen::new(&state, false, false, false);
+        cg.ir_call_flags = Some((entry, ret));
+        let mut ir = Ir::default();
+        for f in &part.funcs {
+            ir.regions
+                .push(cg.try_ir(f, &part, &blocks).expect("lowered"));
+        }
+        let marks = callflags::marks(
+            &ir,
+            &part,
+            &blocks,
+            &[],
+            &[],
+            &HashMap::new(),
+            cg.ir_call_flags.as_ref(),
+            &Default::default(),
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(marks.pointer_flag_calls.is_empty(), "{name}");
+    }
+}

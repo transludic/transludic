@@ -308,7 +308,16 @@ impl Analysis for AfLive<'_> {
                         Some(t) => {
                             self.consumed.insert(t);
                         }
-                        None => self.consumed_indirect = true,
+                        None => {
+                            // A call through a table: its functions are known (FlagLive does the
+                            // same).
+                            if i.hint.is_none()
+                                && let Some(ts) = cfg.jump_targets.get(&i.ip.to_addr())
+                            {
+                                self.consumed.extend(ts.iter().copied());
+                            }
+                            self.consumed_indirect = true;
+                        }
                     }
                 }
                 *s = super::func::near_target(x).is_some_and(|t| self.entry.contains(&t));

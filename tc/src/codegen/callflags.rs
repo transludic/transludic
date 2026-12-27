@@ -568,7 +568,7 @@ impl<'a> Reads<'a> {
                 continue;
             };
             if lowered(&owner) && !self.part.split.contains_key(&owner) {
-                let bits = self.entry.get(&t).copied().unwrap_or_default().read;
+                let bits = self.entry.get(&t).copied().unwrap_or_default().read & !RflagsBits::AF;
                 if bits != 0 {
                     found.insert((
                         owner,
@@ -707,7 +707,8 @@ impl<'a> Reads<'a> {
             let own = self.after(f.entry);
             for code in f.blocks.iter().filter_map(|b| self.code(*b)) {
                 self.walk(code, &mut |i, callee, then| {
-                    let bits = then.read | then.pass & own;
+                    // AF alone is no reason to stop, as in `report`.
+                    let bits = (then.read | then.pass & own) & !RflagsBits::AF;
                     if bits == 0 {
                         return;
                     }
