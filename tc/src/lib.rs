@@ -698,14 +698,15 @@ impl State {
             Module::DOS(m) => {
                 if m.is_com {
                     // A .COM program starts with CS = SS = PSP and 0x0000 at SS:FFFE, so a
-                    // plain `ret` returns to PSP:0000 (where DOS puts `int 20h`). Use the
-                    // absolute crate path `::dos::exit` because generated.rs has `use runtime::*`,
+                    // plain `ret` returns to PSP:0000 (where DOS puts `int 20h`). Route it to
+                    // `::dos::com_exit` (which calls `flat::exit(0)`, matching `int 20h`; H549),
+                    // using the absolute crate path because generated.rs has `use runtime::*`,
                     // which brings `runtime::dos` into scope.
                     let psp_zero = runtime::segofs(m.psp_segment, 0);
                     self.addr_info.insert(
                         psp_zero,
                         AddrInfo {
-                            name: "::dos::exit".into(),
+                            name: "::dos::com_exit".into(),
                             is_extern: true,
                         },
                     );

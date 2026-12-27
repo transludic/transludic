@@ -271,22 +271,66 @@ fn coverage_win32_map_and_ir_symbols() {
         }
         assert!(saw_ll > 0 && saw_x86 > 0 && saw_arm > 0);
         if mode.is_counts() {
-            // 0x401000 has 4 two-instr blocks (0x401000, 0x401004, 0x401008, 0x40101a) and
-            // 5 one-instr blocks (0x401010, 0x401015, 0x40101d, 0x401020, 0x401026).
-            let main_ll = ir_files
-                .get("t_401000.ll")
-                .or_else(|| {
-                    ir_files
-                        .iter()
-                        .find(|(k, _)| k.ends_with(".ll"))
-                        .map(|(_, v)| v)
+            // H551: verify the exact `(block_idx -> tick)` instruction count emitted for every
+            // one of the 19 blocks in `rich_win32_state()`, checking every `getelementptr` +
+            // `tcir_cov_tick` pair across all portable `.ll` files (internal leaves may repeat
+            // a callee's blocks with the same tick).
+            let expected_ticks: [u32; 19] = [
+                2, // 0:  0x401000 (test eax, eax; jz)
+                2, // 1:  0x401004 (add eax, 1; nop)
+                2, // 2:  0x401008 (add eax, 2; jmp)
+                1, // 3:  0x401010 (call 0x401060)
+                1, // 4:  0x401015 (mov ecx, 3)
+                2, // 5:  0x40101a (dec ecx; jnz)
+                1, // 6:  0x40101d (jmp 0x401020)
+                1, // 7:  0x401020 (call [0x402000])
+                1, // 8:  0x401026 (ret)
+                2, // 9:  0x401060 (add eax, 5; ret)
+                1, // 10: 0x401070 (jmp 0x401060)
+                1, // 11: 0x401080 (call eax)
+                2, // 12: 0x401082 (test ecx, ecx; jz)
+                1, // 13: 0x401086 (jmp [table])
+                2, // 14: 0x401090 (test edx, edx; jz)
+                1, // 15: 0x401094 (jmp edx)
+                1, // 16: 0x4010a0 (ud2)
+                2, // 17: 0x4010b0 (mov eax, 1; ret)
+                2, // 18: 0x4010b8 (mov eax, 2; ret)
+            ];
+            let gep_pat = format!(" = getelementptr i8, ptr @{sym}, i64 ");
+            let mut seen: std::collections::BTreeMap<usize, u32> =
+                std::collections::BTreeMap::new();
+            for (fname, content) in &ir_files {
+                if !fname.ends_with(".ll") {
+                    continue;
+                }
+                let lines: Vec<&str> = content.lines().collect();
+                for (i, line) in lines.iter().enumerate() {
+                    if let Some((_, rest)) = line.split_once(&gep_pat) {
+                        let idx: usize = rest.trim().parse().expect("cov block idx");
+                        let tick_line = lines.get(i + 6).expect("cov tick line");
+                        let tick: u32 = tick_line
+                            .trim()
+                            .strip_prefix("call void @tcir_cov_tick(i64 ")
+                            .and_then(|s| s.strip_suffix(')'))
+                            .expect("tcir_cov_tick call")
+                            .parse()
+                            .expect("cov tick count");
+                        if let Some(&prev) = seen.get(&idx) {
+                            assert_eq!(prev, tick, "block {idx} tick mismatch across bodies");
+                        }
+                        seen.insert(idx, tick);
+                    }
+                }
+            }
+            let got: Vec<u32> = (0..expected_ticks.len())
+                .map(|i| {
+                    *seen
+                        .get(&i)
+                        .unwrap_or_else(|| panic!("missing cov block {i}"))
                 })
-                .expect("portable .ll");
-            assert!(
-                main_ll.contains("call void @tcir_cov_tick(i64 2)")
-                    && main_ll.contains("call void @tcir_cov_tick(i64 1)"),
-                "expected exact 1- and 2-instruction cov_tick charges:\n{main_ll}"
-            );
+                .collect();
+            assert_eq!(got, expected_ticks);
+            assert_eq!(seen.len(), expected_ticks.len());
         }
     }
 }

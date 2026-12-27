@@ -710,18 +710,18 @@ const MISSING_FROM_FRONT_LONG: &[(Mnemonic, &str)] = {
         (Lfence, "memory fence not yet lowered (ticket 3485)"),
         (
             Lfs,
-            "far pointer segment load not applicable to 64-bit WinPE",
+            "segment load not yet lowered in front_long (ticket 3485)",
         ),
         (
             Lgs,
-            "far pointer segment load not applicable to 64-bit WinPE",
+            "segment load not yet lowered in front_long (ticket 3485)",
         ),
         (Loop, "loop instruction not yet lowered (ticket 3485)"),
         (Loope, "loop instruction not yet lowered (ticket 3485)"),
         (Loopne, "loop instruction not yet lowered (ticket 3485)"),
         (
             Lss,
-            "far pointer segment load not applicable to 64-bit WinPE",
+            "segment load not yet lowered in front_long (ticket 3485)",
         ),
         (
             Maskmovdqu,
@@ -778,7 +778,7 @@ const MISSING_FROM_FRONT_LONG: &[(Mnemonic, &str)] = {
         (Shrd, "double-precision shift not yet lowered (ticket 3485)"),
         (
             Smsw,
-            "system/machine status word not applicable to 64-bit WinPE",
+            "machine status word not yet lowered in front_long (ticket 3485)",
         ),
         (Sti, "privileged/real-mode DOS only"),
         (Tzcnt, "BMI1/rep bsf not yet lowered (ticket 3485)"),

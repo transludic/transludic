@@ -763,7 +763,7 @@ regs.esp = {stack_pointer:#x};
                     .collect();
                 list.sort();
                 bail!(
-                    "tc IR: strict IR mode rejected whole-module blocker ({why})\n  non-IR functions: {}",
+                    "tc IR: whole-module blocker ({why})\n  non-IR functions: {}",
                     list.join(" ")
                 );
             }

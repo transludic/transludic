@@ -451,7 +451,10 @@ impl CodeGen<'_> {
             .map(|(&addr, b)| (addr, b.name()))
             .collect();
         extern_blocks.sort_by_key(|&(a, _)| a);
-        if extern_blocks.iter().any(|(_, name)| name != "::dos::exit") {
+        if extern_blocks
+            .iter()
+            .any(|(_, name)| name != "::dos::com_exit")
+        {
             bail!("--extern blocks are not supported in real-mode IR");
         }
         let blockers = tcir::IrBlockers {
