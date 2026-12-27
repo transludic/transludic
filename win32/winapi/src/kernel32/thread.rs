@@ -340,7 +340,7 @@ impl kernel32::State {
                 // code before its count is 0.
                 crate::gil::wait_until(
                     None,
-                    || match kernel32::lock().objects.get(handle) {
+                    || match kernel32::lock().objects.object(handle) {
                         Some(Object::Thread(t)) if t.suspend.get() > 0 => None,
                         _ => Some(()),
                     },
@@ -1433,7 +1433,7 @@ pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
         crate::gil::hold_suspended();
         // Not held (the program has no other thread): it runs on although suspended, and stops
         // at its next loop head or winapi call.
-        if let Some(Object::Thread(t)) = kernel32::lock().objects.get_mut(hThread)
+        if let Some(Object::Thread(t)) = kernel32::lock().objects.object_mut(key)
             && t.id == ctx.thread_id
             && t.suspend.get() > 0
         {

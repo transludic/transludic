@@ -263,10 +263,16 @@ impl<V> Handles<V> {
         let handle = if self.step == 1 {
             self.reserve()
         } else {
+            // Round the aliases' range again after its last value, past those still open.
             loop {
                 let handle = HANDLE(self.next_alias);
-                self.next_alias = self.next_alias.wrapping_add(self.step);
-                if self.never.is_empty() || !self.never.contains(&handle) {
+                let next = self.next_alias.wrapping_add(self.step);
+                self.next_alias = if next.wrapping_sub(ALIASES_FROM) < ALIASES_SPAN {
+                    next
+                } else {
+                    ALIASES_FROM
+                };
+                if !self.knows(handle) && !self.never.contains(&handle) {
                     break handle;
                 }
             }

@@ -628,7 +628,7 @@ mod tests {
                             Sleep(ctx, 1);
                         }
                         assert!(CloseHandle(ctx, port));
-                        assert!(lock().objects.get(port).is_some(), "held by the wait");
+                        assert!(lock().objects.object(port).is_some(), "held by the wait");
                     });
                 // Wait for the closer alongside the port. The wait must hold its reference
                 // until after CloseHandle, even if the closer takes a long time to run.
@@ -636,7 +636,7 @@ mod tests {
                     super::super::event::wait_handles(&mut ctx, &[port, closer], false, INFINITE),
                     1
                 );
-                assert!(lock().objects.get(port).is_none());
+                assert!(lock().objects.object(port).is_none());
 
                 let (ok, err, _, _, ov) = get(&mut ctx, port, 0);
                 assert!(!ok);

@@ -249,7 +249,10 @@ fn register_wait(
         // guest may close), held until the thread ends: closing the guest's handle meanwhile
         // doesn't end the object under the wait. Wine: dlls/ntdll/threadpool.c
         // TpSetWait -> NtDuplicateObject(DUPLICATE_SAME_ACCESS) of the wait's handle (issue 1989).
-        let own = lock().objects.resolve(hObject);
+        // (By its key: for a console handle, the key of the input event behind it.)
+        let own = super::event::keys_for_wait(&[hObject])
+            .and_then(|keys| keys.first().copied())
+            .unwrap_or(hObject);
         super::add_ref(own);
         (Some(own), dwMilliseconds)
     } else if lock().objects.get(hObject).is_some()
@@ -286,7 +289,7 @@ fn register_wait(
             }
             _ => {
                 crate::guest::bad_pointer("RegisterWaitForSingleObject", out);
-                super::event::release(cancel);
+                super::event::close(cancel);
                 set_last_error(998); // ERROR_NOACCESS
                 return HANDLE::null();
             }
@@ -394,7 +397,7 @@ fn register_wait(
             write_ptr(ctx, out, old);
         }
         super::event::release(cancel);
-        super::event::release(cancel);
+        super::event::close(cancel);
         if let Some(o) = object {
             super::event::release(o);
         }
@@ -464,7 +467,7 @@ fn unregister(ctx: &mut Context, WaitHandle: u32, completion: u32) -> bool {
     // (The thread's own reference keeps the event while it runs.)
     super::SetEvent(ctx, wait.cancel);
     let busy = !own_thread && was_running;
-    super::event::release(wait.cancel);
+    super::event::close(wait.cancel);
     if busy {
         set_last_error(ERROR_IO_PENDING);
         return false;

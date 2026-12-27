@@ -2964,7 +2964,8 @@ mod wait_ref_tests {
     }
 
     /// Issue 0670 as msvcrt's _beginthread meets it: another thread closes the waited handle
-    /// (as _endthread does) and then signals the object, all during a wait. The waiter's own
+    /// (as _endthread does) and then signals the object through a duplicate, which it closes
+    /// too, all during a wait. The waiter's own
     /// reference keeps the object, so the wait sees the signal (WAIT_OBJECT_0); without it the
     /// object would be gone and the wait would fail (Wine 12: msvcrt_batch7's "wait on running
     /// _beginthread handle=0").
@@ -2982,6 +2983,18 @@ mod wait_ref_tests {
                     false,
                     crate::Ptr::new(0),
                 );
+                let me = u32::MAX; // GetCurrentProcess()
+                assert!(crate::kernel32::DuplicateHandle(
+                    &mut ctx,
+                    me,
+                    h.to_raw(),
+                    me,
+                    0x2000,
+                    0,
+                    false,
+                    2 // DUPLICATE_SAME_ACCESS
+                ));
+                let dup = HANDLE::from_raw(ctx.memory.read::<u32>(0x2000));
                 let tid = ctx.thread_id;
                 let (_t, _) = lock().create_thread(&mut ctx, "closer".into(), false, move |ctx| {
                     // Not before the other thread waits: it may start first.
@@ -2989,11 +3002,12 @@ mod wait_ref_tests {
                         crate::kernel32::Sleep(ctx, 1);
                     }
                     assert!(crate::kernel32::CloseHandle(ctx, h));
-                    assert!(SetEvent(ctx, h), "the waiter's reference keeps the event");
+                    assert!(SetEvent(ctx, dup));
+                    assert!(crate::kernel32::CloseHandle(ctx, dup));
                 });
                 assert_eq!(WaitForSingleObject(&mut ctx, h, INFINITE), WAIT_OBJECT_0);
                 // The waiter's reference was the last: the event is gone now.
-                assert!(lock().objects.get(h).is_none());
+                assert!(lock().objects.object(h).is_none());
             },
         );
     }

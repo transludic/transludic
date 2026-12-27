@@ -428,7 +428,7 @@ fn wait_until(ctx: &mut Context, mut done: impl FnMut() -> bool) {
 /// UnregisterWait drops the registration's reference to the cancel event. The
 /// worker drops the last one after its last callback (waitreg.rs).
 fn wait_for_worker_exit(ctx: &mut Context, w: HANDLE) {
-    wait_until(ctx, || super::lock().objects.get(w).is_none());
+    wait_until(ctx, || super::lock().objects.object(w).is_none());
 }
 
 // Wine: ntdll/tests/threadpool.c RtlDeregisterWaitEx: before the wait is satisfied, with

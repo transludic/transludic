@@ -84,7 +84,7 @@ fn write(ctx: &mut Context, h: HANDLE, data: [u8; 6]) -> u32 {
 }
 
 fn valid(ctx: &mut Context, h: HANDLE) -> bool {
-    GetHandleInformation(ctx, h, OUT + 0x10)
+    GetHandleInformation(ctx, h.to_raw(), OUT + 0x10)
 }
 
 /// The recording's dup_row: three values, each closed on its own.
@@ -132,6 +132,50 @@ fn every_object_gets_a_handle_of_its_own() {
             assert!(!path.exists(), "deleted with its last handle");
             let p = dup(ctx, HANDLE::from_raw(ME));
             row(ctx, "process", p);
+        },
+    );
+}
+
+/// A context whose memory can hold a new thread's stack.
+fn thread_context() -> Context {
+    let ctx = crate::test_util::context_with(0x800_0000);
+    init_state(0x40_0000, 0..0);
+    {
+        let mut m = mappings();
+        m.set_limit(0x800_0000);
+        assert!(m.reserve_at("null".into(), 0, 0x10000));
+        assert!(m.reserve_at("heap".into(), 0x20_0000, 0x4_0000));
+    }
+    lock().process_heap = crate::heap::Heap::new(0x20_0000, 0x4_0000);
+    ctx
+}
+
+/// Row "dup thread". A thread created suspended stays so when its first handle is closed, and
+/// is resumed through a duplicate.
+#[test]
+fn a_thread_gets_a_handle_of_its_own_too() {
+    in_own_process(
+        concat!(module_path!(), "::a_thread_gets_a_handle_of_its_own_too"),
+        || {
+            use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+            let mut ctx = thread_context();
+            let ctx = &mut ctx;
+            let (t, _) = lock().create_thread(ctx, "row".into(), false, |_| {});
+            row(ctx, "thread", t);
+
+            let ran = std::sync::Arc::new(AtomicBool::new(false));
+            let seen = ran.clone();
+            let (t, _) = lock().create_thread(ctx, "suspended".into(), true, move |_| {
+                seen.store(true, SeqCst)
+            });
+            let d = dup(ctx, t);
+            assert!(CloseHandle(ctx, t));
+            Sleep(ctx, 20);
+            assert!(!ran.load(SeqCst), "it started while suspended");
+            assert_eq!(ResumeThread(ctx, d), 1);
+            assert_eq!(WaitForSingleObject(ctx, d, 0xffff_ffff), 0);
+            assert!(ran.load(SeqCst));
+            assert!(CloseHandle(ctx, d));
         },
     );
 }
