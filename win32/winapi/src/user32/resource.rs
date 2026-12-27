@@ -1,8 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// is_dib_monochrome follows Wine's dlls/user32/cursoricon.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/user32/cursoricon.c:
+//   Copyright 1995 Alexandre Julliard
+//   Copyright 1996 Martin Von Loewis
+//   Copyright 1997 Alex Korobka
+//   Copyright 1998 Turchanov Sergey
+//   Copyright 2007 Henri Verbeet
+//   Copyright 2009 Vincent Povirk for CodeWeavers
+//   Copyright 2016 Dmitry Timoshkov
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::*;
 
 use super::*;
-use crate::{Ptr, gdi32, handle::HANDLE, kernel32, stub};
+use crate::{Ptr, gdi32, handle::HANDLE, kernel32};
 
 fn standin_name(ctx: &Context, addr: u32, wide: bool) -> Option<super::cursoricon::StandInName> {
     let parsed = if wide {
@@ -17,7 +31,7 @@ fn standin_name(ctx: &Context, addr: u32, wide: bool) -> Option<super::cursorico
 }
 
 // Wine: dlls/user32/cursoricon.c LoadCursorA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadCursorA(ctx: &mut Context, hInstance: HINSTANCE, lpCursorName: Ptr<u8>) -> HCURSOR {
     // Cursors and icons aren't drawn; a stable non-null handle per (module, type, name, size)
     // is enough, and we record its resource origin so CopyImage can resolve the PE resource.
@@ -32,7 +46,7 @@ pub fn LoadCursorA(ctx: &mut Context, hInstance: HINSTANCE, lpCursorName: Ptr<u8
 }
 
 // Wine: dlls/user32/cursoricon.c LoadIconA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadIconA(ctx: &mut Context, hInstance: HINSTANCE, lpIconName: Ptr<u8>) -> HICON {
     // Cursors and icons aren't drawn; a stable non-null handle per (module, type, name, size)
     // is enough, and we record its resource origin so CopyImage can resolve the PE resource.
@@ -104,7 +118,7 @@ impl ResName {
 /// any other type, as Wine's.
 // Wine: dlls/user32/cursoricon.c LoadImageA, LoadImageW (IMAGE_BITMAP -> BITMAP_Load,
 // IMAGE_ICON/IMAGE_CURSOR -> CURSORICON_Load, others 0)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadImageA(
     ctx: &mut Context,
     hInst: HINSTANCE,
@@ -214,7 +228,7 @@ fn load_image(
     };
     // A resource that isn't a DIB Wine would take: NULL (Wine: user32 cursoricon.c
     // BITMAP_Load, bitmap_info_size failing).
-    let Some((mut bitmap, pixels)) = gdi32::Bitmap::parse(buf) else {
+    let Some((bitmap, pixels)) = gdi32::Bitmap::parse(buf) else {
         log::warn!("LoadImage({hInst:#x}, {name_addr:#x}): not a bitmap we can read");
         return HANDLE::null();
     };
@@ -222,8 +236,148 @@ fn load_image(
         // BITMAP_Load stretches to the asked size; this one stays as the resource has it.
         crate::faked::faked!("user32", "LoadImage: bitmap not stretched to cx/cy");
     }
-    bitmap.pixels = unsafe { pixels.as_ptr().offset_from_unsigned(ctx.memory.as_ptr()) } as u32;
-    gdi32::lock().new_bitmap_handle(bitmap).0
+    let pixels = pixels.to_vec();
+    create_loaded_bitmap(ctx, bitmap, &pixels, fuLoad & LR_CREATEDIBSECTION != 0)
+}
+
+/// Wine: dlls/user32/cursoricon.c is_dib_monochrome: 1-bpp with [black, white] colour table.
+// provenance: wine-port dlls/user32/cursoricon.c is_dib_monochrome (LGPL-2.1-or-later)
+fn is_dib_monochrome(bitmap: &gdi32::Bitmap) -> bool {
+    bitmap.bit_count == 1
+        && bitmap.palette.len() >= 2
+        && bitmap.palette.first().map(|c| c.to_rgb()) == Some([0, 0, 0])
+        && bitmap.palette.get(1).map(|c| c.to_rgb()) == Some([0xff, 0xff, 0xff])
+}
+
+/// Creates a GDI bitmap from a parsed DIB and its pixel bytes, matching Wine's BITMAP_Load:
+/// - `LR_CREATEDIBSECTION`: a real DIB section in the source's format with page-aligned bits;
+/// - monochrome 1-bpp ([black, white] table): a 1-bpp DDB;
+/// - any other colour depth (4, 8, 16, 24, 32 bpp or non-BW 1-bpp): a 32-bpp display-compatible
+///   DDB so SelectObject accepts it on 32-bpp and 8-bpp displays.
+// Wine: dlls/user32/cursoricon.c BITMAP_Load
+fn create_loaded_bitmap(
+    ctx: &mut Context,
+    mut bitmap: gdi32::Bitmap,
+    pixels: &[u8],
+    dib_section: bool,
+) -> HANDLE {
+    if dib_section {
+        const MEM_COMMIT_RESERVE: u32 = 0x3000;
+        const PAGE_READWRITE: u32 = 4;
+        let alloc_len = bitmap.pixels_len().max(pixels.len()).max(4);
+        let Ok(alloc_u32) = u32::try_from(alloc_len) else {
+            return HANDLE::null();
+        };
+        let at = kernel32::VirtualAlloc(
+            ctx,
+            crate::Ptr::new(0),
+            alloc_u32,
+            MEM_COMMIT_RESERVE,
+            PAGE_READWRITE,
+        );
+        if at == 0 {
+            return HANDLE::null();
+        }
+        let copy_len = pixels.len().min(alloc_len);
+        if let Some(src) = pixels.get(..copy_len) {
+            crate::guest::write_bytes(&mut ctx.memory, at, src);
+        }
+        bitmap.pixels = at;
+        bitmap.dib = true;
+        return gdi32::lock().new_bitmap_handle(bitmap).0;
+    }
+
+    let (w, h) = (bitmap.width, bitmap.height);
+    if is_dib_monochrome(&bitmap) {
+        let hbm = gdi32::new_bitmap_of(ctx, w, h, 1);
+        if hbm.is_null() {
+            return HANDLE::null();
+        }
+        let (dst_pixels, dst_stride) = match gdi32::lock().objects.get(hbm) {
+            Some(gdi32::Object::Bitmap(b)) => (b.pixels, b.stride()),
+            _ => return HANDLE::null(),
+        };
+        let src_stride = usize::try_from(bitmap.stride()).unwrap_or(0);
+        let dst_stride_usize = usize::try_from(dst_stride).unwrap_or(0);
+        let row_copy = src_stride.min(dst_stride_usize);
+        for y in 0..h {
+            let stored_y = if bitmap.is_bottom_up {
+                h.saturating_sub(1).saturating_sub(y)
+            } else {
+                y
+            };
+            let src_off = usize::try_from(stored_y)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(src_stride);
+            let dst_at = u64::from(dst_pixels)
+                .saturating_add(u64::from(y).saturating_mul(u64::from(dst_stride)));
+            if let (Some(row), Ok(at)) = (
+                pixels.get(src_off..src_off.saturating_add(row_copy)),
+                u32::try_from(dst_at),
+            ) {
+                crate::guest::write_bytes(&mut ctx.memory, at, row);
+            }
+        }
+        return hbm;
+    }
+
+    let hbm = gdi32::new_bitmap(ctx, w, h);
+    if hbm.is_null() {
+        return HANDLE::null();
+    }
+    let (dst_pixels, dst_stride) = match gdi32::lock().objects.get(hbm) {
+        Some(gdi32::Object::Bitmap(b)) => (b.pixels, b.stride()),
+        _ => return HANDLE::null(),
+    };
+    let Ok(w_usize) = usize::try_from(w) else {
+        gdi32::DeleteObject(ctx, hbm);
+        return HANDLE::null();
+    };
+    let Some(row_bytes) = w_usize.checked_mul(4) else {
+        gdi32::DeleteObject(ctx, hbm);
+        return HANDLE::null();
+    };
+    let mut rgba = vec![0u8; row_bytes];
+    let mut bgrx = vec![0u8; row_bytes];
+    let src_stride = usize::try_from(bitmap.stride()).unwrap_or(0);
+    // Wine: dibdrv/dc.c init_dib_info + primitives.c convert_to_8888: 32bpp BI_RGB and
+    // BI_BITFIELDS with standard 8888 masks (0x00ff0000/0x0000ff00/0x000000ff) copy all
+    // 4 bytes per pixel as-is, preserving alpha on V4/V5 bitmaps.
+    let raw32 = bitmap.bit_count == 32
+        && bitmap.bgrx
+        && (!bitmap.bitfields || bitmap.masks == [0x00ff_0000, 0x0000_ff00, 0x0000_00ff]);
+    for y in 0..h {
+        let stored_y = if bitmap.is_bottom_up {
+            h.saturating_sub(1).saturating_sub(y)
+        } else {
+            y
+        };
+        let dst_at = u64::from(dst_pixels)
+            .saturating_add(u64::from(y).saturating_mul(u64::from(dst_stride)));
+        let Ok(at) = u32::try_from(dst_at) else {
+            continue;
+        };
+        if raw32 {
+            let src_off = usize::try_from(stored_y)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(src_stride);
+            if let Some(src_row) = pixels.get(src_off..src_off.saturating_add(row_bytes)) {
+                crate::guest::write_bytes(&mut ctx.memory, at, src_row);
+                continue;
+            }
+        }
+        bitmap.read_pixels(pixels, stored_y, 0, w, &mut rgba);
+        for (s, d) in rgba.chunks_exact(4).zip(bgrx.chunks_exact_mut(4)) {
+            if let ([r, g, b, _], [db, dg, dr, dx]) = (s, d) {
+                *db = *b;
+                *dg = *g;
+                *dr = *r;
+                *dx = 0;
+            }
+        }
+        crate::guest::write_bytes(&mut ctx.memory, at, &bgrx);
+    }
+    hbm
 }
 
 /// LoadImage(IMAGE_BITMAP, LR_LOADFROMFILE): a .bmp file (BITMAPFILEHEADER "BM", then a packed
@@ -285,7 +439,7 @@ fn bitmap_from_file(ctx: &mut Context, name: &str, dib_section: bool) -> HANDLE 
     } else {
         dib.extend_from_slice(after_table);
     }
-    let Some((mut bitmap, pixels)) = gdi32::Bitmap::parse(&dib) else {
+    let Some((bitmap, pixels)) = gdi32::Bitmap::parse(&dib) else {
         return HANDLE::null();
     };
     // (Bits cut short by the file's end, a bfOffBits past it, or a size the header doesn't
@@ -299,41 +453,7 @@ fn bitmap_from_file(ctx: &mut Context, name: &str, dib_section: bool) -> HANDLE 
         );
         return HANDLE::null();
     }
-    let Ok(len) = u32::try_from(pixels.len()) else {
-        return HANDLE::null();
-    };
-    if dib_section {
-        // LR_CREATEDIBSECTION: a DIB section in the file's format (Wine: BITMAP_Load's
-        // CreateDIBSection), its bits page-aligned memory of their own as CreateDIBSection's,
-        // released by DeleteObject; GetObject gives the DIBSECTION and its bmBits.
-        const MEM_COMMIT_RESERVE: u32 = 0x3000;
-        const PAGE_READWRITE: u32 = 4;
-        let at = kernel32::VirtualAlloc(
-            ctx,
-            crate::Ptr::new(0),
-            len.max(4),
-            MEM_COMMIT_RESERVE,
-            PAGE_READWRITE,
-        );
-        if at == 0 {
-            return HANDLE::null();
-        }
-        crate::guest::write_bytes(&mut ctx.memory, at, pixels);
-        bitmap.pixels = at;
-        bitmap.dib = true;
-        return gdi32::lock().new_bitmap_handle(bitmap).0;
-    }
-    let Some(at) = kernel32::lock()
-        .process_heap
-        .try_alloc(&mut ctx.memory, len)
-    else {
-        return HANDLE::null();
-    };
-    crate::guest::write_bytes(&mut ctx.memory, at, pixels);
-    bitmap.pixels = at;
-    let h = gdi32::lock().new_bitmap_handle(bitmap).0;
-    gdi32::note_heap_pixels(h, at); // (freed by DeleteObject)
-    h
+    create_loaded_bitmap(ctx, bitmap, pixels, dib_section)
 }
 
 fn load_bitmap(ctx: &mut Context, hInstance: HINSTANCE, res_name: ResName) -> u32 {
@@ -348,12 +468,12 @@ fn load_bitmap(ctx: &mut Context, hInstance: HINSTANCE, res_name: ResName) -> u3
         return 0;
     };
     // Wine: user32 cursoricon.c BITMAP_Load: a resource it can't read is 0.
-    let Some((mut bitmap, pixels)) = gdi32::Bitmap::parse(buf) else {
+    let Some((bitmap, pixels)) = gdi32::Bitmap::parse(buf) else {
         log::warn!("LoadBitmap({hInstance:#x}): not a bitmap we can read");
         return 0;
     };
-    bitmap.pixels = unsafe { pixels.as_ptr().offset_from_unsigned(ctx.memory.as_ptr()) } as u32;
-    gdi32::lock().new_bitmap_handle(bitmap).0.to_raw()
+    let pixels = pixels.to_vec();
+    create_loaded_bitmap(ctx, bitmap, &pixels, false).to_raw()
 }
 
 /// LoadBitmapA: a bitmap resource of `hInstance` (the exe's or a DLL's of the program: Halo's
@@ -557,7 +677,7 @@ pub type HMENU = u32;
 /// translate yet), or null with the lookup's error (ERROR_RESOURCE_DATA_NOT_FOUND,
 /// ERROR_RESOURCE_TYPE_NOT_FOUND or ERROR_RESOURCE_NAME_NOT_FOUND).
 // Wine: dlls/user32/resource.c LoadAcceleratorsA (LoadAcceleratorsW of the resource).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadAcceleratorsA(ctx: &mut Context, hInstance: HINSTANCE, lpTableName: u32) -> HACCEL {
     let name_s;
     let name = if lpTableName >> 16 == 0 {
@@ -576,17 +696,23 @@ pub fn LoadAcceleratorsA(ctx: &mut Context, hInstance: HINSTANCE, lpTableName: u
     kernel32::find_resource_addr(ctx, hInstance, name, exe::ResourceName::Id(9))
 }
 
-#[win32_derive::dllexport(stub)]
+/// LoadAcceleratorsW: UTF-16 counterpart of LoadAcceleratorsA.
+// Wine: dlls/user32/resource.c LoadAcceleratorsW
+#[win32_derive::dllexport(nolock)]
 pub fn LoadAcceleratorsW(
-    _ctx: &mut Context,
-    _hInstance: HINSTANCE,
-    _lpTableName: Ptr<u16>, /* WSTR */
+    ctx: &mut Context,
+    hInstance: HINSTANCE,
+    lpTableName: Ptr<u16>, /* WSTR */
 ) -> HACCEL {
-    stub!(0)
+    let Some(res_name) = parse_resource_name_w(ctx, lpTableName.addr) else {
+        crate::guest::bad_pointer("LoadAcceleratorsW", lpTableName.addr);
+        return 0;
+    };
+    kernel32::find_resource_addr(ctx, hInstance, res_name.as_ref(), exe::ResourceName::Id(9))
 }
 
 // Wine: dlls/user32/cursoricon.c LoadCursorW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadCursorW(ctx: &mut Context, hInstance: HINSTANCE, lpCursorName: Ptr<u16>) -> HCURSOR {
     // Cursors and icons aren't drawn; a stable non-null handle per (module, type, name, size)
     // is enough, and we record its resource origin so CopyImage can resolve the PE resource.
@@ -601,7 +727,7 @@ pub fn LoadCursorW(ctx: &mut Context, hInstance: HINSTANCE, lpCursorName: Ptr<u1
 }
 
 // Wine: dlls/user32/cursoricon.c LoadIconW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadIconW(ctx: &mut Context, hInstance: HINSTANCE, lpIconName: Ptr<u16>) -> HICON {
     // Cursors and icons aren't drawn; a stable non-null handle per (module, type, name, size)
     // is enough, and we record its resource origin so CopyImage can resolve the PE resource.
@@ -691,7 +817,7 @@ fn string_bytes(ctx: &Context, hInstance: HINSTANCE, uID: u32) -> Option<Vec<u8>
     None
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadStringW(
     ctx: &mut Context,
     hInstance: HINSTANCE,
@@ -752,7 +878,7 @@ pub fn LoadStringW(
 /// LoadStringA: the string from `hInstance`'s string table (the exe's, or a DLL's of the
 /// program: Halo keeps its UI strings in Strings.dll), converted to the ANSI code page (only
 /// Latin-1 is mapped; anything else becomes '?'). 0 if there is no such string.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadStringA(
     ctx: &mut Context,
     hInstance: HINSTANCE,

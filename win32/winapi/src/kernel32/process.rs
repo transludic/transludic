@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// GetThreadSelectorEntry follows Wine's dlls/ntdll/unix/signal_i386.c; the rest is this
+// project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/ntdll/unix/signal_i386.c:
+//   Copyright 1999 Alexandre Julliard
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 use zerocopy::FromBytes;
@@ -269,7 +277,9 @@ impl kernel32::State {
 // MSDN: "A pseudo handle is a special constant, currently (HANDLE)-1, that is interpreted as the current process handle."
 pub const CURRENT_PROCESS_HANDLE: HANDLE = -1i32 as u32;
 
-#[win32_derive::dllexport]
+// Wine: dlls/kernel32/process.c KERNEL32_GetCurrentProcess ((HANDLE)~0).
+// Lock-free in parallel mode (nolock, issue 2011): a constant.
+#[win32_derive::dllexport(nolock)]
 pub fn GetCurrentProcess(_ctx: &mut Context) -> HANDLE {
     CURRENT_PROCESS_HANDLE
 }
@@ -312,6 +322,75 @@ pub fn GetThreadContext(ctx: &mut Context, hThread: HANDLE, lpContext: u32) -> b
         return false;
     }
     crate::unimplemented_call!("kernel32!GetThreadContext", 0u32, hThread, lpContext) != 0
+}
+
+/// Encode an x86 8-byte `LDT_ENTRY` segment descriptor.
+fn encode_ldt_entry(base: u32, limit: u32, seg_type: u8, gran: u8) -> [u8; 8] {
+    let limit_low = (limit & 0xffff) as u16;
+    let base_low = (base & 0xffff) as u16;
+    let base_mid = ((base >> 16) & 0xff) as u8;
+    // Flags1: Type (bits 0..5), Dpl=3 (bits 5..7), Pres=1 (bit 7)
+    let flags1 = (seg_type & 0x1f) | (3 << 5) | (1 << 7);
+    // Flags2: LimitHi (bits 0..4), Sys=0 (bit 4), Reserved_0=0 (bit 5), Default_Big=1 (bit 6), Granularity (bit 7)
+    let flags2 = (((limit >> 16) & 0x0f) as u8) | (1 << 6) | ((gran & 1) << 7);
+    let base_hi = ((base >> 24) & 0xff) as u8;
+    let [ll0, ll1] = limit_low.to_le_bytes();
+    let [bl0, bl1] = base_low.to_le_bytes();
+    [ll0, ll1, bl0, bl1, base_mid, flags1, flags2, base_hi]
+}
+
+/// GetThreadSelectorEntry: fills an 8-byte `LDT_ENTRY` for the standard 32-bit Windows GDT
+/// selectors (null, CS=0x1b, DS/ES/SS=0x23, FS=0x3b -> thread TEB).
+// provenance: wine-port dlls/ntdll/unix/signal_i386.c get_thread_ldt_entry (LGPL-2.1-or-later)
+// Wine: dlls/kernel32/thread.c GetThreadSelectorEntry (dlls/ntdll/unix/signal_i386.c get_thread_ldt_entry)
+#[win32_derive::dllexport]
+pub fn GetThreadSelectorEntry(
+    ctx: &mut Context,
+    hThread: HANDLE,
+    dwSelector: u32,
+    lpSelectorEntry: u32,
+) -> bool {
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    const ERROR_GEN_FAILURE: u32 = 31;
+    const ERROR_NOACCESS: u32 = 998;
+    if dwSelector >> 16 != 0 {
+        kernel32::set_last_error(ERROR_GEN_FAILURE);
+        return false;
+    }
+    let Some((_, teb_addr, _, _, _)) =
+        super::thread::thread_basic_info(ctx, crate::HANDLE::from_raw(hThread))
+    else {
+        kernel32::set_last_error(ERROR_INVALID_HANDLE);
+        return false;
+    };
+    // Only GDT selectors exist (TI bit 2 == 0).
+    let entry = if dwSelector & 4 != 0 {
+        kernel32::set_last_error(ERROR_GEN_FAILURE);
+        return false;
+    } else if dwSelector & !3 == 0 {
+        [0u8; 8]
+    } else if (dwSelector | 3) == 0x1b {
+        encode_ldt_entry(0, 0x000f_ffff, 0x1a, 1)
+    } else if (dwSelector | 3) == 0x23 {
+        encode_ldt_entry(0, 0x000f_ffff, 0x12, 1)
+    } else if (dwSelector | 3) == 0x3b {
+        encode_ldt_entry(teb_addr, 0x0fff, 0x12, 0)
+    } else {
+        kernel32::set_last_error(ERROR_GEN_FAILURE);
+        return false;
+    };
+    if lpSelectorEntry == 0 {
+        kernel32::set_last_error(ERROR_NOACCESS);
+        return false;
+    }
+    let Some(dst) = crate::guest::user_bytes_mut(&mut ctx.memory, lpSelectorEntry, 8) else {
+        kernel32::set_last_error(ERROR_NOACCESS);
+        return false;
+    };
+    for (d, s) in dst.iter_mut().zip(entry.iter()) {
+        *d = *s;
+    }
+    true
 }
 
 /// UTRegister/UTUnRegister and ThunkConnect32: Win95's 32-to-16-bit thunks, through Wine's
@@ -480,7 +559,7 @@ pub fn DuplicateHandle(
     const DUPLICATE_SAME_ACCESS: u32 = 2;
     const CURRENT_THREAD: u32 = 0xffff_fffe;
     let src = hSourceHandle;
-    let (target, counted) = if src == CURRENT_PROCESS_HANDLE {
+    let (target, counted, added_in_lock) = if src == CURRENT_PROCESS_HANDLE {
         // Wine: server/handle.c dup_handle turns GetCurrentProcess() into a real process handle.
         if lpTargetHandle == 0 {
             return true;
@@ -500,9 +579,9 @@ pub fn DuplicateHandle(
         return true;
     } else if src == CURRENT_THREAD {
         // The current thread's own handle (Windows and Wine give a real one).
-        (ctx.thread_handle, true)
+        (ctx.thread_handle, true, false)
     } else if (0xF11E_0001..=0xF11E_0003).contains(&src) {
-        (src, false) // the standard handles: no object, always open
+        (src, false, false) // the standard handles: no object, always open
     } else if let Some(access) = super::selfproc::granted(src) {
         // OpenProcess of this process: a new handle, with the same or the requested access.
         // Wine: server/handle.c DECL_HANDLER(dup_handle) (DUPLICATE_SAME_ACCESS keeps it)
@@ -538,10 +617,13 @@ pub fn DuplicateHandle(
             .objects
             .alias_access(h)
             .and_then(|access| k.objects.alias(h, access));
-        drop(k);
         if let Some(d) = dup {
-            kernel32::add_ref(d);
+            let resolved = k.objects.resolve(d);
+            if let Some(refs) = k.objects.get_mut(resolved).and_then(Object::refs) {
+                *refs += 1;
+            }
         }
+        drop(k);
         dup
     } {
         // DUPLICATE_CLOSE_SOURCE closes the source.
@@ -581,7 +663,7 @@ pub fn DuplicateHandle(
                         "DuplicateHandle without DUPLICATE_SAME_ACCESS: a duplicate of an object other than a mutex, semaphore or waitable timer keeps all access, not dwDesiredAccess"
                     );
                 }
-                if o.refs().is_some() {
+                let is_counted = if let Some(refs) = o.refs() {
                     // A counted object (event, semaphore, thread...): the duplicate is the same
                     // handle value with one more reference (Windows gives a new one).
                     crate::faked::faked!(
@@ -589,32 +671,46 @@ pub fn DuplicateHandle(
                         "kernel32",
                         "DuplicateHandle of an event, semaphore or thread: the duplicate has the source's value (each still needs its own CloseHandle)"
                     );
-                }
-                (src, o.refs().is_some())
+                    // Increment under the same `kernel32::State` lock so a concurrent
+                    // `CloseHandle` cannot destroy the object between lookup and add_ref (H29).
+                    if dwOptions & DUPLICATE_CLOSE_SOURCE == 0 {
+                        *refs += 1;
+                    }
+                    true
+                } else {
+                    if src != CURRENT_PROCESS_HANDLE && !(0xF11E_0001..=0xF11E_0003).contains(&src)
+                    {
+                        crate::faked::faked!(
+                            kind: "differs",
+                            "kernel32",
+                            "DuplicateHandle of a file handle: the duplicate has the source's value (each still needs its own CloseHandle)"
+                        );
+                        // Record the duplicate under the same `kernel32::State` lock that
+                        // `CloseHandle` holds across `take_duplicate` + `close_deferred_with` (H29).
+                        if dwOptions & DUPLICATE_CLOSE_SOURCE == 0 {
+                            super::file::note_duplicate(src);
+                        }
+                    }
+                    false
+                };
+                (src, is_counted, true)
             }
         }
     };
     if lpTargetHandle != 0
         && !crate::guest::write_bytes(&mut ctx.memory, lpTargetHandle, &target.to_le_bytes())
     {
+        if added_in_lock && dwOptions & DUPLICATE_CLOSE_SOURCE == 0 {
+            if counted {
+                kernel32::close(crate::HANDLE::from_raw(target));
+            } else if src != CURRENT_PROCESS_HANDLE && !(0xF11E_0001..=0xF11E_0003).contains(&src) {
+                super::file::take_duplicate(src);
+            }
+        }
         crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
         return false;
     }
-    if !counted && src != CURRENT_PROCESS_HANDLE && !(0xF11E_0001..=0xF11E_0003).contains(&src) {
-        // The duplicate is the same handle value (Windows gives a new one): counted, so the
-        // file stays open until each copy is closed.
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "DuplicateHandle of a file handle: the duplicate has the source's value (each still needs its own CloseHandle)"
-        );
-        if dwOptions & DUPLICATE_CLOSE_SOURCE == 0 {
-            super::file::note_duplicate(src);
-        }
-    }
-    // DUPLICATE_CLOSE_SOURCE: the source's reference becomes the duplicate's, so the count stays
-    // (the same handle). Otherwise both must be closed before the object goes.
-    if dwOptions & DUPLICATE_CLOSE_SOURCE == 0 || src == CURRENT_THREAD {
+    if !added_in_lock && (dwOptions & DUPLICATE_CLOSE_SOURCE == 0 || src == CURRENT_THREAD) {
         kernel32::add_ref(crate::HANDLE::from_raw(target));
     }
     let keep_protect = if target == src {
@@ -663,7 +759,8 @@ fn teb_of(ctx: &Context, fs: u32) -> Option<u32> {
     (peb != 0).then_some(peb)
 }
 
-#[win32_derive::dllexport]
+// Wine: include/winbase.h GetProcessHeap (the PEB's ProcessHeap)
+#[win32_derive::dllexport(nolock)]
 pub fn GetProcessHeap(_ctx: &mut Context) -> HANDLE {
     lock().process_heap.addr
 }

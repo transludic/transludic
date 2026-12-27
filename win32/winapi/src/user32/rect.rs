@@ -3,7 +3,8 @@ use runtime::Context;
 
 use crate::{POINT, Ptr, RECT};
 
-#[win32_derive::dllexport]
+// Wine: dlls/user32/uitools.c OffsetRect
+#[win32_derive::dllexport(nolock)]
 pub fn OffsetRect(ctx: &mut Context, lprc: Ptr<RECT>, dx: i32, dy: i32) -> bool {
     let Some(mut rect) = lprc.read(&ctx.memory) else {
         return false;
@@ -15,7 +16,7 @@ pub fn OffsetRect(ctx: &mut Context, lprc: Ptr<RECT>, dx: i32, dy: i32) -> bool 
     lprc.write(&mut ctx.memory, rect).is_some()
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn PtInRect(ctx: &mut Context, lprc: Ptr<RECT>, x: i32, y: i32) -> bool {
     // Wine: dlls/user32/uitools.c PtInRect: NULL is FALSE; it reads *rect (a bad pointer faults:
     // guest::bad_pointer).
@@ -30,7 +31,7 @@ pub fn PtInRect(ctx: &mut Context, lprc: Ptr<RECT>, x: i32, y: i32) -> bool {
     rect.contains(point)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetRect(
     ctx: &mut Context,
     lprc: Ptr<RECT>,
@@ -57,7 +58,8 @@ pub fn SetRect(
     true
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/user32/uitools.c IntersectRect
+#[win32_derive::dllexport(nolock)]
 pub fn IntersectRect(
     ctx: &mut Context,
     lprcDst: Ptr<RECT>,
@@ -154,4 +156,26 @@ pub fn SubtractRect(
         return false;
     }
     true
+}
+
+/// Wine: dlls/user32/uitools.c InvertRect: inverts the pixels inside `lprc` via PatBlt(DSTINVERT).
+#[win32_derive::dllexport]
+pub fn InvertRect(ctx: &mut Context, hDC: crate::gdi32::HDC, lprc: Ptr<RECT>) -> bool {
+    const DSTINVERT: u32 = 0x0055_0009;
+    if lprc.addr == 0 {
+        return false;
+    }
+    let Some(r) = lprc.read(&ctx.memory) else {
+        crate::guest::bad_pointer("InvertRect", lprc.addr);
+        return false;
+    };
+    crate::gdi32::PatBlt(
+        ctx,
+        hDC,
+        r.left,
+        r.top,
+        r.right.wrapping_sub(r.left),
+        r.bottom.wrapping_sub(r.top),
+        DSTINVERT,
+    )
 }

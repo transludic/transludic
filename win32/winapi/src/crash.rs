@@ -125,25 +125,27 @@ fn guest_state(out: &mut impl Write) -> std::fmt::Result {
     Ok(())
 }
 
-/// Up to 16 return addresses on the guest stack, innermost first, as a JSON array.
+/// Up to 16 return addresses on the guest stack, innermost first, as a JSON array. The scan
+/// ends at the thread's stack base (its TEB's StackBase) when esp is below it: nothing above
+/// is this thread's stack. A normal exit's report has a short stack, and scanning the 64 KiB
+/// above it cost each run some 16,000 lookups (gap EXITRPT).
 fn write_chain(ctx: &Context, out: &mut impl Write) -> std::fmt::Result {
     let r = &ctx.cpu.regs;
     out.write_str("[")?;
     let limit = ctx.memory.bytes.len() as u32;
     let (mut at, mut n) = (r.esp & !3, 0u32);
-    let end = at.saturating_add(STACK_SCAN).min(limit.saturating_sub(4));
+    let mut end = at.saturating_add(STACK_SCAN).min(limit.saturating_sub(4));
+    if r.fs_base != 0 && r.fs_base < limit.saturating_sub(8) {
+        // (fs_base + 4 is inside the guest memory: tested just above.)
+        let base = ctx.memory.read::<u32>(r.fs_base.wrapping_add(4));
+        if base > at {
+            end = end.min(base);
+        }
+    }
     while at < end && n < 16 {
         let v = ctx.memory.read::<u32>(at);
-        // Search the static code map directly. A long stack scan through find_func
-        // can trigger allocation and OnceLock initialization in the signal handler.
-        if v >= 8
-            && v < limit
-            && ctx
-                .funcs
-                .binary_search_by_key(&v, |&(addr, _)| addr)
-                .is_ok()
-            && after_call(&ctx.memory, v)
-        {
+        // (The code map itself: find_func may allocate, which a signal handler mustn't.)
+        if v >= 8 && v < limit && ctx.find_func_raw(v).is_some() && after_call(&ctx.memory, v) {
             write!(out, "{}\"{v:#x}\"", if n > 0 { "," } else { "" })?;
             n = n.saturating_add(1);
         }
@@ -248,6 +250,8 @@ fn quit_replaces(held: Option<bool>, main_loop: bool) -> bool {
 /// The program exits (ExitProcess): not a crash, but the end of the run.
 pub fn report_exit(code: u32) {
     ENDED.store(true, Ordering::Relaxed);
+    // (Before the report: the page ends the program's workers when it gets it.)
+    host::fs::store_open_files();
     // What led to the exit: the window messages handled last and the quit posted, if any.
     let quit = QUIT_POSTED
         .lock()
@@ -335,6 +339,9 @@ pub fn install() {
 
     #[cfg(target_family = "wasm")]
     host::set_crash_context(crash_context);
+
+    #[cfg(target_os = "linux")]
+    install_fault_handler();
 
     let modules = runtime::coverage_modules();
     if modules.is_empty() {
@@ -594,51 +601,129 @@ fn crash_context() -> (u32, u32) {
 /// behind it (runtime memory.rs). On the web such an access lands in the host's own memory past
 /// the guest's (or traps past the wasm memory), so a native run catches what a web run would
 /// corrupt silently. The fault is reported as a failure of kind "guest-range" with the guest
-/// address, then the program aborts. THESEUS_GUARD=0 turns it off. (The null page can't be
-/// guarded the same way: the allocation doesn't start on a page boundary.)
+/// address, then the program aborts. THESEUS_GUARD=0 turns it off. (The null page is left
+/// readable: only whole pages can be guarded, and guest address 0 is at the start of one only if
+/// the allocator puts it there. glibc puts it 16 bytes past one.) The reserve before
+/// guest address 0 (runtime NATIVE_GUARD) is where compiled code's `[r - c]` lands when the sum
+/// wraps to the top of the address space: guarded and reported as that top is.
 #[cfg(target_os = "linux")]
 pub fn guard_guest(mem: &Memory) {
     if host::env_var("THESEUS_GUARD").as_deref() == Some("0") {
         return;
     }
-    let page = 0x1000usize;
     let base = mem.as_ptr() as usize;
-    // Host addresses, page aligned, inside the allocation.
-    let from = (base + mem.bytes.len() + (64 << 10) + page - 1) & !(page - 1);
-    let to = (base + (1usize << 32)) & !(page - 1);
+    let guard = Guard::new(base, mem.bytes.len());
+    let [(from, to), (front, null)] = guard.ranges;
     // Safety: whole pages inside the guest memory's own allocation, which nothing else uses.
-    let r = unsafe { libc::mprotect(from as *mut libc::c_void, to - from, libc::PROT_NONE) };
+    let r = unsafe {
+        libc::mprotect(
+            from as *mut libc::c_void,
+            to.wrapping_sub(from),
+            libc::PROT_NONE,
+        )
+    };
     if r != 0 {
         log::warn!("guest memory guard: mprotect failed");
         return;
     }
-    *GUARD.lock().unwrap() = Some((base, vec![(from - base, to - base)]));
-    unsafe {
+    // Safety: as above.
+    let r = unsafe {
+        libc::mprotect(
+            front as *mut libc::c_void,
+            null.wrapping_sub(front),
+            libc::PROT_NONE,
+        )
+    };
+    if r != 0 {
+        log::warn!("guest memory guard: mprotect of the reserve before address 0 failed");
+    }
+    *GUARD.lock().unwrap() = Some(guard);
+    install_fault_handler();
+}
+
+/// Install process-wide `SA_SIGINFO | SA_ONSTACK` handlers for `SIGSEGV` and `SIGBUS` so host
+/// stack overflow (protected guest stacks) and guest-range faults are caught on each thread's
+/// `sigaltstack`.
+#[cfg(target_os = "linux")]
+pub fn install_fault_handler() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = on_segv as *const () as usize;
+        sa.sa_sigaction = on_fault as *const () as usize;
         sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-        let mut old: libc::sigaction = std::mem::zeroed();
-        libc::sigaction(libc::SIGSEGV, &sa, &mut old);
-        OLD_SEGV = Some(old);
+        let mut old_segv: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGSEGV, &sa, &mut old_segv);
+        OLD_SEGV = Some(old_segv);
+        let mut old_bus: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGBUS, &sa, &mut old_bus);
+        OLD_BUS = Some(old_bus);
+    });
+}
+
+/// What guard_guest protects, as host addresses.
+#[cfg(target_os = "linux")]
+struct Guard {
+    /// Where guest address 0 is.
+    base: usize,
+    /// Whole pages inside the guest memory's allocation, start and end: those past the guest
+    /// memory, and those of the reserve before address 0.
+    ranges: [(usize, usize); 2],
+}
+
+#[cfg(target_os = "linux")]
+impl Guard {
+    fn new(base: usize, len: usize) -> Guard {
+        let page = 0x1000usize;
+        let from = base
+            .wrapping_add(len)
+            .wrapping_add(64 << 10)
+            .next_multiple_of(page);
+        let to = base.wrapping_add(1usize << 32) & !(page - 1);
+        // The same distance from `base` as the guest's top 64 KiB, less 4 GiB, so the same few
+        // bytes before a page boundary stay readable in both. (`base` is NATIVE_GUARD, 16 pages,
+        // past the allocation's start: neither difference wraps.)
+        let front = base
+            .wrapping_sub(runtime::NATIVE_GUARD)
+            .next_multiple_of(page);
+        let null = base & !(page - 1);
+        Guard {
+            base,
+            ranges: [(from, to), (front, null)],
+        }
+    }
+
+    /// The guest address of a fault at host address `at`, if it is one of the guard's: below
+    /// address 0, the one the guest's wrapping sum gives.
+    fn guest_address(&self, at: usize) -> Option<u32> {
+        let hit = self.ranges.iter().any(|&(f, t)| (f..t).contains(&at));
+        hit.then_some(at.wrapping_sub(self.base) as u32)
     }
 }
 
 #[cfg(target_os = "linux")]
-static GUARD: std::sync::Mutex<Option<(usize, Vec<(usize, usize)>)>> = std::sync::Mutex::new(None);
+static GUARD: std::sync::Mutex<Option<Guard>> = std::sync::Mutex::new(None);
 #[cfg(target_os = "linux")]
 static mut OLD_SEGV: Option<libc::sigaction> = None;
+#[cfg(target_os = "linux")]
+static mut OLD_BUS: Option<libc::sigaction> = None;
 
 #[cfg(target_os = "linux")]
-extern "C" fn on_segv(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
+extern "C" fn on_fault(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
     let at = unsafe { (*info).si_addr() } as usize;
-    let hit = GUARD.try_lock().ok().and_then(|g| {
-        let (base, ranges) = g.as_ref()?;
-        let off = at.checked_sub(*base)?;
-        ranges
-            .iter()
-            .any(|&(f, t)| (f..t).contains(&off))
-            .then_some(off)
-    });
+    // Check protected host stack guards FIRST, before guest memory modulo arithmetic: lock-free
+    // and async-signal-safe, reporting fatal host stack exhaustion via a fixed write(2).
+    if host::stack::is_host_stack_guard(at) {
+        const MSG: &[u8] =
+            b"THESEUS_FAIL {\"kind\":\"stack\",\"msg\":\"host stack overflow (guest recursion exhausted protected host stack)\"}\n";
+        unsafe {
+            let _ = libc::write(2, MSG.as_ptr() as *const libc::c_void, MSG.len());
+            libc::abort();
+        }
+    }
+    let hit = GUARD
+        .try_lock()
+        .ok()
+        .and_then(|g| g.as_ref()?.guest_address(at));
     if let Some(off) = hit {
         ENDED.store(true, Ordering::Relaxed);
         let what = "past the guest memory (runtime GUEST_SIZE)";
@@ -648,9 +733,14 @@ extern "C" fn on_segv(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_v
         );
         unsafe { libc::abort() };
     }
-    // Not ours (e.g. std's stack overflow guard): the previous handler, as if we weren't here.
+    // Not ours: chain to the previous handler for this signal, as if we weren't here.
     unsafe {
-        match *(&raw const OLD_SEGV) {
+        let prev = if sig == libc::SIGBUS {
+            *(&raw const OLD_BUS)
+        } else {
+            *(&raw const OLD_SEGV)
+        };
+        match prev {
             Some(old) if old.sa_sigaction != libc::SIG_DFL && old.sa_sigaction != libc::SIG_IGN => {
                 if old.sa_flags & libc::SA_SIGINFO != 0 {
                     let f: extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::c_void) =
@@ -662,7 +752,7 @@ extern "C" fn on_segv(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_v
                 }
             }
             _ => {
-                libc::signal(libc::SIGSEGV, libc::SIG_DFL);
+                libc::signal(sig, libc::SIG_DFL);
             }
         }
     }
@@ -676,8 +766,33 @@ mod chain_tests;
 #[path = "crash_null_tests.rs"]
 mod null_tests;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "crash_guard_tests.rs"]
+mod guard_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "crash_perf_fix1_tests.rs"]
+mod tests_perf_fix1_crash;
+
 #[cfg(test)]
 mod tests {
+    /// The page gets the files the program left open before it hears of the exit, on which it
+    /// ends the program's workers (issue 3072; what is stored: host's
+    /// an_exit_stores_the_files_left_open). By the source: only a wasm build stores anything.
+    #[test]
+    fn an_exit_stores_open_files_before_its_report() {
+        let body = include_str!("crash.rs")
+            .split("\npub fn report_exit(code: u32) {")
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .unwrap();
+        let stores = body.find("\n    host::fs::store_open_files();");
+        assert!(
+            stores.is_some() && stores < body.find("report_failure("),
+            "{body}"
+        );
+    }
+
     /// A return address too low to follow a call (THESEUS_INTERP_DIFF's hook passes any [esp])
     /// isn't one, instead of underflowing `ret - k`.
     #[test]

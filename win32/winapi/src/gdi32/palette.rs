@@ -311,13 +311,33 @@ pub(crate) fn default_color_table(bpp: u8) -> Box<[COLORREF]> {
 /// CreateHalftonePalette: a logical palette of Wine's 256 halftone colours, flags 0.
 // Wine: dlls/win32u/palette.c NtGdiCreateHalftonePalette (get_default_color_table(8) whatever
 // the DC: Wine's FIXME, the halftone palette of a display deeper than 8 bits)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateHalftonePalette(_ctx: &mut Context, _hdc: HDC) -> HGDIOBJ {
     let entries = TABLE_8
         .iter()
         .map(|&[b, g, r]| u32::from_le_bytes([r, g, b, 0]))
         .collect();
     gdi32::lock().objects.add(Object::Palette(entries))
+}
+
+// provenance: wine-informed dlls/win32u/palette.c NtGdiResizePalette
+/// ResizePalette: changes the number of entries in a logical palette, zero-filling any new
+/// entries. Returns FALSE for a non-palette handle or count 0 (Wine: NtGdiResizePalette), plus
+/// our own defensive guards refusing the stock DEFAULT_PALETTE (so stock entries aren't mutated)
+/// and counts above 65536 (so a guest count can't exhaust host memory).
+// Wine: dlls/win32u/palette.c NtGdiResizePalette (DEFAULT_PALETTE and > 65536 guards are ours)
+#[win32_derive::dllexport]
+pub fn ResizePalette(_ctx: &mut Context, hpal: HGDIOBJ, n: u32) -> bool {
+    const MAX_ENTRIES: u32 = 0x1_0000;
+    if n == 0 || n > MAX_ENTRIES || hpal == gdi32::default_palette() {
+        return false;
+    }
+    let mut state = gdi32::lock();
+    let Some(Object::Palette(pal)) = state.objects.get_mut(hpal) else {
+        return false;
+    };
+    pal.resize(n as usize, 0);
+    true
 }
 
 /// PALETTEENTRY's peFlags: an entry the program may animate.
@@ -331,7 +351,7 @@ const PC_RESERVED: u8 = 0x01;
 // Wine: dlls/gdi32/objects.c AnimatePalette -> win32u/palette.c NtGdiDoPalette (start and count
 // are WORDs) -> animate_palette. Its FIXME stands here too: a palette realized in a window
 // isn't redrawn (the screen's colours are DirectDraw's here).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn AnimatePalette(
     ctx: &mut Context,
     hpal: HGDIOBJ,
@@ -376,7 +396,7 @@ pub fn AnimatePalette(
 /// distance in red, green and blue; the first of equals; an exact match ends the search). 0 for
 /// a handle that isn't a palette.
 // Wine: dlls/win32u/palette.c NtGdiGetNearestPaletteIndex
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetNearestPaletteIndex(_ctx: &mut Context, hpal: HGDIOBJ, crColor: COLORREF) -> u32 {
     let state = gdi32::lock();
     let Some(Object::Palette(pal)) = state.objects.get(hpal) else {

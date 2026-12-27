@@ -91,11 +91,11 @@ fn the_ranges_of_a_full_heap_join_into_one() {
         || {
             let mut ctx = setup();
             let ctx = &mut ctx;
-            let heap = HeapCreate(ctx, NO_SERIALIZE, 0x1_0000, 0x7_0000);
+            let heap = HeapCreate(ctx, NO_SERIALIZE, 0x1_0000, 0x48_0000);
             assert_ne!(heap, 0);
             let mut blocks = Vec::new();
             loop {
-                let p = alloc(ctx, heap, 0x500);
+                let p = alloc(ctx, heap, 0x4100);
                 if p == 0 {
                     break;
                 }
@@ -107,7 +107,7 @@ fn the_ranges_of_a_full_heap_join_into_one() {
             let Some(last) = blocks.pop() else {
                 panic!("a block at least");
             };
-            let mut rest = vec![last];
+            let mut rest = Vec::new();
             for (i, &p) in blocks.iter().enumerate() {
                 if i & 1 == 1 {
                     assert!(free(ctx, heap, p));
@@ -115,18 +115,24 @@ fn the_ranges_of_a_full_heap_join_into_one() {
                     rest.push(p);
                 }
             }
+            rest.push(last);
             assert!(in_heap(heap, |h| h.free_range_count()) >= 128);
             set_last_error(KEPT);
-            assert_eq!(alloc(ctx, heap, 0x600), 0, "no range holds 0x600 bytes");
+            assert_eq!(alloc(ctx, heap, 0x4200), 0, "no range holds 0x4200 bytes");
             assert_eq!(last_error(), ERROR_NOT_ENOUGH_MEMORY);
 
+            // The probe's shuffle: the same seed and algorithm.
             let mut rng = Rng(0x2969);
-            while !rest.is_empty() {
-                let i = rng.next() as usize % rest.len();
-                let p = rest.remove(i);
+            for i in (1..rest.len()).rev() {
+                let j = (rng.next() as usize)
+                    .checked_rem(i.saturating_add(1))
+                    .unwrap_or(0);
+                rest.swap(i, j);
+            }
+            for p in rest {
                 assert!(free(ctx, heap, p), "HeapFree({p:#x})");
             }
-            for size in [0x4_0000, 0x5_0000, 0x5_8000] {
+            for size in [0x4_0000, 0x5_0000, 0x7_0000] {
                 let p = alloc(ctx, heap, size);
                 assert_ne!(p, 0, "{size:#x} bytes fit once every block is free");
                 assert_eq!(HeapSize(ctx, heap, 0, Ptr::new(p)), size);
@@ -237,7 +243,12 @@ fn a_large_block_freed_or_moved_is_no_block() {
 /// The last block freed in a heap that grew is a small one (of an exact-size bin once freed),
 /// alone in a grown segment. Live, HeapValidate knows it; freed, it doesn't, the walk lists no
 /// busy block and ends with ERROR_NO_MORE_ITEMS, and a block of its size is allocated again.
-/// (The probe's "small:" lines.)
+/// (The probe's "small:" lines. The calls before the checked ones differ from the probe's 64
+/// blocks of 0x5000 bytes and one of 16: the small block must be alone in a grown segment of
+/// this heap, and only this heap can say where its second segment starts, so the test allocates
+/// until it is there. The probe's values don't depend on where the block is: with
+/// HEAP_NO_SERIALIZE Wine's heap has no low-fragmentation buckets either, and HeapValidate,
+/// HeapWalk and HeapSize of one freed or live block answer the same in any segment.)
 #[test]
 fn a_small_block_freed_last_in_a_grown_segment() {
     in_own_process(

@@ -138,6 +138,11 @@ impl Legacy {
         self.zoom
     }
 
+    /// Eye-space user clip planes 0..5 as floats (for render.rs).
+    pub(super) fn clip_planes(&self) -> [[f32; 4]; 6] {
+        self.clip.map(|p| p.map(|x| x as f32))
+    }
+
     pub(super) fn rasterizes(&self) -> bool {
         self.render_mode == GL_RENDER
     }
@@ -286,12 +291,12 @@ pub(super) fn legacy_query(pname: u32) -> Option<Vec<f64>> {
 /// GL_ACCUM_CLEAR_VALUE, each component clamped to [-1, 1] (4.3.1; Mesa: main/accum.c
 /// _mesa_ClearAccum). No pixel format has an accumulation buffer (pixelformat.rs: accum 0), so
 /// there is nothing more to do.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glClearAccum(_ctx: &mut Context, r: f32, g: f32, b: f32, a: f32) {
-    if other_front("glClearAccum") || list::save(move |c| glClearAccum(c, r, g, b, a)) {
+    if list::save(move |c| glClearAccum(c, r, g, b, a)) || !list::outside_begin_end() {
         return;
     }
-    if !list::outside_begin_end() {
+    if other_front("glClearAccum") {
         return;
     }
     with(|l| l.accum_clear = [r, g, b, a].map(|x| x.clamp(-1., 1.)));
@@ -299,24 +304,24 @@ pub fn glClearAccum(_ctx: &mut Context, r: f32, g: f32, b: f32, a: f32) {
 
 /// GL_INDEX_CLEAR_VALUE (4.3.1; Mesa: main/clear.c _mesa_ClearIndex). The pixel formats are
 /// RGBA, so it never clears anything.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glClearIndex(_ctx: &mut Context, c: f32) {
-    if other_front("glClearIndex") || list::save(move |x| glClearIndex(x, c)) {
+    if list::save(move |x| glClearIndex(x, c)) || !list::outside_begin_end() {
         return;
     }
-    if !list::outside_begin_end() {
+    if other_front("glClearIndex") {
         return;
     }
     with(|l| l.index_clear = c);
 }
 
 /// GL_INDEX_WRITEMASK (4.2.3; Mesa: main/blend.c _mesa_IndexMask). RGBA formats only: no effect.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glIndexMask(_ctx: &mut Context, mask: u32) {
-    if other_front("glIndexMask") || list::save(move |c| glIndexMask(c, mask)) {
+    if list::save(move |c| glIndexMask(c, mask)) || !list::outside_begin_end() {
         return;
     }
-    if !list::outside_begin_end() {
+    if other_front("glIndexMask") {
         return;
     }
     with(|l| l.index_mask = mask);
@@ -326,12 +331,12 @@ pub fn glIndexMask(_ctx: &mut Context, mask: u32) {
 
 /// glPixelTransfer (table 3.2): GL_MAP_COLOR and GL_MAP_STENCIL are booleans, the index shift
 /// and offset integers; another name is GL_INVALID_ENUM (Mesa: main/pixel.c _mesa_PixelTransferf).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glPixelTransferf(_ctx: &mut Context, pname: u32, param: f32) {
-    if other_front("glPixelTransferf") || list::save(move |c| glPixelTransferf(c, pname, param)) {
+    if list::save(move |c| glPixelTransferf(c, pname, param)) || !list::outside_begin_end() {
         return;
     }
-    if !list::outside_begin_end() {
+    if other_front("glPixelTransferf") {
         return;
     }
     let Some(i) = TRANSFER.iter().position(|&(n, _)| n == pname) else {
@@ -411,19 +416,23 @@ pub fn stencil_transfer(s: &mut [u8]) {
 /// glPixelZoom (GL 1.1 spec 3.6.4): the factors glDrawPixels and glCopyPixels scale their
 /// rectangles by; any value, negative ones mirroring. Compiled into lists. Mesa: main/pixel.c
 /// _mesa_PixelZoom.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glPixelZoom(_ctx: &mut Context, xfactor: f32, yfactor: f32) {
-    if other_front("glPixelZoom") || list::save(move |c| glPixelZoom(c, xfactor, yfactor)) {
+    if list::save(move |c| glPixelZoom(c, xfactor, yfactor)) || !list::outside_begin_end() {
         return;
     }
-    if !list::outside_begin_end() {
+    if crate::gl::active() {
+        crate::gl::exports::pixel_zoom(xfactor, yfactor);
+        return;
+    }
+    if other_front("glPixelZoom") {
         return;
     }
     with(|l| l.zoom = [xfactor, yfactor]);
 }
 
 /// Mesa: main/pixel.c _mesa_PixelTransferi.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glPixelTransferi(ctx: &mut Context, pname: u32, param: i32) {
     glPixelTransferf(ctx, pname, param as f32);
 }
@@ -526,9 +535,13 @@ fn read_map(map: u32, size: i32, max: f64, read: impl Fn(u32) -> f64) -> Vec<f32
 
 /// glPixelMapfv: the values are copied when the command is compiled into a list (5.4).
 /// Mesa: main/pixel.c _mesa_PixelMapfv.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glPixelMapfv(ctx: &mut Context, map: u32, size: i32, values: u32) {
-    if other_front("glPixelMapfv") {
+    if crate::gl::active() || crate::opengl32_core::active() {
+        if list::save(move |c| glPixelMapfv(c, map, size, values)) || !list::outside_begin_end() {
+            return;
+        }
+        other_front("glPixelMapfv");
         return;
     }
     let v = read_map(map, size, 0., |i| {
@@ -539,9 +552,13 @@ pub fn glPixelMapfv(ctx: &mut Context, map: u32, size: i32, values: u32) {
 }
 
 /// Mesa: main/pixel.c _mesa_PixelMapuiv.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glPixelMapuiv(ctx: &mut Context, map: u32, size: i32, values: u32) {
-    if other_front("glPixelMapuiv") {
+    if crate::gl::active() || crate::opengl32_core::active() {
+        if list::save(move |c| glPixelMapuiv(c, map, size, values)) || !list::outside_begin_end() {
+            return;
+        }
+        other_front("glPixelMapuiv");
         return;
     }
     let v = read_map(map, size, u32::MAX as f64, |i| {
@@ -552,9 +569,13 @@ pub fn glPixelMapuiv(ctx: &mut Context, map: u32, size: i32, values: u32) {
 }
 
 /// Mesa: main/pixel.c _mesa_PixelMapusv.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glPixelMapusv(ctx: &mut Context, map: u32, size: i32, values: u32) {
-    if other_front("glPixelMapusv") {
+    if crate::gl::active() || crate::opengl32_core::active() {
+        if list::save(move |c| glPixelMapusv(c, map, size, values)) || !list::outside_begin_end() {
+            return;
+        }
+        other_front("glPixelMapusv");
         return;
     }
     let v = read_map(map, size, u16::MAX as f64, |i| {
@@ -603,9 +624,9 @@ fn get_pixel_map(map: u32) -> Option<Vec<f32>> {
 }
 
 /// Mesa: main/pixel.c _mesa_GetnPixelMapfvARB.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetPixelMapfv(ctx: &mut Context, map: u32, values: u32) {
-    if other_front("glGetPixelMapfv") {
+    if !list::outside_begin_end() || other_front("glGetPixelMapfv") {
         return;
     }
     for (i, x) in get_pixel_map(map)
@@ -620,9 +641,9 @@ pub fn glGetPixelMapfv(ctx: &mut Context, map: u32, values: u32) {
 
 /// Mesa: main/pixel.c _mesa_GetnPixelMapuivARB: index maps as integers, color maps
 /// FLOAT_TO_UINT (main/macros.h).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetPixelMapuiv(ctx: &mut Context, map: u32, values: u32) {
-    if other_front("glGetPixelMapuiv") {
+    if !list::outside_begin_end() || other_front("glGetPixelMapuiv") {
         return;
     }
     let to_index = map == GL_PIXEL_MAP_I_TO_I || map == GL_PIXEL_MAP_S_TO_S;
@@ -643,9 +664,9 @@ pub fn glGetPixelMapuiv(ctx: &mut Context, map: u32, values: u32) {
 
 /// Mesa: main/pixel.c _mesa_GetnPixelMapusvARB: index maps as integers, color maps
 /// FLOAT_TO_USHORT (main/macros.h: rounded).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetPixelMapusv(ctx: &mut Context, map: u32, values: u32) {
-    if other_front("glGetPixelMapusv") {
+    if !list::outside_begin_end() || other_front("glGetPixelMapusv") {
         return;
     }
     let to_index = map == GL_PIXEL_MAP_I_TO_I || map == GL_PIXEL_MAP_S_TO_S;
@@ -675,9 +696,13 @@ fn stipple_stride(align: u32) -> u32 {
 /// glPolygonStipple: the pattern is copied when compiled (5.4). Drawing ignores it (registered
 /// with glEnable(GL_POLYGON_STIPPLE), front.rs UNDRAWN_CAPS).
 /// Mesa: main/polygon.c _mesa_PolygonStipple.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glPolygonStipple(ctx: &mut Context, mask: u32) {
-    if other_front("glPolygonStipple") {
+    if crate::gl::active() || crate::opengl32_core::active() {
+        if list::save(move |c| glPolygonStipple(c, mask)) || !list::outside_begin_end() {
+            return;
+        }
+        other_front("glPolygonStipple");
         return;
     }
     let stride = stipple_stride(front::aligns().0);
@@ -702,9 +727,9 @@ pub fn glPolygonStipple(ctx: &mut Context, mask: u32) {
 
 /// glGetPolygonStipple: the pattern, packed as glPixelStore's GL_PACK_ALIGNMENT says.
 /// Mesa: main/polygon.c _mesa_GetPolygonStipple.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetPolygonStipple(ctx: &mut Context, mask: u32) {
-    if other_front("glGetPolygonStipple") || !list::outside_begin_end() {
+    if !list::outside_begin_end() || other_front("glGetPolygonStipple") {
         return;
     }
     let stride = stipple_stride(front::aligns().1);
@@ -721,16 +746,16 @@ pub fn glGetPolygonStipple(ctx: &mut Context, mask: u32) {
 
 /// glLineStipple: the factor clamped to [1, 256] (Mesa: main/lines.c _mesa_LineStipple). Lines
 /// draw solid: registered.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glLineStipple(_ctx: &mut Context, factor: i32, pattern: u32) {
+    if list::save(move |c| glLineStipple(c, factor, pattern)) || !list::outside_begin_end() {
+        return;
+    }
     if crate::gl::active() {
         crate::faked::faked!("opengl32", "glLineStipple: lines drawn solid");
         return;
     }
-    if other_front("glLineStipple") || list::save(move |c| glLineStipple(c, factor, pattern)) {
-        return;
-    }
-    if !list::outside_begin_end() {
+    if other_front("glLineStipple") {
         return;
     }
     with(|l| l.line_stipple = (factor.clamp(1, 256), pattern as u16));
@@ -791,12 +816,9 @@ fn to_eye(p: [f64; 4]) -> [f64; 4] {
 
 /// glClipPlane: the plane is stored in eye coordinates (2.11; Mesa: main/clip.c
 /// _mesa_ClipPlane); a plane other than GL_CLIP_PLANE0..5 is GL_INVALID_ENUM. Compiled with
-/// its values (5.4). Nothing is clipped: registered.
-#[win32_derive::dllexport]
+/// its values (5.4). Clipped in the fragment shader when enabled (render.rs, gl/ffp.rs).
+#[win32_derive::dllexport(nolock)]
 pub fn glClipPlane(ctx: &mut Context, plane: u32, equation: u32) {
-    if other_front("glClipPlane") {
-        return;
-    }
     let eq: [f64; 4] = std::array::from_fn(|i| {
         ctx.memory
             .read::<f64>(equation.wrapping_add((i as u32).wrapping_mul(8)))
@@ -811,23 +833,33 @@ fn clip_plane(plane: u32, eq: [f64; 4]) {
     if !list::outside_begin_end() {
         return;
     }
+    if crate::gl::active() {
+        crate::gl::exports::clip_plane(plane, eq);
+        return;
+    }
+    if other_front("glClipPlane") {
+        return;
+    }
     let i = plane.wrapping_sub(GL_CLIP_PLANE0);
     if i >= MAX_CLIP_PLANES {
         return list::error(GL_INVALID_ENUM);
     }
+    front::flush_pending();
     let e = to_eye(eq);
     with(|l| l.clip.get_mut(i as usize).map(|c| *c = e));
-    // Known gap: no GL 1.x implementation yet (both front ends); registered, never silent.
-    crate::faked::faked!(
-        "opengl32",
-        "user clip planes (glClipPlane): kept for glGetClipPlane, nothing is clipped (GL 1.1 spec 2.11)"
-    );
 }
 
 /// glGetClipPlane: the plane in eye coordinates (6.1.11; Mesa: main/clip.c _mesa_GetClipPlane).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetClipPlane(ctx: &mut Context, plane: u32, equation: u32) {
-    if other_front("glGetClipPlane") || !list::outside_begin_end() {
+    if !list::outside_begin_end() {
+        return;
+    }
+    if crate::gl::active() {
+        crate::gl::exports::get_clip_plane(ctx, plane, equation);
+        return;
+    }
+    if other_front("glGetClipPlane") {
         return;
     }
     let i = plane.wrapping_sub(GL_CLIP_PLANE0);
@@ -884,46 +916,37 @@ fn tex_gen(coord: u32, pname: u32, v: [f64; 4], vector: bool) {
 }
 
 fn tex_gen_cmd(coord: u32, pname: u32, v: [f64; 4], vector: bool) {
-    if list::save(move |_| tex_gen(coord, pname, v, vector)) {
+    if list::save(move |_| tex_gen_cmd(coord, pname, v, vector)) {
+        return;
+    }
+    if crate::gl::active() {
+        if !list::outside_begin_end() {
+            return;
+        }
+        crate::gl::exports::tex_gen_values(coord, pname, v.map(|x| x as f32));
+        return;
+    }
+    if other_front("glTexGen") {
         return;
     }
     tex_gen(coord, pname, v, vector);
 }
 
 /// Mesa: main/texgen.c _mesa_TexGeni.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexGeni(_ctx: &mut Context, coord: u32, pname: u32, param: i32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexGeni(_ctx, coord as _, pname as _, param as _);
-        return;
-    }
-    if other_front("glTexGeni") {
-        return;
-    }
     tex_gen_cmd(coord, pname, [param as f64, 0., 0., 0.], false);
 }
 
 /// Mesa: main/texgen.c _mesa_TexGenf.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexGenf(_ctx: &mut Context, coord: u32, pname: u32, param: f32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexGenf(_ctx, coord as _, pname as _, param as _);
-        return;
-    }
-    if other_front("glTexGenf") {
-        return;
-    }
     tex_gen_cmd(coord, pname, [param as f64, 0., 0., 0.], false);
 }
 
 /// Mesa: main/texgen.c _mesa_TexGend.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexGend(_ctx: &mut Context, coord: u32, pname: u32, param: f64) {
-    if other_front("glTexGend") {
-        return;
-    }
     tex_gen_cmd(coord, pname, [param, 0., 0., 0.], false);
 }
 
@@ -933,16 +956,8 @@ fn gen_count(pname: u32) -> u32 {
 }
 
 /// Mesa: main/texgen.c _mesa_TexGenfv.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexGenfv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexGenfv(ctx, coord as _, pname as _, params as _);
-        return;
-    }
-    if other_front("glTexGenfv") {
-        return;
-    }
     let n = gen_count(pname);
     let v = std::array::from_fn(|i| {
         if (i as u32) < n {
@@ -956,16 +971,8 @@ pub fn glTexGenfv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
 }
 
 /// Mesa: main/texgen.c _mesa_TexGeniv.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexGeniv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
-    if crate::gl::active() {
-        // compat:
-        crate::gl::exports::glTexGeniv(ctx, coord as _, pname as _, params as _);
-        return;
-    }
-    if other_front("glTexGeniv") {
-        return;
-    }
     let n = gen_count(pname);
     let v = std::array::from_fn(|i| {
         if (i as u32) < n {
@@ -979,11 +986,8 @@ pub fn glTexGeniv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
 }
 
 /// Mesa: main/texgen.c _mesa_TexGendv.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexGendv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
-    if other_front("glTexGendv") {
-        return;
-    }
     let n = gen_count(pname);
     let v = std::array::from_fn(|i| {
         if (i as u32) < n {
@@ -1018,9 +1022,9 @@ fn get_tex_gen(coord: u32, pname: u32) -> Option<Vec<f64>> {
 }
 
 /// Mesa: main/texgen.c _mesa_GetTexGendv.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetTexGendv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
-    if other_front("glGetTexGendv") {
+    if !list::outside_begin_end() || other_front("glGetTexGendv") {
         return;
     }
     for (i, x) in get_tex_gen(coord, pname)
@@ -1034,9 +1038,9 @@ pub fn glGetTexGendv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
 }
 
 /// Mesa: main/texgen.c _mesa_GetTexGenfv.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetTexGenfv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
-    if other_front("glGetTexGenfv") {
+    if !list::outside_begin_end() || other_front("glGetTexGenfv") {
         return;
     }
     for (i, x) in get_tex_gen(coord, pname)
@@ -1050,9 +1054,9 @@ pub fn glGetTexGenfv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
 }
 
 /// Planes round to the nearest integer (6.1.2; Mesa: IROUND).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetTexGeniv(ctx: &mut Context, coord: u32, pname: u32, params: u32) {
-    if other_front("glGetTexGeniv") {
+    if !list::outside_begin_end() || other_front("glGetTexGeniv") {
         return;
     }
     for (i, x) in get_tex_gen(coord, pname)
@@ -1188,7 +1192,7 @@ fn map_dispatch(two: bool, target: u32, m: Result<Map, u32>) {
 }
 
 /// Mesa: main/eval.c _mesa_Map1f.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glMap1f(
     ctx: &mut Context,
     target: u32,
@@ -1219,7 +1223,7 @@ pub fn glMap1f(
 }
 
 /// Mesa: main/eval.c _mesa_Map1d.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glMap1d(
     ctx: &mut Context,
     target: u32,
@@ -1249,7 +1253,7 @@ pub fn glMap1d(
 }
 
 /// Mesa: main/eval.c _mesa_Map2f.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glMap2f(
     ctx: &mut Context,
     target: u32,
@@ -1274,7 +1278,7 @@ pub fn glMap2f(
 }
 
 /// Mesa: main/eval.c _mesa_Map2d.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glMap2d(
     ctx: &mut Context,
     target: u32,
@@ -1350,7 +1354,7 @@ fn get_map(target: u32, query: u32) -> Option<Vec<f64>> {
 }
 
 /// Mesa: main/eval.c _mesa_GetMapdv.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetMapdv(ctx: &mut Context, target: u32, query: u32, v: u32) {
     if other_front("glGetMapdv") {
         return;
@@ -1366,7 +1370,7 @@ pub fn glGetMapdv(ctx: &mut Context, target: u32, query: u32, v: u32) {
 }
 
 /// Mesa: main/eval.c _mesa_GetMapfv.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetMapfv(ctx: &mut Context, target: u32, query: u32, v: u32) {
     if other_front("glGetMapfv") {
         return;
@@ -1383,7 +1387,7 @@ pub fn glGetMapfv(ctx: &mut Context, target: u32, query: u32, v: u32) {
 
 /// Coefficients and domains round to the nearest integer (Mesa: main/eval.c
 /// _mesa_GetnMapivARB, lroundf).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetMapiv(ctx: &mut Context, target: u32, query: u32, v: u32) {
     if other_front("glGetMapiv") {
         return;
@@ -1420,7 +1424,7 @@ fn map_grid2(un: i32, u1: f32, u2: f32, vn: i32, v1: f32, v2: f32) {
 }
 
 /// Mesa: main/eval.c _mesa_MapGrid1f.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glMapGrid1f(_ctx: &mut Context, n: i32, u1: f32, u2: f32) {
     if other_front("glMapGrid1f") || list::save(move |_| map_grid1(n, u1, u2)) {
         return;
@@ -1429,13 +1433,13 @@ pub fn glMapGrid1f(_ctx: &mut Context, n: i32, u1: f32, u2: f32) {
 }
 
 /// Mesa: main/eval.c _mesa_MapGrid1d.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glMapGrid1d(_ctx: &mut Context, n: i32, u1: f64, u2: f64) {
     glMapGrid1f(_ctx, n, u1 as f32, u2 as f32);
 }
 
 /// Mesa: main/eval.c _mesa_MapGrid2f.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glMapGrid2f(_ctx: &mut Context, un: i32, u1: f32, u2: f32, vn: i32, v1: f32, v2: f32) {
     if other_front("glMapGrid2f") || list::save(move |_| map_grid2(un, u1, u2, vn, v1, v2)) {
         return;
@@ -1444,7 +1448,7 @@ pub fn glMapGrid2f(_ctx: &mut Context, un: i32, u1: f32, u2: f32, vn: i32, v1: f
 }
 
 /// Mesa: main/eval.c _mesa_MapGrid2d.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glMapGrid2d(_ctx: &mut Context, un: i32, u1: f64, u2: f64, vn: i32, v1: f64, v2: f64) {
     glMapGrid2f(_ctx, un, u1 as f32, u2 as f32, vn, v1 as f32, v2 as f32);
 }
@@ -1594,7 +1598,7 @@ fn eval_coord_cmd(two: bool, u: f32, v: f32) {
 }
 
 /// Mesa: vbo/vbo_exec_api.c _mesa_EvalCoord1f.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glEvalCoord1f(_ctx: &mut Context, u: f32) {
     if !other_front("glEvalCoord1f") {
         eval_coord_cmd(false, u, 0.);
@@ -1602,7 +1606,7 @@ pub fn glEvalCoord1f(_ctx: &mut Context, u: f32) {
 }
 
 /// Mesa: vbo/vbo_attrib_tmp.h TAG(EvalCoord1d).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glEvalCoord1d(_ctx: &mut Context, u: f64) {
     if !other_front("glEvalCoord1d") {
         eval_coord_cmd(false, u as f32, 0.);
@@ -1610,7 +1614,7 @@ pub fn glEvalCoord1d(_ctx: &mut Context, u: f64) {
 }
 
 /// Mesa: vbo/vbo_exec_api.c _mesa_EvalCoord1fv.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glEvalCoord1fv(ctx: &mut Context, u: u32) {
     if !other_front("glEvalCoord1fv") {
         eval_coord_cmd(false, ctx.memory.read::<f32>(u), 0.);
@@ -1618,7 +1622,7 @@ pub fn glEvalCoord1fv(ctx: &mut Context, u: u32) {
 }
 
 /// Mesa: vbo/vbo_attrib_tmp.h TAG(EvalCoord1dv).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glEvalCoord1dv(ctx: &mut Context, u: u32) {
     if !other_front("glEvalCoord1dv") {
         eval_coord_cmd(false, ctx.memory.read::<f64>(u) as f32, 0.);
@@ -1626,7 +1630,7 @@ pub fn glEvalCoord1dv(ctx: &mut Context, u: u32) {
 }
 
 /// Mesa: vbo/vbo_exec_api.c _mesa_EvalCoord2f.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glEvalCoord2f(_ctx: &mut Context, u: f32, v: f32) {
     if !other_front("glEvalCoord2f") {
         eval_coord_cmd(true, u, v);
@@ -1634,7 +1638,7 @@ pub fn glEvalCoord2f(_ctx: &mut Context, u: f32, v: f32) {
 }
 
 /// Mesa: vbo/vbo_attrib_tmp.h TAG(EvalCoord2d).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glEvalCoord2d(_ctx: &mut Context, u: f64, v: f64) {
     if !other_front("glEvalCoord2d") {
         eval_coord_cmd(true, u as f32, v as f32);
@@ -1642,7 +1646,7 @@ pub fn glEvalCoord2d(_ctx: &mut Context, u: f64, v: f64) {
 }
 
 /// Mesa: vbo/vbo_exec_api.c _mesa_EvalCoord2fv.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glEvalCoord2fv(ctx: &mut Context, uv: u32) {
     if !other_front("glEvalCoord2fv") {
         let (u, v) = (
@@ -1654,7 +1658,7 @@ pub fn glEvalCoord2fv(ctx: &mut Context, uv: u32) {
 }
 
 /// Mesa: vbo/vbo_attrib_tmp.h TAG(EvalCoord2dv).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glEvalCoord2dv(ctx: &mut Context, uv: u32) {
     if !other_front("glEvalCoord2dv") {
         let (u, v) = (
@@ -1685,7 +1689,7 @@ fn eval_point2(i: i32, j: i32) {
 }
 
 /// Mesa: vbo/vbo_exec_api.c _mesa_EvalPoint1.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glEvalPoint1(_ctx: &mut Context, i: i32) {
     if other_front("glEvalPoint1") || list::save(move |_| eval_point1(i)) {
         return;
@@ -1694,7 +1698,7 @@ pub fn glEvalPoint1(_ctx: &mut Context, i: i32) {
 }
 
 /// Mesa: vbo/vbo_exec_api.c _mesa_EvalPoint2.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glEvalPoint2(_ctx: &mut Context, i: i32, j: i32) {
     if other_front("glEvalPoint2") || list::save(move |_| eval_point2(i, j)) {
         return;
@@ -1769,7 +1773,7 @@ fn eval_mesh2(mode: u32, i1: i32, i2: i32, j1: i32, j2: i32) {
 }
 
 /// Mesa: main/draw.c _mesa_EvalMesh1.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glEvalMesh1(_ctx: &mut Context, mode: u32, i1: i32, i2: i32) {
     if other_front("glEvalMesh1") || list::save(move |_| eval_mesh1(mode, i1, i2)) {
         return;
@@ -1778,7 +1782,7 @@ pub fn glEvalMesh1(_ctx: &mut Context, mode: u32, i1: i32, i2: i32) {
 }
 
 /// Mesa: main/draw.c _mesa_EvalMesh2.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glEvalMesh2(_ctx: &mut Context, mode: u32, i1: i32, i2: i32, j1: i32, j2: i32) {
     if other_front("glEvalMesh2") || list::save(move |_| eval_mesh2(mode, i1, i2, j1, j2)) {
         return;
@@ -1793,9 +1797,9 @@ pub fn glEvalMesh2(_ctx: &mut Context, mode: u32, i1: i32, i2: i32, j1: i32, j2:
 /// mode. GL_SELECT without glSelectBuffer, GL_FEEDBACK without glFeedbackBuffer, and any call
 /// between glBegin and glEnd are GL_INVALID_OPERATION; another mode GL_INVALID_ENUM. Leaving
 /// GL_SELECT empties the name stack (Mesa: main/feedback.c _mesa_RenderMode). Not compiled.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glRenderMode(_ctx: &mut Context, mode: u32) -> u32 {
-    if other_front("glRenderMode") || !list::outside_begin_end() {
+    if !list::outside_begin_end() || other_front("glRenderMode") {
         return 0;
     }
     let ok = with(|l| {
@@ -1834,9 +1838,9 @@ pub fn glRenderMode(_ctx: &mut Context, mode: u32) -> u32 {
 
 /// glSelectBuffer (5.2): a negative size is GL_INVALID_VALUE, a call in GL_SELECT mode
 /// GL_INVALID_OPERATION (Mesa: main/feedback.c _mesa_SelectBuffer). Not compiled.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glSelectBuffer(_ctx: &mut Context, size: i32, buffer: u32) {
-    if other_front("glSelectBuffer") || !list::outside_begin_end() {
+    if !list::outside_begin_end() || other_front("glSelectBuffer") {
         return;
     }
     if size < 0 {
@@ -1857,9 +1861,9 @@ pub fn glSelectBuffer(_ctx: &mut Context, size: i32, buffer: u32) {
 /// glFeedbackBuffer (5.3): a negative size is GL_INVALID_VALUE, a type other than GL_2D ..
 /// GL_4D_COLOR_TEXTURE GL_INVALID_ENUM, a call in GL_FEEDBACK mode GL_INVALID_OPERATION (Mesa:
 /// main/feedback.c _mesa_FeedbackBuffer). Not compiled.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glFeedbackBuffer(_ctx: &mut Context, size: i32, ty: u32, buffer: u32) {
-    if other_front("glFeedbackBuffer") || !list::outside_begin_end() {
+    if !list::outside_begin_end() || other_front("glFeedbackBuffer") {
         return;
     }
     let e = with(|l| {
@@ -1920,7 +1924,7 @@ fn names_cmd(op: u8, name: u32) {
 }
 
 /// Mesa: main/feedback.c _mesa_InitNames.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glInitNames(_ctx: &mut Context) {
     if !other_front("glInitNames") {
         names_cmd(0, 0);
@@ -1928,7 +1932,7 @@ pub fn glInitNames(_ctx: &mut Context) {
 }
 
 /// Mesa: main/feedback.c _mesa_LoadName.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glLoadName(_ctx: &mut Context, name: u32) {
     if !other_front("glLoadName") {
         names_cmd(1, name);
@@ -1936,7 +1940,7 @@ pub fn glLoadName(_ctx: &mut Context, name: u32) {
 }
 
 /// Mesa: main/feedback.c _mesa_PushName.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glPushName(_ctx: &mut Context, name: u32) {
     if !other_front("glPushName") {
         names_cmd(2, name);
@@ -1944,7 +1948,7 @@ pub fn glPushName(_ctx: &mut Context, name: u32) {
 }
 
 /// Mesa: main/feedback.c _mesa_PopName.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glPopName(_ctx: &mut Context) {
     if !other_front("glPopName") {
         names_cmd(3, 0);
@@ -1967,7 +1971,7 @@ fn pass_through(token: f32) {
 }
 
 /// Mesa: main/feedback.c _mesa_PassThrough.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glPassThrough(_ctx: &mut Context, token: f32) {
     if other_front("glPassThrough") || list::save(move |_| pass_through(token)) {
         return;
@@ -1980,9 +1984,9 @@ pub fn glPassThrough(_ctx: &mut Context, token: f32) {
 /// glIndexPointer: GL_UNSIGNED_BYTE, GL_SHORT, GL_INT, GL_FLOAT or GL_DOUBLE, else
 /// GL_INVALID_ENUM; a negative stride GL_INVALID_VALUE (Mesa: main/varray.c _mesa_IndexPointer).
 /// The pixel formats are RGBA, so the index array is never drawn from. Not compiled.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glIndexPointer(_ctx: &mut Context, ty: u32, stride: i32, ptr: u32) {
-    if other_front("glIndexPointer") {
+    if !list::outside_begin_end() || other_front("glIndexPointer") {
         return;
     }
     if !matches!(ty, 0x1401 | 0x1402 | 0x1404 | 0x1406 | 0x140a) {
@@ -1997,9 +2001,9 @@ pub fn glIndexPointer(_ctx: &mut Context, ty: u32, stride: i32, ptr: u32) {
 /// glInterleavedArrays (2.8, table 2.5): sets and enables the arrays a format has, disables the
 /// others (the edge flag and index arrays too); a negative stride is GL_INVALID_VALUE, another
 /// format GL_INVALID_ENUM (Mesa: main/varray.c _mesa_InterleavedArrays). Not compiled.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glInterleavedArrays(ctx: &mut Context, format: u32, stride: i32, ptr: u32) {
-    if other_front("glInterleavedArrays") || !list::outside_begin_end() {
+    if !list::outside_begin_end() {
         return;
     }
     if stride < 0 {
@@ -2063,15 +2067,15 @@ pub fn glInterleavedArrays(ctx: &mut Context, format: u32, stride: i32, ptr: u32
 /// glAreTexturesResident: every texture is resident, so GL_TRUE and `residences` untouched; a
 /// negative n, or a name that is 0 or no texture, is GL_INVALID_VALUE and GL_FALSE (Mesa:
 /// main/texobj.c _mesa_AreTexturesResident).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glAreTexturesResident(ctx: &mut Context, n: i32, textures: u32, _residences: u32) -> u32 {
+    if !list::outside_begin_end() {
+        return 0;
+    }
     if crate::gl::active() || crate::opengl32_core::active() {
         // The compat and core fronts: as before legacy.rs (main forwarded both to gl/):
         // gl::exports writes 1 into each residence and answers GL_TRUE.
         return crate::gl::exports::glAreTexturesResident(ctx, n as u32, textures, _residences);
-    }
-    if !list::outside_begin_end() {
-        return 0;
     }
     if n < 0 {
         list::error(GL_INVALID_VALUE);

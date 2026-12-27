@@ -172,7 +172,7 @@ fn ani_first_frame(b: &[u8]) -> Option<&[u8]> {
 /// could exhaust it).
 const MAX_CURSOR_FILE: u64 = 16 << 20;
 
-/// Whether `h` is a handle LoadCursorFromFile gave.
+/// Whether `h` is a handle LoadCursorFromFile gave, or CopyIcon for one of those.
 pub(crate) fn is_file_cursor(h: u32) -> bool {
     let n = NEXT.load(std::sync::atomic::Ordering::Relaxed);
     h.checked_sub(FILE_CURSOR_BASE)
@@ -222,15 +222,25 @@ fn load_cursor_from_file(name: &str) -> HCURSOR {
         log::warn!("LoadCursorFromFile({name:?}): not a cursor");
         return 0;
     }
+    next_handle()
+}
+
+fn next_handle() -> HCURSOR {
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     FILE_CURSOR_BASE.wrapping_add(n.wrapping_mul(4))
+}
+
+/// CopyIcon of a cursor from a file: a handle of its own, as good as the first (a file's cursor is
+/// no more than its handle here). None for any other handle.
+pub(super) fn copy(h: u32) -> Option<HCURSOR> {
+    is_file_cursor(h).then(next_handle)
 }
 
 /// Wine: dlls/user32/cursoricon.c LoadCursorFromFileA (LoadImageA(IMAGE_CURSOR,
 /// LR_LOADFROMFILE | LR_DEFAULTSIZE), CURSORICON_LoadFromFile). A missing file: NULL,
 /// ERROR_FILE_NOT_FOUND; an empty one: NULL, ERROR_FILE_INVALID; a file that isn't a cursor
 /// (no entries, an image outside the file, a RIFF that isn't ACON): NULL; a cursor: its handle.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadCursorFromFileA(ctx: &mut Context, lpFileName: u32) -> HCURSOR {
     let Some(name) =
         super::guest_text(ctx, lpFileName, true).filter(|n| lpFileName != 0 && !n.is_empty())
@@ -242,7 +252,7 @@ pub fn LoadCursorFromFileA(ctx: &mut Context, lpFileName: u32) -> HCURSOR {
 }
 
 /// Wine: dlls/user32/cursoricon.c LoadCursorFromFileW (as LoadCursorFromFileA).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadCursorFromFileW(ctx: &mut Context, lpFileName: u32) -> HCURSOR {
     let Some(name) =
         super::guest_text(ctx, lpFileName, false).filter(|n| lpFileName != 0 && !n.is_empty())

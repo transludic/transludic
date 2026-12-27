@@ -1,0 +1,12 @@
+# win32/winapi/src/kernel32/ms_sort.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/kernel32/ms_sort.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["decimal_digit", "append_digit_weights"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/kernelbase/locale.c append_digit_weights"]
+introduced_by = ["0c8ca52de"]
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "decimal_digit and append_digit_weights follow Wine dlls/kernelbase/locale.c; the rest of the file is clean"

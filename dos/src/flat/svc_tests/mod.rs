@@ -66,13 +66,16 @@ static WORKER: LazyLock<Mutex<mpsc::Sender<(Job, Done)>>> = LazyLock::new(|| {
         .name("dos-svc-tests".into())
         .spawn(move || {
             for (job, done) in rx {
+                state().heap.clear_code_ranges();
                 *state() = State::new();
                 // The real-mode layer's state too (real.rs).
                 *crate::state() = crate::State::new();
                 runtime::dos::set_if(true);
+                runtime::interrupt::set_max_depth(u32::MAX);
                 // The host's clock unless the test sets its own (idle.rs clock_ns).
                 crate::flat::idle::set_test_clock(None);
                 crate::flat::idle::set_pit_on_test_clock(false);
+                crate::flat::idle::set_test_display(None);
                 crate::flat::pace::reset();
                 // The runtime's frame count and watch are process globals (runtime dos.rs): a
                 // frame a test finished and never took (a VBE 4F07 flip, a planar CRTC 0Dh write)
@@ -123,7 +126,14 @@ pub fn ctx() -> Context {
 
 /// ctx() with code: `blocks` (sorted by address) at their addresses.
 pub fn ctx_with(blocks: &'static [(u32, runtime::ContFn)]) -> Context {
-    let mut c = Context::new(CPU::default(), 0, 1, Memory::leak_new(MEM), blocks, &[]);
+    let mut c = Context::new(
+        CPU::default(),
+        0,
+        1,
+        Memory::leak_new(MEM),
+        runtime::CodeMap::made(blocks),
+        runtime::CodeMap::EMPTY,
+    );
     runtime::dos::set_seg_base(SEL_DATA, 0);
     c.set_sreg(0, SEL_DATA);
     c.set_sreg(3, SEL_DATA);

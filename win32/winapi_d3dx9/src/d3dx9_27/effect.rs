@@ -2320,12 +2320,12 @@ pub mod ID3DXEffect {
             return D3DERR_INVALIDCALL;
         }
         // Microsoft's d3dx9_27 writes past the parameter's end on into the values after it
-        // (set_raw_value; tools/wineprobe/d3dx9_effect_raw.ms-d3dx9_27.txt): only an unknown
-        // parameter, an object or a typed struct is refused before the read. Data past the
-        // guest memory faults (guest::bad_pointer), all `bytes` of it as Microsoft reads them,
-        // when any byte lands; only those (raw_room) are copied, never a guest-sized buffer.
-        // When none lands (an offset past the parameter), nothing is read: S_OK whatever
-        // `data` is (whether Microsoft reads it then isn't probed).
+        // (set_raw_value; effect_order_rows_data.rs): only an unknown parameter, an object or a
+        // typed struct is refused before the read. Data past the guest memory faults
+        // (guest::bad_pointer), all `bytes` of it as Microsoft reads them, when any byte lands;
+        // only those (raw_room) are copied, never a guest-sized buffer. When none lands (a write
+        // of no bytes), nothing is read: S_OK whatever `data` is (whether Microsoft reads it then
+        // isn't probed).
         let (room, stop) = match on_param(ctx, this, parameter, |fx, p| {
             fx.raw_room(p, byte_offset, bytes as usize)
         }) {
@@ -2337,23 +2337,15 @@ pub mod ID3DXEffect {
             return D3DERR_INVALIDCALL;
         }
         match stop {
-            None => {}
-            Some(RawStop::Object) => crate::faked::faked!(
-                "d3dx9",
-                "ID3DXEffect::SetRawValue reached an object parameter: the rest dropped (Microsoft writes on into its own storage)"
-            ),
-            Some(RawStop::Struct) => crate::faked::faked!(
-                "d3dx9",
-                "ID3DXEffect::SetRawValue reached a struct parameter: the rest dropped (Microsoft's storage order isn't ours there: rb's excess goes to w)"
-            ),
-            Some(RawStop::Gap) => crate::faked::faked!(
-                "d3dx9",
-                "ID3DXEffect::SetRawValue reached storage that isn't the next value: the rest dropped"
-            ),
             Some(RawStop::End) => crate::faked::faked!(
                 "d3dx9",
-                "ID3DXEffect::SetRawValue past the last parameter: the rest dropped (Microsoft writes on into its first)"
+                "ID3DXEffect::SetRawValue past the end of the effect's values: the rest dropped (Microsoft answers S_OK; its probe's next call ended the process after one such write)"
             ),
+            Some(RawStop::Annotation) => crate::faked::faked!(
+                "d3dx9",
+                "ID3DXEffect::SetRawValue on an annotation: bytes past its last 16-byte slot, or any bytes for a struct annotation, dropped (Microsoft unrecorded)"
+            ),
+            None => {}
         }
         let src = if room == 0 {
             Vec::new()

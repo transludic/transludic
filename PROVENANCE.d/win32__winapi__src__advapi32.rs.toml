@@ -1,0 +1,12 @@
+# win32/winapi/src/advapi32.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/advapi32.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["IsTextUnicode"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/ntdll/rtlstr.c RtlIsTextUnicode"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "IsTextUnicode follows Wine dlls/ntdll/rtlstr.c RtlIsTextUnicode; the rest of the file is wine-informed"

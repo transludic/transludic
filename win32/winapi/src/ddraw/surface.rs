@@ -4,8 +4,6 @@
 //! decides the structures (DDSURFACEDESC and DDSCAPS for IDirectDrawSurface .. 3,
 //! DDSURFACEDESC2 and DDSCAPS2 for 4 and 7) and the interface of surfaces handed out.
 
-use std::{cell::RefCell, rc::Rc};
-
 use runtime::Context;
 use zerocopy::IntoBytes;
 
@@ -13,20 +11,20 @@ use crate::{
     RECT,
     ddraw::{
         DD, Surface,
-        ddraw::{SurfIface, surface_addref, surface_iface, surface_of},
+        ddraw::{
+            SurfIface, present_surface, surface_addref, surface_iface, surface_of, unlock_surface,
+        },
         flip_chain::{attach_allowed, attach_for_flip, attachable_for_flip, detach_from_flip},
+        lock as dd_lock,
         methods::{get_u32, put_u32, read_desc_any},
-        state,
         types::*,
     },
     region::Region,
 };
 
-pub(super) type SurfRc = Rc<RefCell<Surface>>;
-
-/// The surface `this` is an interface of, or DDERR_INVALIDOBJECT for a released or unknown one
-/// (Windows and Wine would use freed memory).
-fn lookup(method: &str, this: u32) -> Result<(SurfRc, SurfIface), DD> {
+/// The surface `this` is an interface of (its creation `addr`), or DDERR_INVALIDOBJECT for a
+/// released or unknown one (Windows and Wine would use freed memory).
+fn lookup(method: &str, this: u32) -> Result<(u32, SurfIface), DD> {
     surface_of(this).ok_or_else(|| {
         log::warn!(
             "IDirectDrawSurface::{method}({this:#x}): not a live surface: DDERR_INVALIDOBJECT"
@@ -88,48 +86,61 @@ fn can_be_lost(s: &Surface) -> bool {
 /// Restore with the surface's object).
 pub fn update_lost_surfaces(generation: u64) {
     // provenance: wine-informed dlls/ddraw/ddraw.c ddraw_update_lost_surfaces
+    // Fast path: when device_lost is false, we never need to query user32::foreground_window.
+    let check_window = {
+        let mut st = dd_lock();
+        let Some(dd) = st.ddraw_of_generation_mut(generation) else {
+            return;
+        };
+        if dd.device_lost {
+            let window = if dd.focus_window != 0 {
+                dd.focus_window
+            } else {
+                dd.dest_window
+            };
+            if window != 0 {
+                Some(window)
+            } else {
+                return;
+            }
+        } else {
+            if !std::mem::take(&mut dd.mode_changed) {
+                return;
+            }
+            for s in st.surfaces.values_mut() {
+                if s.ddraw_generation == generation {
+                    s.is_lost = can_be_lost(s);
+                }
+            }
+            return;
+        }
+    };
     // Wine's workaround (ddraw.c 5063-5075; Railroad Tycoon 2, which restores from
     // WM_QUERYNEWPALETTE before its WM_ACTIVATEAPP(TRUE); rct2demo): a device lost by a
     // deactivation whose focus window (else the window SetCooperativeLevel was given) is the
     // foreground one again is NOT_RESTORED: its surfaces are lost and can be restored.
-    let foreground = crate::user32::foreground_window();
-    let changed = state()
-        .ddraw_of_generation(generation)
-        .is_some_and(|mut dd| {
+    if let Some(window) = check_window {
+        let foreground = crate::user32::foreground_window();
+        if foreground != window {
+            return;
+        }
+        let mut st = dd_lock();
+        let changed = st.ddraw_of_generation_mut(generation).is_some_and(|dd| {
             if dd.device_lost {
-                let window = if dd.focus_window != 0 {
-                    dd.focus_window
-                } else {
-                    dd.dest_window
-                };
-                if window != 0 && foreground == window {
-                    dd.device_lost = false;
-                    dd.mode_changed = true;
-                }
+                dd.device_lost = false;
+                dd.mode_changed = true;
             }
             !dd.device_lost && std::mem::take(&mut dd.mode_changed)
         });
-    if !changed {
-        return;
-    }
-    for s in state().surf.borrow().values() {
-        if let Ok(mut s) = s.try_borrow_mut() {
+        if !changed {
+            return;
+        }
+        for s in st.surfaces.values_mut() {
             if s.ddraw_generation == generation {
-                s.is_lost = can_be_lost(&s);
+                s.is_lost = can_be_lost(s);
             }
         }
     }
-}
-
-/// Wine: dlls/ddraw/surface.c ddraw_surface_is_lost: it can be lost, and the device isn't in
-/// its OK state (the display mode changed or exclusive mode was entered since: NOT_RESTORED;
-/// the exclusive window was deactivated: LOST), or it was marked lost and not restored.
-fn surface_is_lost(s: &Surface) -> bool {
-    // The surface's own object (a second DirectDraw object doesn't speak for it).
-    let device_not_ok = state()
-        .ddraw_of_generation(s.ddraw_generation)
-        .is_some_and(|dd| dd.mode_changed || dd.device_lost);
-    can_be_lost(s) && (device_not_ok || s.is_lost)
 }
 
 /// Wine: dlls/ddraw/surface.c ddraw_surface7_IsLost: DDERR_SURFACELOST for a lost surface
@@ -139,7 +150,7 @@ fn surface_is_lost(s: &Surface) -> bool {
 /// DDERR_SURFACELOST among Blt's returns.
 pub fn is_lost(this: u32) -> DD {
     let (s, _) = surf!("IsLost", this);
-    if surface_is_lost(&s.borrow()) {
+    if dd_lock().surface_is_lost(s) {
         crate::faked::faked!(
             "ddraw",
             "a lost surface (display mode changed, or exclusive mode left for DDSCL_NORMAL) still takes Blt (Microsoft's documentation: DDERR_SURFACELOST; Wine 12 doesn't check)"
@@ -156,41 +167,43 @@ pub fn is_lost(this: u32) -> DD {
 /// can be lost is restored with its flip chain (is_lost cleared), DD_OK.
 pub fn restore(this: u32) -> DD {
     let (s, _) = surf!("Restore", this);
-    {
-        let s = s.borrow();
-        if caps_has(&s, DDSCAPS::PRIMARYSURFACE) {
-            let mode = state().ddraw.borrow().as_ref().map(|dd| dd.display_mode());
+    let generation = {
+        let st = dd_lock();
+        let Some(sb) = st.surface(s) else {
+            return DD::ERR_INVALIDOBJECT;
+        };
+        if caps_has(sb, DDSCAPS::PRIMARYSURFACE) {
+            let mode = st.ddraw.as_ref().map(|dd| dd.display_mode());
             if let Some((w, h, bytes)) = mode {
-                if (w, h) != (s.desc.dwWidth, s.desc.dwHeight) || bytes != s.bytes_per_pixel {
+                if (w, h) != (sb.desc.dwWidth, sb.desc.dwHeight) || bytes != sb.bytes_per_pixel {
                     return DD::ERR_WRONGMODE;
                 }
             }
         }
-        if !can_be_lost(&s) {
+        if !can_be_lost(sb) {
             return DD::OK;
         }
-    }
+        sb.ddraw_generation
+    };
     // Wine: ddraw_surface7_Restore -> ddraw_update_lost_surfaces(surface->ddraw): the surface's
     // own object.
-    let generation = s.borrow().ddraw_generation;
     update_lost_surfaces(generation);
+    let mut st = dd_lock();
     // Wine: ddraw_surface7_Restore: DDERR_WRONGMODE while the device is lost (the exclusive
     // window deactivated; ddraw7.c test_lost_device 10745, 10759; issue 1580).
-    if state()
+    if st
         .ddraw_of_generation(generation)
         .is_some_and(|dd| dd.device_lost)
     {
         return DD::ERR_WRONGMODE;
     }
     // The surface and its flip chain (Wine: the complex_array attachments, a ring).
-    let mut next = Some(s.clone());
+    let mut next = Some(s);
     for _ in 0..64 {
         let Some(cur) = next.take() else { break };
-        let Ok(mut c) = cur.try_borrow_mut() else {
-            break;
-        };
+        let Some(c) = st.surface_mut(cur) else { break };
         c.is_lost = false;
-        next = c.attached.clone().filter(|a| !Rc::ptr_eq(a, &s));
+        next = c.attached.filter(|&a| a != s);
     }
     DD::OK
 }
@@ -202,7 +215,9 @@ pub fn get_caps(ctx: &mut Context, this: u32, out: u32) -> DD {
     if out == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
-    let caps = s.borrow().desc.ddsCaps.clone();
+    let Some(caps) = dd_lock().surface(s).map(|s| s.desc.ddsCaps.clone()) else {
+        return DD::ERR_INVALIDOBJECT;
+    };
     let ok = if iface.desc2() {
         crate::guest::write_bytes(&mut ctx.memory, out, caps.as_bytes())
     } else {
@@ -226,7 +241,9 @@ pub fn get_pixel_format(ctx: &mut Context, this: u32, out: u32) -> DD {
         crate::guest::bad_pointer("IDirectDrawSurface::GetPixelFormat", out);
         return DD::ERR_INVALIDPARAMS;
     };
-    let pf = s.borrow().desc.ddpfPixelFormat.clone();
+    let Some(pf) = dd_lock().surface(s).map(|s| s.desc.ddpfPixelFormat.clone()) else {
+        return DD::ERR_INVALIDOBJECT;
+    };
     copy_by_size(ctx, out, size, pf.as_bytes());
     DD::OK
 }
@@ -261,7 +278,9 @@ pub fn get_surface_desc(ctx: &mut Context, this: u32, out: u32) -> DD {
         return DD::ERR_INVALIDPARAMS;
     }
     let (s, iface) = surf!("GetSurfaceDesc", this);
-    let desc = s.borrow().reported_desc();
+    let Some(desc) = dd_lock().surface(s).map(|s| s.reported_desc()) else {
+        return DD::ERR_INVALIDOBJECT;
+    };
     if iface.desc2() {
         if size != std::mem::size_of::<DDSURFACEDESC2>() as u32 {
             return DD::ERR_INVALIDPARAMS;
@@ -295,45 +314,53 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, flags: u32) -> DD
         return DD::ERR_INVALIDPARAMS;
     };
     let (s, iface) = surf!("Lock", this);
-    let size = asked;
     let (d1, d2) = (
         std::mem::size_of::<DDSURFACEDESC>() as u32,
         std::mem::size_of::<DDSURFACEDESC2>() as u32,
     );
-    let size = if size == d1 || size == d2 {
-        size
-    } else {
-        let s = s.borrow();
-        if s.dd_version == 7
-            && caps_has(&s, DDSCAPS::TEXTURE)
-            && !caps_has(&s, DDSCAPS::VIDEOMEMORY)
+    let (size, width, height, bpp, pitch, dxt, unchecked, busy, is_lost) = {
+        let st = dd_lock();
+        let Some(sb) = st.surface(s) else {
+            return DD::ERR_INVALIDOBJECT;
+        };
+        let size = if asked == d1 || asked == d2 {
+            asked
+        } else if sb.dd_version == 7
+            && caps_has(sb, DDSCAPS::TEXTURE)
+            && !caps_has(sb, DDSCAPS::VIDEOMEMORY)
         {
-            if size >= d2 { d2 } else { d1 }
+            if asked >= d2 { d2 } else { d1 }
         } else {
             return DD::ERR_INVALIDPARAMS;
-        }
+        };
+        let unchecked = sb.dd_version == 7
+            && caps_has(sb, DDSCAPS::TEXTURE)
+            && (caps_has(sb, DDSCAPS::SYSTEMMEMORY)
+                || sb.desc.ddsCaps.dwCaps2 & DDSCAPS2_TEXTUREMANAGE != 0);
+        let busy = sb.locked || st.surface_dcs.iter().any(|&(a, _)| a == sb.addr);
+        (
+            size,
+            sb.width,
+            sb.height,
+            sb.bytes_per_pixel,
+            sb.stride(),
+            sb.dxt_block(),
+            unchecked,
+            busy,
+            st.surface_is_lost(s),
+        )
     };
     // Wine: dlls/ddraw/surface.c ddraw_surface7_Lock (and _4, ddraw_surface_lock_ddsd): a lost
     // surface is DDERR_SURFACELOST after surface_validate_lock_desc and before surface_lock, so
     // the description is left untouched (ddraw1.c test_coop_level_d3d_state 1334-1335; issue
     // 1622).
-    if surface_is_lost(&s.borrow()) {
+    if is_lost {
         return DD::ERR_SURFACELOST;
     }
     // Windows zeroes lpSurface first (offset 36 in both structures).
     if !put_u32(ctx, "IDirectDrawSurface::Lock", out.wrapping_add(36), 0) {
         return DD::ERR_INVALIDPARAMS;
     }
-    let (width, height, bpp, pitch, dxt) = {
-        let s = s.borrow();
-        (
-            s.width,
-            s.height,
-            s.bytes_per_pixel,
-            s.stride(),
-            s.dxt_block(),
-        )
-    };
     let r = if rect != 0 {
         let Some(r) = crate::Ptr::<RECT>::new(rect).read(&ctx.memory) else {
             crate::guest::bad_pointer("IDirectDrawSurface::Lock", rect);
@@ -344,12 +371,6 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, flags: u32) -> DD
         // surface_lock refuses it; ddraw4.c 13121/13123 refuse it, so version 7 only). Windows'
         // lpSurface for such a rectangle is untested: it points where the rectangle's top-left
         // would be, as for a valid one. DDSCAPS2_D3DTEXTUREMANAGE isn't in the test, so checked.
-        let s = s.borrow();
-        let unchecked = s.dd_version == 7
-            && caps_has(&s, DDSCAPS::TEXTURE)
-            && (caps_has(&s, DDSCAPS::SYSTEMMEMORY)
-                || s.desc.ddsCaps.dwCaps2 & DDSCAPS2_TEXTUREMANAGE != 0);
-        drop(s);
         if !unchecked
             && (r.left < 0
                 || r.top < 0
@@ -367,21 +388,34 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, flags: u32) -> DD
     // Locked, or its GetDC DC out (Wine: wined3d_texture_get_dc maps the surface until
     // ReleaseDC, so surface_lock's map fails: test_getdc, ddraw1.c:11752-11755). A Lock before
     // GetDC stays allowed.
-    let busy = {
-        let sb = s.borrow();
-        sb.locked || crate::ddraw::ddraw::dc_out(sb.addr)
-    };
     if busy {
         return DD::ERR_SURFACEBUSY;
     }
     // The program reads (and writes) the pixels: GL's copy first if it is newer (d3dim bridge;
     // Wine maps the texture's sysmem location).
     crate::d3dim::bridge::before_cpu_read(ctx, this);
-    let mut sb = s.borrow_mut();
-    sb.locked = true;
-    // DDLOCK_READONLY.
-    sb.lock_readonly = flags & 0x10 != 0;
-    let base = sb.lock(&mut ctx.memory);
+    let (base, mut desc) = {
+        let mut st = dd_lock();
+        if st.surface_is_lost(s) {
+            return DD::ERR_SURFACELOST;
+        }
+        if st.surface_dcs.iter().any(|&(a, _)| a == s) {
+            return DD::ERR_SURFACEBUSY;
+        }
+        let Some(sb) = st.surface_mut(s) else {
+            return DD::ERR_INVALIDOBJECT;
+        };
+        if sb.locked {
+            return DD::ERR_SURFACEBUSY;
+        }
+        sb.locked = true;
+        // DDLOCK_READONLY.
+        sb.lock_readonly = flags & 0x10 != 0;
+        let base = sb.lock(&mut ctx.memory);
+        // The surface's own description (`desc`): a primary whose depth a mode change made differ
+        // is lost and refused above (issue 1622), so its mode_format never reaches Lock.
+        (base, sb.desc.clone())
+    };
     // A DXTn surface's rect starts at the block holding its top-left pixel (Wine: wined3d's
     // map of a box in a block format, (top / block height) x row pitch + (left / block width)
     // x block bytes).
@@ -393,10 +427,6 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, flags: u32) -> DD
             .wrapping_mul(pitch)
             .wrapping_add((r.left as u32).wrapping_mul(bpp)),
     });
-    // The surface's own description (`desc`): a primary whose depth a mode change made differ
-    // is lost and refused above (issue 1622), so its mode_format never reaches Lock.
-    let mut desc = sb.desc.clone();
-    drop(sb);
     desc.lpSurface = base.wrapping_add(offset);
     // Wine: DD_STRUCT_COPY_BYSIZE_ of the DDSURFACEDESC2, then for the older interfaces
     // DDSD2_to_DDSD with the caller's dwSize kept.
@@ -429,21 +459,24 @@ pub fn lock(ctx: &mut Context, this: u32, rect: u32, out: u32, flags: u32) -> DD
 /// (DDERR_NOTLOCKED); a primary's pixels go to the screen.
 pub fn unlock(ctx: &mut Context, this: u32) -> DD {
     let (s, _) = surf!("Unlock", this);
-    let mut s = s.borrow_mut();
-    if !s.locked {
-        return DD::ERR_NOTLOCKED;
-    }
-    s.locked = false;
-    let readonly = std::mem::take(&mut s.lock_readonly);
-    drop(s);
+    let readonly = {
+        let mut st = dd_lock();
+        let Some(sb) = st.surface_mut(s) else {
+            return DD::ERR_INVALIDOBJECT;
+        };
+        if !sb.locked {
+            return DD::ERR_NOTLOCKED;
+        }
+        sb.locked = false;
+        std::mem::take(&mut sb.lock_readonly)
+    };
     // The guest copy is the newer one now (d3dim bridge), unless the lock was read-only
     // (Wine: wined3d_texture_unmap invalidates nothing for a read-only map).
     if !readonly {
         crate::d3dim::bridge::after_cpu_write(this);
     }
-    let (s, _) = surf!("Unlock", this);
     // unlock presents window-backed surfaces itself.
-    s.borrow_mut().unlock(&mut ctx.memory);
+    unlock_surface(&mut ctx.memory, s);
     DD::OK
 }
 
@@ -454,7 +487,7 @@ pub fn get_clipper(ctx: &mut Context, this: u32, out: u32) -> DD {
     if out == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
-    let clipper = s.borrow().clipper;
+    let clipper = dd_lock().surface(s).and_then(|s| s.clipper);
     if let Some(c) = clipper {
         crate::ddraw::clipper::clipper_addref(c);
     }
@@ -476,18 +509,25 @@ pub fn get_clipper(ctx: &mut Context, this: u32, out: u32) -> DD {
 /// primary's swap chain to the clipper's window: the one window here is the display.)
 pub fn set_clipper(this: u32, clipper: u32) -> DD {
     let (s, _) = surf!("SetClipper", this);
-    let old = s.borrow().clipper;
-    if old == (clipper != 0).then_some(clipper) {
+    let mut st = dd_lock();
+    let Some(old) = st.surface(s).map(|s| s.clipper) else {
+        return DD::ERR_INVALIDOBJECT;
+    };
+    let next = (clipper != 0).then_some(clipper);
+    if old == next {
         return DD::OK;
     }
-    if clipper != 0 {
-        if !crate::ddraw::clipper::clippers().contains_key(&clipper) {
+    if let Some(c) = next {
+        let Some(cl) = st.clippers.get_mut(&c) else {
             // Wine: unsafe_impl_from_IDirectDrawClipper asserts on a non-clipper.
             return DD::ERR_INVALIDPARAMS;
-        }
-        crate::ddraw::clipper::clipper_addref(clipper);
+        };
+        cl.refs = cl.refs.saturating_add(1);
     }
-    s.borrow_mut().clipper = (clipper != 0).then_some(clipper);
+    if let Some(sb) = st.surface_mut(s) {
+        sb.clipper = next;
+    }
+    drop(st);
     if let Some(old) = old {
         crate::ddraw::clipper::clipper_release(old);
     }
@@ -501,15 +541,16 @@ pub fn get_palette(ctx: &mut Context, this: u32, out: u32) -> DD {
     if out == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
-    let palette = s.borrow().palette.clone();
-    let addr = match &palette {
-        Some(p) => {
-            crate::ddraw::palette::palette_addref(p);
-            p.borrow().addr
-        }
-        None => 0,
-    };
-    put_u32(ctx, "IDirectDrawSurface::GetPalette", out, addr);
+    let palette = dd_lock().surface(s).and_then(|s| s.palette);
+    if let Some(p) = palette {
+        crate::ddraw::palette::palette_addref(p);
+    }
+    put_u32(
+        ctx,
+        "IDirectDrawSurface::GetPalette",
+        out,
+        palette.unwrap_or(0),
+    );
     if palette.is_some() {
         DD::OK
     } else {
@@ -532,58 +573,70 @@ pub fn set_palette(ctx: &mut Context, this: u32, palette: u32) -> DD {
 /// screen is shown with it.
 fn set_palette_inner(ctx: &mut Context, this: u32, palette: u32) -> DD {
     let (s, iface) = surf!("SetPalette", this);
-    // Wine: dlls/ddraw/surface.c ddraw_surface7_SetPalette: a mipmap sublevel is
-    // DDERR_NOTONMIPMAPSUBLEVEL through IDirectDrawSurface7 (dsurface.c CubeTestPaletteEnum;
-    // issue 1579).
-    if iface == SurfIface::V7
-        && s.borrow().desc.ddsCaps.dwCaps2 & crate::ddraw::ddraw::DDSCAPS2_MIPMAPSUBLEVEL != 0
-    {
-        return DD::ERR_NOTONMIPMAPSUBLEVEL;
-    }
-    let new = if palette == 0 {
-        None
-    } else {
-        match crate::ddraw::palette::palette_of(palette) {
-            Some(p) => Some(p),
-            None => {
+    let (primary, holder_to_release) = {
+        let mut st = dd_lock();
+        let Some(sb) = st.surface(s) else {
+            return DD::ERR_INVALIDOBJECT;
+        };
+        // Wine: dlls/ddraw/surface.c ddraw_surface7_SetPalette: a mipmap sublevel is
+        // DDERR_NOTONMIPMAPSUBLEVEL through IDirectDrawSurface7 (dsurface.c CubeTestPaletteEnum;
+        // issue 1579).
+        if iface == SurfIface::V7
+            && sb.desc.ddsCaps.dwCaps2 & crate::ddraw::ddraw::DDSCAPS2_MIPMAPSUBLEVEL != 0
+        {
+            return DD::ERR_NOTONMIPMAPSUBLEVEL;
+        }
+        let is_texture = caps_has(sb, DDSCAPS::TEXTURE);
+        let is_primary = caps_has(sb, DDSCAPS::PRIMARYSURFACE);
+        let pf_flags = sb.desc.ddpfPixelFormat.dwFlags;
+        let new = if palette == 0 {
+            None
+        } else {
+            let Some(p) = st.palettes.get(&palette) else {
                 log::warn!(
                     "IDirectDrawSurface::SetPalette({this:#x}, {palette:#x}): not a palette"
                 );
                 return DD::ERR_INVALIDOBJECT;
+            };
+            if p.flags & crate::ddraw::palette::DDPCAPS_ALPHA != 0 && !is_texture {
+                return DD::ERR_INVALIDSURFACETYPE;
+            }
+            Some(palette)
+        };
+        const DDPF_PALETTEINDEXED: u32 = 0x1 | 0x1000 | 0x8 | 0x20;
+        if pf_flags & DDPF_PALETTEINDEXED == 0 {
+            return DD::ERR_INVALIDPIXELFORMAT;
+        }
+        let prev = st.surface_mut(s).and_then(|sb| sb.palette.take());
+        if is_primary {
+            use crate::ddraw::palette::DDPCAPS_PRIMARYSURFACE;
+            if let Some(p) = prev
+                && let Some(pal) = st.palettes.get_mut(&p)
+            {
+                pal.flags &= !DDPCAPS_PRIMARYSURFACE;
+            }
+            if let Some(p) = new
+                && let Some(pal) = st.palettes.get_mut(&p)
+            {
+                pal.flags |= DDPCAPS_PRIMARYSURFACE;
             }
         }
-    };
-    if let Some(p) = &new {
-        if p.borrow().flags & crate::ddraw::palette::DDPCAPS_ALPHA != 0
-            && !caps_has(&s.borrow(), DDSCAPS::TEXTURE)
+        if let Some(p) = new
+            && let Some(pal) = st.palettes.get_mut(&p)
         {
-            return DD::ERR_INVALIDSURFACETYPE;
+            pal.refs = pal.refs.saturating_add(1);
         }
-    }
-    const DDPF_PALETTEINDEXED: u32 = 0x1 | 0x1000 | 0x8 | 0x20;
-    if s.borrow().desc.ddpfPixelFormat.dwFlags & DDPF_PALETTEINDEXED == 0 {
-        return DD::ERR_INVALIDPIXELFORMAT;
-    }
-    let primary = caps_has(&s.borrow(), DDSCAPS::PRIMARYSURFACE);
-    let prev: Option<Rc<RefCell<crate::ddraw::Palette>>> = s.borrow_mut().palette.take();
-    if primary {
-        use crate::ddraw::palette::DDPCAPS_PRIMARYSURFACE;
-        if let Some(p) = &prev {
-            p.borrow_mut().flags &= !DDPCAPS_PRIMARYSURFACE;
+        if let Some(sb) = st.surface_mut(s) {
+            sb.palette = new;
         }
-        if let Some(p) = &new {
-            p.borrow_mut().flags |= DDPCAPS_PRIMARYSURFACE;
-        }
-    }
-    if let Some(p) = &new {
-        crate::ddraw::palette::palette_addref(p);
-    }
-    s.borrow_mut().palette = new;
-    if let Some(p) = &prev {
-        crate::ddraw::palette::palette_unref(p);
+        let holder = prev.and_then(|p| crate::ddraw::palette::palette_unref_in(&mut st, p).1);
+        (is_primary, holder)
+    };
+    if let Some(h) = holder_to_release {
+        crate::ddraw::ddraw::release_by_holder(h);
     }
     if primary {
-        s.borrow_mut().present(&mut ctx.memory);
+        present_surface(&mut ctx.memory, s);
     }
     DD::OK
 }
@@ -596,7 +649,9 @@ pub fn get_color_key(ctx: &mut Context, this: u32, flags: u32, out: u32) -> DD {
     if out == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
-    let d = s.borrow().desc.clone();
+    let Some(d) = dd_lock().surface(s).map(|s| s.desc.clone()) else {
+        return DD::ERR_INVALIDOBJECT;
+    };
     let (flag, key) = match flags {
         DDCKEY_DESTBLT => (DDSD::CKDESTBLT, d.ddckCKDestBlt),
         DDCKEY_DESTOVERLAY => (DDSD::CKDESTOVERLAY, d.ddckCKDestOverlay_dwEmptyFaceColor),
@@ -649,7 +704,10 @@ pub fn set_color_key(ctx: &mut Context, this: u32, flags: u32, key: u32) -> DD {
         DDCKEY_SRCBLT => DDSD::CKSRCBLT,
         _ => return DD::ERR_INVALIDPARAMS,
     };
-    let mut s = s.borrow_mut();
+    let mut st = dd_lock();
+    let Some(s) = st.surface_mut(s) else {
+        return DD::ERR_INVALIDOBJECT;
+    };
     match key {
         Some(k) => {
             let fixed = DDCOLORKEY {
@@ -694,7 +752,10 @@ pub fn get_dd_interface(ctx: &mut Context, this: u32, out: u32) -> DD {
     if out == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
-    let want = match s.borrow().dd_version {
+    let Some(dd_version) = dd_lock().surface(s).map(|s| s.dd_version) else {
+        return DD::ERR_INVALIDOBJECT;
+    };
+    let want = match dd_version {
         7 => DdIface::V7,
         4 => DdIface::V4,
         2 => DdIface::V2,
@@ -752,7 +813,10 @@ const DDSCAPS2_D3DTEXTUREMANAGE: u32 = 0x20000;
 /// DDERR_INVALIDOBJECT; else the LOD is kept (GetLOD answers it).
 pub fn set_lod(this: u32, lod: u32) -> DD {
     let (s, _) = surf!("SetLOD", this);
-    let mut s = s.borrow_mut();
+    let mut st = dd_lock();
+    let Some(s) = st.surface_mut(s) else {
+        return DD::ERR_INVALIDOBJECT;
+    };
     if s.desc.ddsCaps.dwCaps2 & DDSCAPS2_TEXTUREMANAGE == 0 {
         return DD::ERR_INVALIDOBJECT;
     }
@@ -767,11 +831,17 @@ pub fn get_lod(ctx: &mut Context, this: u32, out: u32) -> DD {
     if out == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
-    let s = s.borrow();
-    if s.desc.ddsCaps.dwCaps2 & DDSCAPS2_TEXTUREMANAGE == 0 {
-        return DD::ERR_INVALIDOBJECT;
-    }
-    put_u32(ctx, "IDirectDrawSurface7::GetLOD", out, s.lod);
+    let lod = {
+        let st = dd_lock();
+        let Some(s) = st.surface(s) else {
+            return DD::ERR_INVALIDOBJECT;
+        };
+        if s.desc.ddsCaps.dwCaps2 & DDSCAPS2_TEXTUREMANAGE == 0 {
+            return DD::ERR_INVALIDOBJECT;
+        }
+        s.lod
+    };
+    put_u32(ctx, "IDirectDrawSurface7::GetLOD", out, lod);
     DD::OK
 }
 
@@ -779,7 +849,10 @@ pub fn get_lod(ctx: &mut Context, this: u32, out: u32) -> DD {
 /// texture is DDERR_INVALIDPARAMS.
 pub fn set_priority(this: u32, priority: u32) -> DD {
     let (s, _) = surf!("SetPriority", this);
-    let mut s = s.borrow_mut();
+    let mut st = dd_lock();
+    let Some(s) = st.surface_mut(s) else {
+        return DD::ERR_INVALIDOBJECT;
+    };
     if s.desc.ddsCaps.dwCaps2 & (DDSCAPS2_TEXTUREMANAGE | DDSCAPS2_D3DTEXTUREMANAGE) == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
@@ -792,16 +865,22 @@ pub fn set_priority(this: u32, priority: u32) -> DD {
 /// buffer), DDERR_INVALIDPARAMS.
 pub fn get_priority(ctx: &mut Context, this: u32, out: u32) -> DD {
     let (s, _) = surf!("GetPriority", this);
-    let s = s.borrow();
-    if caps_has(&s, DDSCAPS::OFFSCREENPLAIN) {
-        return DD::ERR_INVALIDOBJECT;
-    }
-    if s.desc.ddsCaps.dwCaps2 & (DDSCAPS2_TEXTUREMANAGE | DDSCAPS2_D3DTEXTUREMANAGE) == 0
-        || s.primary.is_some()
-    {
-        return DD::ERR_INVALIDPARAMS;
-    }
-    put_u32(ctx, "IDirectDrawSurface7::GetPriority", out, s.priority);
+    let priority = {
+        let st = dd_lock();
+        let Some(s) = st.surface(s) else {
+            return DD::ERR_INVALIDOBJECT;
+        };
+        if caps_has(s, DDSCAPS::OFFSCREENPLAIN) {
+            return DD::ERR_INVALIDOBJECT;
+        }
+        if s.desc.ddsCaps.dwCaps2 & (DDSCAPS2_TEXTUREMANAGE | DDSCAPS2_D3DTEXTUREMANAGE) == 0
+            || s.primary.is_some()
+        {
+            return DD::ERR_INVALIDPARAMS;
+        }
+        s.priority
+    };
+    put_u32(ctx, "IDirectDrawSurface7::GetPriority", out, priority);
     DD::OK
 }
 
@@ -820,7 +899,9 @@ fn com_call(ctx: &mut Context, obj: u32, release: bool) {
         return;
     };
     let f = ctx.indirect32(method);
-    ctx.call_guest(f, &[obj]);
+    crate::ddraw::without_api_lock(|| {
+        ctx.call_guest(f, &[obj]);
+    });
 }
 
 /// Wine: dlls/ddraw/surface.c ddraw_surface7_SetPrivateData and
@@ -861,7 +942,9 @@ pub fn set_private_data(
     if unk {
         com_call(ctx, data, false);
     }
-    let old = s.borrow_mut().private.insert(tag, (unk, bytes));
+    let old = dd_lock()
+        .surface_mut(s)
+        .and_then(|s| s.private.insert(tag, (unk, bytes)));
     if let Some((true, old)) = old {
         com_call(ctx, crate::ddraw::methods::le32(&old), true);
     }
@@ -876,7 +959,10 @@ pub fn get_private_data(ctx: &mut Context, this: u32, tag: u32, data: u32, size:
     let Some(tag) = guid(ctx, tag) else {
         return DD::ERR_NOTFOUND;
     };
-    let Some((_, bytes)) = s.borrow().private.get(&tag).cloned() else {
+    let Some((_, bytes)) = dd_lock()
+        .surface(s)
+        .and_then(|s| s.private.get(&tag).cloned())
+    else {
         return DD::ERR_NOTFOUND;
     };
     if size == 0 {
@@ -909,7 +995,10 @@ pub fn free_private_data(ctx: &mut Context, this: u32, tag: u32) -> DD {
     let Some(tag) = guid(ctx, tag) else {
         return DD::ERR_NOTFOUND;
     };
-    let Some((unk, bytes)) = s.borrow_mut().private.remove(&tag) else {
+    let Some((unk, bytes)) = dd_lock()
+        .surface_mut(s)
+        .and_then(|s| s.private.remove(&tag))
+    else {
         return DD::ERR_NOTFOUND;
     };
     if unk {
@@ -934,9 +1023,16 @@ pub fn drop_private_data(ctx: &mut Context, entries: Vec<(bool, Vec<u8>)>) {
 /// DDERR_NOTFOUND.
 pub fn get_attached_surface(ctx: &mut Context, this: u32, caps: u32, out: u32) -> DD {
     let (s, iface) = surf!("GetAttachedSurface", this);
+    let (is_lost, dd_version) = {
+        let st = dd_lock();
+        let Some(sb) = st.surface(s) else {
+            return DD::ERR_INVALIDOBJECT;
+        };
+        (st.surface_is_lost(s), sb.dd_version)
+    };
     // Wine: ddraw_surface7_GetAttachedSurface: a lost surface hands out NULL and
     // DDERR_SURFACELOST (ddraw7.c test_lost_device 11032; issue 1580).
-    if surface_is_lost(&s.borrow()) {
+    if is_lost {
         if out != 0 {
             put_u32(ctx, "IDirectDrawSurface::GetAttachedSurface", out, 0);
         }
@@ -945,7 +1041,7 @@ pub fn get_attached_surface(ctx: &mut Context, this: u32, caps: u32, out: u32) -
     let want: DDSCAPS2 = if iface.desc2() {
         match crate::ddraw::methods::read::<DDSCAPS2>(ctx, caps) {
             Some(mut c) => {
-                if s.borrow().dd_version < 7 {
+                if dd_version < 7 {
                     (c.dwCaps2, c.dwCaps3, c.dwCaps4) = (0, 0, 0);
                 }
                 c
@@ -961,25 +1057,28 @@ pub fn get_attached_surface(ctx: &mut Context, this: u32, caps: u32, out: u32) -
             None => return DD::ERR_INVALIDPARAMS,
         }
     };
-    let candidates: Vec<SurfRc> = {
+    let found = {
+        let st = dd_lock();
+        let Some(sb) = st.surface(s) else {
+            return DD::ERR_INVALIDOBJECT;
+        };
         // Wine's complex_array order: a cube map's other faces, then the next level or buffer
         // (complex_array[0]), then the surfaces attached with AddAttachedSurface.
-        let next = complex_next(&s);
-        let sb = s.borrow();
+        let next = st.complex_next(s);
         sb.faces
             .iter()
-            .cloned()
+            .copied()
             .chain(next)
-            .chain(sb.explicit.iter().cloned())
-            .collect()
+            .chain(sb.explicit.iter().copied())
+            .find(|&c| {
+                st.surface(c).is_some_and(|c| {
+                    let have = &c.desc.ddsCaps;
+                    have.dwCaps.bits() & want.dwCaps.bits() == want.dwCaps.bits()
+                        && have.dwCaps2 & want.dwCaps2 == want.dwCaps2
+                })
+            })
     };
-    let found = candidates.into_iter().find(|c| {
-        let c = c.borrow();
-        let have = &c.desc.ddsCaps;
-        have.dwCaps.bits() & want.dwCaps.bits() == want.dwCaps.bits()
-            && have.dwCaps2 & want.dwCaps2 == want.dwCaps2
-    });
-    let addr = found.and_then(|f| surface_iface(ctx, &f, iface));
+    let addr = found.and_then(|f| surface_iface(ctx, f, iface));
     if let Some(a) = addr {
         surface_addref(a);
     }
@@ -1007,24 +1106,29 @@ pub fn enum_attached_surfaces(ctx: &mut Context, this: u32, context: u32, callba
     if callback == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
-    let list: Vec<SurfRc> = {
+    let list: Vec<u32> = {
+        let st = dd_lock();
+        let Some(sb) = st.surface(s) else {
+            return DD::ERR_INVALIDOBJECT;
+        };
         // Wine's complex_array order: a cube map's other faces, then the next level or buffer
         // (complex_array[0]), then the surfaces attached with AddAttachedSurface.
-        let next = complex_next(&s);
-        let sb = s.borrow();
+        let next = st.complex_next(s);
         sb.faces
             .iter()
-            .cloned()
+            .copied()
             .chain(next)
-            .chain(sb.explicit.iter().cloned())
+            .chain(sb.explicit.iter().copied())
             .collect()
     };
     for a in list {
-        let Some(addr) = surface_iface(ctx, &a, iface) else {
+        let Some(addr) = surface_iface(ctx, a, iface) else {
+            continue;
+        };
+        let Some(d) = dd_lock().surface(a).map(|s| s.desc.clone()) else {
             continue;
         };
         surface_addref(addr);
-        let d = a.borrow().desc.clone();
         let bytes: Vec<u8> = if iface.desc2() {
             d.as_bytes().to_vec()
         } else {
@@ -1034,10 +1138,12 @@ pub fn enum_attached_surfaces(ctx: &mut Context, this: u32, context: u32, callba
             .process_heap
             .alloc(&mut ctx.memory, bytes.len() as u32);
         crate::guest::write_bytes(&mut ctx.memory, at, &bytes);
-        let ret = ctx.call_guest(
-            runtime::Cont(Context::enter_func, callback),
-            &[addr, at, context],
-        );
+        let ret = crate::ddraw::without_api_lock(|| {
+            ctx.call_guest(
+                runtime::Cont(Context::enter_func, callback),
+                &[addr, at, context],
+            )
+        });
         crate::kernel32::lock()
             .process_heap
             .free(&mut ctx.memory, at);
@@ -1068,7 +1174,10 @@ pub fn update_overlay_display(this: u32) -> DD {
 /// overlay is DDERR_NOTAOVERLAYSURFACE, else DD_OK (a stub there).
 pub fn update_overlay_z_order(this: u32) -> DD {
     let (s, _) = surf!("UpdateOverlayZOrder", this);
-    if !caps_has(&s.borrow(), DDSCAPS::OVERLAY) {
+    if !dd_lock()
+        .surface(s)
+        .is_some_and(|s| caps_has(s, DDSCAPS::OVERLAY))
+    {
         return DD::ERR_NOTAOVERLAYSURFACE;
     }
     DD::OK
@@ -1078,13 +1187,18 @@ pub fn update_overlay_z_order(this: u32) -> DD {
 /// DDERR_NOTAOVERLAYSURFACE; one not shown gives (0, 0) and DDERR_OVERLAYNOTVISIBLE.
 pub fn get_overlay_position(ctx: &mut Context, this: u32, x: u32, y: u32) -> DD {
     let (s, _) = surf!("GetOverlayPosition", this);
-    let s = s.borrow();
-    if !caps_has(&s, DDSCAPS::OVERLAY) {
-        return DD::ERR_NOTAOVERLAYSURFACE;
-    }
-    let (px, py, hr) = match &s.overlay {
-        Some(o) => (o.dst_rect.left, o.dst_rect.top, DD::OK),
-        None => (0, 0, DD::ERR_OVERLAYNOTVISIBLE),
+    let (px, py, hr) = {
+        let st = dd_lock();
+        let Some(s) = st.surface(s) else {
+            return DD::ERR_INVALIDOBJECT;
+        };
+        if !caps_has(s, DDSCAPS::OVERLAY) {
+            return DD::ERR_NOTAOVERLAYSURFACE;
+        }
+        match &s.overlay {
+            Some(o) => (o.dst_rect.left, o.dst_rect.top, DD::OK),
+            None => (0, 0, DD::ERR_OVERLAYNOTVISIBLE),
+        }
     };
     put_u32(ctx, "IDirectDrawSurface::GetOverlayPosition", x, px as u32);
     put_u32(ctx, "IDirectDrawSurface::GetOverlayPosition", y, py as u32);
@@ -1095,8 +1209,11 @@ pub fn get_overlay_position(ctx: &mut Context, this: u32, x: u32, y: u32) -> DD 
 /// DDERR_NOTAOVERLAYSURFACE; the overlay's destination moves to (x, y), keeping its size.
 pub fn set_overlay_position(this: u32, x: i32, y: i32) -> DD {
     let (s, _) = surf!("SetOverlayPosition", this);
-    let mut s = s.borrow_mut();
-    if !caps_has(&s, DDSCAPS::OVERLAY) {
+    let mut st = dd_lock();
+    let Some(s) = st.surface_mut(s) else {
+        return DD::ERR_INVALIDOBJECT;
+    };
+    if !caps_has(s, DDSCAPS::OVERLAY) {
         return DD::ERR_NOTAOVERLAYSURFACE;
     }
     let mut o = s.overlay.take().unwrap_or_default();
@@ -1129,25 +1246,39 @@ pub fn update_overlay(
 ) -> DD {
     const DDOVER_HIDE: u32 = 0x200;
     let (s, _) = surf!("UpdateOverlay", this);
-    if !caps_has(&s.borrow(), DDSCAPS::OVERLAY) {
-        return DD::ERR_NOTAOVERLAYSURFACE;
-    }
-    let Some((d, _)) = surface_of(dst) else {
-        return DD::ERR_INVALIDPARAMS;
+    let (sw, sh, dw, dh) = {
+        let st = dd_lock();
+        let Some(sb) = st.surface(s) else {
+            return DD::ERR_INVALIDOBJECT;
+        };
+        if !caps_has(sb, DDSCAPS::OVERLAY) {
+            return DD::ERR_NOTAOVERLAYSURFACE;
+        }
+        let Some((d, _)) = st.surface_addr(dst) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        let Some(db) = st.surface(d) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        (sb.width, sb.height, db.width, db.height)
     };
     crate::faked::faked!("ddraw", "overlays are kept but not shown on the screen");
     if flags & DDOVER_HIDE != 0 {
-        s.borrow_mut().overlay = None;
+        if let Some(sb) = dd_lock().surface_mut(s) {
+            sb.overlay = None;
+        }
         return DD::OK;
     }
-    let src = crate::ddraw::ddraw::read_rect(ctx, src_rect)
-        .unwrap_or_else(|| RECT::from_size(s.borrow().width, s.borrow().height));
-    let dr = crate::ddraw::ddraw::read_rect(ctx, dst_rect)
-        .unwrap_or_else(|| RECT::from_size(d.borrow().width, d.borrow().height));
-    s.borrow_mut().overlay = Some(crate::ddraw::ddraw::Overlay {
-        src_rect: src,
-        dst_rect: dr,
-    });
+    let src =
+        crate::ddraw::ddraw::read_rect(ctx, src_rect).unwrap_or_else(|| RECT::from_size(sw, sh));
+    let dr =
+        crate::ddraw::ddraw::read_rect(ctx, dst_rect).unwrap_or_else(|| RECT::from_size(dw, dh));
+    if let Some(sb) = dd_lock().surface_mut(s) {
+        sb.overlay = Some(crate::ddraw::ddraw::Overlay {
+            src_rect: src,
+            dst_rect: dr,
+        });
+    }
     DD::OK
 }
 
@@ -1167,14 +1298,15 @@ pub fn set_surface_desc(ctx: &mut Context, this: u32, desc: u32, flags: u32) -> 
         crate::guest::bad_pointer("IDirectDrawSurface::SetSurfaceDesc", desc);
         return DD::ERR_INVALIDPARAMS;
     };
+    let mut st = dd_lock();
+    let Some(sb) = st.surface_mut(s) else {
+        return DD::ERR_INVALIDOBJECT;
+    };
+    if !caps_has(sb, DDSCAPS::SYSTEMMEMORY)
+        || caps_has(sb, DDSCAPS::PRIMARYSURFACE)
+        || sb.desc.ddsCaps.dwCaps2 & (DDSCAPS2_TEXTUREMANAGE | DDSCAPS2_D3DTEXTUREMANAGE) != 0
     {
-        let sb = s.borrow();
-        if !caps_has(&sb, DDSCAPS::SYSTEMMEMORY)
-            || caps_has(&sb, DDSCAPS::PRIMARYSURFACE)
-            || sb.desc.ddsCaps.dwCaps2 & (DDSCAPS2_TEXTUREMANAGE | DDSCAPS2_D3DTEXTUREMANAGE) != 0
-        {
-            return DD::ERR_INVALIDSURFACETYPE;
-        }
+        return DD::ERR_INVALIDSURFACETYPE;
     }
     let allowed =
         DDSD::LPSURFACE | DDSD::PIXELFORMAT | DDSD::WIDTH | DDSD::HEIGHT | DDSD::PITCH | DDSD::CAPS;
@@ -1187,14 +1319,11 @@ pub fn set_surface_desc(ctx: &mut Context, this: u32, desc: u32, flags: u32) -> 
     if d.dwFlags.contains(DDSD::CAPS) && d.ddsCaps.dwCaps.bits() != 0 {
         return DD::ERR_INVALIDCAPS;
     }
-    let (mut width, mut pitch, mut height) = {
-        let sb = s.borrow();
-        (
-            sb.desc.dwWidth,
-            sb.desc.lPitch_dwLinearSize,
-            sb.desc.dwHeight,
-        )
-    };
+    let (mut width, mut pitch, mut height) = (
+        sb.desc.dwWidth,
+        sb.desc.lPitch_dwLinearSize,
+        sb.desc.dwHeight,
+    );
     if d.dwFlags.contains(DDSD::WIDTH) {
         if !d.dwFlags.contains(DDSD::PITCH) {
             return DD::ERR_INVALIDPARAMS;
@@ -1214,7 +1343,6 @@ pub fn set_surface_desc(ctx: &mut Context, this: u32, desc: u32, flags: u32) -> 
         }
         height = d.dwHeight;
     }
-    let mut sb = s.borrow_mut();
     if d.dwFlags.contains(DDSD::PIXELFORMAT) {
         if !crate::ddraw::ddraw::format_supported(&d.ddpfPixelFormat) {
             return DD::ERR_INVALIDPARAMS;
@@ -1222,13 +1350,11 @@ pub fn set_surface_desc(ctx: &mut Context, this: u32, desc: u32, flags: u32) -> 
         sb.desc.ddpfPixelFormat = d.ddpfPixelFormat.clone();
         sb.bytes_per_pixel = d.ddpfPixelFormat.dwRGBBitCount.div_ceil(8);
     }
-    if !sb.user_memory {
-        if let Some(p) = sb.pixels.take() {
-            crate::kernel32::lock()
-                .process_heap
-                .free(&mut ctx.memory, p);
-        }
-    }
+    let old_pixels = if !sb.user_memory {
+        sb.pixels.take()
+    } else {
+        None
+    };
     sb.pixels = Some(d.lpSurface);
     sb.user_memory = true;
     sb.width = width;
@@ -1238,6 +1364,12 @@ pub fn set_surface_desc(ctx: &mut Context, this: u32, desc: u32, flags: u32) -> 
     // A pitch other than the row's bytes is honored everywhere rows are stepped (Surface::stride:
     // blits, fills, GetDC, presenting through packed_pixels, the d3dim copies).
     sb.desc.lPitch_dwLinearSize = pitch;
+    drop(st);
+    if let Some(p) = old_pixels {
+        crate::kernel32::lock()
+            .process_heap
+            .free(&mut ctx.memory, p);
+    }
     DD::OK
 }
 
@@ -1251,8 +1383,12 @@ pub fn blt_batch(this: u32) -> DD {
 /// The clip rectangles a blit to `dst` within `rect` covers, or Ok(None) without a clipper.
 /// Wine: dlls/ddraw/surface.c ddraw_surface_blt_clipped (the clipper's list within the
 /// destination rectangle, GetClipList's errors passed on).
-fn clip_rects(ctx: &mut Context, dst: &SurfRc, rect: RECT) -> Result<Option<Vec<RECT>>, DD> {
-    let Some(clipper) = dst.borrow().clipper else {
+fn clip_rects(
+    ctx: &mut Context,
+    clipper: Option<u32>,
+    rect: RECT,
+) -> Result<Option<Vec<RECT>>, DD> {
+    let Some(clipper) = clipper else {
         return Ok(None);
     };
     let region = crate::ddraw::clipper::clip_region(ctx, clipper)?;
@@ -1312,6 +1448,44 @@ pub fn blt(
         return DD::ERR_NORASTEROPHW;
     }
     let mut fill = fx_word(ctx, 80).unwrap_or(0);
+    let (
+        dw,
+        dh,
+        dst_zbuffer,
+        dst_primary,
+        dst_has_ckdest,
+        dst_clipper,
+        dst_locked,
+        dst_ck,
+        src_info,
+    ) = {
+        let st = dd_lock();
+        let Some(d) = st.surface(dst) else {
+            return DD::ERR_INVALIDOBJECT;
+        };
+        let src_info = src_s.and_then(|sa| {
+            let s = st.surface(sa)?;
+            Some((
+                s.width,
+                s.height,
+                s.locked,
+                s.desc.dwFlags.contains(DDSD::CKSRCBLT),
+                s.src_color_key,
+                s.dst_color_key,
+            ))
+        });
+        (
+            d.width,
+            d.height,
+            caps_has(d, DDSCAPS::ZBUFFER),
+            caps_has(d, DDSCAPS::PRIMARYSURFACE),
+            d.desc.dwFlags.contains(DDSD::CKDESTBLT),
+            d.clipper,
+            d.locked,
+            d.dst_color_key,
+            src_info,
+        )
+    };
     if flags & (DDBLT_COLORFILL | DDBLT_DEPTHFILL) != 0 {
         if flags & DDBLT_ROP != 0 || src_s.is_some() || fx == 0 {
             return DD::ERR_INVALIDPARAMS;
@@ -1319,8 +1493,9 @@ pub fn blt(
         if flags & (DDBLT_COLORFILL | DDBLT_DEPTHFILL) == DDBLT_COLORFILL | DDBLT_DEPTHFILL {
             flags &= !DDBLT_DEPTHFILL;
         }
-        let zbuffer = caps_has(&dst.borrow(), DDSCAPS::ZBUFFER);
-        if zbuffer && flags & DDBLT_COLORFILL != 0 || !zbuffer && flags & DDBLT_DEPTHFILL != 0 {
+        if dst_zbuffer && flags & DDBLT_COLORFILL != 0
+            || !dst_zbuffer && flags & DDBLT_DEPTHFILL != 0
+        {
             return DD::ERR_INVALIDPARAMS;
         }
     }
@@ -1328,12 +1503,13 @@ pub fn blt(
         let Some(rop) = fx_word(ctx, 8) else {
             return DD::ERR_INVALIDPARAMS;
         };
-        if let (Some(s), Some(r)) = (&src_s, crate::ddraw::ddraw::read_rect(ctx, src_rect)) {
-            let s = s.borrow();
+        if let (Some((sw, sh, ..)), Some(r)) =
+            (src_info, crate::ddraw::ddraw::read_rect(ctx, src_rect))
+        {
             if (r.left as u32) >= r.right as u32
-                || r.right as u32 > s.width
+                || r.right as u32 > sw
                 || (r.top as u32) >= r.bottom as u32
-                || r.bottom as u32 > s.height
+                || r.bottom as u32 > sh
             {
                 return DD::ERR_INVALIDRECT;
             }
@@ -1351,20 +1527,12 @@ pub fn blt(
     if flags & (DDBLT_COLORFILL | DDBLT_DEPTHFILL) == 0 && src_s.is_none() {
         return DD::ERR_INVALIDPARAMS;
     }
-    if flags & DDBLT_KEYSRC != 0
-        && !src_s
-            .as_ref()
-            .is_some_and(|s| s.borrow().desc.dwFlags.contains(DDSD::CKSRCBLT))
-    {
+    if flags & DDBLT_KEYSRC != 0 && !src_info.is_some_and(|i| i.3) {
         return DD::ERR_INVALIDPARAMS;
     }
-    if flags & DDBLT_KEYDEST != 0 && !dst.borrow().desc.dwFlags.contains(DDSD::CKDESTBLT) {
+    if flags & DDBLT_KEYDEST != 0 && !dst_has_ckdest {
         return DD::ERR_INVALIDPARAMS;
     }
-    let (dw, dh) = {
-        let d = dst.borrow();
-        (d.width, d.height)
-    };
     let drect = match crate::ddraw::ddraw::read_rect(ctx, dst_rect) {
         Some(r) => r,
         None if dst_rect != 0 => return DD::ERR_INVALIDPARAMS,
@@ -1373,12 +1541,12 @@ pub fn blt(
     if drect.left >= drect.right || drect.top >= drect.bottom {
         return DD::ERR_INVALIDRECT;
     }
-    let srect = match &src_s {
-        Some(s) => {
+    let srect = match src_info {
+        Some((sw, sh, ..)) => {
             let r = match crate::ddraw::ddraw::read_rect(ctx, src_rect) {
                 Some(r) => r,
                 None if src_rect != 0 => return DD::ERR_INVALIDPARAMS,
-                None => RECT::from_size(s.borrow().width, s.borrow().height),
+                None => RECT::from_size(sw, sh),
             };
             if r.left >= r.right || r.top >= r.bottom {
                 return DD::ERR_INVALIDRECT;
@@ -1393,10 +1561,8 @@ pub fn blt(
     let inside = |r: &RECT, w: u32, h: u32| {
         r.left >= 0 && r.top >= 0 && r.right as u32 <= w && r.bottom as u32 <= h
     };
-    let src_size = src_s
-        .as_ref()
-        .map(|s| (s.borrow().width, s.borrow().height));
-    let clipped = dst.borrow().clipper.is_some();
+    let src_size = src_info.map(|(sw, sh, ..)| (sw, sh));
+    let clipped = dst_clipper.is_some();
     if !clipped {
         if !inside(&drect, dw, dh) {
             return DD::ERR_INVALIDRECT;
@@ -1407,7 +1573,7 @@ pub fn blt(
             }
         }
     }
-    if dst.borrow().locked || src_s.as_ref().is_some_and(|s| s.borrow().locked) {
+    if dst_locked || src_info.is_some_and(|i| i.2) {
         return DD::ERR_SURFACEBUSY;
     }
     let src_key = if flags & DDBLT_KEYSRCOVERRIDE != 0 {
@@ -1416,7 +1582,7 @@ pub fn blt(
             high: fx_word(ctx, 96).unwrap_or(low),
         })
     } else if flags & DDBLT_KEYSRC != 0 {
-        src_s.as_ref().and_then(|s| s.borrow().src_color_key)
+        src_info.and_then(|i| i.4)
     } else {
         None
     };
@@ -1429,17 +1595,17 @@ pub fn blt(
         // Windows: through IDirectDrawSurface4 and 7 the key is the DESTINATION surface's
         // (ddraw4.c:15976, ddraw7.c:15610, ddraw1.c:13183; todo_wine there, Wine takes the
         // source's for every version; issue 1494). It has DDSD_CKDESTBLT (checked above).
-        Some(
-            dst.borrow()
-                .dst_color_key
-                .unwrap_or(crate::ddraw::ddraw::ColorKey { low: 0, high: 0 }),
-        )
+        Some(dst_ck.unwrap_or(crate::ddraw::ddraw::ColorKey { low: 0, high: 0 }))
     } else if flags & DDBLT_KEYDEST != 0 {
         // IDirectDrawSurface1-3, Windows and Wine: dlls/wined3d/surface.c surface_cpu_blt
         // "Destination color keys are taken from the source surface!" (its last DESTBLT key, 0
         // if it never had one). The destination only has to have DDSD_CKDESTBLT (checked above,
         // ddraw_surface7_Blt).
-        Some(src_dst_key(&src_s))
+        Some(
+            src_info
+                .and_then(|i| i.5)
+                .unwrap_or(crate::ddraw::ddraw::ColorKey { low: 0, high: 0 }),
+        )
     } else {
         None
     };
@@ -1448,7 +1614,7 @@ pub fn blt(
     } else {
         0
     };
-    let clip = match clip_rects(ctx, &dst, drect) {
+    let clip = match clip_rects(ctx, dst_clipper, drect) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -1462,30 +1628,27 @@ pub fn blt(
             if flags & DDBLT_DEPTHFILL != 0 {
                 // The guest copy too, so a Lock reads the fill without a read-back of the GL
                 // depth mirror (issue 1452).
-                fill_rect(ctx, &dst, drect, depth_fill_value(&dst, fill));
+                fill_rect(ctx, dst, drect, depth_fill_value(dst, fill));
             }
             if !crate::d3dim::bridge::present_from_gpu(ctx, this) {
-                dst.borrow_mut().present(&mut ctx.memory);
+                present_surface(&mut ctx.memory, dst);
             }
             return DD::OK;
         }
     }
-    if let (Some(s), Some(sr)) = (&src_s, &srect) {
-        let whole_src = *sr == RECT::from_size(s.borrow().width, s.borrow().height);
-        let to_primary = caps_has(&dst.borrow(), DDSCAPS::PRIMARYSURFACE);
-        if to_primary
+    if let (Some(src_addr), Some((sw, sh)), Some(sr)) = (src_s, src_size, &srect) {
+        let whole_src = *sr == RECT::from_size(sw, sh);
+        if dst_primary
             && whole_src
             && src_key.is_none()
             && dst_key.is_none()
             && ddfx == 0
             && clip.is_none()
         {
-            let src_addr = s.borrow().addr;
             if crate::d3dim::bridge::present_from_gpu(ctx, src_addr) {
                 return DD::OK;
             }
         }
-        let src_addr = s.borrow().addr;
         crate::d3dim::bridge::before_cpu_read(ctx, src_addr);
     }
     crate::d3dim::bridge::before_cpu_read(ctx, this);
@@ -1497,14 +1660,14 @@ pub fn blt(
             return DD::ERR_INVALIDRECT;
         }
         if flags & DDBLT_COLORFILL != 0 {
-            fill_rect(ctx, &dst, piece, fill);
+            fill_rect(ctx, dst, piece, fill);
             continue;
         }
         if flags & DDBLT_DEPTHFILL != 0 {
-            fill_rect(ctx, &dst, piece, depth_fill_value(&dst, fill));
+            fill_rect(ctx, dst, piece, depth_fill_value(dst, fill));
             continue;
         }
-        let (Some(s), Some(sr)) = (&src_s, &srect) else {
+        let (Some(src_addr), Some(sr)) = (src_s, &srect) else {
             continue;
         };
         // The source part this piece of the destination shows (Wine scales by the rectangles'
@@ -1529,13 +1692,13 @@ pub fn blt(
         if clipped && src_size.is_some_and(|(w, h)| !inside(&sub, w, h)) {
             return DD::ERR_INVALIDRECT;
         }
-        if let Err(e) = stretch(ctx, s, sub, &dst, piece, src_key, dst_key, ddfx) {
+        if let Err(e) = stretch(ctx, src_addr, sub, dst, piece, src_key, dst_key, ddfx) {
             crate::d3dim::bridge::after_cpu_write(this);
             return e;
         }
     }
     crate::d3dim::bridge::after_cpu_write(this);
-    dst.borrow_mut().present(&mut ctx.memory);
+    present_surface(&mut ctx.memory, dst);
     DD::OK
 }
 
@@ -1555,14 +1718,30 @@ pub fn blt_fast(
     const DDBLTFAST_SRCCOLORKEY: u32 = 1;
     const DDBLTFAST_DESTCOLORKEY: u32 = 2;
     let (dst, _) = surf!("BltFast", this);
-    let Some((s, _)) = surface_of(src) else {
+    let Some((src_addr, _)) = surface_of(src) else {
         return DD::ERR_INVALIDPARAMS;
     };
-    let (dw, dh) = (dst.borrow().width, dst.borrow().height);
+    let (dw, dh, dst_clipper, dst_locked, sw_full, sh_full, src_locked, src_ck, src_dst_ck) = {
+        let st = dd_lock();
+        let (Some(d), Some(s)) = (st.surface(dst), st.surface(src_addr)) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        (
+            d.width,
+            d.height,
+            d.clipper.is_some(),
+            d.locked,
+            s.width,
+            s.height,
+            s.locked,
+            s.src_color_key,
+            s.dst_color_key,
+        )
+    };
     let sr = match crate::ddraw::ddraw::read_rect(ctx, src_rect) {
         Some(r) => r,
         None if src_rect != 0 => return DD::ERR_INVALIDPARAMS,
-        None => RECT::from_size(s.borrow().width, s.borrow().height),
+        None => RECT::from_size(sw_full, sh_full),
     };
     // A guest RECT: wrapping, so a reversed or huge one is a large width and INVALIDRECT.
     let (sw, sh) = (
@@ -1572,7 +1751,7 @@ pub fn blt_fast(
     if sw > dw || x > dw.saturating_sub(sw) || sh > dh || y > dh.saturating_sub(sh) {
         return DD::ERR_INVALIDRECT;
     }
-    if dst.borrow().clipper.is_some() {
+    if dst_clipper {
         return DD::ERR_BLTFASTCANTCLIP;
     }
     let dr = RECT {
@@ -1585,36 +1764,35 @@ pub fn blt_fast(
         || sr.top < 0
         || sr.left >= sr.right
         || sr.top >= sr.bottom
-        || sr.right as u32 > s.borrow().width
-        || sr.bottom as u32 > s.borrow().height
+        || sr.right as u32 > sw_full
+        || sr.bottom as u32 > sh_full
     {
         return DD::ERR_INVALIDRECT;
     }
-    if dst.borrow().locked || s.borrow().locked {
+    if dst_locked || src_locked {
         return DD::ERR_SURFACEBUSY;
     }
     let src_key = if trans & DDBLTFAST_SRCCOLORKEY != 0 {
-        s.borrow().src_color_key
+        src_ck
     } else {
         None
     };
     let dst_key = if trans & DDBLTFAST_DESTCOLORKEY != 0 {
         // Wine: ddraw_surface7_BltFast passes WINED3D_BLT_DST_CKEY; surface_cpu_blt takes the
         // key from the source surface.
-        Some(src_dst_key(&Some(s.clone())))
+        Some(src_dst_ck.unwrap_or(crate::ddraw::ddraw::ColorKey { low: 0, high: 0 }))
     } else {
         None
     };
     // d3dim bridge: the newer copies first, the destination's guest copy the newer after.
-    let src_addr = s.borrow().addr;
     crate::d3dim::bridge::before_cpu_read(ctx, src_addr);
     crate::d3dim::bridge::before_cpu_read(ctx, this);
-    let r = stretch(ctx, &s, sr, &dst, dr, src_key, dst_key, 0);
+    let r = stretch(ctx, src_addr, sr, dst, dr, src_key, dst_key, 0);
     crate::d3dim::bridge::after_cpu_write(this);
     if let Err(e) = r {
         return e;
     }
-    dst.borrow_mut().present(&mut ctx.memory);
+    present_surface(&mut ctx.memory, dst);
     DD::OK
 }
 
@@ -1634,8 +1812,11 @@ fn px(row: &[u8], i: usize, bpp: usize) -> u32 {
 /// ddraw_surface_clear -> utils.c wined3d_colour_from_ddraw_colour (colour_to_float over
 /// dwZBitMask), then a depth clear (wined3d_device_context_clear_sysmem_texture for system
 /// memory); ddraw/tests ddraw1.c test_sysmem_depth_fill reads 0xffff / 0x8000 back from D16.
-fn depth_fill_value(dst: &SurfRc, fill: u32) -> u32 {
-    let d = dst.borrow();
+fn depth_fill_value(dst: u32, fill: u32) -> u32 {
+    let st = dd_lock();
+    let Some(d) = st.surface(dst) else {
+        return fill;
+    };
     let zmask = d.desc.ddpfPixelFormat.dwGBitMask;
     let full = match d.bytes_per_pixel {
         0..=3 => 1u32
@@ -1648,16 +1829,22 @@ fn depth_fill_value(dst: &SurfRc, fill: u32) -> u32 {
 
 /// A colour fill of `rect` with the raw pixel value `color`. Wine: dlls/ddraw/surface.c
 /// ddraw_surface_clear (the fill colour is in the surface's format).
-fn fill_rect(ctx: &mut Context, dst: &SurfRc, rect: RECT, color: u32) {
-    let mut d = dst.borrow_mut();
-    let bpp = d.bytes_per_pixel as usize;
-    // Within the pixels' rows (a DXTn surface's are its block rows: raw bytes, never decoded).
-    let r = rect.clip_to_size(d.width, d.rows());
-    if r.left >= r.right || r.top >= r.bottom {
-        return;
-    }
-    let base = d.lock(&mut ctx.memory);
-    let stride = d.stride() as usize;
+fn fill_rect(ctx: &mut Context, dst: u32, rect: RECT, color: u32) {
+    let (bpp, r, base, stride) = {
+        let mut st = dd_lock();
+        let Some(d) = st.surface_mut(dst) else {
+            return;
+        };
+        let bpp = d.bytes_per_pixel as usize;
+        // Within the pixels' rows (a DXTn surface's are its block rows: raw bytes, never decoded).
+        let r = rect.clip_to_size(d.width, d.rows());
+        if r.left >= r.right || r.top >= r.bottom {
+            return;
+        }
+        let base = d.lock(&mut ctx.memory);
+        let stride = d.stride() as usize;
+        (bpp, r, base, stride)
+    };
     let color = color.to_le_bytes();
     let row: Vec<u8> = color
         .iter()
@@ -1682,20 +1869,12 @@ fn fill_rect(ctx: &mut Context, dst: &SurfRc, rect: RECT, color: u32) {
 /// destination key (only pixels in its range are written) and DDBLTFX_MIRRORLEFTRIGHT /
 /// MIRRORUPDOWN. Both surfaces must have the same format (wined3d converts; DDERR_UNSUPPORTED
 /// here, faked).
-/// The DESTBLT key a DDBLT_KEYDEST / DDBLTFAST_DESTCOLORKEY blit uses: the source surface's
-/// last one, or 0..0 when it never had one (wined3d's zero-initialised async.dst_blt_color_key).
-fn src_dst_key(src: &Option<SurfRc>) -> crate::ddraw::ddraw::ColorKey {
-    src.as_ref()
-        .and_then(|s| s.borrow().dst_color_key)
-        .unwrap_or(crate::ddraw::ddraw::ColorKey { low: 0, high: 0 })
-}
-
 #[allow(clippy::too_many_arguments)]
 fn stretch(
     ctx: &mut Context,
-    src: &SurfRc,
+    src: u32,
     sr: RECT,
-    dst: &SurfRc,
+    dst: u32,
     dr: RECT,
     src_key: Option<crate::ddraw::ddraw::ColorKey>,
     dst_key: Option<crate::ddraw::ddraw::ColorKey>,
@@ -1717,51 +1896,61 @@ fn stretch(
     // All four are positive from here: as usize, and every offset below wraps or saturates (a
     // bad one fails the guest memory lookup instead).
     let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
-    let (src_bytes, bpp, src_fmt) = {
-        let mut s = src.borrow_mut();
-        let bpp = s.bytes_per_pixel as usize;
-        let base = s.lock(&mut ctx.memory);
-        let stride = s.stride() as usize;
-        // Within the pixels' rows (a DXTn surface's are its block rows: raw bytes, never
-        // decoded).
-        let src_rows = s.rows() as usize;
-        let mut rows = Vec::with_capacity(sw.saturating_mul(sh).saturating_mul(bpp));
-        for y in sr.top..sr.bottom {
-            if y as usize >= src_rows {
-                break;
-            }
-            let at = (base as usize)
-                .wrapping_add((y as usize).wrapping_mul(stride))
-                .wrapping_add((sr.left as usize).wrapping_mul(bpp));
-            let Some(b) = crate::guest::bytes(&ctx.memory, at as u32, sw.saturating_mul(bpp))
-            else {
-                return Ok(());
+    let (src_base, src_stride, src_rows, bpp, src_fmt, dst_base, dst_stride, dst_rows) = {
+        let mut st = dd_lock();
+        let (src_base, src_stride, src_rows, bpp, src_fmt) = {
+            let Some(s) = st.surface_mut(src) else {
+                return Err(DD::ERR_INVALIDOBJECT);
             };
-            rows.extend_from_slice(b);
-        }
-        (rows, bpp, s.desc.ddpfPixelFormat.clone())
+            let bpp = s.bytes_per_pixel as usize;
+            let base = s.lock(&mut ctx.memory);
+            let stride = s.stride() as usize;
+            let rows = s.rows() as usize;
+            (base, stride, rows, bpp, s.desc.ddpfPixelFormat.clone())
+        };
+        let (dst_base, dst_stride, dst_rows) = {
+            let Some(d) = st.surface_mut(dst) else {
+                return Err(DD::ERR_INVALIDOBJECT);
+            };
+            if d.bytes_per_pixel as usize != bpp
+                || d.desc.ddpfPixelFormat.dwRBitMask != src_fmt.dwRBitMask
+                || d.desc.ddpfPixelFormat.dwGBitMask != src_fmt.dwGBitMask
+            {
+                crate::faked::faked!(
+                    "ddraw",
+                    "Blt between surfaces of different pixel formats isn't converted (DDERR_UNSUPPORTED)"
+                );
+                return Err(DD::ERR_UNSUPPORTED);
+            }
+            let base = d.lock(&mut ctx.memory) as usize;
+            let stride = d.stride() as usize;
+            let rows = d.rows() as usize;
+            (base, stride, rows)
+        };
+        (
+            src_base, src_stride, src_rows, bpp, src_fmt, dst_base, dst_stride, dst_rows,
+        )
     };
-    let key_mask = crate::ddraw::ddraw::color_key_mask(bpp as u32, &src_fmt);
-    let mut d = dst.borrow_mut();
-    if d.bytes_per_pixel as usize != bpp
-        || d.desc.ddpfPixelFormat.dwRBitMask != src_fmt.dwRBitMask
-        || d.desc.ddpfPixelFormat.dwGBitMask != src_fmt.dwGBitMask
-    {
-        crate::faked::faked!(
-            "ddraw",
-            "Blt between surfaces of different pixel formats isn't converted (DDERR_UNSUPPORTED)"
-        );
-        return Err(DD::ERR_UNSUPPORTED);
+    let mut src_bytes = Vec::with_capacity(sw.saturating_mul(sh).saturating_mul(bpp));
+    for y in sr.top..sr.bottom {
+        if y as usize >= src_rows {
+            break;
+        }
+        let at = (src_base as usize)
+            .wrapping_add((y as usize).wrapping_mul(src_stride))
+            .wrapping_add((sr.left as usize).wrapping_mul(bpp));
+        let Some(b) = crate::guest::bytes(&ctx.memory, at as u32, sw.saturating_mul(bpp)) else {
+            return Ok(());
+        };
+        src_bytes.extend_from_slice(b);
     }
+    let key_mask = crate::ddraw::ddraw::color_key_mask(bpp as u32, &src_fmt);
     if (sw, sh) != (dw, dh) {
         crate::faked::faked!(
             "ddraw",
             "a stretching Blt samples the nearest pixel (Wine filters linearly)"
         );
     }
-    let base = d.lock(&mut ctx.memory) as usize;
-    let stride = d.stride() as usize;
-    let dst_rows = d.rows() as usize;
     let src_row_bytes = sw.saturating_mul(bpp);
     for y in 0..dh {
         if (dr.top as usize).saturating_add(y) >= dst_rows {
@@ -1775,8 +1964,8 @@ fn stretch(
         let Some(srow) = src_bytes.get(row_at..row_at.saturating_add(src_row_bytes)) else {
             continue;
         };
-        let at = base
-            .wrapping_add((dr.top as usize).wrapping_add(y).wrapping_mul(stride))
+        let at = dst_base
+            .wrapping_add((dr.top as usize).wrapping_add(y).wrapping_mul(dst_stride))
             .wrapping_add((dr.left as usize).wrapping_mul(bpp));
         let Some(drow) =
             crate::guest::bytes_mut(&mut ctx.memory, at as u32, dw.saturating_mul(bpp))
@@ -1820,96 +2009,113 @@ pub(crate) static FLIP_PUMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// Wine's.
 pub fn flip(ctx: &mut Context, this: u32, target: u32) -> DD {
     let (s, _) = surf!("Flip", this);
-    if target != 0 && surface_of(target).is_some_and(|(t, _)| Rc::ptr_eq(&t, &s)) {
-        return DD::ERR_NOTFLIPPABLE;
-    }
-    {
-        let sb = s.borrow();
-        if !caps_has(&sb, DDSCAPS::FRONTBUFFER | DDSCAPS::OVERLAY) || !caps_has(&sb, DDSCAPS::FLIP)
-        {
+    let (addrs, primary, texture) = {
+        let mut st = dd_lock();
+        if target != 0 && st.surface_addr(target).is_some_and(|(t, _)| t == s) {
+            return DD::ERR_NOTFLIPPABLE;
+        }
+        let Some(sb) = st.surface(s) else {
+            return DD::ERR_INVALIDOBJECT;
+        };
+        if !caps_has(sb, DDSCAPS::FRONTBUFFER | DDSCAPS::OVERLAY) || !caps_has(sb, DDSCAPS::FLIP) {
             return DD::ERR_NOTFLIPPABLE;
         }
         // Wine: ddraw_surface1_Flip: a lost surface is DDERR_SURFACELOST, before the exclusive
         // mode check (ddraw7.c test_lost_device 10743, 10771, 10803; issue 1580).
-        if surface_is_lost(&sb) {
+        if st.surface_is_lost(s) {
             return DD::ERR_SURFACELOST;
         }
-        if caps_has(&sb, DDSCAPS::PRIMARYSURFACE) {
+        let primary = caps_has(sb, DDSCAPS::PRIMARYSURFACE);
+        let texture = caps_has(sb, DDSCAPS::TEXTURE);
+        let gen_id = sb.ddraw_generation;
+        if primary {
             // Wine: dst_impl->ddraw->cooperative_level: the surface's own object, not the newest
             // one (ddraw1.c test_cross_device_blt 11461: an exclusive object's primary flips
             // while a second, normal object exists; issue 1582).
-            let coop = state()
-                .ddraw_of_generation(sb.ddraw_generation)
+            let coop = st
+                .ddraw_of_generation(gen_id)
                 .map_or(0, |dd| dd.cooperative_level);
             if coop & crate::ddraw::methods::DDSCL_EXCLUSIVE == 0 {
                 return DD::ERR_NOEXCLUSIVEMODE;
             }
         }
-    }
-    // The chain: front, back, ... (each surface's complex next, made by CreateSurface or by
-    // AddAttachedSurface).
-    let mut chain = vec![s.clone()];
-    loop {
-        let next = chain.last().and_then(complex_next);
-        match next {
-            Some(n) if !chain.iter().any(|c| Rc::ptr_eq(c, &n)) => chain.push(n),
-            _ => break,
+        // The chain: front, back, ... (each surface's complex next, made by CreateSurface or by
+        // AddAttachedSurface).
+        let mut chain = vec![s];
+        loop {
+            let next = chain.last().and_then(|&c| st.complex_next(c));
+            match next {
+                Some(n) if !chain.contains(&n) => chain.push(n),
+                _ => break,
+            }
         }
-    }
-    if chain.len() < 2 {
-        return DD::ERR_NOTFLIPPABLE;
-    }
-    let stop = if target != 0 {
-        let Some((t, _)) = surface_of(target) else {
+        if chain.len() < 2 {
             return DD::ERR_NOTFLIPPABLE;
+        }
+        let stop = if target != 0 {
+            let Some((t, _)) = st.surface_addr(target) else {
+                return DD::ERR_NOTFLIPPABLE;
+            };
+            match chain.iter().position(|&c| c == t) {
+                Some(i) => i,
+                None => return DD::ERR_NOTFLIPPABLE,
+            }
+        } else {
+            chain.len().saturating_sub(1)
         };
-        match chain.iter().position(|c| Rc::ptr_eq(c, &t)) {
-            Some(i) => i,
-            None => return DD::ERR_NOTFLIPPABLE,
-        }
-    } else {
-        chain.len().saturating_sub(1)
+        let addrs = if target != 0 {
+            // An override swaps the front buffer's pixels with that surface's only (Wine: the
+            // src_impl branch, one ddraw_texture_rename_to each way).
+            // The memory's owner goes with it (issue 0924: a program's DDSD_LPSURFACE memory
+            // moved to a surface that would free it).
+            if let (Some(&front), Some(&other)) = (chain.first(), chain.get(stop)) {
+                if let (Some(a), Some(b)) = (
+                    st.surface(front).map(FlipMemory::of),
+                    st.surface(other).map(FlipMemory::of),
+                ) {
+                    if let Some(f) = st.surface_mut(front) {
+                        b.put(f);
+                    }
+                    if let Some(o) = st.surface_mut(other) {
+                        a.put(o);
+                    }
+                }
+                vec![front, other]
+            } else {
+                Vec::new()
+            }
+        } else {
+            // Rotate the pixels: front <- chain[1] <- ... <- chain[stop] <- old front (Wine's
+            // ddraw_texture_rename_to walk around the ring).
+            let ring = chain.get(..=stop).unwrap_or(&chain);
+            // Each memory block moves with whether it is the program's (issue 0924).
+            let memory: Vec<FlipMemory> = ring
+                .iter()
+                .filter_map(|&c| st.surface(c).map(FlipMemory::of))
+                .collect();
+            for (&c, m) in ring.iter().zip(memory.iter().cycle().skip(1)) {
+                if let Some(s) = st.surface_mut(c) {
+                    m.put(s);
+                }
+            }
+            ring.to_vec()
+        };
+        (addrs, primary, texture)
     };
-    if target != 0 {
-        // An override swaps the front buffer's pixels with that surface's only (Wine: the
-        // src_impl branch, one ddraw_texture_rename_to each way).
-        // The memory's owner goes with it (issue 0924: a program's DDSD_LPSURFACE memory
-        // moved to a surface that would free it).
-        if let (Some(front), Some(other)) = (chain.first(), chain.get(stop)) {
-            let a = FlipMemory::of(&front.borrow());
-            let b = FlipMemory::of(&other.borrow());
-            b.put(&mut front.borrow_mut());
-            a.put(&mut other.borrow_mut());
-            let addrs = [front.borrow().addr, other.borrow().addr];
-            crate::d3dim::bridge::flip_rotated(ctx, &addrs);
-        }
-    } else {
-        // Rotate the pixels: front <- chain[1] <- ... <- chain[stop] <- old front (Wine's
-        // ddraw_texture_rename_to walk around the ring).
-        let ring = chain.get(..=stop).unwrap_or(&chain);
-        // Each memory block moves with whether it is the program's (issue 0924).
-        let memory: Vec<FlipMemory> = ring.iter().map(|c| FlipMemory::of(&c.borrow())).collect();
-        for (c, m) in ring.iter().zip(memory.iter().cycle().skip(1)) {
-            m.put(&mut c.borrow_mut());
-        }
-        // Direct3D's GPU copies rotate with the pixels (d3dim bridge).
-        let addrs: Vec<u32> = ring.iter().map(|c| c.borrow().addr).collect();
+    // Direct3D's GPU copies rotate with the pixels (d3dim bridge).
+    if !addrs.is_empty() {
         crate::d3dim::bridge::flip_rotated(ctx, &addrs);
     }
     // Only a primary chain's flip reaches the screen (Wine: ddraw_surface1_Flip updates the front
     // buffer only for DDSCAPS_PRIMARYSURFACE); a texture or offscreen chain just rotates.
-    let (primary, texture) = {
-        let sb = s.borrow();
-        (
-            caps_has(&sb, DDSCAPS::PRIMARYSURFACE),
-            caps_has(&sb, DDSCAPS::TEXTURE),
-        )
-    };
     if primary {
         // A front buffer Direct3D drew is shown from GL, without reading it back (d3dim bridge).
-        let front = s.borrow().addr;
-        if !crate::d3dim::bridge::present_from_gpu(ctx, front) {
-            s.borrow_mut().present(&mut ctx.memory);
+        if !crate::d3dim::bridge::present_from_gpu(ctx, s) {
+            #[cfg(not(target_family = "wasm"))]
+            if !crate::pace::on() || host::refresh::has_explicit_max_fps() {
+                crate::pace::before_present(ctx);
+            }
+            present_surface(&mut ctx.memory, s);
         }
     }
     // A frame flip is the one thing a game does every frame no matter what it's doing, so it's
@@ -1918,7 +2124,7 @@ pub fn flip(ctx: &mut Context, this: u32, target: u32) -> DD {
     if !texture {
         #[cfg(test)]
         FLIP_PUMPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        crate::dsound::pump(ctx);
+        crate::ddraw::without_api_lock(|| crate::dsound::pump(ctx));
     }
     DD::OK
 }
@@ -1933,136 +2139,105 @@ pub fn flip(ctx: &mut Context, this: u32, target: u32) -> DD {
 /// surface is held by a reference.
 pub fn add_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD {
     let (s, iface) = surf!("AddAttachedSurface", this);
-    let Some((a, _)) = surface_of(attach) else {
-        return DD::ERR_INVALIDPARAMS;
-    };
-    // Which pairs the interface takes (Wine's ported checks, flip_chain.rs).
-    if !attach_allowed(&s.borrow(), &a.borrow(), iface == SurfIface::V7) {
-        return DD::ERR_CANNOTATTACHSURFACE;
-    }
-    // Wine: ddraw_surface_attach_surface.
-    if Rc::ptr_eq(&s, &a) {
-        return DD::ERR_CANNOTATTACHSURFACE;
-    }
-    // Windows (ddraw1.c 6548/6556, ddraw2.c 7188/7196, ddraw4.c 8871/8879, ddraw7.c 8977/8985,
-    // todo_wine: Wine takes a Z-buffer of any size): a Z-buffer smaller or larger than the
-    // surface is DDERR_CANNOTATTACHSURFACE.
-    {
-        let (sb, ab) = (s.borrow(), a.borrow());
+    let hr = {
+        let mut st = dd_lock();
+        let Some((a, _)) = st.surface_addr(attach) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        let (Some(sb), Some(ab)) = (st.surface(s), st.surface(a)) else {
+            return DD::ERR_INVALIDPARAMS;
+        };
+        // Which pairs the interface takes (Wine's ported checks, flip_chain.rs).
+        if !attach_allowed(sb, ab, iface == SurfIface::V7) {
+            return DD::ERR_CANNOTATTACHSURFACE;
+        }
+        // Wine: ddraw_surface_attach_surface.
+        if s == a {
+            return DD::ERR_CANNOTATTACHSURFACE;
+        }
+        // Windows (ddraw1.c 6548/6556, ddraw2.c 7188/7196, ddraw4.c 8871/8879, ddraw7.c 8977/8985,
+        // todo_wine: Wine takes a Z-buffer of any size): a Z-buffer smaller or larger than the
+        // surface is DDERR_CANNOTATTACHSURFACE.
         if ab.desc.ddsCaps.dwCaps.contains(DDSCAPS::ZBUFFER)
             && !sb.desc.ddsCaps.dwCaps.contains(DDSCAPS::ZBUFFER)
             && (ab.desc.dwWidth, ab.desc.dwHeight) != (sb.desc.dwWidth, sb.desc.dwHeight)
         {
             return DD::ERR_CANNOTATTACHSURFACE;
         }
-    }
-    if attachable_for_flip(&a.borrow()) {
-        let r = attach_for_flip(&s, &a);
-        if r == DD::OK {
-            surface_addref(attach);
-            a.borrow_mut().attached_by = Some(attach);
-            // A Direct3D device on either surface rebinds its targets (d3dim).
-            crate::d3dim::bridge::attached(ctx, this, attach);
+        if attachable_for_flip(ab) {
+            let r = attach_for_flip(&mut st, s, a);
+            if r == DD::OK {
+                if let Some(ab) = st.surface_mut(a) {
+                    ab.attached_by = Some(attach);
+                }
+            }
+            r
+        } else {
+            // Windows: a Z-buffer attached to one surface attaches to another as well, which then
+            // draws with it too (ddraw2.c test_edge_antialiasing 12379 and ddraw4.c 14504, todo_wine:
+            // Wine's first_attached check answers DDERR_SURFACEALREADYATTACHED).
+            let here = sb.explicit.contains(&a) || sb.attached == Some(a);
+            if ab.desc.ddsCaps.dwCaps.contains(DDSCAPS::ZBUFFER)
+                && ab.explicit.is_empty()
+                && ab.primary.is_some_and(|p| p != s)
+                && !here
+            {
+                if let Some(ab) = st.surface_mut(a) {
+                    ab.extra_parents.push((s, attach));
+                }
+                if let Some(sb) = st.surface_mut(s) {
+                    sb.explicit.push(a);
+                }
+                DD::OK
+            } else {
+                // Wine: "already attached somewhere": `next_attached` (something is attached to it: ddraw2.c
+                // test_surface_attachment 7129, the reverse of a live attachment; issue 1581) or
+                // `first_attached != Surf` (it is attached to another surface).
+                // Windows (ddraw4.c 8925, ddraw7.c 9031, todo_wine: Wine answers
+                // DDERR_SURFACEALREADYATTACHED): attaching it to the same surface again through another
+                // interface than the one that attached it is DDERR_CANNOTATTACHSURFACE (through the same
+                // one, DDERR_SURFACEALREADYATTACHED below: ddraw1.c 6597, ddraw4.c 8923).
+                let attached_through = if ab.primary == Some(s) {
+                    ab.attached_by
+                } else {
+                    ab.extra_parents
+                        .iter()
+                        .find(|&&(p, _)| p == s)
+                        .map(|&(_, by)| by)
+                };
+                if attached_through.is_some_and(|by| by != attach) {
+                    return DD::ERR_CANNOTATTACHSURFACE;
+                }
+                if ab.primary.is_some() || !ab.explicit.is_empty() || here {
+                    return DD::ERR_SURFACEALREADYATTACHED;
+                }
+                if let Some(ab) = st.surface_mut(a) {
+                    ab.primary = Some(s);
+                    ab.attached_by = Some(attach);
+                }
+                if let Some(sb) = st.surface_mut(s) {
+                    sb.explicit.push(a);
+                }
+                DD::OK
+            }
         }
-        return r;
-    }
-    let (sb, ab) = (s.borrow(), a.borrow());
-    // Windows: a Z-buffer attached to one surface attaches to another as well, which then
-    // draws with it too (ddraw2.c test_edge_antialiasing 12379 and ddraw4.c 14504, todo_wine:
-    // Wine's first_attached check answers DDERR_SURFACEALREADYATTACHED).
-    let here = sb.explicit.iter().any(|e| Rc::ptr_eq(e, &a))
-        || sb.attached.as_ref().is_some_and(|e| Rc::ptr_eq(e, &a));
-    if ab.desc.ddsCaps.dwCaps.contains(DDSCAPS::ZBUFFER)
-        && ab.explicit.is_empty()
-        && ab.primary.as_ref().is_some_and(|p| !Rc::ptr_eq(p, &s))
-        && !here
-    {
-        let key = sb.addr;
-        drop((sb, ab));
-        surface_addref(attach);
-        a.borrow_mut()
-            .extra_parents
-            .push((Rc::downgrade(&s), key, attach));
-        s.borrow_mut().explicit.push(a.clone());
-        crate::d3dim::bridge::attached(ctx, this, attach);
-        return DD::OK;
-    }
-    // Wine: "already attached somewhere": `next_attached` (something is attached to it: ddraw2.c
-    // test_surface_attachment 7129, the reverse of a live attachment; issue 1581) or
-    // `first_attached != Surf` (it is attached to another surface).
-    // Windows (ddraw4.c 8925, ddraw7.c 9031, todo_wine: Wine answers
-    // DDERR_SURFACEALREADYATTACHED): attaching it to the same surface again through another
-    // interface than the one that attached it is DDERR_CANNOTATTACHSURFACE (through the same
-    // one, DDERR_SURFACEALREADYATTACHED below: ddraw1.c 6597, ddraw4.c 8923).
-    let attached_through = if ab.primary.as_ref().is_some_and(|p| Rc::ptr_eq(p, &s)) {
-        ab.attached_by
-    } else {
-        ab.extra_parents
-            .iter()
-            .find(|(p, _, _)| p.upgrade().is_some_and(|p| Rc::ptr_eq(&p, &s)))
-            .map(|&(_, _, by)| by)
     };
-    if attached_through.is_some_and(|by| by != attach) {
-        return DD::ERR_CANNOTATTACHSURFACE;
+    if hr == DD::OK {
+        surface_addref(attach);
+        // A Direct3D device on either surface rebinds its targets (d3dim).
+        crate::d3dim::bridge::attached(ctx, this, attach);
     }
-    if ab.primary.is_some()
-        || !ab.explicit.is_empty()
-        || sb.explicit.iter().any(|e| Rc::ptr_eq(e, &a))
-        || sb.attached.as_ref().is_some_and(|e| Rc::ptr_eq(e, &a))
-    {
-        return DD::ERR_SURFACEALREADYATTACHED;
-    }
-    drop((sb, ab));
-    surface_addref(attach);
-    a.borrow_mut().primary = Some(s.clone());
-    a.borrow_mut().attached_by = Some(attach);
-    s.borrow_mut().explicit.push(a.clone());
-    // A Z-buffer on a Direct3D device's render target becomes its depth buffer (d3dim).
-    crate::d3dim::bridge::attached(ctx, this, attach);
-    DD::OK
+    hr
 }
 
 /// A Z-buffer detached from (or outliving) its first surface: the next surface it is attached
 /// to (extra_parents) becomes its first, so `primary` and `attached_by` stay its attachment.
 pub(crate) fn promote_extra_parent(z: &mut crate::ddraw::Surface) {
-    while !z.extra_parents.is_empty() {
-        let (p, _, by) = z.extra_parents.remove(0);
-        if let Some(p) = p.upgrade() {
-            z.primary = Some(p);
-            z.attached_by = Some(by);
-            return;
-        }
+    if !z.extra_parents.is_empty() {
+        let (p, by) = z.extra_parents.remove(0);
+        z.primary = Some(p);
+        z.attached_by = Some(by);
     }
-}
-
-// provenance: wine-informed dlls/ddraw/surface.c complex_array[0] (LGPL-2.1-or-later)
-/// The surface after `x` in its flip ring: Wine's complex_array[0], one link whether the chain
-/// was made by CreateSurface (`attached`, the last back buffer's `ring_root`) or by
-/// AddAttachedSurface (`flip_next`, which takes precedence where it was spliced in).
-pub(crate) fn complex_next(x: &SurfRc) -> Option<SurfRc> {
-    let b = x.borrow();
-    b.flip_next
-        .as_ref()
-        .and_then(|w| w.upgrade())
-        .or_else(|| b.attached.clone())
-        .or_else(|| b.ring_root.as_ref().and_then(|w| w.upgrade()))
-}
-
-// provenance: wine-informed dlls/ddraw/surface.c ddraw_surface_attach_surface (LGPL-2.1-or-later)
-/// Make `next` the surface after `s`: through `flip_next` unless that is what `s`'s own
-/// CreateSurface link already gives.
-pub(super) fn set_complex_next(s: &SurfRc, next: Option<&SurfRc>) {
-    let own = {
-        let b = s.borrow();
-        b.attached
-            .clone()
-            .or_else(|| b.ring_root.as_ref().and_then(|w| w.upgrade()))
-    };
-    let link = match (next, own) {
-        (Some(n), Some(o)) if Rc::ptr_eq(n, &o) => None,
-        (n, _) => n.map(Rc::downgrade),
-    };
-    s.borrow_mut().flip_next = link;
 }
 
 /// delete_attached_surface (below), then the WM_DISPLAYCHANGE of a DirectDraw object whose last
@@ -2081,24 +2256,29 @@ pub fn delete_attached_surface(ctx: &mut Context, this: u32, attach: u32) -> DD 
 /// Detached, it loses the reference the attachment held.
 fn delete_attached_surface_inner(ctx: &mut Context, this: u32, attach: u32) -> DD {
     let (s, iface) = surf!("DeleteAttachedSurface", this);
-    let Some((a, _)) = surface_of(attach) else {
-        return DD::ERR_CANNOTDETACHSURFACE;
-    };
-    if attachable_for_flip(&a.borrow()) {
-        // Windows gives the surface after the detached one in the ring an extra reference,
-        // unless that is this surface (a two-surface ring) or it was itself attached with
-        // AddAttachedSurface (its attachment's reference stands for the new link):
-        // ddraw1.c test_flip 5771 and test_surface_attachment 6478 (todo_wine; Wine adds
-        // none), 6328 and 6344 (none).
-        let after =
-            complex_next(&a).filter(|n| !Rc::ptr_eq(n, &s) && n.borrow().attached_by.is_none());
-        let r = detach_from_flip(ctx, &s, &a);
-        if r == DD::OK {
-            if let Some(n) = after {
+    let (hr, to_release) = {
+        let mut st = dd_lock();
+        let Some((a, _)) = st.surface_addr(attach) else {
+            return DD::ERR_CANNOTDETACHSURFACE;
+        };
+        let is_flip = st.surface(a).is_some_and(attachable_for_flip);
+        if is_flip {
+            // Windows gives the surface after the detached one in the ring an extra reference,
+            // unless that is this surface (a two-surface ring) or it was itself attached with
+            // AddAttachedSurface (its attachment's reference stands for the new link):
+            // ddraw1.c test_flip 5771 and test_surface_attachment 6478 (todo_wine; Wine adds
+            // none), 6328 and 6344 (none).
+            let after = st
+                .complex_next(a)
+                .filter(|&n| n != s && st.surface(n).is_some_and(|nb| nb.attached_by.is_none()));
+            let (r, by) = detach_from_flip(&mut st, s, a);
+            if r == DD::OK
+                && let Some(n_addr) = after
+                && let Some(n) = st.surface_mut(n_addr)
+            {
                 // On the interface of `this`'s version; the next surface without one (a
                 // QueryInterface'd version on one side only) takes it on the interface it was
                 // created as: which one Windows counts it on then is untested.
-                let mut n = n.borrow_mut();
                 let mut on = iface;
                 if n.ifaces.at(on) == 0 {
                     crate::faked::faked!(
@@ -2108,98 +2288,114 @@ fn delete_attached_surface_inner(ctx: &mut Context, this: u32, attach: u32) -> D
                     on = n.version;
                 }
                 n.refs = n.refs.saturating_add(1);
-                let r = n.iface_refs.at(on).saturating_add(1);
-                n.iface_refs.set(on, r);
+                let rc = n.iface_refs.at(on).saturating_add(1);
+                n.iface_refs.set(on, rc);
                 let e = n.detach_extra.at(on).saturating_add(1);
                 n.detach_extra.set(on, e);
             }
-            crate::d3dim::bridge::detached(ctx, this, attach);
+            (r, by)
+        } else {
+            let pos = st
+                .surface(s)
+                .and_then(|sb| sb.explicit.iter().position(|&e| e == a));
+            // Wine: `attachment->first_attached != surface`: DDERR_CANNOTDETACHSURFACE.
+            let Some(pos) = pos else {
+                return DD::ERR_CANNOTDETACHSURFACE;
+            };
+            // A further render target of a Z-buffer (extra_parents): its own attachment goes.
+            let extra = st
+                .surface(a)
+                .and_then(|ab| ab.extra_parents.iter().position(|&(p, _)| p == s));
+            if let Some(i) = extra {
+                if st
+                    .surface(a)
+                    .and_then(|ab| ab.extra_parents.get(i).map(|&(_, by)| by))
+                    != Some(attach)
+                {
+                    return DD::ERR_SURFACENOTATTACHED;
+                }
+                if let Some(sb) = st.surface_mut(s) {
+                    sb.explicit.remove(pos);
+                }
+                if let Some(ab) = st.surface_mut(a) {
+                    ab.extra_parents.remove(i);
+                }
+                (DD::OK, Some(attach))
+            } else {
+                if st.surface(a).and_then(|ab| ab.attached_by) != Some(attach) {
+                    return DD::ERR_SURFACENOTATTACHED;
+                }
+                if let Some(sb) = st.surface_mut(s) {
+                    sb.explicit.remove(pos);
+                }
+                if let Some(ab) = st.surface_mut(a) {
+                    ab.primary = None;
+                    ab.attached_by = None;
+                    promote_extra_parent(ab);
+                }
+                (DD::OK, Some(attach))
+            }
         }
-        return r;
-    }
-    let pos = s.borrow().explicit.iter().position(|e| Rc::ptr_eq(e, &a));
-    // Wine: `attachment->first_attached != surface`: DDERR_CANNOTDETACHSURFACE.
-    let Some(pos) = pos else {
-        return DD::ERR_CANNOTDETACHSURFACE;
     };
-    // A further render target of a Z-buffer (extra_parents): its own attachment goes.
-    let key = s.borrow().addr;
-    let extra = a.borrow().extra_parents.iter().position(|x| x.1 == key);
-    if let Some(i) = extra {
-        if a.borrow().extra_parents.get(i).map(|x| x.2) != Some(attach) {
-            return DD::ERR_SURFACENOTATTACHED;
-        }
-        s.borrow_mut().explicit.remove(pos);
-        a.borrow_mut().extra_parents.remove(i);
-        crate::ddraw::ddraw::release_surface(ctx, attach);
+    if let Some(by) = to_release {
+        crate::ddraw::ddraw::release_surface(ctx, by);
+    }
+    if hr == DD::OK {
         crate::d3dim::bridge::detached(ctx, this, attach);
-        return DD::OK;
     }
-    if a.borrow().attached_by != Some(attach) {
-        return DD::ERR_SURFACENOTATTACHED;
-    }
-    s.borrow_mut().explicit.remove(pos);
-    {
-        let mut ab = a.borrow_mut();
-        ab.primary = None;
-        ab.attached_by = None;
-        promote_extra_parent(&mut ab);
-    }
-    crate::ddraw::ddraw::release_surface(ctx, attach);
-    crate::d3dim::bridge::detached(ctx, this, attach);
-    DD::OK
+    hr
 }
 
-/// IDirectDrawGammaControl::GetGammaRamp. Wine: dlls/ddraw/surface.c
-/// ddraw_gamma_control_GetGammaRamp: NULL is DDERR_INVALIDPARAMS; a primary's ramp is the
-/// device's (the identity until SetGammaRamp), another surface's isn't written (an ERR there).
+/// IDirectDrawGammaControl::GetGammaRamp: the ramp of a primary surface, which is its DirectDraw
+/// object's (user32/gamma.rs; the identity until SetGammaRamp). NULL is DDERR_INVALIDPARAMS; another
+/// surface has none to give (DD_OK, nothing written).
+/// https://learn.microsoft.com/en-us/windows/win32/api/ddraw/nf-ddraw-idirectdrawgammacontrol-getgammaramp
+// Header: ddraw.h
 pub fn get_gamma_ramp(ctx: &mut Context, this: u32, ramp: u32) -> DD {
     let (s, _) = surf!("GetGammaRamp", this);
     if ramp == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
-    let s = s.borrow();
-    if !caps_has(&s, DDSCAPS::PRIMARYSURFACE) {
-        return DD::OK;
-    }
-    let words: Vec<u16> = match &s.gamma {
-        Some(g) => g.clone(),
-        None => (0..3)
-            .flat_map(|_| (0..=255u8).map(|v| u16::from_le_bytes([v, v])))
-            .collect(),
+    let generation = {
+        let st = dd_lock();
+        let Some(s) = st.surface(s) else {
+            return DD::ERR_INVALIDOBJECT;
+        };
+        if !caps_has(s, DDSCAPS::PRIMARYSURFACE) {
+            return DD::OK;
+        }
+        s.ddraw_generation
     };
-    if !crate::guest::write_bytes(&mut ctx.memory, ramp, words.as_bytes()) {
+    let words = crate::user32::gamma::get(crate::user32::gamma::Owner::Ddraw(generation));
+    if !crate::user32::gamma::write(&mut ctx.memory, ramp, &words) {
         crate::guest::bad_pointer("IDirectDrawGammaControl::GetGammaRamp", ramp);
         return DD::ERR_INVALIDPARAMS;
     }
     DD::OK
 }
 
-/// IDirectDrawGammaControl::SetGammaRamp. Wine: dlls/ddraw/surface.c
-/// ddraw_gamma_control_SetGammaRamp: NULL is DDERR_INVALIDPARAMS; a primary's ramp becomes the
-/// device's (kept and answered; the screen doesn't apply it here, faked); another surface's is
-/// ignored (an ERR there).
+/// IDirectDrawGammaControl::SetGammaRamp: "Sets the red, green, and blue gamma ramps for the
+/// primary surface", in force while its DirectDraw object has exclusive mode (user32/gamma.rs). NULL is
+/// DDERR_INVALIDPARAMS; another surface's is ignored (DD_OK).
+/// https://learn.microsoft.com/en-us/windows/win32/api/ddraw/nf-ddraw-idirectdrawgammacontrol-setgammaramp
+// Header: ddraw.h
 pub fn set_gamma_ramp(ctx: &mut Context, this: u32, ramp: u32) -> DD {
     let (s, _) = surf!("SetGammaRamp", this);
     if ramp == 0 {
         return DD::ERR_INVALIDPARAMS;
     }
-    if !caps_has(&s.borrow(), DDSCAPS::PRIMARYSURFACE) {
+    let Some(generation) = dd_lock()
+        .surface(s)
+        .filter(|s| caps_has(s, DDSCAPS::PRIMARYSURFACE))
+        .map(|s| s.ddraw_generation)
+    else {
         return DD::OK;
-    }
-    let Some(bytes) = crate::guest::bytes(&ctx.memory, ramp, 1536) else {
+    };
+    let Some(words) = crate::user32::gamma::read(&ctx.memory, ramp) else {
         crate::guest::bad_pointer("IDirectDrawGammaControl::SetGammaRamp", ramp);
         return DD::ERR_INVALIDPARAMS;
     };
-    let words = bytes
-        .chunks_exact(2)
-        .map(|w| w.try_into().map_or(0, u16::from_le_bytes))
-        .collect();
-    crate::faked::faked!(
-        "ddraw",
-        "SetGammaRamp: the ramp is kept but the screen doesn't apply it"
-    );
-    s.borrow_mut().gamma = Some(words);
+    crate::user32::gamma::set(crate::user32::gamma::Owner::Ddraw(generation), words);
     DD::OK
 }
 

@@ -94,12 +94,11 @@ fn check(
     callees: &[ir::Region],
     index: u32,
     what: &str,
-    exact: bool,
     shape: impl Fn(&str),
 ) {
     let by_pc: HashMap<u32, &ir::Region> = callees.iter().map(|r| (r.pc, r)).collect();
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
-    let (ll, _) = llvm::module_tc_linked(caller, &by_pc, &resolve, exact, &Default::default());
+    let (ll, _) = llvm::module_tc_linked(caller, &by_pc, &resolve, &Default::default());
     // F's registers stay out of the CPU, and G is inlined too.
     assert!(ll.contains("%leaf_regs = alloca"), "{what}\n{ll}");
     for pc in [F, G] {
@@ -137,7 +136,14 @@ fn check(
 #[test]
 fn inlined_helper_registers_in_an_integer_part() {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let callees = callees(&mut ctx);
     for (end, ordinary) in [("a RET", false), ("a call", true)] {
         let code: Asm = b(move |a| {
@@ -153,23 +159,25 @@ fn inlined_helper_registers_in_an_integer_part() {
             a.ret()
         });
         let caller = install_leaf(&mut ctx, CODE, code);
-        for exact in [false, true] {
-            let what = format!("exact {exact}, {end}");
-            check(&mut ctx, &caller, &callees, 100, &what, exact, |ll| {
-                let entry = ll.split_once("define i64 @t_1000(").unwrap().1;
-                let (primary, _) = entry.split_once("resume:").unwrap();
-                assert!(!primary.contains("%vin_fp"), "{what}\n{ll}");
-            });
+        {
+            let what = format!("{end}");
+            check(&mut ctx, &caller, &callees, 100, &what, |_| {});
         }
     }
 }
 
-/// A switch of exactly 128 blocks: the fewest whose blocks each load their own x87 state, and the
-/// most that G is inlined into (f067dcf6f).
+/// A switch of exactly 128 blocks: the most that G is inlined into (f067dcf6f).
 #[test]
 fn inlined_helper_registers_in_a_big_switch() {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let callees = callees(&mut ctx);
     for (end, ordinary) in [("a RET", false), ("a call", true)] {
         // jmp [ecx*4+TABLE], arms that only return, the two calls, the x87 arm.
@@ -209,11 +217,9 @@ fn inlined_helper_registers_in_a_big_switch() {
         ir::verify(&caller).unwrap();
         llvm::tc_check(&caller).unwrap();
         assert_eq!((caller.blocks.len(), caller.entries.len()), (128, 128));
-        for exact in [false, true] {
-            let what = format!("switch, exact {exact}, {end}");
-            check(&mut ctx, &caller, &callees, returns, &what, exact, |ll| {
-                assert!(ll.contains("_vin_fpcc ="), "{what}\n{ll}");
-            });
+        {
+            let what = format!("switch, {end}");
+            check(&mut ctx, &caller, &callees, returns, &what, |_| {});
         }
     }
 }

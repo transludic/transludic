@@ -174,7 +174,7 @@ LAST_FUNCTION = 1 << 20
 # What the modules may use (the same for each of Binaryen's tools).
 FEATURES = ["--enable-threads", "--enable-bulk-memory", "--enable-mutable-globals",
             "--enable-nontrapping-float-to-int", "--enable-sign-ext", "--enable-simd",
-            "--enable-reference-types", "--enable-multivalue"]
+            "--enable-reference-types", "--enable-multivalue", "--enable-tail-call"]
 
 
 

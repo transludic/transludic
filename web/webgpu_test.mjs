@@ -141,6 +141,7 @@ writeFileSync(join(dir, "screen.js"), "export function setGameSize() {}\n");
 writeFileSync(join(dir, "gpuloss.js"), (await transformWithOxc(readFileSync(new URL("./gpuloss.ts", import.meta.url), "utf8"), "gpuloss.ts", { lang: "ts" })).code);
 // (and gpuloss.ts's own runningtime.ts import)
 writeFileSync(join(dir, "runningtime.js"), (await transformWithOxc(readFileSync(new URL("./runningtime.ts", import.meta.url), "utf8"), "runningtime.ts", { lang: "ts" })).code);
+writeFileSync(join(dir, "gamma.js"), (await transformWithOxc(readFileSync(new URL("./gamma.ts", import.meta.url), "utf8"), "gamma.ts", { lang: "ts" })).code);
 writeFileSync(join(dir, "webgpu.mjs"), code.replace(/"\.\/screen\.js"/, '"./screen.js"'));
 const { WebGPUPlayer, MAGIC, requestGpu } = await import(join(dir, "webgpu.mjs"));
 

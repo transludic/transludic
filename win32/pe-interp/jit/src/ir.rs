@@ -57,6 +57,10 @@ pub enum Bin {
     /// SSE's NaN rules (Intel SDM vol. 1, table 4-7): a NaN operand comes back quiet, the
     /// first one if both are NaNs; an invalid operation (inf - inf, 0 * inf) gives the default
     /// NaN 0xffc0_0000. Denormals in and out, as MXCSR's reset value has it.
+    /// llvm.rs lowers these (FDiv, Op::F32Sqrt, the packed and the double forms too) to LLVM's
+    /// own operation and nothing more: a NaN result is some NaN, not necessarily x86's
+    /// (deusex-web issue 15: NaN bits aren't kept). wasm.rs keeps x86's, for the JIT's
+    /// byte-for-byte check against the interpreter.
     FAdd,
     FSub,
     FMul,
@@ -95,6 +99,13 @@ pub struct Exit {
     pub pc: V,
     pub frame: u32,
     pub next: u32,
+    /// Tracked arithmetic flags (iced `RflagsBits`) this exit may observe; 0 when none.
+    pub flags: u32,
+    /// True for the fallback exit of an incomplete jump table (e.g., an unbounded table whose
+    /// inline target list was trimmed against a suspected neighbour, or whose cross-function
+    /// unkept targets go through the dispatcher): `facts.rs::table_default` must treat this
+    /// exit as reachable, not dead.
+    pub incomplete: bool,
     pub state: [V; NP],
 }
 
@@ -131,6 +142,13 @@ pub const EXIT_TRAP: u32 = runtime::exit_kind::EXIT_TRAP;
 /// aren't the ones the compiled code was made from. The runtime runs it in the interpreter, as
 /// for EXIT_GAP, and counts it (runtime ircount::guard).
 pub const EXIT_GUARD: u32 = runtime::exit_kind::EXIT_GUARD;
+/// tc: a jump, a fall-through or a call's return to `pc`, a block of another chunk of the same
+/// split function (front::Formed::with_chunks, `Region::chunks`). No function returns it: the
+/// LLVM back end makes it a tail call of that chunk (llvm_chunk.rs), or a return of that
+/// address with `EXIT_RET` where it can't (the module for every target, a sibling that isn't
+/// lowered, an interrupt wanted): up to the trampoline, as Rust mode's `goto` there. The JIT's
+/// back ends never see it.
+pub const EXIT_CHUNK: u32 = runtime::exit_kind::EXIT_CHUNK;
 
 /// An edge to a block of the region, with its arguments. `count`: the guest instructions run in
 /// this block up to and including the branch. A back edge has `poll`: the exit taken instead
@@ -178,7 +196,8 @@ pub struct Call {
     /// is CF (e.g. an INC or DEC before a branch back to another call).
     pub flags_carry_only: bool,
     /// tc: the exit kind back at the return address when `cont` is none: `EXIT_NEXT`, or
-    /// `EXIT_RET` when a sibling chunk's block starts there (front::Formed::with_siblings).
+    /// `EXIT_RET` when a sibling chunk's block starts there (front::Formed::with_siblings),
+    /// `EXIT_CHUNK` with front::Formed::with_chunks.
     pub after: u32,
 }
 
@@ -217,6 +236,14 @@ pub enum Op {
     /// that one included, by how they run: [inline, through a runtime helper]. Added to the
     /// runtime's executed-instruction counters (`tcir_count`, runtime ircount.rs). No value.
     Count([u32; 2]),
+    /// tc coverage (`TC_COVERAGE=1` / `TC_COVERAGE=counts`): marks guest block `idx` in the
+    /// module's coverage array. When `tick == 0`, stores 1 (`TC_COVERAGE=1`); when `tick > 0`,
+    /// saturating-increments the byte up to 255 and charges `tick` guest instructions to
+    /// `tcir_cov_tick` (`TC_COVERAGE=counts`). No value.
+    Cov {
+        idx: u32,
+        tick: u32,
+    },
     /// The value: guest memory's `size` bytes at `addr` before an atomic swap with `val`
     /// (xchg with memory where Rust mode makes it atomic, TC_ATOMICS: runtime
     /// Memory::atomic_swap through `tcir_xchg`). tc only.
@@ -327,11 +354,12 @@ pub enum Op {
     /// The value: the single's square root (bits), round to nearest, by SSE's NaN rules as
     /// Bin::FAdd's: a NaN comes back quiet, a negative non-zero gives the default NaN
     /// 0xffc0_0000, -0 stays -0 (Intel SDM vol. 2B SQRTSS; runtime interp_isa.rs Sqrtss).
+    /// llvm.rs: any NaN (Bin::FAdd).
     F32Sqrt(V),
-    /// ldmxcsr of the value: MXCSR isn't modelled, so the runtime only reports a mode it would
-    /// ignore (runtime fpu.rs ldmxcsr, as Rust mode's codegen/sse.rs calls it). tc only
-    /// (`tcir_ldmxcsr`).
+    /// ldmxcsr of the value: writes `ctx.cpu.mxcsr` and reports unmodelled modes (`tcir_ldmxcsr`).
     Ldmxcsr(V),
+    /// stmxcsr: reads `ctx.cpu.mxcsr` (`tcir_stmxcsr`, F7).
+    Stmxcsr,
     /// One unaligned 16-byte guest access, as in interp_isa::xget/xset.
     /// The base address wraps at 32 bits once, before accessing any lane.
     /// Load128 returns dword 0, with the rest read through PackedLane. tc only.
@@ -395,6 +423,20 @@ pub enum Op {
         seg: u8,
         state: [V; NP],
     },
+    /// Flat DOS programs (front_dos.rs): the value of runtime's `tcir_dos(st, id, a, b)`
+    /// (runtime tcir_dos.rs names the operations). With `state`, that goes to the state struct
+    /// first, and the front end reads it back after. tc only.
+    Dos {
+        id: u32,
+        a: V,
+        b: V,
+        state: Option<Box<[V; NP]>>,
+    },
+    /// Flat DOS programs: 1 while an interrupt is requested (runtime::interrupt::max_depth()
+    /// is 0). tc only.
+    DosDue,
+    /// Flat DOS programs: the base of this selector (runtime::dos::seg_base_of). tc only.
+    SegBase(V),
     /// A promoted local slot (tc: a guest stack slot).
     LoadSlot(u32),
     StoreSlot(u32, V),
@@ -429,8 +471,8 @@ pub enum Op {
 /// are bytes, `W` words, `D` dwords.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Packed {
-    /// Four singles, with the same per-lane NaN bits as Bin::FAdd
-    /// and F32Sqrt. SqrtPs uses only the source (b).
+    /// Four singles, each lane as Bin::FAdd and F32Sqrt (llvm.rs: any NaN, as there). SqrtPs
+    /// uses only the source (b).
     AddPs,
     SubPs,
     MulPs,
@@ -527,6 +569,24 @@ pub enum Packed {
     /// paddq, psubq: wrapping qwords.
     AddQ,
     SubQ,
+    /// pshufw (wide=false), pshuflw (wide=true, hi=false), pshufhw (wide=true, hi=true):
+    /// shuffle the four 16-bit words of the low (or high) 64-bit half of `b` by `imm8`.
+    ShufW(bool, u8),
+    /// movmskps, movmskpd, pmovmskb: the top bit of each of `b`'s singles, doubles or bytes,
+    /// lane i's as bit i of the result (Intel SDM vol. 2B MOVMSKPS, MOVMSKPD, PMOVMSKB; runtime
+    /// sse.rs movmskps, movmskpd, ops/mmx.rs pmovmskb). The result is that one integer (no
+    /// `PackedLane` reads it) and `a` is not read. The first two on xmm only.
+    MaskPs,
+    MaskPd,
+    MaskB,
+}
+
+impl Packed {
+    /// Whether the operation is a sign mask (`MaskPs`, `MaskPd`, `MaskB`): its result is one
+    /// integer, as a `Bin`'s, not a vector.
+    pub fn is_mask(self) -> bool {
+        matches!(self, Packed::MaskPs | Packed::MaskPd | Packed::MaskB)
+    }
 }
 
 /// The x87 stack as the interpreter keeps it (runtime fpu.rs): f64 st[8] at S_ST and the top
@@ -581,15 +641,8 @@ pub enum X87 {
     St0I64Lo,
     St0I64Hi,
     /// st(d) = st(d) op the source, or the source op st(d) for the reversed ops (fsubr,
-    /// fdivr): f64 arithmetic as the interpreter's (runtime interp_isa.rs fpu; the condition
-    /// codes untouched), rounded by the control word's precision and rounding control (S_FCW
-    /// bits 8-11; runtime fpu_pc.rs x87_add .. x87_div, deusex-web issue 2463: wasm.rs by the
-    /// region's X87Mode, the host's where its own could differ; tc calls the host's when the
-    /// control word, with the runtime's PC force, isn't plain). In exact mode a NaN
-    /// result takes the x87's bits (runtime sse.rs x87_nan64, probed on hardware; not SSE's
-    /// first-operand rule): of two NaNs a QNaN over an SNaN, else the larger significand,
-    /// quieted (equal significands: the positive one); one NaN quieted; none, the default NaN
-    /// 0xfff8_0000_0000_0000 (Intel SDM vol. 1 table 4-7, x87 column).
+    /// fdivr). Leaves condition codes untouched. tc uses FP64 and the browser
+    /// JIT uses the region's X87Mode.
     Arith(FOp, u32, FSrc),
     /// The value: the condition codes after comparing st(0) with the source (fcom, fucom and
     /// their popping forms), as runtime fpu.rs FPU::compared: C0 (0x100) if less, C3 (0x4000)
@@ -625,7 +678,10 @@ pub enum X87 {
 
 /// Scalar SSE2 double ops on the low 64 bits of XMM registers in the state struct (S_XMM; the
 /// front end reloads lanes it holds after one), as the interpreter's (runtime interp_isa.rs sse:
-/// f64 arithmetic, round to nearest, x86's NaN rules from issue 2278).
+/// f64 arithmetic, round to nearest, x86's NaN rules from issue 2278). llvm.rs gives a NaN
+/// result of Add/Sub/Mul/Div/Sqrt, ToF32 and an F32 source some NaN, not necessarily x86's
+/// (Bin::FAdd); what a NaN operand decides stays x86's: Min/Max's choice, Cmp's flags, ToI32's
+/// 0x8000_0000.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sd {
     /// xmm(d)'s low double = op(it, the source); its high 64 bits are untouched. Add/Sub/Mul/
@@ -719,6 +775,9 @@ pub enum FpuImage {
     Xtract,
     Bld,
     Bstp,
+    /// Sync deferred MMX-mode transition and dirty-slot bitmask to `ctx.cpu.fpu` before a
+    /// state-image save (`fnsave`/`fnstenv`/`fxsave`): `0x100 | (mask << 16)`.
+    MmxSync(u8),
 }
 
 impl FpuImage {
@@ -735,6 +794,7 @@ impl FpuImage {
             FpuImage::Xtract => return 16,
             FpuImage::Bld => return 17,
             FpuImage::Bstp => return 18,
+            FpuImage::MmxSync(mask) => return 0x100 | ((mask as u32) << 16),
         };
         k | (wide as u32) << 2
     }
@@ -825,6 +885,12 @@ pub struct Region {
     /// A chunk of a split tc function. A call to its own PC may enter
     /// with live flags from another chunk.
     pub split: bool,
+    /// tc, a chunk lowered with front::Formed::with_chunks: each block of its sibling chunks
+    /// and the entry of the chunk it is in (the name of that chunk's function), for the
+    /// `EXIT_CHUNK` exits. Empty otherwise.
+    pub chunks: std::collections::HashMap<u32, u32>,
+    /// With `chunks`: the whole function's entry.
+    pub whole: u32,
     pub blocks: Vec<Block>,
     /// Local slots used (`LoadSlot`/`StoreSlot` indices are below this).
     pub slots: u32,
@@ -836,8 +902,33 @@ pub struct Region {
     /// with that block's parameters from the state struct; an entry pc not listed leaves with
     /// `EXIT_ENTRY`.
     pub entries: Vec<(u32, B)>,
+    /// tc: the instructions left to an interpreter step (front.rs `Formed::stepped`). An
+    /// `EXIT_TRAP` at one of them comes back, by dispatch.
+    pub stepped: std::collections::HashSet<u32>,
     /// The control words its x87 ops are emitted for (front.rs lower_cfg).
     pub x87: X87Mode,
+    /// A flat DOS program's function (front_dos.rs): calls pass the flags both ways, and the
+    /// back end leaves out the Windows-only call shapes.
+    pub dos: bool,
+    /// True if any instruction in the region writes the direction flag (`cld`, `std`, `popf`,
+    /// `popfd`, `iret`, `iretd`). Used by flat-DOS lowering (H72) so only functions that change
+    /// `DF` force `writes_direction` on calls and exits.
+    pub writes_df: bool,
+    /// A real-mode 16-bit DOS function (front_real.rs): 16-bit segmented addressing, 16-bit
+    /// `SS:SP` stack, full flag + DF preservation, VGA planar memory guards, and real-mode
+    /// interrupts/divide errors.
+    pub real: bool,
+    /// tc: indices of `End::RepLoop` blocks in `blocks` (bounded short-count element loops for
+    /// `rep movs` / `rep stos`, entered only with `1 <= ecx <= front::REP_INLINE`).
+    pub rep_loops: Vec<B>,
+    /// A `TC_HOOK` function: calls `tcir_entry_hook` at its primary entry before running its
+    /// body, and is never inlined or bypassed by callers.
+    pub hooked: bool,
+    /// Number of `ret` instructions where `front.rs` dropped flags because ESP was unknown (H433).
+    pub unknown_esp_rets: u32,
+    /// True when `front.rs` lowered this region with `returns_flags == false`, so any remaining
+    /// `x.flags != 0` on `EXIT_RET` marks a `may_be_intra` return (`push T; ret`).
+    pub drop_ret_flags: bool,
 }
 
 /// The x87 control words a region's ops that round by the control word (X87::Arith, fsqrt,
@@ -905,9 +996,11 @@ impl Op {
                 | Op::CmpXchg8 { locked: true, .. }
                 | Op::RepStr { .. }
                 | Op::PortIn(_)
+                | Op::Dos { .. }
                 | Op::X87(X87::Rt(_) | X87::Prem(_))
                 | Op::MaskMov { .. }
                 | Op::Ldmxcsr(_)
+                | Op::Stmxcsr
         )
     }
 }
@@ -1014,15 +1107,14 @@ pub const S_ST: u32 = 328;
 /// The x87 control word (runtime FPU::control, zero-extended), with the stack: fldcw and fnstcw
 /// move it, fist/fistp round by its RC field.
 pub const S_FCW: u32 = 392;
-/// tc only: the last control word fldcw loaded in the function whose PC isn't 53 bits, |
-/// 0x10000 (0: none), for the notice at the exit (llvm.rs `fcw_note` -> runtime note_control,
-/// as the interpreter's FPU::set_control; deusex-web issue 2552). The JIT leaves at such a
-/// fldcw instead (front.rs EXIT_NOTE).
+/// Reserved word below the chain's return address stack.
 pub const S_FCWNOTE: u32 = 396;
 /// The return addresses of a chain's open calls (S_SP).
 pub const S_RETS: u32 = 400;
 pub const RETS: u32 = 16;
-pub const STATE_SIZE: u32 = S_RETS + 4 * RETS;
+/// The SSE control/status register (runtime CPU::mxcsr), copied in for regions that run stmxcsr.
+pub const S_MXCSR: u32 = S_RETS + 4 * RETS;
+pub const STATE_SIZE: u32 = (S_MXCSR + 4).next_multiple_of(16);
 
 /// The state struct offset of vector register `r`'s 32-bit lane `lane`: xmm0-7 are 0-7, mm0-7
 /// are 8-15.
@@ -1039,8 +1131,8 @@ pub fn param_off(k: u32) -> u32 {
     if k == P_FLAGS { S_FLAGS } else { k * 4 }
 }
 
-/// Checks the region's invariants (debug builds and tests): every block ends in exactly one
-/// terminator, values are defined before use, edges name existing blocks.
+/// Checks the region's invariants: every block ends in exactly one terminator, values are defined
+/// before use, edges name existing blocks.
 pub fn verify(r: &Region) -> Result<(), String> {
     let nb = r.blocks.len() as u32;
     if let Some((pc, b)) = r.entries.iter().find(|&&(_, b)| b >= nb) {
@@ -1078,7 +1170,14 @@ pub fn verify(r: &Region) -> Result<(), String> {
             let good = match op {
                 Op::Param(k) => (*k as usize) < NP,
                 Op::Const(_) | Op::LoadState(_) => true,
-                Op::Spin(_) | Op::Barrier | Op::Rdtsc | Op::Fence | Op::Count(_) => true,
+                Op::Spin(_)
+                | Op::Barrier
+                | Op::Rdtsc
+                | Op::Stmxcsr
+                | Op::Fence
+                | Op::Count(_)
+                | Op::Cov { .. }
+                | Op::DosDue => true,
                 Op::Swap { size, addr, val } => {
                     matches!(size, 1 | 2 | 4) && ok_v(*addr, i) && ok_v(*val, i)
                 }
@@ -1124,6 +1223,12 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 Op::RepStr {
                     size, seg, state, ..
                 } => matches!(size, 1 | 2 | 4) && *seg < 6 && state.iter().all(|&a| ok_v(a, i)),
+                Op::Dos { a, b, state, .. } => {
+                    ok_v(*a, i)
+                        && ok_v(*b, i)
+                        && state.iter().flat_map(|s| s.iter()).all(|&a| ok_v(a, i))
+                }
+                Op::SegBase(x) => ok_v(*x, i),
                 Op::FCmp64(b, v) => {
                     matches!(b, Bin::FEq | Bin::FLt | Bin::FLe | Bin::FUno)
                         && v.iter().all(|x| ok_v(*x, i))
@@ -1146,6 +1251,8 @@ pub fn verify(r: &Region) -> Result<(), String> {
                                 | MaxPs
                                 | CvtDq2Ps
                                 | CvtPs2Dq(_)
+                                | MaskPs
+                                | MaskPd
                         ))
                         && !matches!(op, CmpPs(8..))
                         && a.iter().chain(b).all(|x| ok_v(*x, i))
@@ -1156,7 +1263,9 @@ pub fn verify(r: &Region) -> Result<(), String> {
                         && match b.ops.get(*of as usize) {
                             Some(Op::Load128(_)) => *lane < 4,
                             Some(Op::Load64(_)) => *lane < 2,
-                            Some(Op::Packed { wide, .. }) => *lane < if *wide { 4 } else { 2 },
+                            Some(Op::Packed { op, wide, .. }) => {
+                                !op.is_mask() && *lane < if *wide { 4 } else { 2 }
+                            }
                             _ => false,
                         }
                 }
@@ -1225,4 +1334,16 @@ pub fn verify(r: &Region) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `r`, a copy of a function that the back end rewrote. An invariant that doesn't hold is a fault
+/// in tc and stops it, in every build. (A function as it was lowered: tc's tcir.rs try_ir.)
+pub fn verified(r: Region) -> Region {
+    if let Err(why) = verify(&r) {
+        panic!(
+            "tc IR: a copy of the function at {:#x} is wrong: {why}",
+            r.pc
+        );
+    }
+    r
 }

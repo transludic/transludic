@@ -25,8 +25,11 @@ fn wait_without_notify_buffers_as_before() {
             assert_eq!(next_mix_in(), None);
             let h = CreateEventA(&mut ctx, Ptr::new(0), true, false, Ptr::new(0));
             assert_eq!(WaitForSingleObject(&mut ctx, h, 30), 0x102); // WAIT_TIMEOUT
-            let b = &lock().buffers[&0x7300_0001];
-            assert_eq!((b.cursor, b.mixed, b.events.len()), (0.0, 0.0, 0));
+            {
+                let st = lock();
+                let b = &st.buffers[&0x7300_0001];
+                assert_eq!((b.cursor, b.mixed, b.events.len()), (0.0, 0.0, 0));
+            }
             assert!(SetEvent(&mut ctx, h));
             assert_eq!(WaitForSingleObject(&mut ctx, h, 30), 0);
         },

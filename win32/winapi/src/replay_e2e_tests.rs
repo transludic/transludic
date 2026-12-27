@@ -51,7 +51,8 @@ fn guest(ctx: &mut Context, _entry: u32) -> u32 {
     let p = ctx.memory.read::<u32>(ctx.cpu.regs.esp.wrapping_add(4));
     let v = ctx.memory.read::<u32>(p);
     if mode == READ_UNRECORDED {
-        let _ = ctx.memory.read::<u32>(UNREC);
+        // (black_box: an optimized build leaves out a read whose value nothing uses.)
+        std::hint::black_box(ctx.memory.read::<u32>(UNREC));
     }
     if mode == WRITE_UNRECORDED {
         ctx.memory.write::<u32>(STRAY, 1);
@@ -87,16 +88,13 @@ fn guest(ctx: &mut Context, _entry: u32) -> u32 {
 }
 
 fn context() -> Context {
-    let blocks: &'static [(u32, ContFn)] = Box::leak(Box::new([(BI, builtin as ContFn)]));
-    let funcs: &'static [(u32, runtime::FuncFn)] =
-        Box::leak(Box::new([(FN, guest as runtime::FuncFn)]));
     let mut ctx = Context::new(
         CPU::default(),
         0,
         0,
         Memory::leak_new(0x20_0000),
-        blocks,
-        funcs,
+        runtime::CodeMap::made(&[(BI, builtin as ContFn)]),
+        runtime::CodeMap::made(&[(FN, guest as runtime::FuncFn)]),
     );
     ctx.memory.write::<u32>(DATA, 5);
     ctx.memory.write::<u32>(UNREC, 0x1234);

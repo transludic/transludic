@@ -200,3 +200,112 @@ fn set_lod_add_dirty_rect_update_texture_and_lockable_rt_stretch() {
         },
     );
 }
+
+/// A partial UpdateSurface into a surface StretchRect wrote: the texels outside the copied
+/// rectangle keep StretchRect's colour, between offscreen plain surfaces and between render
+/// targets.
+#[test]
+fn update_surface_part_of_a_stretched_surface() {
+    const RED: u32 = 0xffff_0000;
+    const GREEN: u32 = 0xff00_ff00;
+    const SIZE: u32 = 4;
+    fn plain(ctx: &mut Context, dev: u32, pool: u32) -> u32 {
+        let format = D3DFMT_A8R8G8B8;
+        assert_eq!(
+            IDirect3DDevice9::CreateOffscreenPlainSurface(
+                ctx, dev, SIZE, SIZE, format, pool, OUT, 0
+            ),
+            S_OK
+        );
+        ctx.memory.read(OUT)
+    }
+    fn target(ctx: &mut Context, dev: u32) -> u32 {
+        let format = D3DFMT_A8R8G8B8;
+        assert_eq!(
+            IDirect3DDevice9::CreateRenderTarget(ctx, dev, SIZE, SIZE, format, 0, 0, 0, OUT, 0),
+            S_OK
+        );
+        ctx.memory.read(OUT)
+    }
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::update_surface_part_of_a_stretched_surface"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let gl = match crate::opengl32::egl::create() {
+                Ok(_) => true,
+                Err(e) => {
+                    eprintln!("no EGL context, colours not checked: {e}");
+                    false
+                }
+            };
+            let (_d3d, dev) = device(ctx);
+
+            let green = plain(ctx, dev, D3DPOOL_SYSTEMMEM);
+            assert_eq!(IDirect3DSurface9::LockRect(ctx, green, LOCKED, 0, 0), S_OK);
+            let [pitch, bits] = ctx.memory.read::<[u32; 2]>(LOCKED);
+            for y in 0..SIZE {
+                for x in 0..SIZE {
+                    ctx.memory.write(bits + y * pitch + x * 4, GREEN);
+                }
+            }
+            assert_eq!(IDirect3DSurface9::UnlockRect(ctx, green), S_OK);
+
+            for targets in [false, true] {
+                let [src, dst] = std::array::from_fn(|_| {
+                    if targets {
+                        target(ctx, dev)
+                    } else {
+                        plain(ctx, dev, D3DPOOL_DEFAULT)
+                    }
+                });
+                assert_eq!(IDirect3DDevice9::ColorFill(ctx, dev, src, 0, RED), S_OK);
+                assert_eq!(
+                    IDirect3DDevice9::StretchRect(ctx, dev, src, 0, dst, 0, 0),
+                    S_OK
+                );
+                assert!(
+                    lock().objects[&dst].gl_written,
+                    "StretchRect's colour is in GL"
+                );
+
+                ctx.memory.write::<[i32; 4]>(RECT, [0, 0, 1, 1]);
+                ctx.memory.write::<[i32; 2]>(RECT + 16, [1, 1]);
+                assert_eq!(
+                    IDirect3DDevice9::UpdateSurface(ctx, dev, green, RECT, dst, RECT + 16),
+                    S_OK
+                );
+
+                let shown = if targets {
+                    let copy = plain(ctx, dev, D3DPOOL_SYSTEMMEM);
+                    assert_eq!(
+                        IDirect3DDevice9::GetRenderTargetData(ctx, dev, dst, copy),
+                        S_OK
+                    );
+                    copy
+                } else {
+                    dst
+                };
+                assert_eq!(
+                    IDirect3DSurface9::LockRect(ctx, shown, LOCKED, 0, D3DLOCK_READONLY),
+                    S_OK
+                );
+                let [pitch, bits] = ctx.memory.read::<[u32; 2]>(LOCKED);
+                for y in 0..SIZE {
+                    for x in 0..SIZE {
+                        let want = if (x, y) == (1, 1) { GREEN } else { RED };
+                        let got = ctx.memory.read::<u32>(bits + y * pitch + x * 4);
+                        assert!(
+                            !gl || got == want,
+                            "render targets {targets}: ({x}, {y}) is {got:#x}, not {want:#x}"
+                        );
+                    }
+                }
+                assert_eq!(IDirect3DSurface9::UnlockRect(ctx, shown), S_OK);
+            }
+        },
+    );
+}

@@ -61,15 +61,8 @@ pub(super) fn state_with(stores: &[u8], blocks: &[(u32, &[u8])], data: &[(u32, &
     state
 }
 
-/// The block-mode text of the block at `addr`.
-pub(super) fn block_text(state: &State, addr: u32) -> String {
-    let mut cg = super::CodeGen::new(state, false, false, false);
-    cg.gen_block(&state.blocks[&addr]);
-    cg.buf.clone()
-}
-
 /// System Shock's u/v setup (f_46cd54) patches `imul esi; dec edx` into `shl eax, N`:
-/// `mov word [46d1f3], 0E0C1h; mov [46d1f5], bl`. The translation runs whichever is there.
+/// `mov word [46d1f3], 0E0C1h; mov [46d1f5], bl`.
 #[test]
 fn opcode_rewrite_gets_a_variant() {
     let s = state(
@@ -87,25 +80,6 @@ fn opcode_rewrite_gets_a_variant() {
         site.variants,
         vec![vec![0xf7, 0xee, 0x4a], vec![0xc1, 0xe0, 0x4a]]
     );
-    let text = block_text(&s, 0x1800);
-    // The original's bytes (all three decide it), then the shift's opcode and ModRM; its
-    // count (1802h, written from bl) is read from memory.
-    assert!(
-        text.contains("if ctx.memory.read::<u32>(0x1800) & 0xffffff == 0x4aeef7 {"),
-        "{text}"
-    );
-    assert!(
-        text.contains("} else if ctx.memory.read::<u32>(0x1800) & 0xffff == 0xe0c1 {"),
-        "{text}"
-    );
-    assert!(
-        text.contains("shl(ctx.cpu.regs.eax, ctx.memory.read::<u8>(0x1802)"),
-        "{text}"
-    );
-    assert!(
-        text.contains("return ctx.translation_gap_cont(0x1800, \"smc: "),
-        "{text}"
-    );
 }
 
 /// Build's mappers swap the registers of their ModRM bytes (`mov byte [m+1], 0C1h`):
@@ -117,108 +91,10 @@ fn modrm_swap_gets_a_variant() {
         &[(0x1820, &[0x8a, 0xc2, 0xc3])],                  // mov al, dl; ret
     );
     assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
-    let text = block_text(&s, 0x1820);
-    assert!(
-        text.contains("if ctx.memory.read::<u16>(0x1820) == 0xc28a {"),
-        "{text}"
+    assert_eq!(
+        s.smc_sites[0].variants,
+        vec![vec![0x8a, 0xc2], vec![0x8a, 0xc1]]
     );
-    assert!(
-        text.contains("} else if ctx.memory.read::<u16>(0x1820) == 0xc18a {"),
-        "{text}"
-    );
-    assert!(text.contains("set_al(ctx.cpu.regs.get_cl())"), "{text}");
-}
-
-/// A shift count of 20h or more is a placeholder (the processor masks counts to 5 bits): it's
-/// read from memory, not baked.
-#[test]
-fn placeholder_shift_count_is_read() {
-    let s = state(&[0xc3], &[(0x1840, &[0xc1, 0xe0, 0x20, 0xc3])]); // shl eax, 20h
-    let text = block_text(&s, 0x1840);
-    assert!(text.contains("ctx.memory.read::<u8>(0x1842)"), "{text}");
-    // An ordinary count stays baked.
-    let s = state(&[0xc3], &[(0x1840, &[0xc1, 0xe0, 0x08, 0xc3])]); // shl eax, 8
-    assert!(!block_text(&s, 0x1840).contains("read::<u8>(0x1842)"));
-}
-
-/// Bytes no translation matches run in the interpreter: here the only rewrite is a jump
-/// (`mov ebx, [ebx+8]` -> `jmp short`), which isn't translated in place.
-#[test]
-fn unknown_bytes_fall_back_to_the_interpreter() {
-    let s = state(
-        &[
-            0x66, 0xc7, 0x05, 0x30, 0x18, 0x00, 0x00, 0xeb, 0x01, // mov word [1830h], 01EBh
-            0xc3,
-        ],
-        &[(0x1830, &[0x8b, 0x5b, 0x08, 0xc3])], // mov ebx, [ebx+8]; ret
-    );
-    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
-    let text = block_text(&s, 0x1830);
-    assert!(
-        text.contains("if ctx.memory.read::<u32>(0x1830) & 0xffff == 0x5b8b {"),
-        "{text}"
-    );
-    assert!(!text.contains("} else if"), "{text}");
-    assert!(
-        text.contains("return ctx.translation_gap_cont(0x1830, \"smc: "),
-        "{text}"
-    );
-}
-
-/// Function mode: the same choice on its locals, the interpreter's exit with every register
-/// spilled to ctx (not localized), and the site's registers all synced (regmask).
-#[test]
-fn function_mode_site() {
-    use std::collections::HashMap;
-    let s = state(
-        &[
-            0x66, 0xc7, 0x05, 0x00, 0x18, 0x00, 0x00, 0xc1, 0xe0, // mov word [1800h], 0E0C1h
-            0xc3,
-        ],
-        &[(0x1800, &[0xf7, 0xee, 0x4a, 0xc3])], // imul esi; dec edx; ret
-    );
-    let part = super::func::partition(&s.blocks, &s.jump_targets, 0x1800, &[]);
-    let mut cg = super::CodeGen::new(&s, false, true, false);
-    let f = part.funcs.iter().find(|f| f.entry == 0x1800).unwrap();
-    cg.gen_function(f, &part, &s.blocks, &HashMap::new());
-    let text = &cg.buf;
-    assert!(
-        text.contains("if mem.read::<u32>(0x1800) & 0xffffff == 0x4aeef7 {"),
-        "{text}"
-    );
-    assert!(
-        text.contains("shl(regs.eax, mem.read::<u8>(0x1802)"),
-        "{text}"
-    );
-    assert!(text.contains("regs.spill(&mut ctx.cpu.regs);"), "{text}");
-    assert!(
-        text.contains("translation_gap(ctx, 0x1800, \"smc: "),
-        "{text}"
-    );
-}
-
-/// A jump into the middle of a site (here to `dec edx`, the second instruction of 1800..1803):
-/// when the bytes don't match, the interpreter resumes at that instruction, so the ones
-/// before it don't run twice.
-#[test]
-fn mid_site_entry_resumes_at_its_own_address() {
-    let s = state(
-        &[
-            0x66, 0xc7, 0x05, 0x00, 0x18, 0x00, 0x00, 0xc1, 0xe0, // mov word [1800h], 0E0C1h
-            0xc3,
-        ],
-        &[
-            (0x1800, &[0xf7, 0xee, 0x4a, 0xc3]), // imul esi; dec edx; ret
-            (0x1802, &[0x4a, 0xc3]),             // the same dec edx; ret, entered by a jump
-        ],
-    );
-    let text = block_text(&s, 0x1802);
-    assert!(text.contains("checked only"), "{text}");
-    assert!(
-        text.contains("return ctx.translation_gap_cont(0x1802, \"smc: "),
-        "{text}"
-    );
-    assert!(!text.contains("translation_gap_cont(0x1800"), "{text}");
 }
 
 /// Flag liveness treats a site's instructions like `int` (a variant or the interpreter runs
@@ -258,8 +134,7 @@ fn flags_are_live_into_a_site() {
 }
 
 /// Real-mode code (Fate of Atlantis's image decoders, issue 1597): a `cs:[abs]` store into an
-/// instruction's immediate makes the translation read it from memory through cs; a store into
-/// an opcode byte leaves the instruction as the image has it (logged).
+/// instruction's immediate makes the translation read it from memory through cs.
 #[test]
 fn real_mode_patched_immediate() {
     let mut state = State {
@@ -308,103 +183,11 @@ fn real_mode_patched_immediate() {
     }
     state.detect_smc();
     assert_eq!(state.smc_writable16, vec![0x833a..0x833d]);
-    let text = block_text(&state, 0x833a);
-    assert!(
-        text.contains("shr(ctx.cpu.regs.get_bl(), ctx.memory.read::<u8>(segofs(ctx.cpu.regs.get_cs(), 0x10cu16))"),
-        "{text}"
-    );
-    assert!(text.contains("and(ctx.cpu.regs.get_al(), 0xfu8"), "{text}");
 }
 
-/// A variant with a memory operand is translated: System Shock's mappers swap the source
-/// register of their texel stores (`mov [ebx+disp], dl` -> `cl`; issue 1591), and the
-/// memory operand's implicit ds isn't a reason to interpret it.
-#[test]
-fn memory_operand_variant_is_translated() {
-    let s = state(
-        &[0xc6, 0x05, 0x21, 0x18, 0x00, 0x00, 0x8b, 0xc3], // mov byte [1821h], 8Bh
-        &[(0x1820, &[0x88, 0x93, 0xef, 0xbe, 0xad, 0xde, 0xc3])], // mov [ebx-21524111h], dl; ret
-    );
-    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
-    let text = block_text(&s, 0x1820);
-    assert!(text.contains("} else if "), "{text}");
-    assert!(text.contains("ctx.cpu.regs.get_cl()"), "{text}");
-}
-
-/// Quake's R_Surf8Patch (issue 2573) stores the colormap into the `mov al, [ecx+12345678h]`
-/// of its block loops through a table of operand addresses in data (`LPatchTable8: dd
-/// LBPatch0-4, ...`; `mov edx, [ebx]; mov [edx], eax`). A word outside code holding the
-/// address of a found instruction's displacement makes that displacement read from memory;
-/// without one, or when the address is also an instruction start (another decode), it stays
-/// baked.
-#[test]
-fn patch_table_operand_is_read() {
-    let writer: &[u8] = &[0x8b, 0x13, 0x89, 0x02, 0xc3]; // mov edx, [ebx]; mov [edx], eax; ret
-    // mov al, [ecx+12345678h]; mov al, [ecx+12345678h]; ret: displacements at 1842h and 1848h.
-    let span: &[u8] = &[
-        0x8a, 0x81, 0x78, 0x56, 0x34, 0x12, 0x8a, 0x81, 0x78, 0x56, 0x34, 0x12, 0xc3,
-    ];
-    let reads = [
-        "ctx.memory.read::<u32>(0x1842)",
-        "ctx.memory.read::<u32>(0x1848)",
-    ];
-    let s = state(writer, &[(0x1840, span)]);
-    let text = block_text(&s, 0x1840);
-    assert!(reads.iter().all(|r| !text.contains(r)), "{text}");
-    let table: Vec<u8> = [0x1842u32, 0x1848]
-        .iter()
-        .flat_map(|a| a.to_le_bytes())
-        .collect();
-    let s = state_with(writer, &[(0x1840, span)], &[(0x2010, &table)]);
-    assert!(s.smc_sites.is_empty(), "{:x?}", s.smc_sites);
-    let text = block_text(&s, 0x1840);
-    assert!(reads.iter().all(|r| text.contains(r)), "{text}");
-    assert!(!text.contains("0x12345678"), "{text}");
-    // 1842h also starts a decode (`js`): a pointer to code, not to an operand; that leaves the
-    // 1848h word alone, so neither counts.
-    let s = state_with(
-        writer,
-        &[(0x1840, span), (0x1842, &[0x78, 0x56])],
-        &[(0x2010, &table)],
-    );
-    let text = block_text(&s, 0x1840);
-    assert!(reads.iter().all(|r| !text.contains(r)), "{text}");
-}
-
-/// The neighbour rule's price (patch_table_targets): a lone word holding an operand's address
-/// (a table of one) is taken for chance and not marked, while two such words in a row are. A
-/// change to either half is a deliberate change of the rule.
-#[test]
-fn patch_table_lone_pointer_is_missed() {
-    let writer: &[u8] = &[0x8b, 0x13, 0x89, 0x02, 0xc3]; // mov edx, [ebx]; mov [edx], eax; ret
-    let span: &[u8] = &[
-        0x8a, 0x81, 0x78, 0x56, 0x34, 0x12, 0x8a, 0x81, 0x78, 0x56, 0x34, 0x12, 0xc3,
-    ];
-    let first = "ctx.memory.read::<u32>(0x1842)";
-    let second = "ctx.memory.read::<u32>(0x1848)";
-    let lone = 0x1842u32.to_le_bytes();
-    let s = state_with(writer, &[(0x1840, span)], &[(0x2010, &lone)]);
-    let text = block_text(&s, 0x1840);
-    assert!(!text.contains(first) && !text.contains(second), "{text}");
-    // Words apart (a gap word between them) are two lone words.
-    let apart: Vec<u8> = [0x1842u32, 0, 0x1848]
-        .iter()
-        .flat_map(|a| a.to_le_bytes())
-        .collect();
-    let s = state_with(writer, &[(0x1840, span)], &[(0x2010, &apart)]);
-    let text = block_text(&s, 0x1840);
-    assert!(!text.contains(first) && !text.contains(second), "{text}");
-    let pair: Vec<u8> = [0x1842u32, 0x1848]
-        .iter()
-        .flat_map(|a| a.to_le_bytes())
-        .collect();
-    let s = state_with(writer, &[(0x1840, span)], &[(0x2010, &pair)]);
-    let text = block_text(&s, 0x1840);
-    assert!(text.contains(first) && text.contains(second), "{text}");
-}
-
-/// An operand only a patch table marks (issue 2573; `patch_table_operand_is_read`'s span) is
-/// read from the code bytes in the IR too, and baked without the table.
+/// An operand only a patch table marks (issue 2573) is read from the code bytes in the IR,
+/// and baked without the table; lone pointers and non-adjacent words are missed by the
+/// neighbour rule.
 #[test]
 fn patch_table_operand_is_read_in_ir() {
     use crate::ir::Op;
@@ -419,6 +202,7 @@ fn patch_table_operand_is_read_in_ir() {
         .collect();
     let part = super::func::Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         funcs: vec![super::func::Func {
             entry: 0x1840,
             blocks: BTreeSet::from([0x1840]),
@@ -456,6 +240,27 @@ fn patch_table_operand_is_read_in_ir() {
     assert_eq!(ops(&with), (vec![(0x1842, 4), (0x1848, 4)], false));
     let without = state_with(writer, &[(0x1840, span)], &[(0x2010, &[0; 8])]);
     assert_eq!(ops(&without), (vec![], true));
+    // Lone pointer or gap word between pointers: not marked.
+    let lone = 0x1842u32.to_le_bytes();
+    assert_eq!(
+        ops(&state_with(writer, &[(0x1840, span)], &[(0x2010, &lone)])),
+        (vec![], true)
+    );
+    let apart: Vec<u8> = [0x1842u32, 0, 0x1848]
+        .iter()
+        .flat_map(|a| a.to_le_bytes())
+        .collect();
+    assert_eq!(
+        ops(&state_with(writer, &[(0x1840, span)], &[(0x2010, &apart)])),
+        (vec![], true)
+    );
+    // 1842h also starts a decode: not an operand pointer.
+    let decode_overlap = state_with(
+        writer,
+        &[(0x1840, span), (0x1842, &[0x78, 0x56])],
+        &[(0x2010, &table)],
+    );
+    assert_eq!(ops(&decode_overlap), (vec![], true));
 }
 
 /// `s`'s function of the one block at `entry`, lowered to the IR.
@@ -463,6 +268,7 @@ fn lower_ir(s: &State, entry: u32) -> Result<crate::ir::Region, &'static str> {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
     let part = super::func::Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         funcs: vec![super::func::Func {
             entry,
             blocks: BTreeSet::from([entry]),
@@ -477,8 +283,8 @@ fn lower_ir(s: &State, entry: u32) -> Result<crate::ir::Region, &'static str> {
 }
 
 /// Instructions the program rewrites, in the IR: a guard compares the bytes that decide them
-/// (codegen smc_byte_checks, as smc_cond does for Rust mode) and leaves for the interpreter on
-/// others (jit ir::EXIT_GUARD). What Rust mode runs a variant for stays Rust.
+/// (codegen smc_byte_checks) and leaves for the interpreter on others (jit ir::EXIT_GUARD).
+/// Constant stores get variant IR blocks of their own.
 #[test]
 fn rewritten_site_in_ir() {
     use crate::front::ByteCheck;
@@ -564,23 +370,75 @@ fn rewritten_site_in_ir() {
         cg.smc_byte_checks(&odd, 0x1800),
         vec![c(0x1800, 2, 0xffff, 0x0190), c(0x1802, 1, 0xff, 0xc8)]
     );
-    // A constant store: Rust mode has the variant's translation; the function stays Rust.
+    // A constant store: the variant's translation too, beside the original.
     let s = state(
         &[0xc6, 0x05, 0x00, 0x18, 0x00, 0x00, 0x29, 0xc3], // mov byte [1800h], 29h
         &[(0x1800, &[0x01, 0xc8, 0xc3])],
     );
     assert_eq!(s.smc_sites[0].variants.len(), 2, "{:x?}", s.smc_sites);
-    assert_eq!(guards(&s, 0x1800), Err("smc site"));
-    // A rewritten terminator (ret): no guard for it in the IR.
+    assert_eq!(guards(&s, 0x1800), Ok(vec![0x1800]));
+    // The original, the variant and the ret after the site; one entry.
+    let r = lower_ir(&s, 0x1800).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((r.blocks.len(), r.entries.len()), (3, 1));
+    let has = |b: usize, op| {
+        let mut ops = r.blocks[b].ops.iter();
+        ops.any(|o| matches!(o, crate::ir::Op::Bin(x, ..) if *x == op))
+    };
+    use crate::ir::Bin;
+    assert!(has(0, Bin::Add) && !has(0, Bin::Sub));
+    assert!(has(1, Bin::Sub));
+    // A rewritten terminator (ret): guarded as the others.
     let s = state(
         &[0xa2, 0x02, 0x18, 0x00, 0x00, 0xc3],
         &[(0x1800, &[0x01, 0xc8, 0xc3])],
     );
     assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
-    assert_eq!(guards(&s, 0x1800), Err("smc site"));
+    assert_eq!(guards(&s, 0x1800), Ok(vec![0x1802]));
 }
 
-/// The bytes smc_fixed_bytes frees must be bytes both generators read at run time (issue
+/// A site the IR can't take whole doesn't refuse the function: a rewritten
+/// instruction left to an interpreter step has no guard (the step runs the bytes that are
+/// there), and a version the IR can't take is interpreted, as unknown bytes are.
+#[test]
+fn a_step_or_an_unlowered_version_stays_in_ir() {
+    use crate::ir::{EXIT_TRAP, Op, Target};
+    // `state`'s module is a flat DOS one, which has no steps: a Windows one here.
+    let steps = |s: &mut State| {
+        if let Module::Windows(m) = &mut s.module {
+            m.flat_dos = false;
+        }
+        s.ir_steps = Some(super::tcir_steps::Steps::default());
+    };
+    let traps = |r: &crate::ir::Region| {
+        let ops = r.blocks.iter().flat_map(|b| &b.ops);
+        ops.filter_map(|op| match op {
+            Op::Br(Target::Out(e)) if e.kind == EXIT_TRAP => Some(e.at),
+            _ => None,
+        })
+        .collect::<Vec<u32>>()
+    };
+    let guards = |r: &crate::ir::Region| super::tcir::guard_addrs(r).len();
+    // mov [1802h], al: the ModRM of `verr ax` (0f 00 e0), which is stepped.
+    let mut s = state(
+        &[0xa2, 0x02, 0x18, 0x00, 0x00, 0xc3],
+        &[(0x1800, &[0x0f, 0x00, 0xe0]), (0x1803, &[0x41, 0xc3])],
+    );
+    steps(&mut s);
+    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
+    let r = lower_ir(&s, 0x1800).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((traps(&r), guards(&r)), (vec![0x1800], 0));
+    // mov word [1801h], 0e000h: `imul eax, ecx` (0f af c1) becomes `verr ax`.
+    let mut s = state(
+        &[0x66, 0xc7, 0x05, 0x01, 0x18, 0x00, 0x00, 0x00, 0xe0, 0xc3],
+        &[(0x1800, &[0x0f, 0xaf, 0xc1, 0xc3])],
+    );
+    steps(&mut s);
+    assert_eq!(s.smc_sites[0].variants.len(), 2, "{:x?}", s.smc_sites);
+    let r = lower_ir(&s, 0x1800).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((traps(&r), guards(&r)), (vec![], 1));
+}
+
+/// The bytes smc_fixed_bytes frees must be bytes the IR reads at run time (issue
 /// 2574): aam's and aad's base and the displacement of a 16-bit address form, of 2 bytes or of
 /// 1, are baked, so they are fixed bytes and a store into one makes a checked site.
 #[test]
@@ -617,9 +475,7 @@ fn baked_operand_bytes_are_fixed() {
     );
 }
 
-/// So a store into aam's base, or into a 2-byte displacement, gives what a store into an opcode
-/// gives: Rust mode compares the instruction's bytes and leaves for the interpreter on others,
-/// the IR has a guard that does, and what Rust mode has a variant for stays Rust.
+/// A store into aam's base, or into a 2-byte displacement, makes a guarded site in IR mode.
 #[test]
 fn a_store_into_a_baked_operand_is_a_site() {
     use crate::front::ByteCheck;
@@ -650,31 +506,13 @@ fn a_store_into_a_baked_operand_is_a_site() {
         vec![c(0x1800, 2, 0xffff, 0x0ad4)]
     );
     assert_eq!(guards(&s, 0x1800), Ok(vec![0x1800]));
-    let text = block_text(&s, 0x1800);
-    assert!(
-        text.contains("if ctx.memory.read::<u16>(0x1800) == 0xad4 {"),
-        "{text}"
-    );
-    assert!(
-        text.contains("return ctx.translation_gap_cont(0x1800, \"smc: "),
-        "{text}"
-    );
-    // mov byte [1801h], 10h: Rust mode has `aam 16` too; the function stays Rust.
+    // mov byte [1801h], 10h: `aam 16` too.
     let s = state(
         &[0xc6, 0x05, 0x01, 0x18, 0x00, 0x00, 0x10, 0xc3],
         &[(0x1800, &[0xd4, 0x0a, 0x01, 0xc8, 0xc3])],
     );
     assert_eq!(s.smc_sites[0].variants.len(), 2, "{:x?}", s.smc_sites);
-    assert_eq!(guards(&s, 0x1800), Err("smc site"));
-    let text = block_text(&s, 0x1800);
-    assert!(
-        text.contains("runtime::aam(ctx.cpu.regs.eax, 0xa,"),
-        "{text}"
-    );
-    assert!(
-        text.contains("runtime::aam(ctx.cpu.regs.eax, 0x10,"),
-        "{text}"
-    );
+    assert_eq!(guards(&s, 0x1800), Ok(vec![0x1800]));
     // mov [1803h], al over `mov eax, [si+1234h]` under a 67h prefix, then `add eax, ecx; ret`:
     // all five bytes are compared, in a compare of four and one of one.
     let s = state(
@@ -703,68 +541,5 @@ fn a_store_into_a_baked_operand_is_a_site() {
     assert_eq!(
         cg.smc_byte_checks(&s.smc_sites[0], 0x1800),
         vec![c(0x1800, 4, 0xffff_ffff, 0x1047_8b67)]
-    );
-}
-
-/// Rust mode at a site made by a store into the displacement of a 16-bit address form (issue
-/// 2983; it is the only mode that translates these forms). The text is worked out from the
-/// instruction's bytes: the guard compares all of them, read little-endian, and the address
-/// inside it is the 16-bit form's (Intel SDM vol. 2 table 2-1: ModRM 47h is [BX]+disp8, 84h is
-/// [SI]+disp16; vol. 1 3.7.5: the sum wraps at 64 KB) with the displacement the image has. On
-/// other bytes the block leaves for the interpreter at the instruction.
-#[test]
-fn a_16_bit_form_site_in_rust_mode() {
-    // mov [1803h], al over `mov eax, [bx+10h]` under a 67h prefix, then `add eax, ecx; ret`.
-    let s = state(
-        &[0xa2, 0x03, 0x18, 0x00, 0x00, 0xc3],
-        &[(0x1800, &[0x67, 0x8b, 0x47, 0x10, 0x01, 0xc8, 0xc3])],
-    );
-    let text = block_text(&s, 0x1800);
-    // 67 8b 47 10 as a dword: 10478b67h.
-    assert!(
-        text.contains("if ctx.memory.read::<u32>(0x1800) == 0x10478b67 {"),
-        "{text}"
-    );
-    assert!(
-        text.contains("((ctx.cpu.regs.get_bx() as u32).wrapping_add(0x10u32) & 0xffff)"),
-        "{text}"
-    );
-    assert!(
-        text.contains("return ctx.translation_gap_cont(0x1800, \"smc: "),
-        "{text}"
-    );
-    // The displacement is not read from the code: it is among the bytes compared.
-    assert!(!text.contains("read::<u8>(0x1803)"), "{text}");
-    // mov [1803h], al over `mov eax, [si+1234h]` under a 67h prefix: five bytes, compared in
-    // one read of eight under a mask of five. 67 8b 84 34 12 is 1234848b67h.
-    let s = state(
-        &[0xa2, 0x03, 0x18, 0x00, 0x00, 0xc3],
-        &[(0x1800, &[0x67, 0x8b, 0x84, 0x34, 0x12, 0x01, 0xc8, 0xc3])],
-    );
-    let text = block_text(&s, 0x1800);
-    assert!(
-        text.contains("if ctx.memory.read::<u64>(0x1800) & 0xffffffffff == 0x1234848b67 {"),
-        "{text}"
-    );
-    assert!(
-        text.contains("((ctx.cpu.regs.get_si() as u32).wrapping_add(0x1234u32) & 0xffff)"),
-        "{text}"
-    );
-    assert!(
-        text.contains("return ctx.translation_gap_cont(0x1800, \"smc: "),
-        "{text}"
-    );
-    assert!(!text.contains("read::<u16>(0x1803)"), "{text}");
-    // The control: no store, no site, and the same address text without a guard.
-    let s = state(
-        &[0xc3],
-        &[(0x1800, &[0x67, 0x8b, 0x47, 0x10, 0x01, 0xc8, 0xc3])],
-    );
-    let text = block_text(&s, 0x1800);
-    assert!(s.smc_sites.is_empty(), "{:x?}", s.smc_sites);
-    assert!(!text.contains("if ctx.memory.read"), "{text}");
-    assert!(
-        text.contains("((ctx.cpu.regs.get_bx() as u32).wrapping_add(0x10u32) & 0xffff)"),
-        "{text}"
     );
 }

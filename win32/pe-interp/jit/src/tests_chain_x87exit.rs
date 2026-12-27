@@ -13,7 +13,7 @@
 //! word) and the mode rule (lib.rs: a region of x87 code compiled under PC 53 bits and RC
 //! nearest is entered only under such a control word; RC up is not).
 //!
-//! Also the state word below S_RETS (S_FCWNOTE, tc's fldcw notice, which the JIT never writes)
+//! Also the state word below S_RETS (S_FCWNOTE, reserved)
 //! holding a region's address: a `ret` with no call of the chain open is still the host's.
 
 use iced_x86::code_asm::*;
@@ -42,7 +42,14 @@ struct Prog<'a> {
 fn context(p: &Prog) -> Context {
     set_enabled(true);
     add_code_range(CODE, CODE + 0x800, true);
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     for (k, f) in &p.code {
         put(&mut ctx, at(*k), *f);
     }

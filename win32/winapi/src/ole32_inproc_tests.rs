@@ -43,8 +43,7 @@ static SERVER: ModuleData = ModuleData {
     ordinals: &[],
     imports: &[],
     resources: 0..0,
-    blocks: &[],
-    funcs: &[],
+    funcs: runtime::CodeMap::EMPTY,
     init: |_, _, _| {},
 };
 static NO_EXPORT: ModuleData = ModuleData {
@@ -58,8 +57,7 @@ static NO_EXPORT: ModuleData = ModuleData {
     ordinals: &[],
     imports: &[],
     resources: 0..0,
-    blocks: &[],
-    funcs: &[],
+    funcs: runtime::CodeMap::EMPTY,
     init: |_, _, _| {},
 };
 

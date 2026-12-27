@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// fixup_mask, is_wildcard, match_filename_part, dos_match follow Wine's dlls/kernelbase/file.c, dlls/ntdll/unix/file.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/kernelbase/file.c:
+//   Copyright 1993 John Burton
+//   Copyright 1996, 2004 Alexandre Julliard
+//   Copyright 2008 Jeff Zaroyko
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -5,7 +15,7 @@ use runtime::Context;
 
 use crate::{
     Ptr,
-    kernel32::{Object, lock},
+    kernel32::{Object, lock, overlapped::Overlapped},
 };
 
 pub type HANDLE = u32;
@@ -655,7 +665,7 @@ pub fn SetStdHandle(_ctx: &mut Context, nStdHandle: u32, hHandle: u32) -> bool {
 
 // Wine: dlls/kernelbase/file.c CreateFileA (-> CreateFileW: the attributes on a created file; a
 // read-only file refuses write access: ERROR_ACCESS_DENIED)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateFileA(
     ctx: &mut Context,
     lpFileName: Ptr<u8>,
@@ -700,38 +710,47 @@ pub(super) fn create_file_with_attributes(
     disposition: CreationDisposition,
     attrs: u32,
 ) -> crate::HANDLE {
-    const FILE_ATTRIBUTE_READONLY: u32 = 1;
-    // GENERIC_WRITE, GENERIC_ALL, FILE_WRITE_DATA, FILE_APPEND_DATA.
-    const WRITE_ACCESS: u32 = 0x4000_0000 | 0x1000_0000 | 2 | 4;
-    let read_only = attrs & FILE_ATTRIBUTE_READONLY != 0;
-    // TRUNCATE_EXISTING without GENERIC_WRITE: create_file's ERROR_INVALID_PARAMETER comes
-    // before the read-only check's ERROR_ACCESS_DENIED (a parameter error is found first).
-    let bad_truncate =
-        matches!(disposition, CreationDisposition::TRUNCATE_EXISTING) && access & 0x4000_0000 == 0;
-    if bad_truncate || !read_only && !super::wide::any_read_only() {
-        return create_file(name, access, disposition, attrs, Some(share));
-    }
-    let path = resolve_path(name);
-    let marked = super::wide::read_only_attr(&path) != 0;
-    if marked
-        && !matches!(disposition, CreationDisposition::CREATE_NEW)
-        && (access & WRITE_ACCESS != 0
-            || matches!(
-                disposition,
-                CreationDisposition::CREATE_ALWAYS | CreationDisposition::TRUNCATE_EXISTING
-            ))
-    {
-        super::set_last_error(5); // ERROR_ACCESS_DENIED
-        return crate::HANDLE::invalid();
-    }
-    let existed = host::fs::exists(&path);
-    let replaces = matches!(disposition, CreationDisposition::CREATE_ALWAYS);
-    let h = create_file(name, access, disposition, attrs, Some(share));
-    if !h.is_invalid() && (!existed || replaces) {
-        // Resolved again: create_file may have copied an overlaid file up to the real tree,
-        // and the mark belongs on that copy, never on the shared overlay's.
-        super::wide::set_read_only(&resolve_path(name), read_only);
-    }
+    let h = {
+        let _opening = super::share::begin_open(name);
+        const FILE_ATTRIBUTE_READONLY: u32 = 1;
+        // GENERIC_WRITE, GENERIC_ALL, FILE_WRITE_DATA, FILE_APPEND_DATA.
+        const WRITE_ACCESS: u32 = 0x4000_0000 | 0x1000_0000 | 2 | 4;
+        let read_only = attrs & FILE_ATTRIBUTE_READONLY != 0;
+        // TRUNCATE_EXISTING without GENERIC_WRITE: create_file's ERROR_INVALID_PARAMETER comes
+        // before the read-only check's ERROR_ACCESS_DENIED (a parameter error is found first).
+        let bad_truncate = matches!(disposition, CreationDisposition::TRUNCATE_EXISTING)
+            && access & 0x4000_0000 == 0;
+        if bad_truncate || !read_only && !super::wide::any_read_only() {
+            open_reserved(name, access, disposition, attrs, Some(share))
+        } else {
+            let path = resolve_path(name);
+            let marked = super::wide::read_only_attr(&path) != 0;
+            if marked
+                && !matches!(disposition, CreationDisposition::CREATE_NEW)
+                && (access & WRITE_ACCESS != 0
+                    || matches!(
+                        disposition,
+                        CreationDisposition::CREATE_ALWAYS | CreationDisposition::TRUNCATE_EXISTING
+                    ))
+            {
+                super::set_last_error(5); // ERROR_ACCESS_DENIED
+                crate::HANDLE::invalid()
+            } else {
+                let existed = host::fs::exists(&path);
+                let replaces = matches!(disposition, CreationDisposition::CREATE_ALWAYS);
+                let h = open_reserved(name, access, disposition, attrs, Some(share));
+                if !h.is_invalid()
+                    && (!existed || replaces)
+                    && let Some(opened) = handle_path(h.to_raw())
+                {
+                    // The actual path after copy-up, even if another thread changed the cwd.
+                    super::wide::set_read_only(&opened, read_only);
+                }
+                h
+            }
+        }
+    };
+    finish_nolock_io();
     h
 }
 
@@ -1199,6 +1218,27 @@ pub(super) fn create_file(
     dwFlagsAndAttributes: u32,
     share: Option<u32>,
 ) -> crate::HANDLE {
+    let h = {
+        let _opening = super::share::begin_open(name);
+        open_reserved(
+            name,
+            dwDesiredAccess,
+            dwCreationDisposition,
+            dwFlagsAndAttributes,
+            share,
+        )
+    };
+    finish_nolock_io();
+    h
+}
+
+fn open_reserved(
+    name: &str,
+    dwDesiredAccess: u32,
+    dwCreationDisposition: CreationDisposition,
+    dwFlagsAndAttributes: u32,
+    share: Option<u32>,
+) -> crate::HANDLE {
     crate::d3d9::trace_on::opened(name); // THESEUS_D3D9_TRACE_ON (issue 2170); a no-op unset.
     // An empty name isn't a file (it would resolve to the current directory, whose reads fail
     // forever): the Dark Engine opens "" for an unset path and reads until it gets data.
@@ -1292,7 +1332,9 @@ pub(super) fn create_file(
     } else {
         dwDesiredAccess
     };
-    prefetch_open(&resolve_path(name));
+    if !crate::gil::parallel() {
+        prefetch_open(&resolve_path(name));
+    }
     let share_key = share.map(|_| super::share::key_of(&real));
     if let (Some(share), Some(key)) = (share, &share_key)
         && !matches!(dwCreationDisposition, CreationDisposition::CREATE_NEW)
@@ -1349,9 +1391,7 @@ pub(super) fn create_file(
             // Windows creates a missing file even for read-only access (Halo opens its maps
             // with GENERIC_READ and OPEN_ALWAYS); the host only creates with write access, so
             // an existing file opens as asked and a missing one is created writable.
-            if write || !host::fs::exists(&path) {
-                opts.write(true).create(true);
-            }
+            // Decide together with the existence check inside host_io below.
         }
         CreationDisposition::TRUNCATE_EXISTING => {
             opts.truncate(true);
@@ -1361,8 +1401,15 @@ pub(super) fn create_file(
         dwCreationDisposition,
         CreationDisposition::OPEN_ALWAYS | CreationDisposition::CREATE_ALWAYS
     );
-    let existed = opens_or_creates && host::fs::exists(&path);
-    let opened = opts.open(&path);
+    let (existed, opened) = host_io(|| {
+        let existed = opens_or_creates && host::fs::exists(&path);
+        if matches!(dwCreationDisposition, CreationDisposition::OPEN_ALWAYS) && (write || !existed)
+        {
+            opts.write(true).create(true);
+        }
+        let opened = opts.open(&path);
+        (existed, opened)
+    });
     #[cfg(test)]
     let opened = if FAIL_NEXT_OPEN.swap(false, std::sync::atomic::Ordering::Relaxed) {
         Err(std::io::Error::other("injected (fail_next_open)"))
@@ -1457,7 +1504,7 @@ fn add_file_handle(
     access: u32,
     flags: u32,
 ) -> crate::HANDLE {
-    let handle = lock().objects.add(Object::File(file));
+    let handle = lock().objects.add(Object::File(file.into()));
     FILE_PATHS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1565,8 +1612,7 @@ fn overlapped_pos(ctx: &Context, ov: u32, write: bool) -> Option<Result<SeekFrom
     const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
     const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
     (ov != 0).then(|| {
-        let raw = (ctx.memory.read::<u32>(ov.wrapping_add(8)) as u64
-            | (ctx.memory.read::<u32>(ov.wrapping_add(12)) as u64) << 32) as i64;
+        let raw = Overlapped::new(ctx, ov).offset(ctx) as i64;
         match raw {
             FILE_USE_FILE_POINTER_POSITION => Ok(SeekFrom::Current(0)),
             FILE_WRITE_TO_END_OF_FILE if write => Ok(SeekFrom::End(0)),
@@ -1605,9 +1651,9 @@ fn seek_overlapped(
 /// bytes) and its hEvent signaled, at the end of the file too (Wine 12: NtReadFile/NtWriteFile
 /// complete synchronous I/O in the call and set the event; kernel32_push_missing.c).
 fn overlapped_done(ctx: &mut Context, handle: u32, ov: u32, status: u32, bytes: u32) {
-    ctx.memory.write::<u32>(ov, status);
-    ctx.memory.write::<u32>(ov.wrapping_add(4), bytes);
-    let event = ctx.memory.read::<u32>(ov.wrapping_add(16));
+    let overlapped = Overlapped::new(ctx, ov);
+    overlapped.set_result(ctx, status, bytes);
+    let event = overlapped.event(ctx);
     // On Windows a set low bit in hEvent means "don't queue a completion packet" and Wine masks
     // it off; handles here are numbered 1, 2, 3..., so the low bit is part of the handle and is
     // kept (a completion port still gets the packet: iocp.rs `completed`, faked!).
@@ -1649,14 +1695,17 @@ pub fn GetOverlappedResult(
     bWait: bool,
 ) -> bool {
     let _ = hFile;
-    let mut status = ctx.memory.read::<u32>(lpOverlapped);
+    let overlapped = Overlapped::new(ctx, lpOverlapped);
+    let mut status = overlapped.status(ctx);
     if status == STATUS_PENDING {
         if !bWait {
             super::set_last_error(996); // ERROR_IO_INCOMPLETE
             return false;
         }
-        if super::dirchanges::is_pending(lpOverlapped) {
-            let event = ctx.memory.read::<u32>(lpOverlapped.wrapping_add(16));
+        // (In this order: a lock request that stops waiting is among the completing ones first.)
+        let pending = || lock_waits(lpOverlapped) || super::dirchanges::is_pending(lpOverlapped);
+        if pending() {
+            let event = overlapped.event(ctx);
             if event != 0 {
                 // Wine: GetOverlappedResultEx: WAIT_FAILED is FALSE as the wait left it; any
                 // other result but WAIT_OBJECT_0 is FALSE with that result as the last error.
@@ -1674,11 +1723,14 @@ pub fn GetOverlappedResult(
                     return false;
                 }
             } else {
-                while super::dirchanges::is_pending(lpOverlapped) {
+                while pending() {
                     super::SleepEx(ctx, 1, false);
                 }
             }
-            status = ctx.memory.read::<u32>(lpOverlapped);
+            status = overlapped.status(ctx);
+        } else if overlapped.status(ctx) != STATUS_PENDING {
+            // Another thread completed it since the first look.
+            status = overlapped.status(ctx);
         } else {
             // Nothing here completes later: waiting would never end.
             log::warn!("GetOverlappedResult: waiting on an operation left pending");
@@ -1688,58 +1740,259 @@ pub fn GetOverlappedResult(
             );
         }
     }
-    let bytes = ctx.memory.read::<u32>(lpOverlapped.wrapping_add(4));
+    let bytes = overlapped.transferred(ctx);
     ctx.memory.write::<u32>(lpNumberOfBytesTransferred, bytes);
     // Wine: SetLastError(RtlNtStatusToDosError(status)); !status || status == STATUS_PENDING.
     super::set_last_error(status_to_error(status));
     status == 0 || status == STATUS_PENDING
 }
 
-/// Handles a ReadFile is waiting on (a download, with the kernel32 lock dropped and the turn
-/// handed over: issue 1880).
-static IO_WAITING: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// Handles currently executing host I/O outside `kernel32::STATE` (and outside `WINAPI_GIL`).
+/// Synchronous I/O on the same handle serializes via `lock_io` / `lock_io_for`, while different
+/// handles execute concurrently without blocking each other or `WINAPI_GIL`.
+struct IoWaitTable {
+    handles: std::sync::Mutex<Vec<(u32, bool)>>,
+    cv: std::sync::Condvar,
+}
 
-/// A ReadFile waiting on handle `.0`, until dropped (taken under the kernel32 lock).
-struct IoWaiting(u32);
+static IO_WAITING: IoWaitTable = IoWaitTable {
+    handles: std::sync::Mutex::new(Vec::new()),
+    cv: std::sync::Condvar::new(),
+};
+static IO_WAITING_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Reservation of a handle executing host I/O outside `kernel32::STATE` (taken while holding
+/// `kernel32::STATE`, dropped before `finish_nolock_io()` parks a suspended caller).
+pub(super) struct IoWaiting(u32);
 
 impl IoWaiting {
-    fn start(h: u32) -> Self {
-        IO_WAITING.lock().unwrap_or_else(|e| e.into_inner()).push(h);
+    pub(super) fn start(h: u32) -> Self {
+        IO_WAITING_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+        IO_WAITING
+            .handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((h, false));
         IoWaiting(h)
     }
 }
 
 impl Drop for IoWaiting {
     fn drop(&mut self) {
-        // (One entry per handle: a second read of it waits in lock_io.)
-        IO_WAITING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|&h| h != self.0);
+        let mut wake = false;
+        {
+            let mut g = IO_WAITING.handles.lock().unwrap_or_else(|e| e.into_inner());
+            g.retain(|&(h, waiting)| {
+                if h == self.0 {
+                    wake |= waiting;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        IO_WAITING_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        if wake {
+            IO_WAITING.cv.notify_all();
+            if !crate::gil::parallel() || crate::gil::has_signal_waiters() {
+                crate::gil::signal();
+            }
+        }
     }
 }
 
-/// The kernel32 lock, once no ReadFile of handle `h` is waiting on a download: I/O on a handle
-/// is serialized (Windows: a synchronous handle's reads, writes, seeks and close wait for the
-/// one under way). Meanwhile this thread sleeps with the turn handed over, so the reader gets
-/// it back to finish.
-pub(crate) fn lock_io(h: u32) -> super::Lock {
+/// Reserve handle `h` across a host I/O call when running in multi-threaded parallel mode.
+#[inline]
+pub(super) fn start_io_wait(h: u32) -> Option<IoWaiting> {
+    (crate::gil::parallel() && crate::gil::threaded()).then(|| IoWaiting::start(h))
+}
+
+#[cfg(test)]
+thread_local! {
+    static ON_HOST_IO: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_on_host_io(f: impl FnOnce() + 'static) {
+    ON_HOST_IO.set(Some(Box::new(f)));
+}
+
+#[cfg(test)]
+#[inline]
+fn run_on_host_io() {
+    if let Some(f) = ON_HOST_IO.take() {
+        f();
+    }
+}
+
+/// Run a host file operation with no `kernel32::STATE` lock held. If the caller holds
+/// `WINAPI_GIL` (e.g. Turn mode or a GIL-protected builtin such as `ReadFileEx`), release
+/// `WINAPI_GIL` uninterruptibly via `gil::blocking_io`; if the caller is `nolock`, run directly.
+#[inline]
+pub(super) fn host_io<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(test)]
+    run_on_host_io();
+    if crate::gil::holding_gil() {
+        if crate::gil::parallel() {
+            crate::gil::blocking_io(f)
+        } else {
+            f()
+        }
+    } else {
+        f()
+    }
+}
+
+/// Complete a `nolock` file I/O operation after dropping any `IoWaiting` / `Opening` reservation:
+/// if another thread called `SuspendThread` while host I/O was in flight, park now instead of
+/// returning to guest code while suspended (par4-astra 772b00ff7).
+#[inline]
+pub(super) fn finish_nolock_io() {
+    if !crate::gil::holding_gil() {
+        crate::gil::park_if_suspended();
+    }
+}
+
+#[cfg(test)]
+pub(super) static TEST_WAIT_IO_HOOK: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(super) static TEST_CLOSE_AFTER_DUP_HOOK: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>> =
+    std::sync::Mutex::new(None);
+
+pub(super) fn wait_io_clear(h: u32) {
+    let mut g = IO_WAITING.handles.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        let kernel32 = lock();
-        if !IO_WAITING
+        let mut found = false;
+        for (x, waiting) in g.iter_mut() {
+            if *x == h {
+                *waiting = true;
+                found = true;
+            }
+        }
+        if !found {
+            break;
+        }
+        #[cfg(test)]
+        if let Some(cb) = TEST_WAIT_IO_HOOK
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(&h)
+            .as_mut()
         {
+            cb();
+        }
+        g = IO_WAITING.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// The kernel32 lock, once no I/O on handle `h` is in flight: synchronous handle I/O is
+/// serialized per handle while other handles proceed concurrently.
+pub(crate) fn lock_io(h: u32) -> super::Lock {
+    lock_io_for(|_| Some(h))
+}
+
+/// Resolve the backing handle again after each wait. A mapping may have been closed or its file
+/// moved to a private handle while waiting (par4-astra 5e62ebab2).
+pub(super) fn lock_io_for(file: impl Fn(&super::State) -> Option<u32>) -> super::Lock {
+    loop {
+        let kernel32 = lock();
+        if IO_WAITING_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return kernel32;
+        }
+        let Some(h) = file(&kernel32) else {
+            return kernel32;
+        };
+        let busy = {
+            let mut g = IO_WAITING.handles.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, waiting)) = g.iter_mut().find(|(x, _)| *x == h) {
+                *waiting = true;
+                true
+            } else {
+                false
+            }
+        };
+        if !busy {
             return kernel32;
         }
         drop(kernel32);
-        crate::gil::sleep(1);
+        if crate::gil::holding_gil() {
+            crate::gil::blocking(|| wait_io_clear(h));
+        } else {
+            wait_io_clear(h);
+        }
     }
 }
 
+/// Read `buf` from `file` outside `kernel32::STATE` (and outside `WINAPI_GIL` in parallel mode),
+/// holding an `IoWaiting` reservation for `handle` so same-handle operations serialize while
+/// independent handles execute concurrently.
+pub(super) fn read_host(
+    file: super::event::SharedFile,
+    mut kernel32: super::Lock,
+    handle: crate::HANDLE,
+    buf: &mut [u8],
+    allow_fetch: bool,
+) -> (usize, Option<std::io::Error>) {
+    fn fill(file: &mut host::fs::File, buf: &mut [u8], total: &mut usize) -> std::io::Result<()> {
+        while let Some(rest) = buf.get_mut(*total..).filter(|r| !r.is_empty()) {
+            match file.read(rest)? {
+                0 => break,
+                n => *total += n,
+            }
+        }
+        Ok(())
+    }
+
+    let mut total = 0;
+    if crate::gil::parallel() {
+        let waiting = start_io_wait(handle.to_raw());
+        drop(kernel32);
+        let result = host_io(|| fill(&mut file.get(), buf, &mut total));
+        drop(waiting);
+        finish_nolock_io();
+        return (total, result.err());
+    }
+    if allow_fetch && crate::gil::threaded() {
+        while let Some(rest) = buf.get_mut(total..).filter(|r| !r.is_empty()) {
+            let want = rest.len();
+            match host::fs::local_only(|| file.get().read(rest)) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(err) if host::fs::would_wait(&err) => {
+                    let fetch = file.get().fetch_for(want);
+                    let waiting = IoWaiting::start(handle.to_raw());
+                    drop(kernel32);
+                    crate::gil::blocking_io(|| host::fs::fetch(&fetch));
+                    kernel32 = lock();
+                    drop(waiting);
+                    if !matches!(kernel32.objects.get(handle), Some(Object::File(_))) {
+                        crate::faked::faked!(
+                            "kernel32",
+                            "ReadFile: the handle went while the read waited for a download; returns what was read"
+                        );
+                        break;
+                    }
+                    let result = fill(&mut file.get(), buf, &mut total);
+                    drop(kernel32);
+                    return (total, result.err());
+                }
+                Err(err) => {
+                    drop(kernel32);
+                    return (total, Some(err));
+                }
+            }
+        }
+        drop(kernel32);
+        return (total, None);
+    }
+    let result = fill(&mut file.get(), buf, &mut total);
+    drop(kernel32);
+    (total, result.err())
+}
+
 // provenance: wine-informed dlls/kernelbase/file.c ReadFile
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ReadFile(
     ctx: &mut Context,
     hFile: crate::HANDLE,
@@ -1821,6 +2074,7 @@ pub fn ReadFile(
     if !file_access_allows(hFile.to_raw(), false) {
         return false; // (its error set)
     }
+    let file = file.clone();
     // Wine: dlls/kernelbase/file.c ReadFile -> NtReadFile, whose check of the user buffer fails
     // the call with STATUS_ACCESS_VIOLATION (ERROR_NOACCESS) for memory the process can't write.
     if !super::vprot::range_allows(lpBuffer.addr, nNumberOfBytesToRead, true) {
@@ -1837,60 +2091,22 @@ pub fn ReadFile(
         crate::guest::bad_pointer("ReadFile", lpBuffer.addr);
         return false;
     };
-    if !seek_overlapped(file, offset, "ReadFile", hFile.to_raw()) {
+    if offset.is_some() && !seek_overlapped(&mut *file.get(), offset, "ReadFile", hFile.to_raw()) {
         return false;
     }
-    let mut total = 0;
-    let mut file = file;
-    // With other threads to run, a read that would wait for a download (the web: bytes the page
-    // hasn't fetched yet) waits for it outside the kernel32 lock with the turn handed over, then
-    // reads what came: a blocking read on Windows blocks only its own thread, and COMI's waveOut
-    // thread starved while its program thread held the turn through ~20 network reads (issue
-    // 1880). Guest memory is written only with the turn held again.
-    let mut local = crate::gil::threaded();
-    while let Some(rest) = buf.get_mut(total..).filter(|r| !r.is_empty()) {
-        let want = rest.len();
-        let read = if local {
-            host::fs::local_only(|| file.read(rest))
-        } else {
-            file.read(rest)
-        };
-        match read {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(err) if local && host::fs::would_wait(&err) => {
-                // The refused read read nothing: the handle's position is where this one is.
-                let fetch = file.fetch_for(want);
-                let raw = hFile.to_raw();
-                // Windows serializes a synchronous handle's I/O: other threads' reads, writes,
-                // seeks and closes of this handle wait for this read (lock_io); everything
-                // else runs on.
-                let waiting = IoWaiting::start(raw);
-                drop(kernel32);
-                crate::gil::blocking(|| host::fs::fetch(&fetch));
-                kernel32 = lock();
-                drop(waiting);
-                let Some(Object::File(again)) = kernel32.objects.get_mut(hFile) else {
-                    // (Closed meanwhile some way that doesn't wait for the read: what was read
-                    // is the result.)
-                    crate::faked::faked!(
-                        "kernel32",
-                        "ReadFile: the handle went while the read waited for a download; returns what was read"
-                    );
-                    break;
-                };
-                file = again;
-                // What came is read with the turn held (if it went again meanwhile, the read
-                // waits for it there).
-                local = false;
-            }
-            Err(err) => {
-                log::warn!("ReadFile({hFile:?}): {err}");
-                return false;
-            }
-        }
+    if nNumberOfBytesToRead != 0 {
+        runtime::tso_bulk_release();
     }
-    drop(kernel32);
+    let (total, err) = read_host(file, kernel32, hFile, buf, true);
+    if let Some(err) = err {
+        log::warn!("ReadFile({hFile:?}): {err}");
+        return false;
+    }
+    if total != 0 {
+        // Order the bulk guest-buffer writes before completion stores (*lpNumberOfBytesRead,
+        // overlapped event, or subsequent guest flags).
+        runtime::tso_bulk_release();
+    }
     crate::idle::progress(crate::idle::Progress::Read);
     if lpOverlapped.addr != 0 {
         // Wine: reading nothing at the end of the file is STATUS_END_OF_FILE, which an
@@ -1921,7 +2137,7 @@ pub fn ReadFile(
 }
 
 // provenance: wine-informed dlls/kernelbase/file.c WriteFile
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn WriteFile(
     ctx: &mut Context,
     hFile: u32,
@@ -1965,6 +2181,9 @@ pub fn WriteFile(
             // With a console, its screen buffer gets the bytes too (Wine: WriteFile on a
             // console handle is WriteConsoleA, kernelbase/file.c WriteFile -> console.c).
             let buf = buf.to_vec();
+            if nNumberOfBytesToWrite != 0 {
+                runtime::tso_bulk_acquire();
+            }
             super::console::write_file(hFile, &buf);
         }
         return written(ctx);
@@ -1974,6 +2193,9 @@ pub fn WriteFile(
             crate::guest::bytes(&ctx.memory, lpBuffer.addr, nNumberOfBytesToWrite as usize)
         {
             let buf = buf.to_vec();
+            if nNumberOfBytesToWrite != 0 {
+                runtime::tso_bulk_acquire();
+            }
             super::console::write_file(hFile, &buf);
         }
         return written(ctx);
@@ -2001,7 +2223,7 @@ pub fn WriteFile(
         }
         return r.is_some() as u32;
     }
-    let mut kernel32 = lock_io(hFile);
+    let kernel32 = lock_io(hFile);
     if matches!(
         kernel32.objects.get(crate::HANDLE::from_raw(hFile)),
         Some(Object::Nul(_))
@@ -2016,7 +2238,7 @@ pub fn WriteFile(
         }
         return written(ctx);
     }
-    let Some(Object::File(file)) = kernel32.objects.get_mut(crate::HANDLE::from_raw(hFile)) else {
+    let Some(Object::File(file)) = kernel32.objects.get(crate::HANDLE::from_raw(hFile)) else {
         log::warn!("WriteFile({hFile:x}): unknown handle");
         drop(kernel32);
         // Wine: Nt*File on a handle that isn't a file: STATUS_INVALID_HANDLE.
@@ -2037,15 +2259,44 @@ pub fn WriteFile(
     else {
         return 0; // (checked above)
     };
-    if ECHO.lock().unwrap().contains(&hFile) {
+    let echo = ECHO.lock().unwrap().contains(&hFile);
+    let file = file.clone();
+    let waiting = start_io_wait(hFile);
+    drop(kernel32);
+    if echo {
         host::host().console_write(buf);
     }
-    if !seek_overlapped(file, offset, "WriteFile", hFile) {
-        return 0;
+    let mut end = None;
+    let res = host_io(|| {
+        let mut f = file.get();
+        if offset.is_some() && !seek_overlapped(&mut *f, offset, "WriteFile", hFile) {
+            return Err(None);
+        }
+        f.write_all(buf).map_err(Some)?;
+        // (After the write: a view that is made meanwhile read the file before it, or is known.)
+        if super::vista::has_writable_views() {
+            end = f.stream_position().ok();
+        }
+        Ok::<(), Option<std::io::Error>>(())
+    });
+    // The file's views show what was written (Wine run kernel32_view_set_back.c,
+    // kernel32/testdata/view_set_back.wine.txt), before another write to the handle can start: the
+    // later one's bytes are then in both.
+    if res.is_ok()
+        && let Some(end) = end
+        && let Some(path) = handle_path(hFile)
+    {
+        let start = end.saturating_sub(u64::from(nNumberOfBytesToWrite));
+        let written = (lpBuffer.addr, nNumberOfBytesToWrite);
+        super::vista::show_in_views(&mut ctx.memory, &path, start, written);
     }
-    match file.write_all(buf) {
+    drop(waiting);
+    finish_nolock_io();
+    match res {
         Ok(()) => {
-            drop(kernel32);
+            if nNumberOfBytesToWrite != 0 {
+                runtime::tso_bulk_acquire();
+            }
             if nNumberOfBytesToWrite != 0 {
                 use super::change::*;
                 notify_handle(
@@ -2059,15 +2310,16 @@ pub fn WriteFile(
             }
             written(ctx)
         }
-        Err(err) => {
+        Err(Some(err)) => {
             log::warn!("WriteFile({hFile:x}): {err}");
             0
         }
+        Err(None) => 0,
     }
 }
 
 // provenance: wine-informed dlls/kernelbase/file.c SetFilePointer
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetFilePointer(
     ctx: &mut Context,
     hFile: crate::HANDLE,
@@ -2090,7 +2342,7 @@ pub fn SetFilePointer(
     } else {
         lDistanceToMove as i64
     };
-    let mut kernel32 = lock_io(hFile.to_raw());
+    let kernel32 = lock_io(hFile.to_raw());
     if matches!(kernel32.objects.get(hFile), Some(Object::Nul(_))) {
         drop(kernel32);
         if lpDistanceToMoveHigh.addr != 0
@@ -2101,41 +2353,43 @@ pub fn SetFilePointer(
         }
         return 0;
     }
-    let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
+    let Some(Object::File(file)) = kernel32.objects.get(hFile) else {
         log::warn!("SetFilePointer({hFile:?}): unknown handle");
         drop(kernel32);
         // Wine: Nt*File on a handle that isn't a file: STATUS_INVALID_HANDLE.
         super::set_last_error(6); // ERROR_INVALID_HANDLE
         return INVALID_SET_FILE_POINTER;
     };
+    let file = file.clone();
+    let waiting = start_io_wait(hFile.to_raw());
+    drop(kernel32);
     // Wine: SetFilePointerEx works out the new position itself (FILE_CURRENT from the current
     // one, FILE_END from the end of file); one before the start of the file is
     // ERROR_NEGATIVE_SEEK, and the position is left as it was.
-    let base = match dwMoveMethod {
-        MoveMethod::FILE_BEGIN => Ok(0i64),
-        MoveMethod::FILE_CURRENT => file.stream_position().map(|p| p as i64),
-        MoveMethod::FILE_END => file.stream_position().and_then(|cur| {
-            let len = file.seek(SeekFrom::End(0))?;
-            file.seek(SeekFrom::Start(cur))?;
-            Ok(len as i64)
-        }),
-    };
-    let target = match base {
-        Ok(b) => b.checked_add(distance),
-        Err(err) => {
-            drop(kernel32);
-            log::warn!("SetFilePointer({hFile:?}): {err}");
-            return INVALID_SET_FILE_POINTER;
-        }
-    };
-    let Some(target) = target.filter(|&t| t >= 0) else {
-        drop(kernel32);
-        super::set_last_error(131); // ERROR_NEGATIVE_SEEK
-        return INVALID_SET_FILE_POINTER;
-    };
-    match file.seek(SeekFrom::Start(target as u64)) {
+    let seek_res = host_io(|| -> Result<u64, Option<std::io::Error>> {
+        let mut f = file.get();
+        let base = match dwMoveMethod {
+            MoveMethod::FILE_BEGIN => Ok(0i64),
+            MoveMethod::FILE_CURRENT => f.stream_position().map(|p| p as i64),
+            MoveMethod::FILE_END => f.stream_position().and_then(|cur| {
+                let len = f.seek(SeekFrom::End(0))?;
+                f.seek(SeekFrom::Start(cur))?;
+                Ok(len as i64)
+            }),
+        };
+        let target = match base {
+            Ok(b) => b.checked_add(distance),
+            Err(err) => return Err(Some(err)),
+        };
+        let Some(target) = target.filter(|&t| t >= 0) else {
+            return Err(None);
+        };
+        f.seek(SeekFrom::Start(target as u64)).map_err(Some)
+    });
+    drop(waiting);
+    finish_nolock_io();
+    match seek_res {
         Ok(pos) => {
-            drop(kernel32);
             // Wine: a position whose low DWORD is INVALID_SET_FILE_POINTER sets the last error
             // to 0, so the caller can tell it from a failure.
             if pos as u32 == INVALID_SET_FILE_POINTER {
@@ -2151,7 +2405,11 @@ pub fn SetFilePointer(
             }
             pos as u32
         }
-        Err(err) => {
+        Err(None) => {
+            super::set_last_error(131); // ERROR_NEGATIVE_SEEK
+            INVALID_SET_FILE_POINTER
+        }
+        Err(Some(err)) => {
             log::warn!("SetFilePointer({hFile:?}): {err}");
             INVALID_SET_FILE_POINTER
         }
@@ -2202,14 +2460,22 @@ pub fn SetEndOfFile(ctx: &mut Context, hFile: crate::HANDLE) -> bool {
 // is serialized: lock_io); dlls/ntdll/unix/file.c NtFlushBuffersFileEx (non-file handles: the
 // server's flush, condrv's IOCTL_CONDRV_FLUSH for console input, server/named_pipe.c
 // pipe_end_flush waits for the reader)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn FlushFileBuffers(ctx: &mut Context, hFile: crate::HANDLE) -> bool {
     if super::console::kind(hFile.to_raw()) == super::console::Kind::Input {
         return super::FlushConsoleInputBuffer(ctx, hFile.to_raw());
     }
-    let mut kernel32 = lock_io(hFile.to_raw());
-    match kernel32.objects.get_mut(hFile) {
-        Some(Object::File(file)) => file.flush().is_ok(),
+    let kernel32 = lock_io(hFile.to_raw());
+    match kernel32.objects.get(hFile) {
+        Some(Object::File(file)) => {
+            let file = file.clone();
+            let waiting = start_io_wait(hFile.to_raw());
+            drop(kernel32);
+            let ok = host_io(|| file.get().flush().is_ok());
+            drop(waiting);
+            finish_nolock_io();
+            ok
+        }
         Some(Object::Nul(_)) => true,
         Some(Object::Pipe(p)) if !p.is_write_end() => {
             drop(kernel32);
@@ -2249,7 +2515,7 @@ pub(crate) fn std_or_token(raw: u32) -> bool {
 
 // provenance: wine-informed dlls/kernelbase/process.c CloseHandle
 // Wine: dlls/kernelbase/process.c CloseHandle (NtClose)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     // Wine: CloseHandle turns STD_INPUT/OUTPUT/ERROR_HANDLE (-10, -11, -12) into the standard
     // handle, which it clears; NtClose succeeds for the pseudo-handles -1 to -6 (the current
@@ -2272,20 +2538,40 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
     if always_open(raw) {
         return true;
     }
-    if super::console::close_buffer(raw) || super::selfproc::close(raw) {
+    if super::console::close_buffer(raw)
+        || super::selfproc::close(raw)
+        || crate::advapi32::close_token(raw)
+    {
         super::handleinfo::forget_flags(raw);
-        return true; // a CreateConsoleScreenBuffer handle, or OpenProcess of this process
+        return true; // a CreateConsoleScreenBuffer handle, OpenProcess of this process, or advapi32 token
     }
+    // Serialize with any in-flight I/O and hold the `kernel32::State` lock across both the
+    // duplicate check and object detach so a concurrent `DuplicateHandle` cannot slip in between
+    // and lose a reference or leave a stale duplicate entry (H29).
+    let k = lock_io(raw);
     // A duplicate of a file (DuplicateHandle: the same handle, see note_duplicate) closes
     // without closing the file until the last one (the MS CRT's _dup/_dup2 close both).
     if take_duplicate(raw) {
         return true;
     }
-    // (Not while a ReadFile of it waits for a download: Windows closes it after the read.)
-    drop(lock_io(raw));
-    if !super::close(hObject) {
+    #[cfg(test)]
+    if let Some(cb) = TEST_CLOSE_AFTER_DUP_HOOK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        cb();
+    }
+    // A pending LockFileEx goes with its handle. No source for how it completes: as a
+    // cancelled request, so that a wait for it ends. (Under `k`, as while_open adds one.)
+    let pending_locks = take_waiting(raw);
+    let mut deferred = None;
+    if !super::event::close_deferred_with(k, hObject, &mut deferred) {
         super::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
+    }
+    for ov in pending_locks {
+        finish_lock(ctx, raw, ov, 0xc000_0120); // STATUS_CANCELLED
     }
     ECHO.lock().unwrap().retain(|&h| h != hObject.to_raw());
     // The handle's access goes with its object (a duplicate keeps the object open).
@@ -2321,6 +2607,10 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
         // BindIoCompletionCallback call needs the port/callback binding iocb::forget drops.
         super::dirchanges::forget(ctx, hObject.to_raw());
         super::iocb::forget(hObject.to_raw());
+    }
+    if let Some(file) = deferred {
+        host_io(|| drop(file));
+        finish_nolock_io();
     }
     true
 }
@@ -2653,14 +2943,31 @@ fn wildcard_match(pattern: &[u8], name: &[u8]) -> bool {
     }
 }
 
+// Wine: dlls/kernel32/tests/file.c test_FindFirstFileA
 #[win32_derive::dllexport]
 pub fn FindFirstFileA(
     ctx: &mut Context,
     lpFileName: Ptr<u8>,
     lpFindFileData: Ptr<WIN32_FIND_DATAA>,
 ) -> crate::HANDLE {
+    find_first_a(ctx, lpFileName, lpFindFileData, false)
+}
+
+/// FindFirstFileA, and FindFirstFileExA at `basic` FindExInfoBasic (find_first_w has the W
+/// pair): no entry of that search has a cAlternateFileName.
+pub(super) fn find_first_a(
+    ctx: &mut Context,
+    lpFileName: Ptr<u8>,
+    lpFindFileData: Ptr<WIN32_FIND_DATAA>,
+    basic: bool,
+) -> crate::HANDLE {
     let pattern = ctx.memory.read_str(lpFileName.addr);
-    let entries = find_entries(&pattern);
+    let mut entries = find_entries(&pattern);
+    if basic {
+        for e in &mut entries {
+            e.alt.clear();
+        }
+    }
     log::debug!("FindFirstFile({pattern:?}): {} entries", entries.len());
     let Some(first) = entries.first() else {
         return crate::HANDLE::invalid();
@@ -3161,18 +3468,92 @@ mod tests {
 }
 
 /// One program: no other process to keep out of a file's byte range.
-/// Byte-range locks, by file handle: (start, end) as Wine's server keeps them (end = start +
-/// count; an end of 0 reaches the end of any file). Wine keeps them per file (inode), so a
-/// second handle to the same file sees the first one's locks; winapi keeps them per handle
+/// Byte-range locks, by file handle: (handle, start, end) as Wine's server keeps them (end =
+/// start + count; an end of 0 reaches the end of any file). Wine keeps them per file (inode),
+/// so a second handle to the same file sees the first one's locks; winapi keeps them per handle
 /// (counted as faked when a lock is taken). A handle's locks go when it is closed
 /// (`drop_file_locks`).
-static FILE_LOCKS: std::sync::Mutex<Vec<(u32, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+///
+/// Shared and exclusive locks are one kind of entry: a new exclusive one may overlap none, and a
+/// shared one may overlap the shared ones and its own handle's exclusive ones (Microsoft's
+/// "LockFileEx function (fileapi.h)"), which per handle is all of them.
+///
+/// `waiting`: the exclusive locks an overlapped handle's LockFileEx left pending; an unlock
+/// that frees the range grants them (`grant_waiting`).
+struct FileLocks {
+    held: Vec<(u32, u64, u64)>,
+    waiting: Vec<WaitingLock>,
+}
+
+struct WaitingLock {
+    handle: u32,
+    start: u64,
+    end: u64,
+    /// The request's OVERLAPPED.
+    ov: u32,
+}
+
+static FILE_LOCKS: std::sync::Mutex<FileLocks> = std::sync::Mutex::new(FileLocks {
+    held: Vec::new(),
+    waiting: Vec::new(),
+});
+
+fn file_locks() -> std::sync::MutexGuard<'static, FileLocks> {
+    FILE_LOCKS.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub(crate) fn drop_file_locks(handle: u32) {
-    FILE_LOCKS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|&(h, _, _)| h != handle);
+    let mut locks = file_locks();
+    locks.held.retain(|&(h, _, _)| h != handle);
+    locks.waiting.retain(|w| w.handle != handle);
+}
+
+/// Take the pending requests of a handle that is closing: their OVERLAPPED addresses.
+fn take_waiting(handle: u32) -> Vec<u32> {
+    let mut locks = file_locks();
+    let mine = locks.waiting.iter().filter(|w| w.handle == handle);
+    let ovs: Vec<u32> = mine.map(|w| w.ov).collect();
+    ovs.iter()
+        .for_each(|&ov| super::dirchanges::result_comes(ov));
+    locks.waiting.retain(|w| w.handle != handle);
+    ovs
+}
+
+/// Whether a LockFileEx with OVERLAPPED `ov` is pending.
+fn lock_waits(ov: u32) -> bool {
+    file_locks().waiting.iter().any(|w| w.ov == ov)
+}
+
+/// Grant the pending locks of `handle` whose range is free now, and complete their requests.
+fn grant_waiting(ctx: &mut Context, handle: u32) {
+    loop {
+        let granted = {
+            let mut locks = file_locks();
+            let FileLocks { held, waiting } = &mut *locks;
+            let free = waiting.iter().position(|w| {
+                w.handle == handle
+                    && !held
+                        .iter()
+                        .any(|&(h, s, e)| h == handle && lock_overlaps((s, e), w.start, w.end))
+            });
+            free.map(|i| {
+                let w = waiting.remove(i);
+                held.push((w.handle, w.start, w.end));
+                super::dirchanges::result_comes(w.ov);
+                w.ov
+            })
+        };
+        let Some(ov) = granted else {
+            return;
+        };
+        finish_lock(ctx, handle, ov, 0);
+    }
+}
+
+/// Complete the pending lock with OVERLAPPED `ov`, which left `waiting` with a `result_comes`.
+fn finish_lock(ctx: &mut Context, handle: u32, ov: u32, status: u32) {
+    overlapped_done(ctx, handle, ov, status, 0);
+    super::dirchanges::result_written(ov);
 }
 
 /// Wine: server/fd.c lock_overlaps.
@@ -3185,6 +3566,82 @@ fn is_disk_file(h: u32) -> bool {
         lock().objects.get(crate::HANDLE::from_raw(h)),
         Some(Object::File(_))
     )
+}
+
+/// The range of `count` bytes at `start` as the table keeps it, or None with the last error for
+/// one that wraps.
+fn lock_range(start: u64, count: u64) -> Option<(u64, u64)> {
+    let end = start.wrapping_add(count);
+    if end != 0 && end < start {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return None;
+    }
+    Some((start, end))
+}
+
+/// Run `add` on the table if `handle` still names a file, else ERROR_INVALID_HANDLE. Under the
+/// kernel32 lock, which closing the handle takes to remove the object before it drops the
+/// handle's locks: none is left behind for a handle closed meanwhile.
+fn while_open<R>(handle: u32, add: impl FnOnce(&mut FileLocks) -> R) -> Result<R, u32> {
+    let kernel32 = lock();
+    let object = kernel32.objects.get(crate::HANDLE::from_raw(handle));
+    if !matches!(object, Some(Object::File(_))) {
+        return Err(6); // ERROR_INVALID_HANDLE
+    }
+    Ok(add(&mut file_locks()))
+}
+
+/// Add a lock of `handle` to the table. An exclusive one is refused (ERROR_LOCK_VIOLATION)
+/// where the handle holds any lock over the range.
+fn take_lock(handle: u32, (start, end): (u64, u64), exclusive: bool) -> Result<(), u32> {
+    let taken = while_open(handle, |locks| {
+        let refused = exclusive
+            && locks
+                .held
+                .iter()
+                .any(|&(h, s, e)| h == handle && lock_overlaps((s, e), start, end));
+        if !refused {
+            locks.held.push((handle, start, end));
+        }
+        !refused
+    })?;
+    if !taken {
+        return Err(33); // ERROR_LOCK_VIOLATION
+    }
+    crate::faked::faked!(
+        "kernel32",
+        "LockFile: byte-range locks are per handle (Wine's are per file: another handle isn't blocked); ReadFile and WriteFile don't look at them"
+    );
+    Ok(())
+}
+
+/// Remove one lock of exactly that range, else false with ERROR_NOT_LOCKED.
+fn release_lock(handle: u32, (start, end): (u64, u64)) -> bool {
+    let mut locks = file_locks();
+    match locks
+        .held
+        .iter()
+        .position(|&(h, s, e)| h == handle && s == start && e == end)
+    {
+        Some(i) => {
+            locks.held.remove(i);
+            true
+        }
+        None => {
+            drop(locks);
+            super::set_last_error(158); // ERROR_NOT_LOCKED
+            false
+        }
+    }
+}
+
+/// True for a handle of a disk file; else false with the last error.
+fn check_lockable(handle: u32) -> bool {
+    let disk = is_disk_file(handle);
+    if !disk {
+        super::set_last_error(6); // ERROR_INVALID_HANDLE
+    }
+    disk
 }
 
 /// LockFile. Wine: dlls/kernelbase/file.c LockFile (NtLockFile, exclusive, fail immediately)
@@ -3200,38 +3657,22 @@ pub fn LockFile(
     nNumberOfBytesToLockLow: u32,
     nNumberOfBytesToLockHigh: u32,
 ) -> bool {
-    if !is_disk_file(hFile) {
-        super::set_last_error(
-            if hFile == STDIN_HFILE || hFile == STDOUT_HFILE || hFile == STDERR_HFILE {
-                1 // ERROR_INVALID_FUNCTION
-            } else {
-                6 // ERROR_INVALID_HANDLE
-            },
-        );
+    if hFile == STDIN_HFILE || hFile == STDOUT_HFILE || hFile == STDERR_HFILE {
+        super::set_last_error(1); // ERROR_INVALID_FUNCTION
+        return false;
+    }
+    if !check_lockable(hFile) {
         return false;
     }
     let start = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
     let count = (nNumberOfBytesToLockHigh as u64) << 32 | nNumberOfBytesToLockLow as u64;
-    let end = start.wrapping_add(count);
-    if end != 0 && end < start {
-        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+    let Some(range) = lock_range(start, count) else {
+        return false;
+    };
+    if let Err(error) = take_lock(hFile, range, true) {
+        super::set_last_error(error);
         return false;
     }
-    let mut locks = FILE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-    if locks
-        .iter()
-        .any(|&(h, s, e)| h == hFile && lock_overlaps((s, e), start, end))
-    {
-        drop(locks);
-        super::set_last_error(33); // ERROR_LOCK_VIOLATION
-        return false;
-    }
-    locks.push((hFile, start, end));
-    drop(locks);
-    crate::faked::faked!(
-        "kernel32",
-        "LockFile: byte-range locks are per handle (Wine's are per file: another handle isn't blocked)"
-    );
     true
 }
 
@@ -3240,35 +3681,167 @@ pub fn LockFile(
 /// (STATUS_RANGE_NOT_LOCKED).
 #[win32_derive::dllexport]
 pub fn UnlockFile(
-    _ctx: &mut Context,
+    ctx: &mut Context,
     hFile: u32,
     dwFileOffsetLow: u32,
     dwFileOffsetHigh: u32,
     nNumberOfBytesToUnlockLow: u32,
     nNumberOfBytesToUnlockHigh: u32,
 ) -> bool {
-    if !is_disk_file(hFile) {
-        super::set_last_error(6); // ERROR_INVALID_HANDLE
+    if !check_lockable(hFile) {
         return false;
     }
     let start = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
     let count = (nNumberOfBytesToUnlockHigh as u64) << 32 | nNumberOfBytesToUnlockLow as u64;
-    let end = start.wrapping_add(count);
-    let mut locks = FILE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-    match locks
-        .iter()
-        .position(|&(h, s, e)| h == hFile && s == start && e == end)
-    {
-        Some(i) => {
-            locks.remove(i);
-            true
+    unlock_range(ctx, hFile, (start, start.wrapping_add(count)))
+}
+
+/// release_lock, then the pending locks it lets through.
+fn unlock_range(ctx: &mut Context, handle: u32, range: (u64, u64)) -> bool {
+    let released = release_lock(handle, range);
+    if released {
+        grant_waiting(ctx, handle);
+    }
+    released
+}
+
+/// "The handle must have been created with the GENERIC_READ or GENERIC_WRITE access right"
+/// (Microsoft's "LockFileEx function (fileapi.h)").
+fn may_lock(handle: u32) -> bool {
+    let guard = FILE_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+    let access = guard.as_ref().and_then(|m| m.get(&handle)).copied();
+    access.is_none_or(|a| access_grants(a, false) || access_grants(a, true))
+}
+
+const LOCKFILE_FAIL_IMMEDIATELY: u32 = 1;
+const LOCKFILE_EXCLUSIVE_LOCK: u32 = 2;
+
+/// LockFileEx (Microsoft's "LockFileEx function (fileapi.h)"): the range starts at the
+/// OVERLAPPED's Offset. A conflicting request fails with ERROR_LOCK_VIOLATION under
+/// LOCKFILE_FAIL_IMMEDIATELY; else an overlapped handle's gets ERROR_IO_PENDING and is granted
+/// by the unlock that frees the range, and another handle's call waits for that. A granted one
+/// signals the OVERLAPPED's event. probe/lockfileex2.c and probe/k32_review.c have the errors
+/// of bad arguments.
+// Wine: dlls/kernel32/tests/file.c test_LockFile
+#[win32_derive::dllexport]
+pub fn LockFileEx(
+    ctx: &mut Context,
+    hFile: u32,
+    dwFlags: u32,
+    dwReserved: u32,
+    nNumberOfBytesToLockLow: u32,
+    nNumberOfBytesToLockHigh: u32,
+    lpOverlapped: u32,
+) -> bool {
+    // Before the handle is looked at (probe/k32_review.c).
+    if dwReserved != 0 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    if !check_lockable(hFile) {
+        return false;
+    }
+    if !may_lock(hFile) {
+        super::set_last_error(5); // ERROR_ACCESS_DENIED
+        return false;
+    }
+    if lpOverlapped == 0 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    let start = Overlapped::new(ctx, lpOverlapped).offset(ctx);
+    let count = (nNumberOfBytesToLockHigh as u64) << 32 | nNumberOfBytesToLockLow as u64;
+    let Some(range) = lock_range(start, count) else {
+        return false;
+    };
+    let exclusive = dwFlags & LOCKFILE_EXCLUSIVE_LOCK != 0;
+    let mut waiting = false;
+    loop {
+        match take_lock(hFile, range, exclusive) {
+            Ok(()) => break,
+            Err(33) if dwFlags & LOCKFILE_FAIL_IMMEDIATELY == 0 => {}
+            Err(error) => {
+                super::set_last_error(error);
+                return false;
+            }
         }
-        None => {
-            drop(locks);
-            super::set_last_error(158); // ERROR_NOT_LOCKED
-            false
+        if super::iocb::is_overlapped(hFile) {
+            return pend_lock(ctx, hFile, range, lpOverlapped);
+        }
+        if !waiting {
+            waiting = true;
+            log::warn!("LockFileEx({hFile:#x}): waiting for a lock over {range:#x?} to go");
+        }
+        // No lock of ours is held here (GetOverlappedResult's wait).
+        super::SleepEx(ctx, 1, false);
+        if !check_lockable(hFile) {
+            return false; // closed while waiting
         }
     }
+    // The event and a completion packet, Internal and InternalHigh unwritten.
+    let event = Overlapped::new(ctx, lpOverlapped).event(ctx);
+    if event != 0 {
+        super::event::signal_event(crate::HANDLE::from_raw(event));
+    }
+    super::iocb::completed(ctx, hFile, lpOverlapped, 0, 0);
+    true
+}
+
+/// A LockFileEx that has to wait, on an overlapped handle: FALSE with ERROR_IO_PENDING, the
+/// OVERLAPPED pending and its event reset until `grant_waiting` completes it.
+fn pend_lock(ctx: &mut Context, handle: u32, (start, end): (u64, u64), ov: u32) -> bool {
+    crate::faked::faked!(
+        "kernel32",
+        "a pending LockFileEx: CancelIo and CancelIoEx don't cancel it"
+    );
+    let overlapped = Overlapped::new(ctx, ov);
+    overlapped.set_result(ctx, STATUS_PENDING, 0);
+    let event = overlapped.event(ctx);
+    if event != 0 {
+        super::ResetEvent(ctx, crate::HANDLE::from_raw(event));
+    }
+    let request = WaitingLock {
+        handle,
+        start,
+        end,
+        ov,
+    };
+    if let Err(error) = while_open(handle, |locks| locks.waiting.push(request)) {
+        super::set_last_error(error);
+        return false;
+    }
+    // (The range may have been freed since the request was refused.)
+    grant_waiting(ctx, handle);
+    super::set_last_error(997); // ERROR_IO_PENDING
+    false
+}
+
+/// UnlockFileEx (Microsoft's "UnlockFileEx function (fileapi.h)"): removes the lock of exactly
+/// that range from the OVERLAPPED's Offset.
+// Wine: dlls/kernel32/tests/file.c test_LockFile
+#[win32_derive::dllexport]
+pub fn UnlockFileEx(
+    ctx: &mut Context,
+    hFile: u32,
+    dwReserved: u32,
+    nNumberOfBytesToUnlockLow: u32,
+    nNumberOfBytesToUnlockHigh: u32,
+    lpOverlapped: u32,
+) -> bool {
+    if dwReserved != 0 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    if !check_lockable(hFile) {
+        return false;
+    }
+    if lpOverlapped == 0 {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    let start = Overlapped::new(ctx, lpOverlapped).offset(ctx);
+    let count = (nNumberOfBytesToUnlockHigh as u64) << 32 | nNumberOfBytesToUnlockLow as u64;
+    unlock_range(ctx, hFile, (start, start.wrapping_add(count)))
 }
 
 #[cfg(test)]

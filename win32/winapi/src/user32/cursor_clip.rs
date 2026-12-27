@@ -31,7 +31,7 @@ pub(crate) fn reset_clip_cursor() {
 /// Wine: dlls/win32u/input.c NtUserClipCursor: a rect with left > right or top > bottom fails;
 /// else (server/queue.c set_clip_rectangle) it's cut to the virtual screen, the whole virtual
 /// screen when nothing is left; NULL: the virtual screen (no clip).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ClipCursor(ctx: &mut Context, lpRect: Ptr<RECT>) -> bool {
     let new = if lpRect.addr == 0 {
         None
@@ -64,7 +64,7 @@ pub fn ClipCursor(ctx: &mut Context, lpRect: Ptr<RECT>) -> bool {
 
 /// Wine: dlls/win32u/input.c NtUserGetClipCursor (get_clip_cursor: the desktop's clip rect,
 /// the virtual screen when unclipped); FALSE for a NULL rect.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetClipCursor(ctx: &mut Context, lpRect: Ptr<RECT>) -> bool {
     if lpRect.addr == 0 {
         return false;

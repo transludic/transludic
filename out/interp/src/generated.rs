@@ -71,9 +71,13 @@ fn init(regs: &mut runtime::Regs, memory: &mut runtime::Memory, mappings: &mut r
     let bytes = include_bytes!("../data/00404000.raw").as_slice();
     let out = &mut memory.bytes[0x404000..][..bytes.len()];
     out.copy_from_slice(bytes);
-    winapi::kernel32::register_export("user32", "MessageBoxA", 0xfafbfc0a);
-    winapi::kernel32::register_export("user32", "GetActiveWindow", 0xfafbfc0b);
-    winapi::kernel32::register_export("user32", "GetLastActivePopup", 0xfafbfc0c);
+const EXPORTS_0: winapi::kernel32::ModuleExports = winapi::module_exports!("user32", [
+("GetActiveWindow", 0xfafbfc0b),
+("GetLastActivePopup", 0xfafbfc0c),
+("MessageBoxA", 0xfafbfc0a),
+]);
+static EXPORTS: &[winapi::kernel32::ModuleExports] = &[EXPORTS_0];
+winapi::kernel32::add_exports(EXPORTS);
 }
 
 pub fn f_401000(ctx: &mut Context, entry: u32) -> u32 {
@@ -1673,58 +1677,25 @@ _ => { regs.spill_m::<0xff>(&mut ctx.cpu.regs); return ctx.dispatch_cold(entry);
     return ret;
 }
 
-const BLOCKS: [(u32, ContFn); 14] = [
-    (0xfafbfc00, kernel32::CreateEventA_stdcall),
-    (0xfafbfc01, kernel32::CreateThread_stdcall),
-    (0xfafbfc02, kernel32::ExitProcess_stdcall),
-    (0xfafbfc03, kernel32::GetStdHandle_stdcall),
-    (0xfafbfc04, kernel32::QueryPerformanceCounter_stdcall),
-    (0xfafbfc05, kernel32::QueryPerformanceFrequency_stdcall),
-    (0xfafbfc06, kernel32::SetEvent_stdcall),
-    (0xfafbfc07, kernel32::WaitForSingleObject_stdcall),
-    (0xfafbfc08, kernel32::WriteFile_stdcall),
-    (0xfafbfc09, user32::wsprintfA_stdcall),
-    (0xfafbfc0a, user32::MessageBoxA_stdcall),
-    (0xfafbfc0b, user32::GetActiveWindow_stdcall),
-    (0xfafbfc0c, user32::GetLastActivePopup_stdcall),
-    (runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86),
-];
+const BLOCKS: runtime::CodeMap<ContFn> = {
+static FNS: [ContFn; 13] = [kernel32::CreateEventA_stdcall, kernel32::CreateThread_stdcall, kernel32::ExitProcess_stdcall, kernel32::GetStdHandle_stdcall, kernel32::QueryPerformanceCounter_stdcall, kernel32::QueryPerformanceFrequency_stdcall, kernel32::SetEvent_stdcall, kernel32::WaitForSingleObject_stdcall, kernel32::WriteFile_stdcall, user32::wsprintfA_stdcall, user32::MessageBoxA_stdcall, user32::GetActiveWindow_stdcall, user32::GetLastActivePopup_stdcall];
+runtime::CodeMap(&[
+runtime::CodeTable { first: 0xfafbfc, starts: &[0,13], rows: &[0x0,0x101,0x202,0x303,0x404,0x505,0x606,0x707,0x808,0x909,0xa0a,0xb0b,0xc0c,], fns: &FNS, ir: None },
+])
+};
 
-const FUNCS: [(u32, FuncFn); 27] = [
-    (0x401000, f_401000),
-    (0x401008, f_401000),
-    (0x40100a, f_401000),
-    (0x401080, f_401080),
-    (0x401090, f_401090),
-    (0x4010b3, f_401090),
-    (0x4010e0, f_401090),
-    (0x4010ea, f_401090),
-    (0x401106, f_401090),
-    (0x401130, f_401090),
-    (0x40113a, f_401090),
-    (0x401163, f_401090),
-    (0x40116c, f_401090),
-    (0x401177, f_401090),
-    (0x4011a0, f_401090),
-    (0x4011aa, f_401090),
-    (0x401220, f_401090),
-    (0x40122a, f_401090),
-    (0x401253, f_401090),
-    (0x40125e, f_401090),
-    (0x40127c, f_401090),
-    (0x40128e, f_401090),
-    (0x401299, f_401090),
-    (0x4012d0, f_401090),
-    (0x4012da, f_401090),
-    (0x401380, f_401090),
-    (0x40138a, f_401090),
-];
+const FUNCS: runtime::CodeMap<FuncFn> = {
+static FNS: [FuncFn; 3] = [f_401000, f_401080, f_401090];
+runtime::CodeMap(&[
+runtime::CodeTable { first: 0x4010, starts: &[0,8,16,25,27], rows: &[0x0,0x8,0xa,0x180,0x290,0x2b3,0x2e0,0x2ea,0x206,0x230,0x23a,0x263,0x26c,0x277,0x2a0,0x2aa,0x220,0x22a,0x253,0x25e,0x27c,0x28e,0x299,0x2d0,0x2da,0x280,0x28a,], fns: &FNS, ir: None },
+])
+};
 
 pub const EXEDATA: EXEData = EXEData {
     image_base: 0x400000,
     resources: 0x0..0x0,
-    blocks: &BLOCKS,
+    blocks: BLOCKS,
     init,
     entry_point: Cont(Context::enter_func, 0x401090),
-    funcs: &FUNCS,
+    funcs: FUNCS,
 };

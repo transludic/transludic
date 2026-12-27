@@ -81,17 +81,20 @@ try {
   assert.equal(r.rc, 1, r.out);
   assert.match(r.out, /no function names/);
 
-  // A feature the page's browsers don't all have, which only llc's objects brought in.
+  // tail-call is enabled by tc's Config::wasm_bodies and supported by Chrome 112+, Firefox 121+,
+  // and Safari 18.2+, so it is in ALLOWED.
   r = check(write("tail.wasm", module(names(fns), features([...PAGE, "tail-call"]))));
+  assert.equal(r.rc, 0, r.out);
+  assert.match(r.out, /features atomics bulk-memory .* tail-call: ok/);
+  // A feature the page's browsers don't all have, which only llc's objects brought in.
+  const relaxed = write("relaxed.wasm", module(names(fns), features([...PAGE, "relaxed-simd", "exception-handling"])));
+  r = check(relaxed);
   assert.equal(r.rc, 1, r.out);
   // The finding says where the list is, for the day a browser feature joins it.
   assert.match(
     r.out,
-    /features outside the allowed list \(to allow one, add it to ALLOWED in web\/wasm_check\.py, [^)]*\): tail-call$/m,
+    /features outside the allowed list \(to allow one, add it to ALLOWED in web\/wasm_check\.py, [^)]*\): exception-handling relaxed-simd$/m,
   );
-  r = check(write("relaxed.wasm", module(names(fns), features([...PAGE, "relaxed-simd", "exception-handling"]))));
-  assert.equal(r.rc, 1, r.out);
-  assert.match(r.out, /: exception-handling relaxed-simd$/m);
   // A feature marked other than "used" is named with its mark, and is a finding.
   r = check(write("required.wasm", module(names(fns), features([...PAGE, "=shared-mem"]))));
   assert.equal(r.rc, 1, r.out);
@@ -100,18 +103,6 @@ try {
   r = check(write("nofeatures.wasm", module(names(fns))));
   assert.equal(r.rc, 1, r.out);
   assert.match(r.out, /no target_features section/);
-
-  // --features-of: the same program built in Rust mode has the same features, in any order.
-  const rust = write("rust.wasm", module(features([...PAGE].reverse()), names(["main"])));
-  r = check(clean, "--features-of", rust);
-  assert.equal(r.rc, 0, r.out);
-  const fewer = write("fewer.wasm", module(names(fns), features(PAGE.slice(1))));
-  r = check(clean, "--features-of", fewer);
-  assert.equal(r.rc, 1, r.out);
-  assert.match(r.out, /features differ from .*fewer\.wasm's: more \['atomics'\], fewer \[\]/);
-  r = check(fewer, "--features-of", clean);
-  assert.equal(r.rc, 1, r.out);
-  assert.match(r.out, /more \[\], fewer \['atomics'\]/);
 
   // Not a module it can read: status 2, never 0.
   for (const [name, bytes] of [
@@ -124,8 +115,6 @@ try {
   }
   assert.equal(check(join(tmp, "missing.wasm")).rc, 2);
   assert.equal(check().rc, 2);
-  assert.equal(check(clean, "--features-of").rc, 2);
-  assert.equal(check(clean, "--features-of", join(tmp, "missing.wasm")).rc, 2);
 
   // --- build-wasm.sh ---
   // A scratch checkout: the real build-wasm.sh and wasm_check.py, programs that are only a
@@ -152,7 +141,7 @@ dir=$CARGO_TARGET_DIR/wasm32-unknown-unknown/debug
 mkdir -p "$dir" && cp "$LINKED" "$dir/\${p//-/_}.wasm"`,
   );
   tool("wasm-bindgen", "");
-  tool("python3", `case "$2" in -c | web/wasm_check.py) exec ${python} "$@" ;; web/wasm_memory.py) echo 0 0 ;; esac`);
+  tool("python3", `case "$2" in -c | web/wasm_check.py) exec ${python} "$@" ;; web/wasm_memory.py) echo 0 0 ;; web/wasm_requests.py) exit "\${REQUESTS:-0}" ;; esac`);
   const crate = (dir, name, ir) => {
     mkdirSync(join(tree, dir, ir ? "ir" : "."), { recursive: true });
     writeFileSync(join(tree, dir, "Cargo.toml"), `[package]\nname = "${name}"\n`);
@@ -181,9 +170,9 @@ mkdir -p "$dir" && cp "$LINKED" "$dir/\${p//-/_}.wasm"`,
     crate(`${dir}/dll`, `${prefix}_dll`, ir);
   }
 
-  function build(program, linked) {
+  function build(program, linked, more = {}) {
     rmSync(log, { force: true });
-    const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, COMMANDS: log, LINKED: linked };
+    const env = { ...process.env, ...more, PATH: `${bin}:${process.env.PATH}`, COMMANDS: log, LINKED: linked };
     for (const k of ["CARGO_TARGET_DIR", "WASM_OUT", "WASM_OUT_DIR", "WASM_WORKSPACE", "WASM_SPLIT", "WASM_FEATURES", "WASM_PAGE"]) {
       delete env[k];
     }
@@ -212,7 +201,7 @@ mkdir -p "$dir" && cp "$LINKED" "$dir/\${p//-/_}.wasm"`,
     assert.ok(at(b, "python3 -I web/wasm_check.py") < at(b, "wasm-bindgen "), `${program}: ${b.commands}`);
     assert.match(b.out, /wasm_check: .*: 4 named functions, 0 mismatched signatures, .*: ok/);
     // A finding fails the build there: nothing is written for the page.
-    for (const [bad, what] of [[stubs, /2 functions are called with a signature/], [join(tmp, "tail.wasm"), /add it to ALLOWED in web\/wasm_check\.py.*: tail-call$/m]]) {
+    for (const [bad, what] of [[stubs, /2 functions are called with a signature/], [relaxed, /add it to ALLOWED in web\/wasm_check\.py.*: exception-handling relaxed-simd$/m]]) {
       const f = build(program, bad);
       assert.notEqual(f.rc, 0, `${program}: ${f.out}`);
       assert.match(f.out, what);
@@ -222,11 +211,25 @@ mkdir -p "$dir" && cp "$LINKED" "$dir/\${p//-/_}.wasm"`,
   }
   // A workspace whose members can't be read, or that has none: the build stops, and doesn't go on as if no
   // crate were in IR mode.
+  const workspace = readFileSync(join(tree, "Cargo.toml"));
   for (const text of ["[workspace]\nmembers = [\n", '[package]\nname = "x"\n', "[workspace]\nmembers = []\n"]) {
     writeFileSync(join(tree, "Cargo.toml"), text);
     const b = build("plaint", stubs);
     assert.notEqual(b.rc, 0, b.out);
     assert.equal(at(b, "cargo "), -1, b.out);
+  }
+  writeFileSync(join(tree, "Cargo.toml"), workspace);
+  // web/wasm_requests.py (wasm_requests_test.mjs) runs on what the page gets, in both modes, and
+  // its finding fails the build.
+  for (const program of ["plain", "plaint", "gam_prog"]) {
+    const requests = `python3 -I web/wasm_requests.py web/exe/${program}/${program}_bg.wasm`;
+    const b = build(program, clean);
+    assert.equal(b.rc, 0, `${program}: ${b.out}`);
+    assert.deepEqual(b.commands.filter((c) => c.includes("wasm_requests")), [requests]);
+    assert.ok(at(b, "wasm-bindgen ") < at(b, requests), `${program}: ${b.commands}`);
+    const f = build(program, clean, { REQUESTS: "1" });
+    assert.notEqual(f.rc, 0, `${program}: ${f.out}`);
+    assert.equal(f.commands.at(-1), requests, program);
   }
   console.log("wasm_check_test: ok");
 } finally {

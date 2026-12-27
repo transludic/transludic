@@ -1,7 +1,7 @@
 mod callprof;
 pub use interrupt::{loop_barrier, spin_wait};
 mod code_copy;
-mod codemap;
+pub mod codemap;
 mod cold;
 mod coverage;
 mod exe;
@@ -12,10 +12,6 @@ mod flags;
 mod fpu;
 mod fpu_pc;
 mod hooks;
-#[cfg(feature = "interp")]
-mod interp;
-#[cfg(not(feature = "interp"))]
-#[path = "interp_off.rs"]
 mod interp;
 mod ir_mode;
 /// Executed guest instructions by how they ran (TC_IR_COUNT builds, THESEUS_IRCOUNT).
@@ -28,50 +24,57 @@ mod ops;
 mod rcp_tables;
 mod registers;
 mod segofs;
+mod smc_miss;
 mod sse;
-/// tc IR mode's glue. Its compiled functions add guest addresses to `mem` unfolded, so it isn't
-/// built with `guest-fold` (an IR-mode crate then fails to compile instead of running unfolded),
-/// nor with `null_page_check`, whose null-page reports their raw accesses would skip (issue 2435).
-#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+/// tc IR mode's glue. Built unless `null_page_check` is on (whose null-page reports raw IR
+/// accesses would skip, issue 2435); `ir_mode_check!` verifies `guest-fold` / `tso-atomic` match.
+#[cfg(not(feature = "null_page_check"))]
 pub mod tcir;
+pub mod tcir_dos;
+/// The same for 64-bit code (ticket 2853; 64-bit does not fold).
+#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+pub mod tcir_long;
+pub mod tcir_real;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests_fpu_native;
+#[cfg(test)]
+mod tests_perf_fix1_t4;
+#[cfg(test)]
+mod tests_seg_bases;
 pub mod vga_planar;
-// Used by the interpreter and tcir; unused only in a build with neither.
-#[cfg_attr(
-    all(
-        not(feature = "interp"),
-        any(feature = "guest-fold", feature = "null_page_check")
-    ),
-    allow(dead_code)
-)]
 mod x87_fns;
 pub use callprof::{CallKind, call_profile};
 pub use coverage::{
-    CoverageModule, cov_tick, coverage_modules, coverage_register, note_failure, set_cov_quantum,
-    take_failure,
+    COV_BUDGET, CoverageModule, cov_tick, coverage_modules, coverage_register, note_failure,
+    set_cov_quantum, take_failure, tcir_cov_tick,
 };
 pub use hooks::{
     EntryHook, Lifted, entry_hook, lifted, register_lifted, run_lifted, run_translated,
     set_entry_hook, set_lift_enabled,
 };
-/// The interpreter fallback (feature `interp`; without it these do nothing): configuration and
-/// reports, set by the platform layer.
+/// The interpreter fallback: configuration and reports, set by the platform layer.
 pub mod interp_api {
-    /// The block hook (JIT spike): only with the interpreter.
-    #[cfg(feature = "interp")]
+    /// The block hook (JIT spike).
     pub use crate::interp::{
-        BlockExit, BlockHookFn, Flow, Predecoded, accepts, back_edges, edges_to_spin, entry_hooked,
-        resume, resumed, set_block_hook, step_instr, translated_at,
+        BlockExit, BlockHookFn, Flow, Predecoded, accepts, back_edges, dropped, dropped_entries,
+        edges_to_spin, entry_hooked, resume, resumed, set_block_hook, step_instr, translated_at,
     };
     pub use crate::interp::{
-        EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, run_real, set_enabled,
+        EntryHookFn, RealHost, ReportFn, add_code_range, interp_enabled, keep_code_range,
+        keep_image, refused, remove_code_range, run_real, run_real_miss, set_enabled,
         set_entry_hook, set_force, set_force_suspended, set_heap_code, set_log, set_report,
         set_thread_exit_hook, thread_exiting,
     };
+    /// The forms tc IR may leave to a one-instruction interpreter step, and the state words
+    /// each reads and writes (interp/steppable.rs).
+    pub use crate::interp::{FLAGS_WORD, StepWords, can_step, step_words};
 }
+pub use codemap::{CodeMap, CodeTable, IrBodies};
 pub use cold::{active as cold_active, hits as cold_hits, set_cold};
 pub use interp::{interp_enabled, set_heap_code as set_interp_heap_code, translation_gap};
+#[cfg(not(target_family = "wasm"))]
+pub use machine::host_sp;
+pub use machine::{HostStackBoundsGuard, host_stack_floor_refusals, push_host_stack_bounds};
 pub mod code_epoch;
 pub mod dos;
 pub mod interrupt;
@@ -109,16 +112,26 @@ pub mod jit_region {
 }
 pub use interrupt::max_depth;
 
+/// Whether software x86-TSO memory ordering (`runtime/tso-atomic`) is compiled in.
+/// When true, `Memory` enforces acquire/release ordering for interpreter, Rust-mode, and bulk
+/// memory accesses, and `ir_mode_check!` refuses any TC_IR module not compiled with `TC_TSO=on`.
+pub const TSO_ATOMIC: bool = cfg!(feature = "tso-atomic");
+
 pub use exe::{
-    EXEData, ModuleData, place_split_image, split_image, split_image_pending, split_image_sections,
+    EXEData, ModuleData, no_sse, place_split_image, split_image, split_image_pending,
+    split_image_sections,
 };
 #[cfg(feature = "x64")]
 pub use exe::{register_data_import, take_data_imports};
-pub use fault::{DivideErrorHook, default_divide_error, set_divide_error_hook};
+pub use fault::{
+    DivideErrorHook, GeneralProtectionHook, IllegalInstructionHook, Trap64Hook,
+    default_divide_error, set_divide_error_hook, set_general_protection_hook,
+    set_illegal_instruction_hook, set_trap64_hook,
+};
 pub use flags::{FlagSet, Flags, LFlags};
 pub use fpu::{
-    FPU, FakedFn, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow, fpu_stack_underflow,
-    ldmxcsr, set_faked,
+    FPU, FakedFn, MXCSR_MASK, f64_to_f80, f80_to_f64, fpu_image_depth, fpu_stack_overflow,
+    fpu_stack_underflow, ldmxcsr, set_faked,
 };
 pub use fpu_pc::{
     NoticeFn, X87PcScope, add_slow, div_slow, f32_slow, mul_slow, note_control, round_cw,
@@ -126,11 +139,14 @@ pub use fpu_pc::{
     x87_mul, x87_mul_p, x87_noted, x87_notice_reset, x87_pc_force, x87_pc_on, x87_pc_scope,
     x87_sqrt, x87_sqrt_p, x87_sub, x87_sub_p, x87_to_f32, x87_to_f32_p,
 };
-pub use machine::{BlockCache, CPU, Context, set_code_hook, set_follow_thunks};
+pub use machine::{
+    BlockCache, CPU, Context, FUNC_CACHE, FuncCacheSlot, set_code_hook, set_follow_thunks,
+};
 pub use mapping::{Mapping, Mappings, round_to_page};
 pub use memory::{
-    AtomicWord, FOLD_MASK, GUEST_DYNAMIC, GUEST_SIZE, GUEST_TOP, Memory, fold, folds_contiguous,
-    guest_size, init_guest_size, note_guest_top,
+    AtomicWord, FOLD_MASK, GUEST_DYNAMIC, GUEST_SIZE, GUEST_TOP, Memory, NATIVE_GUARD,
+    bulk_tso_needed, fold, folds_contiguous, guest_size, init_guest_size, note_guest_top,
+    tso_bulk_acquire, tso_bulk_release,
 };
 pub use mmx::MMX;
 pub use ops::*;
@@ -155,6 +171,11 @@ pub struct Cont(pub ContFn, pub u32);
 /// that is associated with a real function so that the final 'ret' from the
 /// called function succeeds, but we never invoke it.
 pub const RETURN_FROM_X86_ADDR32: u32 = 0xffff_fffe;
+/// The row of `RETURN_FROM_X86_ADDR32` in a program's block tables.
+pub const RETURN_FROM_X86_ROW: CodeTable<ContFn> = code_table!(
+    ContFn,
+    [(RETURN_FROM_X86_ADDR32, Context::return_from_x86 as ContFn)]
+);
 pub const RETURN_FROM_X86_ADDR16: SegOfs = SegOfs::new(0xffff, 0xfffe);
 
 /// Record a code address the static analysis missed, so it can be fed back
@@ -182,6 +203,36 @@ pub fn unknown_block(addr: u32) -> Cont {
         "jmp to unknown block {addr:#010x}; \
          re-run tc with --entry-points-file (see THESEUS_MISSING_ADDRS)"
     );
+}
+
+/// Unwind payload carrying a guest `JUMP` target across intervening Rust callback frames
+/// (e.g. `longjmp` or C++/SEH throw out of `qsort`, `WndProc`, or a timer callback) so that
+/// locks and RAII guards drop cleanly and the outer compiled caller's runtime stub receives
+/// `EXIT_JUMP | target` with its host frame still live.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct CallbackJump {
+    pub target: u32,
+    pub target_esp: u32,
+    pub check_sp: u32,
+    pub stack_hi: u32,
+    pub depth: u32,
+    pub caught: bool,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for CallbackJump {
+    fn drop(&mut self) {
+        if !self.caught {
+            let msg = format!(
+                "runtime: uncaught CallbackJump to {:#x} (target_esp={:#x}, check_sp={:#x}, \
+                 stack_hi={:#x}, callback_unwind_depth={}); a caller raised \
+                 callback_unwind_depth without a matching catch_callback_jump",
+                self.target, self.target_esp, self.check_sp, self.stack_hi, self.depth,
+            );
+            log::error!("{msg}");
+            eprintln!("{msg}");
+        }
+    }
 }
 
 impl Context {
@@ -243,19 +294,252 @@ impl Context {
         self.cpu64.regs.rsp = sp;
         // The callee's `ret` pops the marker: rsp is then sp + 8.
         let target = sp + 8;
+        struct StackTop64Guard(*mut u64, u64);
+        impl Drop for StackTop64Guard {
+            fn drop(&mut self) {
+                unsafe { *self.0 = self.1 };
+            }
+        }
+        let prev_top64 = self.stack_top64;
+        if self.stack_top64 == 0 {
+            self.stack_top64 = target;
+        }
+        let _top64_guard = StackTop64Guard(&raw mut self.stack_top64, prev_top64);
+        struct AttentionRspReset(*mut Option<(u64, u64)>, bool);
+        impl Drop for AttentionRspReset {
+            fn drop(&mut self) {
+                if self.1 {
+                    unsafe { *self.0 = None };
+                }
+            }
+        }
+        let set_attention_rsp = self.in_attention && self.attention_rsp.is_none();
+        if set_attention_rsp {
+            let stack_hi = self.stack_hi64(target);
+            self.attention_rsp = Some((target, stack_hi));
+        }
+        let _attn_rsp_reset = AttentionRspReset(&raw mut self.attention_rsp, set_attention_rsp);
+        let _floor_guard = crate::machine::HostStackFloorGuard::arm(self);
         let mut f = f;
         let guest = interrupt::guest_run();
         code_epoch::bump(code_epoch::Site::Enter);
         while self.cpu64.regs.rsp != target {
             self.cont_pc = f.1;
             f = f.0(self);
+            if self.terminating {
+                break;
+            }
+            if self.in_attention && self.redirect != 0 {
+                break;
+            }
+            if self.escaped_attention(f.1)
+                && !std::ptr::fn_addr_eq(f.0, Context::return_from_x86 as ContFn)
+            {
+                self.redirect = f.1;
+                self.unwinding = true;
+                break;
+            }
         }
+        drop(_attn_rsp_reset);
         drop(guest);
-        self.cpu64.regs.rsp = rsp;
+        if !self.terminating && !(self.in_attention && self.redirect != 0) {
+            self.cpu64.regs.rsp = rsp;
+        }
     }
 
-    pub fn cpu_loop(&mut self, mut f: Cont, target_esp: u32) {
+    /// Upper bound (`StackBase` / `stack_top`) of the 32-bit stack containing `target_esp`.
+    fn stack_hi32(&self, target_esp: u32) -> u32 {
+        let teb = self.cpu.regs.fs_base;
+        if teb >= 0x1000 {
+            let off = crate::memory::fold(teb) as usize;
+            if off
+                .checked_add(12)
+                .is_some_and(|e| e <= self.memory.bytes.len())
+            {
+                let base = self.memory.read::<u32>(teb + 0x04);
+                let limit = self.memory.read::<u32>(teb + 0x08);
+                if limit < base && target_esp >= limit && target_esp <= base {
+                    return base;
+                }
+            }
+        }
+        if self.stack_top >= target_esp {
+            self.stack_top
+        } else {
+            target_esp
+        }
+    }
+
+    /// Upper bound (`StackBase` / `stack_top64`) of the 64-bit stack containing `target_rsp`.
+    #[cfg(feature = "x64")]
+    fn stack_hi64(&self, target_rsp: u64) -> u64 {
+        let teb = self.cpu64.regs.gs_base;
+        if let Ok(teb32) = u32::try_from(teb)
+            && teb32 >= 0x1000
+        {
+            let off = crate::memory::fold(teb32) as usize;
+            if off
+                .checked_add(0x18)
+                .is_some_and(|e| e <= self.memory.bytes.len())
+            {
+                let base = self.memory.read::<u64>(teb32 + 0x08);
+                let limit = self.memory.read::<u64>(teb32 + 0x10);
+                if limit < base && target_rsp >= limit && target_rsp <= base {
+                    return base;
+                }
+            }
+        }
+        if self.stack_top64 >= target_rsp {
+            self.stack_top64
+        } else {
+            target_rsp
+        }
+    }
+
+    /// True when a control transfer (`pc` with current `esp`/`rsp`) inside an in-place attention
+    /// callback has jumped to a frame at or above the callback's trampoline within the bounds of
+    /// the stack the callback started on (`target_sp..=stack_hi`), such as a `longjmp` out of a
+    /// timer callback. Switches to another stack (above `stack_hi` or below `target_sp`) return
+    /// false so the callback is not cut short.
+    #[inline]
+    pub fn escaped_attention(&self, pc: u32) -> bool {
+        if pc == RETURN_FROM_X86_ADDR32 {
+            return false;
+        }
+        #[cfg(feature = "x64")]
+        if self.cpu.long_mode {
+            let Some((target_rsp, stack_hi)) = self.attention_rsp else {
+                return false;
+            };
+            let rsp = self.cpu64.regs.rsp;
+            return rsp >= target_rsp && rsp <= stack_hi;
+        }
+        let Some((target_esp, stack_hi)) = self.attention_esp else {
+            return false;
+        };
+        let esp = self.cpu.regs.esp;
+        esp >= target_esp && esp <= stack_hi
+    }
+
+    /// Run a guest continuation loop on a separate stack whose upper bound is `stack_top`
+    /// (for example, a DPMI host's hardware interrupt or exception stack). Restores the
+    /// outer `self.stack_top` on exit so switching stacks inside the handler is bounded by
+    /// `stack_top` rather than an unrelated outer stack.
+    pub fn cpu_loop_on_stack(&mut self, f: Cont, target_esp: u32, stack_top: u32) {
+        self.cpu_loop_inner(f, target_esp, Some(stack_top));
+    }
+
+    pub fn cpu_loop(&mut self, f: Cont, target_esp: u32) {
+        self.cpu_loop_inner(f, target_esp, None);
+    }
+
+    fn cpu_loop_inner(&mut self, mut f: Cont, target_esp: u32, stack_top: Option<u32>) {
+        struct StackTopGuard(*mut u32, u32);
+        impl Drop for StackTopGuard {
+            fn drop(&mut self) {
+                unsafe { *self.0 = self.1 };
+            }
+        }
+        let prev_top = self.stack_top;
+        if let Some(top) = stack_top {
+            self.stack_top = top;
+        } else if self.stack_top == 0 {
+            self.stack_top = target_esp;
+        }
+        let _top_guard = StackTopGuard(&raw mut self.stack_top, prev_top);
+        self.jump_frame = 0;
         let _guest = interrupt::guest_run();
+        code_epoch::bump(code_epoch::Site::Enter);
+        struct AttentionEspReset(*mut Option<(u32, u32)>, bool);
+        impl Drop for AttentionEspReset {
+            fn drop(&mut self) {
+                if self.1 {
+                    unsafe { *self.0 = None };
+                }
+            }
+        }
+        let set_attention_esp = self.in_attention && self.attention_esp.is_none();
+        if set_attention_esp {
+            let stack_hi = self.stack_hi32(target_esp);
+            self.attention_esp = Some((target_esp, stack_hi));
+        }
+        let _attn_esp_reset = AttentionEspReset(&raw mut self.attention_esp, set_attention_esp);
+        let _floor_guard = crate::machine::HostStackFloorGuard::arm(self);
+        let mut i = 0;
+        while self.cpu.regs.esp != target_esp {
+            self.recent[i] = f.0;
+            i = (i + 1) % self.recent.len();
+            self.cont_pc = f.1;
+            f = f.0(self);
+            if self.terminating {
+                break;
+            }
+            if self.in_attention && self.redirect != 0 {
+                break;
+            }
+            if self.escaped_attention(f.1)
+                && !std::ptr::fn_addr_eq(f.0, Context::return_from_x86 as ContFn)
+            {
+                self.redirect = f.1;
+                self.unwinding = true;
+                break;
+            }
+            if self.unwinding && f.1 != RETURN_FROM_X86_ADDR32 {
+                let check_sp = if self.jump_frame != 0 {
+                    self.jump_frame
+                } else {
+                    self.cpu.regs.esp
+                };
+                let stack_hi = self.stack_hi32(target_esp);
+                let above = check_sp.wrapping_sub(target_esp);
+                let span = stack_hi.wrapping_sub(target_esp);
+                let leaves_callback = if self.in_attention {
+                    (above > 0 && above <= span) || (self.jump_frame != 0 && above <= span)
+                } else {
+                    above <= span
+                };
+                if leaves_callback {
+                    #[cfg(not(target_family = "wasm"))]
+                    if self.callback_unwind_depth > 0 {
+                        let depth = self.callback_unwind_depth;
+                        self.unwinding = false;
+                        self.jumped = false;
+                        self.jump_frame = 0;
+                        std::panic::resume_unwind(Box::new(CallbackJump {
+                            target: f.1,
+                            target_esp,
+                            check_sp,
+                            stack_hi,
+                            depth,
+                            caught: false,
+                        }));
+                    }
+                    if self.in_attention {
+                        self.redirect = f.1;
+                        break;
+                    }
+                }
+            }
+        }
+        drop(_attn_esp_reset);
+        if !self.in_attention {
+            self.jump_frame = 0;
+        }
+    }
+
+    /// Run an exception handler (VEH, SEH frame handler, or C++ catch funclet) nested on top of
+    /// live compiled frames. Returns `Ok(())` when the handler returns normally to
+    /// `RETURN_FROM_X86_ADDR32` at `target_esp`, or `Err(target)` when it transfers control
+    /// non-locally (`__except`, C++ catch continuation, `longjmp`, or thread termination).
+    pub fn call_seh_handler(&mut self, mut f: Cont, args: &[u32]) -> Result<(), u32> {
+        let target_esp = self.cpu.regs.esp;
+        self.jump_frame = 0;
+        for &arg in args.iter().rev() {
+            self.push32(arg);
+        }
+        self.push32(RETURN_FROM_X86_ADDR32);
+        let _guest = interrupt::guest_run();
+        let _floor_guard = crate::machine::HostStackFloorGuard::arm(self);
         code_epoch::bump(code_epoch::Site::Enter);
         let mut i = 0;
         while self.cpu.regs.esp != target_esp {
@@ -263,7 +547,34 @@ impl Context {
             i = (i + 1) % self.recent.len();
             self.cont_pc = f.1;
             f = f.0(self);
+            if self.terminating {
+                return Err(f.1);
+            }
+            if self.redirect != 0 {
+                let target = std::mem::take(&mut self.redirect);
+                self.unwinding = false;
+                self.jumped = false;
+                return Err(target);
+            }
+            if f.1 != RETURN_FROM_X86_ADDR32 {
+                let check_sp = if self.jump_frame != 0 {
+                    self.jump_frame
+                } else {
+                    self.cpu.regs.esp
+                };
+                let above = check_sp.wrapping_sub(target_esp);
+                let span = self.stack_hi32(target_esp).wrapping_sub(target_esp);
+                if (self.unwinding && (self.jumped || above <= span))
+                    || (above > 0 && above <= span)
+                {
+                    self.unwinding = false;
+                    self.jumped = false;
+                    return Err(f.1);
+                }
+            }
         }
+        self.jump_frame = 0;
+        Ok(())
     }
 
     /// The ContFn for every function-mode Cont: run the translated function containing
@@ -271,6 +582,20 @@ impl Context {
     pub fn enter_func(&mut self) -> Cont {
         let pc = self.cont_pc;
         self.unwinding = false;
+        self.jumped = false;
+        self.jump_frame = 0;
+        if self.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            let w = interrupt::serve_attention(self, pc);
+            if w != 0 {
+                let (kind, target) = crate::exit_kind::unpack(w);
+                if kind == crate::exit_kind::EXIT_TERMINATE {
+                    self.terminating = true;
+                    interrupt::on_terminated(self);
+                    return Cont(Context::return_from_x86, target);
+                }
+                return self.indirect32(target);
+            }
+        }
         interrupt::serve(self);
         // A callback's trampoline (call32_x86 from a builtin) runs at its caller's depth, which
         // can be the bound, where translated functions refuse entry (Context::depth): the
@@ -278,12 +603,47 @@ impl Context {
         // calls unwind back here.
         let depth = self.depth;
         self.depth = depth.min(interrupt::max_depth().saturating_sub(1));
+        // H387: arm the native host stack floor at trampoline / callback entry (restored on exit).
+        let _floor_guard = crate::machine::HostStackFloorGuard::arm(self);
         let ret = self.dispatch(pc);
+        self.depth = depth;
+        drop(_floor_guard);
+        if self.terminating {
+            interrupt::on_terminated(self);
+            return Cont(Context::return_from_x86, ret);
+        }
+        if self.escaped_attention(ret) {
+            self.redirect = ret;
+            self.unwinding = true;
+            return Cont(Context::return_from_x86, ret);
+        }
+        // A nested CRT call can temporarily change RC for another callee.
+        // Observe it only after the outer guest dispatch has returned.
+        if depth == 0 && !self.unwinding {
+            fpu_pc::note_x87_rc(self.cpu.fpu.control);
+        }
+        if interrupt::take_after_return() {
+            interrupt::request();
+        }
+        self.indirect32(ret)
+    }
+
+    /// The ContFn for real-mode IR functions (`Module::DOS` under `TC_IR`): serve any pending
+    /// timer/host interrupt request (restoring `MAX_DEPTH` so real-mode IR wrappers and IRQ
+    /// handlers never deadlock on `MAX_DEPTH == 0`), run the translated real-mode function
+    /// containing `cont_pc` until it exits to another function, BIOS stub, or
+    /// `RETURN_FROM_X86_ADDR16`, preserving all guest flags including `DF`.
+    pub fn enter_real(&mut self) -> Cont {
+        let pc = self.cont_pc;
+        interrupt::serve(self);
+        let depth = self.depth;
+        self.depth = depth.min(interrupt::max_depth().saturating_sub(1));
+        let next = self.dispatch_real(pc);
         self.depth = depth;
         if interrupt::take_after_return() {
             interrupt::request();
         }
-        self.resume(ret)
+        self.indirect_real(next)
     }
 
     /// A translation gap in dispatcher-form code (tc's gen_block): run the instruction at `pc`
@@ -298,7 +658,7 @@ impl Context {
         self.depth = depth.min(interrupt::max_depth().saturating_sub(1));
         let ret = translation_gap(self, pc, what);
         self.depth = depth;
-        self.resume(ret)
+        self.indirect32(ret)
     }
 
     pub fn return_from_x86(&mut self) -> Cont {
@@ -490,14 +850,229 @@ fn abi_violation(ip: u32, before: [u32; 4], after: [u32; 4]) {
 #[cfg(test)]
 mod litmus_tests;
 // Calls `tcir::tcir_safepoint`: built where `tcir` is (the DOS gate's tests turn null_page_check on).
-#[cfg(all(test, not(any(feature = "guest-fold", feature = "null_page_check"))))]
+#[cfg(all(test, not(feature = "null_page_check")))]
 mod tests_safepoint;
+#[cfg(all(test, not(feature = "null_page_check")))]
+mod tests_tcir_entry_flags;
 
 /// A context with 64 KB of guest memory, for tests of the Context methods.
 #[cfg(test)]
 pub(crate) fn test_context() -> Context {
-    Context::new(CPU::default(), 0, 0, Memory::leak_new(0x1_0000), &[], &[])
+    Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(0x1_0000),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::EMPTY,
+    )
 }
 
 #[cfg(test)]
+mod tests_read_low;
+#[cfg(test)]
 mod tests_refused;
+
+#[cfg(test)]
+mod tests_escaped_attention {
+    use super::*;
+    use crate::exit_kind::{EXIT_JUMP, pack};
+    use crate::interrupt::{ATTN_TIMER, serve_attention_with};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// H59: 32-bit `escaped_attention` uses the TEB `[StackLimit, StackBase]` / `stack_top` bounds
+    /// of the stack the callback started on rather than a hardcoded 4 MB window:
+    /// - a `longjmp` > 4 MB above `target_esp` on the same 8 MB stack IS detected,
+    /// - a stack switch inside the callback to another stack above `StackBase` (even within 4 MB)
+    ///   or below `StackLimit` is NOT falsely cut short,
+    /// - a callback started on a fiber stack outside TEB uses `stack_top`, not TEB `StackBase`.
+    #[test]
+    fn escaped_attention_uses_stack_bounds_32() {
+        let mut ctx = test_context();
+        const TEB: u32 = 0x2000;
+        const LIMIT: u32 = 0x10_0000;
+        const BASE: u32 = 0x90_0000; // 8 MB stack (> 4 MB)
+        const TARGET_ESP: u32 = 0x20_0000;
+        ctx.cpu.regs.fs_base = TEB;
+        ctx.memory.write::<u32>(TEB + 0x04, BASE);
+        ctx.memory.write::<u32>(TEB + 0x08, LIMIT);
+
+        // Callback on TEB stack: upper bound is TEB StackBase (0x90_0000).
+        let hi = ctx.stack_hi32(TARGET_ESP);
+        assert_eq!(hi, BASE);
+        ctx.attention_esp = Some((TARGET_ESP, hi));
+
+        // Normal inner frame below target_esp: not escaped.
+        ctx.cpu.regs.esp = TARGET_ESP - 0x100;
+        assert!(!ctx.escaped_attention(0x401000));
+
+        // Stack switch to another stack BELOW StackLimit: not escaped.
+        ctx.cpu.regs.esp = LIMIT - 0x4000;
+        assert!(!ctx.escaped_attention(0x401000));
+
+        // Stack switch to another stack ABOVE StackBase (even though < 4 MB above target_esp):
+        // previously falsely cut short by the 4 MB window!
+        ctx.cpu.regs.esp = BASE + 0x1000;
+        assert!(!ctx.escaped_attention(0x401000));
+
+        // Jump to exact target_esp or 6 MB above target_esp (> 4 MB, still <= StackBase): escaped.
+        ctx.cpu.regs.esp = TARGET_ESP;
+        assert!(ctx.escaped_attention(0x401000));
+        ctx.cpu.regs.esp = TARGET_ESP + (6 << 20);
+        assert!(ctx.escaped_attention(0x401000));
+        // Normal trampoline return marker never counts as escaped.
+        assert!(!ctx.escaped_attention(RETURN_FROM_X86_ADDR32));
+
+        // Callback started on a fiber stack outside TEB: uses `stack_top`, not TEB StackBase.
+        ctx.stack_top = 0x08_0000;
+        let fiber_target = 0x07_0000;
+        let fiber_hi = ctx.stack_hi32(fiber_target);
+        assert_eq!(fiber_hi, 0x08_0000);
+        ctx.attention_esp = Some((fiber_target, fiber_hi));
+        ctx.cpu.regs.esp = 0x07_8000;
+        assert!(ctx.escaped_attention(0x401000));
+        // Switching to another stack at 0x09_0000 (> fiber stack_top) is not escaped.
+        ctx.cpu.regs.esp = 0x09_0000;
+        assert!(!ctx.escaped_attention(0x401000));
+    }
+
+    /// H59: end-to-end 32-bit callback inside `serve_attention_with` that switches to an alternate
+    /// stack above `StackBase` (within 4 MB of `target_esp`) and below `StackLimit`, runs work
+    /// there, and switches back before returning cleanly — must NOT be cut short.
+    #[test]
+    fn attention_callback_stack_switch_above_and_below_completes_32() {
+        static SWITCH_STEPS: AtomicU32 = AtomicU32::new(0);
+        SWITCH_STEPS.store(0, Ordering::Relaxed);
+
+        const TEB: u32 = 0x1000;
+        const LIMIT: u32 = 0x4000;
+        const BASE: u32 = 0x6000;
+        const OTHER_ABOVE: u32 = 0x8000; // > BASE, within 4 MB of target_esp
+        const OTHER_BELOW: u32 = 0x2800; // < LIMIT
+        const CB_START: u32 = 0x40_1000;
+        const CB_ON_ABOVE: u32 = 0x40_1010;
+        const CB_ON_BELOW: u32 = 0x40_1020;
+
+        static SAVED_ESP: AtomicU32 = AtomicU32::new(0);
+        fn cb_start(ctx: &mut Context) -> Cont {
+            SAVED_ESP.store(ctx.cpu.regs.esp, Ordering::Relaxed);
+            ctx.cpu.regs.esp = OTHER_ABOVE;
+            Cont(cb_on_above, CB_ON_ABOVE)
+        }
+        fn cb_on_above(ctx: &mut Context) -> Cont {
+            SWITCH_STEPS.fetch_add(1, Ordering::Relaxed);
+            ctx.cpu.regs.esp = OTHER_BELOW;
+            Cont(cb_on_below, CB_ON_BELOW)
+        }
+        fn cb_on_below(ctx: &mut Context) -> Cont {
+            SWITCH_STEPS.fetch_add(1, Ordering::Relaxed);
+            ctx.cpu.regs.esp = SAVED_ESP.load(Ordering::Relaxed);
+            let ret = ctx.pop32();
+            ctx.indirect32(ret)
+        }
+        fn on_timer(ctx: &mut Context) {
+            ctx.call32_x86(Cont(cb_start, CB_START), Vec::new());
+        }
+
+        let mut ctx = test_context();
+        ctx.cpu.regs.fs_base = TEB;
+        ctx.memory.write::<u32>(TEB + 0x04, BASE);
+        ctx.memory.write::<u32>(TEB + 0x08, LIMIT);
+        ctx.cpu.regs.esp = 0x5000;
+        ctx.blocks = CodeMap::made(&[(RETURN_FROM_X86_ADDR32, Context::return_from_x86 as ContFn)]);
+        ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+
+        let w = serve_attention_with(&mut ctx, 0x40_0500, Some(on_timer), None, None, None);
+        assert_eq!(w, 0, "stack-switching callback must return normally");
+        assert_eq!(SWITCH_STEPS.load(Ordering::Relaxed), 2);
+        assert_eq!(ctx.attention_esp, None);
+    }
+
+    /// H59: 64-bit callbacks (`call_x64`) inside `serve_attention_with` detect `longjmp` escapes
+    /// within the TEB64 stack bounds (even > 4 MB above `target_rsp`) and do NOT cut short a
+    /// callback that switches to another stack above `StackBase` or below `StackLimit`.
+    #[cfg(feature = "x64")]
+    #[test]
+    fn escaped_attention_covers_64bit_callbacks() {
+        const TEB64: u32 = 0x1000;
+        const LIMIT: u64 = 0x4000;
+        const BASE: u64 = 0x6000;
+        const OTHER_ABOVE: u64 = 0x8000;
+        const OTHER_BELOW: u64 = 0x2800;
+        const TARGET_PC: u32 = 0x40_2000;
+
+        static STEPS64: AtomicU32 = AtomicU32::new(0);
+        static SAVED_RSP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        // Part 1: stack switch above StackBase and below StackLimit inside a 64-bit callback.
+        fn cb64_switch(ctx: &mut Context) -> Cont {
+            SAVED_RSP.store(ctx.cpu64.regs.rsp, Ordering::Relaxed);
+            ctx.cpu64.regs.rsp = OTHER_ABOVE;
+            Cont(cb64_on_above, 0x40_1010)
+        }
+        fn cb64_on_above(ctx: &mut Context) -> Cont {
+            STEPS64.fetch_add(1, Ordering::Relaxed);
+            ctx.cpu64.regs.rsp = OTHER_BELOW;
+            Cont(cb64_on_below, 0x40_1020)
+        }
+        fn cb64_on_below(ctx: &mut Context) -> Cont {
+            STEPS64.fetch_add(1, Ordering::Relaxed);
+            let rsp = SAVED_RSP.load(Ordering::Relaxed);
+            let ret = ctx.memory.read::<u64>(rsp as u32) as u32;
+            ctx.cpu64.regs.rsp = rsp + 8;
+            Cont(Context::return_from_x86, ret)
+        }
+        fn on_timer_switch64(ctx: &mut Context) {
+            ctx.call_x64(Cont(cb64_switch, 0x40_1000), &[]);
+        }
+
+        // Part 2: longjmp to an outer frame on the TEB64 stack.
+        fn cb64_longjmp(ctx: &mut Context) -> Cont {
+            ctx.cpu64.regs.rsp = 0x5800; // above target_rsp (~0x5000), <= BASE (0x6000)
+            ctx.cpu64.regs.rax = 0xdead_beef;
+            Cont(cb64_never_reached, TARGET_PC)
+        }
+        fn cb64_never_reached(_ctx: &mut Context) -> Cont {
+            panic!("longjmp target must not execute nested inside attention callback");
+        }
+        fn on_timer_longjmp64(ctx: &mut Context) {
+            ctx.call_x64(Cont(cb64_longjmp, 0x40_1000), &[]);
+        }
+
+        let mut ctx = test_context();
+        ctx.cpu.long_mode = true;
+        ctx.cpu64.regs.gs_base = TEB64 as u64;
+        ctx.memory.write::<u64>(TEB64 + 0x08, BASE);
+        ctx.memory.write::<u64>(TEB64 + 0x10, LIMIT);
+        ctx.cpu64.regs.rsp = 0x5000;
+
+        STEPS64.store(0, Ordering::Relaxed);
+        ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+        let w = serve_attention_with(
+            &mut ctx,
+            0x40_0500,
+            Some(on_timer_switch64),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(w, 0, "64-bit stack-switching callback must return normally");
+        assert_eq!(STEPS64.load(Ordering::Relaxed), 2);
+        assert_eq!(ctx.attention_rsp, None);
+
+        ctx.cpu64.regs.rsp = 0x5000;
+        ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+        let w = serve_attention_with(
+            &mut ctx,
+            0x40_0500,
+            Some(on_timer_longjmp64),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(w, pack(EXIT_JUMP, TARGET_PC));
+        assert_eq!(ctx.cpu64.regs.rsp, 0x5800);
+        assert_eq!(ctx.cpu64.regs.rax, 0xdead_beef);
+        assert_eq!(ctx.attention_rsp, None);
+    }
+}

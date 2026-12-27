@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// SetDIBitsToDevice, SetDIBits, pal_indices_table, put_rle, decode_rle follow Wine's dlls/win32u/dib.c, dlls/gdi32/dc.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use std::sync::Arc;
 
@@ -18,7 +24,8 @@ impl State {
     }
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/gdi32/dc.c BitBlt
+#[win32_derive::dllexport(nolock)]
 pub fn BitBlt(
     ctx: &mut Context,
     hdc: HDC,
@@ -45,7 +52,7 @@ const SRCCOPY: u32 = 0x00cc_0020;
 
 use super::stretch_wine::{fold_pixel, plan, run_rows};
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn StretchBlt(
     ctx: &mut Context,
     hdcDest: HDC,
@@ -65,7 +72,7 @@ pub fn StretchBlt(
     if !gdi32::rop_uses_src(rop) {
         return gdi32::PatBlt(ctx, hdcDest, xDest, yDest, wDest, hDest, rop);
     }
-    let state = gdi32::lock();
+    let mut state = gdi32::lock();
     // Wine: dlls/gdi32/painting.c StretchBlt / win32u bitblt.c NtGdiStretchBlt: an unknown DC
     // is FALSE.
     let (Some(dc_src), Some(dc_dst)) = (state.dcs.get(hdcSrc), state.dcs.get(hdcDest)) else {
@@ -84,6 +91,7 @@ pub fn StretchBlt(
     };
     let src_bk = dc_src.bk_color;
     let mode = dc_dst.stretch_mode;
+    let pin = state.pin_pixels(&[bmp_src.pixels, bmp_dst.pixels]);
     drop(state);
     // Wine: dibdrv_StretchBlt -> dibdrv_PutImage writes only get_clipped_rects of the DC's
     // region; the stretch plan stays the unclipped one, so the pixels left are sampled the same.
@@ -170,6 +178,7 @@ pub fn StretchBlt(
         );
     }
     draw_plan(ctx, &plan, &bmp_src, &bmp_dst, &clip, into, rop3);
+    pin.release(ctx);
     true
 }
 
@@ -205,6 +214,22 @@ enum DstFormat {
     Mono1,
 }
 
+#[cfg(test)]
+pub(crate) static TEST_IN_DRAW_PLAN: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>> =
+    std::sync::Mutex::new(None);
+
+/// Runs the hook of the test that stops a drawing pass before it touches pixels.
+#[cfg(test)]
+pub(crate) fn test_in_draw() {
+    if let Some(f) = TEST_IN_DRAW_PLAN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        f();
+    }
+}
+
 /// Draws `plan` from `bmp_src` (its pixels at its guest address) into `bmp_dst` as `into`
 /// says, combining source, destination and pattern pixels under `rop` (whole pixels: a 32-bit
 /// one's fourth byte too, as Wine's dibdrv does): StretchBlt's and StretchDIBits' pixel step.
@@ -238,6 +263,8 @@ fn draw_plan(
         );
         return;
     }
+    #[cfg(test)]
+    test_in_draw();
     let stored = |bmp: &Bitmap, y: u32| {
         if bmp.is_bottom_up {
             bmp.height.saturating_sub(y).saturating_sub(1)
@@ -359,7 +386,12 @@ fn draw_plan(
             };
             let bit = match into {
                 DstFormat::Rgb32 => None,
-                DstFormat::MonoDdb { bg } => Some(u32::from([r, g, b] == bg)),
+                DstFormat::MonoDdb { bg } => {
+                    // Wine: dlls/win32u/dibdrv/primitives.c convert_to_1 (rgb_to_pixel_mono):
+                    // for a 32-bit DIB source, the full 32-bit pixel (including the 4th byte)
+                    // is compared against the 0x00rrggbb background colour.
+                    Some(u32::from((!raw32 || a == 0) && [r, g, b] == bg))
+                }
                 DstFormat::Mono1 => {
                     Some(super::fill::colorref_to_pixel(bmp_dst, [r, g, b]).unwrap_or(0))
                 }
@@ -403,7 +435,7 @@ fn draw_plan(
 
 pub type HBITMAP = HANDLE;
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateCompatibleBitmap(ctx: &mut Context, _hdc: HDC, cx: i32, cy: i32) -> HBITMAP {
     // Wine: dlls/gdi32/objects.c CreateCompatibleBitmap: a 0 width or height is the default
     // bitmap; then dlls/win32u/bitmap.c NtGdiCreateCompatibleBitmap -> NtGdiCreateBitmap: past
@@ -419,6 +451,13 @@ pub fn CreateCompatibleBitmap(ctx: &mut Context, _hdc: HDC, cx: i32, cy: i32) ->
     gdi32::new_bitmap(ctx, cx.unsigned_abs(), cy.unsigned_abs())
 }
 
+/// CreateDiscardableBitmap: Win16 compatibility wrapper around CreateCompatibleBitmap.
+// Wine: dlls/gdi32/objects.c CreateDiscardableBitmap
+#[win32_derive::dllexport]
+pub fn CreateDiscardableBitmap(ctx: &mut Context, hdc: HDC, cx: i32, cy: i32) -> HBITMAP {
+    CreateCompatibleBitmap(ctx, hdc, cx, cy)
+}
+
 // provenance: wine-port dlls/win32u/dib.c NtGdiSetDIBitsToDeviceInternal, nulldrv_SetDIBitsToDevice (LGPL-2.1-or-later)
 /// Wine: dlls/gdi32/dc.c SetDIBitsToDevice (an unknown DC first: 0, ERROR_INVALID_HANDLE) ->
 /// dlls/win32u/dib.c NtGdiSetDIBitsToDeviceInternal (NULL bits: 0; a BITMAPINFO
@@ -430,7 +469,7 @@ pub fn CreateCompatibleBitmap(ctx: &mut Context, _hdc: HDC, cx: i32, cy: i32) ->
 /// (dibdrv_PutImage). The answer is the lines (after the cuts). DIB_PAL_COLORS takes the DC
 /// palette's colours (none: 0) for an image of up to 8 bits (above: no table); DIB_PAL_INDICES's
 /// table is black/white whatever bmiColors holds. The unsigned arithmetic is C's (wrapping).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetDIBitsToDevice(
     ctx: &mut Context,
     hdc: HDC,
@@ -451,7 +490,7 @@ pub fn SetDIBitsToDevice(
     const BI_RLE4: u32 = 2;
     // dlls/gdi32/dc.c SetDIBitsToDevice: get_dc_attr comes first (an unknown DC:
     // ERROR_INVALID_HANDLE, 0), then NtGdiSetDIBitsToDeviceInternal's bits and header checks.
-    let state = gdi32::lock();
+    let mut state = gdi32::lock();
     let Some(dc) = state.dcs.get(hdc) else {
         drop(state);
         kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
@@ -468,6 +507,7 @@ pub fn SetDIBitsToDevice(
     if dc.mapping.layout & super::LAYOUT_RTL != 0 {
         dst_pt.x = dst_pt.x.wrapping_sub((w as i32).wrapping_sub(1));
     }
+    let pin = state.pin_pixels(&[bmp_dst.pixels]);
     drop(state);
     if lpvBits.addr == 0 {
         return 0;
@@ -497,7 +537,7 @@ pub fn SetDIBitsToDevice(
     if header.compression == BI_RLE4 || header.compression == BI_RLE8 {
         let src = (xSrc as i32, ySrc as i32, w as i32, h as i32);
         let at = (lpvBits.addr, lpbmi.addr);
-        return put_rle(
+        let r = put_rle(
             ctx,
             hdc,
             &header,
@@ -507,6 +547,8 @@ pub fn SetDIBitsToDevice(
             pal_table,
             (&bmp_dst, mode),
         );
+        pin.release(ctx);
+        return r;
     }
     let top_down = header.height < 0;
     let height = header.height.unsigned_abs();
@@ -608,6 +650,7 @@ pub fn SetDIBitsToDevice(
     };
     let clip = super::draw_clip::DrawClip::of(hdc);
     draw_plan(ctx, &plan, &bmp_src, &bmp_dst, &clip, into, Rop3::SRCCOPY);
+    pin.release(ctx);
     lines
 }
 
@@ -879,7 +922,7 @@ pub(crate) fn decode_rle(
 /// `cLines` scan lines from `StartScan` (a bottom-up image's cut to the lines above StartScan;
 /// a top-down image's not) land `biHeight - cLines - StartScan` rows down the bitmap, cut to it,
 /// unclipped. The answer is the lines after that cut. The bits aren't checked (Wine doesn't).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetDIBits(
     ctx: &mut Context,
     hdc: HDC,
@@ -923,9 +966,14 @@ pub fn SetDIBits(
     } else {
         None
     };
-    let bmp_dst = match gdi32::lock().objects.get(hbm) {
-        Some(Object::Bitmap(b)) => b.clone(),
-        _ => return 0,
+    let (bmp_dst, pin) = {
+        let mut state = gdi32::lock();
+        let bmp_dst = match state.objects.get(hbm) {
+            Some(Object::Bitmap(b)) => b.clone(),
+            _ => return 0,
+        };
+        let pin = state.pin_pixels(&[bmp_dst.pixels]);
+        (bmp_dst, pin)
     };
     if ColorUse == DIB_PAL_INDICES && bmp_dst.bit_count != 1 {
         return 0;
@@ -963,12 +1011,12 @@ pub fn SetDIBits(
     }
     let into = if bmp_dst.bit_count == 32 && bmp_dst.palette.is_empty() {
         DstFormat::Rgb32
-    } else if bmp_dst.bit_count == 1 && bmp_dst.dib {
+    } else if bmp_dst.bit_count == 1 {
         DstFormat::Mono1
     } else {
         crate::faked::faked!(
             "gdi32",
-            "SetDIBits into other than a 32-bit or a 1-bit DIB bitmap: nothing written (the lines returned)"
+            "SetDIBits into other than a 32-bit or a 1-bit bitmap: nothing written (the lines returned)"
         );
         return lines;
     };
@@ -1028,6 +1076,7 @@ pub fn SetDIBits(
         into,
         Rop3::SRCCOPY,
     );
+    pin.release(ctx);
     lines
 }
 
@@ -1060,7 +1109,7 @@ const BI_BITFIELDS: u32 = 3;
 // stretch_wine.rs stretch_dibits_coords; the destination through lp_to_dp; the return value set
 // once the source rectangle meets the image, kept when nothing of the destination is visible) ->
 // dibdrv_PutImage (copy or stretch: stretch_wine.rs plan_put).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn StretchDIBits(
     ctx: &mut Context,
     hdc: HDC,
@@ -1077,7 +1126,7 @@ pub fn StretchDIBits(
     iUsage: u32,
     rop: u32,
 ) -> i32 {
-    let state = gdi32::lock();
+    let mut state = gdi32::lock();
     let Some(dc) = state.dcs.get(hdc) else {
         drop(state);
         kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
@@ -1091,6 +1140,7 @@ pub fn StretchDIBits(
         x: xDest.saturating_add(wDest),
         y: yDest.saturating_add(hDest),
     });
+    let pin = state.pin_pixels(&[bmp_dst.pixels]);
     drop(state);
     if lpBits == 0 {
         return 0;
@@ -1131,18 +1181,35 @@ pub fn StretchDIBits(
         header.height
     };
     let uncompressed = header.compression == BI_RGB || header.compression == BI_BITFIELDS;
-    if rop != SRCCOPY
-        || iUsage != DIB_RGB_COLORS
+    if iUsage != DIB_RGB_COLORS
         || !uncompressed
         || bmp_dst.bit_count != 32
         || !bmp_dst.palette.is_empty()
     {
         crate::faked::faked!(
             "gdi32",
-            "StretchDIBits other than a SRCCOPY of an uncompressed DIB_RGB_COLORS image into a 32-bit bitmap: nothing drawn (the scan lines returned)"
+            "StretchDIBits other than an uncompressed DIB_RGB_COLORS image into a 32-bit bitmap: nothing drawn (the scan lines returned)"
         );
         return lines;
     }
+    // Wine: dlls/win32u/dib.c nulldrv_StretchDIBits / dibdrv_PutImage: apply the ROP3 with the
+    // DC's brush when the ROP uses the pattern.
+    let code = (rop.wrapping_shr(16) & 0xff) as u8;
+    let pat = if rop_uses_pat(rop) {
+        match super::fill::solid_brush_pixel(hdc, &bmp_dst) {
+            Ok(p) => p,
+            Err(_) => {
+                crate::faked::faked!(
+                    "gdi32",
+                    "StretchDIBits with a ROP that reads the brush, which isn't a solid one: nothing drawn (the scan lines returned)"
+                );
+                return lines;
+            }
+        }
+    } else {
+        0
+    };
+    let rop3 = Rop3 { code, pat };
     let parsed = usize::try_from(lpbmi)
         .ok()
         .and_then(|at| ctx.memory.bytes.get(at..))
@@ -1169,24 +1236,18 @@ pub fn StretchDIBits(
             "StretchDIBits in HALFTONE mode: sampled as COLORONCOLOR, not filtered"
         );
     }
-    // Wine clips StretchDIBits to the DC's region too (dibdrv PutImage, get_clipped_rects); here
-    // it is drawn unclipped, as before the shared draw_plan, and said so.
+    // Wine: dibdrv_PutImage clips StretchDIBits to the DC's clip region (get_clipped_rects).
     let clip = super::draw_clip::DrawClip::of(hdc);
-    if clip.is_set() {
-        crate::faked::faked!(
-            "gdi32",
-            "StretchDIBits on a DC with a clip region: drawn unclipped (Wine clips to it)"
-        );
-    }
     draw_plan(
         ctx,
         &plan,
         &bmp_src,
         &bmp_dst,
-        &super::draw_clip::DrawClip::none(),
+        &clip,
         DstFormat::Rgb32,
-        Rop3::SRCCOPY,
+        rop3,
     );
+    pin.release(ctx);
     lines
 }
 

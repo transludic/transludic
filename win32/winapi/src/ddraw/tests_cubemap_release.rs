@@ -48,7 +48,7 @@ fn the_root_takes_held_faces_and_levels_with_it() {
             );
             assert_eq!(IDirectDraw7::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
             let cube = ctx.memory.read::<u32>(OUT);
-            assert!(state().surf.borrow().len() > 6);
+            assert!(lock().surfaces.len() > 6);
 
             // Hold a DDSCAPS_MIPMAP attachment of the root (a face: faces are searched before
             // the root's own sublevels) and that face's first sublevel (references the program
@@ -67,7 +67,7 @@ fn the_root_takes_held_faces_and_levels_with_it() {
 
             assert_eq!(IDirectDrawSurface7::Release(ctx, cube), 0);
             // dsurface.c:635: no surface of the object is left.
-            assert_eq!(state().surf.borrow().len(), 0, "surfaces left");
+            assert_eq!(lock().surfaces.len(), 0, "surfaces left");
         },
     );
 }

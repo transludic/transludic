@@ -1,6 +1,9 @@
 //! tc IR mode's per-function object cache: module texts (the key's input) depend only on their
 //! own function and inlined dependencies, and the key (tcir_build.rs, the generated build.rs) covers every input.
 
+#[path = "tests_tcir_cache_guards.rs"]
+mod guards;
+
 use std::time::{Duration, SystemTime};
 
 use super::tcir::modules;
@@ -48,6 +51,7 @@ fn ir_modules_check_the_runtime_features() {
     let (state, _) = super::tests_tcdos::instrs32(&[]);
     let part = super::func::Partition {
         jump_targets: Default::default(),
+        incomplete_jumps: Default::default(),
         funcs: Vec::new(),
         owner: Default::default(),
         emitted_blocks: 0,
@@ -59,22 +63,14 @@ fn ir_modules_check_the_runtime_features() {
             regions,
             ..Default::default()
         };
-        cg.finish_ir(d.to_str().unwrap(), &ir, &part).unwrap();
+        cg.finish_ir(d.to_str().unwrap(), &ir, &part, None).unwrap();
         // With the calling convention's number: the runtime refuses another (ir_mode.rs).
+        // Default TC_TSO=auto omits software TSO ordering (H56/H57: enabled only with TC_TSO=on).
         let check = format!("runtime::ir_mode_check!({});\n", runtime::exit_kind::ABI);
         let checks = cg.buf.matches(&check).count();
         assert_eq!(checks, n, "{}", cg.buf);
     }
     std::fs::remove_dir_all(&d).unwrap();
-}
-
-#[test]
-fn x87_mode_preserves_unrelated_modules() {
-    for r in [a(), b(), c()] {
-        let text = |exact| crate::llvm::module_tc_x87(&[&r], &resolve, exact);
-        assert_eq!(text(false), text(true));
-        assert!(!text(false).contains("branch_weights"));
-    }
 }
 
 #[test]
@@ -94,10 +90,13 @@ fn modules_one_per_function_by_entry() {
     for (n, t) in &m {
         let public = t
             .lines()
-            .filter(|l| l.starts_with("define i64 @"))
+            .filter(|l| l.starts_with("define dso_local i64 @"))
             .collect::<Vec<_>>();
         assert_eq!(public.len(), 1, "{n}: one public function per module");
-        assert!(public[0].starts_with(&format!("define i64 @{}(", n.trim_end_matches(".ll"))));
+        assert!(public[0].starts_with(&format!(
+            "define dso_local i64 @{}(",
+            n.trim_end_matches(".ll")
+        )));
     }
     let separate = texts(&[b()]);
     assert!(separate["t_2000.ll"].contains("declare i32 @tcc_1000(ptr, i32)"));
@@ -151,13 +150,21 @@ fn x86_64_flag_sinking_changes_the_object_key() {
     assert_ne!(current.native_sse().key(), previous.native_sse().key());
     assert!(current.opt_args[0].contains("break-crit-edges,sink,simplifycfg"));
     assert_eq!(current.llc_args[0], "-O2");
-    for target in ["i686-pc-windows-msvc", "aarch64-apple-darwin"] {
+    for target in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+        let arm = Config::for_target(target, "", String::new());
+        assert_eq!(
+            arm.opt_args[0],
+            super::tcir_build::X86_64_PASSES,
+            "{target}"
+        );
+    }
+    for target in ["i686-pc-windows-msvc", "riscv64gc-unknown-linux-gnu"] {
         let other = Config::for_target(target, "", String::new());
-        assert_eq!(other.opt_args[0], "-O2");
+        assert_eq!(other.opt_args[0], "-O2", "{target}");
     }
     let wasm = Config::for_target("wasm32-unknown-unknown", "", String::new());
     assert_eq!(wasm.opt_args[0], super::tcir_build::WASM_PASSES);
-    assert!(wasm.for_module(b"", false).is_none());
+    assert!(wasm.for_module(b"").is_none());
 }
 
 #[test]
@@ -178,97 +185,49 @@ fn cargo_features_select_and_key_x86_64_objects() {
     let reordered = build("sse3,ssse3,sse4.1,sse4.2,popcnt,bmi1,bmi2,lzcnt");
     assert_eq!(tuned.key(), reordered.key());
 
-    for target in ["wasm32-unknown-unknown", "aarch64-apple-darwin"] {
-        let other = |features| Config::for_target(target, features, String::new()).key();
-        assert_eq!(other(features), other(""));
-    }
-}
-
-fn residual_module() -> String {
-    // FMUL dword [esi], FDIV dword [esi], RET. Both need a PC53 residual.
-    let r = region(0x3000, &[0xd8, 0x0e, 0xd8, 0x36, 0xc3]);
-    // FLD ST(0), FMUL ST(4), FXCH, FMUL ST(3), FXCH, two FISTPs.
-    let pair = region(
-        0x4000,
-        &[
-            0xd9, 0xc0, 0xd8, 0xcc, 0xd9, 0xc9, 0xd8, 0xcb, 0xd9, 0xc9, 0xdb, 0x1f, 0xdb, 0x5f, 4,
-            0xc3,
-        ],
+    // Apple Silicon ARM64 uses -mcpu=apple-m1 and normalized arm64-apple-macosx triple.
+    let darwin = Config::for_target("aarch64-apple-darwin", "", String::new());
+    assert!(darwin.opt_args.iter().any(|s| s == "-mcpu=apple-m1"));
+    assert!(darwin.llc_args.iter().any(|s| s == "-mcpu=apple-m1"));
+    assert!(
+        darwin
+            .opt_args
+            .iter()
+            .any(|s| s.starts_with("-mtriple=arm64-apple-macosx"))
     );
-    crate::llvm::module_tc_target(&[&r, &pair], &resolve, false, true)
-}
+    assert_eq!(
+        Config::for_target("aarch64-apple-darwin", features, String::new()).key(),
+        darwin.key()
+    );
 
-#[test]
-fn generic_x86_fma_is_guarded_and_changes_the_cache_key() {
-    use super::tcir_build::dynamic_fma;
-    let old = residual_module();
-    assert_eq!(old.matches("call double @llvm.fma.f64").count(), 2);
-    assert!(!old.contains("tcir_has_fma"));
-    let mut new = old.as_bytes().to_vec();
-    assert!(dynamic_fma(&mut new));
-    assert_ne!(object_key("cfg", old.as_bytes()), object_key("cfg", &new));
-    let ir = std::str::from_utf8(&new).unwrap();
-    assert_eq!(ir.matches("ptr @tcir_has_fma").count(), 3);
-    assert_eq!(ir.matches("call <2 x double> @llvm.fma.v2f64").count(), 1);
-    assert_eq!(ir.matches("call double @llvm.fma.f64").count(), 2);
-    for instruction in ["vfmsub213sd", "vfnmadd213sd", "vfmsub213pd"] {
-        assert_eq!(ir.matches(instruction).count(), 1);
-    }
-    assert!(!dynamic_fma(&mut new));
-    let mut other = texts(&[a()])["t_1000.ll"].as_bytes().to_vec();
-    assert!(!dynamic_fma(&mut other));
-}
+    // Linux ARM64 forwards ARM64 features with LLVM spellings in a stable order.
+    let arm_base = Config::for_target("aarch64-unknown-linux-gnu", "", String::new());
+    let arm_tuned = Config::for_target(
+        "aarch64-unknown-linux-gnu",
+        "neon,fp16,rcpc2,lse,rcpc,dotprod,crc",
+        String::new(),
+    );
+    let arm_flag = "-mattr=+crc,+lse,+rcpc,+rcpc-immo,+dotprod,+fullfp16";
+    assert!(arm_tuned.opt_args.iter().any(|s| s == arm_flag));
+    assert!(arm_tuned.llc_args.iter().any(|s| s == arm_flag));
+    assert_ne!(arm_base.key(), arm_tuned.key());
 
-#[test]
-fn hardware_fma_requires_target_support_and_an_exact_residual() {
-    use super::tcir_build::target_fma;
-    let x86 = "x86_64-unknown-linux-gnu";
-    assert!(target_fma(x86, "sse2,fma,avx"));
-    for other in ["", "avx2,fma", "avx,fma4", "sse2,avx"] {
-        assert!(!target_fma(x86, other));
-    }
-    assert!(!target_fma("aarch64-apple-darwin", "avx,fma"));
-    let call = b"call double @llvm.fma.f64(double %a, double %b, double %neg)";
-    for mut base in [
-        cfg(),
-        Config::for_target(x86, "sse4.1", cfg().version).native_sse(),
-    ] {
-        assert!(base.for_module(b"fmul double %a, %b", true).is_none());
-        let tuned = base.for_module(call, true).unwrap();
-        let pair = base
-            .for_module(b"call <2 x double> @llvm.fma.v2f64(", true)
-            .unwrap();
-        assert_eq!(pair.key(), tuned.key());
-        assert_ne!(base.key(), tuned.key());
-        for args in [&tuned.opt_args, &tuned.llc_args] {
-            let attrs = args
-                .iter()
-                .filter(|s| s.starts_with("-mattr="))
-                .collect::<Vec<_>>();
-            assert_eq!(attrs.len(), 1);
-            assert!(attrs[0].ends_with("+fma"));
-            assert_eq!(
-                attrs[0].contains("sse4.1"),
-                base.opt_args.iter().any(|s| s.contains("sse4.1"))
-            );
-        }
-        base.enable_thinlto();
-        let thin = base.for_module(call, true).unwrap();
-        assert!(thin.llc_args.is_empty());
-        assert_ne!(base.key(), thin.key());
-        assert!(thin.opt_args.iter().any(|s| s.ends_with("+fma")));
-    }
+    let wasm =
+        |features| Config::for_target("wasm32-unknown-unknown", features, String::new()).key();
+    assert_eq!(wasm(features), wasm(""));
 }
 
 #[test]
 fn bounded_switch_native_cache_key() {
     let mark = b"], !tc.bounded.switch !{}";
-    for mut base in [cfg(), cfg().native_sse()] {
-        assert!(
-            base.for_module(b"switch i32 %v, label %m []", false)
-                .is_none()
-        );
-        let tuned = base.for_module(mark, false).unwrap();
+    for mut base in [
+        cfg(),
+        cfg().native_sse(),
+        Config::for_target("aarch64-apple-darwin", "", String::new()),
+        Config::for_target("aarch64-unknown-linux-gnu", "", String::new()),
+    ] {
+        assert!(base.for_module(b"switch i32 %v, label %m []").is_none());
+        let tuned = base.for_module(mark).unwrap();
         assert_eq!(tuned.opt_args, base.opt_args);
         assert_eq!(
             &tuned.llc_args[base.llc_args.len()..],
@@ -279,12 +238,12 @@ fn bounded_switch_native_cache_key() {
             object_key(&tuned.key(), mark)
         );
         base.enable_thinlto();
-        assert!(base.for_module(mark, false).is_none());
+        assert!(base.for_module(mark).is_none());
     }
-    for target in ["aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
+    for target in ["riscv64gc-unknown-linux-gnu", "wasm32-unknown-unknown"] {
         assert!(
             Config::for_target(target, "", String::new())
-                .for_module(mark, false)
+                .for_module(mark)
                 .is_none()
         );
     }
@@ -292,20 +251,22 @@ fn bounded_switch_native_cache_key() {
 
 #[test]
 fn machine_passes_only_change_native_x86_llc() {
-    for (mark, flag) in [
+    for (mark, flag, arm64_has) in [
         (
             "!tc.load.branch.chain = !{}",
             "-tail-dup-placement-threshold=4",
+            true,
         ),
         (
             "br label %b1, !llvm.loop !10, !tc.move.reduction !{}",
             "-x86-cmov-converter=false",
+            false,
         ),
     ] {
         let mark = mark.as_bytes();
         for mut base in [cfg(), cfg().native_sse()] {
-            assert!(base.for_module(b"br label %next", false).is_none());
-            let tuned = base.for_module(mark, false).unwrap();
+            assert!(base.for_module(b"br label %next").is_none());
+            let tuned = base.for_module(mark).unwrap();
             assert_eq!(tuned.opt_args, base.opt_args);
             assert_eq!(tuned.llc_args.last().unwrap(), flag);
             assert_ne!(
@@ -313,46 +274,49 @@ fn machine_passes_only_change_native_x86_llc() {
                 object_key(&tuned.key(), mark)
             );
             base.enable_thinlto();
-            assert!(base.for_module(mark, false).is_none());
+            assert!(base.for_module(mark).is_none());
         }
-        for target in ["aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
+        for target in ["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
             let other = Config::for_target(target, "", String::new());
-            assert!(other.for_module(mark, false).is_none());
+            assert_eq!(other.for_module(mark).is_some(), arm64_has, "{target}");
+            if arm64_has {
+                assert_eq!(
+                    other.for_module(mark).unwrap().llc_args.last().unwrap(),
+                    flag
+                );
+            }
+        }
+        for target in ["riscv64gc-unknown-linux-gnu", "wasm32-unknown-unknown"] {
+            let other = Config::for_target(target, "", String::new());
+            assert!(other.for_module(mark).is_none());
         }
     }
 }
 
 #[test]
-fn unswitch_scoped_frames_and_conditional_exchanges_and_key_the_pass() {
-    let ir = b"br i1 %b4_separate, label %b6_scoped, label %b6_ordered, !prof !5";
-    let exchange = b"select i1 %serial, i32 %carried, i32 %read, !tc.exchange !{}";
+fn unswitch_conditional_exchanges_and_key_the_pass() {
+    let ir = b"select i1 %serial, i32 %carried, i32 %read, !tc.exchange !{}";
     let pass = "-enable-nontrivial-unswitch";
-    for mut base in [cfg(), cfg().native_sse()] {
+    for mut base in [
+        cfg(),
+        cfg().native_sse(),
+        Config::for_target("aarch64-apple-darwin", "", String::new()),
+    ] {
         for thin in [false, true] {
             if thin {
                 base.enable_thinlto();
             }
             let ordinary = b"br i1 %guard, label %range7_serial, label %range7_ordinary";
-            assert!(base.for_module(ordinary, false).is_none());
-            let tuned = base.for_module(ir, false).unwrap();
-            assert_eq!(base.for_module(exchange, false).unwrap().key(), tuned.key());
+            assert!(base.for_module(ordinary).is_none());
+            let tuned = base.for_module(ir).unwrap();
             assert_eq!(tuned.opt_args.last().unwrap(), pass);
             assert_eq!(tuned.llc_args, base.llc_args);
             assert_ne!(object_key(&tuned.key(), ir), object_key(&base.key(), ir));
-
-            // The module can require both FMA residuals and unswitching.
-            let both = [ir.as_slice(), b"\ncall double @llvm.fma.f64("].concat();
-            assert_eq!(base.for_module(&both, false).unwrap().key(), tuned.key());
-            let fused = base.for_module(&both, true).unwrap();
-            assert!(fused.opt_args.iter().any(|a| a == pass));
-            assert!(fused.opt_args.iter().any(|a| a.ends_with("+fma")));
-            assert_ne!(tuned.key(), fused.key());
         }
     }
-    for target in ["aarch64-apple-darwin", "wasm32-unknown-unknown"] {
+    for target in ["riscv64gc-unknown-linux-gnu", "wasm32-unknown-unknown"] {
         let other = Config::for_target(target, "", String::new());
-        assert!(other.for_module(ir, false).is_none());
-        assert!(other.for_module(exchange, false).is_none());
+        assert!(other.for_module(ir).is_none());
     }
 }
 
@@ -409,11 +373,7 @@ fn thinlto_switches_cache_and_links_a_pie() {
 declare i64 @t_1000(ptr, ptr, i32)
 @data = private constant i32 42
 define ptr @address() {
-  br i1 true, label %b1_scoped, label %b1_ordered
-b1_scoped:
   ret ptr @data
-b1_ordered:
-  ret ptr null
 }
 define i64 @invoke(ptr %st, ptr %mem) {
   %r = call i64 @t_1000(ptr %st, ptr %mem, i32 4096)
@@ -422,64 +382,13 @@ define i64 @invoke(ptr %st, ptr %mem) {
 "#,
     )
     .unwrap();
-    // Exercise both the ordinary and the ThinLTO path with the actual helpers.
-    // Isolate those functions so the test needs no guest CPU or runtime.
-    let module = residual_module();
-    let mut helpers = format!(
-        "{}declare double @llvm.fma.f64(double, double, double)\n",
-        crate::llvm::FOOTER
-    );
-    helpers += "declare <2 x double> @llvm.fma.v2f64(<2 x double>, <2 x double>, <2 x double>)\n";
-    for (kind, ty) in [
-        ("mul", "double"),
-        ("div", "double"),
-        ("pair", "<2 x double>"),
-    ] {
-        let sig = format!("define internal {ty} @tcir_residual_{kind}");
-        let (_, text) = module.split_once(&sig).unwrap();
-        let (body, _) = text.split_once("\n}").unwrap();
-        helpers += &format!("{sig}{body}\n}}\n");
-        helpers += &format!(
-            "define {ty} @probe_{kind}({ty} %a, {ty} %b, {ty} %r) {{
-  %v = call {ty} @tcir_residual_{kind}({ty} %a, {ty} %b, {ty} %r)
-  ret {ty} %v
-}}\n"
-        );
-    }
-    let caller = ir.join("t_2000.ll-x86_64");
-    fs::write(&caller, fs::read_to_string(&caller).unwrap() + &helpers).unwrap();
     fs::write(
         d.join("main.c"),
         r#"
 #include <stdint.h>
-#include <math.h>
-#include <string.h>
-_Atomic unsigned char tcir_has_fma;
-extern double probe_mul(double, double, double);
-extern double probe_div(double, double, double);
-typedef double pair __attribute__((vector_size(16)));
-extern pair probe_pair(pair, pair, pair);
-static int check(double got, double want) {
-    return isnan(want) ? !isnan(got) : memcmp(&got, &want, sizeof(double));
-}
 extern const int *address(void);
 extern uint64_t invoke(void *, void *);
 int main(void) {
-    double vals[] = {0., -0., 0x1p-1074, 0x1p-1022, 0x1.0000000000001p0,
-                     -0x1.0000001p0, -1., 3., 7., 0x1p512, INFINITY, NAN};
-    int detected = __builtin_cpu_supports("avx") && __builtin_cpu_supports("fma");
-    for (int hw = 0; hw <= detected; hw++) {
-        tcir_has_fma = hw;
-        for (int i = 0; i < sizeof(vals)/sizeof(double); i++) {
-            for (int j = 0; j < sizeof(vals)/sizeof(double); j++) {
-                double a = vals[i], b = vals[j], p = a*b, q = a/b;
-                if (check(probe_mul(a,b,p), fma(a,b,-p))) return 2;
-                if (check(probe_div(q,b,a), fma(-q,b,a))) return 3;
-                pair e = probe_pair((pair){a,a}, (pair){b,-b}, (pair){p,-p});
-                if (check(e[0], fma(a,b,-p)) || check(e[1], fma(a,-b,p))) return 4;
-            }
-        }
-    }
     uint32_t st[256] = {0}, pc = 123;
     return (uint32_t)invoke(st, &pc) != 123 || st[0] != EXPECT || st[6] != 4 || *address() != 42;
 }
@@ -501,19 +410,31 @@ int main(void) {
         .env("TCIR_CACHE", "1")
         .env("TCIR_CACHE_DIR", d.join("cache"))
         .env("TCIR_LLC_JOBS", "1");
+    // Default (unset) enables ThinLTO on Linux ELF and wasm32; TCIR_THINLTO=0 opts out.
     // Change only the callee last. Cached caller bitcode must import the new body.
-    for (mode, hits, value) in [(0, 0, 1), (1, 0, 1), (0, 2, 1), (1, 2, 1), (1, 1, 2)] {
+    for (mode, hits, value) in [
+        (Some("0"), 0, 1),
+        (None, 0, 1),
+        (Some("0"), 2, 1),
+        (Some("1"), 2, 1),
+        (None, 1, 2),
+    ] {
+        let thin = mode != Some("0");
         let callee = region(0x1000, &[0xb8, value, 0, 0, 0, 0xc3]);
         fs::write(ir.join("t_1000.ll"), &texts(&[callee])["t_1000.ll"]).unwrap();
-        let output = run(cmd.env("TCIR_THINLTO", mode.to_string()));
+        cmd.env_remove("TCIR_THINLTO");
+        if let Some(m) = mode {
+            cmd.env("TCIR_THINLTO", m);
+        }
+        let output = run(&mut cmd);
         assert!(
             String::from_utf8_lossy(&output).contains("cargo:rerun-if-env-changed=TCIR_THINLTO")
         );
         let report = fs::read_to_string(out.join("tcir-cache.txt")).unwrap();
         assert!(report.contains(&format!("{hits} cache hits")), "{report}");
-        assert_eq!(out.join("tcir-thin.o").exists(), mode == 1);
-        assert_eq!(out.join("t_1000.bc").exists(), mode == 1);
-        assert_eq!(out.join("t_1000.o").exists(), mode == 0);
+        assert_eq!(out.join("tcir-thin.o").exists(), thin);
+        assert_eq!(out.join("t_1000.bc").exists(), thin);
+        assert_eq!(out.join("t_1000.o").exists(), !thin);
         run(Command::new("cc")
             .current_dir(&d)
             .arg(format!("-DEXPECT={value}"))
@@ -528,12 +449,154 @@ int main(void) {
             ]));
         run(&mut Command::new(d.join("run")));
     }
+    // Unsupported targets fall back when unset and reject explicit TCIR_THINLTO=1.
     let bad = cmd
-        .env("TARGET", "aarch64-unknown-linux-gnu")
+        .env("TCIR_THINLTO", "1")
+        .env("TARGET", "aarch64-apple-darwin")
         .output()
         .unwrap();
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("TCIR_THINLTO=1 requires"));
+    // Linux AArch64 also supports default ThinLTO without x86-only backend flags.
+    let valid_ll = fs::read_to_string(ir.join("t_2000.ll-x86_64")).unwrap();
+    fs::write(ir.join("t_2000.ll"), valid_ll).unwrap();
+    let aarch64 = cmd
+        .env_remove("TCIR_THINLTO")
+        .env("TARGET", "aarch64-unknown-linux-gnu")
+        .output()
+        .unwrap();
+    assert!(
+        aarch64.status.success(),
+        "{}",
+        String::from_utf8_lossy(&aarch64.stderr)
+    );
+    assert!(out.join("tcir-thin.o").exists());
+    fs::remove_dir_all(&d).unwrap();
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn darwin_arm64_thinlto_links_and_runs_register_bodies() {
+    use std::{fs, path::Path, process::Command};
+
+    let run = |cmd: &mut Command| {
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{cmd:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+    let target = "aarch64-apple-darwin";
+    let root = run(Command::new("rustc").args(["--print", "sysroot"]));
+    let bin = Path::new(std::str::from_utf8(&root).unwrap().trim())
+        .join("lib/rustlib")
+        .join(target)
+        .join("bin");
+    if !bin.join("opt").is_file() || Command::new("cc").arg("--version").output().is_err() {
+        eprintln!("macOS ThinLTO link test requires rustup llvm-tools and cc");
+        return;
+    }
+    let has_liblto = Path::new("/opt/homebrew/opt/llvm/lib/libLTO.dylib").is_file()
+        || Path::new("/usr/local/opt/llvm/lib/libLTO.dylib").is_file();
+    let d = scratch("thin-darwin");
+    let out = d.join("out");
+    let ir = d.join("ir");
+    fs::create_dir(&out).unwrap();
+    fs::create_dir(&ir).unwrap();
+    fs::write(ir.join("t_1000.ll"), "wrong target").unwrap();
+    fs::write(ir.join("t_2000.ll"), "wrong target").unwrap();
+    fs::write(
+        ir.join("t_1000.ll-aarch64"),
+        r#"
+define hidden preserve_nonecc { i32, i32, i32, i32, i64, i32, i32, i64, double } @tr_1000(
+    ptr %st, ptr %mem, i32 %pc_in,
+    i64 %u0, i64 %u1, i64 %u2, i64 %u3, i64 %u4, i64 %u5,
+    i32 %eax, i32 %ecx, i32 %edx, i32 %ebx, i32 %esp, i32 %ebp, i32 %esi, i32 %edi) {
+  %sum = add i32 %eax, 41
+  %esp64 = zext i32 %esp to i64
+  %edi64 = zext i32 %edi to i64
+  %r0 = insertvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } poison, i32 %sum, 0
+  %r1 = insertvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } %r0, i32 %ecx, 1
+  %r2 = insertvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } %r1, i32 %edx, 2
+  %r3 = insertvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } %r2, i32 %ebx, 3
+  %r4 = insertvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } %r3, i64 %esp64, 4
+  %r5 = insertvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } %r4, i32 %ebp, 5
+  %r6 = insertvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } %r5, i32 %esi, 6
+  %r7 = insertvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } %r6, i64 %edi64, 7
+  %r8 = insertvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } %r7, double 0.0, 8
+  ret { i32, i32, i32, i32, i64, i32, i32, i64, double } %r8
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ir.join("t_2000.ll-aarch64"),
+        r#"
+declare hidden preserve_nonecc { i32, i32, i32, i32, i64, i32, i32, i64, double } @tr_1000(
+    ptr, ptr, i32, i64, i64, i64, i64, i64, i64,
+    i32, i32, i32, i32, i32, i32, i32, i32)
+@tcir_bodies_1000 = dso_local constant [1 x i32] [
+  i32 trunc (i64 sub (i64 ptrtoint (ptr @tr_1000 to i64), i64 ptrtoint (ptr @tcir_bodies_1000 to i64)) to i32)
+], align 4
+define weak_odr i32 @invoke(i32 %x) {
+  %r = notail call preserve_nonecc { i32, i32, i32, i32, i64, i32, i32, i64, double } @tr_1000(
+      ptr null, ptr null, i32 4096,
+      i64 poison, i64 poison, i64 poison, i64 poison, i64 poison, i64 poison,
+      i32 %x, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0)
+  %eax = extractvalue { i32, i32, i32, i32, i64, i32, i32, i64, double } %r, 0
+  ret i32 %eax
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        d.join("main.c"),
+        r#"
+#include <stdint.h>
+extern const int32_t tcir_bodies_1000[1];
+extern int32_t invoke(int32_t);
+int main(void) {
+    return invoke(1) != 42 || tcir_bodies_1000[0] == 0;
+}
+"#,
+    )
+    .unwrap();
+    let script = d.join("build");
+    run(Command::new("rustc")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["--edition=2024", "src/codegen/tcir_build.rs", "-o"])
+        .arg(&script));
+    let mut cmd = Command::new(&script);
+    cmd.env("CARGO_MANIFEST_DIR", &d)
+        .env("CARGO_PKG_NAME", "cache")
+        .env("TARGET", target)
+        .env("OUT_DIR", &out)
+        .env("TCIR_LLVM_BIN", bin)
+        .env("TCIR_CACHE", "0")
+        .env("TCIR_LLC_JOBS", "2");
+    let modes: &[Option<&str>] = if has_liblto {
+        &[Some("0"), Some("1")]
+    } else {
+        &[Some("0")]
+    };
+    for &mode in modes {
+        cmd.env_remove("TCIR_THINLTO");
+        if let Some(m) = mode {
+            cmd.env("TCIR_THINLTO", m);
+        }
+        run(&mut cmd);
+        let thin = mode == Some("1");
+        assert_eq!(out.join("tcir-thin.o").exists(), thin);
+        run(Command::new("cc").current_dir(&d).args([
+            "main.c",
+            "out/libtcir_cache.a",
+            "-o",
+            "run",
+        ]));
+        run(&mut Command::new(d.join("run")));
+    }
     fs::remove_dir_all(&d).unwrap();
 }
 
@@ -679,11 +742,17 @@ fn cache_evicts_least_recently_used() {
 fn sse_variant_selected_by_build_target() {
     use super::tcir_build::module_sources;
     let d = scratch("sse");
+    // addps is LLVM's fadd for every target: one module.
     let addps = region(0x4000, &[0x0f, 0x58, 0xc1, 0xc3]);
     let m = texts(&[a(), addps]);
+    assert_eq!(m.len(), 2);
+    assert!(m["t_4000.ll"].contains("fadd <4 x float>"));
+    // cvttps2dq xmm0, xmm1: the instruction itself on x86-64.
+    let cvt = region(0x4000, &[0xf3, 0x0f, 0x5b, 0xc1, 0xc3]);
+    let m = texts(&[a(), cvt]);
     assert_eq!(m.len(), 3);
-    assert!(m["t_4000.ll"].contains("@tcir_result4("));
-    assert!(m["t_4000.ll-x86_64"].contains("asm \"addps"));
+    assert!(m["t_4000.ll"].contains("@llvm.fptosi.sat.v4i32.v4f32("));
+    assert!(m["t_4000.ll-x86_64"].contains("@llvm.x86.sse2.cvttps2dq("));
     for (n, ll) in &m {
         std::fs::write(d.join(n), ll).unwrap();
     }
@@ -695,6 +764,26 @@ fn sse_variant_selected_by_build_target() {
         assert_eq!(
             module_sources(&d, target),
             [d.join("t_1000.ll"), d.join(name)]
+        );
+    }
+    // When an `.ll-aarch64` register-form variant exists, ARM64 targets pick it over `.ll`.
+    std::fs::write(d.join("t_1000.ll-aarch64"), "; arm64 body\n").unwrap();
+    for target in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"] {
+        assert_eq!(
+            module_sources(&d, target),
+            [d.join("t_1000.ll-aarch64"), d.join("t_4000.ll")]
+        );
+    }
+    // H3: TCIR_CHECKED_DEPTH=1 (`checked = true`) selects portable `.ll` on both x86-64 and ARM64.
+    for target in [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+    ] {
+        assert_eq!(
+            super::tcir_build::module_sources_with(&d, target, true),
+            [d.join("t_1000.ll"), d.join("t_4000.ll")],
+            "TCIR_CHECKED_DEPTH=1 must select portable .ll for {target}"
         );
     }
     std::fs::remove_dir_all(d).unwrap();
@@ -714,7 +803,7 @@ fn inline_leaf_cache_dependencies() {
     let linked = &rendered["t_2000.ll"];
     assert_eq!(linked.matches("call i64 @t_1000(").count(), 2);
     assert!(linked.contains("define internal i64 @t_1000("));
-    assert!(rendered["t_1000.ll"].contains("define i64 @t_1000("));
+    assert!(rendered["t_1000.ll"].contains("define dso_local i64 @t_1000("));
     assert_eq!(rendered, texts(&[c(), a(), caller()]));
     let changed = texts(&[caller(), region(0x1000, &[0xb8, 2, 0, 0, 0, 0xc3]), c()]);
     assert_ne!(linked, &changed["t_2000.ll"]);
@@ -755,7 +844,7 @@ fn inline_leaf_cache_dependencies() {
             assert!(caller.contains("call i32 @tcc_1000("), "case {case}");
         } else {
             // A nested call or guard requires full exit processing.
-            assert!(caller.contains("declare i64 @t_1000("));
+            assert!(caller.contains("declare dso_local i64 @t_1000("));
             assert!(caller.contains("call i32 @tcir_finish("));
         }
     }
@@ -785,7 +874,7 @@ fn inline_tiny_siblings() {
     let other = region(0x3000, &[0x0f, 0x31, 0xc3]); // rdtsc; ret
     let mixed = linked(&[caller, a(), other]);
     assert!(mixed.contains("define internal i64 @t_1000("));
-    assert!(mixed.contains("declare i64 @t_3000("));
+    assert!(mixed.contains("declare dso_local i64 @t_3000("));
     assert!(mixed.contains("call i32 @tcir_finish("));
 }
 
@@ -885,6 +974,156 @@ fn method_initializer_hints() {
 }
 
 #[test]
+fn static_callback_table_from_factory() {
+    // The factory publishes one method itself and forwards another slot
+    // to a helper taking the table base in EAX. No profile or image data.
+    let installer = region(0x2000, &[0xc7, 0x40, 8, 0, 0x30, 0, 0, 0xc3]);
+    let factory = region(
+        0x4000,
+        &[
+            0xb8, 0, 0x80, 0, 0, // mov eax,8000
+            0xe8, 0xf6, 0xdf, 0xff, 0xff, // call 2000
+            0xc7, 0x05, 4, 0x80, 0, 0, 0, 0x10, 0, 0, // mov [8004],1000
+            0xb8, 0, 0x80, 0, 0, 0xc3, // return 8000
+        ],
+    );
+    let init = region(
+        0x5000,
+        &[
+            0xe8, 0xfb, 0xef, 0xff, 0xff, // call 4000
+            0xa3, 0, 0x90, 0, 0, 0xc3, // mov [9000],eax
+        ],
+    );
+    let user = |pc, slot| {
+        region(
+            pc,
+            &[
+                0x8b, 0x3d, 0, 0x90, 0, 0, // mov edi,[9000]
+                0x83, 0xc7, slot, // add edi,slot
+                0xff, 0x17, 0xc3, // call [edi] / ret
+            ],
+        )
+    };
+    let mut entries = [
+        a(),
+        c(),
+        installer,
+        factory,
+        init,
+        user(0x6000, 4),
+        user(0x7000, 8),
+        user(0xa000, 12),
+    ];
+    let expected = [(0x6009, vec![0x1000]), (0x7009, vec![0x3000])].into();
+    assert_eq!(crate::llvm::Callbacks::new(&entries).sites(), expected);
+    entries.reverse();
+    assert_eq!(crate::llvm::Callbacks::new(&entries).sites(), expected);
+    let mut plan = crate::llvm::Indirect::new(&entries, &[], |_| true);
+    plan.bind_profile(&entries, &expected, |_| true);
+    let ll = modules(&entries, &resolve, plan)
+        .find(|(name, _)| name == "t_7000.ll")
+        .unwrap()
+        .1;
+    assert!(ll.contains("load i32, ptr"));
+    assert!(ll.contains("call i32 @tcig_3000(ptr %st, i32 %"));
+}
+
+#[test]
+fn static_callback_supplied_on_stack() {
+    let init = region(
+        0x2000,
+        &[
+            0x68, 0, 0x10, 0, 0, // push 1000
+            0x6a, 0, // push 0
+            0xe8, 0xf4, 0x1f, 0, 0, 0xc3, // call 4000 / ret
+        ],
+    );
+    let setter = region(
+        0x4000,
+        &[
+            0x8b, 0x4c, 0x24, 8, // mov ecx,[esp+8]
+            0x89, 0x48, 4, 0xc3, // mov [eax+4],ecx / ret
+        ],
+    );
+    let caller = region(
+        0x5000,
+        &[
+            0xa1, 0, 0x90, 0, 0, // mov eax,[9000]
+            0xff, 0x50, 4, 0xc3, // call [eax+4] / ret
+        ],
+    );
+    let mut entries = vec![a(), c(), init, setter, caller];
+    assert_eq!(
+        crate::llvm::Callbacks::new(&entries).sites(),
+        [(0x5005, vec![0x1000])].into()
+    );
+    // An unrelated receiver can use the same field for another callback.
+    entries.push(region(
+        0x6000,
+        &[
+            0x68, 0, 0x30, 0, 0, 0x6a, 0, 0xe8, 0xf4, 0xdf, 0xff, 0xff, 0xc3,
+        ],
+    ));
+    assert!(crate::llvm::Callbacks::new(&entries).sites().is_empty());
+}
+
+/// A prediction from the code alone gets a shim that compares the actual
+/// target and otherwise dispatches, and none for a function left out as cold.
+#[test]
+fn static_callback_shim_compares_the_target() {
+    let init = [0x68, 0, 0x10, 0, 0, 0x6a, 0, 0xe8, 0xf4, 0x1f, 0, 0, 0xc3];
+    let setter = [0x8b, 0x4c, 0x24, 8, 0x89, 0x48, 4, 0xc3];
+    let caller = [0xa1, 0, 0x90, 0, 0, 0xff, 0x50, 4, 0xc3];
+    let d = std::env::temp_dir().join(format!("tc-ir-static-callback-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let (state, _) = super::tests_tcdos::instrs32(&[]);
+    for missing in [false, true] {
+        let mut owner: std::collections::BTreeMap<u32, u32> = [0x1000, 0x2000, 0x4000, 0x5000]
+            .into_iter()
+            .map(|pc| (pc, pc))
+            .collect();
+        if missing {
+            owner.remove(&0x1000);
+        }
+        let part = super::func::Partition {
+            jump_targets: Default::default(),
+            incomplete_jumps: Default::default(),
+            funcs: Vec::new(),
+            owner,
+            emitted_blocks: 0,
+            split: Default::default(),
+        };
+        let mut cg = super::CodeGen::new(&state, false, false, false);
+        cg.call_guards.clear();
+        let mut ir = super::tcir::Ir::default();
+        ir.regions = vec![
+            a(),
+            region(0x2000, &init),
+            region(0x4000, &setter),
+            region(0x5000, &caller),
+        ];
+        cg.finish_ir(d.to_str().unwrap(), &ir, &part, None).unwrap();
+        let text = std::fs::read_to_string(d.join("ir/t_5000.ll")).unwrap();
+        assert_eq!(
+            text.contains("call i32 @tcig_1000(ptr %st, i32 %"),
+            !missing
+        );
+        assert_eq!(text.contains("call i32 @tcir_dispatch("), missing);
+        let shim = cg.buf.lines().find(|l| l.contains("fn tcig_1000("));
+        assert_eq!(shim.is_some(), !missing);
+        if !missing {
+            let at = cg.buf.find("fn tcig_1000(").unwrap();
+            let body = &cg.buf[at..];
+            let compare =
+                "if target == 0x1000 && runtime::tcir::cached_leaf(st, 0x1000, f_1000) != 0";
+            assert!(body.find(compare) < body.find("runtime::tcir::tcir_dispatch(st, target)"));
+            assert!(body.contains(compare));
+        }
+    }
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
 fn profiled_ir_dispatch() {
     let entries = [
         a(),
@@ -971,144 +1210,25 @@ fn stack_callback_hints() {
 }
 
 #[test]
-fn retain_the_dot_seed_only_in_marked_modules() {
-    let flag = "-rotation-max-header-size=0";
-    let ordinary = b"br label %b2, !llvm.loop !16";
-    let ir = b"br label %b2, !llvm.loop !16, !tc.nested.dot !{}";
-    for mut base in [cfg(), cfg().native_sse()] {
-        for thin in [false, true] {
-            if thin {
-                base.enable_thinlto();
-            }
-            assert!(base.for_module(ordinary, false).is_none());
-            let tuned = base.for_module(ir, false).unwrap();
-            assert!(tuned.opt_args.iter().any(|a| a == flag));
-            assert_eq!(base.llc_args, tuned.llc_args);
-            assert_ne!(object_key(&base.key(), ir), object_key(&tuned.key(), ir));
-            let both = [
-                ir.as_slice(),
-                b"\nbr i1 %s, label %b2_scoped, label %b2_ordered",
-            ]
-            .concat();
-            let scoped = base.for_module(&both, false).unwrap();
-            assert!(scoped.opt_args.iter().any(|a| a == flag));
-            assert!(
-                scoped
-                    .opt_args
-                    .iter()
-                    .any(|a| a == "-enable-nontrivial-unswitch")
-            );
-            assert_ne!(scoped.key(), tuned.key());
-        }
-    }
-    for target in ["aarch64-apple-darwin", "wasm32-unknown-unknown"] {
-        let other = Config::for_target(target, "", String::new());
-        assert!(other.for_module(ir, false).is_none());
-    }
-}
-
-#[test]
-fn serial_quotient_tuning_is_scoped_and_keyed() {
-    let term = |i: usize| {
-        format!(
-            "  %q{i} = fdiv double %x, %y\n  %a{} = fsub double %a{i}, %q{i}\n",
-            i + 1
-        )
-    };
-    let short = (0..7).map(term).collect::<String>();
-    let split = format!("{short}b2:\n{}", term(7));
-    let chain = format!("{short}{}", term(7));
-    let independent = chain.replace("%a4, ", "%x, ");
-    let reversed = chain.replace("%a4, %q4", "%q4, %a4");
-    for thin in [false, true] {
-        let mut base = cfg();
-        if thin {
-            base.enable_thinlto();
-        }
-        for other in [&short, &split, &independent, &reversed] {
-            assert!(base.for_module(other.as_bytes(), false).is_none());
-        }
-        let ir = chain.as_bytes();
-        let tuned = base.for_module(ir, false).unwrap();
-        assert_eq!(tuned.opt_args.last().unwrap(), "-slp-min-tree-size=8");
-        assert_eq!(tuned.llc_args, base.llc_args);
-        assert_ne!(object_key(&base.key(), ir), object_key(&tuned.key(), ir));
-        assert!(base.native_sse().for_module(ir, false).is_none());
-
-        let mut packed = base.clone();
-        packed.tune_cpu("-Ctarget-cpu=raptorlake");
-        assert_eq!(packed.key(), base.key());
-        assert!(packed.for_module(short.as_bytes(), false).is_none());
-        assert!(packed.native_sse().for_module(ir, false).is_none());
-        let packed = packed.for_module(ir, false).unwrap();
-        assert_eq!(
-            packed.opt_args.last().unwrap(),
-            "-slp-recursion-max-depth=32"
-        );
-        assert_eq!(packed.llc_args, tuned.llc_args);
-        assert_ne!(object_key(&packed.key(), ir), object_key(&tuned.key(), ir));
-
-        base.version += "  Host CPU: raptorlake\n";
-        for (flags, expected) in [
-            ("", false),
-            ("-C\x1ftarget-cpu=native", true),
-            ("--codegen=target-cpu=raptorlake", true),
-            (
-                "--codegen\x1ftarget-cpu=native\x1f-Ctarget-cpu=x86-64-v3",
-                false,
-            ),
-            ("-Clink-arg=target-cpu=raptorlake", false),
-        ] {
-            base.tune_cpu(flags);
-            let choice = base.for_module(ir, false).unwrap();
-            assert_eq!(choice.opt_args == packed.opt_args, expected, "{flags}");
-        }
-        base.version = "  Host CPU: skylake\n".to_string();
-        base.tune_cpu("-Ctarget-cpu=native");
-        assert_eq!(base.for_module(ir, false).unwrap().opt_args, tuned.opt_args);
-    }
-    for target in ["aarch64-apple-darwin", "wasm32-unknown-unknown"] {
-        let other = Config::for_target(target, "", String::new());
-        assert!(other.for_module(chain.as_bytes(), false).is_none());
-    }
-}
-
-#[test]
-fn late_gvn_only_for_counted_streams() {
-    let ir = b"  %b1_streamoffset = phi i64 [ 0, %entry ], [ %next, %step ]\n";
-    for thin in [false, true] {
-        let mut base = cfg();
-        if thin {
-            base.enable_thinlto();
-        }
-        let tuned = base.for_module(ir, false).unwrap();
-        assert!(tuned.opt_args[0].ends_with(",gvn)"));
-        assert_eq!(tuned.llc_args, base.llc_args);
-        assert_ne!(object_key(&base.key(), ir), object_key(&tuned.key(), ir));
-        assert!(base.for_module(b"%b1_offset = phi i64 ", false).is_none());
-    }
-    for target in ["aarch64-apple-darwin", "wasm32-unknown-unknown"] {
-        let base = Config::for_target(target, "", String::new());
-        assert!(base.for_module(ir, false).is_none());
-    }
-}
-
-#[test]
 fn late_strength_reduction_is_scoped_and_keyed() {
     let product = "  %z = mul i32 %x, %y\n";
     let sparse = product.repeat(15);
     let split = format!("{sparse}b2:\n{product}");
     let constant = format!("{sparse}  %z = mul i32 %x, 7\n");
     let dense = product.repeat(16);
-    for mut base in [cfg(), cfg().native_sse()] {
+    for mut base in [
+        cfg(),
+        cfg().native_sse(),
+        Config::for_target("aarch64-apple-darwin", "", String::new()),
+    ] {
         for thin in [false, true] {
             if thin {
                 base.enable_thinlto();
             }
             for text in [&sparse, &split, &constant] {
-                assert!(base.for_module(text.as_bytes(), false).is_none());
+                assert!(base.for_module(text.as_bytes()).is_none());
             }
-            let tuned = base.for_module(dense.as_bytes(), false).unwrap();
+            let tuned = base.for_module(dense.as_bytes()).unwrap();
             assert!(tuned.opt_args[0].ends_with(",slsr)"));
             assert_eq!(tuned.opt_args[1..], base.opt_args[1..]);
             assert_eq!(tuned.llc_args, base.llc_args);
@@ -1116,8 +1236,8 @@ fn late_strength_reduction_is_scoped_and_keyed() {
                 object_key(&base.key(), dense.as_bytes()),
                 object_key(&tuned.key(), dense.as_bytes())
             );
-            let scoped = format!("{dense}br i1 %serial, label %b2_scoped, label %b2_ordered");
-            let both = base.for_module(scoped.as_bytes(), false).unwrap();
+            let scoped = format!("{dense}select i1 %serial, i32 %a, i32 %b, !tc.exchange !{{}}");
+            let both = base.for_module(scoped.as_bytes()).unwrap();
             assert_eq!(both.opt_args[0], tuned.opt_args[0]);
             assert!(
                 both.opt_args
@@ -1126,123 +1246,51 @@ fn late_strength_reduction_is_scoped_and_keyed() {
             );
         }
     }
-    for target in ["aarch64-apple-darwin", "wasm32-unknown-unknown"] {
+    for target in ["riscv64gc-unknown-linux-gnu", "wasm32-unknown-unknown"] {
         let other = Config::for_target(target, "", String::new());
-        assert!(other.for_module(dense.as_bytes(), false).is_none());
+        assert!(other.for_module(dense.as_bytes()).is_none());
     }
 }
 
 #[test]
-fn foreign_profile_guards_filter_stale_and_mixed_predictions() {
-    let module = |stem: &str, base, smc| crate::layout::LayoutModule {
-        file: format!("{stem}.dll"),
-        win_path: format!("C:\\{stem}.dll"),
-        stem: stem.into(),
-        base,
-        size: 0x1000,
-        exports: Default::default(),
-        ordinals: Default::default(),
-        imports: Vec::new(),
-        smc,
+fn modules_for_target_emits_only_needed_variants() {
+    use super::Target;
+    use super::tcir::modules_for;
+    let rs = [region(0x1000, &[0x31, 0xc0, 0xc3])];
+    let resolve = |_: u32| None;
+    let make_plan = || {
+        let mut p = crate::llvm::Indirect::default();
+        p.registers = Some(&crate::calls::X86_64);
+        p
     };
-    let layout = crate::layout::Layout {
-        modules: vec![
-            module("app", 0x1000, false),
-            module("plugin", 0x4000, false),
-            module("mutable", 0x6000, true),
-        ],
-        bits: 32,
-        builtins: Default::default(),
-        layer: Default::default(),
+    let names = |t: Option<Target>| -> Vec<String> {
+        let mut v: Vec<String> = modules_for(&rs, &resolve, make_plan(), t)
+            .map(|(n, _)| n)
+            .collect();
+        v.sort();
+        v
     };
-    let hints: std::collections::HashMap<_, _> = [
-        (0x4001, vec![0x1000]),
-        (0x4100, vec![0x1000]),
-        (0x4200, vec![0x1001]),         // interior
-        (0x4300, vec![0x1200]),         // cold
-        (0x4400, vec![0x1800]),         // stale
-        (0x4500, vec![0x5000]),         // no module
-        (0x4600, vec![0x6000]),         // mutable code
-        (0x4700, vec![0x1000, 0x1200]), // mixed predictions
-        (0x4800, vec![0x1000]),         // direct CALL
-        (0x6000, vec![0x1400]),         // mutable caller
-        (0x9200, vec![0x1400]),         // no caller
-    ]
-    .into();
-    let part = super::func::Partition {
-        jump_targets: Default::default(),
-        funcs: vec![super::func::Func {
-            entry: 0x1000,
-            blocks: [0x1000, 0x1002].into(),
-        }],
-        owner: [
-            (0x1000, 0x1000),
-            (0x1001, 0x1000),
-            (0x1200, 0x1200),
-            (0x1400, 0x1400),
+    assert_eq!(
+        names(Some(Target::Wasm)),
+        vec!["t_1000.ll", "t_1000.ll-wasm32"]
+    );
+    assert_eq!(
+        names(Some(Target::Native)),
+        vec!["t_1000.ll", "t_1000.ll-aarch64", "t_1000.ll-x86_64"]
+    );
+    assert_eq!(
+        names(None),
+        vec![
+            "t_1000.ll",
+            "t_1000.ll-aarch64",
+            "t_1000.ll-wasm32",
+            "t_1000.ll-x86_64"
         ]
-        .into(),
-        emitted_blocks: 0,
-        split: Default::default(),
-    };
-    let d = std::env::temp_dir().join(format!("tc-ir-foreign-profile-{}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
-    let (mut state, _) = super::tests_tcdos::instrs32(&[]);
-    state.layout = Some((layout, 0));
-    {
-        let mut cg = super::CodeGen::new(&state, false, false, false);
-        cg.call_guards = hints.clone();
-        cg.cold.insert(0x1200);
-        cg.finish_ir(d.to_str().unwrap(), &Default::default(), &part)
-            .unwrap();
-        assert!(!cg.buf.contains("tcipa_"));
-        let mut ir = super::tcir::Ir::default();
-        ir.regions
-            .push(region(0x1000, &[0xff, 0xd0, 0x83, 0xc0, 1, 0xc3]));
-        cg.finish_ir(d.to_str().unwrap(), &ir, &part).unwrap();
-        assert_eq!(cg.buf.matches("fn tcipa_").count(), 1);
-        assert!(cg.buf.contains("fn tcipa_1000("));
-        assert!(
-            cg.buf.contains(
-                "target == 0x1000 && runtime::tcir::cached_leaf(st, 0x1000, f_1000) != 0"
-            )
-        );
-        assert!(
-            cg.buf.contains(
-                "runtime::tcir::enter_profiled_dispatch(st, mem, target, next, tgp_1000)"
-            )
-        );
-        assert!(cg.buf.contains("runtime::tcir::tcir_dispatch(st, target)"));
-    }
-    state.layout.as_mut().unwrap().1 = 1;
-    let part = super::func::Partition {
-        owner: Default::default(),
-        ..part
-    };
-    let mut cg = super::CodeGen::new(&state, false, false, false);
-    cg.call_guards = hints;
-    let mut ir = super::tcir::Ir::default();
-    ir.regions.push(region(0x4000, &[0x90, 0xff, 0xd0, 0xc3]));
-    for i in 1..8 {
-        ir.regions
-            .push(region(0x4000 + 0x100 * i, &[0xff, 0xd0, 0xc3]));
-    }
-    ir.regions
-        .push(region(0x4800, &[0xe8, 0xfb, 0xf7, 0xff, 0xff, 0xc3]));
-    cg.finish_ir(d.to_str().unwrap(), &ir, &part).unwrap();
-    for (i, pc) in [0x1000, 0x1000, 0x1001, 0x1200, 0x1800, 0, 0, 0, 0]
-        .into_iter()
-        .enumerate()
-    {
-        let caller = 0x4000 + 0x100 * i;
-        let text = std::fs::read_to_string(d.join(format!("ir/t_{caller:x}.ll"))).unwrap();
-        if pc == 0 {
-            assert!(!text.contains("tcipa_"), "{caller:x}");
-        } else {
-            assert!(text.contains(&format!("call i32 @tcipa_{pc:x}(ptr %st, ptr %mem, i32 ")));
-            assert!(text.contains(&format!("define weak i32 @tcipa_{pc:x}(")));
-            assert!(text.contains("tail call i32 @tcir_dispatch(ptr %st, i32 %pc)"));
-        }
-    }
-    std::fs::remove_dir_all(&d).unwrap();
+    );
+}
+
+#[test]
+#[should_panic(expected = "iOS targets are not supported")]
+fn for_target_refuses_ios() {
+    let _ = Config::for_target("aarch64-apple-ios", "", String::new());
 }

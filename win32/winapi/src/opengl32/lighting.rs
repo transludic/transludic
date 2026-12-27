@@ -443,12 +443,18 @@ fn light_cmd(l: u32, pname: u32, p: [f32; 4]) {
     if list::save(move |_| light_cmd(l, pname, p)) || !list::outside_begin_end() {
         return;
     }
+    if crate::gl::active() {
+        return compat_gap();
+    }
     light(l, pname, p);
 }
 
 fn light_model_cmd(pname: u32, p: [f32; 4]) {
     if list::save(move |_| light_model_cmd(pname, p)) || !list::outside_begin_end() {
         return;
+    }
+    if crate::gl::active() {
+        return compat_gap();
     }
     light_model(pname, p);
 }
@@ -457,6 +463,9 @@ fn light_model_cmd(pname: u32, p: [f32; 4]) {
 fn material_cmd(face: u32, pname: u32, p: [f32; 4]) {
     if list::save(move |_| material_cmd(face, pname, p)) {
         return;
+    }
+    if crate::gl::active() {
+        return compat_gap();
     }
     material(face, pname, p);
 }
@@ -470,39 +479,27 @@ fn compat_gap() {
 }
 
 // Mesa: mesa/main/light.c _mesa_Lightf (the value first, the rest 0)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glLightf(_ctx: &mut Context, light: u32, pname: u32, param: f32) {
-    if crate::gl::active() {
-        return compat_gap();
-    }
     light_cmd(light, pname, [param, 0., 0., 0.]);
 }
 
 // Mesa: mesa/main/light.c _mesa_Lighti, _mesa_Lightiv (an integer as is)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glLighti(_ctx: &mut Context, light: u32, pname: u32, param: i32) {
-    if crate::gl::active() {
-        return compat_gap();
-    }
     light_cmd(light, pname, [param as f32, 0., 0., 0.]);
 }
 
 // Mesa: mesa/main/light.c _mesa_Lightfv
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glLightfv(ctx: &mut Context, light: u32, pname: u32, params: u32) {
-    if crate::gl::active() {
-        return compat_gap();
-    }
     let n = light_count(pname).unwrap_or(1);
     light_cmd(light, pname, read::<f32>(ctx, params, n, |x| x));
 }
 
 // Mesa: mesa/main/light.c _mesa_Lightiv (colors by INT_TO_FLOAT, the rest as is)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glLightiv(ctx: &mut Context, light: u32, pname: u32, params: u32) {
-    if crate::gl::active() {
-        return compat_gap();
-    }
     let n = light_count(pname).unwrap_or(1);
     let color = matches!(pname, GL_AMBIENT | GL_DIFFUSE | GL_SPECULAR);
     let p = read::<i32>(ctx, params, n, |x| {
@@ -512,29 +509,20 @@ pub fn glLightiv(ctx: &mut Context, light: u32, pname: u32, params: u32) {
 }
 
 // Mesa: mesa/main/light.c _mesa_LightModelf
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glLightModelf(_ctx: &mut Context, pname: u32, param: f32) {
-    if crate::gl::active() {
-        return compat_gap();
-    }
     light_model_cmd(pname, [param, 0., 0., 0.]);
 }
 
 // Mesa: mesa/main/light.c _mesa_LightModeli
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glLightModeli(_ctx: &mut Context, pname: u32, param: i32) {
-    if crate::gl::active() {
-        return compat_gap();
-    }
     light_model_cmd(pname, [param as f32, 0., 0., 0.]);
 }
 
 // Mesa: mesa/main/light.c _mesa_LightModelfv
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glLightModelfv(ctx: &mut Context, pname: u32, params: u32) {
-    if crate::gl::active() {
-        return compat_gap();
-    }
     light_model_cmd(
         pname,
         read::<f32>(ctx, params, light_model_count(pname), |x| x),
@@ -542,11 +530,8 @@ pub fn glLightModelfv(ctx: &mut Context, pname: u32, params: u32) {
 }
 
 // Mesa: mesa/main/light.c _mesa_LightModeliv (the ambient color by INT_TO_FLOAT)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glLightModeliv(ctx: &mut Context, pname: u32, params: u32) {
-    if crate::gl::active() {
-        return compat_gap();
-    }
     let color = pname == GL_LIGHT_MODEL_AMBIENT;
     let p = read::<i32>(ctx, params, light_model_count(pname), |x| {
         if color { int_to_float(x) } else { x as f32 }
@@ -555,39 +540,27 @@ pub fn glLightModeliv(ctx: &mut Context, pname: u32, params: u32) {
 }
 
 // Mesa: mesa/vbo/vbo_exec_api.c vbo_Materialfv (through _mesa_Materialf)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glMaterialf(_ctx: &mut Context, face: u32, pname: u32, param: f32) {
-    if crate::gl::active() {
-        return compat_gap();
-    }
     material_cmd(face, pname, [param, 0., 0., 0.]);
 }
 
 // Mesa: mesa/vbo/vbo_exec_api.c vbo_Materialfv (through _mesa_Materiali)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glMateriali(_ctx: &mut Context, face: u32, pname: u32, param: i32) {
-    if crate::gl::active() {
-        return compat_gap();
-    }
     material_cmd(face, pname, [param as f32, 0., 0., 0.]);
 }
 
 // Mesa: mesa/vbo/vbo_exec_api.c vbo_Materialfv
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glMaterialfv(ctx: &mut Context, face: u32, pname: u32, params: u32) {
-    if crate::gl::active() {
-        return compat_gap();
-    }
     let n = material_count(pname).unwrap_or(1);
     material_cmd(face, pname, read::<f32>(ctx, params, n, |x| x));
 }
 
 // Mesa: mesa/main/light.c _mesa_Materialiv (colors by INT_TO_FLOAT, the rest as is)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glMaterialiv(ctx: &mut Context, face: u32, pname: u32, params: u32) {
-    if crate::gl::active() {
-        return compat_gap();
-    }
     let n = material_count(pname).unwrap_or(1);
     let color = matches!(
         pname,
@@ -600,22 +573,25 @@ pub fn glMaterialiv(ctx: &mut Context, face: u32, pname: u32, params: u32) {
 }
 
 // Mesa: mesa/main/light.c _mesa_ColorMaterial
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glColorMaterial(_ctx: &mut Context, face: u32, mode: u32) {
-    if crate::gl::active() {
-        return compat_gap();
-    }
     if list::save(move |c| glColorMaterial(c, face, mode)) || !list::outside_begin_end() {
         return;
+    }
+    if crate::gl::active() {
+        return compat_gap();
     }
     color_material(face, mode);
 }
 
 // Mesa: mesa/main/light.c _mesa_GetLightfv
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetLightfv(ctx: &mut Context, light: u32, pname: u32, params: u32) {
     if crate::gl::active() {
-        return compat_gap();
+        if list::outside_begin_end() {
+            compat_gap();
+        }
+        return;
     }
     if let Some(v) = light_value(light, pname) {
         write_f(ctx, params, &v);
@@ -623,10 +599,13 @@ pub fn glGetLightfv(ctx: &mut Context, light: u32, pname: u32, params: u32) {
 }
 
 // Mesa: mesa/main/light.c _mesa_GetLightiv (colors by FLOAT_TO_INT, the rest truncated)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetLightiv(ctx: &mut Context, light: u32, pname: u32, params: u32) {
     if crate::gl::active() {
-        return compat_gap();
+        if list::outside_begin_end() {
+            compat_gap();
+        }
+        return;
     }
     let color = matches!(pname, GL_AMBIENT | GL_DIFFUSE | GL_SPECULAR);
     if let Some(v) = light_value(light, pname) {
@@ -639,10 +618,13 @@ pub fn glGetLightiv(ctx: &mut Context, light: u32, pname: u32, params: u32) {
 }
 
 // Mesa: mesa/main/light.c _mesa_GetMaterialfv
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetMaterialfv(ctx: &mut Context, face: u32, pname: u32, params: u32) {
     if crate::gl::active() {
-        return compat_gap();
+        if list::outside_begin_end() {
+            compat_gap();
+        }
+        return;
     }
     if let Some(v) = material_value(face, pname) {
         write_f(ctx, params, &v);
@@ -650,10 +632,13 @@ pub fn glGetMaterialfv(ctx: &mut Context, face: u32, pname: u32, params: u32) {
 }
 
 // Mesa: mesa/main/light.c _mesa_GetMaterialiv (colors by FLOAT_TO_INT, the rest rounded)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetMaterialiv(ctx: &mut Context, face: u32, pname: u32, params: u32) {
     if crate::gl::active() {
-        return compat_gap();
+        if list::outside_begin_end() {
+            compat_gap();
+        }
+        return;
     }
     let color = matches!(pname, GL_AMBIENT | GL_DIFFUSE | GL_SPECULAR | GL_EMISSION);
     if let Some(v) = material_value(face, pname) {

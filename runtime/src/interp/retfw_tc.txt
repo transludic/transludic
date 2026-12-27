@@ -4,13 +4,13 @@ pub fn f_1000(ctx: &mut Context, entry: u32) -> u32 { if ctx.depth >= runtime::m
 #[allow(unused_labels)]
 #[inline(always)]
 fn f_1000_b(ctx: &mut Context, entry: u32) -> u32 {
-let mut regs = Regs::entry(&ctx.cpu.regs); let mut flags = if entry == 0x1000 { LFlags::default() } else { let mut f = LFlags::from_flags(ctx.cpu.flags); f.df = false; f }; let mut pc = entry;
+let mut regs = Regs::entry(&ctx.cpu.regs); let mut flags = if entry == 0x1000 { LFlags::default() } else { LFlags::from_flags(ctx.cpu.flags) }; let mut pc = entry;
 let mut mem = ctx.memory.unsafe_clone();
 let mut spins: u32 = 0;
 
 
 // 00001000 retfw
-let ret = mem.read::<u16>(regs.esp) as u32; regs.esp = regs.esp.wrapping_add(4); regs.spill(&mut ctx.cpu.regs); ctx.cpu.flags = flags.to_flags(); return ret;
+let ret = mem.read::<u16>(regs.esp) as u32; regs.esp = regs.esp.wrapping_add(4); regs.spill(&mut ctx.cpu.regs); flags.spill_arith(&mut ctx.cpu.flags); return ret;
 
 }
 
@@ -21,13 +21,13 @@ pub fn f_1000(ctx: &mut Context, entry: u32) -> u32 { if ctx.depth >= runtime::m
 #[allow(unused_labels)]
 #[inline(always)]
 fn f_1000_b(ctx: &mut Context, entry: u32) -> u32 {
-let mut regs = Regs::entry(&ctx.cpu.regs); let mut flags = if entry == 0x1000 { LFlags::default() } else { let mut f = LFlags::from_flags(ctx.cpu.flags); f.df = false; f }; let mut pc = entry;
+let mut regs = Regs::entry(&ctx.cpu.regs); let mut flags = if entry == 0x1000 { LFlags::default() } else { LFlags::from_flags(ctx.cpu.flags) }; let mut pc = entry;
 let mut mem = ctx.memory.unsafe_clone();
 let mut spins: u32 = 0;
 
 
 // 00001000 retfw 8
-let ret = mem.read::<u16>(regs.esp) as u32; regs.esp = regs.esp.wrapping_add(12); regs.spill(&mut ctx.cpu.regs); ctx.cpu.flags = flags.to_flags(); return ret;
+let ret = mem.read::<u16>(regs.esp) as u32; regs.esp = regs.esp.wrapping_add(12); regs.spill(&mut ctx.cpu.regs); flags.spill_arith(&mut ctx.cpu.flags); return ret;
 
 }
 
@@ -38,13 +38,13 @@ pub fn f_1000(ctx: &mut Context, entry: u32) -> u32 { if ctx.depth >= runtime::m
 #[allow(unused_labels)]
 #[inline(always)]
 fn f_1000_b(ctx: &mut Context, entry: u32) -> u32 {
-let mut regs = Regs::entry(&ctx.cpu.regs); let mut flags = if entry == 0x1000 { LFlags::default() } else { let mut f = LFlags::from_flags(ctx.cpu.flags); f.df = false; f }; let mut pc = entry;
+let mut regs = Regs::entry(&ctx.cpu.regs); let mut flags = if entry == 0x1000 { LFlags::default() } else { LFlags::from_flags(ctx.cpu.flags) }; let mut pc = entry;
 let mut mem = ctx.memory.unsafe_clone();
 let mut spins: u32 = 0;
 
 
 // 00001000 retf
-let ret = pop32(&mut regs, &mem); regs.esp = regs.esp.wrapping_add(4); regs.spill(&mut ctx.cpu.regs); ctx.cpu.flags = flags.to_flags(); return ret;
+let ret = pop32(&mut regs, &mem); regs.esp = regs.esp.wrapping_add(4); regs.spill(&mut ctx.cpu.regs); flags.spill_arith(&mut ctx.cpu.flags); return ret;
 
 }
 
@@ -55,13 +55,13 @@ pub fn f_1000(ctx: &mut Context, entry: u32) -> u32 { if ctx.depth >= runtime::m
 #[allow(unused_labels)]
 #[inline(always)]
 fn f_1000_b(ctx: &mut Context, entry: u32) -> u32 {
-let mut regs = Regs::entry(&ctx.cpu.regs); let mut flags = if entry == 0x1000 { LFlags::default() } else { let mut f = LFlags::from_flags(ctx.cpu.flags); f.df = false; f }; let mut pc = entry;
+let mut regs = Regs::entry(&ctx.cpu.regs); let mut flags = if entry == 0x1000 { LFlags::default() } else { LFlags::from_flags(ctx.cpu.flags) }; let mut pc = entry;
 let mut mem = ctx.memory.unsafe_clone();
 let mut spins: u32 = 0;
 
 
 // 00001000 retf 8
-let ret = pop32(&mut regs, &mem); regs.esp = regs.esp.wrapping_add(12); regs.spill(&mut ctx.cpu.regs); ctx.cpu.flags = flags.to_flags(); return ret;
+let ret = pop32(&mut regs, &mem); regs.esp = regs.esp.wrapping_add(12); regs.spill(&mut ctx.cpu.regs); flags.spill_arith(&mut ctx.cpu.flags); return ret;
 
 }
 

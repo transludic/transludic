@@ -26,8 +26,9 @@ fn create_dc(ctx: &mut Context, driver: Option<String>, device: Option<String>) 
         s.as_deref()
             .is_some_and(|s| s.eq_ignore_ascii_case("display") || is_display_device(s))
     };
-    if driver.is_none() && !display(&device) {
-        // get_driver_name(device) found nothing and there is no driver.
+    // Windows rejects CreateDCW(NULL, L"display", ...); with NULL driver, only a display
+    // device name ("\\.\DISPLAYn") opens a display DC (gdi32 tests dc.c:599).
+    if driver.is_none() && !device.as_deref().is_some_and(is_display_device) {
         return HDC::null();
     }
     if !(display(&driver) || display(&device)) {
@@ -62,7 +63,7 @@ fn opt_str(ctx: &Context, p: u32, wide: bool) -> Result<Option<String>, ()> {
 }
 
 // Wine: dlls/gdi32/dc.c CreateDCA (to CreateDCW)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateDCA(
     ctx: &mut Context,
     pwszDriver: u32,
@@ -81,19 +82,19 @@ pub fn CreateDCA(
 }
 
 // Wine: dlls/gdi32/dc.c CreateICA ("Nothing special yet for ICs": CreateDCA)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateICA(ctx: &mut Context, pszDriver: u32, pszDevice: u32, pszPort: u32, pdm: u32) -> HDC {
     CreateDCA(ctx, pszDriver, pszDevice, pszPort, pdm)
 }
 
 // Wine: dlls/gdi32/dc.c CreateICW ("Nothing special yet for ICs": CreateDCW)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateICW(ctx: &mut Context, pszDriver: u32, pszDevice: u32, pszPort: u32, pdm: u32) -> HDC {
     CreateDCW(ctx, pszDriver, pszDevice, pszPort, pdm)
 }
 
 // Wine: dlls/gdi32/dc.c CreateDCW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateDCW(
     ctx: &mut Context,
     pwszDriver: u32,
@@ -111,21 +112,46 @@ pub fn CreateDCW(
     create_dc(ctx, driver, device)
 }
 
-/// Wine: dlls/gdi32/objects.c GdiSetBatchLimit (1, the old limit: GDI calls aren't batched).
+/// Wine: dlls/gdi32/dc.c ResetDCW -> NtGdiResetDC (unknown DC or WMF DC: NULL with
+/// ERROR_INVALID_HANDLE; otherwise returns `hdc`; DEVMODE changes are not applied here).
 #[win32_derive::dllexport]
+pub fn ResetDCW(_ctx: &mut Context, hdc: HDC, pdm: u32) -> HDC {
+    if super::metafile::meta_kind(hdc) == Some(super::metafile::MetaKind::Wmf)
+        || gdi32::lock().dcs.get(hdc).is_none()
+    {
+        crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        return HDC::null();
+    }
+    if pdm != 0 {
+        crate::faked::faked!(
+            "gdi32",
+            "ResetDC: DEVMODE settings are not applied to the DC"
+        );
+    }
+    hdc
+}
+
+/// Wine: dlls/gdi32/dc.c ResetDCA (delegates to ResetDCW).
+#[win32_derive::dllexport]
+pub fn ResetDCA(ctx: &mut Context, hdc: HDC, pdm: u32) -> HDC {
+    ResetDCW(ctx, hdc, pdm)
+}
+
+/// Wine: dlls/gdi32/objects.c GdiSetBatchLimit (1, the old limit: GDI calls aren't batched).
+#[win32_derive::dllexport(nolock)]
 pub fn GdiSetBatchLimit(_ctx: &mut Context, dw: u32) -> u32 {
     let _ = dw;
     1
 }
 
 /// Wine: dlls/gdi32/objects.c GdiGetBatchLimit (1).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GdiGetBatchLimit(_ctx: &mut Context) -> u32 {
     1
 }
 
 /// Wine: dlls/gdi32/dc.c GdiFlush (NtGdiFlush: TRUE; nothing is batched here either).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GdiFlush(_ctx: &mut Context) -> bool {
     true
 }

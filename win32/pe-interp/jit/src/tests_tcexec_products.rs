@@ -51,7 +51,6 @@ fn check(
                     .collect()
             },
         },
-        false,
         |ll| {
             // Elsewhere the products are only compiled as ever.
             let passes = module_pipeline(ll).unwrap_or_default();

@@ -18,22 +18,25 @@
 //!   driver's swap interval on the real display, never a sleep. Where we differ (the default:
 //!   TWO..FOUR shown every refresh, IMMEDIATE still vsync'd natively; headless and
 //!   THESEUS_VSYNC=0: no vblank at all) a faked!(differs) says so.
-//! - THESEUS_FPS_CAP=<n>: at most n frames a second, headless too: deadlines `1/n` apart.
+//! - THESEUS_MAX_FPS=<n> (legacy alias THESEUS_FPS_CAP=<n>): at most n frames a second (0 =
+//!   uncapped). On native windowed runs (not headless / dummy / virtual clock / THESEUS_VSYNC=0),
+//!   defaults to the display's refresh period (`host::refresh::period_ns`).
 //!
-//! The sleep is to an absolute deadline (clock_nanosleep TIMER_ABSTIME on CLOCK_MONOTONIC), in
-//! steps of at most STEP_NS with due timer callbacks run between steps, as pace.rs does for 2D;
-//! the game's clock is untouched. A frame that is late already (its deadline passed) never waits,
-//! and the next deadline restarts from it, so a slow frame never adds a wait.
+//! The sleep is to an absolute deadline (`host::refresh::sleep_until`: `clock_nanosleep
+//! TIMER_ABSTIME` on `CLOCK_MONOTONIC`), waking only for due multimedia timer callbacks or the
+//! frame deadline (`crate::pace::sleep_until_frame`); the game's clock is untouched and the GIL is
+//! released while asleep. A frame that is late already (its deadline passed) never waits, and the
+//! next deadline restarts from it, so a slow frame never adds a wait.
 
 use runtime::Context;
+#[cfg(not(target_family = "wasm"))]
 use std::cell::Cell;
+#[cfg(not(target_family = "wasm"))]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// D3DPRESENT_INTERVAL_IMMEDIATE.
 pub const INTERVAL_IMMEDIATE: u32 = 0x8000_0000;
-/// The longest single sleep: timer callbacks come due at least this often while waiting.
-const STEP_NS: u64 = 4_000_000;
 const SEC: u64 = 1_000_000_000;
 
 /// Display refreshes between frames for a PresentationInterval (DEFAULT 0 and ONE: 1, TWO: 2,
@@ -92,14 +95,7 @@ pub fn next_anchor(target: Option<u64>, now: u64) -> u64 {
     target.filter(|&t| t > now).unwrap_or(now)
 }
 
-fn env_cap() -> u64 {
-    static CAP: OnceLock<u64> = OnceLock::new();
-    *CAP.get_or_init(|| {
-        cap_period(host::env_var("THESEUS_FPS_CAP").and_then(|v| v.trim().parse().ok()))
-    })
-}
-
-/// THESEUS_D3D9_PACE=1: pace PresentationInterval by sleeping (see the module comment).
+/// THESEUS_D3D9_PACE=1: pace PresentationInterval TWO..FOUR by sleeping (see the module comment).
 #[cfg(not(target_family = "wasm"))]
 fn interval_pacing() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -117,20 +113,32 @@ pub(crate) fn first_present_of(noted: &AtomicU64, device: u32, interval: u32) ->
 
 /// The interval this Present gets differs from the driver swap interval Wine sets.
 #[cfg(not(target_family = "wasm"))]
-fn note_interval_differs(interval: u32, vblank: bool) {
-    if !vblank {
-        if interval != INTERVAL_IMMEDIATE {
+fn note_interval_differs(interval: u32, vblank: bool, capped: bool) {
+    if interval == INTERVAL_IMMEDIATE {
+        if capped {
+            static CAP_IMMEDIATE_NOTED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !CAP_IMMEDIATE_NOTED.load(Ordering::Relaxed)
+                && !CAP_IMMEDIATE_NOTED.swap(true, Ordering::Relaxed)
+            {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "d3d9",
+                    "Present: D3DPRESENT_INTERVAL_IMMEDIATE is still paced by the frame cap (Wine: swap interval 0)"
+                );
+            }
+        } else if vblank {
             crate::faked::faked!(
                 kind: "differs",
                 "d3d9",
-                "Present: PresentationInterval not waited for (headless or THESEUS_VSYNC=0: no vblank; Wine: the driver's swap interval)"
+                "Present: D3DPRESENT_INTERVAL_IMMEDIATE still waits for the host's vsync (Wine: swap interval 0)"
             );
         }
-    } else if interval == INTERVAL_IMMEDIATE {
+    } else if !vblank {
         crate::faked::faked!(
             kind: "differs",
             "d3d9",
-            "Present: D3DPRESENT_INTERVAL_IMMEDIATE still waits for the host's vsync (Wine: swap interval 0)"
+            "Present: PresentationInterval not waited for (headless or THESEUS_VSYNC=0: no vblank; Wine: the driver's swap interval)"
         );
     } else if refreshes(interval) > 1 && !interval_pacing() {
         crate::faked::faked!(
@@ -141,69 +149,31 @@ fn note_interval_differs(interval: u32, vblank: bool) {
     }
 }
 
-/// A vsync'd display to pace the interval against (natively: not headless, THESEUS_VSYNC != 0).
+/// A vsync'd display to pace the interval against (natively: not headless/dummy, not vclock,
+/// THESEUS_VSYNC != 0).
+#[cfg(not(target_family = "wasm"))]
 fn vblank() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !cfg!(target_family = "wasm")
-            && host::env_var("THESEUS_VSYNC").as_deref() != Some("0")
-            && host::env_var("THESEUS_HEADLESS").as_deref() != Some("1")
-    })
+    !host::vclock::on() && !host::refresh::is_headless() && !host::refresh::vsync_disabled()
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(test, not(target_family = "wasm")))]
 fn now_ns() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: clock_gettime writes the timespec it is given.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    (ts.tv_sec as u64)
-        .saturating_mul(SEC)
-        .saturating_add(ts.tv_nsec as u64)
+    host::refresh::now_ns()
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+fn sleep_until(t: u64) {
+    host::refresh::sleep_until(t);
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn sleep_until(t: u64) {
-    let ts = libc::timespec {
-        tv_sec: t.checked_div(SEC).unwrap_or(0) as libc::time_t,
-        tv_nsec: t.checked_rem(SEC).unwrap_or(0) as libc::c_long,
-    };
-    // Apple platforms have no clock_nanosleep: a relative nanosleep to the same monotonic deadline.
-    #[cfg(target_vendor = "apple")]
-    {
-        let _ = ts;
-        let left = t.saturating_sub(now_ns());
-        if left > 0 {
-            let rel = libc::timespec {
-                tv_sec: left.checked_div(SEC).unwrap_or(0) as libc::time_t,
-                tv_nsec: left.checked_rem(SEC).unwrap_or(0) as libc::c_long,
-            };
-            // SAFETY: a relative sleep; EINTR just ends this step early.
-            unsafe { libc::nanosleep(&rel, std::ptr::null_mut()) };
-        }
-    }
-    // SAFETY: an absolute sleep on the monotonic clock; EINTR just ends this step early.
-    #[cfg(not(target_vendor = "apple"))]
-    unsafe {
-        libc::clock_nanosleep(
-            libc::CLOCK_MONOTONIC,
-            libc::TIMER_ABSTIME,
-            &ts,
-            std::ptr::null_mut(),
-        )
-    };
-}
-
 thread_local! {
-    static LAST_DEADLINE: Cell<Option<u64>> = const { Cell::new(None) };
     static LAST_SHOWN: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 /// Before showing a frame (Present, with the device state unlocked): sleep until it is due.
 /// `device` is the presenting device, `interval` the PresentationInterval, `hz` the
-/// display's refresh rate (0: 60; used only with THESEUS_D3D9_PACE=1).
+/// display's refresh rate (0: host display's `host::refresh::period_ns`).
 pub fn before_show(ctx: &mut Context, device: u32, interval: u32, hz: u32) {
     #[cfg(target_family = "wasm")]
     {
@@ -212,13 +182,18 @@ pub fn before_show(ctx: &mut Context, device: u32, interval: u32, hz: u32) {
     #[cfg(not(target_family = "wasm"))]
     {
         static NOTED: AtomicU64 = AtomicU64::new(u64::MAX);
-        let cap = env_cap();
+        let cap = host::refresh::frame_cap_period_ns();
         let vb = vblank();
-        if first_present_of(&NOTED, device, interval) {
-            note_interval_differs(interval, vb);
+        if first_present_of(&NOTED, device, interval)
+            || (interval == INTERVAL_IMMEDIATE && cap != 0)
+        {
+            note_interval_differs(interval, vb, cap != 0);
         }
-        // Opt-in only: the windowed refresh rate isn't known here (module comment).
-        let n = if vb && interval_pacing() {
+        // Opt-in PresentationInterval TWO..FOUR pacing (skipped when explicitly uncapped).
+        let n = if vb
+            && interval_pacing()
+            && host::refresh::max_fps() != host::refresh::MaxFps::Uncapped
+        {
             refreshes(interval)
         } else {
             0
@@ -226,33 +201,34 @@ pub fn before_show(ctx: &mut Context, device: u32, interval: u32, hz: u32) {
         if cap == 0 && n == 0 {
             return;
         }
-        // hz 0 (unknown): 60 Hz.
-        let refresh = SEC.checked_div(u64::from(hz)).unwrap_or(16_666_666);
-        let target = deadline(LAST_DEADLINE.get(), LAST_SHOWN.get(), cap, n, refresh);
-        let start = now_ns();
-        LAST_DEADLINE.set(Some(next_anchor(target, start)));
+        // hz 0 (windowed): use the display's real refresh period from SDL / THESEUS_REFRESH_HZ.
+        let refresh = if hz == 0 {
+            host::refresh::period_ns()
+        } else {
+            SEC.checked_div(u64::from(hz)).unwrap_or(16_666_666)
+        };
+        let target = deadline(
+            crate::pace::frame_deadline_get(),
+            LAST_SHOWN.get(),
+            cap,
+            n,
+            refresh,
+        );
+        let start = host::refresh::now_ns();
+        crate::pace::frame_deadline_set(Some(next_anchor(target, start)));
         let Some(t) = target.filter(|_| wait(target, start).is_some()) else {
             return;
         };
-        loop {
-            if !crate::kernel32::in_critical_section() {
-                crate::winmm::run_timers(ctx);
-            }
-            let now = now_ns();
-            if now >= t {
-                break;
-            }
-            let step = t.min(now.saturating_add(STEP_NS));
-            crate::gil::blocking(|| sleep_until(step));
-        }
+        crate::pace::sleep_until_frame(ctx, t);
     }
 }
 
 /// After the frame was shown (the vsync'd present returned): the interval counts from here.
 pub fn after_show() {
     #[cfg(not(target_family = "wasm"))]
-    if (vblank() && interval_pacing()) || env_cap() != 0 {
-        LAST_SHOWN.set(Some(now_ns()));
+    if vblank() && interval_pacing() && host::refresh::max_fps() != host::refresh::MaxFps::Uncapped
+    {
+        LAST_SHOWN.set(Some(host::refresh::now_ns()));
     }
 }
 

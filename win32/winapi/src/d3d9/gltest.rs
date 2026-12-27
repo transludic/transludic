@@ -111,7 +111,6 @@ fn vs_variants() -> Vec<ffp::VsKey> {
         };
         for s in 0..8 {
             k.texgen[s] = ((i as usize + s) % 5) as u8 * 16 | s as u8;
-            k.tex_transform[s] = ((i as usize + s) % 5) as u8;
         }
         k.lights = [3, 1, 2, (i % 4), 0, 0, 0, 0];
         v.push(k);

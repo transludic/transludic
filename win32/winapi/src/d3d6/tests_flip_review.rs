@@ -111,10 +111,8 @@ fn render_target_is_the_surface_across_flips() {
                 assert_eq!(ctx.memory.read::<u32>(OUT), back, "after {flips} flips");
                 surface_release(ctx, back);
                 // The device draws into the back buffer's current object.
-                assert_eq!(
-                    d3d9::lock().render_targets[0],
-                    surf(back).map_or(0, |s| s.obj)
-                );
+                let rt = d3d9::lock().render_targets[0];
+                assert_eq!(rt, surf(back).map_or(0, |s| s.obj));
             }
         },
     );

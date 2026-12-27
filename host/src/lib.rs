@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 
 mod frameclock;
 pub mod fs;
+mod gamma;
 #[cfg(not(target_family = "wasm"))]
 pub mod refresh;
 #[cfg(any(target_family = "wasm", test))]
@@ -18,6 +19,7 @@ mod ringpool;
 #[cfg(not(target_family = "wasm"))]
 mod sdl;
 mod single_thread;
+pub mod stack;
 pub mod vclock;
 #[cfg(not(target_family = "wasm"))]
 pub use sdl::*;
@@ -26,6 +28,7 @@ pub use single_thread::SingleThreader;
 #[cfg(target_family = "wasm")]
 mod wasm;
 pub use frameclock::{FrameTimes, frame_busy_ms, frame_times};
+pub use gamma::{Lut, Ramp};
 #[cfg(target_family = "wasm")]
 pub use wasm::*;
 
@@ -645,7 +648,9 @@ pub fn spawn_thread(name: String, f: Box<dyn FnOnce() + Send>) -> Result<(), Str
     return wasm::spawn_thread(&name, f);
     #[cfg(all(target_family = "wasm", not(feature = "wasm_worker")))]
     return Err(format!("{name}: no threads without worker mode"));
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(not(target_family = "wasm"), unix))]
+    return stack::spawn_protected_thread(name, f);
+    #[cfg(all(not(target_family = "wasm"), not(unix)))]
     std::thread::Builder::new()
         .name(name)
         .spawn(f)

@@ -76,3 +76,154 @@ fn early_audio_runs_dont_push_the_next_tick_ahead() {
         },
     );
 }
+
+/// H22 + H12: a one-shot timer callback that unwinds (`CallbackJump` / longjmp / exception) or
+/// sets `ctx.redirect != 0` must still clear `CURRENT`, restore thread priority, release
+/// `RUNNING`, and remove the one-shot timer slot so subsequent timers keep firing.
+#[test]
+fn h22_h12_oneshot_timer_callback_unwind_and_redirect_cleanup() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::h22_h12_oneshot_timer_callback_unwind_and_redirect_cleanup"
+        ),
+        || {
+            let mut ctx = context();
+            let me = crate::HANDLE::from_raw(0xffff_fffe);
+
+            // Subcase A: unwinding panic (e.g. TCIR CallbackJump longjmp out of timer callback).
+            assert!(crate::kernel32::SetThreadPriority(&mut ctx, me, 1));
+            let id_unwind = 0x7200_0001;
+            state().timers.push(Timer {
+                id: id_unwind,
+                period: 10,
+                next: 0,
+                periodic: false,
+                callback: CALLBACK_A,
+                user_data: 0,
+                audio: false,
+                event: 0,
+            });
+            ON_CALLBACK.with(|cb| {
+                *cb.borrow_mut() = Some(Box::new(move |ctx, _addr, _args| {
+                    assert!(in_timer(), "CURRENT must be set inside callback");
+                    assert_eq!(
+                        crate::kernel32::GetThreadPriority(ctx, me),
+                        THREAD_PRIORITY_TIME_CRITICAL
+                    );
+                    ctx.cpu.regs.eax = 0x1111_2222;
+                    std::panic::panic_any("simulated CallbackJump");
+                }));
+            });
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(&mut ctx, |t| t.id == id_unwind, 0);
+            }));
+            ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+
+            assert!(res.is_err(), "expected simulated CallbackJump unwind");
+            assert!(!in_timer(), "H22: CURRENT leaked after callback unwind");
+            assert_eq!(
+                RUNNING.load(Ordering::Acquire),
+                0,
+                "H22: RUNNING leaked after callback unwind"
+            );
+            assert_eq!(
+                crate::kernel32::GetThreadPriority(&mut ctx, me),
+                1,
+                "H22: thread priority not restored after callback unwind"
+            );
+            assert_eq!(
+                ctx.cpu.regs.eax, 0x1111_2222,
+                "H22: longjmp/unwind register state must not be overwritten"
+            );
+            assert!(
+                !state().timers.iter().any(|t| t.id == id_unwind),
+                "H22: one-shot timer slot leaked after callback unwind"
+            );
+
+            // A subsequent timer must fire normally after the unwound one-shot callback.
+            let id_after_unwind = 0x7200_0002;
+            state().timers.push(Timer {
+                id: id_after_unwind,
+                period: 10,
+                next: 0,
+                periodic: false,
+                callback: CALLBACK_A,
+                user_data: 0,
+                audio: false,
+                event: 0,
+            });
+            let fired = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            let f = fired.clone();
+            ON_CALLBACK.with(|cb| {
+                *cb.borrow_mut() = Some(Box::new(move |_, _, args| f.set(args[0])));
+            });
+            assert!(run(&mut ctx, |t| t.id == id_after_unwind, 0));
+            ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+            assert_eq!(fired.get(), id_after_unwind);
+
+            // Subcase B: non-unwinding redirect (`ctx.redirect != 0`, e.g. interpreter longjmp).
+            assert!(crate::kernel32::SetThreadPriority(&mut ctx, me, 2));
+            let id_redirect = 0x7200_0003;
+            state().timers.push(Timer {
+                id: id_redirect,
+                period: 10,
+                next: 0,
+                periodic: false,
+                callback: CALLBACK_A,
+                user_data: 0,
+                audio: false,
+                event: 0,
+            });
+            ON_CALLBACK.with(|cb| {
+                *cb.borrow_mut() = Some(Box::new(move |ctx, _addr, _args| {
+                    assert!(in_timer());
+                    assert_eq!(
+                        crate::kernel32::GetThreadPriority(ctx, me),
+                        THREAD_PRIORITY_TIME_CRITICAL
+                    );
+                    ctx.redirect = 0xDEAD_BEEF;
+                    ctx.cpu.regs.eax = 0x3333_4444;
+                }));
+            });
+            assert!(run(&mut ctx, |t| t.id == id_redirect, 0));
+            ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+
+            assert!(!in_timer(), "H12: CURRENT leaked after callback redirect");
+            assert_eq!(RUNNING.load(Ordering::Acquire), 0);
+            assert_eq!(
+                crate::kernel32::GetThreadPriority(&mut ctx, me),
+                2,
+                "H12: thread priority not restored after callback redirect"
+            );
+            assert_eq!(ctx.redirect, 0xDEAD_BEEF);
+            assert_eq!(ctx.cpu.regs.eax, 0x3333_4444);
+            assert!(
+                !state().timers.iter().any(|t| t.id == id_redirect),
+                "H12: one-shot timer slot leaked after callback redirect"
+            );
+
+            // Another timer fires normally once redirect is cleared.
+            ctx.redirect = 0;
+            let id_after_redirect = 0x7200_0004;
+            state().timers.push(Timer {
+                id: id_after_redirect,
+                period: 10,
+                next: 0,
+                periodic: false,
+                callback: CALLBACK_A,
+                user_data: 0,
+                audio: false,
+                event: 0,
+            });
+            fired.set(0);
+            let f2 = fired.clone();
+            ON_CALLBACK.with(|cb| {
+                *cb.borrow_mut() = Some(Box::new(move |_, _, args| f2.set(args[0])));
+            });
+            assert!(run(&mut ctx, |t| t.id == id_after_redirect, 0));
+            ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+            assert_eq!(fired.get(), id_after_redirect);
+        },
+    );
+}

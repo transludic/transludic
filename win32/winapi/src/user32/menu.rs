@@ -111,11 +111,11 @@ pub(super) struct BarItem {
 fn is_window_bar(h: u32) -> bool {
     const WS_CHILD: u32 = 0x4000_0000;
     const WS_POPUP: u32 = 0x8000_0000;
-    super::state().windows.try_borrow().is_ok_and(|w| {
-        w.windows
-            .values()
-            .any(|w| w.id == h && w.style & (WS_CHILD | WS_POPUP) != WS_CHILD)
-    })
+    super::lock()
+        .windows
+        .windows
+        .values()
+        .any(|w| w.id == h && w.style & (WS_CHILD | WS_POPUP) != WS_CHILD)
 }
 
 /// Wine: dlls/win32u/menu.c update_invalid_menu_bar_layout / calc_menu_bar_size: the bar
@@ -231,13 +231,13 @@ fn create_menu(popup: bool) -> HMENU {
 }
 
 /// Wine: dlls/win32u/menu.c NtUserCreateMenu: an empty menu.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateMenu(_ctx: &mut Context) -> HMENU {
     create_menu(false)
 }
 
 /// Wine: dlls/win32u/menu.c NtUserCreatePopupMenu: an empty popup menu.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreatePopupMenu(_ctx: &mut Context) -> HMENU {
     create_menu(true)
 }
@@ -259,14 +259,14 @@ fn destroy_menu(m: &mut Menus, h: u32, depth: u32) -> bool {
 
 /// Wine: dlls/win32u/menu.c NtUserDestroyMenu: the menu and, recursively, its popups; FALSE for
 /// a handle that isn't a menu.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DestroyMenu(_ctx: &mut Context, hMenu: HMENU) -> bool {
     with_menus(|m| destroy_menu(m, hMenu, 0))
 }
 
 /// Wine: dlls/user32/menu.c IsMenu (win32u/menu.c is_menu): FALSE with
 /// ERROR_INVALID_MENU_HANDLE for a handle that isn't a menu.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn IsMenu(_ctx: &mut Context, hMenu: HMENU) -> bool {
     is_menu_or_error(hMenu)
 }
@@ -630,7 +630,7 @@ fn insert_menu(ctx: &mut Context, h: u32, pos: u32, flags: u32, id: u32, s: u32,
 }
 
 /// Wine: dlls/user32/menu.c InsertMenuA (MENU_mnu2mnuii, NtUserInsertMenuItem).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn InsertMenuA(
     ctx: &mut Context,
     hMenu: HMENU,
@@ -643,7 +643,7 @@ pub fn InsertMenuA(
 }
 
 /// Wine: dlls/user32/menu.c InsertMenuW.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn InsertMenuW(
     ctx: &mut Context,
     hMenu: HMENU,
@@ -656,7 +656,7 @@ pub fn InsertMenuW(
 }
 
 /// Wine: dlls/user32/menu.c AppendMenuA: InsertMenu(-1, flags | MF_BYPOSITION).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn AppendMenuA(
     ctx: &mut Context,
     hMenu: HMENU,
@@ -676,7 +676,7 @@ pub fn AppendMenuA(
 }
 
 /// Wine: dlls/user32/menu.c AppendMenuW.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn AppendMenuW(
     ctx: &mut Context,
     hMenu: HMENU,
@@ -697,7 +697,7 @@ pub fn AppendMenuW(
 
 /// Wine: dlls/user32/menu.c ModifyMenuA (MENU_mnu2mnuii, NtUserThunkedMenuItemInfo's
 /// set_menu_item_info on the item found): FALSE for no such item.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ModifyMenuA(
     ctx: &mut Context,
     hMenu: HMENU,
@@ -710,7 +710,7 @@ pub fn ModifyMenuA(
 }
 
 /// Wine: dlls/user32/menu.c ModifyMenuW.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ModifyMenuW(
     ctx: &mut Context,
     hMenu: HMENU,
@@ -864,7 +864,7 @@ fn get_menu_item_info(ctx: &mut Context, h: u32, id: u32, bypos: bool, p: u32, w
 
 // provenance: wine-informed dlls/user32/menu.c GetMenuItemInfoA, dlls/win32u/menu.c get_menu_item_info (LGPL-2.1-or-later)
 /// Wine: dlls/user32/menu.c GetMenuItemInfoA (see get_menu_item_info).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMenuItemInfoA(
     ctx: &mut Context,
     hmenu: HMENU,
@@ -877,7 +877,7 @@ pub fn GetMenuItemInfoA(
 
 // provenance: wine-informed dlls/user32/menu.c GetMenuItemInfoW, dlls/win32u/menu.c get_menu_item_info (LGPL-2.1-or-later)
 /// Wine: dlls/user32/menu.c GetMenuItemInfoW (see get_menu_item_info).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMenuItemInfoW(
     ctx: &mut Context,
     hmenu: HMENU,
@@ -941,7 +941,7 @@ const SC_TASKLIST: u32 = 0xf130;
 
 // provenance: wine-informed dlls/user32/menu.c SetMenuItemInfoA, dlls/win32u/menu.c set_menu_item_info (LGPL-2.1-or-later)
 /// Wine: dlls/user32/menu.c SetMenuItemInfoA (see set_menu_item_info).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetMenuItemInfoA(
     ctx: &mut Context,
     hmenu: HMENU,
@@ -954,7 +954,7 @@ pub fn SetMenuItemInfoA(
 
 // provenance: wine-informed dlls/user32/menu.c SetMenuItemInfoW, dlls/win32u/menu.c set_menu_item_info (LGPL-2.1-or-later)
 /// Wine: dlls/user32/menu.c SetMenuItemInfoW (see set_menu_item_info).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetMenuItemInfoW(
     ctx: &mut Context,
     hmenu: HMENU,
@@ -1014,7 +1014,7 @@ fn set_menu_info(m: &mut Menus, h: u32, f: &[u32; 6], depth: u32) -> bool {
 /// Wine: dlls/user32/menu.c SetMenuInfo: no MENUINFO or a cbSize other than 28 is
 /// ERROR_INVALID_PARAMETER; no such menu ERROR_INVALID_MENU_HANDLE (NtUserThunkedMenuInfo).
 /// Menus aren't drawn here, so the style, background and height are only kept.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetMenuInfo(ctx: &mut Context, hmenu: HMENU, lpcmi: u32) -> bool {
     let Some(words) = (lpcmi != 0)
         .then(|| crate::guest::user_bytes(&ctx.memory, lpcmi, MENUINFO_SIZE as usize))
@@ -1042,7 +1042,7 @@ pub fn SetMenuInfo(ctx: &mut Context, hmenu: HMENU, lpcmi: u32) -> bool {
 // provenance: wine-informed dlls/win32u/menu.c get_menu_info (LGPL-2.1-or-later)
 /// Wine: dlls/win32u/menu.c get_menu_info: no MENUINFO, a cbSize other than 28 or no such
 /// menu is ERROR_INVALID_PARAMETER; else the fields fMask names are filled in.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMenuInfo(ctx: &mut Context, hmenu: HMENU, lpcmi: u32) -> bool {
     let head = (lpcmi != 0)
         .then(|| crate::guest::user_bytes(&ctx.memory, lpcmi, 8))
@@ -1095,14 +1095,14 @@ pub fn GetMenuInfo(ctx: &mut Context, hmenu: HMENU, lpcmi: u32) -> bool {
 
 // provenance: wine-informed dlls/user32/menu.c GetMenuContextHelpId (LGPL-2.1-or-later)
 /// Wine: dlls/user32/menu.c GetMenuContextHelpId: GetMenuInfo's MIM_HELPID, 0 on failure.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMenuContextHelpId(_ctx: &mut Context, hmenu: HMENU) -> u32 {
     with_menus(|m| m.menus.get(&hmenu).map_or(0, |menu| menu.help_id))
 }
 
 // provenance: wine-informed dlls/win32u/menu.c NtUserSetMenuContextHelpId (LGPL-2.1-or-later)
 /// Wine: dlls/win32u/menu.c NtUserSetMenuContextHelpId: FALSE (no error set) for no such menu.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetMenuContextHelpId(_ctx: &mut Context, hmenu: HMENU, id: u32) -> bool {
     let f = [MIM_HELPID, 0, 0, 0, id, 0];
     with_menus(|m| set_menu_info(m, hmenu, &f, 0))
@@ -1128,7 +1128,7 @@ fn insert_menu_item(ctx: &mut Context, h: u32, pos: u32, bypos: bool, p: u32, wi
 
 // provenance: wine-informed dlls/user32/menu.c InsertMenuItemA, dlls/win32u/menu.c insert_menu_item (LGPL-2.1-or-later)
 /// Wine: dlls/user32/menu.c InsertMenuItemA (see insert_menu_item).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn InsertMenuItemA(
     ctx: &mut Context,
     hmenu: HMENU,
@@ -1141,7 +1141,7 @@ pub fn InsertMenuItemA(
 
 // provenance: wine-informed dlls/user32/menu.c InsertMenuItemW, dlls/win32u/menu.c insert_menu_item (LGPL-2.1-or-later)
 /// Wine: dlls/user32/menu.c InsertMenuItemW (see insert_menu_item).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn InsertMenuItemW(
     ctx: &mut Context,
     hmenu: HMENU,
@@ -1153,7 +1153,7 @@ pub fn InsertMenuItemW(
 }
 
 /// Wine: dlls/win32u/menu.c NtUserRemoveMenu: the item taken out (a popup's menu kept).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn RemoveMenu(_ctx: &mut Context, hMenu: HMENU, uPosition: u32, uFlags: u32) -> bool {
     with_menus(|m| {
         let Some((h, i)) = find_item(m, hMenu, uPosition, uFlags, 0) else {
@@ -1171,7 +1171,7 @@ pub fn RemoveMenu(_ctx: &mut Context, hMenu: HMENU, uPosition: u32, uFlags: u32)
 }
 
 /// Wine: dlls/win32u/menu.c NtUserDeleteMenu: RemoveMenu, a popup's menu destroyed with it.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DeleteMenu(_ctx: &mut Context, hMenu: HMENU, uPosition: u32, uFlags: u32) -> bool {
     with_menus(|m| {
         let Some((h, i)) = find_item(m, hMenu, uPosition, uFlags, 0) else {
@@ -1192,7 +1192,7 @@ pub fn DeleteMenu(_ctx: &mut Context, hMenu: HMENU, uPosition: u32, uFlags: u32)
 }
 
 /// Wine: dlls/win32u/menu.c get_menu_item_count: -1 for a handle that isn't a menu.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMenuItemCount(_ctx: &mut Context, hMenu: HMENU) -> i32 {
     match with_menus(|m| m.menus.get(&hMenu).map(|menu| menu.items.len())) {
         Some(n) => i32::try_from(n).unwrap_or(i32::MAX),
@@ -1205,7 +1205,7 @@ pub fn GetMenuItemCount(_ctx: &mut Context, hMenu: HMENU) -> i32 {
 
 /// Wine: dlls/win32u/menu.c NtUserGetMenuItemID: the item's id at a position; -1 for a popup or
 /// no such item.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMenuItemID(_ctx: &mut Context, hMenu: HMENU, nPos: i32) -> u32 {
     with_menus(|m| {
         let at = find_item(m, hMenu, nPos as u32, MF_BYPOSITION, 0)?;
@@ -1221,7 +1221,7 @@ pub fn GetMenuItemID(_ctx: &mut Context, hMenu: HMENU, nPos: i32) -> u32 {
 
 /// Wine: dlls/win32u/menu.c get_menu_state: a popup's (item count << 8) | its state and type's
 /// low byte; another item's type | state; -1 for no such item.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMenuState(_ctx: &mut Context, hMenu: HMENU, uId: u32, uFlags: u32) -> u32 {
     with_menus(|m| {
         let at = find_item(m, hMenu, uId, uFlags, 0)?;
@@ -1245,7 +1245,7 @@ const ERROR_MENU_ITEM_NOT_FOUND: u32 = 1456;
 /// (0x200, the same bit as MFT_RADIOCHECK) is masked off by set_menu_item_info's
 /// MENUITEMINFO_STATE_MASK, so the item's state is unchanged. The bitmaps are kept
 /// (GetMenuItemInfo's MIIM_CHECKMARKS).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetMenuItemBitmaps(
     _ctx: &mut Context,
     hMenu: HMENU,
@@ -1371,7 +1371,7 @@ fn track_active_popup(ctx: &mut Context, hmenu: u32, flags: u32, hwnd: u32) -> u
 }
 
 /// Wine: dlls/win32u/menu.c get_sub_menu: the popup at a position, else 0.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetSubMenu(_ctx: &mut Context, hMenu: HMENU, nPos: i32) -> HMENU {
     with_menus(|m| {
         let at = find_item(m, hMenu, nPos as u32, MF_BYPOSITION, 0)?;
@@ -1387,7 +1387,7 @@ pub fn GetSubMenu(_ctx: &mut Context, hMenu: HMENU, nPos: i32) -> HMENU {
 
 /// Wine: dlls/win32u/menu.c NtUserCheckMenuItem: MF_CHECKED set or cleared; the previous
 /// MF_CHECKED; -1 for no such item.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CheckMenuItem(_ctx: &mut Context, hMenu: HMENU, uIDCheckItem: u32, uCheck: u32) -> u32 {
     with_menus(|m| {
         let at = find_item(m, hMenu, uIDCheckItem, uCheck, 0)?;
@@ -1405,7 +1405,7 @@ pub fn CheckMenuItem(_ctx: &mut Context, hMenu: HMENU, uIDCheckItem: u32, uCheck
 
 /// Wine: dlls/win32u/menu.c NtUserEnableMenuItem: MF_GRAYED and MF_DISABLED set from the flags;
 /// the previous two; -1 for no such item.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnableMenuItem(_ctx: &mut Context, hMenu: HMENU, uIDEnableItem: u32, uEnable: u32) -> u32 {
     with_menus(|m| {
         let at = find_item(m, hMenu, uIDEnableItem, uEnable, 0)?;
@@ -1423,7 +1423,7 @@ pub fn EnableMenuItem(_ctx: &mut Context, hMenu: HMENU, uIDEnableItem: u32, uEna
 /// menu with ERROR_INVALID_MENU_HANDLE; otherwise TRUE, the item found (if any) getting
 /// MF_HILITE set by MF_HILITE and cleared without it. Wine's select_item, which leaves an
 /// unshown menu alone and moves the focus, isn't followed: menus aren't drawn here.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn HiliteMenuItem(
     _ctx: &mut Context,
     hWnd: HWND,
@@ -1463,7 +1463,7 @@ pub fn HiliteMenuItem(
 /// menu as the first one found; the checked one gets MFT_RADIOCHECK and MFS_CHECKED, the others
 /// lose MFS_CHECKED (keeping MFT_RADIOCHECK, as Windows does); separators are left alone. TRUE
 /// when the checked one was reached.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CheckMenuRadioItem(
     _ctx: &mut Context,
     hmenu: HMENU,
@@ -1553,7 +1553,7 @@ fn get_menu_string(
 }
 
 /// Wine: dlls/user32/menu.c GetMenuStringA (get_menu_item_info with MIIM_STRING).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMenuStringA(
     ctx: &mut Context,
     hMenu: HMENU,
@@ -1566,7 +1566,7 @@ pub fn GetMenuStringA(
 }
 
 /// Wine: dlls/user32/menu.c GetMenuStringW.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMenuStringW(
     ctx: &mut Context,
     hMenu: HMENU,
@@ -1587,7 +1587,7 @@ fn menu_disallowed(ctx: &mut Context, hwnd: HWND) -> bool {
 
 /// Wine: dlls/user32/menu.c GetMenu: the window's GWLP_ID, which holds a top-level window's
 /// menu.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMenu(ctx: &mut Context, hWnd: HWND) -> HMENU {
     if super::wnd::with_window(hWnd, |_| ()).is_none() {
         // The legacy host window (no WndInfo): SetMenu's record, while it is a window.
@@ -1754,7 +1754,7 @@ fn get_sys_menu(ctx: &mut Context, hwnd: HWND, popup: u32) -> u32 {
 /// Wine: dlls/win32u/menu.c NtUserGetSystemMenu: `bRevert` destroys the window's system menu;
 /// a window with WS_SYSMENU and none gets one (get_sys_menu); the result is its popup, or 0
 /// for a revert or no window.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetSystemMenu(ctx: &mut Context, hWnd: HWND, bRevert: bool) -> HMENU {
     const WS_SYSMENU: u32 = 0x0008_0000;
     if super::wnd::with_window(hWnd, |_| ()).is_none() {
@@ -1780,13 +1780,14 @@ pub fn GetSystemMenu(ctx: &mut Context, hWnd: HWND, bRevert: bool) -> HMENU {
 // provenance: wine-informed dlls/win32u/menu.c NtUserSetSystemMenu (LGPL-2.1-or-later)
 /// Wine: dlls/win32u/menu.c NtUserSetSystemMenu: the window's system menu replaced by one
 /// holding `hMenu` (get_sys_menu); FALSE for no window.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetSystemMenu(ctx: &mut Context, hWnd: HWND, hMenu: HMENU) -> bool {
     if super::wnd::with_window(hWnd, |_| ()).is_none() {
         return false;
     }
     let hwnd = hWnd.to_raw();
-    if let Some(old) = sys_menus().remove(&hwnd) {
+    let old = sys_menus().remove(&hwnd);
+    if let Some(old) = old {
         DestroyMenu(ctx, old);
     }
     let sys = get_sys_menu(ctx, hWnd, hMenu);
@@ -1806,7 +1807,7 @@ pub(crate) fn window_destroyed(ctx: &mut Context, hwnd: u32) {
 
 /// Wine: dlls/win32u/menu.c NtUserSetMenu (set_window_menu): FALSE for a handle that isn't a
 /// menu or a child window; else the menu becomes the window's (GWLP_ID). TRUE.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetMenu(ctx: &mut Context, hWnd: HWND, hMenu: HMENU) -> bool {
     if hMenu != 0 && !is_menu(hMenu) {
         return false;
@@ -1835,7 +1836,7 @@ pub fn SetMenu(ctx: &mut Context, hWnd: HWND, hMenu: HMENU) -> bool {
 /// Wine: dlls/win32u/menu.c NtUserDrawMenuBar: FALSE for a handle that isn't a window; TRUE
 /// for a child window (it has no menu); else the frame is redrawn (SetWindowPos
 /// SWP_FRAMECHANGED: there is no frame here).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DrawMenuBar(ctx: &mut Context, hWnd: HWND) -> bool {
     if !super::wnd::is_window(hWnd.to_raw()) {
         return false;
@@ -1850,7 +1851,7 @@ pub fn DrawMenuBar(ctx: &mut Context, hWnd: HWND) -> bool {
 
 /// The default check mark's size: MAKELONG(SM_CXMENUCHECK, SM_CYMENUCHECK). Wine:
 /// dlls/user32/menu.c GetMenuCheckMarkDimensions.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMenuCheckMarkDimensions(ctx: &mut Context) -> u32 {
     const SM_CXMENUCHECK: u32 = 71;
     const SM_CYMENUCHECK: u32 = 72;
@@ -1862,7 +1863,7 @@ pub fn GetMenuCheckMarkDimensions(ctx: &mut Context) -> u32 {
 /// GetMenuItemRect: an item's place on the screen (menubar.rs lays out a window's bar; a popup,
 /// never shown here, has an empty rect at the client area's origin). FALSE for a null rect
 /// pointer or no such item. Wine: dlls/win32u/menu.c NtUserGetMenuItemRect.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMenuItemRect(
     ctx: &mut Context,
     hWnd: HWND,
@@ -1892,7 +1893,7 @@ pub fn GetMenuItemRect(
 /// (ERROR_INVALID_PARAMETER), OBJID_CLIENT on a window that isn't a popup menu's
 /// (ERROR_INVALID_MENU_HANDLE; ERROR_INVALID_WINDOW_HANDLE for no window).
 /// Wine: dlls/win32u/menu.c NtUserGetMenuBarInfo.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMenuBarInfo(
     ctx: &mut Context,
     hwnd: HWND,
@@ -1949,7 +1950,7 @@ pub fn GetMenuBarInfo(
 
 /// MenuItemFromPoint: the position of the item of `hWnd`'s bar `hMenu` under a screen point, or
 /// -1 (a popup isn't shown here: -1). Wine: dlls/win32u/menu.c NtUserMenuItemFromPoint.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn MenuItemFromPoint(ctx: &mut Context, hWnd: HWND, hMenu: HMENU, x: i32, y: i32) -> i32 {
     // Wine: find_item_by_coords -> update_invalid_menu_bar_layout.
     lay_out(hMenu);
@@ -2113,25 +2114,25 @@ fn load_menu(ctx: &mut Context, hinstance: u32, name: u32, wide: bool) -> HMENU 
 
 /// Wine: dlls/user32/menu.c LoadMenuA: FindResource(RT_MENU), then LoadMenuIndirect; 0 if
 /// there's no such resource.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadMenuA(ctx: &mut Context, hInstance: u32, lpMenuName: u32) -> HMENU {
     load_menu(ctx, hInstance, lpMenuName, false)
 }
 
 /// Wine: dlls/user32/menu.c LoadMenuW.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadMenuW(ctx: &mut Context, hInstance: u32, lpMenuName: u32) -> HMENU {
     load_menu(ctx, hInstance, lpMenuName, true)
 }
 
 /// Wine: dlls/user32/menu.c LoadMenuIndirectA (LoadMenuIndirectW's).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadMenuIndirectA(ctx: &mut Context, lpMenuTemplate: u32) -> HMENU {
     load_menu_indirect(ctx, lpMenuTemplate)
 }
 
 /// Wine: dlls/user32/menu.c LoadMenuIndirectW (the A form is the same template).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LoadMenuIndirectW(ctx: &mut Context, lpMenuTemplate: u32) -> HMENU {
     load_menu_indirect(ctx, lpMenuTemplate)
 }

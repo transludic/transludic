@@ -129,8 +129,7 @@ static GAME_EXE: runtime::ModuleData = runtime::ModuleData {
     ordinals: &[],
     imports: &[],
     resources: 0..0,
-    blocks: &[],
-    funcs: &[],
+    funcs: runtime::CodeMap::EMPTY,
     init: |_, _, _| {},
 };
 
@@ -145,8 +144,7 @@ static GAME_DLL: runtime::ModuleData = runtime::ModuleData {
     ordinals: &[],
     imports: &[],
     resources: 0..0,
-    blocks: &[],
-    funcs: &[],
+    funcs: runtime::CodeMap::EMPTY,
     init: |_, _, _| {},
 };
 

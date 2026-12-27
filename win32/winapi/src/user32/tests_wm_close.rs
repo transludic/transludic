@@ -52,8 +52,7 @@ fn wm_close() {
         assert_eq!(SendMessageA(ctx, own, WM_CLOSE, 0, 0), 0);
         assert!(IsWindow(ctx, own));
 
-        ctx.blocks =
-            Box::leak(crate::reserved::with_reserved(ctx.blocks.to_vec()).into_boxed_slice());
+        ctx.blocks = crate::reserved::with_reserved(ctx.blocks.iter().collect::<Vec<_>>());
         let dlg = CreateDialogParamA(ctx, 0, 0, HWND::null(), CALLBACK_4, 0);
         assert!(!dlg.is_null());
         assert_eq!(SendMessageA(ctx, dlg, WM_CLOSE, 0, 0), 0);

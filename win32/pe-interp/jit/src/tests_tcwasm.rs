@@ -68,7 +68,7 @@ struct Load {
 
 thread_local! {
     static LOAD: RefCell<Option<Load>> = const { RefCell::new(None) };
-    /// The generic module of the functions this thread's next load has the x86-64 variant of.
+    /// What wasm32 compiles for the functions this thread's next load has the x86-64 variant of.
     static INSTEAD: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
@@ -143,8 +143,10 @@ pub(crate) fn loaded(name: &str, modules: &[&str], entries: &[u32]) {
         std::fs::write(dir.join(format!("m{k}.ll")), ll).unwrap();
     }
     let entries: Vec<String> = entries.iter().map(|e| format!("\"t_{e:x}\"")).collect();
+    // The form that calls with the registers in host registers (llvm_body.rs).
+    let bodies = modules.iter().any(|ll| ll.contains(" @tr_"));
     let json = format!(
-        "{{\"name\": {}, \"modules\": {}, \"entries\": [{}], \"generic_of_native\": {}}}\n",
+        "{{\"name\": {}, \"modules\": {}, \"entries\": [{}], \"generic_of_native\": {}, \"bodies\": {bodies}}}\n",
         quoted(name),
         modules.len(),
         entries.join(", "),
@@ -293,8 +295,8 @@ fn div() -> String {
         DivMode::Resume => "[1, 0]".to_string(),
         DivMode::Push => "[2, 0]".to_string(),
         DivMode::Unwind(to) => format!("[3, {to}]"),
-        // The handler swaps the program's functions: the test's own, not in the dump.
-        DivMode::Rebind => "null".to_string(),
+        // The handler swaps the program's functions or runs a custom native hook.
+        DivMode::Rebind | DivMode::Custom(_) => "null".to_string(),
     }
 }
 
@@ -341,6 +343,7 @@ pub(crate) fn begin(
     (at, e): (u32, u32),
     first: &Out,
     heads: &std::collections::BTreeSet<u32>,
+    frames: bool,
 ) -> Case {
     let Some(root) = root() else {
         return Case(None);
@@ -371,12 +374,14 @@ pub(crate) fn begin(
         .flat_map(|(c, _)| c.iter().map(|(at, _)| at.to_string()))
         .collect();
     let opt = |v: Option<String>| v.unwrap_or("null".to_string());
-    let (parallel, pc_force, limit) = unsafe { (*m.parallel, *m.pc_force, *m.limit) };
+    let (parallel, limit) = unsafe { (*m.parallel, *m.limit) };
+    // The interpreter's (runtime fpu_pc.rs PC_FORCE), which the runner's runtime is set to.
+    let pc_force = runtime::x87_pc_force();
     let requests = unsafe { *m.requests };
     let heads: Vec<String> = heads.iter().map(u32::to_string).collect();
     let (tsc_calls, tsc_last) = runtime::tsc_state();
     let head = format!(
-        "{{\"f\": {}, \"k\": {k}, \"sym\": \"t_{at:x}\", \"e\": {e}, \"leaves\": {}, \"sites\": [{}], \
+        "{{\"f\": {}, \"k\": {k}, \"sym\": \"t_{at:x}\", \"e\": {e}, \"leaves\": {}, \"frames\": {frames}, \"sites\": [{}], \
          \"spin\": {}, \"count\": {}, \"parallel\": {parallel}, \"pc_force\": {pc_force}, \
          \"limit\": {limit}, \"tsc\": [{tsc_calls}, \"{tsc_last}\"], \"div\": {}, \"s0\": {}, \"pages\": {}, \"first\": {}, \
          \"requests\": {requests}, \"heads\": [{}]",
@@ -395,20 +400,37 @@ pub(crate) fn begin(
 }
 
 impl Case {
-    /// The compiled run returned `x` (runtime exit_kind.rs `pack`'s form); `c`: its end, after the interpreter
+    /// The compiled run left with `x` (runtime exit_kind.rs `pack`'s form); `c`: its end, after the interpreter
     /// carried on where the test has it do so, the interpreter having stepped `called`
     /// instructions for it (its callees); `i`: the interpreter's end from the same start, which
-    /// a wasm run must reach too, in the flags of `mask`; `steps`: the instructions the
-    /// interpreter stepped for `i`.
-    pub(crate) fn end(self, x: u64, called: u64, (c, i): (&Out, &Out), mask: u32, steps: u64) {
+    /// a wasm run must reach too, in the flags of `mask`, any NaN for a NaN where the test takes
+    /// one (`c.plain_fp`, in memory `stored`); `steps`: the instructions the interpreter
+    /// stepped for `i`.
+    pub(crate) fn end(
+        self,
+        x: u64,
+        called: u64,
+        (c, i): (&Out, &Out),
+        mask: u32,
+        cc_mask: u16,
+        (stored, steps): (u8, u64),
+    ) {
         let Some((dir, head, mem)) = self.0 else {
             return;
         };
         let (kind, pc) = runtime::exit_kind::unpack(x);
+        let fp_slots: Vec<String> = i
+            .fp_stores
+            .iter()
+            .filter(|&&(_, w)| stored & w != 0)
+            .map(|&(off, w)| format!("[{off},{w}]"))
+            .collect();
         let line = format!(
-            "{head}, \"x\": [{kind}, {pc}], \"called\": {called}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"steps\": {steps}, \"beyond\": {}}}\n",
+            "{head}, \"x\": [{kind}, {pc}], \"called\": {called}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"cc_mask\": {cc_mask}, \"nan\": [{}, {stored}], \"fp\": [{}], \"steps\": {steps}, \"beyond\": {}}}\n",
             hex(&bytes(c)),
             hex(&bytes(i)),
+            c.plain_fp,
+            fp_slots.join(","),
             beyond(mem),
         );
         append(&dir.join("cases.jsonl"), &line);
@@ -430,11 +452,20 @@ impl Case {
             Some((kind, at)) => format!("[{}, {at}]", quoted(kind)),
             None => "null".to_string(),
         };
+        let fp_slots: Vec<String> = i
+            .fp_stores
+            .iter()
+            .filter(|&&(_, w)| c.plain_fp & w != 0)
+            .map(|&(off, w)| format!("[{off},{w}]"))
+            .collect();
         let line = format!(
-            "{head}, \"trap\": {}, \"failure\": {failure}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"beyond\": {}}}\n",
+            "{head}, \"trap\": {}, \"failure\": {failure}, \"c\": {}, \"i\": {}, \"mask\": {mask}, \"nan\": [{}, {}], \"fp\": [{}], \"beyond\": {}}}\n",
             quoted(text),
             hex(&bytes(c)),
             hex(&bytes(i)),
+            c.plain_fp,
+            c.plain_fp,
+            fp_slots.join(","),
             beyond(mem),
         );
         append(&dir.join("cases.jsonl"), &line);
@@ -494,7 +525,14 @@ fn beyond_finds_bytes_above_the_record_and_reads_no_guard_page() {
 #[test]
 fn a_safepoint_is_its_data_window_and_the_stack_from_esp_up() {
     let memory = runtime::Memory::leak_new(1 << 20);
-    let mut ctx = Context::new(runtime::CPU::default(), 0, 0, memory, &[], &[]);
+    let mut ctx = Context::new(
+        runtime::CPU::default(),
+        0,
+        0,
+        memory,
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let top = STACK - 0x40;
     let plain = state::at_safepoint(&state::windows(&ctx), top);
     let mut with = |at: u32| {

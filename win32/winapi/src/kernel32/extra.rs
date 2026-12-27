@@ -42,7 +42,8 @@ fn put_str(ctx: &mut Context, buf: u32, size: u32, s: &str, wide: bool) -> u32 {
 }
 
 // Wine: dlls/kernelbase/process.c GetCurrentProcessId (the TEB's ClientId.UniqueProcess)
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): set once (a OnceLock).
+#[win32_derive::dllexport(nolock)]
 pub fn GetCurrentProcessId(_ctx: &mut Context) -> u32 {
     current_process_id()
 }
@@ -218,6 +219,20 @@ pub fn GetSystemDefaultLangID(_ctx: &mut Context) -> u16 {
 #[win32_derive::dllexport]
 pub fn GetUserDefaultLangID(_ctx: &mut Context) -> u16 {
     LCID_EN_US as u16
+}
+
+/// The UI language is the one GetUserDefaultLangID names (Microsoft's
+/// "GetUserDefaultUILanguage function (winnls.h)": a LANGID).
+// Wine: dlls/kernel32/kernel32.spec GetSystemDefaultUILanguage
+#[win32_derive::dllexport]
+pub fn GetSystemDefaultUILanguage(ctx: &mut Context) -> u16 {
+    GetSystemDefaultLangID(ctx)
+}
+
+// Wine: dlls/kernel32/kernel32.spec GetUserDefaultUILanguage
+#[win32_derive::dllexport]
+pub fn GetUserDefaultUILanguage(ctx: &mut Context) -> u16 {
+    GetUserDefaultLangID(ctx)
 }
 
 // ---- heap extras
@@ -794,8 +809,7 @@ fn volume_root_error(root: Option<&str>) -> Option<u32> {
 /// Volume label, serial number, longest file name component, flags and file system: the
 /// CD-ROM's label (file::cdrom) on a CDFS volume, otherwise an unlabelled NTFS volume.
 // Wine: dlls/kernelbase/volume.c GetVolumeInformationA/W (the root check: volume_root_error)
-#[win32_derive::dllexport]
-pub fn GetVolumeInformationA(
+fn get_volume_information(
     ctx: &mut Context,
     lpRootPathName: u32,
     lpVolumeNameBuffer: u32,
@@ -805,8 +819,15 @@ pub fn GetVolumeInformationA(
     lpFileSystemFlags: u32,
     lpFileSystemNameBuffer: u32,
     nFileSystemNameSize: u32,
+    wide: bool,
 ) -> bool {
-    let root = (lpRootPathName != 0).then(|| ctx.memory.read_str(lpRootPathName));
+    let root = (lpRootPathName != 0).then(|| {
+        if wide {
+            ctx.memory.read_wstr(lpRootPathName).to_string_lossy()
+        } else {
+            ctx.memory.read_str(lpRootPathName).to_string()
+        }
+    });
     // A volume GUID path (GetVolumeNameForVolumeMountPoint's) names its drive's root.
     let root = root.map(|r| drive_of_volume_name(&r).unwrap_or(r));
     if let Some(err) = volume_root_error(root.as_deref()) {
@@ -840,7 +861,7 @@ pub fn GetVolumeInformationA(
             ctx.memory.write::<u32>(p, v);
         }
     }
-    let fits = |buf: u32, size: u32, s: &str| buf == 0 || size as usize > s.len();
+    let fits = |buf: u32, size: u32, s: &str| buf == 0 || size as usize > s.encode_utf16().count();
     if !fits(lpVolumeNameBuffer, nVolumeNameSize, label)
         || !fits(lpFileSystemNameBuffer, nFileSystemNameSize, fs)
     {
@@ -848,12 +869,66 @@ pub fn GetVolumeInformationA(
         return false;
     }
     if lpVolumeNameBuffer != 0 {
-        put_str(ctx, lpVolumeNameBuffer, nVolumeNameSize, label, false);
+        put_str(ctx, lpVolumeNameBuffer, nVolumeNameSize, label, wide);
     }
     if lpFileSystemNameBuffer != 0 {
-        put_str(ctx, lpFileSystemNameBuffer, nFileSystemNameSize, fs, false);
+        put_str(ctx, lpFileSystemNameBuffer, nFileSystemNameSize, fs, wide);
     }
     true
+}
+
+// Wine: dlls/kernelbase/volume.c GetVolumeInformationA
+#[win32_derive::dllexport]
+pub fn GetVolumeInformationA(
+    ctx: &mut Context,
+    lpRootPathName: u32,
+    lpVolumeNameBuffer: u32,
+    nVolumeNameSize: u32,
+    lpVolumeSerialNumber: u32,
+    lpMaximumComponentLength: u32,
+    lpFileSystemFlags: u32,
+    lpFileSystemNameBuffer: u32,
+    nFileSystemNameSize: u32,
+) -> bool {
+    get_volume_information(
+        ctx,
+        lpRootPathName,
+        lpVolumeNameBuffer,
+        nVolumeNameSize,
+        lpVolumeSerialNumber,
+        lpMaximumComponentLength,
+        lpFileSystemFlags,
+        lpFileSystemNameBuffer,
+        nFileSystemNameSize,
+        false,
+    )
+}
+
+// Wine: dlls/kernelbase/volume.c GetVolumeInformationW
+#[win32_derive::dllexport]
+pub fn GetVolumeInformationW(
+    ctx: &mut Context,
+    lpRootPathName: u32,
+    lpVolumeNameBuffer: u32,
+    nVolumeNameSize: u32,
+    lpVolumeSerialNumber: u32,
+    lpMaximumComponentLength: u32,
+    lpFileSystemFlags: u32,
+    lpFileSystemNameBuffer: u32,
+    nFileSystemNameSize: u32,
+) -> bool {
+    get_volume_information(
+        ctx,
+        lpRootPathName,
+        lpVolumeNameBuffer,
+        nVolumeNameSize,
+        lpVolumeSerialNumber,
+        lpMaximumComponentLength,
+        lpFileSystemFlags,
+        lpFileSystemNameBuffer,
+        nFileSystemNameSize,
+        true,
+    )
 }
 
 /// The root a GetDiskFreeSpace(Ex) call names, checked as far as a hosted tree allows: NULL

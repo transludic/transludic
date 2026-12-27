@@ -6,31 +6,58 @@ mod codegen;
 pub mod com;
 pub mod dosreport;
 pub mod exe;
+/// What a function's blocks read and keep, shared with the jit crate (its tests are there:
+/// tests_facts*.rs).
+#[path = "../../win32/pe-interp/jit/src/facts.rs"]
+#[allow(dead_code, clippy::all)]
+mod facts;
 // The JIT's region IR, x86 front end and LLVM back end (win32/pe-interp/jit/src), included rather
 // than depended on (theseus-jit brings wasmtime) for tc IR mode (codegen/tcir.rs). A shared crate
 // replaces these once the JIT lanes settle; the JIT lanes own the files.
+#[path = "../../win32/pe-interp/jit/src/calls.rs"]
+#[allow(dead_code, clippy::all)]
+mod calls;
 #[path = "../../win32/pe-interp/jit/src/front.rs"]
 #[allow(dead_code, clippy::all)]
 mod front;
+// The same for 64-bit code (codegen/tcir_long.rs; ticket 2853).
+#[path = "../../win32/pe-interp/jit/src/front_long.rs"]
+#[allow(dead_code, clippy::all)]
+mod front_long;
 mod gather;
 #[path = "../../win32/pe-interp/jit/src/ir.rs"]
 #[allow(dead_code, clippy::all)]
 mod ir;
+#[path = "../../win32/pe-interp/jit/src/ir_long.rs"]
+#[allow(dead_code, clippy::all)]
+mod ir_long;
 pub mod layout;
 #[path = "../../win32/pe-interp/jit/src/llvm.rs"]
 #[allow(dead_code, clippy::all)]
 mod llvm;
+#[path = "../../win32/pe-interp/jit/src/llvm_long.rs"]
+#[allow(dead_code, clippy::all)]
+mod llvm_long;
 mod memory;
 pub mod stubreport;
+mod tables;
 /// llvm.rs is the JIT's file and calls its test crate's check of each written module
-/// (jit/src/tests_tcgeneric.rs `written`: no x86-only text in the generic variant) under
+/// (jit/src/tests_tcgeneric.rs `written`: no x86-only text in the generic variant; `wasm_loads`:
+/// the text for wasm differs only in its shared words' loads) under
 /// `cfg(test)`. That check runs in the JIT's tests; tc's own tests compile the same line and
 /// need the name.
 #[cfg(test)]
 mod tests_tcgeneric {
     pub(crate) fn written(_native: bool, _ll: &str) {}
+    pub(crate) fn wasm_loads(_ll: &str, _wasm: &str) {}
 }
-pub use codegen::{RUSTFMT, SSE32};
+pub use codegen::func::x87_test_plan;
+// The forms the runtime steps for tc IR mode (codegen/tcir_steps.rs), included too: they are
+// behind the runtime's `interp` feature, which brings the whole interpreter.
+#[path = "../../runtime/src/interp/steppable.rs"]
+#[allow(dead_code)]
+mod steppable;
+pub use codegen::{RUSTFMT, SSE32, Steps, TARGET, Target, check_ir_env};
 
 /// tc --report-indirect (State::report_indirect).
 pub static REPORT_INDIRECT: std::sync::atomic::AtomicBool =
@@ -55,6 +82,26 @@ pub struct WindowsModule {
     pub image_base: u32,
     pub entry_point: u32,
     pub code_memory: std::ops::Range<u32>,
+    /// The sections inside `code_memory` that have neither the CODE nor the EXECUTE flag.
+    /// `code_memory` runs from the first section that has one of them to the last, so data
+    /// sections that lie between two code sections are inside it (Module::is_code).
+    pub data_in_code: Vec<std::ops::Range<u32>>,
+    /// What the file holds of the sections flagged as initialized data and not as code.
+    pub initialized_data: Vec<std::ops::Range<u32>>,
+    /// Tables of pointers inside the code: each run of three or more relocated dwords that
+    /// follow one another 4 bytes apart, in address order (pointer_runs). An instruction has
+    /// at most two 4-byte address fields (a displacement and an immediate, as in c7 05 disp32
+    /// imm32) and its successor starts with an opcode byte, so a third relocated dword in a
+    /// row is no instruction's operand: the run is data, an MSVC switch's jump table for
+    /// one. A run may begin with the displacement of the instruction just before the table.
+    pub pointer_tables: Vec<std::ops::Range<u32>>,
+    /// The base relocation directory's bytes (page addresses and offsets, no pointers);
+    /// empty when the image has none.
+    pub reloc_dir: std::ops::Range<u32>,
+    /// The image's headers as loaded: SizeOfHeaders bytes from the image base (the DOS stub,
+    /// the PE headers and the section table: sizes, RVAs, a time stamp and a checksum, no
+    /// pointers).
+    pub headers: std::ops::Range<u32>,
     pub resources: Option<std::ops::Range<u32>>,
     pub imports: Vec<Import>,
     pub vtables: Vec<(String, u32)>,
@@ -67,6 +114,14 @@ pub struct WindowsModule {
     pub reloc_pointers: Vec<u32>,
     /// The same, stored outside code (vtables, initializer tables): entry points.
     pub reloc_entries: Vec<u32>,
+    /// Every relocated word whose value is in `code_memory`, in a data section or a pointer
+    /// table there too: (address of the word, value), sorted. `reloc_pointers` and
+    /// `reloc_entries` are the values alone, of those that may be code; the word's own
+    /// address tells a switch table's entry (a label inside one function, reached by that
+    /// function's own jump) from a pointer that names code from outside it (gather's `taken`).
+    pub reloc_code: Vec<(u32, u32)>,
+    /// The other relocated words, which name data: (address of the word, value), sorted.
+    pub reloc_data: Vec<(u32, u32)>,
     /// Exported (name, address) pairs, and (ordinal, address) pairs.
     pub export_names: Vec<(String, u32)>,
     pub export_ordinals: Vec<(u32, u32)>,
@@ -139,17 +194,12 @@ impl Module {
         self.is_dos()
     }
 
-    /// Whether this module's code can be translated in the requested mode: 64-bit code in
-    /// function mode only, real-mode (segment-addressed) code in block mode only. Function
-    /// mode has no 16-bit call path (16-bit pushes, seg:ofs targets) (issue 1502).
+    /// Whether this module's code can be translated in the requested mode: real-mode
+    /// (segment-addressed) code uses real-mode IR (drop `--functions`); 32-bit Windows,
+    /// flat DOS and 64-bit modules always use IR function mode.
     pub fn check_mode(&self, functions: bool) -> anyhow::Result<()> {
-        if self.bitness() == 64 && !functions {
-            anyhow::bail!("64-bit code is translated in function mode only (--functions)");
-        }
         if self.segment_addressed() && functions {
-            anyhow::bail!(
-                "real-mode (16-bit) code is translated in block mode only: drop --functions"
-            );
+            anyhow::bail!("real-mode (16-bit) code does not take --functions: drop --functions");
         }
         Ok(())
     }
@@ -182,6 +232,66 @@ impl Module {
             Module::Windows(m) => m.code_memory.clone(),
         }
     }
+
+    /// Whether `addr` is in a data section that lies inside the code range
+    /// (WindowsModule::data_in_code).
+    pub fn in_data_section(&self, addr: u32) -> bool {
+        match self {
+            Module::DOS(_) => false,
+            Module::Windows(m) => m.data_in_code.iter().any(|r| r.contains(&addr)),
+        }
+    }
+
+    /// Whether `addr` is inside a table of relocated pointers in the code
+    /// (WindowsModule::pointer_tables).
+    pub fn in_pointer_table(&self, addr: u32) -> bool {
+        match self {
+            Module::DOS(_) => false,
+            Module::Windows(m) => in_ranges(&m.pointer_tables, addr),
+        }
+    }
+
+    /// Whether an address that a scan found (an immediate, a word in memory, a relocated
+    /// pointer, a table's entry) may be code: it is in the code range, in no data section
+    /// there and in no table of relocated pointers. The strings and constants of a data
+    /// section between two code sections decode as instructions as readily as code does
+    /// (deusex-web issue 2997), and so do a pointer table's bytes. What a call, a jump, an
+    /// export or an entry point leads to is decoded wherever it is, since some old programs
+    /// run code from their data sections: discovery asks this of scan hits only.
+    pub fn is_code(&self, addr: u32) -> bool {
+        self.code_memory().contains(&addr)
+            && !self.in_data_section(addr)
+            && !self.in_pointer_table(addr)
+    }
+}
+
+/// Whether `addr` is in one of `ranges`, which are sorted and don't overlap.
+pub(crate) fn in_ranges(ranges: &[std::ops::Range<u32>], addr: u32) -> bool {
+    let k = ranges.partition_point(|r| r.end <= addr);
+    ranges.get(k).is_some_and(|r| r.start <= addr)
+}
+
+/// The runs of three or more addresses in `relocated` (sorted, no duplicates) that follow one
+/// another 4 bytes apart and lie in code: each as the range of its dwords
+/// (WindowsModule::pointer_tables).
+pub(crate) fn pointer_runs(
+    relocated: &[u32],
+    is_code: impl Fn(u32) -> bool,
+) -> Vec<std::ops::Range<u32>> {
+    let mut runs = Vec::new();
+    let mut k = 0;
+    while k < relocated.len() {
+        let mut n = 1;
+        while relocated.get(k + n) == Some(&relocated[k + n - 1].wrapping_add(4)) {
+            n += 1;
+        }
+        let (first, last) = (relocated[k], relocated[k + n - 1]);
+        if n >= 3 && is_code(first) && is_code(last.wrapping_add(3)) {
+            runs.push(first..last.wrapping_add(4));
+        }
+        k += n;
+    }
+    runs
 }
 
 #[derive(Default)]
@@ -198,14 +308,25 @@ pub struct State {
     pub report: gather::Report,
     /// Switch dispatch: jmp instruction address -> the blocks its jump table targets.
     pub jump_targets: HashMap<u32, Vec<u32>>,
+    /// Jump-table dispatches in `jump_targets` whose target list is incomplete (trimmed against
+    /// a suspected neighbour): their fallback exit to the runtime dispatcher (and interpreter if
+    /// the target is not a kept entry) is reachable (H181/H182, H251).
+    pub incomplete_jumps: HashSet<u32>,
     /// tc --layout: the program this module is part of, and which module it is.
     pub layout: Option<(layout::Layout, usize)>,
     /// Blocks that must start functions, though code also falls or jumps into them (discovery's
     /// promoted scan hits; see gather).
     pub entries: Vec<u32>,
+    /// tc IR mode: the instructions left to an interpreter step (codegen/tcir_steps.rs).
+    pub ir_steps: Option<codegen::Steps>,
     /// Indirect call/jump address -> the code address discovery found it reaches (constflow; 0:
     /// an import, through a register loaded from its IAT slot).
     pub resolved_indirect: HashMap<u32, u32>,
+    /// Blocks whose address is written down somewhere as a value (an export, a relocated word
+    /// outside recognised jump tables, an immediate, a scan hit), sorted: what an indirect call
+    /// or jump, a callback or an exception can enter from outside the block's function. See
+    /// gather/taken.rs; function mode's kept-entry lists start from it (codegen/kept.rs).
+    pub taken: Vec<u32>,
     /// Self-modifying code that rewrites instructions, not only their operands (see detect_smc):
     /// the sites, sorted by start.
     pub smc_sites: Vec<SmcSite>,
@@ -219,9 +340,20 @@ pub struct State {
     /// the image's target: miscompiled when the store runs (issue 1765), warned about once each
     /// (detect_smc16; real-mode code has no sites, so no variant either).
     pub smc_baked_branches: Vec<u32>,
+    /// Real-mode instructions whose opcode/ModRM/displacement/baked-immediate bytes a store
+    /// rewrites (detect_smc16): real-mode IR emits byte-check guards (`EXIT_GUARD`) on these
+    /// and hands off to `interp::real::run_real_miss` (#3095). Kept separate from `smc_sites`
+    /// so Rust block mode's offset-keyed `smc_emit` is unaffected.
+    pub smc_real_sites: Vec<SmcSite>,
     /// (store, target) pairs already warned about as holding no translated code: detect_smc
     /// runs twice with --functions (the 2nd gather), and warns once.
     pub smc_warned_stores: Vec<(u32, u32)>,
+    /// Flat-DOS Mode X (`tc --vga-planar`, `TC_VGA_PLANAR=1`, issue #2852): emit cold VGA planar
+    /// window guards in IR mode and emit `ir_mode_check!(dos planar ABI)`.
+    pub vga_planar: bool,
+    /// Turn any IR-refused function into a build error (`tc --strict-ir`, `TC_IR_STRICT=1`, F1/R4)
+    /// instead of emitting an interpreter fallback wrapper.
+    pub strict_ir: bool,
 }
 
 /// Instructions the program rewrites, not only in their operands: a store hits an opcode,
@@ -249,14 +381,20 @@ impl Default for State {
             blocks: Default::default(),
             report: Default::default(),
             jump_targets: Default::default(),
+            incomplete_jumps: Default::default(),
             layout: None,
             entries: Default::default(),
+            ir_steps: None,
             resolved_indirect: Default::default(),
+            taken: Default::default(),
             smc_sites: Default::default(),
             smc_observed: Default::default(),
             smc_writable16: Default::default(),
             smc_baked_branches: Default::default(),
+            smc_real_sites: Default::default(),
             smc_warned_stores: Default::default(),
+            vga_planar: false,
+            strict_ir: false,
         }
     }
 }
@@ -569,12 +707,15 @@ impl State {
     }
 
     pub fn gather(&mut self, gather: Gather) {
-        let (blocks, report, jump_targets, entries, resolved) = gather.run(self);
+        let (blocks, report, jump_targets, incomplete_jumps, entries, resolved, taken) =
+            gather.run(self);
         self.entries = entries;
+        self.taken = taken;
         self.resolved_indirect = resolved;
         self.blocks = blocks;
         self.report = report;
         self.jump_targets = jump_targets;
+        self.incomplete_jumps = incomplete_jumps;
     }
 
     /// tc --report-indirect: write `<out>/indirect.txt`, the indirect calls and jumps whose
@@ -978,6 +1119,9 @@ impl State {
         instrs.sort();
         instrs.dedup();
         let mut ranges = Vec::new();
+        let mut site_spans: Vec<(u32, u32)> = Vec::new();
+        let mut warned_imm: HashSet<u32> = HashSet::new();
+        let mut warned_other: HashSet<u32> = HashSet::new();
         for (at, size, from) in targets {
             for (start, end) in overlapped(&instrs, at, size) {
                 let bytes = self.mem.slice(start, end - start);
@@ -986,47 +1130,63 @@ impl State {
                 let x = d.decode();
                 let co = d.get_constant_offsets(&x);
                 // Only immediates codegen reads (smc_imm_read): a store into another (a branch's
-                // target, enter's level) is warned about below.
+                // target, enter's level, aam/aad's base) is guarded in IR mode and warned about.
                 let read = smc_imm_read(&x, true);
-                let imm = |a: u32| {
+                let in_imm = |a: u32| {
                     let o = (a - start) as usize;
-                    read && co.has_immediate()
+                    co.has_immediate()
                         && (co.immediate_offset()..co.immediate_offset() + co.immediate_size())
                             .contains(&o)
                 };
+                let imm = |a: u32| read && in_imm(a);
                 let hit = at.max(start)..(at + size).min(end);
                 if hit.clone().all(imm) {
                     ranges.push(start..end);
-                } else if smc_hits_branch_target(bytes, start, 16, at, size) {
-                    if !self.smc_baked_branches.contains(&start) {
-                        log::warn!(
-                            "smc: MISCOMPILE: real-mode store at {from} patches the target of \
-                             the branch at {start:x}, translated with the image's target (issue \
-                             1765)"
-                        );
-                        self.smc_baked_branches.push(start);
-                    }
                 } else {
-                    log::warn!(
-                        "smc: real-mode store at {from} rewrites {start:x} ({x}) beyond its \
-                         immediate: translated as the image has it"
-                    );
+                    site_spans.push((start, end));
+                    if smc_hits_branch_target(bytes, start, 16, at, size) {
+                        if !self.smc_baked_branches.contains(&start) {
+                            log::warn!(
+                                "smc: MISCOMPILE: real-mode store at {from} patches the target of \
+                                 the branch at {start:x}, translated with the image's target (issue \
+                                 1765)"
+                            );
+                            self.smc_baked_branches.push(start);
+                        }
+                    } else if hit.clone().any(in_imm) {
+                        if warned_imm.insert(start) {
+                            log::warn!(
+                                "smc: MISCOMPILE: real-mode store at {from} patches baked immediate \
+                                 of {start:x} ({x}); IR mode guards it for run_real_miss (#2982)"
+                            );
+                        }
+                    } else if warned_other.insert(start) {
+                        log::warn!(
+                            "smc: real-mode store at {from} rewrites {start:x} ({x}) beyond its \
+                             immediate: translated as the image has it"
+                        );
+                    }
                 }
             }
         }
         ranges.sort_by_key(|r| r.start);
         ranges.dedup();
+        site_spans.sort();
+        site_spans.dedup();
+        self.smc_real_sites = site_spans
+            .into_iter()
+            .map(|(start, end)| SmcSite {
+                start,
+                end,
+                variants: vec![self.mem.slice(start, end - start).to_vec()],
+            })
+            .collect();
         log::info!(
-            "smc: {} real-mode instructions with patched immediates",
-            ranges.len()
+            "smc: {} real-mode instructions with patched immediates, {} guarded real-mode SMC sites",
+            ranges.len(),
+            self.smc_real_sites.len()
         );
         self.smc_writable16 = ranges;
-    }
-
-    /// Why TC_IR would leave this module in Rust mode whole, with these settings (None: it
-    /// wouldn't). Needs the module only, not its code found.
-    pub fn ir_kept_out(&self, trace: bool, functions: bool) -> Option<String> {
-        codegen::CodeGen::new(self, trace, functions, false).ir_kept_out()
     }
 
     pub fn generate(
@@ -1039,7 +1199,7 @@ impl State {
         self.module.check_mode(functions)?;
         self.dump_blocks();
         self.detect_smc();
-        if functions {
+        if !self.module.segment_addressed() {
             self.add_smc_retarget_edges();
         }
         if REPORT_INDIRECT.load(std::sync::atomic::Ordering::Relaxed) {

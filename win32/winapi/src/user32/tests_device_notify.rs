@@ -30,7 +30,7 @@ fn make_window(hwnd: u32) {
         style_hidden: false,
         tid: 1,
     };
-    state().windows.borrow_mut().windows.insert(hwnd, info);
+    lock().windows.windows.insert(hwnd, info);
 }
 
 #[test]

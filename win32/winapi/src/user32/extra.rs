@@ -1,3 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// GrayStringW and DrawIconEx follow Wine's dlls/user32/text.c and dlls/win32u/cursoricon.c;
+// the rest is this project's. See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/user32/text.c:
+//   Copyright 1993, 1994 Alexandre Julliard
+//   Copyright 2002 Bill Medland
+// Wine 12.0-rc1 dlls/win32u/cursoricon.c:
+//   Copyright 1995 Alexandre Julliard
+//   Copyright 1996 Martin Von Loewis
+//   Copyright 1997 Alex Korobka
+//   Copyright 1998 Turchanov Sergey
+//   Copyright 2007 Henri Verbeet
+//   Copyright 2009 Vincent Povirk for CodeWeavers
+//   Copyright 2016 Dmitry Timoshkov
+// Wine 12.0-rc1 dlls/user32/uitools.c:
+//   Copyright 1997 Dimitrie O. Paun
+//   Copyright 1997 Bertho A. Stultiens
+// Wine 12.0-rc1 dlls/user32/win.c:
+//   Copyright 1993, 1994 Alexandre Julliard
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! The rest of the user32 surface Unreal's Window.dll and WinDrv.dll import: menus, text,
 //! class longs, clipboard and hotkeys. None of it is visible here (there's no window chrome
 //! or text rendering), so these keep the application's bookkeeping consistent and do
@@ -8,7 +30,7 @@ use runtime::Context;
 use crate::{
     Ptr, RECT,
     gdi32::{self, HDC},
-    user32::{HWND, state},
+    user32::HWND,
 };
 
 // Wine: dlls/win32u/window.c NtUserSetParent: the old parent (the desktop for a top-level
@@ -19,7 +41,7 @@ use crate::{
 // ERROR_INVALID_PARAMETER; Wine win.c test_SetParent), or `hWndChild` itself or any
 // descendant of it whatever the styles (server set_parent_window walks the new parent's
 // ancestors). A NULL parent is the desktop.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetParent(ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HWND {
     const HWND_BROADCAST: u32 = 0xffff;
     const HWND_TOPMOST: u32 = 0xffff_ffff;
@@ -48,41 +70,25 @@ pub fn SetParent(ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HWN
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return HWND::null();
     }
-    if !super::wnd::is_window(child) || super::wnd::is_destroying(child) {
-        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        return HWND::null();
-    }
-    // (Wine: server/window.c set_parent_window: "make sure parent is not a child of window",
-    // every parent up to the desktop, whatever their styles; the window itself among them.)
-    let mut up = parent;
-    for _ in 0..0x1_0000 {
-        if up == child {
-            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
-            return HWND::null();
+    // (Another thread may destroy or move either window meanwhile: they are looked at again and
+    // linked under one lock.)
+    let linked = {
+        let mut st = super::lock();
+        if !super::wnd::is_live_window_in(&st, child)
+            || (parent != super::DESKTOP_HWND && !super::wnd::is_live_window_in(&st, parent))
+        {
+            Err(ERROR_INVALID_WINDOW_HANDLE)
+        } else {
+            super::wnd::link_parent(&mut st, child, parent).ok_or(ERROR_INVALID_PARAMETER)
         }
-        match super::wnd::with_window(HWND::from_raw(up), |w| w.parent) {
-            Some(p) if p != 0 => up = p,
-            _ => break,
+    };
+    match linked {
+        Ok(old) => HWND::from_raw(old),
+        Err(error) => {
+            crate::kernel32::set_last_error(error);
+            HWND::null()
         }
     }
-    let old = state()
-        .windows
-        .borrow_mut()
-        .windows
-        .get_mut(&child)
-        .map(|w| {
-            // (0 stands for the desktop: a top-level window.)
-            let new = match parent {
-                super::DESKTOP_HWND => 0,
-                p => p,
-            };
-            match std::mem::replace(&mut w.parent, new) {
-                0 => super::DESKTOP_HWND,
-                p => p,
-            }
-        })
-        .unwrap_or(0);
-    HWND::from_raw(old)
 }
 
 /// Wine: dlls/user32/win.c enum_windows over NtUserBuildHwndList: `proc(hwnd, lParam)` for
@@ -111,7 +117,7 @@ fn enum_windows(ctx: &mut Context, list: Vec<u32>, func: u32, lparam: u32, child
 /// Wine: dlls/user32/win.c EnumChildWindows (every descendant, depth first, each level in
 /// z-order: wnd.rs children). Issue 1031: TRUE
 /// without a callback.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumChildWindows(ctx: &mut Context, hWndParent: HWND, lpEnumFunc: u32, lParam: u32) -> bool {
     let parent = hWndParent.to_raw();
     let parent = if parent == super::DESKTOP_HWND {
@@ -134,7 +140,7 @@ pub fn EnumChildWindows(ctx: &mut Context, hWndParent: HWND, lpEnumFunc: u32, lP
 /// Wine: dlls/user32/win.c EnumWindows: the top-level windows (the desktop's children, top
 /// first), the
 /// legacy host window among them. Strict import gate (StarCraft): it was unimplemented.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumWindows(ctx: &mut Context, lpEnumFunc: u32, lParam: u32) -> bool {
     enum_windows(ctx, top_level_windows(), lpEnumFunc, lParam, false)
 }
@@ -158,7 +164,7 @@ pub fn EnumThreadWindows(ctx: &mut Context, dwThreadId: u32, lpfn: u32, lParam: 
 pub(crate) fn top_level_windows() -> Vec<u32> {
     let mut list = Vec::new();
     let host = super::wnd::LEGACY_HOST_HWND;
-    if super::wnd::is_window(host) && !state().windows.borrow().windows.contains_key(&host) {
+    if super::wnd::is_window(host) && !super::lock().windows.windows.contains_key(&host) {
         list.push(host);
     }
     list.extend(
@@ -172,7 +178,7 @@ pub(crate) fn top_level_windows() -> Vec<u32> {
 /// Wine: dlls/win32u/dce.c NtUserGetUpdateRgn: the window's update region into `hRgn` (here its
 /// bounding rectangle: the update area is kept as one, paint.rs) and its type; ERROR for a
 /// window or region that isn't one.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetUpdateRgn(ctx: &mut Context, hWnd: HWND, hRgn: u32, bErase: bool) -> i32 {
     let hrgn = crate::gdi32::HRGN::from_raw(hRgn);
     if crate::gdi32::GetObjectType(ctx, hrgn) != 8 {
@@ -194,7 +200,7 @@ pub fn GetUpdateRgn(ctx: &mut Context, hWnd: HWND, hRgn: u32, bErase: bool) -> i
     }
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetUpdateRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>, bErase: bool) -> bool {
     // Wine: dlls/win32u/dce.c NtUserGetUpdateRect (paint.rs get_update_rect): the update box,
     // empty with none, TRUE while there is one. (WC2's WM_PAINT handler reads it and skips its
@@ -214,7 +220,7 @@ pub fn GetUpdateRect(ctx: &mut Context, hWnd: HWND, lpRect: Ptr<RECT>, bErase: b
 /// PATCOPY (device units of the rectangle as given: right and bottom excluded), and the DC's
 /// brush selected back when the select worked. 1 in every case. An unreadable rectangle, which
 /// faults on Windows and in Wine, is 0 here (faked).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn FillRect(ctx: &mut Context, hDC: HDC, lprc: Ptr<RECT>, hbr: u32) -> i32 {
     const COLOR_MAX: u32 = 30; // COLOR_MENUBAR
     const PATCOPY: u32 = 0x00f0_0021;
@@ -246,13 +252,340 @@ pub fn FillRect(ctx: &mut Context, hDC: HDC, lprc: Ptr<RECT>, hbr: u32) -> i32 {
     1
 }
 
-#[win32_derive::dllexport]
+/// FrameRect: draws a 1-pixel border around `lprc` using `hbr` without filling the interior.
+// Wine: dlls/user32/uitools.c FrameRect
+// provenance: wine-port dlls/user32/uitools.c FrameRect (LGPL-2.1-or-later)
+#[win32_derive::dllexport(nolock)]
+pub fn FrameRect(ctx: &mut Context, hDC: HDC, lprc: Ptr<RECT>, hbr: u32) -> i32 {
+    const PATCOPY: u32 = 0x00f0_0021;
+    let Some(r) = lprc.read(&ctx.memory) else {
+        return 0;
+    };
+    if r.left >= r.right || r.top >= r.bottom {
+        return 0;
+    }
+    let prev = gdi32::SelectObject(ctx, hDC, gdi32::HGDIOBJ::from_raw(hbr));
+    if prev.is_null() {
+        return 0;
+    }
+    let w = r.right.wrapping_sub(r.left);
+    let h = r.bottom.wrapping_sub(r.top);
+    gdi32::PatBlt(ctx, hDC, r.left, r.top, 1, h, PATCOPY);
+    gdi32::PatBlt(ctx, hDC, r.right.wrapping_sub(1), r.top, 1, h, PATCOPY);
+    gdi32::PatBlt(ctx, hDC, r.left, r.top, w, 1, PATCOPY);
+    gdi32::PatBlt(ctx, hDC, r.left, r.bottom.wrapping_sub(1), w, 1, PATCOPY);
+    gdi32::SelectObject(ctx, hDC, prev);
+    1
+}
+
+/// GrayStringW: draws grayed text (or custom output via `lpOutputFunc`) into `hDC` using an
+/// offscreen monochrome bitmap and `hBrush`.
+// provenance: wine-port dlls/user32/text.c GrayStringW, TEXT_GrayString (LGPL-2.1-or-later)
+// Wine: dlls/user32/text.c GrayStringW
+#[win32_derive::dllexport(nolock)]
+pub fn GrayStringW(
+    ctx: &mut Context,
+    hDC: HDC,
+    hBrush: u32,
+    lpOutputFunc: u32,
+    lpData: u32,
+    nCount: i32,
+    X: i32,
+    Y: i32,
+    nWidth: i32,
+    nHeight: i32,
+) -> bool {
+    const OBJ_FONT: u32 = 6;
+    const PATCOPY: u32 = 0x00f0_0021;
+    const ROP_DSPDXAX: u32 = 0x00e2_0746;
+    if hDC.is_null() {
+        return false;
+    }
+    let mut units: Vec<u16> = Vec::new();
+    let cch = if nCount == 0 && lpData != 0 {
+        let mut at = lpData;
+        while let Some(pair) = crate::guest::user_bytes(&ctx.memory, at, 2) {
+            let Ok(b) = <[u8; 2]>::try_from(pair) else {
+                break;
+            };
+            let u = u16::from_le_bytes(b);
+            if u == 0 {
+                break;
+            }
+            units.push(u);
+            at = at.wrapping_add(2);
+            if units.len() >= 0x1_0000 {
+                break;
+            }
+        }
+        units.len() as i32
+    } else {
+        if nCount > 0 && lpData != 0 {
+            for i in 0..(nCount as u32).min(0x1_0000) {
+                let Some(pair) = crate::guest::user_bytes(
+                    &ctx.memory,
+                    lpData.wrapping_add(i.wrapping_mul(2)),
+                    2,
+                ) else {
+                    break;
+                };
+                if let Ok(b) = <[u8; 2]>::try_from(pair) {
+                    units.push(u16::from_le_bytes(b));
+                }
+            }
+        }
+        nCount
+    };
+    let mut cx = nWidth;
+    let mut cy = nHeight;
+    if (cx == 0 || cy == 0) && cch != -1 {
+        if cx == 0 {
+            let cps: Vec<u32> = units.iter().map(|&u| u32::from(u)).collect();
+            cx = super::text::text_width(hDC, &cps).max(1);
+        }
+        if cy == 0 {
+            cy = gdi32::dc_text_metrics(hDC)
+                .map(|m| m.height)
+                .unwrap_or(16)
+                .max(1);
+        }
+    }
+    let mem_dc = gdi32::CreateCompatibleDC(ctx, hDC);
+    if mem_dc.is_null() {
+        return false;
+    }
+    let bmp_w = cx.max(1);
+    let bmp_h = cy.max(1);
+    let hbm = gdi32::CreateBitmap(ctx, bmp_w, bmp_h, 1, 1, 0);
+    let old_bm = gdi32::SelectObject(ctx, mem_dc, hbm);
+    let black = gdi32::GetStockObject(ctx, crate::FromABIParam::from_abi(4)); // BLACK_BRUSH
+    let old_br = gdi32::SelectObject(ctx, mem_dc, black);
+    gdi32::PatBlt(ctx, mem_dc, 0, 0, bmp_w, bmp_h, PATCOPY);
+    if !old_br.is_null() {
+        gdi32::SelectObject(ctx, mem_dc, old_br);
+    }
+    gdi32::SetTextColor(ctx, mem_dc, 0x00ff_ffff);
+    gdi32::SetBkColor(ctx, mem_dc, 0);
+    let font = gdi32::GetCurrentObject(ctx, hDC, OBJ_FONT);
+    let old_font = if !font.is_null() {
+        gdi32::SelectObject(ctx, mem_dc, font)
+    } else {
+        gdi32::HGDIOBJ::null()
+    };
+    let retval = if lpOutputFunc != 0 {
+        let f = ctx.indirect32(lpOutputFunc);
+        ctx.call_guest(f, &[mem_dc.to_raw(), lpData, cch as u32]) != 0
+    } else if lpData != 0 && cch > 0 {
+        gdi32::TextOutW(ctx, mem_dc, 0, 0, lpData, cch)
+    } else {
+        true
+    };
+    if !old_font.is_null() {
+        gdi32::SelectObject(ctx, mem_dc, old_font);
+    }
+    let prev_br = if hBrush != 0 {
+        gdi32::SelectObject(ctx, hDC, gdi32::HGDIOBJ::from_raw(hBrush))
+    } else {
+        gdi32::HGDIOBJ::null()
+    };
+    let fg = gdi32::SetTextColor(ctx, hDC, 0);
+    let bg = gdi32::SetBkColor(ctx, hDC, 0x00ff_ffff);
+    crate::faked::faked!(
+        "user32",
+        "GrayStringW: draws solid text with brush/DC colors without 55AA dither pattern pass"
+    );
+    gdi32::BitBlt(ctx, hDC, X, Y, bmp_w, bmp_h, mem_dc, 0, 0, ROP_DSPDXAX);
+    gdi32::SetTextColor(ctx, hDC, fg);
+    gdi32::SetBkColor(ctx, hDC, bg);
+    if !prev_br.is_null() {
+        gdi32::SelectObject(ctx, hDC, prev_br);
+    }
+    if !old_bm.is_null() {
+        gdi32::SelectObject(ctx, mem_dc, old_bm);
+    }
+    gdi32::DeleteObject(ctx, hbm);
+    gdi32::DeleteDC(ctx, mem_dc);
+    retval
+}
+
+/// AnimateWindow: shows or hides `hWnd` without visual animation frames, matching Wine's
+/// validation (invalid window or already in target visibility -> ERROR_INVALID_PARAMETER).
+// Wine: dlls/user32/win.c AnimateWindow
+// provenance: wine-port dlls/user32/win.c AnimateWindow (LGPL-2.1-or-later)
+#[win32_derive::dllexport(nolock)]
+pub fn AnimateWindow(ctx: &mut Context, hWnd: HWND, _dwTime: u32, dwFlags: u32) -> bool {
+    const AW_HIDE: u32 = 0x0001_0000;
+    const AW_ACTIVATE: u32 = 0x0002_0000;
+    const SW_HIDE: u32 = 0;
+    const SW_SHOW: u32 = 5;
+    const SW_SHOWNA: u32 = 8;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+
+    let hide = dwFlags & AW_HIDE != 0;
+    if !super::wnd::is_window(hWnd.to_raw()) || (!hide == super::IsWindowVisible(ctx, hWnd)) {
+        crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let cmd = if hide {
+        SW_HIDE
+    } else if dwFlags & AW_ACTIVATE != 0 {
+        SW_SHOW
+    } else {
+        SW_SHOWNA
+    };
+    crate::faked::faked!(
+        "user32",
+        "AnimateWindow: shows/hides immediately without timed visual animation frames"
+    );
+    super::ShowWindow(ctx, hWnd, cmd);
+    true
+}
+
+// Wine: dlls/user32/uitools.c DrawEdge (nothing is drawn here)
+#[win32_derive::dllexport(nolock)]
 pub fn DrawEdge(_ctx: &mut Context, _hdc: u32, _qrc: u32, _edge: u32, _grfFlags: u32) -> bool {
     true
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/user32/cursoricon.c DrawIcon (nothing is drawn here)
+#[win32_derive::dllexport(nolock)]
 pub fn DrawIcon(_ctx: &mut Context, _hDC: u32, _X: i32, _Y: i32, _hIcon: u32) -> bool {
+    true
+}
+
+/// DrawIconEx: draws an icon or cursor into `hdc`, optionally filling a background brush and
+/// scaling to `(cxWidth, cyWidth)`. Real icons from CreateIconIndirect are blitted via GDI
+/// StretchBlt; stand-in resource handles fill the background brush if given and return TRUE.
+// provenance: wine-port dlls/win32u/cursoricon.c NtUserDrawIconEx (LGPL-2.1-or-later)
+// Wine: dlls/win32u/cursoricon.c NtUserDrawIconEx
+#[win32_derive::dllexport(nolock)]
+pub fn DrawIconEx(
+    ctx: &mut Context,
+    hdc: HDC,
+    xLeft: i32,
+    yTop: i32,
+    hIcon: u32,
+    cxWidth: i32,
+    cyWidth: i32,
+    _istepIfAniCur: u32,
+    hbrFlickerFreeDraw: u32,
+    diFlags: u32,
+) -> bool {
+    const DI_MASK: u32 = 0x0001;
+    const DI_IMAGE: u32 = 0x0002;
+    const DI_DEFAULTSIZE: u32 = 0x0008;
+    const SRCCOPY: u32 = 0x00cc_0020;
+    const SRCAND: u32 = 0x0088_00c6;
+    const SRCINVERT: u32 = 0x0066_0046;
+    const PATCOPY: u32 = 0x00f0_0021;
+    const ERROR_INVALID_CURSOR_HANDLE: u32 = 1402;
+
+    let real = super::cursoricon::icon_bitmaps(hIcon);
+    let standin = real.is_none() && super::cursoricon::is_standin_icon(hIcon);
+    if real.is_none() && !standin {
+        crate::kernel32::set_last_error(ERROR_INVALID_CURSOR_HANDLE);
+        return false;
+    }
+
+    let mem_dc = gdi32::CreateCompatibleDC(ctx, hdc);
+    if mem_dc.is_null() {
+        return false;
+    }
+
+    let (src_w, src_h) = match real {
+        Some((_, _, bw, bh)) => (bw, bh),
+        None => (
+            super::misc::system_metric(11),
+            super::misc::system_metric(12),
+        ),
+    };
+    let width = if cxWidth != 0 {
+        cxWidth
+    } else if diFlags & DI_DEFAULTSIZE != 0 {
+        super::misc::system_metric(11)
+    } else {
+        src_w
+    };
+    let height = if cyWidth != 0 {
+        cyWidth
+    } else if diFlags & DI_DEFAULTSIZE != 0 {
+        super::misc::system_metric(12)
+    } else {
+        src_h
+    };
+
+    if hbrFlickerFreeDraw != 0 {
+        let is_brush = matches!(
+            gdi32::lock()
+                .objects
+                .get(gdi32::HGDIOBJ::from_raw(hbrFlickerFreeDraw)),
+            Some(gdi32::Object::Brush(_))
+        );
+        if is_brush {
+            let prev = gdi32::SelectObject(ctx, hdc, gdi32::HGDIOBJ::from_raw(hbrFlickerFreeDraw));
+            gdi32::PatBlt(ctx, hdc, xLeft, yTop, width, height, PATCOPY);
+            if !prev.is_null() {
+                gdi32::SelectObject(ctx, hdc, prev);
+            }
+        }
+    }
+
+    if let Some((mask, color, bw, bh)) = real {
+        let prev_fg = gdi32::SetTextColor(ctx, hdc, 0);
+        let prev_bg = gdi32::SetBkColor(ctx, hdc, 0x00ff_ffff);
+        if diFlags & DI_MASK != 0 && mask != 0 {
+            let rop = if diFlags & DI_IMAGE != 0 {
+                SRCAND
+            } else {
+                SRCCOPY
+            };
+            let prev = gdi32::SelectObject(ctx, mem_dc, gdi32::HGDIOBJ::from_raw(mask));
+            gdi32::StretchBlt(
+                ctx, hdc, xLeft, yTop, width, height, mem_dc, 0, 0, bw, bh, rop,
+            );
+            if !prev.is_null() {
+                gdi32::SelectObject(ctx, mem_dc, prev);
+            }
+        }
+        if diFlags & DI_IMAGE != 0 {
+            let rop = if diFlags & DI_MASK != 0 {
+                SRCINVERT
+            } else {
+                SRCCOPY
+            };
+            let (bmp, sy) = if color != 0 { (color, 0) } else { (mask, bh) };
+            if bmp != 0 {
+                let prev = gdi32::SelectObject(ctx, mem_dc, gdi32::HGDIOBJ::from_raw(bmp));
+                gdi32::StretchBlt(
+                    ctx, hdc, xLeft, yTop, width, height, mem_dc, 0, sy, bw, bh, rop,
+                );
+                if !prev.is_null() {
+                    gdi32::SelectObject(ctx, mem_dc, prev);
+                }
+            }
+        }
+        gdi32::SetTextColor(ctx, hdc, prev_fg);
+        gdi32::SetBkColor(ctx, hdc, prev_bg);
+    } else {
+        crate::faked::faked!(
+            "user32",
+            "DrawIconEx: stand-in resource icon has no bitmap pixels to draw (TRUE)"
+        );
+    }
+
+    gdi32::DeleteDC(ctx, mem_dc);
+    true
+}
+
+/// PlaySoundEvent: legacy Windows 9x/NT internal user32 sound-event trigger; no host system
+/// event audio is played.
+// Wine: dlls/user32/user32.spec PlaySoundEvent (stub)
+#[win32_derive::dllexport(nolock)]
+pub fn PlaySoundEvent(_ctx: &mut Context, _idEvent: u32) -> bool {
+    crate::faked::faked!(
+        "user32",
+        "PlaySoundEvent: no system event audio playback (TRUE)"
+    );
     true
 }
 
@@ -301,18 +634,17 @@ const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
 fn valid_window(ctx: &mut Context, hwnd: HWND) -> bool {
     hwnd.to_raw() == super::DESKTOP_HWND
         || super::IsWindow(ctx, hwnd)
-        || state()
+        || super::lock()
             .window
-            .borrow()
             .as_ref()
-            .is_some_and(|w| w.borrow().hwnd == hwnd)
+            .is_some_and(|w| w.hwnd == hwnd)
 }
 
 /// Wine: server/clipboard.c open_clipboard: an invalid window fails
 /// (ERROR_INVALID_WINDOW_HANDLE); open with another window fails (STATUS_INVALID_LOCK_SEQUENCE:
 /// ERROR_ACCESS_DENIED); opening it again with the same window succeeds, and the calling thread
 /// then has it open.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn OpenClipboard(ctx: &mut Context, hWndNewOwner: HWND) -> bool {
     let win = hWndNewOwner.to_raw();
     if win != 0 && !valid_window(ctx, hWndNewOwner) {
@@ -333,7 +665,7 @@ pub fn OpenClipboard(ctx: &mut Context, hWndNewOwner: HWND) -> bool {
 }
 
 /// Wine: server/clipboard.c close_clipboard: not open is FALSE with ERROR_CLIPBOARD_NOT_OPEN.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CloseClipboard(ctx: &mut Context) -> bool {
     const WM_DRAWCLIPBOARD: u32 = 0x0308;
     const WM_CLIPBOARDUPDATE: u32 = 0x031d;
@@ -364,7 +696,7 @@ pub fn CloseClipboard(ctx: &mut Context) -> bool {
 
 /// Wine: server/clipboard.c empty_clipboard: not open is FALSE with ERROR_CLIPBOARD_NOT_OPEN;
 /// else the formats go and the window it was opened with owns it.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EmptyClipboard(ctx: &mut Context) -> bool {
     const WM_DESTROYCLIPBOARD: u32 = 0x0307;
     let prev_owner = with_clipboard(|c| {
@@ -396,7 +728,7 @@ pub fn EmptyClipboard(ctx: &mut Context) -> bool {
 /// Wine: server/clipboard.c get_clipboard_data: not open is 0 with ERROR_CLIPBOARD_NOT_OPEN; a
 /// format it doesn't have is 0. Wine also synthesizes formats (CF_TEXT from CF_UNICODETEXT...)
 /// and renders delayed ones (WM_RENDERFORMAT); neither is done here.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetClipboardData(ctx: &mut Context, uFormat: u32) -> u32 {
     with_clipboard(|c| {
         if c.open_here(ctx.thread_id).is_none() {
@@ -429,7 +761,7 @@ pub fn GetClipboardData(ctx: &mut Context, uFormat: u32) -> u32 {
 /// thread), is 0 with
 /// ERROR_CLIPBOARD_NOT_OPEN; else the format's data is replaced. The handle is returned (Wine:
 /// dlls/user32/clipboard.c SetClipboardData, NtUserSetClipboardData's data handle).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetClipboardData(_ctx: &mut Context, uFormat: u32, hMem: u32) -> u32 {
     with_clipboard(|c| {
         if uFormat == 0 || c.open.is_none() {
@@ -449,7 +781,7 @@ pub fn SetClipboardData(_ctx: &mut Context, uFormat: u32, hMem: u32) -> u32 {
 
 /// Wine: dlls/win32u/clipboard.c NtUserIsClipboardFormatAvailable: format 0 is FALSE; else
 /// whether the clipboard has it (open or not).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn IsClipboardFormatAvailable(_ctx: &mut Context, format: u32) -> bool {
     format != 0 && with_clipboard(|c| c.formats.iter().any(|(f, _)| *f == format))
 }
@@ -460,7 +792,7 @@ pub fn IsClipboardFormatAvailable(_ctx: &mut Context, format: u32) -> bool {
 /// format the clipboard hasn't, with ERROR_SUCCESS. (Wine also lists the formats it would
 /// synthesize; none are synthesized here, see GetClipboardData.)
 // provenance: wine-informed dlls/win32u/clipboard.c NtUserEnumClipboardFormats
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumClipboardFormats(ctx: &mut Context, format: u32) -> u32 {
     with_clipboard(|c| {
         if c.open_here(ctx.thread_id).is_none() {
@@ -481,7 +813,7 @@ pub fn EnumClipboardFormats(ctx: &mut Context, format: u32) -> u32 {
 }
 
 /// Wine: dlls/win32u/clipboard.c NtUserGetClipboardOwner (server get_clipboard_info).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetClipboardOwner(_ctx: &mut Context) -> HWND {
     HWND::from_raw(with_clipboard(|c| c.owner))
 }
@@ -810,7 +1142,7 @@ const MOD_MASK: u32 = 0x1 | 0x2 | 0x4 | 0x8; // MOD_ALT, MOD_CONTROL, MOD_SHIFT,
 /// a key and modifier combination already registered (by any window or id) fails with
 /// ERROR_HOTKEY_ALREADY_REGISTERED; the same window and id again replaces its key. Faked: the
 /// hotkey is kept, but no WM_HOTKEY is posted when it's pressed.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn RegisterHotKey(ctx: &mut Context, hWnd: HWND, id: i32, fsModifiers: u32, vk: u32) -> bool {
     const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
     let win = hWnd.to_raw();
@@ -846,7 +1178,7 @@ pub fn RegisterHotKey(ctx: &mut Context, hWnd: HWND, id: i32, fsModifiers: u32, 
 /// Wine: server/queue.c unregister_hotkey: an invalid window fails
 /// (ERROR_INVALID_WINDOW_HANDLE); a (window, id) not registered fails with
 /// ERROR_HOTKEY_NOT_REGISTERED.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn UnregisterHotKey(ctx: &mut Context, hWnd: HWND, id: i32) -> bool {
     const ERROR_HOTKEY_NOT_REGISTERED: u32 = 1419;
     let win = hWnd.to_raw();
@@ -864,7 +1196,8 @@ pub fn UnregisterHotKey(ctx: &mut Context, hWnd: HWND, id: i32) -> bool {
 }
 
 /// GetKeyboardType: an IBM enhanced (101/102-key) keyboard (type 4, 12 function keys).
-#[win32_derive::dllexport]
+// Wine: dlls/user32/input.c GetKeyboardType
+#[win32_derive::dllexport(nolock)]
 pub fn GetKeyboardType(_ctx: &mut Context, nTypeFlag: i32) -> i32 {
     match nTypeFlag {
         0 => 4,
@@ -873,7 +1206,8 @@ pub fn GetKeyboardType(_ctx: &mut Context, nTypeFlag: i32) -> i32 {
     }
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/user32/uitools.c SetRectEmpty
+#[win32_derive::dllexport(nolock)]
 pub fn SetRectEmpty(ctx: &mut Context, lprc: Ptr<RECT>) -> bool {
     if lprc.addr == 0 {
         return false;
@@ -886,7 +1220,7 @@ pub fn SetRectEmpty(ctx: &mut Context, lprc: Ptr<RECT>) -> bool {
 /// Wine: dlls/user32/winhelp.c WinHelpA starts winhlp32.exe and sends it the request; there
 /// is no help viewer here, so it fails as Wine's does when winhlp32 can't be started: FALSE
 /// (faked).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn WinHelpA(
     _ctx: &mut Context,
     _hWndMain: HWND,

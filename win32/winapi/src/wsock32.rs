@@ -742,7 +742,47 @@ pub fn WSAAsyncGetHostByName(
     buf: u32,
     buflen: i32,
 ) -> u32 {
+    if null() {
+        return async_localhost(ctx, hWnd, wMsg, buf, buflen);
+    }
     ws2_32::WSAAsyncGetHostByName(ctx, hWnd, wMsg, name, buf, buflen)
+}
+
+/// Bytes of the hostent WSAAsyncGetHostByName copies for the null network's "localhost", with nothing
+/// between the parts: the 16-byte hostent, the name with its NUL (10), the empty alias list (4), the
+/// address list (8) and the address (4).
+const ASYNC_HOSTENT_LEN: u32 = 42;
+const WSAENOBUFS: u32 = 10055;
+
+/// WSAAsyncGetHostByName on the null network: every name is "localhost", 127.0.0.1, as
+/// gethostbyname answers. The hostent goes into the caller's buffer with its pointers inside
+/// it, and the reply's lParam is MAKELPARAM(bytes copied, 0); a buffer too small gets
+/// MAKELPARAM(bytes needed, WSAENOBUFS). The layout and these two replies are not compared with a
+/// Windows or Wine run.
+fn async_localhost(ctx: &mut Context, hWnd: u32, wMsg: u32, buf: u32, buflen: i32) -> u32 {
+    let len = ASYNC_HOSTENT_LEN;
+    let reply = if u32::try_from(buflen).is_ok_and(|n| n >= len) {
+        let at = |off: u32| buf.wrapping_add(off).to_le_bytes();
+        let mut data = Vec::with_capacity(len as usize);
+        data.extend_from_slice(&at(16)); // h_name
+        data.extend_from_slice(&at(26)); // h_aliases
+        data.extend_from_slice(&[2, 0, 4, 0]); // h_addrtype AF_INET, h_length 4
+        data.extend_from_slice(&at(30)); // h_addr_list
+        data.extend_from_slice(b"localhost\0");
+        data.extend_from_slice(&0u32.to_le_bytes()); // no aliases
+        data.extend_from_slice(&at(38)); // the one address
+        data.extend_from_slice(&0u32.to_le_bytes()); // list end
+        data.extend_from_slice(&[127, 0, 0, 1]);
+        if crate::guest::write_user(&mut ctx.memory, buf, &data) {
+            len
+        } else {
+            crate::guest::bad_pointer("WSAAsyncGetHostByName", buf);
+            WSAEFAULT << 16
+        }
+    } else {
+        len | (WSAENOBUFS << 16)
+    };
+    ws2_32::post_async_reply(hWnd, wMsg, reply)
 }
 
 // provenance: wine-data/fact dlls/wsock32/wsock32.spec WSAAsyncGetHostByName
@@ -836,3 +876,6 @@ mod tests_null_quiet;
 
 #[cfg(test)]
 mod tests_null_round2;
+
+#[cfg(test)]
+mod tests_async_hostbyname;

@@ -44,7 +44,7 @@ fn post_message_to_window_of_dead_thread_returns_false() {
                 style_hidden: false,
                 tid: 42,
             };
-            state().windows.borrow_mut().windows.insert(hwnd, info);
+            lock().windows.windows.insert(hwnd, info);
 
             crate::kernel32::set_last_error(0);
             assert!(

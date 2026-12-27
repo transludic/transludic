@@ -2,7 +2,7 @@
 //! Pens' logical descriptions, ported from Wine (contained here so it can be replaced as a
 //! unit): create_pen's LOGPEN rules (PS_NULL is width 1 colour 0, the width's absolute value),
 //! NtGdiExtCreatePen's validation of extended pens, and PEN_GetObject's LOGPEN / EXTLOGPEN
-//! answers. Drawing still uses only the pen's colour (dc.rs LineTo; faked! where a pen is made).
+//! answers. stroke.rs draws with them.
 //! dlls/win32u/pen.c create_pen, NtGdiCreatePen, NtGdiExtCreatePen, PEN_GetObject;
 //! dlls/gdi32/objects.c CreatePenIndirect, ExtCreatePen; dlls/win32u/brush.c
 //! store_brush_pattern (the LOGBRUSH rules). Copyright the Wine project authors;
@@ -23,8 +23,8 @@ pub(crate) const PS_SOLID: u32 = 0;
 pub(crate) const PS_NULL: u32 = 5;
 const PS_INSIDEFRAME: u32 = 6;
 const PS_USERSTYLE: u32 = 7;
-const PS_ALTERNATE: u32 = 8;
-const PS_STYLE_MASK: u32 = 0x0000_000f;
+pub(crate) const PS_ALTERNATE: u32 = 8;
+pub(crate) const PS_STYLE_MASK: u32 = 0x0000_000f;
 const PS_TYPE_MASK: u32 = 0x000f_0000;
 const PS_GEOMETRIC: u32 = 0x0001_0000;
 
@@ -60,7 +60,7 @@ pub struct PenLog {
 
 impl PenLog {
     /// Wine: create_pen's logpen (the caller has checked the style).
-    fn cosmetic(style: u32, width: i32, color: COLORREF) -> Self {
+    pub(crate) fn cosmetic(style: u32, width: i32, color: COLORREF) -> Self {
         let (width, color) = if style == PS_NULL {
             (1, 0)
         } else {
@@ -192,7 +192,7 @@ fn stock_null_pen(ctx: &mut Context) -> HPEN {
 
 /// Wine: dlls/gdi32/objects.c CreatePenIndirect: CreatePen of the LOGPEN's style, width.x and
 /// colour.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreatePenIndirect(ctx: &mut Context, plpen: u32) -> HPEN {
     let Some(raw) = crate::guest::bytes(&ctx.memory, plpen, LOGPEN_SIZE as usize) else {
         crate::guest::bad_pointer("CreatePenIndirect", plpen);
@@ -209,8 +209,7 @@ pub fn CreatePenIndirect(ctx: &mut Context, plpen: u32) -> HPEN {
 
 /// Wine: dlls/gdi32/objects.c ExtCreatePen (a BS_DIBPATTERN brush's global memory locked
 /// around the call) and dlls/win32u/pen.c NtGdiExtCreatePen.
-#[win32_derive::dllexport]
-pub fn ExtCreatePen(
+pub(crate) fn ext_create_pen(
     ctx: &mut Context,
     iPenStyle: u32,
     cWidth: u32,
@@ -318,8 +317,8 @@ fn nt_ext_create_pen(
         return invalid();
     }
 
-    // Wine: dlls/win32u/brush.c store_brush_pattern's LOGBRUSH rules (the pattern itself isn't
-    // kept: pens draw in their colour).
+    // Wine: dlls/win32u/brush.c store_brush_pattern's LOGBRUSH rules (the pattern itself is added
+    // by ext_pen.rs).
     let (brush_style, color) = match brush_style {
         BS_SOLID | BS_NULL => (brush_style, color),
         BS_HATCHED if client_hatch > HS_DIAGCROSS => {
@@ -358,13 +357,6 @@ fn nt_ext_create_pen(
         }
         _ => return invalid(),
     };
-    if geometric || style & PS_STYLE_MASK != PS_SOLID || brush_style != BS_SOLID {
-        crate::faked::faked!(
-            kind: "flag",
-            "gdi32",
-            "ExtCreatePen geometric, styled or patterned pen: drawn solid, 1 pixel wide, in its colour"
-        );
-    }
     add_pen(PenLog {
         style,
         width: (cWidth as i32).unsigned_abs(),

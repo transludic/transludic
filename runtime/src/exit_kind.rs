@@ -15,8 +15,38 @@
 
 /// The number of the convention between tc's compiled code and this runtime. 1 (never written
 /// down) was EXIT_NEXT = 0 and EXIT_RET = 4; 2 loaded the call depth's offset from a global
-/// (`tcir_depth_off`).
-pub const ABI: u32 = 3;
+/// (`tcir_depth_off`); 3 had nothing of compiled code's below the call depth (`LEFT_OFF`);
+/// 4 used `LEFT_OFF` and `tcir_cold`; 5 returns word 0 for a normal return and drops `LEFT_OFF`;
+/// 6 added shared register-form indirect dispatch `@tr_via`; 7 adds the per-thread attention
+/// word (`ATTN_OFF`), `EXIT_TERMINATE`, in-place `tcir_attention`, and native depthless calls;
+/// 8 adds `RET_FLAGS_ESP_OFF` and `tcir_ret_flags_trap` for pointer-called flag-returning callees;
+/// 9 adds `JUMP_DEPTH_OFF` (`Context::jump_depth`) for native cross-form jump nesting bound;
+/// 10 replaces `JUMP_DEPTH_OFF` with `HOST_STACK_FLOOR_OFF` (`Context::host_stack_floor`, a
+/// `u64` 24 bytes below `cpu`) to bound native nesting directly by the host stack pointer (H387).
+pub const ABI: u32 = 10;
+
+/// Where the native host stack floor (`Context::host_stack_floor`, a `u64`) is from the state
+/// pointer compiled code is given (`Context::cpu`'s address): 24 bytes below it on every target,
+/// 8-byte aligned. Armed by the trampoline (`cpu_loop_inner`, `call_seh_handler`, `call_x64`,
+/// `enter_func`) to `host_sp - budget`; native nesting checks (`begin_bounded_call`, `tcir_jump`,
+/// `tcir_ret_dispatch`, `tcir_call`, `tcir_dispatch`, portable `finish`, and `interp`) compare
+/// the current host SP against this floor and unwind cleanly when below (H387).
+/// machine.rs lays `Context` out so and asserts it.
+pub const HOST_STACK_FLOOR_OFF: i64 = -24;
+
+/// Where the returned-flags ESP mark (`Context::ret_flags_esp`, a `u32`) is from the state
+/// pointer compiled code is given (`Context::cpu`'s address): 12 bytes below it on every
+/// target. A pointer call whose caller reads returned flags clears this word to 0 before the
+/// call; a marked callee writes its post-`ret` ESP here at `ret`; the caller compares it with
+/// its own ESP after the call and traps via `tcir_ret_flags_trap` on mismatch.
+/// machine.rs lays `Context` out so and asserts it.
+pub const RET_FLAGS_ESP_OFF: i64 = -12;
+
+/// Where the per-thread attention bitmask (`Context::attention`, an `AtomicU32`) is from the
+/// state pointer compiled code is given (`Context::cpu`'s address): 8 bytes below it on every
+/// target, so loop headers and call-graph cycle cuts poll it at a constant negative offset.
+/// machine.rs lays `Context` out so and asserts it.
+pub const ATTN_OFF: i64 = -8;
 
 /// Where the call depth (`Context::depth`, a u32) is from the state pointer compiled code is
 /// given (`Context::cpu`'s address): just below it on every target, so a call's depth check is
@@ -56,6 +86,10 @@ pub const EXIT_UNWIND: u32 = 13;
 /// tc: a jump to another chunk of the same split function. Reserved: the LLVM back end will
 /// turn it into a tail call to that chunk, and no other consumer accepts it.
 pub const EXIT_CHUNK: u32 = 14;
+/// tc: the thread was terminated (TerminateThread / attention ATTN_TERMINATE); every compiled
+/// frame unwinds all the way out to the trampoline without resuming locally. Bit 0 is set so
+/// promoting `EXIT_RET` to `EXIT_JUMP` via bitwise OR leaves `EXIT_TERMINATE` intact.
+pub const EXIT_TERMINATE: u32 = 15;
 
 /// tc: an ordinary return to `pc`, and EBX, ESI, EDI and EBP hold the values they had when
 /// this host function was entered, so the caller needn't reload them. (EXIT_RET says nothing
@@ -69,12 +103,14 @@ pub const EXIT_CHUNK: u32 = 14;
 /// `pack` and `unpack` do the complement.
 ///
 /// Before anything produces it: one consumer takes a result's low half without testing the
-/// kind, the `leaf` path of the jit's `call_primary` (llvm_leaf.rs, a call of an inlined
-/// return-only body). Either such bodies never return EXIT_KEPT, or that path decodes it.
+/// kind, the `leaf` path of the jit's `call_primary` (llvm_leaf.rs). It is reached by calls
+/// of return-only bodies, which give EXIT_RET, and of guarded helpers, which have a `ret` of
+/// their own and can also give EXIT_UNWIND: both kinds keep the address in the low half.
+/// Either none of those bodies returns EXIT_KEPT, or that path decodes it.
 pub const EXIT_KEPT: u32 = u32::MAX;
 
 /// Every kind, with its name.
-pub const ALL: [(u32, &str); 16] = [
+pub const ALL: [(u32, &str); 17] = [
     (EXIT_RET, "EXIT_RET"),
     (EXIT_JUMP, "EXIT_JUMP"),
     (EXIT_FLOW, "EXIT_FLOW"),
@@ -90,14 +126,22 @@ pub const ALL: [(u32, &str); 16] = [
     (EXIT_ENTRY, "EXIT_ENTRY"),
     (EXIT_UNWIND, "EXIT_UNWIND"),
     (EXIT_CHUNK, "EXIT_CHUNK"),
+    (EXIT_TERMINATE, "EXIT_TERMINATE"),
     (EXIT_KEPT, "EXIT_KEPT"),
 ];
 
-// An ordinary return is the bare address, and no two kinds share a number.
+/// Every kind that travels in a word is below this (theseus-jit calls.rs, ARM64's packed word).
+pub const KINDS: u32 = 64;
+
+// An ordinary return is the bare address, no two kinds share a number, and each is below
+// KINDS. EXIT_TERMINATE has bit 0 set so `kind | EXIT_JUMP == kind`.
 const _: () = {
     assert!(EXIT_RET == 0);
+    assert!(EXIT_TERMINATE | EXIT_JUMP == EXIT_TERMINATE);
+    assert!(EXIT_TERMINATE < KINDS);
     let mut i = 0;
     while i < ALL.len() {
+        assert!(ALL[i].0 < KINDS || ALL[i].0 == EXIT_KEPT);
         let mut j = i + 1;
         while j < ALL.len() {
             assert!(ALL[i].0 != ALL[j].0);

@@ -1,4 +1,4 @@
-//! Liveness of the arithmetic flags (CF PF ZF SF OF) over a function.
+//! Liveness of the arithmetic flags (CF PF AF ZF SF OF) over a function.
 //!
 //! Every flag is a local that flows around the function's `loop { match pc }`, so LLVM keeps
 //! each one computed after every arithmetic instruction: it can't see that the next block
@@ -16,15 +16,13 @@ use super::dataflow::{Analysis, Cfg, backward};
 use iced_x86::{Mnemonic, RflagsBits};
 use std::collections::HashMap;
 
-/// The flags tracked, as iced RflagsBits, with their LFlags field names.
-pub const FLAGS: [(u32, &str); 5] = [
-    (RflagsBits::CF, "cf"),
-    (RflagsBits::PF, "pf"),
-    (RflagsBits::ZF, "zf"),
-    (RflagsBits::SF, "sf"),
-    (RflagsBits::OF, "of"),
-];
-const ALL: u32 = RflagsBits::CF | RflagsBits::PF | RflagsBits::ZF | RflagsBits::SF | RflagsBits::OF;
+/// Arithmetic flags including AF: tracked in `FlagLive`.
+pub(super) const ALL: u32 = RflagsBits::CF
+    | RflagsBits::PF
+    | RflagsBits::AF
+    | RflagsBits::ZF
+    | RflagsBits::SF
+    | RflagsBits::OF;
 
 struct FlagLive<'m> {
     mode: &'m CallFlags,
@@ -37,6 +35,7 @@ struct FlagLive<'m> {
 /// What a call does to flag liveness.
 pub enum CallFlags {
     /// Compiled code's ABI: the flags are dead at every call.
+    #[allow(dead_code)]
     Abi,
     /// Every call may read the flags (flat DOS programs, before the callees are known).
     #[allow(dead_code)]
@@ -52,10 +51,6 @@ pub enum CallFlags {
         ret: std::collections::HashSet<u32>,
     },
 }
-
-/// Read by every function's analysis (codegen threads in parallel), set once by
-/// func::find_flag_readers.
-pub static CALL_FLAGS: std::sync::RwLock<CallFlags> = std::sync::RwLock::new(CallFlags::Abi);
 
 impl FlagLive<'_> {
     fn call_reads(&self, x: &iced_x86::Instruction) -> bool {
@@ -98,7 +93,14 @@ impl Analysis for FlagLive<'_> {
                         Some(t) => {
                             self.consumed.insert(t);
                         }
-                        None => self.consumed_indirect = true,
+                        None => {
+                            if i.hint.is_none()
+                                && let Some(ts) = cfg.jump_targets.get(&i.ip.to_addr())
+                            {
+                                self.consumed.extend(ts.iter().copied());
+                            }
+                            self.consumed_indirect = true;
+                        }
                     }
                 }
                 *s = if self.call_reads(x) { ALL } else { 0 };
@@ -112,10 +114,17 @@ impl Analysis for FlagLive<'_> {
             }
             let kills = if may_keep_flags(x) {
                 0
+            } else if matches!(
+                x.mnemonic(),
+                Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
+            ) {
+                // Runtime and JIT bit-test instructions preserve AF.
+                x.rflags_modified() & !RflagsBits::AF
             } else {
                 x.rflags_modified()
             };
-            *s = (*s & !kills) | (x.rflags_read() & ALL);
+            let reads = x.rflags_read() & ALL;
+            *s = (*s & !kills) | reads;
         }
         Ok(())
     }
@@ -144,11 +153,13 @@ pub(super) fn may_keep_flags(x: &iced_x86::Instruction) -> bool {
     }
 }
 
-/// An indirect jump with no known targets (pc goes to the dispatcher with the flags in ctx).
+/// An indirect jump with no complete known target list (pc goes to the dispatcher with the
+/// flags in ctx).
 fn ends_unknown(cfg: &Cfg, b: u32) -> bool {
     let code = cfg.code(b);
     code.last().is_some_and(|l| {
-        l.iced.flow_control() == iced_x86::FlowControl::IndirectBranch && cfg.succs(b).is_empty()
+        l.iced.flow_control() == iced_x86::FlowControl::IndirectBranch
+            && (cfg.succs(b).is_empty() || cfg.is_incomplete_jump(l.ip.to_addr()))
     })
 }
 
@@ -175,10 +186,10 @@ fn ends_return(cfg: &Cfg, b: u32) -> bool {
         .is_some_and(|l| matches!(l.iced.mnemonic(), Mnemonic::Ret | Mnemonic::Retf))
 }
 
-/// Flags live at the start of each block (RflagsBits), under CALL_FLAGS.
+/// Flags live at the start of each block (RflagsBits), under `CallFlags::Abi`.
+#[cfg(test)]
 pub fn live_in(cfg: &Cfg) -> HashMap<u32, u32> {
-    let mode = CALL_FLAGS.read().unwrap_or_else(|e| e.into_inner());
-    live_in_calls(cfg, &mode).0
+    live_in_calls(cfg, &CallFlags::Abi).0
 }
 
 /// live_in under `mode`, with the direct call targets whose flags the function reads after
@@ -196,12 +207,158 @@ pub fn live_in_calls(
     (live, a.consumed, a.consumed_indirect)
 }
 
-/// Statements killing the flags dead on entry to `t` (live_in as from `live_in`).
-pub fn kill_dead(live_in: &HashMap<u32, u32>, t: u32) -> String {
-    let live = live_in.get(&t).copied().unwrap_or(ALL);
-    FLAGS
-        .iter()
-        .filter(|(bit, _)| live & bit == 0)
-        .map(|(_, name)| format!("flags.{name} = false; "))
-        .collect()
+/// Whether `x` reads AF (`aaa`, `aas`, `daa`, `das`, `lahf`, `pushf`, `pushfd`; D2).
+pub(super) fn reads_af(x: &iced_x86::Instruction) -> bool {
+    matches!(
+        x.mnemonic(),
+        Mnemonic::Aaa
+            | Mnemonic::Aas
+            | Mnemonic::Daa
+            | Mnemonic::Das
+            | Mnemonic::Lahf
+            | Mnemonic::Pushf
+            | Mnemonic::Pushfd
+    )
+}
+
+/// Whether `x` unconditionally overwrites AF (matching `front.rs::kills_af`).
+pub(super) fn kills_af(x: &iced_x86::Instruction) -> bool {
+    use Mnemonic::*;
+    if x.has_rep_prefix() || x.has_repne_prefix() || may_keep_flags(x) {
+        return false;
+    }
+    matches!(
+        x.mnemonic(),
+        Add | Adc
+            | Sub
+            | Sbb
+            | Inc
+            | Dec
+            | Neg
+            | Cmp
+            | Xadd
+            | Cmpxchg
+            | Cmpsb
+            | Cmpsw
+            | Cmpsd
+            | Scasb
+            | Scasw
+            | Scasd
+            | And
+            | Or
+            | Xor
+            | Test
+            | Shl
+            | Sal
+            | Shr
+            | Sar
+            | Shld
+            | Shrd
+            | Mul
+            | Imul
+            | Div
+            | Idiv
+            | Sahf
+            | Popf
+            | Popfd
+            | Iretd
+            | Ucomiss
+            | Ucomisd
+            | Comiss
+            | Comisd
+            | Fcomi
+            | Fcomip
+            | Fucomi
+            | Fucomip
+            | Aaa
+            | Aas
+            | Daa
+            | Das
+            | Aam
+            | Aad
+    )
+}
+
+struct AfLive<'m> {
+    entry: &'m std::collections::HashSet<u32>,
+    ret: &'m std::collections::HashSet<u32>,
+    unknown_reads: bool,
+    consumed: std::collections::HashSet<u32>,
+    consumed_indirect: bool,
+}
+
+impl Analysis for AfLive<'_> {
+    type State = bool;
+    type Err = ();
+    fn transfer(&mut self, cfg: &Cfg, b: u32, s: &mut bool) -> Result<(), ()> {
+        if cfg
+            .succs(b)
+            .iter()
+            .any(|t| !cfg.f.blocks.contains(t) && self.entry.contains(t))
+            || (ends_unknown(cfg, b) && (self.unknown_reads || self.ret.contains(&cfg.f.entry)))
+            || (ends_return(cfg, b) && self.ret.contains(&cfg.f.entry))
+        {
+            *s = true;
+        }
+        for i in cfg.code(b).iter().rev() {
+            let x = &i.iced;
+            if x.mnemonic() == Mnemonic::Call {
+                if *s {
+                    match super::func::near_target(x) {
+                        Some(t) => {
+                            self.consumed.insert(t);
+                        }
+                        None => {
+                            // A call through a table: its functions are known (FlagLive does the
+                            // same).
+                            if i.hint.is_none()
+                                && let Some(ts) = cfg.jump_targets.get(&i.ip.to_addr())
+                            {
+                                self.consumed.extend(ts.iter().copied());
+                            }
+                            self.consumed_indirect = true;
+                        }
+                    }
+                }
+                *s = super::func::near_target(x).is_some_and(|t| self.entry.contains(&t));
+                continue;
+            }
+            // G11: only `reads_af` marks AF live (not `int` or `smc::in_site`), while an SMC
+            // site does not kill an already-live AF since a patched variant may preserve it.
+            if super::smc::in_site(x.ip32()) {
+                continue;
+            }
+            if reads_af(x) {
+                *s = true;
+            } else if kills_af(x) {
+                *s = false;
+            }
+        }
+        Ok(())
+    }
+    fn join(&mut self, into: &mut bool, s: &bool) -> Result<bool, ()> {
+        let old = *into;
+        *into |= *s;
+        Ok(*into != old)
+    }
+}
+
+/// 1-bit AF-only backward liveness over `cfg`, returning per-block entry AF liveness, direct
+/// call targets whose callers read AF after the call, and whether AF is live after an indirect
+/// call. Keeps D2's zero-overhead invariant by isolating AF from CF/ZF-only cross-call traffic.
+pub fn af_live_in_calls(
+    cfg: &Cfg,
+    entry: &std::collections::HashSet<u32>,
+    ret: &std::collections::HashSet<u32>,
+    unknown_reads: bool,
+) -> (HashMap<u32, bool>, std::collections::HashSet<u32>, bool) {
+    let mut a = AfLive {
+        entry,
+        ret,
+        unknown_reads,
+        consumed: Default::default(),
+        consumed_indirect: false,
+    };
+    let live = backward(cfg, &mut a).unwrap_or_default();
+    (live, a.consumed, a.consumed_indirect)
 }

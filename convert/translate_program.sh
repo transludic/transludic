@@ -16,6 +16,8 @@ T=${UTSUSHI:-${THESEUS:-$(dirname "$C")}}; TC=${TC:-target/release/tc}
 # Generated code isn't formatted (rustfmt is most of tc's time); RUSTFMT=1 formats it.
 FMT=--no-rustfmt; [ "${RUSTFMT:-0}" = 1 ] && FMT=
 LAYOUT=$(realpath "$1"); D=$2; P=$3; shift 3
+has_sse=0
+for arg in "$@"; do [ "$arg" = --sse ] && has_sse=1; done
 # TC_LOGS=<dir>: where tc's logs go (default out/<dir>.logs).
 LOGS=${TC_LOGS:-$T/out/$D.logs}; mkdir -p "$LOGS"
 LDIR=$(dirname "$LAYOUT")
@@ -120,21 +122,19 @@ for k in "${!stems[@]}"; do
       echo "m_$dep = { package = \"${P}_$dep\", path = \"../$dep\" }" >> "$O/Cargo.toml"
     done < "$O/deps"
   fi
-  # 64-bit code (ctx.cpu64) and imports of winapi's variables need the x64 feature of runtime
-  # (and of winapi, in the program crate). 32-bit programs build without it, which keeps
+  # 64-bit code, 32-bit SSE (--sse), and imports of winapi's variables need the x64 feature of
+  # runtime (and of winapi, in the program crate). 32-bit programs build without it, which keeps
   # runtime's and winapi's data laid out as without 64-bit support. Functions lowered to LLVM IR
-  # (TC_IR) reach the xmm registers through the runtime's tcir_xmm_off, which needs it too.
-  if grep -rqsE 'ctx\.cpu64|register_data_import' "$O/src" || grep -rqsw tcir_xmm_off "$O/ir"; then
+  # reach the xmm registers through the runtime's tcir_xmm_off, which needs it too (2699).
+  if [ "$has_sse" = 1 ] || grep -rqsE 'ctx\.cpu64|register_data_import' "$O/src" || grep -rqsw tcir_xmm_off "$O/ir"; then
     sed -i 's|^runtime = { workspace = true }$|runtime = { workspace = true, features = ["x64"] }|' "$O/Cargo.toml"
     x64=1
   fi
 done
 
-# IR mode: every function has to be IR code, and every IR file good, before any of it compiles.
-if [ "${TC_IR:-}" = all ]; then
-  python3 -I "$C/verify_ir.py" "${stems[@]/#/$T/out/$D/}" ||
-    { echo "translate_program.sh: the IR check failed (above): nothing to build"; exit 1; }
-fi
+# Every function has to be IR code, and every IR file good, before any of it compiles.
+python3 -I "$C/verify_ir.py" "${stems[@]/#/$T/out/$D/}" ||
+  { echo "translate_program.sh: the IR check failed (above): nothing to build"; exit 1; }
 
 # Lifted replacements of translated functions (runtime hooks.rs), if out/<dir>/lift exists: a
 # crate <prefix>_lift (depending on runtime) whose install() calls runtime::register_lifted.

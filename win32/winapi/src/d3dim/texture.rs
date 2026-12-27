@@ -24,13 +24,16 @@ use crate::ddraw::ddraw::{SurfIface, release_surface, surface_addref, surface_if
 /// IDirectDrawSurface7 for version 7 surfaces, IDirectDrawSurface4 for 4, else
 /// IDirectDrawSurface).
 fn outer(ctx: &mut Context, addr: u32) -> Option<u32> {
-    let (s, _) = surface_of(addr)?;
-    let want = match s.borrow().version {
-        SurfIface::V7 => SurfIface::V7,
-        SurfIface::V4 => SurfIface::V4,
-        _ => SurfIface::V1,
+    let (surf_addr, _) = surface_of(addr)?;
+    let want = {
+        let dd = crate::ddraw::lock();
+        match dd.surface(surf_addr)?.version {
+            SurfIface::V7 => SurfIface::V7,
+            SurfIface::V4 => SurfIface::V4,
+            _ => SurfIface::V1,
+        }
     };
-    surface_iface(ctx, &s, want)
+    surface_iface(ctx, surf_addr, want)
 }
 
 // provenance: wine-port dlls/ddraw/surface.c ddraw_surface7_QueryInterface (LGPL-2.1-or-later)
@@ -50,20 +53,18 @@ pub fn query(ctx: &mut Context, this: u32, version: u32, out: u32) -> u32 {
     let p = if have != 0 {
         have
     } else {
-        let made = unsafe {
-            if version == 1 {
-                new_iface(
-                    ctx,
-                    &mut *std::ptr::addr_of_mut!(IDirect3DTexture::VTABLE),
-                    IDirect3DTexture::EXPORTS,
-                )
-            } else {
-                new_iface(
-                    ctx,
-                    &mut *std::ptr::addr_of_mut!(IDirect3DTexture2::VTABLE),
-                    IDirect3DTexture2::EXPORTS,
-                )
-            }
+        let made = if version == 1 {
+            new_iface(
+                ctx,
+                std::ptr::addr_of_mut!(IDirect3DTexture::VTABLE),
+                IDirect3DTexture::EXPORTS,
+            )
+        } else {
+            new_iface(
+                ctx,
+                std::ptr::addr_of_mut!(IDirect3DTexture2::VTABLE),
+                IDirect3DTexture2::EXPORTS,
+            )
         };
         let Some(p) = made else {
             out_ptr(ctx, out, 0);
@@ -199,9 +200,10 @@ pub fn swap_handles(a: u32, b: u32) -> bool {
 /// The next level of a mipmap chain (Wine: get_sub_mimaplevel: the attached surface with
 /// DDSCAPS_MIPMAP | DDSCAPS_TEXTURE).
 fn next_level(addr: u32) -> Option<u32> {
-    let (s, _) = surface_of(addr)?;
-    let next = s.borrow().attached.clone()?;
-    let n = next.borrow();
+    let (surf_addr, _) = surface_of(addr)?;
+    let dd = crate::ddraw::lock();
+    let next = dd.surface(surf_addr)?.attached?;
+    let n = dd.surface(next)?;
     let caps = n.desc.ddsCaps.dwCaps.bits();
     (caps & (DDSCAPS_MIPMAP | DDSCAPS_TEXTURE) == (DDSCAPS_MIPMAP | DDSCAPS_TEXTURE))
         .then_some(n.addr)
@@ -226,44 +228,49 @@ pub fn load_surfaces(ctx: &mut Context, mut dst: u32, mut src: u32) -> u32 {
         return D3D_OK;
     }
     loop {
-        let (Some((ds, _)), Some((ss, _))) = (surface_of(dst), surface_of(src)) else {
+        let (Some((d_addr, _)), Some((s_addr, _))) = (surface_of(dst), surface_of(src)) else {
             return DDERR_INVALIDPARAMS;
         };
-        // DDSCAPS_ALLOCONLOAD is cleared from the destination.
+        if s_addr == d_addr {
+            return D3D_OK;
+        }
         {
-            let mut d = ds.borrow_mut();
+            let mut dd = crate::ddraw::lock();
+            // DDSCAPS_ALLOCONLOAD is cleared from the destination.
+            let Some(d) = dd.surface_mut(d_addr) else {
+                return DDERR_INVALIDPARAMS;
+            };
             let caps = d.desc.ddsCaps.dwCaps.bits() & !DDSCAPS_ALLOCONLOAD;
             d.desc.ddsCaps.dwCaps = crate::ddraw::types::DDSCAPS::from_bits_retain(caps);
-        }
-        // The palette's entries.
-        let src_pal = ss.borrow().palette.clone();
-        if let Some(sp) = src_pal {
-            let Some(dp) = ds.borrow().palette.clone() else {
-                return DDERR_NOPALETTEATTACHED;
-            };
-            if !std::rc::Rc::ptr_eq(&sp, &dp) {
-                let entries = sp.borrow().entries.clone();
-                let mut d = dp.borrow_mut();
-                for (o, e) in d.entries.iter_mut().zip(entries) {
-                    *o = e;
+            // The palette's entries.
+            let src_pal = dd.surface(s_addr).and_then(|s| s.palette);
+            let dst_pal = dd.surface(d_addr).and_then(|d| d.palette);
+            if let Some(sp) = src_pal {
+                let Some(dp) = dst_pal else {
+                    return DDERR_NOPALETTEATTACHED;
+                };
+                if sp != dp
+                    && let Some(entries) = dd.palettes.get(&sp).map(|p| p.entries.clone())
+                    && let Some(d_pal) = dd.palettes.get_mut(&dp)
+                {
+                    for (o, e) in d_pal.entries.iter_mut().zip(entries) {
+                        *o = e;
+                    }
                 }
             }
-        }
-        let (sw, sh, dw, dh) = {
-            let (s, d) = (ss.borrow(), ds.borrow());
-            (s.width, s.height, d.width, d.height)
-        };
-        if (sw, sh) != (dw, dh) {
-            return D3DERR_TEXTURE_LOAD_FAILED;
-        }
-        // The source color key, if it has one (the destination's stays otherwise).
-        {
-            let s = ss.borrow();
+            let (Some(s), Some(d)) = (dd.surface(s_addr), dd.surface(d_addr)) else {
+                return DDERR_INVALIDPARAMS;
+            };
+            if (s.width, s.height) != (d.width, d.height) {
+                return D3DERR_TEXTURE_LOAD_FAILED;
+            }
+            // The source color key, if it has one (the destination's stays otherwise).
             const DDSD_CKSRCBLT: u32 = 0x1_0000;
-            if s.desc.dwFlags.bits() & DDSD_CKSRCBLT != 0 {
-                let (key, ck) = (s.src_color_key, s.desc.ddckCKSrcBlt.clone());
-                drop(s);
-                let mut d = ds.borrow_mut();
+            let src_ck = (s.desc.dwFlags.bits() & DDSD_CKSRCBLT != 0)
+                .then(|| (s.src_color_key, s.desc.ddckCKSrcBlt.clone()));
+            if let Some((key, ck)) = src_ck
+                && let Some(d) = dd.surface_mut(d_addr)
+            {
                 d.src_color_key = key;
                 d.desc.ddckCKSrcBlt = ck;
                 let flags = d.desc.dwFlags.bits() | DDSD_CKSRCBLT;
@@ -279,10 +286,20 @@ pub fn load_surfaces(ctx: &mut Context, mut dst: u32, mut src: u32) -> u32 {
         // (ddraw::surface_pitch), so where the pitches differ the rows are copied one by one
         // (each the shorter pitch's bytes) instead, keeping them in place (issue 1457).
         let (sp, dp, s_pitch, d_pitch, rows) = {
-            let (mut s, mut d) = (ss.borrow_mut(), ds.borrow_mut());
-            let sp = s.lock(&mut ctx.memory);
-            let dp = d.lock(&mut ctx.memory);
-            (sp, dp, s.stride(), d.stride(), s.rows().min(d.rows()))
+            let mut dd = crate::ddraw::lock();
+            let (sp, s_pitch, s_rows) = {
+                let Some(s) = dd.surface_mut(s_addr) else {
+                    return DDERR_INVALIDPARAMS;
+                };
+                (s.lock(&mut ctx.memory), s.stride(), s.rows())
+            };
+            let (dp, d_pitch, d_rows) = {
+                let Some(d) = dd.surface_mut(d_addr) else {
+                    return DDERR_INVALIDPARAMS;
+                };
+                (d.lock(&mut ctx.memory), d.stride(), d.rows())
+            };
+            (sp, dp, s_pitch, d_pitch, s_rows.min(d_rows))
         };
         let copied = if s_pitch == d_pitch {
             crate::guest::bytes(&ctx.memory, sp, s_pitch.saturating_mul(rows) as usize)
@@ -485,8 +502,7 @@ pub fn texture2_of(ctx: &mut Context, addr: u32, out: u32) -> u32 {
     if hr == D3D_OK {
         // query referenced the texture's outer interface: moved to IDirectDrawSurface7.
         release_surface(ctx, o);
-        if let Some(s7) = surface_of(addr).and_then(|(s, _)| surface_iface(ctx, &s, SurfIface::V7))
-        {
+        if let Some(s7) = surface_of(addr).and_then(|(a, _)| surface_iface(ctx, a, SurfIface::V7)) {
             surface_addref(s7);
         }
     }

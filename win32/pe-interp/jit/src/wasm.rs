@@ -1648,6 +1648,11 @@ impl Fx<'_> {
             }
             Op::Spin(_) => unreachable!("wasm: spin checks are tc only"),
             Op::Barrier => unreachable!("wasm: loop barriers are tc only"),
+            Op::Stmxcsr => {
+                self.i(I::LocalGet(0));
+                self.i(I::I32Load(ma(S_MXCSR as u64, 2)));
+                self.i(I::LocalSet(lv));
+            }
             Op::Rdtsc
             | Op::RdtscHi(_)
             | Op::Bcd { .. }
@@ -1667,6 +1672,7 @@ impl Fx<'_> {
             | Op::Ldmxcsr(_)
             | Op::Fence
             | Op::Count(_)
+            | Op::Cov { .. }
             | Op::Swap { .. }
             | Op::Locked { .. }
             | Op::CmpXchg { .. }
@@ -1675,9 +1681,12 @@ impl Fx<'_> {
             | Op::PortIn(_)
             | Op::MaskMov { .. }
             | Op::RepStr { .. }
+            | Op::Dos { .. }
+            | Op::DosDue
+            | Op::SegBase(_)
             | Op::DivError { .. } => {
                 unreachable!(
-                    "wasm: rdtsc, the decimal adjusts, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, sqrtss/ps, ldmxcsr, the packed byte and word forms, maskmov, fences, atomic xchg and locked ops, port reads, rep movs and stos, divide errors, counts are tc only"
+                    "wasm: rdtsc, the decimal adjusts, rcp/rsqrt, cmppd, the x87 images, cvtps2dq, sqrtss/ps, ldmxcsr, the packed byte and word forms, maskmov, fences, atomic xchg and locked ops, port reads, rep movs and stos, divide errors, flat DOS programs' ops, counts are tc only"
                 )
             }
             Op::LoadSlot(s) => {

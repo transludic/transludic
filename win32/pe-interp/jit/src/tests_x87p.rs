@@ -84,7 +84,14 @@ fn each_muls(mut f: impl FnMut()) {
 fn setup(body: Body) -> Context {
     set_enabled(true);
     add_code_range(CODE, CODE + 0x100, true);
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), BLOCKS, &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::made(BLOCKS),
+        runtime::CodeMap::EMPTY,
+    );
     for (at, f) in [
         (CODE, body),
         (THUNK, |a: &mut CodeAssembler| a.jmp(dword_ptr(IAT))),
@@ -155,7 +162,9 @@ pub(crate) fn copy_exit(x: &BlockExit) -> BlockExit {
         flow: match x.flow {
             Flow::Next => Flow::Next,
             Flow::Jump(t) => Flow::Jump(t),
+            Flow::Fault(t) => Flow::Fault(t),
             Flow::Call(t) => Flow::Call(t),
+            Flow::Call16(t) => Flow::Call16(t),
             Flow::Ret(t) => Flow::Ret(t),
         },
         instrs: x.instrs,

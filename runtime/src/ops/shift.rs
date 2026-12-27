@@ -76,6 +76,60 @@ pub fn shrd(x: u32, y: u32, count: u8, flags: &mut impl FlagSet) -> u32 {
     result
 }
 
+/// 16-bit `SHLD r/m16, r16, imm8/CL` (Intel SDM vol. 2B SHLD).
+///
+/// The count is masked to 5 bits (`count & 31`). When 0, neither value nor flags change.
+/// For `1 <= count <= 16`, shifts `x` left by `count` filling from the top bits of `y`, setting
+/// `CF` to the last bit shifted out of `x`, `SF`/`ZF`/`PF` from the 16-bit result, and `OF` (for
+/// `count == 1`) if the sign bit changed. For `17 <= count <= 31` (undefined in the SDM), matches
+/// real Intel hardware, which rotates the 32-bit `(x << 16) | y` left by `count` (high 16 bits
+/// as the result, bit 0 as `CF`).
+#[inline(always)]
+pub fn shld16(x: u16, y: u16, count: u8, flags: &mut impl FlagSet) -> u16 {
+    let count = count & 31;
+    if count == 0 {
+        return x;
+    }
+    let wide = ((x as u32) << 16) | (y as u32);
+    let rot = wide.rotate_left(count as u32);
+    let result = (rot >> 16) as u16;
+    flags.set(Flags::CF, (rot & 1) != 0);
+    if count == 1 {
+        flags.set(Flags::OF, ((x ^ result) & 0x8000) != 0);
+    }
+    flags.set(Flags::PF, result.low_byte().count_ones() % 2 == 0);
+    flags.set(Flags::SF, (result >> 15) != 0);
+    flags.set(Flags::ZF, result == 0);
+    result
+}
+
+/// 16-bit `SHRD r/m16, r16, imm8/CL` (Intel SDM vol. 2B SHRD).
+///
+/// The count is masked to 5 bits (`count & 31`). When 0, neither value nor flags change.
+/// For `1 <= count <= 16`, shifts `x` right by `count` filling from the low bits of `y`, setting
+/// `CF` to the last bit shifted out of `x`, `SF`/`ZF`/`PF` from the 16-bit result, and `OF` (for
+/// `count == 1`) if the sign bit changed. For `17 <= count <= 31` (undefined in the SDM), matches
+/// real Intel hardware, which rotates the 32-bit `(y << 16) | x` right by `count` (low 16 bits
+/// as the result, bit 31 as `CF`).
+#[inline(always)]
+pub fn shrd16(x: u16, y: u16, count: u8, flags: &mut impl FlagSet) -> u16 {
+    let count = count & 31;
+    if count == 0 {
+        return x;
+    }
+    let wide = ((y as u32) << 16) | (x as u32);
+    let rot = wide.rotate_right(count as u32);
+    let result = rot as u16;
+    flags.set(Flags::CF, (rot >> 31) != 0);
+    if count == 1 {
+        flags.set(Flags::OF, ((x ^ result) & 0x8000) != 0);
+    }
+    flags.set(Flags::PF, result.low_byte().count_ones() % 2 == 0);
+    flags.set(Flags::SF, (result >> 15) != 0);
+    flags.set(Flags::ZF, result == 0);
+    result
+}
+
 #[inline(always)]
 pub fn shr<I: Int>(x: I, y: u8, flags: &mut impl FlagSet) -> I {
     let y = y & count_mask::<I>();
@@ -229,6 +283,56 @@ mod tests {
             0x8123_4567
         );
         assert_eq!("CF SF", flags.to_string());
+    }
+
+    #[test]
+    fn shld16_shrd16() {
+        // Count 0 and 32 leave value and flags unchanged.
+        let mut flags = Flags::CF | Flags::ZF | Flags::OF;
+        assert_eq!(super::shld16(0x1234, 0xabcd, 0, &mut flags), 0x1234);
+        assert_eq!(flags, Flags::CF | Flags::ZF | Flags::OF);
+        assert_eq!(super::shld16(0x1234, 0xabcd, 32, &mut flags), 0x1234);
+        assert_eq!(flags, Flags::CF | Flags::ZF | Flags::OF);
+        assert_eq!(super::shrd16(0x1234, 0xabcd, 0, &mut flags), 0x1234);
+        assert_eq!(flags, Flags::CF | Flags::ZF | Flags::OF);
+        assert_eq!(super::shrd16(0x1234, 0xabcd, 32, &mut flags), 0x1234);
+        assert_eq!(flags, Flags::CF | Flags::ZF | Flags::OF);
+
+        // 1-bit sign change sets OF.
+        let mut flags = Flags::default();
+        assert_eq!(super::shld16(0x4000, 0x8000, 1, &mut flags), 0x8001);
+        assert_eq!("SF OF", flags.to_string());
+
+        let mut flags = Flags::default();
+        assert_eq!(super::shrd16(0x0001, 0x0001, 1, &mut flags), 0x8000);
+        assert_eq!("CF PF SF OF", flags.to_string());
+
+        // 4-bit shift.
+        let mut flags = Flags::default();
+        assert_eq!(super::shld16(0x1234, 0xabcd, 4, &mut flags), 0x234a);
+        assert_eq!("CF", flags.to_string());
+
+        let mut flags = Flags::default();
+        assert_eq!(super::shrd16(0x1234, 0xabcd, 4, &mut flags), 0xd123);
+        assert_eq!("SF", flags.to_string());
+
+        // Count == 16 copies src; CF is last bit shifted out of dst.
+        let mut flags = Flags::default();
+        assert_eq!(super::shld16(0x1235, 0x0000, 16, &mut flags), 0x0000);
+        assert_eq!("CF PF ZF", flags.to_string());
+
+        let mut flags = Flags::default();
+        assert_eq!(super::shrd16(0x8234, 0xabcd, 16, &mut flags), 0xabcd);
+        assert_eq!("CF SF", flags.to_string());
+
+        // Count > 16 matches Intel hardware rotation of (dst:src) / (src:dst).
+        let mut flags = Flags::default();
+        assert_eq!(super::shld16(0x1234, 0xabcd, 20, &mut flags), 0xbcd1);
+        assert_eq!("PF SF", flags.to_string());
+
+        let mut flags = Flags::default();
+        assert_eq!(super::shrd16(0x1234, 0xabcd, 20, &mut flags), 0x4abc);
+        assert_eq!("CF", flags.to_string());
     }
 
     #[test]

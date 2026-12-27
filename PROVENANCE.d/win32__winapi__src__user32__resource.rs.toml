@@ -1,0 +1,12 @@
+# win32/winapi/src/user32/resource.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/user32/resource.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["is_dib_monochrome"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/user32/cursoricon.c is_dib_monochrome"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "is_dib_monochrome follow Wine (labelled, ticket 3398); the rest of the file is wine-informed or its own; is_dib_monochrome labelled as following Wine (ticket 3398)"

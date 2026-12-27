@@ -3,9 +3,10 @@ use crate::{Context, Flags, segofs};
 impl Context {
     #[inline]
     pub fn push32(&mut self, x: u32) {
-        self.cpu.regs.esp -= 4;
+        let esp = self.cpu.regs.esp.wrapping_sub(4);
         // The stack is low guest memory (memory.rs read_low): no fold.
-        self.memory.write_low::<u32>(self.cpu.regs.esp, x);
+        self.memory.write_low::<u32>(esp, x);
+        self.cpu.regs.esp = esp;
     }
 
     /// A word push in 32-bit protected-mode code (`push ax`, `pushw ds`, `pushfw`): esp drops
@@ -13,8 +14,9 @@ impl Context {
     /// SS descriptor's B bit, 32 here); push16 is the real-mode ss:sp form (issue 903).
     #[inline]
     pub fn push16_flat(&mut self, x: u16) {
-        self.cpu.regs.esp = self.cpu.regs.esp.wrapping_sub(2);
-        self.memory.write_low::<u16>(self.cpu.regs.esp, x);
+        let esp = self.cpu.regs.esp.wrapping_sub(2);
+        self.memory.write_low::<u16>(esp, x);
+        self.cpu.regs.esp = esp;
     }
 
     /// pop16 in 32-bit protected-mode code (see push16_flat).
@@ -25,13 +27,39 @@ impl Context {
         x
     }
 
+    /// Read a 16-bit word from real-mode `seg:off`, wrapping offset `0xFFFF -> 0x0000` within
+    /// the segment (E8.4).
+    #[inline]
+    pub(crate) fn read_seg16(&self, seg: u16, off: u16) -> u16 {
+        if off == 0xffff {
+            let lo = self.memory.read::<u8>(segofs(seg, 0xffff));
+            let hi = self.memory.read::<u8>(segofs(seg, 0x0000));
+            u16::from_le_bytes([lo, hi])
+        } else {
+            self.memory.read::<u16>(segofs(seg, off))
+        }
+    }
+
+    /// Write a 16-bit word to real-mode `seg:off`, wrapping offset `0xFFFF -> 0x0000` within
+    /// the segment (E8.4).
+    #[inline]
+    pub(crate) fn write_seg16(&mut self, seg: u16, off: u16, x: u16) {
+        if off == 0xffff {
+            let b = x.to_le_bytes();
+            self.memory.write::<u8>(segofs(seg, 0xffff), b[0]);
+            self.memory.write::<u8>(segofs(seg, 0x0000), b[1]);
+        } else {
+            self.memory.write::<u16>(segofs(seg, off), x);
+        }
+    }
+
     #[inline]
     pub fn push16(&mut self, x: u16) {
         // A 16-bit stack: SP wraps within the segment, ESP's high half stays (Intel SDM PUSH,
-        // StackAddrSize 16).
-        self.cpu.regs.set_sp(self.cpu.regs.get_sp().wrapping_sub(2));
-        self.memory
-            .write::<u16>(segofs(self.cpu.regs.ss, self.cpu.regs.get_sp()), x);
+        // StackAddrSize 16). Write memory before committing SP for fault atomicity (E8.1).
+        let sp = self.cpu.regs.get_sp().wrapping_sub(2);
+        self.write_seg16(self.cpu.regs.ss, sp, x);
+        self.cpu.regs.set_sp(sp);
     }
 
     /// cpuid, describing a Pentium II-class CPU with FPU, TSC and MMX (no SSE, no
@@ -90,8 +118,9 @@ impl Context {
     #[cfg(feature = "x64")]
     #[inline]
     pub fn push64(&mut self, x: u64) {
-        self.cpu64.regs.rsp = self.cpu64.regs.rsp.wrapping_sub(8);
-        self.memory.write::<u64>(self.cpu64.regs.rsp as u32, x);
+        let rsp = self.cpu64.regs.rsp.wrapping_sub(8);
+        self.memory.write::<u64>(rsp as u32, x);
+        self.cpu64.regs.rsp = rsp;
     }
 
     #[cfg(feature = "x64")]
@@ -105,42 +134,44 @@ impl Context {
     #[inline]
     pub fn pop32(&mut self) -> u32 {
         let x = self.memory.read_low::<u32>(self.cpu.regs.esp);
-        self.cpu.regs.esp += 4;
+        self.cpu.regs.esp = self.cpu.regs.esp.wrapping_add(4);
         x
     }
 
     #[inline]
     pub fn pop16(&mut self) -> u16 {
-        let x = self
-            .memory
-            .read::<u16>(segofs(self.cpu.regs.ss, self.cpu.regs.get_sp()));
-        self.cpu.regs.set_sp(self.cpu.regs.get_sp().wrapping_add(2));
+        let sp = self.cpu.regs.get_sp();
+        let x = self.read_seg16(self.cpu.regs.ss, sp);
+        self.cpu.regs.set_sp(sp.wrapping_add(2));
         x
     }
 
     #[inline]
     pub fn pushad(&mut self) {
-        let esp = self.cpu.regs.esp;
-        self.push32(self.cpu.regs.eax);
-        self.push32(self.cpu.regs.ecx);
-        self.push32(self.cpu.regs.edx);
-        self.push32(self.cpu.regs.ebx);
-        self.push32(esp);
-        self.push32(self.cpu.regs.ebp);
-        self.push32(self.cpu.regs.esi);
-        self.push32(self.cpu.regs.edi);
+        let r = &self.cpu.regs;
+        let dwords = [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi];
+        let esp = r.esp.wrapping_sub(32);
+        for (k, v) in dwords.into_iter().enumerate() {
+            self.memory
+                .write_low::<u32>(esp.wrapping_add(28 - 4 * k as u32), v);
+        }
+        self.cpu.regs.esp = esp;
     }
 
     #[inline]
     pub fn popad(&mut self) {
-        self.cpu.regs.edi = self.pop32();
-        self.cpu.regs.esi = self.pop32();
-        self.cpu.regs.ebp = self.pop32();
-        self.pop32();
-        self.cpu.regs.ebx = self.pop32();
-        self.cpu.regs.edx = self.pop32();
-        self.cpu.regs.ecx = self.pop32();
-        self.cpu.regs.eax = self.pop32();
+        let esp = self.cpu.regs.esp;
+        let d = |k: u32| self.memory.read_low::<u32>(esp.wrapping_add(4 * k));
+        let dwords = [d(0), d(1), d(2), d(3), d(4), d(5), d(6), d(7)];
+        let r = &mut self.cpu.regs;
+        r.edi = dwords[0];
+        r.esi = dwords[1];
+        r.ebp = dwords[2];
+        r.ebx = dwords[4];
+        r.edx = dwords[5];
+        r.ecx = dwords[6];
+        r.eax = dwords[7];
+        r.esp = esp.wrapping_add(32);
     }
 
     /// pusha with a 16-bit operand size (`pushaw`) in 32-bit code: ax, cx, dx, bx, the
@@ -177,29 +208,29 @@ impl Context {
     pub fn pusha16(&mut self) {
         let r = &self.cpu.regs;
         let words = [r.eax, r.ecx, r.edx, r.ebx, r.esp, r.ebp, r.esi, r.edi].map(|v| v as u16);
-        for w in words {
-            self.push16(w);
+        let ss = r.ss;
+        let sp = r.get_sp().wrapping_sub(16);
+        for (k, w) in words.into_iter().enumerate() {
+            self.write_seg16(ss, sp.wrapping_add(14 - 2 * k as u16), w);
         }
+        self.cpu.regs.set_sp(sp);
     }
 
     /// popa in 16-bit (real-mode) code.
     pub fn popa16(&mut self) {
-        let di = self.pop16();
-        let si = self.pop16();
-        let bp = self.pop16();
-        self.pop16();
-        let bx = self.pop16();
-        let dx = self.pop16();
-        let cx = self.pop16();
-        let ax = self.pop16();
+        let ss = self.cpu.regs.ss;
+        let sp = self.cpu.regs.get_sp();
+        let w = |k: u16| self.read_seg16(ss, sp.wrapping_add(2 * k));
+        let words = [w(0), w(1), w(2), w(3), w(4), w(5), w(6), w(7)];
         let r = &mut self.cpu.regs;
-        r.set_di(di);
-        r.set_si(si);
-        r.set_bp(bp);
-        r.set_bx(bx);
-        r.set_dx(dx);
-        r.set_cx(cx);
-        r.set_ax(ax);
+        r.set_di(words[0]);
+        r.set_si(words[1]);
+        r.set_bp(words[2]);
+        r.set_bx(words[4]);
+        r.set_dx(words[5]);
+        r.set_cx(words[6]);
+        r.set_ax(words[7]);
+        r.set_sp(sp.wrapping_add(16));
     }
 
     /// `enter size, level` in 32-bit code (Intel SDM vol. 2A ENTER, operand and stack size
@@ -208,26 +239,66 @@ impl Context {
     #[inline]
     pub fn enter(&mut self, bytes: u16, nesting: u8) {
         let level = nesting % 32;
-        self.push32(self.cpu.regs.ebp);
-        let frame = self.cpu.regs.esp;
+        let mut sp = self.cpu.regs.esp.wrapping_sub(4);
+        self.memory.write_low::<u32>(sp, self.cpu.regs.ebp);
+        let frame = sp;
         if level > 0 {
             // irops: the nesting levels.
             let mut bp = self.cpu.regs.ebp;
             for _ in 1..level {
                 bp = bp.wrapping_sub(4);
                 let v = self.memory.read::<u32>(bp);
-                self.push32(v);
+                sp = sp.wrapping_sub(4);
+                self.memory.write_low::<u32>(sp, v);
             }
-            self.push32(frame);
+            sp = sp.wrapping_sub(4);
+            self.memory.write_low::<u32>(sp, frame);
         }
         self.cpu.regs.ebp = frame;
-        self.cpu.regs.esp = self.cpu.regs.esp.wrapping_sub(bytes as u32);
+        self.cpu.regs.esp = sp.wrapping_sub(bytes as u32);
     }
 
     #[inline]
     pub fn leave(self: &mut Context) {
-        self.cpu.regs.esp = self.cpu.regs.ebp;
-        self.cpu.regs.ebp = self.pop32();
+        let ebp = self.cpu.regs.ebp;
+        let old_ebp = self.memory.read_low::<u32>(ebp);
+        self.cpu.regs.esp = ebp.wrapping_add(4);
+        self.cpu.regs.ebp = old_ebp;
+    }
+
+    /// `enter size, level` with a 16-bit operand size (`66 C8`) in 32-bit code (Intel SDM vol.
+    /// 2A ENTER, OperandSize = 16, StackAddrSize = 32): BP pushed as a word on flat ESP,
+    /// enclosing frame pointers copied as words from `[EBP - 2*k]`, BP updated keeping EBP's
+    /// upper 16 bits, and ESP decremented by `bytes`.
+    pub fn enter16_flat(&mut self, bytes: u16, nesting: u8) {
+        let level = nesting % 32;
+        let mut sp = self.cpu.regs.esp.wrapping_sub(2);
+        self.memory.write_low::<u16>(sp, self.cpu.regs.get_bp());
+        let frame = sp;
+        if level > 0 {
+            let mut bp = self.cpu.regs.ebp;
+            for _ in 1..level {
+                bp = bp.wrapping_sub(2);
+                let v = self.memory.read::<u16>(bp);
+                sp = sp.wrapping_sub(2);
+                self.memory.write_low::<u16>(sp, v);
+            }
+            sp = sp.wrapping_sub(2);
+            self.memory.write_low::<u16>(sp, frame as u16);
+        }
+        self.cpu.regs.set_bp(frame as u16);
+        self.cpu.regs.esp = sp.wrapping_sub(bytes as u32);
+    }
+
+    /// `leave` with a 16-bit operand size (`66 C9`) in 32-bit code (Intel SDM vol. 2A LEAVE,
+    /// OperandSize = 16, StackAddrSize = 32): ESP = EBP, then BP popped as a word keeping EBP's
+    /// upper 16 bits.
+    #[inline]
+    pub fn leave16_flat(&mut self) {
+        let ebp = self.cpu.regs.ebp;
+        let bp = self.memory.read_low::<u16>(ebp);
+        self.cpu.regs.esp = ebp.wrapping_add(2);
+        self.cpu.regs.set_bp(bp);
     }
 
     /// `enter size, level` in 16-bit (real-mode) code: operand and stack size 16, so BP is
@@ -236,30 +307,34 @@ impl Context {
     /// enclosing frame pointers from SS:BP down, then pushes the new frame's.
     pub fn enter16(&mut self, size: u16, level: u8) {
         let level = level % 32;
-        self.push16(self.cpu.regs.get_bp());
-        let frame = self.cpu.regs.get_sp();
+        let ss = self.cpu.regs.ss;
+        let mut sp = self.cpu.regs.get_sp().wrapping_sub(2);
+        let old_bp = self.cpu.regs.get_bp();
+        self.write_seg16(ss, sp, old_bp);
+        let frame = sp;
         if level > 0 {
-            let mut bp = self.cpu.regs.get_bp();
+            let mut bp = old_bp;
             for _ in 1..level {
                 bp = bp.wrapping_sub(2);
-                let v = self.memory.read::<u16>(segofs(self.cpu.regs.ss, bp));
-                self.push16(v);
+                let v = self.read_seg16(ss, bp);
+                sp = sp.wrapping_sub(2);
+                self.write_seg16(ss, sp, v);
             }
-            self.push16(frame);
+            sp = sp.wrapping_sub(2);
+            self.write_seg16(ss, sp, frame);
         }
         self.cpu.regs.set_bp(frame);
-        self.cpu
-            .regs
-            .set_sp(self.cpu.regs.get_sp().wrapping_sub(size));
+        self.cpu.regs.set_sp(sp.wrapping_sub(size));
     }
 
     /// `leave` in 16-bit (real-mode) code: SP = BP, then BP popped as a word from SS:SP
     /// (Intel SDM LEAVE, stack and operand size 16).
     #[inline]
     pub fn leave16(&mut self) {
-        self.cpu.regs.set_sp(self.cpu.regs.get_bp());
-        let bp = self.pop16();
-        self.cpu.regs.set_bp(bp);
+        let bp = self.cpu.regs.get_bp();
+        let old_bp = self.read_seg16(self.cpu.regs.ss, bp);
+        self.cpu.regs.set_sp(bp.wrapping_add(2));
+        self.cpu.regs.set_bp(old_bp);
     }
 
     #[inline]
@@ -328,13 +403,26 @@ impl Context {
 
     #[inline]
     pub fn xlat(&mut self, segment: u16) {
-        let offset = if self.cpu.real_mode {
-            self.cpu.regs.get_bx() as u32
+        let addr16 = self.cpu.real_mode;
+        let base = if addr16 {
+            segofs(segment, 0)
         } else {
-            self.cpu.regs.ebx
+            crate::dos::seg_base_of(segment)
         };
-        let offset = offset.wrapping_add(self.cpu.regs.get_al() as u32);
-        let value = self.memory.read::<u8>(self.addr(segment, offset));
+        self.xlat_base(base, addr16);
+    }
+
+    /// `xlatb` with an explicit segment base (protected-mode `fs_base` / `seg-bases`, or
+    /// real-mode `seg << 4`) and address-size flag (`addr16`: `[bx + al]` wraps at 16 bits).
+    #[inline]
+    pub fn xlat_base(&mut self, base: u32, addr16: bool) {
+        let al = self.cpu.regs.get_al() as u32;
+        let offset = if addr16 {
+            (self.cpu.regs.get_bx() as u32).wrapping_add(al) & 0xffff
+        } else {
+            self.cpu.regs.ebx.wrapping_add(al)
+        };
+        let value = self.memory.read::<u8>(base.wrapping_add(offset));
         self.cpu.regs.set_al(value);
     }
 }
@@ -342,8 +430,9 @@ impl Context {
 /// push32 on a function-local copy of the registers (tc --functions).
 #[inline(always)]
 pub fn push32(regs: &mut crate::Regs, memory: &mut crate::Memory, x: u32) {
-    regs.esp = regs.esp.wrapping_sub(4);
-    memory.write_low::<u32>(regs.esp, x);
+    let esp = regs.esp.wrapping_sub(4);
+    memory.write_low::<u32>(esp, x);
+    regs.esp = esp;
 }
 
 /// pop32 on a function-local copy of the registers (tc --functions).
@@ -357,8 +446,9 @@ pub fn pop32(regs: &mut crate::Regs, memory: &crate::Memory) -> u32 {
 /// push64 on a function-local copy of the registers (tc --functions, 64-bit code).
 #[inline(always)]
 pub fn push64(regs: &mut crate::Regs64, memory: &mut crate::Memory, x: u64) {
-    regs.rsp = regs.rsp.wrapping_sub(8);
-    memory.write::<u64>(regs.rsp as u32, x);
+    let rsp = regs.rsp.wrapping_sub(8);
+    memory.write::<u64>(rsp as u32, x);
+    regs.rsp = rsp;
 }
 
 /// pop64 on a function-local copy of the registers (tc --functions, 64-bit code).

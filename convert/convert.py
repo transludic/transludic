@@ -144,8 +144,7 @@ def load_recipe(arg):
 
 # tc settings and flags a recipe may give (anything else is refused: a recipe is data, and must not
 # reach the environment of the tools it runs, e.g. LD_PRELOAD or BASH_ENV, or tc's output paths).
-# TC_IR=all: every function through LLVM IR; the stage translate fails if tc left one as Rust text.
-TC_ENV = {"TC_HOOK": r"0x[0-9a-fA-F]+(,0x[0-9a-fA-F]+)*", "TC_FOLD_LOW": r"[01]", "TC_IR": r"all"}
+TC_ENV = {"TC_HOOK": r"0x[0-9a-fA-F]+(,0x[0-9a-fA-F]+)*", "TC_FOLD_LOW": r"[01]"}
 TC_FLAGS = {"--functions", "--scan-memory", "--scan-immediates", "--force-entries", "--sse", "--no-rustfmt"}
 
 
@@ -244,11 +243,11 @@ def stage_check(r, work):
         comps = tool_version(["rustup", "+nightly", "component", "list", "--installed"]) or ""
         if "rust-src" not in comps:
             problems.append("rust-src for nightly: rustup component add rust-src --toolchain nightly")
+        if "llvm-tools" not in comps and not os.environ.get("TCIR_LLVM_BIN"):
+            problems.append("llvm-tools for nightly: rustup component add llvm-tools --toolchain nightly")
         targets = tool_version(["rustup", "+nightly", "target", "list", "--installed"]) or ""
         if "wasm32-unknown-unknown" not in targets:
             problems.append("the wasm target: rustup target add wasm32-unknown-unknown --toolchain nightly")
-        if r["translate"].get("env", {}).get("TC_IR") and not os.environ.get("TCIR_LLVM_BIN") and "llvm-tools" not in comps:
-            problems.append("LLVM's tools, for translate.env TC_IR: rustup component add llvm-tools --toolchain nightly")
     want = lock_version("wasm-bindgen")
     have = tool_version(["wasm-bindgen", "--version"])
     if not have or (want and have.split()[-1] != want):
@@ -473,6 +472,10 @@ def tc_binary():
 # ---------------------------------------------------------------------------------------------
 # translate
 
+# What a recipe is translated for: the wasm stage, build-wasm.sh, is the only thing built from it.
+TARGET = ["--target", "wasm"]
+
+
 def workspace_manifest(out_rel, members, packages):
     """A workspace of the program's own at out/<id>/Cargo.toml: the root manifest's
     [workspace.dependencies] with paths made relative to it, and its profiles."""
@@ -525,33 +528,8 @@ def recipe_tc_env(r):
     return env | {k: str(v) for k, v in r["translate"].get("env", {}).items() if k in TC_ENV}
 
 
-def ask_tc_for_ir(r, work, tc):
-    """A recipe that asks for IR code (translate.env TC_IR): tc says now, before the gate and the
-    translation, if it can't make any of a module with the recipe's settings (tc --can-ir)."""
-    env = recipe_tc_env(r)
-    if "TC_IR" not in env:
-        return
-    flags = r["translate"].get("flags", [])
-    if r["platform"] == "dos":
-        modules = [safe_join(tree_root(r, work), r["translate"]["exe"])]
-    else:  # (translate_program.sh always translates whole functions)
-        flags = flags + ["--functions"] * ("--functions" not in flags)
-        with open(layout_for(r, work)) as f:
-            lines = [line.split("#")[0].split() for line in f]
-        modules = [os.path.join(work, w[0]) for w in lines if w and w[0] not in LAYOUT_WORDS]
-    for m in modules:
-        p = subprocess.run([tc, "--exe", str(m), "--out", os.devnull, "--can-ir", *flags],
-                           cwd=REPO, env=env, capture_output=True, text=True, errors="replace")
-        if p.returncode:
-            # (tc's log lines come first; its error is the line with "error: ")
-            lines = (p.stderr.strip() or p.stdout.strip() or "no message").splitlines()
-            why = next((x.split("error: ", 1)[1] for x in lines if "error: " in x), lines[-1])
-            die(f"translate.env TC_IR: tc can't make IR code of {os.path.basename(str(m))} with this recipe's settings: {why}")
-
-
 def stage_translate(r, work):
     tc = tc_binary()
-    ask_tc_for_ir(r, work, tc)
     # Never translate without a passing gate for these inputs (running it here if needed).
     if not gate_passed(r, work):
         stage_gate(r, work)
@@ -575,20 +553,22 @@ def stage_translate(r, work):
             entries = ["--entry-points-file", ef]
         crate = f"{prefix}_exe"
         log = os.path.join(work, "tc.log")
-        print(f"$ tc --exe {t['exe']} --out {out_rel}/exe {' '.join(t.get('flags', []))} (log: {log})", flush=True)
+        flags = TARGET + t.get("flags", [])
+        print(f"$ tc --exe {t['exe']} --out {out_rel}/exe {' '.join(flags)} (log: {log})", flush=True)
         with open(log, "w") as f:
             rc = subprocess.run([tc, "--exe", exe, "--out", os.path.join(out_rel, "exe"), "--no-rustfmt"]
-                                + t.get("flags", []) + entries, cwd=REPO, env=tc_env, stdout=f, stderr=subprocess.STDOUT).returncode
+                                + flags + entries, cwd=REPO, env=tc_env, stdout=f, stderr=subprocess.STDOUT).returncode
         if rc != 0:
             die(f"tc failed (exit {rc}): see {log}")
         for line in open(log):
             if re.search(r"LE:|functions:|coverage:", line):
                 print("  " + re.sub(r"^INFO\s+\S+\s+", "", line.rstrip()))
-        if tc_env.get("TC_IR") == "all":  # (translate_program.sh does this for a Windows program)
-            run([sys.executable, "-I", os.path.join(CONVERT, "verify_ir.py"), os.path.join(out, "exe")])
+        # (translate_program.sh does this for a Windows program)
+        run([sys.executable, "-I", os.path.join(CONVERT, "verify_ir.py"), os.path.join(out, "exe")])
+        rt_dep = 'runtime = { workspace = true, features = ["x64"] }' if "--sse" in flags else "runtime = { workspace = true }"
         write(os.path.join(out, "exe", "Cargo.toml"),
               f'[package]\nname = "{crate}"\nversion = "0.1.0"\nedition = "2024"\n\n[lib]\ncrate-type = ["rlib"]\n\n'
-              "[dependencies]\nruntime = { workspace = true }\n")
+              f"[dependencies]\n{rt_dep}\n")
         write(os.path.join(out, "exe", "src", "lib.rs"), "mod generated;\npub use generated::EXEDATA;\n")
         cpath = "C:\\\\" + "\\\\".join(rel_parts(r["tree"].get("root", ""), "tree.root", allow_empty=True) + rel_parts(t["exe"], "translate.exe"))
         title = json.dumps(t.get("window_title", r.get("title", prefix)))
@@ -596,7 +576,7 @@ def stage_translate(r, work):
               f'[package]\nname = "{prog}"\nversion = "0.1.0"\nedition = "2024"\n\n'
               '[lib]\ncrate-type = ["cdylib", "rlib"]\n\n'
               f'[[bin]]\nname = "{prog}"\npath = "src/main.rs"\n\n'
-              "[dependencies]\ndos = { workspace = true }\nhost = { workspace = true }\nruntime = { workspace = true }\n"
+              f"[dependencies]\ndos = {{ workspace = true }}\nhost = {{ workspace = true }}\n{rt_dep}\n"
               f'{crate} = {{ path = "../exe" }}\n\n'
               "[target.'cfg(target_family = \"wasm\")'.dependencies]\nwasm-bindgen = { workspace = true }\n\n"
               "[features]\nwasm_worker = ['host/wasm_worker']\n")
@@ -610,7 +590,7 @@ def stage_translate(r, work):
     else:
         layout = layout_for(r, work)
         env = dict(tc_env, OWN_WORKSPACE="1", TC=tc, TC_LOGS=work, HAVE=os.path.join(work, "winapi_have.txt"))
-        run(["bash", os.path.join(CONVERT, "translate_program.sh"), layout, r["id"], prefix] + t.get("flags", []), env=env)
+        run(["bash", os.path.join(CONVERT, "translate_program.sh"), layout, r["id"], prefix] + TARGET + t.get("flags", []), env=env)
     # The gate verdict this translation was made under (wasm checks it).
     write(os.path.join(out, GATE_STAMP), gate_inputs(r, work) + "\n")
     print(f"program crate: {out_rel}/prog ({prog})")

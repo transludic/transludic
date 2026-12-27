@@ -38,14 +38,38 @@ use iced_x86::{FlowControl, Mnemonic, OpKind};
 
 use crate::{Block, BlockType};
 
-/// TC_COVERAGE=1 (anything but 0).
-pub fn on() -> bool {
-    std::env::var_os("TC_COVERAGE").is_some_and(|v| v != "0")
+/// Coverage mode selected by `TC_COVERAGE`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Mode {
+    #[default]
+    Off,
+    Flags,
+    Counts,
 }
 
-/// TC_COVERAGE=counts: hit counts rather than a flag.
-fn counts() -> bool {
-    std::env::var_os("TC_COVERAGE").is_some_and(|v| v == "counts")
+impl Mode {
+    pub fn is_on(self) -> bool {
+        !matches!(self, Mode::Off)
+    }
+
+    pub fn is_counts(self) -> bool {
+        matches!(self, Mode::Counts)
+    }
+}
+
+/// Read `TC_COVERAGE`: unset or `0` -> Off; `counts` -> Counts; anything else -> Flags.
+pub fn mode() -> Mode {
+    match std::env::var_os("TC_COVERAGE") {
+        None => Mode::Off,
+        Some(v) if v == "0" => Mode::Off,
+        Some(v) if v == "counts" => Mode::Counts,
+        Some(_) => Mode::Flags,
+    }
+}
+
+/// Linker symbol name for a module's coverage byte array (unique per module hash).
+pub fn symbol(hash: u64) -> String {
+    format!("tcir_cov_{hash:016x}")
 }
 
 /// A module's coverage plan: block address -> byte index, and the blocks whose code panics.
@@ -58,13 +82,17 @@ pub struct Coverage {
 }
 
 impl Coverage {
-    pub fn new(blocks: impl Iterator<Item = u32>, code: &HashMap<u32, Block>) -> Self {
+    pub fn with_counts(
+        blocks: impl Iterator<Item = u32>,
+        code: &HashMap<u32, Block>,
+        counts: bool,
+    ) -> Self {
         let index: HashMap<u32, u32> = blocks.enumerate().map(|(i, a)| (a, i as u32)).collect();
         let sizes = index
             .keys()
             .map(|&a| {
                 let n = match code.get(&a).map(|b| &b.ty) {
-                    Some(BlockType::Instrs(instrs)) => instrs.len() as u32,
+                    Some(BlockType::Instrs(instrs)) => instrs.len().max(1) as u32,
                     _ => 1,
                 };
                 (a, n)
@@ -74,21 +102,47 @@ impl Coverage {
             index,
             gaps: BTreeSet::new(),
             sizes,
-            counts: counts(),
+            counts,
         }
     }
 
-    /// The statement that marks block `addr` as run. Counts builds also charge the block's
-    /// instruction count to the runtime's budget (so splitting a block, as a new entry does,
-    /// leaves the budget's run the same).
-    pub fn mark(&self, addr: u32) -> String {
-        let Some(i) = self.index.get(&addr) else {
-            panic!("coverage: block {addr:#x} has no index");
-        };
-        if self.counts {
-            format!("cv({i}, {});", self.sizes[&addr])
-        } else {
-            format!("cv({i});")
+    pub fn is_counts(&self) -> bool {
+        self.counts
+    }
+
+    /// Block entry -> `(index, tick)` map for IR lowering (`tick == 0` for `TC_COVERAGE=1`,
+    /// block instruction count for `TC_COVERAGE=counts`).
+    pub fn ir_map(&self, blocks: &BTreeSet<u32>) -> HashMap<u32, (u32, u32)> {
+        blocks
+            .iter()
+            .map(|&addr| {
+                let &i = self
+                    .index
+                    .get(&addr)
+                    .unwrap_or_else(|| panic!("coverage: block {addr:#x} has no index"));
+                let tick = if self.counts { self.sizes[&addr] } else { 0 };
+                (addr, (i, tick))
+            })
+            .collect()
+    }
+
+    /// Mark each block in `func_blocks` whose instructions include any address in `gap_addrs`.
+    pub fn mark_gaps(
+        &mut self,
+        func_blocks: &BTreeSet<u32>,
+        code: &HashMap<u32, Block>,
+        gap_addrs: impl IntoIterator<Item = u32>,
+    ) {
+        let addrs: Vec<u32> = gap_addrs.into_iter().collect();
+        if addrs.is_empty() {
+            return;
+        }
+        for &b in func_blocks {
+            if let Some(BlockType::Instrs(instrs)) = code.get(&b).map(|blk| &blk.ty)
+                && instrs.iter().any(|i| addrs.contains(&i.ip.to_addr()))
+            {
+                self.gaps.insert(b);
+            }
         }
     }
 }
@@ -108,8 +162,8 @@ pub fn hash(name: &str, blocks: &[u32]) -> u64 {
 }
 
 /// The array, the per-block store and the registration `init` calls (cov_register).
-pub fn statics(name: &str, base: u32, hash: u64, n: usize) -> String {
-    let (args, store) = if counts() {
+pub fn statics_for(name: &str, base: u32, hash: u64, n: usize, counts: bool) -> String {
+    let (args, store) = if counts {
         (
             "i: usize, n: i64",
             "let p = (&raw mut COV).cast::<u8>().add(i); *p = (*p).saturating_add(1); runtime::cov_tick(n);",
@@ -117,10 +171,17 @@ pub fn statics(name: &str, base: u32, hash: u64, n: usize) -> String {
     } else {
         ("i: usize", "*(&raw mut COV).cast::<u8>().add(i) = 1;")
     };
+    let sym = symbol(hash);
+    let export = if n > 0 {
+        format!("#[unsafe(export_name = {sym:?})]\n")
+    } else {
+        String::new()
+    };
     format!(
         "/// tc TC_COVERAGE: one byte per translated block, set or counted when it runs
 /// (codegen/coverage.rs).
-pub(crate) static mut COV: [u8; {n}] = [0; {n}];
+{export}pub(crate) static mut COV: [u8; {n}] = [0; {n}];
+#[allow(dead_code)]
 #[inline(always)]
 pub(crate) fn cv({args}) {{ unsafe {{ {store} }} }}
 fn cov_register() {{ runtime::coverage_register({name:?}, {base:#x}, {hash:#x}, (&raw mut COV).cast::<u8>(), {n}); }}

@@ -71,9 +71,13 @@ fn init(regs: &mut runtime::Regs, memory: &mut runtime::Memory, mappings: &mut r
     let bytes = include_bytes!("../data/00415000.raw").as_slice();
     let out = &mut memory.bytes[0x415000..][..bytes.len()];
     out.copy_from_slice(bytes);
-    winapi::kernel32::register_export("user32", "MessageBoxA", 0xfafbfc08);
-    winapi::kernel32::register_export("user32", "GetActiveWindow", 0xfafbfc09);
-    winapi::kernel32::register_export("user32", "GetLastActivePopup", 0xfafbfc0a);
+const EXPORTS_0: winapi::kernel32::ModuleExports = winapi::module_exports!("user32", [
+("GetActiveWindow", 0xfafbfc09),
+("GetLastActivePopup", 0xfafbfc0a),
+("MessageBoxA", 0xfafbfc08),
+]);
+static EXPORTS: &[winapi::kernel32::ModuleExports] = &[EXPORTS_0];
+winapi::kernel32::add_exports(EXPORTS);
 }
 
 pub fn x401000(ctx: &mut Context) -> Cont {
@@ -1886,103 +1890,19 @@ pub fn x401790(ctx: &mut Context) -> Cont {
     ctx.ret32(4)
 }
 
-const BLOCKS: [(u32, ContFn); 89] = [
-    (0x401000, x401000),
-    (0x401038, x401038),
-    (0x40103a, x40103a),
-    (0x401052, x401052),
-    (0x401054, x401054),
-    (0x401060, x401060),
-    (0x401085, x401085),
-    (0x401090, x401090),
-    (0x4010a1, x4010a1),
-    (0x4010b0, x4010b0),
-    (0x4010c5, x4010c5),
-    (0x4010ce, x4010ce),
-    (0x4010e9, x4010e9),
-    (0x4010ed, x4010ed),
-    (0x401102, x401102),
-    (0x401107, x401107),
-    (0x401110, x401110),
-    (0x40111e, x40111e),
-    (0x401140, x401140),
-    (0x40114a, x40114a),
-    (0x401153, x401153),
-    (0x401163, x401163),
-    (0x40116c, x40116c),
-    (0x40117c, x40117c),
-    (0x401189, x401189),
-    (0x401194, x401194),
-    (0x4011c0, x4011c0),
-    (0x4011c5, x4011c5),
-    (0x4011c8, x4011c8),
-    (0x4011f1, x4011f1),
-    (0x4011fc, x4011fc),
-    (0x40123a, x40123a),
-    (0x40124a, x40124a),
-    (0x401255, x401255),
-    (0x401290, x401290),
-    (0x4012a0, x4012a0),
-    (0x4012d8, x4012d8),
-    (0x4012e1, x4012e1),
-    (0x40130b, x40130b),
-    (0x401316, x401316),
-    (0x401354, x401354),
-    (0x401364, x401364),
-    (0x40136f, x40136f),
-    (0x4013b0, x4013b0),
-    (0x4013c4, x4013c4),
-    (0x401435, x401435),
-    (0x401440, x401440),
-    (0x40146d, x40146d),
-    (0x401478, x401478),
-    (0x4014b2, x4014b2),
-    (0x4014c2, x4014c2),
-    (0x4014cd, x4014cd),
-    (0x401500, x401500),
-    (0x401525, x401525),
-    (0x401530, x401530),
-    (0x40155b, x40155b),
-    (0x401566, x401566),
-    (0x4015a4, x4015a4),
-    (0x4015b0, x4015b0),
-    (0x4015c1, x4015c1),
-    (0x4015ca, x4015ca),
-    (0x4015db, x4015db),
-    (0x4015e4, x4015e4),
-    (0x4015eb, x4015eb),
-    (0x401600, x401600),
-    (0x401612, x401612),
-    (0x40163c, x40163c),
-    (0x401640, x401640),
-    (0x401720, x401720),
-    (0x40172a, x40172a),
-    (0x401733, x401733),
-    (0x401743, x401743),
-    (0x40174c, x40174c),
-    (0x40175c, x40175c),
-    (0x401770, x401770),
-    (0x401780, x401780),
-    (0x401790, x401790),
-    (0xfafbfc00, kernel32::CloseHandle_stdcall),
-    (0xfafbfc01, kernel32::CreateFileA_stdcall),
-    (0xfafbfc02, kernel32::ExitProcess_stdcall),
-    (0xfafbfc03, kernel32::GetStdHandle_stdcall),
-    (0xfafbfc04, kernel32::QueryPerformanceCounter_stdcall),
-    (0xfafbfc05, kernel32::QueryPerformanceFrequency_stdcall),
-    (0xfafbfc06, kernel32::WriteFile_stdcall),
-    (0xfafbfc07, user32::wsprintfA_stdcall),
-    (0xfafbfc08, user32::MessageBoxA_stdcall),
-    (0xfafbfc09, user32::GetActiveWindow_stdcall),
-    (0xfafbfc0a, user32::GetLastActivePopup_stdcall),
-    (runtime::RETURN_FROM_X86_ADDR32, Context::return_from_x86),
-];
+const BLOCKS: runtime::CodeMap<ContFn> = {
+static FNS: [ContFn; 88] = [x401000, x401038, x40103a, x401052, x401054, x401060, x401085, x401090, x4010a1, x4010b0, x4010c5, x4010ce, x4010e9, x4010ed, x401102, x401107, x401110, x40111e, x401140, x40114a, x401153, x401163, x40116c, x40117c, x401189, x401194, x4011c0, x4011c5, x4011c8, x4011f1, x4011fc, x40123a, x40124a, x401255, x401290, x4012a0, x4012d8, x4012e1, x40130b, x401316, x401354, x401364, x40136f, x4013b0, x4013c4, x401435, x401440, x40146d, x401478, x4014b2, x4014c2, x4014cd, x401500, x401525, x401530, x40155b, x401566, x4015a4, x4015b0, x4015c1, x4015ca, x4015db, x4015e4, x4015eb, x401600, x401612, x40163c, x401640, x401720, x40172a, x401733, x401743, x40174c, x40175c, x401770, x401780, x401790, kernel32::CloseHandle_stdcall, kernel32::CreateFileA_stdcall, kernel32::ExitProcess_stdcall, kernel32::GetStdHandle_stdcall, kernel32::QueryPerformanceCounter_stdcall, kernel32::QueryPerformanceFrequency_stdcall, kernel32::WriteFile_stdcall, user32::wsprintfA_stdcall, user32::MessageBoxA_stdcall, user32::GetActiveWindow_stdcall, user32::GetLastActivePopup_stdcall];
+runtime::CodeMap(&[
+runtime::CodeTable { first: 0x4010, starts: &[0,14,31,38,45,52,64,68,77], rows: &[0x0,0x138,0x23a,0x352,0x454,0x560,0x685,0x790,0x8a1,0x9b0,0xac5,0xbce,0xce9,0xded,0xe02,0xf07,0x1010,0x111e,0x1240,0x134a,0x1453,0x1563,0x166c,0x177c,0x1889,0x1994,0x1ac0,0x1bc5,0x1cc8,0x1df1,0x1efc,0x1f3a,0x204a,0x2155,0x2290,0x23a0,0x24d8,0x25e1,0x260b,0x2716,0x2854,0x2964,0x2a6f,0x2bb0,0x2cc4,0x2d35,0x2e40,0x2f6d,0x3078,0x31b2,0x32c2,0x33cd,0x3400,0x3525,0x3630,0x375b,0x3866,0x39a4,0x3ab0,0x3bc1,0x3cca,0x3ddb,0x3ee4,0x3feb,0x4000,0x4112,0x423c,0x4340,0x4420,0x452a,0x4633,0x4743,0x484c,0x495c,0x4a70,0x4b80,0x4c90,], fns: &FNS, ir: None },
+runtime::CodeTable { first: 0xfafbfc, starts: &[0,11], rows: &[0x4d00,0x4e01,0x4f02,0x5003,0x5104,0x5205,0x5306,0x5407,0x5508,0x5609,0x570a,], fns: &FNS, ir: None },
+])
+};
 
 pub const EXEDATA: EXEData = EXEData {
     image_base: 0x400000,
     resources: 0x0..0x0,
-    blocks: &BLOCKS,
+    blocks: BLOCKS,
     init,
     entry_point: Cont(x401000, 0),
-    funcs: &[],
+    funcs: runtime::CodeMap::EMPTY,
 };

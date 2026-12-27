@@ -333,3 +333,165 @@ fn discard_of_a_freed_block_frees_nothing() {
         },
     );
 }
+
+/// H24: concurrent `GlobalLock`/`GlobalUnlock` on the same moveable handle under
+/// `THESEUS_STRICT_LOCKS=1` preserves exact lock counts without lost updates or lock-rank
+/// inversions.
+#[test]
+fn h24_concurrent_global_lock_unlock_preserves_exact_count() {
+    use crate::test_util::{context, in_own_process_with_env};
+    use runtime::Memory;
+    use std::sync::{Arc, Barrier};
+
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h24_concurrent_global_lock_unlock_preserves_exact_count"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = Memory::leak_new(1 << 20);
+            mem.null_page = false;
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x2_0000, 0x8_0000);
+            crate::gil::first_thread();
+
+            let mut main_ctx = context();
+            main_ctx.memory = mem.unsafe_clone();
+            let h = GlobalAlloc(&mut main_ctx, GMEM::MOVEABLE, 64);
+            assert_ne!(h, 0);
+
+            const THREADS: usize = 4;
+            const PER_THREAD: u32 = 50; // 4 * 50 = 200 <= 255 (u8 lock count)
+            let start_bar = Arc::new(Barrier::new(THREADS));
+            let mid_bar = Arc::new(Barrier::new(THREADS));
+            let mut handles = Vec::new();
+            for tid in 0..THREADS {
+                let wmem = mem.unsafe_clone();
+                let sb = start_bar.clone();
+                let mb = mid_bar.clone();
+                handles.push(std::thread::spawn(move || {
+                    let mut ctx = context();
+                    ctx.memory = wmem;
+                    ctx.thread_id = 10 + tid as u32;
+                    sb.wait();
+                    for _ in 0..PER_THREAD {
+                        let p = GlobalLock(&mut ctx, h);
+                        assert_ne!(p, 0);
+                    }
+                    mb.wait();
+                    assert_eq!(
+                        GlobalFlags(&mut ctx, h) & 0xff,
+                        (THREADS as u32) * PER_THREAD,
+                        "H24: concurrent GlobalLock lost lock-count increments"
+                    );
+                    mb.wait();
+                    for _ in 0..PER_THREAD {
+                        let _ = GlobalUnlock(&mut ctx, h);
+                    }
+                }));
+            }
+            for t in handles {
+                t.join().unwrap();
+            }
+            assert_eq!(
+                GlobalFlags(&mut main_ctx, h) & 0xff,
+                0,
+                "H24: concurrent GlobalUnlock left non-zero lock count"
+            );
+            assert_eq!(GlobalFree(&mut main_ctx, Ptr::new(h)), 0);
+        },
+    );
+}
+
+/// H25: `GlobalFree` and `GlobalReAlloc(GMEM_MODIFY | GMEM_MOVEABLE)` remove the block's owner
+/// entry BEFORE freeing the heap block (all under one `HLOCAL` lock), so concurrent `GlobalAlloc`
+/// reusing the freed address never loses its `GlobalHandle` owner mapping.
+#[test]
+fn h25_concurrent_global_free_realloc_and_alloc_preserve_owner() {
+    use crate::test_util::{context, in_own_process_with_env};
+    use runtime::Memory;
+    use std::sync::{Arc, Barrier};
+
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::h25_concurrent_global_free_realloc_and_alloc_preserve_owner"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let mut mem = Memory::leak_new(2 << 20);
+            mem.null_page = false;
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x2_0000, 0x10_0000);
+            crate::gil::first_thread();
+
+            const THREADS: usize = 4;
+            const ROUNDS: usize = 150;
+            let bar = Arc::new(Barrier::new(THREADS));
+            let mut workers = Vec::new();
+            for tid in 0..THREADS {
+                let wmem = mem.unsafe_clone();
+                let bar = bar.clone();
+                workers.push(std::thread::spawn(move || {
+                    let mut ctx = context();
+                    ctx.memory = wmem;
+                    ctx.thread_id = 20 + tid as u32;
+                    bar.wait();
+                    for r in 0..ROUNDS {
+                        if (tid + r) % 2 == 0 {
+                            // Fixed alloc -> convert to moveable -> verify GlobalHandle -> free.
+                            let fixed = GlobalAlloc(&mut ctx, GMEM::empty(), 64);
+                            assert_ne!(fixed, 0);
+                            let h =
+                                GlobalReAlloc(&mut ctx, fixed, 64, GMEM::MODIFY | GMEM::MOVEABLE);
+                            assert_ne!(h, 0);
+                            let p = GlobalLock(&mut ctx, h);
+                            assert_ne!(p, 0);
+                            assert_eq!(
+                                GlobalHandle(&mut ctx, p),
+                                h,
+                                "H25: GlobalHandle lost owner after fixed_to_moveable"
+                            );
+                            assert!(!GlobalUnlock(&mut ctx, h));
+                            assert_eq!(GlobalFree(&mut ctx, Ptr::new(h)), 0);
+                        } else {
+                            // Moveable alloc -> verify GlobalHandle -> realloc -> free (fixed & moveable mix).
+                            let h = GlobalAlloc(&mut ctx, GMEM::MOVEABLE, 64);
+                            assert_ne!(h, 0);
+                            let p = GlobalLock(&mut ctx, h);
+                            assert_ne!(p, 0);
+                            assert_eq!(
+                                GlobalHandle(&mut ctx, p),
+                                h,
+                                "H25: GlobalHandle lost owner on reused address"
+                            );
+                            assert!(!GlobalUnlock(&mut ctx, h));
+                            let h2 = GlobalReAlloc(&mut ctx, h, 96, GMEM::MOVEABLE);
+                            assert_eq!(h2, h);
+                            let p2 = GlobalLock(&mut ctx, h);
+                            assert_ne!(p2, 0);
+                            assert_eq!(GlobalHandle(&mut ctx, p2), h);
+                            assert!(!GlobalUnlock(&mut ctx, h));
+                            assert_eq!(GlobalFree(&mut ctx, Ptr::new(h)), 0);
+
+                            let fixed = GlobalAlloc(&mut ctx, GMEM::empty(), 64);
+                            assert_ne!(fixed, 0);
+                            assert_eq!(GlobalHandle(&mut ctx, fixed), fixed);
+                            assert_eq!(GlobalFree(&mut ctx, Ptr::new(fixed)), 0);
+                        }
+                    }
+                }));
+            }
+            for w in workers {
+                w.join().unwrap();
+            }
+        },
+    );
+}

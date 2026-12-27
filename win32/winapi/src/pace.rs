@@ -75,6 +75,162 @@ thread_local! {
     static LAST: Cell<u32> = const { Cell::new(0) };
     /// Sleeps so far (for tests).
     static SLEEPS: Cell<u32> = const { Cell::new(0) };
+    /// Native 3D/present pacer: the last frame's absolute deadline anchor (CLOCK_MONOTONIC ns).
+    static FRAME_DEADLINE: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Native 3D/present pacer: sleeps performed so far (for tests).
+    static FRAME_SLEEPS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Longest single sleep step when waiting for a frame deadline (ns). Every rate >= 20 FPS
+/// (period <= 50 ms) sleeps in one single `clock_nanosleep(TIMER_ABSTIME)` wakeup when no timer
+/// is due sooner; slower caps still check for newly registered timers at least every 50 ms.
+#[cfg(not(target_family = "wasm"))]
+const MAX_FRAME_STEP_NS: u64 = 50_000_000;
+
+/// Compute the next inter-frame sleep target and deadline anchor (CLOCK_MONOTONIC ns).
+///
+/// - Uncapped (`period_ns == 0`) or first frame (`last_deadline == None`): no sleep, anchor at `now_ns`.
+/// - Fast frame (`last + period_ns > now_ns`): sleep to `target = last + period_ns` and anchor at
+///   `target` (absolute grid, zero drift).
+/// - Slow frame (`last + period_ns <= now_ns`): no sleep, re-anchor at `now_ns` so a slow frame
+///   never causes catch-up bursts or adds extra waits.
+pub fn frame_deadline(
+    last_deadline: Option<u64>,
+    period_ns: u64,
+    now_ns: u64,
+) -> (Option<u64>, u64) {
+    if period_ns == 0 {
+        return (None, now_ns);
+    }
+    let Some(last) = last_deadline else {
+        return (None, now_ns);
+    };
+    let target = last.saturating_add(period_ns);
+    if target > now_ns {
+        (Some(target), target)
+    } else {
+        (None, now_ns)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn frame_deadline_get() -> Option<u64> {
+    FRAME_DEADLINE.get()
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn frame_deadline_set(v: Option<u64>) {
+    FRAME_DEADLINE.set(v);
+}
+
+/// Sleep until CLOCK_MONOTONIC reaches `target` (ns) using `host::refresh::sleep_until`
+/// (`clock_nanosleep(TIMER_ABSTIME)` — single wakeup, zero busy-spin, zero drift), running due
+/// Win32 multimedia timers (`winmm`) on schedule and releasing the GIL while asleep.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn sleep_until_frame(ctx: &mut Context, target: u64) {
+    crate::ddraw::without_api_lock(|| {
+        loop {
+            let timers = !crate::hooks::in_critical_section();
+            if timers {
+                crate::hooks::run_timers(ctx);
+            }
+            let now_ns = host::refresh::now_ns();
+            if now_ns >= target {
+                return;
+            }
+            let remaining = target.saturating_sub(now_ns);
+            let mut step_ns = remaining.min(MAX_FRAME_STEP_NS);
+            if timers {
+                let now_ms = host::host().time();
+                if let Some(due_ms) = crate::hooks::next_timer_in(now_ms) {
+                    let due_ns = u64::from(due_ms.max(1) as u32).saturating_mul(1_000_000);
+                    step_ns = step_ns.min(due_ns);
+                }
+            }
+            let wake = now_ns.saturating_add(step_ns).min(target);
+            FRAME_SLEEPS.set(FRAME_SLEEPS.get().wrapping_add(1));
+            crate::gil::blocking(|| host::refresh::sleep_until(wake));
+        }
+    });
+}
+
+#[cfg(not(target_family = "wasm"))]
+static SWAP_INTERVAL_ZERO: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(target_family = "wasm"))]
+static SWAP_INTERVAL_ZERO_NOTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(target_family = "wasm"))]
+fn note_swap_interval_zero_if_capped() {
+    use std::sync::atomic::Ordering;
+    if SWAP_INTERVAL_ZERO.load(Ordering::Relaxed)
+        && !SWAP_INTERVAL_ZERO_NOTED.load(Ordering::Relaxed)
+        && !SWAP_INTERVAL_ZERO_NOTED.swap(true, Ordering::Relaxed)
+    {
+        crate::faked::faked!(
+            kind: "differs",
+            "opengl32",
+            "wglSwapIntervalEXT(0): SwapBuffers is still paced by the frame cap (Wine: swap interval 0)"
+        );
+    }
+}
+
+/// Current WGL swap interval (Wine: `dlls/win32u/window.c` initializes `win->swap_interval = 1`;
+/// `dlls/win32u/opengl.c` `win32u_wglSwapIntervalEXT` stores any `int`, including negative
+/// intervals, and `win32u_wglGetSwapIntervalEXT` returns it).
+static WGL_SWAP_INTERVAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+
+/// Store and record a WGL swap interval request (starting at 1; negative intervals stored as
+/// Wine's `win32u_wglSwapIntervalEXT` does).
+pub(crate) fn set_wgl_swap_interval(interval: i32) {
+    WGL_SWAP_INTERVAL.store(interval, std::sync::atomic::Ordering::Relaxed);
+    note_wgl_swap_interval(interval);
+}
+
+/// Return the stored WGL swap interval (defaults to 1).
+pub(crate) fn wgl_swap_interval() -> i32 {
+    WGL_SWAP_INTERVAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Record a WGL swap interval request. If the program asks for no wait (0) while native frame
+/// pacing is active, keep the cap and log the difference once via `faked!`.
+pub(crate) fn note_wgl_swap_interval(interval: i32) {
+    #[cfg(target_family = "wasm")]
+    let _ = interval;
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let zero = interval == 0;
+        SWAP_INTERVAL_ZERO.store(zero, std::sync::atomic::Ordering::Relaxed);
+        if zero && host::refresh::frame_cap_period_ns() != 0 {
+            note_swap_interval_zero_if_capped();
+        }
+    }
+}
+
+/// Native frame-rate pacing before showing a presented frame (`D3D6/DDraw::Flip`, `SwapBuffers`;
+/// `D3D9`/`D3D8` compose this with `PresentationInterval` in `d3d9::pacing`).
+///
+/// Zero-cost no-op on wasm, under `THESEUS_VCLOCK=1`, when `THESEUS_MAX_FPS=0`, when the display's
+/// refresh rate is unknown, or in headless / `SDL_VIDEODRIVER=dummy` / `THESEUS_VSYNC=0` runs
+/// without an explicit `THESEUS_MAX_FPS`.
+pub fn before_present(ctx: &mut Context) {
+    #[cfg(target_family = "wasm")]
+    let _ = ctx;
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let period = host::refresh::frame_cap_period_ns();
+        if period == 0 {
+            return;
+        }
+        note_swap_interval_zero_if_capped();
+        let now = host::refresh::now_ns();
+        let (target, anchor) = frame_deadline(FRAME_DEADLINE.get(), period, now);
+        FRAME_DEADLINE.set(Some(anchor));
+        if let Some(t) = target {
+            sleep_until_frame(ctx, t);
+        }
+    }
 }
 
 /// A frame went to the screen (DirectDraw: a flip, or a write to the primary).
@@ -174,3 +330,11 @@ mod tests_period;
 #[cfg(test)]
 #[path = "pace_tests_seen.rs"]
 mod tests_seen;
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "pace_tests_frame_cap.rs"]
+mod tests_frame_cap;
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[path = "pace_perf_fix1_tests.rs"]
+mod tests_perf_fix1_pace;

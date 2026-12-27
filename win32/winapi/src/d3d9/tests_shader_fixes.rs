@@ -101,19 +101,18 @@ fn nested_loop_saves_and_restores_al_and_uses_defi() {
 
 #[test]
 fn ffp_1d_and_rhw_texcoord_does_not_inject_y_one() {
-    // RHW with COUNT1 (tex_transform = 1) must pass a_tex0 through unchanged, NOT vec4(a_tex0.x, 1.0, 0.0, 0.0).
+    // RHW passes a_tex0 through unchanged without u_texmat or y=1 injection.
     let mut k = ffp::VsKey {
         rhw: true,
         tex_sets: 1,
         ..Default::default()
     };
     k.tex_dims[0] = 1;
-    k.tex_transform[0] = 1;
 
     let g = ffp::vertex(&k);
     assert!(
         g.contains("d3d_t0 = a_tex0;"),
-        "GLSL FFP RHW 1D texcoord must not pad y=1:\n{g}"
+        "GLSL FFP RHW 1D texcoord must pass through unchanged:\n{g}"
     );
     assert!(!g.contains("vec4(a_tex0.x, 1.0, 0.0, 0.0)"), "{g}");
 
@@ -124,19 +123,20 @@ fn ffp_1d_and_rhw_texcoord_does_not_inject_y_one() {
     let (w, _) = ffp_wgsl::vertex(&k, &inp);
     assert!(
         w.contains("o.t0 = a_tex0;"),
-        "WGSL FFP RHW 1D texcoord must not pad y=1:\n{w}"
+        "WGSL FFP RHW 1D texcoord must pass through unchanged:\n{w}"
     );
 
-    // Non-RHW with COUNT1 (tex_transform = 1) also does not transform or pad y=1.
+    // Non-RHW without texture transform zeros W directly without matrix work; with transform
+    // enabled (`texmat_mask`), multiplies by u_texmat0 / compute_texture_matrix.
     k.rhw = false;
     let g2 = ffp::vertex(&k);
-    assert!(g2.contains("d3d_t0 = a_tex0;"), "{g2}");
+    assert!(g2.contains("d3d_t0 = vec4(a_tex0.xyz, 0.0);"), "{g2}");
+    let (w2, _) = ffp_wgsl::vertex(&k, &inp);
+    assert!(w2.contains("o.t0 = vec4f(a_tex0.xyz, 0.0);"), "{w2}");
 
-    // Non-RHW with COUNT2 (tex_transform = 2) DOES transform with homogeneous 1.0 padding.
-    k.tex_transform[0] = 2;
+    k.texmat_mask = 1;
     let g3 = ffp::vertex(&k);
-    assert!(
-        g3.contains("u_texmat[0] * vec4(a_tex0.x, 1.0, 0.0, 0.0)"),
-        "{g3}"
-    );
+    assert!(g3.contains("d3d_t0 = u_texmat0 * a_tex0;"), "{g3}");
+    let (w3, _) = ffp_wgsl::vertex(&k, &inp);
+    assert!(w3.contains(") * a_tex0;"), "{w3}");
 }

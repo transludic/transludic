@@ -4,6 +4,46 @@
 use super::*;
 use ranges::displacement;
 
+/// Reuse the same product for adjacent rows. LLVM often keeps three
+/// multiplies for (i-1)*stride, i*stride, (i+1)*stride. The low half
+/// distributes over wrapping addition even when the index overflows.
+/// Match SSA operands, never two loads from the same guest address.
+pub(super) fn neighbor_product(
+    ops: &[Op],
+    products: &mut Option<std::collections::BTreeSet<(V, V, i32)>>,
+    x: V,
+    y: V,
+) -> Option<(V, V, &'static str)> {
+    let row = |i, stride| {
+        let (base, offset) = ranges::base_offset(ops, i);
+        (base, stride, offset)
+    };
+    for (i, stride) in [(x, y), (y, x)] {
+        if matches!(ops[stride as usize], Op::Const(_)) {
+            continue;
+        }
+        let (base, _, offset) = row(i, stride);
+        let op = match offset {
+            1 => "add",
+            -1 => "sub",
+            _ => continue,
+        };
+        let products = products.get_or_insert_with(|| {
+            ops.iter()
+                .filter_map(|op| match op {
+                    Op::Bin(Bin::Mul, a, b) => Some([row(*a, *b), row(*b, *a)]),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        });
+        if products.contains(&(base, stride, 0)) && products.contains(&(base, stride, -offset)) {
+            return Some((base, stride, op));
+        }
+    }
+    None
+}
+
 /// A variable bit test which also carries the one-hot mask to a successor.
 /// For a test alone, LLVM can use BT. With the second use that can leave
 /// both BT and a variable shift through CL in the loop.
@@ -278,112 +318,6 @@ pub(super) fn load_product(block: &Block, to: B) -> bool {
 /// One m64 pair per trip, accumulated in ST(1). Expose independent loads
 /// and products to LLVM without changing the order of additions, the
 /// final popped slot or guest address arithmetic. Skip stores and polls.
-pub(super) fn x87_dot(ops: &[Op], to: B) -> bool {
-    ops.len() <= 128 && dot_terms(ops, to) == Some(1)
-}
-
-fn dot_body(ops: &[Op]) -> impl Iterator<Item = &Op> {
-    ops.iter().filter(|op| {
-        !matches!(
-            op,
-            Op::Param(_) | Op::Const(_) | Op::Bin(..) | Op::Eqz(_) | Op::Popcnt(_)
-        )
-    })
-}
-
-fn dot_terms(ops: &[Op], to: B) -> Option<usize> {
-    let mut body = dot_body(ops).peekable();
-    let mut terms = 0;
-    while matches!(body.peek(), Some(Op::X87(X87::LoadF64(_)))) {
-        body.next();
-        if !matches!(
-            body.next(),
-            Some(Op::X87(X87::Arith(FOp::Mul, 0, FSrc::Mem64(_))))
-        ) || !matches!(
-            body.next(),
-            Some(Op::X87(X87::Arith(FOp::Add, 1, FSrc::St(0))))
-        ) || !matches!(body.next(), Some(Op::X87(X87::Pop)))
-        {
-            return None;
-        }
-        terms += 1;
-    }
-    (terms > 0
-        && matches!(body.next(), Some(Op::BrIf(_, Target::Block(e))) if e.to == to && e.poll.is_none())
-        && matches!(body.next(), Some(Op::Br(Target::Block(e))) if e.to != to && e.poll.is_none())
-        && body.next().is_none()).then_some(terms)
-}
-
-/// A repeated FADDP can carry a pending quieting operation to the
-/// latch. Select only its last add so SLP can still group products.
-pub(super) fn dot_tail(ops: &[Op], bi: usize) -> Option<usize> {
-    if ops.len() > 256 || dot_terms(ops, bi as B)? < 2 {
-        return None;
-    }
-    ops.iter()
-        .rposition(|op| matches!(op, Op::X87(X87::Arith(FOp::Add, 1, FSrc::St(0)))))
-}
-
-/// Expose independent columns to LLVM's loop vectorizer. Require a
-/// preheader that seeds the accumulator and a latch that stores it,
-/// with no other memory operations. The hint changes no alias facts.
-/// Cap full unrolling at 64 products and one such loop per function.
-pub(super) fn nested_dot(r: &Region, entry: usize) -> Option<usize> {
-    let incoming = predicate::uninterrupted(r, entry)?;
-    r.blocks.iter().enumerate().find_map(|(i, b)| {
-        let ops = &b.ops;
-        if i == entry || incoming[i] != 2 || ops.len() > 256 {
-            return None;
-        }
-        let terms = dot_terms(ops, i as B)?;
-        let [
-            ..,
-            Op::BrIf(c, Target::Block(back)),
-            Op::Br(Target::Block(out)),
-        ] = &ops[..]
-        else {
-            return None;
-        };
-        let Op::Bin(Bin::Ne, next, zero) = ops[*c as usize] else {
-            return None;
-        };
-        let (count, -1) = displacement(ops, next)? else {
-            return None;
-        };
-        if !matches!(ops[zero as usize], Op::Const(0)) || back.args[count as usize] != next {
-            return None;
-        }
-        let latch = dot_body(&r.blocks[out.to as usize].ops)
-            .take(5)
-            .collect::<Vec<_>>();
-        let [
-            Op::X87(X87::StoreF64(_)),
-            Op::X87(X87::Pop),
-            Op::BrIf(_, Target::Block(outer)),
-            Op::Br(_),
-        ] = &latch[..]
-        else {
-            return None;
-        };
-        let header = &r.blocks[outer.to as usize].ops;
-        let seed = dot_body(header).take(3).collect::<Vec<_>>();
-        let [
-            Op::X87(X87::LoadF64(_) | X87::PushF32(_)),
-            Op::Br(Target::Block(start)),
-        ] = &seed[..]
-        else {
-            return None;
-        };
-        if start.to as usize != i {
-            return None;
-        }
-        let Op::Const(trips @ 2..=64) = header[start.args[count as usize] as usize] else {
-            return None;
-        };
-        (terms * trips as usize <= 64 && ops.len() * trips as usize <= 4096).then_some(i)
-    })
-}
-
 /// A short compare and conditional exchange followed by a separate loop
 /// latch. A pair amortizes pointer and branch overhead without replicating
 /// the data-dependent branch many times. The hint alone permits no change
@@ -634,9 +568,16 @@ impl Lx<'_> {
     /// control-flow computations in both copies. Each first address wraps
     /// as usual. A full byte-range check makes subsequent offsets linear.
     pub(super) fn product_loop(&mut self, caller: &Region) -> Option<()> {
+        if self.vga_planar {
+            return None;
+        }
         let bi = self.bi;
         let b = &self.r.blocks[bi];
-        if caller.pc == self.r.pc || self.values.is_some() || !load_product(b, bi as B) {
+        if self.addresses.is_folded()
+            || caller.pc == self.r.pc
+            || self.values.is_some()
+            || !load_product(b, bi as B)
+        {
             return None;
         }
         let ops = &b.ops;
@@ -692,9 +633,10 @@ impl Lx<'_> {
             );
             checked = format!("{t}ok{v}");
         }
+        let load = self.shared_load(Shared::Parallel);
         let _ = writeln!(
             self.body,
-            "  {t}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+            "  {t}mode = {load}
   {t}serial = icmp eq i8 {t}mode, 0
   {t}safe = and i1 {t}serial, {checked}
   br i1 {t}safe, label {t}linear, label {t}ordered, !prof !5"
@@ -725,7 +667,7 @@ impl Lx<'_> {
                 );
                 let mut start = 0;
                 for &(v, ..) in &streams {
-                    self.ops(start..v, None);
+                    self.ops(start..v);
                     let me = self.val(v as V);
                     let _ = writeln!(
                         self.body,
@@ -734,11 +676,11 @@ impl Lx<'_> {
                     );
                     start = v + 1;
                 }
-                self.ops(start..branch, None);
+                self.ops(start..branch);
                 ", !llvm.loop !16"
             } else {
                 self.preserve_accesses = true;
-                self.ops(0..branch, None);
+                self.ops(0..branch);
                 ""
             };
             let test = self.val(*cond);
@@ -750,7 +692,7 @@ impl Lx<'_> {
   br label %{id}{unroll}"
             );
             self.label(format!("{id}done"));
-            self.ops(branch + 1..ops.len() - 1, None);
+            self.ops(branch + 1..ops.len() - 1);
             self.edge(exit.to, exit.args.iter().map(|&v| self.val(v)).collect());
             self.preserve_accesses = false;
         }
@@ -953,7 +895,11 @@ fn recognize(block: &Block, to: B) -> Option<Reduction> {
 
 impl Lx<'_> {
     pub(super) fn reduce_prefix(&mut self, to: B, args: &mut [String]) {
-        if self.tc.is_none() || to as usize == self.bi {
+        if self.tc.is_none()
+            || self.vga_planar
+            || self.addresses.is_folded()
+            || to as usize == self.bi
+        {
             return;
         }
         if let Some(plan) = descending(&self.r.blocks[to as usize], to) {
@@ -1063,9 +1009,10 @@ impl Lx<'_> {
         let src = &args[plan.src as usize];
         let dst = &args[plan.dst as usize];
         let count = &args[plan.count as usize];
+        let load = self.shared_load(Shared::Parallel);
         let _ = writeln!(
             self.body,
-            r#"  {t}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+            r#"  {t}mode = {load}
   {t}serial = icmp eq i8 {t}mode, 0
   {t}in = zext i32 {src} to i64
   {t}last = add i64 {t}in, 4
@@ -1265,12 +1212,13 @@ impl Lx<'_> {
         // Check the highest byte in 64-bit arithmetic, including the
         // guest and host page offsets. A serial guest may widen stores
         // only on a single page. Keep the original scalar loop otherwise.
+        let load = self.shared_load(Shared::Parallel);
         let _ = writeln!(
             self.body,
             r#"  {t}long = icmp uge i32 {index}, {minimum}
   br i1 {t}long, label {t}check, label {t}done
 {tag}check:
-  {t}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
+  {t}mode = {load}
   {t}serial = icmp eq i8 {t}mode, 0
   {t}base = zext i32 {base} to i64
   {t}ptr = getelementptr i8, ptr %mem, i64 {t}base

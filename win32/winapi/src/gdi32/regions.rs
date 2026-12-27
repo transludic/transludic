@@ -7,7 +7,7 @@ use runtime::Context;
 
 use crate::{
     Ptr, RECT,
-    gdi32::{self, HDC, HGDIOBJ, Object},
+    gdi32::{self, HGDIOBJ, Object},
     region::{Region, RgnOp},
 };
 
@@ -36,7 +36,7 @@ fn region(h: HRGN) -> Option<Region> {
 }
 
 /// Wine: dlls/win32u/region.c NtGdiCreateRectRgn (NtGdiSetRectRgn orders the coordinates).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateRectRgn(_ctx: &mut Context, x1: i32, y1: i32, x2: i32, y2: i32) -> HRGN {
     let r = Region::from_rect_ordered(RECT {
         left: x1,
@@ -49,7 +49,7 @@ pub fn CreateRectRgn(_ctx: &mut Context, x1: i32, y1: i32, x2: i32, y2: i32) -> 
 
 /// Wine: dlls/win32u/region.c NtGdiSetRectRgn: the region becomes the (ordered) rectangle;
 /// FALSE for a handle that isn't a region.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetRectRgn(_ctx: &mut Context, hrgn: HRGN, x1: i32, y1: i32, x2: i32, y2: i32) -> bool {
     let mut gdi = gdi32::lock();
     let Some(Object::Region(r)) = gdi.objects.get_mut(hrgn) else {
@@ -67,7 +67,7 @@ pub fn SetRectRgn(_ctx: &mut Context, hrgn: HRGN, x1: i32, y1: i32, x2: i32, y2:
 /// Wine: dlls/win32u/region.c NtGdiCombineRgn: ERROR unless the destination and the first
 /// source are regions (and the second, for a mode other than RGN_COPY) and the mode is one of
 /// RGN_AND..RGN_COPY; else the destination's new type.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CombineRgn(
     _ctx: &mut Context,
     hrgnDst: HRGN,
@@ -104,10 +104,21 @@ pub fn CombineRgn(
     kind
 }
 
+/// Wine: dlls/win32u/region.c NtGdiEqualRgn: TRUE when both handles are regions with identical
+/// canonical rectangle sets; FALSE if either is not a region or they differ.
+#[win32_derive::dllexport]
+pub fn EqualRgn(_ctx: &mut Context, hrgn1: HRGN, hrgn2: HRGN) -> bool {
+    let gdi = gdi32::lock();
+    match (gdi.objects.get(hrgn1), gdi.objects.get(hrgn2)) {
+        (Some(Object::Region(r1)), Some(Object::Region(r2))) => r1 == r2,
+        _ => false,
+    }
+}
+
 /// Wine: dlls/win32u/region.c NtGdiGetRegionData: 0 for a handle that isn't a region; the
 /// size the RGNDATA needs when `lpRgnData` is NULL; 0 when `nCount` is less than that; else
 /// the RGNDATA stored and its size.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetRegionData(ctx: &mut Context, hrgn: HRGN, nCount: u32, lpRgnData: u32) -> u32 {
     let Some(r) = region(hrgn) else {
         return 0;
@@ -127,11 +138,21 @@ pub fn GetRegionData(ctx: &mut Context, hrgn: HRGN, nCount: u32, lpRgnData: u32)
     size
 }
 
+/// Wine: dlls/win32u/region.c NtGdiPtInRegion: TRUE when `(x, y)` lies inside one of the
+/// region's rectangles; FALSE for a non-region handle or an empty region.
+#[win32_derive::dllexport]
+pub fn PtInRegion(_ctx: &mut Context, hrgn: HRGN, x: i32, y: i32) -> bool {
+    let Some(r) = region(hrgn) else {
+        return false;
+    };
+    r.contains(x, y)
+}
+
 /// Wine: dlls/win32u/region.c NtGdiRectInRegion: TRUE when the rectangle (put in order)
 /// overlaps one of the region's rectangles, or, an empty one included, has its top-left corner
 /// in the region while overlapping its extents (not an intersection: an empty rectangle inside
 /// the region is TRUE). FALSE for a handle that isn't a region.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn RectInRegion(ctx: &mut Context, hrgn: HRGN, lprect: Ptr<RECT>) -> bool {
     let Some(r) = region(hrgn) else {
         return false;
@@ -151,7 +172,7 @@ pub fn RectInRegion(ctx: &mut Context, hrgn: HRGN, lprect: Ptr<RECT>) -> bool {
 
 /// Wine: dlls/win32u/region.c NtGdiGetRgnBox: ERROR (0) for a handle that isn't a region;
 /// else the region's extents (all 0 when empty) and its type.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetRgnBox(ctx: &mut Context, hrgn: HRGN, lprc: Ptr<RECT>) -> i32 {
     let Some(r) = region(hrgn) else {
         return RGN_ERROR;
@@ -161,6 +182,79 @@ pub fn GetRgnBox(ctx: &mut Context, hrgn: HRGN, lprc: Ptr<RECT>) -> i32 {
         return RGN_ERROR;
     }
     region_type(&r)
+}
+
+/// Wine: dlls/win32u/region.c NtGdiOffsetRgn / REGION_OffsetRegion: ERROR (0) for a non-region
+/// handle; otherwise shifts every rectangle in the region by (x, y) (wrapping 32-bit addition,
+/// matching Wine's C `INT` arithmetic) and returns its type.
+#[win32_derive::dllexport]
+pub fn OffsetRgn(_ctx: &mut Context, hrgn: HRGN, x: i32, y: i32) -> i32 {
+    let mut gdi = gdi32::lock();
+    let Some(Object::Region(r)) = gdi.objects.get_mut(hrgn) else {
+        return RGN_ERROR;
+    };
+    if r.rects.is_empty() {
+        return NULLREGION;
+    }
+    for rc in &mut r.rects {
+        rc.left = rc.left.wrapping_add(x);
+        rc.top = rc.top.wrapping_add(y);
+        rc.right = rc.right.wrapping_add(x);
+        rc.bottom = rc.bottom.wrapping_add(y);
+    }
+    region_type(r)
+}
+
+/// Wine: dlls/win32u/painting.c NtGdiFillRgn / PaintRgn, dlls/win32u/dibdrv/graphics.c
+/// dibdrv_PaintRgn: fills the region with the DC's currently selected brush under the DC's ROP2
+/// and clip region; FALSE for an unknown DC or non-region handle.
+#[win32_derive::dllexport]
+pub fn PaintRgn(ctx: &mut Context, hdc: super::HDC, hrgn: HRGN) -> bool {
+    let Some(r) = region(hrgn) else {
+        return false;
+    };
+    let (mapping, rop2, pixels) = {
+        let gdi = gdi32::lock();
+        let Some(dc) = gdi.dcs.get(hdc) else {
+            return false;
+        };
+        (dc.mapping, dc.rop2(), dc.bitmap().pixels)
+    };
+    if r.rects.is_empty() {
+        return true;
+    }
+    if pixels == 0 {
+        crate::faked::faked!(
+            "gdi32",
+            "PaintRgn into a bitmap without pixels (a screen DC's, a new memory DC's 1x1 default): nothing drawn"
+        );
+        return true;
+    }
+    for rc in &r.rects {
+        let a = mapping.lp_to_dp(crate::POINT {
+            x: rc.left,
+            y: rc.top,
+        });
+        let b = mapping.lp_to_dp(crate::POINT {
+            x: rc.right,
+            y: rc.bottom,
+        });
+        let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
+        let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
+        if x0 < x1 && y0 < y1 {
+            super::bounds::add_clipped_bounds(
+                hdc,
+                RECT {
+                    left: x0,
+                    top: y0,
+                    right: x1,
+                    bottom: y1,
+                },
+            );
+            super::fill::fill_rect(&mut ctx.memory, hdc, (x0, y0, x1, y1), rop2);
+        }
+    }
+    true
 }
 
 /// The i32s at `addr`, little-endian (None: not all in guest memory).
@@ -188,7 +282,7 @@ fn guest_i32s(ctx: &Context, addr: u32, n: usize) -> Option<Vec<i32>> {
 /// `count` under sizeof(RGNDATAHEADER) with ERROR_INVALID_PARAMETER (dlls/gdi32/tests/clipping.c
 /// 225-231, todo_wine), and one under sizeof(RGNDATAHEADER) + nCount * sizeof(RECT) with NULL
 /// and the error untouched (clipping.c 266-271, todo_wine: Wine doesn't check it).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ExtCreateRegion(ctx: &mut Context, lpx: u32, nCount: u32, lpData: u32) -> HRGN {
     const HEADER: u32 = 32; // sizeof(RGNDATAHEADER)
     if lpData == 0 || nCount < HEADER {
@@ -247,7 +341,7 @@ pub fn ExtCreateRegion(ctx: &mut Context, lpx: u32, nCount: u32, lpData: u32) ->
 /// (polygon_rgn_wine.rs): `nCount` polygons of `lpPolyCounts` points each from `lppt`, filled
 /// ALTERNATE (any mode but WINDING) or WINDING. Polygons of fewer than 3 distinct rows make an
 /// empty region, not NULL. NULL when the counts or a point aren't in guest memory.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreatePolyPolygonRgn(
     ctx: &mut Context,
     lppt: u32,
@@ -264,7 +358,7 @@ pub fn CreatePolyPolygonRgn(
 }
 
 /// Wine: dlls/gdi32/objects.c CreatePolygonRgn: CreatePolyPolygonRgn of the one polygon.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreatePolygonRgn(ctx: &mut Context, lppt: u32, cPoints: i32, iMode: i32) -> HRGN {
     polypolygon(ctx, lppt, &[cPoints], iMode)
 }

@@ -43,7 +43,7 @@ pub(crate) fn add_test_audio_timer(id: u32, callback: u32) {
 }
 
 // Wine: dlls/kernel32/sync.c timeGetTime (winmm.spec imports it)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn timeGetTime(ctx: &mut Context) -> u32 {
     crate::ddraw::flush_held_presents(&mut ctx.memory, true); // (a held primary write, when due)
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
@@ -73,20 +73,20 @@ fn time_period(uPeriod: u32) -> u32 {
 }
 
 // Wine: dlls/kernel32/sync.c timeBeginPeriod
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn timeBeginPeriod(_ctx: &mut Context, uPeriod: u32) -> u32 {
     time_period(uPeriod)
 }
 
 // Wine: dlls/kernel32/sync.c timeEndPeriod
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn timeEndPeriod(_ctx: &mut Context, uPeriod: u32) -> u32 {
     time_period(uPeriod)
 }
 
 // Wine: dlls/winmm/time.c timeSetEvent: a delay outside 1..=65535 or a 17th timer fails (0);
 // TIME_CALLBACK_EVENT_SET/PULSE make lpTimeProc an event to set or pulse (TIME_MMSysTimeCallback).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn timeSetEvent(
     ctx: &mut Context,
     uDelay: u32,
@@ -115,7 +115,11 @@ pub fn timeSetEvent(
         audio: false,
         event: fuEvent & 0x30,
     });
-    publish(&state.timers);
+    let wake = publish_locked(&mut state);
+    drop(state);
+    if wake {
+        crate::kernel32::wake_timer_waiters();
+    }
     start_interrupts(ctx);
     id
 }
@@ -124,13 +128,40 @@ pub fn timeSetEvent(
 /// requests an interrupt once it's overdue (see start_interrupts).
 static DUE: AtomicU32 = AtomicU32::new(0);
 
-fn publish(timers: &[Timer]) {
+/// Update `DUE` and `state.published_due` from `state.timers`, returning `true` only when the
+/// earliest deadline moves strictly earlier (or transitions from no timers to at least one) so
+/// the caller wakes every parked timer-running wait thread after releasing `winmm::STATE` (H31,
+/// H83).
+fn publish_locked(state: &mut super::State) -> bool {
     let now = host::host().time();
-    let first = timers
+    let first = state
+        .timers
         .iter()
         .map(|t| t.next)
         .min_by_key(|&next| next.wrapping_sub(now) as i32);
     host::set_ticker_due(&DUE, first.map_or(0, |next| next.wrapping_add(1).max(1)));
+    let prev = state.published_due;
+    state.published_due = first;
+    match (prev, first) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(old), Some(new)) => {
+            let new_rem = (new.wrapping_sub(now) as i32).max(0);
+            let old_rem = (old.wrapping_sub(now) as i32).max(0);
+            new_rem < old_rem
+        }
+    }
+}
+
+fn remove_one_shot(id: u32) {
+    let wake = {
+        let mut state = state();
+        state.timers.retain(|t| t.id != id);
+        publish_locked(&mut state)
+    };
+    if wake {
+        crate::kernel32::wake_timer_waiters();
+    }
 }
 
 /// The thread that set the first timer, which runs their callbacks on interrupts.
@@ -151,7 +182,14 @@ fn start_interrupts(ctx: &Context) {
         }
         TIMER_THREAD.store(ctx.thread_id, Ordering::Relaxed);
         runtime::interrupt::set_handler(on_interrupt);
+        #[cfg(target_family = "wasm")]
         host::host().start_ticker(&runtime::interrupt::MAX_DEPTH, &DUE, GRACE_MS);
+        #[cfg(not(target_family = "wasm"))]
+        host::host().start_ticker_fn(
+            || runtime::interrupt::request_timer(TIMER_THREAD.load(Ordering::Relaxed)),
+            &DUE,
+            GRACE_MS,
+        );
     });
 }
 
@@ -168,9 +206,8 @@ fn on_interrupt(ctx: &mut Context) {
         return;
     }
     if esp_on_stack(ctx) {
-        // Served from guest code (runtime's trampoline): outside winapi in parallel mode. Under
-        // the turn, nothing: no held event and no hand-over inside the interrupt.
-        let _lock = crate::gil::parallel().then(|| crate::gil::enter("winmm timer interrupt"));
+        // Served from guest code (runtime's trampoline): winmm::STATE is self-locked, so no
+        // global winapi lock is needed in parallel mode.
         run_timers(ctx);
     } else {
         // Deferred, not dropped: the next run catches the ticks missed meanwhile up (`run`).
@@ -195,13 +232,18 @@ fn esp_on_stack(ctx: &mut Context) -> bool {
 }
 
 // Wine: dlls/winmm/time.c timeKillEvent: an id that isn't a live timer is TIMERR_NOCANDO.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn timeKillEvent(_ctx: &mut Context, uTimerID: u32) -> u32 {
     let mut state = state();
     let count = state.timers.len();
     state.timers.retain(|t| t.id != uTimerID);
-    publish(&state.timers);
-    if state.timers.len() < count {
+    let wake = publish_locked(&mut state);
+    let removed = state.timers.len() < count;
+    drop(state);
+    if wake {
+        crate::kernel32::wake_timer_waiters();
+    }
+    if removed {
         TIMERR_NOERROR
     } else {
         TIMERR_NOCANDO
@@ -336,6 +378,50 @@ fn tick_action(event: u32) -> TickAction {
     }
 }
 
+/// RAII guard around `ctx.call_guest` for `TickAction::Call` (H22 + H12 + H7): restores thread
+/// priority, `LastError`, clears `CURRENT`, and removes a one-shot timer even if the callback
+/// unwinds via `CallbackJump` (longjmp/SEH) or returns with `ctx.redirect != 0`.
+struct TimerCallGuard<'a> {
+    ctx: &'a mut Context,
+    id: u32,
+    periodic: bool,
+    was_priority: u32,
+    last_error: u32,
+}
+
+impl<'a> TimerCallGuard<'a> {
+    fn enter(
+        ctx: &'a mut Context,
+        id: u32,
+        periodic: bool,
+        was_priority: u32,
+        last_error: u32,
+    ) -> Self {
+        CURRENT.set(Some(id));
+        Self {
+            ctx,
+            id,
+            periodic,
+            was_priority,
+            last_error,
+        }
+    }
+}
+
+impl Drop for TimerCallGuard<'_> {
+    fn drop(&mut self) {
+        if self.was_priority != THREAD_PRIORITY_ERROR_RETURN {
+            let me = crate::HANDLE::from_raw(0xffff_fffe); // GetCurrentThread
+            crate::kernel32::SetThreadPriority(self.ctx, me, self.was_priority);
+        }
+        crate::kernel32::SetLastError(self.ctx, self.last_error);
+        CURRENT.set(None);
+        if !self.periodic {
+            remove_one_shot(self.id);
+        }
+    }
+}
+
 /// False if the timers couldn't be run here (see run_timers).
 fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
     if in_timer() {
@@ -349,7 +435,7 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
     // a callback earlier in this pass can still kill them (timeKillEvent), as it can kill a
     // periodic one.
     let catch_up = DEFERRED.swap(false, Ordering::Relaxed);
-    let due: Vec<u32> = {
+    let (due, wake) = {
         let mut state = state();
         let mut due = Vec::new();
         for t in state.timers.iter_mut().filter(|t| pick(t)) {
@@ -383,14 +469,17 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
                 t.next = now.wrapping_add(t.period);
             }
         }
-        publish(&state.timers);
-        due
+        let wake = publish_locked(&mut state);
+        (due, wake)
     };
+    if wake {
+        crate::kernel32::wake_timer_waiters();
+    }
     for id in due {
         // Skip a timer killed by an earlier callback of this pass. A one-shot timer stays set
         // while its callback runs (the callback may kill it: TIMERR_NOERROR) and ends after it,
         // as Wine's TIME_MMSysTimeCallback.
-        let (callback, user_data, periodic, event) = {
+        let (callback, user_data, periodic, event, wake) = {
             let mut state = state();
             let Some(t) = state.timers.iter_mut().find(|t| t.id == id) else {
                 continue;
@@ -400,16 +489,31 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
                 t.next = now.wrapping_add(i32::MAX as u32);
             }
             let call = (t.callback, t.user_data, t.periodic, t.event);
-            publish(&state.timers);
-            call
+            let wake = publish_locked(&mut state);
+            (call.0, call.1, call.2, call.3, wake)
         };
+        if wake {
+            crate::kernel32::wake_timer_waiters();
+        }
         RUNS.fetch_add(1, Ordering::Relaxed);
+        // Preserve the interrupted thread's LastError across every timer action (Windows runs
+        // timers on a dedicated timer thread, so SetEvent/PulseEvent failures or callback
+        // SetLastError calls never affect the caller's TEB LastError).
+        let last_error = crate::last_error::read_last_error(ctx);
         match tick_action(event) {
             TickAction::SetEvent => {
                 crate::kernel32::SetEvent(ctx, crate::HANDLE::from_raw(callback));
+                crate::kernel32::SetLastError(ctx, last_error);
+                if !periodic {
+                    remove_one_shot(id);
+                }
             }
             TickAction::PulseEvent => {
                 crate::kernel32::PulseEvent(ctx, crate::HANDLE::from_raw(callback));
+                crate::kernel32::SetLastError(ctx, last_error);
+                if !periodic {
+                    remove_one_shot(id);
+                }
             }
             TickAction::Nothing => {
                 // Both TIME_CALLBACK_EVENT_SET and _PULSE: no case of Wine's switch matches,
@@ -419,32 +523,34 @@ fn run(ctx: &mut Context, pick: impl Fn(&Timer) -> bool, now: u32) -> bool {
                     "winmm",
                     "timeSetEvent with TIME_CALLBACK_EVENT_SET|EVENT_PULSE: the tick does nothing (as Wine)"
                 );
+                if !periodic {
+                    remove_one_shot(id);
+                }
             }
             TickAction::Call => {
-                // The callback is called from inside some API call: keep that caller's registers.
+                // The callback is called from inside some API call: keep that caller's registers
+                // and LastError (Windows runs timer callbacks on a dedicated timer thread).
                 let (regs, flags) = (ctx.cpu.regs.clone(), ctx.cpu.flags);
-                CURRENT.set(Some(id));
                 // Windows runs the callback on its timer thread at THREAD_PRIORITY_TIME_CRITICAL
                 // (Wine: dlls/winmm/time.c TIME_MMTimeStart; tests/timer.c:189). Here it runs on
                 // the thread that pumped it, so that thread reports TIME_CRITICAL meanwhile
                 // (issue 1366).
                 let me = crate::HANDLE::from_raw(0xffff_fffe); // GetCurrentThread
                 let was = crate::kernel32::GetThreadPriority(ctx, me);
-                crate::kernel32::SetThreadPriority(ctx, me, THREAD_PRIORITY_TIME_CRITICAL);
-                let f = ctx.indirect32(callback);
+                let guard = TimerCallGuard::enter(ctx, id, periodic, was, last_error);
+                crate::kernel32::SetThreadPriority(guard.ctx, me, THREAD_PRIORITY_TIME_CRITICAL);
+                let f = guard.ctx.indirect32(callback);
                 // LPTIMECALLBACK(uTimerID, uMsg, dwUser, dw1, dw2)
-                ctx.call_guest(f, &[id, 0, user_data, 0, 0]);
-                if was != THREAD_PRIORITY_ERROR_RETURN {
-                    crate::kernel32::SetThreadPriority(ctx, me, was);
+                guard.ctx.call_guest(f, &[id, 0, user_data, 0, 0]);
+                let redirected = guard.ctx.redirect != 0;
+                drop(guard);
+                // If the timer callback redirected (e.g. longjmp out of the callback), preserve
+                // its restored register state and return immediately so `serve_attention` unwinds.
+                if redirected {
+                    return true;
                 }
-                CURRENT.set(None);
                 (ctx.cpu.regs, ctx.cpu.flags) = (regs, flags);
             }
-        }
-        if !periodic {
-            let mut state = state();
-            state.timers.retain(|t| t.id != id);
-            publish(&state.timers);
         }
     }
     true
@@ -456,7 +562,7 @@ const THREAD_PRIORITY_ERROR_RETURN: u32 = 0x7fff_ffff;
 /// timeGetDevCaps: TIMECAPS {wPeriodMin, wPeriodMax} in ms.
 // Wine: dlls/kernel32/sync.c timeGetDevCaps: a NULL struct or one shorter than TIMECAPS is
 // TIMERR_NOCANDO; the periods are MMSYSTIME_MININTERVAL..MAXINTERVAL (1..65535).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn timeGetDevCaps(ctx: &mut Context, ptc: u32, cbtc: u32) -> u32 {
     if ptc == 0 || cbtc < 8 {
         return TIMERR_NOCANDO;
@@ -466,25 +572,50 @@ pub fn timeGetDevCaps(ctx: &mut Context, ptc: u32, cbtc: u32) -> u32 {
     TIMERR_NOERROR
 }
 
-/// Tests: another thread's pass holds the timers (`thread_id` in RUNNING), and a one-shot timer
-/// is due now, so `run_timers` here runs nothing.
+/// Tests: push an immediately-due one-shot timer without waking parked waiters, so a wait test
+/// can control the exact wake source (e.g. `ReleaseMutex` with an overdue timer already pending).
 #[cfg(test)]
-pub(crate) fn hold_pass_with_a_due_timer(thread_id: u32, callback: u32) {
-    RUNNING.store(thread_id, Ordering::Release);
+pub(crate) fn test_push_due_timer(callback: u32) -> u32 {
     let mut state = state();
     state.next_timer_id += 1;
     let id = state.next_timer_id;
     state.timers.push(Timer {
         id,
         period: 1,
-        next: host::host().time(),
+        next: host::host().time().wrapping_sub(1),
         periodic: false,
         callback,
         user_data: 0,
         audio: false,
         event: 0,
     });
-    publish(&state.timers);
+    id
+}
+
+/// Tests: another thread's pass holds the timers (`thread_id` in RUNNING), and a one-shot timer
+/// is due now, so `run_timers` here runs nothing.
+#[cfg(test)]
+pub(crate) fn hold_pass_with_a_due_timer(thread_id: u32, callback: u32) {
+    RUNNING.store(thread_id, Ordering::Release);
+    let wake = {
+        let mut state = state();
+        state.next_timer_id += 1;
+        let id = state.next_timer_id;
+        state.timers.push(Timer {
+            id,
+            period: 1,
+            next: host::host().time(),
+            periodic: false,
+            callback,
+            user_data: 0,
+            audio: false,
+            event: 0,
+        });
+        publish_locked(&mut state)
+    };
+    if wake {
+        crate::kernel32::wake_timer_waiters();
+    }
 }
 
 #[cfg(test)]
@@ -669,6 +800,118 @@ mod tests {
         assert_eq!(RUNNING.load(Ordering::Relaxed), 0, "the pass let go");
         state().timers.retain(|t| t.id != id);
         ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+    }
+
+    #[test]
+    fn timer_callback_preserves_last_error() {
+        crate::test_util::in_own_process(
+            concat!(module_path!(), "::timer_callback_preserves_last_error"),
+            timer_callback_preserves_last_error_body,
+        );
+    }
+
+    fn timer_callback_preserves_last_error_body() {
+        let mut ctx = context();
+        let teb = 0x2000;
+        ctx.cpu.regs.fs_base = teb;
+        const ORIG_ERR: u32 = 2; // ERROR_FILE_NOT_FOUND
+        const CB_ERR: u32 = 87; // ERROR_INVALID_PARAMETER
+        crate::kernel32::SetLastError(&mut ctx, ORIG_ERR);
+
+        let id = 0x7100_0002;
+        let mine = move |t: &Timer| t.id == id;
+        state().timers.push(timer(id, false, CALLBACK_A));
+        ON_CALLBACK.with(|cb| {
+            *cb.borrow_mut() = Some(Box::new(|ctx, _, _| {
+                crate::kernel32::SetLastError(ctx, CB_ERR);
+                assert_eq!(crate::kernel32::GetLastError(ctx), CB_ERR);
+            }));
+        });
+        run(&mut ctx, mine, 0);
+        ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+        state().timers.retain(|t| t.id != id);
+
+        assert_eq!(
+            crate::kernel32::GetLastError(&mut ctx),
+            ORIG_ERR,
+            "timer callback must not clobber the interrupted thread's LastError"
+        );
+    }
+
+    #[test]
+    fn event_set_and_pulse_timer_ticks_preserve_last_error() {
+        crate::test_util::in_own_process(
+            concat!(
+                module_path!(),
+                "::event_set_and_pulse_timer_ticks_preserve_last_error"
+            ),
+            || {
+                crate::kernel32::init_state(0, 0..0);
+                let mut ctx = context();
+                let teb = 0x2000;
+                ctx.cpu.regs.fs_base = teb;
+                const ORIG_ERR: u32 = 2; // ERROR_FILE_NOT_FOUND
+                const BAD_EVENT_HANDLE: u32 = 0xdead_beef;
+                for (i, ev_flag) in [0x10u32, 0x20u32].into_iter().enumerate() {
+                    crate::kernel32::SetLastError(&mut ctx, ORIG_ERR);
+                    let id = 0x7100_0010 + i as u32;
+                    let mine = move |t: &Timer| t.id == id;
+                    state().timers.push(Timer {
+                        id,
+                        period: 10,
+                        next: 0,
+                        periodic: false,
+                        callback: BAD_EVENT_HANDLE,
+                        user_data: 0,
+                        audio: false,
+                        event: ev_flag,
+                    });
+                    run(&mut ctx, mine, 0);
+                    state().timers.retain(|t| t.id != id);
+                    assert_eq!(
+                        crate::kernel32::GetLastError(&mut ctx),
+                        ORIG_ERR,
+                        "event timer (flag {ev_flag:#x}) must preserve the interrupted thread's LastError"
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn oneshot_timer_removed_when_callback_redirects() {
+        crate::test_util::in_own_process(
+            concat!(
+                module_path!(),
+                "::oneshot_timer_removed_when_callback_redirects"
+            ),
+            oneshot_timer_removed_when_callback_redirects_body,
+        );
+    }
+
+    fn oneshot_timer_removed_when_callback_redirects_body() {
+        let mut ctx = context();
+        let id = 0x7100_0003;
+        let mine = move |t: &Timer| t.id == id;
+        state().timers.push(timer(id, false, CALLBACK_A));
+        ON_CALLBACK.with(|cb| {
+            *cb.borrow_mut() = Some(Box::new(|ctx, _, _| {
+                ctx.redirect = 0x405000;
+            }));
+        });
+        run(&mut ctx, mine, 0);
+        ON_CALLBACK.with(|cb| *cb.borrow_mut() = None);
+
+        assert_eq!(ctx.redirect, 0x405000);
+        assert!(
+            !state().timers.iter().any(|t| t.id == id),
+            "one-shot timer slot must be removed even when callback redirects"
+        );
+        assert_ne!(
+            timeKillEvent(&mut ctx, id),
+            super::TIMERR_NOERROR,
+            "removed one-shot timer must no longer be killable"
+        );
     }
 }
 

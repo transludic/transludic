@@ -100,6 +100,7 @@ pub const GL_R32F: u32 = 0x822e;
 pub const GL_RG32F: u32 = 0x8230;
 pub const GL_RGBA32F: u32 = 0x8814;
 pub const GL_DEPTH_COMPONENT16: u32 = 0x81a5;
+pub const GL_DEPTH_COMPONENT24: u32 = 0x81a6;
 pub const GL_DEPTH24_STENCIL8: u32 = 0x88f0;
 pub const GL_DEPTH_COMPONENT32F: u32 = 0x8cac;
 // EXT_texture_compression_s3tc / WEBGL_compressed_texture_s3tc.
@@ -313,7 +314,17 @@ pub fn gl_format(format: u32) -> Option<GlFormat> {
             4,
             true,
         ),
-        D32 | D32F_LOCKABLE => depth(
+        // D3DFMT_D32 is a fixed-point unorm depth format (GL_DEPTH_COMPONENT24 in GLES 3.00 /
+        // WebGL2) so glPolygonOffset depth bias is linear across [0, 1] rather than float ULP-scaled
+        // (Wine: dlls/d3d9/tests/visual.c test_depthbias).
+        D32 => depth(
+            GL_DEPTH_COMPONENT24,
+            GL_DEPTH_COMPONENT,
+            GL_UNSIGNED_INT,
+            4,
+            false,
+        ),
+        D32F_LOCKABLE => depth(
             GL_DEPTH_COMPONENT32F,
             GL_DEPTH_COMPONENT,
             GL_FLOAT,

@@ -109,8 +109,8 @@ fn both_zero(fence: bool, rounds: u32, limit: std::time::Duration) -> u32 {
         0,
         0,
         ctx.memory.unsafe_clone(),
-        super::tests::BLOCKS,
-        super::tests::FUNCS,
+        crate::CodeMap::made(super::tests::BLOCKS),
+        crate::CodeMap::made(super::tests::FUNCS),
     );
     let start = AtomicU32::new(0);
     let end = AtomicU32::new(0);

@@ -130,3 +130,54 @@ fn cpuid_ends_forwarding() {
         assert_eq!(loads, want, "{name}: loads of [esi]");
     }
 }
+
+/// H74: WebAssembly `i32.atomic.rmw.*` instructions are already sequentially consistent under the
+/// Wasm Threads spec, so Wasm IR (`plan.wasm = true`) emits no redundant `fence seq_cst` brackets
+/// around RMW helper calls (`@tcir_xchg`, `@tcir_locked`, `@tcir_cmpxchg`, `@tcir_cmpxchg8b`).
+#[test]
+fn wasm_rmw_helpers_omit_redundant_seq_cst_fences() {
+    use std::collections::HashMap;
+
+    let cases: &[(&str, &[u8], &str)] = &[
+        ("xchg [esi], edx", &[0x87, 0x16], "@tcir_xchg("),
+        (
+            "lock add dword [esi], 0",
+            &[0xf0, 0x83, 0x06, 0],
+            "@tcir_locked(",
+        ),
+        (
+            "lock xadd [esi], edx",
+            &[0xf0, 0x0f, 0xc1, 0x16],
+            "@tcir_locked(",
+        ),
+        (
+            "lock cmpxchg [esi], edx",
+            &[0xf0, 0x0f, 0xb1, 0x16],
+            "@tcir_cmpxchg(",
+        ),
+        (
+            "lock cmpxchg8b [esi]",
+            &[0xf0, 0x0f, 0xc7, 0x0e],
+            "@tcir_cmpxchg8b(",
+        ),
+    ];
+
+    for (name, bytes, helper) in cases {
+        let mut code = vec![0xc7, 0x03, 1, 0, 0, 0]; // mov dword [ebx], 1
+        code.extend_from_slice(bytes);
+        code.extend_from_slice(&[0x8b, 0x03, 0xc3]); // mov eax, [ebx]; ret
+        let r = lower(&code);
+        let by_pc = HashMap::from([(r.pc, &r)]);
+
+        for (label, wasm) in [("native", false), ("wasm", true)] {
+            let mut plan = llvm::Indirect::default();
+            plan.wasm = wasm;
+            let (ll, _) = llvm::module_tc_linked(&r, &by_pc, &|_| None, &plan);
+            assert!(ll.contains(helper), "{name} {label}: {ll}");
+            assert!(
+                !ll.contains("fence seq_cst"),
+                "{name} {label} should not emit redundant fence seq_cst around RMW helper:\n{ll}"
+            );
+        }
+    }
+}

@@ -99,6 +99,16 @@ try {
   assert.deepEqual(r.moved, { softdrv: [...soft, ...ir], ipdrv: [...ip, "t_10301000"] });
   assert.match(r.out, /3 translated functions split out, with 13 of LLVM's/);
 
+  // tc's functions leave through tail calls: one inside a module moves with it, one into a module that may
+  // not be loaded is refused, as a plain call is.
+  const leave = (name) => `(return_call $"${name}" (local.get 0))`;
+  r = split([core[0], [soft[0], leave("t_10201000")], "t_10201000"]);
+  assert.equal(r.rc, 0, r.out);
+  assert.deepEqual(r.moved, { softdrv: [soft[0], "t_10201000"] });
+  r = split([[core[0], leave("t_10201000")], soft[0], "t_10201000"]);
+  assert.equal(r.rc, 1, r.out);
+  assert.match(r.out, /1 calls into code of a module that may not be loaded/);
+
   // One with an address in no translated function stays, and is reported.
   r = split([...core, ...soft, "t_401000", "t_7ffe0000", "t_10201000"]);
   assert.equal(r.rc, 0, r.out);

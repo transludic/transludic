@@ -2,11 +2,11 @@
 path = "win32/winapi/src/d3d8/mod.rs"
 class = "wine-port"
 scope = "partial"
-functions = ["validation_message", "ValidateVertexShader", "ValidatePixelShader"]
+functions = ["validation_message", "ValidateVertexShader", "ValidatePixelShader", "lock_rect"]
 licence = "LGPL-2.1-or-later"
-upstream = ["dlls/d3d8/d3d8_main.c ValidateVertexShader/ValidatePixelShader done: label (lines 92-99, 137-144)", "dlls/d3d8/d3d8_main.c [ValidateVertexShader]", "dlls/d3d8/d3d8_main.c [ValidatePixelShader]"]
+upstream = ["dlls/d3d8/d3d8_main.c ValidateVertexShader/ValidatePixelShader done: label (lines 92-99, 137-144)", "dlls/d3d8/d3d8_main.c [ValidateVertexShader]", "dlls/d3d8/d3d8_main.c [ValidatePixelShader]", "wine-12.0-rc1 dlls/d3d8/surface.c d3d8_surface_LockRect"]
 introduced_by = ["a43d34d4"]
 found_by = "review"
 status = "tainted"
 replaced_by = {}
-note = "found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit"
+note = "found by the provenance lane's function-by-function read (issue 628 follow-up); introduced_by is the file's first commit; lock_rect labelled as following Wine (ticket 3398)"

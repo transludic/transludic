@@ -1515,14 +1515,14 @@ fn texture_level_parameters() {
             const ALPHA: u32 = 0x805f;
             const LUM: u32 = 0x8060;
             let q = SCRATCH + 0x400;
-            let get = |ctx: &mut Context, target: u32, level: i32, pname: u32| {
+            let get_param = |ctx: &mut Context, target: u32, level: i32, pname: u32| {
                 ctx.memory.write::<i32>(q, -7);
                 glGetTexLevelParameteriv(ctx, target, level, pname, q);
                 ctx.memory.read::<i32>(q)
             };
             glBindTexture(ctx, GL_TEXTURE_2D, 3);
-            assert_eq!(get(ctx, GL_TEXTURE_2D, 0, WIDTH), 0);
-            assert_eq!(get(ctx, GL_TEXTURE_2D, 0, INTERNAL), GL_RGBA as i32);
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, 0, WIDTH), 0);
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, 0, INTERNAL), GL_RGBA as i32);
             let p = SCRATCH + 0x800;
             glTexImage2D(
                 ctx,
@@ -1549,28 +1549,28 @@ fn texture_level_parameters() {
                 p,
             );
             assert_eq!(glGetError(ctx), GL_NO_ERROR);
-            assert_eq!(get(ctx, GL_TEXTURE_2D, 0, WIDTH), 8);
-            assert_eq!(get(ctx, GL_TEXTURE_2D, 0, HEIGHT), 4);
-            assert_eq!(get(ctx, GL_TEXTURE_2D, 0, BORDER), 0);
-            assert_eq!(get(ctx, GL_TEXTURE_2D, 0, INTERNAL), GL_RGB8);
-            assert_eq!(get(ctx, GL_TEXTURE_2D, 0, RED), 8);
-            assert_eq!(get(ctx, GL_TEXTURE_2D, 0, ALPHA), 0); // RGB has no alpha
-            assert_eq!(get(ctx, GL_TEXTURE_2D, 0, LUM), 0);
-            assert_eq!(get(ctx, GL_TEXTURE_2D, 1, WIDTH), 4);
-            assert_eq!(get(ctx, GL_TEXTURE_2D, 1, INTERNAL), 2);
-            assert_eq!(get(ctx, GL_TEXTURE_2D, 1, RED), 0);
-            assert_eq!(get(ctx, GL_TEXTURE_2D, 1, LUM), 8);
-            assert_eq!(get(ctx, GL_TEXTURE_2D, 1, ALPHA), 8);
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, 0, WIDTH), 8);
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, 0, HEIGHT), 4);
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, 0, BORDER), 0);
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, 0, INTERNAL), GL_RGB8);
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, 0, RED), 8);
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, 0, ALPHA), 0); // RGB has no alpha
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, 0, LUM), 0);
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, 1, WIDTH), 4);
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, 1, INTERNAL), 2);
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, 1, RED), 0);
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, 1, LUM), 8);
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, 1, ALPHA), 8);
             glGetTexLevelParameterfv(ctx, GL_TEXTURE_2D, 0, WIDTH, q);
             assert_eq!(ctx.memory.read::<f32>(q), 8.);
             // Another texture's levels are its own; deleting one forgets them.
             glBindTexture(ctx, GL_TEXTURE_2D, 4);
-            assert_eq!(get(ctx, GL_TEXTURE_2D, 0, WIDTH), 0);
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, 0, WIDTH), 0);
             glBindTexture(ctx, GL_TEXTURE_2D, 3);
             put::<u32>(ctx, SCRATCH + 0x300, &[3]);
             glDeleteTextures(ctx, 1, SCRATCH + 0x300);
             glBindTexture(ctx, GL_TEXTURE_2D, 3);
-            assert_eq!(get(ctx, GL_TEXTURE_2D, 0, WIDTH), 0);
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, 0, WIDTH), 0);
 
             // The proxy: sized, not stored in the bound texture.
             glTexImage2D(
@@ -1585,10 +1585,13 @@ fn texture_level_parameters() {
                 GL_UNSIGNED_BYTE,
                 0,
             );
-            assert_eq!(get(ctx, GL_PROXY_TEXTURE_2D, 0, WIDTH), 64);
-            assert_eq!(get(ctx, GL_PROXY_TEXTURE_2D, 0, HEIGHT), 32);
-            assert_eq!(get(ctx, GL_PROXY_TEXTURE_2D, 0, INTERNAL), GL_RGB as i32);
-            assert_eq!(get(ctx, GL_TEXTURE_2D, 0, WIDTH), 0);
+            assert_eq!(get_param(ctx, GL_PROXY_TEXTURE_2D, 0, WIDTH), 64);
+            assert_eq!(get_param(ctx, GL_PROXY_TEXTURE_2D, 0, HEIGHT), 32);
+            assert_eq!(
+                get_param(ctx, GL_PROXY_TEXTURE_2D, 0, INTERNAL),
+                GL_RGB as i32
+            );
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, 0, WIDTH), 0);
             glTexImage2D(
                 ctx,
                 GL_PROXY_TEXTURE_2D,
@@ -1601,18 +1604,18 @@ fn texture_level_parameters() {
                 GL_UNSIGNED_BYTE,
                 0,
             );
-            assert_eq!(get(ctx, GL_PROXY_TEXTURE_2D, 0, WIDTH), 0);
-            assert_eq!(get(ctx, GL_PROXY_TEXTURE_2D, 0, HEIGHT), 0);
+            assert_eq!(get_param(ctx, GL_PROXY_TEXTURE_2D, 0, WIDTH), 0);
+            assert_eq!(get_param(ctx, GL_PROXY_TEXTURE_2D, 0, HEIGHT), 0);
             assert_eq!(glGetError(ctx), GL_NO_ERROR);
 
             // Errors write nothing.
-            assert_eq!(get(ctx, 0x1234, 0, WIDTH), -7);
+            assert_eq!(get_param(ctx, 0x1234, 0, WIDTH), -7);
             assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
-            assert_eq!(get(ctx, GL_TEXTURE_2D, 0, 0x1234), -7);
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, 0, 0x1234), -7);
             assert_eq!(glGetError(ctx), GL_INVALID_ENUM);
-            assert_eq!(get(ctx, GL_TEXTURE_2D, -1, WIDTH), -7);
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, -1, WIDTH), -7);
             assert_eq!(glGetError(ctx), GL_INVALID_VALUE);
-            assert_eq!(get(ctx, GL_TEXTURE_2D, 12, WIDTH), -7);
+            assert_eq!(get_param(ctx, GL_TEXTURE_2D, 12, WIDTH), -7);
             assert_eq!(glGetError(ctx), GL_INVALID_VALUE);
         },
     );
@@ -2249,7 +2252,7 @@ fn released_window_dc_and_pixel_format_checks() {
             let err = || crate::kernel32::last_error();
             crate::user32::create_host_window("dc", 64, 64);
             let hwnd = 0x2_0020;
-            crate::user32::state().windows.borrow_mut().windows.insert(
+            crate::user32::lock().windows.windows.insert(
                 hwnd,
                 crate::user32::WndInfo {
                     class: 0xc000,
@@ -2303,11 +2306,7 @@ fn released_window_dc_and_pixel_format_checks() {
 
             // The window gone (DestroyWindow's removal; its WM_DESTROY needs a guest window
             // procedure), the DC is invalid.
-            crate::user32::state()
-                .windows
-                .borrow_mut()
-                .windows
-                .remove(&hwnd);
+            crate::user32::lock().windows.windows.remove(&hwnd);
             crate::kernel32::set_last_error(0xdeadbeef);
             assert!(!wglSwapBuffers(ctx, dc));
             assert_eq!(err(), 6);

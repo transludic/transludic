@@ -1,8 +1,10 @@
-use std::{
-    cell::{OnceCell, RefCell, RefMut},
-    collections::HashMap,
-    rc::Rc,
-};
+#[cfg(any(debug_assertions, test))]
+use std::cell::RefCell;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::{cell::Cell, collections::HashMap, marker::PhantomData, sync::Mutex};
+
+use crate::locked_state::LockedState;
 
 pub mod clipper;
 pub mod ddraw;
@@ -12,6 +14,8 @@ mod ddraw7;
 mod flip_chain;
 pub mod focus_window;
 pub mod methods;
+#[cfg(test)]
+mod nolock_ddraw_tests;
 pub mod palette;
 mod present_origin;
 mod rgba;
@@ -147,60 +151,386 @@ impl std::fmt::Debug for GUID {
 
 #[derive(Default)]
 pub struct State {
-    pub ddraw: RefCell<Option<DirectDraw>>,
+    pub ddraw: Option<DirectDraw>,
     /// Earlier DirectDraw objects a later DirectDrawCreate replaced while they were still
     /// referenced: their interfaces stay callable with their own settings (get_ddraw, AddRef,
     /// Release, QueryInterface). What goes through `ddraw_iface` (d3dim's IDirect3D*, a
     /// surface's GetDDInterface, GetSurfaceFromDC) answers for the current object (faked! in
     /// `create`).
-    pub replaced: RefCell<Vec<DirectDraw>>,
-    pub surf: RefCell<HashMap<u32, Rc<RefCell<Surface>>>>,
-    pub palette: RefCell<HashMap<u32, Rc<RefCell<Palette>>>>,
-    pub clipper: RefCell<HashMap<u32, clipper::Clipper>>,
+    pub replaced: Vec<DirectDraw>,
+    /// Live surfaces keyed by their creation interface (`Surface::addr`).
+    pub surfaces: HashMap<u32, Surface>,
+    /// Map from any live surface COM interface pointer (`this`) to `Surface::addr`.
+    pub surf_ifaces: HashMap<u32, u32>,
+    /// Live palettes keyed by COM pointer (`Palette::addr`).
+    pub palettes: HashMap<u32, Palette>,
+    /// Live clippers keyed by COM pointer.
+    pub clippers: HashMap<u32, clipper::Clipper>,
+    /// Surfaces that currently have a GetDC DC out: `(Surface::addr, HDC)`.
+    pub surface_dcs: Vec<(u32, crate::gdi32::HDC)>,
 }
 
 impl State {
     /// The live DirectDraw object of a generation (the object a surface was made by,
     /// Surface::ddraw_generation), current or replaced.
-    pub fn ddraw_of_generation(&self, generation: u64) -> Option<RefMut<'_, DirectDraw>> {
-        RefMut::filter_map(self.ddraw.borrow_mut(), |ddraw| {
-            ddraw.as_mut().filter(|dd| dd.generation == generation)
-        })
-        .ok()
-        .or_else(|| {
-            RefMut::filter_map(self.replaced.borrow_mut(), |r| {
-                r.iter_mut().find(|dd| dd.generation == generation)
-            })
-            .ok()
-        })
+    pub fn ddraw_of_generation(&self, generation: u64) -> Option<&DirectDraw> {
+        self.ddraw
+            .as_ref()
+            .filter(|dd| dd.generation == generation)
+            .or_else(|| self.replaced.iter().find(|dd| dd.generation == generation))
+    }
+
+    pub fn ddraw_of_generation_mut(&mut self, generation: u64) -> Option<&mut DirectDraw> {
+        if self
+            .ddraw
+            .as_ref()
+            .is_some_and(|dd| dd.generation == generation)
+        {
+            return self.ddraw.as_mut();
+        }
+        self.replaced
+            .iter_mut()
+            .find(|dd| dd.generation == generation)
     }
 
     /// The live DirectDraw object `ptr` is an interface of, or None (a released or unknown
     /// object: callers answer DDERR_INVALIDOBJECT).
-    pub fn get_ddraw(&self, ptr: u32) -> Option<RefMut<'_, DirectDraw>> {
+    pub fn get_ddraw(&self, ptr: u32) -> Option<&DirectDraw> {
         if ptr == 0 {
             return None;
         }
-        RefMut::filter_map(self.ddraw.borrow_mut(), |ddraw| {
-            ddraw.as_mut().filter(|dd| dd.ifaces.contains(&ptr))
-        })
-        .ok()
-        .or_else(|| {
-            RefMut::filter_map(self.replaced.borrow_mut(), |r| {
-                r.iter_mut().find(|dd| dd.ifaces.contains(&ptr))
+        self.ddraw
+            .as_ref()
+            .filter(|dd| dd.ifaces.contains(&ptr))
+            .or_else(|| self.replaced.iter().find(|dd| dd.ifaces.contains(&ptr)))
+    }
+
+    pub fn get_ddraw_mut(&mut self, ptr: u32) -> Option<&mut DirectDraw> {
+        if ptr == 0 {
+            return None;
+        }
+        if self
+            .ddraw
+            .as_ref()
+            .is_some_and(|dd| dd.ifaces.contains(&ptr))
+        {
+            return self.ddraw.as_mut();
+        }
+        self.replaced.iter_mut().find(|dd| dd.ifaces.contains(&ptr))
+    }
+
+    /// Resolve any live surface COM interface pointer `this` to `(Surface::addr, SurfIface)`.
+    pub fn surface_addr(&self, this: u32) -> Option<(u32, SurfIface)> {
+        let &addr = self.surf_ifaces.get(&this)?;
+        let s = self.surfaces.get(&addr)?;
+        let i = s.ifaces.iter().position(|&a| a == this)?;
+        let iface = SurfIface::ALL.get(i).copied()?;
+        Some((addr, iface))
+    }
+
+    pub fn surface(&self, addr: u32) -> Option<&Surface> {
+        self.surfaces.get(&addr)
+    }
+
+    pub fn surface_mut(&mut self, addr: u32) -> Option<&mut Surface> {
+        self.surfaces.get_mut(&addr)
+    }
+
+    pub fn insert_surface(&mut self, surf: Surface) {
+        let addr = surf.addr;
+        for a in surf.ifaces.0 {
+            if a != 0 {
+                self.surf_ifaces.insert(a, addr);
+            }
+        }
+        self.surfaces.insert(addr, surf);
+    }
+
+    pub fn remove_surface(&mut self, addr: u32) -> Option<Surface> {
+        let surf = self.surfaces.remove(&addr)?;
+        for a in surf.ifaces.0 {
+            if a != 0 {
+                self.surf_ifaces.remove(&a);
+            }
+        }
+        Some(surf)
+    }
+
+    /// The surface after `addr` in its flip ring (Wine's complex_array[0]).
+    pub fn complex_next(&self, addr: u32) -> Option<u32> {
+        let s = self.surfaces.get(&addr)?;
+        let candidate = s
+            .flip_next
+            .filter(|n| self.surfaces.contains_key(n))
+            .or_else(|| s.attached.filter(|n| self.surfaces.contains_key(n)))
+            .or_else(|| s.ring_root.filter(|n| self.surfaces.contains_key(n)));
+        candidate
+    }
+
+    /// Make `next` the surface after `addr` in its flip ring.
+    pub fn set_complex_next(&mut self, addr: u32, next: Option<u32>) {
+        let own = self.surfaces.get(&addr).and_then(|s| {
+            s.attached
+                .filter(|n| self.surfaces.contains_key(n))
+                .or_else(|| s.ring_root.filter(|n| self.surfaces.contains_key(n)))
+        });
+        let link = match (next, own) {
+            (Some(n), Some(o)) if n == o => None,
+            (n, _) => n,
+        };
+        if let Some(s) = self.surfaces.get_mut(&addr) {
+            s.flip_next = link;
+        }
+    }
+
+    /// Whether surface `addr` is lost (Wine: ddraw_surface_is_lost).
+    pub fn surface_is_lost(&self, addr: u32) -> bool {
+        let Some(s) = self.surfaces.get(&addr) else {
+            return false;
+        };
+        let can_be_lost = s.desc.ddsCaps.dwCaps.bits() & types::DDSCAPS::SYSTEMMEMORY.bits() == 0
+            || s.desc.ddsCaps.dwCaps.bits()
+                & (types::DDSCAPS::PRIMARYSURFACE.bits() | types::DDSCAPS::ZBUFFER.bits())
+                != 0;
+        if !can_be_lost {
+            return false;
+        }
+        let device_not_ok = self
+            .ddraw_of_generation(s.ddraw_generation)
+            .is_some_and(|dd| dd.mode_changed || dd.device_lost);
+        device_not_ok || s.is_lost
+    }
+
+    /// The current DirectDraw object's newest primary surface's palette as 256 RGB colors,
+    /// used by `gdi32::GetSystemPaletteEntries` in 8-bpp mode.
+    pub fn primary_palette_colours(&self) -> Option<Vec<u32>> {
+        const DDSCAPS_PRIMARYSURFACE: u32 = 0x200;
+        let generation = self.ddraw.as_ref()?.generation;
+        let pal_addr = self
+            .surfaces
+            .values()
+            .filter(|s| {
+                s.ddraw_generation == generation
+                    && s.desc.ddsCaps.dwCaps.bits() & DDSCAPS_PRIMARYSURFACE != 0
             })
-            .ok()
-        })
+            .max_by_key(|s| s.serial)?
+            .palette?;
+        let palette = self.palettes.get(&pal_addr)?;
+        Some(
+            (0..256)
+                .map(|i| {
+                    let (r, g, b) = palette.color(i);
+                    u32::from_le_bytes([r, g, b, 0])
+                })
+                .collect(),
+        )
     }
 }
 
-// TODO: reuse locking pattern from kernel32
-struct StaticState(OnceCell<State>);
-unsafe impl Sync for StaticState {}
+static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-static STATE: StaticState = StaticState(OnceCell::new());
+pub fn lock() -> LockedState<State> {
+    LockedState::from_or_init_ranked(
+        &STATE,
+        crate::gil::lock_audit::DDRAW,
+        "ddraw::STATE",
+        State::default,
+    )
+}
 
-pub fn state() -> &'static State {
-    crate::gil::check_held("ddraw state");
-    STATE.0.get_or_init(|| Default::default())
+/// Primary surface palette colours, synchronized under the unified `ddraw` API lock.
+pub(crate) fn primary_palette_colours() -> Option<Vec<u32>> {
+    let _api = api_lock();
+    lock().primary_palette_colours()
+}
+
+// ---- Unified whole-call lock for ddraw, d3dim, d3d6, and d3d8 (H78-H82, H102) ----
+//
+// Wine holds one reentrant mutex (`wined3d_mutex_lock` / `wined3d_mutex_unlock`) around every
+// DirectDraw and legacy Direct3D API call (pixel reads/writes, GPU bridge uploads/readbacks,
+// render-target/texture/state binding, and presentation included), dropping it only while guest
+// code runs (enumeration callbacks, COM Release callbacks, window messages) or while blocking.
+//
+// When threads take turns (`!gil::parallel()`, including all web/wasm builds), only one guest
+// thread runs at a time and calls cannot be interrupted except where they explicitly release the
+// turn, so `api_lock()` returns a zero-cost no-op guard (identical to `main`; also resolves H109).
+//
+// In parallel mode, we reuse `crate::gil::FairLock<false>` (the same 3-state futex/ulock/condvar
+// mutex with 2 ms eventual-fairness hand-off and waiting-state tracking as `gil::plock`, H130/H136)
+// paired with per-thread `API_DEPTH`:
+// - Recursive re-entry on the owning thread: TLS load/store only (zero atomics).
+// - Outermost uncontended acquire: single `compare_exchange(0 -> 1, Acquire)`.
+// - Outermost uncontended release: one relaxed `handoff` load + single `swap(0, Release)`; wakes
+//   a waiter ONLY when `handoff != 0` or the prior state was `2` (never enters the kernel when
+//   uncontended).
+
+static API_LOCK: crate::gil::FairLock<false> = crate::gil::FairLock::new();
+
+#[cfg(test)]
+pub(crate) static API_LOCK_ACQUIRES: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static API_LOCK_WAKES: &AtomicU64 = &API_LOCK.wakes;
+
+#[cfg(test)]
+pub(crate) fn api_lock_is_contended() -> bool {
+    API_LOCK.is_contended()
+}
+
+thread_local! {
+    static API_DEPTH: Cell<u32> = const { Cell::new(0) };
+    #[cfg(any(debug_assertions, test))]
+    static API_AUDIT: RefCell<Option<crate::gil::lock_audit::Guard>> = const { RefCell::new(None) };
+}
+
+/// Guard holding the unified reentrant `ddraw`/`d3dim`/`d3d6`/`d3d8` API lock (rank `DDRAW_API`).
+/// `!Send`: releasing on another thread would corrupt per-thread `API_DEPTH` and debug ownership.
+#[must_use]
+pub struct ApiLockGuard {
+    active: bool,
+    _not_send: PhantomData<*const ()>,
+}
+
+/// Acquire the unified reentrant call lock for `ddraw`, `d3dim`, `d3d6`, and `d3d8`
+/// (`lock_audit::DDRAW_API = 26`). Zero-cost no-op in turn-taking mode (and on wasm).
+/// Reentrant on the owning thread; released when the outermost guard drops or temporarily inside
+/// `without_api_lock`.
+#[inline(always)]
+pub fn api_lock() -> ApiLockGuard {
+    if cfg!(target_family = "wasm") || !crate::gil::parallel() {
+        return ApiLockGuard {
+            active: false,
+            _not_send: PhantomData,
+        };
+    }
+    api_lock_parallel()
+}
+
+#[inline(never)]
+fn api_lock_parallel() -> ApiLockGuard {
+    let d = API_DEPTH.get();
+    if d > 0 {
+        API_DEPTH.set(d.saturating_add(1));
+        return ApiLockGuard {
+            active: true,
+            _not_send: PhantomData,
+        };
+    }
+    #[cfg(any(debug_assertions, test))]
+    let audit = crate::gil::lock_audit::push(crate::gil::lock_audit::DDRAW_API, "ddraw::API_LOCK");
+    #[cfg(test)]
+    API_LOCK_ACQUIRES.fetch_add(1, Ordering::Relaxed);
+    API_LOCK.lock();
+    API_DEPTH.set(1);
+    #[cfg(any(debug_assertions, test))]
+    API_AUDIT.with(|a| *a.borrow_mut() = Some(audit));
+    ApiLockGuard {
+        active: true,
+        _not_send: PhantomData,
+    }
+}
+
+impl Drop for ApiLockGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        api_unlock_parallel();
+    }
+}
+
+#[inline(never)]
+fn api_unlock_parallel() {
+    let d = API_DEPTH.get();
+    if d == 0 {
+        // Released by `without_api_lock` during an unwind (e.g. CallbackJump/panic).
+        return;
+    }
+    if d > 1 {
+        API_DEPTH.set(d - 1);
+        return;
+    }
+    API_DEPTH.set(0);
+    API_LOCK.unlock();
+    #[cfg(any(debug_assertions, test))]
+    API_AUDIT.with(|a| *a.borrow_mut() = None);
+}
+
+/// Temporarily release the unified `ddraw`/`d3dim`/`d3d6`/`d3d8` API lock while running guest
+/// code (enumeration/COM callbacks, window messages) or blocking waits, then reacquire it on normal
+/// return. If `f` unwinds (including `CallbackJump` out of a callback), leaves the lock released
+/// so outer `ApiLockGuard`s unwind cleanly without blocking or poisoning.
+#[inline]
+pub fn without_api_lock<R>(f: impl FnOnce() -> R) -> R {
+    if cfg!(target_family = "wasm") || !crate::gil::parallel() {
+        return f();
+    }
+    without_api_lock_parallel(f)
+}
+
+fn without_api_lock_parallel<R>(f: impl FnOnce() -> R) -> R {
+    let saved = API_DEPTH.get();
+    if saved == 0 {
+        return f();
+    }
+    API_DEPTH.set(0);
+    API_LOCK.unlock();
+    #[cfg(any(debug_assertions, test))]
+    API_AUDIT.with(|a| *a.borrow_mut() = None);
+    crate::gil::lock_audit::assert_none_held("ddraw::without_api_lock");
+
+    struct Reacquire {
+        saved: u32,
+        was_panicking: bool,
+    }
+    impl Drop for Reacquire {
+        fn drop(&mut self) {
+            if std::thread::panicking() && !self.was_panicking {
+                // Leave released on unwind (e.g. CallbackJump or panic inside callback).
+                return;
+            }
+            #[cfg(any(debug_assertions, test))]
+            let audit =
+                crate::gil::lock_audit::push(crate::gil::lock_audit::DDRAW_API, "ddraw::API_LOCK");
+            #[cfg(test)]
+            API_LOCK_ACQUIRES.fetch_add(1, Ordering::Relaxed);
+            API_LOCK.lock();
+            API_DEPTH.set(self.saved);
+            #[cfg(any(debug_assertions, test))]
+            API_AUDIT.with(|a| *a.borrow_mut() = Some(audit));
+        }
+    }
+
+    let _reacquire = Reacquire {
+        saved,
+        was_panicking: std::thread::panicking(),
+    };
+    f()
+}
+
+/// Compile-time helper for `#[win32_derive::dllexport]`: true for every export inside
+/// `winapi::{ddraw, d3dim, d3d6, d3d8}` so each acquires the unified `ddraw::api_lock()` on entry.
+pub const fn is_ddraw_api_module(path: &str) -> bool {
+    let b = path.as_bytes();
+    starts_with_mod(b, b"winapi::ddraw")
+        || starts_with_mod(b, b"winapi::d3dim")
+        || starts_with_mod(b, b"winapi::d3d6")
+        || starts_with_mod(b, b"winapi::d3d8")
+}
+
+const fn starts_with_mod(path: &[u8], prefix: &[u8]) -> bool {
+    if path.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if path[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    path.len() == prefix.len()
+        || (path.len() > prefix.len() + 1
+            && path[prefix.len()] == b':'
+            && path[prefix.len() + 1] == b':')
 }

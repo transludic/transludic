@@ -53,7 +53,9 @@ const CATCH: [u8; 12] = [
 ///   401207: c3                      ret
 const OTHER: [u8; 8] = [0x55, 0x8b, 0xec, 0x33, 0xc0, 0x40, 0x5d, 0xc3];
 
-/// The two, a ret at 0x401100 for the function the try body calls, OTHER, and `more`.
+/// The two, a ret at 0x401100 for the function the try body calls, OTHER, and `more`. The module
+/// has a relocated word (of data): without relocations every operand that is an instruction's
+/// address splits its block (taken.rs), and these tests are of the ones that do in any module.
 fn program(more: &[(u32, &[u8])]) -> State {
     let mut pieces: Vec<(u32, &[u8])> = vec![
         (0x401100, &[0xc3]),
@@ -62,7 +64,11 @@ fn program(more: &[(u32, &[u8])]) -> State {
         (0x401200, &OTHER),
     ];
     pieces.extend_from_slice(more);
-    module(0x401000..0x402000, &pieces)
+    let mut state = module(0x401000..0x402000, &pieces);
+    if let Module::Windows(m) = &mut state.module {
+        m.reloc_data = vec![(0x401157, 0x40fd70)];
+    }
+    state
 }
 
 /// Discovery with --scan-immediates (or without): the blocks, and the addresses made function
@@ -189,6 +195,31 @@ fn other_immediates_do_not_split() {
         let mut want = blocks(true, &[OTHER_WHOLE]);
         want.insert(0x4011c0, at_c0);
         assert_eq!(got, want, "{code:x?}");
+    }
+}
+
+/// Without relocations every whole operand that is the address of an instruction in a block splits
+/// it, --scan-immediates or not: the code may go there (taken.rs). Here mov ecx, 0x401205; ret, and
+/// the catch block's mov eax, 0x401184.
+#[test]
+fn without_relocations_any_operand_splits() {
+    for scan_immediates in [false, true] {
+        let mut state = program(&[(0x4011c0, &[0xb9, 0x05, 0x12, 0x40, 0x00, 0xc3])]);
+        if let Module::Windows(m) = &mut state.module {
+            m.reloc_data.clear();
+        }
+        let entries = [0x401150, 0x401200, 0x4011c0];
+        let (got, entries) = discover(state, scan_immediates, &entries, &[0x401195]);
+        let want = blocks(
+            true,
+            &[
+                (0x4011c0, &[0x4011c0, 0x4011c5]),
+                (0x401200, &[0x401200, 0x401201, 0x401203]),
+                (0x401205, &[0x401205, 0x401206, 0x401207]),
+            ],
+        );
+        assert_eq!(got, want, "{scan_immediates}");
+        assert!(!entries.contains(&0x401205), "{entries:x?}");
     }
 }
 

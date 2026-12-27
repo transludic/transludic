@@ -1,0 +1,11 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7A850000: builtin
+# glu32: build_module Loaded L"C:\\windows\\system32\\glu32.dll" at 7A180000: builtin
+# opengl32: build_module Loaded L"C:\\windows\\system32\\opengl32.dll" at 7B300000: builtin
+compatible depth: 0 / 0.50 / 0.50 / 0.50
+core context 1
+RGBA32F from floats: 0 / 0.25 0.50 0.75 1.00 / 0.25 0.50 0.75 1.00 / 0.25 0.50 0.75 1.00
+RGBA8 from floats: 0 / 0.25 0.50 0.75 1.00 / 0.25 0.50 0.75 1.00 / 0.25 0.50 0.75 1.00
+RGB565 from 5_6_5: 0 / 1.00 0.00 0.00 1.00 / 1.00 0.00 0.00 1.00 / 1.00 0.00 0.00 1.00
+depth: 0 / 0.50 / 0.50 / 0.50
+RGBA from 3_3_2: 100901

@@ -44,7 +44,7 @@
 
 use std::sync::OnceLock;
 
-use runtime::{Cont, ContFn, Context, Mapping, Mappings, Memory, ModuleData, Regs};
+use runtime::{CodeMap, Cont, ContFn, Context, Mapping, Mappings, Memory, ModuleData, Regs};
 
 include!(concat!(env!("OUT_DIR"), "/stubs.rs"));
 
@@ -185,6 +185,9 @@ impl SoftExports {
 }
 
 impl winapi::kernel32::DLLs for SoftExports {
+    fn add_exports(&mut self, tables: &'static [winapi::kernel32::ModuleExports]) {
+        self.0.add_exports(tables)
+    }
     fn register_export(&mut self, dll: &str, func: &str, addr: u32) {
         self.0.register_export(dll, func, addr)
     }
@@ -677,7 +680,7 @@ fn guest_path(host: &std::path::Path) -> String {
 
 struct Program {
     modules: Vec<&'static ModuleData>,
-    builtins: Vec<(u32, ContFn)>,
+    builtins: CodeMap<ContFn>,
 }
 
 /// Load the exe and its DLLs (see the module comment).
@@ -1032,8 +1035,7 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
             } else {
                 0..0
             },
-            blocks: &[],
-            funcs: &[],
+            funcs: runtime::CodeMap::EMPTY,
             init: if i == 0 { init } else { init_none },
         };
         modules.push(&*Box::leak(Box::new(data)));
@@ -1056,7 +1058,7 @@ fn load_program(exe_path: &std::path::Path) -> Result<Program, String> {
             .enumerate()
             .map(|(k, &f)| (STUB_BASE + k as u32, f)),
     );
-    builtins.sort_by_key(|(a, _)| *a);
+    let builtins = CodeMap::made(&builtins);
     let _ = SOFT.set(soft_imports());
     let _ = SOFT_GPA.set(envvar::var_os("THESEUS_SOFT_GPA").is_some());
     *MISSING.lock().unwrap_or_else(|e| e.into_inner()) = missing;
@@ -1119,6 +1121,7 @@ fn register() {
         for (i, (name, _)) in winapi::BUILTIN_TABLE.iter().enumerate() {
             if let Some((m, func)) = name.split_once("::")
                 && m == module
+                && !winapi::WIN64_ONLY.contains(name)
             {
                 // An msvcrt builtin from another runtime (msvcr80's _set_invalid_parameter_handler,
                 // msvcr70/71's __security_error_handler) isn't an export of this one.
@@ -1139,6 +1142,10 @@ fn register() {
         let Some((dll, func)) = name.split_once("::") else {
             continue;
         };
+        // The programs here are 32-bit.
+        if winapi::WIN64_ONLY.contains(name) {
+            continue;
+        }
         // A function that is a whole stub isn't exported (GetProcAddress answers NULL, as a
         // program probing for it expects), but a COM method ("Interface::Method") is: winapi
         // builds an interface's vtable from all of its methods' addresses (com::new_object).
@@ -1245,7 +1252,6 @@ fn main() {
     for m in &program.modules[1..] {
         eprintln!("pe-interp: {} at {:#x} ({})", m.name, m.base, m.path);
     }
-    let builtins: &'static [(u32, ContFn)] = Box::leak(program.builtins.into_boxed_slice());
     let exe = program.modules[0];
     let dlls: &'static [&'static ModuleData] =
         Box::leak(program.modules[1..].to_vec().into_boxed_slice());
@@ -1254,7 +1260,7 @@ fn main() {
     let main = std::thread::Builder::new()
         .name("main".into())
         .stack_size(1 << 30)
-        .spawn(move || winapi::program::run(exe, dlls, builtins, register));
+        .spawn(move || winapi::program::run(exe, dlls, program.builtins, register));
     match main.map(|t| t.join()) {
         Ok(Ok(())) => {}
         Ok(Err(_)) => std::process::exit(101),
@@ -1330,6 +1336,54 @@ mod tests {
             super::registered_aliases(&env, &["d3dx9_34".to_string()]),
             env
         );
+    }
+
+    /// A 32-bit program doesn't find the functions only 64-bit Windows exports
+    /// (winapi::WIN64_ONLY): GetProcAddress gives NULL with ERROR_PROC_NOT_FOUND.
+    #[test]
+    fn no_win64_only_exports() {
+        // GetProcAddress starts the host: headless, with SDL's dummy drivers, as winapi's tests.
+        static HEADLESS: std::sync::Once = std::sync::Once::new();
+        // SAFETY: set once, before this test reads the environment; no other test here does.
+        HEADLESS.call_once(|| unsafe {
+            envvar::set_var("THESEUS_HEADLESS", "1");
+            std::env::set_var("SDL_VIDEODRIVER", "dummy");
+            std::env::set_var("SDL_AUDIODRIVER", "dummy");
+        });
+        winapi::kernel32::init_state(0x40_0000, 0..0);
+        super::register();
+        let mut memory = runtime::Memory::leak_new(0x2_0000);
+        memory.null_page = false;
+        let mut ctx = runtime::Context::new(
+            runtime::CPU::default(),
+            0,
+            1,
+            memory,
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
+        let user32 = winapi::kernel32::lock().dlls.load_library("user32.dll");
+        assert_ne!(user32, 0);
+        // (A name below 0x10000 would be read as an ordinal.)
+        let mut find = |name: &str| {
+            for (i, b) in name.bytes().chain([0]).enumerate() {
+                ctx.memory.write::<u8>(0x1_0000 + i as u32, b);
+            }
+            let addr =
+                winapi::kernel32::GetProcAddress(&mut ctx, user32, winapi::Ptr::new(0x1_0000));
+            (addr, winapi::kernel32::GetLastError(&mut ctx))
+        };
+        assert_eq!(winapi::WIN64_ONLY.len(), 8);
+        for name in winapi::WIN64_ONLY {
+            let (dll, func) = name.split_once("::").unwrap();
+            assert_eq!(dll, "user32");
+            assert!(
+                winapi::BUILTIN_TABLE.iter().any(|(n, _)| n == name),
+                "{name}"
+            );
+            assert_eq!(find(func), (0, 127), "{func}");
+        }
+        assert_ne!(find("GetWindowLongA").0, 0);
     }
 
     #[test]

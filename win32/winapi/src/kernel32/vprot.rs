@@ -31,10 +31,14 @@ struct Region {
 /// Reservations by base address.
 static REGIONS: Mutex<BTreeMap<u32, Region>> = Mutex::new(BTreeMap::new());
 
-fn regions() -> std::sync::MutexGuard<'static, BTreeMap<u32, Region>> {
-    REGIONS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn regions() -> crate::gil::lock_audit::RankedMutexGuard<BTreeMap<u32, Region>> {
+    let audit = crate::gil::lock_audit::push(crate::gil::lock_audit::VPROT, "kernel32::vprot");
+    crate::gil::lock_audit::RankedMutexGuard::new(
+        REGIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        audit,
+    )
 }
 
 /// Whether VirtualAlloc and VirtualProtect accept `prot` for private memory: exactly one of
@@ -91,10 +95,15 @@ pub fn reserved(base: u32, size: u32, alloc_type: u32, prot: u32) {
 
 /// HeapCreate's first segment at `base`: `size` bytes committed with `prot`, as one allocation.
 pub fn reserved_heap(base: u32, size: u32, prot: u32) {
-    reserved(base, size, MEM_COMMIT, prot);
-    if let Some(region) = regions().get_mut(&base) {
-        region.heap = true;
-    }
+    let n = (u64::from(size).saturating_add(u64::from(PAGE - 1)) >> 12) as usize;
+    regions().insert(
+        base,
+        Region {
+            alloc_prot: prot,
+            pages: vec![prot as u16; n],
+            heap: true,
+        },
+    );
 }
 
 /// VirtualAlloc(MEM_COMMIT) at `addr` inside a reservation: those pages are committed with
@@ -183,6 +192,16 @@ pub fn protect(addr: u32, size: u32, prot: u32) -> Option<Result<u32, u32>> {
     let old = pages.first().copied().map_or(0, u32::from);
     pages.fill(prot as u16);
     Some(Ok(old))
+}
+
+/// The whole reservation holding `addr`: (base, length in bytes).
+pub fn reservation(addr: u32) -> Option<(u32, u64)> {
+    let r = regions();
+    let base = region_of(&r, addr)?;
+    let len = u64::try_from(r.get(&base)?.pages.len())
+        .ok()?
+        .checked_mul(u64::from(PAGE))?;
+    Some((base, len))
 }
 
 /// What VirtualQuery reports for an address inside a reservation.

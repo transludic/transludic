@@ -129,6 +129,7 @@ pub fn longjmp(ctx: &mut Context, buf: u32, val: i32) -> i32 {
         panic!("longjmp from block-mode code: translate with tc --functions");
     }
     let target = if ctx.cpu.long_mode() {
+        ctx.jump_frame = 0;
         longjmp64(ctx, buf)
     } else {
         let m = &ctx.memory;
@@ -143,6 +144,10 @@ pub fn longjmp(ctx: &mut Context, buf: u32, val: i32) -> i32 {
         let fs = r.fs_base;
         let target = m.read::<u32>(buf + x86::EIP);
         ctx.memory.write::<u32>(fs, seh);
+        // H20: set jump_frame to the target's post-return esp so a longjmp after a
+        // compiled-code-caught C++ exception (`resume_in_self`) is judged by its own target
+        // frame rather than a stale `cxx_eh` jump_frame.
+        ctx.jump_frame = ctx.cpu.regs.esp.wrapping_add(4);
         target
     };
     log::trace!("longjmp to {target:#x} ({val})");

@@ -211,7 +211,7 @@ fn exists(name: &str) -> bool {
 // provenance: wine-informed dlls/ntdll/loader.c RtlGetSearchPath
 /// The directories SearchPath looks in by default (Wine: RtlGetSearchPath): the program's
 /// directory, the current directory, the system and Windows directories, then PATH.
-fn default_search_path() -> Vec<String> {
+pub(crate) fn default_search_path() -> Vec<String> {
     let mut dirs = Vec::new();
     if let Some(exe) = super::dll::module_path(0) {
         if let Some((dir, _)) = exe.rsplit_once('\\') {
@@ -219,8 +219,18 @@ fn default_search_path() -> Vec<String> {
         }
     }
     dirs.push(".".to_string());
-    dirs.push(super::wide::SYSTEM_DIR.to_string());
-    dirs.push(super::wide::WINDOWS_DIR.to_string());
+    dirs.extend(system_search_path());
+    dirs
+}
+
+// provenance: wine-informed dlls/ntdll/loader.c RtlGetSearchPath
+/// The end of `default_search_path`, after the program's and the current directory: the system and
+/// Windows directories, then PATH's.
+pub(crate) fn system_search_path() -> Vec<String> {
+    let mut dirs = vec![
+        super::wide::SYSTEM_DIR.to_string(),
+        super::wide::WINDOWS_DIR.to_string(),
+    ];
     if let Some(path) = super::env::env_get("PATH") {
         dirs.extend(
             path.split(';')
@@ -436,7 +446,7 @@ fn put_path(ctx: &mut Context, at: u32, path: &str) {
 }
 
 // Wine: dlls/kernelbase/memory.c LocalLock
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LocalLock(ctx: &mut Context, hMem: u32) -> u32 {
     super::hlocal::local_lock(ctx, hMem)
 }
@@ -444,7 +454,7 @@ pub fn LocalLock(ctx: &mut Context, hMem: u32) -> u32 {
 /// LocalUnlock: a fixed block is FALSE with ERROR_NOT_LOCKED (GlobalUnlock's TRUE is
 /// kernel32's own), a moveable one's lock count goes down.
 // Wine: dlls/kernelbase/memory.c LocalUnlock
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LocalUnlock(ctx: &mut Context, hMem: u32) -> bool {
     super::hlocal::local_unlock(ctx, hMem)
 }

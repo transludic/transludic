@@ -19,6 +19,7 @@
  * - `commands` counts the WebGPU calls made (the page's GL_STATS line reports them per frame). */
 import { setGameSize } from "./screen.js";
 import { REJECTED, settle } from "./gpuloss.js";
+import { GAMMA_WGSL, gammaWords } from "./gamma.js";
 
 export const MAGIC = 0x55475057;
 
@@ -182,6 +183,12 @@ struct V { @builtin(position) p: vec4f, @location(0) uv: vec2f };
 }
 @fragment fn fs(v: V) -> @location(0) vec4f { return textureSampleLevel(t, s, v.uv, 0.0); }`;
 
+/** BLIT_WGSL through the display's gamma ramp (gamma.ts): the present's, while there is a ramp. */
+const GAMMA_BLIT_WGSL = `${BLIT_WGSL.slice(0, BLIT_WGSL.indexOf("@fragment"))}
+@group(0) @binding(3) var<uniform> ramp: array<vec4u, 48>;
+${GAMMA_WGSL}
+@fragment fn fs(v: V) -> @location(0) vec4f { return vec4f(shown(textureSampleLevel(t, s, v.uv, 0.0).rgb), 1.0); }`;
+
 const CLEAR_WGSL = `
 @group(0) @binding(0) var<storage, read> aux: array<vec4f>;
 struct V { @builtin(position) p: vec4f, @location(0) @interpolate(flat) k: u32 };
@@ -247,6 +254,11 @@ export class WebGPUPlayer {
   private auxLayout: any;
   private clearPipes = new Map<string, any>();
   private blitPipes = new Map<string, any>();
+  /** The gamma ramp's blit, made with the first ramp: its bind group layout, pipeline and uniform
+   * buffer, and the ramp (gammaWords) the buffer holds. */
+  private gamma: { layout: any; pipe: any; buffer: any; holds?: Uint32Array } | undefined;
+  /** The view last presented, until anything is recorded after it: what `reshow` shows again. */
+  private shownView: any;
   private blitGroups = new Map<string, any>();
   private samplers: any[] = [];
   private errors = 0;
@@ -334,6 +346,7 @@ export class WebGPUPlayer {
               }
               const o = this.objs[u[p]!];
               if (o && (o.destroy)) this.destroyAfterSubmit.push(o);
+              this.shownView = undefined; // (it may be the one going)
               if (o?.__desc) this.dropSpares(o.__desc);
               this.objs[u[p]!] = null;
               if (o) this.unshadow(o);
@@ -854,7 +867,7 @@ export class WebGPUPlayer {
   }
 
   private encoder() {
-    if (!this.enc) { this.enc = this.device.createCommandEncoder(); this.commands++; }
+    if (!this.enc) { this.enc = this.device.createCommandEncoder(); this.commands++; this.shownView = undefined; }
     return this.enc;
   }
 
@@ -1117,15 +1130,46 @@ export class WebGPUPlayer {
     if (flags & 4 && sh.stencilRef !== undefined) { pass.setStencilReference(sh.stencilRef); this.commands++; }
   }
 
-  /** Draw `src` scaled into `dst`'s rectangle (a pass of its own). */
-  private blit(src: any, dst: any, s: number[], d: number[], linear: number) {
+  /** The gamma ramp's blit (see `gamma`), its buffer holding `ramp`. */
+  private gammaBlit(ramp: Uint32Array) {
+    if (!this.gamma) {
+      const G = (globalThis as any).GPUBufferUsage;
+      const layout = this.device.createBindGroupLayout({
+        entries: [
+          { binding: 0, visibility: 3, texture: { sampleType: "float" } },
+          { binding: 1, visibility: 3, sampler: { type: "filtering" } },
+          { binding: 2, visibility: 3, buffer: { type: "read-only-storage" } },
+          { binding: 3, visibility: 2, buffer: { type: "uniform" } },
+        ],
+      });
+      const module = this.device.createShaderModule({ code: GAMMA_BLIT_WGSL });
+      const pipe = this.device.createRenderPipeline({
+        layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+        vertex: { module, entryPoint: "vs" },
+        fragment: { module, entryPoint: "fs", targets: [{ format: this.format }] },
+        primitive: { topology: "triangle-list" },
+      });
+      this.gamma = { layout, pipe, buffer: this.device.createBuffer({ size: ramp.byteLength, usage: G.UNIFORM | G.COPY_DST, label: "player gamma ramp" }) };
+    }
+    if (this.gamma.holds !== ramp) {
+      this.queue.writeBuffer(this.gamma.buffer, 0, ramp);
+      this.gamma.holds = ramp;
+      this.commands++;
+    }
+    return this.gamma;
+  }
+
+  /** Draw `src` scaled into `dst`'s rectangle (a pass of its own), through the gamma `ramp` if
+   * given (the present's blit, to the canvas). */
+  private blit(src: any, dst: any, s: number[], d: number[], linear: number, ramp?: Uint32Array) {
     this.applyClearOnly();
     this.endPass();
     // Its values before the encoder is taken: a full aux submits, which finishes the encoder.
     const k = this.auxPush([s[0]! / src.__w, s[1]! / src.__h, s[2]! / src.__w, s[3]! / src.__h], [0, 0, 0, 0]);
     const encoder = this.encoder();
     const fmt = dst.__tex ? dst.__tex.format : this.format;
-    let pl = this.blitPipes.get(fmt);
+    const gamma = ramp && this.gammaBlit(ramp);
+    let pl = gamma ? gamma.pipe : this.blitPipes.get(fmt);
     if (!pl) {
       const module = this.device.createShaderModule({ code: BLIT_WGSL });
       pl = this.device.createRenderPipeline({
@@ -1136,8 +1180,10 @@ export class WebGPUPlayer {
       });
       this.blitPipes.set(fmt, pl);
     }
-    let bg = src.__blit?.[linear];
-    if (!bg) {
+    let bg = gamma ? src.__gammaBlit : src.__blit?.[linear];
+    if (!bg && gamma) {
+      bg = src.__gammaBlit = this.device.createBindGroup({ layout: gamma.layout, entries: [{ binding: 0, resource: src }, { binding: 1, resource: this.samplers[linear ? 1 : 0] }, { binding: 2, resource: { buffer: this.aux } }, { binding: 3, resource: { buffer: gamma.buffer } }] });
+    } else if (!bg) {
       bg = this.device.createBindGroup({ layout: this.auxLayout, entries: [{ binding: 0, resource: src }, { binding: 1, resource: this.samplers[linear ? 1 : 0] }, { binding: 2, resource: { buffer: this.aux } }] });
       (src.__blit ??= [])[linear] = bg;
     }
@@ -1162,9 +1208,8 @@ export class WebGPUPlayer {
   /** Cap on `inFlight` (INFLIGHT; a field for the tests). */
   inflightCap = INFLIGHT;
 
-  /** Show the frame; a promise when the worker should wait for the GPU before the next (more than
-   * `inflightCap` frames queued). */
-  private present(view: any): Promise<void> | undefined {
+  /** Draw the frame in `view` to the canvas, through the display's gamma ramp. */
+  private toCanvas(view: any) {
     this.applyClearOnly();
     this.endPass();
     const out = this.ctx.getCurrentTexture();
@@ -1172,8 +1217,24 @@ export class WebGPUPlayer {
     ov.__w = out.width;
     ov.__h = out.height;
     this.commands += 2;
-    this.blit(view, ov, [0, 0, view.__w, view.__h], [0, 0, out.width, PAD ? this.frameH : out.height], 1);
+    this.blit(view, ov, [0, 0, view.__w, view.__h], [0, 0, out.width, PAD ? this.frameH : out.height], 1, gammaWords());
     this.submit();
+  }
+
+  /** The gamma ramp changed: show the last frame through it, if the program has recorded nothing
+   * since (else its next present does: the target may hold half a frame). */
+  reshow() {
+    const view = this.shownView;
+    if (!view || this.enc || this.pendingClear) return;
+    this.toCanvas(view);
+    this.shownView = view;
+  }
+
+  /** Show the frame; a promise when the worker should wait for the GPU before the next (more than
+   * `inflightCap` frames queued). */
+  private present(view: any): Promise<void> | undefined {
+    this.toCanvas(view);
+    this.shownView = view;
     this.presented++;
     if (DUMP && this.presented === DUMP) {
       const all = this.dumps.map((f) => f());

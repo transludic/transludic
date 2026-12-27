@@ -47,34 +47,27 @@ fn fail(err: u32) -> u32 {
     0
 }
 
-/// OpenSCManagerA: a handle to the local manager's active database. A remote machine isn't
-/// reachable (RPC_S_SERVER_UNAVAILABLE, Windows; todo_wine), a database other than
-/// "ServicesActive" is ERROR_INVALID_NAME ("ServicesFailed": ERROR_DATABASE_DOES_NOT_EXIST),
-/// and write rights are ERROR_ACCESS_DENIED, as for a standard user on Windows (Wine's tests
-/// skip on it; Wine runs as an administrator and grants them: faked).
-// provenance: wine-informed dlls/sechost/service.c OpenSCManagerW
-// Wine: dlls/sechost/service.c OpenSCManagerW; dlls/advapi32/tests/service.c test_open_scm
-#[win32_derive::dllexport]
-pub fn OpenSCManagerA(
-    ctx: &mut Context,
-    lpMachineName: u32,
-    lpDatabaseName: u32,
-    dwDesiredAccess: u32,
-) -> u32 {
-    let mem = &ctx.memory;
-    if crate::guest::cstr(mem, lpMachineName).is_some_and(|m| !m.is_empty()) {
-        return fail(RPC_S_SERVER_UNAVAILABLE);
+fn is_local_machine_name(name: &str) -> bool {
+    if name.is_empty() {
+        return true;
     }
-    if let Some(db) = crate::guest::cstr(mem, lpDatabaseName) {
-        if db.eq_ignore_ascii_case(b"ServicesFailed") {
+    let stripped = name.strip_prefix("\\\\").unwrap_or(name);
+    stripped.eq_ignore_ascii_case("THESEUS")
+}
+
+fn open_scm(machine: Option<String>, db: Option<String>, dwDesiredAccess: u32) -> u32 {
+    if let Some(m) = machine.as_deref() {
+        if !is_local_machine_name(m) {
+            return fail(RPC_S_SERVER_UNAVAILABLE);
+        }
+    }
+    if let Some(d) = db.as_deref() {
+        if d.eq_ignore_ascii_case("ServicesFailed") {
             return fail(ERROR_DATABASE_DOES_NOT_EXIST);
         }
-        if !db.eq_ignore_ascii_case(b"ServicesActive") {
+        if !d.is_empty() && !d.eq_ignore_ascii_case("ServicesActive") {
             return fail(ERROR_INVALID_NAME);
         }
-    } else if lpDatabaseName != 0 {
-        crate::guest::bad_pointer("OpenSCManagerA", lpDatabaseName);
-        return fail(ERROR_INVALID_ADDRESS);
     }
     if dwDesiredAccess & SCM_WRITE_RIGHTS != 0 {
         crate::faked::faked!(
@@ -87,6 +80,54 @@ pub fn OpenSCManagerA(
     handles().push(h);
     crate::kernel32::set_last_error(0);
     h
+}
+
+/// OpenSCManagerA: a handle to the local manager's active database. Accepts NULL, "", or the
+/// local computer name ("THESEUS" / "\\\\THESEUS"); any other remote machine is
+/// RPC_S_SERVER_UNAVAILABLE.
+// provenance: wine-informed dlls/sechost/service.c OpenSCManagerW
+// Wine: dlls/sechost/service.c OpenSCManagerW; dlls/advapi32/tests/service.c test_open_scm
+#[win32_derive::dllexport]
+pub fn OpenSCManagerA(
+    ctx: &mut Context,
+    lpMachineName: u32,
+    lpDatabaseName: u32,
+    dwDesiredAccess: u32,
+) -> u32 {
+    let mem = &ctx.memory;
+    let machine = if lpMachineName != 0 {
+        let Some(b) = crate::guest::cstr(mem, lpMachineName) else {
+            crate::guest::bad_pointer("OpenSCManagerA", lpMachineName);
+            return fail(ERROR_INVALID_ADDRESS);
+        };
+        Some(String::from_utf8_lossy(b).into_owned())
+    } else {
+        None
+    };
+    let db = if lpDatabaseName != 0 {
+        let Some(b) = crate::guest::cstr(mem, lpDatabaseName) else {
+            crate::guest::bad_pointer("OpenSCManagerA", lpDatabaseName);
+            return fail(ERROR_INVALID_ADDRESS);
+        };
+        Some(String::from_utf8_lossy(b).into_owned())
+    } else {
+        None
+    };
+    open_scm(machine, db, dwDesiredAccess)
+}
+
+/// OpenSCManagerW: wide variant of OpenSCManagerA.
+// Wine: dlls/sechost/service.c OpenSCManagerW
+#[win32_derive::dllexport]
+pub fn OpenSCManagerW(
+    ctx: &mut Context,
+    lpMachineName: u32,
+    lpDatabaseName: u32,
+    dwDesiredAccess: u32,
+) -> u32 {
+    let machine = (lpMachineName != 0).then(|| super::wide_arg(ctx, lpMachineName));
+    let db = (lpDatabaseName != 0).then(|| super::wide_arg(ctx, lpDatabaseName));
+    open_scm(machine, db, dwDesiredAccess)
 }
 
 /// CloseServiceHandle: TRUE for an open handle, else FALSE with ERROR_INVALID_HANDLE.

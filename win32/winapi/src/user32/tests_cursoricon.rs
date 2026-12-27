@@ -435,3 +435,77 @@ fn get_icon_info_of_a_file_cursor_is_logged() {
         },
     );
 }
+
+/// N2: CreateIconIndirect copies non-display-depth CreateBitmap colour bitmaps (e.g. 8-bpp
+/// and 24-bpp DDBs that SelectObject refuses on a 32-bpp display) via the fallback path
+/// instead of dropping them as black.
+#[test]
+fn create_icon_indirect_copies_non_display_depth_ddb_color() {
+    own(
+        concat!(
+            module_path!(),
+            "::create_icon_indirect_copies_non_display_depth_ddb_color"
+        ),
+        |ctx| {
+            let mask = bitmap(ctx, 2, 2, 1);
+
+            // 24-bpp 2x2 CreateBitmap DDB (WORD-aligned row stride = 6 bytes per row):
+            // pixel (0,0) = BGR(0x10, 0x20, 0x30) -> RGB(0x30, 0x20, 0x10) -> COLORREF 0x00102030.
+            let raw24: [u8; 12] = [
+                0x10, 0x20, 0x30, 0x40, 0x50, 0x60, // row 0
+                0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, // row 1
+            ];
+            let src24_addr = 0x1_4000u32;
+            assert!(crate::guest::write_bytes(
+                &mut ctx.memory,
+                src24_addr,
+                &raw24
+            ));
+            let color24 = CreateBitmap(ctx, 2, 2, 1, 24, src24_addr).to_raw();
+            assert_ne!(color24, 0);
+
+            let icon = create(ctx, true, 0, mask, color24);
+            assert_ne!(icon, 0);
+            assert!(GetIconInfo(ctx, icon, OUT));
+            let [_, _, _, hbm_mask, hbm_color]: [u32; 5] = ctx.memory.read(OUT);
+            assert_ne!(hbm_color, 0);
+            let dc = gdi32::CreateCompatibleDC(ctx, HANDLE::null());
+            let prev = gdi32::SelectObject(ctx, dc, HANDLE::from_raw(hbm_color));
+            assert!(!prev.is_null());
+            assert_eq!(gdi32::GetPixel(ctx, dc, 0, 0), 0x0010_2030);
+            assert_eq!(gdi32::GetPixel(ctx, dc, 1, 0), 0x0040_5060);
+            assert_eq!(gdi32::GetPixel(ctx, dc, 0, 1), 0x0070_8090);
+            assert_eq!(gdi32::GetPixel(ctx, dc, 1, 1), 0x00a0_b0c0);
+            gdi32::SelectObject(ctx, dc, prev);
+            DeleteObject(ctx, HANDLE::from_raw(hbm_mask));
+            DeleteObject(ctx, HANDLE::from_raw(hbm_color));
+            assert_eq!(DestroyIcon(ctx, icon), 1);
+            DeleteObject(ctx, HANDLE::from_raw(color24));
+
+            // 8-bpp 2x2 CreateBitmap DDB: index 255 is white (0x00ffffff) in the default palette.
+            let raw8: [u8; 4] = [0xff, 0x00, 0x00, 0xff];
+            let src8_addr = 0x1_4100u32;
+            assert!(crate::guest::write_bytes(&mut ctx.memory, src8_addr, &raw8));
+            let color8 = CreateBitmap(ctx, 2, 2, 1, 8, src8_addr).to_raw();
+            assert_ne!(color8, 0);
+
+            let icon8 = create(ctx, true, 0, mask, color8);
+            assert_ne!(icon8, 0);
+            assert!(GetIconInfo(ctx, icon8, OUT));
+            let [_, _, _, hbm_mask8, hbm_color8]: [u32; 5] = ctx.memory.read(OUT);
+            assert_ne!(hbm_color8, 0);
+            let prev = gdi32::SelectObject(ctx, dc, HANDLE::from_raw(hbm_color8));
+            assert!(!prev.is_null());
+            assert_eq!(gdi32::GetPixel(ctx, dc, 0, 0), 0x00ff_ffff);
+            assert_eq!(gdi32::GetPixel(ctx, dc, 1, 0), 0x0000_0000);
+            assert_eq!(gdi32::GetPixel(ctx, dc, 1, 1), 0x00ff_ffff);
+            gdi32::SelectObject(ctx, dc, prev);
+            gdi32::DeleteDC(ctx, dc);
+            DeleteObject(ctx, HANDLE::from_raw(hbm_mask8));
+            DeleteObject(ctx, HANDLE::from_raw(hbm_color8));
+            assert_eq!(DestroyIcon(ctx, icon8), 1);
+            DeleteObject(ctx, HANDLE::from_raw(color8));
+            DeleteObject(ctx, HANDLE::from_raw(mask));
+        },
+    );
+}

@@ -6,7 +6,7 @@
 use super::*;
 use crate::{
     FromABIParam, Ptr,
-    test_util::{CALLBACK_4, CALLBACK_A, ON_CALLBACK, context_of, in_own_process},
+    test_util::{CALLBACK_4, CALLBACK_A, CALLBACK_B, ON_CALLBACK, context_of, in_own_process},
     user32::{CreateWindowExA, GetWindowLongA, HWND, RegisterClassExA, SetWindowLongA},
 };
 
@@ -16,8 +16,9 @@ const NORMAL: u32 = 0x8;
 const TEST_PROC: u32 = CALLBACK_4;
 /// d3d6's DDrawWindowProc's address here: never called through it (CALLBACK_A takes 5 arguments).
 const HOOK: u32 = CALLBACK_A;
-/// Another procedure the program sets (Wine's DefWindowProcA; 0 is DefWindowProc).
-const OTHER: u32 = 0;
+/// Another procedure the program sets (Wine's DefWindowProcA; not 0, which SetWindowLong takes
+/// as the class's procedure).
+const OTHER: u32 = CALLBACK_B;
 const OUT: u32 = 0x2010;
 
 /// A context with a heap, "DDrawWindowProc" at HOOK, a table window (RegisterClassExA) whose
@@ -30,10 +31,10 @@ fn setup() -> (runtime::Context, HWND, u32) {
     crate::kernel32::register_export(DLL, crate::ddraw::focus_window::EXPORT, HOOK);
     ON_CALLBACK.with(|c| {
         *c.borrow_mut() = Some(Box::new(|ctx: &mut runtime::Context, addr, a| {
-            // HOOK (a five-argument callback) stands for ddraw's procedure, which takes
+            // HOOK (a five-argument callback, as OTHER is) stands for ddraw's procedure, which takes
             // four: messages user32 sends the subclassed window (SetCooperativeLevel's
             // activation) must not pop a fifth.
-            if addr == HOOK {
+            if addr == HOOK || addr == OTHER {
                 ctx.cpu.regs.esp -= 4;
             }
             ctx.cpu.regs.eax = u32::from(a[1] == 0x81); // WM_NCCREATE

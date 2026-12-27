@@ -211,8 +211,8 @@ fn the_counter_cursor_opt_in_reaches_a_real_mode_program() {
         let exe = runtime::EXEData {
             image_base: 0x2100 << 4,
             resources: 0..0,
-            blocks: &[],
-            funcs: &[],
+            blocks: runtime::CodeMap::EMPTY,
+            funcs: runtime::CodeMap::EMPTY,
             init: |_, _, _| {},
             entry_point: runtime::Cont(dummy_entry, 0),
         };
@@ -232,8 +232,8 @@ fn the_x87_precision_control_opt_in_reaches_a_real_mode_program() {
         let exe = runtime::EXEData {
             image_base: 0x2100 << 4,
             resources: 0..0,
-            blocks: &[],
-            funcs: &[],
+            blocks: runtime::CodeMap::EMPTY,
+            funcs: runtime::CodeMap::EMPTY,
             init: |_, _, _| {},
             entry_point: runtime::Cont(dummy_entry, 0),
         };

@@ -162,18 +162,38 @@ fn mci_sysinfo(ctx: &mut Context, all: bool, flags: u32, parms: u32) -> u32 {
     0
 }
 
+/// Shared dispatch for mciSendCommandA and mciSendCommandW.
+// provenance: wine-informed dlls/winmm/mci.c mciSendCommandA, mciSendCommandW, MCI_SendCommand (LGPL-2.1-or-later)
+fn mci_send_command(ctx: &mut Context, mciId: u32, uMsg: u32, dwParam1: u32, dwParam2: u32) -> u32 {
+    const MCIERR_BASE: u32 = 256;
+    const MCIERR_INVALID_DEVICE_ID: u32 = MCIERR_BASE + 1;
+    const MCIERR_CANNOT_USE_ALL: u32 = MCIERR_BASE + 23;
+    const MCI_OPEN: u32 = 0x0803;
+    const MCI_CLOSE: u32 = 0x0804;
+    const MCI_STOP: u32 = 0x0808;
+    const MCI_PAUSE: u32 = 0x0809;
+    const MCI_SYSINFO: u32 = 0x0810;
+    let all = mciId & 0xffff == MCI_ALL_DEVICE_ID;
+    match uMsg & 0xffff {
+        MCI_OPEN => mci_open(ctx, dwParam1, dwParam2),
+        // Wine: dlls/winmm/mci.c MCI_SendCommand: MCI_CLOSE, MCI_STOP and MCI_PAUSE iterate
+        // open devices for MCI_ALL_DEVICE_ID and succeed (0) when none are open (mcicda.c:606).
+        MCI_CLOSE | MCI_STOP | MCI_PAUSE if all => 0,
+        MCI_SYSINFO => mci_sysinfo(ctx, all, dwParam1, dwParam2),
+        _ if all => MCIERR_CANNOT_USE_ALL,
+        _ => MCIERR_INVALID_DEVICE_ID,
+    }
+}
+
 // provenance: wine-informed dlls/winmm/mci.c mciSendCommandA, MCI_SendCommand (LGPL-2.1-or-later)
 /// mciSendCommandA: no MCI device can be opened here (no CD audio, sequencer, AVI or wave
 /// drivers), so it answers as Wine does when the device's driver won't load: MCI_OPEN is
 /// MCIERR_CANNOT_LOAD_DRIVER (MCIERR_NULL_PARAMETER_BLOCK without parameters), a command to a
-/// device id MCIERR_INVALID_DEVICE_ID (none is ever open), MCI_CLOSE of MCI_ALL_DEVICE_ID 0
-/// (nothing to close), MCI_SYSINFO as mci_sysinfo, any other command to MCI_ALL_DEVICE_ID
-/// MCIERR_CANNOT_USE_ALL.
-// Wine: dlls/winmm/mci.c mciSendCommandA -> MCI_SendCommand (MCI_Open: NULL parameters
-// MCIERR_NULL_PARAMETER_BLOCK; MCI_Close: no such device MCIERR_INVALID_DEVICE_ID; other
-// commands to MCI_ALL_DEVICE_ID MCIERR_CANNOT_USE_ALL, to a device MCI_SendCommandFrom32's
-// MCIERR_INVALID_DEVICE_ID); the answers recorded by deusex-web's tools/wineprobe/jksw_misc.c
-#[win32_derive::dllexport]
+/// device id MCIERR_INVALID_DEVICE_ID (none is ever open), MCI_CLOSE/MCI_STOP/MCI_PAUSE of
+/// MCI_ALL_DEVICE_ID 0 (nothing open), MCI_SYSINFO as mci_sysinfo, any other command to
+/// MCI_ALL_DEVICE_ID MCIERR_CANNOT_USE_ALL.
+// Wine: dlls/winmm/mci.c mciSendCommandA -> MCI_SendCommand
+#[win32_derive::dllexport(nolock)]
 pub fn mciSendCommandA(
     ctx: &mut Context,
     mciId: u32,
@@ -181,48 +201,63 @@ pub fn mciSendCommandA(
     dwParam1: u32,
     dwParam2: u32,
 ) -> u32 {
-    const MCIERR_BASE: u32 = 256;
-    const MCIERR_INVALID_DEVICE_ID: u32 = MCIERR_BASE + 1;
-    const MCIERR_CANNOT_USE_ALL: u32 = MCIERR_BASE + 23;
-    const MCI_OPEN: u32 = 0x0803;
-    const MCI_CLOSE: u32 = 0x0804;
-    const MCI_SYSINFO: u32 = 0x0810;
-    let all = mciId & 0xffff == MCI_ALL_DEVICE_ID;
-    match uMsg & 0xffff {
-        MCI_OPEN => mci_open(ctx, dwParam1, dwParam2),
-        MCI_CLOSE if all => 0,
-        MCI_SYSINFO => mci_sysinfo(ctx, all, dwParam1, dwParam2),
-        _ if all => MCIERR_CANNOT_USE_ALL,
-        _ => MCIERR_INVALID_DEVICE_ID,
+    mci_send_command(ctx, mciId, uMsg, dwParam1, dwParam2)
+}
+
+/// mciSendCommandW: wide counterpart of mciSendCommandA (same 32-bit parameter block layouts for
+/// MCI_OPEN and MCI_SYSINFO).
+// Wine: dlls/winmm/mci.c mciSendCommandW -> MCI_SendCommand
+#[win32_derive::dllexport(nolock)]
+pub fn mciSendCommandW(
+    ctx: &mut Context,
+    mciId: u32,
+    uMsg: u32,
+    dwParam1: u32,
+    dwParam2: u32,
+) -> u32 {
+    mci_send_command(ctx, mciId, uMsg, dwParam1, dwParam2)
+}
+
+/// mciGetDeviceIDA: returns MCI_ALL_DEVICE_ID (0xffff) for "all" (case-insensitive), and 0 for
+/// any other name since no MCI devices are open.
+// Wine: dlls/winmm/mci.c mciGetDeviceIDA -> mciGetDeviceIDW
+#[win32_derive::dllexport(nolock)]
+pub fn mciGetDeviceIDA(ctx: &mut Context, lpstrName: u32) -> u32 {
+    if lpstrName == 0 {
+        return 0;
+    }
+    let Some(name) = crate::guest::cstr(&ctx.memory, lpstrName) else {
+        crate::guest::bad_pointer("mciGetDeviceIDA lpstrName", lpstrName);
+        return 0;
+    };
+    if name.eq_ignore_ascii_case(b"all") {
+        MCI_ALL_DEVICE_ID
+    } else {
+        0
     }
 }
 
 /// mciSendStringA: the command string's verb and device, answered as mciSendCommandA answers
-/// the command (no MCI driver exists here, so no device is ever open). `sysinfo` is a faked
-/// MCIERR_UNRECOGNIZED_KEYWORD (its keywords aren't parsed).
+/// the command (no MCI driver exists here, so no device is ever open).
 /// - an empty string: MCIERR_MISSING_COMMAND_STRING; a known verb without a device:
 ///   MCIERR_MISSING_DEVICE_NAME; an unknown verb: MCIERR_UNRECOGNIZED_COMMAND (faked: no
 ///   driver command tables are parsed);
+/// - `sysinfo <device> <quantity|name <n>|installname> [open] [wait] [notify]`: parsed per
+///   Wine's MCI_SYSINFO rules; `quantity` writes `"0"` to the return buffer;
 /// - a device name that isn't an installed type (MCI_INSTALLED_TYPES) or a file name:
 ///   MCIERR_INVALID_DEVICE_NAME;
 /// - `open <device>`: MCI_OPEN by type name, or by element for a file name (a '.', '\\' or
 ///   ':' in it), so MCIERR_CANNOT_LOAD_DRIVER (CD audio included) or MCIERR_EXTENSION_NOT_FOUND;
-/// - `close all`: 0 (nothing open); another core verb to `all`: MCIERR_CANNOT_USE_ALL, a
-///   device type's verb (cue, put, ...): MCIERR_UNRECOGNIZED_COMMAND;
+/// - `close/stop/pause all`: 0 (nothing open); another core verb to `all`: MCIERR_CANNOT_USE_ALL,
+///   a device type's verb (cue, put, ...): MCIERR_UNRECOGNIZED_COMMAND;
 /// - `close <device>`: MCIERR_INVALID_DEVICE_NAME (not open; faked: no oracle);
 /// - any other verb to a device: the device is auto-opened first, which with `notify` is
 ///   MCIERR_NOTIFY_ON_AUTO_OPEN (native, before the open is tried), and otherwise fails as
 ///   `open <device>` does (CD audio: the "set cdaudio audio all on|off" of Abe's Oddysee).
-/// A non-NULL return buffer of non-zero length holds "" (no command here returns text).
-// provenance: wine-informed dlls/winmm/tests/mci.c and mcicda.c expectations (LGPL-2.1-or-later):
-// "" MCIERR_MISSING_COMMAND_STRING and "open" MCIERR_MISSING_DEVICE_NAME with the buffer
-// emptied (mci.c test_mciParser); "open cdaudio ..." without a drive MCIERR_CANNOT_LOAD_DRIVER
-// (mcicda.c, and deusex-web tools/wineprobe/jksw_misc.c's mci_open_cdaudio ret=266); an
-// auto-open's error is the open's (mci.c "mci auto-open play returned"); with notify, native's
-// MCIERR_NOTIFY_ON_AUTO_OPEN (mci.c, todo_wine). Not from Wine's implementation.
-// Wine: dlls/winmm/mci.c mciSendStringA (cited for its answers as the tests above check them;
-// its source wasn't read)
-#[win32_derive::dllexport]
+/// A non-NULL return buffer of non-zero length holds "" when no text was returned.
+// provenance: wine-informed dlls/winmm/tests/mci.c and mcicda.c expectations (LGPL-2.1-or-later)
+// Wine: dlls/winmm/mci.c mciSendStringA
+#[win32_derive::dllexport(nolock)]
 pub fn mciSendStringA(
     ctx: &mut Context,
     lpstrCommand: u32,
@@ -231,9 +266,8 @@ pub fn mciSendStringA(
     hwndCallback: u32,
 ) -> u32 {
     let _ = hwndCallback;
-    let err = mci_string(ctx, lpstrCommand);
-    // No command here returns text: the buffer holds "" on success too, as on Windows.
-    if lpstrReturnString != 0 && uReturnLength != 0 {
+    let (err, wrote) = mci_string(ctx, lpstrCommand, lpstrReturnString, uReturnLength);
+    if !wrote && lpstrReturnString != 0 && uReturnLength != 0 {
         if !crate::guest::write_bytes(&mut ctx.memory, lpstrReturnString, &[0]) {
             crate::guest::bad_pointer("mciSendStringA lpstrReturnString", lpstrReturnString);
         }
@@ -257,7 +291,7 @@ const MCI_VERBS: &[(&str, u32)] = &[
     ("stop", 0x808),
     ("pause", 0x809),
     ("info", 0x80a),
-    ("getdevcaps", 0x80b),
+    ("capability", 0x80b),
     ("spin", 0x80c),
     ("set", 0x80d),
     ("step", 0x80e),
@@ -321,27 +355,190 @@ fn mci_words(s: &[u8]) -> Vec<&[u8]> {
     words
 }
 
-fn mci_string(ctx: &mut Context, command: u32) -> u32 {
+/// Known MCI_DEVTYPE_* resource names accepted by `sysinfo <type> quantity|name`
+/// (Wine: dlls/winmm/winmm_res.rc MCI_DEVTYPE_VCR..MCI_DEVTYPE_SEQUENCER). Note that
+/// `"avivideo"` is intentionally absent (returns MCIERR_DEVICE_TYPE_REQUIRED, mci.c:325).
+const MCI_DEVTYPE_NAMES: &[&str] = &[
+    "vcr",
+    "videodisc",
+    "overlay",
+    "cdaudio",
+    "dat",
+    "scanner",
+    "animation",
+    "digitalvideo",
+    "other",
+    "waveaudio",
+    "sequencer",
+];
+
+/// Parse and answer `sysinfo <device> <keywords...>` for `mciSendStringA`.
+// Wine: dlls/winmm/mci.c MCI_SysInfo, mciSendStringW (sysinfo keywords), tests/mci.c
+fn mci_sysinfo_string(
+    ctx: &mut Context,
+    device: &[u8],
+    args: &[&[u8]],
+    ret_buf: u32,
+    ret_len: u32,
+) -> (u32, bool) {
+    const MCIERR_UNRECOGNIZED_KEYWORD: u32 = MCIERR_BASE + 3;
+    const MCIERR_INVALID_DEVICE_NAME: u32 = MCIERR_BASE + 7;
+    const MCIERR_PARAM_OVERFLOW: u32 = MCIERR_BASE + 12;
+    const MCIERR_BAD_INTEGER: u32 = MCIERR_BASE + 14;
+    const MCIERR_CANNOT_USE_ALL: u32 = MCIERR_BASE + 23;
+    const MCIERR_OUTOFRANGE: u32 = MCIERR_BASE + 26;
+    const MCIERR_FLAGS_NOT_COMPATIBLE: u32 = MCIERR_BASE + 28;
+    const MCIERR_DEVICE_TYPE_REQUIRED: u32 = MCIERR_BASE + 29;
+    const MCIERR_DUPLICATE_FLAGS: u32 = MCIERR_BASE + 39;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Quantity,
+        Name,
+        InstallName,
+    }
+
+    let mut open = false;
+    let mut notify = false;
+    let mut wait = false;
+    let mut kind: Option<Kind> = None;
+    let mut i = 0usize;
+    while let Some(&w) = args.get(i) {
+        i = i.saturating_add(1);
+        if w.eq_ignore_ascii_case(b"open") {
+            if open {
+                return (MCIERR_DUPLICATE_FLAGS, false);
+            }
+            open = true;
+        } else if w.eq_ignore_ascii_case(b"notify") {
+            if notify {
+                return (MCIERR_DUPLICATE_FLAGS, false);
+            }
+            notify = true;
+        } else if w.eq_ignore_ascii_case(b"wait") {
+            if wait {
+                return (MCIERR_DUPLICATE_FLAGS, false);
+            }
+            wait = true;
+        } else if w.eq_ignore_ascii_case(b"quantity") {
+            match kind {
+                None => kind = Some(Kind::Quantity),
+                Some(Kind::Quantity) => return (MCIERR_DUPLICATE_FLAGS, false),
+                Some(_) => return (MCIERR_FLAGS_NOT_COMPATIBLE, false),
+            }
+        } else if w.eq_ignore_ascii_case(b"installname") {
+            match kind {
+                None => kind = Some(Kind::InstallName),
+                Some(Kind::InstallName) => return (MCIERR_DUPLICATE_FLAGS, false),
+                Some(_) => return (MCIERR_FLAGS_NOT_COMPATIBLE, false),
+            }
+        } else if w.eq_ignore_ascii_case(b"name") {
+            match kind {
+                None => kind = Some(Kind::Name),
+                Some(Kind::Name) => return (MCIERR_DUPLICATE_FLAGS, false),
+                Some(_) => return (MCIERR_FLAGS_NOT_COMPATIBLE, false),
+            }
+            let Some(&num) = args.get(i) else {
+                return (MCIERR_BAD_INTEGER, false);
+            };
+            i = i.saturating_add(1);
+            let ok_int = !num.is_empty()
+                && num.iter().all(u8::is_ascii_digit)
+                && std::str::from_utf8(num)
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .is_some();
+            if !ok_int {
+                return (MCIERR_BAD_INTEGER, false);
+            }
+        } else {
+            return (MCIERR_UNRECOGNIZED_KEYWORD, false);
+        }
+    }
+
+    let Some(kind) = kind else {
+        return (MCIERR_UNRECOGNIZED_KEYWORD, false);
+    };
+    let is_all = device.eq_ignore_ascii_case(b"all");
+    match kind {
+        Kind::InstallName => {
+            if open {
+                return (MCIERR_FLAGS_NOT_COMPATIBLE, false);
+            }
+            if is_all {
+                (MCIERR_CANNOT_USE_ALL, false)
+            } else {
+                (MCIERR_INVALID_DEVICE_NAME, false)
+            }
+        }
+        Kind::Name => {
+            let is_devtype = MCI_DEVTYPE_NAMES
+                .iter()
+                .any(|t| device.eq_ignore_ascii_case(t.as_bytes()));
+            if !is_all && !is_devtype {
+                return (MCIERR_DEVICE_TYPE_REQUIRED, false);
+            }
+            if !open {
+                crate::faked::faked!(
+                    "winmm",
+                    "mciSendStringA sysinfo name: no MCI drivers to name (MCIERR_OUTOFRANGE)"
+                );
+            }
+            (MCIERR_OUTOFRANGE, false)
+        }
+        Kind::Quantity => {
+            let is_devtype = MCI_DEVTYPE_NAMES
+                .iter()
+                .any(|t| device.eq_ignore_ascii_case(t.as_bytes()));
+            if !is_all && !is_devtype {
+                return (MCIERR_DEVICE_TYPE_REQUIRED, false);
+            }
+            if !open {
+                crate::faked::faked!(
+                    "winmm",
+                    "mciSendStringA sysinfo quantity: no MCI drivers installed (returns 0)"
+                );
+            }
+            // Wine: dlls/winmm/mci.c MCI_SysInfo / tests/mci.c:1164: NULL return buffer or a
+            // buffer too small for "0\0" returns MCIERR_PARAM_OVERFLOW.
+            if ret_buf == 0 || ret_len < 2 {
+                return (MCIERR_PARAM_OVERFLOW, false);
+            }
+            if !crate::guest::write_bytes(&mut ctx.memory, ret_buf, b"0\0") {
+                crate::guest::bad_pointer("mciSendStringA lpstrReturnString", ret_buf);
+                return (MCIERR_PARAM_OVERFLOW, false);
+            }
+            if notify {
+                crate::faked::faked!(
+                    "winmm",
+                    "mciSendStringA sysinfo: notify flag (MM_MCINOTIFY) is ignored"
+                );
+            }
+            (0, true)
+        }
+    }
+}
+
+fn mci_string(ctx: &mut Context, command: u32, ret_buf: u32, ret_len: u32) -> (u32, bool) {
     const MCIERR_UNRECOGNIZED_COMMAND: u32 = MCIERR_BASE + 5;
     const MCIERR_INVALID_DEVICE_NAME: u32 = MCIERR_BASE + 7;
     const MCIERR_MISSING_COMMAND_STRING: u32 = MCIERR_BASE + 11;
     const MCIERR_MISSING_DEVICE_NAME: u32 = MCIERR_BASE + 36;
     const MCIERR_NOTIFY_ON_AUTO_OPEN: u32 = MCIERR_BASE + 44;
-    const MCIERR_UNRECOGNIZED_KEYWORD: u32 = MCIERR_BASE + 3;
     const MCIERR_CANNOT_USE_ALL: u32 = MCIERR_BASE + 23;
     const MCI_CLOSE: u32 = 0x804;
     const MCI_OPEN: u32 = 0x803;
     const MCI_SYSINFO: u32 = 0x810;
     if command == 0 {
-        return MCIERR_MISSING_COMMAND_STRING;
+        return (MCIERR_MISSING_COMMAND_STRING, false);
     }
     let Some(text) = crate::guest::cstr(&ctx.memory, command) else {
         crate::guest::bad_pointer("mciSendStringA lpstrCommand", command);
-        return MCIERR_MISSING_COMMAND_STRING;
+        return (MCIERR_MISSING_COMMAND_STRING, false);
     };
     let words = mci_words(text);
     let Some(verb) = words.first() else {
-        return MCIERR_MISSING_COMMAND_STRING;
+        return (MCIERR_MISSING_COMMAND_STRING, false);
     };
     let Some(&(_, msg)) = MCI_VERBS
         .iter()
@@ -351,30 +548,30 @@ fn mci_string(ctx: &mut Context, command: u32) -> u32 {
             "winmm",
             "mciSendStringA: a verb outside the core MCI commands (no driver command tables): MCIERR_UNRECOGNIZED_COMMAND"
         );
-        return MCIERR_UNRECOGNIZED_COMMAND;
+        return (MCIERR_UNRECOGNIZED_COMMAND, false);
     };
-    let Some(device) = words.get(1) else {
-        return MCIERR_MISSING_DEVICE_NAME;
+    let Some(&device) = words.get(1) else {
+        return (MCIERR_MISSING_DEVICE_NAME, false);
     };
-    let has = |w: &[u8]| words.iter().skip(2).any(|x| x.eq_ignore_ascii_case(w));
+    let rest = words.get(2..).unwrap_or_default();
+    let has = |w: &[u8]| rest.iter().any(|x| x.eq_ignore_ascii_case(w));
     if msg == MCI_SYSINFO {
-        crate::faked::faked!(
-            "winmm",
-            "mciSendStringA sysinfo: its keywords aren't parsed, MCIERR_UNRECOGNIZED_KEYWORD"
-        );
-        return MCIERR_UNRECOGNIZED_KEYWORD;
+        let device = device.to_vec();
+        let owned_rest: Vec<Vec<u8>> = rest.iter().map(|s| s.to_vec()).collect();
+        let arg_slices: Vec<&[u8]> = owned_rest.iter().map(Vec::as_slice).collect();
+        return mci_sysinfo_string(ctx, &device, &arg_slices, ret_buf, ret_len);
     }
     if device.eq_ignore_ascii_case(b"all") {
         // Only the core table's verbs take "all" (mci.c: "cue all" MCIERR_UNRECOGNIZED_COMMAND,
         // "open all" MCIERR_CANNOT_USE_ALL, "status all ..." MCIERR_CANNOT_USE_ALL); then
-        // mciSendCommandA's answers to MCI_ALL_DEVICE_ID (MCI_CLOSE 0: nothing is open).
+        // mciSendCommandA's answers to MCI_ALL_DEVICE_ID (MCI_CLOSE/STOP/PAUSE 0: nothing open).
         if msg >= MCI_FIRST_DEVICE_VERB && msg != MCI_LOAD && msg != MCI_RESUME {
-            return MCIERR_UNRECOGNIZED_COMMAND;
+            return (MCIERR_UNRECOGNIZED_COMMAND, false);
         }
         if msg == MCI_OPEN {
-            return MCIERR_CANNOT_USE_ALL;
+            return (MCIERR_CANNOT_USE_ALL, false);
         }
-        return mciSendCommandA(ctx, MCI_ALL_DEVICE_ID, msg, 0, 0);
+        return (mciSendCommandA(ctx, MCI_ALL_DEVICE_ID, msg, 0, 0), false);
     }
     let is_file = device.iter().any(|&c| c == b'.' || c == b'\\' || c == b':');
     // A device name (not a file) must be an installed MCI type (Windows' system.ini [mci], Wine's
@@ -394,25 +591,25 @@ fn mci_string(ctx: &mut Context, command: u32) -> u32 {
         }
     };
     if msg == MCI_OPEN {
-        return open();
+        return (open(), false);
     }
     if msg == MCI_CLOSE {
         crate::faked::faked!(
             "winmm",
             "mciSendStringA close <device>: none is open, MCIERR_INVALID_DEVICE_NAME"
         );
-        return MCIERR_INVALID_DEVICE_NAME;
+        return (MCIERR_INVALID_DEVICE_NAME, false);
     }
     // Not an open alias (none is), so the device is auto-opened for the command.
     if !installed {
-        return MCIERR_INVALID_DEVICE_NAME;
+        return (MCIERR_INVALID_DEVICE_NAME, false);
     }
     if has(b"notify") {
-        return MCIERR_NOTIFY_ON_AUTO_OPEN;
+        return (MCIERR_NOTIFY_ON_AUTO_OPEN, false);
     }
     crate::faked::faked!(
         "winmm",
         "mciSendStringA <verb> <device>: the auto-open fails (no MCI drivers: CD audio, MIDI sequencer, AVI, wave)"
     );
-    open()
+    (open(), false)
 }

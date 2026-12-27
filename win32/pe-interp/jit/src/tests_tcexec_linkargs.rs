@@ -95,16 +95,22 @@ fn argument_sites(ll: &str) -> usize {
 /// two pushed values (the last pushed first).
 fn check(name: &str, patch: bool, callee: Asm, words: usize, want: impl Fn(u32, u32) -> u32) {
     let _serial = crate::tests_exec::serial();
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), &[], &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
     let regions = [
         install_leaf(&mut ctx, CODE, caller(patch)),
         install_leaf(&mut ctx, TARGET, callee),
     ];
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
     let plan = llvm::Indirect::new(&regions, &[], |_| true);
-    let [caller, callee] = [&regions[0], &regions[1]].map(|r| {
-        llvm::module_tc_linked(r, &by_pc, &|pc| Some(format!("tcc_{pc:x}")), false, &plan).0
-    });
+    let [caller, callee] = [&regions[0], &regions[1]]
+        .map(|r| llvm::module_tc_linked(r, &by_pc, &|pc| Some(format!("tcc_{pc:x}")), &plan).0);
     assert!(
         caller.contains("call { i32, i32 } @t_1200_fast("),
         "{caller}"

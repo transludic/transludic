@@ -278,7 +278,21 @@ done:
         .env("TCIR_CACHE_DIR", d.join("cache"))
         .env("TCIR_LLC_JOBS", "2");
     let note = |frame: u32| format!("cargo:rustc-env=TCIR_FRAME={frame}\n");
-    // Compiled, then both objects from the cache: the same number.
+    // Default ThinLTO on wasm32: compiles and caches bitcode, partial-links tcir-thin.o,
+    // and measures the linked wasm object's frames.
+    for hits in [0, 2] {
+        let printed = run(&mut cmd);
+        assert!(printed.contains(&note(wide_frame)), "{printed}");
+        assert_eq!(printed.matches("TCIR_FRAME").count(), 1, "{printed}");
+        assert!(out.join("tcir-thin.o").exists());
+        let report = fs::read_to_string(out.join("tcir-cache.txt")).unwrap();
+        assert!(report.contains(&format!("{hits} cache hits")), "{report}");
+        for f in ["t_1000.bc", "t_2000.bc", "tcir-thin.o"] {
+            fs::remove_file(out.join(f)).unwrap();
+        }
+    }
+    // Non-ThinLTO (TCIR_THINLTO=0): compiled per-module objects, then both from the cache.
+    cmd.env("TCIR_THINLTO", "0");
     for hits in [0, 2] {
         let printed = run(&mut cmd);
         assert!(printed.contains(&note(wide_frame)), "{printed}");
@@ -289,11 +303,14 @@ done:
             fs::remove_file(out.join(o)).unwrap();
         }
     }
-    // Without the wide module the largest is the leaf's.
+    // Without the wide module the largest is the leaf's (both modes).
     fs::remove_file(ir.join("t_1000.ll")).unwrap();
     let printed = run(&mut cmd);
     assert!(printed.contains(&note(leaf_frame)), "{printed}");
+    let printed = run(cmd.env_remove("TCIR_THINLTO"));
+    assert!(printed.contains(&note(leaf_frame)), "{printed}");
     // A cached object that isn't one (here: cut off) fails the build, naming the object.
+    cmd.env("TCIR_THINLTO", "0");
     fs::write(ir.join("t_2000.ll"), leaf).unwrap();
     let mut cut = 0;
     let mut pending = vec![d.join("cache")];

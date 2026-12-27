@@ -7,6 +7,25 @@ use runtime::Context;
 
 use super::{SEL_CODE, SEL_DATA, SEL_ENV, SEL_PSP, bios, int21, set_cf, state, todo_once};
 
+/// Every descriptor's access byte (present, ring 3, writable data) and its flags with the
+/// limit's high four bits (4 KB granularity, 32-bit, limit FFFFFh: 4 GB).
+const ACCESS: u8 = 0xf2;
+const FLAGS_LIMIT: u8 = 0xcf;
+
+/// What lsl and lar answer for `sel` (runtime::dos::descriptor): the descriptor int 31h 000Bh
+/// gives, by the Intel SDM's definitions (vol. 2A LAR, LSL): the limit in bytes, with page
+/// granularity the raw limit << 12 | FFFh; the rights, the second dword & 00F0FF00h (the
+/// limit's bits, 16 to 19, are undefined there: 0 here).
+pub fn descriptor(sel: u16) -> Option<runtime::dos::Descriptor> {
+    state()
+        .selectors
+        .has(sel)
+        .then_some(runtime::dos::Descriptor {
+            limit: 0xffff_ffff,
+            rights: (FLAGS_LIMIT as u32 & 0xf0) << 16 | (ACCESS as u32) << 8,
+        })
+}
+
 /// LDT selectors handed out by DPMI (0000h, 0002h, 000Ah, 0100h) and int 21h 48h, from 0x200 up
 /// to the runtime's 8192 descriptors; freed ones are reused. DOS/4GW's fixed selectors (PSP,
 /// environment, flat code and data) are never handed out or freed.
@@ -43,6 +62,11 @@ impl Selectors {
 
     fn sel(index: usize) -> u16 {
         (index as u16) << 3 | 7 // LDT, ring 3
+    }
+
+    /// Whether `sel` has a descriptor: a fixed one, or one handed out.
+    pub fn has(&self, sel: u16) -> bool {
+        self.used.get((sel >> 3) as usize).is_some_and(|&u| u)
     }
 
     /// `n` consecutive selectors (the lowest free run): the first, or None if none are left.
@@ -157,6 +181,16 @@ impl Arena {
         }
     }
 
+    /// Remove every live block in this arena from the interpreter's plausible code ranges.
+    #[cfg(test)]
+    pub(crate) fn clear_code_ranges(&self) {
+        for &(addr, size) in &self.used {
+            let start = addr + self.guard;
+            let end = addr.saturating_add(size);
+            runtime::interp_api::remove_code_range(start, end);
+        }
+    }
+
     pub fn size_of(&self, addr: u32) -> Option<u32> {
         let addr = addr.wrapping_sub(self.guard);
         self.used
@@ -242,6 +276,11 @@ impl Arena {
     /// reach: the first block, or the end.
     pub fn ceiling(&self) -> u32 {
         self.used.first().map_or(self.end, |&(a, _)| a)
+    }
+
+    /// Where blocks begin: the program's break, once it is in the range.
+    pub fn floor(&self) -> u32 {
+        self.start
     }
 
     /// Keep blocks at or above `addr` (clamped to the range): the program's break is `addr`.
@@ -553,6 +592,11 @@ impl runtime::interp_api::RealHost for DosRealHost {
     }
 
     fn int(&mut self, ctx: &mut Context, n: u8) -> bool {
+        // Vector 0 is #DE, not a BIOS/DOS service; let real.rs dispatch a program handler or
+        // report an unhandled divide error if IVT[0] is still the BIOS stub.
+        if n == 0 {
+            return false;
+        }
         let v = (n as u32).wrapping_mul(4);
         let vector = (
             ctx.memory.read::<u16>(v.wrapping_add(2)),
@@ -580,6 +624,7 @@ impl runtime::interp_api::RealHost for DosRealHost {
         if cs != 0xf000 {
             return None;
         }
+        ctx.cpu.fpu.to_plain();
         if let Some(n) = (0..=255u8).find(|&n| super::bios_vector(n) == (cs, ip)) {
             const IF_TF: u32 = 0x300;
             // The hardware interrupts' BIOS handlers (but the timer's) have nothing to do here.
@@ -802,6 +847,35 @@ fn run_rm_code(ctx: &mut Context, at: u32, target: (u16, u16), frame: Frame) {
     }
 }
 
+/// The selectors `note_code16` reported.
+static CODE16_SEEN: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// A program made `sel` a 16-bit code segment: reported once per selector. Descriptors keep only
+/// their base here, so code run through it would be taken for flat 32-bit code (deusex-web issue
+/// 3073). `access` is a descriptor's byte 5, `flags` its byte 6: S and the type's code bit (bits
+/// 4 and 3), and D (bit 6; Intel SDM vol. 3A 3.4.5, "Segment Descriptors").
+#[cold]
+fn note_code16(sel: u16, base: u32, access: u8, flags: u8) {
+    if access & 0x18 != 0x18 || flags & 0x40 != 0 {
+        return;
+    }
+    let mut seen = CODE16_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.insert(sel) {
+        todo_once(format!(
+            "DPMI: selector {sel:#x} (base {base:#x}) set to 16-bit code: 16-bit \
+             protected-mode code isn't supported"
+        ));
+    }
+}
+
+/// Whether `note_code16` reported `sel`.
+#[cfg(test)]
+pub(super) fn code16_noted(sel: u16) -> bool {
+    let seen = CODE16_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.contains(&sel)
+}
+
 pub fn int31(ctx: &mut Context) {
     let ax = ctx.cpu.regs.get_ax();
     set_cf(ctx, false);
@@ -852,8 +926,15 @@ pub fn int31(ctx: &mut Context) {
             let base = ((ctx.cpu.regs.get_cx() as u32) << 16) | ctx.cpu.regs.get_dx() as u32;
             runtime::dos::set_seg_base(ctx.cpu.regs.get_bx(), base);
         }
-        // Set limit, access rights: nothing checks them.
-        0x0008 | 0x0009 => {}
+        // Set limit: nothing checks it.
+        0x0008 => {}
+        // Set access rights (CL the access byte, CH the byte with D in bit 6): nothing checks
+        // them, but 16-bit code is reported.
+        0x0009 => {
+            let sel = ctx.cpu.regs.get_bx();
+            let [access, flags] = ctx.cpu.regs.get_cx().to_le_bytes();
+            note_code16(sel, runtime::dos::seg_base_of(sel), access, flags);
+        }
         // Create an alias descriptor (same base).
         0x000a => {
             let base = runtime::dos::seg_base_of(ctx.cpu.regs.get_bx());
@@ -874,18 +955,23 @@ pub fn int31(ctx: &mut Context) {
             m.write::<u16>(at, 0xffff);
             m.write::<u16>(at + 2, base as u16);
             m.write::<u8>(at + 4, (base >> 16) as u8);
-            m.write::<u8>(at + 5, 0xf2);
-            m.write::<u8>(at + 6, 0xcf);
+            m.write::<u8>(at + 5, ACCESS);
+            m.write::<u8>(at + 6, FLAGS_LIMIT);
             m.write::<u8>(at + 7, (base >> 24) as u8);
         }
         // Set descriptor from es:edi.
         0x000c => {
             let at = ctx.cpu.regs.edi.wrapping_add(ctx.seg_base(0));
+            // The program's pointer: the descriptor may run past 4 GB, where addresses wrap.
             let m = &ctx.memory;
-            let base = m.read::<u16>(at + 2) as u32
-                | (m.read::<u8>(at + 4) as u32) << 16
-                | (m.read::<u8>(at + 7) as u32) << 24;
-            runtime::dos::set_seg_base(ctx.cpu.regs.get_bx(), base);
+            let base = m.read::<u16>(at.wrapping_add(2)) as u32
+                | (m.read::<u8>(at.wrapping_add(4)) as u32) << 16
+                | (m.read::<u8>(at.wrapping_add(7)) as u32) << 24;
+            let access = m.read::<u8>(at.wrapping_add(5));
+            let flags = m.read::<u8>(at.wrapping_add(6));
+            let sel = ctx.cpu.regs.get_bx();
+            runtime::dos::set_seg_base(sel, base);
+            note_code16(sel, base, access, flags);
         }
         // Allocate conventional memory: bx paragraphs -> ax segment, dx selector.
         0x0100 => {
@@ -1100,12 +1186,24 @@ pub fn int31(ctx: &mut Context) {
         // Allocate a memory block: bx:cx bytes -> bx:cx address, si:di handle.
         0x0501 => {
             let size = bx_cx(ctx);
-            let addr = state().heap.alloc(size);
-            match addr {
-                Some(addr) => {
+            let alloc = {
+                let mut st = state();
+                st.heap
+                    .alloc(size)
+                    .map(|addr| (addr, st.heap.size_of(addr).unwrap_or(size)))
+            };
+            match alloc {
+                Some((addr, alloc_size)) => {
                     log::info!("dpmi: alloc {size:#x} at {addr:#x}");
                     clear(ctx, addr, size);
                     runtime::note_guest_top(addr + size);
+                    // DPMI programs load dynamically loaded drivers/overlays into 0501h blocks
+                    // (e.g. HMI/SOS drivers, issue #3136); allow the interpreter to execute there.
+                    runtime::interp_api::add_code_range(
+                        addr,
+                        addr.saturating_add(alloc_size),
+                        false,
+                    );
                     set_bx_cx(ctx, addr);
                     set_si_di(ctx, addr);
                 }
@@ -1118,8 +1216,17 @@ pub fn int31(ctx: &mut Context) {
         // Free a memory block (handle si:di).
         0x0502 => {
             let handle = si_di(ctx);
-            if state().heap.free(handle) {
+            let freed = {
+                let mut st = state();
+                let old = st.heap.size_of(handle);
+                st.heap.free(handle).then(|| old.unwrap_or(0))
+            };
+            if let Some(old) = freed {
                 log::debug!("dpmi: free {handle:#x}");
+                if old > 0 {
+                    runtime::interp_api::remove_code_range(handle, handle.saturating_add(old));
+                    invalidate_dispatch_caches(ctx);
+                }
             } else {
                 log::warn!("dpmi: free {handle:#x} refused: not a block");
                 fail(ctx, 0x8023);
@@ -1128,16 +1235,44 @@ pub fn int31(ctx: &mut Context) {
         // Resize a memory block (handle si:di) to bx:cx bytes.
         0x0503 => {
             let (handle, size) = (si_di(ctx), bx_cx(ctx));
-            let old = state().heap.size_of(handle);
-            let new = state().heap.resize(handle, size);
-            log::debug!("dpmi: resize {handle:#x} ({old:#x?}) to {size:#x}: {new:#x?}");
-            match (old, new) {
-                (Some(old), Some(addr)) => {
+            let resized = {
+                let mut st = state();
+                let old = st.heap.size_of(handle);
+                let new = st.heap.resize(handle, size);
+                let new_size = new.and_then(|addr| st.heap.size_of(addr));
+                (old, new, new_size)
+            };
+            log::debug!(
+                "dpmi: resize {handle:#x} ({:#x?}) to {size:#x}: {:#x?}",
+                resized.0,
+                resized.1
+            );
+            match resized {
+                (Some(old), Some(addr), Some(new_size)) => {
                     if addr != handle {
                         ctx.memory.bytes.copy_within(
                             handle as usize..(handle + old.min(size)) as usize,
                             addr as usize,
                         );
+                        runtime::interp_api::remove_code_range(handle, handle.saturating_add(old));
+                        runtime::interp_api::add_code_range(
+                            addr,
+                            addr.saturating_add(new_size),
+                            false,
+                        );
+                        invalidate_dispatch_caches(ctx);
+                    } else if new_size > old {
+                        runtime::interp_api::add_code_range(
+                            addr.saturating_add(old),
+                            addr.saturating_add(new_size),
+                            false,
+                        );
+                    } else if new_size < old {
+                        runtime::interp_api::remove_code_range(
+                            addr.saturating_add(new_size),
+                            addr.saturating_add(old),
+                        );
+                        invalidate_dispatch_caches(ctx);
                     }
                     if size > old {
                         clear(ctx, addr + old, size - old);
@@ -1406,11 +1541,21 @@ fn clear(ctx: &mut Context, addr: u32, size: u32) {
     ctx.memory.bytes[addr as usize..(addr + size) as usize].fill(0);
 }
 
+fn invalidate_dispatch_caches(ctx: &mut Context) {
+    ctx.clear_func_cache();
+    *ctx.cache.borrow_mut() = Default::default();
+}
+
 /// int 21h 48h-4Ah under DOS/4GW: allocate memory in paragraphs; the "segment" is a selector
 /// whose base is the block.
 pub fn dos_alloc(ctx: &mut Context, paras: u32) -> Option<u16> {
     let size = paras.checked_mul(16)?;
-    let addr = state().heap.alloc(size)?;
+    let (addr, alloc_size) = {
+        let mut st = state();
+        let addr = st.heap.alloc(size)?;
+        let alloc_size = st.heap.size_of(addr).unwrap_or(size);
+        (addr, alloc_size)
+    };
     clear(ctx, addr, size);
     runtime::note_guest_top(addr + size);
     let mut st = state();
@@ -1418,18 +1563,36 @@ pub fn dos_alloc(ctx: &mut Context, paras: u32) -> Option<u16> {
         st.heap.free(addr);
         return None;
     };
+    drop(st);
     runtime::dos::set_seg_base(sel, addr);
+    runtime::interp_api::add_code_range(addr, addr.saturating_add(alloc_size), false);
     Some(sel)
 }
 
 /// int 21h 4Ah on a block from 48h: resize it in place to `paras` paragraphs. Err(Some(max
 /// paragraphs)) if it doesn't fit, Err(None) if the selector isn't a block.
-pub fn dos_resize(sel: u16, paras: u32) -> Result<(), Option<u32>> {
+pub fn dos_resize(ctx: &mut Context, sel: u16, paras: u32) -> Result<(), Option<u32>> {
     let base = runtime::dos::seg_base_of(sel);
     let mut st = state();
+    let old = st.heap.size_of(base).ok_or(None)?;
     let max = st.heap.max_in_place(base).ok_or(None)?;
     match paras.checked_mul(16) {
         Some(size) if st.heap.resize_in_place(base, size) => {
+            let new_size = st.heap.size_of(base).unwrap_or(size);
+            drop(st);
+            if new_size > old {
+                runtime::interp_api::add_code_range(
+                    base.saturating_add(old),
+                    base.saturating_add(new_size),
+                    false,
+                );
+            } else if new_size < old {
+                runtime::interp_api::remove_code_range(
+                    base.saturating_add(new_size),
+                    base.saturating_add(old),
+                );
+                invalidate_dispatch_caches(ctx);
+            }
             runtime::note_guest_top(base + size);
             Ok(())
         }
@@ -1437,12 +1600,18 @@ pub fn dos_resize(sel: u16, paras: u32) -> Result<(), Option<u32>> {
     }
 }
 
-pub fn dos_free(sel: u16) -> bool {
+pub fn dos_free(ctx: &mut Context, sel: u16) -> bool {
     let base = runtime::dos::seg_base_of(sel);
     let mut st = state();
+    let old = st.heap.size_of(base);
     let ok = st.heap.free(base);
     if ok {
         st.selectors.free(sel);
+    }
+    drop(st);
+    if ok && let Some(old) = old {
+        runtime::interp_api::remove_code_range(base, base.saturating_add(old));
+        invalidate_dispatch_caches(ctx);
     }
     ok
 }

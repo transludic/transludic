@@ -5,21 +5,84 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "llvm_callbacks.rs"]
+mod callbacks;
+pub use callbacks::Callbacks;
+
 pub(super) type Sites<'a> = BTreeMap<usize, Vec<&'a Region>>;
 
 /// The selected inlinable bodies for each caller and call site.
 #[derive(Default)]
 pub struct Indirect<'a> {
-    pub(super) shared: shared::Groups<'a>,
+    /// The text is for wasm alone (tc --target wasm): shared words are read with plain loads
+    /// (`shared_load`). Off, it does for every target.
+    pub wasm: bool,
+    /// Emit software TSO memory ordering on escaped guest accesses for weakly-ordered targets
+    /// (ARM64, Wasm32; `#2847`). Off for x86-64 (hardware TSO).
+    pub tso: bool,
+    /// Flat-DOS Mode X (`tc --vga-planar`, issue #2852): guard guest memory accesses against the
+    /// `0xA0000..0xB0000` VGA planar window when `@tcir_vga_planar_active != 0`. Off for all
+    /// Win32 and non-planar DOS modules (zero extra IR).
+    pub vga_planar: bool,
+    /// tc's Rust-mode plans, indexed by function and then block PC.
+    pub depths: Option<&'a HashMap<u32, HashMap<u32, usize>>>,
     pub(super) sites: HashMap<u32, Sites<'a>>,
     /// Guest call instruction -> checked dispatch shim. Unlike the static
     /// promotions these do not require the target body in the caller.
     pub(super) profiled: HashMap<u32, String>,
-    dispatch: BTreeSet<u32>,
-    foreign: BTreeSet<u32>,
+    /// Guest call instruction -> the targets `bind_profile` took for it. A body calls each one
+    /// directly where the target is that (llvm_body.rs `call_registers`); no shim.
+    pub(super) predicted: HashMap<u32, Vec<u32>>,
+    /// Statically resolved IAT call sites (`call [iat_slot]`): call instruction PC ->
+    /// `(expected_thunk_pc, iat_table_index)`. Verified against the loaded IAT value before
+    /// invoking `@tr_via_iat`; overwritten/hooked slots fall back to `@tr_via`.
+    pub iat_calls: HashMap<u32, (u32, u32)>,
     pub(super) dead_returns: BTreeSet<u32>,
     pub(super) summaries: HashMap<u32, abi::Summary>,
     pub(super) signatures: HashMap<u32, abi::Signature>,
+    /// The form of every module's guest addresses. tc picks Flat only
+    /// for a module that meets its conditions (ranges::guest_ptr).
+    pub addresses: Addresses,
+    /// Provably immutable guest address ranges (non-writable mapped PE sections
+    /// excluding headers, relocs, IAT, and writable/SMC ranges, only when the image
+    /// cannot call VirtualProtect). Non-volatile loads proved inside one range get
+    /// `!invariant.load !{}`.
+    pub ro_ranges: Vec<std::ops::Range<u32>>,
+    /// Function -> the pcs it can be entered at from outside (tc codegen/kept.rs); without
+    /// this list, or without the function in it, at each of its blocks.
+    pub kept: Option<HashMap<u32, BTreeSet<u32>>>,
+    /// Optional separate kept-entry map for depth-checked targets (wasm32 and portable `.ll`:
+    /// outermost loop headers + recursive-function returns). Falls back to `kept` when `None`.
+    pub kept_wasm: Option<HashMap<u32, BTreeSet<u32>>>,
+    /// The functions that leave the flags word in the CPU state at an ordinary return (tc
+    /// codegen/callflags.rs); None: every one does.
+    pub(super) returns_flags: Option<BTreeSet<u32>>,
+    /// The functions that read the flags they are entered with; None: every one may.
+    pub(super) reads_flags: Option<BTreeSet<u32>>,
+    /// Indirect (table) call PCs whose returned flags are read: caller zeroes `ret_flags_esp`
+    /// before the call and verifies `ret_flags_esp == esp` on return.
+    pub(super) pointer_flag_calls: BTreeSet<u32>,
+    /// Return address -> call instruction PC for every call in `pointer_flag_calls`: checked
+    /// on trampoline-resumed entries.
+    pub(super) pointer_flag_resumes: BTreeMap<u32, u32>,
+    /// Functions that may return flags through a call in `pointer_flag_calls`: store post-`ret`
+    /// ESP into `ret_flags_esp` at `ret`.
+    pub(super) pointer_returns_flags: BTreeSet<u32>,
+    /// Which dwords of the vector registers each function hands over at its calls and ways out;
+    /// None, or a function not in it: all of them.
+    pub words: Option<std::collections::BTreeMap<u32, crate::facts::words::Words>>,
+    /// The words of each function's frame that no pointer reaches (llvm_frame.rs); None, or a
+    /// function not in it: every access may be to any of them.
+    pub frames: Option<BTreeMap<u32, crate::facts::frame::Frame>>,
+    /// The functions with an instruction that writes the direction flag (tc callflags.rs): what
+    /// they do about it is llvm_body.rs `hand_flags`.
+    pub direction: BTreeSet<u32>,
+    pub bodies: BodyFacts,
+    /// The row of the x86-64 modules (llvm_body.rs's form; tc always sets it, and writes the
+    /// wasm32 modules in that form too). None: the portable form, the registers in the state.
+    pub registers: Option<&'static crate::calls::Row>,
+    /// Module coverage byte array symbol name (`tcir_cov_<hash>`) when `TC_COVERAGE` is active.
+    pub cov_sym: Option<String>,
 }
 
 fn constant(b: &Block, v: V) -> Option<u32> {
@@ -131,7 +194,11 @@ fn stack_slot(b: &Block, mut v: V) -> bool {
 /// calls to direct, nonrecursive targets invoked via their normal shims.
 fn object_callback(r: &Region) -> Option<usize> {
     let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
-    if r.split || r.blocks.len() > 32 || cost > 1024 || !r.entries.iter().any(|&(pc, _)| pc == r.pc)
+    if r.split
+        || r.hooked
+        || r.blocks.len() > 32
+        || cost > 1024
+        || !r.entries.iter().any(|&(pc, _)| pc == r.pc)
     {
         return None;
     }
@@ -157,12 +224,59 @@ fn object_callback(r: &Region) -> Option<usize> {
 }
 
 impl<'a> Indirect<'a> {
+    /// The kept entries of `r`, or None when it keeps them all.
+    pub(super) fn entries_of(&self, r: &Region) -> Option<BTreeSet<u32>> {
+        self.kept.as_ref()?.get(&r.pc).cloned()
+    }
+
+    /// The kept entries of `r` for depth-checked targets (wasm32 / portable `.ll`), falling back
+    /// to `kept` when `kept_wasm` is unset.
+    pub(super) fn entries_of_wasm(&self, r: &Region) -> Option<BTreeSet<u32>> {
+        self.kept_wasm
+            .as_ref()
+            .or(self.kept.as_ref())?
+            .get(&r.pc)
+            .cloned()
+    }
+
+    /// Only `marks` store the flags they return with: nothing reads any other's.
+    pub fn return_flags(&mut self, marks: BTreeSet<u32>) {
+        self.returns_flags = Some(marks);
+    }
+
+    /// Only `marks` read the flags they are entered with: a direct call hands them to no other
+    /// function. An entry in values (`abi::Signature`) has no place for them.
+    pub fn read_flags(&mut self, marks: BTreeSet<u32>) {
+        self.signatures.retain(|pc, _| !marks.contains(pc));
+        self.reads_flags = Some(marks);
+    }
+
+    /// Record pointer/table calls whose returned flags are read, their resume addresses
+    /// (`next_ip -> call_at`), and the callees that may return flags through them (issue 3130).
+    pub fn pointer_flags(
+        &mut self,
+        calls: BTreeSet<u32>,
+        resumes: BTreeMap<u32, u32>,
+        callees: BTreeSet<u32>,
+    ) {
+        self.pointer_flag_calls = calls;
+        self.pointer_flag_resumes = resumes;
+        self.pointer_returns_flags = callees;
+    }
+
     pub fn new(regions: &'a [Region], image: &[u8], available: impl Fn(u32) -> bool) -> Self {
         let mut plan = Self::default();
+        // H322: compute single-region stack cleanups once per function for H281/H319 lookups.
+        for r in regions {
+            if let Some(p) = body::direct_ret_pop(r) {
+                plan.bodies.ret_pop.insert(r.pc, p);
+            }
+        }
+        let ret_pop = |t: u32| plan.bodies.ret_pop.get(&t).copied();
         let leaves: HashMap<_, _> = regions
             .iter()
             .filter_map(|r| {
-                if !leaf::eligible(r) && !leaf::guarded(r) {
+                if !leaf::eligible(r) && !leaf::guarded(r, &ret_pop) {
                     return None;
                 }
                 let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
@@ -263,7 +377,7 @@ impl<'a> Indirect<'a> {
                 || r.blocks
                     .iter()
                     .flat_map(|b| &b.ops)
-                    .any(|o| matches!(o, Op::Count(_)))
+                    .any(|o| matches!(o, Op::Count(_) | Op::Cov { .. }))
             {
                 continue;
             }
@@ -373,6 +487,9 @@ impl<'a> Indirect<'a> {
             }
         }
         for r in regions {
+            if r.hooked {
+                plan.dead_returns.remove(&r.pc);
+            }
             if direct.contains(&r.pc)
                 && available(r.pc)
                 && let Some(summary) = abi::summary(r)
@@ -380,113 +497,14 @@ impl<'a> Indirect<'a> {
                 plan.summaries.insert(r.pc, summary);
             }
         }
-        plan.signatures = abi::signatures(regions, &plan.summaries, &available);
-        plan.shared = shared::Groups::new(regions, &plan);
+        plan.signatures = abi::signatures(regions, &plan.summaries, &available, &|t| {
+            plan.bodies.ret_pop.get(&t).copied()
+        });
         plan
     }
 
-    /// Defer wrappers that themselves dispatch guest function pointers.
-    /// These non-leaf entries need the full depth and continuation protocol.
-    pub fn dispatch_candidate(r: &Region) -> bool {
-        !r.split
-            && r.blocks.iter().any(|b| {
-                matches!(b.ops.last(), Some(Op::Call(c))
-                    if c.cont.is_some() && !matches!(b.ops[c.exit.pc as usize], Op::Const(_)))
-            })
-            && !r
-                .blocks
-                .iter()
-                .flat_map(|b| &b.ops)
-                .any(|op| matches!(op, Op::Count(_)))
-    }
-
-    /// Commit to a fused entry only if no other module needs the ordinary
-    /// t_X symbol. Direct calls (including those in private copies) use a
-    /// constant PC. Indirect promotions are recorded in the site plan.
-    pub fn bind_dispatch(&mut self, regions: &[Region]) -> BTreeSet<u32> {
-        let pending: BTreeSet<_> = regions
-            .iter()
-            .filter(|r| Self::dispatch_candidate(r))
-            .map(|r| r.pc)
-            .collect();
-        let mut direct = self.targets();
-        for b in regions.iter().flat_map(|r| &r.blocks) {
-            // A terminal call without a local continuation also needs
-            // t_X, even though it cannot use a typed return signature.
-            if let Some(Op::Call(c)) = b.ops.last()
-                && let Op::Const(pc) = b.ops[c.exit.pc as usize]
-            {
-                direct.insert(pc);
-            }
-        }
-        self.dispatch = pending
-            .difference(&direct)
-            .copied()
-            .filter(|pc| !self.signatures.contains_key(pc) && !self.dead_returns.contains(pc))
-            .collect();
-        pending
-    }
-
-    pub fn dispatch_entry(&self, pc: u32) -> bool {
-        self.dispatch.contains(&pc)
-    }
-
-    /// A cross-module hint is never proof of the current binding. The
-    /// provider may specialize a small dispatch-only CALL/RET wrapper.
-    /// Without a strong provider symbol, a weak caller stub dispatches
-    /// normally. Keep local and inlined predictions in preference to it.
-    pub fn bind_foreign(
-        &mut self,
-        regions: &[Region],
-        hints: &HashMap<u32, Vec<u32>>,
-        imports: &BTreeSet<u32>,
-        exports: &BTreeSet<u32>,
-    ) {
-        self.foreign.clear();
-        if imports.is_empty() && exports.is_empty() {
-            return;
-        }
-        for r in regions.iter().filter(|r| !r.split) {
-            if exports.contains(&r.pc)
-                && self.dispatch_entry(r.pc)
-                && vec_mask(r) == 0
-                && !self.sites.contains_key(&r.pc)
-                && let [call, ret] = r.blocks.as_slice()
-                && call.ops.len() + ret.ops.len() <= 160
-                && matches!(call.ops.last(), Some(Op::Call(c)) if c.cont == Some(1))
-                && matches!(ret.ops.last(), Some(Op::Br(Target::Out(x))) if x.kind == EXIT_RET)
-            {
-                self.foreign.insert(r.pc);
-            }
-            if imports.is_empty() {
-                continue;
-            }
-            for (bi, b) in r.blocks.iter().enumerate() {
-                let Some(Op::Call(c)) = b.ops.last() else {
-                    continue;
-                };
-                if !imports.contains(&c.exit.at)
-                    || c.cont.is_none()
-                    || constant(b, c.exit.pc).is_some()
-                    || self.sites.get(&r.pc).is_some_and(|s| s.contains_key(&bi))
-                {
-                    continue;
-                }
-                if let Some([pc]) = hints.get(&c.exit.at).map(Vec::as_slice) {
-                    self.profiled
-                        .entry(c.exit.at)
-                        .or_insert_with(|| format!("tcipa_{pc:x}"));
-                }
-            }
-        }
-    }
-
-    pub fn foreign_entry(&self, pc: u32) -> bool {
-        self.foreign.contains(&pc)
-    }
-
-    /// Resolve profile hints only at ordinary, still-indirect call sites.
-    /// A profile can be stale or from a different program. The named shim
+    /// Resolve hints (`Callbacks::sites`, a profile) only at ordinary, still-indirect call sites.
+    /// They can be wrong, stale or from a different program. The named shim
     /// must validate the current binding and dispatch normally on a miss.
     pub fn bind_profile(
         &mut self,
@@ -496,6 +514,7 @@ impl<'a> Indirect<'a> {
     ) -> BTreeMap<Vec<u32>, String> {
         let mut shims = BTreeMap::new();
         self.profiled.clear();
+        self.predicted.clear();
         if hints.is_empty() {
             return shims;
         }
@@ -522,6 +541,7 @@ impl<'a> Indirect<'a> {
                 if pcs.is_empty() {
                     continue;
                 }
+                self.predicted.insert(c.exit.at, pcs.clone());
                 let name = shims.entry(pcs).or_insert_with_key(|pcs| {
                     // Not `tcip`: with one target that is the name of a loop's own copy of
                     // the callee (`@tcip_X`, llvm.rs), which the same module can have, and
@@ -536,6 +556,30 @@ impl<'a> Indirect<'a> {
             }
         }
         shims
+    }
+
+    /// The targets predicted for each call through a pointer in `r`, by call instruction: the
+    /// bodies chosen for its sites (`sites`) and the hints `bind_profile` took, each once.
+    pub(super) fn predictions(&self, r: &Region) -> HashMap<u32, Vec<u32>> {
+        let mut out = HashMap::new();
+        let chosen = self.sites.get(&r.pc);
+        for (bi, b) in r.blocks.iter().enumerate() {
+            let Some(Op::Call(c)) = b.ops.last() else {
+                continue;
+            };
+            let bodies = chosen.and_then(|s| s.get(&bi)).into_iter().flatten();
+            let hints = self.predicted.get(&c.exit.at).into_iter().flatten();
+            let mut pcs: Vec<u32> = Vec::new();
+            for pc in bodies.map(|l| l.pc).chain(hints.copied()) {
+                if !pcs.contains(&pc) {
+                    pcs.push(pc);
+                }
+            }
+            if !pcs.is_empty() {
+                out.insert(c.exit.at, pcs);
+            }
+        }
+        out
     }
 
     pub fn targets(&self) -> BTreeSet<u32> {
@@ -554,7 +598,12 @@ impl<'a> Indirect<'a> {
 /// even a different PC can evict a slot or rebind arbitrary code. Interrupts
 /// change the depth limit, which call_primary still checks on every hit. The
 /// trampoline runs handlers only after we return, losing all local bits.
-pub(super) fn reusable(r: &Region, sites: &Sites<'_>, leaves: &[&Region]) -> Vec<u32> {
+pub(super) fn reusable(
+    r: &Region,
+    sites: &Sites<'_>,
+    leaves: &[&Region],
+    callee_pop: &dyn Fn(u32) -> Option<i32>,
+) -> Vec<u32> {
     let mut looped = false;
     for (i, b) in r.blocks.iter().enumerate() {
         for op in &b.ops {
@@ -604,8 +653,8 @@ pub(super) fn reusable(r: &Region, sites: &Sites<'_>, leaves: &[&Region]) -> Vec
                     .flat_map(|b| &b.ops)
                     .any(|op| matches!(op, Op::BrIf(..)))
                 && !leaf::inline_return(l)
-                && !leaf::guarded(l)
-                && !leaf::guarded_regs(l, leaves)
+                && !leaf::guarded(l, callee_pop)
+                && !leaf::guarded_regs(l, leaves, callee_pop)
         })
     {
         return bodies.iter().map(|l| l.pc).collect();
@@ -613,15 +662,16 @@ pub(super) fn reusable(r: &Region, sites: &Sites<'_>, leaves: &[&Region]) -> Vec
     // A guarded callback can borrow its caller's mask when the
     // private copy has exactly one possible call out. Keep every
     // resume entry on the same signature as the primary path.
-    let guards = vec_mask(r) == 0 && primary_entry(r, leaves).is_none();
+    let guards =
+        vec_mask(r) == 0 && primary_entry(r, leaves, Addresses::Wrapping, callee_pop).is_none();
     sites
         .values()
         .flatten()
         .filter(|body| {
             leaf::eligible(body)
                 || guards
-                    && leaf::guarded(body)
-                    && leaf::guarded_regs(body, leaves)
+                    && leaf::guarded(body, callee_pop)
+                    && leaf::guarded_regs(body, leaves, callee_pop)
                     && !called_by_a_sibling(body, leaves)
         })
         .map(|r| r.pc)
@@ -655,6 +705,7 @@ pub(super) fn callback_loops(
     sites: &Sites<'_>,
     leaves: &[&Region],
     forwarded: &[u32],
+    callee_pop: &dyn Fn(u32) -> Option<i32>,
 ) -> CallbackLoops {
     let mut private = vec![None; r.blocks.len()];
     let mut guarded = vec![false; r.blocks.len()];
@@ -672,7 +723,9 @@ pub(super) fn callback_loops(
                 // The hot path through a guarded helper can return
                 // without publishing the register file. It does not
                 // require a direct backedge from the continuation.
-                guarded[bi] = bodies.iter().any(|l| leaf::guarded_regs(l, leaves));
+                guarded[bi] = bodies
+                    .iter()
+                    .any(|l| leaf::guarded_regs(l, leaves, callee_pop));
             }
         }
     }
@@ -709,7 +762,12 @@ pub(super) fn callback_loops(
 /// Several callbacks in one loop can carry values straight through their
 /// returns. Keep arbitrary resume inputs out of the ordinary continuations
 /// so the optimizer can sink unused return flags to the exceptional edges.
-pub(super) fn callback_entry(r: &Region, sites: &Sites<'_>, leaves: &[&Region]) -> Option<usize> {
+pub(super) fn callback_entry(
+    r: &Region,
+    sites: &Sites<'_>,
+    leaves: &[&Region],
+    callee_pop: &dyn Fn(u32) -> Option<i32>,
+) -> Option<usize> {
     if r.split
         || r.blocks.len() > 32
         || r.entries.len() < 2
@@ -719,16 +777,15 @@ pub(super) fn callback_entry(r: &Region, sites: &Sites<'_>, leaves: &[&Region]) 
         // A guarded callback can borrow the checked-target mask.
         // Only the primary copy provides that argument, so leave any
         // module needing that shared signature unsplit.
-        || !sites
-            .values()
-            .flatten()
-            .all(|l| vec_mask(l) == 0 && leaf::eligible(l) && !leaf::guarded_regs(l, leaves))
+        || !sites.values().flatten().all(|l| {
+            vec_mask(l) == 0 && leaf::eligible(l) && !leaf::guarded_regs(l, leaves, callee_pop)
+        })
     {
         return None;
     }
-    let forwarded = leaf::forwardable(r, leaves, false, false);
+    let forwarded = leaf::forwardable(r, leaves, false, callee_pop);
     let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1;
-    callback_loops(r, sites, leaves, &forwarded)
+    callback_loops(r, sites, leaves, &forwarded, callee_pop)
         .chained
         .then_some(entry as usize)
 }
@@ -788,7 +845,7 @@ impl Lx<'_> {
 
     pub(super) fn restore_call_flags(&mut self, flags: V) {
         if let Some(first) = self.copy_flags {
-            self.ops(first as usize..flags as usize + 1, None);
+            self.ops(first as usize..flags as usize + 1);
         }
         // A loop backedge is emitted after this block. Record each
         // cold use so it can receive its own flag expression once that
@@ -821,14 +878,13 @@ impl Lx<'_> {
 
     // A dispatch miss can observe and change the complete Context. Move
     // all private guest state to the CPU before it and reload on return.
-    pub(super) fn dispatch_state(&mut self, into: bool, tag: &str) {
+    pub(super) fn dispatch_state(&mut self, into: bool) {
         self.private_regs = !into;
         let args: Vec<_> = (0..NP as u32)
             .map(|k| self.load_state(param_off(k)))
             .collect();
         self.private_regs = into;
         self.flush_regs(&args);
-        vec_copy(&mut self.body, self.vmask, into, tag);
     }
 
     // Give LLVM a direct path from a private callback's stores to the
@@ -844,7 +900,6 @@ impl Lx<'_> {
             || self.exchange.is_some_and(|p| p.preheader == latch)
             || self.r.split
             || self.div_merges.contains(&caller)
-            || self.spill_slow
             || self.index_alias.is_some()
             || self.vmask != 0
             || c.cont != Some(latch as B)
@@ -855,11 +910,8 @@ impl Lx<'_> {
             || self.fast_suffix.is_some()
             || self.copy_flags.is_some()
             || self.linear_bases != 0
-            || self.stack_scope.is_some()
-            || self.aligned.is_some()
             || self.self_loop.is_some()
             || self.tail.is_some()
-            || self.repeat.is_some()
         {
             return false;
         }
@@ -879,9 +931,6 @@ impl Lx<'_> {
             || (exit.to as usize) <= latch
             || back.poll.is_some()
             || exit.poll.is_some()
-            || [caller, latch, exit.to as usize]
-                .iter()
-                .any(|&i| self.loops.get(i).is_some_and(Option::is_some))
         {
             return false;
         }
@@ -931,7 +980,7 @@ impl Lx<'_> {
         self.bi = latch;
         self.fast = 0..ops.len();
         self.fast_suffix = Some(suffix);
-        self.ops(0..body.len(), None);
+        self.ops(0..body.len());
         let _ = writeln!(
             self.body,
             "  {name}again = icmp ne i32 {}, 0\n  br i1 {name}again, label %{again}, label %{leave}",
@@ -1012,7 +1061,8 @@ impl Lx<'_> {
                 self.invalidate_indirect();
             }
             let expected = self.dead_return(c, pc);
-            self.call_primary(&name, pc, c, leaf || leaf::guarded(body), expected, 0);
+            let guarded = leaf::guarded(body, &|t| self.ret_pop(t));
+            self.call_primary(&name, pc, c, leaf || guarded, expected, 0);
             incoming.push(format!("[ {name}r, %{} ]", self.cur));
             let suffix = if i == 0 { "cb0" } else { "cb1" };
             if !short || !self.callback_latch(c, &name, &join, suffix) {
@@ -1028,76 +1078,17 @@ impl Lx<'_> {
         }
         let private = self.private_regs;
         if private {
-            self.dispatch_state(false, &format!("{}out", &me[1..]));
+            self.dispatch_state(false);
         }
         let _ = writeln!(
             self.body,
             "  {me}dispatch = call i32 @tcir_dispatch(ptr %st, i32 {target})"
         );
         if private {
-            self.dispatch_state(true, &format!("{}in", &me[1..]));
+            self.dispatch_state(true);
         }
         let _ = writeln!(self.body, "  br label %{join}");
         self.label(join);
         let _ = writeln!(self.body, "  {me}r = phi i32 {}", incoming.join(", "));
     }
-}
-
-/// Fuse the dispatch-only entry with the translated body. The primary
-/// starts with empty flags. A side entry clears DF only. Complete any
-/// redirects and faults before popping this frame, just like tcir::enter.
-pub(super) fn emit_dispatch_entry(out: &mut String, pc: u32, foreign: bool) {
-    let call = if foreign {
-        // The ordinary entry can resume at any instruction and always
-        // preserves the guest flag word. Only the primary copy can use
-        // the caller's checked dead-flag continuation.
-        let _ = writeln!(
-            out,
-            r#"define i32 @tg_{pc:x}(ptr %st, ptr %mem, i32 %pc) {{
-  %r = tail call i32 @tgd_{pc:x}(ptr %st, ptr %mem, i32 %pc, i64 -1)
-  ret i32 %r
-}}
-define hidden i32 @tgp_{pc:x}(ptr %st, ptr %mem, i64 %cont) {{
-  %r = tail call i32 @tgd_{pc:x}(ptr %st, ptr %mem, i32 {pc}, i64 %cont)
-  ret i32 %r
-}}
-define internal i32 @tgd_{pc:x}(ptr %st, ptr %mem, i32 %pc, i64 %cont) alwaysinline {{"#
-        );
-        format!("@t_{pc:x}_ret(ptr %st, ptr %mem, i32 %pc, i64 %cont)")
-    } else {
-        let _ = writeln!(out, "define i32 @tg_{pc:x}(ptr %st, ptr %mem, i32 %pc) {{");
-        format!("@t_{pc:x}(ptr %st, ptr %mem, i32 %pc)")
-    };
-    let _ = writeln!(
-        out,
-        r#"entry:
-  %fp = getelementptr inbounds i8, ptr %st, i64 {flags}
-  %primary = icmp eq i32 %pc, {pc}
-  br i1 %primary, label %entered, label %alternate, !prof !{{!"branch_weights", i32 1000, i32 1}}
-alternate:
-  %flags0 = load i32, ptr %fp, align 4, !tbaa !2
-  %side = and i32 %flags0, {keep}
-  br label %entered
-entered:
-  %flags = phi i32 [ 0, %entry ], [ %side, %alternate ]
-  store i32 %flags, ptr %fp, align 4, !tbaa !2
-  %result = call i64 {call}
-  %kind = lshr i64 %result, 32
-  %ok = icmp eq i64 %kind, {EXIT_RET}
-  %ret = trunc i64 %result to i32
-  br i1 %ok, label %done, label %slow, !prof !{{!"branch_weights", i32 128, i32 1}}
-slow:
-  %other = call i32 @tcir_finish(ptr %st, i32 {pc}, i64 %result)
-  br label %done
-done:
-  %next = phi i32 [ %ret, %entered ], [ %other, %slow ]
-{depth}  %depth = load i32, ptr %slot, align 4, !tbaa !9
-  %prev = sub i32 %depth, 1
-  store i32 %prev, ptr %slot, align 4, !tbaa !9
-  ret i32 %next
-}}"#,
-        flags = param_off(P_FLAGS),
-        keep = !(runtime::Flags::DF.bits() as i32),
-        depth = depth_slot("%slot")
-    );
 }

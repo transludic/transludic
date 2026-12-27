@@ -105,16 +105,19 @@ pub fn builtin_keeps(hint: &str) -> bool {
 }
 
 /// What an instruction needs of the rest of the module to keep the control word: nothing
-/// (`Ok(None)`), that function (`Ok(Some(entry))`), or it can change it (`Err`).
+/// (`Ok(None)`), that function (`Ok(Some(entry))`), or it can change it (`Err`: how).
 fn needs(
     part: &Partition,
     blocks: &HashMap<u32, Block>,
     f: &super::func::Func,
     i: &crate::Instr,
-) -> Result<Option<u32>, ()> {
+) -> Result<Option<u32>, &'static str> {
     let m = i.iced.mnemonic();
-    if super::func::writes_fpu_control(m) || matches!(m, Mnemonic::Div | Mnemonic::Idiv) {
-        return Err(());
+    if super::func::writes_fpu_control(m) {
+        return Err("loads the control word");
+    }
+    if matches!(m, Mnemonic::Div | Mnemonic::Idiv) {
+        return Err("division");
     }
     // The function a call or a jump out of this one reaches, if it is one this module
     // translates, entered at its entry, and not split into chunks.
@@ -123,52 +126,75 @@ fn needs(
             Ok(Some(t))
         }
         CallTarget::Builtin(h) if builtin_keeps(h) => Ok(None),
-        _ => Err(()),
+        CallTarget::Builtin(_) => Err("system call"),
+        CallTarget::Code(t) if !part.owner.contains_key(&t) => Err("code outside the module"),
+        CallTarget::Code(_) => Err("split function or a jump into one's middle"),
     };
     // A system call: `call [IAT]`, which gather hints with the builtin's name (an indirect
     // call by its form; gen_func_instr calls the builtin for any hinted call).
     if m == Mnemonic::Call
         && let Some(h) = &i.hint
     {
-        return if builtin_keeps(h) { Ok(None) } else { Err(()) };
+        return if builtin_keeps(h) {
+            Ok(None)
+        } else {
+            Err("system call")
+        };
     }
     match i.iced.flow_control() {
-        FlowControl::Call => near_target(&i.iced).map_or(Err(()), function),
+        FlowControl::Call => near_target(&i.iced).map_or(Err("far call"), function),
         FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch => {
             match near_target(&i.iced) {
                 Some(t) if f.blocks.contains(&t) => Ok(None),
                 Some(t) => function(t),
-                None => Err(()),
+                None => Err("far jump"),
             }
         }
-        FlowControl::IndirectCall
-        | FlowControl::IndirectBranch
-        | FlowControl::Interrupt
-        | FlowControl::Exception
-        | FlowControl::XbeginXabortXend => Err(()),
+        FlowControl::IndirectCall => Err("call through a pointer"),
+        FlowControl::IndirectBranch => Err("computed jump"),
+        FlowControl::Interrupt | FlowControl::Exception | FlowControl::XbeginXabortXend => {
+            Err("interrupt or trap")
+        }
         FlowControl::Next | FlowControl::Return => Ok(None),
     }
 }
 
 /// The entries of this module's functions that keep the control word (module doc), of a flat
 /// DOS program if `flat_dos`.
+#[cfg(test)]
 pub fn keeps(part: &Partition, blocks: &HashMap<u32, Block>, flat_dos: bool) -> HashSet<u32> {
+    keeps_noting(part, blocks, flat_dos, &mut |_, _, _| {})
+}
+
+/// `keeps`; `note` gets each function that isn't kept, the address that rules it out if one
+/// does by itself, and why.
+pub fn keeps_noting(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    flat_dos: bool,
+    note: &mut dyn FnMut(u32, Option<u32>, &'static str),
+) -> HashSet<u32> {
     // Each candidate's dependencies: the functions it calls or jumps to.
     let mut deps: HashMap<u32, Vec<u32>> = HashMap::new();
     'f: for f in &part.funcs {
-        if part.split.contains_key(&f.entry) {
+        if let Some(&whole) = part.split.get(&f.entry) {
+            note(whole, None, "split function");
             continue;
         }
         if flat_dos && !super::func::loop_heads(f, part, blocks).is_empty() {
+            note(f.entry, None, "loop in a DOS program");
             continue;
         }
-        let cfg = Cfg::new(f, blocks, &part.jump_targets);
+        let cfg = Cfg::for_part(f, blocks, part);
         let mut d = Vec::new();
         for (_, _, i) in cfg.instrs() {
             match needs(part, blocks, f, i) {
                 Ok(None) => {}
                 Ok(Some(t)) => d.push(t),
-                Err(()) => continue 'f,
+                Err(why) => {
+                    note(f.entry, Some(i.iced.ip32()), why);
+                    continue 'f;
+                }
             }
         }
         // A block that ends without a jump falls through to the next address: if that isn't
@@ -186,7 +212,10 @@ pub fn keeps(part: &Partition, blocks: &HashMap<u32, Block>, flat_dos: bool) -> 
                     Some(&o) if o == last.iced.next_ip32() && !part.split.contains_key(&o) => {
                         d.push(o)
                     }
-                    _ => continue 'f,
+                    _ => {
+                        note(f.entry, Some(last.iced.ip32()), "falls out of the function");
+                        continue 'f;
+                    }
                 }
             }
         }
@@ -208,6 +237,7 @@ pub fn keeps(part: &Partition, blocks: &HashMap<u32, Block>, flat_dos: bool) -> 
         .collect();
     while let Some(e) = work.pop() {
         if keep.remove(&e) {
+            note(e, None, "calls a function that may change it");
             work.extend(callers.get(&e).into_iter().flatten().copied());
         }
     }

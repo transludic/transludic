@@ -34,6 +34,42 @@ pub fn DocumentPropertiesA(
     -1
 }
 
+/// DocumentPropertiesW: wide counterpart of DocumentPropertiesA; -1 with last error untouched
+/// because no printers are installed.
+// provenance: wine-informed dlls/winspool.drv/info.c DocumentPropertiesW
+// Wine: dlls/winspool.drv/info.c DocumentPropertiesW (no device/printer: -1)
+#[win32_derive::dllexport]
+pub fn DocumentPropertiesW(
+    _ctx: &mut Context,
+    hWnd: u32,
+    hPrinter: u32,
+    pDeviceName: u32,
+    pDevModeOutput: u32,
+    pDevModeInput: u32,
+    fMode: u32,
+) -> i32 {
+    log::warn!("DocumentPropertiesW({hPrinter:#x}): no printers");
+    -1
+}
+
+/// GetJobW: no printer handle is ever open, so every call fails with ERROR_INVALID_HANDLE.
+// provenance: wine-informed dlls/winspool.drv/info.c GetJobW
+// Wine: dlls/winspool.drv/info.c GetJobW (get_backend_handle NULL: ERROR_INVALID_HANDLE, FALSE)
+#[win32_derive::dllexport]
+pub fn GetJobW(
+    _ctx: &mut Context,
+    hPrinter: u32,
+    JobId: u32,
+    Level: u32,
+    pJob: u32,
+    cbBuf: u32,
+    pcbNeeded: u32,
+) -> bool {
+    crate::wine_noop!("dlls/winspool.drv/info.c GetJobW");
+    crate::kernel32::set_last_error(ERROR_INVALID_HANDLE);
+    false
+}
+
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INVALID_LEVEL: u32 = 124;
@@ -231,5 +267,12 @@ mod wine_tests {
             -1
         );
         assert_eq!(crate::kernel32::GetLastError(&mut ctx), 0xdeadbeef);
+        assert_eq!(
+            super::DocumentPropertiesW(&mut ctx, 0, 0, name, 0, 0, 0),
+            -1
+        );
+        assert_eq!(crate::kernel32::GetLastError(&mut ctx), 0xdeadbeef);
+        assert!(!super::GetJobW(&mut ctx, 0x1234, 1, 1, 0x2000, 64, 0x2100));
+        assert_eq!(crate::kernel32::GetLastError(&mut ctx), 6);
     }
 }

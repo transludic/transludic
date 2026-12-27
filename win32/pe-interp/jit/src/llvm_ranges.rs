@@ -1,25 +1,35 @@
 //! Guest addresses are computed modulo 2^32. Share the host pointer only
 //! where the guest additions are proved not to cross zero.
 use super::*;
-use std::collections::BTreeMap;
-
-#[path = "llvm_rows.rs"]
-mod rows;
-#[path = "llvm_scalar.rs"]
-mod scalar;
+use std::collections::{BTreeMap, HashSet};
 
 /// Peel constant displacements in the same wrapping arithmetic as the guest.
+/// Handles constants on either side of `Add` and on the right of `Sub`.
 pub(super) fn base_offset(ops: &[Op], mut v: V) -> (V, i32) {
     let mut offset = 0i32;
-    while let Op::Bin(op @ (Bin::Add | Bin::Sub), base, c) = ops[v as usize]
-        && let Op::Const(n) = ops[c as usize]
-    {
-        offset = if op == Bin::Add {
-            offset.wrapping_add(n as i32)
-        } else {
-            offset.wrapping_sub(n as i32)
-        };
-        v = base;
+    loop {
+        match ops[v as usize] {
+            Op::Bin(Bin::Add, a, b) => {
+                if let Op::Const(n) = ops[b as usize] {
+                    offset = offset.wrapping_add(n as i32);
+                    v = a;
+                } else if let Op::Const(n) = ops[a as usize] {
+                    offset = offset.wrapping_add(n as i32);
+                    v = b;
+                } else {
+                    break;
+                }
+            }
+            Op::Bin(Bin::Sub, a, b) => {
+                if let Op::Const(n) = ops[b as usize] {
+                    offset = offset.wrapping_sub(n as i32);
+                    v = a;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
     }
     (v, offset)
 }
@@ -32,6 +42,1706 @@ pub(super) fn displacement(ops: &[Op], v: V) -> Option<(u32, i32)> {
         return None;
     };
     Some((k, offset))
+}
+
+/// The largest constant, of either sign, that Addresses::Flat adds outside
+/// the 32-bit sum. The runtime reserves NATIVE_GUARD bytes on both sides of
+/// the guest's 4 GiB; 64 of them are for the widest access.
+pub(super) const FLAT_MAX: i32 = (64 << 10) - 64;
+const _: () = assert!(FLAT_MAX as usize + 64 <= runtime::NATIVE_GUARD);
+
+/// Addresses::Checked: the wrapping and the flat index of one access.
+/// Kept `noinline` so the check does not leak range assumptions into LLVM
+/// optimizations that are absent under `Addresses::Flat`.
+const ADDR_SAME: &str = "define internal void @tcir_addr_same(i64 %wrapping, i64 %flat) noinline {
+  %same = icmp eq i64 %wrapping, %flat
+  br i1 %same, label %ok, label %differ
+differ:
+  call void @llvm.trap()
+  unreachable
+ok:
+  ret void
+}";
+
+/// What a guest address widens modulo 2^32:
+/// `(base + (index << shift) + disp) mod 2^32`, where `shift` is in 0..=3 (scales 1, 2, 4, 8).
+/// Canonicalized so:
+/// - `base: None, index: None`: pure constant `disp`.
+/// - `base: Some(b), index: None`: single value `b` (never `base: None, index: Some((b, 0))`).
+/// - `base: None, index: Some((x, s))`: scaled index alone (`s` in 1..=3).
+/// - `base: Some(b), index: Some((x, 0))`: `b <= x` (commutative unscaled sum).
+/// - `base: Some(b), index: Some((x, s))`: base + scaled index (`s` in 1..=3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Root {
+    pub base: Option<V>,
+    pub index: Option<(V, u32)>,
+}
+
+impl Root {
+    pub(super) fn is_const(self) -> bool {
+        self.base.is_none() && self.index.is_none()
+    }
+}
+
+/// Recognize a scaled term `(x + inner_c) * (1 << s)` modulo 2^32, with `s` in 1..=3.
+fn scaled_term(ops: &[Op], v: V) -> Option<((V, u32), i32)> {
+    let (v, outer_c) = base_offset(ops, v);
+    let (raw_x, shift) = match ops[v as usize] {
+        Op::Bin(Bin::Shl, x, n) => match ops[n as usize] {
+            Op::Const(s @ 1..=3) => (x, s),
+            _ => return None,
+        },
+        Op::Bin(Bin::Mul, a, b) => match (&ops[a as usize], &ops[b as usize]) {
+            (_, Op::Const(2)) => (a, 1),
+            (_, Op::Const(4)) => (a, 2),
+            (_, Op::Const(8)) => (a, 3),
+            (Op::Const(2), _) => (b, 1),
+            (Op::Const(4), _) => (b, 2),
+            (Op::Const(8), _) => (b, 3),
+            _ => return None,
+        },
+        Op::Bin(Bin::Add, a, b) if a == b => (a, 1),
+        _ => return None,
+    };
+    let (x, inner_c) = base_offset(ops, raw_x);
+    if matches!(ops[x as usize], Op::Const(_)) {
+        return None;
+    }
+    let disp = outer_c.wrapping_add(inner_c.wrapping_shl(shift));
+    Some(((x, shift), disp))
+}
+
+/// A guest address as a canonical root and a constant displacement, modulo 2^32.
+/// Normalizes constants on either side of `Add`, constant subtractions, index alone,
+/// scales 1/2/4/8, and constants under either operand of the outermost sum.
+pub(super) fn root_offset(ops: &[Op], addr: V) -> (Root, i32) {
+    let (v, c) = base_offset(ops, addr);
+    if let Op::Const(n) = ops[v as usize] {
+        return (
+            Root {
+                base: None,
+                index: None,
+            },
+            c.wrapping_add(n as i32),
+        );
+    }
+    if let Some((index, sc)) = scaled_term(ops, v) {
+        return (
+            Root {
+                base: None,
+                index: Some(index),
+            },
+            c.wrapping_add(sc),
+        );
+    }
+    let Op::Bin(Bin::Add, l, r) = ops[v as usize] else {
+        return (
+            Root {
+                base: Some(v),
+                index: None,
+            },
+            c,
+        );
+    };
+    let ((l, cl), (r, cr)) = (base_offset(ops, l), base_offset(ops, r));
+    let c = c.wrapping_add(cl).wrapping_add(cr);
+    if let Op::Const(n) = ops[l as usize] {
+        let (root, rc) = root_offset(ops, r);
+        return (root, c.wrapping_add(n as i32).wrapping_add(rc));
+    }
+    if let Op::Const(n) = ops[r as usize] {
+        let (root, lc) = root_offset(ops, l);
+        return (root, c.wrapping_add(n as i32).wrapping_add(lc));
+    }
+    match (scaled_term(ops, l), scaled_term(ops, r)) {
+        (Some((index, sc)), None) => (
+            Root {
+                base: Some(r),
+                index: Some(index),
+            },
+            c.wrapping_add(sc),
+        ),
+        (None, Some((index, sc))) => (
+            Root {
+                base: Some(l),
+                index: Some(index),
+            },
+            c.wrapping_add(sc),
+        ),
+        (Some(_), Some((index, sc))) => (
+            Root {
+                base: Some(l),
+                index: Some(index),
+            },
+            c.wrapping_add(sc),
+        ),
+        (None, None) => {
+            if l == r {
+                (
+                    Root {
+                        base: None,
+                        index: Some((l, 1)),
+                    },
+                    c,
+                )
+            } else {
+                let (lo, hi) = if l <= r { (l, r) } else { (r, l) };
+                (
+                    Root {
+                        base: Some(lo),
+                        index: Some((hi, 0)),
+                    },
+                    c,
+                )
+            }
+        }
+    }
+}
+
+/// Sound inclusive unsigned `[lo, hi]` range of a block-local 32-bit SSA value,
+/// derived from constants, unsigned narrow loads, masks, right shifts, and non-wrapping ops.
+pub(super) fn local_u32_range(ops: &[Op], v: V) -> (u32, u32) {
+    fn go(ops: &[Op], v: V, depth: u32) -> (u32, u32) {
+        if depth == 0 {
+            return (0, u32::MAX);
+        }
+        let d = depth - 1;
+        match ops[v as usize] {
+            Op::Const(c) => (c, c),
+            Op::Load {
+                size: 1,
+                signed: false,
+                ..
+            } => (0, 0xff),
+            Op::Load {
+                size: 2,
+                signed: false,
+                ..
+            } => (0, 0xffff),
+            Op::Eqz(_)
+            | Op::Bin(
+                Bin::Eq
+                | Bin::Ne
+                | Bin::LtU
+                | Bin::LtS
+                | Bin::LeU
+                | Bin::LeS
+                | Bin::GtU
+                | Bin::GtS
+                | Bin::GeU
+                | Bin::GeS
+                | Bin::FEq
+                | Bin::FLt
+                | Bin::FLe
+                | Bin::FUno,
+                ..,
+            ) => (0, 1),
+            Op::Popcnt(_) => (0, 32),
+            Op::Bin(Bin::And, a, b) => {
+                let (_, ha) = go(ops, a, d);
+                let (_, hb) = go(ops, b, d);
+                (0, ha.min(hb))
+            }
+            Op::Bin(Bin::ShrU, a, b) => {
+                if let Op::Const(k @ 0..=31) = ops[b as usize] {
+                    let (la, ha) = go(ops, a, d);
+                    (la >> k, ha >> k)
+                } else {
+                    (0, u32::MAX)
+                }
+            }
+            Op::Bin(Bin::Or, a, b) => {
+                let (la, ha) = go(ops, a, d);
+                let (lb, hb) = go(ops, b, d);
+                let m = ha | hb;
+                let hi = if m == 0 {
+                    0
+                } else {
+                    u32::MAX >> m.leading_zeros()
+                };
+                (la.max(lb), hi)
+            }
+            Op::Bin(Bin::Add, a, b) => {
+                let (la, ha) = go(ops, a, d);
+                let (lb, hb) = go(ops, b, d);
+                if u64::from(ha) + u64::from(hb) <= u64::from(u32::MAX) {
+                    (la + lb, ha + hb)
+                } else {
+                    (0, u32::MAX)
+                }
+            }
+            Op::Bin(Bin::Sub, a, b) => {
+                let (la, ha) = go(ops, a, d);
+                let (lb, hb) = go(ops, b, d);
+                if la >= hb {
+                    (la - hb, ha - lb)
+                } else {
+                    (0, u32::MAX)
+                }
+            }
+            Op::Bin(Bin::Shl, a, b) => {
+                if let Op::Const(k @ 0..=31) = ops[b as usize] {
+                    let (la, ha) = go(ops, a, d);
+                    if (u64::from(ha) << k) <= u64::from(u32::MAX) {
+                        (la << k, ha << k)
+                    } else {
+                        (0, u32::MAX)
+                    }
+                } else {
+                    (0, u32::MAX)
+                }
+            }
+            Op::Select(_, a, b) => {
+                let (la, ha) = go(ops, a, d);
+                let (lb, hb) = go(ops, b, d);
+                (la.min(lb), ha.max(hb))
+            }
+            _ => (0, u32::MAX),
+        }
+    }
+    go(ops, v, 12)
+}
+
+/// `guest-fold` (`Addresses::Folded`, `TC_FOLD_LOW=1`): mask that folds every
+/// 32-bit guest effective address into `[0, 512 MiB)` (matches `runtime::memory::FOLD_MASK`
+/// when `feature = "guest-fold"` is enabled, hardcoded here because `theseus-jit` and `tc`
+/// compile without `guest-fold`).
+pub(super) const FOLD_MASK: u32 = 0x1fff_ffff;
+
+/// Whether `((x << shift) + disp)` is proved not to wrap (or cross a 512 MiB
+/// fold boundary under `Addresses::Folded`) using block-local unsigned bounds on `x`.
+/// Returns the effective base displacement (masked under `Folded`) when proved safe.
+fn bounded_const_disp(
+    ops: &[Op],
+    x: V,
+    shift: u32,
+    disp: i32,
+    addresses: Addresses,
+) -> Option<u32> {
+    let (_, hi) = local_u32_range(ops, x);
+    let scaled_hi = u64::from(hi) << shift;
+    let (disp_u, max_u) = if addresses.is_folded() {
+        ((disp as u32) & FOLD_MASK, FOLD_MASK)
+    } else {
+        (disp as u32, u32::MAX)
+    };
+    u64::from(disp_u)
+        .checked_add(scaled_hi)
+        .is_some_and(|m| m <= u64::from(max_u))
+        .then_some(disp_u)
+}
+
+/// Extension kind for a proved loop index interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IdxExt {
+    /// Index proved in `[0, u32::MAX]`: widen with `zext i32 -> i64`.
+    Zext,
+    /// Index proved in `[i32::MIN, i32::MAX]` with negative lower bound: widen with `sext i32 -> i64`.
+    Sext,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct IvBound {
+    ext: IdxExt,
+    lo: i128,
+    hi: i128,
+}
+
+/// Guarded preheader base promotion for one natural loop.
+pub(super) struct GuardedLoop {
+    head: B,
+    /// `(base_param_k, b_lo, b_hi)` inclusive allowed u32 range for each invariant base.
+    bases: Vec<(u32, u32, u32)>,
+}
+
+/// Generalized loop base & host-pointer extrema plan (superseding ad-hoc loop bounds
+/// while keeping `ByteBases` for descending byte-lookup loops):
+/// - `const_accesses`: statically proved wrap-free `0 <= B_const + idx * scale` and
+///   `B_const + idx * scale + width - 1 <= u32::MAX` (zero guard, zero versioning).
+/// - `guards` + `guarded_accesses`: one preheader range guard per invariant base register `B`
+///   branching to exact i32 addressing (`enter_mid` / `_resume`) on failure before effects.
+/// - `dom_u32`: dominating unsigned comparison bounds `(bi, param_k) -> (lo, hi)`.
+#[derive(Default)]
+pub(super) struct LoopBases {
+    const_accesses: HashMap<(usize, V), (u32, u32, IdxExt, u64)>,
+    /// Inclusive `[min_ea, max_ea]` byte start addresses for each `const_accesses` entry.
+    const_extrema: HashMap<(usize, V), (u64, u64)>,
+    pub(super) guards: HashMap<(usize, B), GuardedLoop>,
+    guarded_accesses: HashMap<(usize, V), (B, u32, Option<(u32, u32, IdxExt)>, i32)>,
+    dom_u32: HashMap<(usize, u32), (u32, u32)>,
+    /// Per-block bitmask of GPR params used with `IdxExt::Zext` in proved accesses.
+    pub zext_indices: Vec<u8>,
+}
+
+fn flip_cmp(c: Bin) -> Bin {
+    match c {
+        Bin::Eq => Bin::Ne,
+        Bin::Ne => Bin::Eq,
+        Bin::LtU => Bin::GeU,
+        Bin::LeU => Bin::GtU,
+        Bin::GtU => Bin::LeU,
+        Bin::GeU => Bin::LtU,
+        Bin::LtS => Bin::GeS,
+        Bin::LeS => Bin::GtS,
+        Bin::GtS => Bin::LeS,
+        Bin::GeS => Bin::LtS,
+        _ => unreachable!(),
+    }
+}
+
+fn swap_cmp(c: Bin) -> Bin {
+    match c {
+        Bin::Eq => Bin::Eq,
+        Bin::Ne => Bin::Ne,
+        Bin::LtU => Bin::GtU,
+        Bin::LeU => Bin::GeU,
+        Bin::GtU => Bin::LtU,
+        Bin::GeU => Bin::LeU,
+        Bin::LtS => Bin::GtS,
+        Bin::LeS => Bin::GeS,
+        Bin::GtS => Bin::LtS,
+        Bin::GeS => Bin::LeS,
+        _ => unreachable!(),
+    }
+}
+
+/// Decode `cond != 0` into `(cmp, lhs, const_rhs)`.
+fn decode_cmp(ops: &[Op], cond: V) -> Option<(Bin, V, u32)> {
+    match ops[cond as usize] {
+        Op::Eqz(x) => match decode_cmp(ops, x) {
+            Some((c, lhs, rhs)) => Some((flip_cmp(c), lhs, rhs)),
+            None => Some((Bin::Eq, x, 0)),
+        },
+        Op::Bin(
+            c @ (Bin::Eq
+            | Bin::Ne
+            | Bin::LtU
+            | Bin::LeU
+            | Bin::GtU
+            | Bin::GeU
+            | Bin::LtS
+            | Bin::LeS
+            | Bin::GtS
+            | Bin::GeS),
+            a,
+            b,
+        ) => {
+            if let Op::Const(rhs) = ops[b as usize] {
+                if rhs == 0 && matches!(c, Bin::Eq | Bin::Ne) {
+                    if let Some((ic, lhs, irhs)) = decode_cmp(ops, a) {
+                        return Some((if c == Bin::Eq { flip_cmp(ic) } else { ic }, lhs, irhs));
+                    }
+                }
+                Some((c, a, rhs))
+            } else if let Op::Const(lhs) = ops[a as usize] {
+                if lhs == 0 && matches!(c, Bin::Eq | Bin::Ne) {
+                    if let Some((ic, inner_lhs, irhs)) = decode_cmp(ops, b) {
+                        return Some((
+                            if c == Bin::Eq { flip_cmp(ic) } else { ic },
+                            inner_lhs,
+                            irhs,
+                        ));
+                    }
+                }
+                Some((swap_cmp(c), b, lhs))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// All memory accesses `(addr_v, width_bytes)` in a block, including wide accesses.
+fn all_memory(op: &Op) -> Option<(V, u32)> {
+    match *op {
+        Op::Load64(a) | Op::Store64(a, _) => Some((a, 8)),
+        Op::Load128(a) | Op::Store128(a, _) => Some((a, 16)),
+        _ => memory(op),
+    }
+}
+
+/// Whether a block contains an operation that kills loop address proofs
+/// (calls, fallbacks, helpers, reentry, replacement memory, or polled backedges).
+fn kills_loop_proof(b: &Block) -> bool {
+    b.ops.iter().any(|op| match op {
+        Op::Call(_)
+        | Op::Fallback { .. }
+        | Op::Ext { .. }
+        | Op::DivError { .. }
+        | Op::Dos { .. }
+        | Op::RepStr { .. }
+        | Op::Swap { .. }
+        | Op::Locked { .. }
+        | Op::CmpXchg { .. }
+        | Op::CmpXchg8 { .. }
+        | Op::Spin(true)
+        | Op::FpuImage(..) => true,
+        Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => e.poll.is_some(),
+        _ => false,
+    })
+}
+
+/// Find the natural loop blocks for backedge `(latch -> head)` inside `head..=latch`.
+/// Returns `None` if any block outside `head..=latch` is reached on the reverse walk.
+fn natural_loop(r: &Region, head: usize, latch: usize) -> Option<Vec<usize>> {
+    let mut preds = vec![Vec::new(); r.blocks.len()];
+    for (bi, b) in r.blocks.iter().enumerate() {
+        for op in &b.ops {
+            if let Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) = op {
+                preds[e.to as usize].push(bi);
+            }
+        }
+    }
+    let mut in_loop = vec![false; r.blocks.len()];
+    in_loop[head] = true;
+    let mut work = Vec::new();
+    if !in_loop[latch] {
+        in_loop[latch] = true;
+        work.push(latch);
+    }
+    while let Some(b) = work.pop() {
+        for &p in &preds[b] {
+            if p < head || p > latch {
+                return None;
+            }
+            if !in_loop[p] {
+                in_loop[p] = true;
+                work.push(p);
+            }
+        }
+    }
+    Some((head..=latch).filter(|&b| in_loop[b]).collect())
+}
+
+/// Prove an inclusive `[lo, hi]` interval for a constant-step induction variable `ki`
+/// given its constant initial value `init`, non-zero step `step`, and a latch condition
+/// `(cmp, tested_is_next, lim)` that continues the loop when true.
+/// Checks both all accessed iterations AND the latch update itself in `i128` so
+/// neither the index nor the latch increment can wrap silently.
+fn prove_latch_iv(
+    init: u32,
+    step: i32,
+    cmp: Bin,
+    tested_is_next: bool,
+    lim: u32,
+) -> Option<IvBound> {
+    let step_i = i128::from(step);
+    let init_u = i128::from(init);
+    let lim_u = i128::from(lim);
+    let init_s = i128::from(init as i32);
+    let lim_s = i128::from(lim as i32);
+    let umax = i128::from(u32::MAX);
+    let imin = i128::from(i32::MIN);
+    let imax = i128::from(i32::MAX);
+    if step_i == 0 {
+        return None;
+    }
+    match cmp {
+        Bin::Ne => {
+            if !tested_is_next {
+                // `cmp I, lim; jne head` with `I_next = I + step`: stops when I == lim (after accessing lim).
+                if step_i > 0 {
+                    if lim_u >= init_u && (lim_u - init_u) % step_i == 0 && lim_u + step_i <= umax {
+                        return Some(IvBound {
+                            ext: IdxExt::Zext,
+                            lo: init_u,
+                            hi: lim_u,
+                        });
+                    }
+                    if lim_s >= init_s && (lim_s - init_s) % step_i == 0 && lim_s + step_i <= imax {
+                        return Some(IvBound {
+                            ext: if init_s >= 0 {
+                                IdxExt::Zext
+                            } else {
+                                IdxExt::Sext
+                            },
+                            lo: init_s,
+                            hi: lim_s,
+                        });
+                    }
+                } else {
+                    let abs = -step_i;
+                    if init_u >= lim_u && (init_u - lim_u) % abs == 0 && lim_u + step_i >= 0 {
+                        return Some(IvBound {
+                            ext: IdxExt::Zext,
+                            lo: lim_u,
+                            hi: init_u,
+                        });
+                    }
+                    if init_s >= lim_s && (init_s - lim_s) % abs == 0 && lim_s + step_i >= imin {
+                        return Some(IvBound {
+                            ext: if lim_s >= 0 {
+                                IdxExt::Zext
+                            } else {
+                                IdxExt::Sext
+                            },
+                            lo: lim_s,
+                            hi: init_s,
+                        });
+                    }
+                }
+                return None;
+            }
+            // `I_next != lim` (e.g., `inc i; cmp i, 9; jne head` or `dec ecx; jnz head`).
+            if step_i > 0 {
+                if lim_u > init_u && (lim_u - init_u) % step_i == 0 {
+                    return Some(IvBound {
+                        ext: IdxExt::Zext,
+                        lo: init_u,
+                        hi: lim_u - step_i,
+                    });
+                }
+                if lim_s > init_s && (lim_s - init_s) % step_i == 0 {
+                    return Some(IvBound {
+                        ext: if init_s >= 0 {
+                            IdxExt::Zext
+                        } else {
+                            IdxExt::Sext
+                        },
+                        lo: init_s,
+                        hi: lim_s - step_i,
+                    });
+                }
+            } else {
+                let abs = -step_i;
+                if init_u > lim_u && (init_u - lim_u) % abs == 0 {
+                    return Some(IvBound {
+                        ext: IdxExt::Zext,
+                        lo: lim_u - step_i,
+                        hi: init_u,
+                    });
+                }
+                if init_s > lim_s && (init_s - lim_s) % abs == 0 {
+                    let lo = lim_s - step_i;
+                    return Some(IvBound {
+                        ext: if lo >= 0 { IdxExt::Zext } else { IdxExt::Sext },
+                        lo,
+                        hi: init_s,
+                    });
+                }
+            }
+            None
+        }
+        Bin::LtU | Bin::LeU if step_i > 0 => {
+            let bound = if cmp == Bin::LtU { lim_u - 1 } else { lim_u };
+            if bound < 0 {
+                return None;
+            }
+            let hi = if tested_is_next {
+                init_u.max(bound)
+            } else {
+                init_u.max(bound + step_i)
+            };
+            // Check latch update cannot wrap u32 on the final iteration.
+            if hi <= umax && hi + step_i <= umax {
+                Some(IvBound {
+                    ext: IdxExt::Zext,
+                    lo: init_u,
+                    hi,
+                })
+            } else {
+                None
+            }
+        }
+        Bin::GtU | Bin::GeU if step_i < 0 => {
+            let bound = if cmp == Bin::GtU { lim_u + 1 } else { lim_u };
+            if bound > umax {
+                return None;
+            }
+            let lo = if tested_is_next {
+                bound
+            } else {
+                bound + step_i
+            };
+            // Require init >= lo AND latch update from lo cannot underflow below 0.
+            if lo >= 0 && init_u >= lo && lo + step_i >= 0 {
+                Some(IvBound {
+                    ext: IdxExt::Zext,
+                    lo,
+                    hi: init_u,
+                })
+            } else {
+                None
+            }
+        }
+        Bin::LtS | Bin::LeS if step_i > 0 => {
+            let bound = if cmp == Bin::LtS { lim_s - 1 } else { lim_s };
+            if bound < imin {
+                return None;
+            }
+            let hi = if tested_is_next {
+                init_s.max(bound)
+            } else {
+                init_s.max(bound + step_i)
+            };
+            // Check latch update cannot overflow i32 on the final iteration.
+            if hi <= imax && hi + step_i <= imax {
+                Some(IvBound {
+                    ext: if init_s >= 0 {
+                        IdxExt::Zext
+                    } else {
+                        IdxExt::Sext
+                    },
+                    lo: init_s,
+                    hi,
+                })
+            } else {
+                None
+            }
+        }
+        Bin::GtS | Bin::GeS if step_i < 0 => {
+            let bound = if cmp == Bin::GtS { lim_s + 1 } else { lim_s };
+            if bound > imax {
+                return None;
+            }
+            let lo = if tested_is_next {
+                bound
+            } else {
+                bound + step_i
+            };
+            // Require init >= lo AND latch update from lo cannot underflow i32::MIN.
+            if lo >= imin && init_s >= lo && lo + step_i >= imin {
+                Some(IvBound {
+                    ext: if lo >= 0 { IdxExt::Zext } else { IdxExt::Sext },
+                    lo,
+                    hi: init_s,
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Extract a header-tested bound for `ki` when `head` exits the loop before any memory
+/// accesses if the condition fails (e.g., `for (i = init; i < lim; i += step)`).
+fn prove_header_iv(
+    r: &Region,
+    head: usize,
+    loop_set: &HashSet<usize>,
+    ki: u32,
+    init: Option<u32>,
+    step: Option<i32>,
+) -> Option<IvBound> {
+    let ops = &r.blocks[head].ops;
+    // Header must not access memory before the exit check.
+    if ops.iter().any(|op| all_memory(op).is_some()) {
+        return None;
+    }
+    let [.., Op::BrIf(cond, t_yes), Op::Br(t_no)] = ops.as_slice() else {
+        return None;
+    };
+    let (cmp, lhs, lim) = decode_cmp(ops, *cond)?;
+    if !matches!(ops[lhs as usize], Op::Param(k) if k == ki) {
+        return None;
+    }
+    let in_yes = matches!(t_yes, Target::Block(e) if loop_set.contains(&(e.to as usize)));
+    let in_no = matches!(t_no, Target::Block(e) if loop_set.contains(&(e.to as usize)));
+    let cont_cmp = match (in_yes, in_no) {
+        (true, false) => cmp,
+        (false, true) => flip_cmp(cmp),
+        _ => return None,
+    };
+    let umax = i128::from(u32::MAX);
+    let imin = i128::from(i32::MIN);
+    let imax = i128::from(i32::MAX);
+    // Unsigned upper bound at header holds even without known init or step!
+    match cont_cmp {
+        Bin::LtU if lim > 0 => {
+            let hi = i128::from(lim - 1);
+            let lo = init
+                .filter(|&i| {
+                    step.is_some_and(|s| s > 0)
+                        && i128::from(i) <= hi
+                        && hi + i128::from(step.unwrap()) <= umax
+                })
+                .map_or(0, i128::from);
+            return Some(IvBound {
+                ext: IdxExt::Zext,
+                lo,
+                hi,
+            });
+        }
+        Bin::LeU => {
+            let hi = i128::from(lim);
+            let lo = init
+                .filter(|&i| {
+                    step.is_some_and(|s| s > 0)
+                        && i128::from(i) <= hi
+                        && hi + i128::from(step.unwrap()) <= umax
+                })
+                .map_or(0, i128::from);
+            return Some(IvBound {
+                ext: IdxExt::Zext,
+                lo,
+                hi,
+            });
+        }
+        _ => {}
+    }
+    let (init, step) = (init?, step?);
+    let step_i = i128::from(step);
+    let init_u = i128::from(init);
+    let lim_u = i128::from(lim);
+    let init_s = i128::from(init as i32);
+    let lim_s = i128::from(lim as i32);
+    match cont_cmp {
+        Bin::LtS | Bin::LeS if step_i > 0 => {
+            let hi = if cont_cmp == Bin::LtS {
+                lim_s - 1
+            } else {
+                lim_s
+            };
+            if init_s <= hi && hi + step_i <= imax {
+                Some(IvBound {
+                    ext: if init_s >= 0 {
+                        IdxExt::Zext
+                    } else {
+                        IdxExt::Sext
+                    },
+                    lo: init_s,
+                    hi,
+                })
+            } else {
+                None
+            }
+        }
+        Bin::GtS | Bin::GeS if step_i < 0 => {
+            let lo = if cont_cmp == Bin::GtS {
+                lim_s + 1
+            } else {
+                lim_s
+            };
+            if init_s >= lo && lo + step_i >= imin {
+                Some(IvBound {
+                    ext: if lo >= 0 { IdxExt::Zext } else { IdxExt::Sext },
+                    lo,
+                    hi: init_s,
+                })
+            } else {
+                None
+            }
+        }
+        Bin::GtU | Bin::GeU if step_i < 0 => {
+            let lo = if cont_cmp == Bin::GtU {
+                lim_u + 1
+            } else {
+                lim_u
+            };
+            if init_u >= lo && lo + step_i >= 0 {
+                Some(IvBound {
+                    ext: IdxExt::Zext,
+                    lo,
+                    hi: init_u,
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+impl LoopBases {
+    /// Quick check for `primary_entry`: does `r` (entered at `entry`) contain a small
+    /// loop with proved constant-base or guarded invariant-base indexed accesses?
+    pub(super) fn has_loop_candidate(r: &Region, entry: usize, addresses: Addresses) -> bool {
+        if addresses == Addresses::Wrapping || r.split || r.blocks.len() > 16 {
+            return false;
+        }
+        let entries: HashSet<usize> = [entry].into_iter().collect();
+        let plan = Self::analyze(
+            r,
+            addresses,
+            &entries,
+            true,
+            |pc| r.entries.iter().any(|&(p, _)| p == pc),
+            None,
+        );
+        !plan.guards.is_empty() || !plan.const_accesses.is_empty()
+    }
+
+    pub(super) fn analyze(
+        r: &Region,
+        addresses: Addresses,
+        entry_targets: &HashSet<usize>,
+        can_guard: bool,
+        can_resume_pc: impl Fn(u32) -> bool,
+        skip_head: Option<B>,
+    ) -> Self {
+        let n = r.blocks.len();
+        let mut plan = Self {
+            zext_indices: vec![0; n],
+            ..Self::default()
+        };
+        if addresses == Addresses::Wrapping {
+            return plan;
+        }
+        // Build predecessor lists for dominating unsigned comparison bounds and loop checks.
+        let mut preds: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+        for (bi, b) in r.blocks.iter().enumerate() {
+            for (oi, op) in b.ops.iter().enumerate() {
+                if let Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) = op {
+                    preds[e.to as usize].push((bi, oi));
+                }
+            }
+        }
+        // 1. Dominating single-predecessor unsigned comparisons (`cmp reg, C; jb/jbe body`).
+        for bi in 0..n {
+            if entry_targets.contains(&bi) || preds[bi].len() != 1 {
+                continue;
+            }
+            let (pred, oi) = preds[bi][0];
+            let pops = &r.blocks[pred].ops;
+            let (cmp, lhs, lim, edge) = match &pops[oi] {
+                Op::BrIf(cond, Target::Block(e)) => {
+                    let Some((c, l, r)) = decode_cmp(pops, *cond) else {
+                        continue;
+                    };
+                    (c, l, r, e)
+                }
+                Op::Br(Target::Block(e)) if oi > 0 => {
+                    let Op::BrIf(cond, _) = pops[oi - 1] else {
+                        continue;
+                    };
+                    let Some((c, l, r)) = decode_cmp(pops, cond) else {
+                        continue;
+                    };
+                    (flip_cmp(c), l, r, e)
+                }
+                _ => continue,
+            };
+            let bound = match cmp {
+                Bin::LtU if lim > 0 => (0u32, lim - 1),
+                Bin::LeU => (0u32, lim),
+                _ => continue,
+            };
+            for k in 0..8u32 {
+                if edge.args[k as usize] == lhs {
+                    plan.dom_u32.insert((bi, k), bound);
+                }
+            }
+        }
+        // Check constant-base + dominating-bounded Param accesses on all blocks.
+        for bi in 0..n {
+            let ops = &r.blocks[bi].ops;
+            for op in ops {
+                let Some((addr, width)) = all_memory(op) else {
+                    continue;
+                };
+                let (root, disp) = root_offset(ops, addr);
+                let (idx_v, shift) = match (root.base, root.index) {
+                    (Some(x), None) => (x, 0u32),
+                    (None, Some((x, s))) => (x, s),
+                    _ => continue,
+                };
+                let Op::Param(ki) = ops[idx_v as usize] else {
+                    continue;
+                };
+                let Some(&(lo, hi)) = plan.dom_u32.get(&(bi, ki)) else {
+                    continue;
+                };
+                let raw_base = u64::from(disp as u32);
+                let (eff_base, max_u) = if addresses.is_folded() {
+                    (u64::from((disp as u32) & FOLD_MASK), u64::from(FOLD_MASK))
+                } else {
+                    (raw_base, u64::from(u32::MAX))
+                };
+                let scale = 1i128 << shift;
+                let min_ea = i128::from(eff_base) + i128::from(lo) * scale;
+                let max_start = i128::from(eff_base) + i128::from(hi) * scale;
+                let max_ea = max_start + i128::from(width) - 1;
+                if min_ea >= 0 && max_ea <= i128::from(max_u) {
+                    plan.const_accesses
+                        .insert((bi, addr), (ki, shift, IdxExt::Zext, eff_base));
+                    // Keep `const_extrema` in unmasked guest address space so `ro_load_tag`
+                    // never aliases a high folded address onto a low read-only PE section.
+                    let raw_min = i128::from(raw_base) + i128::from(lo) * scale;
+                    let raw_max_start = i128::from(raw_base) + i128::from(hi) * scale;
+                    if raw_min >= 0 && raw_max_start + i128::from(width) - 1 <= i128::from(u32::MAX)
+                    {
+                        plan.const_extrema
+                            .insert((bi, addr), (raw_min as u64, raw_max_start as u64));
+                    }
+                    plan.zext_indices[bi] |= 1 << ki;
+                }
+            }
+        }
+        // 2. Natural loops: analyze induction variables, invariant bases, and extrema.
+        let mut seen_heads = HashSet::new();
+        for (latch, block) in r.blocks.iter().enumerate() {
+            let mut back_edges = Vec::new();
+            for (oi, op) in block.ops.iter().enumerate() {
+                if let Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) = op
+                    && e.to as usize <= latch
+                    && e.poll.is_none()
+                {
+                    back_edges.push((oi, e));
+                }
+            }
+            for (back_oi, back) in back_edges {
+                let head = back.to as usize;
+                if !seen_heads.insert(head) {
+                    continue;
+                }
+                let Some(loop_blocks) = natural_loop(r, head, latch) else {
+                    continue;
+                };
+                let loop_set: HashSet<usize> = loop_blocks.iter().copied().collect();
+                // Kill proofs on unknown predecessors (entry dispatch or side entries into loop).
+                if loop_blocks.iter().any(|b| entry_targets.contains(b)) {
+                    continue;
+                }
+                if loop_blocks
+                    .iter()
+                    .any(|&b| b != head && preds[b].iter().any(|&(p, _)| !loop_set.contains(&p)))
+                {
+                    continue;
+                }
+                // Kill proofs on calls, fallbacks, helpers, reentry, or replacement memory.
+                if loop_blocks.iter().any(|&b| kills_loop_proof(&r.blocks[b])) {
+                    continue;
+                }
+                // Require a single backedge into `head` so latch updates are unique.
+                let internal_to_head: Vec<(usize, usize)> = preds[head]
+                    .iter()
+                    .copied()
+                    .filter(|&(p, _)| loop_set.contains(&p))
+                    .collect();
+                if internal_to_head != [(latch, back_oi)] {
+                    continue;
+                }
+                let outside_to_head: Vec<(usize, usize)> = preds[head]
+                    .iter()
+                    .copied()
+                    .filter(|&(p, _)| !loop_set.contains(&p))
+                    .collect();
+                if outside_to_head.is_empty() {
+                    continue;
+                }
+                // Classify loop-invariant registers and constant-step IVs.
+                let mut inv_mask = 0u8;
+                let mut iv_bounds: [Option<IvBound>; 8] = [None; 8];
+                let latch_ops = &r.blocks[latch].ops;
+                let latch_cond = match &latch_ops[back_oi] {
+                    Op::BrIf(cond, _) => decode_cmp(latch_ops, *cond),
+                    Op::Br(_) if back_oi > 0 => match latch_ops[back_oi - 1] {
+                        Op::BrIf(cond, _) => {
+                            decode_cmp(latch_ops, cond).map(|(c, lhs, lim)| (flip_cmp(c), lhs, lim))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                for k in 0..8u32 {
+                    let ks = k as usize;
+                    // Check if k is unchanged on all internal non-backedge edges.
+                    let unchanged_internal = loop_blocks.iter().all(|&bi| {
+                        let ops = &r.blocks[bi].ops;
+                        ops.iter().enumerate().all(|(oi, op)| {
+                            let (Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))) = op
+                            else {
+                                return true;
+                            };
+                            let to = e.to as usize;
+                            if !loop_set.contains(&to) || (bi == latch && oi == back_oi) {
+                                return true;
+                            }
+                            matches!(ops[e.args[ks] as usize], Op::Param(p) if p == k)
+                        })
+                    });
+                    if !unchanged_internal {
+                        continue;
+                    }
+                    let back_arg = back.args[ks];
+                    if matches!(latch_ops[back_arg as usize], Op::Param(p) if p == k) {
+                        inv_mask |= 1 << k;
+                        continue;
+                    }
+                    // Check for constant-step IV `next = Param(k) + step`.
+                    let step = displacement(latch_ops, back_arg)
+                        .and_then(|(root, s)| (root == k && s != 0).then_some(s));
+                    // Check common constant initial value across all outside edges into `head`.
+                    let init = {
+                        let mut val: Option<u32> = None;
+                        let mut ok = true;
+                        for &(p, oi) in &outside_to_head {
+                            let pops = &r.blocks[p].ops;
+                            let arg = match &pops[oi] {
+                                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                                    e.args[ks]
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            };
+                            if let Op::Const(n) = pops[arg as usize] {
+                                if *val.get_or_insert(n) != n {
+                                    ok = false;
+                                    break;
+                                }
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        ok.then_some(val).flatten()
+                    };
+                    // Method A: header-tested IV (unsigned `<`/`<=` or constant-init signed/unsigned).
+                    if let Some(b) = prove_header_iv(r, head, &loop_set, k, init, step) {
+                        iv_bounds[ks] = Some(b);
+                        continue;
+                    }
+                    // Method B: latch-tested constant-step IV with known initial value.
+                    if let (Some(init), Some(step), Some((cmp, lhs, lim))) =
+                        (init, step, latch_cond)
+                    {
+                        let tested_is_next = if lhs == back_arg {
+                            Some(true)
+                        } else if matches!(latch_ops[lhs as usize], Op::Param(p) if p == k) {
+                            Some(false)
+                        } else if matches!(cmp, Bin::Eq | Bin::Ne) {
+                            // `sub reg, C; jnz` normalizes `(reg - C) != 0` to `reg != C`.
+                            let (base_l, off_l) = base_offset(latch_ops, lhs);
+                            if base_l == back_arg {
+                                // `back_arg + off_l != lim` <=> `back_arg != lim - off_l`
+                                let adj_lim = lim.wrapping_sub(off_l as u32);
+                                if let Some(b) = prove_latch_iv(init, step, cmp, true, adj_lim) {
+                                    iv_bounds[ks] = Some(b);
+                                    continue;
+                                }
+                                None
+                            } else if matches!(latch_ops[base_l as usize], Op::Param(p) if p == k) {
+                                let adj_lim = lim.wrapping_sub(off_l as u32);
+                                if let Some(b) = prove_latch_iv(init, step, cmp, false, adj_lim) {
+                                    iv_bounds[ks] = Some(b);
+                                    continue;
+                                }
+                                None
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(is_next) = tested_is_next
+                            && let Some(b) = prove_latch_iv(init, step, cmp, is_next, lim)
+                        {
+                            iv_bounds[ks] = Some(b);
+                            continue;
+                        }
+                    }
+                    // Method C: mask/zext range holding on ALL incoming edges to `head`.
+                    let mut all_hi = 0u32;
+                    let mut all_lo = u32::MAX;
+                    let mut all_bounded = true;
+                    for &(p, oi) in &preds[head] {
+                        let pops = &r.blocks[p].ops;
+                        let arg = match &pops[oi] {
+                            Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => e.args[ks],
+                            _ => {
+                                all_bounded = false;
+                                break;
+                            }
+                        };
+                        let (lo, hi) = local_u32_range(pops, arg);
+                        if hi == u32::MAX {
+                            all_bounded = false;
+                            break;
+                        }
+                        all_lo = all_lo.min(lo);
+                        all_hi = all_hi.max(hi);
+                    }
+                    if all_bounded && all_lo <= all_hi {
+                        iv_bounds[ks] = Some(IvBound {
+                            ext: IdxExt::Zext,
+                            lo: i128::from(all_lo),
+                            hi: i128::from(all_hi),
+                        });
+                    }
+                }
+                // Tier 1: static wrap-free constant-base + bounded-IV accesses (zero guard!).
+                for &bi in &loop_blocks {
+                    let ops = &r.blocks[bi].ops;
+                    for op in ops {
+                        let Some((addr, width)) = all_memory(op) else {
+                            continue;
+                        };
+                        let (root, disp) = root_offset(ops, addr);
+                        let (idx_v, shift) = match (root.base, root.index) {
+                            (Some(x), None) => (x, 0u32),
+                            (None, Some((x, s))) => (x, s),
+                            _ => continue,
+                        };
+                        let Op::Param(ki) = ops[idx_v as usize] else {
+                            continue;
+                        };
+                        let Some(bound) = iv_bounds[ki as usize] else {
+                            continue;
+                        };
+                        let raw_base = u64::from(disp as u32);
+                        let (eff_base, max_u) = if addresses.is_folded() {
+                            (u64::from((disp as u32) & FOLD_MASK), u64::from(FOLD_MASK))
+                        } else {
+                            (raw_base, u64::from(u32::MAX))
+                        };
+                        let scale = 1i128 << shift;
+                        let min_ea = i128::from(eff_base) + bound.lo * scale;
+                        let max_start = i128::from(eff_base) + bound.hi * scale;
+                        let max_ea = max_start + i128::from(width) - 1;
+                        if min_ea >= 0 && max_ea <= i128::from(max_u) {
+                            plan.const_accesses
+                                .insert((bi, addr), (ki, shift, bound.ext, eff_base));
+                            let raw_min = i128::from(raw_base) + bound.lo * scale;
+                            let raw_max_start = i128::from(raw_base) + bound.hi * scale;
+                            if raw_min >= 0
+                                && raw_max_start + i128::from(width) - 1 <= i128::from(u32::MAX)
+                            {
+                                plan.const_extrema
+                                    .insert((bi, addr), (raw_min as u64, raw_max_start as u64));
+                            }
+                            if bound.ext == IdxExt::Zext {
+                                plan.zext_indices[bi] |= 1 << ki;
+                            }
+                        }
+                    }
+                }
+                // Tier 2: guarded preheader host-ptr promotion for invariant base registers.
+                if !can_guard
+                    || skip_head == Some(head as B)
+                    || loop_blocks.len() > 4
+                    || loop_blocks
+                        .iter()
+                        .map(|&b| r.blocks[b].ops.len())
+                        .sum::<usize>()
+                        > 192
+                    || outside_to_head.len() != 1
+                {
+                    continue;
+                }
+                let (preheader, _) = outside_to_head[0];
+                let head_pc = r.blocks[head].pc;
+                if loop_set.contains(&preheader)
+                    || kills_loop_proof(&r.blocks[preheader])
+                    || !r.entries.contains(&(head_pc, head as B))
+                    || !can_resume_pc(head_pc)
+                {
+                    continue;
+                }
+                // Ensure `preheader` has only one edge targeting `head` (dominance).
+                let pre_edges_to_head = r.blocks[preheader]
+                    .ops
+                    .iter()
+                    .filter(|op| {
+                        matches!(
+                            op,
+                            Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))
+                                if e.to as usize == head
+                        )
+                    })
+                    .count();
+                if pre_edges_to_head != 1 {
+                    continue;
+                }
+                // Collect all loop accesses anchored at an invariant base register `kb`
+                // with a bounded IV index `ki` (or plain displacement off the same `kb`).
+                type AccessSpec = (usize, V, Option<(u32, u32, IdxExt)>, i32, u32);
+                let mut by_base: BTreeMap<u32, Vec<AccessSpec>> = BTreeMap::new();
+                for &bi in &loop_blocks {
+                    let ops = &r.blocks[bi].ops;
+                    for op in ops {
+                        let Some((addr, width)) = all_memory(op) else {
+                            continue;
+                        };
+                        let (root, disp) = root_offset(ops, addr);
+                        match (root.base, root.index) {
+                            (Some(b_v), Some((i_v, shift))) => {
+                                let (&Op::Param(b0), &Op::Param(i0)) =
+                                    (&ops[b_v as usize], &ops[i_v as usize])
+                                else {
+                                    continue;
+                                };
+                                // When shift == 0, either operand could be the invariant base.
+                                if inv_mask & (1 << b0) != 0
+                                    && let Some(bound) = iv_bounds[i0 as usize]
+                                {
+                                    by_base.entry(b0).or_default().push((
+                                        bi,
+                                        addr,
+                                        Some((i0, shift, bound.ext)),
+                                        disp,
+                                        width,
+                                    ));
+                                } else if shift == 0
+                                    && inv_mask & (1 << i0) != 0
+                                    && let Some(bound) = iv_bounds[b0 as usize]
+                                {
+                                    by_base.entry(i0).or_default().push((
+                                        bi,
+                                        addr,
+                                        Some((b0, 0, bound.ext)),
+                                        disp,
+                                        width,
+                                    ));
+                                }
+                            }
+                            (Some(b_v), None) => {
+                                if let Op::Param(b0) = ops[b_v as usize]
+                                    && inv_mask & (1 << b0) != 0
+                                {
+                                    by_base
+                                        .entry(b0)
+                                        .or_default()
+                                        .push((bi, addr, None, disp, width));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let mut guarded_bases = Vec::new();
+                for (kb, accesses) in by_base {
+                    // Require at least one indexed access on `kb` (plain displacements
+                    // already take Flat without needing a preheader guard).
+                    if !accesses.iter().any(|a| a.2.is_some()) {
+                        continue;
+                    }
+                    let mut min_off = i128::MAX;
+                    let mut max_off_end = i128::MIN;
+                    for &(_, _, idx, disp, width) in &accesses {
+                        let (lo_i, hi_i, scale) = match idx {
+                            Some((ki, shift, _)) => {
+                                let b = iv_bounds[ki as usize].unwrap();
+                                (b.lo, b.hi, 1i128 << shift)
+                            }
+                            None => (0, 0, 1),
+                        };
+                        let d = i128::from(disp);
+                        min_off = min_off.min(lo_i * scale + d);
+                        max_off_end = max_off_end.max(hi_i * scale + d + i128::from(width) - 1);
+                    }
+                    let umax = i128::from(if addresses.is_folded() {
+                        FOLD_MASK
+                    } else {
+                        u32::MAX
+                    });
+                    let b_lo = (-min_off).max(0);
+                    let b_hi = (umax - max_off_end).min(umax);
+                    if b_lo > b_hi || b_lo > umax || b_hi < 0 {
+                        continue;
+                    }
+                    guarded_bases.push((kb, b_lo as u32, b_hi as u32));
+                    for (bi, addr, idx, disp, _) in accesses {
+                        plan.guarded_accesses
+                            .insert((bi, addr), (head as B, kb, idx, disp));
+                        if let Some((ki, _, IdxExt::Zext)) = idx {
+                            plan.zext_indices[bi] |= 1 << ki;
+                        }
+                    }
+                }
+                if !guarded_bases.is_empty() {
+                    plan.guards.insert(
+                        (preheader, head as B),
+                        GuardedLoop {
+                            head: head as B,
+                            bases: guarded_bases,
+                        },
+                    );
+                }
+            }
+        }
+        plan
+    }
+}
+
+/// Region-wide zero-extended representative plan for address-used GPRs and SSA defs.
+pub(super) struct ZextPlan {
+    /// Per-block bitmask of GPR params (0..8) that get a `phi i64` representative `%b{bi}_p{k}z`.
+    pub phis: Vec<u8>,
+    /// Per-block set of SSA op indices `v` that emit `{me}z = zext i32 {me} to i64` at def.
+    pub defs: Vec<HashSet<V>>,
+    /// Bitmask of entry GPRs (0..8) that need `%ez{k} = zext i32 ... to i64` in `entry:`.
+    pub entry_mask: u8,
+}
+
+impl ZextPlan {
+    pub(super) fn empty(blocks: usize) -> Self {
+        Self {
+            phis: vec![0; blocks],
+            defs: vec![HashSet::new(); blocks],
+            entry_mask: 0,
+        }
+    }
+
+    pub(super) fn def_eligible(op: &Op) -> bool {
+        matches!(
+            op,
+            Op::Bin(..)
+                | Op::Eqz(_)
+                | Op::Popcnt(_)
+                | Op::Select(..)
+                | Op::Load { .. }
+                | Op::Load64(_)
+                | Op::Load128(_)
+                | Op::LoadState(_)
+                | Op::LoadSlot(_)
+                | Op::Div { .. }
+                | Op::PackedLane { .. }
+        )
+    }
+
+    /// Analyze address operands across `r` to decide which block parameters get `phi i64`
+    /// representatives and which block-local 32-bit defs get `zext i32 -> i64` at definition.
+    pub(super) fn analyze(
+        r: &Region,
+        addresses: Addresses,
+        enable_phis: bool,
+        entry_blocks: impl IntoIterator<Item = usize>,
+        need_entry_esp: bool,
+        loop_zext_indices: &[u8],
+        polled: &std::collections::BTreeSet<usize>,
+    ) -> Self {
+        let n = r.blocks.len();
+        let mut phis = vec![0u8; n];
+        let mut defs = vec![HashSet::new(); n];
+        if enable_phis {
+            for (bi, &mask) in loop_zext_indices.iter().enumerate() {
+                if mask != 0 && !polled.contains(&bi) && !reduce::register_spin(&r.blocks[bi].ops) {
+                    phis[bi] |= mask;
+                }
+            }
+        }
+        let mut record_use = |bi: usize, ops: &[Op], v: V| match ops[v as usize] {
+            Op::Param(k) if k < 8 => {
+                if enable_phis && !polled.contains(&bi) && !reduce::register_spin(ops) {
+                    phis[bi] |= 1 << k;
+                }
+            }
+            ref op if Self::def_eligible(op) => {
+                defs[bi].insert(v);
+            }
+            _ => {}
+        };
+        for (bi, b) in r.blocks.iter().enumerate() {
+            let ops = &b.ops;
+            for op in ops {
+                let access = match *op {
+                    Op::Load { addr, .. }
+                    | Op::Store { addr, .. }
+                    | Op::Load64(addr)
+                    | Op::Store64(addr, _)
+                    | Op::Load128(addr)
+                    | Op::Store128(addr, _)
+                    | Op::X87(
+                        X87::LoadF64(addr)
+                        | X87::StoreF64(addr)
+                        | X87::Arith(_, _, FSrc::Mem64(addr))
+                        | X87::Com(FSrc::Mem64(addr)),
+                    ) => Some((addr, 0i32)),
+                    Op::Call(ref c) => Some((c.exit.state[P_ESP as usize], -4i32)),
+                    _ => None,
+                };
+                let Some((addr, below)) = access else {
+                    continue;
+                };
+                let (root, c) = root_offset(ops, addr);
+                let c = c.wrapping_add(below);
+                if root.is_const() {
+                    continue;
+                }
+                if addresses == Addresses::Wrapping {
+                    if below == 0 {
+                        record_use(bi, ops, addr);
+                    }
+                    continue;
+                }
+                if addresses.is_folded() {
+                    // Under Folded, unmasked addresses are folded before zext; only
+                    // bounded constant-base index operands are zext'd directly.
+                    match (root.base, root.index) {
+                        (Some(base), None)
+                            if bounded_const_disp(ops, base, 0, c, addresses).is_some() =>
+                        {
+                            record_use(bi, ops, base);
+                        }
+                        (None, Some((x, shift)))
+                            if bounded_const_disp(ops, x, shift, c, addresses).is_some() =>
+                        {
+                            record_use(bi, ops, x);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                match (root.base, root.index) {
+                    (Some(base), None) => {
+                        if c == 0
+                            || (-FLAT_MAX..=FLAT_MAX).contains(&c)
+                            || bounded_const_disp(ops, base, 0, c, addresses).is_some()
+                        {
+                            record_use(bi, ops, base);
+                        } else if below == 0 {
+                            record_use(bi, ops, addr);
+                        }
+                    }
+                    (None, Some((x, shift))) => {
+                        if bounded_const_disp(ops, x, shift, c, addresses).is_some() {
+                            record_use(bi, ops, x);
+                        } else if below == 0 && c != 0 && !(-FLAT_MAX..=FLAT_MAX).contains(&c) {
+                            record_use(bi, ops, addr);
+                        }
+                    }
+                    (Some(_), Some(_)) => {
+                        if below == 0 && c != 0 && !(-FLAT_MAX..=FLAT_MAX).contains(&c) {
+                            record_use(bi, ops, addr);
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        if enable_phis {
+            // Identify blocks that participate in any loop (have a backedge or lie between
+            // a loop header and its latch).
+            let mut in_loop = vec![false; n];
+            for (bi, b) in r.blocks.iter().enumerate() {
+                for op in &b.ops {
+                    if let Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) = op {
+                        let to = e.to as usize;
+                        if to <= bi {
+                            for slot in &mut in_loop[to..=bi] {
+                                *slot = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for (bi, b) in r.blocks.iter().enumerate() {
+                    let ops = &b.ops;
+                    let can_phi = !polled.contains(&bi) && !reduce::register_spin(ops);
+                    for op in ops {
+                        let (Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))) = op else {
+                            continue;
+                        };
+                        let to = e.to as usize;
+                        let mask = phis[to];
+                        if mask == 0 {
+                            continue;
+                        }
+                        for k in 0..8usize {
+                            if mask & (1 << k) == 0 {
+                                continue;
+                            }
+                            let arg = e.args[k];
+                            match ops[arg as usize] {
+                                Op::Param(src)
+                                    if src < 8 && can_phi && (in_loop[bi] || bi >= to) =>
+                                {
+                                    let bit = 1u8 << src;
+                                    if phis[bi] & bit == 0 {
+                                        phis[bi] |= bit;
+                                        changed = true;
+                                    }
+                                }
+                                ref o if Self::def_eligible(o) => {
+                                    defs[bi].insert(arg);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut entry_mask = if need_entry_esp { 1u8 << P_ESP } else { 0 };
+        for bi in entry_blocks {
+            if let Some(&m) = phis.get(bi) {
+                entry_mask |= m;
+            }
+        }
+        Self {
+            phis,
+            defs,
+            entry_mask,
+        }
+    }
+}
+
+/// Per-block interning cache for normalized guest address computations.
+/// Entries are only read/written on the block's dominating spine (`can_cache()`).
+#[derive(Default)]
+pub(super) struct AddrCache {
+    /// i32 SSA name -> zero-extended i64 SSA name.
+    pub zexts: HashMap<String, String>,
+    /// i32 SSA name -> `and i32 {val}, FOLD_MASK` SSA name (`Addresses::Folded`).
+    folded_i32: HashMap<String, String>,
+    /// (x, shift) -> 32-bit `shl i32` SSA name.
+    scaled_i32: HashMap<(V, u32), String>,
+    /// Root -> 32-bit root SSA name.
+    roots_i32: HashMap<Root, String>,
+    /// (zext_i64_name, shift) -> 64-bit `shl i64` SSA name.
+    scaled_i64: HashMap<(String, u32), String>,
+    /// (mem_base, offset_i64) -> `getelementptr i8, ptr mem_base, i64 offset_i64`.
+    base_ptrs: HashMap<(String, String), String>,
+    /// (base_ptr, disp_i64) -> `getelementptr i8, ptr base_ptr, i64 disp_i64`.
+    final_ptrs: HashMap<(String, i64), String>,
+    /// Roots that have at least one non-zero flat displacement in this block.
+    flat_roots: HashSet<Root>,
+    /// Monotonic id for interned SSA names in this block.
+    next_id: u32,
+}
+
+impl AddrCache {
+    pub(super) fn seed_block(
+        &mut self,
+        bi: usize,
+        ops: &[Op],
+        addresses: Addresses,
+        apart: &Apart,
+        phi_mask: u8,
+        entry_esp_zext: bool,
+    ) {
+        for k in 0..8u32 {
+            if phi_mask & (1 << k) != 0 {
+                self.zexts
+                    .insert(format!("%b{bi}_p{k}"), format!("%b{bi}_p{k}z"));
+            }
+        }
+        if entry_esp_zext {
+            self.zexts.insert("%esp".into(), format!("%ez{P_ESP}"));
+        }
+        if !addresses.is_flat() {
+            return;
+        }
+        for op in ops {
+            let access = match *op {
+                Op::Load { addr, .. }
+                | Op::Store { addr, .. }
+                | Op::Load64(addr)
+                | Op::Store64(addr, _)
+                | Op::Load128(addr)
+                | Op::Store128(addr, _)
+                | Op::X87(
+                    X87::LoadF64(addr)
+                    | X87::StoreF64(addr)
+                    | X87::Arith(_, _, FSrc::Mem64(addr))
+                    | X87::Com(FSrc::Mem64(addr)),
+                ) => Some((addr, 0i32)),
+                Op::Call(ref c) => Some((c.exit.state[P_ESP as usize], -4i32)),
+                _ => None,
+            };
+            let Some((addr, below)) = access else {
+                continue;
+            };
+            let (root, c) = root_offset(ops, addr);
+            let c = c.wrapping_add(below);
+            if !root.is_const()
+                && c != 0
+                && (-FLAT_MAX..=FLAT_MAX).contains(&c)
+                && !apart.contains(&(root, c))
+            {
+                self.flat_roots.insert(root);
+            }
+        }
+    }
+}
+
+/// A block's addresses that keep the wrapping form (neighbours_apart).
+pub(super) type Apart = HashSet<(Root, i32)>;
+
+/// The register values an op hands on: to the state struct (an exit, a
+/// call, a fallback) or to another block's parameters.
+fn states(op: &Op) -> Vec<&[V; NP]> {
+    fn target(t: &Target) -> Vec<&[V; NP]> {
+        match t {
+            Target::Block(e) => {
+                let mut v = vec![&e.args];
+                v.extend(e.poll.as_deref().map(|x| &x.state));
+                v
+            }
+            Target::Out(x) => vec![&x.state],
+        }
+    }
+    match op {
+        Op::Fallback { state, .. } | Op::Ext { state, .. } => vec![state],
+        Op::BrIf(_, t) | Op::Br(t) => target(t),
+        Op::Call(c) => vec![&c.exit.state],
+        _ => Vec::new(),
+    }
+}
+
+/// The register struct and the guest stack hold the same pairs of words:
+/// `push esi; push edi` stores two neighbouring registers to neighbouring
+/// guest words, `pop edi; pop esi` (or arguments read back before a call)
+/// loads them again. Each is two 4-byte loads feeding two 4-byte stores,
+/// one side in the struct and one in guest memory. Where LLVM can prove
+/// both sides adjacent, its SLP vectorizer makes them one 8-byte load and
+/// one 8-byte store. The words it loads were written as two 4-byte stores
+/// a moment before (the pushes of the prologue or of the caller; the
+/// caller's stores to the struct before the call), so the wide load can't
+/// be forwarded from the store buffer and waits for both to retire: about
+/// a dozen cycles at every call or return. The struct's fields are always
+/// adjacent; the flat form is what lets LLVM see the guest words as
+/// adjacent too. So one address of each such pair keeps the wrapping form
+/// (for every access of the block to it: a store and a load of one word
+/// stay one expression):
+///  - two registers that are neighbours in the struct, handed on by the
+///    block as unchanged 4-byte loads of neighbouring words;
+///  - the incoming values of two such registers stored to neighbouring
+///    words.
+/// Only a choice of form; either is right for any address.
+pub(super) fn neighbours_apart(b: &Block) -> Apart {
+    type At = (Root, i32);
+    let pair = |(r0, c0): At, (r1, c1): At| {
+        (!r0.is_const() && r0 == r1 && c0.wrapping_sub(c1).unsigned_abs() == 4)
+            .then(|| (r0, c0.min(c1), c0.max(c1)))
+    };
+    let mut pairs = Vec::new();
+    let word = |v: V| match b.ops[v as usize] {
+        Op::Load { size: 4, addr, .. } => Some(root_offset(&b.ops, addr)),
+        _ => None,
+    };
+    for state in b.ops.iter().flat_map(states) {
+        // The eight registers; the flags word after them is no reload.
+        for w in state[..8].windows(2) {
+            if let (Some(at0), Some(at1)) = (word(w[0]), word(w[1])) {
+                pairs.extend(pair(at0, at1));
+            }
+        }
+    }
+    let pushed: Vec<(u32, At)> = b
+        .ops
+        .iter()
+        .filter_map(|op| match *op {
+            Op::Store { size: 4, addr, val } => match b.ops[val as usize] {
+                Op::Param(k) if k < 8 => Some((k, root_offset(&b.ops, addr))),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    for (i, &(k0, at0)) in pushed.iter().enumerate() {
+        for &(k1, at1) in &pushed[i + 1..] {
+            if k0.abs_diff(k1) == 1 {
+                pairs.extend(pair(at0, at1));
+            }
+        }
+    }
+    // A run of neighbours (three pops) needs only every second one.
+    pairs.sort_unstable_by_key(|&(_, lo, _)| lo);
+    let mut apart = Apart::new();
+    for (root, lo, hi) in pairs {
+        if !apart.contains(&(root, lo)) {
+            apart.insert((root, hi));
+        }
+    }
+    apart
 }
 
 /// A loop follows a link and retains the successor in a field or
@@ -322,7 +2032,7 @@ fn byte_lookup_loop(r: &Region, entry: usize) -> Option<B> {
 /// address. The table lookup can depend on earlier stores as usual.
 #[derive(Clone, Copy)]
 pub(super) struct ByteBases {
-    head: B,
+    pub(super) head: B,
     count: u32,
     streams: [(V, u32, Option<u32>); 2],
 }
@@ -413,13 +2123,20 @@ impl ByteBases {
         c.label("lookup_wrap".into());
         // The predecessor may have written memory already. Continue at
         // the first iteration, with its actual incoming register values.
+        let pc = c.r.blocks[self.head as usize].pc;
+        if c.row.is_some() {
+            let spill = c.frame.edge_enter_mid_spill(c.at);
+            c.enter_mid(args, pc, spill);
+            c.label("lookup_start".into());
+            return;
+        }
         for (k, arg) in args.iter().enumerate() {
             c.store_state(param_off(k as u32), arg);
         }
         let pc = c.r.blocks[self.head as usize].pc;
         let _ = writeln!(
             c.body,
-            "  %lookup_resume = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {pc})
+            "  %lookup_resume = tail call i64 @t_{:x}_resume(ptr %st, ptr %mem, i32 {pc})
   ret i64 %lookup_resume",
             c.r.pc
         );
@@ -463,134 +2180,6 @@ pub(super) fn byte_product(b: &Block, id: B) -> bool {
             .any(|&v| matches!(b.ops[v as usize], Op::Bin(Bin::Mul, ..)))
 }
 
-impl Lx<'_> {
-    /// Give LLVM the opportunity to combine four adjacent, nonvolatile
-    /// byte reads. This is only used as a zero test, so the order of the
-    /// lanes in the bitcast is immaterial. Keep the original byte values
-    /// and the exact read addresses for the ordinary arithmetic.
-    fn byte_word(&mut self, me: &str, bytes: &[V]) -> Option<String> {
-        let bytes = bytes.first_chunk::<4>()?;
-        let ops = &self.r.blocks[self.bi].ops;
-        let address = |v: V| match ops[v as usize] {
-            Op::Load { size: 1, addr, .. } => displacement(ops, addr),
-            _ => None,
-        };
-        let (base, offset) = address(bytes[0])?;
-        for (lane, &v) in bytes.iter().enumerate().skip(1) {
-            if address(v)? != (base, offset.checked_add(lane as i32)?) {
-                return None;
-            }
-        }
-        let mut lanes = "poison".to_owned();
-        for (i, &v) in bytes.iter().enumerate() {
-            let _ = writeln!(
-                self.body,
-                "  {me}byte{i} = trunc i32 {} to i8\n  {me}lane{i} = insertelement <4 x i8> {lanes}, i8 {me}byte{i}, i32 {i}",
-                self.val(v)
-            );
-            lanes = format!("{me}lane{i}");
-        }
-        let _ = writeln!(self.body, "  {me}word = bitcast <4 x i8> {lanes} to i32");
-        Some(format!("{me}word"))
-    }
-
-    /// In a long read-only byte loop, a run of zeros turns
-    /// `((acc ^ byte0) * k0 ^ byte1) * k1 ...` into `acc * (k0 * k1 * ...)`.
-    /// Match one iteration at a time, so the scalar prologue, remainder
-    /// and alternate loop entries keep exactly the original trip count.
-    /// Test the original SSA loads. There are no extra reads, even on
-    /// unaligned inputs, and no change to guest addresses, flags or polls.
-    pub(super) fn zero_product(&mut self, result: V, me: &str) -> Option<()> {
-        if self.loops.get(self.bi)?.as_ref()?.unroll != Some(Unroll::Bytes)
-            || !self.guest_volatile().is_empty()
-            || !self.fast.is_empty()
-            || self.copy_flags.is_some()
-        {
-            return None;
-        }
-        let ops = &self.r.blocks[self.bi].ops;
-        let back = ops.iter().find_map(|op| match op {
-            Op::BrIf(_, Target::Block(e)) if e.to as usize == self.bi => Some(e),
-            _ => None,
-        })?;
-        if !back.args[..P_FLAGS as usize].contains(&result) {
-            return None;
-        }
-        let load = |v: V| matches!(ops[v as usize], Op::Load { size: 1, .. });
-        let mut inputs = Vec::new();
-        let mut scale = 1u32;
-        let mut seed = result;
-        while let Op::Bin(Bin::Mul, x, k) = ops[seed as usize] {
-            let Op::Const(k) = ops[k as usize] else {
-                return None;
-            };
-            let Op::Bin(Bin::Xor, a, b) = ops[x as usize] else {
-                return None;
-            };
-            let (byte, rest) = if load(a) { (a, b) } else { (b, a) };
-            if !load(byte) || inputs.len() == 8 {
-                return None;
-            }
-            inputs.push(byte);
-            scale = scale.wrapping_mul(k);
-            seed = rest;
-        }
-        // Pay for a branch only to break a long dependency chain.
-        let Op::Param(p) = ops[seed as usize] else {
-            return None;
-        };
-        if inputs.len() < 5 || back.args[p as usize] != result {
-            return None;
-        }
-        let Op::Bin(_, x, y) = ops[result as usize] else {
-            return None;
-        };
-        let _ = writeln!(
-            self.body,
-            "  {me}full = mul i32 {}, {}",
-            self.val(x),
-            self.val(y)
-        );
-        inputs.reverse();
-        let (mut any, tail) = if let Some(word) = self.byte_word(me, &inputs) {
-            (word, &inputs[4..])
-        } else {
-            (self.val(inputs[0]), &inputs[1..])
-        };
-        for (i, &byte) in tail.iter().enumerate() {
-            let _ = writeln!(self.body, "  {me}or{i} = or i32 {any}, {}", self.val(byte));
-            any = format!("{me}or{i}");
-        }
-        let zero = self.fresh("zero_bytes");
-        let other = self.fresh("nonzero_bytes");
-        let done = self.fresh("product");
-        let _ = writeln!(
-            self.body,
-            "  {me}clear = icmp eq i32 {any}, 0\n  br i1 {me}clear, label %{zero}, label %{other}"
-        );
-        self.label(zero.clone());
-        let _ = writeln!(
-            self.body,
-            "  {me}short = mul i32 {}, {scale}\n  br label %{done}",
-            self.val(seed)
-        );
-        self.label(other.clone());
-        // Keep this diamond as control flow. A select would make the
-        // next iteration depend on all multiplies even for zero bytes.
-        self.declare("declare void @llvm.sideeffect()".into());
-        let _ = writeln!(
-            self.body,
-            "  call void @llvm.sideeffect()\n  br label %{done}"
-        );
-        self.label(done);
-        let _ = writeln!(
-            self.body,
-            "  {me} = phi i32 [ {me}short, %{zero} ], [ {me}full, %{other} ]"
-        );
-        Some(())
-    }
-}
-
 const MIN_ACCESSES: usize = 5;
 
 fn ranges(b: &Block) -> BTreeMap<u32, (i32, i32, usize)> {
@@ -632,189 +2221,6 @@ fn all_ranges(b: &Block) -> BTreeMap<u32, (i32, i32, usize)> {
     ranges
 }
 
-/// Exclusive upper bound for constant-address guest operands. Reject
-/// addresses whose final byte could cross the end of guest memory.
-fn absolute_end(b: &Block) -> Option<u32> {
-    let mut end = None;
-    for (addr, width) in b.ops.iter().filter_map(memory) {
-        if let Op::Const(base) = b.ops[addr as usize] {
-            end = Some(base.checked_add(width)?.max(end.unwrap_or(0)));
-        }
-    }
-    end
-}
-
-/// Each guarded execution starts a fresh scope separating two groups
-/// of accesses. Members of the same group can still alias each other.
-/// The absolute-address guard uses end. Aligned frames use a static
-/// displacement proof and need only the scope metadata.
-#[derive(Clone, Copy)]
-pub(super) struct StackScope {
-    end: u32,
-    list: usize,
-    base: u32,
-    stream: Option<u32>,
-}
-
-impl StackScope {
-    fn new(end: u32, decls: &mut Vec<String>) -> Self {
-        // Leave fixed metadata IDs (including !100 for PIC) undisturbed.
-        let domain = 200 + decls.len();
-        let scope = domain + 1;
-        let list = domain + 2;
-        decls.push(format!("!{domain} = distinct !{{!{domain}}}"));
-        decls.push(format!("!{scope} = distinct !{{!{scope}, !{domain}}}"));
-        decls.push(format!("!{list} = !{{!{scope}}}"));
-        Self {
-            end,
-            list,
-            base: P_ESP,
-            stream: None,
-        }
-    }
-
-    fn declare(self, body: &mut String) {
-        let _ = writeln!(
-            body,
-            "  call void @llvm.experimental.noalias.scope.decl(metadata !{})",
-            self.list
-        );
-    }
-}
-
-/// The primary prologue establishes EBP = esp_in - 4 and
-/// ESP = (esp_in - n) & -align. Thus [ESP, ESP + n - 4) cannot
-/// overlap the saved EBP or the pushed return PC, even at a 32-bit
-/// wrap. The maximum separation is n + align + 3, far below 2^32.
-/// Nothing here asserts that two locals or two saved words differ.
-#[derive(Clone, Copy)]
-pub(super) struct Aligned {
-    entry: usize,
-    base: V,
-    bytes: i32,
-}
-
-impl Aligned {
-    pub(super) fn plan(r: &Region) -> Option<Self> {
-        let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1 as usize;
-        let mut base = None;
-        for (i, b) in r.blocks.iter().enumerate() {
-            for op in &b.ops {
-                let e = match op {
-                    Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) => e,
-                    Op::Call(_) => return None,
-                    _ => continue,
-                };
-                if e.to as usize == entry || e.poll.is_some() {
-                    return None;
-                }
-                if i == entry {
-                    if *base.get_or_insert(e.args[6]) != e.args[6]
-                        || displacement(&b.ops, e.args[7]) != Some((6, -4))
-                    {
-                        return None;
-                    }
-                } else if displacement(&b.ops, e.args[6]) != Some((6, 0))
-                    || displacement(&b.ops, e.args[7]) != Some((7, 0))
-                {
-                    return None;
-                }
-            }
-        }
-        let ops = &r.blocks[entry].ops;
-        let base = base?;
-        let Op::Bin(Bin::And, sp, mask) = ops[base as usize] else {
-            return None;
-        };
-        let Op::Const(mask) = ops[mask as usize] else {
-            return None;
-        };
-        let align = mask.wrapping_neg();
-        if !align.is_power_of_two() || !(8..=4096).contains(&align) {
-            return None;
-        }
-        let (6, d @ -4096..=-8) = displacement(ops, sp)? else {
-            return None;
-        };
-        Some(Self {
-            entry,
-            base,
-            bytes: -d - 4,
-        })
-    }
-
-    pub(super) fn begin(
-        r: &Region,
-        entry: &mut String,
-        decls: &mut Vec<String>,
-    ) -> Option<(Self, StackScope)> {
-        // Check the actual emitted CFG again after splitting shared returns.
-        let plan = Self::plan(r)?;
-        let scope = StackScope::new(0, decls);
-        scope.declare(entry);
-        Some((plan, scope))
-    }
-
-    /// Adjacent halves of an aligned FIST m64 in the same straight-line
-    /// range. The serial caller also checked the host base, so neither the
-    /// guest nor the host can fault on just one of the two dwords.
-    pub(super) fn paired_fist(self, ops: &[Op], bi: usize, v: usize) -> Option<V> {
-        if bi != self.entry {
-            return None;
-        }
-        let [
-            Op::X87(X87::St0I64Lo),
-            Op::X87(X87::St0I64Hi),
-            Op::Store {
-                size: 4,
-                addr,
-                val: lo,
-            },
-            Op::Const(4),
-            Op::Bin(Bin::Add, base, step),
-            Op::Store {
-                size: 4,
-                addr: upper,
-                val: hi,
-            },
-        ] = ops.get(v.checked_sub(2)?..v + 4)?
-        else {
-            return None;
-        };
-        let (root, offset) = base_offset(ops, *addr);
-        (root == self.base
-            && offset & 7 == 0
-            && (0..=self.bytes - 8).contains(&offset)
-            && base == addr
-            && *step as usize == v + 1
-            && *upper as usize == v + 2
-            && *lo as usize == v - 2
-            && *hi as usize == v - 1)
-            .then_some(*hi)
-    }
-
-    fn alias(&self, ops: &[Op], bi: usize, addr: V, width: u8, scope: StackScope) -> String {
-        let (base, off) = base_offset(ops, addr);
-        let saved = if bi == self.entry {
-            matches!(ops[base as usize], Op::Param(6)) && off == -4
-        } else {
-            matches!(ops[base as usize], Op::Param(7)) && matches!(off, 0 | 4)
-        };
-        if saved && width <= 4 {
-            return format!(", !alias.scope !{}", scope.list);
-        }
-        let local = if bi == self.entry {
-            base == self.base
-        } else {
-            matches!(ops[base as usize], Op::Param(6))
-        };
-        if local && off >= 0 && off <= self.bytes - i32::from(width) {
-            return format!(", !noalias !{}", scope.list);
-        }
-        String::new()
-    }
-}
-
 /// Amortize a single ESP guard over a wrapper that both saves registers
 /// and accesses arguments. Other bases would require additional checks.
 pub(super) fn stack_frame(b: &Block) -> bool {
@@ -822,1861 +2228,76 @@ pub(super) fn stack_frame(b: &Block) -> bool {
     ranges.len() == 1 && ranges.get(&6).is_some_and(|r| r.2 >= 7)
 }
 
-/// Will local_ranges guard every ESP-relative access for the whole loop?
-pub(super) fn stationary_stack(b: &Block, back: &Edge) -> bool {
-    displacement(&b.ops, back.args[6]) == Some((6, 0)) && ranges(b).contains_key(&6)
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Frame {
-    Arguments,
-    Check {
-        lo: i32,
-        hi: i32,
-        scope: Option<StackScope>,
-    },
-    Offset {
-        root: usize,
-        delta: i32,
-        scope: Option<StackScope>,
-    },
-}
-
-// Version only substantial straight-line accumulators. Guest loads from
-// constant addresses can otherwise depend on every intervening stack write.
-fn accumulator_end(b: &Block) -> Option<u32> {
-    let (mut reads, mut writes) = (0, 0);
-    for op in &b.ops {
-        match *op {
-            Op::X87(X87::Arith(_, _, FSrc::Mem64(a)))
-                if matches!(b.ops[a as usize], Op::Const(_)) =>
-            {
-                reads += 1
-            }
-            Op::X87(X87::StoreF64(a)) | Op::Store { addr: a, .. }
-                if matches!(displacement(&b.ops, a), Some((6, _))) =>
-            {
-                writes += 1
-            }
-            Op::BrIf(_, Target::Block(ref e)) | Op::Br(Target::Block(ref e))
-                if e.poll.is_none() => {}
-            _ if x87win::barrier(op) => return None,
-            _ => {}
-        }
-    }
-    if reads < 4 || writes < 4 {
-        return None;
-    }
-    absolute_end(b)
-}
-
-// The block supplying the guard and the current register's i32 offset.
-type FrameOrigin = (usize, i32);
-
-// Carry a checked register and its wrapping displacement through all
-// incoming edges. An independent call continuation has no proof.
-fn frame_inputs(
-    r: &Region,
-    entry: usize,
-    reg: usize,
-    fixed: Option<&x87win::Fixed>,
-    start: impl Fn(usize, Option<FrameOrigin>) -> Option<FrameOrigin>,
-) -> Vec<Option<FrameOrigin>> {
-    // A block starts unvisited. Its first incoming edge can provide a
-    // proof. Disagreement permanently drops it, in which case the block
-    // can still start a new frame with its own check.
-    let mut input = vec![None::<Option<FrameOrigin>>; r.blocks.len()];
-    let mut work = vec![(entry, None)];
-    while let Some((i, incoming)) = work.pop() {
-        let known = match input[i] {
-            None => incoming,
-            Some(old) if old.is_none() || old == incoming => continue,
-            _ => None,
-        };
-        input[i] = Some(known);
-        let base = start(i, known);
-        let ops = &r.blocks[i].ops;
-        for op in ops {
-            match op {
-                // These taken jump-table edges return through the general
-                // copy. They never enter the target's fixed block.
-                Op::BrIf(_, Target::Block(e)) if fixed.is_some_and(|p| p.resumes(i, e.to)) => {}
-                Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) => {
-                    let next = base.and_then(|(root, offset)| {
-                        let (k, step) = displacement(ops, e.args[reg])?;
-                        (k as usize == reg).then_some((root, offset.wrapping_add(step)))
-                    });
-                    work.push((e.to as usize, next));
-                }
-                Op::Call(c) => {
-                    if let Some(to) = c.cont {
-                        work.push((to as usize, None));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    input.into_iter().map(Option::flatten).collect()
-}
-
-const EBP: u32 = 7;
-
-#[derive(Clone, Copy)]
-pub(super) struct EbpFrame {
-    root: usize,
-    lo: i32,
-    hi: i32,
-}
-
-/// A counted dot product consumes most of the host registers. Surrounding
-/// setup and tail blocks can otherwise spill a pointer per EBP slot.
-/// Widen an existing guard only. Reuse it for unchanged EBP on every
-/// incoming edge, without reusing any value in guest memory.
-pub(super) fn ebp_frames(
-    r: &Region,
-    fixed: &x87win::Fixed,
-    end: usize,
-    loops: &[Option<Loop>],
-) -> Vec<Option<EbpFrame>> {
-    let bounds: Vec<_> = r
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            // A counted loop can use a predecessor's proof on its ordered
-            // path, but cannot supply one. It skips the block's guard.
-            if i >= end || loops[i].as_ref().is_some_and(|l| !l.counted_dot()) {
-                return None;
-            }
-            let &(lo, hi, n) = all_ranges(b).get(&EBP)?;
-            let guard = loops[i].is_none()
-                && n >= MIN_ACCESSES
-                && lo < hi
-                && r.entries.contains(&(b.pc, i as B));
-            Some((lo.min(0), hi.max(0), guard))
-        })
-        .collect();
-    let mut input = frame_inputs(r, fixed.entry, EBP as usize, Some(fixed), |i, known| {
-        if matches!(bounds[i], Some((_, _, true))) {
-            Some((i, 0))
-        } else {
-            known
-        }
-    });
-    // Keep the shared pointer live only on paths leading to the
-    // countdown. Stop at changes of EBP, a fresh check or a conflict.
-    let mut preds = vec![Vec::new(); r.blocks.len()];
-    let mut work = Vec::new();
-    for (i, b) in r.blocks.iter().enumerate() {
-        if !matches!(input[i], Some((_, 0))) || matches!(bounds[i], Some((_, _, true))) {
-            continue;
-        }
-        if loops[i]
-            .as_ref()
-            .is_some_and(|l| l.counted_dot() && l.input == EBP)
-        {
-            work.push(i);
-        }
-        for op in &b.ops {
-            if let Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) = op
-                && input[e.to as usize] == input[i]
-            {
-                preds[e.to as usize].push(i);
-            }
-        }
-    }
-    let mut frames = vec![None; r.blocks.len()];
-    while let Some(i) = work.pop() {
-        let Some((root, _)) = input[i].take() else {
-            continue;
-        };
-        work.append(&mut preds[i]);
-        let Some((lo, hi, false)) = bounds[i] else {
-            continue;
-        };
-        let (start, last, _) = bounds[root].unwrap();
-        let check = frames[root].get_or_insert(EbpFrame {
-            root,
-            lo: start,
-            hi: last,
-        });
-        check.lo = check.lo.min(lo);
-        check.hi = check.hi.max(hi);
-        frames[i] = Some(EbpFrame { root, lo, hi });
-    }
-    frames
-}
-
-/// Share one ESP check among blocks with the same stack frame. Only a
-/// guarded Fixed function has a single primary entry. Every continuation
-/// starts over, even if another predecessor reaches it with a known ESP.
-pub(super) fn frames(
-    r: &Region,
-    entry: usize,
-    loops: &[Option<Loop>],
-    decls: &mut Vec<String>,
-    inlined: bool,
-) -> Vec<Option<Frame>> {
-    const ESP: usize = 6;
-    if r.blocks.len() < 2 {
-        return Vec::new();
-    }
-    // Match the caller's wrapping i32 push addresses. LLVM can then
-    // forward argument values across the inlined call up to a potential
-    // alias, including a write through one of the arguments. Do not
-    // share an ESP base with the epilogue when omitting the entry check.
-    let ops = &r.blocks[entry].ops;
-    if inlined
-        && r.blocks.len() <= 4
-        && loops[entry].is_none()
-        && loops.iter().flatten().any(|plan| plan.scalar.is_some())
-        && ops
-            .iter()
-            .filter(|op| {
-                matches!(op, Op::Load { size: 4, addr, .. }
-                    if matches!(displacement(ops, *addr), Some((P_ESP, 4..))))
-            })
-            .nth(3)
-            .is_some()
-    {
-        let mut frames = vec![None; r.blocks.len()];
-        frames[entry] = Some(Frame::Arguments);
-        return frames;
-    }
-    let bounds: Vec<_> = r
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            if loops[i]
-                .as_ref()
-                .is_some_and(|plan| !matches!(plan.bounds, Bounds::Pairs(_)))
-                || !r.entries.contains(&(b.pc, i as B))
-            {
-                return None;
-            }
-            // An isolated access can share another block's guard.
-            let &(lo, hi, n) = all_ranges(b).get(&(ESP as u32))?;
-            Some((lo.min(0), hi.max(0), n >= MIN_ACCESSES && lo < hi))
-        })
-        .collect();
-    if !bounds.iter().flatten().any(|&(_, _, guarded)| guarded) {
-        return Vec::new();
-    }
-    let input = frame_inputs(r, entry, ESP, None, |i, known| {
-        known.or_else(|| bounds[i].map(|_| (i, 0)))
-    });
-    // A smaller block can start a frame when a descendant's existing
-    // guard can be moved up to cover earlier stack traffic. Require
-    // at least one existing guard in the group.
-    let mut guarded = vec![false; r.blocks.len()];
-    for (i, state) in input.iter().enumerate() {
-        if let Some((lo, hi, true)) = bounds[i] {
-            let (root, delta) = state.unwrap_or((i, 0));
-            if delta.checked_add(lo).is_some() && delta.checked_add(hi).is_some() {
-                guarded[root] = true;
-            }
-        }
-    }
-    let mut frames = vec![None; r.blocks.len()];
-    for (i, state) in input.into_iter().enumerate() {
-        let (Some((root, delta)), Some((lo, hi, _))) = (state, bounds[i]) else {
-            continue;
-        };
-        if !guarded[root] {
-            continue;
-        }
-        let (Some(begin), Some(end)) = (delta.checked_add(lo), delta.checked_add(hi)) else {
-            continue;
-        };
-        let (start, last, _) = bounds[root].unwrap();
-        let Frame::Check { lo, hi, .. } = frames[root].get_or_insert(Frame::Check {
-            lo: start,
-            hi: last,
-            scope: None,
-        }) else {
-            unreachable!()
-        };
-        *lo = (*lo).min(begin);
-        *hi = (*hi).max(end);
-        frames[i] = Some(Frame::Offset {
-            root,
-            delta,
-            scope: None,
-        });
-    }
-    // All the offsets are now known. Version at most one accumulator
-    // per frame and include the last byte of an m64 in its bound.
-    let planned: Vec<_> = loops.iter().map(Option::is_some).collect();
-    for (i, b) in r.blocks.iter().enumerate() {
-        if let Some(Frame::Offset { root, delta, .. }) = frames[i]
-            && let Some(end) = accumulator_end(b)
-            && !enters_loop(r, i, &planned)
-            && let Some(Frame::Check { lo, hi, scope }) = &mut frames[root]
-            && scope.is_none()
-            && end
-                .checked_add(hi.abs_diff(*lo))
-                .and_then(|n| n.checked_add(7))
-                .is_some()
-        {
-            *scope = Some(StackScope::new(end, decls));
-            frames[i] = Some(Frame::Offset {
-                root,
-                delta,
-                scope: *scope,
-            });
-        }
-    }
-    frames
-}
-
-/// A self loop whose existing wrap checks can share one bound.
-/// Single-base checks are cheap locally. Hoist those only for loops
-/// with a long, statically known trip count.
-pub(super) struct Loop {
-    /// Incoming trip count for moving ranges, base address for a stationary range.
-    input: u32,
-    version: Version,
-    bounds: Bounds,
-    scalar: Option<scalar::Scalar>,
-    forwarded: BTreeMap<usize, V>,
-    spill: Option<(u32, i32)>,
-    pub(super) unroll: Option<Unroll>,
-    update: Option<Update>,
-    pub(super) scope: Option<StackScope>,
-}
-
-impl Loop {
-    /// An instruction that reads the guest operand directly must not
-    /// bypass a promoted slot or remove a load used by a later operation.
-    pub(super) fn plain_reads(&self) -> bool {
-        matches!(self.version, Version::Original)
-            && self.scalar.is_none()
-            && self.forwarded.is_empty()
-    }
-
-    pub(super) fn counted_dot(&self) -> bool {
-        matches!(self.bounds, Bounds::Counted(_))
-    }
-
-    pub(super) fn stream_phi(&self, out: &mut String, bi: usize) {
-        if self.counted_dot() {
-            let tag = format!("b{bi}_stream");
-            let _ = writeln!(
-                out,
-                "  %{tag}offset = phi i64 [ 0, %{tag}entry ], [ %{tag}next, %{tag}step ]"
-            );
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Unroll {
-    Bytes,
-    Accumulator,
-}
-
-enum Version {
-    Original,
-    Reuse { ordinary: B },
-    Ordinary { source: usize },
-}
-
-#[path = "llvm_counted.rs"]
-mod counted;
-
-#[derive(Clone)]
-enum Bounds {
-    Counted(counted::Counted),
-    Pairs([Pair; 2]),
-    // A single envelope, relative to the predecessor's register.
-    Shared {
-        root: u32,
-        span: Span,
-    },
-    // Independent advancing pointers, using the incoming edge's values.
-    Streams(BTreeMap<u32, Span>),
-    /// A fixed byte range and the intervals of starting addresses that
-    /// could overlap an absolute operand.
-    Stationary {
-        lo: i32,
-        width: u32,
-        conflicts: Vec<(u32, u32)>,
-        stream: Option<(u32, u32)>,
-    },
-}
-
-#[derive(Clone)]
-struct Span {
-    lo: i32,
-    hi: i32,
-    stride: i32,
-}
-
-fn advancing(block: &Block, back: &Edge, minimum: usize) -> BTreeMap<u32, Span> {
-    repeated_ranges(block, minimum)
-        .into_iter()
-        .filter_map(|(k, (lo, hi, _))| {
-            let (root, stride) = displacement(&block.ops, back.args[k as usize])?;
-            (root == k && stride > 0).then_some((
-                k,
-                Span {
-                    lo: lo.min(0),
-                    hi: hi.max(0),
-                    stride,
-                },
-            ))
-        })
-        .collect()
-}
-
-// Unrolled y += a*x. The stack depth returns to its original value after
-// every element and the same popped slot receives all the results. No
-// other memory operations, side exits or uses of the products are allowed.
-#[derive(Clone, Copy)]
-pub(super) struct Axpy {
-    pub(super) first: usize,
-    pub(super) scale: u32,
-    pub(super) src: u32,
-    pub(super) dst: u32,
-    pub(super) bytes: i32,
-}
-
-#[derive(Clone, Copy)]
-enum Update {
-    Axpy(Axpy),
-    Divide(Quotients),
-}
-
-#[derive(Clone, Copy)]
-struct Quotients {
-    src: u32,
-    dst: u32,
-    bytes: i32,
-    indexed: Option<Indexed>,
-}
-
-// One denominator may be addressed as dst + (src - dst) + displacement.
-// Prove equality on entry. Both base registers then advance in lockstep.
-#[derive(Clone, Copy)]
-struct Indexed {
-    addr: V,
-    delta: u32,
-    displacement: i32,
-    offset: i32,
-}
-
-fn update_terms(ops: &[Op]) -> Option<(&Edge, impl Iterator<Item = (usize, &Op)>)> {
-    // Permit address and flag arithmetic, including the fallthrough
-    // flag reconstruction between the conditional edge and the exit.
-    let mut terms = ops.iter().enumerate().filter(|(_, op)| {
-        !matches!(
-            op,
-            Op::Param(_) | Op::Const(_) | Op::Bin(..) | Op::Eqz(_) | Op::Popcnt(_) | Op::Select(..)
-        )
-    });
-    if !matches!(terms.next_back()?.1, Op::Br(Target::Block(_))) {
-        return None;
-    }
-    let Op::BrIf(_, Target::Block(back)) = terms.next_back()?.1 else {
-        return None;
-    };
-    Some((back, terms))
-}
-
-/// Two adjacent dwords loaded through a pointer or a scaled index.
-/// Each stream advances by eight bytes modulo 2^32 on the backedge.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Pair {
-    Indexed(u32, u32),
-    Pointer(u32),
-}
-
-fn pair_address(ops: &[Op], back: &Edge, addr: V) -> Option<(Pair, i32)> {
-    let step = |k: u32| displacement(ops, back.args[k as usize]);
-    let (root, off) = base_offset(ops, addr);
-    let (stream, offset) = match ops[root as usize] {
-        Op::Param(k) if step(k) == Some((k, 8)) => (Pair::Pointer(k), off),
-        Op::Bin(Bin::Add, base, scale) => {
-            let Op::Bin(Bin::Shl, index, bits) = ops[scale as usize] else {
-                return None;
-            };
-            let (k, d) = displacement(ops, base)?;
-            let (j, i) = displacement(ops, index)?;
-            if !matches!(ops[bits as usize], Op::Const(3))
-                || step(k) != Some((k, 0))
-                || step(j) != Some((j, 1))
-            {
-                return None;
-            }
-            (
-                Pair::Indexed(k, j),
-                off.wrapping_add(d).wrapping_add(i.wrapping_mul(8)),
-            )
-        }
-        _ => return None,
-    };
-    matches!(offset, 0 | 4).then_some((stream, offset))
-}
-
-// Reuse adjacent input pairs across exactly one intervening store.
-// The next trip may read that store, so do not attach noalias metadata.
-fn pair_reloads(r: &Region, i: usize) -> Option<Loop> {
-    let b = &r.blocks[i];
-    if !r.entries.contains(&(b.pc, i as B))
-        || b.ops.len() > 384
-        || !matches!(b.ops.last(), Some(Op::Br(Target::Block(e))) if e.to as usize != i && e.poll.is_none())
-    {
-        return None;
-    }
-    let (back, terms) = update_terms(&b.ops)?;
-    if back.to as usize != i || back.poll.is_some() {
-        return None;
-    }
-    let mut plan = None;
-    let mut previous = BTreeMap::new();
-    let mut current = BTreeMap::new();
-    let mut store = None;
-    let mut repeated = BTreeMap::new();
-    for (v, op) in terms {
-        match *op {
-            Op::Load { addr, size: 4, .. } => {
-                if let Some(key) = pair_address(&b.ops, back, addr) {
-                    current.insert(key, v as V);
-                    if let Some(&old) = previous.get(&key) {
-                        repeated.insert(key, (v, old));
-                    }
-                }
-            }
-            Op::Store { addr, size: 4, .. } => {
-                if plan.is_none()
-                    && let Some(input) = store
-                    && repeated.len() == 4
-                    && let [(a, 0), (b, 4), (c, 0), (d, 4)] =
-                        repeated.keys().copied().collect::<Vec<_>>()[..]
-                    && a == b
-                    && c == d
-                {
-                    plan = Some(Loop {
-                        input,
-                        version: Version::Original,
-                        bounds: Bounds::Pairs([a, c]),
-                        scalar: None,
-                        forwarded: repeated.values().copied().collect(),
-                        spill: None,
-                        unroll: None,
-                        update: None,
-                        scope: None,
-                    });
-                }
-                store = match pair_address(&b.ops, back, addr) {
-                    Some((Pair::Pointer(k), 0)) => Some(k),
-                    _ => None,
-                };
-                previous = std::mem::take(&mut current);
-                repeated.clear();
-            }
-            Op::X87(
-                X87::Arith(_, _, FSrc::F32(_) | FSrc::St(_))
-                | X87::PushF32(_)
-                | X87::St0F32
-                | X87::Pop
-                | X87::SetSt(_),
-            ) => {}
-            _ => return None,
-        }
-    }
-    plan
-}
-
 impl Lx<'_> {
-    // A dword at dst overlaps a pair at src only for dst - src in
-    // [-3, 7]. Relative offsets are invariant even across guest wrap.
-    fn pair_guard(&mut self, e: &Edge, dst: &str, pairs: &[Pair; 2]) {
-        let tag = format!("%b{}_pair", e.to);
-        let _ = writeln!(
-            self.body,
-            "  {tag}mode = load atomic i8, ptr @tcir_parallel monotonic, align 1
-  {tag}serial = icmp eq i8 {tag}mode, 0"
-        );
-        let mut ok = format!("{tag}serial");
-        for (i, &pair) in pairs.iter().enumerate() {
-            let src = match pair {
-                Pair::Pointer(k) => self.val(e.args[k as usize]),
-                Pair::Indexed(base, index) => {
-                    let _ = writeln!(
-                        self.body,
-                        "  {tag}scaled{i} = shl i32 {}, 3
-  {tag}src{i} = add i32 {}, {tag}scaled{i}",
-                        self.val(e.args[index as usize]),
-                        self.val(e.args[base as usize])
-                    );
-                    format!("{tag}src{i}")
-                }
-            };
-            let _ = writeln!(
-                self.body,
-                "  {tag}diff{i} = sub i32 {dst}, {src}
-  {tag}low{i} = add i32 {tag}diff{i}, 3
-  {tag}apart{i} = icmp uge i32 {tag}low{i}, 11
-  {tag}ok{i} = and i1 {ok}, {tag}apart{i}"
-            );
-            ok = format!("{tag}ok{i}");
-        }
-    }
-}
-
-// Match contiguous dst[i] /= src[i]. Preserve scalar x87 lowering,
-// including NaN quieting and the popped slot. Only expose the disjoint
-// accesses to LLVM's SLP vectorizer on the checked, serial edge.
-fn quotients(ops: &[Op], streams: &BTreeMap<u32, Span>) -> Option<Quotients> {
-    let (back, mut terms) = update_terms(ops)?;
-    let mut pair = None;
-    let mut indexed = None;
-    let mut bytes = 0;
-    while let Some((_, op)) = terms.next() {
-        let Op::X87(X87::LoadF64(x)) = *op else {
-            return None;
-        };
-        let Op::X87(X87::Arith(FOp::Div, 0, FSrc::Mem64(y))) = *terms.next()?.1 else {
-            return None;
-        };
-        let Op::X87(X87::StoreF64(out)) = *terms.next()?.1 else {
-            return None;
-        };
-        let (dst, off) = displacement(ops, x)?;
-        if !matches!(terms.next()?.1, Op::X87(X87::Pop)) || displacement(ops, out)? != (dst, off) {
-            return None;
-        }
-        if bytes == 0 {
-            let (src, _) = displacement(ops, y)?;
-            if src == dst {
-                return None;
-            }
-            pair = Some((src, dst));
-        }
-        let (src, base) = pair?;
-        let offset = streams.get(&src)?.lo.checked_add(bytes)?;
-        if dst != base || off != streams.get(&dst)?.lo.checked_add(bytes)? {
-            return None;
-        }
-        if displacement(ops, y) != Some((src, offset)) {
-            let Op::Bin(Bin::Add, a, b) = ops[y as usize] else {
-                return None;
-            };
-            let (delta, d) = displacement(ops, a)?;
-            let (root, k) = displacement(ops, b)?;
-            if root != dst
-                || indexed.is_some()
-                || displacement(ops, back.args[delta as usize]) != Some((delta, 0))
-            {
-                return None;
-            }
-            indexed = Some(Indexed {
-                addr: y,
-                delta,
-                displacement: d.wrapping_add(k),
-                offset,
-            });
-        }
-        bytes += 8;
-        if bytes > 64 {
-            return None;
-        }
-    }
-    let (src, dst) = pair?;
-    if bytes < 32 || bytes % 16 != 0 {
-        return None;
-    }
-    for k in [src, dst] {
-        let span = streams.get(&k)?;
-        if span.stride != bytes || span.hi.checked_sub(span.lo)? != bytes - 8 {
-            return None;
-        }
-    }
-    Some(Quotients {
-        src,
-        dst,
-        bytes,
-        indexed,
-    })
-}
-
-fn axpy(ops: &[Op], streams: &BTreeMap<u32, Span>) -> Option<Axpy> {
-    let (_, mut terms) = update_terms(ops)?;
-    let mut group = None;
-    let mut bytes = 0;
-    while let Some((i, op)) = terms.next() {
-        let Op::X87(X87::PushSt(k)) = *op else {
-            return None;
-        };
-        let Op::X87(X87::Arith(FOp::Mul, 0, FSrc::Mem64(x))) = *terms.next()?.1 else {
-            return None;
-        };
-        let Op::X87(X87::Arith(FOp::Add, 0, FSrc::Mem64(y))) = *terms.next()?.1 else {
-            return None;
-        };
-        let Op::X87(X87::StoreF64(out)) = *terms.next()?.1 else {
-            return None;
-        };
-        let (src, a) = displacement(ops, x)?;
-        let (dst, b) = displacement(ops, y)?;
-        let (_, scale, left, right) = *group.get_or_insert((i, k, src, dst));
-        if !matches!(terms.next()?.1, Op::X87(X87::Pop))
-            || (k, src, dst) != (scale, left, right)
-            || src == dst
-            || a != bytes
-            || b != bytes
-            || displacement(ops, out)? != (dst, bytes)
-        {
-            return None;
-        }
-        bytes += 8;
-    }
-    let (first, scale, src, dst) = group?;
-    if !(32..=64).contains(&bytes) || bytes % 16 != 0 {
-        return None;
-    }
-    for base in [src, dst] {
-        let span = streams.get(&base)?;
-        if (span.lo, span.hi, span.stride) != (0, bytes - 8, bytes) {
-            return None;
-        }
-    }
-    Some(Axpy {
-        first,
-        scale,
-        src,
-        dst,
-        bytes,
-    })
-}
-
-/// Does this block branch to another one with a plan? The branch checks the
-/// loop's entry, so there can't be two copies of it.
-fn enters_loop(r: &Region, bi: usize, planned: &[bool]) -> bool {
-    r.blocks[bi].ops.iter().any(|op| {
-        matches!(op, Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e))
-            if e.to as usize != bi && planned[e.to as usize])
-    })
-}
-
-pub(super) fn loops(
-    r: &Region,
-    fixed: &x87win::Fixed,
-    decls: &mut Vec<String>,
-    native_sse: bool,
-) -> (Vec<Option<Loop>>, Option<Region>) {
-    let entry = fixed.entry;
-    let packed = native_sse && !fixed.directed;
-    let divide = !fixed.directed && fixed.plain_edges(r);
-    let mut incoming = vec![None; r.blocks.len()];
-    let mut exclude = vec![false; r.blocks.len()];
-    exclude[entry] = true;
-    for (i, b) in r.blocks.iter().enumerate() {
-        // A loop barrier heads the block: no versioned copy, each round's accesses as written.
-        exclude[i] |= b.ops.contains(&Op::Barrier);
-        for op in &b.ops {
-            match op {
-                Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) if e.to as usize != i => {
-                    let to = e.to as usize;
-                    exclude[to] |= incoming[to].replace((b, e)).is_some();
-                }
-                // Continuations reload arbitrary state and bypass ordinary edges.
-                Op::Call(c) => {
-                    if let Some(to) = c.cont {
-                        exclude[to as usize] = true;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut plans: Vec<_> = incoming
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(i, pred)| {
-            if exclude[i] {
-                return None;
-            }
-            let (from, edge) = pred?;
-            let mut plan = loop_range(r, i, from, edge).or_else(|| stationary(r, i, from, edge))?;
-            if (packed || divide)
-                && plan.scalar.is_none()
-                && let Bounds::Streams(streams) = &plan.bounds
-            {
-                let ops = &r.blocks[i].ops;
-                plan.update = if packed && let Some(a) = axpy(ops, streams) {
-                    Some(Update::Axpy(a))
-                } else if divide {
-                    quotients(ops, streams).map(Update::Divide)
-                } else {
-                    None
-                };
-            }
-            Some(plan)
-        })
-        .collect();
-    let copies = ordinary_copies(r, &mut plans);
-    if copies.is_none() && !r.split && !fixed.directed {
-        let planned: Vec<_> = plans.iter().map(Option::is_some).collect();
-        for (i, plan) in plans.iter_mut().enumerate() {
-            if plan.is_none() && !enters_loop(r, i, &planned) {
-                *plan = counted::plan(r, i, fixed, decls);
-            }
-        }
-    }
-    // A unique ordinary predecessor defines the check for a pair
-    // loop. Neither endpoint may be cloned by a second range proof.
-    if divide && copies.is_none() && plans.iter().all(Option::is_none) {
-        for (i, pred) in incoming.into_iter().enumerate() {
-            if !exclude[i]
-                && let Some((from, _)) = pred
-                && let Some(plan) = pair_reloads(r, i)
-                && accumulator_end(from).is_none()
-            {
-                plans[i] = Some(plan);
-                break;
-            }
-        }
-    }
-    // Use an existing ordinary copy for parallel execution and aliases.
-    // A stationary ESP stays in the original checked interval. A moving
-    // stream or an additional spill needs a different proof.
-    for (b, plan) in r.blocks.iter().zip(&mut plans) {
-        if let Some(plan) = plan
-            && matches!(plan.update, Some(Update::Divide(_)))
-        {
-            plan.scope = Some(StackScope::new(0, decls));
-            continue;
-        }
-        if let Some(plan) = plan
-            && matches!(plan.version, Version::Reuse { .. })
-            && let Bounds::Stationary { stream, .. } = plan.bounds
-        {
-            plan.scope = Some(StackScope {
-                base: plan.input,
-                stream: stream.map(|(k, _)| k),
-                ..StackScope::new(0, decls)
-            });
-            continue;
-        }
-        if let Some(plan) = plan
-            && matches!(plan.version, Version::Reuse { .. })
-            && plan.spill.is_none()
-            && let Bounds::Shared { span, .. } = &plan.bounds
-            && span.stride == 0
-            && ranges(b).contains_key(&6)
-            && let Some(end) = absolute_end(b)
-            && end
-                .checked_add(span.hi.abs_diff(span.lo))
-                .and_then(|hi| hi.checked_add(7))
-                .is_some()
-        {
-            plan.scope = Some(StackScope::new(end, decls));
-        }
-    }
-    (plans, copies)
-}
-
-/// A guest load is not invariant across another thread's writes. Keep the
-/// address proof and the fixed x87 stack in both versions, but issue each
-/// memory operation in guest order in the ordinary version. Copy only the
-/// loop block, not the surrounding graph or the multi-entry fallback.
-fn ordinary_copies(r: &Region, plans: &mut Vec<Option<Loop>>) -> Option<Region> {
-    let mut copies = None;
-    for (i, b) in r.blocks.iter().enumerate() {
-        let Some(plan) = &plans[i] else { continue };
-        if plan.scalar.is_none()
-            && plan.forwarded.is_empty()
-            && plan.update.is_none()
-            && !matches!(plan.bounds, Bounds::Stationary { .. })
-        {
-            continue;
-        }
-        // Never duplicate a second guard's unique incoming edge, a call
-        // continuation or a jump-table dispatch with per-edge recovery.
-        let simple = b.ops.iter().all(|op| match op {
-            Op::BrIf(_, Target::Block(e)) => e.to as usize == i && e.poll.is_none(),
-            Op::Br(Target::Block(e)) => plans[e.to as usize].is_none(),
-            Op::BrIf(..) | Op::Call(_) => false,
-            _ => true,
-        });
-        let plan = plans[i].as_mut().unwrap();
-        if !simple {
-            plan.version = Version::Ordinary { source: i };
-            plan.update = None;
-            plan.unroll = None;
-            plan.scalar = None;
-            plan.forwarded.clear();
-            plan.spill = None;
-            continue;
-        }
-        let copy = copies.get_or_insert_with(|| r.clone());
-        let ordinary = copy.blocks.len() as B;
-        let mut block = b.clone();
-        for op in &mut block.ops {
-            if let Op::BrIf(_, Target::Block(e)) = op {
-                e.to = ordinary;
-            }
-        }
-        copy.blocks.push(block);
-        plan.version = Version::Reuse { ordinary };
-        let plain = Loop {
-            input: plan.input,
-            bounds: plan.bounds.clone(),
-            version: Version::Ordinary { source: i },
-            scalar: None,
-            forwarded: BTreeMap::new(),
-            unroll: None,
-            update: None,
-            spill: None,
-            scope: None,
-        };
-        plans.push(Some(plain));
-    }
-    copies
-}
-
-/// A single double stream can stop on pointer equality. Require the
-/// compared increment on the back edge and an invariant end pointer.
-fn double_stream(b: &Block, i: usize) -> Option<(u32, u32)> {
-    let (c, e) = b.ops.iter().find_map(|op| match op {
-        Op::BrIf(c, Target::Block(e)) if e.to as usize == i => Some((*c, e)),
-        _ => None,
-    })?;
-    let Op::Bin(Bin::Ne, next, limit) = b.ops[c as usize] else {
-        return None;
-    };
-    let (k, 8) = displacement(&b.ops, next)? else {
-        return None;
-    };
-    let (end, 0) = displacement(&b.ops, limit)? else {
-        return None;
-    };
-    (k < P_FLAGS
-        && end < P_FLAGS
-        && e.args[k as usize] == next
-        && displacement(&b.ops, e.args[end as usize]) == Some((end, 0)))
-    .then_some((k, end))
-}
-
-/// Repeated updates to a small record can carry its fields in registers
-/// when the record misses the globals and any advancing input stream.
-/// The record base must be unchanged on the only back edge. Absolute
-/// operands alone need no trip count, even with a counter in memory.
-fn stationary(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
-    let b = &r.blocks[i];
-    if !r.entries.contains(&(b.pc, i as B))
-        || !matches!(from.ops.last(), Some(Op::Br(Target::Block(e))) if std::ptr::eq(e, edge))
-    {
-        return None;
-    }
-    let mut back = None;
-    let mut reg = None;
-    let (mut reads, mut writes) = (0, 0);
-    let (mut lo, mut hi) = (0, 0);
-    let mut globals = Vec::new();
-    let cursor = double_stream(b, i);
-    let mut stream = None;
-    for op in &b.ops {
-        match op {
-            Op::BrIf(_, Target::Block(e))
-                if e.to as usize == i && e.poll.is_none() && back.is_none() =>
-            {
-                back = Some(e);
-                continue;
-            }
-            Op::Br(Target::Block(e)) if e.to as usize != i && e.poll.is_none() => continue,
-            Op::Br(Target::Out(_)) => continue,
-            _ if x87win::barrier(op) => return None,
-            _ => {}
-        }
-        let Some((addr, size)) = memory(op) else {
-            continue;
-        };
-        let last = size.checked_sub(1)?;
-        if let Op::Const(a) = b.ops[addr as usize] {
-            globals.push((a, a.checked_add(last)?));
-            continue;
-        }
-        let (k, d) = displacement(&b.ops, addr)?;
-        if matches!(op, Op::X87(X87::LoadF64(_)))
-            && d == 0
-            && cursor.is_some_and(|(ptr, _)| k == ptr)
-        {
-            stream = cursor;
-            continue;
-        }
-        if *reg.get_or_insert(k) != k || k >= P_FLAGS {
-            return None;
-        }
-        lo = lo.min(d);
-        hi = hi.max(d.checked_add(last as i32)?);
-        match op {
-            Op::X87(X87::StoreF64(_)) => writes += 1,
-            Op::Store { .. } => {}
-            _ => reads += 1,
-        }
-    }
-    let input = reg?;
-    if writes < 3
-        || reads < 3
-        || (globals.is_empty() && stream.is_none())
-        || displacement(&b.ops, back?.args[input as usize]) != Some((input, 0))
-    {
-        return None;
-    }
-    // With inclusive endpoints [start, start + width] intersects [a, z]
-    // iff start is in [a - width, z]. Preserve gaps between globals.
-    let width = hi.abs_diff(lo);
-    globals.sort_unstable();
-    let mut conflicts: Vec<(u32, u32)> = Vec::new();
-    for (a, z) in globals {
-        let low = a.saturating_sub(width);
-        if let Some((_, last)) = conflicts.last_mut()
-            && low <= last.saturating_add(1)
-        {
-            *last = (*last).max(z);
-        } else {
-            conflicts.push((low, z));
-        }
-    }
-    if conflicts.len() > 3 {
-        return None;
-    }
-    Some(Loop {
-        input,
-        version: Version::Original,
-        bounds: Bounds::Stationary {
-            lo,
-            width,
-            conflicts,
-            stream,
-        },
-        scalar: None,
-        forwarded: BTreeMap::new(),
-        spill: None,
-        unroll: None,
-        update: None,
-        scope: None,
-    })
-}
-
-fn loop_range(r: &Region, i: usize, from: &Block, edge: &Edge) -> Option<Loop> {
-    let b = &r.blocks[i];
-    let mut back = None;
-    for op in &b.ops {
-        match op {
-            Op::BrIf(c, Target::Block(e)) if e.to as usize == i && back.is_none() => {
-                back = Some((*c, e))
-            }
-            Op::BrIf(_, Target::Block(e)) | Op::Br(Target::Block(e)) if e.to as usize == i => {
-                return None;
-            }
-            _ => {}
-        }
-    }
-    let (c, e) = back?;
-    let Op::Bin(Bin::Ne, next, zero) = b.ops[c as usize] else {
-        return None;
-    };
-    let (count, -1) = displacement(&b.ops, next)? else {
-        return None;
-    };
-    if !matches!(b.ops[zero as usize], Op::Const(0))
-        || e.args[count as usize] != next
-        || !r.entries.contains(&(b.pc, i as B))
-    {
-        return None;
-    }
-    shared_range(b, from, edge, e, count).or_else(|| {
-        if !b.ops.iter().any(|op| matches!(op, Op::X87(X87::Arith(..)))) {
-            return None;
-        }
-        let streams = advancing(b, e, 3);
-        // One base can be cheaper to check directly on each trip.
-        if streams.len() < 2 {
-            return None;
-        }
-        let scalar = scalar::Scalar::analyze(&b.ops, e, &streams);
-        // Only the disjoint copy can discard intermediate stores. A
-        // small fixed number of trips exposes all its products to SLP.
-        // Keep f32 updates and larger bodies rolled to limit register pressure.
-        let short_sum = scalar.is_some()
-            && b.ops.len() <= 192
-            && matches!(
-                from.ops[edge.args[count as usize] as usize],
-                Op::Const(2..=4)
-            )
-            && x87win::sum_loop(&b.ops, i);
-        Some(Loop {
-            input: count,
-            version: Version::Original,
-            bounds: Bounds::Streams(streams),
-            scalar,
-            forwarded: BTreeMap::new(),
-            unroll: short_sum.then_some(Unroll::Accumulator),
-            update: None,
-            spill: None,
-            scope: None,
-        })
-    })
-}
-
-fn shared_range(b: &Block, from: &Block, edge: &Edge, e: &Edge, count: u32) -> Option<Loop> {
-    let bases = ranges(b);
-    if bases.len() < 2
-        && !matches!(
-            from.ops[edge.args[count as usize] as usize],
-            Op::Const(16..)
-        )
-    {
-        return None;
-    }
-    // Pure byte loops expose several dependent operations per iteration.
-    // Amortize the pointer update after removing the per-trip range guard.
-    // Bound code growth and leave loops with stores, polls and helpers alone.
-    let unroll_bytes = bases.len() == 1
-        && b.ops.len() <= 384
-        && b.ops.iter().all(|op| {
-            matches!(
-                op,
-                Op::Param(_)
-                    | Op::Const(_)
-                    | Op::Bin(..)
-                    | Op::Eqz(_)
-                    | Op::Popcnt(_)
-                    | Op::Select(..)
-                    | Op::Load { size: 1, .. }
-                    | Op::Br(Target::Block(Edge { poll: None, .. }))
-                    | Op::BrIf(_, Target::Block(Edge { poll: None, .. }))
-            )
-        });
-    // All initial pointer values are displacements of the same predecessor
-    // parameter. Include the bases themselves, since guest_ptr widens them
-    // before adding each field offset. Mixed directions need two bounds.
-    let mut root = None;
-    let (mut lo, mut hi, mut stride) = (0, 0, 0i32);
-    let mut paths = BTreeMap::new();
-    for (k, (first, last, _)) in bases {
-        let (reg, step) = displacement(&b.ops, e.args[k as usize])?;
-        let (base, offset) = displacement(&from.ops, edge.args[k as usize])?;
-        if reg != k
-            || *root.get_or_insert(base) != base
-            || (step != 0 && stride != 0 && step.signum() != stride.signum())
-        {
-            return None;
-        }
-        paths.insert(k, (offset, step));
-        lo = lo.min(offset.checked_add(first.min(0))?);
-        hi = hi.max(offset.checked_add(last.max(0))?);
-        if step.unsigned_abs() > stride.unsigned_abs() {
-            stride = step;
-        }
-    }
-    let mut plan = Loop {
-        input: count,
-        version: Version::Original,
-        scalar: None,
-        bounds: Bounds::Shared {
-            root: root?,
-            span: Span { lo, hi, stride },
-        },
-        unroll: unroll_bytes.then_some(Unroll::Bytes),
-        update: None,
-        forwarded: BTreeMap::new(),
-        spill: None,
-        scope: None,
-    };
-    forward_loads(&b.ops, &paths, e, &mut plan);
-    Some(plan)
-}
-
-/// The entry check proves every starting address is root + first + t*step
-/// without wrap. Two byte ranges that start disjoint and move apart remain
-/// disjoint in every trip. Reuse within one trip only, never across a back edge.
-fn forward_loads(ops: &[Op], paths: &BTreeMap<u32, (i32, i32)>, back: &Edge, plan: &mut Loop) {
-    let address = |v| {
-        let (k, disp) = displacement(ops, v)?;
-        let &(start, step) = paths.get(&k)?;
-        Some((i64::from(start) + i64::from(disp), step))
-    };
-    let mut seen = BTreeMap::new();
-    // One extra invariant qword (typically an x87 spill) can be checked
-    // against the same envelope. Count only reuses across stores, since
-    // LLVM already eliminates adjacent reloads.
-    let mut spill = None;
-    let mut cached = None;
-    let mut crossed_store = false;
-    let mut reloads = Vec::new();
-    for (i, op) in ops.iter().enumerate() {
-        if x87win::barrier(op) {
-            seen.clear();
-            cached = None;
-            continue;
-        }
-        match *op {
-            Op::X87(
-                X87::LoadF64(a) | X87::Arith(_, _, FSrc::Mem64(a)) | X87::Com(FSrc::Mem64(a)),
-            ) => {
-                if let Some(key) = address(a) {
-                    let prev = *seen.entry(key).or_insert(i as V);
-                    if prev != i as V {
-                        plan.forwarded.insert(i, prev);
-                    }
-                } else if let Some(slot @ (k, _)) = displacement(ops, a)
-                    && displacement(ops, back.args[k as usize]) == Some((k, 0))
-                    && *spill.get_or_insert(slot) == slot
-                {
-                    if let Some(prev) = cached
-                        && crossed_store
-                    {
-                        reloads.push((i, prev));
-                    }
-                    cached.get_or_insert(i as V);
-                    crossed_store = false;
-                }
-            }
-            Op::X87(X87::StoreF64(a)) | Op::Store { addr: a, .. } => {
-                let size = match *op {
-                    Op::Store { size, .. } => i64::from(size),
-                    _ => 8,
-                };
-                if let Some((dst, inc)) = address(a) {
-                    if size > 8 {
-                        cached = None;
-                    }
-                    crossed_store = true;
-                    seen.retain(|&(src, step), _| {
-                        (src + 8 <= dst && step <= inc) || (dst + size <= src && inc <= step)
-                    });
-                } else {
-                    seen.clear();
-                    cached = None;
-                }
-            }
-            Op::Const(_)
-            | Op::Param(_)
-            | Op::Bin(..)
-            | Op::Eqz(_)
-            | Op::Popcnt(_)
-            | Op::Load { .. }
-            | Op::LoadState(_)
-            | Op::StoreState(..)
-            | Op::X87(
-                X87::Arith(..)
-                | X87::Pop
-                | X87::PushSt(_)
-                | X87::SetSt(_)
-                | X87::Un(_)
-                | X87::Xch(_),
-            ) => {}
-            _ => {
-                seen.clear();
-                cached = None;
-            }
-        }
-    }
-    if reloads.len() >= 2
-        && let Bounds::Shared { span, .. } = &plan.bounds
-        && span.stride >= 0
-        && span.hi.abs_diff(span.lo) <= u32::MAX - 15
-    {
-        plan.spill = spill;
-        plan.forwarded.extend(reloads);
-    }
-}
-
-impl Lx<'_> {
-    /// On a balanced x87 fast loop there is a preheader and an exact
-    /// fallback in the same function. For a countdown, guard each
-    /// advancing stream once, with the same biased span as check_loop_entry.
-    pub(super) fn local_ranges(
-        &mut self,
-        id: &str,
-        guard: &str,
-        cond: V,
-        back: &Edge,
-    ) -> Option<()> {
-        let bi = self.bi;
-        let block = &self.r.blocks[bi];
-        let ops = &block.ops;
-        let counted = (|| {
-            let Op::Bin(Bin::Ne, next, zero) = ops[cond as usize] else {
-                return None;
-            };
-            let (counter, -1) = displacement(ops, next)? else {
-                return None;
-            };
-            (matches!(ops[zero as usize], Op::Const(0)) && back.args[counter as usize] == next)
-                .then_some(counter)
-        })();
-        let mut streams = BTreeMap::new();
-        if counted.is_some() {
-            streams = advancing(block, back, 4);
-        }
-        // A stationary base, e.g. the stack pointer for local spills,
-        // needs no trip-count proof. Guard once for all iterations.
-        for (k, (lo, hi, _)) in ranges(block) {
-            if displacement(ops, back.args[k as usize]) == Some((k, 0)) {
-                streams.insert(
-                    k,
-                    Span {
-                        lo: lo.min(0),
-                        hi: hi.max(0),
-                        stride: 0,
-                    },
-                );
-            }
-        }
-        if streams.is_empty() {
-            return None;
-        }
-        let count = counted.map_or_else(|| "1".to_string(), |k| format!("%b{bi}_p{k}"));
-        let ok = self.stream_check(id, &streams, &count, None);
-        for &k in streams.keys() {
-            self.linear_bases |= 1 << k;
-        }
-        let _ = writeln!(
-            self.body,
-            "  br i1 {ok}, label %{id}body, label %{guard}slow, !prof !5"
-        );
-        Some(())
-    }
-
-    /// Include the current base as well as each displacement so widening
-    /// a wrapping induction variable never changes the guest address.
-    /// Independent bounds ensure linear addresses, not disjoint memory.
-    fn stream_check(
-        &mut self,
-        id: &str,
-        streams: &BTreeMap<u32, Span>,
-        count: &str,
-        incoming: Option<&Edge>,
-    ) -> String {
-        let mut ok = String::from("true");
-        for (&k, &Span { lo, hi, stride }) in streams {
-            let base = match incoming {
-                Some(e) => self.val(e.args[k as usize]),
-                None => format!("%b{}_p{k}", self.bi),
-            };
-            let limit = u32::MAX - hi.abs_diff(lo);
-            let tag = format!("%{id}stream{k}");
-            let _ = writeln!(
-                self.body,
-                "  {tag}n = sub i32 {count}, 1
-  {tag}last = zext i32 {tag}n to i64
-  {tag}lower = add i32 {base}, {lo}
-  {tag}start = zext i32 {tag}lower to i64
-  {tag}size = mul i64 {tag}last, {stride}
-  {tag}end = add i64 {tag}start, {tag}size
-  {tag}fits = icmp ule i64 {tag}end, {limit}
-  {tag}ok = and i1 {ok}, {tag}fits"
-            );
-            ok = format!("{tag}ok");
-        }
-        ok
-    }
-
-    pub(super) fn packed_axpy(&self) -> Option<Axpy> {
-        match self.loops.get(self.bi)?.as_ref()?.update? {
-            Update::Axpy(a) => Some(a),
-            Update::Divide(_) => None,
-        }
-    }
-
-    fn quotients(&self) -> Option<Quotients> {
-        match self.loops.get(self.bi)?.as_ref()?.update? {
-            Update::Divide(d) => Some(d),
-            Update::Axpy(_) => None,
-        }
-    }
-
-    pub(super) fn divide_streams(&self) -> bool {
-        self.quotients().is_some()
-    }
-
-    fn indexed_denominator(&self, addr: V) -> Option<(u32, i32)> {
-        let q = self.quotients()?;
-        let indexed = q.indexed?;
-        (indexed.addr == addr).then_some((q.src, indexed.offset))
-    }
-
-    pub(super) fn ordinary_source(&self) -> Option<usize> {
-        match self.loops.get(self.bi)?.as_ref()?.version {
-            Version::Ordinary { source } => Some(source),
-            _ => None,
-        }
-    }
-
-    pub(super) fn counted(&self) -> Option<counted::Counted> {
-        match &self.loops.get(self.bi)?.as_ref()?.bounds {
-            Bounds::Counted(c) => Some(*c),
-            _ => None,
-        }
-    }
-
-    /// Preserve the original accesses through LLVM's own LICM, DSE and
-    /// vectorization as well. CPU-private state needs no such restriction.
     pub(super) fn guest_volatile(&self) -> &'static str {
-        if self.preserve_accesses || self.spill_slow || self.ordinary_source().is_some() {
+        if self.preserve_accesses {
             "volatile "
         } else {
             ""
         }
     }
-
-    pub(super) fn reducing_f64(&self, i: usize) -> bool {
-        self.loops
-            .get(self.bi)
-            .and_then(Option::as_ref)
-            .filter(|plan| matches!(plan.version, Version::Reuse { .. }))
-            .and_then(|plan| plan.scalar.as_ref())
-            .is_some_and(|slot| slot.reducing_f64(i))
-    }
-
-    pub(super) fn redundant_store(&self, i: usize) -> bool {
-        self.loops
-            .get(self.bi)
-            .and_then(Option::as_ref)
-            .and_then(|plan| plan.scalar.as_ref())
-            .is_some_and(|slot| slot.redundant_store(i))
-    }
-
-    // Preserve all volatile accesses and the SSA values of reused
-    // loads. An element update can use a block-local displacement check
-    // when the loop has no separate serial and ordinary copies.
-    pub(super) fn fold_x87_read(&self, i: usize, addr: V, scale: Option<FSrc>) -> bool {
-        let update = scale.is_some();
-        let checked = match self.loops.get(self.bi) {
-            Some(Some(plan)) => {
-                // A duplicated scale times a memory term also occurs in
-                // plain advancing streams. Keep the same reuse checks.
-                (matches!(plan.version, Version::Reuse { .. })
-                    || matches!(plan.version, Version::Original)
-                        && matches!(scale, Some(FSrc::Mem64(_))))
-                    && plan
-                        .scalar
-                        .as_ref()
-                        .is_none_or(|slot| update && slot.forwarded(i, self.bi).is_none())
-                    && !plan.forwarded.contains_key(&i)
-                    && !plan.forwarded.values().any(|&v| v as usize == i)
-            }
-            Some(None) => update,
-            None => false,
-        };
-        checked
-            && self.guest_volatile().is_empty()
-            && !self.paired_words.iter().any(|&(op, _, _)| op == i)
-            && displacement(&self.r.blocks[self.bi].ops, addr)
-                .is_some_and(|(k, _)| self.linear_bases & (1 << k) != 0)
-    }
-
-    pub(super) fn forwarded_load(&self, i: usize) -> Option<String> {
-        let plan = self.loops.get(self.bi)?.as_ref()?;
-        if let Some(value) = plan
-            .scalar
-            .as_ref()
-            .and_then(|slot| slot.forwarded(i, self.bi))
-        {
-            return Some(value);
-        }
-        let source = *plan.forwarded.get(&i)?;
-        // The raw SSA load is available only inside one straight-line
-        // run of a Fixed block. A cloned window has its own value names.
-        assert!(self.fast.is_empty() && (source as usize) < i);
-        assert!(
-            !self.r.blocks[self.bi].ops[source as usize..i]
-                .iter()
-                .any(x87win::barrier)
-        );
-        if matches!(plan.bounds, Bounds::Pairs(_)) {
-            return Some(self.val(source));
-        }
-        Some(format!("{}src", self.val(source)))
-    }
-
-    /// At trip t all addresses are within [root + lo, root + hi] extended
-    /// by t * |stride| in the stride direction. Bias the first endpoint
-    /// into [0, MAX - width], measuring from MAX for descending loops.
-    /// Bias wrap itself gives a value above the allowed interval. The
-    /// last trip has unsigned index (count - 1) mod 2^32, even for count
-    /// zero. The widened product plus the bias always fits in u64.
-    fn shared_check(&mut self, tag: &str, count: &str, root: u32, span: &Span) -> String {
-        let base = format!("%b{}_p{}", self.bi, root);
-        let bias = if span.stride < 0 {
-            format!("sub i32 {}, {base}", !span.hi)
-        } else {
-            format!("add i32 {base}, {}", span.lo)
-        };
-        let width = span.hi.abs_diff(span.lo);
-        let limit = u32::MAX - width;
-        let step = span.stride.unsigned_abs();
-        let _ = writeln!(
-            self.body,
-            "  %{tag}_n = sub i32 {count}, 1\n  %{tag}_last = zext i32 %{tag}_n to i64\n  %{tag}_low = {bias}\n  %{tag}_base = zext i32 %{tag}_low to i64\n  %{tag}_delta = mul i64 %{tag}_last, {step}\n  %{tag}_end = add i64 %{tag}_base, %{tag}_delta\n  %{tag}_fits = icmp ule i64 %{tag}_end, {limit}"
-        );
-        format!("%{tag}_fits")
-    }
-
-    fn reuse_check(&mut self, plan: &Loop, tag: &str, e: &Edge) -> String {
-        let _ = writeln!(
-            self.body,
-            "  %{tag}_parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1
-  %{tag}_turns = icmp eq i8 %{tag}_parallel, 0"
-        );
-        let turns = format!("%{tag}_turns");
-        if let Bounds::Stationary {
-            conflicts,
-            stream,
-            width,
-            ..
-        } = &plan.bounds
-        {
-            let mut ok = turns;
-            if let Some((ptr, end)) = *stream {
-                // Limiting the positive distance to a multiple of eight
-                // proves termination without wrap and covers every byte
-                // in [start, limit). The record's high byte is inclusive.
-                let start = self.val(e.args[ptr as usize]);
-                let limit = self.val(e.args[end as usize]);
-                let _ = writeln!(
-                    self.body,
-                    "  %{tag}_bytes = sub i32 {limit}, {start}
-  %{tag}_tail = and i32 %{tag}_bytes, 7
-  %{tag}_exact = icmp eq i32 %{tag}_tail, 0
-  %{tag}_forward = icmp ult i32 {start}, {limit}
-  %{tag}_linear = and i1 %{tag}_exact, %{tag}_forward
-  %{tag}_high = add i32 %{tag}_low, {width}
-  %{tag}_before = icmp ule i32 {limit}, %{tag}_low
-  %{tag}_after = icmp ugt i32 {start}, %{tag}_high
-  %{tag}_apart = or i1 %{tag}_before, %{tag}_after
-  %{tag}_safe = and i1 %{tag}_linear, %{tag}_apart
-  %{tag}_reuse = and i1 %{tag}_safe, {ok}"
-                );
-                ok = format!("%{tag}_reuse");
-            }
-            for (i, (low, high)) in conflicts.iter().enumerate() {
-                let name = format!("%{tag}_gap{i}");
-                let _ = writeln!(
-                    self.body,
-                    "  {name}d = sub i32 %{tag}_low, {low}\n  {name}apart = icmp ugt i32 {name}d, {}\n  {name} = and i1 {ok}, {name}apart",
-                    high - low
-                );
-                ok = name;
-            }
-            return ok;
-        }
-        if let Some(update) = plan.update {
-            let (src, dst, bytes, indexed) = match update {
-                Update::Axpy(a) => (a.src, a.dst, a.bytes, None),
-                Update::Divide(q) => (q.src, q.dst, q.bytes, q.indexed),
-            };
-            let mut turns = turns;
-            if let Some(index) = indexed {
-                let [a, b, d] = [dst, src, index.delta].map(|k| self.val(e.args[k as usize]));
-                let _ = writeln!(
-                    self.body,
-                    "  %{tag}_sum = add i32 {a}, {d}
-  %{tag}_indexed = add i32 %{tag}_sum, {}
-  %{tag}_expected = add i32 {b}, {}
-  %{tag}_same = icmp eq i32 %{tag}_indexed, %{tag}_expected
-  %{tag}_aligned = and i1 {turns}, %{tag}_same",
-                    index.displacement, index.offset
-                );
-                turns = format!("%{tag}_aligned");
-            }
-            // stream_check has bounded every starting address. Include
-            // all bytes of the last elements before testing separation.
-            let last = bytes - 1;
-            let _ = writeln!(
-                self.body,
-                "  %{tag}_xlast = add i64 %{tag}stream{src}end, {last}
-  %{tag}_ylast = add i64 %{tag}stream{dst}end, {last}
-  %{tag}_xfirst = icmp ult i64 %{tag}_xlast, %{tag}stream{dst}start
-  %{tag}_yfirst = icmp ult i64 %{tag}_ylast, %{tag}stream{src}start
-  %{tag}_apart = or i1 %{tag}_xfirst, %{tag}_yfirst
-  %{tag}_last = or i64 %{tag}_xlast, %{tag}_ylast
-  %{tag}_room = icmp ule i64 %{tag}_last, 4294967295
-  %{tag}_safe = and i1 %{tag}_room, %{tag}_apart
-  %{tag}_reuse = and i1 %{tag}_safe, {turns}"
-            );
-            return format!("%{tag}_reuse");
-        }
-        if let (Some(scope), Bounds::Shared { span, .. }) = (plan.scope, &plan.bounds) {
-            // The original bound covers the starting addresses. Reserve
-            // seven more bytes for the tail of a double at the upper end.
-            let limit = u32::MAX - span.hi.abs_diff(span.lo) - 7;
-            let _ = writeln!(
-                self.body,
-                "  %{tag}_above = icmp uge i32 %{tag}_low, {}
-  %{tag}_below = icmp ule i64 %{tag}_end, {limit}
-  %{tag}_apart = and i1 %{tag}_above, %{tag}_below
-  %{tag}_reuse = and i1 %{tag}_apart, {turns}",
-                scope.end
-            );
-            return format!("%{tag}_reuse");
-        }
-        if let Some(slot) = &plan.scalar {
-            return slot.check(self, tag, e, turns);
-        }
-        if let (Some((k, offset)), Bounds::Shared { span, .. }) = (plan.spill, &plan.bounds) {
-            // A qword can overlap a store of up to eight bytes when its
-            // start lies in [low - 7, high + delta + 7]. The biased unsigned
-            // distance tests both ends, including wrap. The tighter limit
-            // guarantees delta + width fits u32 before truncation.
-            let ptr = self.val(e.args[k as usize]);
-            let last = offset.wrapping_add(7);
-            let width = span.hi.abs_diff(span.lo) + 15;
-            let limit = u32::MAX - width;
-            let _ = writeln!(
-                self.body,
-                "  %{tag}_spill = add i32 {ptr}, {last}
-  %{tag}_dist = sub i32 %{tag}_spill, %{tag}_low
-  %{tag}_span = add i64 %{tag}_delta, {width}
-  %{tag}_size = trunc i64 %{tag}_span to i32
-  %{tag}_apart = icmp uge i32 %{tag}_dist, %{tag}_size
-  %{tag}_room = icmp ule i64 %{tag}_end, {limit}
-  %{tag}_safe = and i1 %{tag}_room, %{tag}_apart
-  %{tag}_reuse = and i1 %{tag}_safe, {turns}"
-            );
-            return format!("%{tag}_reuse");
-        }
-        turns
-    }
-
-    pub(super) fn check_loop_entry(&mut self, e: &Edge) {
-        let to = e.to as usize;
-        if to == self.bi {
-            return;
-        }
-        let Some(Some(plan)) = self.loops.get(to) else {
-            return;
-        };
-        let input = self.val(e.args[plan.input as usize]);
-        let tag = format!("range{to}");
-        let fits = match &plan.bounds {
-            Bounds::Counted(c) => return c.guard(self, e),
-            Bounds::Pairs(pairs) => return self.pair_guard(e, &input, pairs),
-            Bounds::Streams(streams) => self.stream_check(&tag, streams, &input, Some(e)),
-            Bounds::Shared { root, span } => self.shared_check(&tag, &input, *root, span),
-            Bounds::Stationary { lo, width, .. } => {
-                let _ = writeln!(
-                    self.body,
-                    "  %{tag}_low = add i32 {input}, {lo}\n  %{tag}_fits = icmp ule i32 %{tag}_low, {}",
-                    u32::MAX - width
-                );
-                format!("%{tag}_fits")
-            }
-        };
-        let _ = writeln!(
-            self.body,
-            "  br i1 {fits}, label %{tag}_ok, label %{tag}_wrap, !prof !5"
-        );
-        self.label(format!("{tag}_wrap"));
-        self.commit_state(&e.args);
-        vec_copy(&mut self.body, self.vmask, false, &tag);
-        let _ = writeln!(
-            self.body,
-            "  %{tag}_resume = tail call i64 @t_{:x}_windows(ptr %st, ptr %mem, i32 {})\n  ret i64 %{tag}_resume",
-            self.r.pc, self.r.blocks[to].pc as i32
-        );
-        self.label(format!("{tag}_ok"));
-        if let Version::Reuse { ordinary } = plan.version {
-            let reuse = self.reuse_check(plan, &tag, e);
-            let _ = writeln!(
-                self.body,
-                "  br i1 {reuse}, label %{tag}_serial, label %{tag}_ordinary, !prof !5"
-            );
-            self.label(format!("{tag}_ordinary"));
-            self.edge(ordinary, e.args.iter().map(|&a| self.val(a)).collect());
-            self.label(format!("{tag}_serial"));
-            if let Some(scope) = plan.scope {
-                scope.declare(&mut self.body);
-            }
-        }
-        if let Some(slot) = &plan.scalar {
-            slot.load(&mut self.body, &tag);
-        }
-    }
-
-    /// Several memory operands with one base can share an address calculation
-    /// if their displacements don't wrap the guest address space. Check at
-    /// block entry, before any effects. The normal multi-entry function can
-    /// resume at this exact PC on failure, including on later iterations.
     pub(super) fn check_displacements(&mut self) {
-        if self.counted().is_some() {
-            return;
-        }
         let bi = self.bi;
         let b = &self.r.blocks[bi];
-        // Only widen bases covered by the plan. A third register may
-        // advance irregularly or have no usable bound at all.
-        if let Some(Some(Loop {
-            bounds: Bounds::Streams(streams),
-            scalar,
-            ..
-        })) = self.loops.get(bi)
-        {
-            for &k in streams.keys() {
-                self.linear_base(k);
-            }
-            if let Some(slot) = scalar {
-                slot.preload(&mut self.body, bi);
-            }
-            return;
-        }
         let mut ranges = ranges(b);
-        if let Some(EbpFrame { root, lo, hi }) = self.ebp_frame
-            && bi == root
-        {
-            ranges.insert(EBP, (lo, hi, 0));
+        if self.addresses.is_folded() {
+            ranges.retain(|_, &mut (lo, hi, _)| {
+                let (lo, hi) = (lo.min(0), hi.max(0));
+                i64::from(hi) - i64::from(lo) <= i64::from(FOLD_MASK)
+            });
         }
-        match self.frame {
-            Some(Frame::Arguments) => {
-                ranges.remove(&P_ESP);
-            }
-            Some(Frame::Check { lo, hi, .. }) => {
-                ranges.insert(6, (lo, hi, 0));
-            }
-            Some(Frame::Offset { root, delta, .. }) => {
-                ranges.remove(&6);
-                self.linear_bases |= 1 << 6;
-                let _ = writeln!(
-                    self.body,
-                    "  %b{bi}_base6 = getelementptr i8, ptr %b{root}_base6, i64 {delta}"
-                );
-                // A loop repeatedly reading and updating a pair of doubles
-                // needs only one wrapping add. Keep the inherited ESP proof,
-                // but avoid a per-iteration guard just to widen that add.
-                if ranges.len() == 1
-                    && self.ebp_frame.is_none_or(|f| f.root != bi)
-                    && let Some((&k, &(0, 8, _))) = ranges.first_key_value()
-                    && b.ops.iter().any(
-                        |op| matches!(op, Op::BrIf(_, Target::Block(e)) if e.to as usize == bi),
-                    )
-                    && b.ops.iter().filter_map(memory).all(|(a, size)| {
-                        !matches!(displacement(&b.ops, a), Some((base, offset))
-                            if base == k && (size != 8 || !matches!(offset, 0 | 8)))
-                    })
-                {
-                    return;
-                }
-            }
-            None => {}
-        }
-        let pairs = matches!(
-            self.loops.get(bi),
-            Some(Some(Loop {
-                bounds: Bounds::Pairs(_),
-                ..
-            }))
-        );
-        if ranges.is_empty() && !pairs {
+        if ranges.is_empty() {
             return;
         }
-        if pairs || !matches!(self.loops.get(bi), Some(Some(_))) {
-            if !self.r.entries.contains(&(b.pc, bi as B)) {
-                return;
-            }
-            let mut ok = if pairs {
-                format!("%b{bi}_pairok1")
+        if !self.r.entries.contains(&(b.pc, bi as B)) {
+            return;
+        }
+        let folded = self.addresses.is_folded();
+        let mut ok = "true".to_string();
+        for (&k, &(lo, hi, _)) in &ranges {
+            let (lo, hi) = (lo.min(0), hi.max(0));
+            let name = format!("%b{bi}_base{k}");
+            let base = if folded {
+                let _ = writeln!(self.body, "  {name}m = and i32 %b{bi}_p{k}, {FOLD_MASK}");
+                format!("{name}m")
             } else {
-                "true".to_string()
+                format!("%b{bi}_p{k}")
             };
-            for (&k, &(lo, hi, _)) in &ranges {
-                let (lo, hi) = (lo.min(0), hi.max(0));
-                let name = format!("%b{bi}_base{k}");
-                // lo <= 0 <= hi. In unsigned arithmetic the accepted interval
-                // is [-lo, UINT_MAX-hi]. Bias its lower bound down to zero.
-                let limit = u32::MAX - hi.wrapping_sub(lo) as u32;
-                let _ = writeln!(
-                    self.body,
-                    "  {name}low = add i32 %b{bi}_p{k}, {lo}\n  {name}fits = icmp ule i32 {name}low, {limit}\n  {name}ok = and i1 {ok}, {name}fits"
-                );
-                ok = format!("{name}ok");
-            }
+            // lo <= 0 <= hi. In unsigned arithmetic the accepted interval is
+            // [-lo, max_u - hi]. Bias its lower bound down to zero.
+            let max_u = if folded { FOLD_MASK } else { u32::MAX };
+            let limit = max_u - hi.wrapping_sub(lo) as u32;
             let _ = writeln!(
                 self.body,
-                "  br i1 {ok}, label %b{bi}_linear, label %b{bi}_wrap, !prof !5"
+                "  {name}low = add i32 {base}, {lo}\n  {name}fits = icmp ule i32 {name}low, {limit}\n  {name}ok = and i1 {ok}, {name}fits"
             );
-            self.label(format!("b{bi}_wrap"));
-            self.resume_block(&format!("b{bi}"), &format!("wrap{bi}"));
-            self.label(format!("b{bi}_linear"));
-            if let Some(Frame::Check {
-                lo,
-                hi,
-                scope: Some(scope),
-            }) = self.frame
-            {
-                let limit = u32::MAX - hi.abs_diff(lo) - 7;
-                let end = scope.end;
-                let _ = writeln!(
-                    self.body,
-                    "  %b{bi}_above = icmp uge i32 %b{bi}_base6low, {end}\n  %b{bi}_whole = icmp ule i32 %b{bi}_base6low, {limit}\n  %b{bi}_apart = and i1 %b{bi}_above, %b{bi}_whole\n  %b{bi}_parallel = load atomic i8, ptr @tcir_parallel monotonic, align 1\n  %b{bi}_serial = icmp eq i8 %b{bi}_parallel, 0\n  %b{bi}_separate = and i1 %b{bi}_serial, %b{bi}_apart"
-                );
-                scope.declare(&mut self.body);
-            }
+            ok = format!("{name}ok");
         }
+        let _ = writeln!(
+            self.body,
+            "  br i1 {ok}, label %b{bi}_linear, label %b{bi}_wrap, !prof !5"
+        );
+        self.label(format!("b{bi}_wrap"));
+        self.resume_block(&format!("b{bi}"), &format!("wrap{bi}"));
+        self.label(format!("b{bi}_linear"));
         for &k in ranges.keys() {
             self.linear_base(k);
         }
     }
 
-    // In a counted dot product, successive addresses can feed x87
-    // accumulators in descending stack order. SLP seeds the opposite lane
-    // order from adjacent CPU stores on the cold exits. Keep these stores
-    // in one helper so product pairs stay in address order on every trip.
-    pub(super) fn resume_vectors(&mut self, tag: &str) {
-        let depth = (self.vmask & TC_DEPTH_MASK) >> TC_DEPTH;
-        if depth < 3
-            || self.vmask & !(TC_X87 | TC_CHECK_CW | TC_DEPTH_MASK) != 0
-            || !self.loops.iter().flatten().any(Loop::counted_dot)
-        {
-            vec_copy(&mut self.body, self.vmask, false, tag);
-            return;
-        }
-
-        // TOP, status and control go back as usual. Pass the same private
-        // slots, including popped values, without arithmetic or conversion.
-        // Passing their address would prevent promotion of the local frame.
-        vec_copy(&mut self.body, self.vmask & !TC_DEPTH_MASK, false, tag);
-        let name = format!("@x87_commit_slots{depth}");
-        let mut call = format!("  call void {name}(ptr %st");
-        let mut args = format!("define internal void {name}(ptr %st");
-        let mut stores = String::new();
-        for k in 8 - depth..8 {
-            let v = format!("%{tag}_slot{k}");
-            let _ = writeln!(
-                self.body,
-                "  {v}p = getelementptr double, ptr %vst, i64 {k}
-  {v} = load double, ptr {v}p, align 4, !tbaa !2"
-            );
-            let _ = write!(call, ", double {v}");
-            let _ = write!(args, ", double %v{k}");
-            let offset = TC_FPU_ST + 8 * k;
-            let _ = writeln!(
-                stores,
-                "  %s{k} = getelementptr inbounds i8, ptr %st, i64 {offset}
-  store double %v{k}, ptr %s{k}, align 8, !tbaa !2"
-            );
-        }
-        let _ = writeln!(self.body, "{call})");
-        self.declare(format!("{args}) noinline cold {{\n{stores}  ret void\n}}"));
-    }
-
-    pub(super) fn resume_block(&mut self, name: &str, tag: &str) {
+    pub(super) fn resume_block(&mut self, name: &str, _tag: &str) {
         let bi = self.bi;
         let b = &self.r.blocks[bi];
+        if self.row.is_some() {
+            let args: Vec<_> = (0..NP).map(|k| format!("%b{bi}_p{k}")).collect();
+            let spill = self.frame.enter_mid_spill();
+            return self.enter_mid(&args, b.pc, spill);
+        }
         for k in 0..NP as u32 {
             if self.dirty & (1 << k) != 0 {
                 self.store_state(param_off(k), &format!("%b{bi}_p{k}"));
             }
         }
-        self.resume_vectors(tag);
         // The cold copy has the function's own parameters.
         let mut params = "ptr %st".to_string();
         if self.private_regs {
@@ -2687,7 +2308,7 @@ impl Lx<'_> {
         }
         let _ = writeln!(
             self.body,
-            "  %{name}_resume = tail call i64 @t_{:x}_windows({params}, ptr %mem, i32 {})\n  ret i64 %{name}_resume",
+            "  %{name}_resume = tail call i64 @t_{:x}_resume({params}, ptr %mem, i32 {})\n  ret i64 %{name}_resume",
             self.r.pc, b.pc
         );
     }
@@ -2695,48 +2316,16 @@ impl Lx<'_> {
     fn linear_base(&mut self, k: u32) {
         let bi = self.bi;
         self.linear_bases |= 1 << k;
+        let src = if self.addresses.is_folded() {
+            format!("%b{bi}_base{k}m")
+        } else {
+            format!("%b{bi}_p{k}")
+        };
+        let z = self.zext_i32(&src, &format!("%b{bi}_base{k}z"));
         let _ = writeln!(
             self.body,
-            "  %b{bi}_base{k}z = zext i32 %b{bi}_p{k} to i64\n  %b{bi}_base{k} = getelementptr i8, ptr %mem, i64 %b{bi}_base{k}z"
+            "  %b{bi}_base{k} = getelementptr i8, ptr %mem, i64 {z}"
         );
-    }
-
-    pub(super) fn stack_alias(&self, addr: V, width: u8) -> String {
-        if self.linear_bases != 0
-            && let Some(c) = self.counted()
-        {
-            return c.alias(&self.r.blocks[self.bi].ops, addr);
-        }
-        if let Some((layout, scope)) = self.aligned {
-            return layout.alias(&self.r.blocks[self.bi].ops, self.bi, addr, width, scope);
-        }
-        let Some(scope) = self.stack_scope else {
-            return String::new();
-        };
-        let ops = &self.r.blocks[self.bi].ops;
-        if let Some(q) = self.quotients() {
-            let base = self
-                .indexed_denominator(addr)
-                .or_else(|| displacement(ops, addr));
-            return match base {
-                Some((k, _)) if k == q.dst => format!(", !alias.scope !{}", scope.list),
-                Some((k, _)) if k == q.src => format!(", !noalias !{}", scope.list),
-                _ => String::new(),
-            };
-        }
-        if matches!(ops[addr as usize], Op::Const(_))
-            || scope
-                .stream
-                .is_some_and(|k| displacement(ops, addr) == Some((k, 0)))
-        {
-            format!(", !alias.scope !{}", scope.list)
-        } else if self.linear_bases & (1 << scope.base) != 0
-            && matches!(displacement(ops, addr), Some((k, _)) if k == scope.base)
-        {
-            format!(", !noalias !{}", scope.list)
-        } else {
-            String::new()
-        }
     }
 
     pub(super) fn check_byte_bases(&mut self, to: B, args: &[String]) {
@@ -2748,71 +2337,1061 @@ impl Lx<'_> {
         }
     }
 
+    /// Emit the preheader bounds check and precomputed `%loopbase_{head}_{kb}` host base
+    /// pointers for a guarded `LoopBases` loop. Failure branches to exact i32 addressing
+    /// at `head.pc` before any loop effects.
+    pub(super) fn check_loop_bases(&mut self, to: B, args: &[String]) {
+        let Some(guard) = self.loop_bases.guards.get(&(self.bi, to)) else {
+            return;
+        };
+        let head = guard.head;
+        let bases = guard.bases.clone();
+        let folded = self.addresses.is_folded();
+        let max_u = if folded { FOLD_MASK } else { u32::MAX };
+        let tag = self.fresh("lb");
+        let mut ok = "true".to_string();
+        for &(kb, b_lo, b_hi) in &bases {
+            let b = if folded {
+                let _ = writeln!(
+                    self.body,
+                    "  %{tag}_m{kb} = and i32 {}, {FOLD_MASK}",
+                    args[kb as usize]
+                );
+                format!("%{tag}_m{kb}")
+            } else {
+                args[kb as usize].clone()
+            };
+            let c_name = format!("%{tag}_ok{kb}");
+            let fit = if b_lo == 0 && b_hi == max_u {
+                "true".to_string()
+            } else if b_lo == 0 {
+                let _ = writeln!(self.body, "  %{tag}_f{kb} = icmp ule i32 {b}, {b_hi}");
+                format!("%{tag}_f{kb}")
+            } else if b_hi == max_u {
+                let _ = writeln!(self.body, "  %{tag}_f{kb} = icmp uge i32 {b}, {b_lo}");
+                format!("%{tag}_f{kb}")
+            } else {
+                let span = b_hi - b_lo;
+                let _ = writeln!(
+                    self.body,
+                    "  %{tag}_s{kb} = sub i32 {b}, {b_lo}\n  %{tag}_f{kb} = icmp ule i32 %{tag}_s{kb}, {span}"
+                );
+                format!("%{tag}_f{kb}")
+            };
+            let _ = writeln!(self.body, "  {c_name} = and i1 {ok}, {fit}");
+            ok = c_name;
+        }
+        let pass = format!("{tag}_go");
+        let fail = format!("{tag}_wrap");
+        let _ = writeln!(
+            self.body,
+            "  br i1 {ok}, label %{pass}, label %{fail}, !prof !5"
+        );
+        self.label(fail);
+        let pc = self.r.blocks[head as usize].pc;
+        if self.row.is_some() {
+            let spill = self.frame.edge_enter_mid_spill(self.at);
+            self.enter_mid(args, pc, spill);
+        } else {
+            for (k, arg) in args.iter().enumerate() {
+                self.store_state(param_off(k as u32), arg);
+            }
+            let _ = writeln!(
+                self.body,
+                "  %{tag}_resume = tail call i64 @t_{:x}_resume(ptr %st, ptr %mem, i32 {pc})\n  ret i64 %{tag}_resume",
+                self.r.pc
+            );
+        }
+        self.label(pass);
+        let prev_cache = self.cache_write;
+        self.cache_write = false;
+        // Precompute biased host base pointer(s) ONCE before entering the loop.
+        for &(kb, _, _) in &bases {
+            let b = if folded {
+                format!("%{tag}_m{kb}")
+            } else {
+                args[kb as usize].clone()
+            };
+            let z = self.zext_i32(&b, &format!("%{tag}_z{kb}"));
+            let _ = writeln!(
+                self.body,
+                "  %loopbase_{head}_{kb} = getelementptr i8, ptr %mem, i64 {z}"
+            );
+        }
+        self.cache_write = prev_cache;
+    }
+
+    /// Emit a widened `LoopBases` access (either static constant-base or preheader-guarded
+    /// invariant-base), using `zext` or `sext` per proven interval and verifying with
+    /// `@tcir_addr_same` under `Addresses::Checked`.
+    fn loop_base_ptr(&mut self, addr: V, exact: &str, names: [&str; 3]) -> Option<String> {
+        let [me, index, ptr] = names;
+        if !self.fast.is_empty() || self.copy_flags.is_some() || self.index_alias.is_some() {
+            return None;
+        }
+        if let Some(&(ki, shift, ext, disp_u)) =
+            self.loop_bases.const_accesses.get(&(self.bi, addr))
+        {
+            let iv = format!("%b{}_p{ki}", self.bi);
+            let ext_i64 = match ext {
+                IdxExt::Zext => self.zext_i32(&iv, &format!("{me}{index}")),
+                IdxExt::Sext => {
+                    let name = format!("%{}", self.fresh("lsx"));
+                    let _ = writeln!(self.body, "  {name} = sext i32 {iv} to i64");
+                    name
+                }
+            };
+            let ix = if shift == 0 {
+                ext_i64
+            } else {
+                let name = format!("%{}", self.fresh("lsh"));
+                let _ = writeln!(self.body, "  {name} = shl i64 {ext_i64}, {shift}");
+                name
+            };
+            if self.addresses == Addresses::Checked {
+                let widened = if disp_u == 0 {
+                    ix.clone()
+                } else {
+                    let f = format!("%{}", self.fresh("laf"));
+                    let _ = writeln!(self.body, "  {f} = add i64 {ix}, {disp_u}");
+                    f
+                };
+                self.emit_addr_check(exact, &widened, &format!("{me}{index}"));
+            }
+            return Some(if disp_u == 0 {
+                self.intern_base_ptr("%mem", &ix, false, &format!("{me}{ptr}"))
+            } else if disp_u <= i32::MAX as u64 {
+                let p0 = self.intern_base_ptr("%mem", &ix, false, &format!("{me}{ptr}b"));
+                self.intern_final_ptr(&p0, disp_u as i64, &format!("{me}{ptr}"))
+            } else {
+                let biased = self.intern_base_ptr(
+                    "%mem",
+                    &disp_u.to_string(),
+                    false,
+                    &format!("{me}{ptr}b"),
+                );
+                self.intern_base_ptr(&biased, &ix, false, &format!("{me}{ptr}"))
+            });
+        }
+        if let Some(&(head, kb, idx, disp)) = self.loop_bases.guarded_accesses.get(&(self.bi, addr))
+        {
+            let base_ptr = format!("%loopbase_{head}_{kb}");
+            let (p0, ix_opt) = match idx {
+                Some((ki, shift, ext)) => {
+                    let iv = format!("%b{}_p{ki}", self.bi);
+                    let ext_i64 = match ext {
+                        IdxExt::Zext => self.zext_i32(&iv, &format!("{me}{index}")),
+                        IdxExt::Sext => {
+                            let name = format!("%{}", self.fresh("lsx"));
+                            let _ = writeln!(self.body, "  {name} = sext i32 {iv} to i64");
+                            name
+                        }
+                    };
+                    let ix = if shift == 0 {
+                        ext_i64
+                    } else {
+                        let name = format!("%{}", self.fresh("lsh"));
+                        let _ = writeln!(self.body, "  {name} = shl i64 {ext_i64}, {shift}");
+                        name
+                    };
+                    let p0 = self.intern_base_ptr(&base_ptr, &ix, false, &format!("{me}{ptr}b"));
+                    (p0, Some(ix))
+                }
+                None => (base_ptr, None),
+            };
+            if self.addresses == Addresses::Checked {
+                let bv = format!("%b{}_p{kb}", self.bi);
+                let bz = self.zext_i32(&bv, &format!("{me}{index}b"));
+                let mut widened = bz;
+                if let Some(ix) = ix_opt {
+                    let s = format!("%{}", self.fresh("las"));
+                    let _ = writeln!(self.body, "  {s} = add i64 {widened}, {ix}");
+                    widened = s;
+                }
+                if disp != 0 {
+                    let f = format!("%{}", self.fresh("laf"));
+                    let _ = writeln!(self.body, "  {f} = add i64 {widened}, {}", i64::from(disp));
+                    widened = f;
+                }
+                self.emit_addr_check(exact, &widened, &format!("{me}{index}"));
+            }
+            return Some(self.intern_final_ptr(&p0, i64::from(disp), &format!("{me}{ptr}")));
+        }
+        None
+    }
+
+    /// Whether address interning can safely read from `addr_cache`.
+    pub(super) fn can_read_addr_cache(&self) -> bool {
+        self.fast.is_empty() && self.copy_flags.is_none() && self.index_alias.is_none()
+    }
+
+    /// Whether address interning can safely write new entries to `addr_cache`
+    /// (must dominate all subsequent ops in the block).
+    pub(super) fn can_write_addr_cache(&self) -> bool {
+        self.cache_write && self.can_read_addr_cache()
+    }
+
+    /// Under `Addresses::Folded`, mask `val` (`i32`) with `FOLD_MASK` (`0x1fff_ffff`),
+    /// folding integer literals at compile time and interning `and i32` per block.
+    /// In all other address modes, returns `val` unchanged.
+    pub(super) fn fold_i32(&mut self, val: &str, fallback_name: &str) -> String {
+        if !self.addresses.is_folded() {
+            return val.to_string();
+        }
+        if let Ok(n) = val.parse::<i32>() {
+            return ((n as u32 & FOLD_MASK) as i32).to_string();
+        }
+        if self.can_read_addr_cache()
+            && let Some(f) = self.addr_cache.folded_i32.get(val)
+        {
+            return f.clone();
+        }
+        let name = if self.can_write_addr_cache() {
+            self.addr_cache.next_id += 1;
+            format!("%b{}_af{}", self.bi, self.addr_cache.next_id)
+        } else {
+            fallback_name.to_string()
+        };
+        let _ = writeln!(self.body, "  {name} = and i32 {val}, {FOLD_MASK}");
+        if self.can_write_addr_cache() {
+            self.addr_cache
+                .folded_i32
+                .insert(val.to_string(), name.clone());
+        }
+        name
+    }
+
+    /// Return a zero-extended `i64` SSA name for `val` (`i32`), reusing any cached
+    /// representative or emitting `zext i32 {val} to i64` as `{fallback_name}`.
+    pub(super) fn zext_i32(&mut self, val: &str, fallback_name: &str) -> String {
+        if let Ok(n) = val.parse::<i32>() {
+            return u64::from(n as u32).to_string();
+        }
+        if self.can_read_addr_cache()
+            && let Some(z) = self.addr_cache.zexts.get(val)
+        {
+            return z.clone();
+        }
+        let name = if self.can_write_addr_cache() {
+            self.addr_cache.next_id += 1;
+            format!("%b{}_az{}", self.bi, self.addr_cache.next_id)
+        } else {
+            fallback_name.to_string()
+        };
+        let _ = writeln!(self.body, "  {name} = zext i32 {val} to i64");
+        if self.can_write_addr_cache() {
+            self.addr_cache.zexts.insert(val.to_string(), name.clone());
+        }
+        name
+    }
+
+    /// Interned `getelementptr i8, ptr {mem_base}, i64 {offset_i64}`.
+    fn intern_base_ptr(
+        &mut self,
+        mem_base: &str,
+        offset_i64: &str,
+        is_flat: bool,
+        fallback_name: &str,
+    ) -> String {
+        let key = (mem_base.to_string(), offset_i64.to_string());
+        if self.can_read_addr_cache()
+            && let Some(p) = self.addr_cache.base_ptrs.get(&key)
+        {
+            return p.clone();
+        }
+        let name = if self.can_write_addr_cache() {
+            self.addr_cache.next_id += 1;
+            let suffix = if is_flat { "flat" } else { "" };
+            format!("%b{}_ar{}{suffix}", self.bi, self.addr_cache.next_id)
+        } else {
+            fallback_name.to_string()
+        };
+        let _ = writeln!(
+            self.body,
+            "  {name} = getelementptr i8, ptr {mem_base}, i64 {offset_i64}"
+        );
+        if self.can_write_addr_cache() {
+            self.addr_cache.base_ptrs.insert(key, name.clone());
+        }
+        name
+    }
+
+    /// Interned `getelementptr i8, ptr {base_ptr}, i64 {disp}`.
+    fn intern_final_ptr(&mut self, base_ptr: &str, disp: i64, fallback_name: &str) -> String {
+        if disp == 0 {
+            return base_ptr.to_string();
+        }
+        let key = (base_ptr.to_string(), disp);
+        if self.can_read_addr_cache()
+            && let Some(p) = self.addr_cache.final_ptrs.get(&key)
+        {
+            return p.clone();
+        }
+        let name = if self.can_write_addr_cache() {
+            self.addr_cache.next_id += 1;
+            format!("%b{}_ap{}", self.bi, self.addr_cache.next_id)
+        } else {
+            fallback_name.to_string()
+        };
+        let _ = writeln!(
+            self.body,
+            "  {name} = getelementptr i8, ptr {base_ptr}, i64 {disp}"
+        );
+        if self.can_write_addr_cache() {
+            self.addr_cache.final_ptrs.insert(key, name.clone());
+        }
+        name
+    }
+
+    /// Interned 32-bit scaled index `shl i32 {val(x)}, {shift}`.
+    fn intern_scaled_i32(&mut self, x: V, shift: u32, fallback_name: &str) -> String {
+        if shift == 0 {
+            return self.val(x);
+        }
+        let key = (x, shift);
+        if self.can_read_addr_cache()
+            && let Some(s) = self.addr_cache.scaled_i32.get(&key)
+        {
+            return s.clone();
+        }
+        let xv = self.val(x);
+        let name = if self.can_write_addr_cache() {
+            self.addr_cache.next_id += 1;
+            format!("%b{}_as{}", self.bi, self.addr_cache.next_id)
+        } else {
+            fallback_name.to_string()
+        };
+        let _ = writeln!(self.body, "  {name} = shl i32 {xv}, {shift}");
+        if self.can_write_addr_cache() {
+            self.addr_cache.scaled_i32.insert(key, name.clone());
+        }
+        name
+    }
+
+    /// Interned 32-bit root value `(base + (index << shift)) mod 2^32`.
+    fn intern_root_i32(&mut self, root: Root, me: &str, index: &str) -> String {
+        match (root.base, root.index) {
+            (Some(b), None) => self.val(b),
+            (None, Some((x, shift))) => self.intern_scaled_i32(x, shift, &format!("{me}{index}s")),
+            (Some(b), Some((x, shift))) => {
+                if self.can_read_addr_cache()
+                    && let Some(r) = self.addr_cache.roots_i32.get(&root)
+                {
+                    return r.clone();
+                }
+                let bv = self.val(b);
+                let other = self.intern_scaled_i32(x, shift, &format!("{me}{index}s"));
+                let name = if self.can_write_addr_cache() {
+                    self.addr_cache.next_id += 1;
+                    format!("%b{}_a32_{}", self.bi, self.addr_cache.next_id)
+                } else {
+                    format!("{me}{index}r")
+                };
+                let _ = writeln!(self.body, "  {name} = add i32 {bv}, {other}");
+                if self.can_write_addr_cache() {
+                    self.addr_cache.roots_i32.insert(root, name.clone());
+                }
+                name
+            }
+            (None, None) => "0".into(),
+        }
+    }
+
+    /// Emit `Addresses::Checked` dynamic assertion comparing `exact` (`i32`) against
+    /// widened `i64` byte offset `widened_i64`.
+    fn emit_addr_check(&mut self, exact: &str, widened_i64: &str, tag: &str) {
+        self.declare("declare void @llvm.trap()".into());
+        self.declare(ADDR_SAME.into());
+        let w = self.zext_i32(exact, &format!("{tag}w"));
+        let _ = writeln!(
+            self.body,
+            "  call void @tcir_addr_same(i64 {w}, i64 {widened_i64})"
+        );
+    }
+
+    /// The guest address `addr + below` as a root and the constant that
+    /// Addresses::Flat adds outside the 32-bit sum, if it takes that form.
+    /// (`apart` is of the block being emitted; for a callback's latch in
+    /// its caller's block it only picks another form.)
+    fn flat(&self, addr: V, below: i32) -> Option<(Root, i32)> {
+        if !self.addresses.is_flat() {
+            return None;
+        }
+        let ops = &self.r.blocks[self.bi].ops;
+        let (root, c) = root_offset(ops, addr);
+        let c = c.wrapping_add(below);
+        let flat = !root.is_const()
+            && c != 0
+            && (-FLAT_MAX..=FLAT_MAX).contains(&c)
+            && !self.apart.contains(&(root, c));
+        flat.then_some((root, c))
+    }
+
+    /// Emit a provably wrap-free constant-base + bounded-index address:
+    /// `%mem + (zext(x) << shift) + disp_u` (using `disp32` when `disp_u <= i32::MAX`,
+    /// or `biased = %mem + disp_u` when outside signed `disp32`).
+    fn bounded_const_ptr(
+        &mut self,
+        x: V,
+        shift: u32,
+        disp: i32,
+        exact: &str,
+        [me, index, ptr]: [&str; 3],
+    ) -> String {
+        let disp_u = u64::from(disp as u32);
+        let xv = self.val(x);
+        let xz = self.zext_i32(&xv, &format!("{me}{index}"));
+        let ix = if shift == 0 {
+            xz
+        } else {
+            let key = (xz.clone(), shift);
+            if self.can_read_addr_cache()
+                && let Some(s) = self.addr_cache.scaled_i64.get(&key)
+            {
+                s.clone()
+            } else {
+                let name = if self.can_write_addr_cache() {
+                    self.addr_cache.next_id += 1;
+                    format!("%b{}_as64_{}", self.bi, self.addr_cache.next_id)
+                } else {
+                    format!("{me}{index}s64")
+                };
+                let _ = writeln!(self.body, "  {name} = shl i64 {xz}, {shift}");
+                if self.can_write_addr_cache() {
+                    self.addr_cache.scaled_i64.insert(key, name.clone());
+                }
+                name
+            }
+        };
+        if self.addresses == Addresses::Checked {
+            let widened = if disp_u == 0 {
+                ix.clone()
+            } else {
+                let f = format!("%{}", self.fresh("af"));
+                let _ = writeln!(self.body, "  {f} = add i64 {ix}, {disp_u}");
+                f
+            };
+            self.emit_addr_check(exact, &widened, &format!("{me}{index}"));
+        }
+        if disp_u == 0 {
+            return self.intern_base_ptr("%mem", &ix, false, &format!("{me}{ptr}"));
+        }
+        if disp_u <= i32::MAX as u64 {
+            let p0 = self.intern_base_ptr("%mem", &ix, false, &format!("{me}{ptr}b"));
+            self.intern_final_ptr(&p0, disp_u as i64, &format!("{me}{ptr}"))
+        } else {
+            // Displacement outside signed disp32: include it in an interned biased base.
+            let biased =
+                self.intern_base_ptr("%mem", &disp_u.to_string(), false, &format!("{me}{ptr}b"));
+            self.intern_base_ptr(&biased, &ix, false, &format!("{me}{ptr}"))
+        }
+    }
+
+    /// The host pointer `{me}{ptr}` of the guest address `addr + below`,
+    /// in the form guest_ptr documents, and nothing but that form: no
+    /// check made for other accesses applies. `exact` is the guest's own
+    /// 32-bit sum.
+    fn plain_ptr(&mut self, addr: V, below: i32, exact: &str, names: [&str; 3]) -> String {
+        let [me, index, ptr] = names;
+        if below == 0
+            && self.addresses != Addresses::Wrapping
+            && let Some(p) = self.loop_base_ptr(addr, exact, names)
+        {
+            return p;
+        }
+        if below == 0
+            && self.fast.is_empty()
+            && self.addresses.is_flat()
+            && let Some((base, d)) = self.frame.slot(self.at, addr)
+            && (-FLAT_MAX..=FLAT_MAX).contains(&d)
+        {
+            let base = base.to_string();
+            return self.flat_ptr(&base, d, exact, names, d != 0);
+        }
+        let ops = &self.r.blocks[self.bi].ops;
+        let (root, raw_c) = root_offset(ops, addr);
+        let c = raw_c.wrapping_add(below);
+        if root.is_const() {
+            let masked = if self.addresses.is_folded() {
+                (c as u32) & FOLD_MASK
+            } else {
+                c as u32
+            };
+            let disp_u = u64::from(masked).to_string();
+            return self.intern_base_ptr("%mem", &disp_u, false, &format!("{me}{ptr}"));
+        }
+        if self.addresses != Addresses::Wrapping {
+            if self.addresses.is_flat() {
+                if let Some((root, c)) = self.flat(addr, below) {
+                    let base = self.intern_root_i32(root, me, index);
+                    return self.flat_ptr(&base, c, exact, names, true);
+                }
+                if c == 0 && !self.apart.contains(&(root, 0)) {
+                    let is_flat = self.addr_cache.flat_roots.contains(&root);
+                    let base = self.intern_root_i32(root, me, index);
+                    return self.flat_ptr(&base, 0, exact, names, is_flat);
+                }
+            }
+            // Constant base + bounded single register or bounded scaled index:
+            // proved wrap-free (and fold-boundary-free under Folded), so the
+            // widened sum equals zext(fold(guest_ea)).
+            match (root.base, root.index) {
+                (Some(x), None) if !self.apart.contains(&(root, c)) => {
+                    if let Some(disp_u) = bounded_const_disp(ops, x, 0, c, self.addresses) {
+                        return self.bounded_const_ptr(x, 0, disp_u as i32, exact, names);
+                    }
+                }
+                (None, Some((x, shift))) if !self.apart.contains(&(root, c)) => {
+                    if let Some(disp_u) = bounded_const_disp(ops, x, shift, c, self.addresses) {
+                        return self.bounded_const_ptr(x, shift, disp_u as i32, exact, names);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let exact = self.fold_i32(exact, &format!("{me}{index}f"));
+        let z = self.zext_i32(&exact, &format!("{me}{index}"));
+        self.intern_base_ptr("%mem", &z, false, &format!("{me}{ptr}"))
+    }
+
+    /// Where a call's return address goes: `{me}sp`, four below the
+    /// outgoing ESP `sp`. The same form as guest_ptr's, so that another
+    /// access to the slot is visibly the same address.
+    pub(super) fn return_slot(&mut self, sp: V, me: &str) -> String {
+        self.plain_ptr(sp, -4, &format!("{me}sp"), [me, "spz", "spp"])
+    }
+
+    /// The operand of an 8- or 16-byte integer access, which the
+    /// displacement checks behind guest_ptr's other forms leave out.
+    pub(super) fn wide_ptr(&mut self, addr: V, me: &str) -> String {
+        let exact = self.val(addr);
+        self.plain_ptr(addr, 0, &exact, [me, "a", "p"])
+    }
+
+    /// `%mem + zext(base) + d` as an interned pointer. `exact` is the guest's own
+    /// 32-bit sum, compared first under Addresses::Checked. No `inbounds`
+    /// or `nuw` on either step: where the sum wraps, a 32-bit target must
+    /// wrap with it (wasm folds only a non-wrapping constant into the
+    /// access's offset, which does not wrap).
+    fn flat_ptr(
+        &mut self,
+        base: &str,
+        d: i32,
+        exact: &str,
+        [me, index, ptr]: [&str; 3],
+        is_flat: bool,
+    ) -> String {
+        let z = self.zext_i32(base, &format!("{me}{index}"));
+        let base_ptr = self.intern_base_ptr("%mem", &z, is_flat, &format!("{me}{ptr}flat"));
+        if d == 0 {
+            return base_ptr;
+        }
+        let key = (base_ptr.clone(), i64::from(d));
+        if self.can_read_addr_cache()
+            && let Some(p) = self.addr_cache.final_ptrs.get(&key)
+        {
+            return p.clone();
+        }
+        if self.addresses == Addresses::Checked {
+            // A call, not a branch: callers name their own blocks in PHIs.
+            let f = format!("%{}", self.fresh("af"));
+            let _ = writeln!(self.body, "  {f} = add i64 {z}, {d}");
+            self.emit_addr_check(exact, &f, &format!("{me}{index}"));
+        }
+        self.intern_final_ptr(&base_ptr, i64::from(d), &format!("{me}{ptr}"))
+    }
+
     /// Share the base only for address operands covered by check_displacements.
     /// Keep the short scalar operand names stable in unchanged modules.
+    ///
+    /// Otherwise, under Addresses::Flat, an address `r + c` with a constant
+    /// 0 < |c| <= FLAT_MAX is `%mem + zext(r) + c`, which a host addressing
+    /// mode holds: the wrapping form costs an instruction to form r + c
+    /// first. A field or stack slot is then one expression in every block
+    /// that has the same r. r is a value or the 32-bit sum of two
+    /// (root_offset: a base and a scaled index, whose sum can wrap and so
+    /// stays 32-bit; several fields then share it).
+    ///
+    /// The two forms differ only where r + c leaves the 32-bit range: the
+    /// wrapping form then touches the other end of the guest (its first
+    /// 64 KiB going up, its last going down), this one the bytes the
+    /// runtime reserves beyond the end that was crossed. tc asks for it
+    /// only where neither end is memory the program has (tc tcir.rs
+    /// flat_addresses):
+    ///  - a 32-bit Windows image. Windows maps nothing in the first 64 KiB
+    ///    (the null page and the rest of its allocation unit) or the last
+    ///    (the kernel's), nor does the runtime (mapping.rs LOWEST_AUTO, the
+    ///    image's own mappings checked by tc), so a program that runs on
+    ///    Windows forms such an address only for an access that faults.
+    ///    The runtime raises no exception for one in either form, and the
+    ///    reserve in front has the protection of the guest's top
+    ///    (runtime memory.rs NATIVE_GUARD, winapi crash.rs guard_guest). A
+    ///    null pointer's own field, [0 + c] with c > 0, crosses nothing:
+    ///    one address in both forms;
+    ///  - not a DOS program: its first 64 KiB hold the BIOS data area and
+    ///    the interrupt vectors, and a real mode or flat pointer may wrap
+    ///    into them on purpose;
+    ///  - no runtime feature that gives meaning to an access there:
+    ///    null_page_check reports accesses in the null page, guest-fold
+    ///    maps high addresses onto low ones. IR mode refuses to build
+    ///    with either (runtime ir_mode_check!), and this depends on it.
+    ///
+    /// On a 32-bit target (wasm32) the host pointer itself wraps, both
+    /// forms are the same address and nothing is reserved (flat_ptr keeps
+    /// it so). No step of a guest address carries `inbounds` or `nuw`, here
+    /// or anywhere else in the shared text: with either flag llc for wasm32
+    /// folds the constant into the access's offset operand, which is added
+    /// without wrapping, and the access traps where the guest's sum wraps
+    /// (tests_tcexec_addr.rs guest_steps_may_wrap and
+    /// wasm32_adds_the_constant_before_the_access).
+    ///
+    /// The JIT keeps Addresses::Wrapping, and so does one of two
+    /// neighbouring words that hold neighbouring registers
+    /// (neighbours_apart).
     pub(super) fn guest_ptr(&mut self, addr: V, me: &str, wide: bool) -> String {
         let (index, ptr) = if wide { ("addr", "mem") } else { ("a", "p") };
         if let Some(plan) = self.byte_bases
             && plan.head as usize == self.bi
             && let Some(j) = plan.streams.iter().position(|&(v, ..)| v == addr)
         {
-            let _ = writeln!(
-                self.body,
-                "  {me}{index} = zext i32 %b{}_p{} to i64
-  {me}{ptr} = getelementptr i8, ptr %lookup{j}, i64 {me}{index}",
-                self.bi, plan.count
-            );
-        } else if let Some(&(k, offset)) = self.rows.get(&addr) {
-            let _ = writeln!(
-                self.body,
-                "  {me}{ptr} = getelementptr i8, ptr %b{}_row{k}, i64 {offset}",
-                self.bi
-            );
-        } else if let Some(EbpFrame { root, lo, hi }) = self.ebp_frame
-            && root != self.bi
-            && let Some((EBP, offset)) = displacement(&self.r.blocks[self.bi].ops, addr)
-            && (lo..=hi).contains(&offset)
-        {
-            let _ = writeln!(
-                self.body,
-                "  {me}{ptr} = getelementptr i8, ptr %b{root}_base7, i64 {offset}"
-            );
+            let count = format!("%b{}_p{}", self.bi, plan.count);
+            let z = self.zext_i32(&count, &format!("{me}{index}"));
+            return self.intern_base_ptr(&format!("%lookup{j}"), &z, false, &format!("{me}{ptr}"));
         } else if self.linear_bases != 0
-            && let Some((k, offset)) = self
-                .counted()
-                .and_then(|c| c.pointer(addr))
-                .or_else(|| self.indexed_denominator(addr))
-                .or_else(|| displacement(&self.r.blocks[self.bi].ops, addr))
+            && let Some((k, offset)) = displacement(&self.r.blocks[self.bi].ops, addr)
             && self.linear_bases & (1 << k) != 0
         {
-            let _ = writeln!(
-                self.body,
-                "  {me}{ptr} = getelementptr i8, ptr %b{}_base{k}, i64 {offset}",
-                self.bi
-            );
-        } else if let Some((layout, _)) = self.aligned
-            && self.bi == layout.entry
-            && let ops = &self.r.blocks[self.bi].ops
-            && let Op::Bin(Bin::Add, lo, four) = ops[addr as usize]
-            && matches!(ops[four as usize], Op::Const(4))
-            && let (base, off) = base_offset(ops, lo)
-            && base == layout.base
-            && off & 7 == 0
-        {
-            // A dword at +4 from an eight-byte-aligned guest address
-            // cannot wrap. Keep the two stores and their order intact.
-            let a = self.val(lo);
-            let _ = writeln!(
-                self.body,
-                "  {me}{index} = zext i32 {a} to i64\n  {me}lo = getelementptr i8, ptr %mem, i64 {me}{index}\n  {me}{ptr} = getelementptr i8, ptr {me}lo, i64 4"
+            return self.intern_final_ptr(
+                &format!("%b{}_base{k}", self.bi),
+                i64::from(offset),
+                &format!("{me}{ptr}"),
             );
         } else {
-            let a = self.val(addr);
-            let _ = writeln!(
-                self.body,
-                "  {me}{index} = zext i32 {a} to i64\n  {me}{ptr} = getelementptr i8, ptr %mem, i64 {me}{index}"
-            );
+            let exact = self.val(addr);
+            return self.plain_ptr(addr, 0, &exact, [me, index, ptr]);
         }
-        format!("{me}{ptr}")
+    }
+
+    /// Whether `[start, end_incl]` lies completely inside one provably immutable PE range.
+    fn in_ro_range(&self, start: u64, end_incl: u64) -> bool {
+        if self.ro_ranges.is_empty() || end_incl < start || end_incl > u64::from(u32::MAX) {
+            return false;
+        }
+        let (s, e_incl) = (start as u32, end_incl as u32);
+        self.ro_ranges
+            .iter()
+            .any(|r| s >= r.start && e_incl < r.end)
+    }
+
+    /// Return `, !invariant.load !{}` for a non-volatile guest load whose entire access
+    /// `[addr, addr + size)` is proved to stay strictly inside a single read-only PE range.
+    pub(super) fn ro_load_tag(&self, addr: V, size: u32) -> &'static str {
+        if self.ro_ranges.is_empty() || !self.guest_volatile().is_empty() || size == 0 {
+            return "";
+        }
+        let ops = &self.r.blocks[self.bi].ops;
+        let (root, disp) = root_offset(ops, addr);
+        if root.is_const() {
+            let start = u64::from(disp as u32);
+            if self.in_ro_range(start, start + u64::from(size - 1)) {
+                return ", !invariant.load !{}";
+            }
+            return "";
+        }
+        if let Some(&(min_ea, max_start)) = self.loop_bases.const_extrema.get(&(self.bi, addr))
+            && self.in_ro_range(min_ea, max_start + u64::from(size - 1))
+        {
+            return ", !invariant.load !{}";
+        }
+        match (root.base, root.index) {
+            (Some(x), None) => {
+                let (lo, hi) = local_u32_range(ops, x);
+                let base = u64::from(disp as u32);
+                if let Some(end_incl) = base
+                    .checked_add(u64::from(hi))
+                    .and_then(|v| v.checked_add(u64::from(size - 1)))
+                    && self.in_ro_range(base + u64::from(lo), end_incl)
+                {
+                    return ", !invariant.load !{}";
+                }
+            }
+            (None, Some((x, shift))) => {
+                let (lo, hi) = local_u32_range(ops, x);
+                let base = u64::from(disp as u32);
+                let lo_s = u64::from(lo) << shift;
+                let hi_s = u64::from(hi) << shift;
+                if let Some(end_incl) = base
+                    .checked_add(hi_s)
+                    .and_then(|v| v.checked_add(u64::from(size - 1)))
+                    && self.in_ro_range(base + lo_s, end_incl)
+                {
+                    return ", !invariant.load !{}";
+                }
+            }
+            _ => {}
+        }
+        ""
+    }
+
+    /// Emit a K18-folded single-use 4-byte load directly as `float` at `{dst}`.
+    pub(super) fn emit_folded_f32(&mut self, load_idx: usize, dst: &str) {
+        let Op::Load { addr, .. } = self.r.blocks[self.bi].ops[load_idx] else {
+            unreachable!("folded f32 source must be Op::Load");
+        };
+        let saved_at = self.at;
+        self.at = load_idx;
+        let me = format!("%b{}_v{load_idx}", self.bi);
+        let p = self.guest_ptr(addr, &me, false);
+        let tag = self.frame.of(load_idx);
+        let ro = self.ro_load_tag(addr, 4);
+        self.at = saved_at;
+        self.emit_guest_load(load_idx, addr, &p, "float", 4, "", &tag, ro, dst);
+    }
+
+    /// Emit a K18-folded single-use 4-byte load directly as `i32` at `{dst}`.
+    pub(super) fn emit_folded_i32(&mut self, load_idx: usize, dst: &str) {
+        let Op::Load { addr, .. } = self.r.blocks[self.bi].ops[load_idx] else {
+            unreachable!("folded i32 source must be Op::Load");
+        };
+        let saved_at = self.at;
+        self.at = load_idx;
+        let me = format!("%b{}_v{load_idx}", self.bi);
+        let p = self.guest_ptr(addr, &me, false);
+        let tag = self.frame.of(load_idx);
+        let ro = self.ro_load_tag(addr, 4);
+        self.at = saved_at;
+        self.emit_guest_load(load_idx, addr, &p, "i32", 4, "", &tag, ro, dst);
+    }
+
+    /// Emit a K18-folded single-use 8-byte load directly as `double` at `{dst}`.
+    pub(super) fn emit_folded_f64(&mut self, spec: FoldF64, dst: &str) {
+        let saved_at = self.at;
+        match spec {
+            FoldF64::Wide { load_idx, addr } => {
+                self.at = load_idx;
+                let me = format!("%b{}_v{load_idx}", self.bi);
+                let p = self.wide_ptr(addr, &me);
+                let tag = self.frame.of(load_idx);
+                let ro = self.ro_load_tag(addr, 8);
+                self.at = saved_at;
+                self.emit_guest_load(load_idx, addr, &p, "double", 8, "", &tag, ro, dst);
+            }
+            FoldF64::Pair {
+                lo_idx,
+                addr_lo,
+                addr_hi,
+            } => {
+                self.at = lo_idx;
+                let me = format!("%b{}_v{lo_idx}", self.bi);
+                let p = self.guest_ptr(addr_lo, &me, false);
+                let tag = self.frame.of(lo_idx);
+                let ro = self.ro_load_tag(addr_lo, 8);
+                if self.addresses == Addresses::Checked {
+                    let lo_v = self.val(addr_lo);
+                    let hi_v = self.val(addr_hi);
+                    let lo_z = self.zext_i32(&lo_v, &format!("{me}fz"));
+                    let hi_f = format!("%{}", self.fresh("pf"));
+                    let _ = writeln!(self.body, "  {hi_f} = add i64 {lo_z}, 4");
+                    self.emit_addr_check(&hi_v, &hi_f, &format!("{me}p"));
+                }
+                self.at = saved_at;
+                self.emit_guest_load(lo_idx, addr_lo, &p, "double", 8, "", &tag, ro, dst);
+            }
+        }
+    }
+}
+
+/// Source of a single-use 64-bit load folded directly into a `double` consumer (K18).
+#[derive(Clone, Copy)]
+pub(super) enum FoldF64 {
+    /// `Op::Load64(addr)` + `Op::PackedLane { of, lane: 1 }`.
+    Wide { load_idx: usize, addr: V },
+    /// Adjacent 4-byte `Op::Load` pair (`addr_hi == addr_lo + 4`) under `Flat`/`Checked`.
+    Pair {
+        lo_idx: usize,
+        addr_lo: V,
+        addr_hi: V,
+    },
+}
+
+/// Same-block single-use load folding plan (K18).
+/// Sinks single-use loads next to their sole consumer ONLY across pure nontrapping ops,
+/// emitting the consumer's scalar type (`float`, `double`, `i32`) directly and preserving
+/// FP operand order, fault order, volatile/atomic count, helper, and alias boundaries.
+#[derive(Default)]
+pub(super) struct FoldPlan {
+    pub skip: HashSet<usize>,
+    pub f32_loads: HashMap<(usize, V), usize>,
+    pub f64_loads: HashMap<usize, FoldF64>,
+    pub i32_loads: HashMap<(usize, V), usize>,
+}
+
+fn is_pure_nontrapping(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Param(_)
+            | Op::Const(_)
+            | Op::Bin(..)
+            | Op::Eqz(_)
+            | Op::Popcnt(_)
+            | Op::Select(..)
+            | Op::I32ToF32(_)
+            | Op::F32ToI32(_)
+            | Op::F32ToI32Near(_)
+            | Op::F32Sqrt(_)
+            | Op::InRanges(..)
+            | Op::Packed { .. }
+            | Op::PackedLane { .. }
+    )
+}
+
+impl FoldPlan {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn analyze(
+        ops: &[Op],
+        range: std::ops::Range<usize>,
+        addresses: Addresses,
+        apart: &Apart,
+        frame: &frame::Tags,
+        zext_defs: &HashSet<V>,
+        blocked_loads: &HashSet<usize>,
+    ) -> Self {
+        let mut plan = Self::default();
+        let mut uses = vec![0u32; ops.len()];
+        let mut root_blocked = HashSet::new();
+        for op in ops {
+            inputs(op, |v| {
+                if let Some(u) = uses.get_mut(v as usize) {
+                    *u = u.saturating_add(1);
+                }
+            });
+            let addr = match *op {
+                Op::Load { addr, .. }
+                | Op::Store { addr, .. }
+                | Op::Load64(addr)
+                | Op::Store64(addr, _)
+                | Op::Load128(addr)
+                | Op::Store128(addr, _)
+                | Op::X87(
+                    X87::LoadF64(addr)
+                    | X87::StoreF64(addr)
+                    | X87::Arith(_, _, FSrc::Mem64(addr))
+                    | X87::Com(FSrc::Mem64(addr)),
+                ) => Some(addr),
+                Op::Call(ref c) => Some(c.exit.state[P_ESP as usize]),
+                _ => None,
+            };
+            if let Some(addr) = addr {
+                let (root, _) = root_offset(ops, addr);
+                if let Some(b) = root.base {
+                    root_blocked.insert(b as usize);
+                }
+                if let Some((i, _)) = root.index {
+                    root_blocked.insert(i as usize);
+                }
+            }
+        }
+        let pure_between = |from: usize, to: usize, allow: Option<usize>| -> bool {
+            if from >= to {
+                return false;
+            }
+            ((from + 1)..to).all(|k| Some(k) == allow || is_pure_nontrapping(&ops[k]))
+        };
+        let eligible_f32_or_i32 =
+            |ld: V, consumer: usize, skip: &HashSet<usize>| -> Option<usize> {
+                let li = ld as usize;
+                if !range.contains(&li)
+                    || li >= consumer
+                    || uses[li] != 1
+                    || blocked_loads.contains(&li)
+                    || root_blocked.contains(&li)
+                    || zext_defs.contains(&ld)
+                    || skip.contains(&li)
+                {
+                    return None;
+                }
+                if !matches!(ops[li], Op::Load { size: 4, .. }) {
+                    return None;
+                }
+                pure_between(li, consumer, None).then_some(li)
+            };
+        let try_f64 = |lo: V,
+                       hi: V,
+                       consumer: usize,
+                       skip: &HashSet<usize>|
+         -> Option<(FoldF64, [usize; 2])> {
+            let (li, hi_i) = (lo as usize, hi as usize);
+            if li == hi_i
+                || !range.contains(&li)
+                || !range.contains(&hi_i)
+                || li >= consumer
+                || hi_i >= consumer
+                || blocked_loads.contains(&li)
+                || blocked_loads.contains(&hi_i)
+                || root_blocked.contains(&li)
+                || root_blocked.contains(&hi_i)
+                || skip.contains(&li)
+                || skip.contains(&hi_i)
+            {
+                return None;
+            }
+            // Case 1: Op::Load64(addr) + Op::PackedLane { of: lo, lane: 1 } (valid in all modes).
+            if let (Op::Load64(addr), Op::PackedLane { of, lane: 1 }) = (&ops[li], &ops[hi_i])
+                && *of == lo
+                && uses[li] == 2
+                && uses[hi_i] == 1
+                && !zext_defs.contains(&lo)
+                && !zext_defs.contains(&hi)
+                && pure_between(li, consumer, Some(hi_i))
+            {
+                return Some((
+                    FoldF64::Wide {
+                        load_idx: li,
+                        addr: *addr,
+                    },
+                    [li, hi_i],
+                ));
+            }
+            // Case 2: Adjacent 4-byte Op::Load pair under Flat/Checked (not Wrapping or Folded,
+            // where `a0` and `a0 + 4` may straddle 4 GiB wrap or a 512 MiB fold boundary).
+            if addresses.is_flat()
+                && let (
+                    Op::Load {
+                        size: 4,
+                        signed: false,
+                        addr: a0,
+                    },
+                    Op::Load {
+                        size: 4,
+                        signed: false,
+                        addr: a4,
+                    },
+                ) = (&ops[li], &ops[hi_i])
+                && uses[li] == 1
+                && uses[hi_i] == 1
+                && !zext_defs.contains(&lo)
+                && !zext_defs.contains(&hi)
+                && frame.of(li) == frame.of(hi_i)
+            {
+                let (r0, d0) = root_offset(ops, *a0);
+                let (r4, d4) = root_offset(ops, *a4);
+                if r0 == r4
+                    && d0.checked_add(4) == Some(d4)
+                    && !apart.contains(&(r0, d0))
+                    && !apart.contains(&(r4, d4))
+                {
+                    let (first, second) = if li < hi_i { (li, hi_i) } else { (hi_i, li) };
+                    if pure_between(first, consumer, Some(second)) {
+                        return Some((
+                            FoldF64::Pair {
+                                lo_idx: li,
+                                addr_lo: *a0,
+                                addr_hi: *a4,
+                            },
+                            [li, hi_i],
+                        ));
+                    }
+                }
+            }
+            None
+        };
+
+        for c in range.clone() {
+            match ops[c] {
+                Op::Bin(
+                    Bin::FAdd
+                    | Bin::FSub
+                    | Bin::FMul
+                    | Bin::FDiv
+                    | Bin::FEq
+                    | Bin::FLt
+                    | Bin::FLe
+                    | Bin::FUno,
+                    x,
+                    y,
+                ) => {
+                    // Prefer RHS (memory-capable side) without swapping FP operand order.
+                    if let Some(li) = eligible_f32_or_i32(y, c, &plan.skip) {
+                        plan.skip.insert(li);
+                        plan.f32_loads.insert((c, y), li);
+                    } else if let Some(li) = eligible_f32_or_i32(x, c, &plan.skip) {
+                        plan.skip.insert(li);
+                        plan.f32_loads.insert((c, x), li);
+                    }
+                }
+                Op::X87(
+                    X87::PushF32(v) | X87::Arith(_, _, FSrc::F32(v)) | X87::Com(FSrc::F32(v)),
+                )
+                | Op::Sd(
+                    Sd::Arith(_, _, SdSrc::F32(v))
+                    | Sd::ArithHi(_, _, SdSrc::F32(v))
+                    | Sd::Cmp(_, SdSrc::F32(v))
+                    | Sd::ToI32(SdSrc::F32(v), _)
+                    | Sd::ToF32(SdSrc::F32(v)),
+                )
+                | Op::F32ToI32(v)
+                | Op::F32ToI32Near(v)
+                | Op::F32Sqrt(v) => {
+                    if let Some(li) = eligible_f32_or_i32(v, c, &plan.skip) {
+                        plan.skip.insert(li);
+                        plan.f32_loads.insert((c, v), li);
+                    }
+                }
+                Op::Sd(
+                    Sd::Arith(_, _, SdSrc::Mem(lo, hi))
+                    | Sd::ArithHi(_, _, SdSrc::Mem(lo, hi))
+                    | Sd::Cmp(_, SdSrc::Mem(lo, hi))
+                    | Sd::ToI32(SdSrc::Mem(lo, hi), _)
+                    | Sd::ToF32(SdSrc::Mem(lo, hi)),
+                )
+                | Op::X87(
+                    X87::PushF64(lo, hi)
+                    | X87::Arith(_, _, FSrc::F64(lo, hi))
+                    | X87::Com(FSrc::F64(lo, hi)),
+                ) => {
+                    if let Some((spec, [a, b])) = try_f64(lo, hi, c, &plan.skip) {
+                        plan.skip.insert(a);
+                        plan.skip.insert(b);
+                        plan.f64_loads.insert(c, spec);
+                    }
+                }
+                Op::Bin(
+                    Bin::Add
+                    | Bin::Sub
+                    | Bin::And
+                    | Bin::Or
+                    | Bin::Xor
+                    | Bin::Mul
+                    | Bin::Eq
+                    | Bin::Ne
+                    | Bin::LtU
+                    | Bin::LtS
+                    | Bin::LeU
+                    | Bin::LeS
+                    | Bin::GtU
+                    | Bin::GtS
+                    | Bin::GeU
+                    | Bin::GeS,
+                    x,
+                    y,
+                ) => {
+                    if let Some(li) = eligible_f32_or_i32(y, c, &plan.skip) {
+                        plan.skip.insert(li);
+                        plan.i32_loads.insert((c, y), li);
+                    } else if let Some(li) = eligible_f32_or_i32(x, c, &plan.skip) {
+                        plan.skip.insert(li);
+                        plan.i32_loads.insert((c, x), li);
+                    }
+                }
+                Op::Eqz(v) => {
+                    if let Some(li) = eligible_f32_or_i32(v, c, &plan.skip) {
+                        plan.skip.insert(li);
+                        plan.i32_loads.insert((c, v), li);
+                    }
+                }
+                _ => {}
+            }
+        }
+        plan
     }
 }

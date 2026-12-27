@@ -1,7 +1,7 @@
 //! A HeapCreate heap that grew by a segment and gave it back places its blocks where one that
 //! never grew does; a segment whose free range the list can't find is not given back.
 
-use super::{FreeNode, Heap, LARGE_BLOCK};
+use super::{Core, FreeNode, LARGE_BLOCK};
 use crate::test_util::in_own_process;
 use runtime::Memory;
 
@@ -21,7 +21,7 @@ fn a_released_segment_leaves_no_trace() {
             let run = |grow: bool| {
                 let mut mem = Memory::leak_new(0x40_0000);
                 mem.null_page = false;
-                let h = Heap::created("test", BASE, 0x10_0000, 0x484, true, 4);
+                let h = Core::created("test", BASE, 0x10_0000, 0x484, true, 4);
                 let a = h.alloc(&mut mem, 0x40);
                 let b = h.alloc(&mut mem, LARGE_BLOCK);
                 let c = h.alloc(&mut mem, 0x9000);
@@ -61,7 +61,7 @@ fn a_segment_whose_range_is_hidden_stays() {
             crate::kernel32::mappings().alloc("first segment".into(), 0x12_0000);
             let mut mem = Memory::leak_new(0x40_0000);
             mem.null_page = false;
-            let h = Heap::created("test", BASE, 0x10_0000, 0x484, true, 4);
+            let h = Core::created("test", BASE, 0x10_0000, 0x484, true, 4);
             // Blocks too large for the bins, until one lands in a second segment.
             let mut blocks = Vec::new();
             while h.segments.borrow().len() < 2 {
@@ -75,7 +75,7 @@ fn a_segment_whose_range_is_hidden_stays() {
             // empty one).
             assert!(h.free_live(&mut mem, last));
             assert_eq!(h.segments.borrow().len(), 2);
-            let Some(all) = h.segments.borrow().get(1).map(Heap::segment_blocks) else {
+            let Some(all) = h.segments.borrow().get(1).map(Core::segment_blocks) else {
                 panic!("the second segment");
             };
             {

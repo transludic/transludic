@@ -108,7 +108,11 @@ fn pixels_and_refusals() {
             0xffff_ffff
         );
 
-        assert!(gdi32::Rectangle(ctx, dc, 0, 0, 2, 2));
+        // Rectangle rasterizes border + fill into bitmap DCs and returns FALSE on unknown DCs.
+        assert!(gdi32::Rectangle(ctx, dc, 0, 0, 3, 3));
+        assert_eq!(gdi32::GetPixel(ctx, dc, 0, 0), 0);
+        assert_eq!(gdi32::GetPixel(ctx, dc, 1, 1), 0x00ff_ffff);
+        assert_eq!(gdi32::GetPixel(ctx, dc, 2, 1), 0);
         assert!(!gdi32::Rectangle(
             ctx,
             gdi32::HDC::from_raw(0x7777),
@@ -117,13 +121,6 @@ fn pixels_and_refusals() {
             2,
             2
         ));
-        let faked = crate::faked::snapshot();
-        for what in ["Rectangle:"] {
-            assert!(
-                faked.iter().any(|(_, _, w, _)| w.starts_with(what)),
-                "{what} not logged"
-            );
-        }
     });
 }
 

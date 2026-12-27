@@ -1,0 +1,12 @@
+# win32/winapi/src/advapi32/crypt.rs: provenance registry entry (schema: deusex-web plans/PROVENANCE.md section 3)
+path = "win32/winapi/src/advapi32/crypt.rs"
+class = "wine-port"
+scope = "partial"
+functions = ["acquire_context"]
+licence = "LGPL-2.1-or-later"
+upstream = ["wine-12.0-rc1 dlls/advapi32/crypt.c CryptAcquireContextW", "wine-12.0-rc1 dlls/rsaenh/rsaenh.c CPAcquireContext"]
+introduced_by = []
+found_by = "review"
+status = "tainted"
+replaced_by = {}
+note = "acquire_context follow Wine (labelled, ticket 3398); the rest of the file is wine-informed or its own; acquire_context labelled as following Wine (ticket 3398)"

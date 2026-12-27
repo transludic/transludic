@@ -125,6 +125,26 @@ fn get_overlapped_result_waits_without_event() {
     );
 }
 
+/// As above, the other thread held between taking the request off the directory and writing its
+/// result: the wait isn't over before the result is there.
+#[test]
+fn get_overlapped_result_waits_for_a_result_being_written() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::get_overlapped_result_waits_for_a_result_being_written"
+        ),
+        || {
+            *super::dirchanges::BEFORE_FINISH.lock().unwrap() = Some(|| {
+                crate::gil::blocking(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                })
+            });
+            gor_waits(false, "winapi-k32r1-gorlate");
+        },
+    );
+}
+
 /// A buffer too small for the changes: Internal STATUS_NOTIFY_ENUM_DIR, InternalHigh 0 (change.c
 /// 545-574); GetOverlappedResult is FALSE with RtlNtStatusToDosError's ERROR_NOTIFY_ENUM_DIR
 /// (kernelbase GetOverlappedResultEx; ntdll/error.h 0x10c). A completion port associated with

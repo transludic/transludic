@@ -372,5 +372,8 @@ pub(crate) fn create_instance(
 }
 
 #[cfg(test)]
+#[path = "ole32_apartment_race_tests.rs"]
+mod ole32_apartment_race_tests;
+#[cfg(test)]
 #[path = "ole32_regclass_tests.rs"]
 mod ole32_regclass_tests;

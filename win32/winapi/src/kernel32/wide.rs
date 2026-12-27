@@ -198,6 +198,16 @@ pub(crate) fn delete_file(name: &str) -> std::io::Result<std::path::PathBuf> {
             "kernel32",
             "DeleteFile of a file an open handle doesn't share FILE_SHARE_DELETE with: deleted (Windows: ERROR_SHARING_VIOLATION)"
         );
+    } else if super::share::is_open(name) {
+        // Windows keeps the name until the last handle closes, and refuses to open it (Wine:
+        // dlls/ntdll/tests/file.c 3303-3334 test_file_disposition_information, todo_wine there:
+        // Wine 12 keeps the name too, but opens the old file by it); the host frees the name at
+        // once (issue 3071).
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "DeleteFile of a file that is still open: its name is free at once (Windows: ERROR_ACCESS_DENIED until the last handle closes)"
+        );
     }
     // A file THESEUS_OVERLAY supplies: the shared overlay is left as it is; a real copy under
     // it goes, and the path is whited out (whiteout.rs, issue 1091).
@@ -386,6 +396,17 @@ pub(crate) fn move_guest(
         if read_only_attr(&dst_seen) != 0 || read_only_attr(&dst.real) != 0 {
             return Err(MoveError::ReadOnly);
         }
+        // Windows refuses to replace a file that is open (Wine: dlls/ntdll/tests/file.c
+        // test_file_rename_information, "Replace = TRUE, target file opened":
+        // STATUS_ACCESS_DENIED); the host replaces it, and its handles keep the old file
+        // (issue 3071).
+        if super::share::is_open(to) {
+            crate::faked::faked!(
+                kind: "differs",
+                "kernel32",
+                "MoveFileEx(MOVEFILE_REPLACE_EXISTING) over a file that is open: replaced (Windows: ERROR_ACCESS_DENIED)"
+            );
+        }
         remove_if_there(&dst.real).map_err(MoveError::Io)?;
     }
     let src_seen = match src.overlay {
@@ -480,7 +501,7 @@ pub fn SetFileAttributesW(ctx: &mut Context, lpFileName: Ptr<u16>, dwFileAttribu
 
 // Wine: dlls/kernelbase/file.c CreateFileW (the attributes on a created file; a read-only file
 // refuses write access: ERROR_ACCESS_DENIED)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateFileW(
     ctx: &mut Context,
     lpFileName: Ptr<u16>,
@@ -508,9 +529,9 @@ pub fn CreateFileW(
 }
 
 // Wine: dlls/kernelbase/file.c GetFileSize
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetFileSize(ctx: &mut Context, hFile: crate::HANDLE, lpFileSizeHigh: Ptr<u32>) -> u32 {
-    let mut kernel32 = lock();
+    let kernel32 = super::lock_io(hFile.to_raw());
     if matches!(kernel32.objects.get(hFile), Some(Object::Nul(_))) {
         drop(kernel32);
         if lpFileSizeHigh.addr != 0 {
@@ -518,14 +539,16 @@ pub fn GetFileSize(ctx: &mut Context, hFile: crate::HANDLE, lpFileSizeHigh: Ptr<
         }
         return 0;
     }
-    let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
+    let Some(Object::File(file)) = kernel32.objects.get(hFile) else {
         log::warn!("GetFileSize({hFile:?}): unknown handle");
         return 0xffff_ffff;
     };
-    let pos = file.stream_position().unwrap_or(0);
-    let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
-    let _ = file.seek(SeekFrom::Start(pos));
+    let file = file.clone();
+    let waiting = super::file::start_io_wait(hFile.to_raw());
     drop(kernel32);
+    let len = super::file::host_io(|| file.size());
+    drop(waiting);
+    super::file::finish_nolock_io();
     if lpFileSizeHigh.addr != 0 {
         ctx.memory
             .write::<u32>(lpFileSizeHigh.addr, (len >> 32) as u32);
@@ -1316,12 +1339,16 @@ fn write_system_time(ctx: &mut Context, p: Ptr<u16>, local: bool) {
     }
 }
 
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): host wall clock written to caller buffer.
+// Wine: dlls/kernelbase/file.c GetLocalTime
+#[win32_derive::dllexport(nolock)]
 pub fn GetLocalTime(ctx: &mut Context, lpSystemTime: Ptr<u16>) {
     write_system_time(ctx, lpSystemTime, true);
 }
 
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): host wall clock written to caller buffer.
+// Wine: dlls/kernelbase/file.c GetSystemTime
+#[win32_derive::dllexport(nolock)]
 pub fn GetSystemTime(ctx: &mut Context, lpSystemTime: Ptr<u16>) {
     write_system_time(ctx, lpSystemTime, false);
 }

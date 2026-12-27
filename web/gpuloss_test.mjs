@@ -20,6 +20,7 @@ const ts = async (name, fix = (c) => c) => {
 await ts("gpuloss");
 await ts("runningtime"); // gpuloss.ts: the page's running time (RunningTime, afterRunning)
 await ts("webgl");
+await ts("gamma"); // webgl.ts: the present through a gamma ramp (gamma.ts)
 writeFileSync(join(dir, "screen.js"), "export function setGameSize() {}\n");
 await ts("gljournal");
 await ts("envname"); // webgl.ts: ?env. flags (envname.ts)

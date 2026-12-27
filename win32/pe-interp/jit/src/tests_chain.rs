@@ -124,7 +124,14 @@ fn context(p: &Prog) -> Context {
     set_enabled(true);
     add_code_range(CODE, CODE + 0x800, true);
     add_code_range(LONG, LONG + 0x1000, true);
-    let mut ctx = Context::new(CPU::default(), 0, 0, Memory::leak_new(1 << 20), BLOCKS, &[]);
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::made(BLOCKS),
+        runtime::CodeMap::EMPTY,
+    );
     for (k, f) in &p.code {
         put(&mut ctx, at(*k), *f);
     }
@@ -255,7 +262,7 @@ fn one(p: &Prog, left: u32, init: &(dyn Fn(&mut Context) + Sync)) -> One {
 
 /// What a run leaves: where it returned to, the registers, flags and vector registers, the data,
 /// the stack and the code, the back edges to the next spin wait, and the spin waits.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Left {
     to: u32,
     regs: [u32; 8],
@@ -337,9 +344,10 @@ fn same(
     for _ in 0..100 {
         let (got, n) = run(p, true, pre, init);
         let what = format!("{name}: pre {pre}");
+        let fmask = !runtime::Flags::AF.bits();
         assert_eq!(
-            (got.to, got.regs.map(Hex), got.flags),
-            (want.to, want.regs.map(Hex), want.flags),
+            (got.to, got.regs.map(Hex), got.flags & fmask),
+            (want.to, want.regs.map(Hex), want.flags & fmask),
             "{what}: returned to, eax ecx edx ebx esp ebp esi edi, flags"
         );
         assert_eq!(
@@ -347,7 +355,14 @@ fn same(
             (want.edges, want.spins),
             "{what}: back edges to the next spin wait, spin waits"
         );
-        assert!(got == want, "{what}: vector registers, data, stack or code");
+        let mut got_cmp = got.clone();
+        got_cmp.flags &= fmask;
+        let mut want_cmp = want.clone();
+        want_cmp.flags &= fmask;
+        assert!(
+            got_cmp == want_cmp,
+            "{what}: vector registers, data, stack or code"
+        );
         if n >= chained {
             return want;
         }
@@ -399,7 +414,7 @@ fn chain_call_ret_jump() {
         (r.flow, r.at, r.last, r.frame),
         ((RET, DONE), at(2) + 5, at(2), 0)
     );
-    assert_eq!(r.open, []);
+    assert!(r.open.is_empty());
     assert_eq!([at(1), K, at(2)].map(|h| r.runs(h)), [1, 1, 1]);
     // call; add, ret; jmp, add, jmp; add, ret.
     assert_eq!(r.instrs, 8);

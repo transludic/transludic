@@ -242,8 +242,8 @@ pub(crate) fn note(name: &'static str) {
 
 /// A new COM object of interface `methods` (one of this module's), or None when the program's
 /// layout has no "dynamic d3dim" (logged as a faked class by try_new_object).
-pub(crate) fn new_iface(ctx: &mut Context, vtable: &mut u32, methods: &[&str]) -> Option<u32> {
-    crate::com::try_new_object(ctx, DLL, vtable, methods).ok()
+pub(crate) fn new_iface(ctx: &mut Context, vtable: *mut u32, methods: &[&str]) -> Option<u32> {
+    crate::com::try_new_object_ptr(ctx, DLL, vtable, methods).ok()
 }
 
 // ---- Objects ----
@@ -429,7 +429,12 @@ pub struct State {
 static STATE: std::sync::Mutex<Option<State>> = std::sync::Mutex::new(None);
 
 pub fn lock() -> LockedState<State> {
-    LockedState::from_or_init(&STATE, Default::default)
+    LockedState::from_or_init_ranked(
+        &STATE,
+        crate::gil::lock_audit::D3DIM,
+        "d3dim::STATE",
+        Default::default,
+    )
 }
 
 pub(crate) fn obj(this: u32) -> Option<Obj> {

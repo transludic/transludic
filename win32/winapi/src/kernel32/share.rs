@@ -11,7 +11,8 @@
 //!
 //! Not enforced: DeleteFile of a file open without FILE_SHARE_DELETE (Windows:
 //! ERROR_SHARING_VIOLATION; logged with faked!, wide.rs delete_file), MoveFile of one (faked!,
-//! wide.rs move_file), file mappings (faked!, vista.rs create_file_mapping), opens that don't go
+//! wide.rs move_file), a deleted file's name staying taken until its last handle closes (faked!,
+//! delete_file), a replacing MoveFileEx over an open file (faked!, move_guest), file mappings (faked!, vista.rs create_file_mapping), opens that don't go
 //! through CreateFileA/W (msvcrt's _sopen opens host files itself, faked!
 //! there), and other processes.
 
@@ -135,6 +136,16 @@ pub(crate) fn forget(handle: u32) {
 /// Whether a live handle open on guest file `name` doesn't share FILE_SHARE_DELETE (a delete or rename
 /// Windows refuses).
 pub(super) fn delete_unshared(name: &str) -> bool {
+    held(name, |o| o.share & FILE_SHARE_DELETE == 0)
+}
+
+/// Whether a live handle is open on guest file `name`.
+pub(super) fn is_open(name: &str) -> bool {
+    held(name, |_| true)
+}
+
+/// Whether a live handle open on guest file `name` is one `which` picks.
+fn held(name: &str, which: impl Fn(&Open) -> bool) -> bool {
     let holders: Vec<u32> = {
         let opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
         if opens.is_empty() {
@@ -143,7 +154,7 @@ pub(super) fn delete_unshared(name: &str) -> bool {
         let key = key(name);
         opens
             .iter()
-            .filter(|o| o.key == key && o.share & FILE_SHARE_DELETE == 0)
+            .filter(|o| o.key == key && which(o))
             .map(|o| o.handle)
             .collect()
     };
@@ -166,4 +177,100 @@ pub(super) fn key_for(handle: u32) -> Option<String> {
 pub(super) fn recorded(handle: u32) -> bool {
     let opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
     !opens.is_empty() && opens.iter().any(|o| o.handle == handle)
+}
+
+/// From the share check through publication (or rollback), a second CreateFile of this
+/// name must wait. Otherwise two exclusive opens could both pass, or a denied open could
+/// truncate the file. Only the name is reserved across a host call, never a mutex guard.
+pub(super) struct Opening(String);
+
+struct OpeningTable {
+    names: Mutex<Vec<(String, bool)>>,
+    cv: std::sync::Condvar,
+}
+
+static OPENING: OpeningTable = OpeningTable {
+    names: Mutex::new(Vec::new()),
+    cv: std::sync::Condvar::new(),
+};
+
+#[cfg(test)]
+pub(super) fn test_key(name: &str) -> String {
+    key(name)
+}
+
+#[cfg(test)]
+pub(super) static TEST_WAIT_OPEN_HOOK: std::sync::Mutex<Option<Box<dyn FnMut() + Send>>> =
+    std::sync::Mutex::new(None);
+
+pub(super) fn wait_open_clear(k: &str) {
+    let mut pending = OPENING.names.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let mut found = false;
+        for (n, waiting) in pending.iter_mut() {
+            if n == k {
+                *waiting = true;
+                found = true;
+            }
+        }
+        if !found {
+            break;
+        }
+        #[cfg(test)]
+        if let Some(cb) = TEST_WAIT_OPEN_HOOK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            cb();
+        }
+        pending = OPENING.cv.wait(pending).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+pub(super) fn begin_open(name: &str) -> Option<Opening> {
+    if !crate::gil::parallel() || !crate::gil::threaded() {
+        return None;
+    }
+    loop {
+        // Re-resolve after any wait, e.g. for a case-insensitive match just created.
+        let k = key(name);
+        let busy = {
+            let mut pending = OPENING.names.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, waiting)) = pending.iter_mut().find(|(n, _)| *n == k) {
+                *waiting = true;
+                true
+            } else {
+                pending.push((k.clone(), false));
+                false
+            }
+        };
+        if !busy {
+            return Some(Opening(k));
+        }
+        if crate::gil::holding_gil() {
+            crate::gil::blocking(|| wait_open_clear(&k));
+        } else {
+            wait_open_clear(&k);
+        }
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        let mut pending = OPENING.names.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wake = false;
+        pending.retain(|(k, waiting)| {
+            if *k == self.0 {
+                wake = *waiting;
+                false
+            } else {
+                true
+            }
+        });
+        drop(pending);
+        if wake {
+            OPENING.cv.notify_all();
+        }
+    }
 }

@@ -1,3 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// stg_open_storage_ex follows Wine's dlls/ole32/storage32.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/ole32/storage32.c:
+//   Copyright 1999 Francis Beaudet
+//   Copyright 1999 Sylvain St-Germain
+//   Copyright 1999 Thuy Nguyen
+//   Copyright 2005 Mike McCormack
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (behaviour and error codes from Wine's dlls/ole32/storage32.c and dlls/ole32/stg_stream.c; own structure; the file format is ole32_cfb.rs, written from [MS-CFB])
 //! Structured storage: the IStorage, IStream and IEnumSTATSTG objects of StgCreateDocfile,
 //! StgOpenStorage and their ILockBytes forms (the exports are in ole32.rs), over the compound
@@ -532,10 +543,10 @@ fn touch(s: &mut State, doc: u32) {
 // ---- making objects ----
 
 fn new_storage_obj(ctx: &mut Context, st: Stg) -> Result<u32, u32> {
-    let obj = com::try_new_object(
+    let obj = com::try_new_object_ptr(
         ctx,
         super::DLL,
-        unsafe { &mut *std::ptr::addr_of_mut!(IStorage::VTABLE) },
+        std::ptr::addr_of_mut!(IStorage::VTABLE),
         IStorage::EXPORTS,
     )?;
     state(|s| s.stgs.insert(obj, st));
@@ -543,10 +554,10 @@ fn new_storage_obj(ctx: &mut Context, st: Stg) -> Result<u32, u32> {
 }
 
 fn new_stream_obj(ctx: &mut Context, st: Stm) -> Result<u32, u32> {
-    let obj = com::try_new_object(
+    let obj = com::try_new_object_ptr(
         ctx,
         super::DLL,
-        unsafe { &mut *std::ptr::addr_of_mut!(StgStream::VTABLE) },
+        std::ptr::addr_of_mut!(StgStream::VTABLE),
         StgStream::EXPORTS,
     )?;
     state(|s| s.stms.insert(obj, st));
@@ -554,10 +565,10 @@ fn new_stream_obj(ctx: &mut Context, st: Stm) -> Result<u32, u32> {
 }
 
 fn new_enum_obj(ctx: &mut Context, en: Enm) -> Result<u32, u32> {
-    let obj = com::try_new_object(
+    let obj = com::try_new_object_ptr(
         ctx,
         super::DLL,
-        unsafe { &mut *std::ptr::addr_of_mut!(IEnumSTATSTG::VTABLE) },
+        std::ptr::addr_of_mut!(IEnumSTATSTG::VTABLE),
         IEnumSTATSTG::EXPORTS,
     )?;
     state(|s| s.enms.insert(obj, en));
@@ -679,7 +690,7 @@ fn open_root(
 fn opted_in() -> bool {
     com::can_make(
         super::DLL,
-        unsafe { *std::ptr::addr_of!(IStorage::VTABLE) },
+        com::load_vtable(std::ptr::addr_of!(IStorage::VTABLE)),
         IStorage::EXPORTS,
     )
 }
@@ -820,6 +831,121 @@ pub fn stg_create_docfile(
         delete: mode & STGM_DELETEONRELEASE != 0,
     };
     open_root(ctx, backing, Compound::new(), mode, true, ppstgOpen)
+}
+
+/// StgCreateStorageEx: creates a compound-file storage (`STGFMT_STORAGE` or `STGFMT_DOCFILE`),
+/// validating `stgfmt`, `grfAttrs`, `pStgOptions->ulSectorSize` (512 or 4096), `reserved`, and
+/// `riid` (`IID_IStorage` or `IID_IUnknown`), then delegating to `stg_create_docfile`.
+// provenance: wine-informed dlls/ole32/storage32.c StgCreateStorageEx, create_storagefile
+// Wine: dlls/ole32/storage32.c StgCreateStorageEx
+#[allow(clippy::too_many_arguments)]
+pub fn stg_create_storage_ex(
+    ctx: &mut Context,
+    pwcsName: u32,
+    grfMode: u32,
+    stgfmt: u32,
+    grfAttrs: u32,
+    pStgOptions: u32,
+    reserved: u32,
+    riid: u32,
+    ppObjectOpen: u32,
+) -> u32 {
+    const STGFMT_STORAGE: u32 = 0;
+    const STGFMT_DOCFILE: u32 = 5;
+
+    if (stgfmt != STGFMT_STORAGE && stgfmt != STGFMT_DOCFILE) || grfAttrs != 0 {
+        return STG_E_INVALIDPARAMETER;
+    }
+    if ppObjectOpen == 0 {
+        return STG_E_INVALIDPOINTER;
+    }
+    if reserved != 0 {
+        return STG_E_INVALIDPARAMETER;
+    }
+    if pStgOptions != 0 {
+        let sector_size = pStgOptions
+            .checked_add(4)
+            .and_then(|addr| crate::guest::user_bytes(&ctx.memory, addr, 4))
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(u32::from_le_bytes);
+        match sector_size {
+            Some(512) => {}
+            Some(4096) => {
+                crate::faked::faked!(
+                    "ole32",
+                    "StgCreateStorageEx: ulSectorSize=4096 accepted but v3 512-byte sectors are used"
+                );
+            }
+            _ => return STG_E_INVALIDPARAMETER,
+        }
+    }
+    if riid == 0 {
+        return STG_E_INVALIDPOINTER;
+    }
+    let Some(iid) = iid_at(ctx, riid) else {
+        return STG_E_INVALIDPOINTER;
+    };
+    if iid != IID_ISTORAGE && iid != IID_IUNKNOWN {
+        crate::faked::qi_refused(&ctx.memory, "ole32", "StgCreateStorageEx", riid);
+        put32(ctx, ppObjectOpen, 0);
+        return E_NOINTERFACE;
+    }
+    stg_create_docfile(ctx, pwcsName, grfMode, 0, ppObjectOpen)
+}
+
+/// StgOpenStorageEx: opens an existing compound-file storage (`STGFMT_STORAGE`, `STGFMT_DOCFILE`,
+/// or `STGFMT_ANY`), validating `stgfmt`, `grfAttrs`, `reserved`, and `riid`, then delegating to
+/// `stg_open_storage`.
+// provenance: wine-port dlls/ole32/storage32.c StgOpenStorageEx (LGPL-2.1-or-later)
+// Wine: dlls/ole32/storage32.c StgOpenStorageEx
+#[allow(clippy::too_many_arguments)]
+pub fn stg_open_storage_ex(
+    ctx: &mut Context,
+    pwcsName: u32,
+    grfMode: u32,
+    stgfmt: u32,
+    grfAttrs: u32,
+    _pStgOptions: u32,
+    reserved: u32,
+    riid: u32,
+    ppObjectOpen: u32,
+) -> u32 {
+    const STGFMT_STORAGE: u32 = 0;
+    const STGFMT_FILE: u32 = 3;
+    const STGFMT_ANY: u32 = 4;
+    const STGFMT_DOCFILE: u32 = 5;
+    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+
+    if stgfmt != STGFMT_DOCFILE && grfAttrs != 0 {
+        return STG_E_INVALIDPARAMETER;
+    }
+    match stgfmt {
+        STGFMT_STORAGE | STGFMT_ANY => {}
+        STGFMT_DOCFILE => {
+            if grfAttrs != 0 && grfAttrs != FILE_FLAG_NO_BUFFERING {
+                return STG_E_INVALIDPARAMETER;
+            }
+        }
+        STGFMT_FILE | _ => return STG_E_INVALIDPARAMETER,
+    }
+    if ppObjectOpen == 0 {
+        return STG_E_INVALIDPOINTER;
+    }
+    if reserved != 0 {
+        return STG_E_INVALIDPARAMETER;
+    }
+    if riid == 0 {
+        return STG_E_INVALIDPOINTER;
+    }
+    let Some(iid) = iid_at(ctx, riid) else {
+        return STG_E_INVALIDPOINTER;
+    };
+    if iid != IID_ISTORAGE && iid != IID_IUNKNOWN {
+        crate::faked::qi_refused(&ctx.memory, "ole32", "StgOpenStorageEx", riid);
+        put32(ctx, ppObjectOpen, 0);
+        return E_NOINTERFACE;
+    }
+    stg_open_storage(ctx, pwcsName, 0, grfMode, 0, 0, ppObjectOpen)
 }
 
 // Wine: dlls/ole32/storage32.c StgOpenStorage (pstgPriority: its file name; NULL name
@@ -2786,3 +2912,7 @@ pub mod IEnumSTATSTG {
 #[cfg(test)]
 #[path = "storage_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests_storage_ex.rs"]
+mod tests_storage_ex;

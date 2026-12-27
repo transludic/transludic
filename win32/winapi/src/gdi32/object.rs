@@ -1,4 +1,11 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
+// select_object follows Wine's dlls/win32u/bitmap.c; the rest is this project's.
+// See NOTICE and doc/LICENSING.md.
+// Wine 12.0-rc1 dlls/win32u/bitmap.c:
+//   Copyright 1993 Alexandre Julliard
+// The parts derived from Wine (marked `provenance:` beside them) are under the GNU Lesser
+// General Public License, version 2.1 or (at your option) any later version, as Wine is
+// (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // default_palette, get_object_bitmaps_as_wine restate Wine's test data (found by the provenance
 // review, issue 628 follow-up); the rest is this project's.
 // Wine 12.0-rc1 dlls/gdi32/objects.c:
@@ -21,9 +28,9 @@ pub struct Brush(pub COLORREF);
 pub struct Pen(pub COLORREF);
 
 // Wine: dlls/gdi32/objects.c CreatePen (a style outside PS_SOLID..PS_INSIDEFRAME is PS_SOLID),
-// dlls/win32u/pen.c NtGdiCreatePen (PS_NULL is the stock NULL_PEN). Any style and width make a
-// pen; LineTo draws every pen solid and one pixel wide (faked below).
-#[win32_derive::dllexport]
+// dlls/win32u/pen.c NtGdiCreatePen (PS_NULL is the stock NULL_PEN). stroke.rs draws the styles
+// and widths.
+#[win32_derive::dllexport(nolock)]
 pub fn CreatePen(
     _ctx: &mut Context,
     iStyle: u32, /* PEN_STYLE */
@@ -39,13 +46,6 @@ pub fn CreatePen(
     };
     if style == PS_NULL {
         return GetStockObject(_ctx, Ok(GetStockObjectArg::NULL_PEN));
-    }
-    if style != 0 || cWidth.unsigned_abs() > 1 {
-        crate::faked::faked!(
-            kind: "flag",
-            "gdi32",
-            "CreatePen style other than PS_SOLID, or wider than 1: drawn solid, 1 pixel wide"
-        );
     }
     // Its LOGPEN as Wine's create_pen keeps it (pen.rs).
     gdi32::create_pen(style, cWidth, color)
@@ -208,13 +208,13 @@ fn get_object(ctx: &mut Context, handle: HGDIOBJ, count: u32, out: u32, ansi: bo
 }
 
 // Wine: dlls/gdi32/objects.c GetObjectA (as GetObjectW but for fonts' LOGFONTA)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetObjectA(ctx: &mut Context, handle: HGDIOBJ, c: i32, pv: u32) -> u32 {
     get_object(ctx, handle, c.max(0) as u32, pv, true)
 }
 
 // Wine: dlls/gdi32/objects.c GetObjectW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetObjectW(ctx: &mut Context, handle: HGDIOBJ, c: i32, pv: u32) -> u32 {
     get_object(ctx, handle, c.max(0) as u32, pv, false)
 }
@@ -288,30 +288,32 @@ fn take_heap_pixels(h: HGDIOBJ) -> Option<u32> {
     found
 }
 
+/// Creates the stock 1x1 monochrome default bitmap (Wine's STOCK_LAST + 1, DEFAULT_BITMAP)
+/// during gdi32 State initialization so every memory DC and 0-size bitmap call shares it.
+pub(crate) fn init_default_bitmap(objects: &mut crate::handle::Handles<Object>) -> HBITMAP {
+    let bitmap = Bitmap {
+        width: 1,
+        height: 1,
+        is_bottom_up: false,
+        bit_count: 1,
+        palette: Box::new([COLORREF::default()]),
+        pixels: 0,
+        bgrx: false,
+        masks: crate::bitmap_format::MASKS_555,
+        bitfields: false,
+        dib: false,
+        foreign_bits: false,
+        pitch: None,
+    };
+    let h = objects.add(Object::Bitmap(Arc::new(bitmap)));
+    stock().insert(h.to_raw());
+    h
+}
+
 /// The default bitmap (Wine's stock object STOCK_LAST + 1, DEFAULT_BITMAP: 1x1 monochrome),
 /// one handle, a stock object.
 pub(crate) fn default_bitmap() -> HGDIOBJ {
-    static DEFAULT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let raw = *DEFAULT.get_or_init(|| {
-        let bitmap = Bitmap {
-            width: 1,
-            height: 1,
-            is_bottom_up: false,
-            bit_count: 1,
-            palette: Box::new([COLORREF::default()]),
-            pixels: 0,
-            bgrx: false,
-            masks: crate::bitmap_format::MASKS_555,
-            bitfields: false,
-            dib: false,
-            foreign_bits: false,
-            pitch: None,
-        };
-        let h = gdi32::lock().new_bitmap_handle(bitmap).0;
-        stock().insert(h.to_raw());
-        h.to_raw()
-    });
-    HGDIOBJ::from_raw(raw)
+    gdi32::lock().default_bitmap
 }
 
 /// Wine: dlls/win32u/gdiobj.c NtGdiDeleteObjectApp: an unknown handle is FALSE (no last error);
@@ -321,7 +323,7 @@ pub(crate) fn default_bitmap() -> HGDIOBJ {
 /// Wine's client-side metafile DC takes no selcount; HMETAFILE/HENHMETAFILE answer TRUE and stay;
 /// a DIB section's bits are released (dib.c dib_DeleteObject's NtFreeVirtualMemory). A DC handle
 /// is deleted as DeleteDC deletes it.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
     if ho.is_null() {
         return false;
@@ -368,25 +370,29 @@ pub fn DeleteObject(ctx: &mut Context, ho: HGDIOBJ) -> bool {
     // keeps its pixels; a DIB section's are released (Wine: dlls/win32u/dib.c DIB_DeleteObject).
     gdi32::forget_logbrush(ho);
     gdi32::forget_logpen(ho);
+    gdi32::forget_pen_pattern(ho);
     let dib_bits = match state.objects.remove(ho) {
         Some(Object::Bitmap(b)) if b.dib && !b.foreign_bits && b.pixels != 0 => Some(b.pixels),
         _ => None,
     };
+    let heap_bits = take_heap_pixels(ho);
+    let mut to_free = state.take_unpinned_retired();
+    if let Some(bits) = dib_bits
+        && state.retire_pixels(bits, gdi32::RetiredPixels::VirtualAlloc)
+    {
+        to_free.push((bits, gdi32::RetiredPixels::VirtualAlloc));
+    }
+    if let Some(block) = heap_bits
+        && state.retire_pixels(block, gdi32::RetiredPixels::ProcessHeap)
+    {
+        to_free.push((block, gdi32::RetiredPixels::ProcessHeap));
+    }
     drop(state);
-    if let Some(bits) = dib_bits {
-        const MEM_RELEASE: u32 = 0x8000;
-        crate::kernel32::VirtualFree(ctx, crate::Ptr::new(bits), 0, MEM_RELEASE);
-    }
-    // A device bitmap's pixels (Wine: dlls/win32u/bitmap.c BITMAP_DeleteObject frees bmBits).
-    if let Some(block) = take_heap_pixels(ho) {
-        crate::kernel32::lock()
-            .process_heap
-            .free(&mut ctx.memory, block);
-    }
+    gdi32::free_retired_pixels(ctx, to_free);
     true
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetStockObject(ctx: &mut Context, i: Result<GetStockObjectArg, u32>) -> HGDIOBJ {
     // Wine: dlls/gdi32/objects.c GetStockObject: the system objects, which DeleteObject keeps
     // (win32u gdiobj.c make_gdi_object_system).
@@ -541,13 +547,14 @@ pub(crate) fn reap_deferred_deletes(ctx: &mut Context) {
 /// while selected are freed once deselected.
 // Wine: dlls/gdi32/objects.c SelectObject; dlls/win32u/gdiobj.c GDI_dec_ref_count (a pending
 // delete happens when the last selection goes)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SelectObject(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
     let prev = select_object(ctx, hdc, h);
     reap_deferred_deletes(ctx);
     prev
 }
 
+// provenance: wine-port dlls/win32u/bitmap.c NtGdiSelectBitmap (LGPL-2.1-or-later)
 fn select_object(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
     // Wine: dlls/gdi32/objects.c SelectObject: an unknown DC is NULL with ERROR_INVALID_HANDLE
     // (gdi32/dc.c get_dc_attr); an unknown object selects nothing (NULL).
@@ -558,7 +565,7 @@ fn select_object(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
     // gdi32 tests gdiobj.c 60-63: the first pen selection answers it).
     let black = GetStockObject(ctx, Ok(GetStockObjectArg::BLACK_PEN));
     super::metafile::note_unrecorded(hdc, true);
-    let state = &mut *gdi32::lock();
+    let mut state = gdi32::lock();
     if state.dcs.get(hdc).is_none() {
         crate::kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
         return HGDIOBJ::null();
@@ -582,20 +589,75 @@ fn select_object(ctx: &mut Context, hdc: HDC, h: HGDIOBJ) -> HGDIOBJ {
         return HGDIOBJ::null();
     }
     if let Some(Object::Font(_)) = state.objects.get(h) {
-        return gdi32::select_font(state, hdc, h);
+        return gdi32::select_font(&mut state, hdc, h);
     }
+    if matches!(state.objects.get(h), Some(Object::Bitmap(_))) {
+        let (is_non_mem, need_bpp_check) = {
+            let (Some(dc), Some(Object::Bitmap(bitmap))) =
+                (state.dcs.get(hdc), state.objects.get(h))
+            else {
+                return HGDIOBJ::null();
+            };
+            // Wine: dlls/win32u/bitmap.c NtGdiSelectBitmap: bitmaps can only be selected into
+            // memory DCs (OBJ_MEMDC), never display, window or metafile DCs (bitmap.c:2667,
+            // dc.c:783).
+            let non_mem = dc.display || dc.hwnd != 0 || dc.meta.is_some();
+            // Only query display BITSPIXEL for non-1bpp/non-32bpp DDBs (avoid hot-path lock).
+            let need_bpp = !bitmap.dib && bitmap.bit_count != 1 && bitmap.bit_count != 32;
+            (non_mem, need_bpp)
+        };
+        if is_non_mem {
+            return HGDIOBJ::null();
+        }
+        // Release gdi32::lock() before checking user32 DCEs (e.g. detached CS_CLASSDC) or
+        // display caps so lock ordering matches user32::dce.
+        drop(state);
+        if crate::user32::dce::is_dce(hdc) {
+            return HGDIOBJ::null();
+        }
+        let dc_bpp = if need_bpp_check {
+            Some(u8::try_from(gdi32::device_caps(gdi32::GetDeviceCapsArg::BITSPIXEL)).unwrap_or(32))
+        } else {
+            None
+        };
+        let mut guard = gdi32::lock();
+        let state = &mut *guard;
+        let (Some(dc), Some(Object::Bitmap(bitmap))) =
+            (state.dcs.get_mut(hdc), state.objects.get(h))
+        else {
+            return HGDIOBJ::null();
+        };
+        if dc.display || dc.hwnd != 0 || dc.meta.is_some() {
+            return HGDIOBJ::null();
+        }
+        if h == dc.bitmap.0 {
+            return h;
+        }
+        // Wine: dlls/win32u/bitmap.c NtGdiSelectBitmap: a DDB must be monochrome (1 bpp) or
+        // match the DC's color depth (DIB sections of any depth are accepted; bitmap.c:2719).
+        // Also accept 32 bpp because CreateCompatibleBitmap builds 32-bit bitmaps even when
+        // BITSPIXEL is configured to a lower depth.
+        if let Some(dc_bpp) = dc_bpp
+            && !bitmap.dib
+            && bitmap.bit_count != 1
+            && bitmap.bit_count != dc_bpp
+            && bitmap.bit_count != 32
+        {
+            return HGDIOBJ::null();
+        }
+        let prev = dc.bitmap.0;
+        dc.bitmap = (h, bitmap.clone());
+        // Wine: NtGdiSelectBitmap sets vis_rect to the bitmap and DC_InitDC updates the
+        // transforms (an RTL layout mirrors in the new width).
+        dc.mapping.vis_width = i32::try_from(bitmap.width).unwrap_or(i32::MAX);
+        return prev;
+    }
+    let state = &mut *state;
     let (Some(dc), Some(object)) = (state.dcs.get_mut(hdc), state.objects.get(h)) else {
         return HGDIOBJ::null();
     };
     match object {
-        Object::Bitmap(bitmap) => {
-            let prev = dc.bitmap.0;
-            dc.bitmap = (h, bitmap.clone());
-            // Wine: NtGdiSelectBitmap sets vis_rect to the bitmap and DC_InitDC updates the
-            // transforms (an RTL layout mirrors in the new width).
-            dc.mapping.vis_width = i32::try_from(bitmap.width).unwrap_or(i32::MAX);
-            prev
-        }
+        Object::Bitmap(_) => HGDIOBJ::null(), // handled above
         Object::Pen(pen) => {
             let prev = dc.pen.0;
             dc.pen = (h, pen.clone());
@@ -655,7 +717,7 @@ fn guest_entries(ctx: &Context, addr: u32, n: u32) -> Option<Vec<u32>> {
 /// LOGPALETTE: palVersion (0x300), palNumEntries, then the entries. Wine: dlls/gdi32/objects.c
 /// CreatePalette (NULL is NULL) and dlls/win32u/palette.c NtGdiCreatePaletteInternal. An
 /// unreadable LOGPALETTE fails (issue 1008: it was read unchecked).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreatePalette(ctx: &mut Context, plpal: u32) -> HGDIOBJ {
     if plpal == 0 {
         return HGDIOBJ::null();
@@ -675,7 +737,7 @@ pub fn CreatePalette(ctx: &mut Context, plpal: u32) -> HGDIOBJ {
 /// Wine: dlls/win32u/palette.c get_palette_entries: a count of 0 is the palette's size
 /// (whatever the buffer); else the count clipped to the palette, copied when there's a buffer
 /// (none from a start past the end). Issue 1008: the arithmetic was unchecked.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetPaletteEntries(
     ctx: &mut Context,
     hpal: HGDIOBJ,
@@ -711,7 +773,7 @@ pub fn GetPaletteEntries(
 
 /// Wine: dlls/win32u/palette.c set_palette_entries: the default palette is 0, a start past the
 /// end 0, the count clipped to the palette.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetPaletteEntries(
     ctx: &mut Context,
     hpal: HGDIOBJ,
@@ -747,7 +809,7 @@ pub fn SetPaletteEntries(
 /// The DC's previous palette (the default palette at first), or null if `hpal` isn't one or
 /// `hdc` isn't a DC. Wine: dlls/win32u/palette.c NtUserSelectPalette (issue 1003: an unknown
 /// DC took an entry; the entries outlived their DCs).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SelectPalette(ctx: &mut Context, hdc: HDC, hpal: HGDIOBJ, _bForceBkgd: bool) -> HGDIOBJ {
     // A metafile DC records it; a WMF DC answers TRUE (metafile.rs).
     if let Some(r) = super::metafile::record_select_palette(hdc, hpal) {
@@ -821,7 +883,7 @@ pub(crate) fn forget_dc_palette(hdc: HDC) {
 /// How many entries of the selected palette changed the system palette: none (the screen's
 /// colors are DirectDraw's palette, or true color).
 // Wine: dlls/gdi32/objects.c RealizePalette (METADC_RealizePalette, EMFDC_RealizePalette)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn RealizePalette(_ctx: &mut Context, hdc: HDC) -> u32 {
     // A metafile DC records it: WMF answers TRUE, EMF 0 (metafile.rs).
     super::metafile::record_realize_palette(hdc).unwrap_or(0)

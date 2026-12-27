@@ -31,6 +31,9 @@ mod dosdev;
 mod env;
 mod event;
 mod expand_env_wine;
+pub mod export_table;
+#[cfg(test)]
+mod export_table_tests;
 mod extra;
 mod file;
 mod find_short_wine;
@@ -54,7 +57,7 @@ mod lstrcatw_tests;
 pub(crate) mod mailslot;
 mod memstatus_wine;
 mod misc;
-pub(crate) mod ms_sort;
+pub mod ms_sort;
 pub(crate) mod ms_sort_table;
 mod mui;
 mod nls;
@@ -97,6 +100,7 @@ pub use dll::*;
 pub use dosdev::*;
 pub use env::*;
 pub use event::*;
+pub use export_table::ModuleExports;
 pub use extra::*;
 pub use file::*;
 pub use fls::*;
@@ -119,7 +123,7 @@ pub use procmem::*;
 pub use profile_wine::*;
 pub use resource::*;
 pub use seh::*;
-pub use state::{Lock, State, image_base, init_state, lock, mappings, start_ns};
+pub use state::{Lock, MappingsGuard, State, image_base, init_state, lock, mappings, start_ns};
 pub use strings::*;
 pub use sync::*;
 pub use system::*;
@@ -159,8 +163,21 @@ mod hardlink;
 pub use hardlink::*;
 mod namedpipe_call;
 pub use namedpipe_call::*;
+#[cfg(test)]
+mod nolock_cs_tests;
+#[cfg(test)]
+mod nolock_file_tests;
+#[cfg(test)]
+mod nolock_heap_vm_tests;
+#[cfg(test)]
+mod nolock_sync_tests;
+#[cfg(test)]
+mod nolock_tests;
 mod ntquery_file;
+pub(crate) mod overlapped;
 pub(crate) use ntquery_file::nt_query_information_file;
+#[cfg(test)]
+mod tests_civ4_k32;
 #[cfg(test)]
 mod tests_getfiletype;
 #[cfg(test)]
@@ -245,6 +262,10 @@ mod tests_dirchanges_latch;
 #[cfg(test)]
 mod tests_dont_resolve;
 #[cfg(test)]
+mod tests_doom_start_kept;
+#[cfg(test)]
+mod tests_doom_start_review;
+#[cfg(test)]
 mod tests_dosdev;
 #[cfg(test)]
 mod tests_dots;
@@ -265,11 +286,17 @@ mod tests_find_altname;
 #[cfg(test)]
 mod tests_find_file_times;
 #[cfg(test)]
+mod tests_flush_view;
+#[cfg(test)]
 mod tests_format_eaten;
 #[cfg(test)]
 mod tests_format_sysmsg;
 #[cfg(test)]
 mod tests_gsize;
+#[cfg(test)]
+mod tests_handle_find_time;
+#[cfg(all(test, feature = "x64"))]
+mod tests_handle_find_time_x64;
 #[cfg(test)]
 mod tests_handle_flags;
 #[cfg(test)]
@@ -286,6 +313,10 @@ mod tests_heap_fragmented;
 mod tests_heap_grow;
 #[cfg(test)]
 mod tests_heap_inplace;
+#[cfg(test)]
+mod tests_heap_large_zero;
+#[cfg(test)]
+mod tests_heap_own_lock;
 #[cfg(test)]
 mod tests_heap_ranges;
 #[cfg(test)]
@@ -331,6 +362,10 @@ mod tests_load_imports;
 #[cfg(test)]
 mod tests_locale_enum;
 #[cfg(test)]
+mod tests_lockfileex;
+#[cfg(all(test, feature = "x64"))]
+mod tests_lockfileex_x64;
+#[cfg(test)]
 mod tests_mailslot;
 #[cfg(test)]
 mod tests_mapping_protect;
@@ -361,6 +396,10 @@ mod tests_nul_device;
 #[cfg(test)]
 mod tests_oem;
 #[cfg(test)]
+mod tests_overlapped;
+#[cfg(all(test, feature = "x64"))]
+mod tests_overlapped_x64;
+#[cfg(test)]
 mod tests_path_long;
 #[cfg(test)]
 mod tests_profile_wine;
@@ -378,6 +417,8 @@ mod tests_retro2;
 mod tests_rmdir;
 #[cfg(test)]
 mod tests_rsrc_bounds;
+#[cfg(test)]
+mod tests_self_suspend;
 #[cfg(test)]
 mod tests_session;
 #[cfg(test)]
@@ -442,6 +483,12 @@ mod tests_unc_short;
 mod tests_valloc_fileview;
 #[cfg(test)]
 mod tests_veh;
+#[cfg(test)]
+mod tests_view_races;
+#[cfg(test)]
+mod tests_view_set_back;
+#[cfg(test)]
+mod tests_view_sizes;
 #[cfg(test)]
 mod tests_virtual_views;
 #[cfg(test)]

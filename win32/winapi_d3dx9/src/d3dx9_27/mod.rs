@@ -22,6 +22,8 @@
 #[cfg(test)]
 mod buffer_oom_tests;
 pub mod compile;
+#[cfg(test)]
+mod compiler_tests;
 pub mod ctab;
 mod disasm;
 #[cfg(test)]
@@ -43,20 +45,42 @@ mod effect_consts_test_data;
 #[cfg(test)]
 mod effect_consts_tests;
 #[cfg(test)]
+mod effect_image2_test_data;
+#[cfg(test)]
+mod effect_image2_tests;
+#[cfg(test)]
+mod effect_image_tests;
+#[cfg(test)]
 mod effect_misc_test_data;
 #[cfg(test)]
 mod effect_misc_tests;
+#[cfg(test)]
+mod effect_mixed_rows_data;
+#[cfg(test)]
+mod effect_mixed_test_data;
+#[cfg(test)]
+mod effect_names_tests;
+#[cfg(test)]
+mod effect_order_rows_data;
+#[cfg(test)]
+mod effect_order_rows_tests;
 #[cfg(test)]
 mod effect_pres_tests;
 #[cfg(test)]
 mod effect_raw_test_data;
 #[cfg(test)]
 mod effect_raw_tests;
+#[cfg(test)]
+mod effect_states_test_data;
+#[cfg(test)]
+mod effect_states_tests;
 pub mod font;
 pub mod fx;
 mod image;
 #[cfg(test)]
 mod image_huge_tests;
+#[cfg(test)]
+mod image_mips_tests;
 #[cfg(test)]
 mod image_test_data;
 #[cfg(test)]
@@ -70,6 +94,8 @@ mod math_tests;
 pub mod mesh;
 #[cfg(test)]
 mod mesh_attrsort_oom_tests;
+#[cfg(test)]
+mod mesh_limits_tests;
 #[cfg(test)]
 mod mesh_tests;
 #[cfg(test)]
@@ -101,6 +127,8 @@ mod store_golden;
 mod store_tests;
 mod surface;
 #[cfg(test)]
+mod surface_p8_tests;
+#[cfg(test)]
 mod surface_test_data;
 #[cfg(test)]
 mod surface_tests;
@@ -109,6 +137,8 @@ pub(crate) mod tests;
 mod texture;
 #[cfg(test)]
 mod texture_cube_volume_tests;
+#[cfg(test)]
+mod texture_faked_tests;
 #[cfg(test)]
 mod texture_tests;
 mod values;
@@ -237,6 +267,20 @@ pub(super) const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
 
 const IID_IUNKNOWN: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
 
+// Wine: include/d3dx9effect.h IID_ID3DXEffectCompiler, include/d3dx9core.h IID_ID3DXBuffer.
+pub(super) const IID_ID3DXEFFECTCOMPILER: [u8; 16] = guid(
+    0x51b8a949,
+    0x1a31,
+    0x47e6,
+    [0xbe, 0xa0, 0x4b, 0x30, 0xdb, 0x53, 0xf1, 0xe0],
+);
+pub(super) const IID_ID3DXBUFFER: [u8; 16] = guid(
+    0x8ba5fb08,
+    0x5195,
+    0x40e2,
+    [0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02],
+);
+
 /// QueryInterface as Wine's d3dx9 objects answer it: IUnknown and `iids` give the object
 /// (AddRef'd); anything else is E_NOINTERFACE, with `*out` NULL when `null_on_miss` (Wine's
 /// font, line and render-to-surface do that; its mesh and effect pool leave `*out` alone).
@@ -262,12 +306,14 @@ pub(super) fn query(
         ctx.memory.write::<u32>(out, this);
         return S_OK;
     }
-    if let Some(r) = crate::guest::bytes(&ctx.memory, riid, 16) {
-        log::warn!(
-            "d3dx: QueryInterface {}: E_NOINTERFACE",
-            crate::faked::guid_text(&<[u8; 16]>::try_from(r).unwrap_or_default())
-        );
-    }
+    // The object's own interface names the refusal in the registry (iids.rs spells "IID_ID3DXFont").
+    let own = iids.first().and_then(crate::faked::guid_name);
+    crate::faked::qi_refused(
+        &ctx.memory,
+        "d3dx9",
+        own.map_or("d3dx9 object", |n| n.trim_start_matches("IID_")),
+        riid,
+    );
     if null_on_miss {
         ctx.memory.write::<u32>(out, 0);
     }
@@ -555,6 +601,41 @@ pub fn D3DXVec4Transform(ctx: &mut Context, pOut: u32, pV: u32, pM: u32) -> u32 
     pOut
 }
 
+/// Whether Wine's answer for these arguments (`check_texture_requirements`, which the file loaders
+/// use and whose tests are Wine's own) differs from the `ours` that D3DXCheckTextureRequirements
+/// and D3DXCreateTexture work out: width, height, mip levels, format. `asked` holds the input of
+/// each, None for a NULL pointer. A refusal by Wine is a difference too.
+fn requirements_differ(
+    ctx: &mut Context,
+    device: u32,
+    asked: [Option<u32>; 4],
+    usage: u32,
+    pool: u32,
+    ours: [u32; 4],
+) -> bool {
+    let [mut w, mut h, mut m, mut f] = asked;
+    if texture::check_texture_requirements(
+        ctx,
+        device,
+        &mut w,
+        &mut h,
+        &mut m,
+        usage,
+        &mut f,
+        pool,
+        texture::D3DRTYPE_TEXTURE,
+    )
+    .is_err()
+    {
+        return true;
+    }
+    asked
+        .iter()
+        .zip([w, h, m, f])
+        .zip(ours)
+        .any(|((given, wine), ours)| given.is_some() && wine != Some(ours))
+}
+
 /// Fill in what D3DX_DEFAULT (or 0) leaves open: 256x256, a full mip chain, A8R8G8B8. Sizes are
 /// kept as they are: the device takes any size.
 ///
@@ -583,11 +664,25 @@ pub fn D3DXCheckTextureRequirements(
             v => v,
         }
     };
+    let given = |ctx: &Context, p: u32| (p != 0).then(|| ctx.memory.read::<u32>(p));
+    let asked = [
+        given(ctx, pWidth),
+        given(ctx, pHeight),
+        given(ctx, pNumMipLevels),
+        given(ctx, pFormat),
+    ];
     let w = get(ctx, pWidth, 256);
     let h = get(ctx, pHeight, 256);
     let full = 32 - w.max(h).leading_zeros();
     let levels = get(ctx, pNumMipLevels, full).min(full);
     let format = get(ctx, pFormat, d3d9::D3DFMT_A8R8G8B8);
+    if requirements_differ(ctx, _pDevice, asked, _Usage, _Pool, [w, h, levels, format]) {
+        crate::faked::faked!(
+            kind: "differs",
+            "d3dx9",
+            "D3DXCheckTextureRequirements: an answer that differs from Wine's (a NULL device or an unusable usage is accepted, a size of 0 or D3DX_DEFAULT becomes 256, a format the device lacks is kept, block sizes and the mip count are not adjusted; issue 341)"
+        );
+    }
     for (p, v) in [
         (pWidth, w),
         (pHeight, h),
@@ -637,6 +732,20 @@ pub fn D3DXCreateTexture(
     } else {
         Format
     };
+    // A level count of 0 asks for the whole chain, unless the texture makes its own.
+    let chain = if levels == 0 && Usage & texture::D3DUSAGE_AUTOGENMIPMAP == 0 {
+        32u32.saturating_sub(w.max(h).leading_zeros())
+    } else {
+        levels
+    };
+    let asked = [Some(Width), Some(Height), Some(MipLevels), Some(Format)];
+    if requirements_differ(ctx, pDevice, asked, Usage, Pool, [w, h, chain, format]) {
+        crate::faked::faked!(
+            kind: "differs",
+            "d3dx9",
+            "D3DXCreateTexture: an answer that differs from Wine's (a NULL device or an unusable usage is not refused, a size of 0 or D3DX_DEFAULT becomes 256, a format the device lacks is kept, block sizes and the mip count are not adjusted; issue 341)"
+        );
+    }
     d3d9::IDirect3DDevice9::CreateTexture(
         ctx, pDevice, w, h, levels, Usage, format, Pool, ppTexture, 0,
     )
@@ -888,11 +997,19 @@ pub mod ID3DXEffectCompiler {
     /// HRESULT (REFIID riid; void **out)
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, out: u32) -> u32 {
-        crate::faked::qi_any(&ctx.memory, "d3dx9", "ID3DXEffectCompiler", riid, &[]);
         note("ID3DXEffectCompiler::QueryInterface");
-        ID3DXEffectCompiler::AddRef(ctx, this);
-        ctx.memory.write::<u32>(out, this);
-        S_OK
+        // Wine: dlls/d3dx9_36/effect.c ID3DXEffectCompilerImpl_QueryInterface: IUnknown and
+        // ID3DXEffectCompiler; a miss is E_NOINTERFACE with *out NULL.
+        // provenance: wine-informed dlls/d3dx9_36/effect.c ID3DXEffectCompilerImpl_QueryInterface
+        query(
+            ctx,
+            this,
+            riid,
+            out,
+            &[IID_ID3DXEFFECTCOMPILER],
+            ID3DXEffectCompiler::AddRef,
+            true,
+        )
     }
 
     /// ULONG ()
@@ -1063,7 +1180,8 @@ pub mod ID3DXEffectCompiler {
         _bytes: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetValue");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; void *data; UINT bytes)
@@ -1083,7 +1201,8 @@ pub mod ID3DXEffectCompiler {
     #[win32_derive::dllexport]
     pub fn SetBool(_ctx: &mut Context, _this: u32, _parameter: u32, _b: u32) -> u32 {
         note("ID3DXEffectCompiler::SetBool");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; BOOL* b)
@@ -1103,7 +1222,8 @@ pub mod ID3DXEffectCompiler {
         _count: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetBoolArray");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; BOOL* b; UINT count)
@@ -1123,7 +1243,8 @@ pub mod ID3DXEffectCompiler {
     #[win32_derive::dllexport]
     pub fn SetInt(_ctx: &mut Context, _this: u32, _parameter: u32, _n: u32) -> u32 {
         note("ID3DXEffectCompiler::SetInt");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; INT* n)
@@ -1143,7 +1264,8 @@ pub mod ID3DXEffectCompiler {
         _count: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetIntArray");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; INT* n; UINT count)
@@ -1163,7 +1285,8 @@ pub mod ID3DXEffectCompiler {
     #[win32_derive::dllexport]
     pub fn SetFloat(_ctx: &mut Context, _this: u32, _parameter: u32, _f: f32) -> u32 {
         note("ID3DXEffectCompiler::SetFloat");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; FLOAT* f)
@@ -1183,7 +1306,8 @@ pub mod ID3DXEffectCompiler {
         _count: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetFloatArray");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; FLOAT* f; UINT count)
@@ -1203,7 +1327,8 @@ pub mod ID3DXEffectCompiler {
     #[win32_derive::dllexport]
     pub fn SetVector(_ctx: &mut Context, _this: u32, _parameter: u32, _vector: u32) -> u32 {
         note("ID3DXEffectCompiler::SetVector");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; D3DXVECTOR4* vector)
@@ -1223,7 +1348,8 @@ pub mod ID3DXEffectCompiler {
         _count: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetVectorArray");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; D3DXVECTOR4* vector; UINT count)
@@ -1243,7 +1369,8 @@ pub mod ID3DXEffectCompiler {
     #[win32_derive::dllexport]
     pub fn SetMatrix(_ctx: &mut Context, _this: u32, _parameter: u32, _matrix: u32) -> u32 {
         note("ID3DXEffectCompiler::SetMatrix");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; D3DXMATRIX* matrix)
@@ -1263,7 +1390,8 @@ pub mod ID3DXEffectCompiler {
         _count: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetMatrixArray");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; D3DXMATRIX* matrix; UINT count)
@@ -1289,7 +1417,8 @@ pub mod ID3DXEffectCompiler {
         _count: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetMatrixPointerArray");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; D3DXMATRIX** matrix; UINT count)
@@ -1314,7 +1443,8 @@ pub mod ID3DXEffectCompiler {
         _matrix: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetMatrixTranspose");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; D3DXMATRIX* matrix)
@@ -1339,7 +1469,8 @@ pub mod ID3DXEffectCompiler {
         _count: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetMatrixTransposeArray");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; D3DXMATRIX* matrix; UINT count)
@@ -1365,7 +1496,8 @@ pub mod ID3DXEffectCompiler {
         _count: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetMatrixTransposePointerArray");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; D3DXMATRIX** matrix; UINT count)
@@ -1385,7 +1517,8 @@ pub mod ID3DXEffectCompiler {
     #[win32_derive::dllexport]
     pub fn SetString(_ctx: &mut Context, _this: u32, _parameter: u32, _string: u32) -> u32 {
         note("ID3DXEffectCompiler::SetString");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; const char **string)
@@ -1399,7 +1532,8 @@ pub mod ID3DXEffectCompiler {
     #[win32_derive::dllexport]
     pub fn SetTexture(_ctx: &mut Context, _this: u32, _parameter: u32, _texture: u32) -> u32 {
         note("ID3DXEffectCompiler::SetTexture");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; struct IDirect3DBaseTexture9 **texture)
@@ -1433,14 +1567,16 @@ pub mod ID3DXEffectCompiler {
         _end: u32,
     ) -> u32 {
         note("ID3DXEffectCompiler::SetArrayRange");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; BOOL literal)
     #[win32_derive::dllexport]
     pub fn SetLiteral(_ctx: &mut Context, _this: u32, _parameter: u32, _literal: u32) -> u32 {
         note("ID3DXEffectCompiler::SetLiteral");
-        S_OK
+        // Wine: effect.c ID3DXEffectCompilerImpl_Set*: a FIXME stub returning E_NOTIMPL.
+        E_NOTIMPL
     }
 
     /// HRESULT (D3DXHANDLE parameter; BOOL* literal)
@@ -1479,11 +1615,12 @@ pub mod ID3DXEffectCompiler {
                     "d3dx: CompileEffect {key}: {} bytes compiled at ingest",
                     blob.len()
                 );
-                let buf = match new_buffer(ctx, &blob) {
-                    Ok(b) => b,
-                    Err(hr) => return hr,
-                };
+                // No out pointer (a validation-only call): no buffer, which nothing would free.
                 if effect != 0 {
+                    let buf = match new_buffer(ctx, &blob) {
+                        Ok(b) => b,
+                        Err(hr) => return hr,
+                    };
                     ctx.memory.write::<u32>(effect, buf);
                 }
                 S_OK
@@ -1498,16 +1635,16 @@ pub mod ID3DXEffectCompiler {
                 store::report_miss("ID3DXEffectCompiler::CompileEffect", &key, "fxo");
                 // The game dereferences the buffer without checking: hand it the source, as
                 // before, which D3DXCreateEffect then fails to find compiled.
-                PASSED_THROUGH
-                    .lock()
-                    .unwrap()
-                    .get_or_insert_with(Default::default)
-                    .insert(store::fnv64(&source, store::FNV_SEED));
-                let buf = match new_buffer(ctx, &source) {
-                    Ok(b) => b,
-                    Err(hr) => return hr,
-                };
                 if effect != 0 {
+                    let buf = match new_buffer(ctx, &source) {
+                        Ok(b) => b,
+                        Err(hr) => return hr,
+                    };
+                    PASSED_THROUGH
+                        .lock()
+                        .unwrap()
+                        .get_or_insert_with(Default::default)
+                        .insert(store::fnv64(&source, store::FNV_SEED));
                     ctx.memory.write::<u32>(effect, buf);
                 }
                 S_OK
@@ -1561,11 +1698,19 @@ pub mod ID3DXBuffer {
     /// HRESULT (REFIID riid; void **out)
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, out: u32) -> u32 {
-        crate::faked::qi_any(&ctx.memory, "d3dx9", "ID3DXBuffer", riid, &[]);
         note("ID3DXBuffer::QueryInterface");
-        ID3DXBuffer::AddRef(ctx, this);
-        ctx.memory.write::<u32>(out, this);
-        S_OK
+        // Wine: dlls/d3dx9_36/core.c ID3DXBufferImpl_QueryInterface: IUnknown and ID3DXBuffer;
+        // a miss is E_NOINTERFACE with *out NULL.
+        // provenance: wine-informed dlls/d3dx9_36/core.c ID3DXBufferImpl_QueryInterface
+        query(
+            ctx,
+            this,
+            riid,
+            out,
+            &[IID_ID3DXBUFFER],
+            ID3DXBuffer::AddRef,
+            true,
+        )
     }
 
     /// ULONG ()

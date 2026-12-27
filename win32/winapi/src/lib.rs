@@ -240,6 +240,20 @@ include!(concat!(env!("OUT_DIR"), "/builtin_table.rs"));
 /// (runtime::yields). `no_guest_write_builtins` checks each.
 pub const NO_GUEST_WRITE: &[&str] = &["winmm::timeGetTime", "kernel32::GetTickCount"];
 
+/// Builtins (`BUILTIN_TABLE` names) only 64-bit Windows exports: in 32-bit Windows they are
+/// macros for Get/SetWindowLong and Get/SetClassLong. A 32-bit program must not find them by
+/// GetProcAddress: the setters take 8 bytes of value, so its stack would be off after the call.
+pub const WIN64_ONLY: &[&str] = &[
+    "user32::GetWindowLongPtrA",
+    "user32::GetWindowLongPtrW",
+    "user32::SetWindowLongPtrA",
+    "user32::SetWindowLongPtrW",
+    "user32::GetClassLongPtrA",
+    "user32::GetClassLongPtrW",
+    "user32::SetClassLongPtrA",
+    "user32::SetClassLongPtrW",
+];
+
 #[cfg(test)]
 mod no_guest_write_tests;
 
@@ -501,6 +515,8 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     host::init();
     runtime::set_tsc_source(|| host::host().time_ns());
     runtime::set_divide_error_hook(kernel32::seh_divide_error);
+    runtime::set_illegal_instruction_hook(kernel32::seh_illegal_instruction);
+    runtime::set_trap64_hook(kernel32::seh64_trap);
     program::hooks::install_all();
     crate::trace::init(&host::trace_spec());
 
@@ -516,6 +532,9 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     let mut mappings = Mappings::default();
     mappings.set_limit(memory_size);
     (exe.init)(&mut regs, &mut memory, &mut mappings);
+    // The single-image loader has exactly one translated module. Its init registers lock
+    // semantics before any kernel32 lock or diagnostic can choose a mode.
+    crate::gil::note_translated_modules(1);
     crash::install();
 
     let mut lock = kernel32::lock();
@@ -527,8 +546,8 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
         lock.objects.add(kernel32::first_thread_object(1)).to_raw(),
         1,
         memory,
-        // The single exe's blocks with the reserved builtins (reserved.rs), as program::run's.
-        Box::leak(reserved::with_reserved(exe.blocks.to_vec()).into_boxed_slice()),
+        // With the reserved builtins (reserved.rs), as program::run's.
+        runtime::CodeMap::join([exe.blocks, reserved::BLOCKS]),
         exe.funcs,
     );
     runtime::interrupt::set_max_depth(crate::program::max_call_depth());
@@ -553,14 +572,40 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
 pub fn start(ctx: &mut Context, exe: &EXEData) {
     assert!(!ctx.cpu.real_mode);
     crash::set_context(ctx);
+    // Register the first thread's per-thread attention word and termination hooks, matching
+    // `program::run`.
+    // SAFETY: `ctx` stays pinned for the duration of `start`.
+    let _attn = unsafe { runtime::interrupt::register_attention(ctx.thread_id, &ctx.attention) };
+    runtime::interrupt::set_terminate_hook(|ctx| kernel32::is_terminated(ctx.thread_id));
+    runtime::interrupt::set_on_terminated(|_| kernel32::stop_if_terminated());
     stuck::start();
     runtime::interrupt::set_spin_hook(|| {
         crate::trace::note_spin();
         crate::gil::spin();
     });
+    assert!(
+        crate::gil::mode_unselected(),
+        "gil::mode() was selected before gil::install()"
+    );
     crate::gil::install();
     kernel32::init_static_tls(ctx, &[exe.image_base]);
     kernel32::run_tls_callbacks(ctx, 1); // DLL_PROCESS_ATTACH
+    #[cfg(not(target_family = "wasm"))]
+    {
+        if let Err(err) = host::stack::run_on_protected_stack(|| {
+            let _stack_bounds = host::stack::active_stack_bounds()
+                .map(|(lo, hi)| runtime::push_host_stack_bounds(lo, hi));
+            ctx.call_guest(exe.entry_point, &[]);
+        }) {
+            log::warn!(
+                "protected host stack unavailable ({err}); routing through bounded interpreter"
+            );
+            runtime::interrupt::set_max_depth(runtime::interrupt::max_depth().min(200));
+            runtime::interp_api::set_force(vec![], vec![(0, u32::MAX)], None);
+            ctx.call_guest(exe.entry_point, &[]);
+        }
+    }
+    #[cfg(target_family = "wasm")]
     ctx.call_guest(exe.entry_point, &[]);
     // TODO: per Windows, we need to join any spawned threads here.
 }
@@ -729,9 +774,48 @@ pub mod test_util {
         crate::trace::init("");
         let mut mem = Memory::leak_new(size);
         mem.null_page = false;
-        let mut ctx = Context::new(CPU::default(), 0, 1, mem, &BLOCKS, &[]);
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            1,
+            mem,
+            runtime::CodeMap::made(&BLOCKS),
+            runtime::CodeMap::EMPTY,
+        );
         ctx.cpu.regs.esp = STACK;
         ctx
+    }
+
+    /// A call from 64-bit code through a builtin's Win64 wrapper (`<name>_win64`), as translated
+    /// code makes it: the first four arguments in rcx, rdx, r8, r9, the others in 8-byte slots
+    /// above the 32 bytes of shadow space, the return address (RET) at [rsp]; rax is returned.
+    /// The context is a 64-bit program's from here on (long_mode).
+    #[cfg(feature = "x64")]
+    pub fn call_win64(ctx: &mut Context, wrapper: fn(&mut Context) -> Cont, args: &[u64]) -> u64 {
+        ctx.cpu.long_mode = true;
+        let slots = args.len().max(4) as u32;
+        // rsp is 16-byte aligned at a call, so 8 off a multiple of 16 at the callee's entry.
+        let sp = ((STACK - 8 * slots) & !15) - 8;
+        ctx.memory.write::<u64>(sp, RET as u64);
+        for k in 0..slots {
+            let value = args.get(k as usize).copied().unwrap_or(0);
+            match k {
+                0 => ctx.cpu64.regs.rcx = value,
+                1 => ctx.cpu64.regs.rdx = value,
+                2 => ctx.cpu64.regs.r8 = value,
+                3 => ctx.cpu64.regs.r9 = value,
+                _ => ctx.memory.write::<u64>(sp + 8 + 8 * k, value),
+            }
+        }
+        ctx.cpu64.regs.rsp = sp as u64;
+        // (The Cont back to RET isn't run: RET is for a stack that went wrong.)
+        wrapper(ctx);
+        assert_eq!(
+            ctx.cpu64.regs.rsp,
+            sp as u64 + 8,
+            "a Win64 wrapper pops its return address only"
+        );
+        ctx.cpu64.regs.rax
     }
 
     /// This thread's CPU time (user and system). A test's bound on how long a computation of
@@ -937,9 +1021,16 @@ pub mod test_util {
             }
             cmd.env(k, v);
         }
-        cmd.args([test, "--exact", "--test-threads=1", "--nocapture"])
-            .env("SDL_VIDEODRIVER", "dummy")
-            .env("SDL_AUDIODRIVER", "dummy");
+        // (--include-ignored: the parent may be an ignored test that was asked for.)
+        cmd.args([
+            test,
+            "--exact",
+            "--include-ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env("SDL_VIDEODRIVER", "dummy")
+        .env("SDL_AUDIODRIVER", "dummy");
         cmd
     }
 
@@ -1221,6 +1312,56 @@ pub mod test_util {
         assert!(start.elapsed() < std::time::Duration::from_secs(100));
     }
 
+    /// How long a test's threads wait for each other before it has failed.
+    #[cfg(test)]
+    pub(crate) const THREADS_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// A thread of the program: it has its turn, or in parallel mode runs without the global lock.
+    #[cfg(test)]
+    pub(crate) fn guest_thread(
+        body: impl FnOnce() + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        let ticket = crate::gil::thread_created();
+        std::thread::spawn(move || {
+            if crate::gil::parallel() {
+                body();
+                crate::gil::thread_failed(ticket);
+            } else {
+                crate::gil::thread_body(ticket, body);
+            }
+        })
+    }
+
+    /// Ends the process if it isn't dropped in time: the threads of a deadlock never come back.
+    #[cfg(test)]
+    pub(crate) struct Watchdog(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    #[cfg(test)]
+    impl Watchdog {
+        pub(crate) fn new(what: &'static str) -> Self {
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let watched = done.clone();
+            std::thread::spawn(move || {
+                let end = std::time::Instant::now() + THREADS_LIMIT;
+                while !watched.load(std::sync::atomic::Ordering::SeqCst) {
+                    if std::time::Instant::now() > end {
+                        eprintln!("{what}: not done after {THREADS_LIMIT:?}, a deadlock");
+                        std::process::exit(101);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            Watchdog(done)
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for Watchdog {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Push a stdcall/cdecl call's arguments (in order) and the return address, as a caller
     /// would before jumping to the builtin.
     pub fn push_call(ctx: &mut Context, args: &[u32]) {
@@ -1230,5 +1371,101 @@ pub mod test_util {
         }
         ctx.cpu.regs.esp -= 4;
         ctx.memory.write::<u32>(ctx.cpu.regs.esp, RET);
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+    use runtime::Cont;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn start_registers_attention_and_protected_stack() {
+        crate::test_util::in_own_process(
+            concat!(
+                module_path!(),
+                "::start_registers_attention_and_protected_stack"
+            ),
+            start_registers_attention_and_protected_stack_body,
+        );
+    }
+
+    fn start_registers_attention_and_protected_stack_body() {
+        static RAN: AtomicBool = AtomicBool::new(false);
+        fn entry(ctx: &mut Context) -> Cont {
+            RAN.store(true, Ordering::Relaxed);
+            // `start` must have registered this thread's attention word so timer signals land.
+            assert!(
+                runtime::interrupt::signal_thread(ctx.thread_id, runtime::interrupt::ATTN_TIMER,),
+                "start() must register the main thread's attention word"
+            );
+            assert_ne!(
+                ctx.attention.swap(0, Ordering::AcqRel) & runtime::interrupt::ATTN_TIMER,
+                0
+            );
+            #[cfg(target_os = "linux")]
+            {
+                assert!(
+                    host::stack::is_protected(),
+                    "start() must run the entry point on a protected host stack on Linux"
+                );
+                // H446 / H474: `start()` must have pushed the switched stack's bounds via
+                // `runtime::push_host_stack_bounds` before entering the trampoline so that
+                // `host_stack_floor` budgets the 256 MiB protected stack (not the 512 KiB
+                // fallback): recursing >1.25 MiB must never trip `ctx.host_stack_low()`.
+                assert_ne!(
+                    ctx.host_stack_floor, 0,
+                    "start() trampoline must arm host_stack_floor on the protected stack"
+                );
+                let refusals_before = runtime::host_stack_floor_refusals();
+                #[inline(never)]
+                fn deep(ctx: &mut Context, n: u32) -> bool {
+                    let mut pad = [0u8; 4096];
+                    std::hint::black_box(&mut pad);
+                    if ctx.host_stack_low() {
+                        return false;
+                    }
+                    if n == 0 {
+                        return true;
+                    }
+                    deep(ctx, n - 1)
+                }
+                assert!(
+                    deep(ctx, 320),
+                    "H446/H474: >1 MiB recursion on start()'s protected stack must not trip host_stack_low()"
+                );
+                assert_eq!(
+                    runtime::host_stack_floor_refusals(),
+                    refusals_before,
+                    "H446/H474: >1 MiB recursion on start()'s protected stack must produce 0 floor refusals"
+                );
+            }
+            let ret = ctx.pop32();
+            ctx.indirect32(ret)
+        }
+
+        kernel32::init_state(0, 0..0);
+        crate::gil::note_translated_modules(1);
+        let mut ctx = crate::test_util::context();
+        ctx.blocks = runtime::CodeMap::made(&[(
+            runtime::RETURN_FROM_X86_ADDR32,
+            Context::return_from_x86 as runtime::ContFn,
+        )]);
+        let exe = EXEData {
+            image_base: 0,
+            resources: 0..0,
+            blocks: runtime::CodeMap::EMPTY,
+            funcs: runtime::CodeMap::EMPTY,
+            init: |_, _, _| {},
+            entry_point: Cont(entry, 0),
+        };
+        start(&mut ctx, &exe);
+        assert!(RAN.load(Ordering::Relaxed));
+        // Registration guard must have dropped when `start` returned.
+        assert!(!runtime::interrupt::signal_thread(
+            ctx.thread_id,
+            runtime::interrupt::ATTN_TIMER
+        ));
     }
 }

@@ -5,7 +5,7 @@ use super::*;
 use crate::Ptr;
 
 // Wine: dlls/win32u/sysparams.c get_system_metrics (the values: system_metric's table)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetSystemMetrics(_ctx: &mut Context, nIndex: u32 /* SYSTEM_METRICS_INDEX */) -> i32 {
     system_metric(nIndex)
 }
@@ -74,13 +74,15 @@ pub(crate) fn system_metric(nIndex: u32) -> i32 {
 /// Wine: dlls/win32u/cursoricon.c NtUserShowCursor (set_cursor with SET_CURSOR_COUNT: the
 /// thread's queue's count and its input's move by one; the input's new count); per thread
 /// input in thread_input.rs.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ShowCursor(ctx: &mut Context, bShow: bool) -> i32 {
     let is_main = ctx.thread_id == super::message::MAIN_THREAD_ID;
-    let mut input = state().input.borrow_mut();
-    let count = input.show_cursor(ctx.thread_id, is_main, if bShow { 1 } else { -1 });
-    if input.mouse.show_count >= 0 {
-        input.mouse.warped = false;
+    let mut st = super::lock();
+    let count = st
+        .input
+        .show_cursor(ctx.thread_id, is_main, if bShow { 1 } else { -1 });
+    if st.input.mouse.show_count >= 0 {
+        st.input.mouse.warped = false;
     }
     count
 }
@@ -92,7 +94,7 @@ pub fn ShowCursor(ctx: &mut Context, bShow: bool) -> i32 {
 /// STATUS_INVALID_PARAMETER), a thread with itself ERROR_ACCESS_DENIED, parting threads that
 /// weren't joined ERROR_INVALID_PARAMETER. The windows' focus and activation aren't shared
 /// between joined threads here (faked).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn AttachThreadInput(ctx: &mut Context, idAttach: u32, idAttachTo: u32, fAttach: bool) -> bool {
     const ERROR_ACCESS_DENIED: u32 = 5;
     const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -102,26 +104,19 @@ pub fn AttachThreadInput(ctx: &mut Context, idAttach: u32, idAttachTo: u32, fAtt
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    // A thread that made a window has a queue (Wine: server/window.c create_window,
-    // init_thread_queue).
-    for thread in [idAttach, idAttachTo] {
-        let made_window = thread != main
-            && state()
-                .windows
-                .borrow()
-                .threads
-                .values()
-                .any(|&t| t == thread);
-        if made_window {
-            state().input.borrow_mut().thread_has_queue(thread);
+    let result = {
+        let mut st = super::lock();
+        // A thread that made a window has a queue (Wine: server/window.c create_window,
+        // init_thread_queue).
+        for thread in [idAttach, idAttachTo] {
+            let made_window = thread != main && st.windows.threads.values().any(|&t| t == thread);
+            if made_window {
+                st.input.thread_has_queue(thread);
+            }
         }
-    }
-    let result = state().input.borrow_mut().attach_thread_input(
-        (idAttach, idAttachTo),
-        fAttach,
-        ctx.thread_id,
-        main,
-    );
+        st.input
+            .attach_thread_input((idAttach, idAttachTo), fAttach, ctx.thread_id, main)
+    };
     match result {
         Ok(()) => {
             if fAttach {
@@ -150,7 +145,7 @@ pub fn AttachThreadInput(ctx: &mut Context, idAttach: u32, idAttachTo: u32, fAtt
 }
 
 /// Wine: dlls/user32/cursoricon.c CreateCursor (CreateIconIndirect of combined AND/XOR mask).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateCursor(
     ctx: &mut Context,
     _hInst: HINSTANCE,
@@ -174,7 +169,7 @@ pub fn CreateCursor(
 
 /// Wine: dlls/user32/cursoricon.c CreateIcon (CreateIconIndirect of mask and optional color
 /// bitmap from AND/XOR planes, hotspot at the centre).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateIcon(
     ctx: &mut Context,
     _hInstance: u32,
@@ -191,7 +186,7 @@ pub fn CreateIcon(
 }
 
 // provenance: wine-informed dlls/user32/winhelp.c WinHelpA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn WinHelpW(
     _ctx: &mut Context,
     _hWndMain: HWND,
@@ -219,7 +214,15 @@ struct UserTimer {
 static TIMERS: std::sync::Mutex<Vec<UserTimer>> = std::sync::Mutex::new(Vec::new());
 
 fn now_ms() -> u32 {
-    (crate::idle::clock_ns() / 1_000_000) as u32
+    // Read the host clock directly: `due_timers` runs under `user32::STATE` (rank 35) and
+    // `TIMERS`, so calling `idle::clock_ns()` would risk `idle::poll` acquiring `winmm::STATE`
+    // (rank 33) or sleeping under locks.
+    let ns = if host::vclock::on() {
+        host::vclock::now_ns()
+    } else {
+        host::host().time_ns()
+    };
+    (ns / 1_000_000) as u32
 }
 
 /// The WM_TIMER messages due now, as Windows makes them: one per timer at most, only when no
@@ -280,7 +283,8 @@ pub(super) fn kill_window_timers(hwnd: u32) {
         .retain(|t| t.hwnd != hwnd);
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/win32u/message.c NtUserKillTimer
+#[win32_derive::dllexport(nolock)]
 pub fn KillTimer(_ctx: &mut Context, hWnd: HWND, uIDEvent: u32) -> bool {
     let mut timers = TIMERS.lock().unwrap();
     let n = timers.len();
@@ -290,7 +294,7 @@ pub fn KillTimer(_ctx: &mut Context, hWnd: HWND, uIDEvent: u32) -> bool {
 
 // Wine: dlls/user32/msgbox.c MessageBoxA (the default button: message_box_answer; under THE
 // SWITCH, dialog_modal.rs, the real box: dialog_wine.rs message_box)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn MessageBoxA(
     ctx: &mut Context,
     _hWnd: HWND,
@@ -387,21 +391,48 @@ pub(crate) fn message_box_answer(ty: u32) -> u32 {
 /// program's windows exist, so a lookup for one (typically "is another copy of me, or a
 /// companion program, running?", before the program makes its own window) finds nothing.
 // Wine: dlls/user32/win.c FindWindowA (FindWindowExA from the desktop)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn FindWindowA(ctx: &mut Context, lpClassName: u32, lpWindowName: u32) -> HWND {
     super::find_window(ctx, 0, 0, lpClassName, lpWindowName, false)
 }
 
+// Wine: dlls/user32/win.c FindWindowW (FindWindowExW from the desktop)
+#[win32_derive::dllexport]
+pub fn FindWindowW(ctx: &mut Context, lpClassName: u32, lpWindowName: u32) -> HWND {
+    super::find_window(ctx, 0, 0, lpClassName, lpWindowName, true)
+}
+
+/// Wine: dlls/user32/message.c WaitForInputIdle -> dlls/win32u/message.c NtUserWaitForInputIdle:
+/// validates `hProcess` (returns WAIT_FAILED for invalid handles or already-exited processes)
+/// and returns 0 (idle) for a live process.
+// provenance: wine-informed dlls/user32/message.c WaitForInputIdle
+#[win32_derive::dllexport]
+pub fn WaitForInputIdle(ctx: &mut Context, hProcess: crate::HANDLE, _dwMilliseconds: u32) -> u32 {
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_FAILED: u32 = 0xffff_ffff;
+    if !crate::kernel32::GetExitCodeProcess(ctx, hProcess.to_raw(), 0) {
+        return WAIT_FAILED;
+    }
+    if crate::kernel32::WaitForSingleObject(ctx, hProcess, 0) == WAIT_OBJECT_0 {
+        return WAIT_FAILED;
+    }
+    crate::faked::faked!(
+        "user32",
+        "WaitForInputIdle: returns 0 (idle) immediately without waiting for target process message queue"
+    );
+    0
+}
+
 /// Wine: dlls/win32u/input.c get_active_window (NtUserGetGUIThreadInfo hwndActive): the
 /// calling thread's active window (activate.rs; before any activation, the host window).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetActiveWindow(ctx: &mut Context) -> HWND {
     super::activate::get_active(ctx)
 }
 
 // Wine: dlls/user32/msgbox.c MessageBoxW (the default button: message_box_answer; under THE
 // SWITCH, dialog_modal.rs, the real box: dialog_wine.rs message_box)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn MessageBoxW(
     ctx: &mut Context,
     _hWnd: HWND,
@@ -448,7 +479,7 @@ pub fn MessageBoxW(
     message_box_answer(_uType)
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetTimer(
     _ctx: &mut Context,
     hWnd: HWND,
@@ -909,7 +940,7 @@ fn wsprintf_to(ctx: &mut Context, name: &str, dst: u32, fmt: u32, args: u32, wid
     ret
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wsprintfW(ctx: &mut Context) -> i32 {
     // Wine: dlls/user32/wsprintf.c wsprintfW (wvsnprintfW, ported as wsprintf_core).
     // Cdecl varargs: declared with no args so the wrapper leaves the caller's stack alone.
@@ -929,7 +960,7 @@ pub fn wsprintfW(ctx: &mut Context) -> i32 {
     )
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wsprintfA(ctx: &mut Context) -> i32 {
     // Wine: dlls/user32/wsprintf.c wsprintfA (wvsnprintfA, ported as wsprintf_core).
     let (sp, slot) = (varargs_sp(ctx), varargs_slot(ctx));
@@ -948,7 +979,7 @@ pub fn wsprintfA(ctx: &mut Context) -> i32 {
 }
 
 /// wvsprintfA: wsprintfA with its arguments in a va_list.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn wvsprintfA(ctx: &mut Context, lpOutput: u32, lpFmt: u32, arglist: u32) -> i32 {
     // Wine: dlls/user32/wsprintf.c wvsprintfA.
     wsprintf_to(ctx, "wvsprintfA", lpOutput, lpFmt, arglist, false)
@@ -956,7 +987,7 @@ pub fn wvsprintfA(ctx: &mut Context, lpOutput: u32, lpFmt: u32, arglist: u32) ->
 
 /// Wine: dlls/win32u/input.c NtUserGetForegroundWindow: the foreground thread's active window
 /// (activate.rs; 0 once the desktop was made the foreground window).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetForegroundWindow(_ctx: &mut Context) -> HWND {
     HWND::from_raw(super::activate::foreground_window())
 }
@@ -978,7 +1009,7 @@ static SYS_COLORS: std::sync::Mutex<[u32; 31]> = std::sync::Mutex::new([
 // provenance: wine-informed dlls/win32u/sysparams.c get_sys_color (LGPL-2.1-or-later)
 /// Wine: dlls/win32u/sysparams.c get_sys_color: the color of an index 0-30 (COLOR_MENUBAR),
 /// else 0.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetSysColor(_ctx: &mut Context, nIndex: i32) -> u32 {
     if (0..25).contains(&nIndex) {
         crate::faked::faked!(
@@ -998,7 +1029,7 @@ pub fn GetSysColor(_ctx: &mut Context, nIndex: i32) -> u32 {
 /// Wine: dlls/win32u/sysparams.c NtUserSetSysColors: an IS_INTRESOURCE array is FALSE; each
 /// index in range takes its color (the others are skipped); WM_SYSCOLORCHANGE goes to every
 /// top-level window, and every window is redrawn. TRUE.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetSysColors(
     ctx: &mut Context,
     cElements: i32,
@@ -1029,9 +1060,8 @@ pub fn SetSysColors(
             *c = rgb;
         }
     }
-    let tops: Vec<u32> = state()
+    let tops: Vec<u32> = super::lock()
         .windows
-        .borrow()
         .windows
         .iter()
         .filter(|(_, w)| w.style & 0x4000_0000 == 0)
@@ -1045,7 +1075,7 @@ pub fn SetSysColors(
 }
 
 /// Window chrome isn't drawn here.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DrawFocusRect(_ctx: &mut Context, _hDC: u32, _lprc: u32) -> bool {
     crate::faked::faked!("user32", "DrawFocusRect: nothing drawn"); // (issue 1031)
     true
@@ -1053,7 +1083,7 @@ pub fn DrawFocusRect(_ctx: &mut Context, _hDC: u32, _lprc: u32) -> bool {
 
 /// Wine: dlls/user32/menu.c TrackPopupMenu (NtUserTrackPopupMenuEx with no TPMPARAMS). See
 /// menu::track_popup_menu: the menu isn't shown, as if the user dismissed it.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn TrackPopupMenu(
     ctx: &mut Context,
     hMenu: u32,
@@ -1070,7 +1100,7 @@ pub fn TrackPopupMenu(
 /// Wine: dlls/win32u/menu.c NtUserTrackPopupMenuEx (TrackPopupMenuEx is exported as it): as
 /// TrackPopupMenu; the TPMPARAMS exclusion rectangle only places the popup, which isn't shown
 /// here (menu::track_popup_menu's fake).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn TrackPopupMenuEx(
     ctx: &mut Context,
     hMenu: u32,
@@ -1166,4 +1196,20 @@ mod wsprintf_tests {
         // A wide character Windows-1252 lacks: its default char.
         assert_eq!(sprintf(ctx, false, "%C", &[0xfffd]), (1, "?".into()));
     }
+}
+
+// Microsoft: "NotifyWinEvent function"
+#[win32_derive::dllexport]
+pub fn NotifyWinEvent(_ctx: &mut Context, event: u32, hwnd: HWND, idObject: i32, idChild: i32) {
+    // We have no SetWinEventHook, so nobody can listen and there is nothing to deliver.
+    log::trace!("NotifyWinEvent({event:#x}, {hwnd:?}, {idObject}, {idChild})");
+    // (Recorded: kernel32/testdata/kept_x86.wine.txt; an invalid handle leaves the last error.)
+    if hwnd.is_null() {
+        crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+    }
+    crate::faked::faked!(
+        kind: "differs",
+        "user32",
+        "NotifyWinEvent: there is no SetWinEventHook, so nobody can listen and there is nothing to deliver"
+    );
 }

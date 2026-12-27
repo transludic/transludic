@@ -501,7 +501,7 @@ fn prepare(ctx: &mut Context) {
     let table: Vec<(u32, ContFn)> = ctx
         .blocks
         .iter()
-        .map(|&(a, f)| {
+        .map(|(a, f)| {
             let stub = e.builtins.iter().position(|&b| b == a).and_then(|n| {
                 STUBS
                     .get(n >> 8)
@@ -511,7 +511,7 @@ fn prepare(ctx: &mut Context) {
             (a, stub.copied().unwrap_or(f))
         })
         .collect();
-    ctx.blocks = Box::leak(table.into_boxed_slice());
+    ctx.blocks = runtime::CodeMap::made(&table);
     ctx.func_cache = Context::new_func_cache();
     *ctx.cache.borrow_mut() = Default::default();
     // The function under test runs at depth 1 of a bound of 2: it enters, and what it calls
@@ -810,7 +810,7 @@ fn load_env(dir: &str, ctx: &Context, stub_heap: u32) -> Env {
     let builtins: Vec<u32> = ctx
         .blocks
         .iter()
-        .map(|&(a, _)| a)
+        .map(|(a, _)| a)
         .filter(|&a| a != runtime::RETURN_FROM_X86_ADDR32)
         .collect();
     assert!(builtins.len() <= 4096, "ucdiff: more than 4096 builtins");
@@ -824,8 +824,24 @@ fn load_env(dir: &str, ctx: &Context, stub_heap: u32) -> Env {
     }
 }
 
+/// Verify the binary was built with checked-depth compiled functions (portable `.ll` via
+/// `TCIR_CHECKED_DEPTH=1` or Rust mode), because `ucdiff` bounds callees with `max_depth(2)`.
+fn require_checked_depth(funcs: runtime::CodeMap<runtime::FuncFn>) -> Result<(), &'static str> {
+    if funcs.has_ir_bodies() {
+        Err(
+            "ucdiff: THESEUS_UCDIFF requires checked-depth compiled code (rebuild with TCIR_CHECKED_DEPTH=1)",
+        )
+    } else {
+        Ok(())
+    }
+}
+
 /// Run the harness (see the module comment) and exit.
 pub fn run(ctx: &mut Context) -> ! {
+    if let Err(msg) = require_checked_depth(ctx.funcs) {
+        eprintln!("{msg}");
+        std::process::exit(2);
+    }
     let dir = envvar::var("THESEUS_UCDIFF").unwrap_or_else(|_| ".".into());
     let create = |name: &str| -> std::fs::File {
         match std::fs::File::create(format!("{dir}/{name}")) {
@@ -869,7 +885,7 @@ pub fn run(ctx: &mut Context) -> ! {
             let _ = bin.write_all(bytes);
             off = off.wrapping_add(s as u64);
         }
-        for &(a, _) in ctx.blocks.iter() {
+        for (a, _) in ctx.blocks.iter() {
             let _ = writeln!(txt, "builtin {a:x}");
         }
     }
@@ -1245,5 +1261,46 @@ mod tests {
                 );
             },
         );
+    }
+
+    /// H3: `ucdiff` requires checked-depth compiled code and refuses unchecked native `IrBodies`.
+    #[test]
+    fn require_checked_depth_rejects_ir_bodies() {
+        unsafe extern "C-unwind" fn dummy_enter(
+            _: *mut u8,
+            _: *mut u8,
+            _: u32,
+            _: *const u8,
+        ) -> u64 {
+            0
+        }
+        static OFFSETS: [i32; 1] = [0];
+        static BODIES: runtime::codemap::IrBodies = runtime::codemap::IrBodies {
+            enter: dummy_enter,
+            table: OFFSETS.as_ptr(),
+            len: 1,
+            clear_flags_end: 1,
+            clear_df_end: 1,
+        };
+        static STARTS: [u32; 2] = [0, 1];
+        static ROWS: [u32; 1] = [0];
+        static TABLES_IR: [runtime::CodeTable<runtime::FuncFn>; 1] = [runtime::CodeTable {
+            first: 0x10,
+            starts: &STARTS,
+            rows: &ROWS,
+            fns: &[],
+            ir: Some(&BODIES),
+        }];
+        static TABLES_PORT: [runtime::CodeTable<runtime::FuncFn>; 1] = [runtime::CodeTable {
+            first: 0x10,
+            starts: &STARTS,
+            rows: &ROWS,
+            fns: &[],
+            ir: None,
+        }];
+        let ir_map = runtime::CodeMap(&TABLES_IR);
+        let port_map = runtime::CodeMap(&TABLES_PORT);
+        assert!(super::require_checked_depth(ir_map).is_err());
+        assert!(super::require_checked_depth(port_map).is_ok());
     }
 }
