@@ -23,6 +23,7 @@ const LR_COPYRETURNORG: u32 = 0x4;
 const LR_COPYDELETEORG: u32 = 0x8;
 const LR_CREATEDIBSECTION: u32 = 0x2000;
 
+// Microsoft: "CopyImage function"; Wine: its recorded behaviour (gdi32/testdata/blit_sinks.wine.txt)
 #[win32_derive::dllexport(nolock)]
 pub fn CopyImage(
     ctx: &mut Context,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Bitmaps of any depth: a default colour table for one without, pixels read and written as
 //! R, G, B (`RgbPixels`) for the calls that compute 32-bit colours, and device copies.
+// provenance: clean (Microsoft: BITMAPINFOHEADER, CreateDIBSection; the 8-bit default table is this project's choice)
 
 use std::sync::Arc;
 

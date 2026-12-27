@@ -53,13 +53,22 @@ fn dword(bytes: &[u8], at: usize) -> Option<u32> {
     <[u8; 4]>::try_from(b).ok().map(u32::from_le_bytes)
 }
 
+/// The red, green and blue masks at `at`.
+fn masks_at(bytes: &[u8], at: usize) -> Option<[u32; 3]> {
+    Some([
+        dword(bytes, at)?,
+        dword(bytes, at.checked_add(4)?)?,
+        dword(bytes, at.checked_add(8)?)?,
+    ])
+}
+
 /// The bytes of an image of `width` x `rows` pixels of `bit_count` bits, rows padded to 4 bytes.
 fn image_size(width: u32, rows: u32, bit_count: u16) -> Option<usize> {
     let stride = u64::from(width)
         .checked_mul(u64::from(bit_count))?
         .checked_add(31)?
-        / 32
-        * 4;
+        .checked_div(32)?
+        .checked_mul(4)?;
     usize::try_from(stride.checked_mul(u64::from(rows))?).ok()
 }
 
@@ -103,16 +112,12 @@ impl Dib {
         // A header of 52 bytes or more has the masks in it, at the place where they would
         // follow a shorter one.
         if header >= 52 {
-            for (k, m) in masks.iter_mut().enumerate().take(3) {
-                *m = dword(bytes, 40 + 4 * k)?;
-            }
-            if header >= 56 {
-                masks[3] = dword(bytes, 52)?;
-            }
+            let [r, g, b] = masks_at(bytes, 40)?;
+            let a = if header >= 56 { dword(bytes, 52)? } else { 0 };
+            masks = [r, g, b, a];
         } else if bitfields {
-            for (k, m) in masks.iter_mut().enumerate().take(3) {
-                *m = dword(bytes, at.checked_add(4 * k)?)?;
-            }
+            let [r, g, b] = masks_at(bytes, at)?;
+            masks = [r, g, b, 0];
             at = at.checked_add(12)?;
         }
         let colors = if bit_count <= 8 {
@@ -127,14 +132,16 @@ impl Dib {
         };
         let entry = if core { 3 } else { 4 };
         let table_len = usize::try_from(colors).ok()?.checked_mul(entry)?;
-        let table = bytes
-            .get(at..at.checked_add(table_len)?)?
-            .chunks_exact(entry)
-            .map(|c| match c {
-                &[b, g, r, ..] => [b, g, r, 0],
-                _ => [0; 4],
-            })
-            .collect();
+        let entries = bytes.get(at..at.checked_add(table_len)?)?;
+        let rgbx = |c: &[u8]| match c {
+            &[b, g, r, ..] => [b, g, r, 0],
+            _ => [0; 4],
+        };
+        let table = if core {
+            entries.chunks_exact(3).map(rgbx).collect()
+        } else {
+            entries.chunks_exact(4).map(rgbx).collect()
+        };
         at = at.checked_add(table_len)?;
         let len = image_size(width, height.unsigned_abs(), bit_count)?;
         let bits = bytes.get(at..at.checked_add(len)?)?.to_vec();
@@ -167,7 +174,9 @@ impl Dib {
         let swap = bmp.bit_count == 32 && !bmp.bgrx && !bmp.bitfields;
         let mut bits = vec![0u8; len];
         let row_len = stride.min(bmp.stride() as usize);
-        for (i, out) in bits.chunks_exact_mut(stride.max(1)).enumerate() {
+        for i in 0..bmp.height as usize {
+            let start = i.checked_mul(stride)?;
+            let out = bits.get_mut(start..start.checked_add(stride)?)?;
             // Output rows go bottom-up, as a bottom-up bitmap's memory does.
             let memory_row = if bmp.is_bottom_up {
                 i
@@ -175,8 +184,10 @@ impl Dib {
                 (bmp.height as usize).checked_sub(i)?.checked_sub(1)?
             };
             let from = memory_row.checked_mul(bmp.stride() as usize)?;
-            out.get_mut(..row_len)?
-                .copy_from_slice(rows.get(from..from.checked_add(row_len)?)?);
+            let row = rows.get(from..from.checked_add(row_len)?)?;
+            for (to, from) in out.iter_mut().zip(row) {
+                *to = *from;
+            }
             if swap {
                 for p in out.chunks_exact_mut(4) {
                     p.swap(0, 2);

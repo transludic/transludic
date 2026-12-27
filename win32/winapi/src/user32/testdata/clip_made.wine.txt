@@ -1,5 +1,6 @@
 # Texts and bitmaps the clipboard makes. Not every row of the run is listed.
 # wine: wine-12.0-rc1
+# user32: build_module Loaded L"C:\\windows\\system32\\user32.dll" at 7A890000: builtin
 before: one
 replaced: one
 reopened: one

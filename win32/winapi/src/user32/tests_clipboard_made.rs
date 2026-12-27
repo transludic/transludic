@@ -55,8 +55,7 @@ fn text(ctx: &mut Context, format: u32) -> String {
     }
     let p = crate::kernel32::GlobalLock(ctx, h);
     let step = if format == CF_UNICODETEXT { 2 } else { 1 };
-    let got = (p..)
-        .step_by(step)
+    let got = std::iter::successors(Some(p), |at| at.checked_add(step))
         .map(|at| ctx.memory.read::<u8>(at))
         .take_while(|&b| b != 0)
         .map(char::from)

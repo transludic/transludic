@@ -1,5 +1,6 @@
 # Drawing into a DIB section's compatible bitmap, <call>_<its depth>: the answer and GetPixel of the first three pixels; CopyImage of the section. Not every row of the run is listed.
 # wine: wine-12.0-rc1
+# gdi32: build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 7B2B0000: builtin
 like_4: size=84 bpp=4 height=1
 bitblt_4: ret=1 0000ff 00ff00 ff0000
 stretchdibits_4: ret=1 0000ff 00ff00 ff0000
