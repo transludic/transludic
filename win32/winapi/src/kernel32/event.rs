@@ -2783,7 +2783,12 @@ mod wait_ref_tests {
                     false,
                     crate::Ptr::new(0),
                 );
+                let tid = ctx.thread_id;
                 let (_t, _) = lock().create_thread(&mut ctx, "closer".into(), false, move |ctx| {
+                    // Not before the other thread waits: it may start first.
+                    while !test_event_waiters(h).contains(&tid) {
+                        crate::kernel32::Sleep(ctx, 1);
+                    }
                     assert!(crate::kernel32::CloseHandle(ctx, h));
                     assert!(SetEvent(ctx, h), "the waiter's reference keeps the event");
                 });
