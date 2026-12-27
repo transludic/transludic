@@ -1761,7 +1761,7 @@ static IO_WAITING_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::Atomi
 pub(super) struct IoWaiting(u32);
 
 impl IoWaiting {
-    fn start(h: u32) -> Self {
+    pub(super) fn start(h: u32) -> Self {
         IO_WAITING_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
         IO_WAITING
             .handles
@@ -2218,7 +2218,6 @@ pub fn WriteFile(
         }
         return r.is_some() as u32;
     }
-    let has_views = super::vista::has_writable_views();
     let kernel32 = lock_io(hFile);
     if matches!(
         kernel32.objects.get(crate::HANDLE::from_raw(hFile)),
@@ -2269,24 +2268,27 @@ pub fn WriteFile(
             return Err(None);
         }
         f.write_all(buf).map_err(Some)?;
-        if has_views {
+        // (After the write: a view that is made meanwhile read the file before it, or is known.)
+        if super::vista::has_writable_views() {
             end = f.stream_position().ok();
         }
         Ok::<(), Option<std::io::Error>>(())
     });
+    // The file's views show what was written (Wine run kernel32_view_set_back.c,
+    // kernel32/testdata/view_set_back.wine.txt), before another write to the handle can start: the
+    // later one's bytes are then in both.
+    if res.is_ok()
+        && let Some(end) = end
+        && let Some(path) = handle_path(hFile)
+    {
+        let start = end.saturating_sub(u64::from(nNumberOfBytesToWrite));
+        let written = (lpBuffer.addr, nNumberOfBytesToWrite);
+        super::vista::show_in_views(&mut ctx.memory, &path, start, written);
+    }
     drop(waiting);
     finish_nolock_io();
     match res {
         Ok(()) => {
-            // The file's views show what was written (Wine run kernel32_view_set_back.c,
-            // kernel32/testdata/view_set_back.wine.txt).
-            if let Some(end) = end
-                && let Some(path) = handle_path(hFile)
-            {
-                let start = end.saturating_sub(u64::from(nNumberOfBytesToWrite));
-                let written = (lpBuffer.addr, nNumberOfBytesToWrite);
-                super::vista::show_in_views(&mut ctx.memory, &path, start, written);
-            }
             if nNumberOfBytesToWrite != 0 {
                 runtime::tso_bulk_acquire();
             }

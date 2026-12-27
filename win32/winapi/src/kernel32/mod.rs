@@ -465,6 +465,8 @@ mod tests_valloc_fileview;
 #[cfg(test)]
 mod tests_veh;
 #[cfg(test)]
+mod tests_view_races;
+#[cfg(test)]
 mod tests_view_set_back;
 #[cfg(test)]
 mod tests_view_sizes;
