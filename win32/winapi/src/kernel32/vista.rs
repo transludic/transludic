@@ -984,7 +984,10 @@ fn module_handle_ex(
         set_last_error(87);
         return false;
     }
-    let h = if dwFlags & FROM_ADDRESS != 0 {
+    let h = if dwFlags & FROM_ADDRESS != 0 && name == 0 {
+        // A NULL address names the program (probe/k32_review.c).
+        kernel32::GetModuleHandleA(ctx, Ptr::new(0))
+    } else if dwFlags & FROM_ADDRESS != 0 {
         let found = module_holding(&ctx.memory, name);
         if found.is_none() {
             // A builtin DLL has no image here: only its exports' addresses name it.

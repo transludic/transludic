@@ -198,6 +198,9 @@ fn bad_arguments() {
                 ERROR_INVALID_PARAMETER
             );
             let bad = crate::HANDLE::from_raw(0x1234);
+            // The reserved argument is looked at first (probe/k32_review.c).
+            assert!(!LockFileEx(ctx, bad.to_raw(), FAIL_NOW, 1, 10, 0, OV));
+            assert_eq!(GetLastError(ctx), ERROR_INVALID_PARAMETER);
             assert_eq!(lock_at(ctx, bad, FAIL_NOW, 0, 10), ERROR_INVALID_HANDLE);
             assert_eq!(unlock_at(ctx, bad, 0, 10), ERROR_INVALID_HANDLE);
             // "must have been created with either the GENERIC_READ or GENERIC_WRITE access

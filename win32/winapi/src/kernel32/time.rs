@@ -218,8 +218,8 @@ fn change_in(date: [u16; 8], year: i64) -> Option<Option<i64>> {
     }
     let m = i64::from(month);
     let first = days_from_civil(year, m, 1);
-    let next_month = (m % 12).saturating_add(1);
-    let next = days_from_civil(year.saturating_add(m / 12), next_month, 1);
+    let next_month = m.rem_euclid(12).saturating_add(1);
+    let next = days_from_civil(year.saturating_add(m.div_euclid(12)), next_month, 1);
     // (1970-01-01 was a Thursday, 4 with Sunday 0.)
     let first_weekday = first.saturating_add(4).rem_euclid(7);
     let to_weekday = i64::from(weekday)
@@ -240,22 +240,23 @@ fn system_time_fields(ft: i64) -> Option<[u16; 8]> {
     if ft < 0 {
         return None;
     }
-    let days = (ft / FT_DAY).saturating_sub(DAYS_1601_TO_1970);
+    let days = ft.div_euclid(FT_DAY).saturating_sub(DAYS_1601_TO_1970);
     let (y, m, d) = civil_from_days(days);
     if y > 30827 {
         return None;
     }
-    let ms = ft % FT_DAY / 10_000;
+    // (ft isn't negative here.)
+    let ms = ft.rem_euclid(FT_DAY).div_euclid(10_000);
     Some(
         [
             y,
             m,
             days.saturating_add(4).rem_euclid(7),
             d,
-            ms / 3_600_000,
-            ms / 60_000 % 60,
-            ms / 1000 % 60,
-            ms % 1000,
+            ms.div_euclid(3_600_000),
+            ms.div_euclid(60_000).rem_euclid(60),
+            ms.div_euclid(1000).rem_euclid(60),
+            ms.rem_euclid(1000),
         ]
         .map(|v| v as u16),
     )
@@ -290,7 +291,7 @@ pub fn SystemTimeToTzSpecificLocalTime(
             "kernel32",
             "SystemTimeToTzSpecificLocalTime(NULL zone): the current zone has no daylight saving rules here, so a date of another season gets today's offset"
         );
-        -i64::from(host::wall_clock().1)
+        i64::from(host::wall_clock().1).saturating_neg()
     } else {
         let Some(zone) = TimeZone::read(ctx, lpTimeZoneInformation) else {
             crate::guest::bad_pointer("SystemTimeToTzSpecificLocalTime", lpTimeZoneInformation);

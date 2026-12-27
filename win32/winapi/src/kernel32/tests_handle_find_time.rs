@@ -456,3 +456,22 @@ fn invalid_times_and_zones() {
     assert!(!SystemTimeToTzSpecificLocalTime(&mut ctx, ZONE, UTC, 0));
     assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_PARAMETER);
 }
+
+/// The recorded run's answer (probe/k32_review.c, "huge bias"): the largest DaylightBias, a
+/// January date near the end of the calendar, which is in standard time.
+#[test]
+fn a_huge_daylight_bias_leaves_january() {
+    let mut ctx = context();
+    let zone = Zone {
+        bias: 0,
+        standard: date(10, 5, 3),
+        standard_bias: 0,
+        daylight: date(3, 5, 2),
+        daylight_bias: i32::MAX,
+    };
+    let got = local(&mut ctx, &zone, at(30827, 1, 10, 12, 30));
+    assert_eq!(
+        got.map(|t| [t[0], t[1], t[3], t[4], t[5]]),
+        Ok([30827, 1, 10, 12, 30])
+    );
+}

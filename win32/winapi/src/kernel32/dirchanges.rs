@@ -29,6 +29,7 @@ use runtime::Context;
 use crate::{HANDLE, Ptr};
 
 use super::change::{FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME};
+use super::overlapped::Overlapped;
 
 /// Wine: dlls/ntdll/unix/file.c FILE_NOTIFY_ALL (every FILE_NOTIFY_CHANGE_* bit).
 const FILE_NOTIFY_ALL: u32 = 0x17f;
@@ -332,8 +333,7 @@ fn finish(ctx: &mut Context, handle: u32, req: Request, status: u32, bytes: u32)
         return;
     }
     // The IO_STATUS_BLOCK at the start of the OVERLAPPED: Internal, InternalHigh.
-    ctx.memory.write::<u32>(req.ov, status);
-    ctx.memory.write::<u32>(req.ov.wrapping_add(4), bytes);
+    Overlapped::new(ctx, req.ov).set_result(ctx, status, bytes);
     if req.routine != 0 {
         // Wine: kernelbase invoke_completion(RtlNtStatusToDosError(status), bytes, ov).
         let error = super::file::status_to_error(status);
@@ -412,7 +412,7 @@ pub fn ReadDirectoryChangesW(
     } else if lpCompletionRoutine != 0 {
         (0, lpCompletionRoutine)
     } else {
-        (ctx.memory.read::<u32>(lpOverlapped.wrapping_add(16)), 0)
+        (Overlapped::new(ctx, lpOverlapped).event(ctx), 0)
     };
     let req = Request {
         buffer: lpBuffer,
