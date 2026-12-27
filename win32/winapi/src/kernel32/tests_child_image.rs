@@ -153,7 +153,7 @@ fn suspended_child_address_space() {
                 // ReadProcessMemory of the PEB (sizeof(PEB) bytes): ImageBaseAddress at 8.
                 let child_peb = 0x5000;
                 assert!(
-                    ReadProcessMemory(&mut ctx, hp, peb, child_peb, 0x250, 0),
+                    ReadProcessMemory(&mut ctx, hp, peb, child_peb, crate::Uptr(0x250), 0),
                     "{i}: ReadProcessMemory of the PEB, err {}",
                     last_error()
                 );
@@ -184,7 +184,14 @@ fn suspended_child_address_space() {
                 if access != 0x01 {
                     let buf = 0x7000;
                     assert!(
-                        ReadProcessMemory(&mut ctx, hp, addr, buf, DATA.len() as u32, 0),
+                        ReadProcessMemory(
+                            &mut ctx,
+                            hp,
+                            addr,
+                            buf,
+                            crate::Uptr(DATA.len() as u64),
+                            0
+                        ),
                         "{i}: ReadProcessMemory() error {}",
                         last_error()
                     );

@@ -503,18 +503,46 @@ fn suspended_child_without_image() {
                 ctx.memory.write::<u32>(got, 1);
             };
             fill(&mut ctx);
-            assert!(ReadProcessMemory(&mut ctx, hp, a, buf, 0x1000, got));
+            assert!(ReadProcessMemory(
+                &mut ctx,
+                hp,
+                a,
+                buf,
+                crate::Uptr(0x1000),
+                got
+            ));
             assert_eq!(ctx.memory.read::<u32>(got), 0x1000);
             assert!((0..0x1000).all(|i| ctx.memory.read::<u8>(buf + i) == 0));
             // 4668-4672: through the no-access page, nothing.
             fill(&mut ctx);
-            assert!(!ReadProcessMemory(&mut ctx, hp, a, buf, 0x2000, got));
+            assert!(!ReadProcessMemory(
+                &mut ctx,
+                hp,
+                a,
+                buf,
+                crate::Uptr(0x2000),
+                got
+            ));
             assert_eq!(ctx.memory.read::<u32>(got), 0);
             assert_eq!(last_error(), ERROR_PARTIAL_COPY);
             // A reserved page; memory that is free there.
-            assert!(!ReadProcessMemory(&mut ctx, hp, a + 0x2000, buf, 4, got));
+            assert!(!ReadProcessMemory(
+                &mut ctx,
+                hp,
+                a + 0x2000,
+                buf,
+                crate::Uptr(4),
+                got
+            ));
             assert_eq!(last_error(), ERROR_PARTIAL_COPY);
-            assert!(!ReadProcessMemory(&mut ctx, hp, a + 0x10000, buf, 4, got));
+            assert!(!ReadProcessMemory(
+                &mut ctx,
+                hp,
+                a + 0x10000,
+                buf,
+                crate::Uptr(4),
+                got
+            ));
             assert_eq!(last_error(), ERROR_PARTIAL_COPY);
 
             // The PEB page: taken, and shown so.

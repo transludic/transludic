@@ -115,7 +115,7 @@ fn four_bytes_32() {
             u32::MAX,
             0x4000,
             0x5000,
-            16,
+            crate::Uptr(16),
             OUT
         ));
         assert_eq!(four(&ctx, OUT, "ReadProcessMemory"), 16);
@@ -414,6 +414,11 @@ mod x64 {
                 assert_eq!(got, ok, "{what}");
                 assert_eq!(stored(&ctx, OUT, what), count, "{what}");
             }
+            // A SIZE_T of 4 GB and 16 bytes is refused, not read as 16 bytes.
+            poison(&mut ctx);
+            let args = [PROCESS, 0x4000, 0x5000, 0x1_0000_0010, out];
+            assert_eq!(call_win64(&mut ctx, ReadProcessMemory_win64, &args), 0);
+            assert_eq!(stored(&ctx, OUT, "4 GB"), 0);
 
             // The file part: a pointer into the buffer, NULL after a trailing backslash.
             let (name, wide, buffer) = (0x4000u32, 0x4100u32, 0x6000u64);

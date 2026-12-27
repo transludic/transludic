@@ -1458,21 +1458,26 @@ pub fn ReadProcessMemory(
     hProcess: u32,
     lpBaseAddress: u32,
     lpBuffer: u32,
-    nSize: u32,
+    nSize: crate::Uptr,
     lpNumberOfBytesRead: u32,
 ) -> bool {
     let count = crate::guest::ptr_size(ctx); // *lpNumberOfBytesRead is a SIZE_T
     // Wine: dlls/ntdll/unix/virtual.c NtReadVirtualMemory checks the buffer first: a NULL (page
     // 0 included) or unmapped one is STATUS_ACCESS_VIOLATION, ERROR_NOACCESS, nothing read.
-    if !guest_range_mapped(lpBuffer, nSize) {
+    // (A size of 4 GB or more fits in no mapping: it fails the same way, not cut to 32 bits.)
+    let size = u32::try_from(nSize.0).ok();
+    let Some(nSize) = size.filter(|&n| guest_range_mapped(lpBuffer, n)) else {
         if lpNumberOfBytesRead != 0 && guest_range_mapped(lpNumberOfBytesRead, count) {
             crate::guest::write_ptr(ctx, lpNumberOfBytesRead, 0);
         }
         // (The real result, not a stand-in for a fault: no faked line.)
-        log::warn!("ReadProcessMemory: buffer {lpBuffer:#x} ({nSize:#x} bytes) isn't writable");
+        log::warn!(
+            "ReadProcessMemory: buffer {lpBuffer:#x} ({:#x} bytes) isn't writable",
+            nSize.0
+        );
         set_last_error(ERROR_NOACCESS);
         return false;
-    }
+    };
     // Wine: server/process.c DECL_HANDLER(read_process_memory) (PROCESS_VM_READ)
     if !super::selfproc::allows(hProcess, super::selfproc::PROCESS_VM_READ) {
         if lpNumberOfBytesRead != 0 && guest_range_mapped(lpNumberOfBytesRead, count) {
