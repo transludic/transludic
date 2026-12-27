@@ -1100,6 +1100,11 @@ fn system_info64() -> Vec<u8> {
 pub fn GetSystemInfo(ctx: &mut Context, lpSystemInfo: u32) {
     let p = lpSystemInfo;
     if ctx.cpu.long_mode() {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "GetSystemInfo: a 64-bit program's lpMaximumApplicationAddress is the top of the guest memory, not Windows' 0x7FFF_FFFE_FFFF"
+        );
         if !crate::guest::write_user(&mut ctx.memory, p, &system_info64()) {
             crate::guest::bad_pointer("GetSystemInfo", p);
         }

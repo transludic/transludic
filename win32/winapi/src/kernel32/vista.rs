@@ -69,6 +69,11 @@ pub fn InitializeSListHead(ctx: &mut Context, ListHead: u32) {
     ctx.memory.write::<u64>(ListHead, 0);
     if ctx.cpu.long_mode() {
         ctx.memory.write::<u64>(ListHead.wrapping_add(8), 0);
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "InitializeSListHead: a 64-bit SLIST_HEADER holds the list in its first 8 bytes, 32-bit fashion, not in Windows' 16-byte format of depth, sequence and pointer"
+        );
     }
 }
 
