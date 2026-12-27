@@ -702,7 +702,7 @@ fn services(ctx: &mut Context, ds: u32, es: u32, mut sim: Option<&mut SimSegs>) 
         }
         // Free memory (selector es).
         0x49 => {
-            if dpmi::dos_free(ctx.get_sreg(0)) {
+            if dpmi::dos_free(ctx, ctx.get_sreg(0)) {
                 ok(ctx);
             } else {
                 err(ctx, 9);
@@ -720,7 +720,7 @@ fn services(ctx: &mut Context, ds: u32, es: u32, mut sim: Option<&mut SimSegs>) 
             } else if sel == SEL_PSP {
                 ok(ctx);
             } else {
-                match dpmi::dos_resize(sel, paras) {
+                match dpmi::dos_resize(ctx, sel, paras) {
                     Ok(()) => ok(ctx),
                     Err(Some(max)) => {
                         ctx.cpu.regs.ebx = max;
@@ -940,9 +940,12 @@ fn resize_break(ctx: &mut Context, pages: u32) {
         Some(end) if end <= limit => {
             // set_floor also gives the heap back on a shrink; an image reaching past the
             // heap's first block needs nothing reserved.
+            let from = st.heap.floor();
             let floored = st.heap.set_floor(end) || end <= st.prog_top;
             drop(st);
             if floored {
+                // Pages of a freed 0501h block may hold code again (nothing if the break shrank).
+                runtime::interp_api::add_code_range(from, end, false);
                 runtime::note_guest_top(end);
                 ok(ctx);
             } else {

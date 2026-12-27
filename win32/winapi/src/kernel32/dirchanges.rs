@@ -82,6 +82,14 @@ static ANY: AtomicBool = AtomicBool::new(false);
 /// Results of completed calls without an OVERLAPPED, by their event: (status, bytes).
 static SYNC_RESULTS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
 
+/// OVERLAPPEDs of requests taken off their watch whose IO_STATUS_BLOCK isn't written yet: still
+/// pending for a thread that looks meanwhile (threads run at once). Added under `watches`.
+static COMPLETING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn completing() -> std::sync::MutexGuard<'static, Vec<u32>> {
+    COMPLETING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Whether any watch exists (tests: the flag goes with the last watch).
 #[cfg(test)]
 pub(super) fn any_watch() -> bool {
@@ -186,6 +194,7 @@ pub(crate) fn forget(ctx: &mut Context, handle: u32) {
             if w.handle != handle {
                 return true;
             }
+            completing().extend(w.requests.iter().map(|r| r.ov).filter(|&ov| ov != 0));
             ended.extend(w.requests.drain(..));
             false
         });
@@ -216,9 +225,10 @@ pub(crate) fn cancel(
     for w in watches().iter_mut().filter(|w| w.handle == handle) {
         let (gone, kept) = std::mem::take(&mut w.requests)
             .into_iter()
-            .partition(|r: &Request| {
+            .partition::<VecDeque<_>, _>(|r: &Request| {
                 thread.is_none_or(|t| r.thread_id == t) && ov.is_none_or(|o| o != 0 && r.ov == o)
             });
+        completing().extend(gone.iter().map(|r| r.ov).filter(|&ov| ov != 0));
         w.requests = kept;
         ended.extend(gone);
     }
@@ -231,11 +241,12 @@ pub(crate) fn cancel(
 
 /// Whether a request with OVERLAPPED `ov` is outstanding (GetOverlappedResult waits for it).
 pub(crate) fn is_pending(ov: u32) -> bool {
-    ANY.load(Ordering::Relaxed)
-        && ov != 0
-        && watches()
-            .iter()
-            .any(|w| w.requests.iter().any(|r| r.ov == ov))
+    if ov == 0 {
+        return false;
+    }
+    // (With the last watch closed, its requests may still be completing.)
+    let ws = watches();
+    ws.iter().any(|w| w.requests.iter().any(|r| r.ov == ov)) || completing().contains(&ov)
 }
 
 /// FILE_NOTIFY_INFORMATION records of `changes` for a `len`-byte buffer: (status, bytes, data).
@@ -292,6 +303,7 @@ pub(crate) fn deliver(ctx: &mut Context) {
         let Some(req) = w.requests.pop_front() else {
             continue;
         };
+        completing().extend((req.ov != 0).then_some(req.ov));
         let changes = std::mem::take(&mut w.changes);
         let result = if w.want_data {
             records(&changes, req.len, w.overflowed)
@@ -318,11 +330,19 @@ pub(crate) fn deliver(ctx: &mut Context) {
     }
 }
 
+/// Tests: run as a request taken off its watch is about to get its result.
+#[cfg(test)]
+pub(super) static BEFORE_FINISH: Mutex<Option<fn()>> = Mutex::new(None);
+
 /// Complete `req` with `status` and `bytes` (its buffer already written): a waiting call without
 /// an OVERLAPPED gets the result; otherwise the OVERLAPPED's IO_STATUS_BLOCK is written and the
 /// completion routine queued, or the event set and a completion packet queued. The request was
 /// pending, so this happens whatever the status (Wine: server/async.c async_set_result).
 fn finish(ctx: &mut Context, handle: u32, req: Request, status: u32, bytes: u32) {
+    #[cfg(test)]
+    if let Some(f) = *BEFORE_FINISH.lock().unwrap_or_else(|e| e.into_inner()) {
+        f();
+    }
     if req.ov == 0 {
         SYNC_RESULTS
             .lock()
@@ -331,9 +351,21 @@ fn finish(ctx: &mut Context, handle: u32, req: Request, status: u32, bytes: u32)
         super::event::signal_event(HANDLE::from_raw(req.event));
         return;
     }
-    // The IO_STATUS_BLOCK at the start of the OVERLAPPED: Internal, InternalHigh.
-    ctx.memory.write::<u32>(req.ov, status);
+    // The IO_STATUS_BLOCK at the start of the OVERLAPPED, Internal (the status) last: a thread
+    // that polls it reads InternalHigh and the buffer once it isn't STATUS_PENDING.
     ctx.memory.write::<u32>(req.ov.wrapping_add(4), bytes);
+    std::sync::atomic::fence(Ordering::Release);
+    ctx.memory.write::<u32>(req.ov, status);
+    {
+        // (One entry: another request may use the same OVERLAPPED.)
+        let mut gone = false;
+        completing().retain(|&ov| {
+            gone || ov != req.ov || {
+                gone = true;
+                false
+            }
+        });
+    }
     if req.routine != 0 {
         // Wine: kernelbase invoke_completion(RtlNtStatusToDosError(status), bytes, ov).
         let error = super::file::status_to_error(status);

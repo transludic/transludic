@@ -180,7 +180,7 @@ fn open(ctx: &Context, addr: u32, ansi: bool) -> u32 {
 /// Wine: dlls/user32/winstation.c CreateWindowStationA -> CreateWindowStationW
 /// (NtUserCreateWindowStation): a NULL or empty name is the default station's; an existing
 /// station is opened (ERROR_ALREADY_EXISTS) unless CWF_CREATE_ONLY.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateWindowStationA(
     ctx: &mut Context,
     lpwinsta: u32,
@@ -192,7 +192,7 @@ pub fn CreateWindowStationA(
 }
 
 /// Wine: dlls/user32/winstation.c CreateWindowStationW.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateWindowStationW(
     ctx: &mut Context,
     lpwinsta: u32,
@@ -206,7 +206,7 @@ pub fn CreateWindowStationW(
 /// Wine: dlls/user32/winstation.c OpenWindowStationA -> OpenWindowStationW
 /// (NtUserOpenWindowStation): a new handle to a station by name; ERROR_FILE_NOT_FOUND when there's
 /// none.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn OpenWindowStationA(
     ctx: &mut Context,
     lpszWinSta: u32,
@@ -217,7 +217,7 @@ pub fn OpenWindowStationA(
 }
 
 /// Wine: dlls/user32/winstation.c OpenWindowStationW.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn OpenWindowStationW(
     ctx: &mut Context,
     lpszWinSta: u32,
@@ -231,7 +231,7 @@ pub fn OpenWindowStationW(
 /// (close_winstation; winstation_close_handle refuses the process's station handle:
 /// ERROR_ACCESS_DENIED). A handle that isn't a station's is ERROR_INVALID_HANDLE. A station goes
 /// with its last handle.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CloseWindowStation(_ctx: &mut Context, hWinSta: u32) -> bool {
     with(|s| {
         let Some(&id) = s.handles.get(&hWinSta) else {
@@ -255,14 +255,14 @@ pub fn CloseWindowStation(_ctx: &mut Context, hWinSta: u32) -> bool {
 
 /// Wine: dlls/win32u/winstation.c NtUserGetProcessWindowStation: the process's station handle,
 /// the same one on every call.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetProcessWindowStation(_ctx: &mut Context) -> u32 {
     with(|s| s.process)
 }
 
 /// Wine: dlls/win32u/winstation.c NtUserSetProcessWindowStation (server set_process_winstation):
 /// any station handle becomes the process's; another handle is ERROR_INVALID_HANDLE.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetProcessWindowStation(_ctx: &mut Context, hWinSta: u32) -> bool {
     with(|s| {
         if !s.handles.contains_key(&hWinSta) {
@@ -331,7 +331,7 @@ fn object_flags(
 /// ANSI; too small a buffer is ERROR_INSUFFICIENT_BUFFER with the needed size in UTF-16 bytes.
 /// Other indexes as dlls/win32u/winstation.c NtUserGetObjectInformation (UOI_FLAGS, else
 /// ERROR_INVALID_PARAMETER). Only window stations are user objects here.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetUserObjectInformationA(
     ctx: &mut Context,
     hObj: u32,
@@ -377,7 +377,7 @@ pub fn GetUserObjectInformationA(
 
 /// Wine: dlls/win32u/winstation.c NtUserGetObjectInformation: the needed size in bytes is set
 /// first; a smaller buffer is ERROR_INSUFFICIENT_BUFFER.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetUserObjectInformationW(
     ctx: &mut Context,
     hObj: u32,

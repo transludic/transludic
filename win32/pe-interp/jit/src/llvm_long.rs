@@ -42,6 +42,7 @@ struct Emit<'a> {
     s: String,
     m: &'a mut Shared,
     native: bool,
+    cov_sym: Option<&'a str>,
     /// A number for each temporary and label the emitter makes itself.
     n: u32,
 }
@@ -68,12 +69,13 @@ pub const GLOBALS: [&str; 5] = [
 const BUILTIN_AT: &str = "tcir_long_builtin_at";
 
 impl<'a> Emit<'a> {
-    fn new(f: &'a Func, m: &'a mut Shared, native: bool) -> Self {
+    fn new(f: &'a Func, m: &'a mut Shared, native: bool, cov_sym: Option<&'a str>) -> Self {
         Emit {
             f,
             s: String::new(),
             m,
             native,
+            cov_sym,
             n: 0,
         }
     }
@@ -216,6 +218,34 @@ impl<'a> Emit<'a> {
         // The spin checks' count of times round (Op::Spin), one for the function's loops.
         self.line("%spins = alloca i32");
         self.line("store i32 0, ptr %spins");
+        if f.hooked {
+            self.line(format!("%hook_at = icmp eq i32 %entry, {}", f.entry as i32));
+            self.line("br i1 %hook_at, label %hook_chk, label %hook_cont");
+            self.mark("hook_chk");
+            let call = self.call(
+                "i64",
+                "tcir_entry_hook",
+                &[
+                    ("ptr".into(), "%st".into()),
+                    ("i32".into(), format!("{}", f.entry as i32)),
+                ],
+            );
+            self.line(format!("%hook_w = {call}"));
+            self.line("%hook_hit = icmp slt i64 %hook_w, 0");
+            self.line("br i1 %hook_hit, label %hook_ret, label %hook_cont");
+            self.mark("hook_ret");
+            self.line("%hook_u = and i64 %hook_w, 9223372036854775807");
+            self.line("%hook_k = lshr i64 %hook_u, 32");
+            self.line(format!("%hook_j = icmp eq i64 %hook_k, {}", ir::EXIT_JUMP));
+            self.line("%hook_b = and i64 %hook_u, 4294967295");
+            self.line(format!(
+                "%hook_up = or i64 %hook_b, {}",
+                u64::from(ir::EXIT_UNWIND) << 32
+            ));
+            self.line("%hook_r = select i1 %hook_j, i64 %hook_up, i64 %hook_u");
+            self.line("ret i64 %hook_r");
+            self.mark("hook_cont");
+        }
         self.load_state();
         let mut sw = "switch i32 %entry, label %noentry [".to_string();
         for b in f.blocks.iter().filter(|b| b.label.part == 0) {
@@ -497,6 +527,27 @@ impl<'a> Emit<'a> {
                 self.line("call void @tcir_safepoint()");
                 self.line(format!("br label %{g}_on"));
                 self.mark(&format!("{g}_on"));
+            }
+            Op::Cov { idx, tick } => {
+                let sym = self.cov_sym.unwrap_or("tcir_cov");
+                self.m
+                    .decls
+                    .insert(format!("@{sym} = external global [0 x i8]"));
+                let g = format!("g{bi}_{k}");
+                self.line(format!("%{g}_p = getelementptr i8, ptr @{sym}, i64 {idx}"));
+                if *tick == 0 {
+                    self.line(format!("store i8 1, ptr %{g}_p, align 1"));
+                } else {
+                    self.m
+                        .decls
+                        .insert("declare void @tcir_cov_tick(i64)".to_string());
+                    self.line(format!("%{g}_v = load i8, ptr %{g}_p, align 1"));
+                    self.line(format!("%{g}_i = add i8 %{g}_v, 1"));
+                    self.line(format!("%{g}_s = icmp eq i8 %{g}_v, -1"));
+                    self.line(format!("%{g}_n = select i1 %{g}_s, i8 -1, i8 %{g}_i"));
+                    self.line(format!("store i8 %{g}_n, ptr %{g}_p, align 1"));
+                    self.line(format!("call void @tcir_cov_tick(i64 {tick})"));
+                }
             }
             Op::Call {
                 sym,
@@ -859,6 +910,13 @@ define internal {ll} @sse_nan_{suffix}({ll} %r, {ll} %a, {ll} %b) noinline cold 
                     }
                 };
                 self.line(format!("%c{k}_r = call i32 {call}"));
+                // `next` may also come back because the program jumped there (a builtin's
+                // redirect, an exception handler resuming, a jump from another chunk) with an
+                // outer activation's stack, and `Context::unwinding` tells which. Nobody asks
+                // here: this frame goes on for that activation, and every call above it sees
+                // an address that isn't its own. That is right only as long as nothing of the
+                // guest's stays in host registers across a call: everything is read again from
+                // the state now.
                 self.load_state();
                 let then = self.edge(then, &mut pending);
                 self.line(format!("%c{k}_ok = icmp eq i32 %c{k}_r, {expect}"));
@@ -866,6 +924,18 @@ define internal {ll} @sse_nan_{suffix}({ll} %r, {ll} %a, {ll} %b) noinline cold 
                 self.mark(&format!("c{k}_away"));
                 // The state is the callee's, in the Context already.
                 self.leave_at(ir::EXIT_UNWIND, &format!("%c{k}_r"), true);
+            }
+            Term::Trap { code, at } => {
+                let k = self.fresh();
+                self.store_state();
+                let args = [
+                    ("ptr".to_string(), "%st".to_string()),
+                    ("i32".to_string(), code.to_string()),
+                    ("i32".to_string(), at.to_string()),
+                ];
+                let call = self.call("i32", "tcir_long_trap", &args);
+                self.line(format!("%t{k}_r = {call}"));
+                self.leave_at(ir::EXIT_UNWIND, &format!("%t{k}_r"), true);
             }
         }
         for (l, kind, pc) in pending {
@@ -878,11 +948,20 @@ define internal {ll} @sse_nan_{suffix}({ll} %r, {ll} %a, {ll} %b) noinline cold 
 /// The module with `funcs`: its text, for an x86-64 build (`native`) or any other, and the
 /// C entries of translated functions it calls (`tcc_<owner>`), which tc defines for it.
 pub fn module(funcs: &[Func], native: bool) -> (String, BTreeSet<u32>) {
+    module_with_cov(funcs, native, None)
+}
+
+/// Like `module`, using `cov_sym` (default `"tcir_cov"`) for `Op::Cov` byte array accesses.
+pub fn module_with_cov(
+    funcs: &[Func],
+    native: bool,
+    cov_sym: Option<&str>,
+) -> (String, BTreeSet<u32>) {
     let mut shared = Shared::default();
     let mut body = String::new();
     let mut owners = BTreeSet::new();
     for f in funcs {
-        let mut e = Emit::new(f, &mut shared, native);
+        let mut e = Emit::new(f, &mut shared, native, cov_sym);
         e.body();
         body.push_str(&e.s);
         for b in &f.blocks {

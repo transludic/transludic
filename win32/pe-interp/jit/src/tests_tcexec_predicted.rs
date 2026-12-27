@@ -4,7 +4,8 @@
 //! runtime. Compared with the interpreter on a hit, on both kinds of miss and at the depth
 //! bound (deusex-web issue 3023).
 
-use crate::tests_tcexec_body::{at, link_predicted, none};
+use crate::calls::X86_64_CHECKED;
+use crate::tests_tcexec_body::{at, link_predicted, link_predicted_row, none};
 use crate::tests_tcexec_fns::{CODE, DATA, DONE, b};
 use iced_x86::code_asm::*;
 use std::collections::HashMap;
@@ -14,33 +15,37 @@ use std::collections::HashMap;
 #[test]
 fn a_predicted_call_is_direct() {
     let _serial = crate::tests_exec::serial();
-    let caller = b(|a| {
-        a.mov(ebx, dword_ptr(DATA))?;
-        a.push(ecx)?;
-        a.call(ebx)?;
-        a.add(eax, edx)?;
-        a.pop(ecx)?;
-        a.ret()
-    });
-    let predicted = b(|a| {
-        a.add(edx, eax)?;
-        a.xor(ah, dl)?;
-        a.mov(esi, dword_ptr(esp + 4))?;
-        a.ret()
-    });
-    let other = b(|a| {
-        a.sub(edx, ecx)?;
-        a.lea(edi, dword_ptr(edi + edx * 2 + 3))?;
-        a.ret()
-    });
-    let rust = b(|a| {
-        a.imul_2(edx, eax)?;
-        a.ret()
-    });
+    let make = || {
+        let caller = b(|a| {
+            a.mov(ebx, dword_ptr(DATA))?;
+            a.push(ecx)?;
+            a.call(ebx)?;
+            a.add(eax, edx)?;
+            a.pop(ecx)?;
+            a.ret()
+        });
+        let predicted = b(|a| {
+            a.add(edx, eax)?;
+            a.xor(ah, dl)?;
+            a.mov(esi, dword_ptr(esp + 4))?;
+            a.ret()
+        });
+        let other = b(|a| {
+            a.sub(edx, ecx)?;
+            a.lea(edi, dword_ptr(edi + edx * 2 + 3))?;
+            a.ret()
+        });
+        let rust = b(|a| {
+            a.imul_2(edx, eax)?;
+            a.ret()
+        });
+        (vec![caller, predicted, other], vec![rust])
+    };
+    let (funs, rust) = make();
     let Some(mut l) = link_predicted(
         "body_predicted",
-        vec![caller, predicted, other],
-        vec![rust],
+        funs,
+        rust,
         &HashMap::new(),
         Default::default(),
         Some(&[CODE]),
@@ -48,7 +53,7 @@ fn a_predicted_call_is_direct() {
     ) else {
         return;
     };
-    // One call of the predicted body, made in the caller.
+    // One call of the predicted body, made in the caller, with no native depth check.
     let direct = format!("@tr_{:x}(", at(1));
     let text = &l.text[0];
     let calls: Vec<&str> = (text.lines())
@@ -56,13 +61,30 @@ fn a_predicted_call_is_direct() {
         .collect();
     assert_eq!(calls.len(), 1, "{text}");
     assert!(text.contains(&format!("i32 {}, label %", at(1))), "{text}");
+    assert!(!text.contains("@tcir_max_depth"), "{text}");
     for target in [at(1), at(2), at(3)] {
         let to = move |ctx: &mut runtime::Context| ctx.memory.write::<u32>(DATA, target);
         l.run(DONE, to);
-        // At the bound the call isn't made, whichever the target: the function is left at it.
-        unsafe { *l.m.limit = 2 };
-        l.run(target, to);
-        unsafe { *l.m.limit = 9 };
+    }
+    // On the explicit finite-depth checked row, the bound still refuses every target.
+    let (funs, rust) = make();
+    let mut lc = link_predicted_row(
+        "body_predicted_checked",
+        funs,
+        rust,
+        &HashMap::new(),
+        Default::default(),
+        Some(&[CODE]),
+        &[at(1)],
+        &X86_64_CHECKED,
+    )
+    .unwrap();
+    for target in [at(1), at(2), at(3)] {
+        let to = move |ctx: &mut runtime::Context| ctx.memory.write::<u32>(DATA, target);
+        lc.run(DONE, to);
+        unsafe { *lc.m.limit = 2 };
+        lc.run(target, to);
+        unsafe { *lc.m.limit = 9 };
     }
 }
 
@@ -168,9 +190,10 @@ fn unpredicted_indirect_uses_tr_via_fast_cache_and_fallbacks() {
         install_leaf(&mut ctx, at(1), callee1),
         install_leaf(&mut ctx, at(2), callee2),
     ];
+    let row = crate::calls::Row::of(std::env::consts::ARCH).unwrap_or(&X86_64);
     let by_pc: HashMap<u32, &crate::ir::Region> = regions.iter().map(|r| (r.pc, r)).collect();
     let mut plan = llvm::Indirect::new(&regions, &[], |_| true);
-    plan.registers = Some(&X86_64);
+    plan.registers = Some(row);
     plan.return_flags([CODE].into());
     plan.read_flags(BTreeSet::new());
     let resolve = |pc| Some(format!("tcc_{pc:x}"));
@@ -179,7 +202,7 @@ fn unpredicted_indirect_uses_tr_via_fast_cache_and_fallbacks() {
         .map(|r| {
             llvm::module_tc_linked(r, &by_pc, &resolve, &plan)
                 .1
-                .expect("x86_64 body")
+                .expect("native body")
         })
         .collect();
     assert!(texts[0].contains("@tr_via("), "{}", texts[0]);
@@ -187,8 +210,8 @@ fn unpredicted_indirect_uses_tr_via_fast_cache_and_fallbacks() {
 
     let export_bodies = format!(
         "{}{}@tcx_tr1 = dso_local constant ptr @tr_{:x}\n@tcx_tr2 = dso_local constant ptr @tr_{:x}\n",
-        X86_64.declare(&format!("tr_{:x}", at(1))),
-        X86_64.declare(&format!("tr_{:x}", at(2))),
+        row.declare(&format!("tr_{:x}", at(1))),
+        row.declare(&format!("tr_{:x}", at(2))),
         at(1),
         at(2)
     );
@@ -238,13 +261,15 @@ fn unpredicted_indirect_uses_tr_via_fast_cache_and_fallbacks() {
     );
     assert_eq!(ctx.depth, 2);
 
-    // 3. Depth bound refusal on warm hit leaves with EXIT_UNWIND and 0 @tcir_call calls.
-    let limit = m.limit;
-    unsafe { *limit = 2 };
-    m.reset_extern_calls("tcir_call");
-    run_once(&mut ctx, at(1), at(1));
-    assert_eq!(m.extern_calls("tcir_call"), 0);
-    unsafe { *limit = 9 };
+    // 3. Default native X86_64 `@tr_via` omits `@tcir_max_depth`; on `X86_64_CHECKED` it
+    //    enforces the finite depth bound and returns `EXIT_UNWIND` with 0 `@tcir_call` calls.
+    let unchecked_via = llvm::tcir_via_only(&X86_64, "");
+    assert!(
+        !unchecked_via.contains("@tcir_max_depth"),
+        "{unchecked_via}"
+    );
+    let checked_via = llvm::tcir_via_only(&crate::calls::X86_64_CHECKED, "");
+    assert!(checked_via.contains("@tcir_max_depth"), "{checked_via}");
 
     // 4. Non-fast flag modes (IR_FLAGS_KEEP, IR_FLAGS_CLEAR_DF) and colliding PCs fall back.
     for (pc, flags) in [
@@ -337,9 +362,10 @@ fn iat_call_verifies_slot_and_falls_back_when_patched() {
         })
         .expect("caller has a call");
 
+    let row = crate::calls::Row::of(std::env::consts::ARCH).unwrap_or(&X86_64);
     let by_pc: HashMap<u32, &crate::ir::Region> = regions.iter().map(|r| (r.pc, r)).collect();
     let mut plan = llvm::Indirect::new(&regions, &[], |_| true);
-    plan.registers = Some(&X86_64);
+    plan.registers = Some(row);
     plan.return_flags([CODE].into());
     plan.read_flags(BTreeSet::new());
     plan.iat_calls.insert(call_site.0, (EXPECTED_THUNK, 0));
@@ -349,7 +375,7 @@ fn iat_call_verifies_slot_and_falls_back_when_patched() {
         .map(|r| {
             llvm::module_tc_linked(r, &by_pc, &resolve, &plan)
                 .1
-                .expect("x86_64 body")
+                .expect("native body")
         })
         .collect();
     assert!(texts[0].contains("@tr_via_iat("), "{}", texts[0]);
@@ -359,10 +385,10 @@ fn iat_call_verifies_slot_and_falls_back_when_patched() {
         "@tcx_iat_tbl = dso_local constant [1 x ptr] [ptr inttoptr (i64 {} to ptr)]\n\
          {}@tcx_hook_tr = dso_local constant ptr @tr_{:x}\n",
         mock_stdcall_builtin as *const () as usize,
-        X86_64.declare(&format!("tr_{:x}", at(1))),
+        row.declare(&format!("tr_{:x}", at(1))),
         at(1)
     );
-    let via_iat = llvm::tcir_via_iat_only(&X86_64, "tcx_iat_tbl", &iat_table);
+    let via_iat = llvm::tcir_via_iat_only(row, "tcx_iat_tbl", &iat_table);
     let extra = format!("{iat_table}{via_iat}");
     let st = stubs(&BTreeSet::new());
     let mods: Vec<&str> = texts

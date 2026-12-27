@@ -40,3 +40,49 @@ fn cross_thread_make_current_and_delete_return_error_busy() {
         },
     );
 }
+
+/// TerminateThread of a thread with a current context (`release_owner`): no guest thread owns the
+/// context any more, but its state is still loaded in the host thread. Making it current is refused
+/// until that thread stops (`thread_exiting`); a context deleted meanwhile stays deleted.
+#[test]
+fn terminated_threads_context_is_busy_until_the_thread_stops() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::terminated_threads_context_is_busy_until_the_thread_stops"
+        ),
+        || {
+            const MAIN: u32 = 1;
+            for delete in [false, true] {
+                let h = contexts::create();
+                let (held_tx, held) = std::sync::mpsc::channel();
+                let (stop, stop_rx) = std::sync::mpsc::channel::<()>();
+                let worker = std::thread::spawn(move || {
+                    assert!(contexts::make_current_on(h, 2));
+                    held_tx.send(()).unwrap();
+                    stop_rx.recv().unwrap();
+                    contexts::thread_exiting(2);
+                });
+                held.recv().unwrap();
+                assert!(contexts::owner_conflict(h, MAIN));
+
+                contexts::release_owner(2);
+                assert!(!contexts::owner_conflict(h, MAIN));
+                assert!(!contexts::make_current_on(h, MAIN), "its state is taken");
+                assert_eq!(contexts::current(), 0);
+                if delete {
+                    assert!(contexts::delete(h));
+                }
+
+                stop.send(()).unwrap();
+                worker.join().unwrap();
+                assert_eq!(contexts::is_context(h), !delete);
+                assert_eq!(contexts::make_current_on(h, MAIN), !delete);
+                if !delete {
+                    assert!(contexts::release());
+                    assert!(contexts::delete(h));
+                }
+            }
+        },
+    );
+}

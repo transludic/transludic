@@ -241,6 +241,10 @@ fn stubs(decls: &[String], tcc: usize) -> String {
         "define i64 @tcir_trap(ptr %st, i32 %a) {{\n  %f = inttoptr i64 {} to ptr\n  %r = call i64 %f(ptr %st, i32 %a)\n  ret i64 %r\n}}\n",
         tcir::tcir_trap as *const () as usize
     );
+    s += &format!(
+        "define void @tcir_ret_flags_trap(ptr %st, i32 %a, i32 %e) {{\n  %f = inttoptr i64 {} to ptr\n  call void %f(ptr %st, i32 %a, i32 %e)\n  ret void\n}}\n",
+        tcir::tcir_ret_flags_trap as *const () as usize
+    );
     for d in decls.iter().filter(|d| d.starts_with("tcc_")) {
         s += &fwd(d, tcc);
     }
@@ -580,6 +584,8 @@ pub(crate) enum DivMode {
     /// The handler makes `with_rebind`'s functions the program's, then goes on after the
     /// instruction, the registers as they were.
     Rebind,
+    /// A test-supplied divide-error hook for this thread.
+    Custom(runtime::DivideErrorHook),
 }
 
 /// The functions of a program (Context::funcs).
@@ -601,7 +607,10 @@ thread_local! {
 fn div_hook(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
     DIV_CALLS.set(DIV_CALLS.get() + 1);
     match DIV_MODE.get() {
+        #[cfg(target_arch = "x86_64")]
         DivMode::Default => crate::tests_x87p::handler(ctx, ip, next, zero),
+        #[cfg(not(target_arch = "x86_64"))]
+        DivMode::Default => None,
         DivMode::Resume => {
             let r = &mut ctx.cpu.regs;
             r.eax = 0x600d_0000 | (ip & 0xffff);
@@ -630,6 +639,7 @@ fn div_hook(ctx: &mut Context, ip: u32, next: u32, zero: bool) -> Option<u32> {
             ctx.funcs = REBIND.get();
             Some(next)
         }
+        DivMode::Custom(f) => f(ctx, ip, next, zero),
     }
 }
 

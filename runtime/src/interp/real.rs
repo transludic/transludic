@@ -73,23 +73,48 @@ pub fn run_real(
     let was_real = ctx.cpu.real_mode;
     ctx.cpu.real_mode = true;
     ctx.cpu.regs.cs = cs;
-    let r = run(ctx, ip, stop, host, budget);
+    let r = run_until(ctx, ip, false, &|_, c, i| (c, i) == stop, host, budget).map(|(n, _)| n);
     ctx.cpu.real_mode = was_real;
     ctx.cpu.fpu.to_plain();
     r
 }
 
-fn run(
+/// Run rewritten or uncached real-mode code from `cs:ip` in the 16-bit interpreter until `head`
+/// reports that `(CS, IP)` is a compiled block head where compiled code may resume (after
+/// executing at least one instruction at `cs:ip`), at most `budget` instructions. Returns the
+/// resumed `(CS, IP)` with `ctx.cpu.regs.cs` set to it.
+pub fn run_real_miss(
     ctx: &mut Context,
-    mut ip: u16,
-    stop: (u16, u16),
+    cs: u16,
+    ip: u16,
+    head: &dyn Fn(&Context, u16, u16) -> bool,
     host: &mut dyn RealHost,
     budget: u64,
-) -> Result<u64, String> {
+) -> Result<(u16, u16), String> {
+    let was_real = ctx.cpu.real_mode;
+    ctx.cpu.real_mode = true;
+    ctx.cpu.regs.cs = cs;
+    let r = run_until(ctx, ip, true, head, host, budget).map(|(_, at)| at);
+    ctx.cpu.real_mode = was_real;
+    ctx.cpu.fpu.to_plain();
+    r
+}
+
+fn run_until(
+    ctx: &mut Context,
+    mut ip: u16,
+    step_first: bool,
+    stop: &dyn Fn(&Context, u16, u16) -> bool,
+    host: &mut dyn RealHost,
+    budget: u64,
+) -> Result<(u64, (u16, u16)), String> {
     let mut n = 0u64;
     // Consecutive `add [bx+si],al` (00 00): zeroed memory run as code, never a real loop.
     let mut zeros = 0u32;
-    while (ctx.cpu.regs.cs, ip) != stop {
+    loop {
+        if (!step_first || n > 0) && stop(ctx, ctx.cpu.regs.cs, ip) {
+            return Ok((n, (ctx.cpu.regs.cs, ip)));
+        }
         if n >= budget {
             return Err(format!(
                 "real mode: no return after {n} instructions (at {:04x}:{ip:04x})",
@@ -135,7 +160,6 @@ fn run(
             None => next,
         };
     }
-    Ok(n)
 }
 
 fn err(ctx: &Context, i: &Instruction, why: &str) -> String {
@@ -177,6 +201,7 @@ fn divide_error(
     }
     let ivt0 = (ctx.memory.read::<u16>(2), ctx.memory.read::<u16>(0));
     if ivt0 == (0, 0) || ivt0 == (0xf000, 0xfe00) {
+        crate::note_failure("divide-error", segofs(ctx.cpu.regs.cs, i.ip() as u16));
         return Err(err(ctx, i, "unhandled divide error in"));
     }
     Ok(Some(interrupt(ctx, 0, i.ip() as u16)))

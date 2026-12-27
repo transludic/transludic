@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 
 use runtime::Context;
 
-use super::{HWND, state};
+use super::HWND;
 use crate::RECT;
 
 pub const RDW_INVALIDATE: u32 = 0x0001;
@@ -144,17 +144,20 @@ fn subtract(region: &RECT, cut: &RECT) -> RECT {
     r
 }
 
-/// The host window's handle, if there is one.
-fn host_hwnd() -> Option<u32> {
-    Some(state().window.borrow().as_ref()?.borrow().hwnd.to_raw())
+fn host_hwnd_in(st: &super::State) -> Option<u32> {
+    Some(st.window.as_ref()?.hwnd.to_raw())
+}
+
+fn is_legacy_host_in(st: &super::State, hwnd: u32) -> bool {
+    hwnd == super::wnd::LEGACY_HOST_HWND
+        && host_hwnd_in(st) == Some(hwnd)
+        && !st.windows.windows.contains_key(&hwnd)
 }
 
 /// A window of the program that keeps no record in the window table: the legacy host window.
 fn is_legacy_host(hwnd: u32) -> bool {
     // (Handle 1 only: a destroyed table window the host still names isn't one; issue 1023.)
-    hwnd == super::wnd::LEGACY_HOST_HWND
-        && host_hwnd() == Some(hwnd)
-        && !state().windows.borrow().windows.contains_key(&hwnd)
+    is_legacy_host_in(&super::lock(), hwnd)
 }
 
 /// The client area's size: a table window's client rect (its window rect less its frame,
@@ -162,12 +165,12 @@ fn is_legacy_host(hwnd: u32) -> bool {
 /// clipped to it (Wine: server/window.c redraw_window crops to the client for the client's
 /// update region; the frame is non-client).
 pub(crate) fn client_size(hwnd: u32) -> Option<(i32, i32)> {
-    if state().windows.borrow().windows.contains_key(&hwnd) {
-        return super::wnd::client_size(hwnd);
+    let st = super::lock();
+    if st.windows.windows.contains_key(&hwnd) {
+        return super::wnd::client_size_in(&st.windows, hwnd);
     }
-    if is_legacy_host(hwnd) {
-        let window = state().window.borrow();
-        let w = window.as_ref()?.borrow();
+    if is_legacy_host_in(&st, hwnd) {
+        let w = st.window.as_ref()?;
         return Some((w.width as i32, w.height as i32));
     }
     None
@@ -183,18 +186,16 @@ fn client_rect(hwnd: u32) -> Option<RECT> {
     })
 }
 
-/// server/window.c is_visible: the window and each ancestor are WS_VISIBLE (the legacy host
-/// window is always shown).
-fn is_visible(hwnd: u32) -> bool {
-    if is_legacy_host(hwnd) {
+fn is_visible_in(st: &super::State, hwnd: u32) -> bool {
+    if is_legacy_host_in(st, hwnd) {
         return true;
     }
-    let ws = state().windows.borrow();
+    let ws = &st.windows;
     let mut h = hwnd;
     for _ in 0..64 {
         // A child of the legacy host (shown) or of the desktop: visible as far as its parents
         // go (issue 1026: the walk failed there, so such a child was never painted).
-        if h != hwnd && (h == super::DESKTOP_HWND || is_legacy_host(h)) {
+        if h != hwnd && (h == super::DESKTOP_HWND || is_legacy_host_in(st, h)) {
             return true;
         }
         let Some(w) = ws.windows.get(&h) else {
@@ -211,10 +212,15 @@ fn is_visible(hwnd: u32) -> bool {
     false
 }
 
+/// server/window.c is_visible: the window and each ancestor are WS_VISIBLE (the legacy host
+/// window is always shown).
+fn is_visible(hwnd: u32) -> bool {
+    is_visible_in(&super::lock(), hwnd)
+}
+
 fn style_of(hwnd: u32) -> u32 {
-    state()
+    super::lock()
         .windows
-        .borrow()
         .windows
         .get(&hwnd)
         .map_or(0, |w| w.style)
@@ -222,9 +228,8 @@ fn style_of(hwnd: u32) -> u32 {
 
 /// A window's child windows (creation order) and their rects in its client coordinates.
 fn children_of(hwnd: u32) -> Vec<(u32, RECT)> {
-    state()
+    super::lock()
         .windows
-        .borrow()
         .windows
         .iter()
         .filter(|(_, w)| w.style & WS_CHILD != 0 && w.parent == hwnd)
@@ -235,13 +240,14 @@ fn children_of(hwnd: u32) -> Vec<(u32, RECT)> {
 /// The top-level windows, topmost first: the legacy host window, then the table's (the most
 /// recently created on top, as wnd.rs's z-order).
 fn top_levels() -> Vec<u32> {
-    let mut v: Vec<u32> = host_hwnd()
-        .filter(|&h| is_legacy_host(h))
+    let st = super::lock();
+    let mut v: Vec<u32> = host_hwnd_in(&st)
+        .filter(|&h| is_legacy_host_in(&st, h))
         .into_iter()
         .collect();
-    let ws = state().windows.borrow();
     v.extend(
-        ws.windows
+        st.windows
+            .windows
             .iter()
             .rev()
             .filter(|(_, w)| w.style & WS_CHILD == 0)
@@ -251,49 +257,74 @@ fn top_levels() -> Vec<u32> {
 }
 
 fn update_of(hwnd: u32) -> Update {
-    state()
+    super::lock()
         .windows
-        .borrow()
         .updates
         .get(&hwnd)
         .copied()
         .unwrap_or_default()
 }
 
-fn set_update(hwnd: u32, u: Update) {
-    let was = {
-        let mut ws = state().windows.borrow_mut();
-        let was = ws.updates.get(&hwnd).is_some_and(Update::needs_repaint);
-        if u == Update::default() {
-            ws.updates.remove(&hwnd);
-        } else {
-            ws.updates.insert(hwnd, u);
-        }
-        was
-    };
-    if !was && u.needs_repaint() {
-        super::message::paint_needed();
+fn set_update_in(st: &mut super::State, hwnd: u32, u: Update) {
+    let was = st
+        .windows
+        .updates
+        .get(&hwnd)
+        .is_some_and(Update::needs_repaint);
+    if u == Update::default() {
+        st.windows.updates.remove(&hwnd);
+    } else {
+        st.windows.updates.insert(hwnd, u);
     }
+    if !was && u.needs_repaint() {
+        st.message_queue.mark_paint_needed();
+    }
+}
+
+fn set_update(hwnd: u32, u: Update) {
+    set_update_in(&mut super::lock(), hwnd, u);
 }
 
 /// A window is gone: its paint state goes with it.
 pub fn forget(hwnd: u32) {
-    state().windows.borrow_mut().updates.remove(&hwnd);
+    super::lock().windows.updates.remove(&hwnd);
 }
 
-/// server/window.c redraw_window: `area` (client coordinates; None: the whole window) is
-/// added to or taken from the update region, then the children it covers follow (unless
-/// RDW_NOCHILDREN, a minimized window, or WS_CLIPCHILDREN without RDW_ALLCHILDREN).
-fn redraw_window(hwnd: u32, area: Option<RECT>, mut flags: u32) {
+/// Invalidate `hwnd` (the whole window + children) when the caller already holds `user32::lock()`.
+pub(crate) fn invalidate_all_in(st: &mut super::State, hwnd: u32) {
+    redraw_window_in(
+        st,
+        hwnd,
+        None,
+        RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+    );
+}
+
+fn redraw_window_in(st: &mut super::State, hwnd: u32, area: Option<RECT>, mut flags: u32) {
     // crop_region_to_win_rect: nothing for a hidden window.
-    if !is_visible(hwnd) {
+    if !is_visible_in(st, hwnd) {
         return;
     }
-    let Some(client) = client_rect(hwnd) else {
+    let client = if st.windows.windows.contains_key(&hwnd) {
+        super::wnd::client_size_in(&st.windows, hwnd)
+    } else if is_legacy_host_in(st, hwnd) {
+        st.window
+            .as_ref()
+            .map(|w| (w.width as i32, w.height as i32))
+    } else {
+        None
+    }
+    .map(|(w, h)| RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    });
+    let Some(client) = client else {
         return;
     };
     let area = area.map_or(client, |r| intersect(&r, &client));
-    let mut u = update_of(hwnd);
+    let mut u = st.windows.updates.get(&hwnd).copied().unwrap_or_default();
     if flags & RDW_INVALIDATE != 0 {
         if !is_empty(&area) {
             u.rect = union(&u.rect, &area);
@@ -319,9 +350,9 @@ fn redraw_window(hwnd: u32, area: Option<RECT>, mut flags: u32) {
     } else if flags & RDW_NOINTERNALPAINT != 0 {
         u.internal = false;
     }
-    set_update(hwnd, u);
+    set_update_in(st, hwnd, u);
 
-    let style = style_of(hwnd);
+    let style = st.windows.windows.get(&hwnd).map_or(0, |w| w.style);
     if flags & RDW_NOCHILDREN != 0 || style & WS_MINIMIZE != 0 {
         return;
     }
@@ -334,9 +365,17 @@ fn redraw_window(hwnd: u32, area: Option<RECT>, mut flags: u32) {
     if flags & RDW_INVALIDATE != 0 {
         flags |= RDW_FRAME | RDW_ERASE;
     }
-    for (child, rect) in children_of(hwnd) {
+    let children: Vec<(u32, RECT)> = st
+        .windows
+        .windows
+        .iter()
+        .filter(|(_, w)| w.style & WS_CHILD != 0 && w.parent == hwnd)
+        .map(|(&h, w)| (h, w.rect))
+        .collect();
+    for (child, rect) in children {
         if !is_empty(&intersect(&area, &rect)) {
-            redraw_window(
+            redraw_window_in(
+                st,
                 child,
                 Some(offset(
                     &area,
@@ -347,6 +386,13 @@ fn redraw_window(hwnd: u32, area: Option<RECT>, mut flags: u32) {
             );
         }
     }
+}
+
+/// server/window.c redraw_window: `area` (client coordinates; None: the whole window) is
+/// added to or taken from the update region, then the children it covers follow (unless
+/// RDW_NOCHILDREN, a minimized window, or WS_CLIPCHILDREN without RDW_ALLCHILDREN).
+fn redraw_window(hwnd: u32, area: Option<RECT>, flags: u32) {
+    redraw_window_in(&mut super::lock(), hwnd, area, flags);
 }
 
 /// The window, then its descendants depth-first: the order Wine repaints a subtree in.
@@ -477,9 +523,8 @@ pub fn invalidate_all(hwnd: u32) {
 /// erased there (Wine: server/window.c set_window_pos's exposed region, redraw_window of the
 /// parent with RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN).
 pub fn expose_in_parent(hwnd: u32) {
-    let Some((parent, rect, style)) = state()
+    let Some((parent, rect, style)) = super::lock()
         .windows
-        .borrow()
         .windows
         .get(&hwnd)
         .map(|w| (w.parent, w.rect, w.style))
@@ -566,10 +611,8 @@ pub fn window_to_repaint() -> Option<u32> {
     window_to_repaint_in(None)
 }
 
-/// Whether `h` is `ancestor` or a child window under it (server/window.c is_child_window,
-/// following the parents of child windows).
-pub fn is_self_or_descendant(ancestor: u32, h: u32) -> bool {
-    let ws = state().windows.borrow();
+/// Whether `h` is `ancestor` or a child window under it (caller holds `user32::lock()`).
+pub(crate) fn is_self_or_descendant_in(ws: &super::Windows, ancestor: u32, h: u32) -> bool {
     let mut p = h;
     for _ in 0..64 {
         if p == ancestor {
@@ -583,45 +626,92 @@ pub fn is_self_or_descendant(ancestor: u32, h: u32) -> bool {
     false
 }
 
+/// Whether `h` is `ancestor` or a child window under it (server/window.c is_child_window,
+/// following the parents of child windows).
+pub fn is_self_or_descendant(ancestor: u32, h: u32) -> bool {
+    is_self_or_descendant_in(&super::lock().windows, ancestor, h)
+}
+
+fn top_levels_in(st: &super::State) -> Vec<u32> {
+    let mut v: Vec<u32> = host_hwnd_in(st)
+        .filter(|&h| is_legacy_host_in(st, h))
+        .into_iter()
+        .collect();
+    v.extend(
+        st.windows
+            .windows
+            .iter()
+            .rev()
+            .filter(|(_, w)| w.style & WS_CHILD == 0)
+            .map(|(&h, _)| h),
+    );
+    v
+}
+
+fn find_repaint_in(st: &super::State, h: u32) -> Option<u32> {
+    if !is_visible_in(st, h) {
+        return None;
+    }
+    if st
+        .windows
+        .updates
+        .get(&h)
+        .is_some_and(Update::needs_repaint)
+    {
+        return Some(h);
+    }
+    if st.windows.windows.get(&h).map_or(0, |w| w.style) & WS_MINIMIZE != 0 {
+        return None;
+    }
+    let children: Vec<u32> = st
+        .windows
+        .windows
+        .iter()
+        .filter(|(_, w)| w.style & WS_CHILD != 0 && w.parent == h)
+        .map(|(&c, _)| c)
+        .collect();
+    children.into_iter().find_map(|c| find_repaint_in(st, c))
+}
+
+/// Whether a visible window needs painting (caller holds `user32::lock()`).
+pub(crate) fn has_window_to_repaint_in(st: &super::State) -> bool {
+    !st.windows.updates.is_empty()
+        && top_levels_in(st)
+            .into_iter()
+            .any(|h| find_repaint_in(st, h).is_some())
+}
+
 /// Whether a visible window needs painting, as window_to_repaint finds it, without taking
 /// its internal paint (GetQueueStatus and MsgWaitForMultipleObjects only look: Wine's wake bit
 /// is the queue's paint count, the internal paint is cleared when WM_PAINT is fetched).
 pub fn has_window_to_repaint() -> bool {
-    !state().windows.borrow().updates.is_empty()
-        && top_levels().into_iter().any(|h| find_repaint(h).is_some())
+    has_window_to_repaint_in(&super::lock())
 }
 
-/// The first visible window needing paint at or under `h`, parents before their children
-/// (server/window.c find_child_to_repaint).
-fn find_repaint(h: u32) -> Option<u32> {
-    if !is_visible(h) {
+/// window_to_repaint_in when the caller already holds `user32::lock()`.
+pub(crate) fn window_to_repaint_in_state(
+    st: &mut super::State,
+    parent: Option<u32>,
+) -> Option<u32> {
+    if st.windows.updates.is_empty() {
         return None;
     }
-    if update_of(h).needs_repaint() {
-        return Some(h);
-    }
-    if style_of(h) & WS_MINIMIZE != 0 {
-        return None;
-    }
-    children_of(h)
+    let h = top_levels_in(st)
         .into_iter()
-        .find_map(|(c, _)| find_repaint(c))
+        .find_map(|top| find_repaint_in(st, top))?;
+    if parent.is_some_and(|parent| !is_self_or_descendant_in(&st.windows, parent, h)) {
+        return None;
+    }
+    let mut u = st.windows.updates.get(&h).copied().unwrap_or_default();
+    u.internal = false;
+    set_update_in(st, h, u);
+    Some(h)
 }
 
 /// window_to_repaint, and with a parent only a window that is it or one of its descendants
 /// (find_window_to_repaint: otherwise none, a child isn't repainted before its parent).
 pub fn window_to_repaint_in(parent: Option<u32>) -> Option<u32> {
-    if state().windows.borrow().updates.is_empty() {
-        return None;
-    }
-    let h = top_levels().into_iter().find_map(find_repaint)?;
-    if parent.is_some_and(|parent| !is_self_or_descendant(parent, h)) {
-        return None;
-    }
-    let mut u = update_of(h);
-    u.internal = false;
-    set_update(h, u);
-    Some(h)
+    window_to_repaint_in_state(&mut super::lock(), parent)
 }
 
 /// dce.c NtUserBeginPaint's work: the update region is taken (validated), its box clipped to

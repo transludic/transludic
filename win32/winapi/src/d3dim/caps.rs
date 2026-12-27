@@ -376,17 +376,19 @@ pub fn enum_devices(ctx: &mut Context, cb: u32, context: u32, version: u32, desc
         crate::guest::write_bytes(&mut ctx.memory, guid_at, &guid(g));
         wr_words(ctx, descs, h);
         wr_words(ctx, descs.wrapping_add(DESC_V3), l);
-        let r = ctx.call_guest(
-            runtime::Cont(Context::enter_func, cb),
-            &[
-                guid_at,
-                desc,
-                name,
-                descs,
-                descs.wrapping_add(DESC_V3),
-                context,
-            ],
-        );
+        let r = crate::ddraw::without_api_lock(|| {
+            ctx.call_guest(
+                runtime::Cont(Context::enter_func, cb),
+                &[
+                    guid_at,
+                    desc,
+                    name,
+                    descs,
+                    descs.wrapping_add(DESC_V3),
+                    context,
+                ],
+            )
+        });
         if r != 1 {
             // D3DENUMRET_CANCEL
             break;
@@ -479,7 +481,9 @@ pub fn enum_texture_formats(ctx: &mut Context, cb: u32, context: u32) -> u32 {
         wr(ctx, sd.wrapping_add(4), 0x1000 | 0x1); // DDSD_PIXELFORMAT | DDSD_CAPS
         wr_words(ctx, sd.wrapping_add(72), &crate::d3d6::pf_of_format(f));
         wr(ctx, sd.wrapping_add(104), DDSCAPS_TEXTURE);
-        let r = ctx.call_guest(runtime::Cont(Context::enter_func, cb), &[sd, context]);
+        let r = crate::ddraw::without_api_lock(|| {
+            ctx.call_guest(runtime::Cont(Context::enter_func, cb), &[sd, context])
+        });
         if r != 1 {
             break;
         }
@@ -545,7 +549,9 @@ fn enum_pixel_formats_then(
             continue;
         }
         wr_words(ctx, pf, &words);
-        let r = ctx.call_guest(runtime::Cont(Context::enter_func, cb), &[pf, context]);
+        let r = crate::ddraw::without_api_lock(|| {
+            ctx.call_guest(runtime::Cont(Context::enter_func, cb), &[pf, context])
+        });
         if r != 1 {
             heap_free(ctx, pf);
             return D3D_OK;
@@ -553,7 +559,9 @@ fn enum_pixel_formats_then(
     }
     if let Some(words) = then {
         wr_words(ctx, pf, &words);
-        ctx.call_guest(runtime::Cont(Context::enter_func, cb), &[pf, context]);
+        crate::ddraw::without_api_lock(|| {
+            ctx.call_guest(runtime::Cont(Context::enter_func, cb), &[pf, context]);
+        });
     }
     heap_free(ctx, pf);
     D3D_OK

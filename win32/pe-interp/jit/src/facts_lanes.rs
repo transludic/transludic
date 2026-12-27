@@ -19,7 +19,11 @@
 //! An `__m128` or `__m64` argument or result, and the C runtime's `__libm_sse2_*` functions, go
 //! through pointers so.
 //!
-//! **Ways out that say nothing** (a trap, a guard, a divide error's handler, a call that returns
+//! **An interpreter step** (an `EXIT_TRAP` in `Region::stepped`) is one of those too: the
+//! instruction may be a call, and the function goes on after it by dispatch. So is **a guard**
+//! (`EXIT_GUARD`): the interpreter runs what the program wrote there until the function returns.
+//!
+//! **Ways out that say nothing** (another trap, a divide error's handler, a call that returns
 //! elsewhere) aren't reads. The code may go on where it was, though: the cold path has to store
 //! the words read from there on that the function changed and hasn't stored (`Func::words`).
 //!
@@ -599,14 +603,25 @@ pub fn analyze(regions: &[&Region], facts: &Facts, callers: &Callers) -> BTreeMa
         }
         nodes += r.blocks.len();
     }
-    let entry_of = |t: u32| number.get(&t).copied();
+    let entry_of = |t: u32| {
+        order
+            .get(&t)
+            .filter(|r| !r.hooked)
+            .and_then(|_| number.get(&t).copied())
+    };
     let mut m = Module {
         nodes: Vec::with_capacity(nodes),
         funcs,
     };
     for (pc, r) in &order {
         let (f, first) = base[pc];
-        for b in &r.blocks {
+        let intra_ret = crate::llvm::intra_frame_ret_blocks_with(r, &|t| {
+            facts.funcs.get(&t).and_then(|ff| match ff.sum.cleanup {
+                super::Cleanup::Known(n) if n >= 0 => Some(n),
+                _ => None,
+            })
+        });
+        for (bi, b) in r.blocks.iter().enumerate() {
             let konst = |v: V| match b.ops.get(v as usize) {
                 Some(Op::Const(c)) => Some(*c),
                 _ => None,
@@ -620,13 +635,18 @@ pub fn analyze(regions: &[&Region], facts: &Facts, callers: &Callers) -> BTreeMa
             let out = |x: &Exit| match (x.kind, konst(x.pc)) {
                 // The jump to a sibling chunk (front.rs `Formed::with_siblings`, `with_chunks`).
                 (EXIT_RET | EXIT_CHUNK, Some(t)) if r.split => code(t),
+                // H273: an intra-frame `push target; ret` transfers control to an arbitrary
+                // target in the same frame rather than returning to the caller; every vector
+                // lane is live so the target sees updated xmm/mm values.
+                (EXIT_RET, _) if intra_ret[bi] => Way::Anything,
                 // An indirect jump out of a chunk leaves so too: only a `ret` returns.
                 (EXIT_RET, _) if !r.split || pops(x, &b.ops) => Way::Return,
                 (EXIT_JUMP | EXIT_NEXT, Some(t)) => code(t),
-                (EXIT_RET | EXIT_JUMP | EXIT_NEXT, None) if Walk::table_default(&b.ops, x.pc) => {
+                (EXIT_RET | EXIT_JUMP | EXIT_NEXT, None) if Walk::table_default(x, &b.ops) => {
                     Way::Side
                 }
-                (EXIT_TRAP | EXIT_GUARD | EXIT_UNWIND | EXIT_ENTRY, _) => Way::Side,
+                (EXIT_TRAP, _) if r.stepped.contains(&x.at) => Way::Anything,
+                (EXIT_TRAP | EXIT_UNWIND | EXIT_ENTRY, _) => Way::Side,
                 _ => Way::Anything,
             };
             let mut goes = Vec::new();
@@ -704,7 +724,10 @@ pub fn analyze(regions: &[&Region], facts: &Facts, callers: &Callers) -> BTreeMa
         let new = w.need | bits & w.may;
         std::mem::replace(&mut w.need, new) != new
     };
-    let open = order.keys().filter(|&&pc| (callers.open)(pc));
+    let open = order
+        .iter()
+        .filter(|&(pc, r)| r.hooked || facts.funcs.get(pc).is_some_and(|f| callers.enter(f)))
+        .map(|(pc, _)| pc);
     for f in callers.direct.iter().chain(open).filter_map(|&t| of(t)) {
         ask(&mut m, f, EVERY);
     }

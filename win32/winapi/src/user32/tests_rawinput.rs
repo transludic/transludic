@@ -333,7 +333,11 @@ fn host_moves_give_device_motion() {
             devices(ctx, &[(1, 2, 0, 0)]);
             assert!(RegisterRawInputDevices(ctx, DEVS, 1, 12));
             drain(ctx);
-            let at = |x, y| super::state().input.borrow().mouse.at(x, y);
+            let at = |x, y| {
+                let st = super::lock();
+                let size = super::window::host_window_size_in(&st).unwrap_or((640, 480));
+                st.input.mouse.at_in(x, y, size)
+            };
             super::input::inject_host(host::Message::MouseMove(at(60, 40)));
             let got = drain(ctx);
             assert!(inputs(&got).is_empty(), "first move: {got:x?}");
@@ -434,7 +438,7 @@ fn touch_steps_are_raw_motion() {
             devices(ctx, &[(1, 2, RIDEV_NOLEGACY, 0)]);
             assert!(RegisterRawInputDevices(ctx, DEVS, 1, 12));
             drain(ctx);
-            assert!(super::state().input.borrow().mouse.drives_own());
+            assert!(super::lock().input.mouse.drives_own());
             super::input::inject_host(host::Message::MouseTo {
                 x: 53,
                 y: 50,

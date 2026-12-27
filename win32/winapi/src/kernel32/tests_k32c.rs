@@ -519,12 +519,17 @@ fn unregistered_wait_stops_firing() {
             let n = wait_seen().len();
             assert!(r == (true, 0) || r == (false, 997), "{r:?}");
             wait_for_worker_exit(ctx, w);
-            assert_eq!(wait_seen().len(), n, "callbacks after UnregisterWait");
+            // TRUE: none was granted. ERROR_IO_PENDING: one was, and may count itself after `n`.
+            let late = wait_seen().len() - n;
+            assert!(
+                late <= usize::from(!r.0),
+                "{late} callbacks after UnregisterWait {r:?}"
+            );
 
-            // Signalled, unregistered at once: TRUE and no callback, or ERROR_IO_PENDING.
+            // Signalled, unregistered at once: TRUE and no callback after it, or ERROR_IO_PENDING.
             WAIT_MODE.store(SIGNAL, SeqCst);
             for _ in 0..20 {
-                let n = wait_seen().len();
+                let before = wait_seen().len();
                 let w = super::RegisterWaitForSingleObjectEx(
                     ctx,
                     handle,
@@ -536,11 +541,14 @@ fn unregistered_wait_stops_firing() {
                 assert!(!w.is_null());
                 set_last_error(0);
                 let r = err_of(super::UnregisterWait(ctx, w.to_raw()));
+                // (The callback may be over already: threads run at once.)
+                let n = wait_seen().len();
                 wait_for_worker_exit(ctx, w);
                 match r {
                     (true, _) => assert_eq!(wait_seen().len(), n, "callback after TRUE"),
                     other => assert_eq!(other, (false, 997)),
                 }
+                assert!(wait_seen().len() <= before + 1, "more than one callback");
             }
         },
     );

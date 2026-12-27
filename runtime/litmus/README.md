@@ -59,7 +59,7 @@ wasm only the engine lowering decides.
 | dir | what |
 |---|---|
 | x86 | the guest, herd7's x86-TSO (its X86_64 front end: X86 has no cmpxchg) |
-| a64-tc | tc native on M1, default build, Rust mode and IR mode; also wasm on an LSE engine |
+| a64-tc | tc native on M1, default build; also wasm on an LSE engine |
 | a64-tc-tso | the same with `runtime/tso-atomic` |
 | a64-interp | the interpreter on M1, and the JIT (which leaves locked ops and mfence to it) |
 | a64-interp-tso | the interpreter with `tso-atomic` (not the JIT: 2849) |
@@ -83,11 +83,16 @@ IRIW+mfences, IRIW+xchgs; 2+2W, 2+2W+mfences, 2+2W+xchgs.
 
 Every outcome x86 forbids stays forbidden under `tso-atomic` (a64-tc-tso, a64-interp-tso,
 wasm-arm-tso) and with mfence in every mapping. In the default build, plain accesses allow MP,
-LB, IRIW and 2+2W (and MP+xchg, MP+cas_ld, IRIW+xchgs, where only one side is locked) on ARM:
-issue 2847, PARALLEL.md's option A. On an LL/SC engine, xchg and lock add are not full fences
-(SB+xchgs, SB+lockadds): issue 2848, unverified. A failing lock cmpxchg was not a barrier on
+LB, IRIW and 2+2W (and MP+xchg, MP+cas_ld, IRIW+xchgs, where only one side is locked) on ARM.
+That is parallel mode with plain accesses, the default build (turns mode runs one guest thread at a
+time and is unaffected); strict ordering is the `runtime/tso-atomic` opt-in, made the default only
+if it costs under 10% (issue 2847, which tracks the measurement; those rows' issue column says so).
+On an LL/SC engine, xchg and lock add are not full fences (SB+xchgs, SB+lockadds: issue 2848). A failing lock cmpxchg was
+not a barrier on
 ARM (SB+cas_lds-fail) until memory.rs's write-back: issue 2846.
 
-Not modelled: misaligned accesses, accesses over 8 bytes (plain even with `tso-atomic`), the
-split-lock path for misaligned locked ops (a lock), and the compiler moving plain accesses
-around each other (LLVM may, which only matters where the hardware column already allows it).
+Not modelled: misaligned accesses and accesses over 8 bytes (with `tso-atomic` a plain access
+between an acquire fence after a read and a release fence before a write: ordered, not
+single-copy atomic, as on x86 for a split-line access; issue 2847), the split-lock path for
+misaligned locked ops (a lock), and the compiler moving plain accesses around each other (LLVM
+may, which only matters where the hardware column already allows it).

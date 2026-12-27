@@ -50,6 +50,7 @@ fn run_marks(code: Code) -> Result<callflags::Marks, String> {
     }
     let part = Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         emitted_blocks: blocks.len(),
         funcs,
         owner,
@@ -74,9 +75,9 @@ fn run_marks(code: Code) -> Result<callflags::Marks, String> {
         &blocks,
         &image,
         &exports,
-        None,
         &HashMap::new(),
         cg.ir_call_flags.as_ref(),
+        &Default::default(),
     )
 }
 

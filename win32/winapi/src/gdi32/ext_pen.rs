@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use runtime::Context;
 
-use super::{HGDIOBJ, HPEN, Object, pattern::Pattern};
+use super::{HGDIOBJ, HPEN, pattern::Pattern};
 
 const BS_PATTERN: u32 = 3;
 const BS_DIBPATTERN: u32 = 5;
@@ -46,11 +46,7 @@ fn read_pattern(ctx: &mut Context, [style, color, hatch]: [u32; 3]) -> Option<Pa
     match style {
         BS_PATTERN | BS_PATTERN8X8 => {
             let object = HGDIOBJ::from_raw(hatch);
-            let bitmap = match super::lock().objects.get(object) {
-                Some(Object::Bitmap(b)) => b.clone(),
-                _ => return None,
-            };
-            Pattern::of_bitmap(&ctx.memory, &bitmap)
+            super::brush::bitmap_pattern(ctx, object)?
         }
         // lbColor's low word is the DIB's colour usage; lbHatch points to the DIB, or for
         // BS_DIBPATTERN is the handle of the global memory it is in.

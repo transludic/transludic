@@ -486,6 +486,10 @@ pub struct Surface {
     texture: *mut sdl::render::SDL_Texture,
 }
 
+// SAFETY: `Surface` is only accessed while holding the subsystem mutex (`ddraw::API_LOCK` or
+// `user32::STATE`); renderer operations are serialized through `user32`.
+unsafe impl Send for Surface {}
+
 impl Surface {
     /// As set_indexed (the web host's doesn't wait for the page: false when it's busy); here it is
     /// always taken.
@@ -532,6 +536,10 @@ pub struct Window {
     /// null when running in headless mode
     renderer: *mut sdl::render::SDL_Renderer,
 }
+
+// SAFETY: `Window` is owned inside `user32::STATE`'s mutex so all window/renderer calls are
+// mutually excluded.
+unsafe impl Send for Window {}
 
 impl Window {
     pub fn create_surface(&mut self, width: u32, height: u32) -> Surface {
@@ -859,6 +867,33 @@ impl Host {
         if crate::vclock::on() {
             return crate::vclock::add_ticker(request, due, grace_ms);
         }
+        self.spawn_ticker(
+            move || request.store(0, std::sync::atomic::Ordering::Relaxed),
+            due,
+            grace_ms,
+        );
+    }
+
+    /// Runtime interrupts via a callback (signals per-thread attention words and legacy
+    /// `MAX_DEPTH` together without depending on `runtime` in `host`).
+    pub fn start_ticker_fn(
+        &self,
+        on_tick: fn(),
+        due: &'static std::sync::atomic::AtomicU32,
+        grace_ms: u32,
+    ) {
+        if crate::vclock::on() {
+            return crate::vclock::add_ticker_fn(on_tick, due, grace_ms);
+        }
+        self.spawn_ticker(on_tick, due, grace_ms);
+    }
+
+    fn spawn_ticker(
+        &self,
+        fire: impl Fn() + Send + 'static,
+        due: &'static std::sync::atomic::AtomicU32,
+        grace_ms: u32,
+    ) {
         use std::sync::atomic::Ordering::Relaxed;
         let ticker = move || loop {
             let d = due.load(Relaxed);
@@ -871,7 +906,7 @@ impl Host {
             }
             let past = now.wrapping_sub(d.wrapping_sub(1)) as i32;
             if past >= grace_ms as i32 {
-                request.store(0, Relaxed);
+                fire();
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 continue;
             }

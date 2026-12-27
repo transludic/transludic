@@ -30,7 +30,7 @@ fn steps_and_traps_counted() {
     // tc IR's step (step.rs) exists only in builds tc IR runs in: not under the DOS features
     // (tools/dos_runtime_tests.sh builds runtime with null_page_check). A listed form it runs
     // is an interpreter step like any other.
-    #[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+    #[cfg(not(feature = "null_page_check"))]
     {
         let at = ircount::get(STEP);
         ircount::set_on(true);
@@ -43,7 +43,7 @@ fn steps_and_traps_counted() {
 }
 
 /// `site` lines of the report for `pc`: (exits, instructions).
-#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+#[cfg(not(feature = "null_page_check"))]
 fn site(pc: u32) -> Option<(u64, u64)> {
     let r = ircount::report();
     let line = r
@@ -57,7 +57,7 @@ fn site(pc: u32) -> Option<(u64, u64)> {
 /// function's return, `run` returns where that went, and the site's exits and instructions are
 /// counted while counting is on, under the innermost site; a panic on the way out leaves no
 /// site behind.
-#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+#[cfg(not(feature = "null_page_check"))]
 #[test]
 fn rewritten_site_counted() {
     use crate::smc_miss::{self, Why};

@@ -349,7 +349,7 @@ pub(super) fn inline_pair(r: &Region) -> bool {
             .blocks
             .iter()
             .flat_map(|b| &b.ops)
-            .any(|op| matches!(op, Op::Call(_) | Op::Count(_)))
+            .any(|op| matches!(op, Op::Call(_) | Op::Count(_) | Op::Cov { .. }))
         && r.blocks.iter().any(|b| pair(&b.ops).is_some())
 }
 

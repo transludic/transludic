@@ -110,7 +110,7 @@ fn palettized_cube_map_palettes_and_release() {
             assert_eq!(IDirectDrawPalette::Release(ctx, palette), 1);
             assert_eq!(IDirectDrawPalette::Release(ctx, palette), 0);
             // dsurface.c:635: no surface of the object is left.
-            assert_eq!(state().surf.borrow().len(), 0, "surfaces left");
+            assert_eq!(lock().surfaces.len(), 0, "surfaces left");
         },
     );
 }

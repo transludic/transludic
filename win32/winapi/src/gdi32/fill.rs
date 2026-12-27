@@ -258,16 +258,15 @@ fn fill_with(
     rop2: u32,
     brushless: bool,
 ) {
-    let Some((bmp, brush, bk, text, org)) = gdi32::lock().dcs.get(hdc).map(|dc| {
-        (
-            dc.bitmap.1.clone(),
-            dc.brush,
-            dc.bk_color,
-            dc.text_color,
-            dc.brush_org,
-        )
-    }) else {
-        return;
+    let (bmp, brush, bk, text, org, pin) = {
+        let mut state = gdi32::lock();
+        let Some(dc) = state.dcs.get(hdc) else {
+            return;
+        };
+        let bmp = dc.bitmap.1.clone();
+        let (brush, bk, text, org) = (dc.brush, dc.bk_color, dc.text_color, dc.brush_org);
+        let pin = state.pin_pixels(&[bmp.pixels]);
+        (bmp, brush, bk, text, org, pin)
     };
     if rop2 == R2_NOP {
         return;
@@ -310,11 +309,13 @@ fn fill_with(
                     org,
                     (text, bk),
                 );
+                pin.release_mem(memory);
                 return;
             }
             Some(lb) if lb.style == BS_HATCHED => {
                 let ordered = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
                 super::hatch::fill_hatched(memory, hdc, &bmp, lb, ordered, rop2);
+                pin.release_mem(memory);
                 return;
             }
             Some(_) => {
@@ -339,6 +340,7 @@ fn fill_with(
     for r in super::draw_clip::DrawClip::of(hdc).rects(ordered) {
         solid_rect(memory, &bmp, r, and, xor);
     }
+    pin.release_mem(memory);
 }
 
 /// Every pixel of the rectangle (normalised, clipped to the bitmap) becomes (pixel & and) ^ xor
@@ -376,6 +378,8 @@ pub(crate) fn solid_rect(
         );
         return;
     }
+    #[cfg(test)]
+    super::bitmap::test_in_draw();
     let host32 = bpp == 32 && !bmp.bgrx && !bmp.bitfields;
     let stride = bmp.stride() as usize;
     let Some(pixels) = crate::guest::bytes_mut(memory, bmp.pixels, bmp.pixels_len()) else {

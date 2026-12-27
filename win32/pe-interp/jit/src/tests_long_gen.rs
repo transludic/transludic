@@ -545,3 +545,64 @@ fn every_lowered_mnemonic_has_an_executed_case() {
     assert_eq!(set.len(), LOWERED.len());
     assert!(!LOWERED.iter().any(|m| front_long::is_gap(*m)));
 }
+
+/// Every x86/x86-64 instruction mnemonic that tc's retired Rust-mode codegen handled before its
+/// removal (extracted from `1e092d3a6:tc/src/codegen/{control_flow,fpu,math,misc,mmx,sse,string}.rs`
+/// and `func.rs::jcc_cond`), kept as test data so `front_long::LOWERED` can be compared against it
+/// (H521, ticket 3485).
+#[rustfmt::skip]
+const RUST_MODE_MNEMONICS: &[Mnemonic] = {
+    use Mnemonic::*;
+    &[
+        Aaa, Aad, Aam, Aas, Adc, Add, Addpd, Addps, Addsd, Addss, Addsubpd, Addsubps, And, Andnpd,
+        Andnps, Andpd, Andps, Bsf, Bsr, Bswap, Bt, Btc, Btr, Bts, Call, Cbw, Cdq, Cdqe, Clc, Cld,
+        Cli, Cmc, Cmova, Cmovae, Cmovb, Cmovbe, Cmove, Cmovg, Cmovge, Cmovl, Cmovle, Cmovne,
+        Cmovno, Cmovnp, Cmovns, Cmovo, Cmovp, Cmovs, Cmp, Cmppd, Cmpps, Cmpsb, Cmpsd, Cmpsq,
+        Cmpss, Cmpsw, Cmpxchg, Cmpxchg8b, Comisd, Comiss, Cpuid, Cqo, Cvtdq2pd, Cvtdq2ps,
+        Cvtpd2dq, Cvtpd2ps, Cvtpi2ps, Cvtps2dq, Cvtps2pd, Cvtps2pi, Cvtsd2si, Cvtsd2ss, Cvtsi2sd,
+        Cvtsi2ss, Cvtss2sd, Cvtss2si, Cvttpd2dq, Cvttps2dq, Cvttps2pi, Cvttsd2si, Cvttss2si, Cwd,
+        Cwde, Daa, Das, Dec, Div, Divpd, Divps, Divsd, Divss, Emms, Endbr64, Enter, F2xm1, Fabs,
+        Fadd, Faddp, Fchs, Fcmovb, Fcmovbe, Fcmove, Fcmovnb, Fcmovnbe, Fcmovne, Fcmovnu, Fcmovu,
+        Fcom, Fcomi, Fcomip, Fcomp, Fcompp, Fcos, Fdiv, Fdivp, Fdivr, Fdivrp, Femms, Ffree, Fiadd,
+        Ficom, Ficomp, Fidiv, Fidivr, Fild, Fimul, Fincstp, Fist, Fistp, Fisttp, Fisub, Fisubr,
+        Fld, Fld1, Fldcw, Fldenv, Fldl2e, Fldl2t, Fldlg2, Fldln2, Fldpi, Fldz, Fmul, Fmulp,
+        Fnclex, Fninit, Fnop, Fnsave, Fnstcw, Fnstenv, Fnstsw, Fpatan, Fprem, Fprem1, Fptan,
+        Frndint, Frstor, Fsave, Fscale, Fsin, Fsincos, Fsqrt, Fst, Fstenv, Fstp, Fsub, Fsubp,
+        Fsubr, Fsubrp, Ftst, Fucom, Fucomi, Fucomip, Fucomp, Fucompp, Fxam, Fxch, Fxrstor,
+        Fxrstor64, Fxsave, Fxsave64, Fyl2x, Fyl2xp1, Haddpd, Haddps, Hsubpd, Hsubps, Idiv, Imul,
+        In, Inc, Int, Int3, Iret, Ja, Jae, Jb, Jbe, Jcxz, Je, Jecxz, Jg, Jge, Jl, Jle, Jmp, Jne,
+        Jno, Jnp, Jns, Jo, Jp, Jrcxz, Js, Lahf, Lddqu, Ldmxcsr, Lds, Lea, Leave, Les, Lfence, Lfs,
+        Lgs, Lodsb, Lodsd, Lodsq, Lodsw, Loop, Loope, Loopne, Lss, Maskmovdqu, Maskmovq, Maxpd,
+        Maxps, Maxsd, Maxss, Mfence, Minpd, Minps, Minsd, Minss, Mov, Movapd, Movaps, Movd,
+        Movddup, Movdq2q, Movdqa, Movdqu, Movhlps, Movhpd, Movhps, Movlhps, Movlpd, Movlps,
+        Movmskpd, Movmskps, Movntdq, Movnti, Movntpd, Movntps, Movntq, Movq, Movq2dq, Movsb,
+        Movsd, Movshdup, Movsldup, Movsq, Movss, Movsw, Movsx, Movsxd, Movupd, Movups, Movzx, Mul,
+        Mulpd, Mulps, Mulsd, Mulss, Neg, Nop, Not, Or, Orpd, Orps, Out, Packssdw, Packsswb,
+        Packuswb, Paddb, Paddd, Paddq, Paddsb, Paddsw, Paddusb, Paddusw, Paddw, Pand, Pandn,
+        Pause, Pavgb, Pavgw, Pcmpeqb, Pcmpeqd, Pcmpeqw, Pcmpgtb, Pcmpgtd, Pcmpgtw, Pextrw, Pinsrw,
+        Pmaddwd, Pmaxsw, Pmaxub, Pminsw, Pminub, Pmovmskb, Pmulhuw, Pmulhw, Pmullw, Pmuludq, Pop,
+        Popa, Popad, Popf, Popfd, Popfq, Por, Prefetchnta, Prefetcht0, Prefetcht1, Prefetcht2,
+        Prefetchw, Psadbw, Pshufd, Pshufhw, Pshuflw, Pshufw, Pslld, Pslldq, Psllq, Psllw, Psrad, Psraw,
+        Psrld, Psrldq, Psrlq, Psrlw, Psubb, Psubd, Psubq, Psubsb, Psubsw, Psubusb, Psubusw,
+        Psubw, Punpckhbw, Punpckhdq, Punpckhqdq, Punpckhwd, Punpcklbw, Punpckldq, Punpcklqdq,
+        Punpcklwd, Push, Pusha, Pushad, Pushf, Pushfd, Pushfq, Pxor, Rcl, Rcpps, Rcpss, Rcr,
+        Rdtsc, Ret, Retf, Rol, Ror, Rsqrtps, Rsqrtss, Sahf, Sal, Sar, Sbb, Scasb, Scasd, Scasq,
+        Scasw, Seta, Setae, Setb, Setbe, Sete, Setg, Setge, Setl, Setle, Setne, Setno, Setnp,
+        Setns, Seto, Setp, Sets, Sfence, Shl, Shld, Shr, Shrd, Shufpd, Shufps, Smsw, Sqrtpd,
+        Sqrtps, Sqrtsd, Sqrtss, Stc, Std, Sti, Stmxcsr, Stosb, Stosd, Stosq, Stosw, Sub, Subpd,
+        Subps, Subsd, Subss, Test, Tzcnt, Ucomisd, Ucomiss, Unpckhpd, Unpckhps, Unpcklpd,
+        Unpcklps, Wait, Xadd, Xchg, Xgetbv, Xlatb, Xor, Xorpd, Xorps,
+    ]
+};
+
+#[test]
+fn rust_mode_mnemonics_list_is_unique_and_sorted() {
+    let names: Vec<String> = RUST_MODE_MNEMONICS
+        .iter()
+        .map(|m| format!("{m:?}"))
+        .collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(names, sorted);
+}

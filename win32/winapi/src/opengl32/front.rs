@@ -74,7 +74,7 @@ pub struct Gl {
     alpha_ref: f32,
     matrices: Matrices,
     /// Texture names made by glBindTexture and not deleted since (glIsTexture).
-    names: std::collections::HashSet<u32>,
+    names: super::contexts::Shared<std::collections::HashSet<u32>>,
     /// glDepthRange with near > far, which WebGL refuses (INVALID_OPERATION): the range is set
     /// the right way round and clip-space z negated, which maps depth the same way.
     flip_depth: bool,
@@ -110,7 +110,7 @@ pub struct Gl {
     tex_env: TexEnv,
     /// Each texture level's image as specified (glTexImage2D): what glGetTexLevelParameter
     /// returns and the base internal format the texture environment uses (GL 1.1 spec 3.8.1).
-    levels: std::collections::HashMap<(u32, i32), Level>,
+    levels: super::contexts::Shared<std::collections::HashMap<(u32, i32), Level>>,
     /// The proxy texture's level images (GL_PROXY_TEXTURE_2D, 3.8.1): sized, never stored.
     proxy: std::collections::HashMap<i32, Level>,
     /// glPixelStorei's GL_PACK_ALIGNMENT and GL_UNPACK_ALIGNMENT: the row alignment of the
@@ -513,16 +513,16 @@ impl Default for CtxState {
 /// A share group's objects (wglShareLists, Wine: dlls/opengl32/wgl.c struct display_lists):
 /// texture names and images and their GL textures. The display lists are list.rs's.
 // provenance: wine-informed dlls/opengl32/wgl.c struct display_lists
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Group {
-    names: std::collections::HashSet<u32>,
-    levels: std::collections::HashMap<(u32, i32), Level>,
+    names: super::contexts::Shared<std::collections::HashSet<u32>>,
+    levels: super::contexts::Shared<std::collections::HashMap<(u32, i32), Level>>,
     textures: super::render::Textures,
 }
 
 impl Group {
     /// The group's GL textures, to delete with its last context.
-    pub fn into_textures(self) -> super::render::Textures {
+    pub(super) fn into_textures(self) -> super::render::Textures {
         self.textures
     }
 }
@@ -702,6 +702,7 @@ impl Gl {
             env: self.tex_env.shader_mode()
                 | self
                     .levels
+                    .lock()
                     .get(&(self.bound, 0))
                     .map_or(0, |l| l.base.bits()),
             alpha_func: if self.alpha_test { self.alpha_func } else { 0 },
@@ -756,6 +757,7 @@ impl Gl {
     fn add(&mut self, mode: u32, v: &[Vertex]) {
         let flat = self.flat;
         let p = &mut self.pending;
+        let before = p.len();
         let mut tri = |a: &Vertex, b: &Vertex, c: &Vertex, pv: &Vertex| {
             let mut t = [*a, *b, *c];
             if flat {
@@ -816,6 +818,9 @@ impl Gl {
                 "GL_LINES/GL_LINE_LOOP/GL_LINE_STRIP not drawn on the GL 1.x front (GL 1.1 spec 3.4)"
             ),
             _ => log::warn!("OpenGL: primitive {mode} not drawn"),
+        }
+        if p.len() != before && self.legacy.rasterizes() {
+            super::pixelformat::note_draw();
         }
     }
 
@@ -1210,6 +1215,7 @@ pub fn draw_pixels(width: i32, height: i32, rgba: &[u8]) {
         for &c in &on {
             unsafe { g.r.gl.disable(c) };
         }
+        super::pixelformat::note_draw();
         g.r.draw_pixels(rgba, width, height, rect, rz, range, alpha);
         for &c in &on {
             unsafe { g.r.gl.enable(c) };
@@ -1281,7 +1287,7 @@ pub fn reclaim_from_core() {
 // ---- Entry points.
 
 // Mesa: mesa/vbo/vbo_exec_api.c _mesa_Begin
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glBegin(_ctx: &mut Context, mode: u32) {
     if list::save(move |c| glBegin(c, mode)) {
         return;
@@ -1303,7 +1309,7 @@ pub fn glBegin(_ctx: &mut Context, mode: u32) {
 }
 
 // Mesa: mesa/vbo/vbo_exec_api.c _mesa_End
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glEnd(_ctx: &mut Context) {
     if list::save(glEnd) {
         return;
@@ -1326,7 +1332,7 @@ pub fn glEnd(_ctx: &mut Context) {
 /// glVertex4f, which every glVertex variant becomes (GL 1.1 spec 2.7: Vertex2 sets z = 0 and
 /// w = 1, Vertex3 w = 1).
 // Mesa: mesa/vbo/vbo_attrib_tmp.h TAG(Vertex4f) (the immediate-mode attribute it converts to)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glVertex4f(_ctx: &mut Context, x: f32, y: f32, z: f32, w: f32) {
     if list::save(move |c| glVertex4f(c, x, y, z, w)) {
         return;
@@ -1339,19 +1345,19 @@ pub fn glVertex4f(_ctx: &mut Context, x: f32, y: f32, z: f32, w: f32) {
 }
 
 // Mesa: mesa/vbo/vbo_attrib_tmp.h TAG(Vertex2f) (the immediate-mode attribute it converts to)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glVertex2f(ctx: &mut Context, x: f32, y: f32) {
     glVertex4f(ctx, x, y, 0., 1.);
 }
 
 // Mesa: mesa/vbo/vbo_attrib_tmp.h TAG(Vertex3f) (the immediate-mode attribute it converts to)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glVertex3f(ctx: &mut Context, x: f32, y: f32, z: f32) {
     glVertex4f(ctx, x, y, z, 1.);
 }
 
 // Mesa: mesa/vbo/vbo_attrib_tmp.h TAG(Vertex3fv) (the immediate-mode attribute it converts to)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glVertex3fv(ctx: &mut Context, v: u32) {
     let [x, y, z] = read_f32s(ctx, v);
     glVertex4f(ctx, x, y, z, 1.);
@@ -1360,7 +1366,7 @@ pub fn glVertex3fv(ctx: &mut Context, v: u32) {
 /// glTexCoord4f, which every glTexCoord variant becomes (2.7: TexCoord1 sets t = 0, r = 0,
 /// q = 1; TexCoord2 r = 0, q = 1; TexCoord3 q = 1).
 // Mesa: mesa/vbo/vbo_attrib_tmp.h TAG(TexCoord4f) (the immediate-mode attribute it converts to)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexCoord4f(_ctx: &mut Context, s: f32, t: f32, r: f32, q: f32) {
     if list::save(move |c| glTexCoord4f(c, s, t, r, q)) {
         return;
@@ -1373,13 +1379,13 @@ pub fn glTexCoord4f(_ctx: &mut Context, s: f32, t: f32, r: f32, q: f32) {
 }
 
 // Mesa: mesa/vbo/vbo_attrib_tmp.h TAG(TexCoord2f) (the immediate-mode attribute it converts to)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexCoord2f(ctx: &mut Context, s: f32, t: f32) {
     glTexCoord4f(ctx, s, t, 0., 1.);
 }
 
 // Mesa: mesa/vbo/vbo_attrib_tmp.h TAG(TexCoord2fv) (the immediate-mode attribute it converts to)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexCoord2fv(ctx: &mut Context, v: u32) {
     let [s, t] = read_f32s(ctx, v);
     glTexCoord4f(ctx, s, t, 0., 1.);
@@ -1388,7 +1394,7 @@ pub fn glTexCoord2fv(ctx: &mut Context, v: u32) {
 /// glColor4f, which every glColor variant becomes (2.7: Color3 sets alpha 1; table 2.6
 /// converts integer components).
 // Mesa: mesa/vbo/vbo_attrib_tmp.h TAG(Color4f) (the immediate-mode attribute it converts to)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glColor4f(_ctx: &mut Context, r: f32, gr: f32, b: f32, a: f32) {
     if list::save(move |c| glColor4f(c, r, gr, b, a)) {
         return;
@@ -1401,34 +1407,34 @@ pub fn glColor4f(_ctx: &mut Context, r: f32, gr: f32, b: f32, a: f32) {
 }
 
 // Mesa: mesa/vbo/vbo_attrib_tmp.h TAG(Color3f) (the immediate-mode attribute it converts to)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glColor3f(ctx: &mut Context, r: f32, gr: f32, b: f32) {
     glColor4f(ctx, r, gr, b, 1.);
 }
 
 // Mesa: mesa/vbo/vbo_attrib_tmp.h TAG(Color3fv) (the immediate-mode attribute it converts to)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glColor3fv(ctx: &mut Context, v: u32) {
     let [r, gr, b] = read_f32s(ctx, v);
     glColor4f(ctx, r, gr, b, 1.);
 }
 
 // Mesa: mesa/vbo/vbo_attrib_tmp.h TAG(Color4fv) (the immediate-mode attribute it converts to)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glColor4fv(ctx: &mut Context, v: u32) {
     let [r, gr, b, a] = read_f32s(ctx, v);
     glColor4f(ctx, r, gr, b, a);
 }
 
 // Mesa: mesa/vbo/vbo_attrib_tmp.h TAG(Color4ub) (the immediate-mode attribute it converts to)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glColor4ub(ctx: &mut Context, r: u32, gr: u32, b: u32, a: u32) {
     let f = super::imm::ub;
     glColor4f(ctx, f(r), f(gr), f(b), f(a));
 }
 
 // Mesa: mesa/vbo/vbo_attrib_tmp.h TAG(Color4ubv) (the immediate-mode attribute it converts to)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glColor4ubv(ctx: &mut Context, v: u32) {
     let [r, gr, b, a] = std::array::from_fn(|i| ctx.memory.read::<u8>(v + i as u32) as u32);
     glColor4ub(ctx, r, gr, b, a);
@@ -1438,7 +1444,7 @@ pub fn glColor4ubv(ctx: &mut Context, v: u32) {
 /// The GL 1.x front doesn't light (glEnable(GL_LIGHTING) is a registered gap): the normal is
 /// kept for glGet.
 // Mesa: mesa/vbo/vbo_attrib_tmp.h TAG(Normal3f) (the immediate-mode attribute it converts to)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glNormal3f(_ctx: &mut Context, x: f32, y: f32, z: f32) {
     if list::save(move |c| glNormal3f(c, x, y, z)) {
         return;
@@ -1451,7 +1457,7 @@ pub fn glNormal3f(_ctx: &mut Context, x: f32, y: f32, z: f32) {
 }
 
 // Mesa: mesa/main/enable.c _mesa_EnableClientState
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glEnableClientState(_ctx: &mut Context, array: u32) {
     if !list::outside_begin_end() {
         return;
@@ -1464,7 +1470,7 @@ pub fn glEnableClientState(_ctx: &mut Context, array: u32) {
 }
 
 // Mesa: mesa/main/enable.c _mesa_DisableClientState
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glDisableClientState(_ctx: &mut Context, array: u32) {
     if !list::outside_begin_end() {
         return;
@@ -1507,7 +1513,7 @@ fn set_pointer(which: u32, size: i32, ty: u32, stride: i32, ptr: u32) {
 }
 
 // Mesa: mesa/main/varray.c _mesa_VertexPointer
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glVertexPointer(_ctx: &mut Context, size: i32, ty: u32, stride: i32, ptr: u32) {
     if !list::outside_begin_end() {
         return;
@@ -1520,7 +1526,7 @@ pub fn glVertexPointer(_ctx: &mut Context, size: i32, ty: u32, stride: i32, ptr:
 }
 
 // Mesa: mesa/main/varray.c _mesa_ColorPointer
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glColorPointer(_ctx: &mut Context, size: i32, ty: u32, stride: i32, ptr: u32) {
     if !list::outside_begin_end() {
         return;
@@ -1533,7 +1539,7 @@ pub fn glColorPointer(_ctx: &mut Context, size: i32, ty: u32, stride: i32, ptr: 
 }
 
 // Mesa: mesa/main/varray.c _mesa_TexCoordPointer
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexCoordPointer(_ctx: &mut Context, size: i32, ty: u32, stride: i32, ptr: u32) {
     if !list::outside_begin_end() {
         return;
@@ -1606,7 +1612,7 @@ fn draw_vertices(mode: u32, vs: &[Vertex]) {
 }
 
 // Mesa: mesa/main/draw.c _mesa_DrawArrays
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
     if crate::gl::active() {
         if list::compiling() {
@@ -1648,7 +1654,7 @@ pub fn glDrawArrays(ctx: &mut Context, mode: u32, first: i32, count: i32) {
 
 /// glDrawElements: `count` indices of type `ty` (unsigned byte/short/int) at `indices`.
 // Mesa: mesa/main/draw.c _mesa_DrawElements
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glDrawElements(ctx: &mut Context, mode: u32, count: i32, ty: u32, indices: u32) {
     if crate::gl::active() {
         if list::compiling() {
@@ -1695,7 +1701,7 @@ pub fn glDrawElements(ctx: &mut Context, mode: u32, count: i32, ty: u32, indices
 }
 
 /// glArrayElement: one vertex from the client arrays, between glBegin and glEnd.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glArrayElement(ctx: &mut Context, i: i32) {
     if crate::gl::active() {
         crate::faked::faked!(
@@ -1737,7 +1743,7 @@ pub fn glArrayElement(ctx: &mut Context, i: i32) {
 }
 
 // Mesa: mesa/main/enable.c _mesa_Enable
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glEnable(_ctx: &mut Context, cap: u32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::set_cap(cap, true);
@@ -1756,7 +1762,7 @@ pub fn glEnable(_ctx: &mut Context, cap: u32) {
 }
 
 // Mesa: mesa/main/enable.c _mesa_Disable
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glDisable(_ctx: &mut Context, cap: u32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::set_cap(cap, false);
@@ -2594,7 +2600,7 @@ pub fn get(pname: u32) -> Option<Vec<f64>> {
 }
 
 // Mesa: mesa/main/blend.c _mesa_AlphaFunc
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glAlphaFunc(_ctx: &mut Context, func: u32, r: f32) {
     if list::save(move |c| glAlphaFunc(c, func, r)) {
         return;
@@ -2610,7 +2616,7 @@ pub fn glAlphaFunc(_ctx: &mut Context, func: u32, r: f32) {
 }
 
 // Mesa: mesa/main/texobj.c _mesa_BindTexture
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glBindTexture(_ctx: &mut Context, target: u32, texture: u32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::bind_texture(target, texture);
@@ -2629,7 +2635,7 @@ pub fn glBindTexture(_ctx: &mut Context, target: u32, texture: u32) {
         if g.bound != texture {
             g.flush();
             g.bound = texture;
-            if texture != 0 && g.names.insert(texture) {
+            if texture != 0 && g.names.lock().insert(texture) {
                 super::contexts::touch();
             }
         }
@@ -2722,11 +2728,11 @@ pub fn current_color() -> [f32; 4] {
 }
 
 pub fn is_texture(texture: u32) -> bool {
-    with(|g| g.names.contains(&texture))
+    with(|g| g.names.lock().contains(&texture))
 }
 
 // Mesa: mesa/main/texobj.c _mesa_DeleteTextures
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glDeleteTextures(ctx: &mut Context, n: i32, textures: u32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::delete_textures(ctx, n, textures);
@@ -2747,9 +2753,9 @@ pub fn glDeleteTextures(ctx: &mut Context, n: i32, textures: u32) {
                 continue;
             }
             g.r.delete_texture(t);
-            g.levels.retain(|&(n, _), _| n != t);
+            g.levels.lock().retain(|&(n, _), _| n != t);
             super::contexts::touch();
-            g.names.remove(&t);
+            g.names.lock().remove(&t);
             // A deleted texture that is bound reverts the binding to 0 (so a later upload
             // doesn't make it again).
             if g.bound == t {
@@ -3037,7 +3043,7 @@ fn upload_bytes(
     });
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexImage2D(
     ctx: &mut Context,
     target: u32,
@@ -3287,7 +3293,7 @@ fn define_level(level: i32, l: Level) {
     }
     with(|g| {
         let name = g.bound;
-        g.levels.insert((name, level), l);
+        g.levels.lock().insert((name, level), l);
     });
 }
 
@@ -3316,7 +3322,7 @@ pub fn tex_level_parameter(target: u32, level: i32, pname: u32) -> Option<i32> {
         return None;
     }
     let l = with(|g| match target {
-        GL_TEXTURE_2D => g.levels.get(&(g.bound, level)).copied(),
+        GL_TEXTURE_2D => g.levels.lock().get(&(g.bound, level)).copied(),
         GL_PROXY_TEXTURE_2D => g.proxy.get(&level).copied(),
         _ => None, // no 1D textures are stored (glTexImage1D, mod.rs)
     })
@@ -3349,7 +3355,7 @@ pub fn tex_env() -> TexEnv {
 }
 
 // Mesa: mesa/main/teximage.c _mesa_TexSubImage2D
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexSubImage2D(
     ctx: &mut Context,
     target: u32,
@@ -3475,7 +3481,7 @@ pub(super) fn copy_tex_image_2d(
     let rgba = read_framebuffer(x, y, w, h);
     with(|g| {
         let name = g.bound;
-        g.levels.insert(
+        g.levels.lock().insert(
             (name, level),
             Level {
                 w,
@@ -3511,7 +3517,7 @@ pub(super) fn copy_tex_sub_image_2d(
     if !(0..MAX_LEVELS).contains(&level) {
         return list::error(list::GL_INVALID_VALUE);
     }
-    let Some(l) = with(|g| g.levels.get(&(g.bound, level)).copied()) else {
+    let Some(l) = with(|g| g.levels.lock().get(&(g.bound, level)).copied()) else {
         return list::error(list::GL_INVALID_OPERATION);
     };
     // Offsets count from the border's corner (3.8.2: -b <= xoffset, xoffset + w <= w_t - b).
@@ -3576,7 +3582,7 @@ fn read_framebuffer(x: i32, y: i32, w: i32, h: i32) -> Vec<u8> {
 }
 
 // Mesa: mesa/main/texparam.c _mesa_TexParameteri
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexParameteri(_ctx: &mut Context, target: u32, pname: u32, value: i32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::tex_parameter(
@@ -3603,7 +3609,7 @@ pub fn glTexParameteri(_ctx: &mut Context, target: u32, pname: u32, value: i32) 
 }
 
 // Mesa: mesa/main/matrix.c _mesa_MatrixMode
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glMatrixMode(_ctx: &mut Context, mode: u32) {
     if list::save(move |c| glMatrixMode(c, mode)) {
         return;
@@ -3619,19 +3625,19 @@ pub fn glMatrixMode(_ctx: &mut Context, mode: u32) {
 }
 
 // Mesa: mesa/main/matrix.c _mesa_LoadIdentity
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glLoadIdentity(_ctx: &mut Context) {
     matrix_cmd(IDENTITY, true);
 }
 
 // Mesa: mesa/main/matrix.c _mesa_LoadMatrixf
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glLoadMatrixf(ctx: &mut Context, m: u32) {
     matrix_cmd(read_f32s(ctx, m), true);
 }
 
 // Mesa: mesa/main/matrix.c _mesa_PushMatrix
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glPushMatrix(_ctx: &mut Context) {
     if list::save(move |c| glPushMatrix(c)) {
         return;
@@ -3647,7 +3653,7 @@ pub fn glPushMatrix(_ctx: &mut Context) {
 }
 
 // Mesa: mesa/main/matrix.c _mesa_PopMatrix
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glPopMatrix(_ctx: &mut Context) {
     if list::save(move |c| glPopMatrix(c)) {
         return;
@@ -3663,13 +3669,13 @@ pub fn glPopMatrix(_ctx: &mut Context) {
 }
 
 // Mesa: mesa/main/matrix.c _mesa_Translatef
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTranslatef(_ctx: &mut Context, x: f32, y: f32, z: f32) {
     matrix_cmd(translation(x, y, z), false);
 }
 
 // Mesa: mesa/main/texparam.c _mesa_TexParameterf
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexParameterf(ctx: &mut Context, target: u32, pname: u32, value: f32) {
     if crate::gl::active() {
         if list::save(move |c| glTexParameterf(c, target, pname, value)) {
@@ -3696,13 +3702,13 @@ pub fn glTexParameterf(ctx: &mut Context, target: u32, pname: u32, value: f32) {
 }
 
 // Mesa: mesa/main/matrix.c _mesa_MultMatrixf
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glMultMatrixf(ctx: &mut Context, m: u32) {
     matrix_cmd(read_f32s(ctx, m), false);
 }
 
 // Mesa: mesa/main/matrix.c _mesa_Frustum
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glFrustum(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, f: f64) {
     if list::save(move |c| glFrustum(c, l, r, b, t, n, f)) {
         return;
@@ -3741,7 +3747,7 @@ pub fn glFrustum(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, f: 
 }
 
 // Mesa: mesa/main/matrix.c _mesa_Ortho
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glOrtho(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, f: f64) {
     if list::save(move |c| glOrtho(c, l, r, b, t, n, f)) {
         return;
@@ -3782,7 +3788,7 @@ pub fn glOrtho(_ctx: &mut Context, l: f64, r: f64, b: f64, t: f64, n: f64, f: f6
 // ---- State GLES shares: flush, then pass it on.
 
 // Mesa: mesa/main/blend.c _mesa_BlendFunc
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glBlendFunc(_ctx: &mut Context, s: u32, d: u32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::blend_func(s, d);
@@ -3804,7 +3810,7 @@ pub fn glBlendFunc(_ctx: &mut Context, s: u32, d: u32) {
 }
 
 // Mesa: mesa/main/depth.c _mesa_DepthFunc
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glDepthFunc(_ctx: &mut Context, f: u32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::depth_func(f);
@@ -3826,7 +3832,7 @@ pub fn glDepthFunc(_ctx: &mut Context, f: u32) {
 }
 
 // Mesa: main/depth.c _mesa_DepthMask (the flag kept for glGet GL_DEPTH_WRITEMASK)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glDepthMask(_ctx: &mut Context, m: u32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::depth_mask(m != 0);
@@ -3848,7 +3854,7 @@ pub fn glDepthMask(_ctx: &mut Context, m: u32) {
 }
 
 // Mesa: mesa/main/viewport.c _mesa_DepthRange
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glDepthRange(_ctx: &mut Context, n: f64, f: f64) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::depth_range(n, f);
@@ -3873,7 +3879,7 @@ pub fn glDepthRange(_ctx: &mut Context, n: f64, f: f64) {
 }
 
 // Mesa: mesa/main/polygon.c _mesa_PolygonOffset
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glPolygonOffset(_ctx: &mut Context, factor: f32, units: f32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::polygon_offset(factor, units);
@@ -3896,7 +3902,7 @@ pub fn glPolygonOffset(_ctx: &mut Context, factor: f32, units: f32) {
 
 /// In the program's pixels, which may be drawn at a higher resolution (render.rs).
 // Mesa: mesa/main/viewport.c _mesa_Viewport
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glViewport(_ctx: &mut Context, x: i32, y: i32, w: i32, h: i32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::viewport(x, y, w, h);
@@ -3920,7 +3926,7 @@ pub fn glViewport(_ctx: &mut Context, x: i32, y: i32, w: i32, h: i32) {
 }
 
 // Mesa: mesa/main/scissor.c _mesa_Scissor
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glScissor(_ctx: &mut Context, x: i32, y: i32, w: i32, h: i32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::scissor(x, y, w, h);
@@ -3942,7 +3948,7 @@ pub fn glScissor(_ctx: &mut Context, x: i32, y: i32, w: i32, h: i32) {
 }
 
 // Mesa: mesa/main/polygon.c _mesa_CullFace
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glCullFace(_ctx: &mut Context, mode: u32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::cull_face(mode);
@@ -3969,7 +3975,7 @@ pub fn glCullFace(_ctx: &mut Context, mode: u32) {
 }
 
 // Mesa: mesa/main/clear.c _mesa_ClearColor
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glClearColor(_ctx: &mut Context, r: f32, gr: f32, b: f32, a: f32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::clear_color(r, gr, b, a);
@@ -3991,7 +3997,7 @@ pub fn glClearColor(_ctx: &mut Context, r: f32, gr: f32, b: f32, a: f32) {
 }
 
 // Mesa: mesa/main/depth.c _mesa_ClearDepth
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glClearDepth(_ctx: &mut Context, d: f64) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::clear_depth(d);
@@ -4013,7 +4019,7 @@ pub fn glClearDepth(_ctx: &mut Context, d: f64) {
 }
 
 // Mesa: mesa/main/clear.c _mesa_Clear
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glClear(_ctx: &mut Context, mask: u32) {
     if crate::opengl32_core::active() {
         return crate::opengl32_core::shared::clear(_ctx, mask);
@@ -4031,6 +4037,10 @@ pub fn glClear(_ctx: &mut Context, mask: u32) {
     // Only GL_RENDER clears (Mesa: main/clear.c _mesa_Clear, RenderMode != GL_RENDER returns).
     change(|g| {
         if g.legacy.rasterizes() {
+            if mask & 0x4000 != 0 {
+                // GL_COLOR_BUFFER_BIT
+                super::pixelformat::note_draw();
+            }
             unsafe { g.r.gl.clear(mask) }
         }
     });

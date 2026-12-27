@@ -26,6 +26,9 @@ pub struct DosForm {
     ds_moves: bool,
     /// The blocks that serve a requested interrupt before they run: tc's loop heads.
     due: HashSet<u32>,
+    /// VGA planar (mode X) video memory at 0xA0000..0xB0000 may be active (issue #2852):
+    /// do not forward stores to subsequent loads when the address can overlap the window.
+    pub(super) vga_planar: bool,
 }
 
 impl DosForm {
@@ -33,6 +36,7 @@ impl DosForm {
         DosForm {
             ds_moves,
             due: HashSet::new(),
+            vga_planar: false,
         }
     }
 
@@ -46,6 +50,14 @@ impl Formed {
     pub fn with_due(mut self, heads: HashSet<u32>) -> Self {
         if let Some(d) = &mut self.dos {
             d.due = heads;
+        }
+        self
+    }
+
+    /// Enable VGA planar (mode X) memory semantics during front-end lowering (issue #2852).
+    pub fn with_vga_planar(mut self, on: bool) -> Self {
+        if let Some(d) = &mut self.dos {
+            d.vga_planar = on;
         }
         self
     }
@@ -362,7 +374,7 @@ impl Fe<'_> {
 
     /// A runtime operation that may read and change the whole CPU: the state goes there and is
     /// read back.
-    fn call_dos(&mut self, id: u32, a: V, b: V) -> V {
+    pub(super) fn call_dos(&mut self, id: u32, a: V, b: V) -> V {
         let state = Some(Box::new(self.state(TRACKED, true)));
         let v = self.emit(Op::Dos { id, a, b, state });
         self.reload();
@@ -370,7 +382,7 @@ impl Fe<'_> {
     }
 
     /// One that only reads or writes the interrupt flag.
-    fn ask_dos(&mut self, id: u32, a: V, b: V) -> V {
+    pub(super) fn ask_dos(&mut self, id: u32, a: V, b: V) -> V {
         self.emit(Op::Dos {
             id,
             a,
@@ -389,7 +401,7 @@ impl Fe<'_> {
     }
 
     /// STR_IO's operand for `i`.
-    fn string_port(&self, i: &Instruction) -> u32 {
+    pub(super) fn string_port(&self, i: &Instruction) -> u32 {
         let short = (0..i.op_count())
             .any(|n| matches!(i.op_kind(n), OpKind::MemorySegSI | OpKind::MemoryESDI));
         let seg = match i.memory_segment() {

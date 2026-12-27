@@ -218,6 +218,8 @@ fn send_waits_for_the_receivers_peek_turns() {
         concat!(module_path!(), "::send_waits_for_the_receivers_peek_turns"),
         || {
             watchdog(120);
+            // SAFETY: private process before any guest thread starts.
+            unsafe { envvar::set_var("THESEUS_THREADS", "turn") };
             crate::gil::first_thread();
             assert!(!crate::gil::parallel() && !crate::gil::deterministic());
             send_waits_for_the_receivers_peek();
@@ -878,13 +880,7 @@ fn send_to_a_window_whose_thread_ended() {
             install(&log, |_, _, _| 7);
             let w = window(ctx);
             // Thread 9 was never made (next_thread_id is 4): not alive.
-            super::state()
-                .windows
-                .borrow_mut()
-                .windows
-                .get_mut(&w)
-                .unwrap()
-                .tid = 9;
+            super::lock().windows.windows.get_mut(&w).unwrap().tid = 9;
             // Nothing is queued for the ended thread (the notify first: it doesn't wait).
             assert!(!SendNotifyMessageA(ctx, HWND::from_raw(w), WM_USER, 0, 0));
             assert!(!super::sent::waiting(9), "queued for an ended thread");

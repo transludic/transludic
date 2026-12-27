@@ -216,13 +216,7 @@ fn style_hide_keeps_the_host_window() {
         || {
             let (mut ctx, _log) = setup();
             let ctx = &mut ctx;
-            let host = |_: &mut runtime::Context| {
-                state()
-                    .window
-                    .borrow()
-                    .as_ref()
-                    .map(|w| w.borrow().hwnd.to_raw())
-            };
+            let host = |_: &mut runtime::Context| lock().window.as_ref().map(|w| w.hwnd.to_raw());
             let a = window(ctx, 0x10cf_0000, 100, 100);
             assert_eq!(host(ctx), Some(a));
             SetWindowLongA(ctx, HWND::from_raw(a), -16, 0x8000_0000); // WS_POPUP

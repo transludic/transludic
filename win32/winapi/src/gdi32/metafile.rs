@@ -525,13 +525,13 @@ fn new_meta_dc(rec: Recorder) -> HDC {
 /// Wine: dlls/gdi32/metadc.c CreateMetaFileA -> CreateMetaFileW. With a file name the file is
 /// created now and the bits go to it at CloseMetaFile (metafile_disk.rs); NULL when it can't be
 /// created.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateMetaFileA(ctx: &mut Context, file: u32) -> HDC {
     create_metafile(ctx, file, false)
 }
 
 // Wine: dlls/gdi32/metadc.c CreateMetaFileW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateMetaFileW(ctx: &mut Context, file: u32) -> HDC {
     create_metafile(ctx, file, true)
 }
@@ -559,13 +559,13 @@ fn create_metafile(ctx: &mut Context, file: u32, wide: bool) -> HDC {
 /// Wine: dlls/gdi32/enhmetafile.c CreateEnhMetaFileW. A memory metafile only (a file name is
 /// refused, NULL, logged); the reference DC, frame and description aren't kept (the header's
 /// frame is the empty one, no description).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateEnhMetaFileA(ctx: &mut Context, hdc: HDC, file: u32, rect: u32, desc: u32) -> HDC {
     create_enh_metafile(ctx, hdc, file, rect, desc)
 }
 
 // Wine: dlls/gdi32/emfdc.c CreateEnhMetaFileW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateEnhMetaFileW(ctx: &mut Context, hdc: HDC, file: u32, rect: u32, desc: u32) -> HDC {
     create_enh_metafile(ctx, hdc, file, rect, desc)
 }
@@ -771,7 +771,7 @@ pub(crate) fn bits_of(h: HGDIOBJ, enhanced: bool) -> Option<Arc<MetafileBits>> {
 /// Wine: dlls/gdi32/metadc.c CloseMetaFile: the metafile, the DC gone; NULL for a DC that
 /// isn't a WMF one. A disk metafile DC's bits are written to its file, which is closed; a
 /// failed write is NULL.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CloseMetaFile(ctx: &mut Context, hdc: HDC) -> HGDIOBJ {
     let Some(m) = close(hdc, MetaKind::Wmf) else {
         return HGDIOBJ::null();
@@ -789,7 +789,7 @@ pub fn CloseMetaFile(ctx: &mut Context, hdc: HDC) -> HGDIOBJ {
 }
 
 /// Wine: dlls/gdi32/emfdc.c CloseEnhMetaFile.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CloseEnhMetaFile(_ctx: &mut Context, hdc: HDC) -> HGDIOBJ {
     close(hdc, MetaKind::Emf).map_or(HGDIOBJ::null(), add_metafile)
 }
@@ -804,7 +804,7 @@ fn delete(h: HGDIOBJ, enhanced: bool) -> bool {
 }
 
 /// Wine: dlls/gdi32/metafile.c DeleteMetaFile.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DeleteMetaFile(ctx: &mut Context, hmf: HGDIOBJ) -> bool {
     let ok = delete(hmf, false);
     if ok {
@@ -814,7 +814,7 @@ pub fn DeleteMetaFile(ctx: &mut Context, hmf: HGDIOBJ) -> bool {
 }
 
 /// Wine: dlls/gdi32/enhmetafile.c DeleteEnhMetaFile.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DeleteEnhMetaFile(_ctx: &mut Context, hemf: HGDIOBJ) -> bool {
     delete(hemf, true)
 }
@@ -843,13 +843,13 @@ fn get_bits(ctx: &mut Context, h: HGDIOBJ, enhanced: bool, size: u32, buf: u32, 
 }
 
 /// Wine: dlls/gdi32/metafile.c GetMetaFileBitsEx.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMetaFileBitsEx(ctx: &mut Context, hmf: HGDIOBJ, size: u32, buf: u32) -> u32 {
     get_bits(ctx, hmf, false, size, buf, "GetMetaFileBitsEx")
 }
 
 /// Wine: dlls/gdi32/enhmetafile.c GetEnhMetaFileBits.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetEnhMetaFileBits(ctx: &mut Context, hemf: HGDIOBJ, size: u32, buf: u32) -> u32 {
     get_bits(ctx, hemf, true, size, buf, "GetEnhMetaFileBits")
 }
@@ -858,7 +858,7 @@ pub fn GetEnhMetaFileBits(ctx: &mut Context, hemf: HGDIOBJ, size: u32, buf: u32)
 /// untouched; a zero size, or a header other than a memory metafile's (mtType 1, mtVersion
 /// 0x300, mtHeaderSize 9), is NULL with ERROR_INVALID_DATA. The bits are copied whole and mtSize
 /// becomes size / 2, whatever the header said (test_SetMetaFileBits).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetMetaFileBitsEx(ctx: &mut Context, size: u32, data: u32) -> HGDIOBJ {
     const ERROR_INVALID_DATA: u32 = 13;
     if size & 1 != 0 {
@@ -887,7 +887,7 @@ pub fn SetMetaFileBitsEx(ctx: &mut Context, size: u32, data: u32) -> HGDIOBJ {
 /// buffer shorter than an ENHMETAHEADER, a signature other than " EMF", an nBytes not a
 /// multiple of 4 or past the buffer (no last error); ERROR_INVALID_DATA for a first record that
 /// isn't EMR_HEADER.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetEnhMetaFileBits(ctx: &mut Context, size: u32, data: u32) -> HGDIOBJ {
     const ERROR_INVALID_DATA: u32 = 13;
     let src = crate::guest::user_bytes(&ctx.memory, data, size as usize).unwrap_or_default();
@@ -911,13 +911,13 @@ pub fn SetEnhMetaFileBits(ctx: &mut Context, size: u32, data: u32) -> HGDIOBJ {
 /// Wine: dlls/gdi32/metafile.c CopyMetaFileA -> CopyMetaFileW: a copy in memory, its bits
 /// also written to the file `file` names when it isn't NULL (NULL when that file can't be
 /// created); an unknown metafile is NULL with ERROR_INVALID_HANDLE.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CopyMetaFileA(ctx: &mut Context, hmf: HGDIOBJ, file: u32) -> HGDIOBJ {
     copy_metafile(ctx, hmf, file, false)
 }
 
 // Wine: dlls/gdi32/metafile.c CopyMetaFileW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CopyMetaFileW(ctx: &mut Context, hmf: HGDIOBJ, file: u32) -> HGDIOBJ {
     copy_metafile(ctx, hmf, file, true)
 }
@@ -938,13 +938,13 @@ fn copy_metafile(ctx: &mut Context, hmf: HGDIOBJ, file: u32, wide: bool) -> HGDI
 
 /// Wine: dlls/gdi32/metafile.c GetMetaFileA: the metafile in the file `file` names (NULL for
 /// a NULL name, a file that won't open or isn't a metafile: metafile_disk::read_metafile).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMetaFileA(ctx: &mut Context, file: u32) -> HGDIOBJ {
     get_metafile(ctx, file, false)
 }
 
 // Wine: dlls/gdi32/metafile.c GetMetaFileW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMetaFileW(ctx: &mut Context, file: u32) -> HGDIOBJ {
     get_metafile(ctx, file, true)
 }
@@ -961,7 +961,7 @@ fn get_metafile(ctx: &mut Context, file: u32, wide: bool) -> HGDIOBJ {
 
 /// Wine: dlls/gdi32/enhmetafile.c GetEnhMetaFileHeader: the ENHMETAHEADER's nSize bytes
 /// (its size with no buffer), at most `size`.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetEnhMetaFileHeader(ctx: &mut Context, hemf: HGDIOBJ, size: u32, buf: u32) -> u32 {
     let Some(m) = bits_of(hemf, true) else {
         crate::kernel32::set_last_error(6);

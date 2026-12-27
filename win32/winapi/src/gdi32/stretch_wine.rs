@@ -13,7 +13,7 @@
 /// ERROR_INVALID_PARAMETER, an unknown DC 0. StretchBlt shrinks by it (bitmap.rs).
 // Wine: dlls/gdi32/dc.c SetStretchBltMode (mode <= 0 || mode > MAXSTRETCHBLTMODE:
 // ERROR_INVALID_PARAMETER, 0; no DC attributes: 0; else the old dc_attr->stretch_blt_mode)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetStretchBltMode(_ctx: &mut runtime::Context, hdc: super::HDC, mode: i32) -> i32 {
     if !(super::BLACKONWHITE..=super::HALFTONE).contains(&mode) {
         crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
@@ -27,7 +27,7 @@ pub fn SetStretchBltMode(_ctx: &mut runtime::Context, hdc: super::HDC, mode: i32
 
 /// GetStretchBltMode: the DC's mode (BLACKONWHITE until set), 0 for an unknown DC.
 // Wine: dlls/gdi32/dc.c GetStretchBltMode (dc_attr->stretch_blt_mode, 0 without a DC)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetStretchBltMode(_ctx: &mut runtime::Context, hdc: super::HDC) -> i32 {
     super::lock().dcs.get(hdc).map_or(0, |dc| dc.stretch_mode)
 }

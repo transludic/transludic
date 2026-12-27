@@ -17,7 +17,7 @@ static BLINK_TIME: AtomicU32 = AtomicU32::new(DEFAULT_CARET_BLINK_TIME);
 /// Wine: dlls/win32u/input.c NtUserGetCaretBlinkTime returns caret.timeout, which is read from
 /// CursorBlinkRate (500 when the key is missing; Windows's default value is 530).
 // provenance: wine-informed dlls/win32u/input.c NtUserGetCaretBlinkTime (LGPL-2.1-or-later)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetCaretBlinkTime(_ctx: &mut Context) -> u32 {
     BLINK_TIME.load(Ordering::Relaxed)
 }
@@ -25,7 +25,7 @@ pub fn GetCaretBlinkTime(_ctx: &mut Context) -> u32 {
 /// Sets the blink time; always TRUE. Wine: dlls/win32u/input.c NtUserSetCaretBlinkTime stores
 /// any value (INFINITE included) and returns TRUE.
 // provenance: wine-informed dlls/win32u/input.c NtUserSetCaretBlinkTime (LGPL-2.1-or-later)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetCaretBlinkTime(_ctx: &mut Context, uMSeconds: u32) -> bool {
     BLINK_TIME.store(uMSeconds, Ordering::Relaxed);
     true

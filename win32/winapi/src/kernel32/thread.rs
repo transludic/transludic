@@ -170,6 +170,7 @@ pub(super) fn terminate_other(handle: HANDLE, tid: u32, code: u32) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(tid);
     TERMINATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    runtime::interrupt::signal_thread(tid, runtime::interrupt::ATTN_TERMINATE);
     ENDED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -180,6 +181,29 @@ pub(super) fn terminate_other(handle: HANDLE, tid: u32, code: u32) {
     super::apc::drop_thread_apcs(tid);
     super::event::thread_terminated(tid);
     kernel32::thread_ended(handle, tid, code);
+}
+
+#[cfg(test)]
+pub(super) fn mark_terminated_without_wake(tid: u32) {
+    let mut set = TERMINATED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !set.contains(&tid) {
+        set.push(tid);
+        TERMINATIONS.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Fast check for `runtime::interrupt::set_terminate_hook`: whether thread `tid` was terminated
+/// by another thread and must unwind out of compiled frames.
+pub fn is_terminated(tid: u32) -> bool {
+    if TERMINATIONS.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return false;
+    }
+    TERMINATED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&tid)
 }
 
 /// Tests: whether thread `tid` was terminated and hasn't stopped yet.
@@ -296,6 +320,9 @@ impl kernel32::State {
             crate::gil::thread_body(ticket, || {
                 let ctx = &mut *new_ctx;
                 crate::crash::set_context(ctx);
+                // SAFETY: `new_ctx` is heap-pinned in this thread body until `_attn` drops.
+                let _attn =
+                    unsafe { runtime::interrupt::register_attention(thread_id, &ctx.attention) };
                 bind_own_suspend(thread_id, count);
                 // Created suspended, or suspended by another thread since: it runs none of its
                 // code before its count is 0.
@@ -834,12 +861,15 @@ pub(crate) fn real_thread_handle(ctx: &Context, h: HANDLE) -> HANDLE {
 /// to the caller (real_thread_handle, thread_id_of); DuplicateHandle turns it into a real one.
 // Wine: dlls/kernelbase/thread.c GetCurrentThread
 // provenance: wine-informed dlls/kernelbase/thread.c GetCurrentThread
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): a constant.
+#[win32_derive::dllexport(nolock)]
 pub fn GetCurrentThread(_ctx: &mut Context) -> HANDLE {
     HANDLE::from_raw(CURRENT_THREAD)
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/kernel32/thread.c KERNEL32_GetCurrentThreadId (the TEB's ClientId.UniqueThread).
+// Lock-free in parallel mode (nolock, issue 2011): this thread's own id.
+#[win32_derive::dllexport(nolock)]
 pub fn GetCurrentThreadId(ctx: &mut Context) -> u32 {
     ctx.thread_id
 }
@@ -884,7 +914,20 @@ pub fn TlsAlloc(_ctx: &mut Context) -> u32 {
     index
 }
 
+/// Guest address of `TEB::TlsSlots[index]` for the TEB at `teb_addr`.
+///
+/// Accessed via relaxed guest atomics rather than `&TEB` / `&mut TEB` so a concurrent `TlsFree`
+/// zeroing another thread's slot never creates aliasing Rust references against lock-free
+/// `TlsGetValue` / `TlsSetValue`.
+#[inline(always)]
+fn tls_slot_addr(teb_addr: u32, index: u32) -> u32 {
+    teb_addr
+        .wrapping_add(std::mem::offset_of!(TEB, TlsSlots) as u32)
+        .wrapping_add(index.wrapping_mul(4))
+}
+
 /// Free a slot, clearing it in every thread (a later TlsAlloc of it reads 0 everywhere).
+// Wine: dlls/kernelbase/thread.c TlsFree
 #[win32_derive::dllexport]
 pub fn TlsFree(ctx: &mut Context, dwTlsIndex: u32) -> bool {
     let mut state = kernel32::lock();
@@ -895,14 +938,16 @@ pub fn TlsFree(ctx: &mut Context, dwTlsIndex: u32) -> bool {
     }
     state.tls_used &= !(1 << dwTlsIndex);
     for &teb_addr in &state.tebs {
-        Ptr::<TEB>::new(teb_addr)
-            .aligned_mut(&mut ctx.memory)
-            .TlsSlots[dwTlsIndex as usize] = 0;
+        ctx.memory
+            .atomic_store_relaxed::<u32>(tls_slot_addr(teb_addr, dwTlsIndex), 0);
     }
     true
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/kernelbase/thread.c TlsGetValue (SetLastError(ERROR_SUCCESS), then the TEB's
+// TlsSlots[index]; no lock).
+// Lock-free in parallel mode (nolock, issue 2011): atomic load of this thread's TEB slot.
+#[win32_derive::dllexport(nolock)]
 pub fn TlsGetValue(ctx: &mut Context, dwTlsIndex: u32) -> u32 {
     if dwTlsIndex >= TLS_SLOTS {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
@@ -910,16 +955,20 @@ pub fn TlsGetValue(ctx: &mut Context, dwTlsIndex: u32) -> u32 {
     }
     // Success clears the last error: 0 is a valid value, which callers tell apart this way.
     kernel32::set_last_error(0);
-    teb(ctx).TlsSlots[dwTlsIndex as usize]
+    ctx.memory
+        .atomic_load_relaxed::<u32>(tls_slot_addr(ctx.cpu.regs.fs_base, dwTlsIndex))
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/kernelbase/thread.c TlsSetValue (the TEB's TlsSlots[index]; no lock).
+// Lock-free in parallel mode (nolock, issue 2011): atomic store to this thread's TEB slot.
+#[win32_derive::dllexport(nolock)]
 pub fn TlsSetValue(ctx: &mut Context, dwTlsIndex: u32, lpTlsValue: u32) -> bool {
     if dwTlsIndex >= TLS_SLOTS {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    teb_mut(ctx).TlsSlots[dwTlsIndex as usize] = lpTlsValue;
+    ctx.memory
+        .atomic_store_relaxed::<u32>(tls_slot_addr(ctx.cpu.regs.fs_base, dwTlsIndex), lpTlsValue);
     true
 }
 
@@ -1157,22 +1206,39 @@ pub fn GetThreadPriority(ctx: &mut Context, hThread: HANDLE) -> u32 {
 #[win32_derive::dllexport]
 pub fn ResumeThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
     let hThread = real_thread_handle(ctx, hThread);
-    let prev = match kernel32::lock().objects.get_mut(hThread) {
+    let mut k = kernel32::lock();
+    let (prev, wakes) = match k.objects.get_mut(hThread) {
         Some(Object::Process(p)) if p.thread => {
-            return p
-                .state
+            let state = p.state.clone();
+            drop(k);
+            return state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .resume_thread();
         }
-        Some(Object::Thread(t)) => t.resume(),
+        Some(Object::Thread(t)) => {
+            let tid = t.id;
+            let prev = t.resume();
+            let wakes = if prev == 1 {
+                super::event::wake_thread_locked(&mut k, tid)
+            } else {
+                Vec::new()
+            };
+            (prev, wakes)
+        }
         _ => {
+            drop(k);
             kernel32::set_last_error(6); // ERROR_INVALID_HANDLE (Wine: set_ntstatus, 1081)
             return u32::MAX;
         }
     };
+    drop(k);
+    for n in wakes {
+        n.wake_all_raw();
+    }
     if prev == 1 {
-        // Wakes it wherever it waits for its count to be 0 (gil::acquire, create_thread's body).
+        // Wakes it wherever it waits for its count to be 0 (gil::acquire, park_if_suspended,
+        // create_thread's body).
         crate::gil::signal();
     }
     prev
@@ -1256,7 +1322,7 @@ pub fn own_suspended() -> Option<bool> {
 #[win32_derive::dllexport]
 pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
     let hThread = real_thread_handle(ctx, hThread);
-    let (prev, own) = match kernel32::lock().objects.get_mut(hThread) {
+    let (prev, own, target_tid) = match kernel32::lock().objects.get_mut(hThread) {
         Some(Object::Process(p)) if p.thread => {
             let r = p
                 .state
@@ -1276,17 +1342,21 @@ pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
         }
         Some(Object::Thread(t)) => {
             let own = t.id == ctx.thread_id;
+            let tid = t.id;
             let Some(prev) = t.suspend_more(own) else {
                 kernel32::set_last_error(156); // ERROR_SIGNAL_REFUSED
                 return u32::MAX;
             };
-            (prev, own)
+            (prev, own, tid)
         }
         _ => {
             kernel32::set_last_error(6); // ERROR_INVALID_HANDLE (Wine: set_ntstatus, 1081)
             return u32::MAX;
         }
     };
+    if !own {
+        runtime::interrupt::signal_thread(target_tid, runtime::interrupt::ATTN_SUSPEND);
+    }
     if !own && crate::gil::parallel() {
         crate::faked::faked!(
             "kernel32",

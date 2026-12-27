@@ -159,8 +159,10 @@ fn local_ebp_deps(
     let mut todo = vec![entry_b];
     let mut deps: Vec<(u32, i32, Option<i32>)> = Vec::new();
     let mut vals: Vec<EAv> = Vec::new();
-    let push = |to: usize, next: ESt, states: &mut [Option<ESt>], todo: &mut Vec<usize>| {
-        match &mut states[to] {
+    let push =
+        |to: usize, next: ESt, states: &mut [Option<ESt>], todo: &mut Vec<usize>| match &mut states
+            [to]
+        {
             None => {
                 states[to] = Some(next);
                 todo.push(to);
@@ -179,8 +181,7 @@ fn local_ebp_deps(
                     todo.push(to);
                 }
             }
-        }
-    };
+        };
     while let Some(bi) = todo.pop() {
         let mut st = states[bi].unwrap();
         let ops = &r.blocks[bi].ops;
@@ -531,6 +532,7 @@ impl Frame {
             callee: &|_| Callee::None,
             outside: &|_| None,
             pops: None,
+            intra_ret: Vec::new(),
         };
         let found = walk.block(bi, st);
         Some(BlockScan {
@@ -550,7 +552,7 @@ impl Frame {
 
 /// What the callers outside the regions and the setjmp family say (`Facts::frames`).
 pub struct Around<'a> {
-    /// The function's address is somewhere: a call through a pointer may reach it.
+    /// The function's or block's address is somewhere: a call through a pointer may reach it.
     pub open: &'a dyn Fn(u32) -> bool,
     /// Code outside the regions, of the same program, may call it.
     pub unseen: &'a dyn Fn(u32) -> bool,
@@ -576,19 +578,22 @@ fn handed(c: &FuncFacts, s: &Site) -> i32 {
 }
 
 impl Facts {
+    /// True when `pc` is a lowered prologue/epilogue helper (such as `__SEH_prolog` or
+    /// `__EH_prolog`) that links or unlinks an exception handler frame in `fs:[0]` on its
+    /// caller's stack, leaving the caller's `esp` or `ebp` elsewhere.
+    pub fn links_handler(&self, pc: u32) -> bool {
+        self.func_of(pc)
+            .and_then(|pc| self.funcs.get(&pc))
+            .is_some_and(|f| {
+                f.live.fs_stores != 0
+                    && (f.sum.ret_stack & (1 << EBP) != 0
+                        || !matches!(f.sum.cleanup, Cleanup::Known(0..) | Cleanup::NoReturn))
+            })
+    }
+
     /// The functions with hidden words. `opt`: the options these facts were found with.
     pub fn frames(&self, opt: Options, around: &Around) -> BTreeMap<u32, Frame> {
-        // A helper that links or unlinks a handler for its caller: it leaves the caller's esp
-        // or ebp elsewhere.
-        let links = |pc: u32| {
-            self.func_of(pc)
-                .and_then(|pc| self.funcs.get(&pc))
-                .is_some_and(|f| {
-                    f.live.fs_stores != 0
-                        && (f.sum.ret_stack & (1 << EBP) != 0
-                            || !matches!(f.sum.cleanup, Cleanup::Known(0..) | Cleanup::NoReturn))
-                })
-        };
+        let links = |pc: u32| self.links_handler(pc);
         // Per function, the least offset from its first argument that a caller may have the
         // address of; for a call through a pointer, by the bytes the callee takes off (None:
         // not known). A function hands on by a jump what it was handed.
@@ -599,7 +604,7 @@ impl Facts {
             let by = |n| pointer.get(&n).copied().unwrap_or(i32::MAX);
             let any = match f.sum.cleanup {
                 _ if (around.unseen)(pc) => 0,
-                _ if !(around.open)(pc) => i32::MAX,
+                _ if f.entered(around.open).is_empty() => i32::MAX,
                 Cleanup::Known(n) => by(Some(n)).min(by(None)),
                 _ => pointer.values().copied().min().unwrap_or(i32::MAX),
             };
@@ -628,6 +633,13 @@ impl Facts {
                         if n.is_none_or(|n| n <= 0 || at < n) {
                             again |= lower(at, pointer.entry(n).or_insert(i32::MAX));
                         }
+                        if let Some(g) = s
+                            .maybe
+                            .and_then(|t| self.func_of(t))
+                            .filter(|g| self.funcs.contains_key(g))
+                        {
+                            again |= lower(at, direct.entry(g).or_insert(i32::MAX));
+                        }
                         continue;
                     };
                     if let Some(g) = self.func_of(t).filter(|g| self.funcs.contains_key(g)) {
@@ -648,15 +660,18 @@ impl Facts {
                 if f.sum.kept & (1 << EBP) != 0 && f.sum.reads & (1 << EBP) == 0 {
                     return Some(pc);
                 }
+                // Nor is known what the code a `ret` to an address the function pushed goes on
+                // at does to EBP.
                 let ok = !f.own.states.is_empty()
                     && !f.own.has_any
+                    && f.counts.rets_elsewhere == 0
                     && f.live.fs_stores == 0
                     && !shares.contains(&pc)
                     && !(around.skip)(pc)
                     && f.counts.div_errors == 0
                     && f.counts.side_gap == 0
                     && f.counts.side_guard == 0
-                    && !f.sites.iter().filter_map(|s| s.target).any(links)
+                    && !f.sites.iter().filter_map(|s| s.any_target()).any(links)
                     && f.own.ebp_deps.is_some();
                 ok.then_some(pc)
             })
@@ -675,19 +690,27 @@ impl Facts {
                 .map(|(&pc, f)| {
                     let ebp_ok = !f.own.has_was_ebp || all_calls_keep_ebp(f, &keeps_ebp);
                     let hides = f.own.hides_with(&keeps_ebp);
+                    // Nor is known what the code the program wrote at a guard reads, or the
+                    // code a `ret` to an address the function pushed goes on at.
                     let clean = !f.own.states.is_empty()
                         && !f.own.has_any
                         && ebp_ok
+                        && f.counts.side_guard == 0
+                        && f.counts.rets_elsewhere == 0
                         && f.live.fs_stores == 0
                         && !shares.contains(&pc)
                         && !(around.skip)(pc)
                         && (hides & ARGS != 0)
                         && !f.live.args_indexed
-                        && !f.sites.iter().filter_map(|s| s.target).any(links);
+                        && !f.sites.iter().filter_map(|s| s.any_target()).any(links);
                     let mut reach = if clean {
                         f.own
                             .top
-                            .max(if f.own.has_was_ebp { f.own.was_ebp_top } else { 0 })
+                            .max(if f.own.has_was_ebp {
+                                f.own.was_ebp_top
+                            } else {
+                                0
+                            })
                             .saturating_sub(4)
                             .max(0)
                     } else {
@@ -795,7 +818,7 @@ impl Facts {
                     && f.counts.rets_elsewhere == 0
                     && f.counts.side_gap == 0
                     && f.counts.side_guard == 0
-                    && !f.sites.iter().filter_map(|s| s.target).any(links)
+                    && !f.sites.iter().filter_map(|s| s.any_target()).any(links)
                     && f.sites.iter().all(|s| {
                         s.outside.is_none()
                             && s.target.is_some()
@@ -811,10 +834,10 @@ impl Facts {
                 .keys()
                 .copied()
                 .filter(|pc| {
-                    self.funcs[pc].sites.iter().any(|s| {
-                        s.target
-                            .is_none_or(|t| !closed.contains_key(&t))
-                    })
+                    self.funcs[pc]
+                        .sites
+                        .iter()
+                        .any(|s| s.target.is_none_or(|t| !closed.contains_key(&t)))
                 })
                 .collect();
             if !drop.is_empty() {
@@ -830,7 +853,7 @@ impl Facts {
                     && f.live.fs_stores == 0
                     && !shares.contains(&pc)
                     && !(around.skip)(pc)
-                    && !f.sites.iter().filter_map(|s| s.target).any(links)
+                    && !f.sites.iter().filter_map(|s| s.any_target()).any(links)
             })
             .map(|(&pc, f)| {
                 let mut hides = f.own.hides_with(&keeps_ebp);
@@ -876,7 +899,9 @@ impl Facts {
                     .sites
                     .iter()
                     .filter(|s| s.kind == SiteKind::Call)
-                    .all(|s| s.outside.is_none() && s.target.is_some_and(|t| keeps_ebp.contains(&t)));
+                    .all(|s| {
+                        s.outside.is_none() && s.target.is_some_and(|t| keeps_ebp.contains(&t))
+                    });
                 if all_keep_ebp {
                     for st in states.values_mut() {
                         if let Av::Was(d, Why::CalleeWrites(_, k)) = st.regs[EBP]

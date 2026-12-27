@@ -381,6 +381,7 @@ impl Mirror {
                     uploaded: _,
                     copies_dropped: _,
                     copies_restored: _,
+                    surface_dcs: _,
                     $($f: _,)*
                     $($g: _),*
                 } = st;

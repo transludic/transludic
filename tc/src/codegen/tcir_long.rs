@@ -35,13 +35,19 @@ const ABI: u32 = 1;
 
 /// f_X for a lowered function: Rust mode's depth check (func.rs gen_wrapper), then the
 /// compiled code. A chunk of a split function passes the whole function's entry (`whole`):
-/// only there do the flags start empty (runtime tcir.rs `enter`).
-fn wrapper(entry: u32, whole: u32) -> String {
+/// only there does `enter` clear the flags, unless `keep_flags` says this function reads or
+/// passes through its caller's arithmetic flags (`enter_with_flags`, issue 3159).
+fn wrapper(entry: u32, whole: u32, keep_flags: bool) -> String {
+    let enter = if keep_flags {
+        "enter_with_flags"
+    } else {
+        "enter"
+    };
     format!(
         "unsafe extern \"C-unwind\" {{ fn t_{entry:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u64; }}\n\
          pub fn f_{entry:x}(ctx: &mut Context, entry: u32) -> u32 {{ \
          if ctx.depth >= runtime::max_depth() {{ return entry; }} ctx.depth += 1; \
-         let r = runtime::tcir::enter(ctx, entry, {whole:#x}, t_{entry:x}); ctx.depth -= 1; r }}\n"
+         let r = runtime::tcir::{enter}(ctx, entry, {whole:#x}, t_{entry:x}); ctx.depth -= 1; r }}\n"
     )
 }
 
@@ -66,7 +72,7 @@ fn builtin_entry(symbol: &str, func: &str) -> String {
 /// mode convention isn't this one.
 fn mode_check() -> String {
     format!(
-        "runtime::ir_mode_check!({});\nconst _: () = assert!(runtime::tcir_long::ABI == {ABI});",
+        "runtime::ir_mode_check!(long {});\nconst _: () = assert!(runtime::tcir_long::ABI == {ABI});",
         runtime::exit_kind::ABI
     )
 }
@@ -112,13 +118,8 @@ impl Refused {
     }
 }
 
-/// Why the function (or chunk) at this entry of the partition isn't even tried, if it isn't.
-type LeftOut<'a> = Box<dyn Fn(u32, &Partition) -> Option<&'static str> + 'a>;
-
 /// A run of the long pipeline over a module's functions.
-pub(super) struct Long<'a> {
-    /// What `TC_IR` and `TC_IR_SKIP` leave out. It counts as not lowered.
-    left_out: LeftOut<'a>,
+pub(super) struct Long {
     funcs: Vec<ir_long::Func>,
     /// entry, blocks, instructions
     lowered: Vec<(u32, usize, usize)>,
@@ -128,47 +129,58 @@ pub(super) struct Long<'a> {
     gaps: Vec<(u32, u32, Mnemonic)>,
     /// The C entries of builtins called by name: symbol, builtin.
     builtins: RefCell<BTreeMap<String, String>>,
+    /// Functions whose own entry must keep the caller's arithmetic flags (issue 3159).
+    keep_flags: BTreeSet<u32>,
 }
 
-impl<'a> Long<'a> {
-    fn new(left_out: LeftOut<'a>) -> Self {
+impl Long {
+    fn new() -> Self {
         Long {
-            left_out,
             funcs: Vec::new(),
             lowered: Vec::new(),
             refused: Vec::new(),
             gaps: Vec::new(),
             builtins: RefCell::default(),
+            keep_flags: BTreeSet::new(),
         }
     }
 
-    fn picked_by(sel: &'a tcir::Selection) -> Self {
-        Long::new(Box::new(move |pc, part| {
-            if sel.excludes(pc, part) {
-                Some("excluded (TC_IR_SKIP)")
-            } else {
-                (!sel.wants(pc, part)).then_some("not selected (TC_IR)")
-            }
-        }))
+    /// Scan the module for functions that read or pass through entry arithmetic flags so
+    /// their wrappers enter with `enter_with_flags` instead of zeroing the caller's flags.
+    pub(super) fn prepare_flags(&mut self, part: &Partition, blocks: &HashMap<u32, Block>) {
+        self.keep_flags = super::callflags::long_entry_flags(part, blocks);
+    }
+
+    #[cfg(test)]
+    pub(super) fn all() -> Self {
+        Long::new()
+    }
+
+    #[cfg(test)]
+    pub(super) fn funcs(&self) -> &[ir_long::Func] {
+        &self.funcs
+    }
+
+    #[cfg(test)]
+    pub(super) fn refused_reasons(&self) -> Vec<&'static str> {
+        self.refused.iter().map(|(_, r)| r.why).collect()
     }
 }
 
-/// The run for this module: 64-bit code in IR mode. An error with the instrumentation that
-/// only Rust mode has.
-pub(super) fn selection<'a>(cg: &CodeGen<'a>) -> Result<Option<Long<'a>>> {
-    let Some(sel) = cg.ir_select.filter(|_| super::long_mode()) else {
+/// The run for this module: 64-bit code in IR mode. An error with unsupported instrumentation.
+pub(super) fn selection(cg: &CodeGen<'_>) -> Result<Option<Long>> {
+    if !super::long_mode() {
         return Ok(None);
-    };
-    let rust_only = [
-        ("coverage", super::coverage::on()),
+    }
+    let unsupported = [
         ("a call profile", func::call_profile_on()),
         ("--trace", cg.trace),
         ("TC_FOLD_LOW", cg.fold_low),
     ];
-    if let Some((what, _)) = rust_only.iter().find(|(_, on)| *on) {
-        anyhow::bail!("TC_IR with {what}: 64-bit code compiled through the IR doesn't have it");
+    if let Some((what, _)) = unsupported.iter().find(|(_, on)| *on) {
+        anyhow::bail!("{what}: 64-bit code compiled through the IR doesn't have it");
     }
-    Ok(Some(Long::picked_by(sel)))
+    Ok(Some(Long::new()))
 }
 
 impl CodeGen<'_> {
@@ -181,9 +193,6 @@ impl CodeGen<'_> {
         blocks: &HashMap<u32, Block>,
     ) -> std::result::Result<ir_long::Func, Vec<Refused>> {
         let plain = |why| vec![Refused::plain(why)];
-        if func::is_hooked(f.entry) {
-            return Err(plain("hooked"));
-        }
         let mut bad: Vec<Refused> = Vec::new();
         let mut code: Vec<(u32, &[crate::Instr])> = Vec::new();
         for &b in &f.blocks {
@@ -259,12 +268,12 @@ impl CodeGen<'_> {
                 Callee::Builtin(symbol)
             }
         };
-        // What Rust mode's call does (func.rs: the builtin a thunk jumps to, the function
-        // that owns the target, or dispatch for cold and unknown code).
+        // Resolve direct calls: the builtin a thunk jumps to, the function that owns the target,
+        // or dispatch for unknown code.
         let direct = |t: u32| match func::resolve_call(blocks, t) {
             CallTarget::Builtin(name) => Target::Builtin(builtin(name)),
             CallTarget::Code(t) => match part.owner.get(&t) {
-                Some(&owner) if !self.cold.contains(&owner) => Target::Func { owner, pc: t },
+                Some(&owner) => Target::Func { owner, pc: t },
                 _ => Target::Dispatch,
             },
         };
@@ -277,12 +286,14 @@ impl CodeGen<'_> {
             .collect();
         let refs: Vec<(u32, &[iced_x86::Instruction])> =
             iced.iter().map(|(b, v)| (*b, &v[..])).collect();
+        let cov_map = self.coverage.as_ref().map(|c| c.ir_map(&f.blocks));
         let env = Env {
             direct: &direct,
             hinted: &hinted,
             siblings: &siblings,
             spins: &spins,
             barriers: &barriers,
+            coverage: cov_map.as_ref(),
         };
         let r = front_long::lower_or_all(f.entry, &refs, &env);
         if let Err(all) = &r {
@@ -305,7 +316,10 @@ impl CodeGen<'_> {
             bad.push(Refused::plain(why));
         }
         match r {
-            Ok(r) if bad.is_empty() => Ok(r),
+            Ok(mut r) if bad.is_empty() => {
+                r.hooked = func::is_hooked(f.entry);
+                Ok(r)
+            }
             _ => Err(bad),
         }
     }
@@ -319,13 +333,6 @@ impl CodeGen<'_> {
         blocks: &HashMap<u32, Block>,
     ) -> bool {
         let _at = tcir::At("lowering", f.entry);
-        // What the 32-bit pipeline leaves to Rust mode: what TC_IR doesn't pick, what
-        // TC_IR_SKIP lists, and tc's cold functions (TC_KEEP_FUNCS).
-        let cold = self.cur_cold.get().then_some("cold function");
-        if let Some(why) = (long.left_out)(f.entry, part).or(cold) {
-            long.refused.push((f.entry, Refused::plain(why)));
-            return false;
-        }
         let r = match self.lower_long(long, f, part, blocks) {
             Ok(r) => r,
             Err(all) => {
@@ -345,43 +352,88 @@ impl CodeGen<'_> {
                 .map_or(Mnemonic::INVALID, |i| i.iced.mnemonic());
             long.gaps.push((f.entry, g, m));
         }
+        if let Some(cov) = &mut self.coverage {
+            cov.mark_gaps(&f.blocks, blocks, r.gaps.iter().copied());
+        }
         long.lowered
             .push((f.entry, r.blocks.len(), instrs().count()));
         let whole = part.split.get(&f.entry).copied().unwrap_or(f.entry);
-        self.line(wrapper(f.entry, whole));
+        self.line(wrapper(f.entry, whole, long.keep_flags.contains(&f.entry)));
         long.funcs.push(r);
-        *self.struct_stats.entry("ir").or_default() += 1;
         true
     }
 
     /// After the functions: `ir/*.ll`, the C entries the compiled code calls, the reports and
     /// build.rs.
-    pub(super) fn finish_ir_long(&mut self, outdir: &str, long: Long) -> Result<()> {
+    pub(super) fn finish_ir_long(
+        &mut self,
+        outdir: &str,
+        long: Long,
+        part: &Partition,
+        blocks: &HashMap<u32, Block>,
+    ) -> Result<Vec<String>> {
         let dir = format!("{outdir}/ir");
         log::info!("{}", summary(&long));
+        let (lowered, unlowered, gaps) = reports(&long);
+        // H324: check refused functions and unmatched TC_HOOK entries together in a single stop
+        // (refreshing all IR lists before stopping so stale lists never stay on disk).
+        let hooks = func::hooked_addrs()?;
+        let mut errs = Vec::new();
         if !long.refused.is_empty() {
-            // Nothing can run what isn't lowered: the list, in the file and as tc's error.
+            errs.push(not_lowered(&long));
+        }
+        if let Err(err) = self.check_unmatched_hooks(&hooks, part) {
+            errs.push(err.to_string());
+        }
+        if !errs.is_empty() {
             std::fs::create_dir_all(&dir)?;
-            write_if_changed(&format!("{dir}/unlowered.txt"), reports(&long).1.as_bytes())?;
-            anyhow::bail!("{}", not_lowered(&long));
+            write_if_changed(&format!("{dir}/lowered.txt"), lowered.as_bytes())?;
+            write_if_changed(&format!("{dir}/unlowered.txt"), unlowered.as_bytes())?;
+            write_if_changed(&format!("{dir}/gap_exits.txt"), gaps.as_bytes())?;
+            anyhow::bail!("{}", errs.join("\n"));
         }
         if long.funcs.is_empty() {
             tcir::clear_ir(outdir);
-            return Ok(());
+            return Ok(Vec::new());
+        }
+        let lowered_set: BTreeSet<u32> = long.lowered.iter().map(|&(e, _, _)| e).collect();
+        let gap_funcs: BTreeSet<u32> = long.gaps.iter().map(|&(f, _, _)| f).collect();
+        let mut open_set: HashSet<u32> = self.taken.iter().copied().collect();
+        if let crate::Module::Windows(m) = self.module {
+            open_set.extend(&m.exports);
+        }
+        let flag_warnings = super::callflags::check_long_undefined(
+            part,
+            blocks,
+            &|pc| lowered_set.contains(pc),
+            &|pc| open_set.contains(&pc),
+            &gap_funcs,
+        )
+        .map_err(anyhow::Error::msg)?;
+        if !long.keep_flags.is_empty() {
+            log::info!(
+                "tc IR (64-bit): {} of {} functions keep entry flags",
+                long.keep_flags.len(),
+                long.lowered.len()
+            );
         }
         std::fs::create_dir_all(&dir)?;
         // One module per function, named by its entry, as the 32-bit pipeline's: build.rs
         // caches each object under a hash of its module.
         let mut names = HashSet::new();
         let mut called = BTreeSet::new();
+        let cov_sym = self
+            .coverage
+            .as_ref()
+            .map(|_| super::coverage::symbol(self.coverage_meta(part).3));
         for f in &long.funcs {
             // For any target, and where it differs the x86-64 one (tcir_build.rs
             // module_sources picks), as tcir.rs writes them.
             let _at = tcir::At("writing", f.entry);
             let one = std::slice::from_ref(f);
-            let (ll, owners) = llvm_long::module(one, false);
+            let (ll, owners) = llvm_long::module_with_cov(one, false, cov_sym.as_deref());
             called.extend(owners);
-            let (native, _) = llvm_long::module(one, true);
+            let (native, _) = llvm_long::module_with_cov(one, true, cov_sym.as_deref());
             let name = format!("t_{:x}.ll", f.entry);
             if native != ll {
                 let name = format!("{name}-x86_64");
@@ -394,7 +446,10 @@ impl CodeGen<'_> {
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().to_string();
-                if (n.ends_with(".ll") || n.ends_with(".ll-x86_64") || n.ends_with(".ll-wasm32"))
+                if (n.ends_with(".ll")
+                    || n.ends_with(".ll-x86_64")
+                    || n.ends_with(".ll-aarch64")
+                    || n.ends_with(".ll-wasm32"))
                     && !names.contains(&n)
                 {
                     let _ = std::fs::remove_file(e.path());
@@ -410,12 +465,11 @@ impl CodeGen<'_> {
         for (symbol, func) in long.builtins.borrow().iter() {
             self.line(builtin_entry(symbol, func));
         }
-        let (lowered, unlowered, gaps) = reports(&long);
         write_if_changed(&format!("{dir}/lowered.txt"), lowered.as_bytes())?;
         write_if_changed(&format!("{dir}/unlowered.txt"), unlowered.as_bytes())?;
         write_if_changed(&format!("{dir}/gap_exits.txt"), gaps.as_bytes())?;
         write_if_changed(&format!("{outdir}/build.rs"), BUILD_RS.as_bytes())?;
-        Ok(())
+        Ok(flag_warnings)
     }
 }
 

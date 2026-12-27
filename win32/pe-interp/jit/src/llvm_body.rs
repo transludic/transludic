@@ -27,7 +27,7 @@
 //! state holds the registers at every call.
 use super::*;
 use crate::calls::{Args, How, Leave, REGS, Row};
-use runtime::exit_kind::{DEPTH_OFF, EXIT_CHUNK};
+use runtime::exit_kind::{ATTN_OFF, DEPTH_OFF, EXIT_CHUNK, EXIT_TERMINATE, HOST_STACK_FLOOR_OFF};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Facts shared by all modules. A continuation identifies the activation
@@ -53,11 +53,29 @@ pub struct BodyFacts {
     /// 0..8, excluding ESP) observable on the normal continuation path. Missing entry: all GPRs
     /// live (`facts::ALL`).
     pub cont_regs: BTreeMap<(u32, u32), u8>,
+    /// Per jump `(caller_pc, site_at)` to the word at the entry esp (`facts::Site::to_ret`).
+    pub to_ret: BTreeSet<(u32, u32)>,
+    /// Function entries that cut direct call / tail-jump / predicted-call cycles
+    /// (`compute_cycle_cuts`). `None`: compute on demand from `by_pc` / the region itself.
+    pub poll_entries: Option<BTreeSet<u32>>,
+    /// Non-split primary bodies proved on `!depth_checked` rows to exit ONLY via normal
+    /// `EXIT_RET` returning word `0` (no polls, no traps/div-errors/guards/open calls; all direct
+    /// calls and tail-jumps target closed bodies). `None`: compute on demand.
+    pub closed: Option<BTreeSet<u32>>,
+    /// Subset of `closed` proved NEVER to read, write, or escape `[entry_esp, entry_esp+4)`
+    /// (other than popping it solely for `EXIT_RET`), nor expose it to a nested call's argument
+    /// reads or a tail-jump that reads it. Direct callers may elide the 4-byte return-address
+    /// store (`push_return`). `None`: compute on demand.
+    pub no_ret_addr: Option<BTreeSet<u32>>,
+    /// Per non-split, non-hooked lowered function whose stack cleanup is statically known
+    /// (`facts::Cleanup::Known(n)` with `n >= 0`): bytes popped past the return address (`ret n`).
+    /// Used by `intra_frame_ret_blocks_with` (H281) to keep exact `ESP` after direct calls.
+    pub ret_pop: BTreeMap<u32, i32>,
 }
 
 impl BodyFacts {
-    /// Populate `ret_regs`, `call_regs`, and `cont_regs` from whole-module register liveness
-    /// (`facts::Facts` + `facts::return_regs`). Sound under strict mode: never drops a register
+    /// Populate `to_ret`, and `ret_regs`, `call_regs`, and `cont_regs` from whole-module register
+    /// liveness (`facts::Facts` + `facts::return_regs`). Sound under strict mode: never drops a register
     /// read by the callee, exposed to memory, observable at any side exit (`live_side`), or
     /// partially/wholly passed through (`Summary::through`) to a post-call observer.
     pub fn fill_regs(
@@ -97,60 +115,77 @@ impl BodyFacts {
             if own_out != ALL {
                 self.ret_regs.insert(pc, own_out);
             }
+            let mut site_cont: BTreeMap<u32, u8> = BTreeMap::new();
+            let mut site_call: BTreeMap<u32, u8> = BTreeMap::new();
             for s in &f.sites {
-                if s.kind == SiteKind::Call && s.cont.is_some() {
-                    let cont_mask =
-                        (s.regs_after[0] | s.regs_after[1] | (s.regs_after[2] & own_out)) & ALL;
-                    if cont_mask != ALL {
-                        self.cont_regs
-                            .entry((pc, s.at))
-                            .and_modify(|m| *m |= cont_mask)
-                            .or_insert(cont_mask);
-                    }
+                if s.to_ret {
+                    self.to_ret.insert((pc, s.at));
                 }
-                if s.outside.is_some() || (s.kind == SiteKind::Call && s.cont.is_none()) {
-                    continue;
+                if s.kind == SiteKind::Call {
+                    let cont_mask = if s.cont.is_some() {
+                        (s.regs_after[0] | s.regs_after[1] | (s.regs_after[2] & own_out)) & ALL
+                    } else {
+                        ALL
+                    };
+                    site_cont
+                        .entry(s.at)
+                        .and_modify(|m| *m |= cont_mask)
+                        .or_insert(cont_mask);
                 }
-                let Some(t) = s.target else {
-                    continue;
-                };
-                let Some(callee) = facts.funcs.get(&t).filter(|g| !g.split) else {
-                    continue;
-                };
-                let through = callee.sum.through(0);
-                let mut in_mask = 0u8;
-                for k in 0..8 {
-                    if k == ESP {
-                        continue;
-                    }
-                    let bit = 1u8 << k;
-                    let callee_obs = (callee.sum.live | callee.sum.live_side) & bit != 0;
-                    let post_bits = match s.kind {
-                        SiteKind::Call => {
-                            s.bits_after[k]
-                                | if (s.regs_after[2] & own_out) & bit != 0 {
-                                    !0
-                                } else {
-                                    0
+                let in_mask =
+                    if s.outside.is_some() || (s.kind == SiteKind::Call && s.cont.is_none()) {
+                        ALL
+                    } else if let Some(callee) = s
+                        .target
+                        .and_then(|t| facts.funcs.get(&t))
+                        .filter(|g| !g.split)
+                    {
+                        let through = callee.sum.through(0);
+                        let mut m = 0u8;
+                        for k in 0..8 {
+                            if k == ESP {
+                                continue;
+                            }
+                            let bit = 1u8 << k;
+                            let callee_obs = (callee.sum.live | callee.sum.live_side) & bit != 0;
+                            let post_bits = match s.kind {
+                                SiteKind::Call => {
+                                    s.bits_after[k]
+                                        | if (s.regs_after[2] & own_out) & bit != 0 {
+                                            !0
+                                        } else {
+                                            0
+                                        }
                                 }
-                        }
-                        SiteKind::Jump => {
-                            if own_out & bit != 0 {
-                                !0
-                            } else {
-                                0
+                                SiteKind::Jump => {
+                                    if own_out & bit != 0 {
+                                        !0
+                                    } else {
+                                        0
+                                    }
+                                }
+                            };
+                            if callee_obs || (through[k] & post_bits != 0) {
+                                m |= bit;
                             }
                         }
+                        m
+                    } else {
+                        ALL
                     };
-                    if callee_obs || (through[k] & post_bits != 0) {
-                        in_mask |= bit;
-                    }
+                site_call
+                    .entry(s.at)
+                    .and_modify(|m| *m |= in_mask)
+                    .or_insert(in_mask);
+            }
+            for (at, mask) in site_cont {
+                if mask != ALL {
+                    self.cont_regs.insert((pc, at), mask);
                 }
-                if in_mask != ALL {
-                    self.call_regs
-                        .entry((pc, s.at))
-                        .and_modify(|m| *m |= in_mask)
-                        .or_insert(in_mask);
+            }
+            for (at, mask) in site_call {
+                if mask != ALL {
+                    self.call_regs.insert((pc, at), mask);
                 }
             }
         }
@@ -254,11 +289,37 @@ enum Back {
 /// ONE materialization block per unique mask set!
 pub(super) type SpillGroups = Vec<(frame::SpillMasks, Vec<(String, Regs, String)>)>;
 
+/// Emit `%mem + zext(folded_or_raw(addr))` into `out`, returning the resulting pointer SSA name.
+pub(super) fn emit_mem_ptr(out: &mut String, addr: &str, prefix: &str, folded: bool) -> String {
+    if folded {
+        let mask = super::ranges::FOLD_MASK;
+        let _ = writeln!(
+            out,
+            "  {prefix}f = and i32 {addr}, {mask}\n  {prefix}z = zext i32 {prefix}f to i64\n  {prefix}p = getelementptr i8, ptr %mem, i64 {prefix}z"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "  {prefix}z = zext i32 {addr} to i64\n  {prefix}p = getelementptr i8, ptr %mem, i64 {prefix}z"
+        );
+    }
+    format!("{prefix}p")
+}
+
+/// Lazily computed per-function fallback proofs when `BodyFacts` doesn't pre-populate them (H44):
+/// computed at most once per function using the target's `Row` instead of per call site.
+#[derive(Default)]
+pub(super) struct FallbackFacts {
+    normal_ret: std::cell::OnceCell<BTreeSet<u32>>,
+    closed: std::cell::OnceCell<BTreeSet<u32>>,
+    no_ret_addr: std::cell::OnceCell<BTreeSet<u32>>,
+}
+
 /// Emit shared `%fspill_leave_N` blocks after the region's blocks.
 pub(super) fn emit_spill_blocks(
     row: &Row,
     slots: &[frame::LocalSlot],
-    flat: bool,
+    addresses: Addresses,
     leaves: &SpillGroups,
 ) -> Vec<String> {
     let mut out = Vec::with_capacity(leaves.len());
@@ -289,7 +350,7 @@ pub(super) fn emit_spill_blocks(
             slots,
             *masks,
             false,
-            flat,
+            addresses,
             &format!("fsl{idx}"),
         );
         s += &row.ret_word(
@@ -309,12 +370,12 @@ impl Lx<'_> {
     }
 
     /// True when this body handles middle entries separately from the primary body (`tm_X`).
-    fn is_separate_mid(&self) -> bool {
+    pub(super) fn is_separate_mid(&self) -> bool {
         self.mid && (self.row().mid_apart || self.internal_mid)
     }
 
     /// True when this body handles both primary and middle entries via `%at_start` (unpromoted wasm).
-    fn is_shared_mid(&self) -> bool {
+    pub(super) fn is_shared_mid(&self) -> bool {
         self.mid && !self.row().mid_apart && !self.internal_mid
     }
 
@@ -323,14 +384,13 @@ impl Lx<'_> {
         if (masks.0 | masks.1) == 0 {
             return;
         }
-        let flat = self.addresses == Addresses::Flat;
         frame::emit_transfer(
             &mut self.body,
             &mut self.cur,
             self.frame.promoted_slots(),
             masks,
             false,
-            flat,
+            self.addresses,
             tag,
         );
     }
@@ -340,14 +400,13 @@ impl Lx<'_> {
         if (masks.0 | masks.1) == 0 {
             return;
         }
-        let flat = self.addresses == Addresses::Flat;
         frame::emit_transfer(
             &mut self.body,
             &mut self.cur,
             self.frame.promoted_slots(),
             masks,
             true,
-            flat,
+            self.addresses,
             tag,
         );
     }
@@ -446,7 +505,13 @@ impl Lx<'_> {
         let owner = self.owner(pc)?;
         let r = self.by_pc?.get(&owner)?;
         if pc == owner {
-            Some(symbol(owner))
+            if pc == self.r.pc
+                && let Some(sfx) = self.tso_suffix
+            {
+                Some(format!("{}_{sfx}", symbol(owner)))
+            } else {
+                Some(symbol(owner))
+            }
         } else if r.entries.iter().any(|e| e.0 == pc) {
             Some(other_entries(self.row(), owner))
         } else {
@@ -467,7 +532,11 @@ impl Lx<'_> {
             return true;
         };
         // A part of a function is entered from its other parts, in the middle of anything.
-        let whole = self.by_pc.and_then(|m| m.get(&pc)).filter(|r| !r.split);
+        // A hooked function's entry hook sees the full CPU state.
+        let whole = self
+            .by_pc
+            .and_then(|m| m.get(&pc))
+            .filter(|r| !r.split && !r.hooked);
         whole.is_none() || reads.contains(&pc)
     }
 
@@ -489,20 +558,52 @@ impl Lx<'_> {
         self.declare(line.trim_end().to_string());
     }
 
+    fn normal_ret_set(&self) -> Option<&BTreeSet<u32>> {
+        if let Some(set) = self.facts.and_then(|f| f.normal_ret.as_ref()) {
+            return Some(set);
+        }
+        let by_pc = self.by_pc?;
+        Some(
+            self.fallback_facts
+                .normal_ret
+                .get_or_init(|| prove_normal_returns(by_pc.values().copied())),
+        )
+    }
+
+    fn closed_callee_set(&self) -> Option<&BTreeSet<u32>> {
+        if !self.row().depth_checked
+            && let Some(set) = self.facts.and_then(|f| f.closed.as_ref())
+        {
+            return Some(set);
+        }
+        let by_pc = self.by_pc?;
+        let normal = self.normal_ret_set()?;
+        Some(self.fallback_facts.closed.get_or_init(|| {
+            let cuts = match self.facts.and_then(|f| f.poll_entries.as_ref()) {
+                Some(set) => set.clone(),
+                None => compute_cycle_cuts(by_pc.values().copied(), self.predicted),
+            };
+            prove_closed_callees(
+                by_pc.values().copied(),
+                normal,
+                &cuts,
+                self.predicted,
+                self.row(),
+                &|pc| self.owner(pc) == Some(pc),
+            )
+        }))
+    }
+
     /// Whether this function is proved to pop its entry return address at every `EXIT_RET` and
     /// keep `[entry_esp, entry_esp+4)` intact (and have every tail jump at `entry_esp`).
-    fn returns_normal(&self) -> bool {
+    pub(super) fn returns_normal(&self) -> bool {
         if self.r.split || self.r.dos {
             return false;
         }
-        if let Some(set) = self.facts.and_then(|f| f.normal_ret.as_ref()) {
+        if let Some(set) = self.normal_ret_set() {
             return set.contains(&self.r.pc);
         }
-        if let Some(by_pc) = self.by_pc {
-            prove_normal_returns(by_pc.values().copied()).contains(&self.r.pc)
-        } else {
-            prove_normal_returns(std::iter::once(self.r)).contains(&self.r.pc)
-        }
+        prove_normal_returns(std::iter::once(self.r)).contains(&self.r.pc)
     }
 
     /// Whether `to` names a lowered non-split function's primary entry (which returns word 0 on
@@ -517,6 +618,43 @@ impl Lx<'_> {
             return None;
         }
         Some((t, symbol(t)))
+    }
+
+    /// Whether `t` is a direct non-split primary callee provably guaranteed to return word `0`
+    /// on the current target row (no abnormal exit, no attention poll, no depth refusal inside).
+    fn is_closed_callee(&self, t: u32) -> bool {
+        let Some((t, _)) = self.primary_target(Some(t)) else {
+            return false;
+        };
+        let Some(callee) = self.by_pc.and_then(|m| m.get(&t)).copied() else {
+            return false;
+        };
+        if self.row().depth_checked {
+            // On depth-checked rows (wasm32, X86_64_CHECKED), any callee with a call or tail
+            // jump can refuse with EXIT_UNWIND; only pure return-only normal leaves are closed.
+            let normal = self.normal_ret_set().is_some_and(|set| set.contains(&t));
+            return normal && is_return_only_leaf(callee);
+        }
+        self.closed_callee_set().is_some_and(|set| set.contains(&t))
+    }
+
+    /// Whether `t` (already proved `is_closed_callee`) never reads, writes, or escapes its
+    /// return-address slot `[entry_esp, entry_esp+4)` (except solely for `EXIT_RET`), so a
+    /// direct caller may elide storing the 4-byte guest return address.
+    fn is_unread_ret_addr(&self, t: u32) -> bool {
+        if let Some(set) = self.facts.and_then(|f| f.no_ret_addr.as_ref()) {
+            return set.contains(&t);
+        }
+        let Some(by_pc) = self.by_pc else {
+            return false;
+        };
+        let Some(closed) = self.closed_callee_set() else {
+            return false;
+        };
+        self.fallback_facts
+            .no_ret_addr
+            .get_or_init(|| prove_unread_ret_addr(by_pc.values().copied(), closed))
+            .contains(&t)
     }
 
     /// Load ST(0) as the body's f64 result when this function returns an x87 value.
@@ -554,7 +692,7 @@ impl Lx<'_> {
     }
 
     fn ret_live(&self) -> u8 {
-        if self.r.split || self.r.dos || (self.mid && self.row().mid_apart) {
+        if self.r.split || self.r.dos || self.r.hooked || (self.mid && self.row().mid_apart) {
             return crate::facts::ALL;
         }
         self.facts
@@ -563,7 +701,7 @@ impl Lx<'_> {
     }
 
     fn call_live(&self, at: u32) -> u8 {
-        if self.r.split || self.r.dos || (self.mid && self.row().mid_apart) {
+        if self.r.split || self.r.dos || self.r.hooked || (self.mid && self.row().mid_apart) {
             return crate::facts::ALL;
         }
         self.facts
@@ -572,7 +710,7 @@ impl Lx<'_> {
     }
 
     fn cont_live(&self, at: u32) -> u8 {
-        if self.r.split || self.r.dos || (self.mid && self.row().mid_apart) {
+        if self.r.split || self.r.dos || self.r.hooked || (self.mid && self.row().mid_apart) {
             return crate::facts::ALL;
         }
         self.facts
@@ -594,9 +732,121 @@ impl Lx<'_> {
     /// popped 0, and `EXIT_RET | pc` on any other mismatch (which a compiled caller's `come_back`
     /// promotes to `EXIT_JUMP | pc`, while `t_X` preserves `EXIT_RET` for standalone runs).
     /// On wasm's shared body, a middle entry still returns `EXIT_RET | pc`.
-    fn leave_checked_ret(&mut self, regs: &Regs, pc: &str) {
+    ///
+    /// When `self.intra_ret` holds (`ESP` is statically bounded at `<= entry_esp` via `Esp(d)` or
+    /// `Range(lo, hi)`, so not a stack switch, not an unknown stdcall stack, and not a normal
+    /// `ret` epilogue), a mismatch with `pc != 0` and `entry_esp - esp <= 1 MiB` is an intra-frame
+    /// `push target; ...; ret` while `[entry_esp]` is still live on the stack: dispatch `pc` via
+    /// `@tcir_ret_jump` -> `tcir_ret_dispatch` and normalize the returned word against `%entry_ret`
+    /// so callers do not unwind.
+    fn leave_checked_ret(&mut self, regs: &Regs, pc: &str, flags: &str, store_wild_flags: bool) {
+        const INTRA_FRAME_LIMIT: u32 = 0x10_0000;
         let live = self.ret_live();
-        if live != crate::facts::ALL && !(self.mid && !self.row().mid_apart) {
+        if self.intra_ret && !self.r.split && !self.is_separate_mid() {
+            let (ok_bb, wild_bb, redir_bb, out_bb) = (
+                self.fresh("retnorm"),
+                self.fresh("retwild"),
+                self.fresh("retredir"),
+                self.fresh("retout"),
+            );
+            let tag = self.fresh("out");
+            let fp = self.load_ret_fp(&tag);
+            let _ = writeln!(
+                self.body,
+                "  %{tag}ok = icmp eq i32 {pc}, %entry_ret\n  br i1 %{tag}ok, label %{ok_bb}, label %{wild_bb}, !prof !5"
+            );
+            self.label(ok_bb);
+            if self.is_shared_mid() {
+                let _ = writeln!(
+                    self.body,
+                    "  %{tag}nz0 = zext i32 {pc} to i64\n  %{tag}nw0 = select i1 %at_start, i64 0, i64 %{tag}nz0"
+                );
+                let text = self.row().ret_word(
+                    &format!("{tag}n"),
+                    &call_args(regs, "0"),
+                    &format!("%{tag}nw0"),
+                    &fp,
+                );
+                self.body += &text;
+            } else {
+                let masked = Self::mask_regs(regs, live);
+                let text = self
+                    .row()
+                    .ret_normal(&format!("{tag}n"), &call_args(&masked, "0"), &fp);
+                self.body += &text;
+            }
+            self.label(wild_bb);
+            let _ = writeln!(
+                self.body,
+                "  %{tag}delta = sub i32 %esp, {}\n  %{tag}in = icmp ule i32 %{tag}delta, {INTRA_FRAME_LIMIT}\n  %{tag}nzp = icmp ne i32 {pc}, 0\n  %{tag}go0 = and i1 %{tag}in, %{tag}nzp",
+                regs[ESP]
+            );
+            let go = if self.is_shared_mid() {
+                let _ = writeln!(self.body, "  %{tag}go = and i1 %at_start, %{tag}go0");
+                format!("%{tag}go")
+            } else {
+                format!("%{tag}go0")
+            };
+            let _ = writeln!(
+                self.body,
+                "  br i1 {go}, label %{redir_bb}, label %{out_bb}"
+            );
+            self.label(redir_bb);
+            self.store_state(S_FLAGS, flags);
+            let row = self.row();
+            let ctag = self.fresh("rj");
+            self.body += &row.call(&ctag, How::Call, "@tcir_ret_jump", &call_args(regs, pc));
+            let (rtext, res) = row.results(&ctag, "%st", "%mem");
+            self.body += &rtext;
+            self.body += &row.word(&ctag);
+            let w = format!("%{ctag}w64");
+            let rfp = if self.vmask & TC_X87 != 0
+                && self.facts.is_some_and(|f| f.fp.contains(&self.r.pc))
+            {
+                let ftag = format!("{tag}rfp");
+                let _ = writeln!(
+                    self.body,
+                    "  %{ftag}vst = getelementptr inbounds i8, ptr {}, i64 {TC_FPU_ST}
+  %{ftag}top = getelementptr i8, ptr {}, i64 {TC_FPU_TOP}
+  %{ftag}v = load i32, ptr %{ftag}top, align 4
+  %{ftag}i = and i32 %{ftag}v, 7
+  %{ftag}p = getelementptr double, ptr %{ftag}vst, i32 %{ftag}i
+  %{ftag} = load double, ptr %{ftag}p, align 8",
+                    res.st, res.st
+                );
+                format!("%{ftag}")
+            } else {
+                "poison".into()
+            };
+            self.leave_normalized_state_fp(&res.regs, &res.st, &res.mem, &w, "%entry_ret", &rfp);
+            self.label(out_bb);
+            if store_wild_flags {
+                self.store_state(S_FLAGS, flags);
+            }
+            let _ = writeln!(
+                self.body,
+                "  %{tag}z = zext i32 {pc} to i64
+  %{tag}z0 = icmp eq i32 {pc}, 0
+  %{tag}j = or i64 %{tag}z, {}
+  %{tag}nz = select i1 %{tag}z0, i64 %{tag}j, i64 %{tag}z",
+                u64::from(EXIT_JUMP) << 32
+            );
+            let out_w = if self.is_shared_mid() {
+                let _ = writeln!(
+                    self.body,
+                    "  %{tag}mw = select i1 %at_start, i64 %{tag}nz, i64 %{tag}z"
+                );
+                format!("%{tag}mw")
+            } else {
+                format!("%{tag}nz")
+            };
+            let text = self
+                .row()
+                .ret_word(&format!("{tag}w"), &call_args(regs, "0"), &out_w, &fp);
+            self.body += &text;
+            return;
+        }
+        if (live != crate::facts::ALL || store_wild_flags) && !(self.mid && !self.row().mid_apart) {
             let (ok_bb, wild_bb) = (self.fresh("retnorm"), self.fresh("retwild"));
             let tag = self.fresh("out");
             let fp = self.load_ret_fp(&tag);
@@ -611,6 +861,9 @@ impl Lx<'_> {
                 .ret_normal(&format!("{tag}n"), &call_args(&masked, "0"), &fp);
             self.body += &text;
             self.label(wild_bb);
+            if store_wild_flags {
+                self.store_state(S_FLAGS, flags);
+            }
             let _ = writeln!(
                 self.body,
                 "  %{tag}z = zext i32 {pc} to i64
@@ -627,6 +880,28 @@ impl Lx<'_> {
             );
             self.body += &text;
             return;
+        }
+        if store_wild_flags {
+            // H366 scope cut: store live flags ONLY on the mismatch path (never on normal return),
+            // including wasm shared middle bodies (`self.mid && !self.row().mid_apart`).
+            let (fw_bb, fd_bb) = (self.fresh("retfl"), self.fresh("retfl_done"));
+            let ft = self.fresh("fl");
+            let _ = writeln!(self.body, "  %{ft}ok = icmp eq i32 {pc}, %entry_ret");
+            if self.is_shared_mid() {
+                let _ = writeln!(
+                    self.body,
+                    "  %{ft}norm = and i1 %at_start, %{ft}ok\n  br i1 %{ft}norm, label %{fd_bb}, label %{fw_bb}, !prof !5"
+                );
+            } else {
+                let _ = writeln!(
+                    self.body,
+                    "  br i1 %{ft}ok, label %{fd_bb}, label %{fw_bb}, !prof !5"
+                );
+            }
+            self.label(fw_bb);
+            self.store_state(S_FLAGS, flags);
+            let _ = writeln!(self.body, "  br label %{fd_bb}");
+            self.label(fd_bb);
         }
         let tag = self.fresh("out");
         let fp = self.load_ret_fp(&tag);
@@ -668,7 +943,7 @@ impl Lx<'_> {
 
     /// Out of a body with explicit `st`, `mem`, and packed exit word (used inside sub-branches
     /// where emitting `STATE_MARK` would not dominate later blocks).
-    fn leave_with_state(&mut self, regs: &Regs, st: &str, mem: &str, word: &str) {
+    fn leave_with_state_fp(&mut self, regs: &Regs, st: &str, mem: &str, word: &str, fp: &str) {
         let tag = self.fresh("out");
         let args = Args {
             regs: regs.each_ref().map(String::as_str),
@@ -676,24 +951,29 @@ impl Lx<'_> {
             mem,
             pc: "0",
         };
-        let text = self.row().ret_word(&tag, &args, word, "poison");
+        let text = self.row().ret_word(&tag, &args, word, fp);
         self.body += &text;
+    }
+
+    fn leave_with_state(&mut self, regs: &Regs, st: &str, mem: &str, word: &str) {
+        self.leave_with_state_fp(regs, st, mem, word, "poison");
     }
 
     /// Out of a primary body with a packed word from the runtime or a middle/split body: an
     /// `EXIT_RET` matching `expected` (an i32 operand, usually `%entry_ret`) becomes 0, and a
     /// mismatching 0 becomes `EXIT_JUMP | 0`. On wasm's shared body, a middle entry leaves the
     /// word as-is.
-    fn leave_normalized_state(
+    fn leave_normalized_state_fp(
         &mut self,
         regs: &Regs,
         st: &str,
         mem: &str,
         word: &str,
         expected: &str,
+        fp: &str,
     ) {
         if self.r.split || self.is_separate_mid() {
-            return self.leave_with_state(regs, st, mem, word);
+            return self.leave_with_state_fp(regs, st, mem, word, fp);
         }
         let tag = self.fresh("norm");
         let _ = writeln!(
@@ -714,7 +994,18 @@ impl Lx<'_> {
         } else {
             format!("%{tag}w")
         };
-        self.leave_with_state(regs, st, mem, &out);
+        self.leave_with_state_fp(regs, st, mem, &out, fp);
+    }
+
+    fn leave_normalized_state(
+        &mut self,
+        regs: &Regs,
+        st: &str,
+        mem: &str,
+        word: &str,
+        expected: &str,
+    ) {
+        self.leave_normalized_state_fp(regs, st, mem, word, expected, "poison");
     }
 
     fn leave_normalized(&mut self, regs: &Regs, word: &str) {
@@ -776,8 +1067,15 @@ impl Lx<'_> {
         (res.regs, res.st, res.mem, format!("%{tag}w64"))
     }
 
-    /// Tail-jump to `name`, stopping with `EXIT_UNWIND` if attention was requested.
-    fn tail_body(&mut self, regs: &Regs, name: &str, pc: &str) {
+    /// On depth-checked rows (wasm32, `X86_64_CHECKED`), unwind with `EXIT_UNWIND` when
+    /// `tcir_max_depth == 0` (interrupt/attention requested). Native unchecked rows do NOT unwind
+    /// on tail jumps (H51): `compute_cycle_cuts` already counts tail jumps so every cycle has an
+    /// in-place attention poll, and unwinding on a tail jump would drop outer loops whose return
+    /// addresses are not entries on native.
+    fn unwind_if_depth_zero(&mut self, regs: &Regs, pc: &str) {
+        if !self.row().depth_checked {
+            return;
+        }
         let (stop, on) = (self.fresh("stop"), self.fresh("on"));
         let limit = self.limit();
         let _ = writeln!(
@@ -787,6 +1085,64 @@ impl Lx<'_> {
         self.label(stop);
         self.leave(regs, EXIT_UNWIND, pc);
         self.label(on);
+    }
+
+    /// Guard a non-tail cross-form jump (`call_tail_as_ret`, middle-entry/split-chunk jump,
+    /// `enter_mid`): unwind with `EXIT_UNWIND` when nesting reaches the bound.
+    /// Depth-checked rows (`wasm32`, `X86_64_CHECKED`) count against `DEPTH_OFF` /
+    /// `@tcir_max_depth` and restore on return. Native unchecked rows compare the current host
+    /// stack pointer (`@llvm.stacksave.p0`) directly against `HOST_STACK_FLOOR_OFF`
+    /// (`Context::host_stack_floor`, H387) with zero restore cost on return (and without checking
+    /// `ATTN_OFF` or `DEPTH_OFF`, H51).
+    fn begin_bounded_call(&mut self, regs: &Regs, pc: &str) -> String {
+        let (stop, on) = (self.fresh("stop"), self.fresh("on"));
+        if self.row().depth_checked {
+            let dp = format!("%{stop}dp");
+            let d = format!("%{stop}d");
+            let _ = writeln!(
+                self.body,
+                "  {dp} = getelementptr i8, ptr %st, i64 {DEPTH_OFF}\n  {d} = load i32, ptr {dp}, align 4, !tbaa !9"
+            );
+            let limit = self.limit();
+            let _ = writeln!(
+                self.body,
+                "  %{stop}c = icmp uge i32 {d}, {limit}\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
+            );
+            self.label(stop);
+            self.leave(regs, EXIT_UNWIND, pc);
+            self.label(on);
+            let d1 = self.fresh("d1");
+            let _ = writeln!(
+                self.body,
+                "  %{d1} = add i32 {d}, 1\n  store i32 %{d1}, ptr {dp}, align 4, !tbaa !9"
+            );
+            return d;
+        }
+        let _ = writeln!(
+            self.body,
+            "  %{stop}spp = call ptr @llvm.stacksave.p0()\n  %{stop}sp = ptrtoint ptr %{stop}spp to i64\n  %{stop}fp = getelementptr i8, ptr %st, i64 {HOST_STACK_FLOOR_OFF}\n  %{stop}fl = load i64, ptr %{stop}fp, align 8, !tbaa !9\n  %{stop}c = icmp ult i64 %{stop}sp, %{stop}fl\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
+        );
+        self.label(stop);
+        self.leave(regs, EXIT_UNWIND, pc);
+        self.label(on);
+        String::new()
+    }
+
+    fn end_bounded_call(&mut self, res_st: &str, saved_depth: &str) {
+        if !self.row().depth_checked {
+            return;
+        }
+        let tag = self.fresh("ed");
+        let _ = writeln!(
+            self.body,
+            "  %{tag}dp = getelementptr i8, ptr {res_st}, i64 {DEPTH_OFF}\n  store i32 {saved_depth}, ptr %{tag}dp, align 4, !tbaa !9"
+        );
+    }
+
+    /// Tail-jump to `name`, stopping with `EXIT_UNWIND` only on depth-checked rows when
+    /// `tcir_max_depth == 0`.
+    fn tail_body(&mut self, regs: &Regs, name: &str, pc: &str) {
+        self.unwind_if_depth_zero(regs, pc);
         self.use_body(name);
         let tag = self.fresh("on");
         let text = (self.row()).call(&tag, How::Jump, &format!("@{name}"), &call_args(regs, pc));
@@ -797,20 +1153,20 @@ impl Lx<'_> {
     /// its normal return word `0` back into `EXIT_RET | [regs[ESP]]`. Because this is a real
     /// host call rather than a tail call, count call depth and unwind at the limit.
     fn call_tail_as_ret(&mut self, regs: &Regs, name: &str, pc: &str) {
-        let me = format!("%{}_", self.fresh("tret"));
-        let (on, stop) = self.depth_guard(&me);
-        self.label(stop);
-        self.leave(regs, EXIT_UNWIND, pc);
-        self.label(on);
+        let saved_depth = self.begin_bounded_call(regs, pc);
         let tag = self.fresh("tret");
+        let p = emit_mem_ptr(
+            &mut self.body,
+            &regs[ESP],
+            &format!("%{tag}"),
+            self.addresses.is_folded(),
+        );
         let _ = writeln!(
             self.body,
-            "  %{tag}z = zext i32 {} to i64\n  %{tag}p = getelementptr i8, ptr %mem, i64 %{tag}z\n  %{tag}r = load i32, ptr %{tag}p, align 1, !tbaa !4\n  %{tag}r64 = zext i32 %{tag}r to i64",
-            regs[ESP]
+            "  %{tag}r = load i32, ptr {p}, align 1, !tbaa !4\n  %{tag}r64 = zext i32 %{tag}r to i64"
         );
-        self.count_call(1);
         let (res_regs, res_st, res_mem, w) = self.call_body_dyn(name, regs, pc);
-        self.count_on(&res_st, -1);
+        self.end_bounded_call(&res_st, &saved_depth);
         let _ = writeln!(
             self.body,
             "  %{tag}norm = icmp eq i64 {w}, 0\n  %{tag}w = select i1 %{tag}norm, i64 %{tag}r64, i64 {w}"
@@ -818,12 +1174,24 @@ impl Lx<'_> {
         self.leave_with_state(&res_regs, &res_st, &res_mem, &format!("%{tag}w"));
     }
 
+    /// The flags word a jump that may be the function's return leaves for the caller.
+    fn hand_ret_flags(&mut self, regs: &Regs, flags: &str) {
+        if self.returns_flags {
+            self.store_state(S_FLAGS, flags);
+        }
+        if self.pointer_returns_flags {
+            self.store_ret_flags_esp(&regs[ESP]);
+        }
+    }
+
     /// The program goes on at `pc`, outside this function. A tail jump to a lowered primary
     /// body runs in this host frame once its top-of-stack return address matches `%entry_ret`
     /// (proved statically when `returns_normal` holds). Otherwise, if ESP is above what it was
     /// at the function's entry the activation is over: a return by another way than `ret`
     /// (`pop ecx; jmp ecx`), or a longjmp, which goes up to the callers. Else it goes on in the
-    /// target's body or through `tcir_jump`.
+    /// target's body or through `tcir_jump`. A jump to the word at the entry esp
+    /// (`BodyFacts::to_ret`) is a return too with ESP at or below that (a stack probe), so it
+    /// asks for that first.
     fn jump(
         &mut self,
         regs: &Regs,
@@ -837,9 +1205,7 @@ impl Lx<'_> {
         // Split chunk or separate middle body: %esp isn't the function's entry ESP.
         if kind == EXIT_CHUNK || self.r.split || self.is_separate_mid() {
             self.hand_flags(flags, flags_need && self.flags_in(to));
-            if kind != EXIT_CHUNK
-                && let Some((_, name)) = self.primary_target(to)
-            {
+            if let Some((_, name)) = self.primary_target(to) {
                 return self.call_tail_as_ret(regs, &name, pc);
             }
             let Some(name) = to.and_then(|to| self.body_of(to)) else {
@@ -862,10 +1228,10 @@ impl Lx<'_> {
             if !self.returns_normal() {
                 let (on, away) = (self.fresh("tail"), self.fresh("away"));
                 let t = format!("%{on}");
+                let p = emit_mem_ptr(&mut self.body, &regs[ESP], &t, self.addresses.is_folded());
                 let _ = writeln!(
                     self.body,
-                    "  {t}z = zext i32 {} to i64\n  {t}p = getelementptr i8, ptr %mem, i64 {t}z\n  {t}w = load i32, ptr {t}p, align 1, !tbaa !4\n  {t}ok = icmp eq i32 {t}w, %entry_ret\n  br i1 {t}ok, label %{on}, label %{away}, !prof !5",
-                    regs[ESP]
+                    "  {t}w = load i32, ptr {p}, align 1, !tbaa !4\n  {t}ok = icmp eq i32 {t}w, %entry_ret\n  br i1 {t}ok, label %{on}, label %{away}, !prof !5"
                 );
                 self.label(away);
                 self.leave(regs, EXIT_JUMP, pc);
@@ -879,6 +1245,28 @@ impl Lx<'_> {
                 }
             }
             return self.tail_body(regs, &name, pc);
+        }
+        let to_ret = to.is_none()
+            && at.is_some_and(|at| {
+                (self.facts).is_some_and(|f| f.to_ret.contains(&(self.r.pc, at)))
+            });
+        if to_ret {
+            let (back, on) = (self.fresh("probed"), self.fresh("on"));
+            let _ = writeln!(self.body, "  %{back}r = icmp eq i32 {pc}, %entry_ret");
+            let cond = if has_mid {
+                let _ = writeln!(self.body, "  %{back}both = and i1 %at_start, %{back}r");
+                "both"
+            } else {
+                "r"
+            };
+            let _ = writeln!(
+                self.body,
+                "  br i1 %{back}{cond}, label %{back}, label %{on}, !prof !5"
+            );
+            self.label(back);
+            self.hand_ret_flags(regs, flags);
+            self.leave_normal(regs);
+            self.label(on);
         }
         // Indirect jump, middle entry, split chunk, or unlowered target.
         let (up, on) = (self.fresh("up"), self.fresh("stay"));
@@ -900,6 +1288,9 @@ impl Lx<'_> {
         );
         self.label(up);
         if to.is_none() {
+            self.hand_ret_flags(regs, flags);
+        }
+        if to.is_none() && !to_ret {
             // A return by `pop reg; jmp reg` matches the return address from entry.
             let (back, away) = (self.fresh("back"), self.fresh("away"));
             let _ = writeln!(
@@ -907,13 +1298,12 @@ impl Lx<'_> {
                 "  {t}r = icmp eq i32 {pc}, %entry_ret\n  br i1 {t}r, label %{back}, label %{away}"
             );
             self.label(back);
-            if self.returns_flags {
-                self.store_state(S_FLAGS, flags);
-            }
             self.leave_normal(regs);
             self.label(away);
         }
-        self.hand_flags(flags, flags_need && self.flags_in(to));
+        if to.is_some() || !self.returns_flags {
+            self.hand_flags(flags, flags_need && self.flags_in(to));
+        }
         self.leave(regs, EXIT_JUMP, pc);
         self.label(on);
         self.hand_flags(flags, flags_need && self.flags_in(to));
@@ -922,17 +1312,25 @@ impl Lx<'_> {
             let (regs, w) = self.runtime(regs, "i64", "tcir_jump", &[pc]);
             return self.leave_normalized(&regs, &w);
         };
-        // Middle entry or split chunk with ESP <= entry ESP: non-tail call that normalizes the
-        // return word, so count call depth and unwind at the limit.
-        let me = format!("%{}_", self.fresh("jm"));
-        let (go, stop) = self.depth_guard(&me);
-        self.label(stop);
-        self.leave(regs, EXIT_UNWIND, pc);
-        self.label(go);
-        self.count_call(1);
+        // Middle entry or split chunk with ESP <= entry ESP.
+        let saved_depth = self.begin_bounded_call(regs, pc);
         let (res_regs, res_st, res_mem, w) = self.call_body_dyn(&name, regs, pc);
-        self.count_on(&res_st, -1);
+        self.end_bounded_call(&res_st, &saved_depth);
         self.leave_normalized_state(&res_regs, &res_st, &res_mem, &w, "%entry_ret");
+    }
+
+    /// Whether `EXIT_RET` `x` in a split chunk is a sibling-chunk transfer (encoded by `front.rs`
+    /// as a constant `EXIT_RET` when `with_siblings` was used, or `EXIT_CHUNK` when `with_chunks`
+    /// was used) rather than a real `ret` or intra-frame `push T; ret` (H431).
+    pub(super) fn is_sibling_ret(&self, x: &Exit) -> bool {
+        self.r.split
+            && matches!(self.r.blocks[self.bi].ops[x.pc as usize], Op::Const(t) if {
+                if self.r.chunks.is_empty() {
+                    self.primary_target(Some(t)).is_none()
+                } else {
+                    self.r.chunks.contains_key(&t)
+                }
+            })
     }
 
     /// Op::Br or Op::BrIf out of the function.
@@ -945,16 +1343,27 @@ impl Lx<'_> {
         self.materialize_slots(exit_plan.spill, &format!("{tag}fs"));
         let to = self.constant(x.pc);
         match x.kind {
-            // The portable IR represents a transfer to a sibling as a
-            // constant RET. A real RET gets its pc from the guest stack.
-            EXIT_RET if self.r.split && to.is_some() => {
+            // The portable IR represents a transfer to a sibling as a constant RET, but only for
+            // sibling chunks (`is_sibling_ret`). A real `push T; ret` inside a split chunk folds
+            // `x.pc` to `Const(T)` too and must NOT be treated as a sibling `EXIT_CHUNK` tail-call
+            // into a non-split primary body `tr_T` (which returns 0, not `EXIT_RET | pc`).
+            EXIT_RET if self.is_sibling_ret(x) => {
                 self.jump(&regs, &flags, EXIT_CHUNK, &pc, to, x.flags != 0, None)
             }
             EXIT_RET => {
-                if self.returns_flags && (x.flags != 0 || self.writes_direction) {
+                let store_wild_flags = !self.returns_flags && self.r.drop_ret_flags && x.flags != 0;
+                if self.returns_flags
+                    && (x.flags != 0 || self.writes_direction || self.pointer_returns_flags)
+                {
                     self.store_state(S_FLAGS, &flags);
                 }
+                if self.pointer_returns_flags {
+                    self.store_ret_flags_esp(&regs[ESP]);
+                }
                 if self.r.split || self.is_separate_mid() {
+                    if store_wild_flags {
+                        self.store_state(S_FLAGS, &flags);
+                    }
                     self.leave(&regs, EXIT_RET, &pc);
                 } else if self.returns_normal() {
                     let has_mid =
@@ -978,7 +1387,7 @@ impl Lx<'_> {
                         self.leave_normal(&regs);
                     }
                 } else {
-                    self.leave_checked_ret(&regs, &pc);
+                    self.leave_checked_ret(&regs, &pc, &flags, store_wild_flags);
                 }
             }
             EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK => {
@@ -987,18 +1396,136 @@ impl Lx<'_> {
             kind => {
                 self.store_state(S_FLAGS, &flags);
                 // The interpreter's step in place, or its report and panic; a gap's run.
-                let kind = kind.to_string();
-                let (regs, w) = self.runtime(&regs, "i64", "tcir_leave", &[&pc, &kind]);
+                let kind_s = kind.to_string();
+                let (regs, w) = self.runtime(&regs, "i64", "tcir_leave", &[&pc, &kind_s]);
+                // (4b.5) Stepped instruction (`EXIT_TRAP`): if `tcir_leave` answers
+                // `EXIT_JUMP | x.next` and `x.next` is a kept entry of THIS function, resume in
+                // this function's own body instead of unwinding out to the trampoline.
+                // Not at the function's own start: that is the primary body, which answers 0 for a
+                // return instead of the middle's EXIT_RET, and a call of it would nest a frame
+                // each round. It leaves to the trampoline.
+                if kind == EXIT_TRAP
+                    && x.next != 0
+                    && x.next != self.r.pc
+                    && self.r.entries.iter().any(|&(e, _)| e == x.next)
+                    && self
+                        .narrow
+                        .is_none_or(|n| n.pc != self.r.pc || n.enter.contains(&x.next))
+                {
+                    let (go_step, pass_step) = (self.fresh("step_go"), self.fresh("step_pass"));
+                    let want = (u64::from(EXIT_JUMP) << 32) | u64::from(x.next);
+                    let _ = writeln!(
+                        self.body,
+                        "  %{go_step}ok = icmp eq i64 {w}, {want}\n  br i1 %{go_step}ok, label %{go_step}, label %{pass_step}, !prof !5"
+                    );
+                    self.label(go_step);
+                    let row = self.row();
+                    let name = if self.frame.has_promoted() || self.internal_mid {
+                        mid_symbol(self.r.pc)
+                    } else {
+                        other_entries(row, self.r.pc)
+                    };
+                    self.resume_in_self(&regs, &(x.next as i32).to_string(), &name);
+                    self.label(pass_step);
+                }
+                if self.facts.is_some_and(|f| f.owner(self.r.pc)) {
+                    self.check_owner_resume(&regs, &w);
+                }
                 self.leave_normalized(&regs, &w);
             }
         }
     }
 
+    /// Resume execution inside this function's own body (`name`, typically `tm_X` or `tr_X`) at
+    /// `pc_val` without unwinding this activation or any outer host frames.
+    fn resume_in_self(&mut self, regs: &Regs, pc_val: &str, name: &str) {
+        let tag = self.fresh("res");
+        let row = self.row();
+        self.use_body(name);
+        if self.r.split || self.is_separate_mid() {
+            self.body += &row.call(
+                &tag,
+                How::Jump,
+                &format!("@{name}"),
+                &call_args(regs, pc_val),
+            );
+        } else {
+            let expected = if self.returns_normal() {
+                let mtag = self.fresh("res_er");
+                let p = emit_mem_ptr(
+                    &mut self.body,
+                    "%esp",
+                    &format!("%{mtag}"),
+                    self.addresses.is_folded(),
+                );
+                let _ = writeln!(
+                    self.body,
+                    "  %{mtag} = load i32, ptr {p}, align 1, !tbaa !4"
+                );
+                format!("%{mtag}")
+            } else {
+                "%entry_ret".into()
+            };
+            if self.is_shared_mid() {
+                let (rs, rm) = (self.fresh("res_s"), self.fresh("res_m"));
+                let _ = writeln!(self.body, "  br i1 %at_start, label %{rs}, label %{rm}");
+                self.label(rm);
+                self.body += &row.call(
+                    &format!("{tag}m"),
+                    How::Jump,
+                    &format!("@{name}"),
+                    &call_args(regs, pc_val),
+                );
+                self.label(rs);
+                let (res_regs, res_st, res_mem, res_w) = self.call_body_dyn(name, regs, pc_val);
+                self.leave_normalized_state(&res_regs, &res_st, &res_mem, &res_w, &expected);
+            } else {
+                let (res_regs, res_st, res_mem, res_w) = self.call_body_dyn(name, regs, pc_val);
+                self.leave_normalized_state(&res_regs, &res_st, &res_mem, &res_w, &expected);
+            }
+        }
+    }
+
+    /// Check whether `word` (`EXIT_RET` or `EXIT_JUMP` with target `pc`) belongs to this live
+    /// activation via `@frame_{self.r.pc:x}`. On match, resumes in this function's middle body;
+    /// otherwise leaves the `pass` label current for the caller to propagate upward.
+    fn check_owner_resume(&mut self, regs: &Regs, word: &str) {
+        let tag = self.fresh("own");
+        let pc = self.r.pc;
+        let row = self.row();
+        let name = if self.frame.has_promoted() || self.internal_mid {
+            mid_symbol(pc)
+        } else {
+            other_entries(row, pc)
+        };
+        let _ = writeln!(
+            self.body,
+            "  %{tag}kind = lshr i64 {word}, 32
+  %{tag}pc = trunc i64 {word} to i32
+  %{tag}jump = icmp ule i64 %{tag}kind, {EXIT_JUMP}
+  br i1 %{tag}jump, label %{tag}check, label %{tag}pass
+{tag}check:
+  %{tag}entry = call i64 @frame_{pc:x}(i32 %{tag}pc, i32 {}, i32 {})
+  %{tag}same = icmp eq i64 %{tag}entry, %activation
+  %{tag}known = icmp ne i64 %{tag}entry, -1
+  %{tag}ok = and i1 %{tag}same, %{tag}known
+  br i1 %{tag}ok, label %{tag}resume, label %{tag}pass
+{tag}resume:",
+            regs[ESP], regs[7]
+        );
+        self.resume_in_self(regs, &format!("%{tag}pc"), &name);
+        self.label(format!("{tag}pass"));
+    }
+
     /// Out after a divide error whose handler goes on elsewhere, at `pc`: the state is as the
-    /// handler left it.
+    /// handler left it. If this activation owns `pc` (e.g., `__try/__except` in the same
+    /// function), resume directly in our own middle body instead of unwinding.
     pub(super) fn leave_at(&mut self, pc: &str) {
         let regs = self.load_regs();
         let w = self.ask("i64", "tcir_left", &[pc]);
+        if self.facts.is_some_and(|f| f.owner(self.r.pc)) {
+            self.check_owner_resume(&regs, &w);
+        }
         self.leave_normalized(&regs, &w);
     }
 
@@ -1017,6 +1544,12 @@ impl Lx<'_> {
             other_entries(self.row(), self.r.pc)
         };
         let pc = (pc as i32).to_string();
+        // Internal bailout from this function's specialized body to its own unspecialized middle
+        // body (`tm_X`) at `pc` (range guard, SMC guard, or dynamic-TSO OSR). `pc` is an internal
+        // block that is not in `Kept`, so this transition must never emit `EXIT_UNWIND | pc` to
+        // dispatch (qbench / qbench_asm). It cannot form an unbounded cross-form cycle: a primary
+        // body enters `tm_X` at most once per activation, and any cross-function tail jump out of
+        // `tm_X` is bounded by `begin_bounded_call` in `call_tail_as_ret` / `jump`.
         if self.r.split || self.is_separate_mid() {
             self.use_body(&name);
             let tag = self.fresh("mid");
@@ -1025,28 +1558,25 @@ impl Lx<'_> {
             self.body += &text;
             return;
         }
-        // Primary->middle bailout is a non-tail call that normalizes the return word, so count
-        // call depth and unwind at the limit.
-        let me = format!("%{}_", self.fresh("em"));
-        let (go, stop) = self.depth_guard(&me);
-        self.label(stop);
-        self.leave(&regs, EXIT_UNWIND, &pc);
-        self.label(go);
         // When the function is proved normal_ret, `[%esp]` is still the untouched entry return
         // address: load it here on the cold bailout path rather than on the hot entry path.
         let expected = if self.returns_normal() {
             let mtag = self.fresh("mer");
+            let p = emit_mem_ptr(
+                &mut self.body,
+                "%esp",
+                &format!("%{mtag}"),
+                self.addresses.is_folded(),
+            );
             let _ = writeln!(
                 self.body,
-                "  %{mtag}z = zext i32 %esp to i64\n  %{mtag}p = getelementptr i8, ptr %mem, i64 %{mtag}z\n  %{mtag} = load i32, ptr %{mtag}p, align 1, !tbaa !4"
+                "  %{mtag} = load i32, ptr {p}, align 1, !tbaa !4"
             );
             format!("%{mtag}")
         } else {
             "%entry_ret".into()
         };
-        self.count_call(1);
         let (res_regs, res_st, res_mem, w) = self.call_body_dyn(&name, &regs, &pc);
-        self.count_on(&res_st, -1);
         self.leave_normalized_state(&res_regs, &res_st, &res_mem, &w, &expected);
     }
 
@@ -1155,27 +1685,22 @@ impl Lx<'_> {
             );
         }
         self.label(cold);
-        let mut word = match back {
+        let word = match back {
             Back::Body(tag) => {
                 self.body += &row.word(tag);
                 format!("%{tag}w64")
             }
             Back::Zero(w) | Back::Runtime(w) => w.clone(),
         };
-        if call_plan.check_esp.is_some() && !matches!(back, Back::Runtime(_)) {
-            let et = self.fresh("cespw");
-            let _ = writeln!(
-                self.body,
-                "  %{et}z = icmp eq i64 {word}, 0\n  %{et} = select i1 %{et}z, i64 {}, i64 {word}",
-                (u64::from(EXIT_JUMP) << 32) | u64::from(next)
-            );
-            word = format!("%{et}");
-        }
         let tag = self.fresh("po");
         self.carry_rest(carried, &tag);
         let pc = self.r.pc;
         let is_owner = self.facts.is_some_and(|f| f.owner(pc));
-        if self.vmask == 0 && !is_owner && (call_plan.cold_spill.0 | call_plan.cold_spill.1) != 0 {
+        if self.vmask == 0
+            && !is_owner
+            && call_plan.check_esp.is_none()
+            && (call_plan.cold_spill.0 | call_plan.cold_spill.1) != 0
+        {
             const { assert!(EXIT_RET | EXIT_JUMP == EXIT_JUMP && EXIT_UNWIND & EXIT_JUMP != 0) };
             let _ = writeln!(
                 self.body,
@@ -1187,58 +1712,40 @@ impl Lx<'_> {
             return;
         }
         self.materialize_slots(call_plan.cold_spill, &format!("{tag}fs"));
-        if is_owner {
+        // If the callee returned normally to `next` (`here` is true) and only the promoted-frame
+        // ESP check failed, hand off directly to this function's own unpromoted middle body at
+        // `next` instead of unwinding to the trampoline (keeps outer frames live and avoids
+        // requiring `next` in the dispatch map K).
+        if call_plan.check_esp.is_some() {
+            let (mid_go, mid_pass) = (self.fresh("cesp_mid"), self.fresh("cesp_pass"));
+            let _ = writeln!(
+                self.body,
+                "  br i1 {here}, label %{mid_go}, label %{mid_pass}, !prof !19"
+            );
+            self.label(mid_go);
             let name = if self.frame.has_promoted() || self.internal_mid {
                 mid_symbol(pc)
             } else {
                 other_entries(row, pc)
             };
-            let _ = writeln!(
-                self.body,
-                "  %{tag}kind = lshr i64 {word}, 32
-  %{tag}pc = trunc i64 {word} to i32
-  %{tag}jump = icmp ne i64 %{tag}kind, {EXIT_UNWIND}
-  br i1 %{tag}jump, label %{tag}check, label %{tag}pass
-{tag}check:
-  %{tag}entry = call i64 @frame_{pc:x}(i32 %{tag}pc, i32 {}, i32 {})
-  %{tag}same = icmp eq i64 %{tag}entry, %activation
-  %{tag}known = icmp ne i64 %{tag}entry, -1
-  %{tag}ok = and i1 %{tag}same, %{tag}known
-  br i1 %{tag}ok, label %{tag}resume, label %{tag}pass
-{tag}resume:",
-                regs[ESP], regs[7]
-            );
-            if self.is_separate_mid() {
-                self.body += &row.call(
-                    &tag,
-                    How::Jump,
-                    &format!("@{name}"),
-                    &call_args(regs, &format!("%{tag}pc")),
-                );
-            } else if self.is_shared_mid() {
-                let (rs, rm) = (self.fresh("res_s"), self.fresh("res_m"));
-                let _ = writeln!(self.body, "  br i1 %at_start, label %{rs}, label %{rm}");
-                self.label(rm);
-                self.body += &row.call(
-                    &format!("{tag}m"),
-                    How::Jump,
-                    &format!("@{name}"),
-                    &call_args(regs, &format!("%{tag}pc")),
-                );
-                self.label(rs);
-                let (res_regs, res_st, res_mem, res_w) =
-                    self.call_body_dyn(&name, regs, &format!("%{tag}pc"));
-                self.leave_normalized_state(&res_regs, &res_st, &res_mem, &res_w, "%entry_ret");
-            } else {
-                let (res_regs, res_st, res_mem, res_w) =
-                    self.call_body_dyn(&name, regs, &format!("%{tag}pc"));
-                self.leave_normalized_state(&res_regs, &res_st, &res_mem, &res_w, "%entry_ret");
-            }
-            self.label(format!("{tag}pass"));
+            self.resume_in_self(regs, &(next as i32).to_string(), &name);
+            self.label(mid_pass);
+        }
+        if is_owner {
+            self.check_owner_resume(regs, &word);
         }
         // A return elsewhere is a jump from here on: no caller further up may take the
-        // address for the return of its own callee.
-        const { assert!(EXIT_RET | EXIT_JUMP == EXIT_JUMP && EXIT_UNWIND & EXIT_JUMP != 0) };
+        // address for the return of its own callee. EXIT_UNWIND and EXIT_TERMINATE keep bit 0
+        // set so this bitwise OR leaves them unchanged.
+        const {
+            assert!(
+                EXIT_RET | EXIT_JUMP == EXIT_JUMP
+                    && EXIT_UNWIND & EXIT_JUMP != 0
+                    && EXIT_TERMINATE & EXIT_JUMP != 0
+                    && EXIT_UNWIND > EXIT_JUMP
+                    && EXIT_TERMINATE > EXIT_JUMP
+            )
+        };
         let _ = writeln!(
             self.body,
             "  %{tag}up = or i64 {word}, {}",
@@ -1292,12 +1799,15 @@ impl Lx<'_> {
         carried: Carried,
     ) -> (Regs, Back) {
         let tag = &me[1..];
-        let (run, full) = self.depth_guard(me);
-        // Refused: the trampoline makes the call, with the return address on the stack.
-        self.label(full);
-        self.carry_rest(carried, &format!("{tag}fo"));
-        self.leave(regs, EXIT_UNWIND, t);
-        self.label(run);
+        let checked = self.row().depth_checked;
+        if checked {
+            let (run, full) = self.depth_guard(me);
+            // Refused: the trampoline makes the call, with the return address on the stack.
+            self.label(full);
+            self.carry_rest(carried, &format!("{tag}fo"));
+            self.leave(regs, EXIT_UNWIND, t);
+            self.label(run);
+        }
         let (miss, join) = (self.fresh("miss"), self.fresh("joined"));
         let hits: Vec<String> = bodies.iter().map(|_| self.fresh("hit")).collect();
         let _ = writeln!(self.body, "  switch i32 {t}, label %{miss} [");
@@ -1306,13 +1816,21 @@ impl Lx<'_> {
         }
         self.body += "  ]\n";
         let row = self.row();
-        let mut incoming: Vec<(Regs, String, String)> = Vec::new();
+        let packed_join = row.packed() && row.native_shared_entry();
+        let mut incoming: Vec<(Regs, String, Option<String>, String)> = Vec::new();
         let mut state = false;
         for ((pc, name), hit) in bodies.iter().zip(hits) {
             self.label(hit);
             self.use_body(name);
-            // Only a body counts: the runtime counts what it enters itself.
-            self.count_call(1);
+            let is_return_leaf = self
+                .by_pc
+                .and_then(|m| m.get(pc))
+                .is_some_and(|r| leaf::inline_return(r));
+            // Only a non-leaf body counts on depth-checked rows: the runtime counts what it
+            // enters itself, and a return-only leaf cannot inspect depth, call out, or trap.
+            if checked && !is_return_leaf {
+                self.count_call(1);
+            }
             let call = self.fresh("call");
             // A separate primary body always starts at its own address (`call_body`).
             let at = if row.mid_apart && *name == symbol(*pc) {
@@ -1334,13 +1852,24 @@ impl Lx<'_> {
                 );
                 state = true;
             }
-            self.count_on(&res.st, -1);
-            self.body += &row.word(&call);
-            incoming.push((res.regs, format!("%{call}w64"), self.cur.clone()));
+            if checked && !is_return_leaf {
+                self.count_on(&res.st, -1);
+            }
+            if packed_join {
+                incoming.push((
+                    res.regs,
+                    format!("%{call}word"),
+                    Some(format!("%{call}x_edi")),
+                    self.cur.clone(),
+                ));
+            } else {
+                self.body += &row.word(&call);
+                incoming.push((res.regs, format!("%{call}w64"), None, self.cur.clone()));
+            }
             let _ = writeln!(self.body, "  br label %{join}");
         }
         self.label(miss);
-        if row.arch == "x86_64" {
+        if row.native_shared_entry() {
             self.use_body("tr_via");
             let call = self.fresh("via");
             let text = row.call(&call, How::Call, "@tr_via", &call_args(regs, t));
@@ -1355,8 +1884,17 @@ impl Lx<'_> {
                 );
                 state = true;
             }
-            self.body += &row.word(&call);
-            incoming.push((res.regs, format!("%{call}w64"), self.cur.clone()));
+            if packed_join {
+                incoming.push((
+                    res.regs,
+                    format!("%{call}word"),
+                    Some(format!("%{call}x_edi")),
+                    self.cur.clone(),
+                ));
+            } else {
+                self.body += &row.word(&call);
+                incoming.push((res.regs, format!("%{call}w64"), None, self.cur.clone()));
+            }
             let _ = writeln!(self.body, "  br label %{join}");
         } else {
             let (back, word) = self.call_runtime(regs, None, t);
@@ -1367,20 +1905,38 @@ impl Lx<'_> {
                 "  %{mtag}h = icmp eq i64 {word}, {next}\n  %{mtag}u = or i64 {word}, {}\n  %{mtag} = select i1 %{mtag}h, i64 0, i64 %{mtag}u",
                 u64::from(EXIT_JUMP) << 32
             );
-            incoming.push((back, format!("%{mtag}"), self.cur.clone()));
+            incoming.push((back, format!("%{mtag}"), None, self.cur.clone()));
             let _ = writeln!(self.body, "  br label %{join}");
         }
         self.label(join.clone());
         let regs: Regs = std::array::from_fn(|k| {
             let arms: Vec<String> = (incoming.iter())
-                .map(|(r, _, from)| format!("[ {}, %{from} ]", r[k]))
+                .map(|(r, _, _, from)| format!("[ {}, %{from} ]", r[k]))
                 .collect();
             let v = format!("%{join}r{k}");
             let _ = writeln!(self.body, "  {v} = phi i32 {}", arms.join(", "));
             v
         });
+        if packed_join {
+            let w_arms: Vec<String> = (incoming.iter())
+                .map(|(_, w, _, from)| format!("[ {w}, %{from} ]"))
+                .collect();
+            let e_arms: Vec<String> = (incoming.iter())
+                .map(|(_, _, e, from)| format!("[ {}, %{from} ]", e.as_deref().unwrap()))
+                .collect();
+            let _ = writeln!(
+                self.body,
+                "  %{join}word = phi i64 {}\n  %{join}x_edi = phi i64 {}",
+                w_arms.join(", "),
+                e_arms.join(", ")
+            );
+            if state {
+                self.body += STATE_MARK;
+            }
+            return (regs, Back::Body(join));
+        }
         let arms: Vec<String> = (incoming.iter())
-            .map(|(_, w, from)| format!("[ {w}, %{from} ]"))
+            .map(|(_, w, _, from)| format!("[ {w}, %{from} ]"))
             .collect();
         let word = format!("%{join}w");
         let _ = writeln!(self.body, "  {word} = phi i64 {}", arms.join(", "));
@@ -1430,7 +1986,8 @@ impl Lx<'_> {
             "  %{hit}ok = icmp eq i32 {t}, {}\n  br i1 %{hit}ok, label %{hit}, label %{miss}, !prof !5",
             expected_pc as i32
         );
-        let mut incoming: Vec<(Regs, String, String)> = Vec::new();
+        let packed_join = row.packed();
+        let mut incoming: Vec<(Regs, String, Option<String>, String)> = Vec::new();
         let mut state = false;
 
         self.label(hit);
@@ -1447,8 +2004,17 @@ impl Lx<'_> {
             );
             state = true;
         }
-        self.body += &row.word(&htag);
-        incoming.push((hres.regs, format!("%{htag}w64"), self.cur.clone()));
+        if packed_join {
+            incoming.push((
+                hres.regs,
+                format!("%{htag}word"),
+                Some(format!("%{htag}x_edi")),
+                self.cur.clone(),
+            ));
+        } else {
+            self.body += &row.word(&htag);
+            incoming.push((hres.regs, format!("%{htag}w64"), None, self.cur.clone()));
+        }
         let _ = writeln!(self.body, "  br label %{join}");
 
         self.label(miss);
@@ -1464,21 +2030,48 @@ impl Lx<'_> {
             );
             state = true;
         }
-        self.body += &row.word(&mtag);
-        incoming.push((mres.regs, format!("%{mtag}w64"), self.cur.clone()));
+        if packed_join {
+            incoming.push((
+                mres.regs,
+                format!("%{mtag}word"),
+                Some(format!("%{mtag}x_edi")),
+                self.cur.clone(),
+            ));
+        } else {
+            self.body += &row.word(&mtag);
+            incoming.push((mres.regs, format!("%{mtag}w64"), None, self.cur.clone()));
+        }
         let _ = writeln!(self.body, "  br label %{join}");
 
         self.label(join.clone());
         let regs: Regs = std::array::from_fn(|k| {
             let arms: Vec<String> = (incoming.iter())
-                .map(|(r, _, from)| format!("[ {}, %{from} ]", r[k]))
+                .map(|(r, _, _, from)| format!("[ {}, %{from} ]", r[k]))
                 .collect();
             let v = format!("%{join}r{k}");
             let _ = writeln!(self.body, "  {v} = phi i32 {}", arms.join(", "));
             v
         });
+        if packed_join {
+            let w_arms: Vec<String> = (incoming.iter())
+                .map(|(_, w, _, from)| format!("[ {w}, %{from} ]"))
+                .collect();
+            let e_arms: Vec<String> = (incoming.iter())
+                .map(|(_, _, e, from)| format!("[ {}, %{from} ]", e.as_deref().unwrap()))
+                .collect();
+            let _ = writeln!(
+                self.body,
+                "  %{join}word = phi i64 {}\n  %{join}x_edi = phi i64 {}",
+                w_arms.join(", "),
+                e_arms.join(", ")
+            );
+            if state {
+                self.body += STATE_MARK;
+            }
+            return (regs, Back::Body(join));
+        }
         let arms: Vec<String> = (incoming.iter())
-            .map(|(_, w, from)| format!("[ {w}, %{from} ]"))
+            .map(|(_, w, _, from)| format!("[ {w}, %{from} ]"))
             .collect();
         let word = format!("%{join}w");
         let _ = writeln!(self.body, "  {word} = phi i64 {}", arms.join(", "));
@@ -1498,14 +2091,23 @@ impl Lx<'_> {
         // address or checking call depth (so both the callee and any refused-call unwind see them).
         self.materialize_slots(call_plan.pre_spill, &format!("{tag}fp"));
         let mut regs = self.regs(&c.exit.state);
-        regs[ESP] = self.push_return(me, c.exit.state[ESP], &regs[ESP], next);
+        let body = target.and_then(|t| self.body_of(t));
+        let closed_callee = body.is_some()
+            && call_plan.check_esp.is_none()
+            && target.is_some_and(|t| self.is_closed_callee(t));
+        let elide_ret_store = closed_callee && target.is_some_and(|t| self.is_unread_ret_addr(t));
+        regs[ESP] = if elide_ret_store {
+            let _ = writeln!(self.body, "  {me}sp = sub i32 {}, 4", regs[ESP]);
+            format!("{me}sp")
+        } else {
+            self.push_return(me, c.exit.state[ESP], &regs[ESP], next)
+        };
         if c.cont.is_some() && self.primary_target(target).is_some() {
             let live = self.call_live(c.exit.at);
             if live != crate::facts::ALL {
                 regs = Self::mask_regs(&regs, live);
             }
         }
-        let body = target.and_then(|t| self.body_of(t));
         // A return-only primary leaf cannot inspect depth, call out, or touch x87 when integer-only.
         let return_leaf = target
             .filter(|&t| body.is_some() && self.owner(t) == Some(t))
@@ -1522,23 +2124,43 @@ impl Lx<'_> {
             };
         let flags = self.val(c.exit.state[FLAGS]);
         self.hand_flags(&flags, flags_go);
+        let ptr_flag_call = target.is_none() && self.is_pointer_flag_call(c.exit.at);
+        if ptr_flag_call {
+            self.store_ret_flags_esp("0");
+        }
         let predicted = match target {
             None => self.predicted_bodies(c),
             Some(_) => vec![],
         };
         let (regs, back) = if let (Some(name), Some(t)) = (&body, target) {
-            let (run, full) = self.depth_guard(me);
-            // Refused: the trampoline makes the call, with the return address on the stack.
-            self.label(full);
-            self.carry_rest(carried, &format!("{tag}fo"));
-            self.leave_unwind_spill(&regs, t, call_plan.cold_spill, tag);
-            self.label(run);
+            let checked = self.row().depth_checked;
+            if checked {
+                let (run, full) = self.depth_guard(me);
+                // Refused: the trampoline makes the call, with the return address on the stack.
+                self.label(full);
+                if elide_ret_store {
+                    let p = emit_mem_ptr(
+                        &mut self.body,
+                        &regs[ESP],
+                        &format!("{me}r"),
+                        self.addresses.is_folded(),
+                    );
+                    let _ = writeln!(
+                        self.body,
+                        "  store i32 {}, ptr {p}, align 1, !tbaa !4",
+                        next as i32
+                    );
+                }
+                self.carry_rest(carried, &format!("{tag}fo"));
+                self.leave_unwind_spill(&regs, t, call_plan.cold_spill, tag);
+                self.label(run);
+            }
             self.use_body(name);
-            if return_leaf.is_none() {
+            if return_leaf.is_none() && checked {
                 self.count_call(1);
             }
             let (res_regs, back) = self.call_body(name, &regs, t);
-            if return_leaf.is_none() {
+            if return_leaf.is_none() && checked {
                 self.count_call(-1);
             }
             let normal_callee = return_leaf.is_some() || self.primary_target(Some(t)).is_some();
@@ -1555,13 +2177,13 @@ impl Lx<'_> {
         } else if !predicted.is_empty() {
             let t = self.val(c.exit.pc);
             self.call_predicted(me, &regs, &t, next, &predicted, carried)
-        } else if self.row().arch == "x86_64"
+        } else if self.row().native_shared_entry()
             && target.is_none()
             && let Some(&(expected_pc, iat_idx)) = self.iat_calls.and_then(|m| m.get(&c.exit.at))
         {
             let t = self.val(c.exit.pc);
             self.call_iat(&regs, &t, expected_pc, iat_idx)
-        } else if self.row().arch == "x86_64" && target.and_then(|t| self.tc?(t)).is_none() {
+        } else if self.row().native_shared_entry() && target.and_then(|t| self.tc?(t)).is_none() {
             let t = self.val(c.exit.pc);
             self.call_via(&regs, &t)
         } else {
@@ -1569,13 +2191,20 @@ impl Lx<'_> {
             let (regs, word) = self.call_runtime(&regs, target, &t);
             (regs, Back::Runtime(word))
         };
-        self.come_back(&regs, &back, next, carried, call_plan);
+        if !closed_callee {
+            self.come_back(&regs, &back, next, carried, call_plan);
+            self.emit_tso_reload();
+        }
+        if ptr_flag_call {
+            self.check_ret_flags_esp(c.exit.at, &regs[ESP]);
+        }
         // The flags of a return a caller reads: the callee stored them.
-        let returned = match self.flag_returns {
-            None => true,
-            Some(marks) => (target.filter(|_| body.is_some()))
-                .is_some_and(|t| marks.contains(&self.owner(t).unwrap_or(t))),
-        };
+        let returned = ptr_flag_call
+            || match self.flag_returns {
+                None => true,
+                Some(marks) => (target.filter(|_| body.is_some()))
+                    .is_some_and(|t| marks.contains(&self.owner(t).unwrap_or(t))),
+            };
         let flags = if returned {
             self.load_state(S_FLAGS)
         } else {
@@ -1583,6 +2212,22 @@ impl Lx<'_> {
         };
         match c.cont {
             Some(to) => {
+                if self.tso_mode == tso::TsoMode::SerialOsr && return_leaf.is_none() {
+                    let osr_ok = self.fresh("tso_ok");
+                    let osr_mt = self.fresh("tso_osr");
+                    let osr_p = format!("%{}", self.fresh("tso_p"));
+                    let load = self.shared_load(Shared::Parallel);
+                    let _ = writeln!(
+                        self.body,
+                        "  {osr_p} = {load}\n  {osr_p}z = icmp eq i8 {osr_p}, 0\n  br i1 {osr_p}z, label %{osr_ok}, label %{osr_mt}, !prof !5"
+                    );
+                    self.label(osr_mt);
+                    self.carry_rest(carried, &format!("{tag}to"));
+                    let mut osr_args: Vec<String> = regs.iter().cloned().collect();
+                    osr_args.push(flags.clone());
+                    self.enter_mid(&osr_args, next, call_plan.cold_spill);
+                    self.label(osr_ok);
+                }
                 self.carry_back(carried, &format!("{tag}vi"), to);
                 self.reload_slots(call_plan.post_reload, &format!("{tag}fr"));
                 // A return-only leaf cannot take a redirect that supplied no
@@ -1614,12 +2259,159 @@ impl Lx<'_> {
             }
         }
     }
+    /// Compact per-thread attention poll at the entry of block `bi` (loop header or call-graph
+    /// cycle cut on native unchecked rows). Fast path: one aligned volatile atomic load at
+    /// `ATTN_OFF` (-8 from `%st`) and a predicted-not-taken branch. Slow path: spill live GPRs,
+    /// flags (including DF), x87 and XMM/MMX, call `tcir_attention(st, pc)`, reload and continue
+    /// in place when `0` is returned, or unwind / resume owner on `EXIT_JUMP` / `EXIT_TERMINATE`.
+    pub(super) fn emit_attention_poll(&mut self, bi: usize) {
+        let pc = self.r.blocks[bi].pc;
+        let go = format!("b{bi}_ago");
+        let slow = format!("b{bi}_aslow");
+        let cont = format!("b{bi}_acont");
+        let leave = format!("b{bi}_aleave");
+        let pfx = format!("%b{bi}_a");
+        if self.r.blocks[bi]
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::Barrier))
+        {
+            let _ = writeln!(self.body, "  fence syncscope(\"singlethread\") seq_cst");
+        }
+        let _ = writeln!(
+            self.body,
+            "  {pfx}p = getelementptr i8, ptr %st, i64 {ATTN_OFF}
+  {pfx}w = load atomic volatile i32, ptr {pfx}p monotonic, align 4, !tbaa !9
+  {pfx}z = icmp eq i32 {pfx}w, 0
+  br i1 {pfx}z, label %{go}, label %{slow}, !prof !5"
+        );
+        self.label(slow);
+        let in_regs: Regs = std::array::from_fn(|k| format!("%b{bi}_pin{k}"));
+        let in_flags = format!("%b{bi}_pin{FLAGS}");
+        self.store_state(S_FLAGS, &in_flags);
+        let tag = self.fresh("ap");
+        let poll_plan = self.frame.poll_plan();
+        self.materialize_slots(poll_plan.spill, &format!("{tag}mp"));
+        self.spill_fpu(&format!("{tag}fo"));
+        let vec_lanes = self.vec.map(|flow| flow.block_start_lanes(bi));
+        if let Some((spill, _)) = vec_lanes {
+            self.vec_copy_lanes(spill, false);
+        }
+        let row = self.row();
+        let ctag = self.fresh("ac");
+        self.body += &row.call(
+            &ctag,
+            How::Call,
+            "@tcir_attn_slow",
+            &call_args(&in_regs, &(pc as i32).to_string()),
+        );
+        let (rtext, res) = row.results(&ctag, "%st", "%mem");
+        self.body += &rtext;
+        self.body += &row.word(&ctag);
+        let out_regs = res.regs;
+        let ares = format!("%{ctag}w64");
+        let _ = writeln!(
+            self.body,
+            "  {pfx}ok = icmp eq i64 {ares}, 0
+  br i1 {pfx}ok, label %{cont}, label %{leave}, !prof !5"
+        );
+        self.label(leave);
+        let fpc = self.r.pc;
+        if self.facts.is_some_and(|f| f.owner(fpc)) {
+            let row = self.row();
+            let name = other_entries(row, fpc);
+            let _ = writeln!(
+                self.body,
+                "  %{tag}kind = lshr i64 {ares}, 32
+  %{tag}pc = trunc i64 {ares} to i32
+  %{tag}jump = icmp eq i64 %{tag}kind, {EXIT_JUMP}
+  br i1 %{tag}jump, label %{tag}check, label %{tag}pass
+{tag}check:
+  %{tag}entry = call i64 @frame_{fpc:x}(i32 %{tag}pc, i32 {}, i32 {})
+  %{tag}same = icmp eq i64 %{tag}entry, %activation
+  %{tag}known = icmp ne i64 %{tag}entry, -1
+  %{tag}ok = and i1 %{tag}same, %{tag}known
+  br i1 %{tag}ok, label %{tag}resume, label %{tag}pass
+{tag}resume:",
+                out_regs[ESP], out_regs[7]
+            );
+            if self.mid && row.mid_apart {
+                self.body += &row.call(
+                    &tag,
+                    How::Jump,
+                    &format!("@{name}"),
+                    &call_args(&out_regs, &format!("%{tag}pc")),
+                );
+            } else if self.mid && !row.mid_apart {
+                let (rs, rm) = (self.fresh("res_s"), self.fresh("res_m"));
+                let _ = writeln!(self.body, "  br i1 %at_start, label %{rs}, label %{rm}");
+                self.label(rm);
+                self.body += &row.call(
+                    &format!("{tag}m"),
+                    How::Jump,
+                    &format!("@{name}"),
+                    &call_args(&out_regs, &format!("%{tag}pc")),
+                );
+                self.label(rs);
+                let (res_regs, res_st, res_mem, res_w) =
+                    self.call_body_dyn(&name, &out_regs, &format!("%{tag}pc"));
+                self.leave_normalized_state(&res_regs, &res_st, &res_mem, &res_w, "%entry_ret");
+            } else {
+                let (res_regs, res_st, res_mem, res_w) =
+                    self.call_body_dyn(&name, &out_regs, &format!("%{tag}pc"));
+                self.leave_normalized_state(&res_regs, &res_st, &res_mem, &res_w, "%entry_ret");
+            }
+            self.label(format!("{tag}pass"));
+        }
+        self.leave_with_state(&out_regs, &res.st, &res.mem, &ares);
+        self.label(cont.clone());
+        self.emit_tso_reload();
+        let out_flags = self.load_state(S_FLAGS);
+        if self.tso_mode == tso::TsoMode::SerialOsr && self.r.entries.iter().any(|&(e, _)| e == pc)
+        {
+            let osr_ok = self.fresh("tso_aok");
+            let osr_mt = self.fresh("tso_aosr");
+            let osr_p = format!("%{}", self.fresh("tso_ap"));
+            let load = self.shared_load(Shared::Parallel);
+            let _ = writeln!(
+                self.body,
+                "  {osr_p} = {load}\n  {osr_p}z = icmp eq i8 {osr_p}, 0\n  br i1 {osr_p}z, label %{osr_ok}, label %{osr_mt}, !prof !5"
+            );
+            self.label(osr_mt);
+            let mut osr_args: Vec<String> = out_regs.iter().cloned().collect();
+            osr_args.push(out_flags.clone());
+            self.enter_mid(&osr_args, pc, (0, 0));
+            self.label(osr_ok);
+        }
+        self.reload_slots(poll_plan.reload, &format!("{tag}mr"));
+        if let Some(d) = self.depth {
+            exchange(&mut self.body, d, true, &format!("{tag}fi"));
+        }
+        if let Some((_, reload)) = vec_lanes {
+            self.vec_copy_lanes(reload, true);
+        }
+        let cont_end = self.cur.clone();
+        let _ = writeln!(self.body, "  br label %{go}");
+        self.label(go);
+        for k in 0..8 {
+            let _ = writeln!(
+                self.body,
+                "  %b{bi}_p{k} = phi i32 [ %b{bi}_pin{k}, %b{bi} ], [ {}, %{cont_end} ]",
+                out_regs[k]
+            );
+        }
+        let _ = writeln!(
+            self.body,
+            "  %b{bi}_p{FLAGS} = phi i32 [ %b{bi}_pin{FLAGS}, %b{bi} ], [ {out_flags}, %{cont_end} ]"
+        );
+    }
 }
 
 /// Prepend `%at_start` and `%entry_ret` to `entry` when any block references them.
 pub(super) fn prepend_entry_ret(
     row: Option<&Row>,
     pc: u32,
+    addresses: Addresses,
     entry: &mut String,
     blocks: &[&mut String],
 ) {
@@ -1627,11 +2419,14 @@ pub(super) fn prepend_entry_ret(
         return;
     }
     let mut head = String::new();
-    if blocks.iter().any(|b| b.contains("%at_start")) && !entry.contains("%at_start =") {
+    if (blocks.iter().any(|b| b.contains("%at_start")) || entry.contains("%at_start"))
+        && !entry.contains("%at_start =")
+    {
         let _ = writeln!(head, "  %at_start = icmp eq i32 %pc_in, {}", pc as i32);
     }
-    if blocks.iter().any(|b| b.contains("%entry_ret")) {
-        head += "  %er_z = zext i32 %esp to i64\n  %er_p = getelementptr i8, ptr %mem, i64 %er_z\n  %entry_ret = load i32, ptr %er_p, align 1, !tbaa !4\n";
+    if blocks.iter().any(|b| b.contains("%entry_ret")) || entry.contains("%entry_ret") {
+        let p = emit_mem_ptr(&mut head, "%esp", "%er_", addresses.is_folded());
+        let _ = writeln!(head, "  %entry_ret = load i32, ptr {p}, align 1, !tbaa !4");
     }
     if !head.is_empty() {
         entry.insert_str(0, &head);
@@ -1741,7 +2536,14 @@ fn rename(text: &str, mut new: impl FnMut(&str) -> Option<String>) -> String {
 /// runtime's callbacks and the interpreter enter by it. Whether a body for the middle exists
 /// (`mid`), whether the first takes any entry (`any`), and whether this is a split chunk
 /// (`split`, which never returns word 0).
-pub(super) fn wrapper(row: &Row, pc: u32, mid: bool, any: bool, split: bool) -> String {
+pub(super) fn wrapper(
+    row: &Row,
+    pc: u32,
+    mid: bool,
+    any: bool,
+    split: bool,
+    folded: bool,
+) -> String {
     let mut s =
         format!("define dso_local i64 @t_{pc:x}(ptr %st, ptr %mem, i32 %pc_in) {{\nentry:\n");
     for (k, r) in REGS.iter().enumerate() {
@@ -1755,9 +2557,10 @@ pub(super) fn wrapper(row: &Row, pc: u32, mid: bool, any: bool, split: bool) -> 
     let run = |tag: &str, name: String, expect_zero: bool| {
         let mut s = String::new();
         if expect_zero {
+            let p = emit_mem_ptr(&mut s, "%esp", &format!("%{tag}e"), folded);
             let _ = writeln!(
                 s,
-                "  %{tag}ez = zext i32 %esp to i64\n  %{tag}ep = getelementptr i8, ptr %mem, i64 %{tag}ez\n  %{tag}er = load i32, ptr %{tag}ep, align 1, !tbaa !4\n  %{tag}er64 = zext i32 %{tag}er to i64"
+                "  %{tag}er = load i32, ptr {p}, align 1, !tbaa !4\n  %{tag}er64 = zext i32 %{tag}er to i64"
             );
         }
         s += &row.call(
@@ -1839,17 +2642,27 @@ pub(super) fn emit_bodies(
     if let Some(f) = links.facts.filter(|f| f.owner(r.pc)) {
         f.frame(out, r.pc);
     }
+    let dyn_tso = if links.tso && !r.dos && tso::has_guest_mem(r) {
+        tso::TsoMode::Dynamic
+    } else {
+        tso::TsoMode::Off
+    };
     if !row.mid_apart {
+        let links = Links {
+            tso_mode: dyn_tso,
+            ..links
+        };
         let live_all = vec![true; r.blocks.len()];
-        let promote = frame::will_promote(
-            links.frames.and_then(|f| f.get(&r.pc)),
-            r,
-            &live_all,
-            row.arch != "wasm32",
-        );
+        let promote = !r.hooked
+            && frame::will_promote(
+                links.frames.and_then(|f| f.get(&r.pc)),
+                r,
+                &live_all,
+                row.arch != "wasm32",
+            );
         if promote {
             let plan = (vec_mask(r) & TC_X87 == 0)
-                .then(|| primary_entry(r, &[], links.addresses))
+                .then(|| primary_entry(r, &[], links.addresses, &|t| links.ret_pop(t)))
                 .flatten();
             let mode = plan.map_or(EntryMode::Normal, EntryMode::Primary);
             let mut first = String::new();
@@ -1878,7 +2691,7 @@ pub(super) fn emit_bodies(
                     mid_links,
                 );
             }
-            *out += &wrapper(row, r.pc, false, true, r.split);
+            *out += &wrapper(row, r.pc, false, true, r.split, links.addresses.is_folded());
             return;
         }
         let links = Links {
@@ -1895,42 +2708,148 @@ pub(super) fn emit_bodies(
             &[],
             links,
         );
-        *out += &wrapper(row, r.pc, false, true, r.split);
+        *out += &wrapper(row, r.pc, false, true, r.split, links.addresses.is_folded());
         return;
     }
     let plan = (vec_mask(r) & TC_X87 == 0)
-        .then(|| primary_entry(r, &[], links.addresses))
+        .then(|| primary_entry(r, &[], links.addresses, &|t| links.ret_pop(t)))
         .flatten();
-    let mode = plan.map_or(EntryMode::Normal, EntryMode::Primary);
-    let mut first = String::new();
+    let mode = || plan.map_or(EntryMode::Normal, EntryMode::Primary);
     let tc = Some(resolve);
-    emit_with(&mut first, r, tc, decls, mode, native_sse, &[], links);
-    let resumes = first.contains(&format!("@{}(", mid_symbol(r.pc)));
-    *out += &first;
+    let leaf_split = links.tso
+        && !r.dos
+        && !tso::can_spawn_thread(r)
+        && tso::has_guest_mem(r)
+        && r.blocks.len() <= 256;
+    let osr_split = !leaf_split && tso::can_split_serial_osr(r, &links);
+    let can_split = !r.hooked && (leaf_split || osr_split);
+    let mid_pat = format!("@{}(", mid_symbol(r.pc));
+    let resumes = if can_split {
+        let mut tso_body = String::new();
+        let tso_links = Links {
+            tso_mode: tso::TsoMode::Always,
+            tso_suffix: Some("tso"),
+            ..links
+        };
+        emit_with(
+            &mut tso_body,
+            r,
+            tc,
+            decls,
+            mode(),
+            native_sse,
+            &[],
+            tso_links,
+        );
+        if tso::contains_ordered_op(&tso_body) {
+            let mut st_body = String::new();
+            let st_links = Links {
+                tso_mode: if osr_split {
+                    tso::TsoMode::SerialOsr
+                } else {
+                    tso::TsoMode::Off
+                },
+                tso_suffix: Some("st"),
+                ..links
+            };
+            emit_with(
+                &mut st_body,
+                r,
+                tc,
+                decls,
+                mode(),
+                native_sse,
+                &[],
+                st_links,
+            );
+            let sym = symbol(r.pc);
+            let load = shared_load(Shared::Parallel, links.wasm);
+            let regs: Regs = REGS.map(|r| format!("%{r}"));
+            let args = call_args(&regs, "%pc_in");
+            *out += &row.define_as(&sym, "dso_local ", "");
+            let _ = writeln!(
+                out,
+                "entry:\n  %tso_p = {load}\n  %tso_st = icmp eq i8 %tso_p, 0\n  br i1 %tso_st, label %tso_serial, label %tso_parallel, !prof !5\ntso_serial:"
+            );
+            *out += &row.call("tso_sr", How::Jump, &format!("@{sym}_st"), &args);
+            *out += "tso_parallel:\n";
+            *out += &row.call("tso_pr", How::Jump, &format!("@{sym}_tso"), &args);
+            *out += "}\n\n";
+            *out += &st_body;
+            *out += &tso_body;
+            st_body.contains(&mid_pat) || tso_body.contains(&mid_pat)
+        } else {
+            let mut first = String::new();
+            let plain_links = Links {
+                tso_mode: tso::TsoMode::Off,
+                tso_suffix: None,
+                ..links
+            };
+            emit_with(
+                &mut first,
+                r,
+                tc,
+                decls,
+                mode(),
+                native_sse,
+                &[],
+                plain_links,
+            );
+            *out += &first;
+            first.contains(&mid_pat)
+        }
+    } else {
+        let mut first = String::new();
+        let prim_links = Links {
+            tso_mode: dyn_tso,
+            ..links
+        };
+        emit_with(
+            &mut first,
+            r,
+            tc,
+            decls,
+            mode(),
+            native_sse,
+            &[],
+            prim_links,
+        );
+        *out += &first;
+        first.contains(&mid_pat)
+    };
     let kept = |pc: &u32| (links.narrow).is_none_or(|n| n.pc != r.pc || n.enter.contains(pc));
     let mid = resumes || r.entries.iter().any(|e| e.0 != r.pc && kept(&e.0));
     if mid {
         let links = Links {
             mid_start: resumes,
+            tso_mode: dyn_tso,
             ..links
         };
         let mode = EntryMode::OtherEntry;
         emit_with(out, r, tc, decls, mode, native_sse, &[], links);
     }
-    if row.arch != "x86_64" {
-        *out += &wrapper(row, r.pc, mid, false, r.split);
+    if !row.native_shared_entry() {
+        *out += &wrapper(row, r.pc, mid, false, r.split, links.addresses.is_folded());
     }
 }
 
 /// One shared C-to-body entry adapter `@tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr %body)`,
-/// replacing per-function `t_X` wrappers on x86-64. `weak_odr` + `comdat any` keeps one copy per
-/// linked binary while surviving opt DCE when called only from Rust.
+/// replacing per-function `t_X` wrappers on native register-form targets (x86-64 and ARM64).
+/// `weak_odr` keeps one copy per linked binary while surviving opt DCE when called only from
+/// Rust; COMDAT is emitted on x86-64 ELF/COFF and omitted on ARM64 because Mach-O rejects COMDATs.
 pub(super) fn shared_enter(row: &Row) -> String {
-    let mut s = String::from(
-        "$tcir_enter = comdat any\n\
-         define weak_odr i64 @tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr %body) comdat {\n\
-         entry:\n",
-    );
+    let mut s = if row.arch == "x86_64" {
+        String::from(
+            "$tcir_enter = comdat any\n\
+             define weak_odr i64 @tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr %body) comdat {\n\
+             entry:\n",
+        )
+    } else {
+        String::from(
+            "define weak_odr i64 @tcir_enter(ptr %st, ptr %mem, i32 %pc_in, ptr %body) {\n\
+             entry:\n",
+        )
+    };
     for (k, r) in REGS.iter().enumerate() {
         let off = param_off(k as u32);
         let _ = writeln!(
@@ -1970,12 +2889,12 @@ pub(super) fn shared_enter(row: &Row) -> String {
 /// crossing into Rust. Misses (uncached, builtins/imports, Rust funcs, middle/split bodies,
 /// hooks) spill once inside the shared stub, call `@tcir_call`, reload, and normalize against
 /// `[%mem + %esp]` so both hit and miss return word 0 on normal return.
-pub(super) fn shared_via(row: &Row, existing: &str) -> String {
+pub(super) fn shared_via(row: &Row, existing: &str, folded: bool) -> String {
     let mut s = String::new();
     if !existing.contains("@tcir_func_cache_off") {
         s += "@tcir_func_cache_off = external global i64\n";
     }
-    if !existing.contains("@tcir_max_depth") {
+    if row.depth_checked && !existing.contains("@tcir_max_depth") {
         s += "@tcir_max_depth = external hidden global i32\n";
     }
     if !existing.contains("declare i64 @tcir_call(") && !existing.contains("define i64 @tcir_call(")
@@ -1990,64 +2909,88 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
     let ty = row.result();
     let regs: Regs = REGS.map(|r| format!("%{r}"));
     let shift = 32 - runtime::FUNC_CACHE.trailing_zeros();
-    s += "$tr_via = comdat any\n";
-    s += &row.define_as("tr_via", "weak_odr hidden ", " noinline comdat");
+    if row.arch == "x86_64" {
+        s += "$tr_via = comdat any\n";
+        s += &row.define_as("tr_via", "weak_odr hidden ", " noinline comdat");
+    } else {
+        s += &row.define_as("tr_via", "weak_odr hidden ", " noinline");
+    }
     let fast_ir_tag: u64 = 1u64 << 32; // exit-kind-lint: ok
     let fast_builtin_tag: u64 = 2u64 << 32; // exit-kind-lint: ok
+    let hit_label = if row.depth_checked {
+        "check_depth"
+    } else {
+        "fast"
+    };
     let _ = writeln!(
         s,
-        "entry:\n\
-           %h = mul i32 %pc_in, -1640531535\n\
-           %idx = lshr i32 %h, {shift}\n\
-           %idx64 = zext i32 %idx to i64\n\
-           %off_slot = mul nuw nsw i64 %idx64, 24\n\
-           %fc_off = load i64, ptr @tcir_func_cache_off, align 8, !invariant.load !{{}}\n\
-           %fc_base = getelementptr i8, ptr %st, i64 %fc_off\n\
-           %slot = getelementptr i8, ptr %fc_base, i64 %off_slot\n\
-           %hdr = load i64, ptr %slot, align 8\n\
-           %pc64 = zext i32 %pc_in to i64\n\
-           %want = or i64 %pc64, {fast_ir_tag}\n\
-           %hit = icmp eq i64 %hdr, %want\n\
-           br i1 %hit, label %check_depth, label %miss\n\
-         check_depth:\n\
-           %dp = getelementptr i8, ptr %st, i64 {DEPTH_OFF}\n\
-           %d = load i32, ptr %dp, align 4\n\
-           %lim = load volatile i32, ptr @tcir_max_depth, align 4\n\
-           %full = icmp uge i32 %d, %lim\n\
-           br i1 %full, label %refused, label %fast\n\
-         refused:"
+        "entry:\n  \
+           %h = mul i32 %pc_in, -1640531535\n  \
+           %idx = lshr i32 %h, {shift}\n  \
+           %idx64 = zext i32 %idx to i64\n  \
+           %off_slot = mul nuw nsw i64 %idx64, 24\n  \
+           %fc_off = load i64, ptr @tcir_func_cache_off, align 8, !invariant.load !{{}}\n  \
+           %fc_base = getelementptr i8, ptr %st, i64 %fc_off\n  \
+           %slot = getelementptr i8, ptr %fc_base, i64 %off_slot\n  \
+           %hdr = load i64, ptr %slot, align 8\n  \
+           %pc64 = zext i32 %pc_in to i64\n  \
+           %want = or i64 %pc64, {fast_ir_tag}\n  \
+           %hit = icmp eq i64 %hdr, %want\n  \
+           br i1 %hit, label %{hit_label}, label %miss"
     );
-    s += &row.ret(
-        "ref",
-        &call_args(&regs, "0"),
-        &Leave {
-            kind: EXIT_UNWIND,
-            pc: "%pc_in",
-        },
-        "poison",
-    );
-    let _ = writeln!(
-        s,
-        "fast:\n\
-           %d1 = add i32 %d, 1\n\
-           store i32 %d1, ptr %dp, align 4\n\
-           %bp = getelementptr i8, ptr %slot, i64 8\n\
-           %body = load ptr, ptr %bp, align 8"
-    );
-    s += &row.call("f", How::Call, "%body", &call_args(&regs, "poison"));
-    let _ = writeln!(
-        s,
-        "  %fst = extractvalue {ty} %f, 8\n\
-           %dp2 = getelementptr i8, ptr %fst, i64 {DEPTH_OFF}\n\
-           %d2 = load i32, ptr %dp2, align 4\n\
-           %d3 = add i32 %d2, -1\n\
-           store i32 %d3, ptr %dp2, align 4\n\
-           ret {ty} %f\n\
-         miss:\n\
-           %ez = zext i32 %esp to i64\n\
-           %ep = getelementptr i8, ptr %mem, i64 %ez\n\
-           %expected = load i32, ptr %ep, align 1"
-    );
+    if row.depth_checked {
+        let _ = writeln!(
+            s,
+            "check_depth:\n  \
+               %dp = getelementptr i8, ptr %st, i64 {DEPTH_OFF}\n  \
+               %d = load i32, ptr %dp, align 4\n  \
+               %lim = load volatile i32, ptr @tcir_max_depth, align 4\n  \
+               %full = icmp uge i32 %d, %lim\n  \
+               br i1 %full, label %refused, label %fast\n\
+             refused:"
+        );
+        s += &row.ret(
+            "ref",
+            &call_args(&regs, "0"),
+            &Leave {
+                kind: EXIT_UNWIND,
+                pc: "%pc_in",
+            },
+            "poison",
+        );
+        let _ = writeln!(
+            s,
+            "fast:\n  \
+               %d1 = add i32 %d, 1\n  \
+               store i32 %d1, ptr %dp, align 4\n  \
+               %bp = getelementptr i8, ptr %slot, i64 8\n  \
+               %body = load ptr, ptr %bp, align 8"
+        );
+        s += &row.call("f", How::Call, "%body", &call_args(&regs, "poison"));
+        if row.returns_state() {
+            let _ = writeln!(s, "  %fst = extractvalue {ty} %f, 8");
+        }
+        let fst = if row.returns_state() { "%fst" } else { "%st" };
+        let _ = writeln!(
+            s,
+            "  %dp2 = getelementptr i8, ptr {fst}, i64 {DEPTH_OFF}\n  \
+               %d2 = load i32, ptr %dp2, align 4\n  \
+               %d3 = add i32 %d2, -1\n  \
+               store i32 %d3, ptr %dp2, align 4\n  \
+               ret {ty} %f"
+        );
+    } else {
+        let _ = writeln!(
+            s,
+            "fast:\n  \
+               %bp = getelementptr i8, ptr %slot, i64 8\n  \
+               %body = load ptr, ptr %bp, align 8"
+        );
+        s += &row.call("f", How::Jump, "%body", &call_args(&regs, "poison"));
+    }
+    s += "miss:\n";
+    let ep = emit_mem_ptr(&mut s, "%esp", "%e", folded);
+    let _ = writeln!(s, "  %expected = load i32, ptr {ep}, align 1");
     for (k, r) in REGS.iter().enumerate() {
         let off = param_off(k as u32);
         let _ = writeln!(
@@ -2057,18 +3000,18 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
     }
     let _ = writeln!(
         s,
-        "  %bwant = or i64 %pc64, {fast_builtin_tag}\n\
-           %bhit = icmp eq i64 %hdr, %bwant\n\
+        "  %bwant = or i64 %pc64, {fast_builtin_tag}\n  \
+           %bhit = icmp eq i64 %hdr, %bwant\n  \
            br i1 %bhit, label %do_builtin, label %do_call\n\
-         do_builtin:\n\
-           %bfp = getelementptr i8, ptr %slot, i64 8\n\
-           %bfn = load ptr, ptr %bfp, align 8\n\
-           %wb = call i64 @tcir_builtin(ptr %st, ptr %bfn)\n\
+         do_builtin:\n  \
+           %bfp = getelementptr i8, ptr %slot, i64 8\n  \
+           %bfn = load ptr, ptr %bfp, align 8\n  \
+           %wb = call i64 @tcir_builtin(ptr %st, ptr %bfn)\n  \
            br label %after_slow\n\
-         do_call:\n\
-           %wc = call i64 @tcir_call(ptr %st, i32 %pc_in)\n\
+         do_call:\n  \
+           %wc = call i64 @tcir_call(ptr %st, i32 %pc_in)\n  \
            br label %after_slow\n\
-         after_slow:\n\
+         after_slow:\n  \
            %w = phi i64 [%wb, %do_builtin], [%wc, %do_call]"
     );
     let mut loaded: [String; 8] = Default::default();
@@ -2082,9 +3025,9 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
     }
     let _ = writeln!(
         s,
-        "  %exp64 = zext i32 %expected to i64\n\
-           %ok = icmp eq i64 %w, %exp64\n\
-           %up = or i64 %w, {}\n\
+        "  %exp64 = zext i32 %expected to i64\n  \
+           %ok = icmp eq i64 %w, %exp64\n  \
+           %up = or i64 %w, {}\n  \
            %nw = select i1 %ok, i64 0, i64 %up",
         u64::from(EXIT_JUMP) << 32
     );
@@ -2097,7 +3040,7 @@ pub(super) fn shared_via(row: &Row, existing: &str) -> String {
 /// verifies the loaded IAT slot still matches its expected thunk PC. `%pc_in` carries the index
 /// into `@{table_sym}` (`[ContFn; K]`), calling `@tcir_builtin(st, func)` directly without
 /// `Context::dispatch` hash lookup or `func_cache` probing. Returns word 0 on normal return.
-pub(super) fn shared_via_iat(row: &Row, table_sym: &str, existing: &str) -> String {
+pub(super) fn shared_via_iat(row: &Row, table_sym: &str, existing: &str, folded: bool) -> String {
     let mut s = String::new();
     let global_pat = format!("@{table_sym}");
     if !existing.contains(&global_pat) {
@@ -2108,15 +3051,15 @@ pub(super) fn shared_via_iat(row: &Row, table_sym: &str, existing: &str) -> Stri
     {
         s += "declare i64 @tcir_builtin(ptr, ptr)\n";
     }
-    s += "$tr_via_iat = comdat any\n";
-    s += &row.define_as("tr_via_iat", "weak_odr hidden ", " noinline comdat");
-    let _ = writeln!(
-        s,
-        "entry:\n\
-           %ez = zext i32 %esp to i64\n\
-           %ep = getelementptr i8, ptr %mem, i64 %ez\n\
-           %expected = load i32, ptr %ep, align 1"
-    );
+    if row.arch == "x86_64" {
+        s += "$tr_via_iat = comdat any\n";
+        s += &row.define_as("tr_via_iat", "weak_odr hidden ", " noinline comdat");
+    } else {
+        s += &row.define_as("tr_via_iat", "weak_odr hidden ", " noinline");
+    }
+    s += "entry:\n";
+    let ep = emit_mem_ptr(&mut s, "%esp", "%e", folded);
+    let _ = writeln!(s, "  %expected = load i32, ptr {ep}, align 1");
     for (k, r) in REGS.iter().enumerate() {
         let off = param_off(k as u32);
         let _ = writeln!(
@@ -2126,9 +3069,9 @@ pub(super) fn shared_via_iat(row: &Row, table_sym: &str, existing: &str) -> Stri
     }
     let _ = writeln!(
         s,
-        "  %idx = zext i32 %pc_in to i64\n\
-           %fslot = getelementptr inbounds ptr, ptr @{table_sym}, i64 %idx\n\
-           %func = load ptr, ptr %fslot, align 8, !invariant.load !{{}}\n\
+        "  %idx = zext i32 %pc_in to i64\n  \
+           %fslot = getelementptr inbounds ptr, ptr @{table_sym}, i64 %idx\n  \
+           %func = load ptr, ptr %fslot, align 8, !invariant.load !{{}}\n  \
            %w = call i64 @tcir_builtin(ptr %st, ptr %func)"
     );
     let mut loaded: [String; 8] = Default::default();
@@ -2142,15 +3085,74 @@ pub(super) fn shared_via_iat(row: &Row, table_sym: &str, existing: &str) -> Stri
     }
     let _ = writeln!(
         s,
-        "  %exp64 = zext i32 %expected to i64\n\
-           %ok = icmp eq i64 %w, %exp64\n\
-           %up = or i64 %w, {}\n\
+        "  %exp64 = zext i32 %expected to i64\n  \
+           %ok = icmp eq i64 %w, %exp64\n  \
+           %up = or i64 %w, {}\n  \
            %nw = select i1 %ok, i64 0, i64 %up",
         u64::from(EXIT_JUMP) << 32
     );
     s += &row.ret_word("i", &call_args(&loaded, "0"), "%nw", "poison");
     s += "}\n";
     s
+}
+
+/// Shared per-module cold attention trampoline: stores the 8 GPRs to `%st`, calls
+/// `tcir_attention(st, pc)`, reloads the 8 GPRs, and returns the word in the body's register
+/// convention. Keeps every poll site's cold edge compact (~25 B instead of ~115 B).
+pub(super) fn attention_helper(row: &Row) -> String {
+    let mut s = row.define_as("tcir_attn_slow", "internal ", " noinline cold");
+    s += "entry:\n";
+    for (k, r) in REGS.iter().enumerate() {
+        let off = param_off(k as u32);
+        let _ = writeln!(
+            s,
+            "  %{r}_sp = getelementptr inbounds i8, ptr %st, i64 {off}\n  store i32 %{r}, ptr %{r}_sp, align 4, !tbaa !2"
+        );
+    }
+    s += "  %w = call i64 @tcir_attention(ptr %st, i32 %pc_in)\n";
+    let mut out_regs: [String; 8] = Default::default();
+    for (k, r) in REGS.iter().enumerate() {
+        let off = param_off(k as u32);
+        let _ = writeln!(
+            s,
+            "  %{r}_lp = getelementptr inbounds i8, ptr %st, i64 {off}\n  %{r}_o = load i32, ptr %{r}_lp, align 4, !tbaa !2"
+        );
+        out_regs[k] = format!("%{r}_o");
+    }
+    s += &row.ret_word("o", &call_args(&out_regs, "0"), "%w", "poison");
+    s + "}\n\n"
+}
+
+/// Shared cold trampoline for intra-frame `push target; ...; ret` dispatches: stores the 8 GPRs
+/// to `%st`, calls `tcir_ret_dispatch(st, pc)`, reloads the 8 GPRs, and returns the exit word.
+pub(super) fn ret_jump_helper(row: &Row) -> String {
+    let mut s = String::new();
+    if row.arch == "x86_64" {
+        s += "$tcir_ret_jump = comdat any\n";
+        s += &row.define_as("tcir_ret_jump", "weak_odr hidden ", " noinline cold comdat");
+    } else {
+        s += &row.define_as("tcir_ret_jump", "internal ", " noinline cold");
+    }
+    s += "entry:\n";
+    for (k, r) in REGS.iter().enumerate() {
+        let off = param_off(k as u32);
+        let _ = writeln!(
+            s,
+            "  %{r}_sp = getelementptr inbounds i8, ptr %st, i64 {off}\n  store i32 %{r}, ptr %{r}_sp, align 4, !tbaa !2"
+        );
+    }
+    s += "  %w = call i64 @tcir_ret_dispatch(ptr %st, i32 %pc_in)\n";
+    let mut out_regs: [String; 8] = Default::default();
+    for (k, r) in REGS.iter().enumerate() {
+        let off = param_off(k as u32);
+        let _ = writeln!(
+            s,
+            "  %{r}_lp = getelementptr inbounds i8, ptr %st, i64 {off}\n  %{r}_o = load i32, ptr %{r}_lp, align 4, !tbaa !2"
+        );
+        out_regs[k] = format!("%{r}_o");
+    }
+    s += &row.ret_word("o", &call_args(&out_regs, "0"), "%w", "poison");
+    s + "}\n\n"
 }
 
 /// `module` without its declarations of what `more`, the text to append to it, defines: LLVM
@@ -2175,9 +3177,11 @@ pub(super) fn declarations(text: &str, decls: &mut Vec<String>) {
         .collect();
     // The wrapper also reports unknown entries when there is no middle body.
     for d in [
+        "declare i64 @tcir_attention(ptr, i32) cold",
         "declare i64 @tcir_leave(ptr, i32, i32)",
         "declare i64 @tcir_call(ptr, i32)",
         "declare i64 @tcir_jump(ptr, i32)",
+        "declare i64 @tcir_ret_dispatch(ptr, i32)",
         "declare i64 @tcir_left(ptr, i32)",
     ] {
         if name(d).is_some_and(|n| text.contains(&format!("@{n}("))) {
@@ -2274,7 +3278,7 @@ pub fn prove_normal_returns<'a>(regions: impl IntoIterator<Item = &'a Region>) -
 
     let mut by_pc: BTreeMap<u32, &Region> = BTreeMap::new();
     for &r in &all {
-        if r.split || r.dos || shared_funcs.contains(&r.pc) {
+        if r.split || r.dos || r.hooked || shared_funcs.contains(&r.pc) {
             continue;
         }
         let has_fs = r
@@ -2723,6 +3727,1890 @@ pub fn prove_normal_returns<'a>(regions: impl IntoIterator<Item = &'a Region>) -
     sums.into_iter()
         .filter_map(|(pc, s)| matches!(s.clean, Clean::Known(_) | Clean::Varies).then_some(pc))
         .collect()
+}
+
+/// True when every block reachable from `start(r)` has no calls, tail-jumps, traps, divide
+/// errors, guards, polls, spin checks, or barriers, and every exit is `EXIT_RET`.
+fn is_return_only_leaf(r: &Region) -> bool {
+    if r.split || r.dos || r.blocks.is_empty() {
+        return false;
+    }
+    let live = reachable(r, std::iter::once(start(r) as usize));
+    let mut has_ret = false;
+    for (bi, &is_live) in live.iter().enumerate() {
+        if !is_live {
+            continue;
+        }
+        for op in &r.blocks[bi].ops {
+            match op {
+                Op::Call(_)
+                | Op::DivError { .. }
+                | Op::Fallback { .. }
+                | Op::Ext { .. }
+                | Op::Dos { .. }
+                | Op::Spin(_)
+                | Op::Barrier => return false,
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                    if e.poll.is_some() {
+                        return false;
+                    }
+                }
+                Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) => {
+                    if x.kind != EXIT_RET {
+                        return false;
+                    }
+                    has_ret = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    has_ret
+}
+
+/// Prove which non-split lowered primary bodies are **closed** on `row` (`!row.depth_checked`
+/// native targets): when entered at `tr_X`, they can ONLY exit via normal `EXIT_RET` returning
+/// word `0` — never via `EXIT_JUMP`, `EXIT_UNWIND`, `EXIT_TERMINATE`, `EXIT_TRAP`, `EXIT_GAP`,
+/// `EXIT_GUARD`, `DivError`, attention polls, or open/runtime calls. Direct callers may omit
+/// the post-call `icmp eq i64 %word, 0` compare and cold exit edge.
+pub fn prove_closed_callees<'a>(
+    regions: impl IntoIterator<Item = &'a Region>,
+    normal_ret: &BTreeSet<u32>,
+    poll_entries: &BTreeSet<u32>,
+    predicted: Option<&HashMap<u32, Vec<u32>>>,
+    row: &Row,
+    direct: &dyn Fn(u32) -> bool,
+) -> BTreeSet<u32> {
+    let all: Vec<&Region> = regions.into_iter().collect();
+    let by_pc: HashMap<u32, &Region> = all.iter().map(|&r| (r.pc, r)).collect();
+    if row.depth_checked {
+        return all
+            .into_iter()
+            .filter(|r| {
+                !r.hooked && normal_ret.contains(&r.pc) && direct(r.pc) && is_return_only_leaf(r)
+            })
+            .map(|r| r.pc)
+            .collect();
+    }
+    let poll_facts = BodyFacts {
+        poll_entries: Some(poll_entries.clone()),
+        ..BodyFacts::default()
+    };
+    // Start from every locally clean `normal_ret` candidate with zero attention polls, and track
+    // its direct call and tail-jump dependencies.
+    let mut deps: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &r in &all {
+        if !normal_ret.contains(&r.pc) || !direct(r.pc) || r.split || r.dos || r.hooked {
+            continue;
+        }
+        if !poll_blocks(
+            r,
+            Some(&by_pc),
+            Some(&poll_facts),
+            predicted,
+            None,
+            row,
+            false,
+        )
+        .is_empty()
+        {
+            continue;
+        }
+        let live = reachable(r, std::iter::once(start(r) as usize));
+        let mut ok = true;
+        let mut out_deps = Vec::new();
+        for (bi, &is_live) in live.iter().enumerate() {
+            if !is_live || !ok {
+                continue;
+            }
+            let ops = &r.blocks[bi].ops;
+            for op in ops {
+                match op {
+                    Op::DivError { .. }
+                    | Op::Fallback { .. }
+                    | Op::Ext { .. }
+                    | Op::Dos { .. }
+                    | Op::Spin(_)
+                    | Op::Barrier => {
+                        ok = false;
+                        break;
+                    }
+                    Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                        if e.poll.is_some() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x)) => match x.kind {
+                        EXIT_RET => {}
+                        EXIT_JUMP | EXIT_NEXT => {
+                            if let Some(Op::Const(t)) = ops.get(x.pc as usize)
+                                && direct(*t)
+                                && by_pc.contains_key(t)
+                            {
+                                out_deps.push(*t);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    },
+                    Op::Call(c) => {
+                        if c.cont.is_some()
+                            && let Some(Op::Const(t)) = ops.get(c.exit.pc as usize)
+                            && direct(*t)
+                            && by_pc.contains_key(t)
+                        {
+                            out_deps.push(*t);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if ok {
+            deps.insert(r.pc, out_deps);
+        }
+    }
+    // Greatest fixed point: remove any function whose direct call or tail-jump target is not
+    // closed.
+    let mut closed: BTreeSet<u32> = deps.keys().copied().collect();
+    loop {
+        let drop_list: Vec<u32> = closed
+            .iter()
+            .copied()
+            .filter(|pc| !deps[pc].iter().all(|t| closed.contains(t)))
+            .collect();
+        if drop_list.is_empty() {
+            break;
+        }
+        for pc in drop_list {
+            closed.remove(&pc);
+        }
+    }
+    closed
+}
+
+/// True iff op `vi` (an `Op::Load { size: 4, .. }` at `[entry_esp]`) is ONLY ever used as the
+/// `pc` operand of an `EXIT_RET` exit in `ops`, and nowhere else.
+fn used_only_as_ret_pc(ops: &[Op], vi: usize) -> bool {
+    let target = vi as V;
+    let mut seen_ret = false;
+    for op in &ops[vi + 1..] {
+        match op {
+            Op::Br(Target::Out(x)) if x.kind == EXIT_RET => {
+                if x.state.contains(&target) {
+                    return false;
+                }
+                if x.pc == target {
+                    seen_ret = true;
+                }
+            }
+            Op::BrIf(cond, Target::Out(x)) if x.kind == EXIT_RET => {
+                if *cond == target || x.state.contains(&target) {
+                    return false;
+                }
+                if x.pc == target {
+                    seen_ret = true;
+                }
+            }
+            _ => {
+                let mut used = false;
+                inputs(op, |v| used |= v == target);
+                if used {
+                    return false;
+                }
+            }
+        }
+    }
+    seen_ret
+}
+
+/// Prove which **closed** primary bodies NEVER read, write, or escape their return-address slot
+/// `[entry_esp, entry_esp+4)` (other than popping it solely for `EXIT_RET`), nor expose it to
+/// any nested call's stack-argument reads or a tail-jump that reads it. Direct callers of these
+/// functions may elide storing the 4-byte guest return address in `push_return` (still
+/// decrementing `ESP` by 4, and storing the return address on any `depth_checked` refusal path).
+pub fn prove_unread_ret_addr<'a>(
+    regions: impl IntoIterator<Item = &'a Region>,
+    closed: &BTreeSet<u32>,
+) -> BTreeSet<u32> {
+    const EBP: usize = 7;
+    const ESI: usize = 4;
+    const ROUNDS: usize = 40;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Av {
+        Entry(u8, i32),
+        Const(u32),
+        Stack,
+        Other,
+    }
+    impl Av {
+        fn stacky(self) -> bool {
+            matches!(self, Av::Entry(r, _) if r as usize == ESP || r as usize == EBP)
+                || matches!(self, Av::Stack)
+        }
+        fn join(self, other: Av) -> Av {
+            if self == other {
+                self
+            } else if self.stacky() || other.stacky() {
+                Av::Stack
+            } else {
+                Av::Other
+            }
+        }
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct St {
+        regs: [Av; 8],
+        saved_ebp: Option<i32>,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct RSum {
+        reads_ret: bool,
+        max_arg_read: i32,
+        clean: Option<i32>,
+        keeps_ebp: bool,
+    }
+    const UNSAFE: RSum = RSum {
+        reads_ret: true,
+        max_arg_read: i32::MAX,
+        clean: None,
+        keeps_ebp: false,
+    };
+
+    let by_pc: BTreeMap<u32, &Region> = regions
+        .into_iter()
+        .filter(|r| !r.hooked && closed.contains(&r.pc))
+        .map(|r| (r.pc, r))
+        .collect();
+    if by_pc.is_empty() {
+        return BTreeSet::new();
+    }
+
+    // Seed with optimistic summary (no return-slot reads, 0 arg reads) and iterate to fixed
+    // point. Because `closed` is strictly acyclic on `!depth_checked`, this converges quickly.
+    let mut sums: BTreeMap<u32, RSum> = by_pc
+        .keys()
+        .map(|&pc| {
+            (
+                pc,
+                RSum {
+                    reads_ret: false,
+                    max_arg_read: 0,
+                    clean: None,
+                    keeps_ebp: true,
+                },
+            )
+        })
+        .collect();
+
+    let check_read =
+        |addr: Av, size: Option<i32>, reads_ret: &mut bool, max_arg: &mut i32| match (addr, size) {
+            (Av::Entry(r, d), Some(n)) if r as usize == ESP => {
+                if let Some(hi) = d.checked_add(n) {
+                    if d < 4 && hi > 0 {
+                        *reads_ret = true;
+                    }
+                    if hi > 4 {
+                        *max_arg = (*max_arg).max(hi);
+                    }
+                } else {
+                    *reads_ret = true;
+                    *max_arg = i32::MAX;
+                }
+            }
+            (a, _) if a.stacky() => {
+                *reads_ret = true;
+                *max_arg = i32::MAX;
+            }
+            _ => {}
+        };
+
+    for round in 0..=ROUNDS {
+        let mut changed = false;
+        let prev = sums.clone();
+        for (&pc, &r) in &by_pc {
+            let entry_b = start(r) as usize;
+            let mut states: Vec<Option<St>> = vec![None; r.blocks.len()];
+            states[entry_b] = Some(St {
+                regs: std::array::from_fn(|k| Av::Entry(k as u8, 0)),
+                saved_ebp: None,
+            });
+            let mut todo = vec![entry_b];
+            let mut reads_ret = false;
+            let mut max_arg = 0i32;
+            let mut clean: Option<Option<i32>> = None; // None=unseen, Some(Some(n))=known, Some(None)=varies
+            let mut keeps_ebp = true;
+            let mut vals: Vec<Av> = Vec::new();
+
+            while let Some(bi) = todo.pop() {
+                let mut st = states[bi].unwrap();
+                let ops = &r.blocks[bi].ops;
+                vals.clear();
+                vals.reserve(ops.len());
+                let push_edge = |to: usize,
+                                 next_st: St,
+                                 states: &mut [Option<St>],
+                                 todo: &mut Vec<usize>| {
+                    match &mut states[to] {
+                        None => {
+                            states[to] = Some(next_st);
+                            todo.push(to);
+                        }
+                        Some(old) => {
+                            let joined = St {
+                                regs: std::array::from_fn(|k| old.regs[k].join(next_st.regs[k])),
+                                saved_ebp: if old.saved_ebp == next_st.saved_ebp {
+                                    old.saved_ebp
+                                } else {
+                                    None
+                                },
+                            };
+                            if joined != *old {
+                                *old = joined;
+                                todo.push(to);
+                            }
+                        }
+                    }
+                };
+
+                for (vi, op) in ops.iter().enumerate() {
+                    let v = match op {
+                        Op::Param(k) if (*k as usize) < 8 => st.regs[*k as usize],
+                        Op::Const(c) => Av::Const(*c),
+                        Op::Bin(Bin::Add, x, y) => match (vals[*x as usize], vals[*y as usize]) {
+                            (Av::Entry(r, d), Av::Const(c)) | (Av::Const(c), Av::Entry(r, d)) => {
+                                Av::Entry(r, d.wrapping_add(c as i32))
+                            }
+                            (Av::Const(a), Av::Const(b)) => Av::Const(a.wrapping_add(b)),
+                            (a, b) if a.stacky() || b.stacky() => Av::Stack,
+                            _ => Av::Other,
+                        },
+                        Op::Bin(Bin::Sub, x, y) => match (vals[*x as usize], vals[*y as usize]) {
+                            (Av::Entry(r, d), Av::Const(c)) => {
+                                Av::Entry(r, d.wrapping_sub(c as i32))
+                            }
+                            (Av::Entry(r1, d1), Av::Entry(r2, d2)) if r1 == r2 => {
+                                Av::Const(d1.wrapping_sub(d2) as u32)
+                            }
+                            (Av::Const(a), Av::Const(b)) => Av::Const(a.wrapping_sub(b)),
+                            (a, _) if a.stacky() => Av::Stack,
+                            _ => Av::Other,
+                        },
+                        Op::Bin(_, x, y) => {
+                            if vals[*x as usize].stacky() || vals[*y as usize].stacky() {
+                                Av::Stack
+                            } else {
+                                Av::Other
+                            }
+                        }
+                        Op::Select(_, x, y) => vals[*x as usize].join(vals[*y as usize]),
+                        Op::Load { size, addr, .. } => {
+                            let a = vals[*addr as usize];
+                            if *size == 4
+                                && a == Av::Entry(ESP as u8, 0)
+                                && used_only_as_ret_pc(ops, vi)
+                            {
+                                // Normal `ret` popping `[entry_esp]`: `leave_normal` omits the
+                                // load, so `[entry_esp]` is never observed.
+                                Av::Other
+                            } else {
+                                check_read(a, Some(*size as i32), &mut reads_ret, &mut max_arg);
+                                match a {
+                                    Av::Entry(r, d)
+                                        if *size == 4
+                                            && r as usize == ESP
+                                            && st.saved_ebp == Some(d) =>
+                                    {
+                                        Av::Entry(EBP as u8, 0)
+                                    }
+                                    _ => Av::Other,
+                                }
+                            }
+                        }
+                        Op::Load64(addr) => {
+                            check_read(vals[*addr as usize], Some(8), &mut reads_ret, &mut max_arg);
+                            Av::Other
+                        }
+                        Op::Load128(addr) => {
+                            check_read(
+                                vals[*addr as usize],
+                                Some(16),
+                                &mut reads_ret,
+                                &mut max_arg,
+                            );
+                            Av::Other
+                        }
+                        Op::X87(
+                            X87::LoadF64(addr)
+                            | X87::Arith(_, _, FSrc::Mem64(addr))
+                            | X87::Com(FSrc::Mem64(addr)),
+                        ) => {
+                            check_read(vals[*addr as usize], Some(8), &mut reads_ret, &mut max_arg);
+                            Av::Other
+                        }
+                        Op::Swap { size, addr, val }
+                        | Op::Locked {
+                            size, addr, val, ..
+                        } => {
+                            let a = vals[*addr as usize];
+                            check_read(a, Some(*size as i32), &mut reads_ret, &mut max_arg);
+                            if vals[*val as usize].stacky() {
+                                reads_ret = true;
+                                max_arg = i32::MAX;
+                            }
+                            if a.stacky() {
+                                st.saved_ebp = None;
+                            }
+                            Av::Other
+                        }
+                        Op::CmpXchg {
+                            size, addr, new, ..
+                        } => {
+                            let a = vals[*addr as usize];
+                            check_read(a, Some(*size as i32), &mut reads_ret, &mut max_arg);
+                            if vals[*new as usize].stacky() {
+                                reads_ret = true;
+                                max_arg = i32::MAX;
+                            }
+                            if a.stacky() {
+                                st.saved_ebp = None;
+                            }
+                            Av::Other
+                        }
+                        Op::CmpXchg8 { addr, new, .. } => {
+                            let a = vals[*addr as usize];
+                            check_read(a, Some(8), &mut reads_ret, &mut max_arg);
+                            if vals[new[0] as usize].stacky() || vals[new[1] as usize].stacky() {
+                                reads_ret = true;
+                                max_arg = i32::MAX;
+                            }
+                            if a.stacky() {
+                                st.saved_ebp = None;
+                            }
+                            Av::Other
+                        }
+                        Op::MaskMov { addr, val, .. } => {
+                            if vals[*val as usize].stacky() {
+                                reads_ret = true;
+                                max_arg = i32::MAX;
+                            }
+                            if vals[*addr as usize].stacky() {
+                                st.saved_ebp = None;
+                            }
+                            Av::Other
+                        }
+                        Op::RepStr { movs, state, .. } => {
+                            if *movs {
+                                check_read(
+                                    vals[state[ESI] as usize],
+                                    None,
+                                    &mut reads_ret,
+                                    &mut max_arg,
+                                );
+                            }
+                            Av::Other
+                        }
+                        Op::FpuImage(_, addr) => {
+                            check_read(vals[*addr as usize], None, &mut reads_ret, &mut max_arg);
+                            Av::Other
+                        }
+                        Op::Store { size, addr, val } => {
+                            let a = vals[*addr as usize];
+                            let v = vals[*val as usize];
+                            if *size == 4
+                                && matches!(a, Av::Entry(r, d) if r as usize == ESP && d < 0)
+                                && v == Av::Entry(EBP as u8, 0)
+                                && st.saved_ebp.is_none()
+                            {
+                                let Av::Entry(_, d) = a else { unreachable!() };
+                                st.saved_ebp = Some(d);
+                            } else {
+                                // Storing any stack-derived address (other than the prologue's
+                                // saved caller EBP) escapes a pointer into/below `[entry_esp]`
+                                // that a callee or later load could dereference (H23).
+                                if v.stacky() {
+                                    reads_ret = true;
+                                    max_arg = i32::MAX;
+                                }
+                                if let Av::Entry(r, d) = a
+                                    && r as usize == ESP
+                                    && st.saved_ebp.is_some_and(|se| {
+                                        d.checked_add(*size as i32)
+                                            .is_none_or(|hi| d < se.saturating_add(4) && hi > se)
+                                    })
+                                {
+                                    st.saved_ebp = None;
+                                } else if a.stacky() {
+                                    st.saved_ebp = None;
+                                }
+                            }
+                            Av::Other
+                        }
+                        Op::Store64(addr, val) => {
+                            if val.iter().any(|&v| vals[v as usize].stacky()) {
+                                reads_ret = true;
+                                max_arg = i32::MAX;
+                            }
+                            if vals[*addr as usize].stacky() {
+                                st.saved_ebp = None;
+                            }
+                            Av::Other
+                        }
+                        Op::Store128(addr, val) => {
+                            if val.iter().any(|&v| vals[v as usize].stacky()) {
+                                reads_ret = true;
+                                max_arg = i32::MAX;
+                            }
+                            if vals[*addr as usize].stacky() {
+                                st.saved_ebp = None;
+                            }
+                            Av::Other
+                        }
+                        Op::X87(X87::StoreF64(addr)) => {
+                            if vals[*addr as usize].stacky() {
+                                st.saved_ebp = None;
+                            }
+                            Av::Other
+                        }
+                        Op::LoadSlot(_) | Op::StoreSlot(..) => {
+                            reads_ret = true;
+                            max_arg = i32::MAX;
+                            Av::Other
+                        }
+                        Op::Call(c) => {
+                            // Passing a stack-derived pointer in any non-ESP/non-EBP register
+                            // escapes `[entry_esp]` because the callee doesn't treat those
+                            // entry registers as stacky (H23). (EBP is tracked as stacky in
+                            // every callee via `Av::Entry(EBP, 0)`.)
+                            let reg_escapes = (0..8).any(|k| {
+                                k != ESP && k != EBP && vals[c.exit.state[k] as usize].stacky()
+                            });
+                            let esp = vals[c.exit.state[ESP] as usize];
+                            let callee = match vals[c.exit.pc as usize] {
+                                Av::Const(t) => prev.get(&t).copied(),
+                                _ => None,
+                            };
+                            if !reg_escapes
+                                && let (Av::Entry(r_sp, d), Some(csum)) = (esp, callee)
+                                && r_sp as usize == ESP
+                                && d <= 0
+                            {
+                                let reach = d.saturating_sub(4).saturating_add(csum.max_arg_read);
+                                if reach > 0 {
+                                    reads_ret = true;
+                                }
+                                if reach > 4 {
+                                    max_arg = max_arg.max(reach);
+                                }
+                                if st.saved_ebp.is_some_and(|se| reach > se || d > se) {
+                                    if st.saved_ebp.is_some_and(|se| reach > se) {
+                                        reads_ret = true;
+                                        max_arg = i32::MAX;
+                                    }
+                                    st.saved_ebp = None;
+                                }
+                                if let Some(to) = c.cont
+                                    && let Some(n) = csum.clean
+                                {
+                                    let mut regs = [Av::Other; 8];
+                                    regs[ESP] = Av::Entry(ESP as u8, d.wrapping_add(n));
+                                    regs[EBP] = if csum.keeps_ebp {
+                                        vals[c.exit.state[EBP] as usize]
+                                    } else {
+                                        Av::Stack
+                                    };
+                                    push_edge(
+                                        to as usize,
+                                        St {
+                                            regs,
+                                            saved_ebp: st.saved_ebp,
+                                        },
+                                        &mut states,
+                                        &mut todo,
+                                    );
+                                } else if c.cont.is_some() {
+                                    reads_ret = true;
+                                    max_arg = i32::MAX;
+                                }
+                            } else {
+                                reads_ret = true;
+                                max_arg = i32::MAX;
+                            }
+                            Av::Other
+                        }
+                        Op::Br(t) | Op::BrIf(_, t) => {
+                            match t {
+                                Target::Block(e) => {
+                                    let regs = std::array::from_fn(|k| vals[e.args[k] as usize]);
+                                    push_edge(
+                                        e.to as usize,
+                                        St {
+                                            regs,
+                                            saved_ebp: st.saved_ebp,
+                                        },
+                                        &mut states,
+                                        &mut todo,
+                                    );
+                                }
+                                Target::Out(x) => match x.kind {
+                                    EXIT_RET => {
+                                        let ret_escapes = (0..8).any(|k| {
+                                            if k == ESP {
+                                                false
+                                            } else if k == EBP {
+                                                let v = vals[x.state[EBP] as usize];
+                                                v != Av::Entry(EBP as u8, 0) && v.stacky()
+                                            } else {
+                                                vals[x.state[k] as usize].stacky()
+                                            }
+                                        });
+                                        if !ret_escapes
+                                            && let Av::Entry(r_sp, n) = vals[x.state[ESP] as usize]
+                                            && r_sp as usize == ESP
+                                            && n >= 4
+                                        {
+                                            let adj = n - 4;
+                                            clean = match clean {
+                                                None => Some(Some(adj)),
+                                                Some(Some(prev_n)) if prev_n == adj => {
+                                                    Some(Some(prev_n))
+                                                }
+                                                _ => Some(None),
+                                            };
+                                            if vals[x.state[EBP] as usize]
+                                                != Av::Entry(EBP as u8, 0)
+                                            {
+                                                keeps_ebp = false;
+                                            }
+                                        } else {
+                                            reads_ret = true;
+                                            max_arg = i32::MAX;
+                                        }
+                                    }
+                                    EXIT_JUMP | EXIT_NEXT => {
+                                        let tail_escapes = (0..8).any(|k| {
+                                            if k == ESP {
+                                                false
+                                            } else if k == EBP {
+                                                let v = vals[x.state[EBP] as usize];
+                                                v != Av::Entry(EBP as u8, 0) && v.stacky()
+                                            } else {
+                                                vals[x.state[k] as usize].stacky()
+                                            }
+                                        });
+                                        if !tail_escapes
+                                            && let Av::Const(t) = vals[x.pc as usize]
+                                            && vals[x.state[ESP] as usize]
+                                                == Av::Entry(ESP as u8, 0)
+                                            && let Some(&tsum) = prev.get(&t)
+                                        {
+                                            reads_ret |= tsum.reads_ret;
+                                            max_arg = max_arg.max(tsum.max_arg_read);
+                                            clean = match (clean, tsum.clean) {
+                                                (None, Some(n)) => Some(Some(n)),
+                                                (Some(Some(a)), Some(b)) if a == b => Some(Some(a)),
+                                                (c, None) if c.is_none() => None,
+                                                _ => Some(None),
+                                            };
+                                            if !tsum.keeps_ebp
+                                                || vals[x.state[EBP] as usize]
+                                                    != Av::Entry(EBP as u8, 0)
+                                            {
+                                                keeps_ebp = false;
+                                            }
+                                        } else {
+                                            reads_ret = true;
+                                            max_arg = i32::MAX;
+                                        }
+                                    }
+                                    _ => {
+                                        reads_ret = true;
+                                        max_arg = i32::MAX;
+                                    }
+                                },
+                            }
+                            Av::Other
+                        }
+                        _ => Av::Other,
+                    };
+                    vals.push(v);
+                }
+            }
+
+            let next = RSum {
+                reads_ret,
+                max_arg_read: max_arg,
+                clean: clean.flatten(),
+                keeps_ebp,
+            };
+            if next != prev[&pc] {
+                sums.insert(pc, if round == ROUNDS { UNSAFE } else { next });
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    sums.into_iter()
+        .filter_map(|(pc, s)| (!s.reads_ret).then_some(pc))
+        .collect()
+}
+
+/// Interprocedural dataflow proof identifying lowered `setjmp`-like functions and tail-call
+/// wrappers around them (design2-03-code-size §3 & §4b.2):
+///
+/// - A function is directly `setjmp`-like iff along some path from its primary entry it loads
+///   its own return address `[entry_esp]` (`Av::Entry(ESP, 0)`) and stores that value through
+///   a non-stack pointer (neither `Av::Entry(ESP, _)` nor `Av::Stack`). This detects linked-in
+///   `setjmp` / `_setjmp` / `_setjmp3` and custom inline-asm context savers while NOT firing on
+///   `__SEH_prolog`, `__EH_prolog`, or `_chkstk` (which only move `[entry_esp]` on the stack or
+///   return/jump through it).
+/// - Least fixed point: any function that tail-jumps (`EXIT_JUMP`/`EXIT_NEXT` with
+///   `esp == entry_esp`) to a proved `setjmp` function or an external `imports_setjmp` target is
+///   also in the set (handling user wrappers around `setjmp`).
+pub fn prove_setjmp<'a>(
+    regions: impl IntoIterator<Item = &'a Region>,
+    imports_setjmp: &dyn Fn(u32) -> bool,
+) -> BTreeSet<u32> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Av {
+        Const(u32),
+        Entry(u8, i32),
+        Stack,
+        Other,
+    }
+    impl Av {
+        fn join(self, other: Self) -> Self {
+            if self == other {
+                self
+            } else if self.stacky() && other.stacky() {
+                Av::Stack
+            } else {
+                Av::Other
+            }
+        }
+        fn stacky(self) -> bool {
+            matches!(self, Av::Entry(r, _) if r as usize == ESP || r as usize == 7)
+                || matches!(self, Av::Stack)
+        }
+    }
+    #[derive(Clone, PartialEq, Eq)]
+    struct St {
+        regs: [Av; 8],
+        taint: [bool; 8],
+        slots: BTreeMap<i32, bool>,
+    }
+
+    let regions: Vec<&Region> = regions.into_iter().collect();
+    let mut found: BTreeSet<u32> = BTreeSet::new();
+    let mut tail_edges: Vec<(u32, u32)> = Vec::new();
+
+    for &r in &regions {
+        if r.split {
+            continue;
+        }
+        let entry_b = start(r) as usize;
+        let mut states: Vec<Option<St>> = vec![None; r.blocks.len()];
+        states[entry_b] = Some(St {
+            regs: std::array::from_fn(|k| Av::Entry(k as u8, 0)),
+            taint: [false; 8],
+            slots: BTreeMap::new(),
+        });
+        let mut todo = vec![entry_b];
+        let mut stores_ret = false;
+
+        while let Some(bi) = todo.pop() {
+            let mut st = states[bi].clone().unwrap();
+            let ops = &r.blocks[bi].ops;
+            let mut vals: Vec<Av> = Vec::with_capacity(ops.len());
+            let mut tv: Vec<bool> = Vec::with_capacity(ops.len());
+
+            let push_edge =
+                |to: usize, next_st: St, states: &mut [Option<St>], todo: &mut Vec<usize>| {
+                    match &mut states[to] {
+                        None => {
+                            states[to] = Some(next_st);
+                            todo.push(to);
+                        }
+                        Some(old) => {
+                            let mut slots = old.slots.clone();
+                            for (&k, &v) in &next_st.slots {
+                                if v {
+                                    slots.insert(k, true);
+                                }
+                            }
+                            let joined = St {
+                                regs: std::array::from_fn(|k| old.regs[k].join(next_st.regs[k])),
+                                taint: std::array::from_fn(|k| old.taint[k] || next_st.taint[k]),
+                                slots,
+                            };
+                            if joined != *old {
+                                *old = joined;
+                                todo.push(to);
+                            }
+                        }
+                    }
+                };
+
+            for op in ops {
+                let (v, t) = match op {
+                    Op::Param(k) if (*k as usize) < 8 => {
+                        (st.regs[*k as usize], st.taint[*k as usize])
+                    }
+                    Op::Const(c) => (Av::Const(*c), false),
+                    Op::Bin(Bin::Add, a, b) => {
+                        let (va, vb) = (vals[*a as usize], vals[*b as usize]);
+                        let (ta, tb) = (tv[*a as usize], tv[*b as usize]);
+                        let v = match (va, vb) {
+                            (Av::Entry(reg, d), Av::Const(c))
+                            | (Av::Const(c), Av::Entry(reg, d)) => {
+                                Av::Entry(reg, d.wrapping_add(c as i32))
+                            }
+                            (Av::Const(x), Av::Const(y)) => Av::Const(x.wrapping_add(y)),
+                            (x, y) if x.stacky() || y.stacky() => Av::Stack,
+                            _ => Av::Other,
+                        };
+                        let t = (ta && matches!(vb, Av::Const(0)))
+                            || (tb && matches!(va, Av::Const(0)));
+                        (v, t)
+                    }
+                    Op::Bin(Bin::Sub, a, b) => {
+                        let (va, vb) = (vals[*a as usize], vals[*b as usize]);
+                        let ta = tv[*a as usize];
+                        let v = match (va, vb) {
+                            (Av::Entry(reg, d), Av::Const(c)) => {
+                                Av::Entry(reg, d.wrapping_sub(c as i32))
+                            }
+                            (Av::Const(x), Av::Const(y)) => Av::Const(x.wrapping_sub(y)),
+                            (x, _) if x.stacky() => Av::Stack,
+                            _ => Av::Other,
+                        };
+                        (v, ta && matches!(vb, Av::Const(0)))
+                    }
+                    Op::Bin(Bin::Or | Bin::Xor, a, b) => {
+                        let (va, vb) = (vals[*a as usize], vals[*b as usize]);
+                        let (ta, tb) = (tv[*a as usize], tv[*b as usize]);
+                        let t = (ta && matches!(vb, Av::Const(0)))
+                            || (tb && matches!(va, Av::Const(0)));
+                        (Av::Other, t)
+                    }
+                    Op::Bin(Bin::And, a, b) => {
+                        let (va, vb) = (vals[*a as usize], vals[*b as usize]);
+                        let (ta, tb) = (tv[*a as usize], tv[*b as usize]);
+                        let v = match (va, vb) {
+                            (x, y) if x.stacky() || y.stacky() => Av::Stack,
+                            _ => Av::Other,
+                        };
+                        let t = (ta && matches!(vb, Av::Const(u32::MAX)))
+                            || (tb && matches!(va, Av::Const(u32::MAX)));
+                        (v, t)
+                    }
+                    Op::Select(_, a, b) => (
+                        vals[*a as usize].join(vals[*b as usize]),
+                        tv[*a as usize] || tv[*b as usize],
+                    ),
+                    Op::Load { size, addr, .. } => {
+                        let a = vals[*addr as usize];
+                        let t = if *size == 4 {
+                            match a {
+                                Av::Entry(reg, 0) if reg as usize == ESP => true,
+                                Av::Entry(reg, d) if reg as usize == ESP => {
+                                    st.slots.get(&d).copied().unwrap_or(false)
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        };
+                        (Av::Other, t)
+                    }
+                    Op::Store { size, addr, val } => {
+                        let a = vals[*addr as usize];
+                        let vt = tv[*val as usize];
+                        if vt {
+                            if let Av::Entry(reg, d) = a
+                                && reg as usize == ESP
+                                && *size == 4
+                            {
+                                st.slots.insert(d, true);
+                            } else if !a.stacky() {
+                                stores_ret = true;
+                            }
+                        } else if let Av::Entry(reg, d) = a
+                            && reg as usize == ESP
+                        {
+                            st.slots.remove(&d);
+                        }
+                        (Av::Other, false)
+                    }
+                    Op::Store64(addr, [lo, hi]) => {
+                        let a = vals[*addr as usize];
+                        if (tv[*lo as usize] || tv[*hi as usize]) && !a.stacky() {
+                            stores_ret = true;
+                        }
+                        (Av::Other, false)
+                    }
+                    Op::Br(target) | Op::BrIf(_, target) => {
+                        match target {
+                            Target::Block(e) => {
+                                let next_st = St {
+                                    regs: std::array::from_fn(|k| vals[e.args[k] as usize]),
+                                    taint: std::array::from_fn(|k| tv[e.args[k] as usize]),
+                                    slots: st.slots.clone(),
+                                };
+                                push_edge(e.to as usize, next_st, &mut states, &mut todo);
+                            }
+                            Target::Out(x) => {
+                                if matches!(x.kind, EXIT_JUMP | EXIT_NEXT)
+                                    && let Av::Const(t) = vals[x.pc as usize]
+                                    && vals[x.state[ESP] as usize] == Av::Entry(ESP as u8, 0)
+                                {
+                                    tail_edges.push((r.pc, t));
+                                }
+                            }
+                        }
+                        (Av::Other, false)
+                    }
+                    _ => (Av::Other, false),
+                };
+                vals.push(v);
+                tv.push(t);
+            }
+        }
+        if stores_ret {
+            found.insert(r.pc);
+        }
+    }
+
+    // Least fixed point: any function that tail-jumps at entry ESP to a setjmp import or a
+    // proved setjmp function is itself a setjmp wrapper.
+    loop {
+        let mut added = false;
+        for &(from, to) in &tail_edges {
+            if !found.contains(&from) && (found.contains(&to) || imports_setjmp(to)) {
+                found.insert(from);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    found
+}
+
+/// Detect lowered functions that may switch guest stacks before returning (e.g. hand-written
+/// coroutines/fibers executing `mov esp, [waits]; ret` or `xchg esp, reg; ret`).
+///
+/// A function is flagged when it has an `EXIT_RET` whose final `ESP` is neither derived from
+/// `entry_esp` nor from `entry_ebp` (ignoring normal dynamic `alloca` frames that restore `ESP`
+/// from `EBP` before `ret`). Return addresses of calls to these functions stay enterable in `K`.
+pub fn prove_stack_switch<'a>(
+    regions: impl IntoIterator<Item = &'a Region>,
+) -> std::collections::BTreeSet<u32> {
+    let mut switched = BTreeSet::new();
+    for r in regions {
+        if r.split || r.blocks.is_empty() {
+            continue;
+        }
+        let n = r.blocks.len();
+        // Abstract value: true = derived from entry ESP or entry EBP (stacky), false = foreign.
+        let mut states: Vec<Option<[bool; 8]>> = vec![None; n];
+        let mut entry = [false; 8];
+        entry[ESP] = true;
+        entry[7] = true; // EBP
+        states[0] = Some(entry);
+        let mut todo = vec![0usize];
+        let mut is_switch = false;
+        while let Some(bi) = todo.pop() {
+            let Some(st) = states[bi] else { continue };
+            let ops = &r.blocks[bi].ops;
+            let mut stacky = vec![false; ops.len()];
+            let mut div_bad: Option<V> = None;
+            for (vi, op) in ops.iter().enumerate() {
+                let s = match op {
+                    Op::Param(k) if (*k as usize) < 8 => st[*k as usize],
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::And, a, b) => {
+                        stacky[*a as usize] || stacky[*b as usize]
+                    }
+                    Op::DivError { bad, .. } => {
+                        div_bad = Some(*bad);
+                        false
+                    }
+                    Op::Select(c, a, b) => {
+                        // `after_divide_error` rebuilds each GPR right after `Op::DivError` as
+                        // `rt = LoadState(param_off(k)); Select(bad, rt, cur)`. Follow `cur` so
+                        // functions containing `div`/`idiv` are not falsely marked as stack
+                        // switchers: a handler that unwinds exits via `EXIT_UNWIND` (never
+                        // `EXIT_RET`), and one that repairs and continues returns to the caller's
+                        // return address (with any `at` retry stepping through the interpreter).
+                        if div_bad == Some(*c)
+                            && *a as usize + 1 == vi
+                            && matches!(
+                                ops.get(*a as usize),
+                                Some(Op::LoadState(off)) if *off < 4 * 8 && *off % 4 == 0
+                            )
+                        {
+                            stacky[*b as usize]
+                        } else {
+                            stacky[*a as usize] && stacky[*b as usize]
+                        }
+                    }
+                    Op::Call(c) => {
+                        if let Some(to) = c.cont {
+                            let mut next = [false; 8];
+                            next[ESP] = stacky[c.exit.state[ESP] as usize];
+                            next[7] = stacky[c.exit.state[7] as usize];
+                            let to = to as usize;
+                            match &mut states[to] {
+                                None => {
+                                    states[to] = Some(next);
+                                    todo.push(to);
+                                }
+                                Some(old) => {
+                                    let joined = std::array::from_fn(|k| old[k] && next[k]);
+                                    if joined != *old {
+                                        *old = joined;
+                                        todo.push(to);
+                                    }
+                                }
+                            }
+                        }
+                        false
+                    }
+                    Op::Br(t) | Op::BrIf(_, t) => {
+                        match t {
+                            Target::Block(e) => {
+                                let next = std::array::from_fn(|k| stacky[e.args[k] as usize]);
+                                let to = e.to as usize;
+                                match &mut states[to] {
+                                    None => {
+                                        states[to] = Some(next);
+                                        todo.push(to);
+                                    }
+                                    Some(old) => {
+                                        let joined = std::array::from_fn(|k| old[k] && next[k]);
+                                        if joined != *old {
+                                            *old = joined;
+                                            todo.push(to);
+                                        }
+                                    }
+                                }
+                            }
+                            Target::Out(x) if x.kind == EXIT_RET => {
+                                if !stacky[x.state[ESP] as usize] {
+                                    is_switch = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                        false
+                    }
+                    _ => false,
+                };
+                stacky[vi] = s;
+            }
+            if is_switch {
+                break;
+            }
+        }
+        if is_switch {
+            switched.insert(r.pc);
+        }
+    }
+    switched
+}
+
+/// Fast single-region stack cleanup (`ret n` bytes past the return address) for a non-split,
+/// non-hooked call-free region whose reachable `EXIT_RET`s all agree on an exact `ESP = entry + d`
+/// with `d >= 4`, with no unknown jumps/traps/gaps/guards. Fallback for `intra_frame_ret_blocks_with`
+/// when module-wide `BodyFacts::ret_pop` is not populated (H281).
+pub fn direct_ret_pop(r: &Region) -> Option<i32> {
+    if r.split || r.hooked || r.blocks.is_empty() {
+        return None;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Esp {
+        Exact(i32),
+        Unknown,
+    }
+    let n = r.blocks.len();
+    let mut states: Vec<Option<[Esp; 8]>> = vec![None; n];
+    let s = start(r) as usize;
+    let mut entry = [Esp::Unknown; 8];
+    entry[ESP] = Esp::Exact(0);
+    states[s] = Some(entry);
+    let mut todo = vec![s];
+    let mut pop: Option<i32> = None;
+    while let Some(bi) = todo.pop() {
+        let Some(st) = states[bi] else { continue };
+        let ops = &r.blocks[bi].ops;
+        let mut vals = vec![Esp::Unknown; ops.len()];
+        let mut consts: Vec<Option<u32>> = vec![None; ops.len()];
+        for (vi, op) in ops.iter().enumerate() {
+            let v = match *op {
+                Op::Param(k) if (k as usize) < 8 => st[k as usize],
+                Op::Const(c) => {
+                    consts[vi] = Some(c);
+                    Esp::Unknown
+                }
+                Op::Bin(Bin::Add, a, b) => match (
+                    vals[a as usize],
+                    consts[b as usize],
+                    vals[b as usize],
+                    consts[a as usize],
+                ) {
+                    (Esp::Exact(d), Some(c), _, _) | (_, _, Esp::Exact(d), Some(c)) => {
+                        Esp::Exact(d.wrapping_add(c as i32))
+                    }
+                    _ => Esp::Unknown,
+                },
+                Op::Bin(Bin::Sub, a, b) => match (vals[a as usize], consts[b as usize]) {
+                    (Esp::Exact(d), Some(c)) => Esp::Exact(d.wrapping_sub(c as i32)),
+                    _ => Esp::Unknown,
+                },
+                Op::Select(_, a, b) => {
+                    let is_gpr_reload = |v: V| matches!(ops[v as usize], Op::LoadState(off) if off < 32 && off % 4 == 0);
+                    if is_gpr_reload(a) {
+                        vals[b as usize]
+                    } else if is_gpr_reload(b) {
+                        vals[a as usize]
+                    } else if vals[a as usize] == vals[b as usize] {
+                        vals[a as usize]
+                    } else {
+                        Esp::Unknown
+                    }
+                }
+                Op::Call(_) => return None,
+                Op::Br(ref t) | Op::BrIf(_, ref t) => {
+                    match t {
+                        Target::Block(e) => {
+                            let next = std::array::from_fn(|k| vals[e.args[k] as usize]);
+                            let to = e.to as usize;
+                            match &mut states[to] {
+                                None => {
+                                    states[to] = Some(next);
+                                    todo.push(to);
+                                }
+                                Some(old) => {
+                                    let joined = std::array::from_fn(|k| {
+                                        if old[k] == next[k] {
+                                            old[k]
+                                        } else {
+                                            Esp::Unknown
+                                        }
+                                    });
+                                    if joined != *old {
+                                        *old = joined;
+                                        todo.push(to);
+                                    }
+                                }
+                            }
+                        }
+                        Target::Out(x) if x.kind == EXIT_RET => {
+                            let Esp::Exact(d) = vals[x.state[ESP] as usize] else {
+                                return None;
+                            };
+                            if d < 4 {
+                                return None;
+                            }
+                            let p = d - 4;
+                            if pop.is_some_and(|prev| prev != p) {
+                                return None;
+                            }
+                            pop = Some(p);
+                        }
+                        Target::Out(x) if matches!(x.kind, EXIT_UNWIND | EXIT_ENTRY) => {}
+                        Target::Out(_) => return None,
+                    }
+                    Esp::Unknown
+                }
+                _ => Esp::Unknown,
+            };
+            vals[vi] = v;
+        }
+    }
+    pop
+}
+
+/// Per-block check for non-split regions: whether a block has an `EXIT_RET` whose final `ESP` is
+/// statically bounded at `<= entry_esp` (`Esp(d)` with `d <= 0` or `Range(lo, hi)` with `lo <= 0`),
+/// indicating an intra-frame `push target; ...; ret` while `[entry_esp]` is still live on the stack.
+/// Excludes normal epilogues (`ESP > entry_esp`), coroutine stack switches (`Foreign`), unknown
+/// stdcall post-call stacks (`AtLeast`), and dynamic stack allocations (`Stack`).
+pub fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
+    intra_frame_ret_blocks_with(r, &|_| None)
+}
+
+/// `intra_frame_ret_blocks`, using `callee_pop(target)` (bytes popped past the return address by a
+/// known direct callee, H281) to preserve exact `ESP` across direct calls instead of degrading to
+/// `AtLeast`.
+///
+/// Scope note (H323, H366): intentionally skips flat DOS (`by_pc` / facts absent), pointer and
+/// import calls (unknown cleanup), and dynamic frames for the inline `@tcir_ret_jump` /
+/// `@tcir_ret_dispatch` fast path; control flow falls back to the runtime dispatcher. For flags,
+/// `front.rs` keeps flags live where ESP is known or tracked after a call (`AfterCall`) and the
+/// return slot was written or pushed below entry, spilling `S_FLAGS` on the cold mismatch path in
+/// `leave_checked_ret` / portable `exit` (unknown-ESP `ret`s drop flags and are counted/warned).
+pub fn intra_frame_ret_blocks_with(
+    r: &Region,
+    callee_pop: &dyn Fn(u32) -> Option<i32>,
+) -> Vec<bool> {
+    let n = r.blocks.len();
+    let mut out = vec![false; n];
+    if r.split
+        || n == 0
+        || !r.blocks.iter().any(|b| {
+            b.ops
+                .iter()
+                .any(|op| matches!(op, Op::Store { .. } | Op::Store64(..) | Op::Store128(..)))
+        })
+    {
+        return out;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Av {
+        Esp(i32),
+        Range(i32, i32),
+        AtLeast(i32),
+        Ebp(i32),
+        Stack,
+        Foreign,
+    }
+    impl Av {
+        fn stacky(self) -> bool {
+            !matches!(self, Av::Foreign)
+        }
+        /// Monotone join into `self` with bounded lattice height (`Esp -> Range -> AtLeast/Stack`)
+        /// so loops that adjust `ESP` always converge in O(1) steps per block.
+        fn join_into(self, other: Av) -> Av {
+            use Av::*;
+            if self == other {
+                return self;
+            }
+            match (self, other) {
+                (Esp(a), Esp(b)) => Range(a.min(b), a.max(b)),
+                (Esp(a), Range(lo, hi)) => Range(lo.min(a), hi.max(a)),
+                (Range(lo, hi), Esp(a)) => {
+                    if a >= lo && a <= hi {
+                        Range(lo, hi)
+                    } else if a < lo {
+                        Stack
+                    } else {
+                        AtLeast(lo)
+                    }
+                }
+                (Range(l1, h1), Range(l2, h2)) => {
+                    if l2 >= l1 && h2 <= h1 {
+                        Range(l1, h1)
+                    } else if l2 < l1 {
+                        Stack
+                    } else {
+                        AtLeast(l1)
+                    }
+                }
+                (Esp(a) | Range(a, _), AtLeast(b)) => AtLeast(a.min(b)),
+                (AtLeast(a), Esp(b) | Range(b, _) | AtLeast(b)) => {
+                    if b >= a {
+                        AtLeast(a)
+                    } else {
+                        Stack
+                    }
+                }
+                (a, b) if a.stacky() || b.stacky() => Stack,
+                _ => Foreign,
+            }
+        }
+        fn may_be_intra(self) -> bool {
+            match self {
+                Av::Esp(d) => d <= 0,
+                Av::Range(lo, _) => lo <= 0,
+                Av::AtLeast(_) | Av::Ebp(_) | Av::Stack | Av::Foreign => false,
+            }
+        }
+    }
+
+    let mut states: Vec<Option<[Av; 8]>> = vec![None; n];
+    let s = start(r) as usize;
+    let mut entry = [Av::Foreign; 8];
+    entry[ESP] = Av::Esp(0);
+    entry[7] = Av::Ebp(0);
+    states[s] = Some(entry);
+    let mut todo = vec![s];
+    while let Some(bi) = todo.pop() {
+        let Some(st) = states[bi] else { continue };
+        let ops = &r.blocks[bi].ops;
+        let mut vals = vec![Av::Foreign; ops.len()];
+        let mut consts: Vec<Option<u32>> = vec![None; ops.len()];
+        let mut div_bad: Option<V> = None;
+        for (vi, op) in ops.iter().enumerate() {
+            let v = match *op {
+                Op::Param(k) if (k as usize) < 8 => st[k as usize],
+                Op::Const(c) => {
+                    consts[vi] = Some(c);
+                    Av::Foreign
+                }
+                Op::Bin(Bin::Add, a, b) => {
+                    let (va, vb) = (vals[a as usize], vals[b as usize]);
+                    match (va, consts[b as usize], vb, consts[a as usize]) {
+                        (Av::Esp(d), Some(c), _, _) | (_, _, Av::Esp(d), Some(c)) => {
+                            Av::Esp(d.wrapping_add(c as i32))
+                        }
+                        (Av::Range(lo, hi), Some(c), _, _) | (_, _, Av::Range(lo, hi), Some(c)) => {
+                            Av::Range(lo.saturating_add(c as i32), hi.saturating_add(c as i32))
+                        }
+                        (Av::AtLeast(d), Some(c), _, _) | (_, _, Av::AtLeast(d), Some(c)) => {
+                            Av::AtLeast(d.saturating_add(c as i32))
+                        }
+                        (Av::Ebp(d), Some(c), _, _) | (_, _, Av::Ebp(d), Some(c)) => {
+                            Av::Ebp(d.wrapping_add(c as i32))
+                        }
+                        _ if va.stacky() || vb.stacky() => Av::Stack,
+                        _ => Av::Foreign,
+                    }
+                }
+                Op::Bin(Bin::Sub, a, b) => {
+                    let (va, vb) = (vals[a as usize], vals[b as usize]);
+                    match (va, consts[b as usize]) {
+                        (Av::Esp(d), Some(c)) => Av::Esp(d.wrapping_sub(c as i32)),
+                        (Av::Range(lo, hi), Some(c)) => {
+                            Av::Range(lo.saturating_sub(c as i32), hi.saturating_sub(c as i32))
+                        }
+                        (Av::AtLeast(d), Some(c)) => Av::AtLeast(d.saturating_sub(c as i32)),
+                        (Av::Ebp(d), Some(c)) => Av::Ebp(d.wrapping_sub(c as i32)),
+                        _ if va.stacky() || vb.stacky() => Av::Stack,
+                        _ => Av::Foreign,
+                    }
+                }
+                Op::Bin(Bin::And, a, b) => {
+                    if vals[a as usize].stacky() || vals[b as usize].stacky() {
+                        Av::Stack
+                    } else {
+                        Av::Foreign
+                    }
+                }
+                Op::DivError { bad, .. } => {
+                    div_bad = Some(bad);
+                    Av::Foreign
+                }
+                Op::Select(c, a, b) => {
+                    // front.rs's `after_divide_error` reloads each register right in front of its
+                    // `Select(bad, LoadState(param_off(k)), cur)`; the way on after a divide error
+                    // moves none of them, so `cur`'s offset stays known.
+                    let reload = |v: V| matches!(ops[v as usize], Op::LoadState(off) if off < 32 && off % 4 == 0);
+                    if div_bad == Some(c) && a as usize + 1 == vi && reload(a) {
+                        vals[b as usize]
+                    } else {
+                        vals[a as usize].join_into(vals[b as usize])
+                    }
+                }
+                Op::Call(ref c) => {
+                    if let Some(to) = c.cont {
+                        let mut next = [Av::Foreign; 8];
+                        // `c.exit.state[ESP]` is pre-call ESP (before `call` pushes the return
+                        // address); when the callee's stack cleanup (`ret n`) is statically known
+                        // (H281), keep exact `Esp(d + n)` / `Range(lo + n, hi + n)`. Otherwise
+                        // fall back to `AtLeast(d)` so unknown stdcall callees never cause false
+                        // positives (H275).
+                        let pop = c
+                            .stack_adj
+                            .map(|n| n as i32)
+                            .or_else(|| consts[c.exit.pc as usize].and_then(callee_pop));
+                        next[ESP] = match (vals[c.exit.state[ESP] as usize], pop) {
+                            (Av::Esp(d), Some(p)) => Av::Esp(d.wrapping_add(p)),
+                            (Av::Range(lo, hi), Some(p)) => {
+                                Av::Range(lo.saturating_add(p), hi.saturating_add(p))
+                            }
+                            (Av::Esp(d) | Av::Range(d, _) | Av::AtLeast(d), _) => Av::AtLeast(d),
+                            (Av::Ebp(_) | Av::Stack, _) => Av::Stack,
+                            (Av::Foreign, _) => Av::Foreign,
+                        };
+                        // H277: preserve all x86-32 ABI callee-saved GPRs:
+                        // ebx (3), esi (4), edi (5), ebp (7).
+                        for k in [3, 4, 5, 7] {
+                            next[k] = vals[c.exit.state[k] as usize];
+                        }
+                        let to = to as usize;
+                        match &mut states[to] {
+                            None => {
+                                states[to] = Some(next);
+                                todo.push(to);
+                            }
+                            Some(old) => {
+                                let joined = std::array::from_fn(|k| old[k].join_into(next[k]));
+                                if joined != *old {
+                                    *old = joined;
+                                    todo.push(to);
+                                }
+                            }
+                        }
+                    }
+                    Av::Foreign
+                }
+                Op::Br(ref t) | Op::BrIf(_, ref t) => {
+                    match t {
+                        Target::Block(e) => {
+                            let next = std::array::from_fn(|k| vals[e.args[k] as usize]);
+                            let to = e.to as usize;
+                            match &mut states[to] {
+                                None => {
+                                    states[to] = Some(next);
+                                    todo.push(to);
+                                }
+                                Some(old) => {
+                                    let joined = std::array::from_fn(|k| old[k].join_into(next[k]));
+                                    if joined != *old {
+                                        *old = joined;
+                                        todo.push(to);
+                                    }
+                                }
+                            }
+                        }
+                        Target::Out(x) if x.kind == EXIT_RET => {
+                            if vals[x.state[ESP] as usize].may_be_intra() {
+                                out[bi] = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    Av::Foreign
+                }
+                _ => Av::Foreign,
+            };
+            vals[vi] = v;
+        }
+    }
+    out
+}
+
+/// Compute the inter-procedural call / tail-jump / predicted-call cycle cut set over `regions`:
+/// every DFS backedge target in the direct call + tail-jump + predicted-call graph is placed in
+/// the returned set, guaranteeing that deleting the cut nodes leaves a strictly acyclic DAG.
+pub fn compute_cycle_cuts<'a>(
+    regions: impl IntoIterator<Item = &'a Region>,
+    predicted: Option<&HashMap<u32, Vec<u32>>>,
+) -> BTreeSet<u32> {
+    let mut by_pc: BTreeMap<u32, &Region> = BTreeMap::new();
+    let mut entry_owner: HashMap<u32, u32> = HashMap::new();
+    for r in regions {
+        by_pc.insert(r.pc, r);
+        entry_owner.insert(r.pc, r.pc);
+        for &(pc, _) in &r.entries {
+            entry_owner.insert(pc, r.pc);
+        }
+    }
+    let mut edges: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    let mut mid_targets: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for (&pc, &r) in &by_pc {
+        let out = edges.entry(pc).or_default();
+        for b in &r.blocks {
+            for op in &b.ops {
+                match op {
+                    Op::Call(c) => {
+                        if let Some(Op::Const(t)) = b.ops.get(c.exit.pc as usize) {
+                            if let Some(&o) = entry_owner.get(t) {
+                                out.insert(o);
+                                if *t != o {
+                                    mid_targets.entry(o).or_default().insert(*t);
+                                }
+                            }
+                        } else if let Some(targets) = predicted.and_then(|m| m.get(&c.exit.at)) {
+                            for t in targets {
+                                if let Some(&o) = entry_owner.get(t) {
+                                    out.insert(o);
+                                    if *t != o {
+                                        mid_targets.entry(o).or_default().insert(*t);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Op::Br(Target::Out(x)) | Op::BrIf(_, Target::Out(x))
+                        if matches!(x.kind, EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK) =>
+                    {
+                        if let Some(Op::Const(t)) = b.ops.get(x.pc as usize)
+                            && let Some(&o) = entry_owner.get(t)
+                        {
+                            out.insert(o);
+                            if *t != o {
+                                mid_targets.entry(o).or_default().insert(*t);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    // Iterative 3-color DFS (0 = unvisited, 1 = on stack, 2 = done) in deterministic PC order.
+    let mut color: HashMap<u32, u8> = HashMap::with_capacity(by_pc.len());
+    let mut cuts: BTreeSet<u32> = BTreeSet::new();
+    let mut stack: Vec<(u32, Vec<u32>, usize)> = Vec::new();
+    for &start_pc in by_pc.keys() {
+        if color.get(&start_pc).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        color.insert(start_pc, 1);
+        let succs: Vec<u32> = edges
+            .get(&start_pc)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        stack.push((start_pc, succs, 0));
+        while let Some((u, succs, idx)) = stack.last_mut() {
+            if *idx < succs.len() {
+                let v = succs[*idx];
+                *idx += 1;
+                match color.get(&v).copied().unwrap_or(0) {
+                    1 => {
+                        cuts.insert(v);
+                    }
+                    0 => {
+                        color.insert(v, 1);
+                        let vs: Vec<u32> = edges
+                            .get(&v)
+                            .map(|s| s.iter().copied().collect())
+                            .unwrap_or_default();
+                        stack.push((v, vs, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                color.insert(*u, 2);
+                stack.pop();
+            }
+        }
+    }
+    assert!(is_acyclic(&edges, &cuts), "call-graph cycle cut failed");
+    // Include any explicit middle entry PCs targeted by direct calls/tail-jumps into a cut owner.
+    let extra: Vec<u32> = cuts
+        .iter()
+        .filter_map(|o| mid_targets.get(o))
+        .flatten()
+        .copied()
+        .collect();
+    cuts.extend(extra);
+    cuts
+}
+
+fn is_acyclic(edges: &BTreeMap<u32, BTreeSet<u32>>, cuts: &BTreeSet<u32>) -> bool {
+    let mut color: HashMap<u32, u8> = HashMap::new();
+    let mut stack: Vec<(u32, Vec<u32>, usize)> = Vec::new();
+    for &node in edges.keys() {
+        if cuts.contains(&node) || color.get(&node).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        color.insert(node, 1);
+        let succs: Vec<u32> = edges[&node]
+            .iter()
+            .copied()
+            .filter(|v| !cuts.contains(v))
+            .collect();
+        stack.push((node, succs, 0));
+        while let Some((u, succs, idx)) = stack.last_mut() {
+            if *idx < succs.len() {
+                let v = succs[*idx];
+                *idx += 1;
+                match color.get(&v).copied().unwrap_or(0) {
+                    1 => return false,
+                    0 => {
+                        color.insert(v, 1);
+                        let vs: Vec<u32> = edges
+                            .get(&v)
+                            .map(|s| s.iter().copied().filter(|w| !cuts.contains(w)).collect())
+                            .unwrap_or_default();
+                        stack.push((v, vs, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                color.insert(*u, 2);
+                stack.pop();
+            }
+        }
+    }
+    true
+}
+
+/// Which blocks of `r` get a compact per-thread attention poll in native unchecked bodies:
+/// - empty on depth-checked rows (wasm32, `X86_64_CHECKED`) and flat DOS;
+/// - entry block if `r.pc` is in the inter-procedural cycle-cut set (`compute_cycle_cuts`);
+/// - intra-procedural DFS backedge targets whose loop contains a call, `Op::Spin`, `Op::Barrier`,
+///   no exit, or a read-only loop-invariant memory load (spin wait `while (t == g_t);`);
+/// - any block containing `Op::Spin(_)` or `Op::Barrier`.
+pub(super) fn poll_blocks(
+    r: &Region,
+    by_pc: Option<&HashMap<u32, &Region>>,
+    facts: Option<&BodyFacts>,
+    predicted: Option<&HashMap<u32, Vec<u32>>>,
+    iat_calls: Option<&HashMap<u32, (u32, u32)>>,
+    row: &Row,
+    mid: bool,
+) -> BTreeSet<usize> {
+    let mut polled = BTreeSet::new();
+    if row.depth_checked || r.dos {
+        return polled;
+    }
+    let cuts: std::borrow::Cow<'_, BTreeSet<u32>> =
+        if let Some(cuts) = facts.and_then(|f| f.poll_entries.as_ref()) {
+            std::borrow::Cow::Borrowed(cuts)
+        } else if let Some(by_pc) = by_pc {
+            std::borrow::Cow::Owned(compute_cycle_cuts(by_pc.values().copied(), predicted))
+        } else {
+            std::borrow::Cow::Owned(compute_cycle_cuts(std::iter::once(r), predicted))
+        };
+    let cut_entry = cuts.contains(&r.pc);
+    let n = r.blocks.len();
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut block_has_runtime_or_cut_call = vec![false; n];
+    for (bi, b) in r.blocks.iter().enumerate() {
+        for op in &b.ops {
+            match op {
+                Op::Spin(_) | Op::Barrier => {
+                    polled.insert(bi);
+                }
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                    let to = e.to as usize;
+                    if !succs[bi].contains(&to) {
+                        succs[bi].push(to);
+                        preds[to].push(bi);
+                    }
+                }
+                Op::Call(c) => {
+                    if let Some(to) = c.cont.map(|b| b as usize)
+                        && !succs[bi].contains(&to)
+                    {
+                        succs[bi].push(to);
+                        preds[to].push(bi);
+                    }
+                    // A call that crosses a runtime transition (`tcir_call`, which polls
+                    // `ctx.attention`) or enters a cycle-cut target already covers this block.
+                    let covered_call = match b.ops.get(c.exit.pc as usize) {
+                        Some(Op::Const(t)) => {
+                            let lowered = by_pc.is_some_and(|m| m.contains_key(t));
+                            !lowered || cuts.contains(t)
+                        }
+                        _ => {
+                            // Indirect call: on x86_64/arm64 unpredicted sites route through
+                            // `@tr_via`, which can invoke cached non-cut primary IR bodies
+                            // directly without entering `tcir_call`. Verified IAT sites route
+                            // through `@tr_via_iat` -> `@tcir_builtin`, which polls attention.
+                            match predicted.and_then(|m| m.get(&c.exit.at)) {
+                                Some(ts) => ts.iter().all(|t| cuts.contains(t)),
+                                None => {
+                                    !row.native_shared_entry()
+                                        || iat_calls.is_some_and(|m| m.contains_key(&c.exit.at))
+                                }
+                            }
+                        }
+                    };
+                    if covered_call {
+                        block_has_runtime_or_cut_call[bi] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if cut_entry && (!mid || !row.mid_apart) {
+        polled.insert(start(r) as usize);
+    }
+    if mid {
+        for &(pc, b) in &r.entries {
+            if pc != r.pc && cuts.contains(&pc) {
+                polled.insert(b as usize);
+            }
+        }
+    }
+    // DFS from entry blocks to find all intra-procedural backedges (u -> h), covering both
+    // reducible and irreducible loops.
+    let mut color = vec![0u8; n];
+    let mut backedges: Vec<(usize, usize)> = Vec::new();
+    let mut roots: Vec<usize> = vec![start(r) as usize];
+    for &(_, b) in &r.entries {
+        if !roots.contains(&(b as usize)) {
+            roots.push(b as usize);
+        }
+    }
+    for root in roots {
+        if root >= n || color[root] != 0 {
+            continue;
+        }
+        color[root] = 1;
+        let mut stack = vec![(root, 0usize)];
+        while let Some((u, idx)) = stack.last_mut() {
+            let u = *u;
+            if *idx < succs[u].len() {
+                let v = succs[u][*idx];
+                *idx += 1;
+                match color[v] {
+                    1 => backedges.push((u, v)),
+                    0 => {
+                        color[v] = 1;
+                        stack.push((v, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                color[u] = 2;
+                stack.pop();
+            }
+        }
+    }
+    // Collect loop bodies and process inner (smaller) loops before outer loops so an outer loop
+    // whose every trip crosses an inner loop's poll is elided.
+    let mut loops: Vec<(usize, usize, usize, Vec<bool>)> = Vec::new();
+    for (latch, head) in backedges {
+        let mut from_head = vec![false; n];
+        let mut q = vec![head];
+        from_head[head] = true;
+        while let Some(b) = q.pop() {
+            for &s in &succs[b] {
+                if !from_head[s] {
+                    from_head[s] = true;
+                    q.push(s);
+                }
+            }
+        }
+        let mut body = vec![false; n];
+        body[head] = true;
+        if !body[latch] && from_head[latch] {
+            body[latch] = true;
+            let mut rq = vec![latch];
+            while let Some(b) = rq.pop() {
+                for &p in &preds[b] {
+                    if from_head[p] && !body[p] {
+                        body[p] = true;
+                        rq.push(p);
+                    }
+                }
+            }
+        }
+        let size = body.iter().filter(|&&x| x).count();
+        loops.push((size, latch, head, body));
+    }
+    loops.sort_by_key(|&(size, latch, head, _)| (size, head, latch));
+    for (_, latch, head, body) in loops {
+        if polled.contains(&head) {
+            continue;
+        }
+        let mut has_call = false;
+        let mut has_store = false;
+        let mut has_exit = false;
+        let mut invariant_load = false;
+        let mut modified_params = 0u32;
+        for (bi, &in_body) in body.iter().enumerate() {
+            if !in_body {
+                continue;
+            }
+            for op in &r.blocks[bi].ops {
+                match op {
+                    Op::Call(_) => has_call = true,
+                    Op::Store { .. }
+                    | Op::Store64(..)
+                    | Op::Store128(..)
+                    | Op::RepStr { .. }
+                    | Op::Swap { .. }
+                    | Op::Locked { .. }
+                    | Op::CmpXchg { .. }
+                    | Op::CmpXchg8 { .. }
+                    | Op::MaskMov { .. } => has_store = true,
+                    Op::Br(Target::Out(_)) | Op::BrIf(_, Target::Out(_)) => has_exit = true,
+                    Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                        if !body[e.to as usize] {
+                            has_exit = true;
+                        } else {
+                            for (k, &arg) in e.args.iter().enumerate().take(8) {
+                                if !matches!(
+                                    r.blocks[bi].ops.get(arg as usize),
+                                    Some(Op::Param(p)) if *p as usize == k
+                                ) {
+                                    modified_params |= 1 << k;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !has_store {
+            let is_inv = |ops: &[Op], v: V| -> bool {
+                let mut cur = v;
+                for _ in 0..4 {
+                    match ops.get(cur as usize) {
+                        Some(Op::Const(_)) => return true,
+                        Some(Op::Param(k)) if (*k as usize) < 8 => {
+                            return modified_params & (1 << *k) == 0;
+                        }
+                        Some(Op::Bin(Bin::Add | Bin::Sub, a, b)) => {
+                            if matches!(ops.get(*b as usize), Some(Op::Const(_))) {
+                                cur = *a;
+                            } else if matches!(ops.get(*a as usize), Some(Op::Const(_))) {
+                                cur = *b;
+                            } else {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                false
+            };
+            for (bi, &in_body) in body.iter().enumerate() {
+                if !in_body {
+                    continue;
+                }
+                let ops = &r.blocks[bi].ops;
+                if ops
+                    .iter()
+                    .any(|op| matches!(op, Op::Load { addr, .. } if is_inv(ops, *addr)))
+                {
+                    invariant_load = true;
+                    break;
+                }
+            }
+        }
+        if has_call || !has_exit || (!has_store && invariant_load) {
+            // Elide if every trip from `head` to `latch` inside `body` already crosses a
+            // polled block, a runtime call (`tcir_call`), or a cycle-cut callee.
+            let covered = |b: usize| polled.contains(&b) || block_has_runtime_or_cut_call[b];
+            let mut seen = vec![false; n];
+            let mut uncovered_trip = false;
+            if !covered(head) {
+                seen[head] = true;
+                let mut wq = vec![head];
+                while let Some(b) = wq.pop() {
+                    if b == latch {
+                        uncovered_trip = true;
+                        break;
+                    }
+                    for &s in &succs[b] {
+                        if body[s] && !seen[s] && !covered(s) {
+                            seen[s] = true;
+                            wq.push(s);
+                        }
+                    }
+                }
+            }
+            if uncovered_trip {
+                polled.insert(head);
+            }
+        }
+    }
+    polled
 }
 
 /// Which blocks can be reached from those in `from`.

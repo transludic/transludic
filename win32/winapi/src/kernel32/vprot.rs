@@ -31,10 +31,14 @@ struct Region {
 /// Reservations by base address.
 static REGIONS: Mutex<BTreeMap<u32, Region>> = Mutex::new(BTreeMap::new());
 
-fn regions() -> std::sync::MutexGuard<'static, BTreeMap<u32, Region>> {
-    REGIONS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn regions() -> crate::gil::lock_audit::RankedMutexGuard<BTreeMap<u32, Region>> {
+    let audit = crate::gil::lock_audit::push(crate::gil::lock_audit::VPROT, "kernel32::vprot");
+    crate::gil::lock_audit::RankedMutexGuard::new(
+        REGIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        audit,
+    )
 }
 
 /// Whether VirtualAlloc and VirtualProtect accept `prot` for private memory: exactly one of
@@ -91,10 +95,15 @@ pub fn reserved(base: u32, size: u32, alloc_type: u32, prot: u32) {
 
 /// HeapCreate's first segment at `base`: `size` bytes committed with `prot`, as one allocation.
 pub fn reserved_heap(base: u32, size: u32, prot: u32) {
-    reserved(base, size, MEM_COMMIT, prot);
-    if let Some(region) = regions().get_mut(&base) {
-        region.heap = true;
-    }
+    let n = (u64::from(size).saturating_add(u64::from(PAGE - 1)) >> 12) as usize;
+    regions().insert(
+        base,
+        Region {
+            alloc_prot: prot,
+            pages: vec![prot as u16; n],
+            heap: true,
+        },
+    );
 }
 
 /// VirtualAlloc(MEM_COMMIT) at `addr` inside a reservation: those pages are committed with

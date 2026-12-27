@@ -105,6 +105,8 @@ static POOL: std::sync::Mutex<Vec<std::ops::Range<u32>>> = std::sync::Mutex::new
 /// count on it (Blood Money drew its world black on a reused load buffer's leftovers). The pages
 /// were touched before, so clearing them costs no memory.
 fn pool_take(size: u32, mem: &mut Memory) -> Option<u32> {
+    let _audit =
+        crate::gil::lock_audit::push(crate::gil::lock_audit::MAPPINGS_POOL_VPROT, "heap::POOL");
     let mut pool = POOL.lock().unwrap();
     let (i, _) = pool
         .iter()
@@ -117,6 +119,7 @@ fn pool_take(size: u32, mem: &mut Memory) -> Option<u32> {
         pool.remove(i);
     }
     drop(pool);
+    drop(_audit);
     // (The pool's ranges are heap memory, so guest memory: one that isn't is a pool bug, and
     // the range is dropped rather than handed out.)
     if !crate::guest::fill(mem, addr, size as usize, 0) {
@@ -131,6 +134,8 @@ fn pool_give(range: std::ops::Range<u32>) {
     if range.is_empty() {
         return;
     }
+    let _audit =
+        crate::gil::lock_audit::push(crate::gil::lock_audit::MAPPINGS_POOL_VPROT, "heap::POOL");
     let mut pool = POOL.lock().unwrap();
     let i = pool.partition_point(|r| r.start < range.start);
     pool.insert(i, range);
@@ -257,9 +262,15 @@ impl Core {
         self.no_serialize
     }
 
+    /// Whether the heap currently has any live `HEAP_ADD_USER_INFO` (`alloc_padded`) blocks.
+    #[inline(always)]
+    pub(crate) fn has_padded(&self) -> bool {
+        self.has_padded.get()
+    }
+
     /// Whether `addr` was allocated with HEAP_ADD_USER_INFO (`alloc_padded`).
     pub fn is_padded(&self, addr: u32) -> bool {
-        self.padded.borrow().contains(&addr)
+        self.has_padded.get() && self.padded.borrow().contains(&addr)
     }
 
     pub fn alloc(&self, mem: &mut Memory, size: u32) -> u32 {

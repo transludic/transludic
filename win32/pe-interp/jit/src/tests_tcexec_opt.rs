@@ -6,7 +6,7 @@ pub(crate) mod build;
 use std::path::Path;
 
 pub(crate) fn opt_args(ll: &str) -> impl Iterator<Item = &'static str> {
-    let (pipeline, extra) = if cfg!(target_arch = "x86_64") {
+    let (pipeline, extra) = if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         (
             build::module_pipeline(ll).unwrap_or(build::X86_64_PASSES),
             build::exchange_pass(ll),
@@ -20,6 +20,8 @@ pub(crate) fn opt_args(ll: &str) -> impl Iterator<Item = &'static str> {
 pub(crate) fn llc_args(ll: &str) -> impl Iterator<Item = &'static str> {
     let extra = if cfg!(target_arch = "x86_64") {
         [build::placement_pass(ll), build::reduction_pass(ll)]
+    } else if cfg!(target_arch = "aarch64") {
+        [build::placement_pass(ll), None]
     } else {
         [None, None]
     };
@@ -67,6 +69,11 @@ fn the_execution_tests_run_the_shipped_passes() {
             build::placement_pass(ll).unwrap(),
             build::reduction_pass(ll).unwrap()
         ]));
+        assert!(llc_args("").eq(["-O2"]));
+    } else if cfg!(target_arch = "aarch64") {
+        assert!(opt_args(ll).eq([build::X86_64_PASSES, build::exchange_pass(ll).unwrap()]));
+        assert!(opt_args("").eq([build::X86_64_PASSES]));
+        assert!(llc_args(ll).eq(["-O2", build::placement_pass(ll).unwrap()]));
         assert!(llc_args("").eq(["-O2"]));
     } else {
         assert!(opt_args(ll).eq(["-O2"]));

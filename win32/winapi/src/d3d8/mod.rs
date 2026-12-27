@@ -46,6 +46,8 @@ mod edge_tests_gdi_window;
 mod edge_tests_multisample;
 mod ifaces;
 #[cfg(test)]
+mod nolock_d3d8_tests;
+#[cfg(test)]
 mod tests_copy_rects_raw;
 #[cfg(test)]
 mod tests_copy_rects_same;
@@ -186,6 +188,7 @@ impl Handles {
 static HANDLES: Mutex<Option<Handles>> = Mutex::new(None);
 
 fn with_handles<R>(f: impl FnOnce(&mut Handles) -> R) -> R {
+    let _audit = crate::gil::lock_audit::push(crate::gil::lock_audit::D3D6_D3D8, "d3d8::HANDLES");
     let mut g = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Default::default))
 }
@@ -628,7 +631,8 @@ fn create_device(
     if adapter != 0 || !translate::present_params_valid(&p) {
         return D3DERR_INVALIDCALL;
     }
-    // D3DCREATE_MULTITHREADED (4): every call takes the d3d9 lock anyway.
+    // D3DCREATE_MULTITHREADED (4): every d3d8 call holds the unified ddraw/d3d API lock
+    // (`ddraw::API_LOCK`), serializing state, targets, textures, and draws atomically.
     d3d9::lock().d3d8 = true;
     let hr = with_present_params(ctx, pp, false, |ctx, pp9| {
         d3d9::IDirect3D9::create_device(ctx, adapter, device_type, focus_window, flags, pp9, out)
@@ -663,8 +667,9 @@ fn create_device(
     S_OK
 }
 
-/// Called from d3d9::free when a device reaches 0 references and is destroyed: frees d3d8's
-/// handle table (Wine: dlls/d3d8/device.c d3d8_device_Release).
+/// Called from `d3d9::drain_com_releases` after `d3d9::STATE` is unlocked when a device reaches 0
+/// references and is destroyed: frees d3d8's handle table (Wine: dlls/d3d8/device.c
+/// d3d8_device_Release).
 pub(crate) fn on_device_freed(ctx: &mut Context, this: u32) {
     let entries = with_handles(|h| {
         if h.device == this {
@@ -696,7 +701,8 @@ fn drop_handles(ctx: &mut Context, entries: Vec<Entry>) {
 }
 
 /// IDirect3DDevice8::Release: the last reference frees the device, drops its reference on
-/// IDirect3D8 (`o.owner`), and frees the handle table (`on_device_freed` via `d3d9::free`).
+/// IDirect3D8 (`o.owner`), and frees the handle table (`on_device_freed` via
+/// `d3d9::drain_com_releases` after `d3d9::STATE` is unlocked).
 // Wine: dlls/d3d8/device.c d3d8_device_Release
 fn release_device(ctx: &mut Context, this: u32) -> u32 {
     d3d9::release(ctx, this)

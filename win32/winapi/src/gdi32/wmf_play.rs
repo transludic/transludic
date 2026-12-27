@@ -368,7 +368,7 @@ fn is_wmf_dc(hdc: HDC) -> bool {
 /// Wine: dlls/gdi32/metafile.c PlayMetaFile: each record up to META_EOF played (a record of
 /// under 3 words ends it); on a DC other than a WMF one the pen, brush and clip region are put
 /// back after. FALSE (ERROR_INVALID_HANDLE) for what isn't a WMF.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn PlayMetaFile(ctx: &mut Context, hdc: HDC, hmf: HGDIOBJ) -> bool {
     let Some(l) = load(ctx, hmf) else {
         return false;
@@ -402,7 +402,7 @@ pub fn PlayMetaFile(ctx: &mut Context, hdc: HDC, hmf: HGDIOBJ) -> bool {
 /// MFENUMPROC (hdc, handle table, record, mtNoObjects, data) until it answers 0 (FALSE); the
 /// pen, brush and font are put back after. A record of under 3 words ends the walk after its
 /// callback (Wine would call it forever). FALSE (ERROR_INVALID_HANDLE) for what isn't a WMF.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumMetaFile(ctx: &mut Context, hdc: HDC, hmf: HGDIOBJ, proc_: u32, data: u32) -> bool {
     let Some(l) = load(ctx, hmf) else {
         return false;
@@ -452,7 +452,7 @@ pub fn EnumMetaFile(ctx: &mut Context, hdc: HDC, hmf: HGDIOBJ, proc_: u32, data:
 
 /// Wine: dlls/gdi32/metafile.c PlayMetaFileRecord (the handle table and record in the caller's
 /// memory).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn PlayMetaFileRecord(ctx: &mut Context, hdc: HDC, ht: u32, mr: u32, handles: u32) -> bool {
     play_record(ctx, hdc, ht, mr, handles)
 }
@@ -913,7 +913,7 @@ pub(crate) fn gdi_comment(hdc: HDC, data: &[u8]) -> bool {
 /// surface is used. Other than MM_TEXT, the WMF goes in first as a GDICOMMENT_WINDOWS_METAFILE
 /// comment and the mapping mode is set. No reference DC: the display's (a display-compatible
 /// memory DC here). An EMF stored in the WMF by GetWinMetaFileBits isn't extracted (logged).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetWinMetaFileBits(
     ctx: &mut Context,
     size: u32,

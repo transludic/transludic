@@ -67,7 +67,7 @@ pub fn deliver(ctx: &mut Context, handler: u32, ip: u32, err: u32) -> u32 {
     ctx.push32(SEL_CODE as u32);
     ctx.push32(runtime::RETURN_FROM_X86_ADDR32);
     runtime::dos::set_if(false);
-    ctx.cpu_loop(Cont(Context::enter_func, handler), frame);
+    ctx.cpu_loop_on_stack(Cont(Context::enter_func, handler), frame, ISR_STACK.1);
     debug_assert_eq!(frame.wrapping_add(ERR), ctx.cpu.regs.esp);
     let m = &ctx.memory;
     let (eip, eflags) = (

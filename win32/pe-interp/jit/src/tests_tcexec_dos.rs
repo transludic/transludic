@@ -289,7 +289,10 @@ fn run(
         .into_iter()
         .map(|(n, body, callees)| {
             let mut f = fun(&n, body, callees);
-            f.dos = Some(Dos { interp });
+            f.dos = Some(Dos {
+                interp,
+                vga_planar: false,
+            });
             f
         })
         .collect();
@@ -1424,6 +1427,289 @@ fn tc_dos_flags_across_calls() {
     );
 }
 
+/// Direction flag across flat-DOS calls and returns (issue #3137): hardware x86 does not clear
+/// `DF` on `call` or `ret`, and DOS assembly helpers rely on `std` before `call` (or `std` in a
+/// callee before `ret`) surviving across the boundary.
+#[test]
+fn tc_dos_df_across_calls() {
+    if !alone("tc_dos_df_across_calls") {
+        return;
+    }
+    let callee_copy: Asm = Box::new(|a: &mut CodeAssembler| {
+        a.rep().movsb()?;
+        a.ret()
+    });
+    let (n1, caller_sets_df) = case("std/cld -> call -> rep movsb -> ret -> lodsb", |a| {
+        let mut up = a.create_label();
+        let mut go = a.create_label();
+        a.test(eax, 1)?;
+        a.jz(up)?;
+        a.std()?;
+        a.jmp(go)?;
+        a.set_label(&mut up)?;
+        a.cld()?;
+        a.set_label(&mut go)?;
+        a.call(crate::tests_tcexec_fns::CODE as u64 + crate::tests_tcexec_fns::SPAN as u64)?;
+        a.lodsb()?;
+        a.ret()
+    });
+    let callee_sets_df: Asm = Box::new(|a: &mut CodeAssembler| {
+        let mut up = a.create_label();
+        a.test(eax, 1)?;
+        a.jz(up)?;
+        a.std()?;
+        a.ret()?;
+        a.set_label(&mut up)?;
+        a.cld()?;
+        a.ret()
+    });
+    let (n2, caller_uses_callee_df) = case("call sets DF -> rep movsb -> ret", |a| {
+        a.call(crate::tests_tcexec_fns::CODE as u64 + 3 * crate::tests_tcexec_fns::SPAN as u64)?;
+        a.rep().movsb()?;
+        a.ret()
+    });
+    run(
+        "tc_dos_df_across_calls",
+        true,
+        vec![
+            (n1, caller_sets_df, vec![callee_copy]),
+            (n2, caller_uses_callee_df, vec![callee_sets_df]),
+        ],
+        |k, ctx| {
+            ctx.cpu.regs.eax = k as u32;
+            ctx.cpu.regs.ecx = 4;
+            ctx.cpu.regs.esi = DATA + 0x20;
+            ctx.cpu.regs.edi = DATA + 0x60;
+            for i in 0..0x40u32 {
+                ctx.memory
+                    .write::<u8>(DATA + i, (0x10u32 + i + (k as u32 & 7)) as u8);
+                ctx.memory.write::<u8>(DATA + 0x40 + i, 0);
+            }
+        },
+        &|name, k, p, e| {
+            let mut bad = Vec::new();
+            let down = k & 1 != 0;
+            let step: i32 = if down { -1 } else { 1 };
+            for i in 0..4i32 {
+                let src = (DATA + 0x20).wrapping_add_signed(i * step);
+                let dst = (DATA + 0x60).wrapping_add_signed(i * step);
+                want(
+                    &mut bad,
+                    &format!("copied byte {i}"),
+                    e.mem(dst, 1),
+                    get(&p.mem, src, 1),
+                );
+            }
+            want(&mut bad, "ecx", e.out.regs[ECX], 0);
+            want(
+                &mut bad,
+                "edi",
+                e.out.regs[EDI],
+                (DATA + 0x60).wrapping_add_signed(4 * step),
+            );
+            want(
+                &mut bad,
+                "DF out",
+                (e.out.flags & Flags::DF.bits()) != 0,
+                down,
+            );
+            if name.starts_with("std/cld") {
+                let fifth = (DATA + 0x20).wrapping_add_signed(4 * step);
+                want(
+                    &mut bad,
+                    "lodsb al",
+                    e.out.regs[EAX] & 0xff,
+                    get(&p.mem, fifth, 1),
+                );
+                want(
+                    &mut bad,
+                    "esi",
+                    e.out.regs[ESI],
+                    (DATA + 0x20).wrapping_add_signed(5 * step),
+                );
+            } else {
+                want(
+                    &mut bad,
+                    "esi",
+                    e.out.regs[ESI],
+                    (DATA + 0x20).wrapping_add_signed(4 * step),
+                );
+            }
+            bad
+        },
+    );
+}
+
+/// Two compiled flat-DOS IR functions calling each other through `runtime::tcir::enter_dos` and
+/// `runtime::tcir::shim`, both directly and across a depth-bound trampoline bounce (issue #3137).
+#[test]
+fn tc_dos_df_enter_dos_and_trampoline() {
+    use crate::tests_tcexec_fns::{
+        CODE, SPAN, assemble, blocks_of, diff, init, interp_until, load, out, stubs,
+    };
+    use crate::{front, ir, llvm};
+    use runtime::tcir::TFn;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    if !alone("tc_dos_df_enter_dos_and_trampoline") {
+        return;
+    }
+    const CALLER: u32 = CODE;
+    const CALLEE: u32 = CODE + SPAN;
+    static T_CALLER: AtomicUsize = AtomicUsize::new(0);
+    static T_CALLEE: AtomicUsize = AtomicUsize::new(0);
+    static BOUNCES: AtomicUsize = AtomicUsize::new(0);
+
+    fn f_caller(ctx: &mut Context, entry: u32) -> u32 {
+        if ctx.depth >= runtime::max_depth() {
+            BOUNCES.fetch_add(1, Ordering::Relaxed);
+            return entry;
+        }
+        ctx.depth += 1;
+        let t: TFn = unsafe { std::mem::transmute(T_CALLER.load(Ordering::Relaxed)) };
+        let r = runtime::tcir::enter_dos(ctx, entry, CALLER, t);
+        ctx.depth -= 1;
+        r
+    }
+    fn f_callee(ctx: &mut Context, entry: u32) -> u32 {
+        if ctx.depth >= runtime::max_depth() {
+            BOUNCES.fetch_add(1, Ordering::Relaxed);
+            return entry;
+        }
+        ctx.depth += 1;
+        let t: TFn = unsafe { std::mem::transmute(T_CALLEE.load(Ordering::Relaxed)) };
+        let r = runtime::tcir::enter_dos(ctx, entry, CALLEE, t);
+        ctx.depth -= 1;
+        r
+    }
+    unsafe extern "C-unwind" fn dispatch_cb(st: *mut u8, entry: u32) -> u32 {
+        match entry {
+            CALLEE => unsafe { runtime::tcir::shim(st, entry, f_callee) },
+            _ => unsafe { runtime::tcir::shim(st, entry, f_caller) },
+        }
+    }
+
+    let caller_asm: Asm = Box::new(|a: &mut CodeAssembler| {
+        let mut up = a.create_label();
+        let mut go = a.create_label();
+        a.test(eax, 1)?;
+        a.jz(up)?;
+        a.std()?;
+        a.jmp(go)?;
+        a.set_label(&mut up)?;
+        a.cld()?;
+        a.set_label(&mut go)?;
+        a.call(CALLEE as u64)?;
+        a.lodsb()?;
+        a.ret()
+    });
+    let callee_asm: Asm = Box::new(|a: &mut CodeAssembler| {
+        a.rep().movsb()?;
+        a.ret()
+    });
+
+    let caller_bytes = assemble(&caller_asm, CALLER, "caller");
+    let callee_bytes = assemble(&callee_asm, CALLEE, "callee");
+    let lower_fn = |pc: u32, bytes: &[u8]| {
+        let blocks = blocks_of(bytes, pc, &[]);
+        let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let f = front::tcfn::form_dos(pc, &refs, false).unwrap();
+        let r = front::tcfn::lower(&f).0;
+        ir::verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        r
+    };
+    let r_caller = lower_fn(CALLER, &caller_bytes);
+    let r_callee = lower_fn(CALLEE, &callee_bytes);
+    let callees = [CALLEE].into_iter().collect();
+    let resolve = |pc: u32| (pc == CALLEE).then(|| format!("tcc_{pc:x}"));
+    let mut ll = llvm::module_tc_target(&[&r_caller, &r_callee], &resolve, false);
+    for (var, at) in [
+        (
+            "@tcir_max_depth",
+            &raw const runtime::interrupt::MAX_DEPTH as usize,
+        ),
+        (
+            "@tcir_seg_bases",
+            &raw const runtime::dos::SEG_BASES as usize,
+        ),
+    ] {
+        ll = ll.replace(
+            &format!("ptr {var}"),
+            &format!("ptr inttoptr (i64 {at} to ptr)"),
+        );
+    }
+    let Some(m) = load(&ll, &stubs(&callees), "dos_df_enter_dos", &[CALLER, CALLEE]) else {
+        return;
+    };
+    T_CALLER.store(m.fns[0] as usize, Ordering::Relaxed);
+    T_CALLEE.store(m.fns[1] as usize, Ordering::Relaxed);
+    unsafe {
+        *(m.dlsym_ptr("tcx_cb") as *mut usize) = dispatch_cb as *const () as usize;
+    }
+
+    for (max_depth, want_bounce) in [(64u32, false), (1u32, true)] {
+        for down in [true, false] {
+            let setup = |ctx: &mut Context| {
+                init(ctx, down as usize);
+                ctx.memory.bytes[CALLER as usize..][..caller_bytes.len()]
+                    .copy_from_slice(&caller_bytes);
+                ctx.memory.bytes[CALLEE as usize..][..callee_bytes.len()]
+                    .copy_from_slice(&callee_bytes);
+                let r = &mut ctx.cpu.regs;
+                (r.ds, r.es, r.fs, r.gs, r.ss) = (FLAT, FLAT, FLAT, FLAT, FLAT);
+                r.eax = down as u32;
+                r.ecx = 4;
+                r.esi = DATA + 0x20;
+                r.edi = DATA + 0x60;
+                for i in 0..0x40u32 {
+                    ctx.memory.write::<u8>(DATA + i, (0x30 + i) as u8);
+                    ctx.memory.write::<u8>(DATA + 0x40 + i, 0);
+                }
+            };
+
+            let mut cctx = crate::tests_exec::test_ctx(1);
+            setup(&mut cctx);
+            BOUNCES.store(0, Ordering::Relaxed);
+            interrupt::set_max_depth(max_depth);
+            let mut pc = CALLER;
+            while pc != DONE {
+                pc = match pc {
+                    p if p >= CALLER && p < CALLER + SPAN => f_caller(&mut cctx, p),
+                    p if p >= CALLEE && p < CALLEE + SPAN => f_callee(&mut cctx, p),
+                    other => panic!("unexpected pc {other:#x}"),
+                };
+            }
+            interrupt::set_max_depth(u32::MAX);
+            if want_bounce {
+                assert!(
+                    BOUNCES.load(Ordering::Relaxed) >= 1,
+                    "expected depth bounce for max_depth={max_depth}, down={down}"
+                );
+            }
+            let got = out(&cctx, pc);
+
+            let mut ictx = crate::tests_exec::test_ctx(1);
+            setup(&mut ictx);
+            interp_until(&mut ictx, CALLER, 10_000, Some(DONE)).unwrap();
+            let want = out(&ictx, DONE);
+
+            let d = diff(&got, &want, 0xfff);
+            assert!(
+                d.is_empty(),
+                "max_depth={max_depth}, down={down}: {d:?}\ncompiled flags={:#x} interp flags={:#x}",
+                got.flags,
+                want.flags
+            );
+            assert_eq!(
+                (got.flags & Flags::DF.bits()) != 0,
+                down,
+                "max_depth={max_depth}, down={down}: DF not preserved"
+            );
+        }
+    }
+}
+
 // ---- Conditional jumps.
 
 /// The condition codes in opcode order (70h + cc), as `tests_exec::jcc` numbers them.
@@ -1656,4 +1942,650 @@ fn tc_dos_loop_head() {
             bad
         },
     );
+}
+
+// ---- Mode X (`vga_planar`, issue #2852).
+
+/// Reset VGA planar registers, planes, latches, and active flag for a deterministic run.
+fn reset_vga_planar(active: bool) {
+    use runtime::vga_planar;
+    vga_planar::with(|st| *st = vga_planar::Planar::new());
+    vga_planar::ACTIVE.store(active, std::sync::atomic::Ordering::Relaxed);
+    let _ = vga_planar::take_counts();
+}
+
+/// Compile one flat-DOS function with `vga_planar = true`, run it once in IR mode and once in
+/// the interpreter from identical initial RAM + VGA planar state, and assert identical final
+/// registers, flags, RAM slices, VGA planes, and latches.
+fn check_vga_planar_case(
+    tag: &str,
+    body: Asm,
+    active: bool,
+    setup: impl Fn(&mut Context),
+    check_extra: impl Fn(&Context, &[u8], [u8; 4], &crate::tests_tcexec_fns::Loaded),
+) {
+    use crate::tests_tcexec_fns::{
+        CODE, DONE, assemble, blocks_of, diff, init, interp_until, load, out, stubs,
+    };
+    use crate::{front, ir, llvm};
+    use runtime::vga_planar;
+
+    let bytes = assemble(&body, CODE, tag);
+    let blocks = blocks_of(&bytes, CODE, &[]);
+    let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let f = front::tcfn::form_dos(CODE, &refs, false)
+        .unwrap()
+        .with_vga_planar(true);
+    let r = front::tcfn::lower(&f).0;
+    ir::verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    let mut ll = llvm::module_tc_dos_planar(
+        &[&r],
+        &|_| None,
+        false,
+        None,
+        llvm::Addresses::Wrapping,
+        true,
+    );
+    for (var, at) in [
+        (
+            "@tcir_max_depth",
+            &raw const runtime::interrupt::MAX_DEPTH as usize,
+        ),
+        (
+            "@tcir_seg_bases",
+            &raw const runtime::dos::SEG_BASES as usize,
+        ),
+        (
+            "@tcir_vga_planar_active",
+            &raw const vga_planar::ACTIVE as usize,
+        ),
+    ] {
+        ll = ll.replace(
+            &format!("ptr {var}"),
+            &format!("ptr inttoptr (i64 {at} to ptr)"),
+        );
+    }
+    let Some(m) = load(&ll, &stubs(&Default::default()), tag, &[CODE]) else {
+        return;
+    };
+
+    let prep = |ctx: &mut Context| {
+        init(ctx, 0);
+        ctx.memory.bytes[CODE as usize..][..bytes.len()].copy_from_slice(&bytes);
+        let r = &mut ctx.cpu.regs;
+        (r.ds, r.es, r.fs, r.gs, r.ss) = (FLAT, FLAT, FLAT, FLAT, FLAT);
+        reset_vga_planar(active);
+        setup(ctx);
+    };
+
+    // Compiled IR run.
+    let mut cctx = crate::tests_exec::test_ctx(1);
+    prep(&mut cctx);
+    let c_ret = runtime::tcir::enter_dos(&mut cctx, CODE, CODE, m.fns[0]);
+    assert_eq!(c_ret, DONE, "{tag}: compiled return address");
+    let c_out = out(&cctx, c_ret);
+    let mut c_planes = Vec::new();
+    vga_planar::snapshot(&mut c_planes);
+    let c_latches = vga_planar::with(|st| st.latch);
+    let c_lo_ram = cctx.memory.bytes[0x9_fff0..0xa_0010].to_vec();
+    let c_hi_ram = cctx.memory.bytes[0xa_fff0..0xb_0010].to_vec();
+
+    // Interpreter run from identical starting state.
+    let mut ictx = crate::tests_exec::test_ctx(1);
+    prep(&mut ictx);
+    interp_until(&mut ictx, CODE, 100_000, Some(DONE)).unwrap();
+    let i_out = out(&ictx, DONE);
+    let mut i_planes = Vec::new();
+    vga_planar::snapshot(&mut i_planes);
+    let i_latches = vga_planar::with(|st| st.latch);
+    let i_lo_ram = ictx.memory.bytes[0x9_fff0..0xa_0010].to_vec();
+    let i_hi_ram = ictx.memory.bytes[0xa_fff0..0xb_0010].to_vec();
+
+    let d = diff(&c_out, &i_out, 0xfff);
+    assert!(d.is_empty(), "{tag}: IR vs interp state diff: {d:?}");
+    assert_eq!(c_planes, i_planes, "{tag}: VGA planes differ");
+    assert_eq!(c_latches, i_latches, "{tag}: VGA latches differ");
+    assert_eq!(c_lo_ram, i_lo_ram, "{tag}: 0x9fff0..0xa0010 RAM differs");
+    assert_eq!(c_hi_ram, i_hi_ram, "{tag}: 0xafff0..0xb0010 RAM differs");
+    check_extra(&cctx, &c_planes, c_latches, &m);
+}
+
+/// Mode X (`vga_planar`) 1/2/4-byte writes & reads, map mask, write modes 0/1/2/3, bit mask,
+/// data rotate/ALU, read modes 0/1, and latches match the interpreter bit-for-bit (issue #2852).
+#[test]
+fn tc_dos_vga_planar_modes_and_widths() {
+    use runtime::vga_planar::{self, PLANE_SIZE, WINDOW};
+    if !alone("tc_dos_vga_planar_modes_and_widths") {
+        return;
+    }
+
+    // 1. Write mode 0 + map mask + 1/2/4-byte widths + read mode 0 per plane + write mode 1 latch copy.
+    let body_wm0_wm1: Asm = Box::new(|a: &mut CodeAssembler| {
+        // Plane-masked 1-, 2-, and 4-byte writes to 0xA0000..0xA0008.
+        a.mov(edi, WINDOW)?;
+        a.mov(byte_ptr(edi), 0x11)?;
+        a.mov(word_ptr(edi + 2), 0x3322)?;
+        a.mov(dword_ptr(edi + 4), 0x7766_5544)?;
+        // Read back 1-, 2-, and 4-byte values into eax, ebx, ecx (also loads latches).
+        a.movzx(eax, byte_ptr(edi))?;
+        a.movzx(ebx, word_ptr(edi + 2))?;
+        a.mov(ecx, dword_ptr(edi + 4))?;
+        // Store read-back values into non-VGA DATA RAM.
+        a.mov(dword_ptr(esi), eax)?;
+        a.mov(dword_ptr(esi + 4), ebx)?;
+        a.mov(dword_ptr(esi + 8), ecx)?;
+        a.ret()
+    });
+    check_vga_planar_case(
+        "vga_wm0_widths",
+        body_wm0_wm1,
+        true,
+        |_| {
+            // Map mask = planes 0 and 2 (0b0101), read map = plane 2.
+            vga_planar::set_seq(2, 0x05);
+            vga_planar::set_gc(4, 2);
+            // Seed plane 1 so we verify masked planes stay untouched.
+            vga_planar::with(|st| {
+                st.planes[1][0] = 0xaa;
+                st.planes[1][4] = 0xbb;
+            });
+        },
+        |ctx, planes, latches, m| {
+            assert_eq!(ctx.memory.read::<u32>(DATA), 0x11);
+            assert_eq!(ctx.memory.read::<u32>(DATA + 4), 0x3322);
+            assert_eq!(ctx.memory.read::<u32>(DATA + 8), 0x7766_5544);
+            // Planes 0 & 2 written; plane 1 untouched; plane 3 zero.
+            for p in [0usize, 2] {
+                let base = p * PLANE_SIZE;
+                assert_eq!(planes[base], 0x11);
+                assert_eq!(&planes[base + 2..base + 4], &[0x22, 0x33]);
+                assert_eq!(&planes[base + 4..base + 8], &[0x44, 0x55, 0x66, 0x77]);
+            }
+            assert_eq!(planes[PLANE_SIZE], 0xaa);
+            assert_eq!(planes[PLANE_SIZE + 4], 0xbb);
+            assert_eq!(planes[3 * PLANE_SIZE], 0);
+            // Last read was dword at 0xA0004..0xA0007 -> latches hold offset 7.
+            assert_eq!(latches, [0x77, 0x00, 0x77, 0x00]);
+            assert_eq!(m.extern_calls("tcir_vga_write_1"), 1);
+            assert_eq!(m.extern_calls("tcir_vga_write_2"), 1);
+            assert_eq!(m.extern_calls("tcir_vga_write_4"), 1);
+            assert_eq!(m.extern_calls("tcir_vga_read_1"), 1);
+            assert_eq!(m.extern_calls("tcir_vga_read_2"), 1);
+            assert_eq!(m.extern_calls("tcir_vga_read_4"), 1);
+        },
+    );
+
+    // 2. Write mode 1 (latch copy across all 4 planes in a single byte read + write),
+    // including a dead read whose result is immediately overwritten (`xor eax, eax`) to prove
+    // latch-loading reads are never eliminated by DCE.
+    let body_latch_copy: Asm = Box::new(|a: &mut CodeAssembler| {
+        a.mov(esi, WINDOW + 0x10)?;
+        a.mov(edi, WINDOW + 0x20)?;
+        a.mov(al, byte_ptr(esi))?; // loads all 4 latches from offset 0x10; al is unused!
+        a.xor(eax, eax)?;
+        a.mov(byte_ptr(edi), al)?; // write mode 1 ignores CPU byte, writes latches to 0x20
+        a.ret()
+    });
+    check_vga_planar_case(
+        "vga_wm1_latch",
+        body_latch_copy,
+        true,
+        |_| {
+            vga_planar::set_seq(2, 0x0f);
+            vga_planar::set_gc(5, 0x01); // write mode 1
+            vga_planar::with(|st| {
+                for p in 0..4 {
+                    st.planes[p][0x10] = (0xa0 + p * 0x11) as u8;
+                }
+            });
+        },
+        |_, planes, latches, _| {
+            for p in 0..4 {
+                let want = (0xa0 + p * 0x11) as u8;
+                assert_eq!(planes[p * PLANE_SIZE + 0x20], want, "plane {p}");
+                assert_eq!(latches[p], want);
+            }
+        },
+    );
+
+    // 3. Write mode 0 with bit mask, data rotate + XOR ALU, and Set/Reset + Read mode 1 color compare.
+    let body_alu_rm1: Asm = Box::new(|a: &mut CodeAssembler| {
+        a.mov(edi, WINDOW + 0x30)?;
+        a.mov(al, byte_ptr(edi))?; // load latches + test read mode 1
+        a.mov(byte_ptr(edi), 0x81)?; // write mode 0 with rotate=1, XOR, bit_mask=0xF0, enable_sr=0b0010
+        a.mov(bl, byte_ptr(edi))?; // read mode 1 result after write
+        a.ret()
+    });
+    check_vga_planar_case(
+        "vga_wm0_alu_rm1",
+        body_alu_rm1,
+        true,
+        |_| {
+            vga_planar::set_seq(2, 0x0f);
+            vga_planar::set_gc(0, 0x02); // set/reset: plane 1 = 1
+            vga_planar::set_gc(1, 0x02); // enable set/reset on plane 1
+            vga_planar::set_gc(2, 0x05); // color compare = 0b0101
+            vga_planar::set_gc(3, (3 << 3) | 1); // XOR with latch, rotate right by 1
+            vga_planar::set_gc(5, 0x08); // read mode 1, write mode 0
+            vga_planar::set_gc(7, 0x0f); // color don't care = all 4 planes
+            vga_planar::set_gc(8, 0xf0); // bit mask = high nibble only
+            vga_planar::with(|st| {
+                st.planes[0][0x30] = 0x55;
+                st.planes[1][0x30] = 0x0f;
+                st.planes[2][0x30] = 0x55;
+                st.planes[3][0x30] = 0x00;
+            });
+        },
+        |_, _, _, _| {},
+    );
+
+    // 4. Write modes 2 and 3.
+    for (tag, gc5) in [("vga_wm2", 0x02u8), ("vga_wm3", 0x03u8)] {
+        let body: Asm = Box::new(|a: &mut CodeAssembler| {
+            a.mov(edi, WINDOW + 0x40)?;
+            a.mov(al, byte_ptr(edi))?;
+            a.mov(byte_ptr(edi), 0xaa)?;
+            a.ret()
+        });
+        check_vga_planar_case(
+            tag,
+            body,
+            true,
+            move |_| {
+                vga_planar::set_seq(2, 0x0f);
+                vga_planar::set_gc(0, 0x0a); // set/reset
+                vga_planar::set_gc(3, 0);
+                vga_planar::set_gc(5, gc5);
+                vga_planar::set_gc(8, 0x3c);
+                vga_planar::with(|st| {
+                    for p in 0..4 {
+                        st.planes[p][0x40] = (0x10 + p * 0x20) as u8;
+                    }
+                });
+            },
+            |_, _, _, _| {},
+        );
+    }
+}
+
+/// Fast-path non-VGA RAM, inactive (`ACTIVE == 0`) fast-path, and unaligned boundary accesses
+/// straddling `0x9FFFF`/`0xA0000` and `0xAFFFF`/`0xB0000` (issue #2852).
+#[test]
+fn tc_dos_vga_planar_fast_path_and_boundaries() {
+    use runtime::vga_planar::{self, PLANE_SIZE, WINDOW};
+    if !alone("tc_dos_vga_planar_fast_path_and_boundaries") {
+        return;
+    }
+
+    // 1. Non-VGA RAM while active=true: zero VGA helper calls, exact match.
+    let body_ram: Asm = Box::new(|a: &mut CodeAssembler| {
+        a.mov(dword_ptr(esi), 0x1234_5678)?;
+        a.mov(word_ptr(esi + 4), 0x9abc)?;
+        a.mov(byte_ptr(esi + 6), 0xde)?;
+        a.mov(eax, dword_ptr(esi))?;
+        a.movzx(ebx, word_ptr(esi + 4))?;
+        a.movzx(ecx, byte_ptr(esi + 6))?;
+        a.ret()
+    });
+    check_vga_planar_case(
+        "vga_ram_fast",
+        body_ram,
+        true,
+        |_| {},
+        |_, _, _, m| {
+            for helper in [
+                "tcir_vga_read_1",
+                "tcir_vga_read_2",
+                "tcir_vga_read_4",
+                "tcir_vga_write_1",
+                "tcir_vga_write_2",
+                "tcir_vga_write_4",
+            ] {
+                assert_eq!(m.extern_calls(helper), 0, "RAM access called {helper}");
+            }
+        },
+    );
+
+    // 2. VGA window when active=false (chained mode 13h): direct %mem fast path, zero VGA calls.
+    let body_inactive: Asm = Box::new(|a: &mut CodeAssembler| {
+        a.mov(edi, WINDOW)?;
+        a.mov(dword_ptr(edi), 0xdead_beefu32 as i32)?;
+        a.mov(eax, dword_ptr(edi))?;
+        a.ret()
+    });
+    check_vga_planar_case(
+        "vga_inactive_fast",
+        body_inactive,
+        false,
+        |_| {},
+        |ctx, _, _, m| {
+            assert_eq!(ctx.cpu.regs.eax, 0xdead_beef);
+            assert_eq!(ctx.memory.read::<u32>(WINDOW), 0xdead_beef);
+            assert_eq!(m.extern_calls("tcir_vga_read_4"), 0);
+            assert_eq!(m.extern_calls("tcir_vga_write_4"), 0);
+        },
+    );
+
+    // 3. Straddling accesses at 0x9FFFF/0xA0000 and 0xAFFFF/0xB0000, plus just-outside neighbors.
+    let body_boundaries: Asm = Box::new(|a: &mut CodeAssembler| {
+        // Just outside low edge (plain RAM only).
+        a.mov(edi, 0x9_fffc)?;
+        a.mov(dword_ptr(edi), 0x1122_3344)?;
+        // 2-byte straddling 0x9FFFF..0xA0000.
+        a.mov(edi, 0x9_ffff)?;
+        a.mov(word_ptr(edi), 0xaa55)?;
+        a.movzx(eax, word_ptr(edi))?;
+        // 4-byte straddling 0x9FFFD..0xA0000.
+        a.mov(edi, 0x9_fffd)?;
+        a.mov(dword_ptr(edi), 0xccbb_a988u32 as i32)?;
+        a.mov(ebx, dword_ptr(edi))?;
+        // 2-byte straddling 0xAFFFF..0xB0000.
+        a.mov(edi, 0xa_ffff)?;
+        a.mov(word_ptr(edi), 0x7766)?;
+        a.movzx(ecx, word_ptr(edi))?;
+        // 4-byte straddling 0xAFFFD..0xB0000.
+        a.mov(edi, 0xa_fffd)?;
+        a.mov(dword_ptr(edi), 0xee44_3322u32 as i32)?;
+        a.mov(edx, dword_ptr(edi))?;
+        // Just outside high edge (plain RAM only).
+        a.mov(edi, 0xb_0004)?;
+        a.mov(dword_ptr(edi), 0x5566_7788)?;
+        a.ret()
+    });
+    check_vga_planar_case(
+        "vga_boundaries",
+        body_boundaries,
+        true,
+        |ctx| {
+            vga_planar::set_seq(2, 0x03); // planes 0 and 1
+            vga_planar::set_gc(4, 1); // read from plane 1
+            for a in (0x9_fff0..0xa_0010).chain(0xa_fff0..0xb_0010) {
+                ctx.memory.bytes[a as usize] = 0;
+            }
+        },
+        |ctx, planes, _, _| {
+            // Byte at 0xA0000 (offset 0) got 0xCC in planes 0 & 1, NOT in plain RAM 0xA0000.
+            assert_eq!(planes[0], 0xcc);
+            assert_eq!(planes[PLANE_SIZE], 0xcc);
+            assert_eq!(planes[2 * PLANE_SIZE], 0);
+            assert_eq!(ctx.memory.bytes[0xa_0000], 0);
+            // Low RAM 0x9FFFD..=0x9FFFF got 0x88, 0xA9, 0xBB.
+            assert_eq!(&ctx.memory.bytes[0x9_fffd..0xa_0000], &[0x88, 0xa9, 0xbb]);
+            // High edge: 0xAFFFD..=0xAFFFF in planes 0 & 1 got 0x22, 0x33, 0x44; 0xB0000 RAM got 0xEE.
+            assert_eq!(&planes[0xfffd..0x10000], &[0x22, 0x33, 0x44]);
+            assert_eq!(ctx.memory.bytes[0xb_0000], 0xee);
+            assert_eq!(ctx.cpu.regs.ebx, 0xccbb_a988);
+            assert_eq!(ctx.cpu.regs.edx, 0xee44_3322);
+        },
+    );
+}
+
+/// `rep stosb`/`rep stosd` and `rep movsb`/`rep movsd` targeting or reading `0xA0000` in both
+/// directions (`cld` and `std`) match the interpreter bit-for-bit under `vga_planar` (issue #2852).
+#[test]
+fn tc_dos_vga_planar_rep_string_ops() {
+    use runtime::vga_planar::{self, PLANE_SIZE, WINDOW};
+    if !alone("tc_dos_vga_planar_rep_string_ops") {
+        return;
+    }
+
+    // 1. `rep stosb` forward + `rep stosd` backward into 0xA0000, then `rep movsb` RAM -> VGA
+    // and VGA -> RAM.
+    let body_rep: Asm = Box::new(|a: &mut CodeAssembler| {
+        // rep stosb: 6 bytes at 0xA0000 = 0x5A (DF = 0).
+        a.cld()?;
+        a.mov(edi, WINDOW)?;
+        a.mov(al, 0x5a)?;
+        a.mov(ecx, 6)?;
+        a.rep().stosb()?;
+        // rep stosd: 2 dwords backward from 0xA0014 down to 0xA0010 (DF = 1).
+        a.std()?;
+        a.mov(edi, WINDOW + 0x14)?;
+        a.mov(eax, 0x4433_2211)?;
+        a.mov(ecx, 2)?;
+        a.rep().stosd()?;
+        // rep movsb: 8 bytes RAM (DATA) -> VGA (0xA0020) forward.
+        a.cld()?;
+        a.mov(esi, DATA)?;
+        a.mov(edi, WINDOW + 0x20)?;
+        a.mov(ecx, 8)?;
+        a.rep().movsb()?;
+        // rep movsb: 8 bytes VGA (0xA0020) -> RAM (DATA + 0x40) forward.
+        a.mov(esi, WINDOW + 0x20)?;
+        a.mov(edi, DATA + 0x40)?;
+        a.mov(ecx, 8)?;
+        a.rep().movsb()?;
+        a.ret()
+    });
+    check_vga_planar_case(
+        "vga_rep_ops",
+        body_rep,
+        true,
+        |ctx| {
+            vga_planar::set_seq(2, 0x09); // planes 0 and 3
+            vga_planar::set_gc(4, 3); // read plane 3
+            for i in 0..8u32 {
+                ctx.memory.write::<u8>(DATA + i, (0x80 + i * 3) as u8);
+                ctx.memory.write::<u8>(DATA + 0x40 + i, 0);
+            }
+        },
+        |ctx, planes, _, _| {
+            // Check planes 0 & 3 received all writes, plane 1 untouched.
+            for p in [0usize, 3] {
+                let base = p * PLANE_SIZE;
+                assert_eq!(&planes[base..base + 6], &[0x5a; 6]);
+                assert_eq!(
+                    &planes[base + 0x10..base + 0x18],
+                    &[0x11, 0x22, 0x33, 0x44, 0x11, 0x22, 0x33, 0x44]
+                );
+                for i in 0..8usize {
+                    assert_eq!(planes[base + 0x20 + i], (0x80 + i * 3) as u8);
+                }
+            }
+            assert_eq!(&planes[PLANE_SIZE..PLANE_SIZE + 0x28], &[0; 0x28]);
+            // VGA -> RAM copy read plane 3 into DATA + 0x40..0x48.
+            for i in 0..8u32 {
+                assert_eq!(ctx.memory.read::<u8>(DATA + 0x40 + i), (0x80 + i * 3) as u8);
+            }
+        },
+    );
+
+    // 2. VGA -> VGA latch-blit via `rep movsb` in write mode 1 (classic Mode X screen scroll).
+    let body_scroll: Asm = Box::new(|a: &mut CodeAssembler| {
+        a.cld()?;
+        a.mov(esi, WINDOW + 0x100)?;
+        a.mov(edi, WINDOW + 0x200)?;
+        a.mov(ecx, 16)?;
+        a.rep().movsb()?;
+        a.ret()
+    });
+    check_vga_planar_case(
+        "vga_rep_latch_scroll",
+        body_scroll,
+        true,
+        |_| {
+            vga_planar::set_seq(2, 0x0f);
+            vga_planar::set_gc(5, 0x01); // write mode 1 (4-plane latch copy)
+            vga_planar::with(|st| {
+                for p in 0..4 {
+                    for i in 0..16 {
+                        st.planes[p][0x100 + i] = ((p << 6) | i) as u8;
+                    }
+                }
+            });
+        },
+        |_, planes, _, _| {
+            for p in 0..4 {
+                for i in 0..16 {
+                    assert_eq!(
+                        planes[p * PLANE_SIZE + 0x200 + i],
+                        ((p << 6) | i) as u8,
+                        "plane {p} byte {i}"
+                    );
+                }
+            }
+        },
+    );
+}
+
+/// H216: combined compiled + stepped flat-DOS `fincstp` execution.
+/// - Lone `fincstp` steps cleanly after compiled `fld`s and pops 1.
+/// - Compiled paired `ffree st(0); fincstp` followed by a stepped `fincstp` pops 2.
+/// - Unpaired `ffree st(0); ffree st(1); fincstp; fincstp` is refused aloud by both
+///   `form_dos_steps` and `form_steps` instead of over-popping 3.
+#[test]
+fn tc_dos_fincstp_compiled_and_stepped() {
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+
+    use crate::tests_tcexec_fns::{CODE, assemble, blocks_of, init, load, stubs};
+    use crate::{front, ir, llvm};
+    use runtime::{Context, FuncFn};
+
+    if !alone("tc_dos_fincstp_compiled_and_stepped") {
+        return;
+    }
+
+    type TFn = unsafe extern "C-unwind" fn(*mut u8, *mut u8, u32) -> u64;
+    thread_local! {
+        static FNS: RefCell<HashMap<u32, (u32, TFn)>> = RefCell::default();
+    }
+    fn enter_entry(ctx: &mut Context, entry: u32) -> u32 {
+        let (func, t) = FNS.with_borrow(|f| f[&entry]);
+        runtime::tcir::enter(ctx, entry, func, t)
+    }
+
+    let run_case = |tag: &str, body: Asm, expect: &[f64]| {
+        let bytes = assemble(&body, CODE, tag);
+        let all: Vec<_> = blocks_of(&bytes, CODE, &[])
+            .into_iter()
+            .flat_map(|(_, v)| v)
+            .collect();
+        let mut stepped = HashSet::new();
+        let mut splits = Vec::new();
+        for (k, i) in all.iter().enumerate() {
+            let prev = k.checked_sub(1).map(|p| &all[p]);
+            if !front::tcfn::lowers_dos(i, prev) {
+                stepped.insert(i.ip32());
+                splits.push(i.next_ip32());
+            }
+        }
+        assert!(
+            !stepped.is_empty(),
+            "{tag}: expected at least one stepped fincstp"
+        );
+        let blocks = blocks_of(&bytes, CODE, &splits);
+        let refs: Vec<_> = blocks.iter().map(|(pc, v)| (*pc, &v[..])).collect();
+        let f = front::tcfn::form_dos_steps(CODE, &refs, false, stepped)
+            .unwrap_or_else(|e| panic!("{tag}: form_dos_steps failed: {e:?}"));
+        let r = front::tcfn::lower(&f).0;
+        ir::verify(&r).unwrap();
+        llvm::tc_check(&r).unwrap();
+        let ll = llvm::module_tc_target(&[&r], &|_| None, false);
+        let Some(m) = load(&ll, &stubs(&Default::default()), tag, &[CODE]) else {
+            return;
+        };
+        let t = m.fns[0];
+        let mut entries: Vec<(u32, FuncFn)> = Vec::new();
+        FNS.with_borrow_mut(|map| {
+            map.clear();
+            for &(pc, _) in &blocks {
+                map.insert(pc, (CODE, t));
+                entries.push((pc, enter_entry as FuncFn));
+            }
+        });
+        entries.sort_by_key(|&(pc, _)| pc);
+        let entries: &'static [(u32, FuncFn)] = Box::leak(entries.into_boxed_slice());
+
+        let mut ctx = Context::new(
+            runtime::CPU::default(),
+            0,
+            0,
+            runtime::Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::made(entries),
+        );
+        init(&mut ctx, 0);
+        ctx.memory[CODE..][..bytes.len()].copy_from_slice(&bytes);
+        runtime::interp_api::add_code_range(CODE, CODE + bytes.len() as u32, true);
+        let ret = runtime::tcir::enter(&mut ctx, CODE, CODE, t);
+        assert_eq!(ret, DONE, "{tag}: return address");
+        assert_eq!(ctx.cpu.fpu.st_top, 8, "{tag}: x87 stack must end empty");
+        for (k, &want) in expect.iter().enumerate() {
+            let got = ctx.memory.read::<f64>(DATA + (k as u32) * 8);
+            assert_eq!(got, want, "{tag}: stored slot {k}");
+        }
+    };
+
+    // 1. Compiled `fld`s + stepped lone `fincstp` + compiled `fstp`s: pops exactly 1.
+    run_case(
+        "dos_lone_fincstp",
+        Box::new(|a: &mut CodeAssembler| {
+            a.fld1()?;
+            a.fld1()?;
+            a.fadd_2(st0, st1)?; // 2.0, 1.0
+            a.fld1()?;
+            a.fadd_2(st0, st1)?; // 3.0, 2.0, 1.0
+            a.fincstp()?; // stepped: pops 3.0
+            a.fstp(qword_ptr(esi))?;
+            a.fstp(qword_ptr(esi + 8))?;
+            a.ret()
+        }),
+        &[2.0, 1.0],
+    );
+
+    // 2. Compiled paired `ffree st(0); fincstp` + stepped `fincstp`: pops exactly 2.
+    run_case(
+        "dos_paired_then_lone_fincstp",
+        Box::new(|a: &mut CodeAssembler| {
+            a.fld1()?;
+            a.fld1()?;
+            a.fadd_2(st0, st1)?; // 2.0, 1.0
+            a.fld1()?;
+            a.fadd_2(st0, st1)?; // 3.0, 2.0, 1.0
+            a.ffree(st0)?;
+            a.fincstp()?; // paired: compiled (pops 3.0)
+            a.fincstp()?; // lone: stepped (pops 2.0)
+            a.fstp(qword_ptr(esi))?;
+            a.ret()
+        }),
+        &[1.0],
+    );
+
+    // 3. Unpaired `ffree st(0); ffree st(1); fincstp; fincstp`: must be refused aloud in both
+    //    flat DOS and 32-bit Windows so the interpreter runs the whole function (pops 2, never 3).
+    let bad_asm: Asm = Box::new(|a: &mut CodeAssembler| {
+        a.ffree(st0)?;
+        a.ffree(st1)?;
+        a.fincstp()?;
+        a.fincstp()?;
+        a.ret()
+    });
+    let bad = assemble(&bad_asm, CODE, "dos_unpaired_ffree_fincstp");
+    let all: Vec<_> = blocks_of(&bad, CODE, &[])
+        .into_iter()
+        .flat_map(|(_, v)| v)
+        .collect();
+    let stepped: HashSet<u32> = all
+        .iter()
+        .enumerate()
+        .filter(|&(k, i)| !front::tcfn::lowers_dos(i, k.checked_sub(1).map(|p| &all[p])))
+        .map(|(_, i)| i.ip32())
+        .collect();
+    let splits: Vec<u32> = all
+        .iter()
+        .filter(|i| stepped.contains(&i.ip32()))
+        .map(|i| i.next_ip32())
+        .collect();
+    let blocks = blocks_of(&bad, CODE, &splits);
+    let refs: Vec<_> = blocks.iter().map(|(pc, v)| (*pc, &v[..])).collect();
+    let err_dos = front::tcfn::form_dos_steps(CODE, &refs, false, stepped.clone())
+        .err()
+        .expect("flat DOS must refuse unpaired ffree st(0) + stepped fincstp");
+    assert_eq!(err_dos.why, "unpaired fincstp with ffree st(0)");
+    let err_win = front::tcfn::form_steps(CODE, &refs, stepped)
+        .err()
+        .expect("Win32 must refuse unpaired ffree st(0) + stepped fincstp");
+    assert_eq!(err_win.why, "unpaired fincstp with ffree st(0)");
 }

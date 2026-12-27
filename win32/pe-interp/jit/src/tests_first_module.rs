@@ -1,8 +1,8 @@
-//! The x86-64 module that carries what a program has once (llvm.rs `tcir_enter_table`): its own
+//! The x86-64 or ARM64 module that carries what a program has once (llvm.rs `tcir_enter_table`): its own
 //! function may call through a register or through the import table, and so declare the stubs
 //! `@tr_via` and `@tr_via_iat` that are defined there. LLVM refuses a module that declares and
-//! defines one function ("invalid redefinition of function 'tr_via'"). The forms for ARM64 and
-//! wasm have no shared text, and none of their modules names a stub.
+//! defines one function ("invalid redefinition of function 'tr_via'"). The wasm form
+//! has no shared text, and none of its modules names a stub.
 
 use crate::calls::{ARM64, Row, WASM32, X86_64};
 use crate::llvm;
@@ -63,7 +63,7 @@ fn body(register: bool, import: bool, row: &'static Row) -> String {
     assert_eq!(regions[0].pc, CODE);
     let by_pc: HashMap<u32, _> = regions.iter().map(|r| (r.pc, r)).collect();
     let mut plan = llvm::Indirect::new(&regions, &[], |_| true);
-    plan.registers = Some(&X86_64);
+    plan.registers = Some(row);
     if import {
         // The last call of the function is the import's.
         let calls = regions[0].blocks.iter().filter_map(|b| match b.ops.last() {
@@ -84,8 +84,9 @@ const FORMS: [(bool, bool); 4] = [(false, false), (true, false), (false, true), 
 #[test]
 fn the_first_module_may_call_the_stubs_it_defines() {
     let bodies = [at(0), at(1)].map(|pc| format!("tr_{pc:x}"));
-    for (register, import) in FORMS {
-        let own = body(register, import, &X86_64);
+    let cases = [&X86_64, &ARM64].map(|row| FORMS.map(|(r, i)| (row, r, i)));
+    for (row, register, import) in cases.into_iter().flatten() {
+        let own = body(register, import, row);
         let stubs = names(&own, "declare ");
         assert_eq!(stubs.contains("tr_via"), register || import, "{own}");
         assert_eq!(stubs.contains("tr_via_iat"), import, "{own}");
@@ -94,8 +95,9 @@ fn the_first_module_may_call_the_stubs_it_defines() {
             if import && table.is_none() {
                 continue;
             }
-            let whole = llvm::tcir_enter_table(&X86_64, "tcir_bodies_1000", &bodies, table, &own);
-            let name = format!("{register}-{import}-{}", table.is_some());
+            let whole =
+                llvm::tcir_enter_table(row, "tcir_bodies_1000", &bodies, table, &own, false);
+            let name = format!("{}-{register}-{import}-{}", row.arch, table.is_some());
             assert_eq!(refused(&whole, &name), None, "{name}\n{whole}");
             let (has, wants) = (names(&whole, "define "), names(&whole, "declare "));
             assert_eq!(has.intersection(&wants).next(), None, "{name}\n{whole}");
@@ -126,7 +128,7 @@ fn every_shared_symbol_loses_its_declaration() {
                 declare i64 @tcir_enter_other(ptr)\n";
     let own = body(true, true, &X86_64) + more;
     let table = Some("tcir_iat_1000");
-    let whole = llvm::tcir_enter_table(&X86_64, "tcir_bodies_1000", &bodies, table, &own);
+    let whole = llvm::tcir_enter_table(&X86_64, "tcir_bodies_1000", &bodies, table, &own, false);
     assert_eq!(refused(&whole, "shared"), None, "{whole}");
     assert!(
         !whole.contains("declare i64 @tcir_enter(")
@@ -164,21 +166,19 @@ fn a_symbol_declared_and_defined_is_found() {
     }
 }
 
-/// The same functions for ARM64 and wasm: they reach an indirect target through the runtime, so
-/// their modules neither declare nor define a stub, and each loads as it is.
+/// The same functions for wasm: they reach an indirect target through the runtime, so their modules
+/// neither declare nor define a stub, and each loads as it is.
 #[test]
-fn the_other_targets_have_no_shared_stubs() {
-    for row in [&ARM64, &WASM32] {
-        for (register, import) in FORMS {
-            let own = body(register, import, row);
-            let name = format!("{}-{register}-{import}", row.arch);
-            assert!(
-                !own.contains("@tr_via") && !own.contains("@tcir_enter"),
-                "{own}"
-            );
-            let (has, wants) = (names(&own, "define "), names(&own, "declare "));
-            assert_eq!(has.intersection(&wants).next(), None, "{name}\n{own}");
-            assert_eq!(refused(&own, &name), None, "{name}\n{own}");
-        }
+fn the_wasm_form_has_no_shared_stubs() {
+    for (register, import) in FORMS {
+        let own = body(register, import, &WASM32);
+        let name = format!("{}-{register}-{import}", WASM32.arch);
+        assert!(
+            !own.contains("@tr_via") && !own.contains("@tcir_enter"),
+            "{own}"
+        );
+        let (has, wants) = (names(&own, "define "), names(&own, "declare "));
+        assert_eq!(has.intersection(&wants).next(), None, "{name}\n{own}");
+        assert_eq!(refused(&own, &name), None, "{name}\n{own}");
     }
 }

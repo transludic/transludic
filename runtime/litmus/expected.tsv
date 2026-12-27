@@ -1,17 +1,17 @@
-# mapping	test	herd7 verdict	issue (an outcome x86 forbids that the mapping allows; run.sh)
-a64-interp	2+2W	allowed	2847
+# mapping	test	herd7 verdict	issue (an outcome x86 forbids that the mapping allows; run.sh: non-empty, ends with the issue number)
+a64-interp	2+2W	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
 a64-interp	2+2W+mfences	forbidden
 a64-interp	2+2W+xchgs	forbidden
-a64-interp	IRIW	allowed	2847
+a64-interp	IRIW	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
 a64-interp	IRIW+mfences	forbidden
-a64-interp	IRIW+xchgs	allowed	2847
-a64-interp	LB	allowed	2847
+a64-interp	IRIW+xchgs	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
+a64-interp	LB	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
 a64-interp	LB+mfences	forbidden
 a64-interp	LB+xchgs	forbidden
-a64-interp	MP	allowed	2847
-a64-interp	MP+cas_ld	allowed	2847
+a64-interp	MP	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
+a64-interp	MP+cas_ld	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
 a64-interp	MP+mfences	forbidden
-a64-interp	MP+xchg	allowed	2847
+a64-interp	MP+xchg	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
 a64-interp	SB	allowed
 a64-interp	SB+cas_lds	forbidden
 a64-interp	SB+cas_lds-fail	forbidden
@@ -37,19 +37,19 @@ a64-interp-tso	SB+cas_lds-fail	forbidden
 a64-interp-tso	SB+lockadds	forbidden
 a64-interp-tso	SB+mfences	forbidden
 a64-interp-tso	SB+xchgs	forbidden
-a64-tc	2+2W	allowed	2847
+a64-tc	2+2W	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
 a64-tc	2+2W+mfences	forbidden
 a64-tc	2+2W+xchgs	forbidden
-a64-tc	IRIW	allowed	2847
+a64-tc	IRIW	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
 a64-tc	IRIW+mfences	forbidden
-a64-tc	IRIW+xchgs	allowed	2847
-a64-tc	LB	allowed	2847
+a64-tc	IRIW+xchgs	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
+a64-tc	LB	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
 a64-tc	LB+mfences	forbidden
 a64-tc	LB+xchgs	forbidden
-a64-tc	MP	allowed	2847
-a64-tc	MP+cas_ld	allowed	2847
+a64-tc	MP	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
+a64-tc	MP+cas_ld	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
 a64-tc	MP+mfences	forbidden
-a64-tc	MP+xchg	allowed	2847
+a64-tc	MP+xchg	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
 a64-tc	SB	allowed
 a64-tc	SB+cas_lds	forbidden
 a64-tc	SB+cas_lds-fail	forbidden
@@ -113,19 +113,19 @@ c11-tso	SB+cas_lds-fail	allowed
 c11-tso	SB+lockadds	allowed
 c11-tso	SB+mfences	forbidden
 c11-tso	SB+xchgs	allowed
-wasm-arm-llsc	2+2W	allowed	2847
+wasm-arm-llsc	2+2W	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
 wasm-arm-llsc	2+2W+mfences	forbidden
 wasm-arm-llsc	2+2W+xchgs	forbidden
-wasm-arm-llsc	IRIW	allowed	2847
+wasm-arm-llsc	IRIW	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
 wasm-arm-llsc	IRIW+mfences	forbidden
-wasm-arm-llsc	IRIW+xchgs	allowed	2847
-wasm-arm-llsc	LB	allowed	2847
+wasm-arm-llsc	IRIW+xchgs	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
+wasm-arm-llsc	LB	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
 wasm-arm-llsc	LB+mfences	forbidden
 wasm-arm-llsc	LB+xchgs	forbidden
-wasm-arm-llsc	MP	allowed	2847
-wasm-arm-llsc	MP+cas_ld	allowed	2847
+wasm-arm-llsc	MP	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
+wasm-arm-llsc	MP+cas_ld	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
 wasm-arm-llsc	MP+mfences	forbidden
-wasm-arm-llsc	MP+xchg	allowed	2847
+wasm-arm-llsc	MP+xchg	allowed	parallel mode with plain accesses (default build); strict ordering = runtime/tso-atomic opt-in; 2847
 wasm-arm-llsc	SB	allowed
 wasm-arm-llsc	SB+cas_lds	forbidden
 wasm-arm-llsc	SB+cas_lds-fail	forbidden

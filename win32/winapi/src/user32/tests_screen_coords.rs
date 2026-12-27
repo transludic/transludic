@@ -224,14 +224,17 @@ fn cursor(ctx: &mut Context) -> (i32, i32) {
 }
 
 fn canvas_cursor() -> (i32, i32) {
-    let input = crate::user32::state().input.borrow();
-    (input.mouse.x, input.mouse.y)
+    let st = crate::user32::lock();
+    (st.input.mouse.x, st.input.mouse.y)
 }
 
 fn move_to(x: i32, y: i32) {
-    let mouse = crate::user32::state().input.borrow().mouse.at(x, y);
-    let mut queue = crate::user32::state().message_queue.borrow_mut();
-    queue.enqueue_message(host::Message::MouseMove(mouse));
+    let mouse = {
+        let st = crate::user32::lock();
+        let size = super::window::host_window_size_in(&st).unwrap_or((640, 480));
+        st.input.mouse.at_in(x, y, size)
+    };
+    super::message::enqueue_host_message(host::Message::MouseMove(mouse));
 }
 
 /// A windowed (overlapped, not mode-pinned) host window shows its client area on the canvas, so
@@ -265,10 +268,7 @@ fn a_windowed_host_puts_the_canvas_at_its_client_origin() {
             let screen = cursor(ctx);
             assert_eq!(screen, (ox + 5, oy + 7));
             assert_eq!(to_client(ctx, h, screen), (5, 7));
-            crate::user32::state()
-                .message_queue
-                .borrow_mut()
-                .enqueue_message(host::Message::MouseWheel(120));
+            super::message::enqueue_host_message(host::Message::MouseWheel(120));
             let (msg, lparam, _) = take_mouse(ctx);
             assert_eq!(msg, 0x020a);
             assert_eq!(lparam, makelong(ox + 5, oy + 7));
@@ -355,15 +355,12 @@ fn mouse_to_moves_carry_screen_pt_and_client_lparam() {
             ShowCursor(ctx, false);
             assert!(SetCursorPos(ctx, 100, 100));
             let (x0, y0) = canvas_cursor();
-            assert!(crate::user32::state().input.borrow().mouse.drives_own());
-            crate::user32::state()
-                .message_queue
-                .borrow_mut()
-                .enqueue_message(host::Message::MouseTo {
-                    x: 5,
-                    y: 7,
-                    home: false,
-                });
+            assert!(crate::user32::lock().input.mouse.drives_own());
+            super::message::enqueue_host_message(host::Message::MouseTo {
+                x: 5,
+                y: 7,
+                home: false,
+            });
             let mut last = None;
             let mut n = 0;
             while PeekMessageA(ctx, Ptr::new(M), HWND::null(), 0x0200, 0x0200, 1) {

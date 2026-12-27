@@ -502,6 +502,7 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     runtime::set_tsc_source(|| host::host().time_ns());
     runtime::set_divide_error_hook(kernel32::seh_divide_error);
     runtime::set_illegal_instruction_hook(kernel32::seh_illegal_instruction);
+    runtime::set_trap64_hook(kernel32::seh64_trap);
     program::hooks::install_all();
     crate::trace::init(&host::trace_spec());
 
@@ -517,6 +518,9 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
     let mut mappings = Mappings::default();
     mappings.set_limit(memory_size);
     (exe.init)(&mut regs, &mut memory, &mut mappings);
+    // The single-image loader has exactly one translated module. Its init registers lock
+    // semantics before any kernel32 lock or diagnostic can choose a mode.
+    crate::gil::note_translated_modules(1);
     crash::install();
 
     let mut lock = kernel32::lock();
@@ -554,14 +558,40 @@ fn load_bits(exe: &EXEData, long_mode: bool) -> Context {
 pub fn start(ctx: &mut Context, exe: &EXEData) {
     assert!(!ctx.cpu.real_mode);
     crash::set_context(ctx);
+    // Register the first thread's per-thread attention word and termination hooks, matching
+    // `program::run`.
+    // SAFETY: `ctx` stays pinned for the duration of `start`.
+    let _attn = unsafe { runtime::interrupt::register_attention(ctx.thread_id, &ctx.attention) };
+    runtime::interrupt::set_terminate_hook(|ctx| kernel32::is_terminated(ctx.thread_id));
+    runtime::interrupt::set_on_terminated(|_| kernel32::stop_if_terminated());
     stuck::start();
     runtime::interrupt::set_spin_hook(|| {
         crate::trace::note_spin();
         crate::gil::spin();
     });
+    assert!(
+        crate::gil::mode_unselected(),
+        "gil::mode() was selected before gil::install()"
+    );
     crate::gil::install();
     kernel32::init_static_tls(ctx, &[exe.image_base]);
     kernel32::run_tls_callbacks(ctx, 1); // DLL_PROCESS_ATTACH
+    #[cfg(not(target_family = "wasm"))]
+    {
+        if let Err(err) = host::stack::run_on_protected_stack(|| {
+            let _stack_bounds = host::stack::active_stack_bounds()
+                .map(|(lo, hi)| runtime::push_host_stack_bounds(lo, hi));
+            ctx.call_guest(exe.entry_point, &[]);
+        }) {
+            log::warn!(
+                "protected host stack unavailable ({err}); routing through bounded interpreter"
+            );
+            runtime::interrupt::set_max_depth(runtime::interrupt::max_depth().min(200));
+            runtime::interp_api::set_force(vec![], vec![(0, u32::MAX)], None);
+            ctx.call_guest(exe.entry_point, &[]);
+        }
+    }
+    #[cfg(target_family = "wasm")]
     ctx.call_guest(exe.entry_point, &[]);
     // TODO: per Windows, we need to join any spawned threads here.
 }
@@ -1236,6 +1266,56 @@ pub mod test_util {
         assert!(start.elapsed() < std::time::Duration::from_secs(100));
     }
 
+    /// How long a test's threads wait for each other before it has failed.
+    #[cfg(test)]
+    pub(crate) const THREADS_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// A thread of the program: it has its turn, or in parallel mode runs without the global lock.
+    #[cfg(test)]
+    pub(crate) fn guest_thread(
+        body: impl FnOnce() + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        let ticket = crate::gil::thread_created();
+        std::thread::spawn(move || {
+            if crate::gil::parallel() {
+                body();
+                crate::gil::thread_failed(ticket);
+            } else {
+                crate::gil::thread_body(ticket, body);
+            }
+        })
+    }
+
+    /// Ends the process if it isn't dropped in time: the threads of a deadlock never come back.
+    #[cfg(test)]
+    pub(crate) struct Watchdog(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    #[cfg(test)]
+    impl Watchdog {
+        pub(crate) fn new(what: &'static str) -> Self {
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let watched = done.clone();
+            std::thread::spawn(move || {
+                let end = std::time::Instant::now() + THREADS_LIMIT;
+                while !watched.load(std::sync::atomic::Ordering::SeqCst) {
+                    if std::time::Instant::now() > end {
+                        eprintln!("{what}: not done after {THREADS_LIMIT:?}, a deadlock");
+                        std::process::exit(101);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            Watchdog(done)
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for Watchdog {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Push a stdcall/cdecl call's arguments (in order) and the return address, as a caller
     /// would before jumping to the builtin.
     pub fn push_call(ctx: &mut Context, args: &[u32]) {
@@ -1245,5 +1325,101 @@ pub mod test_util {
         }
         ctx.cpu.regs.esp -= 4;
         ctx.memory.write::<u32>(ctx.cpu.regs.esp, RET);
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+    use runtime::Cont;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn start_registers_attention_and_protected_stack() {
+        crate::test_util::in_own_process(
+            concat!(
+                module_path!(),
+                "::start_registers_attention_and_protected_stack"
+            ),
+            start_registers_attention_and_protected_stack_body,
+        );
+    }
+
+    fn start_registers_attention_and_protected_stack_body() {
+        static RAN: AtomicBool = AtomicBool::new(false);
+        fn entry(ctx: &mut Context) -> Cont {
+            RAN.store(true, Ordering::Relaxed);
+            // `start` must have registered this thread's attention word so timer signals land.
+            assert!(
+                runtime::interrupt::signal_thread(ctx.thread_id, runtime::interrupt::ATTN_TIMER,),
+                "start() must register the main thread's attention word"
+            );
+            assert_ne!(
+                ctx.attention.swap(0, Ordering::AcqRel) & runtime::interrupt::ATTN_TIMER,
+                0
+            );
+            #[cfg(target_os = "linux")]
+            {
+                assert!(
+                    host::stack::is_protected(),
+                    "start() must run the entry point on a protected host stack on Linux"
+                );
+                // H446 / H474: `start()` must have pushed the switched stack's bounds via
+                // `runtime::push_host_stack_bounds` before entering the trampoline so that
+                // `host_stack_floor` budgets the 256 MiB protected stack (not the 512 KiB
+                // fallback): recursing >1.25 MiB must never trip `ctx.host_stack_low()`.
+                assert_ne!(
+                    ctx.host_stack_floor, 0,
+                    "start() trampoline must arm host_stack_floor on the protected stack"
+                );
+                let refusals_before = runtime::host_stack_floor_refusals();
+                #[inline(never)]
+                fn deep(ctx: &mut Context, n: u32) -> bool {
+                    let mut pad = [0u8; 4096];
+                    std::hint::black_box(&mut pad);
+                    if ctx.host_stack_low() {
+                        return false;
+                    }
+                    if n == 0 {
+                        return true;
+                    }
+                    deep(ctx, n - 1)
+                }
+                assert!(
+                    deep(ctx, 320),
+                    "H446/H474: >1 MiB recursion on start()'s protected stack must not trip host_stack_low()"
+                );
+                assert_eq!(
+                    runtime::host_stack_floor_refusals(),
+                    refusals_before,
+                    "H446/H474: >1 MiB recursion on start()'s protected stack must produce 0 floor refusals"
+                );
+            }
+            let ret = ctx.pop32();
+            ctx.indirect32(ret)
+        }
+
+        kernel32::init_state(0, 0..0);
+        crate::gil::note_translated_modules(1);
+        let mut ctx = crate::test_util::context();
+        ctx.blocks = runtime::CodeMap::made(&[(
+            runtime::RETURN_FROM_X86_ADDR32,
+            Context::return_from_x86 as runtime::ContFn,
+        )]);
+        let exe = EXEData {
+            image_base: 0,
+            resources: 0..0,
+            blocks: runtime::CodeMap::EMPTY,
+            funcs: runtime::CodeMap::EMPTY,
+            init: |_, _, _| {},
+            entry_point: Cont(entry, 0),
+        };
+        start(&mut ctx, &exe);
+        assert!(RAN.load(Ordering::Relaxed));
+        // Registration guard must have dropped when `start` returned.
+        assert!(!runtime::interrupt::signal_thread(
+            ctx.thread_id,
+            runtime::interrupt::ATTN_TIMER
+        ));
     }
 }

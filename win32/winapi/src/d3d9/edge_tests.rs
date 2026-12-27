@@ -969,7 +969,7 @@ fn surface_get_dc_as_wine() {
         assert_eq!(dcs(), before.1 + 1);
         assert_eq!(S::Release(&mut ctx, made), 0);
         assert_eq!((objects(), dcs()), before);
-        assert!(super::surface_dcs().iter().all(|&(s, _, _)| s != made));
+        assert!(super::lock().surface_dcs.iter().all(|&(s, _, _)| s != made));
     });
 }
 /// ValidateDevice as Wine's (dlls/wined3d/device.c wined3d_device_validate_device). Expected

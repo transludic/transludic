@@ -988,12 +988,7 @@ pub mod IShellLinkA {
     pub static mut VTABLE: u32 = 0;
 
     pub fn try_new(ctx: &mut Context) -> Result<u32, u32> {
-        com::try_new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::try_new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     // Wine: dlls/shell32/shelllink.c IShellLinkA_fnQueryInterface
@@ -1316,12 +1311,7 @@ pub mod IShellLinkW {
     pub static mut VTABLE: u32 = 0;
 
     pub fn try_new(ctx: &mut Context) -> Result<u32, u32> {
-        com::try_new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::try_new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     // Wine: dlls/shell32/shelllink.c IShellLinkW_fnQueryInterface
@@ -1554,12 +1544,7 @@ pub mod IPersistFile {
     pub static mut VTABLE: u32 = 0;
 
     pub fn try_new(ctx: &mut Context) -> Result<u32, u32> {
-        com::try_new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::try_new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     // Wine: dlls/shell32/shelllink.c IPersistFile_fnQueryInterface

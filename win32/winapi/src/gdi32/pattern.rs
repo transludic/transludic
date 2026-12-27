@@ -73,6 +73,11 @@ fn copy_rows(fmt: &Bitmap, src: &[u8], src_stride: usize, bottom_up: bool) -> Op
 }
 
 impl Pattern {
+    #[cfg(test)]
+    pub(super) fn rows(&self) -> &[u8] {
+        &self.rows
+    }
+
     /// CreatePatternBrush's copy of bitmap `bmp` (Wine: brush.c copy_bitmap, the bitmap's
     /// image in its own format). None for an empty bitmap.
     pub(crate) fn of_bitmap(mem: &runtime::Memory, bmp: &Bitmap) -> Option<Pattern> {

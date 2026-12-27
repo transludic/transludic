@@ -60,7 +60,8 @@ fn mouse_button_specific_instances_offset_by_three() {
 
             // Press mouse buttons 0 and 1 (left and right); leave buttons 2 and 3 up.
             {
-                let mut input = user32::state().input.borrow_mut();
+                let mut u32_st = user32::lock();
+                let input = &mut u32_st.input;
                 input.mouse.buttons = [user32::KEY_DOWN, user32::KEY_DOWN, 0, 0];
             }
             ctx.memory.write::<[u8; 8]>(STATE, [0xff; 8]);
@@ -104,7 +105,8 @@ fn mouse_button_specific_instances_offset_by_three() {
             assert_eq!(IDirectInputDevice::SetDataFormat(ctx, DEV, DF), DI_OK);
             assert_eq!(IDirectInputDevice::Acquire(ctx, DEV), DI_OK);
             {
-                let mut input = user32::state().input.borrow_mut();
+                let mut u32_st = user32::lock();
+                let input = &mut u32_st.input;
                 input.mouse.buttons = [0, user32::KEY_DOWN, 0, 0];
             }
             ctx.memory.write::<[u8; 4]>(STATE, [0xff; 4]);

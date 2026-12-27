@@ -238,10 +238,10 @@ fn write_statstg(ctx: &mut Context, p: u32, ty: u32, size: u32) {
 
 /// A new stream object on the record `global`, at position `pos`.
 fn new_stream(ctx: &mut Context, global: u32, pos: u32) -> Result<u32, u32> {
-    let obj = com::try_new_object(
+    let obj = com::try_new_object_ptr(
         ctx,
         DLL,
-        unsafe { &mut *std::ptr::addr_of_mut!(IStream::VTABLE) },
+        std::ptr::addr_of_mut!(IStream::VTABLE),
         IStream::EXPORTS,
     )?;
     state(|s| {
@@ -309,10 +309,10 @@ pub fn create_ilockbytes_on_hglobal(
     let Some(global) = new_global(ctx, hglobal, delete) else {
         return E_OUTOFMEMORY;
     };
-    match com::try_new_object(
+    match com::try_new_object_ptr(
         ctx,
         DLL,
-        unsafe { &mut *std::ptr::addr_of_mut!(ILockBytes::VTABLE) },
+        std::ptr::addr_of_mut!(ILockBytes::VTABLE),
         ILockBytes::EXPORTS,
     ) {
         Ok(obj) => {

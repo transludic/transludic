@@ -1,4 +1,6 @@
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
+
+use crate::gil::lock_audit::{self, RankedMutexGuard};
 
 mod time;
 pub use time::*;
@@ -19,17 +21,20 @@ pub use mmio::*;
 pub struct State {
     timers: Vec<Timer>,
     next_timer_id: u32,
+    published_due: Option<u32>,
     wave: Option<wave::State>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     timers: Vec::new(),
     next_timer_id: 0,
+    published_due: None,
     wave: None,
 });
 
-pub fn state() -> MutexGuard<'static, State> {
-    STATE.lock().unwrap()
+pub fn state() -> RankedMutexGuard<State> {
+    let audit = lock_audit::push(lock_audit::D3D_GDI_AUDIO, "winmm::STATE");
+    RankedMutexGuard::new(STATE.lock().unwrap(), audit)
 }
 
 mod unimpl;
@@ -56,6 +61,10 @@ mod tests_playsound_async;
 #[cfg(test)]
 #[path = "tests_mcistring.rs"]
 mod tests_mcistring;
+
+#[cfg(test)]
+#[path = "nolock_audio_tests.rs"]
+mod nolock_audio_tests;
 
 #[cfg(test)]
 #[path = "tests_mci_texts.rs"]

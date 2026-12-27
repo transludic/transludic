@@ -472,14 +472,25 @@ pub fn create(w: u32, h: u32) {
 /// afresh (create).
 /// False when no compat context is live (the handle isn't a context any more).
 pub fn delete_context() -> bool {
-    let (deleted, last) = match FRONT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        Some(f) if f.contexts > 0 => {
-            f.contexts = f.contexts.saturating_sub(1);
-            (true, f.contexts == 0)
-        }
-        _ => (false, false),
+    // The front end stays locked until what the last context leaves is gone: another thread's
+    // wglCreateContext makes the next one after that, and keeps its display lists. (Lock order:
+    // FRONT, then CURRENT_TIDS or the display lists.)
+    let mut front = FRONT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(f) = front.as_mut().filter(|f| f.contexts > 0) else {
+        return false;
     };
-    if last {
+    f.contexts = f.contexts.saturating_sub(1);
+    if f.contexts == 0 {
+        #[cfg(test)]
+        {
+            let hook = TEST_LAST_CONTEXT_DELETED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         CURRENT_TIDS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -488,8 +499,13 @@ pub fn delete_context() -> bool {
         // deleted so the next context never inherits stale list definitions.
         crate::opengl32::list::reset_compat();
     }
-    deleted
+    true
 }
+
+/// Run once, when the last context is counted out and its display lists are still there.
+#[cfg(test)]
+pub(crate) static TEST_LAST_CONTEXT_DELETED: Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    Mutex::new(None);
 
 /// Tests: drop the global front end so a test running on another thread creates its WebGPU
 /// resources against that thread's `webgpu::native::PLAYER`.

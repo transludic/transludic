@@ -17,6 +17,13 @@ pub struct Indirect<'a> {
     /// The text is for wasm alone (tc --target wasm): shared words are read with plain loads
     /// (`shared_load`). Off, it does for every target.
     pub wasm: bool,
+    /// Emit software TSO memory ordering on escaped guest accesses for weakly-ordered targets
+    /// (ARM64, Wasm32; `#2847`). Off for x86-64 (hardware TSO).
+    pub tso: bool,
+    /// Flat-DOS Mode X (`tc --vga-planar`, issue #2852): guard guest memory accesses against the
+    /// `0xA0000..0xB0000` VGA planar window when `@tcir_vga_planar_active != 0`. Off for all
+    /// Win32 and non-planar DOS modules (zero extra IR).
+    pub vga_planar: bool,
     /// tc's Rust-mode plans, indexed by function and then block PC.
     pub depths: Option<&'a HashMap<u32, HashMap<u32, usize>>>,
     pub(super) sites: HashMap<u32, Sites<'a>>,
@@ -44,11 +51,23 @@ pub struct Indirect<'a> {
     /// Function -> the pcs it can be entered at from outside (tc codegen/kept.rs); without
     /// this list, or without the function in it, at each of its blocks.
     pub kept: Option<HashMap<u32, BTreeSet<u32>>>,
+    /// Optional separate kept-entry map for depth-checked targets (wasm32 and portable `.ll`:
+    /// outermost loop headers + recursive-function returns). Falls back to `kept` when `None`.
+    pub kept_wasm: Option<HashMap<u32, BTreeSet<u32>>>,
     /// The functions that leave the flags word in the CPU state at an ordinary return (tc
     /// codegen/callflags.rs); None: every one does.
     pub(super) returns_flags: Option<BTreeSet<u32>>,
     /// The functions that read the flags they are entered with; None: every one may.
     pub(super) reads_flags: Option<BTreeSet<u32>>,
+    /// Indirect (table) call PCs whose returned flags are read: caller zeroes `ret_flags_esp`
+    /// before the call and verifies `ret_flags_esp == esp` on return.
+    pub(super) pointer_flag_calls: BTreeSet<u32>,
+    /// Return address -> call instruction PC for every call in `pointer_flag_calls`: checked
+    /// on trampoline-resumed entries.
+    pub(super) pointer_flag_resumes: BTreeMap<u32, u32>,
+    /// Functions that may return flags through a call in `pointer_flag_calls`: store post-`ret`
+    /// ESP into `ret_flags_esp` at `ret`.
+    pub(super) pointer_returns_flags: BTreeSet<u32>,
     /// Which dwords of the vector registers each function hands over at its calls and ways out;
     /// None, or a function not in it: all of them.
     pub words: Option<std::collections::BTreeMap<u32, crate::facts::words::Words>>,
@@ -62,6 +81,8 @@ pub struct Indirect<'a> {
     /// The row of the x86-64 modules (llvm_body.rs's form; tc always sets it, and writes the
     /// wasm32 modules in that form too). None: the portable form, the registers in the state.
     pub registers: Option<&'static crate::calls::Row>,
+    /// Module coverage byte array symbol name (`tcir_cov_<hash>`) when `TC_COVERAGE` is active.
+    pub cov_sym: Option<String>,
 }
 
 fn constant(b: &Block, v: V) -> Option<u32> {
@@ -173,7 +194,11 @@ fn stack_slot(b: &Block, mut v: V) -> bool {
 /// calls to direct, nonrecursive targets invoked via their normal shims.
 fn object_callback(r: &Region) -> Option<usize> {
     let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
-    if r.split || r.blocks.len() > 32 || cost > 1024 || !r.entries.iter().any(|&(pc, _)| pc == r.pc)
+    if r.split
+        || r.hooked
+        || r.blocks.len() > 32
+        || cost > 1024
+        || !r.entries.iter().any(|&(pc, _)| pc == r.pc)
     {
         return None;
     }
@@ -204,6 +229,16 @@ impl<'a> Indirect<'a> {
         self.kept.as_ref()?.get(&r.pc).cloned()
     }
 
+    /// The kept entries of `r` for depth-checked targets (wasm32 / portable `.ll`), falling back
+    /// to `kept` when `kept_wasm` is unset.
+    pub(super) fn entries_of_wasm(&self, r: &Region) -> Option<BTreeSet<u32>> {
+        self.kept_wasm
+            .as_ref()
+            .or(self.kept.as_ref())?
+            .get(&r.pc)
+            .cloned()
+    }
+
     /// Only `marks` store the flags they return with: nothing reads any other's.
     pub fn return_flags(&mut self, marks: BTreeSet<u32>) {
         self.returns_flags = Some(marks);
@@ -216,12 +251,32 @@ impl<'a> Indirect<'a> {
         self.reads_flags = Some(marks);
     }
 
+    /// Record pointer/table calls whose returned flags are read, their resume addresses
+    /// (`next_ip -> call_at`), and the callees that may return flags through them (issue 3130).
+    pub fn pointer_flags(
+        &mut self,
+        calls: BTreeSet<u32>,
+        resumes: BTreeMap<u32, u32>,
+        callees: BTreeSet<u32>,
+    ) {
+        self.pointer_flag_calls = calls;
+        self.pointer_flag_resumes = resumes;
+        self.pointer_returns_flags = callees;
+    }
+
     pub fn new(regions: &'a [Region], image: &[u8], available: impl Fn(u32) -> bool) -> Self {
         let mut plan = Self::default();
+        // H322: compute single-region stack cleanups once per function for H281/H319 lookups.
+        for r in regions {
+            if let Some(p) = body::direct_ret_pop(r) {
+                plan.bodies.ret_pop.insert(r.pc, p);
+            }
+        }
+        let ret_pop = |t: u32| plan.bodies.ret_pop.get(&t).copied();
         let leaves: HashMap<_, _> = regions
             .iter()
             .filter_map(|r| {
-                if !leaf::eligible(r) && !leaf::guarded(r) {
+                if !leaf::eligible(r) && !leaf::guarded(r, &ret_pop) {
                     return None;
                 }
                 let cost = r.blocks.iter().map(|b| b.ops.len()).sum::<usize>();
@@ -322,7 +377,7 @@ impl<'a> Indirect<'a> {
                 || r.blocks
                     .iter()
                     .flat_map(|b| &b.ops)
-                    .any(|o| matches!(o, Op::Count(_)))
+                    .any(|o| matches!(o, Op::Count(_) | Op::Cov { .. }))
             {
                 continue;
             }
@@ -432,6 +487,9 @@ impl<'a> Indirect<'a> {
             }
         }
         for r in regions {
+            if r.hooked {
+                plan.dead_returns.remove(&r.pc);
+            }
             if direct.contains(&r.pc)
                 && available(r.pc)
                 && let Some(summary) = abi::summary(r)
@@ -439,7 +497,9 @@ impl<'a> Indirect<'a> {
                 plan.summaries.insert(r.pc, summary);
             }
         }
-        plan.signatures = abi::signatures(regions, &plan.summaries, &available);
+        plan.signatures = abi::signatures(regions, &plan.summaries, &available, &|t| {
+            plan.bodies.ret_pop.get(&t).copied()
+        });
         plan
     }
 
@@ -538,7 +598,12 @@ impl<'a> Indirect<'a> {
 /// even a different PC can evict a slot or rebind arbitrary code. Interrupts
 /// change the depth limit, which call_primary still checks on every hit. The
 /// trampoline runs handlers only after we return, losing all local bits.
-pub(super) fn reusable(r: &Region, sites: &Sites<'_>, leaves: &[&Region]) -> Vec<u32> {
+pub(super) fn reusable(
+    r: &Region,
+    sites: &Sites<'_>,
+    leaves: &[&Region],
+    callee_pop: &dyn Fn(u32) -> Option<i32>,
+) -> Vec<u32> {
     let mut looped = false;
     for (i, b) in r.blocks.iter().enumerate() {
         for op in &b.ops {
@@ -588,8 +653,8 @@ pub(super) fn reusable(r: &Region, sites: &Sites<'_>, leaves: &[&Region]) -> Vec
                     .flat_map(|b| &b.ops)
                     .any(|op| matches!(op, Op::BrIf(..)))
                 && !leaf::inline_return(l)
-                && !leaf::guarded(l)
-                && !leaf::guarded_regs(l, leaves)
+                && !leaf::guarded(l, callee_pop)
+                && !leaf::guarded_regs(l, leaves, callee_pop)
         })
     {
         return bodies.iter().map(|l| l.pc).collect();
@@ -597,15 +662,16 @@ pub(super) fn reusable(r: &Region, sites: &Sites<'_>, leaves: &[&Region]) -> Vec
     // A guarded callback can borrow its caller's mask when the
     // private copy has exactly one possible call out. Keep every
     // resume entry on the same signature as the primary path.
-    let guards = vec_mask(r) == 0 && primary_entry(r, leaves, Addresses::Wrapping).is_none();
+    let guards =
+        vec_mask(r) == 0 && primary_entry(r, leaves, Addresses::Wrapping, callee_pop).is_none();
     sites
         .values()
         .flatten()
         .filter(|body| {
             leaf::eligible(body)
                 || guards
-                    && leaf::guarded(body)
-                    && leaf::guarded_regs(body, leaves)
+                    && leaf::guarded(body, callee_pop)
+                    && leaf::guarded_regs(body, leaves, callee_pop)
                     && !called_by_a_sibling(body, leaves)
         })
         .map(|r| r.pc)
@@ -639,6 +705,7 @@ pub(super) fn callback_loops(
     sites: &Sites<'_>,
     leaves: &[&Region],
     forwarded: &[u32],
+    callee_pop: &dyn Fn(u32) -> Option<i32>,
 ) -> CallbackLoops {
     let mut private = vec![None; r.blocks.len()];
     let mut guarded = vec![false; r.blocks.len()];
@@ -656,7 +723,9 @@ pub(super) fn callback_loops(
                 // The hot path through a guarded helper can return
                 // without publishing the register file. It does not
                 // require a direct backedge from the continuation.
-                guarded[bi] = bodies.iter().any(|l| leaf::guarded_regs(l, leaves));
+                guarded[bi] = bodies
+                    .iter()
+                    .any(|l| leaf::guarded_regs(l, leaves, callee_pop));
             }
         }
     }
@@ -693,7 +762,12 @@ pub(super) fn callback_loops(
 /// Several callbacks in one loop can carry values straight through their
 /// returns. Keep arbitrary resume inputs out of the ordinary continuations
 /// so the optimizer can sink unused return flags to the exceptional edges.
-pub(super) fn callback_entry(r: &Region, sites: &Sites<'_>, leaves: &[&Region]) -> Option<usize> {
+pub(super) fn callback_entry(
+    r: &Region,
+    sites: &Sites<'_>,
+    leaves: &[&Region],
+    callee_pop: &dyn Fn(u32) -> Option<i32>,
+) -> Option<usize> {
     if r.split
         || r.blocks.len() > 32
         || r.entries.len() < 2
@@ -703,16 +777,15 @@ pub(super) fn callback_entry(r: &Region, sites: &Sites<'_>, leaves: &[&Region]) 
         // A guarded callback can borrow the checked-target mask.
         // Only the primary copy provides that argument, so leave any
         // module needing that shared signature unsplit.
-        || !sites
-            .values()
-            .flatten()
-            .all(|l| vec_mask(l) == 0 && leaf::eligible(l) && !leaf::guarded_regs(l, leaves))
+        || !sites.values().flatten().all(|l| {
+            vec_mask(l) == 0 && leaf::eligible(l) && !leaf::guarded_regs(l, leaves, callee_pop)
+        })
     {
         return None;
     }
-    let forwarded = leaf::forwardable(r, leaves, false);
+    let forwarded = leaf::forwardable(r, leaves, false, callee_pop);
     let entry = r.entries.iter().find(|&&(pc, _)| pc == r.pc)?.1;
-    callback_loops(r, sites, leaves, &forwarded)
+    callback_loops(r, sites, leaves, &forwarded, callee_pop)
         .chained
         .then_some(entry as usize)
 }
@@ -988,7 +1061,8 @@ impl Lx<'_> {
                 self.invalidate_indirect();
             }
             let expected = self.dead_return(c, pc);
-            self.call_primary(&name, pc, c, leaf || leaf::guarded(body), expected, 0);
+            let guarded = leaf::guarded(body, &|t| self.ret_pop(t));
+            self.call_primary(&name, pc, c, leaf || guarded, expected, 0);
             incoming.push(format!("[ {name}r, %{} ]", self.cur));
             let suffix = if i == 0 { "cb0" } else { "cb1" };
             if !short || !self.callback_latch(c, &name, &join, suffix) {

@@ -2,7 +2,7 @@
 //! lowered with them, where they leave the compiled code, and what tc reports.
 
 use super::CodeGen;
-use super::kept::{LOOP, OUTSIDE, RETURN, START, STEP, TAKEN};
+use super::kept::{LOOP, OUTSIDE, START, STEP, TAKEN};
 use super::tcir_steps::{Kind, Reach, Site, Steps, list, mark_reach, stops_warning};
 use crate::gather::{EntryPoint, Gather, IP};
 use crate::{Module, State, WindowsModule, ir};
@@ -90,12 +90,16 @@ fn on(forced: &[u32]) -> Option<Steps> {
     })
 }
 
-/// A DOS program's code gets no step: a function is refused, for the instruction, or lowered
-/// without one (sldt: the DOS host's report, front_dos.rs).
+/// A flat DOS module steps instructions IR doesn't lower (R14: verr, arpl, verw, ud0,
+/// reservednop) just like 32-bit Windows, while still lowering DOS-specific forms directly
+/// without a step (sldt: the DOS host's report, front_dos.rs).
 #[test]
-fn ir_steps_none_in_dos_code() {
+fn ir_steps_in_dos_code() {
     let s = module(on(&[]), true);
-    assert_eq!(lower(&s, 0x1000).err(), Some(("unsupported", 0x1002)));
+    let (r, sites) = lower(&s, 0x1000).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(traps(&r), BTreeSet::from([0x1002, 0x100b]));
+    assert_eq!(sites.len(), 2);
+    assert!(sites.iter().all(|s| s.kind == Kind::Stops));
     let (r, sites) = lower(&s, 0x1020).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!((traps(&r), sites), (BTreeSet::new(), Vec::new()));
 }
@@ -187,14 +191,13 @@ fn ir_steps_keep_the_way_back() {
             (0x1002, LOOP),
             (0x1005, STEP),
             (0x100e, STEP),
-            (0x1013, RETURN),
         ],
         vec![(0x1020, called)],
         vec![(0x1030, entry)],
     ];
     assert_eq!(kept(on(&[])), want);
     let plain = [
-        vec![(0x1000, entry), (0x1013, RETURN)],
+        vec![(0x1000, entry)],
         vec![(0x1020, called)],
         vec![(0x1030, entry)],
     ];

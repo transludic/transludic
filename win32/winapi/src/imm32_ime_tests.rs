@@ -34,11 +34,7 @@ fn window(hwnd: u32) {
         style_hidden: false,
         tid: 0,
     };
-    crate::user32::state()
-        .windows
-        .borrow_mut()
-        .windows
-        .insert(hwnd, info);
+    crate::user32::lock().windows.windows.insert(hwnd, info);
 }
 
 fn rd(ctx: &Context, addr: u32) -> u32 {
