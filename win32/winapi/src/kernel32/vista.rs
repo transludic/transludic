@@ -27,7 +27,8 @@ use runtime::Context;
 
 use super::wide::{file_attributes, find_data_w, put_wstr, wstr};
 use crate::{
-    HANDLE, Ptr,
+    HANDLE, Ptr, Uptr,
+    guest::{read_ptr, write_ptr},
     kernel32::{self, Object, find_entries, lock, set_last_error},
 };
 
@@ -207,6 +208,27 @@ fn run_once_status_to_error(status: u32) -> u32 {
     }
 }
 
+/// The INIT_ONCE word (winnt.h RTL_RUN_ONCE: one PVOID, so 8 bytes in a 64-bit program): the
+/// context with the state in its low two bits.
+fn once_load(ctx: &Context, once: u32) -> u64 {
+    if ctx.cpu.long_mode() {
+        ctx.memory.atomic_load::<u64>(once)
+    } else {
+        u64::from(ctx.memory.atomic_load::<u32>(once))
+    }
+}
+
+/// Compare-and-swap of the INIT_ONCE word; whether it was `old`.
+fn once_cas(ctx: &Context, once: u32, old: u64, new: u64) -> bool {
+    if ctx.cpu.long_mode() {
+        ctx.memory.atomic_cas::<u64>(once, old, new).is_ok()
+    } else {
+        ctx.memory
+            .atomic_cas::<u32>(once, old as u32, new as u32)
+            .is_ok()
+    }
+}
+
 /// RtlRunOnceBeginInitialize core state machine.
 // Wine: dlls/ntdll/sync.c RtlRunOnceBeginInitialize
 pub(crate) fn rtl_run_once_begin(
@@ -219,18 +241,18 @@ pub(crate) fn rtl_run_once_begin(
         if flags & RTL_RUN_ONCE_ASYNC != 0 {
             return STATUS_INVALID_PARAMETER;
         }
-        let val = ctx.memory.atomic_load::<u32>(once);
+        let val = once_load(ctx, once);
         if val & 3 != 2 {
             return STATUS_UNSUCCESSFUL;
         }
         if context_ptr != 0 {
-            ctx.memory.write::<u32>(context_ptr, val & !3);
+            write_ptr(ctx, context_ptr, val & !3);
         }
         return STATUS_SUCCESS;
     }
 
     loop {
-        let val = ctx.memory.atomic_load::<u32>(once);
+        let val = once_load(ctx, once);
         match val & 3 {
             0 => {
                 let target = if flags & RTL_RUN_ONCE_ASYNC != 0 {
@@ -238,7 +260,7 @@ pub(crate) fn rtl_run_once_begin(
                 } else {
                     1
                 };
-                if ctx.memory.atomic_cas::<u32>(once, 0, target).is_ok() {
+                if once_cas(ctx, once, 0, target) {
                     return STATUS_PENDING;
                 }
             }
@@ -251,13 +273,13 @@ pub(crate) fn rtl_run_once_begin(
                 }
                 let _ = crate::gil::wait_until(
                     None,
-                    || (ctx.memory.atomic_load::<u32>(once) & 3 != 1).then_some(()),
+                    || (once_load(ctx, once) & 3 != 1).then_some(()),
                     || None,
                 );
             }
             2 => {
                 if context_ptr != 0 {
-                    ctx.memory.write::<u32>(context_ptr, val & !3);
+                    write_ptr(ctx, context_ptr, val & !3);
                 }
                 return STATUS_SUCCESS;
             }
@@ -274,7 +296,7 @@ pub(crate) fn rtl_run_once_begin(
 
 /// RtlRunOnceComplete core state machine.
 // Wine: dlls/ntdll/sync.c RtlRunOnceComplete
-pub(crate) fn rtl_run_once_complete(ctx: &mut Context, once: u32, flags: u32, context: u32) -> u32 {
+pub(crate) fn rtl_run_once_complete(ctx: &mut Context, once: u32, flags: u32, context: u64) -> u32 {
     if context & 3 != 0 {
         return STATUS_INVALID_PARAMETER;
     }
@@ -288,10 +310,10 @@ pub(crate) fn rtl_run_once_complete(ctx: &mut Context, once: u32, flags: u32, co
     };
 
     loop {
-        let val = ctx.memory.atomic_load::<u32>(once);
+        let val = once_load(ctx, once);
         match val & 3 {
             1 => {
-                if ctx.memory.atomic_cas::<u32>(once, val, new_val).is_ok() {
+                if once_cas(ctx, once, val, new_val) {
                     crate::gil::signal();
                     return STATUS_SUCCESS;
                 }
@@ -300,7 +322,7 @@ pub(crate) fn rtl_run_once_complete(ctx: &mut Context, once: u32, flags: u32, co
                 if flags & RTL_RUN_ONCE_ASYNC == 0 {
                     return STATUS_INVALID_PARAMETER;
                 }
-                if ctx.memory.atomic_cas::<u32>(once, val, new_val).is_ok() {
+                if once_cas(ctx, once, val, new_val) {
                     crate::gil::signal();
                     return STATUS_SUCCESS;
                 }
@@ -316,7 +338,7 @@ pub(crate) fn rtl_run_once_execute(
     ctx: &mut Context,
     once: u32,
     func: u32,
-    param: u32,
+    param: u64,
     context_ptr: u32,
 ) -> u32 {
     let ret = rtl_run_once_begin(ctx, once, 0, context_ptr);
@@ -324,13 +346,13 @@ pub(crate) fn rtl_run_once_execute(
         return ret;
     }
     let f = ctx.indirect32(func);
-    let ok = ctx.call_guest(f, &[once, param, context_ptr]);
+    let ok = super::thread::call_with_values(ctx, f, &[once.into(), param, context_ptr.into()]);
     if ok == 0 {
         rtl_run_once_complete(ctx, once, RTL_RUN_ONCE_INIT_FAILED, 0);
         return STATUS_UNSUCCESSFUL;
     }
     let c = if context_ptr != 0 {
-        ctx.memory.read::<u32>(context_ptr)
+        read_ptr(ctx, context_ptr).unwrap_or(0)
     } else {
         0
     };
@@ -340,7 +362,7 @@ pub(crate) fn rtl_run_once_execute(
 // Wine: dlls/ntdll/sync.c RtlRunOnceInitialize
 #[win32_derive::dllexport]
 pub fn InitOnceInitialize(ctx: &mut Context, InitOnce: u32) {
-    ctx.memory.write::<u32>(InitOnce, 0);
+    write_ptr(ctx, InitOnce, 0);
 }
 
 // Wine: dlls/kernelbase/sync.c InitOnceBeginInitialize
@@ -367,8 +389,8 @@ pub fn InitOnceBeginInitialize(
 
 // Wine: dlls/kernelbase/sync.c InitOnceComplete
 #[win32_derive::dllexport]
-pub fn InitOnceComplete(ctx: &mut Context, lpInitOnce: u32, dwFlags: u32, lpContext: u32) -> bool {
-    let status = rtl_run_once_complete(ctx, lpInitOnce, dwFlags, lpContext);
+pub fn InitOnceComplete(ctx: &mut Context, lpInitOnce: u32, dwFlags: u32, lpContext: Uptr) -> bool {
+    let status = rtl_run_once_complete(ctx, lpInitOnce, dwFlags, lpContext.0);
     if status == STATUS_SUCCESS {
         true
     } else {
@@ -383,10 +405,10 @@ pub fn InitOnceExecuteOnce(
     ctx: &mut Context,
     InitOnce: u32,
     InitFn: u32,
-    Parameter: u32,
+    Parameter: Uptr,
     Context: u32,
 ) -> bool {
-    rtl_run_once_execute(ctx, InitOnce, InitFn, Parameter, Context) == STATUS_SUCCESS
+    rtl_run_once_execute(ctx, InitOnce, InitFn, Parameter.0, Context) == STATUS_SUCCESS
 }
 
 // provenance: wine-data dlls/ntdll/unix/system.c init_shared_data_cpuinfo (lines 549-571) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)

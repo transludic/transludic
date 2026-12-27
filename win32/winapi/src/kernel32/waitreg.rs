@@ -13,7 +13,8 @@ use std::sync::{
 use runtime::Context;
 
 use crate::{
-    HANDLE, Ptr,
+    HANDLE, Ptr, Uptr,
+    guest::{read_ptr, write_handle, write_ptr},
     kernel32::{Object, lock, set_last_error},
 };
 
@@ -150,7 +151,7 @@ pub fn RegisterWaitForSingleObjectEx(
     ctx: &mut Context,
     hObject: HANDLE,
     Callback: u32,
-    Context_: u32,
+    Context_: Uptr,
     dwMilliseconds: u32,
     dwFlags: u32,
 ) -> HANDLE {
@@ -185,7 +186,7 @@ pub fn RegisterWaitForSingleObject(
     phNewWaitObject: Ptr<u32>,
     hObject: HANDLE,
     Callback: u32,
-    Context_: u32,
+    Context_: Uptr,
     dwMilliseconds: u32,
     dwFlags: u32,
 ) -> bool {
@@ -210,7 +211,7 @@ fn register_wait(
     ctx: &mut Context,
     hObject: HANDLE,
     Callback: u32,
-    Context_: u32,
+    Context_: Uptr,
     dwMilliseconds: u32,
     dwFlags: u32,
     out: Option<u32>,
@@ -276,16 +277,9 @@ fn register_wait(
     // put back if the thread doesn't start. A NULL out, where Wine faults, is ERROR_NOACCESS.
     let mut saved = None;
     if let Some(out) = out {
-        let old =
-            crate::guest::user_bytes(&ctx.memory, out, 4).and_then(|b| <[u8; 4]>::try_from(b).ok());
-        match old {
-            Some(old)
-                if crate::guest::write_user(
-                    &mut ctx.memory,
-                    out,
-                    &cancel.to_raw().to_le_bytes(),
-                ) =>
-            {
+        // (A HANDLE: 8 bytes in a 64-bit program.)
+        match read_ptr(ctx, out) {
+            Some(old) if write_handle(ctx, out, cancel.to_raw()) => {
                 saved = Some((out, old));
             }
             _ => {
@@ -365,7 +359,7 @@ fn register_wait(
                 }
             };
             let f = ctx.indirect32(Callback);
-            ctx.call_guest(f, &[Context_, fired]);
+            super::thread::call_with_values(ctx, f, &[Context_.0, fired.into()]);
             w.state().running = false;
             if once {
                 break;
@@ -386,7 +380,7 @@ fn register_wait(
         // object, and `out` is as it was.
         waits().retain(|(k, _)| *k != cancel.to_raw());
         if let Some((out, old)) = saved {
-            crate::guest::write_user(&mut ctx.memory, out, &old);
+            write_ptr(ctx, out, old);
         }
         super::event::close(cancel);
         super::event::close(cancel);

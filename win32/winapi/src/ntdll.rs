@@ -197,7 +197,7 @@ pub fn RtlInterlockedPushListSList(ctx: &mut Context, last: u32, count: u32) -> 
 // Wine: dlls/ntdll/sync.c RtlRunOnceInitialize
 #[win32_derive::dllexport]
 pub fn RtlRunOnceInitialize(ctx: &mut Context, once: u32) {
-    ctx.memory.write::<u32>(once, 0);
+    crate::guest::write_ptr(ctx, once, 0);
 }
 
 // Wine: dlls/ntdll/sync.c RtlRunOnceBeginInitialize
@@ -213,8 +213,8 @@ pub fn RtlRunOnceBeginInitialize(
 
 // Wine: dlls/ntdll/sync.c RtlRunOnceComplete
 #[win32_derive::dllexport]
-pub fn RtlRunOnceComplete(ctx: &mut Context, once: u32, flags: u32, context: u32) -> u32 {
-    crate::kernel32::rtl_run_once_complete(ctx, once, flags, context)
+pub fn RtlRunOnceComplete(ctx: &mut Context, once: u32, flags: u32, context: crate::Uptr) -> u32 {
+    crate::kernel32::rtl_run_once_complete(ctx, once, flags, context.0)
 }
 
 // Wine: dlls/ntdll/sync.c RtlRunOnceExecuteOnce
@@ -223,10 +223,10 @@ pub fn RtlRunOnceExecuteOnce(
     ctx: &mut Context,
     once: u32,
     func: u32,
-    param: u32,
+    param: crate::Uptr,
     context_ptr: u32,
 ) -> u32 {
-    crate::kernel32::rtl_run_once_execute(ctx, once, func, param, context_ptr)
+    crate::kernel32::rtl_run_once_execute(ctx, once, func, param.0, context_ptr)
 }
 
 // --- heap helpers ---------------------------------------------------------------------------

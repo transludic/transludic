@@ -417,7 +417,7 @@ fn registered_wait_callbacks() {
                 ctx,
                 handle,
                 cb,
-                complete.to_raw(),
+                complete.to_raw().into(),
                 u32::MAX,
                 8,
             );
@@ -436,7 +436,7 @@ fn registered_wait_callbacks() {
                 ctx,
                 handle,
                 cb,
-                complete.to_raw(),
+                complete.to_raw().into(),
                 u32::MAX,
                 8,
             );
@@ -454,7 +454,7 @@ fn registered_wait_callbacks() {
                 ctx,
                 handle,
                 cb,
-                complete.to_raw(),
+                complete.to_raw().into(),
                 u32::MAX,
                 8,
             );
@@ -470,7 +470,14 @@ fn registered_wait_callbacks() {
 
             // A 0 ms timeout: TimerOrWaitFired TRUE.
             assert!(super::ResetEvent(ctx, handle));
-            let w = super::RegisterWaitForSingleObjectEx(ctx, handle, cb, complete.to_raw(), 0, 8);
+            let w = super::RegisterWaitForSingleObjectEx(
+                ctx,
+                handle,
+                cb,
+                complete.to_raw().into(),
+                0,
+                8,
+            );
             assert!(!w.is_null());
             assert_eq!(super::WaitForSingleObject(ctx, complete, u32::MAX), 0);
             let seen = wait_seen();
@@ -508,7 +515,7 @@ fn unregistered_wait_stops_firing() {
                 ctx,
                 handle,
                 cb,
-                complete.to_raw(),
+                complete.to_raw().into(),
                 u32::MAX,
                 0,
             );
@@ -534,7 +541,7 @@ fn unregistered_wait_stops_firing() {
                     ctx,
                     handle,
                     cb,
-                    complete.to_raw(),
+                    complete.to_raw().into(),
                     u32::MAX,
                     8,
                 );
@@ -569,8 +576,14 @@ fn registered_wait_handles() {
         let complete = super::CreateEventW(ctx, Ptr::new(0), false, false, Ptr::new(0));
 
         // NULL: registered, never fires.
-        let w =
-            super::RegisterWaitForSingleObjectEx(ctx, HANDLE::null(), cb, complete.to_raw(), 0, 8);
+        let w = super::RegisterWaitForSingleObjectEx(
+            ctx,
+            HANDLE::null(),
+            cb,
+            complete.to_raw().into(),
+            0,
+            8,
+        );
         assert!(!w.is_null());
         assert_eq!(super::WaitForSingleObject(ctx, complete, 200), 0x102);
         assert!(super::UnregisterWait(ctx, w.to_raw()));
@@ -579,7 +592,7 @@ fn registered_wait_handles() {
             ctx,
             HANDLE::from_raw(0x4321),
             cb,
-            complete.to_raw(),
+            complete.to_raw().into(),
             0,
             8,
         );
@@ -599,7 +612,7 @@ fn registered_wait_handles() {
             ctx,
             HANDLE::from_raw(-10i32 as u32),
             cb,
-            complete.to_raw(),
+            complete.to_raw().into(),
             u32::MAX,
             8,
         );
@@ -616,8 +629,14 @@ fn registered_wait_handles() {
         let before = super::waitreg::registered();
         super::thread::FAIL_SPAWN.store(true, std::sync::atomic::Ordering::Relaxed);
         set_last_error(0);
-        let w =
-            super::RegisterWaitForSingleObjectEx(ctx, handle, cb, complete.to_raw(), u32::MAX, 8);
+        let w = super::RegisterWaitForSingleObjectEx(
+            ctx,
+            handle,
+            cb,
+            complete.to_raw().into(),
+            u32::MAX,
+            8,
+        );
         super::thread::FAIL_SPAWN.store(false, std::sync::atomic::Ordering::Relaxed);
         assert!(w.is_null());
         assert_eq!(last_error(), 8);

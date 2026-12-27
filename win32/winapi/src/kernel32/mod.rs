@@ -482,6 +482,8 @@ mod tests_unc_short;
 #[cfg(test)]
 mod tests_valloc_fileview;
 #[cfg(test)]
+mod tests_values_x64;
+#[cfg(test)]
 mod tests_veh;
 #[cfg(test)]
 mod tests_view_races;

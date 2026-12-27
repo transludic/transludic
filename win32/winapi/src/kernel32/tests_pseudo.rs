@@ -67,7 +67,7 @@ fn pseudo_handle_is_the_calling_thread() {
             let code = Ptr::<u32>::new(0x2000);
             assert!(GetExitCodeThread(&mut ctx, h, code));
             assert_eq!(ctx.memory.read::<u32>(0x2000), STILL_ACTIVE);
-            assert_ne!(QueueUserAPC(&mut ctx, 0x1000, h, 7), 0);
+            assert_ne!(QueueUserAPC(&mut ctx, 0x1000, h, crate::Uptr(7)), 0);
             assert!(apc_pending(ctx.thread_id));
             assert_eq!(GetThreadPriority(&mut ctx, h), 0);
             assert!(CloseHandle(&mut ctx, h));

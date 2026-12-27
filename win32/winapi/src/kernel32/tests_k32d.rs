@@ -154,7 +154,7 @@ fn signalled_wait_does_not_starve_others() {
                 Ptr::new(WAIT_SLOT),
                 handle,
                 crate::test_util::CALLBACK_2,
-                done.to_raw(),
+                done.to_raw().into(),
                 u32::MAX,
                 0,
             ));
@@ -344,7 +344,7 @@ fn unregister_from_the_callback() {
                     Ptr::new(WAIT_SLOT),
                     handle,
                     crate::test_util::CALLBACK_2,
-                    complete.to_raw(),
+                    complete.to_raw().into(),
                     u32::MAX,
                     8 | 4,
                 ));
