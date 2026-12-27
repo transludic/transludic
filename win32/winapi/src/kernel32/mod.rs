@@ -402,6 +402,8 @@ mod tests_overlapped;
 #[cfg(all(test, feature = "x64"))]
 mod tests_overlapped_x64;
 #[cfg(test)]
+mod tests_ovl_apc;
+#[cfg(test)]
 mod tests_path_long;
 #[cfg(test)]
 mod tests_pointers_x64;

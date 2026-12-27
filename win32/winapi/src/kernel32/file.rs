@@ -1619,7 +1619,7 @@ const STATUS_PENDING: u32 = 0x103;
 /// FILE_WRITE_TO_END_OF_FILE (-1) is the end of the file; any other negative offset is
 /// ERROR_INVALID_PARAMETER (STATUS_INVALID_PARAMETER: a write's check, or pread's EINVAL).
 // provenance: wine-informed dlls/ntdll/unix/file.c NtReadFile, NtWriteFile
-fn overlapped_pos(ctx: &Context, ov: u32, write: bool) -> Option<Result<SeekFrom, u32>> {
+pub(super) fn overlapped_pos(ctx: &Context, ov: u32, write: bool) -> Option<Result<SeekFrom, u32>> {
     const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
     const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
     (ov != 0).then(|| {
@@ -1665,9 +1665,8 @@ fn overlapped_done(ctx: &mut Context, handle: u32, ov: u32, status: u32, bytes: 
     let overlapped = Overlapped::new(ctx, ov);
     overlapped.set_result(ctx, status, bytes);
     let event = overlapped.event(ctx);
-    // On Windows a set low bit in hEvent means "don't queue a completion packet" and Wine masks
-    // it off; handles here are numbered 1, 2, 3..., so the low bit is part of the handle and is
-    // kept (a completion port still gets the packet: iocp.rs `completed`, faked!).
+    // A set low bit of hEvent is the program's "no completion packet" (iocp.rs `completed`);
+    // the event, found without the bit, is signaled all the same.
     if event != 0 {
         super::event::signal_event(crate::HANDLE::from_raw(event));
     }
@@ -2237,41 +2236,56 @@ pub fn WriteFile(
         }
         return r.is_some() as u32;
     }
+    if !write_file_at(ctx, hFile, lpBuffer.addr, nNumberOfBytesToWrite, offset) {
+        return 0; // (its error set)
+    }
+    if lpOverlapped.addr != 0 {
+        overlapped_done(ctx, hFile, lpOverlapped.addr, 0, nNumberOfBytesToWrite);
+    }
+    written(ctx)
+}
+
+/// The write to a file (or NUL) handle that WriteFile and WriteFileEx make: the `len` bytes at
+/// `buffer` (checked readable by the caller), at `offset` (overlapped_pos), with the file's
+/// views and change notification. False with the last error set.
+pub(super) fn write_file_at(
+    ctx: &mut Context,
+    hFile: u32,
+    buffer: u32,
+    len: u32,
+    offset: Option<Result<SeekFrom, u32>>,
+) -> bool {
     let kernel32 = lock_io(hFile);
     if matches!(
         kernel32.objects.get(crate::HANDLE::from_raw(hFile)),
         Some(Object::Nul(_))
     ) {
         drop(kernel32);
-        if !super::vprot::range_allows(lpBuffer.addr, nNumberOfBytesToWrite, false) {
+        if !super::vprot::range_allows(buffer, len, false) {
             super::set_last_error(1784); // ERROR_INVALID_USER_BUFFER
-            return 0;
+            return false;
         }
-        if lpOverlapped.addr != 0 {
-            overlapped_done(ctx, hFile, lpOverlapped.addr, 0, nNumberOfBytesToWrite);
-        }
-        return written(ctx);
+        return true;
     }
     let Some(Object::File(file)) = kernel32.objects.get(crate::HANDLE::from_raw(hFile)) else {
         log::warn!("WriteFile({hFile:x}): unknown handle");
         drop(kernel32);
         // Wine: Nt*File on a handle that isn't a file: STATUS_INVALID_HANDLE.
         super::set_last_error(6); // ERROR_INVALID_HANDLE
-        return 0;
+        return false;
     };
     if !file_access_allows(hFile, true) {
-        return 0; // (its error set)
+        return false; // (its error set)
     }
     // Wine: dlls/ntdll/unix/file.c NtWriteFile: virtual_check_buffer_for_read fails,
     // STATUS_INVALID_USER_BUFFER (kernel32 tests file.c 3512-3536).
-    if !super::vprot::range_allows(lpBuffer.addr, nNumberOfBytesToWrite, false) {
+    if !super::vprot::range_allows(buffer, len, false) {
         drop(kernel32);
         super::set_last_error(1784); // ERROR_INVALID_USER_BUFFER
-        return 0;
+        return false;
     }
-    let Some(buf) = crate::guest::bytes(&ctx.memory, lpBuffer.addr, nNumberOfBytesToWrite as usize)
-    else {
-        return 0; // (checked above)
+    let Some(buf) = crate::guest::bytes(&ctx.memory, buffer, len as usize) else {
+        return false; // (checked above)
     };
     let echo = ECHO.lock().unwrap().contains(&crate::handle::key_of(hFile));
     let file = file.clone();
@@ -2300,18 +2314,18 @@ pub fn WriteFile(
         && let Some(end) = end
         && let Some(path) = handle_path(hFile)
     {
-        let start = end.saturating_sub(u64::from(nNumberOfBytesToWrite));
-        let written = (lpBuffer.addr, nNumberOfBytesToWrite);
+        let start = end.saturating_sub(u64::from(len));
+        let written = (buffer, len);
         super::vista::show_in_views(&mut ctx.memory, &path, start, written);
     }
     drop(waiting);
     finish_nolock_io();
     match res {
         Ok(()) => {
-            if nNumberOfBytesToWrite != 0 {
+            if len != 0 {
                 runtime::tso_bulk_acquire();
             }
-            if nNumberOfBytesToWrite != 0 {
+            if len != 0 {
                 use super::change::*;
                 notify_handle(
                     hFile,
@@ -2319,16 +2333,13 @@ pub fn WriteFile(
                 );
                 super::dirchanges::deliver(ctx);
             }
-            if lpOverlapped.addr != 0 {
-                overlapped_done(ctx, hFile, lpOverlapped.addr, 0, nNumberOfBytesToWrite);
-            }
-            written(ctx)
+            true
         }
         Err(Some(err)) => {
             log::warn!("WriteFile({hFile:x}): {err}");
-            0
+            false
         }
-        Err(None) => 0,
+        Err(None) => false,
     }
 }
 

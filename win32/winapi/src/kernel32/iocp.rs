@@ -121,14 +121,10 @@ pub(super) fn completed(ctx: &mut Context, handle: u32, ov: u32, status: u32, by
     else {
         return;
     };
-    // On Windows a set low bit in hEvent means "no packet"; handles here are numbered 1, 2,
-    // 3..., so the bit is part of an ordinary event handle and can't be read as that flag.
-    if ctx.memory.read::<u32>(ov.wrapping_add(16)) & 1 != 0 {
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "completion port: an OVERLAPPED whose hEvent has its low bit set still queues a packet (handles here are odd as often as even)"
-        );
+    // A set low bit in hEvent keeps the packet off the port (Microsoft's
+    // GetQueuedCompletionStatus page; testdata/overlapped_apc.wine.txt, "port, event | 1").
+    if super::overlapped::Overlapped::new(ctx, ov).event(ctx) & 1 != 0 {
+        return;
     }
     queue(
         port,
