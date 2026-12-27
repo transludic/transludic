@@ -527,8 +527,8 @@ fn selected_dib_section(hdc: HDC) -> Option<Arc<Bitmap>> {
     (memory && bitmap.dib && !bitmap.foreign_bits).then(|| bitmap.clone())
 }
 
-/// A w x h DIB section with `like`'s depth, colour table and masks. Its rows are bottom-up,
-/// as GetObject's positive biHeight says.
+/// A w x h DIB section with `like`'s depth, colour table and masks. Its rows are bottom-up
+/// whatever `like`'s are: a choice, no source tells.
 fn dib_section_like(ctx: &mut Context, like: &Bitmap, w: u32, h: u32) -> HBITMAP {
     let bitmap = Bitmap {
         width: w,
