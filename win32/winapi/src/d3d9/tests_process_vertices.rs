@@ -352,3 +352,81 @@ fn process_vertices_refuses_compact_output_elements_without_overwriting_destinat
         },
     );
 }
+
+/// Another thread unbinds the source stream, releases its buffer and fills a new one while
+/// ProcessVertices has the old one's address: the vertices written are the old buffer's.
+#[test]
+fn process_vertices_keeps_its_source_from_another_thread() {
+    use crate::test_util::{THREADS_LIMIT, Watchdog, guest_thread, in_own_process_with_env};
+    use std::sync::mpsc;
+    const LOCKED: u32 = 0x2010;
+    const COUNT: u32 = 64;
+    fn filled(ctx: &mut Context, dev: u32, at: f32) -> u32 {
+        let vb = create_vb(ctx, dev, COUNT * 12, 0);
+        assert_eq!(IDirect3DVertexBuffer9::Lock(ctx, vb, 0, 0, LOCKED, 0), S_OK);
+        let data = ctx.memory.read::<u32>(LOCKED);
+        for i in 0..COUNT {
+            ctx.memory.write::<[f32; 3]>(data + i * 12, [at, at, 0.0]);
+        }
+        assert_eq!(IDirect3DVertexBuffer9::Unlock(ctx, vb), S_OK);
+        vb
+    }
+    let test = concat!(
+        module_path!(),
+        "::process_vertices_keeps_its_source_from_another_thread"
+    );
+    in_own_process_with_env(test, &[("THESEUS_THREADS", "parallel")], || {
+        assert!(crate::gil::parallel());
+        let (mut ctx, dev) = setup();
+        crate::gil::first_thread();
+        let _watchdog = Watchdog::new("ProcessVertices and a Release of its source");
+        assert_eq!(
+            IDirect3DDevice9::SetRenderState(&mut ctx, dev, 137 /* LIGHTING */, 0),
+            S_OK
+        );
+        assert_eq!(IDirect3DDevice9::SetFVF(&mut ctx, dev, D3DFVF_XYZ), S_OK);
+        let source = filled(&mut ctx, dev, 0.5);
+        assert_eq!(
+            IDirect3DDevice9::SetStreamSource(&mut ctx, dev, 0, source, 0, 12),
+            S_OK
+        );
+        let target = create_vb(&mut ctx, dev, COUNT * 16, D3DFVF_XYZRHW);
+        // The target's memory now, so that the second thread's buffer can't be put there.
+        assert!(object_data(&mut ctx, target).is_some());
+
+        let mut other = crate::test_util::context();
+        other.memory = ctx.memory.unsafe_clone();
+        other.thread_id = 2;
+        let (started, second) = mpsc::channel();
+        *TEST_VERTICES_FOUND.lock().unwrap() = Some(Box::new(move || {
+            let (done, second_done) = mpsc::channel();
+            let thread = guest_thread(move || {
+                assert_eq!(
+                    IDirect3DDevice9::SetStreamSource(&mut other, dev, 0, 0, 0, 0),
+                    S_OK
+                );
+                release(&mut other, source);
+                assert!(!lock().objects.contains_key(&source));
+                filled(&mut other, dev, -0.5);
+                let _ = done.send(());
+            });
+            // Time for the second thread, which has to wait for this one.
+            let _ = second_done.recv_timeout(std::time::Duration::from_secs(1));
+            started.send(thread).unwrap();
+        }));
+        assert_eq!(
+            IDirect3DDevice9::ProcessVertices(&mut ctx, dev, 0, 0, COUNT, target, 0, 0),
+            S_OK
+        );
+        let thread = second.recv_timeout(THREADS_LIMIT).unwrap();
+        thread.join().unwrap();
+        let (data, _) = object_data(&mut ctx, target).unwrap();
+        for i in 0..COUNT {
+            assert_eq!(
+                ctx.memory.read::<[f32; 4]>(data + i * 16),
+                [0.5 * 320.0 + 320.0, -0.5 * 240.0 + 240.0, 0.0, 1.0],
+                "vertex {i}"
+            );
+        }
+    });
+}

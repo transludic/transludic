@@ -2730,7 +2730,11 @@ fn read_level(ctx: &Context, st: &mut State, surface: u32, o: &Object) -> Option
 /// d3d9_vertexbuffer_Unlock returns D3D_OK whatever wined3d_resource_unmap says (Wine:
 /// dlls/d3d9/buffer.c). The write marks the buffer for the command stream's next delta.
 fn unlock_buffer(this: u32) {
-    if let Some(o) = lock().objects.get_mut(&this) {
+    unlock_buffer_locked(&mut lock(), this);
+}
+
+fn unlock_buffer_locked(st: &mut State, this: u32) {
+    if let Some(o) = st.objects.get_mut(&this) {
         o.locks = o.locks.saturating_sub(1);
     }
 }
@@ -12066,6 +12070,11 @@ fn clip_and_viewport_vertex(
     }
 }
 
+/// Run once, when ProcessVertices has its buffers' addresses and hasn't read a vertex yet.
+#[cfg(test)]
+static TEST_VERTICES_FOUND: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
 // provenance: wine-informed dlls/wined3d/device.c process_vertices_strided
 /// Software fixed-function vertex processing into a destination vertex buffer.
 // Wine: dlls/d3d9/device.c d3d9_device_ProcessVertices, dlls/wined3d/device.c
@@ -12087,7 +12096,11 @@ fn process_vertices(
         return D3DERR_INVALIDCALL;
     }
 
-    // Snapshot destination/source layouts and pipeline state before touching guest memory.
+    // One lock from here to the last vertex: another thread that rebinds a stream and releases its
+    // buffer, or releases the destination, frees memory that is read or written here.
+    let mut st = lock();
+    let st = &mut *st;
+    // The destination's and sources' layouts and the pipeline's state.
     let (
         dst_elems,
         dst_stride,
@@ -12102,7 +12115,6 @@ fn process_vertices(
         point_size_bits,
         vs_bound,
     ) = {
-        let st = lock();
         let Some(dst_obj) = st
             .objects
             .get(&dst_buf)
@@ -12242,7 +12254,7 @@ fn process_vertices(
     }
 
     // Resolve destination and referenced source VB guest pointers.
-    let Some((dst_base, _)) = object_data(ctx, dst_buf) else {
+    let Some((dst_base, _)) = object_data_locked(ctx, st, dst_buf) else {
         return D3DERR_INVALIDCALL;
     };
     let mut stream_mem: HashMap<u32, (u32, u32, u32, u32)> = HashMap::default();
@@ -12252,7 +12264,7 @@ fn process_vertices(
         }
         if let Some(&(vb, offset, stride)) = streams.get(&e.stream)
             && vb != 0
-            && let Some((base, o)) = object_data(ctx, vb)
+            && let Some((base, o)) = object_data_locked(ctx, st, vb)
         {
             stream_mem.insert(e.stream, (base, offset, stride, o.size));
         }
@@ -12274,6 +12286,17 @@ fn process_vertices(
         && !stream_mem.contains_key(&pe.stream)
     {
         return D3DERR_INVALIDCALL;
+    }
+
+    #[cfg(test)]
+    {
+        let hook = TEST_VERTICES_FOUND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     let read_elem = |ctx: &Context, e: Element, v_idx: u32, len: u32| -> Option<Vec<u8>> {
@@ -12452,8 +12475,8 @@ fn process_vertices(
         }
     }
 
-    note_locked_locked(&mut lock(), dst_buf, dst_byte_off, total_dst_bytes, 0);
-    unlock_buffer(dst_buf);
+    note_locked_locked(st, dst_buf, dst_byte_off, total_dst_bytes, 0);
+    unlock_buffer_locked(st, dst_buf);
     S_OK
 }
 
