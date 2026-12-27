@@ -557,9 +557,9 @@ out.copy_from_slice(bytes);",
 
         match self.module {
             Module::Windows(module) if module.flat_dos => {
-                // DOS/4GW's flat selectors (runtime::dos): code 0x170, data 0x178.
+                // DOS/4GW's flat selectors (dos::flat): ring-3 LDT code 0x177, data 0x17f.
                 self.line(format!(
-                    "regs.esp = {:#x}; regs.cs = 0x170; regs.ds = 0x178; regs.es = 0x178; regs.ss = 0x178;",
+                    "regs.esp = {:#x}; regs.cs = 0x177; regs.ds = 0x17f; regs.es = 0x17f; regs.ss = 0x17f;",
                     module.initial_esp
                 ));
             }
