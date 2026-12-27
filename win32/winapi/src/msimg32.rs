@@ -71,36 +71,24 @@ pub fn TransparentBlt(
     let src = gdi32::anydepth::with_table(&src);
     let (to, from) = ([xDest, yDest, wDest, hDest], [xSrc, ySrc, wSrc, hSrc]);
     if gdi32::anydepth::plain_32(&dst) {
-        let stride = u64::from(dst.stride());
-        blit(
-            ctx,
-            &src,
-            &dst,
-            to,
-            from,
-            crTransparent,
-            |memory, x, y, [r, g, b]| {
-                let px = if dst.bgrx {
-                    [b, g, r, 0]
-                } else {
-                    [r, g, b, 0xff]
-                };
-                if let Some(at) = pixel_at(&dst, stride, x, y) {
-                    crate::guest::write_bytes(memory, at, &px);
-                }
-            },
-        );
+        let row = |y| row_start(&dst, y);
+        let put = |memory: &mut runtime::Memory, at: u64, x: u32, [r, g, b]: [u8; 3]| {
+            let px = if dst.bgrx {
+                [b, g, r, 0]
+            } else {
+                [r, g, b, 0xff]
+            };
+            if let Some(at) = pixel_at(at, x) {
+                crate::guest::write_bytes(memory, at, &px);
+            }
+        };
+        blit(ctx, &src, &dst, to, from, crTransparent, row, put);
     } else {
         let mut target = gdi32::anydepth::RgbPixels::new(&dst);
-        blit(
-            ctx,
-            &src,
-            &dst,
-            to,
-            from,
-            crTransparent,
-            |memory, x, y, rgb| target.put(memory, x, y, rgb),
-        );
+        let put = |memory: &mut runtime::Memory, y: u32, x: u32, rgb: [u8; 3]| {
+            target.put(memory, x, y, rgb)
+        };
+        blit(ctx, &src, &dst, to, from, crTransparent, |y| y, put);
     }
     pin.release(ctx);
     true
@@ -148,17 +136,18 @@ fn share_pixels(a: &gdi32::Bitmap, b: &gdi32::Bitmap) -> bool {
 }
 
 /// TransparentBlt's copy, once the arguments are checked: every iteration is a pixel inside
-/// the destination bitmap (clipped first), and every source read inside the source's. `put`
-/// stores one destination pixel. When source and destination share pixels, every source row
-/// is read before the first write.
-fn blit(
+/// the destination bitmap (clipped first), and every source read inside the source's. `row_of`
+/// is called once for each destination row, and `put` stores pixel x of what it gave. When
+/// source and destination share pixels, every source row is read before the first write.
+fn blit<R: Copy>(
     ctx: &mut Context,
     src: &gdi32::Bitmap,
     dst: &gdi32::Bitmap,
     [xd, yd, wd, hd]: [i32; 4],
     [xs, ys, ws, hs]: [i32; 4],
     cr: u32,
-    mut put: impl FnMut(&mut runtime::Memory, u32, u32, [u8; 3]),
+    row_of: impl Fn(u32) -> R,
+    mut put: impl FnMut(&mut runtime::Memory, R, u32, [u8; 3]),
 ) {
     let key = cr & 0x00ff_ffff;
     let cols = clip(xd, wd, dst.width);
@@ -201,6 +190,7 @@ fn blit(
     };
     let mut write = |memory: &mut runtime::Memory, y: i64, row: &[u8]| {
         let Ok(dy) = u32::try_from(y) else { return };
+        let to_row = row_of(dy);
         for x in cols.clone() {
             let sx = sample(xs, ws, x.saturating_sub(i64::from(xd)), wd);
             let Some(i) = sx
@@ -217,7 +207,7 @@ fn blit(
                 continue;
             }
             let Ok(x) = u32::try_from(x) else { continue };
-            put(memory, x, dy, [r, g, b]);
+            put(memory, to_row, x, [r, g, b]);
         }
     };
     if share_pixels(src, dst) {
@@ -381,10 +371,10 @@ pub fn AlphaBlend(
         }
     };
     if gdi32::anydepth::plain_32(&dst) {
-        let dst_stride = u64::from(dst.stride());
         for (&(dy, _), line) in rows.iter().zip(&sampled) {
+            let row = row_start(&dst, dy);
             for (&(dx, _), &s) in cols.iter().zip(line) {
-                let Some(at) = pixel_at(&dst, dst_stride, dx, dy) else {
+                let Some(at) = pixel_at(row, dx) else {
                     continue;
                 };
                 let Some(bytes) = crate::guest::bytes(&ctx.memory, at, 4)
