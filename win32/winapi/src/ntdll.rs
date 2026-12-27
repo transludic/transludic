@@ -189,9 +189,7 @@ pub fn RtlInterlockedPushListSListEx(
 // Wine: dlls/ntdll/sync.c RtlInterlockedPushListSList
 #[win32_derive::dllexport]
 pub fn RtlInterlockedPushListSList(ctx: &mut Context, last: u32, count: u32) -> u32 {
-    let list_head = ctx.cpu.regs.ecx;
-    let first = ctx.cpu.regs.edx;
-    crate::kernel32::slist_push_list(ctx, list_head, first, last, count)
+    crate::kernel32::slist_push_list_fastcall(ctx, last, count)
 }
 
 // Wine: dlls/ntdll/sync.c RtlRunOnceInitialize

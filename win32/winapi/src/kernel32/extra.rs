@@ -1056,13 +1056,58 @@ pub(crate) const NUMBER_OF_PROCESSORS: u32 = 1;
 /// stepping 3 (runtime ops/misc.rs cpuid; dxdiagn's szProcessorEnglish reads them).
 pub(crate) const PROCESSOR_LEVEL_REVISION: (u16, u16) = (6, 0x0303);
 
+/// lpMinimumApplicationAddress.
+const LOWEST_ADDRESS: u32 = 0x1_0000;
+
+/// A 64-bit program's lpMaximumApplicationAddress: the top of the address space it really has
+/// here, the guest memory (VirtualAlloc places nothing above it). Windows x64 says
+/// 0x7FFF_FFFE_FFFF; a program that took that at its word would reserve or test addresses that
+/// don't exist here.
+fn highest_address64() -> u64 {
+    (runtime::guest_size() as u64).saturating_sub(1)
+}
+
+/// The size of a 64-bit program's address space, from the lowest application address to the
+/// highest (GlobalMemoryStatusEx's ullTotalVirtual).
+pub(crate) fn address_space64() -> u64 {
+    highest_address64().saturating_sub(u64::from(LOWEST_ADDRESS) - 1)
+}
+
+/// A 64-bit program's SYSTEM_INFO, 48 bytes (mingw's sysinfoapi.h declaration: the two
+/// addresses and the processor mask are 8 bytes): wProcessorArchitecture 0, dwPageSize 4,
+/// lpMinimumApplicationAddress 8, lpMaximumApplicationAddress 16, dwActiveProcessorMask 24,
+/// dwNumberOfProcessors 32, dwProcessorType 36, dwAllocationGranularity 40, wProcessorLevel 44,
+/// wProcessorRevision 46.
+fn system_info64() -> Vec<u8> {
+    const PROCESSOR_ARCHITECTURE_AMD64: u32 = 9;
+    const PROCESSOR_AMD_X8664: u32 = 8664;
+    let mut out = Vec::with_capacity(48);
+    out.extend(PROCESSOR_ARCHITECTURE_AMD64.to_le_bytes()); // and wReserved
+    out.extend(0x1000u32.to_le_bytes());
+    out.extend(u64::from(LOWEST_ADDRESS).to_le_bytes());
+    out.extend(highest_address64().to_le_bytes());
+    out.extend(1u64.to_le_bytes());
+    out.extend(NUMBER_OF_PROCESSORS.to_le_bytes());
+    out.extend(PROCESSOR_AMD_X8664.to_le_bytes());
+    out.extend(0x1_0000u32.to_le_bytes());
+    out.extend(PROCESSOR_LEVEL_REVISION.0.to_le_bytes());
+    out.extend(PROCESSOR_LEVEL_REVISION.1.to_le_bytes());
+    out
+}
+
 // Wine: dlls/kernelbase/memory.c GetSystemInfo (fields per SYSTEM_INFO)
 #[win32_derive::dllexport]
 pub fn GetSystemInfo(ctx: &mut Context, lpSystemInfo: u32) {
     let p = lpSystemInfo;
+    if ctx.cpu.long_mode() {
+        if !crate::guest::write_user(&mut ctx.memory, p, &system_info64()) {
+            crate::guest::bad_pointer("GetSystemInfo", p);
+        }
+        return;
+    }
     ctx.memory.write::<u32>(p, 0); // PROCESSOR_ARCHITECTURE_INTEL, reserved
     ctx.memory.write::<u32>(p + 4, 0x1000); // dwPageSize
-    ctx.memory.write::<u32>(p + 8, 0x1_0000); // lpMinimumApplicationAddress
+    ctx.memory.write::<u32>(p + 8, LOWEST_ADDRESS); // lpMinimumApplicationAddress
     ctx.memory.write::<u32>(p + 12, 0x7ffe_ffff); // lpMaximumApplicationAddress
     ctx.memory.write::<u32>(p + 16, 1); // dwActiveProcessorMask
     ctx.memory.write::<u32>(p + 20, NUMBER_OF_PROCESSORS);

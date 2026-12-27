@@ -60,11 +60,26 @@ fn pointer_identity(ptr: u32) -> u32 {
     ptr
 }
 
-/// SLIST_HEADER (8 bytes: Next, Depth (u16), Sequence (u16)), all zero.
+/// SLIST_HEADER (8 bytes: Next, Depth (u16), Sequence (u16)), all zero. A 64-bit program's is
+/// 16 bytes: it is zeroed whole, and the list is kept in its first 8 the same way (a program
+/// sees the header only through these functions).
 /// Wine: dlls/ntdll/sync.c RtlInitializeSListHead
 #[win32_derive::dllexport]
 pub fn InitializeSListHead(ctx: &mut Context, ListHead: u32) {
     ctx.memory.write::<u64>(ListHead, 0);
+    if ctx.cpu.long_mode() {
+        ctx.memory.write::<u64>(ListHead.wrapping_add(8), 0);
+    }
+}
+
+/// SLIST_ENTRY.Next, a pointer: 8 bytes in a 64-bit program, whose program walks the flushed
+/// entries through them.
+fn set_next(ctx: &mut Context, entry: u32, next: u32) {
+    if ctx.cpu.long_mode() {
+        ctx.memory.write::<u64>(entry, u64::from(next));
+    } else {
+        ctx.memory.write::<u32>(entry, next);
+    }
 }
 
 // provenance: wine-informed dlls/ntdll/sync.c RtlInterlockedPushEntrySList (lines 1076-1102, 32-bit branch) (borderline: see plans/PROVENANCE_INVENTORY.md)
@@ -78,7 +93,7 @@ pub fn InterlockedPushEntrySList(ctx: &mut Context, ListHead: u32, ListEntry: u3
     let mut old = ctx.memory.atomic_load::<u64>(ListHead);
     loop {
         let (first, depth, sequence) = (old as u32, (old >> 32) as u16, (old >> 48) as u16);
-        ctx.memory.write::<u32>(ListEntry, first);
+        set_next(ctx, ListEntry, first);
         let new = ListEntry as u64
             | (depth.wrapping_add(1) as u64) << 32
             | (sequence.wrapping_add(1) as u64) << 48;
@@ -156,7 +171,7 @@ pub(crate) fn slist_push_list(
         let old_first = old as u32;
         let depth = (old >> 32) as u16;
         let sequence = (old >> 48) as u16;
-        ctx.memory.write::<u32>(last, old_first);
+        set_next(ctx, last, old_first);
         let new = u64::from(first)
             | u64::from(depth.wrapping_add(count as u16)) << 32
             | u64::from(sequence.wrapping_add(1)) << 48;
@@ -180,13 +195,25 @@ pub fn InterlockedPushListSListEx(
     slist_push_list(ctx, ListHead, List, ListEnd, Count)
 }
 
+/// (Rtl)InterlockedPushListSList(ListHead, List, ListEnd, Count), given its two declared
+/// parameters. x86 is fastcall: ecx=ListHead, edx=List, and those two are ListEnd and Count. x64
+/// has one calling convention: they are ListHead and List, and ListEnd and Count are in r8 and
+/// r9.
+pub(crate) fn slist_push_list_fastcall(ctx: &mut Context, a: u32, b: u32) -> u32 {
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        let (last, count) = (ctx.cpu64.regs.r8 as u32, ctx.cpu64.regs.r9 as u32);
+        return slist_push_list(ctx, a, b, last, count);
+    }
+    let (list_head, list) = (ctx.cpu.regs.ecx, ctx.cpu.regs.edx);
+    slist_push_list(ctx, list_head, list, a, b)
+}
+
 /// InterlockedPushListSList (x86 fastcall: ecx=ListHead, edx=List, [esp+4]=ListEnd, [esp+8]=Count).
 // Wine: dlls/ntdll/sync.c RtlInterlockedPushListSList
 #[win32_derive::dllexport]
 pub fn InterlockedPushListSList(ctx: &mut Context, ListEnd: u32, Count: u32) -> u32 {
-    let list_head = ctx.cpu.regs.ecx;
-    let list = ctx.cpu.regs.edx;
-    slist_push_list(ctx, list_head, list, ListEnd, Count)
+    slist_push_list_fastcall(ctx, ListEnd, Count)
 }
 
 // --- one-time initialization (InitOnce / RtlRunOnce) ----------------------------------------
@@ -503,15 +530,14 @@ pub fn QueryUnbiasedInterruptTime(ctx: &mut Context, UnbiasedTime: u32) -> bool 
     stored
 }
 
-/// STARTUPINFOW has the layout of STARTUPINFOA (68 bytes, pointers for strings): the parent's
+/// STARTUPINFOW has the layout of STARTUPINFOA (68 bytes, 104 in a 64-bit program; pointers
+/// for strings): the parent's
 /// CreateProcess STARTUPINFO's fields (startinfo.rs); the handles only with STARTF_USESTDHANDLES.
 #[win32_derive::dllexport]
 pub fn GetStartupInfoW(ctx: &mut Context, lpStartupInfo: u32) {
     // Wine: dlls/kernelbase/process.c GetStartupInfoW stores the structure (a bad pointer
     // faults: guest::bad_pointer) (issue 1086: the store sliced guest memory raw).
-    let (info, len) = super::startinfo::startup_info(ctx, true);
-    let info = info.get(..len).unwrap_or(&info);
-    if !crate::guest::write_bytes(&mut ctx.memory, lpStartupInfo, info) {
+    if !super::startinfo::store_startup_info(ctx, lpStartupInfo, true) {
         crate::guest::bad_pointer("GetStartupInfoW", lpStartupInfo);
     }
 }
@@ -722,7 +748,13 @@ pub fn GlobalMemoryStatusEx(ctx: &mut Context, lpBuffer: u32) -> bool {
         set_last_error(87); // ERROR_INVALID_PARAMETER
         return false;
     }
-    let (load, vals) = memory_status();
+    let (load, mut vals) = memory_status();
+    if ctx.cpu.long_mode() {
+        // ullTotalVirtual and ullAvailVirtual agree with GetSystemInfo's address range.
+        let total = super::extra::address_space64();
+        vals[4] = total;
+        vals[5] = vals[5].min(total);
+    }
     let mut out = Vec::with_capacity(64);
     out.extend(64u32.to_le_bytes());
     out.extend(load.to_le_bytes());

@@ -187,8 +187,9 @@ pub fn DeleteProcThreadAttributeList(ctx: &mut Context, lpAttributeList: u32) {
 }
 
 const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
-/// STARTUPINFOEX.lpAttributeList, after the 68-byte STARTUPINFO.
+/// STARTUPINFOEX.lpAttributeList, after the STARTUPINFO: 68 bytes, 104 in a 64-bit program.
 const STARTUPINFOEX_ATTRIBUTE_LIST: u32 = 68;
+const STARTUPINFOEX_ATTRIBUTE_LIST64: u32 = 104;
 
 /// CreateProcess's look at STARTUPINFOEX's attribute list (with EXTENDED_STARTUPINFO_PRESENT):
 /// a PROC_THREAD_ATTRIBUTE_PARENT_PROCESS handle that is NULL or isn't a process fails the
@@ -200,9 +201,12 @@ pub(super) fn check_extended(ctx: &Context, flags: u32, startup: u32) -> Result<
     if flags & EXTENDED_STARTUPINFO_PRESENT == 0 || startup == 0 {
         return Ok(());
     }
-    let list = ctx
-        .memory
-        .read::<u32>(startup.wrapping_add(STARTUPINFOEX_ATTRIBUTE_LIST));
+    let at = if ctx.cpu.long_mode() {
+        STARTUPINFOEX_ATTRIBUTE_LIST64
+    } else {
+        STARTUPINFOEX_ATTRIBUTE_LIST
+    };
+    let list = ctx.memory.read::<u32>(startup.wrapping_add(at));
     if list == 0 {
         return Ok(());
     }

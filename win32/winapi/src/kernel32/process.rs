@@ -904,9 +904,10 @@ pub fn CreateProcessW(
 const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
 const STARTF_USESTDHANDLES: u32 = 0x100;
 
-/// STARTUPINFO.dwFlags (offset 44) has STARTF_USESTDHANDLES.
+/// STARTUPINFO.dwFlags (offset 44; 60 in a 64-bit program) has STARTF_USESTDHANDLES.
 fn uses_std_handles(ctx: &Context, startup: u32) -> bool {
-    startup != 0 && ctx.memory.read::<u32>(startup.wrapping_add(44)) & STARTF_USESTDHANDLES != 0
+    let at = if ctx.cpu.long_mode() { 60 } else { 44 };
+    startup != 0 && ctx.memory.read::<u32>(startup.wrapping_add(at)) & STARTF_USESTDHANDLES != 0
 }
 
 /// lpEnvironment's variables: ANSI, or UTF-16 with CREATE_UNICODE_ENVIRONMENT, up to the empty
@@ -935,18 +936,25 @@ fn read_environment(ctx: &Context, block: u32, flags: u32) -> Option<Vec<(String
 }
 
 fn create_process(ctx: &mut Context, req: &super::child::Request, info: u32) -> bool {
+    // PROCESS_INFORMATION: hProcess, hThread (HANDLEs), dwProcessId, dwThreadId (DWORDs).
+    let handle = crate::guest::ptr_size(ctx);
+    let ids = handle.wrapping_mul(2);
     // Wine: dlls/kernelbase/process.c CreateProcessInternalW zeroes PROCESS_INFORMATION up front.
     if info != 0 {
-        let _ = crate::guest::fill(&mut ctx.memory, info, 16, 0);
+        let _ = crate::guest::fill(&mut ctx.memory, info, ids.wrapping_add(8) as usize, 0);
     }
     match super::child::create_process(req) {
         Ok(started) => {
             if info != 0 {
-                ctx.memory.write::<u32>(info, started.process);
-                ctx.memory
-                    .write::<u32>(info.wrapping_add(4), started.thread);
-                ctx.memory.write::<u32>(info.wrapping_add(8), started.pid);
-                ctx.memory.write::<u32>(info.wrapping_add(12), started.tid);
+                let stored = crate::guest::write_handle(ctx, info, started.process)
+                    && crate::guest::write_handle(ctx, info.wrapping_add(handle), started.thread);
+                if stored {
+                    ctx.memory.write::<u32>(info.wrapping_add(ids), started.pid);
+                    ctx.memory
+                        .write::<u32>(info.wrapping_add(ids).wrapping_add(4), started.tid);
+                } else {
+                    crate::guest::bad_pointer("CreateProcess", info);
+                }
             }
             true
         }
