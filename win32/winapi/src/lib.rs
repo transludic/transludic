@@ -240,6 +240,20 @@ include!(concat!(env!("OUT_DIR"), "/builtin_table.rs"));
 /// (runtime::yields). `no_guest_write_builtins` checks each.
 pub const NO_GUEST_WRITE: &[&str] = &["winmm::timeGetTime", "kernel32::GetTickCount"];
 
+/// Builtins (`BUILTIN_TABLE` names) only 64-bit Windows exports: in 32-bit Windows they are
+/// macros for Get/SetWindowLong and Get/SetClassLong. A 32-bit program must not find them by
+/// GetProcAddress: the setters take 8 bytes of value, so its stack would be off after the call.
+pub const WIN64_ONLY: &[&str] = &[
+    "user32::GetWindowLongPtrA",
+    "user32::GetWindowLongPtrW",
+    "user32::SetWindowLongPtrA",
+    "user32::SetWindowLongPtrW",
+    "user32::GetClassLongPtrA",
+    "user32::GetClassLongPtrW",
+    "user32::SetClassLongPtrA",
+    "user32::SetClassLongPtrW",
+];
+
 #[cfg(test)]
 mod no_guest_write_tests;
 
@@ -770,6 +784,38 @@ pub mod test_util {
         );
         ctx.cpu.regs.esp = STACK;
         ctx
+    }
+
+    /// A call from 64-bit code through a builtin's Win64 wrapper (`<name>_win64`), as translated
+    /// code makes it: the first four arguments in rcx, rdx, r8, r9, the others in 8-byte slots
+    /// above the 32 bytes of shadow space, the return address (RET) at [rsp]; rax is returned.
+    /// The context is a 64-bit program's from here on (long_mode).
+    #[cfg(feature = "x64")]
+    pub fn call_win64(ctx: &mut Context, wrapper: fn(&mut Context) -> Cont, args: &[u64]) -> u64 {
+        ctx.cpu.long_mode = true;
+        let slots = args.len().max(4) as u32;
+        // rsp is 16-byte aligned at a call, so 8 off a multiple of 16 at the callee's entry.
+        let sp = ((STACK - 8 * slots) & !15) - 8;
+        ctx.memory.write::<u64>(sp, RET as u64);
+        for k in 0..slots {
+            let value = args.get(k as usize).copied().unwrap_or(0);
+            match k {
+                0 => ctx.cpu64.regs.rcx = value,
+                1 => ctx.cpu64.regs.rdx = value,
+                2 => ctx.cpu64.regs.r8 = value,
+                3 => ctx.cpu64.regs.r9 = value,
+                _ => ctx.memory.write::<u64>(sp + 8 + 8 * k, value),
+            }
+        }
+        ctx.cpu64.regs.rsp = sp as u64;
+        // (The Cont back to RET isn't run: RET is for a stack that went wrong.)
+        wrapper(ctx);
+        assert_eq!(
+            ctx.cpu64.regs.rsp,
+            sp as u64 + 8,
+            "a Win64 wrapper pops its return address only"
+        );
+        ctx.cpu64.regs.rax
     }
 
     /// This thread's CPU time (user and system). A test's bound on how long a computation of

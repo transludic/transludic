@@ -118,7 +118,7 @@ pub(super) fn completed(ctx: &mut Context, handle: u32, ov: u32, status: u32, by
     else {
         return;
     };
-    if ctx.memory.read::<u32>(ov.wrapping_add(16)) & 1 != 0 {
+    if super::overlapped::Overlapped::new(ctx, ov).event(ctx) & 1 != 0 {
         return;
     }
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());

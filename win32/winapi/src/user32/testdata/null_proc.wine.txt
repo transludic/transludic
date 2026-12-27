@@ -1,0 +1,13 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7A480000: builtin
+pointer size 4, three procedures 1
+class's own, A: old class err deadbeef; now A class, unicode 0, WM_USER 1
+W returns what GetWindowLongPtrW gives: 1
+class's own, W: old other err deadbeef; now A class, unicode 1, WM_USER 1
+subclassed: old NULL err 0; now A sub, unicode 0, WM_USER 2
+subclassed, NULL through A: old sub err deadbeef; now A class, unicode 0, WM_USER 1
+subclassed, class changed, NULL through A: old sub err deadbeef; now A new class, unicode 0, WM_USER 3
+child id (HMENU)-1: GetWindowLongPtr ffffffffffffffff, GetWindowLong ffffffff, GetDlgCtrlID ffffffff
+child id (HMENU)0xffffffff: GetWindowLongPtr ffffffffffffffff
+Static, id (HMENU)-1: GetWindowLongPtr ffffffffffffffff
+Static, id (HMENU)0xffffffff: GetWindowLongPtr ffffffffffffffff

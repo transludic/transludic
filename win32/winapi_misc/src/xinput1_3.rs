@@ -19,6 +19,34 @@ fn no_controller() {
     );
 }
 
+// The answers, which xinput1_4 gives too: `report` records one as given by the DLL asked.
+
+/// XInputGetState's: ERROR_BAD_ARGUMENTS for no state or a pad past 3, else no device.
+pub(crate) fn state_answer(report: fn(), user: u32, state: u32) -> u32 {
+    if state == 0 {
+        return ERROR_BAD_ARGUMENTS;
+    }
+    pad_answer(report, user)
+}
+
+/// The answer of a call for one pad: ERROR_BAD_ARGUMENTS past pad 3, else no device.
+pub(crate) fn pad_answer(report: fn(), user: u32) -> u32 {
+    if user >= XUSER_MAX_COUNT {
+        return ERROR_BAD_ARGUMENTS;
+    }
+    report();
+    ERROR_DEVICE_NOT_CONNECTED
+}
+
+/// XInputGetKeystroke's: as pad_answer, but XUSER_INDEX_ANY is ERROR_EMPTY.
+pub(crate) fn keystroke_answer(report: fn(), user: u32) -> u32 {
+    if user == XUSER_INDEX_ANY {
+        report();
+        return ERROR_EMPTY;
+    }
+    pad_answer(report, user)
+}
+
 /// XInputGetState: ERROR_DEVICE_NOT_CONNECTED for pads 0-3, ERROR_BAD_ARGUMENTS for no state
 /// or another index.
 // Wine: dlls/xinput1_3/main.c XInputGetState -> xinput_get_state (!state or index >=
@@ -26,11 +54,7 @@ fn no_controller() {
 // ERROR_DEVICE_NOT_CONNECTED; *state untouched)
 #[win32_derive::dllexport]
 pub fn XInputGetState(_ctx: &mut Context, dwUserIndex: u32, pState: u32) -> u32 {
-    if pState == 0 || dwUserIndex >= XUSER_MAX_COUNT {
-        return ERROR_BAD_ARGUMENTS;
-    }
-    no_controller();
-    ERROR_DEVICE_NOT_CONNECTED
+    state_answer(no_controller, dwUserIndex, pState)
 }
 
 /// XInputSetState: ERROR_DEVICE_NOT_CONNECTED for pads 0-3, ERROR_BAD_ARGUMENTS otherwise.
@@ -39,11 +63,7 @@ pub fn XInputGetState(_ctx: &mut Context, dwUserIndex: u32, pState: u32) -> u32 
 #[win32_derive::dllexport]
 pub fn XInputSetState(_ctx: &mut Context, dwUserIndex: u32, pVibration: u32) -> u32 {
     let _ = pVibration;
-    if dwUserIndex >= XUSER_MAX_COUNT {
-        return ERROR_BAD_ARGUMENTS;
-    }
-    no_controller();
-    ERROR_DEVICE_NOT_CONNECTED
+    pad_answer(no_controller, dwUserIndex)
 }
 
 /// Ordinal 2 (xinput1_3.spec): XInputGetState.
@@ -75,11 +95,7 @@ pub fn XInputGetCapabilities(
     pCapabilities: u32,
 ) -> u32 {
     let _ = (dwFlags, pCapabilities);
-    if dwUserIndex >= XUSER_MAX_COUNT {
-        return ERROR_BAD_ARGUMENTS;
-    }
-    no_controller();
-    ERROR_DEVICE_NOT_CONNECTED
+    pad_answer(no_controller, dwUserIndex)
 }
 
 /// Ordinal 4 (xinput1_3.spec): XInputGetCapabilities. Crysis's CryInput.dll imports it so and
@@ -150,11 +166,7 @@ pub fn XInputGetBatteryInformation(
     pBatteryInformation: u32,
 ) -> u32 {
     let _ = (devType, pBatteryInformation);
-    if dwUserIndex >= XUSER_MAX_COUNT {
-        return ERROR_BAD_ARGUMENTS;
-    }
-    no_controller();
-    ERROR_DEVICE_NOT_CONNECTED
+    pad_answer(no_controller, dwUserIndex)
 }
 
 /// Ordinal 7 (xinput1_3.spec): XInputGetBatteryInformation.
@@ -183,14 +195,7 @@ pub fn XInputGetKeystroke(
     pKeystroke: u32,
 ) -> u32 {
     let _ = (dwReserved, pKeystroke);
-    if dwUserIndex >= XUSER_MAX_COUNT && dwUserIndex != XUSER_INDEX_ANY {
-        return ERROR_BAD_ARGUMENTS;
-    }
-    no_controller();
-    if dwUserIndex == XUSER_INDEX_ANY {
-        return ERROR_EMPTY;
-    }
-    ERROR_DEVICE_NOT_CONNECTED
+    keystroke_answer(no_controller, dwUserIndex)
 }
 
 /// Ordinal 8 (xinput1_3.spec): XInputGetKeystroke.

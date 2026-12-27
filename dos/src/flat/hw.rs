@@ -1293,6 +1293,9 @@ pub fn poll_host(ctx: &mut Context) {
         let st = &mut *st;
         st.vga.sync_window(&mut ctx.memory);
         let cursor = st.mouse.cursor();
+        if st.vga.show_overdue(now) {
+            st.vga.show();
+        }
         st.vga.present(&ctx.memory, now, false, cursor);
         #[cfg(not(target_family = "wasm"))]
         if let Some(first) = trace_mem(&ctx.memory, st.vga.frames) {
@@ -1306,13 +1309,13 @@ pub fn poll_host(ctx: &mut Context) {
     bios::mouse_events(ctx);
 }
 
-/// The program finished a frame (pace.rs): present it now (and trace it).
-pub fn present_frame(ctx: &mut Context, now: u32) {
+/// The program finished a frame (pace.rs): take it, show it now or `later`, and trace it.
+pub fn present_frame(ctx: &mut Context, now: u32, later: bool) {
     let mut st = state();
     let st = &mut *st;
     st.vga.sync_window(&mut ctx.memory);
     let cursor = st.mouse.cursor();
-    st.vga.frame_done(&ctx.memory, now, cursor);
+    st.vga.frame_done(&ctx.memory, now, cursor, later);
     #[cfg(not(target_family = "wasm"))]
     if let Some(first) = trace_mem(&ctx.memory, st.vga.frames) {
         trace_shot(&st.vga, &ctx.memory, first, st.vga.frames);

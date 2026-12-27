@@ -29,6 +29,7 @@ use runtime::Context;
 use crate::{HANDLE, Ptr};
 
 use super::change::{FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME};
+use super::overlapped::Overlapped;
 
 /// Wine: dlls/ntdll/unix/file.c FILE_NOTIFY_ALL (every FILE_NOTIFY_CHANGE_* bit).
 const FILE_NOTIFY_ALL: u32 = 0x17f;
@@ -88,6 +89,23 @@ static COMPLETING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 fn completing() -> std::sync::MutexGuard<'static, Vec<u32>> {
     COMPLETING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The request with OVERLAPPED `ov` is about to get its result (a LockFileEx's too: file.rs).
+pub(super) fn result_comes(ov: u32) {
+    completing().push(ov);
+}
+
+/// It has its result.
+pub(super) fn result_written(ov: u32) {
+    // (One entry: another request may use the same OVERLAPPED.)
+    let mut gone = false;
+    completing().retain(|&o| {
+        gone || o != ov || {
+            gone = true;
+            false
+        }
+    });
 }
 
 /// Whether any watch exists (tests: the flag goes with the last watch).
@@ -351,21 +369,9 @@ fn finish(ctx: &mut Context, handle: u32, req: Request, status: u32, bytes: u32)
         super::event::signal_event(HANDLE::from_raw(req.event));
         return;
     }
-    // The IO_STATUS_BLOCK at the start of the OVERLAPPED, Internal (the status) last: a thread
-    // that polls it reads InternalHigh and the buffer once it isn't STATUS_PENDING.
-    ctx.memory.write::<u32>(req.ov.wrapping_add(4), bytes);
-    std::sync::atomic::fence(Ordering::Release);
-    ctx.memory.write::<u32>(req.ov, status);
-    {
-        // (One entry: another request may use the same OVERLAPPED.)
-        let mut gone = false;
-        completing().retain(|&ov| {
-            gone || ov != req.ov || {
-                gone = true;
-                false
-            }
-        });
-    }
+    // The IO_STATUS_BLOCK at the start of the OVERLAPPED: Internal, InternalHigh.
+    Overlapped::new(ctx, req.ov).set_result(ctx, status, bytes);
+    result_written(req.ov);
     if req.routine != 0 {
         // Wine: kernelbase invoke_completion(RtlNtStatusToDosError(status), bytes, ov).
         let error = super::file::status_to_error(status);
@@ -444,7 +450,7 @@ pub fn ReadDirectoryChangesW(
     } else if lpCompletionRoutine != 0 {
         (0, lpCompletionRoutine)
     } else {
-        (ctx.memory.read::<u32>(lpOverlapped.wrapping_add(16)), 0)
+        (Overlapped::new(ctx, lpOverlapped).event(ctx), 0)
     };
     let req = Request {
         buffer: lpBuffer,

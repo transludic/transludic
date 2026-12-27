@@ -463,6 +463,24 @@ pub fn GetTickCount64(_ctx: &mut Context) -> u64 {
     host::host().time() as u64
 }
 
+/// The time since the start in 100 ns units, from GetTickCount64's clock (Microsoft's
+/// "QueryUnbiasedInterruptTime function (realtimeapiset.h)": FALSE for a NULL pointer; the
+/// error is probe/k32ex.c's). No sleep or hibernation is counted apart here.
+// Wine: dlls/kernel32/tests/time.c test_QueryUnbiasedInterruptTime
+#[win32_derive::dllexport]
+pub fn QueryUnbiasedInterruptTime(ctx: &mut Context, UnbiasedTime: u32) -> bool {
+    if UnbiasedTime == 0 {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    let time = GetTickCount64(ctx).wrapping_mul(10_000);
+    let stored = crate::guest::write_bytes(&mut ctx.memory, UnbiasedTime, &time.to_le_bytes());
+    if !stored {
+        crate::guest::bad_pointer("QueryUnbiasedInterruptTime", UnbiasedTime);
+    }
+    stored
+}
+
 /// STARTUPINFOW has the layout of STARTUPINFOA (68 bytes, pointers for strings): the parent's
 /// CreateProcess STARTUPINFO's fields (startinfo.rs); the handles only with STARTF_USESTDHANDLES.
 #[win32_derive::dllexport]
@@ -940,19 +958,21 @@ fn module_holding(mem: &runtime::Memory, addr: u32) -> Option<u32> {
     (addr.wrapping_sub(base) < size).then_some(base)
 }
 
-/// GetModuleHandleExW. GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4) names a module by an address
-/// in it; an address in no module is ERROR_MOD_NOT_FOUND with *phModule NULL; a NULL phModule
-/// is ERROR_INVALID_PARAMETER (issue 1087; kernel32 tests module.c 1210-1265). Unless
+/// GetModuleHandleExW and A. GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4) names a module by an
+/// address in it; an address in no module is ERROR_MOD_NOT_FOUND with *phModule NULL; a NULL
+/// phModule is ERROR_INVALID_PARAMETER (issue 1087; kernel32 tests module.c 1210-1265). Unless
 /// GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT is given the module gets a reference
 /// (FreeLibrary's to undo), and GET_MODULE_HANDLE_EX_FLAG_PIN keeps it loaded for good; unknown
 /// flags, or PIN with UNCHANGED_REFCOUNT, are ERROR_INVALID_PARAMETER with *phModule NULL.
+/// `name` is the name or (FROM_ADDRESS) the address as passed; `by_name` looks the name up.
 // Wine: dlls/kernelbase/loader.c GetModuleHandleExW (392-433)
-#[win32_derive::dllexport]
-pub fn GetModuleHandleExW(
+fn module_handle_ex(
     ctx: &mut Context,
+    what: &str,
     dwFlags: u32,
-    lpModuleName: Ptr<u16>,
+    name: u32,
     phModule: u32,
+    by_name: impl FnOnce(&mut Context) -> u32,
 ) -> bool {
     const PIN: u32 = 1; // GET_MODULE_HANDLE_EX_FLAG_PIN
     const UNCHANGED_REFCOUNT: u32 = 2; // GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
@@ -965,14 +985,15 @@ pub fn GetModuleHandleExW(
     if dwFlags & !(PIN | UNCHANGED_REFCOUNT | FROM_ADDRESS) != 0
         || dwFlags & (PIN | UNCHANGED_REFCOUNT) == PIN | UNCHANGED_REFCOUNT
     {
-        if !crate::guest::write_bytes(&mut ctx.memory, phModule, &0u32.to_le_bytes()) {
-            crate::guest::bad_pointer("GetModuleHandleExW", phModule);
-        }
+        store_module(ctx, what, phModule, 0);
         set_last_error(87);
         return false;
     }
-    let h = if dwFlags & FROM_ADDRESS != 0 {
-        let found = module_holding(&ctx.memory, lpModuleName.addr);
+    let h = if dwFlags & FROM_ADDRESS != 0 && name == 0 {
+        // A NULL address names the program (probe/k32_review.c).
+        kernel32::GetModuleHandleA(ctx, Ptr::new(0))
+    } else if dwFlags & FROM_ADDRESS != 0 {
+        let found = module_holding(&ctx.memory, name);
         if found.is_none() {
             // A builtin DLL has no image here: only its exports' addresses name it.
             crate::faked::faked!(
@@ -983,10 +1004,9 @@ pub fn GetModuleHandleExW(
         }
         found.unwrap_or(0)
     } else {
-        kernel32::GetModuleHandleW(ctx, lpModuleName)
+        by_name(ctx)
     };
-    if !crate::guest::write_bytes(&mut ctx.memory, phModule, &h.to_le_bytes()) {
-        crate::guest::bad_pointer("GetModuleHandleExW", phModule);
+    if !store_module(ctx, what, phModule, h) {
         return false;
     }
     if h == 0 {
@@ -996,6 +1016,45 @@ pub fn GetModuleHandleExW(
         kernel32::dll::add_module_ref(h, dwFlags & PIN != 0);
     }
     h != 0
+}
+
+/// *phModule: an HMODULE is 8 bytes to a 64-bit caller.
+fn store_module(ctx: &mut Context, what: &str, at: u32, h: u32) -> bool {
+    let wide = u64::from(h).to_le_bytes();
+    let len = if ctx.cpu.long_mode() { 8 } else { 4 };
+    let stored = crate::guest::write_bytes(&mut ctx.memory, at, wide.get(..len).unwrap_or(&wide));
+    if !stored {
+        crate::guest::bad_pointer(what, at);
+    }
+    stored
+}
+
+// Wine: dlls/kernel32/tests/module.c testGetModuleHandleEx
+#[win32_derive::dllexport]
+pub fn GetModuleHandleExW(
+    ctx: &mut Context,
+    dwFlags: u32,
+    lpModuleName: Ptr<u16>,
+    phModule: u32,
+) -> bool {
+    let what = "GetModuleHandleExW";
+    module_handle_ex(ctx, what, dwFlags, lpModuleName.addr, phModule, |ctx| {
+        kernel32::GetModuleHandleW(ctx, lpModuleName)
+    })
+}
+
+// Wine: dlls/kernel32/tests/module.c testGetModuleHandleEx
+#[win32_derive::dllexport]
+pub fn GetModuleHandleExA(
+    ctx: &mut Context,
+    dwFlags: u32,
+    lpModuleName: Ptr<u8>,
+    phModule: u32,
+) -> bool {
+    let what = "GetModuleHandleExA";
+    module_handle_ex(ctx, what, dwFlags, lpModuleName.addr, phModule, |ctx| {
+        kernel32::GetModuleHandleA(ctx, lpModuleName)
+    })
 }
 
 // --- resources ------------------------------------------------------------------------------
@@ -1230,9 +1289,57 @@ pub fn FindFirstFileExW(
     lpSearchFilter: u32,
     dwAdditionalFlags: u32,
 ) -> HANDLE {
+    if !check_find_ex(fInfoLevelId, fSearchOp, dwAdditionalFlags) {
+        return crate::HANDLE::invalid();
+    }
+    let _ = lpSearchFilter; // ignored: see check_find_ex
     // Wine: dlls/kernelbase/file.c FindFirstFileExW, FindNextFileW: FindExInfoBasic (1) leaves
     // cAlternateFileName empty.
     super::wide::find_first_w(ctx, lpFileName, Ptr::new(lpFindFileData), fInfoLevelId == 1)
+}
+
+// Wine: dlls/kernel32/tests/file.c test_FindFirstFileExA
+#[win32_derive::dllexport]
+pub fn FindFirstFileExA(
+    ctx: &mut Context,
+    lpFileName: Ptr<u8>,
+    fInfoLevelId: u32,
+    lpFindFileData: u32,
+    fSearchOp: u32,
+    lpSearchFilter: u32,
+    dwAdditionalFlags: u32,
+) -> HANDLE {
+    if !check_find_ex(fInfoLevelId, fSearchOp, dwAdditionalFlags) {
+        return crate::HANDLE::invalid();
+    }
+    let _ = lpSearchFilter; // ignored: see check_find_ex
+    let data = Ptr::new(lpFindFileData);
+    super::file::find_first_a(ctx, lpFileName, data, fInfoLevelId == 1)
+}
+
+/// FindFirstFileEx's arguments past the name (Microsoft's "FindFirstFileExA function
+/// (fileapi.h)" and its FINDEX_INFO_LEVELS and FINDEX_SEARCH_OPS pages): false with
+/// ERROR_INVALID_PARAMETER for an information level or search operation there is none of, or
+/// FindExSearchLimitToDevices ("not available"). A filter and unknown flags are ignored, as the
+/// recorded run does (probe/k32ex.c). FindExSearchLimitToDirectories is advisory: files are
+/// listed too.
+fn check_find_ex(level: u32, search_op: u32, flags: u32) -> bool {
+    const MAX_INFO_LEVEL: u32 = 2; // FindExInfoMaxInfoLevel
+    const LIMIT_TO_DEVICES: u32 = 2; // FindExSearchLimitToDevices
+    const CASE_SENSITIVE: u32 = 1; // FIND_FIRST_EX_CASE_SENSITIVE
+    if level >= MAX_INFO_LEVEL || search_op >= LIMIT_TO_DEVICES {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        return false;
+    }
+    if flags & CASE_SENSITIVE != 0 {
+        // (Wine's kernel32 tests file.c: most Windows systems seem to ignore it too.)
+        crate::faked::faked!(
+            kind: "flag",
+            "kernel32",
+            "FindFirstFileEx(FIND_FIRST_EX_CASE_SENSITIVE): the search ignores case"
+        );
+    }
+    true
 }
 
 /// GetFileInformationByHandleEx: byhandle_info.rs (issue 2464).
