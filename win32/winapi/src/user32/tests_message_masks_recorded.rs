@@ -1,6 +1,6 @@
 //! PeekMessage's PM_QS masks of one posted kind, and what a broadcast SendMessageTimeout stores
-//! (issue 3508). Expected values: testdata/user32_clip_release.c ("masks", "broadcast")
-//! under Wine 12.
+//! (issue 3508). Expected values: testdata/user32_clip_release.wine.txt ("masks", "broadcast"),
+//! recorded under Wine 12 (tools/wineprobe/user32_clip_release.c).
 
 use runtime::Context;
 
