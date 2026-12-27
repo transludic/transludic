@@ -36,6 +36,12 @@ const SLACK: usize = 64;
 pub const NATIVE_GUARD: usize = 64 << 10;
 const _: () = assert!(NATIVE_GUARD >= SLACK);
 
+/// Lowest mapped guest address in the Linux x86-64 zero-base 4 GiB cage (`vm.mmap_min_addr`,
+/// matching Windows' `LOWEST_AUTO` 64 KiB null-page guard). `0x0..ZERO_BASE_MIN` stays unmapped
+/// so guest null-pointer dereferences fault cleanly.
+pub const ZERO_BASE_MIN: usize = 0x1_0000;
+const _: () = assert!(ZERO_BASE_MIN == crate::mapping::LOWEST_AUTO as usize);
+
 /// The guest's memory: 1 GB unless the program is built with a `guest-<n>m` feature (build-wasm.sh
 /// picks one per program). On wasm it is a static array of this size (below), part of the memory
 /// the page must create (web/host.ts); natively the bound of the addresses handed out.
@@ -233,11 +239,36 @@ static mut WASM_GUEST: WasmGuest = WasmGuest([0; WASM_GUEST_SIZE + SLACK]);
 
 impl Memory<'_> {
     /// Guest address 0 (tc IR mode's compiled functions take it as `mem`; not with
-    /// `null_page_check`, which raw accesses would bypass).
+    /// `null_page_check`, which raw accesses would bypass). Null in zero-base mode.
     #[cfg(not(feature = "null_page_check"))]
     #[inline(always)]
     pub fn base_ptr(&self) -> *mut u8 {
         self.base()
+    }
+
+    /// Always-non-null host pointer to guest address 0: equals `base_ptr()` in base-relative
+    /// mode, and the shared physical alias backing `self.bytes` in zero-base mode (for Wasmtime
+    /// `LinearMemory::as_ptr` and base-relative IR callers sharing the exact same physical RAM).
+    #[inline(always)]
+    pub fn alias_ptr(&self) -> *mut u8 {
+        self.bytes.as_ptr().cast_mut()
+    }
+
+    /// True when guest RAM `0x1_0000..0x1_0001_0000` is mapped 1:1 at host VA 0 (Linux x86-64
+    /// zero-base 4 GiB guest cage).
+    #[inline(always)]
+    pub fn is_zero_base(&self) -> bool {
+        self.base().is_null()
+    }
+
+    /// Switch a zero-base `Memory` back to its shared non-null alias base (e.g. when a legacy
+    /// crate reserves data below `ZERO_BASE_MIN` without zero-base compiled IR). Because the
+    /// alias shares the exact same physical pages, existing writes stay intact with zero copying.
+    pub fn disable_zero_base(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.base.is_null() {
+            self.base = self.bytes.as_mut_ptr();
+        }
     }
 
     #[inline(always)]
@@ -248,6 +279,19 @@ impl Memory<'_> {
         return (&raw mut WASM_GUEST).cast::<u8>();
         #[cfg(not(target_arch = "wasm32"))]
         return self.base;
+    }
+
+    /// Host pointer for guest address `addr` (already folded). In zero-base mode, converts
+    /// `addr as usize` via integer-to-pointer cast instead of `null.add(addr)` (which would be
+    /// `gep inbounds` off `ptr null` — UB in Rust/LLVM).
+    #[inline(always)]
+    fn guest_ptr(&self, addr: u32) -> *mut u8 {
+        let base = self.base();
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        if base.is_null() {
+            return (addr as usize) as *mut u8;
+        }
+        unsafe { base.add(addr as usize) }
     }
 }
 
@@ -321,8 +365,9 @@ impl<'a> Memory<'a> {
             }
             return v;
         }
-        // Safety: natively base..base + 4 GiB + SLACK is allocated; on wasm see the struct.
-        let p = unsafe { self.base().add(addr as usize) };
+        // Safety: natively base..base + 4 GiB + SLACK is allocated (or 0x1_0000..4 GiB + SLACK
+        // in zero-base mode, where < 0x1_0000 faults as the null-page guard); on wasm see struct.
+        let p = self.guest_ptr(addr);
         if cfg!(feature = "tso-atomic") {
             if let Some(v) = ordered_read::<T>(p) {
                 return v;
@@ -354,7 +399,7 @@ impl<'a> Memory<'a> {
             return;
         }
         // Safety: as in read.
-        let p = unsafe { self.base().add(addr as usize) };
+        let p = self.guest_ptr(addr);
         if cfg!(feature = "tso-atomic") {
             if ordered_write(p, &val) {
                 return;
@@ -394,7 +439,7 @@ impl<'a> Memory<'a> {
             return v;
         }
         // Safety: as in read.
-        let p = unsafe { self.base().add(addr as usize) };
+        let p = self.guest_ptr(addr);
         if cfg!(feature = "tso-atomic") {
             if let Some(v) = ordered_read::<T>(p) {
                 return v;
@@ -420,7 +465,7 @@ impl<'a> Memory<'a> {
             return;
         }
         // Safety: as in read.
-        let p = unsafe { self.base().add(addr as usize) };
+        let p = self.guest_ptr(addr);
         if cfg!(feature = "tso-atomic") {
             if ordered_write(p, &val) {
                 return;
@@ -506,6 +551,173 @@ impl Memory<'static> {
             bytes,
             null_page: true,
             base,
+        }
+    }
+
+    /// Try to allocate guest memory of `size` bytes backed by a Linux x86-64 zero-base 4 GiB
+    /// cage: guest addresses `0x1_0000..0x1_0001_0000` (4 GiB + `NATIVE_GUARD` wrap tail) map
+    /// 1:1 at host VA `0x1_0000` via `MAP_FIXED_NOREPLACE`, leaving `0x0..0x1_0000` unmapped as a
+    /// hardware null-page guard. A second shared mapping (`memfd_create`) at a high non-null VA
+    /// backs `self.bytes` and Wasmtime JIT so compiled IR, interpreter, JIT, and Win32 APIs all
+    /// operate coherently on the exact same physical RAM.
+    ///
+    /// Returns `Err(reason)` whenever the zero-base cage cannot be used (non-Linux/non-x86-64,
+    /// `guest-fold`, `null_page_check`, `THESEUS_ZERO_BASE=0`, or `MAP_FIXED_NOREPLACE` failure).
+    pub fn try_leak_new_zero_base(size: usize) -> Result<Self, String> {
+        if FOLD_MASK != u32::MAX {
+            return Err("guest-fold is enabled".into());
+        }
+        if cfg!(feature = "null_page_check") {
+            return Err("null_page_check is enabled".into());
+        }
+        if size > (1usize << 32) {
+            return Err(format!("guest size {size:#x} exceeds 4 GiB"));
+        }
+        if envvar::var("THESEUS_ZERO_BASE").as_deref() == Ok("0") {
+            return Err("disabled by THESEUS_ZERO_BASE=0".into());
+        }
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        {
+            linux_zero_base::map(size)
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        {
+            Err(format!(
+                "unsupported target {}-{}",
+                std::env::consts::ARCH,
+                std::env::consts::OS
+            ))
+        }
+    }
+
+    /// Allocate guest memory using the Linux x86-64 zero-base 4 GiB cage when available,
+    /// gracefully falling back to the base-relative (`%mem`) layout with a clear diagnostic
+    /// message if the low range (`0x1_0000..0x1_0001_0000`) cannot be mapped.
+    pub fn leak_new_zero_base(size: usize) -> Self {
+        match Self::try_leak_new_zero_base(size) {
+            Ok(mem) => {
+                log::info!(
+                    "guest memory: zero-base 4 GiB cage mapped at {ZERO_BASE_MIN:#x}..{:#x} (alias {:p})",
+                    (1usize << 32) + NATIVE_GUARD,
+                    mem.as_ptr(),
+                );
+                mem
+            }
+            Err(reason) => {
+                let msg = format!(
+                    "guest memory: zero-base 4 GiB cage unavailable ({reason}); falling back to base-relative layout"
+                );
+                log::warn!("{msg}");
+                #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+                eprintln!("{msg}");
+                Self::leak_new(size)
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+mod linux_zero_base {
+    use super::{Memory, NATIVE_GUARD, ZERO_BASE_MIN};
+    use std::ffi::{c_char, c_int, c_void};
+
+    const PROT_READ: c_int = 1;
+    const PROT_WRITE: c_int = 2;
+    const MAP_SHARED: c_int = 0x01;
+    const MAP_FIXED_NOREPLACE: c_int = 0x10_0000;
+    const MFD_CLOEXEC: u32 = 0x0001;
+    const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+    const FOUR_GIB: usize = 1usize << 32;
+    const TOTAL: usize = NATIVE_GUARD + FOUR_GIB + NATIVE_GUARD;
+    const LOW_LEN: usize = FOUR_GIB - ZERO_BASE_MIN + NATIVE_GUARD;
+
+    unsafe extern "C" {
+        fn memfd_create(name: *const c_char, flags: u32) -> c_int;
+        fn ftruncate(fd: c_int, length: i64) -> c_int;
+        fn mmap(
+            addr: *mut c_void,
+            len: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            off: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, len: usize) -> c_int;
+        fn close(fd: c_int) -> c_int;
+    }
+
+    pub(super) fn map(size: usize) -> Result<Memory<'static>, String> {
+        // Safety: standard Linux syscalls; `MAP_FIXED_NOREPLACE` fails atomically with EEXIST if
+        // anything overlaps `0x1_0000..0x1_0001_0000` and never clobbers an existing mapping.
+        let fd = unsafe { memfd_create(c"theseus-guest".as_ptr(), MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(format!(
+                "memfd_create failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if unsafe { ftruncate(fd, TOTAL as i64) } != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe { close(fd) };
+            return Err(format!("ftruncate(4 GiB) failed: {err}"));
+        }
+        let zb = unsafe {
+            mmap(
+                ZERO_BASE_MIN as *mut c_void,
+                LOW_LEN,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED | MAP_FIXED_NOREPLACE,
+                fd,
+                (NATIVE_GUARD + ZERO_BASE_MIN) as i64,
+            )
+        };
+        if zb == MAP_FAILED || zb as usize != ZERO_BASE_MIN {
+            let err = std::io::Error::last_os_error();
+            if zb != MAP_FAILED {
+                unsafe { munmap(zb, LOW_LEN) };
+            }
+            unsafe { close(fd) };
+            return Err(format!(
+                "mmap(MAP_FIXED_NOREPLACE) at {ZERO_BASE_MIN:#x}..{:#x} failed: {err}",
+                FOUR_GIB + NATIVE_GUARD
+            ));
+        }
+        let raw = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                TOTAL,
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        unsafe { close(fd) };
+        if raw == MAP_FAILED {
+            let err = std::io::Error::last_os_error();
+            unsafe { munmap(zb, LOW_LEN) };
+            return Err(format!("mmap(alias) failed: {err}"));
+        }
+        let alias = unsafe { (raw as *mut u8).add(NATIVE_GUARD) };
+        let bytes = unsafe { std::slice::from_raw_parts_mut(alias, size) };
+        Ok(Memory {
+            bytes,
+            null_page: true,
+            base: std::ptr::null_mut(),
+        })
+    }
+
+    /// Release a zero-base mapping created by `try_leak_new_zero_base` (tests only).
+    ///
+    /// # Safety
+    /// No other reference or thread may access `mem` or its zero-base range after this call.
+    #[cfg(test)]
+    pub(super) unsafe fn unmap_for_test(mem: Memory<'static>) {
+        assert!(mem.is_zero_base());
+        let raw = unsafe { mem.as_ptr().sub(NATIVE_GUARD) } as *mut c_void;
+        unsafe {
+            munmap(ZERO_BASE_MIN as *mut c_void, LOW_LEN);
+            munmap(raw, TOTAL);
         }
     }
 }
@@ -623,7 +835,7 @@ impl Memory<'_> {
         // interp_isa locked_step leaves it to the ordinary path).
         self.check_access(addr);
         let addr = fold(addr);
-        let p = unsafe { self.base().add(addr as usize) };
+        let p = self.guest_ptr(addr);
         // The host pointer's alignment: wasm's atomic instructions trap on a misaligned one.
         if p as usize % std::mem::size_of::<T>() == 0 {
             (addr, Some(p))
@@ -638,7 +850,7 @@ impl Memory<'_> {
             log::warn!("misaligned locked access at {addr:#x} (a split lock): under a global lock");
         }
         let _g = SPLIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        f(unsafe { self.base().add(addr as usize) } as *mut T)
+        f(self.guest_ptr(addr) as *mut T)
     }
 
     /// An atomic (seq_cst) read of a guest word.
@@ -1125,6 +1337,179 @@ mod tests {
         mem.write::<u16>(0x100, b'A' as u16);
         mem.write::<u16>(0x102, 0);
         assert_eq!(mem.read_wstr(0x100).as_slice(), &[b'A' as u16]);
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod zero_base_tests {
+    use super::{Memory, NATIVE_GUARD, ZERO_BASE_MIN, linux_zero_base};
+
+    const CHILD_VAR: &str = "THESEUS_ZERO_BASE_CHILD";
+
+    fn run_in_child(test_fn: &str, extra_env: &[(&str, &str)]) -> std::process::Output {
+        // `module_path!()` starts with the crate name (`runtime::`), which libtest strips.
+        let filter = test_fn.split_once("::").map_or(test_fn, |(_, r)| r);
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["--exact", filter, "--nocapture"])
+            .env(CHILD_VAR, "1")
+            .env_remove("THESEUS_ZERO_BASE");
+        for &(k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("spawn child test")
+    }
+
+    /// Zero-base cage maps 0x1_0000..0x1_0001_0000 at host VA 0x1_0000, shares exact physical
+    /// pages with `bytes` (`alias_ptr`), handles unaligned cross-page accesses and wrap-tail
+    /// zeros, and rejects a second `MAP_FIXED_NOREPLACE` cleanly with fallback.
+    #[test]
+    fn zero_base_cage_coherence_unaligned_and_collision_fallback() {
+        let name = concat!(
+            module_path!(),
+            "::zero_base_cage_coherence_unaligned_and_collision_fallback"
+        );
+        if std::env::var_os(CHILD_VAR).is_none() {
+            let out = run_in_child(name, &[]);
+            assert!(
+                out.status.success(),
+                "child failed: {}\nstdout: {}\nstderr: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("zero-base 4 GiB cage unavailable")
+                    && err.contains("falling back to base-relative layout"),
+                "expected clear fallback message on collision, got:\n{err}"
+            );
+            return;
+        }
+        let mut mem = Memory::try_leak_new_zero_base(16 << 20).expect("zero-base cage");
+        assert!(mem.is_zero_base());
+        assert!(mem.base_ptr().is_null());
+        assert!(!mem.alias_ptr().is_null());
+
+        // Write via Memory::write (VA 0x40_1000) -> visible via raw VA 0x40_1000 AND alias bytes.
+        let addr = 0x40_1000u32;
+        mem.write::<u32>(addr, 0xdead_beef);
+        assert_eq!(mem.read::<u32>(addr), 0xdead_beef);
+        assert_eq!(
+            unsafe { (addr as usize as *const u32).read_unaligned() },
+            0xdead_beef
+        );
+        assert_eq!(
+            u32::from_le_bytes(
+                mem.bytes[addr as usize..addr as usize + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            0xdead_beef
+        );
+
+        // Write via alias `bytes` -> immediately visible via Memory::read (VA 0x40_1004).
+        mem.bytes[addr as usize + 4..addr as usize + 8]
+            .copy_from_slice(&0xcafe_babeu32.to_le_bytes());
+        assert_eq!(mem.read::<u32>(addr + 4), 0xcafe_babe);
+
+        // Unaligned reads/writes across 4 KiB page boundaries (0x2_0fff, 0x2_0ffe, 0x2_0ffc, 0x2_0ff8).
+        mem.write::<u16>(0x2_0fff, 0x1234);
+        assert_eq!(mem.read::<u16>(0x2_0fff), 0x1234);
+        assert_eq!(mem.bytes[0x2_0fff], 0x34);
+        assert_eq!(mem.bytes[0x2_1000], 0x12);
+
+        mem.write::<u32>(0x3_0ffe, 0x89ab_cdef);
+        assert_eq!(mem.read::<u32>(0x3_0ffe), 0x89ab_cdef);
+
+        mem.write::<u64>(0x4_0ffc, 0x0102_0304_0506_0708);
+        assert_eq!(mem.read::<u64>(0x4_0ffc), 0x0102_0304_0506_0708);
+
+        mem.write::<u128>(0x5_0ff8, 0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00);
+        assert_eq!(
+            mem.read::<u128>(0x5_0ff8),
+            0x1122_3344_5566_7788_99aa_bbcc_ddee_ff00
+        );
+
+        // Wrap-guard tail past 4 GiB is mapped readable zeros on both zero-base and alias views.
+        let tail_va = (1usize << 32) + 8;
+        assert!(tail_va + 4 <= (1usize << 32) + NATIVE_GUARD);
+        assert_eq!(unsafe { (tail_va as *const u32).read_volatile() }, 0);
+        assert_eq!(
+            unsafe { (mem.alias_ptr().add(tail_va) as *const u32).read_volatile() },
+            0
+        );
+
+        // Second mapping while first holds 0x1_0000..0x1_0001_0000 must fail MAP_FIXED_NOREPLACE
+        // cleanly and `leak_new_zero_base` must fall back to base-relative layout.
+        let err = Memory::try_leak_new_zero_base(1 << 20)
+            .err()
+            .expect("collision");
+        assert!(err.contains("MAP_FIXED_NOREPLACE"), "{err}");
+        let mut fallback = Memory::leak_new_zero_base(1 << 20);
+        assert!(!fallback.is_zero_base());
+        assert!(!fallback.base_ptr().is_null());
+        fallback.write::<u32>(0x2_0000, 0x55aa_1234);
+        assert_eq!(fallback.read::<u32>(0x2_0000), 0x55aa_1234);
+
+        // `disable_zero_base` switches to alias base with zero copy.
+        mem.disable_zero_base();
+        assert!(!mem.is_zero_base());
+        assert_eq!(mem.read::<u32>(addr), 0xdead_beef);
+        assert_eq!(mem.read::<u32>(addr + 4), 0xcafe_babe);
+    }
+
+    /// `THESEUS_ZERO_BASE=0` forces graceful fallback to the base-relative layout with a clear
+    /// diagnostic message.
+    #[test]
+    fn zero_base_env_disable_falls_back() {
+        let name = concat!(module_path!(), "::zero_base_env_disable_falls_back");
+        if std::env::var_os(CHILD_VAR).is_none() {
+            let out = run_in_child(name, &[("THESEUS_ZERO_BASE", "0")]);
+            assert!(
+                out.status.success(),
+                "child failed: {}\nstderr: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr),
+            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("THESEUS_ZERO_BASE=0")
+                    && err.contains("falling back to base-relative layout"),
+                "expected clear fallback message, got:\n{err}"
+            );
+            return;
+        }
+        let mut mem = Memory::leak_new_zero_base(1 << 20);
+        assert!(!mem.is_zero_base());
+        mem.write::<u32>(0x1_0000, 0x1357_2468);
+        assert_eq!(mem.read::<u32>(0x1_0000), 0x1357_2468);
+    }
+
+    /// Null-page guard: 0x0..ZERO_BASE_MIN stays unmapped, so dereferencing an address inside
+    /// it faults with SIGSEGV instead of silently reading or writing zeros.
+    #[test]
+    fn zero_base_null_page_faults_with_sigsegv() {
+        use std::os::unix::process::ExitStatusExt;
+        let name = concat!(module_path!(), "::zero_base_null_page_faults_with_sigsegv");
+        if std::env::var_os(CHILD_VAR).is_none() {
+            let out = run_in_child(name, &[]);
+            assert_eq!(
+                out.status.signal(),
+                Some(11), // SIGSEGV
+                "expected SIGSEGV on null-page deref, got {:?}\nstderr: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr),
+            );
+            return;
+        }
+        let mem = Memory::try_leak_new_zero_base(1 << 20).expect("zero-base cage");
+        assert!(mem.is_zero_base());
+        // Read inside unmapped 0x0..0x1_0000 (non-null so Rust debug precondition doesn't panic
+        // before the hardware load): must fault with SIGSEGV.
+        let v = std::hint::black_box(mem.read::<u32>((ZERO_BASE_MIN - 16) as u32));
+        eprintln!("unexpectedly read {v:#x}");
+        unsafe { linux_zero_base::unmap_for_test(mem) };
     }
 }
 

@@ -145,8 +145,8 @@ pub use machine::{
 pub use mapping::{Mapping, Mappings, round_to_page};
 pub use memory::{
     AtomicWord, FOLD_MASK, GUEST_DYNAMIC, GUEST_SIZE, GUEST_TOP, Memory, NATIVE_GUARD,
-    bulk_tso_needed, fold, folds_contiguous, guest_size, init_guest_size, note_guest_top,
-    tso_bulk_acquire, tso_bulk_release,
+    ZERO_BASE_MIN, bulk_tso_needed, fold, folds_contiguous, guest_size, init_guest_size,
+    note_guest_top, tso_bulk_acquire, tso_bulk_release,
 };
 pub use mmx::MMX;
 pub use ops::*;
