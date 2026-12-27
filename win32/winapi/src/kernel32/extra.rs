@@ -1635,16 +1635,17 @@ fn open_event(name: Option<String>) -> u32 {
         set_last_error(2); // ERROR_FILE_NOT_FOUND
         return 0;
     };
-    match k.objects.get_mut(h) {
+    match k.objects.object_mut(h) {
         Some(obj @ super::Object::Event(_)) => {
             if let Some(refs) = obj.refs() {
                 *refs = refs.wrapping_add(1);
             }
+            let opened = k.objects.open(h, crate::handle::FULL_ACCESS).unwrap_or(h);
             drop(k);
             if super::xproc::linked() {
                 super::event::note_xproc_named_event();
             }
-            h.to_raw()
+            opened.to_raw()
         }
         _ => {
             drop(k);

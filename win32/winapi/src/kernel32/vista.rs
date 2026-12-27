@@ -2051,12 +2051,13 @@ fn existing_mapping(name: &Option<String>) -> Option<HANDLE> {
     let name = name.as_ref()?;
     let mut k = lock();
     let h = *k.names.get(name)?;
-    match k.objects.get_mut(h) {
+    match k.objects.object_mut(h) {
         Some(Object::FileMapping(m)) => {
             m.refs = m.refs.saturating_add(1);
+            let opened = k.objects.open(h, crate::handle::FULL_ACCESS).unwrap_or(h);
             drop(k);
             set_last_error(ERROR_ALREADY_EXISTS);
-            Some(h)
+            Some(opened)
         }
         Some(_) => {
             drop(k);
@@ -2240,7 +2241,7 @@ fn create_file_mapping(
     };
     drop(f);
     let h = k.objects.add(Object::FileMapping(FileMapping {
-        file: hFile,
+        file: k.objects.resolve(hFile),
         size,
         memory: None,
         protect: base_protect,
@@ -2854,7 +2855,7 @@ fn flush_file_view_range(
     };
     let same_file = super::file::handle_path(backing.file_handle.to_raw())
         .is_some_and(|p| backing.host_path.as_ref() == Some(&p));
-    if same_file && let Some(Object::File(file)) = k.objects.get(backing.file_handle) {
+    if same_file && let Some(Object::File(file)) = k.objects.object(backing.file_handle) {
         let mut file = file.get();
         let saved = file.stream_position();
         let written = write_to(&mut file);

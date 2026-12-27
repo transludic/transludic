@@ -50,13 +50,14 @@ static PORTS: Mutex<Option<HashMap<u32, VecDeque<Packet>>>> = Mutex::new(None);
 static ASSOCIATED: Mutex<Option<HashMap<u32, (u32, u64)>>> = Mutex::new(None);
 
 /// `f` on `port`'s queue if the port is open: in PORTS and still an object in the handle table.
+/// `port` is the object's key (`port_key`), here and in PORTS and ASSOCIATED.
 /// An object can go without CloseHandle's `forget` (its last reference a wait's: event.rs
 /// WaitRefs); its stale queue is dropped here, and waiters look again. Handle values are never
 /// reused (handle.rs `reserve`), so a live object under the handle is the port's own.
 fn with_queue<R>(port: u32, f: impl FnOnce(&mut VecDeque<Packet>) -> R) -> Option<R> {
     // The kernel32 lock is taken and dropped before PORTS: never both at once.
     let live = matches!(
-        lock().objects.get(HANDLE::from_raw(port)),
+        lock().objects.object(HANDLE::from_raw(port)),
         Some(Object::Event(_))
     );
     let mut ports = PORTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -72,8 +73,15 @@ fn with_queue<R>(port: u32, f: impl FnOnce(&mut VecDeque<Packet>) -> R) -> Optio
     p.get_mut(&port).map(f)
 }
 
-fn is_port(port: u32) -> bool {
-    with_queue(port, |_| ()).is_some()
+/// The key of the port the handle `port` names, if it names one.
+fn port_key(port: u32) -> Option<u32> {
+    let key = {
+        let k = lock();
+        let handle = HANDLE::from_raw(port);
+        k.objects.get(handle)?;
+        k.objects.resolve(handle).to_raw()
+    };
+    with_queue(key, |_| ()).map(|()| key)
 }
 
 /// Queue `packet` on `port`, if it is still open; waiters look again.
@@ -178,16 +186,17 @@ fn associate(file: u32, port: u32, key: u64) -> u32 {
         }
     }
     let overlapped = super::iocb::is_overlapped(file);
-    // is_port takes the kernel32 lock: before ASSOCIATED, never under it.
-    let port_ok = is_port(port);
+    let file = crate::handle::key_of(file);
+    // port_key takes the kernel32 lock: before ASSOCIATED, never under it.
+    let port = port_key(port);
     let mut assoc = ASSOCIATED.lock().unwrap_or_else(|e| e.into_inner());
     let assoc = assoc.get_or_insert_with(Default::default);
     if !overlapped || assoc.contains_key(&file) {
         return ERROR_INVALID_PARAMETER;
     }
-    if !port_ok {
+    let Some(port) = port else {
         return ERROR_INVALID_HANDLE;
-    }
+    };
     assoc.insert(file, (port, key));
     0
 }
@@ -258,10 +267,10 @@ pub fn GetQueuedCompletionStatus(
     if lpOverlapped.addr != 0 {
         write_ptr(ctx, lpOverlapped.addr, 0);
     }
-    if !is_port(port) {
+    let Some(port) = port_key(port) else {
         set_last_error(ERROR_INVALID_HANDLE);
         return false;
-    }
+    };
     let deadline =
         (dwMilliseconds != INFINITE).then(|| host::host().time().wrapping_add(dwMilliseconds));
     let got = crate::gil::wait_until(
@@ -317,7 +326,7 @@ pub fn PostQueuedCompletionStatus(
         bytes: dwNumberOfBytesTransferred,
         error: 0,
     };
-    if !queue(CompletionPort.to_raw(), packet) {
+    if !port_key(CompletionPort.to_raw()).is_some_and(|port| queue(port, packet)) {
         set_last_error(ERROR_INVALID_HANDLE);
         return false;
     }

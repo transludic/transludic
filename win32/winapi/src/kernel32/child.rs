@@ -845,5 +845,5 @@ pub(crate) fn exit_code_or_active(state: &std::sync::Mutex<ChildState>) -> u32 {
 pub(crate) fn any_child(k: &kernel32::State, handles: &[crate::HANDLE]) -> bool {
     handles
         .iter()
-        .any(|&h| matches!(k.objects.get(h), Some(Object::Process(_))))
+        .any(|&h| matches!(k.objects.object(h), Some(Object::Process(_))))
 }

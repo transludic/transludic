@@ -173,7 +173,7 @@ pub(super) fn terminate_other(handle: HANDLE, tid: u32, code: u32) {
     }
     // ResumeThread of it gives 0 from here on (Wine's kill_thread leaves the count as it was):
     // the target has to get past its suspension to reach `stop_if_terminated`.
-    if let Some(Object::Thread(t)) = kernel32::lock().objects.get_mut(handle) {
+    if let Some(Object::Thread(t)) = kernel32::lock().objects.object_mut(handle) {
         t.unsuspend();
     }
     // Before thread_ended signals: a waiting target wakes and finds itself here.
@@ -879,6 +879,16 @@ pub(crate) fn real_thread_handle(ctx: &Context, h: HANDLE) -> HANDLE {
     }
 }
 
+/// The key of the object `h` names, under `k`: for GetCurrentThread()'s pseudo-handle the
+/// calling thread's, whether or not its creator has closed its handle.
+pub(super) fn thread_key(k: &super::State, ctx: &Context, h: HANDLE) -> HANDLE {
+    if h.to_raw() == CURRENT_THREAD && ctx.thread_handle != 0 {
+        HANDLE::from_raw(ctx.thread_handle)
+    } else {
+        k.objects.resolve(h)
+    }
+}
+
 /// The pseudo-handle (HANDLE)~1, as Windows and Wine give it (dlls/kernelbase/thread.c
 /// kernelbase_GetCurrentThread): CloseHandle of it is a no-op, and every thread call resolves it
 /// to the caller (real_thread_handle, thread_id_of); DuplicateHandle turns it into a real one.
@@ -899,8 +909,8 @@ pub fn GetCurrentThreadId(ctx: &mut Context) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn GetExitCodeThread(ctx: &mut Context, hThread: HANDLE, lpExitCode: Ptr<u32>) -> bool {
-    let hThread = real_thread_handle(ctx, hThread);
-    let code = match kernel32::lock().objects.get(hThread) {
+    let k = kernel32::lock();
+    let code = match k.objects.object(thread_key(&k, ctx, hThread)) {
         Some(Object::Thread(t)) => t.exit_code.unwrap_or(STILL_ACTIVE),
         // A child process's thread: it ends with the process (child.rs).
         Some(Object::Process(p)) if p.thread => p.exit_code().unwrap_or(STILL_ACTIVE),
@@ -909,6 +919,7 @@ pub fn GetExitCodeThread(ctx: &mut Context, hThread: HANDLE, lpExitCode: Ptr<u32
             return false;
         }
     };
+    drop(k);
     if lpExitCode.addr != 0 {
         ctx.memory.write::<u32>(lpExitCode.addr, code);
     }
@@ -1061,10 +1072,10 @@ pub fn OpenThread(
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return HANDLE::null();
     };
-    if let Some(refs) = k.objects.get_mut(h).and_then(Object::refs) {
+    if let Some(refs) = k.objects.object_mut(h).and_then(Object::refs) {
         *refs = refs.saturating_add(1);
     }
-    h
+    k.objects.open(h, crate::handle::FULL_ACCESS).unwrap_or(h)
 }
 
 // Wine: dlls/kernelbase/thread.c SetThreadPriority
@@ -1188,7 +1199,7 @@ pub(crate) fn set_thread_priority_nt(ctx: &Context, h: HANDLE, priority: i32) ->
 pub(crate) fn thread_basic_info(ctx: &Context, h: HANDLE) -> Option<(u32, u32, u32, i32, i32)> {
     let tid = thread_id_of(ctx, h)?;
     let k = kernel32::lock();
-    let exit_status = match k.objects.get(real_thread_handle(ctx, h)) {
+    let exit_status = match k.objects.object(thread_key(&k, ctx, h)) {
         Some(Object::Thread(t)) => t.exit_code.unwrap_or(STILL_ACTIVE),
         _ => STILL_ACTIVE,
     };
@@ -1258,9 +1269,9 @@ pub fn GetThreadPriority(ctx: &mut Context, hThread: HANDLE) -> u32 {
 // Wine: dlls/kernelbase/thread.c ResumeThread (server/thread.c resume_thread)
 #[win32_derive::dllexport]
 pub fn ResumeThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
-    let hThread = real_thread_handle(ctx, hThread);
     let mut k = kernel32::lock();
-    let (prev, wakes) = match k.objects.get_mut(hThread) {
+    let key = thread_key(&k, ctx, hThread);
+    let (prev, wakes) = match k.objects.object_mut(key) {
         Some(Object::Process(p)) if p.thread => {
             let state = p.state.clone();
             drop(k);
@@ -1374,8 +1385,9 @@ pub fn own_suspended() -> Option<bool> {
 // Wine: dlls/kernelbase/thread.c SuspendThread (server/thread.c suspend_thread)
 #[win32_derive::dllexport]
 pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
-    let hThread = real_thread_handle(ctx, hThread);
-    let (prev, own, target_tid) = match kernel32::lock().objects.get_mut(hThread) {
+    let mut k = kernel32::lock();
+    let key = thread_key(&k, ctx, hThread);
+    let (prev, own, target_tid) = match k.objects.object_mut(key) {
         Some(Object::Process(p)) if p.thread => {
             let r = p
                 .state
@@ -1407,6 +1419,7 @@ pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
             return u32::MAX;
         }
     };
+    drop(k);
     if !own {
         runtime::interrupt::signal_thread(target_tid, runtime::interrupt::ATTN_SUSPEND);
     }

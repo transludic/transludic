@@ -236,6 +236,7 @@ pub(crate) fn cancel(
     thread: Option<u32>,
     ov: Option<u32>,
 ) -> usize {
+    let handle = crate::handle::key_of(handle);
     if !ANY.load(Ordering::Relaxed) {
         return 0;
     }
@@ -391,6 +392,8 @@ fn finish(ctx: &mut Context, handle: u32, req: Request, status: u32, bytes: u32)
 /// Queue a request on `handle`'s watch, making the watch (with this call's filter and subtree
 /// flag) on the first call. Whether `handle` is a directory handle.
 fn queue_request(handle: u32, subtree: bool, filter: u32, req: Request) -> bool {
+    // The watch is the directory object's.
+    let handle = crate::handle::key_of(handle);
     let Some(dir) = super::file::handle_path(handle) else {
         return false;
     };

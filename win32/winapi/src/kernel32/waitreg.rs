@@ -286,7 +286,7 @@ fn register_wait(
             }
             _ => {
                 crate::guest::bad_pointer("RegisterWaitForSingleObject", out);
-                super::event::close(cancel);
+                super::event::release(cancel);
                 set_last_error(998); // ERROR_NOACCESS
                 return HANDLE::null();
             }
@@ -316,7 +316,7 @@ fn register_wait(
             if w.state().cancelled {
                 break;
             }
-            let r = super::event::wait_handles(ctx, &handles, false, ms);
+            let r = super::event::wait_keys(ctx, &handles, false, ms);
             // A satisfied wait (the object claimed: an auto-reset event reset, a mutex owned) or
             // a timeout grants its callback here, unless UnregisterWait came first: a callback
             // granted before it still runs, and UnregisterWait reports ERROR_IO_PENDING (issue
@@ -381,9 +381,9 @@ fn register_wait(
             crate::gil::yield_now();
         }
         if let Some(o) = object {
-            super::event::close(o);
+            super::event::release(o);
         }
-        super::event::close(w.cancel);
+        super::event::release(w.cancel);
     });
     if thread.is_null() {
         // Nothing will wait: no handle (create_thread set ERROR_NOT_ENOUGH_MEMORY), and both
@@ -393,10 +393,10 @@ fn register_wait(
         if let Some((out, old)) = saved {
             write_ptr(ctx, out, old);
         }
-        super::event::close(cancel);
-        super::event::close(cancel);
+        super::event::release(cancel);
+        super::event::release(cancel);
         if let Some(o) = object {
-            super::event::close(o);
+            super::event::release(o);
         }
         set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return HANDLE::null();
@@ -464,7 +464,7 @@ fn unregister(ctx: &mut Context, WaitHandle: u32, completion: u32) -> bool {
     // (The thread's own reference keeps the event while it runs.)
     super::SetEvent(ctx, wait.cancel);
     let busy = !own_thread && was_running;
-    super::event::close(wait.cancel);
+    super::event::release(wait.cancel);
     if busy {
         set_last_error(ERROR_IO_PENDING);
         return false;

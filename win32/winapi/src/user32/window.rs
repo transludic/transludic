@@ -2630,6 +2630,11 @@ pub(super) fn msg_wait(
         })
         .collect();
     let waitable: Vec<crate::HANDLE> = objects.iter().map(|&(_, h)| h).collect();
+    // The objects, for the whole call: a handle closed while it pumps still counts.
+    let Some(waitable) = crate::kernel32::keys_for_wait(&waitable) else {
+        crate::kernel32::set_last_error(5); // ERROR_ACCESS_DENIED
+        return WAIT_FAILED;
+    };
     let all_waitable = objects.len() == handles.len();
     // An index into `waitable` back to the caller's list.
     let index = |r: u32| -> u32 {
@@ -2649,7 +2654,7 @@ pub(super) fn msg_wait(
         |ctx: &mut Context, ms: u32, registered: Option<&crate::kernel32::WaitRegistration>| {
             match registered {
                 Some(r) => crate::kernel32::wait_handles_registered(ctx, &waitable, ms, r),
-                None => crate::kernel32::wait_handles(ctx, &waitable, false, ms),
+                None => crate::kernel32::wait_keys(ctx, &waitable, false, ms),
             }
         };
     let start = host::host().time();
@@ -2661,7 +2666,7 @@ pub(super) fn msg_wait(
             // handle is signalled and input is there, and only then takes the objects (an
             // auto-reset event is reset).
             if input && all_waitable {
-                match crate::kernel32::wait_handles(ctx, &waitable, true, 0) {
+                match crate::kernel32::wait_keys(ctx, &waitable, true, 0) {
                     WAIT_TIMEOUT => {}
                     r => return r,
                 }
