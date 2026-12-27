@@ -283,7 +283,7 @@ pub fn format(
                 // one 32-bit argument is read (issue 0729's probe, msvcrt_ms: Wine reads 64 bits).
                 // provenance: clean Microsoft msvcrt.dll 6.00 / msvcr71.dll 7.10 printf (observed)
                 // Those runtimes served no 64-bit program: there ll is always 64 bits.
-                b'l' if f.long && (ctx.cpu.long_mode() || !super::ms::ms_crt()) => f.llong = true,
+                b'l' if f.long && !super::ms::ms_crt_for(ctx) => f.llong = true,
                 b'l' => f.long = true,
                 b'j' => f.llong = true,
                 b'w' => f.wide = true,

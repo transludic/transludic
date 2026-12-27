@@ -114,8 +114,8 @@ impl Input {
     /// blanks (0x09-0x0d, 0x20): U+3000, U+00A0 and U+2028 are part of the field, though they
     /// are skipped before it (issue 0734); Wine ends it at any iswspace character.
     // provenance: clean Microsoft msvcrt.dll 6.00 / msvcr71.dll 7.10 swscanf %ls (observed)
-    fn ends_field(&self, c: u16) -> bool {
-        if self.wide && super::ms::ms_crt() {
+    fn ends_field(&self, c: u16, ms: bool) -> bool {
+        if self.wide && ms {
             u8::try_from(c).is_ok_and(is_space)
         } else {
             self.space(c)
@@ -409,7 +409,7 @@ fn scan(ctx: &mut Context, mut inp: Input, fmt: &[u16], args: &mut Args) -> i32 
         return 0;
     }
     // provenance: clean Microsoft msvcrt.dll 6.00 / msvcr71.dll 7.10 scanf end of input (observed)
-    let ms = super::ms::ms_crt();
+    let ms = super::ms::ms_crt_for(ctx);
     let empty_is_eof = !ms || !(inp.wide || super::ms::ms71());
     if empty_is_eof && inp.peek(ctx).is_none() {
         return if ms && inp.wide { 0 } else { -1 };
@@ -424,6 +424,9 @@ fn scan(ctx: &mut Context, mut inp: Input, fmt: &[u16], args: &mut Args) -> i32 
 
 fn scan_input(ctx: &mut Context, inp: &mut Input, fmt: &[u16], args: &mut Args) -> i32 {
     let ptr64 = ctx.cpu.long_mode();
+    let ms = super::ms::ms_crt_for(ctx);
+    // A narrow scan has reached a %s.
+    let mut narrow_s = false;
     let f = |i: usize| fmt.get(i).copied().unwrap_or(0);
     let (mut nassigned, mut nconversions) = (0i32, 0i32);
     let mut p = 0;
@@ -503,6 +506,7 @@ fn scan_input(ctx: &mut Context, inp: &mut Input, fmt: &[u16], args: &mut Args) 
                 continue;
             }
         }
+        narrow_s |= !inp.wide && matches!(conv, b's' | b'S');
         // We have a conversion that requires input.
         if inp.peek(ctx).is_none() {
             break Err(true);
@@ -559,7 +563,7 @@ fn scan_input(ctx: &mut Context, inp: &mut Input, fmt: &[u16], args: &mut Args) 
                 let mut dst = if fl.suppress { 0 } else { args.ptr(ctx) };
                 let mut n = 0;
                 while n < width_or(usize::MAX) {
-                    let Some(c) = inp.peek(ctx).filter(|&c| !inp.ends_field(c)) else {
+                    let Some(c) = inp.peek(ctx).filter(|&c| !inp.ends_field(c, ms)) else {
                         break;
                     };
                     if !fl.suppress {
@@ -634,7 +638,10 @@ fn scan_input(ctx: &mut Context, inp: &mut Input, fmt: &[u16], args: &mut Args) 
         nconversions = nconversions.wrapping_add(1);
     };
     match result {
-        Err(true) if nconversions == 0 => -1, // input failure
+        // Input failure. A 64-bit program's msvcrt.dll gives EOF only for an empty input
+        // (scan) and for a narrow %s that finds nothing but blanks (the recording in
+        // tests_crt_rules_x64.rs).
+        Err(true) if nconversions == 0 && (!ptr64 || narrow_s) => -1,
         _ => nassigned,
     }
 }

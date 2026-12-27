@@ -6,13 +6,22 @@
 //! issues 0729-0736). Where both agree it holds for msvcrt.dll and msvcr71; where only msvcr71
 //! 7.10 was seen to do it, for msvcr71. msvcr80 and later keep Wine's behaviour (not measured).
 //! The code here is written from those observations and Microsoft's documentation.
+//!
+//! Those runtimes served no 64-bit program. A 64-bit caller's msvcrt.dll was recorded apart
+//! (ticket 3574, the recording in tests_crt_rules_x64.rs) and follows the other branch.
 
 use runtime::Context;
 
-/// Whether the loaded runtime follows Microsoft 6.00 and 7.10's shared behaviour: msvcrt.dll
-/// (0) and msvcr71.
+/// Whether the loaded runtime is msvcrt.dll (0) or msvcr71, in either width: for what is the
+/// same in both (a NULL argument's treatment).
 pub(super) fn ms_crt() -> bool {
     matches!(super::version::msvcr_ver(), 0 | 71)
+}
+
+/// Whether this caller gets Microsoft 6.00 and 7.10's shared behaviour: a 32-bit program's
+/// msvcrt.dll and msvcr71.
+pub(super) fn ms_crt_for(ctx: &Context) -> bool {
+    !ctx.cpu.long_mode() && ms_crt()
 }
 
 /// Whether the loaded runtime is msvcr71, for what only Microsoft's 7.10 was seen to do.
@@ -77,9 +86,9 @@ pub(super) const ERRLIST: [&str; 44] = [
 /// (issue 0729), which msvcr80 and later keep.
 // Wine: dlls/msvcrt/math.c _fpclass (the classes otherwise: super::msvcr71::fpclass_wine).
 #[win32_derive::dllexport(cdecl)]
-pub fn _fpclass(_ctx: &mut Context, num: f64) -> i32 {
+pub fn _fpclass(ctx: &mut Context, num: f64) -> i32 {
     let class = super::msvcr71::fpclass_wine(num);
-    if class == super::msvcr71::FPCLASS_SNAN && ms_crt() {
+    if class == super::msvcr71::FPCLASS_SNAN && ms_crt_for(ctx) {
         super::msvcr71::FPCLASS_QNAN
     } else {
         class

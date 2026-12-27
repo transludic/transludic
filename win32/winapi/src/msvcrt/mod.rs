@@ -107,6 +107,8 @@ mod tests;
 mod tests_aligned;
 #[cfg(test)]
 mod tests_crt_misc;
+#[cfg(all(test, feature = "x64"))]
+mod tests_crt_rules_x64;
 #[cfg(test)]
 mod tests_path_mbcs;
 #[cfg(test)]
