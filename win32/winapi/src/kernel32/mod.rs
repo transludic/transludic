@@ -368,6 +368,10 @@ mod tests_mailslot;
 #[cfg(test)]
 mod tests_mapping_protect;
 #[cfg(test)]
+mod tests_memstatus;
+#[cfg(all(test, feature = "x64"))]
+mod tests_memstatus_x64;
+#[cfg(test)]
 mod tests_minor;
 #[cfg(test)]
 mod tests_minor_review;
