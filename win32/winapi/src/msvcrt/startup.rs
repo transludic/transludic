@@ -751,6 +751,11 @@ pub fn _beginthread(ctx: &mut Context, start: u32, _stack_size: u32, arg: Uptr) 
         // _endthread, returning instead of ExitThread: the exit code is 0.
         close_beginthread_handle(ctx);
         ctx.cpu.regs.eax = 0;
+        // (A 64-bit thread's exit code is read from rax.)
+        #[cfg(feature = "x64")]
+        {
+            ctx.cpu64.regs.rax = 0;
+        }
     });
     drop(lock);
     // Wine: a failed CreateThread is -1 with msvcrt_set_errno (issue 1078).
