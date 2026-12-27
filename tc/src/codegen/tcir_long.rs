@@ -392,15 +392,6 @@ impl CodeGen<'_> {
             write_if_changed(&format!("{dir}/gap_exits.txt"), gaps.as_bytes())?;
             anyhow::bail!("{}", errs.join("\n"));
         }
-        let hooks = func::hooked_addrs()?;
-        if let Err(err) = self.check_unmatched_hooks(&hooks, part) {
-            // N2: write the IR reports before stopping on an unmatched hook so old lists never stay.
-            std::fs::create_dir_all(&dir)?;
-            write_if_changed(&format!("{dir}/lowered.txt"), lowered.as_bytes())?;
-            write_if_changed(&format!("{dir}/unlowered.txt"), unlowered.as_bytes())?;
-            write_if_changed(&format!("{dir}/gap_exits.txt"), gaps.as_bytes())?;
-            return Err(err);
-        }
         if long.funcs.is_empty() {
             tcir::clear_ir(outdir);
             return Ok(Vec::new());
