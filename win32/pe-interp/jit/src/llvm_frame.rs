@@ -174,9 +174,25 @@ fn is_mem_store(op: &Op) -> bool {
     )
 }
 
-/// Strongly connected component id for each block of `r` that lies on a directed cycle
-/// (SCC size > 1 or self-edge), or `None` for acyclic blocks. Iterative Tarjan SCC.
-fn loop_sccs(r: &Region) -> Vec<Option<usize>> {
+/// Maximum IR ops in `mid_reached` blocks allowed for loop-driven `!mid_apart` splitting
+/// (`worth_wasm_split` rules (a) and (b), H533) so duplicating huge functions into
+/// `internal @tm_` cannot exceed the per-program code-size budget.
+const MAX_WASM_SPLIT_MID_OPS: usize = 384;
+
+/// Intra-region branch successors of `op`, excluding `Op::Call` continuation edges so SCCs
+/// identify strictly call-free loops (including call-free inner loops nested inside outer
+/// call-bearing loops).
+fn next_no_call(op: &Op) -> Option<B> {
+    match op {
+        Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => Some(e.to),
+        _ => None,
+    }
+}
+
+/// Strongly connected component id for each block of `r` that lies on a directed call-free cycle
+/// (SCC size > 1 or self-edge), or `None` for acyclic / call-bearing-only cycles. Iterative
+/// Tarjan SCC.
+fn call_free_loop_sccs(r: &Region) -> Vec<Option<usize>> {
     let n = r.blocks.len();
     let succs: Vec<Vec<usize>> = r
         .blocks
@@ -184,7 +200,7 @@ fn loop_sccs(r: &Region) -> Vec<Option<usize>> {
         .map(|b| {
             b.ops
                 .iter()
-                .flat_map(next)
+                .filter_map(next_no_call)
                 .filter_map(|to| ((to as usize) < n).then_some(to as usize))
                 .collect()
         })
@@ -250,7 +266,8 @@ fn loop_sccs(r: &Region) -> Vec<Option<usize>> {
 
 /// Whether a `!row.mid_apart` body (e.g. `wasm32`) should split its start (`@tr_X`) from an
 /// internal middle-entry body (`internal @tm_X`) so the ordinary start path keeps full frame
-/// facts (local promotion, `Touch::Slot` addressing, or `!alias.scope`/`!noalias` inside a loop).
+/// facts (local promotion, `Touch::Slot` addressing, or `!alias.scope`/`!noalias` inside a
+/// call-free loop within the `mid_ops` size budget).
 pub(super) fn worth_wasm_split(
     of: Option<&Frame>,
     r: &Region,
@@ -273,7 +290,17 @@ pub(super) fn worth_wasm_split(
     let Some(mid) = of.mid_frame(r, &entries) else {
         return false;
     };
-    let scc_of = loop_sccs(r);
+    let mid_ops: usize = r
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|&(bi, _)| live.get(bi).copied().unwrap_or(false) && mid.reached(bi))
+        .map(|(_, b)| b.ops.len())
+        .sum();
+    if mid_ops > MAX_WASM_SPLIT_MID_OPS {
+        return false;
+    }
+    let scc_of = call_free_loop_sccs(r);
     let check_alias = of.any() && r.pc >= FIRST;
     // Per loop SCC: (has_hidden, has_other, has_store) across live mid_reached blocks.
     let mut scc_alias: BTreeMap<usize, (bool, bool, bool)> = BTreeMap::new();

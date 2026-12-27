@@ -683,23 +683,35 @@ fn h510_s3467_middle_entry_non_esp_alias() {
         "primary body @tr_ should keep frame alias scope:\n{prim_ll}"
     );
     // Ordinary path (arg = 0): reads [esp+8] = 0x5151 -> 0x5154.
-    crate::tests_tcexec_fns::check_linked_call(&mut l.ctx, &l.m, CODE, DONE, |c| {
-        let cur_sp = c.cpu.regs.esp;
-        c.memory.write::<u32>(cur_sp + 4, 0);
-        c.memory.write::<u32>(DATA, 0x0bad_f00d);
-        c.memory.write::<u32>(DATA + 4, mid_pc);
-    });
+    assert!(!crate::tests_tcexec_fns::check_linked_call(
+        &mut l.ctx,
+        &l.m,
+        CODE,
+        DONE,
+        |c| {
+            let cur_sp = c.cpu.regs.esp;
+            c.memory.write::<u32>(cur_sp + 4, 0);
+            c.memory.write::<u32>(DATA, 0x0bad_f00d);
+            c.memory.write::<u32>(DATA + 4, mid_pc);
+        }
+    ));
     assert_eq!(l.ctx.cpu.regs.eax, 0x5154);
     // Middle entry at `mid_pc` with `ebx = DATA`: must read 0x0badf00d -> 0x0badf010.
-    crate::tests_tcexec_fns::check_linked_call(&mut l.ctx, &l.m, mid_pc, DONE, |c| {
-        c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(20);
-        let cur_sp = c.cpu.regs.esp;
-        c.memory.write::<u32>(cur_sp + 8, 0x5151);
-        c.memory.write::<u32>(cur_sp + 16, 0xdead_beef);
-        c.memory.write::<u32>(cur_sp + 20, DONE);
-        c.memory.write::<u32>(DATA, 0x0bad_f00d);
-        c.cpu.regs.ebx = DATA;
-    });
+    assert!(!crate::tests_tcexec_fns::check_linked_call(
+        &mut l.ctx,
+        &l.m,
+        mid_pc,
+        DONE,
+        |c| {
+            c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(20);
+            let cur_sp = c.cpu.regs.esp;
+            c.memory.write::<u32>(cur_sp + 8, 0x5151);
+            c.memory.write::<u32>(cur_sp + 16, 0xdead_beef);
+            c.memory.write::<u32>(cur_sp + 20, DONE);
+            c.memory.write::<u32>(DATA, 0x0bad_f00d);
+            c.cpu.regs.ebx = DATA;
+        }
+    ));
     assert_eq!(l.ctx.cpu.regs.eax, 0x0bad_f010);
 
     // 2. Real unsplit shared `@tr_` body on `WASM32` IR and `X86_64_SHARED` execution.
@@ -767,48 +779,58 @@ fn h510_s3467_middle_entry_non_esp_alias() {
             "unpromoted non-loop s3467 must stay unsplit under X86_64_SHARED:\n{}",
             ls.text[0]
         );
-        crate::tests_tcexec_fns::check_linked_call(&mut ls.ctx, &ls.m, CODE, DONE, |c| {
-            let cur_sp = c.cpu.regs.esp;
-            c.memory.write::<u32>(cur_sp + 4, 0);
-            c.memory.write::<u32>(cur_sp + 8, 0x5151);
-            c.memory.write::<u32>(DATA, 0x0bad_f00d);
-            c.memory.write::<u32>(DATA + 4, mid2_pc);
-        });
+        assert!(!crate::tests_tcexec_fns::check_linked_call(
+            &mut ls.ctx,
+            &ls.m,
+            CODE,
+            DONE,
+            |c| {
+                let cur_sp = c.cpu.regs.esp;
+                c.memory.write::<u32>(cur_sp + 4, 0);
+                c.memory.write::<u32>(cur_sp + 8, 0x5151);
+                c.memory.write::<u32>(DATA, 0x0bad_f00d);
+                c.memory.write::<u32>(DATA + 4, mid2_pc);
+            }
+        ));
         assert_eq!(ls.ctx.cpu.regs.eax, 0x5154);
-        crate::tests_tcexec_fns::check_linked_call(&mut ls.ctx, &ls.m, mid2_pc, DONE, |c| {
-            let cur_sp = c.cpu.regs.esp;
-            c.memory.write::<u32>(cur_sp, DONE);
-            c.memory.write::<u32>(cur_sp + 8, 0x5151);
-            c.memory.write::<u32>(DATA, 0x0bad_f00d);
-            c.cpu.regs.ebx = DATA;
-        });
+        assert!(!crate::tests_tcexec_fns::check_linked_call(
+            &mut ls.ctx,
+            &ls.m,
+            mid2_pc,
+            DONE,
+            |c| {
+                let cur_sp = c.cpu.regs.esp;
+                c.memory.write::<u32>(cur_sp, DONE);
+                c.memory.write::<u32>(cur_sp + 8, 0x5151);
+                c.memory.write::<u32>(DATA, 0x0bad_f00d);
+                c.cpu.regs.ebx = DATA;
+            }
+        ));
         assert_eq!(ls.ctx.cpu.regs.eax, 0x0bad_f010);
     }
 }
 
-/// H524 + H525: a `!mid_apart` function (`WASM32` / `X86_64_SHARED`) with no promoted locals
-/// (`will_promote == false`) whose kept middle entry reaches a loop with hidden frame accesses,
-/// `Touch::Other`, and a memory store must split into `@tr_` (full frame facts on start path) and
-/// `internal @tm_` (sound `MidFrame`, `mid_start: false` dropping dead `b0`).
+/// H524 + H525 + H537: a `!mid_apart` function (`WASM32` / `X86_64_SHARED`) with NO `push`/`pop`
+/// or local stores (`will_promote == false`, zero `%fslot_`) whose kept middle entry reaches a
+/// call-free loop with hidden frame accesses, `Touch::Other`, and a memory store must split into
+/// `@tr_` (full frame facts on start path) and `internal @tm_` (sound `MidFrame`, `mid_start: false`
+/// dropping dead `b0`).
 #[test]
 fn h524_wasm_splits_mid_reached_loop_with_frame_facts() {
     let _serial = crate::tests_exec::serial();
     let callee: Body = |a| {
         let mut lp = a.create_label();
-        a.push(ebp)?;
-        a.mov(ebp, esp)?;
-        a.push(ebx)?;
-        a.mov(ebx, dword_ptr(ebp + 8))?;
-        a.mov(ecx, dword_ptr(ebp + 12))?;
+        a.mov(edx, dword_ptr(esp + 4))?;
+        a.mov(ecx, dword_ptr(esp + 8))?;
+        a.lea(esi, dword_ptr(esp + 12))?;
         a.set_label(&mut lp)?;
-        // Hidden ARGS load (load-only -> not local-promoted) + Touch::Other store in a loop.
-        a.mov(eax, dword_ptr(ebp + 16))?;
-        a.add(dword_ptr(ebx), eax)?;
-        a.add(ebx, 4)?;
+        // Hidden ARGS load through `esi` (no push/pop/local stores -> `will_promote == false`)
+        // plus `Touch::Other` load+store through `edx` in a call-free loop.
+        a.mov(eax, dword_ptr(esi))?;
+        a.add(dword_ptr(edx), eax)?;
+        a.add(edx, 4)?;
         a.dec(ecx)?;
         a.jnz(lp)?;
-        a.pop(ebx)?;
-        a.pop(ebp)?;
         a.ret()
     };
     let caller: Body = |a| {
@@ -838,15 +860,19 @@ fn h524_wasm_splits_mid_reached_loop_with_frame_facts() {
     let set = frames(&regions, false);
     assert!(set.contains_key(&at(0)));
 
-    // 1. WASM32 IR: must split into `@tr_` (with `!alias.scope`/`!noalias` and `%esp` slot root)
-    //    and `internal @tm_` (with `mid_start: false`, no `!alias.scope`, and `%b1_p7` root).
+    // 1. WASM32 IR: must split into `@tr_` (no `%fslot_`, retains `!alias.scope`/`!noalias` and
+    //    `%esp` slot root) and `internal @tm_` (`mid_start: false`, no `!alias.scope`, `%b1_p4` root).
     let wasm_ll = emit_row_ir(&regions, &crate::calls::WASM32, |p| {
         p.frames = Some(set.clone());
         p.addresses = Addresses::Flat;
     });
     assert!(
-        wasm_ll[0].contains(&format!("define internal"))
-            && wasm_ll[0].contains(&format!("@tm_{:x}(", at(0))),
+        !wasm_ll[0].contains("%fslot_"),
+        "fixture must not trigger local promotion (will_promote must be false):\n{}",
+        wasm_ll[0]
+    );
+    assert!(
+        wasm_ll[0].contains("define internal") && wasm_ll[0].contains(&format!("@tm_{:x}(", at(0))),
         "WASM32 loop with mid-reached frame facts must split into internal @tm_:\n{}",
         wasm_ll[0]
     );
@@ -868,15 +894,15 @@ fn h524_wasm_splits_mid_reached_loop_with_frame_facts() {
     assert!(
         tr_lp_loads
             .iter()
-            .any(|(_, roots, _)| roots.contains("%esp") && !roots.contains("%b1_p7")),
-        "split @tr_ loop must rewrite [ebp+16] to %esp slot:\n{tr_ll}\nloads={tr_lp_loads:?}"
+            .any(|(_, roots, _)| roots.contains("%esp") && !roots.contains("%b1_p4")),
+        "split @tr_ loop must rewrite [esi] to %esp slot:\n{tr_ll}\nloads={tr_lp_loads:?}"
     );
     let tm_lp_loads = trace_load_roots(block_ir(tm_ll, 1));
     assert!(
         tm_lp_loads
             .iter()
-            .any(|(_, roots, _)| roots.contains("%b1_p7") && !roots.contains("%b1_p6")),
-        "split internal @tm_ loop must keep [ebp+16] on %b1_p7:\n{tm_ll}\nloads={tm_lp_loads:?}"
+            .any(|(_, roots, _)| roots.contains("%b1_p4") && !roots.contains("%b1_p6")),
+        "split internal @tm_ loop must keep [esi] on %b1_p4:\n{tm_ll}\nloads={tm_lp_loads:?}"
     );
 
     // 2. Native execution of the split `!mid_apart` layout via `X86_64_SHARED`.
@@ -895,41 +921,51 @@ fn h524_wasm_splits_mid_reached_loop_with_frame_facts() {
         )
         .expect("llvm toolchain required");
         assert!(
-            l.text[0].contains("define internal")
+            !l.text[0].contains("%fslot_")
+                && l.text[0].contains("define internal")
                 && l.text[0].contains(&format!("@tm_{:x}(", at(0))),
-            "X86_64_SHARED loop must emit internal @tm_:\n{}",
+            "X86_64_SHARED loop must emit internal @tm_ without local promotion:\n{}",
             l.text[0]
         );
         // Ordinary path (`CODE` -> `@tr_`): adds 7 to 4 elements at DATA+0x100.
-        crate::tests_tcexec_fns::check_linked_call(&mut l.ctx, &l.m, CODE, DONE, |c| {
-            let cur_sp = c.cpu.regs.esp;
-            c.memory.write::<u32>(cur_sp + 4, DATA + 0x100);
-            c.memory.write::<u32>(cur_sp + 8, 4);
-            c.memory.write::<u32>(cur_sp + 12, 7);
-            for i in 0..4u32 {
-                c.memory.write::<u32>(DATA + 0x100 + i * 4, 10 + i);
+        assert!(!crate::tests_tcexec_fns::check_linked_call(
+            &mut l.ctx,
+            &l.m,
+            CODE,
+            DONE,
+            |c| {
+                let cur_sp = c.cpu.regs.esp;
+                c.memory.write::<u32>(cur_sp + 4, DATA + 0x100);
+                c.memory.write::<u32>(cur_sp + 8, 4);
+                c.memory.write::<u32>(cur_sp + 12, 7);
+                for i in 0..4u32 {
+                    c.memory.write::<u32>(DATA + 0x100 + i * 4, 10 + i);
+                }
             }
-        });
+        ));
         for i in 0..4u32 {
             assert_eq!(l.ctx.memory.read::<u32>(DATA + 0x100 + i * 4), 17 + i);
         }
         // Middle entry directly into `lp_pc` (`@tr_` -> `mid_tramp` -> `internal @tm_`) with
-        // `ebp = DATA + 0x200 - 16` holding 100 while stack holds 7: must add 100, not 7.
-        crate::tests_tcexec_fns::check_linked_call(&mut l.ctx, &l.m, lp_pc, DONE, |c| {
-            c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(8);
-            let cur_sp = c.cpu.regs.esp;
-            c.memory.write::<u32>(cur_sp, 0x1111_2222); // saved ebx
-            c.memory.write::<u32>(cur_sp + 4, 0x3333_4444); // saved ebp
-            c.memory.write::<u32>(cur_sp + 8, DONE); // return addr
-            c.memory.write::<u32>(cur_sp + 20, 7); // stack [esp+20] (ordinary [ebp+16])
-            c.memory.write::<u32>(DATA + 0x200, 100);
-            for i in 0..4u32 {
-                c.memory.write::<u32>(DATA + 0x100 + i * 4, 10 + i);
+        // `esi = DATA + 0x200` holding 100 while stack holds 7: must add 100, not 7.
+        assert!(!crate::tests_tcexec_fns::check_linked_call(
+            &mut l.ctx,
+            &l.m,
+            lp_pc,
+            DONE,
+            |c| {
+                let cur_sp = c.cpu.regs.esp;
+                c.memory.write::<u32>(cur_sp, DONE);
+                c.memory.write::<u32>(cur_sp + 12, 7);
+                c.memory.write::<u32>(DATA + 0x200, 100);
+                for i in 0..4u32 {
+                    c.memory.write::<u32>(DATA + 0x100 + i * 4, 10 + i);
+                }
+                c.cpu.regs.edx = DATA + 0x100;
+                c.cpu.regs.ecx = 4;
+                c.cpu.regs.esi = DATA + 0x200;
             }
-            c.cpu.regs.ebx = DATA + 0x100;
-            c.cpu.regs.ecx = 4;
-            c.cpu.regs.ebp = DATA + 0x200 - 16;
-        });
+        ));
         for i in 0..4u32 {
             assert_eq!(l.ctx.memory.read::<u32>(DATA + 0x100 + i * 4), 110 + i);
         }
@@ -1000,26 +1036,38 @@ fn h510_middle_entry_ebp_and_reestablished_block() {
     )
     .expect("llvm toolchain required");
     // 1. Entering `mid_bad` directly with `ebp = DATA + 4` must read `[DATA] = 0x2222`, not 0x1111.
-    crate::tests_tcexec_fns::check_linked_call(&mut l.ctx, &l.m, mid_bad_pc, DONE, |c| {
-        c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(12);
-        let cur_sp = c.cpu.regs.esp;
-        c.memory.write::<u32>(cur_sp + 4, 0x1111);
-        c.memory.write::<u32>(cur_sp + 8, 0x3333);
-        c.memory.write::<u32>(cur_sp + 12, DONE);
-        c.memory.write::<u32>(DATA, 0x2222);
-        c.cpu.regs.ebp = DATA + 4;
-    });
+    assert!(!crate::tests_tcexec_fns::check_linked_call(
+        &mut l.ctx,
+        &l.m,
+        mid_bad_pc,
+        DONE,
+        |c| {
+            c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(12);
+            let cur_sp = c.cpu.regs.esp;
+            c.memory.write::<u32>(cur_sp + 4, 0x1111);
+            c.memory.write::<u32>(cur_sp + 8, 0x3333);
+            c.memory.write::<u32>(cur_sp + 12, DONE);
+            c.memory.write::<u32>(DATA, 0x2222);
+            c.cpu.regs.ebp = DATA + 4;
+        }
+    ));
     assert_eq!(l.ctx.cpu.regs.eax, 0x2222);
     // 2. Entering `mid_redef` with an arbitrary `ebp` re-establishes `ebp = esp + 8` before
     //    jumping to `join_blk`, so `join_blk` reads `[esp+4] = 0x4444` and keeps `%b4_p6` + 4.
-    crate::tests_tcexec_fns::check_linked_call(&mut l.ctx, &l.m, mid_redef_pc, DONE, |c| {
-        c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(12);
-        let cur_sp = c.cpu.regs.esp;
-        c.memory.write::<u32>(cur_sp + 4, 0x4444);
-        c.memory.write::<u32>(cur_sp + 8, 0x5555);
-        c.memory.write::<u32>(cur_sp + 12, DONE);
-        c.cpu.regs.ebp = DATA + 4;
-    });
+    assert!(!crate::tests_tcexec_fns::check_linked_call(
+        &mut l.ctx,
+        &l.m,
+        mid_redef_pc,
+        DONE,
+        |c| {
+            c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(12);
+            let cur_sp = c.cpu.regs.esp;
+            c.memory.write::<u32>(cur_sp + 4, 0x4444);
+            c.memory.write::<u32>(cur_sp + 8, 0x5555);
+            c.memory.write::<u32>(cur_sp + 12, DONE);
+            c.cpu.regs.ebp = DATA + 4;
+        }
+    ));
     assert_eq!(l.ctx.cpu.regs.eax, 0x4444);
     let mid_ll = fn_body(&l.text[0], &format!("tm_{:x}", at(0)));
     let bad_block = block_ir(mid_ll, bad_bi);
@@ -1042,9 +1090,12 @@ fn h510_middle_entry_ebp_and_reestablished_block() {
     );
 }
 
-/// H525(c)(i): a call to a `keeps_ebp` leaf after a middle entry must re-anchor `ESP` in the
-/// continuation block (so `[esp+4]` keeps its `%b_p6` slot form) while NOT trusting `ebp`
-/// (`callee_keeps: false`, so `[ebp-4]` still loads through `%b_p7`).
+/// H525(c)(i) + H538: a call to a `keeps_ebp` leaf after a middle entry that establishes
+/// `lea ebp, [esp+8]` before the call must:
+/// 1. re-anchor `ESP` in the continuation block (`MidFrame::esp(cont_bi) == Some(-12)` so
+///    `[esp+4]` keeps its `%b_p6 + 4` slot form even when `cont_bi` is NOT itself an entry), and
+/// 2. drop `ebp` across the call (`callee_keeps: false`), so `[ebp-4]` loads through `%b_p7`
+///    even though `Frame` on the ordinary path knows `at(1)` preserves `ebp`.
 #[test]
 fn h510_middle_entry_call_reanchors_esp() {
     let _serial = crate::tests_exec::serial();
@@ -1068,8 +1119,12 @@ fn h510_middle_entry_call_reanchors_esp() {
         a.pop(ebp)?;
         a.ret()?;
         a.set_label(&mut mid)?;
+        // Establish `ebp = esp + 8` inside `mid` BEFORE the call so `callee_keeps: false` is
+        // what clears `ebp` across `keeps_ebp` leaf `at(1)` (not `ebp` already being unknown).
+        a.lea(ebp, dword_ptr(esp + 8))?;
         a.call(at(1) as u64)?;
-        // Continuation block after call: `[esp+4]` re-anchored on `ESP`, `[ebp-4]` untrusted.
+        // Continuation block (not an entry itself): `[esp+4]` re-anchored on `ESP`, `[ebp-4]`
+        // untrusted on `%b_p7`.
         a.add(eax, dword_ptr(esp + 4))?;
         a.add(eax, dword_ptr(ebp - 4))?;
         a.add(esp, 8)?;
@@ -1084,13 +1139,10 @@ fn h510_middle_entry_call_reanchors_esp() {
         runtime::CodeMap::EMPTY,
         runtime::CodeMap::EMPTY,
     );
-    let r0 = install_leaf(&mut ctx, at(0), Box::new(caller));
+    let mut r0 = install_leaf(&mut ctx, at(0), Box::new(caller));
     let r1 = install_leaf(&mut ctx, at(1), Box::new(leaf));
-    let regions = [r0, r1];
-    let set = frames(&regions, false);
-    assert!(set.contains_key(&at(0)));
     // Find the call block (`mid`) and its continuation block (`cont_bi`).
-    let (mid_bi, cont_bi) = regions[0]
+    let (mid_bi, cont_bi) = r0
         .blocks
         .iter()
         .enumerate()
@@ -1099,7 +1151,41 @@ fn h510_middle_entry_call_reanchors_esp() {
             _ => None,
         })
         .expect("call block with continuation");
-    let mid_pc = regions[0].blocks[mid_bi].pc;
+    let mid_pc = r0.blocks[mid_bi].pc;
+    // Keep ONLY the start and `mid_pc` as entries so `cont_bi` is reached purely through the call.
+    r0.entries.retain(|&(pc, _)| pc == at(0) || pc == mid_pc);
+    let regions = [r0, r1];
+    let set = frames(&regions, false);
+    let fr0 = set.get(&at(0)).expect("frame for caller");
+    let mid = fr0
+        .mid_frame(&regions[0], &[0, mid_bi])
+        .expect("mid_frame for caller");
+    assert_eq!(
+        mid.esp(cont_bi),
+        Some(-12),
+        "facts_frame must re-anchor ESP in continuation block after unmodeled call"
+    );
+    // Ordinary Frame knows `at(1)` preserves `ebp`, so both `[esp+4]` and `[ebp-4]` are slots;
+    // MidFrame (`callee_keeps: false`) must drop `[ebp-4]` while keeping `[esp+4]`.
+    let orig_slot_cnt = fr0
+        .accesses(&regions[0], cont_bi)
+        .into_iter()
+        .filter(|&(_, _, t)| matches!(t, Touch::Slot(-8, 4)))
+        .count();
+    let mid_slot_cnt = mid
+        .accesses(&regions[0], cont_bi)
+        .into_iter()
+        .filter(|&(_, _, t)| matches!(t, Touch::Slot(-8, 4)))
+        .count();
+    assert_eq!(
+        orig_slot_cnt, 2,
+        "ordinary path should prove both [esp+4] and [ebp-4]"
+    );
+    assert_eq!(
+        mid_slot_cnt, 1,
+        "MidFrame must drop [ebp-4] across call and keep only [esp+4]"
+    );
+
     let mut l = link_regions(
         "h510_call_reanchor",
         ctx,
@@ -1112,18 +1198,23 @@ fn h510_middle_entry_call_reanchors_esp() {
         },
     )
     .expect("llvm toolchain required");
-    // Enter at `mid_pc` with `[esp+4] = 0x100` and arbitrary `ebp = DATA + 4` (`[DATA] = 0x2000`).
-    // Leaf returns 7, `[esp+4]` adds 0x100, `[ebp-4]` adds 0x2000 -> 0x2107.
-    crate::tests_tcexec_fns::check_linked_call(&mut l.ctx, &l.m, mid_pc, DONE, |c| {
-        c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(12);
-        let cur_sp = c.cpu.regs.esp;
-        c.memory.write::<u32>(cur_sp + 4, 0x100);
-        c.memory.write::<u32>(cur_sp + 8, 0x5555);
-        c.memory.write::<u32>(cur_sp + 12, DONE);
-        c.memory.write::<u32>(DATA, 0x2000);
-        c.cpu.regs.ebp = DATA + 4;
-    });
-    assert_eq!(l.ctx.cpu.regs.eax, 0x2107);
+    // Enter at `mid_pc` (`lea ebp, [esp+8]; call leaf; add eax, [esp+4]; add eax, [ebp-4]`):
+    // leaf returns 7, both reads see 0x100 -> 0x207, with zero interpreter fallback.
+    assert!(!crate::tests_tcexec_fns::check_linked_call(
+        &mut l.ctx,
+        &l.m,
+        mid_pc,
+        DONE,
+        |c| {
+            c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(12);
+            let cur_sp = c.cpu.regs.esp;
+            c.memory.write::<u32>(cur_sp + 4, 0x100);
+            c.memory.write::<u32>(cur_sp + 8, 0x5555);
+            c.memory.write::<u32>(cur_sp + 12, DONE);
+            c.cpu.regs.ebp = DATA + 4;
+        }
+    ));
+    assert_eq!(l.ctx.cpu.regs.eax, 0x207);
     let mid_ll = fn_body(&l.text[0], &format!("tm_{:x}", at(0)));
     let cont_block = block_ir(mid_ll, cont_bi);
     let cont_loads = trace_load_roots(cont_block);
@@ -1221,22 +1312,34 @@ fn h510_two_middle_entries_different_esp_join() {
     )
     .expect("llvm toolchain required");
     // Enter at m1 (`esp = entry - 8`, `ebp = esp + 4`, `[ebp-4] = [esp] = 0xaaaa`).
-    crate::tests_tcexec_fns::check_linked_call(&mut l1.ctx, &l1.m, m1_pc, DONE, |c| {
-        c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(8);
-        let cur_sp = c.cpu.regs.esp;
-        c.memory.write::<u32>(cur_sp, 0xaaaa);
-        c.memory.write::<u32>(cur_sp + 4, 0x7777); // saved ebp
-        c.memory.write::<u32>(cur_sp + 8, DONE);
-    });
+    assert!(!crate::tests_tcexec_fns::check_linked_call(
+        &mut l1.ctx,
+        &l1.m,
+        m1_pc,
+        DONE,
+        |c| {
+            c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(8);
+            let cur_sp = c.cpu.regs.esp;
+            c.memory.write::<u32>(cur_sp, 0xaaaa);
+            c.memory.write::<u32>(cur_sp + 4, 0x7777); // saved ebp
+            c.memory.write::<u32>(cur_sp + 8, DONE);
+        }
+    ));
     assert_eq!(l1.ctx.cpu.regs.eax, 0xaaaa);
     // Enter at m2 (`esp = entry - 16`, `ebp = esp + 12`, `[ebp-4] = [esp+8] = 0xbbbb`).
-    crate::tests_tcexec_fns::check_linked_call(&mut l1.ctx, &l1.m, m2_pc, DONE, |c| {
-        c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(16);
-        let cur_sp = c.cpu.regs.esp;
-        c.memory.write::<u32>(cur_sp + 8, 0xbbbb);
-        c.memory.write::<u32>(cur_sp + 12, 0x7777); // saved ebp
-        c.memory.write::<u32>(cur_sp + 16, DONE);
-    });
+    assert!(!crate::tests_tcexec_fns::check_linked_call(
+        &mut l1.ctx,
+        &l1.m,
+        m2_pc,
+        DONE,
+        |c| {
+            c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(16);
+            let cur_sp = c.cpu.regs.esp;
+            c.memory.write::<u32>(cur_sp + 8, 0xbbbb);
+            c.memory.write::<u32>(cur_sp + 12, 0x7777); // saved ebp
+            c.memory.write::<u32>(cur_sp + 16, DONE);
+        }
+    ));
     assert_eq!(l1.ctx.cpu.regs.eax, 0xbbbb);
     let mid1_ll = fn_body(&l1.text[0], &format!("tm_{:x}", at(0)));
     let join1_loads = trace_load_roots(block_ir(mid1_ll, join1_bi));
@@ -1307,21 +1410,33 @@ fn h510_two_middle_entries_different_esp_join() {
         },
     )
     .expect("llvm toolchain required");
-    crate::tests_tcexec_fns::check_linked_call(&mut l2.ctx, &l2.m, m1_pc2, DONE, |c| {
-        c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(8);
-        let cur_sp = c.cpu.regs.esp;
-        c.memory.write::<u32>(cur_sp, 0xcccc);
-        c.memory.write::<u32>(cur_sp + 4, 0x7777);
-        c.memory.write::<u32>(cur_sp + 8, DONE);
-    });
+    assert!(!crate::tests_tcexec_fns::check_linked_call(
+        &mut l2.ctx,
+        &l2.m,
+        m1_pc2,
+        DONE,
+        |c| {
+            c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(8);
+            let cur_sp = c.cpu.regs.esp;
+            c.memory.write::<u32>(cur_sp, 0xcccc);
+            c.memory.write::<u32>(cur_sp + 4, 0x7777);
+            c.memory.write::<u32>(cur_sp + 8, DONE);
+        }
+    ));
     assert_eq!(l2.ctx.cpu.regs.eax, 0xcccc);
-    crate::tests_tcexec_fns::check_linked_call(&mut l2.ctx, &l2.m, m2_pc2, DONE, |c| {
-        c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(16);
-        let cur_sp = c.cpu.regs.esp;
-        c.memory.write::<u32>(cur_sp + 8, 0xdddd);
-        c.memory.write::<u32>(cur_sp + 12, 0x7777);
-        c.memory.write::<u32>(cur_sp + 16, DONE);
-    });
+    assert!(!crate::tests_tcexec_fns::check_linked_call(
+        &mut l2.ctx,
+        &l2.m,
+        m2_pc2,
+        DONE,
+        |c| {
+            c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(16);
+            let cur_sp = c.cpu.regs.esp;
+            c.memory.write::<u32>(cur_sp + 8, 0xdddd);
+            c.memory.write::<u32>(cur_sp + 12, 0x7777);
+            c.memory.write::<u32>(cur_sp + 16, DONE);
+        }
+    ));
     assert_eq!(l2.ctx.cpu.regs.eax, 0xdddd);
     let mid2_ll = fn_body(&l2.text[0], &format!("tm_{:x}", at(0)));
     let join2_loads = trace_load_roots(block_ir(mid2_ll, join2_bi));
@@ -1397,13 +1512,19 @@ fn h510_middle_entry_shifted_esp_no_false_alias_marks() {
     .expect("llvm toolchain required");
     // Enter `at(0)`'s middle body at `mid_pc` with `[DATA] == esp + 8` holding 0x1111.
     // Must compute 0x1111 + 0x2222 = 0x3333 (not 0x2222 from !alias.scope/!noalias forwarding!).
-    crate::tests_tcexec_fns::check_linked_call(&mut l.ctx, &l.m, mid_pc, DONE, |c| {
-        c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(16);
-        let cur_sp = c.cpu.regs.esp;
-        c.memory.write::<u32>(cur_sp + 8, 0x1111);
-        c.memory.write::<u32>(cur_sp + 16, DONE);
-        c.memory.write::<u32>(DATA, cur_sp + 8);
-    });
+    assert!(!crate::tests_tcexec_fns::check_linked_call(
+        &mut l.ctx,
+        &l.m,
+        mid_pc,
+        DONE,
+        |c| {
+            c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(16);
+            let cur_sp = c.cpu.regs.esp;
+            c.memory.write::<u32>(cur_sp + 8, 0x1111);
+            c.memory.write::<u32>(cur_sp + 16, DONE);
+            c.memory.write::<u32>(DATA, cur_sp + 8);
+        }
+    ));
     assert_eq!(
         l.ctx.cpu.regs.eax, 0x3333,
         "middle entry reordered [esp+8] past aliasing store via false !alias.scope/!noalias!\n{}",
@@ -1419,4 +1540,301 @@ fn h510_middle_entry_shifted_esp_no_false_alias_marks() {
         "@tm_ middle-reachable block must not carry frame alias marks:\n{}",
         &mid_ll[..mid_end]
     );
+}
+
+/// H535 + H537: isolate `worth_wasm_split` rules WITHOUT `push`/`pop` or local stores (asserting
+/// zero `%fslot_` so `will_promote` is false):
+/// 1. Rule (a) alone (`lea edx, [esp+12]` before a call-free store-free loop): splits `@tr_`/`@tm_`,
+///    drops dead `b0`, runs right from start and middle entry without interpreter fallback.
+/// 2. Owner exception (`facts.owner(r.pc)`) and start-reentry exception (`first` calling `@tm_` with
+///    `r.pc as i32` via dynamic-TSO OSR bailout) both keep `b0` (`mid_start: true`) in `internal @tm_`.
+/// 3. Rule (b) alone (loop reads `[esp+12]` directly through `esp` so `MidFrame` keeps all
+///    `Touch::Slot`s and rule (a) does not fire, plus `Touch::Other` store through `[edx]`): splits
+///    `@tr_`/`@tm_`, keeps `!alias.scope`/`!noalias` on `@tr_`, omits them on `internal @tm_`, runs
+///    right from start and aliasing middle entry without interpreter fallback.
+#[test]
+fn h535_wasm_split_rules_a_b_and_owner_mid_start() {
+    let _serial = crate::tests_exec::serial();
+    let make_ctx = || {
+        Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        )
+    };
+
+    // 1. Rule (a) ONLY: no push/pop/local store (`will_promote == false`), no `Touch::Other` and
+    //    no memory store (`rule (b)` cannot fire). `lea edx, [esp+12]` lost in `MidFrame`.
+    let rule_a_fn: Body = |a| {
+        let mut lp = a.create_label();
+        a.lea(edx, dword_ptr(esp + 12))?;
+        a.xor(eax, eax)?;
+        a.mov(ecx, 4)?;
+        a.set_label(&mut lp)?;
+        a.add(eax, dword_ptr(edx))?;
+        a.dec(ecx)?;
+        a.jnz(lp)?;
+        a.ret()
+    };
+    let mut ctx_a = make_ctx();
+    let ra = install_leaf(&mut ctx_a, at(0), Box::new(rule_a_fn));
+    let lp_a_pc = ra.blocks[1].pc;
+    let set_a = frames(std::slice::from_ref(&ra), false);
+    assert!(set_a.contains_key(&at(0)));
+    let wasm_a = emit_row_ir(std::slice::from_ref(&ra), &crate::calls::WASM32, |p| {
+        p.frames = Some(set_a.clone());
+        p.addresses = Addresses::Flat;
+    });
+    assert!(
+        !wasm_a[0].contains("%fslot_"),
+        "rule (a) fixture must have zero promoted slots (will_promote == false):\n{}",
+        wasm_a[0]
+    );
+    assert!(
+        wasm_a[0].contains("define internal") && wasm_a[0].contains(&format!("@tm_{:x}(", at(0))),
+        "rule (a) alone must split WASM32 body:\n{}",
+        wasm_a[0]
+    );
+    let tr_a = fn_body(&wasm_a[0], &format!("tr_{:x}", at(0)));
+    let tm_a = fn_body(&wasm_a[0], &format!("tm_{:x}", at(0)));
+    assert!(
+        !tm_a.contains("\nb0:\n"),
+        "non-owner internal @tm_ must drop dead b0:\n{tm_a}"
+    );
+    let tr_a_loads = trace_load_roots(block_ir(tr_a, 1));
+    assert!(
+        tr_a_loads
+            .iter()
+            .any(|(_, roots, _)| roots.contains("%esp") && !roots.contains("%b1_p2")),
+        "rule (a) @tr_ must keep %esp slot addressing:\n{tr_a}\nloads={tr_a_loads:?}"
+    );
+    let tm_a_loads = trace_load_roots(block_ir(tm_a, 1));
+    assert!(
+        tm_a_loads
+            .iter()
+            .any(|(_, roots, _)| roots.contains("%b1_p2") && !roots.contains("%b1_p6")),
+        "rule (a) internal @tm_ must load via %b1_p2:\n{tm_a}\nloads={tm_a_loads:?}"
+    );
+    if cfg!(target_arch = "x86_64") {
+        let mut la = link_regions(
+            "h535_rule_a",
+            ctx_a,
+            std::slice::from_ref(&ra),
+            &BTreeSet::new(),
+            |pc| pc,
+            |p| {
+                p.registers = Some(&crate::calls::X86_64_SHARED);
+                p.frames = Some(set_a.clone());
+                p.addresses = Addresses::Flat;
+            },
+        )
+        .expect("llvm toolchain required");
+        assert!(!la.text[0].contains("%fslot_"));
+        assert!(!crate::tests_tcexec_fns::check_linked_call(
+            &mut la.ctx,
+            &la.m,
+            CODE,
+            DONE,
+            |c| {
+                let cur_sp = c.cpu.regs.esp;
+                c.memory.write::<u32>(cur_sp + 12, 11);
+            }
+        ));
+        assert_eq!(la.ctx.cpu.regs.eax, 44);
+        assert!(!crate::tests_tcexec_fns::check_linked_call(
+            &mut la.ctx,
+            &la.m,
+            lp_a_pc,
+            DONE,
+            |c| {
+                let cur_sp = c.cpu.regs.esp;
+                c.memory.write::<u32>(cur_sp, DONE);
+                c.memory.write::<u32>(cur_sp + 12, 11);
+                c.memory.write::<u32>(DATA, 25);
+                c.cpu.regs.eax = 0;
+                c.cpu.regs.ecx = 4;
+                c.cpu.regs.edx = DATA;
+            }
+        ));
+        assert_eq!(la.ctx.cpu.regs.eax, 100);
+    }
+
+    // 2a. Owner exception: when `facts.owner(r.pc)` is true, `internal @tm_` keeps `b0`.
+    let wasm_owner = emit_row_ir(std::slice::from_ref(&ra), &crate::calls::WASM32, |p| {
+        p.frames = Some(set_a.clone());
+        p.addresses = Addresses::Flat;
+        p.bodies
+            .owners
+            .insert(at(0), BTreeMap::from([(lp_a_pc, (false, 0))]));
+    });
+    let tm_owner = fn_body(&wasm_owner[0], &format!("tm_{:x}", at(0)));
+    assert!(
+        tm_owner.contains("\nb0:\n"),
+        "owner internal @tm_ must keep b0 (mid_start=true):\n{tm_owner}"
+    );
+
+    // 2b. Start-reentry exception: when `first` calls `@tm_X` with `r.pc as i32` (here via a
+    //     `stack_frame` displacement wrap guard in `b0` under `Addresses::Wrapping`),
+    //     `internal @tm_` keeps `b0` (`mid_start: true`) even without `owner(r.pc)`.
+    let wrap_callee: Body = |a| {
+        a.mov(eax, 1)?;
+        a.ret()
+    };
+    let rule_a_wrap0: Body = |a| {
+        a.push(ebx)?;
+        a.mov(eax, dword_ptr(esp + 8))?;
+        a.add(eax, dword_ptr(esp + 12))?;
+        a.add(eax, dword_ptr(esp + 16))?;
+        a.add(eax, dword_ptr(esp + 20))?;
+        a.add(eax, dword_ptr(esp + 24))?;
+        a.add(eax, dword_ptr(esp + 28))?;
+        a.add(eax, dword_ptr(esp + 32))?;
+        a.call(at(1) as u64)?;
+        a.pop(ebx)?;
+        a.ret()
+    };
+    let mut ctx_wrap = make_ctx();
+    let r_wrap0 = install_leaf(&mut ctx_wrap, at(0), Box::new(rule_a_wrap0));
+    let r_wrap1 = install_leaf(&mut ctx_wrap, at(1), Box::new(wrap_callee));
+    let wrap_regions = [r_wrap0, r_wrap1];
+    let set_wrap = frames(&wrap_regions, false);
+    let wasm_start_reentry = emit_row_ir(&wrap_regions, &crate::calls::WASM32, |p| {
+        p.frames = Some(set_wrap);
+        p.addresses = Addresses::Wrapping;
+    });
+    let tr_wrap = fn_body(&wasm_start_reentry[0], &format!("tr_{:x}", at(0)));
+    assert!(
+        tr_wrap.contains(&format!("@tm_{:x}(", at(0)))
+            && tr_wrap.contains(&format!(", i32 {})", at(0) as i32)),
+        "stack_frame wrap guard in b0 should emit a start-pc call to @tm_:\n{tr_wrap}"
+    );
+    let tm_wrap = fn_body(&wasm_start_reentry[0], &format!("tm_{:x}", at(0)));
+    assert!(
+        tm_wrap.contains("\nb0:\n"),
+        "start-reentry internal @tm_ must keep b0 (mid_start=true):\n{tm_wrap}"
+    );
+
+    // 3. Rule (b) ONLY: no push/pop/local store (`will_promote == false`), loop accesses hidden
+    //    `[esp+12]` directly through `esp` (so `MidFrame` retains all `Touch::Slot`s and rule (a)
+    //    does NOT fire), plus a `Touch::Other` store through `[edx]` -> rule (b) fires alone.
+    let rule_b_fn: Body = |a| {
+        let mut lp = a.create_label();
+        a.mov(edx, dword_ptr(esp + 8))?;
+        a.mov(ecx, 4)?;
+        a.set_label(&mut lp)?;
+        a.mov(eax, dword_ptr(esp + 12))?;
+        a.add(dword_ptr(edx), eax)?;
+        a.add(edx, 4)?;
+        a.dec(ecx)?;
+        a.jnz(lp)?;
+        a.ret()
+    };
+    let mut ctx_b = make_ctx();
+    let rb = install_leaf(&mut ctx_b, at(0), Box::new(rule_b_fn));
+    let lp_b_pc = rb.blocks[1].pc;
+    let set_b = frames(std::slice::from_ref(&rb), false);
+    let fr_b = set_b.get(&at(0)).expect("frame for rule_b");
+    let mid_b = fr_b.mid_frame(&rb, &[0, 1]).expect("mid_frame for rule_b");
+    // Confirm rule (a) does NOT fire: all original `Touch::Slot` ops in b1 survive in `mid_b`.
+    let orig_slots_b: Vec<_> = fr_b
+        .accesses(&rb, 1)
+        .into_iter()
+        .filter(|&(_, _, t)| matches!(t, Touch::Slot(..)))
+        .map(|(v, _, _)| v)
+        .collect();
+    let mid_slots_b: Vec<_> = mid_b
+        .accesses(&rb, 1)
+        .into_iter()
+        .filter(|&(_, _, t)| matches!(t, Touch::Slot(..)))
+        .map(|(v, _, _)| v)
+        .collect();
+    assert!(!orig_slots_b.is_empty());
+    assert_eq!(
+        orig_slots_b, mid_slots_b,
+        "rule_b fixture must retain all Touch::Slot accesses in MidFrame so only rule (b) fires"
+    );
+    let wasm_b = emit_row_ir(std::slice::from_ref(&rb), &crate::calls::WASM32, |p| {
+        p.frames = Some(set_b.clone());
+        p.addresses = Addresses::Flat;
+    });
+    assert!(
+        !wasm_b[0].contains("%fslot_"),
+        "rule (b) fixture must have zero promoted slots (will_promote == false):\n{}",
+        wasm_b[0]
+    );
+    assert!(
+        wasm_b[0].contains("define internal") && wasm_b[0].contains(&format!("@tm_{:x}(", at(0))),
+        "rule (b) alone must split WASM32 body:\n{}",
+        wasm_b[0]
+    );
+    let tr_b = fn_body(&wasm_b[0], &format!("tr_{:x}", at(0)));
+    let tm_b = fn_body(&wasm_b[0], &format!("tm_{:x}", at(0)));
+    assert!(
+        tr_b.contains("!alias.scope") && tr_b.contains("!noalias"),
+        "rule (b) @tr_ must retain !alias.scope and !noalias:\n{tr_b}"
+    );
+    assert!(
+        !tm_b.contains("!alias.scope") && !tm_b.contains("!noalias"),
+        "rule (b) internal @tm_ must omit alias marks:\n{tm_b}"
+    );
+    assert!(
+        !tm_b.contains("\nb0:\n"),
+        "rule (b) non-owner internal @tm_ must drop dead b0:\n{tm_b}"
+    );
+    if cfg!(target_arch = "x86_64") {
+        let mut lb = link_regions(
+            "h535_rule_b",
+            ctx_b,
+            std::slice::from_ref(&rb),
+            &BTreeSet::new(),
+            |pc| pc,
+            |p| {
+                p.registers = Some(&crate::calls::X86_64_SHARED);
+                p.frames = Some(set_b);
+                p.addresses = Addresses::Flat;
+            },
+        )
+        .expect("llvm toolchain required");
+        assert!(!lb.text[0].contains("%fslot_"));
+        // Ordinary start path (`CODE` -> `@tr_`): adds 7 to 4 words at DATA+0x100.
+        assert!(!crate::tests_tcexec_fns::check_linked_call(
+            &mut lb.ctx,
+            &lb.m,
+            CODE,
+            DONE,
+            |c| {
+                let cur_sp = c.cpu.regs.esp;
+                c.memory.write::<u32>(cur_sp + 8, DATA + 0x100);
+                c.memory.write::<u32>(cur_sp + 12, 7);
+                for i in 0..4u32 {
+                    c.memory.write::<u32>(DATA + 0x100 + i * 4, 10 + i);
+                }
+            }
+        ));
+        for i in 0..4u32 {
+            assert_eq!(lb.ctx.memory.read::<u32>(DATA + 0x100 + i * 4), 17 + i);
+        }
+        // Middle entry where `edx` aliases `[esp+12]`! Because `internal @tm_` omits alias marks,
+        // each iteration reloads `[esp+12]` after the store (matching interpreter): 3 -> 6.
+        assert!(!crate::tests_tcexec_fns::check_linked_call(
+            &mut lb.ctx,
+            &lb.m,
+            lp_b_pc,
+            DONE,
+            |c| {
+                let cur_sp = c.cpu.regs.esp;
+                c.memory.write::<u32>(cur_sp, DONE);
+                c.memory.write::<u32>(cur_sp + 12, 3);
+                c.memory.write::<u32>(cur_sp + 16, 10);
+                c.memory.write::<u32>(cur_sp + 20, 20);
+                c.memory.write::<u32>(cur_sp + 24, 30);
+                c.cpu.regs.edx = cur_sp + 12;
+                c.cpu.regs.ecx = 4;
+            }
+        ));
+        assert_eq!(lb.ctx.memory.read::<u32>(lb.ctx.cpu.regs.esp + 8), 6);
+    }
 }
