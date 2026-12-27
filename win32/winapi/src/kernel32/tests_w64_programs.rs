@@ -1,0 +1,96 @@
+//! Functions two 64-bit test programs of ticket 3574 import: WriteProcessMemory
+//! (learn.microsoft.com/windows/win32/api/memoryapi), ___mb_cur_max_func, and
+//! EncodePointer/DecodePointer of a whole 64-bit pointer.
+
+use super::*;
+use crate::test_util::in_own_process;
+use runtime::Context;
+
+const SRC: u32 = 0x3000;
+const DST: u32 = 0x3020;
+const COUNT: u32 = 0x3040;
+/// GetCurrentProcess().
+const SELF: u32 = u32::MAX;
+
+/// A process with the low 64 KB mapped.
+fn process() -> Context {
+    const SIZE: usize = 0x10_0000;
+    let ctx = crate::test_util::context_with(SIZE);
+    crate::kernel32::init_state(0x40_0000, 0..0);
+    let mut m = crate::kernel32::mappings();
+    m.set_limit(SIZE);
+    assert!(m.reserve_at("null".into(), 0, 0x10000));
+    drop(m);
+    ctx
+}
+
+#[test]
+fn write_process_memory() {
+    in_own_process(concat!(module_path!(), "::write_process_memory"), || {
+        let mut ctx = process();
+        ctx.memory.write::<u32>(SRC, 0x0063_6261);
+        ctx.memory.write::<u64>(COUNT, 0xcccc_cccc_cccc_cccc);
+        assert!(WriteProcessMemory(
+            &mut ctx,
+            SELF,
+            DST,
+            SRC,
+            crate::Uptr(4),
+            COUNT
+        ));
+        assert_eq!(ctx.memory.read::<u32>(DST), 0x0063_6261);
+        assert_eq!(ctx.memory.read::<u64>(COUNT), 0xcccc_cccc_0000_0004);
+
+        // A NULL destination: ERROR_PARTIAL_COPY, nothing written.
+        assert!(!WriteProcessMemory(
+            &mut ctx,
+            SELF,
+            0,
+            SRC,
+            crate::Uptr(4),
+            COUNT
+        ));
+        assert_eq!(GetLastError(&mut ctx), 299);
+        assert_eq!(ctx.memory.read::<u32>(COUNT), 0);
+    });
+}
+
+#[cfg(feature = "x64")]
+#[test]
+fn write_process_memory_x64() {
+    use crate::test_util::call_win64;
+    in_own_process(
+        concat!(module_path!(), "::write_process_memory_x64"),
+        || {
+            let mut ctx = process();
+            ctx.memory.write::<u32>(SRC, 0x0063_6261);
+            ctx.memory.write::<u64>(COUNT, 0xcccc_cccc_cccc_cccc);
+            let mut args = [u64::MAX, DST.into(), SRC.into(), 4, COUNT.into()];
+            assert_eq!(call_win64(&mut ctx, WriteProcessMemory_win64, &args), 1);
+            assert_eq!(ctx.memory.read::<u32>(DST), 0x0063_6261);
+            assert_eq!(ctx.memory.read::<u64>(COUNT), 4);
+            // A SIZE_T of 4 GB and 4 bytes is not 4 bytes.
+            ctx.memory.write::<u32>(DST, 0);
+            args[3] = 0x1_0000_0004;
+            assert_eq!(call_win64(&mut ctx, WriteProcessMemory_win64, &args), 0);
+            assert_eq!(ctx.memory.read::<u32>(DST), 0);
+            assert_eq!(ctx.memory.read::<u64>(COUNT), 0);
+        },
+    );
+}
+
+#[test]
+fn mb_cur_max_func_of_the_c_locale() {
+    let mut ctx = crate::test_util::context();
+    assert_eq!(crate::msvcrt::___mb_cur_max_func(&mut ctx), 1);
+}
+
+#[cfg(feature = "x64")]
+#[test]
+fn encode_pointer_x64() {
+    use crate::test_util::call_win64;
+    let mut ctx = crate::test_util::context();
+    let p = 0x1234_5678_9abc_def0;
+    let encoded = call_win64(&mut ctx, EncodePointer_win64, &[p]);
+    assert_eq!(call_win64(&mut ctx, DecodePointer_win64, &[encoded]), p);
+}

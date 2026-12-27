@@ -39,17 +39,17 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 /// No pointer obfuscation: Encode/DecodePointer are the identity (they only have to round-trip).
 // Wine: dlls/ntdll/rtl.c RtlEncodePointer
 #[win32_derive::dllexport]
-pub fn EncodePointer(_ctx: &mut Context, Ptr: u32) -> u32 {
+pub fn EncodePointer(_ctx: &mut Context, Ptr: Uptr) -> Uptr {
     pointer_identity(Ptr)
 }
 // Wine: dlls/ntdll/rtl.c RtlDecodePointer
 #[win32_derive::dllexport]
-pub fn DecodePointer(_ctx: &mut Context, Ptr: u32) -> u32 {
+pub fn DecodePointer(_ctx: &mut Context, Ptr: Uptr) -> Uptr {
     pointer_identity(Ptr)
 }
 
 /// Encode/DecodePointer's shared identity, logged once for both.
-fn pointer_identity(ptr: u32) -> u32 {
+fn pointer_identity(ptr: Uptr) -> Uptr {
     // Wine: dlls/ntdll/rtl.c RtlEncodePointer/RtlDecodePointer rotate the pointer XORed with
     // the process cookie; only the round trip is observable to a well-behaved program.
     crate::faked::faked!(

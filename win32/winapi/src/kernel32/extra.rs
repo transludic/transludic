@@ -1544,6 +1544,53 @@ pub fn ReadProcessMemory(
     true
 }
 
+/// Writing this process's own memory. A source not wholly in mapped guest memory past the null
+/// page is ERROR_NOACCESS; a destination that isn't is ERROR_PARTIAL_COPY with nothing written.
+/// The memory of a child process isn't written (faked, ERROR_ACCESS_DENIED).
+#[win32_derive::dllexport]
+pub fn WriteProcessMemory(
+    ctx: &mut Context,
+    hProcess: u32,
+    lpBaseAddress: u32,
+    lpBuffer: u32,
+    nSize: crate::Uptr,
+    lpNumberOfBytesWritten: u32,
+) -> bool {
+    let done = |ctx: &mut Context, n: u64, error: u32| {
+        if lpNumberOfBytesWritten != 0 {
+            crate::guest::write_ptr(ctx, lpNumberOfBytesWritten, n);
+        }
+        if error != 0 {
+            set_last_error(error);
+        }
+        error == 0
+    };
+    let size = u32::try_from(nSize.0).ok();
+    let Some(nSize) = size.filter(|&n| guest_range_mapped(lpBuffer, n)) else {
+        return done(ctx, 0, ERROR_NOACCESS);
+    };
+    if !super::selfproc::allows(hProcess, super::selfproc::PROCESS_VM_WRITE) {
+        return done(ctx, 0, 5); // ERROR_ACCESS_DENIED
+    }
+    if !matches!(
+        super::child::suspended_read(hProcess, lpBaseAddress, 0),
+        Err(super::child::Target::Own)
+    ) {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "WriteProcessMemory to a child process: refused"
+        );
+        return done(ctx, 0, 5);
+    }
+    if !guest_range_mapped(lpBaseAddress, nSize)
+        || !crate::guest::copy(&mut ctx.memory, lpBaseAddress, lpBuffer, nSize as usize)
+    {
+        return done(ctx, 0, ERROR_PARTIAL_COPY);
+    }
+    done(ctx, u64::from(nSize), 0)
+}
+
 /// OpenEventA: a named event this process made (names are case-sensitive), with one more
 /// reference; a name another kind of object has is ERROR_INVALID_HANDLE, an unknown one
 /// ERROR_FILE_NOT_FOUND, NULL ERROR_INVALID_PARAMETER (issue 1085; kernel32 tests sync.c

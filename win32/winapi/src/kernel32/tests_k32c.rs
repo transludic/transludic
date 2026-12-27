@@ -423,6 +423,35 @@ fn wait_for_worker_exit(ctx: &mut Context, w: HANDLE) {
     wait_until(ctx, || super::lock().objects.get(w).is_none());
 }
 
+/// UnregisterWaitEx (Microsoft's threadpool wait functions): with INVALID_HANDLE_VALUE or a
+/// completion event it is TRUE once no callback runs, and the event is signalled.
+#[test]
+fn unregister_wait_ex() {
+    crate::test_util::in_own_process(concat!(module_path!(), "::unregister_wait_ex"), || {
+        let mut ctx = thread_context();
+        let ctx = &mut ctx;
+        let cb = crate::test_util::CALLBACK_2;
+        let handle = super::CreateEventW(ctx, Ptr::new(0), true, false, Ptr::new(0));
+        let done = super::CreateEventW(ctx, Ptr::new(0), true, false, Ptr::new(0));
+        for completion in [u32::MAX, done.to_raw()] {
+            let w = super::RegisterWaitForSingleObjectEx(
+                ctx,
+                handle,
+                cb,
+                done.to_raw().into(),
+                u32::MAX,
+                8,
+            );
+            assert!(!w.is_null());
+            assert!(super::UnregisterWaitEx(ctx, w.to_raw(), completion));
+            wait_for_worker_exit(ctx, w);
+        }
+        assert_eq!(super::WaitForSingleObject(ctx, done, 0), 0);
+        assert!(!super::UnregisterWaitEx(ctx, 0, u32::MAX));
+        assert_eq!(super::GetLastError(ctx), 6);
+    });
+}
+
 // Wine: kernel32/tests/thread.c test_RegisterWaitForSingleObject: the signalled case (the
 // callback gets FALSE; UnregisterWait once it has finished: TRUE), the cancel case (UnregisterWait
 // before the object is signalled: TRUE), UnregisterWait while the callback runs (FALSE,

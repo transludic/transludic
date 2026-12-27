@@ -506,6 +506,8 @@ mod tests_vprot;
 #[cfg(test)]
 mod tests_vq;
 #[cfg(test)]
+mod tests_w64_programs;
+#[cfg(test)]
 mod tests_waits_tagged;
 #[cfg(all(test, feature = "x64"))]
 mod tests_waits_tagged_x64;

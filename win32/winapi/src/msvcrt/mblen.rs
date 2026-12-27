@@ -8,6 +8,12 @@ fn mb_cur_max(ctx: &mut Context) -> u32 {
     super::data_export(ctx, "__mb_cur_max").map_or(1, |a| ctx.memory.read::<u32>(a))
 }
 
+/// ___mb_cur_max_func: what the MB_CUR_MAX macro of mingw's and Microsoft's headers calls.
+#[win32_derive::dllexport(cdecl)]
+pub fn ___mb_cur_max_func(ctx: &mut Context) -> u32 {
+    mb_cur_max(ctx)
+}
+
 /// A multibyte code page would need its lead bytes here; the locales Theseus has are single-byte.
 fn single_byte(ctx: &mut Context, what: &'static str) {
     if mb_cur_max(ctx) != 1 {

@@ -361,6 +361,8 @@ fn register_wait(
             let f = ctx.indirect32(Callback);
             super::thread::call_with_values(ctx, f, &[Context_.0, fired.into()]);
             w.state().running = false;
+            // (UnregisterWaitEx may be waiting for this.)
+            crate::gil::signal();
             if once {
                 break;
             }
@@ -448,6 +450,34 @@ pub fn UnregisterWait(ctx: &mut Context, WaitHandle: u32) -> bool {
     if busy {
         set_last_error(ERROR_IO_PENDING);
         return false;
+    }
+    true
+}
+
+/// UnregisterWaitEx: UnregisterWait; with a completion event (INVALID_HANDLE_VALUE or an event)
+/// it first waits for a callback running on another thread, and is then TRUE. An event handle is
+/// signalled after that wait (Windows returns at once and signals it later: faked).
+#[win32_derive::dllexport]
+pub fn UnregisterWaitEx(ctx: &mut Context, WaitHandle: u32, CompletionEvent: u32) -> bool {
+    if CompletionEvent == 0 {
+        return UnregisterWait(ctx, WaitHandle);
+    }
+    let wait = find(WaitHandle);
+    let done = UnregisterWait(ctx, WaitHandle);
+    let Some(wait) = wait else {
+        return false;
+    };
+    // Not done: a callback runs on another thread.
+    if !done && crate::gil::threaded() {
+        let _ = crate::gil::wait_until(None, || (!wait.state().running).then_some(()), || None);
+    }
+    if CompletionEvent != u32::MAX {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "UnregisterWaitEx with an event: waits for the callback before signalling it"
+        );
+        super::SetEvent(ctx, HANDLE::from_raw(CompletionEvent));
     }
     true
 }

@@ -227,8 +227,6 @@ mod x64 {
     }
 
     #[test]
-    // to be recorded: w64_crypt_fail.c (what a failed call leaves in the upper half of *phProv;
-    // not asserted here)
     fn crypt_and_token_handles() {
         in_own_process(concat!(module_path!(), "::crypt_and_token_handles"), || {
             let mut ctx = process();
