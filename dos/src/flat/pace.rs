@@ -21,8 +21,8 @@
 //! wait delivers would find the program in that same state. X-COM's flip (402175) locks its timer
 //! handler's mouse read ([461390]) around the cursor it draws and the copy, so with every tick
 //! delivered there no click ever landed; on a real machine ticks come at any instruction. So the
-//! frame is presented at once and the wait is owed until the program has left the function it
-//! was in when the frame was found (its stack pointer above that call's), or for at most
+//! frame is taken at once, but shown (natively that waits for the display) and waited for only
+//! once the program has left the function it was in when the frame was found (its stack pointer above that call's), or for at most
 //! MAX_DEFER more returns (a main loop that copies the frame itself never leaves). It is checked
 //! each time the function the trampoline entered returns (runtime::interrupt::request_after_return);
 //! a program whose code never goes through the trampoline so (dispatcher-form code) waits at its
@@ -103,11 +103,15 @@ pub fn frames_done(ctx: &mut Context, n: u32) {
         return;
     }
     let now_ms = host::host().time();
-    super::hw::present_frame(ctx, now_ms);
-    if WAITING.get() || !runtime::dos::interrupts_enabled() || state().in_irq {
+    let waits = !WAITING.get() && runtime::dos::interrupts_enabled() && !state().in_irq;
+    // The frame before's wait never came (a program without returns to serve it at): this one
+    // is shown and waited for here.
+    let unserved = waits && OWED.take().is_some();
+    super::hw::present_frame(ctx, now_ms, waits && !unserved);
+    if !waits {
         return;
     }
-    if OWED.take().is_some() {
+    if unserved {
         wait_refresh(ctx);
     }
     OWED.set(Some((ctx.cpu.regs.esp, 0)));
@@ -128,7 +132,11 @@ pub fn serve_owed(ctx: &mut Context) {
     // ESP at a call in that function is `esp` (+4 back in it after the call returned).
     if ctx.cpu.regs.esp > esp.saturating_add(4) || calls >= MAX_DEFER {
         OWED.set(None);
+        // Showing the frame may itself wait for the display: the ticks that came due meanwhile
+        // are delivered here, not at the program's next call, which may be in its next copy.
+        state().vga.show();
         if runtime::dos::interrupts_enabled() {
+            super::deliver_pending(ctx);
             wait_refresh(ctx);
         }
     } else {

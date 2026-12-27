@@ -93,8 +93,15 @@ pub struct Vga {
     /// copy, not video memory, which a program drawing straight into A000h (no page flip) has
     /// half redrawn by then (a torn frame).
     owed_frame: (Vec<u8>, Vec<u8>, u32),
+    /// A frame is on the surface and not on the display yet: when it was taken (host time, ms).
+    to_show: Option<u32>,
+    /// Finished frames are taken only; pace.rs shows them (`show`) at the frame's wait.
+    show_later: bool,
     warned_unchained: bool,
 }
+
+/// A taken frame not shown within this (ms: a refresh and a little) is shown at the next poll.
+const SHOW_BY_MS: u32 = 20;
 
 impl Vga {
     pub fn new() -> Self {
@@ -134,6 +141,8 @@ impl Vga {
             palette_dirty: true,
             owed: false,
             owed_frame: (Vec::new(), Vec::new(), 0),
+            to_show: None,
+            show_later: false,
             warned_unchained: false,
         }
     }
@@ -588,20 +597,43 @@ impl Vga {
             super::stats::count(super::stats::Stat::Unchanged);
             return;
         }
-        if let Some((window, surface, _)) = &mut self.window {
+        if let Some((_, surface, _)) = &mut self.window {
             if !surface.post_indexed(pixels, width, &palette) {
                 self.refused(pixels, &palette, width);
                 self.planar_frame = frame;
                 return;
             }
-            window.render(surface);
         }
+        self.to_show = Some(now);
         self.owed = false;
         self.frames += 1;
         super::stats::count(super::stats::Stat::Presented);
         dump_frame(self.frames, width, height, pixels, &palette);
         dump_memory(self.frames, &memory.bytes);
         self.planar_frame = frame;
+        if !(force && self.show_later) {
+            self.show();
+        }
+    }
+
+    /// Put the frame taken last on the display, if it isn't there yet. Natively this waits for
+    /// the display's refresh (a vsync'd present), up to a whole frame's time.
+    pub fn show(&mut self) {
+        if self.to_show.take().is_none() {
+            return;
+        }
+        if let Some((window, surface, _)) = &mut self.window {
+            window.render(surface);
+        }
+        #[cfg(test)]
+        super::idle::display_refresh();
+    }
+
+    /// Whether a frame taken more than a refresh ago is still not shown (a program that makes no
+    /// call where pace.rs could show it).
+    pub fn show_overdue(&self, now: u32) -> bool {
+        self.to_show
+            .is_some_and(|t| now.wrapping_sub(t) > SHOW_BY_MS)
     }
 
     /// Whether present shows a frame now: `force` (frame_done) always; else at most 70 times a
@@ -652,14 +684,17 @@ impl Vga {
         );
     }
 
-    /// The program finished a frame (pace.rs): show it now.
+    /// The program finished a frame (pace.rs): take it, and show it now unless `later` (then
+    /// pace.rs calls `show`).
     pub fn frame_done(
         &mut self,
         memory: &Memory,
         now: u32,
         cursor: Option<((i32, i32), super::bios::CursorShape)>,
+        later: bool,
     ) {
         self.frame_done_at = Some(now);
+        self.show_later = later;
         self.present(memory, now, true, cursor);
     }
 }
