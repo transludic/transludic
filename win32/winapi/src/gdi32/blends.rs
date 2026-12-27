@@ -417,11 +417,13 @@ pub fn GdiGradientFill(
     let (bw, bh) = (i64::from(bmp.width), i64::from(bmp.height));
 
     let filled = if super::anydepth::plain_32(&bmp) {
-        let put = |memory: &mut runtime::Memory, x, y, rgba| write_px32(memory, &bmp, x, y, rgba);
+        let put = |memory: &mut runtime::Memory, x: u32, y: u32, rgba: [u8; 4]| {
+            write_px32(memory, &bmp, x, y, rgba)
+        };
         fill_mesh(&mut ctx.memory, ulMode, &mesh, &verts, &clip, (bw, bh), put)
     } else {
         let mut target = super::anydepth::RgbPixels::new(&bmp);
-        let put = |memory: &mut runtime::Memory, x, y, [r, g, b, _]: [u8; 4]| {
+        let put = |memory: &mut runtime::Memory, x: u32, y: u32, [r, g, b, _]: [u8; 4]| {
             target.put(memory, x, y, [r, g, b])
         };
         fill_mesh(&mut ctx.memory, ulMode, &mesh, &verts, &clip, (bw, bh), put)
