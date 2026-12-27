@@ -332,6 +332,11 @@ impl runtime::interp_api::RealHost for RealDosHost {
     }
 
     fn int(&mut self, ctx: &mut Context, n: u8) -> bool {
+        // A divide error nobody handles: no service of the BIOS's. The interpreter stops and names
+        // it (interp/real.rs divide_error).
+        if n == 0 {
+            return false;
+        }
         let v = ivt_entry(&ctx.memory, n);
         if !is_bios(v, n) && (v.seg, v.ofs) != (0, 0) {
             return false;
@@ -352,6 +357,7 @@ impl runtime::interp_api::RealHost for RealDosHost {
         if cs != 0xf000 {
             return None;
         }
+        ctx.cpu.fpu.to_plain(); // a compiled handler may run in the service
         let n = (0..=255u8).find(|&n| flat::bios_vector(n) == (cs, ip))?;
         let saved_if = runtime::dos::interrupts_enabled();
         runtime::dos::set_if(ctx.cpu.flags.bits() & 0x200 != 0);
@@ -898,6 +904,33 @@ mod real_ir_tests {
             assert_ne!(saved_flags & 0x0400, 0, "DF saved");
             assert_ne!(saved_flags & 0x0200, 0, "IF saved");
             assert_ne!(saved_flags & 0x0040, 0, "ZF saved");
+        });
+    }
+
+    /// `div` by zero, and a quotient too big, in code the interpreter runs, with no INT 0 handler:
+    /// it stops and names the instruction, and doesn't go on behind it with AX as it was.
+    #[test]
+    fn interpreted_real_divide_error_without_a_handler_stops() {
+        flat::svc_tests::run(|| {
+            for divisor in [0u8, 1] {
+                let mut ctx = test_real_ctx(CodeMap::EMPTY);
+                // 1000:0000: mov ax, 0x1234; mov cl, divisor; div cl; nop; hlt
+                let code = [0xb8, 0x34, 0x12, 0xb1, divisor, 0xf6, 0xf1, 0x90, 0xf4];
+                ctx.memory[0x10000..][..code.len()].copy_from_slice(&code);
+                let r = runtime::interp_api::run_real_miss(
+                    &mut ctx,
+                    0x1000,
+                    0,
+                    &|_, _, ip| ip == 7,
+                    &mut RealDosHost,
+                    1000,
+                );
+                let why = r.expect_err("went on behind the div");
+                assert!(
+                    why.contains("unhandled divide error") && why.contains("1000:0005"),
+                    "{why}"
+                );
+            }
         });
     }
 
