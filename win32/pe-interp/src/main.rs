@@ -1342,9 +1342,17 @@ mod tests {
     /// (winapi::WIN64_ONLY): GetProcAddress gives NULL with ERROR_PROC_NOT_FOUND.
     #[test]
     fn no_win64_only_exports() {
+        // GetProcAddress starts the host: headless, with SDL's dummy drivers, as winapi's tests.
+        static HEADLESS: std::sync::Once = std::sync::Once::new();
+        // SAFETY: set once, before this test reads the environment; no other test here does.
+        HEADLESS.call_once(|| unsafe {
+            envvar::set_var("THESEUS_HEADLESS", "1");
+            std::env::set_var("SDL_VIDEODRIVER", "dummy");
+            std::env::set_var("SDL_AUDIODRIVER", "dummy");
+        });
         winapi::kernel32::init_state(0x40_0000, 0..0);
         super::register();
-        let mut memory = runtime::Memory::leak_new(0x10000);
+        let mut memory = runtime::Memory::leak_new(0x2_0000);
         memory.null_page = false;
         let mut ctx = runtime::Context::new(
             runtime::CPU::default(),
@@ -1356,11 +1364,13 @@ mod tests {
         );
         let user32 = winapi::kernel32::lock().dlls.load_library("user32.dll");
         assert_ne!(user32, 0);
+        // (A name below 0x10000 would be read as an ordinal.)
         let mut find = |name: &str| {
             for (i, b) in name.bytes().chain([0]).enumerate() {
-                ctx.memory.write::<u8>(0x2000 + i as u32, b);
+                ctx.memory.write::<u8>(0x1_0000 + i as u32, b);
             }
-            let addr = winapi::kernel32::GetProcAddress(&mut ctx, user32, winapi::Ptr::new(0x2000));
+            let addr =
+                winapi::kernel32::GetProcAddress(&mut ctx, user32, winapi::Ptr::new(0x1_0000));
             (addr, winapi::kernel32::GetLastError(&mut ctx))
         };
         assert_eq!(winapi::WIN64_ONLY.len(), 8);
