@@ -952,6 +952,7 @@ impl State {
         let origin = super::window::canvas_origin_in(self);
         // (The host pointer's place, so a button moves nothing; held again below.)
         let pointer = self.input.mouse.pointer();
+        let relative = matches!(msg, host::Message::MouseMotion(..));
         let mut msg = {
             use host::Message::*;
             match msg {
@@ -962,9 +963,7 @@ impl State {
                     // a view keeps turning).
                     // Relative motion goes from where the cursor is, held by a clip or not.
                     self.input.mouse.host_ahead = (0, 0);
-                    let mut to = self.input.mouse.moved_in(dx, dy, win_size);
-                    let (x, y) = super::cursor_clip::hold_canvas(origin, to.x as i32, to.y as i32);
-                    (to.x, to.y) = (x as u32, y as u32);
+                    let to = self.input.mouse.moved_in(dx, dy, win_size);
                     // (Wrapping: host motion and positions are i32 the host chose.)
                     let beyond = (
                         dx.wrapping_sub((to.x as i32).wrapping_sub(self.input.mouse.x)),
@@ -1007,6 +1006,10 @@ impl State {
             | host::Message::MouseUp(mouse)
             | host::Message::MouseMove(mouse) => {
                 self.input.on_mouse(mouse, origin);
+                if relative {
+                    // The next motion goes from where the clip holds the cursor.
+                    self.input.mouse.host_ahead = (0, 0);
+                }
                 // The message has the cursor's position, which a clip may hold short.
                 (mouse.x, mouse.y) = (self.input.mouse.x as u32, self.input.mouse.y as u32);
             }

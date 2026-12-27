@@ -408,9 +408,9 @@ fn a_blocks_handles_are_never_this_processes_own() {
             assert!(AllocConsole(&mut ctx));
             let std = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
                 .map(|n| GetStdHandle(&mut ctx, n));
-            // Where this process's handles are now.
+            // Where this process's handles are now (they go in steps of 4).
             let first = create_file(&mut ctx, "first.txt");
-            let named = [first + 2, first + 4, first + 5, first + 9];
+            let named = [first + 8, first + 16, first + 20, first + 36];
             // Descriptor 3's handle is cut by one byte (its high byte, 0).
             let mut cut = block(&[
                 (FOPEN | FDEV, std[0]),
@@ -468,8 +468,8 @@ fn a_blocks_handles_are_never_this_processes_own() {
             sorted.dedup();
             assert_eq!(sorted.len(), own.len(), "all different: {own:x?}");
             // The values straddle the block's: the counter has passed every one of them.
-            assert_eq!(own[..2], [first + 1, first + 3], "{own:x?}");
-            assert!(own.iter().any(|&h| h > first + 9), "{own:x?}");
+            assert_eq!(own[..2], [first + 4, first + 12], "{own:x?}");
+            assert!(own.iter().any(|&h| h > first + 36), "{own:x?}");
             for h in named {
                 assert!(!own.contains(&h), "{h:#x} was given out: {own:x?}");
                 assert_eq!(

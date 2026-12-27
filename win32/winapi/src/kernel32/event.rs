@@ -996,9 +996,9 @@ fn check_and_claim(
     if all {
         let mut ready = true;
         for &h in handles {
-            match k.objects.get_mut(h).and_then(|o| try_claim(o, tid, false)) {
+            match poll(k, h, tid, false) {
                 None => return Some(Err(h)),
-                Some(signalled) => ready &= signalled,
+                Some((signalled, _)) => ready &= signalled,
             }
         }
         if !ready {
@@ -1007,10 +1007,7 @@ fn check_and_claim(
         }
         let mut abandoned = false;
         for &h in handles {
-            if let Some(o) = k.objects.get_mut(h) {
-                try_claim(o, tid, true);
-                abandoned |= take_abandoned(o);
-            }
+            abandoned |= poll(k, h, tid, true).is_some_and(|(_, a)| a);
         }
         return Some(Ok(if abandoned {
             WAIT_ABANDONED_0
@@ -1028,17 +1025,12 @@ fn check_and_claim(
             return Some(Ok(WAIT_OBJECT_0.wrapping_add(i as u32)));
         }
     }
-    for (i, &h) in handles.iter().enumerate() {
-        let Some(o) = k.objects.get_mut(h) else {
-            return Some(Err(h));
-        };
-        match try_claim(o, tid, true) {
+    for (i, &h) in (0u32..).zip(handles) {
+        match poll(k, h, tid, true) {
             None => return Some(Err(h)),
-            Some(true) if take_abandoned(o) => {
-                return Some(Ok(WAIT_ABANDONED_0.wrapping_add(i as u32)));
-            }
-            Some(true) => return Some(Ok(WAIT_OBJECT_0.wrapping_add(i as u32))),
-            Some(false) => {}
+            Some((true, true)) => return Some(Ok(WAIT_ABANDONED_0.wrapping_add(i))),
+            Some((true, false)) => return Some(Ok(WAIT_OBJECT_0.wrapping_add(i))),
+            Some((false, _)) => {}
         }
     }
     if alertable && crate::kernel32::apc_pending(tid) {
@@ -1123,7 +1115,21 @@ fn wait_handles_parallel(
             return WAIT_FAILED;
         }
     }
-    if let Some(res) = check_and_claim(&mut k, handles, all, tid, alertable) {
+    // A wait for any of several looks at all of them before it takes one's signal: a bad handle
+    // fails it, wherever it stands (Wine: kernel32 tests sync.c 1536-1544). The first look is
+    // enough: the wait holds its objects from then on.
+    let bad = if all || handles.len() < 2 {
+        None
+    } else {
+        handles
+            .iter()
+            .find(|&&h| poll(&mut k, h, tid, false).is_none())
+    };
+    let first = match bad {
+        Some(&h) => Some(Err(h)),
+        None => check_and_claim(&mut k, handles, all, tid, alertable),
+    };
+    if let Some(res) = first {
         drop(k);
         crate::idle::note_wait(tid, false);
         return match res {

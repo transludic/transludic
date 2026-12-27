@@ -113,11 +113,13 @@ fn post_message_routes_to_owning_thread_and_wakes_getmessage() {
                 PM_REMOVE
             ));
 
-            // HWND_BROADCAST routes to both main and worker top-level windows.
+            // HWND_BROADCAST routes to both main and worker top-level windows (a registered
+            // message: one from WM_USER to 0xBFFF isn't broadcast, issue 3508).
+            const REGISTERED: u32 = 0xc007;
             assert!(PostMessageA(
                 ctx,
                 HWND::from_raw(0xffff),
-                WM_USER + 7,
+                REGISTERED,
                 0x11,
                 0x22
             ));
@@ -130,7 +132,7 @@ fn post_message_routes_to_owning_thread_and_wakes_getmessage() {
                 PM_REMOVE
             ));
             let mm: [u32; 7] = ctx.memory.read(MSGP);
-            assert_eq!((mm[0], mm[1], mm[2]), (main_hwnd, WM_USER + 7, 0x11));
+            assert_eq!((mm[0], mm[1], mm[2]), (main_hwnd, REGISTERED, 0x11));
 
             ctx.thread_id = WORKER;
             assert!(PeekMessageA(
@@ -142,7 +144,7 @@ fn post_message_routes_to_owning_thread_and_wakes_getmessage() {
                 PM_REMOVE
             ));
             let wm: [u32; 7] = ctx.memory.read(MSGP);
-            assert_eq!((wm[0], wm[1], wm[2]), (worker_hwnd, WM_USER + 7, 0x11));
+            assert_eq!((wm[0], wm[1], wm[2]), (worker_hwnd, REGISTERED, 0x11));
         },
     );
 }

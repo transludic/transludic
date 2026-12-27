@@ -56,7 +56,8 @@ fn handle_flags_persist_protect_close_and_dup_current_process() {
                 2,
             ));
             let dup2 = ctx.memory.read::<u32>(out);
-            assert_eq!(dup2, dup + 1);
+            // (The next handle: they go in steps of 4, issue 3503.)
+            assert_eq!(dup2, dup + 4);
             assert!(CloseHandle(&mut ctx, crate::HANDLE::from_raw(dup2)));
 
             // SetHandleInformation persists flags and HANDLE_FLAG_PROTECT_FROM_CLOSE blocks CloseHandle.
