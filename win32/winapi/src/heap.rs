@@ -348,8 +348,9 @@ impl Core {
     fn grow_segment(&self, mem: &mut Memory, size: u32) -> Option<u32> {
         // A segment holding the block with its header and alignment, whatever the free list's
         // leftovers: blocks don't span segments unless they happen to be adjacent.
-        let align = if comes_zeroed(size) { LARGE_ALIGN } else { 0 };
-        let need = size.checked_add(4 + 2 * ALIGN + 2 * align)?;
+        const ROOM: u32 = 4 + 2 * ALIGN;
+        const LARGE_ROOM: u32 = ROOM + 2 * LARGE_ALIGN;
+        let need = size.checked_add(if comes_zeroed(size) { LARGE_ROOM } else { ROOM })?;
         let grow = self.next_grow.as_ref().map_or(self.grow, |g| g.get());
         let mut seg = runtime::round_to_page(need.max(grow));
         let (addr, used_to) = if let Some(addr) = pool_take(seg, mem) {
