@@ -241,7 +241,8 @@ fn cs_semaphore_failure(ctx: &mut Context, cs: u32) -> Option<u32> {
 /// `gil::wait_until` without acquiring `WINAPI_GIL`.
 // Wine: dlls/ntdll/sync.c RtlEnterCriticalSection
 #[win32_derive::dllexport(nolock)]
-pub fn EnterCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
+pub fn EnterCriticalSection(ctx: &mut Context, lpCriticalSection: u32) -> u32 {
+    // A VOID function: the value is what the wrapper leaves in eax.
     if crate::gil::parallel()
         && !LOCK_YIELD.1
         && ctx
@@ -250,7 +251,7 @@ pub fn EnterCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
             == u32::MAX
         && cs_try(ctx, lpCriticalSection)
     {
-        return;
+        return 0;
     }
     if let Some(status) = cs_semaphore_failure(ctx, lpCriticalSection) {
         // esp is the wrapper's marker return address, the argument above it; the caller's own
@@ -266,16 +267,18 @@ pub fn EnterCriticalSection(ctx: &mut Context, lpCriticalSection: u32) {
             ret,
             esp.wrapping_add(8),
         ) {
-            super::seh::DispatchResult::ContinueHere => {}
+            super::seh::DispatchResult::ContinueHere => return 0,
             super::seh::DispatchResult::Transfer(target) => {
                 // The wrapper pops 8 bytes (its return address and the argument) when this returns.
                 ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_sub(8);
                 ctx.redirect = target;
+                // eax is the target's: longjmp's value, or a continued CONTEXT's Eax.
+                return ctx.cpu.regs.eax;
             }
         }
-        return;
     }
     enter_critical_section(ctx, lpCriticalSection);
+    0
 }
 
 /// Enter `cs`, waiting while another thread owns it (winapi's own callers: no exception).

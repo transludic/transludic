@@ -411,3 +411,82 @@ fn h99_concurrent_prepend_during_veh_never_runs_handler_twice() {
         },
     );
 }
+
+/// sync.c 3014-3017 as interpreted code: `if (!(code = setjmp(buf))) EnterCriticalSection(&cs);`
+/// with a vectored handler that leaves by longjmp(buf, ExceptionCode). setjmp's second result is
+/// that code, STATUS_INVALID_HANDLE, and the stack is setjmp's. (With 0 there the program enters
+/// again without end: the second pass stops at the ud2.)
+#[test]
+fn longjmp_out_of_enters_exception_keeps_its_value() {
+    use runtime::{Cont, RETURN_FROM_X86_ADDR32};
+    const SETJMP: u32 = 0xfafb_0000;
+    const LONGJMP: u32 = 0xfafb_0010;
+    const ENTER: u32 = 0xfafb_0020;
+    const CODE: u32 = 0x3000;
+    const HANDLER: u32 = 0x3100;
+    const BUF: u32 = 0x3200;
+    const PASS: u32 = 0x3300;
+    fn put(ctx: &mut runtime::Context, at: &mut u32, bytes: &[u8]) {
+        for &b in bytes {
+            ctx.memory.write::<u8>(*at, b);
+            *at += 1;
+        }
+    }
+    fn push(ctx: &mut runtime::Context, at: &mut u32, v: u32) {
+        put(ctx, at, &[0x68]);
+        put(ctx, at, &v.to_le_bytes());
+    }
+    fn call(ctx: &mut runtime::Context, at: &mut u32, to: u32) {
+        let next = *at + 5;
+        put(ctx, at, &[0xe8]);
+        put(ctx, at, &to.wrapping_sub(next).to_le_bytes());
+    }
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::longjmp_out_of_enters_exception_keeps_its_value"
+        ),
+        || {
+            runtime::interp_api::set_heap_code(true);
+            let mut ctx = setup();
+            ctx.blocks = runtime::CodeMap::made(&[
+                (SETJMP, crate::msvcrt::_setjmp3_stdcall as runtime::ContFn),
+                (LONGJMP, crate::msvcrt::longjmp_stdcall),
+                (ENTER, EnterCriticalSection_stdcall),
+                (RETURN_FROM_X86_ADDR32, |ctx| ctx.return_from_x86()),
+            ]);
+            assert!(InitializeCriticalSectionEx(&mut ctx, CS, 0, 0));
+            ctx.memory.write::<u32>(CS + 16, 0xdead_beef); // LockSemaphore
+            ctx.memory.write::<u32>(CS + 4, 0); // LockCount
+            AddVectoredExceptionHandler(&mut ctx, 1, HANDLER);
+            ctx.memory.write::<u32>(PASS, 1);
+
+            let c = &mut ctx;
+            let mut at = CODE;
+            push(c, &mut at, BUF);
+            call(c, &mut at, SETJMP);
+            put(c, &mut at, &[0x83, 0xc4, 0x04]); // add esp, 4
+            put(c, &mut at, &[0x85, 0xc0]); // test eax, eax
+            put(c, &mut at, &[0x75, 0x14]); // jnz: the ret below
+            put(c, &mut at, &[0xff, 0x0d]); // dec dword [PASS]
+            put(c, &mut at, &PASS.to_le_bytes());
+            put(c, &mut at, &[0x78, 0x0a]); // js: the ud2 below
+            push(c, &mut at, CS);
+            call(c, &mut at, ENTER);
+            put(c, &mut at, &[0x0f, 0x0b]); // ud2: entered twice, or no exception
+            put(c, &mut at, &[0xc3]); // ret
+            let mut at = HANDLER;
+            put(c, &mut at, &[0x8b, 0x44, 0x24, 0x04]); // mov eax, [esp+4]: EXCEPTION_POINTERS
+            put(c, &mut at, &[0x8b, 0x00]); // mov eax, [eax]: the record
+            put(c, &mut at, &[0xff, 0x30]); // push dword [eax]: ExceptionCode
+            push(c, &mut at, BUF);
+            call(c, &mut at, LONGJMP);
+            put(c, &mut at, &[0x0f, 0x0b]); // ud2
+
+            let esp = ctx.cpu.regs.esp;
+            ctx.call32_x86(Cont(runtime::Context::enter_func, CODE), vec![]);
+            assert_eq!(ctx.cpu.regs.eax, 0xc000_0008, "setjmp's second result");
+            assert_eq!(ctx.cpu.regs.esp, esp, "the stack is setjmp's");
+        },
+    );
+}
