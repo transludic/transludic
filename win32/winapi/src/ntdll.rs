@@ -1182,7 +1182,7 @@ pub fn NtFreeVirtualMemory(
 /// NtWaitForSingleObject: waits for one object; GetCurrentProcess() and GetCurrentThread()'s
 /// pseudo-handles are taken, the standard handle constants are no handles (Wine: kernel32 tests
 /// sync.c test_WaitForSingleObject).
-// provenance: clean (Wine 12 dlls/kernel32/tests/sync.c, "ZwWaitForSingleObject function")
+// provenance: clean (Wine 12 dlls/kernel32/tests/sync.c, ZwWaitForSingleObject page)
 #[win32_derive::dllexport]
 pub fn NtWaitForSingleObject(
     ctx: &mut Context,
@@ -1196,7 +1196,7 @@ pub fn NtWaitForSingleObject(
 
 /// NtWaitForMultipleObjects: waits for any or all of `count` objects, no pseudo-handle among
 /// them (Wine: kernel32 tests sync.c test_WaitForMultipleObjects; include/ntdef.h WAIT_TYPE).
-// provenance: clean (Wine 12 dlls/kernel32/tests/sync.c, "ZwWaitForSingleObject function")
+// provenance: clean (Wine 12 dlls/kernel32/tests/sync.c, ZwWaitForSingleObject page)
 #[win32_derive::dllexport]
 pub fn NtWaitForMultipleObjects(
     ctx: &mut Context,

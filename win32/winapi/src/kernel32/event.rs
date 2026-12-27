@@ -552,7 +552,7 @@ pub(crate) fn nt_wait(
 }
 
 /// An NT Timeout in milliseconds, rounded up: negative is from now, else the system time `now`
-/// is measured by, both in 100 ns units ("ZwWaitForSingleObject function"). Never INFINITE, and
+/// is measured by, both in 100 ns units (ZwWaitForSingleObject page). Never INFINITE, and
 /// no more than the wait's 32-bit clock holds (24 days).
 fn nt_timeout_ms(timeout: i64, now: u64) -> u32 {
     let units = match u64::try_from(timeout) {

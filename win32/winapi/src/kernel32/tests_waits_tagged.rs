@@ -6,8 +6,10 @@
 //! - Wine's dlls/kernel32/tests/sync.c test_WaitForSingleObject (1340-1443) and
 //!   test_WaitForMultipleObjects (1464-1579): the tagged handles, the failing handles, which
 //!   pseudo- and standard handles each function takes, the NTSTATUS values;
-//! - Microsoft's "ZwWaitForSingleObject function" (a negative Timeout is relative to now, in 100
-//!   ns units, else absolute; a zero one polls; NULL: no time limit; STATUS_ACCESS_DENIED);
+//! - Microsoft's page of ZwWaitForSingleObject
+//!   (https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwwaitforsingleobject):
+//!   a negative Timeout is relative to now, in 100 ns units, else absolute; a zero one polls; none:
+//!   no time limit; STATUS_ACCESS_DENIED;
 //! - Wine's include/ntdef.h WAIT_TYPE (WaitAll, WaitAny).
 //!
 //! Every test runs in its own process: the handle table is the process's.
@@ -279,7 +281,7 @@ fn nt_waits_for_the_lowest_signalled_object() {
 }
 
 /// The Timeout: NULL waits until signalled, a negative one is a time from now, any other the
-/// system time to wait until (in 100 ns units). "ZwWaitForSingleObject function".
+/// system time to wait until (in 100 ns units). ZwWaitForSingleObject page.
 #[test]
 fn nt_timeouts() {
     in_own_process(concat!(module_path!(), "::nt_timeouts"), || {
@@ -311,8 +313,8 @@ fn nt_timeouts() {
     });
 }
 
-/// A handle without SYNCHRONIZE can't be waited on (STATUS_ACCESS_DENIED, "ZwWaitForSingleObject
-/// function"); counts of 0 and more than 64 and an unknown wait type are refused.
+/// A handle without SYNCHRONIZE can't be waited on (STATUS_ACCESS_DENIED, ZwWaitForSingleObject
+/// page); counts of 0 and more than 64 and an unknown wait type are refused.
 #[test]
 fn nt_refusals() {
     in_own_process(concat!(module_path!(), "::nt_refusals"), || {
