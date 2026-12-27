@@ -1,14 +1,11 @@
-//! IR mode lowers a function with loop-barrier heads (deusex-web issue 2734; it refused them:
-//! "loop barrier"). `ir::Op::Barrier` heads exactly the blocks that Rust mode starts with
-//! `runtime::loop_barrier();` (func.rs gen_block: func::barrier_heads, with TC_LOOP_BARRIER on
-//! and not in a flat DOS module), as each such block's first op.
+//! IR mode lowers a function with loop-barrier heads (deusex-web issue 2734). `ir::Op::Barrier`
+//! heads each block named by `func::barrier_heads` (when `TC_LOOP_BARRIER` is on and not in a
+//! flat DOS module), as each such block's first side-effecting op.
 
 use super::CodeGen;
-use super::tests_x87p::state;
+use super::tests::state;
 use crate::ir::Op;
-use std::collections::{BTreeSet, HashMap};
-
-const RUST: &str = "runtime::loop_barrier();";
+use std::collections::BTreeSet;
 
 /// The function at 0x1000 and its callee at 0x1100. Three loops:
 /// - 0x1000: a wait on a word at a fixed address (a head: another thread may write it);
@@ -36,9 +33,9 @@ fn code() -> Vec<(u32, Vec<u8>)> {
 }
 
 /// For the function at 0x1000, translated with or without TC_LOOP_BARRIER in a Win32 or a flat
-/// DOS module: func::barrier_heads, how many barriers its Rust-mode text has, and the blocks of
-/// the lowered region whose first op is `Op::Barrier` (with no other `Op::Barrier` anywhere).
-fn heads(dos: bool, barriers: bool) -> (BTreeSet<u32>, usize, BTreeSet<u32>) {
+/// DOS module: func::barrier_heads, and the blocks of the lowered region whose first op is
+/// `Op::Barrier` (with no other `Op::Barrier` anywhere).
+fn heads(dos: bool, barriers: bool) -> (BTreeSet<u32>, BTreeSet<u32>) {
     let code = code();
     let refs: Vec<(u32, &[u8])> = code.iter().map(|(a, b)| (*a, &b[..])).collect();
     let state = state(dos, &refs);
@@ -50,13 +47,9 @@ fn heads(dos: bool, barriers: bool) -> (BTreeSet<u32>, usize, BTreeSet<u32>) {
     );
     let named = super::func::barrier_heads(&state.module, f, &part, &state.blocks);
     super::LOOP_BARRIER_TEST.set(Some(barriers));
-    let mut cg = CodeGen::new(&state, false, true, false);
-    cg.gen_function(f, &part, &state.blocks, &HashMap::new());
-    let text = cg.buf.clone();
     let r = CodeGen::new(&state, false, true, false).try_ir(f, &part, &state.blocks);
     super::LOOP_BARRIER_TEST.set(None);
     let r = r.unwrap_or_else(|e| panic!("dos {dos}, barriers {barriers}: not lowered: {e:?}"));
-    let rust = text.matches(RUST).count();
     let mut ir = BTreeSet::new();
     for b in &r.blocks {
         let at: Vec<usize> = (0..b.ops.len())
@@ -79,31 +72,29 @@ fn heads(dos: bool, barriers: bool) -> (BTreeSet<u32>, usize, BTreeSet<u32>) {
             _ => panic!("block {:#x}: {} barriers", b.pc, at.len()),
         }
     }
-    (named.into_iter().collect(), rust, ir)
+    (named.into_iter().collect(), ir)
 }
 
 #[test]
-fn the_ir_has_a_barrier_where_rust_mode_has_one() {
-    let (named, rust, ir) = heads(false, true);
+fn the_ir_has_a_barrier_at_each_barrier_head() {
+    let (named, ir) = heads(false, true);
     assert_eq!(named, BTreeSet::from([0x1000, 0x1011]));
-    assert_eq!(rust, 2);
     assert_eq!(ir, named);
 }
 
 #[test]
 fn no_barrier_with_barriers_off() {
-    let (named, rust, ir) = heads(false, false);
+    let (named, ir) = heads(false, false);
     // The heads are still what barrier_heads names: nothing asks it.
     assert_eq!(named, BTreeSet::from([0x1000, 0x1011]));
-    assert_eq!((rust, ir), (0, BTreeSet::new()));
+    assert_eq!(ir, BTreeSet::new());
 }
 
-/// A flat DOS module has none in either mode (its threads are the DOS extender's, one at a
-/// time), and IR mode no longer refuses its functions with such loops.
+/// A flat DOS module has no loop barriers (its threads are the DOS extender's, one at a time).
 #[test]
 fn no_barrier_in_a_flat_dos_module() {
-    let (_, rust, ir) = heads(true, true);
-    assert_eq!((rust, ir), (0, BTreeSet::new()));
+    let (_, ir) = heads(true, true);
+    assert_eq!(ir, BTreeSet::new());
 }
 
 /// Web builds (`--target wasm`) always run in Turn mode, so loop barriers default to off there

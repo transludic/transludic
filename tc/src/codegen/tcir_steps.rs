@@ -36,9 +36,8 @@ pub struct Steps {
 }
 
 impl Steps {
-    /// The steps of a module TC_IR translates. None in Rust mode.
+    /// The steps of a module translated in IR mode.
     pub fn from_env() -> Option<Steps> {
-        super::tcir::selection()?;
         let forced = std::env::var("TC_IR_STEP").ok().filter(|v| !v.is_empty());
         Some(Steps {
             forced: forced.map_or_else(HashSet::new, |p| super::tcir::read_list(&p)),

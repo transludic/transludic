@@ -352,7 +352,6 @@ fn translated_exit_kinds() {
     // `call_leaf` reads the process-wide bound on nested calls (interrupt::max_depth), which
     // an interpreter test holds at 0 from its interrupt request until it is served: a leaf
     // called then is refused and its wrapper returns the entry. Take turns with those tests.
-    #[cfg(feature = "interp")]
     let _serial = crate::interp::tests::serial();
     const PC: u32 = 0xfedc_ba98;
     unsafe extern "C-unwind" fn body(st: *mut u8, _: *mut u8, _: u32) -> u64 {
@@ -795,9 +794,7 @@ pub unsafe extern "C-unwind" fn tcir_divide_error(
     }
 }
 
-/// Where the code goes on after `tcir_trap`'s instruction (interp/step.rs `step_at`). Without
-/// the interpreter, always `Ret` (interp_off.rs).
-#[cfg_attr(not(feature = "interp"), allow(dead_code))]
+/// Where the code goes on after `tcir_trap`'s instruction (interp/step.rs `step_at`).
 pub(crate) enum TrapGo {
     /// Not run: the compiled code leaves with EXIT_GAP there, for a translation gap to run it.
     Gap,

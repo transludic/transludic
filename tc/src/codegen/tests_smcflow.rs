@@ -3,45 +3,13 @@
 //! Such an instruction is either read from memory at run time or checked as an SMC site, with
 //! the interpreter behind the check; never silently translated as the image has it.
 
-use super::tests_smc::{block_text, state};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// The function-mode text of the function at `entry`.
-fn func_text(s: &crate::State, entry: u32) -> String {
-    let part = super::func::partition(&s.blocks, &s.jump_targets, entry, &[]);
-    let mut cg = super::CodeGen::new(s, false, true, false);
-    let f = part.funcs.iter().find(|f| f.entry == entry).unwrap();
-    cg.gen_function(f, &part, &s.blocks, &HashMap::new());
-    cg.buf.clone()
-}
+use super::tests_smc::state;
+use crate::ir::{self, Op};
 
-/// Issue 1764: `mov byte [1800h], 0EBh` turns the jnz ending a block into jmp short. Function
-/// mode checks the terminator's bytes too (as block mode does) and interprets the jmp.
-#[test]
-fn function_mode_checks_a_patched_terminator() {
-    let s = state(
-        &[0xc6, 0x05, 0x00, 0x18, 0x00, 0x00, 0xeb, 0xc3], // mov byte [1800h], 0EBh; ret
-        &[
-            (0x1800, &[0x75, 0x01]), // jnz 1803h
-            (0x1802, &[0xc3]),       // ret
-            (0x1803, &[0xc3]),       // ret
-        ],
-    );
-    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
-    assert_eq!((s.smc_sites[0].start, s.smc_sites[0].end), (0x1800, 0x1802));
-    let text = func_text(&s, 0x1800);
-    assert!(text.contains("checked only"), "{text}");
-    assert!(
-        text.contains("translation_gap(ctx, 0x1800, \"smc: "),
-        "{text}"
-    );
-    // Block mode always did.
-    let text = block_text(&s, 0x1800);
-    assert!(
-        text.contains("return ctx.translation_gap_cont(0x1800, \"smc: "),
-        "{text}"
-    );
-}
+const REAL_SEG: u16 = 0x823;
+const REAL_BASE: u32 = (REAL_SEG as u32) << 4;
 
 /// A real-mode COM program at 823:0 (linear 8230h) with each (offset, bytes) of `blocks` as a
 /// block of its own, SMC detection run.
@@ -51,15 +19,15 @@ fn real_mode(blocks: &[(u16, &[u8])]) -> crate::State {
         module: Module::DOS(crate::DOSModule {
             is_com: true,
             psp_segment: 0x813,
-            load_segment: 0x823,
-            stack_segment: 0x823,
+            load_segment: REAL_SEG,
+            stack_segment: REAL_SEG,
             stack_pointer: 0xfffe,
             entry_point: 0x100,
-            code_memory: 0x8230..0x18230,
+            code_memory: REAL_BASE..REAL_BASE + 0x10000,
         }),
         ..Default::default()
     };
-    state.mem.reserve("code".into(), 0x8230, 0x10000);
+    state.mem.reserve("code".into(), REAL_BASE, 0x10000);
     for &(ofs, bytes) in blocks {
         let ip = state.module.local_addr(ofs as u32);
         state.mem.write_bytes(ip.to_addr(), bytes);
@@ -84,8 +52,61 @@ fn real_mode(blocks: &[(u16, &[u8])]) -> crate::State {
     state
 }
 
+/// Lower the partitioned flat function starting at `entry` to IR.
+fn lower_func(s: &crate::State, entry: u32) -> (super::func::Func, ir::Region) {
+    let part = super::func::partition(&s.blocks, &s.jump_targets, entry, &[]);
+    let f = part.funcs.iter().find(|f| f.entry == entry).unwrap();
+    let cg = super::CodeGen::new(s, false, true, false);
+    let r = cg
+        .try_ir(f, &part, &s.blocks)
+        .unwrap_or_else(|e| panic!("try_ir({entry:#x}) failed: {e:x?}"));
+    (
+        super::func::Func {
+            entry: f.entry,
+            blocks: f.blocks.clone(),
+        },
+        r,
+    )
+}
+
+/// Lower the real-mode block at `entry_ofs` (in segment `REAL_SEG`) to IR.
+fn lower_real_block(s: &crate::State, entry_ofs: u16) -> ir::Region {
+    let entry = REAL_BASE + entry_ofs as u32;
+    let part = super::func::Partition {
+        jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
+        trimmed_jump_targets: Default::default(),
+        funcs: vec![super::func::Func {
+            entry,
+            blocks: BTreeSet::from([entry]),
+        }],
+        owner: BTreeMap::from([(entry, entry)]),
+        emitted_blocks: 1,
+        split: HashMap::new(),
+    };
+    super::CodeGen::new(s, false, false, false)
+        .try_ir_real(&part.funcs[0], REAL_SEG, &part, &s.blocks)
+        .unwrap_or_else(|e| panic!("try_ir_real({entry:#x}) failed: {e:x?}"))
+}
+
+/// Constant-address guest loads `(addr, size)` emitted in `r`, sorted.
+fn const_loads(r: &ir::Region) -> Vec<(u32, u8)> {
+    let mut v = Vec::new();
+    for b in &r.blocks {
+        for op in &b.ops {
+            if let Op::Load { size, addr, .. } = op
+                && let Some(Op::Const(a)) = b.ops.get(*addr as usize)
+            {
+                v.push((*a, *size));
+            }
+        }
+    }
+    v.sort();
+    v
+}
+
 /// Issue 1765: a store into a jcc's displacement retargets it. That byte decides where the
-/// branch goes (codegen bakes the target), so the jcc is a site, checked in function mode.
+/// branch goes (codegen bakes the target), so the jcc is a site, guarded in IR mode.
 #[test]
 fn patched_branch_displacement_is_a_site() {
     let s = state(
@@ -97,15 +118,14 @@ fn patched_branch_displacement_is_a_site() {
         ],
     );
     assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
-    let text = func_text(&s, 0x1800);
-    assert!(
-        text.contains("translation_gap(ctx, 0x1800, \"smc: "),
-        "{text}"
-    );
+    assert_eq!((s.smc_sites[0].start, s.smc_sites[0].end), (0x1800, 0x1802));
+    let (_, r) = lower_func(&s, 0x1800);
+    let guards = super::tcir::guard_addrs(&r);
+    assert!(guards.contains(&0x1800), "{guards:x?}");
 }
 
 /// Issue 1765: `mov [1801h], eax` retargets a call rel32 (a register store: no variant). The
-/// call is a site, interpreted when its bytes differ.
+/// call is a site, guarded in IR mode so modified bytes leave for the interpreter.
 #[test]
 fn patched_call_target_is_a_site() {
     let s = state(
@@ -114,16 +134,15 @@ fn patched_call_target_is_a_site() {
     );
     assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
     assert_eq!((s.smc_sites[0].start, s.smc_sites[0].end), (0x1800, 0x1805));
-    let text = block_text(&s, 0x1800);
-    assert!(
-        text.contains("return ctx.translation_gap_cont(0x1800, \"smc: "),
-        "{text}"
-    );
+    assert_eq!(s.smc_sites[0].variants.len(), 1, "{:x?}", s.smc_sites);
+    let (_, r) = lower_func(&s, 0x1800);
+    let guards = super::tcir::guard_addrs(&r);
+    assert!(guards.contains(&0x1800), "{guards:x?}");
 }
 
-/// Issue 1765, real mode: `mov byte cs:[0109h], 20h` retargets `jmp short`. Real-mode code
-/// has no sites: the jmp isn't taken as a patched immediate (it would bake the old target
-/// silently); detect_smc16 warns of the miscompile (issue 1765).
+/// Issue 1765, real mode: `mov byte cs:[0109h], 20h` retargets `jmp short`. The jmp isn't taken
+/// as a patched immediate (it would bake the old target silently); `detect_smc16` records it as
+/// a baked branch and a guarded real-mode SMC site.
 #[test]
 fn real_mode_patched_jmp_is_not_an_immediate() {
     let s = real_mode(&[
@@ -131,27 +150,33 @@ fn real_mode_patched_jmp_is_not_an_immediate() {
         (0x108, &[0xeb, 0x00]),                         // jmp short 010Ah
     ]);
     assert!(s.smc_writable16.is_empty(), "{:x?}", s.smc_writable16);
-    assert_eq!(s.smc_baked_branches.len(), 1, "{:x?}", s.smc_baked_branches);
+    assert_eq!(s.smc_baked_branches, vec![REAL_BASE + 0x108]);
+    assert_eq!(s.smc_real_sites.len(), 1, "{:x?}", s.smc_real_sites);
+    assert_eq!(
+        (s.smc_real_sites[0].start, s.smc_real_sites[0].end),
+        (REAL_BASE + 0x108, REAL_BASE + 0x10a)
+    );
+    let r = lower_real_block(&s, 0x108);
+    let guards = super::tcir::guard_addrs(&r);
+    assert!(guards.contains(&(REAL_BASE + 0x108)), "{guards:x?}");
 }
 
 /// Issue 1766, the DOS pattern `mov cs:[intn+1], al; intn: int 0`: the vector is read from
-/// memory at run time.
+/// memory at run time in real-mode IR.
 #[test]
 fn real_mode_patched_int_vector_is_read() {
     let s = real_mode(&[
         (0x100, &[0x2e, 0xa2, 0x07, 0x01]), // mov cs:[0107h], al
         (0x106, &[0xcd, 0x00]),             // int 0
     ]);
-    assert_eq!(s.smc_writable16, vec![0x8336..0x8338]);
-    let text = block_text(&s, 0x8336);
-    assert!(text.contains("::dos::int(ctx, 0x108, "), "{text}");
-    assert!(
-        text.contains("ctx.memory.read::<u8>(segofs(ctx.cpu.regs.get_cs(), 0x107u16))"),
-        "{text}"
-    );
+    assert_eq!(s.smc_writable16, vec![REAL_BASE + 0x106..REAL_BASE + 0x108]);
+    assert!(s.smc_real_sites.is_empty(), "{:x?}", s.smc_real_sites);
+    let r = lower_real_block(&s, 0x106);
+    assert_eq!(const_loads(&r), vec![(REAL_BASE + 0x107, 1)]);
 }
 
-/// Issue 1766: a patched port of `out imm8, al` and count of `ret imm16` in real mode.
+/// Issue 1766: a patched port of `out imm8, al` and count of `ret imm16` are read from memory
+/// at run time in real-mode IR.
 #[test]
 fn real_mode_patched_port_and_ret_count_are_read() {
     let s = real_mode(&[
@@ -159,21 +184,22 @@ fn real_mode_patched_port_and_ret_count_are_read() {
         (0x10a, &[0xe6, 0x40]),                                     // out 40h, al
         (0x10c, &[0xc2, 0x04, 0x00]),                               // ret 4
     ]);
-    assert_eq!(s.smc_writable16, vec![0x833a..0x833c, 0x833c..0x833f]);
-    let out = block_text(&s, 0x833a);
-    assert!(
-        out.contains("ctx.memory.read::<u8>(segofs(ctx.cpu.regs.get_cs(), 0x10bu16))"),
-        "{out}"
+    assert_eq!(
+        s.smc_writable16,
+        vec![
+            REAL_BASE + 0x10a..REAL_BASE + 0x10c,
+            REAL_BASE + 0x10c..REAL_BASE + 0x10f,
+        ]
     );
-    let ret = block_text(&s, 0x833c);
-    assert!(
-        ret.contains("ctx.memory.read::<u16>(segofs(ctx.cpu.regs.get_cs(), 0x10du16))"),
-        "{ret}"
-    );
+    assert!(s.smc_real_sites.is_empty(), "{:x?}", s.smc_real_sites);
+    let out = lower_real_block(&s, 0x10a);
+    assert_eq!(const_loads(&out), vec![(REAL_BASE + 0x10b, 1)]);
+    let ret = lower_real_block(&s, 0x10c);
+    assert_eq!(const_loads(&ret), vec![(REAL_BASE + 0x10d, 2)]);
 }
 
 /// Issue 1766, flat DOS: a patched `int` vector is read from memory; a patched `ret imm16`
-/// (function mode's stack analyses use its count) is a site instead.
+/// (function mode's stack analyses use its count) is a guarded site instead.
 #[test]
 fn flat_patched_int_is_read_and_ret_count_is_a_site() {
     let s = state(
@@ -181,21 +207,36 @@ fn flat_patched_int_is_read_and_ret_count_is_a_site() {
         &[(0x1800, &[0xcd, 0x21, 0xc3])],      // int 21h; ret
     );
     assert!(s.smc_sites.is_empty(), "{:x?}", s.smc_sites);
-    let text = block_text(&s, 0x1800);
-    assert!(text.contains("ctx.memory.read::<u8>(0x1801)"), "{text}");
+    let (_, r) = lower_func(&s, 0x1800);
+    assert_eq!(const_loads(&r), vec![(0x1801, 1)]);
+
     let s = state(
         &[0xa2, 0x01, 0x18, 0x00, 0x00, 0xc3], // mov [1801h], al; ret
         &[(0x1800, &[0xc2, 0x04, 0x00])],      // ret 4
     );
     assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
+    assert_eq!((s.smc_sites[0].start, s.smc_sites[0].end), (0x1800, 0x1803));
+    let (_, r) = lower_func(&s, 0x1800);
+    let guards = super::tcir::guard_addrs(&r);
+    assert!(guards.contains(&0x1800), "{guards:x?}");
 }
 
 /// Thief II's span loop (f_569da9): `mov al, 0B0h; mov ds:[569ECFh], al` retargets the `jg`
-/// closing the loop at 569ece, for good. The store's value is a variant of the branch, so the
-/// translation takes the patched target too (a goto inside the function) instead of running the
-/// loop in the interpreter.
+/// closing the loop at 569ece, for good. `smc_missing_targets` discovers the patched target
+/// when it was not yet decoded, `add_smc_retarget_edges` joins it into the function, and IR
+/// lowers the variant to branch to it directly inside the region while guarding unknown bytes.
 #[test]
 fn patched_branch_displacement_is_a_variant() {
+    // Before 0x1810 is decoded, smc_missing_targets surfaces it for the second gather pass.
+    let mut missing = state(
+        &[0xb0, 0x0d, 0xa2, 0x02, 0x18, 0x00, 0x00, 0xc3], // mov al, 0Dh; mov [1802h], al; ret
+        &[
+            (0x1800, &[0x49, 0x7f, 0xfd]), // dec ecx; jg 1800h
+            (0x1803, &[0xc3]),             // ret
+        ],
+    );
+    assert_eq!(missing.smc_missing_targets(), vec![0x1810]);
+
     let mut s = state(
         &[0xb0, 0x0d, 0xa2, 0x02, 0x18, 0x00, 0x00, 0xc3], // mov al, 0Dh; mov [1802h], al; ret
         &[
@@ -204,90 +245,34 @@ fn patched_branch_displacement_is_a_variant() {
             (0x1810, &[0x42, 0xeb, 0xed]), // inc edx; jmp 1800h
         ],
     );
+    assert!(s.smc_missing_targets().is_empty());
     assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
     let site = &s.smc_sites[0];
     assert_eq!((site.start, site.end), (0x1801, 0x1803));
     assert_eq!(site.variants, vec![vec![0x7f, 0xfd], vec![0x7f, 0x0d]]);
     s.add_smc_retarget_edges();
     assert_eq!(s.jump_targets.get(&0x1801), Some(&vec![0x1810]));
-    let text = func_text(&s, 0x1800);
-    assert!(text.contains("mem.read::<u16>(0x1801) == 0xd7f"), "{text}");
-    // The variant's target and the fall-through are gotos inside the function, not nested
-    // dispatch calls (a long loop through them would grow the stack).
-    assert!(!text.contains("ctx.dispatch("), "{text}");
-    assert!(!text.contains("return fn_"), "{text}");
-    // The structurer places 1810 (inc edx; jmp 1800h) inside the variant's arm.
-    let arm = text.split("(1 retargets)").nth(1).unwrap_or_default();
-    let arm = arm
-        .split("translation_gap(ctx, 0x1801")
-        .next()
-        .unwrap_or_default();
-    assert!(arm.contains("regs.edx = inc(regs.edx"), "{text}");
-    // Other bytes still run in the interpreter.
+
+    let (f, r) = lower_func(&s, 0x1800);
+    assert!(f.blocks.contains(&0x1810), "{:x?}", f.blocks);
+    let cg = super::CodeGen::new(&s, false, true, false);
+    let jg = &super::func::instrs(&s.blocks[&0x1800]).unwrap()[1];
+    let versions = cg
+        .smc_versions(&s.smc_sites[0], jg, 0, |a| f.blocks.contains(&a))
+        .expect("retarget variant inside function");
+    assert_eq!(versions.other.len(), 1);
+    assert_eq!(versions.other[0].checks.len(), 1);
+    assert_eq!(versions.other[0].checks[0].val, 0x0d7f);
     assert!(
-        text.contains("translation_gap(ctx, 0x1801, \"smc: "),
-        "{text}"
+        r.blocks.iter().any(|b| b.pc == 0x1810),
+        "retarget target 0x1810 must be lowered inside the region"
     );
-}
-
-/// The same retarget in a function the structurer leaves in the dispatcher form (its loop
-/// 1804-1806 is entered at 1804 and at 1805): the variant's goto sets pc and continues the
-/// loop, or the original jg after it would set pc again (the branch would keep its image
-/// target, as both Thief II 569ece and Thief Gold 53f3ae are dispatcher-form functions).
-#[test]
-fn dispatcher_form_variant_leaves_before_the_original_branch() {
-    let mut s = state(
-        &[0xb0, 0x08, 0xa2, 0x07, 0x18, 0x00, 0x00, 0xc3], // mov al, 08h; mov [1807h], al; ret
-        &[
-            (0x1800, &[0x85, 0xc0, 0x74, 0x0c]), // test eax, eax; jz 1810h
-            (0x1804, &[0x43]),                   // inc ebx
-            (0x1805, &[0x49, 0x7f, 0xfc]),       // dec ecx; jg 1804h
-            (0x1808, &[0xc3]),                   // ret
-            (0x1810, &[0x42, 0xeb, 0xf2]),       // inc edx; jmp 1805h
-        ],
-    );
-    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
-    s.add_smc_retarget_edges();
-    let text = func_text(&s, 0x1800);
-    assert!(text.contains("loop { match pc {"), "{text}");
-    assert!(!text.contains("ctx.dispatch("), "{text}");
-    let arm = text.split("(1 retargets)").nth(1).unwrap_or_default();
-    let arm = arm.split('\n').nth(1).unwrap_or_default();
-    assert!(arm.contains("== 0x87f {"), "{text}");
-    // Both ways out of the variant leave the block before the original jg's `pc =`.
-    assert!(arm.contains("pc = 0x1810; continue;"), "{text}");
-    assert!(arm.contains("pc = 0x1808; continue;"), "{text}");
-}
-
-/// The same in a structured function's cold re-entry dispatcher (f_X_r): the retargeted jg at
-/// 1802 closes a loop nested in the loop at 1800, so its block is an inner one, which f_X_r
-/// holds; the handoff to an inner target sets pc and continues f_X_r's loop as well.
-#[test]
-fn reentry_dispatcher_variant_leaves_before_the_original_branch() {
-    let mut s = state(
-        &[0xb0, 0x0c, 0xa2, 0x03, 0x18, 0x00, 0x00, 0xc3], // mov al, 0Ch; mov [1803h], al; ret
-        &[
-            (0x1800, &[0x40]),             // inc eax
-            (0x1801, &[0x49, 0x7f, 0xfd]), // dec ecx; jg 1801h
-            (0x1804, &[0x4a, 0x7f, 0xf9]), // dec edx; jg 1800h
-            (0x1807, &[0xc3]),             // ret
-            (0x1810, &[0x43, 0xeb, 0xee]), // inc ebx; jmp 1801h
-        ],
-    );
-    assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
-    s.add_smc_retarget_edges();
-    let text = func_text(&s, 0x1800);
-    let cold = text.split("fn f_1800_r(").nth(1).unwrap_or_default();
-    assert!(cold.contains("loop { match pc {"), "{text}");
-    let arm = cold.split("(1 retargets)").nth(1).unwrap_or_default();
-    let arm = arm.split('\n').nth(1).unwrap_or_default();
-    assert!(arm.contains("== 0xc7f {"), "{text}");
-    assert!(arm.contains("pc = 0x1810; continue;"), "{text}");
-    assert!(arm.contains("pc = 0x1804; continue;"), "{text}");
+    let guards = super::tcir::guard_addrs(&r);
+    assert!(guards.contains(&0x1801), "{guards:x?}");
 }
 
 /// A variant whose target isn't one of the function's blocks (here no retarget edge joined it)
-/// leaves through the SMC exit to the interpreter: never a call or a nested ctx.dispatch.
+/// is not emitted as an in-region version and leaves through the SMC guard to the interpreter.
 #[test]
 fn variant_target_outside_the_function_takes_the_smc_exit() {
     let s = state(
@@ -299,16 +284,21 @@ fn variant_target_outside_the_function_takes_the_smc_exit() {
         ],
     );
     assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
-    let text = func_text(&s, 0x1800);
-    assert!(!text.contains("ctx.dispatch("), "{text}");
-    assert!(!text.contains("return fn_"), "{text}");
-    assert!(!text.contains("regs.edx = inc(regs.edx"), "{text}");
-    // The variant's arm and any other bytes both exit to the interpreter.
-    let arm = text.split("== 0xd7f {").nth(1).unwrap_or_default();
+    let (f, r) = lower_func(&s, 0x1800);
+    assert!(!f.blocks.contains(&0x1810), "{:x?}", f.blocks);
+    let cg = super::CodeGen::new(&s, false, true, false);
+    let jg = &super::func::instrs(&s.blocks[&0x1800]).unwrap()[1];
     assert!(
-        arm.trim_start().starts_with("return { ") && arm.contains("translation_gap(ctx, 0x1801"),
-        "{text}"
+        cg.smc_versions(&s.smc_sites[0], jg, 0, |a| f.blocks.contains(&a))
+            .is_none(),
+        "out-of-function retarget target must not be emitted as an in-region variant"
     );
+    assert!(
+        !r.blocks.iter().any(|b| b.pc == 0x1810),
+        "out-of-function target must not appear in region"
+    );
+    let guards = super::tcir::guard_addrs(&r);
+    assert!(guards.contains(&0x1801), "{guards:x?}");
 }
 
 /// A `mov [abs], r8` of a constant loaded into the register earlier in the block is a constant
@@ -320,5 +310,13 @@ fn constant_register_store_makes_a_variant() {
         &[(0x1800, &[0x40, 0x4a, 0xc3])],                  // inc eax; dec edx; ret
     );
     assert_eq!(s.smc_sites.len(), 1, "{:x?}", s.smc_sites);
-    assert_eq!(s.smc_sites[0].variants.len(), 2, "{:x?}", s.smc_sites);
+    assert_eq!(s.smc_sites[0].variants, vec![vec![0x40], vec![0x48]]);
+    let (_, r) = lower_func(&s, 0x1800);
+    let guards = super::tcir::guard_addrs(&r);
+    assert!(guards.contains(&0x1800), "{guards:x?}");
+    assert!(
+        r.blocks.len() >= 3,
+        "original + variant + continuation blocks expected, got {}",
+        r.blocks.len()
+    );
 }

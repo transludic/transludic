@@ -77,9 +77,9 @@ macro_rules! ir_mode_check_dos {
     (planar) => {};
     () => {
         compile_error!(
-            "this DOS program has functions compiled through tc's IR (TC_IR) without --vga-planar, \
-             whose loads and stores don't reach the VGA planes of the runtime feature vga_planar \
-             (mode X); the runtime is built with it. Translate with --vga-planar (or without TC_IR)."
+            "this DOS program was compiled without --vga-planar, whose loads and stores don't \
+             reach the VGA planes of the runtime feature vga_planar (mode X); the runtime is \
+             built with it. Translate with --vga-planar."
         );
     };
 }
@@ -106,9 +106,8 @@ macro_rules! ir_mode_check {
     };
     ($(dos $(planar)?)? $(real)? $($abi:literal)?) => {
         compile_error!(
-            "this module has functions compiled through tc's IR (TC_IR) without TC_TSO, which \
-             don't do what the runtime feature tso-atomic adds to memory accesses; translate with \
-             TC_TSO=on or translate without TC_IR."
+            "this module was compiled without TC_TSO, which doesn't do what the runtime feature \
+             tso-atomic adds to memory accesses; translate with TC_TSO=on or turn off tso-atomic."
         );
     };
 }
@@ -135,9 +134,9 @@ macro_rules! ir_mode_check {
     };
     ($(tso)? $(dos $(planar)?)? $(real)? $($abi:literal)?) => {
         compile_error!(
-            "this module has functions compiled through tc's IR (TC_IR) without TC_FOLD_LOW=1, \
-             which don't fold guest addresses for the runtime feature guest-fold; translate with \
-             TC_FOLD_LOW=1 or translate without TC_IR."
+            "this module was compiled without TC_FOLD_LOW=1, which doesn't fold guest addresses \
+             for the runtime feature guest-fold; translate with TC_FOLD_LOW=1 or turn off \
+             guest-fold."
         );
     };
 }
@@ -158,16 +157,15 @@ macro_rules! ir_mode_check {
     };
     (fold $($abi:literal)?) => {
         compile_error!(
-            "this module has functions compiled through tc's IR (TC_IR) without TC_TSO, which \
-             don't do what the runtime feature tso-atomic adds to memory accesses; translate with \
-             TC_TSO=on or translate without TC_IR."
+            "this module was compiled without TC_TSO, which doesn't do what the runtime feature \
+             tso-atomic adds to memory accesses; translate with TC_TSO=on or turn off tso-atomic."
         );
     };
     ($(tso)? $(dos $(planar)?)? $(real)? $($abi:literal)?) => {
         compile_error!(
-            "this module has functions compiled through tc's IR (TC_IR) without TC_FOLD_LOW=1, \
-             which don't fold guest addresses for the runtime feature guest-fold; translate with \
-             TC_FOLD_LOW=1 or translate without TC_IR."
+            "this module was compiled without TC_FOLD_LOW=1, which doesn't fold guest addresses \
+             for the runtime feature guest-fold; translate with TC_FOLD_LOW=1 or turn off \
+             guest-fold."
         );
     };
 }
@@ -177,9 +175,8 @@ macro_rules! ir_mode_check {
 macro_rules! ir_mode_check {
     ($(fold)? $(tso)? $(dos $(planar)?)? $(real)? $($abi:literal)?) => {
         compile_error!(
-            "this module has functions compiled through tc's IR (TC_IR), which don't do what the \
-             runtime feature null_page_check adds to memory accesses; \
-             the runtime is built with it. Turn it off, or translate without TC_IR."
+            "this module's compiled IR doesn't do what the runtime feature null_page_check adds \
+             to memory accesses; the runtime is built with it. Turn off null_page_check."
         );
     };
 }
@@ -266,7 +263,10 @@ mod tests {
         );
         for f in ["vga_planar", "guest-fold", "null_page_check", "tso-atomic"] {
             let (ok, err) = build(&[f], dos);
-            assert!(!ok && err.contains("without TC_IR"), "{f}: {err}");
+            assert!(
+                !ok && err.contains(f) && !err.contains("without TC_IR"),
+                "{f}: {err}"
+            );
             // Each refusal names its own reason.
             let planes = err.contains("VGA planes of the runtime feature vga_planar");
             assert_eq!(planes, f == "vga_planar", "{f}: {err}");
@@ -274,11 +274,14 @@ mod tests {
         for f in ["guest-fold", "null_page_check", "tso-atomic"] {
             let (ok, err) = build(&[f], dos_planar);
             assert!(
-                !ok && err.contains("without TC_IR"),
+                !ok && err.contains(f) && !err.contains("without TC_IR"),
                 "dos planar with {f}: {err}"
             );
             let (ok, err) = build(&[f], check);
-            assert!(!ok && err.contains("translate without TC_IR"), "{f}: {err}");
+            assert!(
+                !ok && err.contains(f) && !err.contains("without TC_IR"),
+                "{f}: {err}"
+            );
             let (ok, err) = build(&[f], "");
             assert!(ok, "{f}, no IR functions: {err}");
         }
@@ -295,7 +298,10 @@ mod tests {
         assert!(!ok && err.contains("translate the program again"), "{err}");
         for f in ["guest-fold", "null_page_check"] {
             let (ok, err) = build(&[f], tso_check);
-            assert!(!ok && err.contains("translate without TC_IR"), "{f}: {err}");
+            assert!(
+                !ok && err.contains(f) && !err.contains("without TC_IR"),
+                "{f}: {err}"
+            );
         }
         // Folded IR (`fold`) compiles ONLY under `guest-fold` (and is refused without it,
         // under `tso-atomic` alone, under `guest-fold + tso-atomic`, or under `null_page_check`).

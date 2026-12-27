@@ -120,10 +120,11 @@ for k in "${!stems[@]}"; do
       echo "m_$dep = { package = \"${P}_$dep\", path = \"../$dep\" }" >> "$O/Cargo.toml"
     done < "$O/deps"
   fi
-  # 64-bit code (ctx.cpu64) and imports of winapi's variables need the x64 feature of runtime
-  # (and of winapi, in the program crate). 32-bit programs build without it, which keeps
-  # runtime's and winapi's data laid out as without 64-bit support.
-  if grep -rqsE 'ctx\.cpu64|register_data_import' "$O/src"; then
+  # 64-bit code, 32-bit SSE (--sse), and imports of winapi's variables need the x64 feature of
+  # runtime (and of winapi, in the program crate). 32-bit programs build without it, which keeps
+  # runtime's and winapi's data laid out as without 64-bit support. Functions lowered to LLVM IR
+  # reach the xmm registers through the runtime's tcir_xmm_off, which needs it too (2699).
+  if grep -rqsE 'ctx\.cpu64|register_data_import' "$O/src" || grep -rqsw tcir_xmm_off "$O/ir"; then
     sed -i 's|^runtime = { workspace = true }$|runtime = { workspace = true, features = ["x64"] }|' "$O/Cargo.toml"
     x64=1
   fi

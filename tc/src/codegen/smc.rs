@@ -136,51 +136,8 @@ impl<'a> CodeGen<'a> {
         SiteEmit::Check(site)
     }
 
-    /// The condition that guest memory holds `bytes` (at `site.start`) in the bytes that decide
-    /// its instructions, from offset `from` on; `mem` is the memory expression.
-    fn smc_cond(&self, site: &SmcSite, bytes: &[u8], from: usize, mem: &str) -> String {
-        let fixed = crate::smc_fixed_bytes(bytes, site.start, self.module.bitness());
-        let mut conds = Vec::new();
-        let mut o = from;
-        while o < bytes.len() {
-            let n = (bytes.len() - o).min(8);
-            let (mut mask, mut val) = (0u64, 0u64);
-            for k in 0..n {
-                if fixed[o + k] {
-                    mask |= 0xff << (8 * k);
-                    val |= (bytes[o + k] as u64) << (8 * k);
-                }
-            }
-            let typ = match n {
-                1 => "u8",
-                2 => "u16",
-                3 | 4 => "u32",
-                _ => "u64",
-            };
-            if mask != 0 {
-                let full = if n == 8 {
-                    u64::MAX
-                } else {
-                    (1u64 << (8 * n)) - 1
-                };
-                let read = format!("{mem}.read::<{typ}>({:#x})", site.start + o as u32);
-                if mask == full && matches!(n, 1 | 2 | 4 | 8) {
-                    conds.push(format!("{read} == {val:#x}"));
-                } else {
-                    conds.push(format!("{read} & {mask:#x} == {val:#x}"));
-                }
-            }
-            o += n;
-        }
-        if conds.is_empty() {
-            "true".into()
-        } else {
-            conds.join(" && ")
-        }
-    }
-
-    /// `smc_check_cond` for the IR (jit front::Formed::with_checks): the bytes of `site`'s
-    /// original from `ip` on that decide its instructions.
+    /// The bytes of `site`'s original from `ip` on that decide its instructions, for the IR
+    /// (`front::Formed::with_checks`).
     pub(super) fn smc_byte_checks(&self, site: &SmcSite, ip: u32) -> Vec<crate::front::ByteCheck> {
         match site.variants.first() {
             Some(bytes) => self.byte_checks(site, bytes, ip),
@@ -291,84 +248,5 @@ impl<'a> CodeGen<'a> {
             });
         }
         Some(v)
-    }
-
-    /// A site's `orig` instructions, one translation per variant (`emit` generates one
-    /// instruction), and `fallback` (a statement) for other bytes. `mem` is the memory
-    /// expression in conditions.
-    pub(super) fn gen_smc_site(
-        &mut self,
-        site: &SmcSite,
-        orig: &[Instr],
-        emit: &mut dyn FnMut(&mut Self, &Instr),
-        fallback: &str,
-        mem: &str,
-    ) {
-        self.line(format!(
-            "// smc: {:x}..{:x} rewritten at run time ({} variants)",
-            site.start,
-            site.end,
-            site.variants.len() - 1
-        ));
-        let cond = self.smc_cond(site, &site.variants[0], 0, mem);
-        self.line(format!("if {cond} {{"));
-        for i in orig {
-            emit(self, i);
-        }
-        for bytes in &site.variants[1..] {
-            let Some(instrs) = self.smc_variant(site, bytes, &orig[0]) else {
-                continue;
-            };
-            let cond = self.smc_cond(site, bytes, 0, mem);
-            self.line(format!("}} else if {cond} {{"));
-            *self.smc_overlay.borrow_mut() = Some((site.start, bytes.clone()));
-            for i in &instrs {
-                emit(self, i);
-            }
-            *self.smc_overlay.borrow_mut() = None;
-        }
-        self.line("} else {");
-        self.line(fallback);
-        self.line("}");
-    }
-
-    /// The check before an instruction at `ip` inside `site` whose variants aren't translated
-    /// here: the original bytes from `ip` on, `fallback` otherwise.
-    pub(super) fn gen_smc_check(&mut self, site: &SmcSite, ip: u32, fallback: &str, mem: &str) {
-        let cond = self.smc_cond(site, &site.variants[0], (ip - site.start) as usize, mem);
-        self.line(format!(
-            "// smc: {:x}..{:x} rewritten at run time (checked only)",
-            site.start, site.end
-        ));
-        self.line(format!("if !({cond}) {{ {fallback} }}"));
-    }
-
-    /// The condition that the guest holds `site`'s original bytes from `ip` on.
-    pub(super) fn smc_check_cond(&self, site: &SmcSite, ip: u32, mem: &str) -> String {
-        self.smc_cond(site, &site.variants[0], (ip - site.start) as usize, mem)
-    }
-
-    /// For a site that is exactly the branch at `ip`: each variant that only retargets it
-    /// (crate::smc_branch_retarget), as (the condition that the guest holds it, its target).
-    pub(super) fn smc_retargets(&self, site: &SmcSite, ip: u32, mem: &str) -> Vec<(String, u32)> {
-        if site.start != ip {
-            return Vec::new();
-        }
-        let bits = self.module.bitness();
-        site.variants[1..]
-            .iter()
-            .filter_map(|b| {
-                let t = crate::smc_branch_retarget(&site.variants[0], b, ip, bits)?;
-                Some((self.smc_cond(site, b, 0, mem), t))
-            })
-            .collect()
-    }
-
-    /// The interpreter's reason for a site whose bytes match no translation.
-    pub(super) fn smc_what(site: &SmcSite) -> String {
-        format!(
-            "smc: instruction bytes at {:x}..{:x} rewritten to ones tc didn't translate",
-            site.start, site.end
-        )
     }
 }

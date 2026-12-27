@@ -21,7 +21,7 @@ use iced_x86::{Decoder, DecoderOptions, Mnemonic};
 use runtime::SegOfs;
 
 use super::coverage::{self, Mode};
-use super::tcir::{self, Selection};
+use super::tcir;
 use super::{CodeGen, Target};
 use crate::{Block, BlockType, DOSModule, IP, Instr, Module, State, WindowsModule};
 
@@ -131,14 +131,12 @@ fn rich_win32_state() -> State {
 
 fn generate_win(
     state: &State,
-    sel: Option<&Selection>,
     mode: Mode,
     tag: &str,
 ) -> (String, Option<String>, HashMap<String, String>) {
     let dir = temp_dir(tag);
     let mut cg = CodeGen::new(state, false, true, false);
     cg.set_coverage_mode(mode);
-    cg.ir_select = sel;
     cg.gen_file(dir.to_str().unwrap()).unwrap();
     let rust_src = cg.buf.clone();
     let map = std::fs::read_to_string(dir.join("coverage.map")).ok();
@@ -155,23 +153,12 @@ fn generate_win(
 }
 
 #[test]
-fn coverage_map_byte_identical_to_rust_mode() {
+fn coverage_map_and_ir_symbols() {
     let state = rich_win32_state();
-    let all = Selection {
-        all: true,
-        ..Default::default()
-    };
 
     for mode in [Mode::Flags, Mode::Counts] {
-        let (rust_off, map_off, _) = generate_win(&state, None, mode, "rust");
-        let (rust_ir, map_ir, ir_files) = generate_win(&state, Some(&all), mode, "ir");
-
-        let map_off = map_off.expect("Rust mode must write coverage.map");
+        let (rust_ir, map_ir, ir_files) = generate_win(&state, mode, "ir");
         let map_ir = map_ir.expect("IR mode must write coverage.map");
-        assert_eq!(
-            map_ir, map_off,
-            "coverage.map mismatch between IR mode and Rust mode ({mode:?})"
-        );
 
         // Verify all expected tags and blocks appear in coverage.map.
         assert!(
@@ -187,7 +174,7 @@ fn coverage_map_byte_identical_to_rust_mode() {
         assert!(map_ir.contains("B 0x401004 0x401000"), "{map_ir}");
         assert!(map_ir.contains("B 0x401008 0x401000"), "{map_ir}");
 
-        // Verify functions were actually lowered to IR, not bailed out to Rust mode.
+        // Verify functions were actually lowered to IR.
         let lowered = ir_files
             .get("lowered.txt")
             .expect("IR mode must emit ir/lowered.txt");
@@ -213,16 +200,14 @@ fn coverage_map_byte_identical_to_rust_mode() {
         let hash = u64::from_str_radix(hash_hex.trim_start_matches("0x"), 16).unwrap();
         let sym = coverage::symbol(hash);
 
-        for (label, src) in [("rust", &rust_off), ("ir", &rust_ir)] {
-            assert!(
-                src.contains("cov_register();"),
-                "{label}: missing cov_register()"
-            );
-            assert!(
-                src.contains(&format!("#[unsafe(export_name = \"{sym}\")]")),
-                "{label}: missing export_name {sym}"
-            );
-        }
+        assert!(
+            rust_ir.contains("cov_register();"),
+            "missing cov_register()"
+        );
+        assert!(
+            rust_ir.contains(&format!("#[unsafe(export_name = \"{sym}\")]")),
+            "missing export_name {sym}"
+        );
 
         // Check portable, x86_64, and aarch64 IR files all reference @{sym}.
         let mut saw_ll = 0;
@@ -275,11 +260,7 @@ fn coverage_map_byte_identical_to_rust_mode() {
 #[test]
 fn coverage_off_emits_zero_coverage_ir() {
     let state = rich_win32_state();
-    let all = Selection {
-        all: true,
-        ..Default::default()
-    };
-    let (rust_src, map, ir_files) = generate_win(&state, Some(&all), Mode::Off, "off");
+    let (rust_src, map, ir_files) = generate_win(&state, Mode::Off, "off");
     assert!(map.is_none(), "Mode::Off must not write coverage.map");
     assert!(
         !rust_src.contains("cov_register"),
@@ -297,13 +278,9 @@ fn coverage_off_emits_zero_coverage_ir() {
 #[test]
 fn coverage_wasm_target_emits_valid_ir_and_zero_overhead_when_off() {
     let state = rich_win32_state();
-    let all = Selection {
-        all: true,
-        ..Default::default()
-    };
     let mut cg_off = CodeGen::new(&state, false, true, false);
     cg_off.set_coverage_mode(Mode::Off);
-    let part = cg_off.partition(Some(&all), Some(Target::Wasm), false, None);
+    let part = cg_off.partition(true, Some(Target::Wasm), None);
     let f = &part.funcs[0];
     let r_off = cg_off.try_ir(f, &part, &state.blocks).unwrap();
     let resolve = |_: u32| None;
@@ -400,17 +377,13 @@ fn coverage_flat_dos_matches_rust_mode() {
             .blocks
             .insert(addr, decode_block(32, addr, bytes, None));
     }
-    let all = Selection {
-        all: true,
-        ..Default::default()
-    };
     for mode in [Mode::Flags, Mode::Counts] {
-        let (_, map_rust, _) = generate_win(&state, None, mode, "dos-rust");
-        let (rust_ir, map_ir, ir_files) = generate_win(&state, Some(&all), mode, "dos-ir");
-        assert_eq!(
-            map_ir, map_rust,
-            "flat DOS coverage.map mismatch ({mode:?})"
-        );
+        let (rust_ir, map_ir, ir_files) = generate_win(&state, mode, "dos-ir");
+        let map_ir = map_ir.expect("flat DOS must write coverage.map");
+        assert!(map_ir.contains("B 0x1000 0x1000"), "{map_ir}");
+        assert!(map_ir.contains("B 0x1009 0x1000"), "{map_ir}");
+        assert!(map_ir.contains("B 0x100c 0x1000"), "{map_ir}");
+        assert!(map_ir.contains("B 0x1010 0x1000"), "{map_ir}");
         let lowered = ir_files.get("lowered.txt").expect("lowered.txt");
         assert!(
             lowered.contains("1000 "),
@@ -470,15 +443,10 @@ fn coverage_real_mode_dos_emits_map_and_ir() {
     }
     state.detect_smc();
 
-    let all = Selection {
-        all: true,
-        ..Default::default()
-    };
     for mode in [Mode::Flags, Mode::Counts] {
         let dir = temp_dir("real-ir");
         let mut cg = CodeGen::new(&state, false, false, false);
         cg.set_coverage_mode(mode);
-        cg.ir_select = Some(&all);
         cg.gen_file(dir.to_str().unwrap()).unwrap();
         let map = std::fs::read_to_string(dir.join("coverage.map"))
             .expect("real-mode IR must write coverage.map");
@@ -532,17 +500,12 @@ fn coverage_long_mode_matches_rust_mode() {
             .blocks
             .insert(addr, decode_block(64, addr, bytes, None));
     }
-    let all = Selection {
-        all: true,
-        ..Default::default()
-    };
     for mode in [Mode::Flags, Mode::Counts] {
-        let (_, map_rust, _) = generate_win(&state, None, mode, "long-rust");
-        let (rust_ir, map_ir, ir_files) = generate_win(&state, Some(&all), mode, "long-ir");
-        assert_eq!(
-            map_ir, map_rust,
-            "64-bit coverage.map mismatch between IR and Rust mode ({mode:?})"
-        );
+        let (rust_ir, map_ir, ir_files) = generate_win(&state, mode, "long-ir");
+        let map_ir = map_ir.expect("64-bit must write coverage.map");
+        assert!(map_ir.contains("B 0x1000 0x1000"), "{map_ir}");
+        assert!(map_ir.contains("B 0x1004 0x1000"), "{map_ir}");
+        assert!(map_ir.contains("B 0x1010 0x1000"), "{map_ir}");
         let lowered = ir_files.get("lowered.txt").expect("64-bit lowered.txt");
         assert!(
             lowered.contains("1000 "),

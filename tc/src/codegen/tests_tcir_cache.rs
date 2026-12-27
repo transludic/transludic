@@ -1075,27 +1075,28 @@ fn static_callback_shim_compares_the_target() {
     let init = [0x68, 0, 0x10, 0, 0, 0x6a, 0, 0xe8, 0xf4, 0x1f, 0, 0, 0xc3];
     let setter = [0x8b, 0x4c, 0x24, 8, 0x89, 0x48, 4, 0xc3];
     let caller = [0xa1, 0, 0x90, 0, 0, 0xff, 0x50, 4, 0xc3];
-    let part = super::func::Partition {
-        jump_targets: Default::default(),
-        incomplete_jumps: Default::default(),
-        trimmed_jump_targets: Default::default(),
-        funcs: Vec::new(),
-        owner: [0x1000, 0x2000, 0x4000, 0x5000]
-            .into_iter()
-            .map(|pc| (pc, pc))
-            .collect(),
-        emitted_blocks: 0,
-        split: Default::default(),
-    };
     let d = std::env::temp_dir().join(format!("tc-ir-static-callback-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     let (state, _) = super::tests_tcdos::instrs32(&[]);
-    for cold in [false, true] {
+    for missing in [false, true] {
+        let mut owner: std::collections::BTreeMap<u32, u32> = [0x1000, 0x2000, 0x4000, 0x5000]
+            .into_iter()
+            .map(|pc| (pc, pc))
+            .collect();
+        if missing {
+            owner.remove(&0x1000);
+        }
+        let part = super::func::Partition {
+            jump_targets: Default::default(),
+            incomplete_jumps: Default::default(),
+            trimmed_jump_targets: Default::default(),
+            funcs: Vec::new(),
+            owner,
+            emitted_blocks: 0,
+            split: Default::default(),
+        };
         let mut cg = super::CodeGen::new(&state, false, false, false);
         cg.call_guards.clear();
-        if cold {
-            cg.cold.insert(0x1000);
-        }
         let mut ir = super::tcir::Ir::default();
         ir.regions = vec![
             a(),
@@ -1105,11 +1106,14 @@ fn static_callback_shim_compares_the_target() {
         ];
         cg.finish_ir(d.to_str().unwrap(), &ir, &part, None).unwrap();
         let text = std::fs::read_to_string(d.join("ir/t_5000.ll")).unwrap();
-        assert_eq!(text.contains("call i32 @tcig_1000(ptr %st, i32 %"), !cold);
-        assert_eq!(text.contains("call i32 @tcir_dispatch("), cold);
+        assert_eq!(
+            text.contains("call i32 @tcig_1000(ptr %st, i32 %"),
+            !missing
+        );
+        assert_eq!(text.contains("call i32 @tcir_dispatch("), missing);
         let shim = cg.buf.lines().find(|l| l.contains("fn tcig_1000("));
-        assert_eq!(shim.is_some(), !cold);
-        if !cold {
+        assert_eq!(shim.is_some(), !missing);
+        if !missing {
             let at = cg.buf.find("fn tcig_1000(").unwrap();
             let body = &cg.buf[at..];
             let compare =

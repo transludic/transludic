@@ -9,19 +9,18 @@ fn only_valid_predictions_are_called_by_their_bodies() {
     // call eax / add eax, 1 / ret
     let caller = |pc| region(pc, &[0xff, 0xd0, 0x83, 0xc0, 1, 0xc3]);
     // Site -> what the profile says was called there -> what may be called directly.
-    let sites: [(u32, &[u32], &[u32]); 9] = [
+    let sites: [(u32, &[u32], &[u32]); 8] = [
         (0x4000, &[0x1000], &[0x1000]),
         (0x4100, &[0x1000, 0x3000], &[0x1000, 0x3000]),
         (0x4200, &[0x1002], &[]),               // the middle of a function
-        (0x4300, &[0x1200], &[]),               // left out as cold
         (0x4400, &[0x1800], &[]),               // no code there: another build's profile
-        (0x4500, &[0x1600], &[]),               // rewritten as it runs: stayed in Rust mode
-        (0x4600, &[0x1000, 0x1200], &[0x1000]), // one of the two
+        (0x4500, &[0x1600], &[]),               // unlowered (interpreter fallback)
+        (0x4600, &[0x1000, 0x1600], &[0x1000]), // one of the two
         (0x4700, &[], &[]),                     // not in the profile
         (0x4800, &[0x3000], &[0x1000]),         // call 1000: its own target
     ];
-    let mut regions = vec![a(), c(), region(0x1200, &[0x40, 0xc3])];
-    regions.extend(sites[..8].iter().map(|s| caller(s.0)));
+    let mut regions = vec![a(), c()];
+    regions.extend(sites[..7].iter().map(|s| caller(s.0)));
     // From 0x4805: 0x1000 - 0x4805 = -0x3805.
     regions.push(region(0x4800, &[0xe8, 0xfb, 0xc7, 0xff, 0xff, 0xc3]));
     let mut owner: std::collections::BTreeMap<u32, u32> =
@@ -46,7 +45,6 @@ fn only_valid_predictions_are_called_by_their_bodies() {
         // A site where no code is.
         .chain([(0x9200, vec![0x1000])])
         .collect();
-    cg.cold.insert(0x1200);
     let mut ir = crate::codegen::tcir::Ir::default();
     ir.regions = regions;
     cg.finish_ir(d.to_str().unwrap(), &ir, &part, None).unwrap();

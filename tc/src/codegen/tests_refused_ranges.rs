@@ -8,7 +8,6 @@ use super::tests_tcexec_refused_cases::{Body, case};
 use super::*;
 use crate::BlockType;
 use crate::codegen::Steps;
-use crate::codegen::func::Partition;
 use iced_x86::code_asm::*;
 use iced_x86::{FlowControl, IcedError, Mnemonic};
 use std::collections::HashSet;
@@ -702,12 +701,12 @@ fn child() {
         .collect();
     // Those whose table is known to have no other entries. A jump without targets is dispatched,
     // wherever it goes.
-    let whole = |s: &State, rust: fn(&Partition) -> HashSet<u32>| -> HashSet<u32> {
+    let whole = |s: &State| -> HashSet<u32> {
         let (mut part, kept) = kept_of(s, None);
-        let (steps, rust) = (s.ir_steps.as_ref(), rust(&part));
+        let steps = s.ir_steps.as_ref();
         let wasm = kept.for_wasm(&part, &s.blocks);
         let (module, mem) = (&s.module, &s.mem);
-        let calls = kept.recheck_tables(module, mem, steps, &s.blocks, &wasm, &rust, &mut part);
+        let calls = kept.recheck_tables(module, mem, steps, &s.blocks, &wasm, &mut part);
         (sites.iter())
             .filter(|&(at, &call)| match call {
                 true => calls.contains(at),
@@ -716,9 +715,7 @@ fn child() {
             .map(|(&at, _)| at)
             .collect()
     };
-    let known = whole(&s, |_| HashSet::new());
-    // Functions in Rust mode, enterable at every block.
-    let rust = whole(&s, |part| part.funcs.iter().map(|f| f.entry).collect());
+    let known = whole(&s);
     for (k, c) in p.cases.iter().enumerate() {
         let end = p.at.get(k + 1).map_or(u32::MAX, |a| a[0]);
         let own = || sites.range(p.at[k][0]..end);
@@ -732,18 +729,6 @@ fn child() {
             .collect();
         if got != want[k] {
             bad.push(format!("{}: {got}, not {}", c.name, want[k]));
-        }
-        let got = own().any(|(at, _)| rust.contains(at));
-        // Only where the mask is in the jump's own block. In the last one the missed case leads to
-        // code tc doesn't know.
-        let same_block = [
-            "mask_in_the_same_block",
-            "bounded_after_a_divide",
-            "entered_from_outside",
-            "missed_case_behind_a_mask",
-        ];
-        if got != same_block.contains(&c.name) {
-            bad.push(format!("{}: {got} in Rust mode", c.name));
         }
     }
 
@@ -771,7 +756,7 @@ fn child() {
         m.writable.push(i.ip32()..i.ip32() + 1);
     }
     let left: HashSet<u32> = known.difference(&hit).copied().collect();
-    if hit.len() != 3 || whole(&s, |_| HashSet::new()) != left {
+    if hit.len() != 3 || whole(&s) != left {
         bad.push("rewritten".into());
     }
     if let Module::Windows(m) = &mut s.module {

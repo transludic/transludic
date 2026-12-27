@@ -675,7 +675,7 @@ impl Context {
         if self.find_block(pc).is_some() {
             return pc;
         }
-        if pc != 0 && cfg!(feature = "interp") {
+        if pc != 0 {
             return crate::tcir_real::miss_linear(self, pc);
         }
         self.dump();
@@ -696,11 +696,7 @@ impl Context {
         {
             return cont;
         }
-        if addr != 0
-            && self.find_block(addr).is_none()
-            && self.find_func(addr).is_none()
-            && cfg!(feature = "interp")
-        {
+        if addr != 0 && self.find_block(addr).is_none() && self.find_func(addr).is_none() {
             addr = crate::tcir_real::miss_linear(self, addr);
         }
         self.indirect_miss(addr, move || format!("{addr:#x}"))

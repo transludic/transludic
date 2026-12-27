@@ -12,10 +12,6 @@ mod flags;
 mod fpu;
 mod fpu_pc;
 mod hooks;
-#[cfg(feature = "interp")]
-mod interp;
-#[cfg(not(feature = "interp"))]
-#[path = "interp_off.rs"]
 mod interp;
 mod ir_mode;
 /// Executed guest instructions by how they ran (TC_IR_COUNT builds, THESEUS_IRCOUNT).
@@ -44,11 +40,6 @@ mod tests_fpu_native;
 #[cfg(test)]
 mod tests_seg_bases;
 pub mod vga_planar;
-// Used by the interpreter and tcir; unused only in a build with neither.
-#[cfg_attr(
-    all(not(feature = "interp"), feature = "null_page_check"),
-    allow(dead_code)
-)]
 mod x87_fns;
 pub use callprof::{CallKind, call_profile};
 pub use coverage::{
@@ -59,11 +50,9 @@ pub use hooks::{
     EntryHook, Lifted, entry_hook, lifted, register_lifted, run_lifted, run_translated,
     set_entry_hook, set_lift_enabled,
 };
-/// The interpreter fallback (feature `interp`; without it these do nothing): configuration and
-/// reports, set by the platform layer.
+/// The interpreter fallback: configuration and reports, set by the platform layer.
 pub mod interp_api {
-    /// The block hook (JIT spike): only with the interpreter.
-    #[cfg(feature = "interp")]
+    /// The block hook (JIT spike).
     pub use crate::interp::{
         BlockExit, BlockHookFn, Flow, Predecoded, accepts, back_edges, dropped, dropped_entries,
         edges_to_spin, entry_hooked, resume, resumed, set_block_hook, step_instr, translated_at,
@@ -76,7 +65,6 @@ pub mod interp_api {
     };
     /// The forms tc IR may leave to a one-instruction interpreter step, and the state words
     /// each reads and writes (interp/steppable.rs).
-    #[cfg(feature = "interp")]
     pub use crate::interp::{FLAGS_WORD, StepWords, can_step, step_words};
 }
 pub use codemap::{CodeMap, CodeTable, IrBodies};

@@ -130,13 +130,13 @@ fn first_read() {
 }
 
 /// Whether the bumps move the epoch yet (tests).
-#[cfg(all(test, feature = "interp"))]
+#[cfg(test)]
 pub(crate) fn read() -> bool {
     READ.load(Relaxed)
 }
 
 /// The count itself, without turning the bumps on (tests).
-#[cfg(all(test, feature = "interp"))]
+#[cfg(test)]
 pub(crate) fn raw() -> u64 {
     EPOCH.load(Acquire)
 }

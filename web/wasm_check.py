@@ -14,11 +14,10 @@ things can then go wrong that neither tool stops on, and that an x86-64 build ne
   the page's browsers have (ALLOWED), so a feature only the IR objects use (relaxed SIMD,
   exception handling) is found at the build and not as a module Safari refuses.
 
-Usage: python3 web/wasm_check.py <linked.wasm> [--features-of <other.wasm>]
+Usage: python3 web/wasm_check.py <linked.wasm>
 
-build-wasm.sh runs it on the module cargo links (before wasm-bindgen), for IR-mode builds only.
---features-of: the features must also equal the other module's (the same program built in Rust
-mode). Prints one line. Exit status 0: nothing found; 1: a finding; 2: not a module it can read.
+build-wasm.sh runs it on the module cargo links (before wasm-bindgen). Prints one line.
+Exit status 0: nothing found; 1: a finding; 2: not a module it can read.
 """
 import sys
 
@@ -104,14 +103,6 @@ def read(path):
 
 
 def main(args):
-    other = None
-    if "--features-of" in args:
-        k = args.index("--features-of")
-        if k + 1 >= len(args):
-            print(__doc__, file=sys.stderr)
-            return 2
-        other = args[k + 1]
-        args = args[:k] + args[k + 2:]
     if len(args) != 1:
         print(__doc__, file=sys.stderr)
         return 2
@@ -121,13 +112,6 @@ def main(args):
     except (OSError, ValueError, IndexError) as e:
         print(f"wasm_check: {path}: {e}", file=sys.stderr)
         return 2
-    want = None
-    if other is not None:
-        try:
-            want = read(other)[1]
-        except (OSError, ValueError, IndexError) as e:
-            print(f"wasm_check: {other}: {e}", file=sys.stderr)
-            return 2
     bad = []
     if functions == 0:
         bad.append("no function names: a stripped module can't be checked for mismatched signatures")
@@ -143,10 +127,6 @@ def main(args):
             bad.append("features outside the allowed list (to allow one, add it to ALLOWED in "
                        "web/wasm_check.py, once every browser the page supports has it): "
                        + " ".join(extra))
-        if other is not None and want is None:
-            bad.append(f"{other} has no target_features section")
-        elif want is not None and features != want:
-            bad.append(f"features differ from {other}'s: more {sorted(features - want)}, fewer {sorted(want - features)}")
     listed = " ".join(sorted(features)) if features else "none"
     print(f"wasm_check: {path}: {functions} named functions, {len(mismatches)} mismatched signatures, "
           f"features {listed}: {'FAILED: ' + '; '.join(bad) if bad else 'ok'}")

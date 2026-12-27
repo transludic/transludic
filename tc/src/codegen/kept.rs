@@ -248,9 +248,8 @@ impl Kept {
 
     /// Marks a jump through a table incomplete when dispatch enters a block between it and what
     /// bounds its index (gather/ranges.rs): a block of this list or of `wasm`, the one for wasm; or
-    /// any block of a function that is in `rust`, those with a body in Rust mode, enterable at each,
-    /// or that the program may rewrite, as a rewritten branch leads anywhere in it. Returns the
-    /// calls through a table whose entries are all known, by the same rule.
+    /// any block of a function that the program may rewrite, as a rewritten branch leads anywhere
+    /// in it. Returns the calls through a table whose entries are all known, by the same rule.
     pub fn recheck_tables(
         &self,
         module: &Module,
@@ -258,7 +257,6 @@ impl Kept {
         steps: Option<&Steps>,
         blocks: &HashMap<u32, Block>,
         wasm: &Kept,
-        rust: &HashSet<u32>,
         part: &mut Partition,
     ) -> HashSet<u32> {
         let mut calls = HashSet::new();
@@ -270,7 +268,7 @@ impl Kept {
             code.iter().any(|i| ranges::rewritten(module, &i.iced))
         };
         let any = part.funcs.iter();
-        let any = any.filter(|f| rust.contains(&f.entry) || f.blocks.iter().any(rewritten));
+        let any = any.filter(|f| f.blocks.iter().any(rewritten));
         let any = any.flat_map(|f| &f.blocks);
         let entries = (self.why.keys().chain(wasm.why.keys()).chain(any)).copied();
         let code = blocks.iter().map(|(&at, b)| (at, b));
@@ -529,6 +527,7 @@ impl Kept {
     }
 
     /// Why `pc` is kept (START, RETURN, ...): 0 for a block that isn't.
+    #[cfg(test)]
     pub fn why(&self, pc: u32) -> u8 {
         self.why.get(&pc).copied().unwrap_or(0)
     }

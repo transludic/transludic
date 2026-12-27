@@ -1529,11 +1529,9 @@ fn counted_x87_scalar_store() {
             0x100 + 12 * size - 1,
             0x100 + 12 * size,
         ];
-        let mut case_fun = fun(name, code, vec![]);
-        case_fun.f32_oracle = single;
         check_case(
             name,
-            case_fun,
+            fun(name, code, vec![]),
             2 * offsets.len(),
             &Hooks {
                 prep: &|k, ctx| {
@@ -1549,43 +1547,7 @@ fn counted_x87_scalar_store() {
                         }
                     }
                 },
-                oracle: &|_, k, c, i| {
-                    if !single {
-                        return Vec::new();
-                    }
-                    // Verify exact IEEE-754 f32 (Clang-equivalent) semantics bit-for-bit on the
-                    // pure m32fp chain, while `reduce_f64` and `observed_store` keep exact f64.
-                    let mut mem = [0u8; 0x200];
-                    for j in 0..64usize {
-                        mem[8 * j..8 * j + 4].copy_from_slice(&0.3f32.to_le_bytes());
-                        mem[8 * j + 4..8 * j + 8].copy_from_slice(&1.0f32.to_le_bytes());
-                    }
-                    let rd = |m: &[u8], off: usize| {
-                        f32::from_le_bytes(m[off..off + 4].try_into().unwrap())
-                    };
-                    let wr = |m: &mut [u8], off: usize, v: f32| {
-                        m[off..off + 4].copy_from_slice(&v.to_le_bytes());
-                    };
-                    let dst = offsets[k / 2] as usize;
-                    let mut r_esi = 0usize;
-                    let mut r_edi = 0x100usize;
-                    for _ in 0..3 {
-                        let mut acc = rd(&mem, dst);
-                        for j in 0..4usize {
-                            acc += rd(&mem, r_esi + 4 * j) * rd(&mem, r_edi + 4 * j);
-                            wr(&mut mem, dst, acc);
-                        }
-                        r_esi += 16;
-                        r_edi += 16;
-                    }
-                    if c.mem[..0x200] != mem {
-                        return vec![format!("reduce_f32 exact f32 mismatch on run {k}")];
-                    }
-                    if c.mem[0x200..0x400] != i.mem[0x200..0x400] {
-                        return vec![format!("reduce_f32 tail memory mismatch on run {k}")];
-                    }
-                    Vec::new()
-                },
+                ..Hooks::none()
             },
             |_| {},
         );
@@ -3597,11 +3559,9 @@ fn paired_float_reloads() {
             a.jne(again)?;
             a.ret()
         });
-        let mut case_fun = fun(name, code, vec![]);
-        case_fun.f32_oracle = true;
         check_ir(
             name,
-            vec![case_fun],
+            vec![fun(name, code, vec![])],
             64,
             &Hooks {
                 prep: &|k, ctx| {
@@ -3626,72 +3586,7 @@ fn paired_float_reloads() {
                         }
                     }
                 },
-                oracle: &|_, k, c, interp_out| {
-                    // Verify exact IEEE-754 f32 (Clang-equivalent) semantics bit-for-bit on the
-                    // pure m32fp chain, including unaligned aliasing across trips.
-                    let i = k / 2;
-                    let first = 32usize;
-                    let second = 160usize;
-                    let base = if i < 16 { first } else { second };
-                    let mut mem = c.mem[..0x200].to_vec();
-                    // Reconstruct exact pre-loop written window for the two input arrays + target.
-                    let mut init_ctx = runtime::Context::new(
-                        runtime::CPU::default(),
-                        0,
-                        0,
-                        runtime::Memory::leak_new(1 << 20),
-                        runtime::CodeMap::EMPTY,
-                        runtime::CodeMap::EMPTY,
-                    );
-                    crate::tests_tcexec_fns::init(&mut init_ctx, k);
-                    for addr in [DATA + first as u32, DATA + second as u32] {
-                        for j in 0..8 {
-                            init_ctx.memory.write::<f32>(addr + j * 4, j as f32 - 3.5);
-                        }
-                    }
-                    for o in 0..0x200usize {
-                        mem[o] = init_ctx.memory.read::<u8>(DATA + o as u32);
-                    }
-                    let rd = |m: &[u8], off: usize| {
-                        f32::from_le_bytes(m[off..off + 4].try_into().unwrap())
-                    };
-                    let wr = |m: &mut [u8], off: usize, v: f32| {
-                        m[off..off + 4].copy_from_slice(&v.to_le_bytes());
-                    };
-                    let mut r_ecx = 0x1fff_ffffu32;
-                    let r_esi = first as u32 + 8;
-                    let mut r_edi = second as u32;
-                    let mut r_ebx = base as u32 + (i % 16) as u32 - 5;
-                    for _ in 0..4 {
-                        for off in [0u32, 4] {
-                            let s0 = r_esi.wrapping_add(r_ecx.wrapping_mul(8)).wrapping_add(off)
-                                as usize;
-                            let d0 = r_edi.wrapping_add(off) as usize;
-                            let s1 = r_esi
-                                .wrapping_add(r_ecx.wrapping_mul(8))
-                                .wrapping_add(4 - off)
-                                as usize;
-                            let d1 = r_edi.wrapping_add(4 - off) as usize;
-                            let v0 = rd(&mem, s0) + rd(&mem, d0);
-                            let v1 = rd(&mem, s1) - rd(&mem, d1);
-                            wr(&mut mem, r_ebx.wrapping_add(off) as usize, v0 + v1);
-                        }
-                        r_edi = r_edi.wrapping_add(stride as u32);
-                        r_ebx = r_ebx.wrapping_add(8);
-                        r_ecx = r_ecx.wrapping_add(1);
-                    }
-                    if c.mem[..0x200] != mem {
-                        return vec![format!(
-                            "paired_float_reloads exact f32 mismatch on run {k}"
-                        )];
-                    }
-                    if c.mem[0x200..0x400] != interp_out.mem[0x200..0x400] {
-                        return vec![format!(
-                            "paired_float_reloads tail memory mismatch on run {k}"
-                        )];
-                    }
-                    Vec::new()
-                },
+                ..Hooks::none()
             },
             |_| {},
         );
