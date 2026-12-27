@@ -2,17 +2,17 @@
 //! written by its own flush (tests_view_set_back.rs), whatever other threads do meanwhile.
 
 use super::file::{IoWaiting, TEST_WAIT_IO_HOOK, set_on_host_io};
-use crate::test_util::{context, in_own_process_with_env, push_call};
+use crate::test_util::{
+    THREADS_LIMIT as LIMIT, Watchdog, context, guest_thread, in_own_process_with_env, push_call,
+};
 use runtime::{Context, Memory};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::sync::mpsc;
+use std::time::Duration;
 
 const STACK: u32 = 0x2_0000;
 const PATH: u32 = 0x5_0000;
 const LEN: u32 = 512;
-const LIMIT: Duration = Duration::from_secs(30);
 
 fn call(ctx: &mut Context, f: fn(&mut Context) -> runtime::Cont, args: &[u32]) -> u32 {
     let stack = STACK + ctx.thread_id * 0x1000;
@@ -28,46 +28,6 @@ fn thread_context(mem: Memory<'static>, id: u32) -> Context {
     ctx.memory = mem;
     ctx.thread_id = id;
     ctx
-}
-
-/// A thread of the program: it has its turn, or in parallel mode runs without the global lock.
-fn guest_thread(body: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
-    let ticket = crate::gil::thread_created();
-    std::thread::spawn(move || {
-        if crate::gil::parallel() {
-            body();
-            crate::gil::thread_failed(ticket);
-        } else {
-            crate::gil::thread_body(ticket, body);
-        }
-    })
-}
-
-/// Ends the process if it isn't done in time: the threads of a deadlock never come back.
-struct Watchdog(Arc<AtomicBool>);
-
-impl Watchdog {
-    fn new(what: &'static str) -> Self {
-        let done = Arc::new(AtomicBool::new(false));
-        let watched = done.clone();
-        std::thread::spawn(move || {
-            let end = Instant::now() + LIMIT;
-            while !watched.load(Ordering::SeqCst) {
-                if Instant::now() > end {
-                    eprintln!("{what}: not done after {LIMIT:?}, a deadlock");
-                    std::process::exit(101);
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
-        Watchdog(done)
-    }
-}
-
-impl Drop for Watchdog {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
 }
 
 /// A file of `LEN` zero bytes, open for reading and writing: the memory, its host path, its handle.

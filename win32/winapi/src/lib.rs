@@ -1266,6 +1266,56 @@ pub mod test_util {
         assert!(start.elapsed() < std::time::Duration::from_secs(100));
     }
 
+    /// How long a test's threads wait for each other before it has failed.
+    #[cfg(test)]
+    pub(crate) const THREADS_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// A thread of the program: it has its turn, or in parallel mode runs without the global lock.
+    #[cfg(test)]
+    pub(crate) fn guest_thread(
+        body: impl FnOnce() + Send + 'static,
+    ) -> std::thread::JoinHandle<()> {
+        let ticket = crate::gil::thread_created();
+        std::thread::spawn(move || {
+            if crate::gil::parallel() {
+                body();
+                crate::gil::thread_failed(ticket);
+            } else {
+                crate::gil::thread_body(ticket, body);
+            }
+        })
+    }
+
+    /// Ends the process if it isn't dropped in time: the threads of a deadlock never come back.
+    #[cfg(test)]
+    pub(crate) struct Watchdog(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    #[cfg(test)]
+    impl Watchdog {
+        pub(crate) fn new(what: &'static str) -> Self {
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let watched = done.clone();
+            std::thread::spawn(move || {
+                let end = std::time::Instant::now() + THREADS_LIMIT;
+                while !watched.load(std::sync::atomic::Ordering::SeqCst) {
+                    if std::time::Instant::now() > end {
+                        eprintln!("{what}: not done after {THREADS_LIMIT:?}, a deadlock");
+                        std::process::exit(101);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+            Watchdog(done)
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for Watchdog {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Push a stdcall/cdecl call's arguments (in order) and the return address, as a caller
     /// would before jumping to the builtin.
     pub fn push_call(ctx: &mut Context, args: &[u32]) {

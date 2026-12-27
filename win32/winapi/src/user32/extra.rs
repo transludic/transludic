@@ -70,40 +70,25 @@ pub fn SetParent(ctx: &mut Context, hWndChild: HWND, hWndNewParent: HWND) -> HWN
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return HWND::null();
     }
-    if !super::wnd::is_window(child) || super::wnd::is_destroying(child) {
-        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        return HWND::null();
-    }
-    // (Wine: server/window.c set_parent_window: "make sure parent is not a child of window",
-    // every parent up to the desktop, whatever their styles; the window itself among them.)
-    let mut up = parent;
-    for _ in 0..0x1_0000 {
-        if up == child {
-            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
-            return HWND::null();
+    // (Another thread may destroy or move either window meanwhile: they are looked at again and
+    // linked under one lock.)
+    let linked = {
+        let mut st = super::lock();
+        if !super::wnd::is_live_window_in(&st, child)
+            || (parent != super::DESKTOP_HWND && !super::wnd::is_live_window_in(&st, parent))
+        {
+            Err(ERROR_INVALID_WINDOW_HANDLE)
+        } else {
+            super::wnd::link_parent(&mut st, child, parent).ok_or(ERROR_INVALID_PARAMETER)
         }
-        match super::wnd::with_window(HWND::from_raw(up), |w| w.parent) {
-            Some(p) if p != 0 => up = p,
-            _ => break,
+    };
+    match linked {
+        Ok(old) => HWND::from_raw(old),
+        Err(error) => {
+            crate::kernel32::set_last_error(error);
+            HWND::null()
         }
     }
-    let old = super::lock()
-        .windows
-        .windows
-        .get_mut(&child)
-        .map(|w| {
-            // (0 stands for the desktop: a top-level window.)
-            let new = match parent {
-                super::DESKTOP_HWND => 0,
-                p => p,
-            };
-            match std::mem::replace(&mut w.parent, new) {
-                0 => super::DESKTOP_HWND,
-                p => p,
-            }
-        })
-        .unwrap_or(0);
-    HWND::from_raw(old)
 }
 
 /// Wine: dlls/user32/win.c enum_windows over NtUserBuildHwndList: `proc(hwnd, lParam)` for

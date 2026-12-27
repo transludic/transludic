@@ -1627,10 +1627,11 @@ pub fn CheckRadioButton(
     let children: Vec<(u32, i32)> = {
         let st = super::lock();
         let mut stack = vec![dlg];
+        let mut seen = std::collections::HashSet::from([dlg]);
         let mut out = Vec::new();
         while let Some(parent) = stack.pop() {
             for (&h, w) in &st.windows.windows {
-                if w.parent == parent && h != parent {
+                if w.parent == parent && seen.insert(h) {
                     out.push((h, w.id as i32));
                     stack.push(h);
                 }

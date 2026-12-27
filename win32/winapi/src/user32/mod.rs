@@ -259,6 +259,8 @@ mod tests_set_cursor;
 #[cfg(test)]
 mod tests_set_parent;
 #[cfg(test)]
+mod tests_set_parent_races;
+#[cfg(test)]
 mod tests_show_noactivate;
 #[cfg(test)]
 mod tests_show_window_state;

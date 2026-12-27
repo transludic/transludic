@@ -1839,39 +1839,91 @@ fn get_window_long(hwnd: HWND, index: i32) -> u32 {
 /// window's owner goes through set_window_owner (server/window.c set_window_owner: an owner that
 /// names no window, or that is the window itself or one it already owns, directly or not, is
 /// refused: 0, nothing changes, and no last error, since the client makes the request with
-/// wine_server_call, not wine_server_call_err; else the previous owner). A child's goes through NtUserSetParent, which here only relinks it
-/// and, as SetParent does, takes the desktop as 0.
+/// wine_server_call, not wine_server_call_err; else the previous owner). A child's goes through NtUserSetParent, which here only relinks it:
+/// as SetParent does, it takes the desktop as 0 and refuses the window itself or one under it
+/// (ERROR_INVALID_PARAMETER).
 fn set_hwnd_parent(hwnd: HWND, value: u32) -> u32 {
-    let Some(parent) = with_window(hwnd, |w| w.parent) else {
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    let hwnd = hwnd.to_raw();
+    let mut st = lock();
+    let Some(parent) = st.windows.windows.get(&hwnd).map(|w| w.parent) else {
         return 0;
     };
     if parent != 0 {
-        let new = if value == super::DESKTOP_HWND {
+        let old = link_parent(&mut st, hwnd, value);
+        drop(st);
+        return old.unwrap_or_else(|| {
+            crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
             0
-        } else {
-            value
-        };
-        return with_window(hwnd, |w| match std::mem::replace(&mut w.parent, new) {
-            0 => super::DESKTOP_HWND,
-            p => p,
-        })
-        .unwrap_or(0);
+        });
     }
-    if value != 0 && value != super::DESKTOP_HWND && !is_window(value) {
+    if value != 0 && value != super::DESKTOP_HWND && !is_window_in(&st, value) {
         return 0;
     }
     // "make sure owner is not a successor of window"
+    let windows = &mut st.windows.windows;
     let mut ptr = value;
     for _ in 0..64 {
         if ptr == 0 {
             break;
         }
-        if ptr == hwnd.to_raw() {
+        if ptr == hwnd {
             return 0;
         }
-        ptr = with_window(HWND::from_raw(ptr), |w| w.owner).unwrap_or(0);
+        ptr = windows.get(&ptr).map_or(0, |w| w.owner);
     }
-    with_window(hwnd, |w| std::mem::replace(&mut w.owner, value)).unwrap_or(0)
+    windows
+        .get_mut(&hwnd)
+        .map_or(0, |w| std::mem::replace(&mut w.owner, value))
+}
+
+/// Run once under the lock, between link_parent's look at the new parent's ancestors and the link.
+#[cfg(test)]
+pub(super) static TEST_PARENT_CHECKED: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+/// Makes `child` a child of `parent` (0 or the desktop: top-level) and returns the old parent,
+/// the desktop for a top-level window; 0 for a child that isn't in the window table. None, and
+/// nothing changes, when `parent` is the child itself or under it. The caller holds the lock from
+/// here on: two threads that put two windows under each other can't both pass the check.
+// (Wine: server/window.c set_parent_window: "make sure parent is not a child of window", every
+// parent up to the desktop, whatever their styles.)
+pub(super) fn link_parent(st: &mut State, child: u32, parent: u32) -> Option<u32> {
+    let windows = &mut st.windows.windows;
+    let mut up = parent;
+    // (No more steps than windows: a table that has a loop already ends here.)
+    for _ in 0..=windows.len() {
+        if up == child {
+            return None;
+        }
+        match windows.get(&up) {
+            Some(w) if w.parent != 0 => up = w.parent,
+            _ => break,
+        }
+    }
+    #[cfg(test)]
+    {
+        let hook = TEST_PARENT_CHECKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    let new = if parent == super::DESKTOP_HWND {
+        0
+    } else {
+        parent
+    };
+    Some(
+        windows
+            .get_mut(&child)
+            .map_or(0, |w| match std::mem::replace(&mut w.parent, new) {
+                0 => super::DESKTOP_HWND,
+                p => p,
+            }),
+    )
 }
 
 fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
@@ -3285,8 +3337,17 @@ pub(crate) fn is_window(hwnd: u32) -> bool {
     if hwnd == 0 {
         return false;
     }
-    let st = lock();
-    st.windows.windows.contains_key(&hwnd) || legacy_host_window_in(&st) == Some(hwnd)
+    is_window_in(&lock(), hwnd)
+}
+
+/// is_window for a caller that holds the lock.
+fn is_window_in(st: &State, hwnd: u32) -> bool {
+    st.windows.windows.contains_key(&hwnd) || legacy_host_window_in(st) == Some(hwnd)
+}
+
+/// Whether `hwnd` is a window that isn't being destroyed (caller holds the lock).
+pub(super) fn is_live_window_in(st: &State, hwnd: u32) -> bool {
+    hwnd != 0 && is_window_in(st, hwnd) && !st.windows.destroying.contains(&hwnd)
 }
 
 /// Send a message to any window of the program: a `windows` one's procedure, or the legacy
