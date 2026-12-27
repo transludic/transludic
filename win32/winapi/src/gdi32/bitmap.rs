@@ -651,6 +651,7 @@ pub fn SetDIBitsToDevice(
     } else {
         None
     };
+    let bmp_dst = super::anydepth::with_table(&bmp_dst);
     if header.compression == BI_RLE4 || header.compression == BI_RLE8 {
         let src = (xSrc as i32, ySrc as i32, w as i32, h as i32);
         let at = (lpvBits.addr, lpbmi.addr);
@@ -703,17 +704,7 @@ pub fn SetDIBitsToDevice(
     if left >= right || top >= bottom {
         return 0;
     }
-    let into = if bmp_dst.bit_count == 32 && bmp_dst.palette.is_empty() {
-        DstFormat::Rgb32
-    } else if bmp_dst.bit_count == 1 && bmp_dst.dib {
-        DstFormat::Mono1
-    } else {
-        crate::faked::faked!(
-            "gdi32",
-            "SetDIBitsToDevice into other than a 32-bit or a 1-bit DIB bitmap: nothing drawn (the lines returned)"
-        );
-        return lines;
-    };
+    let into = dst_format(&bmp_dst);
     if bmp_dst.pixels == 0 {
         // A screen DC's bitmap: no pixels behind it. Never write through guest address 0.
         crate::faked::faked!(
@@ -810,17 +801,7 @@ fn put_rle(
     if left >= right || top >= bottom {
         return 0;
     }
-    let into = if bmp_dst.bit_count == 32 && bmp_dst.palette.is_empty() {
-        DstFormat::Rgb32
-    } else if bmp_dst.bit_count == 1 && bmp_dst.dib {
-        DstFormat::Mono1
-    } else {
-        crate::faked::faked!(
-            "gdi32",
-            "SetDIBitsToDevice of an RLE image into other than a 32-bit or a 1-bit DIB bitmap: nothing drawn (its height returned)"
-        );
-        return lines;
-    };
+    let into = dst_format(bmp_dst);
     if bmp_dst.pixels == 0 {
         crate::faked::faked!(
             "gdi32",
@@ -1124,17 +1105,8 @@ pub fn SetDIBits(
     if top >= bottom || right <= 0 {
         return lines;
     }
-    let into = if bmp_dst.bit_count == 32 && bmp_dst.palette.is_empty() {
-        DstFormat::Rgb32
-    } else if bmp_dst.bit_count == 1 {
-        DstFormat::Mono1
-    } else {
-        crate::faked::faked!(
-            "gdi32",
-            "SetDIBits into other than a 32-bit or a 1-bit bitmap: nothing written (the lines returned)"
-        );
-        return lines;
-    };
+    let bmp_dst = super::anydepth::with_table(&bmp_dst);
+    let into = dst_format(&bmp_dst);
     if bmp_dst.pixels == 0 {
         crate::faked::faked!(
             "gdi32",
