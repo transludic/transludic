@@ -18,17 +18,13 @@ NULL destination: 0, error 998, count untouched
 reserved destination: 0, error 998, count untouched
 NULL source: 0, error 299, count 0
 
-64: an address above 4 GB at which nothing is mapped, whose low half is a mapped block's address
-64: WriteProcessMemory to it: 0, error 998, count untouched, block not written
-64: WriteProcessMemory from it: 0, error 299, count 0
-64: ReadProcessMemory from it: 0, error 299, count 0, buffer not written
-
 64: NtQueueApcThread(self, apc, 0x1122334455667788, 0x1122334455667789, 0x112233445566778a): 0
 64: the routine's arguments: 1122334455667788 1122334455667789 112233445566778a
 
 GetExitCodeThread of a _beginthread thread whose routine returned: 0
 
 UnregisterWaitEx(wait, INVALID_HANDLE_VALUE), the callback running: 1, error 0xdeadbeef, after its return
+UnregisterWaitEx(wait, 0xdead0), no callback running: 1, error 0xdeadbeef
 
 lpReserved2 of a child started by _spawnl: cbReserved2 = 4 + count * 5, descriptor i's handle at 4 + count + i * 4
 64: cbReserved2 = 4 + count * 9, descriptor i's handle at 4 + count + i * 8

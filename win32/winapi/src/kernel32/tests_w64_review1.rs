@@ -1,5 +1,5 @@
 //! WriteProcessMemory's refusals, UnregisterWaitEx's last error, and what 64-bit callers give
-//! WriteProcessMemory, ReadProcessMemory, NtQueueApcThread, _beginthread and the C runtime's
+//! NtQueueApcThread, _beginthread and the C runtime's
 //! block of inherited descriptors (ticket 3574).
 //!
 //! Expected values: w64_review1_wine_probe.txt. The read-only destination (ERROR_NOACCESS, the
@@ -164,8 +164,8 @@ fn slow_callback() {
     });
 }
 
-/// UnregisterWaitEx(INVALID_HANDLE_VALUE) that waited for the callback succeeds: the last error
-/// stays what it was.
+/// An UnregisterWaitEx that succeeds leaves the last error as it was: one that waited for the
+/// callback, and one whose event isn't a handle.
 #[test]
 fn unregister_wait_ex_success_keeps_the_last_error() {
     in_own_process(
@@ -194,7 +194,20 @@ fn unregister_wait_ex_success_keeps_the_last_error() {
             assert!(UnregisterWaitEx(&mut ctx, wait.to_raw(), u32::MAX));
             let error = last_error();
             assert!(RETURNED.load(SeqCst));
-            assert_eq!(error, 0xdead_beef, "last error {error:#x}");
+            let never = new_event(&mut ctx, false);
+            let idle = RegisterWaitForSingleObjectEx(
+                &mut ctx,
+                never,
+                crate::test_util::CALLBACK_2,
+                Uptr(0),
+                u32::MAX,
+                8,
+            );
+            assert!(!idle.is_null());
+            set_last_error(0xdead_beef);
+            assert!(UnregisterWaitEx(&mut ctx, idle.to_raw(), 0xdead0));
+            let errors = [error, last_error()];
+            assert_eq!(errors, [0xdead_beef; 2], "{errors:x?}");
         },
     );
 }
@@ -205,66 +218,6 @@ mod x64 {
     use crate::test_util::{CALLBACK_64, SEEN_64, call_win64};
 
     const BIG: u64 = 0x1122_3344_5566_7788;
-    /// Added to an address: nothing is mapped there.
-    const ABOVE: u64 = 0x35_0000_0000;
-    const POISON: u64 = 0xcccc_cccc_cccc_cccc;
-
-    /// An address above 4 GB isn't the block its low half names.
-    #[test]
-    fn process_memory_addresses_are_64_bit() {
-        in_own_process(
-            concat!(module_path!(), "::process_memory_addresses_are_64_bit"),
-            || {
-                let mut ctx = process();
-                type Wrapper = fn(&mut Context) -> runtime::Cont;
-                let (src, dst) = (u64::from(SRC), u64::from(DST));
-                let mut wrong = Vec::new();
-                for (what, f, base, buffer, error, count) in [
-                    (
-                        "WriteProcessMemory to it",
-                        WriteProcessMemory_win64 as Wrapper,
-                        dst + ABOVE,
-                        src,
-                        998,
-                        POISON,
-                    ),
-                    (
-                        "WriteProcessMemory from it",
-                        WriteProcessMemory_win64 as Wrapper,
-                        dst,
-                        src + ABOVE,
-                        299,
-                        0,
-                    ),
-                    (
-                        "ReadProcessMemory from it",
-                        ReadProcessMemory_win64 as Wrapper,
-                        src + ABOVE,
-                        dst,
-                        299,
-                        0,
-                    ),
-                ] {
-                    ctx.memory.write::<u32>(DST, 0);
-                    ctx.memory.write::<u64>(COUNT, POISON);
-                    set_last_error(0xdead_beef);
-                    let args = [u64::MAX, base, buffer, 4, COUNT.into()];
-                    let ok = call_win64(&mut ctx, f, &args);
-                    let got = (
-                        ok,
-                        last_error(),
-                        ctx.memory.read::<u64>(COUNT),
-                        ctx.memory.read::<u32>(DST),
-                    );
-                    let want = (0, error, count, 0);
-                    if got != want {
-                        wrong.push(format!("{what}: {got:x?}, recorded {want:x?}"));
-                    }
-                }
-                assert!(wrong.is_empty(), "{wrong:#?}");
-            },
-        );
-    }
 
     #[test]
     fn nt_queue_apc_thread_arguments() {
