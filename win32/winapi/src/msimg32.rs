@@ -139,6 +139,7 @@ fn share_pixels(a: &gdi32::Bitmap, b: &gdi32::Bitmap) -> bool {
 /// the destination bitmap (clipped first), and every source read inside the source's. `row_of`
 /// is called once for each destination row, and `put` stores pixel x of what it gave. When
 /// source and destination share pixels, every source row is read before the first write.
+#[allow(clippy::too_many_arguments)]
 fn blit<R: Copy>(
     ctx: &mut Context,
     src: &gdi32::Bitmap,
