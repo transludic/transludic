@@ -484,11 +484,15 @@ pub fn UnregisterWaitEx(ctx: &mut Context, WaitHandle: u32, CompletionEvent: u32
         set_last_error(ERROR_INVALID_HANDLE);
         return false;
     };
+    // A TRUE leaves the last error as it was (w64_review1_wine_probe.txt), whatever failed on
+    // the way: the unregistering with its callback running, a CompletionEvent that is no event.
+    let before = super::last_error();
     if CompletionEvent == u32::MAX {
         // Not done: a callback runs on another thread.
         if !unregister(ctx, WaitHandle, 0) && crate::gil::threaded() {
             let _ = crate::gil::wait_until(None, || (!wait.state().running).then_some(()), || None);
         }
+        set_last_error(before);
         return true;
     }
     let done = unregister(ctx, WaitHandle, CompletionEvent);
@@ -496,6 +500,9 @@ pub fn UnregisterWaitEx(ctx: &mut Context, WaitHandle: u32, CompletionEvent: u32
     let pending = wait.state().completion != 0;
     if CompletionEvent != 0 && !pending && done {
         super::SetEvent(ctx, HANDLE::from_raw(CompletionEvent));
+    }
+    if done {
+        set_last_error(before);
     }
     done
 }
