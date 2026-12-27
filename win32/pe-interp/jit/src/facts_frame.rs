@@ -602,6 +602,7 @@ impl Frame {
             callee: &|_| Callee::None,
             outside: &|_| None,
             pops: None,
+            intra_ret: Vec::new(),
         };
         let mut states: Vec<Option<State>> = vec![None; nb];
         let mut work = BTreeSet::new();
@@ -640,6 +641,7 @@ impl Frame {
                         mem: Vec::new(),
                         zone: [0; 8],
                         x87: (0, X87_UNKNOWN),
+                        ret_slot_written: false,
                     },
                     &mut states,
                     &mut work,
@@ -709,6 +711,7 @@ impl MidFrame {
             callee: &|_| Callee::None,
             outside: &|_| None,
             pops: None,
+            intra_ret: Vec::new(),
         };
         walk.block(bi, st).touch
     }
