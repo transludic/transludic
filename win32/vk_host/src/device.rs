@@ -1,0 +1,366 @@
+//! Devices: extensions and features at creation, and what follows from a feature that is missing.
+//!
+//! DOOM enables 13 features without asking whether the device has them. Two of them some hosts
+//! lack, and a program can do without: they are taken out of the request, and later uses of them
+//! are undone (depth bounds) or refused (cull distances). Every other missing feature is refused.
+
+use crate::chain::{self, Chain, nodes};
+use crate::generated::{FEATURES, call, cmd};
+use crate::shader::code_declares_cull_distance;
+use crate::{Caller, instance, list, loader, vk};
+use std::ffi::c_char;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+/// Features the program asked for, the device lacks, and the program believes to have.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cleared {
+    pub depth_bounds: bool,
+    pub cull_distance: bool,
+}
+
+/// The devices with a cleared feature.
+static DEVICES: Mutex<Vec<(usize, Cleared)>> = Mutex::new(Vec::new());
+/// How many of them lack depth bounds.
+static NO_DEPTH_BOUNDS: AtomicU32 = AtomicU32::new(0);
+
+fn cleared(device: vk::VkDevice) -> Cleared {
+    let devices = loader::lock(&DEVICES);
+    let found = devices.iter().find(|(d, _)| *d == device as usize);
+    found.map(|(_, c)| *c).unwrap_or_default()
+}
+
+const _: () = assert!(size_of::<vk::VkPhysicalDeviceFeatures>() == 4 * FEATURES.len());
+
+fn flags(f: &vk::VkPhysicalDeviceFeatures) -> &[vk::VkBool32; FEATURES.len()] {
+    // SAFETY: the structure is that many VkBool32 and nothing else (asserted above).
+    unsafe { &*(&raw const *f).cast() }
+}
+
+/// Takes out of `want` what `have` lacks and a program can do without; returns that, and the names
+/// of the missing features it can't.
+pub fn settle_features(
+    want: &mut vk::VkPhysicalDeviceFeatures,
+    have: &vk::VkPhysicalDeviceFeatures,
+) -> (Cleared, Vec<&'static str>) {
+    let mut c = Cleared::default();
+    if want.depthBounds != 0 && have.depthBounds == 0 {
+        want.depthBounds = 0;
+        c.depth_bounds = true;
+    }
+    if want.shaderCullDistance != 0 && have.shaderCullDistance == 0 {
+        want.shaderCullDistance = 0;
+        c.cull_distance = true;
+    }
+    let pairs = flags(want).iter().zip(flags(have)).zip(FEATURES);
+    let missing = pairs.filter(|((want, have), _)| **want != 0 && **have == 0);
+    (c, missing.map(|(_, name)| name).collect())
+}
+
+pub unsafe fn host_extensions(
+    device: vk::VkPhysicalDevice,
+    layer: *const c_char,
+) -> Result<Vec<vk::VkExtensionProperties>, vk::VkResult> {
+    list::whole(list::NO_EXTENSION, |n, p| unsafe {
+        call::vkEnumerateDeviceExtensionProperties(device, layer, n, p)
+    })
+}
+
+pub unsafe fn create<C: Caller>(
+    caller: &C,
+    physical: vk::VkPhysicalDevice,
+    info: *const vk::VkDeviceCreateInfo,
+    allocator: *const vk::VkAllocationCallbacks,
+    out: *mut vk::VkDevice,
+) -> vk::VkResult {
+    const WHAT: &str = "vkCreateDevice";
+    unsafe {
+        let mut info = *info;
+        let names = list::names(info.ppEnabledExtensionNames, info.enabledExtensionCount);
+        if !instance::may_enable(caller, &names, WHAT) {
+            return vk::VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
+        let mut chain = Chain::new(info.pNext.cast());
+        if let Err(e) = chain.function_pointers(caller, cmd::vkCreateDevice) {
+            return e;
+        }
+
+        // The core features, in pEnabledFeatures or in a VkPhysicalDeviceFeatures2 of the chain.
+        let mut have = std::mem::zeroed();
+        call::vkGetPhysicalDeviceFeatures(physical, &mut have);
+        let mut clear = Cleared::default();
+        let mut missing = Vec::new();
+        let mut settle = |want: &mut vk::VkPhysicalDeviceFeatures| {
+            let (c, mut m) = settle_features(want, &have);
+            clear.depth_bounds |= c.depth_bounds;
+            clear.cull_distance |= c.cull_distance;
+            missing.append(&mut m);
+            c != Cleared::default()
+        };
+        let mut features;
+        if !info.pEnabledFeatures.is_null() {
+            features = *info.pEnabledFeatures;
+            if settle(&mut features) {
+                info.pEnabledFeatures = &raw const features;
+            }
+        }
+        let mut features2: Option<Box<vk::VkPhysicalDeviceFeatures2>> = None;
+        let settled = chain.replace(|p| {
+            if (*p).sType != vk::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 {
+                return Ok(p);
+            }
+            let mut copy = Box::new(*p.cast::<vk::VkPhysicalDeviceFeatures2>());
+            if !settle(&mut copy.features) {
+                return Ok(p);
+            }
+            Ok((&raw const **features2.insert(copy)).cast())
+        });
+        if let Err(e) = settled {
+            return e;
+        }
+        if !missing.is_empty() {
+            log::warn!(
+                "vulkan: {WHAT} refused, this device lacks: {}",
+                missing.join(", ")
+            );
+            return vk::VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        info.pNext = chain.head().cast();
+
+        // A driver that isn't conformant (MoltenVK) lists VK_KHR_portability_subset, and then it has
+        // to be enabled. A Windows program doesn't know of it.
+        let host = host_extensions(physical, std::ptr::null()).unwrap_or_default();
+        let mut enable: Vec<*const c_char> = names.iter().map(|n| n.as_ptr()).collect();
+        let subset = c"VK_KHR_portability_subset";
+        let listed = |x| list::extension_name(x).as_bytes() == subset.to_bytes();
+        if !names.contains(&subset) && host.iter().any(listed) {
+            enable.push(subset.as_ptr());
+            info.enabledExtensionCount = u32::try_from(enable.len()).unwrap_or(u32::MAX);
+            info.ppEnabledExtensionNames = enable.as_ptr();
+        }
+
+        let r = call::vkCreateDevice(physical, &info, allocator, out);
+        match r {
+            vk::VK_SUCCESS => created(*out, clear),
+            vk::VK_ERROR_EXTENSION_NOT_PRESENT => instance::log_absent(&names, &host, WHAT),
+            vk::VK_ERROR_FEATURE_NOT_PRESENT => {
+                let types = nodes(chain.head()).map(|p| (*p).sType);
+                let types: Vec<_> = types.filter_map(|t| Some(chain::known(t)?.0)).collect();
+                log::warn!(
+                    "vulkan: {WHAT}: this device lacks a feature asked for in one of {}",
+                    types.join(", ")
+                );
+            }
+            e => log::warn!("vulkan: {WHAT} failed: {e}"),
+        }
+        r
+    }
+}
+
+fn created(device: vk::VkDevice, clear: Cleared) {
+    if clear == Cleared::default() {
+        return;
+    }
+    if clear.depth_bounds {
+        log::warn!(
+            "vulkan: the device has no depthBounds, which the program enables: created without; its depth bounds tests always pass"
+        );
+        NO_DEPTH_BOUNDS.fetch_add(1, Relaxed);
+    }
+    if clear.cull_distance {
+        log::warn!(
+            "vulkan: the device has no shaderCullDistance, which the program enables: created without; a shader that needs it is refused"
+        );
+    }
+    loader::lock(&DEVICES).push((device as usize, clear));
+}
+
+pub fn destroyed(device: vk::VkDevice) {
+    let mut devices = loader::lock(&DEVICES);
+    if let Some(i) = devices.iter().position(|(d, _)| *d == device as usize) {
+        let (_, clear) = devices.swap_remove(i);
+        if clear.depth_bounds {
+            NO_DEPTH_BOUNDS.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+/// vkCmdSetDepthBoundsTestEnable: off, while a device without depth bounds is in use. (Which device
+/// the command buffer belongs to isn't known here. A program that uses two cards at once, one
+/// without depth bounds, loses them on both; it is logged.)
+pub fn depth_bounds_test(enable: vk::VkBool32) -> vk::VkBool32 {
+    if enable == vk::VK_FALSE || NO_DEPTH_BOUNDS.load(Relaxed) == 0 {
+        return enable;
+    }
+    log_depth_bounds();
+    vk::VK_FALSE
+}
+
+fn log_depth_bounds() {
+    if loader::once("depth bounds test") {
+        log::warn!(
+            "vulkan: the program tests depth bounds, which this device can't: the test is off, pixels it would reject are drawn"
+        );
+    }
+}
+
+fn refuse_cull_distance(what: &str) {
+    log::warn!("vulkan: {what}: the shader needs CullDistance, which this device lacks: refused");
+}
+
+/// Reads a structure the specification may let the program leave dangling: in a graphics pipeline,
+/// state that the rest of it makes irrelevant. The kernel does the reading, so a bad pointer is an
+/// answer and not a crash.
+fn peek<T: Copy>(p: *const T) -> Option<T> {
+    static PIPE: Mutex<Option<[libc::c_int; 2]>> = Mutex::new(None);
+    const {
+        assert!(
+            size_of::<T>() <= 512,
+            "more than a pipe surely takes at once"
+        )
+    };
+    if p.is_null() {
+        return None;
+    }
+    let size = size_of::<T>();
+    let mut copy = std::mem::MaybeUninit::<T>::uninit();
+    let mut pipe = loader::lock(&PIPE);
+    // SAFETY: `write` and `read` get a pipe of this function's and sizes that fit; `write` returns
+    // EFAULT for memory that can't be read. What it wrote is read back before the lock goes.
+    unsafe {
+        let [from, to] = match *pipe {
+            Some(p) => p,
+            None => {
+                let mut p = [0; 2];
+                if libc::pipe(p.as_mut_ptr()) != 0 {
+                    log::error!("vulkan: no pipe: {}", std::io::Error::last_os_error());
+                    return None;
+                }
+                for fd in p {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+                *pipe.insert(p)
+            }
+        };
+        let wrote = libc::write(to, p.cast(), size);
+        let Ok(wrote) = usize::try_from(wrote) else {
+            return None;
+        };
+        let read = libc::read(from, copy.as_mut_ptr().cast(), wrote);
+        (wrote == size && usize::try_from(read) == Ok(size)).then(|| copy.assume_init())
+    }
+}
+
+pub unsafe fn create_shader_module(
+    device: vk::VkDevice,
+    info: *const vk::VkShaderModuleCreateInfo,
+    allocator: *const vk::VkAllocationCallbacks,
+    out: *mut vk::VkShaderModule,
+) -> vk::VkResult {
+    unsafe {
+        if cleared(device).cull_distance
+            && code_declares_cull_distance((*info).pCode, (*info).codeSize)
+        {
+            refuse_cull_distance("vkCreateShaderModule");
+            return vk::VK_ERROR_INVALID_SHADER_NV;
+        }
+        call::vkCreateShaderModule(device, info, allocator, out)
+    }
+}
+
+pub unsafe fn create_shaders(
+    device: vk::VkDevice,
+    count: u32,
+    infos: *const vk::VkShaderCreateInfoEXT,
+    allocator: *const vk::VkAllocationCallbacks,
+    out: *mut vk::VkShaderEXT,
+) -> vk::VkResult {
+    unsafe {
+        if cleared(device).cull_distance {
+            for i in 0..count as usize {
+                let s = &*infos.add(i);
+                if s.codeType == vk::VK_SHADER_CODE_TYPE_SPIRV_EXT
+                    && code_declares_cull_distance(s.pCode.cast(), s.codeSize)
+                {
+                    refuse_cull_distance("vkCreateShadersEXT");
+                    std::ptr::write_bytes(out, 0, count as usize);
+                    // The specification names no shader error for this command.
+                    return vk::VK_ERROR_INITIALIZATION_FAILED;
+                }
+            }
+        }
+        call::vkCreateShadersEXT(device, count, infos, allocator, out)
+    }
+}
+
+/// A shader given in the pipeline itself, without a module of its own.
+unsafe fn inline_cull_distance(p: &vk::VkGraphicsPipelineCreateInfo) -> bool {
+    unsafe {
+        (0..p.stageCount as usize).any(|i| {
+            let stage = p.pStages.wrapping_add(i);
+            let Some(stage) = peek(stage) else {
+                return false;
+            };
+            nodes(stage.pNext.cast()).any(|n| {
+                (*n).sType == vk::VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO && {
+                    let m = &*n.cast::<vk::VkShaderModuleCreateInfo>();
+                    code_declares_cull_distance(m.pCode, m.codeSize)
+                }
+            })
+        })
+    }
+}
+
+pub unsafe fn create_graphics_pipelines(
+    device: vk::VkDevice,
+    cache: vk::VkPipelineCache,
+    count: u32,
+    infos: *const vk::VkGraphicsPipelineCreateInfo,
+    allocator: *const vk::VkAllocationCallbacks,
+    out: *mut vk::VkPipeline,
+) -> vk::VkResult {
+    let clear = cleared(device);
+    unsafe {
+        if clear == Cleared::default() || count == 0 {
+            return call::vkCreateGraphicsPipelines(device, cache, count, infos, allocator, out);
+        }
+        let mut infos = std::slice::from_raw_parts(infos, count as usize).to_vec();
+        if clear.cull_distance && infos.iter().any(|p| inline_cull_distance(p)) {
+            refuse_cull_distance("vkCreateGraphicsPipelines");
+            std::ptr::write_bytes(out, 0, count as usize);
+            return vk::VK_ERROR_INVALID_SHADER_NV;
+        }
+        // Each copy stays where it is while `infos` points to it.
+        let mut states = Vec::new();
+        if clear.depth_bounds {
+            for p in &mut infos {
+                let state = peek(p.pDepthStencilState);
+                if let Some(mut s) = state
+                    && s.sType == vk::VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO
+                    && s.depthBoundsTestEnable != vk::VK_FALSE
+                {
+                    log_depth_bounds();
+                    s.depthBoundsTestEnable = vk::VK_FALSE;
+                    let s = Box::new(s);
+                    p.pDepthStencilState = &raw const *s;
+                    states.push(s);
+                }
+            }
+        }
+        call::vkCreateGraphicsPipelines(device, cache, count, infos.as_ptr(), allocator, out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bad_pointer_is_not_read() {
+        let (seven, nine) = (7u64, 9u64);
+        assert_eq!(peek(&raw const seven), Some(7));
+        assert_eq!(peek(std::ptr::null::<u64>()), None);
+        assert_eq!(peek(0xdead_bee8 as *const u64), None);
+        assert_eq!(peek(&raw const nine), Some(9), "the pipe is empty again");
+    }
+}
