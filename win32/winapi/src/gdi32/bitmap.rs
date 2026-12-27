@@ -150,7 +150,7 @@ pub fn StretchBlt(
     } else {
         crate::faked::faked!(
             "gdi32",
-            "StretchBlt/BitBlt into a 4-bit bitmap, or an 8-bit one without a colour table: nothing drawn"
+            "StretchBlt/BitBlt into a 4-bit bitmap, an 8-bit one without a colour table, a 1-bit device bitmap with a table of its own or a 32-bit one with a table: nothing drawn"
         );
         return true;
     };
@@ -523,6 +523,7 @@ fn has_monochrome_bitmap(hdc: HDC) -> bool {
     gdi.dcs.get(hdc).is_some_and(|dc| {
         !dc.display
             && dc.hwnd == 0
+            && dc.meta.is_none()
             && (dc.bitmap.0 == gdi.default_bitmap || super::ddb_bits::is_mono_ddb(&dc.bitmap.1))
     })
 }
