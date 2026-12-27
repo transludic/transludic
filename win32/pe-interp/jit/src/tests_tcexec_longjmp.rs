@@ -11,7 +11,7 @@ use crate::facts::ARITH;
 use crate::llvm::BodyFacts;
 use crate::tests_exec::Asm;
 use crate::tests_tcexec_body::{Linked, at, link_predicted, none};
-use crate::tests_tcexec_fns::{CODE, DATA, DONE, b, diff, init, interp_until, out};
+use crate::tests_tcexec_fns::{CODE, DATA, DONE, b, diff_frames, init, interp_until, out};
 use iced_x86::code_asm::*;
 use runtime::Context;
 use std::collections::HashMap;
@@ -102,7 +102,7 @@ pub(crate) fn run(l: &mut Linked, prep: impl Fn(&mut Context)) -> usize {
         assert_eq!(l.ctx.depth, 2);
         times += 1;
     }
-    let bad = diff(&out(&l.ctx, DONE), &expected, ARITH);
+    let bad = diff_frames(&out(&l.ctx, DONE), &expected, ARITH);
     assert!(bad.is_empty(), "{bad:?}");
     times
 }
@@ -1609,6 +1609,61 @@ fn case4b5_stepped_instruction_resumes_own_mid_without_unwind() {
     // Must finish in 1 entry (0 unwinds to trampoline across all 4 stepped iterations)!
     assert_eq!(run(&mut l, none), 1);
     assert_eq!(l.ctx.cpu.regs.eax, 28);
+}
+
+/// A stepped instruction right below the function's own start, whose next instruction is that start:
+/// the function leaves to the trampoline there. Resumed in its primary body, which answers 0 for a
+/// return, it jumped to address 0, and each round nested one host frame deeper.
+#[test]
+fn stepped_instruction_before_the_functions_own_start() {
+    use crate::front;
+    use crate::tests_tcexec_fns::{assemble, blocks_of};
+    use runtime::{CPU, Memory};
+    use std::collections::{BTreeSet, HashSet};
+
+    let _serial = crate::tests_exec::serial();
+    const BACK: u32 = CODE - 2;
+    let body = b(|a| {
+        let mut back = a.create_label();
+        a.set_label(&mut back)?;
+        a.add(eax, ebx)?; // stepped; the function starts behind it
+        a.dec(ecx)?;
+        a.jnz(back)?;
+        a.ret()
+    });
+    let code = assemble(&body, BACK, "step_before_start");
+    let ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    ctx.memory.bytes[BACK as usize..][..code.len()].copy_from_slice(&code);
+    let blocks = blocks_of(&code, BACK, &[CODE]);
+    let refs: Vec<(u32, &[iced_x86::Instruction])> =
+        blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+    assert!(refs.iter().any(|&(p, _)| p == BACK) && refs.iter().any(|&(p, _)| p == CODE));
+    let formed = front::tcfn::form_steps(CODE, &refs, HashSet::from([BACK])).expect("form_steps");
+    let regions = vec![front::tcfn::lower(&formed).0];
+    let Some(mut l) = crate::tests_tcexec_body::link_regions(
+        "step_before_start",
+        ctx,
+        &regions,
+        &BTreeSet::new(),
+        |pc| pc,
+        |_| {},
+    ) else {
+        return;
+    };
+    // Three of the four rounds take the stepped instruction; each leaves once, at the start.
+    let entries = run(&mut l, |ctx| {
+        let r = &mut ctx.cpu.regs;
+        (r.eax, r.ebx, r.ecx) = (0, 7, 4);
+    });
+    assert_eq!(l.ctx.cpu.regs.eax, 21);
+    assert_eq!(entries, 4);
 }
 
 /// Code-Size Step 7B:

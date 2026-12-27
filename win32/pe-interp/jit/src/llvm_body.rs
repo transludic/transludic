@@ -1401,8 +1401,12 @@ impl Lx<'_> {
                 // (4b.5) Stepped instruction (`EXIT_TRAP`): if `tcir_leave` answers
                 // `EXIT_JUMP | x.next` and `x.next` is a kept entry of THIS function, resume in
                 // this function's own body instead of unwinding out to the trampoline.
+                // Not at the function's own start: that is the primary body, which answers 0 for a
+                // return instead of the middle's EXIT_RET, and a call of it would nest a frame
+                // each round. It leaves to the trampoline.
                 if kind == EXIT_TRAP
                     && x.next != 0
+                    && x.next != self.r.pc
                     && self.r.entries.iter().any(|&(e, _)| e == x.next)
                     && self
                         .narrow
@@ -1416,9 +1420,7 @@ impl Lx<'_> {
                     );
                     self.label(go_step);
                     let row = self.row();
-                    let name = if x.next == self.r.pc {
-                        symbol(self.r.pc)
-                    } else if self.frame.has_promoted() || self.internal_mid {
+                    let name = if self.frame.has_promoted() || self.internal_mid {
                         mid_symbol(self.r.pc)
                     } else {
                         other_entries(row, self.r.pc)
