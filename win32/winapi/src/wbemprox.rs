@@ -1220,5 +1220,5 @@ pub mod IWbemClassObject {
 #[path = "wbemprox_tests.rs"]
 mod tests;
 #[cfg(test)]
-#[path = "wbemprox_tests_review.rs"]
+#[path = "wbemprox_review_tests.rs"]
 mod tests_review;
