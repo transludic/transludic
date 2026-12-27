@@ -145,7 +145,8 @@ impl Dib {
             compression,
             masks,
             resolution,
-            colors_used,
+            // No more than the table that follows the header.
+            colors_used: colors_used.min(colors),
             table,
             bits,
         })

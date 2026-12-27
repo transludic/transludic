@@ -15,6 +15,8 @@ const CF_BITMAP: u32 = 2;
 const CF_OEMTEXT: u32 = 7;
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
+const CF_METAFILEPICT: u32 = 3;
+const CF_ENHMETAFILE: u32 = 14;
 pub(super) const CF_LOCALE: u32 = 16;
 const CF_DIBV5: u32 = 17;
 
@@ -49,9 +51,8 @@ fn set_one(list: &[Entry], formats: &[u32]) -> Option<u32> {
 }
 
 /// Add the formats the system makes of those on `list`; returns how far the sequence number
-/// goes for them: one a format, but two at most for CF_LOCALE and the texts together (a lone
-/// CF_TEXT: testdata/clip_made.wine.txt; a text beside a promised one: clipboard.c
-/// test_messages).
+/// goes for them: one for an added CF_LOCALE and one if any other format was added
+/// (testdata/clip_rules.wine.txt).
 pub(super) fn add_made(list: &mut Vec<Entry>) -> u32 {
     let mut add = Vec::new();
     // Which text a text is made from when two were set: testdata/clip_made.wine.txt, and
@@ -70,10 +71,16 @@ pub(super) fn add_made(list: &mut Vec<Entry>) -> u32 {
         }
     }
     // (Metafiles aren't converted into each other, so neither is listed for the other.)
+    if has(list, CF_METAFILEPICT) != has(list, CF_ENHMETAFILE) {
+        crate::faked::faked!(
+            "user32",
+            "CF_METAFILEPICT and CF_ENHMETAFILE aren't made of each other: the other isn't listed"
+        );
+    }
     if let Some(source) = set_one(list, &[CF_DIB, CF_DIBV5, CF_BITMAP]) {
         add.extend([CF_BITMAP, CF_DIB, CF_DIBV5].map(|f| (f, source)));
     }
-    let (mut texts, mut others) = (0u32, 0u32);
+    let (mut locale, mut others) = (false, false);
     for (format, from) in add {
         if !has(list, format) {
             list.push(Entry {
@@ -81,14 +88,14 @@ pub(super) fn add_made(list: &mut Vec<Entry>) -> u32 {
                 handle: 0,
                 from: Some(from),
             });
-            if [CF_LOCALE, CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT].contains(&format) {
-                texts = texts.saturating_add(1);
+            if format == CF_LOCALE {
+                locale = true;
             } else {
-                others = others.saturating_add(1);
+                others = true;
             }
         }
     }
-    others.saturating_add(texts.min(2))
+    u32::from(locale).saturating_add(u32::from(others))
 }
 
 /// The owner is gone: its promises go, and what was to be made of them. True if any did.
@@ -108,17 +115,17 @@ pub(super) fn drop_promises(list: &mut Vec<Entry>) -> bool {
     list.len() != before
 }
 
-/// Put the program's data for `format` on `list`. Returns whether the format was there, and the
+/// Put the program's data for `format` on `list`. Returns the
 /// made data it replaces, as (format, handle), to be freed. What was made of `format`'s old data
 /// stays until the clipboard is emptied (testdata/clip_made.wine.txt).
-pub(super) fn set_data(list: &mut Vec<Entry>, format: u32, handle: u32) -> (bool, Vec<(u32, u32)>) {
+pub(super) fn set_data(list: &mut Vec<Entry>, format: u32, handle: u32) -> Vec<(u32, u32)> {
     let mut stale = Vec::new();
     let new = Entry {
         format,
         handle,
         from: None,
     };
-    let replaced = match list.iter().position(|e| e.format == format) {
+    match list.iter().position(|e| e.format == format) {
         Some(i) => {
             let old = list.remove(i);
             if old.from.is_none() {
@@ -128,15 +135,11 @@ pub(super) fn set_data(list: &mut Vec<Entry>, format: u32, handle: u32) -> (bool
                 stale.push((format, old.handle));
                 list.push(new);
             }
-            true
         }
-        None => {
-            list.push(new);
-            false
-        }
-    };
+        None => list.push(new),
+    }
     stale.retain(|&(_, h)| h != 0 && h != handle);
-    (replaced, stale)
+    stale
 }
 
 /// The data the system made, to be freed when the clipboard is emptied.

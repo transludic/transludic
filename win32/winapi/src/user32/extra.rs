@@ -943,9 +943,10 @@ pub fn SetClipboardData(ctx: &mut Context, uFormat: u32, hMem: u32) -> u32 {
             crate::kernel32::set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
             return None;
         }
-        let (replaced, stale) = set_data(&mut c.formats, uFormat, hMem);
-        // (Rendering a promised format is no change: clipboard.c test_messages.)
-        if !replaced || c.rendering.is_empty() {
+        let stale = set_data(&mut c.formats, uFormat, hMem);
+        // (What is set while a format is rendered is no change, another format beside it
+        // included: testdata/clip_rules.wine.txt, render_beside.)
+        if c.rendering.is_empty() {
             c.seq = c.seq.wrapping_add(1);
             c.changed = true;
         }
