@@ -261,7 +261,10 @@ fn guarded(memory: &Memory) {
     // The return address is two bytes from the end of the space: a short jump back to its stub.
     let far = marker - 0x5e;
     code.push((far, stub(far, marker)));
-    code.push((marker, vec![0xeb, (far.wrapping_sub(marker + 2)) as u8]));
+    code.push((
+        marker,
+        vec![0xeb, far.wrapping_sub(marker.wrapping_add(2)) as u8],
+    ));
     put_code(&code);
 
     for sig in [
