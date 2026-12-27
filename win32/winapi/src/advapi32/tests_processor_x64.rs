@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The processor's key as a 64-bit program reads it: its strings come from 64-bit cpuid
 //! (runtime ops/misc.rs cpuid64: family 6, model 106, stepping 0), and the speed is the same.
-//! The spelling of Identifier: recorded (probe/advapi32_processor.c, built 64-bit).
+//! The spelling of Identifier: recorded (tools/wineprobe/advapi32_processor.c, built 64-bit).
 
 use super::*;
 use crate::test_util::{call_win64, context, in_own_process};

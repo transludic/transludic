@@ -1570,9 +1570,19 @@ pub fn glGenBuffers(ctx: &mut Context, n: i32, out: u32) {
     make_names(ctx, n, out, |c, _| c.new_buffer());
 }
 
+// Wine: include/wine/wgl.h glDeleteBuffers
 #[win32_derive::dllexport]
 pub fn glDeleteBuffers(ctx: &mut Context, n: i32, ptr: u32) {
-    delete(ctx, n, ptr, |c, r, b| c.delete_buffer(&r.gl, b));
+    let mut copies = Vec::new();
+    delete(ctx, n, ptr, |c, r, b| {
+        copies.push(c.delete_buffer(&r.gl, b))
+    });
+    // Freed after the GL state is given back.
+    for p in copies.into_iter().filter(|&p| p != 0) {
+        crate::kernel32::lock()
+            .process_heap
+            .free(&mut ctx.memory, p);
+    }
 }
 
 #[win32_derive::dllexport]

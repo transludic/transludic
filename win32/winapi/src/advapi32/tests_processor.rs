@@ -7,7 +7,7 @@
 //!   learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regqueryvalueexa;
 //! - the vendor, family, model and stepping: what runtime's cpuid reports (leaves 0 and 1);
 //! - the spelling of Identifier: tools/wineprobe/advapi32_processor.c, recorded on a 64-bit system
-//!   ("Intel64"; a 32-bit one says "x86");
+//!   ("Intel64"; "x86" for a 32-bit program is our choice);
 //! - ProcessorNameString: our choice, as cpuid has no brand string to give.
 
 use super::*;

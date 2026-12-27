@@ -110,6 +110,14 @@ pub struct Buf {
 }
 
 impl Buf {
+    /// glBufferData's new contents. A mapping of the old ones ends and nothing is taken from it
+    /// (GL_ARB_vertex_buffer_object, BufferDataARB); its guest block stays for the next map, as
+    /// after glUnmapBuffer.
+    fn new_store(&mut self, data: Vec<u8>) {
+        self.data = data;
+        self.map = None;
+    }
+
     /// The pointer `Core::map` handed out, 0 while the buffer isn't mapped.
     fn mapped_at(&self) -> u32 {
         self.map
@@ -768,7 +776,8 @@ impl Core {
         let Some(b) = self.buffers.get_mut(&name) else {
             return warn_once(format!("buffer data for unknown buffer {name}"));
         };
-        b.data = data;
+        b.new_store(data);
+        self.persistent.remove(&name);
         b.usage = match usage {
             0x88e0..=0x88ea => usage,
             // glBufferStorage flags: dynamic if the program will change it.
@@ -797,7 +806,10 @@ impl Core {
         self.buffer_sub_data(gl, dst, d_o, &bytes);
     }
 
-    pub fn delete_buffer(&mut self, gl: &Gl, name: u32) {
+    /// Returns the deleted buffer's guest block (0 if it was never mapped), for the caller to
+    /// free.
+    #[must_use]
+    pub fn delete_buffer(&mut self, gl: &Gl, name: u32) -> u32 {
         if let Some(b) = self.buffers.remove(&name) {
             unsafe {
                 for h in [b.data_be, b.index_be].into_iter().flatten() {
@@ -805,7 +817,9 @@ impl Core {
                 }
             }
             self.persistent.remove(&name);
+            return b.map_mem;
         }
+        0
     }
 
     /// glMap(Named)BufferRange: guest memory holding the range (its current contents unless

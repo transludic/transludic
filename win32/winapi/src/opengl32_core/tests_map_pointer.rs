@@ -22,3 +22,21 @@ fn the_map_pointer_follows_the_mapping() {
     b.map = None;
     assert_eq!(b.mapped_at(), 0);
 }
+
+/// ARB_vertex_buffer_object, BufferDataARB: a mapped buffer's new store is not mapped.
+#[test]
+fn a_new_store_is_not_mapped() {
+    let mut b = Buf {
+        map_mem: 0x9000,
+        map: Some(Mapping {
+            offset: 0,
+            len: 4,
+            access: 2,
+        }),
+        ..Buf::default()
+    };
+    b.new_store(vec![1, 2]);
+    assert_eq!(b.mapped_at(), 0);
+    assert!(b.map.is_none());
+    assert_eq!(b.data, [1, 2]);
+}

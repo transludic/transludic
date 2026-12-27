@@ -2305,15 +2305,16 @@ pub fn glDeleteBuffersARB(ctx: &mut Context, n: u32, buffers: u32) {
     }
     w(|f| {
         for k in names {
-            f.delete_buffer(k);
+            f.delete_buffer(ctx, k);
         }
     })
 }
 pub fn glIsBufferARB(_ctx: &mut Context, buffer: u32) -> u32 {
     with(|f| f.buffers.contains_key(&buffer) as u32).unwrap_or(0)
 }
+// Wine: include/wine/wgl.h glBufferDataARB
 pub fn glBufferDataARB(ctx: &mut Context, target: u32, size: u32, data: u32, _usage: u32) {
-    w(|f| f.buffer_data(&ctx.memory, target, size, data))
+    w(|f| f.buffer_data(ctx, target, size, data))
 }
 pub fn glBufferSubDataARB(ctx: &mut Context, target: u32, offset: u32, size: u32, data: u32) {
     w(|f| f.buffer_sub_data(&ctx.memory, target, offset, size, data))

@@ -49,6 +49,7 @@ const WBEM_E_LOCAL_CREDENTIALS: u32 = 0x8004_1064;
 /// returns it is listed as one, and a call to it logged by name.
 const E_NOT_SUPPORTED: u32 = 0x8004_100c;
 
+const WBEM_FLAG_RETURN_IMMEDIATELY: u32 = 0x10;
 const WBEM_FLAG_FORWARD_ONLY: u32 = 0x20;
 const CIM_STRING: u32 = 8;
 const CIM_UINT32: u32 = 19;
@@ -69,12 +70,15 @@ struct Object {
     taken: bool,
     /// An enumerator made with WBEM_FLAG_FORWARD_ONLY.
     forward_only: bool,
+    /// An enumerator of a class there isn't: Next tells the error.
+    unknown_class: bool,
 }
 
 const NEW: Object = Object {
     refs: 1,
     taken: false,
     forward_only: false,
+    unknown_class: false,
 };
 
 static OBJECTS: Mutex<BTreeMap<u32, Object>> = Mutex::new(BTreeMap::new());
@@ -296,12 +300,7 @@ pub mod IWbemLocator {
     pub static mut VTABLE: u32 = 0;
 
     pub fn try_new(ctx: &mut Context) -> Result<u32, u32> {
-        com::try_new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::try_new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     // Wine: dlls/wbemprox/tests/services.c test_IClientSecurity
@@ -349,7 +348,10 @@ pub mod IWbemLocator {
         }
         // Microsoft, "WMI Error Constants": "User specified a username/password/authority on a
         // local connection." (learn.microsoft.com/en-us/windows/win32/wmisdk/wmi-error-constants)
-        if strUser != 0 || strPassword != 0 || strAuthority != 0 {
+        // Wine 12's run of tools/wineprobe/wbemprox_chain.c gives S_OK for a user and password.
+        // An empty string names nobody (wbemprox_review1.c, "ConnectServer empty user").
+        let names = |p: u32| p != 0 && name_at(ctx, p).as_deref() != Some("");
+        if names(strUser) || names(strPassword) || names(strAuthority) {
             return WBEM_E_LOCAL_CREDENTIALS;
         }
         let made = IWbemServices::try_new(ctx);
@@ -395,12 +397,7 @@ pub mod IWbemServices {
     pub static mut VTABLE: u32 = 0;
 
     pub fn try_new(ctx: &mut Context) -> Result<u32, u32> {
-        com::try_new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::try_new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     /// IClientSecurity, which Windows' proxy also has, is refused: CoSetProxyBlanket is how
@@ -430,7 +427,8 @@ pub mod IWbemServices {
         release(ctx, this)
     }
 
-    /// The instances are there at once, so the flags matter only for WBEM_FLAG_FORWARD_ONLY.
+    /// The instances are there at once. With WBEM_FLAG_RETURN_IMMEDIATELY (a semisynchronous
+    /// call) an unknown class is the enumerator's to tell, at Next.
     // Wine: include/wbemcli.idl IWbemServices::CreateInstanceEnum
     #[win32_derive::dllexport]
     pub fn CreateInstanceEnum(
@@ -447,17 +445,21 @@ pub mod IWbemServices {
         let Some(class) = name_at(ctx, strFilter) else {
             return WBEM_E_INVALID_PARAMETER;
         };
-        if !class.eq_ignore_ascii_case(CLASS) {
+        let unknown_class = !class.eq_ignore_ascii_case(CLASS);
+        if unknown_class {
             crate::faked::hit_dyn(
                 "faked",
                 DLL,
                 &format!("CreateInstanceEnum of {class}: the only class is {CLASS}"),
             );
-            return WBEM_E_INVALID_CLASS;
+            if lFlags & WBEM_FLAG_RETURN_IMMEDIATELY == 0 {
+                return WBEM_E_INVALID_CLASS;
+            }
         }
         let made = IEnumWbemClassObject::try_new(ctx);
         let object = Object {
             forward_only: lFlags & WBEM_FLAG_FORWARD_ONLY != 0,
+            unknown_class,
             ..NEW
         };
         hand_out(ctx, ppEnum, made, object)
@@ -772,12 +774,7 @@ pub mod IEnumWbemClassObject {
     pub static mut VTABLE: u32 = 0;
 
     pub fn try_new(ctx: &mut Context) -> Result<u32, u32> {
-        com::try_new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::try_new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     // Wine: dlls/wbemprox/tests/services.c test_IClientSecurity
@@ -829,6 +826,9 @@ pub mod IEnumWbemClassObject {
         }
         if uCount == 0 {
             return S_OK;
+        }
+        if objects(|all| all.get(&this).is_some_and(|o| o.unknown_class)) {
+            return WBEM_E_INVALID_CLASS;
         }
         // Claimed under the lock, so that two threads don't both get it.
         let claimed = objects(|all| {
@@ -923,12 +923,7 @@ pub mod IWbemClassObject {
     pub static mut VTABLE: u32 = 0;
 
     pub fn try_new(ctx: &mut Context) -> Result<u32, u32> {
-        com::try_new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::try_new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     // Wine: dlls/wbemprox/tests/services.c test_IClientSecurity
@@ -963,7 +958,8 @@ pub mod IWbemClassObject {
         plFlavor: u32,
     ) -> u32 {
         // Microsoft, Get: lFlags must be 0. Without a pVal the type and flavor are still told
-        // (tools/wineprobe/wbemprox_chain.c, "Get NULL pVal").
+        // (tools/wineprobe/wbemprox_review1.c, "Get AdapterRAM, no VARIANT": type 0x13; "Get
+        // Name, no VARIANT": 0x8; flavor 0).
         if lFlags != 0 {
             return WBEM_E_INVALID_PARAMETER;
         }
@@ -972,8 +968,9 @@ pub mod IWbemClassObject {
         };
         let is = |property: &str| name.eq_ignore_ascii_case(property);
         let (vt, cim, value) = if is("AdapterRAM") {
-            let bytes = crate::d3d9::IDirect3DDevice9::GetAvailableTextureMem(ctx, 0);
-            (VT_I4, CIM_UINT32, adapter_ram(bytes))
+            // The adapter's whole memory, not what is still available (wbemprox_review1.c,
+            // "AdapterRAM: same").
+            (VT_I4, CIM_UINT32, adapter_ram(crate::d3d9::VIDMEM_BYTES))
         } else {
             let text = if is("Name") || is("Description") {
                 let Some(text) = adapter_description(ctx) else {

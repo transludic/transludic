@@ -264,8 +264,7 @@ fn prey_chain() {
         // "Numbers" (WMI): a uint32 property is VT_I4. Prey reads it signed.
         assert_eq!(ctx.memory.read::<u16>(VAR), 3);
         let ram = ctx.memory.read::<i32>(VAR + 8);
-        let d3d = crate::d3d9::IDirect3DDevice9::GetAvailableTextureMem(&mut ctx, 0);
-        assert_eq!(ram as u32, adapter_ram(d3d));
+        assert_eq!(ram as u32, adapter_ram(crate::d3d9::VIDMEM_BYTES));
         // The figure is the machine's.
         assert!(ram >= 0);
         // services.c:58-67: the last Release gives 0.
@@ -325,7 +324,8 @@ fn connect_server_paths() {
             assert_ne!(svc, 0, "{path}");
             assert_eq!(IWbemServices::Release(&mut ctx, svc), 0);
         }
-        // Microsoft, ConnectServer: the pointer is NULL on an error.
+        // The NULL pointer is Microsoft's page (ConnectServer); the recording (wbemprox_chain.c)
+        // leaves it untouched.
         let bad = [
             ("", WBEM_E_INVALID_NAMESPACE),             // :106
             (r"\", WBEM_E_INVALID_NAMESPACE),           // :107
@@ -365,7 +365,8 @@ fn connect_server_arguments() {
         || {
             let (mut ctx, locator) = setup();
             ctx.memory.write::<u32>(OUT, SENTINEL);
-            // probe: "ConnectServer NULL"
+            // probe: "ConnectServer NULL" (the code). The NULL pointer is Microsoft's page; the
+            // recording leaves it untouched.
             assert_eq!(
                 IWbemLocator::ConnectServer(&mut ctx, locator, 0, 0, 0, 0, 0, 0, 0, OUT),
                 WBEM_E_INVALID_PARAMETER
@@ -378,7 +379,8 @@ fn connect_server_arguments() {
                 WBEM_E_INVALID_PARAMETER
             );
             // "WMI Error Constants", WBEM_E_LOCAL_CREDENTIALS: "User specified a
-            // username/password/authority on a local connection."
+            // username/password/authority on a local connection." The recording (wbemprox_chain.c,
+            // "ConnectServer local with user and password") gives S_OK; this follows Microsoft.
             let word = wide(&mut ctx, STR2, "somebody");
             for (user, password, authority) in [(word, 0, 0), (0, word, 0), (0, 0, word)] {
                 ctx.memory.write::<u32>(OUT, SENTINEL);
@@ -411,7 +413,8 @@ fn create_instance_enum_arguments() {
                 enumerate(&mut ctx, svc, "Win32_NoSuchClass", 1),
                 (WBEM_E_INVALID_CLASS, 0)
             );
-            // Microsoft, CreateInstanceEnum: strFilter can't be NULL.
+            // Microsoft, CreateInstanceEnum: strFilter can't be NULL (Wine faults). The NULL
+            // pointer expected is our choice.
             ctx.memory.write::<u32>(OUT, SENTINEL);
             assert_eq!(
                 IWbemServices::CreateInstanceEnum(&mut ctx, svc, 0, 1, 0, OUT),
@@ -507,7 +510,7 @@ fn clone_and_forward_only() {
 
 /// Get. The types: Microsoft's Win32_VideoController (AdapterRAM uint32, the others string),
 /// "Numbers" (uint32 is VT_I4; query.c:483 the same) and include/wbemcli.idl (CIM types). The
-/// values are what Direct3D reports here.
+/// values are our Direct3D adapter's.
 #[test]
 fn get_properties() {
     in_own_process(concat!(module_path!(), "::get_properties"), || {
@@ -518,11 +521,10 @@ fn get_properties() {
 
         for name in ["AdapterRAM", "adapterram"] {
             assert_eq!(get(&mut ctx, obj, name, 0), 0, "{name}");
-            let mem = crate::d3d9::IDirect3DDevice9::GetAvailableTextureMem(&mut ctx, 0);
             // The whole VARIANT is written, its reserved words and unused bytes zero.
             assert_eq!(
                 ctx.memory.read::<[u32; 4]>(VAR),
-                [3, 0, adapter_ram(mem), 0]
+                [3, 0, adapter_ram(crate::d3d9::VIDMEM_BYTES), 0]
             );
             assert_eq!(ctx.memory.read::<u32>(TYPE), CIM_UINT32);
             // probe: "Get AdapterRAM" (flavor)
@@ -563,7 +565,8 @@ fn get_properties() {
             WBEM_E_INVALID_PARAMETER
         );
         assert_eq!(ctx.memory.read::<[u8; 16]>(VAR), [0xcc; 16]);
-        // probe: "Get NULL pVal": S_OK, and the type is told. The string isn't leaked.
+        // Without a VARIANT: S_OK, and the type is told (wbemprox_review1.c, "Get AdapterRAM,
+        // no VARIANT": 0x13; "Get Name, no VARIANT": 0x8). The string isn't leaked.
         let name = wide(&mut ctx, STR2, "AdapterRAM");
         assert_eq!(IWbemClassObject::Get(&mut ctx, obj, name, 0, 0, 0, 0), 0);
         let text = wide(&mut ctx, STR2, "Name");
@@ -640,6 +643,8 @@ fn iunknown() {
                 assert_eq!(ctx.memory.read::<u32>(OUT), this);
                 assert_eq!(release(&mut ctx, this), 1);
             }
+            // The NULL for a refused interface is Microsoft's page; the recording ("QueryInterface
+            // bogus") leaves it untouched.
             // IClientSecurity: a difference (services.c:75: S_OK on the services object).
             ctx.memory
                 .write(RIID, guid_bytes(0x0000013d_0000_0000_c000_000000000046));

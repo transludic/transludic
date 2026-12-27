@@ -10,6 +10,10 @@ use runtime::Context;
 /// nanosecond clock (runtime/src/lib.rs, `TSC`), 1 GHz; this must follow it.
 pub const TSC_MHZ: u32 = 1000;
 
+#[cfg(test)]
+#[path = "tests_tsc_rate.rs"]
+mod tests_tsc_rate;
+
 /// What cpuid says the program runs on.
 pub(crate) struct Processor {
     /// Leaf 0's vendor string.
@@ -17,7 +21,7 @@ pub(crate) struct Processor {
     /// "x86 Family F Model M Stepping S" ("Intel64 Family ..." for a 64-bit program), from
     /// leaf 1's signature. The spelling is the one
     /// tools/wineprobe/advapi32_processor.c recorded; there a 32-bit program reads "Intel64"
-    /// too, the system being 64-bit; ours runs on a 32-bit one, whose processors are "x86".
+    /// too, the system being 64-bit. "x86" for a 32-bit program is our choice.
     pub(crate) identifier: String,
     /// The processor's name. cpuid has no brand string (leaves 0x8000_0002-4), so this is the
     /// identifier and the vendor.
