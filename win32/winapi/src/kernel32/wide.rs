@@ -1166,8 +1166,8 @@ pub fn MoveFileExW(
 
 /// ReplaceFile: `replacement` takes `replaced`'s name, `replaced` going to `backup` first when
 /// one is named. Both must exist; a read-only or directory `replaced` and a replacement that
-/// can't be opened for writing and deleting (read-only, or open without sharing those) are
-/// refused before anything moves, as are a `replaced` not shared for deletion and a backup file
+/// can't be opened for writing and deleting (read-only, open without sharing those, or held by a
+/// writable or image mapping) are refused before anything moves, as are a `replaced` not shared for deletion and a backup file
 /// in use.
 // Wine: dlls/kernelbase/file.c ReplaceFileW. Wine moves `replaced` aside to a temporary file
 // and deletes it before moving the replacement in; the host's rename replaces it in one step
@@ -1219,6 +1219,14 @@ fn replace_file(
     }
     if super::share::conflicts(&super::share::key(replacement), 0xc001_0000, 0) {
         set_last_error(32); // ERROR_SHARING_VIOLATION
+        return false;
+    }
+    // A writable or image mapping holds the replacement's data as a writer's open would
+    // (testdata/replace_more.wine.txt); a read-only one doesn't stop the rename.
+    let key = super::share::key(replacement);
+    if let Some((error, why)) = super::k32file3::open_refusal(&key, true, false, false, false) {
+        super::share::log_refusal(replacement, error, why);
+        set_last_error(error);
         return false;
     }
     // What is in the way of `replaced` and `backup` is looked at before either file is renamed
