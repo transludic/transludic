@@ -96,8 +96,9 @@ fn offscreen(ctx: &mut Context, dd: u32) -> u32 {
 /// reports agree: only USER is the program's, with USER_PITCH (issue 1151: the pitch moves
 /// with the memory it describes).
 fn owners_agree(s: u32) -> bool {
-    let (surface, _) = surface_of(s).expect("surface");
-    let sb = surface.borrow();
+    let (addr, _) = surface_of(s).expect("surface");
+    let dd = super::lock();
+    let sb = dd.surface(addr).expect("surface");
     (sb.pixels == Some(USER)) == sb.user_memory
         && (sb.desc.lPitch_dwLinearSize == USER_PITCH) == sb.user_memory
 }
@@ -140,9 +141,13 @@ fn flip_moves_user_memory_with_the_pixels() {
             assert_eq!(IDirectDrawSurface::Flip(ctx, a, b, 0), DD::OK);
             assert!(owners_agree(a) && owners_agree(b), "after Flip(override)");
             assert_eq!(IDirectDrawSurface::Flip(ctx, a, 0, 0), DD::OK);
-            let (sa, _) = surface_of(a).expect("a");
-            assert_eq!(sa.borrow().pixels, Some(USER));
-            assert!(sa.borrow().user_memory);
+            let (sa_addr, _) = surface_of(a).expect("a");
+            {
+                let dd = super::lock();
+                let sa = dd.surface(sa_addr).expect("a surface");
+                assert_eq!(sa.pixels, Some(USER));
+                assert!(sa.user_memory);
+            }
         },
     );
 }
@@ -233,8 +238,12 @@ fn clipped_blt_clips_before_checking_as_wine() {
                 IDirectDrawSurface::Blt(ctx, s, RECT, 0, 0, COLORFILL, FX),
                 DD::OK
             );
-            let (surface, _) = surface_of(s).expect("surface");
-            let px = surface.borrow().pixels.expect("pixels");
+            let (addr, _) = surface_of(s).expect("surface");
+            let px = super::lock()
+                .surface(addr)
+                .expect("surface")
+                .pixels
+                .expect("pixels");
             let at = |x: u32, y: u32| ctx.memory.read::<u16>(px + y * 32 + x * 2);
             assert_eq!((at(0, 0), at(7, 7)), (0xf800, 0xf800));
             assert_ne!(at(8, 8), 0xf800);

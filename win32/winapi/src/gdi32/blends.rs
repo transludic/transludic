@@ -118,6 +118,8 @@ fn write_px32(mem: &mut runtime::Memory, bmp: &gdi32::Bitmap, x: u32, y: u32, rg
     } else {
         [r, g, b, 0xff]
     };
+    #[cfg(test)]
+    super::bitmap::test_in_draw();
     let at = u64::from(bmp.pixels)
         .saturating_add(u64::from(row_index(bmp, y)).saturating_mul(u64::from(bmp.stride())))
         .saturating_add(u64::from(x).saturating_mul(4));
@@ -190,15 +192,18 @@ pub fn GdiGradientFill(
         return false;
     };
 
-    let (bmp, mapping) = {
-        let gdi = gdi32::lock();
+    let (bmp, mapping, pin) = {
+        let mut gdi = gdi32::lock();
         let Some(dc) = gdi.dcs.get(hdc) else {
             drop(gdi);
             // Wine: dlls/gdi32/tests/bitmap.c test_GdiGradientFill: unknown DC sets 87.
             crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
             return false;
         };
-        (dc.bitmap().clone(), dc.mapping)
+        let (bmp, mapping) = (dc.bitmap().clone(), dc.mapping);
+        // (H55: the pixels stay until the last write, below.)
+        let pin = gdi.pin_pixels(&[bmp.pixels]);
+        (bmp, mapping, pin)
     };
 
     let mut mesh = Vec::with_capacity(mesh_count);
@@ -403,5 +408,6 @@ pub fn GdiGradientFill(
         }
         _ => return false,
     }
+    pin.release(ctx);
     true
 }

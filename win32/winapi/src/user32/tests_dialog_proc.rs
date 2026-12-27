@@ -207,9 +207,9 @@ fn imported_def_dlg_proc() {
         let dlg = CreateDialogParamA(ctx, 0, 0, HWND::null(), CALLBACK_4, 0);
         assert_eq!(GetWindowLongA(ctx, dlg, GWL_WNDPROC), IMPORTED);
         assert_eq!(SendMessageA(ctx, dlg, MY_MSG, 0, 0), 42);
-        for proc in [DEF_DLG_PROC_A, IMPORTED] {
-            SetWindowLongA(ctx, dlg, DWLP_DLGPROC, proc);
-            assert_eq!(SendMessageA(ctx, dlg, MY_MSG, 0, 0), 0, "{proc:#x}");
+        for wndproc in [DEF_DLG_PROC_A, IMPORTED] {
+            SetWindowLongA(ctx, dlg, DWLP_DLGPROC, wndproc);
+            assert_eq!(SendMessageA(ctx, dlg, MY_MSG, 0, 0), 0, "{wndproc:#x}");
         }
     });
 }
@@ -231,17 +231,17 @@ fn wide_dialogs() {
         let wide: Vec<u8> = "Hi\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
         crate::guest::write_bytes(&mut ctx.memory, STR, &wide);
         let out = STR + 0x100;
-        for (proc, title) in [
+        for (wndproc, title) in [
             (DEF_DLG_PROC_A, &b"H\0"[..]),
             (DEF_DLG_PROC_W, &b"Hi\0"[..]),
         ] {
-            assert_eq!(CallWindowProcW(ctx, proc, a, WM_SETTEXT, 0, STR), 1);
+            assert_eq!(CallWindowProcW(ctx, wndproc, a, WM_SETTEXT, 0, STR), 1);
             let n = GetWindowTextA(ctx, a, out, 16) as usize;
-            assert_eq!(n + 1, title.len(), "{proc:#x}");
+            assert_eq!(n + 1, title.len(), "{wndproc:#x}");
             assert_eq!(
                 ctx.memory.read::<[u8; 3]>(out)[..title.len()],
                 *title,
-                "{proc:#x}"
+                "{wndproc:#x}"
             );
         }
     });
@@ -436,7 +436,7 @@ fn builtin_dialog_procedures_by_kind() {
             const WM_GETTEXT: u32 = 0x000d;
             let ansi = b"deftest\0".to_vec();
             let wide_text = wide("deftest");
-            for (call_w, proc, expect) in [
+            for (call_w, wndproc, expect) in [
                 (false, proc_a, &ansi),
                 (false, proc_w, &wide_text),
                 (true, proc_a, &ansi),
@@ -444,9 +444,9 @@ fn builtin_dialog_procedures_by_kind() {
             ] {
                 crate::guest::write_bytes(&mut ctx.memory, BUF, &[0xcc; 32]);
                 if call_w {
-                    CallWindowProcW(ctx, proc, h, WM_GETTEXT, 120, BUF);
+                    CallWindowProcW(ctx, wndproc, h, WM_GETTEXT, 120, BUF);
                 } else {
-                    CallWindowProcA(ctx, proc, h, WM_GETTEXT, 120, BUF);
+                    CallWindowProcA(ctx, wndproc, h, WM_GETTEXT, 120, BUF);
                 }
                 let got: Vec<u8> = (0..expect.len() as u32)
                     .map(|i| ctx.memory.read::<u8>(BUF + i))
@@ -454,7 +454,7 @@ fn builtin_dialog_procedures_by_kind() {
                 assert_eq!(
                     &got,
                     expect,
-                    "CallWindowProc{} {proc:#x}",
+                    "CallWindowProc{} {wndproc:#x}",
                     if call_w { "W" } else { "A" }
                 );
             }

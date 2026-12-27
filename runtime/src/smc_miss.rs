@@ -18,20 +18,17 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Why the interpreter runs from an address.
-#[cfg_attr(
-    any(
-        not(feature = "interp"),
-        feature = "guest-fold",
-        feature = "null_page_check"
-    ),
-    allow(dead_code)
-)]
+#[cfg_attr(feature = "null_page_check", allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Why {
     /// A byte check in compiled code found other bytes.
     Rewritten,
     /// A jump or call to code the translation doesn't have.
     Untranslated,
+    /// A translated block whose compiled entry was dropped (kept.rs) was unexpectedly dispatched.
+    Dropped,
+    /// A function tc IR refused to lower (F1 / R4), running in the interpreter.
+    Refused,
 }
 
 /// How often a site left for the interpreter, and the instructions interpreted then.
@@ -61,7 +58,7 @@ impl Drop for Outer {
 
 /// A function's run left at `pc`, where the bytes aren't the ones compiled: on from there in
 /// the interpreter. Returns where the function returned to, as `tcir::enter` does.
-#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+#[cfg(not(feature = "null_page_check"))]
 #[cold]
 #[inline(never)]
 pub(crate) fn run(ctx: &mut crate::Context, pc: u32) -> u32 {
@@ -74,10 +71,7 @@ pub(crate) fn run(ctx: &mut crate::Context, pc: u32) -> u32 {
     )
 }
 
-#[cfg_attr(
-    any(feature = "guest-fold", feature = "null_page_check"),
-    allow(dead_code)
-)]
+#[cfg_attr(feature = "null_page_check", allow(dead_code))]
 pub(crate) fn enter(pc: u32, why: Why) -> Outer {
     let mut sites = SITES.lock().unwrap();
     let site: &'static Site = sites
@@ -106,6 +100,8 @@ pub(crate) fn report() -> String {
             let name = match why {
                 Why::Rewritten => "site",
                 Why::Untranslated => "entry",
+                Why::Dropped => "dropped",
+                Why::Refused => "refused",
             };
             let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
             format!("{name} {pc:#x} {} {}\n", n(&s.exits), n(&s.steps))

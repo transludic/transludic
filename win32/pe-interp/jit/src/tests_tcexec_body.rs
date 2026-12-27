@@ -3,12 +3,13 @@
 //! compared with the interpreter: what comes back from a call, every way out of a function, and
 //! the entries in its middle.
 
-use crate::calls::X86_64;
+use crate::calls::{X86_64, X86_64_CHECKED};
 use crate::ir::Region;
 use crate::llvm;
 use crate::tests_exec::Asm;
 use crate::tests_tcexec_fns::{
-    CODE, DATA, DONE, Loaded, SPAN, WVALS, b, check_linked_call, install_leaf, load_modules, stubs,
+    CODE, DATA, DONE, Loaded, SPAN, WVALS, b, check_linked_call, install_leaf, load_modules_folded,
+    stubs,
 };
 use iced_x86::code_asm::*;
 use runtime::{CPU, Context, Memory};
@@ -59,6 +60,29 @@ pub(crate) fn link_predicted(
     returns_flags: Option<&[u32]>,
     predict: &[u32],
 ) -> Option<Linked> {
+    link_predicted_row(
+        name,
+        funs,
+        rust,
+        depths,
+        facts,
+        returns_flags,
+        predict,
+        &X86_64,
+    )
+}
+
+/// `link_predicted` on a chosen target row (`X86_64` or `X86_64_CHECKED`).
+pub(crate) fn link_predicted_row(
+    name: &str,
+    funs: Vec<Asm>,
+    rust: Vec<Asm>,
+    depths: &HashMap<u32, HashMap<u32, usize>>,
+    facts: llvm::BodyFacts,
+    returns_flags: Option<&[u32]>,
+    predict: &[u32],
+    row: &'static crate::calls::Row,
+) -> Option<Linked> {
     let mut ctx = Context::new(
         CPU::default(),
         0,
@@ -84,6 +108,7 @@ pub(crate) fn link_predicted(
         &callees,
         |pc| pc,
         |plan| {
+            plan.registers = Some(row);
             plan.depths = Some(depths);
             plan.bodies = facts;
             if let Some(marks) = returns_flags {
@@ -117,7 +142,8 @@ pub(crate) fn link_regions<'a>(
 ) -> Option<Linked> {
     let by_pc: HashMap<u32, &Region> = regions.iter().map(|r| (r.pc, r)).collect();
     let mut plan = llvm::Indirect::new(regions, &[], |_| true);
-    plan.registers = Some(&X86_64);
+    let host_row = crate::calls::Row::of(std::env::consts::ARCH).unwrap_or(&X86_64);
+    plan.registers = Some(host_row);
     set(&mut plan);
     let resolve = |pc| Some(format!("tcc_{:x}", owner(pc)));
     let text: Vec<String> = regions
@@ -130,7 +156,7 @@ pub(crate) fn link_regions<'a>(
     let stubs = stubs(callees);
     let mut modules: Vec<&str> = text.iter().map(String::as_str).collect();
     modules.push(&stubs);
-    let m = load_modules(&modules, name, &[CODE])?;
+    let m = load_modules_folded(&modules, name, &[CODE], plan.addresses.is_folded())?;
     Some(Linked { ctx, m, text })
 }
 
@@ -189,7 +215,12 @@ fn registers_cross_calls() {
     let Some(mut l) = link("body_registers", vec![caller, middle, leaf], vec![]) else {
         return;
     };
-    assert!(l.text[0].contains("call x86_regcallcc"), "{}", l.text[0]);
+    let cc = if cfg!(target_arch = "aarch64") {
+        "call preserve_nonecc"
+    } else {
+        "call x86_regcallcc"
+    };
+    assert!(l.text[0].contains(cc), "{}", l.text[0]);
     l.run(DONE, none);
 }
 
@@ -238,6 +269,39 @@ fn recursion_and_the_depth_bound() {
     assert_eq!(l.ctx.depth, 2);
 }
 
+/// `link` on the explicit finite-depth checked x86-64 row (`X86_64_CHECKED`), for tests that
+/// explicitly lower `limit` (`THESEUS_MAX_DEPTH` / `ucdiff` checked path).
+fn link_checked(name: &str, funs: Vec<Asm>, rust: Vec<Asm>) -> Option<Linked> {
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let n = funs.len() as u32;
+    let regions: Vec<Region> = (0..)
+        .zip(funs)
+        .map(|(k, f)| install_leaf(&mut ctx, at(k), f))
+        .collect();
+    let mut callees = BTreeSet::new();
+    for (k, f) in (n..).zip(rust) {
+        install_leaf(&mut ctx, at(k), f);
+        callees.insert(at(k));
+    }
+    link_regions(
+        name,
+        ctx,
+        &regions,
+        &callees,
+        |pc| pc,
+        |plan| {
+            plan.registers = Some(&X86_64_CHECKED);
+        },
+    )
+}
+
 /// The call at the bound isn't made: the function is left at the callee's start.
 #[test]
 fn a_refused_call_leaves() {
@@ -266,7 +330,7 @@ fn a_refused_call_leaves() {
             a.ret()
         }),
     ];
-    let Some(mut l) = link("body_refused", funs, vec![]) else {
+    let Some(mut l) = link_checked("body_refused", funs, vec![]) else {
         return;
     };
     // `enter` counts one call; the depth is 2 when it starts.
@@ -615,7 +679,7 @@ fn vector_parts_at_the_depth_bound() {
             })
         };
         let funs = (0..4).map(link_one).collect();
-        let Some(mut l) = link("body_vector_bound", funs, vec![]) else {
+        let Some(mut l) = link_checked("body_vector_bound", funs, vec![]) else {
             return;
         };
         let prep = |ctx: &mut Context| {
@@ -634,7 +698,7 @@ fn vector_parts_at_the_depth_bound() {
 
 /// `link`, with the facts of which vector words go over each call. `direct`: called by code
 /// outside, which reads every word it gets back.
-fn link_words(name: &str, funs: Vec<Asm>, direct: &[u32]) -> Option<Linked> {
+fn link_words(name: &str, funs: Vec<Asm>, direct: &[u32], checked: bool) -> Option<Linked> {
     use crate::facts::{self, Callers};
     let mut ctx = Context::new(
         CPU::default(),
@@ -658,7 +722,12 @@ fn link_words(name: &str, funs: Vec<Asm>, direct: &[u32]) -> Option<Linked> {
     };
     let lanes = facts::lanes::analyze(&refs, &facts, &callers);
     let words = lanes.into_iter().map(|(pc, f)| (pc, f.words)).collect();
-    let set = |plan: &mut llvm::Indirect<'_>| plan.words = Some(words);
+    let set = |plan: &mut llvm::Indirect<'_>| {
+        if checked {
+            plan.registers = Some(&X86_64_CHECKED);
+        }
+        plan.words = Some(words);
+    };
     link_regions(name, ctx, &regions, &BTreeSet::new(), |pc| pc, set)
 }
 
@@ -697,7 +766,7 @@ fn vector_words_cross_calls() {
         (0..4).map(one).collect::<Vec<Asm>>()
     });
     for funs in flows.chain(chains) {
-        let Some(mut l) = link_words("body_vector_words", funs, &[CODE]) else {
+        let Some(mut l) = link_words("body_vector_words", funs, &[CODE], true) else {
             return;
         };
         for limit in [2, 3, 4, 9] {
@@ -738,7 +807,7 @@ fn vector_words_nobody_reads() {
         a.movups(xmmword_ptr(edi + 16), xmm0)?;
         a.ret()
     });
-    let Some(l) = link_words("body_vector_nobody", vec![caller, callee], &[]) else {
+    let Some(l) = link_words("body_vector_nobody", vec![caller, callee], &[], false) else {
         return;
     };
     for text in &l.text {
@@ -950,7 +1019,12 @@ fn x87_double_result() {
             facts,
             None,
         ) {
-            assert!(l.text[1].contains("fp, 11"));
+            let fp_idx = if cfg!(target_arch = "aarch64") {
+                "fp, 8"
+            } else {
+                "fp, 11"
+            };
+            assert!(l.text[1].contains(fp_idx));
             l.run(DONE, |ctx| {
                 ctx.cpu.fpu.st_top = 8;
                 ctx.memory.write::<f64>(ctx.cpu.regs.esi, -3.25);
@@ -1056,7 +1130,7 @@ fn wasm_chunk_tail_call() {
 }
 
 /// Build strict `BodyFacts` (with `fill_regs`) for a set of regions whose entry point is `at(0)`.
-fn facts_with_regs(regions: &[Region]) -> llvm::BodyFacts {
+pub(crate) fn facts_with_regs(regions: &[Region]) -> llvm::BodyFacts {
     use crate::facts;
     let refs: Vec<&Region> = regions.iter().collect();
     let opt = facts::Options {
@@ -1072,7 +1146,15 @@ fn facts_with_regs(regions: &[Region]) -> llvm::BodyFacts {
         pointer_pass: facts::POINTER_PASS_UNKNOWN,
         pops: true,
     };
-    let analyzed = facts::analyze_closed(&refs, opt, &|_| None, &|_| false, [0; 3]).0;
+    let analyzed = facts::analyze_closed(
+        &refs,
+        opt,
+        &|_| None,
+        &|_| false,
+        [0; 3],
+        facts::POINTER_REGS_OUTSIDE,
+    )
+    .0;
     let direct: BTreeSet<u32> = [at(0)].into_iter().collect();
     let callers = facts::Callers {
         open: &|_| false,
@@ -1311,4 +1393,719 @@ fn body_partial_reg_and_side_exit_near_misses() {
         return;
     };
     l.run(DONE, |_| {});
+}
+
+/// A loop header with BOTH a widened `phi i64` pointer (`%bN_p4z` -> `trunc` to `%bN_p4`) and
+/// `LateFlags` shared replay referencing that pointer (`add esi, 4; cmp esi, end; jb loop`):
+/// the `trunc` must precede `LateFlags`'s replayed instructions so LLVM IR dominance holds.
+#[test]
+fn late_flags_after_widened_phi_trunc() {
+    let _serial = crate::tests_exec::serial();
+    let make = || {
+        let caller = b(|a| {
+            let mut loop_head = a.create_label();
+            a.mov(esi, DATA)?;
+            a.mov(edx, 0)?;
+            a.set_label(&mut loop_head)?;
+            a.mov(eax, dword_ptr(esi))?;
+            a.push(eax)?;
+            a.call(at(1) as u64)?;
+            a.add(esp, 4)?;
+            a.add(edx, eax)?;
+            a.add(esi, 4)?;
+            a.cmp(esi, DATA + 16)?;
+            a.jb(loop_head)?;
+            a.mov(eax, edx)?;
+            a.ret()
+        });
+        // Leaf that reads CF so the caller passes `%b1_p8` on the hot path
+        // (`cold_flags.is_empty()`), triggering `LateFlags::emit_shared` after `trunc`.
+        let callee = b(|a| {
+            a.mov(eax, dword_ptr(esp + 4))?;
+            a.adc(eax, 1)?;
+            a.ret()
+        });
+        (caller, callee)
+    };
+    let (caller, callee) = make();
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let regions = [
+        install_leaf(&mut ctx, at(0), caller),
+        install_leaf(&mut ctx, at(1), callee),
+    ];
+    let by_pc: HashMap<u32, &Region> = regions.iter().map(|r| (r.pc, r)).collect();
+    let plan = llvm::Indirect::new(&regions, &[], |_| true);
+    let (ll, _) = llvm::module_tc_linked(
+        &regions[0],
+        &by_pc,
+        &|pc| Some(format!("tcc_{pc:x}")),
+        &plan,
+    );
+    let trunc_at = ll
+        .find("%b1_p4 = trunc i64 %b1_p4z to i32")
+        .unwrap_or_else(|| panic!("expected widened-phi trunc in b1:\n{ll}"));
+    let late_at = ll
+        .find("%b1_late")
+        .unwrap_or_else(|| panic!("expected LateFlags shared replay in b1:\n{ll}"));
+    assert!(
+        trunc_at < late_at,
+        "trunc must precede LateFlags shared replay:\n{ll}"
+    );
+    let Some(_) = crate::tests_tcexec_rep::optimized(&ll, "late_flags_after_widened_phi_trunc")
+    else {
+        return;
+    };
+    let (caller, callee) = make();
+    let Some(mut l) = link(
+        "late_flags_after_widened_phi_trunc",
+        vec![caller, callee],
+        vec![],
+    ) else {
+        return;
+    };
+    l.run(DONE, |ctx| {
+        for i in 0..4u32 {
+            ctx.memory.write::<u32>(DATA + i * 4, (i + 1) * 10);
+        }
+    });
+}
+
+/// Every instruction line inside `@tr_via` and `@tr_via_iat` is indented by two spaces so text
+/// passes (`web/ir_loops.py`) do not mistake an instruction for a basic-block label.
+#[test]
+fn shared_via_lines_are_indented() {
+    for (name, ir) in [
+        ("shared_via", llvm::tcir_via_only(&X86_64, "")),
+        (
+            "shared_via_iat",
+            llvm::tcir_via_iat_only(&X86_64, "tcir_iat_table", ""),
+        ),
+    ] {
+        let mut in_body = false;
+        for line in ir.lines() {
+            if line.starts_with("define ") {
+                in_body = true;
+                continue;
+            }
+            if line == "}" {
+                in_body = false;
+                continue;
+            }
+            if !in_body || line.is_empty() {
+                continue;
+            }
+            if !line.ends_with(':') {
+                assert!(
+                    line.starts_with("  "),
+                    "{name}: unindented instruction line: {line:?}\n{ir}"
+                );
+            }
+        }
+    }
+}
+
+/// Regression test for issue 3457 (H501, UT99 `MSVCRT.dll!__mtold12`): a constant held in a
+/// callee-saved register (`ebx = 0x8000`) across a direct call and tested (`test ebx, eax`) at
+/// the bottom of a loop must stay live across the call rather than becoming `undef`.
+#[test]
+fn body_const_param_across_call_ut99_loop() {
+    let _serial = crate::tests_exec::serial();
+    // at(0): exact UT99 MSVCRT.dll!__mtold12 shape (`push ebx; mov ebx, 0x8000; loop: call at(1);
+    // test ebx, eax; jnz done; dec ecx; jnz loop; done: mov eax, ecx; pop ebx; ret`).
+    // Because `pop ebx` kills `ebx` before `ret`, `ebx` is NOT live via `PASS` after the call —
+    // only `test ebx, eax` keeps it live.
+    let caller = b(|a| {
+        let mut loop_top = a.create_label();
+        let mut done = a.create_label();
+        a.push(ebx)?;
+        a.mov(ebx, 0x8000u32)?;
+        a.mov(ecx, 16u32)?;
+        a.set_label(&mut loop_top)?;
+        a.call(at(1) as u64)?;
+        a.test(ebx, eax)?;
+        a.jnz(done)?;
+        a.dec(ecx)?;
+        a.jnz(loop_top)?;
+        a.set_label(&mut done)?;
+        a.mov(eax, ecx)?;
+        a.pop(ebx)?;
+        a.ret()
+    });
+    // at(1): shifts eax left by 1, preserving ebx and ecx (like `__shl_12`).
+    let callee = b(|a| {
+        a.shl(eax, 1)?;
+        a.ret()
+    });
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let regions = vec![
+        install_leaf(&mut ctx, at(0), caller),
+        install_leaf(&mut ctx, at(1), callee),
+    ];
+    let bodies = facts_with_regs(&regions);
+    let call_at = regions[0]
+        .blocks
+        .iter()
+        .find_map(|b| match b.ops.last() {
+            Some(crate::ir::Op::Call(c)) => Some(c.exit.at),
+            _ => None,
+        })
+        .unwrap();
+    assert_ne!(
+        bodies
+            .call_regs
+            .get(&(at(0), call_at))
+            .copied()
+            .unwrap_or(0xff)
+            & (1 << 3),
+        0,
+        "EBX must remain live across the call (call_regs={:?})",
+        bodies.call_regs
+    );
+    assert_ne!(
+        bodies
+            .cont_regs
+            .get(&(at(0), call_at))
+            .copied()
+            .unwrap_or(0xff)
+            & (1 << 3),
+        0,
+        "EBX must remain live at the continuation (cont_regs={:?})",
+        bodies.cont_regs
+    );
+    let mut l = link_regions(
+        "body_ut99_loop",
+        ctx,
+        &regions,
+        &BTreeSet::new(),
+        |pc| pc,
+        |plan| {
+            plan.bodies = bodies;
+            plan.return_flags([at(0)].into_iter().collect());
+            plan.read_flags(BTreeSet::new());
+        },
+    )
+    .expect("LLVM tools required for body_const_param_across_call_ut99_loop");
+    for start in [0x1000u32, 0x0100, 0x4000, 0x0001, 0x0000] {
+        l.run(DONE, |ctx| {
+            ctx.cpu.regs.eax = start;
+        });
+    }
+}
+
+/// Regression test for issue 3457 (H501): dataflow constants in `add`, `and 0`, `or -1`, and
+/// both-sides-zero `and` across a call must execute identically to the interpreter.
+#[test]
+fn body_dataflow_const_bin_and_zeros_survive_call() {
+    let _serial = crate::tests_exec::serial();
+    let cases: Vec<(&str, Asm)> = vec![
+        (
+            "add_two_const_params",
+            b(|a| {
+                a.push(ebx)?;
+                a.push(esi)?;
+                a.mov(ebx, 13u32)?;
+                a.mov(esi, 29u32)?;
+                a.call(at(1) as u64)?;
+                a.lea(ebx, ebx + esi)?;
+                a.add(eax, ebx)?;
+                a.pop(esi)?;
+                a.pop(ebx)?;
+                a.ret()
+            }),
+        ),
+        (
+            "and_zero_param",
+            b(|a| {
+                a.push(ebx)?;
+                a.xor(ebx, ebx)?;
+                a.call(at(1) as u64)?;
+                a.and(eax, ebx)?;
+                a.pop(ebx)?;
+                a.ret()
+            }),
+        ),
+        (
+            "or_neg1_param",
+            b(|a| {
+                a.push(ebx)?;
+                a.mov(ebx, !0u32)?;
+                a.call(at(1) as u64)?;
+                a.or(eax, ebx)?;
+                a.pop(ebx)?;
+                a.ret()
+            }),
+        ),
+        (
+            "both_sides_zero_params",
+            b(|a| {
+                a.push(ebx)?;
+                a.push(esi)?;
+                a.xor(ebx, ebx)?;
+                a.xor(esi, esi)?;
+                a.call(at(1) as u64)?;
+                a.or(ebx, 0)?;
+                a.or(esi, 0)?;
+                a.and(ebx, esi)?;
+                a.mov(eax, ebx)?;
+                a.pop(esi)?;
+                a.pop(ebx)?;
+                a.ret()
+            }),
+        ),
+    ];
+    for (name, caller) in cases {
+        // Helper callee preserves all callee-saved registers and mixes EAX.
+        let callee = b(|a| {
+            a.add(eax, 3)?;
+            a.ret()
+        });
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
+        let regions = vec![
+            install_leaf(&mut ctx, at(0), caller),
+            install_leaf(&mut ctx, at(1), callee),
+        ];
+        let bodies = facts_with_regs(&regions);
+        let mut l = link_regions(
+            &format!("body_h501_{name}"),
+            ctx,
+            &regions,
+            &BTreeSet::new(),
+            |pc| pc,
+            |plan| {
+                plan.bodies = bodies;
+                plan.return_flags([at(0)].into_iter().collect());
+                plan.read_flags(BTreeSet::new());
+            },
+        )
+        .expect("LLVM tools required for body_dataflow_const_bin_and_zeros_survive_call");
+        for start in [0u32, 0x1234_5678, 0xffff_fffe] {
+            l.run(DONE, |ctx| {
+                ctx.cpu.regs.eax = start;
+            });
+        }
+    }
+}
+
+/// Red Alert's timer check (50bc6c, issue 3457): the address of the timer's start is a constant in
+/// ecx across the call that reads the clock, which leaves ecx alone, and is then the base of a
+/// load. Lost there, the start came from address 1 and the time was always up. `one_way`: only the
+/// call leads to the load; `two_ways`: the clock may be missing, as in the game.
+#[test]
+fn body_dataflow_const_is_a_load_s_address_after_a_call() {
+    const TIMER: u32 = DATA + 0x40;
+    const CLOCK: u32 = DATA + 0x80;
+    const CLOCK_AT: u32 = DATA + 0x20;
+    let _serial = crate::tests_exec::serial();
+    let one_way = b(|a| {
+        a.mov(ecx, TIMER)?;
+        a.mov(eax, dword_ptr(CLOCK_AT))?;
+        a.call(at(1) as u64)?;
+        a.sub(eax, dword_ptr(ecx + 1))?;
+        a.xor(ecx, ecx)?;
+        a.ret()
+    });
+    let two_ways = b(|a| {
+        let mut call = a.create_label();
+        let mut read = a.create_label();
+        a.mov(edx, dword_ptr(CLOCK_AT))?;
+        a.mov(ecx, TIMER)?;
+        a.test(edx, edx)?;
+        a.jne(call)?;
+        a.xor(eax, eax)?;
+        a.jmp(read)?;
+        a.set_label(&mut call)?;
+        a.mov(eax, edx)?;
+        a.call(at(1) as u64)?;
+        a.set_label(&mut read)?;
+        a.sub(eax, dword_ptr(ecx + 1))?;
+        a.xor(ecx, ecx)?;
+        a.ret()
+    });
+    for (name, caller) in [("one_way", one_way), ("two_ways", two_ways)] {
+        // 5a2d70, instruction by instruction.
+        let clock = b(|a| {
+            a.push(ebp)?;
+            a.mov(ebp, esp)?;
+            a.sub(esp, 4)?;
+            a.mov(dword_ptr(ebp - 4), eax)?;
+            a.mov(eax, dword_ptr(ebp - 4))?;
+            a.mov(eax, dword_ptr(eax + 0xc))?;
+            a.mov(esp, ebp)?;
+            a.pop(ebp)?;
+            a.ret()
+        });
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
+        let regions = vec![
+            install_leaf(&mut ctx, at(0), caller),
+            install_leaf(&mut ctx, at(1), clock),
+        ];
+        let bodies = facts_with_regs(&regions);
+        let site = (at(0), {
+            let call = regions[0].blocks.iter().find_map(|b| match b.ops.last() {
+                Some(crate::ir::Op::Call(c)) => Some(c.exit.at),
+                _ => None,
+            });
+            call.unwrap()
+        });
+        // Every register is live at a site without a mask.
+        let live = |masks: &std::collections::BTreeMap<(u32, u32), u8>| {
+            masks.get(&site).copied().unwrap_or(0xff)
+        };
+        let (to_call, after) = (live(&bodies.call_regs), live(&bodies.cont_regs));
+        let mut l = link_regions(
+            &format!("body_const_address_{name}"),
+            ctx,
+            &regions,
+            &BTreeSet::new(),
+            |pc| pc,
+            |plan| {
+                plan.bodies = bodies;
+                plan.return_flags([at(0)].into_iter().collect());
+                plan.read_flags(BTreeSet::new());
+            },
+        )
+        .expect("LLVM tools required for body_dataflow_const_is_a_load_s_address_after_a_call");
+        // Without a clock `one_way` reads the word at 0xc, and `two_ways` doesn't call.
+        for clock in [CLOCK, 0] {
+            l.run(DONE, |ctx| {
+                for (at, v) in [
+                    (CLOCK_AT, clock),
+                    (CLOCK + 0xc, 0x0012_3456),
+                    (TIMER + 1, 0x0012_3450),
+                    (1, 0x7654_3210),
+                ] {
+                    ctx.memory.bytes[at as usize..][..4].copy_from_slice(&v.to_le_bytes());
+                }
+            });
+        }
+        // The wrong value needs LLVM to choose one for the lost register, so ask the facts too.
+        let ecx_bit = 1 << 1;
+        assert_ne!(to_call & ecx_bit, 0, "{name}: ecx isn't handed to the call");
+        assert_ne!(after & ecx_bit, 0, "{name}: ecx isn't kept after the call");
+    }
+}
+
+/// Install a function at `pc` with a jump-table target list at its first instruction (`jmp [mem]`),
+/// and write the jump table's 32-bit target words into guest memory at `table_addr`.
+fn install_jump_table(
+    ctx: &mut Context,
+    pc: u32,
+    body: Asm,
+    table_addr: u32,
+    arms: &[u32],
+) -> (Region, u32) {
+    let mut a = CodeAssembler::new(32).unwrap();
+    body(&mut a).unwrap();
+    let code = a.assemble(pc as u64).unwrap();
+    assert!(code.len() <= SPAN as usize);
+    ctx.memory.bytes[pc as usize..][..code.len()].copy_from_slice(&code);
+    for (k, &target) in arms.iter().enumerate() {
+        let off = table_addr as usize + k * 4;
+        ctx.memory.bytes[off..off + 4].copy_from_slice(&target.to_le_bytes());
+    }
+    let mut dec = iced_x86::Decoder::with_ip(32, &code, pc as u64, 0);
+    let insns: Vec<iced_x86::Instruction> = dec.iter().collect();
+    let jmp_at = insns.last().unwrap().ip32();
+    let f = crate::front::tcfn::form(pc, &[(pc, &insns)])
+        .unwrap()
+        .with_jumps(HashMap::from([(jmp_at, arms.to_vec())]));
+    let r = crate::front::tcfn::lower(&f).0;
+    crate::ir::verify(&r).unwrap();
+    llvm::tc_check(&r).unwrap();
+    (r, jmp_at)
+}
+
+/// Regression test for issue 3461 (H505): a jump table sharing one `at` across a narrow arm
+/// (reading only ECX) and a full arm (reading all 7 non-ESP registers) must widen `call_regs`
+/// to ALL in BOTH orders, and execute identically to the interpreter.
+#[test]
+fn body_h505_jump_table_mixed_arms() {
+    let _serial = crate::tests_exec::serial();
+    const TABLE: u32 = DATA + 0x200;
+    for (label, arms) in [
+        ("narrow_then_full", [at(2), at(3)]),
+        ("full_then_narrow", [at(3), at(2)]),
+    ] {
+        // at(0) calls at(1) and only uses returned EAX, so own_out(at(1)) = EAX.
+        let caller = b(|a| {
+            a.push(ebx)?;
+            a.push(esi)?;
+            a.push(edi)?;
+            a.push(ebp)?;
+            a.call(at(1) as u64)?;
+            a.pop(ebp)?;
+            a.pop(edi)?;
+            a.pop(esi)?;
+            a.pop(ebx)?;
+            a.ret()
+        });
+        // at(1) computes EDX..EBP locally before the jump table: with H505 unfixed,
+        // `jump()` passes `undef` for them on the full arm and LLVM drops these loads.
+        let disp = b(|a| {
+            a.mov(edx, 0x1111_0001u32)?;
+            a.mov(ebx, 0x2222_0002u32)?;
+            a.mov(esi, 0x3333_0003u32)?;
+            a.mov(edi, 0x4444_0004u32)?;
+            a.mov(ebp, 0x5555_0005u32)?;
+            a.jmp(dword_ptr(eax * 4 + TABLE as i32))
+        });
+        let narrow = b(|a| {
+            a.mov(eax, ecx)?;
+            a.ret()
+        });
+        let full = b(|a| {
+            a.add(eax, ecx)?;
+            a.add(eax, edx)?;
+            a.add(eax, ebx)?;
+            a.add(eax, esi)?;
+            a.add(eax, edi)?;
+            a.add(eax, ebp)?;
+            a.ret()
+        });
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
+        let r0 = install_leaf(&mut ctx, at(0), caller);
+        let (r1, jmp_at) = install_jump_table(&mut ctx, at(1), disp, TABLE, &arms);
+        let r2 = install_leaf(&mut ctx, at(2), narrow);
+        let r3 = install_leaf(&mut ctx, at(3), full);
+        let regions = vec![r0, r1, r2, r3];
+        let bodies = facts_with_regs(&regions);
+        let got_mask = bodies.call_regs.get(&(at(1), jmp_at)).copied();
+        let mut l = link_regions(
+            &format!("body_h505_jt_{label}"),
+            ctx,
+            &regions,
+            &BTreeSet::new(),
+            |pc| pc,
+            |plan| {
+                plan.bodies = bodies;
+            },
+        )
+        .expect("LLVM tools required for body_h505_jump_table_mixed_arms");
+        for idx in [0u32, 1u32] {
+            l.run(DONE, |ctx| {
+                ctx.cpu.regs.eax = idx;
+            });
+        }
+        assert_eq!(
+            got_mask, None,
+            "{label}: mixed narrow+ALL jump table must widen call_regs to ALL"
+        );
+    }
+}
+
+/// Regression test for issue 3461 (H505): a `jcc` with two tail jumps sharing one `at` (taken
+/// `EXIT_JUMP` and fallthrough `EXIT_NEXT`) must widen `call_regs` to ALL in BOTH orders.
+#[test]
+fn body_h505_jcc_two_tail_jumps() {
+    let _serial = crate::tests_exec::serial();
+    for (label, narrow_taken) in [("narrow_taken", true), ("full_taken", false)] {
+        let narrow = b(|a| {
+            a.mov(eax, ecx)?;
+            a.ret()
+        });
+        let full = b(|a| {
+            a.add(eax, ecx)?;
+            a.add(eax, edx)?;
+            a.add(eax, ebx)?;
+            a.add(eax, esi)?;
+            a.add(eax, edi)?;
+            a.add(eax, ebp)?;
+            a.ret()
+        });
+        let caller = b(|a| {
+            a.push(ebx)?;
+            a.push(esi)?;
+            a.push(edi)?;
+            a.push(ebp)?;
+            a.call(at(1) as u64)?;
+            a.pop(ebp)?;
+            a.pop(edi)?;
+            a.pop(esi)?;
+            a.pop(ebx)?;
+            a.ret()
+        });
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
+        let r0 = install_leaf(&mut ctx, at(0), caller);
+        let disp_body = b(|a| {
+            a.mov(edx, 0x1010_0001u32)?;
+            a.mov(ebx, 0x2020_0002u32)?;
+            a.mov(esi, 0x3030_0003u32)?;
+            a.mov(edi, 0x4040_0004u32)?;
+            a.mov(ebp, 0x5050_0005u32)?;
+            a.test(eax, eax)?;
+            a.jnz(at(3) as u64)
+        });
+        let mut ca = CodeAssembler::new(32).unwrap();
+        disp_body(&mut ca).unwrap();
+        let disp_code = ca.assemble(at(1) as u64).unwrap();
+        ctx.memory.bytes[at(1) as usize..][..disp_code.len()].copy_from_slice(&disp_code);
+        let mut dec = iced_x86::Decoder::with_ip(32, &disp_code, at(1) as u64, 0);
+        let insns: Vec<iced_x86::Instruction> = dec.iter().collect();
+        let jnz_at = insns.last().unwrap().ip32();
+        let fall_pc = at(1) + disp_code.len() as u32;
+        let f1 = crate::front::tcfn::form(at(1), &[(at(1), &insns)]).unwrap();
+        let r1 = crate::front::tcfn::lower(&f1).0;
+        crate::ir::verify(&r1).unwrap();
+        llvm::tc_check(&r1).unwrap();
+        let (taken_body, fall_body) = if narrow_taken {
+            (narrow, full)
+        } else {
+            (full, narrow)
+        };
+        let r_fall = install_leaf(&mut ctx, fall_pc, fall_body);
+        let r3 = install_leaf(&mut ctx, at(3), taken_body);
+        let regions = vec![r0, r1, r3, r_fall];
+        let bodies = facts_with_regs(&regions);
+        let got_mask = bodies.call_regs.get(&(at(1), jnz_at)).copied();
+        let mut l = link_regions(
+            &format!("body_h505_jcc_{label}"),
+            ctx,
+            &regions,
+            &BTreeSet::new(),
+            |pc| pc,
+            |plan| {
+                plan.bodies = bodies;
+            },
+        )
+        .expect("LLVM tools required for body_h505_jcc_two_tail_jumps");
+        for flag in [0u32, 1u32] {
+            l.run(DONE, |ctx| {
+                ctx.cpu.regs.eax = flag;
+            });
+        }
+        assert_eq!(
+            got_mask, None,
+            "{label}: jcc tail jumps sharing at={jnz_at:#x} must widen call_regs to ALL"
+        );
+    }
+}
+
+/// Regression test for issue 3461 (H505): a jump table combining a narrow lowered arm and an
+/// unlowered arm (executed by the interpreter) must widen `call_regs` to ALL and match the
+/// interpreter on both arms.
+#[test]
+fn body_h505_jump_table_unlowered_arm() {
+    let _serial = crate::tests_exec::serial();
+    fn interp_entry(ctx: &mut Context, pc: u32) -> u32 {
+        crate::tests_tcexec_fns::interp_until(ctx, pc, 1000, None).unwrap()
+    }
+    const TABLE: u32 = DATA + 0x240;
+    for (label, arms) in [
+        ("narrow_then_unlowered", [at(2), at(3)]),
+        ("unlowered_then_narrow", [at(3), at(2)]),
+    ] {
+        let caller = b(|a| {
+            a.push(ebx)?;
+            a.push(esi)?;
+            a.push(edi)?;
+            a.push(ebp)?;
+            a.call(at(1) as u64)?;
+            a.pop(ebp)?;
+            a.pop(edi)?;
+            a.pop(esi)?;
+            a.pop(ebx)?;
+            a.ret()
+        });
+        let disp = b(|a| {
+            a.mov(edx, 0x1234_0001u32)?;
+            a.mov(ebx, 0x2345_0002u32)?;
+            a.mov(esi, 0x3456_0003u32)?;
+            a.mov(edi, 0x4567_0004u32)?;
+            a.mov(ebp, 0x5678_0005u32)?;
+            a.jmp(dword_ptr(eax * 4 + TABLE as i32))
+        });
+        let narrow = b(|a| {
+            a.mov(eax, ecx)?;
+            a.ret()
+        });
+        let unlowered = b(|a| {
+            a.add(eax, ecx)?;
+            a.add(eax, edx)?;
+            a.add(eax, ebx)?;
+            a.add(eax, esi)?;
+            a.add(eax, edi)?;
+            a.add(eax, ebp)?;
+            a.ret()
+        });
+        let mut ctx = Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
+        let r0 = install_leaf(&mut ctx, at(0), caller);
+        let (r1, jmp_at) = install_jump_table(&mut ctx, at(1), disp, TABLE, &arms);
+        let r2 = install_leaf(&mut ctx, at(2), narrow);
+        // Install at(3) in guest memory only (not lowered into `regions`).
+        let _ = install_leaf(&mut ctx, at(3), unlowered);
+        ctx.funcs = runtime::CodeMap::made(&[(at(3), interp_entry)]);
+        let regions = vec![r0, r1, r2];
+        let callees: BTreeSet<u32> = [at(3)].into_iter().collect();
+        let bodies = facts_with_regs(&regions);
+        let got_mask = bodies.call_regs.get(&(at(1), jmp_at)).copied();
+        let mut l = link_regions(
+            &format!("body_h505_unlow_{label}"),
+            ctx,
+            &regions,
+            &callees,
+            |pc| pc,
+            |plan| {
+                plan.bodies = bodies;
+            },
+        )
+        .expect("LLVM tools required for body_h505_jump_table_unlowered_arm");
+        for idx in [0u32, 1u32] {
+            l.run(DONE, |ctx| {
+                ctx.cpu.regs.eax = idx;
+            });
+        }
+        assert_eq!(
+            got_mask, None,
+            "{label}: jump table with unlowered arm must widen call_regs to ALL"
+        );
+    }
 }

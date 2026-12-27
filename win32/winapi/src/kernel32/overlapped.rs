@@ -52,17 +52,18 @@ impl Overlapped {
         ctx.memory.read::<u32>(self.after_internal(8))
     }
 
-    /// The IO_STATUS_BLOCK of a finished operation: Internal = `status`, InternalHigh =
-    /// `bytes`. In the 64-bit layout InternalHigh is written whole, of Internal only the low
-    /// half that holds the NTSTATUS.
+    /// The IO_STATUS_BLOCK of a finished operation: InternalHigh = `bytes`, then Internal =
+    /// `status`, last: a thread that polls it reads the rest once it isn't STATUS_PENDING. In
+    /// the 64-bit layout InternalHigh is written whole, of Internal only the low half that holds
+    /// the NTSTATUS.
     pub(crate) fn set_result(self, ctx: &mut Context, status: u32, bytes: u32) {
+        let high = self.addr.wrapping_add(self.ptr);
         if self.ptr == 8 {
-            ctx.memory.write::<u32>(self.addr, status);
-            ctx.memory
-                .write::<u64>(self.addr.wrapping_add(8), bytes as u64);
+            ctx.memory.write::<u64>(high, u64::from(bytes));
         } else {
-            ctx.memory.write::<u32>(self.addr, status);
-            ctx.memory.write::<u32>(self.addr.wrapping_add(4), bytes);
+            ctx.memory.write::<u32>(high, bytes);
         }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        ctx.memory.write::<u32>(self.addr, status);
     }
 }

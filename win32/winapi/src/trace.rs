@@ -60,18 +60,27 @@ pub fn get_uncached(path: &str) -> Trace {
     if enabled { Trace::Before } else { Trace::None }
 }
 
-pub fn get(cache: &mut Option<Trace>, path: &str) -> Trace {
-    if let Some(trace) = *cache {
-        return trace;
+/// A builtin's tracing status, looked up once into its `cache` (0: not yet, 1: none, 2: before).
+/// Atomic: a `dllexport(nolock)` builtin runs on several threads at once without the winapi
+/// lock (two first calls both look it up, and agree).
+#[inline]
+pub fn get(cache: &AtomicU8, path: &str) -> Trace {
+    match cache.load(Ordering::Relaxed) {
+        1 => Trace::None,
+        2 => Trace::Before,
+        _ => fill(cache, path),
     }
-    fill(cache, path)
 }
 
 #[inline(never)]
 #[cold]
-fn fill(cache: &mut Option<Trace>, path: &str) -> Trace {
+fn fill(cache: &AtomicU8, path: &str) -> Trace {
     let trace = get_uncached(path);
-    *cache = Some(trace);
+    let v = match trace {
+        Trace::None => 1,
+        Trace::Before => 2,
+    };
+    cache.store(v, Ordering::Relaxed);
     trace
 }
 
@@ -187,7 +196,11 @@ pub fn enable_last_calls() {
 /// A winapi call (every dllexport wrapper): this thread's slot notes it.
 #[inline]
 pub fn note_call(thread_id: u32, name: &'static str, ret: u32) {
-    crate::gil::held::note_ret(ret);
+    // `gil::held` only watches turn-mode holds (`acquire_turn`); skipping the shared global store
+    // in parallel mode avoids cross-core cache-line bouncing on concurrent `nolock` calls.
+    if !crate::gil::parallel() {
+        crate::gil::held::note_ret(ret);
+    }
     let calls = CALLS.load(Ordering::Relaxed);
     if calls != CALLS_ON {
         if calls == CALLS_OFF {
@@ -282,20 +295,17 @@ mod tests {
             ),
             || {
                 init("+kernel32,-heap,+HeapAlloc");
-                let mut alloc = None;
-                let mut free = None;
+                let alloc = AtomicU8::new(0);
+                let free = AtomicU8::new(0);
                 for _ in 0..2 {
                     assert!(matches!(
-                        get(&mut alloc, "kernel32/heap/HeapAlloc"),
+                        get(&alloc, "kernel32/heap/HeapAlloc"),
                         Trace::Before
                     ));
-                    assert!(matches!(
-                        get(&mut free, "kernel32/heap/HeapFree"),
-                        Trace::None
-                    ));
+                    assert!(matches!(get(&free, "kernel32/heap/HeapFree"), Trace::None));
                 }
-                assert!(matches!(alloc, Some(Trace::Before)));
-                assert!(matches!(free, Some(Trace::None)));
+                assert_eq!(alloc.load(Ordering::Relaxed), 2);
+                assert_eq!(free.load(Ordering::Relaxed), 1);
             },
         );
     }

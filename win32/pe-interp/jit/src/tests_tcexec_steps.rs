@@ -1017,3 +1017,24 @@ fn tc_forms_loops_on_cx() {
         ],
     );
 }
+
+/// H219: a lone `fincstp` in 32-bit Windows is stepped through `steppable::ROWS` / `step_win`
+/// while the surrounding x87 instructions are compiled, matching the host x86-32 processor.
+#[test]
+fn tc_forms_fincstp() {
+    let lone = |_: u64| {
+        b(|a| {
+            // Push 1.0, 2.0, 3.0; stepped `fincstp` pops 3.0; store st(0)=2.0, st(1)=1.0.
+            a.fld1()?;
+            a.fld1()?;
+            a.fadd_2(st0, st1)?;
+            a.fld1()?;
+            a.fadd_2(st0, st1)?;
+            a.fincstp()?;
+            a.fstp(qword_ptr(esi + 0x60))?;
+            a.fstp(qword_ptr(esi + 0x68))?;
+            a.ret()
+        })
+    };
+    check("tc_forms_fincstp", &[case("lone fincstp", lone)]);
+}

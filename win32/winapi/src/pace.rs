@@ -128,28 +128,30 @@ pub(crate) fn frame_deadline_set(v: Option<u64>) {
 /// Win32 multimedia timers (`winmm`) on schedule and releasing the GIL while asleep.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn sleep_until_frame(ctx: &mut Context, target: u64) {
-    loop {
-        let timers = !crate::hooks::in_critical_section();
-        if timers {
-            crate::hooks::run_timers(ctx);
-        }
-        let now_ns = host::refresh::now_ns();
-        if now_ns >= target {
-            return;
-        }
-        let remaining = target.saturating_sub(now_ns);
-        let mut step_ns = remaining.min(MAX_FRAME_STEP_NS);
-        if timers {
-            let now_ms = host::host().time();
-            if let Some(due_ms) = crate::hooks::next_timer_in(now_ms) {
-                let due_ns = u64::from(due_ms.max(1) as u32).saturating_mul(1_000_000);
-                step_ns = step_ns.min(due_ns);
+    crate::ddraw::without_api_lock(|| {
+        loop {
+            let timers = !crate::hooks::in_critical_section();
+            if timers {
+                crate::hooks::run_timers(ctx);
             }
+            let now_ns = host::refresh::now_ns();
+            if now_ns >= target {
+                return;
+            }
+            let remaining = target.saturating_sub(now_ns);
+            let mut step_ns = remaining.min(MAX_FRAME_STEP_NS);
+            if timers {
+                let now_ms = host::host().time();
+                if let Some(due_ms) = crate::hooks::next_timer_in(now_ms) {
+                    let due_ns = u64::from(due_ms.max(1) as u32).saturating_mul(1_000_000);
+                    step_ns = step_ns.min(due_ns);
+                }
+            }
+            let wake = now_ns.saturating_add(step_ns).min(target);
+            FRAME_SLEEPS.set(FRAME_SLEEPS.get().wrapping_add(1));
+            crate::gil::blocking(|| host::refresh::sleep_until(wake));
         }
-        let wake = now_ns.saturating_add(step_ns).min(target);
-        FRAME_SLEEPS.set(FRAME_SLEEPS.get().wrapping_add(1));
-        crate::gil::blocking(|| host::refresh::sleep_until(wake));
-    }
+    });
 }
 
 #[cfg(not(target_family = "wasm"))]

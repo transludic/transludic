@@ -8,11 +8,12 @@
 //!   `check_target` says which variant it loads (`expect_native`) and, when that is the
 //!   x86-64 one, also checks the generic text of the same functions (`check_generic`). A test
 //!   that loads modules itself may load either: the log counts its x86-64 ones;
-//! - no cycle of `tail call`s among the modules loaded together. wasm has no tail calls without
-//!   the tail-call feature, which the build doesn't turn on (tc tcir_build.rs), so each is an
-//!   ordinary call there: a helper that resumes in the function's general body
-//!   (`@t_X_windows`) which can come back to the helper by tail calls alone is a loop on
-//!   x86-64 and unbounded recursion on wasm;
+//! - no cycle of `tail call`s among the modules loaded together. `Config::wasm_bodies` (tc
+//!   tcir_build.rs) enables `+tail-call` for every module in a crate as soon as any `.ll-wasm32`
+//!   exists, so `musttail` emits `return_call` there, while an ordinary `tail call` is only a
+//!   hint rather than a guaranteed `return_call`: a helper that resumes in the function's general
+//!   body (`@t_X_windows`) which can come back to the helper by tail calls alone is a loop on
+//!   x86-64 and risks unbounded recursion on wasm;
 //! - each `declare` of a runtime entry (`tcir_*`) has the signature of the runtime's function,
 //!   and each function's entry, C entry and cache entry (`t_X`, `tcc_X`, `tcic_X`) the type
 //!   the runtime and tc's Rust text give it. x86-64 runs a call whose declaration differs;
@@ -255,10 +256,16 @@ pub(crate) fn runtime_sigs() -> BTreeMap<&'static str, (&'static str, Vec<&'stat
             e!(ucu t::tcir_divide_error, _, _, _, _, _),
         ),
         ("tcir_trap", e!(ucu t::tcir_trap, _, _)),
+        (
+            "tcir_ret_flags_trap",
+            e!(ucu t::tcir_ret_flags_trap, _, _, _),
+        ),
+        ("tcir_attention", e!(ucu t::tcir_attention, _, _)),
         ("tcir_left", e!(ucu t::tcir_left, _, _)),
         ("tcir_builtin", e!(ucu t::tcir_builtin, _, _)),
         ("tcir_call", e!(ucu t::tcir_call, _, _)),
         ("tcir_jump", e!(ucu t::tcir_jump, _, _)),
+        ("tcir_ret_dispatch", e!(ucu t::tcir_ret_dispatch, _, _)),
         ("tcir_leave", e!(ucu t::tcir_leave, _, _, _)),
         ("tcir_xchg", e!(ucu t::tcir_xchg, _, _, _, _)),
         ("tcir_maskmov", e!(ucu t::tcir_maskmov, _, _, _, _)),
@@ -268,9 +275,63 @@ pub(crate) fn runtime_sigs() -> BTreeMap<&'static str, (&'static str, Vec<&'stat
         ("tcir_locked", e!(ucu t::tcir_locked, _, _, _, _, _)),
         ("tcir_cmpxchg", e!(ucu t::tcir_cmpxchg, _, _, _, _, _)),
         ("tcir_cmpxchg8b", e!(ucu t::tcir_cmpxchg8b, _, _, _, _)),
+        ("tcir_cov_tick", e!(c runtime::tcir_cov_tick, _)),
         ("tcir_port_in", e!(c t::tcir_port_in, _)),
         ("tcir_bcd", e!(c runtime::tcir_bcd, _, _, _, _)),
         ("tcir_dos", e!(ucu runtime::tcir_dos::tcir_dos, _, _, _, _)),
+        ("tcir_entry_hook", e!(ucu t::tcir_entry_hook, _, _)),
+        (
+            "tcir_real_divide_error",
+            e!(ucu runtime::tcir_real::tcir_real_divide_error, _, _, _, _, _),
+        ),
+        (
+            "tcir_real_hlt",
+            e!(ucu runtime::tcir_real::tcir_real_hlt, _, _),
+        ),
+        (
+            "tcir_real_in",
+            e!(ucu runtime::tcir_real::tcir_real_in, _, _, _),
+        ),
+        (
+            "tcir_real_int",
+            e!(ucu runtime::tcir_real::tcir_real_int, _, _, _),
+        ),
+        (
+            "tcir_real_out",
+            e!(ucu runtime::tcir_real::tcir_real_out, _, _, _, _),
+        ),
+        (
+            "tcir_real_serve",
+            e!(ucu runtime::tcir_real::tcir_real_serve, _),
+        ),
+        (
+            "tcir_real_str_io",
+            e!(ucu runtime::tcir_real::tcir_real_str_io, _, _),
+        ),
+        (
+            "tcir_vga_read_1",
+            e!(ucu runtime::tcir_dos::tcir_vga_read_1, _, _),
+        ),
+        (
+            "tcir_vga_read_2",
+            e!(ucu runtime::tcir_dos::tcir_vga_read_2, _, _),
+        ),
+        (
+            "tcir_vga_read_4",
+            e!(ucu runtime::tcir_dos::tcir_vga_read_4, _, _),
+        ),
+        (
+            "tcir_vga_write_1",
+            e!(ucu runtime::tcir_dos::tcir_vga_write_1, _, _, _),
+        ),
+        (
+            "tcir_vga_write_2",
+            e!(ucu runtime::tcir_dos::tcir_vga_write_2, _, _, _),
+        ),
+        (
+            "tcir_vga_write_4",
+            e!(ucu runtime::tcir_dos::tcir_vga_write_4, _, _, _),
+        ),
     ]);
     m
 }
@@ -439,9 +500,7 @@ pub(crate) fn wasm_object(ll: &str, obj: &Path) -> Result<bool, String> {
         return Ok(false);
     };
     let mut cfg = build::Config::for_target("wasm32-unknown-unknown", "", String::new());
-    if ll.contains(" @tr_") {
-        cfg.wasm_bodies();
-    }
+    cfg.wasm_bodies();
     if obj.extension().is_some_and(|e| e == "s") {
         cfg.llc_args.push("-filetype=asm".into());
         cfg.llc_args.retain(|a| a != "-filetype=obj");
@@ -836,11 +895,11 @@ fn entry_types_are_checked() {
 /// nothing else.
 pub(crate) fn wasm_loads(ll: &str, wasm: &str) {
     use crate::llvm::{Shared, shared_load};
-    let mut want = ll.to_owned();
+    let mut expected = ll.to_owned();
     for word in [Shared::MaxDepth, Shared::Requests, Shared::Parallel] {
-        want = want.replace(shared_load(word, false), shared_load(word, true));
+        expected = expected.replace(shared_load(word, false), shared_load(word, true));
     }
-    if let Some((a, b)) = want.lines().zip(wasm.lines()).find(|(a, b)| a != b) {
+    if let Some((a, b)) = expected.lines().zip(wasm.lines()).find(|(a, b)| a != b) {
         fail(
             "module_tc_linked",
             format!("the text for wasm has\n{b}\nfor\n{a}"),
@@ -849,7 +908,7 @@ pub(crate) fn wasm_loads(ll: &str, wasm: &str) {
     let left = wasm
         .lines()
         .find(|l| l.contains(" = load atomic ") && l.contains("ptr @tcir_"));
-    if want.len() != wasm.len() || left.is_some() {
+    if expected.len() != wasm.len() || left.is_some() {
         fail(
             "module_tc_linked",
             format!("the text for wasm differs, or loads a runtime word atomically: {left:?}"),

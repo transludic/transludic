@@ -58,6 +58,7 @@ fn p35_flags_live_disabled_returns_full_sets() {
     ]);
     let part = Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         emitted_blocks: blocks.len(),
         funcs: vec![
             Func {

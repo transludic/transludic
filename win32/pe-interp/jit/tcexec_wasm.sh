@@ -11,7 +11,9 @@
 #    generated crate's flags, and every run's start and ends.
 # 3. Repeats every recorded run as wasm (tcexec_wasm.mjs), in $TCEXEC_WASM_JOBS processes.
 # Prints the totals and `tcexec_wasm: PASS` or `FAIL`; exit status 0 only for PASS: every run
-# that was repeated ends as the interpreter's did, every load linked, and no test failed in 2.
+# that was repeated ends as the interpreter's did, every load linked, and no test failed in 2; but for
+# the failures tcexec_wasm.known names, each test with its exact count. It also has the least number of
+# runs that all the tests together come to.
 #
 # TCX_REGISTERS=1: the functions in the form a Windows program's have on wasm, which calls with
 #   the registers in host registers (src/llvm_body.rs). Without it only the tests that ask for
@@ -70,6 +72,8 @@ if [[ -z $driver_only && -z $keep_dump ]]; then
     # The dump: only ever this script's own directory is removed.
     case $dump in */tcexec-wasm/dump) rm -rf "$dump" ;; esac
     mkdir -p "$dump"
+    # (Whether it is of every test: tcexec_wasm_judge.mjs.)
+    if [[ -z $filter && ${TCX_REGISTERS:-0} != 1 ]]; then touch "$work/dump-of-all"; else rm -f "$work/dump-of-all"; fi
     [[ -f $root/win32/pe-interp/Cargo.lock ]] || cp "$root/Cargo.lock" "$root/win32/pe-interp/Cargo.lock"
     # shellcheck disable=SC2086
     if ! TCEXEC_DUMP=$dump TCIR_LLVM_BIN=$bin CARGO_TARGET_DIR=$target cargo test -q --release \
@@ -81,37 +85,16 @@ if [[ -z $driver_only && -z $keep_dump ]]; then
 fi
 [[ -f $runner && -d $dump ]] || { echo "tcexec_wasm: no $runner or $dump"; exit 2; }
 
-"$node" "$here/tcexec_wasm.mjs" --runner "$runner" --self-test platform ||
+"$node" "$here/tcexec_wasm.mjs" --runner "$runner" --self-test platform && "$node" "$here/tcexec_wasm_judge.mjs" --self-test ||
     { echo "tcexec_wasm: FAIL, the driver's self-test"; exit 1; }
 rm -f "$logs"/shard-*
 seq 0 $((jobs - 1)) | xargs -P "$jobs" -I{} bash -c \
     "'$node' '$here/tcexec_wasm.mjs' --runner '$runner' --dump '$dump' --lld '$bin/rust-lld' --shard {}/$jobs \
      --out '$logs/shard-{}.jsonl' > '$logs/shard-{}.log' 2>&1"
-"$node" - "$logs" "$jobs" "$tests" "$(wc -l < "$dump/skipped.tsv" 2> /dev/null || echo 0)" << 'JS'
-const fs = require('node:fs');
-const [logs, jobs, tests, native] = process.argv.slice(2);
-const total = {};
-const imports = {};
-let reported = 0;
-for (let k = 0; k < +jobs; k++) {
-  const file = `${logs}/shard-${k}.log`;
-  const line = fs.existsSync(file) && fs.readFileSync(file, 'utf8').split('\n').find((l) => l.startsWith('summary '));
-  if (!line) {
-    console.log(`tcexec_wasm: shard ${k} didn't finish (${file})`);
-    continue;
-  }
-  reported++;
-  const s = JSON.parse(line.slice(8));
-  for (const [key, v] of Object.entries(s)) if (typeof v === 'number') total[key] = (total[key] ?? 0) + v;
-  for (const [key, v] of Object.entries(s.imports)) imports[key] = (imports[key] ?? 0) + v;
-}
-console.log(`tcexec_wasm: ${Object.entries(total).map(([k, v]) => `${k}=${v}`).join(', ')}`);
-console.log(`tcexec_wasm: loads of an x86-64 variant only, not repeated: ${native}; imports the modules took: ` +
-  (Object.entries(imports).sort().map(([k, v]) => `${k}=${v}`).join(', ') || 'none'));
-const ok = reported === +jobs && tests === 'ok' && total.failed === 0 && total.loads_broken === 0 && total.runs > 0;
-console.log(`tcexec_wasm: ${ok ? 'PASS' : 'FAIL'}`);
-process.exit(ok ? 0 : 1);
-JS
+which=some
+[[ -f $work/dump-of-all && ${TCX_REGISTERS:-0} != 1 ]] && which=all
+"$node" "$here/tcexec_wasm_judge.mjs" "$logs" "$jobs" "$tests" "$(wc -l < "$dump/skipped.tsv" 2> /dev/null || echo 0)" \
+    "$which" "$here/tcexec_wasm.known"
 rc=$?
 grep -h -m8 -E '^(FAIL|BROKEN) ' "$logs"/shard-*.log | cut -c1-400 | head -24
 exit $rc

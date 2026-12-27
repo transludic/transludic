@@ -351,6 +351,7 @@ const CASES: &[(&str, &[u8])] = &[
     ("verr cx", &[0x66, 0x0f, 0x00, 0xe1]),
     ("verr word ptr [esi]", &[0x0f, 0x00, 0x26]),
     ("verr word ptr [esi] (66)", &[0x66, 0x0f, 0x00, 0x26]),
+    ("fincstp", &[0xd9, 0xf7]),
 ];
 
 /// The conditional and unconditional jumps and the call to TARGET, by displacement size: the

@@ -11,7 +11,7 @@ use runtime::codemap::{EnterFn, IR_FLAGS_CLEAR};
 use runtime::interp_api::{BlockExit, Flow, add_code_range, resume};
 use runtime::{CPU, CodeMap, Cont, Context, FuncCacheSlot, Memory};
 
-use crate::calls::X86_64;
+use crate::calls::{X86_64, X86_64_CHECKED};
 use crate::facts::frame::{Around, Frame};
 use crate::facts::{self, Options};
 use crate::ir::Region;
@@ -146,7 +146,8 @@ fn tcir_enter_body_x87_handover() {
     run_interp(&mut ctx, at(2));
     ctx.cpu.regs.esp = STACK;
     ctx.memory.write::<u32>(STACK, DONE);
-    let ret = runtime::tcir::enter_body(&mut ctx, at(0), body0, IR_FLAGS_CLEAR, enter_fn);
+    let ret =
+        unsafe { runtime::tcir::enter_body(&mut ctx, at(0), body0, IR_FLAGS_CLEAR, enter_fn) };
     assert_eq!(ret, DONE);
     assert_eq!(ctx.memory.read::<f64>(DATA + 8), 1.0);
     assert_eq!(ctx.cpu.fpu.st_top, 8);
@@ -159,7 +160,8 @@ fn tcir_enter_body_x87_handover() {
     run_interp(&mut ctx, at(3));
     ctx.cpu.regs.esp = STACK;
     ctx.memory.write::<u32>(STACK, DONE);
-    let ret = runtime::tcir::enter_body(&mut ctx, at(1), body1, IR_FLAGS_CLEAR, enter_fn);
+    let ret =
+        unsafe { runtime::tcir::enter_body(&mut ctx, at(1), body1, IR_FLAGS_CLEAR, enter_fn) };
     assert_eq!(ret, DONE);
     assert_eq!(ctx.memory.read::<f64>(DATA + 8), 5.0);
     assert_eq!(ctx.cpu.fpu.st_top, 8);
@@ -630,6 +632,7 @@ fn alloca_frame_x87_handover() {
                 &BTreeSet::new(),
                 |pc| pc,
                 |plan| {
+                    plan.registers = Some(&X86_64_CHECKED); // counts calls, as wasm does
                     plan.frames = Some(frames2);
                     plan.addresses = Addresses::Flat;
                 },

@@ -273,9 +273,8 @@ fn with_window_text_rect<R>(
     rect: [i32; 4],
     f: impl FnOnce(&mut Context, u32, u32, i32) -> R,
 ) -> Option<R> {
-    let text = super::state()
+    let text = super::lock()
         .windows
-        .borrow()
         .texts
         .get(&hwnd)
         .cloned()
@@ -300,7 +299,8 @@ fn with_window_text_rect<R>(
             f(ctx, at, at.wrapping_add(16), text.len() as i32)
         }));
     }
-    // The kernel32 lock ends with this statement: `f` draws, which locks kernel32 again.
+    // Bind outside `if let`: the kernel32 lock ends with this statement, before `f` (it draws,
+    // which locks kernel32 again) and before `at` is freed (H141).
     let block = u32::try_from(full_bytes).ok().and_then(|len| {
         crate::kernel32::lock()
             .process_heap

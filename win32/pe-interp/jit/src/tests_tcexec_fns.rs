@@ -441,7 +441,7 @@ fn interp_served(
 }
 
 /// The C entry every `tcc_X` and `tcir_dispatch` forwards to: the callee in the interpreter.
-unsafe extern "C" fn callee(st: *mut u8, target: u32) -> u32 {
+unsafe extern "C-unwind" fn callee(st: *mut u8, target: u32) -> u32 {
     let ctx = unsafe { &mut *(st.sub(std::mem::offset_of!(Context, cpu)) as *mut Context) };
     // A case with the program's functions (tests_tcexec_rep.rs): the runtime's dispatch.
     if !ctx.funcs.is_empty() {
@@ -572,6 +572,8 @@ pub(crate) struct Dos {
     /// compiled code. False: it doesn't have one of the instructions, and the compiled run has
     /// the hooks' oracle alone (which gets that run's end twice).
     pub interp: bool,
+    /// Lower with flat-DOS Mode X (`--vga-planar`) guards on guest memory accesses.
+    pub vga_planar: bool,
 }
 
 pub(crate) type Labels = Rc<RefCell<Vec<CodeLabel>>>;
@@ -633,7 +635,9 @@ fn assemble_labels(f: &Asm, at: u32, what: &str, labels: Option<&Labels>) -> (Ve
 pub(crate) struct Loaded {
     handle: *mut c_void,
     x87: bool,
-    frames: bool,
+    /// Has functions with their registers in host registers (llvm_body.rs): those leave out
+    /// writes below the returned ESP nobody reads (a return address, a promoted slot).
+    leftovers: bool,
     pub(crate) fns: Vec<TFn>,
     /// The stubs' count of `tcir_spin` calls.
     pub(crate) spins: *mut u32,
@@ -696,6 +700,15 @@ pub(crate) fn load(ll: &str, stubs: &str, name: &str, entries: &[u32]) -> Option
 }
 
 pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Option<Loaded> {
+    load_modules_folded(modules, name, entries, false)
+}
+
+pub(crate) fn load_modules_folded(
+    modules: &[&str],
+    name: &str,
+    entries: &[u32],
+    folded: bool,
+) -> Option<Loaded> {
     crate::tests_tcexec_callargs::check(name, modules);
     crate::tests_tcgeneric::check_loaded(name, modules);
     crate::tests_tcwasm::loaded(name, modules, entries);
@@ -729,18 +742,24 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
                 .any(|l| l.starts_with("define ") && l.contains(&pat))
         })
     };
+    let host_row = crate::calls::Row::of(std::env::consts::ARCH).unwrap_or(&crate::calls::X86_64);
     let mut shim = String::new();
     let mut need_leave = false;
     for &e in entries {
         if !has_def(&format!("t_{e:x}")) && has_def(&format!("tr_{e:x}")) {
             if shim.is_empty() {
-                shim += &llvm::tcir_enter_only(&crate::calls::X86_64);
+                shim += &llvm::tcir_enter_only(host_row);
             }
             let tr = format!("tr_{e:x}");
-            shim += &crate::calls::X86_64.declare(&tr);
+            shim += &host_row.declare(&tr);
             let tm = format!("tm_{e:x}");
+            let fold_esp = if folded {
+                "  %ef = and i32 %esp, 536870911\n  %ez = zext i32 %ef to i64\n"
+            } else {
+                "  %ez = zext i32 %esp to i64\n"
+            };
             if has_def(&tm) {
-                shim += &crate::calls::X86_64.declare(&tm);
+                shim += &host_row.declare(&tm);
                 shim += &format!(
                     "define i64 @t_{e:x}(ptr %st, ptr %mem, i32 %pc_in) {{\n\
                        %start = icmp eq i32 %pc_in, {}\n\
@@ -748,7 +767,7 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
                      first:\n\
                        %esp_p = getelementptr inbounds i8, ptr %st, i64 24\n\
                        %esp = load i32, ptr %esp_p, align 4\n\
-                       %ez = zext i32 %esp to i64\n\
+                     {fold_esp}\
                        %ep = getelementptr i8, ptr %mem, i64 %ez\n\
                        %er = load i32, ptr %ep, align 1\n\
                        %er64 = zext i32 %er to i64\n\
@@ -771,7 +790,7 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
                      first:\n\
                        %esp_p = getelementptr inbounds i8, ptr %st, i64 24\n\
                        %esp = load i32, ptr %esp_p, align 4\n\
-                       %ez = zext i32 %esp to i64\n\
+                     {fold_esp}\
                        %ep = getelementptr i8, ptr %mem, i64 %ez\n\
                        %er = load i32, ptr %ep, align 1\n\
                        %er64 = zext i32 %er to i64\n\
@@ -794,7 +813,7 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
     }
     if modules.iter().any(|m| m.contains("@tr_via(")) && !has_def("tr_via") {
         let existing = shim.clone();
-        shim += &llvm::tcir_via_only(&crate::calls::X86_64, &existing);
+        shim += &llvm::tcir_via_folded(host_row, &existing, folded);
     }
     let mut all_modules: Vec<&str> = modules.to_vec();
     if !shim.is_empty() {
@@ -889,7 +908,8 @@ pub(crate) fn load_modules(modules: &[&str], name: &str, entries: &[u32]) -> Opt
     Some(Loaded {
         handle: h,
         x87: modules.iter().any(|ll| ll.contains("%vst =")),
-        frames: modules.iter().any(|ll| ll.contains("%fslot_")),
+        leftovers: (modules.iter().flat_map(|ll| ll.lines()))
+            .any(|l| l.starts_with("define ") && l.contains("@tr_")),
         parallel,
         requests,
         safepoint,
@@ -926,6 +946,12 @@ pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
     ("tcir_locked", "i32", &["ptr", "i32", "i32", "i32", "i32"]),
     ("tcir_port_in", "i32", &["i32"]),
     ("tcir_dos", "i32", &["ptr", "i32", "i32", "i32"]),
+    ("tcir_vga_read_1", "i32", &["ptr", "i32"]),
+    ("tcir_vga_read_2", "i32", &["ptr", "i32"]),
+    ("tcir_vga_read_4", "i32", &["ptr", "i32"]),
+    ("tcir_vga_write_1", "void", &["ptr", "i32", "i32"]),
+    ("tcir_vga_write_2", "void", &["ptr", "i32", "i32"]),
+    ("tcir_vga_write_4", "void", &["ptr", "i32", "i32"]),
     ("tcir_rep_movs", "void", &["ptr", "i32", "i32"]),
     ("tcir_rep_stos", "void", &["ptr", "i32"]),
     ("tcir_cmpxchg", "i32", &["ptr", "i32", "i32", "i32", "i32"]),
@@ -936,6 +962,7 @@ pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
         &["ptr", "i32", "i32", "i32", "i32"],
     ),
     ("tcir_trap", "i64", &["ptr", "i32"]),
+    ("tcir_ret_flags_trap", "void", &["ptr", "i32", "i32"]),
     // irsimd:
     ("tcir_fprem", "double", &["double", "double", "i32"]),
     ("tcir_fprem_cc", "i32", &["double", "double", "i32"]),
@@ -943,12 +970,23 @@ pub(crate) const EXTERNS: &[(&str, &str, &[&str])] = &[
     ("tcir_stmxcsr", "i32", &["ptr"]),
     ("tcir_maskmov", "void", &["ptr", "i32", "i32", "i32"]),
     // llvm_body.rs:
+    ("tcir_attention", "i64", &["ptr", "i32"]),
     ("tcir_left", "i64", &["ptr", "i32"]),
     ("tcir_builtin", "i64", &["ptr", "ptr"]),
     ("tcir_call", "i64", &["ptr", "i32"]),
+    ("tcir_entry_hook", "i64", &["ptr", "i32"]),
     ("tcir_jump", "i64", &["ptr", "i32"]),
+    ("tcir_ret_dispatch", "i64", &["ptr", "i32"]),
     ("tcir_leave", "i64", &["ptr", "i32", "i32"]),
 ];
+
+/// Index of `name` in `EXTERNS` (for `Loaded::calls` and `Loaded::ptrs`).
+pub(crate) fn extern_index(name: &str) -> usize {
+    EXTERNS
+        .iter()
+        .position(|e| e.0 == name)
+        .unwrap_or_else(|| panic!("unknown extern: {name}"))
+}
 
 /// `EXTERNS`' functions, in its order.
 fn extern_fns() -> [usize; EXTERNS.len()] {
@@ -973,12 +1011,19 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
         t::tcir_locked as *const () as usize,
         t::tcir_port_in as *const () as usize,
         runtime::tcir_dos::tcir_dos as *const () as usize,
+        runtime::tcir_dos::tcir_vga_read_1 as *const () as usize,
+        runtime::tcir_dos::tcir_vga_read_2 as *const () as usize,
+        runtime::tcir_dos::tcir_vga_read_4 as *const () as usize,
+        runtime::tcir_dos::tcir_vga_write_1 as *const () as usize,
+        runtime::tcir_dos::tcir_vga_write_2 as *const () as usize,
+        runtime::tcir_dos::tcir_vga_write_4 as *const () as usize,
         t::tcir_rep_movs as *const () as usize,
         t::tcir_rep_stos as *const () as usize,
         t::tcir_cmpxchg as *const () as usize,
         t::tcir_cmpxchg8b as *const () as usize,
         t::tcir_divide_error as *const () as usize,
         t::tcir_trap as *const () as usize,
+        t::tcir_ret_flags_trap as *const () as usize,
         // irsimd:
         t::tcir_fprem as *const () as usize,
         t::tcir_fprem_cc as *const () as usize,
@@ -986,10 +1031,13 @@ fn extern_fns() -> [usize; EXTERNS.len()] {
         t::tcir_stmxcsr as *const () as usize,
         t::tcir_maskmov as *const () as usize,
         // llvm_body.rs:
+        t::tcir_attention as *const () as usize,
         t::tcir_left as *const () as usize,
         t::tcir_builtin as *const () as usize,
         call_out as *const () as usize,
+        t::tcir_entry_hook as *const () as usize,
         t::tcir_jump as *const () as usize,
+        t::tcir_ret_dispatch as *const () as usize,
         t::tcir_leave as *const () as usize,
     ]
 }
@@ -1006,8 +1054,13 @@ thread_local! {
     static LEFT: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
 }
 
-/// `tcir_call` for these tests: what is called runs as a `tcc_X` does (`callee`).
+/// `tcir_call` for these tests: what is called runs as a `tcc_X` does (`callee`), or through
+/// the real `runtime::tcir::tcir_call` when the test installed a `CodeMap` of functions.
 extern "C-unwind" fn call_out(st: *mut u8, target: u32) -> u64 {
+    let ctx = unsafe { &mut *(st.sub(std::mem::offset_of!(Context, cpu)) as *mut Context) };
+    if !ctx.funcs.is_empty() {
+        return unsafe { runtime::tcir::tcir_call(st, target) };
+    }
     unsafe { runtime::tcir::tcir_left(st, callee(st, target)) }
 }
 
@@ -1377,8 +1430,8 @@ pub(crate) fn diff(c: &Out, i: &Out, flags_mask: u32) -> Vec<String> {
 }
 
 /// Like `diff`, for callers using frame-promoted register forms (`plan.frames = Some(...)` /
-/// `%fslot_`), where dead writes to promoted local slots below the returned ESP are legitimately
-/// omitted (P38).
+/// `%fslot_`) or register forms (`Loaded::leftovers`), where dead writes below the returned ESP
+/// are legitimately omitted (P38).
 pub(crate) fn diff_frames(c: &Out, i: &Out, flags_mask: u32) -> Vec<String> {
     compare(c, i, flags_mask, c.plain_fp, 0xffff, true)
 }
@@ -1410,9 +1463,9 @@ fn stored_fp(plain: u8, x87: bool) -> u8 {
 
 /// `diff`, with the widths of the NaNs that count as the same in memory (`stored_fp`), the
 /// x87 condition-code mask (`cc_mask`), and `skip_below_esp`: skip stack bytes strictly below
-/// the interpreter's ESP only for the frame-promoted register form (`Form::frames` / `%fslot_`)
-/// that legitimately drops dead writes to promoted local slots (P38); portable and non-frame
-/// forms compare every stack byte.
+/// the interpreter's ESP only for the register forms that legitimately drop dead writes there:
+/// frame promotion's slots (`Form::frames` / `%fslot_`, P38) and return addresses no callee
+/// reads (`Loaded::leftovers`); portable forms compare every stack byte.
 fn compare(
     c: &Out,
     i: &Out,
@@ -1464,8 +1517,8 @@ fn compare(
             c.mem[o], i.mem[o]
         ));
     } else {
-        // Only the frame-promoted register form drops writes to promoted local slots strictly
-        // below ESP (`skip_below_esp`); portable and non-frame forms compare every stack byte.
+        // Only register forms drop writes strictly below ESP (`skip_below_esp`); portable forms
+        // compare every stack byte.
         let stack_top = i.regs[6];
         let skip = if skip_below_esp && (STACK_LO..=STACK + 4).contains(&stack_top) {
             stack_top.min(STACK).saturating_sub(STACK_LO) as usize
@@ -1817,10 +1870,12 @@ fn check_form(
             .map(|i| i.near_branch32())
             .collect();
         dues.push(due.clone());
-        let formed = if f.dos.is_some() {
+        let formed = if let Some(d) = f.dos {
             let ds_moves = refs.iter().flat_map(|(_, v)| *v).any(front::loads_ds);
-            front::tcfn::form_dos(at, &refs, ds_moves)
-                .map(|f| f.with_due(due.into_iter().collect()))
+            front::tcfn::form_dos(at, &refs, ds_moves).map(|f| {
+                f.with_due(due.into_iter().collect())
+                    .with_vga_planar(d.vga_planar)
+            })
         } else {
             front::tcfn::form(at, &refs)
         };
@@ -1889,7 +1944,10 @@ fn check_form(
     let resolve = move |t: u32| known.contains(&t).then(|| format!("tcc_{t:x}"));
     let refs: Vec<&ir::Region> = regions.iter().collect();
     let plain: Vec<u8> = refs.iter().map(|r| plain_fp(r)).collect();
-    let module = |sse| llvm::module_tc_addressed(&refs, &resolve, sse, Some(&depths), addresses);
+    let vga_planar = cases.iter().any(|f| f.dos.is_some_and(|d| d.vga_planar));
+    let module = |sse| {
+        llvm::module_tc_dos_planar(&refs, &resolve, sse, Some(&depths), addresses, vga_planar)
+    };
     // The call sites, by the address of the call.
     let mut predicted = std::collections::HashMap::new();
     for (at, targets) in predict {
@@ -1928,8 +1986,9 @@ fn check_form(
             addresses,
         )
     };
+    let host_row = crate::calls::Row::of(std::env::consts::ARCH).unwrap_or(&crate::calls::X86_64);
     let mut ll = if registers {
-        bodies(&crate::calls::X86_64)
+        bodies(host_row)
     } else {
         module(native_sse)
     };
@@ -1979,6 +2038,10 @@ fn check_form(
             (
                 "@tcir_seg_bases",
                 &raw const runtime::dos::SEG_BASES as usize,
+            ),
+            (
+                "@tcir_vga_planar_active",
+                &raw const runtime::vga_planar::ACTIVE as usize,
             ),
         ] {
             ll = ll.replace(
@@ -2072,8 +2135,10 @@ fn check_form(
             // Fun::barrier: every barrier calls the safepoint, which notes the guest's memory.
             unsafe { *m.requests = !heads.is_empty() as u32 };
             WATCH.set(watch(&mut ctx));
+            // (Stack bytes below ESP count, or not, as in `compare` after the run below.)
+            let skip = frames || m.leftovers;
             let mut wasm =
-                crate::tests_tcwasm::begin(&ctx, &m, f, k, (at, e), &first, &heads, frames);
+                crate::tests_tcwasm::begin(&ctx, &m, f, k, (at, e), &first, &heads, skip);
             STEPS.set(0);
             LEFT.set(None);
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
@@ -2211,7 +2276,7 @@ fn check_form(
             }
             let stored = stored_fp(plain_fp, llvm::vec_mask(r) & llvm::TC_X87 != 0);
             let fpu_cc_mask = cc_mask(r);
-            let bad = compare(&c, &i, ARITH, stored, fpu_cc_mask, frames);
+            let bad = compare(&c, &i, ARITH, stored, fpu_cc_mask, frames || m.leftovers);
             assert!(bad.is_empty(), "{}, run {k}: {}", f.name, bad.join("; "));
             // The by-hand expectations know nothing of a sweep's safepoint writes.
             let bad = if sweep {
@@ -6606,6 +6671,7 @@ fn tc_simd_cvt_saturating_use() {
             frame: 0,
             next: 0,
             flags: u32::MAX,
+            incomplete: false,
             state,
         })));
         let r = ir::Region {
@@ -9529,7 +9595,7 @@ pub(crate) fn check_linked_call(
         ARITH,
         stored_fp(0, m.x87),
         0xffff,
-        m.frames,
+        m.leftovers,
     );
     assert!(bad.is_empty(), "linked call to {target:#x}: {bad:?}");
     STEPS.get() != 0
@@ -9551,6 +9617,8 @@ pub(crate) fn check_linked_rest(
     };
     reset(ctx);
     let pc = interp_until(ctx, entry, 500_000, Some(DONE)).unwrap();
+    // As the interpreter hands the x87 stack back where compiled code goes on after it.
+    ctx.cpu.fpu.to_plain();
     let expected = out(ctx, pc);
     reset(ctx);
     let left = runtime::tcir::enter(ctx, entry, CODE, m.fns[0]);
@@ -9567,13 +9635,14 @@ pub(crate) fn check_linked_rest(
         pc = interp_until(ctx, pc, budget, Some(DONE)).unwrap();
         budget = budget.saturating_sub((STEPS.get() - before) as usize);
     }
+    ctx.cpu.fpu.to_plain();
     let bad = compare(
         &out(ctx, pc),
         &expected,
         ARITH,
         stored_fp(0, m.x87),
         0xffff,
-        m.frames,
+        m.leftovers,
     );
     assert!(bad.is_empty(), "left at {left:#x}: {bad:?}");
     left

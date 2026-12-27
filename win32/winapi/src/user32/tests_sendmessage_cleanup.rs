@@ -162,7 +162,7 @@ fn destroying_a_window_fails_its_pending_sends() {
                 st.store(GetQueueStatus(ctx, QS_SENDMESSAGE), Ordering::SeqCst);
                 // A new window with the destroyed one's handle (handles wrap): nothing of the
                 // old window's reaches it.
-                super::state().windows.borrow_mut().next_hwnd = w.wrapping_sub(4);
+                super::lock().windows.next_hwnd = w.wrapping_sub(4);
                 re.store(window(ctx), Ordering::SeqCst);
                 for _ in 0..20 {
                     PeekMessageA(ctx, Ptr::new(MSGP), HWND::null(), 0, 0, PM_REMOVE);

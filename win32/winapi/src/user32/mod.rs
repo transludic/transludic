@@ -97,7 +97,7 @@ mod menu_tests;
 #[cfg(test)]
 mod menu_track_tests;
 mod menubar;
-mod message;
+pub(crate) mod message;
 pub use cursoricon::*;
 mod misc;
 #[cfg(test)]
@@ -261,6 +261,8 @@ mod tests_set_cursor;
 #[cfg(test)]
 mod tests_set_parent;
 #[cfg(test)]
+mod tests_set_parent_races;
+#[cfg(test)]
 mod tests_show_noactivate;
 #[cfg(test)]
 mod tests_show_window_state;
@@ -320,7 +322,7 @@ mod thread_input;
 mod tlj_basics_tests;
 #[cfg(test)]
 mod tljgaps_tests;
-mod window;
+pub(crate) mod window;
 mod window_rgn;
 #[cfg(test)]
 mod wine_tests;
@@ -329,10 +331,9 @@ mod winstation;
 mod winstation_tests;
 mod wnd;
 
-use std::{
-    cell::{OnceCell, RefCell},
-    rc::Rc,
-};
+use std::sync::Mutex;
+
+use crate::locked_state::LockedState;
 
 pub use broadcast::*;
 pub use caret::*;
@@ -376,33 +377,35 @@ pub type HICON = u32;
 pub type HACCEL = u32;
 
 pub struct State {
-    pub wndclass: RefCell<Option<WndClass>>,
-    pub window: RefCell<Option<Rc<RefCell<Window>>>>,
-    message_queue: RefCell<MessageQueue>,
-    pub input: RefCell<Input>,
-    pub windows: RefCell<Windows>,
+    pub wndclass: Option<WndClass>,
+    pub window: Option<Window>,
+    pub message_queue: MessageQueue,
+    pub input: Input,
+    pub windows: Windows,
     /// Live Direct3D devices and the window each presents to (window.rs set_device_window).
-    pub devices_3d: RefCell<std::collections::BTreeMap<u32, u32>>,
+    pub devices_3d: std::collections::BTreeMap<u32, u32>,
 }
 
-// TODO: reuse locking pattern from kernel32
-// XXX sdl is not thread-safe so we cannot put it in a Mutex anyway, argh
-struct StaticState(OnceCell<State>);
-unsafe impl Sync for StaticState {}
+static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-static STATE: StaticState = StaticState(OnceCell::new());
-
-pub fn state() -> &'static State {
-    crate::gil::check_held("user32 state");
-    STATE.0.get_or_init(|| State {
-        window: Default::default(),
-        wndclass: Default::default(),
-        message_queue: Default::default(),
-        input: Default::default(),
-        windows: Default::default(),
-        devices_3d: Default::default(),
-    })
+pub fn lock() -> LockedState<State> {
+    LockedState::from_or_init_ranked(
+        &STATE,
+        crate::gil::lock_audit::USER32,
+        "user32::STATE",
+        || State {
+            window: None,
+            wndclass: None,
+            message_queue: MessageQueue::default(),
+            input: Input::default(),
+            windows: Windows::default(),
+            devices_3d: std::collections::BTreeMap::new(),
+        },
+    )
 }
+
+#[cfg(test)]
+mod nolock_user32_tests;
 
 mod legacy_stubs;
 pub use legacy_stubs::*;

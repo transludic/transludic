@@ -9,7 +9,7 @@ use crate::{Ptr, user32::HWND};
 /// language id only picks the buttons' captions, and no box is drawn here.
 // Wine: dlls/user32/msgbox.c MessageBoxExA (MessageBoxIndirectA with dwLanguageId; MessageBoxA
 // is MessageBoxExA(LANG_NEUTRAL), so the two answer alike)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn MessageBoxExA(
     ctx: &mut Context,
     hWnd: HWND,

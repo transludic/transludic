@@ -7,7 +7,7 @@ use crate::test_util::{context, in_own_process};
 use crate::user32::HWND;
 
 fn window(w: u32, h: u32) {
-    crate::user32::state().create_host_window(HWND::from_raw(1), "first-motion", 0, 0, w, h);
+    crate::user32::lock().create_host_window(HWND::from_raw(1), "first-motion", 0, 0, w, h);
 }
 
 /// The first relative motion (pointer lock, a script's `look:`) is motion, even with no mouse
@@ -24,37 +24,27 @@ fn first_relative_motion_is_read() {
         || {
             let _ctx = context();
             window(640, 480);
-            crate::user32::state().input.borrow_mut().mouse.dinput = true;
-            crate::user32::state()
-                .input
-                .borrow_mut()
-                .set_buffer_size(false, 64);
-            let mut queue = crate::user32::state().message_queue.borrow_mut();
-            let read = || {
-                crate::user32::state()
-                    .input
-                    .borrow_mut()
-                    .mouse
-                    .take_state()
-                    .0
-            };
+            {
+                let mut st = crate::user32::lock();
+                st.input.mouse.dinput = true;
+                st.input.set_buffer_size(false, 64);
+            }
+            let read = || crate::user32::lock().input.mouse.take_state().0;
             let buffered = || {
-                let (events, _) = crate::user32::state().input.borrow_mut().take_events(
-                    false,
-                    usize::MAX,
-                    false,
-                    false,
-                );
+                let (events, _) =
+                    crate::user32::lock()
+                        .input
+                        .take_events(false, usize::MAX, false, false);
                 // DIMOFS_X 0, DIMOFS_Y 4 (dinput.h).
                 events
                     .iter()
                     .map(|e| (e.ofs, e.data as i32))
                     .collect::<Vec<_>>()
             };
-            queue.enqueue_message(host::Message::MouseMotion(0, 300));
+            super::message::enqueue_host_message(host::Message::MouseMotion(0, 300));
             assert_eq!(read(), (0, 300), "the first motion: lY 300");
             assert_eq!(buffered(), vec![(4, 300)], "and its buffered event");
-            queue.enqueue_message(host::Message::MouseMotion(200, 0));
+            super::message::enqueue_host_message(host::Message::MouseMotion(200, 0));
             assert_eq!(read(), (200, 0), "the next: lX 200");
             assert_eq!(buffered(), vec![(0, 200)]);
         },
@@ -73,15 +63,9 @@ fn first_relative_motion_beyond_edge_is_read() {
         || {
             let _ctx = context();
             window(640, 480);
-            crate::user32::state().input.borrow_mut().mouse.dinput = true;
-            let mut queue = crate::user32::state().message_queue.borrow_mut();
-            queue.enqueue_message(host::Message::MouseMotion(-50, -20));
-            let motion = crate::user32::state()
-                .input
-                .borrow_mut()
-                .mouse
-                .take_state()
-                .0;
+            crate::user32::lock().input.mouse.dinput = true;
+            super::message::enqueue_host_message(host::Message::MouseMotion(-50, -20));
+            let motion = crate::user32::lock().input.mouse.take_state().0;
             assert_eq!(
                 motion,
                 (-50, -20),
@@ -99,16 +83,14 @@ fn first_absolute_position_is_no_motion() {
         || {
             let _ctx = context();
             window(640, 480);
-            crate::user32::state().input.borrow_mut().mouse.dinput = true;
-            let mut queue = crate::user32::state().message_queue.borrow_mut();
-            let mouse = crate::user32::state().input.borrow().mouse.at(300, 200);
-            queue.enqueue_message(host::Message::MouseMove(mouse));
-            let motion = crate::user32::state()
-                .input
-                .borrow_mut()
-                .mouse
-                .take_state()
-                .0;
+            crate::user32::lock().input.mouse.dinput = true;
+            let mouse = {
+                let st = crate::user32::lock();
+                let size = super::window::host_window_size_in(&st).unwrap_or((640, 480));
+                st.input.mouse.at_in(300, 200, size)
+            };
+            super::message::enqueue_host_message(host::Message::MouseMove(mouse));
+            let motion = crate::user32::lock().input.mouse.take_state().0;
             assert_eq!(motion, (0, 0), "a first position is no motion");
         },
     );

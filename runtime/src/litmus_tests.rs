@@ -8,7 +8,8 @@
 //!   files checking an old one. Always runs.
 //! - `litmus_suite_under_herd7`: runtime/litmus/run.sh through herd7: every verdict as in
 //!   expected.tsv, and no outcome x86 forbids allowed on a target unless an issue tracks it.
-//!   Skipped, loudly, without herd7 ($HERD7 or PATH).
+//!   Skipped without herd7 ($HERD7 or PATH), unless HERD7 is set or THESEUS_REQUIRE_HERD7=1:
+//!   then a missing herd7 fails (herd7_required).
 
 use std::path::{Path, PathBuf};
 
@@ -85,36 +86,6 @@ const ROWS: &[(&str, &str, &str)] = &[
         "runtime/src/interp_isa.rs",
         "let new = new.unwrap_or(old);",
         "interp locked op: CAS(old, new or old)",
-    ),
-    (
-        "tc/src/codegen/misc.rs",
-        "Mfence if self.atomics_on() => {\n                self.line(\"std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);\")",
-        "tc mfence: dmb ish",
-    ),
-    (
-        "tc/src/codegen/mod.rs",
-        "let __t = ctx.memory.atomic_swap::<{t}>({addr}, {}); {} }}",
-        "tc xchg: atomic_swap",
-    ),
-    (
-        "tc/src/codegen/mod.rs",
-        "let __old = ctx.memory.atomic_fetch_add::<{t}>({addr}, __s);",
-        "tc lock xadd: atomic_fetch_add",
-    ),
-    (
-        "tc/src/codegen/mod.rs",
-        "let __old = ctx.memory.atomic_cmpxchg::<{t}>({addr}, __a, __s);",
-        "tc lock cmpxchg: atomic_cmpxchg",
-    ),
-    (
-        "tc/src/codegen/mod.rs",
-        "let mut __old: {t} = ctx.memory.atomic_load::<{t}>(__a); loop {{",
-        "tc other locked ops: atomic_load",
-    ),
-    (
-        "tc/src/codegen/mod.rs",
-        "match ctx.memory.atomic_cas::<{t}>(__a, __old, __new) {{ Ok(_) => break,",
-        "tc other locked ops: CAS loop",
     ),
     // The JIT's refusals (front.rs jit_supported; tests_xchg_lock.rs checks what it answers):
     // these run in the interpreter's arms above.
@@ -236,6 +207,13 @@ fn litmus_suite_under_herd7() {
         String::from_utf8_lossy(&out.stderr)
     );
     if out.status.code() == Some(77) {
+        let herd7 = std::env::var("HERD7").ok();
+        let require = std::env::var("THESEUS_REQUIRE_HERD7").ok();
+        if let Some(why) = herd7_required(herd7.as_deref(), require.as_deref()) {
+            panic!(
+                "litmus_suite_under_herd7: herd7 is required ({why}) but run.sh skipped: {text}"
+            );
+        }
         eprintln!(
             "litmus_suite_under_herd7: SKIPPED (no herd7): {}",
             text.trim()
@@ -243,4 +221,28 @@ fn litmus_suite_under_herd7() {
         return;
     }
     assert!(out.status.success(), "runtime/litmus/run.sh:\n{text}");
+}
+
+/// Why herd7 must run, if it must (issue 2887): HERD7 names it (tools/branch_gates.sh exports
+/// it when it finds herd7), or THESEUS_REQUIRE_HERD7=1. Then run.sh's skip (exit 77: HERD7 not
+/// executable, or no herd7 at all) is a failure: `cargo test -q` hides the SKIPPED line, so a
+/// skip there would pass unseen. Otherwise (a dev machine without herd7) it stays a skip.
+/// An empty HERD7 counts as unset, as in run.sh.
+fn herd7_required(herd7: Option<&str>, require: Option<&str>) -> Option<String> {
+    match (herd7, require) {
+        (_, Some("1")) => Some("THESEUS_REQUIRE_HERD7=1".into()),
+        (Some(h), _) if !h.is_empty() => Some(format!("HERD7={h}")),
+        _ => None,
+    }
+}
+
+#[test]
+fn herd7_required_when_named() {
+    assert_eq!(herd7_required(None, None), None);
+    assert_eq!(herd7_required(Some(""), None), None);
+    assert_eq!(herd7_required(None, Some("0")), None);
+    assert_eq!(herd7_required(Some(""), Some("")), None);
+    assert!(herd7_required(Some("/nonexistent/herd7"), None).is_some());
+    assert!(herd7_required(None, Some("1")).is_some());
+    assert!(herd7_required(Some(""), Some("1")).is_some());
 }

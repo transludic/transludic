@@ -23,7 +23,7 @@ use crate::{BlockType, Module};
 
 impl<'a> Traverse<'a> {
     /// Whether `addr` is an instruction inside a decoded block, not its first.
-    fn inside_a_block(&self, addr: u32) -> bool {
+    pub(super) fn inside_a_block(&self, addr: u32) -> bool {
         !self.blocks.contains_key(&addr)
             && self
                 .block_instrs_at(addr)

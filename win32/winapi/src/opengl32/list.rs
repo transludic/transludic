@@ -37,7 +37,7 @@ struct State {
     /// Between an executed glBegin and its glEnd.
     inside: bool,
     /// Every list name in use (glGenLists reserves names with empty lists), with its commands.
-    lists: HashMap<u32, Arc<Vec<Command>>>,
+    lists: Lists,
     /// glNewList's name and mode, and the commands so far.
     compiling: Option<(u32, u32, Vec<Command>)>,
     /// glListBase.
@@ -73,7 +73,7 @@ thread_local! {
 /// Only the shared list table is behind a mutex so lists created on a loading thread are visible
 /// on the drawing thread and cleared when the last compat context is deleted from any thread
 /// (Y9, K12), while per-context recording and Begin/End stay lock-free in `COMPAT_LOCAL` (DD1, DD2).
-static COMPAT_LISTS: Mutex<Option<Lists>> = Mutex::new(None);
+static COMPAT_LISTS: Mutex<Option<ListMap>> = Mutex::new(None);
 /// Monotonic epoch bumped by `reset_compat` so other threads lazily drop stale `COMPAT_LOCAL`
 /// state without taking a lock.
 static COMPAT_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -91,7 +91,7 @@ fn with_compat_local<R>(f: impl FnOnce(&mut CompatLocal) -> R) -> R {
     })
 }
 
-fn with_compat_lists<R>(f: impl FnOnce(&mut Lists) -> R) -> R {
+fn with_compat_lists<R>(f: impl FnOnce(&mut ListMap) -> R) -> R {
     let mut g = COMPAT_LISTS.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(HashMap::new))
 }
@@ -115,8 +115,10 @@ pub fn reset() {
     reset_compat();
 }
 
+/// Display lists by name.
+type ListMap = HashMap<u32, Arc<Vec<Command>>>;
 /// A share group's display lists (wglShareLists shares them; contexts.rs).
-pub type Lists = HashMap<u32, Arc<Vec<Command>>>;
+pub(super) type Lists = super::contexts::Shared<ListMap>;
 
 /// A context's own list state (contexts.rs keeps it while another context is current): the
 /// error flag, glBegin/glEnd, an open glNewList, glListBase and glCallList's depth.
@@ -141,7 +143,7 @@ pub fn swap_context(o: &mut ListContext) {
 }
 
 /// Exchange the current share group's lists with `o`.
-pub fn swap_lists(o: &mut Lists) {
+pub(super) fn swap_lists(o: &mut Lists) {
     STATE.with_borrow_mut(|s| std::mem::swap(&mut s.lists, o));
 }
 
@@ -316,7 +318,7 @@ pub fn end_list() {
     } else {
         STATE.with_borrow_mut(|s| {
             let (name, _, cmds) = s.compiling.take()?;
-            s.lists.insert(name, Arc::new(cmds));
+            s.lists.lock().insert(name, Arc::new(cmds));
             Some(())
         })
     };
@@ -346,7 +348,7 @@ pub fn call_list(ctx: &mut Context, name: u32) {
             if s.depth >= MAX_LIST_NESTING {
                 return None;
             }
-            let l = s.lists.get(&name).cloned()?;
+            let l = s.lists.lock().get(&name).cloned()?;
             s.depth = s.depth.saturating_add(1);
             Some(l)
         })
@@ -380,7 +382,7 @@ pub fn set_base(b: u32) {
     }
 }
 
-fn alloc_lists(lists: &mut Lists, range: u32) -> u32 {
+fn alloc_lists(lists: &mut ListMap, range: u32) -> u32 {
     let mut first = 1u32;
     loop {
         let Some(end) = first.checked_add(range) else {
@@ -400,6 +402,8 @@ fn alloc_lists(lists: &mut Lists, range: u32) -> u32 {
 
 /// glGenLists (5.4): `range` unused names in a row, reserved (glIsList is true for them), the
 /// first returned; 0 for a range of 0; GL_INVALID_VALUE for a negative one.
+/// Holds the shared display-list table lock across the scan and reservation so two threads in
+/// a `wglShareLists` share group never receive overlapping list ranges.
 pub fn gen_lists(range: i32) -> u32 {
     if !outside_begin_end() {
         return 0;
@@ -414,7 +418,7 @@ pub fn gen_lists(range: i32) -> u32 {
     let first = if crate::gl::active() {
         with_compat_lists(|lists| alloc_lists(lists, range as u32))
     } else {
-        STATE.with_borrow_mut(|s| alloc_lists(&mut s.lists, range as u32))
+        STATE.with_borrow_mut(|s| alloc_lists(&mut s.lists.lock(), range as u32))
     };
     if first != 0 {
         super::contexts::touch();
@@ -431,7 +435,7 @@ pub fn delete_lists(list: u32, range: i32) {
     if range < 0 {
         return error(GL_INVALID_VALUE);
     }
-    let del = |lists: &mut Lists| {
+    let del = |lists: &mut ListMap| {
         for i in 0..range as u32 {
             lists.remove(&list.wrapping_add(i));
         }
@@ -439,7 +443,7 @@ pub fn delete_lists(list: u32, range: i32) {
     if crate::gl::active() {
         with_compat_lists(del);
     } else {
-        STATE.with_borrow_mut(|s| del(&mut s.lists));
+        STATE.with_borrow_mut(|s| del(&mut s.lists.lock()));
     }
     super::contexts::touch();
 }
@@ -450,7 +454,7 @@ pub fn len(name: u32) -> Option<usize> {
     if crate::gl::active() {
         with_compat_lists(|lists| lists.get(&name).map(|l| l.len()))
     } else {
-        STATE.with_borrow(|s| s.lists.get(&name).map(|l| l.len()))
+        STATE.with_borrow(|s| s.lists.lock().get(&name).map(|l| l.len()))
     }
 }
 
@@ -462,7 +466,7 @@ pub fn is_list(name: u32) -> bool {
     if crate::gl::active() {
         with_compat_lists(|lists| lists.contains_key(&name))
     } else {
-        STATE.with_borrow(|s| s.lists.contains_key(&name))
+        STATE.with_borrow(|s| s.lists.lock().contains_key(&name))
     }
 }
 

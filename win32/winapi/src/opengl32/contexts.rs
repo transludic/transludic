@@ -1,415 +1,358 @@
-//! wgl contexts on the GL 1.x front. One GLES context (render.rs) serves every context the
-//! program makes: a context's state (front::CtxState, list::ListContext) and its share group's
-//! objects (front::Group, list::Lists, the next texture name) live in the front while it is
-//! the one loaded, and here otherwise; wglMakeCurrent exchanges them.
-//!
-//! Wine: dlls/opengl32/wgl.c (wglCreateContext, wglDeleteContext, wglMakeCurrent,
-//! wglShareLists, struct display_lists): each context starts with its own share group; a
-//! group is freed with its last context; wglShareLists gives the destination the source's
-//! group, and refuses a destination whose group has had objects made or deleted
-//! (display_lists.modified, set by get_object_table for writes), even if none remain.
-//!
-//! Calls with no context current go to the last one loaded (Windows' opengl32 makes them
-//! no-ops): a registered divergence (faked.rs) when it happens.
-// provenance: wine-informed dlls/opengl32/wgl.c wglCreateContext wglDeleteContext wglMakeCurrent wglShareLists
+//! WGL context handles and share groups belong to the process. A thread loads its
+//! current context's state into its own front and returns it on release. Native GLES
+//! contexts stay on their host threads, sharing the texture namespace (egl.rs).
+//! The current DC and context, including the error and list compilation state, never
+//! leak into another thread. Calls without a current context are still reported.
+// provenance: wine-informed dlls/opengl32/wgl.c wglCreateContext wglDeleteContext wglMakeContextCurrentARB wglShareLists wglCopyContext
 
 use super::front::{CtxState, GL, Group};
 use super::list;
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::thread::ThreadId;
 
-/// Process-wide HGLRC -> owning guest thread id (0 when not current on any thread) so cross-thread
-/// wglMakeCurrent / wglDeleteContext returns FALSE + ERROR_BUSY (Wine: dlls/opengl32/wgl.c).
-static OWNERS: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
-/// Process-wide handle counter so contexts created on different threads get distinct HGLRC handles.
-static NEXT_ID: AtomicU32 = AtomicU32::new(0);
-
-fn with_owners<R>(f: impl FnOnce(&mut HashMap<u32, u32>) -> R) -> R {
-    let mut g = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(HashMap::new))
-}
-
-/// True when `h` is currently active on a thread other than `tid` (Wine: ERROR_BUSY).
-// provenance: wine-informed dlls/opengl32/wgl.c wglMakeContextCurrentARB wglDeleteContext
-pub fn owner_conflict(h: u32, tid: u32) -> bool {
-    with_owners(|m| m.get(&h).is_some_and(|&owner| owner != 0 && owner != tid))
-}
-
-/// Clear ownership for any GL 1.x context held by `tid` (used when another thread terminates `tid`).
-// provenance: wine-informed dlls/opengl32/wgl.c DLL_THREAD_DETACH
-pub fn release_owner(tid: u32) {
-    if tid == 0 {
-        return;
-    }
-    with_owners(|m| {
-        for owner in m.values_mut() {
-            if *owner == tid {
-                *owner = 0;
-            }
-        }
-    });
-}
-
-/// Release any GL 1.x context current on the exiting thread `tid` (Wine: `wgl.c`
-/// `DLL_THREAD_DETACH` clears thread ownership so another thread never gets `ERROR_BUSY`).
-// provenance: wine-informed dlls/opengl32/wgl.c DLL_THREAD_DETACH
-pub fn thread_exiting(tid: u32) {
-    with(|r| {
-        r.current = None;
-    });
-    release_owner(tid);
-}
-
-/// Whether `h` is a live context anywhere in the process.
-#[cfg(test)]
-pub fn exists_global(h: u32) -> bool {
-    with_owners(|m| m.contains_key(&h))
-}
-
-/// The first context's handle (mod.rs HGLRC); later ones count up from it.
 pub const FIRST: u32 = 0x6c_0001;
+
+/// The contents of a share group can be current on several threads at once.
+#[derive(Default)]
+pub(super) struct Shared<T>(Arc<Mutex<T>>);
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> Shared<T> {
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, T> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 struct Ctx {
     group: u32,
-    /// None while loaded into the front.
+    owner: Option<ThreadId>,
+    /// The guest thread it is current on, 0 for none (`owner_conflict`).
+    owner_tid: u32,
+    // None exactly while loaded by the owner.
     saved: Option<Box<(CtxState, list::ListContext)>>,
 }
 
-// provenance: wine-informed dlls/opengl32/wgl.c struct display_lists
 struct Grp {
-    /// The contexts in the group.
     refs: u32,
-    /// Objects were made or deleted in it (Wine: display_lists.modified).
     modified: bool,
-    /// None while loaded into the front.
-    saved: Option<Box<(Group, list::Lists, u32)>>,
+    objects: Group,
+    lists: list::Lists,
+    next_texture: u32,
 }
 
 #[derive(Default)]
 struct Registry {
     ctxs: HashMap<u32, Ctx>,
     groups: HashMap<u32, Grp>,
-    /// The context and the group whose state is in the front.
-    loaded: Option<u32>,
-    loaded_group: Option<u32>,
-    current: Option<u32>,
     next: u32,
 }
 
+static REG: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
 thread_local! {
-    static REG: RefCell<Registry> = RefCell::new(Registry::default());
+    static CURRENT: Cell<u32> = const { Cell::new(0) };
+    pub(super) static DC: Cell<u32> = const { Cell::new(0) };
+    /// The guest thread id `make_current_on` last ran with here.
+    static TID: Cell<u32> = const { Cell::new(0) };
 }
 
-fn with<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
-    REG.with_borrow_mut(f)
+fn registry() -> std::sync::MutexGuard<'static, Registry> {
+    REG.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A new context with its own share group (wglCreateContext); 0 when handles run out.
-// provenance: wine-informed dlls/opengl32/wgl.c wglCreateContext
 pub fn create() -> u32 {
-    with(|r| {
-        let alloc = || -> Option<u32> {
-            let n = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            FIRST.checked_add(n)
-        };
-        let Some(mut h) = alloc() else {
+    let mut r = registry();
+    let h = loop {
+        let Some(h) = FIRST.checked_add(r.next) else {
             return 0;
         };
-        if h == crate::opengl32_core::HGLRC_CORE {
-            // The core context's handle (opengl32_core) is skipped.
-            let Some(next) = alloc() else {
-                return 0;
-            };
-            h = next;
-        }
         r.next = r.next.saturating_add(1);
-        r.ctxs.insert(
-            h,
-            Ctx {
-                group: h,
-                saved: Some(Box::default()),
-            },
-        );
-        r.groups.insert(
-            h,
-            Grp {
-                refs: 1,
-                modified: false,
-                saved: Some(Box::new((Group::default(), list::Lists::default(), 1))),
-            },
-        );
-        with_owners(|m| {
-            m.insert(h, 0);
-        });
-        h
-    })
+        if h != crate::opengl32_core::HGLRC_CORE {
+            break h;
+        }
+    };
+    r.ctxs.insert(
+        h,
+        Ctx {
+            group: h,
+            owner: None,
+            owner_tid: 0,
+            saved: Some(Box::default()),
+        },
+    );
+    r.groups.insert(
+        h,
+        Grp {
+            refs: 1,
+            modified: false,
+            objects: Group::default(),
+            lists: list::Lists::default(),
+            next_texture: 1,
+        },
+    );
+    h
 }
 
 pub fn is_context(h: u32) -> bool {
-    with(|r| r.ctxs.contains_key(&h))
+    registry().ctxs.contains_key(&h)
 }
 
-/// wglGetCurrentContext: 0 when none is current.
 pub fn current() -> u32 {
-    with(|r| r.current.unwrap_or(0))
+    CURRENT.get()
 }
 
-/// Whether any context was ever made (the program uses this registry).
 pub fn any() -> bool {
-    with(|r| r.next > 0)
+    registry().next != 0
 }
 
-/// wglMakeCurrent(hdc, h) for a context `h` of this registry: load its state and record
-/// owning guest thread `tid`.
+pub fn busy(h: u32) -> bool {
+    registry()
+        .ctxs
+        .get(&h)
+        .is_some_and(|c| c.owner.is_some() && h != current())
+}
+
+/// True when `h` is current on a guest thread other than `tid` (Wine: ERROR_BUSY). `busy` asks
+/// the same of the host thread, which still holds the context's state.
+// provenance: wine-informed dlls/opengl32/wgl.c wglMakeContextCurrentARB wglDeleteContext
+pub fn owner_conflict(h: u32, tid: u32) -> bool {
+    registry()
+        .ctxs
+        .get(&h)
+        .is_some_and(|c| c.owner_tid != 0 && c.owner_tid != tid)
+}
+
+/// Clear ownership for any GL 1.x context held by `tid` (used when another thread terminates
+/// `tid`). `tid` gives the state back itself where it stops (`thread_exiting`); until then
+/// `make_current` refuses the context, so wglMakeCurrent still answers ERROR_BUSY after
+/// TerminateThread (Windows: the context is free at once), while wglDeleteContext works
+/// (tests_wgl_busy::terminated_threads_context_is_busy_until_the_thread_stops).
+// provenance: wine-informed dlls/opengl32/wgl.c DLL_THREAD_DETACH
+pub fn release_owner(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    for c in registry().ctxs.values_mut() {
+        if c.owner_tid == tid {
+            c.owner_tid = 0;
+            c.owner = None;
+        }
+    }
+}
+
+/// Release any GL 1.x context current on the exiting thread `tid`, the calling one (Wine:
+/// `wgl.c` `DLL_THREAD_DETACH` clears thread ownership so another thread never gets
+/// `ERROR_BUSY`).
+// provenance: wine-informed dlls/opengl32/wgl.c DLL_THREAD_DETACH
+pub fn thread_exiting(tid: u32) {
+    release();
+    DC.set(0);
+    release_owner(tid);
+}
+
+/// Whether `h` is a live context anywhere in the process.
+#[cfg(test)]
+pub fn exists_global(h: u32) -> bool {
+    is_context(h)
+}
+
+fn select_group(mut objects: Group, mut lists: list::Lists) {
+    GL.with_borrow_mut(|g| {
+        if let Some(g) = g.as_mut() {
+            g.swap_group(&mut objects);
+        }
+    });
+    list::swap_lists(&mut lists);
+}
+
+/// Exchange the incoming and outgoing contexts without holding the registry lock
+/// across any GL command. A failed claim leaves the caller's current context intact.
+/// `tid`: the calling guest thread, recorded as the context's owner.
 // provenance: wine-informed dlls/opengl32/wgl.c wglMakeContextCurrentARB
 pub fn make_current_on(h: u32, tid: u32) -> bool {
-    if !is_context(h) {
-        return false;
+    TID.set(tid);
+    let old = current();
+    if old == h {
+        return true;
     }
-    load(h);
-    let prev = with(|r| r.current.replace(h));
-    with_owners(|m| {
-        if let Some(p) = prev
-            && p != h
-            && let Some(owner) = m.get_mut(&p)
-        {
-            *owner = 0;
+    let (mut state, objects, lists) = if h == 0 {
+        (Box::default(), Group::default(), list::Lists::default())
+    } else {
+        let mut r = registry();
+        let Some(c) = r.ctxs.get(&h) else {
+            return false;
+        };
+        let Some(group) = r.groups.get(&c.group) else {
+            return false;
+        };
+        let (objects, lists) = (group.objects.clone(), group.lists.clone());
+        let Some(c) = r.ctxs.get_mut(&h) else {
+            return false;
+        };
+        let Some(state) = c.saved.take() else {
+            return false;
+        };
+        c.owner = Some(std::thread::current().id());
+        c.owner_tid = tid;
+        (state, objects, lists)
+    };
+    GL.with_borrow_mut(|g| {
+        if let Some(g) = g.as_mut() {
+            g.swap_context(&mut state.0);
+            #[cfg(target_family = "wasm")]
+            if old != 0 {
+                g.r.gl.release();
+            }
+            #[cfg(not(target_family = "wasm"))]
+            if old != 0 {
+                // Publish writes to shared textures before a different thread binds them.
+                use glow::HasContext;
+                unsafe { g.r.gl.flush() };
+            }
         }
-        m.insert(h, tid);
     });
+    list::swap_context(&mut state.1);
+    select_group(objects, lists);
+    CURRENT.set(h);
+    if let Some(outgoing) = registry().ctxs.get_mut(&old) {
+        outgoing.saved = Some(state);
+        outgoing.owner = None;
+        outgoing.owner_tid = 0;
+    }
     true
 }
 
-/// Convenience wrapper for tests using thread 1.
-#[cfg(test)]
+/// `make_current_on` for the guest thread this host thread last made one current for.
 pub fn make_current(h: u32) -> bool {
-    make_current_on(h, 1)
+    make_current_on(h, TID.get())
 }
 
-/// wglMakeCurrent(hdc, NULL): no context is current; false when none was (Wine:
-/// wglMakeCurrent's ERROR_INVALID_HANDLE case, which the caller reports).
-// provenance: wine-informed dlls/opengl32/wgl.c wglMakeCurrent
 pub fn release() -> bool {
-    let prev = with(|r| r.current.take());
-    if let Some(p) = prev {
-        with_owners(|m| {
-            if let Some(owner) = m.get_mut(&p) {
-                *owner = 0;
-            }
-        });
-        true
-    } else {
-        false
-    }
-}
-
-/// Objects were made or deleted in the loaded share group.
-pub fn touch() {
-    with(|r| {
-        if let Some(g) = r.loaded_group.and_then(|g| r.groups.get_mut(&g)) {
-            g.modified = true;
-        }
-    });
+    current() != 0 && make_current(0)
 }
 
 /// Whether a context is current; GL calls without one are reported (module comment).
 // provenance: wine-informed dlls/opengl32/wgl.c
 pub fn check_current() {
-    if !crate::opengl32_core::active()
-        && !crate::gl::active()
-        && any()
-        && with(|r| r.current.is_none())
-    {
+    if !crate::opengl32_core::active() && !crate::gl::active() && any() && current() == 0 {
         crate::faked::faked!(
             "opengl32",
-            "GL call with no context current: applied to the last current one (Windows ignores it)"
+            "GL call with no context current: applied to the thread's scratch state (Windows ignores it)"
         );
     }
 }
 
-/// Load context `h` and its share group into the front, putting back the ones loaded.
-fn load(h: u32) {
-    let Some((mut state, group)) = with(|r| {
-        if r.loaded == Some(h) {
-            return None;
-        }
-        let c = r.ctxs.get_mut(&h)?;
-        Some((c.saved.take()?, c.group))
-    }) else {
-        return;
-    };
-    GL.with_borrow_mut(|g| {
-        if let Some(g) = g.as_mut() {
-            g.swap_context(&mut state.0);
-        }
-    });
-    list::swap_context(&mut state.1);
-    // `state` is now the outgoing context's: back to it, unless it was deleted.
-    with(|r| {
-        if let Some(old) = r.loaded.and_then(|o| r.ctxs.get_mut(&o)) {
-            old.saved = Some(state);
-        }
-        r.loaded = Some(h);
-    });
-    load_group(group);
-}
-
-/// Load share group `id` into the front.
-fn load_group(id: u32) {
-    let Some(mut objs) = with(|r| {
-        if r.loaded_group == Some(id) {
-            return None;
-        }
-        r.groups.get_mut(&id)?.saved.take()
-    }) else {
-        return;
-    };
-    swap_group_in(&mut objs);
-    // `objs` is now the outgoing group's: back to it, or freed if it has no contexts left.
-    let orphan = with(|r| {
-        let old = r.loaded_group.replace(id);
-        match old.and_then(|o| r.groups.get_mut(&o)) {
-            Some(g) => {
-                g.saved = Some(objs);
-                None
-            }
-            None => Some(objs),
-        }
-    });
-    if let Some(objs) = orphan {
-        free(*objs);
+pub fn touch() {
+    let mut r = registry();
+    if let Some(id) = r.ctxs.get(&current()).map(|c| c.group)
+        && let Some(g) = r.groups.get_mut(&id)
+    {
+        g.modified = true;
     }
 }
 
-fn swap_group_in(objs: &mut (Group, list::Lists, u32)) {
-    GL.with_borrow_mut(|g| {
-        if let Some(g) = g.as_mut() {
-            g.swap_group(&mut objs.0);
-        }
-    });
-    list::swap_lists(&mut objs.1);
-    super::swap_next_texture(&mut objs.2);
+/// Reserve the names as one operation, including when the group is current on
+/// another thread. None for the non-WGL front.
+pub fn texture_names(n: u32) -> Option<u32> {
+    let mut r = registry();
+    let id = r.ctxs.get(&current())?.group;
+    let g = r.groups.get_mut(&id)?;
+    let first = g.next_texture;
+    g.next_texture = first.wrapping_add(n);
+    g.modified |= n != 0;
+    Some(first)
 }
 
-/// Delete a group's GL textures.
-fn free(objs: (Group, list::Lists, u32)) {
-    let (group, _, _) = objs;
-    GL.with_borrow_mut(|g| {
-        if let Some(g) = g.as_mut() {
-            g.r.delete_textures(group.into_textures());
-        }
-    });
-}
-
-/// Drop a context from group `id`; the group goes with its last context.
 fn unref(id: u32) {
-    let gone = with(|r| {
-        let g = r.groups.get_mut(&id)?;
-        g.refs = g.refs.saturating_sub(1);
-        if g.refs > 0 {
-            return None;
-        }
-        let g = r.groups.remove(&id)?;
-        if r.loaded_group == Some(id) {
-            // Its objects are in the front: empty them out now.
-            r.loaded_group = None;
-            return Some(None);
-        }
-        Some(g.saved)
-    });
-    match gone {
-        Some(Some(objs)) => free(*objs),
-        Some(None) => {
-            let mut empty = (Group::default(), list::Lists::default(), 1);
-            swap_group_in(&mut empty);
-            free(empty);
-        }
-        None => {}
+    let mut r = registry();
+    let Some(g) = r.groups.get_mut(&id) else {
+        return;
+    };
+    g.refs = g.refs.saturating_sub(1);
+    if g.refs != 0 {
+        return;
     }
+    let Some(group) = r.groups.remove(&id) else {
+        return;
+    };
+    drop(r);
+    GL.with_borrow_mut(|g| {
+        if let Some(g) = g.as_mut() {
+            g.r.delete_textures(group.objects.into_textures());
+        }
+    });
 }
 
-/// wglDeleteContext: false for a handle that isn't a context. The current one is released
-/// first (Wine: wglDeleteContext calls wglMakeCurrent(NULL, NULL)).
-// provenance: wine-informed dlls/opengl32/wgl.c wglDeleteContext
 pub fn delete(h: u32) -> bool {
-    let Some(group) = with(|r| {
-        let c = r.ctxs.remove(&h)?;
-        if r.current == Some(h) {
-            r.current = None;
-        }
-        if r.loaded == Some(h) {
-            // Its state stays in the front until another context is loaded, then is dropped.
-            r.loaded = None;
-        }
-        Some(c.group)
-    }) else {
+    if current() == h {
+        release();
+    }
+    let mut r = registry();
+    if r.ctxs.get(&h).is_none_or(|c| c.owner.is_some()) {
+        return false;
+    }
+    let Some(c) = r.ctxs.remove(&h) else {
         return false;
     };
-    with_owners(|m| {
-        m.remove(&h);
-    });
-    unref(group);
+    drop(r);
+    unref(c.group);
     true
 }
 
-/// wglCopyContext(src, dst, mask): the attribute groups in `mask` of src's state into dst's, as
-/// glPushAttrib/glPopAttrib carry them (Wine: wgl.c wglCopyContext copies the groups it
-/// tracks the same way, through a dummy window with dst current). False for a handle that
-/// isn't a context. The context loaded before stays loaded.
-// provenance: wine-informed dlls/opengl32/wgl.c wglCopyContext
 pub fn copy(src: u32, dst: u32, mask: u32) -> bool {
-    if !is_context(src) || !is_context(dst) {
+    if !is_context(src) || !is_context(dst) || busy(src) || busy(dst) {
         return false;
     }
     if mask == 0 {
         return true;
     }
-    let before = with(|r| r.loaded);
-    load(src);
-    let Some(snap) = super::front::snapshot() else {
-        return false;
+    let before = current();
+    let copied = if make_current(src)
+        && let Some(snap) = super::front::snapshot()
+        && make_current(dst)
+    {
+        super::front::apply_snapshot(mask, snap);
+        true
+    } else {
+        false
     };
-    load(dst);
-    super::front::apply_snapshot(mask, snap);
-    if let Some(b) = before.filter(|&b| is_context(b)) {
-        load(b);
-    }
-    true
+    make_current(before);
+    copied
 }
 
-/// wglShareLists(src, dst): dst takes src's share group. False for a handle that isn't a
-/// context, and when dst's group has had objects made or deleted (Wine: wglShareLists'
-/// display_lists.modified check).
-// provenance: wine-informed dlls/opengl32/wgl.c wglShareLists
 pub fn share(src: u32, dst: u32) -> bool {
-    let Some((sg, dg)) = with(|r| {
-        let sg = r.ctxs.get(&src)?.group;
-        let dg = r.ctxs.get(&dst)?.group;
-        Some((sg, dg))
-    }) else {
+    let mut r = registry();
+    let Some(sg) = r.ctxs.get(&src).map(|c| c.group) else {
         return false;
     };
-    // Wine: wgl.c wglShareLists: a destination whose lists were modified is refused first,
-    // even when it already shares the source's.
-    if with(|r| r.groups.get(&dg).is_none_or(|g| g.modified)) {
+    let Some(dest) = r.ctxs.get(&dst) else {
+        return false;
+    };
+    let dg = dest.group;
+    if dest.owner.is_some() && current() != dst || r.groups.get(&dg).is_none_or(|g| g.modified) {
         return false;
     }
     if sg == dg {
         return true;
     }
-    let dst_loaded = with(|r| {
-        if let Some(c) = r.ctxs.get_mut(&dst) {
-            c.group = sg;
-        }
-        if let Some(g) = r.groups.get_mut(&sg) {
-            g.refs = g.refs.saturating_add(1);
-        }
-        r.loaded == Some(dst)
-    });
-    if dst_loaded {
-        load_group(sg);
+    let Some(group) = r.groups.get_mut(&sg) else {
+        return false;
+    };
+    group.refs = group.refs.saturating_add(1);
+    let objects = group.objects.clone();
+    let lists = group.lists.clone();
+    if let Some(c) = r.ctxs.get_mut(&dst) {
+        c.group = sg;
+    }
+    drop(r);
+    if current() == dst {
+        select_group(objects, lists);
     }
     unref(dg);
     true

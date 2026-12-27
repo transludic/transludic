@@ -50,13 +50,13 @@ mod real;
 mod steppable;
 pub use isa::Flow;
 pub use origin::{keep_code_range, keep_image};
-pub use real::{RealHost, run_real};
+pub use real::{RealHost, run_real, run_real_miss};
 use steppable::absent;
 pub use steppable::{FLAGS_WORD, StepWords, can_step, step_words};
-// tc IR's step helper: only in builds tc IR runs in (lib.rs: `tcir` isn't built under these).
-#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+// tc IR's step helper: only in builds tc IR runs in (lib.rs: `tcir` isn't built under null_page_check).
+#[cfg(not(feature = "null_page_check"))]
 mod step;
-#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+#[cfg(not(feature = "null_page_check"))]
 pub(crate) use step::step_at;
 
 // ---- Configuration (winapi sets it from the environment, which on the web the page provides).
@@ -236,25 +236,56 @@ mod stats {
 
 /// The 4 KiB pages registered as code (`add_code_range`), a bit each over the 32-bit space.
 static CODE_PAGES: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
+/// Pages whose code was freed, shrunk away or moved (`remove_code_range`) and not registered again:
+/// the old bytes are still there, and `try_accept_unregistered` doesn't run them.
+static REMOVED_PAGES: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
 /// Whether any range was registered (without, the spike's rule: pages next to translated code).
 static ANY_RANGE: AtomicBool = AtomicBool::new(false);
+/// Incremented whenever pages are removed from `CODE_PAGES`, so cached `Ins::stay` targets cannot
+/// skip re-checking `stays` after a range is freed or shrunk.
+static RANGE_GEN: AtomicU64 = AtomicU64::new(0);
 /// The modules' executable sections, for reports (the rest of CODE_PAGES is executable
 /// allocations: code made at run time, which tc can't take).
 static IMAGE_RANGES: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 
 /// [lo, hi) holds code the interpreter may run: a module's executable section (`image`) or an
-/// executable allocation (VirtualAlloc/VirtualProtect with PAGE_EXECUTE*).
+/// executable allocation (VirtualAlloc/VirtualProtect with PAGE_EXECUTE*, DPMI 0501h).
 pub fn add_code_range(lo: u32, hi: u32, image: bool) {
     if hi <= lo {
         return;
     }
     for page in (lo >> 12)..=((hi - 1) >> 12) {
         CODE_PAGES[(page / 64) as usize].fetch_or(1 << (page % 64), Ordering::Relaxed);
+        REMOVED_PAGES[(page / 64) as usize].fetch_and(!(1 << (page % 64)), Ordering::Relaxed);
     }
     ANY_RANGE.store(true, Ordering::Relaxed);
     if image {
         IMAGE_RANGES.lock().unwrap().push((lo, hi));
     }
+}
+
+/// Remove a non-image executable allocation [lo, hi) (e.g. DPMI 0502h free / 0503h shrink or move)
+/// from `CODE_PAGES`, leaving any page overlapping a registered image range intact.
+pub fn remove_code_range(lo: u32, hi: u32) {
+    if hi <= lo {
+        return;
+    }
+    let images = IMAGE_RANGES.lock().unwrap();
+    for page in (lo >> 12)..=((hi - 1) >> 12) {
+        let p_lo = u64::from(page) << 12;
+        let p_hi = p_lo + 0x1000;
+        if images
+            .iter()
+            .any(|&(ilo, ihi)| u64::from(ilo) < p_hi && u64::from(ihi) > p_lo)
+        {
+            continue;
+        }
+        CODE_PAGES[(page / 64) as usize].fetch_and(!(1 << (page % 64)), Ordering::Relaxed);
+        REMOVED_PAGES[(page / 64) as usize].fetch_or(1 << (page % 64), Ordering::Relaxed);
+    }
+    drop(images);
+    RANGE_GEN.fetch_add(1, Ordering::Relaxed);
+    clear_blocks();
 }
 
 /// Whether `pc` is code made at run time (outside every module's executable sections), which tc
@@ -309,6 +340,10 @@ pub fn entry(ctx: &Context, pc: u32) -> Option<FuncFn> {
 #[inline(never)]
 pub fn try_accept_unregistered(ctx: &Context, pc: u32) -> Option<FuncFn> {
     if !interp_enabled() || ctx.cpu.long_mode() || ctx.cpu.real_mode || pc < 0x1000 {
+        return None;
+    }
+    let page = pc >> 12;
+    if REMOVED_PAGES[(page / 64) as usize].load(Ordering::Relaxed) & (1 << (page % 64)) != 0 {
         return None;
     }
     let start = crate::fold(pc) as usize;
@@ -386,6 +421,38 @@ fn run_counted(ctx: &mut Context, pc: u32) -> u32 {
 pub fn dropped(ctx: &mut Context, pc: u32) -> u32 {
     // Not only a call of `run`: a function with a body of its own keeps an address of its own.
     DROPPED_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    thread_local! {
+        static LAST_DROPPED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        static SEEN_LOCAL: std::cell::RefCell<std::collections::HashSet<u32>> =
+            std::cell::RefCell::new(std::collections::HashSet::new());
+    }
+    if LAST_DROPPED.get() != pc {
+        LAST_DROPPED.set(pc);
+        if SEEN_LOCAL.with(|s| s.borrow_mut().insert(pc)) {
+            static SEEN_DROPPED: std::sync::Mutex<Option<std::collections::HashSet<u32>>> =
+                std::sync::Mutex::new(None);
+            let first = SEEN_DROPPED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(std::collections::HashSet::new)
+                .insert(pc);
+            if first {
+                log::warn!("dropped entry: unforeseen pc {pc:#x} entered in interpreter");
+            }
+        }
+    }
+    let _outer = crate::smc_miss::enter(pc, crate::smc_miss::Why::Dropped);
+    run(ctx, pc)
+}
+
+/// Entry for a function tc IR refused to lower (F1 / R4): runs from `pc` in the interpreter
+/// without asking `accepts()` (the bytes are discovered guest code) and stays in the interpreter
+/// across intra-function branches (`is_dropped_row` recognizes `refused`) while still calling
+/// compiled callees through `ctx.dispatch`.
+#[cold]
+#[inline(never)]
+pub fn refused(ctx: &mut Context, pc: u32) -> u32 {
+    let _outer = crate::smc_miss::enter(pc, crate::smc_miss::Why::Refused);
     run(ctx, pc)
 }
 
@@ -401,9 +468,25 @@ fn is_dropped(ctx: &Context, pc: u32) -> bool {
     ctx.find_func_raw(pc).is_some_and(is_dropped_row)
 }
 
-/// The same of a code map row's function.
+/// Whether a code map row is specifically a dropped intra-function block (`dropped`), excluding
+/// whole IR-refused functions (`refused`). Used by `code_copy::runs_of` so refused functions still
+/// bound the preceding function's run and keep a run of their own (H186).
+pub(crate) fn is_only_dropped_row(f: crate::codemap::FuncEntry) -> bool {
+    matches!(
+        f,
+        crate::codemap::FuncEntry::Rust(g) if g as usize == dropped as FuncFn as usize
+    )
+}
+
+/// The same of a code map row's function (both dropped entries and IR-refused functions stay in
+/// the interpreter across internal branches instead of re-entering themselves via `FUNCS`).
 pub(crate) fn is_dropped_row(f: crate::codemap::FuncEntry) -> bool {
-    matches!(f, crate::codemap::FuncEntry::Rust(g) if g as usize == dropped as FuncFn as usize)
+    matches!(
+        f,
+        crate::codemap::FuncEntry::Rust(g)
+            if g as usize == dropped as FuncFn as usize
+                || g as usize == refused as FuncFn as usize
+    )
 }
 
 /// Whether the interpreter goes on at a jump's target `t` itself. The rest is dispatch's: a
@@ -684,9 +767,9 @@ struct Ins {
     pre: isa::Pre,
     writes: bool,
     /// A jump target this instruction went to that the interpreter keeps (no translated block
-    /// there: the block map doesn't change; and `accepts`, which stays true once a code range is
-    /// registered: see body), so it isn't looked up again.
-    stay: std::cell::Cell<Option<u32>>,
+    /// there: the block map doesn't change; and `accepts`, tagged with `RANGE_GEN` so removing a
+    /// code range invalidates cached targets), so it isn't looked up again.
+    stay: std::cell::Cell<Option<(u32, u64)>>,
     /// The handler that ran it (isa::step_hinted).
     class: std::cell::Cell<u8>,
 }
@@ -1321,7 +1404,7 @@ fn back_edge() {
 /// returns: the return address, or an address to resume at (see `note_resume`).
 pub fn resume(ctx: &mut Context, x: BlockExit) -> u32 {
     ctx.depth += 1;
-    let r = body_from(ctx, x.next, Some(x));
+    let r = body_from(ctx, x.next, Some(x), None);
     ctx.depth -= 1;
     r
 }
@@ -1354,8 +1437,72 @@ pub fn resumed(pc: u32) {
     note_resume(pc);
 }
 
+/// Maximum frame depth below `entry_esp` treated as an intra-frame `push target; ...; ret`
+/// rather than a return to a caller or an unwind above `entry_esp`. Normal returns (`ret [imm16]`)
+/// leave `esp = entry_esp + 4 + imm16`, whose wrapping difference `entry_esp.wrapping_sub(esp)` is
+/// `>= 0xfffe_fffc`, completely disjoint from `0..=INTRA_FRAME_LIMIT`.
+const INTRA_FRAME_LIMIT: u32 = 0x10_0000;
+
+/// Dispatch `t` unless the native host stack pointer has dropped below `host_stack_floor`
+/// (or `depth >= max_depth()` on wasm32, H387). Builtins always run in place at any stack depth
+/// (H297, H349, `machine.rs:795`); non-builtins set `ctx.unwinding = true` and return `Err(t)`
+/// so the trampoline resumes on a fresh host stack.
+#[inline]
+fn dispatch_bounded(ctx: &mut Context, t: u32) -> Result<u32, u32> {
+    // Either way the x87 state leaves the interpreter: to `t`'s code, or to the trampoline.
+    ctx.cpu.fpu.to_plain();
+    if ctx.host_stack_low() {
+        if let Some(b) = ctx.lookup_builtin(t) {
+            return Ok(ctx.run_builtin(b, t));
+        }
+        ctx.unwinding = true;
+        return Err(t);
+    }
+    Ok(ctx.dispatch(t))
+}
+
+/// Entry stack snapshot `(entry_esp, entry_ret)` for distinguishing normal returns whose `esp`
+/// moved below `entry_esp` (e.g. `_chkstk`, `alloca`, `__SEH_prolog`) from intra-frame
+/// `push target; ...; ret`.
+#[derive(Clone, Copy)]
+struct EntryFrame {
+    esp: u32,
+    ret: Option<u32>,
+}
+
+impl EntryFrame {
+    fn is_intra_ret(self, esp: u32, target: u32) -> bool {
+        self.esp.wrapping_sub(esp) <= INTRA_FRAME_LIMIT && Some(target) != self.ret && target != 0
+    }
+}
+
+/// Whether `t` is a translated entry or real builtin (not the host-callback stop marker
+/// `RETURN_FROM_X86_ADDR32` / `Context::return_from_x86` and not a `dropped` or `refused`
+/// interpreter row, H282) that intra-frame `Flow::Ret(t)` may dispatch directly.
+fn can_dispatch_intra_ret(ctx: &Context, t: u32) -> bool {
+    if ctx.is_return_from_x86(t) || df_set(ctx) {
+        return false;
+    }
+    if ctx.find_func(t).is_some_and(|e| !is_dropped_row(e)) {
+        return true;
+    }
+    ctx.find_block(t).is_some()
+}
+
+fn dispatch_intra_ret(ctx: &mut Context, t: u32) -> Option<u32> {
+    if !can_dispatch_intra_ret(ctx, t) {
+        return None;
+    }
+    dispatch_bounded(ctx, t).ok()
+}
+
 fn body(ctx: &mut Context, pc: u32) -> u32 {
-    body_from(ctx, pc, None)
+    let esp = ctx.cpu.regs.esp;
+    let ret = (esp as usize)
+        .checked_add(4)
+        .filter(|&end| end <= ctx.memory.bytes.len())
+        .map(|_| ctx.memory.read::<u32>(esp));
+    body_from(ctx, pc, None, Some(EntryFrame { esp, ret }))
 }
 
 /// Whether a call dispatched from here, which ended at `r`, returned to `next`, the address
@@ -1371,13 +1518,16 @@ fn came_back(ctx: &Context, r: u32, next: u32) -> bool {
 /// Where a block hook's exit goes, handled as the interpreter handles the same flow from a
 /// step (the block loop below; without its per-instruction `stay` cache): Ok(the next block
 /// head), or Err(what `body` returns).
-fn hook_exit(ctx: &mut Context, x: &BlockExit) -> Result<u32, u32> {
+fn hook_exit(ctx: &mut Context, x: &BlockExit, entry: Option<EntryFrame>) -> Result<u32, u32> {
     match x.flow {
         Flow::Next => Ok(x.next),
         Flow::Jump(t) | Flow::Fault(t) => {
-            if !stays(ctx, t) {
+            if ctx.is_return_from_x86(t) {
                 ctx.cpu.fpu.to_plain();
-                return Err(ctx.dispatch(t));
+                return Err(t);
+            }
+            if !stays(ctx, t) {
+                return Err(dispatch_bounded(ctx, t).unwrap_or_else(|target| target));
             }
             if t <= x.at {
                 back_edge();
@@ -1391,8 +1541,13 @@ fn hook_exit(ctx: &mut Context, x: &BlockExit) -> Result<u32, u32> {
         }
         Flow::Call(t) => {
             ctx.push32(x.next);
-            ctx.cpu.fpu.to_plain();
-            let r = ctx.dispatch(t);
+            let r = match dispatch_bounded(ctx, t) {
+                Ok(r) => r,
+                Err(target) => {
+                    note_resume(x.next);
+                    return Err(target);
+                }
+            };
             if !came_back(ctx, r, x.next) {
                 note_resume(x.next);
                 ctx.cpu.fpu.to_plain();
@@ -1402,8 +1557,13 @@ fn hook_exit(ctx: &mut Context, x: &BlockExit) -> Result<u32, u32> {
         }
         Flow::Call16(t) => {
             ctx.push16_flat(x.next as u16);
-            ctx.cpu.fpu.to_plain();
-            let r = ctx.dispatch(t);
+            let r = match dispatch_bounded(ctx, t) {
+                Ok(r) => r,
+                Err(target) => {
+                    note_resume(x.next);
+                    return Err(target);
+                }
+            };
             if !came_back(ctx, r, x.next) {
                 note_resume(x.next);
                 ctx.cpu.fpu.to_plain();
@@ -1413,12 +1573,36 @@ fn hook_exit(ctx: &mut Context, x: &BlockExit) -> Result<u32, u32> {
         }
         Flow::Ret(t) => {
             ctx.cpu.fpu.to_plain();
+            // Intra-frame `push label; jmp helper; ...; ret` pops a target pushed inside this
+            // activation while the caller's return address is still on the stack (`esp <= entry_esp`
+            // and `t != entry_ret`). Keep executing in this activation instead of returning
+            // prematurely and unwinding callers.
+            if entry.is_some_and(|e| e.is_intra_ret(ctx.cpu.regs.esp, t)) {
+                if can_dispatch_intra_ret(ctx, t) {
+                    return Err(dispatch_intra_ret(ctx, t).unwrap_or(t));
+                }
+                if stays(ctx, t) {
+                    if t <= x.at {
+                        back_edge();
+                    }
+                    if t <= x.at && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
+                        note_resume(t);
+                        return Err(t);
+                    }
+                    return Ok(t);
+                }
+            }
             Err(t)
         }
     }
 }
 
-fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 {
+fn body_from(
+    ctx: &mut Context,
+    mut pc: u32,
+    pending: Option<BlockExit>,
+    entry: Option<EntryFrame>,
+) -> u32 {
     let mut first = pending.is_none();
     let count = stats::on();
     let hook = BLOCK_HOOK.load(Ordering::Relaxed);
@@ -1447,7 +1631,7 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
             if count {
                 stats::instrs(x.instrs);
             }
-            match hook_exit(ctx, &x) {
+            match hook_exit(ctx, &x, entry) {
                 Ok(next) => pc = next,
                 Err(r) => return r,
             }
@@ -1465,8 +1649,7 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
             if log_on() {
                 eprintln!("interp: exit to translated {pc:#x}");
             }
-            ctx.cpu.fpu.to_plain();
-            return ctx.dispatch(pc);
+            return dispatch_bounded(ctx, pc).unwrap_or_else(|target| target);
         }
         first = false;
         head = false;
@@ -1496,17 +1679,23 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                     // through a thunk), or out of the code the interpreter may run (copied
                     // code, or junk that should fail as unknown-addr): dispatch takes it from
                     // here.
-                    if d.stay.get() != Some(t) {
-                        if !stays(ctx, t) {
+                    let epoch = RANGE_GEN.load(Ordering::Relaxed);
+                    if d.stay.get() != Some((t, epoch)) {
+                        // H294 + H302: check callback marker only on `d.stay` miss.
+                        if ctx.is_return_from_x86(t) {
                             ctx.cpu.fpu.to_plain();
-                            return ctx.dispatch(t);
+                            return t;
+                        }
+                        if !stays(ctx, t) {
+                            return dispatch_bounded(ctx, t).unwrap_or_else(|target| target);
                         }
                         // Kept only once a code range is registered: before that, `plausible`
                         // uses the spike's page_has_code rule, and the first add_code_range
                         // switches it to CODE_PAGES, which may refuse `t` (then dispatch must
-                        // fail it as unknown-addr, as before). After it, pages are only added.
+                        // fail it as unknown-addr, as before). Tagged with `RANGE_GEN` so
+                        // `remove_code_range` invalidates cached targets.
                         if ANY_RANGE.load(Ordering::Relaxed) {
-                            d.stay.set(Some(t));
+                            d.stay.set(Some((t, epoch)));
                         }
                     }
                     // A backward jump is a loop: let a pending interrupt in (the trampoline
@@ -1528,8 +1717,13 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                 }
                 Flow::Call(t) => {
                     ctx.push32(next);
-                    ctx.cpu.fpu.to_plain();
-                    let r = ctx.dispatch(t);
+                    let r = match dispatch_bounded(ctx, t) {
+                        Ok(r) => r,
+                        Err(target) => {
+                            note_resume(next);
+                            return target;
+                        }
+                    };
                     if !came_back(ctx, r, next) {
                         note_resume(next);
                         ctx.cpu.fpu.to_plain();
@@ -1541,8 +1735,13 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                 }
                 Flow::Call16(t) => {
                     ctx.push16_flat(next as u16);
-                    ctx.cpu.fpu.to_plain();
-                    let r = ctx.dispatch(t);
+                    let r = match dispatch_bounded(ctx, t) {
+                        Ok(r) => r,
+                        Err(target) => {
+                            note_resume(next);
+                            return target;
+                        }
+                    };
                     if !came_back(ctx, r, next) {
                         note_resume(next);
                         ctx.cpu.fpu.to_plain();
@@ -1554,6 +1753,28 @@ fn body_from(ctx: &mut Context, mut pc: u32, pending: Option<BlockExit>) -> u32 
                 }
                 Flow::Ret(t) => {
                     ctx.cpu.fpu.to_plain();
+                    // Intra-frame `push label; jmp helper; ...; ret` pops a target pushed inside
+                    // this activation while the caller's return address is still on the stack
+                    // (`esp <= entry_esp` and `t != entry_ret`). Stay in this activation (or
+                    // dispatch to a translated continuation) instead of returning prematurely and
+                    // unwinding all callers.
+                    if entry.is_some_and(|e| e.is_intra_ret(ctx.cpu.regs.esp, t)) {
+                        if can_dispatch_intra_ret(ctx, t) {
+                            return dispatch_intra_ret(ctx, t).unwrap_or(t);
+                        }
+                        if stays(ctx, t) {
+                            if t <= at {
+                                back_edge();
+                            }
+                            if t <= at && crate::interrupt::max_depth() == 0 && resumable(ctx, t) {
+                                note_resume(t);
+                                return t;
+                            }
+                            pc = t;
+                            head = true;
+                            break;
+                        }
+                    }
                     return t;
                 }
             }
@@ -1568,7 +1789,7 @@ pub(crate) mod tests;
     test,
     target_arch = "x86_64",
     target_os = "linux",
-    not(any(feature = "guest-fold", feature = "null_page_check"))
+    not(feature = "null_page_check")
 ))]
 mod tests_addr16;
 #[cfg(test)]
@@ -1657,7 +1878,7 @@ mod tests_step_native32;
     test,
     target_arch = "x86_64",
     target_os = "linux",
-    not(any(feature = "guest-fold", feature = "null_page_check"))
+    not(feature = "null_page_check")
 ))]
 mod tests_step_rows;
 #[cfg(test)]

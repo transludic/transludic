@@ -438,12 +438,7 @@ pub mod IDxDiagProvider {
     pub static mut VTABLE: u32 = 0;
 
     pub fn try_new(ctx: &mut Context) -> Result<u32, u32> {
-        com::try_new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::try_new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     // Wine: dlls/dxdiagn/provider.c IDxDiagProviderImpl_QueryInterface
@@ -536,12 +531,7 @@ pub mod IDxDiagContainer {
     pub static mut VTABLE: u32 = 0;
 
     pub fn new(ctx: &mut Context) -> u32 {
-        com::new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     fn node(this: u32) -> usize {

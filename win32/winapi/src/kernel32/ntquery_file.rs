@@ -15,8 +15,8 @@ use std::sync::Mutex;
 
 use runtime::Context;
 
+use super::Object;
 use super::byhandle_info::{self as by, FileFacts};
-use super::{Object, lock};
 
 const STATUS_SUCCESS: u32 = 0;
 const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
@@ -459,7 +459,7 @@ fn index_number(path: Option<&Path>) -> u64 {
 
 /// The handle's file position (Wine: lseek(fd, 0, SEEK_CUR)).
 fn position(handle: u32) -> u64 {
-    let mut kernel32 = lock();
+    let mut kernel32 = super::lock_io(handle);
     match kernel32.objects.get_mut(crate::HANDLE::from_raw(handle)) {
         Some(Object::File(file)) => file.stream_position().unwrap_or(0),
         _ => 0,
@@ -496,7 +496,10 @@ fn target(handle: u32, class: u32) -> Result<Target, u32> {
         NotAFile,
         Nothing,
     }
-    let found = match lock().objects.get(crate::HANDLE::from_raw(handle)) {
+    let found = match super::lock_io(handle)
+        .objects
+        .get(crate::HANDLE::from_raw(handle))
+    {
         Some(Object::File(_)) => Found::File,
         Some(Object::Pipe(end)) => Found::Pipe(end.is_write_end()),
         Some(Object::Mailslot(_)) => Found::Mailslot,

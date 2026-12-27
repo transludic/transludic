@@ -91,12 +91,14 @@ struct Lb {
 }
 
 static LISTBOXES: std::sync::Mutex<Option<HashMap<u32, Lb>>> = std::sync::Mutex::new(None);
+fn lock_listboxes() -> std::sync::MutexGuard<'static, Option<HashMap<u32, Lb>>> {
+    LISTBOXES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn with<R>(hwnd: u32, f: impl FnOnce(&mut Lb) -> R) -> Option<R> {
-    let mut guard = LISTBOXES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.as_mut().and_then(|m| m.get_mut(&hwnd).map(f))
+    lock_listboxes().as_mut()?.get_mut(&hwnd).map(f)
 }
 
 impl Lb {
@@ -664,9 +666,7 @@ fn create(ctx: &mut Context, hwnd: u32) {
         );
         lb.item_height = (mis[4] as i32).max(1);
     }
-    LISTBOXES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    lock_listboxes()
         .get_or_insert_with(HashMap::new)
         .insert(hwnd, lb);
 }
@@ -692,18 +692,11 @@ fn insert(ctx: &mut Context, hwnd: u32, at: Option<i32>, l: u32, wide: bool) -> 
         Some(-1) => None,
         Some(i) => Some(i),
         None if sorted => {
-            let Some(lb) = LISTBOXES
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_mut()
-                .and_then(|m| m.remove(&hwnd))
-            else {
+            let Some(lb) = lock_listboxes().as_mut().and_then(|m| m.remove(&hwnd)) else {
                 return LB_ERR;
             };
             let p = lb.sorted_pos(ctx, hwnd, &text, data);
-            LISTBOXES
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            lock_listboxes()
                 .get_or_insert_with(HashMap::new)
                 .insert(hwnd, lb);
             Some(p)
@@ -1273,11 +1266,7 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
                 combo::list_gone(combo, hwnd);
             }
             reset(ctx, hwnd);
-            if let Some(m) = LISTBOXES
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_mut()
-            {
+            if let Some(m) = lock_listboxes().as_mut() {
                 m.remove(&hwnd);
             }
             controls::def(ctx, hwnd, msg, w, l, wide)

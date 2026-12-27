@@ -186,13 +186,15 @@ impl Combo {
 }
 
 static COMBOS: std::sync::Mutex<Option<HashMap<u32, Combo>>> = std::sync::Mutex::new(None);
+fn combos() -> std::sync::MutexGuard<'static, Option<HashMap<u32, Combo>>> {
+    COMBOS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Run `f` on the combo's state. Never held across a message: the parts call back in.
 fn with<R>(hwnd: u32, f: impl FnOnce(&mut Combo) -> R) -> Option<R> {
-    let mut guard = COMBOS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.as_mut().and_then(|m| m.get_mut(&hwnd).map(f))
+    combos().as_mut()?.get_mut(&hwnd).map(f)
 }
 
 fn get(hwnd: u32) -> Option<Combo> {
@@ -310,11 +312,7 @@ fn nc_create(hwnd: u32, style: u32) -> u32 {
     if ex & WS_EX_NOPARENTNOTIFY == 0 {
         c.state |= CBF_NOTIFY;
     }
-    COMBOS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_or_insert_with(HashMap::new)
-        .insert(hwnd, c);
+    combos().get_or_insert_with(HashMap::new).insert(hwnd, c);
     1
 }
 
@@ -1272,7 +1270,7 @@ fn fill_info(ctx: &mut Context, hwnd: u32, p: u32) -> bool {
 }
 
 /// Wine: dlls/user32/combo.c GetComboBoxInfo.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetComboBoxInfo(ctx: &mut Context, hwndCombo: HWND, pcbi: u32) -> bool {
     fill_info(ctx, hwndCombo.to_raw(), pcbi)
 }
@@ -1340,11 +1338,7 @@ pub(super) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             if c.kind() != CBS_SIMPLE && c.list != 0 && super::wnd::is_window(c.list) {
                 super::DestroyWindow(ctx, HWND::from_raw(c.list));
             }
-            if let Some(m) = COMBOS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_mut()
-            {
+            if let Some(m) = combos().as_mut() {
                 m.remove(&hwnd);
             }
             controls::def(ctx, hwnd, msg, w, l, wide)

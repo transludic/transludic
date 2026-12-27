@@ -501,7 +501,7 @@ pub fn SetFileAttributesW(ctx: &mut Context, lpFileName: Ptr<u16>, dwFileAttribu
 
 // Wine: dlls/kernelbase/file.c CreateFileW (the attributes on a created file; a read-only file
 // refuses write access: ERROR_ACCESS_DENIED)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateFileW(
     ctx: &mut Context,
     lpFileName: Ptr<u16>,
@@ -529,9 +529,9 @@ pub fn CreateFileW(
 }
 
 // Wine: dlls/kernelbase/file.c GetFileSize
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetFileSize(ctx: &mut Context, hFile: crate::HANDLE, lpFileSizeHigh: Ptr<u32>) -> u32 {
-    let mut kernel32 = lock();
+    let kernel32 = super::lock_io(hFile.to_raw());
     if matches!(kernel32.objects.get(hFile), Some(Object::Nul(_))) {
         drop(kernel32);
         if lpFileSizeHigh.addr != 0 {
@@ -539,14 +539,16 @@ pub fn GetFileSize(ctx: &mut Context, hFile: crate::HANDLE, lpFileSizeHigh: Ptr<
         }
         return 0;
     }
-    let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
+    let Some(Object::File(file)) = kernel32.objects.get(hFile) else {
         log::warn!("GetFileSize({hFile:?}): unknown handle");
         return 0xffff_ffff;
     };
-    let pos = file.stream_position().unwrap_or(0);
-    let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
-    let _ = file.seek(SeekFrom::Start(pos));
+    let file = file.clone();
+    let waiting = super::file::start_io_wait(hFile.to_raw());
     drop(kernel32);
+    let len = super::file::host_io(|| file.size());
+    drop(waiting);
+    super::file::finish_nolock_io();
     if lpFileSizeHigh.addr != 0 {
         ctx.memory
             .write::<u32>(lpFileSizeHigh.addr, (len >> 32) as u32);
@@ -1337,12 +1339,16 @@ fn write_system_time(ctx: &mut Context, p: Ptr<u16>, local: bool) {
     }
 }
 
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): host wall clock written to caller buffer.
+// Wine: dlls/kernelbase/file.c GetLocalTime
+#[win32_derive::dllexport(nolock)]
 pub fn GetLocalTime(ctx: &mut Context, lpSystemTime: Ptr<u16>) {
     write_system_time(ctx, lpSystemTime, true);
 }
 
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): host wall clock written to caller buffer.
+// Wine: dlls/kernelbase/file.c GetSystemTime
+#[win32_derive::dllexport(nolock)]
 pub fn GetSystemTime(ctx: &mut Context, lpSystemTime: Ptr<u16>) {
     write_system_time(ctx, lpSystemTime, false);
 }

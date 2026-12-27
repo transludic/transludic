@@ -302,15 +302,33 @@ pub(super) fn local_u32_range(ops: &[Op], v: V) -> (u32, u32) {
     go(ops, v, 12)
 }
 
-/// Whether `((x << shift) + (disp as u32))` is proved not to exceed `u32::MAX`
-/// using block-local unsigned bounds on `x`.
-fn bounded_const_index(ops: &[Op], x: V, shift: u32, disp: i32) -> bool {
+/// `guest-fold` (`Addresses::Folded`, `TC_FOLD_LOW=1`): mask that folds every
+/// 32-bit guest effective address into `[0, 512 MiB)` (matches `runtime::memory::FOLD_MASK`
+/// when `feature = "guest-fold"` is enabled, hardcoded here because `theseus-jit` and `tc`
+/// compile without `guest-fold`).
+pub(super) const FOLD_MASK: u32 = 0x1fff_ffff;
+
+/// Whether `((x << shift) + disp)` is proved not to wrap (or cross a 512 MiB
+/// fold boundary under `Addresses::Folded`) using block-local unsigned bounds on `x`.
+/// Returns the effective base displacement (masked under `Folded`) when proved safe.
+fn bounded_const_disp(
+    ops: &[Op],
+    x: V,
+    shift: u32,
+    disp: i32,
+    addresses: Addresses,
+) -> Option<u32> {
     let (_, hi) = local_u32_range(ops, x);
     let scaled_hi = u64::from(hi) << shift;
-    let disp_u = u64::from(disp as u32);
-    disp_u
+    let (disp_u, max_u) = if addresses.is_folded() {
+        ((disp as u32) & FOLD_MASK, FOLD_MASK)
+    } else {
+        (disp as u32, u32::MAX)
+    };
+    u64::from(disp_u)
         .checked_add(scaled_hi)
-        .is_some_and(|m| m <= u64::from(u32::MAX))
+        .is_some_and(|m| m <= u64::from(max_u))
+        .then_some(disp_u)
 }
 
 /// Extension kind for a proved loop index interval.
@@ -925,18 +943,28 @@ impl LoopBases {
                 let Some(&(lo, hi)) = plan.dom_u32.get(&(bi, ki)) else {
                     continue;
                 };
-                let base_u = i128::from(u64::from(disp as u32));
+                let raw_base = u64::from(disp as u32);
+                let (eff_base, max_u) = if addresses.is_folded() {
+                    (u64::from((disp as u32) & FOLD_MASK), u64::from(FOLD_MASK))
+                } else {
+                    (raw_base, u64::from(u32::MAX))
+                };
                 let scale = 1i128 << shift;
-                let min_ea = base_u + i128::from(lo) * scale;
-                let max_start = base_u + i128::from(hi) * scale;
+                let min_ea = i128::from(eff_base) + i128::from(lo) * scale;
+                let max_start = i128::from(eff_base) + i128::from(hi) * scale;
                 let max_ea = max_start + i128::from(width) - 1;
-                if min_ea >= 0 && max_ea <= i128::from(u32::MAX) {
-                    plan.const_accesses.insert(
-                        (bi, addr),
-                        (ki, shift, IdxExt::Zext, u64::from(disp as u32)),
-                    );
-                    plan.const_extrema
-                        .insert((bi, addr), (min_ea as u64, max_start as u64));
+                if min_ea >= 0 && max_ea <= i128::from(max_u) {
+                    plan.const_accesses
+                        .insert((bi, addr), (ki, shift, IdxExt::Zext, eff_base));
+                    // Keep `const_extrema` in unmasked guest address space so `ro_load_tag`
+                    // never aliases a high folded address onto a low read-only PE section.
+                    let raw_min = i128::from(raw_base) + i128::from(lo) * scale;
+                    let raw_max_start = i128::from(raw_base) + i128::from(hi) * scale;
+                    if raw_min >= 0 && raw_max_start + i128::from(width) - 1 <= i128::from(u32::MAX)
+                    {
+                        plan.const_extrema
+                            .insert((bi, addr), (raw_min as u64, raw_max_start as u64));
+                    }
                     plan.zext_indices[bi] |= 1 << ki;
                 }
             }
@@ -1154,16 +1182,27 @@ impl LoopBases {
                         let Some(bound) = iv_bounds[ki as usize] else {
                             continue;
                         };
-                        let base_u = i128::from(u64::from(disp as u32));
+                        let raw_base = u64::from(disp as u32);
+                        let (eff_base, max_u) = if addresses.is_folded() {
+                            (u64::from((disp as u32) & FOLD_MASK), u64::from(FOLD_MASK))
+                        } else {
+                            (raw_base, u64::from(u32::MAX))
+                        };
                         let scale = 1i128 << shift;
-                        let min_ea = base_u + bound.lo * scale;
-                        let max_start = base_u + bound.hi * scale;
+                        let min_ea = i128::from(eff_base) + bound.lo * scale;
+                        let max_start = i128::from(eff_base) + bound.hi * scale;
                         let max_ea = max_start + i128::from(width) - 1;
-                        if min_ea >= 0 && max_ea <= i128::from(u32::MAX) {
+                        if min_ea >= 0 && max_ea <= i128::from(max_u) {
                             plan.const_accesses
-                                .insert((bi, addr), (ki, shift, bound.ext, u64::from(disp as u32)));
-                            plan.const_extrema
-                                .insert((bi, addr), (min_ea as u64, max_start as u64));
+                                .insert((bi, addr), (ki, shift, bound.ext, eff_base));
+                            let raw_min = i128::from(raw_base) + bound.lo * scale;
+                            let raw_max_start = i128::from(raw_base) + bound.hi * scale;
+                            if raw_min >= 0
+                                && raw_max_start + i128::from(width) - 1 <= i128::from(u32::MAX)
+                            {
+                                plan.const_extrema
+                                    .insert((bi, addr), (raw_min as u64, raw_max_start as u64));
+                            }
                             if bound.ext == IdxExt::Zext {
                                 plan.zext_indices[bi] |= 1 << ki;
                             }
@@ -1284,7 +1323,11 @@ impl LoopBases {
                         min_off = min_off.min(lo_i * scale + d);
                         max_off_end = max_off_end.max(hi_i * scale + d + i128::from(width) - 1);
                     }
-                    let umax = i128::from(u32::MAX);
+                    let umax = i128::from(if addresses.is_folded() {
+                        FOLD_MASK
+                    } else {
+                        u32::MAX
+                    });
                     let b_lo = (-min_off).max(0);
                     let b_hi = (umax - max_off_end).min(umax);
                     if b_lo > b_hi || b_lo > umax || b_hi < 0 {
@@ -1359,20 +1402,21 @@ impl ZextPlan {
         entry_blocks: impl IntoIterator<Item = usize>,
         need_entry_esp: bool,
         loop_zext_indices: &[u8],
+        polled: &std::collections::BTreeSet<usize>,
     ) -> Self {
         let n = r.blocks.len();
         let mut phis = vec![0u8; n];
         let mut defs = vec![HashSet::new(); n];
         if enable_phis {
             for (bi, &mask) in loop_zext_indices.iter().enumerate() {
-                if mask != 0 && !reduce::register_spin(&r.blocks[bi].ops) {
+                if mask != 0 && !polled.contains(&bi) && !reduce::register_spin(&r.blocks[bi].ops) {
                     phis[bi] |= mask;
                 }
             }
         }
         let mut record_use = |bi: usize, ops: &[Op], v: V| match ops[v as usize] {
             Op::Param(k) if k < 8 => {
-                if enable_phis && !reduce::register_spin(ops) {
+                if enable_phis && !polled.contains(&bi) && !reduce::register_spin(ops) {
                     phis[bi] |= 1 << k;
                 }
             }
@@ -1414,11 +1458,29 @@ impl ZextPlan {
                     }
                     continue;
                 }
+                if addresses.is_folded() {
+                    // Under Folded, unmasked addresses are folded before zext; only
+                    // bounded constant-base index operands are zext'd directly.
+                    match (root.base, root.index) {
+                        (Some(base), None)
+                            if bounded_const_disp(ops, base, 0, c, addresses).is_some() =>
+                        {
+                            record_use(bi, ops, base);
+                        }
+                        (None, Some((x, shift)))
+                            if bounded_const_disp(ops, x, shift, c, addresses).is_some() =>
+                        {
+                            record_use(bi, ops, x);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 match (root.base, root.index) {
                     (Some(base), None) => {
                         if c == 0
                             || (-FLAT_MAX..=FLAT_MAX).contains(&c)
-                            || bounded_const_index(ops, base, 0, c)
+                            || bounded_const_disp(ops, base, 0, c, addresses).is_some()
                         {
                             record_use(bi, ops, base);
                         } else if below == 0 {
@@ -1426,7 +1488,7 @@ impl ZextPlan {
                         }
                     }
                     (None, Some((x, shift))) => {
-                        if bounded_const_index(ops, x, shift, c) {
+                        if bounded_const_disp(ops, x, shift, c, addresses).is_some() {
                             record_use(bi, ops, x);
                         } else if below == 0 && c != 0 && !(-FLAT_MAX..=FLAT_MAX).contains(&c) {
                             record_use(bi, ops, addr);
@@ -1462,7 +1524,7 @@ impl ZextPlan {
                 changed = false;
                 for (bi, b) in r.blocks.iter().enumerate() {
                     let ops = &b.ops;
-                    let can_phi = !reduce::register_spin(ops);
+                    let can_phi = !polled.contains(&bi) && !reduce::register_spin(ops);
                     for op in ops {
                         let (Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))) = op else {
                             continue;
@@ -1517,6 +1579,8 @@ impl ZextPlan {
 pub(super) struct AddrCache {
     /// i32 SSA name -> zero-extended i64 SSA name.
     pub zexts: HashMap<String, String>,
+    /// i32 SSA name -> `and i32 {val}, FOLD_MASK` SSA name (`Addresses::Folded`).
+    folded_i32: HashMap<String, String>,
     /// (x, shift) -> 32-bit `shl i32` SSA name.
     scaled_i32: HashMap<(V, u32), String>,
     /// Root -> 32-bit root SSA name.
@@ -1552,7 +1616,7 @@ impl AddrCache {
         if entry_esp_zext {
             self.zexts.insert("%esp".into(), format!("%ez{P_ESP}"));
         }
-        if addresses == Addresses::Wrapping {
+        if !addresses.is_flat() {
             return;
         }
         for op in ops {
@@ -2175,23 +2239,37 @@ impl Lx<'_> {
     pub(super) fn check_displacements(&mut self) {
         let bi = self.bi;
         let b = &self.r.blocks[bi];
-        let ranges = ranges(b);
+        let mut ranges = ranges(b);
+        if self.addresses.is_folded() {
+            ranges.retain(|_, &mut (lo, hi, _)| {
+                let (lo, hi) = (lo.min(0), hi.max(0));
+                i64::from(hi) - i64::from(lo) <= i64::from(FOLD_MASK)
+            });
+        }
         if ranges.is_empty() {
             return;
         }
         if !self.r.entries.contains(&(b.pc, bi as B)) {
             return;
         }
+        let folded = self.addresses.is_folded();
         let mut ok = "true".to_string();
         for (&k, &(lo, hi, _)) in &ranges {
             let (lo, hi) = (lo.min(0), hi.max(0));
             let name = format!("%b{bi}_base{k}");
-            // lo <= 0 <= hi. In unsigned arithmetic the accepted interval
-            // is [-lo, UINT_MAX-hi]. Bias its lower bound down to zero.
-            let limit = u32::MAX - hi.wrapping_sub(lo) as u32;
+            let base = if folded {
+                let _ = writeln!(self.body, "  {name}m = and i32 %b{bi}_p{k}, {FOLD_MASK}");
+                format!("{name}m")
+            } else {
+                format!("%b{bi}_p{k}")
+            };
+            // lo <= 0 <= hi. In unsigned arithmetic the accepted interval is
+            // [-lo, max_u - hi]. Bias its lower bound down to zero.
+            let max_u = if folded { FOLD_MASK } else { u32::MAX };
+            let limit = max_u - hi.wrapping_sub(lo) as u32;
             let _ = writeln!(
                 self.body,
-                "  {name}low = add i32 %b{bi}_p{k}, {lo}\n  {name}fits = icmp ule i32 {name}low, {limit}\n  {name}ok = and i1 {ok}, {name}fits"
+                "  {name}low = add i32 {base}, {lo}\n  {name}fits = icmp ule i32 {name}low, {limit}\n  {name}ok = and i1 {ok}, {name}fits"
             );
             ok = format!("{name}ok");
         }
@@ -2238,7 +2316,12 @@ impl Lx<'_> {
     fn linear_base(&mut self, k: u32) {
         let bi = self.bi;
         self.linear_bases |= 1 << k;
-        let z = self.zext_i32(&format!("%b{bi}_p{k}"), &format!("%b{bi}_base{k}z"));
+        let src = if self.addresses.is_folded() {
+            format!("%b{bi}_base{k}m")
+        } else {
+            format!("%b{bi}_p{k}")
+        };
+        let z = self.zext_i32(&src, &format!("%b{bi}_base{k}z"));
         let _ = writeln!(
             self.body,
             "  %b{bi}_base{k} = getelementptr i8, ptr %mem, i64 {z}"
@@ -2263,15 +2346,28 @@ impl Lx<'_> {
         };
         let head = guard.head;
         let bases = guard.bases.clone();
+        let folded = self.addresses.is_folded();
+        let max_u = if folded { FOLD_MASK } else { u32::MAX };
         let tag = self.fresh("lb");
         let mut ok = "true".to_string();
         for &(kb, b_lo, b_hi) in &bases {
-            let b = &args[kb as usize];
+            let b = if folded {
+                let _ = writeln!(
+                    self.body,
+                    "  %{tag}_m{kb} = and i32 {}, {FOLD_MASK}",
+                    args[kb as usize]
+                );
+                format!("%{tag}_m{kb}")
+            } else {
+                args[kb as usize].clone()
+            };
             let c_name = format!("%{tag}_ok{kb}");
-            let fit = if b_lo == 0 {
+            let fit = if b_lo == 0 && b_hi == max_u {
+                "true".to_string()
+            } else if b_lo == 0 {
                 let _ = writeln!(self.body, "  %{tag}_f{kb} = icmp ule i32 {b}, {b_hi}");
                 format!("%{tag}_f{kb}")
-            } else if b_hi == u32::MAX {
+            } else if b_hi == max_u {
                 let _ = writeln!(self.body, "  %{tag}_f{kb} = icmp uge i32 {b}, {b_lo}");
                 format!("%{tag}_f{kb}")
             } else {
@@ -2311,8 +2407,12 @@ impl Lx<'_> {
         self.cache_write = false;
         // Precompute biased host base pointer(s) ONCE before entering the loop.
         for &(kb, _, _) in &bases {
-            let b = &args[kb as usize];
-            let z = self.zext_i32(b, &format!("%{tag}_z{kb}"));
+            let b = if folded {
+                format!("%{tag}_m{kb}")
+            } else {
+                args[kb as usize].clone()
+            };
+            let z = self.zext_i32(&b, &format!("%{tag}_z{kb}"));
             let _ = writeln!(
                 self.body,
                 "  %loopbase_{head}_{kb} = getelementptr i8, ptr %mem, i64 {z}"
@@ -2429,6 +2529,36 @@ impl Lx<'_> {
     /// (must dominate all subsequent ops in the block).
     pub(super) fn can_write_addr_cache(&self) -> bool {
         self.cache_write && self.can_read_addr_cache()
+    }
+
+    /// Under `Addresses::Folded`, mask `val` (`i32`) with `FOLD_MASK` (`0x1fff_ffff`),
+    /// folding integer literals at compile time and interning `and i32` per block.
+    /// In all other address modes, returns `val` unchanged.
+    pub(super) fn fold_i32(&mut self, val: &str, fallback_name: &str) -> String {
+        if !self.addresses.is_folded() {
+            return val.to_string();
+        }
+        if let Ok(n) = val.parse::<i32>() {
+            return ((n as u32 & FOLD_MASK) as i32).to_string();
+        }
+        if self.can_read_addr_cache()
+            && let Some(f) = self.addr_cache.folded_i32.get(val)
+        {
+            return f.clone();
+        }
+        let name = if self.can_write_addr_cache() {
+            self.addr_cache.next_id += 1;
+            format!("%b{}_af{}", self.bi, self.addr_cache.next_id)
+        } else {
+            fallback_name.to_string()
+        };
+        let _ = writeln!(self.body, "  {name} = and i32 {val}, {FOLD_MASK}");
+        if self.can_write_addr_cache() {
+            self.addr_cache
+                .folded_i32
+                .insert(val.to_string(), name.clone());
+        }
+        name
     }
 
     /// Return a zero-extended `i64` SSA name for `val` (`i32`), reusing any cached
@@ -2584,7 +2714,7 @@ impl Lx<'_> {
     /// (`apart` is of the block being emitted; for a callback's latch in
     /// its caller's block it only picks another form.)
     fn flat(&self, addr: V, below: i32) -> Option<(Root, i32)> {
-        if self.addresses == Addresses::Wrapping {
+        if !self.addresses.is_flat() {
             return None;
         }
         let ops = &self.r.blocks[self.bi].ops;
@@ -2671,7 +2801,7 @@ impl Lx<'_> {
         }
         if below == 0
             && self.fast.is_empty()
-            && self.addresses != Addresses::Wrapping
+            && self.addresses.is_flat()
             && let Some((base, d)) = self.frame.slot(self.at, addr)
             && (-FLAT_MAX..=FLAT_MAX).contains(&d)
         {
@@ -2682,37 +2812,45 @@ impl Lx<'_> {
         let (root, raw_c) = root_offset(ops, addr);
         let c = raw_c.wrapping_add(below);
         if root.is_const() {
-            let disp_u = u64::from(c as u32).to_string();
+            let masked = if self.addresses.is_folded() {
+                (c as u32) & FOLD_MASK
+            } else {
+                c as u32
+            };
+            let disp_u = u64::from(masked).to_string();
             return self.intern_base_ptr("%mem", &disp_u, false, &format!("{me}{ptr}"));
         }
         if self.addresses != Addresses::Wrapping {
-            if let Some((root, c)) = self.flat(addr, below) {
-                let base = self.intern_root_i32(root, me, index);
-                return self.flat_ptr(&base, c, exact, names, true);
-            }
-            if c == 0 && !self.apart.contains(&(root, 0)) {
-                let is_flat = self.addr_cache.flat_roots.contains(&root);
-                let base = self.intern_root_i32(root, me, index);
-                return self.flat_ptr(&base, 0, exact, names, is_flat);
+            if self.addresses.is_flat() {
+                if let Some((root, c)) = self.flat(addr, below) {
+                    let base = self.intern_root_i32(root, me, index);
+                    return self.flat_ptr(&base, c, exact, names, true);
+                }
+                if c == 0 && !self.apart.contains(&(root, 0)) {
+                    let is_flat = self.addr_cache.flat_roots.contains(&root);
+                    let base = self.intern_root_i32(root, me, index);
+                    return self.flat_ptr(&base, 0, exact, names, is_flat);
+                }
             }
             // Constant base + bounded single register or bounded scaled index:
-            // proved wrap-free in u32, so the widened sum equals zext(guest_ea).
+            // proved wrap-free (and fold-boundary-free under Folded), so the
+            // widened sum equals zext(fold(guest_ea)).
             match (root.base, root.index) {
-                (Some(x), None)
-                    if !self.apart.contains(&(root, c)) && bounded_const_index(ops, x, 0, c) =>
-                {
-                    return self.bounded_const_ptr(x, 0, c, exact, names);
+                (Some(x), None) if !self.apart.contains(&(root, c)) => {
+                    if let Some(disp_u) = bounded_const_disp(ops, x, 0, c, self.addresses) {
+                        return self.bounded_const_ptr(x, 0, disp_u as i32, exact, names);
+                    }
                 }
-                (None, Some((x, shift)))
-                    if !self.apart.contains(&(root, c))
-                        && bounded_const_index(ops, x, shift, c) =>
-                {
-                    return self.bounded_const_ptr(x, shift, c, exact, names);
+                (None, Some((x, shift))) if !self.apart.contains(&(root, c)) => {
+                    if let Some(disp_u) = bounded_const_disp(ops, x, shift, c, self.addresses) {
+                        return self.bounded_const_ptr(x, shift, disp_u as i32, exact, names);
+                    }
                 }
                 _ => {}
             }
         }
-        let z = self.zext_i32(exact, &format!("{me}{index}"));
+        let exact = self.fold_i32(exact, &format!("{me}{index}f"));
+        let z = self.zext_i32(&exact, &format!("{me}{index}"));
         self.intern_base_ptr("%mem", &z, false, &format!("{me}{ptr}"))
     }
 
@@ -2907,10 +3045,7 @@ impl Lx<'_> {
         let tag = self.frame.of(load_idx);
         let ro = self.ro_load_tag(addr, 4);
         self.at = saved_at;
-        let _ = writeln!(
-            self.body,
-            "  {dst} = load float, ptr {p}, align 1, !tbaa !4{tag}{ro}"
-        );
+        self.emit_guest_load(load_idx, addr, &p, "float", 4, "", &tag, ro, dst);
     }
 
     /// Emit a K18-folded single-use 4-byte load directly as `i32` at `{dst}`.
@@ -2925,10 +3060,7 @@ impl Lx<'_> {
         let tag = self.frame.of(load_idx);
         let ro = self.ro_load_tag(addr, 4);
         self.at = saved_at;
-        let _ = writeln!(
-            self.body,
-            "  {dst} = load i32, ptr {p}, align 1, !tbaa !4{tag}{ro}"
-        );
+        self.emit_guest_load(load_idx, addr, &p, "i32", 4, "", &tag, ro, dst);
     }
 
     /// Emit a K18-folded single-use 8-byte load directly as `double` at `{dst}`.
@@ -2942,10 +3074,7 @@ impl Lx<'_> {
                 let tag = self.frame.of(load_idx);
                 let ro = self.ro_load_tag(addr, 8);
                 self.at = saved_at;
-                let _ = writeln!(
-                    self.body,
-                    "  {dst} = load double, ptr {p}, align 1, !tbaa !4{tag}{ro}"
-                );
+                self.emit_guest_load(load_idx, addr, &p, "double", 8, "", &tag, ro, dst);
             }
             FoldF64::Pair {
                 lo_idx,
@@ -2966,10 +3095,7 @@ impl Lx<'_> {
                     self.emit_addr_check(&hi_v, &hi_f, &format!("{me}p"));
                 }
                 self.at = saved_at;
-                let _ = writeln!(
-                    self.body,
-                    "  {dst} = load double, ptr {p}, align 1, !tbaa !4{tag}{ro}"
-                );
+                self.emit_guest_load(lo_idx, addr_lo, &p, "double", 8, "", &tag, ro, dst);
             }
         }
     }
@@ -3126,8 +3252,9 @@ impl FoldPlan {
                     [li, hi_i],
                 ));
             }
-            // Case 2: Adjacent 4-byte Op::Load pair under Flat/Checked.
-            if addresses != Addresses::Wrapping
+            // Case 2: Adjacent 4-byte Op::Load pair under Flat/Checked (not Wrapping or Folded,
+            // where `a0` and `a0 + 4` may straddle 4 GiB wrap or a 512 MiB fold boundary).
+            if addresses.is_flat()
                 && let (
                     Op::Load {
                         size: 4,

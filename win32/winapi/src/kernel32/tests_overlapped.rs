@@ -26,7 +26,7 @@ pub(super) fn open(name: &str, data: &[u8]) -> (crate::HANDLE, std::path::PathBu
         .write(true)
         .open(&path)
         .unwrap();
-    (lock().objects.add(Object::File(file)), path)
+    (lock().objects.add(Object::File(file.into())), path)
 }
 
 /// A manual-reset, unsignaled event.

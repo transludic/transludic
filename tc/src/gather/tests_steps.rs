@@ -73,19 +73,22 @@ fn cut() -> Layout {
     v
 }
 
-/// Each verr ends its block; the code after it is a block, not a function's entry.
+/// Each verr ends its block; the code after it is a block, not a function's entry (Windows and
+/// flat DOS alike).
 #[test]
 fn a_block_ends_at_a_step() {
-    let (got, entries) = discover(steps(&[]), false);
-    assert_eq!(got, cut());
-    assert_eq!(entries, [0u32; 0]);
+    for flat_dos in [false, true] {
+        let (got, entries) = discover(steps(&[]), flat_dos);
+        assert_eq!(got, cut(), "flat_dos={flat_dos}");
+        assert_eq!(entries, [0u32; 0], "flat_dos={flat_dos}");
+    }
 }
 
-/// No split without steps: neither in Rust mode nor in a DOS program.
+/// No split without steps (Rust mode, Windows or flat DOS).
 #[test]
 fn blocks_stay_whole_without_steps() {
     assert_eq!(discover(None, false).0, whole());
-    assert_eq!(discover(steps(&[]), true).0, whole());
+    assert_eq!(discover(None, true).0, whole());
 }
 
 /// TC_IR_STEP: an instruction the IR lowers, in the middle of a block (inc esi), and one that

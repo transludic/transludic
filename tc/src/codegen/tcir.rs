@@ -1,20 +1,15 @@
-//! tc IR mode (deusex-web traces/jit-NOTES.md, "tc IR v1"): whole functions lowered into the
-//! JIT's region IR (front.rs `tcfn`) and compiled by its LLVM back end (llvm.rs `module_tc`)
-//! instead of emitted as Rust text. The rest stay Rust mode; both share `FuncFn`.
-//!
-//! `TC_IR=all` or `TC_IR=<file>` (function entries in hex, one per line, `#` comments) picks
-//! the functions to try; `TC_IR_SKIP=<file>` (the same format) holds entries back in Rust mode
-//! (bisecting against it, or a function whose IR is wrong until tc is fixed): each one TC_IR
-//! picked is logged and counted as "excluded", and an entry no function starts at is an error. v1 is
-//! all or nothing per function: one that doesn't lower whole stays Rust mode, and tc lists why
-//! in `<crate>/ir/unlowered.txt` (`<crate>/ir/lowered.txt` the others). The crate's `build.rs`
+//! tc IR mode: whole functions lowered into the JIT's region IR (front.rs `tcfn`) and compiled
+//! by its LLVM back end (llvm.rs `module_tc`). Functions that IR mode refuses run in the
+//! interpreter unless `--strict-ir` / `TC_IR_STRICT=1` is set, and tc lists why in
+//! `<crate>/ir/unlowered.txt` (`<crate>/ir/lowered.txt` the others). The crate's `build.rs`
 //! (written here) compiles `<crate>/ir/*.ll` with rustup's llvm-tools and links them.
-//! TC_IR_ADDR=wrap keeps every guest address a 32-bit wrapping sum; =check emits that and
-//! the flat form and traps where they differ (flat_addresses).
-//! TC_IR_PE_FLAGS=abi opts into Rust mode's PE calling convention. Only use
-//! it for programs that do not pass flags across normal calls and returns.
+//!
+//! `TC_IR_ADDR=wrap` keeps every guest address a 32-bit wrapping sum; `=check` emits that and
+//! the flat form and traps where they differ (`flat_addresses`).
+//! `TC_IR_PE_FLAGS=abi` opts into the ABI PE calling convention. Only use it for programs that do
+//! not pass flags across normal calls and returns.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use anyhow::Result;
@@ -22,98 +17,58 @@ use iced_x86::{FlowControl, Mnemonic};
 
 use super::CodeGen;
 use super::func::{self, Func, Partition};
-use crate::layout::{Layout, LayoutModule};
-use crate::{Block, IP, Module, front, ir, llvm, write_if_changed};
+use crate::layout::Layout;
+use crate::{Block, IP, front, ir, llvm, write_if_changed};
 
-/// The functions TC_IR / TC_IR_SKIP pick.
-#[derive(Default)]
-pub struct Selection {
-    pub(super) all: bool,
-    pub(super) list: HashSet<u32>,
-    pub(super) skip: HashSet<u32>,
+/// Rust-mode-only environment variables that are refused aloud so recipes or scripts cannot
+/// silently believe a retired check or toggle still ran.
+pub(crate) const RETIRED_RUST_ENV: &[&str] = &[
+    "TC_IR_SKIP",
+    "TC_ABI",
+    "TC_CMP",
+    "TC_REGMASK",
+    "TC_INNER_LOOPS",
+    "TC_LIFT",
+    "TC_LIFT_MAX_RELOADS",
+    "TC_LIFT_RANGE",
+    "TC_LIFT_WHY",
+    "TC_STRUCT",
+    "TC_STRUCT_RANGE",
+    "TC_STRUCT_TRACE",
+    "TC_STRUCT_WHY",
+];
+
+/// Validate compatibility env vars (`TC_IR`, `RETIRED_RUST_ENV`, `TC_KEEP_FUNCS`, `TC_HOOK`):
+/// IR mode is unconditional. Unset, empty, or `TC_IR=all` are accepted for compatibility with
+/// existing recipes; any other `TC_IR` value, any non-empty retired Rust-mode var, non-empty
+/// `TC_KEEP_FUNCS`, or malformed `TC_HOOK` errors cleanly.
+pub fn check_ir_env() -> Result<()> {
+    check_ir_env_with(|k| std::env::var(k).ok())
 }
 
-/// Why a function TC_IR picks and TC_IR_SKIP holds back stays Rust mode: its reason in
-/// `<crate>/ir/unlowered.txt` and in the summary's "stayed Rust" counts.
-pub const EXCLUDED: &str = "excluded";
-
-impl Selection {
-    /// Whether to try the function (or chunk) `entry` of `part`.
-    pub fn wants(&self, entry: u32, part: &Partition) -> bool {
-        self.picks(entry) && !self.skips(entry, part)
+pub(crate) fn check_ir_env_with(var: impl Fn(&str) -> Option<String>) -> Result<()> {
+    if let Some(v) = var("TC_IR").filter(|v| !v.is_empty())
+        && v != "all"
+    {
+        anyhow::bail!("TC_IR={v}: Rust mode has been removed; unset TC_IR or set TC_IR=all");
     }
-
-    /// TC_IR picks the function and TC_IR_SKIP holds it back: it is logged and counted
-    /// (`EXCLUDED`). One TC_IR doesn't pick is neither, in the skip list or not.
-    pub fn excludes(&self, entry: u32, part: &Partition) -> bool {
-        self.picks(entry) && self.skips(entry, part)
+    for &name in RETIRED_RUST_ENV {
+        if var(name).is_some_and(|v| !v.is_empty()) {
+            anyhow::bail!(
+                "{name}: Rust mode has been removed; this setting is no longer supported"
+            );
+        }
     }
-
-    /// Whether `addr` itself is picked and not listed. Splitting asks this of every block, before
-    /// there is a partition to say which function a block belongs to.
-    pub fn wants_addr(&self, addr: u32) -> bool {
-        self.picks(addr) && !self.skip.contains(&addr)
+    if var("TC_KEEP_FUNCS").is_some_and(|v| !v.is_empty()) {
+        anyhow::bail!("TC_KEEP_FUNCS: not in IR mode yet, ticket 3395");
     }
-
-    fn picks(&self, entry: u32) -> bool {
-        self.all || self.list.contains(&entry)
+    if let Some(v) = var("TC_HOOK") {
+        func::parse_hook_list(&v).map_err(anyhow::Error::msg)?;
     }
-
-    /// Listed itself, or a chunk of a listed function too big to compile as one: the whole
-    /// function stays Rust mode, not only the chunk with its entry.
-    fn skips(&self, entry: u32, part: &Partition) -> bool {
-        self.skip.contains(&entry)
-            || part
-                .split
-                .get(&entry)
-                .is_some_and(|e| self.skip.contains(e))
-    }
-
-    /// The log's line for TC_IR_SKIP: how many of the list's entries are functions of this module
-    /// (over a program's modules they add up to the list), and how many functions it held back,
-    /// where a function split into chunks counts once per chunk.
-    pub fn report(&self, part: &Partition, ir: &Ir) -> Option<String> {
-        let matched = part.funcs.iter().filter(|f| self.skip.contains(&f.entry));
-        let held = ir.unlowered.iter().filter(|u| u.1 == EXCLUDED);
-        (!self.skip.is_empty()).then(|| {
-            format!(
-                "tc IR: TC_IR_SKIP: {} of {} entries matched here, {} functions excluded",
-                matched.count(),
-                self.skip.len(),
-                held.count()
-            )
-        })
-    }
-
-    /// The TC_IR_SKIP entries that hold nothing back, each with why: no function of this module
-    /// starts there, or no module of the program has the address. A program's modules share one
-    /// list, so an entry in another module is that module's to check. Without a layout every
-    /// entry has to be this module's.
-    pub fn unmatched(&self, part: &Partition, layout: Option<&(Layout, usize)>) -> Vec<String> {
-        let funcs: HashSet<u32> = part.funcs.iter().map(|f| f.entry).collect();
-        let mut skip: Vec<u32> = self.skip.iter().copied().collect();
-        skip.sort_unstable();
-        skip.into_iter()
-            .filter(|e| !funcs.contains(e))
-            .filter_map(|e| {
-                if let Some((l, me)) = layout {
-                    let has = |m: &LayoutModule| e >= m.base && e - m.base < m.size;
-                    match l.modules.iter().position(has) {
-                        Some(m) if m != *me => return None,
-                        Some(_) => {}
-                        None => return Some(format!("{e:x} (in no module of the layout)")),
-                    }
-                }
-                Some(match part.owner.get(&e) {
-                    Some(o) => format!("{e:x} (a block of function {o:x}, not its entry)"),
-                    None => format!("{e:x} (no function starts there)"),
-                })
-            })
-            .collect()
-    }
+    Ok(())
 }
 
-/// A TC_IR / TC_IR_SKIP list: function entries in hex (with `0x` or without), one per line;
+/// An address list (`TC_IR_STEP`): hex addresses (with `0x` or without), one per line;
 /// `#` starts a comment. The error names the line.
 pub(super) fn parse_list(text: &str) -> Result<HashSet<u32>, String> {
     text.lines()
@@ -131,30 +86,26 @@ pub(super) fn read_list(path: &str) -> HashSet<u32> {
     parse_list(&text).unwrap_or_else(|e| panic!("TC_IR list {path}: {e}"))
 }
 
-/// What keeps a module in Rust mode whatever TC_IR picks: 64-bit code, the Rust-only
-/// instrumentation (coverage, call profiles, --trace), and TC_FOLD_LOW (runtime's guest-fold:
-/// IR code adds guest addresses to `mem` unfolded; issue 2425). Not a flat DOS module (issue
-/// 2852): its functions are lowered as front_dos.rs has them, each refused for itself
-/// (`try_ir`).
+/// Whole-module blockers that IR mode does not support: 64-bit code (uses `tcir_long`),
+/// call profiles, `--trace`, and `TC_FOLD_LOW` on flat DOS (32-bit Windows supports
+/// `TC_FOLD_LOW` in IR mode via `llvm::Addresses::Folded`, #2855).
 #[derive(Clone, Copy, Default)]
 pub(super) struct IrBlockers {
     pub long: bool,
-    pub coverage: bool,
     pub call_profile: bool,
     pub trace: bool,
     pub fold_low: bool,
 }
 
-/// Whether a module may lower functions to IR.
+/// Whether a 32-bit module has no whole-module IR blocker.
+#[cfg(test)]
 pub(super) fn ir_allowed(b: IrBlockers) -> bool {
-    !(b.long || b.coverage || b.call_profile || b.trace || b.fold_low)
+    !(b.long || b.call_profile || b.trace || b.fold_low)
 }
 
-/// What to say where TC_IR is on and the module stays in Rust mode all the same (32-bit code; a
-/// 64-bit module's is an error, tcir_long.rs).
+/// Error message when a 32-bit module asks for an option IR mode does not support.
 pub(super) fn kept_out(b: IrBlockers) -> Option<String> {
     let why = [
-        ("coverage", b.coverage),
         ("a call profile", b.call_profile),
         ("--trace", b.trace),
         ("TC_FOLD_LOW", b.fold_low),
@@ -162,55 +113,27 @@ pub(super) fn kept_out(b: IrBlockers) -> Option<String> {
     let why: Vec<&str> = why.iter().filter(|w| w.1).map(|w| w.0).collect();
     (!b.long && !why.is_empty()).then(|| {
         format!(
-            "TC_IR is ignored: the whole module stays in Rust mode, for {}",
+            "tc IR does not support {}: Rust mode has been removed",
             why.join(", ")
         )
     })
 }
 
-/// The warning for the self-checks that are only in Rust-mode functions, if one is asked for
-/// (`var`: the environment).
-fn unchecked(var: impl Fn(&str) -> Option<String>) -> Option<String> {
-    let on: Vec<&str> = ["TC_ABI", "TC_REGMASK", "TC_CMP"]
-        .into_iter()
-        .filter(|k| var(k).as_deref() == Some("check"))
-        .collect();
-    (!on.is_empty()).then(|| {
-        format!(
-            "tc IR: {}=check: the functions compiled through the IR aren't checked, only the Rust ones",
-            on.join("=check, ")
-        )
-    })
-}
-
-/// TC_IR's selection, or None (Rust mode only).
-pub fn selection() -> Option<&'static Selection> {
-    static SEL: std::sync::OnceLock<Option<Selection>> = std::sync::OnceLock::new();
-    SEL.get_or_init(|| {
-        let var = |k| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let skip = var("TC_IR_SKIP");
-        let Some(v) = var("TC_IR") else {
-            if skip.is_some() {
-                log::warn!("TC_IR_SKIP does nothing without TC_IR: every function is Rust mode");
-            }
-            return None;
-        };
-        let skip = skip.map(|p| read_list(&p)).unwrap_or_default();
-        Some(if v == "all" {
-            Selection {
-                all: true,
-                list: HashSet::new(),
-                skip,
-            }
-        } else {
-            Selection {
-                all: false,
-                list: read_list(&v),
-                skip,
-            }
-        })
-    })
-    .as_ref()
+/// The `runtime::ir_mode_check!(...)` line emitted into generated IR modules so the runtime
+/// build refuses any ABI, `guest-fold`, `tso-atomic`, `vga_planar`, or `null_page_check` mismatch.
+fn ir_mode_check_line(dos: bool, vga_planar: bool, folded: bool, ir_has_tso: bool) -> String {
+    let prefix = match (dos, vga_planar, folded, ir_has_tso) {
+        (true, true, _, _) => "dos planar ",
+        (true, false, _, _) => "dos ",
+        (false, _, true, true) => "fold tso ",
+        (false, _, true, false) => "fold ",
+        (false, _, false, true) => "tso ",
+        (false, _, false, false) => "",
+    };
+    format!(
+        "runtime::ir_mode_check!({prefix}{});",
+        runtime::exit_kind::ABI
+    )
 }
 
 /// Under the PE call convention arithmetic flags are dead at CALL/RET and
@@ -416,17 +339,19 @@ pub struct Ir {
     pub loops: String,
     /// The instructions left to an interpreter step (tcir_steps.rs).
     pub steps: Vec<super::tcir_steps::Site>,
+    /// The blocks whose address is taken (State::taken).
+    pub taken: Vec<u32>,
 }
 
 impl Ir {
     /// The log's first line for a module: how many functions were lowered, and why not the others.
-    fn summary(&self) -> String {
+    pub(super) fn summary(&self) -> String {
         let mut why: BTreeMap<&str, usize> = BTreeMap::new();
         for (_, w, _) in &self.unlowered {
             *why.entry(w).or_default() += 1;
         }
         format!(
-            "tc IR: {} of {} functions lowered; stayed Rust: {why:?}",
+            "tc IR: {} of {} functions lowered; refused: {why:?}",
             self.lowered.len(),
             self.lowered.len() + self.unlowered.len()
         )
@@ -936,6 +861,23 @@ pub(super) fn guard_addrs(r: &ir::Region) -> std::collections::BTreeSet<u32> {
     .collect()
 }
 
+/// Instruction addresses in `r` whose exits correspond to Rust mode's `translation_gap`
+/// (`EXIT_TRAP`, `EXIT_GUARD`, `EXIT_GAP`), for `coverage.map` `gap` tags.
+pub(super) fn region_gap_addrs(r: &ir::Region) -> Vec<u32> {
+    r.blocks
+        .iter()
+        .flat_map(|b| &b.ops)
+        .filter_map(|op| match op {
+            ir::Op::Br(ir::Target::Out(e)) | ir::Op::BrIf(_, ir::Target::Out(e))
+                if matches!(e.kind, ir::EXIT_TRAP | ir::EXIT_GUARD | ir::EXIT_GAP) =>
+            {
+                Some(e.at)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The first exit of `r` that would have the interpreter run this function's own code where
 /// Rust mode runs it compiled (none, if the IR is at parity): an EXIT_NEXT or EXIT_JUMP to an
 /// instruction inside one of its blocks (`code`: the function's blocks), where dispatch finds
@@ -1033,7 +975,7 @@ pub(super) fn untested(i: &iced_x86::Instruction, dos: bool) -> Option<&'static 
 }
 
 /// In a crate with IR functions translated without --target wasm: a build for a browser stops.
-const NOT_FOR_WASM: &str = "#[cfg(target_arch = \"wasm32\")]\ncompile_error!(\"this crate's LLVM IR wasn't translated for a browser: translate it with tc --target wasm\");";
+pub(super) const NOT_FOR_WASM: &str = "#[cfg(target_arch = \"wasm32\")]\ncompile_error!(\"this crate's LLVM IR wasn't translated for a browser: translate it with tc --target wasm\");";
 
 /// While it lives, tc works on the function at this entry: a panic names it. An overflow's own
 /// message has only the place in tc.
@@ -1058,9 +1000,6 @@ impl CodeGen<'_> {
     ) -> std::result::Result<ir::Region, (&'static str, Option<(u32, Mnemonic)>)> {
         let _at = At("lowering", f.entry);
         let siblings = chunk_siblings(f.entry, part);
-        if func::is_hooked(f.entry) {
-            return Err(("hooked", None));
-        }
         let mut code: Vec<(u32, &[crate::Instr])> = Vec::new();
         for &b in &f.blocks {
             let Some(is) = blocks.get(&b).and_then(func::instrs) else {
@@ -1085,6 +1024,7 @@ impl CodeGen<'_> {
         }
         // Jump tables: the front end branches to their known targets (front::Formed::jumps).
         let mut jumps: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut incomplete_jumps: HashSet<u32> = HashSet::new();
         // Indirect jumps known to target non-context Windows imports (`jmp [iat]`).
         let mut import_jumps: HashSet<u32> = HashSet::new();
         // Direct branch targets leaving this function that aren't analyzed blocks or safe
@@ -1133,14 +1073,15 @@ impl CodeGen<'_> {
                 };
                 if n != 0 {
                     // A version the IR can't take is interpreted, as other bytes are.
+                    // (`n == 0` is a branch-retarget SMC site lowered directly via `e.terminate`.)
                     v.other.retain(|o| {
                         let mut prev = None;
                         let ok = o.instrs.iter().all(|i| {
+                            let p = prev.replace(i);
                             if dos {
-                                front::dos_lowers(i) && untested(i, dos).is_none()
+                                front::dos_lowers(i) && super::tcir_steps::lowered(i, p, true)
                             } else {
-                                front::supported(i)
-                                    && super::tcir_steps::lowered(i, prev.replace(i))
+                                front::supported(i) && super::tcir_steps::lowered(i, p, false)
                             }
                         });
                         if !ok {
@@ -1162,8 +1103,36 @@ impl CodeGen<'_> {
                 return Err((why, Some((i.ip.to_addr(), i.iced.mnemonic()))));
             }
             let Some(last) = is.last() else { continue };
-            if let Some(ts) = part.jump_targets.get(&last.ip.to_addr()) {
-                jumps.insert(last.ip.to_addr(), ts.clone());
+            let at = last.ip.to_addr();
+            if part.incomplete_jumps.contains(&at) {
+                incomplete_jumps.insert(at);
+            }
+            if let Some(ts) = part.jump_targets.get(&at) {
+                // R9 / H214: an indirect-jump edge to a target NOT in `f.blocks` that belongs to
+                // another function's unkept block must go through the runtime dispatcher instead
+                // of handing an unkept constant PC to `kept.need`. Targets already in `f.blocks`
+                // are emitted as local branches inside `f` and must NOT be dropped (otherwise a
+                // non-owner sharing a switch block dispatches every case to a dropped entry).
+                let whole = |e: u32| part.split.get(&e).copied().unwrap_or(e);
+                let my_whole = whole(f.entry);
+                let mut filtered = Vec::with_capacity(ts.len());
+                let mut dropped_unkept = false;
+                for &t in ts {
+                    let other_fn = !f.blocks.contains(&t)
+                        && part.owner.get(&t).is_some_and(|&o| whole(o) != my_whole);
+                    let unkept_other = other_fn
+                        && (self.kept.as_ref().is_some_and(|k| !k.keeps(t))
+                            || self.wasm_kept.as_ref().is_some_and(|k| !k.keeps(t)));
+                    if unkept_other {
+                        dropped_unkept = true;
+                    } else {
+                        filtered.push(t);
+                    }
+                }
+                if dropped_unkept {
+                    incomplete_jumps.insert(at);
+                }
+                jumps.insert(at, filtered);
             } else if !dos
                 && last.iced.flow_control() == FlowControl::IndirectBranch
                 && let Some(name) = last.hint.as_deref()
@@ -1231,14 +1200,17 @@ impl CodeGen<'_> {
                 (g.entry == f.entry || whole.is_some() && part.split.get(&g.entry) == whole)
                     && func::loads_ds(g, blocks)
             });
-            front::tcfn::form_dos(f.entry, &refs, ds_moves)
-                .map(|x| x.with_due(func::loop_heads(f, part, blocks)))
+            front::tcfn::form_dos_steps(f.entry, &refs, ds_moves, stepped).map(|x| {
+                x.with_due(func::loop_heads(f, part, blocks))
+                    .with_vga_planar(self.vga_planar)
+            })
         } else {
             front::tcfn::form_steps(f.entry, &refs, stepped)
         };
         let formed = formed
             .map_err(|e| (e.why, Some((e.at, e.mnemonic))))?
             .with_jumps(jumps)
+            .with_incomplete_jumps(incomplete_jumps)
             .with_spins(spins)
             .with_barriers(barriers.clone())
             .with_atomics(self.atomics_on())
@@ -1246,15 +1218,33 @@ impl CodeGen<'_> {
             .with_checks(checks.clone())
             .with_versions(versions)
             .with_count(super::func::count_on());
+        let formed = match &self.coverage {
+            Some(cov) => formed.with_coverage(cov.ir_map(&f.blocks)),
+            None => formed,
+        };
         let formed = match &self.ir_call_flags {
             Some((entry, ret)) => {
                 let owner = part.split.get(&f.entry).copied().unwrap_or(f.entry);
                 let returns = ret.contains(&f.entry) || ret.contains(&owner);
                 let mut reads: HashSet<u32> = entry.iter().copied().collect();
                 reads.extend(&unknown_jumps);
+                let pops: HashMap<u32, i32> = code
+                    .iter()
+                    .filter_map(|(_, is)| is.last())
+                    .filter(|i| {
+                        i.iced.flow_control() == iced_x86::FlowControl::Call
+                            && i.iced.op_count() == 1
+                            && i.iced.op0_kind() == iced_x86::OpKind::NearBranch32
+                    })
+                    .filter_map(|i| {
+                        let t = i.iced.near_branch32();
+                        Some((t, *self.ir_callee_pops.get(&t)?))
+                    })
+                    .collect();
                 formed
                     .with_call_reads(reads, returns)
                     .with_tail_jumps(import_jumps)
+                    .with_callee_pops(pops)
             }
             None => formed,
         };
@@ -1285,6 +1275,7 @@ impl CodeGen<'_> {
             formed.with_cpuid(super::sse())
         };
         let (mut r, st) = front::tcfn::lower(&formed);
+        r.hooked = func::is_hooked(f.entry);
         if !dos && std::env::var("TC_IR_PE_FLAGS").as_deref() == Ok("abi") {
             pe_call_flags(&mut r);
         }
@@ -1372,7 +1363,7 @@ impl CodeGen<'_> {
             let _ = writeln!(lowered, "{e:x} {b} {n}");
         }
         write_if_changed(&format!("{dir}/lowered.txt"), lowered.as_bytes())?;
-        let mut unl = String::from("# entry why at mnemonic (stayed Rust mode)\n");
+        let mut unl = String::from("# entry why at mnemonic (refused)\n");
         for (e, w, at) in &ir.unlowered {
             let _ = match at {
                 Some((a, m)) => write!(unl, "{e:x} {w} {a:x} {m:?}"),
@@ -1444,7 +1435,13 @@ impl CodeGen<'_> {
         let dos = self.module.is_flat_dos();
         let reads = (self.ir_call_flags.as_ref()).is_some_and(|(entry, _)| entry.contains(&whole));
         let flags = dos || reads;
-        let enter = if flags { "enter_with_flags" } else { "enter" };
+        let enter = if dos {
+            "enter_dos"
+        } else if reads {
+            "enter_with_flags"
+        } else {
+            "enter"
+        };
         let body = if leaf && !flags && !part.split.contains_key(&f.entry) {
             format!("runtime::tcir::call_leaf(ctx, entry, {whole:#x}, t_{whole:x})")
         } else {
@@ -1457,7 +1454,7 @@ impl CodeGen<'_> {
         let cfg = if dos {
             ""
         } else {
-            "#[cfg(not(target_arch = \"x86_64\"))]\n"
+            "#[cfg(any(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")), tcir_checked_depth))]\n"
         };
         self.line(format!(
             "{cfg}unsafe extern \"C-unwind\" {{ fn t_{e:x}(st: *mut u8, mem: *mut u8, entry: u32) -> u64; }}\n\
@@ -1484,7 +1481,8 @@ impl CodeGen<'_> {
         }
         std::fs::create_dir_all(&dir)?;
         let dos = self.module.is_flat_dos();
-        let available = |pc| part.owner.get(&pc) == Some(&pc) && !self.cold.contains(&pc);
+        let vga_planar = dos && self.vga_planar;
+        let available = |pc| part.owner.get(&pc) == Some(&pc);
         // A flat DOS module's functions pass their whole state, the flags too, through their
         // wrappers: no calls between compiled functions (llvm.rs module_tc_linked).
         let mut plan = if dos {
@@ -1492,16 +1490,32 @@ impl CodeGen<'_> {
         } else {
             llvm::Indirect::new(&ir.regions, &self.mem.bytes, available)
         };
-        plan.addresses = flat_addresses(
-            self.module,
-            self.mem.mappings.vec(),
-            std::env::var("TC_IR_ADDR").ok().as_deref(),
-        );
+        plan.vga_planar = vga_planar;
+        if self.coverage.is_some() {
+            let (_, _, _, hash) = self.coverage_meta(part);
+            plan.cov_sym = Some(super::coverage::symbol(hash));
+        }
+        let folded = !dos && self.fold_low;
+        plan.addresses = if folded {
+            llvm::Addresses::Folded
+        } else {
+            flat_addresses(
+                self.module,
+                self.mem.mappings.vec(),
+                std::env::var("TC_IR_ADDR").ok().as_deref(),
+            )
+        };
         let smc = self.layout.as_ref().is_some_and(|(l, i)| l.modules[*i].smc);
         let layout = self.layout.map(|(l, _)| l);
         plan.ro_ranges = readonly_ranges(self.module, self.mem.mappings.vec(), smc, layout);
         plan.depths = Some(&ir.depths);
         plan.wasm = target == Some(super::Target::Wasm);
+        let tso_setting = parse_tso(std::env::var("TC_TSO").ok().as_deref());
+        // H56/H57: Web never runs parallel threads and ARM64 takes turns by default, so emit
+        // software TSO ordering (`@tcir_parallel`, `_st`/`_tso` copies, post-call flag reloads)
+        // only when explicitly requested with `TC_TSO=on`.
+        let ir_has_tso = !dos && matches!(tso_setting, TsoSetting::On);
+        plan.tso = ir_has_tso;
         // What the code itself says of an indirect call's target, and over it a profile of
         // the program. Every target is compared at the call (below).
         let callbacks = llvm::Callbacks::new(if dos { &[] } else { &ir.regions[..] });
@@ -1552,31 +1566,64 @@ impl CodeGen<'_> {
         }
         let checked = plan.targets();
         let kept = self.kept.as_ref();
+        let wasm_kept = self.wasm_kept.as_ref().or(kept);
         plan.kept = kept.map(|k| {
+            let list = |f: &Func| (f.entry, k.list(f.entry).iter().copied().collect());
+            part.funcs.iter().map(list).collect()
+        });
+        plan.kept_wasm = self.wasm_kept.as_ref().map(|k| {
             let list = |f: &Func| (f.entry, k.list(f.entry).iter().copied().collect());
             part.funcs.iter().map(list).collect()
         });
         if let Some(marks) = self.returns_flags.take() {
             plan.return_flags(marks.returned);
             plan.read_flags(marks.read);
+            plan.pointer_flags(
+                marks.pointer_flag_calls,
+                marks.pointer_flag_resumes,
+                marks.pointer_returned,
+            );
             plan.words = Some(marks.words);
             plan.frames = Some(marks.frames);
             plan.direction = marks.direction;
-            plan.bodies = marks.bodies;
+            // H351: preserve single-region `direct_ret_pop` entries computed by `Indirect::new`
+            // alongside `marks.bodies.ret_pop` instead of overwriting the map.
+            merge_bodies(&mut plan.bodies, marks.bodies);
             if let Some(kept) = kept {
                 for entries in plan.bodies.owners.values_mut() {
                     entries.retain(|pc, _| kept.keeps(*pc));
                 }
             }
         }
+        if plan.registers.is_some() && target != Some(super::Target::Wasm) {
+            let cuts = llvm::compute_cycle_cuts(&ir.regions, (!hints.is_empty()).then_some(&hints));
+            let normal_ret = plan
+                .bodies
+                .normal_ret
+                .clone()
+                .unwrap_or_else(|| llvm::prove_normal_returns(ir.regions.iter()));
+            let closed = llvm::prove_closed_callees(
+                ir.regions.iter(),
+                &normal_ret,
+                &cuts,
+                (!hints.is_empty()).then_some(&hints),
+                &crate::calls::X86_64,
+                &available,
+            );
+            let no_ret_addr = llvm::prove_unread_ret_addr(ir.regions.iter(), &closed);
+            plan.bodies.poll_entries = Some(cuts);
+            plan.bodies.closed = Some(closed);
+            plan.bodies.no_ret_addr = Some(no_ret_addr);
+        }
         // A constant pc handed out that is no entry: a gap in kept.rs's rules, found here and
         // not when a player gets there.
         let gaps = std::cell::RefCell::new(std::collections::BTreeSet::new());
-        let need = |pc: u32| {
-            if let Some(Err(e)) = kept.map(|k| k.need(part, pc)) {
+        let need_for = |k: Option<&super::kept::Kept>, pc: u32| {
+            if let Some(Err(e)) = k.map(|k| k.need(part, pc)) {
                 gaps.borrow_mut().insert(e);
             }
         };
+        let need = |pc: u32| need_for(kept, pc);
         if let Some(k) = kept {
             for r in &ir.regions {
                 let cases = r.entries.iter().map(|e| e.0).collect();
@@ -1585,26 +1632,35 @@ impl CodeGen<'_> {
                 }
             }
         }
-        let cold = &self.cold;
+        if let Some(k) = self.wasm_kept.as_ref() {
+            for r in &ir.regions {
+                let cases = r.entries.iter().map(|e| e.0).collect();
+                if let Err(e) = k.need_all(r.pc, &cases) {
+                    gaps.borrow_mut().insert(e);
+                }
+            }
+        }
         let called = std::cell::RefCell::new(std::collections::BTreeSet::new());
         let resolve = |t: u32| -> Option<String> {
             let &o = part.owner.get(&t)?;
-            if cold.contains(&o) {
-                return None;
-            }
             need(t);
             called.borrow_mut().insert(o);
             Some(format!("tcc_{o:x}"))
         };
         // One module per function, named by its entry: build.rs caches each object under a hash
         // of its module, so a translator change that touches a few functions recompiles only those.
-        // On x86-64 register-form modules, hold the first `.ll-x86_64` to append the shared
-        // `@tcir_enter` adapter and compact 4-byte offset table `@{table_sym}`.
+        // On native register-form modules (x86-64 and ARM64), hold the first `.ll-x86_64` and
+        // `.ll-aarch64` to append the shared `@tcir_enter` adapter and compact 4-byte offset table
+        // `@{table_sym}`.
         let mut names = HashSet::new();
         let mut has_mid: HashSet<u32> = HashSet::new();
         let mut first_x64: Option<(u32, String, String)> = None;
-        for (name, ll) in modules(&ir.regions, &resolve, plan) {
-            llvm::handed(&ll).into_iter().for_each(need);
+        let mut first_arm64: Option<(u32, String, String)> = None;
+        for (name, ll) in modules_for(&ir.regions, &resolve, plan, target) {
+            let target_kept = target_kept_for(&name, kept, wasm_kept);
+            llvm::handed(&ll)
+                .into_iter()
+                .for_each(|pc| need_for(target_kept, pc));
             if let Some(stem) = name.strip_suffix(".ll-x86_64")
                 && let Some(hex) = stem.strip_prefix("t_")
                 && let Ok(pc) = u32::from_str_radix(hex, 16)
@@ -1621,11 +1677,20 @@ impl CodeGen<'_> {
                     first_x64 = Some((pc, name, ll));
                     continue;
                 }
+            } else if let Some(stem) = name.strip_suffix(".ll-aarch64")
+                && let Some(hex) = stem.strip_prefix("t_")
+                && let Ok(pc) = u32::from_str_radix(hex, 16)
+                && !dos
+                && first_arm64.is_none()
+            {
+                names.insert(name.clone());
+                first_arm64 = Some((pc, name, ll));
+                continue;
             }
             write_if_changed(&format!("{dir}/{name}"), ll.as_bytes())?;
             names.insert(name);
         }
-        let mut ir_funcs_x64 = None;
+        let mut ir_funcs_native = None;
         if let Some((first_pc, first_name, mut first_ll)) = first_x64 {
             use crate::tables::CodeRow;
             use runtime::codemap::{IR_FLAGS_CLEAR, IR_FLAGS_CLEAR_DF, IR_FLAGS_KEEP};
@@ -1659,6 +1724,8 @@ impl CodeGen<'_> {
                     } else {
                         CodeRow::Rust("runtime::interp_api::dropped".to_string())
                     }
+                } else if self.ir_refused.contains(&owner) {
+                    CodeRow::Rust("runtime::interp_api::refused".to_string())
                 } else {
                     CodeRow::Rust(Self::func_name(owner))
                 };
@@ -1678,11 +1745,23 @@ impl CodeGen<'_> {
                     &bodies,
                     iat_table_sym.as_deref(),
                     &first_ll,
+                    folded,
                 );
-                ir_funcs_x64 = Some(expr);
+                if let Some((_, ref arm_name, mut arm_ll)) = first_arm64.take() {
+                    arm_ll = llvm::tcir_enter_table(
+                        &crate::calls::ARM64,
+                        &table_sym,
+                        &bodies,
+                        iat_table_sym.as_deref(),
+                        &arm_ll,
+                        folded,
+                    );
+                    write_if_changed(&format!("{dir}/{arm_name}"), arm_ll.as_bytes())?;
+                }
+                ir_funcs_native = Some(expr);
                 if !use_layout_iat && let Some(sym) = &iat_table_sym {
                     self.line(format!(
-                        "#[cfg(target_arch = \"x86_64\")]\n#[unsafe(no_mangle)]\n#[allow(non_upper_case_globals)]\npub static {sym}: [ContFn; {}] = [{}];",
+                        "#[cfg(all(any(target_arch = \"x86_64\", target_arch = \"aarch64\"), not(tcir_checked_depth)))]\n#[unsafe(no_mangle)]\n#[allow(non_upper_case_globals)]\npub static {sym}: [ContFn; {}] = [{}];",
                         iat_fns.len(),
                         iat_fns.join(", ")
                     ));
@@ -1690,7 +1769,10 @@ impl CodeGen<'_> {
             }
             write_if_changed(&format!("{dir}/{first_name}"), first_ll.as_bytes())?;
         }
-        self.ir_funcs_x64 = ir_funcs_x64;
+        if let Some((_, arm_name, arm_ll)) = first_arm64 {
+            write_if_changed(&format!("{dir}/{arm_name}"), arm_ll.as_bytes())?;
+        }
+        self.ir_funcs_native = ir_funcs_native;
         let gaps = gaps.into_inner();
         if !gaps.is_empty() {
             let list: Vec<String> = gaps.into_iter().collect();
@@ -1700,7 +1782,10 @@ impl CodeGen<'_> {
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().to_string();
-                if (n.ends_with(".ll") || n.ends_with(".ll-x86_64") || n.ends_with(".ll-wasm32"))
+                if (n.ends_with(".ll")
+                    || n.ends_with(".ll-x86_64")
+                    || n.ends_with(".ll-aarch64")
+                    || n.ends_with(".ll-wasm32"))
                     && !names.contains(&n)
                 {
                     let _ = std::fs::remove_file(e.path());
@@ -1710,28 +1795,22 @@ impl CodeGen<'_> {
         log::info!("{}", wrote(&names));
         // A compile error with a runtime whose features IR functions would ignore, or whose IR
         // calling convention (exit kinds, Context layout) isn't the one this tc compiled for.
-        self.line(format!(
-            "runtime::ir_mode_check!({}{});",
-            if dos { "dos " } else { "" },
-            runtime::exit_kind::ABI
-        ));
+        self.line(ir_mode_check_line(dos, vga_planar, folded, ir_has_tso));
         // Another target's text runs in a browser too, only slower, so nothing else would tell.
         // Text for wasm in a native build is slower at most as well: that builds.
         if target != Some(super::Target::Wasm) {
             self.line(NOT_FOR_WASM);
         }
-        if let Some(w) = unchecked(|k| std::env::var(k).ok()) {
-            log::warn!("{w}");
-        }
-        let non_x64 = if dos {
+        let has_native_ir = self.ir_funcs_native.is_some();
+        let non_native = if !has_native_ir {
             ""
         } else {
-            "#[cfg(not(target_arch = \"x86_64\"))]\n"
+            "#[cfg(any(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")), tcir_checked_depth))]\n"
         };
         for pc in checked {
             let name = Self::func_name(pc);
             self.line(format!(
-                "{non_x64}#[unsafe(no_mangle)] pub extern \"C\" fn tcic_{pc:x}(st: *mut u8) -> u32 {{ \
+                "{non_native}#[unsafe(no_mangle)] pub extern \"C\" fn tcic_{pc:x}(st: *mut u8) -> u32 {{ \
                  unsafe {{ runtime::tcir::cached_leaf(st, {pc:#x}, {name}) }} }}"
             ));
         }
@@ -1749,14 +1828,14 @@ impl CodeGen<'_> {
                 );
             }
             self.line(format!(
-                "{non_x64}#[unsafe(no_mangle)] pub extern \"C-unwind\" fn {symbol}(st: *mut u8, target: u32) -> u32 {{ \
+                "{non_native}#[unsafe(no_mangle)] pub extern \"C-unwind\" fn {symbol}(st: *mut u8, target: u32) -> u32 {{ \
                  unsafe {{ {body} runtime::tcir::tcir_dispatch(st, target) }} }}"
             ));
         }
         for o in called.into_inner() {
             let name = Self::func_name(o);
-            let cfg = if !dos && self.ir_lowered.contains(&o) {
-                "#[cfg(not(target_arch = \"x86_64\"))]\n"
+            let cfg = if has_native_ir && self.ir_lowered.contains(&o) {
+                "#[cfg(any(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")), tcir_checked_depth))]\n"
             } else {
                 ""
             };
@@ -1858,25 +1937,116 @@ impl CodeGen<'_> {
     }
 }
 
+/// `TC_TSO` mode (`auto`, `on`, or `off`): controls software TSO memory ordering in emitted
+/// LLVM IR (`.ll-aarch64`, `.ll-wasm32`, generic `.ll`). Defaults to `auto` (off on all targets
+/// while Web is single-threaded and ARM64 takes turns by default; enable explicitly with
+/// `TC_TSO=on`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum TsoSetting {
+    Auto,
+    On,
+    Off,
+}
+
+pub(super) fn parse_tso(var: Option<&str>) -> TsoSetting {
+    match var.map(str::trim) {
+        None | Some("") | Some("auto") => TsoSetting::Auto,
+        Some("on") | Some("1") => TsoSetting::On,
+        Some("off") | Some("0") => TsoSetting::Off,
+        Some(v) => panic!("TC_TSO={v}: expected auto, on or off"),
+    }
+}
+
+/// Native register-form modules (`.ll-x86_64`, `.ll-aarch64`) emit from the native `kept` list;
+/// depth-checked targets (`.ll-wasm32` and portable `.ll`) emit from `wasm_kept`.
+pub(super) fn target_kept_for<'a>(
+    name: &str,
+    kept: Option<&'a super::kept::Kept>,
+    wasm_kept: Option<&'a super::kept::Kept>,
+) -> Option<&'a super::kept::Kept> {
+    if name.ends_with(".ll-x86_64") || name.ends_with(".ll-aarch64") {
+        kept
+    } else {
+        wasm_kept
+    }
+}
+
 /// `<crate>/ir/t_<entry>.ll` for each lowered function: a module of its own, so its text (the
 /// cache key's input) depends only on that function and the callees it names.
 /// Lazy: a big game's modules are GBs of text.
+#[cfg(test)]
 pub(crate) fn modules<'a>(
     regions: &'a [ir::Region],
     resolve: &'a dyn Fn(u32) -> Option<String>,
     plan: llvm::Indirect<'a>,
 ) -> impl Iterator<Item = (String, String)> + 'a {
+    modules_for(regions, resolve, plan, None)
+}
+
+/// Like `modules`, emitting only the per-architecture variants needed for `target`:
+/// - `Some(Target::Native)`: `.ll`, `.ll-x86_64`, and `.ll-aarch64` (no `.ll-wasm32`).
+/// - `Some(Target::Wasm)`: `.ll` and `.ll-wasm32` (no `.ll-x86_64` or `.ll-aarch64`).
+/// - `None` (portable): all variants.
+pub(crate) fn modules_for<'a>(
+    regions: &'a [ir::Region],
+    resolve: &'a dyn Fn(u32) -> Option<String>,
+    plan: llvm::Indirect<'a>,
+    target: Option<super::Target>,
+) -> impl Iterator<Item = (String, String)> + 'a {
+    let tso_setting = parse_tso(std::env::var("TC_TSO").ok().as_deref());
+    modules_for_tso(regions, resolve, plan, target, tso_setting)
+}
+
+pub(super) fn modules_for_tso<'a>(
+    regions: &'a [ir::Region],
+    resolve: &'a dyn Fn(u32) -> Option<String>,
+    mut plan: llvm::Indirect<'a>,
+    target: Option<super::Target>,
+    tso_setting: TsoSetting,
+) -> impl Iterator<Item = (String, String)> + 'a {
+    let non_x86_tso = match tso_setting {
+        TsoSetting::On => true,
+        TsoSetting::Off => false,
+        TsoSetting::Auto => plan.tso,
+    };
+    // H56: Wasm never runs parallel threads by default, so `.ll-wasm32` (and `Target::Wasm`
+    // portable `.ll`) only emit software TSO ordering when `TC_TSO=on`.
+    let wasm_tso = matches!(tso_setting, TsoSetting::On);
+    let x86_tso = matches!(tso_setting, TsoSetting::On);
     let by_pc = regions.iter().map(|r| (r.pc, r)).collect();
+    let emit_native = target != Some(super::Target::Wasm);
+    let emit_wasm = target != Some(super::Target::Native);
+    if !emit_native {
+        plan.wasm = true;
+    }
     regions.iter().flat_map(move |r| {
         let _at = At("writing", r.pc);
-        let (ll, native) = llvm::module_tc_linked(r, &by_pc, resolve, &plan);
+        let portable_tso = if emit_native { non_x86_tso } else { wasm_tso };
+        let (ll, native) = if let Some(row) = plan.registers {
+            plan.tso = portable_tso && !r.dos;
+            let ll = llvm::module_tc_portable(r, &by_pc, resolve, &plan);
+            plan.tso = x86_tso && !r.dos;
+            let native = (emit_native && !r.dos)
+                .then(|| llvm::module_tc_body(r, &by_pc, resolve, &plan, row));
+            (ll, native)
+        } else {
+            plan.tso = portable_tso && !r.dos;
+            llvm::module_tc_linked(r, &by_pc, resolve, &plan)
+        };
         let native = native.map(|ll| (format!("t_{:x}.ll-x86_64", r.pc), ll));
-        let wasm = plan.registers.map(|_| {
+        plan.tso = non_x86_tso && !r.dos;
+        let arm64 = (emit_native && plan.registers.is_some() && !r.dos).then(|| {
+            let body = llvm::module_tc_body(r, &by_pc, resolve, &plan, &crate::calls::ARM64);
+            (format!("t_{:x}.ll-aarch64", r.pc), body)
+        });
+        plan.tso = wasm_tso && !r.dos;
+        let wasm = (emit_wasm && plan.registers.is_some() && !r.dos).then(|| {
             let body = llvm::module_tc_body(r, &by_pc, resolve, &plan, &crate::calls::WASM32);
             (format!("t_{:x}.ll-wasm32", r.pc), body)
         });
         std::iter::once((format!("t_{:x}.ll", r.pc), ll))
             .chain(native)
+            .chain(arm64)
             .chain(wasm)
     })
 }
@@ -1885,16 +2055,26 @@ pub(crate) fn modules<'a>(
 /// tools/verify_ir.py (deusex-web) compares the total with the files it checked.
 pub(super) fn wrote(names: &HashSet<String>) -> String {
     let of = |kind| names.iter().filter(|n| n.ends_with(kind)).count();
-    let (native, wasm) = (of(".ll-x86_64"), of(".ll-wasm32"));
+    let (native, arm64, wasm) = (of(".ll-x86_64"), of(".ll-aarch64"), of(".ll-wasm32"));
     format!(
-        "tc IR: wrote {} IR files ({} .ll, {native} .ll-x86_64, {wasm} .ll-wasm32)",
+        "tc IR: wrote {} IR files ({} .ll, {native} .ll-x86_64, {arm64} .ll-aarch64, {wasm} .ll-wasm32)",
         names.len(),
-        names.len() - native - wasm
+        names.len() - native - arm64 - wasm
     )
 }
 
 /// The generated crate's build.rs in IR mode (tcir_build.rs, written verbatim).
-const BUILD_RS: &str = include_str!("tcir_build.rs");
+pub(super) const BUILD_RS: &str = include_str!("tcir_build.rs");
+
+/// Replace `plan` with `marks`, keeping any single-region `ret_pop` entries computed by
+/// `Indirect::new` that `marks` did not already supply (H351).
+pub(super) fn merge_bodies(plan: &mut llvm::BodyFacts, marks: llvm::BodyFacts) {
+    let prev_ret_pop = std::mem::take(&mut plan.ret_pop);
+    *plan = marks;
+    for (pc, n) in prev_ret_pop {
+        plan.ret_pop.entry(pc).or_insert(n);
+    }
+}
 
 /// Removes what an earlier IR-mode run left in `outdir` (its `ir/` and the build.rs tc wrote),
 /// so a run with nothing lowered, or a Rust-mode run, doesn't link stale IR objects.
@@ -1911,23 +2091,59 @@ const BUILD_RS_MARK: &str = "// Written by tc (IR mode)";
 
 #[cfg(test)]
 mod tests {
-    /// The Rust-only self-checks are named in one warning; their other settings aren't.
+    /// R8 / X1 compatibility env check: unset, empty, and `TC_IR=all` succeed; any other `TC_IR`
+    /// value, any retired Rust-mode env var, non-empty `TC_KEEP_FUNCS`, or malformed `TC_HOOK`
+    /// returns a clear error.
     #[test]
-    fn unchecked_diagnostics() {
+    fn check_ir_env_accepts_all_and_rejects_rust_mode_vars() {
         let with = |vars: &[(&str, &str)]| {
-            super::unchecked(|k| {
+            super::check_ir_env_with(|k| {
                 let v = vars.iter().find(|(n, _)| *n == k)?;
                 Some(v.1.to_string())
             })
         };
-        assert_eq!(with(&[]), None);
-        assert_eq!(with(&[("TC_REGMASK", "0"), ("TC_ABI", "trust")]), None);
-        for k in ["TC_ABI", "TC_REGMASK", "TC_CMP"] {
-            let w = with(&[(k, "check")]).unwrap();
-            assert!(w.contains(&format!("{k}=check: ")), "{w}");
+        assert!(with(&[]).is_ok());
+        assert!(with(&[("TC_IR", "")]).is_ok());
+        assert!(with(&[("TC_IR", "all")]).is_ok());
+        assert!(with(&[("TC_IR", "all"), ("TC_KEEP_FUNCS", ""), ("TC_HOOK", "")]).is_ok());
+        assert!(with(&[("TC_HOOK", "0x1000,401020")]).is_ok());
+        let err = with(&[("TC_IR", "0")]).unwrap_err().to_string();
+        assert!(
+            err.contains("TC_IR=0") && err.contains("Rust mode has been removed"),
+            "{err}"
+        );
+        let err = with(&[("TC_IR", "funcs.txt")]).unwrap_err().to_string();
+        assert!(
+            err.contains("TC_IR=funcs.txt") && err.contains("Rust mode has been removed"),
+            "{err}"
+        );
+        for &name in super::RETIRED_RUST_ENV {
+            assert!(with(&[(name, "")]).is_ok(), "{name} empty must succeed");
+            for val in ["1", "0", "check"] {
+                let err = with(&[(name, val)]).unwrap_err().to_string();
+                assert!(
+                    err.contains(name) && err.contains("Rust mode has been removed"),
+                    "{name}={val}: {err}"
+                );
+            }
         }
-        let w = with(&[("TC_CMP", "check"), ("TC_ABI", "check")]).unwrap();
-        assert!(w.contains("TC_ABI=check, TC_CMP=check: "), "{w}");
+        let err = with(&[("TC_KEEP_FUNCS", "keep.txt")])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("TC_KEEP_FUNCS") && err.contains("not in IR mode yet, ticket 3395"),
+            "{err}"
+        );
+        for bad in [
+            "nothex",
+            "0x1000,",
+            ",0x1000",
+            "0x1000,,0x2000",
+            "0x100000000",
+        ] {
+            let err = with(&[("TC_HOOK", bad)]).unwrap_err().to_string();
+            assert!(err.contains("TC_HOOK"), "TC_HOOK={bad:?}: {err}");
+        }
     }
 
     /// The flat address form is for images that leave both edges of the address space
@@ -2021,9 +2237,8 @@ mod tests {
         use super::{IrBlockers, ir_allowed};
         assert!(ir_allowed(IrBlockers::default()));
         assert_eq!(super::kept_out(IrBlockers::default()), None);
-        let each: [fn(&mut IrBlockers); 5] = [
+        let each: [fn(&mut IrBlockers); 4] = [
             |b| b.long = true,
-            |b| b.coverage = true,
             |b| b.call_profile = true,
             |b| b.trace = true,
             |b| b.fold_low = true,
@@ -2034,6 +2249,35 @@ mod tests {
             assert!(!ir_allowed(b), "blocker {k}");
             assert_eq!(super::kept_out(b).is_some(), k > 0, "blocker {k}");
         }
+    }
+
+    #[test]
+    fn ir_mode_check_encodes_fold_and_tso() {
+        let abi = runtime::exit_kind::ABI;
+        assert_eq!(
+            super::ir_mode_check_line(false, false, false, false),
+            format!("runtime::ir_mode_check!({abi});")
+        );
+        assert_eq!(
+            super::ir_mode_check_line(false, false, false, true),
+            format!("runtime::ir_mode_check!(tso {abi});")
+        );
+        assert_eq!(
+            super::ir_mode_check_line(false, false, true, false),
+            format!("runtime::ir_mode_check!(fold {abi});")
+        );
+        assert_eq!(
+            super::ir_mode_check_line(false, false, true, true),
+            format!("runtime::ir_mode_check!(fold tso {abi});")
+        );
+        assert_eq!(
+            super::ir_mode_check_line(true, false, false, false),
+            format!("runtime::ir_mode_check!(dos {abi});")
+        );
+        assert_eq!(
+            super::ir_mode_check_line(true, true, false, false),
+            format!("runtime::ir_mode_check!(dos planar {abi});")
+        );
     }
 
     /// F3: a Rust-mode run (or one with nothing lowered) removes an earlier IR run's `ir/` and
@@ -2114,5 +2358,98 @@ mod tests {
                 "{api} must disable readonly_ranges"
             );
         }
+    }
+
+    /// H56/H57: default `TC_TSO=auto` emits zero software TSO ordering (`@tcir_parallel`,
+    /// `_st`/`_tso` splits, `load atomic`/`store atomic`) for `.ll-wasm32`, `.ll-aarch64`, and
+    /// `.ll`. Only explicit `TC_TSO=on` turns it on.
+    #[test]
+    fn default_auto_omits_tso_for_wasm32_and_aarch64_until_tso_on() {
+        use std::collections::BTreeMap;
+
+        // mov eax, [0x4000]; mov [0x4004], eax; ret
+        let code: &[u8] = &[
+            0xa1, 0x00, 0x40, 0x00, 0x00, 0xa3, 0x04, 0x40, 0x00, 0x00, 0xc3,
+        ];
+        let mut dec = iced_x86::Decoder::with_ip(32, code, 0x1000, 0);
+        let insns: Vec<iced_x86::Instruction> = dec.iter().collect();
+        let f = crate::front::tcfn::form(0x1000, &[(0x1000, &insns[..])])
+            .expect("formed")
+            .with_atomics(true);
+        let (r, st) = crate::front::tcfn::lower(&f);
+        assert_eq!(st.fallbacks, 0);
+        let regions = [r];
+        let resolve = |pc| Some(format!("tcc_{pc:x}"));
+
+        let make_plan = || {
+            let mut plan = crate::llvm::Indirect::new(&regions, &[], |_| true);
+            plan.registers = Some(&crate::calls::X86_64);
+            plan
+        };
+
+        // Default plan (`plan.tso = false`) with `TsoSetting::Auto`: zero TSO on every variant.
+        let plan = make_plan();
+        assert!(!plan.tso);
+        let auto_out: BTreeMap<String, String> =
+            super::modules_for_tso(&regions, &resolve, plan, None, super::TsoSetting::Auto)
+                .collect();
+        for ext in [".ll", ".ll-x86_64", ".ll-aarch64", ".ll-wasm32"] {
+            let ll = &auto_out[&format!("t_1000{ext}")];
+            assert!(
+                !ll.contains("@tcir_parallel"),
+                "default {ext} must not reference @tcir_parallel:\n{ll}"
+            );
+            assert!(
+                !ll.contains("_tso(") && !ll.contains("_st("),
+                "default {ext} must not emit _st/_tso split thunks:\n{ll}"
+            );
+            assert!(
+                !ll.contains("load atomic ") && !ll.contains("store atomic "),
+                "default {ext} must not emit atomic guest memory ops:\n{ll}"
+            );
+        }
+
+        // Even if a caller sets `plan.tso = true`, `TsoSetting::Auto` still omits TSO for
+        // `Target::Wasm` and `.ll-wasm32` (H56).
+        let mut forced_plan = make_plan();
+        forced_plan.tso = true;
+        let wasm_auto: BTreeMap<String, String> = super::modules_for_tso(
+            &regions,
+            &resolve,
+            forced_plan,
+            Some(crate::codegen::Target::Wasm),
+            super::TsoSetting::Auto,
+        )
+        .collect();
+        for ext in [".ll", ".ll-wasm32"] {
+            let ll = &wasm_auto[&format!("t_1000{ext}")];
+            assert!(
+                !ll.contains("@tcir_parallel")
+                    && !ll.contains("_tso(")
+                    && !ll.contains("_st(")
+                    && !ll.contains("load atomic ")
+                    && !ll.contains("store atomic "),
+                "Target::Wasm under Auto must omit TSO in {ext}:\n{ll}"
+            );
+        }
+
+        // Explicit `TC_TSO=on`: both `.ll-aarch64` and `.ll-wasm32` emit software TSO.
+        let on_out: BTreeMap<String, String> =
+            super::modules_for_tso(&regions, &resolve, make_plan(), None, super::TsoSetting::On)
+                .collect();
+        let arm_on = &on_out["t_1000.ll-aarch64"];
+        assert!(
+            arm_on.contains("@tcir_parallel")
+                && arm_on.contains("@tr_1000_st(")
+                && arm_on.contains("@tr_1000_tso("),
+            "TC_TSO=on must emit TSO split on aarch64:\n{arm_on}"
+        );
+        let wasm_on = &on_out["t_1000.ll-wasm32"];
+        assert!(
+            wasm_on.contains("@tcir_parallel")
+                && wasm_on.contains("load atomic i32")
+                && wasm_on.contains("store atomic i32"),
+            "TC_TSO=on must emit TSO ordering on wasm32:\n{wasm_on}"
+        );
     }
 }

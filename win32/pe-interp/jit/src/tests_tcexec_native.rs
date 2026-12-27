@@ -1989,6 +1989,20 @@ fn tc_native_x87_more() {
             a.fninit()?;
             a.ret()
         }),
+        case("fincstp", |a| {
+            // Paired `ffree st(0); fincstp` is a single pop (must not double-pop) and
+            // allows a subsequent push without overflow.
+            a.fninit()?;
+            a.fld(qword_ptr(esi))?;
+            a.fld(qword_ptr(esi + 8))?;
+            a.ffree(st0)?;
+            a.fincstp()?;
+            a.fstp(qword_ptr(edi + 16))?;
+            a.fld(qword_ptr(esi + 8))?;
+            a.fstp(qword_ptr(edi + 24))?;
+            a.fninit()?;
+            a.ret()
+        }),
         case("movnti", |a| {
             a.mov(eax, dword_ptr(esi + 0x28))?;
             a.movnti(dword_ptr(edi + 4), eax)?;

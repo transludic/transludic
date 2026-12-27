@@ -109,6 +109,7 @@ pub(super) struct Promote {
     exits: Vec<BTreeMap<usize, ExitPlan>>,
     divs: Vec<BTreeMap<usize, DivPlan>>,
     barriers: Vec<BTreeMap<usize, BarrierPlan>>,
+    poll_plans: Vec<BarrierPlan>,
     enter_mid_spill: Vec<SpillMasks>,
     edge_enter_mid_spill: Vec<BTreeMap<usize, SpillMasks>>,
 }
@@ -126,6 +127,9 @@ pub(super) struct Words<'a> {
 #[derive(Default)]
 pub(super) struct Tags {
     marks: BTreeMap<usize, String>,
+    /// Ops proved to access a non-escaping hidden frame slot (`Frame::hides`), safe for plain
+    /// loads/stores even under ARM64 software TSO (`#2847` Layer 2).
+    hidden: BTreeSet<usize>,
     /// The base and the distance from it.
     slots: BTreeMap<usize, (V, i32)>,
     base: String,
@@ -135,6 +139,7 @@ pub(super) struct Tags {
     exits: BTreeMap<usize, ExitPlan>,
     divs: BTreeMap<usize, DivPlan>,
     barriers: BTreeMap<usize, BarrierPlan>,
+    poll_plan: BarrierPlan,
     enter_mid_spill: SpillMasks,
     edge_enter_mid_spill: BTreeMap<usize, SpillMasks>,
 }
@@ -149,7 +154,8 @@ pub(super) fn will_promote(
     let Some(of) = of else {
         return false;
     };
-    Promote::build(of, r, live, &[], &[], &[], caller_saved_abi).is_some()
+    let no_polls = BTreeSet::new();
+    Promote::build(of, r, live, &[], &[], &[], caller_saved_abi, &no_polls).is_some()
 }
 
 fn promotable_access(op: &Op) -> Option<(bool, u8)> {
@@ -205,6 +211,7 @@ impl Promote {
         skip_ops: &[(usize, usize)],
         guard_edges: &[(usize, B)],
         caller_saved_abi: bool,
+        polled: &BTreeSet<usize>,
     ) -> Option<Promote> {
         if !of.hides_locals() || of.has_any() || r.split || r.dos || r.blocks.is_empty() {
             return None;
@@ -664,6 +671,7 @@ impl Promote {
         let mut exits: Vec<BTreeMap<usize, ExitPlan>> = vec![BTreeMap::new(); nb];
         let mut divs: Vec<BTreeMap<usize, DivPlan>> = vec![BTreeMap::new(); nb];
         let mut barriers: Vec<BTreeMap<usize, BarrierPlan>> = vec![BTreeMap::new(); nb];
+        let mut poll_plans: Vec<BarrierPlan> = vec![BarrierPlan::default(); nb];
         let mut enter_mid_spill: Vec<SpillMasks> = vec![(0, 0); nb];
         let mut edge_enter_mid_spill: Vec<BTreeMap<usize, SpillMasks>> = vec![BTreeMap::new(); nb];
         let full_new = all_mask(slots.len());
@@ -683,6 +691,12 @@ impl Promote {
             let block_above = of
                 .esp(r.blocks[bi].pc)
                 .map_or(full_new, |e| mask_above(&slots, e));
+            if polled.contains(&bi) {
+                let spill = note((init_def & block_above, (init_may & !init_def) & block_above));
+                let lm = remap(live_in[bi]) & block_above;
+                let reload = note((init_def & lm, (init_may & !init_def) & lm));
+                poll_plans[bi] = BarrierPlan { spill, reload };
+            }
             for (vi, op) in r.blocks[bi].ops.iter().enumerate() {
                 if let Some(&(nid, true)) = op_is_store[bi].get(&vi) {
                     cur_def |= 1u64 << nid;
@@ -758,7 +772,7 @@ impl Promote {
                             },
                         );
                     }
-                    Op::Barrier => {
+                    Op::Barrier if !polled.contains(&bi) => {
                         let m = note((cur_def & block_above, (cur_may & !cur_def) & block_above));
                         barriers[bi].insert(
                             vi,
@@ -784,6 +798,7 @@ impl Promote {
             exits,
             divs,
             barriers,
+            poll_plans,
             enter_mid_spill,
             edge_enter_mid_spill,
         })
@@ -823,6 +838,7 @@ impl<'a> Words<'a> {
         preserve_blocks: &[bool],
         skip_ops: &[(usize, usize)],
         guard_edges: &[(usize, B)],
+        polled: &BTreeSet<usize>,
     ) -> Words<'a> {
         // Everything a call may come before.
         let mut entry = vec![!middle; r.blocks.len()];
@@ -846,6 +862,7 @@ impl<'a> Words<'a> {
                 skip_ops,
                 guard_edges,
                 caller_saved_abi,
+                polled,
             )
         } else {
             None
@@ -872,6 +889,9 @@ impl<'a> Words<'a> {
             if let (Touch::Slot(d, _), Some(e)) = (touch, below) {
                 t.slots.insert(v, (addr, d.wrapping_sub(e)));
             }
+            if self.of.hides(touch) {
+                t.hidden.insert(v);
+            }
             let mark = match touch {
                 _ if !self.of.any() || self.pc < FIRST => continue,
                 _ if self.of.hides(touch) => "alias.scope",
@@ -887,6 +907,7 @@ impl<'a> Words<'a> {
             t.exits = p.exits[bi].clone();
             t.divs = p.divs[bi].clone();
             t.barriers = p.barriers[bi].clone();
+            t.poll_plan = p.poll_plans[bi];
             t.enter_mid_spill = p.enter_mid_spill[bi];
             t.edge_enter_mid_spill = p.edge_enter_mid_spill[bi].clone();
         }
@@ -898,6 +919,11 @@ impl Tags {
     /// What the access at op `v` says besides its type.
     pub(super) fn of(&self, v: usize) -> String {
         self.marks.get(&v).cloned().unwrap_or_default()
+    }
+
+    /// Whether op `v` accesses a non-escaping hidden frame slot (`Frame::hides`).
+    pub(super) fn is_hidden(&self, v: usize) -> bool {
+        self.hidden.contains(&v)
     }
 
     /// Where the address `addr` of the access at op `v` is, if that is a word of the frame.
@@ -938,6 +964,10 @@ impl Tags {
         self.barriers.get(&v).copied().unwrap_or_default()
     }
 
+    pub(super) fn poll_plan(&self) -> BarrierPlan {
+        self.poll_plan
+    }
+
     pub(super) fn enter_mid_spill(&self) -> SpillMasks {
         self.enter_mid_spill
     }
@@ -954,13 +984,14 @@ impl Tags {
 /// selected slots in `masks`. Updates `cur` when conditional init-flag branches are emitted.
 /// Under `Addresses::Flat`, computes `base = %mem + zext(%esp)` once and addresses each slot by
 /// a constant offset off `base` (folding disp8 directly into host load/store instructions).
+/// Under `Addresses::Folded`, masks each slot's effective address with `FOLD_MASK` (`0x1fff_ffff`).
 pub(super) fn emit_transfer(
     body: &mut String,
     cur: &mut String,
     slots: &[LocalSlot],
     masks: SpillMasks,
     reload: bool,
-    flat: bool,
+    addresses: super::Addresses,
     tag: &str,
 ) {
     let (def_m, may_m) = masks;
@@ -968,6 +999,8 @@ pub(super) fn emit_transfer(
     if both == 0 {
         return;
     }
+    let flat = addresses == super::Addresses::Flat;
+    let folded = addresses.is_folded();
     if flat {
         let _ = writeln!(
             body,
@@ -994,6 +1027,13 @@ pub(super) fn emit_transfer(
             let _ = writeln!(
                 body,
                 "  %{t}p = getelementptr i8, ptr %{tag}_eb, i64 {}",
+                slot.offset
+            );
+        } else if folded {
+            let mask = super::ranges::FOLD_MASK;
+            let _ = writeln!(
+                body,
+                "  %{t}a = add i32 %esp, {}\n  %{t}f = and i32 %{t}a, {mask}\n  %{t}z = zext i32 %{t}f to i64\n  %{t}p = getelementptr i8, ptr %mem, i64 %{t}z",
                 slot.offset
             );
         } else {

@@ -21,24 +21,22 @@ fn iface(ctx: &mut Context, id: u32, version: u32) -> Option<u32> {
     if have != 0 {
         return Some(have);
     }
-    let this = unsafe {
-        match version {
-            1 => new_iface(
-                ctx,
-                &mut *std::ptr::addr_of_mut!(IDirect3DMaterial::VTABLE),
-                IDirect3DMaterial::EXPORTS,
-            ),
-            2 => new_iface(
-                ctx,
-                &mut *std::ptr::addr_of_mut!(IDirect3DMaterial2::VTABLE),
-                IDirect3DMaterial2::EXPORTS,
-            ),
-            _ => new_iface(
-                ctx,
-                &mut *std::ptr::addr_of_mut!(IDirect3DMaterial3::VTABLE),
-                IDirect3DMaterial3::EXPORTS,
-            ),
-        }
+    let this = match version {
+        1 => new_iface(
+            ctx,
+            std::ptr::addr_of_mut!(IDirect3DMaterial::VTABLE),
+            IDirect3DMaterial::EXPORTS,
+        ),
+        2 => new_iface(
+            ctx,
+            std::ptr::addr_of_mut!(IDirect3DMaterial2::VTABLE),
+            IDirect3DMaterial2::EXPORTS,
+        ),
+        _ => new_iface(
+            ctx,
+            std::ptr::addr_of_mut!(IDirect3DMaterial3::VTABLE),
+            IDirect3DMaterial3::EXPORTS,
+        ),
     }?;
     let mut st = lock();
     st.objs.insert(this, Obj::Material(id, version));
@@ -56,24 +54,22 @@ fn iface(ctx: &mut Context, id: u32, version: u32) -> Option<u32> {
 /// Wine: d3d_material_create: a new material (one reference), as interface `version`.
 pub fn create(ctx: &mut Context, version: u32) -> Option<u32> {
     // The id is the first interface made; make it, then file the object under it.
-    let this = unsafe {
-        match version {
-            1 => new_iface(
-                ctx,
-                &mut *std::ptr::addr_of_mut!(IDirect3DMaterial::VTABLE),
-                IDirect3DMaterial::EXPORTS,
-            ),
-            2 => new_iface(
-                ctx,
-                &mut *std::ptr::addr_of_mut!(IDirect3DMaterial2::VTABLE),
-                IDirect3DMaterial2::EXPORTS,
-            ),
-            _ => new_iface(
-                ctx,
-                &mut *std::ptr::addr_of_mut!(IDirect3DMaterial3::VTABLE),
-                IDirect3DMaterial3::EXPORTS,
-            ),
-        }
+    let this = match version {
+        1 => new_iface(
+            ctx,
+            std::ptr::addr_of_mut!(IDirect3DMaterial::VTABLE),
+            IDirect3DMaterial::EXPORTS,
+        ),
+        2 => new_iface(
+            ctx,
+            std::ptr::addr_of_mut!(IDirect3DMaterial2::VTABLE),
+            IDirect3DMaterial2::EXPORTS,
+        ),
+        _ => new_iface(
+            ctx,
+            std::ptr::addr_of_mut!(IDirect3DMaterial3::VTABLE),
+            IDirect3DMaterial3::EXPORTS,
+        ),
     }?;
     let mut m = Material {
         refs: 1,

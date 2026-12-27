@@ -1,0 +1,429 @@
+declare i32 @jit_fallback(ptr, i32)
+declare i32 @jit_ext(ptr, i32)
+declare i32 @jit_poll(ptr)
+declare i32 @jit_call(ptr, ptr, i32, i32)
+declare i32 @tcir_dispatch(ptr, i32)
+declare void @tcir_spin()
+declare i64 @tcir_rdtsc()
+declare i32 @tcir_rcpss(i32)
+declare i32 @tcir_rsqrtss(i32)
+declare double @tcir_f2xm1(double)
+declare double @tcir_fscale(double, double)
+declare double @tcir_fyl2x(double, double)
+declare double @tcir_fyl2xp1(double, double)
+declare void @tcir_fpu_image(ptr, i32, i32)
+declare double @tcir_x87(i32, i32, double, double)
+declare i32 @tcir_divide_error(ptr, i32, i32, i32, i32)
+declare i64 @tcir_trap(ptr, i32)
+@tcir_count = external global [5 x i64]
+declare i64 @tcir_fist(i32, i32, double)
+declare i32 @tcir_xchg(ptr, i32, i32, i32)
+declare i32 @llvm.ctpop.i32(i32)
+declare i32 @llvm.fptosi.sat.i32.f32(float)
+declare double @llvm.roundeven.f64(double)
+declare double @llvm.floor.f64(double)
+declare double @llvm.ceil.f64(double)
+declare double @llvm.trunc.f64(double)
+declare double @llvm.fabs.f64(double)
+declare i32 @llvm.fptosi.sat.i32.f64(double)
+declare i64 @llvm.fptosi.sat.i64.f64(double)
+declare double @llvm.sqrt.f64(double)
+declare double @llvm.sin.f64(double)
+declare double @llvm.powi.f64.i32(double, i32)
+declare double @llvm.cos.f64(double)
+declare double @tan(double)
+declare double @atan2(double, double)
+declare i64 @tcir_bcd(i32, i32, i32, i32)
+declare i32 @tcir_locked(ptr, i32, i32, i32, i32)
+declare i32 @tcir_port_in(i32)
+declare float @llvm.sqrt.f32(float)
+declare double @tcir_fprem(double, double, i32)
+declare i32 @tcir_fprem_cc(double, double, i32)
+declare void @tcir_ldmxcsr(i32)
+declare void @tcir_maskmov(ptr, i32, i32, i32)
+declare <8 x i8> @llvm.sadd.sat.v8i8(<8 x i8>, <8 x i8>)
+declare <16 x i8> @llvm.sadd.sat.v16i8(<16 x i8>, <16 x i8>)
+declare <8 x i8> @llvm.ssub.sat.v8i8(<8 x i8>, <8 x i8>)
+declare <16 x i8> @llvm.ssub.sat.v16i8(<16 x i8>, <16 x i8>)
+declare <8 x i8> @llvm.uadd.sat.v8i8(<8 x i8>, <8 x i8>)
+declare <16 x i8> @llvm.uadd.sat.v16i8(<16 x i8>, <16 x i8>)
+declare <4 x i16> @llvm.uadd.sat.v4i16(<4 x i16>, <4 x i16>)
+declare <8 x i16> @llvm.uadd.sat.v8i16(<8 x i16>, <8 x i16>)
+declare <8 x i8> @llvm.usub.sat.v8i8(<8 x i8>, <8 x i8>)
+declare <16 x i8> @llvm.usub.sat.v16i8(<16 x i8>, <16 x i8>)
+declare <8 x i8> @llvm.umin.v8i8(<8 x i8>, <8 x i8>)
+declare <16 x i8> @llvm.umin.v16i8(<16 x i8>, <16 x i8>)
+declare <8 x i8> @llvm.umax.v8i8(<8 x i8>, <8 x i8>)
+declare <16 x i8> @llvm.umax.v16i8(<16 x i8>, <16 x i8>)
+declare <8 x i16> @llvm.smin.v8i16(<8 x i16>, <8 x i16>)
+declare <16 x i16> @llvm.smin.v16i16(<16 x i16>, <16 x i16>)
+declare <8 x i16> @llvm.smax.v8i16(<8 x i16>, <8 x i16>)
+declare <16 x i16> @llvm.smax.v16i16(<16 x i16>, <16 x i16>)
+declare <8 x i32> @llvm.abs.v8i32(<8 x i32>, i1)
+declare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)
+declare i32 @tcir_cmpxchg(ptr, i32, i32, i32, i32)
+declare i64 @tcir_cmpxchg8b(ptr, i32, i64, i64)
+declare void @tcir_rep_movs(ptr, i32, i32)
+declare void @tcir_rep_stos(ptr, i32)
+define hidden x86_regcallcc { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } @tr_4011b0(i32 %eax, i32 %ecx, i32 %edx, i32 %ebx, i32 %esp, i32 %ebp, i32 %esi, i32 %edi, ptr %st, ptr %mem, i32 %pc_in) "no_callee_saved_registers" "probe-stack"="inline-asm" {
+entry:
+  %st_at = alloca ptr, align 8
+  %mem_at = alloca ptr, align 8
+  store ptr %st, ptr %st_at, align 8
+  store ptr %mem, ptr %mem_at, align 8
+  %er_z = zext i32 %esp to i64
+  %er_p = getelementptr i8, ptr %mem, i64 %er_z
+  %entry_ret = load i32, ptr %er_p, align 1, !tbaa !4
+  %ez6 = zext i32 %esp to i64
+  br label %b0
+
+b0:
+  %b0_p0 = phi i32 [ %eax, %entry ]
+  %b0_p1 = phi i32 [ %ecx, %entry ]
+  %b0_p2 = phi i32 [ %edx, %entry ]
+  %b0_p3 = phi i32 [ %ebx, %entry ]
+  %b0_p4 = phi i32 [ %esi, %entry ]
+  %b0_p5 = phi i32 [ %edi, %entry ]
+  %b0_p6z = phi i64 [ %ez6, %entry ]
+  %b0_p7 = phi i32 [ %ebp, %entry ]
+  %b0_p8 = phi i32 [ 0, %entry ]
+  %b0_p6 = trunc i64 %b0_p6z to i32
+  %mem.0_0 = load ptr, ptr %mem_at, align 8
+  %b0_v3 = sub i32 %b0_p6, 4
+  %b0_ar1flat = getelementptr i8, ptr %mem.0_0, i64 %ez6
+  %b0_ap2 = getelementptr i8, ptr %b0_ar1flat, i64 -4
+  store i32 %b0_p3, ptr %b0_ap2, align 1, !tbaa !4, !alias.scope !{!4198832}
+  %b0_v7 = sub i32 %b0_v3, 4
+  %b0_ap3 = getelementptr i8, ptr %b0_ar1flat, i64 -8
+  store i32 %b0_p5, ptr %b0_ap3, align 1, !tbaa !4, !alias.scope !{!4198832}
+  %b0_v11 = sub i32 %b0_v7, 4
+  %b0_ap4 = getelementptr i8, ptr %b0_ar1flat, i64 -12
+  store i32 %b0_p4, ptr %b0_ap4, align 1, !tbaa !4, !alias.scope !{!4198832}
+  %b0_v13 = add i32 0, 0
+  %b0_v15 = add i32 0, 0
+  br label %b1
+b1:
+  %b1_pin0 = phi i32 [ %b0_p0, %b0 ], [ %b2_p0, %b2_t1 ]
+  %b1_pin1 = phi i32 [ %b0_p1, %b0 ], [ %b2_p1, %b2_t1 ]
+  %b1_pin2 = phi i32 [ %b0_p2, %b0 ], [ %b2_p2, %b2_t1 ]
+  %b1_pin3 = phi i32 [ -1431655765, %b0 ], [ %b2_p3, %b2_t1 ]
+  %b1_pin4 = phi i32 [ %b0_v13, %b0 ], [ %b2_v2, %b2_t1 ]
+  %b1_pin5 = phi i32 [ %b0_v15, %b0 ], [ %b2_v40, %b2_t1 ]
+  %b1_pin6 = phi i32 [ %b0_v11, %b0 ], [ %b2_p6, %b2_t1 ]
+  %b1_pin7 = phi i32 [ %b0_p7, %b0 ], [ %b2_p7, %b2_t1 ]
+  %b1_pin8 = phi i32 [ %b0_p8, %b0 ], [ %b2_p8, %b2_t1 ]
+  %st.1_0 = load ptr, ptr %st_at, align 8
+  %mem.1_0 = load ptr, ptr %mem_at, align 8
+  fence syncscope("singlethread") seq_cst
+  %b1_ap = getelementptr i8, ptr %st.1_0, i64 -8
+  %b1_aw = load atomic volatile i32, ptr %b1_ap monotonic, align 4, !tbaa !9
+  %b1_az = icmp eq i32 %b1_aw, 0
+  br i1 %b1_az, label %b1_ago, label %b1_aslow, !prof !5
+b1_aslow:
+  %b1_s1 = getelementptr inbounds i8, ptr %st.1_0, i64 52
+  store i32 %b1_pin8, ptr %b1_s1, align 4, !tbaa !2
+  %b1_ac3 = call x86_regcallcc { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } @tcir_attn_slow(i32 %b1_pin0, i32 %b1_pin1, i32 %b1_pin2, i32 %b1_pin3, i32 %b1_pin6, i32 %b1_pin7, i32 %b1_pin4, i32 %b1_pin5, ptr %st.1_0, ptr %mem.1_0, i32 4198848) "no_callee_saved_registers"
+  %b1_ac3eax = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_ac3, 0
+  %b1_ac3ecx = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_ac3, 1
+  %b1_ac3edx = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_ac3, 2
+  %b1_ac3ebx = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_ac3, 3
+  %b1_ac3esp = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_ac3, 4
+  %b1_ac3ebp = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_ac3, 5
+  %b1_ac3esi = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_ac3, 6
+  %b1_ac3edi = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_ac3, 7
+  %b1_ac3st = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_ac3, 8
+  %b1_ac3mem = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_ac3, 9
+  %b1_ac3fp = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_ac3, 11
+  %b1_ac3word = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_ac3, 10
+  %b1_ac3w64 = add i64 %b1_ac3word, 0
+  %b1_aok = icmp eq i64 %b1_ac3w64, 0
+  br i1 %b1_aok, label %b1_acont, label %b1_aleave, !prof !5
+b1_aleave:
+  %b1_out4r0 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } poison, i32 %b1_ac3eax, 0
+  %b1_out4r1 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out4r0, i32 %b1_ac3ecx, 1
+  %b1_out4r2 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out4r1, i32 %b1_ac3edx, 2
+  %b1_out4r3 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out4r2, i32 %b1_ac3ebx, 3
+  %b1_out4r4 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out4r3, i32 %b1_ac3esp, 4
+  %b1_out4r5 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out4r4, i32 %b1_ac3ebp, 5
+  %b1_out4r6 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out4r5, i32 %b1_ac3esi, 6
+  %b1_out4r7 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out4r6, i32 %b1_ac3edi, 7
+  %b1_out4r8 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out4r7, ptr %b1_ac3st, 8
+  %b1_out4r9 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out4r8, ptr %b1_ac3mem, 9
+  %b1_out4r10 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out4r9, i64 %b1_ac3w64, 10
+  %b1_out4r11 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out4r10, double poison, 11
+  ret { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out4r11
+b1_acont:
+  %b1_s5 = getelementptr inbounds i8, ptr %st.1_0, i64 52
+  %b1_l5 = load i32, ptr %b1_s5, align 4, !tbaa !2
+  br label %b1_ago
+b1_ago:
+  %b1_p0 = phi i32 [ %b1_pin0, %b1 ], [ %b1_ac3eax, %b1_acont ]
+  %b1_p1 = phi i32 [ %b1_pin1, %b1 ], [ %b1_ac3ecx, %b1_acont ]
+  %b1_p2 = phi i32 [ %b1_pin2, %b1 ], [ %b1_ac3edx, %b1_acont ]
+  %b1_p3 = phi i32 [ %b1_pin3, %b1 ], [ %b1_ac3ebx, %b1_acont ]
+  %b1_p4 = phi i32 [ %b1_pin4, %b1 ], [ %b1_ac3esi, %b1_acont ]
+  %b1_p5 = phi i32 [ %b1_pin5, %b1 ], [ %b1_ac3edi, %b1_acont ]
+  %b1_p6 = phi i32 [ %b1_pin6, %b1 ], [ %b1_ac3esp, %b1_acont ]
+  %b1_p7 = phi i32 [ %b1_pin7, %b1 ], [ %b1_ac3ebp, %b1_acont ]
+  %b1_p8 = phi i32 [ %b1_pin8, %b1 ], [ %b1_l5, %b1_acont ]
+  %b1_v3 = mul i32 %b1_p5, %b1_p3
+  %b1_v4x = zext i32 %b1_p5 to i64
+  %b1_v4y = zext i32 %b1_p3 to i64
+  %b1_v4p = mul i64 %b1_v4x, %b1_v4y
+  %b1_v4h = lshr i64 %b1_v4p, 32
+  %b1_v4 = trunc i64 %b1_v4h to i32
+  %b1_v5c = icmp eq i32 %b1_v4, 0
+  %b1_v5 = zext i1 %b1_v5c to i32
+  %b1_v7 = xor i32 %b1_v5, 1
+  %b1_v10 = and i32 %b1_p8, -2050
+  %b1_v12 = shl i32 %b1_v7, 11
+  %b1_v13 = or i32 %b1_v10, %b1_v7
+  %b1_v14 = or i32 %b1_v13, %b1_v12
+  %b1_v15 = add i32 %b1_v4, %b1_v4
+  %b1_v17 = and i32 %b1_v15, -4
+  %b1_v20 = shl i32 %b1_v17, 1
+  %b1_v21 = add i32 %b1_v17, %b1_v20
+  %b1_v23 = and i32 %b1_p5, 3
+  %b1_v23z = zext i32 %b1_v23 to i64
+  %b1_v26 = shl i32 %b1_v23, 3
+  %b1_v27 = add i32 4206592, %b1_v26
+  %b1_v30 = shl i32 %b1_v23, 3
+  %b1_v31 = add i32 4206592, %b1_v30
+  %b1_as64_1 = shl i64 %b1_v23z, 3
+  %b1_ar2 = getelementptr i8, ptr %mem.1_0, i64 %b1_as64_1
+  %b1_ap3 = getelementptr i8, ptr %b1_ar2, i64 4206592
+  %b1_v33lx = load i32, ptr %b1_ap3, align 1, !tbaa !4, !noalias !{!4198832}
+  %b1_v33 = sub i32 %b1_v33lx, %b1_v21
+  %b1_v36 = sub i32 %b1_p6, 4
+  %b1_az4 = zext i32 %b1_p6 to i64
+  %b1_ar5flat = getelementptr i8, ptr %mem.1_0, i64 %b1_az4
+  %b1_ap6 = getelementptr i8, ptr %b1_ar5flat, i64 -4
+  store i32 %b1_p5, ptr %b1_ap6, align 1, !tbaa !4, !alias.scope !{!4198832}
+  %b1_v40 = shl i32 %b1_p5, 2
+  %b1_v41 = add i32 %b1_v33, %b1_v40
+  %b1_as7 = shl i32 %b1_p5, 2
+  %b1_a32_8 = add i32 %b1_v33, %b1_as7
+  %b1_az9 = zext i32 %b1_a32_8 to i64
+  %b1_ar10 = getelementptr i8, ptr %mem.1_0, i64 %b1_az9
+  %b1_v42l = load i32, ptr %b1_ar10, align 1, !tbaa !4, !noalias !{!4198832}
+  %b1_v42 = add i32 %b1_v42l, 0
+  %b1_v46 = and i32 %b1_v14, -2246
+  %b1_v47sp = sub i32 %b1_v36, 4
+  %b1_ap11 = getelementptr i8, ptr %b1_ar5flat, i64 -8
+  store i32 4198885, ptr %b1_ap11, align 1, !tbaa !4
+  %b1_via6 = call x86_regcallcc { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } @tr_via(i32 %b1_v21, i32 %b1_v27, i32 %b1_v33, i32 %b1_p3, i32 %b1_v47sp, i32 %b1_p7, i32 %b1_p4, i32 %b1_p5, ptr %st.1_0, ptr %mem.1_0, i32 %b1_v42) "no_callee_saved_registers"
+  %b1_via6eax = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_via6, 0
+  %b1_via6ecx = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_via6, 1
+  %b1_via6edx = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_via6, 2
+  %b1_via6ebx = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_via6, 3
+  %b1_via6esp = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_via6, 4
+  %b1_via6ebp = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_via6, 5
+  %b1_via6esi = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_via6, 6
+  %b1_via6edi = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_via6, 7
+  %b1_via6st = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_via6, 8
+  %b1_via6mem = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_via6, 9
+  %b1_via6fp = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_via6, 11
+  %b1_via6word = extractvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_via6, 10
+  store ptr %b1_via6st, ptr %st_at, align 8
+  store ptr %b1_via6mem, ptr %mem_at, align 8
+  %st.1_1 = load ptr, ptr %st_at, align 8
+  %mem.1_1 = load ptr, ptr %mem_at, align 8
+  %b1_via6here = icmp eq i64 %b1_via6word, 0
+  br i1 %b1_via6here, label %b1_ret7, label %b1_cold8, !prof !5
+b1_cold8:
+  %b1_via6w64 = add i64 %b1_via6word, 0
+  %b1_po9up = or i64 %b1_via6w64, 4294967296
+  %b1_out10r0 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } poison, i32 %b1_via6eax, 0
+  %b1_out10r1 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out10r0, i32 %b1_via6ecx, 1
+  %b1_out10r2 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out10r1, i32 %b1_via6edx, 2
+  %b1_out10r3 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out10r2, i32 %b1_via6ebx, 3
+  %b1_out10r4 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out10r3, i32 %b1_via6esp, 4
+  %b1_out10r5 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out10r4, i32 %b1_via6ebp, 5
+  %b1_out10r6 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out10r5, i32 %b1_via6esi, 6
+  %b1_out10r7 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out10r6, i32 %b1_via6edi, 7
+  %b1_out10r8 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out10r7, ptr %st.1_1, 8
+  %b1_out10r9 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out10r8, ptr %mem.1_1, 9
+  %b1_out10r10 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out10r9, i64 %b1_po9up, 10
+  %b1_out10r11 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out10r10, double poison, 11
+  ret { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b1_out10r11
+b1_ret7:
+  %b1_ez11 = zext i32 %b1_via6esp to i64
+  br label %b2
+b2:
+  %b2_p0 = phi i32 [ %b1_via6eax, %b1_ret7 ]
+  %b2_p1 = phi i32 [ undef, %b1_ret7 ]
+  %b2_p2 = phi i32 [ undef, %b1_ret7 ]
+  %b2_p3 = phi i32 [ %b1_via6ebx, %b1_ret7 ]
+  %b2_p4 = phi i32 [ %b1_via6esi, %b1_ret7 ]
+  %b2_p5 = phi i32 [ %b1_via6edi, %b1_ret7 ]
+  %b2_p6z = phi i64 [ %b1_ez11, %b1_ret7 ]
+  %b2_p7 = phi i32 [ %b1_via6ebp, %b1_ret7 ]
+  %b2_p8 = phi i32 [ 0, %b1_ret7 ]
+  %b2_p6 = trunc i64 %b2_p6z to i32
+  %b2_v2 = add i32 %b2_p4, %b2_p0
+  %b2_v4c = icmp eq i32 %b2_v2, 0
+  %b2_v4 = zext i1 %b2_v4c to i32
+  %b2_v6 = and i32 %b2_v2, -2147483648
+  %b2_v7c = icmp ne i32 %b2_v6, 0
+  %b2_v7 = zext i1 %b2_v7c to i32
+  %b2_v9 = and i32 %b2_v2, 255
+  %b2_v10 = call i32 @llvm.ctpop.i32(i32 %b2_v9)
+  %b2_v12 = and i32 %b2_v10, 1
+  %b2_v13c = icmp eq i32 %b2_v12, 0
+  %b2_v13 = zext i1 %b2_v13c to i32
+  %b2_v14c = icmp ult i32 %b2_v2, %b2_p4
+  %b2_v14 = zext i1 %b2_v14c to i32
+  %b2_v16 = xor i32 %b2_p0, -1
+  %b2_v17 = xor i32 %b2_p4, %b2_v16
+  %b2_v18 = xor i32 %b2_p4, %b2_v2
+  %b2_v19 = and i32 %b2_v17, %b2_v18
+  %b2_v20 = and i32 %b2_v19, -2147483648
+  %b2_v21c = icmp ne i32 %b2_v20, 0
+  %b2_v21 = zext i1 %b2_v21c to i32
+  %b2_v23 = shl i32 %b2_v4, 6
+  %b2_v25 = shl i32 %b2_v7, 7
+  %b2_v26 = or i32 %b2_v23, %b2_v25
+  %b2_v28 = shl i32 %b2_v13, 2
+  %b2_v29 = or i32 %b2_v26, %b2_v28
+  %b2_v31 = shl i32 %b2_v21, 11
+  %b2_v32 = or i32 %b2_v29, %b2_v31
+  %b2_v33 = or i32 %b2_v32, %b2_v14
+  %b2_v36 = and i32 %b2_p8, -2246
+  %b2_v37 = or i32 %b2_v36, %b2_v33
+  %b2_v40 = add i32 %b2_p5, 1
+  %b2_v42 = sub i32 %b2_v40, 100000000
+  %b2_v44c = icmp ne i32 %b2_v40, 100000000
+  %b2_v44 = zext i1 %b2_v44c to i32
+  %b2_v50c = icmp ne i32 %b2_v44, 0
+  br i1 %b2_v50c, label %b2_t1, label %b2_f2
+b2_t1:
+  br label %b1
+b2_f2:
+  br label %b3
+b3:
+  %b3_p0 = phi i32 [ %b2_p0, %b2_f2 ]
+  %b3_p1 = phi i32 [ %b2_p1, %b2_f2 ]
+  %b3_p2 = phi i32 [ %b2_p2, %b2_f2 ]
+  %b3_p3 = phi i32 [ %b2_p3, %b2_f2 ]
+  %b3_p4 = phi i32 [ %b2_v2, %b2_f2 ]
+  %b3_p5 = phi i32 [ %b2_v40, %b2_f2 ]
+  %b3_p6z = phi i64 [ %b2_p6z, %b2_f2 ]
+  %b3_p7 = phi i32 [ %b2_p7, %b2_f2 ]
+  %b3_p8 = phi i32 [ %b2_p8, %b2_f2 ]
+  %b3_p6 = trunc i64 %b3_p6z to i32
+  %st.3_0 = load ptr, ptr %st_at, align 8
+  %mem.3_0 = load ptr, ptr %mem_at, align 8
+  %b3_ar1 = getelementptr i8, ptr %mem.3_0, i64 %b3_p6z
+  %b3_v2l = load i32, ptr %b3_ar1, align 1, !tbaa !4, !alias.scope !{!4198832}
+  %b3_v2 = add i32 %b3_v2l, 0
+  %b3_v4 = add i32 %b3_p6, 4
+  %b3_ap2 = getelementptr i8, ptr %b3_ar1, i64 4
+  %b3_v5l = load i32, ptr %b3_ap2, align 1, !tbaa !4, !alias.scope !{!4198832}
+  %b3_v5 = add i32 %b3_v5l, 0
+  %b3_v7 = add i32 %b3_v4, 4
+  %b3_ap3 = getelementptr i8, ptr %b3_ar1, i64 8
+  %b3_v8l = load i32, ptr %b3_ap3, align 1, !tbaa !4, !alias.scope !{!4198832}
+  %b3_v8 = add i32 %b3_v8l, 0
+  %b3_v10 = add i32 %b3_v7, 4
+  %b3_ap4 = getelementptr i8, ptr %b3_ar1, i64 12
+  %b3_v11l = load i32, ptr %b3_ap4, align 1, !tbaa !4, !alias.scope !{!4198832}
+  %b3_v11 = add i32 %b3_v11l, 0
+  %b3_v13 = add i32 %b3_v10, 4
+  %b3_out4ok = icmp eq i32 %b3_v11, %entry_ret
+  br i1 %b3_out4ok, label %b3_retnorm2, label %b3_retwild3, !prof !5
+b3_retnorm2:
+  %b3_out4nr0 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } poison, i32 %b3_p4, 0
+  %b3_out4nr1 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4nr0, i32 undef, 1
+  %b3_out4nr2 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4nr1, i32 undef, 2
+  %b3_out4nr3 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4nr2, i32 %b3_v8, 3
+  %b3_out4nr4 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4nr3, i32 %b3_v13, 4
+  %b3_out4nr5 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4nr4, i32 %b3_p7, 5
+  %b3_out4nr6 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4nr5, i32 %b3_v2, 6
+  %b3_out4nr7 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4nr6, i32 %b3_v5, 7
+  %b3_out4nr8 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4nr7, ptr %st.3_0, 8
+  %b3_out4nr9 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4nr8, ptr %mem.3_0, 9
+  %b3_out4nr10 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4nr9, i64 0, 10
+  %b3_out4nr11 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4nr10, double poison, 11
+  ret { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4nr11
+b3_retwild3:
+  %b3_out4z = zext i32 %b3_v11 to i64
+  %b3_out4z0 = icmp eq i32 %b3_v11, 0
+  %b3_out4j = or i64 %b3_out4z, 4294967296
+  %b3_out4nz = select i1 %b3_out4z0, i64 %b3_out4j, i64 %b3_out4z
+  %b3_out4wr0 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } poison, i32 %b3_p4, 0
+  %b3_out4wr1 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4wr0, i32 %b3_p1, 1
+  %b3_out4wr2 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4wr1, i32 %b3_p2, 2
+  %b3_out4wr3 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4wr2, i32 %b3_v8, 3
+  %b3_out4wr4 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4wr3, i32 %b3_v13, 4
+  %b3_out4wr5 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4wr4, i32 %b3_p7, 5
+  %b3_out4wr6 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4wr5, i32 %b3_v2, 6
+  %b3_out4wr7 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4wr6, i32 %b3_v5, 7
+  %b3_out4wr8 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4wr7, ptr %st.3_0, 8
+  %b3_out4wr9 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4wr8, ptr %mem.3_0, 9
+  %b3_out4wr10 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4wr9, i64 %b3_out4nz, 10
+  %b3_out4wr11 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4wr10, double poison, 11
+  ret { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %b3_out4wr11
+}
+
+define internal x86_regcallcc { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } @tcir_attn_slow(i32 %eax, i32 %ecx, i32 %edx, i32 %ebx, i32 %esp, i32 %ebp, i32 %esi, i32 %edi, ptr %st, ptr %mem, i32 %pc_in) "no_callee_saved_registers" "probe-stack"="inline-asm" noinline cold {
+entry:
+  %eax_sp = getelementptr inbounds i8, ptr %st, i64 0
+  store i32 %eax, ptr %eax_sp, align 4, !tbaa !2
+  %ecx_sp = getelementptr inbounds i8, ptr %st, i64 4
+  store i32 %ecx, ptr %ecx_sp, align 4, !tbaa !2
+  %edx_sp = getelementptr inbounds i8, ptr %st, i64 8
+  store i32 %edx, ptr %edx_sp, align 4, !tbaa !2
+  %ebx_sp = getelementptr inbounds i8, ptr %st, i64 12
+  store i32 %ebx, ptr %ebx_sp, align 4, !tbaa !2
+  %esi_sp = getelementptr inbounds i8, ptr %st, i64 16
+  store i32 %esi, ptr %esi_sp, align 4, !tbaa !2
+  %edi_sp = getelementptr inbounds i8, ptr %st, i64 20
+  store i32 %edi, ptr %edi_sp, align 4, !tbaa !2
+  %esp_sp = getelementptr inbounds i8, ptr %st, i64 24
+  store i32 %esp, ptr %esp_sp, align 4, !tbaa !2
+  %ebp_sp = getelementptr inbounds i8, ptr %st, i64 28
+  store i32 %ebp, ptr %ebp_sp, align 4, !tbaa !2
+  %w = call i64 @tcir_attention(ptr %st, i32 %pc_in)
+  %eax_lp = getelementptr inbounds i8, ptr %st, i64 0
+  %eax_o = load i32, ptr %eax_lp, align 4, !tbaa !2
+  %ecx_lp = getelementptr inbounds i8, ptr %st, i64 4
+  %ecx_o = load i32, ptr %ecx_lp, align 4, !tbaa !2
+  %edx_lp = getelementptr inbounds i8, ptr %st, i64 8
+  %edx_o = load i32, ptr %edx_lp, align 4, !tbaa !2
+  %ebx_lp = getelementptr inbounds i8, ptr %st, i64 12
+  %ebx_o = load i32, ptr %ebx_lp, align 4, !tbaa !2
+  %esi_lp = getelementptr inbounds i8, ptr %st, i64 16
+  %esi_o = load i32, ptr %esi_lp, align 4, !tbaa !2
+  %edi_lp = getelementptr inbounds i8, ptr %st, i64 20
+  %edi_o = load i32, ptr %edi_lp, align 4, !tbaa !2
+  %esp_lp = getelementptr inbounds i8, ptr %st, i64 24
+  %esp_o = load i32, ptr %esp_lp, align 4, !tbaa !2
+  %ebp_lp = getelementptr inbounds i8, ptr %st, i64 28
+  %ebp_o = load i32, ptr %ebp_lp, align 4, !tbaa !2
+  %or0 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } poison, i32 %eax_o, 0
+  %or1 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %or0, i32 %ecx_o, 1
+  %or2 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %or1, i32 %edx_o, 2
+  %or3 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %or2, i32 %ebx_o, 3
+  %or4 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %or3, i32 %esp_o, 4
+  %or5 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %or4, i32 %ebp_o, 5
+  %or6 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %or5, i32 %esi_o, 6
+  %or7 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %or6, i32 %edi_o, 7
+  %or8 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %or7, ptr %st, 8
+  %or9 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %or8, ptr %mem, 9
+  %or10 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %or9, i64 %w, 10
+  %or11 = insertvalue { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %or10, double poison, 11
+  ret { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } %or11
+}
+
+declare hidden x86_regcallcc { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } @tr_via(i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i32) "no_callee_saved_registers"
+declare i64 @tcir_attention(ptr, i32) cold
+!8 = !{!"depth", !0, i64 0}
+!9 = !{!8, !8, i64 0}
+!5 = !{!"branch_weights", i32 2000, i32 1}
+!28 = distinct !{!28}
+!4198832 = distinct !{!4198832, !28}
+!0 = !{!"jit tbaa"}
+!1 = !{!"state", !0, i64 0}
+!2 = !{!1, !1, i64 0}
+!3 = !{!"guest", !0, i64 0}
+!4 = !{!3, !3, i64 0}

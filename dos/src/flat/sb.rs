@@ -275,6 +275,16 @@ impl SoundBlaster {
         self.irq_status & 3 != 0
     }
 
+    /// Whether an IRQ edge is currently raised and waiting to be delivered to the CPU.
+    pub fn irq_raised(&self) -> bool {
+        self.irq_raised
+    }
+
+    /// Whether the Sound Blaster has an IRQ raised or an unpaused transfer/silence ready to pump.
+    pub fn work_ready(&self) -> bool {
+        self.irq_raised || self.silence.is_some() || (self.transfer.is_some() && !self.paused)
+    }
+
     /// Whether a block's interrupt is waiting to be delivered; taking it delivers it.
     pub fn take_irq(&mut self) -> bool {
         std::mem::take(&mut self.irq_raised)

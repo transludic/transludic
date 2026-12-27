@@ -42,7 +42,8 @@ fn put_str(ctx: &mut Context, buf: u32, size: u32, s: &str, wide: bool) -> u32 {
 }
 
 // Wine: dlls/kernelbase/process.c GetCurrentProcessId (the TEB's ClientId.UniqueProcess)
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): set once (a OnceLock).
+#[win32_derive::dllexport(nolock)]
 pub fn GetCurrentProcessId(_ctx: &mut Context) -> u32 {
     current_process_id()
 }

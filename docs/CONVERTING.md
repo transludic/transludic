@@ -24,7 +24,7 @@ Tested on Linux x86-64. macOS, and Windows through WSL2, should work with the sa
 |---|---|---|
 | git, Python | Python 3.11 or newer | your system's packages |
 | Rust | stable and nightly | <https://rustup.rs>, then `rustup toolchain install nightly` |
-| the nightly's standard library source and wasm target | | `rustup component add rust-src --toolchain nightly` and `rustup target add wasm32-unknown-unknown --toolchain nightly` |
+| the nightly's standard library source, LLVM tools and wasm target | | `rustup component add rust-src llvm-tools --toolchain nightly` and `rustup target add wasm32-unknown-unknown --toolchain nightly` |
 | wasm-bindgen-cli | **exactly** the `wasm-bindgen` version in `Cargo.lock` (0.2.130 at the time of writing) | `cargo install wasm-bindgen-cli --version 0.2.130 --locked` |
 | Node.js and npm | 22.12 or newer | <https://nodejs.org>; `npm ci` fetches the page's build tool (vite) |
 | Binaryen's `wasm-opt` | any recent; optional | your packages (`binaryen`); without it the wasm is larger and a little slower |

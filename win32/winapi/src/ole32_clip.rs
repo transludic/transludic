@@ -489,10 +489,10 @@ pub fn ole_get_clipboard(ctx: &mut Context, obj: u32) -> u32 {
     let snap = match latest {
         Some(s) => s,
         None => {
-            let s = match com::try_new_object(
+            let s = match com::try_new_object_ptr(
                 ctx,
                 DLL,
-                unsafe { &mut *std::ptr::addr_of_mut!(IDataObject::VTABLE) },
+                std::ptr::addr_of_mut!(IDataObject::VTABLE),
                 IDataObject::EXPORTS,
             ) {
                 Ok(s) => s,
@@ -725,10 +725,10 @@ fn new_format_enum(
     pos: u32,
     out: u32,
 ) -> u32 {
-    let e = match com::try_new_object(
+    let e = match com::try_new_object_ptr(
         ctx,
         DLL,
-        unsafe { &mut *std::ptr::addr_of_mut!(IEnumFORMATETC::VTABLE) },
+        std::ptr::addr_of_mut!(IEnumFORMATETC::VTABLE),
         IEnumFORMATETC::EXPORTS,
     ) {
         Ok(e) => e,

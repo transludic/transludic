@@ -45,7 +45,7 @@ fn device(ctx: &mut Context, d3d: u32, focus: u32, device_window: u32) -> u32 {
 /// A window in user32's table (`parent`: a WS_CHILD of it; 0: top level).
 fn table_window(hwnd: u32, parent: u32) {
     let style = if parent != 0 { 0x4000_0000 } else { 0 };
-    crate::user32::state().windows.borrow_mut().windows.insert(
+    crate::user32::lock().windows.windows.insert(
         hwnd,
         crate::user32::WndInfo {
             class: 0xc000,
@@ -67,6 +67,14 @@ fn table_window(hwnd: u32, parent: u32) {
     );
 }
 
+fn gdi_hidden() -> bool {
+    let st = crate::user32::lock();
+    st.window
+        .as_ref()
+        .unwrap()
+        .gdi_hidden_in(&st.devices_3d, &st.windows)
+}
+
 #[test]
 fn device_window_keeps_gdi_pixels_off() {
     in_own_process(
@@ -74,18 +82,17 @@ fn device_window_keeps_gdi_pixels_off() {
         || {
             let mut ctx = setup();
             let host = crate::user32::create_host_window("t", 16, 16);
-            let window = crate::user32::state().window.borrow().clone().unwrap();
-            assert!(!window.borrow().gdi_hidden());
+            assert!(!gdi_hidden());
             let d3d = Direct3DCreate9(&mut ctx, 32);
             let dev = device(&mut ctx, d3d, host.to_raw(), 0);
-            assert!(window.borrow().gdi_hidden());
+            assert!(gdi_hidden());
             assert_eq!(IDirect3DDevice9::Release(&mut ctx, dev), 0);
-            assert!(!window.borrow().gdi_hidden());
+            assert!(!gdi_hidden());
             // Release, then a second CreateDevice on the same window (a mode change, alt-tab).
             let dev = device(&mut ctx, d3d, host.to_raw(), 0);
-            assert!(window.borrow().gdi_hidden());
+            assert!(gdi_hidden());
             assert_eq!(IDirect3DDevice9::Release(&mut ctx, dev), 0);
-            assert!(!window.borrow().gdi_hidden());
+            assert!(!gdi_hidden());
         },
     );
 }
@@ -99,17 +106,16 @@ fn probe_device_release_keeps_gdi_off() {
         || {
             let mut ctx = setup();
             let host = crate::user32::create_host_window("t", 16, 16);
-            let window = crate::user32::state().window.borrow().clone().unwrap();
             let d3d = Direct3DCreate9(&mut ctx, 32);
             let a = device(&mut ctx, d3d, host.to_raw(), 0);
             let probe = device(&mut ctx, d3d, host.to_raw(), 0);
             assert_eq!(IDirect3DDevice9::Release(&mut ctx, probe), 0);
-            assert!(window.borrow().gdi_hidden());
+            assert!(gdi_hidden());
             let b = device(&mut ctx, d3d, host.to_raw(), 0);
             assert_eq!(IDirect3DDevice9::Release(&mut ctx, a), 0);
-            assert!(window.borrow().gdi_hidden());
+            assert!(gdi_hidden());
             assert_eq!(IDirect3DDevice9::Release(&mut ctx, b), 0);
-            assert!(!window.borrow().gdi_hidden());
+            assert!(!gdi_hidden());
         },
     );
 }
@@ -124,25 +130,24 @@ fn child_device_window_hides_gdi() {
         || {
             let mut ctx = setup();
             let host = crate::user32::create_host_window("t", 16, 16);
-            let window = crate::user32::state().window.borrow().clone().unwrap();
             table_window(0x10010, host.to_raw());
             table_window(0x10014, 0x10010);
             table_window(0x10018, 0);
             let d3d = Direct3DCreate9(&mut ctx, 32);
             for child in [0x10010, 0x10014] {
                 let dev = device(&mut ctx, d3d, host.to_raw(), child);
-                assert!(window.borrow().gdi_hidden(), "{child:#x}");
+                assert!(gdi_hidden(), "{child:#x}");
                 assert_eq!(IDirect3DDevice9::Release(&mut ctx, dev), 0);
-                assert!(!window.borrow().gdi_hidden());
+                assert!(!gdi_hidden());
             }
             for other in [0x10018, 0x1234] {
                 let dev = device(&mut ctx, d3d, host.to_raw(), other);
-                assert!(!window.borrow().gdi_hidden(), "{other:#x}");
+                assert!(!gdi_hidden(), "{other:#x}");
                 assert_eq!(IDirect3DDevice9::Release(&mut ctx, dev), 0);
             }
             // Without hDeviceWindow, the focus window is the device's.
             let dev = device(&mut ctx, d3d, 0x10014, 0);
-            assert!(window.borrow().gdi_hidden());
+            assert!(gdi_hidden());
             assert_eq!(IDirect3DDevice9::Release(&mut ctx, dev), 0);
         },
     );
@@ -158,12 +163,11 @@ fn device_never_presenting_leaves_gdi() {
         || {
             let mut ctx = setup();
             let host = crate::user32::create_host_window("t", 16, 16);
-            let window = crate::user32::state().window.borrow().clone().unwrap();
             let d3d = Direct3DCreate9(&mut ctx, 32);
             let dev = device(&mut ctx, d3d, host.to_raw(), 0);
             assert_eq!(IDirect3DDevice9::Release(&mut ctx, dev), 0);
-            assert!(!window.borrow().gdi_hidden());
-            assert!(crate::user32::state().devices_3d.borrow().is_empty());
+            assert!(!gdi_hidden());
+            assert!(crate::user32::lock().devices_3d.is_empty());
         },
     );
 }
@@ -177,20 +181,19 @@ fn reset_moves_the_device_window() {
         || {
             let mut ctx = setup();
             let host = crate::user32::create_host_window("t", 16, 16);
-            let window = crate::user32::state().window.borrow().clone().unwrap();
             table_window(0x10018, 0);
             let d3d = Direct3DCreate9(&mut ctx, 32);
             let dev = device(&mut ctx, d3d, host.to_raw(), 0);
-            assert!(window.borrow().gdi_hidden());
+            assert!(gdi_hidden());
             let mut pp: [u32; 14] = ctx.memory.read(A);
             pp[7] = 0x10018;
             ctx.memory.write(A, pp);
             assert_eq!(IDirect3DDevice9::Reset(&mut ctx, dev, A), S_OK);
-            assert!(!window.borrow().gdi_hidden());
+            assert!(!gdi_hidden());
             pp[7] = 0;
             ctx.memory.write(A, pp);
             assert_eq!(IDirect3DDevice9::Reset(&mut ctx, dev, A), S_OK);
-            assert!(window.borrow().gdi_hidden());
+            assert!(gdi_hidden());
             assert_eq!(IDirect3DDevice9::Release(&mut ctx, dev), 0);
         },
     );

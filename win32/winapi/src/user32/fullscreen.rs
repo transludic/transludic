@@ -29,8 +29,8 @@ pub fn window_rect(hwnd: u32) -> Option<RECT> {
     if let Some(r) = super::get_rect(HWND::from_raw(hwnd)) {
         return Some(r);
     }
-    let host = super::state().window.borrow().clone()?;
-    let w = host.borrow();
+    let st = super::lock();
+    let w = st.window.as_ref()?;
     if w.hwnd.to_raw() != hwnd {
         return None;
     }

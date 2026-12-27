@@ -814,11 +814,12 @@ mod surfaces {
                         [r, g, b, 0xff]
                     })
                     .collect();
-                let (surf, _) = surface_of(s).expect("surface");
-                let surf = surf.borrow();
-                let got = surf.to_rgba(&ctx.memory, &None).expect("to_rgba");
+                let (addr, _) = surface_of(s).expect("surface");
+                let dd = super::super::lock();
+                let surf = dd.surface(addr).expect("surface");
+                let got = surf.to_rgba(&ctx.memory, None).expect("to_rgba");
                 assert_eq!(&*got, &want[..], "{what}: to_rgba");
-                let Some(Frame::Rgba(px)) = surf.frame(&ctx.memory, &None) else {
+                let Some(Frame::Rgba(px)) = surf.frame(&ctx.memory, None) else {
                     panic!("{what}: no RGBA frame");
                 };
                 assert_eq!(&*px, &want[..], "{what}: frame");
@@ -870,12 +871,13 @@ mod surfaces {
                             [r, g, b, 0xff]
                         })
                         .collect();
-                    let (surf, _) = surface_of(s).expect("surface");
-                    let surf = surf.borrow();
-                    let got = surf.to_rgba(&ctx.memory, &surf.palette).expect("to_rgba");
+                    let (addr, _) = surface_of(s).expect("surface");
+                    let dd = super::super::lock();
+                    let surf = dd.surface(addr).expect("surface");
+                    let pal_ref = surf.palette.and_then(|p| dd.palettes.get(&p));
+                    let got = surf.to_rgba(&ctx.memory, pal_ref).expect("to_rgba");
                     assert_eq!(&*got, &want[..], "{size:?}: to_rgba");
-                    let Some(Frame::Indexed(px, colors)) = surf.frame(&ctx.memory, &surf.palette)
-                    else {
+                    let Some(Frame::Indexed(px, colors)) = surf.frame(&ctx.memory, pal_ref) else {
                         panic!("{size:?}: no indexed frame");
                     };
                     let indices: Vec<u8> = (0..n).map(|i| pick(i).0).collect();
@@ -923,12 +925,13 @@ mod surfaces {
                         })
                         .collect();
                     let want = f.rgba(&packed);
-                    let (surf, _) = surface_of(s).expect("surface");
-                    let surf = surf.borrow();
-                    let got = surf.to_rgba(&ctx.memory, &None).expect("to_rgba");
+                    let (addr, _) = surface_of(s).expect("surface");
+                    let dd = super::super::lock();
+                    let surf = dd.surface(addr).expect("surface");
+                    let got = surf.to_rgba(&ctx.memory, None).expect("to_rgba");
                     assert_eq!(&*got, &want[..], "{f:?}: to_rgba");
                     let _ = take_scratch();
-                    let Some(Frame::Rgba(px)) = surf.frame(&ctx.memory, &None) else {
+                    let Some(Frame::Rgba(px)) = surf.frame(&ctx.memory, None) else {
                         panic!("{f:?}: no RGBA frame");
                     };
                     assert_eq!(&*px, &want[..], "{f:?}: frame");

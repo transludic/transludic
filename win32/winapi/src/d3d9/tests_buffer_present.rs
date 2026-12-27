@@ -2,6 +2,19 @@
 // dlls/d3d8/tests/visual.c (p8_texture_test)
 use super::*;
 
+/// The functions under test, which take the locked state, each with its own lock.
+fn note_locked(this: u32, offset: u32, size: u32, flags: u32) {
+    note_locked_locked(&mut lock(), this, offset, size, flags);
+}
+
+fn chain_back_buffer(chain: u32, index: u32) -> Option<u32> {
+    chain_back_buffer_locked(&lock(), chain, index)
+}
+
+fn lock_bits(ctx: &mut Context, surface: u32, rect: u32, flags: u32) -> Result<(u32, u32), u32> {
+    lock_bits_locked(ctx, &mut lock(), surface, rect, flags)
+}
+
 #[test]
 fn note_locked_records_only_locked_range_across_pools_and_flags() {
     const D3DLOCK_READONLY: u32 = 0x0010;

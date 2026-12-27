@@ -1,12 +1,9 @@
 //! x87cw's rules beyond the callee's own instructions (deusex-web issue 2753): a call to a
 //! system call (builtin, by its hint), a block that falls through into another function, and
-//! a flat DOS program's loop, whose head serves the program's interrupt handlers. Each changes
-//! whether the caller refreshes `x87p` after the call (func.rs X87P_REFRESH).
+//! a flat DOS program's loop, whose head serves the program's interrupt handlers.
 
-use super::tests_x87cw::{
-    FLD1, FLDCW, FMUL, FSTP, GENERIC, REFRESH, RET, caller_of, keeps, rel, text,
-};
-use super::tests_x87p::{all, state};
+use super::tests::state;
+use super::tests_x87cw::{FLD1, FLDCW, FMUL, FSTP, RET, caller_of, keeps, rel};
 use crate::{BlockType, State};
 
 /// call dword [0x2000]: a system call once hinted.
@@ -29,22 +26,8 @@ fn hinted(mut s: State, at: u32, hint: &str) -> State {
     s
 }
 
-/// A refresh after the call (`let ret = ` or the builtin's) and before the first multiply
-/// after it, and no generic declaration.
-fn refreshed_after(t: &str, call: &str, what: &str) {
-    let at = t
-        .find(call)
-        .unwrap_or_else(|| panic!("{what}: no call:\n{t}"));
-    let mul = at + t[at..].find("x87_mul").expect("a multiply after the call");
-    assert!(
-        all(t, REFRESH).into_iter().any(|r| r > at && r < mul),
-        "{what}: no refresh after the call:\n{t}"
-    );
-    assert!(!t.contains(GENERIC), "{what}:\n{t}");
-}
-
 #[test]
-fn a_builtin_that_may_change_the_control_word_is_refreshed_after() {
+fn a_builtin_that_may_change_the_control_word_is_not_kept() {
     // The callee at 0x1100: call [0x2000] hinted as `hint`; ret.
     for (hint, kept) in [
         ("msvcrt::_controlfp", false),
@@ -58,20 +41,11 @@ fn a_builtin_that_may_change_the_control_word_is_refreshed_after() {
         let k = keeps(&s);
         assert_eq!(k.contains(&0x1100), kept, "{hint}: {k:x?}");
         assert_eq!(k.contains(&0x1000), kept, "{hint}: caller: {k:x?}");
-        for regs in [false, true] {
-            let t = text(&s, regs);
-            if kept {
-                assert!(!t.contains(REFRESH), "{hint} regs {regs}:\n{t}");
-                assert!(t.contains(GENERIC), "{hint} regs {regs}:\n{t}");
-            } else {
-                refreshed_after(&t, "let ret = ", &format!("{hint} regs {regs}"));
-            }
-        }
     }
 }
 
 #[test]
-fn a_call_to_a_builtin_thunk_is_refreshed_after_unless_it_keeps_it() {
+fn a_call_to_a_builtin_thunk_is_not_kept_unless_it_keeps_it() {
     // The callee at 0x1100: call 0x1200; ret, 0x1200 being the thunk `jmp [0x2000]`, hinted
     // as `hint` (func.rs resolve_call: CallTarget::Builtin).
     let call = rel(0xe8, 0x1100, 0x1200);
@@ -85,31 +59,6 @@ fn a_call_to_a_builtin_thunk_is_refreshed_after_unless_it_keeps_it() {
         let k = keeps(&s);
         assert_eq!(k.contains(&0x1100), kept, "{hint}: {k:x?}");
         assert_eq!(k.contains(&0x1000), kept, "{hint}: caller: {k:x?}");
-    }
-}
-
-#[test]
-fn controlfp_then_arithmetic_rounds_by_the_new_control_word() {
-    // fld1; fmul; fmul; call [0x2000] (_controlfp(PC24), say); fmul; fmul; fstp; ret: the
-    // function's own multiplies after the call see the control word it set.
-    let head = [&FLD1[..], &FMUL, &FMUL, &CALL_MEM].concat();
-    let tail = [&FMUL[..], &FMUL, &FSTP, &RET].concat();
-    for (hint, kept) in [("msvcrt::_controlfp", false), ("msvcrt::memset", true)] {
-        let s = hinted(
-            state(false, &[(0x1000, &head), (0x100c, &tail)]),
-            0x1006,
-            hint,
-        );
-        for regs in [false, true] {
-            let t = text(&s, regs);
-            let what = format!("{hint} regs {regs}");
-            if kept {
-                assert!(!t.contains(REFRESH), "{what}:\n{t}");
-                assert!(t.contains(GENERIC), "{what}:\n{t}");
-            } else {
-                refreshed_after(&t, "ctx.call_builtin(", &what);
-            }
-        }
     }
 }
 
@@ -163,14 +112,6 @@ fn a_flat_dos_loop_serves_interrupts_so_doesnt_keep_it() {
         let k = keeps(&s);
         assert_eq!(k.contains(&0x1100), !dos, "dos {dos}: {k:x?}");
         assert_eq!(k.contains(&0x1000), !dos, "dos {dos}: caller: {k:x?}");
-        for regs in [false, true] {
-            let t = text(&s, regs);
-            if dos {
-                refreshed_after(&t, "let ret = ", &format!("dos regs {regs}"));
-            } else {
-                assert!(!t.contains(REFRESH), "regs {regs}:\n{t}");
-            }
-        }
     }
 }
 

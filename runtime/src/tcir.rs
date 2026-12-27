@@ -16,8 +16,8 @@ use crate::{Context, FuncFn, machine::CPU};
 /// elsewhere: EXIT_RET, and the Context unwinding.
 /// EXIT_KEPT: EXIT_RET for the runtime (what it adds is for a compiled caller).
 use crate::exit_kind::{
-    EXIT_ENTRY, EXIT_GAP, EXIT_GUARD, EXIT_JUMP, EXIT_KEPT, EXIT_NEXT, EXIT_RET, EXIT_TRAP,
-    EXIT_UNWIND,
+    EXIT_ENTRY, EXIT_GAP, EXIT_GUARD, EXIT_JUMP, EXIT_KEPT, EXIT_NEXT, EXIT_RET, EXIT_TERMINATE,
+    EXIT_TRAP, EXIT_UNWIND,
 };
 
 // The IR's state struct: eax..ebp at 0 (Regs), the flags word at 52 (ir::S_FLAGS).
@@ -140,6 +140,7 @@ pub unsafe extern "C-unwind" fn tcir_call_skipped(
     skipped: u32,
     callee: unsafe extern "C-unwind" fn(*mut u8, u32) -> u32,
 ) -> u32 {
+    let ctx = unsafe { ctx_of(st) };
     if skipped == 0 {
         return unsafe { callee(st, entry) };
     }
@@ -150,7 +151,6 @@ pub unsafe extern "C-unwind" fn tcir_call_skipped(
             unsafe { ctx_of(self.0) }.depth = self.1;
         }
     }
-    let ctx = unsafe { ctx_of(st) };
     let _restore = Restore(st, ctx.depth);
     ctx.depth += skipped;
     unsafe { callee(st, entry) }
@@ -224,14 +224,22 @@ pub fn enter(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     run(ctx, entry, func, t)
 }
 
-/// `enter` for a function whose own entry keeps the caller's flags too, as the CPU does: one that
-/// reads them or hands them on (tc callflags.rs), and every one of a flat DOS program (tc's
-/// WindowsModule::flat_dos), whose calls pass flags both ways. The direction flag is clear there.
+/// `enter` for a function whose own entry keeps the caller's arithmetic flags too, as the CPU
+/// does: one that reads them or hands them on (tc callflags.rs). The direction flag is clear
+/// there, as Windows' calling convention requires.
 #[inline(always)]
 pub fn enter_with_flags(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     if entry == func {
         ctx.cpu.flags.remove(crate::Flags::DF);
     }
+    run(ctx, entry, func, t)
+}
+
+/// `enter` for a flat DOS function (tc's `WindowsModule::flat_dos`): keeps all of the caller's
+/// flags, including `DF`, at both the function's own entry and middle entries (matching hardware
+/// x86, where DOS assembly routines pass `DF = 1` across calls and returns).
+#[inline(always)]
+pub fn enter_dos(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
     run(ctx, entry, func, t)
 }
 
@@ -251,10 +259,11 @@ fn run(ctx: &mut Context, entry: u32, func: u32, t: TFn) -> u32 {
 /// Shared Rust entry for register-form IR bodies (`IrBodies`): checks call depth, clears flags
 /// per the entry's rule (`IR_FLAGS_*`), invokes the shared LLVM adapter `tcir_enter(st, mem,
 /// entry, body)`, and handles non-RET exits. Replaces per-function `f_X` wrappers on x86-64.
+///
+/// # Safety
+/// `body` and `enter` must be a matching pair from a `CodeMap` built by `tc`.
 #[inline(never)]
-// `body` is a compiled IR body function pointer from `IrBodies`, matching `pub fn enter`.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
-pub fn enter_body(
+pub unsafe fn enter_body(
     ctx: &mut Context,
     entry: u32,
     body: *const u8,
@@ -275,7 +284,21 @@ pub fn enter_body(
     } else {
         0
     };
-    ctx.depth += 1;
+    #[cfg(not(target_family = "wasm"))]
+    struct EnterGuard(*mut u32, u32);
+    #[cfg(not(target_family = "wasm"))]
+    impl Drop for EnterGuard {
+        #[inline(always)]
+        fn drop(&mut self) {
+            unsafe {
+                *self.0 = self.1;
+            }
+        }
+    }
+    let saved_depth = ctx.depth;
+    ctx.depth = saved_depth + 1;
+    #[cfg(not(target_family = "wasm"))]
+    let _guard = EnterGuard(&raw mut ctx.depth, saved_depth);
     let mem = ctx.memory.base_ptr();
     let st = cpu_ptr(ctx);
     let r = unsafe { enter(st, mem, entry, body) };
@@ -289,7 +312,10 @@ pub fn enter_body(
     } else {
         finish(ctx, entry, r)
     };
-    ctx.depth -= 1;
+    #[cfg(target_family = "wasm")]
+    {
+        ctx.depth = saved_depth;
+    }
     ret
 }
 
@@ -302,7 +328,6 @@ fn translated_exit_kinds() {
     // `call_leaf` reads the process-wide bound on nested calls (interrupt::max_depth), which
     // an interpreter test holds at 0 from its interrupt request until it is served: a leaf
     // called then is refused and its wrapper returns the entry. Take turns with those tests.
-    #[cfg(feature = "interp")]
     let _serial = crate::interp::tests::serial();
     const PC: u32 = 0xfedc_ba98;
     unsafe extern "C-unwind" fn body(st: *mut u8, _: *mut u8, _: u32) -> u64 {
@@ -326,7 +351,7 @@ fn translated_exit_kinds() {
     for (entry, flags) in [(0x1000, Flags::empty()), (0x1010, Flags::DF | Flags::CF)] {
         for (kind, name) in exit_kind::ALL {
             let next = match kind {
-                EXIT_RET | EXIT_UNWIND | EXIT_KEPT => Some(PC),
+                EXIT_RET | EXIT_UNWIND | EXIT_KEPT | EXIT_TERMINATE => Some(PC),
                 EXIT_NEXT | EXIT_JUMP => Some(PC + 4),
                 EXIT_GAP | EXIT_GUARD => continue,
                 _ => None,
@@ -350,7 +375,12 @@ fn translated_exit_kinds() {
             };
             assert_eq!(enter(&mut ctx, entry, 0x1000, body), next, "{name}");
             assert_eq!(ctx.cpu.flags, flags, "{name}");
-            assert_eq!(ctx.unwinding, kind == EXIT_UNWIND, "{name}");
+            assert_eq!(
+                ctx.unwinding,
+                kind == EXIT_UNWIND || kind == EXIT_TERMINATE,
+                "{name}"
+            );
+            ctx.terminating = false;
             assert_eq!(ctx.depth, 7, "{name}");
         }
     }
@@ -389,7 +419,7 @@ fn translated_exit_kinds() {
         ctx.cpu.flags = Flags::DF | Flags::CF;
         ctx.cpu.regs.eax = EXIT_RET;
         assert_eq!(
-            enter_body(&mut ctx, 0x1000, sentinel, mode, shared_body),
+            unsafe { enter_body(&mut ctx, 0x1000, sentinel, mode, shared_body) },
             PC
         );
         assert_eq!(ctx.cpu.flags, want_flags);
@@ -401,13 +431,15 @@ fn translated_exit_kinds() {
     ctx.cpu.flags = Flags::DF | Flags::CF;
     ctx.cpu.regs.ebx = 0;
     assert_eq!(
-        enter_body(
-            &mut ctx,
-            0x2000,
-            sentinel,
-            crate::codemap::IR_FLAGS_CLEAR,
-            shared_body
-        ),
+        unsafe {
+            enter_body(
+                &mut ctx,
+                0x2000,
+                sentinel,
+                crate::codemap::IR_FLAGS_CLEAR,
+                shared_body,
+            )
+        },
         0x2000
     );
     assert_eq!(ctx.cpu.flags, Flags::DF | Flags::CF);
@@ -439,10 +471,39 @@ fn finish(ctx: &mut Context, func: u32, r: u64) -> u32 {
             ctx.unwinding = true;
             pc
         }
+        // Thread termination (ATTN_TERMINATE): unwind all the way out to the trampoline.
+        EXIT_TERMINATE => {
+            ctx.unwinding = true;
+            ctx.terminating = true;
+            pc
+        }
         // A jump out of the function (a tail call, an indirect jmp), or on past a call whose
         // return address is no block of it: on there, as Rust mode's `goto` does. (Calls are
         // made by the compiled code itself: never EXIT_CALL.)
-        EXIT_JUMP | EXIT_NEXT => ctx.dispatch(pc),
+        // If inside an attention callback and the jump landed at or above the callback's
+        // trampoline (e.g. a compiled helper called longjmp), unwind to the trampoline instead
+        // of dispatching the outer program nested inside the callback.
+        EXIT_JUMP | EXIT_NEXT => {
+            if ctx.escaped_attention(pc) {
+                ctx.unwinding = true;
+                return pc;
+            }
+            // H300: stop cleanly on callback markers instead of panicking in return_from_x86.
+            if ctx.is_return_from_x86(pc) {
+                return pc;
+            }
+            // H297 + H300 + H387: bound nested portable EXIT_JUMP chains directly by the native
+            // host stack floor (or `depth >= max_depth()` on wasm32), while always running
+            // builtins in place (machine.rs:795).
+            if ctx.host_stack_low() {
+                if let Some(b) = ctx.lookup_builtin(pc) {
+                    return ctx.run_builtin(b, pc);
+                }
+                ctx.unwinding = true;
+                return pc;
+            }
+            ctx.dispatch(pc)
+        }
         // Entered at a pc that is no entry of the function: whoever handed it over is wrong (the
         // code map lists only entries, tc checks each constant pc). Dispatching the pc again
         // could only come back here.
@@ -636,6 +697,67 @@ pub unsafe extern "C-unwind" fn tcir_fpu_image(st: *mut u8, op: u32, addr: u32) 
     ctx.cpu.fpu.to_plain();
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[cold]
+#[inline(never)]
+fn finish_callback_jump(
+    ctx: &mut Context,
+    saved_depth: u32,
+    saved_floor: u64,
+    payload: Box<dyn std::any::Any + Send>,
+) -> u64 {
+    match payload.downcast::<crate::CallbackJump>() {
+        Ok(mut jump) => {
+            jump.caught = true;
+            let target = jump.target;
+            ctx.depth = saved_depth;
+            ctx.host_stack_floor = saved_floor;
+            ctx.unwinding = false;
+            ctx.jumped = false;
+            ctx.jump_frame = 0;
+            ctx.redirect = 0;
+            crate::exit_kind::pack(EXIT_JUMP, target)
+        }
+        Err(other) => std::panic::resume_unwind(other),
+    }
+}
+
+/// Execute a runtime call (`tcir_call`, `tcir_builtin`, `tcir_jump`, `tcir_leave`,
+/// `tcir_attention`, `tcir_divide_error`) while armed to catch a `CallbackJump` unwind from a
+/// nested guest callback. On wasm32 (where panic=abort), runs `f` directly without
+/// `catch_unwind`. `callback_unwind_depth` is raised strictly for the duration of this
+/// `catch_unwind` frame so helpers without a catcher (e.g. `tcir_dos`, `tcir_dispatch`,
+/// `tcir_finish`) never see a nonzero depth.
+#[inline(always)]
+fn catch_callback_jump(ctx: &mut Context, f: impl FnOnce(&mut Context) -> u64) -> u64 {
+    #[cfg(target_family = "wasm")]
+    {
+        f(ctx)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        struct DepthGuard(*mut u32);
+        impl Drop for DepthGuard {
+            #[inline(always)]
+            fn drop(&mut self) {
+                unsafe { *self.0 -= 1 };
+            }
+        }
+        let saved_depth = ctx.depth;
+        let saved_floor = ctx.host_stack_floor;
+        ctx.callback_unwind_depth += 1;
+        let _guard = DepthGuard(&raw mut ctx.callback_unwind_depth);
+        let ctx_ptr = ctx as *mut Context;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(unsafe { &mut *ctx_ptr })))
+        {
+            Ok(word) => word,
+            Err(payload) => {
+                finish_callback_jump(unsafe { &mut *ctx_ptr }, saved_depth, saved_floor, payload)
+            }
+        }
+    }
+}
+
 /// A divide error in compiled code (jit ir::Op::DivError), the state written back: Rust mode's
 /// delivery (tc func.rs func_divide_error), Context::divide_error for the div/idiv at `at`.
 /// The address to go on at: `next`, the handler having resumed after the instruction or, with
@@ -656,7 +778,17 @@ pub unsafe extern "C-unwind" fn tcir_divide_error(
     let ctx = unsafe { ctx_of(st) };
     let r = &ctx.cpu.regs;
     let x = (r.get_ax(), r.get_dx_ax(), r.get_edx_eax());
-    match ctx.divide_error(at, next, y == 0) {
+    let mut handled: Option<u32> = None;
+    let w = catch_callback_jump(ctx, |ctx| {
+        handled = ctx.divide_error(at, next, y == 0);
+        0
+    });
+    if w != 0 {
+        ctx.unwinding = true;
+        ctx.jumped = true;
+        return crate::exit_kind::unpack(w).1;
+    }
+    match handled {
         Some(to) => to,
         None => {
             let size = op & 0xff;
@@ -667,9 +799,7 @@ pub unsafe extern "C-unwind" fn tcir_divide_error(
     }
 }
 
-/// Where the code goes on after `tcir_trap`'s instruction (interp/step.rs `step_at`). Without
-/// the interpreter, always `Ret` (interp_off.rs).
-#[cfg_attr(not(feature = "interp"), allow(dead_code))]
+/// Where the code goes on after `tcir_trap`'s instruction (interp/step.rs `step_at`).
 pub(crate) enum TrapGo {
     /// Not run: the compiled code leaves with EXIT_GAP there, for a translation gap to run it.
     Gap,
@@ -704,6 +834,25 @@ pub unsafe extern "C-unwind" fn tcir_trap(st: *mut u8, at: u32) -> u64 {
         TrapGo::Ret(t) => (EXIT_RET, t),
     };
     crate::exit_kind::pack(kind, pc)
+}
+
+/// Trap reached when a pointer/table call whose caller reads returned flags returns from a
+/// callee that did not stamp `Context::ret_flags_esp` with the caller's post-call `esp` (e.g.
+/// a table overwritten at runtime with an unmarked callee, or an unmarked callee that called a
+/// marked helper at a deeper stack frame).
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
+#[cold]
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_ret_flags_trap(st: *mut u8, call_at: u32, esp: u32) {
+    let ctx = unsafe { ctx_of(st) };
+    let got = ctx.ret_flags_esp;
+    crate::note_failure("ret-flags", call_at);
+    panic!(
+        "tc IR: pointer call at {call_at:#x} read returned flags from an unmarked callee \
+         (ret_flags_esp={got:#x}, expected esp={esp:#x})"
+    );
 }
 
 /// xchg with memory under TC_ATOMICS: an atomic swap of guest memory's `size` (1, 2 or 4)
@@ -776,7 +925,15 @@ pub unsafe fn cached_leaf(st: *mut u8, pc: u32, f: FuncFn) -> u32 {
 /// `st` is the `st` a compiled function was entered with.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_dispatch(st: *mut u8, target: u32) -> u32 {
-    unsafe { ctx_of(st) }.dispatch(target)
+    let ctx = unsafe { ctx_of(st) };
+    if ctx.host_stack_low() {
+        if let Some(b) = ctx.lookup_builtin(target) {
+            return ctx.run_builtin(b, target);
+        }
+        ctx.unwinding = true;
+        return target;
+    }
+    ctx.dispatch(target)
 }
 
 // For bodies that call each other with the registers in host registers (theseus-jit
@@ -784,8 +941,29 @@ pub unsafe extern "C-unwind" fn tcir_dispatch(st: *mut u8, target: u32) -> u32 {
 // returned there. EXIT_JUMP: the program jumped there out of every activation on the way.
 
 fn left(ctx: &mut Context, pc: u32) -> u64 {
+    if ctx.terminating {
+        ctx.unwinding = false;
+        return crate::exit_kind::pack(EXIT_TERMINATE, pc);
+    }
     let jump = std::mem::take(&mut ctx.unwinding);
     crate::exit_kind::pack(if jump { EXIT_JUMP } else { EXIT_RET }, pc)
+}
+
+/// Entry hook check for a `TC_HOOK` function (`entry_hook`). Returns `0` when the hook
+/// returned `None` (run the translated body); otherwise returns `word | (1u64 << 63)` where
+/// `word` is the packed `(kind << 32) | pc` exit from `left(ctx, pc)` (or `EXIT_JUMP | target`
+/// when a `CallbackJump` panicked out of the hook). Bit 63 distinguishes `Some(0)` from `None`.
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_entry_hook(st: *mut u8, addr: u32) -> u64 {
+    let ctx = unsafe { ctx_of(st) };
+    let word = catch_callback_jump(ctx, |ctx| match crate::entry_hook(ctx, addr) {
+        None => 0,
+        Some(pc) => left(ctx, pc) | (1u64 << 63),
+    });
+    if word == 0 { 0 } else { word | (1u64 << 63) }
 }
 
 /// After a C entry gave `pc` and that isn't the return address, or a divide error's handler went
@@ -798,6 +976,21 @@ pub unsafe extern "C-unwind" fn tcir_left(st: *mut u8, pc: u32) -> u64 {
     left(unsafe { ctx_of(st) }, pc)
 }
 
+/// Serve pending per-thread attention bits (`Context::attention` at `exit_kind::ATTN_OFF`) in
+/// place at compiled loop headers and call-graph cycle cuts without unwinding compiled frames.
+/// Returns `0` when served in place (caller reloads state and continues at `pc`), or a packed
+/// `(kind << 32) | target_pc` word (`EXIT_JUMP`, `EXIT_UNWIND`, or `EXIT_TERMINATE`) when
+/// control leaves.
+///
+/// # Safety
+/// `st` is the `st` a compiled function was entered with.
+#[cold]
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_attention(st: *mut u8, pc: u32) -> u64 {
+    let ctx = unsafe { ctx_of(st) };
+    catch_callback_jump(ctx, |ctx| crate::interrupt::serve_attention(ctx, pc))
+}
+
 /// The call of `target`, its return address pushed: where a pointer goes, or a Windows
 /// function. Where the program went on after it, as a body says it.
 ///
@@ -806,7 +999,32 @@ pub unsafe extern "C-unwind" fn tcir_left(st: *mut u8, pc: u32) -> u64 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_call(st: *mut u8, target: u32) -> u64 {
     let ctx = unsafe { ctx_of(st) };
-    let pc = ctx.dispatch(target);
+    catch_callback_jump(ctx, |ctx| {
+        if ctx.host_stack_low() {
+            if let Some(b) = ctx.lookup_builtin(target) {
+                let pc = ctx.run_builtin(b, target);
+                return left(ctx, pc);
+            }
+            return crate::exit_kind::pack(EXIT_JUMP, target);
+        }
+        if ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            let word = crate::interrupt::serve_attention(ctx, target);
+            if word != 0 {
+                return word;
+            }
+        }
+        let pc = ctx.dispatch(target);
+        left(ctx, pc)
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn tcir_builtin_attention(ctx: &mut Context, pc: u32) -> u64 {
+    let word = crate::interrupt::serve_attention(ctx, pc);
+    if word != 0 {
+        return word;
+    }
     left(ctx, pc)
 }
 
@@ -820,19 +1038,99 @@ pub unsafe extern "C-unwind" fn tcir_call(st: *mut u8, target: u32) -> u64 {
 pub unsafe extern "C-unwind" fn tcir_builtin(st: *mut u8, func: *const u8) -> u64 {
     let ctx = unsafe { ctx_of(st) };
     let func = unsafe { std::mem::transmute::<*const u8, crate::ContFn>(func) };
-    let pc = ctx.run_builtin(func);
-    left(ctx, pc)
+    catch_callback_jump(ctx, |ctx| {
+        let pc = ctx.run_builtin(func, 0);
+        if !ctx.unwinding
+            && !ctx.terminating
+            && pc != 0
+            && ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0
+        {
+            return tcir_builtin_attention(ctx, pc);
+        }
+        left(ctx, pc)
+    })
 }
 
 /// The jump to `target`, which has no body the compiled code knows.
+///
+/// Rejects the host-callback stop marker (`RETURN_FROM_X86_ADDR32` / `Context::return_from_x86`,
+/// H294) as a clean `EXIT_RET | target` so callbacks ending in `pop ecx; add esp, n; jmp ecx`
+/// return to the host instead of panicking. Nested dispatches are bounded directly by the native
+/// host stack floor (`ctx.host_stack_low()`, H387; `depth >= max_depth()` on wasm32); once at the
+/// floor, builtins still run in place at any depth (H297) and other targets return
+/// `EXIT_JUMP | target` out of the body so the trampoline resumes on a fresh host stack.
 ///
 /// # Safety
 /// As for `tcir_left`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_jump(st: *mut u8, target: u32) -> u64 {
     let ctx = unsafe { ctx_of(st) };
-    let pc = ctx.dispatch(target);
-    left(ctx, pc)
+    catch_callback_jump(ctx, |ctx| {
+        if ctx.escaped_attention(target) {
+            return crate::exit_kind::pack(EXIT_JUMP, target);
+        }
+        if ctx.is_return_from_x86(target) {
+            return crate::exit_kind::pack(EXIT_RET, target);
+        }
+        if ctx.host_stack_low() {
+            // H297: a builtin must never be handed to the trampoline (machine.rs:795); run it
+            // in place at any depth.
+            if let Some(b) = ctx.lookup_builtin(target) {
+                let pc = ctx.run_builtin(b, target);
+                return left(ctx, pc);
+            }
+            return crate::exit_kind::pack(EXIT_JUMP, target);
+        }
+        if ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            let word = crate::interrupt::serve_attention(ctx, target);
+            if word != 0 {
+                return word;
+            }
+        }
+        let pc = ctx.dispatch(target);
+        left(ctx, pc)
+    })
+}
+
+/// Dispatch an intra-frame `ret` target (`esp <= entry_esp`, `target != entry_ret`) while the
+/// current frame's `[entry_esp]` is still live on the guest stack.
+///
+/// Only dispatches when `target` is a dispatchable guest target (a translated entry, builtin,
+/// copied code, or executable interpreter address), does not escape an active attention callback,
+/// and the host stack pointer is above `host_stack_floor` (H387; builtins still run in place at
+/// any depth, H297). Otherwise returns `EXIT_RET | target` so host callback sentinels, test stop
+/// addresses, and deep threaded chains leave the current frame cleanly instead of panicking or
+/// overflowing the host stack.
+///
+/// # Safety
+/// As for `tcir_left`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn tcir_ret_dispatch(st: *mut u8, target: u32) -> u64 {
+    let ctx = unsafe { ctx_of(st) };
+    catch_callback_jump(ctx, |ctx| {
+        if ctx.escaped_attention(target) {
+            return crate::exit_kind::pack(EXIT_JUMP, target);
+        }
+        if !ctx.can_dispatch(target) {
+            return crate::exit_kind::pack(EXIT_RET, target);
+        }
+        if ctx.host_stack_low() {
+            // H297: run builtins in place at any depth instead of handing them to the trampoline.
+            if let Some(b) = ctx.lookup_builtin(target) {
+                let pc = ctx.run_builtin(b, target);
+                return left(ctx, pc);
+            }
+            return crate::exit_kind::pack(EXIT_RET, target);
+        }
+        if ctx.attention.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            let word = crate::interrupt::serve_attention(ctx, target);
+            if word != 0 {
+                return word;
+            }
+        }
+        let pc = ctx.dispatch(target);
+        left(ctx, pc)
+    })
 }
 
 /// Out of a body at `pc` with a `kind` that is the runtime's to deal with: EXIT_TRAP, EXIT_GAP,
@@ -843,16 +1141,18 @@ pub unsafe extern "C-unwind" fn tcir_jump(st: *mut u8, target: u32) -> u64 {
 #[cold]
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn tcir_leave(st: *mut u8, pc: u32, kind: u32) -> u64 {
-    let word = match kind {
-        EXIT_TRAP => unsafe { tcir_trap(st, pc) },
-        _ => crate::exit_kind::pack(kind, pc),
-    };
-    if crate::exit_kind::unpack(word).0 == EXIT_JUMP {
-        return word;
-    }
     let ctx = unsafe { ctx_of(st) };
-    let pc = finish(ctx, pc, word);
-    left(ctx, pc)
+    catch_callback_jump(ctx, |ctx| {
+        let word = match kind {
+            EXIT_TRAP => unsafe { tcir_trap(st, pc) },
+            _ => crate::exit_kind::pack(kind, pc),
+        };
+        if crate::exit_kind::unpack(word).0 == EXIT_JUMP {
+            return word;
+        }
+        let pc = finish(ctx, pc, word);
+        left(ctx, pc)
+    })
 }
 
 // irops: lock-prefixed read-modify-write (ticket 2421).
@@ -983,4 +1283,250 @@ fn directed_rounding_matches_control_word_arithmetic() {
             }
         }
     }
+}
+
+#[test]
+fn compiled_longjmp_out_of_attention_callback_unwinds_trampoline() {
+    use crate::codemap::CodeMap;
+    use crate::exit_kind::{EXIT_JUMP, pack};
+    use crate::interrupt::{ATTN_TIMER, serve_attention_with};
+    use crate::{Cont, RETURN_FROM_X86_ADDR32};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const CB_ABOVE: u32 = 0x401000;
+    const CB_SAME_ESP: u32 = 0x401100;
+    const CB_INNER_TAIL: u32 = 0x401200;
+    const INNER_CALLEE: u32 = 0x401300;
+    const TARGET_PC: u32 = 0x402000;
+
+    static NESTED_DISPATCHES: AtomicU32 = AtomicU32::new(0);
+    static INNER_CALLS: AtomicU32 = AtomicU32::new(0);
+    NESTED_DISPATCHES.store(0, Ordering::Relaxed);
+    INNER_CALLS.store(0, Ordering::Relaxed);
+
+    fn longjmp_above(ctx: &mut Context) -> Cont {
+        let _ = ctx.pop32();
+        ctx.cpu.regs.esp = 0x2020; // frame above the interrupted esp (0x2000)
+        ctx.cpu.regs.eax = 0x1234;
+        ctx.redirect = TARGET_PC;
+        Cont(Context::return_from_x86, 0)
+    }
+
+    fn longjmp_same_esp(ctx: &mut Context) -> Cont {
+        let _ = ctx.pop32();
+        ctx.cpu.regs.esp = 0x2000; // exact esp of the interrupted frame
+        ctx.cpu.regs.eax = 0x5678;
+        ctx.redirect = TARGET_PC;
+        Cont(Context::return_from_x86, 0)
+    }
+
+    unsafe extern "C-unwind" fn cb_body_above(st: *mut u8, _: *mut u8, _: u32) -> u64 {
+        let ctx = unsafe { ctx_of(st) };
+        ctx.push32(CB_ABOVE + 5);
+        unsafe { tcir_builtin(st, longjmp_above as crate::ContFn as *const u8) }
+    }
+
+    unsafe extern "C-unwind" fn cb_body_same_esp(st: *mut u8, _: *mut u8, _: u32) -> u64 {
+        let ctx = unsafe { ctx_of(st) };
+        ctx.push32(CB_SAME_ESP + 5);
+        unsafe { tcir_builtin(st, longjmp_same_esp as crate::ContFn as *const u8) }
+    }
+
+    unsafe extern "C-unwind" fn cb_body_inner_tail(_st: *mut u8, _: *mut u8, _: u32) -> u64 {
+        // Tail jump within the callback (esp is still below target_esp): must dispatch normally.
+        pack(EXIT_JUMP, INNER_CALLEE)
+    }
+
+    fn cb_above_fn(ctx: &mut Context, entry: u32) -> u32 {
+        enter(ctx, entry, CB_ABOVE, cb_body_above)
+    }
+    fn cb_same_esp_fn(ctx: &mut Context, entry: u32) -> u32 {
+        enter(ctx, entry, CB_SAME_ESP, cb_body_same_esp)
+    }
+    fn cb_inner_tail_fn(ctx: &mut Context, entry: u32) -> u32 {
+        enter(ctx, entry, CB_INNER_TAIL, cb_body_inner_tail)
+    }
+    fn inner_callee_fn(ctx: &mut Context, _entry: u32) -> u32 {
+        INNER_CALLS.fetch_add(1, Ordering::Relaxed);
+        ctx.cpu.regs.eax = 0x9999;
+        ctx.pop32()
+    }
+    fn target_fn(ctx: &mut Context, _entry: u32) -> u32 {
+        NESTED_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+        ctx.pop32()
+    }
+
+    fn run_cb(ctx: &mut Context, cb_pc: u32) {
+        ctx.call32_x86(Cont(Context::enter_func, cb_pc), Vec::new());
+    }
+    fn on_timer_above(ctx: &mut Context) {
+        run_cb(ctx, CB_ABOVE);
+    }
+    fn on_timer_same_esp(ctx: &mut Context) {
+        run_cb(ctx, CB_SAME_ESP);
+    }
+    fn on_timer_inner_tail(ctx: &mut Context) {
+        run_cb(ctx, CB_INNER_TAIL);
+    }
+
+    let mut ctx = crate::test_context();
+    ctx.blocks = CodeMap::made(&[(
+        RETURN_FROM_X86_ADDR32,
+        Context::return_from_x86 as crate::ContFn,
+    )]);
+    ctx.funcs = CodeMap::made(&[
+        (CB_ABOVE, cb_above_fn as crate::FuncFn),
+        (CB_SAME_ESP, cb_same_esp_fn as crate::FuncFn),
+        (CB_INNER_TAIL, cb_inner_tail_fn as crate::FuncFn),
+        (INNER_CALLEE, inner_callee_fn as crate::FuncFn),
+        (TARGET_PC, target_fn as crate::FuncFn),
+    ]);
+
+    // Case 1: compiled helper calls longjmp to a frame above the interrupted frame.
+    ctx.stack_top = 0x3000;
+    ctx.cpu.regs.esp = 0x2000;
+    ctx.cpu.regs.eax = 0xaaaa;
+    ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+    let w = serve_attention_with(&mut ctx, 0x400500, Some(on_timer_above), None, None, None);
+    assert_eq!(w, pack(EXIT_JUMP, TARGET_PC));
+    assert_eq!(NESTED_DISPATCHES.load(Ordering::Relaxed), 0);
+    assert!(!ctx.in_attention);
+    assert_eq!(ctx.attention_esp, None);
+    assert_eq!(ctx.cpu.regs.esp, 0x2020);
+    assert_eq!(ctx.cpu.regs.eax, 0x1234);
+
+    // Case 2: compiled helper calls longjmp to the exact esp of the interrupted frame.
+    ctx.cpu.regs.esp = 0x2000;
+    ctx.cpu.regs.eax = 0xbbbb;
+    ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+    let w = serve_attention_with(
+        &mut ctx,
+        0x400500,
+        Some(on_timer_same_esp),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(w, pack(EXIT_JUMP, TARGET_PC));
+    assert_eq!(NESTED_DISPATCHES.load(Ordering::Relaxed), 0);
+    assert!(!ctx.in_attention);
+    assert_eq!(ctx.attention_esp, None);
+    assert_eq!(ctx.cpu.regs.esp, 0x2000);
+    assert_eq!(ctx.cpu.regs.eax, 0x5678);
+
+    // Case 3: EXIT_JUMP tail call staying inside the callback still dispatches normally.
+    ctx.cpu.regs.esp = 0x2000;
+    ctx.cpu.regs.eax = 0xcccc;
+    ctx.attention.fetch_or(ATTN_TIMER, Ordering::Release);
+    let w = serve_attention_with(
+        &mut ctx,
+        0x400500,
+        Some(on_timer_inner_tail),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(w, 0);
+    assert_eq!(INNER_CALLS.load(Ordering::Relaxed), 1);
+    assert!(!ctx.in_attention);
+    assert_eq!(ctx.attention_esp, None);
+    assert_eq!(ctx.cpu.regs.esp, 0x2000);
+    assert_eq!(ctx.cpu.regs.eax, 0xcccc);
+}
+
+#[test]
+fn tcir_entry_hook_behavior() {
+    use crate::{Context, Memory};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const HOOK_NONE: u32 = 0x7100_1000;
+    const HOOK_RET: u32 = 0x7100_2000;
+    const HOOK_ZERO: u32 = 0x7100_3000;
+    const HOOK_UNWIND: u32 = 0x7100_4000;
+    const HOOK_BYPASS: u32 = 0x7100_5000;
+    const RET_PC: u32 = 0x0040_9999;
+
+    static BYPASS_RUNS: AtomicU32 = AtomicU32::new(0);
+
+    fn ret_lifted(ctx: &mut Context) -> u32 {
+        let ret = ctx.pop32();
+        ctx.cpu.regs.eax = 0x1234_5678;
+        ret
+    }
+    fn zero_lifted(ctx: &mut Context) -> u32 {
+        let _ = ctx.pop32();
+        ctx.cpu.regs.eax = 0xdead_beef;
+        0
+    }
+    fn unwind_lifted(ctx: &mut Context) -> u32 {
+        ctx.unwinding = true;
+        0x0040_7777
+    }
+    fn bypass_lifted(ctx: &mut Context) -> u32 {
+        let r = crate::run_translated(ctx, HOOK_BYPASS);
+        ctx.cpu.regs.eax = ctx.cpu.regs.eax.wrapping_add(1);
+        r
+    }
+    fn bypass_translated(ctx: &mut Context, entry: u32) -> u32 {
+        assert_eq!(entry, HOOK_BYPASS);
+        let st = &raw mut ctx.cpu as *mut u8;
+        // Nested call inside run_translated must see None (0) from tcir_entry_hook.
+        let h = unsafe { tcir_entry_hook(st, HOOK_BYPASS) };
+        assert_eq!(h, 0);
+        BYPASS_RUNS.fetch_add(1, Ordering::Relaxed);
+        ctx.cpu.regs.eax = 99;
+        ctx.pop32()
+    }
+
+    crate::register_lifted(&[
+        (HOOK_RET, ret_lifted),
+        (HOOK_ZERO, zero_lifted),
+        (HOOK_UNWIND, unwind_lifted),
+        (HOOK_BYPASS, bypass_lifted),
+    ]);
+
+    let mut ctx = Context::new(
+        crate::CPU::default(),
+        0,
+        0,
+        Memory::leak_new(0x10_0000),
+        crate::CodeMap::EMPTY,
+        crate::CodeMap::made(&[(HOOK_BYPASS, bypass_translated as crate::FuncFn)]),
+    );
+    ctx.cpu.regs.esp = 0x2000;
+    let st = &raw mut ctx.cpu as *mut u8;
+
+    // 1. Unregistered address -> None (0).
+    assert_eq!(unsafe { tcir_entry_hook(st, HOOK_NONE) }, 0);
+
+    // 2. Normal lifted return -> EXIT_RET | ret_pc | (1 << 63), with eax/esp updated.
+    ctx.push32(RET_PC);
+    let w = unsafe { tcir_entry_hook(st, HOOK_RET) };
+    assert_ne!(w & (1u64 << 63), 0);
+    assert_eq!(w & !(1u64 << 63), crate::exit_kind::pack(EXIT_RET, RET_PC));
+    assert_eq!(ctx.cpu.regs.eax, 0x1234_5678);
+    assert_eq!(ctx.cpu.regs.esp, 0x2000);
+
+    // 3. Lifted return of Some(0) is still distinguished from None by bit 63.
+    ctx.push32(RET_PC);
+    let w = unsafe { tcir_entry_hook(st, HOOK_ZERO) };
+    assert_eq!(w, 1u64 << 63);
+    assert_eq!(ctx.cpu.regs.eax, 0xdead_beef);
+
+    // 4. Unwinding lifted return -> EXIT_JUMP | target | (1 << 63).
+    let w = unsafe { tcir_entry_hook(st, HOOK_UNWIND) };
+    assert_eq!(
+        w,
+        crate::exit_kind::pack(EXIT_JUMP, 0x0040_7777) | (1u64 << 63)
+    );
+    ctx.unwinding = false;
+
+    // 5. Lifted wrapper calling run_translated bypasses hook on re-entry and runs body.
+    BYPASS_RUNS.store(0, Ordering::Relaxed);
+    ctx.push32(RET_PC);
+    let w = unsafe { tcir_entry_hook(st, HOOK_BYPASS) };
+    assert_eq!(w, crate::exit_kind::pack(EXIT_RET, RET_PC) | (1u64 << 63));
+    assert_eq!(BYPASS_RUNS.load(Ordering::Relaxed), 1);
+    assert_eq!(ctx.cpu.regs.eax, 100);
+    assert_eq!(ctx.cpu.regs.esp, 0x2000);
 }

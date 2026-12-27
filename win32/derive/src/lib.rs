@@ -364,6 +364,9 @@ fn classify(sig: &Signature, block: &Block, explicit: bool) -> u8 {
 /// caller pops them (the C runtime's functions); only the 32-bit wrapper differs.
 /// `#[dllexport(stub)]` (also `cdecl, stub`): a function that only pretends to work (logs and
 /// returns success); it behaves the same, and is listed as a stub (see `stub_kind`).
+/// `#[dllexport(nolock)]`: accepted for compatibility; `WINAPI_GIL` is retired in parallel mode
+/// (#2978), so every `#[dllexport]` enters via `gil::enter_nolock` (taking the cooperative turn
+/// under `Mode::Turn`, and running with fine-grained subsystem locks under `Mode::Parallel`).
 #[proc_macro_attribute]
 pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     let mut cdecl = false;
@@ -373,10 +376,11 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             "" => {}
             "cdecl" => cdecl = true,
             "stub" => explicit_stub = true,
+            "nolock" => {}
             other => {
                 return syn::Error::new(
                     proc_macro2::Span::call_site(),
-                    format!("dllexport: unknown option {other:?} (cdecl, stub)"),
+                    format!("dllexport: unknown option {other:?} (cdecl, stub, nolock)"),
                 )
                 .to_compile_error()
                 .into();
@@ -395,25 +399,43 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     // into the body there, and the wrapper has none (`faked_hook` below).
     let ignores_kind = stub_kind == stub_kind::IGNORES || stub_kind == stub_kind::IGNORES_FAILS;
     let fallthrough = ignores_args(&func.sig, &func.block).filter(|&i| ignores_kind && i > 0);
-    if let Some(at) = fallthrough {
-        let kind = if stub_kind == stub_kind::IGNORES_FAILS {
-            "ignores-fails"
-        } else {
-            "ignores"
-        };
-        let name_lit = func.sig.ident.to_string();
-        let hit: Stmt = syn::parse_quote! {
-            {
-                static SITE: ::winapi::faked::Site = ::winapi::faked::Site::new(
-                    #kind, "builtin", concat!(module_path!(), "::", #name_lit));
-                ::winapi::faked::builtin(&SITE);
-            }
-        };
+    {
         let mut f: ItemFn = match syn::parse(tokens.clone()) {
             Ok(f) => f,
             Err(e) => return e.to_compile_error().into(),
         };
-        f.block.stmts.insert(at, hit);
+        if let Some(at) = fallthrough {
+            let kind = if stub_kind == stub_kind::IGNORES_FAILS {
+                "ignores-fails"
+            } else {
+                "ignores"
+            };
+            let name_lit = func.sig.ident.to_string();
+            let hit: Stmt = syn::parse_quote! {
+                {
+                    static SITE: ::winapi::faked::Site = ::winapi::faked::Site::new(
+                        #kind, "builtin", concat!(module_path!(), "::", #name_lit));
+                    ::winapi::faked::builtin(&SITE);
+                }
+            };
+            f.block.stmts.insert(at, hit);
+        }
+        // Unified whole-call lock for ddraw, d3dim, d3d6, and d3d8 (H78-H82): evaluated at
+        // compile time from `module_path!()` so non-ddraw/d3d exports pay zero cost, while every
+        // ddraw/d3dim/d3d6/d3d8 export holds `ddraw::api_lock()` for its full execution (both
+        // guest calls and direct Rust test calls), releasing it only around guest code.
+        let api_lock_const: Stmt = syn::parse_quote! {
+            const _IS_DDRAW_API: bool = ::winapi::ddraw::is_ddraw_api_module(module_path!());
+        };
+        let api_lock_guard: Stmt = syn::parse_quote! {
+            let _ddraw_api_lock = if _IS_DDRAW_API {
+                Some(::winapi::ddraw::api_lock())
+            } else {
+                None
+            };
+        };
+        f.block.stmts.insert(0, api_lock_guard);
+        f.block.stmts.insert(0, api_lock_const);
         tokens = quote!(#f).into();
     }
     let stub_const = format_ident!("{}_STUB", func.sig.ident);
@@ -530,6 +552,7 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
 
     let wrapper_name = format_ident!("{}_stdcall", name);
     let name_lit = name.to_string();
+    let enter = quote! { ::winapi::gil::enter_nolock(#name_lit) };
     // A stub builtin (explicit, or one that ignores its arguments) counts its calls in winapi's
     // registry of faked features (faked.rs).
     let faked_hook = match stub_kind {
@@ -603,20 +626,20 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
         #[doc(hidden)]
         #[allow(non_upper_case_globals)]
         pub const #pops_const: u16 = #pops;
-        static mut #trace_cache: Option<::winapi::trace::Trace> = None;
+        static #trace_cache: ::std::sync::atomic::AtomicU8 = ::std::sync::atomic::AtomicU8::new(0);
         /// The builtin's name, for the test bots' thread report (winapi bot.rs `threads`).
         #[allow(non_upper_case_globals)]
         static #call_name: &str = concat!(module_path!(), "::", stringify!(#name));
-        #[allow(static_mut_refs)]
         pub fn #wrapper_name(ctx: &mut ::runtime::Context) -> ::runtime::Cont {
             use ::winapi::{ABIReturn, FromABIParam};
             use ::runtime::*;
             #fetch_args
-            // THESEUS_THREADS=parallel: winapi's lock, held until the builtin returns.
-            let winapi_lock = ::winapi::gil::enter(#name_lit);
+            // THESEUS_THREADS=parallel: winapi's lock, held until the builtin returns (none for
+            // dllexport(nolock)).
+            let winapi_lock = #enter;
             ::winapi::trace::note_call(ctx.thread_id, #name_lit, if return_addr == RETURN_FROM_X86_ADDR32 { ctx.cpu.regs.eip_context } else { return_addr });
             #faked_hook
-            let trace = ::winapi::trace::get(unsafe { &mut #trace_cache }, file!());
+            let trace = ::winapi::trace::get(&#trace_cache, file!());
             if matches!(trace, ::winapi::trace::Trace::Before) {
                 #trace
             }
@@ -648,15 +671,14 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
             /// The same function called from 64-bit code (Win64 convention): arguments in rcx,
             /// rdx, r8, r9 and then the stack, result in rax, the caller pops the arguments.
             /// Only when winapi is built with the x64 feature (64-bit programs).
-            #[allow(static_mut_refs)]
             pub fn #wrapper64_name(ctx: &mut ::runtime::Context) -> ::runtime::Cont {
                 use ::winapi::{ABIReturn, FromABIParam};
                 use ::runtime::*;
                 let sp = ::winapi::win64_home(ctx);
                 #fetch_args64
-                let winapi_lock = ::winapi::gil::enter(#name_lit);
+                let winapi_lock = #enter;
                 #faked_hook
-                let trace = ::winapi::trace::get(unsafe { &mut #trace_cache }, file!());
+                let trace = ::winapi::trace::get(&#trace_cache, file!());
                 if matches!(trace, ::winapi::trace::Trace::Before) {
                     #trace
                 }

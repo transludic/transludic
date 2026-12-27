@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 use runtime::Context;
 
-use super::{DESKTOP_HWND, HWND, state};
+use super::{DESKTOP_HWND, HWND};
 use crate::{
     RECT,
     gdi32::{self, DC, HDC},
@@ -80,7 +80,8 @@ fn dces() -> std::sync::MutexGuard<'static, Vec<Dce>> {
 
 /// The window's style and its class's (id, style); None for no window in the table.
 fn styles(hwnd: u32) -> Option<(u32, u32, u32)> {
-    let ws = state().windows.borrow();
+    let st = super::lock();
+    let ws = &st.windows;
     let w = ws.windows.get(&hwnd)?;
     let (id, cstyle) = ws
         .classes
@@ -92,8 +93,12 @@ fn styles(hwnd: u32) -> Option<(u32, u32, u32)> {
 }
 
 fn parent_of(hwnd: u32) -> u32 {
-    let ws = state().windows.borrow();
-    ws.windows.get(&hwnd).map(|w| w.parent).unwrap_or(0)
+    super::lock()
+        .windows
+        .windows
+        .get(&hwnd)
+        .map(|w| w.parent)
+        .unwrap_or(0)
 }
 
 fn intersect(a: &RECT, b: &RECT) -> RECT {
@@ -684,13 +689,13 @@ pub fn forget_window(hwnd: u32) {
 }
 
 /// Wine: dlls/win32u/dce.c NtUserGetDCEx.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetDCEx(ctx: &mut Context, hWnd: HWND, hrgnClip: u32, flags: u32) -> HDC {
     get_dc_ex(ctx, hWnd.to_raw(), hrgnClip, flags)
 }
 
 /// Wine: dlls/win32u/dce.c NtUserWindowFromDC.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn WindowFromDC(_ctx: &mut Context, hDC: HDC) -> HWND {
     HWND::from_raw(window_from_dc(hDC))
 }
@@ -805,7 +810,7 @@ pub fn scroll_window_ex(
 }
 
 /// Wine: dlls/win32u/dce.c NtUserScrollWindowEx.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ScrollWindowEx(
     ctx: &mut Context,
     hWnd: HWND,

@@ -6,11 +6,7 @@
 
 use runtime::{CodeMap, ContFn};
 
-const ROWS: [(u32, ContFn); 13] = [
-    (
-        crate::kernel32::SEH_AFTER_HANDLER,
-        crate::kernel32::seh_after_handler,
-    ),
+const ROWS: [(u32, ContFn); 12] = [
     (
         crate::kernel32::SEH_NESTED_HANDLER,
         crate::kernel32::seh_nested_handler,
@@ -40,8 +36,8 @@ const ROWS: [(u32, ContFn); 13] = [
         crate::user32::DefDlgProcW_stdcall,
     ),
     (
-        crate::kernel32::VEH_AFTER_HANDLER,
-        crate::kernel32::veh_after_handler,
+        crate::kernel32::VEH64_AFTER_HANDLER,
+        crate::kernel32::veh64_after_handler,
     ),
     // The builtin control classes' window procedures (user32/controls.rs).
     (

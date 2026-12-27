@@ -13,32 +13,7 @@ pub(crate) fn palettized() -> bool {
 /// The current DirectDraw object's newest primary surface's palette, as the 256 colours it
 /// shows (ddraw Palette::color), if it has one.
 fn primary_palette_colours() -> Option<Vec<u32>> {
-    const DDSCAPS_PRIMARYSURFACE: u32 = 0x200;
-    let st = crate::ddraw::state();
-    let generation = st.ddraw.try_borrow().ok()?.as_ref()?.generation;
-    let surfaces = st.surf.try_borrow().ok()?;
-    let primary = surfaces
-        .values()
-        .filter_map(|s| {
-            let b = s.try_borrow().ok()?;
-            (b.ddraw_generation == generation
-                && b.desc.ddsCaps.dwCaps.bits() & DDSCAPS_PRIMARYSURFACE != 0)
-                .then_some((b.serial, s))
-        })
-        .max_by_key(|&(serial, _)| serial)?
-        .1
-        .clone();
-    drop(surfaces);
-    let palette = primary.try_borrow().ok()?.palette.clone()?;
-    let palette = palette.try_borrow().ok()?;
-    Some(
-        (0..256)
-            .map(|i| {
-                let (r, g, b) = palette.color(i);
-                u32::from_le_bytes([r, g, b, 0])
-            })
-            .collect(),
-    )
+    crate::ddraw::primary_palette_colours()
 }
 
 // provenance: wine-informed dlls/gdi32/objects.c GetSystemPaletteEntries, dlls/win32u/palette.c nulldrv_GetSystemPaletteEntries
@@ -55,7 +30,7 @@ fn primary_palette_colours() -> Option<Vec<u32>> {
 /// entries written (the range cut at 256). 0-9 and 246-255 are the static colours; 10-245 the
 /// DirectDraw primary surface's palette (the hardware palette a full-screen program sets), black
 /// when it has none (faked!: a GDI RealizePalette doesn't change them).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetSystemPaletteEntries(
     ctx: &mut Context,
     _hdc: HDC,
@@ -158,7 +133,7 @@ pub enum GetDeviceCapsArg {
 
 // provenance: wine-data dlls/win32u/driver.c nulldrv_GetDeviceCaps (the constants) (LGPL-2.1-or-later)
 // Wine: dlls/win32u/driver.c nulldrv_GetDeviceCaps
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetDeviceCaps(_ctx: &mut Context, hdc: HDC, index: Result<GetDeviceCapsArg, u32>) -> i32 {
     // Wine: dlls/win32u/dc.c NtGdiGetDeviceCaps (the display driver's answers, nulldrv_GetDeviceCaps).
     // An index not in the enum (SHADEBLENDCAPS 120, a garbage one): 0, as
@@ -253,10 +228,10 @@ pub(crate) fn device_caps(index: GetDeviceCapsArg) -> i32 {
 // provenance: wine-informed dlls/win32u/dibdrv/graphics.c dibdrv_GetPixel
 // Wine: dlls/win32u/painting.c NtGdiGetPixel (unknown DC: CLR_INVALID), dlls/win32u/dibdrv/
 // graphics.c dibdrv_GetPixel (lp_to_dp, outside the DIB: CLR_INVALID, else pixel_to_colorref)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> u32 {
     const CLR_INVALID: u32 = 0xffff_ffff;
-    let state = super::lock();
+    let mut state = super::lock();
     let Some(dc) = state.dcs.get(hdc) else {
         return CLR_INVALID;
     };
@@ -279,6 +254,7 @@ pub fn GetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> u32 {
     }
     let p = dc.mapping.lp_to_dp(crate::POINT { x, y });
     let bmp = dc.bitmap.1.clone();
+    let pin = state.pin_pixels(&[bmp.pixels]);
     drop(state);
     let (Ok(px), Ok(py)) = (u32::try_from(p.x), u32::try_from(p.y)) else {
         return CLR_INVALID;
@@ -302,6 +278,7 @@ pub fn GetPixel(ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> u32 {
     };
     let mut rgba = [0u8; 4];
     bmp.read_pixels(row, 0, px, px.saturating_add(1), &mut rgba);
+    pin.release(ctx);
     let [r, g, b, _] = rgba;
     u32::from_le_bytes([r, g, b, 0])
 }
@@ -312,7 +289,7 @@ static SYSTEM_PALETTE_USE: std::sync::atomic::AtomicU32 = std::sync::atomic::Ato
 
 /// Wine: dlls/win32u/palette.c NtGdiGetSystemPaletteUse: the stored use, whatever the DC
 /// (Smacker asks before it sets a palette).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetSystemPaletteUse(_ctx: &mut Context, _hdc: HDC) -> u32 {
     SYSTEM_PALETTE_USE.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -320,7 +297,7 @@ pub fn GetSystemPaletteUse(_ctx: &mut Context, _hdc: HDC) -> u32 {
 /// Wine: dlls/win32u/palette.c NtGdiSetSystemPaletteUse: SYSPAL_ERROR (0) for a DC without
 /// RC_PALETTE in its RASTERCAPS (the true-color display's) or an unknown use; else the
 /// previous use, and the new one is stored.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetSystemPaletteUse(ctx: &mut Context, hdc: HDC, use_: u32) -> u32 {
     const RC_PALETTE: i32 = 0x100;
     let caps = GetDeviceCaps(ctx, hdc, Ok(GetDeviceCapsArg::RASTERCAPS));
@@ -347,7 +324,7 @@ fn dib_color_count(b: &crate::bitmap_format::Bitmap) -> u32 {
 /// Wine: dlls/gdi32/objects.c SetDIBColorTable (win32u dib.c set_dib_dc_color_table): the
 /// entries from `iStart` of the selected DIB section's color table that it has, their count;
 /// 0 for an unknown DC or a bitmap without a color table.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetDIBColorTable(
     ctx: &mut Context,
     hdc: HDC,
@@ -399,7 +376,7 @@ pub fn SetDIBColorTable(
 /// Wine: dlls/gdi32/objects.c GetDIBColorTable (win32u dib.c get_dib_dc_color_table): the
 /// entries from `iStart` of the selected DIB section's color table, as RGBQUADs, their count;
 /// 0 for an unknown DC or a bitmap without a color table.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetDIBColorTable(
     ctx: &mut Context,
     hdc: HDC,

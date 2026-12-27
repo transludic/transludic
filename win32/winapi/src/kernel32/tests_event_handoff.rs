@@ -85,10 +85,12 @@ fn two_quick_sets_release_a_blocked_waiter_twice() {
                 blocked_on(&mut ctx, 9, &[ev]);
                 assert_eq!(WAKES.load(Ordering::SeqCst), 2 * (round - 1));
                 assert!(SetEvent(&mut ctx, ev));
-                // Wine's event_sync_signal satisfies one wait before SetEvent returns.
-                // The waiter hasn't had a turn to poll a shared signal in between.
+                // Wine's event_sync_signal satisfies one wait before SetEvent returns: the
+                // waiter is off the queue. (Threads run at once here: it may have woken,
+                // counted that and blocked again already. Its queue is read before the count.)
+                let waiting = super::event::test_event_waiters(ev);
                 assert!(
-                    super::event::test_event_waiters(ev).is_empty(),
+                    waiting.is_empty() || WAKES.load(Ordering::SeqCst) > 2 * (round - 1),
                     "round {round}: first set did not release the waiter"
                 );
                 assert!(SetEvent(&mut ctx, ev));
@@ -272,6 +274,10 @@ fn a_terminated_waiters_signal_is_not_handed_back() {
             "::a_terminated_waiters_signal_is_not_handed_back"
         ),
         || {
+            // Exercises deterministic turn-mode ordering: W is terminated after SetEvent
+            // before W gets a turn to run.
+            // SAFETY: private process before any guest thread starts.
+            unsafe { envvar::set_var("THESEUS_THREADS", "turn") };
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
             lock().next_thread_id = 11;

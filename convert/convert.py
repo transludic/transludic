@@ -243,6 +243,8 @@ def stage_check(r, work):
         comps = tool_version(["rustup", "+nightly", "component", "list", "--installed"]) or ""
         if "rust-src" not in comps:
             problems.append("rust-src for nightly: rustup component add rust-src --toolchain nightly")
+        if "llvm-tools" not in comps:
+            problems.append("llvm-tools for nightly: rustup component add llvm-tools --toolchain nightly")
         targets = tool_version(["rustup", "+nightly", "target", "list", "--installed"]) or ""
         if "wasm32-unknown-unknown" not in targets:
             problems.append("the wasm target: rustup target add wasm32-unknown-unknown --toolchain nightly")
@@ -551,9 +553,10 @@ def stage_translate(r, work):
         for line in open(log):
             if re.search(r"LE:|functions:|coverage:", line):
                 print("  " + re.sub(r"^INFO\s+\S+\s+", "", line.rstrip()))
+        rt_dep = 'runtime = { workspace = true, features = ["x64"] }' if "--sse" in flags else "runtime = { workspace = true }"
         write(os.path.join(out, "exe", "Cargo.toml"),
               f'[package]\nname = "{crate}"\nversion = "0.1.0"\nedition = "2024"\n\n[lib]\ncrate-type = ["rlib"]\n\n'
-              "[dependencies]\nruntime = { workspace = true }\n")
+              f"[dependencies]\n{rt_dep}\n")
         write(os.path.join(out, "exe", "src", "lib.rs"), "mod generated;\npub use generated::EXEDATA;\n")
         cpath = "C:\\\\" + "\\\\".join(rel_parts(r["tree"].get("root", ""), "tree.root", allow_empty=True) + rel_parts(t["exe"], "translate.exe"))
         title = json.dumps(t.get("window_title", r.get("title", prefix)))
@@ -561,7 +564,7 @@ def stage_translate(r, work):
               f'[package]\nname = "{prog}"\nversion = "0.1.0"\nedition = "2024"\n\n'
               '[lib]\ncrate-type = ["cdylib", "rlib"]\n\n'
               f'[[bin]]\nname = "{prog}"\npath = "src/main.rs"\n\n'
-              "[dependencies]\ndos = { workspace = true }\nhost = { workspace = true }\nruntime = { workspace = true }\n"
+              f"[dependencies]\ndos = {{ workspace = true }}\nhost = {{ workspace = true }}\n{rt_dep}\n"
               f'{crate} = {{ path = "../exe" }}\n\n'
               "[target.'cfg(target_family = \"wasm\")'.dependencies]\nwasm-bindgen = { workspace = true }\n\n"
               "[features]\nwasm_worker = ['host/wasm_worker']\n")

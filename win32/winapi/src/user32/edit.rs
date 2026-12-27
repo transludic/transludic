@@ -65,12 +65,14 @@ struct Edit {
 }
 
 static EDITS: std::sync::Mutex<Option<HashMap<u32, Edit>>> = std::sync::Mutex::new(None);
+fn edits() -> std::sync::MutexGuard<'static, Option<HashMap<u32, Edit>>> {
+    EDITS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn with<R>(hwnd: u32, f: impl FnOnce(&mut Edit) -> R) -> Option<R> {
-    let mut guard = EDITS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.as_mut().and_then(|m| m.get_mut(&hwnd).map(f))
+    edits().as_mut()?.get_mut(&hwnd).map(f)
 }
 
 fn ex_style(hwnd: u32) -> u32 {
@@ -200,19 +202,14 @@ fn create(ctx: &mut Context, hwnd: u32, cs: u32, wide: bool) {
     // The creation text: the title DefWindowProc's WM_NCCREATE stored, decoded as the
     // CreateWindowEx call's kind.
     let _ = (cs, wide);
-    e.text = super::state()
+    e.text = super::lock()
         .windows
-        .borrow()
         .texts
         .get(&hwnd)
         .cloned()
         .unwrap_or_default();
     // (The format rectangle stays empty until WM_CREATE: Wine's test_edit_control_5.)
-    EDITS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_or_insert_with(HashMap::new)
-        .insert(hwnd, e);
+    edits().get_or_insert_with(HashMap::new).insert(hwnd, e);
 }
 
 fn set_font_metrics(ctx: &mut Context, hwnd: u32, e: &mut Edit, font: u32) {
@@ -641,11 +638,7 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
     }
     match msg {
         WM_NCDESTROY => {
-            if let Some(m) = EDITS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_mut()
-            {
+            if let Some(m) = edits().as_mut() {
                 m.remove(&hwnd);
             }
             controls::def(ctx, hwnd, msg, w, l, wide)
@@ -970,9 +963,7 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
         0xbd => 0, // EM_GETHANDLE: no local buffer handle
         0x30 => {
             // WM_SETFONT
-            let mut e = EDITS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            let mut e = edits()
                 .as_mut()
                 .and_then(|m| m.remove(&hwnd))
                 .unwrap_or_default();
@@ -981,11 +972,7 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
             e.left_margin = 0;
             e.right_margin = 0;
             e.set_rect(hwnd, None);
-            EDITS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get_or_insert_with(HashMap::new)
-                .insert(hwnd, e);
+            edits().get_or_insert_with(HashMap::new).insert(hwnd, e);
             if l & 0xffff != 0 {
                 invalidate(ctx, hwnd);
             }

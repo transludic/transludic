@@ -70,7 +70,6 @@ pub fn no_sse() {
 }
 
 /// Whether the processor shown to the compiled code has SSE.
-#[cfg(feature = "interp")]
 pub(crate) fn has_sse() -> bool {
     cfg!(feature = "x64") && !NO_SSE.load(std::sync::atomic::Ordering::Relaxed)
 }

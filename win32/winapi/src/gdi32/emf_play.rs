@@ -322,7 +322,7 @@ fn enum_enh_metafile(ctx: &mut Context, hdc: HDC, hmf: HGDIOBJ, walker: Walker, 
 /// Wine: dlls/gdi32/enhmetafile.c EnumEnhMetaFile: FALSE with ERROR_INVALID_PARAMETER for a DC
 /// without a rectangle (a NULL DC needs none), ERROR_INVALID_HANDLE for what isn't an EMF;
 /// else the callback's last answer.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EnumEnhMetaFile(
     ctx: &mut Context,
     hdc: HDC,
@@ -339,7 +339,7 @@ pub fn EnumEnhMetaFile(
 }
 
 /// Wine: dlls/gdi32/enhmetafile.c PlayEnhMetaFile: EnumEnhMetaFile playing each record.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn PlayEnhMetaFile(ctx: &mut Context, hdc: HDC, hmf: HGDIOBJ, rect: u32) -> bool {
     enum_enh_metafile(ctx, hdc, hmf, Walker::Play, rect) != 0
 }
@@ -441,7 +441,7 @@ fn play_record(ctx: &mut Context, hdc: HDC, ht: u32, mr: u32, handles: u32) -> b
 
 /// Wine: dlls/gdi32/enhmetafile.c PlayEnhMetaFileRecord (the handle table, the record and its
 /// size in the caller's memory).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn PlayEnhMetaFileRecord(
     ctx: &mut Context,
     hdc: HDC,

@@ -188,6 +188,8 @@ struct Stroke {
     clip: DrawClip,
     /// SetArcDirection's AD_CLOCKWISE.
     clockwise: bool,
+    /// Keeps `bmp`'s pixels until the drawing is done (H55).
+    pin: Option<super::PixelPin>,
 }
 
 impl Stroke {
@@ -200,9 +202,9 @@ impl Stroke {
         let log =
             super::pen::logpen_of(pen).unwrap_or_else(|| PenLog::cosmetic(PS_SOLID, 0, color));
         let clip = DrawClip::of(hdc);
-        let gdi = super::lock();
+        let mut gdi = super::lock();
         let dc = gdi.dcs.get(hdc)?;
-        Some(Stroke {
+        let mut stroke = Stroke {
             hdc,
             bmp: dc.bitmap.1.clone(),
             pen,
@@ -215,7 +217,18 @@ impl Stroke {
             org: dc.brush_org,
             clip,
             clockwise: dc.arc_direction == super::dc::AD_CLOCKWISE,
-        })
+            pin: None,
+        };
+        // (Last under the lock: a pin that is dropped takes it.)
+        stroke.pin = Some(gdi.pin_pixels(&[stroke.bmp.pixels]));
+        Some(stroke)
+    }
+
+    /// The drawing is done: frees the pixels if their bitmap went in the meantime.
+    fn done(self, memory: &mut runtime::Memory) {
+        if let Some(pin) = self.pin {
+            pin.release_mem(memory);
+        }
     }
 
     /// The box of pixels that can be drawn on.
@@ -413,6 +426,7 @@ fn spans(region: &Region) -> Vec<Span> {
 pub(crate) fn stroke_figures(memory: &mut runtime::Memory, hdc: HDC, figures: &[Figure]) {
     if let Some(s) = Stroke::of(hdc) {
         s.lines(memory, figures);
+        s.done(memory);
     }
 }
 
@@ -489,6 +503,7 @@ pub(crate) fn rectangle(memory: &mut runtime::Memory, hdc: HDC, r: RECT) {
     };
     if matches!(s.kind, PenKind::Wide(_)) || is_geometric(&s.log) {
         s.shape(memory, &[outline], FillRule::Alternate);
+        s.done(memory);
         return;
     }
     let (right, bottom) = (r.right.saturating_sub(1), r.bottom.saturating_sub(1));
@@ -497,6 +512,7 @@ pub(crate) fn rectangle(memory: &mut runtime::Memory, hdc: HDC, r: RECT) {
         s.brush(memory, &[(left, top, right, bottom)]);
     }
     s.lines(memory, &[outline]);
+    s.done(memory);
 }
 
 /// Rectangle in GM_ADVANCED: the polygon through its mapped `corners`, from the given left top one
@@ -505,6 +521,7 @@ pub(crate) fn rectangle(memory: &mut runtime::Memory, hdc: HDC, r: RECT) {
 pub(crate) fn rectangle_corners(memory: &mut runtime::Memory, hdc: HDC, corners: &[POINT; 4]) {
     if let Some(s) = Stroke::of(hdc) {
         s.shape(memory, &[figure(corners, true)], FillRule::Alternate);
+        s.done(memory);
     }
 }
 
@@ -547,6 +564,7 @@ pub(crate) fn wide_round_rect(
         closed: true,
     };
     s.shape(memory, &[outline], FillRule::Alternate);
+    s.done(memory);
     true
 }
 
@@ -598,6 +616,7 @@ pub(crate) fn wide_arc(
         closed: whole,
     };
     s.lines(memory, &[arc]);
+    s.done(memory);
     true
 }
 

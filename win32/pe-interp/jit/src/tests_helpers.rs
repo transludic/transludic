@@ -163,6 +163,30 @@ fn cases() -> Vec<(&'static str, Call)> {
     case!("tcir_stmxcsr", |st| t::tcir_stmxcsr(st));
     case!("tcir_recursion_room", |st| t::tcir_recursion_room(st));
     case!("tcir_left", |st| t::tcir_left(st, 1));
+    case!("tcir_real_in", |st| {
+        runtime::tcir_real::tcir_real_in(st, 0x3da, 8)
+    });
+    case!("tcir_real_out", |st| {
+        runtime::tcir_real::tcir_real_out(st, 0x80, 8, 0)
+    });
+    case!("tcir_vga_read_1", |st| {
+        runtime::tcir_dos::tcir_vga_read_1(st, DATA)
+    });
+    case!("tcir_vga_read_2", |st| {
+        runtime::tcir_dos::tcir_vga_read_2(st, DATA)
+    });
+    case!("tcir_vga_read_4", |st| {
+        runtime::tcir_dos::tcir_vga_read_4(st, DATA)
+    });
+    case!("tcir_vga_write_1", |st| {
+        runtime::tcir_dos::tcir_vga_write_1(st, DATA, 77)
+    });
+    case!("tcir_vga_write_2", |st| {
+        runtime::tcir_dos::tcir_vga_write_2(st, DATA, 77)
+    });
+    case!("tcir_vga_write_4", |st| {
+        runtime::tcir_dos::tcir_vga_write_4(st, DATA, 77)
+    });
     // Every ir::FpuImage.
     for op in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 18] {
         case!("tcir_fpu_image", |st| t::tcir_fpu_image(st, op, DATA + 16));

@@ -16,7 +16,7 @@ const SIZEOF_JOYINFOEX: u32 = 52;
 /// joyGetNumDevs: the slots the driver has, not the joysticks attached: 16.
 // Wine: dlls/winmm/joystick.c joyGetNumDevs (ARRAY_SIZE(joysticks))
 // provenance: wine-informed dlls/winmm/joystick.c joyGetNumDevs
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn joyGetNumDevs(_ctx: &mut Context) -> u32 {
     SLOTS
 }
@@ -26,7 +26,7 @@ pub fn joyGetNumDevs(_ctx: &mut Context) -> u32 {
 // Wine: dlls/winmm/joystick.c joyGetDevCapsA -> joyGetDevCapsW (id ~0: JOYERR_NOERROR, the
 // driver's caps; past the slots or no device there: JOYERR_PARMS)
 // provenance: wine-informed dlls/winmm/joystick.c joyGetDevCapsA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn joyGetDevCapsA(ctx: &mut Context, uJoyID: u32, pjc: u32, cbjc: u32) -> u32 {
     if pjc == 0 {
         return MMSYSERR_INVALPARAM;
@@ -58,7 +58,7 @@ pub fn joyGetDevCapsA(ctx: &mut Context, uJoyID: u32, pjc: u32, cbjc: u32) -> u3
 // L"DINPUT.DLL") before the id is checked; id ~0 JOYERR_NOERROR; past the slots or no device
 // there JOYERR_PARMS)
 // provenance: wine-informed dlls/winmm/joystick.c joyGetDevCapsW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn joyGetDevCapsW(ctx: &mut Context, uJoyID: u32, pjc: u32, cbjc: u32) -> u32 {
     /// sizeof(JOYCAPSW), sizeof(JOYCAPS2W); szRegKey's offset (wMid, wPid, szPname[32] WCHARs,
     /// 19 UINTs).
@@ -90,7 +90,7 @@ pub fn joyGetDevCapsW(ctx: &mut Context, uJoyID: u32, pjc: u32, cbjc: u32) -> u3
 /// JOYINFOEX, or no joystick in the slot).
 // Wine: dlls/winmm/joystick.c joyGetPosEx
 // provenance: wine-informed dlls/winmm/joystick.c joyGetPosEx
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn joyGetPosEx(ctx: &mut Context, _uJoyID: u32, pji: u32) -> u32 {
     if pji == 0 {
         return MMSYSERR_INVALPARAM;
@@ -108,7 +108,7 @@ pub fn joyGetPosEx(ctx: &mut Context, _uJoyID: u32, pji: u32) -> u32 {
 /// failure (always, with no joystick).
 // Wine: dlls/winmm/joystick.c joyGetPos (no info: MMSYSERR_INVALPARAM; joyGetPosEx's error)
 // provenance: wine-informed dlls/winmm/joystick.c joyGetPos
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn joyGetPos(_ctx: &mut Context, _uJoyID: u32, pji: u32) -> u32 {
     if pji == 0 {
         return MMSYSERR_INVALPARAM;

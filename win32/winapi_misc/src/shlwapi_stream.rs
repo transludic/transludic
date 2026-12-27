@@ -153,19 +153,35 @@ pub mod FileStream {
     // Wine: dlls/shcore/main.c filestream_Release
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
-        let drop_obj = with_streams(|m| {
-            let s = m.get_mut(&this)?;
+        // The count that this call left: another thread may release the last one right after.
+        let (left, drop_obj) = with_streams(|m| {
+            let Some(s) = m.get_mut(&this) else {
+                return (0, None);
+            };
             s.refs = s.refs.saturating_sub(1);
-            if s.refs == 0 { m.remove(&this) } else { None }
+            let left = s.refs;
+            (left, if left == 0 { m.remove(&this) } else { None })
         });
+        #[cfg(test)]
+        {
+            let hook = TEST_RELEASED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         if let Some(obj) = drop_obj {
             kernel32::CloseHandle(ctx, obj.handle);
             kernel32::lock().process_heap.free(&mut ctx.memory, this);
-            0
-        } else {
-            with_streams(|m| m.get(&this).map_or(0, |s| s.refs))
         }
+        left
     }
+
+    /// Run once, when Release has counted its reference out.
+    #[cfg(test)]
+    pub(crate) static TEST_RELEASED: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
     // Wine: dlls/shcore/main.c filestream_Read
     #[win32_derive::dllexport]

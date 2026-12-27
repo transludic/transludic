@@ -52,6 +52,8 @@ pub struct Env<'a> {
     pub spins: &'a HashMap<u32, bool>,
     /// The loop heads that start with a loop barrier (`Op::Barrier`).
     pub barriers: &'a HashSet<u32>,
+    /// Optional coverage marks (`TC_COVERAGE=1` / `TC_COVERAGE=counts`): block pc -> (index, tick).
+    pub coverage: Option<&'a HashMap<u32, (u32, u32)>>,
 }
 
 /// Every mnemonic the front end lowers. One not listed refuses its function ("no test").
@@ -100,7 +102,20 @@ pub const LOWERED: &[Mnemonic] = {
 /// 64-bit code is a panic naming the place): the compiled code leaves there with EXIT_GAP.
 pub fn is_gap(m: Mnemonic) -> bool {
     use Mnemonic::*;
-    matches!(m, Int3 | Ud2 | Hlt | Int | Int1 | Retf)
+    matches!(m, Hlt | Int | Retf)
+}
+
+/// Trap instructions lowered to native Windows exceptions at their address (issue 3123):
+/// `int3` -> `EXCEPTION_BREAKPOINT` (`0x80000003`), `int1` -> `EXCEPTION_SINGLE_STEP`
+/// (`0x80000004`), `ud2` -> `EXCEPTION_ILLEGAL_INSTRUCTION` (`0xc000001d`).
+pub fn trap_code(m: Mnemonic) -> Option<u32> {
+    use Mnemonic::*;
+    match m {
+        Int3 => Some(0x8000_0003),
+        Int1 => Some(0x8000_0004),
+        Ud2 => Some(0xc000_001d),
+        _ => None,
+    }
 }
 
 type R<T> = Result<T, &'static str>;
@@ -150,6 +165,7 @@ enum Step {
     End(Term),
     /// A builtin call, which the code goes on after.
     Builtin(Callee),
+    Trap(u32),
     Gap,
 }
 
@@ -1066,6 +1082,9 @@ impl B {
         if is_gap(m) {
             return Ok(Step::Gap);
         }
+        if let Some(code) = trap_code(m) {
+            return Ok(Step::Trap(code));
+        }
         if !LOWERED.contains(&m) {
             return Err("no test");
         }
@@ -1188,6 +1207,7 @@ fn lower_or(
         blocks: Vec::new(),
         gaps: Vec::new(),
         siblings,
+        hooked: false,
     };
     let depths = x87::depths(entry, code).unwrap_or_else(|r| {
         refused.push(r);
@@ -1214,12 +1234,16 @@ fn lower_or(
             depth: depths.get(&pc).copied().unwrap_or(0),
             ..B::default()
         };
+        if let Some(&(idx, tick)) = env.coverage.and_then(|m| m.get(&pc)) {
+            b.op(Op::Cov { idx, tick });
+        }
         if env.barriers.contains(&pc) {
             b.op(Op::Barrier);
         }
         if let Some(&each) = env.spins.get(&pc) {
             b.op(Op::Spin(each));
         }
+        let mut cur_pc = pc;
         let mut part = 0;
         for (k, i) in is.iter().enumerate() {
             let refuse = |why| Refusal {
@@ -1245,6 +1269,7 @@ fn lower_or(
                     return Err(refused);
                 }
             };
+            let mut is_trap = false;
             let term = match step {
                 Step::Next if last => Term::Jump(goto(next)),
                 Step::Next => continue,
@@ -1255,9 +1280,16 @@ fn lower_or(
                     then: if last {
                         goto(next)
                     } else {
-                        To::Block(Label { pc, part: part + 1 })
+                        To::Block(Label {
+                            pc: cur_pc,
+                            part: part + 1,
+                        })
                     },
                 },
+                Step::Trap(code) => {
+                    is_trap = true;
+                    Term::Trap { code, at: i.ip32() }
+                }
                 Step::Gap => {
                     f.gaps.push(i.ip32());
                     Term::Jump(To::Out(ir::EXIT_GAP, i.ip32()))
@@ -1266,11 +1298,18 @@ fn lower_or(
             let gap = f.gaps.last() == Some(&i.ip32());
             let done = std::mem::take(&mut b);
             f.blocks.push(Block {
-                label: Label { pc, part },
+                label: Label { pc: cur_pc, part },
                 ops: done.ops,
                 term,
             });
-            part += 1;
+            if is_trap {
+                // If a handler continues execution past the trap (e.g. Rip += len), the next
+                // instruction starts a reachable entry block at `next`.
+                cur_pc = next;
+                part = 0;
+            } else {
+                part += 1;
+            }
             // What follows a gap in its block is never reached: the gap doesn't return.
             if gap {
                 break;

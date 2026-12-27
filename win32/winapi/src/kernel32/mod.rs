@@ -123,7 +123,7 @@ pub use procmem::*;
 pub use profile_wine::*;
 pub use resource::*;
 pub use seh::*;
-pub use state::{Lock, State, image_base, init_state, lock, mappings, start_ns};
+pub use state::{Lock, MappingsGuard, State, image_base, init_state, lock, mappings, start_ns};
 pub use strings::*;
 pub use sync::*;
 pub use system::*;
@@ -163,6 +163,16 @@ mod hardlink;
 pub use hardlink::*;
 mod namedpipe_call;
 pub use namedpipe_call::*;
+#[cfg(test)]
+mod nolock_cs_tests;
+#[cfg(test)]
+mod nolock_file_tests;
+#[cfg(test)]
+mod nolock_heap_vm_tests;
+#[cfg(test)]
+mod nolock_sync_tests;
+#[cfg(test)]
+mod nolock_tests;
 mod ntquery_file;
 pub(crate) mod overlapped;
 pub(crate) use ntquery_file::nt_query_information_file;
@@ -471,6 +481,8 @@ mod tests_unc_short;
 mod tests_valloc_fileview;
 #[cfg(test)]
 mod tests_veh;
+#[cfg(test)]
+mod tests_view_races;
 #[cfg(test)]
 mod tests_view_set_back;
 #[cfg(test)]

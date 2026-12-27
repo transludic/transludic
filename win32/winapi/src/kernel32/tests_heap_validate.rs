@@ -197,7 +197,6 @@ fn heap_validate_lfh_big_large_and_grown_segment_blocks() {
     );
 }
 
-#[cfg(feature = "interp")]
 #[test]
 fn heap_stdcall_from_interpreted_code() {
     in_own_process(

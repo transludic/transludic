@@ -730,3 +730,58 @@ fn dd1_concurrent_new_list_and_begin_do_not_block_other_thread_draw_or_upload() 
         );
     }
 }
+
+/// The last context goes while another thread makes the next one: that one keeps the display list
+/// it makes, and is current in its thread.
+#[test]
+fn a_context_made_while_the_last_one_goes_keeps_its_lists() {
+    use crate::test_util::{
+        THREADS_LIMIT, Watchdog, context, guest_thread, in_own_process_with_env,
+    };
+    use std::sync::mpsc;
+    let test = concat!(
+        module_path!(),
+        "::a_context_made_while_the_last_one_goes_keeps_its_lists"
+    );
+    in_own_process_with_env(test, &[("THESEUS_THREADS", "parallel")], || {
+        assert!(crate::gil::parallel());
+        crate::kernel32::init_state(0, 0..0);
+        crate::gil::first_thread();
+        let _watchdog = Watchdog::new("wglDeleteContext and a wglCreateContext");
+        let mut ctx = context();
+        crate::gl::exports::fresh();
+        crate::gl::make_current_on(true, 1);
+        let old = glGenLists(&mut ctx, 1);
+        assert_eq!(glIsList(&mut ctx, old), 1);
+        crate::gl::make_current_on(false, 1);
+
+        let (started, second) = mpsc::channel();
+        let (deleted, first_deleted) = mpsc::channel();
+        *crate::gl::TEST_LAST_CONTEXT_DELETED.lock().unwrap() = Some(Box::new(move || {
+            let (made, second_made) = mpsc::channel();
+            let thread = guest_thread(move || {
+                let mut ctx = context();
+                ctx.thread_id = 2;
+                crate::gl::create(64, 64);
+                crate::gl::make_current_on(true, 2);
+                let list = glGenLists(&mut ctx, 1);
+                assert_eq!(glIsList(&mut ctx, list), 1);
+                let _ = made.send(());
+                first_deleted.recv_timeout(THREADS_LIMIT).unwrap();
+                assert_eq!(
+                    glIsList(&mut ctx, list),
+                    1,
+                    "the new context's list is gone"
+                );
+            });
+            // Time for the second thread, which has to wait for this one.
+            let _ = second_made.recv_timeout(std::time::Duration::from_secs(1));
+            started.send(thread).unwrap();
+        }));
+        assert!(crate::gl::delete_context());
+        deleted.send(()).unwrap();
+        let thread = second.recv_timeout(THREADS_LIMIT).unwrap();
+        assert!(thread.join().is_ok());
+        assert!(crate::gl::live());
+    });
+}

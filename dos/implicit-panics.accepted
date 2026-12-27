@@ -504,6 +504,7 @@ lib.rs::int::index::ivt(&mutctx.memory)[interruptasusize] 1  # baseline
 lib.rs::irq16::index::ivt(&mutctx.memory)[vectorasusize] 1  # baseline
 lib.rs::ivt::unwrap::<[SegOfs]>::mut_from_prefix_with_elems(&mutmem.bytes,0x400).unwrap() 1  # memory is at least 1 MB, the IVT 1 KB
 lib.rs::run_loop::arith::i+=1 1  # baseline
+lib.rs::run_real_smc_miss::explicit::panic!("real-modeSMCmissfailedat{cs:04x}:{ip:04x}:{e}") 1  # unrecoverable real-mode SMC interpreter fault or step-budget exhaustion stops the run after reporting failure
 services.rs::mem_name::arith::addr-0x400 1  # baseline
 services.rs::note::arith::*n+=1 1  # baseline
 services.rs::port_name::arith::port-SB_BASE 1  # baseline

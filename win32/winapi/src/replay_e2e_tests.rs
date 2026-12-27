@@ -51,7 +51,8 @@ fn guest(ctx: &mut Context, _entry: u32) -> u32 {
     let p = ctx.memory.read::<u32>(ctx.cpu.regs.esp.wrapping_add(4));
     let v = ctx.memory.read::<u32>(p);
     if mode == READ_UNRECORDED {
-        let _ = ctx.memory.read::<u32>(UNREC);
+        // (black_box: an optimized build leaves out a read whose value nothing uses.)
+        std::hint::black_box(ctx.memory.read::<u32>(UNREC));
     }
     if mode == WRITE_UNRECORDED {
         ctx.memory.write::<u32>(STRAY, 1);

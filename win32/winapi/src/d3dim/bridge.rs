@@ -29,8 +29,6 @@
 
 // provenance-file: wine-informed dlls/wined3d/texture.c wined3d_texture_load_location (the location model); the hook points are ours
 
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::*;
@@ -67,7 +65,12 @@ pub struct Bridge {
 static BRIDGE: std::sync::Mutex<Option<Bridge>> = std::sync::Mutex::new(None);
 
 fn bridge() -> LockedState<Bridge> {
-    LockedState::from_or_init(&BRIDGE, Default::default)
+    LockedState::from_or_init_ranked(
+        &BRIDGE,
+        crate::gil::lock_audit::D3DIM_BRIDGE,
+        "d3dim::BRIDGE",
+        Default::default,
+    )
 }
 
 // Counters (condition 3 of the coordinator's go-ahead): totals, and the frames they span.
@@ -109,12 +112,6 @@ pub fn log_counters() {
 
 static USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-type SurfRc = Rc<RefCell<Surface>>;
-
-fn surface(this: u32) -> Option<SurfRc> {
-    surface_of(this).map(|(s, _)| s)
-}
-
 // provenance: wine-informed dlls/wined3d/texture.c wined3dformat_from_ddrawformat
 /// The d3d9 format of a ddraw surface's pixel format (Wine: wined3dformat_from_ddrawformat).
 pub fn format_of(s: &Surface) -> Option<u32> {
@@ -153,19 +150,19 @@ pub fn mirror(addr: u32) -> Option<Mirror> {
 
 /// The ddraw surface's creation interface (Surface::addr) for any of its interface pointers.
 pub fn addr_of(this: u32) -> Option<u32> {
-    surface(this).map(|s| s.borrow().addr)
+    surface_of(this).map(|(addr, _)| addr)
 }
 
 /// The GPU copy of surface `this` for `kind`, made on first use from its pixels.
 pub fn ensure_mirror(ctx: &mut Context, this: u32, kind: Kind) -> Option<Mirror> {
-    let s = surface(this)?;
-    let addr = s.borrow().addr;
+    let addr = addr_of(this)?;
     if let Some(m) = mirror(addr) {
         return Some(m);
     }
-    let (w, h, format) = {
-        let sb = s.borrow();
-        (sb.width, sb.height, format_of(&sb)?)
+    let (w, h, format, has_pixels) = {
+        let dd = crate::ddraw::lock();
+        let sb = dd.surface(addr)?;
+        (sb.width, sb.height, format_of(sb)?, sb.pixels.is_some())
     };
     if w == 0 || h == 0 {
         return None;
@@ -184,7 +181,7 @@ pub fn ensure_mirror(ctx: &mut Context, this: u32, kind: Kind) -> Option<Mirror>
         width: w,
         height: h,
         // What the program put in the surface before Direct3D used it goes to GL first.
-        sysmem_newer: s.borrow().pixels.is_some(),
+        sysmem_newer: has_pixels,
     };
     bridge().mirrors.insert(addr, m);
     Some(m)
@@ -196,18 +193,21 @@ fn bpp(format: u32) -> u32 {
 }
 
 /// Copy rows between a ddraw surface's pixels (its stride) and a mirror's guest copy (tight).
-fn copy_rows(ctx: &mut Context, s: &Surface, data: u32, to_mirror: bool) -> u64 {
-    let Some(px) = s.pixels else {
+fn copy_rows(ctx: &mut Context, addr: u32, data: u32, to_mirror: bool) -> u64 {
+    let Some((px, stride, rows)) = ({
+        let dd = crate::ddraw::lock();
+        dd.surface(addr)
+            .and_then(|s| Some((s.pixels?, s.stride(), s.rows())))
+    }) else {
         return 0;
     };
-    let Some(m) = mirror(s.addr) else {
+    let Some(m) = mirror(addr) else {
         return 0;
     };
     let row = m.width.saturating_mul(bpp(m.format)) as usize;
     let (pitch, _) = crate::d3d9::image_size(m.format, m.width, m.height);
-    let stride = s.stride();
     let mut moved = 0u64;
-    for y in 0..m.height.min(s.rows()) {
+    for y in 0..m.height.min(rows) {
         let (src, dst) = if to_mirror {
             (
                 px.wrapping_add(y.wrapping_mul(stride)),
@@ -239,17 +239,33 @@ pub fn before_gpu_use(ctx: &mut Context, this: u32, kind: Kind) -> Option<Mirror
     if !m.sysmem_newer {
         return Some(m);
     }
-    let s = surface(this)?;
+    let addr = addr_of(this)?;
+    // H80: clear `sysmem_newer` before copying (in addition to holding the unified ddraw API
+    // lock) so any concurrent CPU write/unlock that lands afterward is never lost.
+    if let Some(x) = bridge().mirrors.get_mut(&addr) {
+        x.sysmem_newer = false;
+    }
     if m.kind == Kind::Depth {
         // Wine: wined3d_texture_load_location to the GPU: the Z-buffer the program wrote (a
         // Lock, a Blt, DDBLT_DEPTHFILL) is uploaded (ddraw2.c test_depth_blit 1552).
         // Depth only: the GPU's stencil (draws, Clear(D3DCLEAR_STENCIL)) is never read back into
         // the guest copy, so the guest's stencil bits are stale and must not overwrite it.
-        let (depth, _) = get_depth(ctx, &s.borrow());
+        let (px, width, height, stride, pf) = {
+            let dd = crate::ddraw::lock();
+            let sb = dd.surface(addr)?;
+            (
+                sb.pixels,
+                sb.width,
+                sb.height,
+                sb.stride(),
+                sb.desc.ddpfPixelFormat.clone(),
+            )
+        };
+        let (depth, _) = get_depth(ctx, px, width, height, stride, &pf);
         // Every upload of a format with stencil bits: whether the guest's stencil is zero or
         // not, it may differ from the GPU's (Clear(D3DCLEAR_STENCIL), stencil draws), which
         // stays (review ddz2 round 1).
-        if s.borrow().desc.ddpfPixelFormat.dwBBitMask != 0 {
+        if pf.dwBBitMask != 0 {
             crate::faked::faked!(
                 "d3dim",
                 "a Z-buffer's stencil written by the CPU (Lock, Blt) isn't uploaded; the GPU keeps its own (and the guest copy never gets the GPU's)"
@@ -269,14 +285,10 @@ pub fn before_gpu_use(ctx: &mut Context, this: u32, kind: Kind) -> Option<Mirror
             );
         }
     } else if let Some((data, _)) = crate::d3d9::object_data(ctx, m.key) {
-        let n = copy_rows(ctx, &s.borrow(), data, true);
+        let n = copy_rows(ctx, addr, data, true);
         crate::d3d6::mark_written(m.key);
         UPLOADS.fetch_add(1, Relaxed);
         UPLOAD_BYTES.fetch_add(n, Relaxed);
-    }
-    let addr = s.borrow().addr;
-    if let Some(x) = bridge().mirrors.get_mut(&addr) {
-        x.sysmem_newer = false;
     }
     mirror(addr)
 }
@@ -285,10 +297,9 @@ pub fn before_gpu_use(ctx: &mut Context, this: u32, kind: Kind) -> Option<Mirror
 /// Before the CPU reads (or partly writes) surface `this`: read GL back into its guest copy if
 /// GL drew into it since (Wine: wined3d_texture_load_location to SYSMEM).
 pub fn before_cpu_read(ctx: &mut Context, this: u32) {
-    let Some(s) = surface(this) else {
+    let Some(addr) = addr_of(this) else {
         return;
     };
-    let addr = s.borrow().addr;
     let Some(m) = mirror(addr) else {
         return;
     };
@@ -309,11 +320,22 @@ pub fn before_cpu_read(ctx: &mut Context, this: u32) {
             );
             return;
         };
-        {
-            let mut sb = s.borrow_mut();
-            sb.lock(&mut ctx.memory);
-        }
-        let n = put_depth(ctx, &s.borrow(), m.width, &depth);
+        let Some((px, width, height, stride, pf)) = ({
+            let mut dd = crate::ddraw::lock();
+            dd.surface_mut(addr).map(|sb| {
+                let px = sb.lock(&mut ctx.memory);
+                (
+                    Some(px),
+                    sb.width,
+                    sb.height,
+                    sb.stride(),
+                    sb.desc.ddpfPixelFormat.clone(),
+                )
+            })
+        }) else {
+            return;
+        };
+        let n = put_depth(ctx, px, width, height, stride, &pf, m.width, &depth);
         crate::d3d6::clear_gl_newer(m.key);
         READBACKS.fetch_add(1, Relaxed);
         READBACK_BYTES.fetch_add(n, Relaxed);
@@ -325,10 +347,12 @@ pub fn before_cpu_read(ctx: &mut Context, this: u32) {
     };
     // Make sure the ddraw surface has pixels to take them.
     {
-        let mut sb = s.borrow_mut();
-        sb.lock(&mut ctx.memory);
+        let mut dd = crate::ddraw::lock();
+        if let Some(sb) = dd.surface_mut(addr) {
+            sb.lock(&mut ctx.memory);
+        }
     }
-    let n = copy_rows(ctx, &s.borrow(), data, false);
+    let n = copy_rows(ctx, addr, data, false);
     READBACKS.fetch_add(1, Relaxed);
     READBACK_BYTES.fetch_add(n, Relaxed);
 }
@@ -359,11 +383,19 @@ fn z_mask_from_depth(pf: &crate::ddraw::types::DDPIXELFORMAT) -> u32 {
 /// keep their guest values. dwZBufferBitDepth's size a pixel (16 bits: 2 bytes, else 4).
 /// (Wine: wined3d's depth download into the D3DFMT the mask describes: D16, D15S1, D24X8,
 /// D24S8, X8D24, D32.)
-fn put_depth(ctx: &mut Context, s: &Surface, width: u32, depth: &[u32]) -> u64 {
-    let Some(px) = s.pixels else {
+fn put_depth(
+    ctx: &mut Context,
+    pixels: Option<u32>,
+    surf_width: u32,
+    surf_height: u32,
+    stride: u32,
+    pf: &crate::ddraw::types::DDPIXELFORMAT,
+    width: u32,
+    depth: &[u32],
+) -> u64 {
+    let Some(px) = pixels else {
         return 0;
     };
-    let pf = &s.desc.ddpfPixelFormat;
     let bytes = if pf.dwRGBBitCount <= 16 { 2 } else { 4 };
     let mask = match pf.dwGBitMask {
         0 => z_mask_from_depth(pf),
@@ -380,16 +412,15 @@ fn put_depth(ctx: &mut Context, s: &Surface, width: u32, depth: &[u32]) -> u64 {
         };
         (z.wrapping_shl(shift) as u32) & mask
     };
-    let stride = s.stride();
     let mut moved = 0u64;
     let w = width as usize;
-    for y in 0..s.height as usize {
+    for y in 0..surf_height as usize {
         let Some(row) = depth.get(y.saturating_mul(w)..y.saturating_add(1).saturating_mul(w))
         else {
             break;
         };
         let base = px.wrapping_add((y as u32).wrapping_mul(stride));
-        for (x, &v) in row.iter().enumerate().take(s.width as usize) {
+        for (x, &v) in row.iter().enumerate().take(surf_width as usize) {
             let at = base.wrapping_add((x as u32).wrapping_mul(bytes));
             let z = scale(v);
             if bytes == 2 {
@@ -409,14 +440,20 @@ fn put_depth(ctx: &mut Context, s: &Surface, width: u32, depth: &[u32]) -> u64 {
 /// stencil values, row by row: put_depth's inverse. The depth is read at dwZBitMask (z_mask_from_depth
 /// when 0) and scaled to 24 bits (narrower: its top bits repeated below, so all ones is 1.0;
 /// wider: its top 24 bits); the stencil at dwStencilBitMask, its low 8 bits.
-fn get_depth(ctx: &Context, s: &Surface) -> (Vec<u32>, Vec<u8>) {
-    let n = (s.width as usize).saturating_mul(s.height as usize);
+fn get_depth(
+    ctx: &Context,
+    pixels: Option<u32>,
+    surf_width: u32,
+    surf_height: u32,
+    stride: u32,
+    pf: &crate::ddraw::types::DDPIXELFORMAT,
+) -> (Vec<u32>, Vec<u8>) {
+    let n = (surf_width as usize).saturating_mul(surf_height as usize);
     let (mut depth, mut stencil) = (Vec::new(), Vec::new());
-    let Some(px) = s.pixels else {
+    let Some(px) = pixels else {
         // No guest copy: nothing to upload (write_depth refuses the short list).
         return (depth, stencil);
     };
-    let pf = &s.desc.ddpfPixelFormat;
     let bytes = if pf.dwRGBBitCount <= 16 { 2 } else { 4 };
     let mask = match pf.dwGBitMask {
         0 => z_mask_from_depth(pf),
@@ -444,10 +481,9 @@ fn get_depth(ctx: &Context, s: &Surface) -> (Vec<u32>, Vec<u8>) {
     };
     depth.reserve_exact(n);
     stencil.reserve_exact(n);
-    let stride = s.stride();
-    for y in 0..s.height {
+    for y in 0..surf_height {
         let base = px.wrapping_add(y.wrapping_mul(stride));
-        for x in 0..s.width {
+        for x in 0..surf_width {
             let at = base.wrapping_add(x.wrapping_mul(bytes));
             let v = if bytes == 2 {
                 u32::from(ctx.memory.read::<u16>(at))
@@ -490,10 +526,9 @@ pub fn gpu_fill(
     value: u32,
     depth: bool,
 ) -> bool {
-    let Some(s) = surface(this) else {
+    let Some(addr) = addr_of(this) else {
         return false;
     };
-    let addr = s.borrow().addr;
     let Some(m) = mirror(addr) else {
         return false;
     };
@@ -656,8 +691,12 @@ pub fn ddraw_qi(ctx: &mut Context, this: u32, riid: u32, out: u32) -> Option<u32
 pub fn surface_qi(ctx: &mut Context, this: u32, riid: u32, out: u32) -> Option<u32> {
     let name = guid_name_at(ctx, riid);
     let g = guid_at(ctx, riid)?;
-    let s = surface(this)?;
-    if s.borrow().version == crate::ddraw::ddraw::SurfIface::V7 {
+    let addr = addr_of(this)?;
+    let version = {
+        let dd = crate::ddraw::lock();
+        dd.surface(addr)?.version
+    };
+    if version == crate::ddraw::ddraw::SurfIface::V7 {
         return None;
     }
     if g == IID_D3DDEVICE_WINED3D

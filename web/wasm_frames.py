@@ -9,7 +9,7 @@ bytes per crate; at start the page bounds nested calls by the largest (winapi pr
 web_depth_limit). That number is measured before the link, wasm-bindgen and wasm-opt, and covers
 neither the crate's functions left in Rust mode nor its Rust wrappers. So this reads the module
 that will run: the largest frame among its translated functions (IR functions by their names,
-t_/tg_/tcc_/x87_slow_ and an address; Rust ones by `::generated::`) must be within an eighth of
+t_/tg_/tr_/tm_/tcc_/x87_slow_ and an address; Rust ones by `::generated::`) must be within an eighth of
 what the bound is computed from, the larger of the crates' number and FRAME_MIN. The bound keeps
 a third of the stack in reserve, which covers that eighth (wasm-opt merging a helper into its
 only caller).
@@ -27,7 +27,7 @@ import sys
 # reads this line).
 FRAME_MIN = 128
 
-IR_NAME = re.compile(r"^(t|tg|tcc|x87_slow)_[0-9a-f]+(_|$)")
+IR_NAME = re.compile(r"^(t|tg|tr|tm|tcc|x87_slow)_[0-9a-f]+(_|$)")
 
 
 def leb(d, p):

@@ -203,36 +203,20 @@ impl Word for Option<&Handle> {
     }
 }
 
-/// Set while the page runs a buffer, one flag per buffer (see Host::run_gl).
-static BUSY: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
-
-/// Wait, giving other threads their turns, until the page is done with every buffer sent (see
-/// d3d9's wgpu/rec.rs `wait_idle`); for callers that hold no locks.
-pub fn wait_idle() {
-    if BUSY
-        .iter()
-        .any(|b| b.load(std::sync::atomic::Ordering::Acquire) != 0)
-    {
-        crate::gil::blocking(|| {
-            for b in &BUSY {
-                host::host().wait_gl(b);
-            }
-        });
-    }
-}
+use crate::webgpu::rec::PageBuffers;
+pub use crate::webgpu::rec::wait_idle;
 
 /// A buffer this big goes to the page before the frame ends (a level's textures, uploaded in
 /// one frame), so buffers stay small: wasm memory never shrinks.
 const SEND_BYTES: usize = 4 << 20;
 
 pub struct Gl {
+    busy: PageBuffers,
     /// The commands being recorded, and the buffer sent before them (which the page may still be
-    /// running); `slot` is the BUSY flag of the one being recorded.
+    /// running); `slot` is the completion flag of the one being recorded.
     cmds: RefCell<Vec<u32>>,
     sent: RefCell<Vec<u32>>,
-    slot: Cell<usize>,
-    /// The last handle given out.
-    handles: Cell<u32>,
+    slot: Cell<bool>,
     /// THESEUS_GL_STATS: frames, command bytes and nanoseconds spent waiting for the page.
     stats: Option<Cell<(u32, u64, u64)>>,
     /// The WebGL extensions the page found (THESEUS_WEBGL_EXT, comma-separated: web/host.ts
@@ -257,8 +241,8 @@ impl Gl {
         Gl {
             cmds: RefCell::new(Vec::new()),
             sent: RefCell::new(Vec::new()),
-            slot: Cell::new(0),
-            handles: Cell::new(0),
+            slot: Cell::new(false),
+            busy: PageBuffers::new(),
             stats: host::env_var("THESEUS_GL_STATS").map(|_| Cell::new((0, 0, 0))),
             extensions: host::env_var("THESEUS_WEBGL_EXT")
                 .unwrap_or_default()
@@ -302,8 +286,9 @@ impl Gl {
     }
 
     fn handle(&self) -> Handle {
-        let h = self.handles.get() + 1;
-        self.handles.set(h);
+        // The page has one object table, including across drawing threads.
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let h = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Handle(NonZeroU32::new(h).unwrap())
     }
 
@@ -316,18 +301,28 @@ impl Gl {
         h
     }
 
+    /// Publish this thread's work before a context passes to another recorder.
+    pub(super) fn release(&self) {
+        if !self.cmds.borrow().is_empty() {
+            self.send(false);
+        }
+        for flag in self.busy.0.iter() {
+            host::host().wait_gl(flag);
+        }
+    }
+
     /// Have the page run what is recorded (`frame`: a whole frame), and go on recording in the
     /// other buffer once the page is done with it.
     fn send(&self, frame: bool) {
         let slot = self.slot.get();
         let bytes = {
             let cmds = self.cmds.borrow();
-            host::host().run_gl(&cmds, &BUSY[slot], frame);
+            host::host().run_gl(&cmds, self.busy.flag(slot), frame);
             cmds.len() * 4
         };
         let start = self.stats.as_ref().map(|_| host::host().time_ns());
-        host::host().wait_gl(&BUSY[slot ^ 1]);
-        self.slot.set(slot ^ 1);
+        host::host().wait_gl(self.busy.flag(!slot));
+        self.slot.set(!slot);
         self.sent.swap(&self.cmds);
         self.cmds.borrow_mut().clear();
         if let (Some(stats), Some(start)) = (&self.stats, start) {
@@ -572,7 +567,7 @@ impl Gl {
         self.call(Op::ReadPixels, &args);
         let slot = self.slot.get();
         self.send(false);
-        host::host().wait_gl(&BUSY[slot]);
+        host::host().wait_gl(self.busy.flag(slot));
     }
 }
 

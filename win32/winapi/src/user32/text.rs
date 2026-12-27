@@ -678,7 +678,7 @@ fn draw_text_ex_a(
 
 // Wine: dlls/user32/text.c DrawTextExW (no string or DC: 0; a count of 0 the line height; then
 // a DRAWTEXTPARAMS of the wrong size: 0)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DrawTextExW(
     ctx: &mut Context,
     hdc: HDC,
@@ -694,7 +694,7 @@ pub fn DrawTextExW(
 
 // Wine: dlls/user32/text.c DrawTextExA (no DC: ERROR_INVALID_HANDLE; the text through the
 // DC font's code page, GdiGetCodePage)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DrawTextExA(
     ctx: &mut Context,
     hdc: HDC,
@@ -725,7 +725,7 @@ fn draw_text_params(format: u32) -> (Option<Dtp>, u32) {
 }
 
 // Wine: dlls/user32/text.c DrawTextW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DrawTextW(
     ctx: &mut Context,
     hdc: HDC,
@@ -739,7 +739,7 @@ pub fn DrawTextW(
 }
 
 // Wine: dlls/user32/text.c DrawTextA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DrawTextA(
     ctx: &mut Context,
     hdc: HDC,
@@ -859,7 +859,7 @@ fn read_tab_stops(ctx: &Context, n: i32, addr: u32) -> Vec<i32> {
 }
 
 // Wine: dlls/user32/text.c TabbedTextOutW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn TabbedTextOutW(
     ctx: &mut Context,
     hdc: HDC,
@@ -880,7 +880,7 @@ pub fn TabbedTextOutW(
 }
 
 // Wine: dlls/user32/text.c TabbedTextOutA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn TabbedTextOutA(
     ctx: &mut Context,
     hdc: HDC,
@@ -901,7 +901,7 @@ pub fn TabbedTextOutA(
 }
 
 // Wine: dlls/user32/text.c GetTabbedTextExtentW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetTabbedTextExtentW(
     ctx: &mut Context,
     hdc: HDC,
@@ -919,7 +919,7 @@ pub fn GetTabbedTextExtentW(
 }
 
 // Wine: dlls/user32/text.c GetTabbedTextExtentA
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetTabbedTextExtentA(
     ctx: &mut Context,
     hdc: HDC,

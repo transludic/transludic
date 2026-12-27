@@ -556,7 +556,12 @@ pub fn display_mode() -> (u32, u32, u32) {
 }
 
 pub fn lock() -> LockedState<State> {
-    LockedState::from_or_init(&STATE, Default::default)
+    LockedState::from_or_init_ranked(
+        &STATE,
+        crate::gil::lock_audit::D3D6_D3D8,
+        "d3d6::STATE",
+        Default::default,
+    )
 }
 
 fn note(name: &'static str) {
@@ -2008,6 +2013,7 @@ fn flush_primary(ctx: &mut Context) {
     if !present_due(host::host().time(), LAST_PRESENT.load(Relaxed)) {
         return;
     }
+    let _api = crate::ddraw::api_lock();
     let primary = lock().primary;
     if primary == 0 {
         PRIMARY_PENDING.store(false, Relaxed);
@@ -2332,7 +2338,9 @@ fn fill(ctx: &mut Context, this: u32, r: [i32; 4], color: u32) -> u32 {
 /// Call a guest enumeration callback for each item; stops when it returns 0 (DDENUMRET_CANCEL).
 fn enumerate(ctx: &mut Context, cb: u32, items: &[Vec<u32>]) {
     for args in items {
-        if ctx.call_guest(Cont(Context::enter_func, cb), args) == 0 {
+        let r =
+            crate::ddraw::without_api_lock(|| ctx.call_guest(Cont(Context::enter_func, cb), args));
+        if r == 0 {
             break;
         }
     }
@@ -2413,10 +2421,12 @@ pub fn DirectDrawEnumerateA(ctx: &mut Context, lpCallback: u32, lpContext: u32) 
     }
     let desc = guest_str(ctx, "Primary Display Driver");
     let name = guest_str(ctx, "display");
-    ctx.call_guest(
-        Cont(Context::enter_func, lpCallback),
-        &[0, desc, name, lpContext],
-    );
+    crate::ddraw::without_api_lock(|| {
+        ctx.call_guest(
+            Cont(Context::enter_func, lpCallback),
+            &[0, desc, name, lpContext],
+        );
+    });
     heap_free(ctx, desc);
     heap_free(ctx, name);
     DD_OK
@@ -2439,10 +2449,12 @@ pub fn DirectDrawEnumerateExA(
     }
     let desc = guest_str(ctx, "Primary Display Driver");
     let name = guest_str(ctx, "display");
-    ctx.call_guest(
-        Cont(Context::enter_func, lpCallback),
-        &[0, desc, name, lpContext, 0],
-    );
+    crate::ddraw::without_api_lock(|| {
+        ctx.call_guest(
+            Cont(Context::enter_func, lpCallback),
+            &[0, desc, name, lpContext, 0],
+        );
+    });
     heap_free(ctx, desc);
     heap_free(ctx, name);
     DD_OK

@@ -19,6 +19,7 @@ mod ringpool;
 #[cfg(not(target_family = "wasm"))]
 mod sdl;
 mod single_thread;
+pub mod stack;
 pub mod vclock;
 #[cfg(not(target_family = "wasm"))]
 pub use sdl::*;
@@ -647,7 +648,9 @@ pub fn spawn_thread(name: String, f: Box<dyn FnOnce() + Send>) -> Result<(), Str
     return wasm::spawn_thread(&name, f);
     #[cfg(all(target_family = "wasm", not(feature = "wasm_worker")))]
     return Err(format!("{name}: no threads without worker mode"));
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(not(target_family = "wasm"), unix))]
+    return stack::spawn_protected_thread(name, f);
+    #[cfg(all(not(target_family = "wasm"), not(unix)))]
     std::thread::Builder::new()
         .name(name)
         .spawn(f)

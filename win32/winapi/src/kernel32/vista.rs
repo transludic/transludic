@@ -71,7 +71,8 @@ pub fn InitializeSListHead(ctx: &mut Context, ListHead: u32) {
 /// whole header, as Windows does it, so it stays atomic against guest code doing its own
 /// cmpxchg8b on the header and against threads running in parallel; the depth and the sequence
 /// count up. Wine: dlls/ntdll/sync.c RtlInterlockedPushEntrySList (32-bit header).
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): 64-bit atomic CAS on guest memory.
+#[win32_derive::dllexport(nolock)]
 pub fn InterlockedPushEntrySList(ctx: &mut Context, ListHead: u32, ListEntry: u32) -> u32 {
     let mut old = ctx.memory.atomic_load::<u64>(ListHead);
     loop {
@@ -455,7 +456,9 @@ pub fn IsDebuggerPresent(_ctx: &mut Context) -> bool {
     false
 }
 
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): host monotonic clock read.
+// Wine: dlls/kernelbase/sync.c GetTickCount64
+#[win32_derive::dllexport(nolock)]
 pub fn GetTickCount64(_ctx: &mut Context) -> u64 {
     host::host().time() as u64
 }
@@ -713,7 +716,7 @@ pub fn GlobalMemoryStatusEx(ctx: &mut Context, lpBuffer: u32) -> bool {
 
 /// GetPhysicallyInstalledSystemMemory: reports TotalPhys in KiB.
 // Wine: dlls/kernelbase/memory.c GetPhysicallyInstalledSystemMemory
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetPhysicallyInstalledSystemMemory(ctx: &mut Context, TotalMemoryInKilobytes: u32) -> bool {
     if TotalMemoryInKilobytes == 0 {
         set_last_error(87); // ERROR_INVALID_PARAMETER
@@ -728,11 +731,13 @@ pub fn GetPhysicallyInstalledSystemMemory(ctx: &mut Context, TotalMemoryInKiloby
     true
 }
 
-#[win32_derive::dllexport]
+// Wine: dlls/kernelbase/memory.c VirtualLock
+#[win32_derive::dllexport(nolock)]
 pub fn VirtualLock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
     true
 }
-#[win32_derive::dllexport]
+// Wine: dlls/kernelbase/memory.c VirtualUnlock
+#[win32_derive::dllexport(nolock)]
 pub fn VirtualUnlock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
     true
 }
@@ -742,7 +747,7 @@ pub fn VirtualUnlock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
 /// LocalAlloc: a fixed block's pointer (a 0-byte one allowed) or a moveable block's handle
 /// (hlocal.rs); NULL with ERROR_NOT_ENOUGH_MEMORY when the heap can't give it (issue 1086).
 // Wine: dlls/kernelbase/memory.c LocalAlloc
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LocalAlloc(ctx: &mut Context, uFlags: u32, uBytes: u32) -> u32 {
     super::hlocal::local_alloc(ctx, uFlags, uBytes)
 }
@@ -770,7 +775,7 @@ pub fn lstrcpynA(ctx: &mut Context, lpString1: u32, lpString2: u32, iMaxLength: 
 /// and always writes a NUL terminator when `iMaxLength != 0`.
 // Wine: dlls/kernelbase/string.c KERNELBASE_lstrcpynW
 // provenance: wine-port dlls/kernelbase/string.c KERNELBASE_lstrcpynW (LGPL-2.1-or-later)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn lstrcpynW(ctx: &mut Context, lpString1: u32, lpString2: u32, iMaxLength: i32) -> u32 {
     let mut count = iMaxLength as u32;
     if count == 0 {
@@ -1160,23 +1165,25 @@ pub fn FreeResource(_ctx: &mut Context, hResData: u32) -> bool {
 // --- files ----------------------------------------------------------------------------------
 
 // Wine: dlls/kernelbase/file.c GetFileSizeEx
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetFileSizeEx(ctx: &mut Context, hFile: HANDLE, lpFileSize: u32) -> bool {
-    let mut k = lock();
+    let k = super::lock_io(hFile.to_raw());
     if matches!(k.objects.get(hFile), Some(Object::Nul(_))) {
         drop(k);
         ctx.memory.write::<u64>(lpFileSize, 0);
         return true;
     }
-    let Some(Object::File(file)) = k.objects.get_mut(hFile) else {
+    let Some(Object::File(file)) = k.objects.get(hFile) else {
         drop(k);
         set_last_error(ERROR_INVALID_HANDLE);
         return false;
     };
-    let pos = file.stream_position().unwrap_or(0);
-    let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
-    let _ = file.seek(SeekFrom::Start(pos));
+    let file = file.clone();
+    let waiting = super::file::start_io_wait(hFile.to_raw());
     drop(k);
+    let len = super::file::host_io(|| file.size());
+    drop(waiting);
+    super::file::finish_nolock_io();
     ctx.memory.write::<u64>(lpFileSize, len);
     true
 }
@@ -1184,7 +1191,7 @@ pub fn GetFileSizeEx(ctx: &mut Context, hFile: HANDLE, lpFileSize: u32) -> bool 
 /// liDistanceToMove is a LARGE_INTEGER passed by value: two stack slots.
 // Wine: dlls/kernelbase/file.c SetFilePointerEx (NtSetInformationFile FilePositionInformation;
 // I/O on a synchronous handle is serialized: lock_io)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetFilePointerEx(
     ctx: &mut Context,
     hFile: HANDLE,
@@ -1203,7 +1210,7 @@ pub fn SetFilePointerEx(
             return false;
         }
     };
-    let mut k = super::file::lock_io(hFile.to_raw());
+    let k = super::file::lock_io(hFile.to_raw());
     if matches!(k.objects.get(hFile), Some(Object::Nul(_))) {
         drop(k);
         if lpNewFilePointer != 0 {
@@ -1211,13 +1218,17 @@ pub fn SetFilePointerEx(
         }
         return true;
     }
-    let Some(Object::File(file)) = k.objects.get_mut(hFile) else {
+    let Some(Object::File(file)) = k.objects.get(hFile) else {
         drop(k);
         set_last_error(ERROR_INVALID_HANDLE);
         return false;
     };
-    let r = file.seek(from);
+    let file = file.clone();
+    let waiting = super::file::start_io_wait(hFile.to_raw());
     drop(k);
+    let r = super::file::host_io(|| file.get().seek(from));
+    drop(waiting);
+    super::file::finish_nolock_io();
     match r {
         Ok(pos) => {
             if lpNewFilePointer != 0 {
@@ -1507,14 +1518,19 @@ pub(crate) fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u
     if unique != 0 {
         return (format!("{base}{unique:X}.tmp"), unique);
     }
-    let mut last = LAST_TEMP.lock().unwrap_or_else(|e| e.into_inner());
-    let mut num = (crate::idle::clock_ns().checked_div(1_000_000).unwrap_or(0) as u32) & 0xffff;
-    if last.wrapping_sub(num) < 10 {
-        num = last.wrapping_add(1);
-    }
-    if num == 0 {
-        num = 1;
-    }
+    // Release LAST_TEMP before calling create_file so blocking host opens never hold a
+    // mutex across create_file / gil::blocking (par4-astra 4076f765b).
+    let num = {
+        let last = *LAST_TEMP.lock().unwrap_or_else(|e| e.into_inner());
+        let mut num = (crate::idle::clock_ns().checked_div(1_000_000).unwrap_or(0) as u32) & 0xffff;
+        if last.wrapping_sub(num) < 10 {
+            num = last.wrapping_add(1);
+        }
+        if num == 0 {
+            num = 1;
+        }
+        num
+    };
     let mut unique = num;
     loop {
         let name = format!("{base}{unique:X}.tmp");
@@ -1527,7 +1543,7 @@ pub(crate) fn temp_file_name(dir: &str, prefix: &str, unique: u32) -> (String, u
         );
         if !h.is_invalid() {
             super::event::close(h);
-            *last = unique;
+            *LAST_TEMP.lock().unwrap_or_else(|e| e.into_inner()) = unique;
             return (name, unique);
         }
         let err = kernel32::last_error();
@@ -1662,12 +1678,12 @@ pub(super) fn keep_mapped_file(
 }
 
 /// A mapping (made of the file `file`) was closed: a file kept only for mappings goes when the
-/// last of them does, returning the released internal handle so the caller can finish close
-/// cleanup outside kernel32's lock.
+/// last of them does, returning the released internal handle and object so the caller can drop
+/// the file and finish close cleanup outside kernel32's lock.
 pub(super) fn release_mapped_file(
     objects: &mut crate::handle::Handles<Object>,
     file: HANDLE,
-) -> Option<HANDLE> {
+) -> Option<(HANDLE, Object)> {
     let mut kept = KEPT_FILES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1679,8 +1695,7 @@ pub(super) fn release_mapped_file(
         return None;
     }
     kept.retain(|&k| k != file);
-    objects.remove(file);
-    Some(file)
+    objects.remove(file).map(|obj| (file, obj))
 }
 
 impl FileMapping {
@@ -1812,11 +1827,21 @@ struct ViewBacking {
     host_path: Option<std::path::PathBuf>,
     /// A writable view's `file_len` bytes as they were read from the file or last written to it:
     /// what differs from them in the view is what the program changed. Empty for other views.
-    /// Locked before the kernel32 state, never the other way round.
+    /// The kernel32 state is locked, and an operation on the handle waited for, before it, never
+    /// while it is held. The file is locked while it is held (flush_file_view_range); who has the
+    /// file first takes only a new view's, which no other thread knows yet (map_view_internal).
     clean: Arc<Mutex<Vec<u8>>>,
 }
 
 static VIEW_BACKINGS: Mutex<Vec<ViewBacking>> = Mutex::new(Vec::new());
+
+/// Run once, just after a new view's bytes were read from its file.
+#[cfg(test)]
+pub(super) static TEST_VIEW_READ: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+/// Run once, when a view is about to show the bytes that a WriteFile, or another view's flush, wrote.
+#[cfg(test)]
+pub(super) static TEST_SHOW_IN_VIEW: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
 /// The host/Windows file path backing a file-mapped view covering `addr`, if any.
 pub(super) fn mapped_view_path(addr: u32) -> Option<String> {
@@ -2084,10 +2109,15 @@ fn create_file_mapping(
         set_last_error(0);
         return h;
     }
+    if dwMaximumSizeHigh == 0 && dwMaximumSizeLow == 0 {
+        // The size query below uses the file position. Wait before looking up the name, which
+        // another thread could claim while we wait (par4-astra 5e62ebab2).
+        drop(super::lock_io(hFile.to_raw()));
+    }
     if let Some(h) = existing_mapping(&name) {
         return h;
     }
-    let mut k = lock();
+    let mut k = super::lock_io(hFile.to_raw());
     let Some(Object::File(file)) = k.objects.get_mut(hFile) else {
         log::warn!("CreateFileMappingA({hFile:?}): only file-backed mappings are supported");
         drop(k);
@@ -2101,9 +2131,10 @@ fn create_file_mapping(
         return HANDLE::null();
     }
     let max = (dwMaximumSizeHigh as u64) << 32 | dwMaximumSizeLow as u64;
-    let pos = file.stream_position().unwrap_or(0);
-    let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
-    let _ = file.seek(SeekFrom::Start(pos));
+    let mut f = file.get();
+    let pos = f.stream_position().unwrap_or(0);
+    let len = f.seek(SeekFrom::End(0)).unwrap_or(0);
+    let _ = f.seek(SeekFrom::Start(pos));
     // Wine: server/mapping.c create_mapping: the size of an empty file is no size
     // (STATUS_MAPPED_FILE_SIZE_ZERO: ERROR_FILE_INVALID); past the file's end, a mapping that
     // can't write the file (dlls/ntdll/unix/sync.c NtCreateSection: only PAGE_READWRITE and
@@ -2112,13 +2143,15 @@ fn create_file_mapping(
     // file to the mapping's size (grow_file; Microsoft's CreateFileMapping docs say the same)
     // (kernel32 tests file.c test_MapFile 3252-3276).
     if max == 0 && len == 0 {
+        drop(f);
         drop(k);
         set_last_error(1006); // ERROR_FILE_INVALID
         return HANDLE::null();
     }
     if max > len {
         let writes = matches!(flProtect & 0xff, 0x04 | 0x40) && flProtect & 0x0100_0000 == 0;
-        if !writes || max >> 54 != 0 || file.set_len(max).is_err() {
+        if !writes || max >> 54 != 0 || f.set_len(max).is_err() {
+            drop(f);
             drop(k);
             set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return HANDLE::null();
@@ -2128,11 +2161,11 @@ fn create_file_mapping(
     const SEC_IMAGE: u32 = 0x0100_0000;
     let image = flProtect & SEC_IMAGE != 0;
     let pe_info = if image {
-        let cur = file.stream_position().unwrap_or(0);
-        let _ = file.seek(SeekFrom::Start(0));
+        let cur = f.stream_position().unwrap_or(0);
+        let _ = f.seek(SeekFrom::Start(0));
         let mut data = Vec::new();
-        let _ = file.read_to_end(&mut data);
-        let _ = file.seek(SeekFrom::Start(cur));
+        let _ = f.read_to_end(&mut data);
+        let _ = f.seek(SeekFrom::Start(cur));
         let parsed = parse_pe_section_info(&data);
         if parsed.is_some() {
             crate::faked::faked!(
@@ -2151,6 +2184,7 @@ fn create_file_mapping(
     } else {
         None
     };
+    drop(f);
     let h = k.objects.add(Object::FileMapping(FileMapping {
         file: hFile,
         size,
@@ -2198,7 +2232,10 @@ fn map_view_internal(
     dwNumberOfBytesToMap: u32,
     req_base: Option<u32>,
 ) -> (u32, u32) {
-    let mut k = lock();
+    let mut k = super::file::lock_io_for(|k| match k.objects.get(hFileMappingObject) {
+        Some(Object::FileMapping(m)) if m.memory.is_none() => Some(m.file.to_raw()),
+        _ => None,
+    });
     let alias_access = k.objects.alias_access(hFileMappingObject);
     let Some(Object::FileMapping(m)) = k.objects.get(hFileMappingObject) else {
         log::warn!("MapViewOfFile({hFileMappingObject:?}): not a file mapping");
@@ -2237,8 +2274,11 @@ fn map_view_internal(
             set_last_error(487); // ERROR_INVALID_ADDRESS
             return (0, 0);
         }
-        drop(k);
+        // Take the shared-memory hold while `kernel32::STATE` is still locked so a concurrent
+        // `CloseHandle` on the last mapping handle cannot release `addr` before the view pins it
+        // (H146). `SHARED` is a leaf mutex and never acquires `kernel32::STATE`.
         shared_hold(addr);
+        drop(k);
         SHARED_VIEWS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2295,16 +2335,39 @@ fn map_view_internal(
     } else {
         super::state::mappings().alloc(desc.clone(), alloc_len)
     };
+    let view_prot = view_protection(dwDesiredAccess);
+    let writable = !image && matches!(view_prot, 0x04 | 0x40);
+    let host_path = super::file::handle_path(file_h.to_raw());
+    let mut file = file.get();
     let pos = file.stream_position().unwrap_or(0);
     // (The mapping allocator handed out [addr, addr+alloc_len): guest memory, so the slice is
     // there; taken checked all the same, issue 1086.)
     let Some(buf) = crate::guest::bytes_mut(&mut ctx.memory, addr, len as usize) else {
+        drop(file);
         drop(k);
         super::state::mappings().remove(addr, &desc);
         set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return (0, 0);
     };
     buf.fill(0);
+    // The view is known, with `clean` locked, before the file is read: what a WriteFile through
+    // another handle writes meanwhile is either read here or shown in the view afterwards.
+    let clean = Arc::<Mutex<Vec<u8>>>::default();
+    let mut read = clean
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    VIEW_BACKINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(ViewBacking {
+            view_addr: addr,
+            file_len: len,
+            file_handle: file_h,
+            file_offset: offset,
+            writable,
+            host_path: host_path.clone(),
+            clean: clean.clone(),
+        });
     if layout_image && let Some(ref pe) = pe_info {
         // Lay out PE headers at offset 0 and each section at its VirtualAddress.
         // Wine: dlls/ntdll/unix/virtual.c map_image_into_view (2964-3022): skip sections
@@ -2321,7 +2384,7 @@ fn map_view_internal(
         }
         .min(buf.len());
         if let Some(hdr) = buf.get_mut(..hdr_len) {
-            read_file_at(file, 0, hdr);
+            read_file_at(&mut file, 0, hdr);
         }
         let section_align =
             if pe.section_alignment.is_power_of_two() && pe.section_alignment >= 0x1000 {
@@ -2355,16 +2418,37 @@ fn map_view_internal(
             if copy_len > 0
                 && let Some(dst) = buf.get_mut(dst_start..dst_start.saturating_add(copy_len))
             {
-                read_file_at(file, file_start as u64, dst);
+                read_file_at(&mut file, file_start as u64, dst);
             }
         }
     } else {
-        read_file_at(file, offset, buf);
+        read_file_at(&mut file, offset, buf);
     }
     let _ = file.seek(SeekFrom::Start(pos));
-    let view_prot = view_protection(dwDesiredAccess);
-    let writable = !image && matches!(view_prot, 0x04 | 0x40);
-    let host_path = super::file::handle_path(file_h.to_raw());
+    drop(file);
+    #[cfg(test)]
+    if let Some(f) = TEST_VIEW_READ
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        f();
+    }
+    if writable {
+        let Some(copy) = copy_of(buf) else {
+            drop(read);
+            VIEW_BACKINGS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .retain(|b| !Arc::ptr_eq(&b.clean, &clean));
+            drop(k);
+            super::state::mappings().remove(addr, &desc);
+            set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return (0, 0);
+        };
+        *read = copy;
+    }
+    drop(read);
     let view_path = host_path.as_ref().map(|p| p.to_string_lossy().into_owned());
     super::k32file3::view_mapped(hFileMappingObject.to_raw(), addr);
     drop(k);
@@ -2376,19 +2460,6 @@ fn map_view_internal(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((addr, view_len, path));
     }
-    VIEW_BACKINGS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(ViewBacking {
-            view_addr: addr,
-            file_len: len,
-            file_handle: file_h,
-            file_offset: offset,
-            writable,
-            host_path,
-            // (map_view fills it, without the kernel32 lock.)
-            clean: Default::default(),
-        });
     VIEWS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2404,9 +2475,9 @@ fn copy_of(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(copy)
 }
 
-/// A view (its address and length, 0 if it can't be made), and for a writable view of a file the
-/// bytes that its changes are found by. The error is ERROR_NOT_ENOUGH_MEMORY when the host has no
-/// memory for those (Microsoft, MapViewOfFile: NULL, and GetLastError has the reason).
+/// A view (its address and length, 0 if it can't be made). The error is ERROR_NOT_ENOUGH_MEMORY
+/// also when the host has no memory for the bytes that a writable view of a file keeps to find its
+/// changes by (Microsoft, MapViewOfFile: NULL, and GetLastError has the reason).
 fn map_view(
     ctx: &mut Context,
     mapping: HANDLE,
@@ -2416,50 +2487,23 @@ fn map_view(
     base: Option<u32>,
 ) -> (u32, u32) {
     let made = map_view_internal(ctx, mapping, access, offset, size, base);
-    let backing = VIEW_BACKINGS
+    let writable = VIEW_BACKINGS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
-        .find(|b| made.0 != 0 && b.view_addr == made.0 && b.writable)
-        .cloned();
-    let Some(backing) = backing else {
-        return made;
-    };
-    crate::faked::faked!(
-        kind: "differs",
-        "kernel32",
-        "MapViewOfFile: a writable view of a file is a copy, and only FlushViewOfFile writes its changes to the file (not UnmapViewOfFile, nor the program's end)"
-    );
-    if !remember_clean(&ctx.memory, &backing) {
-        UnmapViewOfFile(ctx, made.0);
-        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return (0, 0);
+        .any(|b| made.0 != 0 && b.view_addr == made.0 && b.writable);
+    if writable {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "MapViewOfFile: a writable view of a file is a copy, and only FlushViewOfFile writes its changes to the file (not UnmapViewOfFile, nor the program's end)"
+        );
     }
     made
 }
 
-/// Gives a new view its `clean` bytes if it has none yet; false when the host has no memory for
-/// them. Not to be called with the kernel32 state locked.
-fn remember_clean(mem: &runtime::Memory, backing: &ViewBacking) -> bool {
-    let mut clean = backing
-        .clean
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !clean.is_empty() {
-        return true;
-    }
-    let bytes = crate::guest::bytes(mem, backing.view_addr, backing.file_len as usize);
-    match bytes.and_then(copy_of) {
-        Some(copy) => {
-            *clean = copy;
-            true
-        }
-        None => false,
-    }
-}
-
 // Wine: dlls/kernelbase/memory.c MapViewOfFile (MapViewOfFileEx, NtMapViewOfSection)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn MapViewOfFile(
     ctx: &mut Context,
     hFileMappingObject: HANDLE,
@@ -2481,7 +2525,7 @@ pub fn MapViewOfFile(
 }
 
 // Wine: dlls/kernelbase/memory.c MapViewOfFileEx
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn MapViewOfFileEx(
     ctx: &mut Context,
     hFileMappingObject: HANDLE,
@@ -2651,6 +2695,16 @@ fn show_in_view(
         log::warn!("a view of a file misses {count} bytes just written: no memory to copy them");
         return;
     };
+    #[cfg(test)]
+    {
+        let hook = TEST_SHOW_IN_VIEW
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(f) = hook {
+            f();
+        }
+    }
     let mut clean = view
         .clean
         .lock()
@@ -2690,13 +2744,14 @@ fn changed_runs(now: &[u8], then: &[u8]) -> Vec<(usize, usize)> {
 /// view never extends its file). The view's handle is written through while it names the file the
 /// view was mapped from (its file position is kept); if that handle is closed, or can't write
 /// (the program opened the file again), the file is reopened by its host path. The bytes written,
-/// as `(start, end)` counted from `start`.
+/// as `(start, end)` counted from `start`, and what keeps another operation on the handle waiting
+/// (in parallel mode) until the caller has shown them in the file's other views.
 fn flush_file_view_range(
     mem: &runtime::Memory,
     backing: &ViewBacking,
     start: u32,
     end: u32,
-) -> std::io::Result<Vec<(usize, usize)>> {
+) -> std::io::Result<(Option<super::file::IoWaiting>, Vec<(usize, usize)>)> {
     let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "view out of range");
     let first = start.checked_sub(backing.view_addr).ok_or_else(invalid)?;
     let len = end.checked_sub(start).ok_or_else(invalid)? as usize;
@@ -2705,6 +2760,11 @@ fn flush_file_view_range(
         .checked_add(u64::from(first))
         .ok_or_else(invalid)?;
     let first = first as usize;
+    // Before `clean`: this waits for an operation on the handle to end, and in its thread a
+    // WriteFile shows its bytes in the views (show_in_view), for which it needs `clean`.
+    let waiting; // (Declared first, so that an error drops it last, without the kernel32 lock.)
+    let k = super::lock_io(backing.file_handle.to_raw());
+    waiting = super::file::start_io_wait(backing.file_handle.to_raw());
     let mut clean = backing
         .clean
         .lock()
@@ -2717,7 +2777,7 @@ fn flush_file_view_range(
     let now = copy_of(now).ok_or(std::io::ErrorKind::OutOfMemory)?;
     let runs = changed_runs(&now, clean);
     if runs.is_empty() {
-        return Ok(runs);
+        return Ok((waiting, runs));
     }
     let mut write_to = |file: &mut host::fs::File| -> std::io::Result<Vec<(usize, usize)>> {
         let in_file = file.seek(SeekFrom::End(0))?.saturating_sub(file_pos);
@@ -2738,23 +2798,49 @@ fn flush_file_view_range(
         file.flush()?;
         Ok(written)
     };
-    {
-        let mut k = lock();
-        let same_file = super::file::handle_path(backing.file_handle.to_raw())
-            .is_some_and(|p| backing.host_path.as_ref() == Some(&p));
-        if same_file && let Some(Object::File(file)) = k.objects.get_mut(backing.file_handle) {
-            let saved = file.stream_position();
-            let written = write_to(file);
-            if let Ok(pos) = saved {
-                let _ = file.seek(SeekFrom::Start(pos));
-            }
-            if written.is_ok() {
-                return written;
-            }
+    let same_file = super::file::handle_path(backing.file_handle.to_raw())
+        .is_some_and(|p| backing.host_path.as_ref() == Some(&p));
+    if same_file && let Some(Object::File(file)) = k.objects.get(backing.file_handle) {
+        let mut file = file.get();
+        let saved = file.stream_position();
+        let written = write_to(&mut file);
+        if let Ok(pos) = saved {
+            let _ = file.seek(SeekFrom::Start(pos));
+        }
+        if let Ok(written) = written {
+            return Ok((waiting, written));
         }
     }
+    drop(k);
     let path = backing.host_path.as_ref().ok_or_else(invalid)?;
-    write_to(&mut host::fs::OpenOptions::new().write(true).open(path)?)
+    let written = write_to(&mut host::fs::OpenOptions::new().write(true).open(path)?)?;
+    Ok((waiting, written))
+}
+
+/// Shows the bytes that a flush of `backing` wrote (`written`, counted from guest address `start`)
+/// in the file's other writable views.
+fn show_in_other_views(
+    mem: &mut runtime::Memory,
+    backing: &ViewBacking,
+    start: u32,
+    written: &[(usize, usize)],
+) {
+    let Some(path) = backing.host_path.as_deref() else {
+        return;
+    };
+    let mut others = writable_views(path);
+    others.retain(|view| view.view_addr != backing.view_addr);
+    for view in &others {
+        for &(from, to) in written {
+            // (Offsets in a view, which is in guest memory: they fit.)
+            let (from, len) = (from as u32, to.saturating_sub(from) as u32);
+            let at = start.wrapping_add(from);
+            let offset = backing
+                .file_offset
+                .saturating_add(u64::from(at.wrapping_sub(backing.view_addr)));
+            show_in_view(mem, view, offset, (at, len), false);
+        }
+    }
 }
 
 /// FlushViewOfFile. Wine: NtFlushVirtualMemory rounds the address down to a page and needs
@@ -2770,7 +2856,7 @@ fn flush_file_view_range(
 /// testdata/view_set_back.wine.txt).
 // provenance: wine-informed dlls/kernelbase/memory.c FlushViewOfFile
 // Wine: dlls/kernelbase/memory.c FlushViewOfFile; dlls/ntdll/unix/virtual.c NtFlushVirtualMemory
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn FlushViewOfFile(ctx: &mut Context, lpBaseAddress: u32, dwNumberOfBytesToFlush: u32) -> bool {
     const ERROR_WRITE_FAULT: u32 = 29;
     const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -2822,25 +2908,14 @@ pub fn FlushViewOfFile(ctx: &mut Context, lpBaseAddress: u32, dwNumberOfBytesToF
     if end <= start {
         return true;
     }
-    let Ok(written) = flush_file_view_range(&ctx.memory, &b, start, end) else {
+    let flushed = flush_file_view_range(&ctx.memory, &b, start, end).map(|(waiting, written)| {
+        show_in_other_views(&mut ctx.memory, &b, start, &written);
+        drop(waiting);
+    });
+    super::file::finish_nolock_io();
+    if flushed.is_err() {
         set_last_error(ERROR_WRITE_FAULT);
         return false;
-    };
-    let Some(path) = b.host_path.as_deref() else {
-        return true;
-    };
-    let mut others = writable_views(path);
-    others.retain(|view| view.view_addr != b.view_addr);
-    for view in &others {
-        for &(from, to) in &written {
-            // (Offsets in a view, which is in guest memory: they fit.)
-            let (from, len) = (from as u32, to.saturating_sub(from) as u32);
-            let at = start.wrapping_add(from);
-            let offset = b
-                .file_offset
-                .saturating_add(u64::from(at.wrapping_sub(b.view_addr)));
-            show_in_view(&mut ctx.memory, view, offset, (at, len), false);
-        }
     }
     true
 }
@@ -3516,5 +3591,108 @@ mod temp_tests {
             assert_eq!(kernel32::last_error(), ERROR_INVALID_PARAMETER);
             let _ = std::fs::remove_dir_all(&root);
         });
+    }
+
+    /// H146: `MapViewOfFile` on a paging-file shared mapping must call `shared_hold` before
+    /// dropping `kernel32::STATE` so a concurrent `CloseHandle` cannot drop the shared mapping's
+    /// last hold between lookup and pinning.
+    #[test]
+    fn h146_map_view_shared_hold_survives_concurrent_close() {
+        crate::test_util::in_own_process_with_env(
+            concat!(
+                module_path!(),
+                "::h146_map_view_shared_hold_survives_concurrent_close"
+            ),
+            &[
+                ("THESEUS_THREADS", "parallel"),
+                ("THESEUS_STRICT_LOCKS", "1"),
+            ],
+            || {
+                use std::sync::{Arc, Barrier};
+
+                let mut ctx = crate::test_util::context_with(0x40_0000);
+                kernel32::init_state(0, 0..0);
+                {
+                    let mut m = kernel32::mappings();
+                    m.set_limit(0x40_0000);
+                    m.reserve(runtime::Mapping {
+                        desc: "test low".into(),
+                        addr: 0,
+                        size: 0x10_0000,
+                        section: false,
+                    });
+                }
+
+                // H188: one deterministic round where MapViewOfFile maps before the closing
+                // thread starts CloseHandle, guaranteeing the SHARED hold survives close even if
+                // the closer wins every concurrent race below.
+                let mut mapped = 0u32;
+                {
+                    let h = CreateFileMappingA(
+                        &mut ctx,
+                        crate::HANDLE::from_raw(u32::MAX), // INVALID_HANDLE_VALUE
+                        0,
+                        0x04, // PAGE_READWRITE
+                        0,
+                        0x1000,
+                        0,
+                    );
+                    assert!(!h.is_null());
+                    let view = MapViewOfFile(&mut ctx, h, 0x04 | 0x02, 0, 0, 0);
+                    assert_ne!(view, 0, "H188: deterministic MapViewOfFile must succeed");
+                    let closer = std::thread::spawn(move || {
+                        let mut c2 = crate::test_util::context_with(0x1000);
+                        assert!(kernel32::CloseHandle(&mut c2, h));
+                    });
+                    closer.join().unwrap();
+                    let held = shared().iter().any(|e| holds(e, view) && e.2 >= 1);
+                    assert!(
+                        held,
+                        "H146: mapped shared view {view:#x} lost its SHARED hold after CloseHandle"
+                    );
+                    assert!(UnmapViewOfFile(&mut ctx, view));
+                    mapped += 1;
+                }
+
+                for _ in 0..200 {
+                    let h = CreateFileMappingA(
+                        &mut ctx,
+                        crate::HANDLE::from_raw(u32::MAX), // INVALID_HANDLE_VALUE
+                        0,
+                        0x04, // PAGE_READWRITE
+                        0,
+                        0x1000,
+                        0,
+                    );
+                    assert!(!h.is_null());
+
+                    let barrier = Arc::new(Barrier::new(2));
+                    let b2 = barrier.clone();
+                    let closer = std::thread::spawn(move || {
+                        let mut c2 = crate::test_util::context_with(0x1000);
+                        b2.wait();
+                        assert!(kernel32::CloseHandle(&mut c2, h));
+                    });
+
+                    barrier.wait();
+                    let view = MapViewOfFile(&mut ctx, h, 0x04 | 0x02, 0, 0, 0);
+                    closer.join().unwrap();
+
+                    if view != 0 {
+                        mapped += 1;
+                        let held = shared().iter().any(|e| holds(e, view) && e.2 >= 1);
+                        assert!(
+                            held,
+                            "H146: mapped shared view {view:#x} lost its SHARED hold during concurrent CloseHandle"
+                        );
+                        assert!(UnmapViewOfFile(&mut ctx, view));
+                    }
+                }
+                assert!(
+                    mapped > 0,
+                    "H164: expected at least one MapViewOfFile to succeed across 200 concurrent CloseHandle iterations"
+                );
+            },
+        );
     }
 }

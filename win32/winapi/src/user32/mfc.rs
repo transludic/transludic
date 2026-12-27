@@ -10,7 +10,7 @@ use crate::{Ptr, RECT, user32::HWND};
 
 /// Wine: dlls/win32u/window.c NtUserBeginDeferWindowPos: a negative count is
 /// ERROR_INVALID_PARAMETER and NULL; else a handle the positions are added to.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn BeginDeferWindowPos(_ctx: &mut Context, nNumWindows: i32) -> u32 {
     if nNumWindows < 0 {
         crate::kernel32::set_last_error(87);
@@ -23,7 +23,7 @@ pub fn BeginDeferWindowPos(_ctx: &mut Context, nNumWindows: i32) -> u32 {
 /// Wine: dlls/win32u/window.c NtUserDeferWindowPosAndBand: the position kept for
 /// EndDeferWindowPos (NULL for a window that isn't one). Here it is applied at once (faked:
 /// the windows move one by one, not together).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DeferWindowPos(
     ctx: &mut Context,
     hWinPosInfo: u32,
@@ -49,13 +49,13 @@ pub fn DeferWindowPos(
 
 /// Wine: dlls/win32u/window.c NtUserEndDeferWindowPos: TRUE (the positions were applied by
 /// DeferWindowPos here); FALSE for NULL.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn EndDeferWindowPos(_ctx: &mut Context, hWinPosInfo: u32) -> bool {
     hWinPosInfo != 0
 }
 
 /// Dialogs here have no controls: no next tab item (faked: NULL).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetNextDlgTabItem(_ctx: &mut Context, _hDlg: HWND, _hCtl: HWND, _bPrevious: bool) -> HWND {
     crate::faked::faked!(
         "user32",
@@ -66,7 +66,7 @@ pub fn GetNextDlgTabItem(_ctx: &mut Context, _hDlg: HWND, _hCtl: HWND, _bPreviou
 
 /// Wine: dlls/user32/text.c GrayStringA (draws the string grayed, through the callback or
 /// TextOut). Not drawn here: FALSE (faked).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GrayStringA(
     _ctx: &mut Context,
     _hDC: u32,
@@ -168,14 +168,14 @@ fn set_scroll(s: &mut [i32; 4], mask: u32, min: i32, max: i32, page: i32, pos: i
 }
 
 /// Wine: dlls/user32/scroll.c GetScrollPos.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetScrollPos(_ctx: &mut Context, hWnd: HWND, nBar: i32) -> i32 {
     scroll_bar(hWnd, nBar, |s| s[3]).unwrap_or(0)
 }
 
 /// Wine: dlls/win32u/scroll.c NtUserSetScrollPos (set_scroll_info SIF_POS | SIF_RETURNPREV):
 /// the previous position; the new one clamped.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetScrollPos(_ctx: &mut Context, hWnd: HWND, nBar: i32, nPos: i32, _bRedraw: bool) -> i32 {
     scroll_bar(hWnd, nBar, |s| {
         set_scroll(s, SIF_POS | SIF_RETURNPREV, 0, 0, 0, nPos)
@@ -187,7 +187,7 @@ pub fn SetScrollPos(_ctx: &mut Context, hWnd: HWND, nBar: i32, nPos: i32, _bRedr
 /// becomes (0, 0)) and TRUE. Microsoft documents that nMaxPos - nMinPos must not be more than
 /// MAXLONG: a wider range is FALSE, ERROR_INVALID_SCROLLBAR_RANGE (1448), nothing set
 /// (Microsoft first; Wine sets (0, 0) there too).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetScrollRange(
     _ctx: &mut Context,
     hWnd: HWND,
@@ -317,7 +317,7 @@ pub fn EnableScrollBar(ctx: &mut Context, hWnd: HWND, wSBflags: u32, wArrows: u3
 /// Wine: dlls/win32u/scroll.c NtUserSetScrollInfo (set_scroll_info): 0 for a SCROLLINFO whose
 /// cbSize is neither 28 nor 24 or whose fMask has unknown bits (validate_scroll_info); else
 /// the new position.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetScrollInfo(ctx: &mut Context, hwnd: HWND, nBar: i32, lpsi: u32, _redraw: bool) -> i32 {
     let Some(si) =
         crate::guest::user_bytes(&ctx.memory, lpsi, 24).and_then(|b| <[u8; 24]>::try_from(b).ok())
@@ -422,7 +422,7 @@ fn get_scroll_info(ctx: &mut Context, hwnd: HWND, bar: i32, lpsi: u32) -> bool {
 
 /// Wine: dlls/user32/scroll.c GetScrollInfo: SB_CTL is asked of the window itself
 /// (SBM_GETSCROLLINFO; TRUE whatever it does), the window's bars of win32u's get_scroll_info.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetScrollInfo(ctx: &mut Context, hwnd: HWND, nBar: i32, lpsi: u32) -> bool {
     const SBM_GETSCROLLINFO: u32 = 0x00ea;
     if nBar == SB_CTL {
@@ -440,7 +440,7 @@ pub(crate) fn scroll_bar_get_info(ctx: &mut Context, hwnd: HWND, lpsi: u32) -> O
 }
 
 /// Scroll bars aren't drawn here (faked: TRUE).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ShowScrollBar(_ctx: &mut Context, hWnd: HWND, wBar: i32, _bShow: bool) -> bool {
     crate::faked::faked!("user32", "ShowScrollBar: no scroll bar is drawn");
     super::wnd::is_window(hWnd.to_raw()) && (0..=3).contains(&wBar)
@@ -449,7 +449,7 @@ pub fn ShowScrollBar(_ctx: &mut Context, hWnd: HWND, wBar: i32, _bShow: bool) ->
 /// Wine: dlls/user32/win.c ScrollWindow: NtUserScrollWindowEx with SW_INVALIDATE | SW_ERASE |
 /// SW_NODCCACHE (the window DC's logical units), and SW_SCROLLCHILDREN without a scroll
 /// rectangle (dce.rs scroll_window_ex, which says what is faked).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ScrollWindow(
     ctx: &mut Context,
     hWnd: HWND,
@@ -473,7 +473,7 @@ pub fn ScrollWindow(
 }
 
 /// Owned popups aren't shown or hidden as a group here (faked: TRUE).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ShowOwnedPopups(_ctx: &mut Context, _hWnd: HWND, _fShow: bool) -> bool {
     crate::faked::faked!("user32", "ShowOwnedPopups: the popups are left as they are");
     true
@@ -488,7 +488,7 @@ fn dde_packed(msg: u32) -> bool {
 /// Wine: dlls/user32/dde_misc.c UnpackDDElParam: WM_DDE_EXECUTE's lParam is its data
 /// (*puiLo 0, *puiHi the lParam); another unpacked lParam's low and high words; a packed one's
 /// pair isn't read here (faked: FALSE, both outputs 0, as Wine's failure path).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn UnpackDDElParam(ctx: &mut Context, msg: u32, lParam: u32, puiLo: u32, puiHi: u32) -> bool {
     const WM_DDE_EXECUTE: u32 = 0x3e8;
     let (lo, hi, ok) = if dde_packed(msg) {
@@ -514,7 +514,7 @@ pub fn UnpackDDElParam(ctx: &mut Context, msg: u32, lParam: u32, puiLo: u32, pui
 /// Wine: dlls/user32/dde_misc.c ReuseDDElParam: to WM_DDE_EXECUTE, uiHi (its data); to another
 /// unpacked message, MAKELPARAM(uiLo, uiHi); to a packed one (a global pair), not made here
 /// (faked: the lParam unchanged when it was packed, else 0).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ReuseDDElParam(
     _ctx: &mut Context,
     lParam: u32,

@@ -159,10 +159,12 @@ fn render_target_follows_the_back_buffer() {
             );
             let b1 = next(ctx, front);
             let b2 = next(ctx, b1);
-            d3d9::lock().render_targets[0] = obj(b1);
+            let b1_obj = obj(b1);
+            d3d9::lock().render_targets[0] = b1_obj;
             for _ in 0..3 {
                 assert_eq!(IDirectDrawSurface4::Flip(ctx, front, 0, 0), DD_OK);
-                assert_eq!(d3d9::lock().render_targets[0], obj(b1));
+                let rt = d3d9::lock().render_targets[0];
+                assert_eq!(rt, obj(b1));
             }
             assert_ne!(obj(b1), obj(b2));
         },

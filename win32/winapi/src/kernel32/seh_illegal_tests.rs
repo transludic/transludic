@@ -4,7 +4,8 @@
 //! the faulting EIP), the CONTEXT as RaiseException's.
 
 use super::*;
-use crate::test_util::{CALLBACK_C, context};
+use crate::test_util::{CALLBACK_C, ON_CALLBACK, context};
+use std::{cell::RefCell, rc::Rc};
 
 const FS: u32 = 0x5000;
 const FRAME: u32 = 0x5100;
@@ -18,34 +19,39 @@ fn invalid_opcode_calls_the_first_handler() {
     ctx.memory.write::<u32>(FS, FRAME);
     ctx.cpu.regs.eax = 0x1234;
     let esp = ctx.cpu.regs.esp;
+    let seen = Rc::new(RefCell::new(false));
+    let s = seen.clone();
+    ON_CALLBACK.with(|c| {
+        *c.borrow_mut() = Some(Box::new(move |ctx, addr, a| {
+            assert_eq!(addr, CALLBACK_C, "the head frame's handler runs first");
+            let m = &ctx.memory;
+            let (rec, frame, cx) = (a[0], a[1], a[2]);
+            assert_eq!(frame, FRAME);
+            assert_eq!(
+                m.read::<u32>(rec),
+                0xc000_001d,
+                "EXCEPTION_ILLEGAL_INSTRUCTION"
+            );
+            assert_eq!(m.read::<u32>(rec + 4), 0, "continuable");
+            assert_eq!(
+                m.read::<u32>(rec + 12),
+                0x40_1000,
+                "ExceptionAddress: the instruction"
+            );
+            assert_eq!(m.read::<u32>(rec + 16), 0, "no parameters");
+            assert_eq!(
+                m.read::<u32>(cx + CTX_EIP),
+                0x40_1000,
+                "a fault: Eip is the instruction"
+            );
+            assert_eq!(m.read::<u32>(cx + CTX_ESP), esp);
+            assert_eq!(m.read::<u32>(cx + CTX_EAX), 0x1234);
+            *s.borrow_mut() = true;
+            ctx.cpu.regs.eax = 0;
+        }))
+    });
     let to = seh_illegal_instruction(&mut ctx, 0x40_1000);
-    assert_eq!(to, Some(CALLBACK_C), "the head frame's handler runs next");
-    let sp = ctx.cpu.regs.esp;
-    let m = &ctx.memory;
-    assert_eq!(m.read::<u32>(sp), SEH_AFTER_HANDLER);
-    let (rec, frame, cx) = (
-        m.read::<u32>(sp + 4),
-        m.read::<u32>(sp + 8),
-        m.read::<u32>(sp + 12),
-    );
-    assert_eq!(frame, FRAME);
-    assert_eq!(
-        m.read::<u32>(rec),
-        0xc000_001d,
-        "EXCEPTION_ILLEGAL_INSTRUCTION"
-    );
-    assert_eq!(m.read::<u32>(rec + 4), 0, "continuable");
-    assert_eq!(
-        m.read::<u32>(rec + 12),
-        0x40_1000,
-        "ExceptionAddress: the instruction"
-    );
-    assert_eq!(m.read::<u32>(rec + 16), 0, "no parameters");
-    assert_eq!(
-        m.read::<u32>(cx + CTX_EIP),
-        0x40_1000,
-        "a fault: Eip is the instruction"
-    );
-    assert_eq!(m.read::<u32>(cx + CTX_ESP), esp);
-    assert_eq!(m.read::<u32>(cx + CTX_EAX), 0x1234);
+    ON_CALLBACK.with(|c| *c.borrow_mut() = None);
+    assert!(*seen.borrow(), "the head frame's handler ran");
+    assert_eq!(to, Some(0x40_1000));
 }
