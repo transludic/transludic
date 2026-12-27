@@ -402,6 +402,8 @@ mod tests_overlapped_x64;
 #[cfg(test)]
 mod tests_path_long;
 #[cfg(test)]
+mod tests_pointers_x64;
+#[cfg(test)]
 mod tests_profile_wine;
 #[cfg(test)]
 mod tests_pseudo;

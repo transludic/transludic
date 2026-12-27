@@ -101,8 +101,15 @@ pub fn CreatePipe(
         }));
         (r, w)
     };
-    ctx.memory.write::<u32>(hReadPipe, r.to_raw());
-    ctx.memory.write::<u32>(hWritePipe, w.to_raw());
+    for (at, h) in [(hReadPipe, r), (hWritePipe, w)] {
+        if !crate::guest::write_handle(ctx, at, h.to_raw()) {
+            crate::kernel32::close(r);
+            crate::kernel32::close(w);
+            crate::guest::bad_pointer("CreatePipe", at);
+            super::set_last_error(crate::guest::ERROR_NOACCESS);
+            return false;
+        }
+    }
     true
 }
 

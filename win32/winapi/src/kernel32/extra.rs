@@ -327,7 +327,9 @@ fn get_full_path_name(
             }
             _ => 0,
         };
-        ctx.memory.write::<u32>(file_part, ptr);
+        if !crate::guest::write_ptr(ctx, file_part, u64::from(ptr)) {
+            crate::guest::bad_pointer("GetFullPathName", file_part);
+        }
     }
     len
 }
@@ -1340,9 +1342,10 @@ pub fn GetProcessAffinityMask(
     lpProcessAffinityMask: u32,
     lpSystemAffinityMask: u32,
 ) -> bool {
+    // Both are DWORD_PTR.
     for p in [lpProcessAffinityMask, lpSystemAffinityMask] {
-        if p != 0 {
-            ctx.memory.write::<u32>(p, 1);
+        if p != 0 && !crate::guest::write_ptr(ctx, p, 1) {
+            crate::guest::bad_pointer("GetProcessAffinityMask", p);
         }
     }
     true
@@ -1413,11 +1416,12 @@ pub fn ReadProcessMemory(
     nSize: u32,
     lpNumberOfBytesRead: u32,
 ) -> bool {
+    let count = crate::guest::ptr_size(ctx); // *lpNumberOfBytesRead is a SIZE_T
     // Wine: dlls/ntdll/unix/virtual.c NtReadVirtualMemory checks the buffer first: a NULL (page
     // 0 included) or unmapped one is STATUS_ACCESS_VIOLATION, ERROR_NOACCESS, nothing read.
     if !guest_range_mapped(lpBuffer, nSize) {
-        if lpNumberOfBytesRead != 0 && guest_range_mapped(lpNumberOfBytesRead, 4) {
-            ctx.memory.write::<u32>(lpNumberOfBytesRead, 0);
+        if lpNumberOfBytesRead != 0 && guest_range_mapped(lpNumberOfBytesRead, count) {
+            crate::guest::write_ptr(ctx, lpNumberOfBytesRead, 0);
         }
         // (The real result, not a stand-in for a fault: no faked line.)
         log::warn!("ReadProcessMemory: buffer {lpBuffer:#x} ({nSize:#x} bytes) isn't writable");
@@ -1426,8 +1430,8 @@ pub fn ReadProcessMemory(
     }
     // Wine: server/process.c DECL_HANDLER(read_process_memory) (PROCESS_VM_READ)
     if !super::selfproc::allows(hProcess, super::selfproc::PROCESS_VM_READ) {
-        if lpNumberOfBytesRead != 0 && guest_range_mapped(lpNumberOfBytesRead, 4) {
-            ctx.memory.write::<u32>(lpNumberOfBytesRead, 0);
+        if lpNumberOfBytesRead != 0 && guest_range_mapped(lpNumberOfBytesRead, count) {
+            crate::guest::write_ptr(ctx, lpNumberOfBytesRead, 0);
         }
         set_last_error(5); // ERROR_ACCESS_DENIED
         return false;
@@ -1435,9 +1439,11 @@ pub fn ReadProcessMemory(
     match super::child::suspended_read(hProcess, lpBaseAddress, nSize) {
         Ok(data) => {
             let ok = data.is_some_and(|d| crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &d));
-            if lpNumberOfBytesRead != 0 && mapped(super::mappings().vec(), lpNumberOfBytesRead, 4) {
-                ctx.memory
-                    .write::<u32>(lpNumberOfBytesRead, if ok { nSize } else { 0 });
+            if lpNumberOfBytesRead != 0
+                && mapped(super::mappings().vec(), lpNumberOfBytesRead, count)
+            {
+                let read = if ok { nSize } else { 0 };
+                crate::guest::write_ptr(ctx, lpNumberOfBytesRead, u64::from(read));
             }
             if !ok {
                 set_last_error(ERROR_PARTIAL_COPY);
@@ -1459,8 +1465,8 @@ pub fn ReadProcessMemory(
         log::warn!(
             "ReadProcessMemory({lpBaseAddress:#x}, {lpBuffer:#x}, {nSize:#x}): outside guest memory"
         );
-        if lpNumberOfBytesRead != 0 && mapped(super::mappings().vec(), lpNumberOfBytesRead, 4) {
-            ctx.memory.write::<u32>(lpNumberOfBytesRead, 0);
+        if lpNumberOfBytesRead != 0 && mapped(super::mappings().vec(), lpNumberOfBytesRead, count) {
+            crate::guest::write_ptr(ctx, lpNumberOfBytesRead, 0);
         }
         set_last_error(ERROR_PARTIAL_COPY);
         return false;
@@ -1468,7 +1474,7 @@ pub fn ReadProcessMemory(
     let data = ctx.memory[lpBaseAddress..][..nSize as usize].to_vec();
     ctx.memory[lpBuffer..][..nSize as usize].copy_from_slice(&data);
     if lpNumberOfBytesRead != 0 {
-        ctx.memory.write::<u32>(lpNumberOfBytesRead, nSize);
+        crate::guest::write_ptr(ctx, lpNumberOfBytesRead, u64::from(nSize));
     }
     true
 }

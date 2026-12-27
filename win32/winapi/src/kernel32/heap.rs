@@ -511,9 +511,14 @@ pub fn GetProcessHeaps(ctx: &mut Context, NumberOfHeaps: u32, ProcessHeaps: u32)
     };
     let total = list.len() as u32;
     if total <= NumberOfHeaps {
+        let size = crate::guest::ptr_size(ctx); // sizeof(HANDLE)
         for (i, h) in list.iter().enumerate() {
-            ctx.memory
-                .write::<u32>(ProcessHeaps.wrapping_add(4u32.wrapping_mul(i as u32)), *h);
+            let at = ProcessHeaps.wrapping_add(size.wrapping_mul(i as u32));
+            if !crate::guest::write_handle(ctx, at, *h) {
+                crate::guest::bad_pointer("GetProcessHeaps", at);
+                kernel32::set_last_error(998); // ERROR_NOACCESS
+                return 0;
+            }
         }
     }
     total
@@ -1634,9 +1639,8 @@ pub fn HeapQueryInformation(
         kernel32::set_last_error(998); // ERROR_NOACCESS
         return false;
     };
-    if ReturnLength != 0
-        && !crate::guest::write_bytes(&mut ctx.memory, ReturnLength, &4u32.to_le_bytes())
-    {
+    // ReturnLength is a PSIZE_T.
+    if ReturnLength != 0 && !crate::guest::write_ptr(ctx, ReturnLength, 4) {
         crate::guest::bad_pointer("HeapQueryInformation", ReturnLength);
         return false;
     }

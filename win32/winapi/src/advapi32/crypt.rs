@@ -467,6 +467,23 @@ fn acquire_context(
     true
 }
 
+/// HCRYPTPROV is a ULONG_PTR, so a 64-bit caller's *phProv is 8 bytes. acquire_context stores
+/// the low four; after a call that succeeded (a new handle, or CRYPT_DELETEKEYSET's 0) the other
+/// four are filled in. `ok` is passed through.
+fn widen_provider(ctx: &mut Context, phProv: u32, ok: bool) -> bool {
+    if ok && ctx.cpu.long_mode() {
+        let stored = crate::guest::user_bytes(&ctx.memory, phProv, 4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes);
+        if let Some(h) = stored
+            && !crate::guest::write_handle(ctx, phProv, h)
+        {
+            crate::guest::bad_pointer("CryptAcquireContext", phProv);
+        }
+    }
+    ok
+}
+
 /// CryptAcquireContextA: acquires an in-memory RSA/AES cryptographic provider context.
 // Wine: dlls/advapi32/crypt.c CryptAcquireContextA -> CryptAcquireContextW
 #[win32_derive::dllexport]
@@ -480,7 +497,8 @@ pub fn CryptAcquireContextA(
 ) -> bool {
     let container = (szContainer != 0).then(|| super::ansi_arg(ctx, szContainer));
     let provider = (szProvider != 0).then(|| super::ansi_arg(ctx, szProvider));
-    acquire_context(ctx, phProv, container, provider, dwProvType, dwFlags)
+    let ok = acquire_context(ctx, phProv, container, provider, dwProvType, dwFlags);
+    widen_provider(ctx, phProv, ok)
 }
 
 /// CryptAcquireContextW: wide variant of CryptAcquireContextA.
@@ -496,7 +514,8 @@ pub fn CryptAcquireContextW(
 ) -> bool {
     let container = (szContainer != 0).then(|| super::wide_arg(ctx, szContainer));
     let provider = (szProvider != 0).then(|| super::wide_arg(ctx, szProvider));
-    acquire_context(ctx, phProv, container, provider, dwProvType, dwFlags)
+    let ok = acquire_context(ctx, phProv, container, provider, dwProvType, dwFlags);
+    widen_provider(ctx, phProv, ok)
 }
 
 /// CryptContextAddRef: increments the reference count of a provider context.
@@ -735,7 +754,7 @@ pub fn CryptCreateHash(
             },
         );
     });
-    if !crate::guest::write_user(&mut ctx.memory, phHash, &handle.to_le_bytes()) {
+    if !crate::guest::write_handle(ctx, phHash, handle) {
         with_state(|s| {
             s.hashes.remove(&handle);
         });

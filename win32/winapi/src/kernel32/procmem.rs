@@ -151,12 +151,13 @@ pub fn K32EnumProcessModules(
         return false;
     }
     let modules = super::dll::module_list(ctx);
-    let total_bytes = (modules.len() as u32).saturating_mul(4);
-    let cap = (cb >> 2) as usize;
+    let size = crate::guest::ptr_size(ctx); // sizeof(HMODULE)
+    let total_bytes = (modules.len() as u32).saturating_mul(size);
+    let cap = cb.checked_div(size).unwrap_or(0) as usize;
     let count = modules.len().min(cap);
     for (i, &(base, _, _)) in modules.iter().take(count).enumerate() {
-        let dst = lphModule.wrapping_add((i as u32).wrapping_mul(4));
-        if !crate::guest::write_user(&mut ctx.memory, dst, &base.to_le_bytes()) {
+        let dst = lphModule.wrapping_add((i as u32).wrapping_mul(size));
+        if !crate::guest::write_ptr(ctx, dst, u64::from(base)) {
             crate::guest::bad_pointer("EnumProcessModules", dst);
             super::set_last_error(ERROR_NOACCESS);
             return false;

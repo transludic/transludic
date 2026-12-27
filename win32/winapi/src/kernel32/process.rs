@@ -576,7 +576,7 @@ pub fn DuplicateHandle(
             super::selfproc::map_access(dwDesiredAccess)
         };
         let dup = super::selfproc::open(access);
-        if !crate::guest::write_bytes(&mut ctx.memory, lpTargetHandle, &dup.to_le_bytes()) {
+        if !crate::guest::write_handle(ctx, lpTargetHandle, dup) {
             super::selfproc::close(dup);
             crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
             return false;
@@ -597,9 +597,7 @@ pub fn DuplicateHandle(
             super::selfproc::map_access(dwDesiredAccess)
         };
         let dup = super::selfproc::open(access);
-        if lpTargetHandle != 0
-            && !crate::guest::write_bytes(&mut ctx.memory, lpTargetHandle, &dup.to_le_bytes())
-        {
+        if lpTargetHandle != 0 && !crate::guest::write_handle(ctx, lpTargetHandle, dup) {
             super::selfproc::close(dup);
             crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
             return false;
@@ -633,13 +631,7 @@ pub fn DuplicateHandle(
         dup
     } {
         // DUPLICATE_CLOSE_SOURCE closes the source.
-        if lpTargetHandle != 0
-            && !crate::guest::write_bytes(
-                &mut ctx.memory,
-                lpTargetHandle,
-                &dup.to_raw().to_le_bytes(),
-            )
-        {
+        if lpTargetHandle != 0 && !crate::guest::write_handle(ctx, lpTargetHandle, dup.to_raw()) {
             kernel32::close(dup);
             crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
             return false;
@@ -703,9 +695,7 @@ pub fn DuplicateHandle(
             }
         }
     };
-    if lpTargetHandle != 0
-        && !crate::guest::write_bytes(&mut ctx.memory, lpTargetHandle, &target.to_le_bytes())
-    {
+    if lpTargetHandle != 0 && !crate::guest::write_handle(ctx, lpTargetHandle, target) {
         if added_in_lock && dwOptions & DUPLICATE_CLOSE_SOURCE == 0 {
             if counted {
                 kernel32::close(crate::HANDLE::from_raw(target));

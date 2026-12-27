@@ -348,8 +348,10 @@ fn put_search_result(
         let at = full.rsplit_once('\\').map_or(0, |(dir, _)| {
             (dir.encode_utf16().count() as u32).wrapping_add(1)
         });
-        ctx.memory
-            .write::<u32>(file_part, buf.wrapping_add(at.wrapping_mul(unit)));
+        let part = buf.wrapping_add(at.wrapping_mul(unit));
+        if !crate::guest::write_ptr(ctx, file_part, u64::from(part)) {
+            crate::guest::bad_pointer("SearchPath", file_part);
+        }
     }
     len
 }
