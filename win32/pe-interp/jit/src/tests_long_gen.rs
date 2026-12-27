@@ -743,26 +743,6 @@ const MISSING_FROM_FRONT_LONG: &[(Mnemonic, &str)] = {
         (Popf, "flags stack op not yet lowered (ticket 3485)"),
         (Popfd, "invalid in 64-bit mode (32-bit EFLAGS pop)"),
         (Popfq, "flags stack op not yet lowered (ticket 3485)"),
-        (
-            Prefetchnta,
-            "prefetch hint not yet lowered (H515 / ticket 3485)",
-        ),
-        (
-            Prefetcht0,
-            "prefetch hint not yet lowered (H515 / ticket 3485)",
-        ),
-        (
-            Prefetcht1,
-            "prefetch hint not yet lowered (H515 / ticket 3485)",
-        ),
-        (
-            Prefetcht2,
-            "prefetch hint not yet lowered (H515 / ticket 3485)",
-        ),
-        (
-            Prefetchw,
-            "prefetch hint not yet lowered (H515 / ticket 3485)",
-        ),
         (Pshufw, "MMX shuffle not yet lowered (ticket 3485)"),
         (Pusha, "invalid in 64-bit mode (#UD)"),
         (Pushad, "invalid in 64-bit mode (#UD)"),
@@ -782,7 +762,6 @@ const MISSING_FROM_FRONT_LONG: &[(Mnemonic, &str)] = {
         ),
         (Sti, "privileged/real-mode DOS only"),
         (Tzcnt, "BMI1/rep bsf not yet lowered (ticket 3485)"),
-        (Xadd, "not yet lowered on 454602eaf (H515 / ticket 3485)"),
         (
             Xgetbv,
             "extended control register read not yet lowered (ticket 3485)",
