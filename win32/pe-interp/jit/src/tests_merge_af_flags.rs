@@ -121,6 +121,29 @@ fn no_af_on_ordinary_ops_tail_jumps_or_pre_call_arithmetic() {
     );
 }
 
+/// `add al, bl; push T; ret` with T in the same function: `daa` at T reads the add's AF, though no
+/// caller of the function reads any. Without a reader at T nothing computes it.
+#[test]
+fn af_lives_across_a_return_within_the_function() {
+    for (at_t, want) in [(&[0x27u8, 0xc3][..], 1), (&[0x90, 0xc3], 0)] {
+        // 1000: add al, bl; push 0x1010; ret
+        let blocks = tc_blocks(&[
+            (0x1000, &[0x00, 0xd8, 0x68, 0x10, 0x10, 0, 0, 0xc3][..]),
+            (0x1010, at_t),
+        ]);
+        let refs: Vec<(u32, &[iced_x86::Instruction])> =
+            blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let f = front::tcfn::form(0x1000, &refs)
+            .expect("form")
+            .with_call_reads(HashSet::new(), false)
+            .with_af_reads(HashSet::new(), false);
+        let (r, st) = front::tcfn::lower(&f);
+        assert_eq!(st.fallbacks, 0);
+        ir::verify(&r).unwrap();
+        assert_eq!(count_const(&r, !(0x8d5u32)), want, "{at_t:02x?}");
+    }
+}
+
 /// All 6 AF readers (`aaa`, `aas`, `daa`, `das`, `lahf`, `pushf`/`pushfd`), plus `rep movsd`
 /// preserving AF across a bulk copy, compute exact Intel SDM AF even when `ret` drops flags
 /// (`with_call_reads(empty, false)` and `return_flags(empty)`).

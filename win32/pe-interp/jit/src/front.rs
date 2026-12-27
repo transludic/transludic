@@ -1286,7 +1286,14 @@ impl Formed {
         match end {
             End::CallInd => false,
             End::Call => reads.contains(&l.near_branch32()),
-            End::Ret => self.returns_af && l.code() != Code::Iretd,
+            // `push T; ret` within the function (H273) goes on at T: AF counts there if the
+            // function reads it at all.
+            End::Ret => {
+                l.code() != Code::Iretd
+                    && (self.returns_af
+                        || tail_jumps.intra_rets.contains(&l.ip32())
+                            && self.instrs.iter().any(reads_af))
+            }
             End::JmpInd => {
                 if let Some(ts) = self.jumps.get(&l.ip32()).filter(|ts| !ts.is_empty()) {
                     ts.iter()
