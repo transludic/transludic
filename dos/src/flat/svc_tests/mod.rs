@@ -75,6 +75,7 @@ static WORKER: LazyLock<Mutex<mpsc::Sender<(Job, Done)>>> = LazyLock::new(|| {
                 // The host's clock unless the test sets its own (idle.rs clock_ns).
                 crate::flat::idle::set_test_clock(None);
                 crate::flat::idle::set_pit_on_test_clock(false);
+                crate::flat::idle::set_test_display(None);
                 crate::flat::pace::reset();
                 // The runtime's frame count and watch are process globals (runtime dos.rs): a
                 // frame a test finished and never took (a VBE 4F07 flip, a planar CRTC 0Dh write)

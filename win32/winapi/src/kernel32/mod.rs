@@ -318,6 +318,8 @@ mod tests_heap_grow;
 #[cfg(test)]
 mod tests_heap_inplace;
 #[cfg(test)]
+mod tests_heap_large_zero;
+#[cfg(test)]
 mod tests_heap_own_lock;
 #[cfg(test)]
 mod tests_heap_ranges;
