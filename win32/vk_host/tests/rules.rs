@@ -7,55 +7,19 @@ use std::ffi::{CStr, c_char};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use vk_host::{
-    Caller, Cleared, Cmd, FunctionPointers, SLOTS, api, chain, cmd, loader, settle_features, vk::*,
-};
+use vk_host::{Caller, Cleared, SLOTS, api, chain, cmd, loader, settle_features, vk::*};
 
-/// A front end for a program whose functions can't be called.
-struct Guest;
-/// One whose functions are the host's.
-struct Native;
-
-macro_rules! function_pointers {
-    ($for:ident, $answer:expr, $($name:ident)*) => {
-        impl FunctionPointers for $for {
-            $(unsafe fn $name(&self, _: Cmd, p: *const $name) -> Result<*const $name, VkResult> {
-                let answer: fn(*const $name) -> Result<*const $name, VkResult> = $answer;
-                answer(p)
-            })*
-        }
-    };
-}
-macro_rules! both {
-    ($($name:ident)*) => {
-        function_pointers!(Guest, |_| Err(VK_ERROR_OUT_OF_HOST_MEMORY), $($name)*);
-        function_pointers!(Native, Ok, $($name)*);
-    };
-}
-both! {
-    VkAllocationCallbacks VkDebugReportCallbackCreateInfoEXT VkDebugUtilsMessengerCreateInfoEXT
-    VkDeviceDeviceMemoryReportCreateInfoEXT VkDirectDriverLoadingInfoLUNARG
-    VkDirectDriverLoadingListLUNARG
-}
-impl Caller for Guest {
-    const NATIVE: bool = false;
-    fn entry(&self, _: Cmd) -> PFN_vkVoidFunction {
-        None
-    }
-}
-impl Caller for Native {
-    const NATIVE: bool = true;
-    fn entry(&self, _: Cmd) -> PFN_vkVoidFunction {
-        None
-    }
-}
+mod guest;
+use guest::{Guest, Native, zeroed};
 
 /// What the host was given since the last look.
 #[derive(Default)]
 struct Seen {
     extensions: Vec<String>,
-    /// sTypes of the chain.
+    /// sTypes of the chain, the added portability structure left out.
     chain: Vec<i32>,
+    /// Its triangleFans and events.
+    portable: Option<(u32, u32)>,
     depth_bounds: Vec<u32>,
     cull_distance: Vec<u32>,
     calls: usize,
@@ -83,6 +47,26 @@ unsafe extern "system" fn features(_: VkPhysicalDevice, out: *mut VkPhysicalDevi
         (*out).shaderCullDistance = 0;
         (*out).sparseBinding = 0;
         (*out).logicOp = 0;
+    }
+}
+
+/// The device can draw triangle fans and has no shaderInt8.
+unsafe extern "system" fn features2(p: VkPhysicalDevice, out: *mut VkPhysicalDeviceFeatures2) {
+    unsafe {
+        features(p, &mut (*out).features);
+        for n in chain::nodes(out.cast_const().cast()) {
+            let n = n.cast_mut();
+            match (*n).sType {
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR => {
+                    let n = n.cast::<VkPhysicalDevicePortabilitySubsetFeaturesKHR>();
+                    (*n).triangleFans = 1;
+                }
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
+                    (*n.cast::<VkPhysicalDeviceVulkan12Features>()).samplerMirrorClampToEdge = 1;
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -131,6 +115,11 @@ unsafe extern "system" fn create_device(
                 f.push(*info.pEnabledFeatures);
             }
             for n in chain::nodes(info.pNext.cast()) {
+                if (*n).sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR {
+                    let n = &*n.cast::<VkPhysicalDevicePortabilitySubsetFeaturesKHR>();
+                    s.portable = Some((n.triangleFans, n.events));
+                    continue;
+                }
                 s.chain.push((*n).sType);
                 if (*n).sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 {
                     f.push((*n.cast::<VkPhysicalDeviceFeatures2>()).features);
@@ -192,6 +181,7 @@ fn host() -> MutexGuard<'static, ()> {
     assert!(loader::open(), "this machine has no Vulkan loader");
     for (c, f) in [
         (cmd::vkGetPhysicalDeviceFeatures, features as *mut ()),
+        (cmd::vkGetPhysicalDeviceFeatures2, features2 as *mut ()),
         (
             cmd::vkEnumerateDeviceExtensionProperties,
             extensions as *mut (),
@@ -204,16 +194,15 @@ fn host() -> MutexGuard<'static, ()> {
             cmd::vkCmdSetDepthBoundsTestEnable,
             set_depth_bounds_test as *mut (),
         ),
+        (
+            cmd::vkCmdSetDepthBoundsTestEnableEXT,
+            set_depth_bounds_test as *mut (),
+        ),
     ] {
         SLOTS[c.index()].store(f, Relaxed);
     }
     last();
     one
-}
-
-fn zeroed<T>() -> T {
-    // SAFETY: only used for Vulkan's structures, which allow zeros.
-    unsafe { std::mem::zeroed() }
 }
 
 fn device_info() -> VkDeviceCreateInfo {
@@ -379,6 +368,24 @@ fn listed(caller: &impl Caller) -> Vec<String> {
     }
 }
 
+/// VkPhysicalDevicePortabilitySubsetFeaturesKHR: with the extension on, what it doesn't enable is
+/// off. A program that doesn't know it counts on plain Vulkan.
+#[test]
+fn what_a_portable_device_has_is_enabled() {
+    let _host = host();
+    assert_eq!(create(&Guest, &device_info()), VK_SUCCESS);
+    assert_eq!(last().portable, Some((1, 0)));
+    // A program that asks for the extension says itself what it wants of it.
+    let names = [c"VK_KHR_portability_subset".as_ptr()];
+    let info = VkDeviceCreateInfo {
+        enabledExtensionCount: 1,
+        ppEnabledExtensionNames: names.as_ptr(),
+        ..device_info()
+    };
+    assert_eq!(create(&Native, &info), VK_SUCCESS);
+    assert_eq!(last().portable, None);
+}
+
 #[test]
 fn device_extensions_told() {
     let _host = host();
@@ -515,6 +522,7 @@ fn depth_bounds_tests_are_switched_off() {
             let r = api::vkCreateGraphicsPipelines(&Guest, DEVICE, 0, 3, infos, null(), out);
             assert_eq!(r, VK_SUCCESS);
             api::vkCmdSetDepthBoundsTestEnable(&Guest, null_mut(), 1);
+            api::vkCmdSetDepthBoundsTestEnableEXT(&Guest, null_mut(), 1);
         }
         last().depth_bounds
     };
@@ -525,15 +533,15 @@ fn depth_bounds_tests_are_switched_off() {
     let mut info = device_info();
     assert_eq!(create(&Guest, &info), VK_SUCCESS);
     last();
-    assert_eq!(draw(), [1, 1, 1], "a device not asked for it");
+    assert_eq!(draw(), [1, 1, 1, 1], "a device not asked for it");
     destroy();
     info.pEnabledFeatures = &want;
     assert_eq!(create(&Guest, &info), VK_SUCCESS);
     last();
-    assert_eq!(draw(), [0, 0, 0]);
+    assert_eq!(draw(), [0, 0, 0, 0]);
     assert_eq!(state.depthBoundsTestEnable, 1);
     destroy();
-    assert_eq!(draw(), [1, 1, 1], "after that device is gone");
+    assert_eq!(draw(), [1, 1, 1, 1], "after that device is gone");
 }
 
 #[test]

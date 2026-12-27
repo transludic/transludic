@@ -45,13 +45,18 @@ pub fn may_enable<C: Caller>(caller: &C, names: &[&CStr], what: &str) -> bool {
     ok
 }
 
-/// After the host's refusal: which of the requested it doesn't have.
+/// After the host's refusal: which of the requested it doesn't have, or that it lists them all.
 pub fn log_absent(names: &[&CStr], host: &[vk::VkExtensionProperties], what: &str) {
+    let mut absent = false;
     for name in names {
         let name = name.to_string_lossy();
         if !host.iter().any(|x| list::extension_name(x) == name) {
+            absent = true;
             log::warn!("vulkan: {what}: this machine has no extension {name}");
         }
+    }
+    if !absent {
+        log::warn!("vulkan: {what}: the host refuses the extensions {names:?}, all of them listed");
     }
 }
 
@@ -107,6 +112,9 @@ pub unsafe fn create<C: Caller>(
                 .iter()
                 .any(|x| list::extension_name(x).as_bytes() == portability.to_bytes())
         {
+            log::info!(
+                "vulkan: {WHAT}: {portability:?} and its flag added, to be told of MoltenVK"
+            );
             enable.push(portability.as_ptr());
             info.flags |= vk::VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
             info.enabledExtensionCount = u32::try_from(enable.len()).unwrap_or(u32::MAX);
@@ -115,7 +123,7 @@ pub unsafe fn create<C: Caller>(
 
         let r = call::vkCreateInstance(&info, allocator, out);
         match r {
-            vk::VK_SUCCESS => loader::instance_created(*out),
+            vk::VK_SUCCESS => {}
             vk::VK_ERROR_EXTENSION_NOT_PRESENT => {
                 let layers = list::names(info.ppEnabledLayerNames, info.enabledLayerCount);
                 log_absent(&names, &extensions_with_layers(&layers), WHAT);

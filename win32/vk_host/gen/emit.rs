@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 /// The commands with a function of their own in src/hooks.rs, called in place of the host's.
-const HOOKS: [&str; 18] = [
+const HOOKS: [&str; 21] = [
     "vkCmdSetDepthBoundsTestEnable",
     "vkCmdSetDepthBoundsTestEnableEXT",
     "vkCreateDevice",
@@ -22,6 +22,9 @@ const HOOKS: [&str; 18] = [
     "vkEnumerateInstanceExtensionProperties",
     "vkEnumerateInstanceLayerProperties",
     "vkEnumerateInstanceVersion",
+    "vkEnumeratePhysicalDeviceGroups",
+    "vkEnumeratePhysicalDeviceGroupsKHR",
+    "vkEnumeratePhysicalDevices",
     "vkGetDeviceProcAddr",
     "vkGetInstanceProcAddr",
     "vkGetPhysicalDeviceProperties",
@@ -158,11 +161,11 @@ impl Emit<'_> {
             };
             put!(self, "pub const {}: {ty} = {};", c.name, c.value);
         }
-        // VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION)
-        let last = r.header_version;
+        // As VK_MAKE_API_VERSION packs them.
+        let ([variant, major, minor], last) = (r.header_complete, r.header_version);
         put!(
             self,
-            "pub const VK_HEADER_VERSION_COMPLETE: u32 = (1 << 22) | (3 << 12) | {last};"
+            "pub const VK_HEADER_VERSION_COMPLETE: u32 = ({variant} << 29) | ({major} << 22) | ({minor} << 12) | {last};"
         );
         put!(self, "}}");
     }
@@ -325,9 +328,11 @@ impl Emit<'_> {
                     continue;
                 }
                 let on_error = match c.ret.base.as_str() {
-                    "VkResult" => "return e",
+                    "VkResult" => "return e".to_string(),
                     // vkDestroy...: the object was made without it, or not at all.
-                    _ => "{ let _ = e; core::ptr::null() }",
+                    _ => format!(
+                        "{{ crate::loader::callbacks_ignored(super::cmd::{name}, \"{base}\", e); core::ptr::null() }}"
+                    ),
                 };
                 put!(
                     self,
@@ -381,6 +386,7 @@ impl Emit<'_> {
         put!(self, "];");
 
         let mut chain = BTreeMap::new();
+        let mut features = BTreeMap::new();
         for name in &r.used {
             let Kind::Struct(s) = &r.types[name] else {
                 continue;
@@ -390,6 +396,17 @@ impl Emit<'_> {
                 let c = c.unwrap_or_else(|| panic!("vk.xml: {ty} has no value"));
                 let value: i64 = c.value.parse().expect("an sType is a number");
                 chain.insert(value, name);
+                if s.extends.iter().any(|e| e == "VkPhysicalDeviceFeatures2") {
+                    // Behind sType and pNext.
+                    let fields = s.fields.get(2..).unwrap_or_default();
+                    for f in fields {
+                        let flag = f.ty.base == "VkBool32"
+                            && f.ty.pointers.is_empty()
+                            && f.ty.dims.is_empty();
+                        assert!(flag, "vk.xml: {name}: {} is no VkBool32", f.name);
+                    }
+                    features.insert(value, fields);
+                }
             }
         }
         put!(
@@ -403,6 +420,22 @@ impl Emit<'_> {
         );
         for (value, name) in chain {
             put!(self, "({value}, \"{name}\", size_of::<vk::{name}>()),");
+        }
+        put!(self, "];");
+
+        put!(
+            self,
+            "/// The structures of features, sorted by sType: all their fields, each a VkBool32, behind\n\
+             /// sType and pNext."
+        );
+        put!(
+            self,
+            "pub static FEATURE_FIELDS: [(vk::VkStructureType, &[&str]); {}] = [",
+            features.len()
+        );
+        for (value, fields) in features {
+            let names: Vec<_> = fields.iter().map(|f| f.name.as_str()).collect();
+            put!(self, "({value}, &{names:?}),");
         }
         put!(self, "];");
 

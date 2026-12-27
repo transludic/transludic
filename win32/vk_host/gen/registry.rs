@@ -8,12 +8,27 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Extensions of a host window system or of a non-Windows driver stack: used by this crate itself,
 /// and offered only to native programs.
 const HOST_PLATFORMS: [&str; 3] = ["xlib", "wayland", "metal"];
-const HOST_EXTENSIONS: [&str; 3] = [
+const HOST_EXTENSIONS: [&str; 16] = [
     // Marked "provisional" in the registry, yet needed on every driver that offers it.
     "VK_KHR_portability_subset",
     "VK_KHR_portability_enumeration",
     // Takes the entry point of a driver the program loaded itself: a Windows program's isn't ours.
     "VK_LUNARG_direct_driver_loading",
+    // File descriptors and Linux's DRM.
+    "VK_KHR_external_memory_fd",
+    "VK_KHR_external_semaphore_fd",
+    "VK_KHR_external_fence_fd",
+    "VK_EXT_external_memory_dma_buf",
+    "VK_EXT_image_drm_format_modifier",
+    "VK_EXT_physical_device_drm",
+    "VK_EXT_acquire_drm_display",
+    // A whole screen taken from the window system: the host's screen isn't the program's to take.
+    "VK_KHR_display",
+    "VK_KHR_display_swapchain",
+    "VK_KHR_get_display_properties2",
+    "VK_EXT_direct_mode_display",
+    "VK_EXT_display_surface_counter",
+    "VK_EXT_display_control",
 ];
 /// The one Windows extension offered. The others pass HANDLEs and names of Windows kernel objects,
 /// which no host driver takes.
@@ -145,6 +160,8 @@ pub struct Registry {
     pub constants: Vec<Constant>,
     /// VK_HEADER_VERSION.
     pub header_version: u32,
+    /// Variant, major and minor of VK_HEADER_VERSION_COMPLETE.
+    pub header_complete: [u32; 3],
     sizes: BTreeMap<String, u64>,
 }
 
@@ -251,6 +268,10 @@ impl Registry {
                 r.read_extension(x, &all, &mut seen);
             }
         }
+        for n in HOST_EXTENSIONS {
+            let known = r.extensions.contains_key(n) || r.left_out.contains_key(n);
+            assert!(known, "HOST_EXTENSIONS names {n}, which vk.xml doesn't");
+        }
         r
     }
 
@@ -345,6 +366,14 @@ impl Registry {
                     let v = t.text();
                     let v = v.split_whitespace().last().map(int);
                     self.header_version = v.expect("vk.xml: no VK_HEADER_VERSION") as u32;
+                }
+                if name == "VK_HEADER_VERSION_COMPLETE" {
+                    // VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION)
+                    let v = t.text();
+                    let (_, v) = v.rsplit_once('(').expect("vk.xml: no version in a define");
+                    let mut v = v.split(',').map(|n| n.trim());
+                    self.header_complete = [(); 3]
+                        .map(|()| int(v.next().expect("vk.xml: a version has four parts")) as u32);
                 }
                 return;
             }

@@ -6,7 +6,7 @@
 
 use crate::generated::{NAMES, SLOTS, call};
 use crate::{Caller, Cmd, vk};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, c_void};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -35,8 +35,22 @@ impl Library {
 
 static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
 
-/// The instances alive, oldest first.
-static INSTANCES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Which instance each living handle belongs to. A physical device belongs to the instance that
+/// listed it, a device to its physical device's.
+struct Owners {
+    /// (physical device, instance)
+    physical: Vec<(usize, usize)>,
+    /// (device, instance)
+    devices: Vec<(usize, usize)>,
+    /// The living instances whose entry point a slot holds, for the commands looked up by name.
+    filled: BTreeMap<u16, Vec<usize>>,
+}
+
+static OWNERS: Mutex<Owners> = Mutex::new(Owners {
+    physical: Vec::new(),
+    devices: Vec::new(),
+    filled: BTreeMap::new(),
+});
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -103,12 +117,52 @@ pub(crate) fn missing(cmd: Cmd) {
     }
 }
 
-pub(crate) fn instance_created(instance: vk::VkInstance) {
-    lock(&INSTANCES).push(instance as usize);
+/// A front end refused a function of the program that this command can do without.
+pub(crate) fn callbacks_ignored(cmd: Cmd, what: &str, why: vk::VkResult) {
+    if once(&format!("ignored {}", cmd.name())) {
+        log::warn!(
+            "vulkan: {}: the program's {what} not used ({why})",
+            cmd.name()
+        );
+    }
 }
 
+/// These physical devices were listed for this instance.
+pub(crate) fn listed(
+    instance: vk::VkInstance,
+    devices: impl Iterator<Item = vk::VkPhysicalDevice>,
+) {
+    let mut o = lock(&OWNERS);
+    for d in devices {
+        let pair = (d as usize, instance as usize);
+        if !o.physical.contains(&pair) {
+            o.physical.push(pair);
+        }
+    }
+}
+
+/// Before the host destroys it: its handles may come back as another instance's at once.
 pub(crate) fn instance_destroyed(instance: vk::VkInstance) {
-    lock(&INSTANCES).retain(|i| *i != instance as usize);
+    let instance = instance as usize;
+    let mut o = lock(&OWNERS);
+    o.physical.retain(|(_, i)| *i != instance);
+    o.devices.retain(|(_, i)| *i != instance);
+    for by in o.filled.values_mut() {
+        by.retain(|i| *i != instance);
+    }
+}
+
+pub(crate) fn device_created(physical: vk::VkPhysicalDevice, device: vk::VkDevice) {
+    let mut o = lock(&OWNERS);
+    let found = o.physical.iter().find(|(p, _)| *p == physical as usize);
+    if let Some((_, instance)) = found.copied() {
+        o.devices.push((device as usize, instance));
+    }
+}
+
+/// Before the host destroys it.
+pub(crate) fn device_destroyed(device: vk::VkDevice) {
+    lock(&OWNERS).devices.retain(|(d, _)| *d != device as usize);
 }
 
 /// Puts what the loader answers for this instance in the command's slot, if the library doesn't
@@ -128,33 +182,24 @@ unsafe fn fill(cmd: Cmd, name: &CStr, instance: vk::VkInstance) -> bool {
         return false;
     };
     let f = f as *mut ();
-    let old = slot.load(Relaxed);
+    let instance = instance as usize;
+    let mut owners = lock(&OWNERS);
+    let by = owners.filled.entry(cmd.0).or_default();
     // The loader hands out one entry a function; only for a device function newer than itself it
     // makes one for each instance, in the order they are asked for. Then two instances can't share
     // the slot.
-    let taken = old != f && filled(cmd) && lock(&INSTANCES).len() > 1;
-    if taken {
+    if slot.load(Relaxed) != f && by.iter().any(|i| *i != instance) {
         log::error!(
             "vulkan: {} has another entry point in each instance: not available in the second",
             cmd.name()
         );
         return false;
     }
-    note_filled(cmd);
+    if !by.contains(&instance) {
+        by.push(instance);
+    }
     slot.store(f, Relaxed);
     true
-}
-
-static FILLED: [AtomicBool; NAMES.len()] = [const { AtomicBool::new(false) }; NAMES.len()];
-
-fn filled(cmd: Cmd) -> bool {
-    FILLED.get(cmd.index()).is_some_and(|f| f.load(Relaxed))
-}
-
-fn note_filled(cmd: Cmd) {
-    if let Some(f) = FILLED.get(cmd.index()) {
-        f.store(true, Relaxed);
-    }
 }
 
 /// The command of that name; an unknown one is logged once.
@@ -193,8 +238,17 @@ pub(crate) unsafe fn device_function<C: Caller>(
     unsafe {
         let cmd = known(name)?;
         call::vkGetDeviceProcAddr(device, name.as_ptr())?;
-        // The loader's entry is the same for every instance (see fill), so any live one will do.
-        let instance = lock(&INSTANCES).last().copied()?;
+        // Asked of the device's own instance: another may not have the extension the function comes
+        // from, or be destroyed by another thread meanwhile. This one can't be: a program destroys
+        // an instance after its devices ("vkDestroyInstance", valid usage).
+        let owners = lock(&OWNERS);
+        let found = owners.devices.iter().find(|(d, _)| *d == device as usize);
+        let found = found.map(|(_, i)| *i);
+        drop(owners);
+        let Some(instance) = found else {
+            log::error!("vulkan: {name:?} looked up for a device not created here: gets NULL");
+            return None;
+        };
         if !fill(cmd, name, instance as vk::VkInstance) {
             if once(&format!("entry {name:?}")) {
                 log::error!("vulkan: the loader has no entry point for {name:?}: gets NULL");

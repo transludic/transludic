@@ -2,6 +2,21 @@
 //! program's functions are the host's own, so its allocators and callbacks go through as they are.
 #![cfg(not(target_family = "wasm"))]
 #![allow(non_snake_case, clippy::missing_safety_doc, clippy::too_many_arguments)]
+// As vk_host itself.
+#![deny(
+    clippy::arithmetic_side_effects,
+    clippy::expect_used,
+    clippy::get_unwrap,
+    clippy::indexing_slicing,
+    clippy::integer_division,
+    clippy::modulo_arithmetic,
+    clippy::panic,
+    clippy::string_slice,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::unreachable,
+    clippy::unwrap_used
+)]
 
 use core::ffi::{c_char, c_ulong, c_void};
 use vk_host::{Caller, Cmd, FunctionPointers, NAMES, api, vk::*};

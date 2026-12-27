@@ -24,6 +24,65 @@ pub unsafe fn vkDestroyInstance<C: Caller>(
     unsafe { call::vkDestroyInstance(instance, allocator) }
 }
 
+pub unsafe fn vkEnumeratePhysicalDevices<C: Caller>(
+    _: &C,
+    instance: VkInstance,
+    count: *mut u32,
+    out: *mut VkPhysicalDevice,
+) -> VkResult {
+    unsafe {
+        let r = call::vkEnumeratePhysicalDevices(instance, count, out);
+        if r >= 0 && !out.is_null() {
+            let all = std::slice::from_raw_parts(out, *count as usize);
+            loader::listed(instance, all.iter().copied());
+        }
+        r
+    }
+}
+
+pub unsafe fn vkEnumeratePhysicalDeviceGroups<C: Caller>(
+    _: &C,
+    instance: VkInstance,
+    count: *mut u32,
+    out: *mut VkPhysicalDeviceGroupProperties,
+) -> VkResult {
+    unsafe {
+        let r = call::vkEnumeratePhysicalDeviceGroups(instance, count, out);
+        groups_listed(instance, r, count, out);
+        r
+    }
+}
+
+pub unsafe fn vkEnumeratePhysicalDeviceGroupsKHR<C: Caller>(
+    _: &C,
+    instance: VkInstance,
+    count: *mut u32,
+    out: *mut VkPhysicalDeviceGroupProperties,
+) -> VkResult {
+    unsafe {
+        let r = call::vkEnumeratePhysicalDeviceGroupsKHR(instance, count, out);
+        groups_listed(instance, r, count, out);
+        r
+    }
+}
+
+unsafe fn groups_listed(
+    instance: VkInstance,
+    r: VkResult,
+    count: *const u32,
+    out: *const VkPhysicalDeviceGroupProperties,
+) {
+    if r < 0 || out.is_null() {
+        return;
+    }
+    let groups = unsafe { std::slice::from_raw_parts(out, *count as usize) };
+    let devices = groups.iter().flat_map(|g| {
+        let n = g.physicalDeviceCount as usize;
+        g.physicalDevices.iter().take(n).copied()
+    });
+    loader::listed(instance, devices);
+}
+
 pub unsafe fn vkEnumerateInstanceVersion<C: Caller>(_: &C, version: *mut u32) -> VkResult {
     unsafe {
         // A loader without it is a 1.0 loader; one that is absent has no instance of any version.
@@ -152,6 +211,7 @@ pub unsafe fn vkDestroyDevice<C: Caller>(
     allocator: *const VkAllocationCallbacks,
 ) {
     device::destroyed(device);
+    loader::device_destroyed(device);
     unsafe { call::vkDestroyDevice(device, allocator) }
 }
 

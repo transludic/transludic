@@ -5,7 +5,7 @@
 //! are undone (depth bounds) or refused (cull distances). Every other missing feature is refused.
 
 use crate::chain::{self, Chain, nodes};
-use crate::generated::{FEATURES, call, cmd};
+use crate::generated::{FEATURE_FIELDS, FEATURES, call, cmd};
 use crate::shader::code_declares_cull_distance;
 use crate::{Caller, instance, list, loader, vk};
 use std::ffi::c_char;
@@ -104,7 +104,8 @@ pub unsafe fn create<C: Caller>(
                 info.pEnabledFeatures = &raw const features;
             }
         }
-        let mut features2: Option<Box<vk::VkPhysicalDeviceFeatures2>> = None;
+        // Each copy stays while the chain may point to it: the chain should have one, but may not.
+        let mut features2: Vec<Box<vk::VkPhysicalDeviceFeatures2>> = Vec::new();
         let settled = chain.replace(|p| {
             if (*p).sType != vk::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 {
                 return Ok(p);
@@ -113,7 +114,9 @@ pub unsafe fn create<C: Caller>(
             if !settle(&mut copy.features) {
                 return Ok(p);
             }
-            Ok((&raw const **features2.insert(copy)).cast())
+            let p = &raw const *copy;
+            features2.push(copy);
+            Ok(p.cast())
         });
         if let Err(e) = settled {
             return e;
@@ -133,7 +136,21 @@ pub unsafe fn create<C: Caller>(
         let mut enable: Vec<*const c_char> = names.iter().map(|n| n.as_ptr()).collect();
         let subset = c"VK_KHR_portability_subset";
         let listed = |x| list::extension_name(x).as_bytes() == subset.to_bytes();
+        let mut portable: vk::VkPhysicalDevicePortabilitySubsetFeaturesKHR;
         if !names.contains(&subset) && host.iter().any(listed) {
+            // What this structure doesn't enable is off once the extension is on, and the program
+            // counts on it, as plain Vulkan has it: whatever the device can do is enabled.
+            portable = std::mem::zeroed();
+            portable.sType = vk::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR;
+            let mut all = vk::VkPhysicalDeviceFeatures2 {
+                sType: vk::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                pNext: (&raw mut portable).cast(),
+                features: std::mem::zeroed(),
+            };
+            call::vkGetPhysicalDeviceFeatures2(physical, &mut all);
+            portable.pNext = info.pNext.cast_mut();
+            info.pNext = (&raw const portable).cast();
+            log::info!("vulkan: {WHAT}: {subset:?} added, which this driver wants enabled");
             enable.push(subset.as_ptr());
             info.enabledExtensionCount = u32::try_from(enable.len()).unwrap_or(u32::MAX);
             info.ppEnabledExtensionNames = enable.as_ptr();
@@ -141,20 +158,57 @@ pub unsafe fn create<C: Caller>(
 
         let r = call::vkCreateDevice(physical, &info, allocator, out);
         match r {
-            vk::VK_SUCCESS => created(*out, clear),
+            vk::VK_SUCCESS => {
+                loader::device_created(physical, *out);
+                created(*out, clear);
+            }
             vk::VK_ERROR_EXTENSION_NOT_PRESENT => instance::log_absent(&names, &host, WHAT),
             vk::VK_ERROR_FEATURE_NOT_PRESENT => {
-                let types = nodes(chain.head()).map(|p| (*p).sType);
-                let types: Vec<_> = types.filter_map(|t| Some(chain::known(t)?.0)).collect();
                 log::warn!(
-                    "vulkan: {WHAT}: this device lacks a feature asked for in one of {}",
-                    types.join(", ")
+                    "vulkan: {WHAT} refused by the host, which doesn't report: {}",
+                    unreported(physical, chain.head()).join(", ")
                 );
             }
             e => log::warn!("vulkan: {WHAT} failed: {e}"),
         }
         r
     }
+}
+
+/// The features a chain asks for in structures of their own that the device doesn't report.
+unsafe fn unreported(physical: vk::VkPhysicalDevice, head: chain::Node) -> Vec<String> {
+    /// sType and pNext, in words of 32 bits.
+    const HEAD: usize = 4;
+    let mut names = Vec::new();
+    // SAFETY: each structure in FEATURE_FIELDS is its head and that many VkBool32 (gen/emit.rs).
+    unsafe {
+        for n in nodes(head) {
+            let ty = (*n).sType;
+            let Ok(i) = FEATURE_FIELDS.binary_search_by_key(&ty, |f| f.0) else {
+                continue;
+            };
+            let (Some((_, fields)), Some((name, size))) = (FEATURE_FIELDS.get(i), chain::known(ty))
+            else {
+                continue;
+            };
+            let mut have = vec![0u64; size.div_ceil(8)];
+            let p = have.as_mut_ptr();
+            (*p.cast::<vk::VkBaseOutStructure>()).sType = ty;
+            let mut all = vk::VkPhysicalDeviceFeatures2 {
+                sType: vk::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                pNext: p.cast(),
+                features: std::mem::zeroed(),
+            };
+            call::vkGetPhysicalDeviceFeatures2(physical, &mut all);
+            let (want, have) = (n.cast::<u32>().add(HEAD), p.cast::<u32>().add(HEAD));
+            for (i, field) in fields.iter().enumerate() {
+                if *want.add(i) != 0 && *have.add(i) == 0 {
+                    names.push(format!("{field} ({name})"));
+                }
+            }
+        }
+    }
+    names
 }
 
 fn created(device: vk::VkDevice, clear: Cleared) {
@@ -268,6 +322,9 @@ pub unsafe fn create_shader_module(
     }
 }
 
+/// vkCreateShadersEXT: "the application can determine which shader the returned error pertains to by
+/// locating the first VK_NULL_HANDLE element in pShaders". So those before the refused one are
+/// created, and none after it.
 pub unsafe fn create_shaders(
     device: vk::VkDevice,
     count: u32,
@@ -276,31 +333,82 @@ pub unsafe fn create_shaders(
     out: *mut vk::VkShaderEXT,
 ) -> vk::VkResult {
     unsafe {
-        if cleared(device).cull_distance {
-            for i in 0..count as usize {
-                let s = &*infos.add(i);
-                if s.codeType == vk::VK_SHADER_CODE_TYPE_SPIRV_EXT
+        let refused = || {
+            let infos = std::slice::from_raw_parts(infos, count as usize);
+            infos.iter().position(|s| {
+                s.codeType == vk::VK_SHADER_CODE_TYPE_SPIRV_EXT
                     && code_declares_cull_distance(s.pCode.cast(), s.codeSize)
-                {
-                    refuse_cull_distance("vkCreateShadersEXT");
-                    std::ptr::write_bytes(out, 0, count as usize);
-                    // The specification names no shader error for this command.
-                    return vk::VK_ERROR_INITIALIZATION_FAILED;
-                }
+            })
+        };
+        let refused = (count > 0 && cleared(device).cull_distance)
+            .then(refused)
+            .flatten();
+        let Some(refused) = refused else {
+            return call::vkCreateShadersEXT(device, count, infos, allocator, out);
+        };
+        refuse_cull_distance("vkCreateShadersEXT");
+        std::ptr::write_bytes(out, 0, count as usize);
+        let mut before = std::slice::from_raw_parts(infos, refused).to_vec();
+        for s in &mut before {
+            // Linked shaders are created together, and one of them is missing. Unlinked ones do the
+            // same, slower.
+            s.flags &= !vk::VK_SHADER_CREATE_LINK_STAGE_BIT_EXT;
+        }
+        if let Ok(n @ 1..) = u32::try_from(before.len()) {
+            let r = call::vkCreateShadersEXT(device, n, before.as_ptr(), allocator, out);
+            if r != vk::VK_SUCCESS {
+                return r;
             }
         }
-        call::vkCreateShadersEXT(device, count, infos, allocator, out)
+        // The specification names no shader error for this command.
+        vk::VK_ERROR_INITIALIZATION_FAILED
+    }
+}
+
+/// The flags in force: VkPipelineCreateFlags2CreateInfoKHR's, if the chain has it.
+unsafe fn pipeline_flags(p: &vk::VkGraphicsPipelineCreateInfo) -> u64 {
+    unsafe {
+        nodes(p.pNext.cast())
+            .find(|n| (**n).sType == vk::VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR)
+            .map_or(u64::from(p.flags), |n| {
+                (*n.cast::<vk::VkPipelineCreateFlags2CreateInfoKHR>()).flags
+            })
+    }
+}
+
+/// Whether pStages counts. In a library it may be left dangling
+/// (VUID-VkGraphicsPipelineCreateInfo-flags-06640; what holds without a
+/// VkGraphicsPipelineLibraryCreateInfoEXT is in that structure's description).
+unsafe fn has_shaders(p: &vk::VkGraphicsPipelineCreateInfo) -> bool {
+    let shaders = vk::VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT
+        | vk::VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
+    unsafe {
+        let mut complete = pipeline_flags(p) & vk::VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR == 0;
+        for n in nodes(p.pNext.cast()) {
+            match (*n).sType {
+                vk::VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT => {
+                    let l = n.cast::<vk::VkGraphicsPipelineLibraryCreateInfoEXT>();
+                    return (*l).flags & shaders != 0;
+                }
+                vk::VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR => {
+                    let l = n.cast::<vk::VkPipelineLibraryCreateInfoKHR>();
+                    complete &= (*l).libraryCount == 0;
+                }
+                _ => {}
+            }
+        }
+        complete
     }
 }
 
 /// A shader given in the pipeline itself, without a module of its own.
 unsafe fn inline_cull_distance(p: &vk::VkGraphicsPipelineCreateInfo) -> bool {
     unsafe {
-        (0..p.stageCount as usize).any(|i| {
-            let stage = p.pStages.wrapping_add(i);
-            let Some(stage) = peek(stage) else {
-                return false;
-            };
+        if p.stageCount == 0 || p.pStages.is_null() || !has_shaders(p) {
+            return false;
+        }
+        let stages = std::slice::from_raw_parts(p.pStages, p.stageCount as usize);
+        stages.iter().any(|stage| {
             nodes(stage.pNext.cast()).any(|n| {
                 (*n).sType == vk::VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO && {
                     let m = &*n.cast::<vk::VkShaderModuleCreateInfo>();
@@ -325,11 +433,6 @@ pub unsafe fn create_graphics_pipelines(
             return call::vkCreateGraphicsPipelines(device, cache, count, infos, allocator, out);
         }
         let mut infos = std::slice::from_raw_parts(infos, count as usize).to_vec();
-        if clear.cull_distance && infos.iter().any(|p| inline_cull_distance(p)) {
-            refuse_cull_distance("vkCreateGraphicsPipelines");
-            std::ptr::write_bytes(out, 0, count as usize);
-            return vk::VK_ERROR_INVALID_SHADER_NV;
-        }
         // Each copy stays where it is while `infos` points to it.
         let mut states = Vec::new();
         if clear.depth_bounds {
@@ -347,7 +450,81 @@ pub unsafe fn create_graphics_pipelines(
                 }
             }
         }
-        call::vkCreateGraphicsPipelines(device, cache, count, infos.as_ptr(), allocator, out)
+        if !clear.cull_distance || !infos.iter().any(|p| inline_cull_distance(p)) {
+            let infos = infos.as_ptr();
+            return call::vkCreateGraphicsPipelines(device, cache, count, infos, allocator, out);
+        }
+        // "Multiple Pipeline Creation": only those that fail are VK_NULL_HANDLE. So the host gets the
+        // others, one by one: their base pipelines are given by their places in the whole array.
+        let out = std::slice::from_raw_parts_mut(out, infos.len());
+        out.fill(0);
+        let mut result = vk::VK_SUCCESS;
+        for (i, p) in infos.iter().enumerate() {
+            let mut pipeline = 0;
+            let r = if inline_cull_distance(p) {
+                refuse_cull_distance("vkCreateGraphicsPipelines");
+                vk::VK_ERROR_INVALID_SHADER_NV
+            } else {
+                create_alone(device, cache, p, allocator, out, &mut pipeline)
+            };
+            if let Some(o) = out.get_mut(i) {
+                *o = pipeline;
+            }
+            if r == vk::VK_SUCCESS {
+                continue;
+            }
+            // Any one of the failures; a real error before VK_PIPELINE_COMPILE_REQUIRED.
+            if result >= 0 {
+                result = r;
+            }
+            let early = vk::VK_PIPELINE_CREATE_2_EARLY_RETURN_ON_FAILURE_BIT_KHR;
+            if pipeline_flags(p) & early != 0 {
+                break;
+            }
+        }
+        result
+    }
+}
+
+/// Creates one pipeline of an array of which `made` are there already.
+unsafe fn create_alone(
+    device: vk::VkDevice,
+    cache: vk::VkPipelineCache,
+    p: &vk::VkGraphicsPipelineCreateInfo,
+    allocator: *const vk::VkAllocationCallbacks,
+    made: &[vk::VkPipeline],
+    out: &mut vk::VkPipeline,
+) -> vk::VkResult {
+    const DERIVED: u64 = vk::VK_PIPELINE_CREATE_2_DERIVATIVE_BIT_KHR;
+    let mut p = *p;
+    unsafe {
+        let mut chain = Chain::new(p.pNext.cast());
+        if pipeline_flags(&p) & DERIVED != 0
+            && let Ok(base) = usize::try_from(p.basePipelineIndex)
+        {
+            p.basePipelineHandle = made.get(base).copied().unwrap_or(0);
+            p.basePipelineIndex = -1;
+            if p.basePipelineHandle == 0 {
+                // Its base failed. Being derived only makes a pipeline quicker to create.
+                p.flags &= !vk::VK_PIPELINE_CREATE_DERIVATIVE_BIT;
+                let mut flags2 = Vec::new();
+                let replaced = chain.replace(|n| {
+                    if (*n).sType != vk::VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR {
+                        return Ok(n);
+                    }
+                    let mut f = Box::new(*n.cast::<vk::VkPipelineCreateFlags2CreateInfoKHR>());
+                    f.flags &= !DERIVED;
+                    let p = &raw const *f;
+                    flags2.push(f);
+                    Ok(p.cast())
+                });
+                if let Err(e) = replaced {
+                    return e;
+                }
+                p.pNext = chain.head().cast();
+            }
+        }
+        call::vkCreateGraphicsPipelines(device, cache, 1, &p, allocator, out)
     }
 }
 

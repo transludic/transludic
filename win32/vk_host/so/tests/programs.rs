@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const DRIVER: &str = "/usr/share/vulkan/icd.d/lvp_icd.json";
 
@@ -21,7 +22,10 @@ fn library_dir() -> PathBuf {
 fn run(name: &str, ours: bool) -> (String, String, bool) {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/programs");
-    let exe = dir.join(format!("{name}-{}", if ours { "ours" } else { "native" }));
+    // Its own file for each run: tests run at the same time, and so may two runs of the tests.
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let (run, pid) = (RUNS.fetch_add(1, Relaxed), std::process::id());
+    let exe = dir.join(format!("{name}-{pid}-{run}"));
     let mut cc = Command::new("cc");
     cc.args(["-std=gnu11", "-O1", "-w", "-o"]).arg(&exe);
     cc.arg(source.join(format!("{name}.c")));
@@ -37,7 +41,9 @@ fn run(name: &str, ours: bool) -> (String, String, bool) {
     assert!(out.status.success(), "{name}: {err}");
 
     assert!(Path::new(DRIVER).exists(), "no software driver: {DRIVER}");
-    let mut c = Command::new(&exe);
+    // The programs wait for the GPU without a limit of their own.
+    let mut c = Command::new("timeout");
+    c.args(["--kill-after=5", "120"]).arg(&exe);
     c.env("VK_DRIVER_FILES", DRIVER).env("VT_HEADLESS", "1");
     for v in [
         "DISPLAY",
@@ -47,7 +53,9 @@ fn run(name: &str, ours: bool) -> (String, String, bool) {
     ] {
         c.env_remove(v);
     }
-    let out = c.output().unwrap();
+    let out = c.output().expect("timeout runs");
+    std::fs::remove_file(&exe).unwrap();
+    assert_ne!(out.status.code(), Some(124), "{name}: not done in 120 s");
     let text = |b: Vec<u8>| String::from_utf8(b).unwrap();
     (text(out.stdout), text(out.stderr), out.status.success())
 }
@@ -91,6 +99,26 @@ fn triangle() {
 #[test]
 fn window() {
     same("window");
+}
+
+/// Together the programs call every function DOOM (2016) calls, but the one that needs Windows.
+#[test]
+fn every_function_doom_calls_is_called() {
+    let mut called = Vec::new();
+    for name in [
+        "refuse", "info", "compute", "mapped", "threads", "triangle", "window",
+    ] {
+        let (out, _, _) = run(name, true);
+        let names = out.lines().filter_map(|l| l.strip_prefix("called "));
+        called.extend(names.map(str::to_string));
+    }
+    let all = include_str!("programs/doom96.inc").lines();
+    let all = all.filter_map(|l| l.strip_prefix("X(")?.strip_suffix(')'));
+    let all: Vec<_> = all.collect();
+    assert_eq!(all.len(), 96);
+    let missed = all.iter().filter(|n| !called.iter().any(|c| c == *n));
+    let missed: Vec<_> = missed.collect();
+    assert_eq!(missed, [&"vkCreateWin32SurfaceKHR"]);
 }
 
 /// Feature 14 is depthBounds, which the software driver lacks. Asked for, the driver refuses it, and
