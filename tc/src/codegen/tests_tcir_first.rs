@@ -94,7 +94,8 @@ fn translated(name: &str, calls: &[&[u8]], layout: bool) -> String {
             files.push(path);
         }
     }
-    assert_eq!(files.len(), 6, "{files:?}");
+    // Two functions, each with .ll, .ll-x86_64, .ll-aarch64 and .ll-wasm32.
+    assert_eq!(files.len(), 8, "{files:?}");
     if let Some(opt) = tool("opt") {
         for path in files {
             let args = ["-passes=verify", "-disable-output"];
