@@ -1121,6 +1121,7 @@ fn register() {
         for (i, (name, _)) in winapi::BUILTIN_TABLE.iter().enumerate() {
             if let Some((m, func)) = name.split_once("::")
                 && m == module
+                && !winapi::WIN64_ONLY.contains(name)
             {
                 // An msvcrt builtin from another runtime (msvcr80's _set_invalid_parameter_handler,
                 // msvcr70/71's __security_error_handler) isn't an export of this one.
@@ -1141,6 +1142,10 @@ fn register() {
         let Some((dll, func)) = name.split_once("::") else {
             continue;
         };
+        // The programs here are 32-bit.
+        if winapi::WIN64_ONLY.contains(name) {
+            continue;
+        }
         // A function that is a whole stub isn't exported (GetProcAddress answers NULL, as a
         // program probing for it expects), but a COM method ("Interface::Method") is: winapi
         // builds an interface's vtable from all of its methods' addresses (com::new_object).
@@ -1331,6 +1336,44 @@ mod tests {
             super::registered_aliases(&env, &["d3dx9_34".to_string()]),
             env
         );
+    }
+
+    /// A 32-bit program doesn't find the functions only 64-bit Windows exports
+    /// (winapi::WIN64_ONLY): GetProcAddress gives NULL with ERROR_PROC_NOT_FOUND.
+    #[test]
+    fn no_win64_only_exports() {
+        winapi::kernel32::init_state(0x40_0000, 0..0);
+        super::register();
+        let mut memory = runtime::Memory::leak_new(0x10000);
+        memory.null_page = false;
+        let mut ctx = runtime::Context::new(
+            runtime::CPU::default(),
+            0,
+            1,
+            memory,
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        );
+        let user32 = winapi::kernel32::lock().dlls.load_library("user32.dll");
+        assert_ne!(user32, 0);
+        let mut find = |name: &str| {
+            for (i, b) in name.bytes().chain([0]).enumerate() {
+                ctx.memory.write::<u8>(0x2000 + i as u32, b);
+            }
+            let addr = winapi::kernel32::GetProcAddress(&mut ctx, user32, winapi::Ptr::new(0x2000));
+            (addr, winapi::kernel32::GetLastError(&mut ctx))
+        };
+        assert_eq!(winapi::WIN64_ONLY.len(), 8);
+        for name in winapi::WIN64_ONLY {
+            let (dll, func) = name.split_once("::").unwrap();
+            assert_eq!(dll, "user32");
+            assert!(
+                winapi::BUILTIN_TABLE.iter().any(|(n, _)| n == name),
+                "{name}"
+            );
+            assert_eq!(find(func), (0, 127), "{func}");
+        }
+        assert_ne!(find("GetWindowLongA").0, 0);
     }
 
     #[test]

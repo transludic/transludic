@@ -240,6 +240,20 @@ include!(concat!(env!("OUT_DIR"), "/builtin_table.rs"));
 /// (runtime::yields). `no_guest_write_builtins` checks each.
 pub const NO_GUEST_WRITE: &[&str] = &["winmm::timeGetTime", "kernel32::GetTickCount"];
 
+/// Builtins (`BUILTIN_TABLE` names) only 64-bit Windows exports: in 32-bit Windows they are
+/// macros for Get/SetWindowLong and Get/SetClassLong. A 32-bit program must not find them by
+/// GetProcAddress: the setters take 8 bytes of value, so its stack would be off after the call.
+pub const WIN64_ONLY: &[&str] = &[
+    "user32::GetWindowLongPtrA",
+    "user32::GetWindowLongPtrW",
+    "user32::SetWindowLongPtrA",
+    "user32::SetWindowLongPtrW",
+    "user32::GetClassLongPtrA",
+    "user32::GetClassLongPtrW",
+    "user32::SetClassLongPtrA",
+    "user32::SetClassLongPtrW",
+];
+
 #[cfg(test)]
 mod no_guest_write_tests;
 

@@ -235,7 +235,6 @@ fn window_values_below_4gb() {
         assert_eq!(get(ctx, GET[1], h, GWLP_WNDPROC), other);
         assert_eq!(set(ctx, SET[0], h, GWLP_WNDPROC, wndproc), other);
         assert!(!IsWindowUnicode(ctx, hwnd));
-        assert_eq!(get(ctx, GetWindowLongA_win64, h, GWLP_WNDPROC), wndproc);
 
         assert_eq!(get(ctx, GET[0], h, GWLP_HINSTANCE), HINSTANCE);
         assert_eq!(set(ctx, SET[0], h, GWLP_HINSTANCE, 0x50_0000), HINSTANCE);

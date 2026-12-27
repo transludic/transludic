@@ -1034,7 +1034,8 @@ pub fn EndDialog(ctx: &mut Context, hDlg: HWND, nResult: i32) -> bool {
             i.ended = true;
         }
     });
-    let owner = super::GetWindowLongA(ctx, hDlg, -8); // GWLP_HWNDPARENT
+    // (Not GetWindowLongA, which 64-bit code may not ask for this.)
+    let owner = super::wnd::get_window_long(hDlg, -8); // GWLP_HWNDPARENT
     if owner != 0 {
         super::EnableWindow(ctx, HWND::from_raw(owner), true);
     }
