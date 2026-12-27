@@ -1,6 +1,6 @@
 //! glGetBufferPointervARB and glGetBufferPointerv. Expected values: GL_ARB_vertex_buffer_object
-//! (Khronos registry, ARB/ARB_vertex_buffer_object.txt) and the OpenGL 4 reference page of
-//! glGetBufferPointerv: the pointer glMapBuffer handed out while the buffer is mapped, NULL
+//! (registry.khronos.org/OpenGL/extensions/ARB/ARB_vertex_buffer_object.txt) and the OpenGL 4
+//! reference page (registry.khronos.org/OpenGL-Refpages/gl4/html/glGetBufferPointerv.xhtml): the pointer glMapBuffer handed out while the buffer is mapped, NULL
 //! otherwise; INVALID_ENUM for a target that isn't a buffer target or another pname,
 //! INVALID_OPERATION with no buffer bound; nothing written after an error.
 

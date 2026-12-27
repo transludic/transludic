@@ -328,7 +328,7 @@ pub mod IWbemLocator {
             return hr;
         }
         // Microsoft, "WMI Error Constants": "User specified a username/password/authority on a
-        // local connection."
+        // local connection." (learn.microsoft.com/en-us/windows/win32/wmisdk/wmi-error-constants)
         if strUser != 0 || strPassword != 0 || strAuthority != 0 {
             return WBEM_E_LOCAL_CREDENTIALS;
         }

@@ -4,6 +4,17 @@
 //! Error Constants", "Numbers"), include/wbemcli.idl, and Wine 12's dlls/wbemprox/tests
 //! (services.c, query.c). Rows marked "to be recorded" take theirs from a run of the probe
 //! wbemprox_chain.c. All calls are 32-bit: COM method tables have no 64-bit form.
+//!
+//! The pages' addresses:
+//! - learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemlocator-connectserver
+//! - learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemservices-createinstanceenum
+//! - learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-ienumwbemclassobject-next
+//! - learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-ienumwbemclassobject-reset
+//! - learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-ienumwbemclassobject-clone
+//! - learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemclassobject-get
+//! - learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-videocontroller
+//! - learn.microsoft.com/en-us/windows/win32/wmisdk/wmi-error-constants
+//! - learn.microsoft.com/en-us/windows/win32/wmisdk/numbers
 use super::*;
 use crate::test_util::{context, in_own_process};
 
