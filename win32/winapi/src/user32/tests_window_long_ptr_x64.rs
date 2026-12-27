@@ -247,7 +247,9 @@ fn window_values_below_4gb() {
         // The ID holds all 8 bytes: -1 (IDC_STATIC) comes back whole.
         assert_eq!(set(ctx, SET[0], h, GWLP_ID, u64::MAX), 7);
         assert_eq!(get(ctx, GET[0], h, GWLP_ID), u64::MAX);
-        assert_eq!(get(ctx, GetWindowLongA_win64, h, GWLP_ID), 0xffff_ffff);
+        // (A LONG: the upper half of rax is nobody's.)
+        let low = get(ctx, GetWindowLongA_win64, h, GWLP_ID) as u32;
+        assert_eq!(low, 0xffff_ffff);
         assert_eq!(set(ctx, SET[1], h, GWLP_ID, BIG), u64::MAX);
         assert_eq!(get(ctx, GET[1], h, GWLP_ID), BIG);
         set(ctx, SetWindowLongA_win64, h, GWLP_ID, 3);

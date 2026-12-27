@@ -128,10 +128,10 @@ fn unlock_exactly() {
             let high = 1 << 32;
             assert_eq!(lock_at(ctx, h, EXCLUSIVE, high, 1), 0);
             assert_eq!(lock_at(ctx, h, EXCLUSIVE | FAIL_NOW, 0, 1), 0);
-            assert_eq!(lock_at(ctx, h, EXCLUSIVE | FAIL_NOW, 1, high), 0);
+            assert_eq!(lock_at(ctx, h, EXCLUSIVE | FAIL_NOW, high + 1, high), 0);
             assert_eq!(unlock_at(ctx, h, 0, 1), 0);
-            assert_eq!(unlock_at(ctx, h, high, 1), ERROR_NOT_LOCKED);
-            assert_eq!(unlock_at(ctx, h, 1, high), 0);
+            assert_eq!(unlock_at(ctx, h, 0, 1), ERROR_NOT_LOCKED);
+            assert_eq!(unlock_at(ctx, h, high + 1, high), 0);
             assert_eq!(unlock_at(ctx, h, high, 1), 0);
         },
     );
