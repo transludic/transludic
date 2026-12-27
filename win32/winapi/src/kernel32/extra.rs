@@ -1121,7 +1121,7 @@ pub fn GlobalMemoryStatus(ctx: &mut Context, lpBuffer: u32) {
     );
     let vals = [32u32, load, tp, ap, tpf, apf, tv, av];
     let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-    if !crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &bytes) {
+    if !crate::guest::write_user(&mut ctx.memory, lpBuffer, &bytes) {
         crate::guest::bad_pointer("GlobalMemoryStatus", lpBuffer);
     }
 }
@@ -1136,7 +1136,7 @@ fn memory_status_64(ctx: &mut Context, lpBuffer: u32) {
     bytes.extend(56u32.to_le_bytes());
     bytes.extend(load.to_le_bytes());
     bytes.extend(vals.iter().flat_map(|v| v.to_le_bytes()));
-    if !crate::guest::write_bytes(&mut ctx.memory, lpBuffer, &bytes) {
+    if !crate::guest::write_user(&mut ctx.memory, lpBuffer, &bytes) {
         crate::guest::bad_pointer("GlobalMemoryStatus", lpBuffer);
     }
 }

@@ -419,6 +419,13 @@ own_process!(a_data_mapping, "winapi-refuse-data", |ctx| {
 });
 
 own_process!(a_view_holds_the_file, "winapi-refuse-view", |ctx| {
+    // Memory for the view.
+    ctx.memory = runtime::Memory::leak_new(0x40_0000);
+    {
+        let mut m = super::state::mappings();
+        m.set_limit(0x40_0000);
+        assert!(m.reserve_at("low".into(), 0, 0x10000));
+    }
     file("viewed");
     let m = mapping(ctx, "viewed", PAGE_READONLY);
     let view = MapViewOfFile(ctx, m, FILE_MAP_READ, 0, 0, 0);
