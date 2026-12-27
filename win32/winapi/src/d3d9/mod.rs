@@ -6868,7 +6868,6 @@ pub mod IDirect3DDevice9 {
         let full_overwrite =
             rect.is_none() && point.is_none() && so.width == dobj.width && so.height == dobj.height;
         if dobj.gl_written && !full_overwrite {
-            let mut st = lock();
             backend::read_back(ctx, &mut st, dst_surface, dst_surface);
             if let Some(o) = st.objects.get_mut(&dst_surface) {
                 o.gl_written = false;
