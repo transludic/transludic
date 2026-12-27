@@ -3,8 +3,9 @@
 // The generated crate's build.rs: compiles each `ir/t_<entry>.ll` (one function per module) with
 // rustup's llvm-tools (`opt | llc -O2`; TCIR_LLVM_BIN=<dir> to use others) for $TARGET, in
 // parallel (NUM_JOBS, or TCIR_LLC_JOBS), and links the objects as a static library.
-// For x86-64, Rust target features selected at build time (e.g. -Ctarget-cpu=x86-64-v2)
-// also enable SSE4 rounding, and integer bit operations.
+// For x86-64, Rust target features selected at build time (e.g. -Ctarget-cpu=x86-64-v3)
+// also enable SSE4 rounding, integer bit operations (BMI1/BMI2/POPCNT/LZCNT/MOVBE),
+// and AVX/AVX2/F16C/FMA with strict IEEE rounding (-fp-contract=off).
 //
 // Parallel ThinLTO is the default on Linux ELF and wasm32 targets: opt caches per-module bitcode
 // with a ThinLTO summary, and lld runs a parallel ThinLTO partial link (`-r --lto-O2`) over this
@@ -50,6 +51,336 @@ use std::time::{Duration, Instant, SystemTime};
 const FORMAT: &[u8] = b"tcir-obj 10";
 
 const X86_FIXUP: &str = "-fixup-byte-word-insts=false";
+const X86_NO_FMA_CONTRACT: &str = "-fp-contract=off";
+
+/// Rust `CARGO_CFG_TARGET_FEATURE` names forwarded to LLVM on x86-64, in a stable order for
+/// the object cache key, mapped to LLVM `-mattr` spellings. Covers x86-64-v2 and x86-64-v3
+/// (CMPXCHG16B, SSE3..SSE4.2, POPCNT, BMI1/BMI2, LZCNT, MOVBE, AVX, AVX2, F16C, FMA).
+/// Baseline x86-64 (`fxsr,sse,sse2`) matches none of these and stays unspecialized.
+const X86_64_FEATURES: &[(&str, &str)] = &[
+    ("cmpxchg16b", "cx16"),
+    ("sse3", "sse3"),
+    ("ssse3", "ssse3"),
+    ("sse4.1", "sse4.1"),
+    ("sse4.2", "sse4.2"),
+    ("popcnt", "popcnt"),
+    ("bmi1", "bmi"),
+    ("bmi2", "bmi2"),
+    ("lzcnt", "lzcnt"),
+    ("movbe", "movbe"),
+    ("avx", "avx"),
+    ("avx2", "avx2"),
+    ("f16c", "f16c"),
+    ("fma", "fma"),
+];
+
+/// VEX-encoded x86-64 features stripped on modules containing legacy non-VEX SSE inline asm
+/// (64-bit `llvm_long.rs`) to avoid AVX-SSE transition stalls.
+const X86_64_VEX_LLVM: &[&str] = &["+avx", "+avx2", "+f16c", "+fma"];
+
+/// Full x86-64-v3 minus VEX/FMA extensions, used when downgrading `-mcpu=x86-64-v3` on a
+/// 64-bit module with legacy non-VEX SSE inline assembly.
+const X86_64_V3_NO_VEX_MATTR: &str =
+    "-mattr=+cx16,+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt,+bmi,+bmi2,+lzcnt,+movbe";
+
+/// Legacy non-VEX SSE inline-asm mnemonics emitted by 64-bit `llvm_long.rs` (`sse()`).
+/// Shared as the single source of truth so modules containing any of these drop VEX features
+/// to avoid AVX-SSE transition stalls.
+pub const LEGACY_SSE_OPS: [&str; 5] = ["add", "sub", "mul", "div", "sqrt"];
+pub const LEGACY_SSE_FORMS: [&str; 4] = ["ss", "sd", "ps", "pd"];
+
+fn has_legacy_sse_asm(ir: &str) -> bool {
+    if !ir.contains(" asm \"") {
+        return false;
+    }
+    for op in LEGACY_SSE_OPS {
+        for form in LEGACY_SSE_FORMS {
+            let mut buf = [0u8; 16];
+            let mut n = 0;
+            for part in [b"asm \"".as_slice(), op.as_bytes(), form.as_bytes(), b" "] {
+                buf[n..n + part.len()].copy_from_slice(part);
+                n += part.len();
+            }
+            if let Ok(pat) = std::str::from_utf8(&buf[..n])
+                && ir.contains(pat)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Baseline x86-64 features guaranteed on all x86-64 CPUs (never need a startup check).
+const X86_64_BASELINE_FEATURES: &[&str] = &["fxsr", "sse", "sse2"];
+
+/// Rust target-default x86-64 features beyond baseline (`fxsr,sse,sse2`) that the OS/target
+/// already guarantees without any user `-C target-cpu` or `-C target-feature` flag
+/// (per `rustc --print cfg`).
+fn x86_64_target_default_features(target: &str) -> &'static [&'static str] {
+    if target.contains("-windows-") {
+        &["cmpxchg16b", "sse3"]
+    } else if target.contains("-apple-darwin") {
+        &["cmpxchg16b", "sse3", "ssse3", "sse4.1"]
+    } else {
+        &[]
+    }
+}
+
+/// CPUID / XCR0 feature bitmasks checked at process startup for non-baseline x86-64 builds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CpuCheckSpec {
+    pub leaf1_ecx: u32,
+    pub leaf7_ebx: u32,
+    pub ext1_ecx: u32,
+    pub need_ymm: bool,
+    pub names: Vec<&'static str>,
+}
+
+/// Required x86-64 CPUID bits for features forwarded from `CARGO_CFG_TARGET_FEATURE` beyond
+/// the target's own default feature set. Returns `None` for default builds (Linux, Windows,
+/// macOS) and non-x86-64 targets (zero overhead).
+pub fn cpu_check_spec(target: &str, features: &str) -> Option<CpuCheckSpec> {
+    if !target.starts_with("x86_64-") {
+        return None;
+    }
+    let defaults = x86_64_target_default_features(target);
+    let mut leaf1_ecx = 0u32;
+    let mut leaf7_ebx = 0u32;
+    let mut ext1_ecx = 0u32;
+    let mut need_ymm = false;
+    let mut names = Vec::new();
+    for &(rust_name, _) in X86_64_FEATURES {
+        if defaults.contains(&rust_name) || !features.split(',').any(|f| f == rust_name) {
+            continue;
+        }
+        names.push(rust_name);
+        match rust_name {
+            "sse3" => leaf1_ecx |= 1 << 0,
+            "ssse3" => leaf1_ecx |= 1 << 9,
+            "fma" => {
+                leaf1_ecx |= (1 << 12) | (1 << 27);
+                need_ymm = true;
+            }
+            "cmpxchg16b" => leaf1_ecx |= 1 << 13,
+            "sse4.1" => leaf1_ecx |= 1 << 19,
+            "sse4.2" => leaf1_ecx |= 1 << 20,
+            "movbe" => leaf1_ecx |= 1 << 22,
+            "popcnt" => leaf1_ecx |= 1 << 23,
+            "avx" => {
+                leaf1_ecx |= (1 << 28) | (1 << 27);
+                need_ymm = true;
+            }
+            "f16c" => {
+                leaf1_ecx |= (1 << 29) | (1 << 27);
+                need_ymm = true;
+            }
+            "bmi1" => leaf7_ebx |= 1 << 3,
+            "avx2" => {
+                leaf7_ebx |= 1 << 5;
+                leaf1_ecx |= 1 << 27;
+                need_ymm = true;
+            }
+            "bmi2" => leaf7_ebx |= 1 << 8,
+            "lzcnt" => ext1_ecx |= 1 << 5,
+            _ => {}
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    Some(CpuCheckSpec {
+        leaf1_ecx,
+        leaf7_ebx,
+        ext1_ecx,
+        need_ymm,
+        names,
+    })
+}
+
+/// Enabled x86-64 `CARGO_CFG_TARGET_FEATURE` entries above x86-64-v3 (e.g. `avx512*`,
+/// `znver4`/`native` extensions) that are not verified by `cpu_check_spec` at startup.
+pub fn unchecked_x86_64_features<'a>(target: &str, features: &'a str) -> Vec<&'a str> {
+    if !target.starts_with("x86_64-") {
+        return Vec::new();
+    }
+    let spec = cpu_check_spec(target, features);
+    let checks_xsave = spec.as_ref().is_some_and(|s| s.need_ymm);
+    let defaults = x86_64_target_default_features(target);
+    let mut extra: Vec<&'a str> = features
+        .split(',')
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
+        .filter(|f| {
+            !X86_64_BASELINE_FEATURES.contains(f)
+                && !defaults.contains(f)
+                && !X86_64_FEATURES.iter().any(|&(r, _)| r == *f)
+                && !(*f == "xsave" && checks_xsave)
+        })
+        .collect();
+    extra.sort_unstable();
+    extra.dedup();
+    extra
+}
+
+/// Baseline x86-64 LLVM IR (compiled with `-mcpu=x86-64`, no VEX/BMI/SSE4) that checks
+/// required CPUID/XGETBV bits before `main` and exits cleanly with status 1 instead of SIGILL.
+pub fn cpu_check_ir(target: &str, spec: &CpuCheckSpec) -> String {
+    let list = spec.names.join(", ");
+    let msg = format!(
+        "fatal: this binary requires x86-64 CPU features not supported by this host ({list})\n"
+    );
+    let msg_len = msg.len();
+    let msg_lit: String = msg
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_graphic() && b != b'"' && b != b'\\' {
+                (b as char).to_string()
+            } else {
+                format!("\\{b:02X}")
+            }
+        })
+        .collect();
+    let windows = target.contains("-windows-");
+    let (write_decl, write_call) = if windows {
+        (
+            "declare i32 @_write(i32, ptr, i32)",
+            format!("  %_w = call i32 @_write(i32 2, ptr @.tcir_cpu_msg, i32 {msg_len})"),
+        )
+    } else {
+        (
+            "declare i64 @write(i32, ptr, i64)",
+            format!("  %_w = call i64 @write(i32 2, ptr @.tcir_cpu_msg, i64 {msg_len})"),
+        )
+    };
+    let mut ir = format!(
+        "@.tcir_cpu_msg = private unnamed_addr constant [{msg_len} x i8] c\"{msg_lit}\", align 1\n\
+         @llvm.global_ctors = appending global [1 x {{ i32, ptr, ptr }}] [{{ i32, ptr, ptr }} {{ i32 101, ptr @tcir_cpu_check, ptr null }}]\n\
+         {write_decl}\n\
+         declare void @_exit(i32) noreturn\n\n\
+         define internal void @tcir_cpu_check() {{\n\
+         entry:\n\
+           %c0 = call {{ i32, i32, i32, i32 }} asm \"cpuid\", \"={{ax}},={{bx}},={{cx}},={{dx}},{{ax}},{{cx}}\"(i32 0, i32 0)\n\
+           %max_std = extractvalue {{ i32, i32, i32, i32 }} %c0, 0\n\
+           %has1 = icmp uge i32 %max_std, 1\n\
+           br i1 %has1, label %check1, label %fail\n\
+         check1:\n\
+           %c1 = call {{ i32, i32, i32, i32 }} asm \"cpuid\", \"={{ax}},={{bx}},={{cx}},={{dx}},{{ax}},{{cx}}\"(i32 1, i32 0)\n\
+           %l1_ecx = extractvalue {{ i32, i32, i32, i32 }} %c1, 2\n\
+           %m1 = and i32 %l1_ecx, {l1}\n\
+           %ok1 = icmp eq i32 %m1, {l1}\n\
+           br i1 %ok1, label %after1, label %fail\n\
+         after1:\n",
+        l1 = spec.leaf1_ecx,
+    );
+    if spec.leaf7_ebx != 0 {
+        ir += &format!(
+            "  %has7 = icmp uge i32 %max_std, 7\n\
+               br i1 %has7, label %check7, label %fail\n\
+             check7:\n\
+               %c7 = call {{ i32, i32, i32, i32 }} asm \"cpuid\", \"={{ax}},={{bx}},={{cx}},={{dx}},{{ax}},{{cx}}\"(i32 7, i32 0)\n\
+               %l7_ebx = extractvalue {{ i32, i32, i32, i32 }} %c7, 1\n\
+               %m7 = and i32 %l7_ebx, {l7}\n\
+               %ok7 = icmp eq i32 %m7, {l7}\n\
+               br i1 %ok7, label %after7, label %fail\n\
+             after7:\n",
+            l7 = spec.leaf7_ebx,
+        );
+    }
+    if spec.ext1_ecx != 0 {
+        ir += &format!(
+            "  %ce0 = call {{ i32, i32, i32, i32 }} asm \"cpuid\", \"={{ax}},={{bx}},={{cx}},={{dx}},{{ax}},{{cx}}\"(i32 -2147483648, i32 0)\n\
+               %max_ext = extractvalue {{ i32, i32, i32, i32 }} %ce0, 0\n\
+               %hase1 = icmp uge i32 %max_ext, -2147483647\n\
+               br i1 %hase1, label %checke1, label %fail\n\
+             checke1:\n\
+               %ce1 = call {{ i32, i32, i32, i32 }} asm \"cpuid\", \"={{ax}},={{bx}},={{cx}},={{dx}},{{ax}},{{cx}}\"(i32 -2147483647, i32 0)\n\
+               %le1_ecx = extractvalue {{ i32, i32, i32, i32 }} %ce1, 2\n\
+               %me1 = and i32 %le1_ecx, {le1}\n\
+               %oke1 = icmp eq i32 %me1, {le1}\n\
+               br i1 %oke1, label %aftere1, label %fail\n\
+             aftere1:\n",
+            le1 = spec.ext1_ecx,
+        );
+    }
+    if spec.need_ymm {
+        ir += "  %xcr = call { i32, i32 } asm \"xgetbv\", \"={ax},={dx},{cx}\"(i32 0)\n\
+               %xcr0 = extractvalue { i32, i32 } %xcr, 0\n\
+               %mx = and i32 %xcr0, 6\n\
+               %okx = icmp eq i32 %mx, 6\n\
+               br i1 %okx, label %ok, label %fail\n";
+    } else {
+        ir += "  br label %ok\n";
+    }
+    ir += &format!(
+        "ok:\n\
+           ret void\n\
+         fail:\n\
+         {write_call}\n\
+           call void @_exit(i32 1)\n\
+           unreachable\n\
+         }}\n"
+    );
+    ir
+}
+
+/// Compiles the baseline x86-64 startup CPU-feature check into a tiny whole-archive library
+/// so unsupported pre-v3 CPUs fail cleanly before `main` instead of crashing with SIGILL.
+fn build_cpu_check(bin: &Path, out: &Path, target: &str, pkg: &str, spec: &CpuCheckSpec) -> String {
+    let triple = llvm_triple(target);
+    let ll = out.join("tcir-cpu-check.ll");
+    let obj = out.join("tcir-cpu-check.o");
+    let lib_name = format!("tcir_cpu_{pkg}");
+    let lib = out.join(format!("lib{lib_name}.a"));
+    let _ = std::fs::remove_file(&lib);
+    let ir = cpu_check_ir(target, spec);
+    std::fs::write(&ll, &ir).expect("tcir-cpu-check.ll");
+    let cfg = Config {
+        opt_args: vec![
+            "-O2".into(),
+            format!("-mtriple={triple}"),
+            "-mcpu=x86-64".into(),
+        ],
+        llc_args: vec![
+            "-O2".into(),
+            "-filetype=obj".into(),
+            format!("-mtriple={triple}"),
+            "-mcpu=x86-64".into(),
+            "-relocation-model=pic".into(),
+        ],
+        version: String::new(),
+    };
+    run(bin, &cfg, &ll, &obj, false, Some(ir.as_bytes()));
+    let st = Command::new(bin.join("llvm-ar"))
+        .current_dir(out)
+        .arg("crs")
+        .arg(&lib)
+        .arg("tcir-cpu-check.o")
+        .status()
+        .expect("llvm-ar");
+    assert!(st.success(), "llvm-ar cpu check");
+    lib_name
+}
+
+fn strip_vex_mattr(args: &mut Vec<String>) {
+    let mut i = 0;
+    while i < args.len() {
+        if let Some(rest) = args[i].strip_prefix("-mattr=") {
+            let kept: Vec<&str> = rest
+                .split(',')
+                .filter(|f| !X86_64_VEX_LLVM.contains(f))
+                .collect();
+            if kept.len() != rest.split(',').count() {
+                if kept.is_empty() {
+                    args.remove(i);
+                    continue;
+                }
+                args[i] = format!("-mattr={}", kept.join(","));
+            }
+        }
+        i += 1;
+    }
+}
 
 fn is_x86(target: &str) -> bool {
     matches!(
@@ -564,21 +895,33 @@ impl Config {
         }
         if target.starts_with("x86_64-") {
             // Use the deployment target exposed by Cargo, even for local builds.
-            // Keep a stable order for the cache. Only pass known LLVM spellings
-            // and stay with 128-bit SSE alongside the ordered SSE inline asm.
+            // Keep a stable order for the cache and only pass known LLVM spellings.
+            // 32-bit IR uses pure LLVM FP ops (no legacy SSE inline asm); modules with
+            // legacy SSE inline asm (64-bit llvm_long.rs) drop VEX features in `for_module`.
             let mut attrs = Vec::new();
-            for name in [
-                "sse3", "ssse3", "sse4.1", "sse4.2", "popcnt", "bmi1", "bmi2", "lzcnt",
-            ] {
-                if features.split(',').any(|f| f == name) {
-                    let llvm = if name == "bmi1" { "bmi" } else { name };
-                    attrs.push(format!("+{llvm}"));
+            let mut has_fma = false;
+            for (rust_name, llvm_name) in X86_64_FEATURES {
+                if features.split(',').any(|f| f == *rust_name) {
+                    if *llvm_name == "fma" {
+                        has_fma = true;
+                    }
+                    attrs.push(format!("+{llvm_name}"));
                 }
             }
-            if !attrs.is_empty() {
+            if attrs.len() == X86_64_FEATURES.len() {
+                // Full x86-64-v3 ISA + modern Haswell/Skylake/Zen2-class tuning/scheduling.
+                opt_args.push("-mcpu=x86-64-v3".into());
+                llc_args.push("-mcpu=x86-64-v3".into());
+            } else if !attrs.is_empty() {
                 let flag = format!("-mattr={}", attrs.join(","));
                 opt_args.push(flag.clone());
                 llc_args.push(flag);
+            }
+            // Never fuse separate fmul+fadd into hardware FMA: guest x87/SSE rounding
+            // requires each operation to round independently (explicit @llvm.fma.* still
+            // lowers to vfmadd*).
+            if has_fma {
+                llc_args.push(X86_NO_FMA_CONTRACT.into());
             }
         } else if darwin_arm64 {
             // Baseline Apple Silicon microarchitecture and ISA (v8.5-A, LSE, RCPC, dotprod, FP16).
@@ -618,9 +961,28 @@ impl Config {
 
     /// Extra llc options of a measurement build (TCIR_EXTRA_LLC), split at white space. They join
     /// `llc_args`, so every key covers them; without any the configuration stays as it was.
+    /// Frame-pointer flags (`-frame-pointer=all`, `-frame-pointer=non-leaf`) are refused on x86-64
+    /// because a frame pointer inside a register body with `"probe-stack"="inline-asm"` triggers
+    /// LLVM's unexpanded RBP-save padding pseudo around calls, misaligning RSP by 8 bytes.
     pub fn extra_llc(&mut self, options: &str) {
-        self.llc_args
-            .extend(options.split_whitespace().map(String::from));
+        let x86_64 = self
+            .opt_args
+            .iter()
+            .any(|a| a.starts_with("-mtriple=x86_64"));
+        for opt in options.split_whitespace() {
+            if x86_64
+                && let Some(val) = opt
+                    .strip_prefix("-frame-pointer=")
+                    .or_else(|| opt.strip_prefix("--frame-pointer="))
+                && val != "none"
+            {
+                panic!(
+                    "TCIR_EXTRA_LLC={opt} is unsupported on x86-64 register bodies: \
+                     a frame pointer with \"probe-stack\"=\"inline-asm\" misaligns RSP around calls"
+                );
+            }
+            self.llc_args.push(opt.to_string());
+        }
     }
 
     /// These modules already have explicit packed operations. SLP can
@@ -654,10 +1016,17 @@ impl Config {
             ]
         };
         let bounded = !self.llc_args.is_empty() && text.contains("!tc.bounded.switch ");
+        let strip_vex =
+            x86 && self.opt_args.iter().any(|a| {
+                a == "-mcpu=x86-64-v3"
+                    || a.strip_prefix("-mattr=")
+                        .is_some_and(|rest| rest.split(',').any(|f| X86_64_VEX_LLVM.contains(&f)))
+            }) && has_legacy_sse_asm(text);
         if pipeline.is_none()
             && exchange.is_none()
             && machine.iter().all(Option::is_none)
             && !bounded
+            && !strip_vex
         {
             return None;
         }
@@ -678,6 +1047,16 @@ impl Config {
                 "-jump-table-density=2".into(),
                 "-max-jump-table-size=8192".into(),
             ]);
+        }
+        if strip_vex {
+            for args in [&mut cfg.opt_args, &mut cfg.llc_args] {
+                if let Some(pos) = args.iter().position(|a| a == "-mcpu=x86-64-v3") {
+                    args[pos] = X86_64_V3_NO_VEX_MATTR.into();
+                } else {
+                    strip_vex_mattr(args);
+                }
+            }
+            cfg.llc_args.retain(|a| a != X86_NO_FMA_CONTRACT);
         }
         Some(cfg)
     }
@@ -1085,6 +1464,7 @@ fn partial_link(
         .arg(format!("--thinlto-jobs={threads}"));
     if is_x86(target) {
         lld.arg(format!("--mllvm={X86_FIXUP}"));
+        lld.arg(format!("--mllvm={X86_NO_FMA_CONTRACT}"));
     }
     if wasm && wasm_bodies {
         lld.arg("--mllvm=-target-abi=experimental-mv");
@@ -1341,7 +1721,8 @@ fn main() {
             }
         }
     }
-    let name = format!("tcir_{}", env("CARGO_PKG_NAME").replace('-', "_"));
+    let pkg = env("CARGO_PKG_NAME").replace('-', "_");
+    let name = format!("tcir_{pkg}");
     let lib = out.join(format!("lib{name}.a"));
     let _ = std::fs::remove_file(&lib);
     // A response file: tens of thousands of objects overflow the command line.
@@ -1366,6 +1747,19 @@ fn main() {
         .status()
         .expect("llvm-ar");
     assert!(st.success(), "llvm-ar");
+    let cpu_check_lib = if let Some(spec) = cpu_check_spec(&target, &features) {
+        Some(build_cpu_check(&bin, &out, &target, &pkg, &spec))
+    } else {
+        let _ = std::fs::remove_file(out.join(format!("libtcir_cpu_{pkg}.a")));
+        None
+    };
+    let unchecked = unchecked_x86_64_features(&target, &features);
+    if !unchecked.is_empty() {
+        println!(
+            "cargo:warning=tcir: x86-64 startup CPU check covers up to x86-64-v3; unchecked target features: {}",
+            unchecked.join(", ")
+        );
+    }
     let hits = hits.into_inner();
     let compiled = lls.len() - hits;
     let evicted = match &cache {
@@ -1392,4 +1786,7 @@ fn main() {
     }
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static={name}");
+    if let Some(cpu_lib) = cpu_check_lib {
+        println!("cargo:rustc-link-lib=static:+whole-archive={cpu_lib}");
+    }
 }

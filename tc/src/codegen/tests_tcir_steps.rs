@@ -90,18 +90,79 @@ fn on(forced: &[u32]) -> Option<Steps> {
     })
 }
 
-/// A flat DOS module steps instructions IR doesn't lower (R14: verr, arpl, verw, ud0,
-/// reservednop) just like 32-bit Windows, while still lowering DOS-specific forms directly
-/// without a step (sldt: the DOS host's report, front_dos.rs).
+/// A flat DOS module steps instructions IR doesn't lower (R14/H516: verr and verw are stepped
+/// against the DOS host's descriptor table, while unsupported ones like arpl stop), while still
+/// lowering DOS-specific forms directly without a step (sldt: the DOS host's report,
+/// front_dos.rs).
 #[test]
 fn ir_steps_in_dos_code() {
     let s = module(on(&[]), true);
     let (r, sites) = lower(&s, 0x1000).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(traps(&r), BTreeSet::from([0x1002, 0x100b]));
     assert_eq!(sites.len(), 2);
-    assert!(sites.iter().all(|s| s.kind == Kind::Stops));
+    assert!(sites.iter().all(|s| s.kind == Kind::Step));
+    assert_eq!(stops_warning(&sites), None);
     let (r, sites) = lower(&s, 0x1020).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!((traps(&r), sites), (BTreeSet::new(), Vec::new()));
+}
+
+/// Flat DOS steps both `verr` and `verw` (H516) with return entries kept after each step, while
+/// leaving unsupported protected-mode instructions like `arpl` as `Kind::Stops`.
+#[test]
+fn flat_dos_verr_and_verw_are_stepped() {
+    let mut s = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            code_memory: 0x1000..0x2000,
+            entry_point: 0x1000,
+            flat_dos: true,
+            ..Default::default()
+        }),
+        ir_steps: on(&[]),
+        ..Default::default()
+    };
+    s.mem.reserve("code".into(), 0x1000, 0x1000);
+    // 1000: 0f 00 e2  verr dx
+    // 1003: 0f 00 ea  verw dx
+    // 1006: c3        ret
+    // 1010: 63 c8     arpl ax, cx
+    // 1012: c3        ret
+    s.mem
+        .write_bytes(0x1000, &[0x0f, 0x00, 0xe2, 0x0f, 0x00, 0xea, 0xc3]);
+    s.mem.write_bytes(0x1010, &[0x63, 0xc8, 0xc3]);
+    let entry = |a| EntryPoint::Single(IP::Flat(a));
+    s.gather(Gather {
+        entry_points: vec![entry(0x1000), entry(0x1010)],
+        ..Default::default()
+    });
+    let (r, mut sites) = lower(&s, 0x1000).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(traps(&r), BTreeSet::from([0x1000, 0x1003]));
+    assert_eq!(
+        sites.iter().map(|s| (s.at, s.kind)).collect::<Vec<_>>(),
+        [(0x1000, Kind::Step), (0x1003, Kind::Step)]
+    );
+    let part = super::func::partition(&s.blocks, &s.jump_targets, 0x1000, &[]);
+    mark_reach(&mut sites, &s.module, &part, &s.blocks);
+    assert_eq!(stops_warning(&sites), None);
+    let cg = CodeGen::new(&s, false, true, false);
+    let kept = cg.kept_entries(&part, &s.blocks);
+    let list: Vec<_> = kept
+        .list(0x1000)
+        .iter()
+        .map(|&a| (a, kept.why(a)))
+        .collect();
+    assert_eq!(
+        list,
+        vec![(0x1000, START | TAKEN), (0x1003, STEP), (0x1006, STEP),]
+    );
+    let (_, arpl_sites) = lower(&s, 0x1010).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        arpl_sites
+            .iter()
+            .map(|s| (s.at, s.kind))
+            .collect::<Vec<_>>(),
+        [(0x1010, Kind::Stops)]
+    );
 }
 
 /// Both are lowered: out of the compiled code at each such instruction, and in again after it.

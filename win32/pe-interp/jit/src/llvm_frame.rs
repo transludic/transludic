@@ -27,7 +27,7 @@
 //!   and tail jumps with `ESP >= entry_esp` leave freed local slots unmaterialized.
 
 use super::*;
-use crate::facts::frame::{BlockScan, Frame, Touch};
+use crate::facts::frame::{BlockScan, Frame, MidFrame, Touch};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The first number LLVM's own names for the nodes don't reach; a function's scope has its pc.
@@ -120,6 +120,8 @@ pub(super) struct Words<'a> {
     pc: u32,
     /// The esp the function was entered with is `%esp`, in these blocks.
     entry: Vec<bool>,
+    /// Joined states for bodies that have at least one middle entry (`b.pc != r.pc`).
+    mid: Option<MidFrame>,
     pub promote: Option<Promote>,
 }
 
@@ -828,10 +830,12 @@ impl Promote {
 }
 
 impl<'a> Words<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         of: &'a Frame,
         r: &Region,
         middle: bool,
+        entries: &[usize],
         bodies_form: bool,
         caller_saved_abi: bool,
         live: &[bool],
@@ -840,8 +844,11 @@ impl<'a> Words<'a> {
         guard_edges: &[(usize, B)],
         polled: &BTreeSet<usize>,
     ) -> Words<'a> {
-        // Everything a call may come before.
-        let mut entry = vec![!middle; r.blocks.len()];
+        let mid = of.mid_frame(r, entries);
+        // Everything a call or middle entry may come before.
+        let mut entry: Vec<bool> = (0..r.blocks.len())
+            .map(|bi| !middle && !mid.as_ref().is_some_and(|m| m.reached(bi)))
+            .collect();
         let mut todo: Vec<B> = (r.blocks.iter())
             .filter_map(|b| match b.ops.last() {
                 Some(Op::Call(c)) => c.cont,
@@ -853,7 +860,7 @@ impl<'a> Words<'a> {
                 todo.extend(r.blocks[b as usize].ops.iter().flat_map(next));
             }
         }
-        let promote = if bodies_form && !middle {
+        let promote = if bodies_form && !middle && mid.is_none() {
             Promote::build(
                 of,
                 r,
@@ -871,23 +878,42 @@ impl<'a> Words<'a> {
             of,
             pc: r.pc,
             entry,
+            mid,
             promote,
         }
     }
 
     pub(super) fn tags(&self, r: &Region, bi: usize) -> Tags {
         let mut t = Tags::default();
+        let mid_reached = self.mid.as_ref().is_some_and(|m| m.reached(bi));
         let below = if self.entry[bi] {
             t.base = "%esp".into();
             Some(0)
         } else {
             t.base = format!("%b{bi}_p{P_ESP}");
-            self.of.esp(r.blocks[bi].pc)
+            if mid_reached {
+                self.mid.as_ref().and_then(|m| m.esp(bi))
+            } else {
+                self.of.esp(r.blocks[bi].pc)
+            }
         };
-        for (v, addr, touch) in self.of.accesses(r, bi) {
+        let accesses = if mid_reached {
+            self.mid
+                .as_ref()
+                .map_or_else(Vec::new, |m| m.accesses(r, bi))
+        } else {
+            self.of.accesses(r, bi)
+        };
+        for (v, addr, touch) in accesses {
             let v = v as usize;
             if let (Touch::Slot(d, _), Some(e)) = (touch, below) {
                 t.slots.insert(v, (addr, d.wrapping_sub(e)));
+            }
+            // A block reachable from a middle entry may be entered with a shifted `esp` or from
+            // another activation, so ordinary-path zone/alias proofs (`LOCALS` vs `ARGS`,
+            // `!alias.scope`, `!noalias`, TSO `hidden`) do not hold there.
+            if mid_reached {
+                continue;
             }
             if self.of.hides(touch) {
                 t.hidden.insert(v);

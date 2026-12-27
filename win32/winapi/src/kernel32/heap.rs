@@ -1211,7 +1211,7 @@ mod tests {
             || {
                 use std::sync::{
                     Arc, Barrier,
-                    atomic::{AtomicBool, Ordering},
+                    atomic::{AtomicBool, AtomicU32, Ordering},
                 };
                 use std::time::{Duration, Instant};
 
@@ -1226,17 +1226,27 @@ mod tests {
                 const WORKERS: usize = 4;
                 let barrier = Arc::new(Barrier::new(WORKERS + 1));
 
-                let wd_done = done.clone();
+                // The watchdog looks for a round that never comes, not at how long the rounds
+                // take together: the lock lets waiters pass each other, as Windows' critical
+                // section does, so on a loaded host 2000 rounds take many seconds (3582).
+                let rounds = Arc::new(AtomicU32::new(0));
+                let ops = Arc::new(AtomicU32::new(0));
+                let (wd_done, wd_rounds, wd_ops) = (done.clone(), rounds.clone(), ops.clone());
                 std::thread::spawn(move || {
-                    let start = Instant::now();
-                    while start.elapsed() < Duration::from_secs(15) {
-                        if wd_done.load(Ordering::Acquire) {
-                            return;
+                    let mut seen = (0, wd_ops.load(Ordering::Relaxed), Instant::now());
+                    while !wd_done.load(Ordering::Acquire) {
+                        let round = wd_rounds.load(Ordering::Relaxed);
+                        if round != seen.0 {
+                            seen = (round, wd_ops.load(Ordering::Relaxed), Instant::now());
+                        } else if seen.2.elapsed() > Duration::from_secs(60) {
+                            eprintln!(
+                                "H143: no HeapLock round after round {round} for 60 s, in which the workers did {} rounds",
+                                wd_ops.load(Ordering::Relaxed).wrapping_sub(seen.1)
+                            );
+                            std::process::abort();
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    eprintln!("H143 watchdog fired after 15s!");
-                    std::process::abort();
                 });
 
                 let mut workers = Vec::with_capacity(WORKERS);
@@ -1244,6 +1254,7 @@ mod tests {
                     let wmem = ctx.memory.unsafe_clone();
                     let s2 = stop.clone();
                     let b2 = barrier.clone();
+                    let ops = ops.clone();
                     workers.push(std::thread::spawn(move || {
                         let mut c2 = crate::test_util::context();
                         c2.memory = wmem;
@@ -1253,6 +1264,7 @@ mod tests {
                             let p = HeapAlloc(&mut c2, h, HEAP_FLAGS::empty(), 256);
                             assert_ne!(p, 0);
                             assert!(HeapFree(&mut c2, h, 0, Ptr::new(p)));
+                            ops.fetch_add(1, Ordering::Relaxed);
                         }
                     }));
                 }
@@ -1269,6 +1281,7 @@ mod tests {
                         alloc0, alloc1,
                         "H143 mutual exclusion violated on iter {iter}: allocated bytes changed from {alloc0} to {alloc1} while HeapLock was held"
                     );
+                    rounds.store(iter + 1, Ordering::Relaxed);
                 }
 
                 stop.store(true, Ordering::Relaxed);
