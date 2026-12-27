@@ -227,6 +227,8 @@ mod tests_msgwait_grants;
 #[cfg(test)]
 mod tests_msgwait_review;
 #[cfg(test)]
+mod tests_notify_win_event;
+#[cfg(test)]
 mod tests_oem_wide;
 #[cfg(test)]
 mod tests_post_thread_hwnd;
@@ -288,6 +290,14 @@ mod tests_vkkeyscan;
 mod tests_wait_message;
 #[cfg(test)]
 mod tests_window_long_index;
+#[cfg(test)]
+mod tests_window_long_null_proc;
+#[cfg(test)]
+mod tests_window_long_ptr_kept_x64;
+#[cfg(test)]
+mod tests_window_long_ptr_review_x64;
+#[cfg(all(test, feature = "x64"))]
+mod tests_window_long_ptr_x64;
 #[cfg(test)]
 mod tests_window_pos_changing;
 #[cfg(test)]

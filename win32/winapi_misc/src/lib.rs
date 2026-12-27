@@ -61,3 +61,4 @@ pub mod wnaspi32;
 pub mod wtsapi32;
 pub mod x3daudio1_1;
 pub mod xinput1_3;
+pub mod xinput1_4;

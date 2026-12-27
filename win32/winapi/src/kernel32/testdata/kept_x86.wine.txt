@@ -1,0 +1,13 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7A6C0000: builtin
+pipe, LockFile: ret 0 err 6
+pipe, LockFileEx: ret 0 err 6
+pipe, UnlockFile: ret 0 err 6
+pipe, UnlockFileEx: ret 0 err 6
+NUL, LockFile: ret 0 err 6
+NUL, LockFileEx: ret 0 err 6
+NUL, UnlockFile: ret 0 err 6
+NUL, UnlockFileEx: ret 0 err 6
+NotifyWinEvent, no window: err 578
+NotifyWinEvent, the desktop: err 0
+NotifyWinEvent, a handle that is none: err deadbeef

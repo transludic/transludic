@@ -780,6 +780,70 @@ pub fn RaiseException_stdcall(ctx: &mut Context) -> Cont {
     Cont(Context::return_from_x86, 0)
 }
 
+/// The thread-naming exception: Microsoft's "How to set a thread name in native code".
+#[cfg(feature = "x64")]
+const MS_VC_EXCEPTION: u32 = 0x406d_1388;
+/// The most of a thread's name that is read for the log.
+#[cfg(feature = "x64")]
+const THREAD_NAME_MAX: usize = 128;
+
+/// The name in the THREADNAME_INFO of a 64-bit program that the `count` parameters at `args`
+/// hold (dwType 0x1000, szName, dwThreadID, dwFlags); None for anything else. Nothing of it is
+/// trusted.
+#[cfg(feature = "x64")]
+fn thread_name(ctx: &Context, count: u32, args: u64) -> Option<String> {
+    if count < 2 {
+        return None;
+    }
+    let info = crate::guest::user_bytes(&ctx.memory, u32::try_from(args).ok()?, 16)?;
+    let (kind, name) = (info.get(..4)?, info.get(8..16)?);
+    if u32::from_le_bytes(kind.try_into().ok()?) != 0x1000 {
+        return None;
+    }
+    let name = u32::try_from(u64::from_le_bytes(name.try_into().ok()?)).ok()?;
+    let mut bytes = Vec::new();
+    for i in 0..THREAD_NAME_MAX as u32 {
+        let b = crate::guest::user_bytes(&ctx.memory, name.checked_add(i)?, 1)?;
+        match b.first() {
+            Some(&c) if c != 0 => bytes.push(c),
+            _ => break,
+        }
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// RaiseException for a 64-bit program, written by hand like the 32-bit one: rcx = code, edx =
+/// flags, r8d = count, r9 = arguments. Only the thread-naming exception returns (its documented
+/// use is in an empty __except, so going on after the call is what the program sees); there is
+/// no dispatch to 64-bit frames' handlers, so any other one ends the program.
+#[cfg(feature = "x64")]
+pub fn RaiseException_win64(ctx: &mut Context) -> Cont {
+    let ret = ctx.memory.read::<u64>(ctx.cpu64.regs.rsp as u32);
+    let code = ctx.cpu64.regs.rcx as u32;
+    if code != MS_VC_EXCEPTION {
+        let vectored = if vectored().is_empty() {
+            ""
+        } else {
+            "; the registered vectored handlers were not called"
+        };
+        panic!(
+            "unhandled exception {code:#010x} at {ret:#x}: exception handlers of 64-bit frames are not supported yet{vectored}"
+        );
+    }
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "RaiseException(0x406D1388, a thread's name) of a 64-bit program: no handler is called, it returns to the caller"
+    );
+    let (count, args) = (ctx.cpu64.regs.r8 as u32, ctx.cpu64.regs.r9);
+    match thread_name(ctx, count, args) {
+        Some(name) => log::info!("RaiseException: a thread is named {name:?}"),
+        None => log::info!("RaiseException: a thread name exception without a readable name"),
+    }
+    ctx.cpu64.regs.rsp = ctx.cpu64.regs.rsp.wrapping_add(8);
+    ctx.indirect32(ret as u32)
+}
+
 /// The dispatcher frame's handler: nothing to do, for exceptions or unwinds.
 pub fn seh_nested_handler(ctx: &mut Context) -> Cont {
     let ret = ctx.pop32(); // cdecl: the caller removes the arguments
@@ -873,6 +937,10 @@ mod tests_illegal;
 #[cfg(test)]
 #[path = "seh_refused_tests.rs"]
 mod tests_refused;
+
+#[cfg(all(test, feature = "x64"))]
+#[path = "seh_raise_tests_x64.rs"]
+mod tests_raise_x64;
 
 #[cfg(test)]
 mod tests {

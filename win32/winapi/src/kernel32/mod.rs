@@ -174,6 +174,7 @@ mod nolock_sync_tests;
 #[cfg(test)]
 mod nolock_tests;
 mod ntquery_file;
+pub(crate) mod overlapped;
 pub(crate) use ntquery_file::nt_query_information_file;
 #[cfg(test)]
 mod tests_civ4_k32;
@@ -261,6 +262,10 @@ mod tests_dirchanges_latch;
 #[cfg(test)]
 mod tests_dont_resolve;
 #[cfg(test)]
+mod tests_doom_start_kept;
+#[cfg(test)]
+mod tests_doom_start_review;
+#[cfg(test)]
 mod tests_dosdev;
 #[cfg(test)]
 mod tests_dots;
@@ -288,6 +293,10 @@ mod tests_format_eaten;
 mod tests_format_sysmsg;
 #[cfg(test)]
 mod tests_gsize;
+#[cfg(test)]
+mod tests_handle_find_time;
+#[cfg(all(test, feature = "x64"))]
+mod tests_handle_find_time_x64;
 #[cfg(test)]
 mod tests_handle_flags;
 #[cfg(test)]
@@ -353,6 +362,10 @@ mod tests_load_imports;
 #[cfg(test)]
 mod tests_locale_enum;
 #[cfg(test)]
+mod tests_lockfileex;
+#[cfg(all(test, feature = "x64"))]
+mod tests_lockfileex_x64;
+#[cfg(test)]
 mod tests_mailslot;
 #[cfg(test)]
 mod tests_mapping_protect;
@@ -382,6 +395,10 @@ mod tests_nt_thread_priority;
 mod tests_nul_device;
 #[cfg(test)]
 mod tests_oem;
+#[cfg(test)]
+mod tests_overlapped;
+#[cfg(all(test, feature = "x64"))]
+mod tests_overlapped_x64;
 #[cfg(test)]
 mod tests_path_long;
 #[cfg(test)]

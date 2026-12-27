@@ -66,7 +66,8 @@ pub struct WndInfo {
     pub owner: u32,
     pub id: u32,
     pub hinstance: u32,
-    pub userdata: u32,
+    /// GWLP_USERDATA: 8 bytes for a 64-bit program; a 32-bit one has the low half.
+    pub userdata: u64,
     pub extra: Vec<u8>,
     pub rect: RECT,
     pub visible: bool,
@@ -138,6 +139,9 @@ pub struct Windows {
     /// Leading cbWndExtra bytes reserved by a builtin control once its wndproc runs (Wine:
     /// NtUserSetWindowFNID / get_window_long_ptr).
     pub private_extra: BTreeMap<u32, usize>,
+    /// The upper half of each window's GWLP_ID (a LONG_PTR; WndInfo::id is its lower half),
+    /// where it isn't 0.
+    pub id_high: BTreeMap<u32, u32>,
 }
 
 /// Dedicated hidden `"Message"` parent window for `HWND_MESSAGE` message-only windows.
@@ -1700,6 +1704,7 @@ fn forget_window(ctx: &mut Context, hwnd: u32) {
         let ws = &mut st.windows;
         ws.destroying.remove(&hwnd);
         ws.private_extra.remove(&hwnd);
+        ws.id_high.remove(&hwnd);
         ws.windows.remove(&hwnd);
         crate::kernel32::xproc::window_destroyed(hwnd);
         ws.client.remove(&hwnd);
@@ -1790,7 +1795,7 @@ fn wndproc_out(ctx: &Context, is_proc: bool, value: u32, wide: bool) -> u32 {
     }
 }
 
-fn get_window_long(hwnd: HWND, index: i32) -> u32 {
+pub(super) fn get_window_long(hwnd: HWND, index: i32) -> u32 {
     let st = lock();
     let priv_extra = st
         .windows
@@ -1814,7 +1819,7 @@ fn get_window_long(hwnd: HWND, index: i32) -> u32 {
             // set_window_pos update WS_VISIBLE in the style).
             GWL_STYLE => (w.style & !WS_VISIBLE) | if w.visible { WS_VISIBLE } else { 0 },
             GWL_EXSTYLE => w.ex_style,
-            GWL_USERDATA => w.userdata,
+            GWL_USERDATA => w.userdata as u32,
             i if i >= 0
                 && (i as usize) >= priv_extra
                 && (i as usize).saturating_add(4) <= w.extra.len() =>
@@ -1931,15 +1936,32 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
         return set_hwnd_parent(hwnd, value);
     }
     let mut st = lock();
-    let priv_extra = st
-        .windows
-        .private_extra
-        .get(&hwnd.to_raw())
-        .copied()
-        .unwrap_or(0);
-    let Some(w) = st.windows.windows.get_mut(&hwnd.to_raw()) else {
+    let Windows {
+        windows,
+        classes,
+        private_extra,
+        id_high,
+        ..
+    } = &mut st.windows;
+    let priv_extra = private_extra.get(&hwnd.to_raw()).copied().unwrap_or(0);
+    let Some(w) = windows.get_mut(&hwnd.to_raw()) else {
         return 0;
     };
+    let mut value = value;
+    if index == GWL_ID {
+        // As the userdata: sign-extended.
+        set_id_high(id_high, hwnd, ((value as i32) >> 31) as u32);
+    }
+    if index == GWL_WNDPROC && value == 0 {
+        // A NULL procedure gives the window its class's, the one the class has now (recorded:
+        // testdata/null_proc.wine.txt). A class without one: it stays as it was.
+        value = classes
+            .iter()
+            .find(|c| c.id == w.class)
+            .map(|c| c.wndproc)
+            .filter(|&p| p != 0)
+            .unwrap_or(w.wndproc);
+    }
     if index == GWL_WNDPROC {
         // Wine: dlls/win32u/window.c set_window_long (WINPROC_AllocProc(newval, ansi)):
         // the new procedure is A or W as the function that set it.
@@ -1976,13 +1998,16 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
         let value = (value & !WS_EX_TOPMOST) | (w.ex_style & WS_EX_TOPMOST);
         return std::mem::replace(&mut w.ex_style, fix_exstyle(w.style, value));
     }
+    if index == GWL_USERDATA {
+        // A LONG, sign-extended into the 8 bytes.
+        return std::mem::replace(&mut w.userdata, value as i32 as u64) as u32;
+    }
     let slot = match index {
         GWL_WNDPROC => &mut w.wndproc,
         GWL_HINSTANCE => &mut w.hinstance,
         GWL_ID => &mut w.id,
         GWL_STYLE => &mut w.style,
         GWL_EXSTYLE => &mut w.ex_style,
-        GWL_USERDATA => &mut w.userdata,
         i if i >= 0
             && (i as usize) >= priv_extra
             && (i as usize).saturating_add(4) <= w.extra.len() =>
@@ -2010,9 +2035,26 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
     std::mem::replace(slot, value)
 }
 
+/// 64-bit code's Get/SetWindowLong: the pointer-sized values are not theirs ("It's not allowed
+/// to set or get 64-bit pointer values using 32-bit functions", Wine's user32 tests win.c
+/// test_set_window_long_size): 0 with ERROR_INVALID_INDEX, nothing set.
+fn refused_long(ctx: &Context, hwnd: HWND, index: i32) -> bool {
+    let pointer = matches!(index, GWL_WNDPROC | GWL_HINSTANCE | GWL_HWNDPARENT);
+    // (A window that is none gets its own error from the functions themselves.)
+    let window = is_window(hwnd.to_raw()) || hwnd.to_raw() == super::DESKTOP_HWND;
+    if !(ctx.cpu.long_mode() && pointer && window) {
+        return false;
+    }
+    crate::kernel32::set_last_error(ERROR_INVALID_INDEX);
+    true
+}
+
 // Wine: dlls/user32/win.c GetWindowLongW (win32u get_window_long, get_winproc)
 #[win32_derive::dllexport(nolock)]
 pub fn GetWindowLongW(ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u32 {
+    if refused_long(ctx, hWnd, nIndex) {
+        return 0;
+    }
     let v = get_window_long(hWnd, nIndex);
     wndproc_out(ctx, nIndex == GWL_WNDPROC, v, true)
 }
@@ -2020,6 +2062,9 @@ pub fn GetWindowLongW(ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u32 {
 // Wine: dlls/user32/win.c GetWindowLongA (win32u get_window_long, get_winproc)
 #[win32_derive::dllexport(nolock)]
 pub fn GetWindowLongA(ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u32 {
+    if refused_long(ctx, hWnd, nIndex) {
+        return 0;
+    }
     let v = get_window_long(hWnd, nIndex);
     wndproc_out(ctx, nIndex == GWL_WNDPROC, v, false)
 }
@@ -2027,6 +2072,9 @@ pub fn GetWindowLongA(ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u32 {
 // Wine: dlls/user32/win.c SetWindowLongW (dlls/win32u/window.c set_window_long)
 #[win32_derive::dllexport(nolock)]
 pub fn SetWindowLongW(ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u32) -> u32 {
+    if refused_long(ctx, hWnd, nIndex) {
+        return 0;
+    }
     let old = set_window_long(hWnd, nIndex, dwNewLong, true);
     wndproc_out(ctx, nIndex == GWL_WNDPROC, old, true)
 }
@@ -2034,8 +2082,180 @@ pub fn SetWindowLongW(ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u32
 // Wine: dlls/user32/win.c SetWindowLongA (dlls/win32u/window.c set_window_long, ansi)
 #[win32_derive::dllexport(nolock)]
 pub fn SetWindowLongA(ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u32) -> u32 {
+    if refused_long(ctx, hWnd, nIndex) {
+        return 0;
+    }
     let old = set_window_long(hWnd, nIndex, dwNewLong, false);
     wndproc_out(ctx, nIndex == GWL_WNDPROC, old, false)
+}
+
+// ---- Get/SetWindowLongPtr and Get/SetClassLongPtr: only 64-bit Windows exports them (in 32-bit
+// Windows they are macros for Get/SetWindowLong). GWLP_USERDATA and the extra bytes hold 8
+// bytes. Handles and addresses of the guest's are below 4 GB, so those are kept in 32 bits.
+
+/// A new value for something kept in 32 bits.
+fn narrow(value: u64) -> u32 {
+    if value > u64::from(u32::MAX) {
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "SetWindowLongPtr/SetClassLongPtr: a handle or address above 4 GB is kept as its low 32 bits (Windows keeps all 8 bytes)"
+        );
+    }
+    value as u32
+}
+
+/// The 8 bytes at `at`, replaced by `new` if given: what they held.
+fn swap_qword(at: &mut [u8], new: Option<u64>) -> u64 {
+    let mut old = [0; 8];
+    for (o, b) in old.iter_mut().zip(at.iter()) {
+        *o = *b;
+    }
+    if let Some(new) = new {
+        for (b, v) in at.iter_mut().zip(new.to_le_bytes()) {
+            *b = v;
+        }
+    }
+    u64::from_le_bytes(old)
+}
+
+/// The 8 extra bytes at offset `index`, if `extra` has all of them from `from` on.
+fn qword_at(extra: &mut [u8], from: usize, index: i32) -> Option<&mut [u8]> {
+    let i = usize::try_from(index).ok().filter(|&i| i >= from)?;
+    extra.get_mut(i..i.checked_add(8)?)
+}
+
+/// Keep the upper half of the window's GWLP_ID.
+fn set_id_high(all: &mut BTreeMap<u32, u32>, hwnd: HWND, high: u32) {
+    if high == 0 {
+        all.remove(&hwnd.to_raw());
+    } else {
+        all.insert(hwnd.to_raw(), high);
+    }
+}
+
+/// The desktop window's Get/SetWindowLongPtr, as recorded of Wine 12.0-rc1: nothing of it can
+/// be set, it has no extra bytes, and its values are 0 but for the style (WS_POPUP, WS_VISIBLE,
+/// WS_CLIPSIBLINGS, WS_CLIPCHILDREN).
+fn desktop_long_ptr(index: i32, set: bool) -> u64 {
+    if set {
+        crate::kernel32::set_last_error(5); // ERROR_ACCESS_DENIED
+        return 0;
+    }
+    if index >= 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_INDEX);
+        return 0;
+    }
+    if index == GWL_STYLE { 0x9600_0000 } else { 0 }
+}
+
+/// GetWindowLongPtr, or SetWindowLongPtr of `new`: the value before the call.
+fn window_long_ptr(hwnd: HWND, index: i32, new: Option<u64>, wide: bool) -> u64 {
+    if hwnd.to_raw() == super::DESKTOP_HWND {
+        return desktop_long_ptr(index, new.is_some());
+    }
+    if !is_window(hwnd.to_raw()) {
+        // (Recorded: testdata/kept_x64.w64.wine.txt, HWND_BROADCAST is a wrong parameter to the
+        // setter only.)
+        crate::kernel32::set_last_error(if new.is_some() && hwnd.to_raw() == 0xffff {
+            ERROR_INVALID_PARAMETER
+        } else {
+            ERROR_INVALID_WINDOW_HANDLE
+        });
+        return 0;
+    }
+    if index == GWL_USERDATA {
+        return with_window(hwnd, |w| match new {
+            Some(v) => std::mem::replace(&mut w.userdata, v),
+            None => w.userdata,
+        })
+        .unwrap_or(0);
+    }
+    if index == GWL_ID {
+        let mut st = lock();
+        let Windows {
+            windows, id_high, ..
+        } = &mut st.windows;
+        let Some(w) = windows.get_mut(&hwnd.to_raw()) else {
+            return 0;
+        };
+        let high = id_high.get(&hwnd.to_raw()).copied().unwrap_or(0);
+        let old = u64::from(high) << 32 | u64::from(w.id);
+        if let Some(v) = new {
+            w.id = v as u32;
+            set_id_high(id_high, hwnd, (v >> 32) as u32);
+        }
+        return old;
+    }
+    if index >= 0 {
+        let mut st = lock();
+        let ws = &mut st.windows;
+        let from = ws.private_extra.get(&hwnd.to_raw()).copied().unwrap_or(0);
+        let Some(w) = ws.windows.get_mut(&hwnd.to_raw()) else {
+            return 0;
+        };
+        let Some(at) = qword_at(&mut w.extra, from, index) else {
+            crate::kernel32::set_last_error(ERROR_INVALID_INDEX);
+            return 0;
+        };
+        return swap_qword(at, new);
+    }
+    u64::from(match new {
+        // An unknown negative index: 0, the last error as it was (GetWindowLong's is
+        // ERROR_INVALID_INDEX).
+        None if !matches!(
+            index,
+            GWL_WNDPROC | GWL_HINSTANCE | GWL_HWNDPARENT | GWL_STYLE | GWL_EXSTYLE
+        ) =>
+        {
+            0
+        }
+        None => get_window_long(hwnd, index),
+        // The styles are LONGs.
+        Some(v) if matches!(index, GWL_STYLE | GWL_EXSTYLE) => {
+            set_window_long(hwnd, index, v as u32, wide)
+        }
+        Some(v) => set_window_long(hwnd, index, narrow(v), wide),
+    })
+}
+
+/// A window_long_ptr result on its way to the program: a window procedure as its kind has it.
+fn long_ptr_out(ctx: &Context, is_proc: bool, value: u64, wide: bool) -> u64 {
+    match u32::try_from(value) {
+        Ok(v) if is_proc => u64::from(wndproc_out(ctx, true, v, wide)),
+        _ => value,
+    }
+}
+
+// Microsoft: "GetWindowLongPtrA function"; Wine: dlls/user32/user32.spec (-arch=win64)
+#[win32_derive::dllexport(nolock)]
+pub fn GetWindowLongPtrA(ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u64 {
+    let v = window_long_ptr(hWnd, nIndex, None, false);
+    long_ptr_out(ctx, nIndex == GWL_WNDPROC, v, false)
+}
+
+// Microsoft: "GetWindowLongPtrW function"
+// Wine: dlls/user32/tests/win.c test_SetWindowLong
+#[win32_derive::dllexport(nolock)]
+pub fn GetWindowLongPtrW(ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u64 {
+    let v = window_long_ptr(hWnd, nIndex, None, true);
+    long_ptr_out(ctx, nIndex == GWL_WNDPROC, v, true)
+}
+
+// Microsoft: "SetWindowLongPtrA function"
+// Wine: dlls/user32/tests/win.c test_SetWindowLong
+#[win32_derive::dllexport(nolock)]
+pub fn SetWindowLongPtrA(ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u64) -> u64 {
+    let old = window_long_ptr(hWnd, nIndex, Some(dwNewLong), false);
+    long_ptr_out(ctx, nIndex == GWL_WNDPROC, old, false)
+}
+
+// Microsoft: "SetWindowLongPtrW function"
+// Wine: dlls/user32/tests/win.c test_SetWindowLong
+#[win32_derive::dllexport(nolock)]
+pub fn SetWindowLongPtrW(ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u64) -> u64 {
+    let old = window_long_ptr(hWnd, nIndex, Some(dwNewLong), true);
+    long_ptr_out(ctx, nIndex == GWL_WNDPROC, old, true)
 }
 
 #[win32_derive::dllexport(nolock)]
@@ -4147,6 +4367,61 @@ pub fn SetClassLongA(ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u32)
 pub fn SetClassLongW(ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u32) -> u32 {
     let old = set_class_long(hWnd, nIndex, dwNewLong, true);
     wndproc_out(ctx, nIndex == GCL_WNDPROC, old, true)
+}
+
+/// GetClassLongPtr, or SetClassLongPtr of `new`: the value before the call. The extra bytes
+/// hold 8 bytes; the rest is as in Get/SetClassLong.
+fn class_long_ptr(hwnd: HWND, index: i32, new: Option<u64>, wide: bool) -> u64 {
+    if index >= 0 {
+        let r = with_class(hwnd, |c| {
+            qword_at(&mut c.extra, 0, index).map(|at| swap_qword(at, new))
+        });
+        return match r {
+            Some(Some(v)) => v,
+            Some(None) => {
+                crate::kernel32::set_last_error(ERROR_INVALID_INDEX);
+                0
+            }
+            None => 0,
+        };
+    }
+    u64::from(match new {
+        None => get_class_long(hwnd, index),
+        // The style is a DWORD.
+        Some(v) if index == GCL_STYLE => set_class_long(hwnd, index, v as u32, wide),
+        Some(v) => set_class_long(hwnd, index, narrow(v), wide),
+    })
+}
+
+// Microsoft: "GetClassLongPtrA function"; Wine: dlls/user32/user32.spec (-arch=win64)
+#[win32_derive::dllexport(nolock)]
+pub fn GetClassLongPtrA(ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u64 {
+    let v = class_long_ptr(hWnd, nIndex, None, false);
+    long_ptr_out(ctx, nIndex == GCL_WNDPROC, v, false)
+}
+
+// Microsoft: "GetClassLongPtrW function"
+// Wine: dlls/user32/tests/class.c test_class_name
+#[win32_derive::dllexport(nolock)]
+pub fn GetClassLongPtrW(ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u64 {
+    let v = class_long_ptr(hWnd, nIndex, None, true);
+    long_ptr_out(ctx, nIndex == GCL_WNDPROC, v, true)
+}
+
+// Microsoft: "SetClassLongPtrA function"
+// Wine: dlls/user32/tests/class.c test_class_name
+#[win32_derive::dllexport(nolock)]
+pub fn SetClassLongPtrA(ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u64) -> u64 {
+    let old = class_long_ptr(hWnd, nIndex, Some(dwNewLong), false);
+    long_ptr_out(ctx, nIndex == GCL_WNDPROC, old, false)
+}
+
+// Microsoft: "SetClassLongPtrW function"
+// Wine: dlls/user32/tests/class.c test_class_name
+#[win32_derive::dllexport(nolock)]
+pub fn SetClassLongPtrW(ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u64) -> u64 {
+    let old = class_long_ptr(hWnd, nIndex, Some(dwNewLong), true);
+    long_ptr_out(ctx, nIndex == GCL_WNDPROC, old, true)
 }
 
 /// Wine: dlls/win32u/class.c get_class_long_size (size = 2): reads GCW_ATOM (-32) or a 16-bit
