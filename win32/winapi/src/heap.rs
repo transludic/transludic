@@ -12,6 +12,10 @@ mod owner;
 #[cfg(test)]
 mod release_tests;
 #[cfg(test)]
+mod tests_large_zero;
+#[cfg(test)]
+mod tests_large_zero_review;
+#[cfg(test)]
 mod tests_perf_fix1_release;
 mod walk;
 
@@ -129,6 +133,15 @@ fn pool_take(size: u32, mem: &mut Memory) -> Option<u32> {
     Some(addr)
 }
 
+/// Map `size` bytes of heap memory: their address, and up to where they may hold what was there
+/// before (0: nowhere). That is the end of the highest mapping made so far: a released range lies
+/// below it, but memory never used can too.
+fn map_segment(mappings: &mut runtime::Mappings, desc: String, size: u32) -> (u32, u32) {
+    let used_to = mappings.never_mapped_from();
+    let addr = mappings.alloc_heap(desc, size);
+    (addr, if used_to > addr { used_to } else { 0 })
+}
+
 /// Give `range` back to POOL, merging it with its neighbours.
 fn pool_give(range: std::ops::Range<u32>) {
     if range.is_empty() {
@@ -193,8 +206,10 @@ impl Core {
     /// at least `grow` bytes.
     pub fn create(desc: &str, size: u32, grow: u32) -> Self {
         let size = runtime::round_to_page(size.max(0x1000));
-        let addr = crate::kernel32::mappings().alloc_heap(desc.into(), size);
-        Core::at(desc, addr, size, grow)
+        let (addr, used_to) = map_segment(&mut crate::kernel32::mappings(), desc.into(), size);
+        let heap = Core::at(desc, addr, size, grow);
+        heap.freelist.borrow_mut().last_segment_used_to(used_to);
+        heap
     }
 
     /// A heap named `desc` over the `size` bytes already mapped at `addr` (HeapCreate's 64 KiB
@@ -327,7 +342,7 @@ impl Core {
     #[cold]
     #[inline(never)]
     fn backend_alloc_slow(&self, mem: &mut Memory, size: u32) -> Option<u32> {
-        let (addr, drained) = self.freelist.borrow_mut().alloc_slow(mem, size);
+        let (addr, drained) = self.freelist.borrow_mut().alloc_slow(mem, size, false);
         if drained {
             self.release_empty_segments();
         }
@@ -344,11 +359,13 @@ impl Core {
     fn grow_segment(&self, mem: &mut Memory, size: u32) -> Option<u32> {
         // A segment holding the block with its header and alignment, whatever the free list's
         // leftovers: blocks don't span segments unless they happen to be adjacent.
-        let need = size.checked_add(4 + 2 * ALIGN)?;
+        const ROOM: u32 = 4 + 2 * ALIGN;
+        const LARGE_ROOM: u32 = ROOM + 2 * LARGE_ALIGN;
+        let need = size.checked_add(if comes_zeroed(size) { LARGE_ROOM } else { ROOM })?;
         let grow = self.next_grow.as_ref().map_or(self.grow, |g| g.get());
         let mut seg = runtime::round_to_page(need.max(grow));
-        let addr = if let Some(addr) = pool_take(seg, mem) {
-            addr
+        let (addr, used_to) = if let Some(addr) = pool_take(seg, mem) {
+            (addr, 0)
         } else {
             let mut mappings = crate::kernel32::mappings();
             // Wine's schedule halves the next size while it is over 4 MB and past the block's.
@@ -369,7 +386,7 @@ impl Core {
                     }
                 }
             }
-            mappings.alloc_heap(self.desc.clone(), seg)
+            map_segment(&mut mappings, self.desc.clone(), seg)
         };
         if let Some(g) = &self.next_grow {
             g.set(g.get().saturating_mul(2).min(WINE_MAX_GROW));
@@ -393,7 +410,11 @@ impl Core {
             .push(addr..addr.wrapping_add(seg));
         let mut freelist = self.freelist.borrow_mut();
         freelist.add_segment(mem, addr, seg);
-        freelist.alloc(mem, size)
+        freelist.last_segment_used_to(used_to);
+        // (The list was searched before: the block comes from the new segment.)
+        freelist
+            .alloc_fast(mem, size)
+            .or_else(|| freelist.alloc_slow(mem, size, true).0)
     }
 
     /// A block of BIG bytes or more in a range of its own: from POOL if a freed range fits,
@@ -418,7 +439,13 @@ impl Core {
                     );
                     return None;
                 }
-                let addr = mappings.alloc_heap(format!("{} big block", self.desc), range_size);
+                let desc = format!("{} big block", self.desc);
+                let (addr, used_to) = map_segment(&mut mappings, desc, range_size);
+                let used = used_to.saturating_sub(addr).min(range_size);
+                if used > 0 && !crate::guest::fill(mem, addr, used as usize, 0) {
+                    log::error!("heap: range {addr:#x}+{range_size:#x} isn't guest memory");
+                    return None;
+                }
                 log::info!(
                     "heap {:#x} ({}): a {} KB block mapped at {addr:#x} (pool: {} KB free)",
                     self.addr,
@@ -1012,6 +1039,8 @@ struct SegStarts {
     first: u32,
     end: u32,
     bits: Vec<u64>,
+    /// Below this address the segment may have come with old bytes in it (0: it was zero).
+    used_to: u32,
 }
 
 impl SegStarts {
@@ -1023,6 +1052,7 @@ impl SegStarts {
             first: start,
             end,
             bits: vec![0u64; words],
+            used_to: 0,
         }
     }
 
@@ -1130,6 +1160,15 @@ const LARGE_BLOCK: u32 = 0x7_f000;
 const LARGE_ALIGN: u32 = 32;
 /// Where a large block's 4-byte header goes, mod 64, for its data to be at 32 mod 64.
 const LARGE_HEADER_AT: u32 = LARGE_ALIGN - 4;
+
+/// Whether a block of `requested` bytes comes zeroed: a large block, whatever HEAP_ZERO_MEMORY says.
+/// Microsoft's HeapCreate: a growable heap takes a block above the limit of a fixed one ("slightly
+/// less than 512 KB for a 32-bit process and slightly less than 1,024 KB for a 64-bit process") from
+/// VirtualAlloc, whose memory "is automatically initialized to zero". (A 64-bit program gets zeros
+/// from the 32-bit limit on. Recorded: deusex-web tools/wineprobe/kernel32_heap_large_zero.c.)
+pub fn comes_zeroed(requested: u32) -> bool {
+    requested >= LARGE_BLOCK - 4
+}
 
 impl FreeList {
     fn new(addr: u32, size: u32) -> Self {
@@ -1277,13 +1316,42 @@ impl FreeList {
         Some(self.finish_alloc(mem, requested, size, addr))
     }
 
+    /// The segment added last was mapped where memory below `used_to` may hold old bytes.
+    fn last_segment_used_to(&mut self, used_to: u32) {
+        if let Some(seg) = self.segs.last_mut() {
+            seg.used_to = used_to;
+        }
+    }
+
+    /// `fresh`: the block comes from the segment just added, where no block was yet.
     #[cold]
     #[inline(never)]
-    fn alloc_slow(&mut self, mem: &mut Memory, requested: u32) -> (Option<u32>, bool) {
+    fn alloc_slow(&mut self, mem: &mut Memory, requested: u32, fresh: bool) -> (Option<u32>, bool) {
         let Some(size) = requested.checked_add(4 + SLACK).map(|s| s & !SLACK) else {
             return (None, false);
         };
+        let top = self.top;
         let (addr, drained) = self.take_node(mem, size);
+        if size >= LARGE_BLOCK
+            && let Some(addr) = addr
+        {
+            // Old bytes lie below the end of the highest block so far, and where the segment was
+            // mapped over memory used before. Only large blocks have to be zero, so it is cleared
+            // here, not when a segment is mapped. Clearing costs less than giving the pages back
+            // to the system: a program that then writes to the block takes a page fault for each
+            // (at 8 MB 0.5 ms of CPU against 3.3 ms, issue 3502).
+            let used_to = self
+                .segs
+                .iter()
+                .find(|s| (s.first..s.end).contains(&addr))
+                .map_or(u32::MAX, |s| s.used_to);
+            let dirty_to = if fresh { used_to } else { used_to.max(top) };
+            let dirty = addr.wrapping_add(size).min(dirty_to).saturating_sub(addr);
+            if dirty > 0 && !crate::guest::fill(mem, addr, dirty as usize, 0) {
+                log::error!("heap: block {addr:#x}+{size:#x} isn't guest memory");
+                return (None, drained);
+            }
+        }
         let addr = addr.map(|a| self.finish_alloc(mem, requested, size, a));
         (addr, drained)
     }
@@ -1291,7 +1359,7 @@ impl FreeList {
     #[inline]
     fn alloc(&mut self, mem: &mut Memory, requested: u32) -> Option<u32> {
         self.alloc_fast(mem, requested)
-            .or_else(|| self.alloc_slow(mem, requested).0)
+            .or_else(|| self.alloc_slow(mem, requested, false).0)
     }
 
     /// The exact bin missed. Find or coalesce a node of the requested

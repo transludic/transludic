@@ -187,3 +187,85 @@ fn a_frame_left_by_one_test_is_not_found_in_the_next() {
         assert_eq!(runtime::dos::take_frames(), 0, "a copy watched from before");
     });
 }
+
+/// Issue 1525 again: a native window waits for the display when it shows a frame; that wait too
+/// comes after the function that drew the frame. A program (80 Hz timer) whose flip holds the
+/// lock, 300 frames, on displays that refresh at any time against the pace's own 60 Hz: the
+/// handler finds the lock clear at least every fourth tick, whether the program makes one call
+/// outside the lock between two flips or several.
+#[test]
+fn ticks_find_the_lock_clear_however_the_display_waits() {
+    for calls_outside in [1u32, 4] {
+        for phase in 0..8u64 {
+            run(move || {
+                let mut c = timer_ctx(14915);
+                state().vga.set_mode(0x13, true, &mut c.memory);
+                let period = 16_666_667;
+                idle::set_test_display(Some((phase * period / 8, period)));
+                let (mut ticks, mut locked, mut stretch, mut longest) = (0, 0, 0, 0);
+                let mut seen = |c: &Context| {
+                    let (t, l) = (c.memory.read::<u32>(0x3900), c.memory.read::<u32>(0x3908));
+                    if t != ticks {
+                        stretch = if l - locked == t - ticks {
+                            stretch + t - ticks
+                        } else {
+                            0
+                        };
+                        longest = longest.max(stretch);
+                    }
+                    (ticks, locked) = (t, l);
+                };
+                for frame in 0..300u32 {
+                    // Its flip: lock, copy a new picture, and the call where the frame is found.
+                    c.memory.write::<u32>(0x3904, 1);
+                    c.cpu.regs.esp = 0x2_0000;
+                    c.memory.write::<u32>(0xa_0000, frame);
+                    idle::advance_test_clock(200_000);
+                    runtime::dos::note_frame();
+                    runtime::interrupt::serve(&mut c);
+                    seen(&c);
+                    // A call in it returns; it unlocks and returns to the main loop.
+                    c.cpu.regs.esp = 0x2_0004;
+                    returned(&mut c);
+                    seen(&c);
+                    c.memory.write::<u32>(0x3904, 0);
+                    c.cpu.regs.esp = 0x2_0020;
+                    for _ in 0..calls_outside {
+                        idle::advance_test_clock(100_000);
+                        returned(&mut c);
+                        seen(&c);
+                    }
+                }
+                idle::set_test_display(None);
+                state().vga.set_mode(3, true, &mut c.memory);
+                assert!(ticks > 300, "{ticks} ticks in 300 frames");
+                assert!(
+                    longest <= 3,
+                    "{longest} ticks in a row found the lock (display phase {phase}/8)"
+                );
+            });
+        }
+    }
+}
+
+/// A frame found in a function the program then waits in (a menu drawn once, no call returns):
+/// the poll shows it once it is overdue, though the wait it owes is never served.
+#[test]
+fn a_frame_whose_function_never_returns_is_shown_by_the_poll() {
+    run(|| {
+        let mut c = timer_ctx(14915);
+        state().vga.set_mode(0x13, true, &mut c.memory);
+        // Showing a frame moves the test clock on to the display's refresh.
+        let start = idle::clock_ns();
+        idle::set_test_display(Some((start + 1_000_000, 16_666_667)));
+        c.memory.write::<u32>(0xa_0000, 1);
+        super::super::pace::frames_done(&mut c, 1);
+        assert_eq!(idle::clock_ns(), start, "shown where it was drawn");
+        // The overdue time is the host's.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        super::super::hw::poll_host(&mut c);
+        assert!(idle::clock_ns() > start, "never shown");
+        idle::set_test_display(None);
+        state().vga.set_mode(3, true, &mut c.memory);
+    });
+}
