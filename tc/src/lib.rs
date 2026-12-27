@@ -871,7 +871,10 @@ impl State {
         // Constant stores into code: (address, the bytes stored).
         let mut stored: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut instrs: Vec<(u32, u32)> = Vec::new();
-        for b in self.blocks.values() {
+        let mut block_addrs: Vec<u32> = self.blocks.keys().copied().collect();
+        block_addrs.sort_unstable();
+        for addr in block_addrs {
+            let b = &self.blocks[&addr];
             let BlockType::Instrs(is) = &b.ty else {
                 continue;
             };
@@ -1090,7 +1093,10 @@ impl State {
         // (linear target, size, writer's address)
         let mut targets: Vec<(u32, u32, IP)> = Vec::new();
         let mut info = iced_x86::InstructionInfoFactory::new();
-        for b in self.blocks.values() {
+        let mut block_addrs: Vec<u32> = self.blocks.keys().copied().collect();
+        block_addrs.sort_unstable();
+        for addr in block_addrs {
+            let b = &self.blocks[&addr];
             let BlockType::Instrs(is) = &b.ty else {
                 continue;
             };
