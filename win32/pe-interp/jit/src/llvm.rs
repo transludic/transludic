@@ -549,7 +549,7 @@ struct Lx<'a> {
     mid: bool,
     /// Primary `!mid_apart` body dispatching middle entries to its paired `internal @tm_X`.
     wasm_mid_dispatch: bool,
-    /// Separate internal middle body paired with a promoted or loop-split `!mid_apart` primary body.
+    /// Separate internal middle body paired with a promoted `!mid_apart` primary body.
     internal_mid: bool,
     /// This block has an `EXIT_RET` whose `ESP` may be `<= entry_esp` (intra-frame `push; ret`).
     intra_ret: bool,

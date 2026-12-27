@@ -2620,23 +2620,11 @@ pub(super) fn emit_bodies(
             ..links
         };
         let live_all = vec![true; r.blocks.len()];
-        let kept = |pc: &u32| {
-            links
-                .narrow
-                .is_none_or(|n| n.pc != r.pc || n.enter.contains(pc))
-        };
-        let kept_mid: Vec<usize> = r
-            .entries
-            .iter()
-            .filter(|&&(pc, _)| pc != r.pc && kept(&pc))
-            .map(|&(_, b)| b as usize)
-            .collect();
         let split = !r.hooked
             && !r.split
-            && frame::worth_wasm_split(
+            && frame::will_promote(
                 links.frames.and_then(|f| f.get(&r.pc)),
                 r,
-                &kept_mid,
                 &live_all,
                 row.arch != "wasm32",
             );

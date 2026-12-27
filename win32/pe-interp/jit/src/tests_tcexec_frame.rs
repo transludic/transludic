@@ -457,7 +457,7 @@ fn fn_body<'a>(ll: &'a str, sym: &str) -> &'a str {
 }
 
 /// Extract block `b<bi>:` from a function's LLVM IR up to the next block label or closing `}`.
-fn block_ir<'a>(fn_ll: &'a str, bi: usize) -> &'a str {
+fn block_ir(fn_ll: &str, bi: usize) -> &str {
     let hdr = format!("\nb{bi}:\n");
     let start = fn_ll
         .find(&hdr)
@@ -810,37 +810,16 @@ fn h510_s3467_middle_entry_non_esp_alias() {
     }
 }
 
-/// H524 + H525 + H537: a `!mid_apart` function (`WASM32` / `X86_64_SHARED`) with NO `push`/`pop`
-/// or local stores (`will_promote == false`, zero `%fslot_`) whose kept middle entry reaches a
-/// call-free loop with hidden frame accesses, `Touch::Other`, and a memory store must split into
-/// `@tr_` (full frame facts on start path) and `internal @tm_` (sound `MidFrame`, `mid_start: false`
-/// dropping dead `b0`).
+/// H524 + H525 + H548: a `!mid_apart` function (`WASM32` / `X86_64_SHARED`) with promoted locals
+/// (`will_promote == true`) splits into `@tr_` (full frame facts on the start path, `%fslot_`,
+/// `!alias.scope`/`!noalias`, `%esp` slot root) and `internal @tm_` (sound `MidFrame`, no alias
+/// marks, `mid_start: false` dropping dead `b0`), and omits `internal @tm_` when `links.narrow`
+/// keeps no middle entries. An argument-only loop without promoted locals (`will_promote == false`)
+/// stays unsplit in `@tr_` without false alias marks and executes soundly from both start and
+/// aliasing middle entry.
 #[test]
-fn h524_wasm_splits_mid_reached_loop_with_frame_facts() {
+fn h524_wasm_promoted_split_and_unsplit_loop() {
     let _serial = crate::tests_exec::serial();
-    let callee: Body = |a| {
-        let mut lp = a.create_label();
-        a.mov(edx, dword_ptr(esp + 4))?;
-        a.mov(ecx, dword_ptr(esp + 8))?;
-        a.lea(esi, dword_ptr(esp + 12))?;
-        a.set_label(&mut lp)?;
-        // Hidden ARGS load through `esi` (no push/pop/local stores -> `will_promote == false`)
-        // plus `Touch::Other` load+store through `edx` in a call-free loop.
-        a.mov(eax, dword_ptr(esi))?;
-        a.add(dword_ptr(edx), eax)?;
-        a.add(edx, 4)?;
-        a.dec(ecx)?;
-        a.jnz(lp)?;
-        a.ret()
-    };
-    let caller: Body = |a| {
-        a.push(7)?;
-        a.push(4)?;
-        a.push(DATA + 0x100)?;
-        a.call(at(0) as u64)?;
-        a.add(esp, 12)?;
-        a.ret()
-    };
     let make_ctx = || {
         Context::new(
             CPU::default(),
@@ -851,6 +830,34 @@ fn h524_wasm_splits_mid_reached_loop_with_frame_facts() {
             runtime::CodeMap::EMPTY,
         )
     };
+
+    // 1. Promoted-locals split (`push ebp; push ebx`): `will_promote == true`.
+    let callee: Body = |a| {
+        let mut lp = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.push(ebx)?;
+        a.mov(edx, dword_ptr(ebp + 8))?;
+        a.mov(ecx, dword_ptr(ebp + 12))?;
+        a.lea(esi, dword_ptr(ebp + 16))?;
+        a.set_label(&mut lp)?;
+        a.mov(eax, dword_ptr(esi))?;
+        a.add(dword_ptr(edx), eax)?;
+        a.add(edx, 4)?;
+        a.dec(ecx)?;
+        a.jnz(lp)?;
+        a.pop(ebx)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    let caller: Body = |a| {
+        a.push(7)?;
+        a.push(4)?;
+        a.push(DATA + 0x100)?;
+        a.call(at(0) as u64)?;
+        a.add(esp, 12)?;
+        a.ret()
+    };
     let mut ctx = make_ctx();
     let r0 = install_leaf(&mut ctx, at(0), Box::new(callee));
     let r1 = install_leaf(&mut ctx, at(1), Box::new(caller));
@@ -860,20 +867,20 @@ fn h524_wasm_splits_mid_reached_loop_with_frame_facts() {
     let set = frames(&regions, false);
     assert!(set.contains_key(&at(0)));
 
-    // 1. WASM32 IR: must split into `@tr_` (no `%fslot_`, retains `!alias.scope`/`!noalias` and
-    //    `%esp` slot root) and `internal @tm_` (`mid_start: false`, no `!alias.scope`, `%b1_p4` root).
+    // 1a. WASM32 IR: splits into `@tr_` (`%fslot_`, `!alias.scope`/`!noalias`, `%esp` slot root)
+    //     and `internal @tm_` (`mid_start: false`, no alias marks, `%b1_p4` root).
     let wasm_ll = emit_row_ir(&regions, &crate::calls::WASM32, |p| {
         p.frames = Some(set.clone());
         p.addresses = Addresses::Flat;
     });
     assert!(
-        !wasm_ll[0].contains("%fslot_"),
-        "fixture must not trigger local promotion (will_promote must be false):\n{}",
+        wasm_ll[0].contains("%fslot_"),
+        "promoted fixture must trigger local promotion:\n{}",
         wasm_ll[0]
     );
     assert!(
         wasm_ll[0].contains("define internal") && wasm_ll[0].contains(&format!("@tm_{:x}(", at(0))),
-        "WASM32 loop with mid-reached frame facts must split into internal @tm_:\n{}",
+        "promoted WASM32 body with kept middle entry must split into internal @tm_:\n{}",
         wasm_ll[0]
     );
     let tr_ll = fn_body(&wasm_ll[0], &format!("tr_{:x}", at(0)));
@@ -905,10 +912,26 @@ fn h524_wasm_splits_mid_reached_loop_with_frame_facts() {
         "split internal @tm_ loop must keep [esi] on %b1_p4:\n{tm_ll}\nloads={tm_lp_loads:?}"
     );
 
-    // 2. Native execution of the split `!mid_apart` layout via `X86_64_SHARED`.
+    // 1b. Narrow filter: when `links.narrow` keeps only `at(0)` (no middle entries), promoted
+    //     WASM32 `@tr_` does not emit a dead `internal @tm_`.
+    let wasm_narrow = emit_row_ir(&regions, &crate::calls::WASM32, |p| {
+        p.frames = Some(set.clone());
+        p.addresses = Addresses::Flat;
+        p.kept = Some(std::collections::HashMap::from([(
+            at(0),
+            BTreeSet::from([at(0)]),
+        )]));
+    });
+    assert!(
+        wasm_narrow[0].contains("%fslot_") && !wasm_narrow[0].contains("define internal"),
+        "promoted WASM32 body with no kept middle entries must omit internal @tm_:\n{}",
+        wasm_narrow[0]
+    );
+
+    // 1c. Native execution of the promoted split `!mid_apart` layout via `X86_64_SHARED`.
     if cfg!(target_arch = "x86_64") {
         let mut l = link_regions(
-            "h524_wasm_split",
+            "h524_wasm_promoted_split",
             ctx,
             &regions,
             &BTreeSet::new(),
@@ -921,13 +944,12 @@ fn h524_wasm_splits_mid_reached_loop_with_frame_facts() {
         )
         .expect("llvm toolchain required");
         assert!(
-            !l.text[0].contains("%fslot_")
+            l.text[0].contains("%fslot_")
                 && l.text[0].contains("define internal")
                 && l.text[0].contains(&format!("@tm_{:x}(", at(0))),
-            "X86_64_SHARED loop must emit internal @tm_ without local promotion:\n{}",
+            "X86_64_SHARED promoted loop must emit internal @tm_ with %fslot_:\n{}",
             l.text[0]
         );
-        // Ordinary path (`CODE` -> `@tr_`): adds 7 to 4 elements at DATA+0x100.
         assert!(!crate::tests_tcexec_fns::check_linked_call(
             &mut l.ctx,
             &l.m,
@@ -946,17 +968,18 @@ fn h524_wasm_splits_mid_reached_loop_with_frame_facts() {
         for i in 0..4u32 {
             assert_eq!(l.ctx.memory.read::<u32>(DATA + 0x100 + i * 4), 17 + i);
         }
-        // Middle entry directly into `lp_pc` (`@tr_` -> `mid_tramp` -> `internal @tm_`) with
-        // `esi = DATA + 0x200` holding 100 while stack holds 7: must add 100, not 7.
         assert!(!crate::tests_tcexec_fns::check_linked_call(
             &mut l.ctx,
             &l.m,
             lp_pc,
             DONE,
             |c| {
+                c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(8);
                 let cur_sp = c.cpu.regs.esp;
-                c.memory.write::<u32>(cur_sp, DONE);
-                c.memory.write::<u32>(cur_sp + 12, 7);
+                c.memory.write::<u32>(cur_sp, 0x1111); // saved ebx
+                c.memory.write::<u32>(cur_sp + 4, 0x2222); // saved ebp
+                c.memory.write::<u32>(cur_sp + 8, DONE);
+                c.memory.write::<u32>(cur_sp + 20, 7);
                 c.memory.write::<u32>(DATA + 0x200, 100);
                 for i in 0..4u32 {
                     c.memory.write::<u32>(DATA + 0x100 + i * 4, 10 + i);
@@ -969,6 +992,94 @@ fn h524_wasm_splits_mid_reached_loop_with_frame_facts() {
         for i in 0..4u32 {
             assert_eq!(l.ctx.memory.read::<u32>(DATA + 0x100 + i * 4), 110 + i);
         }
+    }
+
+    // 2. Non-promoted loop (`will_promote == false`, zero `%fslot_`): stays unsplit in shared
+    //    `@tr_`, omits alias marks on middle-reached blocks, and executes soundly from both start
+    //    and aliasing middle entry (checking all 4 elements: 6, 16, 26, 36).
+    let unsplit_loop: Body = |a| {
+        let mut lp = a.create_label();
+        a.mov(edx, dword_ptr(esp + 8))?;
+        a.mov(ecx, 4)?;
+        a.set_label(&mut lp)?;
+        a.mov(eax, dword_ptr(esp + 12))?;
+        a.add(dword_ptr(edx), eax)?;
+        a.add(edx, 4)?;
+        a.dec(ecx)?;
+        a.jnz(lp)?;
+        a.ret()
+    };
+    let mut ctx_u = make_ctx();
+    let ru = install_leaf(&mut ctx_u, at(0), Box::new(unsplit_loop));
+    let lp_u_pc = ru.blocks[1].pc;
+    let set_u = frames(std::slice::from_ref(&ru), false);
+    let wasm_u = emit_row_ir(std::slice::from_ref(&ru), &crate::calls::WASM32, |p| {
+        p.frames = Some(set_u.clone());
+        p.addresses = Addresses::Flat;
+    });
+    assert!(
+        !wasm_u[0].contains("%fslot_") && !wasm_u[0].contains("define internal"),
+        "non-promoted loop must stay unsplit in shared @tr_:\n{}",
+        wasm_u[0]
+    );
+    let tr_u = fn_body(&wasm_u[0], &format!("tr_{:x}", at(0)));
+    assert!(
+        !block_ir(tr_u, 1).contains("!alias.scope") && !block_ir(tr_u, 1).contains("!noalias"),
+        "shared @tr_ middle-reached loop block must omit alias marks:\n{tr_u}"
+    );
+    if cfg!(target_arch = "x86_64") {
+        let mut lu = link_regions(
+            "h524_wasm_unsplit_loop",
+            ctx_u,
+            std::slice::from_ref(&ru),
+            &BTreeSet::new(),
+            |pc| pc,
+            |p| {
+                p.registers = Some(&crate::calls::X86_64_SHARED);
+                p.frames = Some(set_u);
+                p.addresses = Addresses::Flat;
+            },
+        )
+        .expect("llvm toolchain required");
+        assert!(!lu.text[0].contains("%fslot_") && !lu.text[0].contains("define internal"));
+        assert!(!crate::tests_tcexec_fns::check_linked_call(
+            &mut lu.ctx,
+            &lu.m,
+            CODE,
+            DONE,
+            |c| {
+                let cur_sp = c.cpu.regs.esp;
+                c.memory.write::<u32>(cur_sp + 8, DATA + 0x100);
+                c.memory.write::<u32>(cur_sp + 12, 7);
+                for i in 0..4u32 {
+                    c.memory.write::<u32>(DATA + 0x100 + i * 4, 10 + i);
+                }
+            }
+        ));
+        for i in 0..4u32 {
+            assert_eq!(lu.ctx.memory.read::<u32>(DATA + 0x100 + i * 4), 17 + i);
+        }
+        assert!(!crate::tests_tcexec_fns::check_linked_call(
+            &mut lu.ctx,
+            &lu.m,
+            lp_u_pc,
+            DONE,
+            |c| {
+                let cur_sp = c.cpu.regs.esp;
+                c.memory.write::<u32>(cur_sp, DONE);
+                c.memory.write::<u32>(cur_sp + 12, 3);
+                c.memory.write::<u32>(cur_sp + 16, 10);
+                c.memory.write::<u32>(cur_sp + 20, 20);
+                c.memory.write::<u32>(cur_sp + 24, 30);
+                c.cpu.regs.edx = cur_sp + 12;
+                c.cpu.regs.ecx = 4;
+            }
+        ));
+        let base = lu.ctx.cpu.regs.esp + 8;
+        assert_eq!(lu.ctx.memory.read::<u32>(base), 6);
+        assert_eq!(lu.ctx.memory.read::<u32>(base + 4), 16);
+        assert_eq!(lu.ctx.memory.read::<u32>(base + 8), 26);
+        assert_eq!(lu.ctx.memory.read::<u32>(base + 12), 36);
     }
 }
 
@@ -1102,6 +1213,11 @@ fn h510_middle_entry_call_reanchors_esp() {
     let leaf: Body = |a| {
         a.push(ebp)?;
         a.mov(ebp, esp)?;
+        // `ecx` is `EAv::Other`, so ordinary-path analysis still proves `keeps_ebp`. On the
+        // middle-entry run we compile `at(1)` without frame-alias/promotion marks and point `ecx`
+        // at `leaf`'s saved-`ebp` stack slot (`cur_sp - 8`) so `pop ebp` returns `DATA + 4`
+        // instead of `esp + 8`, distinguishing untrusted `%b_p7` from `[esp+4]` at runtime.
+        a.mov(dword_ptr(ecx), DATA + 4)?;
         a.mov(eax, 7)?;
         a.pop(ebp)?;
         a.ret()
@@ -1186,6 +1302,11 @@ fn h510_middle_entry_call_reanchors_esp() {
         "MidFrame must drop [ebp-4] across call and keep only [esp+4]"
     );
 
+    // Pass `at(0)`'s full Frame (which saw `leaf`'s `keeps_ebp`) while omitting `at(1)` from
+    // `p.frames` so `leaf` executes its stack write/pop directly on guest memory without local
+    // promotion or alias-mark forwarding hiding the clobbered saved `ebp`.
+    let mut caller_set = set;
+    caller_set.remove(&at(1));
     let mut l = link_regions(
         "h510_call_reanchor",
         ctx,
@@ -1193,13 +1314,15 @@ fn h510_middle_entry_call_reanchors_esp() {
         &BTreeSet::new(),
         |pc| pc,
         |p| {
-            p.frames = Some(set);
+            p.frames = Some(caller_set);
             p.addresses = Addresses::Flat;
         },
     )
     .expect("llvm toolchain required");
     // Enter at `mid_pc` (`lea ebp, [esp+8]; call leaf; add eax, [esp+4]; add eax, [ebp-4]`):
-    // leaf returns 7, both reads see 0x100 -> 0x207, with zero interpreter fallback.
+    // point `ecx` at `leaf`'s saved-`ebp` slot (`cur_sp - 8`) so `leaf` returns with `ebp = DATA+4`
+    // while `[esp+4] = 0x100` and `[DATA] = 0x200`. Right answer: `7 + 0x100 + 0x200 = 0x307`
+    // (a wrongly trusted `ebp` reads `[esp+4]` twice and returns `0x207`).
     assert!(!crate::tests_tcexec_fns::check_linked_call(
         &mut l.ctx,
         &l.m,
@@ -1211,10 +1334,12 @@ fn h510_middle_entry_call_reanchors_esp() {
             c.memory.write::<u32>(cur_sp + 4, 0x100);
             c.memory.write::<u32>(cur_sp + 8, 0x5555);
             c.memory.write::<u32>(cur_sp + 12, DONE);
+            c.memory.write::<u32>(DATA, 0x200);
+            c.cpu.regs.ecx = cur_sp - 8;
             c.cpu.regs.ebp = DATA + 4;
         }
     ));
-    assert_eq!(l.ctx.cpu.regs.eax, 0x207);
+    assert_eq!(l.ctx.cpu.regs.eax, 0x307);
     let mid_ll = fn_body(&l.text[0], &format!("tm_{:x}", at(0)));
     let cont_block = block_ir(mid_ll, cont_bi);
     let cont_loads = trace_load_roots(cont_block);
@@ -1542,18 +1667,13 @@ fn h510_middle_entry_shifted_esp_no_false_alias_marks() {
     );
 }
 
-/// H535 + H537: isolate `worth_wasm_split` rules WITHOUT `push`/`pop` or local stores (asserting
-/// zero `%fslot_` so `will_promote` is false):
-/// 1. Rule (a) alone (`lea edx, [esp+12]` before a call-free store-free loop): splits `@tr_`/`@tm_`,
-///    drops dead `b0`, runs right from start and middle entry without interpreter fallback.
-/// 2. Owner exception (`facts.owner(r.pc)`) and start-reentry exception (`first` calling `@tm_` with
-///    `r.pc as i32` via dynamic-TSO OSR bailout) both keep `b0` (`mid_start: true`) in `internal @tm_`.
-/// 3. Rule (b) alone (loop reads `[esp+12]` directly through `esp` so `MidFrame` keeps all
-///    `Touch::Slot`s and rule (a) does not fire, plus `Touch::Other` store through `[edx]`): splits
-///    `@tr_`/`@tm_`, keeps `!alias.scope`/`!noalias` on `@tr_`, omits them on `internal @tm_`, runs
-///    right from start and aliasing middle entry without interpreter fallback.
+/// H535 + H548: `needs_mid_start` (`mid_start: true` keeping `b0` in `internal @tm_`) must hold
+/// and execute cleanly on `!mid_apart` (`WASM32` IR + `X86_64_SHARED` native execution) for:
+/// 1. Owner exception (`facts.owner(r.pc)`), and
+/// 2. Start-reentry exception (`first` calling `@tm_X` with `r.pc as i32` via a `stack_frame`
+///    displacement wrap guard in `b0` under `Addresses::Wrapping`).
 #[test]
-fn h535_wasm_split_rules_a_b_and_owner_mid_start() {
+fn h535_wasm_split_owner_and_start_reentry_mid_start() {
     let _serial = crate::tests_exec::serial();
     let make_ctx = || {
         Context::new(
@@ -1566,76 +1686,70 @@ fn h535_wasm_split_rules_a_b_and_owner_mid_start() {
         )
     };
 
-    // 1. Rule (a) ONLY: no push/pop/local store (`will_promote == false`), no `Touch::Other` and
-    //    no memory store (`rule (b)` cannot fire). `lea edx, [esp+12]` lost in `MidFrame`.
-    let rule_a_fn: Body = |a| {
+    // 1. Owner exception: promoted-locals function (`push ebx`) with `facts.owner(r.pc)`.
+    let owner_fn: Body = |a| {
         let mut lp = a.create_label();
-        a.lea(edx, dword_ptr(esp + 12))?;
+        a.push(ebx)?;
+        a.lea(edx, dword_ptr(esp + 16))?;
         a.xor(eax, eax)?;
         a.mov(ecx, 4)?;
         a.set_label(&mut lp)?;
         a.add(eax, dword_ptr(edx))?;
         a.dec(ecx)?;
         a.jnz(lp)?;
+        a.pop(ebx)?;
         a.ret()
     };
-    let mut ctx_a = make_ctx();
-    let ra = install_leaf(&mut ctx_a, at(0), Box::new(rule_a_fn));
-    let lp_a_pc = ra.blocks[1].pc;
-    let set_a = frames(std::slice::from_ref(&ra), false);
-    assert!(set_a.contains_key(&at(0)));
-    let wasm_a = emit_row_ir(std::slice::from_ref(&ra), &crate::calls::WASM32, |p| {
-        p.frames = Some(set_a.clone());
+    let mut ctx_own = make_ctx();
+    let r_own = install_leaf(&mut ctx_own, at(0), Box::new(owner_fn));
+    let lp_own_pc = r_own.blocks[1].pc;
+    let set_own = frames(std::slice::from_ref(&r_own), false);
+    assert!(set_own.contains_key(&at(0)));
+    let wasm_owner = emit_row_ir(std::slice::from_ref(&r_own), &crate::calls::WASM32, |p| {
+        p.frames = Some(set_own.clone());
         p.addresses = Addresses::Flat;
+        p.bodies
+            .owners
+            .insert(at(0), BTreeMap::from([(lp_own_pc, (false, 0))]));
     });
     assert!(
-        !wasm_a[0].contains("%fslot_"),
-        "rule (a) fixture must have zero promoted slots (will_promote == false):\n{}",
-        wasm_a[0]
+        wasm_owner[0].contains("%fslot_")
+            && wasm_owner[0].contains("define internal")
+            && wasm_owner[0].contains(&format!("@tm_{:x}(", at(0))),
+        "promoted owner WASM32 body must split into internal @tm_:\n{}",
+        wasm_owner[0]
     );
+    let tm_owner = fn_body(&wasm_owner[0], &format!("tm_{:x}", at(0)));
     assert!(
-        wasm_a[0].contains("define internal") && wasm_a[0].contains(&format!("@tm_{:x}(", at(0))),
-        "rule (a) alone must split WASM32 body:\n{}",
-        wasm_a[0]
-    );
-    let tr_a = fn_body(&wasm_a[0], &format!("tr_{:x}", at(0)));
-    let tm_a = fn_body(&wasm_a[0], &format!("tm_{:x}", at(0)));
-    assert!(
-        !tm_a.contains("\nb0:\n"),
-        "non-owner internal @tm_ must drop dead b0:\n{tm_a}"
-    );
-    let tr_a_loads = trace_load_roots(block_ir(tr_a, 1));
-    assert!(
-        tr_a_loads
-            .iter()
-            .any(|(_, roots, _)| roots.contains("%esp") && !roots.contains("%b1_p2")),
-        "rule (a) @tr_ must keep %esp slot addressing:\n{tr_a}\nloads={tr_a_loads:?}"
-    );
-    let tm_a_loads = trace_load_roots(block_ir(tm_a, 1));
-    assert!(
-        tm_a_loads
-            .iter()
-            .any(|(_, roots, _)| roots.contains("%b1_p2") && !roots.contains("%b1_p6")),
-        "rule (a) internal @tm_ must load via %b1_p2:\n{tm_a}\nloads={tm_a_loads:?}"
+        tm_owner.contains("\nb0:\n"),
+        "owner internal @tm_ must keep b0 (mid_start=true):\n{tm_owner}"
     );
     if cfg!(target_arch = "x86_64") {
-        let mut la = link_regions(
-            "h535_rule_a",
-            ctx_a,
-            std::slice::from_ref(&ra),
+        let mut l_own = link_regions(
+            "h535_owner_mid_start",
+            ctx_own,
+            std::slice::from_ref(&r_own),
             &BTreeSet::new(),
             |pc| pc,
             |p| {
                 p.registers = Some(&crate::calls::X86_64_SHARED);
-                p.frames = Some(set_a.clone());
+                p.frames = Some(set_own);
                 p.addresses = Addresses::Flat;
+                p.bodies
+                    .owners
+                    .insert(at(0), BTreeMap::from([(lp_own_pc, (false, 0))]));
             },
         )
         .expect("llvm toolchain required");
-        assert!(!la.text[0].contains("%fslot_"));
+        assert!(
+            l_own.text[0].contains("define internal")
+                && fn_body(&l_own.text[0], &format!("tm_{:x}", at(0))).contains("\nb0:\n"),
+            "X86_64_SHARED owner internal @tm_ must keep b0:\n{}",
+            l_own.text[0]
+        );
         assert!(!crate::tests_tcexec_fns::check_linked_call(
-            &mut la.ctx,
-            &la.m,
+            &mut l_own.ctx,
+            &l_own.m,
             CODE,
             DONE,
             |c| {
@@ -1643,66 +1757,59 @@ fn h535_wasm_split_rules_a_b_and_owner_mid_start() {
                 c.memory.write::<u32>(cur_sp + 12, 11);
             }
         ));
-        assert_eq!(la.ctx.cpu.regs.eax, 44);
+        assert_eq!(l_own.ctx.cpu.regs.eax, 44);
         assert!(!crate::tests_tcexec_fns::check_linked_call(
-            &mut la.ctx,
-            &la.m,
-            lp_a_pc,
+            &mut l_own.ctx,
+            &l_own.m,
+            lp_own_pc,
             DONE,
             |c| {
+                c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(4);
                 let cur_sp = c.cpu.regs.esp;
-                c.memory.write::<u32>(cur_sp, DONE);
-                c.memory.write::<u32>(cur_sp + 12, 11);
+                c.memory.write::<u32>(cur_sp, 0x3333); // saved ebx
+                c.memory.write::<u32>(cur_sp + 4, DONE);
+                c.memory.write::<u32>(cur_sp + 16, 11);
                 c.memory.write::<u32>(DATA, 25);
                 c.cpu.regs.eax = 0;
                 c.cpu.regs.ecx = 4;
                 c.cpu.regs.edx = DATA;
             }
         ));
-        assert_eq!(la.ctx.cpu.regs.eax, 100);
+        assert_eq!(l_own.ctx.cpu.regs.eax, 100);
     }
 
-    // 2a. Owner exception: when `facts.owner(r.pc)` is true, `internal @tm_` keeps `b0`.
-    let wasm_owner = emit_row_ir(std::slice::from_ref(&ra), &crate::calls::WASM32, |p| {
-        p.frames = Some(set_a.clone());
-        p.addresses = Addresses::Flat;
-        p.bodies
-            .owners
-            .insert(at(0), BTreeMap::from([(lp_a_pc, (false, 0))]));
-    });
-    let tm_owner = fn_body(&wasm_owner[0], &format!("tm_{:x}", at(0)));
-    assert!(
-        tm_owner.contains("\nb0:\n"),
-        "owner internal @tm_ must keep b0 (mid_start=true):\n{tm_owner}"
-    );
-
-    // 2b. Start-reentry exception: when `first` calls `@tm_X` with `r.pc as i32` (here via a
-    //     `stack_frame` displacement wrap guard in `b0` under `Addresses::Wrapping`),
-    //     `internal @tm_` keeps `b0` (`mid_start: true`) even without `owner(r.pc)`.
+    // 2. Start-reentry exception: when `first` calls `@tm_X` with `r.pc as i32` (here via a
+    //    `stack_frame` displacement wrap guard in `b0` under `Addresses::Wrapping`),
+    //    `internal @tm_` keeps `b0` (`mid_start: true`) even without `owner(r.pc)`.
     let wrap_callee: Body = |a| {
         a.mov(eax, 1)?;
         a.ret()
     };
-    let rule_a_wrap0: Body = |a| {
+    let wrap_caller: Body = |a| {
         a.push(ebx)?;
-        a.mov(eax, dword_ptr(esp + 8))?;
-        a.add(eax, dword_ptr(esp + 12))?;
-        a.add(eax, dword_ptr(esp + 16))?;
-        a.add(eax, dword_ptr(esp + 20))?;
-        a.add(eax, dword_ptr(esp + 24))?;
-        a.add(eax, dword_ptr(esp + 28))?;
-        a.add(eax, dword_ptr(esp + 32))?;
+        a.mov(ebx, dword_ptr(esp + 8))?;
+        a.add(ebx, dword_ptr(esp + 12))?;
+        a.add(ebx, dword_ptr(esp + 16))?;
+        a.add(ebx, dword_ptr(esp + 20))?;
+        a.add(ebx, dword_ptr(esp + 24))?;
+        a.add(ebx, dword_ptr(esp + 28))?;
+        a.add(ebx, dword_ptr(esp + 32))?;
         a.call(at(1) as u64)?;
+        // Second load of the saved-`ebx` slot `[esp]` in `b1` gives 3 accesses (push + add +
+        // pop), so `will_promote` is true on both `WASM32` and `X86_64_SHARED` (`caller_saved_abi`).
+        a.add(eax, ebx)?;
+        a.add(eax, dword_ptr(esp))?;
         a.pop(ebx)?;
         a.ret()
     };
     let mut ctx_wrap = make_ctx();
-    let r_wrap0 = install_leaf(&mut ctx_wrap, at(0), Box::new(rule_a_wrap0));
+    let r_wrap0 = install_leaf(&mut ctx_wrap, at(0), Box::new(wrap_caller));
     let r_wrap1 = install_leaf(&mut ctx_wrap, at(1), Box::new(wrap_callee));
+    let cont_wrap_pc = r_wrap0.blocks[1].pc;
     let wrap_regions = [r_wrap0, r_wrap1];
     let set_wrap = frames(&wrap_regions, false);
     let wasm_start_reentry = emit_row_ir(&wrap_regions, &crate::calls::WASM32, |p| {
-        p.frames = Some(set_wrap);
+        p.frames = Some(set_wrap.clone());
         p.addresses = Addresses::Wrapping;
     });
     let tr_wrap = fn_body(&wasm_start_reentry[0], &format!("tr_{:x}", at(0)));
@@ -1716,125 +1823,59 @@ fn h535_wasm_split_rules_a_b_and_owner_mid_start() {
         tm_wrap.contains("\nb0:\n"),
         "start-reentry internal @tm_ must keep b0 (mid_start=true):\n{tm_wrap}"
     );
-
-    // 3. Rule (b) ONLY: no push/pop/local store (`will_promote == false`), loop accesses hidden
-    //    `[esp+12]` directly through `esp` (so `MidFrame` retains all `Touch::Slot`s and rule (a)
-    //    does NOT fire), plus a `Touch::Other` store through `[edx]` -> rule (b) fires alone.
-    let rule_b_fn: Body = |a| {
-        let mut lp = a.create_label();
-        a.mov(edx, dword_ptr(esp + 8))?;
-        a.mov(ecx, 4)?;
-        a.set_label(&mut lp)?;
-        a.mov(eax, dword_ptr(esp + 12))?;
-        a.add(dword_ptr(edx), eax)?;
-        a.add(edx, 4)?;
-        a.dec(ecx)?;
-        a.jnz(lp)?;
-        a.ret()
-    };
-    let mut ctx_b = make_ctx();
-    let rb = install_leaf(&mut ctx_b, at(0), Box::new(rule_b_fn));
-    let lp_b_pc = rb.blocks[1].pc;
-    let set_b = frames(std::slice::from_ref(&rb), false);
-    let fr_b = set_b.get(&at(0)).expect("frame for rule_b");
-    let mid_b = fr_b.mid_frame(&rb, &[0, 1]).expect("mid_frame for rule_b");
-    // Confirm rule (a) does NOT fire: all original `Touch::Slot` ops in b1 survive in `mid_b`.
-    let orig_slots_b: Vec<_> = fr_b
-        .accesses(&rb, 1)
-        .into_iter()
-        .filter(|&(_, _, t)| matches!(t, Touch::Slot(..)))
-        .map(|(v, _, _)| v)
-        .collect();
-    let mid_slots_b: Vec<_> = mid_b
-        .accesses(&rb, 1)
-        .into_iter()
-        .filter(|&(_, _, t)| matches!(t, Touch::Slot(..)))
-        .map(|(v, _, _)| v)
-        .collect();
-    assert!(!orig_slots_b.is_empty());
-    assert_eq!(
-        orig_slots_b, mid_slots_b,
-        "rule_b fixture must retain all Touch::Slot accesses in MidFrame so only rule (b) fires"
-    );
-    let wasm_b = emit_row_ir(std::slice::from_ref(&rb), &crate::calls::WASM32, |p| {
-        p.frames = Some(set_b.clone());
-        p.addresses = Addresses::Flat;
-    });
-    assert!(
-        !wasm_b[0].contains("%fslot_"),
-        "rule (b) fixture must have zero promoted slots (will_promote == false):\n{}",
-        wasm_b[0]
-    );
-    assert!(
-        wasm_b[0].contains("define internal") && wasm_b[0].contains(&format!("@tm_{:x}(", at(0))),
-        "rule (b) alone must split WASM32 body:\n{}",
-        wasm_b[0]
-    );
-    let tr_b = fn_body(&wasm_b[0], &format!("tr_{:x}", at(0)));
-    let tm_b = fn_body(&wasm_b[0], &format!("tm_{:x}", at(0)));
-    assert!(
-        tr_b.contains("!alias.scope") && tr_b.contains("!noalias"),
-        "rule (b) @tr_ must retain !alias.scope and !noalias:\n{tr_b}"
-    );
-    assert!(
-        !tm_b.contains("!alias.scope") && !tm_b.contains("!noalias"),
-        "rule (b) internal @tm_ must omit alias marks:\n{tm_b}"
-    );
-    assert!(
-        !tm_b.contains("\nb0:\n"),
-        "rule (b) non-owner internal @tm_ must drop dead b0:\n{tm_b}"
-    );
     if cfg!(target_arch = "x86_64") {
-        let mut lb = link_regions(
-            "h535_rule_b",
-            ctx_b,
-            std::slice::from_ref(&rb),
+        let mut l_wrap = link_regions(
+            "h535_start_reentry_mid_start",
+            ctx_wrap,
+            &wrap_regions,
             &BTreeSet::new(),
             |pc| pc,
             |p| {
                 p.registers = Some(&crate::calls::X86_64_SHARED);
-                p.frames = Some(set_b);
-                p.addresses = Addresses::Flat;
+                p.frames = Some(set_wrap);
+                p.addresses = Addresses::Wrapping;
             },
         )
         .expect("llvm toolchain required");
-        assert!(!lb.text[0].contains("%fslot_"));
-        // Ordinary start path (`CODE` -> `@tr_`): adds 7 to 4 words at DATA+0x100.
+        let tr_n = fn_body(&l_wrap.text[0], &format!("tr_{:x}", at(0)));
+        let tm_n = fn_body(&l_wrap.text[0], &format!("tm_{:x}", at(0)));
+        assert!(
+            tr_n.contains(&format!("@tm_{:x}(", at(0)))
+                && tr_n.contains(&format!(", i32 {})", at(0) as i32))
+                && tm_n.contains("\nb0:\n"),
+            "X86_64_SHARED start-reentry internal @tm_ must keep b0:\n{}",
+            l_wrap.text[0]
+        );
         assert!(!crate::tests_tcexec_fns::check_linked_call(
-            &mut lb.ctx,
-            &lb.m,
+            &mut l_wrap.ctx,
+            &l_wrap.m,
             CODE,
             DONE,
             |c| {
+                c.cpu.regs.ebx = 16;
                 let cur_sp = c.cpu.regs.esp;
-                c.memory.write::<u32>(cur_sp + 8, DATA + 0x100);
-                c.memory.write::<u32>(cur_sp + 12, 7);
-                for i in 0..4u32 {
-                    c.memory.write::<u32>(DATA + 0x100 + i * 4, 10 + i);
+                for i in 0..7u32 {
+                    c.memory.write::<u32>(cur_sp + 4 + i * 4, 10 + i);
                 }
             }
         ));
-        for i in 0..4u32 {
-            assert_eq!(lb.ctx.memory.read::<u32>(DATA + 0x100 + i * 4), 17 + i);
-        }
-        // Middle entry where `edx` aliases `[esp+12]`! Because `internal @tm_` omits alias marks,
-        // each iteration reloads `[esp+12]` after the store (matching interpreter): 3 -> 6.
+        // 1 + (10+11+12+13+14+15+16) + saved_ebx(16) = 1 + 91 + 16 = 108.
+        assert_eq!(l_wrap.ctx.cpu.regs.eax, 108);
         assert!(!crate::tests_tcexec_fns::check_linked_call(
-            &mut lb.ctx,
-            &lb.m,
-            lp_b_pc,
+            &mut l_wrap.ctx,
+            &l_wrap.m,
+            cont_wrap_pc,
             DONE,
             |c| {
+                c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(4);
                 let cur_sp = c.cpu.regs.esp;
-                c.memory.write::<u32>(cur_sp, DONE);
-                c.memory.write::<u32>(cur_sp + 12, 3);
-                c.memory.write::<u32>(cur_sp + 16, 10);
-                c.memory.write::<u32>(cur_sp + 20, 20);
-                c.memory.write::<u32>(cur_sp + 24, 30);
-                c.cpu.regs.edx = cur_sp + 12;
-                c.cpu.regs.ecx = 4;
+                c.memory.write::<u32>(cur_sp, 7); // saved ebx
+                c.memory.write::<u32>(cur_sp + 4, DONE);
+                c.cpu.regs.eax = 5;
+                c.cpu.regs.ebx = 40;
             }
         ));
-        assert_eq!(lb.ctx.memory.read::<u32>(lb.ctx.cpu.regs.esp + 8), 6);
+        assert_eq!(l_wrap.ctx.cpu.regs.eax, 52);
+        assert_eq!(l_wrap.ctx.cpu.regs.ebx, 7);
     }
 }
