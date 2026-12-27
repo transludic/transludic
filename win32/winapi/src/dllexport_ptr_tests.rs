@@ -44,6 +44,9 @@ fn from_32_bit_code() {
     assert_eq!(ctx.memory.read::<i64>(SEEN + 16), -3);
     assert_eq!(ctx.cpu.regs.eax, 0xffff_fffd);
     assert_eq!(ctx.cpu.regs.edx, 0x1234);
+    push_call(&mut ctx, &[0, 0, 0, 0, 0x8000_0001]);
+    PtrStackArgs_stdcall(&mut ctx);
+    assert_eq!(ctx.cpu.regs.eax, 0x8000_0001);
 }
 
 /// From 64-bit code: the whole register or stack slot, and all of rax.
