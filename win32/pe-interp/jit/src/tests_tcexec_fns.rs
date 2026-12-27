@@ -2135,8 +2135,10 @@ fn check_form(
             // Fun::barrier: every barrier calls the safepoint, which notes the guest's memory.
             unsafe { *m.requests = !heads.is_empty() as u32 };
             WATCH.set(watch(&mut ctx));
+            // (Stack bytes below ESP count, or not, as in `compare` after the run below.)
+            let skip = frames || m.leftovers;
             let mut wasm =
-                crate::tests_tcwasm::begin(&ctx, &m, f, k, (at, e), &first, &heads, frames);
+                crate::tests_tcwasm::begin(&ctx, &m, f, k, (at, e), &first, &heads, skip);
             STEPS.set(0);
             LEFT.set(None);
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
