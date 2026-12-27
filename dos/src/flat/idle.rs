@@ -290,6 +290,28 @@ pub fn advance_test_clock(ns: u64) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The test display: its first refresh and its period, ns of the test clock.
+    static TEST_DISPLAY: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+}
+
+/// Showing a frame waits for the next refresh of a display with this (first refresh, period),
+/// in ns of the test clock (svc_tests); None: it doesn't wait.
+#[cfg(test)]
+pub fn set_test_display(refresh: Option<(u64, u64)>) {
+    TEST_DISPLAY.set(refresh);
+}
+
+/// A frame shown (vga.rs show): the test clock moves on to the test display's next refresh.
+#[cfg(test)]
+pub fn display_refresh() {
+    let (Some((first, period)), Some(now)) = (TEST_DISPLAY.get(), TEST_CLOCK.get()) else {
+        return;
+    };
+    advance_test_clock(period - now.saturating_sub(first) % period);
+}
+
 /// The program did something besides polling: a frame, a file read, a key, a port write.
 #[inline]
 pub fn progress() {
