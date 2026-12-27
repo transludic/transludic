@@ -572,6 +572,22 @@ fn std_slot(n: u32) -> Option<usize> {
     }
 }
 
+/// `handle`, or the standard handle STD_INPUT_HANDLE, STD_OUTPUT_HANDLE or STD_ERROR_HANDLE
+/// stands for (the waits take those: Wine: kernel32 tests sync.c 1420-1438).
+pub(super) fn standard_handle(handle: crate::HANDLE) -> crate::HANDLE {
+    let Some(i) = std_slot(handle.to_raw()) else {
+        return handle;
+    };
+    let std = STD_HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+    crate::HANDLE::from_raw(std.get(i).copied().unwrap_or(0))
+}
+
+/// Whether `raw` is one of the process's own standard streams (STDIN/STDOUT/STDERR_HFILE), which
+/// have no object in the handle table.
+pub(super) fn is_standard_stream(raw: u32) -> bool {
+    matches!(raw, STDIN_HFILE | STDOUT_HFILE | STDERR_HFILE)
+}
+
 /// CreateFile of the console's device names: "CONIN$" opens its input, "CONOUT$" its screen
 /// buffer, "CON" the input when opened for reading and the screen buffer for writing. The
 /// console's handles are the standard ones here (console.rs), so those are returned. Without a
@@ -2528,6 +2544,11 @@ pub fn CloseHandle(ctx: &mut Context, hObject: crate::HANDLE) -> bool {
         if let Some(slot) = std.get_mut(i) {
             hObject = crate::HANDLE::from_raw(std::mem::take(slot));
         }
+    }
+    // A handle with its tag bits set closes as the handle without them (the tables below are
+    // kept by that value).
+    if hObject.to_raw() & 3 != 0 {
+        hObject = super::lock().objects.slot(hObject);
     }
     let raw = hObject.to_raw();
     // Wine: server/handle.c close_handle refuses handles with HANDLE_FLAG_PROTECT_FROM_CLOSE.

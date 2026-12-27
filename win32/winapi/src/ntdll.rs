@@ -10,6 +10,7 @@ const STATUS_UNSUCCESSFUL: u32 = 0xc000_0001;
 const STATUS_NOT_IMPLEMENTED: u32 = 0xc000_0002;
 const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
 const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
+const STATUS_INVALID_PARAMETER_1: u32 = 0xc000_00ef;
 const STATUS_INVALID_IMAGE_FORMAT: u32 = 0xc000_007b;
 const STATUS_DLL_NOT_FOUND: u32 = 0xc000_0135;
 const STATUS_ENTRYPOINT_NOT_FOUND: u32 = 0xc000_0139;
@@ -1176,6 +1177,47 @@ pub fn NtFreeVirtualMemory(
     free_type: u32,
 ) -> u32 {
     crate::kernel32::xproc::nt_free(ctx, process.to_raw(), base, size, free_type)
+}
+
+/// NtWaitForSingleObject: waits for one object; GetCurrentProcess() and GetCurrentThread()'s
+/// pseudo-handles are taken, the standard handle constants are no handles (Wine: kernel32 tests
+/// sync.c test_WaitForSingleObject).
+// provenance: clean (Wine 12 dlls/kernel32/tests/sync.c, ZwWaitForSingleObject page)
+#[win32_derive::dllexport]
+pub fn NtWaitForSingleObject(
+    ctx: &mut Context,
+    handle: HANDLE,
+    alertable: u32, // BOOLEAN: the low byte
+    timeout: u32,
+) -> u32 {
+    let handles = crate::kernel32::single_wait(&handle);
+    crate::kernel32::nt_wait(ctx, handles, false, alertable & 0xff != 0, timeout)
+}
+
+/// NtWaitForMultipleObjects: waits for any or all of `count` objects, no pseudo-handle among
+/// them (Wine: kernel32 tests sync.c test_WaitForMultipleObjects; include/ntdef.h WAIT_TYPE).
+// provenance: clean (Wine 12 dlls/kernel32/tests/sync.c, ZwWaitForSingleObject page)
+#[win32_derive::dllexport]
+pub fn NtWaitForMultipleObjects(
+    ctx: &mut Context,
+    count: u32,
+    handles: u32,
+    wait_type: u32,
+    alertable: u32, // BOOLEAN: the low byte
+    timeout: u32,
+) -> u32 {
+    // (The status for the count, and that any type but WaitAll is taken as WaitAny:
+    // tools/wineprobe/nt_wait.c.)
+    if count == 0 || count > 64 {
+        return STATUS_INVALID_PARAMETER_1;
+    }
+    let all = wait_type == 0; // WaitAll
+    let size: usize = if ctx.cpu.long_mode() { 8 } else { 4 };
+    if crate::guest::bytes(&ctx.memory, handles, size.saturating_mul(count as usize)).is_none() {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    let handles = crate::kernel32::read_handles(ctx, count, crate::Ptr::new(handles));
+    crate::kernel32::nt_wait(ctx, &handles, all, alertable & 0xff != 0, timeout)
 }
 
 /// NtQuerySystemTime: the time as a FILETIME (GetSystemTimeAsFileTime's).
