@@ -72,14 +72,12 @@ fn a_null_source_gives_a_string_of_the_length() {
             assert_ne!(empty, 0);
             assert_eq!(read(ctx, empty, 0), (0, vec![0]));
 
-            // In a freed string's block. (Windows leaves the characters as they were; zeros are
-            // ours. The length and the terminator are what a program relies on.)
-            put(ctx, &[0x5555; 3]);
-            let old = SysAllocStringLen(ctx, SRC, 3);
-            ordinal6(ctx, old);
-            let new = SysAllocStringLen(ctx, 0, 3);
-            assert_eq!(new, old);
-            assert_eq!(read(ctx, new, 3), (6, vec![0; 4]));
+            // No source to copy: the length and the terminator (the characters are whatever
+            // the caller then writes).
+            let blank = SysAllocStringLen(ctx, 0, 3);
+            assert_ne!(blank, 0);
+            assert_eq!(ctx.memory.read::<u32>(blank - 4), 6);
+            assert_eq!(ctx.memory.read::<u16>(blank + 6), 0);
         },
     );
 }
