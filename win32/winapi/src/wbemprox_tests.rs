@@ -2,8 +2,8 @@
 //! each table: Microsoft's pages (IWbemLocator::ConnectServer, IWbemServices::CreateInstanceEnum,
 //! IEnumWbemClassObject::Next, Reset, Clone, IWbemClassObject::Get, Win32_VideoController, "WMI
 //! Error Constants", "Numbers"), include/wbemcli.idl, and Wine 12's dlls/wbemprox/tests
-//! (services.c, query.c). Rows marked "to be recorded" take theirs from a run of the probe
-//! wbemprox_chain.c. All calls are 32-bit: COM method tables have no 64-bit form.
+//! (services.c, query.c). Rows marked "probe" take theirs from tools/wineprobe/wbemprox_chain.c's run
+//! under Wine 12. All calls are 32-bit: COM method tables have no 64-bit form.
 //!
 //! The pages' addresses:
 //! - learn.microsoft.com/en-us/windows/win32/api/wbemcli/nf-wbemcli-iwbemlocator-connectserver
@@ -203,7 +203,7 @@ fn other_methods_refuse() {
         "Clone",
         "Get",
     ];
-    let mut refused = 0;
+    let mut refused: usize = 0;
     for full in methods() {
         let (iface, method) = full.split_once("::").unwrap_or_default();
         // IWbemClassObject::Next, BeginEnumeration and Clone are other methods than the
@@ -365,14 +365,14 @@ fn connect_server_arguments() {
         || {
             let (mut ctx, locator) = setup();
             ctx.memory.write::<u32>(OUT, SENTINEL);
-            // to be recorded: wbemprox_chain.c "ConnectServer NULL"
+            // probe: "ConnectServer NULL"
             assert_eq!(
                 IWbemLocator::ConnectServer(&mut ctx, locator, 0, 0, 0, 0, 0, 0, 0, OUT),
                 WBEM_E_INVALID_PARAMETER
             );
             assert_eq!(ctx.memory.read::<u32>(OUT), 0);
             let path = wide(&mut ctx, STR, r"root\cimv2");
-            // to be recorded: wbemprox_chain.c "ConnectServer NULL ppNamespace"
+            // our choice: Wine faults
             assert_eq!(
                 IWbemLocator::ConnectServer(&mut ctx, locator, path, 0, 0, 0, 0, 0, 0, 0),
                 WBEM_E_INVALID_PARAMETER
@@ -402,24 +402,23 @@ fn create_instance_enum_arguments() {
             let (mut ctx, locator) = setup();
             let svc = services(&mut ctx, locator);
             // WMI class names don't depend on case.
-            // to be recorded: wbemprox_chain.c "CreateInstanceEnum lower case"
+            // probe: "CreateInstanceEnum lower case"
             let (hr, en) = enumerate(&mut ctx, svc, "win32_videocontroller", 1);
             assert_eq!(hr, 0);
             assert_eq!(IEnumWbemClassObject::Release(&mut ctx, en), 0);
-            // to be recorded: wbemprox_chain.c "CreateInstanceEnum unknown class, flags 1"
+            // Microsoft's page lists WBEM_E_INVALID_CLASS (Wine: S_OK and an empty enumerator).
             assert_eq!(
                 enumerate(&mut ctx, svc, "Win32_NoSuchClass", 1),
                 (WBEM_E_INVALID_CLASS, 0)
             );
             // Microsoft, CreateInstanceEnum: strFilter can't be NULL.
-            // to be recorded: wbemprox_chain.c "CreateInstanceEnum NULL filter"
             ctx.memory.write::<u32>(OUT, SENTINEL);
             assert_eq!(
                 IWbemServices::CreateInstanceEnum(&mut ctx, svc, 0, 1, 0, OUT),
                 WBEM_E_INVALID_PARAMETER
             );
             assert_eq!(ctx.memory.read::<u32>(OUT), 0);
-            // to be recorded: wbemprox_chain.c "CreateInstanceEnum NULL ppEnum"
+            // our choice: Wine faults
             let class = wide(&mut ctx, STR, "Win32_VideoController");
             assert_eq!(
                 IWbemServices::CreateInstanceEnum(&mut ctx, svc, class, 1, 0, 0),
@@ -490,7 +489,7 @@ fn clone_and_forward_only() {
         let obj = ctx.memory.read::<u32>(OBJS);
         assert_eq!(IWbemClassObject::Release(&mut ctx, obj), 0);
         assert_eq!(next(&mut ctx, at_end, 10000, 1), (WBEM_S_FALSE, 0));
-        // to be recorded: wbemprox_chain.c "Clone NULL"
+        // our choice: Wine faults
         assert_eq!(
             IEnumWbemClassObject::Clone(&mut ctx, en, 0),
             WBEM_E_INVALID_PARAMETER
@@ -526,7 +525,7 @@ fn get_properties() {
                 [3, 0, adapter_ram(mem), 0]
             );
             assert_eq!(ctx.memory.read::<u32>(TYPE), CIM_UINT32);
-            // to be recorded: wbemprox_chain.c "Get AdapterRAM" (flavor)
+            // probe: "Get AdapterRAM" (flavor)
             assert_eq!(ctx.memory.read::<u32>(FLAVOR), 0);
         }
 
@@ -549,7 +548,7 @@ fn get_properties() {
             assert_eq!(bstr_at(&ctx, p), adapter, "{name}");
             assert_eq!(ctx.memory.read::<u32>(TYPE), CIM_STRING);
         }
-        // to be recorded: wbemprox_chain.c "Get DeviceID"
+        // probe: "Get DeviceID"
         assert_eq!(get(&mut ctx, obj, "DeviceID", 0), 0);
         let p = ctx.memory.read::<u32>(VAR + 8);
         assert_eq!(bstr_at(&ctx, p), "VideoController1");
@@ -558,19 +557,22 @@ fn get_properties() {
         // modified on an error.
         assert_eq!(get(&mut ctx, obj, "NoSuchProperty", 0), WBEM_E_NOT_FOUND);
         assert_eq!(ctx.memory.read::<[u8; 16]>(VAR), [0xcc; 16]);
-        // Microsoft, Get: lFlags must be 0.
-        // to be recorded: wbemprox_chain.c "Get AdapterRAM with lFlags 1"
+        // Microsoft, Get: lFlags must be 0 (Wine ignores it).
         assert_eq!(
             get(&mut ctx, obj, "AdapterRAM", 1),
             WBEM_E_INVALID_PARAMETER
         );
         assert_eq!(ctx.memory.read::<[u8; 16]>(VAR), [0xcc; 16]);
-        // to be recorded: wbemprox_chain.c "Get NULL pVal", "Get NULL name"
+        // probe: "Get NULL pVal": S_OK, and the type is told. The string isn't leaked.
         let name = wide(&mut ctx, STR2, "AdapterRAM");
-        assert_eq!(
-            IWbemClassObject::Get(&mut ctx, obj, name, 0, 0, 0, 0),
-            WBEM_E_INVALID_PARAMETER
-        );
+        assert_eq!(IWbemClassObject::Get(&mut ctx, obj, name, 0, 0, 0, 0), 0);
+        let text = wide(&mut ctx, STR2, "Name");
+        for _ in 0..3000 {
+            ctx.memory.write::<u32>(TYPE, SENTINEL);
+            assert_eq!(IWbemClassObject::Get(&mut ctx, obj, text, 0, 0, TYPE, 0), 0);
+            assert_eq!(ctx.memory.read::<u32>(TYPE), CIM_STRING);
+        }
+        // Our choice (Wine faults): no name.
         assert_eq!(
             IWbemClassObject::Get(&mut ctx, obj, 0, 0, VAR, 0, 0),
             WBEM_E_INVALID_PARAMETER

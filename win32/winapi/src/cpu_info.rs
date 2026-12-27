@@ -15,8 +15,9 @@ pub(crate) struct Processor {
     /// Leaf 0's vendor string.
     pub(crate) vendor: String,
     /// "x86 Family F Model M Stepping S" ("Intel64 Family ..." for a 64-bit program), from
-    /// leaf 1's signature. No page documents the spelling: to be recorded
-    /// (advapi32_processor.c).
+    /// leaf 1's signature. The spelling is the one
+    /// tools/wineprobe/advapi32_processor.c recorded; there a 32-bit program reads "Intel64"
+    /// too, the system being 64-bit; ours runs on a 32-bit one, whose processors are "x86".
     pub(crate) identifier: String,
     /// The processor's name. cpuid has no brand string (leaves 0x8000_0002-4), so this is the
     /// identifier and the vendor.

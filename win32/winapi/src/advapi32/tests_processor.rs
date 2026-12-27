@@ -6,7 +6,8 @@
 //! - sizes, ERROR_MORE_DATA, a NULL data pointer: Microsoft's RegQueryValueExA page,
 //!   learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regqueryvalueexa;
 //! - the vendor, family, model and stepping: what runtime's cpuid reports (leaves 0 and 1);
-//! - the spelling of Identifier: to be recorded (probe/advapi32_processor.c);
+//! - the spelling of Identifier: tools/wineprobe/advapi32_processor.c, recorded on a 64-bit system
+//!   ("Intel64"; a 32-bit one says "x86");
 //! - ProcessorNameString: our choice, as cpuid has no brand string to give.
 
 use super::*;
@@ -27,9 +28,9 @@ const DATA: u32 = 0x2500;
 /// What 32-bit cpuid reports: family 6 model 3 stepping 3, or with the x64 feature (programs
 /// translated with tc --sse) family 15 model 2 stepping 9.
 #[cfg(not(feature = "x64"))]
-const IDENTIFIER: &str = "x86 Family 6 Model 3 Stepping 3"; // to be recorded: advapi32_processor.c
+const IDENTIFIER: &str = "x86 Family 6 Model 3 Stepping 3";
 #[cfg(feature = "x64")]
-const IDENTIFIER: &str = "x86 Family 15 Model 2 Stepping 9"; // to be recorded: advapi32_processor.c
+const IDENTIFIER: &str = "x86 Family 15 Model 2 Stepping 9";
 
 fn put_a(ctx: &mut Context, s: &str) -> u32 {
     let mut b = s.as_bytes().to_vec();

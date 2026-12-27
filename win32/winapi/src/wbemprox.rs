@@ -109,6 +109,26 @@ fn put(ctx: &mut Context, at: u32, value: u32) -> bool {
     guest::write_user(&mut ctx.memory, at, &value.to_le_bytes())
 }
 
+/// Free a property's value nobody took.
+fn free_value(ctx: &mut Context, vt: u32, value: u32) {
+    if vt == VT_BSTR {
+        crate::kernel32::lock()
+            .process_heap
+            .free(&mut ctx.memory, value.wrapping_sub(4));
+    }
+}
+
+/// Get's type and flavor, each where the caller gave a place.
+fn tell_type(ctx: &mut Context, cim: u32, pType: u32, plFlavor: u32) -> u32 {
+    if pType != 0 {
+        put(ctx, pType, cim);
+    }
+    if plFlavor != 0 {
+        put(ctx, plFlavor, 0);
+    }
+    S_OK
+}
+
 fn add_ref(this: u32) -> u32 {
     objects(|all| {
         all.get_mut(&this).map_or(0, |o| {
@@ -942,8 +962,9 @@ pub mod IWbemClassObject {
         pType: u32,
         plFlavor: u32,
     ) -> u32 {
-        // Microsoft, Get: lFlags must be 0.
-        if pVal == 0 || lFlags != 0 {
+        // Microsoft, Get: lFlags must be 0. Without a pVal the type and flavor are still told
+        // (tools/wineprobe/wbemprox_chain.c, "Get NULL pVal").
+        if lFlags != 0 {
             return WBEM_E_INVALID_PARAMETER;
         }
         let Some(name) = name_at(ctx, wszName) else {
@@ -970,23 +991,17 @@ pub mod IWbemClassObject {
                 bstr => (VT_BSTR, CIM_STRING, bstr),
             }
         };
+        if pVal == 0 {
+            free_value(ctx, vt, value);
+            return tell_type(ctx, cim, pType, plFlavor);
+        }
         // VARIANT: vt, three reserved words, the value, four unused bytes.
         let variant = [vt, 0, value, 0].map(u32::to_le_bytes).concat();
         if !guest::write_user(&mut ctx.memory, pVal, &variant) {
-            if vt == VT_BSTR {
-                crate::kernel32::lock()
-                    .process_heap
-                    .free(&mut ctx.memory, value.wrapping_sub(4));
-            }
+            free_value(ctx, vt, value);
             return WBEM_E_INVALID_PARAMETER;
         }
-        if pType != 0 {
-            put(ctx, pType, cim);
-        }
-        if plFlavor != 0 {
-            put(ctx, plFlavor, 0);
-        }
-        S_OK
+        tell_type(ctx, cim, pType, plFlavor)
     }
 
     // Not implemented: the wrapper logs the call by name (faked::builtin).
