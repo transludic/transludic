@@ -200,6 +200,60 @@ pub(crate) fn through_32<R>(
     })
 }
 
+/// A new 32-bit device bitmap, `width` x `height`, of the picture `source` describes, whose
+/// rows are `rows` (in the order and with the stride of `source`), sampled to that size. None
+/// when the bitmap can't be made.
+pub(crate) fn device_bitmap(
+    ctx: &mut Context,
+    source: &Bitmap,
+    rows: &[u8],
+    width: u32,
+    height: u32,
+) -> Option<HBITMAP> {
+    let handle = gdi32::CreateBitmap(
+        ctx,
+        i32::try_from(width).ok()?,
+        i32::try_from(height).ok()?,
+        1,
+        32,
+        0,
+    );
+    let made: Arc<Bitmap> = match gdi32::lock().objects.get(handle) {
+        Some(Object::Bitmap(b)) if b.bit_count == 32 && b.pixels != 0 => b.clone(),
+        _ => return None,
+    };
+    // The pixel of the source that pixel `at` of `len` shows.
+    let sample = |at: u32, len: u32, of: u32| {
+        u64::from(at)
+            .saturating_mul(u64::from(of))
+            .checked_div(u64::from(len))
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0)
+    };
+    let mut line = vec![0u8; (source.width as usize).saturating_mul(4)];
+    let mut out = vec![0u8; (width as usize).saturating_mul(4)];
+    for y in 0..height {
+        let sy = sample(y, height, source.height);
+        let sy = if source.is_bottom_up {
+            source.height.saturating_sub(sy).saturating_sub(1)
+        } else {
+            sy
+        };
+        source.read_pixels(rows, sy, 0, source.width, &mut line);
+        for (x, d) in (0u32..).zip(out.chunks_exact_mut(4)) {
+            let at = (sample(x, width, source.width) as usize).saturating_mul(4);
+            if let Some(&[r, g, b]) = line.get(at..at.saturating_add(3)) {
+                // A device bitmap's bytes are B, G, R, X.
+                d.copy_from_slice(&[b, g, r, 0]);
+            }
+        }
+        if let Some(addr) = row_address(&made, y) {
+            crate::guest::write_bytes(&mut ctx.memory, addr, &out);
+        }
+    }
+    Some(handle)
+}
+
 #[cfg(test)]
 #[path = "tests_anydepth.rs"]
 mod tests_anydepth;
