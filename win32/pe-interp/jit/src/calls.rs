@@ -32,6 +32,17 @@ const ORDER: [usize; 8] = [0, 1, 2, 3, ESP, 7, 4, EDI];
 /// reads as a kind.
 const PACKED: u32 = 0x8000_0000;
 
+/// Argument types of a register-form body with state/mem/pc trailing (x86-64, wasm32).
+const REG_PARAMS_TRAILING: &[&str] = &[
+    "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "ptr", "ptr", "i32",
+];
+
+/// Argument types of a register-form body with state/mem/pc and 6 unused i64s leading (ARM64).
+const REG_PARAMS_LEADING6: &[&str] = &[
+    "ptr", "ptr", "i32", "i64", "i64", "i64", "i64", "i64", "i64", "i32", "i32", "i32", "i32",
+    "i32", "i32", "i32", "i32",
+];
+
 /// How a body is called and returns on one target.
 #[derive(Debug, PartialEq)]
 pub struct Row {
@@ -183,6 +194,15 @@ impl Row {
     /// Whether the exit kind and pc are packed in the upper halves of ESP and EDI.
     pub fn packed(&self) -> bool {
         self.packed
+    }
+
+    /// The LLVM parameter types of a body call or definition for this row.
+    pub fn param_types(&self) -> &'static [&'static str] {
+        match self.leading {
+            None => REG_PARAMS_TRAILING,
+            Some(6) => REG_PARAMS_LEADING6,
+            Some(n) => panic!("unsupported leading parameter count {n}"),
+        }
     }
 
     /// Whether this target uses the shared `@tcir_enter` / `@tr_via` / `@tr_via_iat` entry model

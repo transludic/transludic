@@ -51,6 +51,7 @@ mod entries;
 mod frame;
 #[path = "llvm_real.rs"]
 mod real;
+#[cfg_attr(not(test), allow(unused_imports))]
 pub use entries::handed;
 pub use scan::bounded_copy_back_edges;
 #[path = "llvm_leaf.rs"]
@@ -327,6 +328,38 @@ impl Addresses {
     }
 }
 
+/// Deduplicated module-level declarations preserving insertion order.
+#[derive(Default)]
+pub(super) struct Decls {
+    pub(super) lines: Vec<String>,
+    seen: std::collections::HashSet<String>,
+}
+
+impl Decls {
+    pub(super) fn push(&mut self, d: String) {
+        if self.seen.insert(d.clone()) {
+            self.lines.push(d);
+        }
+    }
+
+    pub(super) fn retain(&mut self, mut f: impl FnMut(&str) -> bool) {
+        self.lines.retain(|d| {
+            let keep = f(d);
+            if !keep {
+                self.seen.remove(d);
+            }
+            keep
+        });
+    }
+}
+
+/// One emitted LLVM IR module together with the constant guest PCs it hands out to dispatch or
+/// its caller (checked against `Kept` in tc without re-scanning the module text).
+pub struct Emitted {
+    pub ll: String,
+    pub handed: std::collections::BTreeSet<u32>,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Links<'a> {
     depths: Option<&'a HashMap<u32, HashMap<u32, usize>>>,
@@ -586,7 +619,9 @@ struct Lx<'a> {
     /// tc: the C entry of the function owning a direct call's target, if any.
     tc: Option<&'a dyn Fn(u32) -> Option<String>>,
     /// tc: the C entries called (declared once per module).
-    decls: Vec<String>,
+    decls: Decls,
+    /// Per-function staged verification record (dropped on `bad_depth` retry).
+    fn_rec: &'a mut check::FnRecord,
     /// tc: the vector and x87 state the function uses (`vec_mask`).
     vmask: u32,
     /// Where xmm and mm registers are copied from and to the runtime CPU.
@@ -1867,6 +1902,9 @@ impl Lx<'_> {
         // A jump to a sibling chunk that isn't made as a tail call (llvm_chunk.rs) returns the
         // address to the trampoline: no function ever returns EXIT_CHUNK.
         let kind = if kind == EXIT_CHUNK { EXIT_RET } else { kind };
+        if matches!(kind, EXIT_JUMP | EXIT_NEXT | EXIT_UNWIND) {
+            self.fn_rec.hand_str(pc);
+        }
         let r = self.fresh("rk");
         let _ = writeln!(
             self.body,
@@ -2038,6 +2076,7 @@ impl Lx<'_> {
                     let f = self.val(flags);
                     self.store_state(S_FLAGS, &f);
                 }
+                self.fn_rec.hand_str(&pc);
                 let _ = writeln!(
                     self.body,
                     "  %{tag}w = call i64 @tcir_ret_dispatch(ptr %st, i32 {pc})\n  %{tag}k = lshr i64 %{tag}w, 32\n  %{tag}j = icmp eq i64 %{tag}k, {EXIT_JUMP}\n  %{tag}b = and i64 %{tag}w, 4294967295\n  %{tag}up = or i64 %{tag}b, {}\n  %{tag}r = select i1 %{tag}j, i64 %{tag}up, i64 %{tag}w\n  ret i64 %{tag}r",
@@ -3782,9 +3821,7 @@ impl Lx<'_> {
     }
 
     fn declare(&mut self, d: String) {
-        if !self.decls.contains(&d) {
-            self.decls.push(d);
-        }
+        self.decls.push(d);
     }
 
     /// A private callback shared by dead and carry-only users keeps CF
@@ -3986,6 +4023,10 @@ impl Lx<'_> {
                     "  {me}r = call i32 @tcir_call_skipped(ptr %st, i32 {t}, i32 %skip, ptr @{callee})"
                 );
             } else {
+                self.fn_rec.call_static(&callee, &["ptr", "i32"]);
+                if callee == "tcir_dispatch" {
+                    self.fn_rec.hand_str(&t);
+                }
                 let _ = writeln!(self.body, "  {me}r = call i32 @{callee}(ptr %st, i32 {t})");
             }
             if private {
@@ -4103,11 +4144,12 @@ pub fn emit(out: &mut String, r: &Region) {
         out,
         r,
         None,
-        &mut Vec::new(),
+        &mut Decls::default(),
         EntryMode::Normal,
         false,
         &[],
         Links::default(),
+        &mut check::FnRecord::default(),
     );
 }
 
@@ -5329,7 +5371,15 @@ pub fn module_tc_dos_planar(
         vga_planar,
         ..Links::default()
     };
-    check::module(module_tc_inner(regions, resolve, native_sse, &[], links))
+    let (ll, record, handed) = module_tc_inner(regions, resolve, native_sse, &[], links);
+    record.verify();
+    #[cfg(test)]
+    {
+        record.verify_against_text(&ll);
+        entries::verify_handed(&ll, &handed, false);
+    }
+    let _ = handed;
+    ll
 }
 
 /// `module_tc` with the registers of calls between `regions` in host registers. `reads_flags`:
@@ -5365,7 +5415,7 @@ pub fn module_tc_registers_frames(
     addresses: Addresses,
 ) -> String {
     let by_pc = regions.iter().map(|&r| (r.pc, r)).collect();
-    check::module(module_tc_inner(
+    let (ll, record, handed) = module_tc_inner(
         regions,
         resolve,
         row.arch == "x86_64",
@@ -5381,7 +5431,15 @@ pub fn module_tc_registers_frames(
             wasm: row.arch == "wasm32",
             ..Links::default()
         },
-    ))
+    );
+    record.verify();
+    #[cfg(test)]
+    {
+        record.verify_against_text(&ll);
+        entries::verify_handed(&ll, &handed, row.packed());
+    }
+    let _ = handed;
+    ll
 }
 
 /// The primary entry needs no exit dispatch or observable depth frame.
@@ -5398,6 +5456,16 @@ pub fn module_tc_portable(
     resolve: &dyn Fn(u32) -> Option<String>,
     plan: &Indirect<'_>,
 ) -> String {
+    module_tc_portable_emitted(r, by_pc, resolve, plan).ll
+}
+
+/// Like `module_tc_portable`, also returning the emission-recorded `handed` PCs.
+pub fn module_tc_portable_emitted(
+    r: &Region,
+    by_pc: &HashMap<u32, &Region>,
+    resolve: &dyn Fn(u32) -> Option<String>,
+    plan: &Indirect<'_>,
+) -> Emitted {
     module_tc_linked_opt(r, by_pc, resolve, plan, false).0
 }
 
@@ -5409,6 +5477,17 @@ pub fn module_tc_linked(
     resolve: &dyn Fn(u32) -> Option<String>,
     plan: &Indirect<'_>,
 ) -> (String, Option<String>) {
+    let (ll, native) = module_tc_linked_emitted(r, by_pc, resolve, plan);
+    (ll.ll, native.map(|e| e.ll))
+}
+
+/// Like `module_tc_linked`, also returning the emission-recorded `handed` PCs.
+pub fn module_tc_linked_emitted(
+    r: &Region,
+    by_pc: &HashMap<u32, &Region>,
+    resolve: &dyn Fn(u32) -> Option<String>,
+    plan: &Indirect<'_>,
+) -> (Emitted, Option<Emitted>) {
     module_tc_linked_opt(r, by_pc, resolve, plan, true)
 }
 
@@ -5418,7 +5497,7 @@ fn module_tc_linked_opt(
     resolve: &dyn Fn(u32) -> Option<String>,
     plan: &Indirect<'_>,
     with_native: bool,
-) -> (String, Option<String>) {
+) -> (Emitted, Option<Emitted>) {
     // A flat DOS callee reads and returns the flags and is entered by its address: no private
     // leaves, and no narrower protocol.
     let by_pc = Some(by_pc).filter(|_| !(r.dos || r.real));
@@ -5500,7 +5579,10 @@ fn module_tc_linked_opt(
         return (ll, None);
     }
     if let (Some(row), Some(by_pc)) = (plan.registers, by_pc) {
-        return (ll, Some(module_tc_body(r, by_pc, resolve, plan, row)));
+        return (
+            ll,
+            Some(module_tc_body_emitted(r, by_pc, resolve, plan, row)),
+        );
     }
     // The module for every target returns to the trampoline at a jump between chunks; the
     // x86-64 one makes the jump (llvm_chunk.rs).
@@ -5569,9 +5651,13 @@ fn module_tc_linked_opt(
             chunk_tail: true,
             ..links
         };
-        let ll = jumps.then(|| emit(false, &regions, links))?;
-        ll.contains(chunk::JUMP)
-            .then(|| format!("{PLAIN_VARIANT}{ll}"))
+        let mut e = jumps.then(|| emit(false, &regions, links))?;
+        if e.ll.contains(chunk::JUMP) {
+            e.ll = format!("{PLAIN_VARIANT}{}", e.ll);
+            Some(e)
+        } else {
+            None
+        }
     });
     (ll, native)
 }
@@ -5583,32 +5669,36 @@ fn emit_linked(
     native: bool,
     regions: &[&Region],
     links: Links<'_>,
-) -> String {
+) -> Emitted {
     let use_wasm_kept = links.row.map_or(true, |row| row.depth_checked);
     let mut enter = if use_wasm_kept {
         plan.entries_of_wasm(r)
     } else {
         plan.entries_of(r)
     };
-    let ll = loop {
+    let (ll, record, handed) = loop {
         let narrow = enter.as_ref().map(|enter| entries::Narrow {
             pc: r.pc,
             enter,
             cases: Default::default(),
+            used: Default::default(),
         });
         let links = Links {
             narrow: narrow.as_ref(),
             ..links
         };
-        let ll = module_tc_inner(regions, resolve, native, &regions[1..], links);
-        let more = narrow.map(|n| n.missing(r, &ll)).unwrap_or_default();
+        let (ll, record, handed) = module_tc_inner(regions, resolve, native, &regions[1..], links);
+        let more = narrow.map(|n| n.missing(r)).unwrap_or_default();
         match &mut enter {
             Some(enter) if !more.is_empty() => enter.extend(more),
-            _ => break ll,
+            _ => break (ll, record, handed),
         }
     };
+    record.verify();
     #[cfg(test)]
     {
+        record.verify_against_text(&ll);
+        entries::verify_handed(&ll, &handed, links.row.is_some_and(|row| row.packed()));
         crate::tests_tcgeneric::written(native, &ll);
         // A text with chunk jumps is for x86-64 alone (PLAIN_VARIANT): no wasm copy to match.
         if !native && !links.wasm && !links.chunk_tail {
@@ -5616,17 +5706,18 @@ fn emit_linked(
                 pc: r.pc,
                 enter,
                 cases: Default::default(),
+                used: Default::default(),
             });
             let links = Links {
                 wasm: true,
                 narrow: narrow.as_ref(),
                 ..links
             };
-            let wasm = module_tc_inner(regions, resolve, false, &regions[1..], links);
+            let (wasm, _, _) = module_tc_inner(regions, resolve, false, &regions[1..], links);
             crate::tests_tcgeneric::wasm_loads(&ll, &wasm);
         }
     }
-    check::module(ll)
+    Emitted { ll, handed }
 }
 
 /// Shared LLVM entry adapter `@tcir_enter` plus the compact 4-byte PC-relative offset table
@@ -5726,6 +5817,17 @@ pub fn module_tc_body(
     plan: &Indirect<'_>,
     row: &'static crate::calls::Row,
 ) -> String {
+    module_tc_body_emitted(r, by_pc, resolve, plan, row).ll
+}
+
+/// Like `module_tc_body`, also returning the emission-recorded `handed` PCs.
+pub fn module_tc_body_emitted(
+    r: &Region,
+    by_pc: &HashMap<u32, &Region>,
+    resolve: &dyn Fn(u32) -> Option<String>,
+    plan: &Indirect<'_>,
+    row: &'static crate::calls::Row,
+) -> Emitted {
     let predicted = plan.predictions(r);
     let links = Links {
         row: Some(row),
@@ -5763,11 +5865,13 @@ fn module_tc_inner(
     native_sse: bool,
     leaves: &[&Region],
     links: Links<'_>,
-) -> String {
+) -> (String, check::Record, std::collections::BTreeSet<u32>) {
     let sites = links.sites;
     let mut s = String::from(HEADER);
     cov_decls(&mut s, regions, links.cov_sym);
-    let mut decls = Vec::new();
+    let mut decls = Decls::default();
+    let mut record = check::Record::new();
+    let mut handed = std::collections::BTreeSet::new();
     if regions.iter().any(|r| vec_mask(r) & 0xff != 0) {
         s += "@tcir_xmm_off = external global i64\n";
     }
@@ -5788,6 +5892,8 @@ fn module_tc_inner(
         }
     }
     if let Some(&sig) = links.signatures.and_then(|m| m.get(&regions[0].pc)) {
+        let start = s.len();
+        let mut fn_rec = check::FnRecord::default();
         emit_with(
             &mut s,
             regions[0],
@@ -5807,21 +5913,42 @@ fn module_tc_inner(
                 cov_sym: links.cov_sym,
                 ..Links::default()
             },
+            &mut fn_rec,
         );
+        record.commit(
+            fn_rec,
+            &mut handed,
+            links.narrow.filter(|n| n.pc == regions[0].pc),
+        );
+        record.check_functions(&s[start..]);
     }
     if let Some(row) = links.row {
         for r in regions {
-            body::emit_bodies(&mut s, r, resolve, &mut decls, native_sse, links);
+            body::emit_bodies(
+                &mut s,
+                r,
+                resolve,
+                &mut decls,
+                native_sse,
+                links,
+                &mut record,
+                &mut handed,
+            );
         }
         if s.contains("@tcir_attn_slow(") {
-            s += &body::attention_helper(row);
+            let helper = body::attention_helper(row);
+            record.check_functions(&helper);
+            s += &helper;
         }
         if s.contains("@tcir_ret_jump(") {
-            s += &body::ret_jump_helper(row);
+            let helper = body::ret_jump_helper(row);
+            record.check_functions(&helper);
+            s += &helper;
         }
-        body::declarations(&s, &mut decls);
+        body::declarations(&s, &record.defined_all, &mut decls);
     }
     for r in regions.iter().filter(|_| links.row.is_none()) {
+        let narrow_r = links.narrow.filter(|n| n.pc == r.pc);
         // A flat DOS function has its one general entry.
         let primary = (vec_mask(r) & TC_X87 == 0 && !(r.dos || r.real))
             .then(|| {
@@ -5832,6 +5959,8 @@ fn module_tc_inner(
             })
             .flatten();
         let mode = if let Some(entry) = primary {
+            let start = s.len();
+            let mut fn_rec = check::FnRecord::default();
             emit_with(
                 &mut s,
                 r,
@@ -5841,11 +5970,16 @@ fn module_tc_inner(
                 native_sse,
                 leaves,
                 links,
+                &mut fn_rec,
             );
+            record.commit(fn_rec, &mut handed, narrow_r);
+            record.check_functions(&s[start..]);
             EntryMode::OtherEntry
         } else {
             EntryMode::Normal
         };
+        let start = s.len();
+        let mut fn_rec = check::FnRecord::default();
         emit_with(
             &mut s,
             r,
@@ -5855,12 +5989,20 @@ fn module_tc_inner(
             native_sse,
             leaves,
             links,
+            &mut fn_rec,
         );
+        record.commit(fn_rec, &mut handed, narrow_r);
+        record.check_functions(&s[start..]);
     }
     if links.row.is_none() && s.contains("@tcir_ret_dispatch(") {
         s += "declare i64 @tcir_ret_dispatch(ptr, i32)\n";
     }
-    for d in decls {
+    for d in decls.lines {
+        if d.starts_with("define ") {
+            record.check_functions(&d);
+        } else {
+            record.declare_line(&d);
+        }
         let _ = writeln!(s, "{d}");
     }
     if s.contains("@llvm.cttz.i32") {
@@ -6044,7 +6186,7 @@ fn module_tc_inner(
     }
     s += &frame::scopes(&s);
     s += FOOTER;
-    s
+    (s, record, handed)
 }
 
 /// Consecutive tests of memory in an unrolled integer loop. Both arms
@@ -6588,11 +6730,12 @@ fn emit_with<'a>(
     out: &mut String,
     r: &'a Region,
     tc: Option<&'a dyn Fn(u32) -> Option<String>>,
-    decls: &mut Vec<String>,
+    decls: &mut Decls,
     mode: EntryMode,
     native_sse: bool,
     leaves: &[&Region],
     links: Links<'_>,
+    rec: &mut check::FnRecord,
 ) {
     let depths = links
         .depths
@@ -6704,14 +6847,39 @@ fn emit_with<'a>(
         && !leaves.iter().any(|l| l.pc == r.pc);
     let borrowed_check =
         links.reusable.contains(&r.pc) && (guarded_regs || callback_body && !leaf::eligible(r));
-    let (params, regs) = if borrowed_check && !guarded_regs {
-        ("ptr %st, ptr %checked", "%st")
+    let (params, regs, resume_args, ret_args): (
+        &str,
+        &str,
+        &'static [&'static str],
+        &'static [&'static str],
+    ) = if borrowed_check && !guarded_regs {
+        (
+            "ptr %st, ptr %checked",
+            "%st",
+            &["ptr", "ptr", "ptr", "i32"],
+            &["ptr", "ptr", "ptr", "i32", "i64"],
+        )
     } else if borrowed_check {
-        ("ptr %st, ptr %leaf_regs, ptr %checked", "%leaf_regs")
+        (
+            "ptr %st, ptr %leaf_regs, ptr %checked",
+            "%leaf_regs",
+            &["ptr", "ptr", "ptr", "ptr", "i32"],
+            &["ptr", "ptr", "ptr", "ptr", "i32", "i64"],
+        )
     } else if guarded_regs {
-        ("ptr %st, ptr %leaf_regs", "%leaf_regs")
+        (
+            "ptr %st, ptr %leaf_regs",
+            "%leaf_regs",
+            &["ptr", "ptr", "ptr", "i32"],
+            &["ptr", "ptr", "ptr", "i32", "i64"],
+        )
     } else {
-        ("ptr %st", "%st")
+        (
+            "ptr %st",
+            "%st",
+            &["ptr", "ptr", "i32"],
+            &["ptr", "ptr", "i32", "i64"],
+        )
     };
     let hook_entry = r.hooked
         && tc.is_some()
@@ -7006,6 +7174,7 @@ fn emit_with<'a>(
     }
     // Where in `entry` a block is entered, to load the registers it needs there.
     let mut entered: Vec<(usize, usize)> = Vec::new();
+    let mut wasm_mid_call: Option<String> = None;
     if let Some(sig) = values {
         if sig.words[0].is_some() {
             let load = shared_load(Shared::Parallel, links.wasm);
@@ -7043,6 +7212,7 @@ fn emit_with<'a>(
                         pc: "%pc_in",
                     },
                 );
+                wasm_mid_call = Some(name);
             } else {
                 let _ = writeln!(
                     entry,
@@ -7113,7 +7283,7 @@ fn emit_with<'a>(
         };
         // With their places in the whole list.
         let entries: Vec<(usize, u32, B)> = match narrow {
-            Some(n) => n.select(r, entries, out),
+            Some(n) => n.select(r, entries),
             None => {
                 let first = r.entries.len() - entries.len();
                 let all = entries.iter().enumerate();
@@ -7532,6 +7702,7 @@ fn emit_with<'a>(
     } else {
         vec![false; r.blocks.len()]
     };
+    let mut fn_rec = check::FnRecord::default();
     for bi in 0..r.blocks.len() {
         if !live[bi] {
             bodies.push((String::new(), Vec::new()));
@@ -7688,6 +7859,7 @@ fn emit_with<'a>(
             n: 0,
             tc,
             decls: std::mem::take(decls),
+            fn_rec: &mut fn_rec,
             vmask,
             vec: flow.as_ref(),
             at: 0,
@@ -7782,6 +7954,7 @@ fn emit_with<'a>(
                     depths: None,
                     ..links
                 },
+                rec,
             );
         }
         late = lx.late;
@@ -7995,4 +8168,18 @@ fn emit_with<'a>(
         out.push_str(extra);
     }
     let _ = writeln!(out, "}}\n");
+    if let Some(name) = wasm_mid_call {
+        fn_rec.call_static(&name, links.row.unwrap().param_types());
+    } else if values.is_none() && !bodies_form && matches!(mode, EntryMode::Primary(_)) {
+        fn_rec.call_static(&format!("t_{:x}_resume", r.pc), resume_args);
+    }
+    if tc.is_some()
+        && links.row.is_none()
+        && values.is_none()
+        && !matches!(mode, EntryMode::OtherEntry)
+        && guarded_return
+    {
+        fn_rec.call_static(&format!("t_{:x}_ret", r.pc), ret_args);
+    }
+    rec.extend(fn_rec);
 }

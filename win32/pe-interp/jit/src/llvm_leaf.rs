@@ -1126,21 +1126,21 @@ impl Lx<'_> {
                 "  store i32 {me}depth, ptr {dp}, align 4, !tbaa !9"
             );
         }
-        let args = if self
+        let (args, n_ptrs) = if self
             .leaves
             .iter()
             .any(|r| r.pc == pc && guarded_regs(r, self.leaves))
         {
             if self.reusable.contains(&pc) {
-                format!("ptr %st, ptr {regs}, ptr %checked")
+                (format!("ptr %st, ptr {regs}, ptr %checked"), 3usize)
             } else {
-                format!("ptr %st, ptr {regs}")
+                (format!("ptr %st, ptr {regs}"), 2usize)
             }
         } else if !leaf && self.reusable.contains(&pc) {
             debug_assert!(!self.private_regs && self.indirect.iter().any(|l| l.pc == pc));
-            "ptr %st, ptr %checked".into()
+            ("ptr %st, ptr %checked".into(), 2usize)
         } else {
-            format!("ptr {regs}")
+            (format!("ptr {regs}"), 1usize)
         };
         let call = match expected {
             Some(ret) => format!("@t_{pc:x}_ret({args}, ptr %mem, i32 {pc}, i64 {ret})"),
@@ -1157,11 +1157,27 @@ impl Lx<'_> {
             None
         };
         if let Some(target) = jump {
+            self.fn_rec.hand(target);
             let _ = writeln!(
                 self.body,
                 "  {me}ret = call i32 @tcir_dispatch(ptr %st, i32 {target})"
             );
         } else {
+            let arg_tys: &'static [&'static str] = match (n_ptrs, expected.is_some()) {
+                (1, false) => &["ptr", "ptr", "i32"],
+                (1, true) => &["ptr", "ptr", "i32", "i64"],
+                (2, false) => &["ptr", "ptr", "ptr", "i32"],
+                (2, true) => &["ptr", "ptr", "ptr", "i32", "i64"],
+                (3, false) => &["ptr", "ptr", "ptr", "ptr", "i32"],
+                (3, true) => &["ptr", "ptr", "ptr", "ptr", "i32", "i64"],
+                _ => unreachable!(),
+            };
+            let callee = if expected.is_some() {
+                format!("t_{pc:x}_ret")
+            } else {
+                format!("t_{pc:x}")
+            };
+            self.fn_rec.call_static(&callee, arg_tys);
             // For a `leaf` call this low half is the address as it stands: nothing below tests
             // the kind. Two kinds reach here, both with the address in the low half. A
             // return-only body gives EXIT_RET and nothing else. A guarded helper

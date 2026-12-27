@@ -537,6 +537,9 @@ impl SelfLoop {
         );
         lx.label(resume);
         lx.declare("declare i32 @tcir_finish(ptr, i32, i64) cold".into());
+        if self.next != 0 {
+            lx.fn_rec.hand(self.next as u32);
+        }
         let _ = writeln!(
             lx.body,
             "  store i32 {me}depth, ptr %depth_ptr, align 4, !tbaa !9
@@ -667,6 +670,8 @@ impl SelfLoop {
         let initial = self.initial();
         lx.label("next_chunk".into());
         lx.declare("declare i32 @tcir_finish(ptr, i32, i64) cold".into());
+        lx.fn_rec
+            .call_static(&format!("t_{pc:x}"), &["ptr", "ptr", "i32"]);
         let _ = writeln!(
             lx.body,
             "  %chunk_size = load i32, ptr %active, align 4

@@ -2133,6 +2133,9 @@ impl ByteBases {
             c.store_state(param_off(k as u32), arg);
         }
         let pc = c.r.blocks[self.head as usize].pc;
+        c.fn_rec
+            .call_static(&format!("t_{:x}_resume", c.r.pc), &["ptr", "ptr", "i32"]);
+        c.fn_rec.narrow(pc);
         let _ = writeln!(
             c.body,
             "  %lookup_resume = tail call i64 @t_{:x}_resume(ptr %st, ptr %mem, i32 {pc})
@@ -2304,6 +2307,14 @@ impl Lx<'_> {
         if self.borrowed_check {
             params += ", ptr %checked";
         }
+        let arg_tys: &'static [&'static str] = match (self.private_regs, self.borrowed_check) {
+            (false, false) => &["ptr", "ptr", "i32"],
+            (true, false) | (false, true) => &["ptr", "ptr", "ptr", "i32"],
+            (true, true) => &["ptr", "ptr", "ptr", "ptr", "i32"],
+        };
+        self.fn_rec
+            .call_static(&format!("t_{:x}_resume", self.r.pc), arg_tys);
+        self.fn_rec.narrow(b.pc);
         let _ = writeln!(
             self.body,
             "  %{name}_resume = tail call i64 @t_{:x}_resume({params}, ptr %mem, i32 {})\n  ret i64 %{name}_resume",
@@ -2393,6 +2404,9 @@ impl Lx<'_> {
             for (k, arg) in args.iter().enumerate() {
                 self.store_state(param_off(k as u32), arg);
             }
+            self.fn_rec
+                .call_static(&format!("t_{:x}_resume", self.r.pc), &["ptr", "ptr", "i32"]);
+            self.fn_rec.narrow(pc);
             let _ = writeln!(
                 self.body,
                 "  %{tag}_resume = tail call i64 @t_{:x}_resume(ptr %st, ptr %mem, i32 {pc})\n  ret i64 %{tag}_resume",

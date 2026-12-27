@@ -1057,6 +1057,7 @@ impl Lx<'_> {
         if private {
             self.dispatch_state(false);
         }
+        self.fn_rec.hand_str(target);
         let _ = writeln!(
             self.body,
             "  {me}dispatch = call i32 @tcir_dispatch(ptr %st, i32 {target})"
