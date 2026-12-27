@@ -2380,6 +2380,25 @@ pub(crate) fn top_level_windows() -> Vec<u32> {
     out
 }
 
+/// The windows of the table a broadcast (HWND_BROADCAST, HWND_TOPMOST) reaches, in handle order:
+/// all but children without WS_POPUP (Microsoft's PostMessage page; Wine's msg.c
+/// test_broadcast) and message-only windows (Microsoft's Window Features page).
+pub(super) fn broadcast_windows() -> Vec<u32> {
+    state()
+        .windows
+        .borrow()
+        .windows
+        .iter()
+        .filter(|(h, w)| {
+            **h != MESSAGE_HWND
+                && **h != super::DESKTOP_HWND
+                && w.parent != MESSAGE_HWND
+                && w.style & (WS_CHILD | WS_POPUP) != WS_CHILD
+        })
+        .map(|(&h, _)| h)
+        .collect()
+}
+
 /// Set and clear bits of a table window's extended style (the legacy host window keeps none).
 pub(crate) fn update_ex_style(hwnd: u32, set: u32, clear: u32) {
     with_window(HWND::from_raw(hwnd), |w| {
@@ -2991,6 +3010,25 @@ fn send_message_timeout_kind(
     result: u32,
     wide: bool,
 ) -> u32 {
+    let timeout = match timeout {
+        0 | u32::MAX => None,
+        t => Some((t as i32).max(0) as u32),
+    };
+    if super::message::is_broadcast(hWnd.to_raw()) {
+        // Each window a broadcast reaches, in turn and with the whole timeout; nonzero however
+        // each answers (Microsoft's SendMessageTimeout page), lpdwResult left alone.
+        if super::message::broadcastable(msg) {
+            for h in broadcast_windows() {
+                // (One sent to before may have destroyed it.)
+                if is_window(h) {
+                    send_kind(wide, || {
+                        send_message_timeout(ctx, h, msg, w, l, flags, timeout)
+                    });
+                }
+            }
+        }
+        return 1;
+    }
     if !state()
         .windows
         .borrow()
@@ -3000,10 +3038,6 @@ fn send_message_timeout_kind(
         crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
         return 0;
     }
-    let timeout = match timeout {
-        0 | u32::MAX => None,
-        t => Some((t as i32).max(0) as u32),
-    };
     let r = send_kind(wide, || {
         send_message_timeout(ctx, hWnd.to_raw(), msg, w, l, flags, timeout)
     });
@@ -3309,7 +3343,7 @@ fn note_legacy_host(hwnd: u32, what: &str) {
     }
 }
 
-fn legacy_host_window() -> Option<u32> {
+pub(super) fn legacy_host_window() -> Option<u32> {
     let hwnd = state().window.borrow().as_ref()?.borrow().hwnd.to_raw();
     // Only the host window made without a table window (window.rs: handle 1) is one: a table
     // window's handle the host kept after the window was destroyed or refused its creation

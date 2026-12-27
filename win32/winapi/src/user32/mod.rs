@@ -215,6 +215,10 @@ mod tests_mdi;
 #[cfg(test)]
 mod tests_menu_bar;
 #[cfg(test)]
+mod tests_message_order;
+#[cfg(all(test, feature = "x64"))]
+mod tests_message_order_x64;
+#[cfg(test)]
 mod tests_mfc;
 #[cfg(test)]
 mod tests_minimize_focus;

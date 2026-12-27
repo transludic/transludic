@@ -52,11 +52,83 @@ pub struct MSG {
     pt: POINT,
 }
 
+/// Where a queued message of QS_* kind `bits` stands in the order GetMessage retrieves in
+/// (Microsoft's GetMessage page: sent messages, posted messages, input, sent messages again,
+/// WM_PAINT, WM_TIMER): posted messages and the host's focus changes, then input, then SetTimer's.
+/// WM_PAINT isn't queued: it comes between input and timers (MessageQueue::next_message).
+fn rank(bits: u32) -> u8 {
+    if bits & QS_INPUT != 0 {
+        1
+    } else if bits == QS_TIMER {
+        2
+    } else {
+        0
+    }
+}
+
+/// What a PeekMessage or GetMessage asks for: a window (null: any; -1: the thread's messages), a
+/// message range (0, 0: all) and the QS_* kinds of a PM_QS_* mask (0: all).
+#[derive(Clone, Copy)]
+struct Filter {
+    hwnd: HWND,
+    min: u32,
+    max: u32,
+    qs: u32,
+}
+
+impl Filter {
+    const ALL: Filter = Filter {
+        hwnd: HWND::from_raw(0),
+        min: 0,
+        max: 0,
+        qs: 0,
+    };
+
+    fn in_range(&self, message: u32) -> bool {
+        (self.min == 0 && self.max == 0) || (self.min..=self.max).contains(&message)
+    }
+
+    /// Wine: server/queue.c match_window: a window's messages are its own and its children's.
+    fn for_window(&self, hwnd: HWND) -> bool {
+        self.hwnd.is_null()
+            || (self.hwnd.is_invalid() && hwnd.is_null())
+            || (!self.hwnd.is_invalid()
+                && !hwnd.is_null()
+                && super::paint::is_self_or_descendant(self.hwnd.to_raw(), hwnd.to_raw()))
+    }
+
+    /// Whether the mask looks at messages of kind `bits` (Microsoft's PeekMessage page): input of
+    /// any kind for any input bit; posted messages and a pending WM_QUIT for QS_POSTMESSAGE or
+    /// QS_HOTKEY. The host's focus changes are sent messages: no mask holds them.
+    fn looks_at(&self, bits: u32) -> bool {
+        let asks = if bits & QS_INPUT != 0 {
+            QS_INPUT
+        } else if bits & QS_POSTED != 0 {
+            QS_POSTMESSAGE | QS_HOTKEY | QS_ALLPOSTMESSAGE
+        } else if bits & QS_SENDMESSAGE != 0 {
+            return true;
+        } else {
+            bits
+        };
+        self.qs == 0 || self.qs & asks != 0
+    }
+
+    fn takes(&self, queued: &Queued) -> bool {
+        self.looks_at(queued.bits)
+            && self.in_range(queued.msg.message)
+            && self.for_window(queued.msg.hwnd)
+    }
+}
+
 #[derive(Default)]
 pub struct MessageQueue {
     pub window: Option<Rc<RefCell<Window>>>,
+    /// In the order of rank(), oldest first within a rank.
     messages: VecDeque<Queued>,
     quit: Option<MSG>,
+    /// A WM_QUIT was retrieved and the queue hasn't been looked at since: GetQueueStatus still
+    /// says QS_POSTMESSAGE (Wine's msg.c test_PeekMessage 14530, Windows' answer).
+    quit_taken: bool,
     /// QS_* kinds that arrived since they were last looked at (Wine: the queue's changed_bits,
     /// cleared by GetQueueStatus for the kinds it asks about and by PeekMessage/GetMessage for
     /// the kinds they look at).
@@ -284,7 +356,7 @@ pub(crate) fn try_post_message(hwnd: HWND, message: u32, wParam: WPARAM, lParam:
         return false;
     }
     let mut queue = state().message_queue.borrow_mut();
-    queue.push_back(msg, QS_POSTED);
+    queue.push(msg, QS_POSTED);
     true
 }
 
@@ -392,14 +464,13 @@ pub fn take_input_message(ctx: &mut Context) -> Option<(u32, WPARAM, LPARAM)> {
     deliver_host_focus(ctx);
     let mut queue = state().message_queue.borrow_mut();
     queue.looked_at(0, true);
-    if let Some(Queued { msg, key, .. }) = queue.messages.pop_front() {
-        state()
-            .input
-            .borrow_mut()
-            .retrieved_key(msg.message, msg.wParam, msg.lParam, key);
-        return Some((msg.message, msg.wParam, msg.lParam));
-    }
-    queue.quit.take().map(|m| (m.message, m.wParam, m.lParam))
+    let no_paint = Filter {
+        qs: QS_ALLINPUT & !QS_PAINT,
+        ..Filter::ALL
+    };
+    queue
+        .next_message(&no_paint, true)
+        .map(|m| (m.message, m.wParam, m.lParam))
 }
 
 /// The host's focus changes waiting in the main thread's queue (host::Message::Activate and
@@ -535,26 +606,38 @@ pub fn GetQueueStatus(ctx: &mut Context, flags: u32) -> u32 {
     ((wake & flags) << 16) | (changed & flags)
 }
 
+/// A WM_PAINT for a window that needs one (under `parent`, None: any), stamped now. Wine:
+/// server/queue.c get_message's paint step, server/window.c find_window_to_repaint (paint.rs).
+fn paint_msg(parent: Option<u32>) -> Option<MSG> {
+    let hwnd = super::paint::window_to_repaint_in(parent)?;
+    let (time, pt) = message_stamp();
+    Some(MSG {
+        hwnd: HWND::from_raw(hwnd),
+        message: WM::PAINT as u32,
+        wParam: 0,
+        lParam: 0,
+        time,
+        pt,
+    })
+}
+
 impl MessageQueue {
-    /// Queue `msg` last, of QS_* kind `bits` (Wine: server/queue.c set_queue_bits sets the wake
-    /// and changed bits for its kind).
-    fn push_back(&mut self, msg: MSG, bits: u32) {
-        self.changed |= bits;
-        self.messages.push_back(Queued {
+    /// Queue `msg`, of QS_* kind `bits` (Wine: server/queue.c set_queue_bits sets the wake and
+    /// changed bits for its kind).
+    fn push(&mut self, msg: MSG, bits: u32) {
+        self.insert(Queued {
             msg,
             bits,
             key: Default::default(),
         });
     }
 
-    /// Queue `msg` first, of QS_* kind `bits`.
-    fn push_front(&mut self, msg: MSG, bits: u32) {
-        self.changed |= bits;
-        self.messages.push_front(Queued {
-            msg,
-            bits,
-            key: Default::default(),
-        });
+    /// Queue `queued` after what waits of its rank (rank()) and of the ranks before it.
+    fn insert(&mut self, queued: Queued) {
+        self.changed |= queued.bits;
+        let after = rank(queued.bits);
+        let at = self.messages.partition_point(|q| rank(q.bits) <= after);
+        self.messages.insert(at, queued);
     }
 
     /// The thread's pending WM_QUIT. Wine: server/queue.c post_quit_message sets
@@ -571,6 +654,9 @@ impl MessageQueue {
         if self.quit.is_some() {
             wake |= QS_POSTED;
         }
+        if self.quit_taken {
+            wake |= QS_POSTMESSAGE;
+        }
         // (QS_PAINT's changed bit is set when a window starts to need painting: paint_needed.)
         if super::paint::has_window_to_repaint() {
             wake |= QS_PAINT;
@@ -584,6 +670,7 @@ impl MessageQueue {
     fn looked_at(&mut self, filter: u32, full_range: bool) {
         let filter = if filter == 0 { QS_ALLINPUT } else { filter };
         if filter & QS_POSTMESSAGE != 0 {
+            self.quit_taken = false;
             self.changed &= !(QS_POSTMESSAGE | QS_HOTKEY | QS_TIMER);
             if full_range {
                 self.changed &= !QS_ALLPOSTMESSAGE;
@@ -597,49 +684,72 @@ impl MessageQueue {
         }
     }
 
-    fn paint_msg(&self) -> Option<MSG> {
-        // Wine: server/queue.c get_message's paint step, server/window.c
-        // find_window_to_repaint (paint.rs).
-        let hwnd = super::paint::window_to_repaint()?;
-        let (time, pt) = message_stamp();
-        Some(MSG {
-            hwnd: HWND::from_raw(hwnd),
-            message: WM::PAINT as u32,
-            wParam: 0,
-            lParam: 0,
-            time,
-            pt,
-        })
+    /// The next message `filter` takes, removed if `remove`; sent messages have run before
+    /// (sent.rs). In rank(): posted messages, input, then WM_PAINT, then timers. A pending
+    /// WM_QUIT comes after the posted messages, whatever window and range are asked for (Wine:
+    /// server/queue.c get_quit_message takes no filter).
+    fn next_message(&mut self, filter: &Filter, remove: bool) -> Option<MSG> {
+        let found = self
+            .messages
+            .iter()
+            .enumerate()
+            .find(|(_, q)| filter.takes(q))
+            .map(|(i, q)| (i, rank(q.bits)));
+        if let Some((i, 0)) = found {
+            return self.take(i, remove);
+        }
+        if self.quit.is_some() && filter.looks_at(QS_POSTED) {
+            if !remove {
+                return self.quit;
+            }
+            self.quit_taken = true;
+            return self.quit.take();
+        }
+        if let Some((i, 1)) = found {
+            return self.take(i, remove);
+        }
+        // Wine: server/queue.c get_message's paint step; find_window_to_repaint with the
+        // filter's window as parent. The thread's messages only (-1) have no paint.
+        if filter.looks_at(QS_PAINT)
+            && filter.in_range(WM::PAINT as u32)
+            && !filter.hwnd.is_invalid()
+            && let Some(msg) = paint_msg((!filter.hwnd.is_null()).then(|| filter.hwnd.to_raw()))
+        {
+            return Some(msg);
+        }
+        if let Some((i, _)) = found {
+            return self.take(i, remove);
+        }
+        // Expired timers that match fire though other messages wait (Wine: server/queue.c
+        // get_message). An empty queue has had them queued already (queue_due_timers).
+        if !self.messages.is_empty()
+            && filter.looks_at(QS_TIMER)
+            && filter.in_range(WM::TIMER as u32)
+            && queue_due_timers_matching(self, |h| filter.for_window(HWND::from_raw(h)))
+        {
+            let i = self.messages.iter().position(|q| filter.takes(q))?;
+            return self.take(i, remove);
+        }
+        None
     }
 
-    fn peek(&mut self) -> Option<MSG> {
-        if let Some(q) = self.messages.front() {
-            Some(q.msg)
-        } else if self.quit.is_some() {
-            self.quit
-        } else {
-            self.paint_msg()
+    /// Queued message `i`, removed if `remove`.
+    fn take(&mut self, i: usize, remove: bool) -> Option<MSG> {
+        if !remove {
+            return self.messages.get(i).map(|q| q.msg);
         }
-    }
-
-    fn pop(&mut self) -> Option<MSG> {
-        if let Some(Queued { msg, key, .. }) = self.messages.pop_front() {
-            state()
-                .input
-                .borrow_mut()
-                .retrieved_key(msg.message, msg.wParam, msg.lParam, key);
-            Some(msg)
-        } else if self.quit.is_some() {
-            self.quit.take()
-        } else {
-            self.paint_msg()
-        }
+        let Queued { msg, key, .. } = self.messages.remove(i)?;
+        state()
+            .input
+            .borrow_mut()
+            .retrieved_key(msg.message, msg.wParam, msg.lParam, key);
+        Some(msg)
     }
 
     /// Pop one message, waiting for a new one if necessary.
     fn read(&mut self) -> MSG {
         loop {
-            if let Some(msg) = self.pop() {
+            if let Some(msg) = self.next_message(&Filter::ALL, true) {
                 return msg;
             }
             self.wait_host();
@@ -720,7 +830,7 @@ impl MessageQueue {
                 // the foreground), delivered with a context by deliver_host_focus: it waits here
                 // as a marker, which also ends a wait for messages (issue 1626).
                 let active = matches!(msg, host::Message::Activate);
-                self.push_back(
+                self.push(
                     MSG {
                         hwnd: HWND::null(),
                         message: super::activate::WM_HOST_FOCUS,
@@ -1086,7 +1196,7 @@ impl MessageQueue {
             return;
         };
         let (time, pt) = message_stamp();
-        self.push_back(
+        self.push(
             MSG {
                 hwnd: HWND::from_raw(hwnd),
                 message: super::rawinput::WM_INPUT,
@@ -1117,8 +1227,7 @@ impl MessageQueue {
     fn push_input_key(&mut self, msg: MSG, key: super::input::KeyExtra) {
         if !super::rawinput::no_legacy(msg.message) {
             let bits = hardware_bits(msg.message);
-            self.changed |= bits;
-            self.messages.push_back(Queued { msg, bits, key });
+            self.insert(Queued { msg, bits, key });
         }
     }
 
@@ -1274,9 +1383,8 @@ pub fn TranslateMessage(ctx: &mut Context, lpMsg: Ptr<MSG>) -> bool {
     let Some(ch) = ch else {
         return true;
     };
-    // The character is the next message the app gets: Windows retrieves posted messages
-    // before pending input, so it arrives ahead of any keys pressed after this one.
-    // (Posted: QS_POSTMESSAGE, as Wine's TranslateMessage posts it.)
+    // The character is posted (Microsoft's TranslateMessage page): after what was posted before,
+    // and ahead of any keys pending, as posted messages are retrieved before input.
     let (time, pt) = message_stamp();
     let char_msg = MSG {
         hwnd: msg.hwnd,
@@ -1289,20 +1397,9 @@ pub fn TranslateMessage(ctx: &mut Context, lpMsg: Ptr<MSG>) -> bool {
         pt,
     };
     if ctx.thread_id != MAIN_THREAD_ID {
-        let mut queue = thread_messages();
-        let pos = queue
-            .iter()
-            .position(|(id, _)| *id == ctx.thread_id)
-            .unwrap_or(queue.len());
-        queue.insert(pos, (ctx.thread_id, char_msg));
-        THREAD_MSG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
-        drop(queue);
-        THREAD_MESSAGE_POSTED.notify_all();
+        push_thread_message(ctx.thread_id, char_msg);
     } else {
-        state()
-            .message_queue
-            .borrow_mut()
-            .push_front(char_msg, QS_POSTED);
+        state().message_queue.borrow_mut().push(char_msg, QS_POSTED);
     }
     true
 }
@@ -1346,21 +1443,20 @@ fn peek_message_w(
         0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0010 | 0x0020 | 0x0080 | 0x0100 | 0x0400;
     let qs = wRemoveMsg >> 16;
     let only_sent = qs != 0 && qs & QS_QUEUED == 0;
-    if qs != 0 && !only_sent && qs & QS_QUEUED != QS_QUEUED {
-        // Some kinds only (PM_QS_INPUT, PM_QS_PAINT, PM_QS_POSTMESSAGE...): Wine's server
-        // looks at those alone (server/queue.c get_message); here every kind is (faked).
-        crate::faked::faked!(
-            "user32",
-            "PeekMessage: a PM_QS_* mask of some message kinds is taken as all of them"
-        );
-    }
+    let hWnd = filter_window(hWnd);
     // Wine: dlls/user32/message.c PeekMessageW stores *msg (a bad pointer faults:
     // guest::bad_pointer). Checked before a message is taken, so none is lost.
     if !lpMsg.valid(&ctx.memory) {
         crate::guest::bad_pointer("PeekMessage", lpMsg.addr);
         return false;
     }
-    if only_sent {
+    // A mask without PM_QS_SENDMESSAGE that finds a sent message waiting runs it and returns
+    // FALSE, whatever else waits (Wine's msg.c test_PeekMessage 14279-14344).
+    let held_back = qs != 0
+        && qs & QS_SENDMESSAGE == 0
+        && filter_window_ok(hWnd)
+        && sent_pending(ctx.thread_id);
+    if only_sent || held_back {
         // The host's focus changes are this queue's only sent messages (activate::
         // WM_HOST_FOCUS): delivered here as well, as Wine's peek_message processes sent
         // messages whatever the mask (issue 1802).
@@ -1370,8 +1466,9 @@ fn peek_message_w(
             }
             deliver_host_focus(ctx);
         }
-        // And the messages other threads sent (sent.rs; Wine: process_sent_messages is a
-        // PM_QS_SENDMESSAGE peek).
+        // And the messages other processes and threads sent (sent.rs; Wine:
+        // process_sent_messages is a PM_QS_SENDMESSAGE peek).
+        run_foreign_sends(ctx);
         super::sent::process(ctx);
         crate::gil::yield_now();
         return false;
@@ -1387,9 +1484,14 @@ fn peek_message_w(
         state().input.borrow_mut().thread_has_queue(ctx.thread_id);
         // Messages other threads sent it run first (sent.rs, issue 2213).
         super::sent::process(ctx);
-        let msg =
+        // (Only posted messages are here: a mask without them sees nothing.)
+        let mask = Filter { qs, ..Filter::ALL };
+        let msg = if mask.looks_at(QS_POSTED) {
             peek_thread_message_with_seq(ctx.thread_id, hWnd, wMsgFilterMin, wMsgFilterMax, remove)
-                .ok();
+                .ok()
+        } else {
+            None
+        };
         if msg.is_none() {
             crate::gil::yield_now();
         }
@@ -1500,7 +1602,7 @@ fn queue_due_timers_matching(queue: &mut MessageQueue, want_hwnd: impl Fn(u32) -
     });
     let any = !timers.is_empty();
     for (hwnd, id, proc_, time) in timers {
-        queue.push_back(
+        queue.push(
             MSG {
                 hwnd: HWND::from_raw(hwnd),
                 message: WM::TIMER as u32,
@@ -1543,7 +1645,7 @@ fn get_main_message() -> MSG {
         queue.poll_host();
         queue_due_timers(&mut queue);
         queue.looked_at(0, true);
-        if let Some(msg) = queue.pop() {
+        if let Some(msg) = queue.next_message(&Filter::ALL, true) {
             return msg;
         }
         drop(queue);
@@ -1571,6 +1673,28 @@ fn nap(tid: u32, ms: u32) {
     );
 }
 
+/// PeekMessage's and GetMessage's window filter as the queue takes it: HWND_BROADCAST, and 1
+/// where no window has that handle, stand for the thread's own messages as -1 does (Wine's
+/// msg.c test_PeekMessage 14612-14632). 1 is the legacy host window's handle here: with one, a
+/// filter of 1 stays that window.
+fn filter_window(hwnd: HWND) -> HWND {
+    let thread = match hwnd.to_raw() {
+        0xffff => true,
+        1 => !super::wnd::is_window(1),
+        _ => false,
+    };
+    if thread {
+        HWND::from_raw(u32::MAX)
+    } else {
+        hwnd
+    }
+}
+
+/// Whether a message another thread or process sent to thread `tid`'s windows waits.
+fn sent_pending(tid: u32) -> bool {
+    super::sent::waiting(tid) || (tid == MAIN_THREAD_ID && crate::kernel32::xproc::sends_waiting())
+}
+
 /// A message filter's window: none, the thread's messages (-1), or a window that exists.
 /// Wine: server/queue.c get_message (get_user_full_handle of a gone window:
 /// STATUS_INVALID_HANDLE, ERROR_INVALID_WINDOW_HANDLE).
@@ -1580,7 +1704,7 @@ fn filter_window_ok(hwnd: HWND) -> bool {
 }
 
 /// GetMessage with a window or range filter: the first message peek_message's filter takes
-/// (posted, then WM_QUIT, then WM_PAINT: server/queue.c get_message's order), waiting for one.
+/// (MessageQueue::next_message), waiting for one.
 /// None when the filter's window is gone (destroyed by a message sent meanwhile): Wine's server
 /// get_message checks it on each request (ERROR_INVALID_WINDOW_HANDLE; issue 1803).
 fn get_filtered_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> Option<MSG> {
@@ -1639,91 +1763,18 @@ fn peek_message(
     drop(queue);
     deliver_host_focus(ctx);
     let mut queue = state().message_queue.borrow_mut();
-    // Filters: a message range (0, 0 = all) and a window (null = any, -1 = thread messages).
-    // Games use them, e.g. UE1 collects WM_MOUSEMOVE separately before reading keys.
-    let unfiltered = wMsgFilterMin == 0 && wMsgFilterMax == 0;
+    // Games filter, e.g. UE1 collects WM_MOUSEMOVE separately before reading keys.
+    let filter = Filter {
+        hwnd: hWnd,
+        min: wMsgFilterMin,
+        max: wMsgFilterMax,
+        qs,
+    };
     queue.looked_at(
         qs,
-        unfiltered || (wMsgFilterMin == 0 && wMsgFilterMax == u32::MAX),
+        wMsgFilterMin == 0 && (wMsgFilterMax == 0 || wMsgFilterMax == u32::MAX),
     );
-    let in_range = |m: u32| unfiltered || (wMsgFilterMin..=wMsgFilterMax).contains(&m);
-    // Wine: server/queue.c match_window: a window's messages are its own and its children's.
-    let for_hwnd = |h: HWND| {
-        hWnd.is_null()
-            || (hWnd.is_invalid() && h.is_null())
-            || (!hWnd.is_invalid()
-                && !h.is_null()
-                && super::paint::is_self_or_descendant(hWnd.to_raw(), h.to_raw()))
-    };
-    let found = queue
-        .messages
-        .iter()
-        .position(|q| in_range(q.msg.message) && for_hwnd(q.msg.hwnd));
-    match found {
-        Some(i) if remove => {
-            let Queued { msg, key, .. } = queue.messages.remove(i).unwrap();
-            state()
-                .input
-                .borrow_mut()
-                .retrieved_key(msg.message, msg.wParam, msg.lParam, key);
-            Some(msg)
-        }
-        Some(i) => Some(queue.messages[i].msg),
-        // Quit and paint messages live outside the queue.
-        None if unfiltered && hWnd.is_null() => {
-            if remove {
-                queue.pop()
-            } else {
-                queue.peek()
-            }
-        }
-        // Wine: server/queue.c get_message: after the posted messages, a pending WM_QUIT
-        // whatever the filter (get_quit_message), then a WM_PAINT when it is in the range, for
-        // the window or one of its children (find_window_to_repaint with the window as
-        // parent); the thread's messages only (-1) have no paint. (Wine's 1 is the thread's too;
-        // here 1 is the legacy host window's handle, so it stays a window.)
-        None => {
-            if queue.quit.is_some() {
-                return if remove {
-                    queue.quit.take()
-                } else {
-                    queue.quit
-                };
-            }
-            drop(queue);
-            if in_range(WM::PAINT as u32) && !hWnd.is_invalid() {
-                let parent = (!hWnd.is_null()).then(|| hWnd.to_raw());
-                if let Some(hwnd) = super::paint::window_to_repaint_in(parent) {
-                    return Some(MSG {
-                        hwnd: HWND::from_raw(hwnd),
-                        message: WM::PAINT as u32,
-                        wParam: 0,
-                        lParam: 0,
-                        time: 0,
-                        pt: POINT::default(),
-                    });
-                }
-            }
-            // Wine: server/queue.c get_message: expired timers matching the filter fire when
-            // no posted message matched, even if unrelated messages sit in the queue.
-            if in_range(WM::TIMER as u32) {
-                let mut queue = state().message_queue.borrow_mut();
-                if queue_due_timers_matching(&mut queue, |h| for_hwnd(HWND::from_raw(h)))
-                    && let Some(i) = queue
-                        .messages
-                        .iter()
-                        .position(|q| in_range(q.msg.message) && for_hwnd(q.msg.hwnd))
-                {
-                    return if remove {
-                        queue.messages.remove(i).map(|q| q.msg)
-                    } else {
-                        queue.messages.get(i).map(|q| q.msg)
-                    };
-                }
-            }
-            None
-        }
-    }
+    queue.next_message(&filter, remove)
 }
 
 // Wine: dlls/user32/message.c PeekMessageW (win32u NtUserPeekMessage: the message as queued)
@@ -1841,6 +1892,7 @@ pub fn GetMessageW(
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
     crate::crash::poll(ctx);
+    let hWnd = filter_window(hWnd);
     // Windows' GetMessage returns -1 for an invalid lpMsg (Wine's stores *msg, which faults:
     // guest::bad_pointer). Checked before a message is taken, so none is lost.
     if !lpMsg.valid(&ctx.memory) {
@@ -2392,20 +2444,23 @@ pub fn PostQuitMessage(ctx: &mut Context, nExitCode: i32) {
 }
 
 /// Wine: dlls/win32u/message.c NtUserPostMessage: a null window posts to the thread
-/// (NtUserPostThreadMessage); HWND_BROADCAST (0xffff) posts to every top-level window; a
+/// (NtUserPostThreadMessage); HWND_BROADCAST and HWND_TOPMOST post to every window a broadcast
+/// reaches; a
 /// handle that isn't a window is FALSE with ERROR_INVALID_WINDOW_HANDLE (get_window_thread).
 /// The desktop window takes messages too (it belongs to another thread there; nobody reads
 /// them here).
 fn post_window_message(ctx: &mut Context, hWnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> bool {
-    const HWND_BROADCAST: u32 = 0xffff;
     let hwnd = hWnd.to_raw();
     if hwnd == 0 {
         // The W post: PostMessageA has already mapped a character (no second mapping).
         return post_thread_message(ctx, ctx.thread_id, msg, w, l);
     }
-    if hwnd == HWND_BROADCAST {
-        for h in super::wnd::top_level_windows() {
-            post_message(HWND::from_raw(h), msg, w, l);
+    if is_broadcast(hwnd) {
+        if broadcastable(msg) {
+            let legacy = super::wnd::legacy_host_window();
+            for h in legacy.into_iter().chain(super::wnd::broadcast_windows()) {
+                post_message(HWND::from_raw(h), msg, w, l);
+            }
         }
         return true;
     }
@@ -2425,6 +2480,18 @@ fn post_window_message(ctx: &mut Context, hWnd: HWND, msg: u32, w: WPARAM, l: LP
         return false;
     }
     true
+}
+
+/// HWND_BROADCAST or HWND_TOPMOST, which name the same windows to a post or a send (Wine's
+/// msg.c test_broadcast).
+pub(super) fn is_broadcast(hwnd: u32) -> bool {
+    hwnd == 0xffff || hwnd == 0xffff_ffff
+}
+
+/// Whether `msg` goes out in a broadcast: a system message (below WM_USER) or a registered one
+/// (0xC000 and up), not a window class's own (Wine's msg.c test_broadcast).
+pub(super) fn broadcastable(msg: u32) -> bool {
+    !(0x400..0xc000).contains(&msg)
 }
 
 /// get_main_message's answer when other processes sent messages to this one's windows (not a
@@ -2515,23 +2582,11 @@ fn send_notify_message(
         );
     }
     let hwnd = hWnd.to_raw();
-    // Wine: dlls/win32u/ntuser_private.h is_broadcast (HWND_BROADCAST or HWND_TOPMOST);
-    // dlls/win32u/message.c 4104-4163 is_message_broadcastable / broadcast_message: only a
-    // message below WM_USER or a registered one (>= 0xC000) goes, to each top-level window
-    // (not a WS_CHILD without WS_POPUP); TRUE either way.
-    if hwnd == 0xffff || hwnd == 0xffff_ffff {
-        if msg < 0x400 || msg >= 0xc000 {
-            let tops: Vec<u32> = state()
-                .windows
-                .borrow()
-                .windows
-                .iter()
-                .filter(|(_, wi)| wi.style & 0xc000_0000 != 0x4000_0000)
-                .map(|(&h, _)| h)
-                .collect();
+    if is_broadcast(hwnd) {
+        if broadcastable(msg) {
             // Each one as SendNotifyMessage to it: another thread's queued, nothing waits
             // (Wine: broadcast_message -> send_notify_message per window).
-            for h in tops {
+            for h in super::wnd::broadcast_windows() {
                 notify_one(ctx, h, msg, w, l, wide);
             }
         }

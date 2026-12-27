@@ -559,13 +559,6 @@ fn update_now(ctx: &mut Context, hwnd: u32, flags: u32) {
     }
 }
 
-/// server/window.c find_window_to_repaint: the first visible window needing a WM_PAINT,
-/// searching the top-level windows topmost first and, under one that doesn't need it, its
-/// children; its internal-paint flag is cleared.
-pub fn window_to_repaint() -> Option<u32> {
-    window_to_repaint_in(None)
-}
-
 /// Whether `h` is `ancestor` or a child window under it (server/window.c is_child_window,
 /// following the parents of child windows).
 pub fn is_self_or_descendant(ancestor: u32, h: u32) -> bool {
@@ -583,7 +576,7 @@ pub fn is_self_or_descendant(ancestor: u32, h: u32) -> bool {
     false
 }
 
-/// Whether a visible window needs painting, as window_to_repaint finds it, without taking
+/// Whether a visible window needs painting, as window_to_repaint_in finds it, without taking
 /// its internal paint (GetQueueStatus and MsgWaitForMultipleObjects only look: Wine's wake bit
 /// is the queue's paint count, the internal paint is cleared when WM_PAINT is fetched).
 pub fn has_window_to_repaint() -> bool {
@@ -608,8 +601,10 @@ fn find_repaint(h: u32) -> Option<u32> {
         .find_map(|(c, _)| find_repaint(c))
 }
 
-/// window_to_repaint, and with a parent only a window that is it or one of its descendants
-/// (find_window_to_repaint: otherwise none, a child isn't repainted before its parent).
+/// server/window.c find_window_to_repaint: the first visible window needing a WM_PAINT,
+/// searching the top-level windows topmost first and, under one that doesn't need it, its
+/// children; its internal-paint flag is cleared. With a parent, only a window that is it or one
+/// of its descendants (otherwise none, a child isn't repainted before its parent).
 pub fn window_to_repaint_in(parent: Option<u32>) -> Option<u32> {
     if state().windows.borrow().updates.is_empty() {
         return None;
