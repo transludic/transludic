@@ -35,7 +35,7 @@ pub static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Byte reads and writes the planes took since `take_counts` (THESEUS_DOS_STATS: the cost).
 static READS: AtomicU64 = AtomicU64::new(0);
 static WRITES: AtomicU64 = AtomicU64::new(0);
-static STATE: Mutex<Planar> = Mutex::new(Planar::new());
+static STATE: Mutex<Option<Box<Planar>>> = Mutex::new(None);
 
 /// The planes, the latches and the registers that decide what a CPU access does.
 pub struct Planar {
@@ -77,6 +77,19 @@ impl Planar {
             color_dont_care: 0x0f,
             bit_mask: 0xff,
         }
+    }
+
+    /// Allocate a default `Planar` directly on the heap without placing the 256 KiB plane
+    /// array on the stack or in the binary's initialized `.data` segment.
+    pub fn new_boxed() -> Box<Self> {
+        let boxed = Box::<Self>::new_zeroed();
+        // Safety: every field of `Planar` is a `u8` or array of `u8`, so all-zero bytes are
+        // a valid representation; the three non-zero VGA register defaults are set below.
+        let mut st = unsafe { boxed.assume_init() };
+        st.map_mask = 0x0f;
+        st.color_dont_care = 0x0f;
+        st.bit_mask = 0xff;
+        st
     }
 
     /// A CPU read of plane offset `off`: all four latches load, then read mode 0 returns the
@@ -187,8 +200,9 @@ pub fn overlaps(addr: u32, len: u64) -> bool {
 
 /// Run `f` on the planar state.
 pub fn with<R>(f: impl FnOnce(&mut Planar) -> R) -> R {
-    let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    f(&mut st)
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let st = guard.get_or_insert_with(Planar::new_boxed);
+    f(st)
 }
 
 /// A CPU read of `len` (at most `N`) bytes at `addr` (in the window): byte by byte, as the VGA's 8-bit
@@ -292,4 +306,25 @@ pub fn snapshot(out: &mut Vec<u8>) {
             out.extend_from_slice(p);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boxed_matches_const_defaults() {
+        let a = Planar::new_boxed();
+        assert_eq!(a.map_mask, 0x0f);
+        assert_eq!(a.set_reset, 0);
+        assert_eq!(a.enable_set_reset, 0);
+        assert_eq!(a.color_compare, 0);
+        assert_eq!(a.data_rotate, 0);
+        assert_eq!(a.read_map, 0);
+        assert_eq!(a.mode, 0);
+        assert_eq!(a.color_dont_care, 0x0f);
+        assert_eq!(a.bit_mask, 0xff);
+        assert_eq!(a.latch, [0; 4]);
+        assert!(a.planes.iter().all(|p| p.iter().all(|&b| b == 0)));
+    }
 }

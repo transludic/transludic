@@ -543,3 +543,157 @@ fn a_store_into_a_baked_operand_is_a_site() {
         vec![c(0x1800, 4, 0xffff_ffff, 0x1047_8b67)]
     );
 }
+
+/// Regression: `detect_smc` previously iterated `State::blocks` (`HashMap`) directly when
+/// collecting constant stores for rewritten branches, making SMC variant order and emitted LLVM IR
+/// vary from run to run when multiple writer blocks patch the same instruction bytes.
+#[test]
+fn detect_smc_variants_and_ir_are_deterministic_across_runs() {
+    use std::collections::HashMap;
+
+    // Site 0 at 0x1800: `test eax, eax; jne +6 (0x180e)` with landing pads.
+    // Three distinct writer blocks at 0x1000..0x1200 each write a different displacement into the
+    // same `jne` at 0x1804 (multiple stores hitting the exact same bytes).
+    // Site 1 at 0x1900: `mov al, dl; ret` (`8a c2 c3`) patched by three writer blocks at
+    // 0x1300..0x1500 writing both byte 0 and byte 1 with two overlapping writes to byte 1 so
+    // both variant order and combined-overlay precedence (last writer wins) depend on scan order.
+    let writer_a: &[u8] = &[
+        0xc7, 0x05, 0x04, 0x18, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0xc3,
+    ];
+    let writer_b: &[u8] = &[
+        0xc7, 0x05, 0x04, 0x18, 0x00, 0x00, 0x12, 0x00, 0x00, 0x00, 0xc3,
+    ];
+    let writer_c: &[u8] = &[
+        0xc7, 0x05, 0x04, 0x18, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0xc3,
+    ];
+    let writer_d: &[u8] = &[0xc6, 0x05, 0x01, 0x19, 0x00, 0x00, 0xc1, 0xc3];
+    let writer_e: &[u8] = &[0xc6, 0x05, 0x00, 0x19, 0x00, 0x00, 0x88, 0xc3];
+    let writer_f: &[u8] = &[0xc6, 0x05, 0x01, 0x19, 0x00, 0x00, 0xc3, 0xc3];
+    let branch_blk: &[u8] = &[0x85, 0xc0, 0x0f, 0x85, 0x06, 0x00, 0x00, 0x00];
+    let mov_blk: &[u8] = &[0x8a, 0xc2, 0xc3];
+    let ret1: &[u8] = &[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3];
+    let ret2: &[u8] = &[0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3];
+    let ret3: &[u8] = &[0xb8, 0x03, 0x00, 0x00, 0x00, 0xc3];
+    let ret4: &[u8] = &[0xb8, 0x04, 0x00, 0x00, 0x00, 0xc3];
+    let ret5: &[u8] = &[0xb8, 0x05, 0x00, 0x00, 0x00, 0xc3];
+
+    let build_and_emit = |reverse: bool| {
+        let mut blks: Vec<(u32, &[u8])> = vec![
+            (0x1000, writer_a),
+            (0x1100, writer_b),
+            (0x1200, writer_c),
+            (0x1300, writer_d),
+            (0x1400, writer_e),
+            (0x1500, writer_f),
+            (0x1800, branch_blk),
+            (0x1808, ret1),
+            (0x180e, ret2),
+            (0x1814, ret3),
+            (0x181a, ret4),
+            (0x1820, ret5),
+            (0x1900, mov_blk),
+        ];
+        if reverse {
+            blks.reverse();
+        }
+        let mut s = State {
+            module: Module::Windows(WindowsModule {
+                bits: 32,
+                flat_dos: true,
+                code_memory: 0x1000..0x2000,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        s.mem.reserve("code".into(), 0x1000, 0x1000);
+        for &(addr, bytes) in &blks {
+            s.mem.write_bytes(addr, bytes);
+            let instrs: Vec<Instr> =
+                iced_x86::Decoder::with_ip(32, bytes, addr as u64, iced_x86::DecoderOptions::NONE)
+                    .into_iter()
+                    .map(|iced| Instr {
+                        ip: s.module.local_addr(iced.ip32()),
+                        iced,
+                        hint: None,
+                    })
+                    .collect();
+            s.blocks.insert(
+                addr,
+                Block {
+                    name: None,
+                    ty: BlockType::Instrs(instrs),
+                },
+            );
+        }
+        s.detect_smc();
+        s.add_smc_retarget_edges();
+        // The module of the function at `entry`.
+        let module = |entry: u32| {
+            let part = super::func::partition(&s.blocks, &s.jump_targets, entry, &[]);
+            let f = part.funcs.iter().find(|f| f.entry == entry).unwrap();
+            let cg = super::CodeGen::new(&s, false, true, false);
+            let region = cg
+                .try_ir(f, &part, &s.blocks)
+                .expect("rewritten code must lower to IR");
+            let by_pc = HashMap::from([(region.pc, &region)]);
+            let plan = crate::llvm::Indirect::default();
+            crate::llvm::module_tc_linked(&region, &by_pc, &|pc| Some(format!("tcc_{pc:x}")), &plan)
+                .0
+        };
+        let (ll, mov_ll) = (module(0x1800), module(0x1900));
+        (s.smc_sites, ll, mov_ll)
+    };
+
+    let (first_sites, first_ll, first_mov_ll) = build_and_emit(false);
+    assert_eq!(first_sites.len(), 2);
+    // Site 0: original + 3 disp variants in ascending writer address order.
+    assert_eq!(
+        first_sites[0].variants,
+        vec![
+            vec![0x0f, 0x85, 0x06, 0x00, 0x00, 0x00],
+            vec![0x0f, 0x85, 0x0c, 0x00, 0x00, 0x00],
+            vec![0x0f, 0x85, 0x12, 0x00, 0x00, 0x00],
+            vec![0x0f, 0x85, 0x18, 0x00, 0x00, 0x00],
+        ]
+    );
+    // Site 1: original + 3 individual stores + combined overlay where last writer (0x1500) wins.
+    assert_eq!(
+        first_sites[1].variants,
+        vec![
+            vec![0x8a, 0xc2],
+            vec![0x8a, 0xc1],
+            vec![0x88, 0xc2],
+            vec![0x8a, 0xc3],
+            vec![0x88, 0xc3],
+        ]
+    );
+    // H528: `add_smc_retarget_edges` keeps all 3 rewritten targets inside function 0x1800 so
+    // `smc_versions` emits all 3 variant checks in ascending writer-address order in the LLVM IR.
+    let c_orig = format!(" {}", 0x0006_850fi32);
+    let c_a = format!(" {}", 0x000c_850fi32);
+    let c_b = format!(" {}", 0x0012_850fi32);
+    let c_c = format!(" {}", 0x0018_850fi32);
+    let p_orig = first_ll
+        .find(&c_orig)
+        .unwrap_or_else(|| panic!("missing original variant check {c_orig} in IR:\n{first_ll}"));
+    let p_a = first_ll
+        .find(&c_a)
+        .unwrap_or_else(|| panic!("missing writer_a variant check {c_a} in IR:\n{first_ll}"));
+    let p_b = first_ll
+        .find(&c_b)
+        .unwrap_or_else(|| panic!("missing writer_b variant check {c_b} in IR:\n{first_ll}"));
+    let p_c = first_ll
+        .find(&c_c)
+        .unwrap_or_else(|| panic!("missing writer_c variant check {c_c} in IR:\n{first_ll}"));
+    assert!(
+        p_orig < p_a && p_a < p_b && p_b < p_c,
+        "variant checks must appear in ascending writer order (orig={p_orig}, a={p_a}, b={p_b}, c={p_c}):\n{first_ll}"
+    );
+    // Translate repeatedly with both forward and reversed insertion orders: must match byte-for-byte.
+    for round in 0..8 {
+        let (sites, ll, mov_ll) = build_and_emit(round % 2 == 1);
+        assert_eq!(sites, first_sites, "round {round}: smc_sites differed");
+        assert_eq!(ll, first_ll, "round {round}: LLVM IR text differed");
+        assert_eq!(mov_ll, first_mov_ll, "round {round}: mov IR text differed");
+    }
+}

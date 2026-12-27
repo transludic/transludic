@@ -68,6 +68,63 @@ pub fn descriptor(selector: u16) -> Option<Descriptor> {
     (hooks().descriptor)(selector)
 }
 
+/// Whether `selector` with descriptor access byte `access` is visible at CPL 3 (Intel SDM
+/// vol. 2A LAR/LSL, vol. 2C VERR/VERW): non-conforming descriptors require CPL (3) <= DPL and
+/// RPL <= DPL; conforming code segments (S=1, code, C=1) are visible at any privilege level.
+fn visible_at_ring3(selector: u16, access: u8) -> bool {
+    if access & 0x1c == 0x1c {
+        return true;
+    }
+    let dpl = (access >> 5) & 3;
+    let rpl = (selector & 3) as u8;
+    const CPL: u8 = 3;
+    CPL <= dpl && rpl <= dpl
+}
+
+/// VERR (`write = false`) and VERW (`write = true`) for a flat DOS selector (Intel SDM vol. 2C
+/// VERR/VERW): null/missing and system (S = 0) descriptors fail; non-conforming descriptors
+/// require CPL (3) <= DPL and RPL <= DPL; data segments are readable and writable iff W is set;
+/// code segments are readable iff R is set and never writable.
+pub fn verify_selector(selector: u16, write: bool) -> bool {
+    let Some(desc) = descriptor(selector) else {
+        return false;
+    };
+    let access = (desc.rights >> 8) as u8;
+    if access & 0x10 == 0 || !visible_at_ring3(selector, access) {
+        return false;
+    }
+    let is_code = access & 0x08 != 0;
+    if write {
+        !is_code && access & 0x02 != 0
+    } else {
+        !is_code || access & 0x02 != 0
+    }
+}
+
+/// LAR (`for_lsl = false`) and LSL (`for_lsl = true`) descriptor lookup with Intel SDM vol. 2A
+/// Tables 3-54 and 3-56 type and privilege checks: non-conforming descriptors must satisfy
+/// CPL (3) <= DPL and RPL <= DPL, and system descriptors (S = 0) must have a type valid for
+/// the instruction (TSS/LDT for both; call/task gates for LAR only).
+pub fn accessible_descriptor(selector: u16, for_lsl: bool) -> Option<Descriptor> {
+    let desc = descriptor(selector)?;
+    let access = (desc.rights >> 8) as u8;
+    if !visible_at_ring3(selector, access) {
+        return None;
+    }
+    if access & 0x10 == 0 {
+        let ty = access & 0x0f;
+        let valid = if for_lsl {
+            matches!(ty, 1 | 2 | 3 | 9 | 11)
+        } else {
+            matches!(ty, 1 | 2 | 3 | 4 | 5 | 9 | 11 | 12)
+        };
+        if !valid {
+            return None;
+        }
+    }
+    Some(desc)
+}
+
 /// Base addresses of the descriptor table's selectors (index = selector >> 3): the DOS
 /// extender's LDT, flat selectors at base 0. IR-compiled code reads the table itself
 /// (theseus-jit's Op::SegBase), whatever the features: without `seg-bases` it stays all zero

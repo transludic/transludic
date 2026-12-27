@@ -603,15 +603,16 @@ impl Lx<'_> {
         }
         let expected = self.dead_return(c, sig.pc).map_or(-1, i64::from);
         args.push(format!("i64 {expected}"));
+        let args_s = args.join(", ");
+        self.fn_rec
+            .call_from_args(&format!("t_{:x}_fast", sig.pc), &args_s);
         let _ = writeln!(
             self.body,
-            "  {me}pair = call {{ i32, i32 }} @t_{:x}_fast({})
+            "  {me}pair = call {{ i32, i32 }} @t_{:x}_fast({args_s})
   {me}r = extractvalue {{ i32, i32 }} {me}pair, 0
   {me}value = extractvalue {{ i32, i32 }} {me}pair, 1
   {me}popped = add i32 {me}sp, {}",
-            sig.pc,
-            args.join(", "),
-            sig.pop
+            sig.pc, sig.pop
         );
         for (k, v) in vals.iter_mut().enumerate() {
             if k == 6 {

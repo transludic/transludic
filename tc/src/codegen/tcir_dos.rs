@@ -130,12 +130,14 @@ impl Refused {
         }
     }
 
-    /// The error, if anything was refused.
-    pub fn error(&self) -> Option<String> {
+    /// The error, if anything was refused; `why` explains why refusal stops translation
+    /// (e.g. `"--strict-ir"` for 32-bit modules or `"16-bit real-mode IR requires every function
+    /// to lower"` for real-mode DOS).
+    pub fn error(&self, why: &str) -> Option<String> {
         if self.places.is_empty() && self.whole.is_empty() {
             return None;
         }
-        let mut out = String::from("tc IR: refused functions (strict IR mode):");
+        let mut out = format!("tc IR: refused functions ({why}):");
         for (f, a, what, why) in &self.places {
             out += &format!("\n  {what} at {a:x} in function {f:x}: {why}");
         }

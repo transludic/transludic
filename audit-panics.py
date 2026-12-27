@@ -193,7 +193,8 @@ def main():
     dos = False
     for f in files:
         text = f.read_text(errors="replace")
-        dos = dos or "regs.cs = 0x170;" in text
+        # tc's start for a flat DOS program: CS 0x170, or 0x177 since 0cd93ea07 (ring 3).
+        dos = dos or re.search(r"regs\.cs = 0x17[07];", text) is not None
         for c in re.findall(r"ctx\.(cpuid(?:_sse2|64)?)\(\)", text):
             cpuids[c] += 1
         for a, what in found(GAP_CALL, GAP, text, f, "translation gaps"):
