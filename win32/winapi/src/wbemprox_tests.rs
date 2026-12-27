@@ -265,7 +265,6 @@ fn prey_chain() {
         assert_eq!(ctx.memory.read::<u16>(VAR), 3);
         let ram = ctx.memory.read::<i32>(VAR + 8);
         assert_eq!(ram as u32, adapter_ram(crate::d3d9::VIDMEM_BYTES));
-        // The figure is the machine's.
         assert!(ram >= 0);
         // services.c:58-67: the last Release gives 0.
         assert_eq!(IWbemClassObject::Release(&mut ctx, obj), 0);

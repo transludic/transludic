@@ -1205,6 +1205,8 @@ pub fn glMultiDrawElementsEXT(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: 
 #[cfg(test)]
 mod tests_buffer_pointer;
 #[cfg(test)]
+mod tests_buffer_pointer_freed;
+#[cfg(test)]
 mod tests_buffer_pointer_replaced;
 #[cfg(all(test, feature = "x64"))]
 mod tests_buffer_pointer_x64;
