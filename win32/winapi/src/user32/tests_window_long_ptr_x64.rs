@@ -323,6 +323,25 @@ fn class_longs() {
     });
 }
 
+/// The desktop window: no value of it can be set (ERROR_ACCESS_DENIED), and it has no extra
+/// bytes. Wine 12.0-rc1 as a 64-bit program, probe/winlong_review_x64.c, "desktop".
+#[test]
+fn desktop_window() {
+    in_own_process(concat!(module_path!(), "::desktop_window"), || {
+        let (mut ctx, _, _) = window();
+        let ctx = &mut ctx;
+        let desktop = u64::from(GetDesktopWindow(ctx).to_raw());
+        for i in [GWLP_USERDATA, GWLP_ID, 0, GWLP_HINSTANCE, GWL_STYLE] {
+            let got = with_error(ctx, |c| set(c, SET[0], desktop, i, 1));
+            assert_eq!(got, (0, 5), "set {i}");
+        }
+        let got = with_error(ctx, |c| get(c, GET[0], desktop, 0));
+        assert_eq!(got, (0, ERROR_INVALID_INDEX));
+        assert_eq!(get(ctx, GET[0], desktop, GWL_STYLE), 0x9600_0000);
+        assert_eq!(get(ctx, GET[0], desktop, GWLP_USERDATA), 0);
+    });
+}
+
 #[test]
 fn no_such_window() {
     in_own_process(concat!(module_path!(), "::no_such_window"), || {

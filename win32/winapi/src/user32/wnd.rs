@@ -1990,12 +1990,30 @@ fn set_id_high(hwnd: HWND, high: u32) {
     }
 }
 
+/// The desktop window's Get/SetWindowLongPtr, as recorded of Wine 12.0-rc1: nothing of it can
+/// be set, it has no extra bytes, and its values are 0 but for the style (WS_POPUP, WS_VISIBLE,
+/// WS_CLIPSIBLINGS, WS_CLIPCHILDREN).
+fn desktop_long_ptr(index: i32, set: bool) -> u64 {
+    if set {
+        crate::kernel32::set_last_error(5); // ERROR_ACCESS_DENIED
+        return 0;
+    }
+    if index >= 0 {
+        crate::kernel32::set_last_error(ERROR_INVALID_INDEX);
+        return 0;
+    }
+    if index == GWL_STYLE { 0x9600_0000 } else { 0 }
+}
+
 /// GetWindowLongPtr, or SetWindowLongPtr of `new`: the value before the call.
 fn window_long_ptr(hwnd: HWND, index: i32, new: Option<u64>, wide: bool) -> u64 {
+    if hwnd.to_raw() == super::DESKTOP_HWND {
+        return desktop_long_ptr(index, new.is_some());
+    }
     // A NULL procedure isn't stored: the window keeps the one it has, which is returned
     // (Wine's user32 tests win.c test_SetWindowLong, with the class's procedure).
     let new = new.filter(|&v| !(index == GWL_WNDPROC && v == 0));
-    if !is_window(hwnd.to_raw()) && hwnd.to_raw() != super::DESKTOP_HWND {
+    if !is_window(hwnd.to_raw()) {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return 0;
     }
