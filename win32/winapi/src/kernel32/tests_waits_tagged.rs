@@ -238,17 +238,17 @@ fn pseudo_handles() {
 }
 
 /// sync.c 1420-1438 and 1562-1574: STD_INPUT_HANDLE, STD_OUTPUT_HANDLE and STD_ERROR_HANDLE
-/// stand for the standard handles in kernel32's waits (signalled or not) and are no handles to
-/// ntdll.
+/// stand for the standard handles in kernel32's waits and are no handles to ntdll. Wine's test
+/// takes them signalled or not; here they are signalled.
 #[test]
 fn standard_handles() {
     in_own_process(concat!(module_path!(), "::standard_handles"), || {
         let mut ctx = process();
         for h in STD {
             let (r, error) = single(&mut ctx, h);
-            assert!(r == 0 || r == WAIT_TIMEOUT, "{h:x}: {r:x} {error}");
+            assert_eq!(r, 0, "{h:x}: {error}");
             let (r, error) = multiple(&mut ctx, &[h], false);
-            assert!(r == 0 || r == WAIT_TIMEOUT, "{h:x}: {r:x} {error}");
+            assert_eq!(r, 0, "{h:x}: {error}");
             assert_eq!(nt_single(&mut ctx, h), STATUS_INVALID_HANDLE, "{h:x}");
             for wait_type in [WAIT_ANY, WAIT_ALL] {
                 let status = nt_multiple(&mut ctx, &[h], wait_type);

@@ -102,13 +102,15 @@ impl Filter {
     }
 
     /// Whether the mask looks at messages of kind `bits` (Microsoft's PeekMessage page): input of
-    /// any kind for any input bit; posted messages and a pending WM_QUIT for QS_POSTMESSAGE or
-    /// QS_HOTKEY. The host's focus changes are sent messages: no mask holds them.
+    /// any kind for any input bit; posted messages and a pending WM_QUIT for QS_POSTMESSAGE, and
+    /// for QS_HOTKEY alone only WM_HOTKEY (`takes_posted`); QS_ALLPOSTMESSAGE alone takes
+    /// nothing (recorded: testdata/user32_clip_release.wine.txt). The host's focus changes are
+    /// sent messages: no mask holds them.
     fn looks_at(&self, bits: u32) -> bool {
         let asks = if bits & QS_INPUT != 0 {
             QS_INPUT
         } else if bits & QS_POSTED != 0 {
-            QS_POSTMESSAGE | QS_HOTKEY | QS_ALLPOSTMESSAGE
+            QS_POSTMESSAGE
         } else if bits & QS_SENDMESSAGE != 0 {
             return true;
         } else {
@@ -117,10 +119,18 @@ impl Filter {
         self.qs == 0 || self.qs & asks != 0
     }
 
+    /// Whether the mask takes the posted message numbered `message`.
+    fn takes_posted(&self, message: u32) -> bool {
+        self.looks_at(QS_POSTED) || (self.qs & QS_HOTKEY != 0 && message == WM_HOTKEY)
+    }
+
     fn takes(&self, windows: &super::Windows, queued: &Queued) -> bool {
-        self.looks_at(queued.bits)
-            && self.in_range(queued.msg.message)
-            && self.for_window(windows, queued.msg.hwnd)
+        let kind = if queued.bits & QS_POSTED != 0 {
+            self.takes_posted(queued.msg.message)
+        } else {
+            self.looks_at(queued.bits)
+        };
+        kind && self.in_range(queued.msg.message) && self.for_window(windows, queued.msg.hwnd)
     }
 }
 
@@ -177,6 +187,7 @@ pub(crate) const QS_TIMER: u32 = 0x0010;
 pub(crate) const QS_PAINT: u32 = 0x0020;
 pub(crate) const QS_SENDMESSAGE: u32 = 0x0040;
 pub(crate) const QS_HOTKEY: u32 = 0x0080;
+const WM_HOTKEY: u32 = 0x0312;
 pub(crate) const QS_ALLPOSTMESSAGE: u32 = 0x0100;
 pub(crate) const QS_RAWINPUT: u32 = 0x0400;
 pub(crate) const QS_TOUCH: u32 = 0x0800;
@@ -944,14 +955,18 @@ impl State {
             }
             host::Message::MouseMotion(..) | host::Message::MouseMove(..) => {
                 self.input.mouse.own_cursor = None;
+                self.input.mouse.path_end = None;
             }
             _ => {}
         }
         // Pointer-lock input, relative to the cursor user32 tracks.
         let win_size = super::window::host_window_size_in(self).unwrap_or((640, 480));
         let origin = super::window::canvas_origin_in(self);
-        // (The host pointer's place, so a button moves nothing; held again below.)
-        let pointer = self.input.mouse.pointer();
+        let at_cursor = matches!(
+            &msg,
+            host::Message::MouseDown(m) | host::Message::MouseUp(m) if m.x == host::AT_CURSOR
+        );
+        let cursor = (self.input.mouse.x, self.input.mouse.y);
         let relative = matches!(msg, host::Message::MouseMotion(..));
         let mut msg = {
             use host::Message::*;
@@ -973,13 +988,13 @@ impl State {
                     MouseMove(to)
                 }
                 MouseDown(m) if m.x == host::AT_CURSOR => MouseDown(host::MouseMessage {
-                    x: pointer.0 as u32,
-                    y: pointer.1 as u32,
+                    x: cursor.0 as u32,
+                    y: cursor.1 as u32,
                     ..m
                 }),
                 MouseUp(m) if m.x == host::AT_CURSOR => MouseUp(host::MouseMessage {
-                    x: pointer.0 as u32,
-                    y: pointer.1 as u32,
+                    x: cursor.0 as u32,
+                    y: cursor.1 as u32,
                     ..m
                 }),
                 msg => msg,
@@ -1005,7 +1020,11 @@ impl State {
             host::Message::MouseDown(mouse)
             | host::Message::MouseUp(mouse)
             | host::Message::MouseMove(mouse) => {
-                self.input.on_mouse(mouse, origin);
+                if at_cursor {
+                    self.input.on_button_at_cursor(mouse, origin);
+                } else {
+                    self.input.on_mouse(mouse, origin);
+                }
                 if relative {
                     // The next motion goes from where the clip holds the cursor.
                     self.input.mouse.host_ahead = (0, 0);
@@ -1142,10 +1161,17 @@ impl State {
                 .filter(|&s| s > 0)
                 .unwrap_or(1)
         });
-        // (The moves below are the program's cursor's, each from where the last one ended.)
+        // (The moves below are the program's cursor's, each from where the last one ended: a
+        // clip holds the cursor, not the positions the program was told.)
+        let (x0, y0) = self
+            .input
+            .mouse
+            .path_end
+            .unwrap_or((self.input.mouse.x, self.input.mouse.y));
+        self.input.mouse.x = x0;
+        self.input.mouse.y = y0;
         self.input.mouse.host_ahead = (0, 0);
         // (Saturating: SetCursorPos takes any i32.)
-        let (x0, y0) = (self.input.mouse.x, self.input.mouse.y);
         let mut path = Vec::new();
         let (fx, fy) = match self.input.mouse.own_cursor {
             Some(at) if !home => at,
@@ -1200,6 +1226,9 @@ impl State {
                 time: 0,
                 pt,
             });
+        }
+        if let Some(&end) = path.last() {
+            self.input.mouse.path_end = Some(end);
         }
         let origin = super::window::canvas_origin_in(self);
         self.input.mouse.hold(origin);
@@ -1538,12 +1567,15 @@ fn peek_message_w(
         super::sent::process(ctx);
         // (Only posted messages are here: a mask without them sees nothing.)
         let mask = Filter { qs, ..Filter::ALL };
-        let msg = if mask.looks_at(QS_POSTED) {
-            peek_thread_message_with_seq(ctx.thread_id, hWnd, wMsgFilterMin, wMsgFilterMax, remove)
-                .ok()
-        } else {
-            None
-        };
+        let msg = peek_thread_message_with_seq(
+            ctx.thread_id,
+            &mask,
+            hWnd,
+            wMsgFilterMin,
+            wMsgFilterMax,
+            remove,
+        )
+        .ok();
         if msg.is_none() {
             crate::gil::yield_now();
         }
@@ -2053,7 +2085,8 @@ fn read_thread_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> Opt
         // Messages other threads sent this one run first, and a send ends the wait (sent.rs,
         // issue 2213; Wine: peek_message's sent messages, then the wait for QS_SENDMESSAGE too).
         super::sent::process(ctx);
-        let seq = match peek_thread_message_with_seq(thread_id, hWnd, min, max, true) {
+        let seq = match peek_thread_message_with_seq(thread_id, &Filter::ALL, hWnd, min, max, true)
+        {
             Ok(msg) => return Some(msg),
             Err(seq) => seq,
         };
@@ -2153,19 +2186,20 @@ fn thread_msg_matches(hWnd: HWND, min: u32, max: u32, msg: &MSG) -> bool {
             && super::paint::is_self_or_descendant(hWnd.to_raw(), msg.hwnd.to_raw()))
 }
 
-/// A message posted to `thread_id` matching `hWnd` and `(min, max)`, taken if `remove`;
+/// A message posted to `thread_id` matching `mask`, `hWnd` and `(min, max)`, taken if `remove`;
 /// returns `Err(seq)` (the sequence counter observed under the lock) if none matched.
 fn peek_thread_message_with_seq(
     thread_id: u32,
+    mask: &Filter,
     hWnd: HWND,
     min: u32,
     max: u32,
     remove: bool,
 ) -> Result<MSG, u32> {
     let mut queue = thread_messages();
-    let found = queue
-        .iter()
-        .position(|(id, m)| *id == thread_id && thread_msg_matches(hWnd, min, max, m));
+    let found = queue.iter().position(|(id, m)| {
+        *id == thread_id && mask.takes_posted(m.message) && thread_msg_matches(hWnd, min, max, m)
+    });
     if let Some(i) = found {
         let msg = if remove {
             queue.remove(i).1
@@ -2178,7 +2212,9 @@ fn peek_thread_message_with_seq(
     }
     // Wine: server/queue.c get_message: the quit message only once no posted message is
     // waiting, whatever the range (get_quit_message doesn't check it).
-    if let Some(quit) = take_thread_quit(&queue, thread_id, remove) {
+    if mask.looks_at(QS_POSTED)
+        && let Some(quit) = take_thread_quit(&queue, thread_id, remove)
+    {
         return Ok(quit);
     }
     Err(THREAD_MSG_SEQ.load(std::sync::atomic::Ordering::Acquire))

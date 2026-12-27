@@ -87,6 +87,10 @@ pub struct Mouse {
     /// Where the program's own cursor is, as far as MouseTo knows: set by MouseTo, forgotten
     /// on other motion (see MessageQueue::cursor_to).
     pub own_cursor: Option<(i32, i32)>,
+    /// Where the last WM_MOUSEMOVE of a MouseTo path for such a cursor was, while no other move
+    /// has followed: the next path starts there, since the program counts from it. It may lie
+    /// past a clip, which holds `x` and `y`.
+    pub path_end: Option<(i32, i32)>,
     /// The program has a DirectInput mouse acquired (dinput Acquire/Unacquire): it may draw its
     /// cursor from the relative motion GetDeviceState reports (Hitman: Blood Money).
     pub dinput: bool,
@@ -126,6 +130,7 @@ impl Default for Mouse {
             show_count: 0,
             warped: false,
             own_cursor: None,
+            path_end: None,
             dinput: false,
             segments: Default::default(),
             reported: [0; MOUSE_BUTTONS],
@@ -325,6 +330,7 @@ impl Mouse {
         self.host_ahead = (0, 0);
         self.have_position = true;
         self.warped = true;
+        self.path_end = None;
     }
 }
 
@@ -868,6 +874,13 @@ impl Input {
     /// `origin`: window.rs canvas_origin_in, for the clip rect (MouseState::hold).
     pub fn on_mouse(&mut self, mouse: &host::MouseMessage, origin: (i32, i32)) {
         self.move_to(mouse.x as i32, mouse.y as i32);
+        self.mouse.hold(origin);
+        self.set_buttons(mouse.buttons, mouse.time);
+    }
+
+    /// A button without a position of its own: it is where the cursor is, and moves nothing,
+    /// neither the cursor nor the host pointer's place past a clip.
+    pub fn on_button_at_cursor(&mut self, mouse: &host::MouseMessage, origin: (i32, i32)) {
         self.mouse.hold(origin);
         self.set_buttons(mouse.buttons, mouse.time);
     }

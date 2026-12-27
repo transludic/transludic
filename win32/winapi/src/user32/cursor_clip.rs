@@ -57,6 +57,7 @@ pub(crate) fn hold_canvas(origin: (i32, i32), x: i32, y: i32) -> (i32, i32) {
     (sx.saturating_sub(ox), sy.saturating_sub(oy))
 }
 
+/// Ends the clip: another program takes the foreground (activate.rs), or the display mode changes.
 /// A display mode change resets the clip rect (Wine: server/window.c: the desktop window's
 /// resize calls set_clip_rectangle(NULL, SET_CURSOR_NOCLIP, reset); dlls/user32/tests/monitor.c
 /// "Resolution change resets clip rect").
@@ -101,6 +102,11 @@ pub fn ClipCursor(ctx: &mut Context, lpRect: Ptr<RECT>) -> bool {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = new;
     // The cursor comes inside at once (input.c 6401-6404).
     if new.is_some() {
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "ClipCursor: without pointer lock the host's visible pointer isn't confined, only the cursor the program sees"
+        );
         let mut st = lock();
         let origin = super::window::canvas_origin_in(&st);
         st.input.mouse.hold(origin);

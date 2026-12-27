@@ -3177,7 +3177,8 @@ fn send_message_timeout_kind(
     };
     if super::message::is_broadcast(hWnd.to_raw()) {
         // Each window a broadcast reaches, in turn and with the whole timeout; nonzero however
-        // each answers (Microsoft's SendMessageTimeout page), lpdwResult left alone.
+        // each answers (Microsoft's SendMessageTimeout page), and 1 is stored at lpdwResult
+        // (recorded: testdata/user32_clip_release.wine.txt).
         if super::message::broadcastable(msg) {
             for h in broadcast_windows() {
                 // (One sent to before may have destroyed it.)
@@ -3187,6 +3188,9 @@ fn send_message_timeout_kind(
                     });
                 }
             }
+        }
+        if result != 0 {
+            ctx.memory.write::<u32>(result, 1);
         }
         return 1;
     }

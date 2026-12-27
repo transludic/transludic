@@ -579,6 +579,8 @@ fn lose_foreground(ctx: &mut Context, was: u32, generation: u64) {
     );
     let thread = ctx.thread_id;
     lock().windows.foreground = Some(OTHER_APP_THREAD);
+    // The clip ends with the foreground (recorded: testdata/user32_clip_release.wine.txt).
+    super::cursor_clip::reset_clip_cursor();
     if recorded_active(thread).is_some_and(|w| w != 0) {
         set_active_window(ctx, 0, false, true, OTHER_APP_THREAD, false);
         return;
