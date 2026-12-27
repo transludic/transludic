@@ -331,7 +331,12 @@ mod export_kinds_tests {
                         dirs.push(p);
                         continue;
                     }
-                    if p.extension().is_none_or(|x| x != "rs") {
+                    // Not a unit-test file's sample functions: build_scan.rs leaves them out too.
+                    let test_file = |p: &Path| {
+                        p.file_stem()
+                            .is_some_and(|n| n.to_string_lossy().ends_with("_tests"))
+                    };
+                    if p.extension().is_none_or(|x| x != "rs") || test_file(&p) {
                         continue;
                     }
                     let rel = p.strip_prefix(src).unwrap();
