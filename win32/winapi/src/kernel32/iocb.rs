@@ -174,21 +174,33 @@ mod tests {
         init_state, mappings,
     };
     use crate::test_util::{CALLBACK_3, ON_CALLBACK, context, in_own_process};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
 
     /// (thread id, error, bytes, OVERLAPPED) of each callback run, and the semaphore each run
     /// releases (as the Wine test's iocp_callback does).
     static SEEN: Mutex<Vec<(u32, [u32; 3])>> = Mutex::new(Vec::new());
     static SEM: Mutex<u32> = Mutex::new(0);
+    /// The callbacks that run now, the most that ever ran at once, and whether they stay.
+    static RUNNING: AtomicU32 = AtomicU32::new(0);
+    static MOST: AtomicU32 = AtomicU32::new(0);
+    static STAY: AtomicBool = AtomicBool::new(false);
 
     /// The pool thread's test callbacks (ON_CALLBACK is per thread) record what they got.
     pub(super) fn install_callback_hook() {
         ON_CALLBACK.with(|c| {
             *c.borrow_mut() = Some(Box::new(|ctx: &mut Context, _addr, a| {
+                let running = RUNNING.fetch_add(1, Ordering::SeqCst) + 1;
+                MOST.fetch_max(running, Ordering::SeqCst);
+                while STAY.load(Ordering::SeqCst) {
+                    crate::gil::blocking(|| std::thread::sleep(Duration::from_millis(1)));
+                }
                 SEEN.lock()
                     .unwrap()
                     .push((ctx.thread_id, [a[0], a[1], a[2]]));
                 let sem = *SEM.lock().unwrap();
                 ReleaseSemaphore(ctx, HANDLE::from_raw(sem), 1, crate::Ptr::new(0));
+                RUNNING.fetch_sub(1, Ordering::SeqCst);
             }))
         });
     }
@@ -260,9 +272,12 @@ mod tests {
                 assert_ne!(seen[0].0, ctx.thread_id, "callback on the I/O's own thread");
                 assert_eq!(seen[0].1, [0, 4, OV]);
 
-                // A burst of completions: every callback runs, on at most POOL_THREADS pool
-                // threads, none of them the I/O's (coordinator: no unbounded threads).
+                // A burst of completions: every callback runs, at most POOL_THREADS of them at
+                // once, none on the I/O's thread (coordinator: no unbounded threads). A pool thread
+                // that finds no work ends and a later completion starts another, so there may be
+                // more than POOL_THREADS different ones in all.
                 const BURST: u32 = 12;
+                STAY.store(true, Ordering::SeqCst);
                 for _ in 0..BURST {
                     let ok = WriteFile(
                         &mut ctx,
@@ -275,15 +290,24 @@ mod tests {
                     assert_ne!(ok, 0);
                     assert!(POOL.lock().unwrap().threads <= POOL_THREADS);
                 }
+                let end = Instant::now() + Duration::from_secs(30);
+                loop {
+                    let running = RUNNING.load(Ordering::SeqCst);
+                    let queued = POOL.lock().unwrap().queue.len() as u32;
+                    if (running, queued) == (POOL_THREADS, BURST - POOL_THREADS) {
+                        break;
+                    }
+                    assert!(Instant::now() < end, "{running} run, {queued} wait");
+                    crate::gil::blocking(|| std::thread::sleep(Duration::from_millis(1)));
+                }
+                STAY.store(false, Ordering::SeqCst);
                 for _ in 0..BURST {
                     assert_eq!(WaitForSingleObject(&mut ctx, sem, u32::MAX), 0);
                 }
                 let seen = SEEN.lock().unwrap().clone();
                 assert_eq!(seen.len() as u32, 1 + BURST, "{seen:x?}");
-                let threads: std::collections::BTreeSet<u32> =
-                    seen.iter().skip(1).map(|s| s.0).collect();
-                assert!(threads.len() as u32 <= POOL_THREADS, "{threads:?}");
-                assert!(!threads.contains(&ctx.thread_id));
+                assert_eq!(MOST.load(Ordering::SeqCst), POOL_THREADS);
+                assert!(seen.iter().all(|s| s.0 != ctx.thread_id), "{seen:x?}");
 
                 set_last_error(0xdead_beef);
                 assert!(!BindIoCompletionCallback(&mut ctx, h, CALLBACK_3, 0));
