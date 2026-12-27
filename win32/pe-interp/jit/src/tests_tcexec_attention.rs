@@ -1505,3 +1505,81 @@ fn h448_generated_cross_form_cycle_and_lower_guest_stack_recursion() {
         assert!(!ctx.unwinding);
     }
 }
+
+/// 3523: two functions that jump to each other through pointers, without a return, 200,000 times.
+/// Each jump whose target is known only at run time runs its target beneath the jumper's frame
+/// (`tcir_jump`), so the host stack has to be bounded: at 1e092d3a6 this chain needed about 80 MB
+/// and aborted. The test looks at the depth reached as well as at the values.
+#[test]
+fn long_chain_of_pointer_jumps_keeps_the_host_stack_bounded() {
+    use std::sync::atomic::AtomicUsize;
+
+    const PAIRS: u32 = 200_000;
+    let _serial = crate::tests_exec::serial();
+    let ping = b(|a| {
+        let mut done = a.create_label();
+        a.test(ecx, ecx)?;
+        a.jz(done)?;
+        a.dec(ecx)?;
+        a.add(eax, 1)?;
+        a.jmp(dword_ptr(ebx + 4))?;
+        a.set_label(&mut done)?;
+        a.ret()
+    });
+    let pong = b(|a| {
+        a.add(eax, 2)?;
+        a.jmp(dword_ptr(ebx))
+    });
+    let Some(mut l) = link_native("pointer_jump_chain", vec![ping, pong], Default::default())
+    else {
+        return;
+    };
+    assert!(l.text.iter().all(|t| t.contains("@tcir_jump(")));
+
+    static BODY: AtomicUsize = AtomicUsize::new(0);
+    static LOWEST: AtomicUsize = AtomicUsize::new(usize::MAX);
+    BODY.store(l.m.fns[0] as *const () as usize, Ordering::Release);
+    LOWEST.store(usize::MAX, Ordering::Relaxed);
+    fn ping_at(ctx: &mut Context, entry: u32) -> u32 {
+        LOWEST.fetch_min(runtime::host_sp(), Ordering::Relaxed);
+        let f: runtime::tcir::TFn = unsafe { std::mem::transmute(BODY.load(Ordering::Acquire)) };
+        runtime::tcir::enter(ctx, entry, CODE, f)
+    }
+    fn pong_at(ctx: &mut Context, _: u32) -> u32 {
+        ctx.cpu.regs.eax += 2;
+        let to = ctx.memory.read::<u32>(ctx.cpu.regs.ebx);
+        let word = unsafe { runtime::tcir::tcir_jump((&raw mut ctx.cpu) as *mut u8, to) };
+        let (kind, pc) = unpack(word);
+        if kind == runtime::exit_kind::EXIT_JUMP {
+            ctx.unwinding = true;
+        }
+        pc
+    }
+    static FUNCS: &[(u32, runtime::FuncFn)] = &[(CODE, ping_at), (at(1), pong_at)];
+    l.ctx.funcs = runtime::CodeMap::made(FUNCS);
+    init(&mut l.ctx, 0);
+    let regs = &mut l.ctx.cpu.regs;
+    (regs.eax, regs.ebx, regs.ecx, regs.esp) = (0, DATA, PAIRS, STACK);
+    l.ctx.memory.write::<u32>(DATA, CODE);
+    l.ctx.memory.write::<u32>(DATA + 4, at(1));
+    l.ctx.memory.write::<u32>(STACK, DONE);
+    let top = runtime::host_sp();
+    l.ctx.host_stack_floor = (top - 256 * 1024) as u64;
+    let (mut pc, mut rounds) = (CODE, 0);
+    while pc != DONE {
+        l.ctx.unwinding = false;
+        pc = FUNCS
+            .iter()
+            .find(|f| f.0 == pc)
+            .expect("a function's start")
+            .1(&mut l.ctx, pc);
+        rounds += 1;
+        assert!(rounds <= PAIRS, "no progress");
+    }
+    assert_eq!((l.ctx.cpu.regs.eax, l.ctx.cpu.regs.ecx), (3 * PAIRS, 0));
+    let used = top - LOWEST.load(Ordering::Relaxed);
+    assert!(
+        rounds > 1 && used < 320 * 1024,
+        "{rounds} rounds, {used} bytes"
+    );
+}
