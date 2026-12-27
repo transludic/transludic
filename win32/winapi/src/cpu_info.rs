@@ -11,7 +11,7 @@ use runtime::Context;
 pub const TSC_MHZ: u32 = 1000;
 
 #[cfg(test)]
-#[path = "tests_tsc_rate.rs"]
+#[path = "kernel32/tests_tsc_rate.rs"]
 mod tests_tsc_rate;
 
 /// What cpuid says the program runs on.
