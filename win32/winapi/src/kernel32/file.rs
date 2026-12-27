@@ -2683,8 +2683,24 @@ pub fn FindFirstFileA(
     lpFileName: Ptr<u8>,
     lpFindFileData: Ptr<WIN32_FIND_DATAA>,
 ) -> crate::HANDLE {
+    find_first_a(ctx, lpFileName, lpFindFileData, false)
+}
+
+/// FindFirstFileA, and FindFirstFileExA at `basic` FindExInfoBasic (find_first_w has the W
+/// pair): no entry of that search has a cAlternateFileName.
+pub(super) fn find_first_a(
+    ctx: &mut Context,
+    lpFileName: Ptr<u8>,
+    lpFindFileData: Ptr<WIN32_FIND_DATAA>,
+    basic: bool,
+) -> crate::HANDLE {
     let pattern = ctx.memory.read_str(lpFileName.addr);
-    let entries = find_entries(&pattern);
+    let mut entries = find_entries(&pattern);
+    if basic {
+        for e in &mut entries {
+            e.alt.clear();
+        }
+    }
     log::debug!("FindFirstFile({pattern:?}): {} entries", entries.len());
     let Some(first) = entries.first() else {
         return crate::HANDLE::invalid();

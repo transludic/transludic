@@ -220,6 +220,18 @@ pub fn GetUserDefaultLangID(_ctx: &mut Context) -> u16 {
     LCID_EN_US as u16
 }
 
+/// The UI language is the one GetUserDefaultLangID names (Microsoft's
+/// "GetUserDefaultUILanguage function (winnls.h)": a LANGID).
+#[win32_derive::dllexport]
+pub fn GetSystemDefaultUILanguage(ctx: &mut Context) -> u16 {
+    GetSystemDefaultLangID(ctx)
+}
+
+#[win32_derive::dllexport]
+pub fn GetUserDefaultUILanguage(ctx: &mut Context) -> u16 {
+    GetUserDefaultLangID(ctx)
+}
+
 // ---- heap extras
 
 #[win32_derive::dllexport]

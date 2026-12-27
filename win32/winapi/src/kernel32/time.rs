@@ -130,6 +130,173 @@ pub fn shift_filetime(ft: u64, minutes: i32) -> u64 {
     ft.wrapping_add_signed(minutes as i64 * 600_000_000)
 }
 
+/// The parts of a TIME_ZONE_INFORMATION that say what time it is there (winnt.h: Bias +0,
+/// StandardDate +68, StandardBias +84, DaylightDate +152, DaylightBias +168, 172 bytes; a bias
+/// is minutes, UTC = local time + bias).
+struct TimeZone {
+    bias: i64,
+    standard_date: [u16; 8],
+    standard_bias: i64,
+    daylight_date: [u16; 8],
+    daylight_bias: i64,
+}
+
+/// FILETIME units in a minute and in a day.
+const FT_MINUTE: i64 = 600_000_000;
+const FT_DAY: i64 = 24 * 60 * FT_MINUTE;
+/// Days from 1601-01-01 to 1970-01-01.
+const DAYS_1601_TO_1970: i64 = 134_774;
+
+impl TimeZone {
+    /// The zone at `at`, or None for a pointer that isn't readable.
+    fn read(ctx: &Context, at: u32) -> Option<Self> {
+        let info = crate::guest::bytes(&ctx.memory, at, 172)?;
+        let long = |at: usize| {
+            let b = info.get(at..at + 4).and_then(|b| b.try_into().ok());
+            i64::from(i32::from_le_bytes(b.unwrap_or_default()))
+        };
+        let date = |at: usize| {
+            std::array::from_fn(|i| {
+                let b = info.get(at + 2 * i..at + 2 * i + 2);
+                u16::from_le_bytes(b.and_then(|b| b.try_into().ok()).unwrap_or_default())
+            })
+        };
+        Some(TimeZone {
+            bias: long(0),
+            standard_date: date(68),
+            standard_bias: long(84),
+            daylight_date: date(152),
+            daylight_bias: long(168),
+        })
+    }
+
+    /// The bias in force at `utc` (a FILETIME), or None for a change date that names none.
+    fn bias_at(&self, utc: i64) -> Option<i64> {
+        // wMonth 0: no change date. Without both there is no daylight time, and the standard
+        // and daylight biases aren't used (Microsoft's "TIME_ZONE_INFORMATION structure").
+        if self.standard_date[1] == 0 || self.daylight_date[1] == 0 {
+            return Some(self.bias);
+        }
+        let standard = self.bias + self.standard_bias;
+        let daylight = self.bias + self.daylight_bias;
+        // The changes are those of the year of the local standard time.
+        let local = utc.saturating_sub(standard * FT_MINUTE);
+        let (year, ..) = civil_from_days(local.div_euclid(FT_DAY) - DAYS_1601_TO_1970);
+        // Each date is in the local time in force before its change.
+        let to_daylight = change_in(self.daylight_date, year)?.map(|t| t + standard * FT_MINUTE);
+        let to_standard = change_in(self.standard_date, year)?.map(|t| t + daylight * FT_MINUTE);
+        let summer = match (to_daylight, to_standard) {
+            (Some(start), Some(end)) if start < end => (start..end).contains(&utc),
+            // The southern hemisphere: daylight time spans the new year.
+            (Some(start), Some(end)) => utc >= start || utc < end,
+            _ => false,
+        };
+        Some(if summer { daylight } else { standard })
+    }
+}
+
+/// The local time (as a FILETIME) a TIME_ZONE_INFORMATION's change date names in `year`:
+/// with wYear 0, the wDay'th (5: the last) wDayOfWeek of wMonth at the time given; else that
+/// one date, so no change in another year. None for a date that names none.
+fn change_in(date: [u16; 8], year: i64) -> Option<Option<i64>> {
+    let [y, month, weekday, week, hour, minute, second, ms] = date;
+    if y != 0 {
+        let at = checked_filetime(date)?;
+        return Some((i64::from(y) == year).then_some(at as i64));
+    }
+    if !(1..=12).contains(&month) || !(1..=5).contains(&week) || weekday > 6 {
+        return None;
+    }
+    let m = i64::from(month);
+    let first = days_from_civil(year, m, 1);
+    let next = days_from_civil(year + m / 12, m % 12 + 1, 1);
+    // (1970-01-01 was a Thursday, 4 with Sunday 0.)
+    let first_weekday = (first + 4).rem_euclid(7);
+    let mut day = 1 + (i64::from(weekday) - first_weekday).rem_euclid(7) + 7 * i64::from(week - 1);
+    if day > next - first {
+        day -= 7;
+    }
+    let year = u16::try_from(year).ok()?;
+    let at = checked_filetime([year, month, 0, day as u16, hour, minute, second, ms])?;
+    Some(Some(at as i64))
+}
+
+/// The SYSTEMTIME fields of a FILETIME, or None before 1601 or after its last year.
+fn system_time_fields(ft: i64) -> Option<[u16; 8]> {
+    if ft < 0 {
+        return None;
+    }
+    let days = ft / FT_DAY - DAYS_1601_TO_1970;
+    let (y, m, d) = civil_from_days(days);
+    if y > 30827 {
+        return None;
+    }
+    let ms = ft % FT_DAY / 10_000;
+    Some(
+        [
+            y,
+            m,
+            (days + 4).rem_euclid(7),
+            d,
+            ms / 3_600_000,
+            ms / 60_000 % 60,
+            ms / 1000 % 60,
+            ms % 1000,
+        ]
+        .map(|v| v as u16),
+    )
+}
+
+/// SystemTimeToTzSpecificLocalTime (Microsoft's page of that name): the local time in a zone
+/// for a UTC SYSTEMTIME. NULL for the zone is the current one, which here is the host's
+/// offset of now, as GetTimeZoneInformation gives it. The errors are probe/k32ex.c's; the
+/// values around the changes, Wine's kernel32 tests time.c.
+#[win32_derive::dllexport]
+pub fn SystemTimeToTzSpecificLocalTime(
+    ctx: &mut Context,
+    lpTimeZoneInformation: u32,
+    lpUniversalTime: u32,
+    lpLocalTime: u32,
+) -> bool {
+    let invalid = || {
+        super::set_last_error(87); // ERROR_INVALID_PARAMETER
+        false
+    };
+    if lpUniversalTime == 0 || lpLocalTime == 0 {
+        return invalid();
+    }
+    let Some(utc) = checked_filetime(read_system_time(ctx, lpUniversalTime)) else {
+        return invalid();
+    };
+    let utc = utc as i64;
+    let bias = if lpTimeZoneInformation == 0 {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "SystemTimeToTzSpecificLocalTime(NULL zone): the current zone has no daylight saving rules here, so a date of another season gets today's offset"
+        );
+        -i64::from(host::wall_clock().1)
+    } else {
+        let Some(zone) = TimeZone::read(ctx, lpTimeZoneInformation) else {
+            crate::guest::bad_pointer("SystemTimeToTzSpecificLocalTime", lpTimeZoneInformation);
+            return false;
+        };
+        let Some(bias) = zone.bias_at(utc) else {
+            return invalid();
+        };
+        bias
+    };
+    let Some(local) = system_time_fields(utc.saturating_sub(bias.saturating_mul(FT_MINUTE))) else {
+        return invalid();
+    };
+    let bytes: Vec<u8> = local.iter().flat_map(|v| v.to_le_bytes()).collect();
+    if !crate::guest::write_bytes(&mut ctx.memory, lpLocalTime, &bytes) {
+        crate::guest::bad_pointer("SystemTimeToTzSpecificLocalTime", lpLocalTime);
+        return false;
+    }
+    true
+}
+
 /// UTC to local time, with the host's offset (host::wall_clock), as GetLocalTime and
 /// GetTimeZoneInformation have it.
 #[win32_derive::dllexport]

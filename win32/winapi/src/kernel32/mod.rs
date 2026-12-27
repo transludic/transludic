@@ -280,6 +280,10 @@ mod tests_format_sysmsg;
 #[cfg(test)]
 mod tests_gsize;
 #[cfg(test)]
+mod tests_handle_find_time;
+#[cfg(all(test, feature = "x64"))]
+mod tests_handle_find_time_x64;
+#[cfg(test)]
 mod tests_handle_flags;
 #[cfg(test)]
 mod tests_handle_flags_dup;
