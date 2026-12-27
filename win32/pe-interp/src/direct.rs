@@ -166,20 +166,19 @@ const LEAVE_PAGE: u32 = 0xfae0_0000;
 const STUB_SIZE: usize = 16;
 const FOUR_GIB: usize = 1 << 32;
 
-/// Functions that need to stop a thread in the program's code, to walk its frames, or to protect
-/// pages (`refuse` lets the harmless calls of VirtualAlloc and VirtualProtect pass).
+/// Functions that need to stop a thread in the program's code, to walk its frames or read its
+/// registers, or to protect pages (`refuse` lets the harmless calls of VirtualAlloc and VirtualProtect pass).
 const REFUSED: &[&str] = &[
     "kernel32::GetThreadContext",
     "kernel32::RtlAddFunctionTable",
+    "kernel32::RtlCaptureContext",
     "kernel32::RtlLookupFunctionEntry",
     "kernel32::RtlUnwind",
-    "kernel32::RtlUnwindEx",
     "kernel32::RtlVirtualUnwind",
-    "kernel32::SetThreadContext",
     "kernel32::SuspendThread",
     "kernel32::TerminateThread",
     "kernel32::VirtualAllocEx",
-    "kernel32::VirtualProtectEx",
+    "ntdll::NtAllocateVirtualMemory",
 ];
 
 fn stop(why: &str) -> ! {
@@ -514,6 +513,18 @@ extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c
             _ => {
                 libc::signal(sig, libc::SIG_DFL);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A name that no builtin has would refuse nothing.
+    #[test]
+    fn refused_names_are_builtins() {
+        for name in super::REFUSED {
+            let found = winapi::BUILTIN_TABLE.iter().any(|(n, _)| n == name);
+            assert!(found, "{name}");
         }
     }
 }

@@ -278,9 +278,10 @@ impl Context {
     pub fn call_x64(&mut self, f: Cont, args: &[u64]) {
         let rsp = self.cpu64.regs.rsp;
         let slots = args.len().max(4) as u64;
-        // A builtin that calls back may have data of its own below esp (call_builtin64).
+        // A builtin that calls back may have data of its own below esp (call_builtin64; 0 when no
+        // builtin has run).
         let esp = self.cpu.regs.esp as u64;
-        let free = if esp < rsp && rsp - esp < 0x1_0000 {
+        let free = if esp != 0 && esp < rsp && rsp - esp < 0x1_0000 {
             esp
         } else {
             rsp
@@ -994,6 +995,48 @@ mod tests_escaped_attention {
         assert_eq!(w, 0, "stack-switching callback must return normally");
         assert_eq!(SWITCH_STEPS.load(Ordering::Relaxed), 2);
         assert_eq!(ctx.attention_esp, None);
+    }
+
+    /// What a builtin keeps below its esp survives a callback into 64-bit code, whose frame goes
+    /// below it; esp and rsp are the caller's again afterwards.
+    #[cfg(feature = "x64")]
+    #[test]
+    fn scratch_below_esp_survives_64bit_callback() {
+        const SCRATCH: u64 = 0x1122_3344_5566_7788;
+        fn callback(ctx: &mut Context) -> Cont {
+            let rsp = ctx.cpu64.regs.rsp;
+            assert_eq!(
+                rsp & 15,
+                8,
+                "aligned before the call pushed its return address"
+            );
+            // The arguments' home and everything below belong to the callback.
+            for at in (0x4000..rsp).step_by(8).chain((1..5).map(|i| rsp + 8 * i)) {
+                ctx.memory.write::<u64>(at as u32, u64::MAX);
+            }
+            let ret = ctx.memory.read::<u64>(rsp as u32) as u32;
+            ctx.cpu64.regs.rsp = rsp + 8;
+            Cont(Context::return_from_x86, ret)
+        }
+        fn builtin(ctx: &mut Context) -> Cont {
+            let esp = ctx.cpu.regs.esp;
+            assert_eq!(u64::from(esp), ctx.cpu64.regs.rsp);
+            ctx.cpu.regs.esp = esp - 0x20;
+            ctx.memory.write::<u64>(esp - 0x20, SCRATCH);
+            ctx.memory.write::<u64>(esp - 8, SCRATCH);
+            ctx.call_x64(Cont(callback, 0x40_1000), &[1, 2]);
+            assert_eq!(ctx.memory.read::<u64>(esp - 0x20), SCRATCH);
+            assert_eq!(ctx.memory.read::<u64>(esp - 8), SCRATCH);
+            ctx.cpu64.regs.rsp += 8;
+            Cont(Context::return_from_x86, RETURN_FROM_X86_ADDR32)
+        }
+        let mut ctx = test_context();
+        ctx.cpu.long_mode = true;
+        ctx.cpu64.regs.rsp = 0x5000;
+        ctx.cpu.regs.esp = 0x5800; // a builtin's further up
+        ctx.call_builtin64(0x40_0500, builtin);
+        assert_eq!(ctx.cpu64.regs.rsp, 0x5000);
+        assert_eq!(ctx.cpu.regs.esp, 0x5800);
     }
 
     /// H59: 64-bit callbacks (`call_x64`) inside `serve_attention_with` detect `longjmp` escapes

@@ -320,7 +320,8 @@ fn plausible(ctx: &Context, pc: u32) -> bool {
 /// src/direct.rs; later an interpreter). Without one, `accepts` refuses 64-bit code.
 pub struct Engine64 {
     /// `run`'s contract: run from an address, with the registers in `ctx.cpu64`, and return the
-    /// address the program goes on at.
+    /// address the program goes on at. The program's null pages must fault, not read as zeros:
+    /// PEB.Ldr points into them (winapi's peb64.rs).
     pub run: FuncFn,
     /// [lo, hi) became code (`add_code_range`).
     pub code: fn(u32, u32),

@@ -183,7 +183,8 @@ fn missing_call(index: usize, ctx: &mut Context) -> Cont {
     #[cfg(feature = "x64")]
     if ctx.cpu.long_mode() {
         // The caller removes the arguments.
-        ctx.cpu64.regs.rax = u64::from(fail);
+        // (Sign-extended, for INVALID_HANDLE_VALUE; an int's upper half doesn't matter.)
+        ctx.cpu64.regs.rax = fail as i32 as u64;
         let rsp = ctx.cpu64.regs.rsp;
         let ret = ctx.memory.read::<u64>(rsp as u32) as u32;
         ctx.cpu64.regs.rsp = rsp.wrapping_add(8);
@@ -405,7 +406,7 @@ struct Pe {
     preferred: u64,
     /// PE32+: a 64-bit module.
     wide: bool,
-    /// IMAGE_FILE_RELOCS_STRIPPED: it only runs at `preferred`.
+    /// IMAGE_FILE_RELOCS_STRIPPED.
     fixed: bool,
     image: Vec<u8>,
     sections: Vec<(u32, u32, String)>,
@@ -592,8 +593,8 @@ fn read_imports(pe: &Pe) -> Result<Vec<Import>, String> {
 fn relocate(pe: &mut Pe, base: u32) -> Result<(), String> {
     let delta = u64::from(base).wrapping_sub(pe.preferred);
     let (rva, size) = dir(pe, 5);
-    // (No table without the flag: a module without absolute addresses, which runs anywhere.)
-    if pe.fixed || (rva == 0 && !pe.wide) {
+    // (A 64-bit module without a table or the flag has no absolute addresses and runs anywhere.)
+    if rva == 0 && (!pe.wide || pe.fixed) {
         return Err(format!("{}: moved, but it has no relocations", pe.name));
     }
     let mut at = rva;
@@ -1416,6 +1417,10 @@ fn main() {
 #[cfg(test)]
 #[path = "tests_sections.rs"]
 mod tests_sections;
+
+#[cfg(test)]
+#[path = "tests_wide.rs"]
+mod tests_wide;
 
 #[cfg(test)]
 mod tests {

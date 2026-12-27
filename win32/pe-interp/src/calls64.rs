@@ -17,7 +17,8 @@ use winapi::State64;
 /// What is known of one builtin.
 struct Call {
     name: &'static str,
-    /// Integer argument registers it reads (0 when its argument count isn't known: cdecl).
+    /// Integer argument registers it reads (0 when its argument count isn't known: cdecl; an
+    /// 8-byte argument counts as two).
     regs: u8,
     state: Option<State64>,
     /// Bit 7: called. Bits 0-3: the arguments a line was printed for.
@@ -99,7 +100,8 @@ fn plain_upper_half(v: u64) -> bool {
 }
 
 /// The program called (or jumped to) the builtin at `at`, with its arguments in `ctx.cpu64`:
-/// run it and return the address the program goes on at.
+/// run it and return the address the program goes on at. (A builtin that one of ours calls, such
+/// as ExitThread as a thread's start, doesn't come through here and isn't reported.)
 pub fn builtin(ctx: &mut Context, at: u32) -> u32 {
     if let Some(i) = crate::builtin_index(at)
         && let Some(call) = calls().get(i)
@@ -156,9 +158,9 @@ fn note(ctx: &Context, call: &Call) {
 }
 
 /// The entry of a builtin written by hand for 32-bit programs only.
-pub fn no_entry(_ctx: &mut Context) -> runtime::Cont {
-    // `builtin` stops these by name first; this is for any other way in.
-    panic!("a builtin without a 64-bit entry was called");
+pub fn no_entry(ctx: &mut Context) -> runtime::Cont {
+    // `builtin` stops these by name first; this is for a call of ours (call_x64 leaves the address).
+    panic!("{} has no entry for 64-bit programs", name_at(ctx.cont_pc));
 }
 
 #[cfg(test)]
