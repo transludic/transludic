@@ -1726,6 +1726,9 @@ pub fn GetOverlappedResult(
                 }
             }
             status = ctx.memory.read::<u32>(lpOverlapped);
+        } else if ctx.memory.read::<u32>(lpOverlapped) != STATUS_PENDING {
+            // Another thread completed it since the first look.
+            status = ctx.memory.read::<u32>(lpOverlapped);
         } else {
             // Nothing here completes later: waiting would never end.
             log::warn!("GetOverlappedResult: waiting on an operation left pending");
