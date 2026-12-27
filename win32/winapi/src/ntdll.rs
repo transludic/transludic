@@ -1206,15 +1206,12 @@ pub fn NtWaitForMultipleObjects(
     alertable: u32, // BOOLEAN: the low byte
     timeout: u32,
 ) -> u32 {
-    // to be recorded: probe/nt_wait.c (the statuses for the count and the wait type)
+    // (The status for the count, and that any type but WaitAll is taken as WaitAny:
+    // tools/wineprobe/nt_wait.c.)
     if count == 0 || count > 64 {
         return STATUS_INVALID_PARAMETER_1;
     }
-    let all = match wait_type {
-        0 => true,  // WaitAll
-        1 => false, // WaitAny
-        _ => return STATUS_INVALID_PARAMETER,
-    };
+    let all = wait_type == 0; // WaitAll
     let size: usize = if ctx.cpu.long_mode() { 8 } else { 4 };
     if crate::guest::bytes(&ctx.memory, handles, size.saturating_mul(count as usize)).is_none() {
         return STATUS_ACCESS_VIOLATION;

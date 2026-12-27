@@ -126,7 +126,7 @@ fn tagged_handles_wait_as_untagged_ones() {
 
 /// The tag names the same handle (above), so the other functions take it too: SetEvent sets its
 /// event, DuplicateHandle duplicates it and CloseHandle closes it.
-// to be recorded: probe/nt_wait.c (sync.c only waits on tagged handles)
+// tools/wineprobe/nt_wait.c (sync.c only waits on tagged handles)
 #[test]
 fn a_tagged_handle_sets_and_closes() {
     in_own_process(
@@ -296,7 +296,7 @@ fn nt_timeouts() {
         assert_eq!(status, STATUS_TIMEOUT);
         let took = host::host().time().wrapping_sub(start);
         assert!(took >= 20, "{took} ms");
-        // A moment in 1601: long past. to be recorded: probe/nt_wait.c (the page says that a
+        // A moment in 1601: long past. tools/wineprobe/nt_wait.c (the page says that a
         // negative value is relative, not in so many words that a positive one is absolute).
         ctx.memory.write::<i64>(TIMEOUT, 1);
         let status = NtWaitForSingleObject(&mut ctx, nonsignaled, 0, TIMEOUT);
@@ -314,7 +314,7 @@ fn nt_timeouts() {
 }
 
 /// A handle without SYNCHRONIZE can't be waited on (STATUS_ACCESS_DENIED, ZwWaitForSingleObject
-/// page); counts of 0 and more than 64 and an unknown wait type are refused.
+/// page); counts of 0 and more than 64 are refused; an unknown wait type is WaitAny.
 #[test]
 fn nt_refusals() {
     in_own_process(concat!(module_path!(), "::nt_refusals"), || {
@@ -332,11 +332,11 @@ fn nt_refusals() {
         assert_eq!(nt_single(&mut ctx, opened | 1), STATUS_ACCESS_DENIED);
         let h = event(&mut ctx, true, true);
         put(&mut ctx, &[h; 65]);
-        // to be recorded: probe/nt_wait.c (the statuses for the counts and the wait type)
+        // tools/wineprobe/nt_wait.c
         for (count, wait_type, status) in [
             (0, WAIT_ANY, STATUS_INVALID_PARAMETER_1),
             (65, WAIT_ANY, STATUS_INVALID_PARAMETER_1),
-            (1, 7, STATUS_INVALID_PARAMETER),
+            (1, 7, 0),
         ] {
             let r = NtWaitForMultipleObjects(&mut ctx, count, ARRAY, wait_type, 0, 0);
             assert_eq!(r, status, "{count} {wait_type}");

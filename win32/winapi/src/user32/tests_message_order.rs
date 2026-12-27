@@ -202,7 +202,7 @@ fn input_then_paint_then_timers() {
 
 /// A pending WM_QUIT comes after the posted messages and before input, and a mask without the
 /// posted kind doesn't see it.
-// to be recorded: probe/quit_order.c
+// tools/wineprobe/quit_order.c
 #[test]
 fn quit_comes_after_posted_messages_and_before_input() {
     in_own_process(
