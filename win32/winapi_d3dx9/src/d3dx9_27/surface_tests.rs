@@ -453,11 +453,16 @@ fn color_key() {
                 1,
                 0,
             ),
-            // Wine's 32-bit d3dx9 ignores the key on a compressed source (expected_dst_data_32).
+            // A 32-bit d3dx9 ignores the key on a compressed source (expected_dst_data_32), a
+            // 64-bit one doesn't.
             (
                 D3DFMT_DXT5,
                 DXT5_4_4,
-                DXT5_4_4_EXPECTED_NO_CK,
+                if cfg!(feature = "x64") {
+                    DXT5_4_4_EXPECTED_CK
+                } else {
+                    DXT5_4_4_EXPECTED_NO_CK
+                },
                 0xffff_0000,
                 0,
                 0,
