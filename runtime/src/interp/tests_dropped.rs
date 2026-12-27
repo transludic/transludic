@@ -1,6 +1,6 @@
 //! Translated blocks tc kept no entry for (interp::dropped, tc codegen/kept.rs): their rows in
 //! the code map run them here until the next entry the translation has. And what a builtin
-//! does at the bound on nested calls.
+//! does at the bound on nested calls. The tests of `tcir` are left out where it is: with null_page_check.
 
 use super::tests::{context, serial};
 use super::*;
@@ -292,6 +292,7 @@ fn intra_frame_push_ret_stays_in_interpreter() {
 ///   stops cleanly instead of panicking in `return_from_x86`.
 /// - H266 / H387: threaded `push self; ret` chains hit the native host stack floor in both
 ///   `tcir_ret_dispatch` and `interp::run`, unwinding cleanly without overflowing the host stack.
+#[cfg(not(feature = "null_page_check"))]
 #[test]
 fn intra_frame_push_ret_chkstk_marker_and_cap() {
     let _serial = serial();
@@ -406,6 +407,7 @@ fn intra_frame_push_ret_chkstk_marker_and_cap() {
 /// `EXIT_JUMP | target`), and both `tcir_jump` and the interpreter's `Flow::Jump` return the
 /// host-callback stop marker (`RETURN_FROM_X86_ADDR32` or a `return_from_x86` block slot) cleanly
 /// instead of dispatching into `return_from_x86`'s panic.
+#[cfg(not(feature = "null_page_check"))]
 #[test]
 fn tcir_jump_nesting_cap_and_callback_marker_jump() {
     let _serial = serial();
@@ -558,6 +560,7 @@ fn intra_frame_push_ret_in_refused_function_stays_in_interpreter() {
 /// - H301: 200 levels of recursion with one `tcir_jump` (`jmp [vtable+n]`) per level via
 ///   `tcir_call` / `shim` completes without unwinding or executing a single interpreter step.
 /// - H302: `is_return_from_x86` answers from `func_cache` on any hit without `find_block`.
+#[cfg(not(feature = "null_page_check"))]
 #[test]
 fn h297_h300_h301_h302_jump_builtins_portable_recursion_and_cache() {
     let _serial = serial();
@@ -844,6 +847,7 @@ fn h297_h300_h301_h302_jump_builtins_portable_recursion_and_cache() {
 /// - H387 (push/pop pair & fiber stack switches): `host_stack_floor` bounds `push/jmp`/`pop/jmp`
 ///   and cross-stack ping-pong uniformly without TEB heuristics, while trampoline re-arming
 ///   (`enter_func` / `cpu_loop` / `call_x64`) restores the enclosing floor on return.
+#[cfg(not(feature = "null_page_check"))]
 #[test]
 fn h349_h387_host_stack_floor_builtins_interp_loop_and_fibers() {
     let _serial = serial();
