@@ -907,6 +907,7 @@ fn detect_smc_variants_and_ir_are_deterministic_across_runs() {
             );
         }
         s.detect_smc();
+        s.add_smc_retarget_edges();
         let part = super::func::partition(&s.blocks, &s.jump_targets, 0x1800, &[]);
         let f = part.funcs.iter().find(|f| f.entry == 0x1800).unwrap();
         let cg = super::CodeGen::new(&s, false, true, false);
@@ -948,6 +949,28 @@ fn detect_smc_variants_and_ir_are_deterministic_across_runs() {
             vec![0x8a, 0xc3],
             vec![0x88, 0xc3],
         ]
+    );
+    // H528: `add_smc_retarget_edges` keeps all 3 rewritten targets inside function 0x1800 so
+    // `smc_versions` emits all 3 variant checks in ascending writer-address order in the LLVM IR.
+    let c_orig = format!(" {}", 0x0006_850fi32);
+    let c_a = format!(" {}", 0x000c_850fi32);
+    let c_b = format!(" {}", 0x0012_850fi32);
+    let c_c = format!(" {}", 0x0018_850fi32);
+    let p_orig = first_ll
+        .find(&c_orig)
+        .unwrap_or_else(|| panic!("missing original variant check {c_orig} in IR:\n{first_ll}"));
+    let p_a = first_ll
+        .find(&c_a)
+        .unwrap_or_else(|| panic!("missing writer_a variant check {c_a} in IR:\n{first_ll}"));
+    let p_b = first_ll
+        .find(&c_b)
+        .unwrap_or_else(|| panic!("missing writer_b variant check {c_b} in IR:\n{first_ll}"));
+    let p_c = first_ll
+        .find(&c_c)
+        .unwrap_or_else(|| panic!("missing writer_c variant check {c_c} in IR:\n{first_ll}"));
+    assert!(
+        p_orig < p_a && p_a < p_b && p_b < p_c,
+        "variant checks must appear in ascending writer order (orig={p_orig}, a={p_a}, b={p_b}, c={p_c}):\n{first_ll}"
     );
     // Translate repeatedly with both forward and reversed insertion orders: must match byte-for-byte.
     for round in 0..8 {
