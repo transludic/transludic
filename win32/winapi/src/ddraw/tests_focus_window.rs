@@ -9,7 +9,7 @@ use std::{cell::RefCell, rc::Rc};
 use super::*;
 use crate::{
     FromABIParam, Ptr,
-    test_util::{CALLBACK_4, CALLBACK_A, ON_CALLBACK, context_of, in_own_process},
+    test_util::{CALLBACK_4, CALLBACK_A, CALLBACK_B, ON_CALLBACK, context_of, in_own_process},
     user32::{CreateWindowExA, GetWindowLongA, HWND, RegisterClassExA, SetWindowLongA},
 };
 use runtime::Context;
@@ -21,10 +21,10 @@ const NORMAL: u32 = 0x8;
 const NORMAL_FULLSCREEN: u32 = 0x8 | 0x1;
 /// The program's procedure (Wine's test_proc), ddraw's (the DDrawWindowProc builtin's address
 /// here: never called through it, as CALLBACK_A takes 5 arguments) and another the program sets
-/// (Wine's DefWindowProcA; 0 is DefWindowProc to call_wndproc).
+/// (Wine's DefWindowProcA; not 0, which SetWindowLong takes as the class's procedure).
 const TEST_PROC: u32 = CALLBACK_4;
 const HOOK: u32 = CALLBACK_A;
-const OTHER: u32 = 0;
+const OTHER: u32 = CALLBACK_B;
 
 type Log = Rc<RefCell<Vec<(u32, u32, u32)>>>;
 
@@ -43,10 +43,10 @@ fn setup(dll: &str) -> (Context, u32, Log) {
     let l = log.clone();
     ON_CALLBACK.with(|c| {
         *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, addr, a| {
-            // HOOK (a five-argument callback) stands for ddraw's procedure, which takes four:
+            // HOOK (a five-argument callback, as OTHER is) stands for ddraw's procedure, which takes four:
             // messages user32 sends the subclassed window (SetCooperativeLevel's activation)
             // must not pop a fifth. Only the program's procedure is logged.
-            if addr == HOOK {
+            if addr == HOOK || addr == OTHER {
                 ctx.cpu.regs.esp -= 4;
             } else {
                 l.borrow_mut().push((addr, a[0], a[1]));

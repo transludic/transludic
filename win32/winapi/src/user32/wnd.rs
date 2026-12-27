@@ -1817,6 +1817,16 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
         // As the userdata: sign-extended.
         set_id_high(hwnd, ((value as i32) >> 31) as u32);
     }
+    // A NULL procedure gives the window its class's, the one the class has now (recorded:
+    // testdata/null_proc.wine.txt).
+    let value = if index == GWL_WNDPROC && value == 0 && is_window(hwnd.to_raw()) {
+        match get_class_long(hwnd, GCL_WNDPROC) {
+            0 => get_window_long(hwnd, GWL_WNDPROC), // (No class, or one without: as it was.)
+            class => class,
+        }
+    } else {
+        value
+    };
     let priv_extra = private_extra_len(hwnd);
     with_window(hwnd, |w| {
         if index == GWL_WNDPROC {
@@ -2010,11 +2020,14 @@ fn window_long_ptr(hwnd: HWND, index: i32, new: Option<u64>, wide: bool) -> u64 
     if hwnd.to_raw() == super::DESKTOP_HWND {
         return desktop_long_ptr(index, new.is_some());
     }
-    // A NULL procedure isn't stored: the window keeps the one it has, which is returned
-    // (Wine's user32 tests win.c test_SetWindowLong, with the class's procedure).
-    let new = new.filter(|&v| !(index == GWL_WNDPROC && v == 0));
     if !is_window(hwnd.to_raw()) {
-        crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        // (Recorded: testdata/kept_x64.w64.wine.txt, HWND_BROADCAST is a wrong parameter to the
+        // setter only.)
+        crate::kernel32::set_last_error(if new.is_some() && hwnd.to_raw() == 0xffff {
+            ERROR_INVALID_PARAMETER
+        } else {
+            ERROR_INVALID_WINDOW_HANDLE
+        });
         return 0;
     }
     if index == GWL_USERDATA {
