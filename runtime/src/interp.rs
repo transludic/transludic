@@ -236,6 +236,9 @@ mod stats {
 
 /// The 4 KiB pages registered as code (`add_code_range`), a bit each over the 32-bit space.
 static CODE_PAGES: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
+/// Pages whose code was freed, shrunk away or moved (`remove_code_range`) and not registered again:
+/// the old bytes are still there, and `try_accept_unregistered` doesn't run them.
+static REMOVED_PAGES: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
 /// Whether any range was registered (without, the spike's rule: pages next to translated code).
 static ANY_RANGE: AtomicBool = AtomicBool::new(false);
 /// Incremented whenever pages are removed from `CODE_PAGES`, so cached `Ins::stay` targets cannot
@@ -253,6 +256,7 @@ pub fn add_code_range(lo: u32, hi: u32, image: bool) {
     }
     for page in (lo >> 12)..=((hi - 1) >> 12) {
         CODE_PAGES[(page / 64) as usize].fetch_or(1 << (page % 64), Ordering::Relaxed);
+        REMOVED_PAGES[(page / 64) as usize].fetch_and(!(1 << (page % 64)), Ordering::Relaxed);
     }
     ANY_RANGE.store(true, Ordering::Relaxed);
     if image {
@@ -277,6 +281,7 @@ pub fn remove_code_range(lo: u32, hi: u32) {
             continue;
         }
         CODE_PAGES[(page / 64) as usize].fetch_and(!(1 << (page % 64)), Ordering::Relaxed);
+        REMOVED_PAGES[(page / 64) as usize].fetch_or(1 << (page % 64), Ordering::Relaxed);
     }
     drop(images);
     RANGE_GEN.fetch_add(1, Ordering::Relaxed);
@@ -335,6 +340,10 @@ pub fn entry(ctx: &Context, pc: u32) -> Option<FuncFn> {
 #[inline(never)]
 pub fn try_accept_unregistered(ctx: &Context, pc: u32) -> Option<FuncFn> {
     if !interp_enabled() || ctx.cpu.long_mode() || ctx.cpu.real_mode || pc < 0x1000 {
+        return None;
+    }
+    let page = pc >> 12;
+    if REMOVED_PAGES[(page / 64) as usize].load(Ordering::Relaxed) & (1 << (page % 64)) != 0 {
         return None;
     }
     let start = crate::fold(pc) as usize;
