@@ -8,7 +8,10 @@ fn mb_cur_max(ctx: &mut Context) -> u32 {
     super::data_export(ctx, "__mb_cur_max").map_or(1, |a| ctx.memory.read::<u32>(a))
 }
 
-/// ___mb_cur_max_func: what MB_CUR_MAX is in mingw's stdlib.h.
+/// ___mb_cur_max_func: the most bytes a character has in the locale (MB_CUR_MAX), for code that
+/// can't import the variable: mingw's x64 runtime calls it to print a double.
+// provenance: clean Microsoft's documentation (___mb_cur_max_func)
+// Wine: 1 in the C locale (Wine 12, x64/tests/run64/mingw_a.c's printf goes through it).
 #[win32_derive::dllexport(cdecl)]
 pub fn ___mb_cur_max_func(ctx: &mut Context) -> u32 {
     mb_cur_max(ctx)
@@ -76,6 +79,7 @@ mod tests {
             || {
                 let mut c = ctx();
                 let s = put(&mut c, A, b"\xb0\xb1\xb2 \xb3\xb4 \xb5");
+                assert_eq!(___mb_cur_max_func(&mut c), 1);
                 assert_eq!(mblen(&mut c, s, 3), 1);
                 assert_eq!(mblen(&mut c, s, 0), 0);
                 assert_eq!(mblen(&mut c, 0, 3), 0);
