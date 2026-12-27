@@ -104,6 +104,14 @@ pub const X86_64_CHECKED: Row = Row {
     ..X86_64
 };
 
+/// x86-64 register form with shared-mid dispatch (`mid_apart: false`, matching `WASM32`'s
+/// `@tr_`/`internal @tm_` layout) so tests can execute wasm-style shared/split bodies natively.
+#[cfg(test)]
+pub const X86_64_SHARED: Row = Row {
+    mid_apart: false,
+    ..X86_64
+};
+
 pub const ARM64: Row = Row {
     arch: "aarch64",
     convention: "preserve_nonecc",
