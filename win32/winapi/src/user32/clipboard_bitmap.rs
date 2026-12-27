@@ -248,7 +248,7 @@ impl Dib {
             .map(|&[b, g, r, _]| COLORREF::from_rgb(r, g, b))
             .collect();
         if self.bit_count <= 8 {
-            palette.resize(1 << self.bit_count, COLORREF(0));
+            palette.resize(1 << self.bit_count, COLORREF::default());
         } else {
             palette.clear();
         }
