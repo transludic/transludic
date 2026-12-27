@@ -732,14 +732,44 @@ pub fn analyze(regions: &[&Region], facts: &Facts, callers: &Callers) -> BTreeMa
         ask(&mut m, f, EVERY);
     }
     // `facts.shared`: a return in a's code may end an activation of b.
-    let shared: Vec<(usize, usize)> = (facts.shared.iter())
-        .filter_map(|(a, b)| Some((base.get(a)?.0, base.get(b)?.0)))
-        .collect();
+    // Index by shared block group (hypernode) rather than scanning all pairs per function,
+    // so both K functions sharing one tail and many small shared tails stay O(N) (bug 3532).
+    let mut group_returning: Vec<Vec<usize>> = Vec::new();
+    let mut groups_of: Vec<Vec<usize>> = vec![Vec::new(); m.funcs.len()];
+    for g in &facts.shared {
+        let mut ret: Vec<usize> = g
+            .returning
+            .iter()
+            .filter_map(|a| base.get(a).map(|b| b.0))
+            .collect();
+        if ret.is_empty() {
+            continue;
+        }
+        ret.sort_unstable();
+        ret.dedup();
+        let mut members: Vec<usize> = g
+            .all
+            .iter()
+            .filter_map(|b| base.get(b).map(|x| x.0))
+            .collect();
+        members.sort_unstable();
+        members.dedup();
+        if members.len() < 2 {
+            continue;
+        }
+        let gi = group_returning.len();
+        group_returning.push(ret);
+        for b in members {
+            groups_of[b].push(gi);
+        }
+    }
+    let mut group_need: Vec<Lanes> = vec![0; group_returning.len()];
     let mut callers_of: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); m.funcs.len()];
     for (f, to) in calls.iter().enumerate() {
         to.iter().for_each(|&c| _ = callers_of[c].insert(f));
     }
     let mut todo: BTreeSet<usize> = (0..m.funcs.len()).collect();
+    let mut asks: Vec<(usize, Lanes)> = Vec::new();
     while let Some(f) = todo.pop_last() {
         let ret = m.funcs[f].need;
         m.solve(f, ret, &mut live);
@@ -748,7 +778,7 @@ pub fn analyze(regions: &[&Region], facts: &Facts, callers: &Callers) -> BTreeMa
         if std::mem::replace(&mut m.funcs[f].reads, reads) != reads {
             todo.extend(&callers_of[f]);
         }
-        let mut asks: Vec<(usize, Lanes)> = Vec::new();
+        asks.clear();
         for &n in &m.funcs[f].nodes {
             // (Into the middle of another function: that one returns for this one.)
             let to = |g: &Go| match g.way {
@@ -762,8 +792,16 @@ pub fn analyze(regions: &[&Region], facts: &Facts, callers: &Callers) -> BTreeMa
             let jumps = m.nodes[n].goes.iter().filter(|g| g.cont.is_none());
             asks.extend(jumps.filter_map(|g| Some((to(g)?, ret))));
         }
-        asks.extend(shared.iter().filter(|s| s.1 == f).map(|s| (s.0, ret)));
-        for (c, bits) in asks {
+        if ret != 0 {
+            for &gi in &groups_of[f] {
+                let added = ret & !group_need[gi];
+                if added != 0 {
+                    group_need[gi] |= added;
+                    asks.extend(group_returning[gi].iter().map(|&a| (a, added)));
+                }
+            }
+        }
+        for &(c, bits) in &asks {
             if ask(&mut m, c, bits) {
                 todo.insert(c);
             }

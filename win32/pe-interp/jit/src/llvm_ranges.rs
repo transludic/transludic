@@ -2134,11 +2134,13 @@ impl ByteBases {
             c.store_state(param_off(k as u32), arg);
         }
         let pc = c.r.blocks[self.head as usize].pc;
+        let callee = format!("t_{:x}_resume", c.r.pc);
+        let args_s = format!("ptr %st, ptr %mem, i32 {pc}");
+        c.fn_rec.call_from_args(&callee, &args_s);
+        c.fn_rec.narrow(pc);
         let _ = writeln!(
             c.body,
-            "  %lookup_resume = tail call i64 @t_{:x}_resume(ptr %st, ptr %mem, i32 {pc})
-  ret i64 %lookup_resume",
-            c.r.pc
+            "  %lookup_resume = tail call i64 @{callee}({args_s})\n  ret i64 %lookup_resume"
         );
         c.label("lookup_start".into());
     }
@@ -2306,10 +2308,13 @@ impl Lx<'_> {
         if self.borrowed_check {
             params += ", ptr %checked";
         }
+        let callee = format!("t_{:x}_resume", self.r.pc);
+        let args_s = format!("{params}, ptr %mem, i32 {}", b.pc);
+        self.fn_rec.call_from_args(&callee, &args_s);
+        self.fn_rec.narrow(b.pc);
         let _ = writeln!(
             self.body,
-            "  %{name}_resume = tail call i64 @t_{:x}_resume({params}, ptr %mem, i32 {})\n  ret i64 %{name}_resume",
-            self.r.pc, b.pc
+            "  %{name}_resume = tail call i64 @{callee}({args_s})\n  ret i64 %{name}_resume"
         );
     }
 
@@ -2396,10 +2401,13 @@ impl Lx<'_> {
             for (k, arg) in args.iter().enumerate() {
                 self.store_state(param_off(k as u32), arg);
             }
+            let callee = format!("t_{:x}_resume", self.r.pc);
+            let args_s = format!("ptr %st, ptr %mem, i32 {pc}");
+            self.fn_rec.call_from_args(&callee, &args_s);
+            self.fn_rec.narrow(pc);
             let _ = writeln!(
                 self.body,
-                "  %{tag}_resume = tail call i64 @t_{:x}_resume(ptr %st, ptr %mem, i32 {pc})\n  ret i64 %{tag}_resume",
-                self.r.pc
+                "  %{tag}_resume = tail call i64 @{callee}({args_s})\n  ret i64 %{tag}_resume"
             );
         }
         self.label(pass);

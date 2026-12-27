@@ -12,6 +12,7 @@
 use crate::ir;
 use crate::ir_long::*;
 use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register};
+use runtime::tcir::{LOCKED_ADD, LOCKED_AND, LOCKED_NEG, LOCKED_OR, LOCKED_SUB, LOCKED_XOR};
 use std::collections::{HashMap, HashSet};
 
 #[path = "front_long_vec.rs"]
@@ -67,10 +68,11 @@ pub const LOWERED: &[Mnemonic] = {
         Cmovo, Cmovp, Cmovs, Cmp, Cmpsb, Cmpsd, Cmpsq, Cmpsw, Cmpxchg, Cpuid, Cqo, Cwd, Cwde, Dec, Div,
         Idiv, Imul, Inc, Ja, Jae, Jb, Jbe, Je, Jg, Jge, Jl, Jle, Jmp, Jne, Jno, Jnp, Jns, Jo,
         Jp, Jrcxz, Js, Lea, Leave, Lodsb, Lodsd, Lodsq, Lodsw, Mov, Movsb, Movsd, Movsq,
-        Movsw, Movsx, Movsxd, Movzx, Mul, Neg, Nop, Not, Or, Pop, Push, Ret, Rol, Ror, Sahf, Sal, Sar,
-        Sbb, Scasb, Scasd, Scasq, Scasw, Seta, Setae, Setb, Setbe, Sete, Setg, Setge, Setl,
+        Movsw, Movsx, Movsxd, Movzx, Mul, Neg, Nop, Not, Or, Pop, Prefetch, Prefetchnta,
+        Prefetcht0, Prefetcht1, Prefetcht2, Prefetchw, Prefetchwt1, Push, Ret, Rol, Ror, Sahf, Sal,
+        Sar, Sbb, Scasb, Scasd, Scasq, Scasw, Seta, Setae, Setb, Setbe, Sete, Setg, Setge, Setl,
         Setle, Setne, Setno, Setnp, Setns, Seto, Setp, Sets, Shl, Shr, Std, Stc, Stosb, Stosd,
-        Stosq, Stosw, Sub, Test, Xchg, Xor,
+        Stosq, Stosw, Sub, Test, Xadd, Xchg, Xor,
         // SSE, SSE2, SSE3 and MMX.
         Addpd, Addps, Addsd, Addss, Addsubpd, Addsubps, Andnpd, Andnps, Andpd, Andps, Cmppd,
         Cmpps, Cmpss, Comisd, Comiss, Cvtdq2pd, Cvtdq2ps, Cvtpd2dq, Cvtpd2ps, Cvtps2dq,
@@ -147,6 +149,13 @@ fn size(i: &Instruction, n: u32) -> R<u32> {
 fn int(bytes: u32) -> R<Ty> {
     match bytes {
         1 | 2 | 4 | 8 | 16 => Ok(Ty::int(bytes)),
+        _ => Err("operand size"),
+    }
+}
+
+fn mem_int(i: &Instruction, n: u32) -> R<Ty> {
+    match size(i, n)? {
+        s @ (1 | 2 | 4 | 8) => Ok(Ty::int(s)),
         _ => Err("operand size"),
     }
 }
@@ -687,6 +696,23 @@ impl B {
                     let d = self.bin(Bin::Mul, word, scale);
                     at = self.bin(Bin::Add, at, d);
                 }
+                if i.has_lock_prefix() {
+                    if i.mnemonic() == Mnemonic::Bt {
+                        return Err("lock prefix");
+                    }
+                    let one = self.c(t, 1);
+                    let m1 = self.bin(Bin::Shl, one, bit);
+                    let (lop, val) = match i.mnemonic() {
+                        Mnemonic::Bts => (LOCKED_OR, m1),
+                        Mnemonic::Btc => (LOCKED_XOR, m1),
+                        _ => (LOCKED_AND, self.not(m1)),
+                    };
+                    let old = self.locked_rmw(lop, at, t, val);
+                    let sh = self.bin(Bin::Lshr, old, bit);
+                    let cf = self.cast(Cast::Trunc, Ty::I1, sh);
+                    self.setf(Flag::CF, cf);
+                    return Ok(());
+                }
                 (self.op(Op::Load(t, at)), Some(at))
             }
             _ => return Err("operand kind"),
@@ -864,6 +890,51 @@ impl B {
         self.sreg(r, old)
     }
 
+    /// A lock-prefixed read-modify-write of memory at `at` (runtime `tcir_long_locked` /
+    /// `tcir_locked`): returns the old value of type `t`.
+    fn locked_rmw(&mut self, op: u32, at: V, t: Ty, val: V) -> V {
+        let op = self.c(Ty::I32, op as u128);
+        let at = self.zx(Ty::I32, at);
+        if t == Ty::I64 {
+            self.call("tcir_long_locked", true, vec![op, at, val], Some(Ty::I64))
+        } else {
+            let n = self.c(Ty::I32, t.bits() as u128 / 8);
+            let val = self.zx(Ty::I32, val);
+            let v = self.call("tcir_locked", true, vec![op, n, at, val], Some(Ty::I32));
+            self.zx(t, v)
+        }
+    }
+
+    /// xadd (Intel SDM vol. 2C): exchange and add; with a lock prefix atomic on memory.
+    fn xadd(&mut self, i: &Instruction) -> R<()> {
+        let r = i.op_register(1);
+        let b = self.greg(r)?;
+        let t = self.ty(b);
+        if i.op_kind(0) == OpKind::Memory {
+            if t != mem_int(i, 0)? {
+                return Err("operand size");
+            }
+            let at = self.ea(i)?;
+            let old = if i.has_lock_prefix() {
+                let old = self.locked_rmw(LOCKED_ADD, at, t, b);
+                self.add(old, b, None, true);
+                old
+            } else {
+                let old = self.op(Op::Load(t, at));
+                let sum = self.add(old, b, None, true);
+                self.op(Op::Store(at, sum));
+                old
+            };
+            self.sreg(r, old)
+        } else {
+            let dst = i.op_register(0);
+            let a = self.greg(dst)?;
+            let sum = self.add(a, b, None, true);
+            self.sreg(r, a)?;
+            self.sreg(dst, sum)
+        }
+    }
+
     /// One instruction that goes on to the next.
     fn instr(&mut self, i: &Instruction) -> R<()> {
         use Mnemonic::*;
@@ -872,7 +943,8 @@ impl B {
         }
         let m = i.mnemonic();
         match m {
-            Nop => {}
+            Nop | Prefetch | Prefetchnta | Prefetcht0 | Prefetcht1 | Prefetcht2 | Prefetchw
+            | Prefetchwt1 => {}
             Mov => {
                 let v = self.rd(i, 1)?;
                 self.wr(i, 0, v)?;
@@ -907,52 +979,120 @@ impl B {
                 self.wr(i, 0, v)?;
             }
             Add | Adc => {
-                let (a, b) = (self.rd(i, 0)?, self.rd(i, 1)?);
-                let c = (m == Adc).then(|| self.flag(Flag::CF));
-                let r = self.add(a, b, c, true);
-                self.wr(i, 0, r)?;
+                if i.has_lock_prefix() {
+                    if m != Add {
+                        return Err("lock prefix");
+                    }
+                    let (at, b) = (self.ea(i)?, self.rd(i, 1)?);
+                    let t = mem_int(i, 0)?;
+                    if self.ty(b) != t {
+                        return Err("operand size");
+                    }
+                    let old = self.locked_rmw(LOCKED_ADD, at, t, b);
+                    self.add(old, b, None, true);
+                } else {
+                    let (a, b) = (self.rd(i, 0)?, self.rd(i, 1)?);
+                    let c = (m == Adc).then(|| self.flag(Flag::CF));
+                    let r = self.add(a, b, c, true);
+                    self.wr(i, 0, r)?;
+                }
             }
             Sub | Sbb | Cmp => {
-                let (a, b) = (self.rd(i, 0)?, self.rd(i, 1)?);
-                let c = (m == Sbb).then(|| self.flag(Flag::CF));
-                let r = self.sub(a, b, c, true);
-                if m != Cmp {
-                    self.wr(i, 0, r)?;
+                if i.has_lock_prefix() {
+                    if m != Sub {
+                        return Err("lock prefix");
+                    }
+                    let (at, b) = (self.ea(i)?, self.rd(i, 1)?);
+                    let t = mem_int(i, 0)?;
+                    if self.ty(b) != t {
+                        return Err("operand size");
+                    }
+                    let old = self.locked_rmw(LOCKED_SUB, at, t, b);
+                    self.sub(old, b, None, true);
+                } else {
+                    let (a, b) = (self.rd(i, 0)?, self.rd(i, 1)?);
+                    let c = (m == Sbb).then(|| self.flag(Flag::CF));
+                    let r = self.sub(a, b, c, true);
+                    if m != Cmp {
+                        self.wr(i, 0, r)?;
+                    }
                 }
             }
             And | Or | Xor | Test => {
-                let (a, b) = (self.rd(i, 0)?, self.rd(i, 1)?);
-                let o = match m {
-                    Or => Bin::Or,
-                    Xor => Bin::Xor,
-                    _ => Bin::And,
+                let (o, lop) = match m {
+                    Or => (Bin::Or, LOCKED_OR),
+                    Xor => (Bin::Xor, LOCKED_XOR),
+                    _ => (Bin::And, LOCKED_AND),
                 };
-                let r = self.bin(o, a, b);
-                self.logic(r);
-                if m != Test {
-                    self.wr(i, 0, r)?;
+                if i.has_lock_prefix() {
+                    if m == Test {
+                        return Err("lock prefix");
+                    }
+                    let (at, b) = (self.ea(i)?, self.rd(i, 1)?);
+                    let t = mem_int(i, 0)?;
+                    if self.ty(b) != t {
+                        return Err("operand size");
+                    }
+                    let old = self.locked_rmw(lop, at, t, b);
+                    let r = self.bin(o, old, b);
+                    self.logic(r);
+                } else {
+                    let (a, b) = (self.rd(i, 0)?, self.rd(i, 1)?);
+                    let r = self.bin(o, a, b);
+                    self.logic(r);
+                    if m != Test {
+                        self.wr(i, 0, r)?;
+                    }
                 }
             }
             Inc | Dec => {
-                let a = self.rd(i, 0)?;
-                let one = self.c(self.ty(a), 1);
-                let r = if m == Inc {
-                    self.add(a, one, None, false)
+                if i.has_lock_prefix() {
+                    let t = mem_int(i, 0)?;
+                    let at = self.ea(i)?;
+                    let one = self.c(t, 1);
+                    if m == Inc {
+                        let old = self.locked_rmw(LOCKED_ADD, at, t, one);
+                        self.add(old, one, None, false);
+                    } else {
+                        let old = self.locked_rmw(LOCKED_SUB, at, t, one);
+                        self.sub(old, one, None, false);
+                    }
                 } else {
-                    self.sub(a, one, None, false)
-                };
-                self.wr(i, 0, r)?;
+                    let a = self.rd(i, 0)?;
+                    let one = self.c(self.ty(a), 1);
+                    let r = if m == Inc {
+                        self.add(a, one, None, false)
+                    } else {
+                        self.sub(a, one, None, false)
+                    };
+                    self.wr(i, 0, r)?;
+                }
             }
             Neg => {
-                let a = self.rd(i, 0)?;
-                let z = self.c(self.ty(a), 0);
-                let r = self.sub(z, a, None, true);
-                self.wr(i, 0, r)?;
+                if i.has_lock_prefix() {
+                    let t = mem_int(i, 0)?;
+                    let at = self.ea(i)?;
+                    let z = self.c(t, 0);
+                    let old = self.locked_rmw(LOCKED_NEG, at, t, z);
+                    self.sub(z, old, None, true);
+                } else {
+                    let a = self.rd(i, 0)?;
+                    let z = self.c(self.ty(a), 0);
+                    let r = self.sub(z, a, None, true);
+                    self.wr(i, 0, r)?;
+                }
             }
             Not => {
-                let a = self.rd(i, 0)?;
-                let r = self.not(a);
-                self.wr(i, 0, r)?;
+                if i.has_lock_prefix() {
+                    let t = mem_int(i, 0)?;
+                    let at = self.ea(i)?;
+                    let ones = self.c(t, u128::MAX);
+                    self.locked_rmw(LOCKED_XOR, at, t, ones);
+                } else {
+                    let a = self.rd(i, 0)?;
+                    let r = self.not(a);
+                    self.wr(i, 0, r)?;
+                }
             }
             Shl | Sal | Shr | Sar => self.shift(i)?,
             Rol | Ror => self.rotate(i)?,
@@ -1038,6 +1178,7 @@ impl B {
                 }
             }
             Cmpxchg => self.cmpxchg(i)?,
+            Xadd => self.xadd(i)?,
             Xchg if i.op_kind(0) == OpKind::Memory => self.xchg_mem(i)?,
             Xchg => {
                 let (a, b) = (self.rd(i, 0)?, self.rd(i, 1)?);
@@ -1088,7 +1229,27 @@ impl B {
         if !LOWERED.contains(&m) {
             return Err("no test");
         }
-        if i.has_lock_prefix() && !matches!(m, Mnemonic::Cmpxchg | Mnemonic::Xchg) {
+        if i.has_lock_prefix()
+            && !(i.op_kind(0) == OpKind::Memory
+                && matches!(
+                    m,
+                    Mnemonic::Add
+                        | Mnemonic::And
+                        | Mnemonic::Btc
+                        | Mnemonic::Btr
+                        | Mnemonic::Bts
+                        | Mnemonic::Cmpxchg
+                        | Mnemonic::Dec
+                        | Mnemonic::Inc
+                        | Mnemonic::Neg
+                        | Mnemonic::Not
+                        | Mnemonic::Or
+                        | Mnemonic::Sub
+                        | Mnemonic::Xadd
+                        | Mnemonic::Xchg
+                        | Mnemonic::Xor
+                ))
+        {
             return Err("lock prefix");
         }
         let next = i.next_ip32();

@@ -36,10 +36,7 @@ use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use iced_x86::{
-    Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, OpAccess, OpKind,
-    RflagsBits,
-};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind, RflagsBits};
 
 use crate::{Context, FuncFn};
 
@@ -52,7 +49,9 @@ pub use isa::Flow;
 pub use origin::{keep_code_range, keep_image};
 pub use real::{RealHost, run_real, run_real_miss};
 use steppable::absent;
-pub use steppable::{FLAGS_WORD, StepWords, can_step, step_words};
+pub use steppable::can_step;
+#[cfg(test)]
+pub use steppable::{FLAGS_WORD, StepWords, step_words};
 // tc IR's step helper: only in builds tc IR runs in (lib.rs: `tcir` isn't built under null_page_check).
 #[cfg(not(feature = "null_page_check"))]
 mod step;
@@ -637,9 +636,10 @@ static ENTERED: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
 const SEEN_FAST_SIZE: usize = 1024;
 
 thread_local! {
-    /// Recently entered addresses already in SEEN, direct-mapped (u32::MAX: none).
+    /// Recently entered addresses already in SEEN, direct-mapped (0: empty slot; pc 0 falls
+    /// through to SEEN). Zero-initialized so the 4 KiB table stays in `.bss` rather than `.data`.
     static SEEN_FAST: [std::cell::Cell<u32>; SEEN_FAST_SIZE] =
-        const { [const { std::cell::Cell::new(u32::MAX) }; SEEN_FAST_SIZE] };
+        const { [const { std::cell::Cell::new(0) }; SEEN_FAST_SIZE] };
     /// Addresses entered on this thread (a filter in front of ENTERED's lock).
     static SEEN: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
     /// Return addresses of interpreted calls that came back somewhere else (refused at the
@@ -1086,21 +1086,146 @@ fn exit_at(ctx: &Context, pc: u32) -> u8 {
     }
 }
 
-/// Whether `i` may write guest memory: an operand, the stack, a string destination.
-/// `stack_pointer_increment() < 0` is a deliberate backstop: iced's used_memory already lists
-/// push's and call's stack writes (so no test depends on it), but a stack write it might leave
-/// out would otherwise skip the in-block check.
-fn may_write(info: &mut InstructionInfoFactory, i: &Instruction) -> bool {
-    i.stack_pointer_increment() < 0
-        || info.info(i).used_memory().iter().any(|m| {
-            matches!(
-                m.access(),
-                OpAccess::Write
-                    | OpAccess::CondWrite
-                    | OpAccess::ReadWrite
-                    | OpAccess::ReadCondWrite
-            )
-        })
+/// Whether `i` may write guest memory: an operand, the stack, or a string destination.
+///
+/// Uses only `iced-x86` decoder fields (no `instr_info` tables) and errs on the side of
+/// returning `true` for any uncommon memory instruction: a false negative could skip an in-block
+/// self-modifying-code recheck, while a false positive only runs that check.
+/// `tests_may_write::may_write_covers_iced_info` sweeps 16- and 32-bit x86 opcodes against
+/// `InstructionInfoFactory` to verify zero false negatives.
+fn may_write(i: &Instruction) -> bool {
+    use iced_x86::Mnemonic;
+    if i.stack_pointer_increment() < 0
+        || matches!(
+            i.mnemonic(),
+            Mnemonic::Push
+                | Mnemonic::Pusha
+                | Mnemonic::Pushad
+                | Mnemonic::Pushf
+                | Mnemonic::Pushfd
+                | Mnemonic::Pushfq
+                | Mnemonic::Call
+                | Mnemonic::Enter
+                | Mnemonic::Int
+                | Mnemonic::Int3
+                | Mnemonic::Int1
+                | Mnemonic::Into
+                | Mnemonic::Enqcmd
+                | Mnemonic::Enqcmds
+                | Mnemonic::Movdir64b
+                | Mnemonic::Montmul
+                | Mnemonic::Xstore
+                | Mnemonic::Xstore_alt
+                | Mnemonic::Xcryptecb
+                | Mnemonic::Xcryptcbc
+                | Mnemonic::Xcryptctr
+                | Mnemonic::Xcryptcfb
+                | Mnemonic::Xcryptofb
+                | Mnemonic::Xsha1
+                | Mnemonic::Xsha256
+                | Mnemonic::Xsha512
+                | Mnemonic::Xsha512_alt
+                | Mnemonic::Ccs_hash
+                | Mnemonic::Ccs_encrypt
+                | Mnemonic::Saveprevssp
+        )
+    {
+        return true;
+    }
+    let mut has_mem = false;
+    for n in 0..i.op_count() {
+        match i.op_kind(n) {
+            OpKind::Memory => has_mem = true,
+            OpKind::MemoryESDI | OpKind::MemoryESEDI | OpKind::MemoryESRDI => {
+                if !matches!(
+                    i.mnemonic(),
+                    Mnemonic::Cmpsb
+                        | Mnemonic::Cmpsw
+                        | Mnemonic::Cmpsd
+                        | Mnemonic::Cmpsq
+                        | Mnemonic::Scasb
+                        | Mnemonic::Scasw
+                        | Mnemonic::Scasd
+                        | Mnemonic::Scasq
+                ) {
+                    return true;
+                }
+            }
+            OpKind::MemorySegDI | OpKind::MemorySegEDI | OpKind::MemorySegRDI => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if !has_mem {
+        return false;
+    }
+    let m = i.mnemonic();
+    if matches!(
+        m,
+        Mnemonic::Lea
+            | Mnemonic::Nop
+            | Mnemonic::Cmp
+            | Mnemonic::Test
+            | Mnemonic::Bt
+            | Mnemonic::Jmp
+            | Mnemonic::Bound
+            | Mnemonic::Lar
+            | Mnemonic::Lsl
+            | Mnemonic::Verr
+            | Mnemonic::Verw
+            | Mnemonic::Prefetch
+            | Mnemonic::Prefetcht0
+            | Mnemonic::Prefetcht1
+            | Mnemonic::Prefetcht2
+            | Mnemonic::Prefetchnta
+            | Mnemonic::Prefetchw
+            | Mnemonic::Prefetchwt1
+            | Mnemonic::Clflush
+            | Mnemonic::Clflushopt
+            | Mnemonic::Clwb
+            | Mnemonic::Mul
+            | Mnemonic::Imul
+            | Mnemonic::Div
+            | Mnemonic::Idiv
+            | Mnemonic::Fld
+            | Mnemonic::Fild
+            | Mnemonic::Fbld
+            | Mnemonic::Fldcw
+            | Mnemonic::Fldenv
+            | Mnemonic::Frstor
+            | Mnemonic::Fxrstor
+            | Mnemonic::Fxrstor64
+            | Mnemonic::Ldmxcsr
+            | Mnemonic::Fadd
+            | Mnemonic::Fiadd
+            | Mnemonic::Fsub
+            | Mnemonic::Fisub
+            | Mnemonic::Fsubr
+            | Mnemonic::Fisubr
+            | Mnemonic::Fmul
+            | Mnemonic::Fimul
+            | Mnemonic::Fdiv
+            | Mnemonic::Fidiv
+            | Mnemonic::Fdivr
+            | Mnemonic::Fidivr
+            | Mnemonic::Fcom
+            | Mnemonic::Fcomp
+            | Mnemonic::Ficom
+            | Mnemonic::Ficomp
+            | Mnemonic::Lgdt
+            | Mnemonic::Lidt
+            | Mnemonic::Lldt
+            | Mnemonic::Ltr
+            | Mnemonic::Lmsw
+            | Mnemonic::Invlpg
+    ) {
+        return false;
+    }
+    if i.op0_kind() != OpKind::Memory {
+        return matches!(m, Mnemonic::Xchg);
+    }
+    true
 }
 
 /// Decode the block at `pc` (see `Block`).
@@ -1124,14 +1249,13 @@ fn decode_block(ctx: &Context, pc: u32) -> Block {
             succ: Default::default(),
         };
     }
-    let mut info = InstructionInfoFactory::new();
     let mut code = Vec::with_capacity(32);
     let mut ins = Vec::with_capacity(8);
     let (mut instr, mut bytes) = (first, bytes);
     loop {
         let len = instr.len();
         code.extend_from_slice(bytes.get(..len).unwrap_or(&[]));
-        let writes = may_write(&mut info, &instr);
+        let writes = may_write(&instr);
         let flow = instr.flow_control();
         let next = instr.next_ip32();
         ins.push(Ins {
@@ -1313,11 +1437,11 @@ pub fn run(ctx: &mut Context, pc: u32) -> u32 {
     }
     // SEEN_FAST filters SEEN's hash lookups (once an address is in SEEN, it stays).
     let k = (pc.wrapping_mul(0x9E37_79B1) >> (32 - SEEN_FAST_SIZE.trailing_zeros())) as usize;
-    if !SEEN_FAST.with(|f| f.get(k).is_some_and(|c| c.get() == pc)) {
+    if pc == 0 || !SEEN_FAST.with(|f| f.get(k).is_some_and(|c| c.get() == pc)) {
         if !SEEN.with(|s| s.borrow().contains(&pc)) {
             note_entry(ctx, pc);
         }
-        if SEEN.with(|s| s.borrow().contains(&pc)) {
+        if pc != 0 && SEEN.with(|s| s.borrow().contains(&pc)) {
             SEEN_FAST.with(|f| f.get(k).map(|c| c.set(pc)));
         }
     }
@@ -1926,3 +2050,161 @@ mod tests_x87pc;
 mod tests_x87pc_vectors;
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests_xadd;
+
+#[cfg(test)]
+mod tests_may_write {
+    use super::may_write;
+    use iced_x86::{Decoder, DecoderOptions, InstructionInfoFactory, OpAccess};
+
+    /// Every instruction for which `iced-x86`'s `InstructionInfoFactory` reports any memory
+    /// write (or negative stack increment) must return `true` from our decoder-only `may_write`.
+    #[test]
+    fn may_write_covers_iced_info() {
+        let mut info = InstructionInfoFactory::new();
+        let mut checked = 0usize;
+        let mut missed = std::collections::BTreeSet::new();
+        let mut check_bytes = |bits: u32, buf: &[u8]| {
+            let mut d = Decoder::with_ip(bits, buf, 0x1000, DecoderOptions::NONE);
+            let i = d.decode();
+            if i.is_invalid() {
+                return;
+            }
+            checked += 1;
+            let iced_writes = i.stack_pointer_increment() < 0
+                || info.info(&i).used_memory().iter().any(|m| {
+                    matches!(
+                        m.access(),
+                        OpAccess::Write
+                            | OpAccess::CondWrite
+                            | OpAccess::ReadWrite
+                            | OpAccess::ReadCondWrite
+                    )
+                });
+            if iced_writes && !may_write(&i) {
+                missed.insert((bits, i.mnemonic(), i.code()));
+            }
+        };
+
+        for bits in [16u32, 32u32] {
+            // 1-byte opcodes with all 8 ModRM /reg values in both memory (mod=0, rm=0) and
+            // register (mod=3, rm=0) forms.
+            for op in 0u8..=0xff {
+                for modrm_base in [0x00u8, 0xc0u8] {
+                    for reg in 0u8..8 {
+                        let buf = [
+                            op,
+                            modrm_base | (reg << 3),
+                            0x01,
+                            0x02,
+                            0x03,
+                            0x04,
+                            0x05,
+                            0x06,
+                        ];
+                        check_bytes(bits, &buf);
+                    }
+                }
+            }
+            // 2-byte `0F xx` opcodes (plain and 66/F2/F3 prefixed).
+            for prefix in [None, Some(0x66u8), Some(0xf2u8), Some(0xf3u8)] {
+                for op in 0u8..=0xff {
+                    for modrm_base in [0x00u8, 0xc0u8] {
+                        for reg in 0u8..8 {
+                            let mut buf = [0u8; 10];
+                            let mut k = 0;
+                            if let Some(p) = prefix {
+                                buf[k] = p;
+                                k += 1;
+                            }
+                            buf[k] = 0x0f;
+                            buf[k + 1] = op;
+                            buf[k + 2] = modrm_base | (reg << 3);
+                            buf[k + 3] = 0x01;
+                            check_bytes(bits, &buf);
+                        }
+                    }
+                }
+            }
+            // 3-byte `0F 38 xx` and `0F 3A xx` opcodes (plain and 66/F2/F3 prefixed).
+            for map in [0x38u8, 0x3au8] {
+                for prefix in [None, Some(0x66u8), Some(0xf2u8), Some(0xf3u8)] {
+                    for op in 0u8..=0xff {
+                        for modrm in [0x00u8, 0xc0u8] {
+                            let mut buf = [0u8; 10];
+                            let mut k = 0;
+                            if let Some(p) = prefix {
+                                buf[k] = p;
+                                k += 1;
+                            }
+                            buf[k] = 0x0f;
+                            buf[k + 1] = map;
+                            buf[k + 2] = op;
+                            buf[k + 3] = modrm;
+                            buf[k + 4] = 0x01;
+                            check_bytes(bits, &buf);
+                        }
+                    }
+                }
+            }
+            // All mod=3 modrm values for 0F 01 / 0F AE / 0F A6 / 0F A7 (system/padlock/CET).
+            for prefix in [None, Some(0x66u8), Some(0xf2u8), Some(0xf3u8)] {
+                for op in [0x01u8, 0xa6u8, 0xa7u8, 0xaeu8] {
+                    for modrm in 0xc0u8..=0xff {
+                        let mut buf = [0u8; 8];
+                        let mut k = 0;
+                        if let Some(p) = prefix {
+                            buf[k] = p;
+                            k += 1;
+                        }
+                        buf[k] = 0x0f;
+                        buf[k + 1] = op;
+                        buf[k + 2] = modrm;
+                        check_bytes(bits, &buf);
+                    }
+                }
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "missed writes ({}): {missed:?}",
+            missed.len()
+        );
+        assert!(
+            checked > 20_000,
+            "sweep decoded too few instructions: {checked}"
+        );
+    }
+
+    #[test]
+    fn may_write_false_for_read_only_loads() {
+        for (name, bytes) in [
+            ("mov eax, [ecx]", &[0x8bu8, 0x01][..]),
+            ("add eax, [ecx]", &[0x03, 0x01]),
+            ("cmp [ecx], eax", &[0x39, 0x01]),
+            ("test [ecx], eax", &[0x85, 0x01]),
+            ("lea eax, [ecx+4]", &[0x8d, 0x41, 0x04]),
+            ("fld dword [ecx]", &[0xd9, 0x01]),
+            ("movss xmm0, [ecx]", &[0xf3, 0x0f, 0x10, 0x01]),
+            ("nop", &[0x90]),
+            ("cmpsd", &[0xa7]),
+            ("scasb", &[0xae]),
+        ] {
+            let mut d = Decoder::with_ip(32, bytes, 0x1000, DecoderOptions::NONE);
+            let i = d.decode();
+            assert!(!may_write(&i), "{name} should not count as a write");
+        }
+        for (name, bytes) in [
+            ("mov [ecx], eax", &[0x89u8, 0x01][..]),
+            ("xchg eax, [ecx]", &[0x87, 0x01]),
+            ("push eax", &[0x50]),
+            ("call rel32", &[0xe8, 0, 0, 0, 0]),
+            ("stosd", &[0xab]),
+            ("movsb", &[0xa4]),
+            ("fstp dword [ecx]", &[0xd9, 0x19]),
+        ] {
+            let mut d = Decoder::with_ip(32, bytes, 0x1000, DecoderOptions::NONE);
+            let i = d.decode();
+            assert!(may_write(&i), "{name} must count as a write");
+        }
+    }
+}
