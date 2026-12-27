@@ -219,9 +219,12 @@ fn text_goes_through_the_code_pages() {
 }
 
 #[test]
-fn replacing_the_source_remakes_the_text() {
+fn replacing_the_source_leaves_the_made_text() {
     in_own_process(
-        concat!(module_path!(), "::replacing_the_source_remakes_the_text"),
+        concat!(
+            module_path!(),
+            "::replacing_the_source_leaves_the_made_text"
+        ),
         || {
             let mut ctx = setup();
             let ctx = &mut ctx;
@@ -232,7 +235,8 @@ fn replacing_the_source_remakes_the_text() {
             let two = global(ctx, b"two\0");
             assert_eq!(SetClipboardData(ctx, CF_TEXT, two), two);
             let wide = GetClipboardData(ctx, CF_UNICODETEXT);
-            assert_eq!(global_bytes(ctx, wide), b"t\0w\0o\0\0\0");
+            // (testdata/clip_made.wine.txt, "replaced".)
+            assert_eq!(global_bytes(ctx, wide), b"o\0n\0e\0\0\0");
             assert!(CloseClipboard(ctx));
         },
     );

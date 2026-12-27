@@ -11,6 +11,7 @@ mod caret;
 mod caret_tests;
 #[cfg(test)]
 mod charcase_tests;
+mod clipboard_bitmap;
 mod clipboard_data;
 mod combo;
 mod controls;

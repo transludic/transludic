@@ -604,8 +604,9 @@ struct Clipboard {
     open: Option<(u32, u32)>,
     owner: u32,
     formats: Vec<Entry>,
-    /// The formats the owner is being asked for (WM_RENDERFORMAT), outermost first.
-    rendering: Vec<u32>,
+    /// The formats the owner is being asked for (WM_RENDERFORMAT), outermost first, each with
+    /// the thread asking.
+    rendering: Vec<(u32, u32)>,
     seq: u32,
     changed: bool,
     viewer: u32,
@@ -679,7 +680,7 @@ impl Clipboard {
             _ => entry,
         };
         if source.is_promise() {
-            if self.owner == 0 || self.rendering.contains(&source.format) {
+            if self.owner == 0 || self.rendering.iter().any(|&(_, f)| f == source.format) {
                 return Look::Ready(0);
             }
             return Look::Render {
@@ -735,9 +736,14 @@ fn tell_changed(ctx: &mut Context, notify: Option<Notify>, wait: bool) {
 }
 
 /// Free data the system made. (With no lock held: GlobalFree takes kernel32's.)
-fn free_made(ctx: &mut Context, handles: Vec<u32>) {
-    for h in handles {
-        crate::kernel32::GlobalFree(ctx, crate::Ptr::new(h));
+fn free_made(ctx: &mut Context, handles: Vec<(u32, u32)>) {
+    const CF_BITMAP: u32 = 2;
+    for (format, h) in handles {
+        if format == CF_BITMAP {
+            crate::gdi32::DeleteObject(ctx, crate::gdi32::HGDIOBJ::from_raw(h));
+        } else {
+            crate::kernel32::GlobalFree(ctx, crate::Ptr::new(h));
+        }
     }
 }
 
@@ -861,10 +867,10 @@ pub fn GetClipboardData(ctx: &mut Context, uFormat: u32) -> u32 {
                     return 0;
                 }
                 asked = true;
-                with_clipboard(|c| c.rendering.push(format));
+                with_clipboard(|c| c.rendering.push((thread, format)));
                 super::wnd::send_message(ctx, owner, WM_RENDERFORMAT, format, 0);
                 with_clipboard(|c| {
-                    if let Some(i) = c.rendering.iter().rposition(|&f| f == format) {
+                    if let Some(i) = c.rendering.iter().rposition(|&r| r == (thread, format)) {
                         c.rendering.remove(i);
                     }
                 });
@@ -920,7 +926,7 @@ fn keep_made(ctx: &mut Context, format: u32, made: u32) -> u32 {
         }
     });
     if made != 0 && kept != made {
-        free_made(ctx, vec![made]);
+        free_made(ctx, vec![(format, made)]);
     }
     kept
 }
@@ -1050,13 +1056,17 @@ pub(crate) fn forget_clipboard_window(ctx: &mut Context, hwnd: u32) {
 /// Thread `thread` ends: a clipboard it left open is closed (clipboard.c test_ClipboardOwner's
 /// open_and_empty_clipboard_thread).
 pub(crate) fn close_clipboard_of(ctx: &mut Context, thread: u32) {
-    let notify = with_clipboard(|c| c.open_here(thread).and_then(|_| c.close()));
+    let notify = with_clipboard(|c| {
+        c.rendering.retain(|&(t, _)| t != thread);
+        c.open_here(thread).and_then(|_| c.close())
+    });
     tell_changed(ctx, notify, false);
 }
 
 /// `close_clipboard_of` for a thread that runs no more (TerminateThread): nobody is told.
 pub(crate) fn release_clipboard(thread: u32) {
     with_clipboard(|c| {
+        c.rendering.retain(|&(t, _)| t != thread);
         if c.open_here(thread).is_some() {
             c.close();
         }

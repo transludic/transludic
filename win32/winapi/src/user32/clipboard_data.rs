@@ -4,17 +4,17 @@
 //! first), "Standard Clipboard Formats" (CF_LOCALE) and "Clipboard Operations" (delayed
 //! rendering). The order of the made formats is that of Wine's dlls/user32/tests/clipboard.c
 //! test_synthesized. Everything here works on a list; the program isn't called, except that
-//! `made_text` and `locale_data` allocate its global memory.
+//! `made_data` and `locale_data` allocate its global memory and bitmaps.
 
 use runtime::Context;
 
+use super::clipboard_bitmap::{Made, convert, is_bitmap_format};
+
 const CF_TEXT: u32 = 1;
 const CF_BITMAP: u32 = 2;
-const CF_METAFILEPICT: u32 = 3;
 const CF_OEMTEXT: u32 = 7;
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
-const CF_ENHMETAFILE: u32 = 14;
 pub(super) const CF_LOCALE: u32 = 16;
 const CF_DIBV5: u32 = 17;
 
@@ -48,22 +48,32 @@ fn set_one(list: &[Entry], formats: &[u32]) -> Option<u32> {
         .find(|&f| list.iter().any(|e| e.format == f && e.from.is_none()))
 }
 
-/// Add the formats the system makes of those on `list`; returns how many were added.
+/// Add the formats the system makes of those on `list`; returns how far the sequence number
+/// goes for them: one a format, but two at most for CF_LOCALE and the texts together (a lone
+/// CF_TEXT: testdata/clip_made.wine.txt; a text beside a promised one: clipboard.c
+/// test_messages).
 pub(super) fn add_made(list: &mut Vec<Entry>) -> u32 {
     let mut add = Vec::new();
-    // (The source preferred: Unicode text, as CF_OEMTEXT asked for beside a CF_TEXT asks the
-    // owner for CF_UNICODETEXT in clipboard.c's test_messages.)
-    if let Some(source) = set_one(list, &[CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT]) {
+    // Which text a text is made from when two were set: testdata/clip_made.wine.txt, and
+    // clipboard.c's test_messages (CF_OEMTEXT beside a CF_TEXT asks for CF_UNICODETEXT).
+    let text_sources = [
+        (CF_TEXT, [CF_OEMTEXT, CF_UNICODETEXT]),
+        (CF_OEMTEXT, [CF_UNICODETEXT, CF_TEXT]),
+        (CF_UNICODETEXT, [CF_TEXT, CF_OEMTEXT]),
+    ];
+    if set_one(list, &[CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT]).is_some() {
         add.push((CF_LOCALE, CF_LOCALE));
-        add.extend([CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT].map(|f| (f, source)));
+        for (format, sources) in text_sources {
+            if let Some(source) = set_one(list, &sources) {
+                add.push((format, source));
+            }
+        }
     }
-    if let Some(source) = set_one(list, &[CF_ENHMETAFILE, CF_METAFILEPICT]) {
-        add.extend([CF_ENHMETAFILE, CF_METAFILEPICT].map(|f| (f, source)));
-    }
+    // (Metafiles aren't converted into each other, so neither is listed for the other.)
     if let Some(source) = set_one(list, &[CF_DIB, CF_DIBV5, CF_BITMAP]) {
         add.extend([CF_BITMAP, CF_DIB, CF_DIBV5].map(|f| (f, source)));
     }
-    let mut added = 0u32;
+    let (mut texts, mut others) = (0u32, 0u32);
     for (format, from) in add {
         if !has(list, format) {
             list.push(Entry {
@@ -71,10 +81,14 @@ pub(super) fn add_made(list: &mut Vec<Entry>) -> u32 {
                 handle: 0,
                 from: Some(from),
             });
-            added = added.saturating_add(1);
+            if [CF_LOCALE, CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT].contains(&format) {
+                texts = texts.saturating_add(1);
+            } else {
+                others = others.saturating_add(1);
+            }
         }
     }
-    added
+    others.saturating_add(texts.min(2))
 }
 
 /// The owner is gone: its promises go, and what was to be made of them. True if any did.
@@ -95,8 +109,9 @@ pub(super) fn drop_promises(list: &mut Vec<Entry>) -> bool {
 }
 
 /// Put the program's data for `format` on `list`. Returns whether the format was there, and the
-/// handles of made data that no longer stand for anything (to be freed).
-pub(super) fn set_data(list: &mut Vec<Entry>, format: u32, handle: u32) -> (bool, Vec<u32>) {
+/// made data it replaces, as (format, handle), to be freed. What was made of `format`'s old data
+/// stays until the clipboard is emptied (testdata/clip_made.wine.txt).
+pub(super) fn set_data(list: &mut Vec<Entry>, format: u32, handle: u32) -> (bool, Vec<(u32, u32)>) {
     let mut stale = Vec::new();
     let new = Entry {
         format,
@@ -110,7 +125,7 @@ pub(super) fn set_data(list: &mut Vec<Entry>, format: u32, handle: u32) -> (bool
                 list.insert(i, new);
             } else {
                 // The program's own now: it takes its place after those.
-                stale.push(old.handle);
+                stale.push((format, old.handle));
                 list.push(new);
             }
             true
@@ -120,21 +135,15 @@ pub(super) fn set_data(list: &mut Vec<Entry>, format: u32, handle: u32) -> (bool
             false
         }
     };
-    for e in list.iter_mut() {
-        if e.from == Some(format) && e.format != format {
-            stale.push(e.handle);
-            e.handle = 0;
-        }
-    }
-    stale.retain(|&h| h != 0 && h != handle);
+    stale.retain(|&(_, h)| h != 0 && h != handle);
     (replaced, stale)
 }
 
 /// The data the system made, to be freed when the clipboard is emptied.
-pub(super) fn made_handles(list: &[Entry]) -> Vec<u32> {
+pub(super) fn made_handles(list: &[Entry]) -> Vec<(u32, u32)> {
     list.iter()
         .filter(|e| e.from.is_some() && e.handle != 0)
-        .map(|e| e.handle)
+        .map(|e| (e.format, e.handle))
         .collect()
 }
 
@@ -173,16 +182,30 @@ pub(super) fn locale_data(ctx: &mut Context) -> u32 {
     global_with(ctx, &locale.to_le_bytes())
 }
 
-/// New data in `format`, made of `source`'s data in the block `h`. 0 where there is none to make:
-/// bitmaps and metafiles aren't converted.
+/// New data in `format`, made of `source`'s data `h` (a global block; a bitmap for CF_BITMAP).
+/// 0 where there is none to make.
 pub(super) fn made_data(ctx: &mut Context, source: u32, h: u32, format: u32) -> u32 {
     let text = [CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT];
+    if is_bitmap_format(source) && is_bitmap_format(format) {
+        let block = if source == CF_BITMAP {
+            None
+        } else {
+            global_bytes(ctx, h)
+        };
+        return match convert(ctx, source, h, block.as_deref(), format) {
+            Some(Made::Bitmap(bitmap)) => bitmap,
+            Some(Made::Bytes(bytes)) => global_with(ctx, &bytes),
+            None => {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "user32",
+                    "GetClipboardData: no bitmap or DIB made of data that isn't a whole, uncompressed one (NULL)"
+                );
+                0
+            }
+        };
+    }
     if !text.contains(&source) || !text.contains(&format) {
-        crate::faked::faked!(
-            kind: "differs",
-            "user32",
-            "GetClipboardData: bitmaps and metafiles aren't converted into each other (NULL)"
-        );
         return 0;
     }
     let Some(bytes) = global_bytes(ctx, h) else {
