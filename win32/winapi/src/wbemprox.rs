@@ -284,22 +284,26 @@ pub mod IWbemLocator {
         )
     }
 
+    // Wine: dlls/wbemprox/tests/services.c test_IClientSecurity
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         query_interface(ctx, this, riid, ppvObject, IID_IWBEMLOCATOR, "IWbemLocator")
     }
 
+    // Wine: dlls/wbemprox/tests/services.c test_IClientSecurity
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         add_ref(this)
     }
 
+    // Wine: dlls/wbemprox/tests/services.c test_IClientSecurity
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         release(ctx, this)
     }
 
     /// The locale, the security flags and the context change nothing here.
+    // Wine: dlls/wbemprox/tests/services.c test_IWbemLocator
     #[win32_derive::dllexport]
     pub fn ConnectServer(
         ctx: &mut Context,
@@ -381,6 +385,7 @@ pub mod IWbemServices {
 
     /// IClientSecurity, which Windows' proxy also has, is refused: CoSetProxyBlanket is how
     /// programs reach it.
+    // Wine: dlls/wbemprox/tests/services.c test_IClientSecurity
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         query_interface(
@@ -393,17 +398,20 @@ pub mod IWbemServices {
         )
     }
 
+    // Wine: dlls/wbemprox/tests/services.c test_IClientSecurity
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         add_ref(this)
     }
 
+    // Wine: dlls/wbemprox/tests/services.c test_IClientSecurity
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         release(ctx, this)
     }
 
     /// The instances are there at once, so the flags matter only for WBEM_FLAG_FORWARD_ONLY.
+    // Wine: include/wbemcli.idl IWbemServices::CreateInstanceEnum
     #[win32_derive::dllexport]
     pub fn CreateInstanceEnum(
         ctx: &mut Context,
@@ -435,6 +443,7 @@ pub mod IWbemServices {
         hand_out(ctx, ppEnum, made, object)
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn OpenNamespace(
         _ctx: &mut Context,
@@ -448,11 +457,13 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn CancelAsyncCall(_ctx: &mut Context, _this: u32, _pSink: u32) -> u32 {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn QueryObjectSink(
         _ctx: &mut Context,
@@ -463,6 +474,7 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn GetObject(
         _ctx: &mut Context,
@@ -476,6 +488,7 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn GetObjectAsync(
         _ctx: &mut Context,
@@ -488,6 +501,7 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn PutClass(
         _ctx: &mut Context,
@@ -500,6 +514,7 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn PutClassAsync(
         _ctx: &mut Context,
@@ -512,6 +527,7 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn DeleteClass(
         _ctx: &mut Context,
@@ -524,6 +540,7 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn DeleteClassAsync(
         _ctx: &mut Context,
@@ -536,6 +553,7 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn CreateClassEnum(
         _ctx: &mut Context,
@@ -548,6 +566,7 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn CreateClassEnumAsync(
         _ctx: &mut Context,
@@ -560,6 +579,7 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn PutInstance(
         _ctx: &mut Context,
@@ -572,6 +592,7 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn PutInstanceAsync(
         _ctx: &mut Context,
@@ -584,6 +605,7 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn DeleteInstance(
         _ctx: &mut Context,
@@ -596,6 +618,7 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn DeleteInstanceAsync(
         _ctx: &mut Context,
@@ -608,6 +631,7 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn CreateInstanceEnumAsync(
         _ctx: &mut Context,
@@ -620,6 +644,7 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn ExecQuery(
         _ctx: &mut Context,
@@ -633,6 +658,7 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn ExecQueryAsync(
         _ctx: &mut Context,
@@ -646,6 +672,7 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn ExecNotificationQuery(
         _ctx: &mut Context,
@@ -659,6 +686,7 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn ExecNotificationQueryAsync(
         _ctx: &mut Context,
@@ -672,6 +700,7 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn ExecMethod(
         _ctx: &mut Context,
@@ -687,6 +716,7 @@ pub mod IWbemServices {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn ExecMethodAsync(
         _ctx: &mut Context,
@@ -730,23 +760,27 @@ pub mod IEnumWbemClassObject {
         )
     }
 
+    // Wine: dlls/wbemprox/tests/services.c test_IClientSecurity
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         let iid = IID_IENUMWBEMCLASSOBJECT;
         query_interface(ctx, this, riid, ppvObject, iid, "IEnumWbemClassObject")
     }
 
+    // Wine: dlls/wbemprox/tests/services.c test_IClientSecurity
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         add_ref(this)
     }
 
+    // Wine: dlls/wbemprox/tests/services.c test_IClientSecurity
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         release(ctx, this)
     }
 
     /// Microsoft, Reset: it fails for a forward-only enumerator (the code isn't given).
+    // Wine: dlls/wbemprox/tests/query.c test_IEnumWbemClassObject_Next
     #[win32_derive::dllexport]
     pub fn Reset(_ctx: &mut Context, this: u32) -> u32 {
         objects(|all| match all.get_mut(&this) {
@@ -760,6 +794,7 @@ pub mod IEnumWbemClassObject {
     }
 
     /// Nothing is waited for, whatever the timeout. At most the one instance is written.
+    // Wine: dlls/wbemprox/tests/query.c test_IEnumWbemClassObject_Next
     #[win32_derive::dllexport]
     pub fn Next(
         ctx: &mut Context,
@@ -800,6 +835,7 @@ pub mod IEnumWbemClassObject {
     }
 
     /// Microsoft, Clone: a copy at the same position; not for a forward-only enumerator.
+    // Wine: include/wbemcli.idl IEnumWbemClassObject::Clone
     #[win32_derive::dllexport]
     pub fn Clone(ctx: &mut Context, this: u32, ppEnum: u32) -> u32 {
         if ppEnum == 0 || !put(ctx, ppEnum, 0) {
@@ -815,11 +851,13 @@ pub mod IEnumWbemClassObject {
         hand_out(ctx, ppEnum, made, Object { refs: 1, ..object })
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn NextAsync(_ctx: &mut Context, _this: u32, _uCount: u32, _pSink: u32) -> u32 {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn Skip(_ctx: &mut Context, _this: u32, _lTimeout: u32, _nCount: u32) -> u32 {
         E_NOT_SUPPORTED
@@ -873,23 +911,27 @@ pub mod IWbemClassObject {
         )
     }
 
+    // Wine: dlls/wbemprox/tests/services.c test_IClientSecurity
     #[win32_derive::dllexport]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         let iid = IID_IWBEMCLASSOBJECT;
         query_interface(ctx, this, riid, ppvObject, iid, "IWbemClassObject")
     }
 
+    // Wine: dlls/wbemprox/tests/services.c test_IClientSecurity
     #[win32_derive::dllexport]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         add_ref(this)
     }
 
+    // Wine: dlls/wbemprox/tests/services.c test_IClientSecurity
     #[win32_derive::dllexport]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         release(ctx, this)
     }
 
     /// The VARIANT is the caller's to clear; it isn't written on an error.
+    // Wine: dlls/wbemprox/tests/query.c test_Win32_ComputerSystem
     #[win32_derive::dllexport]
     pub fn Get(
         ctx: &mut Context,
@@ -947,11 +989,13 @@ pub mod IWbemClassObject {
         S_OK
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn GetQualifierSet(_ctx: &mut Context, _this: u32, _ppQualSet: u32) -> u32 {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn Put(
         _ctx: &mut Context,
@@ -964,11 +1008,13 @@ pub mod IWbemClassObject {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn Delete(_ctx: &mut Context, _this: u32, _wszName: u32) -> u32 {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn GetNames(
         _ctx: &mut Context,
@@ -981,11 +1027,13 @@ pub mod IWbemClassObject {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn BeginEnumeration(_ctx: &mut Context, _this: u32, _lEnumFlags: u32) -> u32 {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn Next(
         _ctx: &mut Context,
@@ -999,11 +1047,13 @@ pub mod IWbemClassObject {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn EndEnumeration(_ctx: &mut Context, _this: u32) -> u32 {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn GetPropertyQualifierSet(
         _ctx: &mut Context,
@@ -1014,11 +1064,13 @@ pub mod IWbemClassObject {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn Clone(_ctx: &mut Context, _this: u32, _ppCopy: u32) -> u32 {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn GetObjectText(
         _ctx: &mut Context,
@@ -1029,6 +1081,7 @@ pub mod IWbemClassObject {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn SpawnDerivedClass(
         _ctx: &mut Context,
@@ -1039,16 +1092,19 @@ pub mod IWbemClassObject {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn SpawnInstance(_ctx: &mut Context, _this: u32, _lFlags: u32, _ppNewInstance: u32) -> u32 {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn CompareTo(_ctx: &mut Context, _this: u32, _lFlags: u32, _pCompareTo: u32) -> u32 {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn GetPropertyOrigin(
         _ctx: &mut Context,
@@ -1059,11 +1115,13 @@ pub mod IWbemClassObject {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn InheritsFrom(_ctx: &mut Context, _this: u32, _strAncestor: u32) -> u32 {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn GetMethod(
         _ctx: &mut Context,
@@ -1076,6 +1134,7 @@ pub mod IWbemClassObject {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn PutMethod(
         _ctx: &mut Context,
@@ -1088,16 +1147,19 @@ pub mod IWbemClassObject {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn DeleteMethod(_ctx: &mut Context, _this: u32, _wszName: u32) -> u32 {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn BeginMethodEnumeration(_ctx: &mut Context, _this: u32, _lEnumFlags: u32) -> u32 {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn NextMethod(
         _ctx: &mut Context,
@@ -1110,11 +1172,13 @@ pub mod IWbemClassObject {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn EndMethodEnumeration(_ctx: &mut Context, _this: u32) -> u32 {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn GetMethodQualifierSet(
         _ctx: &mut Context,
@@ -1125,6 +1189,7 @@ pub mod IWbemClassObject {
         E_NOT_SUPPORTED
     }
 
+    // Not implemented: the wrapper logs the call by name (faked::builtin).
     #[win32_derive::dllexport]
     pub fn GetMethodOrigin(
         _ctx: &mut Context,

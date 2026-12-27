@@ -2324,6 +2324,7 @@ pub fn glGetBufferSubDataARB(ctx: &mut Context, target: u32, offset: u32, size: 
 pub fn glMapBufferARB(ctx: &mut Context, target: u32, _access: u32) -> u32 {
     with(|f| f.map_buffer(ctx, target)).unwrap_or(0)
 }
+// Wine: include/wine/wgl.h glGetBufferPointervARB
 pub fn glGetBufferPointervARB(ctx: &mut Context, target: u32, pname: u32, params: u32) {
     if let Some(Some(pointer)) = with(|f| f.buffer_map_pointer(target, pname)) {
         write_map_pointer(ctx, "glGetBufferPointerv", params, pointer);

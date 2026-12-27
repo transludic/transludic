@@ -598,6 +598,7 @@ pub fn glIsProgramARB(ctx: &mut Context, a0: u32) -> u32 {
 }
 
 /// GL_ARB_vertex_buffer_object (never compiled into display lists, as every query).
+// Wine: include/wine/wgl.h glGetBufferPointervARB
 #[win32_derive::dllexport]
 pub fn glGetBufferPointervARB(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     if !list::outside_begin_end() {
@@ -788,6 +789,7 @@ pub fn glGetBufferSubData(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32)
 }
 
 /// OpenGL 1.5's name.
+// Wine: include/wine/wgl.h glGetBufferPointervARB
 #[win32_derive::dllexport]
 pub fn glGetBufferPointerv(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     glGetBufferPointervARB(ctx, a0, a1, a2)

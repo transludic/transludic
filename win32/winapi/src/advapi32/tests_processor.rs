@@ -141,7 +141,7 @@ fn sizes_and_more_data() {
                 (0, REG_SZ, n, want),
                 "{name}, wide {wide}"
             );
-            let (r, _, size, _) = query(&mut ctx, key, name, n - 1, wide);
+            let (r, _, size, _) = query(&mut ctx, key, name, n.wrapping_sub(1), wide);
             assert_eq!((r, size), (234, n), "{name}, wide {wide}");
         }
     }

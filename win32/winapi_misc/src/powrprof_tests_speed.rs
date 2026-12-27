@@ -48,7 +48,7 @@ fn dxdiag_processor(ctx: &mut Context) -> String {
         .chain(IDxDiagContainer::EXPORTS)
         .enumerate()
     {
-        crate::kernel32::register_export("dxdiagn", m, 0x100 + i as u32);
+        crate::kernel32::register_export("dxdiagn", m, 0x100u32.wrapping_add(i as u32));
     }
     let (riid, out, params, name, var) = (0x2200, 0x2210, 0x2220, 0x2300, 0x2400);
     // IID_IDxDiagProvider (include/dxdiag.h): {9C6B4CB0-23F8-49CC-A3ED-45A55000A6D2}.

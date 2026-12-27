@@ -68,7 +68,7 @@ fn a_64_bit_program() {
         let identifier = "Intel64 Family 6 Model 106 Stepping 0"; // to be recorded: advapi32_processor.c
         assert_eq!(
             query(&mut ctx, key, "Identifier"),
-            (0, 1, identifier.len() as u32 + 1)
+            (0, 1, (identifier.len() as u32).wrapping_add(1))
         );
         assert_eq!(ctx.memory.read_str(DATA), identifier);
         assert_eq!(query(&mut ctx, key, "VendorIdentifier"), (0, 1, 13));
