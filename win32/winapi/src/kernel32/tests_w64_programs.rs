@@ -98,8 +98,13 @@ fn write_process_memory_x64() {
 
 #[test]
 fn mb_cur_max_func_of_the_c_locale() {
-    let mut ctx = crate::test_util::context();
-    assert_eq!(crate::msvcrt::___mb_cur_max_func(&mut ctx), 1);
+    in_own_process(
+        concat!(module_path!(), "::mb_cur_max_func_of_the_c_locale"),
+        || {
+            let mut ctx = process();
+            assert_eq!(crate::msvcrt::___mb_cur_max_func(&mut ctx), 1);
+        },
+    );
 }
 
 #[cfg(feature = "x64")]

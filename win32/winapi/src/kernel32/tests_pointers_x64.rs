@@ -309,6 +309,7 @@ mod x64 {
             let mut ctx = process();
             // Two modules at least, so that an element's stride shows.
             for dll in ["advapi32.dll", "user32.dll"] {
+                crate::kernel32::register_export(dll, "Test", 0x100);
                 put(&mut ctx, 0x4000, dll);
                 assert_ne!(LoadLibraryA(&mut ctx, Ptr::new(0x4000)), 0, "{dll}");
             }
