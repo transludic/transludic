@@ -147,26 +147,13 @@ pub fn handed(ll: &str) -> BTreeSet<u32> {
     out
 }
 
-/// Cross-check the emission-time recorded `handed` set against the text-scanning oracle `handed`
-/// (plus the trailing `pc` argument of `@tcir_ret_jump` calls on non-packed register rows).
+/// Cross-check the emission-time recorded `handed` set against the text-scanning oracle `handed`.
 /// Non-packed targets must match exactly; ARM64 packed `Row::ret` hides constant exit PCs behind
 /// `shl` so the recorded set is a superset of what the text scan can see.
 #[cfg(test)]
 pub(super) fn verify_handed(ll: &str, recorded: &BTreeSet<u32>, packed: bool) {
-    let mut oracle = handed(ll);
+    let oracle = handed(ll);
     if !packed {
-        for l in ll.lines() {
-            if !l.starts_with("define ")
-                && !l.starts_with("declare ")
-                && let Some((_, args)) = l.split_once("@tcir_ret_jump(")
-                && let Some((inside, _)) = args.split_once(')')
-                && let Some(last) = inside.rsplit(',').next()
-                && let Some(val) = last.trim().strip_prefix("i32 ")
-                && let Some(pc) = parse_const_pc(val.trim())
-            {
-                oracle.insert(pc);
-            }
-        }
         assert_eq!(
             recorded,
             &oracle,
@@ -180,6 +167,144 @@ pub(super) fn verify_handed(ll: &str, recorded: &BTreeSet<u32>, packed: bool) {
             "recorded handed PCs missed oracle PCs on packed target: missing {:?} (recorded={recorded:?}, oracle={oracle:?})",
             oracle.difference(recorded).collect::<Vec<_>>()
         );
+    }
+}
+
+/// Cross-check the emission-time `Narrow` switch cases against the legacy text-scanning oracle:
+/// 1. Every key of `@frame_{r.pc:x}` (when emitted) that is an entry of `r` must appear in the
+///    final switch (catches H542 owner-resume omissions).
+/// 2. Every entry PC of `r` found in `ll` by legacy `named()`, minus an explicit enumerated list
+///    of accepted false-positive line kinds, must appear in the final switch (catches H544
+///    forgotten `narrow(pc)` sites).
+#[cfg(test)]
+pub(super) fn verify_narrow(r: &Region, ll: &str, cases: Option<&BTreeSet<u32>>) {
+    let all_entries: BTreeSet<u32> = r.entries.iter().map(|e| e.0).collect();
+
+    // 1. Every key in `@frame_{r.pc:x}` that is an entry of `r` must be in `cases`.
+    let frame_def = format!("define internal i64 @frame_{:x}(", r.pc);
+    if let Some((_, rest)) = ll.split_once(&frame_def)
+        && let Some((body, _)) = rest.split_once("\n}")
+    {
+        let mut frame_pcs = BTreeSet::new();
+        for l in body.lines() {
+            let t = l.trim_start();
+            if let Some(after) = t.strip_prefix("i32 ")
+                && let Some((num, _)) = after.split_once(", label %")
+                && let Some(pc) = parse_const_pc(num.trim())
+                && all_entries.contains(&pc)
+            {
+                frame_pcs.insert(pc);
+            }
+        }
+        if !frame_pcs.is_empty() {
+            let frame_called = ll.contains(&format!("call i64 @frame_{:x}(", r.pc));
+            if let Some(cases) = cases {
+                let missing: Vec<u32> = frame_pcs.difference(cases).copied().collect();
+                assert!(
+                    missing.is_empty(),
+                    "Narrow switch for {:x} omitted @frame_{:x} keys: {missing:x?} (cases={cases:x?})",
+                    r.pc,
+                    r.pc
+                );
+            } else if frame_called {
+                panic!(
+                    "function {:x} calls @frame_{:x} with keys {frame_pcs:x?} but emitted no narrowed switch",
+                    r.pc, r.pc
+                );
+            }
+        }
+    }
+
+    let Some(cases) = cases else {
+        return;
+    };
+    let unkept: BTreeSet<u32> = all_entries.difference(cases).copied().collect();
+    if unkept.is_empty() {
+        return;
+    }
+
+    let is_accepted_false_positive = |line: &str| -> bool {
+        let l = line.trim_start();
+        if keeps_or_compares(l)
+            || l.starts_with("switch i32 %pc_in,")
+            || l.starts_with("%primary = icmp")
+        {
+            return true;
+        }
+        // Attention poll PC (in-place poll; never enters the switch).
+        if l.contains("@tcir_attn_slow(") {
+            return true;
+        }
+        // Return address passed as `%dead_return` to `@t_X_ret` or `@t_X_fast`, or in
+        // `call_primary`'s return PC phi.
+        if (l.contains("call i64 @t_") && l.contains("_ret("))
+            || (l.contains("call { i32, i32 } @t_") && l.contains("_fast("))
+            || l.contains(" = phi ")
+        {
+            return true;
+        }
+        // Runtime helper calls (not switch entries).
+        if [
+            "@tcir_divide_error(",
+            "@tcir_leave(",
+            "@tcir_trap(",
+            "@tcir_ret_flags_trap(",
+            "@tcir_finish(",
+            "@tcir_entry_hook(",
+            "@tcir_call_nested(",
+            "@tcir_call_skipped(",
+            "@tcir_dispatch(",
+            "@tcir_call(",
+            "@tcir_jump(",
+            "@tcir_ret_dispatch(",
+            "@tcir_ret_jump(",
+            "@tcir_left(",
+            "@tcir_real_",
+            "@tcir_dos(",
+            "@tcir_vga_",
+        ]
+        .iter()
+        .any(|h| l.contains(h))
+        {
+            return true;
+        }
+        // Indirect-jump or predicted-call switches (not `%pc_in`); `@frame_X` keys were already
+        // checked above.
+        if l.starts_with("switch i32 ") || (l.starts_with("i32 ") && l.contains(", label %")) {
+            return true;
+        }
+        // Pure scalar/ALU/GEP/select/zext instructions holding a guest `Op::Const`.
+        [
+            " = add ",
+            " = sub ",
+            " = mul ",
+            " = and ",
+            " = or ",
+            " = xor ",
+            " = shl ",
+            " = lshr ",
+            " = ashr ",
+            " = select ",
+            " = zext ",
+            " = getelementptr ",
+            " = insertelement ",
+            " = insertvalue ",
+        ]
+        .iter()
+        .any(|op| l.contains(op))
+    };
+
+    for line in ll.lines() {
+        if is_accepted_false_positive(line) {
+            continue;
+        }
+        for pc in constants(line).map(pc_of) {
+            assert!(
+                !unkept.contains(&pc),
+                "Narrow switch for {:x} omitted entry {pc:#x} referenced by line: {line}",
+                r.pc
+            );
+        }
     }
 }
 
@@ -219,14 +344,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "recorded handed PCs differ from text oracle")]
-    fn verify_handed_catches_omitted_ret_jump_pc() {
-        let ll = "define hidden { i32, double } @tr_1000(i32 %eax, ptr %st, ptr %mem, i32 %pc_in) {\n  %rj = call x86_regcallcc { i32, double } @tcir_ret_jump(i32 %eax, ptr %st, ptr %mem, i32 68608)\n  ret { i32, double } %rj\n}\n";
-        let omitted = BTreeSet::new();
-        verify_handed(ll, &omitted, false);
-    }
-
-    #[test]
     #[should_panic(expected = "recorded handed PCs missed oracle PCs on packed target")]
     fn verify_handed_packed_catches_omitted_pc() {
         let ll = "define i64 @t_1000(ptr %st, ptr %mem, i32 %pc_in) {\n  %a = call i64 @tcir_jump(ptr %st, i32 4096)\n  ret i64 %a\n}\n";
@@ -258,34 +375,28 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "narrow missing omitted entry")]
-    fn narrow_catches_omitted_pc_against_named_oracle() {
+    #[should_panic(expected = "omitted @frame_1000 keys")]
+    fn verify_narrow_catches_omitted_frame_key() {
         let r = Region {
             pc: 0x1000,
             entries: vec![(0x1000, 0), (0x1010, 1)],
             ..Region::default()
         };
-        let enter: BTreeSet<u32> = [0x1000].into_iter().collect();
-        let narrow = Narrow {
+        let ll = "define internal i64 @frame_1000(i32 %pc, i32 %sp, i32 %bp) noinline {\n  switch i32 %pc, label %unknown [\n    i32 4112, label %at4112\n    i32 4096, label %start\n  ]\n}\n";
+        let cases: BTreeSet<u32> = [0x1000].into_iter().collect();
+        verify_narrow(&r, ll, Some(&cases));
+    }
+
+    #[test]
+    #[should_panic(expected = "omitted entry 0x1010 referenced by line")]
+    fn verify_narrow_catches_omitted_resume_pc() {
+        let r = Region {
             pc: 0x1000,
-            enter: &enter,
-            cases: RefCell::new(None),
-            used: RefCell::new(BTreeSet::new()),
+            entries: vec![(0x1000, 0), (0x1010, 1)],
+            ..Region::default()
         };
-        let _ = narrow.select(&r, &r.entries);
         let ll = "  %r = tail call i64 @t_1000_resume(ptr %st, ptr %mem, i32 4112)\n";
-        let recorded_missing = narrow.missing(&r);
-        let cases = narrow.cases.borrow();
-        let unkept: BTreeSet<u32> = r
-            .entries
-            .iter()
-            .map(|e| e.0)
-            .filter(|pc| !cases.as_ref().unwrap().contains(pc))
-            .collect();
-        let oracle_missing = named(ll, &unkept);
-        assert!(
-            recorded_missing.is_superset(&oracle_missing),
-            "narrow missing omitted entry: recorded={recorded_missing:?}, oracle={oracle_missing:?}"
-        );
+        let cases: BTreeSet<u32> = [0x1000].into_iter().collect();
+        verify_narrow(&r, ll, Some(&cases));
     }
 }

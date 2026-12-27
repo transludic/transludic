@@ -797,7 +797,6 @@ impl Lx<'_> {
             );
             self.label(redir_bb);
             self.store_state(S_FLAGS, flags);
-            self.fn_rec.hand_str(pc);
             let ctag = self.fresh("rj");
             let ctext = self.row_call(&ctag, How::Call, "@tcir_ret_jump", &call_args(regs, pc));
             self.body += &ctext;
@@ -2640,6 +2639,11 @@ pub(super) fn emit_bodies(
         let start = out.len();
         f.frame(out, r.pc);
         record.check_functions(&out[start..]);
+        if let Some(n) = narrow_r {
+            let mut used = n.used.borrow_mut();
+            used.insert(r.pc);
+            used.extend(f.owners[&r.pc].keys().copied());
+        }
     }
     let dyn_tso = if links.tso && !r.dos && tso::has_guest_mem(r) {
         tso::TsoMode::Dynamic

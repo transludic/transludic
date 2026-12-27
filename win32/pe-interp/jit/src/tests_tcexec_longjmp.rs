@@ -2063,3 +2063,128 @@ fn h23_unread_ret_addr_tracks_stored_and_passed_stack_pointers() {
         assert_eq!(l.ctx.cpu.regs.eax, ret_addr);
     }
 }
+
+/// H542: when `plan.kept` narrows a function's switch (omitting a shared continuation block `K`
+/// owned by another function) while `plan.bodies.owners` includes `K` in `@frame_X`, `X`'s entry
+/// switch must still list `K` on both native (`tm_X`) and wasm32 (`tr_X`) register bodies so
+/// `check_owner_resume` resumes cleanly instead of hitting `EXIT_ENTRY`.
+#[test]
+fn owner_resume_keeps_unkept_frame_target_h542() {
+    use crate::tests_tcexec_body::link_regions;
+    use crate::tests_tcexec_fns::install_leaf;
+    use runtime::{CPU, Memory};
+    use std::collections::BTreeSet;
+
+    let _serial = crate::tests_exec::serial();
+    let round = b(|a| {
+        let (mut again, mut inner) = (a.create_label(), a.create_label());
+        let (mut jump, mut back) = (a.create_label(), a.create_label());
+        let mut out = a.create_label();
+        enter_round(a)?;
+        a.push(3)?;
+        a.set_label(&mut again)?;
+        a.cmp(ebx, 2)?;
+        a.jne(inner)?;
+        a.push(BUF)?;
+        a.call(at(1) as u64)?;
+        a.pop(ecx)?;
+        a.test(eax, eax)?;
+        a.jnz(back)?;
+        a.set_label(&mut inner)?;
+        a.test(ebx, ebx)?;
+        a.jz(jump)?;
+        a.lea(eax, dword_ptr(ebx - 1))?;
+        a.push(eax)?;
+        a.call(CODE as u64)?;
+        a.mov(dword_ptr(RESULT + 0xf0), eax)?;
+        a.jmp(out)?;
+        a.set_label(&mut jump)?;
+        a.mov(edx, BUF)?;
+        a.mov(eax, 0x77)?;
+        a.call(at(2) as u64)?;
+        a.set_label(&mut back)?;
+        a.mov(edx, dword_ptr(ebp - 16))?;
+        a.shl(edx, 5)?;
+        a.add(edx, RESULT)?;
+        note(a)?;
+        a.mov(dword_ptr(edx + 20), eax)?;
+        a.dec(dword_ptr(ebp - 16))?;
+        a.jnz(again)?;
+        a.set_label(&mut out)?;
+        leave_round(a)
+    });
+    let setjmp = b(|a| {
+        a.mov(edx, dword_ptr(esp + 4))?;
+        save(a)
+    });
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let regions = vec![
+        install_leaf(&mut ctx, at(0), round),
+        install_leaf(&mut ctx, at(1), setjmp),
+        install_leaf(&mut ctx, at(2), b(restore)),
+    ];
+    let next = after_call(&ctx, at(1));
+    assert_ne!(next, CODE);
+    // Simulate `kept.list(CODE)` omitting `next` (e.g. a shared continuation block owned by
+    // another function where `kept.keeps(next)` is true) while `facts.owners[CODE]` retains it.
+    let kept: HashMap<u32, BTreeSet<u32>> = [
+        (at(0), BTreeSet::from([at(0)])),
+        (at(1), BTreeSet::from([at(1)])),
+        (at(2), BTreeSet::from([at(2)])),
+    ]
+    .into_iter()
+    .collect();
+    let make_facts = || {
+        let mut facts = BodyFacts::default();
+        facts.owners.insert(CODE, [(next, (true, -4))].into());
+        facts
+    };
+
+    // Verify wasm32 register body also keeps `next` in its switch.
+    let by_pc: HashMap<u32, &crate::ir::Region> = regions.iter().map(|r| (r.pc, r)).collect();
+    let mut wasm_plan = crate::llvm::Indirect::new(&regions, &[], |_| true);
+    wasm_plan.registers = Some(&crate::calls::WASM32);
+    wasm_plan.wasm = true;
+    wasm_plan.kept = Some(kept.clone());
+    wasm_plan.kept_wasm = Some(kept.clone());
+    wasm_plan.bodies = make_facts();
+    let wasm_ll = crate::llvm::module_tc_body(
+        &regions[0],
+        &by_pc,
+        &|pc| Some(format!("tcc_{pc:x}")),
+        &wasm_plan,
+        &crate::calls::WASM32,
+    );
+    assert!(
+        wasm_ll.contains(&format!("i32 {}, label %", next as i32)),
+        "wasm32 switch must retain @frame_X owner key {next:#x}:\n{wasm_ll}"
+    );
+
+    // Execute natively with `plan.kept` and `facts.owners` both active.
+    let Some(mut l) = link_regions(
+        "h542_owner_kept",
+        ctx,
+        &regions,
+        &BTreeSet::new(),
+        |pc| pc,
+        |plan| {
+            plan.kept = Some(kept);
+            plan.bodies = make_facts();
+        },
+    ) else {
+        return;
+    };
+    assert!(
+        l.text[0].contains(&format!("i32 {}, label %", next as i32)),
+        "native tm_ switch must retain @frame_X owner key {next:#x}:\n{}",
+        l.text[0]
+    );
+    assert_eq!(run(&mut l, two_rounds_down), 1);
+}

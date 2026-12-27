@@ -95,10 +95,11 @@ impl Lx<'_> {
             runtime::exit_kind::pack(EXIT_RET, pc)
         );
         self.label(jump);
-        self.fn_rec.call_static(callee, &["ptr", "ptr", "i32"]);
+        let args_s = format!("ptr %st, ptr %mem, i32 {pc}");
+        self.fn_rec.call_from_args(callee, &args_s);
         let _ = writeln!(
             self.body,
-            "  %{t}r = musttail call i64 {callee}(ptr %st, ptr %mem, i32 {pc})\n  ret i64 %{t}r"
+            "  %{t}r = musttail call i64 {callee}({args_s})\n  ret i64 %{t}r"
         );
     }
 }

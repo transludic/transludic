@@ -241,19 +241,30 @@ impl Row {
         (8, word, fp)
     }
 
-    fn list(&self, regs: [&str; 8], state: [String; 3], unused: &str) -> String {
-        let regs = ORDER.map(|k| format!("i32{}", regs[k])).into_iter();
+    fn list(&self, regs: [&str; 8], state: [&str; 3], unused: &str) -> String {
+        let types = self.param_types();
+        let mut ops: Vec<String> = Vec::with_capacity(types.len());
         match self.leading {
             Some(n) => {
-                let unused = (0..n).map(|k| match unused {
-                    "%" => format!("i64 %unused{k}"),
-                    u => format!("i64{u}"),
-                });
-                state.into_iter().chain(unused).chain(regs).collect()
+                ops.extend(state.into_iter().map(str::to_string));
+                ops.extend((0..n).map(|k| match unused {
+                    "%" => format!(" %unused{k}"),
+                    u => u.to_string(),
+                }));
+                ops.extend(ORDER.map(|k| regs[k].to_string()));
             }
-            None => regs.chain(state).collect::<Vec<_>>(),
+            None => {
+                ops.extend(ORDER.map(|k| regs[k].to_string()));
+                ops.extend(state.into_iter().map(str::to_string));
+            }
         }
-        .join(", ")
+        assert_eq!(types.len(), ops.len());
+        types
+            .iter()
+            .zip(ops)
+            .map(|(ty, op)| format!("{ty}{op}"))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// `declare` of the body `name`.
@@ -267,7 +278,7 @@ impl Row {
             "declare {vis} {}{} @{name}({}){}\n",
             space(self.convention),
             self.result(),
-            self.list([""; 8], ["ptr".into(), "ptr".into(), "i32".into()], ""),
+            self.list([""; 8], ["", "", ""], ""),
             self.attribute,
         )
     }
@@ -301,7 +312,7 @@ impl Row {
             self.result(),
             self.list(
                 regs.each_ref().map(|r| r.as_str()),
-                ["ptr %st".into(), "ptr %mem".into(), "i32 %pc_in".into()],
+                [" %st", " %mem", " %pc_in"],
                 "%",
             ),
             self.attribute,
@@ -311,13 +322,14 @@ impl Row {
     /// Call `callee` (`@name` or a pointer). `Jump` includes the return.
     pub fn call(&self, tag: &str, how: How, callee: &str, a: &Args) -> String {
         let regs = a.regs.map(|r| format!(" {r}"));
+        let state = [
+            format!(" {}", a.st),
+            format!(" {}", a.mem),
+            format!(" {}", a.pc),
+        ];
         let args = self.list(
             regs.each_ref().map(|r| r.as_str()),
-            [
-                format!("ptr {}", a.st),
-                format!("ptr {}", a.mem),
-                format!("i32 {}", a.pc),
-            ],
+            state.each_ref().map(|s| s.as_str()),
             " poison",
         );
         let marker = match how {

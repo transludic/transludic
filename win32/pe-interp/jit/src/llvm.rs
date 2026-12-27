@@ -4023,11 +4023,12 @@ impl Lx<'_> {
                     "  {me}r = call i32 @tcir_call_skipped(ptr %st, i32 {t}, i32 %skip, ptr @{callee})"
                 );
             } else {
-                self.fn_rec.call_static(&callee, &["ptr", "i32"]);
+                let args_s = format!("ptr %st, i32 {t}");
+                self.fn_rec.call_from_args(&callee, &args_s);
                 if callee == "tcir_dispatch" {
                     self.fn_rec.hand_str(&t);
                 }
-                let _ = writeln!(self.body, "  {me}r = call i32 @{callee}(ptr %st, i32 {t})");
+                let _ = writeln!(self.body, "  {me}r = call i32 @{callee}({args_s})");
             }
             if private {
                 self.dispatch_state(true);
@@ -5676,7 +5677,7 @@ fn emit_linked(
     } else {
         plan.entries_of(r)
     };
-    let (ll, record, handed) = loop {
+    let (ll, record, handed, final_cases) = loop {
         let narrow = enter.as_ref().map(|enter| entries::Narrow {
             pc: r.pc,
             enter,
@@ -5688,17 +5689,22 @@ fn emit_linked(
             ..links
         };
         let (ll, record, handed) = module_tc_inner(regions, resolve, native, &regions[1..], links);
-        let more = narrow.map(|n| n.missing(r)).unwrap_or_default();
+        let more = narrow.as_ref().map(|n| n.missing(r)).unwrap_or_default();
+        let final_cases = narrow.and_then(|n| n.cases.into_inner());
         match &mut enter {
             Some(enter) if !more.is_empty() => enter.extend(more),
-            _ => break (ll, record, handed),
+            _ => break (ll, record, handed, final_cases),
         }
     };
+    let _ = &final_cases;
     record.verify();
     #[cfg(test)]
     {
         record.verify_against_text(&ll);
         entries::verify_handed(&ll, &handed, links.row.is_some_and(|row| row.packed()));
+        if enter.is_some() {
+            entries::verify_narrow(r, &ll, final_cases.as_ref());
+        }
         crate::tests_tcgeneric::written(native, &ll);
         // A text with chunk jumps is for x86-64 alone (PLAIN_VARIANT): no wasm copy to match.
         if !native && !links.wasm && !links.chunk_tail {
@@ -6847,39 +6853,14 @@ fn emit_with<'a>(
         && !leaves.iter().any(|l| l.pc == r.pc);
     let borrowed_check =
         links.reusable.contains(&r.pc) && (guarded_regs || callback_body && !leaf::eligible(r));
-    let (params, regs, resume_args, ret_args): (
-        &str,
-        &str,
-        &'static [&'static str],
-        &'static [&'static str],
-    ) = if borrowed_check && !guarded_regs {
-        (
-            "ptr %st, ptr %checked",
-            "%st",
-            &["ptr", "ptr", "ptr", "i32"],
-            &["ptr", "ptr", "ptr", "i32", "i64"],
-        )
+    let (params, regs) = if borrowed_check && !guarded_regs {
+        ("ptr %st, ptr %checked", "%st")
     } else if borrowed_check {
-        (
-            "ptr %st, ptr %leaf_regs, ptr %checked",
-            "%leaf_regs",
-            &["ptr", "ptr", "ptr", "ptr", "i32"],
-            &["ptr", "ptr", "ptr", "ptr", "i32", "i64"],
-        )
+        ("ptr %st, ptr %leaf_regs, ptr %checked", "%leaf_regs")
     } else if guarded_regs {
-        (
-            "ptr %st, ptr %leaf_regs",
-            "%leaf_regs",
-            &["ptr", "ptr", "ptr", "i32"],
-            &["ptr", "ptr", "ptr", "i32", "i64"],
-        )
+        ("ptr %st, ptr %leaf_regs", "%leaf_regs")
     } else {
-        (
-            "ptr %st",
-            "%st",
-            &["ptr", "ptr", "i32"],
-            &["ptr", "ptr", "i32", "i64"],
-        )
+        ("ptr %st", "%st")
     };
     let hook_entry = r.hooked
         && tc.is_some()
@@ -7175,6 +7156,7 @@ fn emit_with<'a>(
     // Where in `entry` a block is entered, to load the registers it needs there.
     let mut entered: Vec<(usize, usize)> = Vec::new();
     let mut wasm_mid_call: Option<String> = None;
+    let mut primary_resume_call: Option<(String, String)> = None;
     if let Some(sig) = values {
         if sig.words[0].is_some() {
             let load = shared_load(Shared::Parallel, links.wasm);
@@ -7240,11 +7222,14 @@ fn emit_with<'a>(
             .push((pred.into(), eargs));
     } else if let EntryMode::Primary(b) = mode {
         entered.push((entry.len(), b));
+        let resume_callee = format!("t_{:x}_resume", r.pc);
+        let resume_args_s = format!("{params}, ptr %mem, i32 %pc_in");
         let _ = writeln!(
             entry,
-            "  %primary = icmp eq i32 %pc_in, {}\n  br i1 %primary, label %b{b}, label %other, !prof !5\nother:\n  %ret = tail call i64 @t_{:x}_resume({params}, ptr %mem, i32 %pc_in)\n  ret i64 %ret",
-            r.pc as i32, r.pc
+            "  %primary = icmp eq i32 %pc_in, {}\n  br i1 %primary, label %b{b}, label %other, !prof !5\nother:\n  %ret = tail call i64 @{resume_callee}({resume_args_s})\n  ret i64 %ret",
+            r.pc as i32
         );
+        primary_resume_call = Some((resume_callee, resume_args_s));
         incoming
             .entry(b)
             .or_default()
@@ -7966,6 +7951,7 @@ fn emit_with<'a>(
         }
         bodies.push((lx.body, lx.cold_flags));
     }
+    let mut guarded_ret_call: Option<(String, String)> = None;
     let head = match (tc.is_some(), &mode) {
         _ if links.row.is_some() => {
             let row = links.row.unwrap();
@@ -8002,10 +7988,14 @@ fn emit_with<'a>(
             } else {
                 ("dso_local ", "")
             };
-            format!(
-                "define {link}i64 @t_{0:x}({params}, ptr %mem, i32 %pc_in){attr} {{\n  %r = tail call i64 @t_{0:x}_ret({params}, ptr %mem, i32 %pc_in, i64 -1)\n  ret i64 %r\n}}\ndefine {link}i64 @t_{0:x}_ret({params}, ptr %mem, i32 %pc_in, i64 %dead_return){attr} {{",
+            let ret_callee = format!("t_{:x}_ret", r.pc);
+            let ret_args_s = format!("{params}, ptr %mem, i32 %pc_in, i64 -1");
+            let head = format!(
+                "define {link}i64 @t_{0:x}({params}, ptr %mem, i32 %pc_in){attr} {{\n  %r = tail call i64 @{ret_callee}({ret_args_s})\n  ret i64 %r\n}}\ndefine {link}i64 @{ret_callee}({params}, ptr %mem, i32 %pc_in, i64 %dead_return){attr} {{",
                 r.pc
-            )
+            );
+            guarded_ret_call = Some((ret_callee, ret_args_s));
+            head
         }
         (true, _) if leaves.iter().any(|l| l.pc == r.pc) => {
             format!(
@@ -8170,16 +8160,11 @@ fn emit_with<'a>(
     let _ = writeln!(out, "}}\n");
     if let Some(name) = wasm_mid_call {
         fn_rec.call_static(&name, links.row.unwrap().param_types());
-    } else if values.is_none() && !bodies_form && matches!(mode, EntryMode::Primary(_)) {
-        fn_rec.call_static(&format!("t_{:x}_resume", r.pc), resume_args);
+    } else if let Some((callee, args_s)) = primary_resume_call {
+        fn_rec.call_from_args(&callee, &args_s);
     }
-    if tc.is_some()
-        && links.row.is_none()
-        && values.is_none()
-        && !matches!(mode, EntryMode::OtherEntry)
-        && guarded_return
-    {
-        fn_rec.call_static(&format!("t_{:x}_ret", r.pc), ret_args);
+    if let Some((callee, args_s)) = guarded_ret_call {
+        fn_rec.call_from_args(&callee, &args_s);
     }
     rec.extend(fn_rec);
 }

@@ -1126,25 +1126,28 @@ impl Lx<'_> {
                 "  store i32 {me}depth, ptr {dp}, align 4, !tbaa !9"
             );
         }
-        let (args, n_ptrs) = if self
+        let args = if self
             .leaves
             .iter()
             .any(|r| r.pc == pc && guarded_regs(r, self.leaves))
         {
             if self.reusable.contains(&pc) {
-                (format!("ptr %st, ptr {regs}, ptr %checked"), 3usize)
+                format!("ptr %st, ptr {regs}, ptr %checked")
             } else {
-                (format!("ptr %st, ptr {regs}"), 2usize)
+                format!("ptr %st, ptr {regs}")
             }
         } else if !leaf && self.reusable.contains(&pc) {
             debug_assert!(!self.private_regs && self.indirect.iter().any(|l| l.pc == pc));
-            ("ptr %st, ptr %checked".into(), 2usize)
+            "ptr %st, ptr %checked".into()
         } else {
-            (format!("ptr {regs}"), 1usize)
+            format!("ptr {regs}")
         };
-        let call = match expected {
-            Some(ret) => format!("@t_{pc:x}_ret({args}, ptr %mem, i32 {pc}, i64 {ret})"),
-            None => format!("@t_{pc:x}({args}, ptr %mem, i32 {pc})"),
+        let (callee, call_args) = match expected {
+            Some(ret) => (
+                format!("t_{pc:x}_ret"),
+                format!("{args}, ptr %mem, i32 {pc}, i64 {ret}"),
+            ),
+            None => (format!("t_{pc:x}"), format!("{args}, ptr %mem, i32 {pc}")),
         };
         // Keep the stub's real depth, its flags and full dispatch
         // semantics (including cache fills, hooks and redirection).
@@ -1163,21 +1166,7 @@ impl Lx<'_> {
                 "  {me}ret = call i32 @tcir_dispatch(ptr %st, i32 {target})"
             );
         } else {
-            let arg_tys: &'static [&'static str] = match (n_ptrs, expected.is_some()) {
-                (1, false) => &["ptr", "ptr", "i32"],
-                (1, true) => &["ptr", "ptr", "i32", "i64"],
-                (2, false) => &["ptr", "ptr", "ptr", "i32"],
-                (2, true) => &["ptr", "ptr", "ptr", "i32", "i64"],
-                (3, false) => &["ptr", "ptr", "ptr", "ptr", "i32"],
-                (3, true) => &["ptr", "ptr", "ptr", "ptr", "i32", "i64"],
-                _ => unreachable!(),
-            };
-            let callee = if expected.is_some() {
-                format!("t_{pc:x}_ret")
-            } else {
-                format!("t_{pc:x}")
-            };
-            self.fn_rec.call_static(&callee, arg_tys);
+            self.fn_rec.call_from_args(&callee, &call_args);
             // For a `leaf` call this low half is the address as it stands: nothing below tests
             // the kind. Two kinds reach here, both with the address in the low half. A
             // return-only body gives EXIT_RET and nothing else. A guarded helper
@@ -1191,7 +1180,7 @@ impl Lx<'_> {
             // those bodies never produce it, or this path decodes it first.
             let _ = writeln!(
                 self.body,
-                "  {me}res = call i64 {call}
+                "  {me}res = call i64 @{callee}({call_args})
   {me}ret = trunc i64 {me}res to i32"
             );
         }

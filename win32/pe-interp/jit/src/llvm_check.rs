@@ -11,6 +11,7 @@
 //! beside emit_with's `params` (deusex-web issue 2964, the audit's R1) are compared this way with
 //! what their callee takes.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 
@@ -67,11 +68,27 @@ pub(crate) fn is_tracked(name: &str) -> bool {
 }
 
 /// The LLVM argument types of a tracked function definition, declaration, or call.
-/// `Static` avoids heap allocation for fixed-form register bodies and standard wrappers.
+/// `Static` avoids heap allocation for `Row::param_types` (derived from the same table as
+/// `Row::list`); `Dynamic` parses the actual formatted argument list written to IR while interning
+/// common scalar types to avoid per-argument String allocations.
 #[derive(Clone, Eq)]
 pub(crate) enum ArgTypes {
     Static(&'static [&'static str]),
-    Dynamic(Vec<String>),
+    Dynamic(Vec<Cow<'static, str>>),
+}
+
+fn intern_type(t: &str) -> Cow<'static, str> {
+    match t {
+        "ptr" => Cow::Borrowed("ptr"),
+        "i32" => Cow::Borrowed("i32"),
+        "i64" => Cow::Borrowed("i64"),
+        "i16" => Cow::Borrowed("i16"),
+        "i8" => Cow::Borrowed("i8"),
+        "i1" => Cow::Borrowed("i1"),
+        "double" => Cow::Borrowed("double"),
+        "float" => Cow::Borrowed("float"),
+        other => Cow::Owned(other.to_string()),
+    }
 }
 
 impl ArgTypes {
@@ -83,20 +100,20 @@ impl ArgTypes {
     }
 
     pub(crate) fn from_args_text(args: &str) -> Self {
-        Self::Dynamic(arguments(args).into_iter().map(str::to_string).collect())
+        Self::Dynamic(arguments(args).into_iter().map(intern_type).collect())
     }
 
     fn as_strs(&self) -> impl Iterator<Item = &str> {
         enum Iter<'a> {
             Static(std::slice::Iter<'a, &'static str>),
-            Dynamic(std::slice::Iter<'a, String>),
+            Dynamic(std::slice::Iter<'a, Cow<'static, str>>),
         }
         impl<'a> Iterator for Iter<'a> {
             type Item = &'a str;
             fn next(&mut self) -> Option<&'a str> {
                 match self {
                     Self::Static(it) => it.next().copied(),
-                    Self::Dynamic(it) => it.next().map(String::as_str),
+                    Self::Dynamic(it) => it.next().map(Cow::as_ref),
                 }
             }
         }
