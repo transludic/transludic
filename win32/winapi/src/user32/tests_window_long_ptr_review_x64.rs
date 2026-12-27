@@ -152,14 +152,14 @@ fn a_null_procedure_is_not_stored() {
         || {
             let (mut ctx, h) = window();
             let ctx = &mut ctx;
-            let proc = u64::from(CALLBACK_4);
+            let class_proc = u64::from(CALLBACK_4);
             assert_eq!(
                 call(ctx, SetWindowLongPtrA_win64, h, GWLP_WNDPROC, 0),
-                (proc, UNTOUCHED)
+                (class_proc, UNTOUCHED)
             );
             assert_eq!(
                 call(ctx, GetWindowLongPtrA_win64, h, GWLP_WNDPROC, 0).0,
-                proc
+                class_proc
             );
             assert!(!IsWindowUnicode(ctx, HWND::from_raw(h as u32)));
         },

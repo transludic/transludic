@@ -88,8 +88,9 @@ fn a_huge_bias_in_a_late_year() {
     let utc: [u16; 8] = [30827, 1, 0, 10, 12, 30, 0, 0];
     ctx.memory.write::<[u16; 8]>(UTC, utc);
     assert!(SystemTimeToTzSpecificLocalTime(&mut ctx, ZONE, UTC, LOCAL));
-    let local = ctx.memory.read::<[u16; 8]>(LOCAL);
-    assert_eq!(local, [30827, 1, 0, 10, 12, 30, 0, 0]);
+    // The recording has no weekday, seconds or milliseconds.
+    let [year, month, _, day, hour, minute, ..] = ctx.memory.read::<[u16; 8]>(LOCAL);
+    assert_eq!([year, month, day, hour, minute], [30827, 1, 10, 12, 30]);
 }
 
 fn put_a(ctx: &mut Context, addr: u32, s: &str) {
