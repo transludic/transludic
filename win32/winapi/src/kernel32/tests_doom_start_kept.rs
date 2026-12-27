@@ -1,4 +1,5 @@
-//! Pending LockFileEx requests, beside tests_doom_start_review.rs.
+//! Pending LockFileEx requests and NotifyWinEvent's last error, beside
+//! tests_doom_start_review.rs.
 
 use super::tests_overlapped::{event, signaled};
 use super::*;
@@ -9,6 +10,29 @@ use runtime::Context;
 const NAME: u32 = 0x3000;
 const EXCLUSIVE: u32 = 2;
 const ERROR_IO_PENDING: u32 = 997;
+
+/// NotifyWinEvent returns nothing; what it leaves in the last error: Wine 12.0-rc1,
+/// testdata/kept_x86.wine.txt.
+#[test]
+fn notify_win_event_and_the_last_error() {
+    in_own_process(
+        concat!(module_path!(), "::notify_win_event_and_the_last_error"),
+        || {
+            let mut ctx = context();
+            crate::kernel32::init_state(0x40_0000, 0..0);
+            // (row, window, last error after a call with 0xdeadbeef before it)
+            for (row, hwnd, after) in [
+                ("a handle that is none", 0x1234, 0xdead_beef),
+                ("no window", 0, 1400), // ERROR_INVALID_WINDOW_HANDLE
+            ] {
+                set_last_error(0xdead_beef);
+                let hwnd = crate::user32::HWND::from_raw(hwnd);
+                crate::user32::NotifyWinEvent(&mut ctx, 0x8005, hwnd, -4, 0);
+                assert_eq!(GetLastError(&mut ctx), after, "{row}");
+            }
+        },
+    );
+}
 
 /// A new file opened with FILE_FLAG_OVERLAPPED.
 fn overlapped_file(ctx: &mut Context) -> crate::HANDLE {

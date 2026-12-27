@@ -1200,6 +1200,10 @@ mod wsprintf_tests {
 pub fn NotifyWinEvent(_ctx: &mut Context, event: u32, hwnd: HWND, idObject: i32, idChild: i32) {
     // We have no SetWinEventHook, so nobody can listen and there is nothing to deliver.
     log::trace!("NotifyWinEvent({event:#x}, {hwnd:?}, {idObject}, {idChild})");
+    // (Recorded: kernel32/testdata/kept_x86.wine.txt; an invalid handle leaves the last error.)
+    if hwnd.is_null() {
+        crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+    }
     crate::faked::faked!(
         kind: "differs",
         "user32",
