@@ -122,10 +122,9 @@ fn add_pattern_brush(lb: LogBrush, pattern: Option<Pattern>) -> HGDIOBJ {
 /// Wine: dlls/win32u/brush.c store_brush_pattern for BS_PATTERN (copy_bitmap: NULL for a
 /// handle that isn't a bitmap; else the bitmap's image copied, so the brush outlives it;
 /// lbColor 0).
-pub(crate) fn pattern_brush(mem: &runtime::Memory, hbm: HGDIOBJ) -> HGDIOBJ {
-    let bmp = match gdi32::lock().objects.get(hbm) {
-        Some(Object::Bitmap(b)) => b.clone(),
-        _ => return HGDIOBJ::null(),
+pub(crate) fn pattern_brush(ctx: &mut Context, hbm: HGDIOBJ) -> HGDIOBJ {
+    let Some(pattern) = bitmap_pattern(ctx, hbm) else {
+        return HGDIOBJ::null();
     };
     add_pattern_brush(
         LogBrush {
@@ -133,9 +132,41 @@ pub(crate) fn pattern_brush(mem: &runtime::Memory, hbm: HGDIOBJ) -> HGDIOBJ {
             color: 0,
             hatch: hbm.to_raw(),
         },
-        Pattern::of_bitmap(mem, &bmp),
+        pattern,
     )
 }
+
+/// The pattern of bitmap `hbm` (None inside: its bits can't be read); None for a handle that
+/// isn't a bitmap's. Its pixels are pinned while they are read: another thread may delete it.
+pub(super) fn bitmap_pattern(ctx: &mut Context, hbm: HGDIOBJ) -> Option<Option<Pattern>> {
+    let (bitmap, pin) = {
+        let mut state = gdi32::lock();
+        let bitmap = match state.objects.get(hbm) {
+            Some(Object::Bitmap(b)) => b.clone(),
+            _ => return None,
+        };
+        let pin = state.pin_pixels(&[bitmap.pixels]);
+        (bitmap, pin)
+    };
+    #[cfg(test)]
+    {
+        let hook = TEST_PATTERN_BITMAP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    let pattern = Pattern::of_bitmap(&ctx.memory, &bitmap);
+    pin.release(ctx);
+    Some(pattern)
+}
+
+/// Run once, when a pattern's bitmap has been found and its pixels aren't read yet.
+#[cfg(test)]
+pub(super) static TEST_PATTERN_BITMAP: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
 
 /// Wine: dlls/gdi32/objects.c CreateDIBPatternBrushPt -> dlls/win32u/brush.c
 /// NtGdiCreateDIBBrush and store_brush_pattern: NULL for a NULL DIB or one copy_packed_dib
@@ -218,7 +249,7 @@ pub fn CreateBrushIndirect(ctx: &mut Context, plbrush: u32) -> HGDIOBJ {
         BS_NULL => gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::NULL_BRUSH)),
         BS_SOLID => gdi32::CreateSolidBrush(ctx, color),
         BS_HATCHED => CreateHatchBrush(ctx, hatch, color),
-        BS_PATTERN | BS_PATTERN8X8 => pattern_brush(&ctx.memory, HGDIOBJ::from_raw(hatch)),
+        BS_PATTERN | BS_PATTERN8X8 => pattern_brush(ctx, HGDIOBJ::from_raw(hatch)),
         // Wine: dlls/gdi32/objects.c CreateBrushIndirect: lbColor is the DIB's colour usage.
         BS_DIBPATTERNPT => CreateDIBPatternBrushPt(ctx, hatch, color.0),
         // ... and BS_DIBPATTERN's lbHatch a global memory handle, locked around the call.

@@ -468,6 +468,8 @@ mod tests_patblt;
 #[cfg(test)]
 mod tests_pattern_brush;
 #[cfg(test)]
+mod tests_pattern_races;
+#[cfg(test)]
 mod tests_pen;
 #[cfg(test)]
 mod tests_pen_alternate;

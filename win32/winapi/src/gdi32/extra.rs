@@ -32,7 +32,7 @@ pub fn CreateSolidBrush(_ctx: &mut Context, color: COLORREF) -> HGDIOBJ {
 // for a handle that isn't a bitmap; else the bitmap's image is copied (gdi32::pattern_brush).
 #[win32_derive::dllexport(nolock)]
 pub fn CreatePatternBrush(ctx: &mut Context, hbm: HBITMAP) -> HGDIOBJ {
-    gdi32::pattern_brush(&ctx.memory, hbm)
+    gdi32::pattern_brush(ctx, hbm)
 }
 
 /// A w x h bitmap of 32-bit pixels on the process heap; NULL when its size overflows
