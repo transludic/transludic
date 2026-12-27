@@ -8,6 +8,10 @@ use super::*;
 use crate::test_util::{call_win64, context, in_own_process};
 use runtime::Context;
 
+/// What stays in Internal's upper half: only the NTSTATUS is written into it
+/// (probe/overlapped_x64.c).
+const UNWRITTEN: u64 = u64::from_ne_bytes([FILL; 8]) & 0xffff_ffff_0000_0000;
+
 /// A 64-bit OVERLAPPED at OV, all of it and the memory after it filled. `decoy` is put where
 /// the 32-bit layout has its Offset and hEvent (+8, +16 is the real Offset here).
 fn overlapped(ctx: &mut Context, offset: u64, event: u32) {
@@ -48,7 +52,11 @@ fn read_and_write_at_the_overlapped_offset() {
             assert_eq!(ctx.memory.read::<u32>(COUNT), 3);
             assert_eq!(&bytes::<3>(&ctx, BUF), b"456");
             assert_eq!(position(&mut ctx, h), 7);
-            assert_eq!(fields(&ctx), (0, 3), "Internal and InternalHigh, whole");
+            assert_eq!(
+                fields(&ctx),
+                (UNWRITTEN, 3),
+                "Internal's low half, all of InternalHigh"
+            );
             assert_eq!(ctx.memory.read::<u64>(OV + 16), 4);
             assert_eq!(ctx.memory.read::<u64>(OV + 24), ev as u64);
             assert_eq!(bytes::<16>(&ctx, OV + 32), [FILL; 16], "past the structure");
@@ -63,7 +71,7 @@ fn read_and_write_at_the_overlapped_offset() {
             assert_eq!(call_win64(&mut ctx, WriteFile_win64, &args), 1);
             assert_eq!(ctx.memory.read::<u32>(COUNT), 4);
             assert_eq!(position(&mut ctx, h), 24);
-            assert_eq!(fields(&ctx), (0, 4));
+            assert_eq!(fields(&ctx), (UNWRITTEN, 4));
             assert_eq!(bytes::<16>(&ctx, OV + 32), [FILL; 16], "past the structure");
             assert!(signaled(&mut ctx, ev));
             let data = std::fs::read(&path).unwrap();
@@ -85,9 +93,8 @@ fn read_past_the_end() {
             assert_eq!(read(&mut ctx, h, 3), 0);
             assert_eq!(GetLastError(&mut ctx), ERROR_HANDLE_EOF);
             assert_eq!(ctx.memory.read::<u32>(COUNT), 0);
-            // The NTSTATUS zero-extended to the ULONG_PTR.
-            // to be recorded: probe/overlapped_x64.c (Internal after an end-of-file read)
-            assert_eq!(fields(&ctx), (u64::from(STATUS_END_OF_FILE), 0));
+            let internal = UNWRITTEN | u64::from(STATUS_END_OF_FILE);
+            assert_eq!(fields(&ctx), (internal, 0));
             assert_eq!(result(&mut ctx, h, true), 0);
             assert_eq!(GetLastError(&mut ctx), ERROR_HANDLE_EOF);
             assert_eq!(ctx.memory.read::<u32>(COUNT), 0);

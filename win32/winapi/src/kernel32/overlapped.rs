@@ -52,10 +52,11 @@ impl Overlapped {
     }
 
     /// The IO_STATUS_BLOCK of a finished operation: Internal = `status`, InternalHigh =
-    /// `bytes`, each the whole ULONG_PTR.
+    /// `bytes`. In the 64-bit layout InternalHigh is written whole, of Internal only the low
+    /// half that holds the NTSTATUS.
     pub(crate) fn set_result(self, ctx: &mut Context, status: u32, bytes: u32) {
         if self.ptr == 8 {
-            ctx.memory.write::<u64>(self.addr, status as u64);
+            ctx.memory.write::<u32>(self.addr, status);
             ctx.memory
                 .write::<u64>(self.addr.wrapping_add(8), bytes as u64);
         } else {

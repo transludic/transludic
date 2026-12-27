@@ -139,6 +139,9 @@ pub struct Windows {
     /// Leading cbWndExtra bytes reserved by a builtin control once its wndproc runs (Wine:
     /// NtUserSetWindowFNID / get_window_long_ptr).
     pub private_extra: BTreeMap<u32, usize>,
+    /// The upper half of each window's GWLP_ID (a LONG_PTR; WndInfo::id is its lower half),
+    /// where it isn't 0.
+    pub id_high: BTreeMap<u32, u32>,
 }
 
 /// Dedicated hidden `"Message"` parent window for `HWND_MESSAGE` message-only windows.
@@ -1634,6 +1637,7 @@ fn forget_window(ctx: &mut Context, hwnd: u32) {
     let mut ws = state().windows.borrow_mut();
     ws.destroying.remove(&hwnd);
     ws.private_extra.remove(&hwnd);
+    ws.id_high.remove(&hwnd);
     ws.windows.remove(&hwnd);
     crate::kernel32::xproc::window_destroyed(hwnd);
     ws.client.remove(&hwnd);
@@ -1809,6 +1813,10 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
     if index == GWL_HWNDPARENT {
         return set_hwnd_parent(hwnd, value);
     }
+    if index == GWL_ID && is_window(hwnd.to_raw()) {
+        // As the userdata: sign-extended.
+        set_id_high(hwnd, ((value as i32) >> 31) as u32);
+    }
     let priv_extra = private_extra_len(hwnd);
     with_window(hwnd, |w| {
         if index == GWL_WNDPROC {
@@ -1844,7 +1852,8 @@ fn set_window_long(hwnd: HWND, index: i32, value: u32, wide: bool) -> u32 {
             return std::mem::replace(&mut w.ex_style, fix_exstyle(w.style, value));
         }
         if index == GWL_USERDATA {
-            return std::mem::replace(&mut w.userdata, u64::from(value)) as u32;
+            // A LONG, sign-extended into the 8 bytes.
+            return std::mem::replace(&mut w.userdata, value as i32 as u64) as u32;
         }
         let slot = match index {
             GWL_WNDPROC => &mut w.wndproc,
@@ -1945,6 +1954,16 @@ fn qword_at(extra: &mut [u8], from: usize, index: i32) -> Option<&mut [u8]> {
     extra.get_mut(i..i.checked_add(8)?)
 }
 
+/// Keep the upper half of the window's GWLP_ID.
+fn set_id_high(hwnd: HWND, high: u32) {
+    let mut ws = state().windows.borrow_mut();
+    if high == 0 {
+        ws.id_high.remove(&hwnd.to_raw());
+    } else {
+        ws.id_high.insert(hwnd.to_raw(), high);
+    }
+}
+
 /// GetWindowLongPtr, or SetWindowLongPtr of `new`: the value before the call.
 fn window_long_ptr(hwnd: HWND, index: i32, new: Option<u64>, wide: bool) -> u64 {
     if !is_window(hwnd.to_raw()) && hwnd.to_raw() != super::DESKTOP_HWND {
@@ -1958,6 +1977,22 @@ fn window_long_ptr(hwnd: HWND, index: i32, new: Option<u64>, wide: bool) -> u64 
         })
         .unwrap_or(0);
     }
+    if index == GWL_ID {
+        let high = state()
+            .windows
+            .borrow()
+            .id_high
+            .get(&hwnd.to_raw())
+            .copied();
+        let low = match new {
+            Some(v) => set_window_long(hwnd, index, v as u32, wide),
+            None => get_window_long(hwnd, index),
+        };
+        if let Some(v) = new {
+            set_id_high(hwnd, (v >> 32) as u32);
+        }
+        return u64::from(high.unwrap_or(0)) << 32 | u64::from(low);
+    }
     if index >= 0 {
         let from = private_extra_len(hwnd);
         return with_window(hwnd, |w| {
@@ -1970,6 +2005,15 @@ fn window_long_ptr(hwnd: HWND, index: i32, new: Option<u64>, wide: bool) -> u64 
         .unwrap_or(0);
     }
     u64::from(match new {
+        // An unknown negative index: 0, the last error as it was (GetWindowLong's is
+        // ERROR_INVALID_INDEX).
+        None if !matches!(
+            index,
+            GWL_WNDPROC | GWL_HINSTANCE | GWL_HWNDPARENT | GWL_STYLE | GWL_EXSTYLE
+        ) =>
+        {
+            0
+        }
         None => get_window_long(hwnd, index),
         // The styles are LONGs.
         Some(v) if matches!(index, GWL_STYLE | GWL_EXSTYLE) => {

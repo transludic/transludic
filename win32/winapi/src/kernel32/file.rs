@@ -3347,8 +3347,8 @@ const LOCKFILE_EXCLUSIVE_LOCK: u32 = 2;
 
 /// LockFileEx (Microsoft's "LockFileEx function (fileapi.h)"): the range starts at the
 /// OVERLAPPED's Offset. A conflicting request fails with ERROR_LOCK_VIOLATION under
-/// LOCKFILE_FAIL_IMMEDIATELY and else waits until the range is free. A granted one completes
-/// the OVERLAPPED. probe/lockfileex.c has the errors of bad arguments.
+/// LOCKFILE_FAIL_IMMEDIATELY and else waits until the range is free. A granted one signals
+/// the OVERLAPPED's event. probe/lockfileex2.c has the errors of bad arguments.
 #[win32_derive::dllexport]
 pub fn LockFileEx(
     ctx: &mut Context,
@@ -3399,7 +3399,12 @@ pub fn LockFileEx(
             return false; // closed while waiting
         }
     }
-    overlapped_done(ctx, hFile, lpOverlapped, 0, 0);
+    // The event and a completion packet, Internal and InternalHigh unwritten.
+    let event = Overlapped::new(ctx, lpOverlapped).event(ctx);
+    if event != 0 {
+        super::event::signal_event(crate::HANDLE::from_raw(event));
+    }
+    super::iocb::completed(ctx, hFile, lpOverlapped, 0, 0);
     true
 }
 

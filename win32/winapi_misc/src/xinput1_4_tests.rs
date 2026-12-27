@@ -69,15 +69,16 @@ fn audio_device_ids_and_capabilities_ex() {
         assert_eq!(ordinal108(ctx, 1, pad, 0, OUT), r);
         r
     };
+    // CapabilitiesEx: probe/xinput14.c, pads 0, 3, 4 and 255.
     for pad in 0..4 {
         assert_eq!(ids(ctx, pad), NOT_CONNECTED);
-        // to be recorded: probe/xinput14.c
         assert_eq!(caps(ctx, pad), NOT_CONNECTED);
     }
     // No source: as for the other calls. Microsoft's page doesn't say, and Wine lacks the call.
     assert_eq!(ids(ctx, 4), BAD_ARGUMENTS);
-    // to be recorded: probe/xinput14.c
-    assert_eq!(caps(ctx, 4), BAD_ARGUMENTS);
+    for pad in [4, 255] {
+        assert_eq!(caps(ctx, pad), BAD_ARGUMENTS);
+    }
     assert!(untouched(ctx));
 }
 

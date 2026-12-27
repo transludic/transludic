@@ -53,8 +53,8 @@ fn find_first_file_ex_a() {
         assert_ne!(h, u64::MAX);
         assert_eq!(text(&ctx, DATA + 44), "longfilename.data");
         assert_eq!(call_win64(&mut ctx, FindClose_win64, &[h]), 1);
-        // The sixth argument: an unknown flag.
-        args[5] = 8;
+        // FindExSearchLimitToDevices.
+        args[3] = 2;
         assert_eq!(
             call_win64(&mut ctx, FindFirstFileExA_win64, &args),
             u64::MAX,

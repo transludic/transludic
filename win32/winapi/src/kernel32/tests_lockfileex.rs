@@ -1,7 +1,7 @@
 //! LockFileEx and UnlockFileEx (tests_lockfileex_x64.rs: through the Win64 wrappers). The
 //! overlap rules are Microsoft's "LockFileEx function (fileapi.h)" and "UnlockFileEx function
-//! (fileapi.h)" and Wine's dlls/kernel32/tests/file.c test_LockFile; the rows marked
-//! `probe/lockfileex.c` are what only a run can tell. Locks here are per handle, so a second
+//! (fileapi.h)" and Wine's dlls/kernel32/tests/file.c test_LockFile; what only a run
+//! can tell is recorded from probe/lockfileex2.c. Locks here are per handle, so a second
 //! handle's rows aren't ported.
 
 use super::tests_overlapped::{event, open, signaled};
@@ -137,8 +137,8 @@ fn unlock_exactly() {
     );
 }
 
-/// A lock that is granted completes its OVERLAPPED like any I/O: Internal and InternalHigh 0,
-/// the event signaled. A refused one leaves it.
+/// A lock that is granted signals its event and leaves Internal and InternalHigh; a refused
+/// lock and an unlock leave all of it (probe/lockfileex2.c, recorded 32- and 64-bit).
 #[test]
 fn overlapped_completion() {
     with_file(
@@ -148,10 +148,9 @@ fn overlapped_completion() {
             let ev = event(ctx);
             at(ctx, 0, ev);
             assert!(LockFileEx(ctx, h.to_raw(), EXCLUSIVE, 0, 10, 0, OV));
-            // probe/lockfileex.c "exclusive"
-            assert_eq!(ctx.memory.read::<u32>(OV), 0); // to be recorded: probe/lockfileex.c
-            assert_eq!(ctx.memory.read::<u32>(OV + 4), 0); // to be recorded: probe/lockfileex.c
-            assert!(signaled(ctx, ev)); // to be recorded: probe/lockfileex.c
+            assert_eq!(ctx.memory.read::<u32>(OV), 0xaaaa_aaaa);
+            assert_eq!(ctx.memory.read::<u32>(OV + 4), 0xaaaa_aaaa);
+            assert!(signaled(ctx, ev));
 
             let ev = event(ctx);
             at(ctx, 0, ev);
@@ -164,13 +163,13 @@ fn overlapped_completion() {
                 0,
                 OV
             ));
-            assert_eq!(ctx.memory.read::<u32>(OV), 0xaaaa_aaaa); // to be recorded: probe/lockfileex.c
-            assert!(!signaled(ctx, ev)); // to be recorded: probe/lockfileex.c
+            assert_eq!(ctx.memory.read::<u32>(OV), 0xaaaa_aaaa);
+            assert!(!signaled(ctx, ev));
 
             at(ctx, 0, ev);
             assert!(UnlockFileEx(ctx, h.to_raw(), 0, 10, 0, OV));
-            assert_eq!(ctx.memory.read::<u32>(OV), 0xaaaa_aaaa); // to be recorded: probe/lockfileex.c
-            assert!(!signaled(ctx, ev)); // to be recorded: probe/lockfileex.c
+            assert_eq!(ctx.memory.read::<u32>(OV), 0xaaaa_aaaa);
+            assert!(!signaled(ctx, ev));
         },
     );
 }
@@ -185,23 +184,24 @@ fn bad_arguments() {
             at(ctx, 0, 0);
             // "Reserved parameter; must be set to zero."
             assert!(!LockFileEx(ctx, raw, FAIL_NOW, 1, 10, 0, OV));
-            assert_eq!(GetLastError(ctx), ERROR_INVALID_PARAMETER); // to be recorded: probe/lockfileex.c
+            assert_eq!(GetLastError(ctx), ERROR_INVALID_PARAMETER);
             assert!(!UnlockFileEx(ctx, raw, 1, 10, 0, OV));
-            assert_eq!(GetLastError(ctx), ERROR_INVALID_PARAMETER); // to be recorded: probe/lockfileex.c
+            assert_eq!(GetLastError(ctx), ERROR_INVALID_PARAMETER);
+            // No source for a NULL OVERLAPPED: Wine's functions fault on it.
             assert!(!LockFileEx(ctx, raw, FAIL_NOW, 0, 10, 0, 0));
-            assert_eq!(GetLastError(ctx), ERROR_INVALID_PARAMETER); // to be recorded: probe/lockfileex.c
+            assert_eq!(GetLastError(ctx), ERROR_INVALID_PARAMETER);
             assert!(!UnlockFileEx(ctx, raw, 0, 10, 0, 0));
-            assert_eq!(GetLastError(ctx), ERROR_INVALID_PARAMETER); // to be recorded: probe/lockfileex.c
+            assert_eq!(GetLastError(ctx), ERROR_INVALID_PARAMETER);
             // A range that wraps, as for LockFile.
             assert_eq!(
                 lock_at(ctx, h, FAIL_NOW, u64::MAX - 15, 0x100),
-                ERROR_INVALID_PARAMETER // to be recorded: probe/lockfileex.c
+                ERROR_INVALID_PARAMETER
             );
             let bad = crate::HANDLE::from_raw(0x1234);
             assert_eq!(lock_at(ctx, bad, FAIL_NOW, 0, 10), ERROR_INVALID_HANDLE);
             assert_eq!(unlock_at(ctx, bad, 0, 10), ERROR_INVALID_HANDLE);
             // "must have been created with either the GENERIC_READ or GENERIC_WRITE access
-            // right".
+            // right" (Microsoft's page; Wine grants such a lock).
             let dir = super::test_tmpdir::fresh_dir("winapi-lockex");
             ctx.memory.write::<[u8; 8]>(0x3000, *b"noacc\0\0\0");
             let none = CreateFileA(
@@ -214,10 +214,7 @@ fn bad_arguments() {
                 0,
                 0,
             );
-            assert_eq!(
-                lock_at(ctx, none, FAIL_NOW, 0, 10),
-                ERROR_ACCESS_DENIED // to be recorded: probe/lockfileex.c
-            );
+            assert_eq!(lock_at(ctx, none, FAIL_NOW, 0, 10), ERROR_ACCESS_DENIED);
             CloseHandle(ctx, none);
             std::fs::remove_dir_all(dir).unwrap();
         },

@@ -139,9 +139,8 @@ fn userdata_holds_eight_bytes() {
                 assert_eq!(get(ctx, g, h, GWLP_USERDATA), u64::MAX);
             }
 
-            // GetWindowLong and SetWindowLong on it.
+            // GetWindowLong reads the low half; SetWindowLong sign-extends its LONG into all 8.
             set(ctx, SET[0], h, GWLP_USERDATA, BIG);
-            // to be recorded: probe/longptr_x64.c
             assert_eq!(
                 get(ctx, GetWindowLongA_win64, h, GWLP_USERDATA),
                 0x5566_7788
@@ -150,8 +149,9 @@ fn userdata_holds_eight_bytes() {
                 set(ctx, SetWindowLongA_win64, h, GWLP_USERDATA, 0x99aa_bbcc),
                 0x5566_7788
             );
-            // to be recorded: probe/longptr_x64.c
-            assert_eq!(get(ctx, GET[0], h, GWLP_USERDATA), 0x99aa_bbcc);
+            assert_eq!(get(ctx, GET[0], h, GWLP_USERDATA), 0xffff_ffff_99aa_bbcc);
+            set(ctx, SetWindowLongW_win64, h, GWLP_USERDATA, 7);
+            assert_eq!(get(ctx, GET[0], h, GWLP_USERDATA), 7);
         },
     );
 }
@@ -199,10 +199,14 @@ fn offsets_without_eight_bytes_are_invalid() {
             let ctx = &mut ctx;
             set(ctx, SET[0], h, 8, BIG);
             set(ctx, CLASS_SET[0], h, 8, BIG);
-            // to be recorded: probe/longptr_x64.c (every row of this loop)
             let invalid = (0, ERROR_INVALID_INDEX);
             for i in [9, 12, 16, i32::MAX, -1, -2] {
-                for f in [GET[0], GET[1], CLASS_GET[0], CLASS_GET[1]] {
+                // GetWindowLongPtr of an unknown negative index leaves the last error.
+                let window_get = if i < 0 { (0, 0xdead_beef) } else { invalid };
+                for f in GET {
+                    assert_eq!(with_error(ctx, |c| get(c, f, h, i)), window_get, "get {i}");
+                }
+                for f in CLASS_GET {
                     assert_eq!(with_error(ctx, |c| get(c, f, h, i)), invalid, "get {i}");
                 }
                 for f in [SET[0], SET[1], CLASS_SET[0], CLASS_SET[1]] {
@@ -220,18 +224,18 @@ fn window_values_below_4gb() {
     in_own_process(concat!(module_path!(), "::window_values_below_4gb"), || {
         let (mut ctx, h, _) = window();
         let ctx = &mut ctx;
-        let proc = u64::from(CALLBACK_4);
+        let wndproc = u64::from(CALLBACK_4);
         let other = u64::from(CALLBACK_1);
         let hwnd = HWND::from_raw(h as u32);
 
         // The procedure; A and W as in SetWindowLong.
-        assert_eq!(get(ctx, GET[0], h, GWLP_WNDPROC), proc);
-        assert_eq!(set(ctx, SET[1], h, GWLP_WNDPROC, other), proc);
+        assert_eq!(get(ctx, GET[0], h, GWLP_WNDPROC), wndproc);
+        assert_eq!(set(ctx, SET[1], h, GWLP_WNDPROC, other), wndproc);
         assert!(IsWindowUnicode(ctx, hwnd));
         assert_eq!(get(ctx, GET[1], h, GWLP_WNDPROC), other);
-        assert_eq!(set(ctx, SET[0], h, GWLP_WNDPROC, proc), other);
+        assert_eq!(set(ctx, SET[0], h, GWLP_WNDPROC, wndproc), other);
         assert!(!IsWindowUnicode(ctx, hwnd));
-        assert_eq!(get(ctx, GetWindowLongA_win64, h, GWLP_WNDPROC), proc);
+        assert_eq!(get(ctx, GetWindowLongA_win64, h, GWLP_WNDPROC), wndproc);
 
         assert_eq!(get(ctx, GET[0], h, GWLP_HINSTANCE), HINSTANCE);
         assert_eq!(set(ctx, SET[0], h, GWLP_HINSTANCE, 0x50_0000), HINSTANCE);
@@ -240,9 +244,18 @@ fn window_values_below_4gb() {
         assert_eq!(get(ctx, GET[0], h, GWLP_ID), 7);
         assert_eq!(get(ctx, GET[0], h, GWLP_HWNDPARENT), 0);
 
+        // The ID holds all 8 bytes: -1 (IDC_STATIC) comes back whole.
+        assert_eq!(set(ctx, SET[0], h, GWLP_ID, u64::MAX), 7);
+        assert_eq!(get(ctx, GET[0], h, GWLP_ID), u64::MAX);
+        assert_eq!(get(ctx, GetWindowLongA_win64, h, GWLP_ID), 0xffff_ffff);
+        assert_eq!(set(ctx, SET[1], h, GWLP_ID, BIG), u64::MAX);
+        assert_eq!(get(ctx, GET[1], h, GWLP_ID), BIG);
+        set(ctx, SetWindowLongA_win64, h, GWLP_ID, 3);
+        assert_eq!(get(ctx, GET[0], h, GWLP_ID), 3);
+
         // A marked difference: what is kept in 32 bits keeps the low half of a larger value.
-        assert_eq!(set(ctx, SET[0], h, GWLP_ID, 0x1_0000_0009), 7);
-        assert_eq!(get(ctx, GET[0], h, GWLP_ID), 9);
+        set(ctx, SET[0], h, GWLP_HINSTANCE, 0x1_0000_0009);
+        assert_eq!(get(ctx, GET[0], h, GWLP_HINSTANCE), 9);
     });
 }
 
@@ -254,7 +267,6 @@ fn styles_as_in_set_window_long() {
             let (mut ctx, h, _) = window();
             let ctx = &mut ctx;
             // (WS_CLIPSIBLINGS: a top-level window has it.)
-            // to be recorded: probe/longptr_x64.c (the upper half)
             assert_eq!(get(ctx, GET[0], h, GWL_STYLE), 0x8400_0000);
             // WS_POPUP | WS_DISABLED, sign-extended as from a LONG.
             assert_eq!(
@@ -315,7 +327,6 @@ fn no_such_window() {
     in_own_process(concat!(module_path!(), "::no_such_window"), || {
         let (mut ctx, _, _) = window();
         let ctx = &mut ctx;
-        // to be recorded: probe/longptr_x64.c
         let invalid = (0, ERROR_INVALID_WINDOW_HANDLE);
         for h in [0, 0x1234_5678] {
             for i in [GWLP_USERDATA, GWLP_ID, 0] {

@@ -30,9 +30,10 @@ fn lock_and_unlock() {
         let lock = [raw, 3, 0, 10, 0, u64::from(OV)];
         at(&mut ctx, high, ev);
         assert_eq!(call_win64(&mut ctx, LockFileEx_win64, &lock), 1);
-        assert_eq!(ctx.memory.read::<u64>(OV), 0); // to be recorded: probe/lockfileex.c
-        assert_eq!(ctx.memory.read::<u64>(OV + 8), 0); // to be recorded: probe/lockfileex.c
-        assert!(signaled(&mut ctx, ev)); // to be recorded: probe/lockfileex.c
+        // A granted lock signals the event and writes neither (probe/lockfileex2.c).
+        assert_eq!(ctx.memory.read::<u64>(OV), 0xaaaa_aaaa_aaaa_aaaa);
+        assert_eq!(ctx.memory.read::<u64>(OV + 8), 0x7777);
+        assert!(signaled(&mut ctx, ev));
         at(&mut ctx, high, 0);
         assert_eq!(call_win64(&mut ctx, LockFileEx_win64, &lock), 0);
         assert_eq!(GetLastError(&mut ctx), 33);

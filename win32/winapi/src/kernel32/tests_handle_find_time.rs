@@ -129,19 +129,12 @@ fn find_first_file_ex_refusals() {
             let dir = one_file("winapi-findex-bad");
             // (level, search operation, filter, flags): FindExInfoMaxInfoLevel and above
             // ("supported values are less than this value"); FindExSearchLimitToDevices ("not
-            // available") and above; a filter ("must be NULL"); unknown flags.
-            let bad = [
-                (2, 0, 0, 0),
-                (7, 0, 0, 0),
-                (0, 2, 0, 0),
-                (0, 3, 0, 0),
-                (0, 0, NAME, 0),
-                (0, 0, 0, 8),
-            ];
+            // available") and above. probe/k32ex.c.
+            let bad = [(2, 0, 0, 0), (7, 0, 0, 0), (0, 2, 0, 0), (0, 3, 0, 0)];
             for (level, op, filter, flags) in bad {
                 let h = find_a(&mut ctx, level, op, filter, flags);
                 assert!(h.is_invalid(), "{level} {op} {filter} {flags}");
-                assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_PARAMETER); // to be recorded: probe/k32ex.c
+                assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_PARAMETER);
                 let pattern: Vec<u8> = "longfile*\0"
                     .encode_utf16()
                     .flat_map(u16::to_le_bytes)
@@ -150,7 +143,13 @@ fn find_first_file_ex_refusals() {
                 set_last_error(0xdead_beef);
                 let h = FindFirstFileExW(&mut ctx, Ptr::new(NAME), level, DATA, op, filter, flags);
                 assert!(h.is_invalid(), "W {level} {op} {filter} {flags}");
-                assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_PARAMETER); // to be recorded: probe/k32ex.c
+                assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_PARAMETER);
+            }
+            // probe/k32ex.c: a filter and unknown flags are ignored.
+            for (filter, flags) in [(NAME + 0x100, 0), (0, 8)] {
+                let h = find_a(&mut ctx, 0, 0, filter, flags);
+                assert!(!h.is_invalid(), "{filter} {flags}");
+                FindClose(&mut ctx, h);
             }
             std::fs::remove_dir_all(dir).unwrap();
         },
@@ -170,7 +169,7 @@ fn unbiased_interrupt_time() {
     );
     // "fails because it is called with a null parameter".
     assert!(!QueryUnbiasedInterruptTime(&mut ctx, 0));
-    assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_PARAMETER); // to be recorded: probe/k32ex.c
+    assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_PARAMETER);
 }
 
 #[test]
@@ -409,6 +408,7 @@ fn invalid_times_and_zones() {
         daylight: date(3, 5, 2),
         daylight_bias: -60,
     };
+    // probe/k32ex.c (month 0 and minute 60 are not in it).
     for utc in [
         at(2004, 13, 1, 12, 0),
         at(2004, 0, 1, 12, 0),
@@ -419,33 +419,40 @@ fn invalid_times_and_zones() {
     ] {
         assert_eq!(
             local(&mut ctx, &zone, utc),
-            Err(ERROR_INVALID_PARAMETER), // to be recorded: probe/k32ex.c
+            Err(ERROR_INVALID_PARAMETER),
             "{utc:?}"
         );
     }
     let good = at(2004, 6, 1, 12, 0);
-    for daylight in [date(13, 1, 2), date(3, 6, 2), date(3, 0, 2)] {
+    // Week 6 and week 0 name no change date; a standard date in month 13 is taken.
+    let late = Zone {
+        standard: date(13, 5, 3),
+        ..zone
+    };
+    assert_eq!(local(&mut ctx, &late, good).map(|t| t[4]), Ok(12));
+    for daylight in [date(3, 6, 2), date(3, 0, 2)] {
         assert_eq!(
             local(&mut ctx, &Zone { daylight, ..zone }, good),
-            Err(ERROR_INVALID_PARAMETER), // to be recorded: probe/k32ex.c
+            Err(ERROR_INVALID_PARAMETER),
             "{daylight:?}"
         );
     }
-    // Dates of one year (wYear set) say nothing about another.
+    // Dates with a year. In another year no change happens ("it will only occur one time",
+    // Microsoft's TIME_ZONE_INFORMATION page), where the recorded run gives daylight time.
     let once = Zone {
         standard: [2004, 10, 0, 15, 3, 0, 0, 0],
         daylight: [2004, 3, 0, 15, 2, 0, 0, 0],
         ..zone
     };
     let hour = |r: Result<Time, u32>| r.map(|t| t[4]);
-    assert_eq!(hour(local(&mut ctx, &once, good)), Ok(12)); // to be recorded: probe/k32ex.c
-    assert_eq!(hour(local(&mut ctx, &once, at(2004, 12, 1, 12, 0))), Ok(11)); // to be recorded: probe/k32ex.c
-    assert_eq!(hour(local(&mut ctx, &once, at(2005, 6, 1, 12, 0))), Ok(11)); // to be recorded: probe/k32ex.c
-    // NULL times.
+    assert_eq!(hour(local(&mut ctx, &once, good)), Ok(12));
+    assert_eq!(hour(local(&mut ctx, &once, at(2004, 12, 1, 12, 0))), Ok(11));
+    assert_eq!(hour(local(&mut ctx, &once, at(2005, 6, 1, 12, 0))), Ok(11));
+    // NULL times. No source: the recorded run faults on them.
     put_zone(&mut ctx, &zone);
     ctx.memory.write::<Time>(UTC, good);
     assert!(!SystemTimeToTzSpecificLocalTime(&mut ctx, ZONE, 0, LOCAL));
-    assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_PARAMETER); // to be recorded: probe/k32ex.c
+    assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_PARAMETER);
     assert!(!SystemTimeToTzSpecificLocalTime(&mut ctx, ZONE, UTC, 0));
-    assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_PARAMETER); // to be recorded: probe/k32ex.c
+    assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_PARAMETER);
 }

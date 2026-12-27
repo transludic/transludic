@@ -1272,9 +1272,10 @@ pub fn FindFirstFileExW(
     lpSearchFilter: u32,
     dwAdditionalFlags: u32,
 ) -> HANDLE {
-    if !check_find_ex(fInfoLevelId, fSearchOp, lpSearchFilter, dwAdditionalFlags) {
+    if !check_find_ex(fInfoLevelId, fSearchOp, dwAdditionalFlags) {
         return crate::HANDLE::invalid();
     }
+    let _ = lpSearchFilter; // ignored: see check_find_ex
     // Wine: dlls/kernelbase/file.c FindFirstFileExW, FindNextFileW: FindExInfoBasic (1) leaves
     // cAlternateFileName empty.
     super::wide::find_first_w(ctx, lpFileName, Ptr::new(lpFindFileData), fInfoLevelId == 1)
@@ -1290,29 +1291,25 @@ pub fn FindFirstFileExA(
     lpSearchFilter: u32,
     dwAdditionalFlags: u32,
 ) -> HANDLE {
-    if !check_find_ex(fInfoLevelId, fSearchOp, lpSearchFilter, dwAdditionalFlags) {
+    if !check_find_ex(fInfoLevelId, fSearchOp, dwAdditionalFlags) {
         return crate::HANDLE::invalid();
     }
+    let _ = lpSearchFilter; // ignored: see check_find_ex
     let data = Ptr::new(lpFindFileData);
     super::file::find_first_a(ctx, lpFileName, data, fInfoLevelId == 1)
 }
 
 /// FindFirstFileEx's arguments past the name (Microsoft's "FindFirstFileExA function
 /// (fileapi.h)" and its FINDEX_INFO_LEVELS and FINDEX_SEARCH_OPS pages): false with
-/// ERROR_INVALID_PARAMETER for an information level or search operation there is none of,
-/// FindExSearchLimitToDevices ("not available"), a filter ("must be NULL") or unknown flags
-/// (probe/k32ex.c). FindExSearchLimitToDirectories is advisory: files are listed too.
-fn check_find_ex(level: u32, search_op: u32, filter: u32, flags: u32) -> bool {
+/// ERROR_INVALID_PARAMETER for an information level or search operation there is none of, or
+/// FindExSearchLimitToDevices ("not available"). A filter and unknown flags are ignored, as the
+/// recorded run does (probe/k32ex.c). FindExSearchLimitToDirectories is advisory: files are
+/// listed too.
+fn check_find_ex(level: u32, search_op: u32, flags: u32) -> bool {
     const MAX_INFO_LEVEL: u32 = 2; // FindExInfoMaxInfoLevel
     const LIMIT_TO_DEVICES: u32 = 2; // FindExSearchLimitToDevices
     const CASE_SENSITIVE: u32 = 1; // FIND_FIRST_EX_CASE_SENSITIVE
-    const LARGE_FETCH: u32 = 2; // FIND_FIRST_EX_LARGE_FETCH
-    const ON_DISK_ENTRIES_ONLY: u32 = 4; // FIND_FIRST_EX_ON_DISK_ENTRIES_ONLY
-    if level >= MAX_INFO_LEVEL
-        || search_op >= LIMIT_TO_DEVICES
-        || filter != 0
-        || flags & !(CASE_SENSITIVE | LARGE_FETCH | ON_DISK_ENTRIES_ONLY) != 0
-    {
+    if level >= MAX_INFO_LEVEL || search_op >= LIMIT_TO_DEVICES {
         set_last_error(87); // ERROR_INVALID_PARAMETER
         return false;
     }

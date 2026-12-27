@@ -204,8 +204,13 @@ fn change_in(date: [u16; 8], year: i64) -> Option<Option<i64>> {
         let at = checked_filetime(date)?;
         return Some((i64::from(y) == year).then_some(at as i64));
     }
-    if !(1..=12).contains(&month) || !(1..=5).contains(&week) || weekday > 6 {
+    if month == 0 || !(1..=5).contains(&week) || weekday > 6 {
         return None;
+    }
+    // A month past December is no error: its change comes after all of the year (probe/k32ex.c).
+    if month > 12 {
+        let end = days_from_civil(year + 1, 1, 1) + DAYS_1601_TO_1970;
+        return Some(Some(end.saturating_mul(FT_DAY)));
     }
     let m = i64::from(month);
     let first = days_from_civil(year, m, 1);
@@ -249,7 +254,8 @@ fn system_time_fields(ft: i64) -> Option<[u16; 8]> {
 
 /// SystemTimeToTzSpecificLocalTime (Microsoft's page of that name): the local time in a zone
 /// for a UTC SYSTEMTIME. NULL for the zone is the current one, which here is the host's
-/// offset of now, as GetTimeZoneInformation gives it. The errors are probe/k32ex.c's; the
+/// offset of now, as GetTimeZoneInformation gives it. The errors are probe/k32ex.c's (for
+/// NULL times, where that run faults, there is no source); the
 /// values around the changes, Wine's kernel32 tests time.c.
 #[win32_derive::dllexport]
 pub fn SystemTimeToTzSpecificLocalTime(
