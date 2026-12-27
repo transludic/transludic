@@ -1717,7 +1717,9 @@ struct ViewBacking {
     host_path: Option<std::path::PathBuf>,
     /// A writable view's `file_len` bytes as they were read from the file or last written to it:
     /// what differs from them in the view is what the program changed. Empty for other views.
-    /// The kernel32 state and the file are locked before it, never while it is held.
+    /// The kernel32 state is locked, and an operation on the handle waited for, before it, never
+    /// while it is held. The file is locked while it is held (flush_file_view_range); who has the
+    /// file first takes only a new view's, which no other thread knows yet (map_view_internal).
     clean: Arc<Mutex<Vec<u8>>>,
 }
 
@@ -1727,9 +1729,9 @@ static VIEW_BACKINGS: Mutex<Vec<ViewBacking>> = Mutex::new(Vec::new());
 #[cfg(test)]
 pub(super) static TEST_VIEW_READ: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
-/// Run once, just before the views of a file show what a WriteFile wrote.
+/// Run once, when a view is about to show the bytes that a WriteFile, or another view's flush, wrote.
 #[cfg(test)]
-pub(super) static TEST_SHOW_IN_VIEWS: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+pub(super) static TEST_SHOW_IN_VIEW: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
 /// The host/Windows file path backing a file-mapped view covering `addr`, if any.
 pub(super) fn mapped_view_path(addr: u32) -> Option<String> {
@@ -2553,16 +2555,6 @@ pub(super) fn show_in_views(
     offset: u64,
     (from, len): (u32, u32),
 ) {
-    #[cfg(test)]
-    {
-        let hook = TEST_SHOW_IN_VIEWS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(f) = hook {
-            f();
-        }
-    }
     for view in writable_views(path) {
         show_in_view(mem, &view, offset, (from, len), true);
     }
@@ -2593,6 +2585,16 @@ fn show_in_view(
         log::warn!("a view of a file misses {count} bytes just written: no memory to copy them");
         return;
     };
+    #[cfg(test)]
+    {
+        let hook = TEST_SHOW_IN_VIEW
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(f) = hook {
+            f();
+        }
+    }
     let mut clean = view
         .clean
         .lock()
@@ -2632,13 +2634,14 @@ fn changed_runs(now: &[u8], then: &[u8]) -> Vec<(usize, usize)> {
 /// view never extends its file). The view's handle is written through while it names the file the
 /// view was mapped from (its file position is kept); if that handle is closed, or can't write
 /// (the program opened the file again), the file is reopened by its host path. The bytes written,
-/// as `(start, end)` counted from `start`.
+/// as `(start, end)` counted from `start`, and what keeps another operation on the handle waiting
+/// (in parallel mode) until the caller has shown them in the file's other views.
 fn flush_file_view_range(
     mem: &runtime::Memory,
     backing: &ViewBacking,
     start: u32,
     end: u32,
-) -> std::io::Result<Vec<(usize, usize)>> {
+) -> std::io::Result<(Option<super::file::IoWaiting>, Vec<(usize, usize)>)> {
     let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "view out of range");
     let first = start.checked_sub(backing.view_addr).ok_or_else(invalid)?;
     let len = end.checked_sub(start).ok_or_else(invalid)? as usize;
@@ -2649,7 +2652,9 @@ fn flush_file_view_range(
     let first = first as usize;
     // Before `clean`: this waits for an operation on the handle to end, and in its thread a
     // WriteFile shows its bytes in the views (show_in_view), for which it needs `clean`.
+    let waiting; // (Declared first, so that an error drops it last, without the kernel32 lock.)
     let k = super::lock_io(backing.file_handle.to_raw());
+    waiting = super::file::start_io_wait(backing.file_handle.to_raw());
     let mut clean = backing
         .clean
         .lock()
@@ -2662,7 +2667,7 @@ fn flush_file_view_range(
     let now = copy_of(now).ok_or(std::io::ErrorKind::OutOfMemory)?;
     let runs = changed_runs(&now, clean);
     if runs.is_empty() {
-        return Ok(runs);
+        return Ok((waiting, runs));
     }
     let mut write_to = |file: &mut host::fs::File| -> std::io::Result<Vec<(usize, usize)>> {
         let in_file = file.seek(SeekFrom::End(0))?.saturating_sub(file_pos);
@@ -2692,13 +2697,40 @@ fn flush_file_view_range(
         if let Ok(pos) = saved {
             let _ = file.seek(SeekFrom::Start(pos));
         }
-        if written.is_ok() {
-            return written;
+        if let Ok(written) = written {
+            return Ok((waiting, written));
         }
     }
     drop(k);
     let path = backing.host_path.as_ref().ok_or_else(invalid)?;
-    write_to(&mut host::fs::OpenOptions::new().write(true).open(path)?)
+    let written = write_to(&mut host::fs::OpenOptions::new().write(true).open(path)?)?;
+    Ok((waiting, written))
+}
+
+/// Shows the bytes that a flush of `backing` wrote (`written`, counted from guest address `start`)
+/// in the file's other writable views.
+fn show_in_other_views(
+    mem: &mut runtime::Memory,
+    backing: &ViewBacking,
+    start: u32,
+    written: &[(usize, usize)],
+) {
+    let Some(path) = backing.host_path.as_deref() else {
+        return;
+    };
+    let mut others = writable_views(path);
+    others.retain(|view| view.view_addr != backing.view_addr);
+    for view in &others {
+        for &(from, to) in written {
+            // (Offsets in a view, which is in guest memory: they fit.)
+            let (from, len) = (from as u32, to.saturating_sub(from) as u32);
+            let at = start.wrapping_add(from);
+            let offset = backing
+                .file_offset
+                .saturating_add(u64::from(at.wrapping_sub(backing.view_addr)));
+            show_in_view(mem, view, offset, (at, len), false);
+        }
+    }
 }
 
 /// FlushViewOfFile. Wine: NtFlushVirtualMemory rounds the address down to a page and needs
@@ -2766,25 +2798,14 @@ pub fn FlushViewOfFile(ctx: &mut Context, lpBaseAddress: u32, dwNumberOfBytesToF
     if end <= start {
         return true;
     }
-    let Ok(written) = flush_file_view_range(&ctx.memory, &b, start, end) else {
+    let flushed = flush_file_view_range(&ctx.memory, &b, start, end).map(|(waiting, written)| {
+        show_in_other_views(&mut ctx.memory, &b, start, &written);
+        drop(waiting);
+    });
+    super::file::finish_nolock_io();
+    if flushed.is_err() {
         set_last_error(ERROR_WRITE_FAULT);
         return false;
-    };
-    let Some(path) = b.host_path.as_deref() else {
-        return true;
-    };
-    let mut others = writable_views(path);
-    others.retain(|view| view.view_addr != b.view_addr);
-    for view in &others {
-        for &(from, to) in &written {
-            // (Offsets in a view, which is in guest memory: they fit.)
-            let (from, len) = (from as u32, to.saturating_sub(from) as u32);
-            let at = start.wrapping_add(from);
-            let offset = b
-                .file_offset
-                .saturating_add(u64::from(at.wrapping_sub(b.view_addr)));
-            show_in_view(&mut ctx.memory, view, offset, (at, len), false);
-        }
     }
     true
 }

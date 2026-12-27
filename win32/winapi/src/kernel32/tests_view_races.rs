@@ -206,7 +206,7 @@ fn a_view_shows_the_last_of_two_writes() {
 
             let (written, first_written) = mpsc::channel();
             let (goes_on, second) = mpsc::channel();
-            *super::vista::TEST_SHOW_IN_VIEWS.lock().unwrap() = Some(Box::new(move || {
+            *super::vista::TEST_SHOW_IN_VIEW.lock().unwrap() = Some(Box::new(move || {
                 written.send(()).unwrap();
                 second.recv_timeout(LIMIT).unwrap();
             }));
@@ -227,6 +227,57 @@ fn a_view_shows_the_last_of_two_writes() {
 
             assert_eq!(std::fs::read(&path).unwrap(), [0x33; LEN as usize]);
             assert_eq!(ctx.memory[view..][..LEN as usize], [0x33; LEN as usize]);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        },
+    );
+}
+
+/// A WriteFile of the bytes that a view's flush just wrote, before the file's other view shows
+/// them: both views end with the bytes of the write, which came last, as the file does.
+#[test]
+fn another_view_shows_the_write_after_a_flush() {
+    in_own_process_with_env(
+        concat!(
+            module_path!(),
+            "::another_view_shows_the_write_after_a_flush"
+        ),
+        &[
+            ("THESEUS_THREADS", "parallel"),
+            ("THESEUS_STRICT_LOCKS", "1"),
+        ],
+        || {
+            let (mut ctx, path, file) = setup("other-view");
+            let mapping = mapping(&mut ctx, file);
+            let (flushed, other) = (view(&mut ctx, mapping), view(&mut ctx, mapping));
+            let _watchdog = Watchdog::new("FlushViewOfFile and a WriteFile of the file");
+
+            let (written, flush_written) = mpsc::channel();
+            let (goes_on, write) = mpsc::channel();
+            *super::vista::TEST_SHOW_IN_VIEW.lock().unwrap() = Some(Box::new(move || {
+                written.send(()).unwrap();
+                write.recv_timeout(LIMIT).unwrap();
+            }));
+            let mem = ctx.memory.unsafe_clone();
+            let on_disk = path.clone();
+            let writer = guest_thread(move || {
+                flush_written.recv_timeout(LIMIT).unwrap();
+                assert_eq!(std::fs::read(&on_disk).unwrap(), [0x11; LEN as usize]);
+                // The write waits for the flush, or it is done.
+                let waits = goes_on.clone();
+                *TEST_WAIT_IO_HOOK.lock().unwrap() = Some(Box::new(move || {
+                    let _ = waits.send(());
+                }));
+                self::write(&mut thread_context(mem, 2), file, 0x22);
+                let _ = goes_on.send(());
+            });
+            ctx.memory[flushed..][..LEN as usize].fill(0x11);
+            let args = [flushed, 0];
+            assert_eq!(call(&mut ctx, super::FlushViewOfFile_stdcall, &args), 1);
+            writer.join().unwrap();
+
+            assert_eq!(std::fs::read(&path).unwrap(), [0x22; LEN as usize]);
+            assert_eq!(ctx.memory[flushed..][..LEN as usize], [0x22; LEN as usize]);
+            assert_eq!(ctx.memory[other..][..LEN as usize], [0x22; LEN as usize]);
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         },
     );
