@@ -203,9 +203,7 @@ pub(super) fn marks(
             })
     };
     let skip_normal: BTreeSet<u32> = facts
-        .shared
-        .iter()
-        .map(|p| p.0)
+        .shared_returning()
         .chain(
             facts
                 .funcs

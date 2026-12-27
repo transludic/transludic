@@ -477,3 +477,231 @@ fn mmx_words() {
     })])[&F];
     assert_eq!((f.reads, f.may), (1 << 32, 3 << 36));
 }
+
+/// Shared-block propagation across multiple groups, non-returning sharers, and call edges is
+/// exact and deterministic regardless of input region order (bug 3532).
+#[test]
+fn shared_blocks_propagate_need_deterministically() {
+    const TAIL_AB: u32 = 0x5000;
+    const TAIL_BC: u32 = 0x6000;
+    const TRAP_BD: u32 = 0x7000;
+    const D: u32 = 0x4000;
+
+    // Helper: make a 2-block region that writes `xmm_reg` then branches to `shared_pc` (ret).
+    let make_ret_sharer = |pc: u32, tail_pc: u32, body: Body| {
+        let mut r = region(pc, body);
+        assert!(r.blocks.len() >= 2);
+        let last = r.blocks.len() - 1;
+        r.blocks[last].pc = tail_pc;
+        if let Some(e) = r.entries.last_mut() {
+            e.0 = tail_pc;
+        }
+        r
+    };
+
+    // F calls A and reads xmm0[0] after return -> A.need gets xmm0[0].
+    // A shares TAIL_AB with B (both returning) -> B.need gets xmm0[0] (B writes xmm0).
+    // B also shares TAIL_BC with C (both returning) -> C.need gets xmm0[0] (C writes xmm0).
+    // D shares TRAP_BD with B, where D only traps from TRAP_BD -> D.need stays 0.
+    let f_reg = region(F, |a| {
+        a.call(G as u64)?;
+        a.movss(dword_ptr(DATA), xmm0)?;
+        a.ret()
+    });
+    let g_reg = make_ret_sharer(G, TAIL_AB, |a| {
+        let mut l = a.create_label();
+        a.movss(xmm0, dword_ptr(DATA))?;
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.nop()?;
+        a.set_label(&mut l)?;
+        a.ret()
+    });
+    // B (at H) shares both TAIL_AB (block 1) and TAIL_BC (block 2) plus TRAP_BD (block 3).
+    let mut h_reg = region(H, |a| {
+        let mut l1 = a.create_label();
+        let mut l2 = a.create_label();
+        let mut l3 = a.create_label();
+        a.movss(xmm0, dword_ptr(DATA + 4))?;
+        a.test(eax, eax)?;
+        a.jz(l1)?;
+        a.test(ecx, ecx)?;
+        a.jz(l2)?;
+        a.test(edx, edx)?;
+        a.jz(l3)?;
+        a.set_label(&mut l1)?;
+        a.ret()?;
+        a.set_label(&mut l2)?;
+        a.ret()?;
+        a.set_label(&mut l3)?;
+        a.ud2()
+    });
+    let n = h_reg.blocks.len();
+    assert!(n >= 4, "expected 4+ blocks in H, got {n}");
+    h_reg.blocks[n - 3].pc = TAIL_AB;
+    h_reg.blocks[n - 2].pc = TAIL_BC;
+    h_reg.blocks[n - 1].pc = TRAP_BD;
+
+    const C_PC: u32 = 0x3800;
+    let c_reg = make_ret_sharer(C_PC, TAIL_BC, |a| {
+        let mut l = a.create_label();
+        a.movss(xmm0, dword_ptr(DATA + 8))?;
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.nop()?;
+        a.set_label(&mut l)?;
+        a.ret()
+    });
+    let mut d_reg = region(D, |a| {
+        let mut l = a.create_label();
+        a.movss(xmm0, dword_ptr(DATA + 12))?;
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.ret()?;
+        a.set_label(&mut l)?;
+        a.ud2()
+    });
+    let dn = d_reg.blocks.len();
+    d_reg.blocks[dn - 1].pc = TRAP_BD;
+
+    let forward = [f_reg, g_reg, h_reg, c_reg, d_reg];
+    let mut reversed = forward.clone();
+    reversed.reverse();
+
+    let res_fwd = with(&forward, &[], &|_| None);
+    let res_rev = with(&reversed, &[], &|_| None);
+    assert_eq!(format!("{res_fwd:?}"), format!("{res_rev:?}"));
+
+    assert_eq!(res_fwd[&G].need, x(0, 1));
+    assert_eq!(res_fwd[&H].need, x(0, 1));
+    assert_eq!(res_fwd[&C_PC].need, x(0, 1));
+    // D only shares the trapping block TRAP_BD with H (no return reachable from TRAP_BD in D),
+    // so H's need must NOT propagate to D.
+    assert_eq!(res_fwd[&D].need, 0);
+}
+
+/// 20,000 functions sharing one common returning tail run through facts + return_flags +
+/// return_regs + lanes::analyze in linear time (bug 3532).
+#[test]
+fn many_functions_sharing_one_tail_scales_linearly() {
+    const N: u32 = 20_000;
+    const BASE: u32 = 0x0010_0000;
+    const TAIL: u32 = 0x0080_0000;
+
+    let template = region(BASE, |a| {
+        let mut l = a.create_label();
+        a.movss(xmm0, dword_ptr(DATA))?;
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.nop()?;
+        a.set_label(&mut l)?;
+        a.ret()
+    });
+    let last = template.blocks.len() - 1;
+
+    let mut regions: Vec<Region> = Vec::with_capacity(N as usize);
+    for i in 0..N {
+        let pc = BASE + i * 0x40;
+        let mut r = template.clone();
+        r.pc = pc;
+        for (bi, b) in r.blocks.iter_mut().enumerate() {
+            b.pc = if bi == last {
+                TAIL
+            } else {
+                pc + (bi as u32) * 0x10
+            };
+        }
+        for (epc, b) in &mut r.entries {
+            *epc = r.blocks[*b as usize].pc;
+        }
+        regions.push(r);
+    }
+
+    let refs: Vec<&Region> = regions.iter().collect();
+    let facts = analyze(&refs, STRICT, &|_| None);
+    assert_eq!(facts.shared.len(), 1);
+    assert_eq!(facts.shared[0].all.len(), N as usize);
+    assert_eq!(facts.shared[0].returning.len(), N as usize);
+
+    // Seed function 0 as called from outside so `need` propagates across all 20,000 sharers.
+    let direct = BTreeSet::from([BASE]);
+    let callers = Callers {
+        open: &|_| false,
+        direct: &direct,
+        indirect: 0,
+        whole: &|_| None,
+    };
+    let rflags = crate::facts::return_flags(&facts, &callers);
+    let (rregs, _) = crate::facts::return_regs(&facts, &callers, 0);
+    let lanes = lanes::analyze(&refs, &facts, &callers);
+
+    assert_eq!(lanes.len(), N as usize);
+    // Function 0 is directly called from outside (EVERY & may = xmm0[0..4]); every sharer of TAIL
+    // inherits that need through the shared block group.
+    for i in 0..N {
+        let pc = BASE + i * 0x40;
+        assert_eq!(lanes[&pc].need, x(0, 15), "func {i} ({pc:#x})");
+        assert_ne!(rflags.need[&pc].0, 0, "return_flags func {i}");
+        assert_ne!(rregs[&pc], 0, "return_regs func {i}");
+    }
+}
+
+/// Many independent shared-tail pairs (10,000 pairs = 20,000 functions) stay linear in
+/// `lanes::analyze` without scanning all pairs per function (bug 3532).
+#[test]
+fn many_independent_shared_pairs_scales_linearly() {
+    const PAIRS: u32 = 10_000;
+    const BASE: u32 = 0x0010_0000;
+    const TAIL_BASE: u32 = 0x0080_0000;
+
+    let template = region(BASE, |a| {
+        let mut l = a.create_label();
+        a.movss(xmm0, dword_ptr(DATA))?;
+        a.test(eax, eax)?;
+        a.jz(l)?;
+        a.nop()?;
+        a.set_label(&mut l)?;
+        a.ret()
+    });
+    let last = template.blocks.len() - 1;
+
+    let mut regions: Vec<Region> = Vec::with_capacity((PAIRS * 2) as usize);
+    for p in 0..PAIRS {
+        let tail = TAIL_BASE + p * 0x10;
+        for side in 0..2u32 {
+            let pc = BASE + (p * 2 + side) * 0x40;
+            let mut r = template.clone();
+            r.pc = pc;
+            for (bi, b) in r.blocks.iter_mut().enumerate() {
+                b.pc = if bi == last {
+                    tail
+                } else {
+                    pc + (bi as u32) * 0x10
+                };
+            }
+            for (epc, b) in &mut r.entries {
+                *epc = r.blocks[*b as usize].pc;
+            }
+            regions.push(r);
+        }
+    }
+
+    let refs: Vec<&Region> = regions.iter().collect();
+    let facts = analyze(&refs, STRICT, &|_| None);
+    assert_eq!(facts.shared.len(), PAIRS as usize);
+
+    // Only pair 0's side 0 is externally called: pair 0's side 1 must inherit need, while all
+    // other 9,999 pairs stay at 0.
+    let direct = BTreeSet::from([BASE]);
+    let callers = Callers {
+        open: &|_| false,
+        direct: &direct,
+        indirect: 0,
+        whole: &|_| None,
+    };
+    let lanes = lanes::analyze(&refs, &facts, &callers);
+    assert_eq!(lanes[&BASE].need, x(0, 15));
+    assert_eq!(lanes[&(BASE + 0x40)].need, x(0, 15));
+    assert_eq!(lanes[&(BASE + 0x80)].need, 0);
+    assert_eq!(lanes[&(BASE + (PAIRS * 2 - 1) * 0x40)].need, 0);
+}

@@ -1115,19 +1115,49 @@ impl FuncFacts {
     }
 }
 
+/// Functions that share a block at the same address (one's entry may be another's block):
+/// an activation of any function in `all` resumed there by dispatch may return from any other
+/// function in `returning` (those from which a return can be reached from that block).
+/// Stored per shared block rather than as all `(a, b)` pairs so K functions sharing one tail stay
+/// O(K) instead of O(K^2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SharedBlock {
+    /// Every function containing this block address, sorted and unique (`len() >= 2`).
+    pub all: Vec<u32>,
+    /// Subset of `all` from which a return is reachable from this block, sorted and unique
+    /// (non-empty).
+    pub returning: Vec<u32>,
+}
+
 /// A module's facts, by function entry.
 #[derive(Clone, Debug, Default)]
 pub struct Facts {
     pub funcs: BTreeMap<u32, FuncFacts>,
     /// The function each other block start belongs to (the first region that has it).
     pub owner: BTreeMap<u32, u32>,
-    /// Pairs (a, b) of functions with a block at the same address (one's entry may be the
-    /// other's block), where a return can be reached from that block in a's region: an
-    /// activation of b resumed there by dispatch may return from a's code.
-    pub shared: BTreeSet<(u32, u32)>,
+    /// Per shared block address, the functions that contain it and those that can return from it:
+    /// an activation of any `b` in `all` resumed there by dispatch may return from any `a != b`
+    /// in `returning`.
+    pub shared: Vec<SharedBlock>,
 }
 
 impl Facts {
+    /// Every function `a` that can return from a block shared with another function `b != a`.
+    pub fn shared_returning(&self) -> impl Iterator<Item = u32> + '_ {
+        self.shared.iter().flat_map(|g| g.returning.iter().copied())
+    }
+
+    /// The `(a, b)` pairs represented by `self.shared` (`a` in `returning`, `b` in `all`, `a != b`).
+    #[cfg(test)]
+    pub fn shared_pairs(&self) -> BTreeSet<(u32, u32)> {
+        let mut pairs = BTreeSet::new();
+        for g in &self.shared {
+            for &a in &g.returning {
+                pairs.extend(g.all.iter().copied().filter(|&b| b != a).map(|b| (a, b)));
+            }
+        }
+        pairs
+    }
     /// The function `t` is an entry or a block of.
     pub fn func_of(&self, t: u32) -> Option<u32> {
         match self.funcs.contains_key(&t) {
@@ -4718,10 +4748,30 @@ fn analyze_in(m: &Module, opt: Options, outside: Outside) -> Facts {
             having.entry(b.pc).or_default().push((r.pc, returns));
         }
     }
-    let mut shared = BTreeSet::new();
+    let mut shared = Vec::new();
     for fs in having.values() {
-        for &(a, _) in fs.iter().filter(|f| f.1) {
-            shared.extend(fs.iter().filter(|f| f.0 != a).map(|f| (a, f.0)));
+        if fs.len() < 2 {
+            continue;
+        }
+        // `order` is sorted and unique by `r.pc`, so `fs` is already non-decreasing by `r.pc`.
+        let mut all: Vec<u32> = Vec::with_capacity(fs.len());
+        let mut returning: Vec<u32> = Vec::new();
+        let mut i = 0;
+        while i < fs.len() {
+            let pc = fs[i].0;
+            let mut ret = fs[i].1;
+            i += 1;
+            while i < fs.len() && fs[i].0 == pc {
+                ret |= fs[i].1;
+                i += 1;
+            }
+            all.push(pc);
+            if ret {
+                returning.push(pc);
+            }
+        }
+        if all.len() >= 2 && !returning.is_empty() {
+            shared.push(SharedBlock { all, returning });
         }
     }
     Facts {
@@ -4956,9 +5006,44 @@ pub fn return_flags(facts: &Facts, callers: &Callers) -> ReturnFlags {
                 }
             }
         }
-        for &(a, b) in &facts.shared {
-            let bits = need.get(&b).map_or(0, |n| n.0);
-            changed |= add(&mut need, a, bits, Reader::Shared(b));
+        for g in &facts.shared {
+            let mut one = 0u32;
+            let mut two = 0u32;
+            let mut first_arith = None;
+            let mut second_arith = None;
+            for &b in &g.all {
+                let bits = need.get(&b).map_or(0, |n| n.0);
+                two |= one & bits;
+                one |= bits;
+                if bits & ARITH != 0 {
+                    if first_arith.is_none() {
+                        first_arith = Some(b);
+                    } else if second_arith.is_none() {
+                        second_arith = Some(b);
+                    }
+                }
+            }
+            if one == 0 {
+                continue;
+            }
+            for &a in &g.returning {
+                let own = need.get(&a).map_or(0, |n| n.0);
+                let from_others = two | (one & !own);
+                if from_others == 0 {
+                    continue;
+                }
+                let why_b = if first_arith == Some(a) {
+                    second_arith
+                } else {
+                    first_arith
+                };
+                changed |= add(
+                    &mut need,
+                    a,
+                    from_others,
+                    Reader::Shared(why_b.unwrap_or(a)),
+                );
+            }
         }
         // The chunks of a function return to the same callers.
         for (&pc, _) in facts.funcs.iter().filter(|(_, f)| f.split) {
@@ -5042,9 +5127,17 @@ pub fn return_regs(facts: &Facts, callers: &Callers, pointer: u8) -> (BTreeMap<u
                 }
             }
         }
-        for &(a, b) in &facts.shared {
-            let bits = need.get(&b).copied().unwrap_or(0);
-            changed |= add(&mut need, a, bits);
+        for g in &facts.shared {
+            let bits = g
+                .all
+                .iter()
+                .fold(0u8, |acc, b| acc | need.get(b).copied().unwrap_or(0));
+            if bits == 0 {
+                continue;
+            }
+            for &a in &g.returning {
+                changed |= add(&mut need, a, bits);
+            }
         }
         for (&pc, _) in facts.funcs.iter().filter(|(_, f)| f.split) {
             let Some(w) = whole(pc) else { continue };
