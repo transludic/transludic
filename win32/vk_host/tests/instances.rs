@@ -32,6 +32,8 @@ unsafe extern "system" fn create_instance(
 }
 unsafe extern "system" fn destroy_instance(_: VkInstance, _: *const VkAllocationCallbacks) {}
 
+/// Not 0: every instance's physical device.
+static SAME: AtomicUsize = AtomicUsize::new(0);
 unsafe extern "system" fn physical_devices(
     i: VkInstance,
     count: *mut u32,
@@ -40,7 +42,8 @@ unsafe extern "system" fn physical_devices(
     unsafe {
         *count = 1;
         if !out.is_null() {
-            *out = (i as usize + 1) as _;
+            let same = SAME.load(Relaxed);
+            *out = if same != 0 { same } else { i as usize + 1 } as _;
         }
     }
     VK_SUCCESS
@@ -245,6 +248,38 @@ fn a_device_function_is_asked_of_the_devices_instance() {
         assert_eq!(look_up(d, ODD), (false, vec![]));
         destroy(a);
     }
+}
+
+#[test]
+fn two_devices_of_two_instances() {
+    let _host = host();
+    let (a, b) = (instance(1), instance(1));
+    let (of_a, of_b) = (device(a, From::List), device(b, From::List));
+    for (d, i) in [(of_a, a), (of_b, b), (of_a, a)] {
+        assert_eq!(look_up(d, SHARED), (true, vec![i as usize]));
+    }
+    for (d, i) in [(of_b, b), (of_a, a)] {
+        unsafe { api::vkDestroyDevice(&Native, d, null()) };
+        destroy(i);
+    }
+}
+
+/// The host may give a destroyed instance's physical device to the next one again.
+#[test]
+fn a_physical_device_handle_comes_back() {
+    let _host = host();
+    let a = instance(1);
+    SAME.store(0x9000_0001, Relaxed);
+    let d = device(a, From::List);
+    unsafe { api::vkDestroyDevice(&Native, d, null()) };
+    destroy(a);
+    let b = instance(1);
+    let again = device(b, From::List);
+    SAME.store(0, Relaxed);
+    assert_eq!(d, again);
+    assert_eq!(look_up(again, SHARED), (true, vec![b as usize]));
+    unsafe { api::vkDestroyDevice(&Native, again, null()) };
+    destroy(b);
 }
 
 /// One slot serves all instances: a function with an entry point of its own in each is there for the

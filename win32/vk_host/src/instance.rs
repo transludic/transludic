@@ -102,7 +102,9 @@ pub unsafe fn create<C: Caller>(
         info.pNext = chain.head().cast();
 
         // MoltenVK isn't a conformant driver: the loader lists it only to who asks
-        // (VK_KHR_portability_enumeration). A Windows program doesn't know to ask.
+        // (VK_KHR_portability_enumeration). A Windows program doesn't know to ask. The extension of
+        // its devices depends on VK_KHR_get_physical_device_properties2: without that nobody
+        // answers what such a device lacks (device.rs ask).
         let mut enable: Vec<*const c_char> = names.iter().map(|n| n.as_ptr()).collect();
         let portability = c"VK_KHR_portability_enumeration";
         if cfg!(target_os = "macos")
@@ -116,6 +118,12 @@ pub unsafe fn create<C: Caller>(
                 "vulkan: {WHAT}: {portability:?} and its flag added, to be told of MoltenVK"
             );
             enable.push(portability.as_ptr());
+            let features = c"VK_KHR_get_physical_device_properties2";
+            let listed = |x| list::extension_name(x).as_bytes() == features.to_bytes();
+            if !names.contains(&features) && host.iter().any(listed) {
+                log::info!("vulkan: {WHAT}: {features:?} added, to ask what MoltenVK lacks");
+                enable.push(features.as_ptr());
+            }
             info.flags |= vk::VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
             info.enabledExtensionCount = u32::try_from(enable.len()).unwrap_or(u32::MAX);
             info.ppEnabledExtensionNames = enable.as_ptr();

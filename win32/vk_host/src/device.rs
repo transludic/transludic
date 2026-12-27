@@ -142,12 +142,12 @@ pub unsafe fn create<C: Caller>(
             // counts on it, as plain Vulkan has it: whatever the device can do is enabled.
             portable = std::mem::zeroed();
             portable.sType = vk::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR;
-            let mut all = vk::VkPhysicalDeviceFeatures2 {
-                sType: vk::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-                pNext: (&raw mut portable).cast(),
-                features: std::mem::zeroed(),
-            };
-            call::vkGetPhysicalDeviceFeatures2(physical, &mut all);
+            let size = size_of_val(&portable);
+            if !ask(physical, (&raw mut portable).cast(), size) {
+                log::warn!(
+                    "vulkan: {WHAT}: what this driver has of plain Vulkan (its portability features) can't be asked of this instance: those features stay off"
+                );
+            }
             portable.pNext = info.pNext.cast_mut();
             info.pNext = (&raw const portable).cast();
             log::info!("vulkan: {WHAT}: {subset:?} added, which this driver wants enabled");
@@ -175,10 +175,42 @@ pub unsafe fn create<C: Caller>(
     }
 }
 
+/// sType and pNext, in words of 32 bits.
+const HEAD: usize = 4;
+
+/// Has the device fill in the features of `p`, a structure of that many bytes whose sType is set.
+/// False: nobody answered, and they are zeros. That is a structure the driver doesn't know, or an
+/// instance of Vulkan 1.0 without VK_KHR_get_physical_device_properties2, for which the loader asks
+/// for VkPhysicalDeviceFeatures alone.
+unsafe fn ask(physical: vk::VkPhysicalDevice, p: *mut vk::VkBaseOutStructure, size: usize) -> bool {
+    /// No VkBool32: a field that still has it wasn't written.
+    const UNWRITTEN: u32 = u32::MAX;
+    // SAFETY: the caller's structure is its head and VkBool32 up to that size.
+    unsafe {
+        (*p).pNext = std::ptr::null_mut();
+        let first = p.cast::<u32>();
+        let fields = (4 * HEAD..size).step_by(4).map(|i| first.byte_add(i));
+        fields.clone().for_each(|f| *f = UNWRITTEN);
+        let mut all = vk::VkPhysicalDeviceFeatures2 {
+            sType: vk::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            pNext: p.cast(),
+            features: std::mem::zeroed(),
+        };
+        call::vkGetPhysicalDeviceFeatures2(physical, &mut all);
+        let mut answered = false;
+        for f in fields {
+            if *f == UNWRITTEN {
+                *f = 0;
+            } else {
+                answered = true;
+            }
+        }
+        answered
+    }
+}
+
 /// The features a chain asks for in structures of their own that the device doesn't report.
 unsafe fn unreported(physical: vk::VkPhysicalDevice, head: chain::Node) -> Vec<String> {
-    /// sType and pNext, in words of 32 bits.
-    const HEAD: usize = 4;
     let mut names = Vec::new();
     // SAFETY: each structure in FEATURE_FIELDS is its head and that many VkBool32 (gen/emit.rs).
     unsafe {
@@ -194,12 +226,10 @@ unsafe fn unreported(physical: vk::VkPhysicalDevice, head: chain::Node) -> Vec<S
             let mut have = vec![0u64; size.div_ceil(8)];
             let p = have.as_mut_ptr();
             (*p.cast::<vk::VkBaseOutStructure>()).sType = ty;
-            let mut all = vk::VkPhysicalDeviceFeatures2 {
-                sType: vk::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-                pNext: p.cast(),
-                features: std::mem::zeroed(),
-            };
-            call::vkGetPhysicalDeviceFeatures2(physical, &mut all);
+            if !ask(physical, p.cast(), size) {
+                names.push(format!("whether it has the features of {name}"));
+                continue;
+            }
             let (want, have) = (n.cast::<u32>().add(HEAD), p.cast::<u32>().add(HEAD));
             for (i, field) in fields.iter().enumerate() {
                 if *want.add(i) != 0 && *have.add(i) == 0 {

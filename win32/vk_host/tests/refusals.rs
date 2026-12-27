@@ -5,7 +5,7 @@
 
 use std::ffi::{CStr, c_char};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use vk_host::{Caller, SLOTS, api, chain, cmd, loader, vk::*};
 
@@ -24,14 +24,34 @@ unsafe extern "system" fn features(_: VkPhysicalDevice, out: *mut VkPhysicalDevi
     }
 }
 
-/// Of Vulkan 1.2's features it has samplerMirrorClampToEdge only.
+/// An instance of Vulkan 1.0 without VK_KHR_get_physical_device_properties2: the loader leaves what
+/// is chained as it is (1.3.275, with Mesa's software driver and with NVIDIA's).
+static CORE_ONLY: AtomicBool = AtomicBool::new(false);
+/// Of Vulkan 1.2's features it has samplerMirrorClampToEdge only, of the portability ones
+/// triangleFans.
 unsafe extern "system" fn features2(p: VkPhysicalDevice, out: *mut VkPhysicalDeviceFeatures2) {
     unsafe {
         features(p, &mut (*out).features);
+        if CORE_ONLY.load(Relaxed) {
+            return;
+        }
         for n in chain::nodes(out.cast_const().cast()) {
             if (*n).sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES {
                 let n = n.cast_mut().cast::<VkPhysicalDeviceVulkan12Features>();
+                let next = (*n).pNext;
+                *n = zeroed();
+                (*n).sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+                (*n).pNext = next;
                 (*n).samplerMirrorClampToEdge = 1;
+            } else if (*n).sType == PORTABLE_TYPE {
+                let n = n
+                    .cast_mut()
+                    .cast::<VkPhysicalDevicePortabilitySubsetFeaturesKHR>();
+                let next = (*n).pNext;
+                *n = zeroed();
+                (*n).sType = PORTABLE_TYPE;
+                (*n).pNext = next;
+                (*n).triangleFans = 1;
             }
         }
     }
@@ -52,13 +72,24 @@ unsafe extern "system" fn extensions(
 }
 
 static CREATE_SAYS: Mutex<VkResult> = Mutex::new(VK_SUCCESS);
+const PORTABLE_TYPE: VkStructureType =
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR;
+/// The portability features the last device was created with, 15 of them.
+static PORTABLE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+unsafe fn portable_features(p: *const VkBaseInStructure) -> Vec<u32> {
+    unsafe { std::slice::from_raw_parts(p.cast::<u32>().add(4), 15) }.to_vec()
+}
 unsafe extern "system" fn create_device(
     _: VkPhysicalDevice,
-    _: *const VkDeviceCreateInfo,
+    info: *const VkDeviceCreateInfo,
     _: *const VkAllocationCallbacks,
     out: *mut VkDevice,
 ) -> VkResult {
-    unsafe { *out = DEVICE };
+    unsafe {
+        *out = DEVICE;
+        let n = chain::nodes((*info).pNext.cast()).find(|n| (**n).sType == PORTABLE_TYPE);
+        *lock(&PORTABLE) = n.map(|n| portable_features(n)).unwrap_or_default();
+    }
     *lock(&CREATE_SAYS)
 }
 
@@ -68,6 +99,8 @@ unsafe extern "system" fn destroy_device(_: VkDevice, a: *const VkAllocationCall
     lock(&ALLOCATORS).push(a as usize);
 }
 
+/// The host has no memory for the first shader.
+static SHADERS_FAIL: AtomicBool = AtomicBool::new(false);
 /// The flags of the shaders of each call.
 static SHADERS: Mutex<Vec<Vec<u32>>> = Mutex::new(Vec::new());
 unsafe extern "system" fn create_shaders(
@@ -79,6 +112,10 @@ unsafe extern "system" fn create_shaders(
 ) -> VkResult {
     let infos = unsafe { std::slice::from_raw_parts(infos, n as usize) };
     lock(&SHADERS).push(infos.iter().map(|s| s.flags).collect());
+    if SHADERS_FAIL.load(Relaxed) {
+        unsafe { std::slice::from_raw_parts_mut(out, infos.len()).fill(0) };
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     for i in 0..infos.len() {
         unsafe { *out.add(i) = 100 + i as u64 };
     }
@@ -160,6 +197,8 @@ fn host() -> MutexGuard<'static, ()> {
         SLOTS[c.index()].store(f, Relaxed);
     }
     *lock(&CREATE_SAYS) = VK_SUCCESS;
+    CORE_ONLY.store(false, Relaxed);
+    SHADERS_FAIL.store(false, Relaxed);
     lock(&ALLOCATORS).clear();
     lock(&SHADERS).clear();
     lock(&PIPELINES).clear();
@@ -232,6 +271,10 @@ fn the_first_null_shader_is_the_refused_one() {
     assert_eq!(r, (failed, [100, 0, 0], vec![vec![0]]));
     let r = make(&[cull, plain, cull]);
     assert_eq!(r, (failed, [0; 3], vec![]));
+    // The first null one is the host's failure, so the result is, too.
+    SHADERS_FAIL.store(true, Relaxed);
+    let (r, out, _) = make(&[plain, cull]);
+    assert_eq!((r, &out[..2]), (VK_ERROR_OUT_OF_DEVICE_MEMORY, &[0, 0][..]));
     destroy();
 }
 
@@ -363,6 +406,8 @@ fn ignored_stages_are_not_followed() {
     let output = (&raw const output).cast();
     let reused = reused.as_ptr().cast();
     assert_eq!(make(output, library, reused), VK_SUCCESS);
+    // "If this structure is omitted ... it is as if flags is 0": a library of no part.
+    assert_eq!(make(null(), library, reused), VK_SUCCESS);
     // Libraries put together, without a part of its own.
     let link = VkPipelineLibraryCreateInfoKHR {
         sType: VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR,
@@ -392,7 +437,22 @@ fn logged(what: &[&str]) {
 fn an_extension_that_is_added_is_logged() {
     let _host = host();
     assert_eq!(create(&zeroed(), null()), VK_SUCCESS);
-    logged(&["VK_KHR_portability_subset", "added"]);
+    let log = said().join("\n");
+    assert!(log.contains("VK_KHR_portability_subset\" added"), "{log}");
+    assert!(!log.contains("can't be asked"), "{log}");
+    // As the device reports them.
+    let fans = VkPhysicalDevicePortabilitySubsetFeaturesKHR {
+        triangleFans: 1,
+        ..zeroed()
+    };
+    let fans = unsafe { portable_features((&raw const fans).cast()) };
+    assert_eq!(*lock(&PORTABLE), fans);
+
+    // Nobody answers what the device has: off, valid values, and logged.
+    CORE_ONLY.store(true, Relaxed);
+    assert_eq!(create(&zeroed(), null()), VK_SUCCESS);
+    logged(&["portability features", "can't be asked"]);
+    assert_eq!(*lock(&PORTABLE), [0; 15]);
     destroy();
 }
 
@@ -429,6 +489,35 @@ fn a_missing_feature_is_named() {
         assert!(log.contains(&in_structure(name)), "{name}: {log}");
     }
     assert!(!log.contains("samplerMirrorClampToEdge"), "{log}");
+
+    // Without an answer no feature is said to be missing.
+    CORE_ONLY.store(true, Relaxed);
+    let r = create(&zeroed(), (&raw const want).cast());
+    assert_eq!(r, VK_ERROR_FEATURE_NOT_PRESENT);
+    let log = said().join("\n");
+    let whether = "whether it has the features of VkPhysicalDeviceVulkan12Features";
+    assert!(
+        log.contains(whether) && !log.contains("shaderInt8"),
+        "{log}"
+    );
+}
+
+#[test]
+fn an_extension_the_host_lacks_is_named() {
+    let _host = host();
+    *lock(&CREATE_SAYS) = VK_ERROR_EXTENSION_NOT_PRESENT;
+    let names = [c"VK_KHR_swapchain".as_ptr(), c"VK_EXT_robustness2".as_ptr()];
+    let info = VkDeviceCreateInfo {
+        enabledExtensionCount: 2,
+        ppEnabledExtensionNames: names.as_ptr(),
+        ..zeroed()
+    };
+    let mut d = null_mut();
+    let r = unsafe { api::vkCreateDevice(&Guest, PHYSICAL, &info, null(), &mut d) };
+    assert_eq!(r, VK_ERROR_EXTENSION_NOT_PRESENT);
+    let log = said().join("\n");
+    assert!(log.contains("no extension VK_EXT_robustness2"), "{log}");
+    assert!(!log.contains("VK_KHR_swapchain"), "{log}");
 }
 
 #[test]
