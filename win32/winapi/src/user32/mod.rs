@@ -267,6 +267,8 @@ mod tests_route_clock;
 #[cfg(test)]
 mod tests_screen_coords;
 #[cfg(test)]
+mod tests_section_copies;
+#[cfg(test)]
 mod tests_send_registerclass;
 #[cfg(test)]
 mod tests_sendmessage;
@@ -455,6 +457,8 @@ mod tests_clipboard_formats;
 mod tests_clipboard_formats_x64;
 #[cfg(test)]
 mod tests_clipboard_made;
+#[cfg(test)]
+mod tests_clipboard_rules;
 #[cfg(test)]
 mod tests_close_window;
 #[cfg(test)]
