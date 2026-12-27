@@ -2324,6 +2324,23 @@ pub fn glGetBufferSubDataARB(ctx: &mut Context, target: u32, offset: u32, size: 
 pub fn glMapBufferARB(ctx: &mut Context, target: u32, _access: u32) -> u32 {
     with(|f| f.map_buffer(ctx, target)).unwrap_or(0)
 }
+pub fn glGetBufferPointervARB(ctx: &mut Context, target: u32, pname: u32, params: u32) {
+    if let Some(Some(pointer)) = with(|f| f.buffer_map_pointer(target, pname)) {
+        write_map_pointer(ctx, "glGetBufferPointerv", params, pointer);
+    }
+}
+/// Write a mapped buffer's pointer to the program's `void **params`: 8 bytes in a 64-bit one.
+pub(crate) fn write_map_pointer(ctx: &mut Context, call: &str, params: u32, pointer: u32) {
+    let bytes = u64::from(pointer).to_le_bytes();
+    let wrote = if ctx.cpu.long_mode() {
+        crate::guest::write_user(&mut ctx.memory, params, &bytes)
+    } else {
+        crate::guest::write_user(&mut ctx.memory, params, &pointer.to_le_bytes())
+    };
+    if !wrote {
+        crate::guest::bad_pointer(call, params);
+    }
+}
 pub fn glUnmapBufferARB(ctx: &mut Context, target: u32) -> u32 {
     with(|f| f.unmap_buffer(ctx, target) as u32).unwrap_or(0)
 }

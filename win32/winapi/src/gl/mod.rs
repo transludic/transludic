@@ -1917,6 +1917,22 @@ impl Front {
         p
     }
 
+    /// glGetBufferPointerv: what map_buffer handed out for the buffer bound to `target`, 0
+    /// while it isn't mapped. None after an error, recorded (GL_ARB_vertex_buffer_object).
+    pub fn buffer_map_pointer(&mut self, target: u32, pname: u32) -> Option<u32> {
+        // ARRAY_BUFFER, ELEMENT_ARRAY_BUFFER (GL 1.5's buffer targets), BUFFER_MAP_POINTER.
+        if !matches!(target, 0x8892 | 0x8893) || pname != 0x88BD {
+            self.set_error(0x0500); // GL_INVALID_ENUM
+            return None;
+        }
+        let name = self.st.buffer_binding(target);
+        let Some(b) = self.buffers.get(&name) else {
+            self.set_error(0x0502); // GL_INVALID_OPERATION: no buffer bound
+            return None;
+        };
+        Some(b.mapped.unwrap_or(0))
+    }
+
     pub fn unmap_buffer(&mut self, ctx: &mut runtime::Context, target: u32) -> bool {
         let name = self.st.buffer_binding(target);
         let Some(b) = self.buffers.get_mut(&name) else {

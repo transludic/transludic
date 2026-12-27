@@ -107,6 +107,7 @@ pub const EXPORTS: &[&str] = &[
     "glGenerateTextureMipmap",
     "glGetActiveUniformBlockiv",
     "glGetAttribLocation",
+    "glGetBufferPointerv",
     "glGetDebugMessageLog",
     "glGetProgramInfoLog",
     "glGetProgramiv",
@@ -1747,6 +1748,25 @@ pub fn glMapBuffer(ctx: &mut Context, target: u32, access: u32) -> u32 {
 #[win32_derive::dllexport]
 pub fn glMapNamedBuffer(ctx: &mut Context, name: u32, access: u32) -> u32 {
     map(ctx, name, 0, -1, access_bits(access))
+}
+
+/// BUFFER_MAP_POINTER of the buffer bound to `target`. The core profile records no GL error
+/// (glGetError gives 0): a refused query only writes nothing.
+#[win32_derive::dllexport]
+pub fn glGetBufferPointerv(ctx: &mut Context, target: u32, pname: u32, params: u32) {
+    let name = bound_buffer(target);
+    let pointer = if pname == 0x88bd {
+        with(|c, _| c.map_pointer(name))
+    } else {
+        None
+    };
+    match pointer {
+        Some(p) => crate::gl::exports::write_map_pointer(ctx, "glGetBufferPointerv", params, p),
+        None => crate::faked::faked!(
+            "opengl32_core",
+            "glGetBufferPointerv: a refused query records no GL error"
+        ),
+    }
 }
 
 #[win32_derive::dllexport]

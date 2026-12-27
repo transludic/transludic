@@ -869,6 +869,17 @@ impl Core {
         self.upload_buffer(gl, name, o + lo, hi - lo, false);
     }
 
+    /// The pointer `map` handed out for the buffer, 0 while it isn't mapped; None without
+    /// such a buffer.
+    pub fn map_pointer(&self, name: u32) -> Option<u32> {
+        let b = self.buffers.get(&name)?;
+        Some(
+            b.map
+                .as_ref()
+                .map_or(0, |m| b.map_mem.wrapping_add(m.offset)),
+        )
+    }
+
     pub fn unmap(&mut self, ctx: &Context, gl: &Gl, name: u32) -> bool {
         let Some(m) = self.buffers.get_mut(&name).and_then(|b| b.map.take()) else {
             return false;
