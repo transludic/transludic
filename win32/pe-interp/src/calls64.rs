@@ -91,6 +91,16 @@ fn call_at(at: u32) -> Option<&'static Call> {
     calls().get(crate::builtin_index(at)?)
 }
 
+thread_local! {
+    /// The builtin this thread's program called last, for reports.
+    static LAST: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The builtin this thread's program called last (a signal handler asks too).
+pub fn last() -> u32 {
+    LAST.get()
+}
+
 /// Whether the upper half of an argument is what the convention's callers produce for a 32-bit
 /// value: 0, or its sign. (Anything is allowed there; a value that is neither may be a 64-bit
 /// one that our function cuts.)
@@ -103,6 +113,7 @@ fn plain_upper_half(v: u64) -> bool {
 /// run it and return the address the program goes on at. (A builtin that one of ours calls, such
 /// as ExitThread as a thread's start, doesn't come through here and isn't reported.)
 pub fn builtin(ctx: &mut Context, at: u32) -> u32 {
+    LAST.set(at);
     if let Some(i) = crate::builtin_index(at)
         && let Some(call) = calls().get(i)
     {
@@ -158,9 +169,13 @@ fn note(ctx: &Context, call: &Call) {
 }
 
 /// The entry of a builtin written by hand for 32-bit programs only.
-pub fn no_entry(ctx: &mut Context) -> runtime::Cont {
-    // `builtin` stops these by name first; this is for a call of ours (call_x64 leaves the address).
-    panic!("{} has no entry for 64-bit programs", name_at(ctx.cont_pc));
+pub fn no_entry(_ctx: &mut Context) -> runtime::Cont {
+    // `builtin` stops the program's own calls by name. This is for one of ours (call_x64), whose
+    // address isn't known here: the function that the program called last is what called back.
+    panic!(
+        "{} called back a function of ours that has no entry for 64-bit programs",
+        name_at(last())
+    );
 }
 
 #[cfg(test)]

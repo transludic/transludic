@@ -10,7 +10,6 @@
 //! program stays on the host stack, and call_x64's nesting is all that callbacks need.
 
 use std::arch::{asm, global_asm};
-use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -149,11 +148,6 @@ global_asm!(
 unsafe extern "C" {
     fn theseus_direct64_enter(area: *mut Area);
     fn theseus_direct64_leave();
-}
-
-thread_local! {
-    /// The builtin this thread called last, for reports.
-    static LAST: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Where our functions see the program's address 0.
@@ -377,7 +371,6 @@ fn run(ctx: &mut Context, mut pc: u32) -> u32 {
             pc = at;
             break;
         }
-        LAST.set(at);
         refuse(ctx, at);
         pc = crate::calls64::builtin(ctx, at);
         if ctx.unwinding || ctx.terminating || pc == runtime::RETURN_FROM_X86_ADDR32 {
@@ -458,7 +451,7 @@ extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c
     let reg = |r: i32| regs[r as usize] as u64;
     let rip = reg(libc::REG_RIP);
     let alias = ALIAS.load(Ordering::Relaxed);
-    let last = LAST.get();
+    let last = crate::calls64::last();
     if rip < FOUR_GIB as u64 {
         // This thread is in the program's code, so it holds none of our locks.
         let whence = winapi::modules::module_of(rip as u32).map_or(String::new(), |m| {

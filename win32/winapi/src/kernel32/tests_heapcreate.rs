@@ -375,3 +375,43 @@ fn fixed_heap_realloc_to_a_large_block_and_refusals_are_counted() {
         },
     );
 }
+
+/// Code in a heap made with HEAP_CREATE_ENABLE_EXECUTE and in a view mapped with FILE_MAP_EXECUTE
+/// may run: Microsoft's documentation of HeapCreate and MapViewOfFile; what Wine 12 does with a
+/// 64-bit program's is x64/tests/run64/exec.c in deusex-web (issue 3571).
+// provenance: clean
+#[test]
+fn executable_heaps_and_views_hold_code() {
+    in_own_process(
+        concat!(module_path!(), "::executable_heaps_and_views_hold_code"),
+        || {
+            let mut ctx = heap_context();
+            let runs = |ctx: &runtime::Context, p: u32| {
+                assert_ne!(p, 0);
+                runtime::interp_api::accepts(ctx, p)
+            };
+            // (From the first range on, only registered ones are code.)
+            let heap = HeapCreate(&mut ctx, 0x0004_0000, 0, 0);
+            let block = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 64);
+            assert!(runs(&ctx, block), "first segment");
+            let grown = (0..12)
+                .map(|_| HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 0x4_0000))
+                .last();
+            assert!(runs(&ctx, grown.unwrap()), "grown segment");
+            let big = HeapAlloc(&mut ctx, heap, HEAP_FLAGS::empty(), 33 << 20);
+            assert!(runs(&ctx, big + (32 << 20)), "a block of its own");
+
+            let plain = HeapCreate(&mut ctx, 0, 0, 0);
+            let block = HeapAlloc(&mut ctx, plain, HEAP_FLAGS::empty(), 64);
+            assert!(!runs(&ctx, block), "a heap without the flag");
+
+            let none = crate::HANDLE::invalid();
+            // PAGE_EXECUTE_READWRITE; FILE_MAP_WRITE without and with FILE_MAP_EXECUTE (one address).
+            let map = CreateFileMappingA(&mut ctx, none, 0, 0x40, 0, 0x2000, 0);
+            let view = MapViewOfFile(&mut ctx, map, 0x02, 0, 0, 0);
+            assert!(!runs(&ctx, view), "view without the flag");
+            let view = MapViewOfFile(&mut ctx, map, 0x22, 0, 0, 0);
+            assert!(runs(&ctx, view + 0x1000), "executable view");
+        },
+    );
+}
