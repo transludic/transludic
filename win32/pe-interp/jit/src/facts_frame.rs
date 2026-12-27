@@ -648,7 +648,7 @@ impl Facts {
                 }
             }
         }
-        let shares: BTreeSet<u32> = self.shared.iter().map(|p| p.0).collect();
+        let shares: BTreeSet<u32> = self.shared_returning().collect();
         // Jointly solve `keeps_ebp` (greatest fixed point) and `arg_reach` (least fixed point):
         // a clean function whose locals never escape and which saves/restores `EBP` below every
         // callee's `arg_reach` is proved to preserve `EBP`, resolving `Av::Was(_, CalleeWrites(_, EBP))`
