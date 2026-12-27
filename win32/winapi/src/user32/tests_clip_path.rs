@@ -54,13 +54,12 @@ impl OwnCursor {
             let lparam = ctx.memory.read::<[u32; 4]>(MSG_AT)[3];
             let x = i32::from(lparam as u16 as i16);
             let y = i32::from((lparam >> 16) as u16 as i16);
-            let moved = |at: i32, to: i32, from: i32, size: i32| {
-                at.saturating_add(to.saturating_sub(from))
-                    .clamp(0, size - 1)
+            let moved = |at: i32, to: i32, from: i32, last: i32| {
+                at.saturating_add(to.saturating_sub(from)).min(last).max(0)
             };
             self.at = (
-                moved(self.at.0, x, self.last.0, 640),
-                moved(self.at.1, y, self.last.1, 480),
+                moved(self.at.0, x, self.last.0, 639),
+                moved(self.at.1, y, self.last.1, 479),
             );
             self.last = (x, y);
         }
