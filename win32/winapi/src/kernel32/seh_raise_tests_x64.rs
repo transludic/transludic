@@ -4,7 +4,7 @@
 //! 64-bit frames' handlers.
 
 use super::*;
-use crate::test_util::{RET, call_win64, context, in_own_process};
+use crate::test_util::{RET, call_win64, context, context_of, in_own_process};
 
 const INFO: u32 = 0x5000;
 const NAME: u32 = 0x5100;
@@ -90,7 +90,10 @@ fn registered_vectored_handlers_are_named() {
     in_own_process(
         concat!(module_path!(), "::registered_vectored_handlers_are_named"),
         || {
-            let mut ctx = context();
+            // (The registration is on the process heap.)
+            let mut ctx = context_of(0x20_0000);
+            crate::kernel32::init_state(0, 0..0);
+            crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
             assert_ne!(AddVectoredExceptionHandler(&mut ctx, 0, RET), 0);
             let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 call_win64(&mut ctx, RaiseException_win64, &[0xe06d_7363, 1, 0, 0]);

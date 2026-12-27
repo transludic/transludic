@@ -74,7 +74,7 @@ fn audio_device_ids_and_capabilities_ex() {
         // to be recorded: probe/xinput14.c
         assert_eq!(caps(ctx, pad), NOT_CONNECTED);
     }
-    // to be recorded: probe/xinput14.c (a pad past 3 is as for the other calls)
+    // No source: as for the other calls. Microsoft's page doesn't say, and Wine lacks the call.
     assert_eq!(ids(ctx, 4), BAD_ARGUMENTS);
     // to be recorded: probe/xinput14.c
     assert_eq!(caps(ctx, 4), BAD_ARGUMENTS);
