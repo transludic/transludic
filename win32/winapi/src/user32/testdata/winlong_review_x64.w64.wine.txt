@@ -1,0 +1,27 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 00006FE8B4880000: builtin
+pointer size 8
+userdata after SetWindowLong 99aabbcc: ffffffff99aabbcc err deadbeef
+extra bytes after SetWindowLong 99aabbcc: 1122334499aabbcc err deadbeef
+userdata after SetWindowLong ffffffff: ffffffffffffffff err deadbeef
+extra bytes after SetWindowLong ffffffff: 11223344ffffffff err deadbeef
+userdata after SetWindowLong 7fffffff: 000000007fffffff err deadbeef
+extra bytes after SetWindowLong 7fffffff: 112233447fffffff err deadbeef
+id 1:0000007b, old: 0000000000000000 err deadbeef
+id, GetWindowLongPtr: 000000010000007b err deadbeef
+id, GetWindowLong: 000000000000007b err deadbeef
+long functions, GetWindowLongA procedure: 0000000000000000 err 585
+long functions, GetWindowLongA instance: 0000000000000000 err 585
+long functions, GetWindowLongA parent: 0000000000000000 err 585
+GetClassLongA procedure: 00000000b56997b0 err deadbeef
+GetClassLongA instance: 0000000007940000 err deadbeef
+desktop, set index -21: 0000000000000000 err 5
+desktop, get index -21: 0000000000000000 err deadbeef
+desktop, set index -12: 0000000000000000 err 5
+desktop, get index -12: 0000000000000000 err deadbeef
+desktop, set index 0: 0000000000000000 err 5
+desktop, get index 0: 0000000000000000 err 585
+desktop, set index -6: 0000000000000000 err 5
+desktop, get index -6: 0000000000000000 err deadbeef
+desktop, set index -16: 0000000000000000 err 5
+desktop, get index -16: 0000000096000000 err deadbeef

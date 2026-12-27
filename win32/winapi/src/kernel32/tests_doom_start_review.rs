@@ -1,8 +1,6 @@
 //! LockFileEx, UnlockFileEx, GetModuleHandleEx and SystemTimeToTzSpecificLocalTime beside
-//! tests_lockfileex.rs and tests_handle_find_time.rs. A test marked "waits for" is ignored
-//! until the named probe has run; its value is then taken from the recording.
-//!
-//! UNCOMPILED: written while no build was allowed (review of 72d820dea), never run.
+//! tests_lockfileex.rs and tests_handle_find_time.rs. Recorded values: Wine 12.0-rc1,
+//! testdata/k32_review.wine.txt.
 
 use super::tests_handle_find_time::{BASE, LOCAL, UTC, ZONE, Zone, date, put_zone, with_image};
 use super::tests_overlapped::{event, signaled};
@@ -17,9 +15,9 @@ const MODULE: u32 = 0x2800;
 const FROM_ADDRESS: u32 = 4;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
-/// A nonzero reserved argument ("must be set to zero") together with a handle that is none.
+/// A nonzero reserved argument ("must be set to zero") together with a handle that is none:
+/// k32_review.wine.txt, "reserved 1, closed handle".
 #[test]
-#[ignore = "waits for probe/k32_review.c, rows \"reserved 1, closed handle\""]
 fn a_reserved_argument_with_a_bad_handle() {
     in_own_process(
         concat!(module_path!(), "::a_reserved_argument_with_a_bad_handle"),
@@ -45,9 +43,9 @@ fn a_reserved_argument_with_a_bad_handle() {
     );
 }
 
-/// GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS with a NULL address.
+/// GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS with a NULL address: k32_review.wine.txt,
+/// "FROM_ADDRESS NULL".
 #[test]
-#[ignore = "waits for probe/k32_review.c, rows \"FROM_ADDRESS NULL\""]
 fn a_null_address_names_the_program() {
     in_own_process(
         concat!(module_path!(), "::a_null_address_names_the_program"),
@@ -75,9 +73,7 @@ fn a_null_address_names_the_program() {
 
 /// The biases are the program's numbers: none of them may end the program. DaylightBias is
 /// the largest LONG and the date near the end of SYSTEMTIME's range (year 30827: Microsoft's
-/// "SYSTEMTIME structure"). That the call returns is all this checks; what it answers is in
-/// probe/k32_review.c, "huge bias". Fails in a build with overflow checks (the dev profile),
-/// not in the fast one.
+/// "SYSTEMTIME structure"). The answer: k32_review.wine.txt, "huge bias".
 #[test]
 fn a_huge_bias_in_a_late_year() {
     let mut ctx = context();
@@ -91,7 +87,10 @@ fn a_huge_bias_in_a_late_year() {
     put_zone(&mut ctx, &zone);
     let utc: [u16; 8] = [30827, 1, 0, 10, 12, 30, 0, 0];
     ctx.memory.write::<[u16; 8]>(UTC, utc);
-    SystemTimeToTzSpecificLocalTime(&mut ctx, ZONE, UTC, LOCAL);
+    assert!(SystemTimeToTzSpecificLocalTime(&mut ctx, ZONE, UTC, LOCAL));
+    // The recording has no weekday, seconds or milliseconds.
+    let [year, month, _, day, hour, minute, ..] = ctx.memory.read::<[u16; 8]>(LOCAL);
+    assert_eq!([year, month, day, hour, minute], [30827, 1, 10, 12, 30]);
 }
 
 fn put_a(ctx: &mut Context, addr: u32, s: &str) {

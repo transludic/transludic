@@ -1,11 +1,8 @@
 //! What a 64-bit program sees of Get/SetWindowLong and Get/SetWindowLongPtr beside
 //! tests_window_long_ptr_x64.rs, through the Win64 wrappers. Expected values: Wine's
 //! dlls/user32/tests/win.c test_set_window_long_size (its _WIN64 half) and
-//! test_SetWindowLong, line by line below. A test marked "waits for" is
-//! ignored until the named probe has run as a 64-bit program; its value is then taken from
-//! the recording.
-//!
-//! UNCOMPILED: written while no build was allowed (review of 72d820dea), never run.
+//! test_SetWindowLong, line by line below, and Wine 12.0-rc1 as a 64-bit program,
+//! testdata/winlong_review_x64.w64.wine.txt.
 
 #![cfg(feature = "x64")]
 
@@ -155,14 +152,14 @@ fn a_null_procedure_is_not_stored() {
         || {
             let (mut ctx, h) = window();
             let ctx = &mut ctx;
-            let proc = u64::from(CALLBACK_4);
+            let class_proc = u64::from(CALLBACK_4);
             assert_eq!(
                 call(ctx, SetWindowLongPtrA_win64, h, GWLP_WNDPROC, 0),
-                (proc, UNTOUCHED)
+                (class_proc, UNTOUCHED)
             );
             assert_eq!(
                 call(ctx, GetWindowLongPtrA_win64, h, GWLP_WNDPROC, 0).0,
-                proc
+                class_proc
             );
             assert!(!IsWindowUnicode(ctx, HWND::from_raw(h as u32)));
         },
@@ -187,9 +184,8 @@ fn a_long_as_userdata() {
     });
 }
 
-/// The desktop window's values can't be set.
+/// The desktop window's values can't be set: winlong_review_x64.w64.wine.txt, "desktop, set".
 #[test]
-#[ignore = "waits for probe/winlong_review_x64.c, rows \"desktop\""]
 fn the_desktop_window_refuses_a_set() {
     in_own_process(
         concat!(module_path!(), "::the_desktop_window_refuses_a_set"),

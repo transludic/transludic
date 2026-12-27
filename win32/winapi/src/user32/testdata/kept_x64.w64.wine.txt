@@ -1,0 +1,15 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 00006F0693B10000: builtin
+broadcast, set index -21: 0000000000000000 err 57
+broadcast, get index -21: 0000000000000000 err 578
+broadcast, set index -12: 0000000000000000 err 57
+broadcast, get index -12: 0000000000000000 err 578
+broadcast, set index 0: 0000000000000000 err 57
+broadcast, get index 0: 0000000000000000 err 578
+broadcast, set index -16: 0000000000000000 err 57
+broadcast, get index -16: 0000000000000000 err 578
+id -1 set with SetWindowLongPtr: ffffffffffffffff err deadbeef
+id -1, set to 5, old: ffffffffffffffff err deadbeef
+id -1 given to CreateWindowEx: ffffffffffffffff err deadbeef
+null procedure after subclassing: old is the subclass's 1, err deadbeef
+null procedure after subclassing: now the class's 1, the subclass's 1, zero 0
