@@ -166,17 +166,10 @@ const LEAVE_PAGE: u32 = 0xfae0_0000;
 const STUB_SIZE: usize = 16;
 const FOUR_GIB: usize = 1 << 32;
 
-/// Functions that need to stop a thread in the program's code, to walk its frames or to know
-/// what the program may read: none of that works here.
+/// Functions that need to stop a thread in the program's code, to walk its frames, or to protect
+/// pages (`refuse` lets the harmless calls of VirtualAlloc and VirtualProtect pass).
 const REFUSED: &[&str] = &[
     "kernel32::GetThreadContext",
-    "kernel32::IsBadCodePtr",
-    "kernel32::IsBadReadPtr",
-    "kernel32::IsBadStringPtrA",
-    "kernel32::IsBadStringPtrW",
-    "kernel32::IsBadWritePtr",
-    "kernel32::QueueUserAPC",
-    "kernel32::ReadProcessMemory",
     "kernel32::RtlAddFunctionTable",
     "kernel32::RtlLookupFunctionEntry",
     "kernel32::RtlUnwind",
@@ -185,7 +178,8 @@ const REFUSED: &[&str] = &[
     "kernel32::SetThreadContext",
     "kernel32::SuspendThread",
     "kernel32::TerminateThread",
-    "kernel32::WriteProcessMemory",
+    "kernel32::VirtualAllocEx",
+    "kernel32::VirtualProtectEx",
 ];
 
 fn stop(why: &str) -> ! {
@@ -420,15 +414,15 @@ fn store(area: &Area, ctx: &mut Context) {
 
 /// Stop at a call that can't give the right answer here.
 fn refuse(ctx: &Context, at: u32) {
-    static INDEXES: OnceLock<(Vec<u32>, Option<u32>)> = OnceLock::new();
-    let (refused, virtual_protect) = INDEXES.get_or_init(|| {
+    static INDEXES: OnceLock<(Vec<u32>, [Option<u32>; 2])> = OnceLock::new();
+    let (refused, [alloc, protect]) = INDEXES.get_or_init(|| {
         let at = |name: &str| {
             let i = winapi::BUILTIN_TABLE.iter().position(|(n, _)| *n == name)?;
             Some(crate::builtin_at(i))
         };
         (
             REFUSED.iter().filter_map(|n| at(n)).collect(),
-            at("kernel32::VirtualProtect"),
+            ["kernel32::VirtualAlloc", "kernel32::VirtualProtect"].map(at),
         )
     });
     if refused.contains(&at) {
@@ -438,9 +432,15 @@ fn refuse(ctx: &Context, at: u32) {
         );
     }
     // PAGE_NOACCESS and PAGE_GUARD: protections are only recorded, the program wouldn't fault.
-    let protect = ctx.cpu64.regs.r8 as u32;
-    if Some(at) == *virtual_protect && (protect & 0xff == 1 || protect & 0x100 != 0) {
-        panic!("VirtualProtect to {protect:#x}: the page stays readable and writable");
+    // (A reserved page isn't there at all; MEM_COMMIT is 0x1000.)
+    let r = &ctx.cpu64.regs;
+    let page = match Some(at) {
+        a if a == *protect => r.r8 as u32,
+        a if a == *alloc && r.r8 & 0x1000 != 0 => r.r9 as u32,
+        _ => return,
+    };
+    if page & 0xff == 1 || page & 0x100 != 0 {
+        panic!("page protection {page:#x}: the pages stay readable and writable");
     }
 }
 
