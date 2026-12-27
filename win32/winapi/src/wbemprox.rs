@@ -968,8 +968,9 @@ pub mod IWbemClassObject {
         };
         let is = |property: &str| name.eq_ignore_ascii_case(property);
         let (vt, cim, value) = if is("AdapterRAM") {
-            // The adapter's whole memory, not what is still available (wbemprox_review1.c,
-            // "AdapterRAM: same").
+            // A fixed size, not what is still available: tools/wineprobe/wbemprox_review1.wine.txt,
+            // "AdapterRAM: same" while "GetAvailableTextureMem: less". The amount is our d3d9's
+            // video memory (256 MB), not a recorded number.
             (VT_I4, CIM_UINT32, adapter_ram(crate::d3d9::VIDMEM_BYTES))
         } else {
             let text = if is("Name") || is("Description") {
