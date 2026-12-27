@@ -398,6 +398,14 @@ fn unregister_does_not_wait_for_the_wait_thread() {
                 0,
             );
             assert!(!w.is_null());
+            // The timer is set while the wait thread already sleeps in its wait, made with the
+            // winapi lock (gil::wait_until): setting it ends that sleep too.
+            wait_until(
+                ctx,
+                "the wait thread's wait",
+                crate::gil::has_signal_waiters,
+            );
+            super::Sleep(ctx, 50);
             crate::winmm::hold_pass_with_a_due_timer(99, crate::test_util::CALLBACK_A);
             crate::winmm::thread_exiting(99);
             // The wait thread runs the due timer, whose callback blocks on the section.

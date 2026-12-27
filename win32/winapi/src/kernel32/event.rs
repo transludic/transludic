@@ -269,6 +269,10 @@ pub(super) static TEST_AFTER_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn FnMut(u3
 /// `winmm::STATE` dropped to preserve lock ordering.
 pub(crate) fn wake_timer_waiters() {
     std::sync::atomic::fence(Ordering::SeqCst);
+    // Waits made with the winapi lock held (gil::wait_until) sleep on the global signal.
+    if crate::gil::has_signal_waiters() {
+        crate::gil::signal();
+    }
     if PARKED_WAITERS_COUNT.load(Ordering::SeqCst) == 0 {
         return;
     }
