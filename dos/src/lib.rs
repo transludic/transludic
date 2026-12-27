@@ -992,7 +992,8 @@ mod real_ir_tests {
             //    interpreting past the interrupt.
             let mut ctx = test_real_ctx(CodeMap::EMPTY);
             let psp_base = segofs(DOSBOX_SEG, 0);
-            ctx.memory[psp_base..psp_base + 4].copy_from_slice(&[0xcd, 0x21, 0xff, 0x9f]);
+            ctx.memory
+                .write::<[u8; 4]>(psp_base, [0xcd, 0x21, 0xff, 0x9f]);
             ctx.cpu.regs.set_ax(0x3107);
             ctx.cpu.regs.set_dx(0x0100);
             state()
@@ -1004,7 +1005,8 @@ mod real_ir_tests {
 
             // 2. PSP:0000 `int 20h` terminates cleanly with exit code 0.
             let mut ctx2 = test_real_ctx(CodeMap::EMPTY);
-            ctx2.memory[psp_base..psp_base + 4].copy_from_slice(&[0xcd, 0x20, 0xff, 0x9f]);
+            ctx2.memory
+                .write::<[u8; 4]>(psp_base, [0xcd, 0x20, 0xff, 0x9f]);
             let code = flat::svc_tests::exit_code_of(|| {
                 let _ = run_real_smc_miss(&mut ctx2, DOSBOX_SEG, 0x0000);
             });
