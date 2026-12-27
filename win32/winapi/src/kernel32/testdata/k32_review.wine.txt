@@ -1,0 +1,28 @@
+# wine: wine-12.0-rc1
+# msvcrt: build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 7B080000: builtin
+reserved 1, closed handle: ret 0 err 57
+unlock reserved 1, closed handle: ret 0 err 57
+reserved 0, closed handle: ret 0 err 6
+unlock reserved 0, closed handle: ret 0 err 6
+handle without read or write access: ret 1 err deadbeef
+FROM_ADDRESS NULL, flags 4, A: ret 1 err deadbeef
+  the program's module: 1, NULL: 0
+FROM_ADDRESS NULL, flags 4, W: ret 1 err deadbeef
+  the program's module: 1, NULL: 0
+FROM_ADDRESS NULL, flags 6, A: ret 1 err deadbeef
+  the program's module: 1, NULL: 0
+FROM_ADDRESS NULL, flags 6, W: ret 1 err deadbeef
+  the program's module: 1, NULL: 0
+huge bias: ret 1 err deadbeef
+  30827-1-10 12:30
+NULL row 0
+  exit c0000005
+NULL row 1
+  exit c0000005
+NULL row 2
+reserved 1, NULL overlapped: ret 0 err 57
+  exit 0
+NULL row 3
+  exit c0000005
+NULL row 4
+  exit c0000005
