@@ -3454,6 +3454,7 @@ const LOCKFILE_EXCLUSIVE_LOCK: u32 = 2;
 /// by the unlock that frees the range, and another handle's call waits for that. A granted one
 /// signals the OVERLAPPED's event. probe/lockfileex2.c and probe/k32_review.c have the errors
 /// of bad arguments.
+// Wine: dlls/kernel32/tests/file.c test_LockFile
 #[win32_derive::dllexport]
 pub fn LockFileEx(
     ctx: &mut Context,
