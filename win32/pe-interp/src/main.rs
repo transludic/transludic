@@ -405,6 +405,8 @@ struct Pe {
     preferred: u64,
     /// PE32+: a 64-bit module.
     wide: bool,
+    /// IMAGE_FILE_RELOCS_STRIPPED: it only runs at `preferred`.
+    fixed: bool,
     image: Vec<u8>,
     sections: Vec<(u32, u32, String)>,
     entry: u32,
@@ -521,6 +523,7 @@ fn parse_pe(name: String, host_path: std::path::PathBuf, file: &[u8]) -> Result<
         guest: None,
         preferred,
         wide,
+        fixed: characteristics & 1 != 0,
         image,
         sections,
         entry,
@@ -589,7 +592,8 @@ fn read_imports(pe: &Pe) -> Result<Vec<Import>, String> {
 fn relocate(pe: &mut Pe, base: u32) -> Result<(), String> {
     let delta = u64::from(base).wrapping_sub(pe.preferred);
     let (rva, size) = dir(pe, 5);
-    if rva == 0 {
+    // (No table without the flag: a module without absolute addresses, which runs anywhere.)
+    if pe.fixed || (rva == 0 && !pe.wide) {
         return Err(format!("{}: moved, but it has no relocations", pe.name));
     }
     let mut at = rva;
