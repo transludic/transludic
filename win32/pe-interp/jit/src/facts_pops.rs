@@ -1183,7 +1183,7 @@ fn function(
     }
     let sum = sum.unwrap_or(Sum::NoReturn);
     let moves = matches!(sum, Sum::Moved(None))
-        || (sum == Sum::Unknown && (saw_moved || tail_lowers || ret_lowers));
+        || (sum == Sum::Unknown && (failed || saw_moved || tail_lowers || ret_lowers));
     let solved = Solved {
         sum,
         sites,
