@@ -790,7 +790,8 @@ pub fn seh_nested_handler(ctx: &mut Context) -> Cont {
 // provenance: wine-informed dlls/ntdll/signal_i386.c __regs_RtlUnwind (lines 302-356) (borderline: see plans/PROVENANCE_INVENTORY.md)
 // Wine: dlls/ntdll/signal_i386.c __regs_RtlUnwind
 /// RtlUnwind: call each handler above `TargetFrame` in unwind mode and unlink it. Unwind
-/// handlers run destructors and __finally blocks and return, so they run nested.
+/// handlers run destructors and __finally blocks and return, so they run nested. The value is
+/// the eax its caller goes on with (a VOID function; the wrapper writes it).
 #[win32_derive::dllexport]
 pub fn RtlUnwind(
     ctx: &mut Context,
@@ -798,7 +799,7 @@ pub fn RtlUnwind(
     _TargetIp: u32,
     ExceptionRecord: u32,
     ReturnValue: u32,
-) {
+) -> u32 {
     // The callers (_global_unwind2, __CxxFrameHandler) continue right after the call, which is
     // where TargetIp points.
     let saved = ctx.cpu.regs;
@@ -858,6 +859,7 @@ pub fn RtlUnwind(
     let mut regs = saved;
     regs.eax = ctx.memory.read::<u32>(ctx_addr.wrapping_add(CTX_EAX));
     ctx.cpu.regs = regs;
+    regs.eax
 }
 
 #[cfg(test)]
@@ -950,13 +952,11 @@ mod tests {
         let esp = ctx.cpu.regs.esp;
         push_call(ctx, &[target, RET, record, retval]);
         ctx.cpu.regs.eax = 0x1234_5678;
-        RtlUnwind(ctx, target, RET, record, retval);
+        RtlUnwind_stdcall(ctx);
         assert_eq!(
-            ctx.cpu.regs.esp,
-            esp - 20,
-            "registers restored as at the call"
+            ctx.cpu.regs.esp, esp,
+            "registers restored as at the call, the return address and arguments popped"
         );
-        ctx.cpu.regs.esp = esp;
         ctx.cpu.regs.eax
     }
 
