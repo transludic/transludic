@@ -252,6 +252,8 @@ mod tests_dirchanges_latch;
 #[cfg(test)]
 mod tests_dont_resolve;
 #[cfg(test)]
+mod tests_doom_start_review;
+#[cfg(test)]
 mod tests_dosdev;
 #[cfg(test)]
 mod tests_dots;
