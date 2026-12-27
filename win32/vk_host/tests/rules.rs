@@ -590,8 +590,8 @@ fn a_function_the_host_lacks_fails() {
     // Empty slots: extension functions no test of this file looks up.
     let none = null_mut();
     unsafe {
-        let r = api::vkSetHdrMetadataEXT(&Guest, none, 0, null(), null());
-        assert_eq!(r, ());
+        // (Nothing to return: only that it comes back.)
+        api::vkSetHdrMetadataEXT(&Guest, none, 0, null(), null());
         assert_eq!(
             api::vkGetBufferDeviceAddressEXT(&Guest, none, null()),
             0,

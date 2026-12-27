@@ -38,7 +38,7 @@ pub unsafe fn code_declares_cull_distance(code: *const u32, bytes: usize) -> boo
         return false;
     }
     // SAFETY: whole words of it.
-    declares_cull_distance(unsafe { std::slice::from_raw_parts(code, bytes / 4) })
+    declares_cull_distance(unsafe { std::slice::from_raw_parts(code, bytes.wrapping_div(4)) })
 }
 
 #[cfg(test)]
