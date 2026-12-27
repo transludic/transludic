@@ -217,6 +217,18 @@ enum DstFormat {
 pub(crate) static TEST_IN_DRAW_PLAN: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>> =
     std::sync::Mutex::new(None);
 
+/// Runs the hook of the test that stops a drawing pass before it touches pixels.
+#[cfg(test)]
+pub(crate) fn test_in_draw() {
+    if let Some(f) = TEST_IN_DRAW_PLAN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        f();
+    }
+}
+
 /// Draws `plan` from `bmp_src` (its pixels at its guest address) into `bmp_dst` as `into`
 /// says, combining source, destination and pattern pixels under `rop` (whole pixels: a 32-bit
 /// one's fourth byte too, as Wine's dibdrv does): StretchBlt's and StretchDIBits' pixel step.
@@ -251,13 +263,7 @@ fn draw_plan(
         return;
     }
     #[cfg(test)]
-    if let Some(f) = TEST_IN_DRAW_PLAN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-    {
-        f();
-    }
+    test_in_draw();
     let stored = |bmp: &Bitmap, y: u32| {
         if bmp.is_bottom_up {
             bmp.height.saturating_sub(y).saturating_sub(1)

@@ -511,9 +511,46 @@ fn h55_blit_vs_window_fit_defers_free_forced_order() {
                 (win_dc, src_dc, bmi, src_bits)
             };
 
-            // Run forced-order blit-vs-fit for all three blit entry points: BitBlt, StretchBlt,
-            // and SetDIBitsToDevice.
-            for kind in 0..3u32 {
+            // Brushes and pens of the drawing calls below. A hollow brush leaves only the outline
+            // to draw, so that no fill of the inside stops at the hook first.
+            const NULL_BRUSH: u32 = 5;
+            const BLACK_PEN: u32 = 7;
+            const PS_DASH: u32 = 1;
+            const PATCOPY: u32 = 0x00f0_0021;
+            const VERTICES: u32 = 0x3_1000;
+            let (hollow, thin, wide, dashed, hatched) = {
+                let mut ctx = context();
+                ctx.memory = mem.unsafe_clone();
+                ctx.thread_id = 1;
+                ctx.cpu.regs.fs_base = 0x1000;
+                let mut call = |f: fn(&mut Context) -> runtime::Cont, args: &[u32]| {
+                    let object = call_stdcall(&mut ctx, 0x2_0000, f, args);
+                    assert_ne!(object, 0);
+                    object
+                };
+                let hollow = call(super::GetStockObject_stdcall, &[NULL_BRUSH]);
+                let thin = call(super::GetStockObject_stdcall, &[BLACK_PEN]);
+                let wide = call(super::CreatePen_stdcall, &[0, 5, 0xff]);
+                let dashed = call(super::CreatePen_stdcall, &[PS_DASH, 1, 0xff]);
+                let hatched = call(super::CreateHatchBrush_stdcall, &[2, 0xff]);
+                // A line's two points, then a gradient's two TRIVERTEXes and its GRADIENT_RECT.
+                for (i, v) in [2u32, 2, 14, 2].into_iter().enumerate() {
+                    ctx.memory.write::<u32>(VERTICES + 4 * i as u32, v);
+                }
+                for (i, v) in [0u32, 0, 0xff00, 0xff00, 16, 16, 0xff00, 0]
+                    .into_iter()
+                    .chain([0, 1])
+                    .enumerate()
+                {
+                    ctx.memory.write::<u32>(VERTICES + 0x20 + 4 * i as u32, v);
+                }
+                (hollow, thin, wide, dashed, hatched)
+            };
+
+            // Run forced-order draw-vs-fit for the blit entry points (BitBlt, StretchBlt and
+            // SetDIBitsToDevice) and for everything else that draws after it let the gdi32 lock go:
+            // lines and outlines with a thin, wide and dashed pen, a hatched fill and a gradient.
+            for kind in 0..13u32 {
                 let (w_before, h_before, w_after, h_after) = if kind % 2 == 0 {
                     (16, 16, 32, 32)
                 } else {
@@ -552,10 +589,19 @@ fn h55_blit_vs_window_fit_defers_free_forced_order() {
                         g = cv.wait(g).unwrap();
                     }
                 }));
+                /// Lets Thread A go on, also when Thread B fails.
+                struct GoOn(Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>);
+                impl Drop for GoOn {
+                    fn drop(&mut self) {
+                        self.0.0.lock().unwrap().1 = true;
+                        self.0.1.notify_all();
+                    }
+                }
 
                 let gate_b = gate.clone();
                 let mem_b = mem.unsafe_clone();
                 let thread_b = std::thread::spawn(move || {
+                    let _go_on = GoOn(gate_b.clone());
                     let mut ctx = context();
                     ctx.memory = mem_b;
                     ctx.thread_id = 3;
@@ -584,7 +630,10 @@ fn h55_blit_vs_window_fit_defers_free_forced_order() {
                     {
                         let gdi = super::lock();
                         assert_eq!(gdi.dcs.get(win_dc).unwrap().bitmap.1.pixels, new_pixels);
-                        assert!(gdi.is_pixels_pinned(old_pixels));
+                        assert!(
+                            gdi.is_pixels_pinned(old_pixels),
+                            "kind {kind}: old_pixels must be pinned while it is drawn on"
+                        );
                         assert!(
                             gdi.retired_pixels.iter().any(|&(a, _)| a == old_pixels),
                             "kind {kind}: old_pixels must be deferred in retired_pixels while blit is active"
@@ -601,12 +650,6 @@ fn h55_blit_vs_window_fit_defers_free_forced_order() {
                     crate::kernel32::lock()
                         .process_heap
                         .free(&mut ctx.memory, probe);
-                    {
-                        let (mu, cv) = &*gate_b;
-                        let mut g = mu.lock().unwrap();
-                        g.1 = true;
-                        cv.notify_all();
-                    }
                     new_pixels
                 });
 
@@ -646,7 +689,7 @@ fn h55_blit_vs_window_fit_defers_free_forced_order() {
                         );
                         assert_ne!(ok, 0);
                     }
-                    _ => {
+                    2 => {
                         let lines = call_stdcall(
                             &mut ctx_a,
                             sp_a,
@@ -668,6 +711,61 @@ fn h55_blit_vs_window_fit_defers_free_forced_order() {
                         );
                         assert_eq!(lines, 16);
                     }
+                    _ => {
+                        let dc = win_dc.to_raw();
+                        let (pen, brush, draw, args): (
+                            u32,
+                            u32,
+                            fn(&mut Context) -> runtime::Cont,
+                            &[u32],
+                        ) = match kind {
+                            3 => (wide, hollow, super::LineTo_stdcall, &[dc, 12, 3]),
+                            4 => (dashed, hollow, super::LineTo_stdcall, &[dc, 12, 9]),
+                            5 => (thin, hollow, super::Rectangle_stdcall, &[dc, 2, 2, 12, 12]),
+                            6 => (wide, hollow, super::Rectangle_stdcall, &[dc, 2, 2, 12, 12]),
+                            7 => (thin, hollow, super::Polyline_stdcall, &[dc, VERTICES, 2]),
+                            8 => (
+                                thin,
+                                hollow,
+                                super::RoundRect_stdcall,
+                                &[dc, 1, 1, 14, 14, 6, 6],
+                            ),
+                            9 => (
+                                thin,
+                                hollow,
+                                super::Arc_stdcall,
+                                &[dc, 1, 1, 14, 14, 14, 7, 1, 7],
+                            ),
+                            10 => (
+                                thin,
+                                hatched,
+                                super::PatBlt_stdcall,
+                                &[dc, 0, 0, 16, 16, PATCOPY],
+                            ),
+                            11 => (
+                                thin,
+                                hollow,
+                                super::GdiGradientFill_stdcall,
+                                &[dc, VERTICES + 0x20, 2, VERTICES + 0x40, 1, 0],
+                            ),
+                            _ => (
+                                wide,
+                                hollow,
+                                super::Arc_stdcall,
+                                &[dc, 1, 1, 14, 14, 14, 7, 1, 7],
+                            ),
+                        };
+                        for object in [pen, brush] {
+                            call_stdcall(
+                                &mut ctx_a,
+                                sp_a,
+                                super::SelectObject_stdcall,
+                                &[dc, object],
+                            );
+                        }
+                        assert_ne!(call_stdcall(&mut ctx_a, sp_a, draw, args), 0, "kind {kind}");
+                        assert!(gate.0.lock().unwrap().0, "kind {kind} drew nothing");
+                    }
                 }
                 *super::TEST_IN_DRAW_PLAN.lock().unwrap() = None;
                 let new_pixels = thread_b.join().unwrap();
@@ -676,8 +774,8 @@ fn h55_blit_vs_window_fit_defers_free_forced_order() {
                 // and both pinned_pixels and retired_pixels must be empty.
                 {
                     let gdi = super::lock();
-                    assert!(gdi.pinned_pixels.is_empty());
-                    assert!(gdi.retired_pixels.is_empty());
+                    assert!(gdi.pinned_pixels.is_empty(), "kind {kind}");
+                    assert!(gdi.retired_pixels.is_empty(), "kind {kind}");
                     assert_eq!(gdi.dcs.get(win_dc).unwrap().bitmap.1.pixels, new_pixels);
                 }
             }

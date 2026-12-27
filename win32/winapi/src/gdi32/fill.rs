@@ -315,6 +315,7 @@ fn fill_with(
             Some(lb) if lb.style == BS_HATCHED => {
                 let ordered = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
                 super::hatch::fill_hatched(memory, hdc, &bmp, lb, ordered, rop2);
+                pin.release_mem(memory);
                 return;
             }
             Some(_) => {
@@ -377,6 +378,8 @@ pub(crate) fn solid_rect(
         );
         return;
     }
+    #[cfg(test)]
+    super::bitmap::test_in_draw();
     let host32 = bpp == 32 && !bmp.bgrx && !bmp.bitfields;
     let stride = bmp.stride() as usize;
     let Some(pixels) = crate::guest::bytes_mut(memory, bmp.pixels, bmp.pixels_len()) else {

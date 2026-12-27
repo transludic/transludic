@@ -17,8 +17,8 @@ pub fn Rectangle(
     right: i32,
     bottom: i32,
 ) -> bool {
-    let (rect, corners, bmp, pen_handle, pen_color, bk, rop2, mapping) = {
-        let gdi = gdi32::lock();
+    let ((rect, corners, bmp, pen_handle, pen_color, bk, rop2, mapping), pin) = {
+        let mut gdi = gdi32::lock();
         let Some(dc) = gdi.dcs.get(hdc) else {
             return false;
         };
@@ -64,7 +64,7 @@ pub fn Rectangle(
                 None,
             )
         };
-        (
+        let read = (
             rect,
             corners,
             dc.bitmap().clone(),
@@ -73,7 +73,10 @@ pub fn Rectangle(
             dc.bk_color,
             dc.rop2(),
             dc.mapping,
-        )
+        );
+        // (H55: the pixels stay until the outline, below, is drawn.)
+        let pin = gdi.pin_pixels(&[read.2.pixels]);
+        (read, pin)
     };
     if rect.left == rect.right || rect.top == rect.bottom {
         return true;
@@ -114,10 +117,12 @@ pub fn Rectangle(
         let turned = mapping.world.m12 != 0.0 || mapping.world.m21 != 0.0;
         if other_pen.is_some() || turned || alternate || across == 1 || down == 1 {
             super::stroke::rectangle_corners(&mut ctx.memory, hdc, corners);
+            pin.release(ctx);
             return true;
         }
     } else if other_pen.is_some() || alternate || across == 1 && down == 1 && !is_null_pen {
         super::stroke::rectangle(&mut ctx.memory, hdc, rect);
+        pin.release(ctx);
         return true;
     }
     let (x0, y0) = (rect.left, rect.top);
@@ -128,6 +133,7 @@ pub fn Rectangle(
         if x0 < x1 && y0 < y1 {
             super::fill::fill_rect(&mut ctx.memory, hdc, (x0, y0, x1, y1), rop2);
         }
+        pin.release(ctx);
         return true;
     }
     let (ix0, iy0) = (x0.saturating_add(1), y0.saturating_add(1));
@@ -141,6 +147,7 @@ pub fn Rectangle(
         super::fill::fill_rect(&mut ctx.memory, hdc, inside, rop2);
     }
     if rop2 == super::fill::R2_NOP {
+        pin.release(ctx);
         return true;
     }
     let pixel = if matches!(
@@ -156,6 +163,7 @@ pub fn Rectangle(
             "gdi32",
             "Rectangle pen outline into a bitmap of 8 bits or fewer without a colour table: nothing drawn"
         );
+        pin.release(ctx);
         return true;
     };
     let (and, xor) = super::fill::rop2_masks(rop2, pixel);
@@ -177,5 +185,6 @@ pub fn Rectangle(
             super::fill::solid_rect(&mut ctx.memory, &bmp, r, and, xor);
         }
     }
+    pin.release(ctx);
     true
 }
