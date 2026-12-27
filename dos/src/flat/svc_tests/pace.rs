@@ -247,3 +247,25 @@ fn ticks_find_the_lock_clear_however_the_display_waits() {
         }
     }
 }
+
+/// A frame found in a function the program then waits in (a menu drawn once, no call returns):
+/// the poll shows it once it is overdue, though the wait it owes is never served.
+#[test]
+fn a_frame_whose_function_never_returns_is_shown_by_the_poll() {
+    run(|| {
+        let mut c = timer_ctx(14915);
+        state().vga.set_mode(0x13, true, &mut c.memory);
+        // Showing a frame moves the test clock on to the display's refresh.
+        let start = idle::clock_ns();
+        idle::set_test_display(Some((start + 1_000_000, 16_666_667)));
+        c.memory.write::<u32>(0xa_0000, 1);
+        super::super::pace::frames_done(&mut c, 1);
+        assert_eq!(idle::clock_ns(), start, "shown where it was drawn");
+        // The overdue time is the host's.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        super::super::hw::poll_host(&mut c);
+        assert!(idle::clock_ns() > start, "never shown");
+        idle::set_test_display(None);
+        state().vga.set_mode(3, true, &mut c.memory);
+    });
+}
