@@ -38,6 +38,25 @@ pub fn TransparentBlt(
     hSrc: i32,
     crTransparent: u32,
 ) -> bool {
+    // Any other depth is drawn through a 32-bit stand-in.
+    if let Some(done) = gdi32::anydepth::through_32(ctx, hdcDest, |ctx| {
+        TransparentBlt(
+            ctx,
+            hdcDest,
+            xDest,
+            yDest,
+            wDest,
+            hDest,
+            hdcSrc,
+            xSrc,
+            ySrc,
+            wSrc,
+            hSrc,
+            crTransparent,
+        )
+    }) {
+        return done;
+    }
     if wDest < 0 || hDest < 0 || wSrc < 0 || hSrc < 0 {
         return false;
     }
@@ -56,11 +75,10 @@ pub fn TransparentBlt(
         );
     }
     if dst.bit_count != 32 {
-        // winapi's GDI draws into 32-bit bitmaps only (the window surface and the DIBs games
-        // select); Wine would convert into any format. Refused, not silently skipped.
+        // Left when no 32-bit stand-in could be made. Refused, not silently skipped.
         crate::faked::faked!(
             "msimg32",
-            "TransparentBlt to a destination bitmap that isn't 32-bit: refused (FALSE); Wine converts to any format"
+            "TransparentBlt to a destination bitmap that isn't 32-bit, for which no 32-bit stand-in could be made: refused (FALSE)"
         );
         return false;
     }
@@ -218,6 +236,14 @@ pub fn AlphaBlend(
     hSrc: i32,
     ftn: u32, /* BLENDFUNCTION */
 ) -> bool {
+    // Any other depth is drawn through a 32-bit stand-in.
+    if let Some(done) = gdi32::anydepth::through_32(ctx, hdcDest, |ctx| {
+        AlphaBlend(
+            ctx, hdcDest, xDest, yDest, wDest, hDest, hdcSrc, xSrc, ySrc, wSrc, hSrc, ftn,
+        )
+    }) {
+        return done;
+    }
     let mut state = gdi32::lock();
     let Some(src_dc) = state.dcs.get(hdcSrc) else {
         return false;
@@ -268,7 +294,7 @@ pub fn AlphaBlend(
     if dst.bit_count != 32 {
         crate::faked::faked!(
             "msimg32",
-            "AlphaBlend to a destination bitmap that isn't 32-bit: refused (FALSE); Wine converts to any format"
+            "AlphaBlend to a destination bitmap that isn't 32-bit, for which no 32-bit stand-in could be made: refused (FALSE)"
         );
         return false;
     }

@@ -2,6 +2,7 @@ use std::sync::Mutex;
 
 use crate::{ABIReturn, FromABIParam, HANDLE, handle::Handles, locked_state::LockedState};
 
+pub(crate) mod anydepth;
 mod bitmap;
 pub use bitmap::*;
 mod blends;

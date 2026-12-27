@@ -81,13 +81,19 @@ pub fn StretchBlt(
     let bmp_dst = dc_dst.bitmap.1.clone();
     let mono_ddb_dst = super::ddb_bits::is_mono_ddb(&bmp_dst);
     let mono_ddb_src = super::ddb_bits::is_mono_ddb(&dc_src.bitmap.1);
+    // A 4- or 8-bit bitmap without a colour table has Windows' default one of its depth.
+    let tabled = |b: &std::sync::Arc<Bitmap>| match b.bit_count {
+        1 => b.clone(),
+        _ => super::anydepth::with_table(b),
+    };
+    let bmp_dst = tabled(&bmp_dst);
     // Wine: nulldrv_StretchBlt: a 1-bit DDB into a 1-bit DDB is the same format, its bits
     // copied as they are (black and white here: bit 1 is white); any other 1-bit DDB source
     // takes the destination DC's text and background colours (get_mono_dc_colors).
     let bmp_src = if mono_ddb_dst && mono_ddb_src {
         super::ddb_bits::blit_source(dc_src.bitmap.1.clone(), 0, 0x00ff_ffff)
     } else {
-        super::ddb_bits::blit_source(dc_src.bitmap.1.clone(), dc_dst.text_color, dc_dst.bk_color)
+        super::ddb_bits::blit_source(tabled(&dc_src.bitmap.1), dc_dst.text_color, dc_dst.bk_color)
     };
     let src_bk = dc_src.bk_color;
     let mode = dc_dst.stretch_mode;
@@ -99,9 +105,8 @@ pub fn StretchBlt(
     // Wine: dlls/win32u/bitblt.c NtGdiStretchBlt clears NOMIRRORBITMAP (615-619; it only keeps
     // a mirrored DC's bitmap the right way round: no RTL layouts here), and the dib driver
     // reads the ROP3 index, (rop >> 16) & 0xff, so CAPTUREBLT and the low word don't change what
-    // is drawn. What is drawn: any ROP3 (fill.rs rop3) into a 32-, 24-, 16- or 1-bit bitmap,
-    // or an 8-bit one with a colour table, from any source depth read_pixels converts; the
-    // pattern is the DC's solid brush.
+    // is drawn. What is drawn: any ROP3 (fill.rs rop3) into a bitmap of any depth, from any
+    // source depth read_pixels converts; the pattern is the DC's solid brush.
     let code = (rop.wrapping_shr(16) & 0xff) as u8;
     let pat = if rop_uses_pat(rop) {
         match super::fill::solid_brush_pixel(hdcDest, &bmp_dst) {
@@ -118,9 +123,7 @@ pub fn StretchBlt(
         0
     };
     let rop3 = Rop3 { code, pat };
-    let into = if bmp_dst.bit_count == 32 && bmp_dst.palette.is_empty() {
-        DstFormat::Rgb32
-    } else if bmp_dst.bit_count == 1 && mono_ddb_dst && bmp_dst.pixels == 0 {
+    let into = if bmp_dst.bit_count == 1 && mono_ddb_dst && bmp_dst.pixels == 0 {
         // A new memory DC's 1x1 default bitmap (and a screen DC's) has no pixels here: never
         // written through guest address 0 (issue 1857).
         crate::faked::faked!(
@@ -140,19 +143,8 @@ pub fn StretchBlt(
             super::fill::pixel_to_colorref(&bmp_src, px).to_rgb()
         };
         DstFormat::MonoDdb { bg }
-    } else if bmp_dst.bit_count == 1 && bmp_dst.dib {
-        // Wine: convert_to_1 with the DIB's own two-entry table: the nearest entry.
-        DstFormat::Mono1
-    } else if matches!(bmp_dst.bit_count, 16 | 24)
-        || (bmp_dst.bit_count == 8 && !bmp_dst.palette.is_empty())
-    {
-        DstFormat::Packed
     } else {
-        crate::faked::faked!(
-            "gdi32",
-            "StretchBlt/BitBlt into a 4-bit bitmap, an 8-bit one without a colour table, a 1-bit device bitmap with a table of its own or a 32-bit one with a table: nothing drawn"
-        );
-        return true;
+        dst_format(&bmp_dst)
     };
     // provenance: wine-informed dlls/win32u/bitblt.c NtGdiStretchBlt
     // Wine: dlls/win32u/bitblt.c NtGdiStretchBlt: what is drawn where, as stretch_wine.rs's
@@ -217,16 +209,27 @@ enum DstFormat {
     MonoDdb { bg: [u8; 3] },
     /// A 1-bit DIB: its nearest colour table entry.
     Mono1,
-    /// 8 bits with a colour table, 16 or 24 bits: the source is converted to the
+    /// 4, 8, 16 or 24 bits, or 32 with a colour table: the source is converted to the
     /// destination's pixel values first, and those are what a stretch and a ROP combine.
     Packed,
+}
+
+/// How draw_plan writes `bmp`, a 1-bit device bitmap of black and white apart (StretchBlt takes
+/// its colours from the DCs).
+fn dst_format(bmp: &Bitmap) -> DstFormat {
+    match bmp.bit_count {
+        32 if bmp.palette.is_empty() => DstFormat::Rgb32,
+        // Wine: convert_to_1 with the bitmap's own two-entry table: the nearest entry.
+        1 => DstFormat::Mono1,
+        _ => DstFormat::Packed,
+    }
 }
 
 /// Whether a `src` pixel value means the same in `dst`, so that it is copied, not converted.
 fn same_format(src: &Bitmap, dst: &Bitmap) -> bool {
     src.bit_count == dst.bit_count
         && match dst.bit_count {
-            8 => super::fill::color_table(src)
+            4 | 8 => super::fill::color_table(src)
                 .iter()
                 .map(|c| c.to_rgb())
                 .eq(super::fill::color_table(dst).iter().map(|c| c.to_rgb())),
@@ -914,7 +917,6 @@ fn put_rle(
     kernel32::lock().process_heap.free(&mut ctx.memory, p);
     lines
 }
-
 // provenance: wine-port dlls/win32u/dib.c build_rle_bitmap, nulldrv_SetDIBitsToDevice (LGPL-2.1-or-later)
 /// An RLE8 or RLE4 image decoded as Wine's build_rle_bitmap decodes it into a `width` x
 /// `height` image: one palette index per pixel, top-down rows (the image is bottom-up: its
@@ -1212,9 +1214,9 @@ const BI_BITFIELDS: u32 = 3;
 /// A DIB (header `lpbmi`, pixels `lpBits`) stretched onto the DC. The number of scan lines:
 /// |biHeight| for SRCCOPY, biHeight (negative for a top-down image) for any other rop; 0 for an
 /// unknown DC (ERROR_INVALID_HANDLE), NULL bits, a BITMAPINFO or colour use Wine refuses
-/// (ERROR_INVALID_PARAMETER), or a source rectangle that misses the image. Drawn: a SRCCOPY of an
-/// uncompressed DIB_RGB_COLORS image into a 32-bit bitmap; anything else is counted but not
-/// drawn (faked).
+/// (ERROR_INVALID_PARAMETER), or a source rectangle that misses the image. Drawn: an
+/// uncompressed DIB_RGB_COLORS image into a bitmap of any depth; anything else is counted but
+/// not drawn (faked).
 // Wine: dlls/gdi32/dc.c StretchDIBits (get_dc_attr: an unknown DC is 0, ERROR_INVALID_HANDLE as
 // recorded in tools/wineprobe/gdi32_stretchdibits.wine.txt) -> dlls/win32u/dib.c
 // NtGdiStretchDIBitsInternal (NULL bits: 0; bitmapinfo_from_user_bitmapinfo with compression
@@ -1294,17 +1296,14 @@ pub fn StretchDIBits(
         header.height
     };
     let uncompressed = header.compression == BI_RGB || header.compression == BI_BITFIELDS;
-    if iUsage != DIB_RGB_COLORS
-        || !uncompressed
-        || bmp_dst.bit_count != 32
-        || !bmp_dst.palette.is_empty()
-    {
+    if iUsage != DIB_RGB_COLORS || !uncompressed {
         crate::faked::faked!(
             "gdi32",
-            "StretchDIBits other than an uncompressed DIB_RGB_COLORS image into a 32-bit bitmap: nothing drawn (the scan lines returned)"
+            "StretchDIBits other than an uncompressed DIB_RGB_COLORS image: nothing drawn (the scan lines returned)"
         );
         return lines;
     }
+    let bmp_dst = super::anydepth::with_table(&bmp_dst);
     // Wine: dlls/win32u/dib.c nulldrv_StretchDIBits / dibdrv_PutImage: apply the ROP3 with the
     // DC's brush when the ROP uses the pattern.
     let code = (rop.wrapping_shr(16) & 0xff) as u8;
@@ -1357,7 +1356,7 @@ pub fn StretchDIBits(
         &bmp_src,
         &bmp_dst,
         &clip,
-        DstFormat::Rgb32,
+        dst_format(&bmp_dst),
         rop3,
     );
     pin.release(ctx);

@@ -143,7 +143,8 @@ fn interp_channel(c0: u16, c1: u16, num: i64, den: i64) -> u8 {
 }
 
 /// GdiGradientFill: fills rectangles (horizontal or vertical linear gradient) or triangles
-/// (barycentric linear gradient) into a 32-bit DC bitmap, clipped to the bitmap and clip region.
+/// (barycentric linear gradient) into the DC's bitmap, clipped to the bitmap and clip region (a
+/// depth other than 32 through anydepth.rs's stand-in).
 // Wine: dlls/gdi32/dc.c GdiGradientFill -> dlls/win32u/painting.c NtGdiGradientFill,
 // dlls/win32u/dibdrv/graphics.c dibdrv_GradientFill
 #[win32_derive::dllexport]
@@ -156,6 +157,11 @@ pub fn GdiGradientFill(
     nMesh: u32,
     ulMode: u32,
 ) -> bool {
+    if let Some(done) = super::anydepth::through_32(ctx, hdc, |ctx| {
+        GdiGradientFill(ctx, hdc, pVertex, nVertex, pMesh, nMesh, ulMode)
+    }) {
+        return done;
+    }
     if pVertex == 0 || nVertex == 0 || pMesh == 0 || nMesh == 0 || ulMode > GRADIENT_FILL_TRIANGLE {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
@@ -247,7 +253,7 @@ pub fn GdiGradientFill(
     if bmp.bit_count != 32 {
         crate::faked::faked!(
             "gdi32",
-            "GdiGradientFill into a destination bitmap that isn't 32-bit: refused (FALSE); Wine converts to any format"
+            "GdiGradientFill into a destination bitmap that isn't 32-bit, for which no 32-bit stand-in could be made: refused (FALSE)"
         );
         return false;
     }
