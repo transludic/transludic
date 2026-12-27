@@ -416,7 +416,8 @@ pub fn GdiGradientFill(
     let clip = super::draw_clip::DrawClip::of(hdc);
     let (bw, bh) = (i64::from(bmp.width), i64::from(bmp.height));
 
-    let filled = if super::anydepth::plain_32(&bmp) {
+    // write_px32 writes any 32-bit layout without a table.
+    let filled = if bmp.bit_count == 32 && bmp.palette.is_empty() {
         let put = |memory: &mut runtime::Memory, x: u32, y: u32, rgba: [u8; 4]| {
             write_px32(memory, &bmp, x, y, rgba)
         };

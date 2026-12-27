@@ -126,12 +126,15 @@ fn sample(src_at: i32, src_len: i32, d: i64, dst_len: i32) -> i64 {
     i64::from(src_at).saturating_add(scaled)
 }
 
-/// Where pixel (x, y), counted from the top, of the 32-bit bitmap `bmp` is.
-fn pixel_at(bmp: &gdi32::Bitmap, stride: u64, x: u32, y: u32) -> Option<u32> {
-    let at = u64::from(bmp.pixels)
-        .saturating_add(u64::from(row_index(bmp, y)).saturating_mul(stride))
-        .saturating_add(u64::from(x).saturating_mul(4));
-    u32::try_from(at).ok()
+/// Where image row `y`, counted from the top, of the 32-bit bitmap `bmp` starts.
+fn row_start(bmp: &gdi32::Bitmap, y: u32) -> u64 {
+    u64::from(bmp.pixels)
+        .saturating_add(u64::from(row_index(bmp, y)).saturating_mul(u64::from(bmp.stride())))
+}
+
+/// Where pixel `x` of the 32-bit row that starts at `row` is.
+fn pixel_at(row: u64, x: u32) -> Option<u32> {
+    u32::try_from(row.saturating_add(u64::from(x).saturating_mul(4))).ok()
 }
 
 /// Whether the two bitmaps' pixels share guest memory.

@@ -73,7 +73,7 @@ impl RgbPixels {
 
     /// Pixel (x, y), counted from the top; None outside the bitmap or guest memory.
     pub(crate) fn get(&self, memory: &runtime::Memory, x: u32, y: u32) -> Option<[u8; 3]> {
-        if x >= self.bmp.width {
+        if x >= self.bmp.width || y >= self.bmp.height {
             return None;
         }
         let at = row_address(&self.bmp, y)?;
@@ -84,7 +84,7 @@ impl RgbPixels {
 
     /// Writes pixel (x, y), counted from the top; nothing outside the bitmap.
     pub(crate) fn put(&mut self, memory: &mut runtime::Memory, x: u32, y: u32, rgb: [u8; 3]) {
-        if x >= self.bmp.width {
+        if x >= self.bmp.width || y >= self.bmp.height {
             return;
         }
         let pixel = match self.last {
