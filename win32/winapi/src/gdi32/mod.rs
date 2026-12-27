@@ -451,6 +451,8 @@ mod tests_far_dashes;
 mod tests_fix_brush_org;
 #[cfg(test)]
 mod tests_font_conformance;
+#[cfg(all(test, feature = "x64"))]
+mod tests_gamma_ramp_x64;
 #[cfg(test)]
 mod tests_gdi_misc_apis;
 #[cfg(test)]
