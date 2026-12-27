@@ -7,6 +7,8 @@
 //!
 //! UNCOMPILED: written while no build was allowed (review of 72d820dea), never run.
 
+#![cfg(feature = "x64")]
+
 use runtime::Context;
 
 use crate::{

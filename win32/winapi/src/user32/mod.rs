@@ -288,7 +288,7 @@ mod tests_vkkeyscan;
 mod tests_wait_message;
 #[cfg(test)]
 mod tests_window_long_index;
-#[cfg(all(test, feature = "x64"))]
+#[cfg(test)]
 mod tests_window_long_ptr_review_x64;
 #[cfg(all(test, feature = "x64"))]
 mod tests_window_long_ptr_x64;
