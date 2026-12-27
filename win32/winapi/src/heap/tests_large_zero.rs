@@ -68,7 +68,7 @@ fn a_segment_for_small_blocks_is_cleared_only_where_a_large_one_goes() {
             let heap = Core::create("test", 0x1000, 0x40_0000);
             heap.alloc(&mut mem, 0xf00);
             let small = heap.alloc(&mut mem, 0x800);
-            let rest = small + 0x1000..old + 0x40_0000;
+            let rest = small + 0x800..old + 0x40_0000;
             assert!(mem[rest.start..rest.end].iter().all(|&b| b == 0xaa));
             let large = heap.alloc(&mut mem, 0x8_0000);
             assert!(rest.contains(&large) && rest.contains(&(large + 0x8_0000)));

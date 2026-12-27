@@ -6,6 +6,7 @@
 use super::*;
 use crate::test_util::{context_of, in_own_process};
 use crate::{Ptr, kernel32};
+use runtime::Context;
 
 const HEAP: u32 = 0x10000;
 
@@ -61,7 +62,7 @@ fn sizes() {
     kernel32::lock().process_heap = crate::heap::Heap::new(HEAP, 0xe00000);
     let ctx = &mut ctx;
     let zero = HEAP_FLAGS::ZERO_MEMORY;
-    let user_info = HEAP_FLAGS::from_bits_retain(zero.bits() | 0x200);
+    let user_info = zero | HEAP_FLAGS::ADD_USER_INFO;
     let mut wrong = Vec::new();
     let dirty = |ctx: &mut Context, bytes: u32| {
         let p = HeapAlloc(ctx, HEAP, HEAP_FLAGS::empty(), bytes);
