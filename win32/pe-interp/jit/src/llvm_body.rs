@@ -437,6 +437,9 @@ impl Lx<'_> {
         tag: &str,
     ) {
         if self.vmask == 0 && (cold_spill.0 | cold_spill.1) != 0 {
+            if t != 0 {
+                self.fn_rec.hand(t);
+            }
             let word = ((u64::from(EXIT_UNWIND) << 32) | u64::from(t)).to_string();
             self.branch_leave_spill(regs, word, cold_spill);
             return;
@@ -556,6 +559,12 @@ impl Lx<'_> {
     fn use_body(&mut self, name: &str) {
         let line = self.row().declare(name);
         self.declare(line.trim_end().to_string());
+    }
+
+    fn row_call(&mut self, tag: &str, how: How, callee: &str, args: &Args) -> String {
+        let row = self.row();
+        self.fn_rec.call_static(callee, row.param_types());
+        row.call(tag, how, callee, args)
     }
 
     fn normal_ret_set(&self) -> Option<&BTreeSet<u32>> {
@@ -793,9 +802,11 @@ impl Lx<'_> {
             );
             self.label(redir_bb);
             self.store_state(S_FLAGS, flags);
-            let row = self.row();
             let ctag = self.fresh("rj");
-            self.body += &row.call(&ctag, How::Call, "@tcir_ret_jump", &call_args(regs, pc));
+            self.fn_rec.hand_str(pc);
+            let ctext = self.row_call(&ctag, How::Call, "@tcir_ret_jump", &call_args(regs, pc));
+            self.body += &ctext;
+            let row = self.row();
             let (rtext, res) = row.results(&ctag, "%st", "%mem");
             self.body += &rtext;
             self.body += &row.word(&ctag);
@@ -930,6 +941,9 @@ impl Lx<'_> {
 
     /// Out of the function with `regs`, the rest of the state already where it belongs.
     fn leave(&mut self, regs: &Regs, kind: u32, pc: &str) {
+        if matches!(kind, EXIT_JUMP | EXIT_NEXT | EXIT_UNWIND) {
+            self.fn_rec.hand_str(pc);
+        }
         let tag = self.fresh("out");
         let to = Leave { kind, pc };
         let fp = if kind == EXIT_RET {
@@ -1022,6 +1036,14 @@ impl Lx<'_> {
 
     /// The call of one: its i32 arguments follow the state pointer.
     fn ask(&mut self, ty: &str, name: &str, rest: &[&str]) -> String {
+        if matches!(
+            name,
+            "tcir_call" | "tcir_jump" | "tcir_dispatch" | "tcir_ret_dispatch"
+        ) {
+            for a in rest {
+                self.fn_rec.hand_str(a);
+            }
+        }
         let w = format!("%{}", self.fresh("w"));
         let args: String = rest.iter().map(|a| format!(", i32 {a}")).collect();
         let _ = writeln!(self.body, "  {w} = call {ty} @{name}(ptr %st{args})");
@@ -1058,9 +1080,9 @@ impl Lx<'_> {
     ) -> (Regs, String, String, String) {
         self.use_body(name);
         let tag = self.fresh("call");
-        let row = self.row();
-        let text = row.call(&tag, How::Call, &format!("@{name}"), &call_args(regs, pc));
+        let text = self.row_call(&tag, How::Call, &format!("@{name}"), &call_args(regs, pc));
         self.body += &text;
+        let row = self.row();
         let (text, res) = row.results(&tag, "%st", "%mem");
         self.body += &text;
         self.body += &row.word(&tag);
@@ -1145,7 +1167,7 @@ impl Lx<'_> {
         self.unwind_if_depth_zero(regs, pc);
         self.use_body(name);
         let tag = self.fresh("on");
-        let text = (self.row()).call(&tag, How::Jump, &format!("@{name}"), &call_args(regs, pc));
+        let text = self.row_call(&tag, How::Jump, &format!("@{name}"), &call_args(regs, pc));
         self.body += &text;
     }
 
@@ -1413,6 +1435,7 @@ impl Lx<'_> {
                         .is_none_or(|n| n.pc != self.r.pc || n.enter.contains(&x.next))
                 {
                     let (go_step, pass_step) = (self.fresh("step_go"), self.fresh("step_pass"));
+                    self.fn_rec.hand(x.next);
                     let want = (u64::from(EXIT_JUMP) << 32) | u64::from(x.next);
                     let _ = writeln!(
                         self.body,
@@ -1439,16 +1462,17 @@ impl Lx<'_> {
     /// Resume execution inside this function's own body (`name`, typically `tm_X` or `tr_X`) at
     /// `pc_val` without unwinding this activation or any outer host frames.
     fn resume_in_self(&mut self, regs: &Regs, pc_val: &str, name: &str) {
+        self.fn_rec.narrow_str(pc_val);
         let tag = self.fresh("res");
-        let row = self.row();
         self.use_body(name);
         if self.r.split || self.is_separate_mid() {
-            self.body += &row.call(
+            let text = self.row_call(
                 &tag,
                 How::Jump,
                 &format!("@{name}"),
                 &call_args(regs, pc_val),
             );
+            self.body += &text;
         } else {
             let expected = if self.returns_normal() {
                 let mtag = self.fresh("res_er");
@@ -1470,12 +1494,13 @@ impl Lx<'_> {
                 let (rs, rm) = (self.fresh("res_s"), self.fresh("res_m"));
                 let _ = writeln!(self.body, "  br i1 %at_start, label %{rs}, label %{rm}");
                 self.label(rm);
-                self.body += &row.call(
+                let text = self.row_call(
                     &format!("{tag}m"),
                     How::Jump,
                     &format!("@{name}"),
                     &call_args(regs, pc_val),
                 );
+                self.body += &text;
                 self.label(rs);
                 let (res_regs, res_st, res_mem, res_w) = self.call_body_dyn(name, regs, pc_val);
                 self.leave_normalized_state(&res_regs, &res_st, &res_mem, &res_w, &expected);
@@ -1534,6 +1559,7 @@ impl Lx<'_> {
     /// frame slot mask to materialize at this guard point.
     pub(super) fn enter_mid(&mut self, args: &[String], pc: u32, spill: super::frame::SpillMasks) {
         debug_assert_eq!(self.vmask, 0);
+        self.fn_rec.narrow(pc);
         let regs: Regs = std::array::from_fn(|k| args[k].clone());
         let em_tag = self.fresh("em");
         self.materialize_slots(spill, &em_tag);
@@ -1553,8 +1579,7 @@ impl Lx<'_> {
         if self.r.split || self.is_separate_mid() {
             self.use_body(&name);
             let tag = self.fresh("mid");
-            let text =
-                (self.row()).call(&tag, How::Jump, &format!("@{name}"), &call_args(&regs, &pc));
+            let text = self.row_call(&tag, How::Jump, &format!("@{name}"), &call_args(&regs, &pc));
             self.body += &text;
             return;
         }
@@ -1625,8 +1650,9 @@ impl Lx<'_> {
         } else {
             (pc as i32).to_string()
         };
-        let text = row.call(&tag, How::Call, &format!("@{name}"), &call_args(regs, &pc));
+        let text = self.row_call(&tag, How::Call, &format!("@{name}"), &call_args(regs, &pc));
         self.body += &text;
+        let row = self.row();
         let (text, res) = row.results(&tag, "%st", "%mem");
         self.body += &text;
         if res.st != "%st" {
@@ -1838,7 +1864,7 @@ impl Lx<'_> {
             } else {
                 (*pc as i32).to_string()
             };
-            let text = row.call(&call, How::Call, &format!("@{name}"), &call_args(regs, &at));
+            let text = self.row_call(&call, How::Call, &format!("@{name}"), &call_args(regs, &at));
             self.body += &text;
             let (text, res) = row.results(&call, "%st", "%mem");
             self.body += &text;
@@ -1872,7 +1898,7 @@ impl Lx<'_> {
         if row.native_shared_entry() {
             self.use_body("tr_via");
             let call = self.fresh("via");
-            let text = row.call(&call, How::Call, "@tr_via", &call_args(regs, t));
+            let text = self.row_call(&call, How::Call, "@tr_via", &call_args(regs, t));
             self.body += &text;
             let (text, res) = row.results(&call, "%st", "%mem");
             self.body += &text;
@@ -1953,9 +1979,9 @@ impl Lx<'_> {
     fn call_via(&mut self, regs: &Regs, pc: &str) -> (Regs, Back) {
         self.use_body("tr_via");
         let tag = self.fresh("via");
-        let row = self.row();
-        let text = row.call(&tag, How::Call, "@tr_via", &call_args(regs, pc));
+        let text = self.row_call(&tag, How::Call, "@tr_via", &call_args(regs, pc));
         self.body += &text;
+        let row = self.row();
         let (text, res) = row.results(&tag, "%st", "%mem");
         self.body += &text;
         if res.st != "%st" {
@@ -1993,7 +2019,8 @@ impl Lx<'_> {
         self.label(hit);
         let htag = self.fresh("iat");
         let idx_s = (iat_idx as i32).to_string();
-        self.body += &row.call(&htag, How::Call, "@tr_via_iat", &call_args(regs, &idx_s));
+        let htext = self.row_call(&htag, How::Call, "@tr_via_iat", &call_args(regs, &idx_s));
+        self.body += &htext;
         let (text, hres) = row.results(&htag, "%st", "%mem");
         self.body += &text;
         if hres.st != "%st" {
@@ -2019,7 +2046,8 @@ impl Lx<'_> {
 
         self.label(miss);
         let mtag = self.fresh("via");
-        self.body += &row.call(&mtag, How::Call, "@tr_via", &call_args(regs, t));
+        let mtext = self.row_call(&mtag, How::Call, "@tr_via", &call_args(regs, t));
+        self.body += &mtext;
         let (text, mres) = row.results(&mtag, "%st", "%mem");
         self.body += &text;
         if mres.st != "%st" {
@@ -2297,14 +2325,15 @@ impl Lx<'_> {
         if let Some((spill, _)) = vec_lanes {
             self.vec_copy_lanes(spill, false);
         }
-        let row = self.row();
         let ctag = self.fresh("ac");
-        self.body += &row.call(
+        let ctext = self.row_call(
             &ctag,
             How::Call,
             "@tcir_attn_slow",
             &call_args(&in_regs, &(pc as i32).to_string()),
         );
+        self.body += &ctext;
+        let row = self.row();
         let (rtext, res) = row.results(&ctag, "%st", "%mem");
         self.body += &rtext;
         self.body += &row.word(&ctag);
@@ -2336,22 +2365,24 @@ impl Lx<'_> {
                 out_regs[ESP], out_regs[7]
             );
             if self.mid && row.mid_apart {
-                self.body += &row.call(
+                let text = self.row_call(
                     &tag,
                     How::Jump,
                     &format!("@{name}"),
                     &call_args(&out_regs, &format!("%{tag}pc")),
                 );
+                self.body += &text;
             } else if self.mid && !row.mid_apart {
                 let (rs, rm) = (self.fresh("res_s"), self.fresh("res_m"));
                 let _ = writeln!(self.body, "  br i1 %at_start, label %{rs}, label %{rm}");
                 self.label(rm);
-                self.body += &row.call(
+                let text = self.row_call(
                     &format!("{tag}m"),
                     How::Jump,
                     &format!("@{name}"),
                     &call_args(&out_regs, &format!("%{tag}pc")),
                 );
+                self.body += &text;
                 self.label(rs);
                 let (res_regs, res_st, res_mem, res_w) =
                     self.call_body_dyn(&name, &out_regs, &format!("%{tag}pc"));
@@ -2543,6 +2574,7 @@ pub(super) fn wrapper(
     any: bool,
     split: bool,
     folded: bool,
+    record: &mut check::Record,
 ) -> String {
     let mut s =
         format!("define dso_local i64 @t_{pc:x}(ptr %st, ptr %mem, i32 %pc_in) {{\nentry:\n");
@@ -2554,7 +2586,7 @@ pub(super) fn wrapper(
         );
     }
     let regs: Regs = REGS.map(|r| format!("%{r}"));
-    let run = |tag: &str, name: String, expect_zero: bool| {
+    let mut run = |tag: &str, name: String, expect_zero: bool| {
         let mut s = String::new();
         if expect_zero {
             let p = emit_mem_ptr(&mut s, "%esp", &format!("%{tag}e"), folded);
@@ -2563,6 +2595,7 @@ pub(super) fn wrapper(
                 "  %{tag}er = load i32, ptr {p}, align 1, !tbaa !4\n  %{tag}er64 = zext i32 %{tag}er to i64"
             );
         }
+        record.call_static(&name, row.param_types());
         s += &row.call(
             tag,
             How::FromC,
@@ -2602,25 +2635,28 @@ pub(super) fn wrapper(
         }
         s
     };
-    if any {
-        return s + &run("a", symbol(pc), !split) + "}\n\n";
-    }
-    let _ = write!(
-        s,
-        "  %start = icmp eq i32 %pc_in, {}\n  br i1 %start, label %first, label %middle, !prof !5\nfirst:\n",
-        pc as i32
-    );
-    s += &run("a", symbol(pc), !split);
-    s += "middle:\n";
-    s += &if mid {
-        run("m", mid_symbol(pc), false)
+    let out = if any {
+        s + &run("a", symbol(pc), !split) + "}\n\n"
     } else {
-        // No block of the function that anything enters.
-        format!(
-            "  %none = call i64 @tcir_leave(ptr %st, i32 %pc_in, i32 {EXIT_ENTRY})\n  ret i64 %none\n"
-        )
+        let _ = write!(
+            s,
+            "  %start = icmp eq i32 %pc_in, {}\n  br i1 %start, label %first, label %middle, !prof !5\nfirst:\n",
+            pc as i32
+        );
+        s += &run("a", symbol(pc), !split);
+        s += "middle:\n";
+        s += &if mid {
+            run("m", mid_symbol(pc), false)
+        } else {
+            // No block of the function that anything enters.
+            format!(
+                "  %none = call i64 @tcir_leave(ptr %st, i32 %pc_in, i32 {EXIT_ENTRY})\n  ret i64 %none\n"
+            )
+        };
+        s + "}\n\n"
     };
-    s + "}\n\n"
+    record.check_functions(&out);
+    out
 }
 
 /// The block a function starts at.
@@ -2634,19 +2670,30 @@ pub(super) fn emit_bodies(
     out: &mut String,
     r: &Region,
     resolve: &dyn Fn(u32) -> Option<String>,
-    decls: &mut Vec<String>,
+    decls: &mut Decls,
     native_sse: bool,
     links: Links<'_>,
+    record: &mut check::Record,
+    handed: &mut BTreeSet<u32>,
 ) {
     let Some(row) = links.row else { return };
+    let narrow_r = links.narrow.filter(|n| n.pc == r.pc);
     if let Some(f) = links.facts.filter(|f| f.owner(r.pc)) {
+        let start = out.len();
         f.frame(out, r.pc);
+        record.check_functions(&out[start..]);
+        if let Some(n) = narrow_r {
+            let mut used = n.used.borrow_mut();
+            used.insert(r.pc);
+            used.extend(f.owners[&r.pc].keys().copied());
+        }
     }
     let dyn_tso = if links.tso && !r.dos && tso::has_guest_mem(r) {
         tso::TsoMode::Dynamic
     } else {
         tso::TsoMode::Off
     };
+    let mid_sym = mid_symbol(r.pc);
     if !row.mid_apart {
         let links = Links {
             tso_mode: dyn_tso,
@@ -2666,13 +2713,26 @@ pub(super) fn emit_bodies(
                 .flatten();
             let mode = plan.map_or(EntryMode::Normal, EntryMode::Primary);
             let mut first = String::new();
+            let mut first_rec = check::FnRecord::default();
             let tc = Some(resolve);
             let prim_links = Links {
                 wasm_mid_dispatch: true,
                 ..links
             };
-            emit_with(&mut first, r, tc, decls, mode, native_sse, &[], prim_links);
-            let resumes = first.contains(&format!("@{}(", mid_symbol(r.pc)));
+            emit_with(
+                &mut first,
+                r,
+                tc,
+                decls,
+                mode,
+                native_sse,
+                &[],
+                prim_links,
+                &mut first_rec,
+            );
+            let resumes = first_rec.calls_name(&mid_sym);
+            record.commit(first_rec, handed, narrow_r);
+            record.check_functions(&first);
             *out += &first;
             if resumes {
                 let mid_links = Links {
@@ -2680,6 +2740,8 @@ pub(super) fn emit_bodies(
                     internal_mid: true,
                     ..links
                 };
+                let start = out.len();
+                let mut mid_rec = check::FnRecord::default();
                 emit_with(
                     out,
                     r,
@@ -2689,15 +2751,28 @@ pub(super) fn emit_bodies(
                     native_sse,
                     &[],
                     mid_links,
+                    &mut mid_rec,
                 );
+                record.commit(mid_rec, handed, narrow_r);
+                record.check_functions(&out[start..]);
             }
-            *out += &wrapper(row, r.pc, false, true, r.split, links.addresses.is_folded());
+            *out += &wrapper(
+                row,
+                r.pc,
+                false,
+                true,
+                r.split,
+                links.addresses.is_folded(),
+                record,
+            );
             return;
         }
         let links = Links {
             mid_start: true,
             ..links
         };
+        let start = out.len();
+        let mut fn_rec = check::FnRecord::default();
         emit_with(
             out,
             r,
@@ -2707,8 +2782,19 @@ pub(super) fn emit_bodies(
             native_sse,
             &[],
             links,
+            &mut fn_rec,
         );
-        *out += &wrapper(row, r.pc, false, true, r.split, links.addresses.is_folded());
+        record.commit(fn_rec, handed, narrow_r);
+        record.check_functions(&out[start..]);
+        *out += &wrapper(
+            row,
+            r.pc,
+            false,
+            true,
+            r.split,
+            links.addresses.is_folded(),
+            record,
+        );
         return;
     }
     let plan = (vec_mask(r) & TC_X87 == 0)
@@ -2723,9 +2809,9 @@ pub(super) fn emit_bodies(
         && r.blocks.len() <= 256;
     let osr_split = !leaf_split && tso::can_split_serial_osr(r, &links);
     let can_split = !r.hooked && (leaf_split || osr_split);
-    let mid_pat = format!("@{}(", mid_symbol(r.pc));
     let resumes = if can_split {
         let mut tso_body = String::new();
+        let mut tso_rec = check::FnRecord::default();
         let tso_links = Links {
             tso_mode: tso::TsoMode::Always,
             tso_suffix: Some("tso"),
@@ -2740,9 +2826,11 @@ pub(super) fn emit_bodies(
             native_sse,
             &[],
             tso_links,
+            &mut tso_rec,
         );
         if tso::contains_ordered_op(&tso_body) {
             let mut st_body = String::new();
+            let mut st_rec = check::FnRecord::default();
             let st_links = Links {
                 tso_mode: if osr_split {
                     tso::TsoMode::SerialOsr
@@ -2761,25 +2849,40 @@ pub(super) fn emit_bodies(
                 native_sse,
                 &[],
                 st_links,
+                &mut st_rec,
             );
             let sym = symbol(r.pc);
             let load = shared_load(Shared::Parallel, links.wasm);
             let regs: Regs = REGS.map(|r| format!("%{r}"));
             let args = call_args(&regs, "%pc_in");
+            let disp_start = out.len();
             *out += &row.define_as(&sym, "dso_local ", "");
             let _ = writeln!(
                 out,
                 "entry:\n  %tso_p = {load}\n  %tso_st = icmp eq i8 %tso_p, 0\n  br i1 %tso_st, label %tso_serial, label %tso_parallel, !prof !5\ntso_serial:"
             );
-            *out += &row.call("tso_sr", How::Jump, &format!("@{sym}_st"), &args);
+            let st_sym = format!("{sym}_st");
+            let tso_sym = format!("{sym}_tso");
+            record.call_static(&st_sym, row.param_types());
+            *out += &row.call("tso_sr", How::Jump, &format!("@{st_sym}"), &args);
             *out += "tso_parallel:\n";
-            *out += &row.call("tso_pr", How::Jump, &format!("@{sym}_tso"), &args);
+            record.call_static(&tso_sym, row.param_types());
+            *out += &row.call("tso_pr", How::Jump, &format!("@{tso_sym}"), &args);
             *out += "}\n\n";
+            record.check_functions(&out[disp_start..]);
+            let resumes = st_rec.calls_name(&mid_sym) || tso_rec.calls_name(&mid_sym);
+            record.commit(st_rec, handed, narrow_r);
+            record.commit(tso_rec, handed, narrow_r);
+            record.check_functions(&st_body);
+            record.check_functions(&tso_body);
             *out += &st_body;
             *out += &tso_body;
-            st_body.contains(&mid_pat) || tso_body.contains(&mid_pat)
+            resumes
         } else {
+            // Discard `tso_rec` cleanly: `tso_body` is never emitted.
+            drop(tso_rec);
             let mut first = String::new();
+            let mut first_rec = check::FnRecord::default();
             let plain_links = Links {
                 tso_mode: tso::TsoMode::Off,
                 tso_suffix: None,
@@ -2794,12 +2897,17 @@ pub(super) fn emit_bodies(
                 native_sse,
                 &[],
                 plain_links,
+                &mut first_rec,
             );
+            let resumes = first_rec.calls_name(&mid_sym);
+            record.commit(first_rec, handed, narrow_r);
+            record.check_functions(&first);
             *out += &first;
-            first.contains(&mid_pat)
+            resumes
         }
     } else {
         let mut first = String::new();
+        let mut first_rec = check::FnRecord::default();
         let prim_links = Links {
             tso_mode: dyn_tso,
             ..links
@@ -2813,9 +2921,13 @@ pub(super) fn emit_bodies(
             native_sse,
             &[],
             prim_links,
+            &mut first_rec,
         );
+        let resumes = first_rec.calls_name(&mid_sym);
+        record.commit(first_rec, handed, narrow_r);
+        record.check_functions(&first);
         *out += &first;
-        first.contains(&mid_pat)
+        resumes
     };
     let kept = |pc: &u32| (links.narrow).is_none_or(|n| n.pc != r.pc || n.enter.contains(pc));
     let mid = resumes || r.entries.iter().any(|e| e.0 != r.pc && kept(&e.0));
@@ -2826,10 +2938,32 @@ pub(super) fn emit_bodies(
             ..links
         };
         let mode = EntryMode::OtherEntry;
-        emit_with(out, r, tc, decls, mode, native_sse, &[], links);
+        let start = out.len();
+        let mut mid_rec = check::FnRecord::default();
+        emit_with(
+            out,
+            r,
+            tc,
+            decls,
+            mode,
+            native_sse,
+            &[],
+            links,
+            &mut mid_rec,
+        );
+        record.commit(mid_rec, handed, narrow_r);
+        record.check_functions(&out[start..]);
     }
     if !row.native_shared_entry() {
-        *out += &wrapper(row, r.pc, mid, false, r.split, links.addresses.is_folded());
+        *out += &wrapper(
+            row,
+            r.pc,
+            mid,
+            false,
+            r.split,
+            links.addresses.is_folded(),
+            record,
+        );
     }
 }
 
@@ -3169,12 +3303,14 @@ pub(super) fn undeclared(module: &str, more: &str) -> String {
 }
 
 /// The declarations a module of bodies needs: not of what it has itself.
-pub(super) fn declarations(text: &str, decls: &mut Vec<String>) {
-    let name = |line: &str| Some(line.split_once('@')?.1.split_once('(')?.0.to_string());
-    let have: std::collections::HashSet<String> = (text.lines())
-        .filter(|l| l.starts_with("define "))
-        .filter_map(name)
-        .collect();
+pub(super) fn declarations(
+    text: &str,
+    defined: &std::collections::HashSet<String>,
+    decls: &mut Decls,
+) {
+    fn decl_name(line: &str) -> Option<&str> {
+        Some(line.split_once('@')?.1.split_once('(')?.0)
+    }
     // The wrapper also reports unknown entries when there is no middle body.
     for d in [
         "declare i64 @tcir_attention(ptr, i32) cold",
@@ -3184,11 +3320,11 @@ pub(super) fn declarations(text: &str, decls: &mut Vec<String>) {
         "declare i64 @tcir_ret_dispatch(ptr, i32)",
         "declare i64 @tcir_left(ptr, i32)",
     ] {
-        if name(d).is_some_and(|n| text.contains(&format!("@{n}("))) {
+        if decl_name(d).is_some_and(|n| text.contains(&format!("@{n}("))) {
             decls.push(d.into());
         }
     }
-    decls.retain(|d| name(d).is_none_or(|n| !have.contains(&n)));
+    decls.retain(|d| decl_name(d).is_none_or(|n| !defined.contains(n)));
 }
 
 /// Prove which non-split functions may return word 0 at every `EXIT_RET` without comparing the
