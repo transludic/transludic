@@ -48,6 +48,7 @@ fn replace(ctx: &mut Context, protect: u32) -> String {
     assert!(!mapping.is_null());
     assert!(CloseHandle(ctx, file));
     let old = put(ctx, 0x2000, "old.txt");
+    let new = put(ctx, 0x2100, "new.txt");
     set_last_error(0xdead_beef);
     let ok = ReplaceFileA(ctx, old, new, Ptr::new(0), 0, 0, 0);
     let error = if ok { 0 } else { last_error() };
