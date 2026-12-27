@@ -313,6 +313,10 @@ pub fn start(ctx: &mut Context, exe: &EXEData) {
 /// guard miss or jumps into uncompiled 16-bit code.
 struct RealDosHost;
 
+thread_local! {
+    static REAL_MISS_STOPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl runtime::interp_api::RealHost for RealDosHost {
     fn poll(&mut self, ctx: &mut Context, _ip: u16) {
         let if_on = ctx.cpu.flags.bits() & 0x200 != 0;
@@ -343,7 +347,9 @@ impl runtime::interp_api::RealHost for RealDosHost {
         }
         let saved_if = runtime::dos::interrupts_enabled();
         runtime::dos::set_if(ctx.cpu.flags.bits() & 0x200 != 0);
-        let _ = service(ctx, n);
+        if service(ctx, n).is_some() {
+            REAL_MISS_STOPPED.with(|s| s.set(true));
+        }
         runtime::dos::set_if(saved_if);
         true
     }
@@ -361,7 +367,9 @@ impl runtime::interp_api::RealHost for RealDosHost {
         let n = (0..=255u8).find(|&n| flat::bios_vector(n) == (cs, ip))?;
         let saved_if = runtime::dos::interrupts_enabled();
         runtime::dos::set_if(ctx.cpu.flags.bits() & 0x200 != 0);
-        let _ = service(ctx, n);
+        if service(ctx, n).is_some() {
+            REAL_MISS_STOPPED.with(|s| s.set(true));
+        }
         runtime::dos::set_if(saved_if);
         let ret_ip = ctx.pop16();
         let ret_cs = ctx.pop16();
@@ -379,6 +387,13 @@ impl runtime::interp_api::RealHost for RealDosHost {
 /// Run the 16-bit real-mode interpreter from `cs:ip` on an SMC guard miss or uncompiled target
 /// until a compiled block or function head (or BIOS stub) is reached (`#3095`).
 pub fn run_real_smc_miss(ctx: &mut Context, cs: u16, ip: u16) -> u32 {
+    struct ResetStopped(bool);
+    impl Drop for ResetStopped {
+        fn drop(&mut self) {
+            REAL_MISS_STOPPED.with(|s| s.set(self.0));
+        }
+    }
+    let _reset = ResetStopped(REAL_MISS_STOPPED.with(|s| s.replace(false)));
     let f = (ctx.cpu.flags.bits() & !0x200) | runtime::dos::if_bit();
     ctx.cpu.flags = runtime::Flags::from_bits_retain(f);
     let mut host = RealDosHost;
@@ -387,6 +402,9 @@ pub fn run_real_smc_miss(ctx: &mut Context, cs: u16, ip: u16) -> u32 {
         cs,
         ip,
         &|c, c_cs, c_ip| {
+            if REAL_MISS_STOPPED.with(std::cell::Cell::get) {
+                return true;
+            }
             let a = segofs(c_cs, c_ip);
             c.find_func(a).is_some() || c.find_block(a).is_some()
         },
@@ -398,6 +416,9 @@ pub fn run_real_smc_miss(ctx: &mut Context, cs: u16, ip: u16) -> u32 {
         panic!("real-mode SMC miss failed at {cs:04x}:{ip:04x}: {e}");
     });
     runtime::dos::set_if(ctx.cpu.flags.bits() & 0x200 != 0);
+    if REAL_MISS_STOPPED.with(std::cell::Cell::get) {
+        return runtime::RETURN_FROM_X86_ADDR16.abs();
+    }
     ctx.cpu.regs.set_cs(new_cs);
     segofs(new_cs, new_ip)
 }
@@ -819,12 +840,19 @@ pub fn dump_com(ctx: &mut Context) -> &[u8] {
     &data[..end]
 }
 
-/// Handler for address 0; what happens if the entry point returns.
+/// End the real-mode run loop without terminating the process (used by TSR `int 21h` AH=31h).
 pub fn exit(_ctx: &mut Context) -> runtime::Cont {
     state()
         .exited
         .store(true, std::sync::atomic::Ordering::Relaxed);
     runtime::Cont(Context::return_from_x86, 0)
+}
+
+/// Handler for PSP:0000 in a .COM program (`int 20h` at offset 0; H549): terminates through
+/// `flat::exit(0)` just like `int 20h`, flushing logs and services and reporting exit on the web,
+/// and exiting cleanly even if reached from a nested interrupt handler or callback.
+pub fn com_exit(_ctx: &mut Context) -> runtime::Cont {
+    flat::exit(0)
 }
 
 #[cfg(test)]
@@ -954,6 +982,44 @@ mod real_ir_tests {
             assert_eq!(ctx.pop16(), 0x0022);
             assert_eq!(ctx.pop16(), 0x1000);
             let _ = ctx.pop16();
+        });
+    }
+
+    #[test]
+    fn run_real_smc_miss_stops_on_int20_and_tsr_exit() {
+        flat::svc_tests::run(|| {
+            // 1. TSR (`int 21h` AH=31h) followed by non-code bytes stops immediately instead of
+            //    interpreting past the interrupt.
+            let mut ctx = test_real_ctx(CodeMap::EMPTY);
+            let psp_base = segofs(DOSBOX_SEG, 0);
+            ctx.memory[psp_base..psp_base + 4].copy_from_slice(&[0xcd, 0x21, 0xff, 0x9f]);
+            ctx.cpu.regs.set_ax(0x3107);
+            ctx.cpu.regs.set_dx(0x0100);
+            state()
+                .exited
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            let next = run_real_smc_miss(&mut ctx, DOSBOX_SEG, 0x0000);
+            assert_eq!(next, runtime::RETURN_FROM_X86_ADDR16.abs());
+            assert!(state().exited.load(std::sync::atomic::Ordering::Relaxed));
+
+            // 2. PSP:0000 `int 20h` terminates cleanly with exit code 0.
+            let mut ctx2 = test_real_ctx(CodeMap::EMPTY);
+            ctx2.memory[psp_base..psp_base + 4].copy_from_slice(&[0xcd, 0x20, 0xff, 0x9f]);
+            let code = flat::svc_tests::exit_code_of(|| {
+                let _ = run_real_smc_miss(&mut ctx2, DOSBOX_SEG, 0x0000);
+            });
+            assert_eq!(code, 0);
+        });
+    }
+
+    #[test]
+    fn com_exit_calls_flat_exit_zero() {
+        flat::svc_tests::run(|| {
+            let mut ctx = test_real_ctx(CodeMap::EMPTY);
+            let code = flat::svc_tests::exit_code_of(|| {
+                let _ = com_exit(&mut ctx);
+            });
+            assert_eq!(code, 0);
         });
     }
 }

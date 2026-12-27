@@ -595,8 +595,204 @@ const RUST_MODE_MNEMONICS: &[Mnemonic] = {
     ]
 };
 
+/// Every mnemonic from `RUST_MODE_MNEMONICS` that `front_long::LOWERED` does not list, paired
+/// with why it is absent (H531, H521, ticket 3485). Remove entries here as `front_long` lowers
+/// them.
+const MISSING_FROM_FRONT_LONG: &[(Mnemonic, &str)] = {
+    use Mnemonic::*;
+    &[
+        (Aaa, "invalid in 64-bit mode (#UD, BCD)"),
+        (Aad, "invalid in 64-bit mode (#UD, BCD)"),
+        (Aam, "invalid in 64-bit mode (#UD, BCD)"),
+        (Aas, "invalid in 64-bit mode (#UD, BCD)"),
+        (Cli, "privileged/real-mode DOS only"),
+        (Cmpxchg8b, "not yet lowered in front_long (ticket 3485)"),
+        (Cvtpi2ps, "MMX/SSE conversion not yet lowered (ticket 3485)"),
+        (Cvtps2pi, "SSE/MMX conversion not yet lowered (ticket 3485)"),
+        (
+            Cvttps2pi,
+            "SSE/MMX conversion not yet lowered (ticket 3485)",
+        ),
+        (Daa, "invalid in 64-bit mode (#UD, BCD)"),
+        (Das, "invalid in 64-bit mode (#UD, BCD)"),
+        (Endbr64, "CET no-op not yet lowered (ticket 3485)"),
+        (
+            Enter,
+            "stack frame instruction not yet lowered (ticket 3485)",
+        ),
+        (Fcmovb, "x87 conditional move not yet lowered (ticket 3485)"),
+        (
+            Fcmovbe,
+            "x87 conditional move not yet lowered (ticket 3485)",
+        ),
+        (Fcmove, "x87 conditional move not yet lowered (ticket 3485)"),
+        (
+            Fcmovnb,
+            "x87 conditional move not yet lowered (ticket 3485)",
+        ),
+        (
+            Fcmovnbe,
+            "x87 conditional move not yet lowered (ticket 3485)",
+        ),
+        (
+            Fcmovne,
+            "x87 conditional move not yet lowered (ticket 3485)",
+        ),
+        (
+            Fcmovnu,
+            "x87 conditional move not yet lowered (ticket 3485)",
+        ),
+        (Fcmovu, "x87 conditional move not yet lowered (ticket 3485)"),
+        (Fcomi, "x87 EFLAGS compare not yet lowered (ticket 3485)"),
+        (Fcomip, "x87 EFLAGS compare not yet lowered (ticket 3485)"),
+        (
+            Femms,
+            "3DNow! MMX state reset not yet lowered (ticket 3485)",
+        ),
+        (Ffree, "x87 tag free not yet lowered (ticket 3485)"),
+        (Fiadd, "integer x87 form not yet lowered (ticket 3485)"),
+        (Ficom, "integer x87 form not yet lowered (ticket 3485)"),
+        (Ficomp, "integer x87 form not yet lowered (ticket 3485)"),
+        (Fidiv, "integer x87 form not yet lowered (ticket 3485)"),
+        (Fidivr, "integer x87 form not yet lowered (ticket 3485)"),
+        (Fimul, "integer x87 form not yet lowered (ticket 3485)"),
+        (
+            Fincstp,
+            "x87 stack pointer inc not yet lowered (ticket 3485)",
+        ),
+        (Fisub, "integer x87 form not yet lowered (ticket 3485)"),
+        (Fisubr, "integer x87 form not yet lowered (ticket 3485)"),
+        (Fldenv, "x87 environment load not yet lowered (ticket 3485)"),
+        (Fnclex, "x87 exception clear not yet lowered (ticket 3485)"),
+        (Fnop, "x87 no-op not yet lowered (ticket 3485)"),
+        (Fnsave, "x87 state save not yet lowered (ticket 3485)"),
+        (
+            Fnstenv,
+            "x87 environment store not yet lowered (ticket 3485)",
+        ),
+        (Fptan, "x87 tangent not yet lowered (ticket 3485)"),
+        (Frstor, "x87 state restore not yet lowered (ticket 3485)"),
+        (
+            Fsave,
+            "x87 waiting state save not yet lowered (ticket 3485)",
+        ),
+        (Fsincos, "x87 sin+cos not yet lowered (ticket 3485)"),
+        (
+            Fstenv,
+            "x87 waiting env store not yet lowered (ticket 3485)",
+        ),
+        (Ftst, "x87 compare-with-zero not yet lowered (ticket 3485)"),
+        (Fucomi, "x87 EFLAGS compare not yet lowered (ticket 3485)"),
+        (Fucomip, "x87 EFLAGS compare not yet lowered (ticket 3485)"),
+        (Fxrstor, "FX state restore not yet lowered (ticket 3485)"),
+        (
+            Fxrstor64,
+            "64-bit FX state restore not yet lowered (ticket 3485)",
+        ),
+        (Fxsave, "FX state save not yet lowered (ticket 3485)"),
+        (
+            Fxsave64,
+            "64-bit FX state save not yet lowered (ticket 3485)",
+        ),
+        (In, "privileged/DOS port I/O only"),
+        (Int, "handled by front_long::is_gap (EXIT_GAP)"),
+        (
+            Int3,
+            "handled by front_long::trap_code (EXCEPTION_BREAKPOINT)",
+        ),
+        (Iret, "privileged/real-mode interrupt return only"),
+        (Jcxz, "invalid in 64-bit mode (no 16-bit address size)"),
+        (Jecxz, "32-bit ECX branch not yet lowered (ticket 3485)"),
+        (Lahf, "not yet lowered in front_long (ticket 3485)"),
+        (Lddqu, "SSE3 unaligned load not yet lowered (ticket 3485)"),
+        (Lds, "invalid in 64-bit mode (#UD, far pointer load)"),
+        (Les, "invalid in 64-bit mode (#UD, far pointer load)"),
+        (Lfence, "memory fence not yet lowered (ticket 3485)"),
+        (
+            Lfs,
+            "segment load not yet lowered in front_long (ticket 3485)",
+        ),
+        (
+            Lgs,
+            "segment load not yet lowered in front_long (ticket 3485)",
+        ),
+        (Loop, "loop instruction not yet lowered (ticket 3485)"),
+        (Loope, "loop instruction not yet lowered (ticket 3485)"),
+        (Loopne, "loop instruction not yet lowered (ticket 3485)"),
+        (
+            Lss,
+            "segment load not yet lowered in front_long (ticket 3485)",
+        ),
+        (
+            Maskmovdqu,
+            "SSE2 masked store not yet lowered (ticket 3485)",
+        ),
+        (Maskmovq, "MMX masked store not yet lowered (ticket 3485)"),
+        (Mfence, "memory fence not yet lowered (ticket 3485)"),
+        (Movdq2q, "SSE2/MMX move not yet lowered (ticket 3485)"),
+        (Movnti, "non-temporal store not yet lowered (ticket 3485)"),
+        (
+            Movntq,
+            "MMX non-temporal store not yet lowered (ticket 3485)",
+        ),
+        (Movq2dq, "MMX/SSE2 move not yet lowered (ticket 3485)"),
+        (Out, "privileged/DOS port I/O only"),
+        (Pause, "spin-loop hint not yet lowered (ticket 3485)"),
+        (Popa, "invalid in 64-bit mode (#UD)"),
+        (Popad, "invalid in 64-bit mode (#UD)"),
+        (Popf, "flags stack op not yet lowered (ticket 3485)"),
+        (Popfd, "invalid in 64-bit mode (32-bit EFLAGS pop)"),
+        (Popfq, "flags stack op not yet lowered (ticket 3485)"),
+        (
+            Prefetchnta,
+            "prefetch hint not yet lowered (H515 / ticket 3485)",
+        ),
+        (
+            Prefetcht0,
+            "prefetch hint not yet lowered (H515 / ticket 3485)",
+        ),
+        (
+            Prefetcht1,
+            "prefetch hint not yet lowered (H515 / ticket 3485)",
+        ),
+        (
+            Prefetcht2,
+            "prefetch hint not yet lowered (H515 / ticket 3485)",
+        ),
+        (
+            Prefetchw,
+            "prefetch hint not yet lowered (H515 / ticket 3485)",
+        ),
+        (Pshufw, "MMX shuffle not yet lowered (ticket 3485)"),
+        (Pusha, "invalid in 64-bit mode (#UD)"),
+        (Pushad, "invalid in 64-bit mode (#UD)"),
+        (Pushf, "flags stack op not yet lowered (ticket 3485)"),
+        (Pushfd, "invalid in 64-bit mode (32-bit EFLAGS push)"),
+        (Pushfq, "flags stack op not yet lowered (ticket 3485)"),
+        (Rcl, "rotate-through-carry not yet lowered (ticket 3485)"),
+        (Rcr, "rotate-through-carry not yet lowered (ticket 3485)"),
+        (Rdtsc, "timestamp counter not yet lowered (ticket 3485)"),
+        (Retf, "handled by front_long::is_gap (EXIT_GAP)"),
+        (Sfence, "memory fence not yet lowered (ticket 3485)"),
+        (Shld, "double-precision shift not yet lowered (ticket 3485)"),
+        (Shrd, "double-precision shift not yet lowered (ticket 3485)"),
+        (
+            Smsw,
+            "machine status word not yet lowered in front_long (ticket 3485)",
+        ),
+        (Sti, "privileged/real-mode DOS only"),
+        (Tzcnt, "BMI1/rep bsf not yet lowered (ticket 3485)"),
+        (Xadd, "not yet lowered on 454602eaf (H515 / ticket 3485)"),
+        (
+            Xgetbv,
+            "extended control register read not yet lowered (ticket 3485)",
+        ),
+        (Xlatb, "table lookup not yet lowered (ticket 3485)"),
+    ]
+};
+
 #[test]
-fn rust_mode_mnemonics_list_is_unique_and_sorted() {
+fn rust_mode_mnemonics_compared_with_front_long() {
     let names: Vec<String> = RUST_MODE_MNEMONICS
         .iter()
         .map(|m| format!("{m:?}"))
@@ -604,5 +800,58 @@ fn rust_mode_mnemonics_list_is_unique_and_sorted() {
     let mut sorted = names.clone();
     sorted.sort();
     sorted.dedup();
-    assert_eq!(names, sorted);
+    assert_eq!(
+        names, sorted,
+        "RUST_MODE_MNEMONICS must be unique and sorted"
+    );
+
+    let miss_names: Vec<String> = MISSING_FROM_FRONT_LONG
+        .iter()
+        .map(|(m, _)| format!("{m:?}"))
+        .collect();
+    let mut miss_sorted = miss_names.clone();
+    miss_sorted.sort();
+    miss_sorted.dedup();
+    assert_eq!(
+        miss_names, miss_sorted,
+        "MISSING_FROM_FRONT_LONG must be unique and sorted"
+    );
+
+    let rust_set: HashSet<Mnemonic> = RUST_MODE_MNEMONICS.iter().copied().collect();
+    let lowered_set: HashSet<Mnemonic> = LOWERED.iter().copied().collect();
+    let mut accounted: HashSet<Mnemonic> = HashSet::new();
+    for &(m, reason) in MISSING_FROM_FRONT_LONG {
+        assert!(!reason.is_empty(), "empty reason for {m:?}");
+        assert!(
+            rust_set.contains(&m),
+            "{m:?} in MISSING_FROM_FRONT_LONG is not in RUST_MODE_MNEMONICS"
+        );
+        assert!(
+            !lowered_set.contains(&m),
+            "{m:?} is now lowered in front_long::LOWERED; remove from MISSING_FROM_FRONT_LONG"
+        );
+        if reason.contains("is_gap") {
+            assert!(
+                front_long::is_gap(m),
+                "{m:?} expected to be front_long::is_gap"
+            );
+        }
+        if reason.contains("trap_code") {
+            assert!(
+                front_long::trap_code(m).is_some(),
+                "{m:?} expected to have front_long::trap_code"
+            );
+        }
+        accounted.insert(m);
+    }
+
+    let unexplained: Vec<Mnemonic> = RUST_MODE_MNEMONICS
+        .iter()
+        .copied()
+        .filter(|m| !lowered_set.contains(m) && !accounted.contains(m))
+        .collect();
+    assert!(
+        unexplained.is_empty(),
+        "RUST_MODE_MNEMONICS missing from front_long::LOWERED without a listed reason: {unexplained:?}"
+    );
 }
