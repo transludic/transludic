@@ -357,10 +357,14 @@ fn finish(ctx: &mut Context, handle: u32, req: Request, status: u32, bytes: u32)
     std::sync::atomic::fence(Ordering::Release);
     ctx.memory.write::<u32>(req.ov, status);
     {
-        let mut c = completing();
-        if let Some(i) = c.iter().position(|&ov| ov == req.ov) {
-            c.swap_remove(i);
-        }
+        // (One entry: another request may use the same OVERLAPPED.)
+        let mut gone = false;
+        completing().retain(|&ov| {
+            gone || ov != req.ov || {
+                gone = true;
+                false
+            }
+        });
     }
     if req.routine != 0 {
         // Wine: kernelbase invoke_completion(RtlNtStatusToDosError(status), bytes, ov).
