@@ -440,6 +440,8 @@ mod tests_startup_child;
 #[cfg(test)]
 mod tests_startupinfo;
 #[cfg(test)]
+mod tests_structs_x64;
+#[cfg(test)]
 mod tests_suspend_own;
 #[cfg(test)]
 mod tests_sweep;
