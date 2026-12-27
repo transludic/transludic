@@ -11,6 +11,7 @@ mod caret;
 mod caret_tests;
 #[cfg(test)]
 mod charcase_tests;
+mod clipboard_data;
 mod combo;
 mod controls;
 mod cursor_clip;
@@ -439,6 +440,10 @@ mod tests_class_extra;
 mod tests_clipboard_destroy_c18;
 #[cfg(test)]
 mod tests_clipboard_extra;
+#[cfg(test)]
+mod tests_clipboard_formats;
+#[cfg(all(test, feature = "x64"))]
+mod tests_clipboard_formats_x64;
 #[cfg(test)]
 mod tests_close_window;
 #[cfg(test)]

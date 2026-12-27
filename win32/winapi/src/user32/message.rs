@@ -2166,6 +2166,7 @@ pub fn thread_exited(thread_id: u32) {
     lock().input.thread_exited(thread_id);
     // What was sent to it fails, its senders going on with 0 (sent.rs).
     super::sent::receiver_gone(thread_id);
+    super::extra::release_clipboard(thread_id);
     let mut queue = thread_messages();
     queue.retain(|(id, _)| *id != thread_id);
     THREAD_QUIT
