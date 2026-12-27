@@ -1,0 +1,15 @@
+# ReplaceFile with a file open or mapped (error 0: it worked; then the three files' text, - for none), and opens of an image-mapped file. Not every row of the run is listed.
+# wine: wine-12.0-rc1
+free: ret=1 error=0 old=new new=- bak=old
+replaced_open_no_delete: ret=0 error=32 old=old new=new bak=bak
+replaced_open_no_delete_backup: ret=0 error=32 old=old new=new bak=bak
+replaced_open_share_all: ret=1 error=0 old=new new=- bak=bak
+replaced_open_share_all_backup: ret=1 error=0 old=new new=- bak=old
+replaced_open_writer_share_rw: ret=0 error=32 old=old new=new bak=bak
+replaced_mapped: ret=1 error=0 old=new new=- bak=bak
+backup_open_share_all: ret=0 error=5 old=old new=new bak=bak
+backup_mapped: ret=0 error=5 old=old new=new bak=bak
+image_write_delete_on_close: opened=0 error=32
+image_read_delete_on_close: opened=0 error=5
+image_read_create_always: opened=0 error=1224
+image_write_create_always: opened=0 error=32

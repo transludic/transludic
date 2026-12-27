@@ -416,6 +416,8 @@ mod tests_push25;
 #[cfg(test)]
 mod tests_qpc;
 #[cfg(test)]
+mod tests_replace_file;
+#[cfg(test)]
 mod tests_retro;
 #[cfg(test)]
 mod tests_retro2;

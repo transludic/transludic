@@ -445,6 +445,8 @@ mod tests_clipboard_formats;
 #[cfg(all(test, feature = "x64"))]
 mod tests_clipboard_formats_x64;
 #[cfg(test)]
+mod tests_clipboard_made;
+#[cfg(test)]
 mod tests_close_window;
 #[cfg(test)]
 mod tests_copy_icon;
