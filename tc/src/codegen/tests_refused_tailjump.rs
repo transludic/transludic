@@ -128,7 +128,10 @@ fn child() {
     let between = || case("between", &[], &[|a, _| a.ret()]);
     let mut p = program(vec![between(), case("case", &[], &[caller, f]), between()]);
     if form == "writable" {
-        p.writable = vec![TABLES..CODE];
+        #[allow(clippy::single_range_in_vec_init)] // one range of addresses, not its numbers
+        {
+            p.writable = vec![TABLES..CODE];
+        }
     }
     translate(&p, &out).unwrap();
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
