@@ -336,7 +336,7 @@ fn a_panic_under_a_heaps_lock_stops_its_later_calls() {
                 ctx.memory.write::<u32>(SCRATCH, 20);
                 assert_eq!(outcome(|| HeapSummary(ctx, heap, 0, SCRATCH)), bad_handle);
                 assert_eq!(
-                    outcome(|| HeapQueryInformation(ctx, heap, 0, SCRATCH, 4, 0)),
+                    outcome(|| HeapQueryInformation(ctx, heap, 0, SCRATCH, crate::Uptr(4), 0)),
                     (false, ERROR_NOACCESS)
                 );
                 ctx.memory.write::<u32>(SCRATCH, 2);

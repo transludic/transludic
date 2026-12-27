@@ -509,7 +509,11 @@ pub fn NtQueueApcThread(
     if func == 0 {
         return STATUS_SUCCESS;
     }
-    crate::kernel32::queue(tid, func, vec![arg1, arg2, arg3]);
+    crate::kernel32::queue(
+        tid,
+        func,
+        vec![u64::from(arg1), u64::from(arg2), u64::from(arg3)],
+    );
     STATUS_SUCCESS
 }
 

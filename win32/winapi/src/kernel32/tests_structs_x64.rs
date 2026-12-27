@@ -419,21 +419,21 @@ mod x64 {
 
             let push = InterlockedPushEntrySList_win64;
             assert_eq!(call_win64(&mut ctx, push, &[h, a.into()]), 0);
-            assert_eq!(call_win64(&mut ctx, push, &[h, b.into()]), a.into());
+            assert_eq!(call_win64(&mut ctx, push, &[h, b.into()]), u64::from(a));
             // c..d, then e..f, each already linked by its first entry.
             ctx.memory.write::<u64>(c, d.into());
             ctx.memory.write::<u64>(e, f.into());
             let args = [h, c.into(), d.into(), 2];
             let ex = InterlockedPushListSListEx_win64;
-            assert_eq!(call_win64(&mut ctx, ex, &args), b.into());
+            assert_eq!(call_win64(&mut ctx, ex, &args), u64::from(b));
             let args = [h, e.into(), f.into(), 2];
             let list = crate::ntdll::RtlInterlockedPushListSList_win64;
-            assert_eq!(call_win64(&mut ctx, list, &args), c.into());
+            assert_eq!(call_win64(&mut ctx, list, &args), u64::from(c));
 
             let flush = InterlockedFlushSList_win64;
-            assert_eq!(call_win64(&mut ctx, flush, &[h]), e.into());
+            assert_eq!(call_win64(&mut ctx, flush, &[h]), u64::from(e));
             for (entry, next) in [(e, f), (f, c), (c, d), (d, b), (b, a), (a, 0)] {
-                assert_eq!(qword(&ctx, entry), next.into(), "Next of {entry:#x}");
+                assert_eq!(qword(&ctx, entry), u64::from(next), "Next of {entry:#x}");
                 untouched(&ctx, entry + 8, 8, "SLIST_ENTRY");
             }
         });

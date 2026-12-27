@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::test_util::{context, in_own_process, push_call};
-use crate::{Ptr, Uptr};
+use crate::{HANDLE, Ptr, Uptr};
 use runtime::Context;
 
 /// A variable as the program left it before the call.
@@ -123,6 +123,7 @@ fn register_wait_32() {
 #[cfg(feature = "x64")]
 mod x64 {
     use super::*;
+    use crate::HANDLE;
     use crate::test_util::{CALLBACK_64, ON_CALLBACK, SEEN_64, call_win64};
 
     /// A value whose upper half matters.

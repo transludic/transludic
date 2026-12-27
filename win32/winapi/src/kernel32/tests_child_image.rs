@@ -295,7 +295,14 @@ fn suspended_child_regions() {
         );
         assert_eq!(VirtualQueryEx(&mut ctx, hp, IMAGE_BASE, info, 28), 28);
         assert_eq!(mbi(&ctx, 16), 0x1_0000, "MEM_FREE");
-        assert!(!ReadProcessMemory(&mut ctx, hp, IMAGE_BASE, 0x7000, 4, 0));
+        assert!(!ReadProcessMemory(
+            &mut ctx,
+            hp,
+            IMAGE_BASE,
+            0x7000,
+            crate::Uptr(4),
+            0
+        ));
         assert_eq!(last_error(), 299);
         assert_eq!(
             crate::ntdll::NtUnmapViewOfSection(&mut ctx, h, IMAGE_BASE),
@@ -340,7 +347,14 @@ fn suspended_child_regions() {
         for buf in [0, 4, 0xf000 + 0x1000] {
             ctx.memory.write::<u32>(0x5000, 0xdead);
             set_last_error(0);
-            assert!(!ReadProcessMemory(&mut ctx, hp, CHILD_PEB, buf, 16, 0x5000));
+            assert!(!ReadProcessMemory(
+                &mut ctx,
+                hp,
+                CHILD_PEB,
+                buf,
+                crate::Uptr(16),
+                0x5000
+            ));
             assert_eq!(last_error(), 998, "{buf:#x}");
             assert_eq!(ctx.memory.read::<u32>(0x5000), 0, "{buf:#x}: bytes read");
         }
@@ -351,13 +365,20 @@ fn suspended_child_regions() {
             CURRENT_PROCESS_HANDLE,
             0x2000,
             4,
-            16,
+            crate::Uptr(16),
             0
         ));
         assert_eq!(last_error(), 998);
         assert_eq!(ctx.memory.read::<u32>(4), 0x5555_5555, "page 0 written");
         // 0 bytes need no buffer.
-        assert!(ReadProcessMemory(&mut ctx, hp, CHILD_PEB, 0, 0, 0));
+        assert!(ReadProcessMemory(
+            &mut ctx,
+            hp,
+            CHILD_PEB,
+            0,
+            crate::Uptr(0),
+            0
+        ));
         // Not a process; a short buffer is ERROR_BAD_LENGTH first.
         assert_eq!(VirtualQueryEx(&mut ctx, 0x1234, IMAGE_BASE, info, 28), 0);
         assert_eq!(last_error(), 6);
