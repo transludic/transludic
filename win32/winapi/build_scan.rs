@@ -77,15 +77,6 @@ fn export_tables(srcs: &[PathBuf]) -> (String, String) {
             files.push(top.clone());
         }
         for file in files {
-            // A unit-test file's sample functions aren't builtins (and exist only under cfg(test)).
-            if file
-                .file_stem()
-                .unwrap()
-                .to_string_lossy()
-                .ends_with("_tests")
-            {
-                continue;
-            }
             let text = std::fs::read_to_string(&file).unwrap();
             for (iface, func, derived) in builtins_in(&text) {
                 let (key, path) = match &iface {
