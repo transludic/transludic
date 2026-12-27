@@ -227,6 +227,8 @@ mod tests_msgwait_grants;
 #[cfg(test)]
 mod tests_msgwait_review;
 #[cfg(test)]
+mod tests_notify_win_event;
+#[cfg(test)]
 mod tests_oem_wide;
 #[cfg(test)]
 mod tests_post_thread_hwnd;

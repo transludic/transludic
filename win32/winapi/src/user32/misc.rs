@@ -1194,3 +1194,15 @@ mod wsprintf_tests {
         assert_eq!(sprintf(ctx, false, "%C", &[0xfffd]), (1, "?".into()));
     }
 }
+
+// Microsoft: "NotifyWinEvent function"
+#[win32_derive::dllexport]
+pub fn NotifyWinEvent(_ctx: &mut Context, event: u32, hwnd: HWND, idObject: i32, idChild: i32) {
+    // We have no SetWinEventHook, so nobody can listen and there is nothing to deliver.
+    log::trace!("NotifyWinEvent({event:#x}, {hwnd:?}, {idObject}, {idChild})");
+    crate::faked::faked!(
+        kind: "differs",
+        "user32",
+        "NotifyWinEvent: there is no SetWinEventHook, so nobody can listen and there is nothing to deliver"
+    );
+}
