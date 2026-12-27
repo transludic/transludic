@@ -475,6 +475,7 @@ fn srw_release(ctx: &mut Context, srw: u32, exclusive: bool) {
     }
 }
 
+// Wine: dlls/ntdll/sync.c RtlInitializeSRWLock
 #[win32_derive::dllexport]
 pub fn InitializeSRWLock(ctx: &mut Context, SRWLock: u32) {
     ctx.memory.atomic_store_relaxed::<u32>(SRWLock, 0);
@@ -554,6 +555,7 @@ fn cv_sleep(
     woke
 }
 
+// Wine: dlls/ntdll/sync.c RtlInitializeConditionVariable
 #[win32_derive::dllexport]
 pub fn InitializeConditionVariable(ctx: &mut Context, ConditionVariable: u32) {
     ctx.memory.atomic_store_relaxed::<u32>(ConditionVariable, 0);
@@ -604,6 +606,7 @@ pub fn WakeConditionVariable(ctx: &mut Context, ConditionVariable: u32) {
     WakeAllConditionVariable(ctx, ConditionVariable);
 }
 
+// Wine: dlls/ntdll/sync.c RtlWakeAllConditionVariable
 #[win32_derive::dllexport]
 pub fn WakeAllConditionVariable(ctx: &mut Context, ConditionVariable: u32) {
     ctx.memory.atomic_fetch_add::<u32>(ConditionVariable, 1);

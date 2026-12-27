@@ -456,11 +456,13 @@ pub fn AnimateWindow(ctx: &mut Context, hWnd: HWND, _dwTime: u32, dwFlags: u32) 
     true
 }
 
+// Wine: dlls/user32/uitools.c DrawEdge (nothing is drawn here)
 #[win32_derive::dllexport(nolock)]
 pub fn DrawEdge(_ctx: &mut Context, _hdc: u32, _qrc: u32, _edge: u32, _grfFlags: u32) -> bool {
     true
 }
 
+// Wine: dlls/user32/cursoricon.c DrawIcon (nothing is drawn here)
 #[win32_derive::dllexport(nolock)]
 pub fn DrawIcon(_ctx: &mut Context, _hDC: u32, _X: i32, _Y: i32, _hIcon: u32) -> bool {
     true
@@ -1209,6 +1211,7 @@ pub fn UnregisterHotKey(ctx: &mut Context, hWnd: HWND, id: i32) -> bool {
 }
 
 /// GetKeyboardType: an IBM enhanced (101/102-key) keyboard (type 4, 12 function keys).
+// Wine: dlls/user32/input.c GetKeyboardType
 #[win32_derive::dllexport(nolock)]
 pub fn GetKeyboardType(_ctx: &mut Context, nTypeFlag: i32) -> i32 {
     match nTypeFlag {
@@ -1218,6 +1221,7 @@ pub fn GetKeyboardType(_ctx: &mut Context, nTypeFlag: i32) -> i32 {
     }
 }
 
+// Wine: dlls/user32/uitools.c SetRectEmpty
 #[win32_derive::dllexport(nolock)]
 pub fn SetRectEmpty(ctx: &mut Context, lprc: Ptr<RECT>) -> bool {
     if lprc.addr == 0 {

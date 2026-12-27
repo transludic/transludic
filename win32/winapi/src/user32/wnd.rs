@@ -800,11 +800,13 @@ fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
     atom
 }
 
+// Wine: dlls/user32/class.c RegisterClassExW
 #[win32_derive::dllexport(nolock)]
 pub fn RegisterClassExW(ctx: &mut Context, lpwcx: u32) -> u16 {
     register_class_ex(ctx, lpwcx, true)
 }
 
+// Wine: dlls/user32/class.c RegisterClassExA
 #[win32_derive::dllexport(nolock)]
 pub fn RegisterClassExA(ctx: &mut Context, lpwcx: u32) -> u16 {
     register_class_ex(ctx, lpwcx, false)
@@ -2788,36 +2790,43 @@ fn remove_prop(ctx: &Context, hwnd: HWND, name: u32, wide: bool) -> u32 {
     lock().windows.props.remove(&key).unwrap_or(0)
 }
 
+// Wine: dlls/user32/property.c SetPropA
 #[win32_derive::dllexport(nolock)]
 pub fn SetPropA(ctx: &mut Context, hWnd: HWND, lpString: u32, hData: u32) -> bool {
     set_prop(ctx, hWnd, lpString, hData, false)
 }
 
+// Wine: dlls/user32/property.c SetPropW
 #[win32_derive::dllexport(nolock)]
 pub fn SetPropW(ctx: &mut Context, hWnd: HWND, lpString: u32, hData: u32) -> bool {
     set_prop(ctx, hWnd, lpString, hData, true)
 }
 
+// Wine: dlls/user32/property.c GetPropA
 #[win32_derive::dllexport(nolock)]
 pub fn GetPropA(ctx: &mut Context, hWnd: HWND, lpString: u32) -> u32 {
     get_prop(ctx, hWnd, lpString, false)
 }
 
+// Wine: dlls/user32/property.c GetPropW
 #[win32_derive::dllexport(nolock)]
 pub fn GetPropW(ctx: &mut Context, hWnd: HWND, lpString: u32) -> u32 {
     get_prop(ctx, hWnd, lpString, true)
 }
 
+// Wine: dlls/user32/property.c RemovePropA
 #[win32_derive::dllexport(nolock)]
 pub fn RemovePropA(ctx: &mut Context, hWnd: HWND, lpString: u32) -> u32 {
     remove_prop(ctx, hWnd, lpString, false)
 }
 
+// Wine: dlls/user32/property.c RemovePropW
 #[win32_derive::dllexport(nolock)]
 pub fn RemovePropW(ctx: &mut Context, hWnd: HWND, lpString: u32) -> u32 {
     remove_prop(ctx, hWnd, lpString, true)
 }
 
+// Wine: dlls/user32/win.c IsWindowEnabled
 #[win32_derive::dllexport(nolock)]
 pub fn IsWindowEnabled(_ctx: &mut Context, hWnd: HWND) -> bool {
     const WS_DISABLED: u32 = 0x0800_0000;

@@ -927,6 +927,7 @@ fn tls_slot_addr(teb_addr: u32, index: u32) -> u32 {
 }
 
 /// Free a slot, clearing it in every thread (a later TlsAlloc of it reads 0 everywhere).
+// Wine: dlls/kernelbase/thread.c TlsFree
 #[win32_derive::dllexport]
 pub fn TlsFree(ctx: &mut Context, dwTlsIndex: u32) -> bool {
     let mut state = kernel32::lock();

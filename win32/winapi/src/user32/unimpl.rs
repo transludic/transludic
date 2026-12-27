@@ -15,6 +15,7 @@
 
 use runtime::Context;
 
+// Wine: dlls/user32/cursoricon.c CreateIconFromResource
 #[win32_derive::dllexport(nolock)]
 pub fn CreateIconFromResource(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
     crate::unimplemented_call!("user32!CreateIconFromResource", 0x0u32, a0, a1, a2, a3)
@@ -56,6 +57,7 @@ pub fn DestroyIcon(ctx: &mut Context, hIcon: u32) -> u32 {
     destroy_cursor(hIcon, "DestroyIcon")
 }
 
+// Wine: dlls/user32/dialog.c DialogBoxIndirectParamW
 #[win32_derive::dllexport(nolock)]
 pub fn DialogBoxIndirectParamW(
     _ctx: &mut Context,
@@ -214,11 +216,13 @@ pub fn GetMessageExtraInfo(_ctx: &mut Context) -> u32 {
     0x0
 }
 
+// Wine: dlls/user32/input.c GetRawInputDeviceInfoA
 #[win32_derive::dllexport(nolock)]
 pub fn GetRawInputDeviceInfoA(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
     crate::unimplemented_call!("user32!GetRawInputDeviceInfoA", 0x0u32, a0, a1, a2, a3)
 }
 
+// Wine: dlls/win32u/rawinput.c NtUserGetRawInputDeviceList
 #[win32_derive::dllexport(nolock)]
 pub fn GetRawInputDeviceList(_ctx: &mut Context, a0: u32, a1: u32, a2: u32) -> u32 {
     crate::unimplemented_call!("user32!GetRawInputDeviceList", 0xffffffffu32, a0, a1, a2)

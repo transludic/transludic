@@ -8,6 +8,7 @@ use runtime::Context;
 use super::HWND;
 use crate::{Ptr, RECT};
 
+// Wine: dlls/user32/uitools.c CopyRect
 #[win32_derive::dllexport(nolock)]
 pub fn CopyRect(ctx: &mut Context, lprcDst: Ptr<RECT>, lprcSrc: Ptr<RECT>) -> bool {
     let Some(r) = lprcSrc.read(&ctx.memory) else {
@@ -52,6 +53,7 @@ pub fn UnionRect(
     true
 }
 
+// Wine: dlls/user32/uitools.c IsRectEmpty
 #[win32_derive::dllexport(nolock)]
 pub fn IsRectEmpty(ctx: &mut Context, lprc: Ptr<RECT>) -> bool {
     lprc.read(&ctx.memory)
@@ -72,6 +74,7 @@ pub fn InflateRect(ctx: &mut Context, lprc: Ptr<RECT>, dx: i32, dy: i32) -> bool
     lprc.write(&mut ctx.memory, r).is_some()
 }
 
+// Wine: dlls/user32/uitools.c EqualRect
 #[win32_derive::dllexport(nolock)]
 pub fn EqualRect(ctx: &mut Context, lprc1: Ptr<RECT>, lprc2: Ptr<RECT>) -> bool {
     match (lprc1.read(&ctx.memory), lprc2.read(&ctx.memory)) {

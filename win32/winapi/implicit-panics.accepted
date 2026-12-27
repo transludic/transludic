@@ -73,12 +73,12 @@ bot.rs::tick::unwrap::BOT.lock().unwrap() 1
 bot.rs::wants_frame::unwrap::BOT.lock().unwrap() 1
 bot.rs::write_ppm::arith::(w*h) 1
 bot.rs::write_ppm::slice::p[..3] 1
-com.rs::ensure_vtable_ptr::arith::4*methods.len()asu32 1
-com.rs::ensure_vtable_ptr::arith::addr+4*iasu32 1
-com.rs::ensure_vtable_ptr::dyn-export::lookup_export(dll,name).unwrap_or_else 1
-com.rs::ensure_vtable_ptr::explicit::panic!("{dll}:noaddressfor{name};add\"dynamic{dll}\"tothelayout") 1
-com.rs::ensure_vtable_ptr_optional::arith::4*methods.len()asu32 1
-com.rs::ensure_vtable_ptr_optional::arith::addr+4*iasu32 1
+com.rs::ensure_vtable_ptr::arith::4*methods.len()asu32 1 # methods is a fixed list of one interface (under 200 names), addr a heap block of 4 bytes for each
+com.rs::ensure_vtable_ptr::arith::addr+4*iasu32 1 # methods is a fixed list of one interface (under 200 names), addr a heap block of 4 bytes for each
+com.rs::ensure_vtable_ptr::dyn-export::lookup_export(dll,name).unwrap_or_else 1 # as new_object: a layout that may lack the DLL goes through can_make first (issue 302)
+com.rs::ensure_vtable_ptr::explicit::panic!("{dll}:noaddressfor{name};add\"dynamic{dll}\"tothelayout") 1 # as new_object: a layout that may lack the DLL goes through can_make first (issue 302)
+com.rs::ensure_vtable_ptr_optional::arith::4*methods.len()asu32 1 # methods is a fixed list of one interface (under 200 names), addr a heap block of 4 bytes for each
+com.rs::ensure_vtable_ptr_optional::arith::addr+4*iasu32 1 # methods is a fixed list of one interface (under 200 names), addr a heap block of 4 bytes for each
 com.rs::log_counts::arith::*merged.entry(name).or_insert(0)+=n 1
 com.rs::new_object::arith::4*methods.len()asu32 1
 com.rs::new_object::arith::addr+4*iasu32 1
@@ -580,15 +580,15 @@ d3d9/mod.rs::drop_copies::slice-api::.drain(..ready) 1
 d3d9/mod.rs::frame_done::arith::state.frames+=1 1
 d3d9/mod.rs::full_chain::arith::32-width.max(height).max(depth).max(1).leading_zeros() 1
 d3d9/mod.rs::level_count::div::o.children.len()asu32/faces 1
-d3d9/mod.rs::level_locked::arith::(face*levels+level) 1
-d3d9/mod.rs::level_locked::div::o.children.len()asu32/faces 1
+d3d9/mod.rs::level_locked::arith::(face*levels+level) 1 # face < faces and level < levels were checked: below the number of children
+d3d9/mod.rs::level_locked::div::o.children.len()asu32/faces 1 # faces is 6 or 1
 d3d9/mod.rs::memstat::arith::e.0+=1 1
 d3d9/mod.rs::memstat::arith::e.1+=o.sizeasu64 1
 d3d9/mod.rs::memstat::arith::e.2+=1 1
 d3d9/mod.rs::memstat::arith::total.0+=1 1
 d3d9/mod.rs::memstat::arith::total.1+=o.sizeasu64 1
-d3d9/mod.rs::note_locked_locked::arith::(last.0+last.1).max(off+len)-last.0 1
-d3d9/mod.rs::note_locked_locked::arith::last.0+last.1 1
+d3d9/mod.rs::note_locked_locked::arith::(last.0+last.1).max(off+len)-last.0 1 # ranges were cut to the buffer (offset + size <= o.size, a u32); the sort makes last.0 the smaller start
+d3d9/mod.rs::note_locked_locked::arith::last.0+last.1 1 # ranges were cut to the buffer (offset + size <= o.size, a u32); the sort makes last.0 the smaller start
 d3d9/mod.rs::read_decl::arith::addr+8*i 1
 d3d9/mod.rs::read_shader::arith::4*nasusize 1
 d3d9/mod.rs::reset_states::index::r[k] 1
@@ -862,15 +862,15 @@ d3d9/wgsl.rs::vertex_conv::arith::1+k 1 # OpenGL front end / WebGPU layer (Prey,
 d3d9/wgsl.rs::vertex_conv::arith::1+missing.len()asu32 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 d3d9/wgsl.rs::vertex_conv::index::key.kinds[nasusize&15] 1 # OpenGL front end / WebGPU layer (Prey, landed 2026-12-06): GL state, recorder and player arithmetic on program-sized values; hardening is the prey lane's
 ddraw/ddraw.rs::Frame::send::arith::width*4 1
-ddraw/ddraw.rs::ddraw_release::index::st.replaced[k] 1
+ddraw/ddraw.rs::ddraw_release::index::st.replaced[k] 1 # k is position()'s in the same list, under the same lock
 ddraw/mod.rs::GUID::fmt::unwrap::self.0.3[..2].try_into().unwrap() 1
-ddraw/mod.rs::api_unlock_parallel::arith::d-1 1
-ddraw/mod.rs::starts_with_mod::arith::i+=1 1
-ddraw/mod.rs::starts_with_mod::arith::prefix.len()+1 2
-ddraw/mod.rs::starts_with_mod::index::path[i] 1
-ddraw/mod.rs::starts_with_mod::index::path[prefix.len()+1] 1
-ddraw/mod.rs::starts_with_mod::index::path[prefix.len()] 1
-ddraw/mod.rs::starts_with_mod::index::prefix[i] 1
+ddraw/mod.rs::api_unlock_parallel::arith::d-1 1 # d is at least 2 here (0 and 1 returned or were handled above)
+ddraw/mod.rs::starts_with_mod::arith::i+=1 1 # const fn over module paths: every index is below a length checked before it
+ddraw/mod.rs::starts_with_mod::arith::prefix.len()+1 2 # const fn over module paths: every index is below a length checked before it
+ddraw/mod.rs::starts_with_mod::index::path[i] 1 # const fn over module paths: every index is below a length checked before it
+ddraw/mod.rs::starts_with_mod::index::path[prefix.len()+1] 1 # const fn over module paths: every index is below a length checked before it
+ddraw/mod.rs::starts_with_mod::index::path[prefix.len()] 1 # const fn over module paths: every index is below a length checked before it
+ddraw/mod.rs::starts_with_mod::index::prefix[i] 1 # const fn over module paths: every index is below a length checked before it
 dinput.rs::IDirectInputDevice::GetDeviceState::arith::12+index 1
 dinput.rs::IDirectInputDevice::GetProperty::arith::pdiph+DIPROPDWORD_DWDATA 1
 dinput.rs::IDirectInputDevice::SetProperty::arith::pdiph+DIPROPDWORD_DWDATA 1
@@ -941,32 +941,32 @@ dsound.rs::pump_with::arith::(target.saturating_sub(queued)/HOST_FRAME_BYTES) 1
 dsound.rs::target_queue_bytes::arith::ms.clamp(10,1000)*HOST_RATE/1000*HOST_FRAME_BYTES 1
 dsound.rs::top_up::arith::(target.saturating_sub(queued)/HOST_FRAME_BYTES) 1
 dsound.rs::trace_report::unwrap::state.buffers.get_mut(&id).unwrap() 1
-dsound8.rs::FullDuplexUnknown::Release::index::all[pos] 1
-dsound8.rs::IDirectSoundFullDuplex::Release::index::all[pos] 1
+dsound8.rs::FullDuplexUnknown::Release::index::all[pos] 1 # pos is position()'s in the same list, under the same lock
+dsound8.rs::IDirectSoundFullDuplex::Release::index::all[pos] 1 # pos is position()'s in the same list, under the same lock
 faked.rs::hit::explicit::panic!("{msg}") 1  # strict mode (THESEUS_STRICT=1, off by default): failing at the first faked feature is the point; crash.rs reports it as kind "unsupported"
 faked.rs::json_str::arith::s.len().min(max)+2 1  # moved from crash.rs (crate split C1), unchanged: capacity hint on a host string length
 fxhash.rs::FxHasher::write::slice::w[..rest.len()] 1
 fxhash.rs::FxHasher::write::unwrap::w.try_into().unwrap() 1
-gdi32/mod.rs::PixelPin::drop::slice::self.addrs[..self.len] 1
-gdi32/mod.rs::PixelPin::release::slice::self.addrs[..self.len] 1
-gdi32/mod.rs::PixelPin::release_mem::slice::self.addrs[..self.len] 1
-gdi32/mod.rs::State::pin_pixels::arith::len+=1 1
-gdi32/mod.rs::State::pin_pixels::index::out[len] 1
-gdi32/mod.rs::State::pin_pixels::slice::out[..len] 1
-gdi32/mod.rs::State::take_unpinned_heap_retired::arith::i+=1 1
-gdi32/mod.rs::State::take_unpinned_heap_retired::index::self.retired_pixels[i] 1
-gdi32/mod.rs::State::take_unpinned_heap_retired::slice-api::.swap_remove(i) 1
-gdi32/mod.rs::State::take_unpinned_retired::arith::i+=1 1
-gdi32/mod.rs::State::take_unpinned_retired::index::self.retired_pixels[i] 1
-gdi32/mod.rs::State::take_unpinned_retired::slice-api::.swap_remove(i) 1
-gdi32/mod.rs::State::unpin_pixels::index::self.pinned_pixels[pos] 2
-gdi32/mod.rs::State::unpin_pixels::slice-api::.swap_remove(pos) 1
+gdi32/mod.rs::PixelPin::drop::slice::self.addrs[..self.len] 1 # len is at most 2, the array's length (pin_pixels sets both)
+gdi32/mod.rs::PixelPin::release::slice::self.addrs[..self.len] 1 # len is at most 2, the array's length (pin_pixels sets both)
+gdi32/mod.rs::PixelPin::release_mem::slice::self.addrs[..self.len] 1 # len is at most 2, the array's length (pin_pixels sets both)
+gdi32/mod.rs::State::pin_pixels::arith::len+=1 1 # len < out.len() (2) was checked before the store
+gdi32/mod.rs::State::pin_pixels::index::out[len] 1 # len < out.len() (2) was checked before the store
+gdi32/mod.rs::State::pin_pixels::slice::out[..len] 1 # len < out.len() (2) was checked before the store
+gdi32/mod.rs::State::take_unpinned_heap_retired::arith::i+=1 1 # i < retired_pixels.len() is the loop's condition
+gdi32/mod.rs::State::take_unpinned_heap_retired::index::self.retired_pixels[i] 1 # i < retired_pixels.len() is the loop's condition
+gdi32/mod.rs::State::take_unpinned_heap_retired::slice-api::.swap_remove(i) 1 # i < retired_pixels.len() is the loop's condition
+gdi32/mod.rs::State::take_unpinned_retired::arith::i+=1 1 # i < retired_pixels.len() is the loop's condition
+gdi32/mod.rs::State::take_unpinned_retired::index::self.retired_pixels[i] 1 # i < retired_pixels.len() is the loop's condition
+gdi32/mod.rs::State::take_unpinned_retired::slice-api::.swap_remove(i) 1 # i < retired_pixels.len() is the loop's condition
+gdi32/mod.rs::State::unpin_pixels::index::self.pinned_pixels[pos] 2 # pos is position()'s in the same list; swap_remove ends its use
+gdi32/mod.rs::State::unpin_pixels::slice-api::.swap_remove(pos) 1 # pos is position()'s in the same list; swap_remove ends its use
 gdi32/object.rs::Object::unwrap_brush::explicit::panic!() 1
 gil.rs::acquire_turn::unwrap::TURN.lock().unwrap() 1
 gil.rs::idle_turn::arith::IDLE_TURNS.fetch_add(1,Ordering::Relaxed)+1 1
 gil.rs::idle_turn::arith::OTHERS.load(Ordering::Relaxed)+1 1
-gil.rs::lock_audit::imp::assert_none_held::explicit::panic!("lock_audit:lock{n}(rank{r})heldacross{site};held={held:?}") 1
-gil.rs::lock_audit::imp::push_loader::explicit::panic!("lock_audit:rankinversionacquiring{name}(rank{LOADER})while\holding{n}(rank{r});held={held:?}") 1
+gil.rs::lock_audit::imp::assert_none_held::explicit::panic!("lock_audit:lock{n}(rank{r})heldacross{site};held={held:?}") 1 # debug and test builds only (mod imp): the lock-order check, a panic is its purpose
+gil.rs::lock_audit::imp::push_loader::explicit::panic!("lock_audit:rankinversionacquiring{name}(rank{LOADER})while\holding{n}(rank{r});held={held:?}") 1 # debug and test builds only (mod imp): the lock-order check, a panic is its purpose
 gil.rs::others_queued::unwrap::TURN.lock().unwrap() 1
 gil.rs::pass_turn::unwrap::TURN.lock().unwrap() 1
 gil.rs::release::unwrap::TURN.lock().unwrap() 1
@@ -1398,18 +1398,18 @@ kernel32/event.rs::ReleaseSemaphore::arith::s.count+=lReleaseCount 1
 kernel32/event.rs::ReleaseSemaphore::arith::s.countasu64+lReleaseCountasu64 1
 kernel32/event.rs::Timer::check::arith::(late+1)*self.period 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
 kernel32/event.rs::Timer::check::div::now.wrapping_sub(due)/self.period 1 # Win32 fill-ins for id Tech 4 (landed 2026-12-06): guest-argument arithmetic and spans as on Windows; the tier-1 ones are listed for the prey lane to harden
-kernel32/event.rs::WaitForMultipleObjects::slice::handles[..n] 2
-kernel32/event.rs::WaitForMultipleObjectsEx::slice::handles[..n] 2
-kernel32/event.rs::WaitNotify::wait::arith::((ms%1000)aslibc::c_long)*1_000_000 1
-kernel32/event.rs::WaitNotify::wait::arith::(ms/1000) 1
+kernel32/event.rs::WaitForMultipleObjects::slice::handles[..n] 2 # wait_count_ok refused a count of 0 or above 64, the array's length
+kernel32/event.rs::WaitForMultipleObjectsEx::slice::handles[..n] 2 # wait_count_ok refused a count of 0 or above 64, the array's length
+kernel32/event.rs::WaitNotify::wait::arith::((ms%1000)aslibc::c_long)*1_000_000 1 # ms is a u32: ms % 1000 below 1000, times 1,000,000 fits an i32
+kernel32/event.rs::WaitNotify::wait::arith::(ms/1000) 1 # ms is a u32: ms % 1000 below 1000, times 1,000,000 fits an i32
 kernel32/event.rs::add_ref::arith::*refs+=1 1
-kernel32/event.rs::close_deferred_with::arith::*refs-=1 1
+kernel32/event.rs::close_deferred_with::arith::*refs-=1 1 # a live object has refs >= 1: made with 1 or 2, and removed under the same lock when it reaches 0
 kernel32/event.rs::named::arith::*refs+=1 1
 kernel32/event.rs::thread_ended::arith::t.refs-=1 1
 kernel32/event.rs::try_claim::arith::m.count+=1 1
 kernel32/event.rs::try_claim::arith::sem.count-=1 1
-kernel32/event.rs::wait_handles_ex::slice::console_buf[..handles.len()] 1
-kernel32/event.rs::wait_handles_parallel::index::handles[0] 2
+kernel32/event.rs::wait_handles_ex::slice::console_buf[..handles.len()] 1 # handles.len() <= 64, the array's length, is the branch's condition
+kernel32/event.rs::wait_handles_parallel::index::handles[0] 2 # handles.len() == 1 is the branch's condition
 kernel32/extra.rs::GetComputerNameW::arith::name.len()asu32+1 2
 kernel32/extra.rs::GetLogicalDriveStringsA::arith::b'A'+i 1
 kernel32/extra.rs::GetLogicalDriveStringsA::arith::out.len()asu32+1 2
@@ -1457,7 +1457,7 @@ kernel32/file.rs::WriteFile::unwrap::ECHO.lock().unwrap() 1
 kernel32/file.rs::add_path_redirect::unwrap::PATH_REDIRECTS.lock().unwrap() 1
 kernel32/file.rs::drive_letter::index::b[0] 2
 kernel32/file.rs::drive_letter::index::b[1] 1
-kernel32/file.rs::fill::arith::*total+=n 1
+kernel32/file.rs::fill::arith::*total+=n 1 # read returns at most rest.len(): total stays within buf
 kernel32/file.rs::find_data::slice-api::.copy_from_slice(&name[..len]) 1
 kernel32/file.rs::find_data::slice::cFileName[..len] 1
 kernel32/file.rs::find_data::slice::name[..len] 1
@@ -1470,8 +1470,8 @@ kernel32/file.rs::find_entries::str-slice::pattern[3..] 1
 kernel32/file.rs::find_entries::str-slice::pattern[pos+1..] 1
 kernel32/file.rs::first_failure::unwrap::SEEN.lock().unwrap() 1
 kernel32/file.rs::missing::unwrap::MISSING.lock().unwrap() 1
-kernel32/file.rs::open_reserved::unwrap::ECHO.lock().unwrap() 1
-kernel32/file.rs::read_host::arith::total+=n 1
+kernel32/file.rs::open_reserved::unwrap::ECHO.lock().unwrap() 1 # no code that can panic runs under ECHO's lock (a push, retain or contains): never poisoned
+kernel32/file.rs::read_host::arith::total+=n 1 # read returns at most rest.len(): total stays within buf
 kernel32/file.rs::redirect::index::PATH_REDIRECTS.lock().unwrap()[i] 1
 kernel32/file.rs::wildcard_match::arith::n+=1 2
 kernel32/file.rs::wildcard_match::arith::p+=1 3
@@ -1486,7 +1486,7 @@ kernel32/nls.rs::WideCharToMultiByte::arith::lpWideCharStr.addr+2*i 1
 kernel32/nls.rs::cp1252_to_unicode::arith::(b-0x80) 1
 kernel32/nls.rs::cp1252_to_unicode::index::CP1252_HIGH[(b-0x80)asusize] 1
 kernel32/nls.rs::unicode_to_cp1252::arith::0x80+iasu8 1
-kernel32/process.rs::DuplicateHandle::arith::*refs+=1 2
+kernel32/process.rs::DuplicateHandle::arith::*refs+=1 2 # one per open duplicate, each an entry the program made: far below 2^32
 kernel32/process.rs::align_to_4::arith::(x+4-1) 1
 kernel32/process.rs::kernel32::init_process::arith::(command_line_16.as_ptr()asusize-origin) 1
 kernel32/process.rs::kernel32::init_process::arith::(command_line_8.as_ptr()asusize-origin) 1
@@ -1526,11 +1526,11 @@ kernel32/seh.rs::describe::arith::types+4 1
 kernel32/seh.rs::describe::unwrap::write!(s,"(C++{})",ctx.memory.read_str(td+8)).unwrap() 1 # fmt::Write to a String never returns Err, and the arguments' Display and Debug don't either
 kernel32/seh.rs::describe::unwrap::write!(s,":{:?}",msg.chars().take(200).collect::<String>()).unwrap() 1 # fmt::Write to a String never returns Err, and the arguments' Display and Debug don't either
 kernel32/seh.rs::describe::unwrap::write!(s,"exception{code:#010x}at{address:#x}").unwrap() 1 # fmt::Write to a String never returns Err, and the arguments' Display and Debug don't either
-kernel32/seh.rs::dispatch_nested::explicit::panic!("exceptionhandlerdisposition{verdict}for{}",describe(ctx,base)) 1
-kernel32/seh.rs::dispatch_nested::explicit::panic!("handlercontinuedanoncontinuable{}",describe(ctx,base)) 1
-kernel32/seh.rs::dispatch_nested::explicit::panic!("unhandled{what}") 1
+kernel32/seh.rs::dispatch_nested::explicit::panic!("exceptionhandlerdisposition{verdict}for{}",describe(ctx,base)) 1 # a disposition Windows answers with STATUS_INVALID_DISPOSITION, itself fatal; reported with the value instead
+kernel32/seh.rs::dispatch_nested::explicit::panic!("handlercontinuedanoncontinuable{}",describe(ctx,base)) 1 # Windows raises EXCEPTION_NONCONTINUABLE_EXCEPTION, itself fatal; reported with the exception instead
+kernel32/seh.rs::dispatch_nested::explicit::panic!("unhandled{what}") 1 # the program's exception went through all its handlers: Windows ends the process here
 kernel32/seh.rs::tests::exception_description::slice-api::.copy_from_slice(ty.as_bytes()) 1 # a unit test's own fixed addresses and string
-kernel32/seh.rs::veh64_after_handler::explicit::unreachable!("veh64_after_handlercalledwithoutfeaturex64") 1
+kernel32/seh.rs::veh64_after_handler::explicit::unreachable!("veh64_after_handlercalledwithoutfeaturex64") 1 # its reserved address is pushed only by the 64-bit dispatcher, which needs feature x64
 kernel32/seh.rs::write_context::arith::at+o 2
 kernel32/state.rs::init_state::unwrap::STATE.lock().unwrap() 1
 kernel32/state.rs::mappings::unwrap::MAPPINGS.lock().unwrap() 1
@@ -1639,9 +1639,9 @@ lib.rs::rsp::explicit::unreachable!() 1
 locked_state.rs::S::from::unwrap::lock.as_mut().unwrap() 1
 locked_state.rs::S::from::unwrap::lock.lock().unwrap() 1
 locked_state.rs::S::from_or_init::unwrap::lock.lock().unwrap() 1
-locked_state.rs::S::from_or_init_ranked::unwrap::lock.lock().unwrap() 1
-locked_state.rs::S::from_ranked::unwrap::lock.as_mut().unwrap() 1
-locked_state.rs::S::from_ranked::unwrap::lock.lock().unwrap() 1
+locked_state.rs::S::from_or_init_ranked::unwrap::lock.lock().unwrap() 1 # poisoned only after another thread's panic, which ends the program, as LockedState::from
+locked_state.rs::S::from_ranked::unwrap::lock.as_mut().unwrap() 1 # a state read before its DLL's init: a bug here, as LockedState::from
+locked_state.rs::S::from_ranked::unwrap::lock.lock().unwrap() 1 # poisoned only after another thread's panic, which ends the program, as LockedState::from
 memstat.rs::report::arith::(m.addrasusize+m.sizeasusize) 2
 memstat.rs::report::arith::(r.end-r.start) 1
 memstat.rs::report::arith::(size-free) 1
@@ -2454,8 +2454,8 @@ trace.rs::note_message::index::LAST_MESSAGES[2+3*n] 1
 trace.rs::note_message::index::LAST_MESSAGES[3+3*n] 1
 user32/input.rs::EventBuffer::take::slice-api::.drain(..count) 1
 user32/input.rs::GetKeyboardState::arith::lpKeyState+vkey 1
-user32/input.rs::GetKeyboardState::index::k[vkey] 1
-user32/input.rs::GetKeyboardState::index::keys[vkeyasusize] 1
+user32/input.rs::GetKeyboardState::index::k[vkey] 1 # vkey < 256, the array's length
+user32/input.rs::GetKeyboardState::index::keys[vkeyasusize] 1 # vkey < 256, the array's length
 user32/input.rs::Input::key_down::index::self.keys[vkeyasusize] 1
 user32/input.rs::Input::key_state::index::self.keys[vkeyasusize] 1
 user32/input.rs::Input::move_to::arith::self.mouse.dx+=dx 1
@@ -2470,8 +2470,8 @@ user32/input.rs::Input::set_buttons::index::self.mouse.buttons[index] 2
 user32/input.rs::Input::set_buttons::index::self.mouse.pressed[index] 1
 user32/input.rs::Input::set_key::index::self.async_pressed[vkeyasusize] 1
 user32/input.rs::Input::set_key::index::self.keys[vkeyasusize] 1
-user32/input.rs::Mouse::at_in::arith::(hasi32-1) 1
-user32/input.rs::Mouse::at_in::arith::(wasi32-1) 1
+user32/input.rs::Mouse::at_in::arith::(hasi32-1) 1 # a window's size in pixels: w and h far below 2^31
+user32/input.rs::Mouse::at_in::arith::(wasi32-1) 1 # a window's size in pixels: w and h far below 2^31
 user32/input.rs::Mouse::buttons_first::index::seen[i] 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
 user32/input.rs::Mouse::buttons_first::index::self.pressed[i] 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
 user32/input.rs::Mouse::take_state::index::self.buttons[i] 1
@@ -2482,41 +2482,33 @@ user32/input.rs::vkey_scancode::arith::first+iasu8 1
 user32/input.rs::vkey_to_char::arith::(vkey-b'0') 1
 user32/input.rs::vkey_to_char::arith::b'0'+(vkey-0x60) 1
 user32/input.rs::vkey_to_char::index::b")!@#$%^&*("[(vkey-b'0')asusize] 1
-user32/message.rs::State::cursor_to::arith::(4*w.max(h)asi32) 2
-user32/message.rs::State::cursor_to::arith::(dx.abs().max(dy.abs())+*STEP-1)/*STEP 1
-user32/message.rs::State::cursor_to::arith::(hasi32-1) 1
-user32/message.rs::State::cursor_to::arith::(wasi32-1) 1
-user32/message.rs::State::cursor_to::arith::x-fx 1
-user32/message.rs::State::cursor_to::arith::x0+far 1
-user32/message.rs::State::cursor_to::arith::x0-far 1
-user32/message.rs::State::cursor_to::arith::x0-x 1
-user32/message.rs::State::cursor_to::arith::y-fy 1
-user32/message.rs::State::cursor_to::arith::y0+far 1
-user32/message.rs::State::cursor_to::arith::y0-far 1
-user32/message.rs::State::cursor_to::arith::y0-y 1
-user32/message.rs::State::cursor_to::div::dx*i/n 1
-user32/message.rs::State::cursor_to::div::dy*i/n 1
-user32/message.rs::State::cursor_to::div::sx+dx*i/n 1
-user32/message.rs::State::cursor_to::div::sy+dy*i/n 1
-user32/message.rs::State::msg_from_message::explicit::unreachable!("convertedinenqueue_message") 1
-user32/message.rs::State::msg_from_message::explicit::unreachable!() 1
+user32/message.rs::State::cursor_to::arith::(4*w.max(h)asi32) 2 # a window's size in pixels: far below 2^29
+user32/message.rs::State::cursor_to::arith::(dx.abs().max(dy.abs())+*STEP-1)/*STEP 1 # STEP > 0 is filtered when it is read; distances within the window
+user32/message.rs::State::cursor_to::arith::(hasi32-1) 1 # a window's size in pixels: w and h far below 2^31
+user32/message.rs::State::cursor_to::arith::(wasi32-1) 1 # a window's size in pixels: w and h far below 2^31
+user32/message.rs::State::cursor_to::arith::x-fx 1 # both points lie within the window
+user32/message.rs::State::cursor_to::arith::y-fy 1 # both points lie within the window
+user32/message.rs::State::cursor_to::div::dx*i/n 1 # n >= 1 inside 1..=n; dx * i is a distance in window pixels squared, below 2^31
+user32/message.rs::State::cursor_to::div::dy*i/n 1 # n >= 1 inside 1..=n; dx * i is a distance in window pixels squared, below 2^31
+user32/message.rs::State::msg_from_message::explicit::unreachable!("convertedinenqueue_message") 1 # enqueue_key_inner returned for these or changed them to MouseMove before the call
+user32/message.rs::State::msg_from_message::explicit::unreachable!() 1 # enqueue_key_inner returned for a Paint before the call
 user32/message.rs::add_pump_hook::unwrap::PUMP_HOOKS.lock().unwrap() 1
 user32/message.rs::dinput_reads::arith::left-=dinput_gain(v,k) 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
 user32/message.rs::dinput_reads::arith::v+1 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
 user32/message.rs::dinput_reads::arith::v+=1 1 # cursor warp and tap ordering (Halo, landed 2026-12-06): i32 arithmetic on screen-sized cursor values
-user32/message.rs::message_stamp_in::arith::(ns/1_000_000) 1
-user32/message.rs::peek_message::index::st.message_queue.messages[i] 1
-user32/message.rs::peek_message::unwrap::st.message_queue.messages.remove(i).unwrap() 1
+user32/message.rs::message_stamp_in::arith::(ns/1_000_000) 1 # division by a constant
+user32/message.rs::peek_message::index::st.message_queue.messages[i] 1 # i is position()'s in the same queue, under the same lock
+user32/message.rs::peek_message::unwrap::st.message_queue.messages.remove(i).unwrap() 1 # i is position()'s in the same queue, under the same lock
 user32/message.rs::run_pump_hooks::index::PUMP_HOOKS.lock().unwrap()[i] 1
 user32/message.rs::take_view_scroll::unwrap::VIEW_SCROLL.lock().unwrap() 1
 user32/misc.rs::KillTimer::unwrap::TIMERS.lock().unwrap() 1
 user32/misc.rs::SetTimer::unwrap::(1..).find(|i|!timers.iter().any(|t|t.hwnd==0&&t.id==*i)).unwrap() 1
 user32/misc.rs::SetTimer::unwrap::TIMERS.lock().unwrap() 1
-user32/misc.rs::now_ms::arith::(ns/1_000_000) 1
-user32/rawinput.rs::GetRawInputBuffer::arith::(i+1)*4 1
-user32/rawinput.rs::GetRawInputBuffer::arith::i*4 1
-user32/rawinput.rs::GetRawInputBuffer::slice-api::.copy_from_slice(&w.to_le_bytes()) 1
-user32/rawinput.rs::GetRawInputBuffer::slice::hdr_bytes[i*4..(i+1)*4] 1
+user32/misc.rs::now_ms::arith::(ns/1_000_000) 1 # division by a constant
+user32/rawinput.rs::GetRawInputBuffer::arith::(i+1)*4 1 # i < 4: four u32 into hdr_bytes' 16 bytes
+user32/rawinput.rs::GetRawInputBuffer::arith::i*4 1 # i < 4: four u32 into hdr_bytes' 16 bytes
+user32/rawinput.rs::GetRawInputBuffer::slice-api::.copy_from_slice(&w.to_le_bytes()) 1 # i < 4: four u32 into hdr_bytes' 16 bytes
+user32/rawinput.rs::GetRawInputBuffer::slice::hdr_bytes[i*4..(i+1)*4] 1 # i < 4: four u32 into hdr_bytes' 16 bytes
 user32/rect.rs::OffsetRect::arith::rect.bottom+=dy 1
 user32/rect.rs::OffsetRect::arith::rect.left+=dx 1
 user32/rect.rs::OffsetRect::arith::rect.right+=dx 1

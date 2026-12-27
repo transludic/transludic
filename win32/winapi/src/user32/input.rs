@@ -1205,6 +1205,7 @@ pub fn MapVirtualKeyA(_ctx: &mut Context, uCode: u32, uMapType: u32) -> u32 {
 }
 
 /// MapVirtualKeyExA: MapVirtualKeyA, for the one (US) layout there is.
+// Wine: dlls/user32/input.c MapVirtualKeyExA
 #[win32_derive::dllexport(nolock)]
 pub fn MapVirtualKeyExA(ctx: &mut Context, uCode: u32, uMapType: u32, _dwhkl: u32) -> u32 {
     MapVirtualKeyA(ctx, uCode, uMapType)
@@ -1560,6 +1561,7 @@ pub fn ToUnicode(
 }
 
 /// ToAsciiEx: ToAscii, for the one (US) layout there is.
+// Wine: dlls/user32/input.c ToAsciiEx
 #[win32_derive::dllexport(nolock)]
 pub fn ToAsciiEx(
     ctx: &mut Context,
@@ -1674,6 +1676,7 @@ pub fn SetKeyboardState(ctx: &mut Context, lpKeyState: u32) -> bool {
     true
 }
 
+// Wine: dlls/user32/input.c MapVirtualKeyW
 #[win32_derive::dllexport(nolock)]
 pub fn MapVirtualKeyW(ctx: &mut Context, uCode: u32, uMapType: u32) -> u32 {
     MapVirtualKeyA(ctx, uCode, uMapType)

@@ -24,6 +24,7 @@ impl State {
     }
 }
 
+// Wine: dlls/gdi32/dc.c BitBlt
 #[win32_derive::dllexport(nolock)]
 pub fn BitBlt(
     ctx: &mut Context,

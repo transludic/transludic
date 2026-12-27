@@ -759,6 +759,7 @@ fn teb_of(ctx: &Context, fs: u32) -> Option<u32> {
     (peb != 0).then_some(peb)
 }
 
+// Wine: include/winbase.h GetProcessHeap (the PEB's ProcessHeap)
 #[win32_derive::dllexport(nolock)]
 pub fn GetProcessHeap(_ctx: &mut Context) -> HANDLE {
     lock().process_heap.addr

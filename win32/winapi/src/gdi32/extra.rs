@@ -22,6 +22,7 @@ use crate::{
     kernel32,
 };
 
+// Wine: dlls/gdi32/objects.c CreateSolidBrush
 #[win32_derive::dllexport(nolock)]
 pub fn CreateSolidBrush(_ctx: &mut Context, color: COLORREF) -> HGDIOBJ {
     gdi32::lock().objects.add(Object::Brush(Brush(color)))

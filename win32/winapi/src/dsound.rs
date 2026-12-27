@@ -2014,12 +2014,14 @@ fn no_interface(ctx: &mut Context, iface: &str, riid: u32, ppv: u32) -> u32 {
     E_NOINTERFACE
 }
 
+// Wine: dlls/dsound/dsound.c DirectSoundCreate
 #[win32_derive::dllexport(nolock)]
 pub fn ordinal1(ctx: &mut Context, lpGuid: u32, ppDS: u32, pUnkOuter: u32) -> u32 {
     DirectSoundCreate(ctx, lpGuid, ppDS, pUnkOuter)
 }
 
 /// DirectSoundCreate8 (dsound.dll exports it by ordinal 11 as well as by name).
+// Wine: dlls/dsound/dsound.c DirectSoundCreate8
 #[win32_derive::dllexport(nolock)]
 pub fn ordinal11(ctx: &mut Context, lpGuid: u32, ppDS8: u32, pUnkOuter: u32) -> u32 {
     DirectSoundCreate8(ctx, lpGuid, ppDS8, pUnkOuter)
@@ -2097,6 +2099,7 @@ pub fn DirectSoundFullDuplexCreate(
 /// DSDEVID_Default* aliases, or the given GUID itself. There is one playback and one capture
 /// device; their GUIDs are made up (Wine's DSDEVID_WinePlayback/Capture style), and
 /// DirectSoundCreate(8) ignores the GUID anyway.
+// Wine: dlls/dsound/dsound_main.c GetDeviceID
 #[win32_derive::dllexport(nolock)]
 pub fn ordinal9(ctx: &mut Context, pGuidSrc: u32, pGuidDest: u32) -> u32 {
     const DSERR_INVALIDPARAM: u32 = 0x80070057;
@@ -2137,6 +2140,7 @@ pub fn ordinal9(ctx: &mut Context, pGuidSrc: u32, pGuidDest: u32) -> u32 {
 }
 
 /// DirectSoundEnumerateA by ordinal (2).
+// Wine: dlls/dsound/dsound_main.c DirectSoundEnumerateA
 #[win32_derive::dllexport(nolock)]
 pub fn ordinal2(ctx: &mut Context, lpCallback: u32, lpContext: u32) -> u32 {
     DirectSoundEnumerateA(ctx, lpCallback, lpContext)
@@ -2983,6 +2987,7 @@ pub mod IDirectSoundBuffer {
         }
     }
 
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_AddRef
     #[win32_derive::dllexport(nolock)]
     pub fn AddRef(_ctx: &mut Context, this: u32) -> u32 {
         let mut state = lock();

@@ -283,6 +283,7 @@ pub(super) fn kill_window_timers(hwnd: u32) {
         .retain(|t| t.hwnd != hwnd);
 }
 
+// Wine: dlls/win32u/message.c NtUserKillTimer
 #[win32_derive::dllexport(nolock)]
 pub fn KillTimer(_ctx: &mut Context, hWnd: HWND, uIDEvent: u32) -> bool {
     let mut timers = TIMERS.lock().unwrap();

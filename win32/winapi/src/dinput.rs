@@ -922,6 +922,7 @@ pub mod IDirectInputDevice {
         1
     }
 
+    // Wine: dlls/dinput/device.c dinput_device_Release
     #[win32_derive::dllexport]
     pub fn Release(_ctx: &mut Context, this: u32) -> u32 {
         let mut st = lock();
@@ -988,6 +989,7 @@ pub mod IDirectInputDevice {
         DI_OK
     }
 
+    // Wine: dlls/dinput/device.c dinput_device_GetProperty
     #[win32_derive::dllexport]
     pub fn GetProperty(ctx: &mut Context, this: u32, rguidProp: u32, pdiph: u32) -> u32 {
         if rguidProp == DIPROP_KEYNAME || rguidProp == DIPROP_SCANCODE {

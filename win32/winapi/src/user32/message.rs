@@ -940,7 +940,8 @@ impl State {
                 // where user32's cursor then is too, and the next read moves both to (x, y).
                 let far = (4 * w.max(h) as i32).min(8000);
                 let (x0, y0) = (self.input.mouse.x, self.input.mouse.y);
-                self.input.move_to(x0 - far, y0 - far);
+                self.input
+                    .move_to(x0.saturating_sub(far), y0.saturating_sub(far));
                 self.input.mouse.segment();
                 self.input.mouse.x = 0;
                 self.input.mouse.y = 0;
@@ -997,6 +998,7 @@ impl State {
                 .filter(|&s| s > 0)
                 .unwrap_or(1)
         });
+        // (Saturating: SetCursorPos takes any i32.)
         let (x0, y0) = (self.input.mouse.x, self.input.mouse.y);
         let mut path = Vec::new();
         let (fx, fy) = match self.input.mouse.own_cursor {
@@ -1005,8 +1007,8 @@ impl State {
                 // Far enough to cross the screen even if the program's cursor moved in
                 // finer units than pixels; within lParam's 16 bits.
                 let far = (4 * w.max(h) as i32).min(8000);
-                path.push((x0 + far, y0 + far));
-                path.push((x0 - x, y0 - y));
+                path.push((x0.saturating_add(far), y0.saturating_add(far)));
+                path.push((x0.saturating_sub(x), y0.saturating_sub(y)));
                 (0, 0)
             }
         };
@@ -1014,7 +1016,7 @@ impl State {
         let (dx, dy) = (x - fx, y - fy);
         let n = (dx.abs().max(dy.abs()) + *STEP - 1) / *STEP;
         for i in 1..=n {
-            path.push((sx + dx * i / n, sy + dy * i / n));
+            path.push((sx.saturating_add(dx * i / n), sy.saturating_add(dy * i / n)));
         }
         if *LOG_MESSAGES {
             log::info!(

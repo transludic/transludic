@@ -1612,6 +1612,7 @@ pub enum COLOR {
     BTNHIGHLIGHT = 20,
 }
 
+// Wine: dlls/user32/class.c RegisterClassA
 #[win32_derive::dllexport(nolock)]
 pub fn RegisterClassA(ctx: &mut Context, lpWndClass: Ptr<WNDCLASS>) -> u16 {
     if super::wnd::class_windows() {
@@ -1913,6 +1914,7 @@ pub fn desktop_rect() -> RECT {
     RECT::from_size(w, h)
 }
 
+// Wine: dlls/user32/win.c GetDesktopWindow
 #[win32_derive::dllexport(nolock)]
 pub fn GetDesktopWindow(_ctx: &mut Context) -> HWND {
     HWND::from_raw(DESKTOP_HWND)

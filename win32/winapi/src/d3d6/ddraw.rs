@@ -1651,6 +1651,7 @@ pub mod IDirectDrawSurface4 {
     }
 
     /// HRESULT (void *ctx; LPDDENUMSURFACESCALLBACK2 cb)
+    // Wine: dlls/ddraw/surface.c ddraw_surface4_EnumAttachedSurfaces
     #[win32_derive::dllexport]
     pub fn EnumAttachedSurfaces(ctx: &mut Context, this: u32, context: u32, cb: u32) -> u32 {
         note("IDirectDrawSurface4::EnumAttachedSurfaces");

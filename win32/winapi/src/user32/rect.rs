@@ -3,6 +3,7 @@ use runtime::Context;
 
 use crate::{POINT, Ptr, RECT};
 
+// Wine: dlls/user32/uitools.c OffsetRect
 #[win32_derive::dllexport(nolock)]
 pub fn OffsetRect(ctx: &mut Context, lprc: Ptr<RECT>, dx: i32, dy: i32) -> bool {
     let Some(mut rect) = lprc.read(&ctx.memory) else {
@@ -57,6 +58,7 @@ pub fn SetRect(
     true
 }
 
+// Wine: dlls/user32/uitools.c IntersectRect
 #[win32_derive::dllexport(nolock)]
 pub fn IntersectRect(
     ctx: &mut Context,

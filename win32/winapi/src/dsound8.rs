@@ -263,6 +263,7 @@ pub mod IDirectSound8 {
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
+    // Wine: dlls/dsound/dsound.c IDirectSound8Impl_QueryInterface
     #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirectSound8::QueryInterface");
@@ -270,6 +271,7 @@ pub mod IDirectSound8 {
     }
 
     /// ULONG ()
+    // Wine: dlls/dsound/dsound.c IDirectSound8Impl_AddRef
     #[win32_derive::dllexport(nolock)]
     pub fn AddRef(ctx: &mut Context, this: u32) -> u32 {
         note("IDirectSound8::AddRef");
@@ -277,6 +279,7 @@ pub mod IDirectSound8 {
     }
 
     /// ULONG ()
+    // Wine: dlls/dsound/dsound.c IDirectSound8Impl_Release
     #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirectSound8::Release");
@@ -284,6 +287,7 @@ pub mod IDirectSound8 {
     }
 
     /// HRESULT (LPCDSBUFFERDESC lpcDSBufferDesc; LPLPDIRECTSOUNDBUFFER lplpDirectSoundBuffer; IUnknown *pUnkOuter)
+    // Wine: dlls/dsound/dsound.c IDirectSound8Impl_CreateSoundBuffer
     #[win32_derive::dllexport(nolock)]
     pub fn CreateSoundBuffer(
         ctx: &mut Context,
@@ -308,6 +312,7 @@ pub mod IDirectSound8 {
     }
 
     /// HRESULT (LPDSCAPS lpDSCaps)
+    // Wine: dlls/dsound/dsound.c IDirectSound8Impl_GetCaps
     #[win32_derive::dllexport(nolock)]
     pub fn GetCaps(ctx: &mut Context, this: u32, lpDSCaps: u32) -> u32 {
         note("IDirectSound8::GetCaps");
@@ -315,6 +320,7 @@ pub mod IDirectSound8 {
     }
 
     /// HRESULT (LPDIRECTSOUNDBUFFER lpDsbOriginal; LPLPDIRECTSOUNDBUFFER lplpDsbDuplicate)
+    // Wine: dlls/dsound/dsound.c IDirectSound8Impl_DuplicateSoundBuffer
     #[win32_derive::dllexport(nolock)]
     pub fn DuplicateSoundBuffer(
         ctx: &mut Context,
@@ -333,6 +339,7 @@ pub mod IDirectSound8 {
     }
 
     /// HRESULT (HWND hwnd; DWORD dwLevel)
+    // Wine: dlls/dsound/dsound.c IDirectSound8Impl_SetCooperativeLevel
     #[win32_derive::dllexport(nolock)]
     pub fn SetCooperativeLevel(ctx: &mut Context, this: u32, hwnd: u32, dwLevel: u32) -> u32 {
         note("IDirectSound8::SetCooperativeLevel");
@@ -340,6 +347,7 @@ pub mod IDirectSound8 {
     }
 
     /// HRESULT ()
+    // Wine: dlls/dsound/dsound.c IDirectSound8Impl_Compact
     #[win32_derive::dllexport(nolock)]
     pub fn Compact(ctx: &mut Context, this: u32) -> u32 {
         note("IDirectSound8::Compact");
@@ -347,6 +355,7 @@ pub mod IDirectSound8 {
     }
 
     /// HRESULT (LPDWORD lpdwSpeakerConfig)
+    // Wine: dlls/dsound/dsound.c IDirectSound8Impl_GetSpeakerConfig
     #[win32_derive::dllexport(nolock)]
     pub fn GetSpeakerConfig(ctx: &mut Context, this: u32, lpdwSpeakerConfig: u32) -> u32 {
         note("IDirectSound8::GetSpeakerConfig");
@@ -354,6 +363,7 @@ pub mod IDirectSound8 {
     }
 
     /// HRESULT (DWORD dwSpeakerConfig)
+    // Wine: dlls/dsound/dsound.c IDirectSound8Impl_SetSpeakerConfig
     #[win32_derive::dllexport(nolock)]
     pub fn SetSpeakerConfig(ctx: &mut Context, this: u32, dwSpeakerConfig: u32) -> u32 {
         note("IDirectSound8::SetSpeakerConfig");
@@ -361,6 +371,7 @@ pub mod IDirectSound8 {
     }
 
     /// HRESULT (LPCGUID lpcGuid)
+    // Wine: dlls/dsound/dsound.c IDirectSound8Impl_Initialize
     #[win32_derive::dllexport(nolock)]
     pub fn Initialize(ctx: &mut Context, this: u32, lpcGuid: u32) -> u32 {
         note("IDirectSound8::Initialize");
@@ -423,6 +434,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (REFIID riid; void** ppvObject)
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_QueryInterface
     #[win32_derive::dllexport(nolock)]
     pub fn QueryInterface(ctx: &mut Context, this: u32, riid: u32, ppvObject: u32) -> u32 {
         note("IDirectSoundBuffer8::QueryInterface");
@@ -430,6 +442,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// ULONG ()
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_AddRef
     #[win32_derive::dllexport(nolock)]
     pub fn AddRef(ctx: &mut Context, this: u32) -> u32 {
         note("IDirectSoundBuffer8::AddRef");
@@ -437,6 +450,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// ULONG ()
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Release
     #[win32_derive::dllexport(nolock)]
     pub fn Release(ctx: &mut Context, this: u32) -> u32 {
         note("IDirectSoundBuffer8::Release");
@@ -444,6 +458,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (LPDSBCAPS lpDSBufferCaps)
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetCaps
     #[win32_derive::dllexport(nolock)]
     pub fn GetCaps(ctx: &mut Context, this: u32, lpDSBufferCaps: u32) -> u32 {
         note("IDirectSoundBuffer8::GetCaps");
@@ -451,6 +466,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (LPDWORD lpdwCurrentPlayCursor; LPDWORD lpdwCurrentWriteCursor)
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetCurrentPosition
     #[win32_derive::dllexport(nolock)]
     pub fn GetCurrentPosition(
         ctx: &mut Context,
@@ -468,6 +484,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (LPWAVEFORMATEX lpwfxFormat; DWORD dwSizeAllocated; LPDWORD lpdwSizeWritten)
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetFormat
     #[win32_derive::dllexport(nolock)]
     pub fn GetFormat(
         ctx: &mut Context,
@@ -487,6 +504,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (LPLONG lplVolume)
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetVolume
     #[win32_derive::dllexport(nolock)]
     pub fn GetVolume(ctx: &mut Context, this: u32, lplVolume: u32) -> u32 {
         note("IDirectSoundBuffer8::GetVolume");
@@ -494,6 +512,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (LPLONG lplpan)
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetPan
     #[win32_derive::dllexport(nolock)]
     pub fn GetPan(ctx: &mut Context, this: u32, lplpan: u32) -> u32 {
         note("IDirectSoundBuffer8::GetPan");
@@ -501,6 +520,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (LPDWORD lpdwFrequency)
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetFrequency
     #[win32_derive::dllexport(nolock)]
     pub fn GetFrequency(ctx: &mut Context, this: u32, lpdwFrequency: u32) -> u32 {
         note("IDirectSoundBuffer8::GetFrequency");
@@ -508,6 +528,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (LPDWORD lpdwStatus)
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_GetStatus
     #[win32_derive::dllexport(nolock)]
     pub fn GetStatus(ctx: &mut Context, this: u32, lpdwStatus: u32) -> u32 {
         note("IDirectSoundBuffer8::GetStatus");
@@ -515,6 +536,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (LPDIRECTSOUND lpDirectSound; LPCDSBUFFERDESC lpcDSBufferDesc)
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Initialize
     #[win32_derive::dllexport(nolock)]
     pub fn Initialize(
         ctx: &mut Context,
@@ -527,6 +549,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (DWORD dwOffset; DWORD dwBytes; LPVOID *ppvAudioPtr1; LPDWORD pdwAudioBytes1; LPVOID *ppvAudioPtr2; LPDWORD pdwAudioBytes2; DWORD dwFlags)
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Lock
     #[win32_derive::dllexport(nolock)]
     pub fn Lock(
         ctx: &mut Context,
@@ -554,6 +577,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (DWORD dwReserved1; DWORD dwReserved2; DWORD dwFlags)
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Play
     #[win32_derive::dllexport(nolock)]
     pub fn Play(
         ctx: &mut Context,
@@ -567,6 +591,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (DWORD dwNewPosition)
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_SetCurrentPosition
     #[win32_derive::dllexport(nolock)]
     pub fn SetCurrentPosition(ctx: &mut Context, this: u32, dwNewPosition: u32) -> u32 {
         note("IDirectSoundBuffer8::SetCurrentPosition");
@@ -574,6 +599,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (LPCWAVEFORMATEX lpcfxFormat)
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_SetFormat
     #[win32_derive::dllexport(nolock)]
     pub fn SetFormat(ctx: &mut Context, this: u32, lpcfxFormat: u32) -> u32 {
         note("IDirectSoundBuffer8::SetFormat");
@@ -581,6 +607,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (LONG lVolume)
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_SetVolume
     #[win32_derive::dllexport(nolock)]
     pub fn SetVolume(ctx: &mut Context, this: u32, lVolume: u32) -> u32 {
         note("IDirectSoundBuffer8::SetVolume");
@@ -588,6 +615,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (LONG lPan)
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_SetPan
     #[win32_derive::dllexport(nolock)]
     pub fn SetPan(ctx: &mut Context, this: u32, lPan: u32) -> u32 {
         note("IDirectSoundBuffer8::SetPan");
@@ -595,6 +623,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (DWORD dwFrequency)
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_SetFrequency
     #[win32_derive::dllexport(nolock)]
     pub fn SetFrequency(ctx: &mut Context, this: u32, dwFrequency: u32) -> u32 {
         note("IDirectSoundBuffer8::SetFrequency");
@@ -602,6 +631,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT ()
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Stop
     #[win32_derive::dllexport(nolock)]
     pub fn Stop(ctx: &mut Context, this: u32) -> u32 {
         note("IDirectSoundBuffer8::Stop");
@@ -609,6 +639,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT (LPVOID pvAudioPtr1; DWORD dwAudioBytes1; LPVOID pvAudioPtr2; DWORD dwAudioPtr2)
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Unlock
     #[win32_derive::dllexport(nolock)]
     pub fn Unlock(
         ctx: &mut Context,
@@ -630,6 +661,7 @@ pub mod IDirectSoundBuffer8 {
     }
 
     /// HRESULT ()
+    // Wine: dlls/dsound/buffer.c IDirectSoundBufferImpl_Restore
     #[win32_derive::dllexport(nolock)]
     pub fn Restore(ctx: &mut Context, this: u32) -> u32 {
         note("IDirectSoundBuffer8::Restore");

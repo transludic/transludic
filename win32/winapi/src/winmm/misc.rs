@@ -47,6 +47,7 @@ fn stops(sound: u32, flags: u32) -> bool {
 // set CD music volume; Wine's answers when it finds no device (each cited below).
 const MMSYSERR_BADDEVICEID: u32 = 2;
 
+// Wine: dlls/winmm/winmm.c auxGetNumDevs
 #[win32_derive::dllexport(nolock)]
 pub fn auxGetNumDevs(_ctx: &mut Context) -> u32 {
     0

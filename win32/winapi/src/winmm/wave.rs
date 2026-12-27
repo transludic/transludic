@@ -74,6 +74,7 @@ fn open_device(hwo: u32) -> bool {
     hwo == HWO && state().wave.is_some()
 }
 
+// Wine: dlls/winmm/waveform.c waveOutGetNumDevs
 #[win32_derive::dllexport(nolock)]
 pub fn waveOutGetNumDevs(_ctx: &mut Context) -> u32 {
     1

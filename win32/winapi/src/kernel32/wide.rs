@@ -1340,12 +1340,14 @@ fn write_system_time(ctx: &mut Context, p: Ptr<u16>, local: bool) {
 }
 
 // Lock-free in parallel mode (nolock, issue 2011): host wall clock written to caller buffer.
+// Wine: dlls/kernelbase/file.c GetLocalTime
 #[win32_derive::dllexport(nolock)]
 pub fn GetLocalTime(ctx: &mut Context, lpSystemTime: Ptr<u16>) {
     write_system_time(ctx, lpSystemTime, true);
 }
 
 // Lock-free in parallel mode (nolock, issue 2011): host wall clock written to caller buffer.
+// Wine: dlls/kernelbase/file.c GetSystemTime
 #[win32_derive::dllexport(nolock)]
 pub fn GetSystemTime(ctx: &mut Context, lpSystemTime: Ptr<u16>) {
     write_system_time(ctx, lpSystemTime, false);
