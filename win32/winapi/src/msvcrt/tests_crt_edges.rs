@@ -6,7 +6,7 @@
 use super::printf::*;
 use super::scanf::*;
 use super::string::*;
-use crate::test_util::{STACK, context, in_own_process};
+use crate::test_util::{STACK, context_with, in_own_process};
 use runtime::Context;
 
 /// The recording, without its two header lines.
@@ -185,13 +185,21 @@ fn run(ctx: &mut Context, long: bool) -> String {
     out
 }
 
+/// A process with a heap, for strerror's buffer.
+fn process() -> Context {
+    let ctx = context_with(0x10_0000);
+    crate::kernel32::init_state(0x40_0000, 0..0);
+    crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x2_0000, 0x4_0000);
+    ctx
+}
+
 // In their own processes: strerror's buffer is per thread id, across contexts.
 #[test]
 fn a_32_bit_caller_gets_the_recorded_lines() {
     in_own_process(
         concat!(module_path!(), "::a_32_bit_caller_gets_the_recorded_lines"),
         || {
-            let mut ctx = context();
+            let mut ctx = process();
             assert_eq!(run(&mut ctx, false), RECORDED);
         },
     );
@@ -203,7 +211,7 @@ fn a_64_bit_caller_gets_the_recorded_lines() {
     in_own_process(
         concat!(module_path!(), "::a_64_bit_caller_gets_the_recorded_lines"),
         || {
-            let mut ctx = context();
+            let mut ctx = process();
             let recorded: String = RECORDED
                 .split_inclusive('\n')
                 .filter(|l| !l.starts_with("%.4p"))
