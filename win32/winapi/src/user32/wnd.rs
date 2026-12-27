@@ -3190,7 +3190,7 @@ fn send_message_timeout_kind(
             }
         }
         if result != 0 {
-            ctx.memory.write::<u32>(result, 1);
+            crate::guest::write_bytes(&mut ctx.memory, result, &1u32.to_le_bytes());
         }
         return 1;
     }

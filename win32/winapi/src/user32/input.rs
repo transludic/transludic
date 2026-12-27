@@ -300,6 +300,7 @@ impl Mouse {
         self.host_ahead = (0, 0);
         self.have_position = true;
         self.own_cursor = None;
+        self.path_end = None;
     }
 
     /// Keep the cursor inside the clip rect (ClipCursor), with no relative motion: what it held

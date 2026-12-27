@@ -141,6 +141,8 @@ mod tests_clip_hold;
 #[cfg(all(test, feature = "x64"))]
 mod tests_clip_hold_x64;
 #[cfg(test)]
+mod tests_clip_path;
+#[cfg(test)]
 mod tests_clip_release;
 #[cfg(test)]
 mod tests_create_builtin_class;
