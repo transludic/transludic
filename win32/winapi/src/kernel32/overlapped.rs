@@ -27,7 +27,8 @@ impl Overlapped {
 
     /// The field `n` bytes past Internal and InternalHigh.
     fn after_internal(self, n: u32) -> u32 {
-        self.addr.wrapping_add(2 * self.ptr + n)
+        self.addr
+            .wrapping_add(self.ptr.wrapping_mul(2).wrapping_add(n))
     }
 
     /// Internal's low 32 bits: the NTSTATUS.

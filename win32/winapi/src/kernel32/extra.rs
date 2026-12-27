@@ -228,7 +228,7 @@ pub fn GetSystemDefaultUILanguage(ctx: &mut Context) -> u16 {
     GetSystemDefaultLangID(ctx)
 }
 
-// Wine: dlls/kernel32/tests/locale.c GetUserDefaultUILanguage
+// Wine: dlls/kernel32/kernel32.spec GetUserDefaultUILanguage
 #[win32_derive::dllexport]
 pub fn GetUserDefaultUILanguage(ctx: &mut Context) -> u16 {
     GetUserDefaultLangID(ctx)

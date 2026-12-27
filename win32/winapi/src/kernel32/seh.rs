@@ -541,7 +541,7 @@ pub fn RaiseException_win64(ctx: &mut Context) -> Cont {
         Some(name) => log::info!("RaiseException: a thread is named {name:?}"),
         None => log::info!("RaiseException: a thread name exception without a readable name"),
     }
-    ctx.cpu64.regs.rsp += 8;
+    ctx.cpu64.regs.rsp = ctx.cpu64.regs.rsp.wrapping_add(8);
     ctx.indirect32(ret as u32)
 }
 

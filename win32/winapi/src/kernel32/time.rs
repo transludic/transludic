@@ -152,13 +152,14 @@ impl TimeZone {
     fn read(ctx: &Context, at: u32) -> Option<Self> {
         let info = crate::guest::bytes(&ctx.memory, at, 172)?;
         let long = |at: usize| {
-            let b = info.get(at..at + 4).and_then(|b| b.try_into().ok());
+            let b = info.get(at..).and_then(|b| b.first_chunk::<4>().copied());
             i64::from(i32::from_le_bytes(b.unwrap_or_default()))
         };
         let date = |at: usize| {
             std::array::from_fn(|i| {
-                let b = info.get(at + 2 * i..at + 2 * i + 2);
-                u16::from_le_bytes(b.and_then(|b| b.try_into().ok()).unwrap_or_default())
+                let from = at.saturating_add(i.saturating_mul(2));
+                let b = info.get(from..).and_then(|b| b.first_chunk::<2>().copied());
+                u16::from_le_bytes(b.unwrap_or_default())
             })
         };
         Some(TimeZone {
@@ -177,14 +178,16 @@ impl TimeZone {
         if self.standard_date[1] == 0 || self.daylight_date[1] == 0 {
             return Some(self.bias);
         }
-        let standard = self.bias + self.standard_bias;
-        let daylight = self.bias + self.daylight_bias;
+        let standard = self.bias.saturating_add(self.standard_bias);
+        let daylight = self.bias.saturating_add(self.daylight_bias);
         // The changes are those of the year of the local standard time.
-        let local = utc.saturating_sub(standard * FT_MINUTE);
-        let (year, ..) = civil_from_days(local.div_euclid(FT_DAY) - DAYS_1601_TO_1970);
+        let after = |t: i64, bias: i64| t.saturating_add(bias.saturating_mul(FT_MINUTE));
+        let local = utc.saturating_sub(standard.saturating_mul(FT_MINUTE));
+        let days = local.div_euclid(FT_DAY);
+        let (year, ..) = civil_from_days(days.saturating_sub(DAYS_1601_TO_1970));
         // Each date is in the local time in force before its change.
-        let to_daylight = change_in(self.daylight_date, year)?.map(|t| t + standard * FT_MINUTE);
-        let to_standard = change_in(self.standard_date, year)?.map(|t| t + daylight * FT_MINUTE);
+        let to_daylight = change_in(self.daylight_date, year)?.map(|t| after(t, standard));
+        let to_standard = change_in(self.standard_date, year)?.map(|t| after(t, daylight));
         let summer = match (to_daylight, to_standard) {
             (Some(start), Some(end)) if start < end => (start..end).contains(&utc),
             // The southern hemisphere: daylight time spans the new year.
@@ -209,17 +212,23 @@ fn change_in(date: [u16; 8], year: i64) -> Option<Option<i64>> {
     }
     // A month past December is no error: its change comes after all of the year (probe/k32ex.c).
     if month > 12 {
-        let end = days_from_civil(year + 1, 1, 1) + DAYS_1601_TO_1970;
+        let new_year = days_from_civil(year.saturating_add(1), 1, 1);
+        let end = new_year.saturating_add(DAYS_1601_TO_1970);
         return Some(Some(end.saturating_mul(FT_DAY)));
     }
     let m = i64::from(month);
     let first = days_from_civil(year, m, 1);
-    let next = days_from_civil(year + m / 12, m % 12 + 1, 1);
+    let next_month = (m % 12).saturating_add(1);
+    let next = days_from_civil(year.saturating_add(m / 12), next_month, 1);
     // (1970-01-01 was a Thursday, 4 with Sunday 0.)
-    let first_weekday = (first + 4).rem_euclid(7);
-    let mut day = 1 + (i64::from(weekday) - first_weekday).rem_euclid(7) + 7 * i64::from(week - 1);
-    if day > next - first {
-        day -= 7;
+    let first_weekday = first.saturating_add(4).rem_euclid(7);
+    let to_weekday = i64::from(weekday)
+        .saturating_sub(first_weekday)
+        .rem_euclid(7);
+    let weeks = i64::from(week.saturating_sub(1)).saturating_mul(7);
+    let mut day = to_weekday.saturating_add(weeks).saturating_add(1);
+    if day > next.saturating_sub(first) {
+        day = day.saturating_sub(7);
     }
     let year = u16::try_from(year).ok()?;
     let at = checked_filetime([year, month, 0, day as u16, hour, minute, second, ms])?;
@@ -231,7 +240,7 @@ fn system_time_fields(ft: i64) -> Option<[u16; 8]> {
     if ft < 0 {
         return None;
     }
-    let days = ft / FT_DAY - DAYS_1601_TO_1970;
+    let days = (ft / FT_DAY).saturating_sub(DAYS_1601_TO_1970);
     let (y, m, d) = civil_from_days(days);
     if y > 30827 {
         return None;
@@ -241,7 +250,7 @@ fn system_time_fields(ft: i64) -> Option<[u16; 8]> {
         [
             y,
             m,
-            (days + 4).rem_euclid(7),
+            days.saturating_add(4).rem_euclid(7),
             d,
             ms / 3_600_000,
             ms / 60_000 % 60,

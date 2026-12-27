@@ -2677,7 +2677,7 @@ fn wildcard_match(pattern: &[u8], name: &[u8]) -> bool {
     }
 }
 
-// Wine: dlls/kernel32/tests/file.c FindFirstFileA
+// Wine: dlls/kernel32/tests/file.c test_FindFirstFileA
 #[win32_derive::dllexport]
 pub fn FindFirstFileA(
     ctx: &mut Context,
@@ -3411,7 +3411,7 @@ pub fn LockFileEx(
 
 /// UnlockFileEx (Microsoft's "UnlockFileEx function (fileapi.h)"): removes the lock of exactly
 /// that range from the OVERLAPPED's Offset.
-// Wine: dlls/kernel32/tests/file.c UnlockFileEx
+// Wine: dlls/kernel32/tests/file.c test_LockFile
 #[win32_derive::dllexport]
 pub fn UnlockFileEx(
     ctx: &mut Context,
