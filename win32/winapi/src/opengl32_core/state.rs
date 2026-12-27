@@ -109,6 +109,15 @@ pub struct Buf {
     map_cap: u32,
 }
 
+impl Buf {
+    /// The pointer `Core::map` handed out, 0 while the buffer isn't mapped.
+    fn mapped_at(&self) -> u32 {
+        self.map
+            .as_ref()
+            .map_or(0, |m| self.map_mem.wrapping_add(m.offset))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub struct Attrib {
     pub enabled: bool,
@@ -872,12 +881,7 @@ impl Core {
     /// The pointer `map` handed out for the buffer, 0 while it isn't mapped; None without
     /// such a buffer.
     pub fn map_pointer(&self, name: u32) -> Option<u32> {
-        let b = self.buffers.get(&name)?;
-        Some(
-            b.map
-                .as_ref()
-                .map_or(0, |m| b.map_mem.wrapping_add(m.offset)),
-        )
+        self.buffers.get(&name).map(Buf::mapped_at)
     }
 
     pub fn unmap(&mut self, ctx: &Context, gl: &Gl, name: u32) -> bool {
@@ -2349,6 +2353,25 @@ mod tests {
     const RGB: u32 = 0x1907;
     const BGRA: u32 = 0x80e1;
     const RGBA8: u32 = 0x8058;
+
+    /// Khronos ARB_vertex_buffer_object, BUFFER_MAP_POINTER: the pointer the map handed out
+    /// (here the start of the mapped range), NULL while the buffer isn't mapped.
+    #[test]
+    fn the_map_pointer_follows_the_mapping() {
+        let mut b = Buf {
+            map_mem: 0x9000,
+            ..Buf::default()
+        };
+        assert_eq!(b.mapped_at(), 0);
+        b.map = Some(Mapping {
+            offset: 16,
+            len: 4,
+            access: 1,
+        });
+        assert_eq!(b.mapped_at(), 0x9010);
+        b.map = None;
+        assert_eq!(b.mapped_at(), 0);
+    }
 
     #[test]
     fn changed_range_matches_bytewise() {
