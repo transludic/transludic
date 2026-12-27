@@ -56,7 +56,7 @@ fn guid_at(ctx: &Context, addr: u32) -> u128 {
     guid_value(&ctx.memory.read::<[u8; 16]>(addr))
 }
 
-fn guid_value(b: &[u8; 16]) -> u128 {
+pub(crate) fn guid_value(b: &[u8; 16]) -> u128 {
     let data1 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u128;
     let data2 = u16::from_le_bytes([b[4], b[5]]) as u128;
     let data3 = u16::from_le_bytes([b[6], b[7]]) as u128;
@@ -402,7 +402,7 @@ fn copy_name(ctx: &mut Context, out: u32, cch: u32, name: &str) -> u32 {
 }
 
 /// A BSTR (SysAllocString) on the process heap.
-fn alloc_bstr(ctx: &mut Context, s: &str) -> u32 {
+pub(crate) fn alloc_bstr(ctx: &mut Context, s: &str) -> u32 {
     let units: Vec<u16> = s.encode_utf16().collect();
     let bytes = (units.len() as u32).saturating_mul(2);
     let Some(p) = crate::kernel32::lock()

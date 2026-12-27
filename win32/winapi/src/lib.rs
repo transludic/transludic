@@ -134,6 +134,7 @@ pub mod trace;
 #[cfg(target_os = "linux")]
 pub mod ucdiff;
 pub mod user32;
+pub mod wbemprox;
 pub mod webgpu;
 pub mod wing32;
 pub mod winmm;
