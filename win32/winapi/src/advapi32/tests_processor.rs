@@ -6,7 +6,7 @@
 //! - sizes, ERROR_MORE_DATA, a NULL data pointer: Microsoft's RegQueryValueExA page,
 //!   learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regqueryvalueexa;
 //! - the vendor, family, model and stepping: what runtime's cpuid reports (leaves 0 and 1);
-//! - the spelling of Identifier: recorded (probe/advapi32_processor.c);
+//! - the spelling of Identifier: to be recorded (probe/advapi32_processor.c);
 //! - ProcessorNameString: our choice, as cpuid has no brand string to give.
 
 use super::*;
