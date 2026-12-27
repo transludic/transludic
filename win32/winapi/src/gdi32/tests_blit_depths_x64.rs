@@ -66,6 +66,24 @@ fn compatible_bitmap_of_a_new_memory_dc_for_a_64_bit_caller() {
             let args = [u64::from(mem.to_raw()), 5, 3];
             let raw = call_win64(ctx, gdi32::CreateCompatibleBitmap_win64, &args);
             assert_eq!(depth(ctx, gdi32::HGDIOBJ::from_raw(raw as u32)), (1, 2));
+
+            // With a DIB section selected: one of its format.
+            let header = [40u32, 4, 4, 0x0018_0001, 0, 0, 0, 0, 0, 0];
+            for (i, v) in (0u32..).zip(header) {
+                ctx.memory.write::<u32>(0x3f_0000 + i * 4, v);
+            }
+            let section = gdi32::CreateDIBSection(
+                ctx,
+                mem,
+                crate::Ptr::new(0x3f_0000),
+                0,
+                crate::Ptr::new(0),
+                0,
+                0,
+            );
+            gdi32::SelectObject(ctx, mem, section);
+            let raw = call_win64(ctx, gdi32::CreateCompatibleBitmap_win64, &args);
+            assert_eq!(depth(ctx, gdi32::HGDIOBJ::from_raw(raw as u32)), (24, 16));
         },
     );
 }

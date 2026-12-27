@@ -507,17 +507,54 @@ pub fn CreateCompatibleBitmap(ctx: &mut Context, hdc: HDC, cx: i32, cy: i32) -> 
         return HBITMAP::null();
     }
     let (w, h) = (cx.unsigned_abs(), cy.unsigned_abs());
+    if let Some(like) = selected_dib_section(hdc) {
+        return dib_section_like(ctx, &like, w, h);
+    }
     if has_monochrome_bitmap(hdc) {
         return super::extra::new_bitmap_of(ctx, w, h, 1);
     }
     gdi32::new_bitmap(ctx, w, h)
 }
 
+/// The DIB section selected into the memory DC `hdc`, whose compatible bitmaps are DIB
+/// sections like it (Microsoft, "CreateCompatibleBitmap function";
+/// tools/wineprobe/gdi32_blit_depths.wine.txt). A DirectDraw surface's bits aren't one.
+fn selected_dib_section(hdc: HDC) -> Option<Arc<Bitmap>> {
+    let gdi = gdi32::lock();
+    let dc = gdi.dcs.get(hdc)?;
+    let bitmap = &dc.bitmap.1;
+    let memory = !dc.display && dc.hwnd == 0 && dc.meta.is_none();
+    (memory && bitmap.dib && !bitmap.foreign_bits).then(|| bitmap.clone())
+}
+
+/// A w x h DIB section with `like`'s depth, colour table and masks. Its rows are bottom-up,
+/// as GetObject's positive biHeight says.
+fn dib_section_like(ctx: &mut Context, like: &Bitmap, w: u32, h: u32) -> HBITMAP {
+    let bitmap = Bitmap {
+        width: w,
+        height: h,
+        is_bottom_up: true,
+        bit_count: like.bit_count,
+        palette: like.palette.clone(),
+        pixels: 0,
+        bgrx: like.bgrx,
+        masks: like.masks,
+        bitfields: like.bitfields,
+        dib: true,
+        foreign_bits: false,
+        pitch: None,
+    };
+    let Some((hbm, _)) = super::extra::new_dib_section(ctx, bitmap) else {
+        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        return HBITMAP::null();
+    };
+    hbm
+}
+
 /// Whether `hdc` is a memory DC with a 1-bit device bitmap selected, a new one's default
 /// included: its compatible bitmaps are monochrome (Microsoft, "CreateCompatibleBitmap
 /// function"). A screen's or window's DC has the screen's depth, whatever this implementation
-/// selects into it; a DIB section selected gets the screen's depth here (Windows makes a DIB
-/// section like it).
+/// selects into it.
 fn has_monochrome_bitmap(hdc: HDC) -> bool {
     let gdi = gdi32::lock();
     gdi.dcs.get(hdc).is_some_and(|dc| {

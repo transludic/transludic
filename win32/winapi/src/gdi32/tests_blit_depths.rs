@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! StretchBlt and BitBlt into 8-, 16- and 24-bit DIB sections, and the depth of
-//! CreateCompatibleBitmap's bitmap (issue 3505). Each case is one of the recording program
-//! probe/gdi32_blit_depths.c (deusex-web's tools/wineprobe once recorded), under its name there.
+//! CreateCompatibleBitmap's bitmap (issue 3505). Each case of CASES is recorded under its name in
+//! deusex-web's tools/wineprobe/gdi32_blit_depths.wine.txt.
 //!
 //! "If the color formats of the source and destination device contexts do not match, the
 //! BitBlt function converts the source color format to match the destination format."
@@ -176,9 +176,8 @@ const fn rop(
 }
 
 pub(super) const CASES: &[Case] = &[
-    // to be recorded: probe/gdi32_blit_depths.c
+    // tools/wineprobe/gdi32_blit_depths.wine.txt, all of them.
     copy("c32_8", Fmt::X32, C32, Fmt::A8, &["03 05 01", "06 01 06"]),
-    // to be recorded: probe/gdi32_blit_depths.c
     copy(
         "c32_555",
         Fmt::X32,
@@ -186,7 +185,6 @@ pub(super) const CASES: &[Case] = &[
         Fmt::X555,
         &["b9 14 ff 7f a5 64", "61 2d 00 7e 8c 31"],
     ),
-    // to be recorded: probe/gdi32_blit_depths.c
     copy(
         "c32_565",
         Fmt::X32,
@@ -194,7 +192,6 @@ pub(super) const CASES: &[Case] = &[
         Fmt::X565,
         &["59 29 df ff 45 c9", "c1 5a 00 fc 2c 63"],
     ),
-    // to be recorded: probe/gdi32_blit_depths.c
     copy(
         "c32_24",
         Fmt::X32,
@@ -202,13 +199,9 @@ pub(super) const CASES: &[Case] = &[
         Fmt::X24,
         &["c8 28 28 fa fa fa 28 28 c8", "0a 5a 5a 07 81 ff 64 64 64"],
     ),
-    // to be recorded: probe/gdi32_blit_depths.c
     copy("c24_8", Fmt::X24, C32, Fmt::A8, &["03 05 01", "06 01 06"]),
-    // to be recorded: probe/gdi32_blit_depths.c
     copy("c8_8same", Fmt::A8, C8, Fmt::A8, &["04 01 07", "06 02 05"]),
-    // to be recorded: probe/gdi32_blit_depths.c
     copy("c8_8other", Fmt::A8, C8, Fmt::B8, &["02 02 03", "04 06 00"]),
-    // to be recorded: probe/gdi32_blit_depths.c
     copy(
         "c8_565",
         Fmt::A8,
@@ -216,7 +209,6 @@ pub(super) const CASES: &[Case] = &[
         Fmt::X565,
         &["45 c9 45 c9 c1 3b", "e1 79 45 2e df ff"],
     ),
-    // to be recorded: probe/gdi32_blit_depths.c
     copy(
         "c555_555",
         Fmt::X555,
@@ -224,7 +216,6 @@ pub(super) const CASES: &[Case] = &[
         Fmt::X555,
         &["ff 7f 10 42 21 04", "1f 80 e0 03 00 7c"],
     ),
-    // to be recorded: probe/gdi32_blit_depths.c
     copy(
         "c555_565",
         Fmt::X555,
@@ -232,7 +223,6 @@ pub(super) const CASES: &[Case] = &[
         Fmt::X565,
         &["ff ff 30 84 41 08", "1f 00 e0 07 00 f8"],
     ),
-    // to be recorded: probe/gdi32_blit_depths.c
     copy(
         "c565_555",
         Fmt::X565,
@@ -240,7 +230,6 @@ pub(super) const CASES: &[Case] = &[
         Fmt::X555,
         &["ff 7f 10 42 01 04", "e0 03 1f 00 ff 03"],
     ),
-    // to be recorded: probe/gdi32_blit_depths.c
     copy(
         "c565_24",
         Fmt::X565,
@@ -248,7 +237,6 @@ pub(super) const CASES: &[Case] = &[
         Fmt::X24,
         &["ff ff ff 84 82 84 08 04 08", "00 ff 00 ff 00 00 ff ff 00"],
     ),
-    // to be recorded: probe/gdi32_blit_depths.c
     shrink(
         "and_8",
         Fmt::X32,
@@ -257,7 +245,14 @@ pub(super) const CASES: &[Case] = &[
         gdi32::BLACKONWHITE,
         &["01 00", "06 00"],
     ),
-    // to be recorded: probe/gdi32_blit_depths.c
+    shrink(
+        "del_8",
+        Fmt::X32,
+        S32,
+        Fmt::A8,
+        gdi32::COLORONCOLOR,
+        &["05 02", "07 05"],
+    ),
     shrink(
         "or_8",
         Fmt::X32,
@@ -266,7 +261,6 @@ pub(super) const CASES: &[Case] = &[
         gdi32::WHITEONBLACK,
         &["07 03", "07 05"],
     ),
-    // to be recorded: probe/gdi32_blit_depths.c
     shrink(
         "and_8same",
         Fmt::A8,
@@ -275,7 +269,6 @@ pub(super) const CASES: &[Case] = &[
         gdi32::BLACKONWHITE,
         &["01 00", "06 00"],
     ),
-    // to be recorded: probe/gdi32_blit_depths.c
     shrink(
         "or_8same",
         Fmt::A8,
@@ -284,7 +277,6 @@ pub(super) const CASES: &[Case] = &[
         gdi32::WHITEONBLACK,
         &["07 03", "07 05"],
     ),
-    // to be recorded: probe/gdi32_blit_depths.c
     shrink(
         "and_565",
         Fmt::X32,
@@ -293,7 +285,6 @@ pub(super) const CASES: &[Case] = &[
         gdi32::BLACKONWHITE,
         &["59 29 45 08", "c1 39 00 00"],
     ),
-    // to be recorded: probe/gdi32_blit_depths.c
     shrink(
         "or_24",
         Fmt::X32,
@@ -302,7 +293,6 @@ pub(super) const CASES: &[Case] = &[
         gdi32::WHITEONBLACK,
         &["fa fa fa 28 e8 e8", "0a 7c 7c fa fa fa"],
     ),
-    // to be recorded: probe/gdi32_blit_depths.c
     grow(
         "grow_8",
         Fmt::X32,
@@ -310,7 +300,6 @@ pub(super) const CASES: &[Case] = &[
         Fmt::A8,
         &["03 03 05 05", "03 03 05 05", "01 01 02 02", "01 01 02 02"],
     ),
-    // to be recorded: probe/gdi32_blit_depths.c
     grow(
         "grow_24",
         Fmt::X555,
@@ -323,9 +312,7 @@ pub(super) const CASES: &[Case] = &[
             "08 08 08 08 08 08 ff 00 00 ff 00 00",
         ],
     ),
-    // to be recorded: probe/gdi32_blit_depths.c
     rop("xor_8", Fmt::A8, SRCINVERT, 0x03, &["00 06 02", "05 02 05"]),
-    // to be recorded: probe/gdi32_blit_depths.c
     rop(
         "xor_565",
         Fmt::X565,
@@ -333,7 +320,6 @@ pub(super) const CASES: &[Case] = &[
         0x5a,
         &["03 73 85 a5 1f 93", "9b 00 5a a6 76 39"],
     ),
-    // to be recorded: probe/gdi32_blit_depths.c
     rop(
         "and_24",
         Fmt::X24,
@@ -342,7 +328,6 @@ pub(super) const CASES: &[Case] = &[
         &["48 08 08 5a 5a 5a 08 08 48", "0a 5a 5a 02 00 5a 40 40 40"],
     ),
     // The brush is (40, 200, 40).
-    // to be recorded: probe/gdi32_blit_depths.c
     rop("pat_8", Fmt::A8, MERGECOPY, 0xaa, &["02 00 00", "02 00 02"]),
 ];
 
@@ -566,6 +551,52 @@ fn compatible_bitmap_takes_the_depth_of_a_monochrome_memory_dc() {
             gdi32::SelectObject(ctx, mem, of_screen);
             let of_color = gdi32::CreateCompatibleBitmap(ctx, mem, 5, 3);
             assert_eq!(depth(ctx, of_color), (32, 20), "a colour bitmap selected");
+        },
+    );
+}
+
+/// A memory DC with a DIB section selected: the compatible bitmap is a DIB section of its
+/// format (Microsoft, "CreateCompatibleBitmap function"; dib_24_selected and dib_1_selected of
+/// tools/wineprobe/gdi32_blit_depths.wine.txt).
+#[test]
+fn compatible_bitmap_of_a_dib_section_dc_is_a_dib_section() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::compatible_bitmap_of_a_dib_section_dc_is_a_dib_section"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+
+            let (dc, _, bits) = dib(ctx, Fmt::X24, 4, 4, false);
+            let like = gdi32::CreateCompatibleBitmap(ctx, dc, 5, 3);
+            assert_eq!(depth(ctx, like), (24, 16));
+            assert_eq!(gdi32::GetObjectW(ctx, like, 84, BM), 84);
+            let new_bits = ctx.memory.read::<u32>(BM + 20);
+            assert!(new_bits != 0 && new_bits != bits);
+
+            // 1 bit a pixel: a DIB section too (rows of 4 bytes), not a device bitmap.
+            let header = [40u32, 4, 4, 0x0001_0001, 0, 0, 0, 0, 0, 0, 0, 0x00ff_0000];
+            for (i, v) in (0u32..).zip(header) {
+                ctx.memory.write::<u32>(BI + i * 4, v);
+            }
+            let mono = gdi32::CreateDIBSection(ctx, dc, Ptr::new(BI), 0, Ptr::new(BITS_OUT), 0, 0);
+            gdi32::SelectObject(ctx, dc, mono);
+            let like = gdi32::CreateCompatibleBitmap(ctx, dc, 5, 3);
+            assert_eq!(depth(ctx, like), (1, 4));
+            assert_eq!(gdi32::GetObjectW(ctx, like, 84, BM), 84);
+
+            // 8 bits: the colour table is copied.
+            let (dc, _, _) = dib(ctx, Fmt::A8, 4, 4, false);
+            let like = gdi32::CreateCompatibleBitmap(ctx, dc, 5, 3);
+            let other = gdi32::CreateCompatibleDC(ctx, HDC::null());
+            gdi32::SelectObject(ctx, other, like);
+            assert_eq!(gdi32::GetDIBColorTable(ctx, other, 0, 8, BITS_OUT), 8);
+            let table: Vec<u32> = (0..8u32)
+                .map(|i| ctx.memory.read::<u32>(BITS_OUT + i * 4))
+                .collect();
+            assert_eq!(table, TABLE_A);
         },
     );
 }
