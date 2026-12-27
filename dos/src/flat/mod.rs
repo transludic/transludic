@@ -42,25 +42,26 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use host::SingleThreader;
 use runtime::{CPU, CodeMap, Cont, Context, EXEData, Flags, Mappings, Memory, Regs};
 
-/// DOS/4GW's selectors: flat code and data (base 0), the PSP and the environment.
-pub const SEL_CODE: u16 = 0x170;
-pub const SEL_DATA: u16 = 0x178;
-pub const SEL_PSP: u16 = 0x24;
-pub const SEL_ENV: u16 = 0x2c;
-/// The BIOS data area (real-mode segment 0040h, linear 400h) at selector 0040h, as DOS/4GW
-/// and Windows' DPMI host (its KERNEL exports the selector as __0040H) give it: code written
-/// for real mode that loads 40h into a segment register keeps reading the BIOS data area. The
-/// IHNM demo's retrace wait (4299fdh) loads DS=40h and reads the CRTC port at 40h:63h; with
-/// base 0 it read the IVT and spun on a port no device answers. Below the first selector DPMI
-/// 0000h hands out, so never allocated.
+/// DOS/4GW's selectors: flat code and data (base 0), the PSP and the environment (all LDT,
+/// ring 3, matching the selectors DPMI 0000h hands out and CPL 3).
+pub const SEL_CODE: u16 = 0x177;
+pub const SEL_DATA: u16 = 0x17f;
+pub const SEL_PSP: u16 = 0x27;
+pub const SEL_ENV: u16 = 0x2f;
+/// The BIOS data area (real-mode segment 0040h, linear 400h) at selector 0040h (GDT, DPL 3), as
+/// DOS/4GW and Windows' DPMI host (its KERNEL exports the selector as __0040H) give it: code
+/// written for real mode that loads 40h into a segment register keeps reading the BIOS data
+/// area. The IHNM demo's retrace wait (4299fdh) loads DS=40h and reads the CRTC port at
+/// 40h:63h; with base 0 it read the IVT and spun on a port no device answers. Below the first
+/// selector DPMI 0000h hands out, so never allocated.
 pub const SEL_BIOS_DATA: u16 = 0x40;
 /// The host's locked stack for hardware interrupts (ISR_STACK): base 0 like SEL_DATA, but a
-/// selector of its own. DPMI 0.9 ("Hardware Interrupts"): the host switches to a locked stack
-/// it provides, so a handler sees an SS that isn't the program's. Watcom's stack check
-/// (__CHK) relies on that: it reports "Stack Overflow!" only when SS is the program's own and
-/// ESP is below the program's stack (X-COM's timer handler, issue 1503). Below the first
+/// selector of its own (LDT, ring 3). DPMI 0.9 ("Hardware Interrupts"): the host switches to a
+/// locked stack it provides, so a handler sees an SS that isn't the program's. Watcom's stack
+/// check (__CHK) relies on that: it reports "Stack Overflow!" only when SS is the program's own
+/// and ESP is below the program's stack (X-COM's timer handler, issue 1503). Below the first
 /// selector DPMI 0000h hands out, so never allocated.
-pub const SEL_ISR_STACK: u16 = 0x180;
+pub const SEL_ISR_STACK: u16 = 0x187;
 
 /// Real-mode memory.
 const PSP: u32 = 0x1000;
@@ -628,7 +629,10 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
 
     let mut ctx = Context::new(CPU::default(), 0, 1, memory, blocks, exe.funcs);
     ctx.cpu.regs = regs;
-    // Watcom's startup: es = the PSP, and DOS/4GW's register values on entry.
+    // Watcom's startup: es = the PSP, and DOS/4GW's ring-3 flat selectors on entry.
+    ctx.cpu.regs.cs = SEL_CODE;
+    ctx.cpu.regs.ds = SEL_DATA;
+    ctx.cpu.regs.ss = SEL_DATA;
     ctx.cpu.regs.es = SEL_PSP;
     ctx.cpu.regs.fs = 0;
     ctx.cpu.regs.gs = 0;

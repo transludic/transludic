@@ -7,7 +7,10 @@ mod guards;
 use std::time::{Duration, SystemTime};
 
 use super::tcir::modules;
-use super::tcir_build::{Cache, Config, hash128, object_key};
+use super::tcir_build::{
+    Cache, Config, CpuCheckSpec, cpu_check_ir, cpu_check_spec, hash128, object_key,
+    unchecked_x86_64_features,
+};
 use crate::{front, ir};
 
 /// One tc function per (entry, bytes): a single block.
@@ -174,16 +177,60 @@ fn cargo_features_select_and_key_x86_64_objects() {
     let baseline = build("fxsr,sse,sse2");
     assert_eq!(baseline.key(), cfg().key());
     assert!(!baseline.llc_args.iter().any(|s| s.starts_with("-mattr=")));
+    assert!(!baseline.llc_args.iter().any(|s| s == "-fp-contract=off"));
 
-    let features = "sse,sse2,ssse3,sse3,bmi1,bmi2,lzcnt,popcnt,sse4.2,sse4.1,avx2,fma";
+    let v2 = build("cmpxchg16b,fxsr,popcnt,sse,sse2,sse3,sse4.1,sse4.2,ssse3");
+    let v2_flag = "-mattr=+cx16,+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt";
+    assert!(v2.opt_args.iter().any(|s| s == v2_flag));
+    assert!(v2.llc_args.iter().any(|s| s == v2_flag));
+    assert!(!v2.llc_args.iter().any(|s| s == "-fp-contract=off"));
+    assert_ne!(baseline.key(), v2.key());
+
+    let features = "sse,sse2,ssse3,sse3,bmi1,bmi2,lzcnt,popcnt,sse4.2,sse4.1,avx,avx2,f16c,fma,movbe,cmpxchg16b,xsave";
     let tuned = build(features);
-    let flag = "-mattr=+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt,+bmi,+bmi2,+lzcnt";
-    assert!(tuned.opt_args.iter().any(|s| s == flag));
-    assert!(tuned.llc_args.iter().any(|s| s == flag));
+    assert!(tuned.opt_args.iter().any(|s| s == "-mcpu=x86-64-v3"));
+    assert!(tuned.llc_args.iter().any(|s| s == "-mcpu=x86-64-v3"));
+    assert!(tuned.llc_args.iter().any(|s| s == "-fp-contract=off"));
     assert_ne!(baseline.key(), tuned.key());
+    assert_ne!(v2.key(), tuned.key());
     assert_ne!(baseline.native_sse().key(), tuned.native_sse().key());
-    let reordered = build("sse3,ssse3,sse4.1,sse4.2,popcnt,bmi1,bmi2,lzcnt");
+    let reordered =
+        build("cmpxchg16b,sse3,ssse3,sse4.1,sse4.2,popcnt,bmi1,bmi2,lzcnt,movbe,avx,avx2,f16c,fma");
     assert_eq!(tuned.key(), reordered.key());
+
+    // Partial AVX2+FMA subset (without full v3) uses explicit -mattr= plus -fp-contract=off.
+    let partial = build("sse4.2,avx,avx2,fma,bmi2");
+    assert!(
+        partial
+            .opt_args
+            .iter()
+            .any(|s| s == "-mattr=+sse4.2,+bmi2,+avx,+avx2,+fma")
+    );
+    assert!(partial.llc_args.iter().any(|s| s == "-fp-contract=off"));
+    assert_ne!(partial.key(), tuned.key());
+
+    // 32-bit IR (including integer inline asm like rep movsl) keeps full x86-64-v3.
+    let rep_ir = br#"call { ptr, ptr, i64 } asm sideeffect "rep movsl", "={di},={si},={cx}"(ptr %a, ptr %b, i64 %c)"#;
+    assert!(tuned.for_module(rep_ir).is_none());
+
+    // 64-bit modules with legacy non-VEX SSE inline asm strip VEX features to avoid
+    // AVX-SSE transition stalls, in both llc and ThinLTO configurations.
+    let legacy_sse_ir = br#"%r = call double asm "addsd $2, $0", "=x,0,x"(double %a, double %b)"#;
+    let stripped_flag =
+        "-mattr=+cx16,+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt,+bmi,+bmi2,+lzcnt,+movbe";
+    let legacy_llc = tuned.for_module(legacy_sse_ir).unwrap();
+    assert!(legacy_llc.opt_args.iter().any(|s| s == stripped_flag));
+    assert!(legacy_llc.llc_args.iter().any(|s| s == stripped_flag));
+    assert!(!legacy_llc.llc_args.iter().any(|s| s == "-fp-contract=off"));
+    assert_ne!(legacy_llc.key(), tuned.key());
+
+    let mut thin_v3 = tuned.clone();
+    thin_v3.enable_thinlto();
+    let legacy_thin = thin_v3.for_module(legacy_sse_ir).unwrap();
+    assert!(legacy_thin.opt_args.iter().any(|s| s == stripped_flag));
+    assert!(legacy_thin.llc_args.is_empty());
+    assert_ne!(legacy_thin.key(), thin_v3.key());
+    assert!(v2.for_module(legacy_sse_ir).is_none());
 
     // Apple Silicon ARM64 uses -mcpu=apple-m1 and normalized arm64-apple-macosx triple.
     let darwin = Config::for_target("aarch64-apple-darwin", "", String::new());
@@ -215,6 +262,446 @@ fn cargo_features_select_and_key_x86_64_objects() {
     let wasm =
         |features| Config::for_target("wasm32-unknown-unknown", features, String::new()).key();
     assert_eq!(wasm(features), wasm(""));
+}
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))]
+#[test]
+fn x86_64_v3_avoids_fma_contraction_and_uses_v3_isa() {
+    use std::{fs, path::Path, process::Command};
+
+    let run = |cmd: &mut Command| {
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{cmd:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // Verify tc's own lowered IR for x87 and SSE FP multiply-add emits no `contract`,
+    // `fast`, or `fmuladd` flags (so hardware FMA cannot silently change guest rounding).
+    // 0x1000: fld dword [eax]; fmul dword [eax+4]; fadd dword [eax+8]; fstp dword [eax]; ret
+    let x87_fn = region(
+        0x1000,
+        &[
+            0xd9, 0x00, 0xd8, 0x48, 0x04, 0xd8, 0x40, 0x08, 0xd9, 0x18, 0xc3,
+        ],
+    );
+    // 0x2000: mulss xmm0, xmm1; addss xmm0, xmm2; mulsd xmm0, xmm1; addsd xmm0, xmm2;
+    //         mulps xmm0, xmm1; addps xmm0, xmm2; mulpd xmm0, xmm1; addpd xmm0, xmm2; ret
+    let sse_fn = region(
+        0x2000,
+        &[
+            0xf3, 0x0f, 0x59, 0xc1, 0xf3, 0x0f, 0x58, 0xc2, 0xf2, 0x0f, 0x59, 0xc1, 0xf2, 0x0f,
+            0x58, 0xc2, 0x0f, 0x59, 0xc1, 0x0f, 0x58, 0xc2, 0x66, 0x0f, 0x59, 0xc1, 0x66, 0x0f,
+            0x58, 0xc2, 0xc3,
+        ],
+    );
+    let lowered = texts(&[x87_fn, sse_fn]);
+    assert!(!lowered.is_empty());
+    for (name, ir) in &lowered {
+        assert!(
+            !ir.contains("contract ") && !ir.contains(" fast ") && !ir.contains("fmuladd"),
+            "{name} emitted FMA-contractable IR:\n{ir}"
+        );
+    }
+
+    let target = "x86_64-unknown-linux-gnu";
+    let root = run(Command::new("rustc").args(["--print", "sysroot"]));
+    let bin = Path::new(root.trim())
+        .join("lib/rustlib")
+        .join(target)
+        .join("bin");
+    if !bin.join("opt").is_file() || !bin.join("llvm-objdump").is_file() {
+        eprintln!("x86-64-v3 disassembly test requires rustup llvm-tools");
+        return;
+    }
+    let d = scratch("x86-64-v3");
+    let out = d.join("out");
+    let ir = d.join("ir");
+    fs::create_dir(&out).unwrap();
+    fs::create_dir(&ir).unwrap();
+    let t1000 = ir.join("t_1000.ll");
+    fs::write(
+        &t1000,
+        r#"
+declare double @llvm.fma.f64(double, double, double)
+declare double @llvm.fmuladd.f64(double, double, double)
+declare double @llvm.roundeven.f64(double)
+declare i32 @llvm.cttz.i32(i32, i1)
+declare i32 @llvm.ctpop.i32(i32)
+
+define dso_local double @mul_add(double %a, double %b, double %c) {
+  %m = fmul double %a, %b
+  %r = fadd double %m, %c
+  ret double %r
+}
+
+define dso_local double @fmuladd_test(double %a, double %b, double %c) {
+  %r = call double @llvm.fmuladd.f64(double %a, double %b, double %c)
+  ret double %r
+}
+
+define dso_local double @explicit_fma(double %a, double %b, double %c) {
+  %r = call double @llvm.fma.f64(double %a, double %b, double %c)
+  ret double %r
+}
+
+define dso_local double @round_test(double %a) {
+  %r = call double @llvm.roundeven.f64(double %a)
+  ret double %r
+}
+
+define dso_local i32 @bitops(i32 %a, i32 %b) {
+  %s = lshr i32 %a, %b
+  %c = call i32 @llvm.cttz.i32(i32 %s, i1 false)
+  %p = call i32 @llvm.ctpop.i32(i32 %a)
+  %r = add i32 %c, %p
+  ret i32 %r
+}
+
+define dso_local i32 @vec_cmp(ptr %px, ptr %py) {
+  %vx = load <32 x i8>, ptr %px, align 1
+  %vy = load <32 x i8>, ptr %py, align 1
+  %eq = icmp eq <32 x i8> %vx, %vy
+  %bits = bitcast <32 x i1> %eq to i32
+  %cnt = call i32 @llvm.cttz.i32(i32 %bits, i1 false)
+  ret i32 %cnt
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ir.join("t_2000.ll"),
+        r#"
+define dso_local double @legacy_sse(double %a, double %b, double %c) {
+  %m = fmul double %a, %b
+  %r = call double asm "addsd $2, $0", "=x,0,x"(double %m, double %c)
+  ret double %r
+}
+"#,
+    )
+    .unwrap();
+
+    // Negative check: prove the test inputs genuinely fuse into vfmadd without `-fp-contract=off`.
+    let asm_default = run(Command::new(bin.join("llc"))
+        .args(["-O2", "-mcpu=x86-64-v3", "-o", "-"])
+        .arg(&t1000));
+    let fmuladd_start = asm_default.find("fmuladd_test:").unwrap();
+    let fmuladd_end = asm_default[fmuladd_start..]
+        .find(".Lfunc_end")
+        .map_or(asm_default.len(), |i| fmuladd_start + i);
+    assert!(
+        asm_default[fmuladd_start..fmuladd_end].contains("vfmadd"),
+        "expected @llvm.fmuladd.f64 to fuse without -fp-contract=off:\n{}",
+        &asm_default[fmuladd_start..fmuladd_end]
+    );
+    let asm_fast = run(Command::new(bin.join("llc"))
+        .args(["-O2", "-mcpu=x86-64-v3", "-fp-contract=fast", "-o", "-"])
+        .arg(&t1000));
+    let ma_start = asm_fast.find("mul_add:").unwrap();
+    let ma_end = asm_fast[ma_start..]
+        .find(".Lfunc_end")
+        .map_or(asm_fast.len(), |i| ma_start + i);
+    assert!(
+        asm_fast[ma_start..ma_end].contains("vfmadd"),
+        "expected mul_add to fuse under -fp-contract=fast:\n{}",
+        &asm_fast[ma_start..ma_end]
+    );
+
+    let script = d.join("build");
+    run(Command::new("rustc")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["--edition=2024", "src/codegen/tcir_build.rs", "-o"])
+        .arg(&script));
+
+    // Portable default build emits no startup CPU-feature check archive.
+    let base_out = run(Command::new(&script)
+        .env("CARGO_MANIFEST_DIR", &d)
+        .env("CARGO_PKG_NAME", "v3test")
+        .env("TARGET", target)
+        .env("OUT_DIR", &out)
+        .env("TCIR_LLVM_BIN", &bin)
+        .env("CARGO_CFG_TARGET_FEATURE", "fxsr,sse,sse2")
+        .env("TCIR_CACHE", "0")
+        .env("TCIR_LLC_JOBS", "1")
+        .env("TCIR_THINLTO", "0")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("TCIR_EXTRA_LLC"));
+    assert!(
+        !base_out.contains("tcir_cpu_") && !out.join("libtcir_cpu_v3test.a").exists(),
+        "portable build must not emit a startup CPU check:\n{base_out}"
+    );
+
+    let v3_features = "avx,avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,sse,sse2,sse3,sse4.1,sse4.2,ssse3,xsave";
+    for thin in [false, true] {
+        let mut cmd = Command::new(&script);
+        cmd.env("CARGO_MANIFEST_DIR", &d)
+            .env("CARGO_PKG_NAME", "v3test")
+            .env("TARGET", target)
+            .env("OUT_DIR", &out)
+            .env("TCIR_LLVM_BIN", &bin)
+            .env("CARGO_CFG_TARGET_FEATURE", v3_features)
+            .env("TCIR_CACHE", "0")
+            .env("TCIR_LLC_JOBS", "1")
+            .env("TCIR_THINLTO", if thin { "1" } else { "0" })
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("TCIR_EXTRA_LLC");
+        let build_stdout = run(&mut cmd);
+        assert!(
+            build_stdout.contains("cargo:rustc-link-lib=static:+whole-archive=tcir_cpu_v3test"),
+            "v3 build must link startup CPU check (thin={thin}):\n{build_stdout}"
+        );
+        let dis = run(Command::new(bin.join("llvm-objdump"))
+            .args(["-d"])
+            .arg(out.join("libtcir_v3test.a")));
+        let body = |name: &str| {
+            let start = dis
+                .find(&format!("<{name}>:"))
+                .unwrap_or_else(|| panic!("missing {name} (thin={thin}):\n{dis}"));
+            let rest = &dis[start..];
+            let end = rest[1..].find("\n\n").map_or(rest.len(), |i| i + 1);
+            &rest[..end]
+        };
+        let ma = body("mul_add");
+        assert!(
+            ma.contains("vmulsd") && ma.contains("vaddsd") && !ma.contains("vfmadd"),
+            "mul_add must not contract FMA (thin={thin}):\n{ma}"
+        );
+        let fma_off = body("fmuladd_test");
+        assert!(
+            fma_off.contains("vmulsd") && fma_off.contains("vaddsd") && !fma_off.contains("vfmadd"),
+            "fmuladd_test must be suppressed by -fp-contract=off (thin={thin}):\n{fma_off}"
+        );
+        let ef = body("explicit_fma");
+        assert!(
+            ef.contains("vfmadd"),
+            "explicit @llvm.fma.f64 should use vfmadd (thin={thin}):\n{ef}"
+        );
+        let rt = body("round_test");
+        assert!(
+            rt.contains("vroundsd"),
+            "roundeven should use vroundsd (thin={thin}):\n{rt}"
+        );
+        let bo = body("bitops");
+        assert!(
+            bo.contains("shrx") && bo.contains("tzcnt") && bo.contains("popcnt"),
+            "bitops should use BMI1/BMI2/POPCNT (thin={thin}):\n{bo}"
+        );
+        let vc = body("vec_cmp");
+        assert!(
+            vc.contains("vpcmpeqb") && vc.contains("vpmovmskb") && vc.contains("vzeroupper"),
+            "vec_cmp should use 256-bit AVX2 (thin={thin}):\n{vc}"
+        );
+        let ls = body("legacy_sse");
+        assert!(
+            ls.contains("mulsd") && ls.contains("addsd") && !ls.contains("vmulsd"),
+            "legacy SSE asm module must stay 128-bit SSE (thin={thin}):\n{ls}"
+        );
+    }
+
+    // Startup CPU-feature check: baseline x86-64 code only (no VEX/BMI/POPCNT/SSE4),
+    // passes on a v3 host (including multi-crate linking with no duplicate symbols), and
+    // exits cleanly with status 1 + clear message (not SIGILL) when a required feature is absent.
+    let cpu_lib = out.join("libtcir_cpu_v3test.a");
+    let cpu_dis = run(Command::new(bin.join("llvm-objdump"))
+        .args(["-d"])
+        .arg(&cpu_lib));
+    assert!(
+        cpu_dis.contains("cpuid") && cpu_dis.contains("xgetbv"),
+        "cpu check must run cpuid + xgetbv:\n{cpu_dis}"
+    );
+    for forbidden in [
+        "vmov",
+        "vxor",
+        "vadd",
+        "vmul",
+        "vzeroupper",
+        "tzcnt",
+        "lzcnt",
+        "popcnt",
+        "shrx",
+        "andn",
+        "movbe",
+    ] {
+        assert!(
+            !cpu_dis.contains(forbidden),
+            "cpu check must stay baseline x86-64 (found {forbidden}):\n{cpu_dis}"
+        );
+    }
+    let out2 = d.join("out2");
+    fs::create_dir(&out2).unwrap();
+    run(Command::new(&script)
+        .env("CARGO_MANIFEST_DIR", &d)
+        .env("CARGO_PKG_NAME", "v3test2")
+        .env("TARGET", target)
+        .env("OUT_DIR", &out2)
+        .env("TCIR_LLVM_BIN", &bin)
+        .env("CARGO_CFG_TARGET_FEATURE", v3_features)
+        .env("TCIR_CACHE", "0")
+        .env("TCIR_LLC_JOBS", "1")
+        .env("TCIR_THINLTO", "0")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("TCIR_EXTRA_LLC"));
+    let main_c = d.join("main.c");
+    fs::write(&main_c, "int main(void) { return 0; }\n").unwrap();
+    if Command::new("cc").arg("--version").output().is_ok() {
+        let pass_exe = d.join("cpu_pass");
+        run(Command::new("cc")
+            .arg(&main_c)
+            .arg("-Wl,--whole-archive")
+            .arg(&cpu_lib)
+            .arg(out2.join("libtcir_cpu_v3test2.a"))
+            .arg("-Wl,--no-whole-archive")
+            .arg("-o")
+            .arg(&pass_exe));
+        let host_is_v3 = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && std::arch::is_x86_feature_detected!("f16c")
+            && std::arch::is_x86_feature_detected!("lzcnt")
+            && std::arch::is_x86_feature_detected!("movbe")
+            && std::arch::is_x86_feature_detected!("popcnt");
+        let st = Command::new(&pass_exe).output().unwrap();
+        if host_is_v3 {
+            assert!(
+                st.status.success(),
+                "v3 cpu check failed on v3 host: {}",
+                String::from_utf8_lossy(&st.stderr)
+            );
+        } else {
+            assert_eq!(st.status.code(), Some(1));
+        }
+
+        // Negative execution check: an unsupported feature bit (reserved leaf 1 ECX bit 16)
+        // must fail cleanly with exit code 1 and a clear stderr message before `main` runs.
+        let mut bad_spec = cpu_check_spec(target, v3_features).unwrap();
+        bad_spec.leaf1_ecx |= 1 << 16;
+        let bad_ll = d.join("bad_cpu.ll");
+        let bad_obj = d.join("bad_cpu.o");
+        fs::write(&bad_ll, cpu_check_ir(target, &bad_spec)).unwrap();
+        run(Command::new(bin.join("llc"))
+            .args([
+                "-O2",
+                "-filetype=obj",
+                "-relocation-model=pic",
+                "-mcpu=x86-64",
+                "-o",
+            ])
+            .arg(&bad_obj)
+            .arg(&bad_ll));
+        let fail_exe = d.join("cpu_fail");
+        run(Command::new("cc")
+            .arg(&main_c)
+            .arg(&bad_obj)
+            .arg("-o")
+            .arg(&fail_exe));
+        let out_fail = Command::new(&fail_exe).output().unwrap();
+        let err = String::from_utf8_lossy(&out_fail.stderr);
+        assert_eq!(
+            out_fail.status.code(),
+            Some(1),
+            "expected clean exit(1), got {:?}, stderr={err}",
+            out_fail.status
+        );
+        assert!(
+            err.contains("fatal: this binary requires x86-64 CPU features")
+                && err.contains("avx2")
+                && !err.contains("-C target-cpu"),
+            "unexpected cpu-check stderr: {err}"
+        );
+        // Verify CpuCheckSpec helper returns None on default Linux/Windows/macOS and non-x86 targets,
+        // and only checks features beyond each target's own default.
+        assert_eq!(cpu_check_spec(target, "fxsr,sse,sse2"), None);
+        assert_eq!(
+            cpu_check_spec("x86_64-pc-windows-msvc", "cmpxchg16b,fxsr,sse,sse2,sse3"),
+            None
+        );
+        assert_eq!(
+            cpu_check_spec(
+                "x86_64-apple-darwin",
+                "cmpxchg16b,fxsr,sse,sse2,sse3,ssse3,sse4.1"
+            ),
+            None
+        );
+        assert_eq!(
+            cpu_check_spec("aarch64-unknown-linux-gnu", v3_features),
+            None
+        );
+        let win_extra = cpu_check_spec(
+            "x86_64-pc-windows-msvc",
+            "cmpxchg16b,fxsr,sse,sse2,sse3,ssse3,sse4.2",
+        )
+        .unwrap();
+        assert_eq!(win_extra.names, vec!["ssse3", "sse4.2"]);
+        let mac_extra = cpu_check_spec(
+            "x86_64-apple-darwin",
+            "cmpxchg16b,fxsr,sse,sse2,sse3,ssse3,sse4.1,sse4.2,popcnt",
+        )
+        .unwrap();
+        assert_eq!(mac_extra.names, vec!["sse4.2", "popcnt"]);
+
+        // Verify unchecked above-v3 features warning (H459): empty for baseline/v3, lists avx512* for v4.
+        assert!(unchecked_x86_64_features(target, "fxsr,sse,sse2").is_empty());
+        assert!(unchecked_x86_64_features(target, v3_features).is_empty());
+        assert!(
+            unchecked_x86_64_features("x86_64-pc-windows-msvc", "cmpxchg16b,fxsr,sse,sse2,sse3")
+                .is_empty()
+        );
+        assert!(
+            unchecked_x86_64_features(
+                "x86_64-apple-darwin",
+                "cmpxchg16b,fxsr,sse,sse2,sse3,ssse3,sse4.1"
+            )
+            .is_empty()
+        );
+        let v4_features = format!("{v3_features},avx512bw,avx512cd,avx512dq,avx512f,avx512vl");
+        assert_eq!(
+            unchecked_x86_64_features(target, &v4_features),
+            vec!["avx512bw", "avx512cd", "avx512dq", "avx512f", "avx512vl"]
+        );
+        let v4_out = run(Command::new(&script)
+            .env("CARGO_MANIFEST_DIR", &d)
+            .env("CARGO_PKG_NAME", "v4test")
+            .env("TARGET", target)
+            .env("OUT_DIR", &out2)
+            .env("TCIR_LLVM_BIN", &bin)
+            .env("CARGO_CFG_TARGET_FEATURE", &v4_features)
+            .env("TCIR_CACHE", "0")
+            .env("TCIR_LLC_JOBS", "1")
+            .env("TCIR_THINLTO", "0")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("TCIR_EXTRA_LLC"));
+        assert!(
+            v4_out.contains("cargo:warning=tcir: x86-64 startup CPU check covers up to x86-64-v3; unchecked target features: avx512bw, avx512cd, avx512dq, avx512f, avx512vl"),
+            "expected build-time warning for unchecked above-v3 features:\n{v4_out}"
+        );
+
+        let _ = CpuCheckSpec {
+            leaf1_ecx: 0,
+            leaf7_ebx: 0,
+            ext1_ecx: 0,
+            need_ymm: false,
+            names: vec![],
+        };
+    }
+    fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+#[should_panic(expected = "frame-pointer")]
+fn extra_llc_refuses_frame_pointer_all_on_x86_64() {
+    let mut c = cfg();
+    c.extra_llc("-frame-pointer=all");
+}
+
+#[test]
+fn extra_llc_allows_frame_pointer_none_on_x86_64() {
+    let mut c = cfg();
+    c.extra_llc("-frame-pointer=none");
+    assert!(c.llc_args.iter().any(|a| a == "-frame-pointer=none"));
 }
 
 #[test]

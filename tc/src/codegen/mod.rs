@@ -557,9 +557,9 @@ out.copy_from_slice(bytes);",
 
         match self.module {
             Module::Windows(module) if module.flat_dos => {
-                // DOS/4GW's flat selectors (runtime::dos): code 0x170, data 0x178.
+                // DOS/4GW's flat selectors (dos::flat): ring-3 LDT code 0x177, data 0x17f.
                 self.line(format!(
-                    "regs.esp = {:#x}; regs.cs = 0x170; regs.ds = 0x178; regs.es = 0x178; regs.ss = 0x178;",
+                    "regs.esp = {:#x}; regs.cs = 0x177; regs.ds = 0x17f; regs.es = 0x17f; regs.ss = 0x17f;",
                     module.initial_esp
                 ));
             }
@@ -787,7 +787,7 @@ regs.esp = {stack_pointer:#x};
                     .collect();
                 list.sort();
                 bail!(
-                    "tc IR: strict IR mode rejected whole-module blocker ({why})\n  non-IR functions: {}",
+                    "tc IR: whole-module blocker ({why})\n  non-IR functions: {}",
                     list.join(" ")
                 );
             }
@@ -986,7 +986,7 @@ regs.esp = {stack_pointer:#x};
             // refused function is a build error naming every such function (H191); without it,
             // refused functions run in the interpreter (F1 / R4).
             if self.strict_ir
-                && let Some(e) = refused.error()
+                && let Some(e) = refused.error("--strict-ir")
             {
                 bail!("{e}");
             }

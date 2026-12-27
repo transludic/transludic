@@ -445,7 +445,8 @@ impl Fe<'_> {
             }
         };
         let zero = self.c(0);
-        let rights = self.ask_dos(LAR, sel, zero);
+        let for_lsl = self.c(u32::from(i.mnemonic() == Mnemonic::Lsl));
+        let rights = self.ask_dos(LAR, sel, for_lsl);
         let v = if i.mnemonic() == Mnemonic::Lar {
             rights
         } else {

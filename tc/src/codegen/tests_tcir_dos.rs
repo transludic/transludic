@@ -694,3 +694,109 @@ fn addr16_rep_outsb_and_lea_rules() {
     let cmp16 = lower(&[(0x1000, &[0x67, 0x26, 0x80, 0x3f, 0x77, 0xc3])]);
     assert_eq!(count(&cmp16, is_base), 1, "67 26 cmp es:[bx] adds ES base");
 }
+
+/// F6 (ticket 2743): the seven `lock` memory forms that IR leaves to interpreter steps
+/// (`not`, `neg`, `adc`, `sbb`, `bts`, `btr`, `btc`) lower cleanly via `Kind::Step` in both
+/// 32-bit Windows and flat DOS IR mode without refusing the function or stopping.
+#[test]
+fn f6_lock_step_forms_lower_in_win32_and_flat_dos() {
+    let steps = super::tcir_steps::Steps::default();
+    let cases: [(&str, &[u8]); 7] = [
+        ("lock not [ecx]", &[0xf0, 0xf7, 0x11]),
+        ("lock neg [ecx]", &[0xf0, 0xf7, 0x19]),
+        ("lock adc [ecx], eax", &[0xf0, 0x11, 0x01]),
+        ("lock sbb [ecx], eax", &[0xf0, 0x19, 0x01]),
+        ("lock bts [ecx], eax", &[0xf0, 0x0f, 0xab, 0x01]),
+        ("lock btr [ecx], eax", &[0xf0, 0x0f, 0xb3, 0x01]),
+        ("lock btc [ecx], eax", &[0xf0, 0x0f, 0xbb, 0x01]),
+    ];
+    for flat_dos in [false, true] {
+        for (name, op) in cases {
+            let mut full = op.to_vec();
+            full.push(0xc3);
+            let blocks = super::tests::blocks32(&[(0x1000, &full)]);
+            let first = match &blocks[&0x1000].ty {
+                crate::BlockType::Instrs(is) => &is[0].iced,
+                _ => panic!("expected instrs"),
+            };
+            assert!(
+                !super::tcir_steps::lowered(first, None, flat_dos),
+                "{name} (flat_dos={flat_dos}) should be stepped rather than lowered directly"
+            );
+            assert!(
+                steps.comes_back(first, None, flat_dos),
+                "{name} (flat_dos={flat_dos}) must be a supported Kind::Step form"
+            );
+            let mut state = module(flat_dos);
+            state.ir_steps = Some(super::Steps::default());
+            let next_pc = 0x1000 + op.len() as u32;
+            let code_blks = super::tests::blocks32(&[(0x1000, op), (next_pc, &[0xc3])]);
+            let part = partition(&[(0x1000, &[0x1000, next_pc])], &[]);
+            let r = CodeGen::new(&state, false, false, false)
+                .try_ir(&part.funcs[0], &part, &code_blks)
+                .unwrap_or_else(|e| panic!("{name} (flat_dos={flat_dos}) refused: {e:x?}"));
+            assert!(
+                r.blocks.iter().any(|b| b.ops.iter().any(|o| matches!(
+                    o,
+                    ir::Op::Br(ir::Target::Out(ir::Exit {
+                        kind: ir::EXIT_TRAP,
+                        ..
+                    }))
+                ))),
+                "{name} (flat_dos={flat_dos}) should emit a step Trap exit"
+            );
+        }
+    }
+}
+
+/// F6 (`TC_FOLD_LOW` / `guest-fold`): 32-bit Windows IR mode folds guest addresses to the low
+/// 512 MiB (`& 0x1fffffff`) and emits `ir_mode_check!(fold ABI)` across portable, native, and
+/// wasm32 LLVM outputs.
+#[test]
+fn f6_fold_low_emits_folded_ir_and_mode_check() {
+    // 0x1000: mov eax, [ecx]; mov [edx], eax; ret
+    let code: [(u32, &[u8]); 1] = [(0x1000, &[0x8b, 0x01, 0x89, 0x02, 0xc3])];
+    let blocks = super::tests::blocks32(&code);
+    let part = partition(&[(0x1000, &[0x1000])], &[]);
+
+    for fold_low in [false, true] {
+        let state = module(false);
+        let mut cg = CodeGen::new(&state, false, false, false);
+        cg.fold_low = fold_low;
+        let mut ir = super::tcir::Ir::default();
+        let f = &part.funcs[0];
+        let r = cg.try_ir(f, &part, &blocks).unwrap();
+        cg.gen_ir_wrapper(f, &part, crate::llvm::tc_return_leaf(&r));
+        ir.regions.push(r);
+        let dir = std::env::temp_dir().join(format!(
+            "tc-ir-fold-{}-{}",
+            std::process::id(),
+            fold_low as u8
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        cg.finish_ir(dir.to_str().unwrap(), &ir, &part, None)
+            .unwrap();
+        for suffix in ["ir/t_1000.ll", "ir/t_1000.ll-x86_64", "ir/t_1000.ll-wasm32"] {
+            let ll = std::fs::read_to_string(dir.join(suffix)).unwrap();
+            assert_eq!(
+                ll.contains("and i32") && ll.contains("536870911"),
+                fold_low,
+                "fold_low={fold_low} {suffix}:\n{ll}"
+            );
+        }
+        let want_check = if fold_low {
+            format!(
+                "runtime::ir_mode_check!(fold {});\n",
+                runtime::exit_kind::ABI
+            )
+        } else {
+            format!("runtime::ir_mode_check!({});\n", runtime::exit_kind::ABI)
+        };
+        assert!(
+            cg.buf.contains(&want_check),
+            "fold_low={fold_low}: want {want_check:?} in {}",
+            cg.buf
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
