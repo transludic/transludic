@@ -2346,6 +2346,10 @@ pub fn changed_range(old: &[u8], new: &[u8]) -> Option<(usize, usize)> {
 }
 
 #[cfg(test)]
+#[path = "tests_map_pointer.rs"]
+mod tests_map_pointer;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2353,25 +2357,6 @@ mod tests {
     const RGB: u32 = 0x1907;
     const BGRA: u32 = 0x80e1;
     const RGBA8: u32 = 0x8058;
-
-    /// Khronos ARB_vertex_buffer_object, BUFFER_MAP_POINTER: the pointer the map handed out
-    /// (here the start of the mapped range), NULL while the buffer isn't mapped.
-    #[test]
-    fn the_map_pointer_follows_the_mapping() {
-        let mut b = Buf {
-            map_mem: 0x9000,
-            ..Buf::default()
-        };
-        assert_eq!(b.mapped_at(), 0);
-        b.map = Some(Mapping {
-            offset: 16,
-            len: 4,
-            access: 1,
-        });
-        assert_eq!(b.mapped_at(), 0x9010);
-        b.map = None;
-        assert_eq!(b.mapped_at(), 0);
-    }
 
     #[test]
     fn changed_range_matches_bytewise() {

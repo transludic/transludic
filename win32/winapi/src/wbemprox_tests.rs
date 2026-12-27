@@ -15,6 +15,8 @@
 //! - learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-videocontroller
 //! - learn.microsoft.com/en-us/windows/win32/wmisdk/wmi-error-constants
 //! - learn.microsoft.com/en-us/windows/win32/wmisdk/numbers
+//! - learn.microsoft.com/en-us/windows/win32/api/unknwn/nf-unknwn-iunknown-queryinterface(refiid_void)
+//! - learn.microsoft.com/en-us/windows/win32/api/combaseapi/nf-combaseapi-cocreateinstance
 use super::*;
 use crate::test_util::{context, in_own_process};
 
