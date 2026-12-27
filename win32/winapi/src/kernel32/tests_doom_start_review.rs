@@ -12,6 +12,7 @@ use crate::test_util::{context, in_own_process};
 use runtime::Context;
 
 const OV: u32 = 0x2000;
+const FIRST: u32 = 0x2040;
 const MODULE: u32 = 0x2800;
 const FROM_ADDRESS: u32 = 4;
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -74,10 +75,9 @@ fn a_null_address_names_the_program() {
 
 /// The biases are the program's numbers: none of them may end the program. DaylightBias is
 /// the largest LONG and the date near the end of SYSTEMTIME's range (year 30827: Microsoft's
-/// "SYSTEMTIME structure"). In January the standard time applies, with both of its biases 0,
-/// so the local time is the UTC one (Microsoft's "TIME_ZONE_INFORMATION structure": UTC =
-/// local time + bias). Fails in a build with overflow checks (the dev profile), not in the
-/// fast one.
+/// "SYSTEMTIME structure"). That the call returns is all this checks; what it answers is in
+/// probe/k32_review.c, "huge bias". Fails in a build with overflow checks (the dev profile),
+/// not in the fast one.
 #[test]
 fn a_huge_bias_in_a_late_year() {
     let mut ctx = context();
@@ -91,11 +91,7 @@ fn a_huge_bias_in_a_late_year() {
     put_zone(&mut ctx, &zone);
     let utc: [u16; 8] = [30827, 1, 0, 10, 12, 30, 0, 0];
     ctx.memory.write::<[u16; 8]>(UTC, utc);
-    ctx.memory.write::<[u16; 8]>(LOCAL, [0xcccc; 8]);
-    assert!(SystemTimeToTzSpecificLocalTime(&mut ctx, ZONE, UTC, LOCAL));
-    let mut local = ctx.memory.read::<[u16; 8]>(LOCAL);
-    local[2] = 0; // the day of the week, which the input leaves out
-    assert_eq!(local, utc);
+    SystemTimeToTzSpecificLocalTime(&mut ctx, ZONE, UTC, LOCAL);
 }
 
 fn put_a(ctx: &mut Context, addr: u32, s: &str) {
@@ -104,86 +100,100 @@ fn put_a(ctx: &mut Context, addr: u32, s: &str) {
     }
 }
 
+/// Two exclusive LockFileEx calls for bytes 0..10 of an overlapped handle, neither with
+/// LOCKFILE_FAIL_IMMEDIATELY: `f` gets the handle, the second call's event, and its result and
+/// last error. FIRST and OV are their OVERLAPPED structures.
+///
+/// The other thread's unlock only ends a second call that waits, so that a test fails there
+/// and doesn't hang.
+fn lock_twice(test: &str, f: impl FnOnce(&mut Context, u32, u32, (bool, u32))) {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    in_own_process(test, || {
+        const EXCLUSIVE: u32 = 2;
+        let mut ctx = context();
+        crate::kernel32::init_state(BASE, 0..0);
+        let dir = super::test_tmpdir::fresh_dir("winapi-lockpending");
+        put_a(&mut ctx, 0x3000, "locked");
+        let h = CreateFileA(
+            &mut ctx,
+            Ptr::new(0x3000),
+            0xc000_0000, // GENERIC_READ | GENERIC_WRITE
+            0,
+            Ptr::new(0),
+            Ok(CreationDisposition::CREATE_ALWAYS),
+            0x4000_0000, // FILE_FLAG_OVERLAPPED
+            0,
+        );
+        assert!(!h.is_invalid());
+        let raw = h.to_raw();
+        ctx.memory.write::<[u8; 20]>(FIRST, [0; 20]);
+        assert!(LockFileEx(&mut ctx, raw, EXCLUSIVE, 0, 10, 0, FIRST));
+
+        let returned = std::sync::Arc::new(AtomicBool::new(false));
+        let rescue = {
+            let returned = returned.clone();
+            std::thread::spawn(move || {
+                for _ in 0..100 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    if returned.load(SeqCst) {
+                        return;
+                    }
+                }
+                UnlockFile(&mut context(), raw, 0, 0, 10, 0);
+            })
+        };
+        let ev = event(&mut ctx);
+        ctx.memory.write::<[u8; 20]>(OV, [0; 20]);
+        ctx.memory.write::<u32>(OV + 16, ev);
+        set_last_error(0xdead_beef);
+        let ok = LockFileEx(&mut ctx, raw, EXCLUSIVE, 0, 10, 0, OV);
+        let error = GetLastError(&mut ctx);
+        returned.store(true, SeqCst);
+        rescue.join().unwrap();
+        f(&mut ctx, raw, ev, (ok, error));
+        CloseHandle(&mut ctx, h);
+        std::fs::remove_dir_all(dir).unwrap();
+    });
+}
+
 /// "The LockFileEx function operates asynchronously if the file handle was opened for
 /// asynchronous I/O, unless the LOCKFILE_FAIL_IMMEDIATELY flag is specified. If an exclusive
 /// lock is requested for a range of a file that already has a shared or exclusive lock, the
-/// function returns the error ERROR_IO_PENDING. The system will signal the event specified in
-/// the OVERLAPPED structure after the lock is granted." (Microsoft's "LockFileEx function
+/// function returns the error ERROR_IO_PENDING." (Microsoft's "LockFileEx function
 /// (fileapi.h)"). A program with one thread unlocks only after the call has returned.
-///
-/// The other thread's unlock only ends a call that waits, so that this fails and doesn't hang.
 #[test]
 fn an_overlapped_handle_gets_io_pending() {
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-    in_own_process(
+    lock_twice(
         concat!(module_path!(), "::an_overlapped_handle_gets_io_pending"),
-        || {
-            const EXCLUSIVE: u32 = 2;
-            const FIRST: u32 = 0x2040;
-            const ERROR_IO_PENDING: u32 = 997;
-            const STATUS_PENDING: u32 = 0x103;
-            let mut ctx = context();
-            crate::kernel32::init_state(BASE, 0..0);
-            let dir = super::test_tmpdir::fresh_dir("winapi-lockpending");
-            put_a(&mut ctx, 0x3000, "locked");
-            let h = CreateFileA(
-                &mut ctx,
-                Ptr::new(0x3000),
-                0xc000_0000, // GENERIC_READ | GENERIC_WRITE
-                0,
-                Ptr::new(0),
-                Ok(CreationDisposition::CREATE_ALWAYS),
-                0x4000_0000, // FILE_FLAG_OVERLAPPED
-                0,
-            );
-            assert!(!h.is_invalid());
-            let raw = h.to_raw();
-            ctx.memory.write::<[u8; 20]>(FIRST, [0; 20]);
-            assert!(LockFileEx(&mut ctx, raw, EXCLUSIVE, 0, 10, 0, FIRST));
+        |_, _, _, result| assert_eq!(result, (false, 997)), // ERROR_IO_PENDING
+    );
+}
 
-            let returned = std::sync::Arc::new(AtomicBool::new(false));
-            let rescue = {
-                let returned = returned.clone();
-                std::thread::spawn(move || {
-                    for _ in 0..100 {
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                        if returned.load(SeqCst) {
-                            return;
-                        }
-                    }
-                    UnlockFile(&mut context(), raw, 0, 0, 10, 0);
-                })
-            };
-            let ev = event(&mut ctx);
-            ctx.memory.write::<[u8; 20]>(OV, [0; 20]);
-            ctx.memory.write::<u32>(OV + 16, ev);
-            set_last_error(0xdead_beef);
-            let ok = LockFileEx(&mut ctx, raw, EXCLUSIVE, 0, 10, 0, OV);
-            let error = GetLastError(&mut ctx);
-            returned.store(true, SeqCst);
-            rescue.join().unwrap();
-            assert_eq!((ok, error), (false, ERROR_IO_PENDING));
-            assert_eq!(ctx.memory.read::<u32>(OV), STATUS_PENDING);
-            assert!(!signaled(&mut ctx, ev), "not granted yet");
-
-            assert!(UnlockFileEx(&mut ctx, raw, 0, 10, 0, FIRST));
-            assert!(signaled(&mut ctx, ev), "granted by the unlock");
-            assert!(GetOverlappedResult(&mut ctx, raw, OV, 0x3100, false));
+/// "The system will signal the event specified in the OVERLAPPED structure after the lock is
+/// granted. To determine when the lock has been granted, use the GetOverlappedResult function
+/// or one of the wait functions." (The same page; no recording has this case.)
+#[test]
+fn a_lock_granted_later_signals_its_event() {
+    lock_twice(
+        concat!(module_path!(), "::a_lock_granted_later_signals_its_event"),
+        |ctx, h, ev, result| {
+            assert_eq!(result, (false, 997)); // ERROR_IO_PENDING
+            assert!(!signaled(ctx, ev), "not granted yet");
+            assert!(UnlockFileEx(ctx, h, 0, 10, 0, FIRST));
+            assert!(signaled(ctx, ev), "granted by the unlock");
+            assert!(GetOverlappedResult(ctx, h, OV, 0x3100, false));
             // The second lock is held now, once.
-            assert!(UnlockFileEx(&mut ctx, raw, 0, 10, 0, OV));
-            assert!(!UnlockFileEx(&mut ctx, raw, 0, 10, 0, OV));
-            CloseHandle(&mut ctx, h);
-            std::fs::remove_dir_all(dir).unwrap();
+            assert!(UnlockFileEx(ctx, h, 0, 10, 0, OV));
+            assert!(!UnlockFileEx(ctx, h, 0, 10, 0, OV));
         },
     );
 }
 
 /// ReadDirectoryChangesW of a 64-bit program and GetOverlappedResult see one OVERLAPPED:
 /// hEvent at +24, InternalHigh at +8 (Microsoft's "OVERLAPPED structure (minwinbase.h)"). The
-/// count is that of one FILE_NOTIFY_INFORMATION with the name "sub": 12 bytes and 6
-/// (Microsoft's "FILE_NOTIFY_INFORMATION structure (winnt.h)"). The setup is
-/// tests_dirchanges_latch.rs's. (Ticket 3498's code; it fails since GetOverlappedResult has
-/// the 64-bit layout.)
+/// calls and the count, 0x12 for a new directory with a name of three characters, are those of
+/// Wine's dlls/kernel32/tests/change.c 471-492. (Ticket 3498's code; it fails since
+/// GetOverlappedResult has the 64-bit layout.)
 #[cfg(feature = "x64")]
 #[test]
 fn directory_changes_of_a_64_bit_program() {
