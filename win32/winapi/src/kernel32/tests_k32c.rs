@@ -75,27 +75,55 @@ fn heap_query_information() {
                 0x1234_0000,
                 0,
                 0x2004,
-                4,
+                crate::Uptr(4),
                 0x2000
             )),
             (false, 998)
         );
         assert_eq!(ctx.memory.read::<u32>(0x2000), 0);
         assert_eq!(
-            err_of(super::HeapQueryInformation(&mut ctx, heap, 0, 0, 0, 0x2000)),
+            err_of(super::HeapQueryInformation(
+                &mut ctx,
+                heap,
+                0,
+                0,
+                crate::Uptr(0),
+                0x2000
+            )),
             (false, 122)
         );
         assert_eq!(ctx.memory.read::<u32>(0x2000), 4);
         assert_eq!(
-            err_of(super::HeapQueryInformation(&mut ctx, heap, 0, 0, 0, 0)),
+            err_of(super::HeapQueryInformation(
+                &mut ctx,
+                heap,
+                0,
+                0,
+                crate::Uptr(0),
+                0
+            )),
             (false, 122)
         );
         ctx.memory.write::<u32>(0x2004, 0xdead_beef);
-        assert!(super::HeapQueryInformation(&mut ctx, heap, 0, 0x2004, 5, 0));
+        assert!(super::HeapQueryInformation(
+            &mut ctx,
+            heap,
+            0,
+            0x2004,
+            crate::Uptr(5),
+            0
+        ));
         assert_eq!(ctx.memory.read::<u32>(0x2004), 0);
         // Wine's RtlQueryHeapInformation: another class is STATUS_INVALID_INFO_CLASS.
         assert_eq!(
-            err_of(super::HeapQueryInformation(&mut ctx, heap, 1, 0x2004, 4, 0)),
+            err_of(super::HeapQueryInformation(
+                &mut ctx,
+                heap,
+                1,
+                0x2004,
+                crate::Uptr(4),
+                0
+            )),
             (false, 87)
         );
     });

@@ -101,7 +101,14 @@ fn four_bytes_32() {
         assert_eq!(GetProcessHeaps(&mut ctx, 1, OUT), 1);
         let heap = four(&ctx, OUT, "GetProcessHeaps");
         poison(&mut ctx);
-        assert!(HeapQueryInformation(&mut ctx, heap, 0, OUT2, 4, OUT));
+        assert!(HeapQueryInformation(
+            &mut ctx,
+            heap,
+            0,
+            OUT2,
+            crate::Uptr(4),
+            OUT
+        ));
         assert_eq!(four(&ctx, OUT, "HeapQueryInformation"), 4);
 
         poison(&mut ctx);
@@ -395,6 +402,9 @@ mod x64 {
             assert_eq!(stored(&ctx, OUT, "HeapQueryInformation"), 4);
             // The information itself is a ULONG.
             assert_eq!(ctx.memory.read::<u32>(OUT2 + 4), 0xcccc_cccc);
+            // A SIZE_T of 4 GB is room enough, not 0 bytes.
+            let args = [heap, 0, out2, 0x1_0000_0000, out];
+            assert_eq!(call_win64(&mut ctx, HeapQueryInformation_win64, &args), 1);
 
             poison(&mut ctx);
             let args = [PROCESS, out, out2];

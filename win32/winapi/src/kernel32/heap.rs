@@ -1637,7 +1637,7 @@ pub fn HeapQueryInformation(
     HeapHandle: HANDLE,
     HeapInformationClass: u32,
     HeapInformation: u32,
-    HeapInformationLength: u32,
+    HeapInformationLength: crate::Uptr,
     ReturnLength: u32,
 ) -> bool {
     if heap_information_absent("HeapQueryInformation") {
@@ -1657,7 +1657,7 @@ pub fn HeapQueryInformation(
         crate::guest::bad_pointer("HeapQueryInformation", ReturnLength);
         return false;
     }
-    if HeapInformationLength < 4 {
+    if HeapInformationLength.0 < 4 {
         kernel32::set_last_error(122); // ERROR_INSUFFICIENT_BUFFER
         return false;
     }

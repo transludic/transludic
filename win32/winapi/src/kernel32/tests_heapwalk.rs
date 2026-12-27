@@ -57,7 +57,14 @@ fn walk(ctx: &mut runtime::Context, heap: u32) -> (Vec<Entry>, u32) {
 
 fn query(ctx: &mut runtime::Context, heap: u32) -> u32 {
     ctx.memory.write::<u32>(INFO, 0xdead);
-    assert!(HeapQueryInformation(ctx, heap, 0, INFO, 4, SIZE));
+    assert!(HeapQueryInformation(
+        ctx,
+        heap,
+        0,
+        INFO,
+        crate::Uptr(4),
+        SIZE
+    ));
     assert_eq!(ctx.memory.read::<u32>(SIZE), 4);
     ctx.memory.read::<u32>(INFO)
 }
