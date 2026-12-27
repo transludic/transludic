@@ -20,7 +20,7 @@
 
 use runtime::Context;
 
-use super::{block, ms::ms_crt_for, read_ptr, state, write_ptr};
+use super::{block, ms::ms_crt, read_ptr, state, write_ptr};
 
 /// The zone's numbers, as the variables hold them.
 #[derive(Clone, Copy, Debug)]
@@ -144,7 +144,7 @@ fn tzset(ctx: &mut Context) {
             super::strftime::tzname(ctx, true),
         ]
     } else {
-        let parsed = parse_tz(&tz, ms_crt_for(ctx));
+        let parsed = parse_tz(&tz, ms_crt());
         ctx.memory.write::<i32>(t, parsed.timezone);
         ctx.memory.write::<i32>(d, parsed.daylight);
         parsed.names

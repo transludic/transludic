@@ -29,11 +29,7 @@
 
 use runtime::Context;
 
-use super::{
-    EINVAL, ERANGE, Tls,
-    ms::{ms_crt, ms_crt_for},
-    set_errno, tls, tz,
-};
+use super::{EINVAL, ERANGE, Tls, ms::ms_crt, set_errno, tls, tz};
 
 /// _MAX__TIME64_T: 3001-01-01 07:59:59 UTC (Wine's msvcrt.h).
 // provenance: wine-data dlls/msvcrt/msvcrt.h _MAX__TIME64_T
@@ -139,7 +135,7 @@ fn thread_tm(ctx: &mut Context, tm: &Tm) -> u32 {
 /// errno for a time out of range: EINVAL in Wine's runtimes, untouched in Microsoft's
 /// msvcrt.dll and msvcr71.
 fn out_of_range(ctx: &mut Context) {
-    if !ms_crt_for(ctx) {
+    if !ms_crt() {
         set_errno(ctx, EINVAL);
     }
 }
@@ -160,17 +156,13 @@ fn null_time(what: &'static str) {
 
 /// gmtime's range of times.
 // provenance: wine-informed dlls/msvcrt/time.c MIN_GMTIME64_TIME MAX_GMTIME64_TIME
-// Wine: dlls/msvcrt/time.c: msvcr70-120 -43200.._MAX__TIME64_T + 46800 (msvcrt.dll, which a
-// 64-bit program gets, 0.._MAX__TIME64_T). Microsoft's 32-bit msvcrt.dll and msvcr71 take no
-// negative time, and msvcr71's _gmtime64 goes to _MAX__TIME64_T + 46800 (tools/wineprobe/msvcrt_time; msvcrt.dll 6.00 has no
+// Wine: dlls/msvcrt/time.c: msvcr70-120 -43200.._MAX__TIME64_T + 46800 (msvcrt.dll 0..
+// _MAX__TIME64_T). Microsoft's msvcrt.dll and msvcr71 take no negative time, and msvcr71's
+// _gmtime64 goes to _MAX__TIME64_T + 46800 (tools/wineprobe/msvcrt_time; msvcrt.dll 6.00 has no
 // 64-bit functions, so msvcr71's answer stands for msvcrt.dll's too).
-fn gmtime_range(ctx: &Context) -> std::ops::RangeInclusive<i64> {
-    if ms_crt_for(ctx) {
-        0..=MAX_TIME64 + 46_800
-    } else {
-        // (The same as the _s forms'.)
-        gmtime_s_range()
-    }
+fn gmtime_range() -> std::ops::RangeInclusive<i64> {
+    let min = if ms_crt() { 0 } else { -43_200 };
+    min..=MAX_TIME64 + 46_800
 }
 
 /// The _s forms' range (Wine's functions only: msvcrt.dll and msvcr80+): Wine's,
@@ -187,8 +179,8 @@ fn gmtime_s_range() -> std::ops::RangeInclusive<i64> {
 /// localtime's range: Wine's 0.._MAX__TIME64_T; Microsoft's takes the times its _gmtime64 does
 /// (msvcr71's _localtime64(_MAX__TIME64_T + 1) is a time, tools/wineprobe/msvcrt_time).
 // provenance: wine-informed dlls/msvcrt/time.c _localtime64_s
-fn localtime_range(ctx: &Context) -> std::ops::RangeInclusive<i64> {
-    if ms_crt_for(ctx) {
+fn localtime_range() -> std::ops::RangeInclusive<i64> {
+    if ms_crt() {
         0..=MAX_TIME64 + 46_800
     } else {
         0..=MAX_TIME64
@@ -203,7 +195,7 @@ fn localtime_range(ctx: &Context) -> std::ops::RangeInclusive<i64> {
 pub(super) fn local_tm(ctx: &mut Context, t: i64) -> Tm {
     let zone = tz::zone(ctx);
     let std = t.saturating_sub(i64::from(zone.timezone));
-    let dst = tz::in_dst(zone, std, ms_crt_for(ctx));
+    let dst = tz::in_dst(zone, std, ms_crt());
     fields(
         if dst {
             std.saturating_sub(i64::from(zone.dstbias))
@@ -218,7 +210,7 @@ pub(super) fn local_tm(ctx: &mut Context, t: i64) -> Tm {
 /// -1 (Microsoft's leave it alone).
 // Wine: dlls/msvcrt/time.c _gmtime64 / _localtime64 (the _s form on data->time_buffer).
 fn invalid_thread_tm(ctx: &mut Context) {
-    if !ms_crt_for(ctx) {
+    if !ms_crt() {
         thread_tm(ctx, &INVALID_TM);
     }
 }
@@ -272,7 +264,7 @@ pub fn _gmtime64(ctx: &mut Context, t: u32) -> u32 {
 }
 
 fn gmtime_of(ctx: &mut Context, t: i64) -> u32 {
-    if !gmtime_range(ctx).contains(&t) {
+    if !gmtime_range().contains(&t) {
         out_of_range(ctx);
         invalid_thread_tm(ctx);
         return 0;
@@ -349,7 +341,7 @@ pub fn _localtime64(ctx: &mut Context, t: u32) -> u32 {
 }
 
 fn localtime_of(ctx: &mut Context, t: i64) -> u32 {
-    if !localtime_range(ctx).contains(&t) {
+    if !localtime_range().contains(&t) {
         out_of_range(ctx);
         invalid_thread_tm(ctx);
         return 0;
@@ -452,7 +444,7 @@ fn mktime_ms(ctx: &mut Context, at: u32, wide: bool) -> i64 {
     } else {
         t <= i64::from(i32::MAX)
     };
-    if t < 0 || !in_range || !localtime_range(ctx).contains(&t) {
+    if t < 0 || !in_range || !localtime_range().contains(&t) {
         return -1;
     }
     let out = local_tm(ctx, t);
@@ -491,11 +483,11 @@ fn mktime_wine(ctx: &mut Context, at: u32, local: bool) -> i64 {
     if local {
         let zone = tz::zone(ctx);
         let bias = i64::from(zone.dstbias);
-        dst = tz::in_dst(zone, wall, ms_crt_for(ctx));
+        dst = tz::in_dst(zone, wall, ms_crt());
         let isdst = tm[8];
         if (isdst <= -1 && dst) || isdst >= 1 {
             t = wall.wrapping_add(bias);
-            if tz::in_dst(zone, t, ms_crt_for(ctx)) {
+            if tz::in_dst(zone, t, ms_crt()) {
                 dst = true;
             } else {
                 shown = t;
@@ -523,7 +515,7 @@ pub fn _mktime64(ctx: &mut Context, tm: u32) -> i64 {
         null_time("_mktime64");
         return -1;
     }
-    if ms_crt_for(ctx) {
+    if ms_crt() {
         mktime_ms(ctx, tm, true)
     } else {
         mktime_wine(ctx, tm, true)
@@ -539,7 +531,7 @@ pub fn _mktime32(ctx: &mut Context, tm: u32) -> i32 {
         null_time("mktime");
         return -1;
     }
-    let t = if ms_crt_for(ctx) {
+    let t = if ms_crt() {
         mktime_ms(ctx, tm, false)
     } else {
         mktime_wine(ctx, tm, true)
@@ -869,18 +861,15 @@ pub fn _wstrtime_s(ctx: &mut Context, buf: u32, size: u32) -> i32 {
 // untouched, and so is an empty result (strftime's 0); the buffer is max * 2.
 #[win32_derive::dllexport(cdecl)]
 pub fn wcsftime(ctx: &mut Context, out: u32, max: u32, format: u32, tm: u32) -> u32 {
-    let ms = ms_crt_for(ctx);
+    let ms = ms_crt();
     if format == 0 {
         null_time("wcsftime");
         set_errno(ctx, EINVAL);
         return 0;
     }
     let wfmt = ctx.memory.read_wstr(format).into_vec();
-    let narrow: Vec<u8> = wfmt.iter().map_while(|&u| u8::try_from(u).ok()).collect();
-    let cut = narrow.len() < wfmt.len();
-    // A 64-bit program's msvcrt.dll formats what comes before such a character, with EILSEQ
-    // (the recording in tests_crt_rules_x64.rs).
-    if cut && !ctx.cpu.long_mode() {
+    let narrow: Option<Vec<u8>> = wfmt.iter().map(|&u| u8::try_from(u).ok()).collect();
+    let Some(narrow) = narrow else {
         set_errno(ctx, if ms { super::EILSEQ } else { EINVAL });
         if !ms && out != 0 && max != 0 {
             ctx.memory.write::<u16>(out, 0);
@@ -927,9 +916,6 @@ pub fn wcsftime(ctx: &mut Context, out: u32, max: u32, format: u32, tm: u32) -> 
         // Microsoft's strftime sets no errno (issue 0735), and msvcr71's wcsftime(L"%") is 0
         // with errno and the buffer untouched (tools/wineprobe/msvcrt_time).
         super::set_errno(ctx, errno_before);
-    }
-    if cut {
-        super::set_errno(ctx, super::EILSEQ);
     }
     let text = if n == 0 {
         Vec::new()

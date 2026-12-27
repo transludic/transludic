@@ -427,7 +427,7 @@ pub(super) fn strftime_any(
     tm: u32,
     td: u32,
 ) -> u32 {
-    if super::ms::ms_crt_for(ctx) {
+    if super::ms::ms_crt() {
         if let Some(n) = strftime_ms(ctx, str, max, format, tm, td) {
             return n;
         }
