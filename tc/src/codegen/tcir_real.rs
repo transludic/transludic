@@ -444,11 +444,14 @@ impl CodeGen<'_> {
                 list.join(", ")
             );
         }
-        if self
+        let mut extern_blocks: Vec<(u32, String)> = self
             .blocks
-            .values()
-            .any(|b| matches!(b.ty, crate::BlockType::Extern(_)))
-        {
+            .iter()
+            .filter(|(_, b)| matches!(b.ty, crate::BlockType::Extern(_)))
+            .map(|(&addr, b)| (addr, b.name()))
+            .collect();
+        extern_blocks.sort_by_key(|&(a, _)| a);
+        if extern_blocks.iter().any(|(_, name)| name != "::dos::exit") {
             bail!("--extern blocks are not supported in real-mode IR");
         }
         let blockers = tcir::IrBlockers {
@@ -507,7 +510,7 @@ impl CodeGen<'_> {
         }
         self.write_lists(outdir, &ir, &part, self.blocks)?;
         self.stop_if_wrong()?;
-        if let Some(err) = refused.error() {
+        if let Some(err) = refused.error("16-bit real-mode IR requires every function to lower") {
             bail!("{err}");
         }
 
@@ -573,8 +576,17 @@ impl CodeGen<'_> {
         }
         write_if_changed(&format!("{outdir}/build.rs"), tcir::BUILD_RS.as_bytes())?;
 
-        // Emit empty BLOCKS and complete FUNCS (every IR entry PC, including split continuations).
-        self.line("pub const BLOCKS: runtime::CodeMap<ContFn> = runtime::CodeMap::EMPTY;");
+        // Emit BLOCKS (empty unless .COM system hooks such as `::dos::exit` are registered) and
+        // complete FUNCS (every IR entry PC, including split continuations).
+        if extern_blocks.is_empty() {
+            self.line("pub const BLOCKS: runtime::CodeMap<ContFn> = runtime::CodeMap::EMPTY;");
+        } else {
+            let map = crate::tables::code_map(&extern_blocks, "ContFn", self.code_map_range())
+                .map_err(|e| anyhow::anyhow!("BLOCKS: {e}"))?;
+            self.line(format!(
+                "pub const BLOCKS: runtime::CodeMap<ContFn> = {map};\n"
+            ));
+        }
         let mut func_rows: BTreeMap<u32, String> = BTreeMap::new();
         for r in &ir.regions {
             let name = Self::func_name(r.pc);

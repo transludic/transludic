@@ -949,7 +949,7 @@ regs.esp = {stack_pointer:#x};
             // refused function is a build error naming every such function (H191); without it,
             // refused functions run in the interpreter (F1 / R4).
             if self.strict_ir
-                && let Some(e) = refused.error()
+                && let Some(e) = refused.error("--strict-ir")
             {
                 bail!("{e}");
             }

@@ -1,17 +1,16 @@
 //! F3 (ticket 2854): `TC_COVERAGE=1` and `TC_COVERAGE=counts` in tc IR mode.
 //!
 //! Proves:
-//! 1. `coverage.map` generated under IR mode (`TC_IR=all`) is byte-for-byte identical to Rust
-//!    mode (`TC_IR=off`) for both `TC_COVERAGE=1` (`Mode::Flags`) and `TC_COVERAGE=counts`
-//!    (`Mode::Counts`), including blocks LLVM merges/folds, thunks, switches, `icall`, `ijmp`,
-//!    API hints, and `gap` blocks.
+//! 1. `coverage.map` generated under IR mode matches the exact hand-checked map for every
+//!    module kind (32-bit Windows, flat 32-bit DOS, real-mode 16-bit DOS, and 64-bit Windows)
+//!    in both `TC_COVERAGE=1` (`Mode::Flags`) and `TC_COVERAGE=counts` (`Mode::Counts`),
+//!    including blocks LLVM merges/folds, thunks, switches, `icall`, `ijmp`, API hints, `gap`
+//!    blocks, and per-block `@tcir_cov_tick` instruction counts.
 //! 2. Generated Rust exports the module coverage array under `#[unsafe(export_name = "tcir_cov_...")]`
 //!    and calls `cov_register()` from `init`, and emitted `.ll`, `.ll-x86_64`, `.ll-aarch64`,
 //!    and `.ll-wasm32` reference the exact same symbol (and `@tcir_cov_tick` in `Counts` mode).
 //! 3. When `TC_COVERAGE` is off (`Mode::Off`), emitted `.ll` / `.ll-x86_64` / `.ll-aarch64` /
 //!    `.ll-wasm32` contain zero coverage declarations or instructions.
-//! 4. Flat DOS, real-mode DOS (`tcir_real`), and 64-bit Windows (`tcir_long`) all support
-//!    `TC_COVERAGE=1` and `TC_COVERAGE=counts` in IR mode.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -153,26 +152,48 @@ fn generate_win(
 }
 
 #[test]
-fn coverage_map_and_ir_symbols() {
+fn coverage_win32_map_and_ir_symbols() {
     let state = rich_win32_state();
+    let expected_addrs: &[u32] = &[
+        0x40_1000, 0x40_1004, 0x40_1008, 0x40_1010, 0x40_1015, 0x40_101a, 0x40_101d, 0x40_1020,
+        0x40_1026, 0x40_1060, 0x40_1070, 0x40_1080, 0x40_1082, 0x40_1086, 0x40_1090, 0x40_1094,
+        0x40_10a0, 0x40_10b0, 0x40_10b8,
+    ];
+    let expected_hash = coverage::hash("exe", expected_addrs);
+    // Checked by hand against the block bytes in `rich_win32_state()`:
+    // 19 blocks across 4 functions (0x401000, 0x401060, 0x401070, 0x401080),
+    // including folded straight-line blocks 0x401004/0x401008, short-jmp thunk 0x40101d,
+    // api-hinted call 0x401020, rel32 thunk 0x401070, icall 0x401080, switch 0x401086,
+    // ijmp 0x401094, and ud2 gap 0x4010a0.
+    let expected_map = format!(
+        "# theseus coverage map 1\n\
+         M exe 0x400000 {expected_hash:#x} 19 0x4000\n\
+         B 0x401000 0x401000\n\
+         B 0x401004 0x401000\n\
+         B 0x401008 0x401000\n\
+         B 0x401010 0x401000\n\
+         B 0x401015 0x401000\n\
+         B 0x40101a 0x401000\n\
+         B 0x40101d 0x401000 thunk\n\
+         B 0x401020 0x401000 api=0x0:kernel32::GetTickCount\n\
+         B 0x401026 0x401000\n\
+         B 0x401060 0x401060\n\
+         B 0x401070 0x401070 thunk\n\
+         B 0x401080 0x401080 icall\n\
+         B 0x401082 0x401080\n\
+         B 0x401086 0x401080 switch\n\
+         B 0x401090 0x401080\n\
+         B 0x401094 0x401080 ijmp\n\
+         B 0x4010a0 0x401080 gap\n\
+         B 0x4010b0 0x401080\n\
+         B 0x4010b8 0x401080\n"
+    );
+    let sym = coverage::symbol(expected_hash);
 
     for mode in [Mode::Flags, Mode::Counts] {
         let (rust_ir, map_ir, ir_files) = generate_win(&state, mode, "ir");
         let map_ir = map_ir.expect("IR mode must write coverage.map");
-
-        // Verify all expected tags and blocks appear in coverage.map.
-        assert!(
-            map_ir.contains("api=0x0:kernel32::GetTickCount"),
-            "{map_ir}"
-        );
-        assert!(map_ir.contains(" icall"), "{map_ir}");
-        assert!(map_ir.contains(" switch"), "{map_ir}");
-        assert!(map_ir.contains(" ijmp"), "{map_ir}");
-        assert!(map_ir.contains(" thunk"), "{map_ir}");
-        assert!(map_ir.contains(" gap"), "{map_ir}");
-        // Straight-line blocks that LLVM folds/merges still have their own bytes in coverage.map.
-        assert!(map_ir.contains("B 0x401004 0x401000"), "{map_ir}");
-        assert!(map_ir.contains("B 0x401008 0x401000"), "{map_ir}");
+        assert_eq!(map_ir, expected_map);
 
         // Verify functions were actually lowered to IR.
         let lowered = ir_files
@@ -191,15 +212,6 @@ fn coverage_map_and_ir_symbols() {
             "0x401080 not lowered:\n{lowered}"
         );
 
-        // Extract the hash from the M line and check Rust + LLVM share the exact symbol.
-        let m_line = map_ir
-            .lines()
-            .find(|l| l.starts_with("M "))
-            .expect("M header line");
-        let hash_hex = m_line.split_whitespace().nth(3).unwrap();
-        let hash = u64::from_str_radix(hash_hex.trim_start_matches("0x"), 16).unwrap();
-        let sym = coverage::symbol(hash);
-
         assert!(
             rust_ir.contains("cov_register();"),
             "missing cov_register()"
@@ -207,6 +219,10 @@ fn coverage_map_and_ir_symbols() {
         assert!(
             rust_ir.contains(&format!("#[unsafe(export_name = \"{sym}\")]")),
             "missing export_name {sym}"
+        );
+        assert!(
+            rust_ir.contains("pub(crate) static mut COV: [u8; 19] = [0; 19];"),
+            "COV array size must match 19 blocks"
         );
 
         // Check portable, x86_64, and aarch64 IR files all reference @{sym}.
@@ -254,6 +270,24 @@ fn coverage_map_and_ir_symbols() {
             }
         }
         assert!(saw_ll > 0 && saw_x86 > 0 && saw_arm > 0);
+        if mode.is_counts() {
+            // 0x401000 has 4 two-instr blocks (0x401000, 0x401004, 0x401008, 0x40101a) and
+            // 5 one-instr blocks (0x401010, 0x401015, 0x40101d, 0x401020, 0x401026).
+            let main_ll = ir_files
+                .get("t_401000.ll")
+                .or_else(|| {
+                    ir_files
+                        .iter()
+                        .find(|(k, _)| k.ends_with(".ll"))
+                        .map(|(_, v)| v)
+                })
+                .expect("portable .ll");
+            assert!(
+                main_ll.contains("call void @tcir_cov_tick(i64 2)")
+                    && main_ll.contains("call void @tcir_cov_tick(i64 1)"),
+                "expected exact 1- and 2-instruction cov_tick charges:\n{main_ll}"
+            );
+        }
     }
 }
 
@@ -345,7 +379,7 @@ fn coverage_wasm_target_emits_valid_ir_and_zero_overhead_when_off() {
 }
 
 #[test]
-fn coverage_flat_dos_matches_rust_mode() {
+fn coverage_flat_dos_map_and_ir() {
     let mut state = State {
         module: Module::Windows(WindowsModule {
             bits: 32,
@@ -358,10 +392,10 @@ fn coverage_flat_dos_matches_rust_mode() {
         ..Default::default()
     };
     state.mem.reserve("dos".into(), 0x1000, 0x2000);
-    // 0x1000: mov ecx, 4; test eax, eax; jz 0x1010
-    // 0x1009: dec ecx; jnz 0x1009
-    // 0x100c: mov eax, 1; ret
-    // 0x1010: xor eax, eax; ret
+    // 0x1000: mov ecx, 4; test eax, eax; jz 0x1010   (3 instrs)
+    // 0x1009: dec ecx; jnz 0x1009                    (2 instrs)
+    // 0x100c: mov eax, 1; ret                        (2 instrs)
+    // 0x1010: xor eax, eax; ret                      (2 instrs)
     let blocks: &[(u32, &[u8])] = &[
         (
             0x1000,
@@ -377,37 +411,54 @@ fn coverage_flat_dos_matches_rust_mode() {
             .blocks
             .insert(addr, decode_block(32, addr, bytes, None));
     }
+    let expected_hash = coverage::hash("exe", &[0x1000, 0x1009, 0x100c, 0x1010]);
+    let expected_map = format!(
+        "# theseus coverage map 1\n\
+         M exe 0x1000 {expected_hash:#x} 4 0x2000\n\
+         B 0x1000 0x1000\n\
+         B 0x1009 0x1000\n\
+         B 0x100c 0x1000\n\
+         B 0x1010 0x1000\n"
+    );
+    let sym = coverage::symbol(expected_hash);
     for mode in [Mode::Flags, Mode::Counts] {
         let (rust_ir, map_ir, ir_files) = generate_win(&state, mode, "dos-ir");
         let map_ir = map_ir.expect("flat DOS must write coverage.map");
-        assert!(map_ir.contains("B 0x1000 0x1000"), "{map_ir}");
-        assert!(map_ir.contains("B 0x1009 0x1000"), "{map_ir}");
-        assert!(map_ir.contains("B 0x100c 0x1000"), "{map_ir}");
-        assert!(map_ir.contains("B 0x1010 0x1000"), "{map_ir}");
+        assert_eq!(map_ir, expected_map);
         let lowered = ir_files.get("lowered.txt").expect("lowered.txt");
         assert!(
-            lowered.contains("1000 "),
-            "flat DOS 0x1000 not lowered:\n{lowered}"
+            lowered.contains("1000 6 9"),
+            "flat DOS 0x1000 expected 6 IR blocks, 9 instrs:\n{lowered}"
         );
         assert!(rust_ir.contains("cov_register();"));
+        assert!(rust_ir.contains(&format!("#[unsafe(export_name = \"{sym}\")]")));
+        assert!(rust_ir.contains("pub(crate) static mut COV: [u8; 4] = [0; 4];"));
         let ll = ir_files
             .iter()
             .find(|(k, _)| k.ends_with(".ll"))
             .expect("flat DOS .ll")
             .1;
-        assert!(ll.contains("= external global [0 x i8]"), "{ll}");
+        assert!(
+            ll.contains(&format!("@{sym} = external global [0 x i8]")),
+            "{ll}"
+        );
         assert_eq!(ll.contains("tcir_cov_tick"), mode.is_counts());
+        if mode.is_counts() {
+            // 0x1000 has 3 instrs; 0x1009, 0x100c, 0x1010 each have 2 instrs.
+            assert_eq!(ll.matches("call void @tcir_cov_tick(i64 3)").count(), 1);
+            assert_eq!(ll.matches("call void @tcir_cov_tick(i64 2)").count(), 3);
+        }
     }
 }
 
 #[test]
-fn coverage_real_mode_dos_emits_map_and_ir() {
+fn coverage_real_mode_dos_map_and_ir() {
     const SEG: u16 = 0x1000;
     const BASE: u32 = (SEG as u32) << 4;
     let blocks_bytes: &[(u16, &[u8])] = &[
-        (0x0100, &[0x85, 0xc0, 0x74, 0x05]), // test ax, ax; jz 0x109
-        (0x0104, &[0x40, 0xeb, 0x02]),       // inc ax; jmp 0x109
-        (0x0109, &[0xc3]),                   // ret
+        (0x0100, &[0x85, 0xc0, 0x74, 0x05]), // test ax, ax; jz 0x109  (2 instrs)
+        (0x0104, &[0x40, 0xeb, 0x02]),       // inc ax; jmp 0x109      (2 instrs)
+        (0x0109, &[0xc3]),                   // ret                    (1 instr)
     ];
     let mut state = State {
         module: Module::DOS(DOSModule {
@@ -442,6 +493,16 @@ fn coverage_real_mode_dos_emits_map_and_ir() {
         );
     }
     state.detect_smc();
+    let expected_hash = coverage::hash("exe", &[0x10100, 0x10104, 0x10109]);
+    // image_base = segofs(psp_segment, 0) = segofs(0x0ff0, 0) = 0xff00.
+    let expected_map = format!(
+        "# theseus coverage map 1\n\
+         M exe 0xff00 {expected_hash:#x} 3 0x0\n\
+         B 0x10100 0x10100\n\
+         B 0x10104 0x10100\n\
+         B 0x10109 0x10100\n"
+    );
+    let sym = coverage::symbol(expected_hash);
 
     for mode in [Mode::Flags, Mode::Counts] {
         let dir = temp_dir("real-ir");
@@ -450,16 +511,21 @@ fn coverage_real_mode_dos_emits_map_and_ir() {
         cg.gen_file(dir.to_str().unwrap()).unwrap();
         let map = std::fs::read_to_string(dir.join("coverage.map"))
             .expect("real-mode IR must write coverage.map");
-        assert!(map.contains("B 0x10100 0x10100"), "{map}");
-        assert!(map.contains("B 0x10104 0x10100"), "{map}");
-        assert!(map.contains("B 0x10109 0x10100"), "{map}");
+        assert_eq!(map, expected_map);
         assert!(cg.buf.contains("cov_register();"));
-        assert!(cg.buf.contains("#[unsafe(export_name = \"tcir_cov_"));
+        assert!(
+            cg.buf
+                .contains(&format!("#[unsafe(export_name = \"{sym}\")]"))
+        );
+        assert!(
+            cg.buf
+                .contains("pub(crate) static mut COV: [u8; 3] = [0; 3];")
+        );
 
         let lowered = std::fs::read_to_string(dir.join("ir/lowered.txt")).unwrap();
         assert!(
-            lowered.contains("10100 "),
-            "real-mode 0x10100 not lowered:\n{lowered}"
+            lowered.contains("10100 3 5"),
+            "real-mode 0x10100 expected 3 blocks, 5 instrs:\n{lowered}"
         );
         let ll = std::fs::read_dir(dir.join("ir"))
             .unwrap()
@@ -467,14 +533,21 @@ fn coverage_real_mode_dos_emits_map_and_ir() {
             .find(|e| e.file_name().to_string_lossy().ends_with(".ll"))
             .map(|e| std::fs::read_to_string(e.path()).unwrap())
             .expect("real-mode .ll");
-        assert!(ll.contains("= external global [0 x i8]"), "{ll}");
+        assert!(
+            ll.contains(&format!("@{sym} = external global [0 x i8]")),
+            "{ll}"
+        );
         assert_eq!(ll.contains("tcir_cov_tick"), mode.is_counts());
+        if mode.is_counts() {
+            assert_eq!(ll.matches("call void @tcir_cov_tick(i64 2)").count(), 2);
+            assert_eq!(ll.matches("call void @tcir_cov_tick(i64 1)").count(), 1);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
 #[test]
-fn coverage_long_mode_matches_rust_mode() {
+fn coverage_long_mode_map_and_ir() {
     let mut state = State {
         module: Module::Windows(WindowsModule {
             bits: 64,
@@ -486,9 +559,9 @@ fn coverage_long_mode_matches_rust_mode() {
         ..Default::default()
     };
     state.mem.reserve("code64".into(), 0x1000, 0x2000);
-    // 0x1000: test eax, eax; jz 0x1010
-    // 0x1004: add eax, 1; ret
-    // 0x1010: mov eax, 7; ret
+    // 0x1000: test eax, eax; jz 0x1010   (2 instrs)
+    // 0x1004: add eax, 1; ret            (2 instrs)
+    // 0x1010: mov eax, 7; ret            (2 instrs)
     let blocks: &[(u32, &[u8])] = &[
         (0x1000, &[0x85, 0xc0, 0x74, 0x0c]),
         (0x1004, &[0x83, 0xc0, 0x01, 0xc3]),
@@ -500,24 +573,39 @@ fn coverage_long_mode_matches_rust_mode() {
             .blocks
             .insert(addr, decode_block(64, addr, bytes, None));
     }
+    let expected_hash = coverage::hash("exe", &[0x1000, 0x1004, 0x1010]);
+    let expected_map = format!(
+        "# theseus coverage map 1\n\
+         M exe 0x1000 {expected_hash:#x} 3 0x2000\n\
+         B 0x1000 0x1000\n\
+         B 0x1004 0x1000\n\
+         B 0x1010 0x1000\n"
+    );
+    let sym = coverage::symbol(expected_hash);
     for mode in [Mode::Flags, Mode::Counts] {
         let (rust_ir, map_ir, ir_files) = generate_win(&state, mode, "long-ir");
         let map_ir = map_ir.expect("64-bit must write coverage.map");
-        assert!(map_ir.contains("B 0x1000 0x1000"), "{map_ir}");
-        assert!(map_ir.contains("B 0x1004 0x1000"), "{map_ir}");
-        assert!(map_ir.contains("B 0x1010 0x1000"), "{map_ir}");
+        assert_eq!(map_ir, expected_map);
         let lowered = ir_files.get("lowered.txt").expect("64-bit lowered.txt");
         assert!(
-            lowered.contains("1000 "),
-            "64-bit 0x1000 not lowered:\n{lowered}"
+            lowered.contains("1000 3 6"),
+            "64-bit 0x1000 expected 3 blocks, 6 instrs:\n{lowered}"
         );
         assert!(rust_ir.contains("cov_register();"));
+        assert!(rust_ir.contains(&format!("#[unsafe(export_name = \"{sym}\")]")));
+        assert!(rust_ir.contains("pub(crate) static mut COV: [u8; 3] = [0; 3];"));
         let ll = ir_files
             .iter()
             .find(|(k, _)| k.ends_with(".ll"))
             .expect("64-bit .ll")
             .1;
-        assert!(ll.contains("= external global [0 x i8]"), "{ll}");
+        assert!(
+            ll.contains(&format!("@{sym} = external global [0 x i8]")),
+            "{ll}"
+        );
         assert_eq!(ll.contains("tcir_cov_tick"), mode.is_counts());
+        if mode.is_counts() {
+            assert_eq!(ll.matches("call void @tcir_cov_tick(i64 2)").count(), 3);
+        }
     }
 }

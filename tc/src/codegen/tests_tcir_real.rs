@@ -218,7 +218,19 @@ fn real_mode_refused_reports_every_instruction() {
     assert_eq!(err.1, Some((entry, Mnemonic::Verr)));
     let mut refused = Refused::default();
     refused.add_real(&f, SEG, &s.blocks, err);
-    let msg = refused.error().expect("error text");
+    let msg = refused
+        .error("16-bit real-mode IR requires every function to lower")
+        .expect("error text");
+    assert!(
+        msg.starts_with(
+            "tc IR: refused functions (16-bit real-mode IR requires every function to lower):\n"
+        ),
+        "{msg}"
+    );
+    assert!(
+        !msg.contains("strict IR mode"),
+        "real-mode refusal must not blame --strict-ir: {msg}"
+    );
     assert!(msg.contains("verr ax at 10100 in function 10100"), "{msg}");
     assert!(msg.contains("verw bx at 10103 in function 10100"), "{msg}");
 }
@@ -272,5 +284,78 @@ fn real_mode_gen_file_emits_ir_crate() {
     assert!(dir.join("ir/t_10108.ll").exists());
     let unl = std::fs::read_to_string(dir.join("ir/unlowered.txt")).unwrap();
     assert_eq!(unl.lines().count(), 1, "expected 0 unlowered: {unl}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// H530: a .COM program registered through `init_system_hooks` translates cleanly in real-mode IR
+/// whether it ends via `int 20h` or via a plain `ret` to PSP:0000 (`segofs(DOSBOX_SEG, 0)`), and
+/// registers `(psp0, ::dos::exit)` in `BLOCKS` without falsely complaining about `--extern`.
+#[test]
+fn com_program_through_init_system_hooks_int20_and_ret() {
+    let psp_zero = runtime::segofs(dos::DOSBOX_SEG, 0);
+    let entry_addr = runtime::segofs(dos::DOSBOX_SEG, 0x100);
+    let cases: [(&str, &[u8]); 2] = [
+        // mov ax, 1; int 20h
+        ("int20", &[0xb8, 0x01, 0x00, 0xcd, 0x20]),
+        // mov ax, 2; ret (returns to PSP:0000 via the 0x0000 word at SS:FFFE)
+        ("ret0", &[0xb8, 0x02, 0x00, 0xc3]),
+    ];
+    for (tag, bytes) in cases {
+        let mut state = State::default();
+        let module = crate::com::load_com(&mut state.mem, bytes.to_vec());
+        state.module = Module::DOS(module);
+        state.init_system_hooks();
+        state.gather(crate::gather::Gather::default());
+
+        let dir = std::env::temp_dir().join(format!("tc-com-h530-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+
+        let mut cg = CodeGen::new(&state, false, false, false);
+        cg.gen_file(dir.to_str().unwrap())
+            .unwrap_or_else(|e| panic!(".COM ({tag}) must translate in real-mode IR: {e}"));
+
+        let generated = std::fs::read_to_string(dir.join("src/generated.rs")).unwrap();
+        assert!(
+            generated.contains(&format!("Cont(Context::enter_real, {entry_addr:#x})")),
+            "{tag}: {generated}"
+        );
+        let first_granule = psp_zero >> runtime::codemap::GRANULE_BITS;
+        let low_bits = psp_zero & ((1 << runtime::codemap::GRANULE_BITS) - 1);
+        assert!(
+            generated.contains("static FNS: [ContFn; 1] = [::dos::exit];")
+                && generated.contains(&format!(
+                    "first: {first_granule:#x}, starts: &[0,1], rows: &[{low_bits:#x},]"
+                )),
+            "{tag}: BLOCKS must map PSP:0000 ({psp_zero:#x}) to ::dos::exit:\n{generated}"
+        );
+        assert!(
+            generated.contains("pub const BLOCKS: runtime::CodeMap<ContFn> = "),
+            "{tag}: {generated}"
+        );
+        assert!(
+            dir.join(format!("ir/t_{entry_addr:x}.ll")).exists(),
+            "{tag}: entry IR module missing"
+        );
+        let unl = std::fs::read_to_string(dir.join("ir/unlowered.txt")).unwrap();
+        assert_eq!(unl.lines().count(), 1, "{tag}: expected 0 unlowered: {unl}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // H532: a real-mode refusal during gen_file reports the real-mode reason, not "(strict IR mode)".
+    let bad = real_state(&[(0x100, &[0x0f, 0x00, 0xe0, 0xc3])]); // verr ax; ret
+    let dir = std::env::temp_dir().join(format!("tc-real-h532-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let mut cg = CodeGen::new(&bad, false, false, false);
+    let err = cg
+        .gen_file(dir.to_str().unwrap())
+        .expect_err("real-mode refusal must fail without --strict-ir")
+        .to_string();
+    assert!(
+        err.contains("16-bit real-mode IR requires every function to lower"),
+        "{err}"
+    );
+    assert!(!err.contains("strict IR mode"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }

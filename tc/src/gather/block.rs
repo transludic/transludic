@@ -941,7 +941,7 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
 
         // log::info!("decode block {block_ip}");
         let block_addr = block_ip.to_addr();
-        if block_addr > self.traverse.mem.bytes.len() as u32 {
+        if block_addr >= self.traverse.mem.bytes.len() as u32 {
             anyhow::bail!("ip out of bounds");
         }
         let data = self.traverse.mem.slice_all(block_addr);

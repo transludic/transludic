@@ -301,9 +301,11 @@ pub fn start(ctx: &mut Context, exe: &EXEData) {
 
 /// Real-mode `RealHost` for `run_real_miss` (`#3095`) when a real-mode IR function takes an SMC
 /// guard miss or jumps into uncompiled 16-bit code.
-struct RealDosHost;
+struct RealDosHost<'a> {
+    stopped: &'a std::sync::atomic::AtomicBool,
+}
 
-impl runtime::interp_api::RealHost for RealDosHost {
+impl runtime::interp_api::RealHost for RealDosHost<'_> {
     fn poll(&mut self, ctx: &mut Context, _ip: u16) {
         let if_on = ctx.cpu.flags.bits() & 0x200 != 0;
         runtime::dos::set_if(if_on);
@@ -328,7 +330,10 @@ impl runtime::interp_api::RealHost for RealDosHost {
         }
         let saved_if = runtime::dos::interrupts_enabled();
         runtime::dos::set_if(ctx.cpu.flags.bits() & 0x200 != 0);
-        let _ = service(ctx, n);
+        if service(ctx, n).is_some() {
+            self.stopped
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         runtime::dos::set_if(saved_if);
         true
     }
@@ -345,7 +350,10 @@ impl runtime::interp_api::RealHost for RealDosHost {
         let n = (0..=255u8).find(|&n| flat::bios_vector(n) == (cs, ip))?;
         let saved_if = runtime::dos::interrupts_enabled();
         runtime::dos::set_if(ctx.cpu.flags.bits() & 0x200 != 0);
-        let _ = service(ctx, n);
+        if service(ctx, n).is_some() {
+            self.stopped
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         runtime::dos::set_if(saved_if);
         let ret_ip = ctx.pop16();
         let ret_cs = ctx.pop16();
@@ -365,12 +373,16 @@ impl runtime::interp_api::RealHost for RealDosHost {
 pub fn run_real_smc_miss(ctx: &mut Context, cs: u16, ip: u16) -> u32 {
     let f = (ctx.cpu.flags.bits() & !0x200) | runtime::dos::if_bit();
     ctx.cpu.flags = runtime::Flags::from_bits_retain(f);
-    let mut host = RealDosHost;
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    let mut host = RealDosHost { stopped: &stopped };
     let (new_cs, new_ip) = runtime::interp_api::run_real_miss(
         ctx,
         cs,
         ip,
         &|c, c_cs, c_ip| {
+            if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                return true;
+            }
             let a = segofs(c_cs, c_ip);
             c.find_func(a).is_some() || c.find_block(a).is_some()
         },
@@ -382,6 +394,9 @@ pub fn run_real_smc_miss(ctx: &mut Context, cs: u16, ip: u16) -> u32 {
         panic!("real-mode SMC miss failed at {cs:04x}:{ip:04x}: {e}");
     });
     runtime::dos::set_if(ctx.cpu.flags.bits() & 0x200 != 0);
+    if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+        return runtime::RETURN_FROM_X86_ADDR16.abs();
+    }
     ctx.cpu.regs.set_cs(new_cs);
     segofs(new_cs, new_ip)
 }
@@ -911,6 +926,33 @@ mod real_ir_tests {
             assert_eq!(ctx.pop16(), 0x0022);
             assert_eq!(ctx.pop16(), 0x1000);
             let _ = ctx.pop16();
+        });
+    }
+
+    #[test]
+    fn run_real_smc_miss_stops_on_int20_and_tsr_exit() {
+        flat::svc_tests::run(|| {
+            // 1. TSR (`int 21h` AH=31h) followed by non-code bytes stops immediately instead of
+            //    interpreting past the interrupt.
+            let mut ctx = test_real_ctx(CodeMap::EMPTY);
+            let psp_base = segofs(DOSBOX_SEG, 0);
+            ctx.memory[psp_base..psp_base + 4].copy_from_slice(&[0xcd, 0x21, 0xff, 0x9f]);
+            ctx.cpu.regs.set_ax(0x3107);
+            ctx.cpu.regs.set_dx(0x0100);
+            state()
+                .exited
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            let next = run_real_smc_miss(&mut ctx, DOSBOX_SEG, 0x0000);
+            assert_eq!(next, runtime::RETURN_FROM_X86_ADDR16.abs());
+            assert!(state().exited.load(std::sync::atomic::Ordering::Relaxed));
+
+            // 2. PSP:0000 `int 20h` terminates cleanly with exit code 0.
+            let mut ctx2 = test_real_ctx(CodeMap::EMPTY);
+            ctx2.memory[psp_base..psp_base + 4].copy_from_slice(&[0xcd, 0x20, 0xff, 0x9f]);
+            let code = flat::svc_tests::exit_code_of(|| {
+                let _ = run_real_smc_miss(&mut ctx2, DOSBOX_SEG, 0x0000);
+            });
+            assert_eq!(code, 0);
         });
     }
 }
