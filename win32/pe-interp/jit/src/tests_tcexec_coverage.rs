@@ -13,7 +13,7 @@
 //!   preemption on the exact guest instruction budget.
 //! - Leaving coverage disabled produces byte-for-byte identical IR.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 
 use iced_x86::Instruction;
@@ -60,6 +60,8 @@ fn build_region(
     if let Some(map) = cov {
         formed = formed.with_coverage(map.clone());
     }
+    // The flags are compared after the return, AF with them.
+    let formed = formed.with_af_reads(HashSet::new(), true);
     let (r, _) = front::lower(&formed);
     (r, block_info)
 }

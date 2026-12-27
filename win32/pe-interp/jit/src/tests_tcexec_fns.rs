@@ -635,7 +635,9 @@ fn assemble_labels(f: &Asm, at: u32, what: &str, labels: Option<&Labels>) -> (Ve
 pub(crate) struct Loaded {
     handle: *mut c_void,
     x87: bool,
-    frames: bool,
+    /// Has functions with their registers in host registers (llvm_body.rs): those leave out
+    /// writes below the returned ESP nobody reads (a return address, a promoted slot).
+    leftovers: bool,
     pub(crate) fns: Vec<TFn>,
     /// The stubs' count of `tcir_spin` calls.
     pub(crate) spins: *mut u32,
@@ -906,7 +908,8 @@ pub(crate) fn load_modules_folded(
     Some(Loaded {
         handle: h,
         x87: modules.iter().any(|ll| ll.contains("%vst =")),
-        frames: modules.iter().any(|ll| ll.contains("%fslot_")),
+        leftovers: (modules.iter().flat_map(|ll| ll.lines()))
+            .any(|l| l.starts_with("define ") && l.contains("@tr_")),
         parallel,
         requests,
         safepoint,
@@ -1427,8 +1430,8 @@ pub(crate) fn diff(c: &Out, i: &Out, flags_mask: u32) -> Vec<String> {
 }
 
 /// Like `diff`, for callers using frame-promoted register forms (`plan.frames = Some(...)` /
-/// `%fslot_`), where dead writes to promoted local slots below the returned ESP are legitimately
-/// omitted (P38).
+/// `%fslot_`) or register forms (`Loaded::leftovers`), where dead writes below the returned ESP
+/// are legitimately omitted (P38).
 pub(crate) fn diff_frames(c: &Out, i: &Out, flags_mask: u32) -> Vec<String> {
     compare(c, i, flags_mask, c.plain_fp, 0xffff, true)
 }
@@ -1460,9 +1463,9 @@ fn stored_fp(plain: u8, x87: bool) -> u8 {
 
 /// `diff`, with the widths of the NaNs that count as the same in memory (`stored_fp`), the
 /// x87 condition-code mask (`cc_mask`), and `skip_below_esp`: skip stack bytes strictly below
-/// the interpreter's ESP only for the frame-promoted register form (`Form::frames` / `%fslot_`)
-/// that legitimately drops dead writes to promoted local slots (P38); portable and non-frame
-/// forms compare every stack byte.
+/// the interpreter's ESP only for the register forms that legitimately drop dead writes there:
+/// frame promotion's slots (`Form::frames` / `%fslot_`, P38) and return addresses no callee
+/// reads (`Loaded::leftovers`); portable forms compare every stack byte.
 fn compare(
     c: &Out,
     i: &Out,
@@ -1514,8 +1517,8 @@ fn compare(
             c.mem[o], i.mem[o]
         ));
     } else {
-        // Only the frame-promoted register form drops writes to promoted local slots strictly
-        // below ESP (`skip_below_esp`); portable and non-frame forms compare every stack byte.
+        // Only register forms drop writes strictly below ESP (`skip_below_esp`); portable forms
+        // compare every stack byte.
         let stack_top = i.regs[6];
         let skip = if skip_below_esp && (STACK_LO..=STACK + 4).contains(&stack_top) {
             stack_top.min(STACK).saturating_sub(STACK_LO) as usize
@@ -2271,7 +2274,7 @@ fn check_form(
             }
             let stored = stored_fp(plain_fp, llvm::vec_mask(r) & llvm::TC_X87 != 0);
             let fpu_cc_mask = cc_mask(r);
-            let bad = compare(&c, &i, ARITH, stored, fpu_cc_mask, frames);
+            let bad = compare(&c, &i, ARITH, stored, fpu_cc_mask, frames || m.leftovers);
             assert!(bad.is_empty(), "{}, run {k}: {}", f.name, bad.join("; "));
             // The by-hand expectations know nothing of a sweep's safepoint writes.
             let bad = if sweep {
@@ -9590,7 +9593,7 @@ pub(crate) fn check_linked_call(
         ARITH,
         stored_fp(0, m.x87),
         0xffff,
-        m.frames,
+        m.leftovers,
     );
     assert!(bad.is_empty(), "linked call to {target:#x}: {bad:?}");
     STEPS.get() != 0
@@ -9612,6 +9615,8 @@ pub(crate) fn check_linked_rest(
     };
     reset(ctx);
     let pc = interp_until(ctx, entry, 500_000, Some(DONE)).unwrap();
+    // As the interpreter hands the x87 stack back where compiled code goes on after it.
+    ctx.cpu.fpu.to_plain();
     let expected = out(ctx, pc);
     reset(ctx);
     let left = runtime::tcir::enter(ctx, entry, CODE, m.fns[0]);
@@ -9628,13 +9633,14 @@ pub(crate) fn check_linked_rest(
         pc = interp_until(ctx, pc, budget, Some(DONE)).unwrap();
         budget = budget.saturating_sub((STEPS.get() - before) as usize);
     }
+    ctx.cpu.fpu.to_plain();
     let bad = compare(
         &out(ctx, pc),
         &expected,
         ARITH,
         stored_fp(0, m.x87),
         0xffff,
-        m.frames,
+        m.leftovers,
     );
     assert!(bad.is_empty(), "left at {left:#x}: {bad:?}");
     left

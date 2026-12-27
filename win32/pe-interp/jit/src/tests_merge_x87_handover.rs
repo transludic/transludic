@@ -11,7 +11,7 @@ use runtime::codemap::{EnterFn, IR_FLAGS_CLEAR};
 use runtime::interp_api::{BlockExit, Flow, add_code_range, resume};
 use runtime::{CPU, CodeMap, Cont, Context, FuncCacheSlot, Memory};
 
-use crate::calls::X86_64;
+use crate::calls::{X86_64, X86_64_CHECKED};
 use crate::facts::frame::{Around, Frame};
 use crate::facts::{self, Options};
 use crate::ir::Region;
@@ -632,6 +632,7 @@ fn alloca_frame_x87_handover() {
                 &BTreeSet::new(),
                 |pc| pc,
                 |plan| {
+                    plan.registers = Some(&X86_64_CHECKED); // counts calls, as wasm does
                     plan.frames = Some(frames2);
                     plan.addresses = Addresses::Flat;
                 },

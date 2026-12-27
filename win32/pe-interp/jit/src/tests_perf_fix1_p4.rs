@@ -5,6 +5,7 @@
 //! the block it goes on at is internal, so the runtime's table has no body for it (qbench's
 //! `0x4243f0`). It runs once per activation, and what follows it is bounded.
 
+use crate::calls::X86_64_CHECKED;
 use crate::llvm::Addresses;
 use crate::tests_tcexec_body::{at, link_regions};
 use crate::tests_tcexec_chunks::{blocks_of, lower};
@@ -80,6 +81,7 @@ fn cross_form_jumps_respect_depth_limit_while_primary_tail_jumps_stay_musttail()
             &BTreeSet::new(),
             |pc| owner.get(&pc).copied().unwrap_or(pc),
             |plan| {
+                plan.registers = Some(&X86_64_CHECKED);
                 plan.return_flags(BTreeSet::from([at(0), at(1)]));
             },
         ) else {
@@ -180,6 +182,7 @@ fn cross_form_jumps_respect_depth_limit_while_primary_tail_jumps_stay_musttail()
             &BTreeSet::new(),
             |pc| pc,
             |plan| {
+                plan.registers = Some(&X86_64_CHECKED);
                 plan.addresses = Addresses::Flat;
                 plan.return_flags(BTreeSet::from([at(0)]));
             },
@@ -251,6 +254,7 @@ fn cross_form_jumps_respect_depth_limit_while_primary_tail_jumps_stay_musttail()
             &BTreeSet::new(),
             |pc| pc,
             |plan| {
+                plan.registers = Some(&X86_64_CHECKED);
                 plan.addresses = Addresses::Flat;
                 plan.return_flags(BTreeSet::from([at(0), at(1)]));
             },
@@ -267,10 +271,16 @@ fn cross_form_jumps_respect_depth_limit_while_primary_tail_jumps_stay_musttail()
         let (mut pc, mut unwinds) = (CODE, 0);
         while pc != DONE {
             assert!(unwinds < 200, "too many unwinds at {pc:#x}");
-            let body = [at(0), at(1)].iter().position(|&p| p == pc);
-            let body = body.unwrap_or_else(|| panic!("left at the internal block {pc:#x}"));
+            assert!(
+                [at(0), at(1)].contains(&pc),
+                "left at the internal block {pc:#x}"
+            );
             l.ctx.unwinding = false;
-            pc = runtime::tcir::enter(&mut l.ctx, pc, CODE, l.m.fns[body]);
+            if pc == at(1) {
+                // Only the first function has an entry here: the interpreter runs B's jump to it.
+                pc = interp_until(&mut l.ctx, pc, 100, Some(CODE)).unwrap();
+            }
+            pc = runtime::tcir::enter(&mut l.ctx, pc, CODE, l.m.fns[0]);
             assert_eq!(l.ctx.depth, 2);
             unwinds += usize::from(l.ctx.unwinding);
         }
