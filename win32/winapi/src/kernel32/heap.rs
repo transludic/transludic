@@ -338,6 +338,7 @@ fn core_alloc(heap: &Core, mem: &mut runtime::Memory, flags: HEAP_FLAGS, bytes: 
     }
     // (The heap's block is guest memory: a range outside it is a heap bug, failed as a full heap.)
     if flags.contains(HEAP_FLAGS::ZERO_MEMORY)
+        && !crate::heap::comes_zeroed(bytes)
         && !crate::guest::fill(mem, addr, zeroed_size(bytes) as usize, 0)
     {
         log::error!("HeapAlloc: block {addr:#x}+{bytes:#x} isn't guest memory");
@@ -757,6 +758,7 @@ fn core_realloc(
     }
     if flags.contains(HEAP_FLAGS::ZERO_MEMORY)
         && bytes > old_size
+        && !crate::heap::comes_zeroed(bytes)
         && !crate::guest::fill(
             mem,
             new_addr.wrapping_add(old_size),
