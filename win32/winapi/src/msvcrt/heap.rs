@@ -35,10 +35,10 @@ pub(super) fn release(ctx: &mut Context, p: u32) {
     }
 }
 
-/// `alloc` with an alignment of the program's choosing (a power of two, 16 at least), in the
-/// same kind of block, so that `release` and `size_of` serve it too.
+/// `alloc` with an alignment of the program's choosing (a power of two or 0, 16 at least), in
+/// the same kind of block, so that `release` and `size_of` serve it too.
 fn alloc_aligned(ctx: &mut Context, size: u64, alignment: u64) -> u32 {
-    if !alignment.is_power_of_two() {
+    if alignment != 0 && !alignment.is_power_of_two() {
         super::set_errno(ctx, super::EINVAL);
         return 0;
     }
@@ -65,7 +65,8 @@ fn alloc_aligned(ctx: &mut Context, size: u64, alignment: u64) -> u32 {
     p
 }
 
-/// Microsoft's _aligned_malloc: EINVAL and NULL unless `alignment` is a power of two.
+/// _aligned_malloc: EINVAL and NULL unless `alignment` is a power of two or 0 (as malloc's 16:
+/// Microsoft's msvcr71 and Wine's, tests_aligned.rs).
 #[win32_derive::dllexport(cdecl)]
 pub fn _aligned_malloc(ctx: &mut Context, size: Uptr, alignment: Uptr) -> u32 {
     alloc_aligned(ctx, size.0, alignment.0)
