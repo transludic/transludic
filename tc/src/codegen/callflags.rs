@@ -97,6 +97,10 @@ pub(super) fn marks(
         ..RULE.1
     };
     let facts = told.analyze(ir, options, RULE.2).0;
+    let unknown_esp_rets: u32 = ir.regions.iter().map(|r| r.unknown_esp_rets).sum();
+    if unknown_esp_rets > 0 {
+        log::warn!("tc IR: {unknown_esp_rets} ret(s) with unknown ESP (flags not kept; H366/H433)");
+    }
     let lowered = |pc: &u32| facts.funcs.contains_key(pc);
     let reads = Reads::new(part, blocks, &lowered);
     // A function with an instruction the runtime doesn't step is mostly data that discovery took
@@ -224,6 +228,12 @@ pub(super) fn marks(
         };
         if !r.hooked && f.sum.x87_ret_depth() == Some(1) && ir.depths.contains_key(&r.pc) {
             bodies.fp.insert(r.pc);
+        }
+        if !r.hooked
+            && let facts::Cleanup::Known(n) = f.sum.cleanup
+            && n >= 0
+        {
+            bodies.ret_pop.insert(r.pc, n);
         }
         let mut entries = BTreeMap::new();
         for site in &f.sites {

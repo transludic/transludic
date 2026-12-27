@@ -4495,3 +4495,879 @@ fn x87_after_a_maybe_target_that_never_returns() {
     assert_eq!(of(T), X87_NONE);
     assert_ne!(of(F) & X87_POINTER, 0);
 }
+
+/// H273: an intra-frame `push target; ret` leaves x87 return depth unknown (both for the function
+/// itself and for any caller calling it), while a normal `ret` keeps its proven x87 return depth.
+#[test]
+fn h273_intra_frame_push_ret_loses_x87_depth() {
+    let intra: Body = |a| {
+        a.fld1()?;
+        a.push(G as u32)?;
+        a.ret()
+    };
+    let normal: Body = |a| {
+        a.fld1()?;
+        a.ret()
+    };
+    let (s, p) = both(intra);
+    for f in [&s, &p] {
+        assert_eq!(
+            f.sum.x87_ret_depth(),
+            None,
+            "H273: intra-frame push; ret must not claim a static x87 return depth"
+        );
+        assert_ne!(f.sum.x87_st & X87_UNKNOWN, 0);
+    }
+    let (ns, np) = both(normal);
+    for f in [&ns, &np] {
+        assert_eq!(
+            f.sum.x87_ret_depth(),
+            Some(1),
+            "normal ret must still prove its x87 return depth"
+        );
+        assert_eq!(f.sum.x87_st, 0);
+    }
+
+    // Caller calling `intra` must also treat post-call x87 depth as unknown.
+    let caller: Body = |a| {
+        a.call(G as u64)?;
+        a.ret()
+    };
+    let got = facts(&[region(F, caller), region(G, intra)], PRIVATE);
+    assert_eq!(got.funcs[&G].sum.x87_ret_depth(), None);
+    assert_eq!(got.funcs[&F].sum.x87_ret_depth(), None);
+    assert_ne!(got.funcs[&F].sum.x87_st & X87_UNKNOWN, 0);
+}
+
+/// H273 (`front.rs:603`): even when `returns_flags` is false, an intra-frame `push target; ret`
+/// must keep arithmetic flags live into `EXIT_RET` so a target reading flags sees the newly
+/// computed ones, while a normal `ret` still drops dead arithmetic flags.
+#[test]
+fn h273_intra_frame_push_ret_keeps_flags_live_in_front() {
+    use crate::ir::{EXIT_RET, P_FLAGS, Target};
+    let lower =
+        |body: Body| region_with(F, body, &[], |f| f.with_call_reads(HashSet::new(), false));
+    let intra = lower(|a| {
+        a.cmp(eax, 1)?;
+        a.push(G as u32)?;
+        a.ret()
+    });
+    let normal = lower(|a| {
+        a.cmp(eax, 1)?;
+        a.ret()
+    });
+    let ret_flags_op = |r: &Region| {
+        r.blocks
+            .iter()
+            .flat_map(|b| b.ops.iter().map(move |op| (b, op)))
+            .find_map(|(b, op)| match op {
+                Op::Br(Target::Out(x)) if x.kind == EXIT_RET => {
+                    Some(&b.ops[x.state[P_FLAGS as usize] as usize])
+                }
+                _ => None,
+            })
+            .unwrap()
+            .clone()
+    };
+    assert!(
+        !matches!(ret_flags_op(&intra), Op::Param(P_FLAGS)),
+        "H273: intra-frame push; ret must compute updated flags into EXIT_RET (got {:?})",
+        ret_flags_op(&intra)
+    );
+    assert!(
+        matches!(ret_flags_op(&normal), Op::Param(P_FLAGS)),
+        "normal ret with returns_flags=false must still elide dead cmp flags (got {:?})",
+        ret_flags_op(&normal)
+    );
+}
+
+/// H277, H280, H283: `intra_frame_ret_blocks` must track `esp` saved in callee-saved `ebx`/`esi`
+/// across a `call`, must preserve `esp` across `div`/`idiv`'s `Select(LoadState(param_off(k)))`,
+/// must NOT flag a normal epilogue restoring `esp` from `ebx`, and `tc_return_leaf` must reject
+/// intra-frame `push; ret` while keeping normal return leaves eligible.
+#[test]
+fn h277_h280_h283_intra_frame_ret_ebx_esi_div_and_leaf() {
+    let via_ebx = region(F, |a| {
+        a.mov(ebx, esp)?;
+        a.sub(esp, 16)?;
+        a.call(G as u64)?;
+        a.mov(esp, ebx)?;
+        a.push(G as u32)?;
+        a.ret()
+    });
+    assert!(
+        crate::llvm::intra_frame_ret_blocks_with(&via_ebx, &|_| None)
+            .into_iter()
+            .any(|b| b),
+        "H277: push; ret after restoring esp from ebx across call must be flagged"
+    );
+
+    let via_esi = region(F, |a| {
+        a.mov(esi, esp)?;
+        a.sub(esp, 16)?;
+        a.call(G as u64)?;
+        a.mov(esp, esi)?;
+        a.push(G as u32)?;
+        a.ret()
+    });
+    assert!(
+        crate::llvm::intra_frame_ret_blocks_with(&via_esi, &|_| None)
+            .into_iter()
+            .any(|b| b),
+        "H277: push; ret after restoring esp from esi across call must be flagged"
+    );
+
+    let normal_ebx = region(F, |a| {
+        a.mov(ebx, esp)?;
+        a.sub(esp, 16)?;
+        a.call(G as u64)?;
+        a.mov(esp, ebx)?;
+        a.ret()
+    });
+    assert!(
+        !crate::llvm::intra_frame_ret_blocks_with(&normal_ebx, &|_| None)
+            .into_iter()
+            .any(|b| b),
+        "H277 negative: normal ret after restoring esp from ebx must NOT be flagged"
+    );
+
+    let after_div = region(F, |a| {
+        a.cdq()?;
+        a.idiv(ecx)?;
+        a.push(G as u32)?;
+        a.ret()
+    });
+    assert!(
+        crate::llvm::intra_frame_ret_blocks_with(&after_div, &|_| None)
+            .into_iter()
+            .any(|b| b),
+        "H283: push; ret after idiv must still track ESP through LoadState(param_off(6))"
+    );
+
+    // H280: return_body / tc_return_leaf rejects intra-frame push; ret and accepts normal leaf.
+    let intra_leaf = region(F, |a| {
+        a.push(G as u32)?;
+        a.ret()
+    });
+    let normal_leaf = region(F, |a| {
+        a.add(eax, 1)?;
+        a.ret()
+    });
+    assert!(!crate::llvm::tc_return_leaf(&intra_leaf));
+    assert!(crate::llvm::tc_return_leaf(&normal_leaf));
+}
+
+/// H299: `front.rs::exit_flags` must forget tracked registers (`ebx`/`esi`/`edi`) when written
+/// implicitly (e.g. `lodsd`, `rep movsd`, `cpuid`), so `mov esi, esp; lodsd; mov esp, esi; jmp eax`
+/// does not falsely treat `esp` as unchanged (`Exact(0)`) and drop arithmetic flags as a tail jump.
+#[test]
+fn h299_step_esp_clears_implicit_register_writes() {
+    use crate::ir::{EXIT_JUMP, P_FLAGS, Target};
+    let lower =
+        |body: Body| region_with(F, body, &[], |f| f.with_call_reads(HashSet::new(), false));
+    let jump_flags_op = |r: &Region| {
+        r.blocks
+            .iter()
+            .flat_map(|b| b.ops.iter().map(move |op| (b, op)))
+            .find_map(|(b, op)| match op {
+                Op::Br(Target::Out(x)) if x.kind == EXIT_JUMP => {
+                    Some(&b.ops[x.state[P_FLAGS as usize] as usize])
+                }
+                _ => None,
+            })
+            .unwrap()
+            .clone()
+    };
+
+    // 1. `lodsd` implicitly modifies `esi`.
+    let with_lodsd = lower(|a| {
+        a.mov(esi, esp)?;
+        a.lodsd()?;
+        a.mov(esp, esi)?;
+        a.cmp(edx, 1)?;
+        a.jmp(eax)
+    });
+    assert!(
+        !matches!(jump_flags_op(&with_lodsd), Op::Param(P_FLAGS)),
+        "H299: lodsd modifies esi so mov esp, esi; jmp eax must keep flags live (got {:?})",
+        jump_flags_op(&with_lodsd)
+    );
+
+    // 2. `rep movsd` (block-ending End::Rep*) implicitly modifies `esi` and `edi`.
+    let with_rep_movsd = lower(|a| {
+        a.mov(esi, esp)?;
+        a.rep().movsd()?;
+        a.mov(esp, esi)?;
+        a.cmp(edx, 1)?;
+        a.jmp(eax)
+    });
+    assert!(
+        !matches!(jump_flags_op(&with_rep_movsd), Op::Param(P_FLAGS)),
+        "H299: rep movsd modifies esi so mov esp, esi; jmp eax must keep flags live (got {:?})",
+        jump_flags_op(&with_rep_movsd)
+    );
+
+    // 3. `cpuid` implicitly writes `ebx`.
+    let with_cpuid = lower(|a| {
+        a.mov(ebx, esp)?;
+        a.cpuid()?;
+        a.mov(esp, ebx)?;
+        a.cmp(edx, 1)?;
+        a.jmp(eax)
+    });
+    assert!(
+        !matches!(jump_flags_op(&with_cpuid), Op::Param(P_FLAGS)),
+        "H299: cpuid modifies ebx so mov esp, ebx; jmp eax must keep flags live (got {:?})",
+        jump_flags_op(&with_cpuid)
+    );
+
+    // 4. Negative control: unmodified `mov esi, esp; mov esp, esi; cmp edx, 1; jmp eax` keeps
+    //    `esp == Exact(0)` (tail jump) and elides dead flags.
+    let unchanged = lower(|a| {
+        a.mov(esi, esp)?;
+        a.mov(esp, esi)?;
+        a.cmp(edx, 1)?;
+        a.jmp(eax)
+    });
+    assert!(
+        matches!(jump_flags_op(&unchanged), Op::Param(P_FLAGS)),
+        "H299 control: unchanged esi copy tail jump must still elide dead flags (got {:?})",
+        jump_flags_op(&unchanged)
+    );
+}
+
+/// H303: `__SEH_epilog` (`pop ecx; pop edi; pop esi; pop ebx; leave; push ecx; ret`) is proved by
+/// `facts_pops` to return its caller's own return address (`Sum::Moved`), so it must keep its x87
+/// depth (`0`) and let `__try` callers returning float/double in `ST(0)` preserve `x87_ret_depth()
+/// == Some(1)`, while a real `push target; ret` still loses x87 depth.
+#[test]
+fn h303_seh_epilog_keeps_x87_return_depth() {
+    const H: u32 = 0x3000;
+    let seh_epilog: Body = |a| {
+        a.mov(ecx, dword_ptr(ebp - 0x10))?;
+        a.mov(dword_ptr(DATA), ecx)?;
+        a.pop(ecx)?;
+        a.pop(edi)?;
+        a.pop(esi)?;
+        a.pop(ebx)?;
+        a.leave()?;
+        a.push(ecx)?;
+        a.ret()
+    };
+    let try_float: Body = |a| {
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, 0x10)?;
+        a.push(ebx)?;
+        a.push(esi)?;
+        a.push(edi)?;
+        a.fld(dword_ptr(DATA + 4))?;
+        a.call(G as u64)?;
+        a.ret()
+    };
+    let real_push_ret: Body = |a| {
+        a.fld1()?;
+        a.push(G as u32)?;
+        a.ret()
+    };
+    let opt = Options {
+        pops: true,
+        ..PRIVATE
+    };
+    let got = facts(
+        &[
+            region(F, try_float),
+            region(G, seh_epilog),
+            region(H, real_push_ret),
+        ],
+        opt,
+    );
+    assert_eq!(
+        got.funcs[&G].sum.x87_ret_depth(),
+        Some(0),
+        "H303: __SEH_epilog (Sum::Moved) must keep x87_ret_depth == Some(0)"
+    );
+    assert_eq!(
+        got.funcs[&F].sum.x87_ret_depth(),
+        Some(1),
+        "H303: __try caller of __SEH_epilog returning float must keep x87_ret_depth == Some(1)"
+    );
+    assert_eq!(
+        got.funcs[&H].sum.x87_ret_depth(),
+        None,
+        "H273: real push target; ret must still lose x87 depth"
+    );
+}
+
+/// H388: `facts_pops` discards `sum`/`own` uniformly for every consumer when the solver fails
+/// (`bounds` contradiction / non-convergence), while benign `apart` joins whose returning paths
+/// are proved (e.g. a non-returning unknown-callee branch set aside before `mov esp, ebp; pop ebp;
+/// ret`) keep their proved cleanup consistently across `facts_pops::solve` and `facts.rs`.
+#[test]
+fn h388_pops_sum_uniform_on_doubt_and_contradiction() {
+    // 1. Contradictory open-call stack bounds: `call eax` followed by `add esp, 4` joining back
+    //    to `entry` implies a negative callee pop (`y = -4 < x = 0`), failing `bounds()` and
+    //    discarding `sum`/`own` uniformly.
+    let bad_bounds: Body = |a| {
+        let mut join = a.create_label();
+        a.test(ecx, ecx)?;
+        a.jz(join)?;
+        a.call(eax)?;
+        a.add(esp, 4)?;
+        a.set_label(&mut join)?;
+        a.ret()
+    };
+    // 2. Benign `apart` join: one branch has an unbalanced unknown call, set aside into `apart`
+    //    (`doubt = true`), while `mov esp, ebp; pop ebp; ret` proves `Sum::Own(0)` on all
+    //    returning paths.
+    let benign_frame: Body = |a| {
+        let mut join = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.test(ecx, ecx)?;
+        a.jz(join)?;
+        a.push(1)?;
+        a.call(eax)?;
+        a.set_label(&mut join)?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    let opt = Options {
+        pops: true,
+        ..PRIVATE
+    };
+    let got_bad = facts(&[region(F, bad_bounds)], opt);
+    assert!(
+        !matches!(got_bad.funcs[&F].sum.cleanup, Cleanup::Known(_)),
+        "H388: contradictory open-call bounds must not produce Cleanup::Known"
+    );
+    assert_eq!(got_bad.funcs[&F].returns, pops::Sum::Unknown);
+
+    let got_ok = facts(&[region(F, benign_frame)], opt);
+    assert_eq!(
+        got_ok.funcs[&F].sum.cleanup,
+        Cleanup::Known(0),
+        "H388: benign `apart` join with EBP epilogue must keep Cleanup::Known(0)"
+    );
+    assert_eq!(got_ok.funcs[&F].returns, pops::Sum::Own(0));
+}
+
+/// H366 negative test: an ordinary frameless function that calls an unknown indirect callee and
+/// tears down its stack (`add esp, 4; pop ebx; test eax, eax; ret`) must NOT mark `ret` as
+/// intra-frame (keeping dead-flag elimination intact so code size does not regress), whereas
+/// `push T; ret` or `mov [esp], T; ret` after the same call MUST keep flags live.
+#[test]
+fn h366_normal_import_caller_keeps_flags_dead_while_push_ret_keeps_live() {
+    let lower_ret_flags = |body: Body, name: &str| -> u32 {
+        let bytes = crate::tests_tcexec_fns::assemble(&crate::tests_tcexec_fns::b(body), F, name);
+        let blocks = crate::tests_tcexec_fns::blocks_of(&bytes, F, &[]);
+        let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let formed = crate::front::tcfn::form(F, &refs)
+            .unwrap()
+            .with_call_reads(HashSet::new(), false);
+        let (r, _) = crate::front::tcfn::lower(&formed);
+        r.blocks
+            .iter()
+            .find_map(|b| match b.ops.last() {
+                Some(crate::ir::Op::Br(crate::ir::Target::Out(x)))
+                    if x.kind == crate::ir::EXIT_RET =>
+                {
+                    Some(x.flags)
+                }
+                _ => None,
+            })
+            .expect("ret exit")
+    };
+    let normal_flags = lower_ret_flags(
+        |a| {
+            a.push(ebx)?;
+            a.push(1)?;
+            a.call(eax)?;
+            a.add(esp, 4)?;
+            a.pop(ebx)?;
+            a.test(eax, eax)?;
+            a.ret()
+        },
+        "h366_normal_import",
+    );
+    assert_eq!(
+        normal_flags, 0,
+        "normal frameless indirect-call epilogue must keep flags dead at ret"
+    );
+    let push_ret_flags = lower_ret_flags(
+        |a| {
+            a.push(1)?;
+            a.call(eax)?;
+            a.add(esp, 4)?;
+            a.cmp(eax, 5)?;
+            a.push(G as i32)?;
+            a.ret()
+        },
+        "h366_push_ret_import",
+    );
+    assert_ne!(
+        push_ret_flags, 0,
+        "push T; ret after unknown-pop call must keep flags live at ret"
+    );
+    let store_tos_flags = lower_ret_flags(
+        |a| {
+            a.call(eax)?;
+            a.cmp(eax, 5)?;
+            a.mov(dword_ptr(esp), G as u32)?;
+            a.ret()
+        },
+        "h366_store_tos_import",
+    );
+    assert_ne!(
+        store_tos_flags, 0,
+        "mov [esp], T; ret after unknown-pop call must keep flags live at ret"
+    );
+}
+
+/// H401, H403, H404:
+/// - H401: `mov [ebp-4], 0; push eax; ret` sets `ret_unknown = true` so `return_regs` preserves
+///   `ecx` in an open target `T` (an unrelated constant store must NOT clear `ret_unknown`).
+/// - H403: `pop ecx; cmp eax, 5; push G; ret` and `cmp eax, 5; mov [esp], G; ret` overwrite
+///   `[entry_esp + 0]` (`ESP == 0`), so both `front.rs` (flags live) and `facts.rs`
+///   (`ret_targets` includes `G`, NOT `rets_own`) must treat them as intra-frame `ret`s.
+/// - H404: split chunks do not skip `intra_rets` (`cmp eax, 5; push G; ret` keeps flags live;
+///   normal split-chunk epilogue keeps flags dead).
+#[test]
+fn h401_h403_h404_push_reg_slot0_and_split_chunk() {
+    // 1. H401: `mov [ebp-4], 0; push eax; ret` must still set `ret_unknown = true` and preserve
+    //    `ecx` in open function `T`.
+    const CALLER: u32 = 0x1000;
+    const MID: u32 = 0x1100;
+    const TARGET: u32 = 0x1200;
+    let r_caller = region(CALLER, |a| {
+        a.call(MID as u64)?;
+        a.add(eax, ecx)?;
+        a.ret()
+    });
+    let r_mid = region(MID, |a| {
+        a.mov(dword_ptr(ebp - 4), 0)?;
+        a.push(eax)?;
+        a.ret()
+    });
+    let r_target = region(TARGET, |a| {
+        a.mov(ecx, 1)?;
+        a.mov(eax, 2)?;
+        a.ret()
+    });
+    let opt = Options {
+        pops: true,
+        ..PRIVATE
+    };
+    let got = facts(&[r_caller, r_mid, r_target], opt);
+    assert!(
+        got.funcs[&MID].ret_unknown,
+        "H401: mov [ebp-4], 0; push eax; ret must set ret_unknown = true"
+    );
+    let empty = BTreeSet::new();
+    let (need, _) = return_regs(
+        &got,
+        &Callers {
+            open: &|pc| pc == TARGET,
+            direct: &empty,
+            indirect: 0,
+            whole: &|_| None,
+        },
+        0,
+    );
+    assert_ne!(
+        need[&TARGET] & (1 << ECX),
+        0,
+        "H401: TARGET reached by push eax; ret must keep ECX live"
+    );
+
+    // 2. H403: `pop edx; cmp eax, 5; push G; ret` and `cmp eax, 5; mov [esp], G; ret`.
+    let check_h403 = |body: Body, name: &str| {
+        let bytes = crate::tests_tcexec_fns::assemble(&crate::tests_tcexec_fns::b(body), F, name);
+        let blocks = crate::tests_tcexec_fns::blocks_of(&bytes, F, &[]);
+        let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let formed = crate::front::tcfn::form(F, &refs)
+            .unwrap()
+            .with_call_reads(HashSet::new(), false);
+        let (r, _) = crate::front::tcfn::lower(&formed);
+        let ret_flags = r
+            .blocks
+            .iter()
+            .find_map(|b| match b.ops.last() {
+                Some(crate::ir::Op::Br(crate::ir::Target::Out(x)))
+                    if x.kind == crate::ir::EXIT_RET =>
+                {
+                    Some(x.flags)
+                }
+                _ => None,
+            })
+            .expect("ret exit");
+        assert_ne!(ret_flags, 0, "H403 ({name}): flags must stay live at ret");
+        let f_facts = facts(&[r], opt);
+        assert!(
+            f_facts.funcs[&F].ret_targets.contains(&G),
+            "H403 ({name}): ret_targets must contain G, got {:?}",
+            f_facts.funcs[&F].ret_targets
+        );
+        assert_eq!(
+            f_facts.funcs[&F].counts.rets_own, 0,
+            "H403 ({name}): overwritten [entry_esp] must not count as rets_own"
+        );
+    };
+    check_h403(
+        |a| {
+            a.pop(edx)?;
+            a.cmp(eax, 5)?;
+            a.push(G as i32)?;
+            a.ret()
+        },
+        "h403_pop_push_ret",
+    );
+    check_h403(
+        |a| {
+            a.cmp(eax, 5)?;
+            a.mov(dword_ptr(esp), G as u32)?;
+            a.ret()
+        },
+        "h403_mov_esp_ret",
+    );
+
+    // 3. H404: split chunk with `cmp eax, 5; push G; ret` keeps flags live; normal split chunk
+    //    epilogue keeps flags dead.
+    let lower_split_ret_flags = |body: Body, name: &str| -> u32 {
+        let bytes = crate::tests_tcexec_fns::assemble(&crate::tests_tcexec_fns::b(body), F, name);
+        let blocks = crate::tests_tcexec_fns::blocks_of(&bytes, F, &[]);
+        let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let formed = crate::front::tcfn::form(F, &refs)
+            .unwrap()
+            .with_call_reads(HashSet::new(), false)
+            .with_chunks(HashMap::from([(0x1500, 0x1500)]), 0x0f00);
+        let (r, _) = crate::front::tcfn::lower(&formed);
+        r.blocks
+            .iter()
+            .find_map(|b| match b.ops.last() {
+                Some(crate::ir::Op::Br(crate::ir::Target::Out(x)))
+                    if x.kind == crate::ir::EXIT_RET =>
+                {
+                    Some(x.flags)
+                }
+                _ => None,
+            })
+            .expect("ret exit")
+    };
+    assert_ne!(
+        lower_split_ret_flags(
+            |a| {
+                a.cmp(eax, 5)?;
+                a.push(G as i32)?;
+                a.ret()
+            },
+            "h404_split_push_ret",
+        ),
+        0,
+        "H404: split chunk with cmp; push G; ret must keep flags live"
+    );
+    assert_eq!(
+        lower_split_ret_flags(
+            |a| {
+                a.pop(ebx)?;
+                a.test(eax, eax)?;
+                a.ret()
+            },
+            "h404_split_normal_ret",
+        ),
+        0,
+        "H404: normal split chunk epilogue must keep flags dead"
+    );
+}
+
+/// H365: `add esp, -4` uses `OpKind::Immediate8to32`, whose signed delta is `-4` (not `+252` from
+/// `immediate32()`). `front.rs` must track the signed delta so `add esp, -4; mov [esp], G;
+/// cmp eax, 5; ret` keeps `cmp` flags live into `EXIT_RET` even when `returns_flags == false`.
+#[test]
+fn h365_negative_imm8_add_esp_tracks_sign() {
+    let bytes = crate::tests_tcexec_fns::assemble(
+        &crate::tests_tcexec_fns::b(|a| {
+            // 83 C4 FC = add esp, -4 (OpKind::Immediate8to32)
+            a.add(esp, -4)?;
+            a.mov(dword_ptr(esp), G as u32)?;
+            a.cmp(eax, 5)?;
+            a.ret()
+        }),
+        F,
+        "h365_neg_imm8",
+    );
+    let blocks = crate::tests_tcexec_fns::blocks_of(&bytes, F, &[]);
+    let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+    let formed = crate::front::tcfn::form(F, &refs)
+        .unwrap()
+        .with_call_reads(HashSet::new(), false);
+    let (r, _) = crate::front::tcfn::lower(&formed);
+    let ret_exit = r
+        .blocks
+        .iter()
+        .find_map(|b| match b.ops.last() {
+            Some(crate::ir::Op::Br(crate::ir::Target::Out(x))) if x.kind == crate::ir::EXIT_RET => {
+                Some(x)
+            }
+            _ => None,
+        })
+        .expect("ret exit");
+    assert_ne!(
+        ret_exit.flags, 0,
+        "H365: add esp, -4 (Immediate8to32) must keep cmp flags live at intra-frame ret"
+    );
+}
+
+/// H367 + H368: `return_regs` propagates caller-live return registers (such as `ecx`) across
+/// `push T; ret` directly to the pushed target `T` (including after unknown-ESP calls) without
+/// adding `ecx` to unrelated address-taken / open functions (such as virtual methods).
+#[test]
+fn h367_h368_return_regs_targets_pushed_function_only() {
+    const CALLER: u32 = 0x1000;
+    const MID: u32 = 0x2000;
+    const TARGET: u32 = 0x3000;
+    const VIRTUAL: u32 = 0x4000;
+    const MID_UNK: u32 = 0x5000;
+    const TARGET_UNK: u32 = 0x6000;
+
+    let caller: Body = |a| {
+        a.call(MID as u64)?;
+        a.mov(eax, ecx)?;
+        a.call(MID_UNK as u64)?;
+        a.add(eax, ecx)?;
+        a.ret()
+    };
+    let mid: Body = |a| {
+        a.push(TARGET as i32)?;
+        a.ret()
+    };
+    // Unknown-ESP `push TARGET_UNK; ret` (`sub esp, edx` leaves ESP unknown before `push TARGET_UNK`).
+    let mid_unk: Body = |a| {
+        a.sub(esp, edx)?;
+        a.push(TARGET_UNK as i32)?;
+        a.xor(ecx, ecx)?;
+        a.ret()
+    };
+    let target: Body = |a| {
+        a.mov(ecx, 0x1234)?;
+        a.ret()
+    };
+    let target_unk: Body = |a| {
+        a.mov(ecx, 0x5678)?;
+        a.ret()
+    };
+    let vmethod: Body = |a| {
+        a.mov(eax, 1)?;
+        a.ret()
+    };
+
+    let all = facts(
+        &[
+            region(CALLER, caller),
+            region(MID, mid),
+            region(TARGET, target),
+            region(VIRTUAL, vmethod),
+            region(MID_UNK, mid_unk),
+            region(TARGET_UNK, target_unk),
+        ],
+        Options {
+            pops: true,
+            ..STRICT
+        },
+    );
+    let none = BTreeSet::new();
+    let callers = Callers {
+        open: &|pc| pc == VIRTUAL || pc == TARGET || pc == TARGET_UNK,
+        direct: &none,
+        indirect: 0,
+        whole: &|_| None,
+    };
+    let (need, indirect) = return_regs(&all, &callers, EAX);
+    assert_ne!(
+        need[&TARGET] & ECX,
+        0,
+        "H367: pushed target of push T; ret must preserve ECX"
+    );
+    assert_ne!(
+        need[&TARGET_UNK] & ECX,
+        0,
+        "H367: pushed target of unknown-ESP ret must preserve ECX"
+    );
+    assert_eq!(
+        need[&VIRTUAL] & ECX,
+        0,
+        "H368: unrelated open/virtual function must NOT gain ECX from push T; ret"
+    );
+    assert_eq!(
+        indirect & ECX,
+        0,
+        "H368: constant push T; ret must NOT pollute indirect return_regs with ECX"
+    );
+}
+
+/// H430 + H434 + H468 + H470: cross-block `mov [esp], T; ...; L: ret` marks `rets_elsewhere`
+/// (not `rets_own`) even under `Mode::Strict` (where `State::mem` is not tracked, H468), a store
+/// above the return slot (`mov [esp + 4], eax`) after an unknown-pop call does NOT flag
+/// `intra_rets` in `front.rs`, and `leave; ret` in a split chunk is excluded from
+/// `unknown_esp_rets` (H470).
+#[test]
+fn h430_cross_block_ret_slot_and_h434_store_above_slot0() {
+    // 1. H430 / H468: `mov [esp], G; cmp eax, 5; jne L; inc edx; L: ret` under `Mode::Strict`
+    //    (same mode `tc` uses in `RULE`: `vals.through` is false, so only function-wide
+    //    `State::ret_slot_written` catches the overwrite in block L).
+    let r = region(F, |a| {
+        let mut l = a.create_label();
+        a.mov(dword_ptr(esp), G as u32)?;
+        a.cmp(eax, 5)?;
+        a.jne(l)?;
+        a.inc(edx)?;
+        a.set_label(&mut l)?;
+        a.ret()
+    });
+    let got_strict = facts(
+        std::slice::from_ref(&r),
+        Options {
+            pops: true,
+            ..STRICT
+        },
+    );
+    assert_eq!(
+        got_strict.funcs[&F].counts.rets_own, 0,
+        "H430/H468: cross-block mov [esp], G must not count ret in block L as rets_own under Strict"
+    );
+    assert_eq!(
+        got_strict.funcs[&F].counts.rets_elsewhere, 1,
+        "H430/H468: cross-block mov [esp], G must count ret in block L as rets_elsewhere under Strict"
+    );
+    assert!(
+        got_strict.funcs[&F].ret_unknown,
+        "H430/H468: cross-block mov [esp], G under Strict must set ret_unknown so T keeps ECX"
+    );
+    let got_priv = facts(
+        &[r],
+        Options {
+            pops: true,
+            ..PRIVATE
+        },
+    );
+    assert!(
+        got_priv.funcs[&F].ret_targets.contains(&G),
+        "H430: cross-block mov [esp], G must record G in ret_targets under Private"
+    );
+
+    // 2. H479 + H480: split chunks are omitted from `unknown_esp_rets` (whereas a non-split
+    //    `sub esp, eax; ret` IS counted), and `leave; cmp eax, 5; push G; ret` inside a split
+    //    chunk keeps flags live (`x.flags != 0`) because `leave` resets ESP to a clean baseline.
+    let lower_chunk_or_fn = |body: Body, name: &str, split: bool| -> crate::ir::Region {
+        let bytes = crate::tests_tcexec_fns::assemble(&crate::tests_tcexec_fns::b(body), F, name);
+        let blocks = crate::tests_tcexec_fns::blocks_of(&bytes, F, &[]);
+        let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let mut formed = crate::front::tcfn::form(F, &refs)
+            .unwrap()
+            .with_call_reads(HashSet::new(), false);
+        if split {
+            formed = formed.with_chunks(HashMap::from([(0x1500, 0x1500)]), 0x0f00);
+        }
+        crate::front::tcfn::lower(&formed).0
+    };
+    assert_eq!(
+        lower_chunk_or_fn(
+            |a| {
+                a.sub(esp, eax)?;
+                a.ret()
+            },
+            "h479_split_dynamic_esp_ret",
+            true,
+        )
+        .unknown_esp_rets,
+        0,
+        "H479: split chunks must be omitted from unknown_esp_rets"
+    );
+    assert_eq!(
+        lower_chunk_or_fn(
+            |a| {
+                a.sub(esp, eax)?;
+                a.ret()
+            },
+            "h479_whole_dynamic_esp_ret",
+            false,
+        )
+        .unknown_esp_rets,
+        1,
+        "H479: non-split dynamic sub esp, eax; ret must still be counted in unknown_esp_rets"
+    );
+    let chunk_leave_push_ret = lower_chunk_or_fn(
+        |a| {
+            a.leave()?;
+            a.cmp(eax, 5)?;
+            a.push(G)?;
+            a.ret()
+        },
+        "h480_split_leave_cmp_push_ret",
+        true,
+    );
+    let chunk_leave_flags = chunk_leave_push_ret
+        .blocks
+        .iter()
+        .find_map(|b| match b.ops.last() {
+            Some(crate::ir::Op::Br(crate::ir::Target::Out(x))) if x.kind == crate::ir::EXIT_RET => {
+                Some(x.flags)
+            }
+            _ => None,
+        })
+        .expect("ret exit");
+    assert_ne!(
+        chunk_leave_flags, 0,
+        "H480: leave; cmp; push T; ret in a split chunk must keep flags live"
+    );
+
+    // 2. H434: after an unknown-pop call, `mov [esp + 4], eax; cmp eax, 5; ret` writes above
+    //    slot 0 and must keep flags dead (`x.flags == 0`), whereas `mov [esp], G` keeps them live.
+    let lower_ret_flags = |body: Body, name: &str| -> u32 {
+        let bytes = crate::tests_tcexec_fns::assemble(&crate::tests_tcexec_fns::b(body), F, name);
+        let blocks = crate::tests_tcexec_fns::blocks_of(&bytes, F, &[]);
+        let refs: Vec<_> = blocks.iter().map(|(p, v)| (*p, &v[..])).collect();
+        let formed = crate::front::tcfn::form(F, &refs)
+            .unwrap()
+            .with_call_reads(HashSet::new(), false);
+        let (r, _) = crate::front::tcfn::lower(&formed);
+        r.blocks
+            .iter()
+            .find_map(|b| match b.ops.last() {
+                Some(crate::ir::Op::Br(crate::ir::Target::Out(x)))
+                    if x.kind == crate::ir::EXIT_RET =>
+                {
+                    Some(x.flags)
+                }
+                _ => None,
+            })
+            .expect("ret exit")
+    };
+    assert_eq!(
+        lower_ret_flags(
+            |a| {
+                a.call(edx)?;
+                a.mov(dword_ptr(esp + 4), eax)?;
+                a.cmp(eax, 5)?;
+                a.ret()
+            },
+            "h434_store_above_slot0",
+        ),
+        0,
+        "H434: store to [esp + 4] after call must not trigger intra_rets"
+    );
+    assert_ne!(
+        lower_ret_flags(
+            |a| {
+                a.call(edx)?;
+                a.mov(dword_ptr(esp), G as u32)?;
+                a.cmp(eax, 5)?;
+                a.ret()
+            },
+            "h434_store_at_slot0",
+        ),
+        0,
+        "H434: store to [esp] after call must still trigger intra_rets"
+    );
+}

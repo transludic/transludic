@@ -70,6 +70,9 @@ pub mod interp_api {
 pub use codemap::{CodeMap, CodeTable, IrBodies};
 pub use cold::{active as cold_active, hits as cold_hits, set_cold};
 pub use interp::{interp_enabled, set_heap_code as set_interp_heap_code, translation_gap};
+#[cfg(not(target_family = "wasm"))]
+pub use machine::host_sp;
+pub use machine::{HostStackBoundsGuard, host_stack_floor_refusals, push_host_stack_bounds};
 pub mod code_epoch;
 pub mod dos;
 pub mod interrupt;
@@ -313,6 +316,7 @@ impl Context {
             self.attention_rsp = Some((target, stack_hi));
         }
         let _attn_rsp_reset = AttentionRspReset(&raw mut self.attention_rsp, set_attention_rsp);
+        let _floor_guard = crate::machine::HostStackFloorGuard::arm(self);
         let mut f = f;
         let guest = interrupt::guest_run();
         code_epoch::bump(code_epoch::Site::Enter);
@@ -457,6 +461,7 @@ impl Context {
             self.attention_esp = Some((target_esp, stack_hi));
         }
         let _attn_esp_reset = AttentionEspReset(&raw mut self.attention_esp, set_attention_esp);
+        let _floor_guard = crate::machine::HostStackFloorGuard::arm(self);
         let mut i = 0;
         while self.cpu.regs.esp != target_esp {
             self.recent[i] = f.0;
@@ -531,6 +536,7 @@ impl Context {
         }
         self.push32(RETURN_FROM_X86_ADDR32);
         let _guest = interrupt::guest_run();
+        let _floor_guard = crate::machine::HostStackFloorGuard::arm(self);
         code_epoch::bump(code_epoch::Site::Enter);
         let mut i = 0;
         while self.cpu.regs.esp != target_esp {
@@ -594,8 +600,11 @@ impl Context {
         // calls unwind back here.
         let depth = self.depth;
         self.depth = depth.min(interrupt::max_depth().saturating_sub(1));
+        // H387: arm the native host stack floor at trampoline / callback entry (restored on exit).
+        let _floor_guard = crate::machine::HostStackFloorGuard::arm(self);
         let ret = self.dispatch(pc);
         self.depth = depth;
+        drop(_floor_guard);
         if self.terminating {
             interrupt::on_terminated(self);
             return Cont(Context::return_from_x86, ret);

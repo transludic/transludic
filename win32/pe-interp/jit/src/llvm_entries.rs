@@ -112,6 +112,20 @@ pub fn handed(ll: &str) -> BTreeSet<u32> {
                 out.extend(constants(args).map(pc_of));
             }
         }
+        // H278 + H305: `@tcir_ret_jump` carries all 8 guest registers alongside `(ptr st, ptr mem,
+        // i32 pc)`; extract only its `pc` argument (immediately following the two `ptr` args) so
+        // constant register operands are never mistaken for handed PCs.
+        if let Some((_, args)) = l.split_once("@tcir_ret_jump(")
+            && let Some(pc_arg) = args
+                .split(')')
+                .next()
+                .into_iter()
+                .flat_map(|a| a.split(','))
+                .skip_while(|a| !a.trim_start().starts_with("ptr "))
+                .nth(2)
+        {
+            out.extend(constants(pc_arg).map(pc_of));
+        }
     }
     let kind = |n: &i64| u32::try_from(n >> 32).unwrap_or(u32::MAX);
     let jump = |n: &i64| [EXIT_JUMP, EXIT_NEXT, EXIT_UNWIND].contains(&kind(n));
@@ -134,4 +148,43 @@ pub fn handed(ll: &str) -> BTreeSet<u32> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::handed;
+
+    /// H278 + H305: register bodies emit `@tcir_ret_jump(` (not `@tcir_ret_dispatch(`) with all 8
+    /// guest registers beside `(ptr st, ptr mem, i32 pc)`; `handed` must extract only the `pc`
+    /// argument on both leading-state (x86-64/aarch64) and trailing-state (wasm32) call lines,
+    /// without picking up constant register operands.
+    #[test]
+    fn handed_extracts_tcir_ret_jump_targets() {
+        // Real x86-64 register-body call line (leading state: ptr %st, ptr %mem, i32 pc, unused, regs)
+        // and real wasm32 register-body call line (trailing state: regs, ptr %st, ptr %mem, i32 pc).
+        let ll = "\
+  %rj1 = call ccc { i64, i64, i64, i64, i64, i64, i64, i64, ptr, ptr, i64, double } @tcir_ret_jump(ptr %st, ptr %mem, i32 4198432, i64 poison, i64 poison, i64 poison, i32 4198480, i32 %ecx, i32 %edx, i32 %ebx, i32 %esp, i32 %ebp, i32 %esi, i32 %edi)\n\
+  %rj2 = call { i32, i32, i32, i32, i32, i32, i32, i32, ptr, ptr, i64, double } @tcir_ret_jump(i32 4198496, i32 %ecx, i32 %edx, i32 %ebx, i32 %esp, i32 %ebp, i32 %esi, i32 %edi, ptr %st, ptr %mem, i32 4198448)\n\
+  %w2 = call i64 @tcir_ret_dispatch(ptr %st, i32 4198464)\n\
+  %rj3 = call ccc { i64, i64, i64, i64, i64, i64, i64, i64, ptr, ptr, i64, double } @tcir_ret_jump(ptr %st, ptr %mem, i32 %dyn, i64 poison, i32 4198512, i32 %ecx, i32 %edx, i32 %ebx, i32 %esp, i32 %ebp, i32 %esi, i32 %edi)\n";
+        let got = handed(ll);
+        assert!(
+            got.contains(&0x401020),
+            "missing x86-64 @tcir_ret_jump pc: {got:x?}"
+        );
+        assert!(
+            got.contains(&0x401030),
+            "missing wasm32 @tcir_ret_jump pc: {got:x?}"
+        );
+        assert!(
+            got.contains(&0x401040),
+            "missing @tcir_ret_dispatch pc: {got:x?}"
+        );
+        for reg_const in [0x401050u32, 0x401060, 0x401070] {
+            assert!(
+                !got.contains(&reg_const),
+                "H305: register constant {reg_const:#x} on @tcir_ret_jump must not be treated as a pc: {got:x?}"
+            );
+        }
+    }
 }

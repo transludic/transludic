@@ -485,8 +485,9 @@ impl<'a> Traverse<'a> {
     ///      in `incomplete_jumps` (preserving flags, registers, and x87 on the fallback exit to
     ///      the runtime dispatcher, never treating it as unreachable `table_default`). Any real
     ///      target split off (e.g. overlapping interior tables H181, biased bases H181, negative
-    ///      indices H182) is already discovered and dispatched cleanly at run time without
-    ///      polluting another function's `taken` set.
+    ///      indices H182) leaves through the fallback exit to the runtime dispatcher (and the
+    ///      interpreter if the address is not a kept entry), without attaching trimmed arms back
+    ///      into `jump_targets` or polluting any function's kept-entry set (H251).
     pub(super) fn trim_adjacent_tables(&mut self) {
         self.trimmed_tables.clear();
         if self.scanned_tables.len() < 2 {
@@ -522,21 +523,21 @@ impl<'a> Traverse<'a> {
 
         // Step 1: truncate unbounded forward scans at the first slot > table that begins another
         // forward table (`other != table`), and collect each forward table's forward byte range.
-        let mut trimmed_forwards: HashMap<u32, (Vec<(u32, u32)>, Vec<u32>)> =
+        let mut trimmed_forwards: HashMap<u32, (Vec<(u32, u32)>, bool)> =
             HashMap::with_capacity(self.scanned_tables.len());
         let mut forward_ranges: Vec<(u32, std::ops::Range<u32>)> = Vec::new();
         let mut trimmed_fwd = 0usize;
         for (&table, st) in &self.scanned_tables {
             let mut out = Vec::with_capacity(st.forward.len());
-            let mut dropped = Vec::new();
+            let mut cut = false;
             for (idx, &(slot, target)) in st.forward.iter().enumerate() {
                 if slot > table
                     && forward_starts
                         .get(&slot)
                         .is_some_and(|owners| owners.iter().any(|&o| o != table))
                 {
-                    dropped.extend(st.forward[idx..].iter().map(|&(_, t)| t));
                     trimmed_fwd += st.forward.len() - idx;
+                    cut = true;
                     break;
                 }
                 out.push((slot, target));
@@ -551,7 +552,7 @@ impl<'a> Traverse<'a> {
             {
                 forward_ranges.push((table, first..last.saturating_add(4)));
             }
-            trimmed_forwards.insert(table, (out, dropped));
+            trimmed_forwards.insert(table, (out, cut));
         }
 
         // Step 2: for every forward table, truncate backward entries before entering any
@@ -561,33 +562,31 @@ impl<'a> Traverse<'a> {
         let mut trimmed_bwd = 0usize;
         let tables: Vec<u32> = self.scanned_tables.keys().copied().collect();
         for table in tables {
-            let (fwd, fwd_dropped) = trimmed_forwards.remove(&table).unwrap_or_default();
-            let (bwd, bwd_dropped) = {
+            let (fwd, fwd_cut) = trimmed_forwards.remove(&table).unwrap_or_default();
+            let (bwd, bwd_cut) = {
                 let st = &self.scanned_tables[&table];
                 if is_forward_table(table, st) {
                     let mut out = Vec::with_capacity(st.backward.len());
-                    let mut dropped = Vec::new();
+                    let mut cut = false;
                     for (idx, &(slot, target)) in st.backward.iter().enumerate() {
                         if forward_ranges
                             .iter()
                             .any(|(other, r)| *other != table && r.contains(&slot))
                         {
-                            dropped.extend(st.backward[idx..].iter().map(|&(_, t)| t));
                             trimmed_bwd += st.backward.len() - idx;
+                            cut = true;
                             break;
                         }
                         out.push((slot, target));
                     }
-                    (out, dropped)
+                    (out, cut)
                 } else {
-                    (st.backward.clone(), Vec::new())
+                    (st.backward.clone(), false)
                 }
             };
             self.apply_table_slots(table, &fwd, &bwd);
-            if !fwd_dropped.is_empty() || !bwd_dropped.is_empty() {
-                let mut dropped = fwd_dropped;
-                dropped.extend(bwd_dropped);
-                self.trimmed_tables.insert(table, dropped);
+            if fwd_cut || bwd_cut {
+                self.trimmed_tables.insert(table);
             }
         }
 

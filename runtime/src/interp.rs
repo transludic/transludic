@@ -1373,9 +1373,21 @@ pub fn resumed(pc: u32) {
 /// `>= 0xfffe_fffc`, completely disjoint from `0..=INTRA_FRAME_LIMIT`.
 const INTRA_FRAME_LIMIT: u32 = 0x10_0000;
 
-/// Maximum nested intra-frame `ret` dispatches out of the interpreter before unwinding to the
-/// trampoline (matching `tcir_ret_dispatch` and `begin_bounded_call`).
-const MAX_NESTED_RET_DISPATCH_DEPTH: u32 = 64;
+/// Dispatch `t` unless the native host stack pointer has dropped below `host_stack_floor`
+/// (or `depth >= max_depth()` on wasm32, H387). Builtins always run in place at any stack depth
+/// (H297, H349, `machine.rs:795`); non-builtins set `ctx.unwinding = true` and return `Err(t)`
+/// so the trampoline resumes on a fresh host stack.
+#[inline]
+fn dispatch_bounded(ctx: &mut Context, t: u32) -> Result<u32, u32> {
+    if ctx.host_stack_low() {
+        if let Some(b) = ctx.lookup_builtin(t) {
+            return Ok(ctx.run_builtin(b, t));
+        }
+        ctx.unwinding = true;
+        return Err(t);
+    }
+    Ok(ctx.dispatch(t))
+}
 
 /// Entry stack snapshot `(entry_esp, entry_ret)` for distinguishing normal returns whose `esp`
 /// moved below `entry_esp` (e.g. `_chkstk`, `alloca`, `__SEH_prolog`) from intra-frame
@@ -1393,39 +1405,23 @@ impl EntryFrame {
 }
 
 /// Whether `t` is a translated entry or real builtin (not the host-callback stop marker
-/// `RETURN_FROM_X86_ADDR32` / `Context::return_from_x86` and not a `dropped` interpreter row)
-/// that intra-frame `Flow::Ret(t)` may dispatch directly.
+/// `RETURN_FROM_X86_ADDR32` / `Context::return_from_x86` and not a `dropped` or `refused`
+/// interpreter row, H282) that intra-frame `Flow::Ret(t)` may dispatch directly.
 fn can_dispatch_intra_ret(ctx: &Context, t: u32) -> bool {
-    if t == crate::RETURN_FROM_X86_ADDR32 || df_set(ctx) {
+    if ctx.is_return_from_x86(t) || df_set(ctx) {
         return false;
     }
-    if ctx.find_func(t).is_some_and(|e| match e {
-        crate::codemap::FuncEntry::Ir { .. } => true,
-        crate::codemap::FuncEntry::Rust(f) => !std::ptr::fn_addr_eq(f, dropped as FuncFn),
-    }) {
+    if ctx.find_func(t).is_some_and(|e| !is_dropped_row(e)) {
         return true;
     }
-    ctx.find_block(t)
-        .is_some_and(|b| !std::ptr::fn_addr_eq(b, Context::return_from_x86 as crate::ContFn))
+    ctx.find_block(t).is_some()
 }
 
 fn dispatch_intra_ret(ctx: &mut Context, t: u32) -> Option<u32> {
-    struct RetDepthGuard(*mut u32, u32);
-    impl Drop for RetDepthGuard {
-        #[inline(always)]
-        fn drop(&mut self) {
-            unsafe {
-                *self.0 = self.1;
-            }
-        }
-    }
-    if ctx.jump_depth >= MAX_NESTED_RET_DISPATCH_DEPTH || !can_dispatch_intra_ret(ctx, t) {
+    if !can_dispatch_intra_ret(ctx, t) {
         return None;
     }
-    let saved = ctx.jump_depth;
-    ctx.jump_depth = saved + 1;
-    let _guard = RetDepthGuard(&raw mut ctx.jump_depth, saved);
-    Some(ctx.dispatch(t))
+    dispatch_bounded(ctx, t).ok()
 }
 
 fn body(ctx: &mut Context, pc: u32) -> u32 {
@@ -1454,8 +1450,11 @@ fn hook_exit(ctx: &mut Context, x: &BlockExit, entry: Option<EntryFrame>) -> Res
     match x.flow {
         Flow::Next => Ok(x.next),
         Flow::Jump(t) => {
+            if ctx.is_return_from_x86(t) {
+                return Err(t);
+            }
             if !stays(ctx, t) {
-                return Err(ctx.dispatch(t));
+                return Err(dispatch_bounded(ctx, t).unwrap_or_else(|target| target));
             }
             if t <= x.at {
                 back_edge();
@@ -1468,7 +1467,13 @@ fn hook_exit(ctx: &mut Context, x: &BlockExit, entry: Option<EntryFrame>) -> Res
         }
         Flow::Call(t) => {
             ctx.push32(x.next);
-            let r = ctx.dispatch(t);
+            let r = match dispatch_bounded(ctx, t) {
+                Ok(r) => r,
+                Err(target) => {
+                    note_resume(x.next);
+                    return Err(target);
+                }
+            };
             if !came_back(ctx, r, x.next) {
                 note_resume(x.next);
                 return Err(r);
@@ -1552,7 +1557,7 @@ fn body_from(
             if log_on() {
                 eprintln!("interp: exit to translated {pc:#x}");
             }
-            return ctx.dispatch(pc);
+            return dispatch_bounded(ctx, pc).unwrap_or_else(|target| target);
         }
         first = false;
         head = false;
@@ -1584,8 +1589,12 @@ fn body_from(
                     // here.
                     let epoch = RANGE_GEN.load(Ordering::Relaxed);
                     if d.stay.get() != Some((t, epoch)) {
+                        // H294 + H302: check callback marker only on `d.stay` miss.
+                        if ctx.is_return_from_x86(t) {
+                            return t;
+                        }
                         if !stays(ctx, t) {
-                            return ctx.dispatch(t);
+                            return dispatch_bounded(ctx, t).unwrap_or_else(|target| target);
                         }
                         // Kept only once a code range is registered: before that, `plausible`
                         // uses the spike's page_has_code rule, and the first add_code_range
@@ -1614,7 +1623,13 @@ fn body_from(
                 }
                 Flow::Call(t) => {
                     ctx.push32(next);
-                    let r = ctx.dispatch(t);
+                    let r = match dispatch_bounded(ctx, t) {
+                        Ok(r) => r,
+                        Err(target) => {
+                            note_resume(next);
+                            return target;
+                        }
+                    };
                     if !came_back(ctx, r, next) {
                         note_resume(next);
                         return r;

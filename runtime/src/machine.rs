@@ -1,11 +1,267 @@
 use std::cell::RefCell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[cfg(feature = "x64")]
 use crate::Regs64;
 use crate::codemap::{CodeMap, EnterFn, FuncEntry};
 use crate::{Cont, ContFn, Flags, FuncFn, Memory, Regs, SegOfs, fpu::FPU, mmx::MMX, segofs};
+
+/// Read the current native host stack pointer without forcing a frame pointer (H387).
+#[cfg(not(target_family = "wasm"))]
+#[inline(always)]
+pub fn host_sp() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let sp: usize;
+        unsafe {
+            core::arch::asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        }
+        sp
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let sp: usize;
+        unsafe {
+            core::arch::asm!("mov {}, sp", out(reg) sp, options(nomem, nostack, preserves_flags));
+        }
+        sp
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let local = 0usize;
+        (&raw const local) as usize
+    }
+}
+
+/// Lowest and highest usable addresses `[lo, hi)` of the current OS thread's stack, cached once
+/// per thread (`(0, 0)` if unavailable on this platform).
+#[cfg(not(target_family = "wasm"))]
+fn host_stack_os_bounds() -> (usize, usize) {
+    thread_local! {
+        static OS_BOUNDS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    OS_BOUNDS.with(|cell| {
+        let cached = cell.get();
+        if cached.0 != 0 {
+            return cached;
+        }
+        let b = query_host_stack_bounds();
+        if b.0 != 0 && b.0 < b.1 {
+            cell.set(b);
+            return b;
+        }
+        (0, 0)
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+thread_local! {
+    /// Custom host stack `[lo, hi)` bounds registered while running on a switched stack (e.g.
+    /// `host::stack::run_on_protected_stack` on Linux, H446).
+    static REGISTERED_STACK_BOUNDS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// RAII guard restoring the previous registered host stack bounds on drop or unwind (H446).
+pub struct HostStackBoundsGuard {
+    #[cfg(not(target_family = "wasm"))]
+    prev: (usize, usize),
+}
+
+impl Drop for HostStackBoundsGuard {
+    fn drop(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        REGISTERED_STACK_BOUNDS.with(|c| c.set(self.prev));
+    }
+}
+
+/// Register a switched host stack's usable `[lo, hi)` bounds for `compute_host_stack_floor`
+/// (H446). The returned guard restores the previous bounds on drop or unwind.
+pub fn push_host_stack_bounds(lo: usize, hi: usize) -> HostStackBoundsGuard {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let next = if lo != 0 && lo < hi { (lo, hi) } else { (0, 0) };
+        let prev = REGISTERED_STACK_BOUNDS.with(|c| c.replace(next));
+        HostStackBoundsGuard { prev }
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (lo, hi);
+        HostStackBoundsGuard {}
+    }
+}
+
+/// Usable `[lo, hi)` bounds of the host stack containing `sp`, or `None` if `sp` does not lie
+/// within either the registered switched stack or the OS thread's own stack (H446: never span
+/// foreign memory when running on an unregistered switched stack).
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn host_stack_bounds_for(sp: usize) -> Option<(usize, usize)> {
+    let reg = REGISTERED_STACK_BOUNDS.with(|c| c.get());
+    if reg.0 != 0 && reg.0 <= sp && sp < reg.1 {
+        return Some(reg);
+    }
+    let os = host_stack_os_bounds();
+    if os.0 != 0 && os.0 <= sp && sp < os.1 {
+        return Some(os);
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn query_host_stack_bounds() -> (usize, usize) {
+    #[repr(C, align(8))]
+    struct PthreadAttr([u8; 128]);
+    unsafe extern "C" {
+        fn pthread_self() -> usize;
+        fn pthread_getattr_np(thread: usize, attr: *mut PthreadAttr) -> i32;
+        fn pthread_attr_getstack(
+            attr: *const PthreadAttr,
+            stackaddr: *mut *mut core::ffi::c_void,
+            stacksize: *mut usize,
+        ) -> i32;
+        fn pthread_attr_destroy(attr: *mut PthreadAttr) -> i32;
+    }
+    let mut attr = PthreadAttr([0u8; 128]);
+    let mut addr: *mut core::ffi::c_void = core::ptr::null_mut();
+    let mut size: usize = 0;
+    unsafe {
+        if pthread_getattr_np(pthread_self(), &mut attr) != 0 {
+            return (0, 0);
+        }
+        let ok = pthread_attr_getstack(&attr, &mut addr, &mut size) == 0;
+        let _ = pthread_attr_destroy(&mut attr);
+        if ok && size != 0 {
+            let lo = addr as usize;
+            (lo, lo.saturating_add(size))
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn query_host_stack_bounds() -> (usize, usize) {
+    unsafe extern "C" {
+        fn pthread_self() -> *mut core::ffi::c_void;
+        fn pthread_get_stackaddr_np(thread: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        fn pthread_get_stacksize_np(thread: *mut core::ffi::c_void) -> usize;
+    }
+    unsafe {
+        let t = pthread_self();
+        let top = pthread_get_stackaddr_np(t) as usize;
+        let size = pthread_get_stacksize_np(t);
+        (top.saturating_sub(size), top)
+    }
+}
+
+#[cfg(windows)]
+fn query_host_stack_bounds() -> (usize, usize) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
+    }
+    let mut low = 0usize;
+    let mut high = 0usize;
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    (low, high)
+}
+
+#[cfg(not(any(
+    target_family = "wasm",
+    target_os = "linux",
+    target_os = "macos",
+    windows
+)))]
+fn query_host_stack_bounds() -> (usize, usize) {
+    (0, 0)
+}
+
+/// Compute the host stack floor for `sp` given optional `[lo, hi)` usable stack bounds (H447):
+/// - On large stacks (`>= 64 MiB`, e.g. the 256 MiB protected stack), budget all but an 8 MiB
+///   reserve (and at least half of remaining stack so nested trampolines near the reserve still
+///   make progress).
+/// - On smaller stacks, budget half of the remaining stack (`(sp - lo) / 2`).
+/// - Without bounds containing `sp`, use a conservative 512 KiB fallback.
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+pub(crate) fn compute_floor_for(sp: usize, bounds: Option<(usize, usize)>) -> u64 {
+    const LARGE_STACK_MIN: usize = 64 << 20;
+    const LARGE_STACK_RESERVE: usize = 8 << 20;
+    const FALLBACK_HOST_STACK_BUDGET: usize = 512 << 10;
+    let budget = match bounds {
+        Some((lo, hi)) if lo <= sp && sp < hi => {
+            let total = hi - lo;
+            let rem = sp - lo;
+            if total >= LARGE_STACK_MIN {
+                rem.saturating_sub(LARGE_STACK_RESERVE).max(rem / 2)
+            } else {
+                rem / 2
+            }
+        }
+        _ => FALLBACK_HOST_STACK_BUDGET.min(sp / 2),
+    };
+    sp.saturating_sub(budget) as u64
+}
+
+/// Compute a safe native host stack floor below the current host stack pointer (H387, H446, H447).
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+pub(crate) fn compute_host_stack_floor() -> u64 {
+    let sp = host_sp();
+    compute_floor_for(sp, host_stack_bounds_for(sp))
+}
+
+/// Total number of times a native dispatch or interpreter step refused to nest because the host
+/// stack pointer dropped below `Context::host_stack_floor` (H447).
+static HOST_STACK_FLOOR_REFUSALS: AtomicU64 = AtomicU64::new(0);
+
+pub fn host_stack_floor_refusals() -> u64 {
+    HOST_STACK_FLOOR_REFUSALS.load(Ordering::Relaxed)
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[cold]
+#[inline(never)]
+fn note_host_stack_floor_refusal(sp: usize, floor: u64) {
+    if HOST_STACK_FLOOR_REFUSALS.fetch_add(1, Ordering::Relaxed) == 0 {
+        log::warn!(
+            "host stack floor reached (sp={sp:#x} < floor={floor:#x}); unwinding to trampoline"
+        );
+    }
+}
+
+/// Arms `Context::host_stack_floor` for a trampoline invocation (`cpu_loop_inner`,
+/// `call_seh_handler`, `call_x64`, `enter_func`) and restores the enclosing floor on exit or
+/// unwind (H387).
+pub(crate) struct HostStackFloorGuard {
+    floor_ptr: *mut u64,
+    saved_floor: u64,
+}
+
+impl HostStackFloorGuard {
+    #[inline(always)]
+    pub(crate) fn arm(ctx: &mut Context) -> Self {
+        let saved_floor = ctx.host_stack_floor;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            ctx.host_stack_floor = compute_host_stack_floor();
+        }
+        Self {
+            floor_ptr: &raw mut ctx.host_stack_floor,
+            saved_floor,
+        }
+    }
+}
+
+impl Drop for HostStackFloorGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        unsafe {
+            *self.floor_ptr = self.saved_floor;
+        }
+    }
+}
 
 /// `repr(C)`: tc IR mode's compiled functions take it as their state struct (tcir.rs), the GPRs
 /// first and the flags word at 52.
@@ -168,11 +424,11 @@ fn indirect_cache_keeps_block_and_function_continuations_distinct() {
 /// cache) is at the same offsets with and without the x64 feature. Rustc's own order put
 /// `cpu64` among the 16-byte-aligned fields and moved everything after it.
 ///
-/// `jump_depth` is sixteen bytes below `cpu` (`exit_kind::JUMP_DEPTH_OFF`), `ret_flags_esp` is
-/// twelve bytes below `cpu` (`exit_kind::RET_FLAGS_ESP_OFF`), `attention` is eight bytes below
-/// `cpu` (`exit_kind::ATTN_OFF`), and `depth` is the four bytes just below `cpu`
-/// (`exit_kind::DEPTH_OFF`): tc IR mode's compiled code is given `cpu`'s address and checks
-/// these words at constant negative offsets.
+/// `host_stack_floor` is twenty-four bytes below `cpu` (`exit_kind::HOST_STACK_FLOOR_OFF`,
+/// 8-byte aligned), `ret_flags_esp` is twelve bytes below `cpu` (`exit_kind::RET_FLAGS_ESP_OFF`),
+/// `attention` is eight bytes below `cpu` (`exit_kind::ATTN_OFF`), and `depth` is the four bytes
+/// just below `cpu` (`exit_kind::DEPTH_OFF`): tc IR mode's compiled code is given `cpu`'s address
+/// and checks these words at constant negative offsets.
 /// The two private fields before them put them there whatever `CPU`'s alignment is on the target.
 #[repr(C)]
 pub struct Context {
@@ -182,12 +438,15 @@ pub struct Context {
     pub memory: Memory<'static>,
     /// Nothing: the fields after it start at `CPU`'s alignment.
     _cpu_align: [CPU; 0],
-    /// Padding so `jump_depth`, `ret_flags_esp`, `attention` and `depth` end right at `cpu`.
+    /// Padding so `host_stack_floor`, `_floor_pad`, `ret_flags_esp`, `attention` and `depth` end
+    /// right at `cpu` (with `host_stack_floor` 8-byte aligned at -24 from `cpu`).
     _attn_pad: [u8; ATTN_PAD],
-    /// Nested non-tail cross-form jump counter on native unchecked rows
-    /// (`exit_kind::JUMP_DEPTH_OFF` = -16 from `cpu`). Counted separately from `depth` so
-    /// callbacks and interpreter frames do not eat into the cross-form jump nesting bound.
-    pub jump_depth: u32,
+    /// Native host stack pointer floor (`exit_kind::HOST_STACK_FLOOR_OFF` = -24 from `cpu`, H387).
+    /// Armed at trampoline / callback entry; native compiled and runtime nesting checks compare
+    /// the current host SP against this floor and unwind cleanly when below.
+    pub host_stack_floor: u64,
+    /// Padding between `host_stack_floor` (-24..-16) and `ret_flags_esp` (-12..-8).
+    _floor_pad: u32,
     /// Post-`ret` ESP written by a callee marked to return flags through a pointer/table call
     /// (at `exit_kind::RET_FLAGS_ESP_OFF` = -12 from `cpu`). Zeroed by a flag-reading pointer
     /// caller before the call and verified equal to the caller's post-call ESP on return.
@@ -258,15 +517,16 @@ pub struct Context {
     pub cpu64: Cpu64,
 }
 
-const HEADER_BYTES: usize = 4 * std::mem::size_of::<u32>();
+const HEADER_BYTES: usize = std::mem::size_of::<u64>() + 4 * std::mem::size_of::<u32>();
 const ATTN_PAD: usize = HEADER_BYTES.next_multiple_of(std::mem::align_of::<CPU>()) - HEADER_BYTES;
 
 const _: () = {
     assert!(
-        std::mem::offset_of!(Context, jump_depth) as i64
+        std::mem::offset_of!(Context, host_stack_floor) as i64
             - std::mem::offset_of!(Context, cpu) as i64
-            == crate::exit_kind::JUMP_DEPTH_OFF
+            == crate::exit_kind::HOST_STACK_FLOOR_OFF
     );
+    assert!(std::mem::offset_of!(Context, host_stack_floor) % std::mem::align_of::<u64>() == 0);
     assert!(
         std::mem::offset_of!(Context, ret_flags_esp) as i64
             - std::mem::offset_of!(Context, cpu) as i64
@@ -711,28 +971,65 @@ impl Context {
         self.dispatch(pc)
     }
 
-    /// Whether `dispatch(pc)` can handle `pc` (a translated entry, builtin, copied code, or an
-    /// executable interpreter address) without panicking on an unknown address or entering the
-    /// host-callback stop marker (`RETURN_FROM_X86_ADDR32` / `Context::return_from_x86`).
-    pub(crate) fn can_dispatch(&self, pc: u32) -> bool {
+    /// Whether `pc` is the host-callback stop marker (`RETURN_FROM_X86_ADDR32` or a block slot
+    /// bound to `Context::return_from_x86`). Dispatching into it would hit `return_from_x86`'s
+    /// bare `panic!()` instead of returning cleanly to the host callback caller (H269, H294).
+    /// Answers directly from `func_cache` on any hit to avoid `find_block` on hot indirect jumps
+    /// (H302).
+    pub(crate) fn is_return_from_x86(&self, pc: u32) -> bool {
         if pc == crate::RETURN_FROM_X86_ADDR32 {
-            return false;
+            return true;
         }
         let slot = func_slot(pc);
         let s = self.func_cache[slot];
         if s.pc == pc
             && let Some(t) = s.target()
         {
-            return !matches!(
+            return matches!(
                 t,
                 Target::Builtin(b) if std::ptr::fn_addr_eq(b, Context::return_from_x86 as ContFn)
             );
         }
-        if self.find_func(pc).is_some()
-            || self
-                .find_block(pc)
-                .is_some_and(|b| !std::ptr::fn_addr_eq(b, Context::return_from_x86 as ContFn))
+        self.find_block(pc)
+            .is_some_and(|b| std::ptr::fn_addr_eq(b, Context::return_from_x86 as ContFn))
+    }
+
+    /// Look up `pc` as a stdcall builtin (`blocks` / `Target::Builtin`) without dispatching a
+    /// translated function or interpreter entry. Used when a nested indirect jump or intra-frame
+    /// `ret` hits the nesting cap so builtins still run in place via `run_builtin` instead of
+    /// being handed to the trampoline (H297, H300, `machine.rs:795`).
+    pub(crate) fn lookup_builtin(&mut self, pc: u32) -> Option<ContFn> {
+        let slot = func_slot(pc);
+        let s = self.func_cache[slot];
+        if s.pc == pc
+            && let Some(t) = s.target()
         {
+            return match t {
+                Target::Builtin(b) => Some(b),
+                _ => None,
+            };
+        }
+        if self.find_func(pc).is_some() {
+            return None;
+        }
+        let b = self.find_block(pc)?;
+        self.func_cache[slot] = FuncCacheSlot::from_pair(pc, Some(Target::Builtin(b)));
+        Some(b)
+    }
+
+    /// Whether `dispatch(pc)` can handle `pc` (a translated entry, builtin, copied code, or an
+    /// executable interpreter address) without panicking on an unknown address or entering the
+    /// host-callback stop marker (`RETURN_FROM_X86_ADDR32` / `Context::return_from_x86`).
+    pub(crate) fn can_dispatch(&self, pc: u32) -> bool {
+        if self.is_return_from_x86(pc) {
+            return false;
+        }
+        let slot = func_slot(pc);
+        let s = self.func_cache[slot];
+        if s.pc == pc && s.target().is_some() {
+            return true;
+        }
+        if self.find_func(pc).is_some() || self.find_block(pc).is_some() {
             return true;
         }
         if let Some(src) = self.copied_code(pc)
@@ -774,6 +1071,33 @@ impl Context {
             "jmp to unknown addr {pc:x}; \
             re-run tc with --entry-points-file (see THESEUS_MISSING_ADDRS)"
         );
+    }
+
+    /// Whether the current native host stack pointer has dropped below `host_stack_floor` (H387).
+    /// On `wasm32` (which cannot read its host stack), checks `depth >= interrupt::max_depth()`.
+    /// When called standalone outside a trampoline (`host_stack_floor == 0`), arms the floor once
+    /// so nested calls share the same budget.
+    #[inline(always)]
+    pub fn host_stack_low(&mut self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let floor = self.host_stack_floor;
+            if floor == 0 {
+                self.host_stack_floor = compute_host_stack_floor();
+                return false;
+            }
+            let sp = host_sp();
+            if (sp as u64) < floor {
+                note_host_stack_floor_refusal(sp, floor);
+                true
+            } else {
+                false
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            self.depth >= crate::interrupt::max_depth()
+        }
     }
 
     /// A builtin (stdcall ContFn) reached by dispatch. It pops a return address and its
@@ -899,7 +1223,8 @@ impl Context {
             attention_rsp: None,
             _cpu_align: [],
             _attn_pad: [0; ATTN_PAD],
-            jump_depth: 0,
+            host_stack_floor: 0,
+            _floor_pad: 0,
             ret_flags_esp: 0,
             attention: AtomicU32::new(0),
             depth: 0,

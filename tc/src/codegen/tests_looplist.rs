@@ -359,10 +359,14 @@ fn r30_bounded_copy_lists_middle_block_back_edge() {
     a.inc(ecx).unwrap();
     a.cmp(dl, 0x0a).unwrap();
     a.jne(write).unwrap();
-    // escape arm (second way round): store CR, advance eax/edi, fall into write
+    // escape arm (second way round): store CR, advance eax/edi, reload ecx from memory so
+    // `head`'s exit (`cmp ecx, [ebp+D+24]`) is Wait while `write`'s exit (`cmp edi, 64`) is
+    // Count — proving H279's exit classification must use `real_back` (`[write_pc]`) and not
+    // `back` (`[read_pc, write_pc]`).
     a.mov(byte_ptr(eax), 0x0d).unwrap();
     a.inc(eax).unwrap();
     a.inc(edi).unwrap();
+    a.mov(ecx, dword_ptr(ebp + (D + 28))).unwrap();
     // write: reload spill, store byte, advance eax/edi, if (edi < 64) goto head
     a.set_label(&mut write).unwrap();
     a.mov(ebx, dword_ptr(ebp + (D - 40))).unwrap();
@@ -477,6 +481,199 @@ fn r30_bounded_copy_lists_middle_block_back_edge() {
         assert!(
             !bad.status.success(),
             "web/ir_loops.py must still reject an unlisted bounded-copy jump back"
+        );
+    }
+
+    // H279: `exit()` must classify the loop from the real x86 back edge (`write_pc`) rather than
+    // the synthetic bounded-copy back edge (`read_pc`). Verify first that passing `[read_pc,
+    // write_pc]` WOULD misclassify the loop as `Wait` (because `always(write_pc)` sees `read_pc`
+    // in `from` and skips `write`'s counting exit), while `[write_pc]` gives `Count` — and that
+    // `looplist::line` emits `:left-stores-count-mem:`.
+    let steps = looplist::Steps::new(f, &part, &blocks);
+    assert_eq!(
+        looplist::exit(&steps, head_pc, &[write_pc]).0,
+        Exit::Count,
+        "setup: real back edge alone must classify as Count"
+    );
+    assert_eq!(
+        looplist::exit(&steps, head_pc, &[read_pc, write_pc]).0,
+        Exit::Wait,
+        "setup: including synthetic read_pc back edge must corrupt exit() to Wait"
+    );
+    let head_reason = |s: &str| {
+        s.split_whitespace()
+            .find(|tok| tok.starts_with("0:"))
+            .unwrap()
+            .split(':')
+            .nth(2)
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        head_reason(&line),
+        "left-stores-count-mem",
+        "H279: looplist::line must classify from real_back (Count), not synthetic back edge (Wait): {line}"
+    );
+    // H279: `bounded_copy_back_edges` must respect `r.slots`, `r.real`, and dead-block guards.
+    let mut slots_r = r.clone();
+    slots_r.slots = 1;
+    assert!(crate::llvm::bounded_copy_back_edges(&slots_r).is_empty());
+    let mut real_r = r.clone();
+    real_r.real = true;
+    assert!(crate::llvm::bounded_copy_back_edges(&real_r).is_empty());
+    let mut dead_r = r.clone();
+    dead_r.entries.clear();
+    assert!(crate::llvm::bounded_copy_back_edges(&dead_r).is_empty());
+}
+
+/// H304: register-form bodies never fold `recurrence::self_loop`, so a self-recursive function
+/// containing a bounded-copy loop still emits `_bounded` in its register body; `back_edges` must
+/// still list its middle-block back edge so `web/ir_loops.py` passes on `.ll-x86_64`.
+#[test]
+fn h304_self_recursive_bounded_copy_lists_back_edge_for_register_body() {
+    use iced_x86::code_asm::*;
+    const BASE: u32 = 0x1000;
+    const D: i32 = 0x10_0000;
+    let mut a = CodeAssembler::new(32).unwrap();
+    let mut head = a.create_label();
+    let mut read = a.create_label();
+    let mut write = a.create_label();
+    let mut done = a.create_label();
+    let mut finish = a.create_label();
+    a.set_label(&mut head).unwrap();
+    a.cmp(ecx, dword_ptr(ebp + (D + 24))).unwrap();
+    a.jae(done).unwrap();
+    a.set_label(&mut read).unwrap();
+    a.mov(edx, dword_ptr(ebp + (D - 8))).unwrap();
+    a.inc(dword_ptr(ebp + (D - 8))).unwrap();
+    a.mov(dl, byte_ptr(edx)).unwrap();
+    a.inc(ecx).unwrap();
+    a.cmp(dl, 0x0a).unwrap();
+    a.jne(write).unwrap();
+    a.mov(byte_ptr(eax), 0x0d).unwrap();
+    a.inc(eax).unwrap();
+    a.inc(edi).unwrap();
+    a.set_label(&mut write).unwrap();
+    a.mov(ebx, dword_ptr(ebp + (D - 40))).unwrap();
+    a.mov(byte_ptr(eax), dl).unwrap();
+    a.inc(eax).unwrap();
+    a.inc(edi).unwrap();
+    a.cmp(edi, 64).unwrap();
+    a.jl(head).unwrap();
+    a.set_label(&mut done).unwrap();
+    a.test(ebx, ebx).unwrap();
+    a.je(finish).unwrap();
+    a.dec(ebx).unwrap();
+    a.call(BASE as u64).unwrap();
+    a.inc(eax).unwrap();
+    a.set_label(&mut finish).unwrap();
+    a.ret().unwrap();
+    let res = a
+        .assemble_options(
+            BASE as u64,
+            iced_x86::BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
+        )
+        .unwrap();
+    let head_pc = res.label_ip(&head).unwrap() as u32;
+    let read_pc = res.label_ip(&read).unwrap() as u32;
+    let write_pc = res.label_ip(&write).unwrap() as u32;
+    let done_pc = res.label_ip(&done).unwrap() as u32;
+    let finish_pc = res.label_ip(&finish).unwrap() as u32;
+    let code = res.inner.code_buffer;
+    let end_pc = BASE + code.len() as u32;
+
+    let (escape_pc, rec_call_pc, post_call_pc) = {
+        let mut d = iced_x86::Decoder::with_ip(32, &code, BASE as u64, 0);
+        let (mut esc, mut rc, mut pc) = (0u32, 0u32, 0u32);
+        while d.can_decode() {
+            let i = d.decode();
+            if i.ip32() >= read_pc
+                && i.ip32() < write_pc
+                && i.flow_control() == iced_x86::FlowControl::ConditionalBranch
+            {
+                esc = i.next_ip32();
+            }
+            if i.ip32() >= done_pc
+                && i.ip32() < finish_pc
+                && i.flow_control() == iced_x86::FlowControl::ConditionalBranch
+            {
+                rc = i.next_ip32();
+            }
+            if i.ip32() >= done_pc
+                && i.ip32() < finish_pc
+                && i.flow_control() == iced_x86::FlowControl::Call
+            {
+                pc = i.next_ip32();
+            }
+        }
+        (esc, rc, pc)
+    };
+    let (state, blocks) = program(
+        &[(BASE, code)],
+        &[
+            (head_pc, read_pc),
+            (read_pc, escape_pc),
+            (escape_pc, write_pc),
+            (write_pc, done_pc),
+            (done_pc, rec_call_pc),
+            (rec_call_pc, post_call_pc),
+            (post_call_pc, finish_pc),
+            (finish_pc, end_pc),
+        ],
+    );
+    let part = func::partition(&blocks, &HashMap::new(), BASE, &[]);
+    let f = &part.funcs[0];
+    super::LOOP_BARRIER_TEST.set(Some(true));
+    let r = CodeGen::new(&state, false, true, false)
+        .try_ir(f, &part, &blocks)
+        .unwrap();
+    super::LOOP_BARRIER_TEST.set(None);
+    let loops = func::loops(&state.module, f, &part, &blocks);
+
+    // Emit both portable (`t_1000` primary entry, which folds `self_loop`) and x86-64 register
+    // body (which does not fold `self_loop`, so it emits `_bounded`).
+    let by_pc: HashMap<u32, &ir::Region> = [(r.pc, &r)].into();
+    let resolve = |pc: u32| (pc == r.pc).then(|| format!("tcc_{pc:x}"));
+    let plan_port = crate::llvm::Indirect::new(std::slice::from_ref(&r), &[], |_| true);
+    let (ll_port, _) = crate::llvm::module_tc_linked(&r, &by_pc, &resolve, &plan_port);
+    let mut plan_reg = crate::llvm::Indirect::new(std::slice::from_ref(&r), &[], |_| true);
+    plan_reg.registers = Some(&crate::calls::X86_64);
+    let (_, ll_reg) = crate::llvm::module_tc_linked(&r, &by_pc, &resolve, &plan_reg);
+    let ll_reg = ll_reg.expect("x86-64 register body");
+    assert!(
+        ll_port.contains("%active = alloca i32"),
+        "setup: portable primary entry must fold self_loop:\n{ll_port}"
+    );
+    assert!(
+        ll_reg.contains("_bounded"),
+        "H304 setup: x86-64 register body must still emit _bounded:\n{ll_reg}"
+    );
+    assert_eq!(
+        crate::llvm::bounded_copy_back_edges(&r),
+        vec![(read_pc, head_pc)],
+        "H304: bounded_copy_back_edges must not return empty when self_loop matches"
+    );
+    let line = looplist::line(f, &part, &blocks, &loops, &r, &state.module);
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../web/ir_loops.py");
+    if script.exists() {
+        let dir = std::env::temp_dir().join(format!("tc-h304-looplist-{}", std::process::id()));
+        let ir_dir = dir.join("ir");
+        std::fs::create_dir_all(&ir_dir).unwrap();
+        std::fs::write(ir_dir.join("t_1000.ll"), &ll_port).unwrap();
+        std::fs::write(ir_dir.join("t_1000.ll-x86_64"), &ll_reg).unwrap();
+        std::fs::write(ir_dir.join("loops.txt"), &line).unwrap();
+        std::fs::write(ir_dir.join("lowered.txt"), "1000 8 0\n").unwrap();
+        let ok = std::process::Command::new("python3")
+            .arg(&script)
+            .arg(&dir)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            ok.status.success(),
+            "H304: web/ir_loops.py rejected self-recursive register body:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&ok.stdout),
+            String::from_utf8_lossy(&ok.stderr)
         );
     }
 }

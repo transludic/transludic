@@ -222,7 +222,6 @@ pub struct CodeGen<'a> {
     blocks: &'a HashMap<u32, Block>,
     jump_targets: &'a HashMap<u32, Vec<u32>>,
     incomplete_jumps: &'a std::collections::HashSet<u32>,
-    trimmed_jump_targets: &'a HashMap<u32, Vec<u32>>,
     /// Blocks that must start functions (State::entries).
     entries: &'a [u32],
     /// Blocks whose address is taken (State::taken) and the indirect jumps discovery resolved:
@@ -248,6 +247,9 @@ pub struct CodeGen<'a> {
     /// `entry`) and those whose callers read the flags after the call (`ret`), set before any
     /// function is lowered (front::Formed::with_call_reads). None: every call reads them.
     ir_call_flags: Option<callflags::CallReads>,
+    /// IR in a 32-bit Windows image: known net `ret N` stack cleanup of direct callees
+    /// (`func::direct_ret_pops`), passed to `front::Formed::with_callee_pops` (H320).
+    ir_callee_pops: HashMap<u32, i32>,
     /// Flat-DOS Mode X (`--vga-planar` / `TC_VGA_PLANAR=1`): guard IR loads/stores on 0xA0000..0xB0000.
     vga_planar: bool,
     /// Fail translation on any IR-refused function (`--strict-ir` / `TC_IR_STRICT=1`).
@@ -300,7 +302,6 @@ impl<'a> CodeGen<'a> {
             blocks: &state.blocks,
             jump_targets: &state.jump_targets,
             incomplete_jumps: &state.incomplete_jumps,
-            trimmed_jump_targets: &state.trimmed_jump_targets,
             entries: &state.entries,
             taken: &state.taken,
             resolved_indirect: &state.resolved_indirect,
@@ -323,6 +324,7 @@ impl<'a> CodeGen<'a> {
             wasm_kept: None,
             returns_flags: None,
             ir_call_flags: None,
+            ir_callee_pops: HashMap::new(),
             vga_planar: state.vga_planar,
             strict_ir: state.strict_ir,
             call_guards: if !state.module.segment_addressed() {
@@ -695,11 +697,7 @@ regs.esp = {stack_pointer:#x};
                 |f| whole && !refused.contains(&f.entry),
                 limit,
             );
-            part.attach_trimmed(
-                self.incomplete_jumps.clone(),
-                self.trimmed_jump_targets.clone(),
-                self.blocks,
-            );
+            part.incomplete_jumps = self.incomplete_jumps.clone();
             if !whole {
                 return part;
             }
@@ -798,22 +796,22 @@ regs.esp = {stack_pointer:#x};
             log::warn!("kept.map: {e}");
         }
         self.kept = Some(kept);
-        if self.module.is_flat_dos() {
-            let taken: std::collections::HashSet<u32> = match &self.module {
-                Module::Windows(m) => m
-                    .reloc_pointers
-                    .iter()
-                    .chain(&m.reloc_entries)
-                    .copied()
-                    .collect(),
-                Module::DOS(_) => Default::default(),
-            };
-            func::find_flag_readers(&part, blocks, &taken);
-        } else if long_sel.is_none() && !self.module.is_dos() {
+        if !self.module.is_flat_dos() && long_sel.is_none() && !self.module.is_dos() {
+            // Compute direct callee stack pops first so both `flag_modes` (for `push T; ret`
+            // edges, H367) and `front::Formed` (`intra_rets`, H366) reuse the same map (H368).
+            let pops_start = std::time::Instant::now();
+            self.ir_callee_pops =
+                func::direct_ret_pops(&part, blocks, |i| self.smc_offsets(i).is_some());
+            log::info!(
+                "tc IR: {} of {} functions have known direct ret pop ({} ms)",
+                self.ir_callee_pops.len(),
+                part.funcs.len(),
+                pops_start.elapsed().as_millis()
+            );
             // Compiled code hands no flags through a pointer (callflags.rs' scan), so no
             // address counts as taken.
             if let flaglive::CallFlags::Readers { entry, ret } =
-                func::flag_modes(&part, blocks, &Default::default())
+                func::flag_modes_with_pops(&part, blocks, &Default::default(), &self.ir_callee_pops)
             {
                 self.ir_call_flags = Some((entry, ret));
             }
@@ -938,13 +936,20 @@ regs.esp = {stack_pointer:#x};
         if long_sel.is_none() {
             tcir_steps::mark_reach(&mut ir.steps, self.module, &part, blocks);
             self.write_lists(outdir, &ir, &part, blocks)?;
+            // N8: report refused and unmatched TC_HOOK entries together in a single stop.
+            let mut hook_errs = Vec::new();
             if !hooked_refused.is_empty() {
-                return Err(anyhow!(
+                hook_errs.push(format!(
                     "tc IR: TC_HOOK function(s) refused by IR mode (hook would never run): {}",
                     hooked_refused.join(", ")
                 ));
             }
-            self.check_unmatched_hooks(&hooks, &part)?;
+            if let Err(err) = self.check_unmatched_hooks(&hooks, &part) {
+                hook_errs.push(err.to_string());
+            }
+            if !hook_errs.is_empty() {
+                return Err(anyhow!("{}", hook_errs.join("\n")));
+            }
             // After the reports (ir/unlowered.txt). With --strict-ir / TC_IR_STRICT=1, any
             // refused function is a build error naming every such function (H191); without it,
             // refused functions run in the interpreter (F1 / R4).
@@ -1203,9 +1208,12 @@ regs.esp = {stack_pointer:#x};
         if self.module.segment_addressed() || self.module.bitness() == 64 {
             return kept::Kept::every(part);
         }
-        // Native unchecked rows keep live outer frames across all 5 unwind paths (Step 7A), so
-        // ordinary return addresses are dropped from K (`X86_64.resumes_at_returns == false`);
-        // setjmp, stack-switch, taken/SEH/C++, whole, step, and Wasm outermost loop-header /
+        // Native unchecked rows do not check call depth or `host_stack_floor` on ordinary direct
+        // calls (only cross-form jumps, indirect jumps, and cycle-cut nesting sites check
+        // `host_stack_floor`, where a refusal unwinds outer frames to the trampoline and any
+        // dropped return address falls back to the interpreter);
+        // ordinary return addresses are dropped from K (`X86_64.resumes_at_returns == false`),
+        // while setjmp, stack-switch, taken/SEH/C++, whole, step, and Wasm outermost loop-header /
         // recursive entries are kept explicitly. Flat DOS still uses depth-checked `f_X` wrappers
         // (unwound to return addresses on hardware timer ticks via `MAX_DEPTH = 0` and on Wasm's
         // call depth bound) and does not emit `X86_64` register-form calls, so it keeps return

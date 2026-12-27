@@ -461,6 +461,7 @@ pub(super) fn signatures(
     regions: &[Region],
     summaries: &HashMap<u32, Summary>,
     available: &impl Fn(u32) -> bool,
+    callee_pop: &dyn Fn(u32) -> Option<i32>,
 ) -> HashMap<u32, Signature> {
     let by_pc: HashMap<_, _> = regions.iter().map(|r| (r.pc, r)).collect();
     let mut signatures = HashMap::new();
@@ -478,9 +479,12 @@ pub(super) fn signatures(
                 continue;
             }
             let inline = selected.get_or_insert_with(|| {
-                leaf::select(caller, &by_pc, &|p| {
-                    available(p).then(|| format!("tcc_{p:x}"))
-                })
+                leaf::select(
+                    caller,
+                    &by_pc,
+                    &|p| available(p).then(|| format!("tcc_{p:x}")),
+                    callee_pop,
+                )
             });
             if !inline.iter().any(|r| r.pc == pc)
                 && let Some(mut sig) = Signature::new(by_pc[&pc], summary)

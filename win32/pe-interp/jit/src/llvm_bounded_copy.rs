@@ -185,17 +185,58 @@ fn recognize(r: &Region, from: B, to: B) -> Option<Transfer> {
 
 /// `(from_pc, head_pc)` back edges added by `prefix` when a bounded copy runs on an edge
 /// `from -> to` and jumps straight back to `head` after advancing by at least one group
-/// (`ir/loops.txt`, R30).
+/// (`ir/loops.txt`, R30 / H279 / H304). Mirrors `scan_prefix` and `prefix`'s guards that apply
+/// across all emitted bodies (register-form bodies never fold `tail`/`self_loop`, so they still
+/// emit bounded-copy prefixes on self-recursive functions).
 pub fn back_edges(r: &Region) -> Vec<(u32, u32)> {
-    if r.split || r.slots != 0 {
+    if r.split || r.slots != 0 || r.real || r.blocks.is_empty() {
         return Vec::new();
+    }
+    // Only blocks reachable from `r.entries` are emitted (`emit_tc`'s `live` set).
+    let mut live = vec![false; r.blocks.len()];
+    let mut work: Vec<usize> = r
+        .entries
+        .iter()
+        .map(|&(_, b)| b as usize)
+        .filter(|&b| b < r.blocks.len())
+        .collect();
+    while let Some(bi) = work.pop() {
+        if live[bi] {
+            continue;
+        }
+        live[bi] = true;
+        for op in &r.blocks[bi].ops {
+            match op {
+                Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                    work.push(e.to as usize);
+                }
+                Op::Call(c) => {
+                    if let Some(cont) = c.cont {
+                        work.push(cont as usize);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     let mut out = Vec::new();
     for (from, blk) in r.blocks.iter().enumerate() {
+        if !live[from]
+            || reduce::fill(blk, from as B).is_some()
+            || reduce::descending(blk, from as B).is_some()
+        {
+            continue;
+        }
         for op in &blk.ops {
-            let (Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e))) = op else {
+            let Op::BrIf(_, Target::Block(e)) = op else {
                 continue;
             };
+            if e.to == from as B
+                || scan(&r.blocks[e.to as usize], e.to).is_some()
+                || pair(r, from as B, e.to).is_some()
+            {
+                continue;
+            }
             if let Some(t) = recognize(r, from as B, e.to) {
                 let head_pc = r.blocks[t.head as usize].pc;
                 if head_pc <= blk.pc {

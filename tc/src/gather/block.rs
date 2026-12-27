@@ -110,10 +110,10 @@ fn is_index_bound(instr: &iced_x86::Instruction) -> Option<(iced_x86::Register, 
     }
     let imm = match instr.op1_kind() {
         iced_x86::OpKind::Immediate8 => instr.immediate8() as u32,
-        iced_x86::OpKind::Immediate8to32 | iced_x86::OpKind::Immediate32 => instr.immediate32(),
-        iced_x86::OpKind::Immediate8to64 | iced_x86::OpKind::Immediate32to64 => {
-            u32::try_from(instr.immediate64()).ok()?
-        }
+        iced_x86::OpKind::Immediate8to32 => instr.immediate8to32() as u32,
+        iced_x86::OpKind::Immediate32 => instr.immediate32(),
+        iced_x86::OpKind::Immediate8to64 => u32::try_from(instr.immediate8to64() as u64).ok()?,
+        iced_x86::OpKind::Immediate32to64 => u32::try_from(instr.immediate32to64() as u64).ok()?,
         _ => return None,
     };
     // An `and` masks to 0..=mask, a `cmp` guards indices 0..=limit; both give
@@ -154,9 +154,9 @@ fn is_sub_index_bound(instr: &iced_x86::Instruction) -> Option<(iced_x86::Regist
     }
     let imm = match instr.op1_kind() {
         iced_x86::OpKind::Immediate8 => instr.immediate8() as u32,
-        iced_x86::OpKind::Immediate8to16 | iced_x86::OpKind::Immediate16 => {
-            instr.immediate16() as u32
-        }
+        // H405: sign-extend 8-to-16 immediate (`cmp dx, -1` is 0xFFFF -> None, not 255 -> 256).
+        iced_x86::OpKind::Immediate8to16 => instr.immediate8to16() as u16 as u32,
+        iced_x86::OpKind::Immediate16 => instr.immediate16() as u32,
         _ => return None,
     };
     let count = (imm as usize).checked_add(1)?;
@@ -456,7 +456,8 @@ impl<'a, 'b> BlockDecoder<'a, 'b> {
         };
         let imm_u32 = |n: u32| match instr.op_kind(n) {
             OpKind::Immediate8 => Some(instr.immediate8() as u32),
-            OpKind::Immediate8to32 | OpKind::Immediate32 => Some(instr.immediate32()),
+            OpKind::Immediate8to32 => Some(instr.immediate8to32() as u32),
+            OpKind::Immediate32 => Some(instr.immediate32()),
             _ => None,
         };
 
@@ -1461,7 +1462,8 @@ pub(super) fn pred_self_edge_bound(
     };
     let imm_u32 = |instr: &iced_x86::Instruction, n: u32| match instr.op_kind(n) {
         OpKind::Immediate8 => Some(instr.immediate8() as u32),
-        OpKind::Immediate8to32 | OpKind::Immediate32 => Some(instr.immediate32()),
+        OpKind::Immediate8to32 => Some(instr.immediate8to32() as u32),
+        OpKind::Immediate32 => Some(instr.immediate32()),
         _ => None,
     };
 
@@ -1757,5 +1759,21 @@ mod tests {
         // 32-bit mode: unchanged (does not enqueue candidate after int3).
         let blocks = gather_at(32, &[0xcc, 0x90, 0xc3]);
         assert!(!blocks.contains(&(BASE + 1)), "32-bit int3: {blocks:x?}");
+    }
+
+    /// H405: `OpKind::Immediate8to16` (`cmp dx, -1` = `66 83 FA FF`) must sign-extend to `0xFFFF`
+    /// (returning `None`, not a spurious bound of 256 from `immediate16()`).
+    #[test]
+    fn h405_cmp_dx_neg1_immediate8to16_has_no_bound() {
+        let neg1 = iced_x86::Decoder::with_ip(64, &[0x66, 0x83, 0xfa, 0xff], 0x1000, 0).decode();
+        assert_eq!(neg1.op1_kind(), iced_x86::OpKind::Immediate8to16);
+        assert_eq!(super::is_sub_index_bound(&neg1), None);
+
+        let five = iced_x86::Decoder::with_ip(64, &[0x66, 0x83, 0xfa, 0x05], 0x1000, 0).decode();
+        assert_eq!(five.op1_kind(), iced_x86::OpKind::Immediate8to16);
+        assert_eq!(
+            super::is_sub_index_bound(&five),
+            Some((iced_x86::Register::DX, 6))
+        );
     }
 }

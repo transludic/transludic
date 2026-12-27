@@ -615,7 +615,13 @@ pub fn analyze(regions: &[&Region], facts: &Facts, callers: &Callers) -> BTreeMa
     };
     for (pc, r) in &order {
         let (f, first) = base[pc];
-        for b in &r.blocks {
+        let intra_ret = crate::llvm::intra_frame_ret_blocks_with(r, &|t| {
+            facts.funcs.get(&t).and_then(|ff| match ff.sum.cleanup {
+                super::Cleanup::Known(n) if n >= 0 => Some(n),
+                _ => None,
+            })
+        });
+        for (bi, b) in r.blocks.iter().enumerate() {
             let konst = |v: V| match b.ops.get(v as usize) {
                 Some(Op::Const(c)) => Some(*c),
                 _ => None,
@@ -629,6 +635,10 @@ pub fn analyze(regions: &[&Region], facts: &Facts, callers: &Callers) -> BTreeMa
             let out = |x: &Exit| match (x.kind, konst(x.pc)) {
                 // The jump to a sibling chunk (front.rs `Formed::with_siblings`, `with_chunks`).
                 (EXIT_RET | EXIT_CHUNK, Some(t)) if r.split => code(t),
+                // H273: an intra-frame `push target; ret` transfers control to an arbitrary
+                // target in the same frame rather than returning to the caller; every vector
+                // lane is live so the target sees updated xmm/mm values.
+                (EXIT_RET, _) if intra_ret[bi] => Way::Anything,
                 // An indirect jump out of a chunk leaves so too: only a `ret` returns.
                 (EXIT_RET, _) if !r.split || pops(x, &b.ops) => Way::Return,
                 (EXIT_JUMP | EXIT_NEXT, Some(t)) => code(t),

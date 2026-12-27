@@ -185,7 +185,7 @@ pub fn keeps_noting(
             note(f.entry, None, "loop in a DOS program");
             continue;
         }
-        let cfg = Cfg::new(f, blocks, &part.jump_targets);
+        let cfg = Cfg::for_part(f, blocks, part);
         let mut d = Vec::new();
         for (_, _, i) in cfg.instrs() {
             match needs(part, blocks, f, i) {

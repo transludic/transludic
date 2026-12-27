@@ -85,7 +85,8 @@ pub struct Solved {
     pub own: BTreeSet<u32>,
     /// ebx, esi, edi and ebp come back (`kept` bits).
     kept: u8,
-    /// Two equations disagreed: nothing of them counts as proved.
+    /// Two equations disagreed while solving; diagnostic only (`sum`, `sites`, and `own` are
+    /// already cleared internally when equations conflict).
     pub doubt: bool,
     /// May return with a dynamically lowered esp (`Sum::Moved(None)` or `Sum::Unknown` via a
     /// computed exit or dynamic stack move): callers' joins must not place esp behind it.
@@ -1001,6 +1002,12 @@ fn function(
     votes: Option<&HashMap<u32, BTreeMap<i32, u32>>>,
 ) -> (Solved, Vec<(u32, i32)>) {
     let mut doubt = false;
+    // True when the solver failed to reach a consistent equation system (round cap, >8
+    // disagreeing joins, or `bounds` contradiction). Benign `doubt` (where `apart` set aside a
+    // disagreeing join, reset `Vars::new()`, and re-solved cleanly with `Val::Top` at the join)
+    // still proves returning-path `sum`/`own` soundly, while `failed` discards `sum`/`own`
+    // uniformly for every consumer (H388).
+    let mut failed = false;
     // The blocks whose paths disagree about esp: one comes from a callee that doesn't return
     // and isn't known not to.
     let mut apart: BTreeSet<usize> = BTreeSet::new();
@@ -1013,6 +1020,7 @@ fn function(
         rounds += 1;
         if rounds > 64 {
             doubt = true;
+            failed = true;
             break;
         }
         let mut new = false;
@@ -1040,6 +1048,7 @@ fn function(
                 f.vars = Vars::new();
                 continue;
             }
+            failed = true;
         }
         // A word the function put there itself isn't the return address's.
         let unplaced = pass
@@ -1078,7 +1087,10 @@ fn function(
         if !new {
             match bounds(&mut f.vars, &pass.open) {
                 Ok(n) => new = n,
-                Err(()) => doubt = true,
+                Err(()) => {
+                    doubt = true;
+                    failed = true;
+                }
             }
         }
         if !new {
@@ -1132,6 +1144,10 @@ fn function(
             add(Sum::Unknown);
             tail_lowers = true;
         }
+    }
+    if failed {
+        own.clear();
+        sum = Some(Sum::Unknown);
     }
     let place = |v: Val| vars.placed(v).filter(|_| !doubt);
     let mut sites = BTreeMap::new();

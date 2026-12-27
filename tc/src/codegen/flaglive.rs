@@ -29,6 +29,7 @@ struct FlagLive<'m> {
 /// What a call does to flag liveness.
 pub enum CallFlags {
     /// Compiled code's ABI: the flags are dead at every call.
+    #[allow(dead_code)]
     Abi,
     /// Every call may read the flags (flat DOS programs, before the callees are known).
     #[allow(dead_code)]
@@ -44,10 +45,6 @@ pub enum CallFlags {
         ret: std::collections::HashSet<u32>,
     },
 }
-
-/// Read by every function's analysis (codegen threads in parallel), set once by
-/// func::find_flag_readers.
-pub static CALL_FLAGS: std::sync::RwLock<CallFlags> = std::sync::RwLock::new(CallFlags::Abi);
 
 impl FlagLive<'_> {
     fn call_reads(&self, x: &iced_x86::Instruction) -> bool {
@@ -176,11 +173,10 @@ fn ends_return(cfg: &Cfg, b: u32) -> bool {
         .is_some_and(|l| matches!(l.iced.mnemonic(), Mnemonic::Ret | Mnemonic::Retf))
 }
 
-/// Flags live at the start of each block (RflagsBits), under CALL_FLAGS.
+/// Flags live at the start of each block (RflagsBits), under `CallFlags::Abi`.
 #[cfg(test)]
 pub fn live_in(cfg: &Cfg) -> HashMap<u32, u32> {
-    let mode = CALL_FLAGS.read().unwrap_or_else(|e| e.into_inner());
-    live_in_calls(cfg, &mode).0
+    live_in_calls(cfg, &CallFlags::Abi).0
 }
 
 /// live_in under `mode`, with the direct call targets whose flags the function reads after

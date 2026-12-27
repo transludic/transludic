@@ -641,3 +641,70 @@ fn stale_cold_funcs_is_removed_in_normal_mode() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// N8 + N2 addendum: refused and unmatched `TC_HOOK` addresses are reported in a single stop,
+/// and a refused 64-bit function refreshes `ir/lowered.txt` (not only `ir/unlowered.txt`) before
+/// stopping so stale lists never stay on disk.
+#[test]
+fn refused_and_unmatched_hooks_combined_and_long_refusal_refreshes_lowered() {
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("tc-hook-n8-n2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+
+    // N8: both a refused hooked function (0x1020: arpl) and an unmatched address (0xdead_beef)
+    // must be named in one build error.
+    let state32 = make_state(
+        32,
+        &[
+            (0x1000, &[0xb8, 1, 0, 0, 0, 0xc3]),
+            (0x1020, &[0x63, 0xc0, 0xc3]),
+        ],
+    );
+    with_hooked_for_test(&[0x1020, 0xdead_beef], || {
+        let mut cg = CodeGen::new(&state32, false, true, false);
+        let err = cg
+            .gen_blocks(dir.to_str().unwrap())
+            .expect_err("refused + unmatched TC_HOOK must stop tc")
+            .to_string();
+        assert!(
+            err.contains("1020") && err.contains("Arpl") && err.contains("0xdeadbeef"),
+            "N8: single error must report both refused and unmatched hooks: {err}"
+        );
+    });
+
+    // N2 addendum + H324: 64-bit module with one lowered (0x1000), one refused (0x1020: iret),
+    // and an unmatched TC_HOOK (0xdead_beef) must overwrite stale ir/lowered.txt and report
+    // BOTH the refused function and the unmatched hook in a single stop.
+    let state64 = make_state(
+        64,
+        &[(0x1000, &[0xb8, 1, 0, 0, 0, 0xc3]), (0x1020, &[0xcf])],
+    );
+    std::fs::create_dir_all(dir.join("ir")).unwrap();
+    std::fs::write(dir.join("ir/lowered.txt"), "stale_lowered64\n").unwrap();
+    std::fs::write(dir.join("ir/unlowered.txt"), "stale_unlowered64\n").unwrap();
+    with_hooked_for_test(&[0xdead_beef], || {
+        let mut cg64 = CodeGen::new(&state64, false, true, false);
+        let err = cg64
+            .gen_blocks(dir.to_str().unwrap())
+            .expect_err("64-bit refused function + unmatched TC_HOOK must stop tc")
+            .to_string();
+        assert!(
+            err.contains("1020") && err.contains("0xdeadbeef"),
+            "H324: single 64-bit error must report both refused function and unmatched hook: {err}"
+        );
+    });
+    let low64 = std::fs::read_to_string(dir.join("ir/lowered.txt"))
+        .expect("64-bit ir/lowered.txt must be refreshed on refusal");
+    assert!(
+        !low64.contains("stale_lowered64") && low64.contains("1000 "),
+        "N2 addendum: stale ir/lowered.txt must be overwritten: {low64}"
+    );
+    let unl64 = std::fs::read_to_string(dir.join("ir/unlowered.txt"))
+        .expect("64-bit ir/unlowered.txt must be refreshed on refusal");
+    assert!(
+        !unl64.contains("stale_unlowered64") && unl64.contains("1020"),
+        "ir/unlowered.txt must list refused 64-bit function: {unl64}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

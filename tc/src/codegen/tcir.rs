@@ -1202,9 +1202,23 @@ impl CodeGen<'_> {
                 let returns = ret.contains(&f.entry) || ret.contains(&owner);
                 let mut reads: HashSet<u32> = entry.iter().copied().collect();
                 reads.extend(&unknown_jumps);
+                let pops: HashMap<u32, i32> = code
+                    .iter()
+                    .filter_map(|(_, is)| is.last())
+                    .filter(|i| {
+                        i.iced.flow_control() == iced_x86::FlowControl::Call
+                            && i.iced.op_count() == 1
+                            && i.iced.op0_kind() == iced_x86::OpKind::NearBranch32
+                    })
+                    .filter_map(|i| {
+                        let t = i.iced.near_branch32();
+                        Some((t, *self.ir_callee_pops.get(&t)?))
+                    })
+                    .collect();
                 formed
                     .with_call_reads(reads, returns)
                     .with_tail_jumps(import_jumps)
+                    .with_callee_pops(pops)
             }
             None => formed,
         };
@@ -1529,7 +1543,9 @@ impl CodeGen<'_> {
             plan.words = Some(marks.words);
             plan.frames = Some(marks.frames);
             plan.direction = marks.direction;
-            plan.bodies = marks.bodies;
+            // H351: preserve single-region `direct_ret_pop` entries computed by `Indirect::new`
+            // alongside `marks.bodies.ret_pop` instead of overwriting the map.
+            merge_bodies(&mut plan.bodies, marks.bodies);
             if let Some(kept) = kept {
                 for entries in plan.bodies.owners.values_mut() {
                     entries.retain(|pc, _| kept.keeps(*pc));
@@ -2006,6 +2022,16 @@ pub(super) fn wrote(names: &HashSet<String>) -> String {
 
 /// The generated crate's build.rs in IR mode (tcir_build.rs, written verbatim).
 pub(super) const BUILD_RS: &str = include_str!("tcir_build.rs");
+
+/// Replace `plan` with `marks`, keeping any single-region `ret_pop` entries computed by
+/// `Indirect::new` that `marks` did not already supply (H351).
+pub(super) fn merge_bodies(plan: &mut llvm::BodyFacts, marks: llvm::BodyFacts) {
+    let prev_ret_pop = std::mem::take(&mut plan.ret_pop);
+    *plan = marks;
+    for (pc, n) in prev_ret_pop {
+        plan.ret_pop.entry(pc).or_insert(n);
+    }
+}
 
 /// Removes what an earlier IR-mode run left in `outdir` (its `ir/` and the build.rs tc wrote),
 /// so a run with nothing lowered, or a Rust-mode run, doesn't link stale IR objects.

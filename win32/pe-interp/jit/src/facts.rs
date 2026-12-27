@@ -1000,6 +1000,14 @@ pub struct FuncFacts {
     pub live: LiveFacts,
     /// How the function returns (`Options::pops`).
     pub returns: pops::Sum,
+    /// Constant targets observed on non-own / split / unknown-ESP `ret` exits (`push T; ret`,
+    /// H367, H368), used by `return_regs` to propagate caller-live return registers only to the
+    /// pushed target functions instead of every open function.
+    pub ret_targets: BTreeSet<u32>,
+    /// True when a non-`Sum::Moved` `ret` pops a dynamic non-constant value pushed inside the
+    /// function (`push reg; ret`), so `return_regs` propagates return register liveness to open
+    /// functions.
+    pub ret_unknown: bool,
     own: frame::Own,
 }
 
@@ -1548,12 +1556,17 @@ struct State {
     zone: [u8; 8],
     /// The x87 stack's depth.
     x87: Depth,
+    /// Whether any path to this block wrote `[entry_esp + 0..4]` (H430).
+    ret_slot_written: bool,
 }
 
 impl State {
     /// Keeps what both agree on; whether `self` changed.
     fn join(&mut self, o: &State) -> bool {
-        let mut changed = self.via | o.via != self.via || self.flags | o.flags != self.flags;
+        let mut changed = self.via | o.via != self.via
+            || self.flags | o.flags != self.flags
+            || (o.ret_slot_written && !self.ret_slot_written);
+        self.ret_slot_written |= o.ret_slot_written;
         let st = depth_join(self.x87, o.x87);
         changed |= st != self.x87;
         self.x87 = st;
@@ -1845,6 +1858,10 @@ struct Found {
     ebp_passed: Vec<(u32, u8, Option<i32>)>,
     /// Stores through the FS segment (the thread's exception handler list at `fs:[0]`).
     fs_stores: u32,
+    /// Constant targets observed on non-own / split / unknown-ESP `ret` exits (`push T; ret`).
+    ret_targets: Vec<u32>,
+    /// Dynamic non-constant `push reg; ret` observed in this block.
+    ret_unknown: bool,
     /// Registers a normal return of the function may leave with a value out of memory or a
     /// helper that the analysis doesn't follow.
     pass_wild: u8,
@@ -1942,6 +1959,7 @@ struct Point<'a> {
     mem: &'a Mem,
     stored: &'a Stored,
     x87: Depth,
+    ret_written: bool,
 }
 
 /// A guest memory access: the address, the part of the stack an address of unknown offset is
@@ -2034,6 +2052,7 @@ struct Walk<'a> {
     callee: &'a dyn Fn(u32) -> Callee,
     outside: Outside<'a>,
     pops: Option<&'a pops::Solved>,
+    intra_ret: Vec<bool>,
 }
 
 /// The incoming flag bits a value may hold: bit `b` of the word is the value's bit
@@ -2635,8 +2654,9 @@ impl Walk<'_> {
                         mem: &mem,
                         stored: &stored,
                         x87: st,
+                        ret_written: input.ret_slot_written || out.counts.ret_slot_stores > 0,
                     };
-                    self.target(t, i, ops, &vals, &at, &mut out);
+                    self.target(bi, t, i, ops, &vals, &at, &mut out);
                     Av::Unknown(Why::Computed)
                 }
                 Op::Call(c) => {
@@ -2645,6 +2665,7 @@ impl Walk<'_> {
                         mem: &mem,
                         stored: &stored,
                         x87: st,
+                        ret_written: input.ret_slot_written || out.counts.ret_slot_stores > 0,
                     };
                     self.call(c, i, &vals, &at, &mut out);
                     Av::Unknown(Why::Computed)
@@ -3274,17 +3295,45 @@ impl Walk<'_> {
         }
     }
 
-    /// A `ret` that pops the return address the function was entered with: the 4-byte load at
-    /// the entry esp (with esp unknown there, any 4-byte load).
-    fn own_return(x: &Exit, ops: &[Op], vals: &Vals) -> bool {
+    /// Whether `x`'s return pops the function's own return address (unmodified `[entry_esp + 0]`,
+    /// or placed by `facts_pops::own`, H403/H430). With ESP unknown there, any 4-byte load counts
+    /// (H470).
+    fn own_return(&self, x: &Exit, ops: &[Op], vals: &Vals, ret_written: bool) -> bool {
         let Some(Op::Load { size: 4, addr, .. }) = ops.get(x.pc as usize) else {
             return false;
         };
+        let placed = self.pops.is_some_and(|p| p.own.contains(&x.at));
+        let overwritten = (vals.through(x.pc) || ret_written) && !placed;
         match vals.at(*addr) {
-            Av::Entry(k, 0) => k as usize == ESP,
+            Av::Entry(k, 0) => k as usize == ESP && !overwritten,
             Av::Unknown(_) | Av::Stack(_) | Av::Was(..) => vals.at(x.state[ESP]).why().is_some(),
             _ => false,
         }
+    }
+
+    /// If `x.pc` loads a 4-byte word from an address stored to earlier in the same block `ops`,
+    /// return `Some(Some(c))` when that store wrote a constant `c`, or `Some(None)` when it wrote
+    /// a non-constant value (H401, H402).
+    fn same_block_ret_store(x: &Exit, ops: &[Op]) -> Option<Option<u32>> {
+        let Some(Op::Load { size: 4, addr, .. }) = ops.get(x.pc as usize) else {
+            return None;
+        };
+        let mut found = None;
+        for op in ops.get(..x.pc as usize).unwrap_or(&[]) {
+            if let Op::Store {
+                size: 4,
+                addr: a,
+                val,
+            } = *op
+                && a == *addr
+            {
+                found = Some(match ops.get(val as usize) {
+                    Some(Op::Const(c)) => Some(*c),
+                    _ => None,
+                });
+            }
+        }
+        found
     }
 
     /// The exit goes to a word it pops: a `ret`, and not a jump through a pointer.
@@ -3297,7 +3346,7 @@ impl Walk<'_> {
     }
 
     /// The incoming flags at a way out of the region.
-    fn exit_flags(&self, x: &Exit, ops: &[Op], vals: &Vals, out: &mut Found) {
+    fn exit_flags(&self, x: &Exit, ops: &[Op], vals: &Vals, ret_written: bool, out: &mut Found) {
         let (word, regs) = vals.flag_state(&x.state);
         out.flag_use(FlagUse::Read, regs | vals.bits(x.pc), Why::FlagRead);
         // A Windows function at the end of the jump: what it is said to read.
@@ -3318,7 +3367,7 @@ impl Walk<'_> {
                 _ => out.flag_use(FlagUse::Read, word, Why::IndirectJump),
             },
             EXIT_JUMP | EXIT_NEXT if self.r.split => out.flag_use(FlagUse::Read, word, Why::Split),
-            EXIT_RET if Self::own_return(x, ops, vals) => {
+            EXIT_RET if self.own_return(x, ops, vals, ret_written) => {
                 out.flag_use(FlagUse::Pass, word, Why::FlagReturned)
             }
             EXIT_RET => out.flag_use(FlagUse::Read, word, Why::RetElsewhere),
@@ -3373,7 +3422,16 @@ impl Walk<'_> {
         }
     }
 
-    fn target(&self, t: &Target, i: usize, ops: &[Op], vals: &Vals, at: &Point, out: &mut Found) {
+    fn target(
+        &self,
+        bi: usize,
+        t: &Target,
+        i: usize,
+        ops: &[Op],
+        vals: &Vals,
+        at: &Point,
+        out: &mut Found,
+    ) {
         match t {
             Target::Block(e) => {
                 let (regs, via) = vals.state(&e.args);
@@ -3400,13 +3458,14 @@ impl Walk<'_> {
                         mem: at.mem.clone(),
                         zone: vals.zones(&e.args),
                         x87: at.x87,
+                        ret_slot_written: at.ret_written,
                     },
                 ));
             }
             Target::Out(x) => {
-                self.exit_uses(x, ops, vals, at.stored, out);
-                self.exit_x87(x, ops, vals, at.x87, out);
-                self.exit(x, i, ops, vals, out)
+                self.exit_uses(x, ops, vals, at.stored, at.ret_written, out);
+                self.exit_x87(bi, x, ops, vals, at.x87, at.ret_written, out);
+                self.exit(x, i, ops, vals, at.ret_written, out)
             }
         }
     }
@@ -3451,12 +3510,34 @@ impl Walk<'_> {
 
     /// The x87 stack at a way out of the region: a return's depth, and what the code that goes
     /// on for the function may do to it.
-    fn exit_x87(&self, x: &Exit, ops: &[Op], vals: &Vals, st: Depth, out: &mut Found) {
+    fn exit_x87(
+        &self,
+        bi: usize,
+        x: &Exit,
+        ops: &[Op],
+        vals: &Vals,
+        st: Depth,
+        ret_written: bool,
+        out: &mut Found,
+    ) {
         let lose = |why: u8, out: &mut Found| {
             out.x87_rets.push(depth(0, st.1 | why));
         };
         match x.kind {
             EXIT_RET | EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK if self.r.split => lose(X87_UNKNOWN, out),
+            // H273 / H303: an intra-frame `push target; ret` (or any ret not popping this frame's
+            // return address) jumps to an arbitrary target whose x87 stack effect is unknown.
+            // A function whose returns are all proved by `facts_pops` to return the caller's own
+            // return address (`Sum::Moved`, e.g. `__SEH_epilog` / `_chkstk`) keeps its x87 depth.
+            EXIT_RET
+                if !self
+                    .pops
+                    .is_some_and(|p| matches!(p.sum, pops::Sum::Moved(_)))
+                    && (self.intra_ret.get(bi).copied().unwrap_or(false)
+                        || !self.own_return(x, ops, vals, ret_written)) =>
+            {
+                lose(X87_UNKNOWN, out)
+            }
             EXIT_RET => out.x87_rets.push(st),
             EXIT_JUMP | EXIT_NEXT => {
                 let (target, maybe) = vals.maybe_target(x.pc);
@@ -3508,7 +3589,15 @@ impl Walk<'_> {
     }
 
     /// The registers and stack bytes a way out of the region uses, shows or returns with.
-    fn exit_uses(&self, x: &Exit, ops: &[Op], vals: &Vals, stored: &Stored, out: &mut Found) {
+    fn exit_uses(
+        &self,
+        x: &Exit,
+        ops: &[Op],
+        vals: &Vals,
+        stored: &Stored,
+        ret_written: bool,
+        out: &mut Found,
+    ) {
         let srcs = vals.parts(&x.state);
         out.uses[READ].part(vals.part(x.pc), !0);
         let esp = vals.at(x.state[ESP]);
@@ -3516,7 +3605,7 @@ impl Walk<'_> {
             EXIT_RET | EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK if self.r.split => {
                 Self::everything(vals, &x.state, stored, out)
             }
-            EXIT_RET if !Self::own_return(x, ops, vals) => {
+            EXIT_RET if !self.own_return(x, ops, vals, ret_written) => {
                 Self::everything(vals, &x.state, stored, out)
             }
             EXIT_RET => {
@@ -3571,8 +3660,16 @@ impl Walk<'_> {
         }
     }
 
-    fn exit(&self, x: &Exit, i: usize, ops: &[Op], vals: &Vals, out: &mut Found) {
-        self.exit_flags(x, ops, vals, out);
+    fn exit(
+        &self,
+        x: &Exit,
+        i: usize,
+        ops: &[Op],
+        vals: &Vals,
+        ret_written: bool,
+        out: &mut Found,
+    ) {
+        self.exit_flags(x, ops, vals, ret_written, out);
         out.leaves |= !matches!(
             x.kind,
             EXIT_TRAP | EXIT_GAP | EXIT_GUARD | EXIT_UNWIND | EXIT_ENTRY
@@ -3613,7 +3710,17 @@ impl Walk<'_> {
                 let (target, maybe) = match target {
                     Some(_) if matches!(x.kind, EXIT_RET | EXIT_CHUNK) => return,
                     Some(t) => (Some(t), None),
-                    None if x.kind == EXIT_RET && Self::pops(x, ops) => return,
+                    None if x.kind == EXIT_RET && Self::pops(x, ops) => {
+                        // H402: if the split chunk itself wrote the popped slot in this block
+                        // (`push T; ret` or `push reg; ret`), record `T` or mark `ret_unknown`.
+                        if let Some(stored) = Self::same_block_ret_store(x, ops) {
+                            match stored {
+                                Some(t) => out.ret_targets.push(t),
+                                None => out.ret_unknown = true,
+                            }
+                        }
+                        return;
+                    }
                     None if maybe.is_none()
                         && self.opt.table_side
                         && Self::table_default(x, ops) =>
@@ -3630,8 +3737,8 @@ impl Walk<'_> {
                 let placed = self.pops.is_some_and(|p| p.own.contains(&x.at));
                 out.may_write |= written(&regs);
                 // The address popped has to be the one the function was entered with: the
-                // 4-byte load at the entry esp. With esp unknown there, the return counts as
-                // one, and the cleanup is unknown for esp's reason.
+                // 4-byte load at the entry esp, unmodified (H403). With esp unknown there, the
+                // return counts as one, and the cleanup is unknown for esp's reason.
                 let from = match ops.get(x.pc as usize) {
                     Some(Op::Load { size: 4, addr, .. }) => Some(vals.at(*addr)),
                     _ => None,
@@ -3640,12 +3747,25 @@ impl Walk<'_> {
                     out.counts.ret_loads += 1;
                     out.counts.ret_loads_frame += from.frame().is_some() as u32;
                 }
+                let ret_slot_overwritten = (vals.through(x.pc) || ret_written) && !placed;
                 match from {
-                    Some(Av::Entry(k, 0)) if k as usize == ESP => out.counts.rets_own += 1,
+                    Some(Av::Entry(k, 0)) if k as usize == ESP && !ret_slot_overwritten => {
+                        out.counts.rets_own += 1
+                    }
                     Some(Av::Unknown(_) | Av::Stack(_) | Av::Was(..))
                         if regs[ESP].why().is_some() =>
                     {
-                        // The function's equations place it.
+                        // H402: if the popped slot was written in this block (`push T; ret` or
+                        // `push reg; ret` after an unknown-pop call), propagate return regs to `T`
+                        // or mark `ret_unknown`.
+                        if let Some(stored) = Self::same_block_ret_store(x, ops) {
+                            match stored {
+                                Some(t) => out.ret_targets.push(t),
+                                None => out.ret_unknown = true,
+                            }
+                        }
+                        // The function's equations place it (failed equations are already
+                        // cleared to `Sum::Unknown` by `facts_pops::function`, H388).
                         if let Some(pops::Sum::Own(n)) = self.pops.filter(|_| placed).map(|p| p.sum)
                         {
                             out.counts.rets_own += 1;
@@ -3655,6 +3775,15 @@ impl Walk<'_> {
                     _ => {
                         out.counts.rets_elsewhere += 1;
                         out.lost.push((i, Why::RetElsewhere));
+                        // H401: only skip `ret_unknown` when the popped word ITSELF is a proven
+                        // constant; unrelated constant stores in the function must never clear it.
+                        match pc {
+                            Av::Const(t) => out.ret_targets.push(t),
+                            _ => match Self::same_block_ret_store(x, ops) {
+                                Some(Some(t)) => out.ret_targets.push(t),
+                                _ => out.ret_unknown = true,
+                            },
+                        }
                         return;
                     }
                 }
@@ -3953,6 +4082,7 @@ impl Walk<'_> {
                 mem: m,
                 zone,
                 x87: x87_st,
+                ret_slot_written: at.ret_written || out.counts.ret_slot_stores > 0,
             },
         ));
     }
@@ -3973,6 +4103,13 @@ fn function(
         callee,
         outside,
         pops,
+        intra_ret: crate::llvm::intra_frame_ret_blocks_with(r, &|t| match (callee)(t) {
+            Callee::Sum(s) => match s.cleanup {
+                Cleanup::Known(n) if n >= 0 => Some(n),
+                _ => None,
+            },
+            Callee::None => None,
+        }),
     };
     let mut states: Vec<Option<State>> = vec![None; n];
     let entry = r.blocks.iter().position(|b| b.pc == r.pc);
@@ -3985,6 +4122,7 @@ fn function(
             mem: Vec::new(),
             zone: [0; 8],
             x87: (0, 0),
+            ret_slot_written: false,
         });
         work.insert(e);
     }
@@ -4047,9 +4185,12 @@ fn function(
         mem: Vec::new(),
         zone: [0; 8],
         x87: (0, X87_UNKNOWN),
+        ret_slot_written: false,
     };
     nowhere.regs[ESP] = Av::Stack(Why::Dispatch);
     nowhere.regs[EBP] = Av::Stack(Why::Dispatch);
+    let mut ret_targets = BTreeSet::new();
+    let mut ret_unknown = false;
     for (bi, st) in states.iter().enumerate() {
         let mut f = w.block(bi, st.as_ref().unwrap_or(&nowhere));
         uses.push(std::mem::take(&mut f.uses));
@@ -4134,6 +4275,8 @@ fn function(
         sites.append(&mut f.sites);
         conts.append(&mut f.conts);
         rets.append(&mut f.rets);
+        ret_targets.extend(f.ret_targets);
+        ret_unknown |= f.ret_unknown;
         x87_side |= f.x87_side;
         x87_low = x87_low.min(f.x87_low);
         for &d in f.x87_rets.iter().filter(|d| d.1 != X87_NONE) {
@@ -4455,6 +4598,8 @@ fn function(
         siblings,
         live: lv,
         returns: pops.map_or(pops::Sum::Unknown, |p| p.sum),
+        ret_targets,
+        ret_unknown,
         own,
     }
 }
@@ -5039,6 +5184,21 @@ pub fn return_regs(facts: &Facts, callers: &Callers, pointer: u8) -> (BTreeMap<u
                             changed |= add(&mut need, t, bits);
                         }
                     }
+                }
+            }
+            // H367 + H368: propagate return register liveness across `push T; ret` directly to
+            // the pushed target(s) `T` (excluding `pops::Sum::Moved` helpers like `__SEH_epilog`
+            // / `_chkstk`), and into `indirect` only when a dynamic `push reg; ret` has no known
+            // constant target. Unrelated address-taken functions / virtual methods stay untouched.
+            if !matches!(f.returns, pops::Sum::Moved(_)) {
+                for &t in f.ret_targets.iter().chain(&f.siblings) {
+                    if let Some(target) = facts.func_of(t) {
+                        changed |= add(&mut need, target, own);
+                    }
+                }
+                if f.ret_unknown {
+                    changed |= indirect | own != indirect;
+                    indirect |= own;
                 }
             }
         }

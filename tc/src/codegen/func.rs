@@ -58,11 +58,9 @@ pub struct Func {
 pub struct Partition {
     pub jump_targets: HashMap<u32, Vec<u32>>,
     /// Jump-table dispatches in `jump_targets` whose target list is incomplete (trimmed against
-    /// a suspected neighbour): their fallback exit to the dispatcher is reachable (H181/H182).
+    /// a suspected neighbour): their fallback exit to the runtime dispatcher (and interpreter if
+    /// the target is not a kept entry) is reachable (H181/H182, H251).
     pub incomplete_jumps: HashSet<u32>,
-    /// Trimmed valid-code targets per incomplete jump-table dispatch (H215): kept enterable in
-    /// `Kept::new` so real cases cut off by `trim_adjacent_tables` stay compiled.
-    pub trimmed_jump_targets: HashMap<u32, Vec<u32>>,
     pub funcs: Vec<Func>,
     /// block address -> entry of the function that dispatch uses for it
     pub owner: BTreeMap<u32, u32>,
@@ -71,54 +69,6 @@ pub struct Partition {
     /// Chunks of functions too big to compile as one (see MAX_FUNC_BLOCKS): chunk entry ->
     /// the entry of the function it was split from.
     pub split: HashMap<u32, u32>,
-}
-
-impl Partition {
-    /// H215 / H243: attach `incomplete_jumps` and `trimmed_jump_targets` after partitioning.
-    /// Any trimmed valid-code target already inside the jump's own function (`f.blocks`) is
-    /// restored directly into `self.jump_targets[&at]` (while keeping `at` in `incomplete_jumps`),
-    /// so real in-function cases (overlapping interior tables H181, biased bases H181, negative
-    /// indices H182) stay compiled as direct in-function branches — consistent across `tcir`,
-    /// `ir_depths`, `callflags`, and `looplist` — without marking them `OUTSIDE` in `Kept::new`
-    /// and forcing spurious `tm_*` second bodies on large switch-heavy functions.
-    pub fn attach_trimmed(
-        &mut self,
-        incomplete_jumps: HashSet<u32>,
-        trimmed_jump_targets: HashMap<u32, Vec<u32>>,
-        blocks: &HashMap<u32, Block>,
-    ) {
-        self.incomplete_jumps = incomplete_jumps;
-        self.trimmed_jump_targets = trimmed_jump_targets;
-        if self.incomplete_jumps.is_empty() || self.trimmed_jump_targets.is_empty() {
-            return;
-        }
-        for f in &self.funcs {
-            for &b in &f.blocks {
-                let Some(last) = blocks.get(&b).and_then(instrs).and_then(|is| is.last()) else {
-                    continue;
-                };
-                let at = last.ip.to_addr();
-                if !self.incomplete_jumps.contains(&at) {
-                    continue;
-                }
-                let Some(trimmed) = self.trimmed_jump_targets.get(&at) else {
-                    continue;
-                };
-                let entry = self.jump_targets.entry(at).or_default();
-                let mut added = false;
-                for &t in trimmed {
-                    if f.blocks.contains(&t) && !entry.contains(&t) {
-                        entry.push(t);
-                        added = true;
-                    }
-                }
-                if added {
-                    entry.sort();
-                    entry.dedup();
-                }
-            }
-        }
-    }
 }
 
 /// Larger functions are split into consecutive chunks, each compiled as its own function,
@@ -437,7 +387,6 @@ pub(super) fn partition_selected(
     Partition {
         jump_targets: jump_targets.clone(),
         incomplete_jumps: HashSet::new(),
-        trimmed_jump_targets: HashMap::new(),
         funcs,
         owner,
         emitted_blocks,
@@ -1402,7 +1351,7 @@ fn analyze_fpu_why(
     ret_depths: &HashMap<u32, usize>,
     extra: Option<&mut HashMap<u32, usize>>,
 ) -> Result<FpuPlan, &'static str> {
-    let cfg = Cfg::new(f, blocks, &part.jump_targets);
+    let cfg = Cfg::for_part(f, blocks, part);
     let mut a = FpuDepth {
         extra,
         part,
@@ -1628,39 +1577,42 @@ fn fpu_ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32
 }
 
 /// Per-function codegen settings.
-/// Flat DOS: the functions that read flags at their entry (see flaglive::CallFlags): those that
-/// do themselves, then those that call one of them first; and the functions whose callers
-/// read the flags they return (their ret keeps the flags live, issue 880); until nothing
-/// changes.
-pub fn find_flag_readers(
-    part: &Partition,
-    blocks: &HashMap<u32, Block>,
-    taken: &std::collections::HashSet<u32>,
-) {
-    let mode = flag_modes(part, blocks, taken);
-    *super::flaglive::CALL_FLAGS
-        .write()
-        .unwrap_or_else(|e| e.into_inner()) = mode;
-}
-
-/// find_flag_readers' fixpoint, without setting CALL_FLAGS. `taken`: the code addresses the
-/// program stores (an LE's fixups to code): the callees a call through a pointer may reach.
+/// Flag-reader and flag-returner fixpoint for flat DOS and Windows IR. `taken`: the code
+/// addresses the program stores (an LE's fixups to code): the callees a call through a pointer
+/// may reach.
+#[cfg(test)]
 pub fn flag_modes(
     part: &Partition,
     blocks: &HashMap<u32, Block>,
     taken: &std::collections::HashSet<u32>,
 ) -> super::flaglive::CallFlags {
+    let pops = direct_ret_pops(part, blocks, |_| false);
+    flag_modes_with_pops(part, blocks, taken, &pops)
+}
+
+/// `flag_modes` reusing a precomputed `direct_ret_pops` map (H367, H368).
+pub fn flag_modes_with_pops(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    taken: &std::collections::HashSet<u32>,
+    known_pops: &HashMap<u32, i32>,
+) -> super::flaglive::CallFlags {
     use super::flaglive::CallFlags;
     use std::collections::HashSet;
     // A function that hands its flags back hands back those of the functions it tail-jumps
-    // to (their ret is its ret); through a jump with no known target, those of any function
-    // whose address is taken, as for a call through a pointer.
+    // to or transfers to via `push T; ret` (their ret is its ret, H367); through a jump or
+    // dynamic `push reg; ret` with no known target, those of any function whose address is
+    // taken, as for a call through a pointer.
     let exits: HashMap<u32, (Vec<u32>, bool)> = part
         .funcs
         .iter()
         .map(|f| {
             let cfg = Cfg::for_part(f, blocks, part);
-            (f.entry, super::flaglive::exits(&cfg))
+            let (mut targets, mut unknown) = super::flaglive::exits(&cfg);
+            let (pr_targets, pr_unknown) = push_ret_exits(f, part, blocks, known_pops);
+            targets.extend(pr_targets);
+            unknown |= pr_unknown;
+            (f.entry, (targets, unknown))
         })
         .collect();
     // The functions a taken address belongs to (a block or chunk of one counts as it).
@@ -1811,6 +1763,492 @@ impl<'a> CodeGen<'a> {
 
 pub fn ret_depths(part: &Partition, blocks: &HashMap<u32, Block>) -> HashMap<u32, usize> {
     fpu_ret_depths(part, blocks)
+}
+
+/// Extra control-flow targets of `f` reached via intra-frame `push T; ret` (H367), so
+/// `flag_modes` propagates `returns_flags` from `MID` (`call MID; jc x`) into `T`.
+/// Skips functions already proved by `known_pops` to pop `[entry_esp]` at every `ret`.
+fn push_ret_exits(
+    f: &Func,
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    known_pops: &HashMap<u32, i32>,
+) -> (Vec<u32>, bool) {
+    if known_pops.contains_key(&f.entry) {
+        return (Vec::new(), false);
+    }
+    let mut has_ret = false;
+    let mut targets = Vec::new();
+    let mut unknown = false;
+    let mut reg_const: HashMap<iced_x86::Register, u32> = HashMap::new();
+    for &bpc in &f.blocks {
+        let Some(is) = instrs(&blocks[&bpc]) else {
+            continue;
+        };
+        let ends_ret = is
+            .last()
+            .is_some_and(|l| matches!(l.iced.mnemonic(), Mnemonic::Ret | Mnemonic::Retf));
+        has_ret |= ends_ret;
+        reg_const.clear();
+        let mut last_push_nonconst = false;
+        for ins in is {
+            let i = &ins.iced;
+            match i.mnemonic() {
+                Mnemonic::Mov
+                    if i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Immediate32 =>
+                {
+                    reg_const.insert(i.op0_register(), i.immediate32());
+                }
+                Mnemonic::Mov
+                    if i.op0_kind() == OpKind::Memory
+                        && i.op1_kind() == OpKind::Immediate32
+                        && matches!(
+                            i.memory_base(),
+                            iced_x86::Register::ESP | iced_x86::Register::EBP
+                        ) =>
+                {
+                    let imm = i.immediate32();
+                    if part.owner.contains_key(&imm) {
+                        targets.push(imm);
+                    }
+                }
+                Mnemonic::Push if i.op_count() == 1 => match i.op0_kind() {
+                    OpKind::Immediate32 => {
+                        let imm = i.immediate32();
+                        if part.owner.contains_key(&imm) {
+                            targets.push(imm);
+                        }
+                        last_push_nonconst = false;
+                    }
+                    OpKind::Register => {
+                        if let Some(&c) = reg_const.get(&i.op0_register())
+                            && part.owner.contains_key(&c)
+                        {
+                            targets.push(c);
+                            last_push_nonconst = false;
+                        } else {
+                            last_push_nonconst = true;
+                        }
+                    }
+                    OpKind::Memory => {
+                        last_push_nonconst = true;
+                    }
+                    _ => {}
+                },
+                Mnemonic::Pop | Mnemonic::Call => {
+                    last_push_nonconst = false;
+                    if i.op_count() > 0 && i.op0_kind() == OpKind::Register {
+                        reg_const.remove(&i.op0_register());
+                    }
+                }
+                Mnemonic::Test | Mnemonic::Cmp => {}
+                _ => {
+                    if i.op_count() > 0 && i.op0_kind() == OpKind::Register {
+                        reg_const.remove(&i.op0_register());
+                    }
+                }
+            }
+        }
+        if ends_ret && last_push_nonconst {
+            unknown = true;
+        }
+    }
+    if !has_ret {
+        return (Vec::new(), false);
+    }
+    (targets, unknown)
+}
+
+/// Known net stack-pop (`ret N`, bytes popped past the return address) of each non-split,
+/// non-hooked, non-patched 32-bit function whose reachable `ret`s (and direct tail jumps, H366)
+/// all agree on an exact `ESP = entry + d` with `d >= 0` (H320). Computed before IR lowering so
+/// `front::Formed` preserves exact `ESP` across direct calls and detects intra-frame `push; ret`
+/// / overwritten return slots (unknown-ESP `ret`s do not keep flags and are warned, H433).
+///
+/// Uses a caller-dependency worklist (`O(N + E)`) and skips immediately only if the module
+/// contains no `ret` instructions (H368, H406).
+pub fn direct_ret_pops(
+    part: &Partition,
+    blocks: &HashMap<u32, Block>,
+    is_patched: impl Fn(&iced_x86::Instruction) -> bool,
+) -> HashMap<u32, i32> {
+    use iced_x86::{Code, Register};
+    use std::collections::VecDeque;
+
+    let has_ret = part.funcs.iter().any(|f| {
+        f.blocks.iter().any(|b| {
+            blocks
+                .get(b)
+                .and_then(instrs)
+                .and_then(|is| is.last())
+                .is_some_and(|l| matches!(l.iced.mnemonic(), Mnemonic::Ret | Mnemonic::Retf))
+        })
+    });
+    if !has_ret {
+        return HashMap::new();
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Esp {
+        Exact(i32),
+        Unknown,
+    }
+    impl Esp {
+        fn add(self, d: i32) -> Self {
+            match self {
+                Esp::Exact(a) => a.checked_add(d).map_or(Esp::Unknown, Esp::Exact),
+                Esp::Unknown => Esp::Unknown,
+            }
+        }
+        fn join(self, other: Self) -> Self {
+            if self == other { self } else { Esp::Unknown }
+        }
+    }
+    let slot = |r: Register| -> Option<usize> {
+        match r {
+            Register::ESP => Some(0),
+            Register::EBP => Some(1),
+            Register::EBX => Some(2),
+            Register::ESI => Some(3),
+            Register::EDI => Some(4),
+            _ => None,
+        }
+    };
+    let sub_slot = |r: Register| -> Option<usize> {
+        match r {
+            Register::ESP | Register::SP => Some(0),
+            Register::EBP | Register::BP => Some(1),
+            Register::EBX | Register::BX | Register::BL | Register::BH => Some(2),
+            Register::ESI | Register::SI => Some(3),
+            Register::EDI | Register::DI => Some(4),
+            _ => None,
+        }
+    };
+
+    let mut info = iced_x86::InstructionInfoFactory::new();
+    let mut pops: HashMap<u32, i32> = HashMap::new();
+    let mut step = |i: &iced_x86::Instruction, st: &mut [Esp; 5]| {
+        use Mnemonic::*;
+        if st.iter().all(|&s| s == Esp::Unknown) {
+            return;
+        }
+        match i.mnemonic() {
+            Push if i.op_count() == 1
+                && !matches!(
+                    i.code(),
+                    Code::Push_r16 | Code::Push_rm16 | Code::Pushw_imm8 | Code::Push_imm16
+                ) =>
+            {
+                st[0] = st[0].add(-4);
+            }
+            Pusha | Pushad => st[0] = st[0].add(-32),
+            Pushfd => st[0] = st[0].add(-4),
+            Pushf => st[0] = st[0].add(-2),
+            Pop if i.op_count() == 1
+                && !matches!(i.code(), Code::Pop_r16 | Code::Pop_rm16)
+                && !(i.op0_kind() == OpKind::Register
+                    && matches!(i.op0_register(), Register::ESP | Register::SP)) =>
+            {
+                if i.op0_kind() == OpKind::Register
+                    && let Some(k) = sub_slot(i.op0_register())
+                {
+                    st[k] = Esp::Unknown;
+                }
+                st[0] = st[0].add(4);
+            }
+            Popa | Popad => {
+                st[0] = st[0].add(32);
+                for s in &mut st[1..] {
+                    *s = Esp::Unknown;
+                }
+            }
+            Popfd => st[0] = st[0].add(4),
+            Popf => st[0] = st[0].add(2),
+            Add | Sub
+                if i.op0_kind() == OpKind::Register
+                    && slot(i.op0_register()).is_some()
+                    && matches!(
+                        i.op1_kind(),
+                        OpKind::Immediate8 | OpKind::Immediate8to32 | OpKind::Immediate32
+                    ) =>
+            {
+                let k = slot(i.op0_register()).unwrap();
+                let imm = match i.op1_kind() {
+                    OpKind::Immediate8 => i.immediate8() as i32,
+                    OpKind::Immediate8to32 => i.immediate8to32(),
+                    OpKind::Immediate32 => i.immediate32() as i32,
+                    _ => unreachable!(),
+                };
+                let delta = if i.mnemonic() == Add {
+                    imm
+                } else {
+                    imm.wrapping_neg()
+                };
+                st[k] = st[k].add(delta);
+            }
+            Mov if i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register => {
+                if let Some(dst) = slot(i.op0_register()) {
+                    st[dst] = slot(i.op1_register()).map_or(Esp::Unknown, |src| st[src]);
+                } else if let Some(dst) = sub_slot(i.op0_register()) {
+                    st[dst] = Esp::Unknown;
+                }
+            }
+            Lea if i.op0_kind() == OpKind::Register
+                && slot(i.op0_register()).is_some()
+                && i.memory_index() == Register::None =>
+            {
+                let dst = slot(i.op0_register()).unwrap();
+                let disp = i.memory_displacement32() as i32;
+                st[dst] = slot(i.memory_base()).map_or(Esp::Unknown, |b| st[b].add(disp));
+            }
+            Leave => {
+                st[0] = st[1].add(4);
+                st[1] = Esp::Unknown;
+            }
+            // Fast path: common instructions that cannot write tracked regs when op0 isn't tracked.
+            Cmp | Test | Nop | Fninit | Fld | Fstp | Fst | Fadd | Fsub | Fmul | Fdiv => {}
+            _ if st[1..].iter().all(|&s| s == Esp::Unknown)
+                && !i.is_stack_instruction()
+                && !matches!(i.mnemonic(), Xchg | Xadd)
+                && !(i.op_count() > 0
+                    && i.op0_kind() == OpKind::Register
+                    && matches!(i.op0_register(), Register::ESP | Register::SP)) => {}
+            _ => {
+                for u in info.info(i).used_registers() {
+                    if matches!(
+                        u.access(),
+                        iced_x86::OpAccess::Write
+                            | iced_x86::OpAccess::CondWrite
+                            | iced_x86::OpAccess::ReadWrite
+                            | iced_x86::OpAccess::ReadCondWrite
+                    ) && let Some(k) = sub_slot(u.register())
+                    {
+                        st[k] = Esp::Unknown;
+                    }
+                }
+            }
+        }
+    };
+
+    // Pre-filter eligible functions (non-split, non-hooked, all blocks decoded & unpatched).
+    let eligible: Vec<&Func> =
+        part.funcs
+            .iter()
+            .filter(|f| {
+                !part.split.contains_key(&f.entry)
+                    && !is_hooked(f.entry)
+                    && f.blocks.contains(&f.entry)
+                    && f.blocks.iter().all(|b| {
+                        blocks.get(b).and_then(instrs).is_some_and(|is| {
+                            !is.is_empty() && is.iter().all(|i| !is_patched(&i.iced))
+                        })
+                    })
+            })
+            .collect();
+    let eligible_entries: HashSet<u32> = eligible.iter().map(|f| f.entry).collect();
+    let mut waiters: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut queue: VecDeque<usize> = (0..eligible.len()).collect();
+    let mut in_queue = vec![true; eligible.len()];
+    let mut state: HashMap<u32, [Esp; 5]> = HashMap::new();
+    let mut work: Vec<u32> = Vec::new();
+    let mut blocked: Vec<u32> = Vec::new();
+
+    while let Some(idx) = queue.pop_front() {
+        in_queue[idx] = false;
+        let f = eligible[idx];
+        if pops.contains_key(&f.entry) {
+            continue;
+        }
+        state.clear();
+        work.clear();
+        blocked.clear();
+        state.insert(
+            f.entry,
+            [
+                Esp::Exact(0),
+                Esp::Unknown,
+                Esp::Unknown,
+                Esp::Unknown,
+                Esp::Unknown,
+            ],
+        );
+        work.push(f.entry);
+        let mut pop: Option<i32> = None;
+        let mut ok = true;
+        let push_edge =
+            |to: u32, next: [Esp; 5], state: &mut HashMap<u32, [Esp; 5]>, work: &mut Vec<u32>| {
+                match state.get_mut(&to) {
+                    None => {
+                        state.insert(to, next);
+                        work.push(to);
+                    }
+                    Some(old) => {
+                        let joined = std::array::from_fn(|k| old[k].join(next[k]));
+                        if joined != *old {
+                            *old = joined;
+                            work.push(to);
+                        }
+                    }
+                }
+            };
+        while let Some(bpc) = work.pop() {
+            let Some(mut st) = state.get(&bpc).copied() else {
+                continue;
+            };
+            let is = instrs(&blocks[&bpc]).unwrap();
+            let (last, body) = is.split_last().unwrap();
+            for i in body {
+                step(&i.iced, &mut st);
+            }
+            let l = &last.iced;
+            match l.flow_control() {
+                FlowControl::Return => {
+                    if !matches!(l.code(), Code::Retnd | Code::Retnd_imm16) {
+                        ok = false;
+                        break;
+                    }
+                    let Esp::Exact(d) = st[0] else {
+                        ok = false;
+                        break;
+                    };
+                    let imm = if l.op_count() == 1 && l.op0_kind() == OpKind::Immediate16 {
+                        i32::from(l.immediate16())
+                    } else {
+                        0
+                    };
+                    if d < 0 || d.checked_add(imm).is_none_or(|p| p < 0) {
+                        ok = false;
+                        break;
+                    }
+                    let p = d + imm;
+                    if pop.is_some_and(|prev| prev != p) {
+                        ok = false;
+                        break;
+                    }
+                    pop = Some(p);
+                }
+                FlowControl::Next => {
+                    step(l, &mut st);
+                    let next_pc = l.next_ip32();
+                    if f.blocks.contains(&next_pc) {
+                        push_edge(next_pc, st, &mut state, &mut work);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                FlowControl::UnconditionalBranch => {
+                    let t = l.near_branch32();
+                    if f.blocks.contains(&t) {
+                        push_edge(t, st, &mut state, &mut work);
+                    } else if let Some(&callee_pop) = pops.get(&t) {
+                        // H366: follow direct tail jumps and jmp thunks, as facts.rs does.
+                        let Esp::Exact(d) = st[0] else {
+                            ok = false;
+                            break;
+                        };
+                        if d < 0 || d.checked_add(callee_pop).is_none_or(|p| p < 0) {
+                            ok = false;
+                            break;
+                        }
+                        let p = d + callee_pop;
+                        if pop.is_some_and(|prev| prev != p) {
+                            ok = false;
+                            break;
+                        }
+                        pop = Some(p);
+                    } else {
+                        if eligible_entries.contains(&t) && t != f.entry {
+                            blocked.push(t);
+                        }
+                        ok = false;
+                        break;
+                    }
+                }
+                FlowControl::ConditionalBranch => {
+                    let t = l.near_branch32();
+                    let next_pc = l.next_ip32();
+                    if !f.blocks.contains(&t) || !f.blocks.contains(&next_pc) {
+                        ok = false;
+                        break;
+                    }
+                    push_edge(t, st, &mut state, &mut work);
+                    push_edge(next_pc, st, &mut state, &mut work);
+                }
+                FlowControl::IndirectBranch => {
+                    let ip = l.ip32();
+                    if part.incomplete_jumps.contains(&ip) {
+                        ok = false;
+                        break;
+                    }
+                    let Some(ts) = part.jump_targets.get(&ip) else {
+                        ok = false;
+                        break;
+                    };
+                    if ts.is_empty() || !ts.iter().all(|t| f.blocks.contains(t)) {
+                        ok = false;
+                        break;
+                    }
+                    for &t in ts {
+                        push_edge(t, st, &mut state, &mut work);
+                    }
+                }
+                FlowControl::Call => {
+                    let next_pc = l.next_ip32();
+                    if !f.blocks.contains(&next_pc) {
+                        ok = false;
+                        break;
+                    }
+                    let mut next = st;
+                    next[0] = if l.op_count() == 1 && l.op0_kind() == OpKind::NearBranch32 {
+                        let t = l.near_branch32();
+                        match pops.get(&t).copied() {
+                            Some(p) => st[0].add(p),
+                            None => {
+                                if eligible_entries.contains(&t) && t != f.entry {
+                                    blocked.push(t);
+                                }
+                                Esp::Unknown
+                            }
+                        }
+                    } else {
+                        Esp::Unknown
+                    };
+                    push_edge(next_pc, next, &mut state, &mut work);
+                }
+                FlowControl::IndirectCall => {
+                    let next_pc = l.next_ip32();
+                    if !f.blocks.contains(&next_pc) {
+                        ok = false;
+                        break;
+                    }
+                    let mut next = st;
+                    next[0] = Esp::Unknown;
+                    push_edge(next_pc, next, &mut state, &mut work);
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && let Some(p) = pop {
+            pops.insert(f.entry, p);
+            if let Some(ws) = waiters.remove(&f.entry) {
+                for w in ws {
+                    if !in_queue[w] && !pops.contains_key(&eligible[w].entry) {
+                        in_queue[w] = true;
+                        queue.push_back(w);
+                    }
+                }
+            }
+        } else {
+            for t in &blocked {
+                waiters.entry(*t).or_default().push(idx);
+            }
+        }
+    }
+    pops
 }
 
 #[cfg(test)]

@@ -102,7 +102,7 @@ fn the_convention_text() {
         "{b}"
     );
     let m = mode_check();
-    let check = format!("runtime::ir_mode_check!({});", runtime::exit_kind::ABI);
+    let check = format!("runtime::ir_mode_check!(long {});", runtime::exit_kind::ABI);
     assert!(m.contains(&check), "{m}");
     assert!(
         m.contains("const _: () = assert!(runtime::tcir_long::ABI == 1);"),
@@ -254,12 +254,13 @@ fn tc_fails_with_the_whole_list_of_what_is_not_lowered() {
         lines[3].starts_with("  function 1010: 1014 rdtsc") && lines[3].ends_with(": no test"),
         "{e}"
     );
-    // The list is in the file too; nothing else is written.
-    let files: Vec<String> = std::fs::read_dir(dir.join("ir"))
+    // The report lists are refreshed (N2), and no `.ll` modules or build.rs are written.
+    let mut files: Vec<String> = std::fs::read_dir(dir.join("ir"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
         .collect();
-    assert_eq!(files, ["unlowered.txt"]);
+    files.sort();
+    assert_eq!(files, ["gap_exits.txt", "lowered.txt", "unlowered.txt"]);
     let _ = std::fs::remove_dir_all(&dir);
 
     // Everything lowered: no error.
@@ -503,7 +504,6 @@ fn a_chunk_enters_as_the_whole_function_and_leaves_for_its_siblings() {
     let part = Partition {
         jump_targets: HashMap::new(),
         incomplete_jumps: Default::default(),
-        trimmed_jump_targets: Default::default(),
         funcs: vec![func(0x1000), func(0x1010)],
         owner: BTreeMap::from([(0x1000, 0x1000), (0x1010, 0x1010)]),
         emitted_blocks: 2,

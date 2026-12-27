@@ -1633,3 +1633,104 @@ fn the_inputs_cover_the_edges() {
             .all(|(s, _)| s.gpr[4] == lay().top && s.flags == 0)
     );
 }
+
+/// H475 (d): two separate 64-bit functions bouncing via indirect `jmp r10` / `jmp r11` (which
+/// exit via `EXIT_JUMP` -> `tcir::finish` rather than an intra-function switch):
+/// 1. 90 hops (> 64, old cap) complete in a single `dispatch()` with 0 `host_stack_floor`
+///    refusals and `!ctx.unwinding`.
+/// 2. 4000 hops under a tight 32 KiB `host_stack_floor` unwind periodically without overflowing
+///    the host stack and still compute the exact result.
+#[test]
+fn h475_two_function_64bit_indirect_jump_chain_bounded_by_host_stack_floor() {
+    let _serial = crate::tests_exec::serial();
+    let l = lay();
+    let cases = vec![
+        case("h475_long_a", |a, _| {
+            let mut done = a.create_label();
+            a.test(ecx, ecx)?;
+            a.jz(done)?;
+            a.dec(ecx)?;
+            a.inc(eax)?;
+            a.jmp(r10)?;
+            a.set_label(&mut done)?;
+            a.ret()
+        }),
+        case("h475_long_b", |a, _| {
+            a.inc(eax)?;
+            a.jmp(r11)
+        }),
+    ];
+    let built = assemble(&cases, &l);
+    let f_a = lower(&built[0]).unwrap();
+    let f_b = lower(&built[1]).unwrap();
+    let (ll, _) = llvm_long::module(&[f_a.clone(), f_b.clone()], true);
+    // Neither function owns the other's blocks, so both `jmp r10` and `jmp r11` must exit with
+    // `EXIT_JUMP` rather than lowering to an intra-function switch.
+    assert!(
+        ll.contains(&format!(
+            ", {}",
+            (runtime::exit_kind::EXIT_JUMP as u64) << 32
+        )),
+        "H475(d): expected EXIT_JUMP in 2-function 64-bit module:\n{ll}"
+    );
+    let (mut xl, _lib) = load(&[&built[0], &built[1]], &[f_a, f_b], "h475-long-chain", &[]);
+
+    // 1. 45 round-trips = 90 indirect jumps (> 64) must complete in ONE dispatch with 0 refusals.
+    xl.ctx.memory.write::<u64>(l.top as u32, l.done);
+    xl.ctx.cpu64.regs.rax = 0;
+    xl.ctx.cpu64.regs.rcx = 45;
+    xl.ctx.cpu64.regs.rsp = l.top;
+    xl.ctx.cpu64.regs.r10 = built[1].start as u64;
+    xl.ctx.cpu64.regs.r11 = built[0].start as u64;
+    xl.ctx.unwinding = false;
+    xl.ctx.depth = 0;
+    xl.ctx.host_stack_floor = 0;
+    let refusals_before = runtime::host_stack_floor_refusals();
+    let ret = xl.ctx.dispatch(built[0].start);
+    assert_eq!(
+        ret, l.done as u32,
+        "H475(d): 90 indirect jumps across two 64-bit functions must complete in one dispatch"
+    );
+    assert!(!xl.ctx.unwinding, "H475(d): must not unwind on 90 hops");
+    assert_eq!(xl.ctx.cpu64.regs.rax, 90);
+    assert_eq!(xl.ctx.cpu64.regs.rcx, 0);
+    assert_eq!(
+        runtime::host_stack_floor_refusals(),
+        refusals_before,
+        "H475(d): 90 indirect jumps across two 64-bit functions must produce 0 floor refusals"
+    );
+
+    // 2. 2000 round-trips = 4000 hops under a tight 32 KiB floor must refuse/unwind periodically
+    //    and finish cleanly.
+    xl.ctx.memory.write::<u64>(l.top as u32, l.done);
+    xl.ctx.cpu64.regs.rax = 0;
+    xl.ctx.cpu64.regs.rcx = 2000;
+    xl.ctx.cpu64.regs.rsp = l.top;
+    xl.ctx.cpu64.regs.r10 = built[1].start as u64;
+    xl.ctx.cpu64.regs.r11 = built[0].start as u64;
+    xl.ctx.unwinding = false;
+    xl.ctx.depth = 0;
+    xl.ctx.host_stack_floor = runtime::host_sp().saturating_sub(32 * 1024) as u64;
+    let refusals_before_tight = runtime::host_stack_floor_refusals();
+    let mut pc = built[0].start;
+    let mut dispatches = 0u32;
+    while pc != l.done as u32 {
+        pc = xl.ctx.dispatch(pc);
+        xl.ctx.unwinding = false;
+        dispatches += 1;
+        assert!(
+            dispatches < 500,
+            "H475(d): too many dispatches ({dispatches})"
+        );
+    }
+    assert!(
+        dispatches >= 2,
+        "H475(d): 4000 hops under 32 KiB floor must unwind periodically (got {dispatches})"
+    );
+    assert!(
+        runtime::host_stack_floor_refusals() > refusals_before_tight,
+        "H475(d): tight 32 KiB floor must record refusals"
+    );
+    assert_eq!(xl.ctx.cpu64.regs.rax, 4000);
+    assert_eq!(xl.ctx.cpu64.regs.rcx, 0);
+}

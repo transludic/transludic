@@ -579,6 +579,8 @@ pub fn start(ctx: &mut Context, exe: &EXEData) {
     #[cfg(not(target_family = "wasm"))]
     {
         if let Err(err) = host::stack::run_on_protected_stack(|| {
+            let _stack_bounds = host::stack::active_stack_bounds()
+                .map(|(lo, hi)| runtime::push_host_stack_bounds(lo, hi));
             ctx.call_guest(exe.entry_point, &[]);
         }) {
             log::warn!(
@@ -1307,10 +1309,42 @@ mod start_tests {
                 0
             );
             #[cfg(target_os = "linux")]
-            assert!(
-                host::stack::is_protected(),
-                "start() must run the entry point on a protected host stack on Linux"
-            );
+            {
+                assert!(
+                    host::stack::is_protected(),
+                    "start() must run the entry point on a protected host stack on Linux"
+                );
+                // H446 / H474: `start()` must have pushed the switched stack's bounds via
+                // `runtime::push_host_stack_bounds` before entering the trampoline so that
+                // `host_stack_floor` budgets the 256 MiB protected stack (not the 512 KiB
+                // fallback): recursing >1.25 MiB must never trip `ctx.host_stack_low()`.
+                assert_ne!(
+                    ctx.host_stack_floor, 0,
+                    "start() trampoline must arm host_stack_floor on the protected stack"
+                );
+                let refusals_before = runtime::host_stack_floor_refusals();
+                #[inline(never)]
+                fn deep(ctx: &mut Context, n: u32) -> bool {
+                    let mut pad = [0u8; 4096];
+                    std::hint::black_box(&mut pad);
+                    if ctx.host_stack_low() {
+                        return false;
+                    }
+                    if n == 0 {
+                        return true;
+                    }
+                    deep(ctx, n - 1)
+                }
+                assert!(
+                    deep(ctx, 320),
+                    "H446/H474: >1 MiB recursion on start()'s protected stack must not trip host_stack_low()"
+                );
+                assert_eq!(
+                    runtime::host_stack_floor_refusals(),
+                    refusals_before,
+                    "H446/H474: >1 MiB recursion on start()'s protected stack must produce 0 floor refusals"
+                );
+            }
             let ret = ctx.pop32();
             ctx.indirect32(ret)
         }

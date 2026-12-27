@@ -27,7 +27,7 @@
 //! state holds the registers at every call.
 use super::*;
 use crate::calls::{Args, How, Leave, REGS, Row};
-use runtime::exit_kind::{ATTN_OFF, DEPTH_OFF, EXIT_CHUNK, EXIT_TERMINATE, JUMP_DEPTH_OFF};
+use runtime::exit_kind::{ATTN_OFF, DEPTH_OFF, EXIT_CHUNK, EXIT_TERMINATE, HOST_STACK_FLOOR_OFF};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Facts shared by all modules. A continuation identifies the activation
@@ -67,6 +67,10 @@ pub struct BodyFacts {
     /// reads or a tail-jump that reads it. Direct callers may elide the 4-byte return-address
     /// store (`push_return`). `None`: compute on demand.
     pub no_ret_addr: Option<BTreeSet<u32>>,
+    /// Per non-split, non-hooked lowered function whose stack cleanup is statically known
+    /// (`facts::Cleanup::Known(n)` with `n >= 0`): bytes popped past the return address (`ret n`).
+    /// Used by `intra_frame_ret_blocks_with` (H281) to keep exact `ESP` after direct calls.
+    pub ret_pop: BTreeMap<u32, i32>,
 }
 
 impl BodyFacts {
@@ -286,7 +290,7 @@ enum Back {
 pub(super) type SpillGroups = Vec<(frame::SpillMasks, Vec<(String, Regs, String)>)>;
 
 /// Emit `%mem + zext(folded_or_raw(addr))` into `out`, returning the resulting pointer SSA name.
-fn emit_mem_ptr(out: &mut String, addr: &str, prefix: &str, folded: bool) -> String {
+pub(super) fn emit_mem_ptr(out: &mut String, addr: &str, prefix: &str, folded: bool) -> String {
     if folded {
         let mask = super::ranges::FOLD_MASK;
         let _ = writeln!(
@@ -729,12 +733,13 @@ impl Lx<'_> {
     /// promotes to `EXIT_JUMP | pc`, while `t_X` preserves `EXIT_RET` for standalone runs).
     /// On wasm's shared body, a middle entry still returns `EXIT_RET | pc`.
     ///
-    /// When `self.intra_ret` holds (`ESP` is derived from `entry_esp`/`entry_ebp` and not proved
-    /// `> entry_esp`, so not a stack-switch and not a normal `ret` epilogue), a mismatch with
-    /// `pc != 0` and `entry_esp - esp <= 1 MiB` is an intra-frame `push target; ...; ret` while
-    /// `[entry_esp]` is still live on the stack: dispatch `pc` via `@tcir_ret_jump` -> `tcir_ret_dispatch`
-    /// and normalize the returned word against `%entry_ret` so callers do not unwind.
-    fn leave_checked_ret(&mut self, regs: &Regs, pc: &str, flags: &str) {
+    /// When `self.intra_ret` holds (`ESP` is statically bounded at `<= entry_esp` via `Esp(d)` or
+    /// `Range(lo, hi)`, so not a stack switch, not an unknown stdcall stack, and not a normal
+    /// `ret` epilogue), a mismatch with `pc != 0` and `entry_esp - esp <= 1 MiB` is an intra-frame
+    /// `push target; ...; ret` while `[entry_esp]` is still live on the stack: dispatch `pc` via
+    /// `@tcir_ret_jump` -> `tcir_ret_dispatch` and normalize the returned word against `%entry_ret`
+    /// so callers do not unwind.
+    fn leave_checked_ret(&mut self, regs: &Regs, pc: &str, flags: &str, store_wild_flags: bool) {
         const INTRA_FRAME_LIMIT: u32 = 0x10_0000;
         let live = self.ret_live();
         if self.intra_ret && !self.r.split && !self.is_separate_mid() {
@@ -815,6 +820,9 @@ impl Lx<'_> {
             };
             self.leave_normalized_state_fp(&res.regs, &res.st, &res.mem, &w, "%entry_ret", &rfp);
             self.label(out_bb);
+            if store_wild_flags {
+                self.store_state(S_FLAGS, flags);
+            }
             let _ = writeln!(
                 self.body,
                 "  %{tag}z = zext i32 {pc} to i64
@@ -838,7 +846,7 @@ impl Lx<'_> {
             self.body += &text;
             return;
         }
-        if live != crate::facts::ALL && !(self.mid && !self.row().mid_apart) {
+        if (live != crate::facts::ALL || store_wild_flags) && !(self.mid && !self.row().mid_apart) {
             let (ok_bb, wild_bb) = (self.fresh("retnorm"), self.fresh("retwild"));
             let tag = self.fresh("out");
             let fp = self.load_ret_fp(&tag);
@@ -853,6 +861,9 @@ impl Lx<'_> {
                 .ret_normal(&format!("{tag}n"), &call_args(&masked, "0"), &fp);
             self.body += &text;
             self.label(wild_bb);
+            if store_wild_flags {
+                self.store_state(S_FLAGS, flags);
+            }
             let _ = writeln!(
                 self.body,
                 "  %{tag}z = zext i32 {pc} to i64
@@ -869,6 +880,28 @@ impl Lx<'_> {
             );
             self.body += &text;
             return;
+        }
+        if store_wild_flags {
+            // H366 scope cut: store live flags ONLY on the mismatch path (never on normal return),
+            // including wasm shared middle bodies (`self.mid && !self.row().mid_apart`).
+            let (fw_bb, fd_bb) = (self.fresh("retfl"), self.fresh("retfl_done"));
+            let ft = self.fresh("fl");
+            let _ = writeln!(self.body, "  %{ft}ok = icmp eq i32 {pc}, %entry_ret");
+            if self.is_shared_mid() {
+                let _ = writeln!(
+                    self.body,
+                    "  %{ft}norm = and i1 %at_start, %{ft}ok\n  br i1 %{ft}norm, label %{fd_bb}, label %{fw_bb}, !prof !5"
+                );
+            } else {
+                let _ = writeln!(
+                    self.body,
+                    "  br i1 %{ft}ok, label %{fd_bb}, label %{fw_bb}, !prof !5"
+                );
+            }
+            self.label(fw_bb);
+            self.store_state(S_FLAGS, flags);
+            let _ = writeln!(self.body, "  br label %{fd_bb}");
+            self.label(fd_bb);
         }
         let tag = self.fresh("out");
         let fp = self.load_ret_fp(&tag);
@@ -1055,58 +1088,54 @@ impl Lx<'_> {
     }
 
     /// Guard a non-tail cross-form jump (`call_tail_as_ret`, middle-entry/split-chunk jump,
-    /// `enter_mid`): unwind with `EXIT_UNWIND` when cross-form nesting reaches the bound.
-    /// Depth-checked rows count against `DEPTH_OFF` / `@tcir_max_depth`; native unchecked rows
-    /// count ONLY these nested cross-form jumps in `JUMP_DEPTH_OFF` (separate from `ctx.depth`
-    /// and without checking `ATTN_OFF`, H51). Returns the SSA name of the saved counter to
-    /// restore via `end_bounded_call`.
+    /// `enter_mid`): unwind with `EXIT_UNWIND` when nesting reaches the bound.
+    /// Depth-checked rows (`wasm32`, `X86_64_CHECKED`) count against `DEPTH_OFF` /
+    /// `@tcir_max_depth` and restore on return. Native unchecked rows compare the current host
+    /// stack pointer (`@llvm.stacksave.p0`) directly against `HOST_STACK_FLOOR_OFF`
+    /// (`Context::host_stack_floor`, H387) with zero restore cost on return (and without checking
+    /// `ATTN_OFF` or `DEPTH_OFF`, H51).
     fn begin_bounded_call(&mut self, regs: &Regs, pc: &str) -> String {
-        const MAX_NESTED_JUMP_DEPTH: u32 = 64;
-        let off = if self.row().depth_checked {
-            DEPTH_OFF
-        } else {
-            JUMP_DEPTH_OFF
-        };
         let (stop, on) = (self.fresh("stop"), self.fresh("on"));
-        let dp = format!("%{stop}dp");
-        let d = format!("%{stop}d");
-        let _ = writeln!(
-            self.body,
-            "  {dp} = getelementptr i8, ptr %st, i64 {off}\n  {d} = load i32, ptr {dp}, align 4, !tbaa !9"
-        );
         if self.row().depth_checked {
+            let dp = format!("%{stop}dp");
+            let d = format!("%{stop}d");
+            let _ = writeln!(
+                self.body,
+                "  {dp} = getelementptr i8, ptr %st, i64 {DEPTH_OFF}\n  {d} = load i32, ptr {dp}, align 4, !tbaa !9"
+            );
             let limit = self.limit();
             let _ = writeln!(
                 self.body,
                 "  %{stop}c = icmp uge i32 {d}, {limit}\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
             );
-        } else {
+            self.label(stop);
+            self.leave(regs, EXIT_UNWIND, pc);
+            self.label(on);
+            let d1 = self.fresh("d1");
             let _ = writeln!(
                 self.body,
-                "  %{stop}c = icmp uge i32 {d}, {MAX_NESTED_JUMP_DEPTH}\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
+                "  %{d1} = add i32 {d}, 1\n  store i32 %{d1}, ptr {dp}, align 4, !tbaa !9"
             );
+            return d;
         }
+        let _ = writeln!(
+            self.body,
+            "  %{stop}spp = call ptr @llvm.stacksave.p0()\n  %{stop}sp = ptrtoint ptr %{stop}spp to i64\n  %{stop}fp = getelementptr i8, ptr %st, i64 {HOST_STACK_FLOOR_OFF}\n  %{stop}fl = load i64, ptr %{stop}fp, align 8, !tbaa !9\n  %{stop}c = icmp ult i64 %{stop}sp, %{stop}fl\n  br i1 %{stop}c, label %{stop}, label %{on}, !prof !19"
+        );
         self.label(stop);
         self.leave(regs, EXIT_UNWIND, pc);
         self.label(on);
-        let d1 = self.fresh("d1");
-        let _ = writeln!(
-            self.body,
-            "  %{d1} = add i32 {d}, 1\n  store i32 %{d1}, ptr {dp}, align 4, !tbaa !9"
-        );
-        d
+        String::new()
     }
 
     fn end_bounded_call(&mut self, res_st: &str, saved_depth: &str) {
-        let off = if self.row().depth_checked {
-            DEPTH_OFF
-        } else {
-            JUMP_DEPTH_OFF
-        };
+        if !self.row().depth_checked {
+            return;
+        }
         let tag = self.fresh("ed");
         let _ = writeln!(
             self.body,
-            "  %{tag}dp = getelementptr i8, ptr {res_st}, i64 {off}\n  store i32 {saved_depth}, ptr %{tag}dp, align 4, !tbaa !9"
+            "  %{tag}dp = getelementptr i8, ptr {res_st}, i64 {DEPTH_OFF}\n  store i32 {saved_depth}, ptr %{tag}dp, align 4, !tbaa !9"
         );
     }
 
@@ -1175,9 +1204,7 @@ impl Lx<'_> {
         // Split chunk or separate middle body: %esp isn't the function's entry ESP.
         if kind == EXIT_CHUNK || self.r.split || self.is_separate_mid() {
             self.hand_flags(flags, flags_need && self.flags_in(to));
-            if kind != EXIT_CHUNK
-                && let Some((_, name)) = self.primary_target(to)
-            {
+            if let Some((_, name)) = self.primary_target(to) {
                 return self.call_tail_as_ret(regs, &name, pc);
             }
             let Some(name) = to.and_then(|to| self.body_of(to)) else {
@@ -1289,6 +1316,20 @@ impl Lx<'_> {
         self.leave_normalized_state(&res_regs, &res_st, &res_mem, &w, "%entry_ret");
     }
 
+    /// Whether `EXIT_RET` `x` in a split chunk is a sibling-chunk transfer (encoded by `front.rs`
+    /// as a constant `EXIT_RET` when `with_siblings` was used, or `EXIT_CHUNK` when `with_chunks`
+    /// was used) rather than a real `ret` or intra-frame `push T; ret` (H431).
+    pub(super) fn is_sibling_ret(&self, x: &Exit) -> bool {
+        self.r.split
+            && matches!(self.r.blocks[self.bi].ops[x.pc as usize], Op::Const(t) if {
+                if self.r.chunks.is_empty() {
+                    self.primary_target(Some(t)).is_none()
+                } else {
+                    self.r.chunks.contains_key(&t)
+                }
+            })
+    }
+
     /// Op::Br or Op::BrIf out of the function.
     pub(super) fn exit_body(&mut self, x: &Exit) {
         let regs = self.regs(&x.state);
@@ -1299,12 +1340,15 @@ impl Lx<'_> {
         self.materialize_slots(exit_plan.spill, &format!("{tag}fs"));
         let to = self.constant(x.pc);
         match x.kind {
-            // The portable IR represents a transfer to a sibling as a
-            // constant RET. A real RET gets its pc from the guest stack.
-            EXIT_RET if self.r.split && to.is_some() => {
+            // The portable IR represents a transfer to a sibling as a constant RET, but only for
+            // sibling chunks (`is_sibling_ret`). A real `push T; ret` inside a split chunk folds
+            // `x.pc` to `Const(T)` too and must NOT be treated as a sibling `EXIT_CHUNK` tail-call
+            // into a non-split primary body `tr_T` (which returns 0, not `EXIT_RET | pc`).
+            EXIT_RET if self.is_sibling_ret(x) => {
                 self.jump(&regs, &flags, EXIT_CHUNK, &pc, to, x.flags != 0, None)
             }
             EXIT_RET => {
+                let store_wild_flags = !self.returns_flags && self.r.drop_ret_flags && x.flags != 0;
                 if self.returns_flags
                     && (x.flags != 0 || self.writes_direction || self.pointer_returns_flags)
                 {
@@ -1314,6 +1358,9 @@ impl Lx<'_> {
                     self.store_ret_flags_esp(&regs[ESP]);
                 }
                 if self.r.split || self.is_separate_mid() {
+                    if store_wild_flags {
+                        self.store_state(S_FLAGS, &flags);
+                    }
                     self.leave(&regs, EXIT_RET, &pc);
                 } else if self.returns_normal() {
                     let has_mid =
@@ -1337,7 +1384,7 @@ impl Lx<'_> {
                         self.leave_normal(&regs);
                     }
                 } else {
-                    self.leave_checked_ret(&regs, &pc, &flags);
+                    self.leave_checked_ret(&regs, &pc, &flags, store_wild_flags);
                 }
             }
             EXIT_JUMP | EXIT_NEXT | EXIT_CHUNK => {
@@ -2620,7 +2667,7 @@ pub(super) fn emit_bodies(
             );
         if promote {
             let plan = (vec_mask(r) & TC_X87 == 0)
-                .then(|| primary_entry(r, &[], links.addresses))
+                .then(|| primary_entry(r, &[], links.addresses, &|t| links.ret_pop(t)))
                 .flatten();
             let mode = plan.map_or(EntryMode::Normal, EntryMode::Primary);
             let mut first = String::new();
@@ -2670,7 +2717,7 @@ pub(super) fn emit_bodies(
         return;
     }
     let plan = (vec_mask(r) & TC_X87 == 0)
-        .then(|| primary_entry(r, &[], links.addresses))
+        .then(|| primary_entry(r, &[], links.addresses, &|t| links.ret_pop(t)))
         .flatten();
     let mode = || plan.map_or(EntryMode::Normal, EntryMode::Primary);
     let tc = Some(resolve);
@@ -4778,12 +4825,141 @@ pub fn prove_stack_switch<'a>(
     switched
 }
 
+/// Fast single-region stack cleanup (`ret n` bytes past the return address) for a non-split,
+/// non-hooked call-free region whose reachable `EXIT_RET`s all agree on an exact `ESP = entry + d`
+/// with `d >= 4`, with no unknown jumps/traps/gaps/guards. Fallback for `intra_frame_ret_blocks_with`
+/// when module-wide `BodyFacts::ret_pop` is not populated (H281).
+pub fn direct_ret_pop(r: &Region) -> Option<i32> {
+    if r.split || r.hooked || r.blocks.is_empty() {
+        return None;
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Esp {
+        Exact(i32),
+        Unknown,
+    }
+    let n = r.blocks.len();
+    let mut states: Vec<Option<[Esp; 8]>> = vec![None; n];
+    let s = start(r) as usize;
+    let mut entry = [Esp::Unknown; 8];
+    entry[ESP] = Esp::Exact(0);
+    states[s] = Some(entry);
+    let mut todo = vec![s];
+    let mut pop: Option<i32> = None;
+    while let Some(bi) = todo.pop() {
+        let Some(st) = states[bi] else { continue };
+        let ops = &r.blocks[bi].ops;
+        let mut vals = vec![Esp::Unknown; ops.len()];
+        let mut consts: Vec<Option<u32>> = vec![None; ops.len()];
+        for (vi, op) in ops.iter().enumerate() {
+            let v = match *op {
+                Op::Param(k) if (k as usize) < 8 => st[k as usize],
+                Op::Const(c) => {
+                    consts[vi] = Some(c);
+                    Esp::Unknown
+                }
+                Op::Bin(Bin::Add, a, b) => match (
+                    vals[a as usize],
+                    consts[b as usize],
+                    vals[b as usize],
+                    consts[a as usize],
+                ) {
+                    (Esp::Exact(d), Some(c), _, _) | (_, _, Esp::Exact(d), Some(c)) => {
+                        Esp::Exact(d.wrapping_add(c as i32))
+                    }
+                    _ => Esp::Unknown,
+                },
+                Op::Bin(Bin::Sub, a, b) => match (vals[a as usize], consts[b as usize]) {
+                    (Esp::Exact(d), Some(c)) => Esp::Exact(d.wrapping_sub(c as i32)),
+                    _ => Esp::Unknown,
+                },
+                Op::Select(_, a, b) => {
+                    let is_gpr_reload = |v: V| matches!(ops[v as usize], Op::LoadState(off) if off < 32 && off % 4 == 0);
+                    if is_gpr_reload(a) {
+                        vals[b as usize]
+                    } else if is_gpr_reload(b) {
+                        vals[a as usize]
+                    } else if vals[a as usize] == vals[b as usize] {
+                        vals[a as usize]
+                    } else {
+                        Esp::Unknown
+                    }
+                }
+                Op::Call(_) => return None,
+                Op::Br(ref t) | Op::BrIf(_, ref t) => {
+                    match t {
+                        Target::Block(e) => {
+                            let next = std::array::from_fn(|k| vals[e.args[k] as usize]);
+                            let to = e.to as usize;
+                            match &mut states[to] {
+                                None => {
+                                    states[to] = Some(next);
+                                    todo.push(to);
+                                }
+                                Some(old) => {
+                                    let joined = std::array::from_fn(|k| {
+                                        if old[k] == next[k] {
+                                            old[k]
+                                        } else {
+                                            Esp::Unknown
+                                        }
+                                    });
+                                    if joined != *old {
+                                        *old = joined;
+                                        todo.push(to);
+                                    }
+                                }
+                            }
+                        }
+                        Target::Out(x) if x.kind == EXIT_RET => {
+                            let Esp::Exact(d) = vals[x.state[ESP] as usize] else {
+                                return None;
+                            };
+                            if d < 4 {
+                                return None;
+                            }
+                            let p = d - 4;
+                            if pop.is_some_and(|prev| prev != p) {
+                                return None;
+                            }
+                            pop = Some(p);
+                        }
+                        Target::Out(x) if matches!(x.kind, EXIT_UNWIND | EXIT_ENTRY) => {}
+                        Target::Out(_) => return None,
+                    }
+                    Esp::Unknown
+                }
+                _ => Esp::Unknown,
+            };
+            vals[vi] = v;
+        }
+    }
+    pop
+}
+
 /// Per-block check for non-split regions: whether a block has an `EXIT_RET` whose final `ESP` is
 /// statically bounded at `<= entry_esp` (`Esp(d)` with `d <= 0` or `Range(lo, hi)` with `lo <= 0`),
 /// indicating an intra-frame `push target; ...; ret` while `[entry_esp]` is still live on the stack.
 /// Excludes normal epilogues (`ESP > entry_esp`), coroutine stack switches (`Foreign`), unknown
 /// stdcall post-call stacks (`AtLeast`), and dynamic stack allocations (`Stack`).
-pub(super) fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
+pub fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
+    intra_frame_ret_blocks_with(r, &|_| None)
+}
+
+/// `intra_frame_ret_blocks`, using `callee_pop(target)` (bytes popped past the return address by a
+/// known direct callee, H281) to preserve exact `ESP` across direct calls instead of degrading to
+/// `AtLeast`.
+///
+/// Scope note (H323, H366): intentionally skips flat DOS (`by_pc` / facts absent), pointer and
+/// import calls (unknown cleanup), and dynamic frames for the inline `@tcir_ret_jump` /
+/// `@tcir_ret_dispatch` fast path; control flow falls back to the runtime dispatcher. For flags,
+/// `front.rs` keeps flags live where ESP is known or tracked after a call (`AfterCall`) and the
+/// return slot was written or pushed below entry, spilling `S_FLAGS` on the cold mismatch path in
+/// `leave_checked_ret` / portable `exit` (unknown-ESP `ret`s drop flags and are counted/warned).
+pub fn intra_frame_ret_blocks_with(
+    r: &Region,
+    callee_pop: &dyn Fn(u32) -> Option<i32>,
+) -> Vec<bool> {
     let n = r.blocks.len();
     let mut out = vec![false; n];
     if r.split
@@ -4939,15 +5115,28 @@ pub(super) fn intra_frame_ret_blocks(r: &Region) -> Vec<bool> {
                     if let Some(to) = c.cont {
                         let mut next = [Av::Foreign; 8];
                         // `c.exit.state[ESP]` is pre-call ESP (before `call` pushes the return
-                        // address); a normal `ret`/`ret k` pops `4 + k`, so post-call ESP is
-                        // `>= pre_call_esp` with an unknown upper bound (stdcall/cdecl).
-                        next[ESP] = match vals[c.exit.state[ESP] as usize] {
-                            Av::Esp(d) | Av::Range(d, _) | Av::AtLeast(d) => Av::AtLeast(d),
-                            Av::Ebp(_) | Av::Stack => Av::Stack,
-                            Av::Foreign => Av::Foreign,
+                        // address); when the callee's stack cleanup (`ret n`) is statically known
+                        // (H281), keep exact `Esp(d + n)` / `Range(lo + n, hi + n)`. Otherwise
+                        // fall back to `AtLeast(d)` so unknown stdcall callees never cause false
+                        // positives (H275).
+                        let pop = c
+                            .stack_adj
+                            .map(|n| n as i32)
+                            .or_else(|| consts[c.exit.pc as usize].and_then(callee_pop));
+                        next[ESP] = match (vals[c.exit.state[ESP] as usize], pop) {
+                            (Av::Esp(d), Some(p)) => Av::Esp(d.wrapping_add(p)),
+                            (Av::Range(lo, hi), Some(p)) => {
+                                Av::Range(lo.saturating_add(p), hi.saturating_add(p))
+                            }
+                            (Av::Esp(d) | Av::Range(d, _) | Av::AtLeast(d), _) => Av::AtLeast(d),
+                            (Av::Ebp(_) | Av::Stack, _) => Av::Stack,
+                            (Av::Foreign, _) => Av::Foreign,
                         };
-                        // ABI callee-saved frame pointer.
-                        next[7] = vals[c.exit.state[7] as usize];
+                        // H277: preserve all x86-32 ABI callee-saved GPRs:
+                        // ebx (3), esi (4), edi (5), ebp (7).
+                        for k in [3, 4, 5, 7] {
+                            next[k] = vals[c.exit.state[k] as usize];
+                        }
                         let to = to as usize;
                         match &mut states[to] {
                             None => {

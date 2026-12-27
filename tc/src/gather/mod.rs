@@ -59,10 +59,9 @@ pub struct Gather {
 
 impl Gather {
     /// Returns the blocks, the report, the jump tables' targets, the jump-table dispatches whose
-    /// target list is incomplete (trimmed against a suspected neighbour), their trimmed valid-code
-    /// targets (H215), the addresses that must be function entries (see
-    /// Traverse::promote_immediates), the indirect calls/jumps constflow resolved, and the blocks
-    /// whose address is taken (taken.rs).
+    /// target list is incomplete (trimmed against a suspected neighbour), the addresses that must
+    /// be function entries (see Traverse::promote_immediates), the indirect calls/jumps constflow
+    /// resolved, and the blocks whose address is taken (taken.rs).
     #[allow(clippy::type_complexity)]
     pub fn run(
         self,
@@ -72,7 +71,6 @@ impl Gather {
         Report,
         HashMap<u32, Vec<u32>>,
         HashSet<u32>,
-        HashMap<u32, Vec<u32>>,
         Vec<u32>,
         HashMap<u32, u32>,
         Vec<u32>,
@@ -119,23 +117,12 @@ impl Gather {
             .collect();
         let mut jump_targets = HashMap::new();
         let mut incomplete_jumps = HashSet::new();
-        let mut trimmed_jump_targets: HashMap<u32, Vec<u32>> = HashMap::new();
         for (&jmp, &table) in &traverse.jump_table_of {
             let raw = if let Some(&bj) = traverse.bounded_table_len.get(&jmp) {
                 Some(traverse.bounded_targets_for(table, bj))
             } else {
-                if let Some(dropped) = traverse.trimmed_tables.get(&table) {
+                if traverse.trimmed_tables.contains(&table) {
                     incomplete_jumps.insert(jmp);
-                    let mut dt: Vec<u32> = dropped
-                        .iter()
-                        .copied()
-                        .filter(|a| traverse.blocks.contains_key(a))
-                        .collect();
-                    dt.sort();
-                    dt.dedup();
-                    if !dt.is_empty() {
-                        trimmed_jump_targets.insert(jmp, dt);
-                    }
                 }
                 traverse.table_targets.get(&table).cloned()
             };
@@ -165,7 +152,6 @@ impl Gather {
             report,
             jump_targets,
             incomplete_jumps,
-            trimmed_jump_targets,
             entries,
             resolved,
             taken,
@@ -289,9 +275,9 @@ struct Traverse<'a> {
     /// Per-jump proven unsigned bound (same-block, verified cross-block, or 64-bit, H103/H192).
     bounded_table_len: HashMap<u32, jump_table::BoundedJump>,
     /// Unbounded tables whose inline target list had entries dropped against a suspected
-    /// neighbour -> the dropped targets (any unbounded jump using one of these is marked in
-    /// `incomplete_jumps` and keeps its trimmed valid-code targets in `kept.rs`, H215).
-    trimmed_tables: HashMap<u32, Vec<u32>>,
+    /// neighbour (any unbounded jump using one of these is marked in `incomplete_jumps`, and any
+    /// trimmed target reached at run time exits to the runtime dispatcher / interpreter).
+    trimmed_tables: HashSet<u32>,
     /// 32-bit code: register facts carried along incoming branches (`scaled` multiples of 2/4
     /// and index bounds from `and` or `cmp` + branch).
     edge_states32: HashMap<u32, block::EdgeState32>,
@@ -340,7 +326,7 @@ impl<'a> Traverse<'a> {
             used_tables: Default::default(),
             cross_block_bounds: HashMap::new(),
             bounded_table_len: HashMap::new(),
-            trimmed_tables: HashMap::new(),
+            trimmed_tables: HashSet::new(),
             edge_states32: Default::default(),
             edge_states: Default::default(),
             imm_pointers: Vec::new(),

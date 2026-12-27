@@ -139,7 +139,7 @@ mod tests {
         assert!(
             sites
                 .iter()
-                .all(|n| ["site", "entry", "dropped"].contains(n))
+                .all(|n| ["site", "entry", "dropped", "refused"].contains(n))
         );
         assert!(r.lines().take(6).all(|l| {
             l.split(' ')

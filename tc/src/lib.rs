@@ -309,12 +309,9 @@ pub struct State {
     /// Switch dispatch: jmp instruction address -> the blocks its jump table targets.
     pub jump_targets: HashMap<u32, Vec<u32>>,
     /// Jump-table dispatches in `jump_targets` whose target list is incomplete (trimmed against
-    /// a suspected neighbour): their fallback exit to the dispatcher is reachable (H181/H182).
+    /// a suspected neighbour): their fallback exit to the runtime dispatcher (and interpreter if
+    /// the target is not a kept entry) is reachable (H181/H182, H251).
     pub incomplete_jumps: HashSet<u32>,
-    /// Trimmed valid-code targets per incomplete jump-table dispatch (H215): kept enterable so
-    /// real cases split off by `trim_adjacent_tables` dispatch to compiled code instead of the
-    /// interpreter.
-    pub trimmed_jump_targets: HashMap<u32, Vec<u32>>,
     /// tc --layout: the program this module is part of, and which module it is.
     pub layout: Option<(layout::Layout, usize)>,
     /// Blocks that must start functions, though code also falls or jumps into them (discovery's
@@ -385,7 +382,6 @@ impl Default for State {
             report: Default::default(),
             jump_targets: Default::default(),
             incomplete_jumps: Default::default(),
-            trimmed_jump_targets: Default::default(),
             layout: None,
             entries: Default::default(),
             ir_steps: None,
@@ -711,16 +707,8 @@ impl State {
     }
 
     pub fn gather(&mut self, gather: Gather) {
-        let (
-            blocks,
-            report,
-            jump_targets,
-            incomplete_jumps,
-            trimmed_jump_targets,
-            entries,
-            resolved,
-            taken,
-        ) = gather.run(self);
+        let (blocks, report, jump_targets, incomplete_jumps, entries, resolved, taken) =
+            gather.run(self);
         self.entries = entries;
         self.taken = taken;
         self.resolved_indirect = resolved;
@@ -728,7 +716,6 @@ impl State {
         self.report = report;
         self.jump_targets = jump_targets;
         self.incomplete_jumps = incomplete_jumps;
-        self.trimmed_jump_targets = trimmed_jump_targets;
     }
 
     /// tc --report-indirect: write `<out>/indirect.txt`, the indirect calls and jumps whose

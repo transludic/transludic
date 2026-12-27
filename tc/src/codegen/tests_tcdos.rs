@@ -11,7 +11,6 @@ fn partition(funcs: &[(u32, &[u32])]) -> Partition {
     Partition {
         jump_targets: HashMap::new(),
         incomplete_jumps: Default::default(),
-        trimmed_jump_targets: Default::default(),
         funcs: funcs
             .iter()
             .map(|&(entry, b)| Func {
@@ -164,4 +163,55 @@ fn flat_dos_ret_after_unknown_jump_and_taken_block() {
     let cfg = super::dataflow::Cfg::new(&part.funcs[2], &blocks, &part.jump_targets);
     let live = live_in_calls(&cfg, &mode).0;
     assert!(cf_live(&live, 0x3010), "{live:x?}");
+}
+
+#[test]
+fn h259_incomplete_jump_table_keeps_returned_flags_live() {
+    // H259: caller (0x1000) calls F (0x2000) and tests CF (`jc`). F has an incomplete jump
+    // table (`jmp [eax*4 + 0x4000]` at 0x2000, known target 0x2010 inside F) whose trimmed case
+    // can reach H (0x3000 -> 0x3010, returning carry). `flag_modes` must use `Cfg::for_part` so
+    // `ends_unknown` sees `incomplete_jumps` and keeps CF live at H's return (0x3010), whereas a
+    // complete jump table with the same known targets leaves H's CF dead.
+    let blocks = blocks32(&[
+        (0x1000, &[0xe8, 0xfb, 0x0f, 0x00, 0x00]), // call 0x2000
+        (0x1005, &[0x72, 0x09]),                   // jc 0x1010
+        (0x1007, &[0x31, 0xc0, 0xc3]),             // xor eax, eax; ret
+        (0x1010, &[0xc3]),                         // ret
+        (0x2000, &[0xff, 0x24, 0x85, 0x00, 0x40, 0x00, 0x00]), // jmp [eax*4 + 0x4000]
+        (0x2010, &[0x5b, 0xc3]),                   // pop ebx; ret
+        (0x3000, &[0xf9, 0xeb, 0x0d]),             // stc; jmp 0x3010
+        (0x3010, &[0x5b, 0xc3]),                   // pop ebx; ret
+    ]);
+    let mut part = partition(&[
+        (0x1000, &[0x1000, 0x1005, 0x1007, 0x1010]),
+        (0x2000, &[0x2000, 0x2010]),
+        (0x3000, &[0x3000, 0x3010]),
+    ]);
+    part.jump_targets.insert(0x2000, vec![0x2010]);
+    let taken: std::collections::HashSet<u32> = [0x3000].into_iter().collect();
+
+    // Negative control: complete jump table (not in `incomplete_jumps`) does not mark H.
+    let complete_mode = flag_modes(&part, &blocks, &taken);
+    let h_cfg_complete = super::dataflow::Cfg::for_part(&part.funcs[2], &blocks, &part);
+    let h_live_complete = live_in_calls(&h_cfg_complete, &complete_mode).0;
+    assert!(
+        !cf_live(&h_live_complete, 0x3010),
+        "complete jump table must not mark unrelated H: {h_live_complete:x?}"
+    );
+
+    // Incomplete jump table: trimmed case may reach H, so H must preserve CF at its return.
+    part.incomplete_jumps.insert(0x2000);
+    let incomplete_mode = flag_modes(&part, &blocks, &taken);
+    let h_cfg = super::dataflow::Cfg::for_part(&part.funcs[2], &blocks, &part);
+    let h_live = live_in_calls(&h_cfg, &incomplete_mode).0;
+    assert!(
+        cf_live(&h_live, 0x3010),
+        "H259: incomplete jump table in F must keep CF live at H's return: {h_live:x?}"
+    );
+    let f_cfg = super::dataflow::Cfg::for_part(&part.funcs[1], &blocks, &part);
+    let f_live = live_in_calls(&f_cfg, &incomplete_mode).0;
+    assert!(
+        cf_live(&f_live, 0x2010),
+        "H259: F's own return must keep CF live too: {f_live:x?}"
+    );
 }

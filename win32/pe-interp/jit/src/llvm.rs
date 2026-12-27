@@ -25,8 +25,8 @@ use crate::ir::*;
 #[path = "llvm_indirect.rs"]
 mod indirect;
 pub use body::{
-    BodyFacts, compute_cycle_cuts, prove_closed_callees, prove_normal_returns, prove_setjmp,
-    prove_stack_switch, prove_unread_ret_addr,
+    BodyFacts, compute_cycle_cuts, intra_frame_ret_blocks_with, prove_closed_callees,
+    prove_normal_returns, prove_setjmp, prove_stack_switch, prove_unread_ret_addr,
 };
 pub use indirect::{Callbacks, Indirect};
 
@@ -375,6 +375,9 @@ struct Links<'a> {
     /// Emit `tm_X` with `internal` linkage (paired with `wasm_mid_dispatch`).
     internal_mid: bool,
     facts: Option<&'a BodyFacts>,
+    /// Cached known stack-pop amounts for direct callees (H322), shared by both portable and
+    /// register-form lowering.
+    ret_pops: Option<&'a std::collections::BTreeMap<u32, i32>>,
     addresses: Addresses,
     /// Provably immutable PE read-only section ranges (`Indirect::ro_ranges`).
     ro_ranges: &'a [std::ops::Range<u32>],
@@ -394,6 +397,14 @@ struct Links<'a> {
     chunk_tail: bool,
     /// Module coverage byte array symbol name (`tcir_cov_<hash>`) when `TC_COVERAGE` is active.
     cov_sym: Option<&'a str>,
+}
+
+impl Links<'_> {
+    pub(super) fn ret_pop(&self, t: u32) -> Option<i32> {
+        self.facts
+            .and_then(|f| f.ret_pop.get(&t).copied())
+            .or_else(|| self.ret_pops.and_then(|m| m.get(&t).copied()))
+    }
 }
 
 /// A word of the runtime that compiled code reads and another thread may write. Nothing else is
@@ -554,6 +565,7 @@ struct Lx<'a> {
     /// Shared cold materialization blocks for promoted local frame slots.
     leave_spills: &'a mut body::SpillGroups,
     facts: Option<&'a BodyFacts>,
+    ret_pops: Option<&'a std::collections::BTreeMap<u32, i32>>,
     fallback_facts: &'a body::FallbackFacts,
     narrow: Option<&'a entries::Narrow<'a>>,
     guarded_return: bool,
@@ -635,6 +647,12 @@ fn indefinite_use(ops: &[Op], index: usize, x: V) -> Option<usize> {
 }
 
 impl Lx<'_> {
+    pub(super) fn ret_pop(&self, t: u32) -> Option<i32> {
+        self.facts
+            .and_then(|f| f.ret_pop.get(&t).copied())
+            .or_else(|| self.ret_pops.and_then(|m| m.get(&t).copied()))
+    }
+
     /// `shared_load` for this module's target.
     pub(super) fn shared_load(&self, word: Shared) -> &'static str {
         shared_load(word, self.wasm)
@@ -1930,10 +1948,25 @@ impl Lx<'_> {
             && self.intra_ret
             && !self.r.split;
         let mut intra_needs_flags = false;
+        let wild_ret_flags_portable = self.tc.is_some()
+            && self.values.is_none()
+            && x.kind == EXIT_RET
+            && !self.returns_flags
+            && self.r.drop_ret_flags
+            && !self.writes_direction
+            && !self.pointer_returns_flags
+            && x.flags != 0
+            && !intra_ret_portable
+            && !self.r.split;
         if (x.flags == 0
             && !self.writes_direction
             && !(x.kind == EXIT_RET && self.pointer_returns_flags))
-            || (x.kind == EXIT_RET && !self.returns_flags)
+            || (x.kind == EXIT_RET
+                && !self.returns_flags
+                && (!self.r.drop_ret_flags
+                    || x.flags == 0
+                    || intra_ret_portable
+                    || wild_ret_flags_portable))
         {
             self.commit_masked(&x.state, !(1 << P_FLAGS));
             intra_needs_flags = true;
@@ -1997,7 +2030,7 @@ impl Lx<'_> {
         if x.kind == EXIT_RET
             && self.pointer_returns_flags
             && self.values.is_none()
-            && !(self.r.split && matches!(self.r.blocks[self.bi].ops[x.pc as usize], Op::Const(_)))
+            && !self.is_sibling_ret(x)
         {
             let esp = self.val(x.state[P_ESP as usize]);
             self.store_ret_flags_esp(&esp);
@@ -2028,9 +2061,12 @@ impl Lx<'_> {
                 let esp = self.val(x.state[P_ESP as usize]);
                 let tag = self.fresh("ret_intra");
                 let (jump_lbl, ret_lbl) = (self.fresh("retjump"), self.fresh("retok"));
+                // H284: also compare `pc != %entry_ret` so helpers like `_chkstk` / `alloca`
+                // (`sub esp, N; mov eax, [esp+N]; mov [esp], eax; ret`) return normally instead
+                // of dispatching the caller's continuation nested inside the helper.
                 let _ = writeln!(
                     self.body,
-                    "  %{tag}st = icmp eq i32 %pc_in, {}\n  %{tag}df = sub i32 %e6, {esp}\n  %{tag}lo = icmp ule i32 %{tag}df, 1048576\n  %{tag}nz = icmp ne i32 {pc}, 0\n  %{tag}a = and i1 %{tag}st, %{tag}lo\n  %{tag}ok = and i1 %{tag}a, %{tag}nz\n  br i1 %{tag}ok, label %{jump_lbl}, label %{ret_lbl}, !prof !{{!\"branch_weights\", i32 1, i32 2000}}",
+                    "  %{tag}st = icmp eq i32 %pc_in, {}\n  %{tag}df = sub i32 %e6, {esp}\n  %{tag}lo = icmp ule i32 %{tag}df, 1048576\n  %{tag}ne = icmp ne i32 {pc}, %entry_ret\n  %{tag}nz = icmp ne i32 {pc}, 0\n  %{tag}a = and i1 %{tag}st, %{tag}lo\n  %{tag}c = and i1 %{tag}ne, %{tag}nz\n  %{tag}ok = and i1 %{tag}a, %{tag}c\n  br i1 %{tag}ok, label %{jump_lbl}, label %{ret_lbl}, !prof !{{!\"branch_weights\", i32 1, i32 2000}}",
                     self.r.pc as i32
                 );
                 self.label(jump_lbl);
@@ -2038,14 +2074,37 @@ impl Lx<'_> {
                     let f = self.val(flags);
                     self.store_state(S_FLAGS, &f);
                 }
+                let private = self.private_regs;
+                if private {
+                    self.dispatch_state(false);
+                }
                 let _ = writeln!(
                     self.body,
-                    "  %{tag}w = call i64 @tcir_ret_dispatch(ptr %st, i32 {pc})\n  %{tag}k = lshr i64 %{tag}w, 32\n  %{tag}j = icmp eq i64 %{tag}k, {EXIT_JUMP}\n  %{tag}b = and i64 %{tag}w, 4294967295\n  %{tag}up = or i64 %{tag}b, {}\n  %{tag}r = select i1 %{tag}j, i64 %{tag}up, i64 %{tag}w\n  ret i64 %{tag}r",
+                    "  %{tag}w = call i64 @tcir_ret_dispatch(ptr %st, i32 {pc})\n  %{tag}k = lshr i64 %{tag}w, 32\n  %{tag}j = icmp eq i64 %{tag}k, {EXIT_JUMP}\n  %{tag}b = and i64 %{tag}w, 4294967295\n  %{tag}up = or i64 %{tag}b, {}\n  %{tag}r = select i1 %{tag}j, i64 %{tag}up, i64 %{tag}w",
                     u64::from(EXIT_UNWIND) << 32
                 );
+                if private {
+                    self.dispatch_state(true);
+                }
+                let _ = writeln!(self.body, "  ret i64 %{tag}r");
                 self.label(ret_lbl);
                 self.ret_tc(x.kind, &pc);
             } else {
+                if wild_ret_flags_portable {
+                    // H366 scope cut: in portable form too, store live flags ONLY when the popped
+                    // return address differs from `%entry_ret`, never on normal return.
+                    let ft = self.fresh("retfl");
+                    let (fw_bb, fd_bb) = (self.fresh("retfl_store"), self.fresh("retfl_done"));
+                    let f = self.val(flags);
+                    let _ = writeln!(
+                        self.body,
+                        "  %{ft}ne = icmp ne i32 {pc}, %entry_ret\n  br i1 %{ft}ne, label %{fw_bb}, label %{fd_bb}, !prof !{{!\"branch_weights\", i32 1, i32 2000}}"
+                    );
+                    self.label(fw_bb);
+                    self.store_state(S_FLAGS, &f);
+                    let _ = writeln!(self.body, "  br label %{fd_bb}");
+                    self.label(fd_bb);
+                }
                 self.ret_tc(x.kind, &pc);
             }
             return;
@@ -3828,8 +3887,9 @@ impl Lx<'_> {
         // Neither kind of guarded helper may inline another helper:
         // mutual calls would introduce a cycle of alwaysinline bodies.
         let guarded = self.callback_body
-            || self.leaves.iter().any(|r| r.pc == self.r.pc) && leaf::guarded_body(self.r, true);
-        let nested = guarded && leaf::guarded(self.r);
+            || self.leaves.iter().any(|r| r.pc == self.r.pc)
+                && leaf::guarded_body(self.r, true, &|t| self.ret_pop(t));
+        let nested = guarded && leaf::guarded(self.r, &|t| self.ret_pop(t));
         let inline = target
             .filter(|_| !guarded && self.tail.is_none())
             .and_then(|pc| self.leaves.iter().copied().find(|r| r.pc == pc));
@@ -3871,7 +3931,7 @@ impl Lx<'_> {
         // state has `vmask` 0 in any function.
         let conditional = vec_mask(self.r) == 0
             && c.cont.is_some()
-            && inline.is_some_and(|r| leaf::guarded_regs(r, self.leaves));
+            && inline.is_some_and(|r| leaf::guarded_regs(r, self.leaves, &|t| self.ret_pop(t)));
         let forward = (self.can_forward && (integer || conditional)) || callback;
         if forward {
             self.private_regs = true;
@@ -3929,7 +3989,14 @@ impl Lx<'_> {
                 self.invalidate_indirect();
             }
             let expected = self.dead_return(c, leaf.pc);
-            self.call_primary(me, leaf.pc, c, returns || leaf::guarded(leaf), expected, 0);
+            self.call_primary(
+                me,
+                leaf.pc,
+                c,
+                returns || leaf::guarded(leaf, &|t| self.ret_pop(t)),
+                expected,
+                0,
+            );
         } else if let Some(r) = primary {
             self.invalidate_indirect();
             let expected = self.dead_return(c, r.pc);
@@ -5365,6 +5432,10 @@ pub fn module_tc_registers_frames(
     addresses: Addresses,
 ) -> String {
     let by_pc = regions.iter().map(|&r| (r.pc, r)).collect();
+    let ret_pops: std::collections::BTreeMap<u32, i32> = regions
+        .iter()
+        .filter_map(|&r| Some((r.pc, body::direct_ret_pop(r)?)))
+        .collect();
     check::module(module_tc_inner(
         regions,
         resolve,
@@ -5377,6 +5448,7 @@ pub fn module_tc_registers_frames(
             reads_flags,
             predicted,
             frames,
+            ret_pops: Some(&ret_pops),
             addresses,
             wasm: row.arch == "wasm32",
             ..Links::default()
@@ -5422,7 +5494,10 @@ fn module_tc_linked_opt(
     // A flat DOS callee reads and returns the flags and is entered by its address: no private
     // leaves, and no narrower protocol.
     let by_pc = Some(by_pc).filter(|_| !(r.dos || r.real));
-    let mut regions = by_pc.map_or_else(Vec::new, |by_pc| leaf::select(r, by_pc, resolve));
+    let callee_pop = |t| plan.bodies.ret_pop.get(&t).copied();
+    let mut regions = by_pc.map_or_else(Vec::new, |by_pc| {
+        leaf::select(r, by_pc, resolve, &callee_pop)
+    });
     let sites = plan.sites.get(&r.pc);
     if let Some(sites) = sites {
         for &body in sites.values().flatten() {
@@ -5456,13 +5531,14 @@ fn module_tc_linked_opt(
         }
     }
     let reusable = sites
-        .map(|s| indirect::reusable(r, s, &regions[1..]))
+        .map(|s| indirect::reusable(r, s, &regions[1..], &callee_pop))
         .unwrap_or_default();
     let links = Links {
         narrow: None,
         depths: plan.depths,
         reusable: &reusable,
         caller: (!counted).then_some(r),
+        ret_pops: Some(&plan.bodies.ret_pop),
 
         sites,
         profiled: (!plan.profiled.is_empty()).then_some(&plan.profiled),
@@ -5825,9 +5901,10 @@ fn module_tc_inner(
         // A flat DOS function has its one general entry.
         let primary = (vec_mask(r) & TC_X87 == 0 && !(r.dos || r.real))
             .then(|| {
-                primary_entry(r, leaves, links.addresses).or_else(|| {
+                let callee_pop = |t| links.ret_pop(t);
+                primary_entry(r, leaves, links.addresses, &callee_pop).or_else(|| {
                     let sites = sites.filter(|_| r.pc == regions[0].pc)?;
-                    indirect::callback_entry(r, sites, leaves)
+                    indirect::callback_entry(r, sites, leaves, &callee_pop)
                 })
             })
             .flatten();
@@ -6005,6 +6082,9 @@ fn module_tc_inner(
     }
     if s.contains("@llvm.experimental.noalias.scope.decl") {
         s += "declare void @llvm.experimental.noalias.scope.decl(metadata)\n";
+    }
+    if s.contains("@llvm.stacksave.p0(") {
+        s += "declare ptr @llvm.stacksave.p0()\n";
     }
     if s.contains("@tcir_parallel") {
         s += "@tcir_parallel = external hidden global i8\n";
@@ -6317,7 +6397,12 @@ fn byte_index_loop(r: &Region) -> Option<usize> {
 /// header, hiding constant trip counts and pointer relationships. Keep a
 /// single-entry version for selected loops and direct recursion. Bound
 /// cloning to short functions, leaving large dispatchers alone.
-fn primary_entry(r: &Region, leaves: &[&Region], addresses: Addresses) -> Option<usize> {
+fn primary_entry(
+    r: &Region,
+    leaves: &[&Region],
+    addresses: Addresses,
+    callee_pop: &dyn Fn(u32) -> Option<i32>,
+) -> Option<usize> {
     if r.hooked || r.entries.len() < 2 || r.blocks.len() > 32 {
         return None;
     }
@@ -6350,7 +6435,7 @@ fn primary_entry(r: &Region, leaves: &[&Region], addresses: Addresses) -> Option
         && mask == 0
         && ops <= recursion_limit
         && !addresses.is_folded()
-        && recurrence::self_loop(r, entry, leaves).is_some()
+        && recurrence::self_loop(r, entry, leaves, callee_pop).is_some()
     {
         return Some(entry);
     }
@@ -6410,7 +6495,7 @@ fn primary_entry(r: &Region, leaves: &[&Region], addresses: Addresses) -> Option
                         && let Op::Const(t) = b.ops[c.exit.pc as usize]
                         && let Some(l) = leaves.iter().find(|l| l.pc == t)
                     {
-                        nested |= short && leaf::guarded(l)
+                        nested |= short && leaf::guarded(l, callee_pop)
                             || ops <= 1024
                                 && leaf::inline_return(l)
                                 && vec_mask(l) == 0
@@ -6614,23 +6699,28 @@ fn emit_with<'a>(
         && !r.hooked
         && !matches!(mode, EntryMode::OtherEntry);
     let callback_body = sites.is_some_and(|m| m.values().flatten().any(|b| b.pc == r.pc));
+    let callee_pop = |t| links.ret_pop(t);
     // Keep large callback copies out of the cold resume dispatcher.
     let sites = sites.filter(|s| {
         !leaves.iter().any(|l| l.pc == r.pc)
             && (!matches!(mode, EntryMode::OtherEntry)
                 || s.values()
                     .flatten()
-                    .all(|l| leaf::eligible(l) || leaf::guarded(l)))
+                    .all(|l| leaf::eligible(l) || leaf::guarded(l, &callee_pop)))
     });
     // their private registers at that boundary. Use the existing proof
     // for divide-fault reloads on paths leading to these callbacks.
     let guarded_compare = vec_mask(r) == 0
-        && sites.is_some_and(|s| s.values().flatten().any(|l| leaf::guarded_regs(l, leaves)));
+        && sites.is_some_and(|s| {
+            s.values()
+                .flatten()
+                .any(|l| leaf::guarded_regs(l, leaves, &callee_pop))
+        });
     let bodies_form = links.row.is_some();
     let forwarded = if bodies_form {
         Vec::new()
     } else {
-        leaf::forwardable(r, leaves, guarded_compare)
+        leaf::forwardable(r, leaves, guarded_compare, &callee_pop)
     };
     let resumed = if tc.is_some()
         && !bodies_form
@@ -6651,7 +6741,7 @@ fn emit_with<'a>(
     let mut guarded_sites = Vec::new();
     let mut late_call_flags = Vec::new();
     if let Some(sites) = integer_sites {
-        let callbacks = indirect::callback_loops(r, sites, leaves, &forwarded);
+        let callbacks = indirect::callback_loops(r, sites, leaves, &forwarded, &callee_pop);
         private_callbacks = callbacks.private;
         guarded_sites = callbacks.guarded;
         late_call_flags = callbacks.late;
@@ -6689,8 +6779,9 @@ fn emit_with<'a>(
         EntryMode::Values(sig) => Some(sig),
         _ => None,
     };
-    let guarded_regs =
-        !bodies_form && leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_regs(r, leaves);
+    let guarded_regs = !bodies_form
+        && leaves.iter().any(|l| l.pc == r.pc)
+        && leaf::guarded_regs(r, leaves, &callee_pop);
     // A chunk jump is a `musttail` call: only from the function `t_<pc>` itself, whose
     // prototype its siblings share (the last tc arm of `head` below). With a primary entry
     // that function is the primary form; the body for the other entries (`_resume`) keeps
@@ -7245,7 +7336,7 @@ fn emit_with<'a>(
                 && recurrence.is_none()
                 && links.by_pc.is_some_and(|m| m.contains_key(&r.pc)) =>
         {
-            recurrence::self_loop(r, i, leaves)
+            recurrence::self_loop(r, i, leaves, &callee_pop)
                 .filter(|_| tc.and_then(|resolve| resolve(r.pc)) == Some(format!("tcc_{:x}", r.pc)))
         }
         _ => None,
@@ -7353,7 +7444,8 @@ fn emit_with<'a>(
             };
             let guarded = !bodies_form
                 && (callback_body
-                    || leaves.iter().any(|l| l.pc == r.pc) && leaf::guarded_body(r, true));
+                    || leaves.iter().any(|l| l.pc == r.pc)
+                        && leaf::guarded_body(r, true, &callee_pop));
             c.cont.is_some()
                 && !guarded
                 && match leaves.iter().find(|l| l.pc == pc) {
@@ -7527,11 +7619,36 @@ fn emit_with<'a>(
     let fallback_facts = body::FallbackFacts::default();
     let separate_mid = matches!(mode, EntryMode::OtherEntry)
         && (links.row.is_none_or(|row| row.mid_apart) || links.internal_mid);
-    let intra_ret_blocks = if tc.is_some() && !r.split && values.is_none() && !separate_mid {
-        body::intra_frame_ret_blocks(r)
-    } else {
-        vec![false; r.blocks.len()]
-    };
+    let intra_ret_blocks =
+        if tc.is_some() && !r.split && !r.real && values.is_none() && !separate_mid {
+            body::intra_frame_ret_blocks_with(r, &callee_pop)
+        } else {
+            vec![false; r.blocks.len()]
+        };
+    let fn_returns_flags = r.hooked
+        || guarded_regs
+        || values.is_some()
+        || links.returns_flags.is_none_or(|m| m.contains(&r.pc));
+    let has_ret_wild_flags = !bodies_form
+        && tc.is_some()
+        && !r.split
+        && !r.real
+        && values.is_none()
+        && !fn_returns_flags
+        && r.drop_ret_flags
+        && r.blocks.iter().any(|b| {
+            matches!(
+                b.ops.last(),
+                Some(Op::Br(Target::Out(x))) if x.kind == EXIT_RET && x.flags != 0
+            )
+        });
+    if !bodies_form && (intra_ret_blocks.iter().any(|&b| b) || has_ret_wild_flags) {
+        // H284 / H366: snapshot `[entry_esp]` at entry for portable `pc != %entry_ret` checks.
+        let mut er = String::new();
+        let p = body::emit_mem_ptr(&mut er, "%e6", "%er_", links.addresses.is_folded());
+        let _ = writeln!(er, "  %entry_ret = load i32, ptr {p}, align 1, !tbaa !4");
+        entry.insert_str(entry_zext_pos, &er);
+    }
     for bi in 0..r.blocks.len() {
         if !live[bi] {
             bodies.push((String::new(), Vec::new()));
@@ -7635,6 +7752,7 @@ fn emit_with<'a>(
             mid: matches!(mode, EntryMode::OtherEntry),
             internal_mid: links.internal_mid,
             intra_ret: intra_ret_blocks[bi],
+            ret_pops: links.ret_pops,
             leave_spills: &mut leave_spills,
             facts: links.facts,
             fallback_facts: &fallback_facts,

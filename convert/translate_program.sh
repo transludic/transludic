@@ -16,6 +16,8 @@ T=${UTSUSHI:-${THESEUS:-$(dirname "$C")}}; TC=${TC:-target/release/tc}
 # Generated code isn't formatted (rustfmt is most of tc's time); RUSTFMT=1 formats it.
 FMT=--no-rustfmt; [ "${RUSTFMT:-0}" = 1 ] && FMT=
 LAYOUT=$(realpath "$1"); D=$2; P=$3; shift 3
+has_sse=0
+for arg in "$@"; do [ "$arg" = --sse ] && has_sse=1; done
 # TC_LOGS=<dir>: where tc's logs go (default out/<dir>.logs).
 LOGS=${TC_LOGS:-$T/out/$D.logs}; mkdir -p "$LOGS"
 LDIR=$(dirname "$LAYOUT")
@@ -124,7 +126,7 @@ for k in "${!stems[@]}"; do
   # runtime (and of winapi, in the program crate). 32-bit programs build without it, which keeps
   # runtime's and winapi's data laid out as without 64-bit support. Functions lowered to LLVM IR
   # reach the xmm registers through the runtime's tcir_xmm_off, which needs it too (2699).
-  if grep -rqsE 'ctx\.cpu64|register_data_import' "$O/src" || grep -rqsw tcir_xmm_off "$O/ir"; then
+  if [ "$has_sse" = 1 ] || grep -rqsE 'ctx\.cpu64|register_data_import' "$O/src" || grep -rqsw tcir_xmm_off "$O/ir"; then
     sed -i 's|^runtime = { workspace = true }$|runtime = { workspace = true, features = ["x64"] }|' "$O/Cargo.toml"
     x64=1
   fi
