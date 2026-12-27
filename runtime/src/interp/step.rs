@@ -73,7 +73,10 @@ pub(super) fn dos_trap(ctx: &mut Context, pc: u32) -> TrapGo {
             crate::ircount::add(crate::ircount::HELPER, 1);
             isa::step(ctx, &i)
         } {
-            Flow::Next => TrapGo::Jump(next),
+            Flow::Next => {
+                pop_of_fincstp(ctx, &i);
+                TrapGo::Jump(next)
+            }
             Flow::Jump(t) => TrapGo::Jump(t),
             Flow::Fault(t) => TrapGo::Unwind(t),
             Flow::Call(t) => {
@@ -98,6 +101,15 @@ pub(super) fn dos_trap(ctx: &mut Context, pc: u32) -> TrapGo {
             }
             Flow::Ret(t) => TrapGo::Ret(t),
         },
+    }
+}
+
+/// Compiled code has no tags: it counts a `fincstp` as the pop it is in every program that uses it
+/// (`ffree st(0); fincstp`, or one alone). The interpreter's leaves the register it goes past full,
+/// and handing the stack back (`to_plain`) would keep its value, one more than the code counts.
+fn pop_of_fincstp(ctx: &mut Context, i: &Instruction) {
+    if i.mnemonic() == Mnemonic::Fincstp {
+        ctx.cpu.fpu.free(7); // st(0) before the step: TOP - 1
     }
 }
 
@@ -171,7 +183,10 @@ pub(super) fn step_one(ctx: &mut Context, pc: u32) -> Did {
         isa::step_hinted(ctx, &dec, &d.class)
     };
     match flow {
-        Flow::Next => Did::On(next),
+        Flow::Next => {
+            pop_of_fincstp(ctx, i);
+            Did::On(next)
+        }
         Flow::Fault(t) => Did::Left(TrapGo::Unwind(t)),
         // A divide error whose handler resumes elsewhere (isa `divide`, `bcd`): out to it, as
         // compiled code's own divide error leaves (tcir.rs tcir_divide_error).
