@@ -5,7 +5,8 @@
 // Expected values: Wine's dlls/kernel32/tests/file.c (test_DeleteFileA 1874-1948,
 // test_DeleteFileW 1950-1981, test_MoveFileA 2038-2067, test_file_sharing 2657-2718 with
 // is_sharing_map_compatible 2558-2565, test_file_readonly_access 6325-6332, test_move_file
-// 6543-6576), and rows marked "to be recorded" for what only a run can tell.
+// 6543-6576); what a mapped file takes (truncate, delete, move, being replaced) is recorded in
+// deusex-web's tools/wineprobe/file_mapped.wine.txt.
 
 use super::test_tmpdir::fresh_dir;
 use super::*;
@@ -313,6 +314,16 @@ own_process!(an_image_mapping, "winapi-refuse-image", |ctx| {
     assert_eq!(refused(ctx, overwrite), SHARING_VIOLATION);
     let write = open(ctx, "image", GENERIC_WRITE, SHARE_ALL);
     assert_eq!(refused(ctx, write), SHARING_VIOLATION);
+    // tools/wineprobe/file_mapped.wine.txt
+    let truncate = open_as(
+        ctx,
+        "image",
+        GENERIC_WRITE,
+        SHARE_ALL,
+        CreationDisposition::TRUNCATE_EXISTING,
+        0x80,
+    );
+    assert_eq!(refused(ctx, truncate), SHARING_VIOLATION);
     let unlink = open_as(
         ctx,
         "image",
@@ -344,7 +355,7 @@ own_process!(a_data_mapping, "winapi-refuse-data", |ctx| {
             0x80,
         );
         assert_eq!(refused(ctx, overwrite), USER_MAPPED_FILE, "{protect:#x}");
-        // to be recorded: probe/file_mapped.c
+        // tools/wineprobe/file_mapped.wine.txt
         let truncate = open_as(
             ctx,
             "data",
@@ -388,11 +399,23 @@ own_process!(a_data_mapping, "winapi-refuse-data", |ctx| {
         opens(ctx, overwrite);
         assert!(CloseHandle(ctx, m));
     }
-    // to be recorded: probe/file_mapped.c
-    file("data");
-    let m = mapping(ctx, "data", PAGE_READWRITE);
-    assert_eq!(delete(ctx, "data"), Ok(()));
-    assert!(CloseHandle(ctx, m));
+    // tools/wineprobe/file_mapped.wine.txt: a data-mapped file is moved and deleted, and not
+    // replaced.
+    for protect in [PAGE_READONLY, PAGE_WRITECOPY, PAGE_READWRITE] {
+        file("data");
+        let m = mapping(ctx, "data", protect);
+        assert_eq!(rename(ctx, "data", "moved", 0), Ok(()), "{protect:#x}");
+        std::fs::write("other", b"other").unwrap();
+        assert_eq!(
+            rename(ctx, "other", "moved", REPLACE_EXISTING),
+            Err(ACCESS_DENIED),
+            "{protect:#x}"
+        );
+        assert_eq!(read("moved"), b"0123456789", "{protect:#x}");
+        assert_eq!(read("other"), b"other", "{protect:#x}");
+        assert_eq!(delete(ctx, "moved"), Ok(()), "{protect:#x}");
+        assert!(CloseHandle(ctx, m));
+    }
 });
 
 own_process!(a_view_holds_the_file, "winapi-refuse-view", |ctx| {
@@ -426,12 +449,12 @@ own_process!(a_view_holds_the_file, "winapi-refuse-view", |ctx| {
 own_process!(a_mapped_file_renamed, "winapi-refuse-renamed", |ctx| {
     file("old");
     let m = mapping(ctx, "old", PAGE_READONLY | SEC_IMAGE);
-    // to be recorded: probe/file_mapped.c
+    // tools/wineprobe/file_mapped.wine.txt
     assert_eq!(rename(ctx, "old", "new", 0), Ok(()));
     assert_eq!(delete(ctx, "new"), Err(ACCESS_DENIED));
     file("old");
     assert_eq!(delete(ctx, "old"), Ok(()));
-    // to be recorded: probe/file_mapped.c
+    // tools/wineprobe/file_mapped.wine.txt
     std::fs::write("other", b"other").unwrap();
     assert_eq!(
         rename(ctx, "other", "new", REPLACE_EXISTING),

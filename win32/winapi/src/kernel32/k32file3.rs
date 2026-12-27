@@ -234,8 +234,8 @@ pub(super) fn is_mapped_key(key: &str) -> bool {
     holders().iter().any(|(_, k, _)| k == key)
 }
 
-/// Whether a live SEC_IMAGE mapping or view holds `key`: Windows neither deletes such a file
-/// nor replaces it (ERROR_ACCESS_DENIED).
+/// Whether a live SEC_IMAGE mapping or view holds `key`: Windows doesn't delete such a file
+/// (ERROR_ACCESS_DENIED).
 // Wine's tests: dlls/kernel32/tests/file.c test_DeleteFileA 1936-1940
 pub(super) fn is_image_mapped_key(key: &str) -> bool {
     holders().iter().any(|(_, k, s)| k == key && s.image)
@@ -246,7 +246,7 @@ pub(super) fn is_image_mapped_key(key: &str) -> bool {
 /// nor opened to be deleted on close (ERROR_ACCESS_DENIED); a writable mapping wants writing
 /// shared; a mapped file is not truncated (ERROR_USER_MAPPED_FILE).
 // Wine's tests: dlls/kernel32/tests/file.c is_sharing_map_compatible 2558-2565 and
-// test_file_sharing 2694-2718. TRUNCATE_EXISTING: probe/file_mapped.c.
+// test_file_sharing 2694-2718. TRUNCATE_EXISTING: tools/wineprobe/file_mapped.wine.txt.
 pub(super) fn open_refusal(
     key: &str,
     writes: bool,

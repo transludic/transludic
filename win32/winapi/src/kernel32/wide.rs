@@ -445,12 +445,13 @@ fn rename_guest(
         }
         // Windows refuses to replace a file that is open, however it is shared (kernel32
         // tests file.c test_move_file 6562-6569; ntdll tests file.c
-        // test_file_rename_information), or mapped as an image (probe/file_mapped.c).
+        // test_file_rename_information), or mapped, as data or as an image
+        // (tools/wineprobe/file_mapped.wine.txt).
         if replace == Replace::Unused {
             let why = if super::share::is_open(to) {
                 Some("MoveFileEx: the file to replace is open")
-            } else if super::k32file3::is_image_mapped_key(&super::share::key(to)) {
-                Some("MoveFileEx: the file to replace is mapped as an image (SEC_IMAGE)")
+            } else if super::k32file3::is_mapped_key(&super::share::key(to)) {
+                Some("MoveFileEx: the file to replace is mapped")
             } else {
                 None
             };
