@@ -156,11 +156,12 @@ fn system_inputs(ctx: &Context) -> tree_wine::SystemInputs {
     let (_, mem) = k::memory_status();
     let (level, revision) = k::PROCESSOR_LEVEL_REVISION;
     // Wine reads WMI's Win32_Processor (Name, NumberOfLogicalProcessors, MaxClockSpeed). The
-    // cpuid here has no brand string or clock: the name is the family/model/stepping
-    // GetSystemInfo reports, as Windows' PROCESSOR_IDENTIFIER spells it, and the clock 0.
+    // cpuid here has no brand string: the name is the family/model/stepping GetSystemInfo
+    // reports, as Windows' PROCESSOR_IDENTIFIER spells it. The clock is the one reported
+    // everywhere, cpu_info::TSC_MHZ.
     crate::faked::faked!(
         "dxdiagn",
-        "DxDiag_SystemInfo szProcessorEnglish: no CPU brand string or clock speed (~0MHz)"
+        "DxDiag_SystemInfo szProcessorEnglish: no CPU brand string"
     );
     let cpu_name = format!(
         "x86 Family {level} Model {} Stepping {}, GenuineIntel",
@@ -182,7 +183,7 @@ fn system_inputs(ctx: &Context) -> tree_wine::SystemInputs {
         computer_name: k::COMPUTER_NAME.to_string(),
         cpu_name,
         cpu_count: k::NUMBER_OF_PROCESSORS,
-        cpu_mhz: 0,
+        cpu_mhz: crate::cpu_info::TSC_MHZ,
         // The locale is en-US (kernel32 locale_data: LOCALE_SENGLANGUAGE "English").
         language: "English".to_string(),
         time: [t[0], t[1], t[2], t[3], t[4], t[5], t[6]],

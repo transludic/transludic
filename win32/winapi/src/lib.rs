@@ -45,6 +45,7 @@ pub mod bot {
 }
 pub mod bitmap_format;
 pub mod com;
+pub mod cpu_info;
 pub mod crash;
 pub mod d3d6;
 pub mod d3d8;

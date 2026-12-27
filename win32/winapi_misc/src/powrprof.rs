@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND LGPL-2.1-or-later
-// CANNED_MHZ, power_capabilities, levels restate Wine's test data (found by the provenance review,
+// power_capabilities, levels restate Wine's test data (found by the provenance review,
 // issue 628 follow-up); the rest is this project's. See NOTICE and doc/LICENSING.md.
 // Wine 12.0-rc1 dlls/ntdll/unix/system.c:
 //   Copyright 1996-1998 Marcus Meissner
@@ -7,11 +7,14 @@
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 //! powrprof.dll: CallNtPowerInformation, which forwards to ntdll's NtPowerInformation. The
-//! answers are Wine's on a desktop without a battery whose CPU speed it can't read (a browser
-//! exposes neither): Wine's canned 1000 MHz processor and its XP-desktop power capabilities.
+//! answers are Wine's on a desktop without a battery (a browser exposes none): its XP-desktop
+//! power capabilities. The processor's speed is the one reported everywhere,
+//! cpu_info::TSC_MHZ.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
 use runtime::Context;
+
+use crate::cpu_info::TSC_MHZ;
 
 const STATUS_SUCCESS: u32 = 0;
 const STATUS_NOT_IMPLEMENTED: u32 = 0xc000_0002;
@@ -28,9 +31,6 @@ const SIZEOF_POWER_CAPABILITIES: u32 = 76;
 const SIZEOF_BATTERY_STATE: u32 = 32;
 const SIZEOF_PROCESSOR_POWER_INFORMATION: u32 = 24;
 const ES_USER_PRESENT: u32 = 4;
-// provenance: wine-data dlls/ntdll/unix/system.c NtPowerInformation ProcessorInformation (line 4704, cannedMHz; case at 4702) (LGPL-2.1-or-later) (borderline: see plans/PROVENANCE_INVENTORY.md)
-/// Wine's `cannedMHz`, when it can read no frequency.
-const CANNED_MHZ: u32 = 1000;
 /// The processors kernel32's GetSystemInfo reports.
 const CPU_COUNT: u32 = 1;
 
@@ -61,8 +61,7 @@ fn power_capabilities() -> [u8; SIZEOF_POWER_CAPABILITIES as usize] {
 // NtPowerInformation (SystemPowerCapabilities: the XP-desktop values, STATUS_BUFFER_TOO_SMALL
 // below its size; SystemBatteryState: zeroed, AcOnLine TRUE with no battery found;
 // SystemExecutionState: ES_USER_PRESENT, an input buffer STATUS_INVALID_PARAMETER;
-// ProcessorInformation: one PROCESSOR_POWER_INFORMATION per CPU, cannedMHz when no frequency
-// can be read, no output or size 0 STATUS_INVALID_PARAMETER, room for fewer CPUs
+// ProcessorInformation: one PROCESSOR_POWER_INFORMATION per CPU, no output or size 0 STATUS_INVALID_PARAMETER, room for fewer CPUs
 // STATUS_BUFFER_TOO_SMALL; any other level STATUS_NOT_IMPLEMENTED)
 #[win32_derive::dllexport]
 pub fn CallNtPowerInformation(
@@ -114,12 +113,12 @@ pub fn CallNtPowerInformation(
             }
             crate::faked::faked!(
                 "powrprof",
-                "CallNtPowerInformation(ProcessorInformation): 1000 MHz (Wine's cannedMHz when it can't read the CPU's speed; a browser can't)"
+                "CallNtPowerInformation(ProcessorInformation): the speed is rdtsc's rate, not a processor's (a browser can't read one)"
             );
             let mut info = Vec::new();
             for cpu in 0..CPU_COUNT {
                 // Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState.
-                for v in [cpu, CANNED_MHZ, CANNED_MHZ, CANNED_MHZ, 0, 0] {
+                for v in [cpu, TSC_MHZ, TSC_MHZ, TSC_MHZ, 0, 0] {
                     info.extend_from_slice(&v.to_le_bytes());
                 }
             }
@@ -302,3 +301,7 @@ mod tests {
         assert_eq!(call(&mut ctx, 12, 0, 0x5000, 4), STATUS_NOT_IMPLEMENTED);
     }
 }
+
+#[cfg(test)]
+#[path = "powrprof_tests_speed.rs"]
+mod tests_speed;
