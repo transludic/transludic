@@ -437,3 +437,320 @@ fn frames_left_alone() {
     };
     assert_eq!(hidden(0, &[twice]), 0);
 }
+
+/// Link one or more regions in portable multi-entry form (`registers = None`) so the single `@t_`
+/// body has both primary and middle entries.
+fn link_portable<'a>(
+    name: &str,
+    ctx: Context,
+    regions: &'a [Region],
+    set: impl FnOnce(&mut crate::llvm::Indirect<'a>),
+) -> Option<Linked> {
+    let by_pc: std::collections::HashMap<u32, &Region> =
+        regions.iter().map(|r| (r.pc, r)).collect();
+    let mut plan = crate::llvm::Indirect::new(regions, &[], |_| true);
+    plan.registers = None;
+    set(&mut plan);
+    let resolve = |pc| Some(format!("tcc_{pc:x}"));
+    let text: Vec<String> = regions
+        .iter()
+        .map(|r| crate::llvm::module_tc_linked(r, &by_pc, &resolve, &plan).0)
+        .collect();
+    let stubs = crate::tests_tcexec_fns::stubs(&BTreeSet::new());
+    let mut modules: Vec<&str> = text.iter().map(String::as_str).collect();
+    modules.push(&stubs);
+    let m = crate::tests_tcexec_fns::load_modules_folded(
+        &modules,
+        name,
+        &[CODE],
+        plan.addresses.is_folded(),
+    )?;
+    Some(Linked { ctx, m, text })
+}
+
+/// H510 (issue 3467): exact `junkshapes.c` `s3467` shape — a block reached normally with
+/// `ebx = lea [esp+8]` and entered in the middle with `ebx = DATA` must not rewrite `[ebx]` to
+/// `[esp+8]` in either the register-form middle body (`@tm_`) or the portable multi-entry body
+/// (`@t_`), while the primary register-form body (`@tr_`) keeps its frame facts.
+#[test]
+fn h510_s3467_middle_entry_non_esp_alias() {
+    let _serial = crate::tests_exec::serial();
+    let f: Body = |a| {
+        let mut mid = a.create_label();
+        let mut alt = a.create_label();
+        a.push(ebx)?;
+        a.mov(edx, dword_ptr(esp + 8))?;
+        a.sub(esp, 16)?;
+        a.mov(dword_ptr(esp + 8), 0x5151)?;
+        a.lea(ebx, dword_ptr(esp + 8))?;
+        a.test(edx, edx)?;
+        a.jne(alt)?;
+        a.set_label(&mut mid)?;
+        a.mov(eax, dword_ptr(ebx))?;
+        a.add(eax, 3)?;
+        a.add(esp, 16)?;
+        a.pop(ebx)?;
+        a.ret()?;
+        a.set_label(&mut alt)?;
+        a.mov(ebx, DATA)?;
+        a.mov(edx, dword_ptr(DATA + 4))?;
+        a.jmp(edx)
+    };
+    let make_ctx = || {
+        Context::new(
+            CPU::default(),
+            0,
+            0,
+            Memory::leak_new(1 << 20),
+            runtime::CodeMap::EMPTY,
+            runtime::CodeMap::EMPTY,
+        )
+    };
+    let mut ctx = make_ctx();
+    let r = install_leaf(&mut ctx, at(0), Box::new(f));
+    assert!(r.blocks.len() >= 2);
+    let mid_pc = r.blocks[1].pc;
+    let set = frames(std::slice::from_ref(&r), false);
+    assert!(set.contains_key(&at(0)));
+
+    // 1. Register-form (`@tr_` primary + `@tm_` middle body).
+    let mut l = link_regions(
+        "h510_s3467_reg",
+        ctx,
+        std::slice::from_ref(&r),
+        &BTreeSet::new(),
+        |pc| pc,
+        |p| {
+            p.frames = Some(set.clone());
+            p.addresses = Addresses::Flat;
+        },
+    )
+    .expect("llvm toolchain required");
+    let prim_ll = body(&l, 0);
+    assert!(
+        prim_ll.contains("!alias.scope"),
+        "primary body @tr_ should keep frame alias scope:\n{prim_ll}"
+    );
+    // Ordinary path (arg = 0): reads [esp+8] = 0x5151 -> 0x5154.
+    crate::tests_tcexec_fns::check_linked_call(&mut l.ctx, &l.m, CODE, DONE, |c| {
+        let cur_sp = c.cpu.regs.esp;
+        c.memory.write::<u32>(cur_sp + 4, 0);
+        c.memory.write::<u32>(DATA, 0x0bad_f00d);
+        c.memory.write::<u32>(DATA + 4, mid_pc);
+    });
+    assert_eq!(l.ctx.cpu.regs.eax, 0x5154);
+    // Middle entry at `mid_pc` with `ebx = DATA`: must read 0x0badf00d -> 0x0badf010.
+    crate::tests_tcexec_fns::check_linked_call(&mut l.ctx, &l.m, mid_pc, DONE, |c| {
+        c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(20);
+        let cur_sp = c.cpu.regs.esp;
+        c.memory.write::<u32>(cur_sp + 8, 0x5151);
+        c.memory.write::<u32>(cur_sp + 16, 0xdead_beef);
+        c.memory.write::<u32>(cur_sp + 20, DONE);
+        c.memory.write::<u32>(DATA, 0x0bad_f00d);
+        c.cpu.regs.ebx = DATA;
+    });
+    assert_eq!(l.ctx.cpu.regs.eax, 0x0bad_f010);
+
+    // 2. Portable multi-entry form (single `@t_` body with primary + middle entries).
+    let mut ctx2 = make_ctx();
+    let r2 = install_leaf(&mut ctx2, at(0), Box::new(f));
+    let mut lp = link_portable("h510_s3467_port", ctx2, &[r2], |p| {
+        p.frames = Some(set);
+        p.addresses = Addresses::Flat;
+    })
+    .expect("llvm toolchain required");
+    crate::tests_tcexec_fns::check_linked_call(&mut lp.ctx, &lp.m, mid_pc, DONE, |c| {
+        c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(20);
+        let cur_sp = c.cpu.regs.esp;
+        c.memory.write::<u32>(cur_sp + 8, 0x5151);
+        c.memory.write::<u32>(cur_sp + 16, 0xdead_beef);
+        c.memory.write::<u32>(cur_sp + 20, DONE);
+        c.memory.write::<u32>(DATA, 0x0bad_f00d);
+        c.cpu.regs.ebx = DATA;
+    });
+    assert_eq!(lp.ctx.cpu.regs.eax, 0x0bad_f010);
+}
+
+/// H510: `ebp` from the prologue must not be trusted when entering a middle block directly, while
+/// a downstream block whose every way in re-establishes `ebp = esp + 8` still keeps its slot form.
+#[test]
+fn h510_middle_entry_ebp_and_reestablished_block() {
+    let _serial = crate::tests_exec::serial();
+    let f: Body = |a| {
+        let mut mid_bad = a.create_label();
+        let mut mid_redef = a.create_label();
+        let mut join_blk = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, 8)?;
+        a.mov(dword_ptr(ebp - 4), 0x1111)?;
+        a.test(eax, eax)?;
+        a.jz(mid_bad)?;
+        a.cmp(eax, 1)?;
+        a.je(join_blk)?;
+        a.set_label(&mut mid_redef)?;
+        a.lea(ebp, dword_ptr(esp + 8))?;
+        a.jmp(join_blk)?;
+        a.set_label(&mut mid_bad)?;
+        a.mov(eax, dword_ptr(ebp - 4))?;
+        a.add(esp, 8)?;
+        a.pop(ebp)?;
+        a.ret()?;
+        a.set_label(&mut join_blk)?;
+        a.mov(eax, dword_ptr(ebp - 4))?;
+        a.add(esp, 8)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let mut r = install_leaf(&mut ctx, at(0), Box::new(f));
+    let set = frames(std::slice::from_ref(&r), false);
+    assert!(set.contains_key(&at(0)));
+    // Locate `mid_redef` (the block containing `lea ebp, [esp+8]`), `mid_bad`, and `join_blk`.
+    assert_eq!(r.blocks.len(), 5, "expected 5 blocks: {:?}", r.blocks.len());
+    let mid_redef_pc = r.blocks[2].pc;
+    let mid_bad_pc = r.blocks[3].pc;
+    let join_bi = 4usize;
+    r.entries
+        .retain(|&(pc, _)| pc == at(0) || pc == mid_redef_pc || pc == mid_bad_pc);
+    let mut l = link_regions(
+        "h510_ebp_redef",
+        ctx,
+        std::slice::from_ref(&r),
+        &BTreeSet::new(),
+        |pc| pc,
+        |p| {
+            p.frames = Some(set);
+            p.addresses = Addresses::Flat;
+        },
+    )
+    .expect("llvm toolchain required");
+    // 1. Entering `mid_bad` directly with `ebp = DATA + 4` must read `[DATA] = 0x2222`, not 0x1111.
+    crate::tests_tcexec_fns::check_linked_call(&mut l.ctx, &l.m, mid_bad_pc, DONE, |c| {
+        c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(12);
+        let cur_sp = c.cpu.regs.esp;
+        c.memory.write::<u32>(cur_sp + 4, 0x1111);
+        c.memory.write::<u32>(cur_sp + 8, 0x3333);
+        c.memory.write::<u32>(cur_sp + 12, DONE);
+        c.memory.write::<u32>(DATA, 0x2222);
+        c.cpu.regs.ebp = DATA + 4;
+    });
+    assert_eq!(l.ctx.cpu.regs.eax, 0x2222);
+    // 2. Entering `mid_redef` with an arbitrary `ebp` re-establishes `ebp = esp + 8` before
+    //    jumping to `join_blk`, so `join_blk` reads `[esp+4] = 0x4444` and keeps `%b4_p6` slot form.
+    crate::tests_tcexec_fns::check_linked_call(&mut l.ctx, &l.m, mid_redef_pc, DONE, |c| {
+        c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(12);
+        let cur_sp = c.cpu.regs.esp;
+        c.memory.write::<u32>(cur_sp + 4, 0x4444);
+        c.memory.write::<u32>(cur_sp + 8, 0x5555);
+        c.memory.write::<u32>(cur_sp + 12, DONE);
+        c.cpu.regs.ebp = DATA + 4;
+    });
+    assert_eq!(l.ctx.cpu.regs.eax, 0x4444);
+    let mid_from = l.text[0]
+        .find(&format!("@tm_{:x}(", at(0)))
+        .expect("expected @tm_ body");
+    let mid_ll = &l.text[0][mid_from..];
+    let join_lbl = format!("\nb{join_bi}:\n");
+    let join_start = mid_ll.find(&join_lbl).expect("join block in @tm_");
+    let join_block = &mid_ll[join_start..];
+    let join_end = join_block.find("\n}").unwrap_or(join_block.len());
+    let join_block = &join_block[..join_end];
+    assert!(
+        join_block.contains(&format!("%b{join_bi}_p6")),
+        "join block reached only via ebp=esp+8 should keep esp-based slot form:\n{join_block}"
+    );
+}
+
+/// H510 alias-mark soundness: if `f` hides only `LOCALS` (`ARGS` escaped into `[DATA]`) and a
+/// middle entry is entered with `esp` shifted so `[esp+8]` hits the escaped `ARG`, emitting
+/// `!alias.scope` on `[esp+8]` and `!noalias` on `[ecx]` lets LLVM reorder the load past the
+/// store. Middle-reachable blocks must omit frame alias marks.
+#[test]
+fn h510_middle_entry_shifted_esp_no_false_alias_marks() {
+    let _serial = crate::tests_exec::serial();
+    let caller: Body = |a| {
+        a.push(0x1111)?;
+        a.mov(dword_ptr(DATA), esp)?;
+        a.call(at(0) as u64)?;
+        a.add(esp, 4)?;
+        a.ret()
+    };
+    let callee: Body = |a| {
+        let mut mid = a.create_label();
+        a.sub(esp, 16)?;
+        a.mov(dword_ptr(esp + 8), 0x5555)?;
+        a.test(edx, edx)?;
+        a.jnz(mid)?;
+        a.mov(eax, dword_ptr(esp + 20))?;
+        a.add(eax, dword_ptr(esp + 8))?;
+        a.add(esp, 16)?;
+        a.ret()?;
+        a.set_label(&mut mid)?;
+        // On ordinary path `esp = entry_esp - 16`, so `[esp+8]` is `LOCALS` (`d = -8`).
+        // Entered in the middle with `esp = &arg - 8`, `[esp+8]` aliases `[DATA]`!
+        a.mov(eax, dword_ptr(esp + 8))?;
+        a.mov(ecx, dword_ptr(DATA))?;
+        a.mov(dword_ptr(ecx), 0x2222)?;
+        a.add(eax, dword_ptr(esp + 8))?;
+        a.add(esp, 16)?;
+        a.ret()
+    };
+    let mut ctx = Context::new(
+        CPU::default(),
+        0,
+        0,
+        Memory::leak_new(1 << 20),
+        runtime::CodeMap::EMPTY,
+        runtime::CodeMap::EMPTY,
+    );
+    let r0 = install_leaf(&mut ctx, at(0), Box::new(callee));
+    let r1 = install_leaf(&mut ctx, at(1), Box::new(caller));
+    let regions = [r0, r1];
+    let set = frames(&regions, false);
+    assert_eq!(hidden(0, &[callee, caller]), LOCALS);
+    let mid_pc = regions[0].blocks[2].pc;
+    let mut l = link_regions(
+        "h510_shifted_alias",
+        ctx,
+        &regions,
+        &BTreeSet::new(),
+        |pc| pc,
+        |p| {
+            p.frames = Some(set);
+            p.addresses = Addresses::Flat;
+        },
+    )
+    .expect("llvm toolchain required");
+    // Enter `at(0)`'s middle body at `mid_pc` with `[DATA] == esp + 8` holding 0x1111.
+    // Must compute 0x1111 + 0x2222 = 0x3333 (not 0x2222 from !alias.scope/!noalias forwarding!).
+    crate::tests_tcexec_fns::check_linked_call(&mut l.ctx, &l.m, mid_pc, DONE, |c| {
+        c.cpu.regs.esp = c.cpu.regs.esp.wrapping_sub(16);
+        let cur_sp = c.cpu.regs.esp;
+        c.memory.write::<u32>(cur_sp + 8, 0x1111);
+        c.memory.write::<u32>(cur_sp + 16, DONE);
+        c.memory.write::<u32>(DATA, cur_sp + 8);
+    });
+    assert_eq!(
+        l.ctx.cpu.regs.eax, 0x3333,
+        "middle entry reordered [esp+8] past aliasing store via false !alias.scope/!noalias!\n{}",
+        l.text[0]
+    );
+    let mid_from = l.text[0]
+        .find(&format!("@tm_{:x}(", at(0)))
+        .expect("expected @tm_ body");
+    let mid_ll = &l.text[0][mid_from..];
+    let mid_end = mid_ll.find("\n}").unwrap_or(mid_ll.len());
+    assert!(
+        !mid_ll[..mid_end].contains("!alias.scope") && !mid_ll[..mid_end].contains("!noalias"),
+        "@tm_ middle-reachable block must not carry frame alias marks:\n{}",
+        &mid_ll[..mid_end]
+    );
+}

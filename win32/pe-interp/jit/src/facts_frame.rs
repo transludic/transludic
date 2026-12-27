@@ -547,6 +547,170 @@ impl Frame {
     pub fn accesses(&self, r: &Region, bi: usize) -> Vec<(V, V, Touch)> {
         self.scan(r, bi).map_or_else(Vec::new, |s| s.touch)
     }
+
+    /// Per-block register states for a body entered at `entries`, when at least one entry is a
+    /// middle entry (`r.blocks[b].pc != r.pc`).
+    ///
+    /// Every middle entry starts with unknown stacky non-ESP registers and empty frame memory, so
+    /// facts from the ordinary path stay at a block only if every way into that block (including
+    /// every middle entry) agrees on them. Returns `None` when `entries` has no middle entry.
+    pub fn mid_frame(&self, r: &Region, entries: &[usize]) -> Option<MidFrame> {
+        let nb = r.blocks.len();
+        let mid_entries: Vec<usize> = entries
+            .iter()
+            .copied()
+            .filter(|&b| b < nb && r.blocks[b].pc != r.pc)
+            .collect();
+        if mid_entries.is_empty() {
+            return None;
+        }
+        let mut reached = vec![false; nb];
+        let mut stack = mid_entries.clone();
+        while let Some(b) = stack.pop() {
+            if std::mem::replace(&mut reached[b], true) {
+                continue;
+            }
+            for op in &r.blocks[b].ops {
+                match op {
+                    Op::Br(Target::Block(e)) | Op::BrIf(_, Target::Block(e)) => {
+                        let to = e.to as usize;
+                        if to < nb && !reached[to] {
+                            stack.push(to);
+                        }
+                    }
+                    Op::Call(c) => {
+                        if let Some(to) = c.cont
+                            && (to as usize) < nb
+                            && !reached[to as usize]
+                        {
+                            stack.push(to as usize);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let opt = Options {
+            mode: Mode::Strict,
+            callee_keeps: false,
+            ..self.opt
+        };
+        let walk = Walk {
+            r,
+            opt,
+            callee: &|_| Callee::None,
+            outside: &|_| None,
+            pops: None,
+        };
+        let mut states: Vec<Option<State>> = vec![None; nb];
+        let mut work = BTreeSet::new();
+        let seed =
+            |b: usize, st: State, states: &mut [Option<State>], work: &mut BTreeSet<usize>| {
+                let changed = match &mut states[b] {
+                    Some(have) => have.join(&st),
+                    None => {
+                        states[b] = Some(st);
+                        true
+                    }
+                };
+                if changed {
+                    work.insert(b);
+                }
+            };
+        for &b in entries {
+            if b >= nb {
+                continue;
+            }
+            if r.blocks[b].pc == r.pc {
+                if let Some(st) = self.states.get(&r.pc) {
+                    seed(b, st.clone(), &mut states, &mut work);
+                }
+            } else {
+                let mut regs = [Av::Stack(Why::Dispatch); 8];
+                if let Some(d) = self.esp(r.blocks[b].pc) {
+                    regs[ESP] = Av::Entry(ESP as u8, d);
+                }
+                seed(
+                    b,
+                    State {
+                        regs,
+                        via: 0,
+                        flags: FLAGS_IN,
+                        mem: Vec::new(),
+                        zone: [0; 8],
+                        x87: (0, X87_UNKNOWN),
+                    },
+                    &mut states,
+                    &mut work,
+                );
+            }
+        }
+        while let Some(bi) = work.pop_first() {
+            let Some(input) = states[bi].clone() else {
+                continue;
+            };
+            let is_call = matches!(r.blocks[bi].ops.last(), Some(Op::Call(_)));
+            for (to, mut st) in walk.block(bi, &input).edges {
+                if to >= nb {
+                    continue;
+                }
+                // After an unmodeled call every non-ESP register is already `Av::Stack`; re-anchor
+                // `ESP` to the continuation block's own `Op::Param(ESP)` so relative-to-ESP
+                // offsets defined inside the continuation still track `%b{to}_p{P_ESP}`.
+                if is_call
+                    && st.regs[ESP].frame().is_none()
+                    && (0..8).all(|k| st.regs[k].frame().is_none())
+                    && let Some(d) = self.esp(r.blocks[to].pc)
+                {
+                    st.mem.clear();
+                    st.via = 0;
+                    st.zone = [0; 8];
+                    st.regs[ESP] = Av::Entry(ESP as u8, d);
+                }
+                seed(to, st, &mut states, &mut work);
+            }
+        }
+        Some(MidFrame {
+            reached,
+            states,
+            opt,
+        })
+    }
+}
+
+/// Per-block states of a body with at least one middle entry (`Frame::mid_frame`).
+#[derive(Clone, Debug)]
+pub struct MidFrame {
+    reached: Vec<bool>,
+    states: Vec<Option<State>>,
+    opt: Options,
+}
+
+impl MidFrame {
+    /// Whether block `bi` is reachable from at least one middle entry (`b.pc != r.pc`).
+    pub fn reached(&self, bi: usize) -> bool {
+        self.reached.get(bi).copied().unwrap_or(false)
+    }
+
+    /// `ESP` anchor for block `bi` in the middle-entry dataflow (used as `e` in `d - e`).
+    pub fn esp(&self, bi: usize) -> Option<i32> {
+        self.states.get(bi)?.as_ref()?.regs[ESP].frame()
+    }
+
+    /// Accesses of block `bi` walked from its joined middle-entry state.
+    pub fn accesses(&self, r: &Region, bi: usize) -> Vec<(V, V, Touch)> {
+        let Some(st) = self.states.get(bi).and_then(|s| s.as_ref()) else {
+            return Vec::new();
+        };
+        let walk = Walk {
+            r,
+            opt: self.opt,
+            callee: &|_| Callee::None,
+            outside: &|_| None,
+            pops: None,
+        };
+        walk.block(bi, st).touch
+    }
 }
 
 /// What the callers outside the regions and the setjmp family say (`Facts::frames`).

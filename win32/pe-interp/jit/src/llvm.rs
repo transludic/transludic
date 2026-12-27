@@ -7422,6 +7422,7 @@ fn emit_with<'a>(
         }
     }
     let caller_saved_abi = links.row.is_some_and(|row| row.arch != "wasm32");
+    let body_entries: Vec<usize> = incoming.keys().copied().collect();
     let frame = (!vga_planar && !r.hooked)
         .then(|| links.frames.and_then(|f| f.get(&r.pc)))
         .flatten()
@@ -7430,6 +7431,7 @@ fn emit_with<'a>(
                 f,
                 r,
                 matches!(mode, EntryMode::OtherEntry),
+                &body_entries,
                 bodies_form,
                 caller_saved_abi,
                 &live,
