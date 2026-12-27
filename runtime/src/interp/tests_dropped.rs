@@ -596,7 +596,12 @@ fn h297_h300_h301_h302_jump_builtins_portable_recursion_and_cache() {
         crate::exit_kind::pack(crate::exit_kind::EXIT_JUMP, PORTABLE_LOOP)
     }
     fn portable_loop_fn(ctx: &mut Context, entry: u32) -> u32 {
-        crate::tcir::enter(ctx, entry, PORTABLE_LOOP, portable_jump_body)
+        // A frame per round, as compiled code has: with the call in tail position nothing would nest,
+        // the host stack would never reach the floor and the loop wouldn't end.
+        let frame = std::hint::black_box([0u8; 256]);
+        let r = crate::tcir::enter(ctx, entry, PORTABLE_LOOP, portable_jump_body);
+        std::hint::black_box(&frame);
+        r
     }
 
     // H301: 200-level recursion where each level keeps its guest stack frame (return address on
