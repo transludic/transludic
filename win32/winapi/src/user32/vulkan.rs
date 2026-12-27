@@ -221,9 +221,18 @@ pub(super) fn note_2d(window: &super::Window, what: Option<&str>) {
     let _ = (window, what);
 }
 
+/// A surface for tests: SDL's dummy display has no window that Vulkan could draw in.
+#[cfg(test)]
+pub(super) static TEST_SURFACE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Whether Vulkan draws in the host window now (a surface on it is alive).
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn surface_in_use() -> bool {
+    #[cfg(test)]
+    if TEST_SURFACE.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
     lock()
         .window
         .as_ref()

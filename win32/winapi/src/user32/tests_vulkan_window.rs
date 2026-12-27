@@ -257,3 +257,37 @@ fn without_vulkan_as_ever() {
         assert!(!IsIconic(ctx, hwnd));
     });
 }
+
+/// A message box can't be seen while Vulkan draws in the window (issue 3575): for a player it
+/// fails at once (Microsoft, MessageBox: zero if the function fails) instead of waiting for a
+/// click. Boxes answered by a rule, and those without Vulkan, stay as they are.
+#[test]
+fn message_box_over_vulkan() {
+    in_own_process(concat!(module_path!(), "::message_box_over_vulkan"), || {
+        const MB_YESNO: u32 = 4;
+        const IDYES: u32 = 6;
+        const IDNO: u32 = 7;
+        let mut ctx = context(true);
+        let ctx = &mut ctx;
+        let (text, caption, wide) = (NAME, NAME + 0x20, NAME + 0x40);
+        crate::guest::write_bytes(&mut ctx.memory, text, b"Proceed?\0");
+        crate::guest::write_bytes(&mut ctx.memory, caption, b"Question\0");
+        crate::guest::write_bytes(&mut ctx.memory, wide, b"Q\0\0\0");
+        let boxes = |ctx: &mut Context| {
+            let null = HWND::null();
+            [
+                MessageBoxA(ctx, null, Ptr::new(text), Ptr::new(caption), MB_YESNO),
+                MessageBoxW(ctx, null, Ptr::new(wide), Ptr::new(wide), MB_YESNO),
+            ]
+        };
+        // SAFETY (each set_var here): in its own process, single-threaded.
+        unsafe { envvar::set_var("THESEUS_DIALOG", "real") };
+        vulkan::TEST_SURFACE.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(boxes(ctx), [0, 0], "a player's box");
+        unsafe { envvar::set_var("THESEUS_DIALOG", "") };
+        unsafe { envvar::set_var("THESEUS_DIALOG_AUTO", "*:No") };
+        assert_eq!(boxes(ctx), [IDNO, IDNO], "answered by a rule");
+        unsafe { envvar::set_var("THESEUS_DIALOG", "fake") };
+        assert_eq!(boxes(ctx), [IDYES, IDYES], "the default button");
+    });
+}
