@@ -1167,7 +1167,8 @@ pub fn MoveFileExW(
 /// ReplaceFile: `replacement` takes `replaced`'s name, `replaced` going to `backup` first when
 /// one is named. Both must exist; a read-only or directory `replaced` and a replacement that
 /// can't be opened for writing and deleting (read-only, or open without sharing those) are
-/// refused before anything moves.
+/// refused before anything moves, as are a `replaced` not shared for deletion and a backup file
+/// in use.
 // Wine: dlls/kernelbase/file.c ReplaceFileW. Wine moves `replaced` aside to a temporary file
 // and deletes it before moving the replacement in; the host's rename replaces it in one step
 // (the same result, and `replaced` survives a failed move). The reserved arguments are ignored,
@@ -1218,6 +1219,24 @@ fn replace_file(
     }
     if super::share::conflicts(&super::share::key(replacement), 0xc001_0000, 0) {
         set_last_error(32); // ERROR_SHARING_VIOLATION
+        return false;
+    }
+    // What is in the way of `replaced` and `backup` is looked at before either file is renamed
+    // (testdata/file_replace.wine.txt): `replaced` must be shared for deletion, and a backup
+    // file that is open, however it is shared, or mapped isn't overwritten.
+    if super::share::delete_unshared(replaced) {
+        let why = "ReplaceFile: a handle on the replaced file doesn't share FILE_SHARE_DELETE";
+        super::share::log_refusal(replaced, 32, why);
+        set_last_error(32); // ERROR_SHARING_VIOLATION
+        return false;
+    }
+    if let Some(backup) = backup
+        && (super::share::is_open(backup)
+            || super::k32file3::is_mapped_key(&super::share::key(backup)))
+    {
+        let why = "ReplaceFile: the backup file is open or mapped";
+        super::share::log_refusal(backup, 5, why);
+        set_last_error(5); // ERROR_ACCESS_DENIED
         return false;
     }
     if let Some(backup) = backup {
