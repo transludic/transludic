@@ -422,6 +422,10 @@ mod pen_dash;
 mod scan_fill;
 mod stroke;
 #[cfg(test)]
+mod tests_blit_depths;
+#[cfg(all(test, feature = "x64"))]
+mod tests_blit_depths_x64;
+#[cfg(test)]
 mod tests_brush;
 #[cfg(test)]
 mod tests_char_dimensions;

@@ -99,8 +99,9 @@ pub fn StretchBlt(
     // Wine: dlls/win32u/bitblt.c NtGdiStretchBlt clears NOMIRRORBITMAP (615-619; it only keeps
     // a mirrored DC's bitmap the right way round: no RTL layouts here), and the dib driver
     // reads the ROP3 index, (rop >> 16) & 0xff, so CAPTUREBLT and the low word don't change what
-    // is drawn. What is drawn: any ROP3 (fill.rs rop3) into a 32-bit or a 1-bit bitmap, from
-    // any source depth read_pixels converts; the pattern is the DC's solid brush.
+    // is drawn. What is drawn: any ROP3 (fill.rs rop3) into a 32-, 24-, 16- or 1-bit bitmap,
+    // or an 8-bit one with a colour table, from any source depth read_pixels converts; the
+    // pattern is the DC's solid brush.
     let code = (rop.wrapping_shr(16) & 0xff) as u8;
     let pat = if rop_uses_pat(rop) {
         match super::fill::solid_brush_pixel(hdcDest, &bmp_dst) {
@@ -142,10 +143,14 @@ pub fn StretchBlt(
     } else if bmp_dst.bit_count == 1 && bmp_dst.dib {
         // Wine: convert_to_1 with the DIB's own two-entry table: the nearest entry.
         DstFormat::Mono1
+    } else if matches!(bmp_dst.bit_count, 16 | 24)
+        || (bmp_dst.bit_count == 8 && !bmp_dst.palette.is_empty())
+    {
+        DstFormat::Packed
     } else {
         crate::faked::faked!(
             "gdi32",
-            "StretchBlt/BitBlt into a bitmap other than a 32-bit or 1-bit one: nothing drawn"
+            "StretchBlt/BitBlt into a 4-bit bitmap, or an 8-bit one without a colour table: nothing drawn"
         );
         return true;
     };
@@ -169,7 +174,7 @@ pub fn StretchBlt(
             "StretchBlt in HALFTONE mode: sampled as COLORONCOLOR, not filtered"
         );
     }
-    if !matches!(into, DstFormat::Rgb32) && plan.combine.is_some() {
+    if matches!(into, DstFormat::MonoDdb { .. } | DstFormat::Mono1) && plan.combine.is_some() {
         // Wine converts to 1 bit first and then ANDs or ORs the bits; here the colours are
         // combined, then converted.
         crate::faked::faked!(
@@ -212,6 +217,23 @@ enum DstFormat {
     MonoDdb { bg: [u8; 3] },
     /// A 1-bit DIB: its nearest colour table entry.
     Mono1,
+    /// 8 bits with a colour table, 16 or 24 bits: the source is converted to the
+    /// destination's pixel values first, and those are what a stretch and a ROP combine.
+    Packed,
+}
+
+/// Whether a `src` pixel value means the same in `dst`, so that it is copied, not converted.
+fn same_format(src: &Bitmap, dst: &Bitmap) -> bool {
+    src.bit_count == dst.bit_count
+        && match dst.bit_count {
+            8 => super::fill::color_table(src)
+                .iter()
+                .map(|c| c.to_rgb())
+                .eq(super::fill::color_table(dst).iter().map(|c| c.to_rgb())),
+            16 => src.masks == dst.masks,
+            24 => true,
+            _ => false,
+        }
 }
 
 #[cfg(test)]
@@ -315,7 +337,12 @@ fn draw_plan(
     let raw32 = bmp_src.bit_count == 32 && bmp_src.bgrx && bmp_src.palette.is_empty();
     // A source row's columns x_lo..=x_hi as RGBA (cached: a stretch reads one row for several
     // destination rows); with raw32, the A slot holds the source's X byte.
+    // For a Packed destination, the destination's pixel values instead (little-endian).
     let mut cached: Option<u32> = None;
+    let packed = matches!(into, DstFormat::Packed);
+    let raw_packed = packed && same_format(bmp_src, bmp_dst);
+    // The last colour converted and its pixel: a colour table search is per colour change.
+    let mut last: Option<([u8; 3], u32)> = None;
     let mut read_row = |y: u32, row: &mut Vec<u8>| {
         if cached != Some(y) {
             let at = stored(bmp_src, y).saturating_sub(row_lo);
@@ -336,10 +363,39 @@ fn draw_plan(
                     }
                 }
             }
+            if raw_packed {
+                let start = usize::try_from(at)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(src_stride);
+                let src_row = src_pixels.get(start..).unwrap_or_default();
+                let xs = usize::try_from(x_lo).unwrap_or(usize::MAX)..;
+                for (x, d) in xs.zip(row.chunks_exact_mut(4)) {
+                    let v = super::fill::get_px(src_row, x, bmp_src.bit_count.into());
+                    for (d, s) in d.iter_mut().zip(v.to_le_bytes()) {
+                        *d = s;
+                    }
+                }
+            } else if packed {
+                for d in row.chunks_exact_mut(4) {
+                    let Some(&rgb) = d.first_chunk::<3>() else {
+                        continue;
+                    };
+                    let v = match last {
+                        Some((c, v)) if c == rgb => v,
+                        _ => super::fill::colorref_to_pixel(bmp_dst, rgb).unwrap_or(0),
+                    };
+                    last = Some((rgb, v));
+                    for (d, s) in d.iter_mut().zip(v.to_le_bytes()) {
+                        *d = s;
+                    }
+                }
+            }
             cached = Some(y);
         }
     };
     let dst_stride = usize::try_from(bmp_dst.stride()).unwrap_or(0);
+    // The bits of a destination pixel that isn't written 4 bytes at a time.
+    let bpp: u32 = if packed { bmp_dst.bit_count.into() } else { 1 };
     let mut out = vec![0u8; cols.len().saturating_mul(4)];
     for r in rows {
         // The source rows of this destination row, each read and folded in (plan's rules).
@@ -384,8 +440,9 @@ fn draw_plan(
             let Ok([r, g, b, a]) = <[u8; 4]>::try_from(v) else {
                 continue;
             };
-            let bit = match into {
+            let value = match into {
                 DstFormat::Rgb32 => None,
+                DstFormat::Packed => Some(u32::from_le_bytes([r, g, b, a])),
                 DstFormat::MonoDdb { bg } => {
                     // Wine: dlls/win32u/dibdrv/primitives.c convert_to_1 (rgb_to_pixel_mono):
                     // for a 32-bit DIB source, the full 32-bit pixel (including the 4th byte)
@@ -397,14 +454,15 @@ fn draw_plan(
                 }
             };
             let x = usize::try_from(c.dst).unwrap_or(usize::MAX);
-            if let Some(bit) = bit {
-                let bit = if copy {
-                    bit
+            if let Some(value) = value {
+                let value = if copy {
+                    value
                 } else {
-                    let d = super::fill::get_px(dst_row, x, 1);
-                    super::fill::rop3(rop.code, rop.pat, bit, d) & 1
+                    let d = super::fill::get_px(dst_row, x, bpp);
+                    super::fill::rop3(rop.code, rop.pat, value, d)
                 };
-                super::fill::set_px(dst_row, x, 1, bit);
+                // (set_px keeps the low `bpp` bits.)
+                super::fill::set_px(dst_row, x, bpp, value);
                 continue;
             }
             // A BI_BITFIELDS destination packs each colour through its masks (Wine:
@@ -436,7 +494,7 @@ fn draw_plan(
 pub type HBITMAP = HANDLE;
 
 #[win32_derive::dllexport(nolock)]
-pub fn CreateCompatibleBitmap(ctx: &mut Context, _hdc: HDC, cx: i32, cy: i32) -> HBITMAP {
+pub fn CreateCompatibleBitmap(ctx: &mut Context, hdc: HDC, cx: i32, cy: i32) -> HBITMAP {
     // Wine: dlls/gdi32/objects.c CreateCompatibleBitmap: a 0 width or height is the default
     // bitmap; then dlls/win32u/bitmap.c NtGdiCreateCompatibleBitmap -> NtGdiCreateBitmap: past
     // 0x7ffffff is ERROR_INVALID_PARAMETER, a negative size is its magnitude, and a size that
@@ -448,7 +506,25 @@ pub fn CreateCompatibleBitmap(ctx: &mut Context, _hdc: HDC, cx: i32, cy: i32) ->
         kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return HBITMAP::null();
     }
-    gdi32::new_bitmap(ctx, cx.unsigned_abs(), cy.unsigned_abs())
+    let (w, h) = (cx.unsigned_abs(), cy.unsigned_abs());
+    if has_monochrome_bitmap(hdc) {
+        return super::extra::new_bitmap_of(ctx, w, h, 1);
+    }
+    gdi32::new_bitmap(ctx, w, h)
+}
+
+/// Whether `hdc` is a memory DC with a 1-bit device bitmap selected, a new one's default
+/// included: its compatible bitmaps are monochrome (Microsoft, "CreateCompatibleBitmap
+/// function"). A screen's or window's DC has the screen's depth, whatever this implementation
+/// selects into it; a DIB section selected gets the screen's depth here (Windows makes a DIB
+/// section like it).
+fn has_monochrome_bitmap(hdc: HDC) -> bool {
+    let gdi = gdi32::lock();
+    gdi.dcs.get(hdc).is_some_and(|dc| {
+        !dc.display
+            && dc.hwnd == 0
+            && (dc.bitmap.0 == gdi.default_bitmap || super::ddb_bits::is_mono_ddb(&dc.bitmap.1))
+    })
 }
 
 /// CreateDiscardableBitmap: Win16 compatibility wrapper around CreateCompatibleBitmap.
@@ -653,7 +729,6 @@ pub fn SetDIBitsToDevice(
     pin.release(ctx);
     lines
 }
-
 // provenance: wine-port dlls/win32u/dib.c nulldrv_SetDIBitsToDevice (LGPL-2.1-or-later)
 /// SetDIBitsToDevice of an RLE8 or RLE4 image (Wine: nulldrv_SetDIBitsToDevice's RLE branch):
 /// StartScan and cLines don't matter (past the cLines == 0 check), the image decodes to
