@@ -457,6 +457,7 @@ pub fn IsDebuggerPresent(_ctx: &mut Context) -> bool {
 }
 
 // Lock-free in parallel mode (nolock, issue 2011): host monotonic clock read.
+// Wine: dlls/kernelbase/sync.c GetTickCount64
 #[win32_derive::dllexport(nolock)]
 pub fn GetTickCount64(_ctx: &mut Context) -> u64 {
     host::host().time() as u64
@@ -712,10 +713,12 @@ pub fn GetPhysicallyInstalledSystemMemory(ctx: &mut Context, TotalMemoryInKiloby
     true
 }
 
+// Wine: dlls/kernelbase/memory.c VirtualLock
 #[win32_derive::dllexport(nolock)]
 pub fn VirtualLock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
     true
 }
+// Wine: dlls/kernelbase/memory.c VirtualUnlock
 #[win32_derive::dllexport(nolock)]
 pub fn VirtualUnlock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
     true
