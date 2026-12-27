@@ -1544,9 +1544,11 @@ pub fn ReadProcessMemory(
     true
 }
 
-/// Writing this process's own memory. A source not wholly in mapped guest memory past the null
-/// page is ERROR_NOACCESS; a destination that isn't is ERROR_PARTIAL_COPY with nothing written.
-/// The memory of a child process isn't written (faked, ERROR_ACCESS_DENIED).
+/// Writing this process's own memory. A source or destination not wholly in mapped guest memory
+/// past the null page is FALSE with ERROR_PARTIAL_COPY and nothing written. The memory of a child
+/// process isn't written (faked, ERROR_ACCESS_DENIED).
+// Wine's test dlls/kernel32/tests/virtual.c ("test invalid source buffers": ERROR_PARTIAL_COPY,
+// 0 written; 0 bytes: TRUE).
 #[win32_derive::dllexport]
 pub fn WriteProcessMemory(
     ctx: &mut Context,
@@ -1567,7 +1569,7 @@ pub fn WriteProcessMemory(
     };
     let size = u32::try_from(nSize.0).ok();
     let Some(nSize) = size.filter(|&n| guest_range_mapped(lpBuffer, n)) else {
-        return done(ctx, 0, ERROR_NOACCESS);
+        return done(ctx, 0, ERROR_PARTIAL_COPY);
     };
     if !super::selfproc::allows(hProcess, super::selfproc::PROCESS_VM_WRITE) {
         return done(ctx, 0, 5); // ERROR_ACCESS_DENIED

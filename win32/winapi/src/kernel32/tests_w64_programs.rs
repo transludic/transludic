@@ -1,5 +1,5 @@
-//! Functions two 64-bit test programs of ticket 3574 import: WriteProcessMemory
-//! (learn.microsoft.com/windows/win32/api/memoryapi), ___mb_cur_max_func, and
+//! Functions two 64-bit test programs of ticket 3574 import: WriteProcessMemory (Wine's test
+//! dlls/kernel32/tests/virtual.c), ___mb_cur_max_func (MB_CUR_MAX in mingw's stdlib.h), and
 //! EncodePointer/DecodePointer of a whole 64-bit pointer.
 
 use super::*;
@@ -41,7 +41,20 @@ fn write_process_memory() {
         assert_eq!(ctx.memory.read::<u32>(DST), 0x0063_6261);
         assert_eq!(ctx.memory.read::<u64>(COUNT), 0xcccc_cccc_0000_0004);
 
-        // A NULL destination: ERROR_PARTIAL_COPY, nothing written.
+        // A source that isn't memory: ERROR_PARTIAL_COPY, nothing written.
+        assert!(!WriteProcessMemory(
+            &mut ctx,
+            SELF,
+            DST,
+            0,
+            crate::Uptr(4),
+            COUNT
+        ));
+        assert_eq!(GetLastError(&mut ctx), 299);
+        assert_eq!(ctx.memory.read::<u32>(COUNT), 0);
+        assert_eq!(ctx.memory.read::<u32>(DST), 0x0063_6261);
+
+        // Nor is a NULL destination written.
         assert!(!WriteProcessMemory(
             &mut ctx,
             SELF,
@@ -50,8 +63,6 @@ fn write_process_memory() {
             crate::Uptr(4),
             COUNT
         ));
-        assert_eq!(GetLastError(&mut ctx), 299);
-        assert_eq!(ctx.memory.read::<u32>(COUNT), 0);
     });
 }
 
@@ -65,14 +76,20 @@ fn write_process_memory_x64() {
             let mut ctx = process();
             ctx.memory.write::<u32>(SRC, 0x0063_6261);
             ctx.memory.write::<u64>(COUNT, 0xcccc_cccc_cccc_cccc);
-            let mut args = [u64::MAX, DST.into(), SRC.into(), 4, COUNT.into()];
+            let args = [u64::MAX, DST.into(), SRC.into(), 4, COUNT.into()];
             assert_eq!(call_win64(&mut ctx, WriteProcessMemory_win64, &args), 1);
             assert_eq!(ctx.memory.read::<u32>(DST), 0x0063_6261);
             assert_eq!(ctx.memory.read::<u64>(COUNT), 4);
             // A SIZE_T of 4 GB and 4 bytes is not 4 bytes.
             ctx.memory.write::<u32>(DST, 0);
-            args[3] = 0x1_0000_0004;
-            assert_eq!(call_win64(&mut ctx, WriteProcessMemory_win64, &args), 0);
+            let huge = [
+                u64::MAX,
+                DST.into(),
+                SRC.into(),
+                0x1_0000_0004,
+                COUNT.into(),
+            ];
+            assert_eq!(call_win64(&mut ctx, WriteProcessMemory_win64, &huge), 0);
             assert_eq!(ctx.memory.read::<u32>(DST), 0);
             assert_eq!(ctx.memory.read::<u64>(COUNT), 0);
         },

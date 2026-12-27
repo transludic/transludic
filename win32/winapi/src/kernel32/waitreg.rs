@@ -105,6 +105,8 @@ struct WaitState {
     /// A callback was granted (the wait was satisfied or timed out before any cancel) and
     /// hasn't returned.
     running: bool,
+    /// UnregisterWaitEx's completion event, to signal as the running callback returns (0: none).
+    completion: u32,
 }
 
 impl Wait {
@@ -360,7 +362,14 @@ fn register_wait(
             };
             let f = ctx.indirect32(Callback);
             super::thread::call_with_values(ctx, f, &[Context_.0, fired.into()]);
-            w.state().running = false;
+            let completion = {
+                let mut s = w.state();
+                s.running = false;
+                std::mem::take(&mut s.completion)
+            };
+            if completion != 0 {
+                super::SetEvent(ctx, HANDLE::from_raw(completion));
+            }
             // (UnregisterWaitEx may be waiting for this.)
             crate::gil::signal();
             if once {
@@ -429,6 +438,12 @@ pub(super) fn registered() -> usize {
 // ERROR_INVALID_HANDLE; from the callback: TRUE)
 #[win32_derive::dllexport]
 pub fn UnregisterWait(ctx: &mut Context, WaitHandle: u32) -> bool {
+    unregister(ctx, WaitHandle, 0)
+}
+
+/// UnregisterWait, leaving `completion` (an event, 0 none) to the wait thread if a callback is
+/// running: the thread signals it as the callback returns.
+fn unregister(ctx: &mut Context, WaitHandle: u32, completion: u32) -> bool {
     let Some(wait) = find(WaitHandle) else {
         set_last_error(ERROR_INVALID_HANDLE);
         return false;
@@ -441,6 +456,9 @@ pub fn UnregisterWait(ctx: &mut Context, WaitHandle: u32) -> bool {
     let was_running = {
         let mut s = wait.state();
         s.cancelled = true;
+        if s.running {
+            s.completion = completion;
+        }
         s.running
     };
     // (The thread's own reference keeps the event while it runs.)
@@ -454,30 +472,30 @@ pub fn UnregisterWait(ctx: &mut Context, WaitHandle: u32) -> bool {
     true
 }
 
-/// UnregisterWaitEx: UnregisterWait; with a completion event (INVALID_HANDLE_VALUE or an event)
-/// it first waits for a callback running on another thread, and is then TRUE. An event handle is
-/// signalled after that wait (Windows returns at once and signals it later: faked).
+/// UnregisterWaitEx: as UnregisterWait with a NULL completion event. With INVALID_HANDLE_VALUE
+/// it waits for a callback running on another thread, and is then TRUE. An event is signalled
+/// once no callback runs: at once (TRUE), or as the running one returns (FALSE with
+/// ERROR_IO_PENDING on another thread).
+// Wine's test dlls/ntdll/tests/threadpool.c (RtlDeregisterWaitEx with NULL, INVALID_HANDLE_VALUE
+// and an event, before the wait expired, after it and while the callback runs).
 #[win32_derive::dllexport]
 pub fn UnregisterWaitEx(ctx: &mut Context, WaitHandle: u32, CompletionEvent: u32) -> bool {
-    if CompletionEvent == 0 {
-        return UnregisterWait(ctx, WaitHandle);
-    }
-    let wait = find(WaitHandle);
-    let done = UnregisterWait(ctx, WaitHandle);
-    let Some(wait) = wait else {
+    let Some(wait) = find(WaitHandle) else {
+        set_last_error(ERROR_INVALID_HANDLE);
         return false;
     };
-    // Not done: a callback runs on another thread.
-    if !done && crate::gil::threaded() {
-        let _ = crate::gil::wait_until(None, || (!wait.state().running).then_some(()), || None);
+    if CompletionEvent == u32::MAX {
+        // Not done: a callback runs on another thread.
+        if !unregister(ctx, WaitHandle, 0) && crate::gil::threaded() {
+            let _ = crate::gil::wait_until(None, || (!wait.state().running).then_some(()), || None);
+        }
+        return true;
     }
-    if CompletionEvent != u32::MAX {
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "UnregisterWaitEx with an event: waits for the callback before signalling it"
-        );
+    let done = unregister(ctx, WaitHandle, CompletionEvent);
+    // (Read after unregistering: a callback that already returned took no event with it.)
+    let pending = wait.state().completion != 0;
+    if CompletionEvent != 0 && !pending && done {
         super::SetEvent(ctx, HANDLE::from_raw(CompletionEvent));
     }
-    true
+    done
 }

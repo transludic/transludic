@@ -370,6 +370,9 @@ fn signal_object_and_wait() {
 const SIGNAL: u32 = 0;
 const BLOCK: u32 = 1;
 const YIELD: u32 = 2;
+/// Signal WAIT_STARTED, sleep, then set WAIT_RETURNED (Wine's Sleep(50) before it returns).
+const SLOW: u32 = 3;
+static WAIT_RETURNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static WAIT_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(SIGNAL);
 static WAIT_STARTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// (thread id, Context, TimerOrWaitFired) of each callback, recorded as it starts.
@@ -393,6 +396,11 @@ fn install_wait_callback() {
                 BLOCK => {
                     super::SetEvent(ctx, HANDLE::from_raw(WAIT_STARTED.load(SeqCst)));
                     assert_eq!(super::WaitForSingleObject(ctx, event, u32::MAX), 0);
+                }
+                SLOW => {
+                    super::SetEvent(ctx, HANDLE::from_raw(WAIT_STARTED.load(SeqCst)));
+                    super::Sleep(ctx, 50);
+                    WAIT_RETURNED.store(true, SeqCst);
                 }
                 _ => super::Sleep(ctx, 1),
             }
@@ -423,32 +431,72 @@ fn wait_for_worker_exit(ctx: &mut Context, w: HANDLE) {
     wait_until(ctx, || super::lock().objects.get(w).is_none());
 }
 
-/// UnregisterWaitEx (Microsoft's threadpool wait functions): with INVALID_HANDLE_VALUE or a
-/// completion event it is TRUE once no callback runs, and the event is signalled.
+// Wine: ntdll/tests/threadpool.c RtlDeregisterWaitEx: before the wait is satisfied, with
+// INVALID_HANDLE_VALUE or an event, success; while the callback runs, INVALID_HANDLE_VALUE returns
+// success once it has returned, an event STATUS_PENDING at once and the event is signalled as the
+// callback returns. (Through kernel32 STATUS_PENDING is FALSE, ERROR_IO_PENDING.)
 #[test]
 fn unregister_wait_ex() {
     crate::test_util::in_own_process(concat!(module_path!(), "::unregister_wait_ex"), || {
+        use std::sync::atomic::Ordering::SeqCst;
         let mut ctx = thread_context();
         let ctx = &mut ctx;
         let cb = crate::test_util::CALLBACK_2;
-        let handle = super::CreateEventW(ctx, Ptr::new(0), true, false, Ptr::new(0));
+        let never = super::CreateEventW(ctx, Ptr::new(0), true, false, Ptr::new(0));
+        let go = super::CreateEventW(ctx, Ptr::new(0), true, true, Ptr::new(0));
+        let release = super::CreateEventW(ctx, Ptr::new(0), false, false, Ptr::new(0));
         let done = super::CreateEventW(ctx, Ptr::new(0), true, false, Ptr::new(0));
-        for completion in [u32::MAX, done.to_raw()] {
+        let started = super::CreateEventW(ctx, Ptr::new(0), false, false, Ptr::new(0));
+        WAIT_STARTED.store(started.to_raw(), SeqCst);
+        let register = |ctx: &mut Context, object: HANDLE| {
             let w = super::RegisterWaitForSingleObjectEx(
                 ctx,
-                handle,
+                object,
                 cb,
-                done.to_raw().into(),
+                release.to_raw().into(),
                 u32::MAX,
                 8,
             );
             assert!(!w.is_null());
+            w
+        };
+
+        // No callback running.
+        for completion in [u32::MAX, done.to_raw()] {
+            let w = register(ctx, never);
             assert!(super::UnregisterWaitEx(ctx, w.to_raw(), completion));
             wait_for_worker_exit(ctx, w);
         }
         assert_eq!(super::WaitForSingleObject(ctx, done, 0), 0);
-        assert!(!super::UnregisterWaitEx(ctx, 0, u32::MAX));
-        assert_eq!(super::GetLastError(ctx), 6);
+        assert!(super::ResetEvent(ctx, done));
+
+        // An event, the callback running.
+        WAIT_MODE.store(BLOCK, SeqCst);
+        let w = register(ctx, go);
+        assert_eq!(super::WaitForSingleObject(ctx, started, u32::MAX), 0);
+        set_last_error(0);
+        assert_eq!(
+            err_of(super::UnregisterWaitEx(ctx, w.to_raw(), done.to_raw())),
+            (false, 997)
+        );
+        assert_eq!(super::WaitForSingleObject(ctx, done, 0), 0x102);
+        assert!(super::SetEvent(ctx, release));
+        assert_eq!(super::WaitForSingleObject(ctx, done, u32::MAX), 0);
+        wait_for_worker_exit(ctx, w);
+
+        // INVALID_HANDLE_VALUE, the callback running.
+        WAIT_MODE.store(SLOW, SeqCst);
+        let w = register(ctx, go);
+        assert_eq!(super::WaitForSingleObject(ctx, started, u32::MAX), 0);
+        assert!(super::UnregisterWaitEx(ctx, w.to_raw(), u32::MAX));
+        assert!(WAIT_RETURNED.load(SeqCst));
+        wait_for_worker_exit(ctx, w);
+
+        set_last_error(0);
+        assert_eq!(
+            err_of(super::UnregisterWaitEx(ctx, 0, u32::MAX)),
+            (false, 6)
+        );
     });
 }
 
