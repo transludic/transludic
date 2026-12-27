@@ -36,6 +36,7 @@ mod dialog_wine;
 #[cfg(test)]
 mod dialog_wine_tests;
 mod display;
+mod dpi;
 mod edit;
 mod extra;
 mod frame_control;
@@ -301,6 +302,8 @@ mod tests_unimpl_constants;
 #[cfg(test)]
 mod tests_vkkeyscan;
 #[cfg(test)]
+mod tests_vulkan_window;
+#[cfg(test)]
 mod tests_wait_message;
 #[cfg(test)]
 mod tests_window_long_index;
@@ -312,6 +315,8 @@ mod tests_window_long_ptr_kept_x64;
 mod tests_window_long_ptr_review_x64;
 #[cfg(all(test, feature = "x64"))]
 mod tests_window_long_ptr_x64;
+#[cfg(test)]
+mod tests_window_messages_as_before;
 #[cfg(test)]
 mod tests_window_pos_changing;
 #[cfg(test)]
@@ -336,6 +341,7 @@ mod thread_input;
 mod tlj_basics_tests;
 #[cfg(test)]
 mod tljgaps_tests;
+mod vulkan;
 pub(crate) mod window;
 mod window_rgn;
 #[cfg(test)]
@@ -361,6 +367,7 @@ pub use cursor_file::*;
 pub use dde::*;
 pub use dialog::*;
 pub use display::*;
+pub use dpi::*;
 pub use extra::*;
 pub use frame_control::*;
 pub use input::*;
@@ -376,6 +383,7 @@ pub use resource::*;
 pub use sent::*;
 pub use sysparams::*;
 pub use text::*;
+pub use vulkan::*;
 pub use window::*;
 pub use window_rgn::*;
 pub use winstation::*;

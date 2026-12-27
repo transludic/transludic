@@ -426,6 +426,18 @@ pub enum Message {
     /// user32 tells the program another application took the foreground (WM_NCACTIVATE(FALSE),
     /// WM_ACTIVATE(WA_INACTIVE), WM_ACTIVATEAPP(FALSE), WM_KILLFOCUS). Issue 1626.
     Deactivate,
+    /// The user or the window manager gave the window this client size, or minimized or restored
+    /// it. Only for a program that uses the host's Vulkan (`use_vulkan`): the size of what it draws
+    /// follows (deusex-web plans/VULKAN.md 4.4). `Window::client_size` says which it is by the time
+    /// this is dealt with; that may be the one the program gave it.
+    #[cfg(not(target_family = "wasm"))]
+    Resized,
+    #[cfg(not(target_family = "wasm"))]
+    Minimized,
+    #[cfg(not(target_family = "wasm"))]
+    Restored {
+        maximized: bool,
+    },
 }
 
 /// A report for test runs (winapi crash.rs): `kind` "fail" (a failure: a JSON object) or
