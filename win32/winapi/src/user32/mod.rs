@@ -363,6 +363,14 @@ pub use dde::*;
 pub use dialog::*;
 pub use display::*;
 pub use extra::*;
+// Explicit, so these names are exported in place of the glob-imported ones.
+mod any_depth_calls;
+pub use any_depth_calls::{
+    CopyImage, CopyImage_POPS, CopyImage_STUB, CopyImage_stdcall, DrawIconEx, DrawIconEx_POPS,
+    DrawIconEx_STUB, DrawIconEx_stdcall,
+};
+#[cfg(feature = "x64")]
+pub use any_depth_calls::{CopyImage_win64, DrawIconEx_win64};
 pub use frame_control::*;
 pub use input::*;
 pub use legacy::*;

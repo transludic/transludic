@@ -5,6 +5,14 @@ use crate::{ABIReturn, FromABIParam, HANDLE, handle::Handles, locked_state::Lock
 pub(crate) mod anydepth;
 mod bitmap;
 pub use bitmap::*;
+// Explicit, so these names are exported in place of the glob-imported ones.
+mod any_depth_calls;
+pub use any_depth_calls::{
+    SetDIBits, SetDIBits_POPS, SetDIBits_STUB, SetDIBits_stdcall, SetDIBitsToDevice,
+    SetDIBitsToDevice_POPS, SetDIBitsToDevice_STUB, SetDIBitsToDevice_stdcall,
+};
+#[cfg(feature = "x64")]
+pub use any_depth_calls::{SetDIBits_win64, SetDIBitsToDevice_win64};
 mod blends;
 pub use blends::*;
 mod dc;
