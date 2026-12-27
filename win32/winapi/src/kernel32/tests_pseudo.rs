@@ -132,20 +132,51 @@ fn null_apc_routine_queues_nothing() {
             thread_ended(ended, 77, 0xdeadbeef);
             let routine = crate::test_util::CALLBACK_1;
             assert_eq!(
-                NtQueueApcThread(&mut ctx, ended, routine, 1, 0, 0),
+                NtQueueApcThread(
+                    &mut ctx,
+                    ended,
+                    routine,
+                    crate::Uptr(1),
+                    crate::Uptr(0),
+                    crate::Uptr(0)
+                ),
                 STATUS_UNSUCCESSFUL
             );
             assert_eq!(
-                NtQueueApcThread(&mut ctx, ended, 0, 0, 0, 0),
+                NtQueueApcThread(
+                    &mut ctx,
+                    ended,
+                    0,
+                    crate::Uptr(0),
+                    crate::Uptr(0),
+                    crate::Uptr(0)
+                ),
                 STATUS_UNSUCCESSFUL
             );
             let bogus = crate::HANDLE::from_raw(0xdeadbeef);
             assert_eq!(
-                NtQueueApcThread(&mut ctx, bogus, routine, 1, 0, 0),
+                NtQueueApcThread(
+                    &mut ctx,
+                    bogus,
+                    routine,
+                    crate::Uptr(1),
+                    crate::Uptr(0),
+                    crate::Uptr(0)
+                ),
                 STATUS_INVALID_HANDLE
             );
             let me = GetCurrentThread(&mut ctx);
-            assert_eq!(NtQueueApcThread(&mut ctx, me, 0, 0, 0, 0), 0);
+            assert_eq!(
+                NtQueueApcThread(
+                    &mut ctx,
+                    me,
+                    0,
+                    crate::Uptr(0),
+                    crate::Uptr(0),
+                    crate::Uptr(0)
+                ),
+                0
+            );
             assert!(!apc_pending(ctx.thread_id));
             assert_eq!(SleepEx(&mut ctx, 0, true), 0);
         },

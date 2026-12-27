@@ -496,9 +496,9 @@ pub fn NtQueueApcThread(
     ctx: &mut Context,
     handle: HANDLE,
     func: u32,
-    arg1: u32,
-    arg2: u32,
-    arg3: u32,
+    arg1: crate::Uptr,
+    arg2: crate::Uptr,
+    arg3: crate::Uptr,
 ) -> u32 {
     let Some(tid) = crate::kernel32::thread_of(ctx, handle) else {
         return STATUS_INVALID_HANDLE;
@@ -509,11 +509,7 @@ pub fn NtQueueApcThread(
     if func == 0 {
         return STATUS_SUCCESS;
     }
-    crate::kernel32::queue(
-        tid,
-        func,
-        vec![u64::from(arg1), u64::from(arg2), u64::from(arg3)],
-    );
+    crate::kernel32::queue(tid, func, vec![arg1.0, arg2.0, arg3.0]);
     STATUS_SUCCESS
 }
 
@@ -651,11 +647,25 @@ mod tests {
         crate::kernel32::init_state(0, 0..0);
         let me = HANDLE::from_raw(ctx.thread_handle);
         assert_eq!(
-            NtQueueApcThread(&mut ctx, HANDLE::from_raw(0x7777), 0x1000, 1, 2, 3),
+            NtQueueApcThread(
+                &mut ctx,
+                HANDLE::from_raw(0x7777),
+                0x1000,
+                crate::Uptr(1),
+                crate::Uptr(2),
+                crate::Uptr(3)
+            ),
             STATUS_INVALID_HANDLE
         );
         assert_eq!(
-            NtQueueApcThread(&mut ctx, me, 0x1000, 1, 2, 3),
+            NtQueueApcThread(
+                &mut ctx,
+                me,
+                0x1000,
+                crate::Uptr(1),
+                crate::Uptr(2),
+                crate::Uptr(3)
+            ),
             STATUS_SUCCESS
         );
         assert!(crate::kernel32::apc_pending(ctx.thread_id));
