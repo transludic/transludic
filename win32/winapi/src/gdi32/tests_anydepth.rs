@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! BitBlt into a 4-bit DIB section, into an 8-bit one whose colour table is gone, and into a
-//! 32-bit one with a table. Expected values follow from the formats: a 4-bit row holds two
-//! pixels a byte, the left one in the high half.
+//! 32-bit one with a table; TransparentBlt into an 8-bit one, from another DC and from its own.
+//! Expected values follow from the formats (a 4-bit row holds two pixels a byte, the left one
+//! in the high half) and from the source being read before the destination is written.
 // provenance: clean (no outside source; the 8-bit default table is this project's choice)
 
 use std::sync::Arc;
@@ -138,6 +139,81 @@ fn bitblt_into_thirty_two_bits_with_a_table_draws() {
             set_table(dc, bmp, Box::new([gdi32::COLORREF(0)]));
             assert!(gdi32::BitBlt(ctx, dc, 0, 0, 4, 1, from, 0, 0, SRCCOPY));
             assert_eq!(ctx.memory.read::<[u32; 4]>(bits), FOUR);
+        },
+    );
+}
+
+/// A DC with a new 5 x 3 top-down 8-bit DIB section selected (its rows 8 bytes, 3 of them
+/// padding), and where its bits are. Entries 1 and 5 are both red.
+fn eight_bits(ctx: &mut Context) -> (HDC, u32) {
+    let mut words = vec![40, 5, -3i32 as u32, 8 << 16 | 1, 0, 0, 0, 0, 0, 0];
+    words.extend([0, FOUR[0], FOUR[1], FOUR[2], FOUR[3], FOUR[0]]);
+    words.resize(10 + 256, 0);
+    let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    assert!(crate::guest::write_bytes(&mut ctx.memory, INFO, &bytes));
+    let dc = gdi32::CreateCompatibleDC(ctx, HDC::null());
+    let bmp = gdi32::CreateDIBSection(ctx, dc, Ptr::new(INFO), 0, Ptr::new(BITS_OUT), 0, 0);
+    assert!(!bmp.is_null());
+    gdi32::SelectObject(ctx, dc, bmp);
+    (dc, ctx.memory.read::<u32>(BITS_OUT))
+}
+
+#[test]
+fn transparent_blt_into_eight_bits_changes_no_byte_outside_its_rectangle() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::transparent_blt_into_eight_bits_changes_no_byte_outside_its_rectangle"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let from = source(ctx);
+            let (dc, bits) = eight_bits(ctx);
+            // The higher of the two red entries everywhere, and a mark in the padding.
+            let mut want = [[5u8, 5, 5, 5, 5, 0xee, 0xee, 0xee]; 3];
+            ctx.memory.write(bits, want);
+            // Red, green (the key), blue into (1, 1)..(4, 2).
+            assert!(crate::msimg32::TransparentBlt(
+                ctx, dc, 1, 1, 3, 1, from, 0, 0, 3, 1, 0x00ff00
+            ));
+            want[1][1] = 1;
+            want[1][3] = 3;
+            assert_eq!(ctx.memory.read::<[[u8; 8]; 3]>(bits), want);
+        },
+    );
+}
+
+#[test]
+fn transparent_blt_within_one_dc_reads_before_it_writes() {
+    crate::test_util::in_own_process(
+        concat!(
+            module_path!(),
+            "::transparent_blt_within_one_dc_reads_before_it_writes"
+        ),
+        || {
+            let mut ctx = setup();
+            let ctx = &mut ctx;
+            let (dc, bits) = eight_bits(ctx);
+            ctx.memory.write(bits, [[1u8; 8], [2u8; 8], [3u8; 8]]);
+            // Rows 0 and 1 go one row down; no pixel has the key, white.
+            assert!(crate::msimg32::TransparentBlt(
+                ctx,
+                dc,
+                0,
+                1,
+                5,
+                2,
+                dc,
+                0,
+                0,
+                5,
+                2,
+                0x00ff_ffff
+            ));
+            let got = ctx.memory.read::<[[u8; 8]; 3]>(bits);
+            assert_eq!(got[1][..5], [1; 5]);
+            assert_eq!(got[2][..5], [2; 5]);
         },
     );
 }

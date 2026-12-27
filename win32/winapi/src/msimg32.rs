@@ -38,25 +38,6 @@ pub fn TransparentBlt(
     hSrc: i32,
     crTransparent: u32,
 ) -> bool {
-    // Any other depth is drawn through a 32-bit stand-in.
-    if let Some(done) = gdi32::anydepth::through_32(ctx, hdcDest, |ctx| {
-        TransparentBlt(
-            ctx,
-            hdcDest,
-            xDest,
-            yDest,
-            wDest,
-            hDest,
-            hdcSrc,
-            xSrc,
-            ySrc,
-            wSrc,
-            hSrc,
-            crTransparent,
-        )
-    }) {
-        return done;
-    }
     if wDest < 0 || hDest < 0 || wSrc < 0 || hSrc < 0 {
         return false;
     }
@@ -74,14 +55,6 @@ pub fn TransparentBlt(
             "TransparentBlt on a DC with a clip region: drawn unclipped (Wine clips to it)"
         );
     }
-    if dst.bit_count != 32 {
-        // Left when no 32-bit stand-in could be made. Refused, not silently skipped.
-        crate::faked::faked!(
-            "msimg32",
-            "TransparentBlt to a destination bitmap that isn't 32-bit, for which no 32-bit stand-in could be made: refused (FALSE)"
-        );
-        return false;
-    }
     if wDest == 0 || hDest == 0 || wSrc == 0 || hSrc == 0 {
         return true;
     }
@@ -95,14 +68,40 @@ pub fn TransparentBlt(
         );
         return true;
     }
-    blit(
-        ctx,
-        &src,
-        &dst,
-        [xDest, yDest, wDest, hDest],
-        [xSrc, ySrc, wSrc, hSrc],
-        crTransparent,
-    );
+    let src = gdi32::anydepth::with_table(&src);
+    let (to, from) = ([xDest, yDest, wDest, hDest], [xSrc, ySrc, wSrc, hSrc]);
+    if gdi32::anydepth::plain_32(&dst) {
+        let stride = u64::from(dst.stride());
+        blit(
+            ctx,
+            &src,
+            &dst,
+            to,
+            from,
+            crTransparent,
+            |memory, x, y, [r, g, b]| {
+                let px = if dst.bgrx {
+                    [b, g, r, 0]
+                } else {
+                    [r, g, b, 0xff]
+                };
+                if let Some(at) = pixel_at(&dst, stride, x, y) {
+                    crate::guest::write_bytes(memory, at, &px);
+                }
+            },
+        );
+    } else {
+        let mut target = gdi32::anydepth::RgbPixels::new(&dst);
+        blit(
+            ctx,
+            &src,
+            &dst,
+            to,
+            from,
+            crTransparent,
+            |memory, x, y, rgb| target.put(memory, x, y, rgb),
+        );
+    }
     pin.release(ctx);
     true
 }
@@ -127,8 +126,28 @@ fn sample(src_at: i32, src_len: i32, d: i64, dst_len: i32) -> i64 {
     i64::from(src_at).saturating_add(scaled)
 }
 
+/// Where pixel (x, y), counted from the top, of the 32-bit bitmap `bmp` is.
+fn pixel_at(bmp: &gdi32::Bitmap, stride: u64, x: u32, y: u32) -> Option<u32> {
+    let at = u64::from(bmp.pixels)
+        .saturating_add(u64::from(row_index(bmp, y)).saturating_mul(stride))
+        .saturating_add(u64::from(x).saturating_mul(4));
+    u32::try_from(at).ok()
+}
+
+/// Whether the two bitmaps' pixels share guest memory.
+fn share_pixels(a: &gdi32::Bitmap, b: &gdi32::Bitmap) -> bool {
+    let range = |bmp: &gdi32::Bitmap| {
+        let lo = u64::from(bmp.pixels);
+        (lo, lo.saturating_add(bmp.pixels_len() as u64))
+    };
+    let ((a0, a1), (b0, b1)) = (range(a), range(b));
+    a0 < b1 && b0 < a1
+}
+
 /// TransparentBlt's copy, once the arguments are checked: every iteration is a pixel inside
-/// the destination bitmap (clipped first), and every source read inside the source's.
+/// the destination bitmap (clipped first), and every source read inside the source's. `put`
+/// stores one destination pixel. When source and destination share pixels, every source row
+/// is read before the first write.
 fn blit(
     ctx: &mut Context,
     src: &gdi32::Bitmap,
@@ -136,6 +155,7 @@ fn blit(
     [xd, yd, wd, hd]: [i32; 4],
     [xs, ys, ws, hs]: [i32; 4],
     cr: u32,
+    mut put: impl FnMut(&mut runtime::Memory, u32, u32, [u8; 3]),
 ) {
     let key = cr & 0x00ff_ffff;
     let cols = clip(xd, wd, dst.width);
@@ -160,21 +180,24 @@ fn blit(
         return;
     };
     let span = usize::try_from(sx1.saturating_sub(sx0)).unwrap_or(0);
-    let mut row = vec![0u8; span.saturating_mul(4)];
-    let dst_stride = u64::from(dst.stride());
-    for y in rows {
+    let row_len = span.saturating_mul(4);
+    // Destination row `y`'s source pixels into `row`: false for a row the source doesn't have.
+    let read = |memory: &runtime::Memory, y: i64, row: &mut [u8]| {
         let sy = sample(ys, hs, y.saturating_sub(i64::from(yd)), hd);
-        let Ok(sy) = u32::try_from(sy) else { continue };
-        if sy >= src.height {
-            continue;
-        }
-        let Some(src_pixels) = crate::guest::bytes(&ctx.memory, src.pixels, src.pixels_len())
-        else {
-            return;
+        let Ok(sy) = u32::try_from(sy) else {
+            return false;
         };
-        src.read_pixels(src_pixels, row_index(src, sy), sx0, sx1, &mut row);
-        let Ok(dy) = u32::try_from(y) else { continue };
-        let row_at = u64::from(row_index(dst, dy)).saturating_mul(dst_stride);
+        if sy >= src.height {
+            return false;
+        }
+        let Some(src_pixels) = crate::guest::bytes(memory, src.pixels, src.pixels_len()) else {
+            return false;
+        };
+        src.read_pixels(src_pixels, row_index(src, sy), sx0, sx1, row);
+        true
+    };
+    let mut write = |memory: &mut runtime::Memory, y: i64, row: &[u8]| {
+        let Ok(dy) = u32::try_from(y) else { return };
         for x in cols.clone() {
             let sx = sample(xs, ws, x.saturating_sub(i64::from(xd)), wd);
             let Some(i) = sx
@@ -190,17 +213,25 @@ fn blit(
             if u32::from_le_bytes([r, g, b, 0]) == key {
                 continue;
             }
-            let px = if dst.bgrx {
-                [b, g, r, 0]
-            } else {
-                [r, g, b, 0xff]
-            };
-            let Ok(x) = u64::try_from(x) else { continue };
-            let at = u64::from(dst.pixels)
-                .saturating_add(row_at)
-                .saturating_add(x.saturating_mul(4));
-            if let Ok(at) = u32::try_from(at) {
-                crate::guest::write_bytes(&mut ctx.memory, at, &px);
+            let Ok(x) = u32::try_from(x) else { continue };
+            put(memory, x, dy, [r, g, b]);
+        }
+    };
+    if share_pixels(src, dst) {
+        let held: Vec<(i64, Vec<u8>)> = rows
+            .filter_map(|y| {
+                let mut row = vec![0u8; row_len];
+                read(&ctx.memory, y, &mut row).then_some((y, row))
+            })
+            .collect();
+        for (y, row) in &held {
+            write(&mut ctx.memory, *y, row);
+        }
+    } else {
+        let mut row = vec![0u8; row_len];
+        for y in rows {
+            if read(&ctx.memory, y, &mut row) {
+                write(&mut ctx.memory, y, &row);
             }
         }
     }
@@ -236,14 +267,6 @@ pub fn AlphaBlend(
     hSrc: i32,
     ftn: u32, /* BLENDFUNCTION */
 ) -> bool {
-    // Any other depth is drawn through a 32-bit stand-in.
-    if let Some(done) = gdi32::anydepth::through_32(ctx, hdcDest, |ctx| {
-        AlphaBlend(
-            ctx, hdcDest, xDest, yDest, wDest, hDest, hdcSrc, xSrc, ySrc, wSrc, hSrc, ftn,
-        )
-    }) {
-        return done;
-    }
     let mut state = gdi32::lock();
     let Some(src_dc) = state.dcs.get(hdcSrc) else {
         return false;
@@ -251,7 +274,7 @@ pub fn AlphaBlend(
     let Some(dst_dc) = state.dcs.get(hdcDest) else {
         return false;
     };
-    let src = src_dc.bitmap().clone();
+    let src = gdi32::anydepth::with_table(src_dc.bitmap());
     let dst = dst_dc.bitmap().clone();
     let pin = state.pin_pixels(&[src.pixels, dst.pixels]);
     drop(state);
@@ -289,13 +312,6 @@ pub fn AlphaBlend(
     let src_alpha = ftn.wrapping_shr(24) & AC_SRC_ALPHA != 0;
     if src_alpha && src.bit_count != 32 {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
-        return false;
-    }
-    if dst.bit_count != 32 {
-        crate::faked::faked!(
-            "msimg32",
-            "AlphaBlend to a destination bitmap that isn't 32-bit, for which no 32-bit stand-in could be made: refused (FALSE)"
-        );
         return false;
     }
     if wDest == 0 || hDest == 0 || wSrc == 0 || hSrc == 0 {
@@ -351,42 +367,57 @@ pub fn AlphaBlend(
                 .collect(),
         );
     }
-    let dst_stride = u64::from(dst.stride());
-    for (&(dy, _), line) in rows.iter().zip(&sampled) {
-        let row_at = u64::from(row_index(&dst, dy)).saturating_mul(dst_stride);
-        for (&(dx, _), &s) in cols.iter().zip(line) {
-            let at = u64::from(dst.pixels)
-                .saturating_add(row_at)
-                .saturating_add(u64::from(dx).saturating_mul(4));
-            let Ok(at) = u32::try_from(at) else { continue };
-            let Some(bytes) =
-                crate::guest::bytes(&ctx.memory, at, 4).and_then(|b| <[u8; 4]>::try_from(b).ok())
-            else {
-                continue;
-            };
-            // As an A8R8G8B8 DWORD: a B,G,R,A DIB is one already; our R,G,B,A surfaces reorder.
-            let d = if dst.bgrx {
-                u32::from_le_bytes(bytes)
-            } else {
-                let [r, g, b, a] = bytes;
-                u32::from_be_bytes([a, r, g, b])
-            };
-            let v = if src_alpha {
-                if constant == 255 {
-                    blend_argb(d, s)
+    // Source pixel `s` over destination pixel `d`, both A8R8G8B8.
+    let mix = |d: u32, s: u32| {
+        if !src_alpha {
+            blend_argb_constant_alpha(d, s, constant)
+        } else if constant == 255 {
+            blend_argb(d, s)
+        } else {
+            blend_argb_alpha(d, s, constant)
+        }
+    };
+    if gdi32::anydepth::plain_32(&dst) {
+        let dst_stride = u64::from(dst.stride());
+        for (&(dy, _), line) in rows.iter().zip(&sampled) {
+            for (&(dx, _), &s) in cols.iter().zip(line) {
+                let Some(at) = pixel_at(&dst, dst_stride, dx, dy) else {
+                    continue;
+                };
+                let Some(bytes) = crate::guest::bytes(&ctx.memory, at, 4)
+                    .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                else {
+                    continue;
+                };
+                // As an A8R8G8B8 DWORD: a B,G,R,A DIB is one already; our R,G,B,A surfaces
+                // reorder.
+                let d = if dst.bgrx {
+                    u32::from_le_bytes(bytes)
                 } else {
-                    blend_argb_alpha(d, s, constant)
-                }
-            } else {
-                blend_argb_constant_alpha(d, s, constant)
-            };
-            let out = if dst.bgrx {
-                v.to_le_bytes()
-            } else {
-                let [a, r, g, b] = v.to_be_bytes();
-                [r, g, b, a]
-            };
-            crate::guest::write_bytes(&mut ctx.memory, at, &out);
+                    let [r, g, b, a] = bytes;
+                    u32::from_be_bytes([a, r, g, b])
+                };
+                let v = mix(d, s);
+                let out = if dst.bgrx {
+                    v.to_le_bytes()
+                } else {
+                    let [a, r, g, b] = v.to_be_bytes();
+                    [r, g, b, a]
+                };
+                crate::guest::write_bytes(&mut ctx.memory, at, &out);
+            }
+        }
+    } else {
+        // No alpha is kept in these formats: the destination's counts as 0.
+        let mut target = gdi32::anydepth::RgbPixels::new(&dst);
+        for (&(dy, _), line) in rows.iter().zip(&sampled) {
+            for (&(dx, _), &s) in cols.iter().zip(line) {
+                let Some([r, g, b]) = target.get(&ctx.memory, dx, dy) else {
+                    continue;
+                };
+                let [_, r, g, b] = mix(u32::from_be_bytes([0, r, g, b]), s).to_be_bytes();
+                target.put(&mut ctx.memory, dx, dy, [r, g, b]);
+            }
         }
     }
     pin.release(ctx);

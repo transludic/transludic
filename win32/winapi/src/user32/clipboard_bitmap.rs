@@ -274,7 +274,7 @@ impl Dib {
             foreign_bits: false,
             pitch: None,
         };
-        gdi32::anydepth::device_bitmap(ctx, &source, &self.bits, self.width, height)
+        gdi32::anydepth::device_bitmap(ctx, &source, &self.bits, self.width, height, 32)
             .map(|h| h.to_raw())
     }
 }
