@@ -1,12 +1,12 @@
 //! A 32-bit caller and a 64-bit one get the same answers from strerror, printf and sscanf: the
-//! calls of one C program (tickets 0729 and 3574) against what it printed with Microsoft's
+//! calls of one C program (ticket 3574) against what it printed with Microsoft's
 //! msvcrt.dll 6.00.8397.0 (32-bit, run under Wine 12.0-rc1; msvcr71 printed the same).
 // provenance: clean Microsoft msvcrt.dll 6.00 / msvcr71.dll 7.10 strerror, printf, scanf (observed)
 
 use super::printf::*;
 use super::scanf::*;
 use super::string::*;
-use crate::test_util::{STACK, context};
+use crate::test_util::{STACK, context, in_own_process};
 use runtime::Context;
 
 /// The recording, without its two header lines.
@@ -185,19 +185,30 @@ fn run(ctx: &mut Context, long: bool) -> String {
     out
 }
 
+// In their own processes: strerror's buffer is per thread id, across contexts.
 #[test]
 fn a_32_bit_caller_gets_the_recorded_lines() {
-    let mut ctx = context();
-    assert_eq!(run(&mut ctx, false), RECORDED);
+    in_own_process(
+        concat!(module_path!(), "::a_32_bit_caller_gets_the_recorded_lines"),
+        || {
+            let mut ctx = context();
+            assert_eq!(run(&mut ctx, false), RECORDED);
+        },
+    );
 }
 
 #[cfg(feature = "x64")]
 #[test]
 fn a_64_bit_caller_gets_the_recorded_lines() {
-    let mut ctx = context();
-    let recorded: String = RECORDED
-        .split_inclusive('\n')
-        .filter(|l| !l.starts_with("%.4p"))
-        .collect();
-    assert_eq!(run(&mut ctx, true), recorded);
+    in_own_process(
+        concat!(module_path!(), "::a_64_bit_caller_gets_the_recorded_lines"),
+        || {
+            let mut ctx = context();
+            let recorded: String = RECORDED
+                .split_inclusive('\n')
+                .filter(|l| !l.starts_with("%.4p"))
+                .collect();
+            assert_eq!(run(&mut ctx, true), recorded);
+        },
+    );
 }
