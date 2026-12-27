@@ -143,14 +143,6 @@ d3d6/ddraw.rs::IDirectDraw4::GetDeviceIdentifier::arith::identifier+1048 1
 d3d6/ddraw.rs::IDirectDraw4::GetDeviceIdentifier::arith::identifier+512 1
 d3d6/ddraw.rs::IDirectDraw4::GetDeviceIdentifier::slice::ctx.memory[at..][..s.len()] 1 # burn-down (panicburn, issue 0462): guest slice by a computed length
 d3d6/ddraw.rs::IDirectDraw4::GetDeviceIdentifier::guest-mem::ctx.memory[identifier..][..1064] 1
-d3d6/ddraw.rs::IDirectDrawGammaControl::GetGammaRamp::arith::((i%256)*257) 1
-d3d6/ddraw.rs::IDirectDrawGammaControl::GetGammaRamp::arith::gamma_ramp+2*i 1
-d3d6/ddraw.rs::IDirectDrawGammaControl::GetGammaRamp::index::r[iasusize] 1
-d3d6/ddraw.rs::IDirectDrawGammaControl::SetGammaRamp::arith::gamma_ramp+2*i 1
-d3d6/ddraw.rs::IDirectDrawGammaControl::SetGammaRamp::index::ramp[0] 1
-d3d6/ddraw.rs::IDirectDrawGammaControl::SetGammaRamp::index::ramp[128] 1
-d3d6/ddraw.rs::IDirectDrawGammaControl::SetGammaRamp::index::ramp[255] 1
-d3d6/ddraw.rs::IDirectDrawGammaControl::SetGammaRamp::index::ramp[64] 1
 d3d6/ddraw.rs::IDirectDrawPalette::GetEntries::arith::(dwBase+i) 1
 d3d6/ddraw.rs::IDirectDrawPalette::GetEntries::arith::lpEntries+4*i 1
 d3d6/ddraw.rs::IDirectDrawPalette::GetEntries::index::p[(dwBase+i)asusize] 1
@@ -532,8 +524,6 @@ d3d9/glsl.rs::pixel::index::g.ps_key.tex_types[n] 1
 d3d9/glsl.rs::swz_str::index::c[kasusize] 1
 d3d9/mod.rs::IDirect3DDevice9::CreatePixelShader::slice::blob[..4] 1
 d3d9/mod.rs::IDirect3DDevice9::CreateVertexShader::slice::blob[..4] 1
-d3d9/mod.rs::IDirect3DDevice9::GetGammaRamp::arith::(i*257) 1
-d3d9/mod.rs::IDirect3DDevice9::GetGammaRamp::arith::pRamp+512*c+2*i 1
 d3d9/mod.rs::IDirect3DDevice9::GetPixelShaderConstantB::arith::(StartRegister+i) 1
 d3d9/mod.rs::IDirect3DDevice9::GetPixelShaderConstantB::arith::pConstantData+4*i 1
 d3d9/mod.rs::IDirect3DDevice9::GetPixelShaderConstantB::index::st.ps_const_b[(StartRegister+i)asusize] 1
@@ -942,8 +932,6 @@ faked.rs::json_str::arith::s.len().min(max)+2 1  # moved from crash.rs (crate sp
 fxhash.rs::FxHasher::write::slice::w[..rest.len()] 1
 fxhash.rs::FxHasher::write::unwrap::w.try_into().unwrap() 1
 gdi32/object.rs::Object::unwrap_brush::explicit::panic!() 1
-gdi32/pixelformat.rs::GetDeviceGammaRamp::arith::(i*257) 1
-gdi32/pixelformat.rs::GetDeviceGammaRamp::arith::ramp+2*(c*256+i) 1
 gil.rs::acquire_turn::unwrap::TURN.lock().unwrap() 1
 gil.rs::idle_turn::arith::IDLE_TURNS.fetch_add(1,Ordering::Relaxed)+1 1
 gil.rs::idle_turn::arith::OTHERS.load(Ordering::Relaxed)+1 1
