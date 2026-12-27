@@ -66,6 +66,10 @@ pub struct Mouse {
     /// Cursor position in client coordinates.
     pub x: i32,
     pub y: i32,
+    /// How far the host's pointer is past (x, y), where ClipCursor holds the cursor: the
+    /// motion of its next position is measured from the pointer, not the held cursor. (0, 0)
+    /// without a clip, and after the program or a relative motion placed the cursor.
+    pub(super) host_ahead: (i32, i32),
     /// Movement accumulated since DirectInput last read it. DirectInput mice
     /// report relative motion, so reading resets this.
     dx: i32,
@@ -114,6 +118,7 @@ impl Default for Mouse {
         Mouse {
             x: 0,
             y: 0,
+            host_ahead: (0, 0),
             dx: 0,
             dy: 0,
             buttons: [0; MOUSE_BUTTONS],
@@ -270,8 +275,29 @@ impl Mouse {
     pub fn rebase(&mut self, x: i32, y: i32) {
         self.x = x;
         self.y = y;
+        self.host_ahead = (0, 0);
         self.have_position = true;
         self.own_cursor = None;
+    }
+
+    /// Keep the cursor inside the clip rect (ClipCursor), with no relative motion: what it held
+    /// back stays in `host_ahead`.
+    pub fn hold(&mut self) {
+        let (x, y) = super::cursor_clip::hold_canvas(self.x, self.y);
+        self.host_ahead = (
+            self.host_ahead.0.saturating_add(self.x.saturating_sub(x)),
+            self.host_ahead.1.saturating_add(self.y.saturating_sub(y)),
+        );
+        self.x = x;
+        self.y = y;
+    }
+
+    /// Where the host's pointer is: the cursor, or past it by what the clip holds back.
+    pub fn pointer(&self) -> (i32, i32) {
+        (
+            self.x.saturating_add(self.host_ahead.0),
+            self.y.saturating_add(self.host_ahead.1),
+        )
     }
 
     /// Move the tracked cursor without generating relative motion, so a
@@ -279,6 +305,7 @@ impl Mouse {
     pub fn warp(&mut self, x: i32, y: i32) {
         self.x = x;
         self.y = y;
+        self.host_ahead = (0, 0);
         self.have_position = true;
         self.warped = true;
     }
@@ -823,6 +850,7 @@ impl Input {
 
     pub fn on_mouse(&mut self, mouse: &host::MouseMessage) {
         self.move_to(mouse.x as i32, mouse.y as i32);
+        self.mouse.hold();
         self.set_buttons(mouse.buttons, mouse.time);
     }
 
@@ -830,7 +858,8 @@ impl Input {
     /// the motion.
     pub fn move_to(&mut self, x: i32, y: i32) {
         if self.mouse.have_position {
-            let (dx, dy) = (x - self.mouse.x, y - self.mouse.y);
+            let (px, py) = self.mouse.pointer();
+            let (dx, dy) = (x.saturating_sub(px), y.saturating_sub(py));
             if (dx, dy) != (0, 0) {
                 self.mouse.buttons_first();
             }
@@ -852,6 +881,7 @@ impl Input {
         self.mouse.have_position = true;
         self.mouse.x = x;
         self.mouse.y = y;
+        self.mouse.host_ahead = (0, 0);
     }
 
     /// Relative motion (under the browser's pointer lock) that user32's cursor didn't follow,

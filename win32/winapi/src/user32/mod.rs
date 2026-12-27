@@ -137,6 +137,10 @@ mod tests_class_sys_color;
 #[cfg(test)]
 mod tests_clip_cursor;
 #[cfg(test)]
+mod tests_clip_hold;
+#[cfg(all(test, feature = "x64"))]
+mod tests_clip_hold_x64;
+#[cfg(test)]
 mod tests_create_builtin_class;
 #[cfg(test)]
 mod tests_create_maximized;

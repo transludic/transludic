@@ -707,6 +707,10 @@ impl MessageQueue {
         if raw && let Some(event) = super::rawinput::mouse_from_host(&msg) {
             self.push_raw(event);
         }
+        // A synthesized position (SendInput, mouse_event) moves the cursor from where it is.
+        if !raw && matches!(msg, host::Message::MouseMove(_)) {
+            state().input.borrow_mut().mouse.host_ahead = (0, 0);
+        }
         match msg {
             host::Message::MouseTo { x, y, home } => return self.cursor_to(x, y, home),
             host::Message::MouseRebase { x, y } => return self.rebase(x, y),
@@ -740,12 +744,13 @@ impl MessageQueue {
             _ => {}
         }
         // Pointer-lock input, relative to the cursor user32 tracks.
-        let msg = {
+        let mut msg = {
+            // (The host pointer's place, so a button moves nothing; held again below.)
             let cursor = |m: host::MouseMessage| {
-                let mouse = &state().input.borrow().mouse;
+                let (x, y) = state().input.borrow().mouse.pointer();
                 host::MouseMessage {
-                    x: mouse.x as u32,
-                    y: mouse.y as u32,
+                    x: x as u32,
+                    y: y as u32,
                     ..m
                 }
             };
@@ -757,7 +762,11 @@ impl MessageQueue {
                     // program draws from that motion, as Halo's, clamps to its own screen, and
                     // a view keeps turning).
                     let mut input = state().input.borrow_mut();
-                    let to = input.mouse.moved(dx, dy);
+                    // Relative motion goes from where the cursor is, held by a clip or not.
+                    input.mouse.host_ahead = (0, 0);
+                    let mut to = input.mouse.moved(dx, dy);
+                    let (x, y) = super::cursor_clip::hold_canvas(to.x as i32, to.y as i32);
+                    (to.x, to.y) = (x as u32, y as u32);
                     // (Wrapping: host motion and positions are i32 the host chose.)
                     let beyond = (
                         dx.wrapping_sub((to.x as i32).wrapping_sub(input.mouse.x)),
@@ -788,12 +797,16 @@ impl MessageQueue {
         // same state, and this is the only place host events are consumed.
         {
             let mut input = state().input.borrow_mut();
-            match &msg {
+            match &mut msg {
                 host::Message::KeyDown(key) => input.on_key(key, true),
                 host::Message::KeyUp(key) => input.on_key(key, false),
                 host::Message::MouseDown(mouse)
                 | host::Message::MouseUp(mouse)
-                | host::Message::MouseMove(mouse) => input.on_mouse(mouse),
+                | host::Message::MouseMove(mouse) => {
+                    input.on_mouse(mouse);
+                    // The message has the cursor's position, which a clip may hold short.
+                    (mouse.x, mouse.y) = (input.mouse.x as u32, input.mouse.y as u32);
+                }
                 _ => {}
             }
         }
@@ -906,7 +919,10 @@ impl MessageQueue {
                 // from user32's cursor to (x, y) in reads it moves its cursor by exactly, so the
                 // cursor it draws keeps under the pointer after one homing (the page then homes only
                 // a click after a rebase: a homing in a 3D view turns it).
-                let (x0, y0) = (input.mouse.x, input.mouse.y);
+                let (x0, y0) = input.mouse.pointer();
+                input.mouse.host_ahead = (0, 0);
+                input.mouse.x = x0;
+                input.mouse.y = y0;
                 let signed = |d: i32| -> Vec<i32> {
                     let reads = dinput_reads(d.saturating_abs(), *DINPUT_ACCEL);
                     reads
@@ -938,6 +954,8 @@ impl MessageQueue {
                 .filter(|&s| s > 0)
                 .unwrap_or(1)
         });
+        // (The moves below are the program's cursor's, each from where the last one ended.)
+        input.mouse.host_ahead = (0, 0);
         let (x0, y0) = (input.mouse.x, input.mouse.y);
         let mut path = Vec::new();
         let (fx, fy) = match input.mouse.own_cursor {
@@ -997,6 +1015,7 @@ impl MessageQueue {
                 pt,
             });
         }
+        state().input.borrow_mut().mouse.hold();
     }
 
     /// The pointer is at (x, y), and where it was before is stale (host::Message::MouseRebase):
@@ -1038,6 +1057,7 @@ impl MessageQueue {
             return self.cursor_to(x, y, true);
         }
         input.mouse.rebase(x, y);
+        input.mouse.hold();
     }
 
     /// The wheel turned (host::Message::MouseWheel): WM_MOUSEWHEEL, at the cursor.

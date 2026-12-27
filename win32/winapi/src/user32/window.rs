@@ -2264,11 +2264,8 @@ pub fn SetCursorPos(_ctx: &mut Context, X: i32, Y: i32) -> bool {
     // We can't warp the host's cursor, but tracking where the app put it keeps
     // GetCursorPos and DirectInput's relative motion consistent with each other.
     let (ox, oy) = canvas_origin();
-    state()
-        .input
-        .borrow_mut()
-        .mouse
-        .warp(X.wrapping_sub(ox), Y.wrapping_sub(oy));
+    let (x, y) = super::cursor_clip::hold_canvas(X.wrapping_sub(ox), Y.wrapping_sub(oy));
+    state().input.borrow_mut().mouse.warp(x, y);
     true
 }
 
@@ -2282,7 +2279,7 @@ pub fn GetCursorPos(ctx: &mut Context, lpPoint: Ptr<POINT>) -> bool {
     };
     // Wine: dlls/win32u/input.c NtUserGetCursorPos: screen coordinates.
     let (ox, oy) = canvas_origin();
-    lpPoint
+    let written = lpPoint
         .write(
             &mut ctx.memory,
             POINT {
@@ -2290,7 +2287,12 @@ pub fn GetCursorPos(ctx: &mut Context, lpPoint: Ptr<POINT>) -> bool {
                 y: y.wrapping_add(oy),
             },
         )
-        .is_some()
+        .is_some();
+    if !written {
+        // (Wine: dlls/user32/tests/input.c test_SetCursorPos, ERROR_NOACCESS for NULL.)
+        crate::kernel32::set_last_error(998);
+    }
+    written
 }
 
 /// Wine: dlls/win32u/input.c NtUserGetCursorInfo: a null pointer fails; otherwise the global
