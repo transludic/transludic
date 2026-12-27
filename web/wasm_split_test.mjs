@@ -109,6 +109,12 @@ try {
   assert.equal(r.rc, 1, r.out);
   assert.match(r.out, /1 calls into code of a module that may not be loaded/);
 
+  // ThinLTO renames an internal function (a large function's second body) when a caller in another module uses it.
+  const tm = "tm_10201000.llvm.15019476369871411100", call = (n) => `(call $"${n}" (local.get 0))`;
+  r = split([core[0], soft[0], ["tr_10201000", call(tm)], [tm, call("tr_10201a40")], "tr_10201a40"]);
+  assert.equal(r.rc, 0, r.out);
+  assert.deepEqual(r.moved, { softdrv: [soft[0], "tr_10201000", tm, "tr_10201a40"] });
+
   // One with an address in no translated function stays, and is reported.
   r = split([...core, ...soft, "t_401000", "t_7ffe0000", "t_10201000"]);
   assert.equal(r.rc, 0, r.out);

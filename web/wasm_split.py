@@ -166,9 +166,10 @@ def table_functions(d):
 
 # A translated function's Rust name, in whichever crate and part; and the LLVM functions of tc's IR
 # mode, whatever their kind: tc names each <kind>_<guest address of the function, or of the part of
-# one, that it holds>[_<more>]. The kinds aren't listed here: a new one would then stay behind.
+# one, that it holds>[_<more>], and ThinLTO adds .llvm.<hash> to an internal one that another module
+# uses. The kinds aren't listed here: a new one would then stay behind.
 RUST_NAME = re.compile(r"::generated::(?:(?:part|cold)_\d+::)?f_([0-9a-f]+)$")
-IR_NAME = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z][a-z0-9]*)*?_([0-9a-f]{4,8})(?:_\w*)?$")
+IR_NAME = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z][a-z0-9]*)*?_([0-9a-f]{4,8})(?:_\w*)?(?:\.[\w.]+)?$")
 # How far past the start of a program's last translated function an address can still be in it.
 LAST_FUNCTION = 1 << 20
 # What the modules may use (the same for each of Binaryen's tools).
