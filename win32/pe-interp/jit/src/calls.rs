@@ -316,8 +316,22 @@ impl Row {
         } else {
             ""
         };
+        // LLVM saves RBP around a call that clobbers it (`"no_callee_saved_registers"`) with
+        // `pushq %rbp` plus an 8-byte alignment pad. With `"probe-stack"="inline-asm"`, that
+        // padding is a pseudo-instruction expanded only in prologues, so around calls it emits
+        // nothing — leaving RSP 8 mod 16 before `callq` and corrupting DWARF CFA. Any frame
+        // pointer in an x86-64 register body (dynamic 32-byte realignment for AVX2 256-bit
+        // temporaries, or `-frame-pointer=all` / `-frame-pointer=non-leaf`) triggers this fault.
+        // All tc allocas are <= 16-byte aligned, so `"no-realign-stack"` + `"frame-pointer"="none"`
+        // keeps 16-byte RSP and valid CFI while spilling 256-bit YMM values with unaligned
+        // `vmovups`/`vmovdqu` and ignoring `-frame-pointer=*` on register bodies.
+        let no_realign = if self.arch == "x86_64" {
+            " \"no-realign-stack\" \"frame-pointer\"=\"none\""
+        } else {
+            ""
+        };
         format!(
-            "define {linkage}{}{} @{name}({}){}{probe}{more} {{\n",
+            "define {linkage}{}{} @{name}({}){}{probe}{no_realign}{more} {{\n",
             space(self.convention),
             self.result(),
             self.list(
