@@ -106,6 +106,8 @@ mod tests;
 #[cfg(test)]
 mod tests_aligned;
 #[cfg(test)]
+mod tests_crt_edges;
+#[cfg(test)]
 mod tests_crt_misc;
 #[cfg(test)]
 mod tests_path_mbcs;
