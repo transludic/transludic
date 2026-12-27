@@ -243,15 +243,17 @@ pub(crate) fn throw_from_builtin(
     make(ctx, object);
     let args = [CXX_FRAME_MAGIC_VC6, object, ty];
     // cdecl: on return only the marker address is gone.
-    let handler = crate::kernel32::raise(
+    match crate::kernel32::dispatch_exception(
         ctx,
         CXX_EXCEPTION,
         EXCEPTION_NONCONTINUABLE,
         &args,
         ret,
         esp.wrapping_add(4),
-    );
-    ctx.redirect = handler;
+    ) {
+        crate::kernel32::DispatchResult::ContinueHere => {}
+        crate::kernel32::DispatchResult::Transfer(target) => ctx.redirect = target,
+    }
     Cont(Context::return_from_x86, 0)
 }
 
@@ -526,11 +528,29 @@ fn call_catch_block(
             wr(ctx, nested.wrapping_add(o), v);
         }
         set_chain_head(ctx, nested);
-        wr(ctx, nested.wrapping_sub(4), nested);
-        wr(ctx, nested.wrapping_sub(8), CXX_AFTER_CATCH);
-        ctx.cpu.regs.esp = nested.wrapping_sub(8);
+        // Run the catch funclet nested on top of the live frames (as Windows' _CallCatchBlock2
+        // does). On normal return eax holds the continuation address in the catching function:
+        // clean up the nested frame and exception object, restore the catching frame's esp/ebp,
+        // and return the single final continuation address to jump to.
+        ctx.cpu.regs.esp = nested.wrapping_sub(4);
         ctx.cpu.regs.ebp = frame.wrapping_add(12);
-        return Some(handler);
+        let f = ctx.indirect32(handler);
+        match ctx.call_seh_handler(f, &[]) {
+            Ok(()) => {
+                let continuation = ctx.cpu.regs.eax;
+                let prev = rd(ctx, nested);
+                set_chain_head(ctx, prev);
+                let saved = rd(ctx, nested.wrapping_add(NF_SAVE_ESP));
+                wr(ctx, frame.wrapping_sub(4), saved);
+                unregister_exception_object(ctx, nested, fi_rec, fi_context, false);
+                log::trace!("done, continuing at {continuation:#x}");
+                ctx.cpu.regs.esp = rd(ctx, frame.wrapping_sub(4));
+                ctx.cpu.regs.ebp = frame.wrapping_add(12);
+                ctx.jump_frame = ctx.cpu.regs.esp;
+                return Some(continuation);
+            }
+            Err(target) => return Some(target),
+        }
     }
     with_thread(ctx, |t| {
         t.processing_throw = t.processing_throw.saturating_sub(1)
@@ -714,7 +734,12 @@ pub fn cxx_catch_nested_handler(ctx: &mut Context) -> Cont {
             ctx.cpu.regs.esp = esp.wrapping_add(4); // cdecl: the caller removes the arguments
             ctx.indirect32(ret)
         }
-        Outcome::Catch(handler) => ctx.indirect32(handler),
+        Outcome::Catch(handler) => {
+            ctx.redirect = handler;
+            ctx.unwinding = true;
+            ctx.jumped = true;
+            ctx.indirect32(handler)
+        }
     }
 }
 
@@ -897,6 +922,7 @@ pub fn _except_handler3_stdcall(ctx: &mut Context) -> Cont {
                 // the frame's saved esp).
                 ctx.cpu.regs.esp = esp;
                 ctx.cpu.regs.ebp = ebp;
+                ctx.jump_frame = ebp;
                 ctx.redirect = handler;
                 return Cont(Context::return_from_x86, 0);
             }

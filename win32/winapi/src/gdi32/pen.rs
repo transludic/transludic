@@ -192,7 +192,7 @@ fn stock_null_pen(ctx: &mut Context) -> HPEN {
 
 /// Wine: dlls/gdi32/objects.c CreatePenIndirect: CreatePen of the LOGPEN's style, width.x and
 /// colour.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreatePenIndirect(ctx: &mut Context, plpen: u32) -> HPEN {
     let Some(raw) = crate::guest::bytes(&ctx.memory, plpen, LOGPEN_SIZE as usize) else {
         crate::guest::bad_pointer("CreatePenIndirect", plpen);

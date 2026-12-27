@@ -41,6 +41,8 @@ pub(super) static ROWS: &[Code] = {
         Popaw, Push_imm16, Pushw_imm8, Prefetchw_m8,
         // A selector's test before it is loaded (Red Alert's saved context; issue 2958).
         Verr_rm16, Verr_r32m16,
+        // Standalone fincstp (paired `ffree st(0); fincstp` is lowered directly; H219).
+        Fincstp,
         // Ordinary forms, for code whose bytes are only known at run time (a rewritten site's
         // variant) and for the tests that force a step where tc would lower.
         Add_rm8_r8, Add_rm16_r16, Add_rm32_r32, Add_r32_rm32, Add_rm32_imm8, Add_rm32_imm32,
@@ -143,8 +145,9 @@ const ALL_WORDS: u16 = 0x1ff;
 ///   `go_on`).
 /// - A call's callee and a fault's handler (a divide error's, an `absent` form's invalid
 ///   opcode's) see and may change every word.
-/// - No listed form touches the x87, MMX or XMM registers, the control words or the segment
-///   selectors, and none writes FS's base; an operand with an fs override reads it.
+/// - No listed form touches the MMX or XMM registers, the control words or the segment
+///   selectors, and none writes FS's base (`Fincstp` updates only x87 TOP); an operand with an
+///   fs override reads it.
 pub fn step_words(i: &Instruction) -> StepWords {
     let all = matches!(
         i.flow_control(),

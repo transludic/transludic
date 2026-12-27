@@ -665,3 +665,64 @@ fn x11_revoked_drop_after_extra_dragover_and_target_notreg_hr_and_disabled_skip(
         },
     );
 }
+
+/// Two threads revoke a window's target, the second when the first has found it: one of them
+/// releases the one reference that RegisterDragDrop took.
+#[test]
+fn revoke_drag_drop_from_two_threads_releases_once() {
+    use crate::test_util::in_own_process_with_env;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    fn count_calls(released: &Arc<AtomicU32>) {
+        let released = released.clone();
+        ON_CALLBACK.with(|callback| {
+            *callback.borrow_mut() = Some(Box::new(move |ctx, address, _| {
+                if address == CALLBACK_2 {
+                    released.fetch_add(1, Ordering::SeqCst);
+                    // (CALLBACK_2 pops two arguments, Release has one.)
+                    ctx.cpu.regs.esp = ctx.cpu.regs.esp.wrapping_sub(4);
+                }
+                ctx.cpu.regs.eax = 1;
+            }));
+        });
+    }
+    let test = concat!(
+        module_path!(),
+        "::revoke_drag_drop_from_two_threads_releases_once"
+    );
+    in_own_process_with_env(test, &[("THESEUS_THREADS", "parallel")], || {
+        const TARGET: u32 = 0x3000;
+        const VTABLE: u32 = 0x3100;
+        let mut ctx = context_with(0x40000);
+        crate::kernel32::init_state(0, 0..0);
+        crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10000, 0x20000);
+        let window = make_test_window(&mut ctx, 0x32000, 10, 10, 100, 100).to_raw();
+        ctx.memory.write::<u32>(TARGET, VTABLE);
+        ctx.memory
+            .write::<[u32; 3]>(VTABLE, [CALLBACK_3, CALLBACK_1, CALLBACK_2]);
+        let released = Arc::new(AtomicU32::new(0));
+        count_calls(&released);
+        assert_eq!(OleInitialize(&mut ctx, 0), S_OK);
+        assert_eq!(RegisterDragDrop(&mut ctx, window, TARGET), S_OK);
+
+        let mut other = context_with(0x1000);
+        other.memory = ctx.memory.unsafe_clone();
+        other.thread_id = 2;
+        // Below the first thread's stack.
+        other.cpu.regs.esp = 0x6000;
+        let second = Arc::new(Mutex::new(None));
+        let (result, releases) = (second.clone(), released.clone());
+        *crate::ole32::dragdrop::TEST_TARGET_FOUND.lock().unwrap() = Some(Box::new(move || {
+            std::thread::spawn(move || {
+                count_calls(&releases);
+                *result.lock().unwrap() = Some(RevokeDragDrop(&mut other, window));
+            })
+            .join()
+            .unwrap();
+        }));
+        assert_eq!(RevokeDragDrop(&mut ctx, window), S_OK);
+        assert_eq!(*second.lock().unwrap(), Some(DRAGDROP_E_NOTREGISTERED));
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+        OleUninitialize(&mut ctx);
+    });
+}

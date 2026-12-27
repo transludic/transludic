@@ -84,6 +84,13 @@ pub fn cov_tick(n: i64) {
     }
 }
 
+/// C-ABI entry point for IR-mode `TC_COVERAGE=counts` (`Op::Cov`): charges `n` guest
+/// instructions to `COV_BUDGET` and triggers `quantum_end` when the budget runs out.
+#[unsafe(no_mangle)]
+pub extern "C" fn tcir_cov_tick(n: i64) {
+    cov_tick(n);
+}
+
 #[cold]
 #[inline(never)]
 fn cov_budget_out() {
@@ -105,4 +112,42 @@ pub fn note_failure(kind: &'static str, addr: u32) {
 /// The failure `note_failure` recorded on this thread, if any.
 pub fn take_failure() -> Option<(&'static str, u32)> {
     PENDING.with(|p| p.take())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn tcir_cov_tick_matches_cov_tick_quantum() {
+        static PREEMPTS: AtomicU32 = AtomicU32::new(0);
+        fn count_preempt() {
+            PREEMPTS.fetch_add(1, Ordering::Relaxed);
+        }
+        crate::interrupt::set_preempt_now(count_preempt);
+        PREEMPTS.store(0, Ordering::Relaxed);
+
+        set_cov_quantum(10);
+        tcir_cov_tick(4);
+        assert_eq!(unsafe { *(&raw const COV_BUDGET) }, 6);
+        assert_eq!(PREEMPTS.load(Ordering::Relaxed), 0);
+
+        tcir_cov_tick(6);
+        assert_eq!(unsafe { *(&raw const COV_BUDGET) }, 0);
+        assert_eq!(PREEMPTS.load(Ordering::Relaxed), 0);
+
+        // Crossing below 0 reloads the quantum and triggers quantum_end.
+        tcir_cov_tick(1);
+        assert_eq!(unsafe { *(&raw const COV_BUDGET) }, 10);
+        assert_eq!(PREEMPTS.load(Ordering::Relaxed), 1);
+
+        // Matches cov_tick on the next cycle.
+        cov_tick(11);
+        assert_eq!(unsafe { *(&raw const COV_BUDGET) }, 10);
+        assert_eq!(PREEMPTS.load(Ordering::Relaxed), 2);
+
+        set_cov_quantum(0);
+        assert_eq!(unsafe { *(&raw const COV_BUDGET) }, i64::MAX);
+    }
 }

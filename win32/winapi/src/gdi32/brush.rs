@@ -122,10 +122,9 @@ fn add_pattern_brush(lb: LogBrush, pattern: Option<Pattern>) -> HGDIOBJ {
 /// Wine: dlls/win32u/brush.c store_brush_pattern for BS_PATTERN (copy_bitmap: NULL for a
 /// handle that isn't a bitmap; else the bitmap's image copied, so the brush outlives it;
 /// lbColor 0).
-pub(crate) fn pattern_brush(mem: &runtime::Memory, hbm: HGDIOBJ) -> HGDIOBJ {
-    let bmp = match gdi32::lock().objects.get(hbm) {
-        Some(Object::Bitmap(b)) => b.clone(),
-        _ => return HGDIOBJ::null(),
+pub(crate) fn pattern_brush(ctx: &mut Context, hbm: HGDIOBJ) -> HGDIOBJ {
+    let Some(pattern) = bitmap_pattern(ctx, hbm) else {
+        return HGDIOBJ::null();
     };
     add_pattern_brush(
         LogBrush {
@@ -133,9 +132,41 @@ pub(crate) fn pattern_brush(mem: &runtime::Memory, hbm: HGDIOBJ) -> HGDIOBJ {
             color: 0,
             hatch: hbm.to_raw(),
         },
-        Pattern::of_bitmap(mem, &bmp),
+        pattern,
     )
 }
+
+/// The pattern of bitmap `hbm` (None inside: its bits can't be read); None for a handle that
+/// isn't a bitmap's. Its pixels are pinned while they are read: another thread may delete it.
+pub(super) fn bitmap_pattern(ctx: &mut Context, hbm: HGDIOBJ) -> Option<Option<Pattern>> {
+    let (bitmap, pin) = {
+        let mut state = gdi32::lock();
+        let bitmap = match state.objects.get(hbm) {
+            Some(Object::Bitmap(b)) => b.clone(),
+            _ => return None,
+        };
+        let pin = state.pin_pixels(&[bitmap.pixels]);
+        (bitmap, pin)
+    };
+    #[cfg(test)]
+    {
+        let hook = TEST_PATTERN_BITMAP
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    let pattern = Pattern::of_bitmap(&ctx.memory, &bitmap);
+    pin.release(ctx);
+    Some(pattern)
+}
+
+/// Run once, when a pattern's bitmap has been found and its pixels aren't read yet.
+#[cfg(test)]
+pub(super) static TEST_PATTERN_BITMAP: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
 
 /// Wine: dlls/gdi32/objects.c CreateDIBPatternBrushPt -> dlls/win32u/brush.c
 /// NtGdiCreateDIBBrush and store_brush_pattern: NULL for a NULL DIB or one copy_packed_dib
@@ -143,7 +174,7 @@ pub(crate) fn pattern_brush(mem: &runtime::Memory, hbm: HGDIOBJ) -> HGDIOBJ {
 /// uncompressed format, DIB_PAL_INDICES other than 1-bit BI_RGB); else a BS_DIBPATTERN brush,
 /// lbColor 0, lbHatch the caller's DIB (brush.c test_pattern_brush). The DIB is copied
 /// (copy_packed_dib); DIB_PAL_COLORS indices are resolved through the DC's palette at fill time.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateDIBPatternBrushPt(ctx: &mut Context, lpPackedDIB: u32, iUsage: u32) -> HGDIOBJ {
     const DIB_PAL_INDICES: u32 = 2;
     if lpPackedDIB == 0 || iUsage > DIB_PAL_INDICES {
@@ -172,7 +203,7 @@ pub fn CreateDIBPatternBrushPt(ctx: &mut Context, lpPackedDIB: u32, iUsage: u32)
 /// NtGdiCreateHatchBrushInternal and store_brush_pattern: a style past HS_DIAGCROSS is a solid
 /// brush (style BS_SOLID, hatch 0), one from HS_API_MAX on is refused (NULL, last error left
 /// alone). hatch.rs draws the six hatches.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateHatchBrush(_ctx: &mut Context, iHatch: u32, color: COLORREF) -> HGDIOBJ {
     if iHatch >= HS_API_MAX {
         return HGDIOBJ::null();
@@ -202,7 +233,7 @@ pub fn CreateHatchBrush(_ctx: &mut Context, iHatch: u32, color: COLORREF) -> HGD
 /// BS_PATTERN8X8 CreatePatternBrush, BS_DIBPATTERNPT CreateDIBPatternBrushPt (lbColor the
 /// usage), BS_DIBPATTERN the same with lbHatch's global memory locked; any other
 /// style NULL. A LOGBRUSH it can't read: NULL (Windows faults).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateBrushIndirect(ctx: &mut Context, plbrush: u32) -> HGDIOBJ {
     let Some(raw) = crate::guest::bytes(&ctx.memory, plbrush, LOGBRUSH_SIZE as usize) else {
         crate::guest::bad_pointer("CreateBrushIndirect", plbrush);
@@ -218,7 +249,7 @@ pub fn CreateBrushIndirect(ctx: &mut Context, plbrush: u32) -> HGDIOBJ {
         BS_NULL => gdi32::GetStockObject(ctx, Ok(gdi32::GetStockObjectArg::NULL_BRUSH)),
         BS_SOLID => gdi32::CreateSolidBrush(ctx, color),
         BS_HATCHED => CreateHatchBrush(ctx, hatch, color),
-        BS_PATTERN | BS_PATTERN8X8 => pattern_brush(&ctx.memory, HGDIOBJ::from_raw(hatch)),
+        BS_PATTERN | BS_PATTERN8X8 => pattern_brush(ctx, HGDIOBJ::from_raw(hatch)),
         // Wine: dlls/gdi32/objects.c CreateBrushIndirect: lbColor is the DIB's colour usage.
         BS_DIBPATTERNPT => CreateDIBPatternBrushPt(ctx, hatch, color.0),
         // ... and BS_DIBPATTERN's lbHatch a global memory handle, locked around the call.
@@ -234,7 +265,7 @@ pub fn CreateBrushIndirect(ctx: &mut Context, plbrush: u32) -> HGDIOBJ {
 
 /// Wine: dlls/gdi32/dc.c FixBrushOrgEx: since Windows 2000 this is a no-op returning FALSE
 /// without modifying `*lppt` or the DC's brush origin.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn FixBrushOrgEx(_ctx: &mut Context, _hdc: HDC, _x: i32, _y: i32, _lppt: u32) -> bool {
     crate::wine_noop!("dlls/gdi32/dc.c FixBrushOrgEx");
     false
@@ -244,7 +275,7 @@ pub fn FixBrushOrgEx(_ctx: &mut Context, _hdc: HDC, _x: i32, _y: i32, _lppt: u32
 /// others have nothing to reset here: Wine's brush funcs have no pUnrealizeObject), FALSE for
 /// an unknown handle, NULL included, with the last error left alone. A palette's mapping is
 /// reset in Wine (PALETTE_UnrealizeObject); palettes here keep none.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn UnrealizeObject(_ctx: &mut Context, h: HGDIOBJ) -> bool {
     if h.is_null() {
         return false;
@@ -303,7 +334,7 @@ fn nearest_entry(table: &[COLORREF], [r, g, b]: [u8; 3]) -> COLORREF {
 /// - The pixel and back: 24 and 32 bits keep the colour; 16 bits and BI_BITFIELDS keep each
 ///   field's top bits, widened again (5-5-5: 0x08 stays, 0x07 is 0); 8 bits and fewer give
 ///   the nearest colour table entry (a device bitmap of 1 bit: black or white).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetNearestColor(_ctx: &mut Context, hdc: HDC, color: COLORREF) -> u32 {
     let bitmap = {
         let state = gdi32::lock();

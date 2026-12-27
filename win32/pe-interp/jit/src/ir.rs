@@ -101,6 +101,11 @@ pub struct Exit {
     pub next: u32,
     /// Tracked arithmetic flags (iced `RflagsBits`) this exit may observe; 0 when none.
     pub flags: u32,
+    /// True for the fallback exit of an incomplete jump table (e.g., an unbounded table whose
+    /// inline target list was trimmed against a suspected neighbour, or whose cross-function
+    /// unkept targets go through the dispatcher): `facts.rs::table_default` must treat this
+    /// exit as reachable, not dead.
+    pub incomplete: bool,
     pub state: [V; NP],
 }
 
@@ -231,6 +236,14 @@ pub enum Op {
     /// that one included, by how they run: [inline, through a runtime helper]. Added to the
     /// runtime's executed-instruction counters (`tcir_count`, runtime ircount.rs). No value.
     Count([u32; 2]),
+    /// tc coverage (`TC_COVERAGE=1` / `TC_COVERAGE=counts`): marks guest block `idx` in the
+    /// module's coverage array. When `tick == 0`, stores 1 (`TC_COVERAGE=1`); when `tick > 0`,
+    /// saturating-increments the byte up to 255 and charges `tick` guest instructions to
+    /// `tcir_cov_tick` (`TC_COVERAGE=counts`). No value.
+    Cov {
+        idx: u32,
+        tick: u32,
+    },
     /// The value: guest memory's `size` bytes at `addr` before an atomic swap with `val`
     /// (xchg with memory where Rust mode makes it atomic, TC_ATOMICS: runtime
     /// Memory::atomic_swap through `tcir_xchg`). tc only.
@@ -889,11 +902,33 @@ pub struct Region {
     /// with that block's parameters from the state struct; an entry pc not listed leaves with
     /// `EXIT_ENTRY`.
     pub entries: Vec<(u32, B)>,
+    /// tc: the instructions left to an interpreter step (front.rs `Formed::stepped`). An
+    /// `EXIT_TRAP` at one of them comes back, by dispatch.
+    pub stepped: std::collections::HashSet<u32>,
     /// The control words its x87 ops are emitted for (front.rs lower_cfg).
     pub x87: X87Mode,
     /// A flat DOS program's function (front_dos.rs): calls pass the flags both ways, and the
     /// back end leaves out the Windows-only call shapes.
     pub dos: bool,
+    /// True if any instruction in the region writes the direction flag (`cld`, `std`, `popf`,
+    /// `popfd`, `iret`, `iretd`). Used by flat-DOS lowering (H72) so only functions that change
+    /// `DF` force `writes_direction` on calls and exits.
+    pub writes_df: bool,
+    /// A real-mode 16-bit DOS function (front_real.rs): 16-bit segmented addressing, 16-bit
+    /// `SS:SP` stack, full flag + DF preservation, VGA planar memory guards, and real-mode
+    /// interrupts/divide errors.
+    pub real: bool,
+    /// tc: indices of `End::RepLoop` blocks in `blocks` (bounded short-count element loops for
+    /// `rep movs` / `rep stos`, entered only with `1 <= ecx <= front::REP_INLINE`).
+    pub rep_loops: Vec<B>,
+    /// A `TC_HOOK` function: calls `tcir_entry_hook` at its primary entry before running its
+    /// body, and is never inlined or bypassed by callers.
+    pub hooked: bool,
+    /// Number of `ret` instructions where `front.rs` dropped flags because ESP was unknown (H433).
+    pub unknown_esp_rets: u32,
+    /// True when `front.rs` lowered this region with `returns_flags == false`, so any remaining
+    /// `x.flags != 0` on `EXIT_RET` marks a `may_be_intra` return (`push T; ret`).
+    pub drop_ret_flags: bool,
 }
 
 /// The x87 control words a region's ops that round by the control word (X87::Arith, fsqrt,
@@ -1141,6 +1176,7 @@ pub fn verify(r: &Region) -> Result<(), String> {
                 | Op::Stmxcsr
                 | Op::Fence
                 | Op::Count(_)
+                | Op::Cov { .. }
                 | Op::DosDue => true,
                 Op::Swap { size, addr, val } => {
                     matches!(size, 1 | 2 | 4) && ok_v(*addr, i) && ok_v(*val, i)

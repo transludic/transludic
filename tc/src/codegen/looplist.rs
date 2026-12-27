@@ -9,7 +9,9 @@
 //! - `left-<why>-<exit>[-mem]`: it has none; see `Exit`; with `+access`, that it goes through
 //!   memory is what shows that it ends (waits.rs `Waits::by_access`);
 //! - with `+turn` on either: it hands over when threads take turns (func::spin_heads);
-//! - `rep`: a repeated string instruction, in a block of its own (front::tcfn, End::Rep).
+//! - `rep`: a repeated string instruction, in a block of its own (front::tcfn, End::Rep);
+//! - `rep-short`: a `rep movs` or `rep stos` short-count element loop (front::tcfn, End::RepLoop),
+//!   entered only when `1 <= ecx <= front::REP_INLINE`.
 //!
 //! Then `!<from>><to>` for each jump back in the IR that tc did not count (`unseen`), or
 //! `~<from>><to>><head>` when it is one that tc counted, to `head`, led past the head's own test to
@@ -406,13 +408,14 @@ pub(super) fn jumps_back(
 /// The jumps back in the lowered region that tc's list of the function's loops lacks, as the pcs
 /// of their two blocks: func::pieces has the function's blocks as the front end does
 /// (front::tcfn::form), so there should be none; one is a loop that func::loops never judged
-/// (issue 3037). A repeated string instruction's own is no loop of
-/// the function's.
+/// (issue 3037). A repeated string instruction's own (`End::Rep`, or `End::RepLoop` bounded by
+/// `front::REP_INLINE`) is no loop of the function's.
 pub(super) fn unseen(
     r: &ir::Region,
     back: &BTreeMap<u32, BTreeSet<u32>>,
     reps: &HashSet<u32>,
 ) -> BTreeSet<(u32, u32)> {
+    let rep_loops: HashSet<ir::B> = r.rep_loops.iter().copied().collect();
     let mut v = BTreeSet::new();
     for b in &r.blocks {
         for op in &b.ops {
@@ -422,7 +425,7 @@ pub(super) fn unseen(
             };
             let to = r.blocks[e.to as usize].pc;
             if to <= b.pc
-                && !(to == b.pc && reps.contains(&to))
+                && !(to == b.pc && (reps.contains(&to) || rep_loops.contains(&e.to)))
                 && !back.get(&to).is_some_and(|from| from.contains(&b.pc))
             {
                 v.insert((b.pc, to));
@@ -453,14 +456,29 @@ pub(super) fn line(
     module: &crate::Module,
 ) -> String {
     let code = func::pieces(f, blocks);
-    let back = jumps_back(&code, part);
+    let real_back = jumps_back(&code, part);
+    let mut back = real_back.clone();
+    // R30 / H279: a bounded-copy prefix (llvm_bounded_copy.rs) starting in a middle block advances
+    // by at least one group before jumping straight back to the loop head; list that jump back
+    // next to the loop's own back edges when the head is a barrier-free loop, while keeping
+    // `real_back` separate so `exit()` classifies the real x86 loop accurately.
+    for (from, head) in crate::llvm::bounded_copy_back_edges(r) {
+        if loops.get(&head).is_some_and(|l| !l.barrier) {
+            back.entry(head).or_default().insert(from);
+        }
+    }
     let reps = reps(f, blocks);
     let mut steps: Option<Steps> = None;
     let mut waits = super::waits::Waits::new(module, f, part, blocks);
     let turns = func::spin_heads(module, f, part, blocks);
+    let rep_short: HashSet<usize> = r.rep_loops.iter().map(|&b| b as usize).collect();
     let mut s = format!("{:x}", f.entry);
     for (k, b) in r.blocks.iter().enumerate() {
         let _ = write!(s, " {k}:{:x}", b.pc);
+        if rep_short.contains(&k) {
+            s.push_str(":rep-short");
+            continue;
+        }
         if let Some(l) = loops.get(&b.pc) {
             let from = &back[&b.pc];
             if l.barrier {
@@ -470,7 +488,7 @@ pub(super) fn line(
                 };
                 let _ = write!(s, ":bar-{why}");
             } else {
-                let tcs: Vec<u32> = from.iter().copied().collect();
+                let tcs: Vec<u32> = real_back[&b.pc].iter().copied().collect();
                 let (e, mem) = exit(
                     steps.get_or_insert_with(|| Steps::new(f, part, blocks)),
                     b.pc,
@@ -495,7 +513,7 @@ pub(super) fn line(
         }
     }
     for (from, to) in unseen(r, &back, &reps) {
-        let past = back.iter().find(|(h, jumps)| {
+        let past = real_back.iter().find(|(h, jumps)| {
             jumps.contains(&from) && func::edges(code[h], &part.jump_targets).0.contains(&to)
         });
         let _ = match past {

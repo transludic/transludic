@@ -66,10 +66,12 @@ static WORKER: LazyLock<Mutex<mpsc::Sender<(Job, Done)>>> = LazyLock::new(|| {
         .name("dos-svc-tests".into())
         .spawn(move || {
             for (job, done) in rx {
+                state().heap.clear_code_ranges();
                 *state() = State::new();
                 // The real-mode layer's state too (real.rs).
                 *crate::state() = crate::State::new();
                 runtime::dos::set_if(true);
+                runtime::interrupt::set_max_depth(u32::MAX);
                 // The host's clock unless the test sets its own (idle.rs clock_ns).
                 crate::flat::idle::set_test_clock(None);
                 crate::flat::idle::set_pit_on_test_clock(false);

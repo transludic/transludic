@@ -327,6 +327,7 @@ fn tc_flags_loop_table_and_div_have_no_flag_store() {
     let by_pc = [(r.pc, &r)].into_iter().collect();
     for (label, row) in [
         ("x86_64", &crate::calls::X86_64),
+        ("aarch64", &crate::calls::ARM64),
         ("wasm32", &crate::calls::WASM32),
     ] {
         let mut plan = llvm::Indirect::new(std::slice::from_ref(&r), &[], |_| true);

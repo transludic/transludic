@@ -86,7 +86,7 @@ fn build_runs(funcs: CodeMap<FuncFn>) -> Runs {
     let mut raw: Vec<(u32, u32, usize, bool, u32, u32)> = Vec::new();
     let mut blocks: Vec<(u32, bool)> = Vec::new();
     for (addr, f) in funcs.iter_entries() {
-        let dropped = crate::interp::is_dropped_row(f);
+        let dropped = crate::interp::is_only_dropped_row(f);
         let keep = matches!(
             f,
             crate::codemap::FuncEntry::Ir {
@@ -154,7 +154,6 @@ fn code_of(range: &[u8]) -> &[u8] {
 /// address it runs at (a call of the next instruction, an operand relative to rip). `blocks`: the
 /// offsets its translated blocks start at, in order. The code is decoded from those, so that a
 /// jump table between them isn't taken for code. `bits`: the code's bitness.
-#[cfg(feature = "interp")]
 fn own_code(range: &[u8], blocks: &[u32], bits: u32) -> Option<u32> {
     use iced_x86::{Decoder, DecoderOptions, FlowControl};
     let (mut end, mut far) = (0, 0);
@@ -191,12 +190,6 @@ fn own_code(range: &[u8], blocks: &[u32], bits: u32) -> Option<u32> {
         }
     }
     (far < end).then_some(end as u32)
-}
-
-/// Without the interpreter there is no decoder, and nothing to run another function's copy.
-#[cfg(not(feature = "interp"))]
-fn own_code(_: &[u8], _: &[u32], _: u32) -> Option<u32> {
-    None
 }
 
 /// What the search makes of the bytes at an address.
@@ -260,7 +253,6 @@ impl Context {
     /// Whether the decoded code of `blocks` in `[start, end)` falls through or branches into the
     /// immediately following `[end, next_end)` `IR_FLAGS_KEEP` run (same function's middle entry
     /// or split chunk).
-    #[cfg(feature = "interp")]
     fn reaches_next(&self, start: u32, blocks: &[(u32, bool)], end: u32, next_end: u32) -> bool {
         use iced_x86::{Decoder, DecoderOptions, FlowControl};
         let bits = self.code_bits();
@@ -328,16 +320,10 @@ impl Context {
         false
     }
 
-    #[cfg(not(feature = "interp"))]
-    fn reaches_next(&self, _: u32, _: &[(u32, bool)], _: u32, _: u32) -> bool {
-        false
-    }
-
     /// The end of the last block starting at `last_block` (at most `upper`): stops at the end of a
     /// non-fallthrough terminator (`ret`, `jmp`, indirect `jmp`, `ud2`) or before `int3` / invalid
     /// bytes, so trailing data or untranslated code before the next run or page end isn't taken as
     /// part of the function.
-    #[cfg(feature = "interp")]
     fn last_block_end(&self, last_block: u32, upper: u32) -> u32 {
         use iced_x86::{Decoder, DecoderOptions, FlowControl};
         let bits = self.code_bits();
@@ -360,11 +346,6 @@ impl Context {
             }
         }
         last_block.saturating_add(at as u32)
-    }
-
-    #[cfg(not(feature = "interp"))]
-    fn last_block_end(&self, _: u32, upper: u32) -> u32 {
-        upper
     }
 
     /// The function or inner block whose code is at `pc`: every block start of the table is
@@ -523,7 +504,7 @@ impl Context {
     }
 }
 
-#[cfg(all(test, feature = "interp"))]
+#[cfg(test)]
 #[path = "tests_perf_fix1_code_copy.rs"]
 mod tests_perf_fix1_code_copy;
 
@@ -624,7 +605,6 @@ mod tests {
     }
 
     /// The functions that do the same wherever their bytes are, and the length of their code.
-    #[cfg(feature = "interp")]
     #[test]
     fn functions_that_stay_inside() {
         let cases: &[(&[u8], &[u32], Option<u32>)] = &[
@@ -670,7 +650,6 @@ mod tests {
     /// Review R1 (issue 3146): a jump that begins like a thunk is not its copy, and a copy of
     /// the thunk itself jumps elsewhere than the thunk. A last byte that looks like padding is
     /// compared too.
-    #[cfg(feature = "interp")]
     #[test]
     fn a_jump_is_no_copy_of_a_thunk() {
         const THUNK: u32 = 0x4000;
@@ -712,7 +691,6 @@ mod tests {
 
     /// LONG with its second block dropped (no entry): still one function of 40 bytes, and a
     /// copy changed behind that block is no whole copy (review 2.1).
-    #[cfg(feature = "interp")]
     #[test]
     fn a_dropped_block_is_part_of_its_function() {
         static DROPS: &[(u32, FuncFn)] = &[
@@ -736,7 +714,49 @@ mod tests {
         assert_eq!(ctx.search(at), Found::Copy { src: LONG, len: 40 });
     }
 
-    #[cfg(feature = "interp")]
+    /// H186: an IR-refused function (`interp::refused`) must still bound the preceding
+    /// function's run and start a run of its own, unlike `interp::dropped` intra-function blocks.
+    #[test]
+    fn a_refused_function_bounds_runs_and_keeps_its_own_run() {
+        const REFUSED: u32 = LONG + 0x30;
+        // mov eax, 0x12345678; add eax, 1; ret
+        const REFUSED_CODE: [u8; 9] = [0xb8, 0x78, 0x56, 0x34, 0x12, 0x83, 0xc0, 0x01, 0xc3];
+        static TABLE: &[(u32, FuncFn)] = &[
+            (LONG, f),
+            (LONG + 0x10, crate::interp::dropped),
+            (REFUSED, crate::interp::refused),
+            (REFUSED + 5, crate::interp::refused),
+            (SHORT, g),
+        ];
+        let map = CodeMap::made(TABLE);
+        let runs = runs_of(map);
+        assert_eq!(
+            &runs[..],
+            [(LONG, REFUSED), (REFUSED, SHORT), (SHORT, 0x3000)]
+        );
+
+        let mut ctx = context();
+        ctx.funcs = map;
+        ctx.memory[REFUSED..][..REFUSED_CODE.len()].copy_from_slice(&REFUSED_CODE);
+        ctx.memory[REFUSED + REFUSED_CODE.len() as u32..SHORT].fill(0xcc);
+
+        // A heap copy of LONG matches LONG whole (not swallowed into REFUSED).
+        let at = 0x8_0000u32;
+        ctx.memory[at..][..40].copy_from_slice(&long());
+        assert_eq!(ctx.search(at), Found::Copy { src: LONG, len: 40 });
+
+        // A heap copy of REFUSED matches REFUSED whole (has its own run).
+        let at2 = 0x8_0100u32;
+        ctx.memory[at2..][..REFUSED_CODE.len()].copy_from_slice(&REFUSED_CODE);
+        assert_eq!(
+            ctx.search(at2),
+            Found::Copy {
+                src: REFUSED,
+                len: REFUSED_CODE.len() as u32,
+            }
+        );
+    }
+
     #[test]
     fn search_names_the_one_function() {
         let mut ctx = context();
@@ -793,7 +813,6 @@ mod tests {
     }
 
     /// Dispatch's view: the original's address while the copy equals it, at each call.
-    #[cfg(feature = "interp")]
     #[test]
     fn copy_followed_while_it_is_one() {
         let mut ctx = context();
@@ -820,7 +839,6 @@ mod tests {
     }
 
     /// An address searched in vain is searched again only once its first bytes change.
-    #[cfg(feature = "interp")]
     #[test]
     fn misses_are_remembered_by_their_bytes() {
         let missed = |at: u32| COPIES.lock().unwrap().missed.get(&at).cloned();
@@ -846,7 +864,6 @@ mod tests {
 
     /// Code on a page that has translated code is the image's own: never taken for a copy,
     /// even where it equals a function (the same bytes call or jump elsewhere from there).
-    #[cfg(feature = "interp")]
     #[test]
     fn code_in_the_image_is_no_copy() {
         let mut ctx = context();
@@ -856,21 +873,5 @@ mod tests {
         assert_eq!(ctx.copied_code(at), None);
         assert!(ctx.in_translated_page(0x2fff) && ctx.in_translated_page(0x2000));
         assert!(!ctx.in_translated_page(0x1fff) && !ctx.in_translated_page(0x3000));
-    }
-
-    /// Without the interpreter nothing can say whether a function does the same elsewhere, so none
-    /// is run in place of a copy (`own_code`): dispatch finds nothing at the copy's address.
-    #[cfg(not(feature = "interp"))]
-    #[test]
-    fn without_the_interpreter_nothing_is_a_copy() {
-        let mut ctx = context();
-        let at = 0xa_0000u32;
-        ctx.memory[at..][..40].copy_from_slice(&long());
-        assert_eq!(ctx.search(at), Found::Like { src: LONG, len: 40 });
-        assert_eq!(ctx.copied_code(at), None);
-        ctx.memory[at..][..40].fill(0);
-        ctx.memory[at..][..6].copy_from_slice(&SHORT_CODE);
-        assert_eq!(ctx.search(at), Found::Like { src: SHORT, len: 6 });
-        assert_eq!(ctx.copied_code(at), None);
     }
 }

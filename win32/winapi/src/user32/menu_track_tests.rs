@@ -215,7 +215,7 @@ fn track_popup_menu_host_window_owner() {
             let ctx = &mut ctx;
             let (_, log) = class(ctx);
             let host = HWND::from_raw(1);
-            crate::user32::state().create_host_window(host, "track", 0, 0, 64, 64);
+            crate::user32::lock().create_host_window(host, "track", 0, 0, 64, 64);
             let menu = CreatePopupMenu(ctx);
             // An item: an empty popup takes track_menu's early FALSE (dismissed_empty).
             let text = cstr(ctx, STR + 0x200, "item");

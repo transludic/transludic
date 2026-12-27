@@ -98,6 +98,7 @@ fn ir_split_chunks() {
     }
     let part = super::func::Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         funcs,
         owner,
         emitted_blocks: 5,
@@ -232,6 +233,7 @@ fn ir_interp_exit() {
                     frame: 0,
                     next: 0,
                     flags: u32::MAX,
+                    incomplete: false,
                     state: [0; ir::NP],
                 })),
             ],
@@ -313,6 +315,7 @@ fn ir_patched_operands() {
         }
         let part = super::func::Partition {
             jump_targets: HashMap::new(),
+            incomplete_jumps: Default::default(),
             funcs: vec![super::func::Func {
                 entry,
                 blocks: BTreeSet::from([entry]),
@@ -456,6 +459,8 @@ typedef struct { uint32_t r[14]; double st[8]; uintptr_t top; uint16_t cc,cw; } 
 typedef uint64_t Fn(Cpu*,void*,uint32_t);
 extern Fn t_1000,t_1100,t_1200,t_1300,t_1400,t_1500,t_1600,t_1700,t_1800,t_1900,t_1a00,t_1b00,t_1c00;
 void tcir_spin(void) {}
+uint32_t tcir_safepoint_requests;
+void tcir_safepoint(void) {}
 double tcir_x87(int op,int cw,double a,double b) {
     assert(op==6);
     switch((cw>>10)&3) {case 1:return floor(a);case 2:return ceil(a);case 3:return trunc(a);default:return nearbyint(a);}
@@ -599,6 +604,7 @@ fn shared_entry_omits_x86_64_wrappers_and_keeps_mixed_and_wasm() {
     ];
     let part = super::func::Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         owner: BTreeMap::from([(0x1000, 0x1000), (0x1010, 0x1010), (0x1020, 0x1020)]),
         funcs,
         emitted_blocks: 3,
@@ -620,8 +626,9 @@ fn shared_entry_omits_x86_64_wrappers_and_keeps_mixed_and_wasm() {
     cg.finish_ir(dir.to_str().unwrap(), &ir, &part, None)
         .unwrap();
 
-    // x86-64 `.ll-x86_64`: no per-function `t_X` wrappers; first module carries `@tcir_enter`
-    // and `@tcir_bodies_1000`; bodies use `hidden` visibility for PIC PC-relative offsets.
+    // x86-64 `.ll-x86_64` and ARM64 `.ll-aarch64`: no per-function `t_X` wrappers; first module
+    // carries `@tcir_enter` and `@tcir_bodies_1000`; bodies use `hidden` visibility for PIC
+    // PC-relative offsets. ARM64 omits COMDATs for Mach-O compatibility.
     let x64_0 = std::fs::read_to_string(dir.join("ir/t_1000.ll-x86_64")).unwrap();
     let x64_1 = std::fs::read_to_string(dir.join("ir/t_1010.ll-x86_64")).unwrap();
     assert!(!x64_0.contains("@t_1000("), "{x64_0}");
@@ -637,27 +644,51 @@ fn shared_entry_omits_x86_64_wrappers_and_keeps_mixed_and_wasm() {
     );
     assert!(!x64_1.contains("@tcir_enter"), "{x64_1}");
 
-    // Portable `.ll` (ARM64) and `.ll-wasm32` keep `t_X` wrappers intact.
+    let arm_0 = std::fs::read_to_string(dir.join("ir/t_1000.ll-aarch64")).unwrap();
+    let arm_1 = std::fs::read_to_string(dir.join("ir/t_1010.ll-aarch64")).unwrap();
+    assert!(!arm_0.contains("@t_1000("), "{arm_0}");
+    assert!(!arm_1.contains("@t_1010("), "{arm_1}");
+    assert!(arm_0.contains("define hidden preserve_nonecc"), "{arm_0}");
+    assert!(
+        arm_0.contains("define weak_odr i64 @tcir_enter("),
+        "{arm_0}"
+    );
+    assert!(
+        arm_0.contains("@tcir_bodies_1000 = dso_local constant [2 x i32]"),
+        "{arm_0}"
+    );
+    assert!(
+        !arm_0.contains("comdat"),
+        "Mach-O rejects COMDATs:\n{arm_0}"
+    );
+    assert!(!arm_1.contains("@tcir_enter"), "{arm_1}");
+
+    // Portable `.ll` and `.ll-wasm32` keep `t_X` wrappers intact.
     let port_0 = std::fs::read_to_string(dir.join("ir/t_1000.ll")).unwrap();
     let wasm_0 = std::fs::read_to_string(dir.join("ir/t_1000.ll-wasm32")).unwrap();
     assert!(port_0.contains("define dso_local i64 @t_1000("), "{port_0}");
     assert!(wasm_0.contains("define dso_local i64 @t_1000("), "{wasm_0}");
 
-    // Generated Rust: lowered `f_1000`/`f_1010` and `tcc_1010` are gated out on x86-64,
-    // while mixed Rust-mode callee `tcc_1020` stays unconditional.
+    // Generated Rust: lowered `f_1000`/`f_1010` and `tcc_1010` are gated out on x86-64/ARM64
+    // unless `TCIR_CHECKED_DEPTH=1` (`cfg(tcir_checked_depth)`) selects portable `.ll`, while
+    // mixed Rust-mode callee `tcc_1020` stays unconditional.
+    let non_native = "#[cfg(any(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")), tcir_checked_depth))]\n";
     assert!(
-        cg.buf
-            .contains("#[cfg(not(target_arch = \"x86_64\"))]\npub fn f_1000("),
+        cg.buf.contains(&format!("{non_native}pub fn f_1000(")),
         "{}",
         cg.buf
     );
     assert!(
-        cg.buf.contains("#[cfg(not(target_arch = \"x86_64\"))]\n#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_1010("),
+        cg.buf.contains(&format!(
+            "{non_native}#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_1010("
+        )),
         "{}",
         cg.buf
     );
     assert!(
-        !cg.buf.contains("#[cfg(not(target_arch = \"x86_64\"))]\n#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_1020("),
+        !cg.buf.contains(&format!(
+            "{non_native}#[unsafe(no_mangle)] pub extern \"C-unwind\" fn tcc_1020("
+        )),
         "{}",
         cg.buf
     );
@@ -667,7 +698,7 @@ fn shared_entry_omits_x86_64_wrappers_and_keeps_mixed_and_wasm() {
         "{}",
         cg.buf
     );
-    let ir_funcs = cg.ir_funcs_x64.expect("x86_64 FUNCS generated");
+    let ir_funcs = cg.ir_funcs_native.expect("native FUNCS generated");
     assert!(
         ir_funcs.contains("static tcir_bodies_1000: [i32; 2]"),
         "{ir_funcs}"
@@ -677,4 +708,137 @@ fn shared_entry_omits_x86_64_wrappers_and_keeps_mixed_and_wasm() {
         "{ir_funcs}"
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// H365: `direct_ret_pops` must sign-extend `OpKind::Immediate8to32` (`add esp, -8; add esp, 8;
+/// ret` has net pop `0`, not `256` from unsigned `immediate32()`).
+#[test]
+fn h365_direct_ret_pops_negative_imm8() {
+    use super::func;
+    use crate::{Block, BlockType, IP, Instr};
+    use std::collections::HashMap;
+
+    // 83 C4 F8 = add esp, -8; 83 C4 08 = add esp, 8; C3 = ret
+    let bytes = &[0x83u8, 0xc4, 0xf8, 0x83, 0xc4, 0x08, 0xc3];
+    let insns = iced_x86::Decoder::with_ip(32, bytes, 0x1000, 0)
+        .into_iter()
+        .map(|iced| Instr {
+            ip: IP::Flat(iced.ip32()),
+            iced,
+            hint: None,
+        })
+        .collect();
+    let blocks = HashMap::from([(
+        0x1000,
+        Block {
+            name: None,
+            ty: BlockType::Instrs(insns),
+        },
+    )]);
+    let part = func::partition(&blocks, &HashMap::new(), 0x1000, &[]);
+    let pops = func::direct_ret_pops(&part, &blocks, |_| false);
+    assert_eq!(
+        pops.get(&0x1000).copied(),
+        Some(0),
+        "H365: add esp, -8 + add esp, 8 must yield net pop 0, got {pops:?}"
+    );
+}
+
+/// H389 / H434: verify through `CodeGen::finish_ir` that `finish_ir` merges `marks.bodies.ret_pop`
+/// with `Indirect::new`'s `plan.bodies.ret_pop` instead of overwriting it (H351).
+#[test]
+fn h389_marks_bodies_merge_preserves_indirect_ret_pop() {
+    use crate::{Block, BlockType, IP, Instr};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+    // 0x1000: stdcall helper `ret 8` (`C2 08 00`) — `Indirect::new` records `ret_pop[0x1000] = 8`.
+    // 0x1010: `push 1; push 2; call 0x1000; push 0x1000; ret` — requires `ret_pop[0x1000] == 8`
+    //         in `plan.bodies` so `intra_frame_ret_blocks_with` emits `@tcir_ret_jump` for 0x1010.
+    let helper_bytes: &[u8] = &[0xc2, 0x08, 0x00];
+    let caller_bytes: &[u8] = &[
+        0x6a, 0x01, // push 1
+        0x6a, 0x02, // push 2
+        0xe8, 0xe7, 0xff, 0xff,
+        0xff, // call 0x1000 (from 0x1014 -> next 0x1019; 0x1000-0x1019 = -0x19)
+        0x68, 0x00, 0x10, 0x00, 0x00, // push 0x1000
+        0xc3, // ret
+    ];
+    let mut state = State {
+        module: Module::Windows(WindowsModule {
+            bits: 32,
+            entry_point: 0x1010,
+            code_memory: 0x1000..0x2000,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    state.mem.reserve("code".into(), 0x1000, 0x1000);
+    state.mem.write_bytes(0x1000, helper_bytes);
+    state.mem.write_bytes(0x1010, caller_bytes);
+    let make_block = |pc: u32, bytes: &[u8]| {
+        let insns: Vec<_> = iced_x86::Decoder::with_ip(32, bytes, pc as u64, 0)
+            .into_iter()
+            .map(|iced| Instr {
+                ip: IP::Flat(iced.ip32()),
+                iced,
+                hint: None,
+            })
+            .collect();
+        Block {
+            name: None,
+            ty: BlockType::Instrs(insns),
+        }
+    };
+    state
+        .blocks
+        .insert(0x1000, make_block(0x1000, helper_bytes));
+    state
+        .blocks
+        .insert(0x1010, make_block(0x1010, &caller_bytes[..9]));
+    state
+        .blocks
+        .insert(0x1019, make_block(0x1019, &caller_bytes[9..]));
+    let funcs = vec![
+        super::func::Func {
+            entry: 0x1000,
+            blocks: BTreeSet::from([0x1000]),
+        },
+        super::func::Func {
+            entry: 0x1010,
+            blocks: BTreeSet::from([0x1010, 0x1019]),
+        },
+    ];
+    let part = super::func::Partition {
+        jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
+        owner: BTreeMap::from([(0x1000, 0x1000), (0x1010, 0x1010), (0x1019, 0x1010)]),
+        funcs,
+        emitted_blocks: 3,
+        split: HashMap::new(),
+    };
+    let dir = std::env::temp_dir().join(format!("tc-h389-merge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cg = CodeGen::new(&state, false, true, false);
+    let mut ir = super::tcir::Ir::default();
+    for f in &part.funcs {
+        let r = cg.try_ir(f, &part, &state.blocks).unwrap();
+        cg.ir_lowered.insert(f.entry);
+        cg.gen_ir_wrapper(f, &part, crate::llvm::tc_return_leaf(&r));
+        ir.lowered.push((f.entry, r.blocks.len(), 1));
+        ir.regions.push(r);
+    }
+    // Provide `returns_flags` whose `marks.bodies.ret_pop` is empty: `finish_ir` must merge with
+    // `Indirect::new`'s `ret_pop[0x1000] = 8` rather than overwriting `plan.bodies`.
+    cg.returns_flags = Some(super::callflags::Marks::default());
+    cg.finish_ir(dir.to_str().unwrap(), &ir, &part, None)
+        .unwrap();
+
+    let x64_caller = std::fs::read_to_string(dir.join("ir/t_1010.ll-x86_64")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        x64_caller.contains("@tcir_ret_jump("),
+        "H351/H389/H434: finish_ir must preserve Indirect::new's ret_pop[0x1000]=8 when merging marks.bodies:\n{x64_caller}"
+    );
 }

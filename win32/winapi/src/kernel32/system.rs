@@ -15,7 +15,7 @@ const ERROR_BAD_LENGTH: u32 = 24;
 /// a committed page of its own: an image section's protection, else read/write (`untracked`).
 /// MEMORY_BASIC_INFORMATION is 28 bytes in 32-bit code and 48 in 64-bit code.
 // Wine: dlls/kernelbase/memory.c VirtualQueryEx, ntdll/unix/virtual.c get_basic_memory_info
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn VirtualQuery(ctx: &mut Context, lpAddress: u32, lpBuffer: u32, dwLength: u32) -> u32 {
     let mbi = own_region(ctx, lpAddress);
     write_mbi(ctx, &mbi, lpBuffer, dwLength)
@@ -27,7 +27,7 @@ pub fn VirtualQuery(ctx: &mut Context, lpAddress: u32, lpBuffer: u32, dwLength: 
 /// ERROR_ACCESS_DENIED (faked). A handle that isn't a process: ERROR_INVALID_HANDLE.
 // Wine: dlls/kernelbase/memory.c VirtualQueryEx (NtQueryVirtualMemory; an address past the user
 // space: STATUS_INVALID_PARAMETER, ERROR_INVALID_PARAMETER)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn VirtualQueryEx(
     ctx: &mut Context,
     hProcess: u32,
@@ -79,7 +79,7 @@ pub fn VirtualQueryEx(
 /// model of it until it runs; xproc.rs, child_vm.rs). NULL with the status's error on failure.
 // Wine: dlls/kernelbase/memory.c VirtualAllocEx (NtAllocateVirtualMemory with zero_bits 0,
 // set_ntstatus); expected values kernel32 tests virtual.c 96-103, 287-322
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn VirtualAllocEx(
     ctx: &mut Context,
     hProcess: u32,
@@ -108,7 +108,7 @@ pub fn VirtualAllocEx(
 // Wine: dlls/kernelbase/memory.c VirtualFreeEx (MEM_RELEASE of a nonzero size:
 // ERROR_INVALID_PARAMETER first; then set_ntstatus); expected values kernel32 tests virtual.c
 // 98-104, 343-357
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn VirtualFreeEx(
     ctx: &mut Context,
     hProcess: u32,
@@ -459,7 +459,7 @@ pub(super) fn image_section(mem: &runtime::Memory, base: u32, rva: u32) -> Optio
 /// reports (`untracked`).
 // Wine: dlls/kernelbase/memory.c VirtualProtectEx; expected values virtual.c 3546-3556 and the
 // test_VirtualProtect table
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn VirtualProtect(
     ctx: &mut Context,
     lpAddress: u32,
@@ -602,7 +602,9 @@ fn page_access(prot: u32) -> u32 {
     }
 }
 
-#[win32_derive::dllexport]
+// Lock-free in parallel mode (nolock, issue 2011): host wall clock written to caller buffer.
+// Wine: dlls/kernelbase/file.c GetSystemTimeAsFileTime
+#[win32_derive::dllexport(nolock)]
 pub fn GetSystemTimeAsFileTime(ctx: &mut Context, lpSystemTimeAsFileTime: u32) {
     // 100 ns intervals since 1601-01-01 (wall_clock: ms since 1970).
     let (ms, _) = host::wall_clock();
@@ -637,7 +639,7 @@ pub fn SleepEx(ctx: &mut Context, dwMilliseconds: u32, bAlertable: bool) -> u32 
 }
 
 // Wine: dlls/kernelbase/memory.c LocalFree: NULL, or the handle with ERROR_INVALID_HANDLE
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LocalFree(ctx: &mut Context, hMem: u32) -> u32 {
     super::hlocal::local_free(ctx, hMem)
 }

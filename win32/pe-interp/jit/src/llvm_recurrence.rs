@@ -315,7 +315,12 @@ pub(super) struct SelfLoop {
 // Keep the native stack cost per guest frame small even for deep recursion.
 const FRAMES: usize = 64;
 
-pub(super) fn self_loop(r: &Region, entry: usize, leaves: &[&Region]) -> Option<SelfLoop> {
+pub(super) fn self_loop(
+    r: &Region,
+    entry: usize,
+    leaves: &[&Region],
+    callee_pop: &dyn Fn(u32) -> Option<i32>,
+) -> Option<SelfLoop> {
     let mut helper = false;
     let mut plan = None;
     let mut sites = Vec::new();
@@ -369,7 +374,8 @@ pub(super) fn self_loop(r: &Region, entry: usize, leaves: &[&Region]) -> Option<
                         && matches!(b.ops[c.exit.pc as usize], Op::Const(pc)
                             if pc != r.pc && pc != c.exit.next && leaves.iter().any(|l|
                                 l.pc == pc && vec_mask(l) == 0
-                                && (leaf::inline_return(l) || leaf::guarded_body(l, true)))) =>
+                                && (leaf::inline_return(l)
+                                    || leaf::guarded_body(l, true, callee_pop)))) =>
                 {
                     helper = true;
                 }

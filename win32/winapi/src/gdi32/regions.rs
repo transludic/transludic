@@ -36,7 +36,7 @@ fn region(h: HRGN) -> Option<Region> {
 }
 
 /// Wine: dlls/win32u/region.c NtGdiCreateRectRgn (NtGdiSetRectRgn orders the coordinates).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateRectRgn(_ctx: &mut Context, x1: i32, y1: i32, x2: i32, y2: i32) -> HRGN {
     let r = Region::from_rect_ordered(RECT {
         left: x1,
@@ -49,7 +49,7 @@ pub fn CreateRectRgn(_ctx: &mut Context, x1: i32, y1: i32, x2: i32, y2: i32) -> 
 
 /// Wine: dlls/win32u/region.c NtGdiSetRectRgn: the region becomes the (ordered) rectangle;
 /// FALSE for a handle that isn't a region.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetRectRgn(_ctx: &mut Context, hrgn: HRGN, x1: i32, y1: i32, x2: i32, y2: i32) -> bool {
     let mut gdi = gdi32::lock();
     let Some(Object::Region(r)) = gdi.objects.get_mut(hrgn) else {
@@ -67,7 +67,7 @@ pub fn SetRectRgn(_ctx: &mut Context, hrgn: HRGN, x1: i32, y1: i32, x2: i32, y2:
 /// Wine: dlls/win32u/region.c NtGdiCombineRgn: ERROR unless the destination and the first
 /// source are regions (and the second, for a mode other than RGN_COPY) and the mode is one of
 /// RGN_AND..RGN_COPY; else the destination's new type.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CombineRgn(
     _ctx: &mut Context,
     hrgnDst: HRGN,
@@ -118,7 +118,7 @@ pub fn EqualRgn(_ctx: &mut Context, hrgn1: HRGN, hrgn2: HRGN) -> bool {
 /// Wine: dlls/win32u/region.c NtGdiGetRegionData: 0 for a handle that isn't a region; the
 /// size the RGNDATA needs when `lpRgnData` is NULL; 0 when `nCount` is less than that; else
 /// the RGNDATA stored and its size.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetRegionData(ctx: &mut Context, hrgn: HRGN, nCount: u32, lpRgnData: u32) -> u32 {
     let Some(r) = region(hrgn) else {
         return 0;
@@ -152,7 +152,7 @@ pub fn PtInRegion(_ctx: &mut Context, hrgn: HRGN, x: i32, y: i32) -> bool {
 /// overlaps one of the region's rectangles, or, an empty one included, has its top-left corner
 /// in the region while overlapping its extents (not an intersection: an empty rectangle inside
 /// the region is TRUE). FALSE for a handle that isn't a region.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn RectInRegion(ctx: &mut Context, hrgn: HRGN, lprect: Ptr<RECT>) -> bool {
     let Some(r) = region(hrgn) else {
         return false;
@@ -172,7 +172,7 @@ pub fn RectInRegion(ctx: &mut Context, hrgn: HRGN, lprect: Ptr<RECT>) -> bool {
 
 /// Wine: dlls/win32u/region.c NtGdiGetRgnBox: ERROR (0) for a handle that isn't a region;
 /// else the region's extents (all 0 when empty) and its type.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetRgnBox(ctx: &mut Context, hrgn: HRGN, lprc: Ptr<RECT>) -> i32 {
     let Some(r) = region(hrgn) else {
         return RGN_ERROR;
@@ -282,7 +282,7 @@ fn guest_i32s(ctx: &Context, addr: u32, n: usize) -> Option<Vec<i32>> {
 /// `count` under sizeof(RGNDATAHEADER) with ERROR_INVALID_PARAMETER (dlls/gdi32/tests/clipping.c
 /// 225-231, todo_wine), and one under sizeof(RGNDATAHEADER) + nCount * sizeof(RECT) with NULL
 /// and the error untouched (clipping.c 266-271, todo_wine: Wine doesn't check it).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ExtCreateRegion(ctx: &mut Context, lpx: u32, nCount: u32, lpData: u32) -> HRGN {
     const HEADER: u32 = 32; // sizeof(RGNDATAHEADER)
     if lpData == 0 || nCount < HEADER {
@@ -341,7 +341,7 @@ pub fn ExtCreateRegion(ctx: &mut Context, lpx: u32, nCount: u32, lpData: u32) ->
 /// (polygon_rgn_wine.rs): `nCount` polygons of `lpPolyCounts` points each from `lppt`, filled
 /// ALTERNATE (any mode but WINDING) or WINDING. Polygons of fewer than 3 distinct rows make an
 /// empty region, not NULL. NULL when the counts or a point aren't in guest memory.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreatePolyPolygonRgn(
     ctx: &mut Context,
     lppt: u32,
@@ -358,7 +358,7 @@ pub fn CreatePolyPolygonRgn(
 }
 
 /// Wine: dlls/gdi32/objects.c CreatePolygonRgn: CreatePolyPolygonRgn of the one polygon.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreatePolygonRgn(ctx: &mut Context, lppt: u32, cPoints: i32, iMode: i32) -> HRGN {
     polypolygon(ctx, lppt, &[cPoints], iMode)
 }

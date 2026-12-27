@@ -41,12 +41,13 @@ pub fn TransparentBlt(
     if wDest < 0 || hDest < 0 || wSrc < 0 || hSrc < 0 {
         return false;
     }
-    let state = gdi32::lock();
+    let mut state = gdi32::lock();
     let (Some(src), Some(dst)) = (state.dcs.get(hdcSrc), state.dcs.get(hdcDest)) else {
         return false;
     };
     let src = src.bitmap().clone();
     let dst = dst.bitmap().clone();
+    let pin = state.pin_pixels(&[src.pixels, dst.pixels]);
     drop(state);
     if crate::gdi32::draw_clip::DrawClip::of(hdcDest).is_set() {
         crate::faked::faked!(
@@ -84,6 +85,7 @@ pub fn TransparentBlt(
         [xSrc, ySrc, wSrc, hSrc],
         crTransparent,
     );
+    pin.release(ctx);
     true
 }
 
@@ -216,7 +218,7 @@ pub fn AlphaBlend(
     hSrc: i32,
     ftn: u32, /* BLENDFUNCTION */
 ) -> bool {
-    let state = gdi32::lock();
+    let mut state = gdi32::lock();
     let Some(src_dc) = state.dcs.get(hdcSrc) else {
         return false;
     };
@@ -225,6 +227,7 @@ pub fn AlphaBlend(
     };
     let src = src_dc.bitmap().clone();
     let dst = dst_dc.bitmap().clone();
+    let pin = state.pin_pixels(&[src.pixels, dst.pixels]);
     drop(state);
     if crate::gdi32::draw_clip::DrawClip::of(hdcDest).is_set() {
         crate::faked::faked!(
@@ -360,6 +363,7 @@ pub fn AlphaBlend(
             crate::guest::write_bytes(&mut ctx.memory, at, &out);
         }
     }
+    pin.release(ctx);
     true
 }
 

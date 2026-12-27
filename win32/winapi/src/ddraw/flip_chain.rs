@@ -11,15 +11,9 @@
 //! CodeWeavers, and others; licensed under the GNU
 //! Lesser General Public License, version 2.1 or later.
 
-use std::rc::Rc;
-
 use runtime::Context;
 
-use crate::ddraw::{
-    DD, Surface,
-    surface::{SurfRc, caps_has, complex_next, set_complex_next},
-    types::*,
-};
+use crate::ddraw::{DD, State, Surface, lock, surface::caps_has, types::*};
 
 // provenance: wine-port dlls/ddraw/surface.c surface_attachable_for_flip (LGPL-2.1-or-later)
 /// Wine: dlls/ddraw/surface.c surface_attachable_for_flip: a surface made through IDirectDraw
@@ -34,90 +28,89 @@ pub(super) fn attachable_for_flip(x: &Surface) -> bool {
 /// Wine: dlls/ddraw/surface.c ddraw_surface_attach_surface's flip branch: `a` joins `s`'s flip
 /// chain (a new two-surface ring when `s` has none): it gains DDSCAPS_FLIP, and the first
 /// attachment makes `s` the front buffer (unless it is a back buffer) and `a` the other.
-pub(super) fn attach_for_flip(s: &SurfRc, a: &SurfRc) -> DD {
-    {
-        let (sb, ab) = (s.borrow(), a.borrow());
-        if caps_has(&sb, DDSCAPS::PRIMARYSURFACE) {
-            // Wine tests the cooperative level against the DDERR_NOEXCLUSIVEMODE value itself
-            // (`cooperative_level & DDERR_NOEXCLUSIVEMODE`), as here.
-            let coop = crate::ddraw::state()
-                .ddraw
-                .borrow()
-                .as_ref()
-                .map_or(0, |d| d.cooperative_level);
-            if coop & DD::ERR_NOEXCLUSIVEMODE as u32 == 0 {
-                return DD::ERR_NOEXCLUSIVEMODE;
-            }
-        }
-        drop((sb, ab));
-        if complex_next(s).is_some_and(|n| Rc::ptr_eq(&n, a)) {
-            return DD::ERR_SURFACEALREADYATTACHED;
-        }
-        let (sb, ab) = (s.borrow(), a.borrow());
-        let (pa, pb) = (&ab.desc.ddpfPixelFormat, &sb.desc.ddpfPixelFormat);
-        let same_format = (
-            pa.dwFlags,
-            pa.dwRGBBitCount,
-            pa.dwRBitMask,
-            pa.dwGBitMask,
-            pa.dwBBitMask,
-        ) == (
-            pb.dwFlags,
-            pb.dwRGBBitCount,
-            pb.dwRBitMask,
-            pb.dwGBitMask,
-            pb.dwBBitMask,
-        );
-        let a_linked = ab.flip_next.is_some() || ab.attached.is_some() || ab.ring_root.is_some();
-        if a_linked
-            || (ab.desc.dwWidth, ab.desc.dwHeight) != (sb.desc.dwWidth, sb.desc.dwHeight)
-            || !same_format
-        {
-            return DD::ERR_CANNOTATTACHSURFACE;
+pub(super) fn attach_for_flip(st: &mut State, s: u32, a: u32) -> DD {
+    let (Some(sb), Some(ab)) = (st.surfaces.get(&s), st.surfaces.get(&a)) else {
+        return DD::ERR_INVALIDPARAMS;
+    };
+    if caps_has(sb, DDSCAPS::PRIMARYSURFACE) {
+        // Wine tests the cooperative level against the DDERR_NOEXCLUSIVEMODE value itself
+        // (`cooperative_level & DDERR_NOEXCLUSIVEMODE`), as here.
+        let coop = st.ddraw.as_ref().map_or(0, |d| d.cooperative_level);
+        if coop & DD::ERR_NOEXCLUSIVEMODE as u32 == 0 {
+            return DD::ERR_NOEXCLUSIVEMODE;
         }
     }
+    if st.complex_next(s) == Some(a) {
+        return DD::ERR_SURFACEALREADYATTACHED;
+    }
+    let (pa, pb) = (&ab.desc.ddpfPixelFormat, &sb.desc.ddpfPixelFormat);
+    let same_format = (
+        pa.dwFlags,
+        pa.dwRGBBitCount,
+        pa.dwRBitMask,
+        pa.dwGBitMask,
+        pa.dwBBitMask,
+    ) == (
+        pb.dwFlags,
+        pb.dwRGBBitCount,
+        pb.dwRBitMask,
+        pb.dwGBitMask,
+        pb.dwBBitMask,
+    );
+    let a_linked = ab.flip_next.is_some() || ab.attached.is_some() || ab.ring_root.is_some();
+    if a_linked
+        || (ab.desc.dwWidth, ab.desc.dwHeight) != (sb.desc.dwWidth, sb.desc.dwHeight)
+        || !same_format
     {
-        let mut ab = a.borrow_mut();
+        return DD::ERR_CANNOTATTACHSURFACE;
+    }
+    if let Some(ab) = st.surfaces.get_mut(&a) {
         ab.saved_caps = ab.desc.ddsCaps.dwCaps.difference(DDSCAPS::FRONTBUFFER);
         ab.flip_chain_start = false;
         ab.desc.ddsCaps.dwCaps.insert(DDSCAPS::FLIP);
     }
-    match complex_next(s) {
+    match st.complex_next(s) {
         None => {
-            let mut sb = s.borrow_mut();
-            let mut ab = a.borrow_mut();
-            sb.flip_chain_start = true;
-            sb.flip_next = Some(Rc::downgrade(a));
-            ab.flip_next = Some(Rc::downgrade(s));
-            sb.saved_caps = sb.desc.ddsCaps.dwCaps.difference(DDSCAPS::FRONTBUFFER);
-            sb.desc.ddsCaps.dwCaps.insert(DDSCAPS::FLIP);
-            if !caps_has(&sb, DDSCAPS::FRONTBUFFER | DDSCAPS::BACKBUFFER) {
-                sb.desc.ddsCaps.dwCaps.insert(DDSCAPS::FRONTBUFFER);
-            }
-            if caps_has(&sb, DDSCAPS::BACKBUFFER) {
-                ab.desc.ddsCaps.dwCaps.insert(DDSCAPS::FRONTBUFFER);
+            let s_is_back = if let Some(sb) = st.surfaces.get_mut(&s) {
+                sb.flip_chain_start = true;
+                sb.flip_next = Some(a);
+                sb.saved_caps = sb.desc.ddsCaps.dwCaps.difference(DDSCAPS::FRONTBUFFER);
+                sb.desc.ddsCaps.dwCaps.insert(DDSCAPS::FLIP);
+                if !caps_has(sb, DDSCAPS::FRONTBUFFER | DDSCAPS::BACKBUFFER) {
+                    sb.desc.ddsCaps.dwCaps.insert(DDSCAPS::FRONTBUFFER);
+                }
+                caps_has(sb, DDSCAPS::BACKBUFFER)
             } else {
-                ab.desc.ddsCaps.dwCaps.insert(DDSCAPS::BACKBUFFER);
+                false
+            };
+            if let Some(ab) = st.surfaces.get_mut(&a) {
+                ab.flip_next = Some(s);
+                if s_is_back {
+                    ab.desc.ddsCaps.dwCaps.insert(DDSCAPS::FRONTBUFFER);
+                } else {
+                    ab.desc.ddsCaps.dwCaps.insert(DDSCAPS::BACKBUFFER);
+                }
             }
         }
         // Wine's else arm: `a` goes in right after `s`, in whichever chain `s` is.
         Some(next) => {
-            a.borrow_mut().flip_next = Some(Rc::downgrade(&next));
-            set_complex_next(s, Some(a));
+            if let Some(ab) = st.surfaces.get_mut(&a) {
+                ab.flip_next = Some(next);
+            }
+            st.set_complex_next(s, Some(a));
         }
     }
-    update_backbuffer_count(s, true);
+    update_backbuffer_count(st, s, true);
     DD::OK
 }
 
 // provenance: wine-port dlls/ddraw/surface.c surface_update_backbuffer_count (LGPL-2.1-or-later)
 /// Wine: dlls/ddraw/surface.c surface_update_backbuffer_count: the first surface around the
 /// ring (from `s`) not implicit and with DDSD_BACKBUFFERCOUNT counts one more or one fewer.
-fn update_backbuffer_count(s: &SurfRc, inc: bool) {
-    let mut cur = s.clone();
-    loop {
-        {
-            let mut c = cur.borrow_mut();
+fn update_backbuffer_count(st: &mut State, s: u32, inc: bool) {
+    let mut cur = s;
+    for _ in 0..64 {
+        if let Some(c) = st.surfaces.get_mut(&cur) {
             if c.primary.is_none() && c.desc.dwFlags.contains(DDSD::BACKBUFFERCOUNT) {
                 c.desc.dwBackBufferCount_dwDepth = if inc {
                     c.desc.dwBackBufferCount_dwDepth.wrapping_add(1)
@@ -127,8 +120,8 @@ fn update_backbuffer_count(s: &SurfRc, inc: bool) {
                 return;
             }
         }
-        match complex_next(&cur) {
-            Some(n) if !Rc::ptr_eq(&n, s) => cur = n,
+        match st.complex_next(cur) {
+            Some(n) if n != s => cur = n,
             _ => return,
         }
     }
@@ -136,53 +129,60 @@ fn update_backbuffer_count(s: &SurfRc, inc: bool) {
 
 // provenance: wine-port dlls/ddraw/surface.c ddraw_surface_delete_attached_surface (LGPL-2.1-or-later)
 /// Wine: dlls/ddraw/surface.c ddraw_surface_delete_attached_surface's flip branch.
-pub(super) fn detach_from_flip(ctx: &mut Context, s: &SurfRc, a: &SurfRc) -> DD {
-    if s.borrow().dd_version != 1 || !complex_next(s).is_some_and(|n| Rc::ptr_eq(&n, a)) {
-        return DD::ERR_SURFACENOTATTACHED;
+/// Returns `(hr, attached_by_to_release)` so the caller releases outside the `ddraw::STATE` lock.
+pub(super) fn detach_from_flip(st: &mut State, s: u32, a: u32) -> (DD, Option<u32>) {
+    let s_ver = st.surfaces.get(&s).map_or(0, |x| x.dd_version);
+    if s_ver != 1 || st.complex_next(s) != Some(a) {
+        return (DD::ERR_SURFACENOTATTACHED, None);
     }
-    if a.borrow().flip_chain_start || a.borrow().primary.is_some() {
-        return DD::ERR_CANNOTDETACHSURFACE;
+    if st
+        .surfaces
+        .get(&a)
+        .is_none_or(|ab| ab.flip_chain_start || ab.primary.is_some())
+    {
+        return (DD::ERR_CANNOTDETACHSURFACE, None);
     }
-    update_backbuffer_count(s, false);
-    let next = complex_next(a);
+    update_backbuffer_count(st, s, false);
+    let next = st.complex_next(a);
     match next {
-        Some(n) if Rc::ptr_eq(&n, s) => {
-            let mut sb = s.borrow_mut();
-            sb.flip_chain_start = false;
-            sb.flip_next = None;
-            sb.desc.ddsCaps.dwCaps = sb.saved_caps;
-        }
-        Some(n) => {
-            set_complex_next(s, Some(&n));
-            let a_front = caps_has(&a.borrow(), DDSCAPS::FRONTBUFFER);
-            let mut nb = n.borrow_mut();
-            nb.desc
-                .ddsCaps
-                .dwCaps
-                .remove(DDSCAPS::FRONTBUFFER | DDSCAPS::BACKBUFFER);
-            if a_front {
-                s.borrow_mut()
-                    .desc
-                    .ddsCaps
-                    .dwCaps
-                    .insert(DDSCAPS::BACKBUFFER);
-                nb.desc.ddsCaps.dwCaps.insert(DDSCAPS::FRONTBUFFER);
-            } else {
-                nb.desc.ddsCaps.dwCaps.insert(DDSCAPS::BACKBUFFER);
+        Some(n) if n == s => {
+            if let Some(sb) = st.surfaces.get_mut(&s) {
+                sb.flip_chain_start = false;
+                sb.flip_next = None;
+                sb.desc.ddsCaps.dwCaps = sb.saved_caps;
             }
         }
-        None => set_complex_next(s, None),
+        Some(n) => {
+            st.set_complex_next(s, Some(n));
+            let a_front = st
+                .surfaces
+                .get(&a)
+                .is_some_and(|ab| caps_has(ab, DDSCAPS::FRONTBUFFER));
+            if let Some(nb) = st.surfaces.get_mut(&n) {
+                nb.desc
+                    .ddsCaps
+                    .dwCaps
+                    .remove(DDSCAPS::FRONTBUFFER | DDSCAPS::BACKBUFFER);
+                if a_front {
+                    nb.desc.ddsCaps.dwCaps.insert(DDSCAPS::FRONTBUFFER);
+                } else {
+                    nb.desc.ddsCaps.dwCaps.insert(DDSCAPS::BACKBUFFER);
+                }
+            }
+            if a_front {
+                if let Some(sb) = st.surfaces.get_mut(&s) {
+                    sb.desc.ddsCaps.dwCaps.insert(DDSCAPS::BACKBUFFER);
+                }
+            }
+        }
+        None => st.set_complex_next(s, None),
     }
-    let by = {
-        let mut ab = a.borrow_mut();
+    let by = st.surfaces.get_mut(&a).and_then(|ab| {
         ab.desc.ddsCaps.dwCaps = ab.saved_caps;
         ab.flip_next = None;
         ab.attached_by.take()
-    };
-    if let Some(by) = by {
-        crate::ddraw::ddraw::release_surface(ctx, by);
-    }
-    DD::OK
+    });
+    (DD::OK, by)
 }
 
 // provenance: wine-port dlls/ddraw/surface.c ddraw_surface4_AddAttachedSurface (LGPL-2.1-or-later)
@@ -208,17 +208,33 @@ pub(super) fn attach_allowed(sb: &Surface, ab: &Surface, v7: bool) -> bool {
 /// Wine: dlls/ddraw/surface.c ddraw_surface_cleanup: every surface after `surface` in its flip
 /// ring that AddAttachedSurface put there (not implicit, not a chain's start) is detached when
 /// `surface` goes, losing the reference its attachment held.
-pub(crate) fn detach_flip_members(ctx: &mut Context, surface: &SurfRc) {
-    while let Some(n) = complex_next(surface) {
-        let detachable = {
-            let b = n.borrow();
-            b.primary.is_none() && !b.flip_chain_start && !Rc::ptr_eq(&n, surface)
+pub(crate) fn detach_flip_members(ctx: &mut Context, surface_addr: u32) {
+    loop {
+        let (done, by) = {
+            let mut st = lock();
+            let Some(n) = st.complex_next(surface_addr) else {
+                break;
+            };
+            let detachable = n != surface_addr
+                && st
+                    .surfaces
+                    .get(&n)
+                    .is_some_and(|b| b.primary.is_none() && !b.flip_chain_start);
+            if !detachable {
+                break;
+            }
+            let (hr, by) = detach_from_flip(&mut st, surface_addr, n);
+            if hr != DD::OK {
+                break;
+            }
+            // A link detaching didn't change ends the walk (no endless loop, issue 689).
+            let stuck = st.complex_next(surface_addr) == Some(n);
+            (stuck, by)
         };
-        if !detachable || detach_from_flip(ctx, surface, &n) != DD::OK {
-            break;
+        if let Some(by) = by {
+            crate::ddraw::ddraw::release_surface(ctx, by);
         }
-        // A link detaching didn't change ends the walk (no endless loop, issue 689).
-        if complex_next(surface).is_some_and(|m| Rc::ptr_eq(&m, &n)) {
+        if done {
             break;
         }
     }

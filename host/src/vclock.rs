@@ -51,10 +51,16 @@ pub fn advance(duration: std::time::Duration) {
     }
 }
 
+enum TickerAction {
+    Zero(&'static AtomicU32),
+    Call(fn()),
+}
+
 /// The runtime interrupts' ticker on this clock (see Host::start_ticker): `request` is stored 0
-/// once the time in `due` (ms of this clock + 1, 0 for none) is `grace_ms` past.
+/// (or `on_tick` called) once the time in `due` (ms of this clock + 1, 0 for none) is
+/// `grace_ms` past.
 struct Ticker {
-    request: &'static AtomicU32,
+    action: TickerAction,
     due: &'static AtomicU32,
     grace_ms: u32,
 }
@@ -66,7 +72,10 @@ impl Ticker {
         let now = (now_ns / 1_000_000) as u32;
         let d = self.due.load(Ordering::Relaxed);
         if d != 0 && now.wrapping_sub(d.wrapping_sub(1)) as i32 >= self.grace_ms as i32 {
-            self.request.store(0, Ordering::Relaxed);
+            match self.action {
+                TickerAction::Zero(req) => req.store(0, Ordering::Relaxed),
+                TickerAction::Call(f) => f(),
+            }
         }
     }
 }
@@ -77,7 +86,19 @@ impl Ticker {
 /// comes at the same point of the program in every run.
 pub fn add_ticker(request: &'static AtomicU32, due: &'static AtomicU32, grace_ms: u32) {
     let ticker = Ticker {
-        request,
+        action: TickerAction::Zero(request),
+        due,
+        grace_ms,
+    };
+    if TICKER.set(ticker).is_err() {
+        log::warn!("vclock: a second ticker isn't supported");
+    }
+}
+
+/// Host::start_ticker_fn on this clock.
+pub fn add_ticker_fn(on_tick: fn(), due: &'static AtomicU32, grace_ms: u32) {
+    let ticker = Ticker {
+        action: TickerAction::Call(on_tick),
         due,
         grace_ms,
     };

@@ -18,11 +18,14 @@ pub(crate) fn bitmap_stride(width: u32, bpp: u8) -> u32 {
     (width.saturating_mul(u32::from(bpp)).saturating_add(15) >> 3) & !1
 }
 
-fn bitmap_of(hbm: HBITMAP) -> Option<Arc<Bitmap>> {
-    match gdi32::lock().objects.get(hbm) {
-        Some(Object::Bitmap(b)) => Some(b.clone()),
-        _ => None,
-    }
+fn bitmap_of_pinned(hbm: HBITMAP) -> Option<(Arc<Bitmap>, gdi32::PixelPin)> {
+    let mut state = gdi32::lock();
+    let bmp = match state.objects.get(hbm) {
+        Some(Object::Bitmap(b)) => b.clone(),
+        _ => return None,
+    };
+    let pin = state.pin_pixels(&[bmp.pixels]);
+    Some((bmp, pin))
 }
 
 /// Our own 32-bit surfaces keep R, G, B, A; Windows' bits are B, G, R, X.
@@ -62,9 +65,9 @@ fn swap_rb(px: &mut [u8]) {
 /// Wine: dlls/win32u/bitmap.c NtGdiGetBitmapBits: an unknown bitmap is 0; NULL bits ask for
 /// the size (stride * height); otherwise `count` bytes (the whole bitmap when it is negative
 /// or more) of top-down rows, and that count returned.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetBitmapBits(ctx: &mut Context, hbit: HBITMAP, cb: i32, lpvBits: u32) -> i32 {
-    let Some(bmp) = bitmap_of(hbit) else {
+    let Some((bmp, pin)) = bitmap_of_pinned(hbit) else {
         return 0;
     };
     let stride = bitmap_stride(bmp.width, bmp.bit_count);
@@ -92,8 +95,10 @@ pub fn GetBitmapBits(ctx: &mut Context, hbit: HBITMAP, cb: i32, lpvBits: u32) ->
     }
     if !crate::guest::write_bytes(&mut ctx.memory, lpvBits, &out) {
         crate::guest::bad_pointer("GetBitmapBits", lpvBits);
+        pin.release(ctx);
         return 0;
     }
+    pin.release(ctx);
     count
 }
 
@@ -101,7 +106,7 @@ pub fn GetBitmapBits(ctx: &mut Context, hbit: HBITMAP, cb: i32, lpvBits: u32) ->
 /// negative count is its magnitude, more than the bitmap holds is the bitmap; rows top-down,
 /// a partial last row only its whole pixels (the clip region Wine builds for it). The count is
 /// returned.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetBitmapBits(ctx: &mut Context, hbm: HBITMAP, cb: i32, pvBits: u32) -> i32 {
     set_bitmap_bits(ctx, hbm, cb, pvBits)
 }
@@ -110,7 +115,7 @@ pub(crate) fn set_bitmap_bits(ctx: &mut Context, hbm: HBITMAP, cb: i32, bits: u3
     if bits == 0 {
         return 0;
     }
-    let Some(bmp) = bitmap_of(hbm) else {
+    let Some((bmp, pin)) = bitmap_of_pinned(hbm) else {
         return 0;
     };
     let stride = bitmap_stride(bmp.width, bmp.bit_count);
@@ -148,6 +153,7 @@ pub(crate) fn set_bitmap_bits(ctx: &mut Context, hbm: HBITMAP, cb: i32, bits: u3
             crate::guest::write_bytes(&mut ctx.memory, at, &row);
         }
     }
+    pin.release(ctx);
     count as i32
 }
 

@@ -160,13 +160,13 @@ fn device_rect(dc: &gdi32::DC, left: i32, top: i32, right: i32, bottom: i32) -> 
 fn draw_polylines(ctx: &mut Context, hdc: HDC, polylines: &[Vec<POINT>]) -> bool {
     let pen_handle = gdi32::lock().dcs.get(hdc).map(|dc| dc.pen.0);
     let pen_log = pen_handle.and_then(super::pen::logpen_of);
-    let (bmp, pen_handle, pen_color, bk, rop2, mapping, inflate, bounds_on) = {
-        let gdi = gdi32::lock();
+    let ((bmp, pen_handle, pen_color, bk, rop2, mapping, inflate, bounds_on), pin) = {
+        let mut gdi = gdi32::lock();
         let Some(dc) = gdi.dcs.get(hdc) else {
             return false;
         };
         let inflate = super::bounds::pen_bounds_inflate(dc, pen_log.as_ref());
-        (
+        let read = (
             dc.bitmap().clone(),
             dc.pen.0,
             dc.pen.1.0.as_win32(),
@@ -175,7 +175,10 @@ fn draw_polylines(ctx: &mut Context, hdc: HDC, polylines: &[Vec<POINT>]) -> bool
             dc.mapping,
             inflate,
             dc.bounds_enabled,
-        )
+        );
+        // (H55: the pixels stay until the last write, below; so in RoundRect and Arc.)
+        let pin = gdi.pin_pixels(&[read.0.pixels]);
+        (read, pin)
     };
 
     let mapped: Vec<Vec<POINT>> = polylines
@@ -205,6 +208,7 @@ fn draw_polylines(ctx: &mut Context, hdc: HDC, polylines: &[Vec<POINT>]) -> bool
             .map(|poly| super::stroke::figure(poly, false))
             .collect();
         super::stroke::stroke_figures(&mut ctx.memory, hdc, &figures);
+        pin.release(ctx);
         return true;
     }
     let Some((and, xor, alternate)) =
@@ -231,6 +235,7 @@ fn draw_polylines(ctx: &mut Context, hdc: HDC, polylines: &[Vec<POINT>]) -> bool
             }
         }
     }
+    pin.release(ctx);
     true
 }
 
@@ -337,13 +342,13 @@ pub fn RoundRect(
     width: i32,
     height: i32,
 ) -> bool {
-    let (rect, mapping, bmp, pen_handle, pen_color, bk, rop2, arc_dir) = {
-        let gdi = gdi32::lock();
+    let ((rect, mapping, bmp, pen_handle, pen_color, bk, rop2, arc_dir), pin) = {
+        let mut gdi = gdi32::lock();
         let Some(dc) = gdi.dcs.get(hdc) else {
             return false;
         };
         let rect = device_rect(dc, left, top, right, bottom);
-        (
+        let read = (
             rect,
             dc.mapping,
             dc.bitmap().clone(),
@@ -352,7 +357,9 @@ pub fn RoundRect(
             dc.bk_color,
             dc.rop2(),
             dc.arc_direction,
-        )
+        );
+        let pin = gdi.pin_pixels(&[read.2.pixels]);
+        (read, pin)
     };
     if rect.left >= rect.right || rect.top >= rect.bottom {
         return true;
@@ -375,6 +382,7 @@ pub fn RoundRect(
         .saturating_abs()
         .min(h);
     if ew <= 2 || eh <= 2 {
+        pin.release(ctx);
         return super::Rectangle(ctx, hdc, left, top, right, bottom);
     }
     if mapping.graphics_mode == super::mapping::GM_ADVANCED
@@ -404,6 +412,7 @@ pub fn RoundRect(
             clockwise,
         )
     {
+        pin.release(ctx);
         return true;
     }
     let Some(quad) = super::shapes_wine::zingl_ellipse_quadrant(ew, eh) else {
@@ -486,6 +495,7 @@ pub fn RoundRect(
     }
 
     let Some((and, xor, alternate)) = stroke else {
+        pin.release(ctx);
         return true;
     };
 
@@ -496,12 +506,14 @@ pub fn RoundRect(
     if other_pen {
         let outline = super::stroke::figure(&clean, true);
         super::stroke::stroke_figures(&mut ctx.memory, hdc, &[outline]);
+        pin.release(ctx);
         return true;
     }
     if clean.len() == 1 {
         if let Some(&p) = clean.first() {
             plot_px(&mut ctx.memory, &bmp, &clip, p.x, p.y, and, xor);
         }
+        pin.release(ctx);
         return true;
     }
     let mut phase = 0u64;
@@ -533,6 +545,7 @@ pub fn RoundRect(
             &mut phase,
         );
     }
+    pin.release(ctx);
     true
 }
 
@@ -554,15 +567,15 @@ pub fn Arc(
     x2: i32,
     y2: i32,
 ) -> bool {
-    let (rect, mapping, p1, p2, bmp, pen_handle, pen_color, bk, rop2, arc_dir) = {
-        let gdi = gdi32::lock();
+    let ((rect, mapping, p1, p2, bmp, pen_handle, pen_color, bk, rop2, arc_dir), pin) = {
+        let mut gdi = gdi32::lock();
         let Some(dc) = gdi.dcs.get(hdc) else {
             return false;
         };
         let rect = device_rect(dc, left, top, right, bottom);
         let p1 = dc.mapping.lp_to_dp(POINT { x: x1, y: y1 });
         let p2 = dc.mapping.lp_to_dp(POINT { x: x2, y: y2 });
-        (
+        let read = (
             rect,
             dc.mapping,
             p1,
@@ -573,7 +586,9 @@ pub fn Arc(
             dc.bk_color,
             dc.rop2(),
             dc.arc_direction,
-        )
+        );
+        let pin = gdi.pin_pixels(&[read.4.pixels]);
+        (read, pin)
     };
     if rect.left >= rect.right || rect.top >= rect.bottom {
         return true;
@@ -597,6 +612,7 @@ pub fn Arc(
     }
     let clockwise = arc_dir == super::AD_CLOCKWISE;
     if other_pen && super::stroke::wide_arc(&mut ctx.memory, hdc, rect, (p1, p2), clockwise) {
+        pin.release(ctx);
         return true;
     }
     let Some((and, xor, alternate)) =
@@ -610,6 +626,7 @@ pub fn Arc(
     let h = i64::from(rect.bottom).saturating_sub(i64::from(rect.top));
     if w == 1 && h == 1 {
         plot_px(&mut ctx.memory, &bmp, &clip, rect.left, rect.top, and, xor);
+        pin.release(ctx);
         return true;
     }
     let Some((pts, is_full_turn)) = super::shapes_wine::arc_points(rect, w, h, p1, p2, clockwise)
@@ -623,6 +640,7 @@ pub fn Arc(
     if other_pen {
         let arc = super::stroke::figure(&pts, is_full_turn);
         super::stroke::stroke_figures(&mut ctx.memory, hdc, &[arc]);
+        pin.release(ctx);
         return true;
     }
 
@@ -657,5 +675,6 @@ pub fn Arc(
             &mut phase,
         );
     }
+    pin.release(ctx);
     true
 }

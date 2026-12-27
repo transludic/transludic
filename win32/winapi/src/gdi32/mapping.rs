@@ -363,14 +363,14 @@ pub fn dc_y_inverted(hdc: HDC) -> bool {
 }
 
 // Wine: dlls/gdi32/dc.c GetMapMode (0 for an invalid DC)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetMapMode(_ctx: &mut Context, hdc: HDC) -> i32 {
     with_mapping(hdc, |m| m.mode).unwrap_or(0)
 }
 
 // Wine: dlls/gdi32/dc.c SetMapMode (NtGdiGetAndSetDCDword(NtGdiSetMapMode): the old mode; 0 for
 // an invalid DC or an unknown mode, win32u/mapping.c set_map_mode)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetMapMode(_ctx: &mut Context, hdc: HDC, mode: i32) -> i32 {
     with_mapping(hdc, |m| {
         let old = m.mode;
@@ -391,25 +391,25 @@ fn get_pair(ctx: &mut Context, hdc: HDC, out: u32, pick: fn(&Mapping) -> (i32, i
 }
 
 // Wine: dlls/gdi32/dc.c GetWindowExtEx
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetWindowExtEx(ctx: &mut Context, hdc: HDC, lpsize: u32) -> bool {
     get_pair(ctx, hdc, lpsize, |m| m.wnd_ext)
 }
 
 // Wine: dlls/gdi32/dc.c GetViewportExtEx
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetViewportExtEx(ctx: &mut Context, hdc: HDC, lpsize: u32) -> bool {
     get_pair(ctx, hdc, lpsize, |m| m.vport_ext)
 }
 
 // Wine: dlls/gdi32/dc.c GetWindowOrgEx
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetWindowOrgEx(ctx: &mut Context, hdc: HDC, lppoint: u32) -> bool {
     get_pair(ctx, hdc, lppoint, |m| m.wnd_org)
 }
 
 // Wine: dlls/gdi32/dc.c GetViewportOrgEx
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetViewportOrgEx(ctx: &mut Context, hdc: HDC, lppoint: u32) -> bool {
     get_pair(ctx, hdc, lppoint, |m| m.vport_org)
 }
@@ -443,13 +443,13 @@ fn set_ext(ctx: &mut Context, hdc: HDC, x: i32, y: i32, out: u32, viewport: bool
 }
 
 // Wine: dlls/gdi32/dc.c SetWindowExtEx
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetWindowExtEx(ctx: &mut Context, hdc: HDC, x: i32, y: i32, lpsz: u32) -> bool {
     set_ext(ctx, hdc, x, y, lpsz, false)
 }
 
 // Wine: dlls/gdi32/dc.c SetViewportExtEx
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetViewportExtEx(ctx: &mut Context, hdc: HDC, x: i32, y: i32, lpsz: u32) -> bool {
     set_ext(ctx, hdc, x, y, lpsz, true)
 }
@@ -489,25 +489,25 @@ fn set_org(
 }
 
 // Wine: dlls/gdi32/dc.c SetWindowOrgEx
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetWindowOrgEx(ctx: &mut Context, hdc: HDC, x: i32, y: i32, lppt: u32) -> bool {
     set_org(ctx, hdc, x, y, lppt, false, false)
 }
 
 // Wine: dlls/gdi32/dc.c SetViewportOrgEx
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetViewportOrgEx(ctx: &mut Context, hdc: HDC, x: i32, y: i32, lppt: u32) -> bool {
     set_org(ctx, hdc, x, y, lppt, true, false)
 }
 
 // Wine: dlls/gdi32/dc.c OffsetWindowOrgEx
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn OffsetWindowOrgEx(ctx: &mut Context, hdc: HDC, x: i32, y: i32, lppt: u32) -> bool {
     set_org(ctx, hdc, x, y, lppt, false, true)
 }
 
 // Wine: dlls/gdi32/dc.c OffsetViewportOrgEx
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn OffsetViewportOrgEx(ctx: &mut Context, hdc: HDC, x: i32, y: i32, lppt: u32) -> bool {
     set_org(ctx, hdc, x, y, lppt, true, true)
 }
@@ -551,7 +551,7 @@ fn scale_ext(ctx: &mut Context, hdc: HDC, f: [i32; 4], out: u32, viewport: bool)
 }
 
 // Wine: dlls/gdi32/dc.c ScaleViewportExtEx -> win32u/mapping.c NtGdiScaleViewportExtEx
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ScaleViewportExtEx(
     ctx: &mut Context,
     hdc: HDC,
@@ -565,7 +565,7 @@ pub fn ScaleViewportExtEx(
 }
 
 // Wine: dlls/gdi32/dc.c ScaleWindowExtEx -> win32u/mapping.c NtGdiScaleWindowExtEx
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ScaleWindowExtEx(
     ctx: &mut Context,
     hdc: HDC,
@@ -614,13 +614,13 @@ fn transform(ctx: &mut Context, hdc: HDC, pts: u32, count: i32, to_device: bool)
 }
 
 // Wine: dlls/gdi32/dc.c LPtoDP (NtGdiTransformPoints(NtGdiLPtoDP))
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn LPtoDP(ctx: &mut Context, hdc: HDC, lppt: u32, c: i32) -> bool {
     transform(ctx, hdc, lppt, c, true)
 }
 
 // Wine: dlls/gdi32/dc.c DPtoLP (NtGdiTransformPoints(NtGdiDPtoLP))
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DPtoLP(ctx: &mut Context, hdc: HDC, lppt: u32, c: i32) -> bool {
     transform(ctx, hdc, lppt, c, false)
 }
@@ -631,7 +631,7 @@ const MWT_RIGHTMULTIPLY: u32 = 3;
 const MWT_SET: u32 = 4;
 
 // Wine: dlls/gdi32/dc.c GetGraphicsMode (the DC's graphics_mode; 0 for an invalid DC)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetGraphicsMode(_ctx: &mut Context, hdc: HDC) -> i32 {
     with_mapping(hdc, |m| m.graphics_mode).unwrap_or(0)
 }
@@ -639,7 +639,7 @@ pub fn GetGraphicsMode(_ctx: &mut Context, hdc: HDC) -> i32 {
 // Wine: dlls/gdi32/dc.c SetGraphicsMode (NtGdiGetAndSetDCDword(NtGdiSetGraphicsMode): the
 // previous mode, or 0) -> dlls/win32u/dc.c set_graphics_mode (the same mode again is TRUE; a
 // mode outside GM_COMPATIBLE..=GM_ADVANCED is FALSE; the world transform is kept either way)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetGraphicsMode(_ctx: &mut Context, hdc: HDC, iMode: i32) -> i32 {
     with_mapping(hdc, |m| {
         let prev = m.graphics_mode;
@@ -657,7 +657,7 @@ pub fn SetGraphicsMode(_ctx: &mut Context, hdc: HDC, iMode: i32) -> i32 {
 
 // Wine: dlls/gdi32/dc.c GetWorldTransform -> dlls/win32u/dc.c NtGdiGetTransform(0x203): the
 // DC's world transform (xformWorld2Wnd); FALSE for an invalid DC.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetWorldTransform(ctx: &mut Context, hdc: HDC, lpxf: u32) -> bool {
     let Some(world) = with_mapping(hdc, |m| m.world) else {
         return false;
@@ -716,13 +716,13 @@ fn modify_world(ctx: &mut Context, hdc: HDC, lpxf: u32, mode: u32, who: &str) ->
 }
 
 // Wine: dlls/gdi32/dc.c ModifyWorldTransform -> NtGdiModifyWorldTransform (modify_world)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ModifyWorldTransform(ctx: &mut Context, hdc: HDC, lpxf: u32, mode: u32) -> bool {
     modify_world(ctx, hdc, lpxf, mode, "ModifyWorldTransform")
 }
 
 // Wine: dlls/gdi32/dc.c SetWorldTransform -> NtGdiModifyWorldTransform(MWT_SET) (modify_world)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetWorldTransform(ctx: &mut Context, hdc: HDC, lpxf: u32) -> bool {
     modify_world(ctx, hdc, lpxf, MWT_SET, "SetWorldTransform")
 }

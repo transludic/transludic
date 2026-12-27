@@ -158,6 +158,9 @@ fn the_flags_say_which_sections_are_code() {
         m.data_in_code,
         [BASE + 0x2000..BASE + 0x3000, BASE + 0x3000..BASE + 0x4000]
     );
+    // As much of them as the file holds.
+    let data = [0x2000, 0x3000, 0x6000, 0x7000].map(|rva| BASE + rva..BASE + rva + 0x200);
+    assert_eq!(m.initialized_data, data);
     let module = Module::Windows(m);
     let code = module.code_memory();
     for (name, rva, is_code, in_range) in [

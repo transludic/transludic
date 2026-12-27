@@ -2252,12 +2252,7 @@ pub mod IClassFactory {
     /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
     /// dplayx" (com::try_new_object, issue 302).
     pub fn new(ctx: &mut Context) -> Result<u32, u32> {
-        com::try_new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::try_new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     /// IUnknown or IClassFactory: itself; otherwise *ppv NULL and E_NOINTERFACE.
@@ -2376,12 +2371,7 @@ pub mod IDirectPlay {
     /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
     /// dplayx" (com::try_new_object, issue 302).
     pub fn new(ctx: &mut Context) -> Result<u32, u32> {
-        com::try_new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::try_new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     // Wine: dlls/dplayx/dplay.c IDirectPlayImpl_QueryInterface
@@ -2654,12 +2644,7 @@ pub mod IDirectPlay2A {
     /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
     /// dplayx" (com::try_new_object, issue 302).
     pub fn new(ctx: &mut Context) -> Result<u32, u32> {
-        com::try_new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::try_new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     // Wine: dlls/dplayx/dplay.c IDirectPlay2AImpl_QueryInterface
@@ -2999,12 +2984,7 @@ pub mod IDirectPlay2 {
     /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
     /// dplayx" (com::try_new_object, issue 302).
     pub fn new(ctx: &mut Context) -> Result<u32, u32> {
-        com::try_new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::try_new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     // Wine: dlls/dplayx/dplay.c IDirectPlay2Impl_QueryInterface
@@ -3359,12 +3339,7 @@ pub mod IDirectPlay3A {
     /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
     /// dplayx" (com::try_new_object, issue 302).
     pub fn new(ctx: &mut Context) -> Result<u32, u32> {
-        com::try_new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::try_new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     // Wine: dlls/dplayx/dplay.c IDirectPlay3AImpl_QueryInterface
@@ -3867,12 +3842,7 @@ pub mod IDirectPlay3 {
     /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
     /// dplayx" (com::try_new_object, issue 302).
     pub fn new(ctx: &mut Context) -> Result<u32, u32> {
-        com::try_new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::try_new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     // Wine: dlls/dplayx/dplay.c IDirectPlay3Impl_QueryInterface
@@ -4381,12 +4351,7 @@ pub mod IDirectPlay4A {
     /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
     /// dplayx" (com::try_new_object, issue 302).
     pub fn new(ctx: &mut Context) -> Result<u32, u32> {
-        com::try_new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::try_new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     // Wine: dlls/dplayx/dplay.c IDirectPlay4AImpl_QueryInterface
@@ -4959,12 +4924,7 @@ pub mod IDirectPlay4 {
     /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
     /// dplayx" (com::try_new_object, issue 302).
     pub fn new(ctx: &mut Context) -> Result<u32, u32> {
-        com::try_new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::try_new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     // Wine: dlls/dplayx/dplay.c IDirectPlay4Impl_QueryInterface
@@ -5503,12 +5463,7 @@ pub mod IDirectPlayLobby3 {
     /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
     /// dplayx" (com::try_new_object, issue 302).
     pub fn new(ctx: &mut Context) -> Result<u32, u32> {
-        com::try_new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::try_new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     // Wine: dlls/dplayx/dplobby.c IDirectPlayLobby3Impl_QueryInterface
@@ -5753,12 +5708,7 @@ pub mod IDirectPlayLobby3A {
     /// A new object; REGDB_E_CLASSNOTREG (faked) when the layout didn't opt in to "dynamic
     /// dplayx" (com::try_new_object, issue 302).
     pub fn new(ctx: &mut Context) -> Result<u32, u32> {
-        com::try_new_object(
-            ctx,
-            DLL,
-            unsafe { &mut *std::ptr::addr_of_mut!(VTABLE) },
-            EXPORTS,
-        )
+        com::try_new_object_ptr(ctx, DLL, std::ptr::addr_of_mut!(VTABLE), EXPORTS)
     }
 
     // Wine: dlls/dplayx/dplobby.c IDirectPlayLobby3AImpl_QueryInterface

@@ -543,10 +543,10 @@ fn touch(s: &mut State, doc: u32) {
 // ---- making objects ----
 
 fn new_storage_obj(ctx: &mut Context, st: Stg) -> Result<u32, u32> {
-    let obj = com::try_new_object(
+    let obj = com::try_new_object_ptr(
         ctx,
         super::DLL,
-        unsafe { &mut *std::ptr::addr_of_mut!(IStorage::VTABLE) },
+        std::ptr::addr_of_mut!(IStorage::VTABLE),
         IStorage::EXPORTS,
     )?;
     state(|s| s.stgs.insert(obj, st));
@@ -554,10 +554,10 @@ fn new_storage_obj(ctx: &mut Context, st: Stg) -> Result<u32, u32> {
 }
 
 fn new_stream_obj(ctx: &mut Context, st: Stm) -> Result<u32, u32> {
-    let obj = com::try_new_object(
+    let obj = com::try_new_object_ptr(
         ctx,
         super::DLL,
-        unsafe { &mut *std::ptr::addr_of_mut!(StgStream::VTABLE) },
+        std::ptr::addr_of_mut!(StgStream::VTABLE),
         StgStream::EXPORTS,
     )?;
     state(|s| s.stms.insert(obj, st));
@@ -565,10 +565,10 @@ fn new_stream_obj(ctx: &mut Context, st: Stm) -> Result<u32, u32> {
 }
 
 fn new_enum_obj(ctx: &mut Context, en: Enm) -> Result<u32, u32> {
-    let obj = com::try_new_object(
+    let obj = com::try_new_object_ptr(
         ctx,
         super::DLL,
-        unsafe { &mut *std::ptr::addr_of_mut!(IEnumSTATSTG::VTABLE) },
+        std::ptr::addr_of_mut!(IEnumSTATSTG::VTABLE),
         IEnumSTATSTG::EXPORTS,
     )?;
     state(|s| s.enms.insert(obj, en));
@@ -690,7 +690,7 @@ fn open_root(
 fn opted_in() -> bool {
     com::can_make(
         super::DLL,
-        unsafe { *std::ptr::addr_of!(IStorage::VTABLE) },
+        com::load_vtable(std::ptr::addr_of!(IStorage::VTABLE)),
         IStorage::EXPORTS,
     )
 }

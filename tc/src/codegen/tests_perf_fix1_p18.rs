@@ -50,6 +50,7 @@ fn run_marks(code: Code, rust: &[u32], steps: Option<Steps>) -> Result<callflags
     }
     let part = Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         emitted_blocks: blocks.len(),
         funcs,
         owner,
@@ -73,9 +74,9 @@ fn run_marks(code: Code, rust: &[u32], steps: Option<Steps>) -> Result<callflags
         &blocks,
         &[],
         &[],
-        None,
         &HashMap::new(),
         cg.ir_call_flags.as_ref(),
+        &Default::default(),
     )
 }
 

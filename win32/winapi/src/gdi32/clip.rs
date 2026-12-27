@@ -45,6 +45,8 @@ fn vis_rect_of(hdc: HDC, dce_cut: bool) -> Option<RECT> {
         return Some(full(sw, sh));
     }
     if hwnd != 0 {
+        // gdi32::lock() was dropped above so acquiring user32::lock() (rank 35)
+        // never nests under gdi32::STATE (rank 36).
         // GetClientRect's rectangle: the host window's follows its host size (a DirectDraw
         // display-mode change), not the window table's.
         let client = crate::user32::client_rect_of(crate::user32::HWND::from_raw(hwnd));
@@ -62,7 +64,7 @@ fn vis_rect_of(hdc: HDC, dce_cut: bool) -> Option<RECT> {
 /// above is the client area's, GetWindowDC's too: no window-rect origin). FALSE for an unknown DC (get_dc_attr: ERROR_INVALID_HANDLE),
 /// a WMF DC (its handle isn't NTGDI_OBJ_DC, so get_dc_attr refuses it the same way; an EMF DC is
 /// one) or a NULL point.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetDCOrgEx(ctx: &mut Context, hdc: HDC, lpPoint: u32) -> bool {
     // (Wine checks the point first: a NULL one is FALSE with no last error.)
     if lpPoint == 0 {
@@ -103,7 +105,7 @@ fn to_device(hdc: HDC, p: POINT) -> Option<POINT> {
 /// and SIMPLEREGION (ERROR when it is empty, but NULLREGION for a window DC: its visible
 /// region's NtGdiGetRgnBox). Either way NULLREGION when that box misses the visible rectangle.
 /// The box is returned in logical units (dp_to_lp).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetClipBox(ctx: &mut Context, hdc: HDC, lprect: Ptr<RECT>) -> i32 {
     // A WMF DC isn't a device context to win32u (NtGdiGetAppClipBox: get_dc_ptr fails): ERROR,
     // the rectangle untouched.
@@ -177,7 +179,7 @@ pub fn GetClipBox(ctx: &mut Context, hdc: HDC, lprect: Ptr<RECT>) -> i32 {
 
 /// Wine: dlls/win32u/clipping.c NtGdiPtVisible: the point (logical units) in the visible area
 /// and, with a clip region, in it.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn PtVisible(_ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
     let Some(p) = to_device(hdc, POINT { x, y }) else {
         return false;
@@ -189,7 +191,7 @@ pub fn PtVisible(_ctx: &mut Context, hdc: HDC, x: i32, y: i32) -> bool {
 
 /// Wine: dlls/win32u/clipping.c NtGdiRectVisible: whether the rectangle (logical units, put
 /// in order) overlaps the visible area and, with a clip region, the region (RectInRegion).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn RectVisible(ctx: &mut Context, hdc: HDC, lprect: Ptr<RECT>) -> bool {
     let (Some(v), Some(r)) = (vis_rect(hdc), lprect.read(&ctx.memory)) else {
         return false;
@@ -250,7 +252,7 @@ pub(crate) fn forget_dc_levels(hdc: HDC) {
 /// Wine: dlls/win32u/dc.c NtGdiSaveDC: the new save level (0 for an unknown DC). The DC's
 /// objects, attributes (DC::save_state) and clip region are kept; its palette and path aren't
 /// (faked).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SaveDC(_ctx: &mut Context, hdc: HDC) -> i32 {
     // Wine: dlls/gdi32/dc.c SaveDC: a WMF DC records META_SAVEDC and answers TRUE (metadc.c
     // METADC_SaveDC); an EMF DC records EMR_SAVEDC, then saves (emfdc.c EMFDC_SaveDC).
@@ -287,7 +289,7 @@ pub fn SaveDC(_ctx: &mut Context, hdc: HDC) -> i32 {
 /// the saved ones (a negative level counts back from the latest); else the level becomes the
 /// one before it, and the state saved with that level comes back (DC::restore_state, the clip
 /// region).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn RestoreDC(_ctx: &mut Context, hdc: HDC, level: i32) -> bool {
     use super::metafile as mf;
     // Wine: dlls/gdi32/dc.c RestoreDC: a WMF DC records META_RESTOREDC and answers TRUE (metadc.c
@@ -342,7 +344,7 @@ pub fn RestoreDC(_ctx: &mut Context, hdc: HDC, level: i32) -> bool {
 /// Escape: no escape is supported here, 0 (faked). Wine (dlls/gdi32/dc.c Escape) answers
 /// QUERYESCSUPPORT for the printer escapes and fills GETPHYSPAGESIZE, GETPRINTINGOFFSET and
 /// GETSCALINGFACTOR from GetDeviceCaps before ExtEscape: none of that is done.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn Escape(
     _ctx: &mut Context,
     _hdc: HDC,

@@ -28,6 +28,7 @@ fn lower_dos_smc(
     let owner: BTreeMap<u32, u32> = pcs.iter().map(|&pc| (pc, 0x1000)).collect();
     let part = Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         emitted_blocks: pcs.len(),
         funcs: vec![Func {
             entry: 0x1000,

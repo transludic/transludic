@@ -568,9 +568,16 @@ impl Lx<'_> {
     /// control-flow computations in both copies. Each first address wraps
     /// as usual. A full byte-range check makes subsequent offsets linear.
     pub(super) fn product_loop(&mut self, caller: &Region) -> Option<()> {
+        if self.vga_planar {
+            return None;
+        }
         let bi = self.bi;
         let b = &self.r.blocks[bi];
-        if caller.pc == self.r.pc || self.values.is_some() || !load_product(b, bi as B) {
+        if self.addresses.is_folded()
+            || caller.pc == self.r.pc
+            || self.values.is_some()
+            || !load_product(b, bi as B)
+        {
             return None;
         }
         let ops = &b.ops;
@@ -888,7 +895,11 @@ fn recognize(block: &Block, to: B) -> Option<Reduction> {
 
 impl Lx<'_> {
     pub(super) fn reduce_prefix(&mut self, to: B, args: &mut [String]) {
-        if self.tc.is_none() || to as usize == self.bi {
+        if self.tc.is_none()
+            || self.vga_planar
+            || self.addresses.is_folded()
+            || to as usize == self.bi
+        {
             return;
         }
         if let Some(plan) = descending(&self.r.blocks[to as usize], to) {

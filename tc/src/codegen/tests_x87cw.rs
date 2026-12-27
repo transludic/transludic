@@ -1,14 +1,7 @@
-//! x87cw.rs: which functions keep the x87 control word, and no `x87p` refresh after a call to
-//! one (deusex-web issue 2620), so a caller with nothing else to refresh for is generic over
-//! it (func.rs x87p_generic).
+//! x87cw.rs: which functions keep the x87 control word (deusex-web issue 2620).
 
-use super::CodeGen;
-use super::tests_x87p::{all, state};
+use super::tests::state;
 use crate::State;
-use std::collections::HashMap;
-
-pub(super) const REFRESH: &str = "x87p = x87_cw_plain(ctx.cpu.fpu.control);";
-pub(super) const GENERIC: &str = "let x87p = P;";
 
 pub(super) const FLD1: [u8; 2] = [0xd9, 0xe8];
 pub(super) const FMUL: [u8; 2] = [0xd8, 0xc8]; // fmul st(0), st(0)
@@ -28,20 +21,6 @@ pub(super) fn rel(op: u8, at: u32, to: u32) -> [u8; 5] {
 pub(super) fn keeps(s: &State) -> std::collections::HashSet<u32> {
     let part = super::func::partition(&s.blocks, &s.jump_targets, 0x1000, &[]);
     super::x87cw::keeps(&part, &s.blocks, s.module.is_flat_dos())
-}
-
-/// The text of the function at 0x1000 with x87cw's summary, registers kept in locals if
-/// `regs`.
-pub(super) fn text(s: &State, regs: bool) -> String {
-    let part = super::func::partition(&s.blocks, &s.jump_targets, 0x1000, &[]);
-    let mut cg = CodeGen::new(s, false, true, false);
-    if regs {
-        cg.reg_writes = super::regmask::writes(&part, &s.blocks);
-    }
-    cg.cw_keeps = super::x87cw::keeps(&part, &s.blocks, s.module.is_flat_dos());
-    let f = part.funcs.iter().find(|f| f.entry == 0x1000).unwrap();
-    cg.gen_function(f, &part, &s.blocks, &HashMap::new());
-    cg.buf.clone()
 }
 
 /// 0x1000: fld1; fmul; fmul; call 0x1100; fmul; fmul; fstp; ret, the callee at 0x1100 being
@@ -105,26 +84,5 @@ fn which_functions_keep_the_control_word() {
         assert_eq!(k.contains(&0x1100), kept, "{what}: {k:x?}");
         // The caller keeps it exactly when its callee does.
         assert_eq!(k.contains(&0x1000), kept, "{what}: caller: {k:x?}");
-    }
-}
-
-#[test]
-fn a_call_to_a_function_that_keeps_it_needs_no_refresh() {
-    for regs in [false, true] {
-        // The callee keeps the control word: no refresh, and the caller is generic over x87p
-        // (its only test is the wrapper's).
-        let t = text(&caller_of(&RET, &[]), regs);
-        assert!(!t.contains(REFRESH), "regs {regs}:\n{t}");
-        assert!(t.contains(GENERIC), "regs {regs}:\n{t}");
-        // The callee loads the control word: refreshed after the call, before the multiplies.
-        let writer = [&FLDCW[..], &RET].concat();
-        let t = text(&caller_of(&writer, &[]), regs);
-        let at = t.find("let ret = ").expect("the call");
-        let after: Vec<usize> = all(&t, REFRESH).into_iter().filter(|&r| r > at).collect();
-        assert!(
-            !after.is_empty(),
-            "regs {regs}: no refresh after the call:\n{t}"
-        );
-        assert!(!t.contains(GENERIC), "regs {regs}:\n{t}");
     }
 }

@@ -23,7 +23,7 @@ use std::sync::Mutex;
 
 use runtime::Context;
 
-use super::{HWND, MSG, state};
+use super::{HWND, MSG};
 use crate::{Ptr, RECT};
 
 const WS_VISIBLE: u32 = 0x1000_0000;
@@ -151,7 +151,7 @@ pub(crate) fn wanted() -> bool {
 /// A modal dialog is about to be made: with no host window yet (a message box before the
 /// program's window) a blank canvas is made to show it on, the desktop's colour.
 pub(crate) fn ensure_canvas() {
-    if state().window.borrow().is_none() {
+    if super::lock().window.is_none() {
         crate::faked::faked!(
             kind: "differs",
             "user32",
@@ -203,14 +203,15 @@ pub(crate) fn end(ctx: &mut Context, dlg: u32) {
         paint_if_dirty(ctx);
         return;
     }
-    let host = state().window.borrow().clone();
-    let Some(host) = host else { return };
-    let (hwnd, has_pixels) = {
-        let h = host.borrow();
-        (h.hwnd.to_raw(), h.pixels.is_some())
+    let Some((hwnd, has_pixels)) = super::lock()
+        .window
+        .as_ref()
+        .map(|h| (h.hwnd.to_raw(), h.pixels.is_some()))
+    else {
+        return;
     };
     if has_pixels {
-        host.borrow_mut().flush(ctx);
+        super::window::flush_host_window(ctx);
     } else {
         // (Nothing drawn by the program yet: the bare desktop.)
         present(ctx, &[]);
@@ -239,9 +240,7 @@ pub(crate) fn paint_if_dirty(ctx: &mut Context) {
 
 /// The canvas's size.
 fn canvas() -> Option<(u32, u32)> {
-    let host = state().window.borrow().clone()?;
-    let h = host.borrow();
-    Some((h.width, h.height))
+    super::lock().window.as_ref().map(|h| (h.width, h.height))
 }
 
 /// Where the dialog's window rect sits on the canvas: its rect less the host window's origin,
@@ -252,8 +251,8 @@ pub(crate) fn origin(dlg: u32) -> Option<RECT> {
     let (cw, ch) = canvas()?;
     let (cw, ch) = (cw as i32, ch as i32);
     let (hx, hy) = {
-        let host = state().window.borrow().clone()?;
-        let h = host.borrow();
+        let st = super::lock();
+        let h = st.window.as_ref()?;
         if h.hwnd.to_raw() == 1 {
             (i32::MIN, i32::MIN) // (the blank canvas: always centred)
         } else {
@@ -373,11 +372,7 @@ pub(crate) fn route(ctx: &mut Context, dlg: u32, m: &MSG) -> Route {
     if shown() != Some(dlg) {
         return Route::Keep;
     }
-    let host = state()
-        .window
-        .borrow()
-        .as_ref()
-        .map(|h| h.borrow().hwnd.to_raw());
+    let host = super::lock().window.as_ref().map(|h| h.hwnd.to_raw());
     if host != Some(m.hwnd.to_raw()) || m.hwnd.to_raw() == dlg {
         return Route::Keep;
     }
@@ -544,32 +539,48 @@ const TEXT_MAX: usize = 1024;
 
 /// Show the canvas: the host window's pixels with `dlgs` drawn over them, bottom first (none:
 /// the pixels, or the desktop's colour where the program has drawn none).
+///
+/// H88: hold `user32::lock()` while reading `window.pixels` and copying them into the overlay so
+/// a concurrent `Window::fit` cannot free or reallocate the buffer underneath.
 fn present(ctx: &mut Context, dlgs: &[u32]) {
-    let Some(host) = state().window.borrow().clone() else {
-        return;
-    };
-    let (w, h, pixels) = {
-        let h = host.borrow();
-        (h.width, h.height, h.pixels)
-    };
-    let Some(len) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
-        return;
-    };
-    if len == 0 {
-        return;
-    }
     // (A RECT, then TEXT_MAX UTF-16 units.)
     const SCRATCH_LEN: u32 = 2064;
-    let scratch_len = SCRATCH_LEN;
-    let Some(total) = len.checked_add(scratch_len) else {
-        return;
-    };
-    let Some(overlay) = crate::kernel32::lock()
-        .process_heap
-        .try_alloc(&mut ctx.memory, total)
-        .filter(|&a| a != 0)
-    else {
-        log::warn!("dialog in the canvas: no memory for a {w}x{h} overlay; not drawn");
+    let Some((w, h, len, overlay, copied)) = ({
+        let st = super::lock();
+        let Some((w, h, pixels)) = st.window.as_ref().map(|h| (h.width, h.height, h.pixels)) else {
+            return;
+        };
+        let Some(len) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        let Some(total) = len.checked_add(SCRATCH_LEN) else {
+            return;
+        };
+        let Some(overlay) = crate::kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, total)
+            .filter(|&a| a != 0)
+        else {
+            log::warn!("dialog in the canvas: no memory for a {w}x{h} overlay; not drawn");
+            return;
+        };
+        let (o, l) = (overlay as usize, len as usize);
+        let copied = pixels.is_some_and(|p| {
+            let p = p as usize;
+            p.checked_add(l)
+                .is_some_and(|end| end <= ctx.memory.bytes.len())
+                && o.checked_add(l)
+                    .is_some_and(|end| end <= ctx.memory.bytes.len())
+                && {
+                    ctx.memory.bytes.copy_within(p..p.wrapping_add(l), o);
+                    true
+                }
+        });
+        Some((w, h, len, overlay, copied))
+    }) else {
         return;
     };
     let sc = Scratch {
@@ -577,17 +588,6 @@ fn present(ctx: &mut Context, dlgs: &[u32]) {
         text: overlay.wrapping_add(len).wrapping_add(16),
     };
     let (o, l) = (overlay as usize, len as usize);
-    let copied = pixels.is_some_and(|p| {
-        let p = p as usize;
-        p.checked_add(l)
-            .is_some_and(|end| end <= ctx.memory.bytes.len())
-            && o.checked_add(l)
-                .is_some_and(|end| end <= ctx.memory.bytes.len())
-            && {
-                ctx.memory.bytes.copy_within(p..p.wrapping_add(l), o);
-                true
-            }
-    });
     // (new_memory_dc: release_dc frees the bitmap object with the DC.)
     let bitmap = crate::gdi32::Bitmap::new_simple(w, h, overlay);
     let hdc = crate::gdi32::lock().new_memory_dc(bitmap);
@@ -610,11 +610,6 @@ fn present(ctx: &mut Context, dlgs: &[u32]) {
     }
     crate::gdi32::lock().release_dc(hdc);
     {
-        let mut win = host.borrow_mut();
-        if win.surface.is_none() {
-            let s = win.host.create_surface(w, h);
-            win.surface = Some(s);
-        }
         if let Some(bytes) = ctx.memory.bytes.get(o..o.wrapping_add(l)) {
             #[cfg(test)]
             {
@@ -624,10 +619,16 @@ fn present(ctx: &mut Context, dlgs: &[u32]) {
                 }
             }
             super::window::dump_frame(w, h, || Some(bytes.into()));
-            let win = &mut *win;
-            if let Some(surface) = win.surface.as_mut() {
-                surface.set_pixels(bytes, w.wrapping_mul(4));
-                win.host.render(surface);
+            let mut st = super::lock();
+            if let Some(win) = st.window.as_mut() {
+                if win.surface.is_none() {
+                    let s = win.host.create_surface(w, h);
+                    win.surface = Some(s);
+                }
+                if let Some(surface) = win.surface.as_mut() {
+                    surface.set_pixels(bytes, w.wrapping_mul(4));
+                    win.host.render(surface);
+                }
             }
         }
     }
@@ -712,9 +713,8 @@ fn text(
 }
 
 fn window_text(hwnd: u32) -> Vec<u16> {
-    state()
+    super::lock()
         .windows
-        .borrow()
         .texts
         .get(&hwnd)
         .cloned()

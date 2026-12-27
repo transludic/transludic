@@ -63,7 +63,7 @@ const word = (at) => ({
   fromLinker: [...zero, 0x28, 2, ...padded(at)],
   atomic: [...zero, 0xfe, 0x10, 2, ...leb(at)],
 });
-/** `f` (function 1) with `body`; function 0 is imported, 2 calls it, 3 only computes. */
+/** `f` (function 1) with `body`; function 0 is imported, 2 calls it, 3 only computes, 4 tail-calls it. */
 function module(at, body, { exported = "tcir_safepoint_requests" } = {}) {
   const fn = (code) => {
     const b = [...list([[1, 0x7f]]), ...code, end];
@@ -77,11 +77,12 @@ function module(at, body, { exported = "tcir_safepoint_requests" } = {}) {
       [...str("env"), ...str("safepoint"), 0, 0],
       [...str("env"), ...str("memory"), 2, 3, 1, ...leb(65536)],
     ])),
-    ...section(3, list([[0], [0], [0]])),
+    ...section(3, list([[0], [0], [0], [0]])),
+    ...section(4, list([[0x70, 0, 1]])),
     // Of the globals, one is imported, and one before the word's isn't an i32.
     ...section(6, list([[0x7e, 0, 0x42, 0x7f, end], [0x7f, 0, 0x41, ...sleb(at | 0), end]])),
     ...section(7, list([[...str("f"), 0, 1], [...str(exported), 3, 2]])),
-    ...section(10, list([fn(body), fn([0x10, 0]), fn([...zero, 0x28, 2, 16, drop])])),
+    ...section(10, list([fn(body), fn([0x10, 0]), fn([...zero, 0x28, 2, 16, drop]), fn([0x12, 0])])),
     ...section(0, [...str("name"), ...section(1, list([[1, ...str("t_401000")]]))]),
   ]);
 }
@@ -148,6 +149,11 @@ try {
     ...loop([0x02, 0x40], w.load, [0x0e, 1, 0, 1], [end], [0x10, 0], [0x0f]),
     end,
   ]);
+  // Tail calls leave the function, so they do not keep a loop polling (H208).
+  silent("a return_call on the way out", at, loop(w.load, when([0x12, 0]), [0x0c, 0]));
+  silent("a return_call_indirect on the way out", at, loop(w.load, when([...zero, 0x13, 0, 0]), [0x0c, 0]));
+  reads("a call_indirect in the loop", at, loop(w.load, [...zero, 0x11, 0, 0], [0x0d, 0]), 1, 1);
+  reads("a call to a function that tail-calls", at, loop(w.load, [0x10, 4], [0x0d, 0]), 1, 1);
   // The inner loop is the one that waits; the outer one's store doesn't help it. The other way
   // round, the inner loop's store is in the outer loop too.
   silent("a store in the loop around it", at, loop(loop(w.load, [0x0d, 0]), store, w.load, [drop], zero, [0x0d, 0]));

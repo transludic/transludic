@@ -6,14 +6,29 @@ use crate::ir::*;
 use crate::{front, llvm, wasm};
 
 pub(crate) fn tool(name: &str) -> Option<std::path::PathBuf> {
-    let out = std::process::Command::new("rustc")
-        .args(["--print", "sysroot"])
-        .output()
-        .ok()?;
-    let root = String::from_utf8(out.stdout).ok()?;
-    let p = std::path::Path::new(root.trim())
-        .join("lib/rustlib/x86_64-unknown-linux-gnu/bin")
-        .join(name);
+    static BIN: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let bin = BIN
+        .get_or_init(|| {
+            let out = std::process::Command::new("rustc")
+                .args(["--print", "sysroot"])
+                .output()
+                .ok()?;
+            let root = String::from_utf8(out.stdout).ok()?;
+            let ver = std::process::Command::new("rustc")
+                .arg("-vV")
+                .output()
+                .ok()?;
+            let ver = String::from_utf8(ver.stdout).ok()?;
+            let host = ver.lines().find_map(|l| l.strip_prefix("host: "))?.trim();
+            Some(
+                std::path::Path::new(root.trim())
+                    .join("lib/rustlib")
+                    .join(host)
+                    .join("bin"),
+            )
+        })
+        .as_ref()?;
+    let p = bin.join(name);
     p.exists().then_some(p)
 }
 
@@ -92,6 +107,7 @@ pub(crate) fn one(body: impl FnOnce(&mut Vec<Op>) -> V, slots: u32) -> Region {
         frame: 0,
         next: 0,
         flags: u32::MAX,
+        incomplete: false,
         state,
     })));
     Region {
@@ -365,6 +381,7 @@ fn op_brif_br_poll() {
         frame: 0,
         next: 0,
         flags: u32::MAX,
+        incomplete: false,
         state: p,
     })));
     let mut b1: Vec<Op> = (0..NP as u32).map(Op::Param).collect();
@@ -381,6 +398,7 @@ fn op_brif_br_poll() {
             frame: 0,
             next: 0,
             flags: u32::MAX,
+            incomplete: false,
             state: p,
         })),
     })));
@@ -426,6 +444,7 @@ fn op_call() {
                 frame: 0,
                 next: 0x1005,
                 flags: u32::MAX,
+                incomplete: false,
                 state: p,
             },
             cont,
@@ -448,6 +467,7 @@ fn op_call() {
                 frame: 0,
                 next: 0,
                 flags: u32::MAX,
+                incomplete: false,
                 state: p,
             })));
             blocks.push(Block {

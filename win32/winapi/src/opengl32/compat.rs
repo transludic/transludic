@@ -9,7 +9,7 @@ use super::list;
 use crate::Context;
 
 /// Mesa: main/accum.c _mesa_Accum (GL 1.1 spec 4.2.4).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glAccum(_ctx: &mut Context, a0: u32, a1: f32) {
     if list::save(move |c| glAccum(c, a0, a1)) {
         return;
@@ -29,7 +29,7 @@ pub fn glAccum(_ctx: &mut Context, a0: u32, a1: f32) {
 }
 
 /// Mesa: main/drawpix.c _mesa_CopyPixels (GL 1.1 spec 4.3.3).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glCopyPixels(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) {
     if list::save(move |c| glCopyPixels(c, a0, a1, a2, a3, a4)) {
         return;
@@ -48,7 +48,7 @@ pub fn glCopyPixels(_ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: 
 
 /// Mesa: main/teximage.c _mesa_CopyTexImage1D (GL 1.1 spec 3.8.2).
 #[allow(clippy::too_many_arguments)]
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glCopyTexImage1D(
     _ctx: &mut Context,
     a0: u32,
@@ -79,7 +79,7 @@ pub fn glCopyTexImage1D(
 
 /// Mesa: main/teximage.c _mesa_CopyTexImage2D: the compat front (gl/), or the GL 1.x front (front.rs).
 #[allow(clippy::too_many_arguments)]
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glCopyTexImage2D(
     ctx: &mut Context,
     a0: u32,
@@ -113,7 +113,7 @@ pub fn glCopyTexImage2D(
 }
 
 /// Mesa: main/teximage.c _mesa_CopyTexSubImage1D (GL 1.1 spec 3.8.2).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glCopyTexSubImage1D(
     _ctx: &mut Context,
     a0: u32,
@@ -143,7 +143,7 @@ pub fn glCopyTexSubImage1D(
 
 /// Mesa: main/teximage.c _mesa_CopyTexSubImage2D: the compat front (gl/), or the GL 1.x front (front.rs).
 #[allow(clippy::too_many_arguments)]
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glCopyTexSubImage2D(
     ctx: &mut Context,
     a0: u32,
@@ -177,7 +177,7 @@ pub fn glCopyTexSubImage2D(
 }
 
 /// Mesa: main/varray.c _mesa_EdgeFlagPointer (GL 1.1 spec 2.8, 5.4: client state, not compiled).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glEdgeFlagPointer(_ctx: &mut Context, a0: u32, a1: u32) {
     if !list::outside_begin_end() {
         return;
@@ -189,7 +189,7 @@ pub fn glEdgeFlagPointer(_ctx: &mut Context, a0: u32, a1: u32) {
 }
 
 /// Mesa: main/get.c _mesa_GetPointerv (GL 1.1 spec 6.1.11, 5.4: not compiled into display lists).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetPointerv(ctx: &mut Context, a0: u32, a1: u32) {
     if !list::outside_begin_end() {
         return;
@@ -226,7 +226,7 @@ pub fn glGetPointerv(ctx: &mut Context, a0: u32, a1: u32) {
 }
 
 /// Mesa: main/texgetimage.c _mesa_GetTexImage (GL 1.1 spec 6.1.4, 5.4: not compiled).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetTexImage(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: u32) {
     if !list::outside_begin_end() {
         return;
@@ -239,7 +239,7 @@ pub fn glGetTexImage(ctx: &mut Context, a0: u32, a1: u32, a2: u32, a3: u32, a4: 
 }
 
 /// Mesa: main/texparam.c _mesa_GetTexParameterfv (GL 1.1/1.5 spec 6.1.3, 5.4: not compiled).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glGetTexParameterfv(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
     if !list::outside_begin_end() {
         return;
@@ -264,7 +264,7 @@ pub fn glGetTexParameterfv(ctx: &mut Context, a0: u32, a1: u32, a2: u32) {
 
 /// Mesa: main/teximage.c _mesa_TexSubImage1D (GL 1.1 spec 3.8.2).
 #[allow(clippy::too_many_arguments)]
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn glTexSubImage1D(
     _ctx: &mut Context,
     a0: u32,

@@ -269,9 +269,8 @@ fn is_zoomed(ctx: &mut Context, hwnd: u32) -> bool {
 
 /// A window's text, as WM_GETTEXT has it (Wine: NtUserInternalGetWindowText).
 fn window_text(hwnd: u32) -> Vec<u16> {
-    super::state()
+    super::lock()
         .windows
-        .borrow()
         .texts
         .get(&hwnd)
         .cloned()
@@ -636,11 +635,7 @@ fn update_frame_text(
         None => Vec::new(),
     };
     // (DefWindowProcW's WM_SETTEXT: the window's text.)
-    super::state()
-        .windows
-        .borrow_mut()
-        .texts
-        .insert(frame, text);
+    super::lock().windows.texts.insert(frame, text);
     if repaint {
         set_window_pos(
             ctx,
@@ -1137,7 +1132,7 @@ fn frame_proc(
 /// Wine: dlls/user32/mdi.c DefFrameProcA: with an MDI client, WM_SETTEXT keeps the ANSI title
 /// as the frame's, and WM_COMMAND, WM_NCACTIVATE, WM_NEXTMENU, WM_SETFOCUS and WM_SIZE go to
 /// DefFrameProcW; the rest (and everything without a client) to DefWindowProcA.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DefFrameProcA(
     ctx: &mut Context,
     hWnd: HWND,
@@ -1161,7 +1156,7 @@ pub fn DefFrameProcA(
 
 /// Wine: dlls/user32/mdi.c DefFrameProcW: a frame window's default procedure with its MDI
 /// client (see frame_proc); without one (or a window that isn't one), DefWindowProcW.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DefFrameProcW(
     ctx: &mut Context,
     hWnd: HWND,
@@ -1304,7 +1299,7 @@ fn child_proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide: bool
 /// Wine: dlls/user32/mdi.c DefMDIChildProcA: an MDI child's default procedure; the text
 /// messages in ANSI (issue 1016), the MDI ones as DefMDIChildProcW; not a child of an MDI
 /// client, DefWindowProcA.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DefMDIChildProcA(
     ctx: &mut Context,
     hWnd: HWND,
@@ -1327,7 +1322,7 @@ pub fn DefMDIChildProcA(
 }
 
 /// Wine: dlls/user32/mdi.c DefMDIChildProcW: an MDI child's default procedure (child_proc).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DefMDIChildProcW(
     ctx: &mut Context,
     hWnd: HWND,
@@ -1346,7 +1341,7 @@ pub fn DefMDIChildProcW(
 
 /// Wine: dlls/user32/mdi.c CreateMDIWindowA: CreateWindowExA(WS_EX_MDICHILD, ...), so NULL
 /// unless the parent is an MDI client.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateMDIWindowA(
     ctx: &mut Context,
     lpClassName: u32,
@@ -1377,7 +1372,7 @@ pub fn CreateMDIWindowA(
 }
 
 /// Wine: dlls/user32/mdi.c CreateMDIWindowW: CreateWindowExW(WS_EX_MDICHILD, ...).
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateMDIWindowW(
     ctx: &mut Context,
     lpClassName: u32,

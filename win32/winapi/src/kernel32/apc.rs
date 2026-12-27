@@ -29,8 +29,9 @@ pub(crate) fn queue(thread_id: u32, func: u32, args: Vec<u32>) {
         func,
         args,
     });
-    // The thread may be in an alertable wait already (queued from another thread): it looks
-    // again (wait_handles_ex).
+    // The thread may be in an alertable wait already (queued from another thread): wake both
+    // any parallel per-object waiter and legacy global waiters (wait_handles_ex).
+    super::event::wake_thread(thread_id);
     crate::gil::signal();
 }
 
@@ -88,7 +89,7 @@ pub fn ReadFileEx(
     lpOverlapped: u32,
     lpCompletionRoutine: u32,
 ) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{Seek, SeekFrom};
     // Wine: dlls/kernelbase/file.c ReadFileEx: no OVERLAPPED is ERROR_INVALID_PARAMETER.
     if lpOverlapped == 0 {
         set_last_error(87); // ERROR_INVALID_PARAMETER
@@ -124,20 +125,13 @@ pub fn ReadFileEx(
         crate::guest::bad_pointer("ReadFileEx", lpBuffer);
         return false;
     };
-    let mut total = 0;
-    let mut error = 0;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(err) => {
-                log::warn!("ReadFileEx({hFile:?}): {err}");
-                error = 0x1f; // ERROR_GEN_FAILURE
-                break;
-            }
-        }
-    }
-    drop(kernel32);
+    let (total, result) = super::file::read_host(file.clone(), kernel32, hFile, buf, false);
+    let error = if let Some(err) = result {
+        log::warn!("ReadFileEx({hFile:?}): {err}");
+        0x1f_u32 // ERROR_GEN_FAILURE
+    } else {
+        0
+    };
     crate::idle::progress(crate::idle::Progress::Read);
     // Reading at or past the end: ERROR_HANDLE_EOF, and no completion routine.
     if total == 0 && nNumberOfBytesToRead != 0 && error == 0 {
@@ -178,7 +172,7 @@ pub(crate) fn thread_has_ended(ctx: &Context, h: HANDLE) -> bool {
 }
 
 // Wine: dlls/kernelbase/thread.c QueueUserAPC (NtQueueApcThread with the function as argument)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn QueueUserAPC(ctx: &mut Context, pfnAPC: u32, hThread: HANDLE, dwData: u32) -> u32 {
     let Some(tid) = thread_of(ctx, hThread) else {
         log::warn!("QueueUserAPC({hThread:?}): not a thread");

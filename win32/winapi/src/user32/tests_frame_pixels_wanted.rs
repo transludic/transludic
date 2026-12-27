@@ -127,8 +127,7 @@ fn due_shot_on_an_unread_or_stale_frame_warns() {
             crate::kernel32::lock().process_heap = crate::heap::Heap::new(0x10_0000, 0x10_0000);
             super::create_host_window("t", 4, 2);
             let show = |ctx: &mut runtime::Context| {
-                let w = super::state().window.borrow();
-                w.as_ref().expect("window").borrow_mut().flush(ctx);
+                super::window::flush_host_window(ctx);
             };
             let missed = || SHOTS_MISSED.load(Ordering::Relaxed);
             let frame = [0x80u8; 4 * 4 * 2];

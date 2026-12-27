@@ -1,8 +1,11 @@
 //! Kernel objects that can be waited for (threads, events, mutexes, semaphores) and the waits.
-//! Threads take turns (crate::gil): an object's state only changes on the thread holding the
-//! turn, and a wait that can't be satisfied hands the turn over until something is signalled
-//! (gil::wait_until).
+//! In parallel mode (the default on x86-64), waits synchronize via `kernel32::lock()` and
+//! per-object / per-wait `WaitNotify` queues without holding `WINAPI_GIL`; in Turn mode,
+//! threads take turns (`crate::gil`) and unsatisfied waits yield via `gil::wait_until`.
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use runtime::{Context, interrupt::SAFEPOINT_REQUESTS};
 
@@ -11,13 +14,295 @@ use crate::{
     kernel32::{lock, set_last_error},
 };
 
+/// Per-object / per-WFMO-waiter notification primitive (Tier 1B, issue 2978).
+///
+/// Replaces global `SIGNALS` Condvar broadcasts for parallel single-object and multi-object waits:
+/// Linux uses `SYS_futex(FUTEX_WAIT_PRIVATE/FUTEX_WAKE_PRIVATE)`, macOS uses Darwin
+/// `__ulock_wait`/`__ulock_wake`, Wasm uses `host::word_wait`/`word_wake`, and other native
+/// targets use a `Mutex` + `Condvar` pair.
+pub struct WaitNotify {
+    seq: AtomicU32,
+    waiters: AtomicU32,
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_family = "wasm")))]
+    park: std::sync::Mutex<()>,
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_family = "wasm")))]
+    cv: std::sync::Condvar,
+}
+
+impl WaitNotify {
+    pub fn new() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            waiters: AtomicU32::new(0),
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_family = "wasm")))]
+            park: std::sync::Mutex::new(()),
+            #[cfg(not(any(target_os = "linux", target_os = "macos", target_family = "wasm")))]
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn load_seq(&self) -> u32 {
+        self.seq.load(Ordering::SeqCst)
+    }
+
+    #[inline]
+    fn waiter_count(&self) -> u32 {
+        self.waiters.load(Ordering::SeqCst)
+    }
+
+    /// Increment `seq` (under `kernel32::lock()`) and return a clone if any thread is currently
+    /// parked on this `WaitNotify` so the caller can issue the OS wake after dropping the lock.
+    #[inline]
+    fn bump_if_waiting(self: &Arc<Self>) -> Option<Arc<Self>> {
+        self.seq.fetch_add(1, Ordering::SeqCst);
+        (self.waiters.load(Ordering::SeqCst) != 0).then(|| Arc::clone(self))
+    }
+
+    #[inline]
+    pub(crate) fn wake_one_raw(&self) {
+        self.wake_raw(1);
+    }
+
+    #[inline]
+    pub(crate) fn wake_all_raw(&self) {
+        self.wake_raw(u32::MAX);
+    }
+
+    fn wake_raw(&self, count: u32) {
+        if count == 0 {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let n = count.min(i32::MAX as u32) as i32;
+            unsafe {
+                // FUTEX_WAKE | FUTEX_PRIVATE_FLAG (129)
+                libc::syscall(libc::SYS_futex, self.seq.as_ptr(), 129, n);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::c_void;
+            const UL_COMPARE_AND_WAIT: u32 = 1;
+            const ULF_WAKE_ALL: u32 = 0x0000_0100;
+            const ULF_NO_ERRNO: u32 = 0x0100_0000;
+            unsafe extern "C" {
+                fn __ulock_wake(operation: u32, addr: *mut c_void, wake_value: u64) -> i32;
+            }
+            let op = if count == 1 {
+                UL_COMPARE_AND_WAIT | ULF_NO_ERRNO
+            } else {
+                UL_COMPARE_AND_WAIT | ULF_WAKE_ALL | ULF_NO_ERRNO
+            };
+            unsafe {
+                while __ulock_wake(op, self.seq.as_ptr().cast::<c_void>(), 0) == -libc::EINTR {}
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            host::word_wake(&self.seq, count);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_family = "wasm")))]
+        {
+            let _guard = self.park.lock().unwrap_or_else(|e| e.into_inner());
+            if count == 1 {
+                self.cv.notify_one();
+            } else {
+                self.cv.notify_all();
+            }
+        }
+    }
+
+    fn wait(&self, expected: u32, timeout_ms: Option<u32>) {
+        if self.seq.load(Ordering::Acquire) != expected {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let ts = timeout_ms.map(|ms| libc::timespec {
+                tv_sec: (ms / 1000) as libc::time_t,
+                tv_nsec: ((ms % 1000) as libc::c_long) * 1_000_000,
+            });
+            let ts_ptr = ts
+                .as_ref()
+                .map_or(std::ptr::null(), |t| t as *const libc::timespec);
+            unsafe {
+                // FUTEX_WAIT | FUTEX_PRIVATE_FLAG (128)
+                libc::syscall(libc::SYS_futex, self.seq.as_ptr(), 128, expected, ts_ptr);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::c_void;
+            const UL_COMPARE_AND_WAIT: u32 = 1;
+            const ULF_NO_ERRNO: u32 = 0x0100_0000;
+            unsafe extern "C" {
+                fn __ulock_wait(operation: u32, addr: *mut c_void, value: u64, timeout: u32)
+                -> i32;
+            }
+            let timeout_us = match timeout_ms {
+                None => 0,
+                Some(ms) => ms.min(u32::MAX / 1000).saturating_mul(1000).max(1),
+            };
+            unsafe {
+                let _ = __ulock_wait(
+                    UL_COMPARE_AND_WAIT | ULF_NO_ERRNO,
+                    self.seq.as_ptr().cast::<c_void>(),
+                    u64::from(expected),
+                    timeout_us,
+                );
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let ns = timeout_ms.map_or(10_000_000i64, |ms| i64::from(ms).saturating_mul(1_000_000));
+            host::word_wait(&self.seq, expected, ns);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_family = "wasm")))]
+        {
+            let guard = self.park.lock().unwrap_or_else(|e| e.into_inner());
+            if self.seq.load(Ordering::Acquire) == expected {
+                match timeout_ms {
+                    None => drop(self.cv.wait(guard).unwrap_or_else(|e| e.into_inner())),
+                    Some(ms) => drop(
+                        self.cv
+                            .wait_timeout(guard, std::time::Duration::from_millis(u64::from(ms)))
+                            .unwrap_or_else(|e| e.into_inner()),
+                    ),
+                }
+            }
+        }
+    }
+}
+
+/// Per-object wait queue attachment: direct `notify` for single-object waits plus any active
+/// multi-object (`WaitForMultipleObjects`) waiters currently observing this object.
+struct WaitSlot {
+    notify: Arc<WaitNotify>,
+    multi: Vec<Arc<WaitNotify>>,
+}
+
+impl WaitSlot {
+    fn new() -> Self {
+        Self {
+            notify: Arc::new(WaitNotify::new()),
+            multi: Vec::new(),
+        }
+    }
+
+    fn prepare_wake(&self, count: u32) -> WakePlan {
+        let single = self.notify.bump_if_waiting().map(|n| (n, count));
+        let mut multi = Vec::new();
+        if !self.multi.is_empty() {
+            multi.reserve(self.multi.len());
+            for m in &self.multi {
+                if let Some(n) = m.bump_if_waiting() {
+                    multi.push(n);
+                }
+            }
+        }
+        WakePlan { single, multi }
+    }
+}
+
+#[derive(Default)]
+struct WakePlan {
+    single: Option<(Arc<WaitNotify>, u32)>,
+    multi: Vec<Arc<WaitNotify>>,
+}
+
+impl WakePlan {
+    fn fire(self) {
+        if let Some((n, count)) = self.single {
+            n.wake_raw(count);
+        }
+        for n in self.multi {
+            n.wake_all_raw();
+        }
+    }
+}
+
+/// Signal the legacy global `SIGNALS` Condvar only when Turn mode, deterministic mode, or a
+/// thread currently blocked inside `gil::wait_until` needs it.
+#[inline]
+fn maybe_gil_signal() {
+    if !crate::gil::parallel() || crate::gil::deterministic() || crate::gil::has_signal_waiters() {
+        crate::gil::signal();
+    }
+}
+
+/// Wake every active parallel wait of thread `tid` (`QueueUserAPC`, `TerminateThread`,
+/// `ResumeThread`), including nested waits inside timer/sound callbacks (H28).
+pub(super) fn wake_thread_locked(k: &mut super::State, tid: u32) -> Vec<Arc<WaitNotify>> {
+    k.parked_waiters
+        .iter()
+        .filter(|(t, _, _)| *t == tid)
+        .filter_map(|(_, notify, _)| notify.bump_if_waiting())
+        .collect()
+}
+
+/// Wake thread `tid` if parked in a parallel wait (acquires `kernel32::STATE` rank 40 briefly).
+pub(crate) fn wake_thread(tid: u32) {
+    let wakes = {
+        let mut k = lock();
+        wake_thread_locked(&mut k, tid)
+    };
+    for n in wakes {
+        n.wake_all_raw();
+    }
+}
+
+/// Number of threads currently registered in `kernel32::State::parked_waiters`.
+/// Lets external timer publishers (`winmm::time::publish`) skip acquiring `kernel32::lock()`
+/// when no parallel waiter is parked (including standalone unit tests that never initialize
+/// `kernel32::State`).
+pub(super) static PARKED_WAITERS_COUNT: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(test)]
+pub(super) static TEST_AFTER_WAIT_HOOK: std::sync::Mutex<Option<Box<dyn FnMut(u32) + Send>>> =
+    std::sync::Mutex::new(None);
+
+/// Wake every thread currently parked in a parallel wait that runs timers (skipping waiters inside
+/// a critical section or timer callback) so each recomputes its external timer deadline when an
+/// earlier winmm timer is published while wait threads are blocked (H31, H83). Must be called with
+/// `winmm::STATE` dropped to preserve lock ordering.
+pub(crate) fn wake_timer_waiters() {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    // Waits made with the winapi lock held (gil::wait_until) sleep on the global signal.
+    if crate::gil::has_signal_waiters() {
+        crate::gil::signal();
+    }
+    if PARKED_WAITERS_COUNT.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let wakes = {
+        let k = lock();
+        let mut out: Vec<Arc<WaitNotify>> = Vec::new();
+        for (_, notify, runs_timers) in &k.parked_waiters {
+            if !*runs_timers {
+                continue;
+            }
+            if out.iter().any(|seen| Arc::ptr_eq(seen, notify)) {
+                continue;
+            }
+            notify.seq.fetch_add(1, Ordering::SeqCst);
+            out.push(Arc::clone(notify));
+        }
+        out
+    };
+    for n in wakes {
+        n.wake_all_raw();
+    }
+}
+
 pub enum Object {
     Thread(Thread),
     Event(Event),
     Mutex(Mutex),
     Semaphore(Semaphore),
     Timer(Timer),
-    File(host::fs::File),
+    File(SharedFile),
     FindHandle(crate::kernel32::FindHandle),
     FileMapping(crate::kernel32::FileMapping),
     /// An anonymous pipe's end (pipe.rs).
@@ -51,6 +336,17 @@ impl Object {
         }
     }
 
+    fn wait_slot(&mut self) -> Option<&mut WaitSlot> {
+        match self {
+            Object::Thread(t) => Some(&mut t.wait),
+            Object::Event(e) => Some(&mut e.wait),
+            Object::Mutex(m) => Some(&mut m.wait),
+            Object::Semaphore(s) => Some(&mut s.wait),
+            Object::Timer(t) => Some(&mut t.wait),
+            _ => None,
+        }
+    }
+
     /// A running thread: its creator's handle, and its own until it ends.
     pub fn thread(id: u32, suspended: bool) -> Self {
         Self::thread_counted(id, SuspendCount::new(suspended as u32))
@@ -68,6 +364,7 @@ impl Object {
             suspend,
             raised: false,
             refs: 2,
+            wait: WaitSlot::new(),
         })
     }
 }
@@ -81,6 +378,7 @@ pub struct Thread {
     /// This thread is counted in SAFEPOINT_REQUESTS (`Thread::suspend_more`).
     raised: bool,
     refs: u32,
+    wait: WaitSlot,
 }
 
 /// Threads whose suspend count is above 0, however they came to be. While it is 0, the common
@@ -205,6 +503,7 @@ pub struct Event {
     /// PulseEvents so far: a wait for all of some objects isn't registered as a waiter, and
     /// says (faked!) when one of its events was pulsed meanwhile.
     pulses: u32,
+    wait: WaitSlot,
 }
 
 /// The threads holding a signal an auto-reset event handed them (Event::granted) that their
@@ -226,13 +525,20 @@ fn granted_threads() -> std::sync::MutexGuard<'static, std::collections::BTreeSe
 /// wake_thread -> event_satisfied resets the event then), so terminating the thread afterwards
 /// doesn't give it back: the other waiters stay blocked and the event unsignaled.
 pub(super) fn thread_terminated(tid: u32) {
-    let mut k = lock();
-    for (_, o) in k.objects.iter_mut() {
-        if let Object::Event(e) = o {
-            e.waiters.retain(|&t| t != tid);
-            e.take_grant(tid);
+    let wakes = {
+        let mut k = lock();
+        for (_, o) in k.objects.iter_mut() {
+            if let Object::Event(e) = o {
+                e.waiters.retain(|&t| t != tid);
+                e.take_grant(tid);
+            }
         }
+        wake_thread_locked(&mut k, tid)
+    };
+    for n in wakes {
+        n.wake_all_raw();
     }
+    crate::gil::signal();
 }
 
 /// The threads with a suspend count above 0 (SuspendThread): Event::set passes over them.
@@ -328,12 +634,14 @@ pub struct Mutex {
     /// WAIT_ABANDONED_0 + its index for a wait on any, exactly WAIT_ABANDONED_0 for a wait on
     /// all (Wine: server/mutex.c, server/thread.c end_wait; issue 1080).
     abandoned: bool,
+    wait: WaitSlot,
 }
 
 pub struct Semaphore {
     count: u32,
     max: u32,
     refs: u32,
+    wait: WaitSlot,
 }
 
 /// A waitable timer (CreateWaitableTimer): signalled from its due time (host ms) on; a periodic
@@ -344,6 +652,7 @@ pub struct Timer {
     due: Option<u32>,
     period: u32,
     refs: u32,
+    wait: WaitSlot,
 }
 
 impl Timer {
@@ -371,9 +680,102 @@ pub fn add_ref(handle: HANDLE) {
     }
 }
 
+/// An open file, shared so I/O runs outside `kernel32::STATE` (rank 40) and `WINAPI_GIL` (rank 20)
+/// under its own ranked lock (`lock_audit::FILE = 45`).
+#[derive(Clone)]
+pub struct SharedFile(Arc<std::sync::Mutex<host::fs::File>>);
+
+/// Guard holding a `SharedFile` mutex audited at `lock_audit::FILE` (rank 45).
+pub struct SharedFileGuard<'a> {
+    guard: std::sync::MutexGuard<'a, host::fs::File>,
+    _audit: crate::gil::lock_audit::Guard,
+}
+
+impl std::ops::Deref for SharedFileGuard<'_> {
+    type Target = host::fs::File;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for SharedFileGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl From<host::fs::File> for SharedFile {
+    fn from(file: host::fs::File) -> Self {
+        SharedFile(Arc::new(std::sync::Mutex::new(file)))
+    }
+}
+
+impl SharedFile {
+    /// Lock the underlying host file at `lock_audit::FILE` (rank 45).
+    pub fn get(&self) -> SharedFileGuard<'_> {
+        let _audit = crate::gil::lock_audit::push(crate::gil::lock_audit::FILE, "SharedFile");
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        SharedFileGuard { guard, _audit }
+    }
+
+    /// The whole seek-to-end and restore must be atomic with respect to parallel I/O.
+    pub(super) fn size(&self) -> u64 {
+        use std::io::{Seek, SeekFrom};
+        let mut file = self.get();
+        let pos = file.stream_position().unwrap_or(0);
+        let len = file.seek(SeekFrom::End(0)).unwrap_or(0);
+        let _ = file.seek(SeekFrom::Start(pos));
+        len
+    }
+
+    pub fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+        self.get().set_len(len)
+    }
+}
+
+impl std::io::Read for SharedFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.get().read(buf)
+    }
+}
+
+impl std::io::Write for SharedFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.get().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.get().flush()
+    }
+}
+
+impl std::io::Seek for SharedFile {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.get().seek(pos)
+    }
+}
+
 /// CloseHandle: drop the object with its last handle (a running thread keeps its own).
 pub fn close(handle: HANDLE) -> bool {
-    let mut k = lock();
+    close_deferred(handle, &mut None)
+}
+
+/// Detach a last file reference for `CloseHandle`. The caller finishes removing the handle's
+/// metadata before dropping the host file outside `kernel32::STATE` and `WINAPI_GIL`.
+pub(super) fn close_deferred(handle: HANDLE, deferred: &mut Option<Object>) -> bool {
+    close_deferred_with(lock(), handle, deferred)
+}
+
+/// Like `close_deferred`, reusing an already-held `kernel32::State` lock (e.g. from `lock_io`)
+/// so no concurrent `DuplicateHandle` can interleave between `take_duplicate` and object removal
+/// (H29).
+pub(super) fn close_deferred_with(
+    mut k: super::Lock,
+    handle: HANDLE,
+    deferred: &mut Option<Object>,
+) -> bool {
     // An alias (OpenMutex & co. with less than all access) goes, and its object loses a reference.
     let handle = k.objects.remove_alias(handle).unwrap_or(handle);
     match k.objects.get_mut(handle) {
@@ -389,12 +791,16 @@ pub fn close(handle: HANDLE) -> bool {
                 Some(Object::FileMapping(m)) => {
                     super::k32file3::mapping_closed(handle.to_raw());
                     let (file, shared) = (m.file(), m.shared_memory());
-                    let released = super::vista::release_mapped_file(&mut k.objects, file);
+                    let released =
+                        super::vista::release_mapped_file(&mut k.objects, file).map(|(h, obj)| {
+                            *deferred = Some(obj);
+                            h
+                        });
                     (shared, released)
                 }
                 // A file a mapping was made of stays open for the mapping (issue 1084).
                 Some(file @ Object::File(_)) => {
-                    drop(super::vista::keep_mapped_file(&mut k.objects, handle, file));
+                    *deferred = super::vista::keep_mapped_file(&mut k.objects, handle, file);
                     (None, None)
                 }
                 // A grant it holds goes with it: its thread is released by other events again
@@ -435,13 +841,13 @@ const WAIT_ABANDONED_0: u32 = 0x80;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
-/// Whether `obj` is signalled for thread `tid`, and if `claim`, take it (reset an auto-reset
-/// event, own a mutex, take a semaphore count). None: not waitable.
 /// Take the signal `e` handed thread `tid`.
 fn try_claim_granted(e: &mut Event, tid: u32) {
     e.take_grant(tid);
 }
 
+/// Whether `obj` is signalled for thread `tid`, and if `claim`, take it (reset an auto-reset
+/// event, own a mutex, take a semaphore count). None: not waitable.
 fn try_claim(obj: &mut Object, tid: u32, claim: bool) -> Option<bool> {
     Some(match obj {
         Object::Thread(t) => t.exit_code.is_some(),
@@ -511,6 +917,420 @@ pub fn wait_handles(ctx: &mut Context, handles: &[HANDLE], all: bool, ms: u32) -
     wait_handles_ex(ctx, handles, all, ms, false)
 }
 
+/// Check if `handles` can immediately satisfy a wait for `tid` (under an already-held
+/// `kernel32::State` lock), claiming on success. Returns `Some(Ok(code))`, `Some(Err(bad_handle))`,
+/// or `None` when the wait is not yet satisfied.
+fn check_and_claim(
+    k: &mut super::State,
+    handles: &[HANDLE],
+    all: bool,
+    tid: u32,
+    alertable: bool,
+) -> Option<Result<u32, HANDLE>> {
+    if all {
+        let mut ready = true;
+        for &h in handles {
+            match k.objects.get_mut(h).and_then(|o| try_claim(o, tid, false)) {
+                None => return Some(Err(h)),
+                Some(signalled) => ready &= signalled,
+            }
+        }
+        if !ready {
+            return (alertable && crate::kernel32::apc_pending(tid))
+                .then_some(Ok(crate::kernel32::WAIT_IO_COMPLETION));
+        }
+        let mut abandoned = false;
+        for &h in handles {
+            if let Some(o) = k.objects.get_mut(h) {
+                try_claim(o, tid, true);
+                abandoned |= take_abandoned(o);
+            }
+        }
+        return Some(Ok(if abandoned {
+            WAIT_ABANDONED_0
+        } else {
+            WAIT_OBJECT_0
+        }));
+    }
+    // A signal an event handed this wait satisfied it already: that event is the one it returns,
+    // whatever comes before it in the list.
+    for (i, &h) in handles.iter().enumerate() {
+        if let Some(Object::Event(e)) = k.objects.get_mut(h)
+            && e.granted.contains(&tid)
+        {
+            try_claim_granted(e, tid);
+            return Some(Ok(WAIT_OBJECT_0.wrapping_add(i as u32)));
+        }
+    }
+    for (i, &h) in handles.iter().enumerate() {
+        let Some(o) = k.objects.get_mut(h) else {
+            return Some(Err(h));
+        };
+        match try_claim(o, tid, true) {
+            None => return Some(Err(h)),
+            Some(true) if take_abandoned(o) => {
+                return Some(Ok(WAIT_ABANDONED_0.wrapping_add(i as u32)));
+            }
+            Some(true) => return Some(Ok(WAIT_OBJECT_0.wrapping_add(i as u32))),
+            Some(false) => {}
+        }
+    }
+    if alertable && crate::kernel32::apc_pending(tid) {
+        return Some(Ok(crate::kernel32::WAIT_IO_COMPLETION));
+    }
+    None
+}
+
+/// Refcount guard for a single waited handle (avoids heap `Vec` in `WaitForSingleObject`).
+struct SingleWaitRef(Option<HANDLE>);
+
+impl Drop for SingleWaitRef {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            close(h);
+        }
+    }
+}
+
+/// RAII cleanup for a parallel per-object / per-WFMO wait so both normal return and
+/// `TerminateThread` unwinding remove every waiter registration cleanly.
+struct ParallelWaitGuard<'a> {
+    tid: u32,
+    notify: Arc<WaitNotify>,
+    multi_handles: &'a [HANDLE],
+    event_waiter: EventWaiter<'a>,
+    single_ref: SingleWaitRef,
+    multi_refs: Option<WaitRefs>,
+}
+
+impl Drop for ParallelWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.notify.waiters.fetch_sub(1, Ordering::SeqCst);
+        {
+            let mut k = lock();
+            if let Some(i) = k
+                .parked_waiters
+                .iter()
+                .rposition(|(t, n, _)| *t == self.tid && Arc::ptr_eq(n, &self.notify))
+            {
+                k.parked_waiters.remove(i);
+                PARKED_WAITERS_COUNT.fetch_sub(1, Ordering::SeqCst);
+            }
+            for &h in self.multi_handles {
+                if let Some(slot) = k.objects.get_mut(h).and_then(Object::wait_slot) {
+                    if let Some(i) = slot.multi.iter().position(|n| Arc::ptr_eq(n, &self.notify)) {
+                        slot.multi.remove(i);
+                    }
+                }
+            }
+        }
+        // Explicitly drop EventWaiter before releasing object references (same order as WaitRegistration).
+        self.event_waiter.end(false);
+        self.single_ref = SingleWaitRef(None);
+        self.multi_refs = None;
+    }
+}
+
+/// Parallel `nolock` wait path (Tier 1B): never acquires `WINAPI_GIL` or global `SIGNALS`.
+/// Fast path checks and claims under one `kernel32::lock()` with zero heap allocations.
+/// Blocking path sleeps on the object's own `WaitNotify` (single-object) or the thread's reusable
+/// `WaitNotify` registered on each handle's `WaitSlot::multi` (WFMO).
+fn wait_handles_parallel(
+    ctx: &mut Context,
+    handles: &[HANDLE],
+    all: bool,
+    ms: u32,
+    alertable: bool,
+) -> u32 {
+    runtime::tsc_resync();
+    let tid = ctx.thread_id;
+
+    // Fast path + blocking registration in a single hold of `kernel32::lock()`.
+    let mut k = lock();
+    for &h in handles {
+        if k.objects
+            .alias_access(h)
+            .is_some_and(|a| a & SYNCHRONIZE == 0)
+        {
+            drop(k);
+            set_last_error(ERROR_ACCESS_DENIED);
+            return WAIT_FAILED;
+        }
+    }
+    if let Some(res) = check_and_claim(&mut k, handles, all, tid, alertable) {
+        drop(k);
+        crate::idle::note_wait(tid, false);
+        return match res {
+            Ok(crate::kernel32::WAIT_IO_COMPLETION) if alertable => {
+                crate::kernel32::run_apcs(ctx);
+                crate::kernel32::WAIT_IO_COMPLETION
+            }
+            Ok(r) => r,
+            Err(h) => {
+                log::warn!("wait: {h:?} is not a waitable object");
+                set_last_error(ERROR_INVALID_HANDLE);
+                WAIT_FAILED
+            }
+        };
+    }
+    if ms == 0 {
+        drop(k);
+        crate::idle::note_wait(tid, true);
+        return WAIT_TIMEOUT;
+    }
+
+    // Must block: take references and register waiter before releasing `kernel32::lock()`.
+    let (single_ref, multi_refs) = if handles.len() == 1 {
+        let own = k.objects.resolve(handles[0]);
+        let held = match k.objects.get_mut(own).and_then(Object::refs) {
+            Some(refs) => {
+                *refs = refs.saturating_add(1);
+                Some(own)
+            }
+            None => None,
+        };
+        (SingleWaitRef(held), None)
+    } else {
+        let mut own = Vec::with_capacity(handles.len());
+        for &h in handles {
+            let resolved = k.objects.resolve(h);
+            if let Some(refs) = k.objects.get_mut(resolved).and_then(Object::refs) {
+                *refs = refs.saturating_add(1);
+                own.push(resolved);
+            }
+        }
+        (SingleWaitRef(None), Some(WaitRefs(own)))
+    };
+
+    let mut has_timer = false;
+    let mut has_child = false;
+    let mut has_event = false;
+    let mut single_re_wake = false;
+    for &h in handles {
+        match k.objects.get(h) {
+            Some(Object::Timer(_)) => has_timer = true,
+            Some(Object::Process(_)) => has_child = true,
+            Some(Object::Event(_)) => has_event = true,
+            Some(Object::Mutex(_) | Object::Semaphore(_)) if handles.len() == 1 => {
+                single_re_wake = true;
+            }
+            _ => {}
+        }
+    }
+
+    // H27: give each blocking WFMO its own `WaitNotify` so a nested wait inside a timer or
+    // sound callback never removes the enclosing wait's `WaitSlot::multi` registration on drop.
+    let (notify, is_multi) = if handles.len() == 1 {
+        if let Some(slot) = k.objects.get_mut(handles[0]).and_then(Object::wait_slot) {
+            (Arc::clone(&slot.notify), false)
+        } else {
+            (Arc::new(WaitNotify::new()), true)
+        }
+    } else {
+        let n = Arc::new(WaitNotify::new());
+        for &h in handles {
+            if let Some(slot) = k.objects.get_mut(h).and_then(Object::wait_slot) {
+                slot.multi.push(Arc::clone(&n));
+            }
+        }
+        (n, true)
+    };
+
+    let event_waiter = EventWaiter::new(tid, if all { &[] } else { handles });
+    if !all && has_event {
+        event_waiter.register(&mut k);
+    }
+    let pulses_before: Vec<Option<u32>> = if all && has_event {
+        handles
+            .iter()
+            .map(|&h| match k.objects.get(h) {
+                Some(Object::Event(e)) => Some(e.pulses),
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let timers = !crate::kernel32::in_critical_section() && !crate::winmm::in_timer();
+    notify.waiters.fetch_add(1, Ordering::SeqCst);
+    k.parked_waiters.push((tid, Arc::clone(&notify), timers));
+    PARKED_WAITERS_COUNT.fetch_add(1, Ordering::SeqCst);
+    let mut seen = notify.load_seq();
+    let already_terminated = super::thread::is_terminated(tid);
+    drop(k);
+
+    let guard = ParallelWaitGuard {
+        tid,
+        notify: Arc::clone(&notify),
+        multi_handles: if is_multi { handles } else { &[] },
+        event_waiter,
+        single_ref,
+        multi_refs,
+    };
+
+    let mut terminated = already_terminated;
+    let dl = deadline(ms);
+    let r = if terminated {
+        None
+    } else {
+        loop {
+            if super::thread::is_terminated(tid) {
+                terminated = true;
+                break None;
+            }
+            let now = host::host().time();
+            let left = match dl {
+                Some(d) => {
+                    let left = d.wrapping_sub(now) as i32;
+                    if left <= 0 {
+                        break None;
+                    }
+                    Some(left as u32)
+                }
+                None => None,
+            };
+            let winmm = timers
+                .then(|| crate::winmm::next_timer_in(now))
+                .flatten()
+                .map(|ms| ms as u32);
+            let mix = timers.then(crate::dsound::next_mix_in).flatten();
+            let due = if has_timer {
+                let k = lock();
+                handles
+                    .iter()
+                    .filter_map(|&h| match k.objects.get(h) {
+                        Some(Object::Timer(t)) => {
+                            t.due.map(|d| (d.wrapping_sub(now) as i32).max(0) as u32)
+                        }
+                        _ => None,
+                    })
+                    .min()
+            } else {
+                None
+            };
+            let child = has_child.then_some(10u32);
+            let next = [winmm, mix, due, child].into_iter().flatten().min();
+            let cap = match (left, next) {
+                (Some(a), Some(b)) => Some(a.min(b.max(1))),
+                (a, b) => a.or(b.map(|b| b.max(1))),
+            };
+
+            host::waiting_in_guest(|| notify.wait(seen, cap));
+            #[cfg(test)]
+            if let Some(cb) = TEST_AFTER_WAIT_HOOK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+            {
+                cb(tid);
+            }
+            if super::thread::is_terminated(tid) {
+                // H26: if we were woken for a Mutex/Semaphore just as we were terminated, pass
+                // the single wake on so another waiter isn't stranded forever.
+                if single_re_wake {
+                    notify.wake_one_raw();
+                }
+                terminated = true;
+                break None;
+            }
+
+            if crate::hooks::self_suspended() {
+                // If we were woken for a Mutex/Semaphore while suspended, pass the wake on before
+                // parking so another non-suspended waiter isn't starved.
+                if single_re_wake {
+                    notify.wake_one_raw();
+                }
+                crate::gil::park_if_suspended();
+                if super::thread::is_terminated(tid) {
+                    if single_re_wake {
+                        notify.wake_one_raw();
+                    }
+                    terminated = true;
+                    break None;
+                }
+            }
+
+            // H36: attempt to claim the waited object(s) BEFORE running timer callbacks or the
+            // sound pump so a thread woken for a Mutex/Semaphore never runs a callback that
+            // deadlocks against a sibling waiter still asleep on the same object.
+            let mut k = lock();
+            if let Some(res) = check_and_claim(&mut k, handles, all, tid, alertable) {
+                drop(k);
+                break Some(res);
+            }
+            if !all && has_event {
+                guard.event_waiter.register(&mut k);
+            }
+            seen = notify.load_seq();
+            drop(k);
+
+            if timers {
+                let mut ran = false;
+                let now2 = host::host().time();
+                if crate::winmm::next_timer_in(now2).is_some_and(|d| d <= 0) {
+                    crate::winmm::run_timers(ctx);
+                    ran = true;
+                }
+                if crate::dsound::next_mix_in().is_some() {
+                    crate::dsound::wait_pump(ctx);
+                    ran = true;
+                }
+                if ran {
+                    if super::thread::is_terminated(tid) {
+                        if single_re_wake {
+                            notify.wake_one_raw();
+                        }
+                        terminated = true;
+                        break None;
+                    }
+                    let mut k = lock();
+                    if let Some(res) = check_and_claim(&mut k, handles, all, tid, alertable) {
+                        drop(k);
+                        break Some(res);
+                    }
+                    if !all && has_event {
+                        guard.event_waiter.register(&mut k);
+                    }
+                    seen = notify.load_seq();
+                    drop(k);
+                }
+            }
+        }
+    };
+
+    let r = match r {
+        None if !all && !terminated => {
+            granted_index(handles, tid).map(|i| Ok(WAIT_OBJECT_0.wrapping_add(i)))
+        }
+        r => r,
+    };
+    if !terminated && !pulses_before.is_empty() && pulse_counts(handles) != pulses_before {
+        crate::faked::faked!(
+            "kernel32",
+            "PulseEvent during a wait-all (WaitForMultipleObjects bWaitAll): the pulse doesn't release it"
+        );
+    }
+    drop(guard);
+    if terminated {
+        crate::hooks::stop_if_terminated();
+    }
+    crate::idle::note_wait(tid, r.is_none());
+    match r {
+        None => WAIT_TIMEOUT,
+        Some(Ok(crate::kernel32::WAIT_IO_COMPLETION)) if alertable => {
+            crate::kernel32::run_apcs(ctx);
+            crate::kernel32::WAIT_IO_COMPLETION
+        }
+        Some(Ok(r)) => r,
+        Some(Err(h)) => {
+            log::warn!("wait: {h:?} is not a waitable object");
+            set_last_error(ERROR_INVALID_HANDLE);
+            WAIT_FAILED
+        }
+    }
+}
+
 /// wait_handles, and if `alertable`, also until an APC is queued for this thread (by itself
 /// before, or by another thread during the wait): its APCs then run and the wait returns
 /// WAIT_IO_COMPLETION (SleepEx, WaitFor*ObjectsEx, MsgWaitForMultipleObjectsEx).
@@ -522,16 +1342,29 @@ pub fn wait_handles_ex(
     ms: u32,
     alertable: bool,
 ) -> u32 {
-    let console_input: Vec<HANDLE>;
-    let handles = if handles.iter().any(|h| console_input_event(*h).is_some()) {
-        console_input = handles
-            .iter()
-            .map(|&h| console_input_event(h).unwrap_or(h))
-            .collect();
-        &console_input[..]
-    } else {
-        handles
-    };
+    let mut console_buf = [HANDLE::null(); 64];
+    let handles =
+        if handles.len() <= 64 && handles.iter().any(|h| console_input_event(*h).is_some()) {
+            for (dst, &h) in console_buf.iter_mut().zip(handles) {
+                *dst = console_input_event(h).unwrap_or(h);
+            }
+            &console_buf[..handles.len()]
+        } else {
+            handles
+        };
+    // Parallel `nolock` fast path when caller holds no WINAPI_GIL (rank 0) and we have handles.
+    if crate::gil::parallel()
+        && !crate::gil::deterministic()
+        && crate::gil::threaded()
+        && !crate::gil::holding_gil()
+        && !handles.is_empty()
+    {
+        return wait_handles_parallel(ctx, handles, all, ms, alertable);
+    }
+    // Single-threaded parallel poll (`ms == 0`) also avoids WaitRefs allocation.
+    if ms == 0 && crate::gil::parallel() && !crate::gil::holding_gil() && !handles.is_empty() {
+        return wait_handles_parallel(ctx, handles, all, ms, alertable);
+    }
     // Wine: server/thread.c wait_on grab_object()s each object for the wait, so a CloseHandle of
     // the waited handle meanwhile (msvcrt's _endthread closes _beginthread's) doesn't end the
     // object under the waiter (issue 0670); end_wait releases them before user APCs run.
@@ -699,6 +1532,7 @@ impl<'a> EventWaiter<'a> {
         let mut k = lock();
         let suspended = suspended_threads(&k);
         let (mut claimed, mut handed_back) = (None, false);
+        let mut wakes: Vec<WakePlan> = Vec::new();
         for (i, &h) in (0u32..).zip(handles) {
             let ours = added.contains(&h);
             let Some(Object::Event(e)) = k.objects.get_mut(h) else {
@@ -715,12 +1549,21 @@ impl<'a> EventWaiter<'a> {
                 claimed = Some(i);
             } else if ours && e.take_grant(self.tid) == Some(false) {
                 e.set(&suspended);
+                let count = if !e.manual_reset && e.wait.notify.waiter_count() <= 1 {
+                    1
+                } else {
+                    u32::MAX
+                };
+                wakes.push(e.wait.prepare_wake(count));
                 handed_back = true;
             }
         }
         drop(k);
+        for w in wakes {
+            w.fire();
+        }
         if handed_back {
-            crate::gil::signal();
+            maybe_gil_signal();
         }
         claimed
     }
@@ -935,7 +1778,7 @@ fn wait_handles_held(
 }
 
 // Wine: dlls/kernelbase/sync.c WaitForSingleObject
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn WaitForSingleObject(ctx: &mut Context, hHandle: HANDLE, dwMilliseconds: u32) -> u32 /* WAIT_EVENT */
 {
     crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
@@ -947,7 +1790,7 @@ pub fn WaitForSingleObject(ctx: &mut Context, hHandle: HANDLE, dwMilliseconds: u
 }
 
 // Wine: dlls/kernelbase/sync.c WaitForSingleObjectEx
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn WaitForSingleObjectEx(
     ctx: &mut Context,
     hHandle: HANDLE,
@@ -999,7 +1842,7 @@ fn wait_count_ok(count: u32) -> bool {
 }
 
 // Wine: dlls/kernelbase/sync.c WaitForMultipleObjects
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn WaitForMultipleObjects(
     ctx: &mut Context,
     nCount: u32,
@@ -1011,12 +1854,19 @@ pub fn WaitForMultipleObjects(
     if !wait_count_ok(nCount) {
         return WAIT_FAILED;
     }
-    let handles = read_handles(ctx, nCount, lpHandles);
-    wait_handles(ctx, &handles, bWaitAll, dwMilliseconds)
+    let mut handles = [HANDLE::null(); 64];
+    let n = nCount as usize;
+    for (i, dst) in handles[..n].iter_mut().enumerate() {
+        *dst = HANDLE::from_raw(
+            ctx.memory
+                .read::<u32>(lpHandles.addr.wrapping_add((i as u32).wrapping_mul(4))),
+        );
+    }
+    wait_handles(ctx, &handles[..n], bWaitAll, dwMilliseconds)
 }
 
 // Wine: dlls/kernelbase/sync.c WaitForMultipleObjectsEx
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn WaitForMultipleObjectsEx(
     ctx: &mut Context,
     nCount: u32,
@@ -1029,8 +1879,15 @@ pub fn WaitForMultipleObjectsEx(
     if !wait_count_ok(nCount) {
         return WAIT_FAILED;
     }
-    let handles = read_handles(ctx, nCount, lpHandles);
-    wait_handles_ex(ctx, &handles, bWaitAll, dwMilliseconds, bAlertable)
+    let mut handles = [HANDLE::null(); 64];
+    let n = nCount as usize;
+    for (i, dst) in handles[..n].iter_mut().enumerate() {
+        *dst = HANDLE::from_raw(
+            ctx.memory
+                .read::<u32>(lpHandles.addr.wrapping_add((i as u32).wrapping_mul(4))),
+        );
+    }
+    wait_handles_ex(ctx, &handles[..n], bWaitAll, dwMilliseconds, bAlertable)
 }
 
 /// A named object: the existing one (ERROR_ALREADY_EXISTS), or a new one, made by `make`.
@@ -1217,7 +2074,7 @@ fn open_name_w(ctx: &Context, name: Ptr<u16>) -> Option<String> {
 }
 
 // Wine: dlls/kernelbase/sync.c OpenMutexA (OpenMutexW)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn OpenMutexA(
     ctx: &mut Context,
     dwDesiredAccess: u32,
@@ -1233,7 +2090,7 @@ pub fn OpenMutexA(
 }
 
 // Wine: dlls/kernelbase/sync.c OpenMutexW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn OpenMutexW(
     ctx: &mut Context,
     dwDesiredAccess: u32,
@@ -1249,7 +2106,7 @@ pub fn OpenMutexW(
 }
 
 // Wine: dlls/kernelbase/sync.c OpenSemaphoreA (OpenSemaphoreW)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn OpenSemaphoreA(
     ctx: &mut Context,
     dwDesiredAccess: u32,
@@ -1265,7 +2122,7 @@ pub fn OpenSemaphoreA(
 }
 
 // Wine: dlls/kernelbase/sync.c OpenSemaphoreW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn OpenSemaphoreW(
     ctx: &mut Context,
     dwDesiredAccess: u32,
@@ -1281,7 +2138,7 @@ pub fn OpenSemaphoreW(
 }
 
 // Wine: dlls/kernel32/sync.c OpenWaitableTimerA (kernelbase OpenWaitableTimerW)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn OpenWaitableTimerA(
     ctx: &mut Context,
     dwDesiredAccess: u32,
@@ -1297,7 +2154,7 @@ pub fn OpenWaitableTimerA(
 }
 
 // Wine: dlls/kernelbase/sync.c OpenWaitableTimerW
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn OpenWaitableTimerW(
     ctx: &mut Context,
     dwDesiredAccess: u32,
@@ -1382,6 +2239,7 @@ fn new_event(manual_reset: bool, signaled: bool) -> Object {
         granted: Vec::new(),
         pulsed: Vec::new(),
         pulses: 0,
+        wait: WaitSlot::new(),
     })
 }
 
@@ -1414,7 +2272,7 @@ fn create_event(name: Option<String>, manual_reset: bool, initial_state: bool) -
 }
 
 // Wine: dlls/kernelbase/sync.c CreateEventA (named(): a named object, as NtCreate* opens it)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateEventA(
     ctx: &mut Context,
     _lpEventAttributes: Ptr<()>,
@@ -1426,7 +2284,7 @@ pub fn CreateEventA(
 }
 
 // Wine: dlls/kernelbase/sync.c CreateEventW (named(): a named object, as NtCreate* opens it)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateEventW(
     ctx: &mut Context,
     _lpEventAttributes: Ptr<()>,
@@ -1437,37 +2295,58 @@ pub fn CreateEventW(
     create_event(name_w(ctx, lpName), bManualReset, bInitialState)
 }
 
-/// Change an event's state; false if `h` isn't one.
-fn set_event(h: HANDLE, f: impl FnOnce(&mut Event, &[u32])) -> bool {
+/// Change an event's state; false if `h` isn't one. If `wake`, prepare a per-object `WakePlan`
+/// while holding `kernel32::lock()` and return it to fire after the lock drops.
+fn set_event_wake(h: HANDLE, wake: bool, f: impl FnOnce(&mut Event, &[u32])) -> (bool, WakePlan) {
     let mut k = lock();
     let suspended = suspended_threads(&k);
-    let ok = match k.objects.get_mut(h) {
+    let (ok, plan) = match k.objects.get_mut(h) {
         Some(Object::Event(e)) => {
             f(e, &suspended);
-            true
+            let plan = if wake {
+                // For an auto-reset event with a single direct waiter, wake just that one; with
+                // multiple waiters, wake all on THIS event so the specifically granted tid is
+                // guaranteed to wake (still isolated from unrelated events).
+                let count = if !e.manual_reset && e.wait.notify.waiter_count() <= 1 {
+                    1
+                } else {
+                    u32::MAX
+                };
+                e.wait.prepare_wake(count)
+            } else {
+                WakePlan::default()
+            };
+            (true, plan)
         }
-        _ => false,
+        _ => (false, WakePlan::default()),
     };
+    drop(k);
     if !ok {
         set_last_error(ERROR_INVALID_HANDLE);
     }
-    ok
+    (ok, plan)
 }
 
 /// SetEvent from winapi's own code (DirectInput's SetEventNotification): false if `h` isn't an
 /// event.
 pub(crate) fn signal_event(h: HANDLE) -> bool {
-    let ok = set_event(h, Event::set);
-    crate::gil::signal();
+    let (ok, plan) = set_event_wake(h, true, Event::set);
+    if ok {
+        plan.fire();
+        maybe_gil_signal();
+    }
     ok
 }
 
 // Wine: dlls/kernelbase/sync.c SetEvent (NtSetEvent), server/event.c set_event (wake_up: an
 // auto-reset event's signal goes to one waiter, which consumes it)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
-    let ok = set_event(hEvent, Event::set);
-    crate::gil::signal();
+    let (ok, plan) = set_event_wake(hEvent, true, Event::set);
+    if ok {
+        plan.fire();
+        maybe_gil_signal();
+    }
     ok
 }
 
@@ -1482,19 +2361,22 @@ pub(crate) fn auto_event_is_set(h: HANDLE) -> Option<bool> {
 }
 
 // Wine: dlls/kernelbase/sync.c ResetEvent (NtResetEvent), server/event.c reset_event
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ResetEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
-    set_event(hEvent, |e, _| e.signaled = false)
+    set_event_wake(hEvent, false, |e, _| e.signaled = false).0
 }
 
 /// Let the threads waiting now go (all of them, or one for an auto-reset event) and leave it
 /// reset: Event::pulse hands each a grant, which its wait claims however late it runs.
 // Wine: dlls/kernelbase/sync.c PulseEvent (NtPulseEvent), server/event.c event_op PULSE_EVENT
 // (set_event then reset_event)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn PulseEvent(_ctx: &mut Context, hEvent: HANDLE) -> bool {
-    let ok = set_event(hEvent, Event::pulse);
-    crate::gil::signal();
+    let (ok, plan) = set_event_wake(hEvent, true, Event::pulse);
+    if ok {
+        plan.fire();
+        maybe_gil_signal();
+    }
     crate::gil::yield_now();
     ok
 }
@@ -1508,11 +2390,12 @@ fn new_mutex(owner: u32) -> Object {
         count: (owner != 0) as u32,
         refs: 1,
         abandoned: false,
+        wait: WaitSlot::new(),
     })
 }
 
 // Wine: dlls/kernelbase/sync.c CreateMutexA (named(): a named object, as NtCreate* opens it)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateMutexA(
     ctx: &mut Context,
     _lpMutexAttributes: Ptr<()>,
@@ -1524,7 +2407,7 @@ pub fn CreateMutexA(
 }
 
 // Wine: dlls/kernelbase/sync.c CreateMutexW (named(): a named object, as NtCreate* opens it)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateMutexW(
     ctx: &mut Context,
     _lpMutexAttributes: Ptr<()>,
@@ -1535,31 +2418,37 @@ pub fn CreateMutexW(
     named(name_w(ctx, lpName), is_mutex, || new_mutex(owner))
 }
 
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ReleaseMutex(ctx: &mut Context, hMutex: HANDLE) -> bool {
     // Wine: dlls/kernelbase/sync.c ReleaseMutex (NtReleaseMutant): a mutex this thread
     // doesn't own is STATUS_MUTANT_NOT_OWNED (ERROR_NOT_OWNER); a handle that isn't a mutex
     // is ERROR_INVALID_HANDLE.
-    let freed = match lock().objects.get_mut(hMutex) {
-        Some(Object::Mutex(m)) if m.owner == ctx.thread_id && m.count > 0 => {
-            m.count -= 1;
-            if m.count == 0 {
-                m.owner = 0;
+    let res = {
+        let mut k = lock();
+        match k.objects.get_mut(hMutex) {
+            Some(Object::Mutex(m)) if m.owner == ctx.thread_id && m.count > 0 => {
+                m.count -= 1;
+                if m.count == 0 {
+                    m.owner = 0;
+                    Ok(Some(m.wait.prepare_wake(1)))
+                } else {
+                    Ok(None)
+                }
             }
-            Ok(m.count == 0)
+            Some(Object::Mutex(_)) => Err(ERROR_NOT_OWNER),
+            _ => Err(ERROR_INVALID_HANDLE),
         }
-        Some(Object::Mutex(_)) => Err(ERROR_NOT_OWNER),
-        _ => Err(ERROR_INVALID_HANDLE),
     };
-    match freed {
+    match res {
         Err(e) => {
             set_last_error(e);
             false
         }
-        Ok(freed) => {
+        Ok(wake) => {
             crate::kernel32::lock_left();
-            if freed {
-                crate::gil::signal();
+            if let Some(plan) = wake {
+                plan.fire();
+                maybe_gil_signal();
             }
             true
         }
@@ -1578,11 +2467,12 @@ fn new_semaphore(initial: u32, max: u32) -> Object {
         count: initial,
         max,
         refs: 1,
+        wait: WaitSlot::new(),
     })
 }
 
 // Wine: dlls/kernel32/sync.c CreateSemaphoreA (named(): a named object, as NtCreate* opens it)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateSemaphoreA(
     ctx: &mut Context,
     _lpSemaphoreAttributes: Ptr<()>,
@@ -1600,7 +2490,7 @@ pub fn CreateSemaphoreA(
 }
 
 // Wine: dlls/kernelbase/sync.c CreateSemaphoreW (named(): a named object, as NtCreate* opens it)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateSemaphoreW(
     ctx: &mut Context,
     _lpSemaphoreAttributes: Ptr<()>,
@@ -1635,7 +2525,7 @@ const TIMER_MODIFY_STATE: u32 = 0x0002;
 
 // Wine: dlls/kernelbase/sync.c ReleaseSemaphore (server/semaphore.c release_semaphore needs
 // SEMAPHORE_MODIFY_STATE)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ReleaseSemaphore(
     ctx: &mut Context,
     hSemaphore: HANDLE,
@@ -1645,28 +2535,32 @@ pub fn ReleaseSemaphore(
     if alias_denies(hSemaphore, SEMAPHORE_MODIFY_STATE) {
         return false;
     }
-    let prev = match lock().objects.get_mut(hSemaphore) {
-        Some(Object::Semaphore(s)) => {
-            if s.count as u64 + lReleaseCount as u64 > s.max as u64 {
-                Err(ERROR_TOO_MANY_POSTS)
-            } else {
-                let prev = s.count;
-                s.count += lReleaseCount;
-                Ok(prev)
+    let res = {
+        let mut k = lock();
+        match k.objects.get_mut(hSemaphore) {
+            Some(Object::Semaphore(s)) => {
+                if s.count as u64 + lReleaseCount as u64 > s.max as u64 {
+                    Err(ERROR_TOO_MANY_POSTS)
+                } else {
+                    let prev = s.count;
+                    s.count += lReleaseCount;
+                    Ok((prev, s.wait.prepare_wake(lReleaseCount)))
+                }
             }
+            _ => Err(ERROR_INVALID_HANDLE),
         }
-        _ => Err(ERROR_INVALID_HANDLE),
     };
-    match prev {
+    match res {
         Err(e) => {
             set_last_error(e);
             false
         }
-        Ok(prev) => {
+        Ok((prev, plan)) => {
             if lpPreviousCount.addr != 0 {
                 ctx.memory.write::<u32>(lpPreviousCount.addr, prev);
             }
-            crate::gil::signal();
+            plan.fire();
+            maybe_gil_signal();
             true
         }
     }
@@ -1676,6 +2570,7 @@ pub fn ReleaseSemaphore(
 /// (abandoned), and drop the thread's own handle to it.
 pub fn thread_ended(handle: HANDLE, tid: u32, code: u32) {
     crate::bot::note_exit(tid, code);
+    let mut wakes: Vec<WakePlan> = Vec::new();
     let mut k = lock();
     for (_, obj) in k.objects.iter_mut() {
         if let Object::Mutex(m) = obj {
@@ -1683,6 +2578,7 @@ pub fn thread_ended(handle: HANDLE, tid: u32, code: u32) {
                 m.owner = 0;
                 m.count = 0;
                 m.abandoned = true;
+                wakes.push(m.wait.prepare_wake(1));
             }
         }
     }
@@ -1690,6 +2586,7 @@ pub fn thread_ended(handle: HANDLE, tid: u32, code: u32) {
         Some(Object::Thread(t)) => {
             t.exit_code = Some(code);
             t.lower();
+            wakes.push(t.wait.prepare_wake(u32::MAX));
             t.refs -= 1;
             t.refs == 0
         }
@@ -1699,13 +2596,16 @@ pub fn thread_ended(handle: HANDLE, tid: u32, code: u32) {
         k.objects.remove(handle);
     }
     drop(k);
-    crate::gil::signal();
+    for w in wakes {
+        w.fire();
+    }
+    maybe_gil_signal();
 }
 
 // ---- Waitable timers
 
 // Wine: dlls/kernel32/sync.c CreateWaitableTimerA (named(): a named object, as NtCreate* opens it)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CreateWaitableTimerA(
     ctx: &mut Context,
     _lpTimerAttributes: u32,
@@ -1720,6 +2620,7 @@ pub fn CreateWaitableTimerA(
             due: None,
             period: 0,
             refs: 1,
+            wait: WaitSlot::new(),
         })
     })
 }
@@ -1729,7 +2630,7 @@ pub fn CreateWaitableTimerA(
 /// routines aren't supported (none was seen).
 // Wine: dlls/kernelbase/sync.c SetWaitableTimer (NtSetTimer; its completion routine, an APC,
 // isn't queued here: faked)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetWaitableTimer(
     ctx: &mut Context,
     hTimer: HANDLE,
@@ -1769,10 +2670,12 @@ pub fn SetWaitableTimer(
             t.signaled = false;
             t.due = Some(host::host().time().wrapping_add(ms));
             t.period = lPeriod.max(0) as u32;
+            let plan = t.wait.prepare_wake(u32::MAX);
             drop(k);
             // A thread already waiting on the timer computed its wake time from the old due
             // time (none, for a timer never set): wake it to recompute (issue 1076).
-            crate::gil::signal();
+            plan.fire();
+            maybe_gil_signal();
             true
         }
         _ => {
@@ -1786,7 +2689,7 @@ pub fn SetWaitableTimer(
 /// CancelWaitableTimer -> NtCancelTimer: a handle that isn't a timer is ERROR_INVALID_HANDLE
 /// (issue 1076).
 // Wine: dlls/kernelbase/sync.c CancelWaitableTimer
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn CancelWaitableTimer(_ctx: &mut Context, hTimer: HANDLE) -> bool {
     // (server/timer.c cancel_timer needs TIMER_MODIFY_STATE)
     if alias_denies(hTimer, TIMER_MODIFY_STATE) {
@@ -1796,8 +2699,10 @@ pub fn CancelWaitableTimer(_ctx: &mut Context, hTimer: HANDLE) -> bool {
     match k.objects.get_mut(hTimer) {
         Some(Object::Timer(t)) => {
             t.due = None;
+            let plan = t.wait.prepare_wake(u32::MAX);
             drop(k);
-            crate::gil::signal(); // waiters recompute their wake time (see SetWaitableTimer)
+            plan.fire();
+            maybe_gil_signal(); // waiters recompute their wake time (see SetWaitableTimer)
             true
         }
         _ => {
@@ -1882,7 +2787,12 @@ mod wait_ref_tests {
                     false,
                     crate::Ptr::new(0),
                 );
+                let tid = ctx.thread_id;
                 let (_t, _) = lock().create_thread(&mut ctx, "closer".into(), false, move |ctx| {
+                    // Not before the other thread waits: it may start first.
+                    while !test_event_waiters(h).contains(&tid) {
+                        crate::kernel32::Sleep(ctx, 1);
+                    }
                     assert!(crate::kernel32::CloseHandle(ctx, h));
                     assert!(SetEvent(ctx, h), "the waiter's reference keeps the event");
                 });

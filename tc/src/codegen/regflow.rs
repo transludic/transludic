@@ -51,6 +51,7 @@ struct Summary {
 struct Module<'a> {
     blocks: &'a HashMap<u32, Block>,
     jump_targets: &'a HashMap<u32, Vec<u32>>,
+    incomplete_jumps: &'a std::collections::HashSet<u32>,
     sums: HashMap<u32, Summary>,
     abi: bool,
     /// Take an unknown callee's stack cleanup to be the arguments pushed for it (as the
@@ -144,7 +145,7 @@ impl<'a> Module<'a> {
     where
         'a: 'f,
     {
-        Cfg::new(f, self.blocks, self.jump_targets)
+        Cfg::new(f, self.blocks, self.jump_targets).with_incomplete(self.incomplete_jumps)
     }
 }
 
@@ -178,8 +179,11 @@ impl<'a> Stack<'_, 'a> {
         let x = &i.iced;
         let m = x.mnemonic();
         let reg = |n: u32| (x.op_kind(n) == OpKind::Register).then(|| x.op_register(n));
-        let imm = matches!(x.op_kind(1), OpKind::Immediate8to32 | OpKind::Immediate32)
-            .then(|| x.immediate32() as i32);
+        let imm = match x.op_kind(1) {
+            OpKind::Immediate8to32 => Some(x.immediate8to32()),
+            OpKind::Immediate32 => Some(x.immediate32() as i32),
+            _ => None,
+        };
         let addr = |base: Option<i32>| {
             base.filter(|_| x.memory_index() == R::None)
                 .map(|b| b.wrapping_add(x.memory_displacement32() as i32))
@@ -332,7 +336,8 @@ impl<'a> Stack<'_, 'a> {
             }
             let last = code.last().unwrap();
             if last.iced.flow_control() == FlowControl::IndirectBranch
-                && !cfg.jump_targets.contains_key(&last.ip.to_addr())
+                && (!cfg.jump_targets.contains_key(&last.ip.to_addr())
+                    || cfg.is_incomplete_jump(last.ip.to_addr()))
             {
                 clobbers |= ALL & !s.orig | self.m.unknown().clobbers;
                 exits.push(None);
@@ -450,7 +455,8 @@ impl Analysis for Live<'_, '_> {
             *live |= self.boundary;
         }
         if last.iced.flow_control() == FlowControl::IndirectBranch
-            && !cfg.jump_targets.contains_key(&last.ip.to_addr())
+            && (!cfg.jump_targets.contains_key(&last.ip.to_addr())
+                || cfg.is_incomplete_jump(last.ip.to_addr()))
         {
             *live |= self.boundary | self.m.unknown().inputs;
         }
@@ -497,21 +503,10 @@ impl Analysis for Live<'_, '_> {
 // ---------------------------------------------------------------------------------------
 // Driver
 
-/// Per function, the registers it may change (eax..edi, esp not included) as its caller sees
-/// them: a register it saves with push and restores with pop before every ret counts as kept,
-/// whatever its callees do. Unknown callees change every register (system calls: see
-/// `effect`) and pop what was pushed for them; stores through pointers other than esp/ebp are
-/// assumed to miss the saved registers' slots (tc TC_REGMASK=check verifies this at run
-/// time). Chunked functions change everything. None if the summaries didn't converge.
-pub fn clobbers(part: &Partition, blocks: &HashMap<u32, Block>) -> Option<HashMap<u32, u8>> {
-    let sums = summaries(part, blocks, true)?;
-    Some(sums.into_iter().map(|(e, s)| (e, s.1)).collect())
-}
-
-/// `clobbers`' summaries whole, for the facts census (tcir_facts.rs; nothing else reads them):
-/// per function its stack cleanup (`ret N`'s N, None: unknown) and the registers it may change.
-/// `guess`: take an unknown callee's cleanup to be the arguments pushed for it, as `clobbers`
-/// does; without it only a callee whose caller pops right after the call gets one.
+/// Summaries for the facts census (tcir_facts.rs): per function its stack cleanup
+/// (`ret N`'s N, None: unknown) and the registers it may change.
+/// `guess`: take an unknown callee's cleanup to be the arguments pushed for it; without it
+/// only a callee whose caller pops right after the call gets one.
 pub fn summaries(
     part: &Partition,
     blocks: &HashMap<u32, Block>,
@@ -520,6 +515,7 @@ pub fn summaries(
     let mut m = Module {
         blocks,
         jump_targets: &part.jump_targets,
+        incomplete_jumps: &part.incomplete_jumps,
         sums: HashMap::new(),
         abi: false,
         guess,
@@ -606,6 +602,7 @@ pub fn stats(part: &Partition, blocks: &HashMap<u32, Block>) {
         let mut m = Module {
             blocks,
             jump_targets: &part.jump_targets,
+            incomplete_jumps: &part.incomplete_jumps,
             sums: HashMap::new(),
             abi,
             guess: abi,

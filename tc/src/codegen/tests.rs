@@ -1,242 +1,28 @@
-//! The code generated for single instructions: decoded bytes in, Rust text out.
+//! Shared test helpers and module-level codegen tests (funcs.map, cold closure, split_image).
 
 use super::CodeGen;
-use crate::{Instr, Module, State, WindowsModule};
+use crate::{Block, BlockType, Instr, Module, State, WindowsModule};
 
-/// The text tc generates for the instruction in `bytes`, decoded as 32-bit code at 0x1000 in a
-/// Windows module, block mode, translated with --sse.
-pub(super) fn gen32(bytes: &[u8]) -> String {
-    gen32_fpu(bytes, None)
-}
-
-/// gen32 with function mode's statically known x87 stack depth `depth` (None: dynamic).
-pub(super) fn gen32_fpu(bytes: &[u8], depth: Option<usize>) -> String {
-    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
-    let state = State {
-        module: Module::Windows(WindowsModule {
-            bits: 32,
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let mut cg = CodeGen::new(&state, false, false, false);
-    cg.fpu_depth.set(depth);
-    let iced =
-        iced_x86::Decoder::with_ip(32, bytes, 0x1000, iced_x86::DecoderOptions::NONE).decode();
-    assert_eq!(iced.len(), bytes.len(), "{bytes:02x?} decodes as {iced}");
-    let instr = Instr {
-        ip: state.module.local_addr(0x1000),
-        iced,
-        hint: None,
-    };
-    cg.gen_instr(&instr).unwrap();
-    // Drop the leading `// address instruction` comment.
-    cg.buf.split_once('\n').unwrap().1.trim().to_string()
-}
-
-#[test]
-fn reciprocal_approximations() {
-    // rsqrtss xmm0, xmm1 / rcpss xmm2, [eax]: Intel's tables, on the low lane only.
-    assert_eq!(
-        gen32(&[0xf3, 0x0f, 0x52, 0xc1]),
-        "ctx.cpu64.xmm[0] = set_lo32(ctx.cpu64.xmm[0], rsqrtss(ctx.cpu64.xmm[1] as u32));"
-    );
-    let rcp = gen32(&[0xf3, 0x0f, 0x53, 0x10]);
-    assert!(
-        rcp.starts_with("ctx.cpu64.xmm[2] = set_lo32(ctx.cpu64.xmm[2], rcpss(")
-            && rcp.contains("read::<u32>("),
-        "{rcp}"
-    );
-    // The packed forms: every lane.
-    assert_eq!(
-        gen32(&[0x0f, 0x52, 0xc1]),
-        "ctx.cpu64.xmm[0] = rsqrtps(ctx.cpu64.xmm[1]);"
-    );
-}
-
-#[test]
-fn non_temporal_stores() {
-    // movntq [eax], mm1: an 8-byte store, as movq [eax], mm1.
-    assert_eq!(gen32(&[0x0f, 0xe7, 0x08]), gen32(&[0x0f, 0x7f, 0x08]));
-    assert!(gen32(&[0x0f, 0xe7, 0x08]).starts_with("ctx.memory.write::<u64>("));
-    // movnti [eax], ecx: a 4-byte store, as mov [eax], ecx.
-    assert_eq!(gen32(&[0x0f, 0xc3, 0x08]), gen32(&[0x89, 0x08]));
-    // movntps [eax], xmm1 (already there): a 16-byte store.
-    assert!(gen32(&[0x0f, 0x2b, 0x08]).starts_with("ctx.memory.write::<u128>("));
-}
-
-#[test]
-fn machine_status_word() {
-    // smsw eax: all of CR0; smsw ax: its low word, leaving the upper half; smsw [eax]: 16 bits.
-    assert_eq!(
-        gen32(&[0x0f, 0x01, 0xe0]),
-        gen32(&[0xb8, 0x33, 0x00, 0x01, 0x80])
-    );
-    let ax = gen32(&[0x66, 0x0f, 0x01, 0xe0]);
-    assert_eq!(ax, "ctx.cpu.regs.set_ax(0x33u16);");
-    let m = gen32(&[0x0f, 0x01, 0x20]);
-    assert!(
-        m.starts_with("ctx.memory.write::<u16>(") && m.contains("0x33u16"),
-        "{m}"
-    );
-}
-
-#[test]
-fn pusha_16_bit() {
-    // pushaw/popaw (66 60, 66 61) in 32-bit code: on esp.
-    assert_eq!(gen32(&[0x66, 0x60]), "ctx.pushaw();");
-    assert_eq!(gen32(&[0x66, 0x61]), "ctx.popaw();");
-    assert_eq!(gen32(&[0x60]), "ctx.pushad();");
-}
-
-#[test]
-fn fpu_state_images() {
-    // fnsave [eax] / frstor [eax] / fnstenv [eax] / fldenv [eax]: runtime calls on the dynamic
-    // x87 state, with the 16-bit formats under a 66 prefix.
-    for (bytes, call) in [
-        (&[0xdd, 0x30][..], "ctx.fnsave("),
-        (&[0xdd, 0x20][..], "ctx.frstor("),
-        (&[0xd9, 0x30][..], "ctx.fnstenv("),
-        (&[0xd9, 0x20][..], "ctx.fldenv("),
-    ] {
-        let wide = gen32(bytes);
-        assert!(
-            wide.starts_with(call) && wide.ends_with(", true);"),
-            "{wide}"
-        );
-        let mut short = vec![0x66];
-        short.extend(bytes);
-        let short = gen32(&short);
-        assert!(
-            short.starts_with(call) && short.ends_with(", false);"),
-            "{short}"
-        );
-    }
-}
-
-#[test]
-fn fcmovcc() {
-    // fcmovb st, st(1) / fcmovnu st, st(2): ST(0) takes ST(i) when the integer-flag condition
-    // holds, with no stack effect.
-    let b = gen32(&[0xda, 0xc1]);
-    assert!(
-        b.starts_with("if ctx.cpu.flags.contains(Flags::CF) {") && !b.contains("pop"),
-        "{b}"
-    );
-    let nu = gen32(&[0xdb, 0xda]);
-    assert!(
-        nu.starts_with("if !ctx.cpu.flags.contains(Flags::PF) {"),
-        "{nu}"
-    );
-    // fcmovnbe st, st(1) in a statically mapped function at depth 2: f0 takes f1's value.
-    let nbe = gen32_fpu(&[0xdb, 0xd1], Some(2));
-    assert!(
-        nbe.starts_with(
-            "if !(ctx.cpu.flags.contains(Flags::CF) || ctx.cpu.flags.contains(Flags::ZF)) {"
-        ),
-        "{nbe}"
-    );
-}
-
-#[test]
-fn fxsave_fxrstor() {
-    let save = gen32(&[0x0f, 0xae, 0x00]);
-    assert!(save.starts_with("ctx.fxsave("), "{save}");
-    let restore = gen32(&[0x0f, 0xae, 0x08]);
-    assert!(restore.starts_with("ctx.fxrstor("), "{restore}");
-}
-
-#[test]
-fn fpu_state_images_with_a_static_stack() {
-    // In a statically mapped function: the condition codes (a local there) and the mapped
-    // values go to ctx and back.
-    let save = gen32_fpu(&[0xdd, 0x30], Some(0));
-    let lines: Vec<&str> = save.lines().map(str::trim).collect();
-    assert_eq!(lines[0], "{ let fpu = &mut ctx.cpu.fpu; fpu.cc = fcc; }");
-    assert!(lines[2].starts_with("ctx.fnsave("), "{save}");
-    assert_eq!(lines[3], "fcc = { let fpu = &ctx.cpu.fpu; fpu.cc };");
-    // fnstenv at depth 2 (_adj_fprem): both values to ctx, and back.
-    let env = gen32_fpu(&[0xd9, 0x34, 0x24], Some(2));
-    assert!(
-        env.contains("ctx.cpu.fpu.push(f0); ctx.cpu.fpu.push(f1);"),
-        "{env}"
-    );
-    assert!(
-        env.contains("f1 = ctx.cpu.fpu.get(0); ctx.cpu.fpu.pop(); f0 = ctx.cpu.fpu.get(0);"),
-        "{env}"
-    );
-    // A restore checks it brought back the plan's depth.
-    let restore = gen32_fpu(&[0xd9, 0x24, 0x24], Some(2));
-    assert!(
-        restore.contains("if ctx.cpu.fpu.st_top != 6 { fpu_image_depth(); }"),
-        "{restore}"
-    );
-    assert!(!gen32(&[0xdd, 0x20]).contains("fcc"));
-}
-
-/// The text tc generates for `bytes` decoded as 16-bit real-mode code in a DOS module.
-fn gen16_dos(bytes: &[u8]) -> String {
-    let state = State {
-        module: Module::DOS(crate::DOSModule::default()),
-        ..Default::default()
-    };
-    let mut cg = CodeGen::new(&state, false, false, false);
-    let iced =
-        iced_x86::Decoder::with_ip(16, bytes, 0x100, iced_x86::DecoderOptions::NONE).decode();
-    assert_eq!(iced.len(), bytes.len(), "{bytes:02x?} decodes as {iced}");
-    let instr = Instr {
-        ip: state.module.local_addr(0x100),
-        iced,
-        hint: None,
-    };
-    cg.gen_instr(&instr).unwrap();
-    cg.buf.split_once('\n').unwrap().1.trim().to_string()
-}
-
-/// smsw reports protected mode (PE) to Windows programs, and real mode (PE clear) to DOS ones.
-#[test]
-fn smsw_pe_by_mode() {
-    // smsw ax
-    let win = gen32(&[0x66, 0x0f, 0x01, 0xe0]);
-    assert!(win.contains("0x33u16"), "{win}");
-    let dos = gen16_dos(&[0x0f, 0x01, 0xe0]);
-    assert!(dos.contains("0x32u16"), "{dos}");
-}
-
-/// Coverage builds: a block that loops on itself (emitted as a Rust `loop`) marks coverage, and
-/// so counts down the bots' preemption budget (runtime::cov_tick), on every iteration, not once
-/// before the loop: a spin on one block must still be preempted.
-#[test]
-fn coverage_mark_inside_a_self_loop() {
-    use crate::{Block, BlockType};
-    use std::collections::HashMap;
-    // 0x1000: inc eax; cmp eax, ecx; jne 0x1000 / 0x1005: ret
-    let code = [0x40u8, 0x39, 0xc8, 0x75, 0xfb, 0xc3];
+/// A 32-bit Windows or flat DOS state with each `(addr, code)` decoded as a block.
+pub(super) fn state(dos: bool, blocks: &[(u32, &[u8])]) -> State {
     let mut state = State {
         module: Module::Windows(WindowsModule {
             bits: 32,
+            flat_dos: dos,
             ..Default::default()
         }),
         ..Default::default()
     };
-    let decode = |state: &State, at: usize, len: usize| -> Vec<Instr> {
-        iced_x86::Decoder::with_ip(
-            32,
-            &code[at..at + len],
-            0x1000 + at as u64,
-            iced_x86::DecoderOptions::NONE,
-        )
-        .into_iter()
-        .map(|iced| Instr {
-            ip: state.module.local_addr(iced.ip32()),
-            iced,
-            hint: None,
-        })
-        .collect()
-    };
-    let loop_block = decode(&state, 0, 5);
-    let ret_block = decode(&state, 5, 1);
-    for (addr, instrs) in [(0x1000, loop_block), (0x1005, ret_block)] {
+    for &(addr, code) in blocks {
+        let instrs: Vec<Instr> =
+            iced_x86::Decoder::with_ip(32, code, addr as u64, iced_x86::DecoderOptions::NONE)
+                .into_iter()
+                .map(|iced| Instr {
+                    ip: crate::IP::Flat(iced.ip32()),
+                    iced,
+                    hint: None,
+                })
+                .collect();
         state.blocks.insert(
             addr,
             Block {
@@ -245,100 +31,14 @@ fn coverage_mark_inside_a_self_loop() {
             },
         );
     }
-    let mut part = super::func::partition(&state.blocks, &state.jump_targets, 0x1000, &[]);
-    // The dispatcher form (`match pc`), where a self-looping block is a `loop` of its own: a
-    // chunk of a split function keeps it (structure.rs's labeled loops already mark inside).
-    part.split.insert(0x1000, 0x1000);
-    let mut cg = CodeGen::new(&state, false, true, false);
-    cg.coverage = Some(super::coverage::Coverage::new(
-        part.owner.keys().copied(),
-        &state.blocks,
-    ));
-    let f = part.funcs.iter().find(|f| f.entry == 0x1000).unwrap();
-    cg.gen_function(f, &part, &state.blocks, &HashMap::new());
-    let text = &cg.buf;
-    let block = &text[text.find("0x1000 => {").expect(text)..];
-    let mark = block.find("cv(").expect(text);
-    let lp = block.find("loop {").expect(text);
-    assert!(
-        lp < mark,
-        "the coverage mark is outside the block's loop:\n{text}"
-    );
-}
-
-/// LOOP counts in the address size's register (Intel SDM vol. 2A, LOOP/LOOPcc): `addr16 loop`
-/// in 32-bit code decrements CX alone, keeping ECX's high word, in both forms tc generates
-/// (function mode's condition, block mode's Context::loop16); plain `loop` decrements ECX.
-/// RollerCoaster Tycoon 2's `mov cx, 7; addr16 loop` (deusex-web issue 1915).
-#[test]
-fn addr16_loop_counts_in_cx() {
-    use crate::{Block, BlockType};
-    use std::collections::HashMap;
-    // 0x1000: inc eax; [67] loop 0x1000 / ret
-    let func = |code: &[u8]| -> String {
-        let mut state = State {
-            module: Module::Windows(WindowsModule {
-                bits: 32,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let n = code.len() - 1;
-        for (at, len) in [(0, n), (n, 1)] {
-            let instrs = iced_x86::Decoder::with_ip(
-                32,
-                &code[at..at + len],
-                0x1000 + at as u64,
-                iced_x86::DecoderOptions::NONE,
-            )
-            .into_iter()
-            .map(|iced| Instr {
-                ip: state.module.local_addr(iced.ip32()),
-                iced,
-                hint: None,
-            })
-            .collect();
-            state.blocks.insert(
-                0x1000 + at as u32,
-                Block {
-                    name: None,
-                    ty: BlockType::Instrs(instrs),
-                },
-            );
-        }
-        let part = super::func::partition(&state.blocks, &state.jump_targets, 0x1000, &[]);
-        let mut cg = CodeGen::new(&state, false, true, false);
-        let f = part.funcs.iter().find(|f| f.entry == 0x1000).unwrap();
-        cg.gen_function(f, &part, &state.blocks, &HashMap::new());
-        cg.buf
-    };
-    let t = func(&[0x40, 0x67, 0xe2, 0xfc, 0xc3]);
-    assert!(
-        t.contains("let n = (regs.ecx as u16).wrapping_sub(1);")
-            && t.contains("regs.ecx = (regs.ecx & 0xffff_0000) | n as u32; n != 0"),
-        "{t}"
-    );
-    assert!(!t.contains("regs.ecx = regs.ecx.wrapping_sub(1)"), "{t}");
-    let t = func(&[0x40, 0xe2, 0xfd, 0xc3]);
-    assert!(
-        t.contains("regs.ecx = regs.ecx.wrapping_sub(1); regs.ecx != 0"),
-        "{t}"
-    );
-    // Block mode: the loop's own instruction.
-    assert!(
-        gen32(&[0x67, 0xe2, 0xfc]).contains("ctx.loop16("),
-        "{}",
-        gen32(&[0x67, 0xe2, 0xfc])
-    );
-    assert!(gen32(&[0x67, 0xe0, 0xfc]).contains("ctx.loopne16("));
-    assert!(gen32(&[0xe2, 0xfd]).contains("ctx.loop32("));
+    state
 }
 
 #[test]
 fn funcs_map() {
     // One function of two blocks: `xor eax, eax; call $+5` and `ret 8`. The map gives its
     // extent, the bytes its ret pops and that it calls.
-    use crate::{Block, BlockType, IP};
+    use crate::IP;
     use std::collections::{BTreeMap, BTreeSet, HashMap};
     let block = |addr: u32, bytes: &[u8]| {
         let instrs =
@@ -355,7 +55,7 @@ fn funcs_map() {
             ty: BlockType::Instrs(instrs),
         }
     };
-    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed); // as gen32: tests share it
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut blocks = HashMap::new();
     blocks.insert(
         0x1000,
@@ -364,6 +64,7 @@ fn funcs_map() {
     blocks.insert(0x1007, block(0x1007, &[0xc2, 0x08, 0x00]));
     let part = super::func::Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         funcs: vec![super::func::Func {
             entry: 0x1000,
             blocks: BTreeSet::from([0x1000, 0x1007]),
@@ -380,140 +81,6 @@ fn funcs_map() {
     assert_eq!(
         text,
         "# theseus funcs map 1\nS 1\nF 0x1000 0x1000 8 0 1 2\nb 0x1000 0x1007\nb 0x1007 0x100a\n"
-    );
-}
-
-#[test]
-fn fnstsw_top_with_static_stack() {
-    // fnstsw ax with the x87 stack in locals (depth 1): TOP is ctx's entry top less the depth,
-    // not 0 (a real x87 with one value pushed on an empty stack reads TOP = 7).
-    let s = gen32_fpu(&[0xdf, 0xe0], Some(1));
-    assert!(
-        s.contains("ctx.cpu.fpu.cc") && s.contains("wrapping_sub(1)") && s.contains("<< 11"),
-        "{s}"
-    );
-    // Dynamic stack: the runtime's status word, which includes TOP.
-    assert!(gen32_fpu(&[0xdf, 0xe0], None).contains("ctx.cpu.fpu.status()"));
-}
-
-/// The text tc generates for the instruction in `bytes`, decoded as 16-bit real-mode code at
-/// 0823:0100h in a DOS (MZ/COM) module.
-pub(super) fn gen16(bytes: &[u8]) -> String {
-    let state = State {
-        module: Module::DOS(crate::DOSModule {
-            is_com: true,
-            psp_segment: 0x813,
-            load_segment: 0x823,
-            stack_segment: 0x823,
-            stack_pointer: 0xfffe,
-            entry_point: 0x100,
-            code_memory: 0..0x10000,
-        }),
-        ..Default::default()
-    };
-    let mut cg = CodeGen::new(&state, false, false, false);
-    let iced =
-        iced_x86::Decoder::with_ip(16, bytes, 0x100, iced_x86::DecoderOptions::NONE).decode();
-    assert_eq!(iced.len(), bytes.len(), "{bytes:02x?} decodes as {iced}");
-    let instr = Instr {
-        ip: state.module.local_addr(0x100),
-        iced,
-        hint: None,
-    };
-    cg.gen_instr(&instr).unwrap();
-    cg.buf.split_once('\n').unwrap().1.trim().to_string()
-}
-
-/// Port I/O in real-mode code: byte forms call dos::in_/out, word forms (`in ax,dx`, `out
-/// dx,ax`, `out 40h,ax`) dos::in16/out16 (each takes and returns the whole word; a byte call
-/// would not compile).
-#[test]
-fn real_mode_port_io_sizes() {
-    let in8 = gen16(&[0xec]); // in al,dx
-    assert!(
-        in8.contains("dos::in_(ctx, ") && !in8.contains("in16"),
-        "{in8}"
-    );
-    let in16 = gen16(&[0xed]); // in ax,dx
-    assert!(in16.contains("dos::in16(ctx, "), "{in16}");
-    assert!(in16.contains("set_ax(input)"), "{in16}");
-    let out8 = gen16(&[0xee]); // out dx,al
-    assert!(
-        out8.starts_with("::dos::out(ctx, ") && out8.contains("get_al()"),
-        "{out8}"
-    );
-    let out16 = gen16(&[0xef]); // out dx,ax
-    assert!(
-        out16.starts_with("::dos::out16(ctx, ") && out16.contains("get_ax()"),
-        "{out16}"
-    );
-    let out16i = gen16(&[0xe7, 0x40]); // out 40h,ax
-    assert_eq!(out16i, "::dos::out16(ctx, 0x40u16, ctx.cpu.regs.get_ax());");
-    let in8i = gen16(&[0xe4, 0x60]); // in al,60h
-    assert!(in8i.contains("dos::in_(ctx, 0x60"), "{in8i}");
-}
-
-/// gen_instr_caught's result for the 32-bit instruction in `bytes` (as gen32).
-fn caught32(bytes: &[u8]) -> Result<(), String> {
-    let state = State {
-        module: Module::Windows(WindowsModule {
-            bits: 32,
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let mut cg = CodeGen::new(&state, false, false, false);
-    let iced =
-        iced_x86::Decoder::with_ip(32, bytes, 0x1000, iced_x86::DecoderOptions::NONE).decode();
-    let instr = Instr {
-        ip: state.module.local_addr(0x1000),
-        iced,
-        hint: None,
-    };
-    let r = cg.gen_instr_caught(&instr);
-    assert_eq!(cg.gaps, r.is_err() as usize);
-    r
-}
-
-#[test]
-fn translation_gaps() {
-    // jmp fword ptr [eax]: a far indirect jump, which the generators don't handle. A gap
-    // naming the instruction and its operand, not a panic that stops the translation.
-    let e = caught32(&[0xff, 0x28]).unwrap_err();
-    assert!(e.contains("jmp") && e.contains("SegPtr32"), "{e}");
-    // 16-bit addressing in 32-bit code (data decoded as code): gen_instr's own error.
-    let e = caught32(&[0x67, 0x8b, 0x00]).unwrap_err();
-    assert!(e.contains("16-bit addressing"), "{e}");
-    // A supported instruction: no gap.
-    caught32(&[0x8b, 0x00]).unwrap();
-}
-
-/// The interrupt flag in real-mode code (issue 497): cli/sti set runtime::dos's IF, which
-/// hardware interrupt delivery reads (Intel SDM CLI/STI); pushf/pushfd push it as bit 9 and
-/// popf/popfd restore it, so `pushf; cli; ...; popf` sections hold off the program's own IRQ
-/// handlers as on the CPU.
-#[test]
-fn real_mode_interrupt_flag() {
-    let cli = gen16(&[0xfa]);
-    assert!(cli.contains("runtime::dos::set_if_at(false, "), "{cli}");
-    let sti = gen16(&[0xfb]);
-    assert!(sti.contains("runtime::dos::set_if(true)"), "{sti}");
-    let pushf = gen16(&[0x9c]);
-    assert!(
-        pushf.contains("push16") && pushf.contains("runtime::dos::if_bit()"),
-        "{pushf}"
-    );
-    let popf = gen16(&[0x9d]);
-    assert!(
-        popf.contains("pop16") && popf.contains("set_if_at(popped_flags & 0x200 != 0"),
-        "{popf}"
-    );
-    let pushfd = gen16(&[0x66, 0x9c]);
-    assert!(pushfd.contains("runtime::dos::if_bit()"), "{pushfd}");
-    let popfd = gen16(&[0x66, 0x9d]);
-    assert!(
-        popfd.contains("set_if_at(popped_flags & 0x200 != 0"),
-        "{popfd}"
     );
 }
 
@@ -546,7 +113,7 @@ fn cold_functions_closure() {
     // 0x1000 (the module entry): call 0x1010; ret. 0x1010, 0x1020, 0x1030: ret. 0x1040: a
     // chunk split from 0x1020. Kept: 0x1030 only.
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed); // as gen32: tests share it
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
     let blocks = blocks32(&[
         (0x1000, &[0xe8, 0x0b, 0x00, 0x00, 0x00, 0xc3]),
         (0x1010, &[0xc3]),
@@ -557,6 +124,7 @@ fn cold_functions_closure() {
     let entries = [0x1000, 0x1010, 0x1020, 0x1030, 0x1040];
     let part = super::func::Partition {
         jump_targets: HashMap::new(),
+        incomplete_jumps: Default::default(),
         funcs: entries
             .iter()
             .map(|&e| super::func::Func {

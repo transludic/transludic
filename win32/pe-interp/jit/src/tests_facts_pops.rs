@@ -492,3 +492,282 @@ fn the_return_address_escapes() {
     .funcs[&F];
     assert_eq!((popped(f), f.returns_placed()), (vec![Proved(4)], false));
 }
+
+/// H518: a join must NEVER place `esp` behind a conditional dynamic stack move:
+/// 1. a `Sum::Moved(None)` callee (`ret`-based `_alloca`/`_chkstk`),
+/// 2. a `Sum::Unknown` callee with a computed exit (`jmp eax`-based `_chkstk` or `mov eax,[esp]; jmp eax`),
+/// 3. an inline `Key::Moved` (`sub esp, eax`), including when followed by an ordinary pointer call
+///    before the join.
+/// Ordinary unknown pointer callees and aligned `and esp, -16` frames must keep their joins.
+#[test]
+fn conditional_stack_movers_are_not_placed_by_join() {
+    // Form 1 callee: `ret`-based `_chkstk` (`Sum::Moved(None)`).
+    let alloca_ret: Body = |a| {
+        a.pop(ecx)?;
+        a.sub(esp, eax)?;
+        a.push(ecx)?;
+        a.ret()
+    };
+    // Form 2a callee: `jmp eax`-based Storm `_chkstk` (`Sum::Unknown` with computed exit).
+    let alloca_jmp: Body = |a| {
+        a.push(ecx)?;
+        a.lea(ecx, dword_ptr(esp + 8))?;
+        a.sub(ecx, eax)?;
+        a.mov(eax, esp)?;
+        a.mov(esp, ecx)?;
+        a.mov(ecx, dword_ptr(eax))?;
+        a.mov(eax, dword_ptr(eax + 4))?;
+        a.jmp(eax)
+    };
+    // Form 2b callee: Storm `150064e7` (`mov eax, [esp]; jmp eax` leaves ret addr on stack).
+    let stays_jmp: Body = |a| {
+        a.add(ecx, 5)?;
+        a.mov(eax, dword_ptr(esp))?;
+        a.jmp(eax)
+    };
+    // Form 2c callee: direct tail-jump wrapper to Form 2a.
+    const H2: u32 = 0x3200;
+    const H3: u32 = 0x3400;
+    const H4: u32 = 0x3600;
+    let wrap_jmp: Body = |a| a.jmp(H2 as u64);
+
+    let f_form1: Body = |a| {
+        let mut j = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, 4)?;
+        a.test(eax, eax)?;
+        a.je(j)?;
+        a.call(H as u64)?;
+        a.mov(eax, esp)?;
+        a.mov(dword_ptr(ebp - 4), eax)?;
+        a.mov(dword_ptr(eax + 12), 5)?;
+        a.set_label(&mut j)?;
+        a.mov(ecx, dword_ptr(ebp - 4))?;
+        a.mov(edx, dword_ptr(ecx + 12))?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    let f_form2a: Body = |a| {
+        let mut j = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, 4)?;
+        a.test(eax, eax)?;
+        a.je(j)?;
+        a.call(H2 as u64)?;
+        a.mov(eax, esp)?;
+        a.mov(dword_ptr(ebp - 4), eax)?;
+        a.mov(dword_ptr(eax + 12), 5)?;
+        a.set_label(&mut j)?;
+        a.mov(ecx, dword_ptr(ebp - 4))?;
+        a.mov(edx, dword_ptr(ecx + 12))?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    let f_form2b: Body = |a| {
+        let mut j = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, 4)?;
+        a.test(eax, eax)?;
+        a.je(j)?;
+        a.call(H3 as u64)?;
+        a.mov(eax, esp)?;
+        a.mov(dword_ptr(ebp - 4), eax)?;
+        a.mov(dword_ptr(eax + 12), 5)?;
+        a.set_label(&mut j)?;
+        a.mov(ecx, dword_ptr(ebp - 4))?;
+        a.mov(edx, dword_ptr(ecx + 12))?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    let f_form2c: Body = |a| {
+        let mut j = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, 4)?;
+        a.test(eax, eax)?;
+        a.je(j)?;
+        a.call(H4 as u64)?;
+        a.mov(eax, esp)?;
+        a.mov(dword_ptr(ebp - 4), eax)?;
+        a.mov(dword_ptr(eax + 12), 5)?;
+        a.set_label(&mut j)?;
+        a.mov(ecx, dword_ptr(ebp - 4))?;
+        a.mov(edx, dword_ptr(ecx + 12))?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    // Form 3: conditional `sub esp, eax` (`Key::Moved`) followed by an ordinary pointer call
+    // before the join; neither the `sub esp, eax` nor the pointer call after it may be placed.
+    let f_form3: Body = |a| {
+        let mut j = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, 4)?;
+        a.test(eax, eax)?;
+        a.je(j)?;
+        a.sub(esp, eax)?;
+        a.call(dword_ptr(DATA))?;
+        a.mov(eax, esp)?;
+        a.mov(dword_ptr(ebp - 4), eax)?;
+        a.mov(dword_ptr(eax + 12), 5)?;
+        a.set_label(&mut j)?;
+        a.mov(ecx, dword_ptr(ebp - 4))?;
+        a.mov(edx, dword_ptr(ecx + 12))?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    // Positive retention: conditional ordinary pointer call MUST keep its join (`Proved(0)`)
+    // and frame hiding.
+    let f_ptr_ok: Body = |a| {
+        let mut j = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.sub(esp, 4)?;
+        a.mov(dword_ptr(ebp - 4), ecx)?;
+        a.test(eax, eax)?;
+        a.je(j)?;
+        a.call(dword_ptr(DATA))?;
+        a.set_label(&mut j)?;
+        a.mov(eax, dword_ptr(ebp - 4))?;
+        a.add(eax, dword_ptr(ebp + 8))?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+    // Positive retention: `and esp, -16` aligned frame with a conditional pointer call inside it
+    // keeps its join (`Proved(0)`) relative to the aligned base without placing it at `entry_esp`.
+    let f_aligned_ok: Body = |a| {
+        let mut j = a.create_label();
+        a.push(ebp)?;
+        a.mov(ebp, esp)?;
+        a.and(esp, -16)?;
+        a.sub(esp, 16)?;
+        a.test(eax, eax)?;
+        a.je(j)?;
+        a.push(ecx)?;
+        a.call(dword_ptr(DATA))?;
+        a.add(esp, 4)?;
+        a.set_label(&mut j)?;
+        a.mov(esp, ebp)?;
+        a.pop(ebp)?;
+        a.ret()
+    };
+
+    const F1: u32 = 0x1000;
+    const F2A: u32 = 0x1200;
+    const F2B: u32 = 0x1400;
+    const F2C: u32 = 0x1600;
+    const F3: u32 = 0x1800;
+    const FPTR: u32 = 0x1a00;
+    const FALIGN: u32 = 0x1c00;
+
+    let regions: Vec<Region> = [
+        (F1, f_form1),
+        (F2A, f_form2a),
+        (F2B, f_form2b),
+        (F2C, f_form2c),
+        (F3, f_form3),
+        (FPTR, f_ptr_ok),
+        (FALIGN, f_aligned_ok),
+        (H, alloca_ret),
+        (H2, alloca_jmp),
+        (H3, stays_jmp),
+        (H4, wrap_jmp),
+    ]
+    .iter()
+    .map(|&(pc, b)| region(pc, b))
+    .collect();
+    let opt = Options {
+        pops: true,
+        ..STRICT
+    };
+    let all = crate::facts::analyze(&regions.iter().collect::<Vec<_>>(), opt, &|_| None);
+    let join_pc = |pc: u32| {
+        let r = regions.iter().find(|r| r.pc == pc).unwrap();
+        // Join block is the last block (both `je J` and fallthrough target it).
+        r.blocks.last().unwrap().pc
+    };
+    assert_eq!(all.funcs[&H].returns, Sum::Moved(None));
+    assert_eq!(all.funcs[&H2].returns, Sum::Unknown);
+    assert_eq!(all.funcs[&H3].returns, Sum::Unknown);
+    assert_eq!(all.funcs[&H4].returns, Sum::Unknown);
+
+    let frames = all.frames(
+        opt,
+        &crate::facts::frame::Around {
+            open: &|_| false,
+            unseen: &|_| false,
+            skip: &|_| false,
+        },
+    );
+
+    for (name, pc, expect_unknown) in [
+        ("Form 1 (Sum::Moved(None))", F1, true),
+        ("Form 2a (Sum::Unknown jmp eax)", F2A, true),
+        ("Form 2b (Sum::Unknown stays jmp)", F2B, true),
+        ("Form 2c (Sum::Unknown tail wrap)", F2C, true),
+        ("Form 3 (Key::Moved + ptr call)", F3, false),
+    ] {
+        let f = &all.funcs[&pc];
+        assert_eq!(
+            (f.returns, f.returns_placed()),
+            (Sum::Own(0), true),
+            "{name}: caller itself still returns normally via mov esp, ebp"
+        );
+        if expect_unknown {
+            assert_eq!(
+                popped(f),
+                [Unknown],
+                "{name}: dynamic-move callee must NOT be proved or guessed by join"
+            );
+        } else {
+            assert!(
+                !matches!(popped(f).as_slice(), [Proved(_)]),
+                "{name}: pointer call behind Key::Moved must NOT be proved by join: {:?}",
+                popped(f)
+            );
+            assert!(
+                f.sites
+                    .iter()
+                    .filter(|s| s.kind == SiteKind::Call)
+                    .all(|s| s.esp.is_none()),
+                "{name}: call behind Key::Moved must NOT have placed entry esp"
+            );
+        }
+        // `esp` at the join block MUST NOT be placed, and arguments must NOT be hidden.
+        let jp = join_pc(pc);
+        assert!(
+            frames.get(&pc).is_none_or(|fr| fr.esp(jp).is_none()),
+            "{name}: join block esp must NOT be placed"
+        );
+        assert!(
+            frames
+                .get(&pc)
+                .is_none_or(|fr| !fr.hides(crate::facts::frame::Touch::Slot(4, 4))),
+            "{name}: caller with dynamic stack store must NOT hide arg slot"
+        );
+    }
+
+    // Positive retention checks: ordinary conditional pointer call keeps its join & frame slots.
+    assert_eq!(popped(&all.funcs[&FPTR]), [Proved(0)]);
+    let fr_ptr = frames
+        .get(&FPTR)
+        .expect("ordinary conditional pointer call must keep its frame");
+    assert!(
+        fr_ptr.esp(join_pc(FPTR)).is_some(),
+        "ordinary conditional pointer call must keep join esp placed"
+    );
+    assert!(
+        fr_ptr.hides_locals() && fr_ptr.hides(crate::facts::frame::Touch::Slot(4, 4)),
+        "ordinary conditional pointer call must keep hidden local and arg slots"
+    );
+    assert_eq!(popped(&all.funcs[&FALIGN]), [Proved(0)]);
+}

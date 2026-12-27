@@ -200,9 +200,17 @@ pub fn CoInitialize(ctx: &mut Context, _pvReserved: u32) -> u32 /* HRESULT */ {
 // Wine: dlls/combase/combase.c CoUninitialize (leave_apartment)
 #[win32_derive::dllexport]
 pub fn CoUninitialize(ctx: &mut Context) {
-    apartments(|a| a.leave(ctx.thread_id));
-    revoke_ended(ctx);
+    let ended = apartments(|a| {
+        a.leave(ctx.thread_id);
+        std::mem::take(&mut a.ended)
+    });
+    revoke(ctx, ended);
 }
+
+/// Run once, when a thread has left its apartment and is about to release what was in it.
+#[cfg(test)]
+pub(crate) static TEST_APARTMENT_LEFT: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
 
 /// The apartments that ended (Apartments::ended) take their registered class objects with
 /// them (issue 1342), outside the apartments' lock: Release calls back into the program.
@@ -210,6 +218,23 @@ pub fn CoUninitialize(ctx: &mut Context) {
 // Wine: dlls/combase/apartment.c apartment_release (apt->filter: IMessageFilter_Release)
 pub(crate) fn revoke_ended(ctx: &mut Context) {
     let ended = apartments(|a| std::mem::take(&mut a.ended));
+    revoke(ctx, ended);
+}
+
+/// revoke_ended for apartments already taken from Apartments::ended. A thread that leaves its
+/// apartment takes them in the same section: its objects are released on this thread before it
+/// goes on, never by another thread that looks at `ended` meanwhile.
+fn revoke(ctx: &mut Context, ended: Vec<u64>) {
+    #[cfg(test)]
+    if !ended.is_empty() {
+        let hook = TEST_APARTMENT_LEFT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
     for apartment in ended {
         crate::ole32_inproc::revoke_apartment(ctx, apartment);
         if let Some(filter) = apartments(|a| a.filters.remove(&apartment)) {
@@ -285,15 +310,16 @@ pub fn register_errorinfo_thread_exit(f: fn(&mut Context)) {
 /// releases any per-thread error info (matching Wine `com_cleanup_tlsdata` teardown order).
 // Wine: dlls/combase/combase.c DllMain DLL_THREAD_DETACH, com_cleanup_tlsdata (apartment_release)
 pub fn thread_exiting(ctx: &mut Context) {
-    apartments(|a| {
+    let ended = apartments(|a| {
         if let Some((_, inits)) = a.threads.get_mut(&ctx.thread_id) {
             *inits = 1;
         }
         a.leave(ctx.thread_id);
         // Wine: com_cleanup_tlsdata frees the thread's tlsdata, ole_inits with it.
         a.ole_inits.remove(&ctx.thread_id);
+        std::mem::take(&mut a.ended)
     });
-    revoke_ended(ctx);
+    revoke(ctx, ended);
     if let Some(f) = ERRORINFO_THREAD_EXIT.get() {
         f(ctx);
     }

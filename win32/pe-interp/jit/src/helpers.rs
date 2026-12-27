@@ -83,6 +83,7 @@ pub const ROWS: &[Row] = &[
     guest("jit_ext"),
     guest("jit_fallback"),
     guest("jit_poll"),
+    guest("tcir_attention"),
     pure("tcir_bcd"),
     guest("tcir_builtin"),
     guest("tcir_call"),
@@ -90,11 +91,15 @@ pub const ROWS: &[Row] = &[
     guest("tcir_call_skipped"),
     pure("tcir_cmpxchg"),
     pure("tcir_cmpxchg8b"),
+    // Coverage instruction-budget tick (TC_COVERAGE=counts); reads no guest CPU state.
+    pure("tcir_cov_tick"),
     guest("tcir_dispatch"),
     // The handler of a divide error is the guest's.
     guest("tcir_divide_error"),
     // An INT and an interrupt served run the program's handlers.
     guest("tcir_dos"),
+    // A TC_HOOK entry hook may run a lifted replacement or call back into guest code.
+    guest("tcir_entry_hook"),
     pure("tcir_f2xm1"),
     // It dispatches a jump out of the function, or interprets on.
     guest("tcir_finish"),
@@ -117,10 +122,20 @@ pub const ROWS: &[Row] = &[
     pure("tcir_port_in"),
     pure("tcir_rcpss"),
     pure("tcir_rdtsc"),
+    // Real-mode DOS helpers (runtime tcir_real.rs).
+    guest("tcir_real_divide_error"),
+    guest("tcir_real_hlt"),
+    pure("tcir_real_in"),
+    guest("tcir_real_int"),
+    pure("tcir_real_out"),
+    guest("tcir_real_serve"),
+    guest("tcir_real_str_io"),
     // The call depth, which is no register.
     pure("tcir_recursion_room"),
     uses("tcir_rep_movs", COPY | FLAGS, COPY),
     uses("tcir_rep_stos", EAX | ECX | EDI | FLAGS, ECX | EDI),
+    guest("tcir_ret_dispatch"),
+    guest("tcir_ret_flags_trap"),
     pure("tcir_rsqrtss"),
     // A suspended thread waits in it (kernel32's hook); it reads no guest CPU state.
     pure("tcir_safepoint"),
@@ -128,6 +143,12 @@ pub const ROWS: &[Row] = &[
     pure("tcir_spin"),
     pure("tcir_stmxcsr"),
     guest("tcir_trap"),
+    pure("tcir_vga_read_1"),
+    pure("tcir_vga_read_2"),
+    pure("tcir_vga_read_4"),
+    pure("tcir_vga_write_1"),
+    pure("tcir_vga_write_2"),
+    pure("tcir_vga_write_4"),
     pure("tcir_x87"),
     pure("tcir_xchg"),
 ];

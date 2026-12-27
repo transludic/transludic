@@ -143,7 +143,9 @@ fn place_image(ctx: &mut Context, data: &'static ModuleData) -> bool {
 static LOADER: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 
 /// Holding the loader lock; dropping it lets go once.
-struct LoaderLock;
+struct LoaderLock {
+    _audit: crate::gil::lock_audit::Guard,
+}
 
 impl LoaderLock {
     /// Take the loader lock (again, on the thread holding it): DllMain runs guest code with the
@@ -170,7 +172,9 @@ impl LoaderLock {
             // Rechecked now and then too (a thread outside the turns doesn't signal).
             || Some(20),
         );
-        LoaderLock
+        LoaderLock {
+            _audit: crate::gil::lock_audit::push_loader("program::LOADER"),
+        }
     }
 }
 
@@ -509,6 +513,9 @@ pub fn run(
 ) {
     host::init();
     runtime::set_tsc_source(|| host::host().time_ns());
+    runtime::set_divide_error_hook(kernel32::seh_divide_error);
+    runtime::set_illegal_instruction_hook(kernel32::seh_illegal_instruction);
+    runtime::set_trap64_hook(kernel32::seh64_trap);
     hooks::install_all();
     crate::trace::init(&host::trace_spec());
     // THESEUS_LIFT=0: lifted replacements of hooked functions off, the translations run (A/B of
@@ -576,15 +583,9 @@ pub fn run(
     for m in &all {
         (m.init)(&mut regs, &mut memory, &mut mappings);
     }
-    // The threading mode is picked once every module has said whether its locked instructions
-    // are atomic (gil::mode refuses parallel for plain ones, issue 2186); one picked earlier
-    // can't have seen them.
-    if crate::gil::parallel() && !runtime::interrupt::plain_lock_modules().is_empty() {
-        log::error!(
-            "THESEUS_THREADS=parallel was picked before the module inits: {:?} have plain lock-prefixed instructions (no TC_ATOMICS)",
-            runtime::interrupt::plain_lock_modules()
-        );
-    }
+    // Record module lock notes once every module's init has run; MODE must not have been
+    // locked in yet (deferred until gil::install).
+    crate::gil::note_translated_modules(all.len());
     // Failure reports and (coverage builds) coverage readout, now that every module registered.
     crate::crash::install();
     // The test bots (THESEUS_BOT): connect, and wait for the first step.
@@ -616,11 +617,20 @@ pub fn run(
         funcs,
     );
     crate::crash::set_context(&ctx);
+    // Register the first thread's per-thread attention word and termination hooks.
+    // SAFETY: `ctx` stays pinned on this stack frame until `run` returns.
+    let _attn = unsafe { runtime::interrupt::register_attention(ctx.thread_id, &ctx.attention) };
+    runtime::interrupt::set_terminate_hook(|ctx| kernel32::is_terminated(ctx.thread_id));
+    runtime::interrupt::set_on_terminated(|_| kernel32::stop_if_terminated());
     crate::stuck::start();
     runtime::interrupt::set_spin_hook(|| {
         crate::trace::note_spin();
         crate::gil::spin();
     });
+    assert!(
+        crate::gil::mode_unselected(),
+        "gil::mode() was selected before gil::install()"
+    );
     crate::gil::install();
     runtime::interrupt::set_max_depth(max_call_depth());
     // The page reports how much of the guest memory the program uses (telemetry).
@@ -632,6 +642,25 @@ pub fn run(
     // modules' code sections, executable allocations, and its configuration (interp.rs;
     // THESEUS_INTERP_HEAP=1 for code generated into heap memory, as StarCraft's Storm does).
     crate::interp::configure();
+    #[cfg(not(target_family = "wasm"))]
+    {
+        #[cfg(target_os = "linux")]
+        let ucdiff_active = crate::ucdiff::active();
+        #[cfg(not(target_os = "linux"))]
+        let ucdiff_active = false;
+        if max_call_depth() < u32::MAX
+            && !ucdiff_active
+            && ctx.funcs.has_ir_bodies()
+            && runtime::interp_api::interp_enabled()
+        {
+            log::info!(
+                "THESEUS_MAX_DEPTH={}: routing native execution through checked interpreter path \
+                 (build with TCIR_CHECKED_DEPTH=1 to run checked compiled code)",
+                max_call_depth()
+            );
+            runtime::interp_api::set_force(vec![], vec![(0, u32::MAX)], None);
+        }
+    }
     // (A module whose image isn't placed yet registers when it is: program::place_image.)
     let placed: Vec<&'static ModuleData> = all
         .iter()
@@ -688,7 +717,24 @@ pub fn run(
             .unwrap()
             .state = InitState::Ready;
     }
-    ctx.call_guest(Cont(Context::enter_func, exe.entry), &[]);
+    let entry = Cont(Context::enter_func, exe.entry);
+    #[cfg(not(target_family = "wasm"))]
+    {
+        if let Err(err) = host::stack::run_on_protected_stack(|| {
+            let _stack_bounds = host::stack::active_stack_bounds()
+                .map(|(lo, hi)| runtime::push_host_stack_bounds(lo, hi));
+            ctx.call_guest(entry, &[]);
+        }) {
+            log::warn!(
+                "protected host stack unavailable ({err}); routing through bounded interpreter"
+            );
+            runtime::interrupt::set_max_depth(runtime::interrupt::max_depth().min(200));
+            runtime::interp_api::set_force(vec![], vec![(0, u32::MAX)], None);
+            ctx.call_guest(entry, &[]);
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    ctx.call_guest(entry, &[]);
 }
 
 /// The program's modules are 64-bit code (tc --emit-builtins puts the call in `register`;

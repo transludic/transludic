@@ -70,11 +70,7 @@ fn primary_and_ddraw(ctx: &mut Context) -> (u32, u32) {
 }
 
 fn held(s: u32) -> bool {
-    state()
-        .surf
-        .borrow()
-        .values()
-        .any(|x| x.borrow().addr == s && x.borrow().held)
+    lock().surfaces.values().any(|x| x.addr == s && x.held)
 }
 
 fn lock_unlock(ctx: &mut Context, s: u32) {

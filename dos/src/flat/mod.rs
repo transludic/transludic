@@ -588,6 +588,11 @@ pub fn run_titled(exe: &'static EXEData, exe_path: &str, title: &str) {
     (exe.init)(&mut regs, &mut memory, &mut mappings);
     // The image as loaded tells code tc missed from code the program writes (interp/origin.rs).
     runtime::interp_api::keep_image(&memory, &mappings);
+    // Register loaded LE image sections as plausible interpreter code ranges so enabling
+    // dynamic DPMI 0501h code ranges keeps untranslated image code executable too (#3136).
+    for m in mappings.vec() {
+        runtime::interp_api::add_code_range(m.addr, m.addr.saturating_add(m.size), true);
+    }
     // Where the program's objects end: the PSP's 0x5c (DOS/4GW) tells Watcom's startup code.
     let top = mappings
         .vec()
@@ -844,7 +849,11 @@ fn call_handler_inner(ctx: &mut Context, handler: u32, hw: bool, ds_es: (u16, u1
     }
     (ctx.cpu.regs.ds, ctx.cpu.regs.es) = ds_es;
     ctx.cpu.fpu.to_plain();
-    ctx.cpu_loop(Cont(Context::enter_func, handler), esp);
+    if hw {
+        ctx.cpu_loop_on_stack(Cont(Context::enter_func, handler), esp, ISR_STACK.1);
+    } else {
+        ctx.cpu_loop(Cont(Context::enter_func, handler), esp);
+    }
     // Software interrupts return their results in the general registers and flags, but the
     // caller's segment registers are its own: `int` doesn't change them (the flat ds/es above
     // are only the handler's), so they come back as they were. Hardware ones change nothing.
@@ -1081,7 +1090,7 @@ pub fn stack_trail(ctx: &Context) -> Vec<u32> {
 }
 
 #[cfg(test)]
-mod svc_tests;
+pub(crate) mod svc_tests;
 
 #[cfg(test)]
 mod tests_exit;

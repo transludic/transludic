@@ -2,7 +2,6 @@
 //! blocks that the IR takes stays one function; one it refuses goes to rustc in chunks, as
 //! without the option.
 
-use super::tcir::Selection;
 use super::{CodeGen, Target, func};
 use crate::{EntryPoint, Gather, IP, Module, State, WindowsModule};
 
@@ -64,13 +63,6 @@ fn large(lasts: &[&[u8]]) -> State {
     discover(&all)
 }
 
-fn all() -> Selection {
-    Selection {
-        all: true,
-        ..Default::default()
-    }
-}
-
 fn entries(part: &func::Partition) -> Vec<u32> {
     part.funcs.iter().map(|f| f.entry).collect()
 }
@@ -88,7 +80,7 @@ fn check_rows(part: &func::Partition) {
 fn a_large_ir_function_stays_whole() {
     let state = large(&[&[]]);
     let cg = CodeGen::new(&state, false, true, false);
-    let part = cg.partition(Some(&all()), NATIVE, false, None);
+    let part = cg.partition(true, NATIVE, None);
     assert!(part.split.is_empty());
     assert_eq!(entries(&part), [START, CALLEE]);
     let f = &part.funcs[0];
@@ -102,21 +94,13 @@ fn a_large_ir_function_stays_whole() {
     assert!(f.blocks.iter().all(|b| ir.contains(b)));
     assert!(super::tcir::chunk_siblings(START, &part).is_none());
 
-    // Chunks: for no target or wasm, with TC_KEEP_FUNCS, with an explicit limit, in Rust mode,
-    // and for a function TC_IR_SKIP names by its entry or by a block inside it.
-    let skip = |pc| Selection {
-        skip: [pc].into(),
-        ..all()
-    };
+    // Chunks: for no target or wasm, with an explicit limit, or with whole IR disabled.
     let max = Some(func::MAX_FUNC_BLOCKS);
     for (k, p) in [
-        cg.partition(Some(&all()), None, false, None),
-        cg.partition(Some(&all()), Some(Target::Wasm), false, None),
-        cg.partition(Some(&all()), NATIVE, true, None),
-        cg.partition(Some(&all()), NATIVE, false, max),
-        cg.partition(None, NATIVE, false, None),
-        cg.partition(Some(&skip(START)), NATIVE, false, None),
-        cg.partition(Some(&skip(START + 300)), NATIVE, false, None),
+        cg.partition(true, None, None),
+        cg.partition(true, Some(Target::Wasm), None),
+        cg.partition(true, NATIVE, max),
+        cg.partition(false, NATIVE, None),
     ]
     .iter()
     .enumerate()
@@ -132,9 +116,9 @@ fn a_large_function_the_ir_refuses_is_split() {
     // The first is refused, the second taken.
     let state = large(&[REFUSED, &[]]);
     let cg = CodeGen::new(&state, false, true, false);
-    let part = cg.partition(Some(&all()), NATIVE, false, None);
+    let part = cg.partition(true, NATIVE, None);
     check_rows(&part);
-    let split = cg.partition(Some(&all()), None, false, None);
+    let split = cg.partition(true, None, None);
     let chunks = |p: &func::Partition, of| {
         let of_it = p
             .funcs
@@ -170,7 +154,7 @@ fn a_refused_compact_switch_stays_whole() {
     let state = discover(&[(START, code), (TABLES, table)]);
     let cg = CodeGen::new(&state, false, true, false);
     for target in [None, NATIVE] {
-        let part = cg.partition(Some(&all()), target, false, None);
+        let part = cg.partition(true, target, None);
         assert!(part.split.is_empty());
         assert_eq!(entries(&part), [START]);
         assert!(part.funcs[0].blocks.len() > 600);
@@ -191,7 +175,7 @@ fn a_wasm_target_reads_shared_words_plainly() {
     let d = std::env::temp_dir().join(format!("tc-ir-target-{}", std::process::id()));
     let text = |target| {
         let mut cg = CodeGen::new(&state, false, true, false);
-        let part = cg.partition(Some(&all()), target, false, None);
+        let part = cg.partition(true, target, None);
         let regions = part.funcs.iter();
         let ir = super::tcir::Ir {
             regions: regions
@@ -215,6 +199,13 @@ fn a_wasm_target_reads_shared_words_plainly() {
     assert_eq!(portable, native);
     let atomic = "load atomic volatile i32, ptr @tcir_max_depth monotonic, align 4";
     let plain = "load volatile i32, ptr @tcir_max_depth, align 4";
+    let atomic_par = "load atomic i8, ptr @tcir_parallel monotonic, align 1";
+    let plain_par = "load volatile i8, ptr @tcir_parallel, align 1";
     assert!(portable.contains(atomic), "{portable}");
-    assert_eq!(portable.replace(atomic, plain), wasm);
+    assert_eq!(
+        portable
+            .replace(atomic, plain)
+            .replace(atomic_par, plain_par),
+        wasm
+    );
 }

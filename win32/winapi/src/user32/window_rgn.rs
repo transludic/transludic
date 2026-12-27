@@ -41,7 +41,7 @@ pub(crate) fn forget(hwnd: u32) {
 }
 
 /// Wine: dlls/win32u/window.c NtUserSetWindowContextHelpId.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetWindowContextHelpId(_ctx: &mut Context, hWnd: HWND, dwContextHelpId: u32) -> bool {
     let hwnd = hWnd.to_raw();
     if hwnd == super::DESKTOP_HWND || !super::wnd::is_window(hwnd) {
@@ -52,7 +52,7 @@ pub fn SetWindowContextHelpId(_ctx: &mut Context, hWnd: HWND, dwContextHelpId: u
 }
 
 /// Wine: dlls/win32u/window.c NtUserGetWindowContextHelpId.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetWindowContextHelpId(_ctx: &mut Context, hWnd: HWND) -> u32 {
     let hwnd = hWnd.to_raw();
     if hwnd == super::DESKTOP_HWND || !super::wnd::is_window(hwnd) {
@@ -65,7 +65,7 @@ pub fn GetWindowContextHelpId(_ctx: &mut Context, hWnd: HWND) -> u32 {
 /// and returns its region complexity (`NULLREGION`/`SIMPLEREGION`/`COMPLEXREGION`). A window
 /// without a region returns ERROR (0) leaving `hRgn` and last error untouched; an invalid
 /// window returns ERROR with ERROR_INVALID_WINDOW_HANDLE.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn GetWindowRgn(_ctx: &mut Context, hWnd: HWND, hRgn: u32) -> i32 {
     if !super::wnd::is_window(hWnd.to_raw()) && hWnd.to_raw() != super::DESKTOP_HWND {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
@@ -85,7 +85,7 @@ pub fn GetWindowRgn(_ctx: &mut Context, hWnd: HWND, hRgn: u32) -> i32 {
 /// Wine: dlls/win32u/window.c NtUserSetWindowRgn: sets or clears a window's region. When
 /// `hRgn` is non-NULL, the system takes ownership of `hRgn` (deleting the GDI handle on
 /// success) and stores a copy of its rectangles. Returns non-zero on success, 0 on failure.
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn SetWindowRgn(ctx: &mut Context, hWnd: HWND, hRgn: u32, bRedraw: bool) -> i32 {
     let hwnd = hWnd.to_raw();
     if !super::wnd::is_window(hwnd) {
@@ -125,7 +125,7 @@ pub fn SetWindowRgn(ctx: &mut Context, hWnd: HWND, hRgn: u32, bRedraw: bool) -> 
 /// NULL) to the window's update region. Fails with ERROR_INVALID_WINDOW_HANDLE when `hWnd` is
 /// NULL or invalid.
 // provenance: wine-port dlls/win32u/dce.c NtUserInvalidateRgn (LGPL-2.1-or-later)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn InvalidateRgn(ctx: &mut Context, hWnd: HWND, hRgn: u32, bErase: bool) -> bool {
     if hWnd.is_null() {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
@@ -139,7 +139,7 @@ pub fn InvalidateRgn(ctx: &mut Context, hWnd: HWND, hRgn: u32, bErase: bool) -> 
 /// NULL) from the window's update region. Fails with ERROR_INVALID_WINDOW_HANDLE when `hWnd`
 /// is NULL or invalid.
 // provenance: wine-port dlls/win32u/dce.c NtUserValidateRgn (LGPL-2.1-or-later)
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn ValidateRgn(ctx: &mut Context, hWnd: HWND, hRgn: u32) -> bool {
     if hWnd.is_null() {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);

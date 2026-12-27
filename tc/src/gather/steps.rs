@@ -20,6 +20,7 @@ impl<'a> Traverse<'a> {
         let Some(steps) = self.steps.filter(|_| Steps::apply_to(self.module)) else {
             return;
         };
+        let dos = self.module.is_flat_dos();
         // The splits asked for: a place that turns out not to start a block (a jump table's
         // start) is asked for once.
         let mut asked = HashSet::new();
@@ -33,7 +34,7 @@ impl<'a> Traverse<'a> {
                 let cuts: Vec<_> = (0..instrs.len().saturating_sub(1))
                     .filter(|&n| {
                         let prev = n.checked_sub(1).map(|p| &instrs[p].iced);
-                        steps.wants(&instrs[n].iced, prev) && carries_on(&instrs[n].iced)
+                        steps.wants(&instrs[n].iced, prev, dos) && carries_on(&instrs[n].iced)
                     })
                     .map(|n| instrs[n + 1].ip)
                     .filter(|&ip| asked.insert((start, ip.to_addr())))

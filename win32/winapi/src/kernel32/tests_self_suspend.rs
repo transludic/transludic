@@ -39,8 +39,10 @@ fn call<R>(ctx: &mut Context, f: impl FnOnce(&mut Context) -> R) -> R {
     r
 }
 
-/// Turn mode (the default), this thread the program's first.
+/// Turn mode, this thread the program's first.
 fn turns_first_thread(ctx: &Context) {
+    // SAFETY: called in its own process before any guest thread starts.
+    unsafe { envvar::set_var("THESEUS_THREADS", "turn") };
     assert!(!crate::gil::parallel());
     init_state(0x40_0000, 0..0);
     crate::crash::set_context(ctx);

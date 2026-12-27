@@ -40,7 +40,7 @@ fn memory_dc_returns_null_for_wgl_extensions() {
             assert!(contexts::make_current(h));
 
             // With no memory DC bound, window/bootstrap path returns the core WGL extension entry.
-            STATE.lock().unwrap_or_else(|e| e.into_inner()).dc = 0;
+            contexts::DC.set(0);
             assert_eq!(wglGetProcAddress(&mut ctx, name_arb), 0x7000_0001);
             assert_eq!(wglGetProcAddress(&mut ctx, name_ext), 0x7000_0002);
 
@@ -49,11 +49,11 @@ fn memory_dc_returns_null_for_wgl_extensions() {
             assert_ne!(mem_dc.to_raw(), 0);
             assert_eq!(pixelformat::dc_window(mem_dc.to_raw()), Some(0));
 
-            STATE.lock().unwrap_or_else(|e| e.into_inner()).dc = mem_dc.to_raw();
+            contexts::DC.set(mem_dc.to_raw());
             assert_eq!(wglGetProcAddress(&mut ctx, name_arb), 0);
             assert_eq!(wglGetProcAddress(&mut ctx, name_ext), 0);
 
-            STATE.lock().unwrap_or_else(|e| e.into_inner()).dc = 0;
+            contexts::DC.set(0);
             contexts::delete(h);
         },
     );

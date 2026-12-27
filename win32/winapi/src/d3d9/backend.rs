@@ -1470,6 +1470,9 @@ impl Backend {
                 if !po.dirty && !pal_changed {
                     continue;
                 }
+                // Note (H63): if `po.locks != 0` (draw interleaved between LockRect and UnlockRect),
+                // we upload the current bytes as Wine does, and `unlock_rect_locked` / `unlock_box_locked`
+                // re-marks `dirty` on unlock when locked for writing so later writes are never lost.
                 po.dirty = false;
                 let rows = po.dirty_rows.take();
                 let rect = po.dirty_rect.take();

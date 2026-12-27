@@ -415,3 +415,51 @@ fn a_module_without_a_data_section_in_its_code_is_as_before() {
     assert!(layout.contains_key(&0x40_3100));
     assert!(warned.is_empty());
 }
+
+/// The words of a table in the code section that its jump is known to stay in make none of its
+/// cases enterable by address (Traverse::taken), nor do the bytes of two of them together. A word
+/// that isn't the table's does, wherever it is and at any alignment: in an instruction, in data.
+///   401000: 83 e0 01                and eax, 1
+///   401003: ff 24 85 0c 10 40 00    jmp [eax*4 + 0x40100c]
+///   40100c: 0x401020, 0x401030
+///   401020: 81 05 01 40 40 00 20 10 40 00    add dword [0x404001], 0x401020, 0x401030 (or 0x403100)
+///   40102a: ret
+///   401030: ret
+///   404005: 0x401030 (or 0)
+#[test]
+fn a_known_table_s_words_open_no_case() {
+    let jump = [0x83, 0xe0, 0x01, 0xff, 0x24, 0x85, 0x0c, 0x10, 0x40, 0x00];
+    let table = [0x20, 0x10, 0x40, 0x00, 0x30, 0x10, 0x40, 0x00];
+    for (operand, word, named) in [
+        (0x40_3100u32, 0u32, &[][..]),
+        (0x40_1030, 0, &[0x40_1030]),
+        (0x40_3100, 0x40_1030, &[0x40_1030]),
+        (0x40_1020, 0x40_1030, &[0x40_1020, 0x40_1030]),
+    ] {
+        let add = [0x81, 0x05, 0x01, 0x40, 0x40, 0x00];
+        let add = [&add[..], &operand.to_le_bytes(), &[0xc3]].concat();
+        let state = program(&[
+            (0x40_1000, &jump),
+            (0x40_100c, &table),
+            (0x40_1020, &add),
+            (0x40_1030, &[0xc3]),
+            (0x40_4005, &word.to_le_bytes()),
+        ]);
+        for scan in [false, true] {
+            let g = Gather {
+                scan_memory: scan,
+                entry_points: vec![EntryPoint::Single(IP::Flat(0x40_1000))],
+                ..Default::default()
+            };
+            let mut t = Traverse::new(&state, &g);
+            t.discover();
+            let cases = [0x40_1020, 0x40_1030];
+            let what = format!("{operand:x}, {word:x}, scan {scan}");
+            assert!(cases.iter().all(|c| t.blocks.contains_key(c)), "{what}");
+            assert!(t.jump_table_of.contains_key(&0x40_1003), "{what}");
+            let mut taken = t.taken();
+            taken.retain(|a| cases.contains(a));
+            assert_eq!(taken, named, "{what}");
+        }
+    }
+}

@@ -86,6 +86,8 @@ impl Hatch {
         } else {
             0
         };
+        #[cfg(test)]
+        super::bitmap::test_in_draw();
         let (width, height) = (i64::from(bmp.width), i64::from(bmp.height));
         let stride = bmp.stride() as usize;
         let Some(pixels) = crate::guest::bytes_mut(memory, bmp.pixels, bmp.pixels_len()) else {

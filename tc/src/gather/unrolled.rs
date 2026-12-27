@@ -12,7 +12,11 @@ impl<'a> Traverse<'a> {
     /// block computed a jump from), returning how many. The unit is the shortest period, 2 to 256
     /// bytes, with which the bytes before `end` repeat at least 4 times; a run of one repeated
     /// byte (padding) isn't a loop.
-    pub fn scan_unrolled_loop(&mut self, end: u32) -> usize {
+    pub fn scan_unrolled_loop(
+        &mut self,
+        end: u32,
+        case_state64: Option<&super::block::EdgeState>,
+    ) -> usize {
         if !self.seen_unrolled.insert(end) {
             return 0;
         }
@@ -40,8 +44,14 @@ impl<'a> Traverse<'a> {
             if count >= 4 && code.contains(&(end - unit * count)) {
                 for i in 0..=count {
                     // Reached by the computed jump only.
-                    self.taken.name(end - unit * i);
-                    self.queue.enqueue(self.module.local_addr(end - unit * i));
+                    let target = end - unit * i;
+                    self.taken.name(target);
+                    if let Some(st) = case_state64 {
+                        self.merge_edge_state64(target, st);
+                    } else {
+                        self.mark_entry_edge(target);
+                    }
+                    self.queue.enqueue(self.module.local_addr(target));
                 }
                 return count as usize + 1;
             }
@@ -74,8 +84,8 @@ mod tests {
         state.mem.write::<u32>(0x1804, 0x1200);
         let gather = Gather::default();
         let mut t = Traverse::new(&mut state, &gather);
-        assert_eq!(t.scan_unrolled_loop(0x1800), 0);
-        assert_eq!(t.scan_unrolled_loop(0x1800), 0);
+        assert_eq!(t.scan_unrolled_loop(0x1800, None), 0);
+        assert_eq!(t.scan_unrolled_loop(0x1800, None), 0);
         assert_eq!(t.scan_jump_table(0x1800, Some(2)), 2);
     }
 }

@@ -4,17 +4,15 @@
 //! a count ends by itself, and only those are shown to (`isnt_shown_to_end`).
 
 use super::CodeGen;
-use super::tests_x87p::state;
+use super::tests::state;
 use crate::ir::{self, Op};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 /// The loop at 0x1001 (after `mov ebp,esp`, so that ebp holds the frame, and a `nop`), then `ret`s:
-/// whether func::barrier_heads, func::spin_heads, Rust mode's text and the lowered region each
-/// have the head. (A one-block loop that writes no register it addresses with has its hand-over
-/// from frame::is_spin_wait, not spin_heads.)
-fn found(blocks: &[&[u8]]) -> [bool; 4] {
+/// whether func::barrier_heads, func::spin_heads, and the lowered region each have the head.
+fn found(blocks: &[&[u8]]) -> [bool; 3] {
     let (tc, ir) = judged(None, &[0x1001], blocks);
-    [tc[0], tc[1], tc[2], ir.expect("lowered")]
+    [tc[0], tc[1], ir.expect("lowered")]
 }
 
 /// The same of every loop head in `heads`, in a module of its own; the region's part is None if
@@ -23,8 +21,8 @@ fn judged(
     module: Option<crate::Module>,
     heads: &[u32],
     blocks: &[&[u8]],
-) -> ([bool; 3], Option<bool>) {
-    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed); // as gen32: tests share it
+) -> ([bool; 2], Option<bool>) {
+    super::SSE32.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut at = 0x1001;
     let mut code: Vec<(u32, &[u8])> = vec![(0xffe, &[0x8b, 0xec, 0x90])];
     for b in blocks {
@@ -46,9 +44,6 @@ fn judged(
     assert!(barred.is_subset(&heads), "{barred:x?}");
     let spins = super::func::spin_heads(&state.module, f, &part, &state.blocks);
     super::LOOP_BARRIER_TEST.set(Some(true));
-    let mut cg = CodeGen::new(&state, false, true, false);
-    cg.gen_function(f, &part, &state.blocks, &HashMap::new());
-    let text = cg.buf.contains("runtime::loop_barrier();");
     let r = CodeGen::new(&state, false, true, false).try_ir(f, &part, &state.blocks);
     super::LOOP_BARRIER_TEST.set(None);
     let ir = match r {
@@ -61,27 +56,27 @@ fn judged(
         Err(e) => panic!("not lowered: {e:?}"),
     };
     let spin = heads.iter().all(|h| spins.contains_key(h));
-    ([barred == heads, spin, text], ir)
+    ([barred == heads, spin], ir)
 }
 
 fn is_a_wait(what: &str, blocks: &[&[u8]]) {
-    assert_eq!(found(blocks), [true; 4], "{what}");
+    assert_eq!(found(blocks), [true; 3], "{what}");
 }
 
 fn is_no_wait(what: &str, blocks: &[&[u8]]) {
-    assert_eq!(found(blocks), [false; 4], "{what}");
+    assert_eq!(found(blocks), [false; 3], "{what}");
 }
 
 /// Loops that end by themselves if no other thread writes, which waits.rs doesn't show.
 fn isnt_shown_to_end(what: &str, blocks: &[&[u8]]) {
-    assert_eq!(found(blocks), [true; 4], "{what}");
+    assert_eq!(found(blocks), [true; 3], "{what}");
 }
 
 /// The same, where the loops at both heads are none that waits.rs shows to end.
 fn neither_is_shown_to_end(what: &str, heads: [u32; 2], blocks: &[&[u8]]) {
     assert_eq!(
         judged(None, &heads, blocks),
-        ([true; 3], Some(true)),
+        ([true; 2], Some(true)),
         "{what}"
     );
 }
@@ -659,32 +654,31 @@ fn an_address_with_a_register_isnt_fixed() {
             ..Default::default()
         });
         let (tc, ir) = judged(Some(module), &[0x1001], &[&[NOPS, code].concat()]);
-        [tc[0], tc[1], tc[2], ir.expect("lowered")]
+        [tc[0], tc[1], ir.expect("lowered")]
     };
     // h: nops; cmp dword ptr [esi+0x402000],0; je h
     let base = [0x83, 0xbe, 0x00, 0x20, 0x40, 0x00, 0x00, 0x74, 0xef];
-    assert_eq!(found(&base), [true; 4], "a base");
+    assert_eq!(found(&base), [true; 3], "a base");
     // h: nops; cmp dword ptr [esi*4+0x402000],0; je h
     let index = [0x83, 0x3c, 0xb5, 0x00, 0x20, 0x40, 0x00, 0x00, 0x74, 0xee];
-    assert_eq!(found(&index), [true; 4], "an index");
+    assert_eq!(found(&index), [true; 3], "an index");
     // h: nops; cmp dword ptr [0x402000],0; je h: no thread can end it.
     let none = [0x83, 0x3d, 0x00, 0x20, 0x40, 0x00, 0x00, 0x74, 0xef];
-    assert_eq!(found(&none), [false; 4], "neither");
+    assert_eq!(found(&none), [false; 3], "neither");
 }
 
-/// The other locked instructions that leave memory as it is while another thread holds it. (With
-/// `lock` in front, bts and btr aren't lowered yet: tc translates those as Rust.)
+/// The other locked instructions that leave memory as it is while another thread holds it.
 #[test]
 fn any_locked_instruction_may_ask_for_a_lock() {
     // h: nops; lock bts dword ptr [esi],0; jb h
     let code: [&[u8]; 2] = [NOPS, &[0xf0, 0x0f, 0xba, 0x2e, 0x00, 0x72, 0xf1]];
     let judge = |code: &[u8]| judged(None, &[0x1001], &[code]);
     let (tc, ir) = judge(&code.concat());
-    assert_eq!((tc, ir.unwrap_or(true)), ([true; 3], true), "lock bts");
+    assert_eq!((tc, ir.unwrap_or(true)), ([true; 2], true), "lock bts");
     // h: nops; lock btr dword ptr [esi],0; jae h
     let code: [&[u8]; 2] = [NOPS, &[0xf0, 0x0f, 0xba, 0x36, 0x00, 0x73, 0xf1]];
     let (tc, ir) = judge(&code.concat());
-    assert_eq!((tc, ir.unwrap_or(true)), ([true; 3], true), "lock btr");
+    assert_eq!((tc, ir.unwrap_or(true)), ([true; 2], true), "lock btr");
     // h: nops; xor eax,eax; xor edx,edx; lock cmpxchg8b [esi]; jne h
     let code: [&[u8]; 2] = [
         NOPS,

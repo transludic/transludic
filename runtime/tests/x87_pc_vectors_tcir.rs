@@ -1,5 +1,5 @@
 //! Match the FP64 hardware vectors, including when PC selects 24 bits.
-#![cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+#![cfg(not(feature = "null_page_check"))]
 
 use std::collections::HashMap;
 

@@ -70,7 +70,7 @@ pub const STR_ADDR16: u32 = 8;
 pub const STR_DWORD: u32 = 16;
 pub const STR_SEG: u32 = 8;
 
-#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
+#[cfg(not(feature = "null_page_check"))]
 mod entry {
     use super::*;
     use crate::{Context, Flags, Rep, dos, interrupt};
@@ -82,6 +82,24 @@ mod entry {
     #[unsafe(no_mangle)]
     pub unsafe extern "C-unwind" fn tcir_dos(st: *mut u8, id: u32, a: u32, b: u32) -> u32 {
         let ctx = unsafe { crate::tcir::ctx_of(st) };
+        // `tcir_dos` has no `catch_callback_jump` catcher (and `deliver_pending` / hardware
+        // interrupt handlers cannot be unwound through), so suspend any outer
+        // `callback_unwind_depth` across the DOS call.
+        #[cfg(not(target_family = "wasm"))]
+        struct SuspendCallbackUnwind(*mut u32, u32);
+        #[cfg(not(target_family = "wasm"))]
+        impl Drop for SuspendCallbackUnwind {
+            #[inline(always)]
+            fn drop(&mut self) {
+                unsafe { *self.0 = self.1 };
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
+        let _suspend = {
+            let prev = ctx.callback_unwind_depth;
+            ctx.callback_unwind_depth = 0;
+            SuspendCallbackUnwind(&raw mut ctx.callback_unwind_depth, prev)
+        };
         match id {
             INT => dos::int(ctx, a as u8, b),
             SERVE => interrupt::serve(ctx),
@@ -170,6 +188,70 @@ mod entry {
             ctx.cpu.regs.edi = next;
         }
     }
+
+    /// Cold-path VGA planar (Mode X) 1-, 2-, and 4-byte reads and writes for flat-DOS IR
+    /// modules translated with `--vga-planar` (issue #2852). Dispatches byte-by-byte through
+    /// `vga_planar::{read_bytes, write_bytes}`, matching `Memory::{read, write}`.
+    ///
+    /// # Safety
+    /// `st` is the CPU pointer the calling compiled function was given (`tcir::ctx_of`).
+    #[cold]
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C-unwind" fn tcir_vga_read_1(st: *mut u8, addr: u32) -> u32 {
+        let ctx = unsafe { crate::tcir::ctx_of(st) };
+        let [b] = crate::vga_planar::read_bytes::<1>(addr, 1, ctx.memory.bytes);
+        b as u32
+    }
+
+    /// # Safety
+    /// As for `tcir_vga_read_1`.
+    #[cold]
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C-unwind" fn tcir_vga_read_2(st: *mut u8, addr: u32) -> u32 {
+        let ctx = unsafe { crate::tcir::ctx_of(st) };
+        let b = crate::vga_planar::read_bytes::<2>(addr, 2, ctx.memory.bytes);
+        u16::from_le_bytes(b) as u32
+    }
+
+    /// # Safety
+    /// As for `tcir_vga_read_1`.
+    #[cold]
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C-unwind" fn tcir_vga_read_4(st: *mut u8, addr: u32) -> u32 {
+        let ctx = unsafe { crate::tcir::ctx_of(st) };
+        let b = crate::vga_planar::read_bytes::<4>(addr, 4, ctx.memory.bytes);
+        u32::from_le_bytes(b)
+    }
+
+    /// # Safety
+    /// As for `tcir_vga_read_1`.
+    #[cold]
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C-unwind" fn tcir_vga_write_1(st: *mut u8, addr: u32, val: u32) {
+        let ctx = unsafe { crate::tcir::ctx_of(st) };
+        crate::vga_planar::write_bytes(addr, &[val as u8], ctx.memory.bytes);
+    }
+
+    /// # Safety
+    /// As for `tcir_vga_read_1`.
+    #[cold]
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C-unwind" fn tcir_vga_write_2(st: *mut u8, addr: u32, val: u32) {
+        let ctx = unsafe { crate::tcir::ctx_of(st) };
+        crate::vga_planar::write_bytes(addr, &(val as u16).to_le_bytes(), ctx.memory.bytes);
+    }
+
+    /// # Safety
+    /// As for `tcir_vga_read_1`.
+    #[cold]
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C-unwind" fn tcir_vga_write_4(st: *mut u8, addr: u32, val: u32) {
+        let ctx = unsafe { crate::tcir::ctx_of(st) };
+        crate::vga_planar::write_bytes(addr, &val.to_le_bytes(), ctx.memory.bytes);
+    }
 }
-#[cfg(not(any(feature = "guest-fold", feature = "null_page_check")))]
-pub use entry::tcir_dos;
+#[cfg(not(feature = "null_page_check"))]
+pub use entry::{
+    tcir_dos, tcir_vga_read_1, tcir_vga_read_2, tcir_vga_read_4, tcir_vga_write_1,
+    tcir_vga_write_2, tcir_vga_write_4,
+};

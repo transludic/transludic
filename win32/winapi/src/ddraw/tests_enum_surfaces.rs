@@ -175,8 +175,7 @@ fn can_be_created_primary_beside_a_live_one() {
             assert_eq!(IDirectDraw::SetCooperativeLevel(ctx, dd, 0, 8), DD::OK);
             desc(ctx, 0x1, 0, 0, 0x200); // DDSD_CAPS, PRIMARYSURFACE
             assert_eq!(IDirectDraw::CreateSurface(ctx, dd, DESC, OUT, 0), DD::OK);
-            let window = crate::user32::state().window.borrow().clone().unwrap();
-            assert!(window.borrow().ddraw_primary);
+            assert!(crate::user32::lock().window.as_ref().unwrap().ddraw_primary);
             count(&seen);
             desc(ctx, 0x7, 640, 480, 0x200);
             assert_eq!(
@@ -189,7 +188,7 @@ fn can_be_created_primary_beside_a_live_one() {
                 "Wine: one callback for the trial primary"
             );
             assert!(
-                window.borrow().ddraw_primary,
+                crate::user32::lock().window.as_ref().unwrap().ddraw_primary,
                 "the live primary keeps the window"
             );
         },

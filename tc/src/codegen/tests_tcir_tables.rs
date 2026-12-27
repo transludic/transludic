@@ -1,13 +1,10 @@
-//! tc's code for a function whose code ends at a jump table (gather/tables.rs; deusex-web
+//! tc IR code for a function whose code ends at a jump table (gather/tables.rs; deusex-web
 //! issue 2968): its last block falls through, or its call returns, to an address that has no
-//! block: the table's, or that of the padding before it. Rust mode leaves through
-//! `ctx.dispatch`, the IR with an exit of kind EXIT_NEXT, so both hand the address to the
-//! runtime's dispatch (the interpreter, there being no function): what would run if the
-//! program ever got there. The function is lowered.
+//! block: the table's, or that of the padding before it. The IR leaves with an exit of kind
+//! EXIT_NEXT so the runtime dispatches the address.
 
 use super::CodeGen;
 use crate::{EntryPoint, Gather, IP, Module, State, WindowsModule, ir};
-use std::collections::HashMap;
 
 /// The switch of gather/tests_tables.rs and, at 0x1018, eight bytes of code that end at its
 /// table (0x1020: the case addresses 100c, 100f, 1011, 1013), discovered as tc does:
@@ -57,13 +54,11 @@ fn discovered(tail: &[u8; 8], candidates: &[u32]) -> State {
     state
 }
 
-/// The function at 0x1018 in both modes: its blocks (every block from 0x1018 to the table's
-/// end, none of which starts another function), its Rust text and its IR. Every function of
-/// the module is lowered.
-fn tail_function(tail: &[u8; 8], candidates: &[u32]) -> (Vec<u32>, String, ir::Region) {
+/// The function at 0x1018: its blocks (every block from 0x1018 to the table's end, none of
+/// which starts another function) and its IR. Every function of the module is lowered.
+fn tail_function(tail: &[u8; 8], candidates: &[u32]) -> (Vec<u32>, ir::Region) {
     let state = discovered(tail, candidates);
     let part = super::func::partition(&state.blocks, &state.jump_targets, 0x1000, &state.entries);
-    // The blocks from 0x1018 to the table's end, all the one function's.
     let mut blocks: Vec<u32> = state.blocks.keys().copied().collect();
     blocks.retain(|a| (0x1018..0x1030).contains(a));
     blocks.sort();
@@ -81,14 +76,12 @@ fn tail_function(tail: &[u8; 8], candidates: &[u32]) -> (Vec<u32>, String, ir::R
     let cg = CodeGen::new(&state, false, false, false);
     for g in &part.funcs {
         if let Err(e) = cg.try_ir(g, &part, &state.blocks) {
-            panic!("function {:#x} stays Rust: {e:?}", g.entry);
+            panic!("function {:#x} refused: {e:?}", g.entry);
         }
     }
     let region = cg.try_ir(f, &part, &state.blocks).unwrap();
-    let mut cg = CodeGen::new(&state, false, true, false);
-    cg.gen_function(f, &part, &state.blocks, &HashMap::new());
     assert_eq!(f.blocks.iter().copied().collect::<Vec<u32>>(), blocks);
-    (blocks, cg.buf, region)
+    (blocks, region)
 }
 
 /// The exits of `r` that leave for the interpreter at a constant address: (kind, address).
@@ -123,11 +116,8 @@ fn calls_of(r: &ir::Region) -> Vec<(u32, Option<u32>, u32)> {
 #[test]
 fn padding_before_a_table_is_no_function() {
     for candidates in [&[0x1018][..], &[0x1018, 0x101f]] {
-        let (blocks, rust, region) =
-            tail_function(&[0x6a, 0x01, 0xe8, 0x21, 0, 0, 0, 0x90], candidates);
+        let (blocks, region) = tail_function(&[0x6a, 0x01, 0xe8, 0x21, 0, 0, 0, 0x90], candidates);
         assert_eq!(blocks, [0x1018]);
-        assert!(rust.contains("if ret != 0x101f"), "{rust}");
-        assert!(rust.contains("return ctx.dispatch(0x101f);"), "{rust}");
         assert_eq!(calls_of(&region), [(0x101f, None, ir::EXIT_NEXT)]);
     }
 }
@@ -136,10 +126,8 @@ fn padding_before_a_table_is_no_function() {
 /// table's.
 #[test]
 fn call_before_a_table_returns_through_dispatch() {
-    let (blocks, rust, region) = tail_function(&[0x6a, 0x01, 0x90, 0xe8, 0x20, 0, 0, 0], &[0x1018]);
+    let (blocks, region) = tail_function(&[0x6a, 0x01, 0x90, 0xe8, 0x20, 0, 0, 0], &[0x1018]);
     assert_eq!(blocks, [0x1018]);
-    assert!(rust.contains("if ret != 0x1020"), "{rust}");
-    assert!(rust.contains("return ctx.dispatch(0x1020);"), "{rust}");
     assert_eq!(calls_of(&region), [(0x1020, None, ir::EXIT_NEXT)]);
 }
 
@@ -147,8 +135,7 @@ fn call_before_a_table_returns_through_dispatch() {
 /// second block, and falls into the table's address through dispatch.
 #[test]
 fn code_before_a_table_leaves_through_dispatch() {
-    let (blocks, rust, region) = tail_function(&[0x6a, 0x01, 0xe8, 0x21, 0, 0, 0, 0x40], &[0x1018]);
+    let (blocks, region) = tail_function(&[0x6a, 0x01, 0xe8, 0x21, 0, 0, 0, 0x40], &[0x1018]);
     assert_eq!(blocks, [0x1018, 0x101f]);
-    assert!(rust.contains("return ctx.dispatch(0x1020);"), "{rust}");
     assert!(exits_to(&region).contains(&(ir::EXIT_NEXT, 0x1020)));
 }
