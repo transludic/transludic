@@ -44,3 +44,58 @@ fn body() {
     }
     assert!(wrong.is_empty(), "blocks with old data: {wrong:?}");
 }
+
+/// HEAP_ZERO_MEMORY at the sizes around the limit, from HeapAlloc (with and without room for user
+/// info) and from a HeapReAlloc that moves; and a block half over old bytes, half over new memory.
+#[test]
+fn asked_for_zeros_come_at_every_size() {
+    in_own_process(
+        concat!(module_path!(), "::asked_for_zeros_come_at_every_size"),
+        sizes,
+    );
+}
+
+fn sizes() {
+    let mut ctx = context_of(0x1000000);
+    kernel32::init_state(0, 0..0);
+    kernel32::lock().process_heap = crate::heap::Heap::new(HEAP, 0xe00000);
+    let ctx = &mut ctx;
+    let zero = HEAP_FLAGS::ZERO_MEMORY;
+    let user_info = HEAP_FLAGS::from_bits_retain(zero.bits() | 0x200);
+    let mut wrong = Vec::new();
+    let dirty = |ctx: &mut Context, bytes: u32| {
+        let p = HeapAlloc(ctx, HEAP, HEAP_FLAGS::empty(), bytes);
+        assert_ne!(p, 0);
+        ctx.memory[p..][..bytes as usize].fill(0xaa);
+        assert!(HeapFree(ctx, HEAP, 0, Ptr::new(p)));
+    };
+    for bytes in [
+        0x7efe8u32, 0x7eff0, 0x7eff4, 0x7eff5, 0x7eff8, 0x7effb, 0x7effc, 0x7effd, 0x7f000, 0x80000,
+    ] {
+        for (how, flags) in [("zero", zero), ("zero, user info", user_info)] {
+            dirty(ctx, 0x100000);
+            let p = HeapAlloc(ctx, HEAP, flags, bytes);
+            assert_ne!(p, 0);
+            if ctx.memory[p..][..bytes as usize].iter().any(|&b| b != 0) {
+                wrong.push(format!("HeapAlloc {how} {bytes:#x}"));
+            }
+            assert!(HeapFree(ctx, HEAP, 0, Ptr::new(p)));
+        }
+        dirty(ctx, 0x100000);
+        let p = HeapAlloc(ctx, HEAP, HEAP_FLAGS::empty(), 0x1000);
+        ctx.memory[p..][..0x1000].fill(0xbb);
+        let p = HeapReAlloc(ctx, HEAP, zero, Ptr::new(p), bytes);
+        assert_ne!(p, 0);
+        let block = &ctx.memory[p..][..bytes as usize];
+        if block[..0x1000].iter().any(|&b| b != 0xbb) || block[0x1000..].iter().any(|&b| b != 0) {
+            wrong.push(format!("HeapReAlloc {bytes:#x}"));
+        }
+        assert!(HeapFree(ctx, HEAP, 0, Ptr::new(p)));
+    }
+    // Its first 1 MB held a block, the rest never did.
+    let p = HeapAlloc(ctx, HEAP, HEAP_FLAGS::empty(), 0x200000);
+    if ctx.memory[p..][..0x200000].iter().any(|&b| b != 0) {
+        wrong.push("a block over old and new memory".into());
+    }
+    assert!(wrong.is_empty(), "old bytes: {wrong:?}");
+}

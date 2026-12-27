@@ -130,16 +130,13 @@ fn pool_take(size: u32, mem: &mut Memory) -> Option<u32> {
     Some(addr)
 }
 
-/// Map `size` bytes of heap memory, zero like VirtualAlloc's: what was mapped before (a range
-/// released and handed out again) is cleared, the rest has never been touched (issue 3502).
-fn map_zeroed(mappings: &mut runtime::Mappings, mem: &mut Memory, desc: String, size: u32) -> u32 {
-    let clean_from = mappings.never_mapped_from();
+/// Map `size` bytes of heap memory: their address, and up to where they may hold what was there
+/// before (0: nowhere). That is the end of the highest mapping made so far: a released range lies
+/// below it, but memory never used can too.
+fn map_segment(mappings: &mut runtime::Mappings, desc: String, size: u32) -> (u32, u32) {
+    let used_to = mappings.never_mapped_from();
     let addr = mappings.alloc_heap(desc, size);
-    let used = clean_from.saturating_sub(addr).min(size);
-    if used > 0 && !crate::guest::fill(mem, addr, used as usize, 0) {
-        log::error!("heap: range {addr:#x}+{used:#x} isn't guest memory");
-    }
-    addr
+    (addr, if used_to > addr { used_to } else { 0 })
 }
 
 /// Give `range` back to POOL, merging it with its neighbours.
@@ -204,8 +201,10 @@ impl Core {
     /// at least `grow` bytes.
     pub fn create(desc: &str, size: u32, grow: u32) -> Self {
         let size = runtime::round_to_page(size.max(0x1000));
-        let addr = crate::kernel32::mappings().alloc_heap(desc.into(), size);
-        Core::at(desc, addr, size, grow)
+        let (addr, used_to) = map_segment(&mut crate::kernel32::mappings(), desc.into(), size);
+        let heap = Core::at(desc, addr, size, grow);
+        heap.freelist.borrow_mut().last_segment_used_to(used_to);
+        heap
     }
 
     /// A heap named `desc` over the `size` bytes already mapped at `addr` (HeapCreate's 64 KiB
@@ -349,11 +348,12 @@ impl Core {
     fn grow_segment(&self, mem: &mut Memory, size: u32) -> Option<u32> {
         // A segment holding the block with its header and alignment, whatever the free list's
         // leftovers: blocks don't span segments unless they happen to be adjacent.
-        let need = size.checked_add(4 + 2 * ALIGN)?;
+        let align = if comes_zeroed(size) { LARGE_ALIGN } else { 0 };
+        let need = size.checked_add(4 + 2 * ALIGN + 2 * align)?;
         let grow = self.next_grow.as_ref().map_or(self.grow, |g| g.get());
         let mut seg = runtime::round_to_page(need.max(grow));
-        let addr = if let Some(addr) = pool_take(seg, mem) {
-            addr
+        let (addr, used_to) = if let Some(addr) = pool_take(seg, mem) {
+            (addr, 0)
         } else {
             let mut mappings = crate::kernel32::mappings();
             // Wine's schedule halves the next size while it is over 4 MB and past the block's.
@@ -374,7 +374,7 @@ impl Core {
                     }
                 }
             }
-            map_zeroed(&mut mappings, mem, self.desc.clone(), seg)
+            map_segment(&mut mappings, self.desc.clone(), seg)
         };
         if let Some(g) = &self.next_grow {
             g.set(g.get().saturating_mul(2).min(WINE_MAX_GROW));
@@ -398,7 +398,8 @@ impl Core {
             .push(addr..addr.wrapping_add(seg));
         let mut freelist = self.freelist.borrow_mut();
         freelist.add_segment(mem, addr, seg);
-        // (Only the new segment has room for the block, and that is still zero.)
+        freelist.last_segment_used_to(used_to);
+        // (The list was searched before: the block comes from the new segment.)
         freelist
             .alloc_fast(mem, size)
             .or_else(|| freelist.alloc_slow(mem, size, true).0)
@@ -427,7 +428,12 @@ impl Core {
                     return None;
                 }
                 let desc = format!("{} big block", self.desc);
-                let addr = map_zeroed(&mut mappings, mem, desc, range_size);
+                let (addr, used_to) = map_segment(&mut mappings, desc, range_size);
+                let used = used_to.saturating_sub(addr).min(range_size);
+                if used > 0 && !crate::guest::fill(mem, addr, used as usize, 0) {
+                    log::error!("heap: range {addr:#x}+{range_size:#x} isn't guest memory");
+                    return None;
+                }
                 log::info!(
                     "heap {:#x} ({}): a {} KB block mapped at {addr:#x} (pool: {} KB free)",
                     self.addr,
@@ -1021,6 +1027,8 @@ struct SegStarts {
     first: u32,
     end: u32,
     bits: Vec<u64>,
+    /// Below this address the segment may have come with old bytes in it (0: it was zero).
+    used_to: u32,
 }
 
 impl SegStarts {
@@ -1032,6 +1040,7 @@ impl SegStarts {
             first: start,
             end,
             bits: vec![0u64; words],
+            used_to: 0,
         }
     }
 
@@ -1295,7 +1304,14 @@ impl FreeList {
         Some(self.finish_alloc(mem, requested, size, addr))
     }
 
-    /// `fresh`: the block comes from the segment just added, which is zero wherever it lies.
+    /// The segment added last was mapped where memory below `used_to` may hold old bytes.
+    fn last_segment_used_to(&mut self, used_to: u32) {
+        if let Some(seg) = self.segs.last_mut() {
+            seg.used_to = used_to;
+        }
+    }
+
+    /// `fresh`: the block comes from the segment just added, where no block was yet.
     #[cold]
     #[inline(never)]
     fn alloc_slow(&mut self, mem: &mut Memory, requested: u32, fresh: bool) -> (Option<u32>, bool) {
@@ -1305,16 +1321,23 @@ impl FreeList {
         let top = self.top;
         let (addr, drained) = self.take_node(mem, size);
         if size >= LARGE_BLOCK
-            && !fresh
             && let Some(addr) = addr
         {
-            // Segments are mapped zeroed, and nothing above the highest block so far was handed
-            // out: only what lies below it can hold a freed block's bytes. Clearing it costs less
-            // than giving the pages back to the system: a program that then writes to the block
-            // takes a page fault for each (at 8 MB 0.5 ms of CPU against 3.3 ms, issue 3502).
-            let used = addr.wrapping_add(size).min(top).saturating_sub(addr);
-            if used > 0 && !crate::guest::fill(mem, addr, used as usize, 0) {
+            // Old bytes lie below the end of the highest block so far, and where the segment was
+            // mapped over memory used before. Only large blocks have to be zero, so it is cleared
+            // here, not when a segment is mapped. Clearing costs less than giving the pages back
+            // to the system: a program that then writes to the block takes a page fault for each
+            // (at 8 MB 0.5 ms of CPU against 3.3 ms, issue 3502).
+            let used_to = self
+                .segs
+                .iter()
+                .find(|s| (s.first..s.end).contains(&addr))
+                .map_or(u32::MAX, |s| s.used_to);
+            let dirty_to = if fresh { used_to } else { used_to.max(top) };
+            let dirty = addr.wrapping_add(size).min(dirty_to).saturating_sub(addr);
+            if dirty > 0 && !crate::guest::fill(mem, addr, dirty as usize, 0) {
                 log::error!("heap: block {addr:#x}+{size:#x} isn't guest memory");
+                return (None, drained);
             }
         }
         let addr = addr.map(|a| self.finish_alloc(mem, requested, size, a));

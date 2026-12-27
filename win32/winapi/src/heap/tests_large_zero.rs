@@ -44,3 +44,37 @@ fn body() {
     }
     assert!(wrong.is_empty(), "blocks with old data: {wrong:?}");
 }
+
+/// Growing the heap for a small block clears nothing, wherever the segment lies: only a large block
+/// has to be zero, and it is, from the same segment.
+#[test]
+fn a_segment_for_small_blocks_is_cleared_only_where_a_large_one_goes() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::a_segment_for_small_blocks_is_cleared_only_where_a_large_one_goes"
+        ),
+        || {
+            let mut mem = Memory::leak_new(LIMIT);
+            mem.null_page = false;
+            let mut m = runtime::Mappings::default();
+            m.set_limit(LIMIT);
+            *crate::kernel32::mappings() = m;
+            crate::kernel32::mappings().alloc("low".into(), 0x1000);
+            let old = crate::kernel32::mappings().alloc("old".into(), 0x80_0000);
+            mem[old..][..0x80_0000].fill(0xaa);
+            assert!(crate::kernel32::mappings().remove(old, "old"));
+
+            let heap = Core::create("test", 0x1000, 0x40_0000);
+            heap.alloc(&mut mem, 0xf00);
+            let small = heap.alloc(&mut mem, 0x800);
+            let rest = small + 0x1000..old + 0x40_0000;
+            assert!(mem[rest.start..rest.end].iter().all(|&b| b == 0xaa));
+            let large = heap.alloc(&mut mem, 0x8_0000);
+            assert!(rest.contains(&large) && rest.contains(&(large + 0x8_0000)));
+            assert!(mem[large..][..0x8_0000].iter().all(|&b| b == 0));
+            let after = large + 0x8_0000 + 0x10..rest.end;
+            assert!(mem[after.start..after.end].iter().all(|&b| b == 0xaa));
+        },
+    );
+}
