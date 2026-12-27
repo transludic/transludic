@@ -42,7 +42,13 @@ fn ok_or_error<T>(r: std::io::Result<T>, what: &str, name: &str) -> bool {
     match r {
         Ok(_) => true,
         Err(err) => {
-            log::warn!("{what}({name:?}): {err}");
+            // (A refusal has said why itself.)
+            if !err
+                .get_ref()
+                .is_some_and(|e| e.is::<super::share::Refused>())
+            {
+                log::warn!("{what}({name:?}): {err}");
+            }
             set_last_error(io_error_code(&err));
             false
         }
@@ -189,16 +195,27 @@ pub(super) fn unlink_resolved(
 /// remove and _unlink delete through it (Wine: dlls/msvcrt/file.c _wunlink calls DeleteFileW).
 /// `name` is a guest path; the answer is the host path the program saw deleted.
 pub(crate) fn delete_file(name: &str) -> std::io::Result<std::path::PathBuf> {
+    use super::share::refuse;
+    // No name is no path (kernel32 tests file.c 1880-1890, 1965-1969).
+    if name.is_empty() {
+        return Err(refuse(name, 3, "DeleteFile without a name"));
+    }
     let site = super::file::resolve_site(name);
-    // Windows refuses to delete a file an open handle doesn't share FILE_SHARE_DELETE with
-    // (ERROR_SHARING_VIOLATION); the host deletes it anyway (share.rs, issue 1387).
+    // Windows opens the file for DELETE, so every handle with data access must share that
+    // (share.rs); a directory is ERROR_ACCESS_DENIED (file.c 1919-1923), as is a file mapped
+    // as an image (1936-1940).
     if super::share::delete_unshared(name) {
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "DeleteFile of a file an open handle doesn't share FILE_SHARE_DELETE with: deleted (Windows: ERROR_SHARING_VIOLATION)"
-        );
-    } else if super::share::is_open(name) {
+        let why = "DeleteFile: an open handle doesn't share FILE_SHARE_DELETE";
+        return Err(refuse(name, 32, why));
+    }
+    if super::file::is_merged_dir(&site.real) {
+        return Err(refuse(name, 5, "DeleteFile of a directory"));
+    }
+    if super::k32file3::is_image_mapped_key(&super::share::key(name)) {
+        let why = "DeleteFile of a file mapped as an image (SEC_IMAGE)";
+        return Err(refuse(name, 5, why));
+    }
+    if super::share::is_open(name) {
         // Windows keeps the name until the last handle closes, and refuses to open it (Wine:
         // dlls/ntdll/tests/file.c 3303-3334 test_file_disposition_information, todo_wine there:
         // Wine 12 keeps the name too, but opens the old file by it); the host frees the name at
@@ -216,6 +233,7 @@ pub(crate) fn delete_file(name: &str) -> std::io::Result<std::path::PathBuf> {
             return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         }
         unlink_resolved(&site.real, Some(&ov), &ov)?;
+        super::share::moved(&site.real, None);
         return Ok(ov);
     }
     let path = resolve_path(name);
@@ -223,6 +241,7 @@ pub(crate) fn delete_file(name: &str) -> std::io::Result<std::path::PathBuf> {
         return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
     }
     unlink_resolved(&site.real, None, &path)?;
+    super::share::moved(&site.real, None);
     Ok(path)
 }
 
@@ -330,6 +349,34 @@ pub(crate) fn move_guest(
     to: &str,
     replace: bool,
 ) -> Result<(std::path::PathBuf, std::path::PathBuf), MoveError> {
+    let replace = if replace {
+        Replace::Unused
+    } else {
+        Replace::No
+    };
+    rename_guest(from, to, replace)
+}
+
+/// Whether a move may take the place of an existing target.
+#[derive(PartialEq, Clone, Copy)]
+enum Replace {
+    No,
+    /// MoveFileEx: of a file that isn't open or mapped as an image.
+    Unused,
+    /// ReplaceFile, made to replace a file in use.
+    InUse,
+}
+
+fn rename_guest(
+    from: &str,
+    to: &str,
+    replace: Replace,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), MoveError> {
+    // Windows renames through a DELETE open of the source (share.rs).
+    if super::share::delete_unshared(from) {
+        let why = "MoveFile: an open handle doesn't share FILE_SHARE_DELETE";
+        return Err(MoveError::Io(super::share::refuse(from, 32, why)));
+    }
     let (src, dst) = (
         super::file::resolve_site(from),
         super::file::resolve_site(to),
@@ -383,7 +430,7 @@ pub(crate) fn move_guest(
     // (issue 1272).
     let overlay_dir = super::file::overlay_only_dir(to);
     if overlay_dir || host::fs::exists(&dst_seen) || host::fs::exists(&dst.real) {
-        if !replace {
+        if replace == Replace::No {
             return Err(MoveError::Exists);
         }
         // Replacing a directory: ERROR_ACCESS_DENIED (Wine: server/fd.c 2906).
@@ -396,18 +443,23 @@ pub(crate) fn move_guest(
         if read_only_attr(&dst_seen) != 0 || read_only_attr(&dst.real) != 0 {
             return Err(MoveError::ReadOnly);
         }
-        // Windows refuses to replace a file that is open (Wine: dlls/ntdll/tests/file.c
-        // test_file_rename_information, "Replace = TRUE, target file opened":
-        // STATUS_ACCESS_DENIED); the host replaces it, and its handles keep the old file
-        // (issue 3071).
-        if super::share::is_open(to) {
-            crate::faked::faked!(
-                kind: "differs",
-                "kernel32",
-                "MoveFileEx(MOVEFILE_REPLACE_EXISTING) over a file that is open: replaced (Windows: ERROR_ACCESS_DENIED)"
-            );
+        // Windows refuses to replace a file that is open, however it is shared (kernel32
+        // tests file.c test_move_file 6562-6569; ntdll tests file.c
+        // test_file_rename_information), or mapped as an image (probe/file_mapped.c).
+        if replace == Replace::Unused {
+            let why = if super::share::is_open(to) {
+                Some("MoveFileEx: the file to replace is open")
+            } else if super::k32file3::is_image_mapped_key(&super::share::key(to)) {
+                Some("MoveFileEx: the file to replace is mapped as an image (SEC_IMAGE)")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                return Err(MoveError::Io(super::share::refuse(to, 5, why)));
+            }
         }
         remove_if_there(&dst.real).map_err(MoveError::Io)?;
+        super::share::moved(&dst.real, None);
     }
     let src_seen = match src.overlay {
         Some(ov) => {
@@ -428,6 +480,7 @@ pub(crate) fn move_guest(
     if dst.overlay.is_some() {
         super::whiteout::add(super::file::c_root(), &dst.real);
     }
+    super::share::moved(&src.real, Some(&dst.real));
     super::ftime::renamed(&src_seen, &dst.real);
     // The read-only marks go with the file, or with a directory's files (see READ_ONLY).
     rename_read_only(&src_seen, &dst.real);
@@ -985,7 +1038,7 @@ fn invalid_nt_name(name: &str) -> bool {
 }
 
 /// MoveFile/MoveFileEx: rename, replacing an existing target only when asked to.
-fn move_file(from: &str, to: &str, replace: bool) -> bool {
+fn move_file(from: &str, to: &str, replace: Replace) -> bool {
     // Wine: dlls/kernelbase/file.c MoveFileWithProgressW opens the source (a wildcard in its
     // name: STATUS_OBJECT_NAME_INVALID), then renames it to the target, whose name ntdll
     // refuses the same way: ERROR_INVALID_NAME, nothing moved or made (kernel32 tests file.c
@@ -994,21 +1047,12 @@ fn move_file(from: &str, to: &str, replace: bool) -> bool {
         set_last_error(123); // ERROR_INVALID_NAME
         return false;
     }
-    // Windows refuses to rename a file an open handle doesn't share FILE_SHARE_DELETE with
-    // (ERROR_SHARING_VIOLATION); the host renames it anyway (share.rs, issue 1387).
-    if super::share::delete_unshared(from) {
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "MoveFile of a file an open handle doesn't share FILE_SHARE_DELETE with: moved (Windows: ERROR_SHARING_VIOLATION)"
-        );
-    }
     let kind = if host::fs::is_dir(&resolve_real(from)) {
         super::change::FILE_NOTIFY_CHANGE_DIR_NAME
     } else {
         super::change::FILE_NOTIFY_CHANGE_FILE_NAME
     };
-    match move_guest(from, to, replace) {
+    match rename_guest(from, to, replace) {
         Ok((src, dst)) => {
             super::change::notify_moved(&src, &dst, kind);
             true
@@ -1036,7 +1080,7 @@ pub fn MoveFileA(ctx: &mut Context, lpExistingFileName: Ptr<u8>, lpNewFileName: 
         ctx.memory.read_str(lpExistingFileName.addr),
         ctx.memory.read_str(lpNewFileName.addr),
     );
-    let r = move_file(&from, &to, false);
+    let r = move_file(&from, &to, Replace::No);
     super::dirchanges::deliver(ctx);
     r
 }
@@ -1045,7 +1089,7 @@ pub fn MoveFileA(ctx: &mut Context, lpExistingFileName: Ptr<u8>, lpNewFileName: 
 #[win32_derive::dllexport]
 pub fn MoveFileW(ctx: &mut Context, lpExistingFileName: Ptr<u16>, lpNewFileName: Ptr<u16>) -> bool {
     let (from, to) = (wstr(ctx, lpExistingFileName), wstr(ctx, lpNewFileName));
-    let r = move_file(&from, &to, false);
+    let r = move_file(&from, &to, Replace::No);
     super::dirchanges::deliver(ctx);
     r
 }
@@ -1096,7 +1140,12 @@ fn move_file_ex(from: &str, to: Option<&str>, flags: u32) -> bool {
         flags,
         &[(MOVEFILE_COPY_ALLOWED, "MOVEFILE_COPY_ALLOWED")],
     );
-    move_file(from, to, flags & MOVEFILE_REPLACE_EXISTING != 0)
+    let replace = if flags & MOVEFILE_REPLACE_EXISTING != 0 {
+        Replace::Unused
+    } else {
+        Replace::No
+    };
+    move_file(from, to, replace)
 }
 
 // Wine: dlls/kernelbase/file.c MoveFileExW -> MoveFileWithProgressW
@@ -1171,11 +1220,11 @@ fn replace_file(
         return false;
     }
     if let Some(backup) = backup {
-        if !move_file(replaced, backup, true) {
+        if !move_file(replaced, backup, Replace::InUse) {
             return false;
         }
     }
-    if !move_file(replacement, replaced, true) {
+    if !move_file(replacement, replaced, Replace::InUse) {
         // ERROR_UNABLE_TO_MOVE_REPLACEMENT(_2): whether `replaced` already went to `backup`.
         set_last_error(if backup.is_some() { 1177 } else { 1176 });
         return false;

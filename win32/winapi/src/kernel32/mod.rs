@@ -282,6 +282,10 @@ mod tests_env_defaults;
 #[cfg(test)]
 mod tests_event_handoff;
 #[cfg(test)]
+mod tests_file_refusals;
+#[cfg(all(test, feature = "x64"))]
+mod tests_file_refusals_x64;
+#[cfg(test)]
 mod tests_find_altname;
 #[cfg(test)]
 mod tests_find_file_times;

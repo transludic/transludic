@@ -148,12 +148,12 @@ pub(super) fn empty_find_error(dir: &std::path::Path) -> u32 {
     }
 }
 
-/// Files with a live file mapping or view, by share.rs's key: (key, holders). A mapping holds
-/// its file from CreateFileMapping until its last handle closes; a view holds it until
-/// UnmapViewOfFile, after the mapping's handles are closed too.
-static MAPPED: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
-/// The holders: a mapping by its handle, a view by its address (whose file's key each holds).
-static HOLDERS: std::sync::Mutex<Vec<(Holder, String)>> = std::sync::Mutex::new(Vec::new());
+/// The holders of files with a live file mapping or view, by share.rs's key: a mapping by its
+/// handle, a view by its address. A mapping holds its file from CreateFileMapping until its
+/// last handle closes; a view holds it until UnmapViewOfFile, after the mapping's handles are
+/// closed too.
+static HOLDERS: std::sync::Mutex<Vec<(Holder, String, Section)>> =
+    std::sync::Mutex::new(Vec::new());
 
 #[derive(PartialEq, Clone, Copy)]
 enum Holder {
@@ -161,48 +161,42 @@ enum Holder {
     View(u32),
 }
 
-fn hold(holder: Holder, key: String) {
-    {
-        let mut m = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
-        match m.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, n)) => *n = n.saturating_add(1),
-            None => m.push((key.clone(), 1)),
-        }
-    }
-    HOLDERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((holder, key));
+/// What a mapping, and a view of it, asks of later opens of its file.
+#[derive(PartialEq, Clone, Copy, Default)]
+struct Section {
+    /// SEC_IMAGE.
+    image: bool,
+    /// PAGE_READWRITE or PAGE_EXECUTE_READWRITE: the file changes through it.
+    writable: bool,
+}
+
+fn holders() -> std::sync::MutexGuard<'static, Vec<(Holder, String, Section)>> {
+    HOLDERS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn release(holder: Holder) {
-    let mut key = None;
-    HOLDERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(x, k)| {
-            let this = key.is_none() && *x == holder;
-            if this {
-                key = Some(k.clone());
-            }
-            !this
-        });
-    let Some(key) = key else {
-        return;
-    };
-    let mut m = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
-    for (k, n) in m.iter_mut() {
-        if *k == key {
-            *n = n.saturating_sub(1);
-        }
+    let mut holders = holders();
+    if let Some(i) = holders.iter().position(|(h, _, _)| *h == holder) {
+        holders.remove(i);
     }
-    m.retain(|(_, n)| *n > 0);
 }
 
 /// CreateFileMapping made mapping `mapping` of file handle `file`.
 pub(super) fn mapping_made(mapping: u32, file: u32) {
     if let Some(key) = super::share::key_for(file) {
-        hold(Holder::Mapping(mapping), key);
+        holders().push((Holder::Mapping(mapping), key, Section::default()));
+    }
+}
+
+/// What kind mapping `mapping` (mapping_made) is: SEC_IMAGE, and its page protection.
+pub(super) fn mapping_protects(mapping: u32, image: bool, protect: u32) {
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+    let writable = !image && matches!(protect, PAGE_READWRITE | PAGE_EXECUTE_READWRITE);
+    for (holder, _, section) in holders().iter_mut() {
+        if *holder == Holder::Mapping(mapping) {
+            *section = Section { image, writable };
+        }
     }
 }
 
@@ -213,14 +207,13 @@ pub(super) fn mapping_closed(mapping: u32) {
 
 /// MapViewOfFile mapped a view at `addr` of mapping `mapping`.
 pub(super) fn view_mapped(mapping: u32, addr: u32) {
-    let key = HOLDERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let mut holders = holders();
+    let of = holders
         .iter()
-        .find(|(h, _)| *h == Holder::Mapping(mapping))
-        .map(|(_, k)| k.clone());
-    if let Some(key) = key {
-        hold(Holder::View(addr), key);
+        .find(|(h, _, _)| *h == Holder::Mapping(mapping))
+        .map(|(_, k, s)| (k.clone(), *s));
+    if let Some((key, section)) = of {
+        holders.push((Holder::View(addr), key, section));
     }
 }
 
@@ -229,10 +222,60 @@ pub(super) fn view_unmapped(addr: u32) {
     release(Holder::View(addr));
 }
 
+/// share.rs moved: the holds of the file at key `from` go to key `to`.
+pub(super) fn moved_keys(from: &str, to: &str) {
+    for (_, key, _) in holders().iter_mut() {
+        super::share::rekey(key, from, to);
+    }
+}
+
 /// Whether any live file mapping or view currently holds `key` (share.rs key).
 pub(super) fn is_mapped_key(key: &str) -> bool {
-    let m = MAPPED.lock().unwrap_or_else(|e| e.into_inner());
-    m.iter().any(|(k, _)| k == key)
+    holders().iter().any(|(_, k, _)| k == key)
+}
+
+/// Whether a live SEC_IMAGE mapping or view holds `key`: Windows neither deletes such a file
+/// nor replaces it (ERROR_ACCESS_DENIED).
+// Wine's tests: dlls/kernel32/tests/file.c test_DeleteFileA 1936-1940
+pub(super) fn is_image_mapped_key(key: &str) -> bool {
+    holders().iter().any(|(_, k, s)| k == key && s.image)
+}
+
+/// Why CreateFile of the file at `key` is refused by the mappings and views that hold it, with
+/// the error: an image mapping's file is not written or truncated (ERROR_SHARING_VIOLATION)
+/// nor opened to be deleted on close (ERROR_ACCESS_DENIED); a writable mapping wants writing
+/// shared; a mapped file is not truncated (ERROR_USER_MAPPED_FILE).
+// Wine's tests: dlls/kernel32/tests/file.c is_sharing_map_compatible 2558-2565 and
+// test_file_sharing 2694-2718. TRUNCATE_EXISTING: probe/file_mapped.c.
+pub(super) fn open_refusal(
+    key: &str,
+    writes: bool,
+    shares_write: bool,
+    truncates: bool,
+    delete_on_close: bool,
+) -> Option<(u32, &'static str)> {
+    let (mut mapped, mut image, mut writable) = (false, false, false);
+    for (_, k, section) in holders().iter() {
+        if k == key {
+            mapped = true;
+            image |= section.image;
+            writable |= section.writable;
+        }
+    }
+    if image && delete_on_close {
+        Some((
+            5,
+            "delete-on-close of a file mapped as an image (SEC_IMAGE)",
+        ))
+    } else if image && (writes || truncates) {
+        Some((32, "writing a file mapped as an image (SEC_IMAGE)"))
+    } else if writable && !shares_write {
+        Some((32, "the open doesn't share writing with a writable mapping"))
+    } else if mapped && truncates {
+        Some((1224, "truncating a file that is mapped"))
+    } else {
+        None
+    }
 }
 
 /// ERROR_USER_MAPPED_FILE for SetEndOfFile shrinking (`new_len` below `len`) a file that a
