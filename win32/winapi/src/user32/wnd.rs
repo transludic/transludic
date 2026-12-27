@@ -2039,6 +2039,7 @@ pub fn GetWindowLongPtrA(ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u64 {
 }
 
 // Microsoft: "GetWindowLongPtrW function"
+// Wine: dlls/user32/tests/win.c GetWindowLongPtrW
 #[win32_derive::dllexport]
 pub fn GetWindowLongPtrW(ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u64 {
     let v = window_long_ptr(hWnd, nIndex, None, true);
@@ -2046,6 +2047,7 @@ pub fn GetWindowLongPtrW(ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u64 {
 }
 
 // Microsoft: "SetWindowLongPtrA function"
+// Wine: dlls/user32/tests/win.c SetWindowLongPtrA
 #[win32_derive::dllexport]
 pub fn SetWindowLongPtrA(ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u64) -> u64 {
     let old = window_long_ptr(hWnd, nIndex, Some(dwNewLong), false);
@@ -2053,6 +2055,7 @@ pub fn SetWindowLongPtrA(ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: 
 }
 
 // Microsoft: "SetWindowLongPtrW function"
+// Wine: dlls/user32/tests/win.c SetWindowLongPtrW
 #[win32_derive::dllexport]
 pub fn SetWindowLongPtrW(ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u64) -> u64 {
     let old = window_long_ptr(hWnd, nIndex, Some(dwNewLong), true);
@@ -4168,6 +4171,7 @@ pub fn GetClassLongPtrA(ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u64 {
 }
 
 // Microsoft: "GetClassLongPtrW function"
+// Wine: dlls/user32/tests/class.c GetClassLongPtrW
 #[win32_derive::dllexport]
 pub fn GetClassLongPtrW(ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u64 {
     let v = class_long_ptr(hWnd, nIndex, None, true);
@@ -4175,6 +4179,7 @@ pub fn GetClassLongPtrW(ctx: &mut Context, hWnd: HWND, nIndex: i32) -> u64 {
 }
 
 // Microsoft: "SetClassLongPtrA function"
+// Wine: dlls/user32/tests/class.c SetClassLongPtrA
 #[win32_derive::dllexport]
 pub fn SetClassLongPtrA(ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u64) -> u64 {
     let old = class_long_ptr(hWnd, nIndex, Some(dwNewLong), false);
@@ -4182,6 +4187,7 @@ pub fn SetClassLongPtrA(ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u
 }
 
 // Microsoft: "SetClassLongPtrW function"
+// Wine: dlls/user32/tests/class.c SetClassLongPtrW
 #[win32_derive::dllexport]
 pub fn SetClassLongPtrW(ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: u64) -> u64 {
     let old = class_long_ptr(hWnd, nIndex, Some(dwNewLong), true);

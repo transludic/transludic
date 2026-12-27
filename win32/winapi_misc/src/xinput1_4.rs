@@ -15,18 +15,21 @@ fn no_controller() {
 }
 
 // Microsoft: "XInputGetState function"
+// Wine: dlls/xinput1_4/xinput1_4.spec XInputGetState
 #[win32_derive::dllexport]
 pub fn XInputGetState(_ctx: &mut Context, dwUserIndex: u32, pState: u32) -> u32 {
     state_answer(no_controller, dwUserIndex, pState)
 }
 
 /// Ordinal 2 (xinput1_4.spec): XInputGetState.
+// Wine: dlls/xinput1_4/xinput1_4.spec ordinal2
 #[win32_derive::dllexport]
 pub fn ordinal2(ctx: &mut Context, dwUserIndex: u32, pState: u32) -> u32 {
     XInputGetState(ctx, dwUserIndex, pState)
 }
 
 // Microsoft: "XInputSetState function"
+// Wine: dlls/xinput1_4/xinput1_4.spec XInputSetState
 #[win32_derive::dllexport]
 pub fn XInputSetState(_ctx: &mut Context, dwUserIndex: u32, pVibration: u32) -> u32 {
     let _ = pVibration;
@@ -34,12 +37,14 @@ pub fn XInputSetState(_ctx: &mut Context, dwUserIndex: u32, pVibration: u32) -> 
 }
 
 /// Ordinal 3 (xinput1_4.spec): XInputSetState.
+// Wine: dlls/xinput1_4/xinput1_4.spec ordinal3
 #[win32_derive::dllexport]
 pub fn ordinal3(ctx: &mut Context, dwUserIndex: u32, pVibration: u32) -> u32 {
     XInputSetState(ctx, dwUserIndex, pVibration)
 }
 
 // Microsoft: "XInputGetCapabilities function"
+// Wine: dlls/xinput1_4/xinput1_4.spec XInputGetCapabilities
 #[win32_derive::dllexport]
 pub fn XInputGetCapabilities(
     _ctx: &mut Context,
@@ -52,12 +57,14 @@ pub fn XInputGetCapabilities(
 }
 
 /// Ordinal 4 (xinput1_4.spec): XInputGetCapabilities.
+// Wine: dlls/xinput1_4/xinput1_4.spec ordinal4
 #[win32_derive::dllexport]
 pub fn ordinal4(ctx: &mut Context, dwUserIndex: u32, dwFlags: u32, pCapabilities: u32) -> u32 {
     XInputGetCapabilities(ctx, dwUserIndex, dwFlags, pCapabilities)
 }
 
 // Microsoft: "XInputEnable function"
+// Wine: dlls/xinput1_4/xinput1_4.spec XInputEnable
 #[win32_derive::dllexport]
 pub fn XInputEnable(_ctx: &mut Context, enable: u32) {
     let _ = enable;
@@ -65,12 +72,14 @@ pub fn XInputEnable(_ctx: &mut Context, enable: u32) {
 }
 
 /// Ordinal 5 (xinput1_4.spec): XInputEnable.
+// Wine: dlls/xinput1_4/xinput1_4.spec ordinal5
 #[win32_derive::dllexport]
 pub fn ordinal5(ctx: &mut Context, enable: u32) {
     XInputEnable(ctx, enable);
 }
 
 // Microsoft: "XInputGetBatteryInformation function"
+// Wine: dlls/xinput1_4/xinput1_4.spec XInputGetBatteryInformation
 #[win32_derive::dllexport]
 pub fn XInputGetBatteryInformation(
     _ctx: &mut Context,
@@ -83,6 +92,7 @@ pub fn XInputGetBatteryInformation(
 }
 
 /// Ordinal 7 (xinput1_4.spec): XInputGetBatteryInformation.
+// Wine: dlls/xinput1_4/xinput1_4.spec ordinal7
 #[win32_derive::dllexport]
 pub fn ordinal7(
     ctx: &mut Context,
@@ -94,6 +104,7 @@ pub fn ordinal7(
 }
 
 // Microsoft: "XInputGetKeystroke function"
+// Wine: dlls/xinput1_4/xinput1_4.spec XInputGetKeystroke
 #[win32_derive::dllexport]
 pub fn XInputGetKeystroke(
     _ctx: &mut Context,
@@ -106,12 +117,14 @@ pub fn XInputGetKeystroke(
 }
 
 /// Ordinal 8 (xinput1_4.spec): XInputGetKeystroke.
+// Wine: dlls/xinput1_4/xinput1_4.spec ordinal8
 #[win32_derive::dllexport]
 pub fn ordinal8(ctx: &mut Context, dwUserIndex: u32, dwReserved: u32, pKeystroke: u32) -> u32 {
     XInputGetKeystroke(ctx, dwUserIndex, dwReserved, pKeystroke)
 }
 
 // Microsoft: "XInputGetAudioDeviceIds function"
+// Wine: dlls/xinput1_4/xinput1_4.spec XInputGetAudioDeviceIds
 #[win32_derive::dllexport]
 pub fn XInputGetAudioDeviceIds(
     _ctx: &mut Context,
@@ -131,6 +144,7 @@ pub fn XInputGetAudioDeviceIds(
 }
 
 /// Ordinal 10 (xinput1_4.spec): XInputGetAudioDeviceIds.
+// Wine: dlls/xinput1_4/xinput1_4.spec ordinal10
 #[win32_derive::dllexport]
 pub fn ordinal10(
     ctx: &mut Context,
@@ -151,12 +165,14 @@ pub fn ordinal10(
 }
 
 // Microsoft: "XInputGetStateEx function"
+// Wine: dlls/xinput1_4/xinput1_4.spec XInputGetStateEx
 #[win32_derive::dllexport]
 pub fn XInputGetStateEx(_ctx: &mut Context, dwUserIndex: u32, pState: u32) -> u32 {
     state_answer(no_controller, dwUserIndex, pState)
 }
 
 /// Ordinal 100 (xinput1_4.spec): XInputGetStateEx.
+// Wine: dlls/xinput1_4/xinput1_4.spec ordinal100
 #[win32_derive::dllexport]
 pub fn ordinal100(ctx: &mut Context, dwUserIndex: u32, pState: u32) -> u32 {
     XInputGetStateEx(ctx, dwUserIndex, pState)
@@ -176,6 +192,7 @@ pub fn XInputGetCapabilitiesEx(
 }
 
 /// Ordinal 108 (xinput1_4.spec): XInputGetCapabilitiesEx.
+// Wine: dlls/xinput1_4/xinput1_4.spec ordinal108
 #[win32_derive::dllexport]
 pub fn ordinal108(
     ctx: &mut Context,

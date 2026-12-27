@@ -222,11 +222,13 @@ pub fn GetUserDefaultLangID(_ctx: &mut Context) -> u16 {
 
 /// The UI language is the one GetUserDefaultLangID names (Microsoft's
 /// "GetUserDefaultUILanguage function (winnls.h)": a LANGID).
+// Wine: dlls/kernel32/kernel32.spec GetSystemDefaultUILanguage
 #[win32_derive::dllexport]
 pub fn GetSystemDefaultUILanguage(ctx: &mut Context) -> u16 {
     GetSystemDefaultLangID(ctx)
 }
 
+// Wine: dlls/kernel32/tests/locale.c GetUserDefaultUILanguage
 #[win32_derive::dllexport]
 pub fn GetUserDefaultUILanguage(ctx: &mut Context) -> u16 {
     GetUserDefaultLangID(ctx)

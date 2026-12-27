@@ -463,6 +463,7 @@ pub fn GetTickCount64(_ctx: &mut Context) -> u64 {
 /// The time since the start in 100 ns units, from GetTickCount64's clock (Microsoft's
 /// "QueryUnbiasedInterruptTime function (realtimeapiset.h)": FALSE for a NULL pointer; the
 /// error is probe/k32ex.c's). No sleep or hibernation is counted apart here.
+// Wine: dlls/kernel32/tests/time.c QueryUnbiasedInterruptTime
 #[win32_derive::dllexport]
 pub fn QueryUnbiasedInterruptTime(ctx: &mut Context, UnbiasedTime: u32) -> bool {
     if UnbiasedTime == 0 {
@@ -1020,6 +1021,7 @@ fn store_module(ctx: &mut Context, what: &str, at: u32, h: u32) -> bool {
     stored
 }
 
+// Wine: dlls/kernel32/tests/module.c GetModuleHandleExW
 #[win32_derive::dllexport]
 pub fn GetModuleHandleExW(
     ctx: &mut Context,
@@ -1033,6 +1035,7 @@ pub fn GetModuleHandleExW(
     })
 }
 
+// Wine: dlls/kernel32/tests/module.c GetModuleHandleExA
 #[win32_derive::dllexport]
 pub fn GetModuleHandleExA(
     ctx: &mut Context,
@@ -1281,6 +1284,7 @@ pub fn FindFirstFileExW(
     super::wide::find_first_w(ctx, lpFileName, Ptr::new(lpFindFileData), fInfoLevelId == 1)
 }
 
+// Wine: dlls/kernel32/tests/file.c FindFirstFileExA
 #[win32_derive::dllexport]
 pub fn FindFirstFileExA(
     ctx: &mut Context,
