@@ -604,10 +604,14 @@ fn page_access(prot: u32) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn GetSystemTimeAsFileTime(ctx: &mut Context, lpSystemTimeAsFileTime: u32) {
-    // 100 ns intervals since 1601-01-01 (wall_clock: ms since 1970).
+    ctx.memory
+        .write::<u64>(lpSystemTimeAsFileTime, file_time_now());
+}
+
+/// The system time as a FILETIME: 100 ns intervals since 1601-01-01 (wall_clock: ms since 1970).
+pub(crate) fn file_time_now() -> u64 {
     let (ms, _) = host::wall_clock();
-    let t = ((ms / 1000.0 + 11_644_473_600.0) * 1e7) as u64;
-    ctx.memory.write::<u64>(lpSystemTimeAsFileTime, t);
+    ((ms / 1000.0 + 11_644_473_600.0) * 1e7) as u64
 }
 
 // Wine: dlls/kernelbase/sync.c SleepEx

@@ -556,7 +556,13 @@ pub fn DuplicateHandle(
     const DUPLICATE_CLOSE_SOURCE: u32 = 1;
     const DUPLICATE_SAME_ACCESS: u32 = 2;
     const CURRENT_THREAD: u32 = 0xffff_fffe;
-    let src = hSourceHandle;
+    // With its tag bits set, a handle duplicates as the handle without them.
+    let src = if hSourceHandle & 3 != 0 {
+        let tagged = crate::HANDLE::from_raw(hSourceHandle);
+        lock().objects.slot(tagged).to_raw()
+    } else {
+        hSourceHandle
+    };
     let (target, counted) = if src == CURRENT_PROCESS_HANDLE {
         // Wine: server/handle.c dup_handle turns GetCurrentProcess() into a real process handle.
         if lpTargetHandle == 0 {

@@ -159,7 +159,7 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
         static_tls: Vec::new(),
         free_tls_slots: Vec::new(),
         dlls: Box::new(kernel32::Exports::default()),
-        objects: Handles::new(0x1000),
+        objects: Handles::kernel(0x1000),
         start_ns: host::host().time_ns(),
         ldr_data: 0,
     });

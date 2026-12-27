@@ -8,7 +8,7 @@ use runtime::{Context, interrupt::SAFEPOINT_REQUESTS};
 
 use crate::{
     HANDLE, Ptr,
-    kernel32::{lock, set_last_error},
+    kernel32::{last_error, lock, set_last_error},
 };
 
 pub enum Object {
@@ -374,6 +374,8 @@ pub fn add_ref(handle: HANDLE) {
 /// CloseHandle: drop the object with its last handle (a running thread keeps its own).
 pub fn close(handle: HANDLE) -> bool {
     let mut k = lock();
+    // With its tag bits set, a handle closes as the handle without them.
+    let handle = k.objects.slot(handle);
     // An alias (OpenMutex & co. with less than all access) goes, and its object loses a reference.
     let handle = k.objects.remove_alias(handle).unwrap_or(handle);
     match k.objects.get_mut(handle) {
@@ -489,6 +491,18 @@ fn try_claim(obj: &mut Object, tid: u32, claim: bool) -> Option<bool> {
     })
 }
 
+/// What a wait sees of `handle`: whether it is signalled for thread `tid` and, if `claim` took
+/// it, whether it was an abandoned mutex. None: nothing that can be waited on. A standard stream
+/// has no object and counts as signalled (Wine: kernel32 tests sync.c 1431-1437 takes either).
+fn poll(k: &mut super::State, handle: HANDLE, tid: u32, claim: bool) -> Option<(bool, bool)> {
+    let Some(obj) = k.objects.get_mut(handle) else {
+        return super::file::is_standard_stream(handle.to_raw()).then_some((true, false));
+    };
+    let signalled = try_claim(obj, tid, claim)?;
+    let abandoned = signalled && claim && take_abandoned(obj);
+    Some((signalled, abandoned))
+}
+
 /// After a claim of `obj`: whether it was a mutex its owner abandoned (cleared: only the first
 /// wait to take it is told).
 fn take_abandoned(obj: &mut Object) -> bool {
@@ -496,6 +510,58 @@ fn take_abandoned(obj: &mut Object) -> bool {
         Object::Mutex(m) => std::mem::take(&mut m.abandoned),
         _ => false,
     }
+}
+
+/// A wait as ntdll makes it (NtWaitForSingleObject, NtWaitForMultipleObjects): the NTSTATUS,
+/// the last error left as it was. `timeout` is the guest's LARGE_INTEGER, NULL for no limit.
+/// The statuses of a satisfied, timed out or APC-ended wait are the WAIT_* values.
+pub(crate) fn nt_wait(
+    ctx: &mut Context,
+    handles: &[HANDLE],
+    all: bool,
+    alertable: bool,
+    timeout: u32,
+) -> u32 {
+    const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
+    const STATUS_ACCESS_DENIED: u32 = 0xc000_0022;
+    const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
+    let ms = if timeout == 0 {
+        INFINITE
+    } else {
+        let Some(t) = crate::guest::bytes(&ctx.memory, timeout, 8)
+            .and_then(|b| b.try_into().ok())
+            .map(i64::from_le_bytes)
+        else {
+            return STATUS_ACCESS_VIOLATION;
+        };
+        nt_timeout_ms(t, crate::kernel32::file_time_now())
+    };
+    crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
+    let before = last_error();
+    let r = wait_handles_ex(ctx, handles, all, ms, alertable);
+    if r != WAIT_FAILED {
+        return r;
+    }
+    let error = last_error();
+    set_last_error(before);
+    if error == ERROR_ACCESS_DENIED {
+        STATUS_ACCESS_DENIED
+    } else {
+        STATUS_INVALID_HANDLE
+    }
+}
+
+/// An NT Timeout in milliseconds, rounded up: negative is from now, else the system time `now`
+/// is measured by, both in 100 ns units ("ZwWaitForSingleObject function"). Never INFINITE, and
+/// no more than the wait's 32-bit clock holds (24 days).
+fn nt_timeout_ms(timeout: i64, now: u64) -> u32 {
+    let units = match u64::try_from(timeout) {
+        Ok(at) => at.saturating_sub(now),
+        Err(_) => timeout.unsigned_abs(),
+    };
+    u32::try_from(units.div_ceil(10_000))
+        .unwrap_or(u32::MAX)
+        .min(i32::MAX as u32)
 }
 
 /// The deadline for a wait of `ms` (None: infinite).
@@ -771,6 +837,10 @@ fn wait_handles_held(
     let tid = ctx.thread_id;
     let mut first = true;
     let timers = !crate::kernel32::in_critical_section();
+    // A wait for any of several looks at all of them before it takes one's signal: a bad handle
+    // fails it, wherever it stands (Wine: kernel32 tests sync.c 1536-1544). The first look is
+    // enough: the wait holds its objects from then on.
+    let mut unchecked = !all && handles.len() > 1;
     // A wait for any of them that blocks registers with its events (Event::set hands an
     // auto-reset one's signal to it); the registration ends with the wait. Under an `outer`
     // registration (the caller's, for several waits) it registers nothing of its own: dropping
@@ -804,9 +874,9 @@ fn wait_handles_held(
             if all {
                 let mut ready = true;
                 for &h in handles {
-                    match k.objects.get_mut(h).and_then(|o| try_claim(o, tid, false)) {
+                    match poll(&mut k, h, tid, false) {
                         None => return Some(Err(h)),
-                        Some(signalled) => ready &= signalled,
+                        Some((signalled, _)) => ready &= signalled,
                     }
                 }
                 if !ready {
@@ -819,16 +889,20 @@ fn wait_handles_held(
                 let mut abandoned = false;
                 for &h in handles {
                     // (All of them were found just above.)
-                    if let Some(o) = k.objects.get_mut(h) {
-                        try_claim(o, tid, true);
-                        abandoned |= take_abandoned(o);
-                    }
+                    abandoned |= poll(&mut k, h, tid, true).is_some_and(|(_, a)| a);
                 }
                 return Some(Ok(if abandoned {
                     WAIT_ABANDONED_0
                 } else {
                     WAIT_OBJECT_0
                 }));
+            }
+            if std::mem::take(&mut unchecked)
+                && let Some(&bad) = handles
+                    .iter()
+                    .find(|&&h| poll(&mut k, h, tid, false).is_none())
+            {
+                return Some(Err(bad));
             }
             // A signal an event handed this wait satisfied it already: that event is the one
             // it returns, whatever comes before it in the list.
@@ -840,17 +914,12 @@ fn wait_handles_held(
                     return Some(Ok(WAIT_OBJECT_0.wrapping_add(i as u32)));
                 }
             }
-            for (i, &h) in handles.iter().enumerate() {
-                let Some(o) = k.objects.get_mut(h) else {
-                    return Some(Err(h));
-                };
-                match try_claim(o, tid, true) {
+            for (i, &h) in (0u32..).zip(handles) {
+                match poll(&mut k, h, tid, true) {
                     None => return Some(Err(h)),
-                    Some(true) if take_abandoned(o) => {
-                        return Some(Ok(WAIT_ABANDONED_0.wrapping_add(i as u32)));
-                    }
-                    Some(true) => return Some(Ok(WAIT_OBJECT_0.wrapping_add(i as u32))),
-                    Some(false) => {}
+                    Some((true, true)) => return Some(Ok(WAIT_ABANDONED_0.wrapping_add(i))),
+                    Some((true, false)) => return Some(Ok(WAIT_OBJECT_0.wrapping_add(i))),
+                    Some((false, _)) => {}
                 }
             }
             if alertable && crate::kernel32::apc_pending(tid) {
@@ -939,11 +1008,19 @@ fn wait_handles_held(
 pub fn WaitForSingleObject(ctx: &mut Context, hHandle: HANDLE, dwMilliseconds: u32) -> u32 /* WAIT_EVENT */
 {
     crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
-    // GetCurrentThread()'s pseudo-handle waits on the calling thread, which is never signalled
-    // while it waits (Wine: kernel32 tests sync.c:1404-1409, WAIT_TIMEOUT; WaitForMultipleObjects
-    // refuses pseudo-handles, sync.c test_WaitForMultipleObjects).
-    let hHandle = super::thread::real_thread_handle(ctx, hHandle);
-    wait_handles(ctx, &[hHandle], false, dwMilliseconds)
+    let hHandle = super::file::standard_handle(hHandle);
+    wait_handles(ctx, single_wait(&hHandle), false, dwMilliseconds)
+}
+
+/// The handles a wait for the one object `handle` waits on. GetCurrentProcess() and
+/// GetCurrentThread()'s pseudo-handles are never signalled while the caller waits: a wait for
+/// nothing (Wine: kernel32 tests sync.c 1404-1412; a wait for several takes no pseudo-handle).
+pub(crate) fn single_wait(handle: &HANDLE) -> &[HANDLE] {
+    const CURRENT_PROCESS: u32 = 0xffff_ffff;
+    match handle.to_raw() {
+        CURRENT_PROCESS | super::thread::CURRENT_THREAD => &[],
+        _ => std::slice::from_ref(handle),
+    }
 }
 
 // Wine: dlls/kernelbase/sync.c WaitForSingleObjectEx
@@ -955,8 +1032,14 @@ pub fn WaitForSingleObjectEx(
     bAlertable: bool,
 ) -> u32 /* WAIT_EVENT */ {
     crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
-    let hHandle = super::thread::real_thread_handle(ctx, hHandle); // (as WaitForSingleObject)
-    wait_handles_ex(ctx, &[hHandle], false, dwMilliseconds, bAlertable)
+    let hHandle = super::file::standard_handle(hHandle);
+    wait_handles_ex(
+        ctx,
+        single_wait(&hHandle),
+        false,
+        dwMilliseconds,
+        bAlertable,
+    )
 }
 
 /// The console's input handle waits on the event console.rs sets while input is queued (Wine:
@@ -976,13 +1059,23 @@ pub(crate) fn waitable(h: HANDLE) -> bool {
 }
 
 pub(crate) fn read_handles(ctx: &Context, count: u32, handles: Ptr<u32>) -> Vec<HANDLE> {
+    // A HANDLE is a pointer: 8 bytes in a 64-bit program, of which the low 32 name it.
+    let size = if ctx.cpu.long_mode() { 8 } else { 4 };
     (0..count.min(64))
         .map(|i| {
             HANDLE::from_raw(
                 ctx.memory
-                    .read::<u32>(handles.addr.wrapping_add(i.wrapping_mul(4))),
+                    .read::<u32>(handles.addr.wrapping_add(i.wrapping_mul(size))),
             )
         })
+        .collect()
+}
+
+/// WaitForMultipleObjects(Ex)'s handles, a standard handle for STD_INPUT_HANDLE and its like.
+fn waited_handles(ctx: &Context, count: u32, handles: Ptr<u32>) -> Vec<HANDLE> {
+    read_handles(ctx, count, handles)
+        .into_iter()
+        .map(super::file::standard_handle)
         .collect()
 }
 
@@ -1011,7 +1104,7 @@ pub fn WaitForMultipleObjects(
     if !wait_count_ok(nCount) {
         return WAIT_FAILED;
     }
-    let handles = read_handles(ctx, nCount, lpHandles);
+    let handles = waited_handles(ctx, nCount, lpHandles);
     wait_handles(ctx, &handles, bWaitAll, dwMilliseconds)
 }
 
@@ -1029,7 +1122,7 @@ pub fn WaitForMultipleObjectsEx(
     if !wait_count_ok(nCount) {
         return WAIT_FAILED;
     }
-    let handles = read_handles(ctx, nCount, lpHandles);
+    let handles = waited_handles(ctx, nCount, lpHandles);
     wait_handles_ex(ctx, &handles, bWaitAll, dwMilliseconds, bAlertable)
 }
 
