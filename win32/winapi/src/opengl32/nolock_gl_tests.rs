@@ -70,6 +70,8 @@ fn gl_hot_calls_run_while_another_thread_holds_gil() {
             });
             held_rx.recv().unwrap();
 
+            let rc = super::contexts::create();
+            assert_ne!(rc, 0);
             let (done_tx, done_rx) = mpsc::channel();
             let worker_mem = mem.unsafe_clone();
             let worker = std::thread::spawn(move || {
@@ -80,6 +82,8 @@ fn gl_hot_calls_run_while_another_thread_holds_gil() {
                 let sp = 0x20000u32;
 
                 // opengl32::STATE (rank 35) + TLS calls must not touch WINAPI_GIL
+                // (glGetString is NULL without a current context.)
+                assert!(super::contexts::make_current(rc));
                 let vendor = call_stdcall(&mut ctx, sp, super::glGetString_stdcall, &[0x1f00]);
                 assert_ne!(vendor, 0);
                 let tex_out = 0x30000u32;
@@ -138,6 +142,7 @@ fn gl_hot_calls_run_while_another_thread_holds_gil() {
                 );
                 call_stdcall(&mut ctx, sp, super::glEnd_stdcall, &[]);
                 call_stdcall(&mut ctx, sp, super::glFlush_stdcall, &[]);
+                assert!(super::contexts::release());
 
                 done_tx.send(()).unwrap();
             });
@@ -179,6 +184,8 @@ fn concurrent_gl_state_stress() {
             for tid in 0..THREADS {
                 let tmem = mem.unsafe_clone();
                 let b = barrier.clone();
+                let rc = super::contexts::create();
+                assert_ne!(rc, 0);
                 joins.push(std::thread::spawn(move || {
                     let mut ctx = context();
                     ctx.memory = tmem;
@@ -187,6 +194,7 @@ fn concurrent_gl_state_stress() {
                     let sp = 0x40000 + (tid as u32) * 0x10000;
                     let base = 0x80000 + (tid as u32) * 0x1000;
 
+                    assert!(super::contexts::make_current(rc));
                     b.wait();
                     for _ in 0..30 {
                         let s = call_stdcall(&mut ctx, sp, super::glGetString_stdcall, &[0x1f00]);
@@ -198,6 +206,7 @@ fn concurrent_gl_state_stress() {
                         call_stdcall(&mut ctx, sp, super::glMatrixMode_stdcall, &[0x1700]);
                         call_stdcall(&mut ctx, sp, super::glLoadIdentity_stdcall, &[]);
                     }
+                    assert!(super::contexts::release());
                 }));
             }
             for j in joins {
