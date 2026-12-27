@@ -2458,10 +2458,6 @@ user32/input.rs::GetKeyboardState::index::k[vkey] 1 # vkey < 256, the array's le
 user32/input.rs::GetKeyboardState::index::keys[vkeyasusize] 1 # vkey < 256, the array's length
 user32/input.rs::Input::key_down::index::self.keys[vkeyasusize] 1
 user32/input.rs::Input::key_state::index::self.keys[vkeyasusize] 1
-user32/input.rs::Input::move_to::arith::self.mouse.dx+=dx 1
-user32/input.rs::Input::move_to::arith::self.mouse.dy+=dy 1
-user32/input.rs::Input::move_to::arith::x-self.mouse.x 1
-user32/input.rs::Input::move_to::arith::y-self.mouse.y 1
 user32/input.rs::Input::msg_key_state::index::self.msg_keys[vkeyasusize] 1
 user32/input.rs::Input::on_key::index::self.dik[dikasusize] 1
 user32/input.rs::Input::set_buttons::arith::MOUSE_BUTTON_0+indexasu32 1
@@ -2483,13 +2479,13 @@ user32/input.rs::vkey_to_char::arith::(vkey-b'0') 1
 user32/input.rs::vkey_to_char::arith::b'0'+(vkey-0x60) 1
 user32/input.rs::vkey_to_char::index::b")!@#$%^&*("[(vkey-b'0')asusize] 1
 user32/message.rs::State::cursor_to::arith::(4*w.max(h)asi32) 2 # a window's size in pixels: far below 2^29
-user32/message.rs::State::cursor_to::arith::(dx.abs().max(dy.abs())+*STEP-1)/*STEP 1 # STEP > 0 is filtered when it is read; distances within the window
+user32/message.rs::State::cursor_to::arith::(dx.abs().max(dy.abs())+*STEP-1)/*STEP 1 # STEP > 0 is filtered when it is read; dx, dy: between two clamped points, never the program's SetCursorPos
 user32/message.rs::State::cursor_to::arith::(hasi32-1) 1 # a window's size in pixels: w and h far below 2^31
 user32/message.rs::State::cursor_to::arith::(wasi32-1) 1 # a window's size in pixels: w and h far below 2^31
-user32/message.rs::State::cursor_to::arith::x-fx 1 # both points lie within the window
-user32/message.rs::State::cursor_to::arith::y-fy 1 # both points lie within the window
-user32/message.rs::State::cursor_to::div::dx*i/n 1 # n >= 1 inside 1..=n; dx * i is a distance in window pixels squared, below 2^31
-user32/message.rs::State::cursor_to::div::dy*i/n 1 # n >= 1 inside 1..=n; dx * i is a distance in window pixels squared, below 2^31
+user32/message.rs::State::cursor_to::arith::x-fx 1 # x, y are clamped to the window at the top; fx, fy are an earlier clamped x, y (own_cursor) or 0
+user32/message.rs::State::cursor_to::arith::y-fy 1 # x, y are clamped to the window at the top; fx, fy are an earlier clamped x, y (own_cursor) or 0
+user32/message.rs::State::cursor_to::div::dx*i/n 1 # n >= 1 inside 1..=n; dx, dy lie between two points clamped to the window, i <= max(|dx|, |dy|)
+user32/message.rs::State::cursor_to::div::dy*i/n 1 # n >= 1 inside 1..=n; dx, dy lie between two points clamped to the window, i <= max(|dx|, |dy|)
 user32/message.rs::State::msg_from_message::explicit::unreachable!("convertedinenqueue_message") 1 # enqueue_key_inner returned for these or changed them to MouseMove before the call
 user32/message.rs::State::msg_from_message::explicit::unreachable!() 1 # enqueue_key_inner returned for a Paint before the call
 user32/message.rs::add_pump_hook::unwrap::PUMP_HOOKS.lock().unwrap() 1

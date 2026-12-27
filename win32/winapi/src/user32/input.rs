@@ -847,7 +847,11 @@ impl Input {
     /// the motion.
     pub fn move_to(&mut self, x: i32, y: i32) {
         if self.mouse.have_position {
-            let (dx, dy) = (x - self.mouse.x, y - self.mouse.y);
+            // (Saturating: SetCursorPos put the cursor at any i32.)
+            let (dx, dy) = (
+                x.saturating_sub(self.mouse.x),
+                y.saturating_sub(self.mouse.y),
+            );
             if (dx, dy) != (0, 0) {
                 self.mouse.buttons_first();
             }
@@ -863,8 +867,8 @@ impl Input {
                     sequence,
                 });
             }
-            self.mouse.dx += dx;
-            self.mouse.dy += dy;
+            self.mouse.dx = self.mouse.dx.saturating_add(dx);
+            self.mouse.dy = self.mouse.dy.saturating_add(dy);
         }
         self.mouse.have_position = true;
         self.mouse.x = x;

@@ -98,6 +98,54 @@ fn mouse_messages_in_degenerate_windows() {
     );
 }
 
+/// The program's cursor at either end of i32 (SetCursorPos), then the pointer in a corner of the
+/// window: no overflow (a panic here). The cursor ends under the pointer, unless the program hides
+/// it and draws its own (moves relative to where the program put it).
+#[test]
+fn mouse_to_after_a_cursor_position_at_the_ends_of_i32() {
+    in_own_process(
+        concat!(
+            module_path!(),
+            "::mouse_to_after_a_cursor_position_at_the_ends_of_i32"
+        ),
+        || {
+            let mut ctx = context();
+            window(640, 480);
+            for (dinput, hidden) in [(false, false), (true, false), (false, true)] {
+                for home in [false, true] {
+                    // (Each corner another than the last: a program that draws its own cursor gets
+                    // no move for none.)
+                    for (from, x, y) in [
+                        (i32::MIN, 639, 479),
+                        (i32::MAX, 0, 0),
+                        (i32::MAX, 639, 479),
+                        (i32::MIN, 0, 0),
+                    ] {
+                        {
+                            let mut st = crate::user32::lock();
+                            st.input.mouse.dinput = dinput;
+                            st.input.mouse.show_count = if hidden { -1 } else { 0 };
+                        }
+                        crate::user32::SetCursorPos(&mut ctx, from, from);
+                        crate::user32::message::enqueue_host_message(host::Message::MouseTo {
+                            x,
+                            y,
+                            home,
+                        });
+                        let mut st = crate::user32::lock();
+                        assert_eq!(st.input.mouse.drives_own(), hidden);
+                        assert!(!st.message_queue.messages.is_empty());
+                        st.message_queue.messages.clear();
+                        if !hidden {
+                            assert_eq!((st.input.mouse.x, st.input.mouse.y), (x, y));
+                        }
+                    }
+                }
+            }
+        },
+    );
+}
+
 /// A rebase (the pointer re-entered the game, the page came back) moves user32's cursor with no
 /// motion: a program that reads DirectInput's relative motion (Halo) sees only what the pointer
 /// moves after it, not the stale distance from where the pointer was last seen. Issue 324.
