@@ -1546,6 +1546,7 @@ mod tests {
                 .any(|(n, _)| *n == "vulkan-1::vkCreateInstance")
         );
         assert!(!super::is_builtin_dll("vulkan-1.dll"));
+        winapi::program::hooks::install_all();
         assert_eq!(
             winapi::hooks::lookup_export("vulkan-1", "vkCreateInstance"),
             None
