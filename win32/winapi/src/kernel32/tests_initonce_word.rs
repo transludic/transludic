@@ -40,7 +40,8 @@ fn begin_on_an_uninitialised_word() {
     );
 }
 
-/// The same from 64-bit code, where the whole 8-byte word is compared: one whose low half is 0.
+/// The same from 64-bit code, on the recording's word ("begin, flags 0/2, word 0x1000") and,
+/// since the whole 8-byte word is compared there, on one whose low half is 0.
 #[cfg(feature = "x64")]
 #[test]
 fn begin_on_an_uninitialised_word_x64() {
@@ -49,21 +50,23 @@ fn begin_on_an_uninitialised_word_x64() {
         concat!(module_path!(), "::begin_on_an_uninitialised_word_x64"),
         || {
             let mut ctx = context();
-            ctx.memory.write::<u64>(ONCE, 0x5_0000_0000);
-            ctx.memory.write::<u32>(PENDING, UNTOUCHED);
             let poison = 0x7777_7777_0000_0000;
-            let args = [
-                poison | u64::from(ONCE),
-                poison,
-                poison | u64::from(PENDING),
-                0,
-            ];
-            assert_eq!(
-                call_win64(&mut ctx, InitOnceBeginInitialize_win64, &args) as u32,
-                1
-            );
-            assert_eq!(ctx.memory.read::<u32>(PENDING), 1);
-            assert_eq!(ctx.memory.read::<u64>(ONCE), 1);
+            for word in [0x1000u64, 0x5_0000_0000] {
+                ctx.memory.write::<u64>(ONCE, word);
+                ctx.memory.write::<u32>(PENDING, UNTOUCHED);
+                let args = [
+                    poison | u64::from(ONCE),
+                    poison,
+                    poison | u64::from(PENDING),
+                    0,
+                ];
+                assert_eq!(
+                    call_win64(&mut ctx, InitOnceBeginInitialize_win64, &args) as u32,
+                    1
+                );
+                assert_eq!(ctx.memory.read::<u32>(PENDING), 1, "{word:#x}");
+                assert_eq!(ctx.memory.read::<u64>(ONCE), 1, "{word:#x}");
+            }
         },
     );
 }
