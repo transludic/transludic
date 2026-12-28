@@ -413,3 +413,6 @@ pub fn GdipDrawImageRectI(
 ) -> u32 {
     draw::draw(ctx, graphics, image, (x, y), Some((width, height)))
 }
+
+#[cfg(test)]
+mod tests_replay;
