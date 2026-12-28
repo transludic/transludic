@@ -367,6 +367,41 @@ fn clear_elements(ctx: &mut Context, call: &str, psa: u32, d: Desc, start: u32) 
     S_OK
 }
 
+/// An element pointer that is one of ours (below 4 GB), else None: a 64-bit program's higher one
+/// is never freed, copied or released by its low half.
+fn our_element(ctx: &Context, at: u32) -> Option<u32> {
+    crate::guest::read_ptr(ctx, at).and_then(|p| u32::try_from(p).ok())
+}
+
+/// The element at `at` of a BSTR or interface array when it isn't ours.
+fn foreign_element(ctx: &Context, d: Desc, at: u32) -> Option<u64> {
+    let pointers = d.features & (FADF_BSTR | FADF_UNKNOWN | FADF_DISPATCH) != 0;
+    if !pointers || d.features & FADF_VARIANT != 0 {
+        return None;
+    }
+    crate::guest::read_ptr(ctx, at).filter(|&p| p > u64::from(u32::MAX))
+}
+
+/// Before `clear_elements`, which takes BSTRs and interfaces from element `start` on by their
+/// low half: those that aren't ours are set to NULL, so it passes them over.
+fn forget_foreign(ctx: &mut Context, psa: u32, d: Desc, start: u32) {
+    let pointers = d.features & (FADF_BSTR | FADF_UNKNOWN | FADF_DISPATCH) != 0;
+    if !ctx.cpu.long_mode() || !pointers || d.data == 0 {
+        return;
+    }
+    for i in start..cell_count(ctx, psa, d.dims).unwrap_or(0) {
+        let Some(at) = i.checked_mul(8).and_then(|o| d.data.checked_add(o)) else {
+            break;
+        };
+        if crate::guest::read_ptr(ctx, at).is_none() {
+            break;
+        }
+        if foreign_element(ctx, d, at).is_some() {
+            crate::guest::write_ptr(ctx, at, 0);
+        }
+    }
+}
+
 /// SafeArrayDestroyData's work: locked is DISP_E_ARRAYISLOCKED; the elements cleared; a static
 /// array's data zeroed, a vector's pvData NULL (its FADF_CREATEVECTOR cleared, as Windows does),
 /// any other's block freed.
@@ -375,6 +410,7 @@ fn destroy_data(ctx: &mut Context, call: &str, psa: u32, d: Desc) -> u32 {
     if d.locks != 0 {
         return DISP_E_ARRAYISLOCKED;
     }
+    forget_foreign(ctx, psa, d, 0);
     let hr = clear_elements(ctx, call, psa, d, 0);
     if hr != S_OK {
         return hr;
@@ -410,11 +446,12 @@ pub(super) fn destroy_descriptor(ctx: &mut Context, call: &str, psa: u32, d: Des
         return DISP_E_ARRAYISLOCKED;
     }
     if d.features & FADF_CREATEVECTOR != 0 {
+        forget_foreign(ctx, psa, d, 0);
         clear_elements(ctx, call, psa, d, 0);
     }
     if d.features & FADF_RECORD != 0 {
-        // Wine: SafeArraySetRecordInfo(psa, NULL), releasing the IRecordInfo at psa-4 (only
-        // one SafeArraySetRecordInfo stored there, record_info).
+        // Wine: SafeArraySetRecordInfo(psa, NULL), releasing the IRecordInfo before the
+        // descriptor (only one SafeArraySetRecordInfo stored there, record_info).
         SafeArraySetRecordInfo(ctx, psa, 0);
     }
     free(ctx, psa.wrapping_sub(HIDDEN));
@@ -759,7 +796,7 @@ fn put(ctx: &mut Context, psa: u32, d: Desc, dest: u32, pvData: u32) -> u32 {
         // element's own BSTR back would read a freed block. The end state is Wine's either way.
         let n = super::ordinal149(ctx, pvData);
         let copy = super::ordinal150(ctx, pvData, n);
-        if let Some(old) = rd32(ctx, dest) {
+        if let Some(old) = our_element(ctx, dest) {
             super::ordinal6(ctx, old);
         }
         wr_ptr(ctx, dest, copy);
@@ -768,7 +805,7 @@ fn put(ctx: &mut Context, psa: u32, d: Desc, dest: u32, pvData: u32) -> u32 {
         if pvData != 0 {
             crate::ole32::guest_method(ctx, pvData, 1, &[]);
         }
-        if let Some(old) = rd32(ctx, dest).filter(|&o| o != 0) {
+        if let Some(old) = our_element(ctx, dest).filter(|&o| o != 0) {
             crate::ole32::guest_method(ctx, old, 2, &[]);
         }
         wr_ptr(ctx, dest, pvData);
@@ -820,13 +857,21 @@ pub fn SafeArrayGetElement(ctx: &mut Context, psa: u32, rgIndices: u32, pvData: 
         None => E_INVALIDARG,
         Some(d) => match element_at(ctx, psa, d, rgIndices, false) {
             Err(hr) => hr,
-            Ok(src) => {
-                let hr = get(ctx, psa, d, src, pvData);
-                if hr == S_OK && ctx.cpu.long_mode() {
-                    upper_half_of_element(ctx, d, src, pvData);
+            Ok(src) => match foreign_element(ctx, d, src) {
+                // Not ours to copy or AddRef: the program gets its own pointer back.
+                Some(p) if crate::guest::write_ptr(ctx, pvData, p) => S_OK,
+                Some(_) => {
+                    crate::guest::bad_pointer("SafeArrayGetElement", pvData);
+                    E_INVALIDARG
                 }
-                hr
-            }
+                None => {
+                    let hr = get(ctx, psa, d, src, pvData);
+                    if hr == S_OK && ctx.cpu.long_mode() {
+                        upper_half_of_element(ctx, d, src, pvData);
+                    }
+                    hr
+                }
+            },
         },
     };
     SafeArrayUnlock(ctx, psa);
@@ -999,13 +1044,20 @@ fn refuse_busy_destroy() -> u32 {
     DISP_E_ARRAYISLOCKED
 }
 
-/// The IRecordInfo at psa-4 when SafeArraySetRecordInfo stored it there, else 0 (a nonzero
-/// DWORD it didn't store is refused through faked!, not called).
+/// Where a record array's IRecordInfo is: the pointer that ends where the descriptor starts.
+fn record_info_at(ctx: &Context, psa: u32) -> u32 {
+    psa.wrapping_sub(crate::guest::ptr_size(ctx))
+}
+
+/// The IRecordInfo before the descriptor when SafeArraySetRecordInfo stored it there, else 0 (a
+/// nonzero value it didn't store is refused through faked!, not called).
 fn record_info(ctx: &Context, psa: u32) -> u32 {
-    let held = rd32(ctx, psa.wrapping_sub(4)).unwrap_or(0);
+    let held = crate::guest::read_ptr(ctx, record_info_at(ctx, psa)).unwrap_or(0);
     if held == 0 {
         return 0;
     }
+    // One above 4 GB is none that was stored.
+    let held = u32::try_from(held).unwrap_or(0);
     let known = RECORD_INFOS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1257,19 +1309,22 @@ fn copy_data(ctx: &mut Context, call: &str, src: u32, sd: Desc, dst: u32, dd: De
                 sd.data.wrapping_add(step(i, pointer)),
                 dd.data.wrapping_add(step(i, pointer)),
             );
-            let b = rd32(ctx, s).unwrap_or(0);
+            let whole = crate::guest::read_ptr(ctx, s).unwrap_or(0);
             // Wine frees the old string first; copying first keeps a copy onto itself sound.
-            let copy = if b == 0 {
-                0
-            } else {
-                let n = super::ordinal149(ctx, b);
-                super::ordinal150(ctx, b, n)
+            let copy = match u32::try_from(whole) {
+                Ok(0) => 0,
+                Ok(b) => {
+                    let n = super::ordinal149(ctx, b);
+                    u64::from(super::ordinal150(ctx, b, n))
+                }
+                // Not ours: the pointer itself is copied.
+                Err(_) => whole,
             };
-            if let Some(old) = rd32(ctx, t) {
+            if let Some(old) = our_element(ctx, t) {
                 super::ordinal6(ctx, old);
             }
-            wr_ptr(ctx, t, copy);
-            if b != 0 && copy == 0 {
+            crate::guest::write_ptr(ctx, t, copy);
+            if whole != 0 && copy == 0 {
                 return E_OUTOFMEMORY;
             }
         }
@@ -1286,7 +1341,7 @@ fn copy_data(ctx: &mut Context, call: &str, src: u32, sd: Desc, dst: u32, dd: De
             if obj != 0 {
                 crate::ole32::guest_method(ctx, obj, 1, &[]);
             }
-            if let Some(old) = rd32(ctx, t).filter(|&o| o != 0) {
+            if let Some(old) = our_element(ctx, t).filter(|&o| o != 0) {
                 crate::ole32::guest_method(ctx, old, 2, &[]);
             }
             crate::guest::write_ptr(ctx, t, whole);
@@ -1447,6 +1502,7 @@ fn copy_array(ctx: &mut Context, psa: u32, sd: Desc, ppsaOut: u32) -> u32 {
         if hr == E_OUTOFMEMORY
             && let Some(nd) = desc(ctx, "SafeArrayCopy", new)
         {
+            forget_foreign(ctx, new, nd, 0);
             clear_elements(ctx, "SafeArrayCopy", new, nd, 0);
         }
         if sd.features & FADF_RECORD != 0 {
@@ -1533,6 +1589,7 @@ fn redim(ctx: &mut Context, psa: u32, d: Desc, old: u32, count: u32, lbound: u32
     if count < old {
         // Shorten the last dimension: the cells from count * rest (below cells, so no overflow).
         let start = rest.checked_mul(count).unwrap_or(cells);
+        forget_foreign(ctx, psa, d, start);
         clear_elements(ctx, "SafeArrayRedim", psa, d, start);
     } else {
         let old_size = cells.checked_mul(d.cb);
@@ -1618,7 +1675,8 @@ pub fn SafeArraySetRecordInfo(ctx: &mut Context, psa: u32, pRinfo: u32) -> u32 {
     if old != 0 {
         crate::ole32::guest_method(ctx, old, 2, &[]);
     }
-    if wr32(ctx, psa.wrapping_sub(4), pRinfo) && pRinfo != 0 {
+    let at = record_info_at(ctx, psa);
+    if crate::guest::write_ptr(ctx, at, u64::from(pRinfo)) && pRinfo != 0 {
         RECORD_INFOS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
