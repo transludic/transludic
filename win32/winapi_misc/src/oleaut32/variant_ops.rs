@@ -281,6 +281,11 @@ pub fn ordinal11(ctx: &mut Context, pvargDest: u32, pvargSrc: u32) -> u32 {
         crate::guest::bad_pointer("VariantCopyInd", pvargSrc);
         return E_INVALIDARG;
     }
+    // By value it is VariantCopy, of all 24 bytes in a 64-bit program.
+    let by_value = rd_var(ctx, pvargSrc).is_some_and(|raw| var_u16(&raw, 0) & 0x4000 == 0);
+    if ctx.cpu.long_mode() && by_value {
+        return ordinal10(ctx, pvargDest, pvargSrc);
+    }
     VariantCopyInd(ctx, pvargDest, pvargSrc)
 }
 
