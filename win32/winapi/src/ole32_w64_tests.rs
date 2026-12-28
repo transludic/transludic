@@ -82,3 +82,78 @@ fn release_stg_medium_32() {
         assert_eq!(crate::kernel32::GlobalSize(&mut ctx, h), 0);
     });
 }
+
+/// *lplpMessageFilter is a pointer, 8 bytes in a 64-bit program (learn.microsoft.com,
+/// CoRegisterMessageFilter): NULL where none was registered.
+#[cfg(feature = "x64")]
+#[test]
+fn register_message_filter_64() {
+    use crate::test_util::call_win64;
+    in_own_process(
+        concat!(module_path!(), "::register_message_filter_64"),
+        || {
+            let mut ctx = setup();
+            const COINIT_APARTMENTTHREADED: u32 = 2;
+            assert_eq!(CoInitializeEx(&mut ctx, 0, COINIT_APARTMENTTHREADED), 0);
+            ctx.memory.write::<u64>(OUT, POISON);
+            let args = [0, OUT.into()];
+            let hr = call_win64(&mut ctx, CoRegisterMessageFilter_win64, &args);
+            assert_eq!(hr as u32, 0);
+            assert_eq!(ctx.memory.read::<u64>(OUT), 0);
+            CoUninitialize(&mut ctx);
+        },
+    );
+}
+
+/// The HGLOBAL and the user type are pointers, 8 bytes in a 64-bit program (learn.microsoft.com,
+/// GetHGlobalFromILockBytes and ReadFmtUserTypeStg). The storage is made as a 32-bit program's.
+#[cfg(feature = "x64")]
+#[test]
+fn hglobal_of_lockbytes_and_user_type_64() {
+    use crate::ole32_stg::{ILockBytes, IStream};
+    use crate::test_util::call_win64;
+    in_own_process(
+        concat!(module_path!(), "::hglobal_of_lockbytes_and_user_type_64"),
+        || {
+            let mut ctx = setup();
+            // A vtable address stands for the registered methods.
+            unsafe {
+                use crate::ole32_stg::storage::{IEnumSTATSTG, IStorage, StgStream};
+                *std::ptr::addr_of_mut!(IStream::VTABLE) = 0x5000;
+                *std::ptr::addr_of_mut!(ILockBytes::VTABLE) = 0x5100;
+                *std::ptr::addr_of_mut!(IStorage::VTABLE) = 0x5200;
+                *std::ptr::addr_of_mut!(StgStream::VTABLE) = 0x5300;
+                *std::ptr::addr_of_mut!(IEnumSTATSTG::VTABLE) = 0x5400;
+            }
+            let flags = crate::kernel32::GMEM::MOVEABLE;
+            let h = crate::kernel32::GlobalAlloc(&mut ctx, flags, 16);
+            assert_eq!(CreateILockBytesOnHGlobal(&mut ctx, h, true, OUT), 0);
+            let lockbytes = ctx.memory.read::<u32>(OUT);
+            ctx.memory.write::<u64>(OUT, POISON);
+            let args = [lockbytes.into(), OUT.into()];
+            let get = GetHGlobalFromILockBytes_win64;
+            assert_eq!(call_win64(&mut ctx, get, &args) as u32, 0);
+            assert_eq!(ctx.memory.read::<u64>(OUT), h.into());
+
+            // STGM_CREATE | STGM_SHARE_EXCLUSIVE | STGM_READWRITE
+            let hr = StgCreateDocfileOnILockBytes(&mut ctx, lockbytes, 0x1012, 0, OUT);
+            assert_eq!(hr, 0);
+            let storage = ctx.memory.read::<u32>(OUT);
+            const NAME: u32 = 0x9300;
+            assert!(crate::guest::write_bytes(
+                &mut ctx.memory,
+                NAME,
+                b"T\0y\0p\0e\0\0\0"
+            ));
+            assert_eq!(WriteFmtUserTypeStg(&mut ctx, storage, 0, NAME), 0);
+            ctx.memory.write::<u64>(OUT, POISON);
+            let args = [storage.into(), 0, OUT.into()];
+            let read = ReadFmtUserTypeStg_win64;
+            assert_eq!(call_win64(&mut ctx, read, &args) as u32, 0);
+            let text = ctx.memory.read::<u64>(OUT);
+            assert!(text != 0 && text >> 32 == 0, "*lplpszUserType {text:#x}");
+            let text = ctx.memory.read::<[u8; 10]>(text as u32);
+            assert_eq!(text, *b"T\0y\0p\0e\0\0\0");
+        },
+    );
+}
