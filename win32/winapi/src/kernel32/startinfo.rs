@@ -143,7 +143,9 @@ fn read_u32(b: &[u8], at: usize) -> u32 {
 
 fn put(out: &mut [u8], at: usize, bytes: &[u8]) {
     if let Some(dst) = out.get_mut(at..at.saturating_add(bytes.len())) {
-        dst.copy_from_slice(bytes);
+        for (d, b) in dst.iter_mut().zip(bytes) {
+            *d = *b;
+        }
     }
 }
 

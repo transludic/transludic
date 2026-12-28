@@ -563,6 +563,7 @@ pub const CLASSES: &[&str] = &[
     "CLSID_DirectDraw7",
     "CLSID_DirectDrawClipper",
     "CLSID_ShellLink",
+    "CLSID_WbemLocator",
 ];
 
 const CLSID_DIRECTDRAW: u128 = 0xd7b70ee0_4340_11cf_b063_0020afc2cd35;
@@ -571,6 +572,7 @@ const CLSID_DIRECTDRAWCLIPPER: u128 = 0x593817a0_7db3_11cf_a2de_00aa00b93356;
 const CLSID_DIRECTSOUND: u128 = 0x47d4d946_62e8_11cf_93bc_444553540000;
 const CLSID_DIRECTSOUND8: u128 = 0x3901cc3f_84b5_4fa4_ba35_aa8172b8a09b;
 const CLSID_DXDIAGPROVIDER: u128 = 0xa65b8071_3bfe_4213_9a5b_491da4461ca7;
+const CLSID_WBEMLOCATOR: u128 = 0x4590f811_1d3a_11d0_891f_00aa004b2e24;
 
 /// Each class in CLASSES: its CLSID and the DLL whose methods a program translated whole needs in
 /// its layout ("dynamic <dll>") for CoCreateInstance to make it. deusex-web's
@@ -598,11 +600,12 @@ pub const CLASS_DLLS: &[(&str, u128, &str)] = &[
         crate::shelllink::CLSID_SHELLLINK,
         "shelllink",
     ),
+    ("CLSID_WbemLocator", CLSID_WBEMLOCATOR, "wbemprox"),
 ];
 
 /// The classes CoCreateInstance can make: DirectSound (also DirectSound8, whose interface
 /// starts the same), the DxDiag provider (dxdiagn.rs), DirectPlay and its lobby (dplayx.rs),
-/// and DirectDraw and its clipper (ddraw/).
+/// and DirectDraw and its clipper (ddraw/), and WMI's locator (wbemprox.rs).
 /// Others, such as the A3D and EAX drivers that audio libraries probe for, are reported as not
 /// registered.
 // provenance: wine-informed dlls/combase/combase.c CoCreateInstance
@@ -702,6 +705,14 @@ pub fn CoCreateInstance(
         }
         // Wine: dlls/dxdiagn/dxdiag_main.c DXDiagCF_CreateInstance -> DXDiag_CreateDXDiagProvider
         CLSID_DXDIAGPROVIDER => match crate::dxdiagn::create(ctx, riid) {
+            Ok(obj) => obj,
+            Err(hr) => {
+                ctx.memory.write::<u32>(ppv, 0);
+                return hr;
+            }
+        },
+        // include/wbemcli.idl CLSID_WbemLocator.
+        CLSID_WBEMLOCATOR => match crate::wbemprox::create(ctx, pUnkOuter, riid) {
             Ok(obj) => obj,
             Err(hr) => {
                 ctx.memory.write::<u32>(ppv, 0);
@@ -1936,6 +1947,12 @@ mod tests {
                             crate::shelllink::IShellLinkA::EXPORTS,
                             crate::shelllink::IShellLinkW::EXPORTS,
                             crate::shelllink::IPersistFile::EXPORTS,
+                        ],
+                        "wbemprox" => &[
+                            crate::wbemprox::IWbemLocator::EXPORTS,
+                            crate::wbemprox::IWbemServices::EXPORTS,
+                            crate::wbemprox::IEnumWbemClassObject::EXPORTS,
+                            crate::wbemprox::IWbemClassObject::EXPORTS,
                         ],
                         _ => panic!("{dll}: add its interfaces to this test"),
                     }

@@ -7,7 +7,7 @@ winapi names a refused QueryInterface by it (faked.rs), and tc --report-imports 
 program's images for these 16-byte constants to list the interfaces it may ask for that winapi
 doesn't implement (tc/src/stubreport.rs). The families: DirectX (ddraw/d3d, d3d8, d3d9, d3dx9,
 dsound, dinput, dplay, dmusic, xaudio2/x3daudio, dxgi/d3d10/d3d11), DirectShow and media,
-COM/OLE basics, and the shell.
+COM/OLE basics, the shell, and WMI.
 
 Sources: DEFINE_GUID(name, ...) and DEFINE_SHLGUID in .h files (uuids.h's OUR_GUID_ENTRY too),
 and `[uuid(...)] interface|coclass|dispinterface Name` in .idl files (IID_Name, CLSID_Name).
@@ -31,6 +31,8 @@ HEADERS = [
     ("dxdiag.h", "dxdiag"), ("xapofx.h", "xaudio2"), ("x3daudio.h", "xaudio2"),
     ("vfw.h", "vfw"), ("uuids.h", "dshow"), ("ksuuids.h", "dshow"), ("dmoreg.h", "dshow"),
     ("shlguid.h", "shell"), ("objbase.h", "com"), ("mfapi.h", "media"),
+    # CLSID_WbemLocator is declared only in wbemcli.idl's cpp_quote'd DEFINE_GUID.
+    ("wbemcli.idl", "wmi"),
 ]
 IDLS = [
     ("unknwn.idl", "com"), ("objidlbase.idl", "com"), ("objidl.idl", "com"), ("oaidl.idl", "com"),
@@ -43,6 +45,7 @@ IDLS = [
     ("qedit.idl", "dshow"), ("vmr9.idl", "dshow"), ("evr.idl", "dshow"), ("dmodshow.idl", "dshow"),
     ("mediaobj.idl", "dshow"), ("wmsdkidl.idl", "media"), ("mfobjects.idl", "media"),
     ("mfidl.idl", "media"),
+    ("wbemcli.idl", "wmi"),
     ("mmdeviceapi.idl", "mmdevapi"), ("audioclient.idl", "mmdevapi"),
     ("xaudio2.idl", "xaudio2"), ("xaudio2fx.idl", "xaudio2"), ("xapo.idl", "xaudio2"),
     ("dxgi.idl", "dxgi"), ("dxgi1_2.idl", "dxgi"), ("d3dcommon.idl", "d3d11"),

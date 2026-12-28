@@ -105,7 +105,7 @@ fn the_convention_text() {
     let check = format!("runtime::ir_mode_check!(long {});", runtime::exit_kind::ABI);
     assert!(m.contains(&check), "{m}");
     assert!(
-        m.contains("const _: () = assert!(runtime::tcir_long::ABI == 1);"),
+        m.contains("const _: () = assert!(runtime::tcir_long::ABI == 2);"),
         "{m}"
     );
     assert_eq!(
@@ -149,11 +149,11 @@ fn the_log_names_the_files_written() {
     );
 }
 
-/// rdtsc; ret, and nop; lock inc dword [rax]; rdtsc; ret.
+/// rdtsc; ret, and nop; lock adc dword [rax], ecx; rdtsc; ret.
 fn two_refused() -> State {
     state(&[
         (0x1000, &[0x0f, 0x31, 0xc3], None),
-        (0x1010, &[0x90, 0xf0, 0xff, 0x00, 0x0f, 0x31, 0xc3], None),
+        (0x1010, &[0x90, 0xf0, 0x11, 0x08, 0x0f, 0x31, 0xc3], None),
     ])
 }
 
@@ -179,7 +179,7 @@ fn a_refused_function_is_noted_with_every_reason() {
         refused,
         [
             (0x1000, "no test", Some((0x1000, Mnemonic::Rdtsc))),
-            (0x1010, "lock prefix", Some((0x1011, Mnemonic::Inc))),
+            (0x1010, "lock prefix", Some((0x1011, Mnemonic::Adc))),
             (0x1010, "no test", Some((0x1014, Mnemonic::Rdtsc))),
         ]
     );
@@ -191,7 +191,7 @@ fn a_refused_function_is_noted_with_every_reason() {
             .find(|(_, r)| r.at.map(|a| a.0) == Some(at));
         r.unwrap().1.text.to_lowercase()
     };
-    assert!(text(0x1011).contains("inc") && text(0x1011).contains("[rax]"));
+    assert!(text(0x1011).contains("adc") && text(0x1011).contains("[rax]"));
     assert!(text(0x1014).starts_with("rdtsc"));
     let (lowered, unlowered, gaps) = reports(&long);
     assert_eq!(lowered.lines().count(), 1);
@@ -201,7 +201,7 @@ fn a_refused_function_is_noted_with_every_reason() {
         lines,
         [
             "1000 no test 1000 Rdtsc",
-            "1010 lock prefix 1011 Inc",
+            "1010 lock prefix 1011 Adc",
             "1010 no test 1014 Rdtsc"
         ],
         "{unlowered}"
@@ -214,7 +214,7 @@ fn a_refused_function_is_noted_with_every_reason() {
         "{s}"
     );
     assert!(
-        s.contains("\"no test Rdtsc\": 2") && s.contains("\"lock prefix Inc\": 1"),
+        s.contains("\"no test Rdtsc\": 2") && s.contains("\"lock prefix Adc\": 1"),
         "{s}"
     );
 }
@@ -246,7 +246,7 @@ fn tc_fails_with_the_whole_list_of_what_is_not_lowered() {
     );
     assert!(
         lines[2].starts_with("  function 1010: 1011 ")
-            && lines[2].contains("inc")
+            && lines[2].contains("adc")
             && lines[2].ends_with(": lock prefix"),
         "{e}"
     );

@@ -1487,7 +1487,7 @@ fn key_room<'a>(
         spill.resize(n, HANDLE::null());
         return spill;
     }
-    buf.split_at_mut(n).0
+    buf.get_mut(..n).unwrap_or_default()
 }
 
 fn wait_on(

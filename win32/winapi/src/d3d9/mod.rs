@@ -1621,7 +1621,7 @@ fn detach_held_locked(st: &mut State, this: u32) -> bool {
 }
 
 /// The video memory the adapter reports (D3D9's GetAvailableTextureMem before anything is made).
-const VIDMEM_BYTES: u32 = 256 << 20;
+pub(crate) const VIDMEM_BYTES: u32 = 256 << 20;
 
 /// GetAvailableTextureMem: the adapter's memory less what D3DPOOL_DEFAULT surfaces, volumes and
 /// buffers take (Wine: dlls/wined3d/device.c wined3d_device_get_available_texture_mem;

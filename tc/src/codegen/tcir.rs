@@ -1656,9 +1656,11 @@ impl CodeGen<'_> {
         let mut has_mid: HashSet<u32> = HashSet::new();
         let mut first_x64: Option<(u32, String, String)> = None;
         let mut first_arm64: Option<(u32, String, String)> = None;
-        for (name, ll) in modules_for(&ir.regions, &resolve, plan, target) {
+        for (name, emitted) in modules_for_emitted(&ir.regions, &resolve, plan, target) {
+            let ll = emitted.ll;
             let target_kept = target_kept_for(&name, kept, wasm_kept);
-            llvm::handed(&ll)
+            emitted
+                .handed
                 .into_iter()
                 .for_each(|pc| need_for(target_kept, pc));
             if let Some(stem) = name.strip_suffix(".ll-x86_64")
@@ -2000,10 +2002,31 @@ pub(crate) fn modules_for<'a>(
 pub(super) fn modules_for_tso<'a>(
     regions: &'a [ir::Region],
     resolve: &'a dyn Fn(u32) -> Option<String>,
-    mut plan: llvm::Indirect<'a>,
+    plan: llvm::Indirect<'a>,
     target: Option<super::Target>,
     tso_setting: TsoSetting,
 ) -> impl Iterator<Item = (String, String)> + 'a {
+    modules_for_tso_emitted(regions, resolve, plan, target, tso_setting)
+        .map(|(name, e)| (name, e.ll))
+}
+
+pub(crate) fn modules_for_emitted<'a>(
+    regions: &'a [ir::Region],
+    resolve: &'a dyn Fn(u32) -> Option<String>,
+    plan: llvm::Indirect<'a>,
+    target: Option<super::Target>,
+) -> impl Iterator<Item = (String, llvm::Emitted)> + 'a {
+    let tso_setting = parse_tso(std::env::var("TC_TSO").ok().as_deref());
+    modules_for_tso_emitted(regions, resolve, plan, target, tso_setting)
+}
+
+pub(super) fn modules_for_tso_emitted<'a>(
+    regions: &'a [ir::Region],
+    resolve: &'a dyn Fn(u32) -> Option<String>,
+    mut plan: llvm::Indirect<'a>,
+    target: Option<super::Target>,
+    tso_setting: TsoSetting,
+) -> impl Iterator<Item = (String, llvm::Emitted)> + 'a {
     let non_x86_tso = match tso_setting {
         TsoSetting::On => true,
         TsoSetting::Off => false,
@@ -2024,24 +2047,26 @@ pub(super) fn modules_for_tso<'a>(
         let portable_tso = if emit_native { non_x86_tso } else { wasm_tso };
         let (ll, native) = if let Some(row) = plan.registers {
             plan.tso = portable_tso && !r.dos;
-            let ll = llvm::module_tc_portable(r, &by_pc, resolve, &plan);
+            let ll = llvm::module_tc_portable_emitted(r, &by_pc, resolve, &plan);
             plan.tso = x86_tso && !r.dos;
             let native = (emit_native && !r.dos)
-                .then(|| llvm::module_tc_body(r, &by_pc, resolve, &plan, row));
+                .then(|| llvm::module_tc_body_emitted(r, &by_pc, resolve, &plan, row));
             (ll, native)
         } else {
             plan.tso = portable_tso && !r.dos;
-            llvm::module_tc_linked(r, &by_pc, resolve, &plan)
+            llvm::module_tc_linked_emitted(r, &by_pc, resolve, &plan)
         };
-        let native = native.map(|ll| (format!("t_{:x}.ll-x86_64", r.pc), ll));
+        let native = native.map(|e| (format!("t_{:x}.ll-x86_64", r.pc), e));
         plan.tso = non_x86_tso && !r.dos;
         let arm64 = (emit_native && plan.registers.is_some() && !r.dos).then(|| {
-            let body = llvm::module_tc_body(r, &by_pc, resolve, &plan, &crate::calls::ARM64);
+            let body =
+                llvm::module_tc_body_emitted(r, &by_pc, resolve, &plan, &crate::calls::ARM64);
             (format!("t_{:x}.ll-aarch64", r.pc), body)
         });
         plan.tso = wasm_tso && !r.dos;
         let wasm = (emit_wasm && plan.registers.is_some() && !r.dos).then(|| {
-            let body = llvm::module_tc_body(r, &by_pc, resolve, &plan, &crate::calls::WASM32);
+            let body =
+                llvm::module_tc_body_emitted(r, &by_pc, resolve, &plan, &crate::calls::WASM32);
             (format!("t_{:x}.ll-wasm32", r.pc), body)
         });
         std::iter::once((format!("t_{:x}.ll", r.pc), ll))

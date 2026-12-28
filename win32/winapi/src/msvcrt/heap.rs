@@ -92,17 +92,23 @@ fn alloc_aligned(ctx: &mut Context, size: u64, alignment: u64) -> u32 {
 
 /// _aligned_malloc: EINVAL and NULL unless `alignment` is a power of two or 0 (as malloc's 16:
 /// Microsoft's msvcr71 and Wine's, tests_aligned.rs).
+// Microsoft: "_aligned_malloc" and msvcr71.dll 7.10; Wine: its recorded behaviour (msvcr71_aligned
+// probe, tests_aligned.rs).
 #[win32_derive::dllexport(cdecl)]
 pub fn _aligned_malloc(ctx: &mut Context, size: Uptr, alignment: Uptr) -> u32 {
     alloc_aligned(ctx, size.0, alignment.0)
 }
 
+// Microsoft: "_aligned_free" and msvcr71.dll 7.10; Wine: its recorded behaviour (msvcr71_aligned
+// probe, tests_aligned.rs).
 #[win32_derive::dllexport(cdecl)]
 pub fn _aligned_free(ctx: &mut Context, p: u32) {
     release(ctx, p);
 }
 
 /// _aligned_realloc: NULL allocates, size 0 frees; a failure leaves the block as it was.
+// Microsoft: "_aligned_realloc" and msvcr71.dll 7.10; Wine: its recorded behaviour (msvcr71_aligned
+// probe, tests_aligned.rs).
 #[win32_derive::dllexport(cdecl)]
 pub fn _aligned_realloc(ctx: &mut Context, p: u32, size: Uptr, alignment: Uptr) -> u32 {
     if p == 0 {

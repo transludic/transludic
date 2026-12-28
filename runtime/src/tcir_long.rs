@@ -13,7 +13,7 @@
 
 /// The version of the convention between long-mode compiled code and this file. Change it
 /// with any change to the offsets or to an entry's signature or meaning.
-pub const ABI: u32 = 1;
+pub const ABI: u32 = 2;
 
 #[cfg(feature = "x64")]
 pub use imp::*;
@@ -158,6 +158,34 @@ mod imp {
     #[unsafe(no_mangle)]
     pub unsafe extern "C-unwind" fn tcir_long_xchg(st: *mut u8, addr: u32, val: u64) -> u64 {
         unsafe { ctx_of(st) }.memory.atomic_swap::<u64>(addr, val)
+    }
+
+    /// A lock-prefixed read-modify-write of 8 bytes at `addr`, atomically (`op` is
+    /// `crate::tcir::LOCKED_*`): the old value back (the smaller sizes are tcir.rs's
+    /// `tcir_locked`).
+    ///
+    /// # Safety
+    /// As for `tcir_long_string`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C-unwind" fn tcir_long_locked(
+        st: *mut u8,
+        op: u32,
+        addr: u32,
+        val: u64,
+    ) -> u64 {
+        use crate::tcir::{
+            LOCKED_ADD, LOCKED_AND, LOCKED_NEG, LOCKED_OR, LOCKED_SUB, LOCKED_XOR, locked_rmw,
+        };
+        let m = &unsafe { ctx_of(st) }.memory;
+        locked_rmw::<u64>(m, addr, |a| match op {
+            LOCKED_ADD => a.wrapping_add(val),
+            LOCKED_SUB => a.wrapping_sub(val),
+            LOCKED_AND => a & val,
+            LOCKED_OR => a | val,
+            LOCKED_XOR => a ^ val,
+            LOCKED_NEG => 0u64.wrapping_sub(a),
+            _ => unreachable!("tcir_long_locked: op {op}"),
+        })
     }
 
     /// fld of an 80-bit float: its significand (`low`), and its sign and exponent.
