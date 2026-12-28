@@ -575,7 +575,13 @@ fn canvas_dialog_controls_do_not_paint_into_host_window() {
                 HWND::null(),
                 0,
             );
-            let pixels_addr = super::lock().window.as_mut().unwrap().ensure_pixels(ctx);
+            let canvas = super::lock()
+                .window
+                .as_mut()
+                .and_then(|w| w.try_ensure_pixels(ctx));
+            let Some(pixels_addr) = canvas else {
+                panic!("no canvas");
+            };
             let sentinel = 0x1122_3344u32;
             let count = 120usize * 80usize;
             for i in 0..count {

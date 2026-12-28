@@ -1198,28 +1198,23 @@ pub(crate) fn create_window_ex_plain(
         name_text(ctx, name, wide)
     };
     let [mut x, mut y, mut w, mut h] = xywh;
-    const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
+    // CW_USEDEFAULT, and the 16-bit one a Win16-era program passes.
+    let default = |v: i32| v == 0x8000_0000u32 as i32 || v == 0x8000;
     // Wine: dlls/win32u/window.c NtUserCreateWindowEx: CW_USEDEFAULT maps to 0 for WS_CHILD
     // and WS_POPUP windows; only overlapped windows receive default position and size.
+    // Recorded: user32_64_windows "createwindow 32768", "createwindow at 32768".
     if style & (WS_CHILD | WS_POPUP) != 0 {
-        if x == CW_USEDEFAULT {
-            x = 0;
-        }
-        if y == CW_USEDEFAULT {
-            y = 0;
-        }
-        if w == CW_USEDEFAULT {
-            w = 0;
-        }
-        if h == CW_USEDEFAULT {
-            h = 0;
+        for v in [&mut x, &mut y, &mut w, &mut h] {
+            if default(*v) {
+                *v = 0;
+            }
         }
     } else {
-        if x == CW_USEDEFAULT {
+        if default(x) {
             x = 0;
             y = 0;
         }
-        if w == CW_USEDEFAULT {
+        if default(w) {
             w = 640;
             h = 480;
         }

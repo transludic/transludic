@@ -18,6 +18,39 @@ use crate::{
     user32::{HCURSOR, HICON, HINSTANCE, HMENU, HWND, State, WM, lock},
 };
 
+/// The largest canvas side, and the largest canvas in pixels (8192x8192, THESEUS_SCREEN's
+/// largest screen). A larger window has no canvas: what is drawn on it is lost.
+const CANVAS_SIDE: u32 = 16384;
+const CANVAS_PIXELS: u32 = 8192 * 8192;
+
+/// The bytes of a `width`x`height` canvas; None for one larger than we hold.
+fn canvas_bytes(width: u32, height: u32) -> Option<u32> {
+    if width > CANVAS_SIDE || height > CANVAS_SIDE {
+        return None;
+    }
+    width
+        .checked_mul(height)
+        .filter(|&pixels| pixels <= CANVAS_PIXELS)?
+        .checked_mul(4)
+}
+
+/// A new canvas in the process heap; None (logged once) if it is too large or guest memory is
+/// gone. Windows takes any window size, so neither ends the program.
+fn alloc_canvas(ctx: &mut Context, width: u32, height: u32) -> Option<u32> {
+    let pixels = canvas_bytes(width, height).and_then(|bytes| {
+        kernel32::lock()
+            .process_heap
+            .try_alloc(&mut ctx.memory, bytes)
+    });
+    if pixels.is_none() {
+        crate::faked::faked!(
+            "user32",
+            "a window too large for a canvas, or no memory for one: what is drawn on it is lost"
+        );
+    }
+    pixels
+}
+
 pub struct Window {
     /// There is a single unique HWND for each window, it's not a refcounted handle.
     pub hwnd: HWND,
@@ -63,13 +96,14 @@ impl Window {
         self.guest_size = None;
         self.width = width;
         self.height = height;
-        self.host.resize(width, height);
+        self.host
+            .resize(width.min(CANVAS_SIDE), height.min(CANVAS_SIDE));
         if let Some(old_pixels) = self.pixels {
-            let new_pixels = width
-                .checked_mul(height)
-                .and_then(|n| n.checked_mul(4))
-                .filter(|&bytes| bytes != 0)
-                .map(|bytes| kernel32::lock().process_heap.alloc(&mut ctx.memory, bytes));
+            let new_pixels = if width == 0 || height == 0 {
+                None
+            } else {
+                alloc_canvas(ctx, width, height)
+            };
             self.pixels = new_pixels;
             self.surface = None;
             let to_free = {
@@ -95,23 +129,12 @@ impl Window {
         }
     }
 
-    pub fn ensure_pixels(&mut self, ctx: &mut Context) -> u32 {
-        *self.pixels.get_or_insert_with(|| {
-            let addr = kernel32::lock()
-                .process_heap
-                .alloc(&mut ctx.memory, self.width * self.height * 4);
-            addr
-        })
-    }
-
+    /// The canvas, made now if nothing has drawn yet; None if there can be none (alloc_canvas).
     pub fn try_ensure_pixels(&mut self, ctx: &mut Context) -> Option<u32> {
         if let Some(p) = self.pixels {
             return Some(p);
         }
-        let len = self.width.checked_mul(self.height)?.checked_mul(4)?;
-        let addr = kernel32::lock()
-            .process_heap
-            .try_alloc(&mut ctx.memory, len)?;
+        let addr = alloc_canvas(ctx, self.width, self.height)?;
         self.pixels = Some(addr);
         Some(addr)
     }
@@ -426,7 +449,9 @@ pub fn present_rgba_bottom_up(ctx: &mut Context, rgba: &[u8], width: u32, height
     let Some(window) = st.window.as_mut() else {
         return;
     };
-    let pixels = window.ensure_pixels(ctx);
+    let Some(pixels) = window.try_ensure_pixels(ctx) else {
+        return;
+    };
     let stride = 4 * width.min(window.width) as usize;
     for y in 0..height.min(window.height) {
         let src = &rgba[(height - 1 - y) as usize * 4 * width as usize..][..stride];
@@ -586,7 +611,7 @@ pub fn present_unread(ctx: &mut Context) {
     let Some(window) = st.window.as_mut() else {
         return;
     };
-    window.ensure_pixels(ctx);
+    window.try_ensure_pixels(ctx);
     STALE_3D.store(true, std::sync::atomic::Ordering::Relaxed);
     window.count_unread_frame();
 }
@@ -729,7 +754,7 @@ impl State {
             y,
             width,
             height,
-            host: host::host().create_window(name, width, height),
+            host: host::host().create_window(name, width.min(CANVAS_SIDE), height.min(CANVAS_SIDE)),
             pixels: None,
             surface: None,
             ddraw_primary: false,
@@ -1539,7 +1564,7 @@ fn class_background(ctx: &mut Context, hwnd: HWND) -> Option<COLORREF> {
 /// background. Only the host window has pixels here: another window's erase is taken as done
 /// (faked).
 ///
-/// H88: hold `user32::lock()` across `ensure_pixels` and the pixel fill so a concurrent
+/// H88: hold `user32::lock()` across `try_ensure_pixels` and the pixel fill so a concurrent
 /// `Window::fit` cannot free or reallocate the pixel buffer underneath.
 fn erase_background(ctx: &mut Context, hwnd: HWND) -> bool {
     let Some(color) = class_background(ctx, hwnd) else {
@@ -1549,15 +1574,16 @@ fn erase_background(ctx: &mut Context, hwnd: HWND) -> bool {
         let mut st = lock();
         match st.window.as_mut() {
             Some(window) if window.hwnd == hwnd => {
-                let pixels = window.ensure_pixels(ctx);
-                let count = (window.width as usize).saturating_mul(window.height as usize);
-                let px = color.to_pixel();
-                if let Some(bytes) =
-                    crate::guest::bytes_mut(&mut ctx.memory, pixels, count.saturating_mul(4))
-                {
-                    for p in bytes.chunks_exact_mut(4) {
-                        for (d, s) in p.iter_mut().zip(px) {
-                            *d = s;
+                if let Some(pixels) = window.try_ensure_pixels(ctx) {
+                    let count = (window.width as usize).saturating_mul(window.height as usize);
+                    let px = color.to_pixel();
+                    if let Some(bytes) =
+                        crate::guest::bytes_mut(&mut ctx.memory, pixels, count.saturating_mul(4))
+                    {
+                        for p in bytes.chunks_exact_mut(4) {
+                            for (d, s) in p.iter_mut().zip(px) {
+                                *d = s;
+                            }
                         }
                     }
                 }
@@ -1772,11 +1798,13 @@ pub(crate) fn new_window_dc(ctx: &mut Context, hwnd: u32) -> HDC {
     if let Some(window) = st.window.as_mut() {
         let Some(pixels) = window.try_ensure_pixels(ctx) else {
             drop(st);
-            let hdc = gdi32::CreateCompatibleDC(ctx, HDC::null());
-            if let Some(dc) = gdi32::lock().dcs.get_mut(hdc) {
-                dc.hwnd = hwnd;
-            }
-            return hdc;
+            // No canvas: a DC that clips everything.
+            let mut gdi = gdi32::lock();
+            let bitmap = gdi32::Bitmap::new_simple(0, 0, 0);
+            let (hbitmap, bitmap) = gdi.new_bitmap_handle(bitmap);
+            let mut dc = DC::new(hbitmap, bitmap);
+            dc.hwnd = hwnd;
+            return gdi.dcs.add(dc);
         };
         let bitmap = gdi32::Bitmap::new_simple(window.width, window.height, pixels);
         let mut gdi = gdi32::lock();
@@ -1811,9 +1839,13 @@ pub(crate) fn refresh_window_dc(ctx: &mut Context, hdc: HDC, hwnd: u32) {
     // the host moved, and whatever the pixels do.
     let client = client_rect_of(HWND::from_raw(hwnd));
     let mut st = lock();
-    let host_buf = st.window.as_mut().and_then(|window| {
-        let pixels = window.try_ensure_pixels(ctx)?;
-        Some((window.width, window.height, pixels))
+    let host_buf = st.window.as_mut().map(|window| {
+        match window.try_ensure_pixels(ctx) {
+            Some(pixels) => (window.width, window.height, pixels),
+            // No canvas: a bitmap that clips everything, not the one the DC had (freed
+            // when the window was resized).
+            None => (0, 0, 0),
+        }
     });
     let mut gdi = gdi32::lock();
     let Some(dc) = gdi.dcs.get_mut(hdc) else {

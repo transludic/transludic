@@ -271,7 +271,9 @@ fn sized_by_user(ctx: &mut Context, hwnd: HWND) {
         && let Some(w) = lock().window.as_mut().filter(|w| w.hwnd == hwnd)
         && !w.mode_pinned()
     {
-        w.host.resize(cw.max(1) as u32, ch.max(1) as u32);
+        // (A side the host can't make is cut: window.rs CANVAS_SIDE.)
+        w.host
+            .resize(cw.max(1).min(16384) as u32, ch.max(1).min(16384) as u32);
     }
 }
 
