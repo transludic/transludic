@@ -23,7 +23,8 @@ fn export_kinds(srcs: &[PathBuf], more: &[Row]) {
 }
 
 /// A builtin that no source text shows: its name in the tables, and its functions' paths in the
-/// crate that includes the tables. Implemented; the bytes it pops: not known.
+/// crate that includes the tables. Implemented; the bytes it pops: not known; it takes the arguments
+/// of 64-bit programs whole.
 #[derive(Clone)]
 struct Row {
     key: String,
@@ -114,6 +115,12 @@ fn export_tables(srcs: &[PathBuf], more: &[Row]) -> (String, String) {
                 }
                 root_of.insert(key.clone(), root);
                 if derived || text.contains(&format!("pub fn {func}_win64(ctx: &mut Context)")) {
+                    assert!(
+                        derived || text.contains(&format!("pub const {func}_CUT64: u32 =")),
+                        "winapi build.rs: {key}: `{func}_win64` is written by hand, so beside it has to \
+                         be `pub const {func}_CUT64: u32`: the arguments (bit 0: the first) of which it \
+                         takes 32 bits only"
+                    );
                     wide.insert(key.clone());
                 }
                 entries.push((key, value, pops));
@@ -183,6 +190,20 @@ fn export_tables(srcs: &[PathBuf], more: &[Row]) -> (String, String) {
             ));
         } else {
             table.push_str("    None,\n");
+        }
+    }
+    table.push_str(
+        "];\n\
+         /// By the same index, the arguments (bit 0: the first) of which the function takes 32 bits\n\
+         /// only from a 64-bit program (`<func>_CUT64`); u32::MAX: not known (printf's family).\n\
+         #[cfg(feature = \"x64\")]\n\
+         pub const BUILTIN_CUT64: &[u32] = &[\n",
+    );
+    for (key, ..) in &entries {
+        if wide.contains(key) {
+            table.push_str(&format!("    crate::{key}_CUT64,\n"));
+        } else {
+            table.push_str("    0,\n");
         }
     }
     table.push_str("];\n");

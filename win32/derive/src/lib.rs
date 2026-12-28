@@ -440,6 +440,11 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     }
     let stub_const = format_ident!("{}_STUB", func.sig.ident);
     let name = func.sig.ident;
+    // printf's and scanf's families (wsprintfA too) take a list of any length, which the body reads.
+    let own_args = func.sig.inputs.len() == 1
+        && ["printf", "scanf"]
+            .iter()
+            .any(|n| name.to_string().contains(n));
     let mut args = Vec::new();
     let return_addr = format_ident!("return_addr");
     let u32_ty = syn::parse::<syn::Type>(quote!(u32).into()).unwrap();
@@ -472,6 +477,8 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
     // The Win64 wrapper reads the same arguments from 8-byte slots (see fetch_args64).
     let mut stack_bytes = 0u32;
     let mut fetch_args64 = vec![];
+    // The arguments cut to 32 bits in a 64-bit program, a bit for each.
+    let mut cut64 = vec![];
     let fetch_args = {
         let mut v = vec![];
         for (i, (arg, ty)) in args.iter().enumerate() {
@@ -523,12 +530,22 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
                 fetch_args64.push(quote! {
                     let #arg = <#ty>::from_abi64(ctx.memory.read::<u64>(sp + #offset64));
                 });
+                let bit = 1u32.checked_shl(xmm as u32).unwrap_or(0);
+                cut64.push(quote! {
+                    | if <#ty as ::winapi::FromABIParam>::WHOLE { 0 } else { #bit }
+                });
                 stack_bytes += 4;
             }
         }
         quote!(#(#v)*)
     };
     let fetch_args64 = quote!(#(#fetch_args64)*);
+    let cut64 = if own_args {
+        quote!(u32::MAX)
+    } else {
+        quote!(0u32 #(#cut64)*)
+    };
+    let cut64_const = format_ident!("{}_CUT64", name);
     // The 32-bit wrapper pops the return address, and for stdcall the arguments too.
     let pop32 = if cdecl { 4 } else { stack_bytes };
     let pops_const = format_ident!("{}_POPS", name);
@@ -669,6 +686,12 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
         }
 
         ::winapi::__win64! {
+            /// The arguments (bit 0: the first) of which the function takes 32 bits only, as
+            /// integers. Not: `u64`, `Uptr` and `Iptr`, which are whole, and floats. u32::MAX: the
+            /// body reads its arguments itself (printf), not known.
+            #[doc(hidden)]
+            #[allow(non_upper_case_globals)]
+            pub const #cut64_const: u32 = #cut64;
             /// The same function called from 64-bit code (Win64 convention): arguments in rcx,
             /// rdx, r8, r9 and then the stack, result in rax, the caller pops the arguments.
             /// Only when winapi is built with the x64 feature (64-bit programs).

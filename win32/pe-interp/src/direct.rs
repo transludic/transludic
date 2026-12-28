@@ -439,6 +439,20 @@ fn refuse(ctx: &Context, at: u32) {
 
 static mut OLD: [Option<libc::sigaction>; 32] = [None; 32];
 
+/// The library that a host address is in, and where in it.
+fn host_place(at: usize) -> String {
+    // Safety: dladdr fills `info`, whose name is the loader's and stays.
+    unsafe {
+        let mut info: libc::Dl_info = std::mem::zeroed();
+        if libc::dladdr(at as *const _, &mut info) == 0 || info.dli_fname.is_null() {
+            return format!("{at:#x}");
+        }
+        let path = std::ffi::CStr::from_ptr(info.dli_fname).to_string_lossy();
+        let name = path.rsplit('/').next().unwrap_or_default();
+        format!("{name}+{:#x}", at.wrapping_sub(info.dli_fbase as usize))
+    }
+}
+
 /// A fault in the program's code, or of ours on an address the program gave: say where and end
 /// the run. (No exception is raised in the program.) Others go to the handler before ours.
 extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c_void) {
@@ -490,6 +504,17 @@ extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c
         );
         // Safety: ends the process.
         unsafe { libc::_exit(101) };
+    }
+    // Host code: a driver's, a library's or ours. (Its own message has a thread out of stack, from
+    // the handlers before ours.)
+    if !host::stack::is_host_stack_guard(at) {
+        let running = crate::calls64::running();
+        eprintln!(
+            "THESEUS_FAIL {{\"kind\":\"exception\",\"signal\":{sig},\"at\":\"host code {}\",\
+             \"address\":\"{at:#x}\",\"last\":\"{}\"}}",
+            host_place(rip as usize),
+            running.as_deref().unwrap_or("none on this thread")
+        );
     }
     // Safety: OLD was filled before this handler was installed and isn't written since.
     unsafe {
