@@ -110,10 +110,16 @@ impl Drop for Running {
     }
 }
 
-/// The name of the builtin that runs on this thread (for a signal handler).
-pub fn running() -> Option<String> {
+/// The name of the builtin that runs on this thread, for a signal handler: it allocates nothing and
+/// waits for no lock, so a missing import has no name here.
+pub fn running() -> Option<&'static str> {
     let at = RUNNING.get();
-    (at != 0).then(|| name_at(at))
+    if at == 0 {
+        return None;
+    }
+    let call = CALLS.get().zip(crate::builtin_index(at));
+    let call = call.and_then(|(calls, i)| calls.get(i));
+    Some(call.map_or("a missing import", |c| c.name))
 }
 
 /// The builtin this thread's program called last (a signal handler asks too).
@@ -233,6 +239,10 @@ pub fn no_entry(_ctx: &mut Context) -> runtime::Cont {
 #[cfg(test)]
 #[path = "tests_review_calls64.rs"]
 mod tests_review;
+
+#[cfg(test)]
+#[path = "tests_review2_calls64.rs"]
+mod tests_review2;
 
 #[cfg(test)]
 mod tests {

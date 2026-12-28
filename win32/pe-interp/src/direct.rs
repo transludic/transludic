@@ -439,18 +439,57 @@ fn refuse(ctx: &Context, at: u32) {
 
 static mut OLD: [Option<libc::sigaction>; 32] = [None; 32];
 
-/// The library that a host address is in, and where in it.
-fn host_place(at: usize) -> String {
+/// A line for stderr that needs no memory of malloc's: the thread it is about may hold the heap's
+/// lock. What doesn't fit is left out.
+struct Line {
+    text: [u8; 1024],
+    len: usize,
+}
+
+impl Line {
+    fn push(&mut self, bytes: impl Iterator<Item = u8>) {
+        for (to, from) in self.text.iter_mut().skip(self.len).zip(bytes) {
+            *to = from;
+            self.len += 1;
+        }
+    }
+
+    /// Write it, with its end.
+    fn say(mut self) {
+        self.len = self.len.min(self.text.len() - 1);
+        self.push(std::iter::once(b'\n'));
+        // Safety: `text` has `len` bytes. (An error has nowhere to go.)
+        unsafe { libc::write(2, self.text.as_ptr().cast(), self.len) };
+    }
+}
+
+impl std::fmt::Write for Line {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.push(s.bytes());
+        Ok(())
+    }
+}
+
+/// Add the library that a host address is in, and where in it. (dladdr allocates nothing.)
+fn host_place(line: &mut Line, at: usize) {
+    use std::fmt::Write;
     // Safety: dladdr fills `info`, whose name is the loader's and stays.
-    unsafe {
+    let base = unsafe {
         let mut info: libc::Dl_info = std::mem::zeroed();
         if libc::dladdr(at as *const _, &mut info) == 0 || info.dli_fname.is_null() {
-            return format!("{at:#x}");
+            0
+        } else {
+            let path = std::ffi::CStr::from_ptr(info.dli_fname).to_bytes();
+            let name = path.rsplit(|c| *c == b'/').next().unwrap_or_default();
+            line.push(name.iter().map(|&c| match c {
+                b'"' | b'\\' | 0..0x20 => b'?',
+                c => c,
+            }));
+            line.push(std::iter::once(b'+'));
+            info.dli_fbase as usize
         }
-        let path = std::ffi::CStr::from_ptr(info.dli_fname).to_string_lossy();
-        let name = path.rsplit('/').next().unwrap_or_default();
-        format!("{name}+{:#x}", at.wrapping_sub(info.dli_fbase as usize))
-    }
+    };
+    let _ = write!(line, "{:#x}", at.wrapping_sub(base));
 }
 
 /// A fault in the program's code, or of ours on an address the program gave: say where and end
@@ -508,13 +547,23 @@ extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c
     // Host code: a driver's, a library's or ours. (Its own message has a thread out of stack, from
     // the handlers before ours.)
     if !host::stack::is_host_stack_guard(at) {
-        let running = crate::calls64::running();
-        eprintln!(
-            "THESEUS_FAIL {{\"kind\":\"exception\",\"signal\":{sig},\"at\":\"host code {}\",\
-             \"address\":\"{at:#x}\",\"last\":\"{}\"}}",
-            host_place(rip as usize),
-            running.as_deref().unwrap_or("none on this thread")
+        use std::fmt::Write;
+        let mut line = Line {
+            text: [0; 1024],
+            len: 0,
+        };
+        // (`Line` never refuses.)
+        let _ = write!(
+            line,
+            "THESEUS_FAIL {{\"kind\":\"exception\",\"signal\":{sig},\"at\":\"host code "
         );
+        host_place(&mut line, rip as usize);
+        let _ = write!(
+            line,
+            "\",\"address\":\"{at:#x}\",\"last\":\"{}\"}}",
+            crate::calls64::running().unwrap_or("none on this thread")
+        );
+        line.say();
     }
     // Safety: OLD was filled before this handler was installed and isn't written since.
     unsafe {
@@ -535,6 +584,10 @@ extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests_review2_direct.rs"]
+mod tests_review2;
 
 #[cfg(test)]
 mod tests {

@@ -530,10 +530,13 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
                 fetch_args64.push(quote! {
                     let #arg = <#ty>::from_abi64(ctx.memory.read::<u64>(sp + #offset64));
                 });
-                let bit = 1u32.checked_shl(xmm as u32).unwrap_or(0);
-                cut64.push(quote! {
-                    | if <#ty as ::winapi::FromABIParam>::WHOLE { 0 } else { #bit }
-                });
+                // (An f32 on the stack has no more than the 4 bytes.)
+                if !matches!(ty, Type::Path(p) if p.path.is_ident("f32")) {
+                    let bit = 1u32.checked_shl(xmm as u32).unwrap_or(0);
+                    cut64.push(quote! {
+                        | if <#ty as ::winapi::FromABIParam>::WHOLE { 0 } else { #bit }
+                    });
+                }
                 stack_bytes += 4;
             }
         }
