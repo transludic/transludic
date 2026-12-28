@@ -334,3 +334,6 @@ fn x11_focus_when_the_renderer_comes() {
         assert_eq!(focus(host), [""; 0], "the focus never changed hands");
     });
 }
+
+#[path = "sdl_tests_window_review2.rs"]
+mod second;

@@ -312,6 +312,17 @@ fn upload(texture: *mut sdl::render::SDL_Texture, pixels: &[u8], stride: u32) ->
     }
 }
 
+/// A surface is to be shown whose pixels went with the renderer: only those drawn since vulkan-1
+/// was loaded are kept (deusex-web issue 3607). Or nothing was drawn in it yet.
+fn not_kept() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        log::warn!(
+            "a 2D picture isn't shown: nothing was drawn in it since the program loaded vulkan-1"
+        );
+    });
+}
+
 /// SDL's render drivers for a window that Vulkan may take over, best first. Not OpenGL's: they put
 /// another native window in the place of the one there is, which the program would hear as the
 /// player leaving it and coming back, and on Wayland their EGL surface stays on it.
@@ -353,6 +364,15 @@ impl View {
                 super::metal::remove(layer)
             }
             self.native = None;
+            // The software renderer shows its picture through another one, OpenGL's first, unless
+            // told not to (SDL_video.c SDL_CreateWindowTexture); macOS has no other way.
+            #[cfg(not(target_os = "macos"))]
+            if uses_vulkan() {
+                sdl::hints::SDL_SetHint(
+                    sdl::hints::SDL_HINT_FRAMEBUFFER_ACCELERATION,
+                    c"0".as_ptr(),
+                );
+            }
             let names = renderers();
             let name = match uses_vulkan() {
                 true => names.as_ptr(),
@@ -677,14 +697,16 @@ impl Window {
             return;
         }
         if v.renderer.is_null() {
-            if let Some(frame) = &surface.kept {
-                self.render_later(&mut v, frame);
+            match &surface.kept {
+                Some(frame) => self.render_later(&mut v, frame),
+                None => not_kept(),
             }
             return;
         }
         if surface.made != v.made {
             // (A renderer that came after its pixels.)
             let Some(kept) = surface.kept.take() else {
+                not_kept();
                 return;
             };
             surface.upload(&v, &kept.pixels, kept.stride);
@@ -717,6 +739,12 @@ impl Window {
     #[doc(hidden)]
     pub fn resizable(&self) -> bool {
         lock(&self.0.view).resizable
+    }
+
+    /// For user32's tests, which have no host window: as if a picture was drawn over Vulkan's.
+    #[doc(hidden)]
+    pub fn pretend_hidden(&self) {
+        lock(&self.0.view).hidden = true;
     }
 
     /// Whether a picture was drawn in 2D and not shown, since the last call, because Vulkan draws

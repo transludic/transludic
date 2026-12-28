@@ -313,3 +313,6 @@ fn hidden_stays_hidden() {
         assert_eq!(shown, [false; 3], "minimized, restored, maximized");
     });
 }
+
+#[path = "tests_vulkan_window_review2.rs"]
+mod second;

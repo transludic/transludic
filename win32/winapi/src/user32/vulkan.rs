@@ -3,6 +3,8 @@
 //! host's. All of it only in a program that loaded vulkan-1; others get none of these messages.
 // provenance-default: clean (Microsoft: WM_SIZE, "DPI awareness"; the Vulkan specification)
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+
 use runtime::Context;
 
 use super::{HWND, lock};
@@ -102,18 +104,18 @@ pub fn vulkan_extent(hwnd: HWND) -> Option<(u32, u32)> {
     })
 }
 
+/// The window that was maximized when the user minimized it, until its next state (Microsoft,
+/// WINDOWPLACEMENT: WPF_RESTORETOMAXIMIZED).
+static BACK_TO_MAXIMIZED: AtomicU32 = AtomicU32::new(0);
+
 /// The host window's size or state changed; told to the program on its window's thread, in
 /// PeekMessage or GetMessage (message.rs deliver_host_focus).
 pub(super) fn host_size(ctx: &mut Context, what: u32) {
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
     const SW_SHOWMAXIMIZED: u32 = 3;
     const SW_MINIMIZE: u32 = 6;
     const SW_RESTORE: u32 = 9;
     /// The host's window is maximized or was when it was minimized.
     static HOST_MAXIMIZED: AtomicBool = AtomicBool::new(false);
-    /// The window that was maximized when the user minimized it (Microsoft, WINDOWPLACEMENT:
-    /// WPF_RESTORETOMAXIMIZED).
-    static BACK_TO_MAXIMIZED: AtomicU32 = AtomicU32::new(0);
     let Some(hwnd) = super::window::host_window_hwnd() else {
         return;
     };
@@ -127,15 +129,16 @@ pub(super) fn host_size(ctx: &mut Context, what: u32) {
         return host_size_of_single_window(ctx, hwnd, what);
     }
     // (Only the program maximized it: the host's window has that size, but not that state.)
-    let back = minimized && !host_maximized && BACK_TO_MAXIMIZED.swap(0, Relaxed) == hwnd.to_raw();
+    let back = minimized && !host_maximized && BACK_TO_MAXIMIZED.load(Relaxed) == hwnd.to_raw();
     let show = match what {
         MINIMIZED if !minimized => SW_MINIMIZE,
         MAXIMIZED if minimized || !maximized => SW_SHOWMAXIMIZED,
         RESTORED if back => SW_SHOWMAXIMIZED,
         RESTORED if minimized || maximized => SW_RESTORE,
         // (While minimized its client area is empty, whatever the host's window measures.)
-        SIZED if !minimized => return sized_by_user(ctx, hwnd),
-        _ => return,
+        _ if minimized || what == MINIMIZED => return,
+        // The state is the program's already, but the size may have come with it.
+        _ => return sized_by_user(ctx, hwnd),
     };
     if !super::IsWindowVisible(ctx, hwnd) {
         // ShowWindow would show it.
@@ -144,13 +147,20 @@ pub(super) fn host_size(ctx: &mut Context, what: u32) {
             "user32",
             "the user minimizes, maximizes or restores the host's window while the program's is hidden: the program isn't told"
         );
+        if what != MINIMIZED && !minimized {
+            sized_by_user(ctx, hwnd);
+        }
         return;
     }
-    if what == MINIMIZED {
-        BACK_TO_MAXIMIZED.store(if maximized { hwnd.to_raw() } else { 0 }, Relaxed);
-    }
+    let back_to = match what {
+        MINIMIZED if maximized => hwnd.to_raw(),
+        _ => 0,
+    };
+    BACK_TO_MAXIMIZED.store(back_to, Relaxed);
     let size = match what {
         MINIMIZED => None,
+        // Under a display mode the picture has the mode's size.
+        _ if lock().window.as_ref().is_some_and(|w| w.mode_pinned()) => None,
         _ => host_client_size(),
     };
     BY_HOST.set(Some((hwnd.to_raw(), size)));
@@ -174,8 +184,12 @@ pub(super) fn state_rect(ctx: &mut Context, hwnd: u32, rect: [i32; 4]) -> [i32; 
     if !uses_vulkan() {
         return rect;
     }
+    // (Once: what the window's procedure does meanwhile is the program's own.)
     let by_host = BY_HOST.get().filter(|h| h.0 == hwnd);
-    if by_host.is_none() && super::window::host_window_hwnd().map(|h| h.to_raw()) == Some(hwnd) {
+    if by_host.is_some() {
+        BY_HOST.set(None);
+    } else if super::window::host_window_hwnd().map(|h| h.to_raw()) == Some(hwnd) {
+        BACK_TO_MAXIMIZED.store(0, Relaxed);
         crate::faked::faked!(
             kind: "differs",
             "user32",
@@ -185,7 +199,6 @@ pub(super) fn state_rect(ctx: &mut Context, hwnd: u32, rect: [i32; 4]) -> [i32; 
     let Some((_, Some((width, height)))) = by_host else {
         return rect;
     };
-    BY_HOST.set(None);
     let h = HWND::from_raw(hwnd);
     let menu = super::GetMenu(ctx, h) != 0;
     let Some((style, ex_style)) = super::wnd::with_window(h, |w| (w.style, w.ex_style)) else {
