@@ -1782,9 +1782,13 @@ impl Drop for Waiting {
         match self {
             Waiting::Main => MAIN_WAIT.store(AWAKE, Relaxed),
             Waiting::Other { tid, .. } => nappers(|list| {
-                if let Some(i) = list.iter().position(|t| t == tid) {
-                    list.swap_remove(i);
-                }
+                // (One entry of this thread's.)
+                let mut found = false;
+                list.retain(|t| {
+                    let this = !found && t == tid;
+                    found |= this;
+                    !this
+                });
             }),
         }
     }
@@ -1938,7 +1942,7 @@ fn get_main_message() -> MSG {
         }
         // Input is looked for again at least every 10 ms meanwhile; other threads run. A
         // message posted, or sent by another thread, ends the nap at once.
-        let ms = next.unwrap_or(nap_ms()).clamp(1, nap_ms());
+        let ms = next.unwrap_or(nap_ms()).min(nap_ms()).max(1);
         #[cfg(test)]
         after_look();
         nap(MAIN_THREAD_ID, ms, &waiting);
@@ -2005,7 +2009,8 @@ fn get_filtered_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> Op
         // Input is looked for again at least every 10 ms meanwhile; other threads run.
         let ms = super::misc::next_timer_in()
             .unwrap_or(nap_ms())
-            .clamp(1, nap_ms());
+            .min(nap_ms())
+            .max(1);
         nap(ctx.thread_id, ms, &waiting);
     }
 }
