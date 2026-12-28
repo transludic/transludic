@@ -2316,7 +2316,7 @@ pub(super) fn write_file_at(
                 "WriteFile on a socket: fails, ERROR_NOT_SUPPORTED (Windows writes to the socket)"
             );
             super::set_last_error(50); // ERROR_NOT_SUPPORTED
-            return 0;
+            return false;
         }
         log::warn!("WriteFile({hFile:x}): unknown handle");
         drop(kernel32);
