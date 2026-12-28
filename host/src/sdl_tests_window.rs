@@ -202,9 +202,12 @@ fn taken_over_from_another_thread() {
 
 /// sdl_tests_present.c: a swapchain on this window, presented from; and what the X server shows.
 struct Presenter {
-    present: unsafe extern "C" fn(*mut std::ffi::c_void, u64, u32) -> i32,
-    pixel: unsafe extern "C" fn(*mut std::ffi::c_void, u64) -> u32,
+    present: PresentFn,
+    pixel: PixelFn,
 }
+
+type PresentFn = unsafe extern "C" fn(*mut std::ffi::c_void, u64, u32) -> i32;
+type PixelFn = unsafe extern "C" fn(*mut std::ffi::c_void, u64) -> u32;
 
 impl Presenter {
     fn new() -> Presenter {
@@ -225,8 +228,8 @@ impl Presenter {
             let (present, pixel) = (of(c"present"), of(c"pixel"));
             std::fs::remove_file(&lib).unwrap();
             Presenter {
-                present: std::mem::transmute::<unsafe extern "C" fn(), _>(present),
-                pixel: std::mem::transmute::<unsafe extern "C" fn(), _>(pixel),
+                present: std::mem::transmute::<unsafe extern "C" fn(), PresentFn>(present),
+                pixel: std::mem::transmute::<unsafe extern "C" fn(), PixelFn>(pixel),
             }
         }
     }
