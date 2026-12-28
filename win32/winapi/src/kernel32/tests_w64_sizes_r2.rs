@@ -184,13 +184,7 @@ fn virtual_functions() {
         };
         for size in [HUGE, MAX] {
             let got = answer(ctx, |c| u32::from(VirtualProtect(c, p, size, 2, OUT)));
-            rows.differs(
-                format!("VirtualProtect {size:#x}"),
-                got,
-                (0, 87),
-                (0, 487),
-                "a range past the allocation is ERROR_INVALID_ADDRESS here",
-            );
+            rows.same(format!("VirtualProtect {size:#x}"), got, (0, 87));
             assert_eq!(query(ctx), (0x1000, 4, 0x3000));
             let got = answer(ctx, |c| {
                 u32::from(VirtualFree(c, crate::Ptr::new(p), size, 0x4000))
@@ -453,8 +447,8 @@ fn attribute_list() {
 }
 
 /// Rows of huge_sizes.w64.wine.txt: "HeapAlloc of a fixed heap huge/max: 0, last error 8".
-/// LocalReAlloc has no row of its own: it answers as "GlobalReAlloc huge/max: 0, last error 8"
-/// (it is the same resize of the same blocks), "its size after it: 16".
+/// LocalReAlloc of a huge size, recorded from Wine after these: 0, error 8, the block keeps its
+/// size.
 #[cfg(feature = "x64")]
 #[test]
 fn fixed_heap_and_local_realloc_x64() {
