@@ -38,23 +38,85 @@ enum Net {
     Null,
     /// `off`: WSAStartup refused.
     Off,
+    /// `loopback`: host sockets that reach this machine only, between WSAStartup and the last
+    /// WSACleanup.
+    Loopback,
+    /// `host`: the same on the host's network.
+    Host,
 }
 
-/// Only unset and `null` give the network; `off` and any other value (warned about, once:
-/// LazyLock) refuse, as before the default changed.
+/// Unset, `null`, `loopback` and `host` give a network; `off` and any other value (warned about,
+/// once: LazyLock) refuse, as before the default changed.
 static NET: LazyLock<Net> = LazyLock::new(|| match host::env_var("THESEUS_NET").as_deref() {
     None => Net::Counted,
     Some("null") => Net::Null,
     Some("off") => Net::Off,
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    Some("loopback") => repeatable(Net::Loopback),
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    Some("host") => repeatable(Net::Host),
     Some(other) => {
         log::warn!(
-            "wsock32: THESEUS_NET={other:?} is not unset, \"null\" or \"off\": no network (WSAStartup refused)"
+            "wsock32: THESEUS_NET={other:?} is not a network here: no network (WSAStartup refused)"
         );
         Net::Off
     }
 });
 
-/// Successful WSAStartups not yet matched by a WSACleanup (Net::Counted; Wine's num_startup).
+/// A run that must repeat itself can't use the host's sockets: the null network instead.
+#[cfg(all(unix, not(target_family = "wasm")))]
+fn repeatable(net: Net) -> Net {
+    let why = ["THESEUS_VCLOCK", "THESEUS_REPLAY", "THESEUS_REPLAY_CAPTURE"]
+        .into_iter()
+        .find(|&var| host::env_var(var).is_some())
+        .or_else(|| crate::gil::deterministic_asked().then_some("deterministic turns"))
+        .or_else(|| crate::bot::on().then_some("a test bot"));
+    match why {
+        None => net,
+        Some(why) => {
+            log::warn!("wsock32: {why}: THESEUS_NET's network is not used, the null network is");
+            Net::Null
+        }
+    }
+}
+
+/// The host network selected, started or not.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) fn real_network() -> Option<Reach> {
+    match *NET {
+        Net::Loopback => Some(Reach::Loopback),
+        Net::Host => Some(Reach::Host),
+        Net::Counted | Net::Null | Net::Off => None,
+    }
+}
+
+/// The host network, while a WSAStartup is unmatched.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) fn real_running() -> Option<Reach> {
+    real_network().filter(|_| STARTUPS.load(Ordering::Relaxed) > 0)
+}
+
+/// Either DLL's WSAStartup on a host network.
+#[cfg(all(unix, not(target_family = "wasm")))]
+pub(crate) fn start_real(ctx: &mut Context, version: u32, data: u32) -> u32 {
+    let before = crate::last_error::read_last_error(ctx);
+    let wide = ctx.cpu.long_mode();
+    let ret = fill_startup(ctx, version, data, wide);
+    if ret == 0 {
+        count_startup();
+    }
+    crate::kernel32::set_last_error(before);
+    log::info!("WSAStartup({version:#x}) = {ret}: host sockets");
+    ret
+}
+
+/// One more unmatched WSAStartup. A count past u32::MAX stays at the maximum.
+fn count_startup() {
+    let _ = STARTUPS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
+}
+
+/// Successful WSAStartups not yet matched by a WSACleanup (Wine's num_startup; one count for
+/// both DLLs on a host network, wsock32's alone on the counted null network).
 static STARTUPS: AtomicU32 = AtomicU32::new(0);
 
 /// Whether the null network is running: calls on sockets answer on it (here and in ws2_32).
@@ -62,22 +124,25 @@ pub(crate) fn null() -> bool {
     match *NET {
         Net::Null => true,
         Net::Counted => STARTUPS.load(Ordering::Relaxed) > 0,
-        Net::Off => false,
+        Net::Off | Net::Loopback | Net::Host => false,
     }
 }
 
-/// WSACleanup on the counted null network: one startup fewer; false when none is left to end
+/// WSACleanup on a counted network: one startup fewer; false when none is left to end
 /// (the caller then answers as before startup).
 // provenance: wine-informed dlls/ws2_32/socket.c WSACleanup
 // Wine: dlls/ws2_32/socket.c WSACleanup (num_startup)
 pub(crate) fn end_startup() -> bool {
-    *NET == Net::Counted
+    matches!(*NET, Net::Counted | Net::Loopback | Net::Host)
         && STARTUPS
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok()
 }
 
 use crate::ws2_32::null_net;
+
+#[cfg(all(unix, not(target_family = "wasm")))]
+use crate::ws2_32::net::addr::Reach;
 
 /// A null-network call that succeeds.
 fn ok(name: &str) -> i32 {
@@ -97,6 +162,11 @@ const WSAVERNOTSUPPORTED: u32 = 10092;
 // provenance: wine-informed dlls/ws2_32/socket.c WSAStartup
 // Wine: dlls/ws2_32/socket.c WSAStartup; dlls/ws2_32/tests/protocol.c test_startup
 fn null_startup(ctx: &mut Context, version: u32, data: u32) -> u32 {
+    fill_startup(ctx, version, data, false)
+}
+
+/// null_startup's WSADATA and result, in the 32-bit layout or the 64-bit one (`wide`).
+fn fill_startup(ctx: &mut Context, version: u32, data: u32, wide: bool) -> u32 {
     let (major, minor) = (version & 0xff, (version >> 8) & 0xff);
     if data != 0 {
         let w_version: u16 = if major == 0 || major > 2 || (major == 2 && minor > 2) {
@@ -108,15 +178,21 @@ fn null_startup(ctx: &mut Context, version: u32, data: u32) -> u32 {
         };
         let (max_sockets, max_udp): (u16, u16) = if major == 1 { (32767, 65467) } else { (0, 0) };
         // WSADATA (x86) offsets: wVersion 0, wHighVersion 2, szDescription[257] 4,
-        // szSystemStatus[129] 261, iMaxSockets 390, iMaxUdpDg 392, lpVendorInfo 396. Wine
-        // strcpy()s the strings, so the bytes after each NUL stay as they were.
+        // szSystemStatus[129] 261, iMaxSockets 390, iMaxUdpDg 392, lpVendorInfo 396; the
+        // 64-bit layout has the two counts and the pointer before the strings. Wine strcpy()s
+        // the strings, so the bytes after each NUL stay as they were.
+        let [description, status, sockets_at, udp_at]: [u32; 4] = if wide {
+            [16, 273, 4, 6]
+        } else {
+            [4, 261, 390, 392]
+        };
         let fields: [(u32, &[u8]); 6] = [
             (0, &w_version.to_le_bytes()),
             (2, &0x0202u16.to_le_bytes()),
-            (4, b"WinSock 2.0\0"),
-            (261, b"Running\0"),
-            (390, &max_sockets.to_le_bytes()),
-            (392, &max_udp.to_le_bytes()),
+            (description, b"WinSock 2.0\0"),
+            (status, b"Running\0"),
+            (sockets_at, &max_sockets.to_le_bytes()),
+            (udp_at, &max_udp.to_le_bytes()),
         ];
         for (offset, bytes) in fields {
             let written = data
@@ -167,14 +243,17 @@ pub fn WSAStartup(ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) -> 
     if net == Net::Off {
         return ws2_32::WSAStartup(ctx, wVersionRequested, lpWSAData) as u32;
     }
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if matches!(net, Net::Loopback | Net::Host) {
+        return start_real(ctx, wVersionRequested, lpWSAData);
+    }
     crate::faked::faked!(
         "wsock32",
         "WSAStartup: a null network, sockets that send nowhere and receive nothing (Wine reaches the host's network)"
     );
     let ret = null_startup(ctx, wVersionRequested, lpWSAData);
     if ret == 0 && net == Net::Counted {
-        // A count past u32::MAX startups stays at the maximum.
-        let _ = STARTUPS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
+        count_startup();
     }
     log::info!("wsock32: WSAStartup({wVersionRequested:#x}) = {ret}: null network");
     ret

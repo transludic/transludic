@@ -2081,6 +2081,16 @@ pub fn ReadFile(
         return true;
     }
     let Some(Object::File(file)) = kernel32.objects.get_mut(hFile) else {
+        #[cfg(all(unix, not(target_family = "wasm")))]
+        if matches!(kernel32.objects.get(hFile), Some(Object::Socket(_))) {
+            drop(kernel32);
+            crate::faked::faked!(
+                "kernel32",
+                "ReadFile on a socket: fails, ERROR_NOT_SUPPORTED (Windows reads from the socket)"
+            );
+            super::set_last_error(50); // ERROR_NOT_SUPPORTED
+            return false;
+        }
         log::warn!("ReadFile({hFile:?}): unknown handle");
         drop(kernel32);
         // Wine: Nt*File on a handle that isn't a file: STATUS_INVALID_HANDLE.
@@ -2255,6 +2265,19 @@ pub fn WriteFile(
         return written(ctx);
     }
     let Some(Object::File(file)) = kernel32.objects.get(crate::HANDLE::from_raw(hFile)) else {
+        #[cfg(all(unix, not(target_family = "wasm")))]
+        if matches!(
+            kernel32.objects.get(crate::HANDLE::from_raw(hFile)),
+            Some(Object::Socket(_))
+        ) {
+            drop(kernel32);
+            crate::faked::faked!(
+                "kernel32",
+                "WriteFile on a socket: fails, ERROR_NOT_SUPPORTED (Windows writes to the socket)"
+            );
+            super::set_last_error(50); // ERROR_NOT_SUPPORTED
+            return 0;
+        }
         log::warn!("WriteFile({hFile:x}): unknown handle");
         drop(kernel32);
         // Wine: Nt*File on a handle that isn't a file: STATUS_INVALID_HANDLE.
@@ -2790,6 +2813,8 @@ pub fn GetFileType(_ctx: &mut Context, hFile: u32) -> u32 /* FILE_TYPE */ {
         Some(Object::File(_)) => return FILE_TYPE_DISK,
         Some(Object::Nul(_)) => return FILE_TYPE_CHAR,
         Some(Object::Pipe(_)) => return FILE_TYPE_PIPE,
+        #[cfg(all(unix, not(target_family = "wasm")))]
+        Some(Object::Socket(_)) => return FILE_TYPE_PIPE,
         Some(Object::Mailslot(_)) => {
             super::set_last_error(0); // NO_ERROR
             return FILE_TYPE_UNKNOWN;

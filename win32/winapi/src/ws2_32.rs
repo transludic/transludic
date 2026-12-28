@@ -46,6 +46,11 @@ fn not_a_socket() -> i32 {
 // Wine: dlls/ws2_32/socket.c WSAStartup
 #[win32_derive::dllexport]
 pub fn WSAStartup(_ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) -> i32 {
+    // On a host network ws2_32 starts it too, and counts with wsock32.
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if crate::wsock32::real_network().is_some() {
+        return crate::wsock32::start_real(_ctx, wVersionRequested, lpWSAData) as i32;
+    }
     crate::faked::faked!(
         "ws2_32",
         "WSAStartup: WSASYSNOTREADY, no sockets in the browser (Wine succeeds)"
@@ -60,6 +65,16 @@ pub fn WSAStartup(_ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) ->
 #[win32_derive::dllexport]
 pub fn WSACleanup(_ctx: &mut Context) -> i32 {
     if crate::wsock32::end_startup() {
+        #[cfg(all(unix, not(target_family = "wasm")))]
+        if crate::wsock32::real_network().is_some() {
+            if !net::sock::on() {
+                // The last one (the closes leave the last error as it was).
+                let before = crate::last_error::read_last_error(_ctx);
+                net::sock::close_all(_ctx);
+                crate::kernel32::set_last_error(before);
+            }
+            return 0;
+        }
         if !crate::wsock32::null() {
             null_net::close_all(_ctx);
         }
@@ -120,6 +135,10 @@ pub fn WSAIoctl(
 // Wine: dlls/ws2_32/socket.c WSASocketW (num_startup 0)
 #[win32_derive::dllexport]
 pub fn socket(_ctx: &mut Context, af: i32, ty: i32, protocol: i32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::sock::create(af, ty, protocol, true) as i32;
+    }
     fail_with(WSANOTINITIALISED)
 }
 /// closesocket: WSANOTINITIALISED (checked before the socket).
@@ -127,6 +146,10 @@ pub fn socket(_ctx: &mut Context, af: i32, ty: i32, protocol: i32) -> i32 {
 // Wine: dlls/ws2_32/socket.c closesocket (num_startup 0)
 #[win32_derive::dllexport]
 pub fn closesocket(_ctx: &mut Context, s: u32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::sock::close(s);
+    }
     fail_with(WSANOTINITIALISED)
 }
 // provenance: wine-informed dlls/ws2_32/socket.c bind
@@ -560,6 +583,19 @@ pub fn WSASocketW(
     g: u32,
     dwFlags: u32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
+        if lpProtocolInfo != 0 {
+            crate::faked::faked!(
+                "ws2_32",
+                "WSASocket from a WSAPROTOCOL_INFO: WSAEOPNOTSUPP (Windows makes a socket from it)"
+            );
+            return fail_with(net::errors::WSAEOPNOTSUPP);
+        }
+        let inherit = dwFlags & WSA_FLAG_NO_HANDLE_INHERIT == 0;
+        return net::sock::create(af, ty, protocol, inherit) as i32;
+    }
     fail_with(WSANOTINITIALISED)
 }
 
@@ -912,6 +948,8 @@ pub(crate) mod net;
 mod resolve;
 #[cfg(all(test, unix, not(target_family = "wasm")))]
 mod tests_net_errors;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_mode;
 
 // The null network's sockets, for wsock32's calls and ws2_32's WSAIoctl, WSASend, WSARecv,
 // WSASendTo, WSARecvFrom and WSAGetOverlappedResult.

@@ -1,0 +1,177 @@
+//! A program's sockaddr and the host's address, and the one function that decides where an
+//! address of the program's may lead (`route`; deusex-web plans/NETWORK.md 3).
+
+use super::errors::*;
+use runtime::Context;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+
+pub const AF_UNSPEC: u16 = 0;
+pub const AF_INET: u16 = 2;
+/// Winsock's number, not the host's.
+pub const AF_INET6: u16 = 23;
+
+const LEN_V4: u32 = 16;
+const LEN_V6: u32 = 28;
+
+/// How far the program's sockets reach (THESEUS_NET).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reach {
+    /// `loopback`: this machine only.
+    Loopback,
+    /// `host`: the host's network.
+    Host,
+}
+
+/// What an address is about to be used for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Use {
+    Bind,
+    Connect,
+    Send,
+}
+
+/// The address to give the host for `to`, or the Winsock error. In `Loopback` nothing outside
+/// 127.0.0.0/8 and ::1 comes out of here: "any" is this machine, a broadcast is one datagram to
+/// 127.0.0.1, and everything else is refused. `broadcast` is the socket's SO_BROADCAST.
+pub fn route(reach: Reach, what: Use, to: SocketAddr, broadcast: bool) -> Result<SocketAddr, u32> {
+    if reach == Reach::Host {
+        return Ok(to);
+    }
+    let port = to.port();
+    match to.ip() {
+        IpAddr::V4(ip) => {
+            route_v4(what, ip, broadcast).map(|ip| SocketAddr::V4(SocketAddrV4::new(ip, port)))
+        }
+        IpAddr::V6(ip) => {
+            let ip = if let Some(v4) = ip.to_ipv4_mapped() {
+                route_v4(what, v4, broadcast)?.to_ipv6_mapped()
+            } else if ip.is_loopback() || ip.is_unspecified() {
+                Ipv6Addr::LOCALHOST
+            } else {
+                return Err(outside(what));
+            };
+            Ok(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)))
+        }
+    }
+}
+
+fn route_v4(what: Use, ip: Ipv4Addr, broadcast: bool) -> Result<Ipv4Addr, u32> {
+    // 127.255.255.255 is loopback's broadcast address; a bind to it is a bind.
+    let is_broadcast = ip.is_broadcast() || ip == Ipv4Addr::new(127, 255, 255, 255);
+    if is_broadcast && what != Use::Bind {
+        // Without SO_BROADCAST a send is refused, a connect is not (sock_udp).
+        return if what == Use::Send && !broadcast {
+            Err(WSAEACCES)
+        } else {
+            Ok(Ipv4Addr::LOCALHOST)
+        };
+    }
+    if ip.is_loopback() {
+        Ok(ip)
+    } else if ip.is_unspecified() {
+        Ok(Ipv4Addr::LOCALHOST)
+    } else {
+        Err(outside(what))
+    }
+}
+
+/// The error for an address the loopback network doesn't have.
+fn outside(what: Use) -> u32 {
+    match what {
+        // As for an address no interface has (sock_tcp: 192.0.2.1).
+        Use::Bind => WSAEADDRNOTAVAIL,
+        Use::Connect | Use::Send => WSAENETUNREACH,
+    }
+}
+
+/// The sockaddr at `name`, `len` bytes long, for a socket of family `v6`. WSAEFAULT if it
+/// can't be read or is too short for its family; `other_family` for a family that is neither.
+pub fn read(
+    ctx: &Context,
+    name: u32,
+    len: u32,
+    v6: bool,
+    other_family: u32,
+) -> Result<SocketAddr, u32> {
+    let bytes = |n: u32| {
+        if name == 0 || len < n {
+            return Err(WSAEFAULT);
+        }
+        crate::guest::user_bytes(&ctx.memory, name, n as usize).ok_or(WSAEFAULT)
+    };
+    let head = bytes(2)?;
+    let family = u16::from_le_bytes([head[0], head[1]]);
+    let want = match family {
+        AF_INET => LEN_V4,
+        AF_INET6 => LEN_V6,
+        _ => {
+            bytes(LEN_V4)?;
+            return Err(other_family);
+        }
+    };
+    let b = bytes(want)?;
+    if (family == AF_INET6) != v6 {
+        return Err(WSAEAFNOSUPPORT);
+    }
+    let port = u16::from_be_bytes([b[2], b[3]]);
+    Ok(if v6 {
+        let mut ip = [0u8; 16];
+        ip.copy_from_slice(&b[8..24]);
+        let scope = u32::from_le_bytes([b[24], b[25], b[26], b[27]]);
+        SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::from(ip), port, 0, scope))
+    } else {
+        SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(b[4], b[5], b[6], b[7]),
+            port,
+        ))
+    })
+}
+
+/// The sockaddr bytes of `addr`.
+pub fn bytes_of(addr: &SocketAddr) -> Vec<u8> {
+    let mut b = Vec::with_capacity(LEN_V6 as usize);
+    match addr {
+        SocketAddr::V4(a) => {
+            b.extend_from_slice(&AF_INET.to_le_bytes());
+            b.extend_from_slice(&a.port().to_be_bytes());
+            b.extend_from_slice(&a.ip().octets());
+            b.resize(LEN_V4 as usize, 0);
+        }
+        SocketAddr::V6(a) => {
+            b.extend_from_slice(&AF_INET6.to_le_bytes());
+            b.extend_from_slice(&a.port().to_be_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&a.ip().octets());
+            b.extend_from_slice(&a.scope_id().to_le_bytes());
+        }
+    }
+    b
+}
+
+/// The int the program's `len_ptr` holds, if it can be read and written.
+pub fn read_len(ctx: &mut Context, len_ptr: u32) -> Result<i32, u32> {
+    if !crate::kernel32::vprot::range_allows(len_ptr, 4, true) {
+        return Err(WSAEFAULT);
+    }
+    let b = crate::guest::user_bytes(&ctx.memory, len_ptr, 4).ok_or(WSAEFAULT)?;
+    Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Store `addr` at `name` (room: *len_ptr) and its length in *len_ptr. `short` is the error for
+/// a room too small (a negative one is WSAEINVAL: sock_tcp's getsockname and accept).
+pub fn write(ctx: &mut Context, name: u32, len_ptr: u32, addr: &SocketAddr) -> Result<(), u32> {
+    let room = read_len(ctx, len_ptr)?;
+    if room < 0 {
+        return Err(WSAEINVAL);
+    }
+    let bytes = bytes_of(addr);
+    let n = bytes.len() as u32;
+    if (room as u32) < n
+        || !crate::kernel32::vprot::range_allows(name, n, true)
+        || !crate::guest::write_user(&mut ctx.memory, name, &bytes)
+    {
+        return Err(WSAEFAULT);
+    }
+    crate::guest::write_user(&mut ctx.memory, len_ptr, &n.to_le_bytes());
+    Ok(())
+}
