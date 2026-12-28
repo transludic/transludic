@@ -1,7 +1,7 @@
 //! What GetObject returns of a pen for a 64-bit program at counts around the sizes of LOGPEN
 //! (16) and EXTLOGPEN (32), and a pattern brush whose lbHatch has its upper half set (ticket
 //! 3574). Recording: testdata/w64_review1.w64.wine.txt, whose rows the tests name.
-// provenance: recording testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit)
+// provenance: clean (recording testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit))
 #![cfg(feature = "x64")]
 
 use runtime::Context;
@@ -133,7 +133,7 @@ fn a_pattern_brush_ignores_the_handles_upper_half_64() {
 
 /// Recording testdata/w64_enum_fonts.w64.wine.txt: the callback gets all 8 bytes of lParam and
 /// a readable LOGFONT, and its last answer is the result; 0 stops the enumeration.
-// provenance: recording testdata/w64_enum_fonts.w64.wine.txt (Wine 12, 64-bit)
+// provenance: clean (recording testdata/w64_enum_fonts.w64.wine.txt (Wine 12, 64-bit))
 #[test]
 fn enum_font_families_callback_64() {
     use crate::test_util::{CALLBACK_64, ON_CALLBACK, SEEN_64};

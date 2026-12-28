@@ -1,6 +1,6 @@
 //! Bitmaps put into an image list by a 64-bit program, whose BITMAP is 32 bytes (ticket 3574).
 //! Recording: winapi's gdi32/testdata/w64_review1.w64.wine.txt, rows "ImageList_...".
-// provenance: recording gdi32/testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit)
+// provenance: clean (recording gdi32/testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit))
 #![cfg(feature = "x64")]
 
 use super::*;

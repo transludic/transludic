@@ -1,4 +1,4 @@
-// provenance: recorded runs of gdip_rev.c under Wine 12.0-rc1 (gdip_rev.wine.txt, builtin gdiplus.dll)
+// provenance: clean (recorded runs of gdip_rev.c under Wine 12.0-rc1 (gdip_rev.wine.txt, builtin gdiplus.dll))
 //! A program's stream whose Seek or Read fails: the status that GdipCreateBitmapFromStream
 //! gives for each HRESULT.
 

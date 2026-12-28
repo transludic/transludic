@@ -21,6 +21,17 @@ pub fn GetTickCount(ctx: &mut Context) -> u32 {
 // Wine: dlls/kernelbase/sync.c Sleep
 #[win32_derive::dllexport]
 pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
+    sleep_unless(ctx, dwMilliseconds, None);
+}
+
+/// Sleep, which a wait of winapi's own also ends early once `ended` says so: asked at each
+/// gil::signal (MsgWaitForMultipleObjects' naps, which a posted message ends). `ended` isn't
+/// asked for 0 or INFINITE.
+pub(crate) fn sleep_unless(
+    ctx: &mut Context,
+    dwMilliseconds: u32,
+    ended: Option<&dyn Fn() -> bool>,
+) {
     runtime::tsc_resync(); // waits and clock reads: the next rdtsc reads the clock
     crate::ddraw::flush_held_presents(&mut ctx.memory, false); // (a held primary write shows)
     if ctx.thread_id == 1 {
@@ -87,7 +98,17 @@ pub fn Sleep(ctx: &mut Context, dwMilliseconds: u32) {
             None
         };
         let wait = next.map_or(left, |due| (due.max(1) as u32).min(left));
-        crate::gil::sleep(wait);
+        match ended {
+            // (Not under the virtual clock: it moves through host::sleep, and with other threads
+            // and no deterministic turns a signalled wait's time would never run out.)
+            Some(ended) if !host::vclock::on() => {
+                let end = host::host().time().wrapping_add(wait);
+                if crate::gil::wait_until(Some(end), || ended().then_some(()), || None).is_some() {
+                    break;
+                }
+            }
+            _ => crate::gil::sleep(wait),
+        }
     }
     vbench_after_sleep(ctx, dwMilliseconds);
     crate::bot::tick();

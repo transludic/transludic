@@ -52,7 +52,7 @@ pub fn K32EnumProcesses(ctx: &mut Context, lpidProcess: u32, cb: u32, lpcbNeeded
         "kernel32",
         "K32EnumProcesses: only this process, its parent and the children it holds handles to are listed"
     );
-    let room = usize::try_from(cb / 4).unwrap_or(usize::MAX);
+    let room = usize::try_from(cb >> 2).unwrap_or(usize::MAX);
     let bytes: Vec<u8> = known_processes(ctx)
         .into_iter()
         .take(room)

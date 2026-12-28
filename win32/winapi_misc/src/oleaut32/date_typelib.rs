@@ -67,6 +67,8 @@ pub fn VarBstrFromDate(
 }
 
 /// VarBstrFromDate by ordinal.
+///
+/// Wine: the recorded rows "VarBstrFromDate ...".
 #[win32_derive::dllexport]
 pub fn ordinal114(ctx: &mut Context, dateIn: f64, lcid: u32, dwFlags: u32, pbstrOut: u32) -> u32 {
     VarBstrFromDate(ctx, dateIn, lcid, dwFlags, pbstrOut)
@@ -84,8 +86,9 @@ pub fn LoadTypeLib(ctx: &mut Context, szFile: u32, pptlib: u32) -> u32 {
     if !write_ptr(ctx, pptlib, 0) {
         return E_INVALIDARG;
     }
-    let units: Vec<u16> = (0..0x8000u32)
-        .map_while(|i| user_bytes(&ctx.memory, szFile.checked_add(i * 2)?, 2))
+    let units: Vec<u16> = (0..0x1_0000u32)
+        .step_by(2)
+        .map_while(|i| user_bytes(&ctx.memory, szFile.checked_add(i)?, 2))
         .map_while(|b| <[u8; 2]>::try_from(b).ok())
         .map(u16::from_le_bytes)
         .take_while(|&u| u != 0)
@@ -101,6 +104,8 @@ pub fn LoadTypeLib(ctx: &mut Context, szFile: u32, pptlib: u32) -> u32 {
 }
 
 /// LoadTypeLib by ordinal.
+///
+/// Wine: the recorded rows "LoadTypeLib ..."; faked!: as LoadTypeLib.
 #[win32_derive::dllexport]
 pub fn ordinal161(ctx: &mut Context, szFile: u32, pptlib: u32) -> u32 {
     LoadTypeLib(ctx, szFile, pptlib)

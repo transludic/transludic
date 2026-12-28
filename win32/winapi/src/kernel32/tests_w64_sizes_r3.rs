@@ -43,7 +43,11 @@ fn process() -> Context {
 /// A 32-bit DLL without sections, SizeOfImage 0x3000, that may be loaded anywhere.
 fn image() -> Vec<u8> {
     let mut img = vec![0u8; 0x400];
-    let mut put = |at: usize, bytes: &[u8]| img[at..at + bytes.len()].copy_from_slice(bytes);
+    let mut put = |at: usize, bytes: &[u8]| {
+        for (to, from) in img.iter_mut().skip(at).zip(bytes) {
+            *to = *from;
+        }
+    };
     let nt = 0x40;
     let optional = nt + 24;
     put(0, b"MZ");

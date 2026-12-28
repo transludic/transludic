@@ -1,4 +1,4 @@
-// provenance: recorded runs of gdip_rev.c under Wine 12.0-rc1 (gdip_rev.wine.txt, builtin gdiplus.dll)
+// provenance: clean (recorded runs of gdip_rev.c under Wine 12.0-rc1 (gdip_rev.wine.txt, builtin gdiplus.dll))
 //! Picture files, read as gdip_rev.c reads them: which pixel format each one gets, its pixels,
 //! and how large it is drawn at its own size. The files are small ones made for the probe
 //! (comctl32/testdata/gdip_rev.files.txt). The rows come from the 32-bit recording; the 64-bit one
