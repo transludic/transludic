@@ -2240,8 +2240,9 @@ fn create_file_mapping(
         None
     };
     drop(f);
+    let file = k.objects.resolve(hFile);
     let h = k.objects.add(Object::FileMapping(FileMapping {
-        file: k.objects.resolve(hFile),
+        file,
         size,
         memory: None,
         protect: base_protect,
