@@ -9,7 +9,7 @@ use runtime::Context;
 use crate::{
     POINT, RECT,
     gdi32::{self, HBRUSH, HDC, HGDIOBJ, HRGN, Object},
-    region::{Region, RgnOp},
+    region::Region,
 };
 
 const ERROR_INVALID_HANDLE: u32 = 6;
@@ -540,6 +540,7 @@ pub fn ExtFloodFill(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::region::RgnOp;
 
     /// The same frame by combining whole regions.
     fn combined(r: &Region, w: i32, h: i32) -> Region {

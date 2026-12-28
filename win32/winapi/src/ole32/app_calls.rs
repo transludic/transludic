@@ -76,7 +76,7 @@ fn query_interface(ctx: &mut Context, obj: u32, iid: &[u8; 16]) -> Option<u32> {
 /// types; None for a table with fewer entries than that.
 ///
 /// Shift and Ctrl come from the key state, Alt from bit 29 of a WM_SYS* message's lParam (the
-/// context code, Microsoft: "WM_SYSKEYDOWN message"). A virtual key entry matches WM_KEYDOWN,
+/// context code; the recorded rows "IsAccelerator 'a' ..."). A virtual key entry matches WM_KEYDOWN,
 /// WM_SYSKEYDOWN and WM_SYSCHAR. A character entry without FALT matches WM_CHAR, whatever Alt
 /// does; one with FALT matches WM_SYSCHAR and WM_SYSKEYDOWN with Alt.
 fn accelerator(ctx: &mut Context, table: u32, count: u32, msg: u32) -> Option<u16> {
