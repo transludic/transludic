@@ -758,6 +758,23 @@ fn catch_callback_jump(ctx: &mut Context, f: impl FnOnce(&mut Context) -> u64) -
     }
 }
 
+#[cfg(feature = "x64")]
+impl Context {
+    /// The builtin at `at`, called by 64-bit code that isn't on the host stack (pe-interp's
+    /// engines): where the program goes on, which is a longjmp's target if a callback of the
+    /// builtin left through one.
+    pub fn builtin_caught64(&mut self, at: u32) -> u32 {
+        let esp = self.cpu.regs.esp;
+        let w = catch_callback_jump(self, |ctx| u64::from(ctx.dispatch(at)));
+        let (kind, to) = crate::exit_kind::unpack(w);
+        if kind == EXIT_JUMP {
+            // call_builtin64 didn't get to put it back.
+            self.cpu.regs.esp = esp;
+        }
+        to
+    }
+}
+
 /// A divide error in compiled code (jit ir::Op::DivError), the state written back: Rust mode's
 /// delivery (tc func.rs func_divide_error), Context::divide_error for the div/idiv at `at`.
 /// The address to go on at: `next`, the handler having resumed after the instruction or, with

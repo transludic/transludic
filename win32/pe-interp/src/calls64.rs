@@ -122,7 +122,7 @@ pub fn builtin(ctx: &mut Context, at: u32) -> u32 {
         }
         note(ctx, call);
     }
-    ctx.dispatch(at)
+    ctx.builtin_caught64(at)
 }
 
 fn note(ctx: &Context, call: &Call) {
