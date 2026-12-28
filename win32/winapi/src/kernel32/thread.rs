@@ -850,17 +850,18 @@ pub fn CreateThread(
     dwCreationFlags: u32, /* THREAD_CREATION_FLAGS */
     lpThreadId: Ptr<u32>,
 ) -> HANDLE {
+    // A 64-bit program's stack of 4 GB or more can't be had, and a refused thread's id is left
+    // as it was (testdata/sizes_order.w64.wine.txt "CreateThread, a stack of
+    // 0x7fff000000000010: 0, last error 8", "id 0x1234").
+    if ctx.cpu.long_mode() && dwStackSize == u32::MAX {
+        kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
+        return HANDLE::null();
+    }
     // Wine: dlls/kernelbase/thread.c CreateRemoteThreadEx stores *id when id isn't NULL (a bad
     // pointer faults): checked before the thread exists, so a failed call starts none
     // (guest::bad_pointer).
     if lpThreadId.addr != 0 && lpThreadId.write(&mut ctx.memory, 0).is_none() {
         crate::guest::bad_pointer("CreateThread", lpThreadId.addr);
-        return HANDLE::null();
-    }
-    // A 64-bit program's stack of 4 GB or more can't be had (64-bit Wine, a stack of
-    // 0x7fff000000000010 bytes: NULL, error 8).
-    if ctx.cpu.long_mode() && dwStackSize == u32::MAX {
-        kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
         return HANDLE::null();
     }
     let mut lock = kernel32::lock();
