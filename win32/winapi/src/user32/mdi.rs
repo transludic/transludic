@@ -852,13 +852,13 @@ pub(crate) fn proc(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32, wide:
         WM_CREATE => {
             // The CREATESTRUCT's lpCreateParams: a CLIENTCREATESTRUCT (hWindowMenu,
             // idFirstChild). (Wine reads it unchecked; a NULL one is taken as zeros here.)
-            let ccs = ctx.memory.read::<u32>(l);
+            let cs = super::layout::read_createstruct(ctx, l).unwrap_or_default();
+            let [ccs, _, _, frame, ..] = cs.map(|v| v as u32);
             let [window_menu, id_first] = if ccs == 0 {
                 [0, 0]
             } else {
                 ctx.memory.read::<[u32; 2]>(ccs)
             };
-            let frame = ctx.memory.read::<u32>(l.wrapping_add(12));
             let frame_menu = super::GetMenu(ctx, h(frame));
             with(hwnd, |ci| {
                 *ci = Client {

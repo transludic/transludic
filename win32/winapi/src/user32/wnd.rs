@@ -504,6 +504,26 @@ pub(crate) fn call_wndproc_wide(
     call_wndproc_unrecorded(ctx, wndproc, hwnd, msg, w, l)
 }
 
+/// The edit, list box and combo box procedures (hidden code) read a CREATESTRUCT in the 32-bit
+/// layout: for a 64-bit program's WM_NCCREATE and WM_CREATE they get a copy in that layout,
+/// below esp, which is left under it. Otherwise `l`.
+fn createstruct_for_control(ctx: &mut Context, wndproc: u32, msg: u32, l: u32) -> u32 {
+    use super::controls::{COMBO_PROC, EDIT_PROC, LISTBOX_PROC};
+    if !ctx.cpu.long_mode()
+        || !matches!(msg, WM_NCCREATE | WM_CREATE)
+        || !matches!(wndproc, LISTBOX_PROC | EDIT_PROC | COMBO_PROC)
+    {
+        return l;
+    }
+    let Some(cs) = super::layout::read_createstruct(ctx, l) else {
+        return l;
+    };
+    let at = ctx.cpu.regs.esp.wrapping_sub(0x30) & !0xf;
+    ctx.memory.write::<[u32; 12]>(at, cs.map(|v| v as u32));
+    ctx.cpu.regs.esp = at;
+    at
+}
+
 fn call_wndproc_unrecorded(
     ctx: &mut Context,
     wndproc: u32,
@@ -516,7 +536,11 @@ fn call_wndproc_unrecorded(
     // said: taken, so a send this procedure makes doesn't inherit it.)
     let kind = MSG_KIND.with(|k| k.take());
     // (The builtin controls' procedures, some of them hidden code, take and return 32 bits.)
-    if let Some(r) = super::controls::dispatch(ctx, wndproc, hwnd, msg, w as u32, l as u32, kind) {
+    let saved_esp = ctx.cpu.regs.esp;
+    let narrow_l = createstruct_for_control(ctx, wndproc, msg, l as u32);
+    let control = super::controls::dispatch(ctx, wndproc, hwnd, msg, w as u32, narrow_l, kind);
+    ctx.cpu.regs.esp = saved_esp;
+    if let Some(r) = control {
         // LB_ADDSTRING, LB_INSERTSTRING, LB_SETITEMDATA and the CB_ ones, whose lParam may be
         // the item's data.
         if l > u64::from(u32::MAX) && matches!(msg, 0x180 | 0x181 | 0x19a | 0x143 | 0x14a | 0x151) {

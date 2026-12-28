@@ -30,6 +30,9 @@ const NAME_C: u32 = 0x1_0010;
 const EMPTY: u32 = 0x1_0020;
 const P1: u32 = 0x1_0030;
 const P2: u32 = 0x1_0038;
+const EDIT: u32 = 0x1_0040;
+const LISTBOX: u32 = 0x1_0050;
+const TITLE: u32 = 0x1_0060;
 const WCX: u32 = 0x1_0100;
 const OUT: u32 = 0x1_0200;
 const HINSTANCE: u32 = 0x40_0000;
@@ -212,9 +215,11 @@ fn register(ctx: &mut Context, long: bool, name: u32, extra: u32) {
 }
 
 /// CreateWindowExA of a 5 by 5 window at (0, 0) by a caller of this width.
-fn create(
+#[allow(clippy::too_many_arguments)]
+fn create_named(
     ctx: &mut Context,
     long: bool,
+    name: u32,
     class: u32,
     style: u32,
     parent: u32,
@@ -226,7 +231,7 @@ fn create(
         let args = [
             0,
             class.into(),
-            EMPTY.into(),
+            name.into(),
             style.into(),
             0,
             0,
@@ -244,7 +249,7 @@ fn create(
         ctx,
         0,
         Ptr::new(class),
-        Ptr::new(EMPTY),
+        Ptr::new(name),
         style,
         0,
         0,
@@ -256,6 +261,19 @@ fn create(
         Ptr::new(param as u32),
     )
     .to_raw()
+}
+
+/// create_named with an empty title.
+fn create(
+    ctx: &mut Context,
+    long: bool,
+    class: u32,
+    style: u32,
+    parent: u32,
+    menu: u64,
+    param: u64,
+) -> u32 {
+    create_named(ctx, long, EMPTY, class, style, parent, menu, param)
 }
 
 fn get_long_ptr(ctx: &mut Context, long: bool, hwnd: u32, index: i32) -> u64 {
@@ -567,6 +585,31 @@ fn properties(long: bool) {
     });
 }
 
+/// The built-in edit and list box get their CREATESTRUCT from a caller of either width: the
+/// edit starts with the title, both are children of the parent with their ids.
+fn built_in_controls(long: bool) {
+    let mut ctx = setup(long);
+    let ctx = &mut ctx;
+    register(ctx, long, NAME_A, 0);
+    install(long, |_, _, [_, message, _, _]| usual(message));
+    crate::guest::write_bytes(&mut ctx.memory, EDIT, b"edit\0");
+    crate::guest::write_bytes(&mut ctx.memory, LISTBOX, b"listbox\0");
+    crate::guest::write_bytes(&mut ctx.memory, TITLE, b"hello\0");
+    let wa = create(ctx, long, NAME_A, WS_POPUP, 0, 0, 0);
+    assert_ne!(wa, 0);
+    for (class, id) in [(EDIT, 5), (LISTBOX, 6)] {
+        let c = create_named(ctx, long, TITLE, class, WS_CHILD, wa, id, 0);
+        assert_ne!(c, 0);
+        let child = HWND::from_raw(c);
+        assert_eq!(GetDlgCtrlID(ctx, child) as u64, id);
+        assert_eq!(GetParent(ctx, child).to_raw(), wa);
+        if class == EDIT {
+            assert_eq!(GetWindowTextLengthA(ctx, child), 5);
+        }
+        assert!(DestroyWindow(ctx, child));
+    }
+}
+
 /// A 64-bit program's WNDCLASSA (72 bytes) and WNDCLASSEXA (80) in and out.
 #[cfg(feature = "x64")]
 fn class_structures() {
@@ -632,6 +675,7 @@ own_process!(cbt_hook_32, cbt_hook(false));
 own_process!(extra_bytes_32, extra_bytes(false));
 own_process!(ids_32, ids(false));
 own_process!(properties_32, properties(false));
+own_process!(built_in_controls_32, built_in_controls(false));
 #[cfg(feature = "x64")]
 own_process!(creation_64, creation(true));
 #[cfg(feature = "x64")]
@@ -642,5 +686,7 @@ own_process!(extra_bytes_64, extra_bytes(true));
 own_process!(ids_64, ids(true));
 #[cfg(feature = "x64")]
 own_process!(properties_64, properties(true));
+#[cfg(feature = "x64")]
+own_process!(built_in_controls_64, built_in_controls(true));
 #[cfg(feature = "x64")]
 own_process!(class_structures_64, class_structures());
