@@ -196,7 +196,7 @@ impl Aes {
         let enc: Vec<[u32; 4]> = w
             .chunks_exact(4)
             .take(rounds.wrapping_add(1))
-            .map(|k| k.try_into().unwrap_or_default())
+            .map(|k| <[u32; 4]>::try_from(k).unwrap_or_default())
             .collect();
         let dec = enc
             .iter()
