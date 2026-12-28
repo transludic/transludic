@@ -324,6 +324,18 @@ pub fn CreateDIBSection(
         };
         bitmap.palette = table;
     }
+    let Some((hbm, pixels)) = new_dib_section(ctx, bitmap) else {
+        return HBITMAP::null();
+    };
+    if ppvBits.addr != 0 {
+        ctx.memory.write::<u32>(ppvBits.addr, pixels);
+    }
+    hbm
+}
+
+/// Give `bitmap`, a DIB section not yet made, its zeroed bits and its handle; the answer is
+/// the handle and where the bits are. None when its size is too big or the memory isn't there.
+pub(super) fn new_dib_section(ctx: &mut Context, mut bitmap: Bitmap) -> Option<(HBITMAP, u32)> {
     // The bits: zeroed, or NULL when they can't be had (Wine: dib.c NtGdiCreateDIBSection's
     // "goto error" when the section or memory isn't there). Sizes are reckoned in 64 bits, so a
     // huge width or height is refused rather than wrapping.
@@ -333,10 +345,7 @@ pub fn CreateDIBSection(
         .map(|bits| (bits >> 5) << 2)
         .and_then(|stride| stride.checked_mul(u64::from(bitmap.height)))
         .and_then(|n| u32::try_from(n).ok())
-        .filter(|&n| n < 0x8000_0000);
-    let Some(size) = size else {
-        return HBITMAP::null();
-    };
+        .filter(|&n| n < 0x8000_0000)?;
     // NtAllocateVirtualMemory(MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE): the bits are a
     // region of their own, page-aligned.
     const MEM_COMMIT_RESERVE: u32 = 0x3000;
@@ -349,7 +358,7 @@ pub fn CreateDIBSection(
         PAGE_READWRITE,
     );
     if pixels == 0 {
-        return HBITMAP::null();
+        return None;
     }
     if let Some(bits) = ctx
         .memory
@@ -360,11 +369,8 @@ pub fn CreateDIBSection(
     }
     bitmap.pixels = pixels;
     bitmap.dib = true;
-    log::info!("CreateDIBSection: {bitmap:?}");
-    if ppvBits.addr != 0 {
-        ctx.memory.write::<u32>(ppvBits.addr, pixels);
-    }
-    gdi32::lock().new_bitmap_handle(bitmap).0
+    log::info!("DIB section: {bitmap:?}");
+    Some((gdi32::lock().new_bitmap_handle(bitmap).0, pixels))
 }
 
 /// A DIB_PAL_COLORS colour table: each of the header's WORD indices (biClrUsed of them, 0

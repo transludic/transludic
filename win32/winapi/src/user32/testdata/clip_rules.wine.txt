@@ -1,0 +1,10 @@
+# wine: wine-12.0-rc1
+# gdi32: build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 7AD50000: builtin
+text: set=1 close=2 formats: 1 16 7 13
+dib: set=1 close=1 formats: 8 2 17
+bitmap: set=1 close=1 formats: 2 8 17
+text_locale: set=2 close=1 formats: 1 16 7 13
+three_texts: set=3 close=1 formats: 1 7 13 16
+private: set=1 close=0 formats: 9999
+render: got=1 render=0 close=0 told=0 there=0
+render_beside: got=1 render=0 close=0 told=0 there=1
