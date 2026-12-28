@@ -1,0 +1,727 @@
+# wine: wine-12.0-rc1
+# bcrypt: build_module Loaded L"C:\\windows\\system32\\bcrypt.dll" at 00006FDF81760000: builtin
+== providers
+open MD2: 0, handle set
+  MD2 AlgorithmName: 0, size 8 "MD2"
+  MD2 ObjectLength: 0, size 4 (figure of the implementation)
+  MD2 HashDigestLength: 0, size 4 10000000
+  MD2 HashBlockLength: 0, size 4 10000000
+  MD2 BlockLength: c0000002, size 7777 
+  MD2 ChainingMode: c0000002, size 7777 
+  MD2 KeyLengths: c0000002, size 7777 
+  MD2 AuthTagLength: c0000002, size 7777 
+  MD2 ProviderHandle: c0000002, size 7777 
+  MD2 BlockSizeList: c0000002, size 7777 
+  MD2 KeyLength: c0000002, size 7777 
+  MD2 KeyStrength: c0000002, size 7777 
+  MD2 IV: c0000002, size 7777 
+  MD2 Nosuch: c0000002, size 7777 
+  close: 0
+open MD4: 0, handle set
+  MD4 AlgorithmName: 0, size 8 "MD4"
+  MD4 ObjectLength: 0, size 4 (figure of the implementation)
+  MD4 HashDigestLength: 0, size 4 10000000
+  MD4 HashBlockLength: 0, size 4 40000000
+  MD4 BlockLength: c0000002, size 7777 
+  MD4 ChainingMode: c0000002, size 7777 
+  MD4 KeyLengths: c0000002, size 7777 
+  MD4 AuthTagLength: c0000002, size 7777 
+  MD4 ProviderHandle: c0000002, size 7777 
+  MD4 BlockSizeList: c0000002, size 7777 
+  MD4 KeyLength: c0000002, size 7777 
+  MD4 KeyStrength: c0000002, size 7777 
+  MD4 IV: c0000002, size 7777 
+  MD4 Nosuch: c0000002, size 7777 
+  close: 0
+open MD5: 0, handle set
+  MD5 AlgorithmName: 0, size 8 "MD5"
+  MD5 ObjectLength: 0, size 4 (figure of the implementation)
+  MD5 HashDigestLength: 0, size 4 10000000
+  MD5 HashBlockLength: 0, size 4 40000000
+  MD5 BlockLength: c0000002, size 7777 
+  MD5 ChainingMode: c0000002, size 7777 
+  MD5 KeyLengths: c0000002, size 7777 
+  MD5 AuthTagLength: c0000002, size 7777 
+  MD5 ProviderHandle: c0000002, size 7777 
+  MD5 BlockSizeList: c0000002, size 7777 
+  MD5 KeyLength: c0000002, size 7777 
+  MD5 KeyStrength: c0000002, size 7777 
+  MD5 IV: c0000002, size 7777 
+  MD5 Nosuch: c0000002, size 7777 
+  close: 0
+open SHA1: 0, handle set
+  SHA1 AlgorithmName: 0, size 10 "SHA1"
+  SHA1 ObjectLength: 0, size 4 (figure of the implementation)
+  SHA1 HashDigestLength: 0, size 4 14000000
+  SHA1 HashBlockLength: 0, size 4 40000000
+  SHA1 BlockLength: c0000002, size 7777 
+  SHA1 ChainingMode: c0000002, size 7777 
+  SHA1 KeyLengths: c0000002, size 7777 
+  SHA1 AuthTagLength: c0000002, size 7777 
+  SHA1 ProviderHandle: c0000002, size 7777 
+  SHA1 BlockSizeList: c0000002, size 7777 
+  SHA1 KeyLength: c0000002, size 7777 
+  SHA1 KeyStrength: c0000002, size 7777 
+  SHA1 IV: c0000002, size 7777 
+  SHA1 Nosuch: c0000002, size 7777 
+  close: 0
+open SHA256: 0, handle set
+  SHA256 AlgorithmName: 0, size 14 "SHA256"
+  SHA256 ObjectLength: 0, size 4 (figure of the implementation)
+  SHA256 HashDigestLength: 0, size 4 20000000
+  SHA256 HashBlockLength: 0, size 4 40000000
+  SHA256 BlockLength: c0000002, size 7777 
+  SHA256 ChainingMode: c0000002, size 7777 
+  SHA256 KeyLengths: c0000002, size 7777 
+  SHA256 AuthTagLength: c0000002, size 7777 
+  SHA256 ProviderHandle: c0000002, size 7777 
+  SHA256 BlockSizeList: c0000002, size 7777 
+  SHA256 KeyLength: c0000002, size 7777 
+  SHA256 KeyStrength: c0000002, size 7777 
+  SHA256 IV: c0000002, size 7777 
+  SHA256 Nosuch: c0000002, size 7777 
+  close: 0
+open SHA384: 0, handle set
+  SHA384 AlgorithmName: 0, size 14 "SHA384"
+  SHA384 ObjectLength: 0, size 4 (figure of the implementation)
+  SHA384 HashDigestLength: 0, size 4 30000000
+  SHA384 HashBlockLength: 0, size 4 80000000
+  SHA384 BlockLength: c0000002, size 7777 
+  SHA384 ChainingMode: c0000002, size 7777 
+  SHA384 KeyLengths: c0000002, size 7777 
+  SHA384 AuthTagLength: c0000002, size 7777 
+  SHA384 ProviderHandle: c0000002, size 7777 
+  SHA384 BlockSizeList: c0000002, size 7777 
+  SHA384 KeyLength: c0000002, size 7777 
+  SHA384 KeyStrength: c0000002, size 7777 
+  SHA384 IV: c0000002, size 7777 
+  SHA384 Nosuch: c0000002, size 7777 
+  close: 0
+open SHA512: 0, handle set
+  SHA512 AlgorithmName: 0, size 14 "SHA512"
+  SHA512 ObjectLength: 0, size 4 (figure of the implementation)
+  SHA512 HashDigestLength: 0, size 4 40000000
+  SHA512 HashBlockLength: 0, size 4 80000000
+  SHA512 BlockLength: c0000002, size 7777 
+  SHA512 ChainingMode: c0000002, size 7777 
+  SHA512 KeyLengths: c0000002, size 7777 
+  SHA512 AuthTagLength: c0000002, size 7777 
+  SHA512 ProviderHandle: c0000002, size 7777 
+  SHA512 BlockSizeList: c0000002, size 7777 
+  SHA512 KeyLength: c0000002, size 7777 
+  SHA512 KeyStrength: c0000002, size 7777 
+  SHA512 IV: c0000002, size 7777 
+  SHA512 Nosuch: c0000002, size 7777 
+  close: 0
+open AES: 0, handle set
+  AES AlgorithmName: 0, size 8 "AES"
+  AES ObjectLength: 0, size 4 (figure of the implementation)
+  AES HashDigestLength: c00000bb, size 7777 
+  AES HashBlockLength: c00000bb, size 7777 
+  AES BlockLength: 0, size 4 10000000
+  AES ChainingMode: 0, size 64 "ChainingModeCBC"
+  AES KeyLengths: 0, size 12 800000000001000040000000
+  AES AuthTagLength: c00000bb, size 7777 
+  AES ProviderHandle: c0000002, size 7777 
+  AES BlockSizeList: c0000002, size 7777 
+  AES KeyLength: c0000002, size 7777 
+  AES KeyStrength: c0000002, size 7777 
+  AES IV: c0000002, size 7777 
+  AES Nosuch: c0000002, size 7777 
+  close: 0
+open RNG: 0, handle set
+  RNG AlgorithmName: 0, size 8 "RNG"
+  RNG ObjectLength: c00000bb, size 7777 
+  RNG HashDigestLength: c00000bb, size 7777 
+  RNG HashBlockLength: c00000bb, size 7777 
+  RNG BlockLength: c0000002, size 7777 
+  RNG ChainingMode: c0000002, size 7777 
+  RNG KeyLengths: c0000002, size 7777 
+  RNG AuthTagLength: c0000002, size 7777 
+  RNG ProviderHandle: c0000002, size 7777 
+  RNG BlockSizeList: c0000002, size 7777 
+  RNG KeyLength: c0000002, size 7777 
+  RNG KeyStrength: c0000002, size 7777 
+  RNG IV: c0000002, size 7777 
+  RNG Nosuch: c0000002, size 7777 
+  close: 0
+open RSA: 0, handle set
+  RSA AlgorithmName: 0, size 8 "RSA"
+  RSA ObjectLength: c00000bb, size 7777 
+  RSA HashDigestLength: c00000bb, size 7777 
+  RSA HashBlockLength: c00000bb, size 7777 
+  RSA BlockLength: c0000002, size 7777 
+  RSA ChainingMode: c0000002, size 7777 
+  RSA KeyLengths: c0000002, size 7777 
+  RSA AuthTagLength: c0000002, size 7777 
+  RSA ProviderHandle: c0000002, size 7777 
+  RSA BlockSizeList: c0000002, size 7777 
+  RSA KeyLength: c0000002, size 7777 
+  RSA KeyStrength: c0000002, size 7777 
+  RSA IV: c0000002, size 7777 
+  RSA Nosuch: c0000002, size 7777 
+  close: 0
+open ECDSA_P256: 0, handle set
+  ECDSA_P256 AlgorithmName: 0, size 22 "ECDSA_P256"
+  ECDSA_P256 ObjectLength: c00000bb, size 7777 
+  ECDSA_P256 HashDigestLength: c00000bb, size 7777 
+  ECDSA_P256 HashBlockLength: c00000bb, size 7777 
+  ECDSA_P256 BlockLength: c0000002, size 7777 
+  ECDSA_P256 ChainingMode: c0000002, size 7777 
+  ECDSA_P256 KeyLengths: c0000002, size 7777 
+  ECDSA_P256 AuthTagLength: c0000002, size 7777 
+  ECDSA_P256 ProviderHandle: c0000002, size 7777 
+  ECDSA_P256 BlockSizeList: c0000002, size 7777 
+  ECDSA_P256 KeyLength: c0000002, size 7777 
+  ECDSA_P256 KeyStrength: c0000002, size 7777 
+  ECDSA_P256 IV: c0000002, size 7777 
+  ECDSA_P256 Nosuch: c0000002, size 7777 
+  close: 0
+open 3DES: 0, handle set
+  3DES AlgorithmName: 0, size 10 "3DES"
+  3DES ObjectLength: 0, size 4 (figure of the implementation)
+  3DES HashDigestLength: c00000bb, size 7777 
+  3DES HashBlockLength: c00000bb, size 7777 
+  3DES BlockLength: 0, size 4 08000000
+  3DES ChainingMode: 0, size 64 "ChainingModeCBC"
+  3DES KeyLengths: 0, size 12 c0000000c000000000000000
+  3DES AuthTagLength: c0000002, size 7777 
+  3DES ProviderHandle: c0000002, size 7777 
+  3DES BlockSizeList: c0000002, size 7777 
+  3DES KeyLength: c0000002, size 7777 
+  3DES KeyStrength: c0000002, size 7777 
+  3DES IV: c0000002, size 7777 
+  3DES Nosuch: c0000002, size 7777 
+  close: 0
+open RC4: 0, handle set
+  RC4 AlgorithmName: 0, size 8 "RC4"
+  RC4 ObjectLength: 0, size 4 (figure of the implementation)
+  RC4 HashDigestLength: c00000bb, size 7777 
+  RC4 HashBlockLength: c00000bb, size 7777 
+  RC4 BlockLength: 0, size 4 01000000
+  RC4 ChainingMode: c0000002, size 7777 
+  RC4 KeyLengths: c0000002, size 7777 
+  RC4 AuthTagLength: c0000002, size 7777 
+  RC4 ProviderHandle: c0000002, size 7777 
+  RC4 BlockSizeList: c0000002, size 7777 
+  RC4 KeyLength: c0000002, size 7777 
+  RC4 KeyStrength: c0000002, size 7777 
+  RC4 IV: c0000002, size 7777 
+  RC4 Nosuch: c0000002, size 7777 
+  close: 0
+open aes: c0000002, handle untouched
+open Nosuch: c0000002, handle untouched
+open SHA1 flags 0: 0, set 1
+open AES flags 0: 0, set 1
+open SHA1 flags 1: c0000002, set 0
+open AES flags 1: c0000002, set 0
+open SHA1 flags 2: c0000002, set 0
+open AES flags 2: c0000002, set 0
+open SHA1 flags 4: c0000002, set 0
+open AES flags 4: c0000002, set 0
+open SHA1 flags 8: 0, set 1
+open AES flags 8: 0, set 1
+open SHA1 flags 20: 0, set 1
+open AES flags 20: 0, set 1
+open SHA1 flags 80: c0000002, set 0
+open AES flags 80: c0000002, set 0
+open NULL result: c000000d
+open NULL name: c000000d
+open Microsoft Primitive Provider: 0
+open other provider: c0000002
+close NULL: c0000008
+== hashes
+MD2 hmac 0, 0 bytes: 0 8350e5a3e24c153df2275c9f80692773
+MD2 hmac 0, 1 bytes: 0 7786e8fa2729c69ded2f7c20bcd052f2
+MD2 hmac 0, 55 bytes: 0 dbbe6e359d479409b9c060f979a9ed84
+MD2 hmac 0, 56 bytes: 0 d341260f125abe6f5d4af4c8cb6bd538
+MD2 hmac 0, 63 bytes: 0 605bacf14355a77bb2d9200a5183456c
+MD2 hmac 0, 64 bytes: 0 785b98925433117c6d1aa1293ec53675
+MD2 hmac 0, 65 bytes: 0 114f3a86447fba50da7b545562e22947
+MD2 hmac 0, 111 bytes: 0 d8ac2e66f03cddbcc47a1b91c9167313
+MD2 hmac 0, 112 bytes: 0 2685533458ebee6d7c027e4968a0d061
+MD2 hmac 0, 119 bytes: 0 13e4f90f52b6a5607e06612dd70c9f77
+MD2 hmac 0, 120 bytes: 0 4523eeb54f5afad7e9f187a7b21535f2
+MD2 hmac 0, 127 bytes: 0 794b41e7b639106679c76f741de66db6
+MD2 hmac 0, 128 bytes: 0 54d87a55e5476f58cf82c200f1578e44
+MD2 hmac 0, 129 bytes: 0 0eb7ef0424b1e32a72b6f1469e95805e
+MD2 hmac 0, 1000 bytes: 0 6efd84e38b55773ebe4a0116663e0885
+  duplicate: 0, set 1
+  whole: 0 03d85a0d629d2c442e987525319fc471
+  duplicate's 20 bytes: 0 d742de325201e48bf0a9541a18a1fd50
+MD2 hmac 1, 0 bytes: 0 7bf1ff992bec5708c70f0db5d5054486
+MD2 hmac 1, 1 bytes: 0 129db39a0d7d61c431af1602acb5a536
+MD2 hmac 1, 55 bytes: 0 e9150dc86ceddc1a1f81f1b7e117826a
+MD2 hmac 1, 56 bytes: 0 076461dfd91dc56d6bd5ab472a966296
+MD2 hmac 1, 63 bytes: 0 637ffb3c1e40141b35d8ae030dd3bdf7
+MD2 hmac 1, 64 bytes: 0 41b6515500d37c054d261c833d9f1944
+MD2 hmac 1, 65 bytes: 0 4af569a1ca76f07d29e990f6eebda9e0
+MD2 hmac 1, 111 bytes: 0 30f15729d01eb19143c5698829be8836
+MD2 hmac 1, 112 bytes: 0 3b5cf8e73a30015b414aa1b53a08f664
+MD2 hmac 1, 119 bytes: 0 bdbd0e7b8ceebf1f5771cabe714dbf68
+MD2 hmac 1, 120 bytes: 0 b09ba204c2703d867829c7c9afd3612a
+MD2 hmac 1, 127 bytes: 0 a052fbcf94b88e1953e66d5f1474a6e1
+MD2 hmac 1, 128 bytes: 0 b1a381d9382b7ae118931505f885f0f8
+MD2 hmac 1, 129 bytes: 0 ff8630a3188fa607e4bc6af77f9ebd1c
+MD2 hmac 1, 1000 bytes: 0 83686b13339820f116bd74246e49282f
+  duplicate: 0, set 1
+  whole: 0 13758b9534bfb38d850457814613b0c1
+  duplicate's 20 bytes: 0 b3a32a0afd8a7874a1b517984bc66206
+MD4 hmac 0, 0 bytes: 0 31d6cfe0d16ae931b73c59d7e0c089c0
+MD4 hmac 0, 1 bytes: 0 7a71b83fcd0caf6fd77de7573b0d24ab
+MD4 hmac 0, 55 bytes: 0 04d44dc3dbdcf7604f259009de6e352f
+MD4 hmac 0, 56 bytes: 0 cdbc435e37e7a468d04702cf9eba65bb
+MD4 hmac 0, 63 bytes: 0 45a8744e99878276c47927b0164921f4
+MD4 hmac 0, 64 bytes: 0 87733dbe6c3fc125ee30897c751bd9d6
+MD4 hmac 0, 65 bytes: 0 82dd3042d4378ef1b420f15c61975b8b
+MD4 hmac 0, 111 bytes: 0 b0e38b32925b4cea070184889e249097
+MD4 hmac 0, 112 bytes: 0 9fe294f062826eade85385ef4035173b
+MD4 hmac 0, 119 bytes: 0 2c38b59be6919f10ba8ba7353ef288f7
+MD4 hmac 0, 120 bytes: 0 4414f924c8b7da56ae0dbe0896989660
+MD4 hmac 0, 127 bytes: 0 49e367e1c262ed16d7ecb077e55c9352
+MD4 hmac 0, 128 bytes: 0 15cb31f3af813097fd7a706b860c5e2e
+MD4 hmac 0, 129 bytes: 0 e09c1bd9574f43fbb57cb987a4a9c238
+MD4 hmac 0, 1000 bytes: 0 9a27d966bf4984d8597862b1c33bfbba
+  duplicate: 0, set 1
+  whole: 0 1bee69a46ba811185c194762abaeae90
+  duplicate's 20 bytes: 0 7c35f1a490b6f060fe39be2d795cb444
+MD4 hmac 1, 0 bytes: 0 1d31e4a9de766cd2d5bbcb2a54ba57ee
+MD4 hmac 1, 1 bytes: 0 1f3cb63eab3cef2b9916cc59e1d4995c
+MD4 hmac 1, 55 bytes: 0 d45ce12494d2f88aa2354744ed50c1cf
+MD4 hmac 1, 56 bytes: 0 5008857bd46afe478c0b5fd3d05bff7b
+MD4 hmac 1, 63 bytes: 0 dcaa95fd4663dcb85ce46a0f20fa4cb8
+MD4 hmac 1, 64 bytes: 0 5bfad146be4c6e4962f6c724cbe7c3e1
+MD4 hmac 1, 65 bytes: 0 27f6d68a764922c3d16e7a04306a19c7
+MD4 hmac 1, 111 bytes: 0 1be0bbce89a3c573f31dee231fff9bd8
+MD4 hmac 1, 112 bytes: 0 4323bb2c738901555f04b38726a3ced0
+MD4 hmac 1, 119 bytes: 0 6d82df646579734a1d59c8531d0f36fc
+MD4 hmac 1, 120 bytes: 0 a838e6bf8846f37ff40635323bd43288
+MD4 hmac 1, 127 bytes: 0 04ed17900f81ec7766b401b378a182e6
+MD4 hmac 1, 128 bytes: 0 2a451c459537fe04d11f93e28dab9b99
+MD4 hmac 1, 129 bytes: 0 03b1f6f0ec9216f19498c7de2acf8ae5
+MD4 hmac 1, 1000 bytes: 0 3772c6d907047ce71160163d92de4c0b
+  duplicate: 0, set 1
+  whole: 0 8d3366c440a9c65124ab0b5f4ca27338
+  duplicate's 20 bytes: 0 ef02303159e8260150e75eb58089547c
+MD5 hmac 0, 0 bytes: 0 d41d8cd98f00b204e9800998ecf8427e
+MD5 hmac 0, 1 bytes: 0 8666683506aacd900bbd5a74ac4edf68
+MD5 hmac 0, 55 bytes: 0 52c0e574e1198de5fe3f8f11440dcb1b
+MD5 hmac 0, 56 bytes: 0 46c9907fc908ee68b1e7b8e71286a518
+MD5 hmac 0, 63 bytes: 0 a62f6d59e837867693f042f5b8f5a236
+MD5 hmac 0, 64 bytes: 0 7160b8fb5e9e4023d549c3971fbaeead
+MD5 hmac 0, 65 bytes: 0 70bd662e7aefbda85a0f7244167b7897
+MD5 hmac 0, 111 bytes: 0 13f00cb15f0c3fe588d1c17cde14b38f
+MD5 hmac 0, 112 bytes: 0 5fe6a9f76b541ec645559589da9a088a
+MD5 hmac 0, 119 bytes: 0 e84905d4214f4d1ca56c2cdcc152b143
+MD5 hmac 0, 120 bytes: 0 e3eb5a6c8669ea01a8c185b8abc8a5dc
+MD5 hmac 0, 127 bytes: 0 acce2474d6cc8302120d09c818d17ef7
+MD5 hmac 0, 128 bytes: 0 10b2da1a82f16d99a81a7203fe9f02cb
+MD5 hmac 0, 129 bytes: 0 03fefbbcebe2959cf2270241aafe0250
+MD5 hmac 0, 1000 bytes: 0 10046f077f2082ac19676b8079f1cb1a
+  duplicate: 0, set 1
+  whole: 0 9e107d9d372bb6826bd81d3542a419d6
+  duplicate's 20 bytes: 0 c4314972a672ded8759cafdca9af3238
+MD5 hmac 1, 0 bytes: 0 63530468a04e386459855da0063b6596
+MD5 hmac 1, 1 bytes: 0 11f52a553ef48729df0ee912edc1e204
+MD5 hmac 1, 55 bytes: 0 f584e93f92791a9ba803111d87542939
+MD5 hmac 1, 56 bytes: 0 2a4aff88d7082667f848dd967f6ae106
+MD5 hmac 1, 63 bytes: 0 b69519f19c4d801a9a32b68e96973b56
+MD5 hmac 1, 64 bytes: 0 de2737320e23a38531e559538bd55867
+MD5 hmac 1, 65 bytes: 0 558685b06b97dfbe5c301a9cc8bd5bc8
+MD5 hmac 1, 111 bytes: 0 5c19ed0c06b11b06ccf183600446c907
+MD5 hmac 1, 112 bytes: 0 de7c37e63af273c7364065e0dd248b2c
+MD5 hmac 1, 119 bytes: 0 1046a9eba4e397412beb25378c343d85
+MD5 hmac 1, 120 bytes: 0 c6b5245c80a21657fe400b9abac3cb4b
+MD5 hmac 1, 127 bytes: 0 2dae9444c6c7715ae04ca4009ffb8598
+MD5 hmac 1, 128 bytes: 0 116ec97ddf01d981ec8495c252b6fe02
+MD5 hmac 1, 129 bytes: 0 8c1f9cc45472cc76d31971668df24acb
+MD5 hmac 1, 1000 bytes: 0 5e439fdce95a4bc10a9086013120bff3
+  duplicate: 0, set 1
+  whole: 0 80070713463e7749b90c2dc24911e275
+  duplicate's 20 bytes: 0 ad6e4d365036b88d9f2eeb1f84fc4c15
+SHA1 hmac 0, 0 bytes: 0 da39a3ee5e6b4b0d3255bfef95601890afd80709
+SHA1 hmac 0, 1 bytes: 0 9842926af7ca0a8cca12604f945414f07b01e13d
+SHA1 hmac 0, 55 bytes: 0 ddf57317ef34bfee3b6df83d359098930eb278bc
+SHA1 hmac 0, 56 bytes: 0 a0d492bb0fc889d0eca3bc137066ab6f4f74f369
+SHA1 hmac 0, 63 bytes: 0 c55856749bef509bdfe6bfebfc7bf4e793e82132
+SHA1 hmac 0, 64 bytes: 0 bede92be29c3874e1b54ddc77988d606fc857a8e
+SHA1 hmac 0, 65 bytes: 0 b05a80522b053d6dc7e0a517d0e70212c7dad11f
+SHA1 hmac 0, 111 bytes: 0 4a01b1272627e5be00f57bc3c3029c23a452e629
+SHA1 hmac 0, 112 bytes: 0 54c08c2a0ed21de25e3d8606c3929454eb1d3f8b
+SHA1 hmac 0, 119 bytes: 0 504e27376a6e0f0dba8295b85cb25dc4dfa17d23
+SHA1 hmac 0, 120 bytes: 0 82134b02fb3f702491be9bed581eeab59334acb2
+SHA1 hmac 0, 127 bytes: 0 34d5e582029e9b9b85b2febe31da3db7cdabaaea
+SHA1 hmac 0, 128 bytes: 0 a09133e6730ffe899efb70204cb5646cd5dc24ee
+SHA1 hmac 0, 129 bytes: 0 808aea332ce367541d37adae7f94e59c5c1a934e
+SHA1 hmac 0, 1000 bytes: 0 4231a8a50a10fa9758db8ec71fdef855b751048a
+  duplicate: 0, set 1
+  whole: 0 2fd4e1c67a2d28fced849ee1bb76e7391b93eb12
+  duplicate's 20 bytes: 0 3e3436a073e72c5300cdca6ce5c321e49dfc412e
+SHA1 hmac 1, 0 bytes: 0 f42bb0eeb018ebbd4597ae7213711ec60760843f
+SHA1 hmac 1, 1 bytes: 0 f41b2db55b51fac337558818f3424b429bf6485e
+SHA1 hmac 1, 55 bytes: 0 bc32df20c2c2eac88b104301c5464ba6f039c06a
+SHA1 hmac 1, 56 bytes: 0 b75fa212914a055ea65a5e08078443662c9aa7d5
+SHA1 hmac 1, 63 bytes: 0 aaa5f2974886698339af7ac1d3104f17ef54eefb
+SHA1 hmac 1, 64 bytes: 0 689fa95de5775714d372f47f790df0978d438af7
+SHA1 hmac 1, 65 bytes: 0 60723ae2a6a0dbec32107dfbe8f96ed46fb04670
+SHA1 hmac 1, 111 bytes: 0 049f5a0f857fa257055a1c52689c7a848b788d10
+SHA1 hmac 1, 112 bytes: 0 fbb8b8660daff3f597e232e1f04a950de67ff518
+SHA1 hmac 1, 119 bytes: 0 9154cf971a38b231eb9a377f68e90e0070a645c7
+SHA1 hmac 1, 120 bytes: 0 a32572cb1c8385d910aa75e4a781cc6c54e484ec
+SHA1 hmac 1, 127 bytes: 0 7685e6489d80b56b5ecb0a9e290cdf37b2860562
+SHA1 hmac 1, 128 bytes: 0 e2a858ab7acaec1042bfb7d2c81a0ff12e8222be
+SHA1 hmac 1, 129 bytes: 0 5196dd9afea9d05ef053f321912ed1a6e96ef192
+SHA1 hmac 1, 1000 bytes: 0 e410d587a65be098089e5281e001720a44cceb6c
+  duplicate: 0, set 1
+  whole: 0 de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9
+  duplicate's 20 bytes: 0 2bf5b11ce66e92922b76d3afe48336445a7ea2e4
+SHA256 hmac 0, 0 bytes: 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+SHA256 hmac 0, 1 bytes: 0 084fed08b978af4d7d196a7446a86b58009e636b611db16211b65a9aadff29c5
+SHA256 hmac 0, 55 bytes: 0 e7313d333c272e639f790978283f9eb392e843d0f29b7016828bb1daa4aac70b
+SHA256 hmac 0, 56 bytes: 0 4324d65f3c103567f5589c710bc08f8523f929a9272e3af36fc968e52abc6c27
+SHA256 hmac 0, 63 bytes: 0 81c80242132f230c3bd41b3e63bbcff16107339549214a99614ff26664625055
+SHA256 hmac 0, 64 bytes: 0 39e3d7b6b5d075d37d053ad89b24b41bef4f3c29760c84447cab3f3be1882241
+SHA256 hmac 0, 65 bytes: 0 aacca6ff74fdbb296d165a45cecfa04e5127bc008770fbbdd48006f2d2fae95e
+SHA256 hmac 0, 111 bytes: 0 67d9492e628fd376e0b2efec8ca2b99b123e202cf620deb270728df979b2f73e
+SHA256 hmac 0, 112 bytes: 0 96b928cff8528dbb99602c709a65b846cb6467acb8b722f0d758e4dc27bfc508
+SHA256 hmac 0, 119 bytes: 0 9ce7368e4daf32341631b492e80359dc9f594b48453cd0dd5bf0b19279cc177e
+SHA256 hmac 0, 120 bytes: 0 7836b787757e95e58b3ca5aec90b1b004e8deba1e50e9675af9cabf1a13a04b5
+SHA256 hmac 0, 127 bytes: 0 a8d23e75d936f303d248888d9b165ee543f4cbafcad3c9dd2a79bd84faa11d07
+SHA256 hmac 0, 128 bytes: 0 d2742f1f4ac6bb7ca2b239ee18402ba8b3f9f8e652d2a72973c2b9ba11c08cf6
+SHA256 hmac 0, 129 bytes: 0 307f8fc2c1622b92762e818d39a185d4d667ad49a4b07ceae1f4afa008a93ec4
+SHA256 hmac 0, 1000 bytes: 0 1e9bc38cbf860b9ec31918b065f9b52476c549a782e0e7990bed8ce3868d2371
+  duplicate: 0, set 1
+  whole: 0 d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592
+  duplicate's 20 bytes: 0 b29d66e56ed90cce9b0165c43fedec612b60a071974d8be4513e18580d55b5bd
+SHA256 hmac 1, 0 bytes: 0 5d5d139563c95b5967b9bd9a8c9b233a9dedb45072794cd232dc1b74832607d0
+SHA256 hmac 1, 1 bytes: 0 40a2f288ce27b68361b059cb6aa6ee360059d3a3d894479150b8913971ad19e5
+SHA256 hmac 1, 55 bytes: 0 a1f0dc6638198bcdba0a1ccfd8c5bff2ebbbfe7b7ac78838ec31003e0d34fcb7
+SHA256 hmac 1, 56 bytes: 0 9ef6ab0ea28bae39874b436143538550cab64a5106534b734c7f15d2e7f5f9b7
+SHA256 hmac 1, 63 bytes: 0 a69afe349b7058890cbd82114e810d088a910162117166cc91e4051bed4a79a9
+SHA256 hmac 1, 64 bytes: 0 7df726116d4e5d0f53fcab8186781d72e963258f02c648f0f0700f56cf6143fb
+SHA256 hmac 1, 65 bytes: 0 91efd738ddc3709f16a33fa03aca4cb7ed50d301a09276f14bab57495caa3442
+SHA256 hmac 1, 111 bytes: 0 c507b2328ff765ff0d7d03c9520515b91095d9befe92633f5c6eb4bbb98b4bc2
+SHA256 hmac 1, 112 bytes: 0 85e6a92ab8b0dede05b5d75e52264558bd08cac78183b0efb563aa622300db04
+SHA256 hmac 1, 119 bytes: 0 342f9a950116e2b3b378bcc28a036c5717cf9da9935e94a60ec9774285a1ab40
+SHA256 hmac 1, 120 bytes: 0 ef4e07abcae8b75446aa63e91637a405afc809bb8160fcee1c0c7c03c984cdc0
+SHA256 hmac 1, 127 bytes: 0 ee17db5b2dc46702f3aad2928c95e6e12189d1687dceec4bd21a827ca84ba699
+SHA256 hmac 1, 128 bytes: 0 f89386adf4cb763ab28eb6b9199c59792f1da25c9dd7a640591cf06fe8770c42
+SHA256 hmac 1, 129 bytes: 0 58b50eee71bc2d832bf802a15d3fa6e0e3f22b340706c5b81814b3f54cfcc92f
+SHA256 hmac 1, 1000 bytes: 0 30b7fb8eeeae6f980a87bdb8d037fb5cb3b9c86faabefcd72e27f00f0d96ff66
+  duplicate: 0, set 1
+  whole: 0 f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8
+  duplicate's 20 bytes: 0 f20c67b56ce1a2503c6ab37f2932307fcee1c9e9b786cce7f76d55bdac12a73f
+SHA384 hmac 0, 0 bytes: 0 38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b
+SHA384 hmac 0, 1 bytes: 0 8a6c69af6fb6247635f837958446fb8f10e39bd5fbc244f7e635176339a3be614f6394247f01dbe1126c178c7bd48cb5
+SHA384 hmac 0, 55 bytes: 0 fc2728f452750d08b5dbad1aea53202e7fc19c06894d13e36c433b0444a899277c49f16e0577c03db0f0605578836ef6
+SHA384 hmac 0, 56 bytes: 0 6c969a865f38d2eaac60b7963a84c97ba27bcb76e589cbe1e2e89ead6aee4ad0337a4268f054be49c604ddd99692036d
+SHA384 hmac 0, 63 bytes: 0 be67a9a1162c1d97f183980dc811f4f4f835b8b850eb32ecbf87397b26369bc6646a8f2234940dcff142b627c8e21ebb
+SHA384 hmac 0, 64 bytes: 0 99d26430f561864c2f7d90b68650b960c86c85d6bf7f54ceeee404bdd59663a7f05588b5c750b862a2a24f6a9ad4c050
+SHA384 hmac 0, 65 bytes: 0 cada16d798ec25243470f7827eb89a2402d52680b092dffc0f59f5a919e5058aebf7ad79dba85c61b179d23534d7c855
+SHA384 hmac 0, 111 bytes: 0 341388a9dc2275074e90cf394323761919761c805fd9e370977c9966a0e8c81a52135f02577670b0071638a4a26dbc31
+SHA384 hmac 0, 112 bytes: 0 619cc5d06138526d70659eccf602d197e63e1050e22039a7feb40a30a5b2b08fb03729e291df12f8c576e6f1cd8af22a
+SHA384 hmac 0, 119 bytes: 0 9c284d266fc91c33a7f6ecbb0326646b3ed15cc33fd8bf968267c21991ca1a434dd65c64ee22c7dd6f5423950f605560
+SHA384 hmac 0, 120 bytes: 0 96faef865acb7c55ae34422444b4380e520de69f373ddb14c7ee2420c3f93cc220fca9952c0a4fe9dbfddf350ac40127
+SHA384 hmac 0, 127 bytes: 0 f8234ab81f5f9641c656680825a9bbb3c2616bcc80b65d5e479a4d96742e1b8742330c9e8256ef5f03caa932487044ca
+SHA384 hmac 0, 128 bytes: 0 e8480e9c4dd90f88104a79cbaccec48edbd798a142b4f241d726dc252f1502350e824c7d18dadd59d7d716919fb8f9bf
+SHA384 hmac 0, 129 bytes: 0 430173387764874661acba1e914e50f6d0fbac534809e859b1da4396fad3d5f24c25c6a2d02486d8fbda3994713d981a
+SHA384 hmac 0, 1000 bytes: 0 94c38db521ca733b8904c2d14b6e82d33dcfcc26e1318c579dbee1fc2f472019034e792263b9d46e90e700de2f6e7e91
+  duplicate: 0, set 1
+  whole: 0 ca737f1014a48f4c0b6dd43cb177b0afd9e5169367544c494011e3317dbf9a509cb1e5dc1e85a941bbee3d7f2afbc9b1
+  duplicate's 20 bytes: 0 c357c3b780e1c2b39eb2a945122ebaec4ff6465e87b733220394e1cb0de112ae96b7832e81b5cbe0aee6f4e226ea4cbb
+SHA384 hmac 1, 0 bytes: 0 99f44bb4e73c9d0ef26533596c8d8a32a5f8c10a9b997d30d89a7e35ba1ccf200b985f72431202b891fe350da410e43f
+SHA384 hmac 1, 1 bytes: 0 82b45cdcec5ee4112f94bdafbf6aec081cf792a82c5c0c6dff93b699e72ed94952f75249632b778aaa19a57b79e765db
+SHA384 hmac 1, 55 bytes: 0 af099f70dfca65cf8815c3ee42e8a6388167d4f96c808f86cfcf0f4163d8dfec0e7b234130145bd1ccf044be5da2a799
+SHA384 hmac 1, 56 bytes: 0 043c25e3350180155a0ad366064b6e58be6939a0be8934bef32f8c80bb3e3b3ba18fb6f5012b964a3dd4f0aac49ea632
+SHA384 hmac 1, 63 bytes: 0 35348988e3044e228f91df6efc6fb47474911975ff7d9d56908b541e1733cf4ad277466e7847d27c0f10f495c01aa27c
+SHA384 hmac 1, 64 bytes: 0 bd5d7cc19342225f477ea9116484662201845cd48fc3683135be8084fa40989c2efe3bcee54aee833851d864012f05f4
+SHA384 hmac 1, 65 bytes: 0 3a7ff390b8e16c182cf7b3a1bad3c5e388a293cf69f7e380372b34d338300d28094872502a93abf6c05a03986925cff4
+SHA384 hmac 1, 111 bytes: 0 53428246cd66d17f48cb30254263b3df8d59a1d465b2364adb996a42d859645507cdf15b712e9aa8ad373d012c778acc
+SHA384 hmac 1, 112 bytes: 0 fa20c46ccf143eadd05c6232066d721e67ebe96e7cc2c7e7e4144b25e9a3bac158db5a0ea077c0350dcc2e051833230f
+SHA384 hmac 1, 119 bytes: 0 bddd8a09c7f501d26d943e1da0c8be818daaf767da05b7a9a5bf1b9c2f005d2d69d59927042b131d4bc8cdd1ead74d21
+SHA384 hmac 1, 120 bytes: 0 116515eae9f63cee0290dfb71f7ee90e3f71cd1bdf31e9c97f737a5b719735df08fd3f22834aee71a3f7c41dc2d1b56c
+SHA384 hmac 1, 127 bytes: 0 c7b01a3cf436c3caa6c7fa2bb6cfedbd25e1170a01e9bc09b768c57194a3810dd45005158cea54ddd156cb7f40cea50d
+SHA384 hmac 1, 128 bytes: 0 8dc83245b7ab1ea402beff1794cd5a01382cef3e0664d777bed4766c85dbf5e6d9df5b761e7441c08bc0efeeef126bfa
+SHA384 hmac 1, 129 bytes: 0 b74b559761955783af217be5cd57c2f1da939ad43e653376d034b5af06e0aad51a4731ebcde20a83cd842f9bb0cfc6fe
+SHA384 hmac 1, 1000 bytes: 0 7f153bf309d8388686729487264839b3acb45ac9745ee2842af1f1c251de1d476208a45cf7ac1a910f6544adf7bacd86
+  duplicate: 0, set 1
+  whole: 0 d7f4727e2c0b39ae0f1e40cc96f60242d5b7801841cea6fc592c5d3e1ae50700582a96cf35e1e554995fe4e03381c237
+  duplicate's 20 bytes: 0 454ce79b2a298030298b3ce21bae8f6443dfa3753d9813fa9bbc31f632addfff1caab9bd73641190b0910abca1bf1ccc
+SHA512 hmac 0, 0 bytes: 0 cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e
+SHA512 hmac 0, 1 bytes: 0 e45bf5817ddf94aa2f7a407071f0eedc6beb98f768b4cd33d1176d44d1563a45a5d7212290eb7670c6786b13591aedac86478993895e8b24e612014abaa6ba04
+SHA512 hmac 0, 55 bytes: 0 14fd424b1fcadee624da946ab03f7e1def7c0d6e00f689594319881a26ff30b875ba4c622ac13100c8cc784c9c2eb23159aecbb4a02e3999062f551193e2b256
+SHA512 hmac 0, 56 bytes: 0 480fa85be41ef55a41208ca28ffc8743c91cf7d24758defe6f95bfb16de614fc86b701034896b047dd571de4318853d80e0809df162f1752cb26da6ddb94a0dd
+SHA512 hmac 0, 63 bytes: 0 ecd42a703a4e93e163d60d55e3785b1a763838b0351bc2e6f7c94b4bfb24f9aa15da5d744ebcebe11f0fc4315d45ba3a047b6e60e07448357f2795bf34b73502
+SHA512 hmac 0, 64 bytes: 0 8f3cc30b3fb5bf963688a46488249248ac2c67f0f85a145233c6c1e3c16dcd1df634c07d1d31da02576f65b9cf64e1c3fdb318b689b8a14e2e9552bcf30fb133
+SHA512 hmac 0, 65 bytes: 0 22050d1b2c5bd016c4b04c3e84f513ffbbbc057f83dc9ab196fee6684e5ee19d98b84c6538b3c5e1fc67dbc484e9d0a198254e41d0fa0cf5106991e106632419
+SHA512 hmac 0, 111 bytes: 0 68cffa6d0d76f309c9ce0d35280939f8e25990c43b7b086ccdf709be35b07d4ddba599541ff2b1c19d34ea49aeafb9659adb7ac3c0b078bb30a22d57fc6687ef
+SHA512 hmac 0, 112 bytes: 0 d0865c524d1dddf7c23b799c413f5adcd7caefd3f66a9b49750ec81066012c25a8bcf94ddea6dc525691673097ca40e0101e897fc97218cfdb0704084e2bef4b
+SHA512 hmac 0, 119 bytes: 0 236bdd7f38a611b5014b239245c381ae5d20a96f1e5b3178227c00056b7fa8c44ef54880085d82b7e20cd65f2bfda1326696c3f94a6a5bad0cb5ce289aa46167
+SHA512 hmac 0, 120 bytes: 0 4bd16fefaa35cc2df9fbb8ff379ec04a4070ffd5d4992574af239fa175534df87cbedceeb96be08e15090a78b83a328a2900c5411683ab47bab914591048548f
+SHA512 hmac 0, 127 bytes: 0 e0b6a20f1c0c88970a9340152cd5a1c1ecf3d3b8de55102741879438079473540133b812706e5dbec322c8c9523b6fc8c6d16ee626e87ad5fe3d2916afedc369
+SHA512 hmac 0, 128 bytes: 0 99b16f17aa0b969a5b8f08f367719d516e330ccd2660b6f0688ec031dbc783de50a1cd185a2568dba75070a2403d17d4741d163578515dfd2ff756ddfe4d47b1
+SHA512 hmac 0, 129 bytes: 0 a1556e29185778aa5991e34b8884c840d589f0fbb4b8ed590e51e9ac4eb03a008125000db2671f8fe7f485b59a77b518670078ecb41a54b4cd02a7f1d2ca4c6d
+SHA512 hmac 0, 1000 bytes: 0 00e36fccf193e59697a92b5ab24666ce6326d7fa16bf10832d0991ddc591112e9dfa6a636950ed9c4d67344a760654c2ff7785e1d60094d651038735b5dccabd
+  duplicate: 0, set 1
+  whole: 0 07e547d9586f6a73f73fbac0435ed76951218fb7d0c8d788a309d785436bbb642e93a252a954f23912547d1e8a3b5ed6e1bfd7097821233fa0538f3db854fee6
+  duplicate's 20 bytes: 0 55af8ef14b57edd35334323adac3fe07e7f4de338c05877f2cc94a11da5b4291e2d4c10f1ba7e1c01b20648e8c8dde2f3df22aaa3bcbcc888e3796b1118e6679
+SHA512 hmac 1, 0 bytes: 0 84fa5aa0279bbc473267d05a53ea03310a987cecc4c1535ff29b6d76b8f1444a728df3aadb89d4a9a6709e1998f373566e8f824a8ca93b1821f0b69bc2a2f65e
+SHA512 hmac 1, 1 bytes: 0 f53a6b69e456eee6930d826826342ccc4a3285c2bf4e88e4e7e0e9381df25acfd8d14db32a7140c75de1f9a654b4f9e2a4702ed4a6bb5dd00912b9387d9bf4ed
+SHA512 hmac 1, 55 bytes: 0 59e6811b613a636316b68940c76d61e8e8a85fdf1cc6f66d06ab3d24efae39c4bb96fb5ef3ad933d07baed35bb608e8637fc71b4870e7d15e4e81095f850fea2
+SHA512 hmac 1, 56 bytes: 0 6342ea610dc8a4acf34e240c8031e5fa2aa9ddea1d4d0702e8a9bb3ab0eec8bf1d7f0620ca4dbbc91febf67273c9758de7beb117745ffbf1710efc08a05ea556
+SHA512 hmac 1, 63 bytes: 0 673f08629621777614fccf53e3cf2732161195907a55771eabe863e5836eaa0ac1fde25ed9eb51afd98657a7981794c353339ca27180856815842f58ec651aae
+SHA512 hmac 1, 64 bytes: 0 2484cd807c52d67d98173f3ca64893af7744ec1dcfe578d916f1c3bc734f7131dd01061a956380798a47432fddd5df08780fb0ca332b3fa5359252ff0e693529
+SHA512 hmac 1, 65 bytes: 0 a370250013f8c26794677861b25ff356e85a41d734b8e05e5edbbfa7af73dad62474d35bdea79b3ec811da837df66ba38e48cd68ab1262bd365beb0971a6c379
+SHA512 hmac 1, 111 bytes: 0 b53303ebc291f273f67589cb8f0c3481f54ec9d971aed3ddde0e92cefcb99a36663f100c944810d99efae82c260f6bad7b364502c118358acd92b65b50e188bf
+SHA512 hmac 1, 112 bytes: 0 a450859175383862629a29378f530c56ca229d7ead463fd80fddcf4cfd649091b266dfd6b5719e80e2f24692dbddeab969e52cb09ef12d9797d68c1eac8bf0ba
+SHA512 hmac 1, 119 bytes: 0 706ededa2190a7d11a24b92ead38bf404ef9603ed2642494d7104a6737c4c258bbdd3f1912f5d3b5a407f293cf93af2ae4a9338e2fd1cdbbef808312e3158704
+SHA512 hmac 1, 120 bytes: 0 4fe1508ce4d0fe8f3638fda4538895cb47fb25d9628ff166289f76f2b0a7ff17fbb3fb8a100dfb3192c924c930ae7f390326bec769642108e6aaa68b5ad81d80
+SHA512 hmac 1, 127 bytes: 0 68333e8725d682479d20f257ccf90c261d4747fc3e3acd29b3194d48cc2dc649b24064276dc53bd8db7485b51c15d9d4d7efae184d76d32eda488088d1730458
+SHA512 hmac 1, 128 bytes: 0 74ffbb76f0974b3fce8ceb46c04db3d15708526e8f2a99f41b6d0b653c88a7260dcdbf8d474216b23812397028319a86894b94ef111d134330cdb1a97f84924c
+SHA512 hmac 1, 129 bytes: 0 b51601167e5204fcec99d044fe705830f7e690a59fe59c607a7f07afd3e342c6c1ed86e590d8e1491c6470edaf7d6e512b4ddca5b264340193074eaf3e0f0895
+SHA512 hmac 1, 1000 bytes: 0 f5caf39d10ed807217a8d0fb47be5f4d0dda0e332e0d545f3ec050bd5c68efce85101eccf3a9bd2c05d8a205c1ac746a6e8a27a49656ab424a84ceef23ba86f5
+  duplicate: 0, set 1
+  whole: 0 b42af09057bac1e2d41708e48a902e09b5ff7f12ab428a4fe86653c73dd248fb82f948a549f7b791a5b41915ee4d1ec3935357e4e2317250d0372afa2ebeeb3a
+  duplicate's 20 bytes: 0 083dbbc13a8861cae759913f2b2c11d6267d13a3c0517ee6ed4c554219fdb18e681b07c3e1e338a12968de327f11fb769c42a0c5ec27165b0f0e5bd4814a7e18
+own object, full length: 0, handle in the object 0, byte after untouched 1
+  duplicate into an object: 0, handle in it 0
+  duplicate, object one short: 0
+  data NULL, 0: 0
+  hash HashDigestLength: 0, size 4 20000000
+  hash AlgorithmName: 0, size 14 "SHA256"
+  hash ObjectLength: 0, size 4 (figure of the implementation)
+  hash HashBlockLength: 0, size 4 40000000
+  finish 31 bytes: c000000d
+  finish 33 bytes: c000000d
+  finish flags 1: 0
+  destroy: 0
+own object, one short: 0, set 1
+NULL object with a length: 0
+secret without the HMAC flag: c000000d
+HMAC without a secret: 0
+  finish: 0 b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad
+HMAC, 64 byte secret: b389ef8fc24e40e35b42b70221b466916836a241257699d090bc736b8ad21b98
+HMAC, 65 byte secret: e400297d15af5719b8ef44afd790a1d705a4a36e4f49b69b4015c0ed86bf607f
+reusable: 0
+  round 0: 0 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+  round 1: 0 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+create flags 1: c0000002
+create NULL algorithm: c0000008
+create NULL result: c000000d
+data NULL handle: c0000008
+finish NULL handle: c0000008
+destroy NULL: c000000d
+duplicate NULL: c0000008
+property, NULL buffer: c0000023, size 4
+property, 3 bytes: c0000023, size 4
+property, NULL size: c000000d
+property, flags 1: 0
+property, NULL handle: c0000008
+property, NULL name: c000000d
+symmetric key of SHA256: c0000002
+== ciphers
+set ChainingModeCBC: 0
+  after ChainingMode: 0, size 64 "ChainingModeCBC"
+  after BlockLength: 0, size 4 10000000
+  after AuthTagLength: c00000bb, size 7777 
+CBC key 16 iv 1, 32 bytes, flags 0: size query 0, 32
+  encrypt into 96: 0, 32 49357b7601531c75b30a3301fbeae0bbbf715d3ac0091981d796a51b6ed86fe8
+  iv after: bf715d3ac0091981d796a51b6ed86fe8
+  decrypt with a duplicate: 0, 32 35343736313033323d3c3f3e39383b3a25242726212023222d2c2f2e29282b2a
+CBC key 24 iv 1, 32 bytes, flags 0: size query 0, 32
+  encrypt into 96: 0, 32 53f315f563b102874330b166890972062a20ee65037ad5655e5e0ee577df3d30
+  iv after: 2a20ee65037ad5655e5e0ee577df3d30
+  decrypt with a duplicate: 0, 32 35343736313033323d3c3f3e39383b3a25242726212023222d2c2f2e29282b2a
+CBC key 32 iv 1, 32 bytes, flags 0: size query 0, 32
+  encrypt into 96: 0, 32 97fe58d4e6d04859c6e24ee9bdee9cbc612c5da8299b261af8b34634a74b9400
+  iv after: 612c5da8299b261af8b34634a74b9400
+  decrypt with a duplicate: 0, 32 35343736313033323d3c3f3e39383b3a25242726212023222d2c2f2e29282b2a
+CBC key 16 iv 0, 16 bytes, flags 0: size query 0, 16
+  encrypt into 96: 0, 16 84061e248e205f1c27edd4f45d7632ab
+  decrypt with a duplicate: 0, 16 35343736313033323d3c3f3e39383b3a
+CBC key 16 iv 1, 0 bytes, flags 0: size query 0, 0
+  encrypt into 96: 0, 0 
+  iv after: f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+  decrypt with a duplicate: 0, 0 
+CBC key 16 iv 1, 15 bytes, flags 0: size query c0000206, 15
+  encrypt into 96: c0000206, 15 
+  iv after: f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+CBC key 16 iv 1, 15 bytes, flags 1: size query 0, 16
+  encrypt into 96: 0, 16 6b553b02e36cb577a860901aefcc1b9b
+  iv after: 6b553b02e36cb577a860901aefcc1b9b
+  decrypt with a duplicate: 0, 15 35343736313033323d3c3f3e39383b
+CBC key 16 iv 1, 16 bytes, flags 1: size query 0, 32
+  encrypt into 96: 0, 32 49357b7601531c75b30a3301fbeae0bb21fa7e2b813a8fac2ca439443a38778f
+  iv after: 21fa7e2b813a8fac2ca439443a38778f
+  decrypt with a duplicate: 0, 16 35343736313033323d3c3f3e39383b3a
+CBC key 16 iv 1, 0 bytes, flags 1: size query 0, 16
+  encrypt into 96: 0, 16 e351d4464bcd60f436860e4f6d606a14
+  iv after: e351d4464bcd60f436860e4f6d606a14
+  decrypt with a duplicate: 0, 0 
+CBC key 16 iv 1, 32 bytes, flags 0: size query 0, 32
+  encrypt into 31: c0000023, 32 
+  iv after: f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+CBC key 16 iv 1, 17 bytes, flags 1: size query 0, 32
+  encrypt into 31: c0000023, 32 
+  iv after: f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+AES key of 0 bytes: c000000d, set 0
+AES key of 8 bytes: c000000d, set 0
+AES key of 15 bytes: c000000d, set 0
+AES key of 17 bytes: c000000d, set 0
+AES key of 31 bytes: c000000d, set 0
+AES key of 33 bytes: 0, set 1
+AES key KeyLength: c0000002, size 7777 
+AES key ChainingMode: 0, size 64 "ChainingModeCBC"
+AES key BlockLength: 0, size 4 10000000
+AES key KeyStrength: 0, size 4 80000000
+AES key AlgorithmName: c0000002, size 7777 
+AES key ObjectLength: c0000002, size 7777 
+two calls, first: 0 49357b7601531c75b30a3301fbeae0bb
+two calls, second with the returned iv: 0 bf715d3ac0091981d796a51b6ed86fe8
+iv of 15 bytes: c000000d
+NULL key: c0000008
+flags 80: c0000002
+in place: 0 49357b7601531c75b30a3301fbeae0bbbf715d3ac0091981d796a51b6ed86fe8
+back in place: 0 35343736313033323d3c3f3e39383b3a25242726212023222d2c2f2e29282b2a
+decrypt with bad padding: c0000001, 32
+decrypt size query with padding: 0, 32
+decrypt 17 bytes: c0000206, 17
+set the key's mode to ECB: 0
+  key ChainingMode: 0, size 64 "ChainingModeECB"
+destroy key: 0
+set ChainingModeECB: 0
+  after ChainingMode: 0, size 64 "ChainingModeECB"
+  after BlockLength: 0, size 4 10000000
+  after AuthTagLength: c00000bb, size 7777 
+ECB key 16 iv 1, 32 bytes, flags 0: size query c000000d, 32
+  encrypt into 96: c000000d, 32 
+  iv after: f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+ECB key 24 iv 1, 32 bytes, flags 0: size query c000000d, 32
+  encrypt into 96: c000000d, 32 
+  iv after: f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+ECB key 32 iv 1, 32 bytes, flags 0: size query c000000d, 32
+  encrypt into 96: c000000d, 32 
+  iv after: f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+ECB key 16 iv 0, 16 bytes, flags 0: size query 0, 16
+  encrypt into 96: 0, 16 84061e248e205f1c27edd4f45d7632ab
+  decrypt with a duplicate: 0, 16 35343736313033323d3c3f3e39383b3a
+ECB key 16 iv 1, 0 bytes, flags 0: size query c000000d, 0
+  encrypt into 96: c000000d, 0 
+  iv after: f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+ECB key 16 iv 1, 15 bytes, flags 0: size query c000000d, 15
+  encrypt into 96: c000000d, 15 
+  iv after: f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+ECB key 16 iv 1, 15 bytes, flags 1: size query c000000d, 15
+  encrypt into 96: c000000d, 15 
+  iv after: f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+ECB key 16 iv 1, 16 bytes, flags 1: size query c000000d, 16
+  encrypt into 96: c000000d, 16 
+  iv after: f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+ECB key 16 iv 1, 0 bytes, flags 1: size query c000000d, 0
+  encrypt into 96: c000000d, 0 
+  iv after: f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+ECB key 16 iv 1, 32 bytes, flags 0: size query c000000d, 32
+  encrypt into 31: c000000d, 32 
+  iv after: f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+ECB key 16 iv 1, 17 bytes, flags 1: size query c000000d, 17
+  encrypt into 31: c000000d, 17 
+  iv after: f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+set ChainingModeCFB: 0
+  after ChainingMode: 0, size 64 "ChainingModeCFB"
+  after BlockLength: 0, size 4 10000000
+  after AuthTagLength: c00000bb, size 7777 
+CFB key 16 iv 1, 32 bytes, flags 0: size query 0, 32
+  encrypt into 96: 0, 32 c9de95352218c254c154b9fc269563b733e7b645a8c693d726e2229a69b4409a
+  iv after: 33e7b645a8c693d726e2229a69b4409a
+  decrypt with a duplicate: 0, 32 35343736313033323d3c3f3e39383b3a25242726212023222d2c2f2e29282b2a
+CFB key 24 iv 1, 32 bytes, flags 0: size query 0, 32
+  encrypt into 96: 0, 32 a65c1af8c6f5a92cb94d74721c84843161e169527c259b10c0612350dcc1e6f4
+  iv after: 61e169527c259b10c0612350dcc1e6f4
+  decrypt with a duplicate: 0, 32 35343736313033323d3c3f3e39383b3a25242726212023222d2c2f2e29282b2a
+CFB key 32 iv 1, 32 bytes, flags 0: size query 0, 32
+  encrypt into 96: 0, 32 05440a340bc47adc2730d201628744795ade49d9146b38623f33bc971afc60ed
+  iv after: 5ade49d9146b38623f33bc971afc60ed
+  decrypt with a duplicate: 0, 32 35343736313033323d3c3f3e39383b3a25242726212023222d2c2f2e29282b2a
+CFB key 16 iv 0, 16 bytes, flags 0: size query 0, 16
+  encrypt into 96: 0, 16 e7ba7d5edba1a0dac36ba6d9530eb3f7
+  decrypt with a duplicate: 0, 16 35343736313033323d3c3f3e39383b3a
+CFB key 16 iv 1, 0 bytes, flags 0: size query 0, 0
+  encrypt into 96: 0, 0 
+  iv after: f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+  decrypt with a duplicate: 0, 0 
+CFB key 16 iv 1, 15 bytes, flags 0: size query c0000206, 15
+  encrypt into 96: c0000206, 15 
+  iv after: f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+CFB key 16 iv 1, 15 bytes, flags 1: size query 0, 16
+  encrypt into 96: 0, 16 c9de95352218c254c154b9fc2695638c
+  iv after: c9de95352218c254c154b9fc2695638c
+  decrypt with a duplicate: 0, 15 35343736313033323d3c3f3e39383b
+CFB key 16 iv 1, 16 bytes, flags 1: size query 0, 32
+  encrypt into 96: 0, 32 c9de95352218c254c154b9fc269563b7064d601177fc3d650954b55e40046cc4
+  iv after: 064d601177fc3d650954b55e40046cc4
+  decrypt with a duplicate: 0, 16 35343736313033323d3c3f3e39383b3a
+CFB key 16 iv 1, 0 bytes, flags 1: size query 0, 16
+  encrypt into 96: 0, 16 ec7df86286e2b637363542b2ae2583ce
+  iv after: ec7df86286e2b637363542b2ae2583ce
+  decrypt with a duplicate: 0, 0 
+CFB key 16 iv 1, 32 bytes, flags 0: size query 0, 32
+  encrypt into 31: c0000023, 32 
+  iv after: f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+CFB key 16 iv 1, 17 bytes, flags 1: size query 0, 32
+  encrypt into 31: c0000023, 32 
+  iv after: f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+set ChainingModeGCM: 0
+  after ChainingMode: 0, size 64 "ChainingModeGCM"
+  after BlockLength: 0, size 4 10000000
+  after AuthTagLength: 0, size 12 0c0000001000000001000000
+GCM 0 bytes: 0, 0 
+  tag cccccccccccccccccccccccccccccccc
+  decrypt: c000a002, 0 
+  wrong tag: c000a002, 0, output untouched 1
+GCM 1 bytes: 0, 1 64
+  tag 1c7e4a195a7ba0159f89bcb7f77fcae8
+  decrypt: 0, 1 35
+  wrong tag: c000a002, 1, output untouched 0
+GCM 16 bytes: 0, 16 648f19e1fbb1688658faacfd8c07e84f
+  tag 289f84342015ec00ddb90257e60ae1c1
+  decrypt: 0, 16 35343736313033323d3c3f3e39383b3a
+  wrong tag: c000a002, 16, output untouched 0
+GCM 33 bytes: 0, 33 648f19e1fbb1688658faacfd8c07e84f88a3d5b120a688c25730b0db28261a7bdc
+  tag 88e786dacafc8623c0e33e70547072e4
+  decrypt: 0, 33 35343736313033323d3c3f3e39383b3a25242726212023222d2c2f2e29282b2a15
+  wrong tag: c000a002, 33, output untouched 0
+GCM without info: c000000d
+GCM tag of 11: c000000d
+GCM tag of 12: 0 441464003d5d79ae35265fa7cccccccc
+GCM nonce of 8: 0
+GCM cbSize 4: 0
+set ChainingModeN/A: c0000002
+  after ChainingMode: 0, size 64 "ChainingModeCBC"
+  after BlockLength: 0, size 4 10000000
+  after AuthTagLength: c00000bb, size 7777 
+set ChainingModeCCM: c0000002
+  after ChainingMode: 0, size 64 "ChainingModeCBC"
+  after BlockLength: 0, size 4 10000000
+  after AuthTagLength: c00000bb, size 7777 
+set Nosuch: c0000002
+  after ChainingMode: 0, size 64 "ChainingModeCBC"
+  after BlockLength: 0, size 4 10000000
+  after AuthTagLength: c00000bb, size 7777 
+sizeof BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO 88
+set BlockLength: c0000002
+set Nosuch: c0000002
+set NULL handle: c0000008
+key NULL algorithm: c0000008
+destroy NULL key: c0000008
+duplicate NULL key: c0000008
+hash of AES: c0000002
+== random
+random, system: 0, mostly set 1
+random, NULL handle without the flag: c0000008
+random, RNG: 0
+random, RNG, flag 1: 0
+random, RNG and system flag: 0
+random, NULL buffer: c000000d
+random, 0 bytes: 0
+random, SHA1's handle: c0000008
+done

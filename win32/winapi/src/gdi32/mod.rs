@@ -33,6 +33,14 @@ mod print;
 pub use print::*;
 mod dibits;
 pub use dibits::*;
+mod shape_regions;
+pub use shape_regions::*;
+#[cfg(test)]
+pub(crate) mod tests_canvas3625;
+#[cfg(test)]
+mod tests_doom_rev1;
+#[cfg(test)]
+mod tests_shape_regions;
 
 pub type HGDIOBJ = HANDLE;
 pub type HBRUSH = HGDIOBJ;

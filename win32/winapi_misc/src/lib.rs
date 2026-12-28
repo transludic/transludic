@@ -24,6 +24,7 @@ fn implicit_panic_probe(v: &[u8], i: usize) -> u8 {
 
 pub mod avifil32;
 pub mod avrt;
+pub mod bcrypt;
 pub mod clientsdk;
 pub mod comctl32;
 pub mod comdlg32;
@@ -31,6 +32,7 @@ pub mod crtdll;
 pub mod crypt32;
 pub mod dbghelp;
 pub mod faultrep;
+pub mod gdiplus;
 pub mod imagehlp;
 pub mod iphlpapi;
 pub mod mapi32;

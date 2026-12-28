@@ -1,6 +1,8 @@
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 use runtime::Context;
 
+mod app_calls;
+pub use app_calls::*;
 mod dragdrop;
 pub use dragdrop::*;
 mod malloc;
@@ -10,7 +12,11 @@ pub use propvariant::*;
 mod security;
 pub use security::*;
 #[cfg(test)]
+mod tests_app_calls;
+#[cfg(test)]
 mod tests_com_misc;
+#[cfg(test)]
+mod tests_doom_rev1;
 #[cfg(test)]
 mod tests_malloc;
 #[cfg(test)]

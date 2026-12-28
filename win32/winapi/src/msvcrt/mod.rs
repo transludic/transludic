@@ -132,6 +132,7 @@ mod time_tests;
 mod time_x64_tests;
 mod tz;
 mod undname;
+pub use undname::undname;
 #[cfg(test)]
 mod undname_tests;
 pub mod version;

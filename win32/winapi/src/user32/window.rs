@@ -2011,7 +2011,7 @@ pub fn SetWindowPos(
 
 /// SetWindowPos but for SWP_SHOWWINDOW.
 #[allow(clippy::too_many_arguments)]
-fn set_window_pos(
+pub(super) fn set_window_pos(
     ctx: &mut Context,
     hWnd: HWND,
     _hWndInsertAfter: u32,
