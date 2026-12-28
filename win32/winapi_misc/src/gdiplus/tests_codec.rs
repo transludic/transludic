@@ -57,6 +57,15 @@ const PNG_2BIT: &[u8] = &[
     0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
+const PNG_GREY_CLEAR: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0xd1, 0x47, 0x32,
+    0x60, 0x00, 0x00, 0x00, 0x02, 0x74, 0x52, 0x4e, 0x53, 0x00, 0x01, 0x01, 0x94, 0xfd, 0xae, 0x00,
+    0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x08, 0x00, 0x00, 0x00, 0x52, 0x00,
+    0x51, 0xf7, 0x21, 0xd9, 0xb7, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60,
+    0x82,
+];
+
 /// Pixel (x, y) of a decoded picture as straight ARGB.
 fn pixel(bitmap: &Bitmap, x: usize, y: u32) -> u32 {
     let memory = runtime::Memory::leak_new(0x1000);
@@ -73,7 +82,7 @@ fn near(got: u32, want: u32, by: u32) {
 }
 
 #[test]
-fn jpeg_pictures_are_24_bits_with_their_dpi() {
+fn jpeg_pictures_in_colour_and_grey() {
     let colour = decode(JPEG_COLOUR).ok().expect("a picture");
     assert_eq!(
         (colour.width, colour.height, colour.format),
@@ -82,8 +91,9 @@ fn jpeg_pictures_are_24_bits_with_their_dpi() {
     assert_eq!(colour.dpi, (72.0, 72.0));
     near(pixel(&colour, 0, 0), 0xffc8_6428, 3);
     near(pixel(&colour, 7, 7), 0xffc8_6428, 3);
+    // Recorded (`file jpg_grey` of gdip_rev.c): a grey picture is indexed.
     let grey = decode(JPEG_GREY).ok().expect("a picture");
-    assert_eq!((grey.width, grey.format), (8, format::RGB_24));
+    assert_eq!((grey.width, grey.format), (8, format::INDEXED_8));
     near(pixel(&grey, 3, 3), 0xff5a_5a5a, 3);
 }
 
@@ -96,14 +106,37 @@ fn png_palettes_of_1_and_2_bits() {
         let want = if index == 0 { 0xff0a_141e } else { 0xffc8_d2dc };
         assert_eq!(pixel(&one, x, 0), want, "pixel {x}");
     }
-    // There is no 2-bit format: the indices become bytes.
+    // Wine's image.c, test_png_color_formats, and `file p2` of gdip_rev.c: 2 bits are read as
+    // ARGB. The colours and their alpha are the file's PLTE and tRNS chunks.
     let two = decode(PNG_2BIT).ok().expect("a picture");
-    assert_eq!((two.width, two.format), (5, format::INDEXED_8));
-    assert_eq!(two.palette.flags, format::PALETTE_HAS_ALPHA);
+    assert_eq!((two.width, two.format), (5, format::ARGB));
     assert_eq!(pixel(&two, 0, 0), 0xff01_0000);
     assert_eq!(pixel(&two, 1, 0), 0x0002_0000);
     assert_eq!(pixel(&two, 3, 0), 0xff04_0000);
     assert_eq!(pixel(&two, 4, 0), 0x0002_0000);
+}
+
+/// Wine's image.c, test_png_color_formats: with a tRNS chunk, 1-bit grey is ARGB. The PNG
+/// specification: the pixels of the value that tRNS names are transparent.
+#[test]
+fn a_1_bit_grey_png_with_transparency() {
+    let b = decode(PNG_GREY_CLEAR).ok().expect("a picture");
+    assert_eq!((b.width, b.format), (4, format::ARGB));
+    assert_eq!(pixel(&b, 0, 0), 0xff00_0000);
+    assert_eq!(pixel(&b, 1, 0) >> 24, 0);
+    assert_eq!(pixel(&b, 2, 0), 0xff00_0000);
+}
+
+/// Recorded (gdip22.c): a JPEG cut within its pixel data is no picture.
+#[test]
+fn a_cut_jpeg_gives_no_picture() {
+    for whole in [JPEG_COLOUR, JPEG_GREY] {
+        for cut in [2, 3, 8] {
+            let part = whole.get(..whole.len().saturating_sub(cut));
+            let status = decode(part.expect("a part")).err();
+            assert_eq!(status, Some(GENERIC_ERROR), "{cut} bytes short");
+        }
+    }
 }
 
 /// A BMP file: a 40-byte header, `extra` (masks or a colour table), then the rows.

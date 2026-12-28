@@ -1,7 +1,8 @@
 // provenance: clean the PNG specification, Microsoft's BITMAPFILEHEADER and BITMAPINFOHEADER pages, recorded runs of gdip22.c
-//! The picture files that GdipCreateBitmapFromStream reads: PNG, BMP and JPEG. GIF and ICO are
-//! recognised and refused (faked!). The statuses for no picture, a cut one and an empty stream
-//! are recorded rows of gdip22.c.
+//! The picture files that GdipCreateBitmapFromStream reads: PNG, BMP and JPEG. GIF, ICO, TIFF,
+//! WMF and EMF are recognised and refused (faked!). The statuses for no picture, a cut one and
+//! an empty stream are recorded rows of gdip22.c. Which pixel format a PNG or JPEG gets is what
+//! gdip_rev.c records and Wine's image.c, test_png_color_formats, expects of Windows.
 
 use zune_jpeg::JpegDecoder;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -36,10 +37,31 @@ pub fn decode(bytes: &[u8]) -> Result<Bitmap, u32> {
             "GdipCreateBitmapFromStream: an icon"
         );
         Err(NOT_IMPLEMENTED)
+    } else if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        crate::faked::faked!(
+            kind: "refused",
+            "gdiplus",
+            "GdipCreateBitmapFromStream: a TIFF picture"
+        );
+        Err(NOT_IMPLEMENTED)
+    } else if is_metafile(bytes) {
+        crate::faked::faked!(
+            kind: "refused",
+            "gdiplus",
+            "GdipCreateBitmapFromStream: a WMF or EMF metafile"
+        );
+        Err(NOT_IMPLEMENTED)
     } else {
-        // Windows also reads TIFF, WMF and EMF; anything else is no picture.
         Err(GENERIC_ERROR)
     }
+}
+
+/// A placeable or plain WMF, or an EMF: its header record, with " EMF" at byte 40.
+fn is_metafile(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xd7, 0xcd, 0xc6, 0x9a])
+        || bytes.starts_with(&[1, 0, 9, 0])
+        || bytes.starts_with(&[2, 0, 9, 0])
+        || (bytes.starts_with(&[1, 0, 0, 0]) && bytes.get(40..44) == Some(b" EMF"))
 }
 
 /// An empty bitmap for a picture of this size.
@@ -50,15 +72,29 @@ fn blank(width: u32, height: u32, format: u32) -> Result<Bitmap, u32> {
     Bitmap::new(width, height, format).ok_or(OUT_OF_MEMORY)
 }
 
+/// Index `x` of a row of `depth`-bit indices (1, 2, 4 or 8), the first in the high bits.
+fn index_at(row: &[u8], x: usize, depth: u32) -> usize {
+    let bit = x.saturating_mul(depth as usize);
+    let byte = u32::from(row.get(bit >> 3).copied().unwrap_or(0));
+    let shift = 8u32.saturating_sub(depth).saturating_sub((bit & 7) as u32);
+    let mask = 1u32.wrapping_shl(depth).wrapping_sub(1);
+    (byte.wrapping_shr(shift) & mask) as usize
+}
+
+/// Palettes of 1, 4 and 8 bits and 1-bit grey give indexed bitmaps, 8-bit RGB gives 24 bits;
+/// with a tRNS chunk, and in every other case, the bitmap is ARGB.
 fn png(bytes: &[u8]) -> Result<Bitmap, u32> {
-    // IHDR is the first chunk: its colour type is byte 25 of the file.
-    let indexed = bytes.get(25) == Some(&3);
+    // IHDR is the first chunk: bit depth and colour type are bytes 24 and 25 of the file.
+    let depth = u32::from(bytes.get(24).copied().unwrap_or(0));
+    let kind = bytes.get(25).copied();
+    // Pixels that we look up in a table ourselves.
+    let looked_up = kind == Some(3) || (kind == Some(0) && depth == 1);
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    if !indexed {
-        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    decoder.set_transformations(if looked_up {
+        png::Transformations::IDENTITY
     } else {
-        decoder.set_transformations(png::Transformations::IDENTITY);
-    }
+        png::Transformations::EXPAND | png::Transformations::STRIP_16
+    });
     let mut reader = decoder.read_info().map_err(|_| GENERIC_ERROR)?;
     let info = reader.info();
     let (width, height) = (info.width, info.height);
@@ -76,20 +112,13 @@ fn png(bytes: &[u8]) -> Result<Bitmap, u32> {
         }
         _ => None,
     };
-    let colours = info.palette.as_deref().map(<[u8]>::to_vec);
-    let alphas = info.trns.as_deref().map(<[u8]>::to_vec);
-    let mut data = zeros(reader.output_buffer_size()).ok_or(OUT_OF_MEMORY)?;
-    let frame = reader.next_frame(&mut data).map_err(|_| GENERIC_ERROR)?;
-
-    let mut bitmap = if indexed {
-        let format = match frame.bit_depth {
-            png::BitDepth::One => format::INDEXED_1,
-            png::BitDepth::Four => format::INDEXED_4,
-            _ => format::INDEXED_8,
-        };
-        let mut bitmap = blank(width, height, format)?;
-        let alphas = alphas.unwrap_or_default();
-        bitmap.palette.entries = colours
+    let transparency = info.trns.as_deref().map(<[u8]>::to_vec);
+    let entries: Vec<u32> = if !looked_up {
+        Vec::new()
+    } else if kind == Some(3) {
+        let alphas = transparency.as_deref().unwrap_or_default();
+        info.palette
+            .as_deref()
             .unwrap_or_default()
             .chunks(3)
             .enumerate()
@@ -98,39 +127,68 @@ fn png(bytes: &[u8]) -> Result<Bitmap, u32> {
                 let alpha = u32::from(alphas.get(i).copied().unwrap_or(255));
                 format::argb(alpha, part(0), part(1), part(2))
             })
-            .collect();
-        let has_alpha = bitmap.palette.entries.iter().any(|&c| c >> 24 != 0xff);
-        bitmap.palette.flags = if has_alpha {
-            format::PALETTE_HAS_ALPHA
-        } else {
-            0
-        };
-        bitmap
+            .collect()
     } else {
-        let format = match frame.color_type {
-            png::ColorType::Rgb => format::RGB_24,
-            _ => format::ARGB,
-        };
-        blank(width, height, format)?
+        // Black and white; tRNS names the grey value that is transparent in its last byte.
+        let clear = transparency.as_deref().and_then(<[u8]>::last);
+        [0xff00_0000u32, 0xffff_ffff]
+            .into_iter()
+            .zip(0u8..)
+            .map(|(c, i)| {
+                if clear == Some(&i) {
+                    c & 0x00ff_ffff
+                } else {
+                    c
+                }
+            })
+            .collect()
     };
+    let format = if looked_up {
+        match (transparency.is_some(), depth) {
+            (false, 1) => format::INDEXED_1,
+            (false, 4) => format::INDEXED_4,
+            (false, 8) => format::INDEXED_8,
+            _ => format::ARGB,
+        }
+    } else if kind == Some(2) && depth == 8 && transparency.is_none() {
+        format::RGB_24
+    } else {
+        format::ARGB
+    };
+    let mut data = zeros(reader.output_buffer_size()).ok_or(OUT_OF_MEMORY)?;
+    let frame = reader.next_frame(&mut data).map_err(|_| GENERIC_ERROR)?;
+    let mut bitmap = blank(width, height, format)?;
+    // A palette file's colours stay readable with GdipGetImagePalette, also in 32 bits.
+    if kind == Some(3) || format::indexed(format) {
+        let has_alpha = entries.iter().any(|&c| c >> 24 != 0xff);
+        bitmap.palette = format::Palette {
+            flags: if has_alpha {
+                format::PALETTE_HAS_ALPHA
+            } else {
+                0
+            },
+            entries: entries.clone(),
+        };
+    }
 
     for y in 0..height {
         let start = (y as usize).saturating_mul(frame.line_size);
         let row = data
             .get(start..start.saturating_add(frame.line_size))
             .ok_or(GENERIC_ERROR)?;
-        if indexed && frame.bit_depth == png::BitDepth::Two {
-            let wide: Vec<u8> = (0..width as usize)
-                .map(|x| {
-                    let byte = row.get(x >> 2).copied().unwrap_or(0);
-                    byte.wrapping_shr((!x & 3) as u32 * 2) & 3
+        if format::indexed(format) {
+            bitmap.set_own_row(y, row);
+        } else if looked_up {
+            let colours: Vec<u8> = (0..width as usize)
+                .flat_map(|x| {
+                    let entry = entries.get(index_at(row, x, depth));
+                    entry.copied().unwrap_or(0).to_le_bytes()
                 })
                 .collect();
-            bitmap.set_own_row(y, &wide);
-        } else if indexed {
-            bitmap.set_own_row(y, row);
+            bitmap.set_own_row(y, &colours);
         } else {
-            bitmap.set_own_row(y, &bgr(row, width, frame.color_type));
+            let four = format == format::ARGB;
+            bitmap.set_own_row(y, &bgr(row, width, frame.color_type, four));
         }
     }
     if let Some(dpi) = dpi {
@@ -139,8 +197,9 @@ fn png(bytes: &[u8]) -> Result<Bitmap, u32> {
     Ok(bitmap)
 }
 
-/// A decoded 8-bit row as a bitmap has it: blue first; three bytes a pixel for RGB, else four.
-fn bgr(row: &[u8], width: u32, colour: png::ColorType) -> Vec<u8> {
+/// A decoded 8-bit row as a bitmap has it: blue first; three bytes a pixel for RGB unless
+/// `four`, else four.
+fn bgr(row: &[u8], width: u32, colour: png::ColorType, four: bool) -> Vec<u8> {
     let channels = match colour {
         png::ColorType::Grayscale => 1,
         png::ColorType::GrayscaleAlpha => 2,
@@ -155,22 +214,78 @@ fn bgr(row: &[u8], width: u32, colour: png::ColorType) -> Vec<u8> {
             png::ColorType::Grayscale => out.extend([part(0), part(0), part(0), 0xff]),
             png::ColorType::GrayscaleAlpha => out.extend([part(0), part(0), part(0), part(1)]),
             png::ColorType::Rgba => out.extend([part(2), part(1), part(0), part(3)]),
-            _ => out.extend([part(2), part(1), part(0)]),
+            _ => {
+                out.extend([part(2), part(1), part(0)]);
+                if four {
+                    out.push(0xff);
+                }
+            }
         }
     }
     out
 }
 
+/// Whether the file goes on to its EOI marker: the decoder makes a picture of a cut file too.
+/// After the SOI come segments (FF, a marker, a length that counts itself) and after a SOS
+/// segment coded data, in which FF is followed by 00 or by a restart marker (D0 to D7).
+fn reaches_eoi(bytes: &[u8]) -> bool {
+    let mut at = 2usize;
+    loop {
+        let Some(&byte) = bytes.get(at) else {
+            return false;
+        };
+        at = at.saturating_add(1);
+        if byte != 0xff {
+            continue;
+        }
+        match bytes.get(at) {
+            None => return false,
+            // A fill byte; the marker is still to come.
+            Some(0xff) => {}
+            Some(0xd9) => return true,
+            Some(0x00 | 0x01 | 0xd0..=0xd8) => at = at.saturating_add(1),
+            Some(_) => {
+                let length = bytes.get(at.saturating_add(1)..);
+                let Some(&length) = length.and_then(<[u8]>::first_chunk::<2>) else {
+                    return false;
+                };
+                let length = usize::from(u16::from_be_bytes(length));
+                at = at.saturating_add(1).saturating_add(length);
+            }
+        }
+    }
+}
+
 fn jpeg(bytes: &[u8]) -> Result<Bitmap, u32> {
-    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
+    if !reaches_eoi(bytes) {
+        return Err(GENERIC_ERROR);
+    }
+    // The sizes are bounded by MAX_BYTES, as for the other formats, not by the decoder.
+    let options = DecoderOptions::default()
+        .set_max_width(usize::from(u16::MAX))
+        .set_max_height(usize::from(u16::MAX))
+        .jpeg_set_out_colorspace(ColorSpace::RGB);
     let mut decoder = JpegDecoder::new_with_options(bytes, options);
     decoder.decode_headers().map_err(|_| GENERIC_ERROR)?;
     let info = decoder.info().ok_or(GENERIC_ERROR)?;
     let (width, height) = (u32::from(info.width), u32::from(info.height));
-    let mut bitmap = blank(width, height, format::RGB_24)?;
+    let grey = info.components == 1;
+    let format = if grey {
+        format::INDEXED_8
+    } else {
+        format::RGB_24
+    };
+    let mut bitmap = blank(width, height, format)?;
+    if grey {
+        // Recorded (`file jpg_grey` of gdip_rev.c): 256 greys, PaletteFlagsGrayScale.
+        bitmap.palette = format::Palette {
+            flags: 2,
+            entries: (0..256).map(|g| format::argb(0xff, g, g, g)).collect(),
+        };
+    }
     let data = decoder.decode().map_err(|_| GENERIC_ERROR)?;
     let pixels = (width as usize).saturating_mul(height as usize);
-    // The decoder leaves a grey picture grey.
+    // The decoder may leave a grey picture grey.
     let channels = if data.len() == pixels { 1 } else { 3 };
     let line = (width as usize).saturating_mul(channels);
     for y in 0..height {
@@ -178,12 +293,14 @@ fn jpeg(bytes: &[u8]) -> Result<Bitmap, u32> {
         let row = data
             .get(start..start.saturating_add(line))
             .ok_or(GENERIC_ERROR)?;
-        let out: Vec<u8> = if channels == 1 {
-            row.iter().flat_map(|&g| [g, g, g]).collect()
+        if grey {
+            let indices: Vec<u8> = (0..width as usize)
+                .map(|x| row.get(x.saturating_mul(channels)).copied().unwrap_or(0))
+                .collect();
+            bitmap.set_own_row(y, &indices);
         } else {
-            bgr(row, width, png::ColorType::Rgb)
-        };
-        bitmap.set_own_row(y, &out);
+            bitmap.set_own_row(y, &bgr(row, width, png::ColorType::Rgb, false));
+        }
     }
     if let Some(dpi) = jfif_dpi(bytes) {
         bitmap.dpi = dpi;
