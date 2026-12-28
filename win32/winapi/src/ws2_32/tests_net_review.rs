@@ -1,6 +1,8 @@
 //! Review of ticket 3629, step 1: a call blocked before the socket's state changed, a full
 //! receive after both directions ended, 64-bit buffer pointers, and an agent's launch.
 
+#![cfg(all(unix, not(target_family = "wasm")))]
+
 use super::net::errors::*;
 use super::tests_net_util::*;
 use crate::test_util::in_own_process_with_env;

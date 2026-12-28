@@ -1207,7 +1207,7 @@ mod tests_net_replay_select;
 mod tests_net_replay_tcp;
 #[cfg(all(test, unix, not(target_family = "wasm")))]
 mod tests_net_replay_udp;
-#[cfg(all(test, unix, not(target_family = "wasm")))]
+#[cfg(test)]
 mod tests_net_review;
 #[cfg(all(test, unix, not(target_family = "wasm")))]
 mod tests_net_udp;
