@@ -13,11 +13,6 @@ const SEND_FLAGS: c_int = libc::MSG_NOSIGNAL;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 const SEND_FLAGS: c_int = 0;
 
-unsafe extern "C" {
-    // POSIX; the libc crate has no binding.
-    fn sockatmark(fd: c_int) -> c_int;
-}
-
 fn errno() -> i32 {
     std::io::Error::last_os_error()
         .raw_os_error()
@@ -378,6 +373,20 @@ impl HostSocket {
         self.set_int(libc::SOL_SOCKET, libc::SO_BROADCAST, c_int::from(on))
     }
 
+    pub fn set_ttl(&self, v6: bool, ttl: u32) -> Result<()> {
+        let (level, name) = if v6 {
+            (libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS)
+        } else {
+            (libc::IPPROTO_IP, libc::IP_TTL)
+        };
+        self.set_int(level, name, c_int::try_from(ttl).unwrap_or(c_int::MAX))
+    }
+
+    pub fn set_recv_buffer(&self, bytes: u32) -> Result<()> {
+        let bytes = c_int::try_from(bytes).unwrap_or(c_int::MAX);
+        self.set_int(libc::SOL_SOCKET, libc::SO_RCVBUF, bytes)
+    }
+
     pub fn set_oob_inline(&self, on: bool) -> Result<()> {
         self.set_int(libc::SOL_SOCKET, libc::SO_OOBINLINE, c_int::from(on))
     }
@@ -446,12 +455,6 @@ impl HostSocket {
         // SAFETY: FIONREAD writes one int.
         check(unsafe { libc::ioctl(self.fd, libc::FIONREAD as _, &raw mut n) })?;
         Ok(n.max(0) as u32)
-    }
-
-    /// Whether the next byte to read is past the out-of-band mark.
-    pub fn at_mark(&self) -> Result<bool> {
-        // SAFETY: integer argument.
-        Ok(check(unsafe { sockatmark(self.fd) })? != 0)
     }
 }
 

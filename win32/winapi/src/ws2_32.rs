@@ -156,36 +156,60 @@ pub fn closesocket(_ctx: &mut Context, s: u32) -> i32 {
 // Wine: dlls/ws2_32/socket.c bind (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn bind(_ctx: &mut Context, s: u32, name: u32, namelen: i32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::bind(_ctx, s, name, namelen);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c connect
 // Wine: dlls/ws2_32/socket.c connect (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn connect(_ctx: &mut Context, s: u32, name: u32, namelen: i32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::connect(_ctx, s, name, namelen);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c listen
 // Wine: dlls/ws2_32/socket.c listen (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn listen(_ctx: &mut Context, s: u32, backlog: i32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::listen(_ctx, s, backlog);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c accept
 // Wine: dlls/ws2_32/socket.c accept (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn accept(_ctx: &mut Context, s: u32, addr: u32, addrlen: u32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::accept(_ctx, s, addr, addrlen) as i32;
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c send
 // Wine: dlls/ws2_32/socket.c send (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn send(_ctx: &mut Context, s: u32, buf: u32, len: i32, flags: i32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::send(_ctx, s, buf, len, flags);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c recv
 // Wine: dlls/ws2_32/socket.c recv (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn recv(_ctx: &mut Context, s: u32, buf: u32, len: i32, flags: i32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::recv(_ctx, s, buf, len, flags);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c sendto
@@ -249,6 +273,10 @@ pub fn __WSAFDIsSet(ctx: &mut Context, fd: u32, set: u32) -> i32 {
 // Wine: dlls/ws2_32/socket.c ioctlsocket (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn ioctlsocket(_ctx: &mut Context, s: u32, cmd: i32, argp: u32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::ioctlsocket(_ctx, s, cmd, argp);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c setsockopt
@@ -262,6 +290,10 @@ pub fn setsockopt(
     optval: u32,
     optlen: i32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::options::setsockopt(_ctx, s, level, optname, optval, optlen);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c getsockopt
@@ -275,24 +307,40 @@ pub fn getsockopt(
     optval: u32,
     optlen: u32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::options::getsockopt(_ctx, s, level, optname, optval, optlen);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c getsockname
 // Wine: dlls/ws2_32/socket.c getsockname (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn getsockname(_ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::getsockname(_ctx, s, name, namelen);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c getpeername
 // Wine: dlls/ws2_32/socket.c getpeername (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn getpeername(_ctx: &mut Context, s: u32, name: u32, namelen: u32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::getpeername(_ctx, s, name, namelen);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c shutdown
 // Wine: dlls/ws2_32/socket.c shutdown (a socket that isn't one: WSAENOTSOCK, as recorded in tools/wineprobe/ws2_32_nostartup.wine.txt)
 #[win32_derive::dllexport]
 pub fn shutdown(_ctx: &mut Context, s: u32, how: i32) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::shutdown(_ctx, s, how);
+    }
     not_a_socket()
 }
 #[win32_derive::dllexport]
@@ -947,9 +995,13 @@ pub fn ordinal151(ctx: &mut Context, s: u32, set: u32) -> i32 {
 pub(crate) mod net;
 mod resolve;
 #[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_close;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
 mod tests_net_errors;
 #[cfg(all(test, unix, not(target_family = "wasm")))]
 mod tests_net_mode;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_util;
 
 // The null network's sockets, for wsock32's calls and ws2_32's WSAIoctl, WSASend, WSARecv,
 // WSASendTo, WSARecvFrom and WSAGetOverlappedResult.

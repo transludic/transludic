@@ -5,7 +5,7 @@
 
 use super::addr::{self, AF_INET, AF_INET6, Reach};
 use super::errors::*;
-use super::sys::HostSocket;
+use super::sys::{HostSocket, Want};
 use crate::HANDLE;
 use crate::gil::lock_audit;
 use runtime::Context;
@@ -53,6 +53,15 @@ pub struct State {
     pub reset: bool,
     /// Both directions are over: nothing more will happen to wait for.
     pub hung_up: bool,
+    /// The host's own name as of the last connect (a refused one gives the port back).
+    pub local: Option<SocketAddr>,
+    /// The calls blocked on this socket (wait.rs); the network thread polls for them.
+    pub waiters: Vec<Waiter>,
+    /// Sends that are blocked, awake or asleep: closesocket leaves them the host socket.
+    pub sending: u32,
+    /// IP_TTL and SO_RCVBUF as the program set them (0: never).
+    pub ttl: u32,
+    pub rcvbuf: u32,
     /// SO_ERROR.
     pub so_error: u32,
     /// SO_RCVTIMEO and SO_SNDTIMEO in milliseconds, 0 none.
@@ -64,6 +73,16 @@ pub struct State {
     /// SIO_UDP_CONNRESET: a closed port is reported (Windows' default).
     pub connreset: bool,
     pub oob_inline: bool,
+}
+
+/// A blocked call: what it waits for and the event that wakes it.
+pub struct Waiter {
+    /// One per blocked call, the same on every socket a select waits on.
+    pub id: u64,
+    pub want: Want,
+    pub event: HANDLE,
+    /// A blocked send goes on after closesocket, so the host socket stays open for it.
+    pub send: bool,
 }
 
 pub struct Socket {
@@ -215,14 +234,29 @@ pub fn close_all(_ctx: &mut Context) {
     }
 }
 
-/// The last handle of `sock` is gone (kernel32 calls this, holding no lock).
+/// The last handle of `sock` is gone (kernel32 calls this, holding no lock). Blocked calls are
+/// woken to find `closing`; a blocked send stays blocked and keeps the host socket (sock_life).
 pub fn teardown(sock: &Arc<Socket>) {
-    let host = {
+    let (wake, host) = {
         let mut s = sock.lock();
         s.closing = true;
-        s.host.take()
+        let wake: Vec<HANDLE> = s
+            .waiters
+            .iter()
+            .filter(|w| !w.send)
+            .map(|w| w.event)
+            .collect();
+        s.waiters.retain(|w| w.send);
+        let host = if s.sending == 0 { s.host.take() } else { None };
+        (wake, host)
     };
+    for event in wake {
+        crate::kernel32::signal_event(event);
+    }
     if let Some(host) = host {
+        // The closer dropped the handle under kernel32's lock and waits here, after unlocking:
+        // the network thread must never wait for that lock while a closer holds it.
+        super::thread::forget(sock);
         release(sock, host);
     }
 }
@@ -256,6 +290,12 @@ pub fn release(sock: &Arc<Socket>, host: Arc<HostSocket>) {
         }
         std::thread::yield_now();
     }
+}
+
+/// How many calls are blocked on socket `s` (awake ones between two sleeps not counted).
+#[cfg(test)]
+pub fn waiters_of(s: u32) -> usize {
+    crate::kernel32::socket_of(HANDLE::from_raw(s)).map_or(0, |sock| sock.lock().waiters.len())
 }
 
 /// getsockname's address: "any" where the program asked for it and the host has 127.0.0.1.
