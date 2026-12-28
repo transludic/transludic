@@ -237,13 +237,6 @@ pub(super) fn key_for(handle: u32) -> Option<String> {
         .map(|o| o.key.clone())
 }
 
-/// Whether `handle` is a CreateFile handle share.rs records.
-pub(super) fn recorded(handle: u32) -> bool {
-    let handle = crate::handle::key_of(handle);
-    let opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
-    !opens.is_empty() && opens.iter().any(|o| o.handle == handle)
-}
-
 /// From the share check through publication (or rollback), a second CreateFile of this
 /// name must wait. Otherwise two exclusive opens could both pass, or a denied open could
 /// truncate the file. Only the name is reserved across a host call, never a mutex guard.
