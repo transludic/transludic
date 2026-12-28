@@ -572,7 +572,7 @@ impl Memory<'static> {
         if cfg!(feature = "null_page_check") {
             return Err("null_page_check is enabled".into());
         }
-        if size > (1usize << 32) {
+        if size as u64 > 1u64 << 32 {
             return Err(format!("guest size {size:#x} exceeds 4 GiB"));
         }
         if envvar::var("THESEUS_ZERO_BASE").as_deref() == Ok("0") {
@@ -600,7 +600,7 @@ impl Memory<'static> {
             Ok(mem) => {
                 log::info!(
                     "guest memory: zero-base 4 GiB cage mapped at {ZERO_BASE_MIN:#x}..{:#x} (alias {:p})",
-                    (1usize << 32) + NATIVE_GUARD,
+                    (1u64 << 32) + NATIVE_GUARD as u64,
                     mem.as_ptr(),
                 );
                 mem
