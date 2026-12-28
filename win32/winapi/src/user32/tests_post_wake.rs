@@ -344,6 +344,8 @@ in_both_modes!(thousand_msg_wait, thousand_posts_by_msg_wait);
 #[cfg(feature = "x64")]
 in_both_modes!(x64_main_alone, || get_alone(X64));
 #[cfg(feature = "x64")]
+in_both_modes!(x64_main_second_thread, || get_with_a_second_thread(X64));
+#[cfg(feature = "x64")]
 in_both_modes!(x64_main_timer, || get_with_a_timer(X64));
 #[cfg(feature = "x64")]
 in_both_modes!(x64_main_msg_wait, || msg_wait_main(X64));

@@ -1827,9 +1827,11 @@ fn get_main_message() -> MSG {
         // (A thread of the host posts without the turn, and ends the wait: wake_main.)
         if next.is_none() && crate::gil::thread_count() <= 1 && !crate::kernel32::xproc::linked() {
             loop {
-                let waiting = Waiting::in_host();
+                let waiting;
                 {
                     let mut st = lock();
+                    // (Set under the lock a post enters the queue under: Waiting.)
+                    waiting = Waiting::in_host();
                     st.message_queue.looked_at(0, true);
                     if let Some(msg) = st.next_message(&Filter::ALL, true) {
                         return msg;

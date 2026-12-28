@@ -99,13 +99,15 @@ pub(crate) fn sleep_unless(
         };
         let wait = next.map_or(left, |due| (due.max(1) as u32).min(left));
         match ended {
-            None => crate::gil::sleep(wait),
-            Some(ended) => {
+            // (Not under the virtual clock: it moves through host::sleep, and with other threads
+            // and no deterministic turns a signalled wait's time would never run out.)
+            Some(ended) if !host::vclock::on() => {
                 let end = host::host().time().wrapping_add(wait);
                 if crate::gil::wait_until(Some(end), || ended().then_some(()), || None).is_some() {
                     break;
                 }
             }
+            _ => crate::gil::sleep(wait),
         }
     }
     vbench_after_sleep(ctx, dwMilliseconds);
