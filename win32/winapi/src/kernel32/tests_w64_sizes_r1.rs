@@ -158,7 +158,7 @@ fn another_bad_argument() {
         let (mapping, _) = call(ctx, CreateFileMappingA_win64, &args);
         assert_ne!(mapping, 0);
         // The errors are the size's only when nothing else is wrong: the same calls with a size
-        // that fits.
+        // that fits (sizes_plain.w64.wine.txt).
         for size in [0x1000, HUGE] {
             let which = if size == HUGE { "huge" } else { "of 0x1000" };
             let args = [NO_HANDLE, P | 2, P, P, size];
