@@ -71,6 +71,22 @@ fn ticks_at_each_rate() {
     assert_eq!(next_reading((0, u64::MAX), || u64::MAX), (1, u64::MAX));
 }
 
+/// The ports' clock is restored from the ticks to the moment they were read at, whatever the rate.
+#[test]
+fn ticks_back_to_nanoseconds() {
+    assert_eq!(nanoseconds(0x1234_5678_9abc, 1000), 0x1234_5678_9abc);
+    assert_eq!(nanoseconds(3_000_000_000, 3000), 1_000_000_000);
+    assert_eq!(nanoseconds(3_002, 3000), 1_000);
+    for mhz in [1000u32, 1500, 2000, 3000] {
+        for ns in [0, 1_000, 16_666_667_000, 100 * 86_400 * 1_000_000_000] {
+            assert_eq!(nanoseconds(ticks(ns, mhz), mhz), ns, "{mhz} MHz");
+        }
+        let exact = u128::from(u64::MAX) * 1000 / u128::from(mhz);
+        let want = u64::try_from(exact).unwrap_or(u64::MAX);
+        assert_eq!(nanoseconds(u64::MAX, mhz), want, "{mhz} MHz");
+    }
+}
+
 /// The frozen and restored state is in ticks: the rate doesn't touch it.
 #[test]
 fn a_restored_state_is_kept_as_it_is() {

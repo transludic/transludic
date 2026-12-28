@@ -776,6 +776,14 @@ fn ticks(ns: u64, mhz: u32) -> u64 {
         .saturating_add(ns % 1000 * mhz / 1000)
 }
 
+/// `ticks` of a `mhz` MHz counter in nanoseconds, rounded down.
+fn nanoseconds(ticks: u64, mhz: u32) -> u64 {
+    let mhz = u64::from(mhz.max(1));
+    (ticks / mhz)
+        .saturating_mul(1000)
+        .saturating_add(ticks % mhz * 1000 / mhz)
+}
+
 /// The time stamp counter. Its state (TSC_LAST) is in ticks.
 #[inline]
 pub fn rdtsc() -> u64 {
@@ -810,10 +818,10 @@ pub fn tsc_state() -> (u32, u64) {
     TSC_LAST.with(|c| c.get())
 }
 
-/// (The ports' clock starts from the same state, so it too repeats from run to run.)
+/// (The ports' clock starts at the same moment, so it too repeats from run to run.)
 pub fn set_tsc_state(v: (u32, u64)) {
     TSC_LAST.with(|c| c.set(v));
-    PORT_LAST.with(|c| c.set(v));
+    PORT_LAST.with(|c| c.set((v.0, nanoseconds(v.1, tsc_mhz()))));
 }
 
 /// tc TC_LIFT=check: a lifted stack-frame slot must equal guest memory at every read.
