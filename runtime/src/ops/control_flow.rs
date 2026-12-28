@@ -74,7 +74,11 @@ impl Context {
         let _epoch = crate::code_epoch::BumpOnDrop(crate::code_epoch::Site::Builtin);
         self.push64(RETURN_FROM_X86_ADDR32 as u64);
         self.cpu.regs.eip_context = from;
+        // Builtins keep scratch data below esp (32-bit code's stack pointer), which nothing else
+        // sets in 64-bit code: without this it is the stack's top, inside the program's frames.
+        let esp = std::mem::replace(&mut self.cpu.regs.esp, self.cpu64.regs.rsp as u32);
         func(self); // pops the above return address
+        self.cpu.regs.esp = esp;
     }
 
     /// `call_builtin_at` for 64-bit code.

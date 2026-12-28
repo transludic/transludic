@@ -701,14 +701,20 @@ static MXCSR_IGNORED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 /// non-default field is reported once through the faked registry (kind "flag", area "sse").
 #[inline]
 pub fn ldmxcsr(v: u32) {
+    ldmxcsr_once(v, &MXCSR_IGNORED);
+}
+
+/// `ldmxcsr`, with the fields already reported in `reported` (a test has its own).
+#[inline]
+fn ldmxcsr_once(v: u32, reported: &std::sync::atomic::AtomicU32) {
     if v & 0xffc0 != 0x1f80 {
-        mxcsr_ignored(v);
+        mxcsr_ignored(v, reported);
     }
 }
 
 #[cold]
 #[inline(never)]
-fn mxcsr_ignored(v: u32) {
+fn mxcsr_ignored(v: u32, reported: &std::sync::atomic::AtomicU32) {
     use std::sync::atomic::Ordering::Relaxed;
     const FIELDS: [(u32, u32, &str); 4] = [
         (
@@ -721,7 +727,7 @@ fn mxcsr_ignored(v: u32) {
         (0x1f80, 0x1f80, "ldmxcsr unmasked SSE exception ignored"),
     ];
     for (mask, normal, what) in FIELDS {
-        if v & mask == normal || MXCSR_IGNORED.fetch_or(mask, Relaxed) & mask != 0 {
+        if v & mask == normal || reported.fetch_or(mask, Relaxed) & mask != 0 {
             continue;
         }
         log::warn!("{what} (MXCSR {v:#06x})");
@@ -868,26 +874,28 @@ mod tests {
     }
 
     /// ldmxcsr of a mode we don't model reaches the faked registry, once per field.
+    /// The interpreter's tests on other threads load such modes too: the reported fields and the hits
+    /// are this test's own.
     #[test]
     fn ldmxcsr_reports_ignored_fields() {
-        use std::sync::Mutex;
-        static HITS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        use std::sync::atomic::AtomicU32;
+        thread_local!(static HITS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) });
         fn record(kind: &'static str, area: &'static str, what: &str) {
-            HITS.lock().unwrap().push(format!("{kind} {area} {what}"));
+            HITS.with_borrow_mut(|h| h.push(format!("{kind} {area} {what}")));
         }
         set_faked(record);
-        MXCSR_IGNORED.store(0, std::sync::atomic::Ordering::Relaxed);
-        HITS.lock().unwrap().clear();
+        let reported = AtomicU32::new(0);
+        let ldmxcsr = |v| ldmxcsr_once(v, &reported);
         ldmxcsr(0x1f80);
         ldmxcsr(0x1fbf); // exception flags only
-        assert!(HITS.lock().unwrap().is_empty());
+        assert!(HITS.take().is_empty());
         ldmxcsr(0x9fc0); // FTZ and DAZ
         ldmxcsr(0x9fc0);
         ldmxcsr(0x7f80); // round toward zero
         ldmxcsr(0x1d80); // divide-by-zero unmasked
         ldmxcsr(0xff80);
         assert_eq!(
-            *HITS.lock().unwrap(),
+            HITS.take(),
             [
                 "flag sse ldmxcsr FTZ (flush to zero) ignored",
                 "flag sse ldmxcsr DAZ (denormals are zero) ignored",
