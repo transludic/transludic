@@ -2373,7 +2373,7 @@ pub fn PostThreadMessageW(
 
 /// One accelerator of a table (CreateAcceleratorTableA/W handle first, else RT_ACCELERATOR's
 /// ACCELTABLEENTRY: fFlags, wAnsi, wId, padding; 0x80 in fFlags marks the last one).
-fn accelerators(ctx: &Context, table: u32) -> Vec<(u16, u16, u16)> {
+pub(super) fn accelerators(ctx: &Context, table: u32) -> Vec<(u16, u16, u16)> {
     if let Some(entries) = super::resource::lookup_accel_table(table) {
         return entries;
     }

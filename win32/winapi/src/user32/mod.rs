@@ -3,6 +3,7 @@ mod accel_tests;
 mod activate;
 pub(crate) use activate::OTHER_APP_THREAD;
 pub(crate) use activate::foreground_window;
+mod accel_entries;
 #[cfg(test)]
 mod activate_tests;
 mod broadcast;
@@ -358,6 +359,7 @@ use std::sync::Mutex;
 
 use crate::locked_state::LockedState;
 
+pub(crate) use accel_entries::accelerator_entries;
 pub use broadcast::*;
 pub use caret::*;
 pub use combo::*;
