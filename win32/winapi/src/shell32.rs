@@ -8,6 +8,9 @@
 // General Public License, version 2.1 or (at your option) any later version, as Wine is
 // (LICENSES/LGPL-2.1-or-later.txt); the rest is Apache-2.0 (LICENSE).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
+mod appbar;
+pub use appbar::*;
+
 use runtime::Context;
 
 use crate::user32::{HICON, HWND};
@@ -1683,3 +1686,7 @@ mod folder_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "shell32/tests_appbar.rs"]
+mod tests_appbar;
