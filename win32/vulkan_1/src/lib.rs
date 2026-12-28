@@ -27,6 +27,7 @@ mod abi;
 mod functions;
 mod mapped;
 
+use functions::Program;
 use runtime::{Cont, Context};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
@@ -37,9 +38,6 @@ use vk_host::{Caller, Cmd, NAMES, vk::PFN_vkVoidFunction};
 /// (win32/winapi_facade/build.rs writes both.)
 pub const DLL: &str = "vulkan-1";
 pub const LOOKUP: &str = "lookup::";
-
-/// The program whose call this is.
-struct Program;
 
 impl Caller for Program {
     const NATIVE: bool = false;
@@ -77,8 +75,9 @@ pub fn host_addresses() {
     HOST_ADDRESSES.store(true, Relaxed);
 }
 
-/// Whether the commands that need no instance yet can be carried out; without them a program gets
-/// to no other.
+/// Whether a command can be carried out. Asked before each: a program that didn't look at
+/// vkCreateInstance's result calls others, and what it passes is no address here.
+#[inline(always)]
 fn possible(name: &str) -> bool {
     let yes = HOST_ADDRESSES.load(Relaxed);
     if !yes {
@@ -87,32 +86,6 @@ fn possible(name: &str) -> bool {
         );
     }
     yes
-}
-
-const fn is(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut a = a;
-    let mut b = b;
-    while let ([x, rest @ ..], [y, others @ ..]) = (a, b) {
-        if *x != *y {
-            return false;
-        }
-        (a, b) = (rest, others);
-    }
-    true
-}
-
-/// The commands that take no instance, device or what comes from one (the specification, "Command
-/// Function Pointers"; vkGetInstanceProcAddr's instance may be null).
-const fn is_first(name: &str) -> bool {
-    is(name, "vkCreateInstance")
-        || is(name, "vkEnumerateInstanceExtensionProperties")
-        || is(name, "vkEnumerateInstanceLayerProperties")
-        || is(name, "vkEnumerateInstanceVersion")
-        || is(name, "vkGetInstanceProcAddr")
 }
 
 /// THESEUS_TRACE's rule for this DLL.
@@ -146,11 +119,11 @@ pub mod win64 {
                     let r = &ctx.cpu64.regs;
                     log::info!("{NAME}({:x}, {:x}, {:x}, {:x})", r.rcx, r.rdx, r.r8, r.r9);
                 }
-                let result = if const { is_first(NAME) } && !possible(NAME) {
+                let result = if !possible(NAME) {
                     <$r>::REFUSED
                 } else {
                     // SAFETY: the program's pointers are the host's, and valid by Vulkan's rules.
-                    unsafe { api::$name(&Program, $($p),*) }
+                    unsafe { api::$name(&Program::calling(ctx), $($p),*) }
                 };
                 result.put(ctx);
                 drop(turn);
@@ -167,6 +140,9 @@ pub fn no_entry_stdcall(_: &mut Context) -> Cont {
     log::error!("a function of vulkan-1 called by a 32-bit program: not possible");
     std::process::exit(2)
 }
+
+#[cfg(test)]
+mod tests_review;
 
 #[cfg(test)]
 mod tests {

@@ -170,4 +170,38 @@ mod tests {
         set(device, memory, |m| m.mapped = None);
         assert!(!contains(at));
     }
+
+    /// "vkMapMemory": VK_ERROR_MEMORY_MAP_FAILED where no address range is free. The program gets
+    /// the error, and no range is taken for the driver's. (A stand-in for the driver: 64-bit
+    /// address space for a real one to run out of there is none.)
+    #[test]
+    fn a_failed_map() {
+        unsafe extern "system" fn fails(
+            _: VkDevice,
+            _: VkDeviceMemory,
+            _: VkDeviceSize,
+            _: VkDeviceSize,
+            _: VkMemoryMapFlags,
+            out: *mut *mut c_void,
+        ) -> VkResult {
+            // Nothing says what is there after an error.
+            unsafe { *out = 0x7e00_0000_0000usize as *mut c_void };
+            VK_ERROR_MEMORY_MAP_FAILED
+        }
+        let slot = &vk_host::SLOTS[vk_host::cmd::vkMapMemory.index()];
+        slot.store(fails as *mut (), std::sync::atomic::Ordering::Relaxed);
+        let (device, memory) = (0x80usize as VkDevice, 8 as VkDeviceMemory);
+        list().0.push(Memory {
+            device,
+            memory,
+            size: 0x1000,
+            mapped: None,
+        });
+        let mut ctx = crate::abi::tests::called();
+        let caller = crate::functions::Program::calling(&mut ctx);
+        let mut at = std::ptr::null_mut();
+        let r = unsafe { vkMapMemory(&caller, device, memory, 0, VK_WHOLE_SIZE, 0, &mut at) };
+        assert_eq!(r, VK_ERROR_MEMORY_MAP_FAILED);
+        assert!(!contains(0x7e00_0000_0000));
+    }
 }

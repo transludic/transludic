@@ -12,9 +12,14 @@ fn back(_: &mut Context) -> Cont {
 /// A 64-bit program that has just called a function.
 pub fn called() -> Context {
     static BLOCKS: [(u32, runtime::ContFn); 1] = [(RET, back)];
+    called_in(&BLOCKS)
+}
+
+/// The same for a program of these functions.
+pub fn called_in(blocks: &'static [(u32, runtime::ContFn)]) -> Context {
     let mut memory = Memory::leak_new(0x1_0000);
     memory.null_page = false;
-    let blocks = CodeMap::made(&BLOCKS);
+    let blocks = CodeMap::made(blocks);
     let mut ctx = Context::new(CPU::default(), 0, 1, memory, blocks, CodeMap::EMPTY);
     ctx.cpu.long_mode = true;
     ctx.cpu64.regs.rsp = u64::from(SP);
