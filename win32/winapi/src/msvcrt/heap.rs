@@ -43,9 +43,9 @@ fn alloc_or(ctx: &mut Context, size: u32, failed: fn(&mut Context)) -> u32 {
         return 0;
     };
     // The heap's blocks are 8-byte aligned: 8 or 16 bytes of room before the aligned address.
-    let p = (raw + 8 + 15) & !15;
-    ctx.memory.write::<u32>(p - 8, raw);
-    ctx.memory.write::<u32>(p - 4, size);
+    let p = raw.wrapping_add(8 + 15) & !15;
+    ctx.memory.write::<u32>(p.wrapping_sub(8), raw);
+    ctx.memory.write::<u32>(p.wrapping_sub(4), size);
     p
 }
 
@@ -92,23 +92,20 @@ fn alloc_aligned(ctx: &mut Context, size: u64, alignment: u64) -> u32 {
 
 /// _aligned_malloc: EINVAL and NULL unless `alignment` is a power of two or 0 (as malloc's 16:
 /// Microsoft's msvcr71 and Wine's, tests_aligned.rs).
-// Microsoft: "_aligned_malloc" and msvcr71.dll 7.10; Wine: its recorded behaviour (msvcr71_aligned
-// probe, tests_aligned.rs).
+// Wine: its recorded behaviour, as msvcr71.dll 7.10's (msvcr71_aligned probe, tests_aligned.rs).
 #[win32_derive::dllexport(cdecl)]
 pub fn _aligned_malloc(ctx: &mut Context, size: Uptr, alignment: Uptr) -> u32 {
     alloc_aligned(ctx, size.0, alignment.0)
 }
 
-// Microsoft: "_aligned_free" and msvcr71.dll 7.10; Wine: its recorded behaviour (msvcr71_aligned
-// probe, tests_aligned.rs).
+// Wine: its recorded behaviour, as msvcr71.dll 7.10's (msvcr71_aligned probe, tests_aligned.rs).
 #[win32_derive::dllexport(cdecl)]
 pub fn _aligned_free(ctx: &mut Context, p: u32) {
     release(ctx, p);
 }
 
 /// _aligned_realloc: NULL allocates, size 0 frees; a failure leaves the block as it was.
-// Microsoft: "_aligned_realloc" and msvcr71.dll 7.10; Wine: its recorded behaviour (msvcr71_aligned
-// probe, tests_aligned.rs).
+// Wine: its recorded behaviour, as msvcr71.dll 7.10's (msvcr71_aligned probe, tests_aligned.rs).
 #[win32_derive::dllexport(cdecl)]
 pub fn _aligned_realloc(ctx: &mut Context, p: u32, size: Uptr, alignment: Uptr) -> u32 {
     if p == 0 {
@@ -130,6 +127,7 @@ pub fn _aligned_realloc(ctx: &mut Context, p: u32, size: Uptr, alignment: Uptr) 
     q
 }
 
+// Wine: its recorded behaviour (kernel32/testdata/huge_sizes{,.w64}.wine.txt "malloc huge").
 #[win32_derive::dllexport(cdecl)]
 pub fn malloc(ctx: &mut Context, #[size_t] size: u32) -> u32 {
     alloc(ctx, size)
@@ -187,6 +185,7 @@ pub fn _get_heap_handle(ctx: &mut Context) -> u32 {
 }
 
 /// msvcrt: realloc(p, 0) frees p and returns NULL.
+// Wine: its recorded behaviour (kernel32/testdata/huge_sizes{,.w64}.wine.txt "realloc huge").
 #[win32_derive::dllexport(cdecl)]
 pub fn realloc(ctx: &mut Context, p: u32, #[size_t] size: u32) -> u32 {
     if p == 0 {

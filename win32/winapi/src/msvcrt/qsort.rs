@@ -183,6 +183,7 @@ impl Sorter<'_> {
 }
 
 // provenance: other-BSD-3-Clause lib/libc/stdlib/qsort.c [qsort] (BSD-3-Clause)
+// Wine: include/msvcrt/stdlib.h declares the lengths size_t, of the caller's width.
 #[win32_derive::dllexport(cdecl)]
 pub fn qsort(
     ctx: &mut Context,

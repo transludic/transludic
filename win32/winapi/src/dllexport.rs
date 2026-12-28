@@ -132,6 +132,18 @@ pub fn size32_or_nothing(value: u64) -> u32 {
     })
 }
 
+/// The whole value of the `#[size_t]` argument `k` (from 0) that arrived as `size`, to pass on
+/// as a value where saturated sizes must be told apart. It reads the running builtin's argument
+/// slot: only in an exported function's own first lines.
+#[inline]
+pub fn whole_size(ctx: &runtime::Context, k: u32, size: u32) -> u64 {
+    if size == u32::MAX && ctx.cpu.long_mode() {
+        win64_arg(ctx, k)
+    } else {
+        u64::from(size)
+    }
+}
+
 /// The whole 8-byte slot of argument `k` (from 0) of the running Win64 builtin, for a failure
 /// path that must tell values apart that `#[size_t]` made the same. Only for long mode.
 pub fn win64_arg(ctx: &runtime::Context, k: u32) -> u64 {

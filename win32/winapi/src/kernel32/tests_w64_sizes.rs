@@ -102,9 +102,12 @@ fn virtual_functions() {
         let mut ctx = process();
         let ctx = &mut ctx;
         for size in SIZES {
+            // Within the 64-bit address space it is a lack of memory (sizes_more.w64.wine.txt
+            // "reserve of more than is free: 0, last error 8"), past it a bad parameter.
+            let error = if size < HUGE { 8 } else { 87 };
             for kind in [0x2000u64, 0x3000] {
                 let r = call(ctx, VirtualAlloc_win64, &[0, size, P | kind, P | 4]);
-                assert_eq!(r, (0, 87), "VirtualAlloc {kind:#x} {size:#x}");
+                assert_eq!(r, (0, error), "VirtualAlloc {kind:#x} {size:#x}");
             }
         }
         let (p, _) = call(ctx, VirtualAlloc_win64, &[0, 0x3000, 0x3000, 4]);

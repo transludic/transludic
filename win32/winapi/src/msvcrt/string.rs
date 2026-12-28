@@ -147,6 +147,7 @@ pub fn _stricmp(ctx: &mut Context, a: u32, b: u32) -> i32 {
     icmp(cstr(ctx, a), cstr(ctx, b), usize::MAX)
 }
 
+// Wine: include/msvcrt/string.h declares the lengths size_t, of the caller's width.
 #[win32_derive::dllexport(cdecl)]
 pub fn _strnicmp(ctx: &mut Context, a: u32, b: u32, #[size_t] n: u32) -> i32 {
     icmp(cstr(ctx, a), cstr(ctx, b), n as usize)
@@ -253,12 +254,14 @@ pub fn strtok(ctx: &mut Context, s: u32, delim: u32) -> u32 {
     token
 }
 
+// Wine: include/msvcrt/corecrt_wstring.h declares the lengths size_t, of the caller's width.
 #[win32_derive::dllexport(cdecl)]
 pub fn memcpy(ctx: &mut Context, dst: u32, src: u32, #[size_t(nothing)] n: u32) -> u32 {
     copy(ctx, dst, src, n);
     dst
 }
 
+// Wine: include/msvcrt/corecrt_wstring.h declares the lengths size_t, of the caller's width.
 #[win32_derive::dllexport(cdecl)]
 pub fn memmove(ctx: &mut Context, dst: u32, src: u32, #[size_t(nothing)] n: u32) -> u32 {
     copy(ctx, dst, src, n);
@@ -828,6 +831,7 @@ pub fn wcscmp(ctx: &mut Context, a: u32, b: u32) -> i32 {
 }
 
 /// The C locale's multibyte characters are bytes.
+// Wine: include/msvcrt/corecrt_wstdlib.h declares the lengths size_t, of the caller's width.
 #[win32_derive::dllexport(cdecl)]
 pub fn mbstowcs(ctx: &mut Context, dst: u32, src: u32, #[size_t] n: u32) -> u32 {
     let s = cstr(ctx, src).to_vec();
@@ -845,6 +849,7 @@ pub fn mbstowcs(ctx: &mut Context, dst: u32, src: u32, #[size_t] n: u32) -> u32 
 }
 
 /// Characters above U+00FF have no C-locale byte: -1 (EILSEQ).
+// Wine: include/msvcrt/corecrt_wstdlib.h declares the lengths size_t, of the caller's width.
 #[win32_derive::dllexport(cdecl)]
 pub fn wcstombs(ctx: &mut Context, dst: u32, src: u32, #[size_t] n: u32) -> u32 {
     let s = wstr(ctx, src);

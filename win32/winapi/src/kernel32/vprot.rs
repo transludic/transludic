@@ -148,7 +148,14 @@ pub fn decommit(addr: u32, size: u32) -> Result<(), u32> {
         }
         Some(0..len)
     } else {
-        page_span(base, len, addr, size)
+        let span = page_span(base, len, addr, size);
+        // Past the allocation's end: ERROR_INVALID_PARAMETER and nothing changes (testdata/
+        // sizes_plain.wine.txt "NtFreeVirtualMemory decommit of 0x100000: 0xc000001a"). A
+        // heap's segments may run on past it, as for `protect`.
+        if span.is_none() && !region.heap {
+            return Err(87);
+        }
+        span
     };
     if let Some(pages) = span.and_then(|s| region.pages.get_mut(s)) {
         pages.fill(0);

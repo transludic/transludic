@@ -1157,7 +1157,7 @@ pub fn CoInitializeEx(ctx: &mut Context, _pvReserved: u32, dwCoInit: u32) -> u32
 // provenance: wine-informed dlls/combase/malloc.c allocator_Alloc
 // Wine: dlls/combase/malloc.c allocator_Alloc (HeapAlloc(GetProcessHeap()))
 #[win32_derive::dllexport]
-pub fn CoTaskMemAlloc(ctx: &mut Context, cb: u32) -> u32 {
+pub fn CoTaskMemAlloc(ctx: &mut Context, #[size_t] cb: u32) -> u32 {
     let heap = crate::kernel32::GetProcessHeap(ctx);
     crate::kernel32::HeapAlloc(ctx, heap, crate::kernel32::HEAP_FLAGS::empty(), cb)
 }
@@ -1166,7 +1166,7 @@ pub fn CoTaskMemAlloc(ctx: &mut Context, cb: u32) -> u32 {
 // provenance: wine-informed dlls/combase/malloc.c allocator_Realloc
 // Wine: dlls/combase/malloc.c allocator_Realloc
 #[win32_derive::dllexport]
-pub fn CoTaskMemRealloc(ctx: &mut Context, pv: u32, cb: u32) -> u32 {
+pub fn CoTaskMemRealloc(ctx: &mut Context, pv: u32, #[size_t] cb: u32) -> u32 {
     let heap = crate::kernel32::GetProcessHeap(ctx);
     let none = crate::kernel32::HEAP_FLAGS::empty();
     if pv == 0 {

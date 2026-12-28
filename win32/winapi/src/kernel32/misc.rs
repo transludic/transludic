@@ -311,8 +311,9 @@ pub fn VirtualAlloc(
 ) -> u32 {
     // A 64-bit program's size past 4 GB (testdata/huge_sizes.w64.wine.txt "VirtualAlloc
     // reserve huge: 0, last error 87", "commit", "max").
+    let size = crate::whole_size(ctx, 1, dwSize);
     if ctx.cpu.long_mode() && dwSize == u32::MAX {
-        kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+        kernel32::set_last_error(super::system::refused_size_error(size));
         return 0;
     }
     virtual_alloc_ex(ctx, lpAddress, dwSize, _flAllocationType, flProtect, false)
@@ -546,38 +547,48 @@ pub(crate) fn reserve_aligned(
 pub fn VirtualFree(
     ctx: &mut Context,
     lpAddress: Ptr<()>,
-    #[size_t] mut _dwSize: u32,
+    #[size_t] _dwSize: u32,
     dwFreeType: u32, /* VIRTUAL_FREE_TYPE */
 ) -> bool {
+    let size = crate::whole_size(ctx, 1, _dwSize);
+    virtual_free(lpAddress.addr, size, dwFreeType)
+}
+
+/// VirtualFree's work on values, `size` whole. A decommit past the end of its allocation, or a
+/// release with a size, is ERROR_INVALID_PARAMETER; a decommit of free memory
+/// ERROR_INVALID_ADDRESS (testdata/sizes_more.w64.wine.txt "VirtualFree release low 16: 0,
+/// last error 87", "decommit of free memory low 16: 0, last error 487"; sizes_plain.wine.txt
+/// "VirtualFree release of 0x3000: 0, last error 87").
+pub(crate) fn virtual_free(addr: u32, size: u64, ty: u32) -> bool {
     const MEM_DECOMMIT: u32 = 0x4000;
     const MEM_RELEASE: u32 = 0x8000;
-    if dwFreeType == MEM_DECOMMIT {
-        // A 64-bit program's size past 4 GB is ERROR_INVALID_PARAMETER, but one whose range
-        // wraps the address space decommits as a size of 0 does (testdata/
-        // huge_sizes.w64.wine.txt "VirtualFree decommit huge: 0, last error 87", "max: not 0").
-        if ctx.cpu.long_mode() && _dwSize == u32::MAX {
-            if !super::system::wraps(lpAddress.addr, crate::win64_arg(ctx, 1)) {
-                kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
-                return false;
-            }
-            _dwSize = 0;
-        }
+    if ty == MEM_DECOMMIT {
+        // A size whose range wraps the address space decommits as 0 does (testdata/
+        // huge_sizes.w64.wine.txt "VirtualFree decommit max: not 0").
+        let size = super::system::free_size(addr, size, ty);
+        let error = if super::vprot::query(addr).is_some() {
+            super::vprot::decommit(addr, size).err()
+        } else if kernel32::mappings().find(addr).is_none() {
+            Some(487) // ERROR_INVALID_ADDRESS
+        } else {
+            (size == u32::MAX).then_some(87)
+        };
         // The memory stays usable here; VirtualQuery reports the pages reserved.
-        if let Err(e) = super::vprot::decommit(lpAddress.addr, _dwSize) {
+        if let Some(e) = error {
             kernel32::set_last_error(e);
             return false;
         }
         return true;
     }
-    if dwFreeType != MEM_RELEASE {
+    if ty != MEM_RELEASE || size != 0 {
         kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
         return false;
     }
     // MEM_RELEASE frees a whole allocation, given its base address.
     let mut k = kernel32::mappings();
-    let released = k.remove(lpAddress.addr, "VirtualAlloc");
+    let released = k.remove(addr, "VirtualAlloc");
     if released {
-        super::vprot::released(lpAddress.addr);
+        super::vprot::released(addr);
     }
     released
 }

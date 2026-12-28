@@ -123,13 +123,13 @@ pub mod IMalloc {
 
     // Wine: dlls/combase/malloc.c allocator_Alloc
     #[win32_derive::dllexport]
-    pub fn Alloc(ctx: &mut Context, _this: u32, cb: u32) -> u32 {
+    pub fn Alloc(ctx: &mut Context, _this: u32, #[size_t] cb: u32) -> u32 {
         crate::ole32::CoTaskMemAlloc(ctx, cb)
     }
 
     // Wine: dlls/combase/malloc.c allocator_Realloc
     #[win32_derive::dllexport]
-    pub fn Realloc(ctx: &mut Context, _this: u32, pv: u32, cb: u32) -> u32 {
+    pub fn Realloc(ctx: &mut Context, _this: u32, pv: u32, #[size_t] cb: u32) -> u32 {
         crate::ole32::CoTaskMemRealloc(ctx, pv, cb)
     }
 

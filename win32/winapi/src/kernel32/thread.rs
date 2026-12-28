@@ -818,7 +818,7 @@ pub fn CreateRemoteThread(
     ctx: &mut Context,
     hProcess: u32,
     lpThreadAttributes: Ptr<()>,
-    dwStackSize: u32,
+    #[size_t] dwStackSize: u32,
     lpStartAddress: Ptr<()>,
     lpParameter: Uptr,
     dwCreationFlags: u32,
@@ -839,11 +839,12 @@ pub fn CreateRemoteThread(
     )
 }
 
+// Wine: its recorded behaviour for a stack no memory holds (NULL, error 8).
 #[win32_derive::dllexport]
 pub fn CreateThread(
     ctx: &mut Context,
     _lpThreadAttributes: Ptr<()>,
-    _dwStackSize: u32,
+    #[size_t] dwStackSize: u32,
     lpStartAddress: Ptr<()>,
     lpParameter: Uptr,
     dwCreationFlags: u32, /* THREAD_CREATION_FLAGS */
@@ -854,6 +855,12 @@ pub fn CreateThread(
     // (guest::bad_pointer).
     if lpThreadId.addr != 0 && lpThreadId.write(&mut ctx.memory, 0).is_none() {
         crate::guest::bad_pointer("CreateThread", lpThreadId.addr);
+        return HANDLE::null();
+    }
+    // A 64-bit program's stack of 4 GB or more can't be had (64-bit Wine, a stack of
+    // 0x7fff000000000010 bytes: NULL, error 8).
+    if ctx.cpu.long_mode() && dwStackSize == u32::MAX {
+        kernel32::set_last_error(8); // ERROR_NOT_ENOUGH_MEMORY
         return HANDLE::null();
     }
     let mut lock = kernel32::lock();

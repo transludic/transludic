@@ -917,6 +917,7 @@ pub fn vsprintf(ctx: &mut Context, buf: u32, fmt: u32, va: u32) -> i32 {
     print_buffer(ctx, buf, None, fmt, Args::va_list(ctx, va), false)
 }
 
+// Wine: include/msvcrt/stdio.h declares the lengths size_t, of the caller's width.
 #[win32_derive::dllexport(cdecl)]
 pub fn _snprintf(ctx: &mut Context) -> i32 {
     let mut a = Args::stack(ctx, 0);
@@ -924,6 +925,7 @@ pub fn _snprintf(ctx: &mut Context) -> i32 {
     print_buffer(ctx, buf, Some(count), fmt, a, false)
 }
 
+// Wine: include/msvcrt/stdio.h declares the lengths size_t, of the caller's width.
 #[win32_derive::dllexport(cdecl)]
 pub fn _vsnprintf(ctx: &mut Context, buf: u32, #[size_t] count: u32, fmt: u32, va: u32) -> i32 {
     print_buffer(ctx, buf, Some(count), fmt, Args::va_list(ctx, va), false)
@@ -974,6 +976,7 @@ pub fn swprintf(ctx: &mut Context) -> i32 {
     print_buffer(ctx, buf, None, fmt, a, true)
 }
 
+// Wine: include/msvcrt/corecrt_wstdio.h declares the lengths size_t, of the caller's width.
 #[win32_derive::dllexport(cdecl)]
 pub fn _snwprintf(ctx: &mut Context) -> i32 {
     let mut a = Args::stack(ctx, 0);
@@ -981,6 +984,7 @@ pub fn _snwprintf(ctx: &mut Context) -> i32 {
     print_buffer(ctx, buf, Some(count), fmt, a, true)
 }
 
+// Wine: include/msvcrt/corecrt_wstdio.h declares the lengths size_t, of the caller's width.
 #[win32_derive::dllexport(cdecl)]
 pub fn _vsnwprintf(ctx: &mut Context, buf: u32, #[size_t] count: u32, fmt: u32, va: u32) -> i32 {
     print_buffer(ctx, buf, Some(count), fmt, Args::va_list(ctx, va), true)

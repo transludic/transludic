@@ -807,23 +807,31 @@ pub fn GetPhysicallyInstalledSystemMemory(ctx: &mut Context, TotalMemoryInKiloby
 // Wine: dlls/kernelbase/memory.c VirtualLock
 #[win32_derive::dllexport(nolock)]
 pub fn VirtualLock(ctx: &mut Context, lpAddress: u32, #[size_t] dwSize: u32) -> bool {
-    // A 64-bit program's size past 4 GB: ERROR_ACCESS_DENIED, unless the range wraps the
-    // address space, which 64-bit Wine accepts (testdata/huge_sizes.w64.wine.txt
-    // "VirtualLock huge: 0, last error 5", "VirtualLock max: not 0").
-    if ctx.cpu.long_mode()
-        && dwSize == u32::MAX
-        && !super::system::wraps(lpAddress, crate::win64_arg(ctx, 1))
-    {
-        set_last_error(5); // ERROR_ACCESS_DENIED
+    let size = crate::whole_size(ctx, 1, dwSize);
+    if lock_range_refused(ctx, lpAddress, dwSize, size) {
         return false;
     }
     crate::faked::faked!("kernel32", "VirtualLock succeeds without locking anything");
     true
 }
+
+/// A 64-bit program's size past 4 GB: ERROR_ACCESS_DENIED, unless the range wraps the address
+/// space, which 64-bit Wine accepts (testdata/huge_sizes.w64.wine.txt "VirtualLock huge: 0,
+/// last error 5", "VirtualLock max: not 0"; sizes_more.w64.wine.txt "VirtualUnlock huge/max").
+fn lock_range_refused(ctx: &Context, lpAddress: u32, dwSize: u32, size: u64) -> bool {
+    let refused =
+        ctx.cpu.long_mode() && dwSize == u32::MAX && !super::system::wraps(lpAddress, size);
+    if refused {
+        set_last_error(5); // ERROR_ACCESS_DENIED
+    }
+    refused
+}
+
 // Wine: dlls/kernelbase/memory.c VirtualUnlock
 #[win32_derive::dllexport(nolock)]
-pub fn VirtualUnlock(_ctx: &mut Context, lpAddress: u32, dwSize: u32) -> bool {
-    true
+pub fn VirtualUnlock(ctx: &mut Context, lpAddress: u32, #[size_t] dwSize: u32) -> bool {
+    let size = crate::whole_size(ctx, 1, dwSize);
+    !lock_range_refused(ctx, lpAddress, dwSize, size)
 }
 
 // --- memory and strings ---------------------------------------------------------------------
@@ -2590,14 +2598,38 @@ fn map_view(
     made
 }
 
-/// A 64-bit program's view of 4 GB or more: ERROR_ACCESS_DENIED, as for any view longer than
-/// its mapping (testdata/huge_sizes.w64.wine.txt "MapViewOfFile huge: 0, last error 5", "max").
-fn too_long_to_map(ctx: &Context, size: u32) -> bool {
-    let too_long = ctx.cpu.long_mode() && size == u32::MAX;
-    if too_long {
-        set_last_error(5); // ERROR_ACCESS_DENIED
+/// The bytes a view of the mapping `section` may reach: an image's SizeOfImage, else the
+/// mapping's size. None if the handle isn't a mapping.
+fn section_length(section: HANDLE) -> Option<u64> {
+    match lock().objects.get(section) {
+        Some(Object::FileMapping(m)) => Some(match &m.pe_info {
+            Some(pe) if m.image => u64::from(pe.size_of_image),
+            _ => m.size,
+        }),
+        _ => None,
     }
-    too_long
+}
+
+/// A view of `size` bytes (0: to the end) at `offset` passes the pages of a section `length`
+/// bytes long.
+fn view_too_long(length: u64, offset: u64, size: u32) -> bool {
+    let pages = length.saturating_add(0xfff) & !0xfff;
+    size != 0 && offset.saturating_add(u64::from(size)) > pages
+}
+
+/// Why MapViewOfFile and MapViewOfFileEx refuse a view, handle and offset before the length
+/// (testdata/sizes_more.w64.wine.txt "MapViewOfFile of a bad handle huge: 0, last error 6",
+/// "at offset 0x100 huge: 1132"; sizes_plain.wine.txt "MapViewOfFile of 0x10000: 0, last
+/// error 5"; huge_sizes.w64.wine.txt "MapViewOfFile huge: 0, last error 5").
+fn view_refused(section: HANDLE, offset: u64, size: u32) -> bool {
+    let error = match section_length(section) {
+        None => 6,                                                // ERROR_INVALID_HANDLE
+        Some(_) if offset & 0xffff != 0 => 1132,                  // ERROR_MAPPED_ALIGNMENT
+        Some(length) if view_too_long(length, offset, size) => 5, // ERROR_ACCESS_DENIED
+        Some(_) => return false,
+    };
+    set_last_error(error);
+    true
 }
 
 // Wine: dlls/kernelbase/memory.c MapViewOfFile (MapViewOfFileEx, NtMapViewOfSection)
@@ -2610,10 +2642,10 @@ pub fn MapViewOfFile(
     dwFileOffsetLow: u32,
     #[size_t] dwNumberOfBytesToMap: u32,
 ) -> u32 {
-    if too_long_to_map(ctx, dwNumberOfBytesToMap) {
+    let offset = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
+    if view_refused(hFileMappingObject, offset, dwNumberOfBytesToMap) {
         return 0;
     }
-    let offset = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
     map_view(
         ctx,
         hFileMappingObject,
@@ -2636,14 +2668,14 @@ pub fn MapViewOfFileEx(
     #[size_t] dwNumberOfBytesToMap: u32,
     lpBaseAddress: u32,
 ) -> u32 {
-    if too_long_to_map(ctx, dwNumberOfBytesToMap) {
-        return 0;
-    }
     if lpBaseAddress != 0 && lpBaseAddress & 0xffff != 0 {
         set_last_error(1132); // ERROR_MAPPED_ALIGNMENT
         return 0;
     }
     let offset = (dwFileOffsetHigh as u64) << 32 | dwFileOffsetLow as u64;
+    if view_refused(hFileMappingObject, offset, dwNumberOfBytesToMap) {
+        return 0;
+    }
     map_view(
         ctx,
         hFileMappingObject,
@@ -3332,9 +3364,10 @@ pub(crate) fn nt_map_view_of_section(
     let width = crate::guest::ptr_size(ctx) as usize;
     let read = |at: u32| -> Option<u64> {
         let mut value = [0u8; 8];
-        value
-            .get_mut(..width)?
-            .copy_from_slice(crate::guest::bytes(&ctx.memory, at, width)?);
+        let bytes = crate::guest::bytes(&ctx.memory, at, width)?;
+        for (d, b) in value.get_mut(..width)?.iter_mut().zip(bytes) {
+            *d = *b;
+        }
         Some(u64::from_le_bytes(value))
     };
     let (Some(base), Some(size)) = (read(base_addr_ptr), read(view_size_ptr)) else {
@@ -3379,6 +3412,14 @@ pub(crate) fn nt_map_view_of_section(
         0x80 => 0x21, // PAGE_EXECUTE_WRITECOPY
         _ => return STATUS_INVALID_PAGE_PROTECTION,
     };
+
+    if offset & u64::from(align_mask) != 0 {
+        return STATUS_MAPPED_ALIGNMENT;
+    }
+    // testdata/sizes_plain.wine.txt "NtMapViewOfSection of 0x10000: 0xc000001f".
+    if section_length(section).is_some_and(|length| view_too_long(length, offset, req_size)) {
+        return 0xc000_001f; // STATUS_INVALID_VIEW_SIZE
+    }
 
     let pe_info = {
         let k = lock();
