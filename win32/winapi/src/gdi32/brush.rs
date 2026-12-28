@@ -248,12 +248,10 @@ pub fn CreateBrushIndirect(ctx: &mut Context, plbrush: u32) -> HGDIOBJ {
             .map_or(0, u32::from_le_bytes)
     };
     let (style, color, hatch) = (word(0), COLORREF(word(4)), word(8));
-    // Where lbHatch is a handle or an address, one above 4 GB is none of ours.
-    let pointer = matches!(
-        style,
-        BS_PATTERN | BS_PATTERN8X8 | BS_DIBPATTERN | BS_DIBPATTERNPT
-    );
-    if wide && pointer && word(12) != 0 {
+    // Where lbHatch is an address or global memory, one above 4 GB is none of ours. A
+    // bitmap's handle is taken by its low half.
+    let address = matches!(style, BS_DIBPATTERN | BS_DIBPATTERNPT);
+    if wide && address && word(12) != 0 {
         return HGDIOBJ::null();
     }
     match style {

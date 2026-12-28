@@ -227,6 +227,18 @@ fn brush_object64(handle: HGDIOBJ, count: u32) -> Option<(u32, Vec<u8>)> {
 fn pen_object64(handle: HGDIOBJ, count: u32, has_buffer: bool) -> Option<(u32, Vec<u8>)> {
     // An EXTLOGPEN without entries, 32-bit: what is at least this long is one.
     const EXTLOGPEN32: u32 = 24;
+    // sizeof(EXTLOGPEN) for a 64-bit program.
+    const EXTLOGPEN64: u32 = 32;
+    // A plain pen is described as an EXTLOGPEN (PS_NULL only) at exactly that size; at every
+    // other one, the 32-bit struct's sizes too, as a LOGPEN.
+    let plain = gdi32::pen_object(handle, 0, false)?.0 < EXTLOGPEN32;
+    if plain && count != EXTLOGPEN64 {
+        let (n, v) = gdi32::pen_object(handle, count, has_buffer)?;
+        if n >= EXTLOGPEN32 {
+            return gdi32::pen_object(handle, 16, has_buffer);
+        }
+        return Some((n, v));
+    }
     let (n, v) = gdi32::pen_object(handle, count.saturating_sub(4), has_buffer)?;
     if n >= EXTLOGPEN32 {
         let mut wide = Vec::with_capacity(v.len().saturating_add(4));
