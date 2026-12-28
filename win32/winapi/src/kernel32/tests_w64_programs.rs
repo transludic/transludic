@@ -117,3 +117,44 @@ fn encode_pointer_x64() {
     let encoded = call_win64(&mut ctx, EncodePointer_win64, &[p]);
     assert_eq!(call_win64(&mut ctx, DecodePointer_win64, &[encoded]), p);
 }
+
+/// The rows of testdata/flush_icache.wine.txt (flush_icache.w64.wine.txt has the same): TRUE for
+/// every handle and range, with the last error as it was.
+#[test]
+fn flush_instruction_cache_takes_any_handle_and_range() {
+    let mut ctx = crate::test_util::context();
+    let rows = include_str!("testdata/flush_icache.wine.txt");
+    for (name, handle, base, size) in [
+        ("own process", SELF, 0x3000, 0x1000),
+        ("own process, all", SELF, 0, 0),
+        ("own process, size 0", SELF, 0x3000, 0),
+        ("own process, NULL with a size", SELF, 0, 0x1000),
+        ("own process, address not mapped", SELF, 0x10, 4),
+        ("NULL handle", 0, 0x3000, 6),
+        ("closed handle", 0x7ff0, 0x3000, 6),
+        ("this thread", SELF - 1, 0x3000, 6),
+    ] {
+        assert!(
+            rows.contains(&format!("\n{name}: 1 3735928559\n")),
+            "{name}"
+        );
+        set_last_error(0xdead_beef);
+        assert!(
+            FlushInstructionCache(&mut ctx, handle, crate::Uptr(base), crate::Uptr(size)),
+            "{name}"
+        );
+        assert_eq!(last_error(), 0xdead_beef, "{name}");
+    }
+}
+
+#[cfg(feature = "x64")]
+#[test]
+fn flush_instruction_cache_x64() {
+    use crate::test_util::call_win64;
+    let mut ctx = crate::test_util::context();
+    let own = u64::MAX;
+    for (base, size) in [(0x3000, 6), (0, 0), (0x1_4000_0000, 0x1_0000_0000)] {
+        let ret = call_win64(&mut ctx, FlushInstructionCache_win64, &[own, base, size]);
+        assert_eq!(ret, 1, "{base:#x} {size:#x}");
+    }
+}

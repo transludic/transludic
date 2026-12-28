@@ -1549,6 +1549,23 @@ pub fn ReadProcessMemory(
     true
 }
 
+/// FlushInstructionCache: nothing is left to do here. The interpreter compares a block's bytes
+/// with memory before it runs it, and the JIT compares its code again after a builtin has
+/// returned (runtime code_epoch.rs), so the bytes the program wrote are what runs next.
+/// Any handle and any range is TRUE, and the last error stays.
+// Microsoft: "FlushInstructionCache function (processthreadsapi.h)"; Wine: its recorded
+// behaviour (flush_icache.wine.txt, flush_icache.w64.wine.txt)
+// provenance: clean Microsoft's documentation and the recordings
+#[win32_derive::dllexport]
+pub fn FlushInstructionCache(
+    _ctx: &mut Context,
+    _hProcess: u32,
+    _lpBaseAddress: crate::Uptr,
+    _dwSize: crate::Uptr,
+) -> bool {
+    true
+}
+
 /// Writing this process's own memory. A handle that is no process is ERROR_INVALID_HANDLE. A
 /// source that can't be read is ERROR_PARTIAL_COPY with a count of 0; a destination that can't
 /// be written (NULL, unmapped, reserved, PAGE_READONLY, PAGE_NOACCESS; an executable page can
