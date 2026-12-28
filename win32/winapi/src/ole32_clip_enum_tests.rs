@@ -137,11 +137,17 @@ fn non_ole_formats_as_wine() {
         assert_eq!(ctx.memory.read::<u32>(OUT), 0);
         let e = enumerator(&mut ctx, s);
         let stream_or_global = TYMED_ISTREAM | TYMED_HGLOBAL;
+        // (The last four are user32's: CF_LOCALE, CF_OEMTEXT, CF_UNICODETEXT and
+        // CF_METAFILEPICT, made of those set; CF_LOCALE's media are Windows', a todo_wine.)
         for (cf, tymed) in [
             (CF_TEXT, stream_or_global),
             (custom, stream_or_global),
             (CF_ENHMETAFILE, TYMED_ENHMF),
             (CF_HDROP, stream_or_global),
+            (16, stream_or_global),
+            (7, stream_or_global),
+            (13, stream_or_global),
+            (3, TYMED_MFPICT),
         ] {
             assert_eq!(next(&mut ctx, e), (S_OK, [cf, 0, 1, u32::MAX, tymed], 1));
         }
@@ -166,7 +172,7 @@ fn non_ole_formats_as_wine() {
         );
         assert_eq!(IEnumFORMATETC::Clone(&mut ctx, e, 0), E_INVALIDARG);
         assert_eq!(
-            IEnumFORMATETC::Skip(&mut ctx, e, 5),
+            IEnumFORMATETC::Skip(&mut ctx, e, 9),
             S_FALSE,
             "past the end"
         );
@@ -175,10 +181,10 @@ fn non_ole_formats_as_wine() {
         assert_eq!(IEnumFORMATETC::Reset(&mut ctx, e), S_OK);
         assert_eq!(IEnumFORMATETC::Skip(&mut ctx, e, 1), S_OK);
         assert_eq!(
-            IEnumFORMATETC::Next(&mut ctx, e, 5, 0x3a00, FETCHED),
+            IEnumFORMATETC::Next(&mut ctx, e, 9, 0x3a00, FETCHED),
             S_FALSE
         );
-        assert_eq!(ctx.memory.read::<u32>(FETCHED), 3);
+        assert_eq!(ctx.memory.read::<u32>(FETCHED), 7);
         assert_eq!(ctx.memory.read::<u32>(0x3a00 + 2 * 20), CF_HDROP);
         assert_eq!(IEnumFORMATETC::Reset(&mut ctx, e), S_OK);
         assert_eq!(

@@ -9,12 +9,13 @@
 //! FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_EXECUTE and DELETE count, generic rights mapped
 //! (map_file_access), and an open with none of them shares everything.
 //!
-//! Not enforced: DeleteFile of a file open without FILE_SHARE_DELETE (Windows:
-//! ERROR_SHARING_VIOLATION; logged with faked!, wide.rs delete_file), MoveFile of one (faked!,
-//! wide.rs move_file), a deleted file's name staying taken until its last handle closes (faked!,
-//! delete_file), a replacing MoveFileEx over an open file (faked!, move_guest), file mappings (faked!, vista.rs create_file_mapping), opens that don't go
-//! through CreateFileA/W (msvcrt's _sopen opens host files itself, faked!
-//! there), and other processes.
+//! DeleteFile and MoveFile ask for DELETE: a handle that doesn't share it refuses them, and a
+//! replacing MoveFileEx is refused over any open file (wide.rs; issue 3504). A file's mappings
+//! and views refuse what k32file3.rs says. Each of these refusals is logged (refuse, below).
+//!
+//! Not enforced: a deleted file's name staying taken until its last handle closes (faked!,
+//! wide.rs delete_file), opens that don't go through CreateFileA/W (msvcrt's _sopen opens host
+//! files itself, faked! there), and other processes.
 
 // provenance: wine-informed dlls/kernel32/tests/file.c is_sharing_compatible, server/fd.c check_sharing
 
@@ -114,6 +115,68 @@ pub(super) fn conflicts(key: &str, access: u32, share: u32) -> bool {
     !live.is_empty()
 }
 
+/// Whether `access` writes a file's data (FILE_WRITE_DATA, generic rights mapped).
+pub(super) fn writes_data(access: u32) -> bool {
+    data_access(access) & FILE_WRITE_DATA != 0
+}
+
+/// A refusal of this module's kind with its Windows error code, carried as a host error so
+/// that callers go on as for any: io_error_code takes the code, msvcrt's errno the kind.
+#[derive(Debug)]
+pub(super) struct Refused(pub(super) u32);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "refused with Windows error {}", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Say which file is refused and why: programs ran without these refusals before (issue 3504).
+pub(super) fn log_refusal(name: &str, code: u32, why: &str) {
+    log::warn!("{name:?} refused with error {code}: {why}");
+}
+
+/// log_refusal, and the refusal as a host error.
+pub(super) fn refuse(name: &str, code: u32, why: &str) -> std::io::Error {
+    log_refusal(name, code, why);
+    let kind = match code {
+        3 => std::io::ErrorKind::NotFound, // ERROR_PATH_NOT_FOUND
+        _ => std::io::ErrorKind::PermissionDenied,
+    };
+    std::io::Error::new(kind, Refused(code))
+}
+
+/// The file at host path `from` was renamed to `to`, or deleted (None). Its open handles, its
+/// mappings and views follow it, and those of the files under a directory; the name is free.
+pub(super) fn moved(from: &std::path::Path, to: Option<&std::path::Path>) {
+    static DELETED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let from = key_of(from);
+    let to = match to {
+        Some(to) => key_of(to),
+        None => {
+            // A key no name has: the handles go on holding their own (deleted) file.
+            let n = DELETED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            format!("{from}\0{n}")
+        }
+    };
+    for open in OPENS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+        rekey(&mut open.key, &from, &to);
+    }
+    super::k32file3::moved_keys(&from, &to);
+}
+
+/// `key`, the name `from` or something under it, becomes the same under `to`.
+pub(super) fn rekey(key: &mut String, from: &str, to: &str) {
+    let Some(rest) = key.strip_prefix(from) else {
+        return;
+    };
+    if rest.is_empty() || rest.starts_with(std::path::MAIN_SEPARATOR) {
+        *key = format!("{to}{rest}");
+    }
+}
+
 /// Record handle `handle`, opened on `key` with `access` and `share`.
 pub(super) fn add(handle: u32, key: String, access: u32, share: u32) {
     let (access, share) = effective(access, share);
@@ -133,8 +196,8 @@ pub(crate) fn forget(handle: u32) {
     }
 }
 
-/// Whether a live handle open on guest file `name` doesn't share FILE_SHARE_DELETE (a delete or rename
-/// Windows refuses).
+/// Whether a live handle open on guest file `name` doesn't share FILE_SHARE_DELETE (a delete or
+/// rename Windows refuses).
 pub(super) fn delete_unshared(name: &str) -> bool {
     held(name, |o| o.share & FILE_SHARE_DELETE == 0)
 }
