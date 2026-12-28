@@ -568,7 +568,11 @@ impl HostSocket {
 
     /// A number the host takes from 1 to `most`; the nearest of those.
     fn set_tcp_count(&self, name: c_int, value: u32, most: c_int) -> Result<()> {
-        let value = c_int::try_from(value).unwrap_or(most).clamp(1, most);
+        let value = match c_int::try_from(value) {
+            Ok(0) => 1,
+            Ok(n) if n < most => n,
+            _ => most,
+        };
         self.set_int(libc::IPPROTO_TCP, name, value)
     }
 

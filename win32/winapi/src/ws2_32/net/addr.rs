@@ -17,6 +17,13 @@ pub fn bytes_at<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
         .unwrap_or([0; N])
 }
 
+/// Copy `bytes` into `into` from `at` on; what doesn't fit is left out.
+pub fn put_at(into: &mut [u8], at: usize, bytes: &[u8]) {
+    for (to, from) in into.iter_mut().skip(at).zip(bytes) {
+        *to = *from;
+    }
+}
+
 pub const LEN_V4: u32 = 16;
 pub const LEN_V6: u32 = 28;
 

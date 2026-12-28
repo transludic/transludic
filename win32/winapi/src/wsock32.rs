@@ -198,24 +198,27 @@ use crate::ws2_32::null_net;
 #[cfg(all(unix, not(target_family = "wasm")))]
 use crate::ws2_32::net::addr::Reach;
 
-/// ws2_32's number for an option wsock32 names: winsock.h numbers the IPPROTO_IP options
-/// otherwise than ws2ipdef.h does (sock_opt).
+/// The IPPROTO_IP options that the two public headers number differently (sock_opt):
+/// (winsock.h's number, ws2ipdef.h's).
+const IP_OPTION_NUMBERS: [(i32, i32); 8] = [
+    (2, 9),  // IP_MULTICAST_IF
+    (3, 10), // IP_MULTICAST_TTL
+    (4, 11), // IP_MULTICAST_LOOP
+    (5, 12), // IP_ADD_MEMBERSHIP
+    (6, 13), // IP_DROP_MEMBERSHIP
+    (7, 4),  // IP_TTL
+    (8, 3),  // IP_TOS
+    (9, 14), // IP_DONTFRAGMENT
+];
+
+/// ws2_32's number for an option wsock32 names. A level other than IPPROTO_IP, and a number
+/// the table doesn't have, pass as they are.
 fn winsock2_option(level: i32, name: i32) -> i32 {
     const IPPROTO_IP: i32 = 0;
-    if level != IPPROTO_IP {
-        return name;
-    }
-    match name {
-        2 => 9,  // IP_MULTICAST_IF
-        3 => 10, // IP_MULTICAST_TTL
-        4 => 11, // IP_MULTICAST_LOOP
-        5 => 12, // IP_ADD_MEMBERSHIP
-        6 => 13, // IP_DROP_MEMBERSHIP
-        7 => 4,  // IP_TTL
-        8 => 3,  // IP_TOS
-        9 => 14, // IP_DONTFRAGMENT
-        other => other,
-    }
+    IP_OPTION_NUMBERS
+        .iter()
+        .find(|pair| level == IPPROTO_IP && pair.0 == name)
+        .map_or(name, |pair| pair.1)
 }
 
 /// A null-network call that succeeds.

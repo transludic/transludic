@@ -5,7 +5,7 @@
 //! no name goes to a resolver. On the host's, the name is the system's and its addresses are
 //! those of its LAN interfaces: LAN games send them to the other players.
 
-use super::addr::{AF_INET, Reach};
+use super::addr::{AF_INET, Reach, put_at};
 use super::calls::reach;
 use super::errors::*;
 use super::sock;
@@ -122,22 +122,18 @@ fn hostent(base: u32, long: bool, name: &[u8], addresses: &[Ipv4Addr]) -> Vec<u8
     let addresses = addresses.get(..ADDRESSES).unwrap_or(addresses);
     let count = addresses.len();
     let aliases_at = head;
-    let list_at = aliases_at + pointer;
+    let list_at = aliases_at.saturating_add(pointer);
     let data_at = list_at.saturating_add(count.saturating_add(1).saturating_mul(pointer));
     let name_at = data_at.saturating_add(count.saturating_mul(4));
     let name = name.get(..NAME_MAX).unwrap_or(name);
     let mut b = vec![0u8; name_at.saturating_add(name.len()).saturating_add(1)];
-    let mut put = |at: usize, bytes: &[u8]| {
-        if let Some(into) = b.get_mut(at..at.saturating_add(bytes.len())) {
-            into.copy_from_slice(bytes);
-        }
-    };
+    let mut put = |at: usize, bytes: &[u8]| put_at(&mut b, at, bytes);
     let address = |at: usize| base.wrapping_add(at as u32).to_le_bytes();
     put(0, &address(name_at));
     put(pointer, &address(aliases_at));
-    let kind = 2 * pointer;
+    let kind = pointer.saturating_mul(2);
     put(kind, &AF_INET.to_le_bytes());
-    put(kind + 2, &4u16.to_le_bytes());
+    put(kind.saturating_add(2), &4u16.to_le_bytes());
     // h_addr_list is aligned to its size.
     put(if long { 24 } else { 12 }, &address(list_at));
     for (i, ip) in addresses.iter().enumerate() {

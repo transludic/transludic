@@ -174,27 +174,24 @@ fn leave(b: Blocked) {
     crate::kernel32::close(b.event);
 }
 
+/// Take the blocked calls that `wanted` picks out of the list.
+fn take(wanted: impl Fn(&Blocked) -> bool) -> Vec<Blocked> {
+    let mut all = blocked();
+    let (gone, rest) = std::mem::take(&mut *all).into_iter().partition(wanted);
+    *all = rest;
+    gone
+}
+
 /// Thread `tid` has ended (TerminateThread, or ExitThread in an APC): its blocked calls are
 /// gone. Call it holding no lock.
 pub fn thread_ended(tid: u32) {
-    let gone: Vec<Blocked> = {
-        let mut all = blocked();
-        let (gone, rest) = std::mem::take(&mut *all)
-            .into_iter()
-            .partition(|b| b.tid == tid);
-        *all = rest;
-        gone
-    };
-    gone.into_iter().for_each(leave);
+    take(|b| b.tid == tid).into_iter().for_each(leave);
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        let mine = {
-            let mut all = blocked();
-            let at = all.iter().position(|b| b.id == self.id);
-            at.map(|at| all.swap_remove(at))
-        };
+        // (The list is unlocked again before `leave` takes a socket's lock.)
+        let mine = take(|b| b.id == self.id).pop();
         match mine {
             Some(b) => leave(b),
             // `thread_ended` had it.

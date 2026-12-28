@@ -963,6 +963,7 @@ pub fn WSASendTo(
 }
 
 /// WSAAccept: accept, asking the program's condition function about the connection first.
+// Wine: dlls/ws2_32/socket.c WSAAccept
 #[win32_derive::dllexport]
 pub fn WSAAccept(
     ctx: &mut Context,
@@ -970,11 +971,11 @@ pub fn WSAAccept(
     addr: u32,
     addrlen: u32,
     lpfnCondition: u32,
-    dwCallbackData: u32,
+    dwCallbackData: Uptr,
 ) -> i32 {
     #[cfg(all(unix, not(target_family = "wasm")))]
     if net::sock::on() && lpfnCondition != 0 {
-        return net::wsa::accept(ctx, s, addr, addrlen, lpfnCondition, dwCallbackData) as i32;
+        return net::wsa::accept(ctx, s, addr, addrlen, lpfnCondition, dwCallbackData.0) as i32;
     }
     accept(ctx, s, addr, addrlen)
 }
@@ -1011,6 +1012,7 @@ fn duplicate(ctx: &mut Context, s: u32, process: u32, info: u32, wide: bool) -> 
 }
 
 /// WSADuplicateSocketA: what WSASocket needs to share socket `s` (within this process).
+// Wine: dlls/ws2_32/socket.c WSADuplicateSocketA
 #[win32_derive::dllexport]
 pub fn WSADuplicateSocketA(
     ctx: &mut Context,
@@ -1022,6 +1024,7 @@ pub fn WSADuplicateSocketA(
 }
 
 /// WSADuplicateSocketW: WSADuplicateSocketA with a WSAPROTOCOL_INFOW.
+// Wine: dlls/ws2_32/socket.c WSADuplicateSocketW
 #[win32_derive::dllexport]
 pub fn WSADuplicateSocketW(
     ctx: &mut Context,

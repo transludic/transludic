@@ -33,7 +33,8 @@ impl Bufs {
                     return Ok(None);
                 }
                 // {u_long len; char *buf}: the pointer is aligned to its own size.
-                let stride: u32 = if ctx.cpu.long_mode() { 16 } else { 8 };
+                let (stride, second): (u32, u32) =
+                    if ctx.cpu.long_mode() { (16, 8) } else { (8, 4) };
                 let entry = i
                     .checked_mul(stride)
                     .and_then(|o| at.checked_add(o))
@@ -44,7 +45,7 @@ impl Bufs {
                         .ok_or(WSAEFAULT)
                 };
                 let len = word(entry)?;
-                let buf = word(entry.checked_add(stride / 2).ok_or(WSAEFAULT)?)?;
+                let buf = word(entry.checked_add(second).ok_or(WSAEFAULT)?)?;
                 Ok(Some((buf, len)))
             }
         }
@@ -101,7 +102,9 @@ impl Bufs {
             let Some((at, len)) = self.get(ctx, i)? else {
                 break;
             };
-            let (now, rest) = data.split_at(data.len().min(len as usize));
+            let Some((now, rest)) = data.split_at_checked(data.len().min(len as usize)) else {
+                break;
+            };
             if !now.is_empty() && !crate::guest::write_user(&mut ctx.memory, at, now) {
                 return Err(WSAEFAULT);
             }
@@ -235,7 +238,7 @@ pub fn accept(
     name: u32,
     namelen: u32,
     condition: u32,
-    cookie: u32,
+    cookie: u64,
 ) -> u32 {
     let Some(sock) = sock::get(s) else {
         return INVALID_SOCKET;
@@ -252,7 +255,7 @@ fn do_accept(
     name: u32,
     namelen: u32,
     condition: u32,
-    cookie: u32,
+    cookie: u64,
 ) -> Result<u32, u32> {
     if !sock.stream {
         return Err(WSAEOPNOTSUPP);
@@ -286,35 +289,39 @@ fn do_accept(
     let at = top.wrapping_sub(0x200) & !15;
     let buf_at = if ctx.cpu.long_mode() { 8 } else { 4 };
     let mut block = [0u8; SIZE];
-    let mut put = |offset: usize, bytes: &[u8]| {
-        if let Some(into) = block.get_mut(offset..offset.saturating_add(bytes.len())) {
-            into.copy_from_slice(bytes);
-        }
-    };
+    let mut put = |offset: usize, bytes: &[u8]| addr::put_at(&mut block, offset, bytes);
     let address = |offset: usize| at.wrapping_add(offset as u32);
     for (id, name_at, a) in [(0, CALLER_NAME, &from), (CALLEE_ID, CALLEE_NAME, &local)] {
         let bytes = addr::bytes_of(a);
         put(id, &(bytes.len() as u32).to_le_bytes());
-        put(id + buf_at, &address(name_at).to_le_bytes());
+        put(id.saturating_add(buf_at), &address(name_at).to_le_bytes());
         put(name_at, &bytes);
     }
     if !crate::guest::write_user(&mut ctx.memory, at, &block) {
         return Err(WSAEFAULT);
     }
     // id, data, quality of service (two), callee's id, callee's data (empty), group, cookie.
+    let pointer = |offset| u64::from(address(offset));
     let args = [
-        address(0),
+        pointer(0),
         0,
         0,
         0,
-        address(CALLEE_ID),
-        address(CALLEE_DATA),
-        address(GROUP),
+        pointer(CALLEE_ID),
+        pointer(CALLEE_DATA),
+        pointer(GROUP),
         cookie,
     ];
     ctx.cpu.regs.esp = at;
-    let verdict = ctx.call_guest(condition, &args);
+    let verdict = crate::kernel32::call_with_values(ctx, condition, &args);
     ctx.cpu.regs.esp = saved_esp;
+
+    // The program is given the peer's address whatever the function answers (sock_tcp); an
+    // accept writes it with the new socket (finish_accept). Where it doesn't fit, the
+    // verdict's error is the call's all the same.
+    if verdict != CF_ACCEPT && name != 0 && namelen != 0 {
+        let _ = addr::write(ctx, name, namelen, &from);
+    }
 
     match verdict {
         CF_ACCEPT => {
@@ -360,11 +367,7 @@ pub fn protocol_info(v6: bool, stream: bool, token: u32, wide: bool) -> Vec<u8> 
             PROTOCOL_INFO_A
         }
     ];
-    let mut put = |at: usize, bytes: &[u8]| {
-        if let Some(into) = b.get_mut(at..at.saturating_add(bytes.len())) {
-            into.copy_from_slice(bytes);
-        }
-    };
+    let mut put = |at: usize, bytes: &[u8]| addr::put_at(&mut b, at, bytes);
     let (af, addr_len) = if v6 {
         (addr::AF_INET6, addr::LEN_V6)
     } else {

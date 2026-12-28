@@ -5,6 +5,8 @@ use super::tests_net_replay::*;
 use super::tests_net_util::*;
 use crate::test_util::in_own_process_with_env;
 use crate::test_util::{CALLBACK_8, ON_CALLBACK};
+#[cfg(feature = "x64")]
+use crate::test_util::{CALLBACK_64, STACK};
 use crate::ws2_32;
 use runtime::Context;
 use std::cell::RefCell;
@@ -723,24 +725,51 @@ const CF_ACCEPT: u32 = 0;
 const CALLER: u32 = 0x20500;
 const CALLEE: u32 = 0x20600;
 
-/// Make CALLBACK_8 the condition function, noting its arguments in the returned value.
+/// The condition function's address for this caller.
+fn condition_at(p: &Probe) -> u32 {
+    #[cfg(feature = "x64")]
+    if p.long() {
+        return CALLBACK_64;
+    }
+    CALLBACK_8
+}
+
+/// The condition function's lpCallerId, lpCallerData, lpCalleeId, lpCalleeData and
+/// dwCallbackData, as the caller's convention passed them (`a`: the first five stack slots).
+fn condition_arguments(ctx: &Context, a: [u32; 5]) -> [u64; 5] {
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        let r = &ctx.cpu64.regs;
+        // Above the return address: the 32 bytes of shadow space, then the fifth argument on.
+        let stack = |i: u32| ctx.memory.read::<u64>(r.rsp as u32 + 40 + 8 * i);
+        return [r.rcx, r.rdx, stack(0), stack(1), stack(3)];
+    }
+    let esp = ctx.cpu.regs.esp;
+    let stack = |i: u32| u64::from(ctx.memory.read::<u32>(esp + 4 + 4 * i));
+    [a[0].into(), a[1].into(), a[4].into(), stack(5), stack(7)]
+}
+
+/// Make the test's callbacks the condition function, noting its arguments in the returned
+/// value.
 fn condition() -> Rc<RefCell<Cond>> {
     let cond = Rc::new(RefCell::new(Cond::default()));
     let seen = cond.clone();
     ON_CALLBACK.with(|c| {
         *c.borrow_mut() = Some(Box::new(move |ctx: &mut Context, _, a| {
-            // The first five arguments come with the callback, the others are on the stack.
-            let esp = ctx.cpu.regs.esp;
-            let stack = |ctx: &Context, i: u32| ctx.memory.read::<u32>(esp + 4 + 4 * i);
-            let [id, data, _, _, callee] = a;
+            let [id, data, callee, callee_data, cookie] = condition_arguments(ctx, a);
+            let [id, data, callee, callee_data] =
+                [id, data, callee, callee_data].map(|at| at as u32);
+            // A WSABUF: its length, and its pointer aligned to the pointer's size.
             let buf = |ctx: &Context, at: u32| match at {
                 0 => (0, 0),
-                at => (ctx.memory.read::<u32>(at), ctx.memory.read::<u32>(at + 4)),
+                at => (
+                    ctx.memory.read::<u32>(at),
+                    ctx.memory.read::<u32>(at + crate::guest::ptr_size(ctx)),
+                ),
             };
-            let callee_data = stack(ctx, 5);
             let mut cond = seen.borrow_mut();
             cond.calls += 1;
-            cond.cookie = stack(ctx, 7);
+            cond.cookie = cookie as u32;
             let (id_len, id_buf) = buf(ctx, id);
             let (callee_len, callee_buf) = buf(ctx, callee);
             cond.id_len = id_len;
@@ -757,10 +786,20 @@ fn condition() -> Rc<RefCell<Cond>> {
                     wr(ctx, to, &bytes);
                 }
             }
-            ctx.cpu.regs.eax = cond.verdict;
+            answer_with(ctx, cond.verdict);
         }))
     });
     cond
+}
+
+/// The condition function's result.
+fn answer_with(ctx: &mut Context, verdict: u32) {
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        ctx.cpu64.regs.rax = verdict.into();
+        return;
+    }
+    ctx.cpu.regs.eax = verdict;
 }
 
 fn wsa_accept_case(p: &mut Probe, cond: &RefCell<Cond>, name: &str, l: u32, verdict: u32) {
@@ -778,7 +817,8 @@ fn wsa_accept_case(p: &mut Probe, cond: &RefCell<Cond>, name: &str, l: u32, verd
     fill(&mut p.ctx, CALLEE, 16, 0);
     fill(&mut p.ctx, OUT, 16, 0xcc);
     wr(&mut p.ctx, LEN, &16u32.to_le_bytes());
-    let (a, e) = p.call(|x| ws2_32::WSAAccept(x, l, OUT, LEN, CALLBACK_8, 77));
+    let f = condition_at(p);
+    let (a, e) = p.call(|x| ws2_32::WSAAccept(x, l, OUT, LEN, f, 77.into()));
     let len = p.word(LEN);
     let row = {
         let c = cond.borrow();
@@ -808,7 +848,7 @@ fn wsa_accept_case(p: &mut Probe, cond: &RefCell<Cond>, name: &str, l: u32, verd
         p.nonblock(l, 1);
         cond.borrow_mut().calls = 0;
         cond.borrow_mut().verdict = CF_ACCEPT;
-        let (a, e) = p.call(|x| ws2_32::WSAAccept(x, l, 0, 0, CALLBACK_8, 78));
+        let (a, e) = p.call(|x| ws2_32::WSAAccept(x, l, 0, 0, f, 78.into()));
         let calls = cond.borrow().calls;
         p.push(format!(
             "{name}: WSAAccept after it: {} err {e} calls {calls}",
@@ -827,20 +867,23 @@ fn wsa_accept_case(p: &mut Probe, cond: &RefCell<Cond>, name: &str, l: u32, verd
 fn wsa_connects(p: &mut Probe) {
     let (l, port) = p.listener();
     let cond = condition();
-    // The test callback reads the 32-bit convention's stack.
-    if !p.long() {
-        for (name, verdict) in [
-            ("WSAAccept CF_ACCEPT", CF_ACCEPT),
-            ("WSAAccept CF_REJECT", 1),
-            ("WSAAccept CF_DEFER", 2),
-            ("WSAAccept verdict 5", 5),
-        ] {
-            wsa_accept_case(p, &cond, name, l, verdict);
-        }
+    // A 64-bit program calls back on its own stack.
+    #[cfg(feature = "x64")]
+    if p.long() {
+        p.ctx.cpu64.regs.rsp = STACK.into();
+    }
+    for (name, verdict) in [
+        ("WSAAccept CF_ACCEPT", CF_ACCEPT),
+        ("WSAAccept CF_REJECT", 1),
+        ("WSAAccept CF_DEFER", 2),
+        ("WSAAccept verdict 5", 5),
+    ] {
+        wsa_accept_case(p, &cond, name, l, verdict);
     }
     p.nonblock(l, 1);
     cond.borrow_mut().calls = 0;
-    let (a, e) = p.call(|x| ws2_32::WSAAccept(x, l, 0, 0, CALLBACK_8, 1));
+    let f = condition_at(p);
+    let (a, e) = p.call(|x| ws2_32::WSAAccept(x, l, 0, 0, f, 1.into()));
     let calls = cond.borrow().calls;
     p.push(format!(
         "WSAAccept nobody: {} err {e} calls {calls}",
@@ -852,7 +895,7 @@ fn wsa_connects(p: &mut Probe) {
     assert_eq!(ws2_32::connect(&mut p.ctx, c, to, 16), 0);
     p.wait_read(l, GUARD);
     let a = p.socket_row("WSAAccept no condition", |x| {
-        ws2_32::WSAAccept(x, l, 0, 0, 0, 0)
+        ws2_32::WSAAccept(x, l, 0, 0, 0, 0.into())
     });
     p.close(a);
     p.close(c);
@@ -1077,12 +1120,7 @@ fn replay(long: bool, recording: &str) {
     p.listener();
     let to = p.lo([0, 0]);
     bind_try(&mut p, "bind namelen -1", to, -1);
-    let mut skip = SKIP.to_vec();
-    if long {
-        // The test's condition function is 32-bit code.
-        skip.extend(["WSAAccept CF", "WSAAccept verdict"]);
-    }
-    p.compare(recording, &skip, DIFFERS);
+    p.compare(recording, SKIP, DIFFERS);
 }
 
 #[test]
