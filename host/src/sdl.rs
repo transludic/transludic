@@ -19,8 +19,8 @@ mod metal;
 #[path = "sdl_window.rs"]
 mod window;
 pub use window::{
-    Display, NativeWindow, NoNative, Surface, VulkanWindow, Window, display, pretend_display,
-    set_pixel_units, use_vulkan, uses_vulkan,
+    Display, NativeWindow, NoNative, StateChange, Surface, VulkanWindow, Window, WindowState,
+    display, pretend_display, set_pixel_units, use_vulkan, uses_vulkan,
 };
 
 fn check(res: bool) {
@@ -398,6 +398,9 @@ impl MainThread {
                 | SDL_EventType::WINDOW_MINIMIZED
                 | SDL_EventType::WINDOW_RESTORED
                 | SDL_EventType::WINDOW_MAXIMIZED
+                // (A window that has waited for this has its size yet to get: `Shared::arrange`.)
+                | SDL_EventType::WINDOW_ENTER_FULLSCREEN
+                | SDL_EventType::WINDOW_LEAVE_FULLSCREEN
                     if window::uses_vulkan() =>
                 {
                     return Some(window::change(event.r#type));

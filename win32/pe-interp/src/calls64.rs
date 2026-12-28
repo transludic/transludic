@@ -17,8 +17,8 @@ use winapi::State64;
 /// What is known of one builtin.
 struct Call {
     name: &'static str,
-    /// Integer argument registers it reads (0 when its argument count isn't known: cdecl; an
-    /// 8-byte argument counts as two).
+    /// Integer argument registers it reads (0 when its argument count isn't known: cdecl but for
+    /// `cdecl_regs`; an 8-byte argument counts as two).
     regs: u8,
     state: Option<State64>,
     /// Bit 7: called. Bits 0-3: the arguments a line was printed for.
@@ -44,7 +44,8 @@ fn calls() -> &'static [Call] {
             .iter()
             .map(|&(name, _)| Call {
                 name,
-                regs: (pops.get(name).copied().unwrap_or(0) / 4).min(4) as u8,
+                regs: cdecl_regs(name)
+                    .unwrap_or((pops.get(name).copied().unwrap_or(0) / 4).min(4) as u8),
                 state: state(name),
                 said: AtomicU8::new(0),
             })
@@ -52,14 +53,21 @@ fn calls() -> &'static [Call] {
     })
 }
 
+/// The C functions that copy memory, which a program calls with whatever pointers it has.
+fn cdecl_regs(name: &str) -> Option<u8> {
+    let func = name.split_once("::")?.1;
+    matches!(func, "memcpy" | "memmove" | "memset").then_some(3)
+}
+
 fn state(name: &str) -> Option<State64> {
     let i = winapi::STATES64.binary_search_by(|(n, _)| (*n).cmp(name));
     i.ok().map(|i| winapi::STATES64[i].1)
 }
 
-/// The functions called that are right by reading only.
+/// The functions called that are right by reading only. (A crash says it too, before it ends the
+/// process without atexit's functions.)
 #[cfg(unix)]
-extern "C" fn say_read() {
+pub extern "C" fn say_read() {
     let Some(calls) = CALLS.get() else { return };
     let names: Vec<&str> = calls
         .iter()
@@ -191,6 +199,15 @@ mod tests {
         assert!(!plain_upper_half(0xffff_ffff_7fff_ffff));
         assert!(!plain_upper_half(0x1_0000_0000));
         assert!(!plain_upper_half(0x0000_7fff_1234_5678));
+    }
+
+    /// Their arguments are looked at although the table of argument sizes has no cdecl function.
+    #[test]
+    fn copying_functions_have_their_argument_count() {
+        for name in ["msvcrt::memcpy", "msvcrt::memmove", "msvcrt::memset"] {
+            let call = calls().iter().find(|c| c.name == name);
+            assert_eq!(call.map(|c| c.regs), Some(3), "{name}");
+        }
     }
 
     /// Every name on the list is a builtin, and the list is sorted (it is searched).
