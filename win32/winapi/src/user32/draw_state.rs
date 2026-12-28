@@ -125,8 +125,8 @@ pub fn DrawStateA(
     if let Object::Complex { f: 0, .. } = object {
         return 0;
     }
-    let size = gdi32::lock().dcs.get(hdc).map(|dc| dc.mapping.vport_org);
-    let Some(origin) = size else {
+    let org = gdi32::lock().dcs.get(hdc).map(|dc| dc.mapping.vport_org);
+    let Some(origin) = org else {
         // A callback is still called, with no DC; the error is set after it.
         let result = match object {
             Object::Complex { f, data, wdata } => complex(ctx, f, HDC::null(), data, wdata, cx, cy),

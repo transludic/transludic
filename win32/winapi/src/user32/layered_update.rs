@@ -5,7 +5,7 @@
 #![allow(non_snake_case)]
 
 use std::collections::BTreeSet;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use runtime::Context;
 
@@ -31,11 +31,14 @@ const SRCCOPY: u32 = 0x00cc_0020;
 /// until WS_EX_LAYERED has been cleared (we notice that only at an UpdateLayeredWindow call).
 static HAVE_ATTRIBUTES: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
-pub(super) fn note_layered_attributes(hwnd: u32) {
+fn attributes() -> MutexGuard<'static, BTreeSet<u32>> {
     HAVE_ATTRIBUTES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(hwnd);
+}
+
+pub(super) fn note_layered_attributes(hwnd: u32) {
+    attributes().insert(hwnd);
 }
 
 fn fail(error: u32) -> bool {
@@ -73,19 +76,11 @@ pub fn UpdateLayeredWindow(
     if !super::IsWindow(ctx, hWnd) || dwFlags & !(ULW_COLORKEY | ULW_ALPHA | ULW_OPAQUE) != 0 {
         return fail(ERROR_INVALID_PARAMETER);
     }
-    let mut have = HAVE_ATTRIBUTES
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    let had = have.contains(&hWnd.to_raw());
-    drop(have);
     if super::GetWindowLongA(ctx, hWnd, GWL_EXSTYLE) & WS_EX_LAYERED == 0 {
-        have = HAVE_ATTRIBUTES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        have.remove(&hWnd.to_raw());
+        attributes().remove(&hWnd.to_raw());
         return fail(ERROR_INVALID_PARAMETER);
     }
-    if had {
+    if attributes().contains(&hWnd.to_raw()) {
         return fail(ERROR_INVALID_PARAMETER);
     }
 
