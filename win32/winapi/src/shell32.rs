@@ -204,8 +204,9 @@ pub fn ShellExecuteExA(ctx: &mut Context, pExecInfo: u32) -> bool {
             .and_then(|s| <[u8; 4]>::try_from(s).ok())
             .map(u32::from_le_bytes)
     };
-    let (Some(cb_size), Some(f_mask), Some(lp_file), Some(lp_file_high)) = (
-        read_u32(0),
+    // cbSize isn't checked (testdata/w64_review1.w64.wine.txt, "ShellExecuteExA cbSize 0" to
+    // "120": all the same).
+    let (Some(f_mask), Some(lp_file), Some(lp_file_high)) = (
         read_u32(4),
         read_u32(lp_file_at),
         if pointer == 8 {
@@ -217,7 +218,7 @@ pub fn ShellExecuteExA(ctx: &mut Context, pExecInfo: u32) -> bool {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     };
-    if cb_size < size || crate::guest::user_bytes(&ctx.memory, pExecInfo, size as usize).is_none() {
+    if crate::guest::user_bytes(&ctx.memory, pExecInfo, size as usize).is_none() {
         crate::kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
@@ -505,7 +506,8 @@ fn sh_get_file_info64(
     } else {
         (360, 352, 272)
     };
-    let Some(theirs) = crate::guest::bytes(&ctx.memory, psfi, size64 as usize) else {
+    // The null page is refused, as for a 32-bit program.
+    let Some(theirs) = crate::guest::user_bytes(&ctx.memory, psfi, size64 as usize) else {
         crate::guest::bad_pointer("SHGetFileInfo", psfi);
         return 0;
     };
@@ -515,6 +517,12 @@ fn sh_get_file_info64(
             .get(8..(size32 as usize).saturating_add(4))
             .unwrap_or_default(),
     );
+    // With SHGFI_ICON hIcon is an output: from zero, an icon given is a change, whose 8 bytes are
+    // written even where the program's low half already held it.
+    const SHGFI_ICON: u32 = 0x100;
+    if flags & SHGFI_ICON != 0 {
+        before.iter_mut().take(4).for_each(|b| *b = 0);
+    }
     let Some(scratch) = crate::kernel32::lock()
         .process_heap
         .try_alloc(&mut ctx.memory, size32)
@@ -1754,11 +1762,12 @@ mod folder_tests {
                 assert_ne!(ExtractIconA(ctx, 0, path_a, 0), 0);
                 assert_ne!(ExtractIconW(ctx, 0, path_w, 0), 0);
 
-                // ShellExecuteExA: invalid cbSize -> ERROR_INVALID_PARAMETER (87); valid -> FALSE + SE_ERR_FNF (2).
+                // ShellExecuteExA: whatever cbSize says -> FALSE + SE_ERR_FNF (2).
                 let sei = 0x1_4000;
-                ctx.memory.write::<u32>(sei, 12); // too small
+                crate::guest::fill(&mut ctx.memory, sei, 60, 0);
+                ctx.memory.write::<u32>(sei, 12);
                 assert!(!ShellExecuteExA(ctx, sei));
-                assert_eq!(crate::kernel32::last_error(), 87);
+                assert_eq!(crate::kernel32::last_error(), 2);
 
                 crate::guest::fill(&mut ctx.memory, sei, 60, 0);
                 ctx.memory.write::<u32>(sei, 60); // cbSize

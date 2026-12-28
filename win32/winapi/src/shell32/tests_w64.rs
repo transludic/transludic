@@ -80,10 +80,14 @@ fn out_pointers_64() {
 
         // SHELLEXECUTEINFOA: 112 bytes, lpFile +24, hInstApp +56, hProcess +104.
         let execute = ShellExecuteExA_win64;
-        poison(&mut ctx, EXEC, 112);
-        ctx.memory.write::<u32>(EXEC, 60);
-        assert_eq!(call_win64(&mut ctx, execute, &[EXEC.into()]) as u32, 0);
-        assert_eq!(crate::kernel32::last_error(), 87);
+        // Rows "ShellExecuteExA cbSize 0" to "120": the size isn't checked.
+        for cb in [0, 60, 120] {
+            assert!(crate::guest::fill(&mut ctx.memory, EXEC, 112, 0));
+            ctx.memory.write::<u32>(EXEC, cb);
+            ctx.memory.write::<u64>(EXEC + 24, PATH.into());
+            assert_eq!(call_win64(&mut ctx, execute, &[EXEC.into()]) as u32, 0);
+            assert_eq!(crate::kernel32::last_error(), 2, "cbSize {cb}");
+        }
 
         assert!(crate::guest::fill(&mut ctx.memory, EXEC, 112, 0));
         ctx.memory.write::<u32>(EXEC, 112);
