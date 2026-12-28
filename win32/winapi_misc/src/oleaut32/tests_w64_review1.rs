@@ -15,8 +15,9 @@ const VT_I4: u16 = 3;
 const VT_BSTR: u16 = 8;
 const VT_RECORD: u64 = 36;
 
-/// Row "VariantChangeType VT_I4 to VT_I4: 0, vt 3, value 4d2". A VARIANT is 24 bytes: the
-/// block after any one of that size the call uses for itself stays as it was.
+/// Row "VariantChangeType VT_I4 to VT_I4: 0, vt 3, value 4d2, upper 5a5a5a5a, rest 5a5a5a5a
+/// 5a5a5a5a". A VARIANT is 24 bytes: all of them arrive, and a heap block after one that the
+/// call uses for itself stays as it was.
 // provenance: recording testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit); the heap: robustness
 #[test]
 fn variant_change_to_the_same_type_leaves_the_heap_alone_64() {
@@ -33,8 +34,8 @@ fn variant_change_to_the_same_type_leaves_the_heap_alone_64() {
             let next = lock().process_heap.alloc(&mut ctx.memory, 16);
             assert_eq!(next, free + 24, "not neighbours: no test");
             assert!(crate::guest::fill(&mut ctx.memory, next, 16, 0x11));
-            let before = ctx.memory.read::<[u32; 5]>(next - 4);
             lock().process_heap.free(&mut ctx.memory, free);
+            let before = ctx.memory.read::<[u32; 5]>(next - 4);
 
             assert!(crate::guest::fill(&mut ctx.memory, VAL, 24, 0x5a));
             ctx.memory.write::<u16>(VAL, VT_I4);
@@ -50,7 +51,9 @@ fn variant_change_to_the_same_type_leaves_the_heap_alone_64() {
             );
             assert_eq!(hr, 0);
             assert_eq!(ctx.memory.read::<u16>(DEST), VT_I4);
-            assert_eq!(ctx.memory.read::<u32>(DEST + 8), 1234);
+            assert_eq!(ctx.memory.read::<u64>(DEST + 8), 0x5a5a_5a5a_0000_04d2);
+            let rest = ctx.memory.read::<u64>(DEST + 16);
+            assert_eq!(rest, 0x5a5a_5a5a_5a5a_5a5a, "{rest:#x}");
         },
     );
 }
@@ -58,7 +61,7 @@ fn variant_change_to_the_same_type_leaves_the_heap_alone_64() {
 /// Row "IRecordInfo pointer just before the descriptor: 1": its 8 bytes end where the
 /// descriptor starts.
 // provenance: recording testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit); the same row is in
-// the 32-bit recording, where the pointer is 4 bytes
+// the 32-bit recording, testdata/w64_review1.wine.txt, where the pointer is 4 bytes
 #[test]
 fn a_record_arrays_info_is_the_pointer_before_the_descriptor_64() {
     in_own_process(

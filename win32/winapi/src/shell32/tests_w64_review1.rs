@@ -88,11 +88,11 @@ fn file_info_in_the_null_page_is_refused_64() {
         || {
             let mut ctx = setup();
             const LOW: u32 = 0x100;
-            assert!(crate::guest::fill(
+            // (fill and write_user refuse the null page; write_bytes doesn't.)
+            assert!(crate::guest::write_bytes(
                 &mut ctx.memory,
                 LOW,
-                SIZE as usize,
-                0xcc
+                &[0xcc; SIZE as usize]
             ));
             let got = file_info(&mut ctx, LOW, SHGFI_DISPLAYNAME);
             let untouched = crate::guest::bytes(&ctx.memory, LOW, SIZE as usize)
