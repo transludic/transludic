@@ -74,14 +74,18 @@ SSE_SSE2_P6 = {
 }
 
 
+# Names the patterns below would take for vector instructions.
+PLAIN = {"Verr", "Verw", "Insd", "Outsd", "Lodsd", "Stosd", "Scasd"}
+
+
 def beyond_sse2(m):
-    return (m in BEYOND_SSE2 or m.startswith("V")  # VEX/EVEX: AVX and later
+    return (m in BEYOND_SSE2 or m.startswith("V") and m not in PLAIN  # VEX/EVEX: AVX and later
             or re.fullmatch(r"P(min|max)(sb|sd|uw|ud)|Pmov[sz]x\w+", m) is not None)
 
 
 def sse_sse2_p6(m):
     return (m in SSE_SSE2_P6 or m.startswith(("Cmov", "Fcmov"))
-            or re.fullmatch(r"(?!P)\w+(ps|pd|ss|sd)", m) is not None)
+            or re.fullmatch(r"(?!P)\w+(ps|pd|ss|sd)", m) is not None and m not in PLAIN)
 
 
 # What tc leaves to the interpreter as a trap (front.rs is_trap, and a far return), by opcode.
@@ -94,6 +98,7 @@ GAP_CALL = re.compile(r"\btranslation_gap(?:_cont)?\s*\(")
 TRAP = re.compile(r"\bcall i64 @tcir_trap\(ptr %\w+, i32 (-?\d+)\)")
 TRAP_CALL = re.compile(r"\bcall\b[^\n@]*@tcir_trap\(")
 # How IR leaves at the check of code bytes the program rewrites: EXIT_GUARD (11, runtime exit_kind.rs) << 32 | address.
+GUARD_EXIT = re.compile(r"\b47244640256\b")
 GUARD = re.compile(r"%(\w+) = zext i32 (-?\d+) to i64\n\s*%\w+ = or i64 %\1, 47244640256\n")
 # cpuid's vendor string and leaf-1 signature (runtime ops/misc.rs cpuid_leaves), as IR selects.
 CPUID_LL = re.compile(r"= select i1 %\w+, i32 1970169159,")
@@ -120,32 +125,42 @@ def gap_mnemonic(what):
     return words[0].capitalize()
 
 
-def trap_mnemonic(data, at):
-    """The trap at `at`, from the module's image as tc wrote it (data/<address>.raw)."""
+def trap_mnemonic(data, names, at):
+    """The trap at `at`: by its opcode in the module's image as tc wrote it (data/<address>.raw), or an instruction
+    tc doesn't lower, which ir/steps.txt names."""
     for base, image in data:
         if base <= at < base + len(image):
             code = image[at - base:at - base + 15]
+            short = False
             while code and code[0] in PREFIXES:
+                short |= code[0] == 0x66
                 code = code[1:]
             if code[:2] == b"\x0f\x0b":
                 return "Ud2"
-            return TRAPS.get(code[0], "Trap") if code else "Trap"
-    return "Trap"
+            if short and code[:1] in (b"\x6d", b"\x6f"):  # (of 32-bit code; a real-mode program's are the other way round)
+                return "Insw" if code[0] == 0x6D else "Outsw"
+            if code and code[0] in TRAPS:
+                return TRAPS[code[0]]
+    return names.get(at, "Trap")
 
 
 def found(call, read, text, f, what):
     """Everything `read` finds in f's text; an error when that isn't every `call`: this script no
     longer reads what tc writes, and would report nothing where there is something."""
-    calls, got = len(call.findall(text)), read.findall(text)
-    if calls != len(got):
-        fail(f"{f}: {calls} {what}, but only {len(got)} in a form this script reads")
-    return got
+    calls, got = [m.start() for m in call.finditer(text)], list(read.finditer(text))
+    if len(calls) != len(got):
+        odd = next((c for c in calls if not any(m.start() <= c < m.end() for m in got)), 0)
+        line = text.count("\n", 0, odd)
+        fail(f"{f}:{line + 1}: {len(calls)} {what}, but only {len(got)} in a form this script reads; not this one: "
+             f"{text.splitlines()[line].strip()[:160]}")
+    return [m.groups() for m in got]
 
 
 def read_ir(ir):
     """An IR crate's functions (tc/src/codegen/tcir.rs): how many were lowered, the lines of
-    unlowered.txt, the traps ({address: functions}), the addresses of rewritten code, and the
-    cpuid the code calls."""
+    unlowered.txt, the traps ({address: functions}), the instructions tc left to the interpreter
+    ({address: (kind, mnemonic)}), the addresses of rewritten code, and the cpuid the
+    code calls."""
     lists = []
     for name in ("lowered.txt", "unlowered.txt"):
         if not (ir / name).is_file():
@@ -155,14 +170,40 @@ def read_ir(ir):
     traps = collections.defaultdict(list)
     rewritten = set()
     cpuids = collections.Counter()
-    for f in sorted(ir.glob("t_*.ll")):
+    files = {f.stem.removeprefix("t_"): f for f in sorted(ir.glob("t_*.ll"))}
+    listed = {x.split()[0] for x in lists[0]}
+    if listed != set(files):
+        gone, more = sorted(listed - set(files)), sorted(set(files) - listed)
+        fail(f"{ir}: {len(gone)} functions of lowered.txt have no .ll file{': ' + ' '.join(gone[:4]) if gone else ''}, "
+             f"{len(more)} .ll files are not in it{': ' + ' '.join(more[:4]) if more else ''}")
+    for f in files.values():
         text = f.read_text()
-        for a in found(TRAP_CALL, TRAP, text, f, "traps"):
+        for (a,) in found(TRAP_CALL, TRAP, text, f, "traps"):
             traps[int(a) & 0xFFFFFFFF].append(f.stem.removeprefix("t_"))
-        rewritten.update(int(a) & 0xFFFFFFFF for _, a in GUARD.findall(text))
+        rewritten.update(int(a) & 0xFFFFFFFF for _, a in found(GUARD_EXIT, GUARD, text, f, "checks of rewritten code"))
         if CPUID_LL.search(text):
             cpuids["cpuid_sse2" if SSE2_LL.search(text) else "cpuid"] += 1
-    return len(lists[0]), lists[1], traps, rewritten, cpuids
+    # function address bytes what loop reach instruction (tcir_steps.rs; tc writes no list without an entry)
+    steps = {}
+    if (ir / "steps.txt").is_file():
+        for x in (ir / "steps.txt").read_text().splitlines():
+            if x.strip() and not x.startswith("#"):
+                w = x.split(None, 6)
+                if len(w) != 7 or w[3] not in ("step", "forced", "no-sse", "no-cpu", "stops"):
+                    fail(f"{ir}/steps.txt: a line this script doesn't read: {x[:160]}")
+                steps[int(w[1], 16)] = (w[3], gap_mnemonic(w[6]))
+    missed = sorted(set(steps) - set(traps))
+    if missed:
+        fail(f"{ir}/steps.txt: no trap in the IR for {len(missed)} of its instructions: " + " ".join(f"{a:x}" for a in missed[:4]))
+    return len(lists[0]), lists[1], traps, steps, rewritten, cpuids
+
+
+def read_file(f):
+    """The text of a file named on the command line."""
+    try:
+        return f.read_text()
+    except OSError as e:
+        fail(f"{f}: {e.strerror}")
 
 
 def main():
@@ -175,7 +216,7 @@ def main():
     args = ap.parse_args()
     ignore = set()
     if args.ignore:
-        for line in args.ignore.read_text().splitlines():
+        for line in read_file(args.ignore).splitlines():
             line = line.split("#")[0].strip()
             if line:
                 ignore.add(int(line, 16))
@@ -205,13 +246,14 @@ def main():
     crate = src.parent
     lowered = None
     if (crate / "ir").is_dir():
-        lowered, unlowered, traps, ir_rewritten, ir_cpuids = read_ir(crate / "ir")
+        lowered, unlowered, traps, steps, ir_rewritten, ir_cpuids = read_ir(crate / "ir")
         rewritten |= ir_rewritten
         cpuids += ir_cpuids
         data = [(int(f.stem, 16), f.read_bytes()) for f in crate.glob("data/*.raw")
                 if re.fullmatch(r"[0-9a-f]+", f.stem)] if traps else []
-        for at in traps:
-            sites[at] = trap_mnemonic(data, at)
+        stepped = {at for at, (kind, _) in steps.items() if kind in ("step", "forced")}
+        for at in set(traps) - stepped:  # (those the interpreter runs, and goes on)
+            sites[at] = trap_mnemonic(data, {a: m for a, (_, m) in steps.items()}, at)
 
     ops = collections.Counter()
     where = collections.defaultdict(list)
@@ -256,6 +298,8 @@ def main():
     if rewritten:
         print(f"   rewritten code the interpreter runs (self-modified): {len(rewritten)} sites")
     if lowered is not None:
+        if stepped:
+            print(f"   run by the interpreter, which goes on after them: {len(stepped)} sites (ir/steps.txt)")
         trapping = {e for es in traps.values() for e in es}
         print(f"   IR mode: {lowered} functions lowered to IR, {len(trapping)} with a trap: "
               + (" ".join(sorted(trapping)[:12]) or "none") + (" ..." if len(trapping) > 12 else ""))
@@ -265,7 +309,7 @@ def main():
             print(f"     {line}")
 
     if args.builtins:
-        b = args.builtins.read_text()
+        b = read_file(args.builtins)
         stubs = sorted(set(re.findall(r"stubs::([a-z0-9_]+?)__([A-Za-z0-9_]+) as", b)))
         by_dll = collections.Counter(d for d, _ in stubs)
         print(f"2. imports bound to panicking stubs: {len(stubs)}",
@@ -278,6 +322,8 @@ def main():
             r"winapi::([a-z0-9_]+)(?:::[a-z0-9_]+)*::([A-Za-z0-9_]+)_(?:stdcall|cdecl) as", b))
         hits = []
         roots = [pathlib.Path(r) for r in winapi_roots.roots(args.winapi)]
+        if not any(True for _ in args.winapi.glob("*.rs")):
+            fail(f"--winapi {args.winapi}: no Rust source there")
         for root, f in ((r, f) for r in roots for f in sorted(r.rglob("*.rs"))):
             mod = f.relative_to(root).parts[0].removesuffix(".rs")
             src = f.read_text(errors="replace")
