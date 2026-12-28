@@ -283,7 +283,14 @@ mod x64 {
             ctx.memory.write::<u32>(value, 0x1234); // no process
             // PROC_THREAD_ATTRIBUTE_PARENT_PROCESS.
             assert!(UpdateProcThreadAttribute(
-                &mut ctx, list, 0, 0x2_0000, value, 4, 0, 0
+                &mut ctx,
+                list,
+                0,
+                0x2_0000,
+                value,
+                crate::Uptr(4),
+                0,
+                0
             ));
             for i in 0..112 / 8 {
                 ctx.memory.write::<u64>(si + 8 * i, 0);
@@ -467,5 +474,46 @@ mod x64 {
                 untouched(&ctx, entry + 8, 8, "SLIST_ENTRY");
             }
         });
+    }
+
+    /// *lpSize is a SIZE_T and cbSize is checked against the caller's width (mingw's
+    /// processthreadsapi.h: PSIZE_T, SIZE_T; a HANDLE is 8 bytes, a GROUP_AFFINITY 16).
+    #[test]
+    fn proc_thread_attribute_list_sizes() {
+        in_own_process(
+            concat!(module_path!(), "::proc_thread_attribute_list_sizes"),
+            || {
+                let mut ctx = process();
+                let (size, list, value) = (0x2000u32, 0x2100u32, 0x2200u32);
+                // 4 slots: 20 + 4 * 12 bytes, in all 8 bytes of *lpSize.
+                ctx.memory.write::<u64>(size, 0xcccc_cccc_0000_0000);
+                let init = InitializeProcThreadAttributeList_win64;
+                let args = [0, 4, 0, size.into()];
+                assert_eq!(call_win64(&mut ctx, init, &args), 0);
+                assert_eq!(qword(&ctx, size), 68);
+                // A size of 4 GB and more is room enough, not its low half.
+                ctx.memory.write::<u64>(size, 0x1_0000_0000);
+                let args = [list.into(), 4, 0, size.into()];
+                assert_eq!(call_win64(&mut ctx, init, &args), 1);
+                assert_eq!(qword(&ctx, size), 68);
+                let update = UpdateProcThreadAttribute_win64;
+                for (attribute, bytes, want) in [
+                    (0x2_0000u64, 4u64, 0), // PARENT_PROCESS
+                    (0x2_0000, 8, 1),
+                    (0x3_0003, 12, 0), // GROUP_AFFINITY
+                    (0x3_0003, 16, 1),
+                    (0x2_0002, 12, 0), // HANDLE_LIST
+                    (0x2_0002, 0x1_0000_0008, 0),
+                    (0x2_0002, 16, 1),
+                ] {
+                    let args = [list.into(), 0, attribute, value.into(), bytes, 0, 0];
+                    assert_eq!(
+                        call_win64(&mut ctx, update, &args),
+                        want,
+                        "{attribute:#x} of {bytes:#x} bytes"
+                    );
+                }
+            },
+        );
     }
 }

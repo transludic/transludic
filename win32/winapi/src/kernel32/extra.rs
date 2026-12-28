@@ -1100,6 +1100,11 @@ fn system_info64() -> Vec<u8> {
 pub fn GetSystemInfo(ctx: &mut Context, lpSystemInfo: u32) {
     let p = lpSystemInfo;
     if ctx.cpu.long_mode() {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "GetSystemInfo: a 64-bit program's lpMaximumApplicationAddress is the top of the guest memory, not Windows' 0x7FFF_FFFE_FFFF"
+        );
         if !crate::guest::write_user(&mut ctx.memory, p, &system_info64()) {
             crate::guest::bad_pointer("GetSystemInfo", p);
         }
@@ -1544,11 +1549,15 @@ pub fn ReadProcessMemory(
     true
 }
 
-/// Writing this process's own memory. A source or destination not wholly in mapped guest memory
-/// past the null page is FALSE with ERROR_PARTIAL_COPY and nothing written. The memory of a child
-/// process isn't written (faked, ERROR_ACCESS_DENIED).
-// Wine's test dlls/kernel32/tests/virtual.c ("test invalid source buffers": ERROR_PARTIAL_COPY,
-// 0 written; 0 bytes: TRUE).
+/// Writing this process's own memory. A handle that is no process is ERROR_INVALID_HANDLE. A
+/// source that can't be read is ERROR_PARTIAL_COPY with a count of 0; a destination that can't
+/// be written (NULL, unmapped, reserved, PAGE_READONLY, PAGE_NOACCESS; an executable page can
+/// be) is ERROR_NOACCESS with the count left as it was. Nothing is written either way. Of an
+/// image's and a view's pages only what VirtualProtect set counts, not the section's own
+/// protection. The memory of a child process isn't written (faked, ERROR_ACCESS_DENIED).
+// Expected values: w64_review1_wine_probe.txt; Wine's test dlls/kernel32/tests/virtual.c
+// ("test invalid source buffers": ERROR_PARTIAL_COPY, 0 written; "test readonly buffers";
+// 0 bytes: TRUE).
 #[win32_derive::dllexport]
 pub fn WriteProcessMemory(
     ctx: &mut Context,
@@ -1567,10 +1576,14 @@ pub fn WriteProcessMemory(
         }
         error == 0
     };
-    let size = u32::try_from(nSize.0).ok();
-    let Some(nSize) = size.filter(|&n| guest_range_mapped(lpBuffer, n)) else {
-        return done(ctx, 0, ERROR_PARTIAL_COPY);
+    // A refusal that leaves the count alone.
+    let refused = |error: u32| {
+        set_last_error(error);
+        false
     };
+    if !super::selfproc::is_current(hProcess) && super::child::child_of(hProcess, false).is_none() {
+        return refused(6); // ERROR_INVALID_HANDLE
+    }
     if !super::selfproc::allows(hProcess, super::selfproc::PROCESS_VM_WRITE) {
         return done(ctx, 0, 5); // ERROR_ACCESS_DENIED
     }
@@ -1585,10 +1598,20 @@ pub fn WriteProcessMemory(
         );
         return done(ctx, 0, 5);
     }
+    let size = u32::try_from(nSize.0).ok();
+    let Some(nSize) = size.filter(|&n| {
+        guest_range_mapped(lpBuffer, n)
+            && super::vprot::range_allows(lpBuffer, n, false)
+            && !super::system::protect_set_has(lpBuffer, n, &[0x01])
+    }) else {
+        return done(ctx, 0, ERROR_PARTIAL_COPY);
+    };
     if !guest_range_mapped(lpBaseAddress, nSize)
+        || !super::vprot::range_patchable(lpBaseAddress, nSize)
+        || super::system::protect_set_has(lpBaseAddress, nSize, &[0x01, 0x02])
         || !crate::guest::copy(&mut ctx.memory, lpBaseAddress, lpBuffer, nSize as usize)
     {
-        return done(ctx, 0, ERROR_PARTIAL_COPY);
+        return refused(ERROR_NOACCESS);
     }
     done(ctx, u64::from(nSize), 0)
 }

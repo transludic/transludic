@@ -287,6 +287,18 @@ fn untracked(mem: &runtime::Memory, addr: u32) -> Untracked {
 static PROTECT_SET: std::sync::Mutex<std::collections::BTreeMap<u32, u32>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Whether VirtualProtect left a page of [addr, addr + len), outside VirtualAlloc's memory, with
+/// one of the base protections in `refused`.
+pub(super) fn protect_set_has(addr: u32, len: u32, refused: &[u32]) -> bool {
+    let end = addr.saturating_add(len);
+    if len == 0 {
+        return false;
+    }
+    let set = PROTECT_SET.lock().unwrap_or_else(|e| e.into_inner());
+    set.range(addr & !0xfff..end)
+        .any(|(_, &p)| refused.contains(&(p & 0xff)))
+}
+
 /// Drops VirtualProtect's protections over [addr, addr+len): UnmapViewOfFile, whose view's
 /// protections end with it (issue 1515).
 pub(super) fn forget_protections(addr: u32, len: u32) {
