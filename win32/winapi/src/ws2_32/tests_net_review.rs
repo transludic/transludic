@@ -151,3 +151,27 @@ fn an_agents_launch_stays_off_the_host() {
         },
     );
 }
+
+/// A server closes its listener and starts another on the same port while a player it accepted
+/// is still connected. Microsoft, "Using SO_REUSEADDR and SO_EXCLUSIVEADDRUSE", names only
+/// SO_EXCLUSIVEADDRUSE sockets as unable to bind until the accepted connection is inactive.
+#[test]
+fn a_port_binds_again_while_an_accepted_connection_lives() {
+    run(
+        concat!(
+            module_path!(),
+            "::a_port_binds_again_while_an_accepted_connection_lives"
+        ),
+        || {
+            let mut ctx = setup(SIZE);
+            // `pair` has closed the listener; the accepted end keeps its port.
+            let (_c, a) = pair(&mut ctx);
+            let port = port_of(&mut ctx, a);
+            let again = tcp(&mut ctx);
+            loopback(&mut ctx, port);
+            let r = ws2_32::bind(&mut ctx, again, ADDR, 16);
+            assert_eq!((r, error(&mut ctx)), (0, 0));
+            assert_eq!(ws2_32::listen(&mut ctx, again, 5), 0);
+        },
+    );
+}
