@@ -281,3 +281,56 @@ fn an_own_size_that_is_no_whole_number_is_not_rounded() {
         }
     });
 }
+
+/// Pictures at 72 dpi drawn at their own size with the default, bilinear mode, whose ends lie
+/// between two pixels: which pixels are touched, exactly, and their colours within 2.
+#[test]
+fn an_own_size_ends_at_the_nearest_pixel() {
+    const EDGE: Recorded = Recorded {
+        text: include_str!("../comctl32/testdata/gdip_edge.wine.txt"),
+        files: include_str!("../comctl32/testdata/gdip_edge.files.txt"),
+    };
+    let test = concat!(module_path!(), "::an_own_size_ends_at_the_nearest_pixel");
+    in_own_process(test, || {
+        for &wide in widths() {
+            let mut p = Probe::new(wide);
+            for (title, name, at) in [
+                ("bilinear own size rgb8_72:", "rgb8_72", 0),
+                ("bilinear own size 4 x 2 at 1, 1:", "p2835", 1),
+            ] {
+                let (status, rows) = EDGE.at(title);
+                assert_eq!((status, rows.len()), ("0", 6));
+                let image = load(&mut p, EDGE, name);
+                p.preset(OUT);
+                assert_eq!(p.create(12, 6, 0, ARGB, 0, OUT), OK);
+                let onto = p.handle(OUT);
+                p.preset(OUT2);
+                assert_eq!(p.graphics_of(onto, OUT2), OK);
+                let g = p.handle(OUT2);
+                assert_eq!(p.draw(g, image, at, at), OK);
+                for (y, want) in (0u32..).zip(rows) {
+                    let got = row(&mut p, onto, 12, y);
+                    let want: Vec<u32> = want
+                        .split_whitespace()
+                        .skip(2)
+                        .map(|v| u32::from_str_radix(v, 16).expect("a pixel"))
+                        .collect();
+                    let alike = |(&g, &w): (&u32, &u32)| {
+                        (g == 0) == (w == 0)
+                            && g.to_le_bytes()
+                                .into_iter()
+                                .zip(w.to_le_bytes())
+                                .all(|(g, w)| g.abs_diff(w) <= 2)
+                    };
+                    assert!(
+                        want.len() == 12 && got.iter().zip(&want).all(alike),
+                        "{title} row {y}, 64-bit caller {wide}: {got:08x?}, recorded {want:08x?}"
+                    );
+                }
+                p.delete_graphics(g);
+                p.dispose(image);
+                p.dispose(onto);
+            }
+        }
+    });
+}

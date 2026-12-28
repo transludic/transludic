@@ -62,11 +62,12 @@ struct Place {
     down: (f64, f64),
 }
 
-/// The whole pixels that a side starting at `start` covers: up to but not with the other end.
+/// The whole pixels that a side starting at `start` covers: both ends go to the nearest pixel.
 fn covered(start: i64, size: f64) -> (i64, i64) {
     let start = start as f64;
     let end = start + size;
-    (start.min(end).ceil() as i64, start.max(end).ceil() as i64)
+    let nearest = |v: f64| (v + 0.5).floor() as i64;
+    (nearest(start.min(end)), nearest(start.max(end)))
 }
 
 /// Catmull and Rom's cubic: the weights of the four pixels around a point `t` after the second.

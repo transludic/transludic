@@ -127,11 +127,11 @@ fn a_1_bit_grey_png_with_transparency() {
     assert_eq!(pixel(&b, 2, 0), 0xff00_0000);
 }
 
-/// Recorded (gdip22.c): a JPEG cut within its pixel data is no picture.
+/// Recorded (gdip_jc.c of the review): both files cut by 1, 2, 3 or 8 bytes give 1.
 #[test]
 fn a_cut_jpeg_gives_no_picture() {
     for whole in [JPEG_COLOUR, JPEG_GREY] {
-        for cut in [2, 3, 8] {
+        for cut in [1, 2, 3, 8] {
             let part = whole.get(..whole.len().saturating_sub(cut));
             let status = decode(part.expect("a part")).err();
             assert_eq!(status, Some(GENERIC_ERROR), "{cut} bytes short");

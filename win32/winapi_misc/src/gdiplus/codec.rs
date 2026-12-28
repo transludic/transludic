@@ -228,6 +228,8 @@ fn bgr(row: &[u8], width: u32, colour: png::ColorType, four: bool) -> Vec<u8> {
 /// Whether the file goes on to its EOI marker: the decoder makes a picture of a cut file too.
 /// After the SOI come segments (FF, a marker, a length that counts itself) and after a SOS
 /// segment coded data, in which FF is followed by 00 or by a restart marker (D0 to D7).
+/// (Recorded under Wine 12: a baseline file with other bytes in the EOI's place still opens,
+/// here it doesn't.)
 fn reaches_eoi(bytes: &[u8]) -> bool {
     let mut at = 2usize;
     loop {
