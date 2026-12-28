@@ -1,7 +1,7 @@
 // provenance: recorded runs of gdip_rev.c under Wine 12.0-rc1 (gdip_rev.wine.txt, builtin gdiplus.dll)
 //! Picture files, read as gdip_rev.c reads them: which pixel format each one gets, its pixels,
 //! and how large it is drawn at its own size. The files are small ones made for the probe
-//! (comctl32/testdata/gdip_rev.files.h). The rows come from the 32-bit recording; the 64-bit one
+//! (comctl32/testdata/gdip_rev.files.txt). The rows come from the 32-bit recording; the 64-bit one
 //! (gdip_rev.w64.wine.txt) differs only in the lines that name the DLLs.
 
 use super::OK;
@@ -28,7 +28,7 @@ pub(super) struct Recorded {
 
 pub(super) const REV: Recorded = Recorded {
     text: include_str!("../comctl32/testdata/gdip_rev.wine.txt"),
-    files: include_str!("../comctl32/testdata/gdip_rev.files.h"),
+    files: include_str!("../comctl32/testdata/gdip_rev.files.txt"),
 };
 
 impl Recorded {
