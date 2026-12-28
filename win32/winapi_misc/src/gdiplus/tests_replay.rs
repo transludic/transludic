@@ -176,7 +176,7 @@ impl Probe {
         }
     }
 
-    fn ptr_size(&self) -> u32 {
+    pub fn ptr_size(&self) -> u32 {
         if self.wide { 8 } else { 4 }
     }
 
@@ -467,11 +467,11 @@ impl Probe {
     }
 
     /// BitmapData, filled with `byte` first: Width, Height, Stride, PixelFormat, Scan0.
-    fn poison_data(&mut self, byte: u8) {
+    pub fn poison_data(&mut self, byte: u8) {
         self.fill(BD, 16 + 2 * self.ptr_size() as usize, byte);
     }
 
-    fn data(&self) -> (u32, u32, i32, u32, u64) {
+    pub fn data(&self) -> (u32, u32, i32, u32, u64) {
         (
             self.r32(BD),
             self.r32(BD + 4),
@@ -481,7 +481,7 @@ impl Probe {
         )
     }
 
-    fn rect(&mut self, r: [i32; 4]) {
+    pub fn rect(&mut self, r: [i32; 4]) {
         for (i, v) in (0u32..).zip(r) {
             self.w32(RECT_AT + 4 * i, v as u32);
         }

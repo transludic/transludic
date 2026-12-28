@@ -415,4 +415,8 @@ pub fn GdipDrawImageRectI(
 }
 
 #[cfg(test)]
+mod tests_codec;
+#[cfg(test)]
+mod tests_objects;
+#[cfg(test)]
 mod tests_replay;
