@@ -361,7 +361,7 @@ fn modal_loop(
             continue;
         }
         idle_sent = false;
-        let Some(mut m) = super::layout::read_msg(ctx, msg_at) else {
+        let Some(mut m) = super::layout::read_msg(ctx, msg_at).map(|m| m.low()) else {
             break -1;
         };
         if canvas && shown {

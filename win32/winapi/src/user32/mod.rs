@@ -81,6 +81,8 @@ mod tests_message_seen;
 #[cfg(test)]
 mod tests_msg_layout;
 #[cfg(test)]
+mod tests_msg_wide;
+#[cfg(test)]
 mod tests_paint_minimized;
 #[cfg(test)]
 mod tests_registry_mode;
@@ -431,6 +433,44 @@ pub use window::*;
 pub use window_rgn::*;
 pub use winstation::*;
 pub use wnd::*;
+// The exports with pointer-sized values are wide.rs's. The plain functions of the same names,
+// which take u32 and are what code inside winapi calls, stay where they were.
+mod wide;
+pub use wide::{
+    BroadcastSystemMessageA_POPS, BroadcastSystemMessageA_STUB, BroadcastSystemMessageA_stdcall,
+    BroadcastSystemMessageExA_POPS, BroadcastSystemMessageExA_STUB,
+    BroadcastSystemMessageExA_stdcall, BroadcastSystemMessageExW_POPS,
+    BroadcastSystemMessageExW_STUB, BroadcastSystemMessageExW_stdcall,
+    BroadcastSystemMessageW_POPS, BroadcastSystemMessageW_STUB, BroadcastSystemMessageW_stdcall,
+    CallNextHookEx_POPS, CallNextHookEx_STUB, CallNextHookEx_stdcall, CallWindowProcA_POPS,
+    CallWindowProcA_STUB, CallWindowProcA_stdcall, CallWindowProcW_POPS, CallWindowProcW_STUB,
+    CallWindowProcW_stdcall, DefWindowProcA_POPS, DefWindowProcA_STUB, DefWindowProcA_stdcall,
+    DefWindowProcW_POPS, DefWindowProcW_STUB, DefWindowProcW_stdcall, DispatchMessageA_POPS,
+    DispatchMessageA_STUB, DispatchMessageA_stdcall, DispatchMessageW_POPS, DispatchMessageW_STUB,
+    DispatchMessageW_stdcall, PostMessageA_POPS, PostMessageA_STUB, PostMessageA_stdcall,
+    PostMessageW_POPS, PostMessageW_STUB, PostMessageW_stdcall, PostThreadMessageA_POPS,
+    PostThreadMessageA_STUB, PostThreadMessageA_stdcall, PostThreadMessageW_POPS,
+    PostThreadMessageW_STUB, PostThreadMessageW_stdcall, ReplyMessage_POPS, ReplyMessage_STUB,
+    ReplyMessage_stdcall, SendMessageA_POPS, SendMessageA_STUB, SendMessageA_stdcall,
+    SendMessageCallbackA_POPS, SendMessageCallbackA_STUB, SendMessageCallbackA_stdcall,
+    SendMessageCallbackW_POPS, SendMessageCallbackW_STUB, SendMessageCallbackW_stdcall,
+    SendMessageTimeoutA_POPS, SendMessageTimeoutA_STUB, SendMessageTimeoutA_stdcall,
+    SendMessageTimeoutW_POPS, SendMessageTimeoutW_STUB, SendMessageTimeoutW_stdcall,
+    SendMessageW_POPS, SendMessageW_STUB, SendMessageW_stdcall, SendNotifyMessageA_POPS,
+    SendNotifyMessageA_STUB, SendNotifyMessageA_stdcall, SendNotifyMessageW_POPS,
+    SendNotifyMessageW_STUB, SendNotifyMessageW_stdcall,
+};
+#[cfg(feature = "x64")]
+pub use wide::{
+    BroadcastSystemMessageA_win64, BroadcastSystemMessageExA_win64,
+    BroadcastSystemMessageExW_win64, BroadcastSystemMessageW_win64, CallNextHookEx_win64,
+    CallWindowProcA_win64, CallWindowProcW_win64, DefWindowProcA_win64, DefWindowProcW_win64,
+    DispatchMessageA_win64, DispatchMessageW_win64, PostMessageA_win64, PostMessageW_win64,
+    PostThreadMessageA_win64, PostThreadMessageW_win64, ReplyMessage_win64, SendMessageA_win64,
+    SendMessageCallbackA_win64, SendMessageCallbackW_win64, SendMessageTimeoutA_win64,
+    SendMessageTimeoutW_win64, SendMessageW_win64, SendNotifyMessageA_win64,
+    SendNotifyMessageW_win64,
+};
 
 use crate::HANDLE;
 

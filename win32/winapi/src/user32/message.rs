@@ -7,7 +7,7 @@ use crate::{
     POINT, Ptr,
     dllexport::win32flags,
     trace,
-    user32::{HACCEL, HWND, State, char_for_key, lock, message_vkey},
+    user32::{HACCEL, HWND, State, char_for_key, layout::WideMsg, lock, message_vkey},
 };
 
 /// If THESEUS_TRACE includes "wm", log all Windows messages.
@@ -172,7 +172,7 @@ impl DinputNotify {
 /// (hardware_bits), a SetTimer timer's QS_TIMER.
 #[derive(Clone, Copy)]
 struct Queued {
-    msg: MSG,
+    msg: WideMsg,
     bits: u32,
     /// A hardware key message's side and VK_PACKET character (Input::retrieved_key).
     key: super::input::KeyExtra,
@@ -374,9 +374,14 @@ fn key_msg_in(st: &State, hwnd: HWND, key: &host::KeyMessage, down: bool) -> MSG
 /// when the target window's owning thread has ended or has not started yet.
 // Wine: dlls/win32u/message.c NtUserPostMessage, server/queue.c send_message
 pub(crate) fn try_post_message(hwnd: HWND, message: u32, wParam: WPARAM, lParam: LPARAM) -> bool {
+    try_post_message_wide(hwnd, message, wParam.into(), lParam.into())
+}
+
+/// try_post_message with a 64-bit program's whole values.
+pub(crate) fn try_post_message_wide(hwnd: HWND, message: u32, wParam: u64, lParam: u64) -> bool {
     let mut st = lock();
     let (time, pt) = message_stamp_in(&st);
-    let msg = MSG {
+    let msg = WideMsg {
         hwnd,
         message,
         wParam,
@@ -415,6 +420,11 @@ pub(crate) fn try_post_message(hwnd: HWND, message: u32, wParam: WPARAM, lParam:
 // Wine: dlls/win32u/message.c NtUserPostMessage, server/queue.c send_message
 pub fn post_message(hwnd: HWND, message: u32, wParam: WPARAM, lParam: LPARAM) {
     let _ = try_post_message(hwnd, message, wParam, lParam);
+}
+
+/// post_message with a 64-bit program's whole values.
+pub(crate) fn post_message_wide(hwnd: HWND, message: u32, wParam: u64, lParam: u64) {
+    let _ = try_post_message_wide(hwnd, message, wParam, lParam);
 }
 
 // provenance: wine-informed dlls/win32u/message.c peek_message (LGPL-2.1-or-later)
@@ -477,7 +487,7 @@ pub(super) fn first_raw_input(thread_id: u32) -> Option<u32> {
         .messages
         .iter()
         .find(|q| q.msg.message == super::rawinput::WM_INPUT)
-        .map(|q| q.msg.lParam)
+        .map(|q| q.msg.lParam as u32)
 }
 
 /// GetRawInputBuffer: removes the calling thread's queued WM_INPUT messages, oldest first, while
@@ -495,7 +505,7 @@ pub(super) fn take_raw_inputs(thread_id: u32, mut take: impl FnMut(u32) -> bool)
         if refused || q.msg.message != super::rawinput::WM_INPUT {
             return true;
         }
-        if !take(q.msg.lParam) {
+        if !take(q.msg.lParam as u32) {
             refused = true;
             return true;
         }
@@ -529,7 +539,7 @@ pub fn take_input_message(ctx: &mut Context) -> Option<(u32, WPARAM, LPARAM)> {
         ..Filter::ALL
     };
     st.next_message(&no_paint, true)
-        .map(|m| (m.message, m.wParam, m.lParam))
+        .map(|m| (m.message, m.wParam as u32, m.lParam as u32))
 }
 
 /// The host's focus changes waiting in the main thread's queue (host::Message::Activate and
@@ -556,7 +566,7 @@ pub(crate) fn deliver_host_focus(ctx: &mut Context) {
             let Some(q) = queue.messages.remove(at) else {
                 return;
             };
-            q.msg
+            q.msg.low()
         };
         super::activate::host_change(ctx, &change);
     }
@@ -665,9 +675,9 @@ impl MessageQueue {
 
     /// Queue `msg`, of QS_* kind `bits` (Wine: server/queue.c set_queue_bits sets the wake and
     /// changed bits for its kind).
-    fn push(&mut self, msg: MSG, bits: u32) {
+    fn push(&mut self, msg: impl Into<WideMsg>, bits: u32) {
         self.insert(Queued {
-            msg,
+            msg: msg.into(),
             bits,
             key: Default::default(),
             seen: false,
@@ -683,7 +693,7 @@ impl MessageQueue {
         let last = waiting.find(|m| super::activate::is_host_change(m.message));
         if let Some(m) = last.filter(|m| m.message == super::activate::WM_HOST_SIZE) {
             if what != super::vulkan::SIZED {
-                m.wParam = what;
+                m.wParam = what.into();
             }
             return;
         }
@@ -757,12 +767,13 @@ impl MessageQueue {
 
     /// Queue input message `msg`, unless its raw input device dropped legacy messages
     /// (RIDEV_NOLEGACY; Wine: server/queue.c queue_mouse_message, queue_keyboard_message).
-    fn push_input(&mut self, msg: MSG) {
+    fn push_input(&mut self, msg: impl Into<WideMsg>) {
         self.push_input_key(msg, Default::default())
     }
 
     /// push_input, for a key message that carries `key` into the key state.
-    fn push_input_key(&mut self, msg: MSG, key: super::input::KeyExtra) {
+    fn push_input_key(&mut self, msg: impl Into<WideMsg>, key: super::input::KeyExtra) {
+        let msg = msg.into();
         if !super::rawinput::no_legacy(msg.message) {
             let bits = hardware_bits(msg.message);
             self.insert(Queued {
@@ -881,7 +892,7 @@ impl State {
     /// messages have run before (sent.rs). In rank(): posted messages, input, then WM_PAINT, then
     /// timers. A pending WM_QUIT comes after the posted messages, whatever window and range are
     /// asked for (Wine: server/queue.c get_quit_message takes no filter).
-    fn next_message(&mut self, filter: &Filter, remove: bool) -> Option<MSG> {
+    fn next_message(&mut self, filter: &Filter, remove: bool) -> Option<WideMsg> {
         let messages = &self.message_queue.messages;
         let mut matching = messages
             .iter()
@@ -906,10 +917,10 @@ impl State {
         }
         if self.message_queue.quit.is_some() && filter.looks_at(QS_POSTED) {
             if !remove {
-                return self.message_queue.quit;
+                return self.message_queue.quit.map(WideMsg::from);
             }
             self.message_queue.quit_taken = true;
-            return self.message_queue.quit.take();
+            return self.message_queue.quit.take().map(WideMsg::from);
         }
         if let Some((i, 1)) = found {
             return self.take_queued(i, remove);
@@ -922,7 +933,7 @@ impl State {
             && let Some(msg) =
                 self.paint_msg((!filter.hwnd.is_null()).then(|| filter.hwnd.to_raw()))
         {
-            return Some(msg);
+            return Some(msg.into());
         }
         if let Some((i, _)) = found {
             return self.take_queued(i, remove);
@@ -951,7 +962,7 @@ impl State {
     }
 
     /// Queued message `i`, removed if `remove`.
-    fn take_queued(&mut self, i: usize, remove: bool) -> Option<MSG> {
+    fn take_queued(&mut self, i: usize, remove: bool) -> Option<WideMsg> {
         if !remove {
             let msg = self.message_queue.messages.get(i)?.msg;
             self.message_queue.saw(i);
@@ -959,7 +970,7 @@ impl State {
         }
         let Queued { msg, key, .. } = self.message_queue.messages.remove(i)?;
         self.input
-            .retrieved_key(msg.message, msg.wParam, msg.lParam, key);
+            .retrieved_key(msg.message, msg.wParam as u32, msg.lParam as u32, key);
         Some(msg)
     }
 
@@ -1391,7 +1402,7 @@ impl State {
             messages
                 .iter()
                 .filter(|q| q.msg.message == super::rawinput::WM_INPUT)
-                .map(|q| q.msg.lParam)
+                .map(|q| q.msg.lParam as u32)
                 .collect()
         });
     }
@@ -1431,19 +1442,17 @@ impl State {
     }
 }
 
-// Wine: dlls/user32/message.c DispatchMessageA (an A message to the window procedure)
-#[win32_derive::dllexport(nolock)]
+/// DispatchMessageA for code inside winapi; a program's call enters in wide.rs.
 pub fn DispatchMessageA(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
-    dispatch_message(ctx, lpMsg, false)
+    dispatch_message(ctx, lpMsg, false) as u32
 }
 
-// Wine: dlls/user32/message.c DispatchMessageW
-#[win32_derive::dllexport(nolock)]
+/// DispatchMessageW for code inside winapi; a program's call enters in wide.rs.
 pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
-    dispatch_message(ctx, lpMsg, true)
+    dispatch_message(ctx, lpMsg, true) as u32
 }
 
-fn dispatch_message(ctx: &mut Context, lpMsg: Ptr<MSG>, wide: bool) -> u32 {
+pub(super) fn dispatch_message(ctx: &mut Context, lpMsg: Ptr<MSG>, wide: bool) -> u64 {
     // Wine: dlls/user32/message.c DispatchMessageW reads *msg (a bad pointer faults:
     // guest::bad_pointer).
     let Some(msg) = super::layout::read_msg(ctx, lpMsg.addr) else {
@@ -1459,14 +1468,17 @@ fn dispatch_message(ctx: &mut Context, lpMsg: Ptr<MSG>, wide: bool) -> u32 {
     // is raised).
     if msg.message == WM::TIMER as u32 && msg.lParam != 0 {
         let now = crate::kernel32::GetTickCount(ctx);
-        let Some(f) = ctx.try_indirect32(msg.lParam) else {
+        let Some(f) = u32::try_from(msg.lParam)
+            .ok()
+            .and_then(|at| ctx.try_indirect32(at))
+        else {
             crate::faked::faked!(
                 "user32",
                 "DispatchMessage(WM_TIMER): an lParam that isn't code is 0, as Wine's __EXCEPT"
             );
             return 0;
         };
-        return ctx.call_guest(f, &[hwnd, msg.message, msg.wParam, now]);
+        return super::wide::call_window(ctx, f, hwnd, msg.message, msg.wParam, now.into());
     }
     // A thread message (no window) has no procedure to go to: 0 (the yield below still runs).
     // Wine: dlls/user32/message.c dispatch_message → win32u init_window_call_params (fails for
@@ -1484,17 +1496,20 @@ fn dispatch_message(ctx: &mut Context, lpMsg: Ptr<MSG>, wide: bool) -> u32 {
         // (The message's kind for the window procedure only: a TIMERPROC or the legacy
         // class procedure above and below never see it.)
         super::wnd::send_kind(wide, || {
-            super::send_message(ctx, hwnd, msg.message, msg.wParam, msg.lParam)
+            super::wnd::send_message_wide(ctx, hwnd, msg.message, msg.wParam, msg.lParam)
         })
     } else if let Some(wndproc) = wndclass {
         // (An unknown window goes to the registered class's procedure, as it did before: the
         // single-window path's window isn't in the table.) Its result is DispatchMessage's.
-        in_window_proc(|| {
-            ctx.call_guest(
-                wndproc,
-                &[msg.hwnd.to_raw(), msg.message, msg.wParam, msg.lParam],
-            )
-        })
+        match ctx.try_indirect32(wndproc) {
+            Some(f) => in_window_proc(|| {
+                super::wide::call_window(ctx, f, hwnd, msg.message, msg.wParam, msg.lParam)
+            }),
+            None => {
+                crate::guest::bad_pointer("window procedure", wndproc);
+                0
+            }
+        }
     } else if msg.message == WM::PAINT as u32 {
         // The host canvas with no procedure (a dialog's blank canvas before the program's
         // window): its paint is validated, as DefWindowProc's WM_PAINT would (BeginPaint,
@@ -1539,20 +1554,21 @@ pub fn TranslateMessage(ctx: &mut Context, lpMsg: Ptr<MSG>) -> bool {
     };
     // A VK_PACKET key's character is the KEYEVENTF_UNICODE input's (none for a keybd_event of
     // VK_PACKET); the message carries only VK_PACKET (Windows: tests/input.c 1206-1213, 1566-1570).
-    let ch = if msg.wParam == super::input::VK_PACKET as u32 {
+    let key = msg.wParam as u32;
+    let ch = if key == super::input::VK_PACKET as u32 {
         lock().input.packet_char()
     } else {
-        char_for_key(msg.wParam as u8).map(u16::from)
+        char_for_key(key as u8).map(u16::from)
     };
     let Some(ch) = ch else {
         return true;
     };
     // The character is posted (Microsoft's TranslateMessage page): after what was posted before,
     // and ahead of any keys pending, as posted messages are retrieved before input.
-    let char_msg = |(time, pt): (u32, POINT)| MSG {
+    let char_msg = |(time, pt): (u32, POINT)| WideMsg {
         hwnd: msg.hwnd,
         message,
-        wParam: ch as u32,
+        wParam: ch.into(),
         lParam: msg.lParam,
         // Posted now: its time and cursor position, as every posted message's (Wine:
         // get_message_defaults; tests/input.c:624 requires a nonzero time).
@@ -1664,7 +1680,7 @@ fn peek_message_w(
         let Some(msg) = msg else {
             return false;
         };
-        note_consumed(&msg);
+        note_consumed(&msg.low());
         let _ = super::layout::write_msg(ctx, lpMsg.addr, msg); // (valid: checked above)
         return true;
     }
@@ -1699,7 +1715,7 @@ fn peek_message_w(
         return false;
     };
     crate::idle::progress(crate::idle::Progress::Message);
-    note_consumed(&msg);
+    note_consumed(&msg.low());
     let _ = super::layout::write_msg(ctx, lpMsg.addr, msg); // (valid: checked above)
     true
 }
@@ -1760,20 +1776,20 @@ fn queue_due_timers(queue: &mut MessageQueue) {
 
 fn queue_due_timers_matching(queue: &mut MessageQueue, want_hwnd: impl Fn(u32) -> bool) -> bool {
     let timers = super::misc::due_timers_for(want_hwnd, |hwnd, id| {
-        queue
-            .messages
-            .iter()
-            .map(|q| q.msg)
-            .any(|m| m.message == WM::TIMER as u32 && m.hwnd.to_raw() == hwnd && m.wParam == id)
+        queue.messages.iter().map(|q| q.msg).any(|m| {
+            m.message == WM::TIMER as u32 && m.hwnd.to_raw() == hwnd && m.wParam as u32 == id
+        })
     });
     let any = !timers.is_empty();
     for (hwnd, id, proc_, time) in timers {
+        // A timer's id is the program's own UINT_PTR, -1 included (recorded: "settimer.minus1"
+        // in testdata/user32_64_values.w64.wine.txt). The timer table keeps 32 bits of it.
         queue.push(
-            MSG {
+            WideMsg {
                 hwnd: HWND::from_raw(hwnd),
                 message: WM::TIMER as u32,
-                wParam: id,
-                lParam: proc_,
+                wParam: id as i32 as i64 as u64,
+                lParam: proc_.into(),
                 time,
                 pt: POINT::default(),
             },
@@ -1960,7 +1976,7 @@ pub(super) static TEST_NAP_MS: std::sync::atomic::AtomicU32 = std::sync::atomic:
 /// GetMessage's message on the main thread: the next one, waiting for one if there's none.
 /// With SetTimer timers, the wait for input lasts until the next is due and makes its WM_TIMER
 /// (a GetMessage loop gets its timers as a PeekMessage one does); without, it waits for input.
-fn get_main_message() -> MSG {
+fn get_main_message() -> WideMsg {
     loop {
         // Each look counts for SMTO_ABORTIFHUNG (Wine: server/queue.c get_message sets the
         // queue's access_time on every call; review round 2, finding 4).
@@ -1970,7 +1986,7 @@ fn get_main_message() -> MSG {
         if crate::kernel32::xproc::sends_waiting() || super::sent::waiting(MAIN_THREAD_ID) {
             let mut m = <MSG as zerocopy::FromZeros>::new_zeroed();
             m.message = WM_FOREIGN_SENT;
-            return m;
+            return m.into();
         }
         let next = super::misc::next_timer_in();
         // Only with no other thread may the wait block in the host's event wait: it holds the
@@ -2071,7 +2087,7 @@ fn filter_window_ok(hwnd: HWND) -> bool {
 /// (State::next_message), waiting for one.
 /// None when the filter's window is gone (destroyed by a message sent meanwhile): Wine's server
 /// get_message checks it on each request (ERROR_INVALID_WINDOW_HANDLE; issue 1803).
-fn get_filtered_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> Option<MSG> {
+fn get_filtered_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> Option<WideMsg> {
     loop {
         if !filter_window_ok(hWnd) {
             return None;
@@ -2117,7 +2133,7 @@ fn peek_message(
     wMsgFilterMax: u32,
     remove: bool,
     qs: u32,
-) -> Option<MSG> {
+) -> Option<WideMsg> {
     pump_work(ctx);
     run_foreign_sends(ctx);
     // Messages other threads sent run first (sent.rs; Wine: peek_message's sent messages).
@@ -2234,12 +2250,23 @@ pub(crate) fn char_wparam_w_to_a_proc(message: u32, wp: WPARAM) -> WPARAM {
     }
 }
 
+/// A character message's wParam mapped by `map`, which sees its low half; any other message's
+/// value whole. A mapped value's upper half is zero (testdata/user32_64_values.w64.wine.txt,
+/// "convert").
+pub(crate) fn char_wide(message: u32, wp: u64, map: fn(u32, WPARAM) -> WPARAM) -> u64 {
+    if CHAR_MESSAGES.contains(&message) || message == WM_IME_CHAR {
+        map(message, wp as u32).into()
+    } else {
+        wp
+    }
+}
+
 /// GetMessageA/PeekMessageA: the message just stored at `at` with an ANSI character.
 fn msg_to_ansi(ctx: &mut Context, at: u32) {
     let Some(mut msg) = super::layout::read_msg(ctx, at) else {
         return;
     };
-    let wp = char_wparam_w_to_a(msg.message, msg.wParam);
+    let wp = char_wide(msg.message, msg.wParam, char_wparam_w_to_a);
     if wp != msg.wParam {
         msg.wParam = wp;
         let _ = super::layout::write_msg(ctx, at, msg); // (read just above)
@@ -2272,7 +2299,7 @@ pub fn GetMessageW(
             crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
             return -1;
         };
-        note_consumed(&msg);
+        note_consumed(&msg.low());
         let _ = super::layout::write_msg(ctx, lpMsg.addr, msg); // (valid: checked above)
         return (msg.message != WM::QUIT as u32) as i32;
     }
@@ -2310,7 +2337,7 @@ pub fn GetMessageW(
         if !super::activate::is_host_change(msg.message) {
             break msg;
         }
-        super::activate::host_change(ctx, &msg);
+        super::activate::host_change(ctx, &msg.low());
     };
     crate::idle::progress(crate::idle::Progress::Message);
     if msg.message == WM::QUIT as u32 {
@@ -2320,7 +2347,7 @@ pub fn GetMessageW(
         return 0;
     }
 
-    note_consumed(&msg);
+    note_consumed(&msg.low());
     let _ = super::layout::write_msg(ctx, lpMsg.addr, msg); // (valid: checked above)
 
     1 // no error, no WM_QUIT
@@ -2331,11 +2358,12 @@ pub(crate) const MAIN_THREAD_ID: u32 = 1;
 
 /// Messages posted to the program's other threads (PostThreadMessage and PostMessage to
 /// windows owned by non-main threads), which they read with GetMessage/PeekMessage.
-static THREAD_MESSAGES: std::sync::Mutex<Vec<(u32, MSG)>> = std::sync::Mutex::new(Vec::new());
+static THREAD_MESSAGES: std::sync::Mutex<Vec<(u32, WideMsg)>> = std::sync::Mutex::new(Vec::new());
 static THREAD_MESSAGE_POSTED: std::sync::Condvar = std::sync::Condvar::new();
 static THREAD_MSG_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-fn push_thread_message(owner: u32, msg: MSG) -> usize {
+fn push_thread_message(owner: u32, msg: impl Into<WideMsg>) -> usize {
+    let msg = msg.into();
     let (depth, napping) = {
         let mut queue = thread_messages();
         queue.push((owner, msg));
@@ -2354,7 +2382,7 @@ fn push_thread_message(owner: u32, msg: MSG) -> usize {
     depth
 }
 
-fn read_thread_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> Option<MSG> {
+fn read_thread_message(ctx: &mut Context, hWnd: HWND, min: u32, max: u32) -> Option<WideMsg> {
     let thread_id = ctx.thread_id;
     loop {
         if !filter_window_ok(hWnd) {
@@ -2454,7 +2482,7 @@ pub fn thread_exited(thread_id: u32) {
         .retain(|(id, _)| *id != thread_id);
 }
 
-fn thread_msg_matches(hWnd: HWND, min: u32, max: u32, msg: &MSG) -> bool {
+fn thread_msg_matches(hWnd: HWND, min: u32, max: u32, msg: &WideMsg) -> bool {
     let in_range = (min == 0 && max == 0) || (min..=max).contains(&msg.message);
     if !in_range {
         return false;
@@ -2475,7 +2503,7 @@ fn peek_thread_message_with_seq(
     min: u32,
     max: u32,
     remove: bool,
-) -> Result<MSG, u32> {
+) -> Result<WideMsg, u32> {
     let mut queue = thread_messages();
     let found = queue.iter().position(|(id, m)| {
         *id == thread_id && mask.takes_posted(m.message) && thread_msg_matches(hWnd, min, max, m)
@@ -2495,7 +2523,7 @@ fn peek_thread_message_with_seq(
     if mask.looks_at(QS_POSTED)
         && let Some(quit) = take_thread_quit(&queue, thread_id, remove)
     {
-        return Ok(quit);
+        return Ok(quit.into());
     }
     Err(THREAD_MSG_SEQ.load(std::sync::atomic::Ordering::Acquire))
 }
@@ -2529,7 +2557,7 @@ fn in_window_procedure() -> bool {
     WNDPROC_DEPTH.with(|d| d.get() != 0)
 }
 
-type ThreadMessages = std::sync::MutexGuard<'static, Vec<(u32, MSG)>>;
+type ThreadMessages = std::sync::MutexGuard<'static, Vec<(u32, WideMsg)>>;
 
 /// THREAD_MESSAGES, locked (a poisoned lock is taken as it is).
 fn thread_messages() -> ThreadMessages {
@@ -2561,7 +2589,6 @@ fn take_thread_quit(_posted: &ThreadMessages, thread_id: u32, remove: bool) -> O
 
 /// Wine: dlls/user32/message.c PostThreadMessageA -> NtUserPostThreadMessage (the message in
 /// the thread's queue; its WM_QUIT is PostQuitMessage's, take_thread_quit).
-#[win32_derive::dllexport(nolock)]
 pub fn PostThreadMessageA(
     ctx: &mut Context,
     idThread: u32,
@@ -2575,15 +2602,9 @@ pub fn PostThreadMessageA(
 }
 
 /// PostThreadMessage(W): the message as given.
-fn post_thread_message(
-    _ctx: &mut Context,
-    idThread: u32,
-    Msg: u32,
-    wParam: WPARAM,
-    lParam: LPARAM,
-) -> bool {
+pub(super) fn post_thread_message(idThread: u32, Msg: u32, wParam: u64, lParam: u64) -> bool {
     if idThread == MAIN_THREAD_ID {
-        post_message(HWND::null(), Msg, wParam, lParam);
+        post_message_wide(HWND::null(), Msg, wParam, lParam);
         return true;
     }
     // A thread that never started (on the web) never reads its queue: kept, the messages would
@@ -2607,7 +2628,7 @@ fn post_thread_message(
     }
     log::debug!("PostThreadMessage({idThread}, {Msg:#x}, {wParam:#x}, {lParam:#x})");
     let (time, pt) = message_stamp();
-    let msg = MSG {
+    let msg = WideMsg {
         hwnd: HWND::null(),
         message: Msg,
         wParam,
@@ -2645,16 +2666,15 @@ fn thread_stats(depth: usize) {
     );
 }
 
-// Wine: dlls/win32u/message.c NtUserPostThreadMessage (PostThreadMessageW: no mapping)
-#[win32_derive::dllexport(nolock)]
+/// PostThreadMessageW for code inside winapi; a program's call enters in wide.rs.
 pub fn PostThreadMessageW(
-    ctx: &mut Context,
+    _ctx: &mut Context,
     idThread: u32,
     Msg: u32,
     wParam: WPARAM,
     lParam: LPARAM,
 ) -> bool {
-    post_thread_message(ctx, idThread, Msg, wParam, lParam)
+    post_thread_message(idThread, Msg, wParam.into(), lParam.into())
 }
 
 /// One accelerator of a table (CreateAcceleratorTableA/W handle first, else RT_ACCELERATOR's
@@ -2724,7 +2744,7 @@ fn translate_accelerator(
                 .and_then(|c| c.try_into().ok())
                 .map_or(0, u32::from_le_bytes)
         };
-        (d(4), d(8), d(12))
+        (d(4), u64::from(d(8)), u64::from(d(12)))
     };
     const WM_KEYDOWN: u32 = 0x100;
     const WM_CHAR: u32 = 0x102;
@@ -2736,7 +2756,7 @@ fn translate_accelerator(
     let is_char = matches!(message, WM_CHAR | WM_SYSCHAR);
     if is_char && ansi {
         let ch = crate::kernel32::cp1252_to_unicode(wparam as u8);
-        wparam = u32::from(ch) | (wparam & 0xffff_0000);
+        wparam = u64::from(ch) | (wparam & !0xffff);
     }
     let down = |ctx: &mut Context, vk: u32| super::GetKeyState(ctx, vk) as u16 & 0x8000 != 0;
     let mut mask = 0;
@@ -2750,7 +2770,8 @@ fn translate_accelerator(
         mask |= FSHIFT;
     }
     for (virt, key, cmd) in accelerators(ctx, table) {
-        if wparam != u32::from(key) {
+        // The whole value is the key ("accel.f5_high" in testdata/user32_64_values.w64.wine.txt).
+        if wparam != u64::from(key) {
             continue;
         }
         let found = if is_char {
@@ -2840,17 +2861,17 @@ pub fn PostQuitMessage(ctx: &mut Context, nExitCode: i32) {
 /// handle that isn't a window is FALSE with ERROR_INVALID_WINDOW_HANDLE (get_window_thread).
 /// The desktop window takes messages too (it belongs to another thread there; nobody reads
 /// them here).
-fn post_window_message(ctx: &mut Context, hWnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> bool {
+pub(super) fn post_window_message(ctx: &mut Context, hWnd: HWND, msg: u32, w: u64, l: u64) -> bool {
     let hwnd = hWnd.to_raw();
     if hwnd == 0 {
         // The W post: PostMessageA has already mapped a character (no second mapping).
-        return post_thread_message(ctx, ctx.thread_id, msg, w, l);
+        return post_thread_message(ctx.thread_id, msg, w, l);
     }
     if is_broadcast(hwnd) {
         if broadcastable(msg) {
             let legacy = super::wnd::legacy_host_window();
             for h in legacy.into_iter().chain(super::wnd::broadcast_windows()) {
-                post_message(HWND::from_raw(h), msg, w, l);
+                post_message_wide(HWND::from_raw(h), msg, w, l);
             }
         }
         return true;
@@ -2860,17 +2881,29 @@ fn post_window_message(ctx: &mut Context, hWnd: HWND, msg: u32, w: WPARAM, l: LP
     }
     if !super::wnd::is_window(hwnd) {
         // Another process's window (issue 1463): queued there.
-        if crate::kernel32::xproc::post_foreign(hwnd, msg, w, l) {
+        let (low_w, low_l) = foreign_values(w, l);
+        if crate::kernel32::xproc::post_foreign(hwnd, msg, low_w, low_l) {
             return true;
         }
         crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
         return false;
     }
-    if !try_post_message(hWnd, msg, w, l) {
+    if !try_post_message_wide(hWnd, msg, w, l) {
         crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
         return false;
     }
     true
+}
+
+/// A message's values as another process gets them: its queue holds 32 bits of each.
+pub(super) fn foreign_values(w: u64, l: u64) -> (u32, u32) {
+    if w > u64::from(u32::MAX) || l > u64::from(u32::MAX) {
+        crate::faked::faked!(
+            "user32",
+            "a message to another process's window: wParam and lParam are the low 32 bits"
+        );
+    }
+    (w as u32, l as u32)
 }
 
 /// HWND_BROADCAST or HWND_TOPMOST, which name the same windows to a post or a send (Wine's
@@ -2932,7 +2965,7 @@ pub(crate) fn run_sends_while_waiting(ctx: &mut Context, flags: u32) {
 /// SendNotifyMessage to one window (or the desktop) of this process: this thread's gets the
 /// message at once; another thread's is queued for its thread, nothing waits (sent.rs, issue
 /// 2213); a window whose thread has ended: FALSE.
-fn notify_one(ctx: &mut Context, hwnd: u32, msg: u32, w: WPARAM, l: LPARAM, wide: bool) -> bool {
+fn notify_one(ctx: &mut Context, hwnd: u32, msg: u32, w: u64, l: u64, wide: bool) -> bool {
     if let Some(owner) = super::wnd::with_window(HWND::from_raw(hwnd), |wi| wi.tid) {
         match super::sent::route(ctx, owner) {
             super::sent::Route::Queue => {
@@ -2944,7 +2977,7 @@ fn notify_one(ctx: &mut Context, hwnd: u32, msg: u32, w: WPARAM, l: LPARAM, wide
             super::sent::Route::Direct => {}
         }
     }
-    super::wnd::send_kind(wide, || super::send_message(ctx, hwnd, msg, w, l));
+    super::wnd::send_kind(wide, || super::wnd::send_message_wide(ctx, hwnd, msg, w, l));
     true
 }
 
@@ -2956,12 +2989,12 @@ fn notify_one(ctx: &mut Context, hwnd: u32, msg: u32, w: WPARAM, l: LPARAM, wide
 // fails ERROR_MESSAGE_SYNC_ONLY; then process_message (MSG_NOTIFY): HWND_BROADCAST
 // broadcast_message, this thread's window the window procedure at once, another thread's
 // send_inter_thread_message with no reply wait.
-fn send_notify_message(
+pub(super) fn send_notify_message(
     ctx: &mut Context,
     hWnd: HWND,
     msg: u32,
-    w: WPARAM,
-    l: LPARAM,
+    w: u64,
+    l: u64,
     wide: bool,
 ) -> bool {
     if msg < 0x400 && l != 0 {
@@ -2987,6 +3020,7 @@ fn send_notify_message(
         return notify_one(ctx, hwnd, msg, w, l, wide);
     }
     // Another process's window (issue 1463): queued there.
+    let (w, l) = foreign_values(w, l);
     if crate::kernel32::xproc::notify_foreign(hwnd, msg, w, l) {
         return true;
     }
@@ -2994,8 +3028,8 @@ fn send_notify_message(
     false
 }
 
-// Wine: dlls/user32/message.c SendNotifyMessageW -> NtUserMessageCall(NtUserSendNotifyMessage)
-#[win32_derive::dllexport(nolock)]
+// The program's calls of these enter in wide.rs; what follows is for code inside winapi.
+
 pub fn SendNotifyMessageW(
     ctx: &mut Context,
     hWnd: HWND,
@@ -3003,12 +3037,10 @@ pub fn SendNotifyMessageW(
     wParam: WPARAM,
     lParam: LPARAM,
 ) -> bool {
-    send_notify_message(ctx, hWnd, Msg, wParam, lParam, true)
+    send_notify_message(ctx, hWnd, Msg, wParam.into(), lParam.into(), true)
 }
 
-// Wine: dlls/user32/message.c SendNotifyMessageA (map_wparam_AtoW for a window of another
-// thread, then NtUserSendNotifyMessage)
-#[win32_derive::dllexport(nolock)]
+#[allow(dead_code)]
 pub fn SendNotifyMessageA(
     ctx: &mut Context,
     hWnd: HWND,
@@ -3016,16 +3048,20 @@ pub fn SendNotifyMessageA(
     wParam: WPARAM,
     lParam: LPARAM,
 ) -> bool {
-    let wParam = if super::wnd::is_window(hWnd.to_raw()) {
-        wParam
-    } else {
-        char_wparam_a_to_w(Msg, wParam)
-    };
-    send_notify_message(ctx, hWnd, Msg, wParam, lParam, false)
+    let wParam = notify_a_wparam(hWnd, Msg, wParam.into());
+    send_notify_message(ctx, hWnd, Msg, wParam, lParam.into(), false)
 }
 
-// Wine: dlls/win32u/message.c NtUserPostMessage (post_window_message)
-#[win32_derive::dllexport(nolock)]
+/// SendNotifyMessageA's wParam: a character goes to Unicode unless the window is this process's
+/// (its procedure gets it as sent).
+pub(super) fn notify_a_wparam(hwnd: HWND, msg: u32, w: u64) -> u64 {
+    if super::wnd::is_window(hwnd.to_raw()) {
+        w
+    } else {
+        char_wide(msg, w, char_wparam_a_to_w)
+    }
+}
+
 pub fn PostMessageW(
     ctx: &mut Context,
     hWnd: HWND,
@@ -3033,12 +3069,9 @@ pub fn PostMessageW(
     wParam: WPARAM,
     lParam: LPARAM,
 ) -> bool {
-    post_window_message(ctx, hWnd, Msg, wParam, lParam)
+    post_window_message(ctx, hWnd, Msg, wParam.into(), lParam.into())
 }
 
-// Wine: dlls/user32/message.c PostMessageA (map_wparam_AtoW: a character message is queued
-// in Unicode), dlls/win32u/message.c NtUserPostMessage (post_window_message)
-#[win32_derive::dllexport(nolock)]
 pub fn PostMessageA(
     ctx: &mut Context,
     hWnd: HWND,
@@ -3047,11 +3080,9 @@ pub fn PostMessageA(
     lParam: LPARAM,
 ) -> bool {
     let wParam = char_wparam_a_to_w(Msg, wParam);
-    post_window_message(ctx, hWnd, Msg, wParam, lParam)
+    post_window_message(ctx, hWnd, Msg, wParam.into(), lParam.into())
 }
 
-// Wine: dlls/user32/message.c SendMessageW (a W message to the window procedure)
-#[win32_derive::dllexport(nolock)]
 pub fn SendMessageW(
     ctx: &mut Context,
     hWnd: HWND,
@@ -3064,8 +3095,6 @@ pub fn SendMessageW(
     })
 }
 
-/// Wine: dlls/user32/message.c SendMessageA (the message to the window procedure, its result).
-#[win32_derive::dllexport(nolock)]
 pub fn SendMessageA(
     ctx: &mut Context,
     hWnd: HWND,
@@ -3073,20 +3102,24 @@ pub fn SendMessageA(
     wParam: WPARAM,
     lParam: LPARAM,
 ) -> u32 {
-    // EM_REPLACESEL into an edit control: text a program shows in its own log window (id Tech 4's
-    // console), to the log.
-    // (Only a readable string is logged: issue 1022. The message goes on either way.)
-    if let Some(text) = ((Msg == 0xc2 || Msg == 0x0c) && lParam != 0)
-        .then(|| super::guestmem::str_a(&ctx.memory, lParam as u32))
+    log_edit_text(ctx, Msg, lParam.into());
+    super::wnd::send_kind(false, || {
+        super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
+    })
+}
+
+/// EM_REPLACESEL (or WM_SETTEXT) into a control: text a program shows in its own log window (id
+/// Tech 4's console), to the log. Only a readable string is logged (issue 1022).
+pub(super) fn log_edit_text(ctx: &Context, msg: u32, l: u64) {
+    if let Some(text) = ((msg == 0xc2 || msg == 0x0c) && l != 0)
+        .then(|| u32::try_from(l).ok())
         .flatten()
+        .and_then(|at| super::guestmem::str_a(&ctx.memory, at))
     {
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             log::info!("edit: {}", line.trim_end());
         }
     }
-    super::wnd::send_kind(false, || {
-        super::send_message(ctx, hWnd.to_raw(), Msg, wParam, lParam)
-    })
 }
 
 #[cfg(test)]

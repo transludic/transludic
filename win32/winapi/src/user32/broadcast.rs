@@ -42,13 +42,13 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 /// and a BROADCAST_QUERY_DENY answer stops the broadcast and fails it, BSF_POSTMESSAGE posts,
 /// otherwise SendNotifyMessage (a call, the window being this thread's);
 /// BSF_IGNORECURRENTTASK skips this process's windows (all of them here). TRUE otherwise.
-fn broadcast(
+pub(super) fn broadcast(
     ctx: &mut Context,
     flags: u32,
     recipients: u32,
     msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
+    wp: u64,
+    lp: u64,
     wide: bool,
 ) -> i32 {
     if flags & !ALL_FLAGS != 0 {
@@ -84,28 +84,33 @@ fn broadcast(
     let wp = if wide {
         wp
     } else {
-        super::message::char_wparam_a_to_w(msg, wp)
+        super::message::char_wide(msg, wp, super::message::char_wparam_a_to_w)
     };
     for hwnd in super::extra::top_level_windows() {
         if !super::wnd::is_window(hwnd) {
             continue;
         }
         if flags & BSF_QUERY != 0 {
-            let r = super::wnd::send_kind(true, || super::send_message(ctx, hwnd, msg, wp, lp));
-            if r == BROADCAST_QUERY_DENY {
+            let r = super::wnd::send_kind(true, || {
+                super::wnd::send_message_wide(ctx, hwnd, msg, wp, lp)
+            });
+            if r as u32 == BROADCAST_QUERY_DENY {
                 return 0;
             }
         } else if flags & BSF_POSTMESSAGE != 0 {
-            super::post_message(HWND::from_raw(hwnd), msg, wp, lp);
+            super::message::post_message_wide(HWND::from_raw(hwnd), msg, wp, lp);
         } else {
-            super::wnd::send_kind(true, || super::send_message(ctx, hwnd, msg, wp, lp));
+            super::wnd::send_kind(true, || {
+                super::wnd::send_message_wide(ctx, hwnd, msg, wp, lp)
+            });
         }
     }
     1
 }
 
-// Wine: dlls/user32/message.c BroadcastSystemMessageA (BroadcastSystemMessageExA, no info)
-#[win32_derive::dllexport(nolock)]
+// The program's calls of these enter in wide.rs; what follows is for code inside winapi.
+
+#[allow(dead_code)]
 pub fn BroadcastSystemMessageA(
     ctx: &mut Context,
     flags: u32,
@@ -114,11 +119,18 @@ pub fn BroadcastSystemMessageA(
     wParam: WPARAM,
     lParam: LPARAM,
 ) -> i32 {
-    broadcast(ctx, flags, lpdwRecipients, uiMessage, wParam, lParam, false)
+    broadcast(
+        ctx,
+        flags,
+        lpdwRecipients,
+        uiMessage,
+        wParam.into(),
+        lParam.into(),
+        false,
+    )
 }
 
-// Wine: dlls/user32/message.c BroadcastSystemMessageW (BroadcastSystemMessageExW, no info)
-#[win32_derive::dllexport(nolock)]
+#[allow(dead_code)]
 pub fn BroadcastSystemMessageW(
     ctx: &mut Context,
     flags: u32,
@@ -127,12 +139,18 @@ pub fn BroadcastSystemMessageW(
     wParam: WPARAM,
     lParam: LPARAM,
 ) -> i32 {
-    broadcast(ctx, flags, lpdwRecipients, uiMessage, wParam, lParam, true)
+    broadcast(
+        ctx,
+        flags,
+        lpdwRecipients,
+        uiMessage,
+        wParam.into(),
+        lParam.into(),
+        true,
+    )
 }
 
-/// The BSMINFO isn't filled (Wine: a FIXME for BSF_QUERY with one; it's left as given).
-// Wine: dlls/user32/message.c BroadcastSystemMessageExA
-#[win32_derive::dllexport(nolock)]
+#[allow(dead_code)]
 pub fn BroadcastSystemMessageExA(
     ctx: &mut Context,
     flags: u32,
@@ -143,11 +161,18 @@ pub fn BroadcastSystemMessageExA(
     pbsmInfo: u32,
 ) -> i32 {
     info_not_filled(flags, pbsmInfo);
-    broadcast(ctx, flags, lpdwRecipients, uiMessage, wParam, lParam, false)
+    broadcast(
+        ctx,
+        flags,
+        lpdwRecipients,
+        uiMessage,
+        wParam.into(),
+        lParam.into(),
+        false,
+    )
 }
 
-// Wine: dlls/user32/message.c BroadcastSystemMessageExW
-#[win32_derive::dllexport(nolock)]
+#[allow(dead_code)]
 pub fn BroadcastSystemMessageExW(
     ctx: &mut Context,
     flags: u32,
@@ -158,10 +183,18 @@ pub fn BroadcastSystemMessageExW(
     pbsmInfo: u32,
 ) -> i32 {
     info_not_filled(flags, pbsmInfo);
-    broadcast(ctx, flags, lpdwRecipients, uiMessage, wParam, lParam, true)
+    broadcast(
+        ctx,
+        flags,
+        lpdwRecipients,
+        uiMessage,
+        wParam.into(),
+        lParam.into(),
+        true,
+    )
 }
 
-fn info_not_filled(flags: u32, info: u32) {
+pub(super) fn info_not_filled(flags: u32, info: u32) {
     if info != 0 && flags & BSF_QUERY != 0 {
         crate::faked::faked!(
             kind: "flag",

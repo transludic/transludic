@@ -1200,8 +1200,7 @@ pub(super) fn def_window_proc_a_inner(
     def_window_proc_w_inner(ctx, hWnd, msg, wParam, lParam)
 }
 
-// Wine: dlls/user32/defwnd.c DefWindowProcA
-#[win32_derive::dllexport]
+/// DefWindowProcA for code inside winapi; a program's call enters in wide.rs.
 pub fn DefWindowProcA(
     ctx: &mut Context,
     hWnd: HWND,
@@ -1424,8 +1423,7 @@ fn handle_control_color(ctx: &mut Context, hdc_raw: u32, ctl_type: u32) -> u32 {
     super::GetSysColorBrush(ctx, bg_index)
 }
 
-// Wine: dlls/user32/defwnd.c DefWindowProcW
-#[win32_derive::dllexport(nolock)]
+/// DefWindowProcW for code inside winapi; a program's call enters in wide.rs.
 pub fn DefWindowProcW(
     _ctx: &mut Context,
     _hWnd: HWND,

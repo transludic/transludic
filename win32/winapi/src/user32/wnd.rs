@@ -476,15 +476,28 @@ pub(crate) fn call_subclassed_wndproc(
     w: u32,
     l: u32,
 ) -> u32 {
-    call_wndproc_unrecorded(ctx, wndproc, hwnd, msg, w, l)
+    call_wndproc_unrecorded(ctx, wndproc, hwnd, msg, w.into(), l.into()) as u32
 }
 
 /// Call a window procedure (guest code or a builtin such as DefWindowProc), returning its
 /// result. 0 is DefWindowProc: a system class registered for a program that imports neither
 /// DefWindowProcA nor W has no guest address for it.
 pub fn call_wndproc(ctx: &mut Context, wndproc: u32, hwnd: u32, msg: u32, w: u32, l: u32) -> u32 {
+    call_wndproc_wide(ctx, wndproc, hwnd, msg, w.into(), l.into()) as u32
+}
+
+/// call_wndproc with a 64-bit program's whole values and result.
+pub(crate) fn call_wndproc_wide(
+    ctx: &mut Context,
+    wndproc: u32,
+    hwnd: u32,
+    msg: u32,
+    w: u64,
+    l: u64,
+) -> u64 {
     if wndproc != 0 {
-        note_message(hwnd, msg, w, l);
+        // (The exit report keeps the low halves.)
+        note_message(hwnd, msg, w as u32, l as u32);
     }
     call_wndproc_unrecorded(ctx, wndproc, hwnd, msg, w, l)
 }
@@ -494,22 +507,20 @@ fn call_wndproc_unrecorded(
     wndproc: u32,
     hwnd: u32,
     msg: u32,
-    w: u32,
-    l: u32,
-) -> u32 {
+    w: u64,
+    l: u64,
+) -> u64 {
     // (The kind of the message that brought us here, if SendMessageA/W or DispatchMessageA/W
     // said: taken, so a send this procedure makes doesn't inherit it.)
     let kind = MSG_KIND.with(|k| k.take());
-    if let Some(r) = super::controls::dispatch(ctx, wndproc, hwnd, msg, w, l, kind) {
-        return r;
+    // (The builtin controls' procedures, some of them hidden code, take and return 32 bits.)
+    if let Some(r) = super::controls::dispatch(ctx, wndproc, hwnd, msg, w as u32, l as u32, kind) {
+        return super::wide::builtin_result(r);
     }
     if wndproc == 0 {
         // (DefWindowProc of the message's kind; W from inside winapi, as before.)
-        return if kind == Some(false) {
-            super::DefWindowProcA(ctx, HWND::from_raw(hwnd), msg.try_into(), w, l)
-        } else {
-            super::DefWindowProcW(ctx, HWND::from_raw(hwnd), msg.try_into(), w, l)
-        };
+        let wide = kind != Some(false);
+        return super::wide::def_window_proc(ctx, HWND::from_raw(hwnd), msg.try_into(), w, l, wide);
     }
     // The builtin DefDlgProc at any address (reserved, or the program's import) as a
     // window's procedure: run as the message's kind, A or W (Wine: init_window_call_params /
@@ -519,9 +530,10 @@ fn call_wndproc_unrecorded(
     if super::dialog::builtin_dlg_proc(ctx, wndproc).is_some() {
         let wide = kind
             .unwrap_or_else(|| with_window(HWND::from_raw(hwnd), |w| w.unicode).unwrap_or(false));
-        return super::message::in_window_proc(|| {
-            super::dialog::def_dlg_proc(ctx, hwnd, msg, w, l, wide)
-        });
+        // (The dialog procedure takes 32 bits.)
+        return super::wide::builtin_result(super::message::in_window_proc(|| {
+            super::dialog::def_dlg_proc(ctx, hwnd, msg, w as u32, l as u32, wide)
+        }));
     }
     // The builtin DefWindowProcA/W at the program's import address as a window's procedure (a
     // predefined class's, ensure_system_class): likewise run as the message's kind, else as
@@ -533,11 +545,8 @@ fn call_wndproc_unrecorded(
     if def_w || ctx.try_proc_addr(super::DefWindowProcA_stdcall) == Some(wndproc) {
         let h = HWND::from_raw(hwnd);
         return super::message::in_window_proc(|| {
-            if kind.unwrap_or(def_w) {
-                super::DefWindowProcW(ctx, h, msg.try_into(), w, l)
-            } else {
-                super::DefWindowProcA(ctx, h, msg.try_into(), w, l)
-            }
+            let wide = kind.unwrap_or(def_w);
+            super::wide::def_window_proc(ctx, h, msg.try_into(), w, l, wide)
         });
     }
     // (A procedure address that isn't code, set by the program: Windows faults calling it;
@@ -558,17 +567,26 @@ fn call_wndproc_unrecorded(
     })
     .flatten();
     let w = match (kind, proc_unicode) {
-        (Some(true), Some(false)) => super::message::char_wparam_w_to_a_proc(msg, w),
-        (Some(false), Some(true)) => super::message::char_wparam_a_to_w(msg, w),
+        (Some(true), Some(false)) => {
+            super::message::char_wide(msg, w, super::message::char_wparam_w_to_a_proc)
+        }
+        (Some(false), Some(true)) => {
+            super::message::char_wide(msg, w, super::message::char_wparam_a_to_w)
+        }
         _ => w,
     };
-    super::message::in_window_proc(|| ctx.call_guest(f, &[hwnd, msg, w, l]))
+    super::message::in_window_proc(|| super::wide::call_window(ctx, f, hwnd, msg, w, l))
 }
 
 /// SendMessage: run the window's procedure on this message now (this thread's window), or
 /// have its thread run it and wait for the result (sent.rs, issue 2213). 0 when it failed.
 pub fn send_message(ctx: &mut Context, hwnd: u32, msg: u32, w: u32, l: u32) -> u32 {
-    send_message_timeout(ctx, hwnd, msg, w, l, 0, None).unwrap_or(0)
+    send_message_wide(ctx, hwnd, msg, w.into(), l.into()) as u32
+}
+
+/// send_message with a 64-bit program's whole values and result.
+pub(crate) fn send_message_wide(ctx: &mut Context, hwnd: u32, msg: u32, w: u64, l: u64) -> u64 {
+    send_message_timeout_wide(ctx, hwnd, msg, w, l, 0, None).unwrap_or(0)
 }
 
 /// SendMessageTimeout: `send_message` with SMTO_* `flags` and a timeout (ms, None: none) for a
@@ -584,7 +602,21 @@ pub(crate) fn send_message_timeout(
     flags: u32,
     timeout: Option<u32>,
 ) -> Option<u32> {
-    crate::trace::note_message(msg, w);
+    let (w, l) = (w.into(), l.into());
+    send_message_timeout_wide(ctx, hwnd, msg, w, l, flags, timeout).map(|r| r as u32)
+}
+
+/// send_message_timeout with a 64-bit program's whole values and result.
+pub(crate) fn send_message_timeout_wide(
+    ctx: &mut Context,
+    hwnd: u32,
+    msg: u32,
+    w: u64,
+    l: u64,
+    flags: u32,
+    timeout: Option<u32>,
+) -> Option<u64> {
+    crate::trace::note_message(msg, w as u32);
     let target = lock()
         .windows
         .windows
@@ -592,7 +624,7 @@ pub(crate) fn send_message_timeout(
         .map(|w| (w.wndproc, w.tid));
     match target {
         Some((p, tid)) => match super::sent::route(ctx, tid) {
-            super::sent::Route::Direct => Some(call_wndproc(ctx, p, hwnd, msg, w, l)),
+            super::sent::Route::Direct => Some(call_wndproc_wide(ctx, p, hwnd, msg, w, l)),
             super::sent::Route::Queue => {
                 let wide = take_msg_kind();
                 super::sent::send(ctx, tid, hwnd, msg, w, l, wide, flags, timeout)
@@ -603,8 +635,9 @@ pub(crate) fn send_message_timeout(
             // Another process's window (issue 1463): run there, its result (the messages
             // other processes and this one's other threads send to this one run meanwhile).
             let mut run = || super::message::run_sends_while_waiting(ctx, flags);
+            let (w, l) = super::message::foreign_values(w, l);
             if let Some(r) = crate::kernel32::xproc::send_foreign(hwnd, msg, w, l, &mut run) {
-                return Some(r);
+                return Some(super::wide::builtin_result(r));
             }
             log::warn!("SendMessage({hwnd:#x}, {msg:#x}): no such window");
             Some(0)
@@ -2278,7 +2311,7 @@ pub fn SetWindowLongPtrW(ctx: &mut Context, hWnd: HWND, nIndex: i32, dwNewLong: 
     long_ptr_out(ctx, nIndex == GWL_WNDPROC, old, true)
 }
 
-#[win32_derive::dllexport(nolock)]
+/// CallWindowProcW for code inside winapi; a program's call enters in wide.rs.
 pub fn CallWindowProcW(
     ctx: &mut Context,
     lpPrevWndFunc: u32,
@@ -2287,23 +2320,12 @@ pub fn CallWindowProcW(
     wParam: u32,
     lParam: u32,
 ) -> u32 {
-    // Wine: dlls/user32/winproc.c CallWindowProcW (win32u message.c init_win_proc_params: a
-    // NULL procedure is 0, not called).
-    if lpPrevWndFunc == 0 {
-        return 0;
-    }
-    // DefDlgProcA or W at any address, through CallWindowProcW: that address's own kind
-    // runs, whatever the window's (Wine: get_winproc_params finds no winproc for a raw
-    // address and converts nothing; call_wndproc would pick the window's kind instead).
-    if let Some(wide) = super::dialog::builtin_dlg_proc(ctx, lpPrevWndFunc) {
-        return super::message::in_window_proc(|| {
-            super::dialog::def_dlg_proc(ctx, hWnd.to_raw(), Msg, wParam, lParam, wide)
-        });
-    }
-    call_wndproc(ctx, lpPrevWndFunc, hWnd.to_raw(), Msg, wParam, lParam)
+    let (w, l) = (wParam.into(), lParam.into());
+    call_window_proc(ctx, lpPrevWndFunc.into(), hWnd, Msg, w, l) as u32
 }
 
-#[win32_derive::dllexport(nolock)]
+/// CallWindowProcA for code inside winapi; a program's call enters in wide.rs.
+#[allow(dead_code)]
 pub fn CallWindowProcA(
     ctx: &mut Context,
     lpPrevWndFunc: u32,
@@ -2312,20 +2334,39 @@ pub fn CallWindowProcA(
     wParam: u32,
     lParam: u32,
 ) -> u32 {
-    // Wine: dlls/user32/winproc.c CallWindowProcA (win32u message.c init_win_proc_params: a
-    // NULL procedure is 0, not called).
-    if lpPrevWndFunc == 0 {
+    let (w, l) = (wParam.into(), lParam.into());
+    call_window_proc(ctx, lpPrevWndFunc.into(), hWnd, Msg, w, l) as u32
+}
+
+/// CallWindowProcA and W: a NULL procedure is 0, not called; so is an address above 4 GB, which
+/// no procedure of ours has.
+// Wine: dlls/user32/winproc.c CallWindowProcA, CallWindowProcW (win32u message.c
+// init_win_proc_params: a NULL procedure is 0)
+pub(super) fn call_window_proc(
+    ctx: &mut Context,
+    proc_: u64,
+    hwnd: HWND,
+    msg: u32,
+    w: u64,
+    l: u64,
+) -> u64 {
+    let Ok(at) = u32::try_from(proc_) else {
+        log::warn!("CallWindowProc: no procedure at {proc_:#x}");
+        return 0;
+    };
+    if at == 0 {
         return 0;
     }
-    // DefDlgProcA or W at any address, through CallWindowProcA: that address's own kind
-    // runs, whatever the window's (Wine: get_winproc_params finds no winproc for a raw
-    // address and converts nothing; call_wndproc would pick the window's kind instead).
-    if let Some(wide) = super::dialog::builtin_dlg_proc(ctx, lpPrevWndFunc) {
-        return super::message::in_window_proc(|| {
-            super::dialog::def_dlg_proc(ctx, hWnd.to_raw(), Msg, wParam, lParam, wide)
-        });
+    // DefDlgProcA or W at any address: that address's own kind runs, whatever the window's
+    // (Wine: get_winproc_params finds no winproc for a raw address and converts nothing;
+    // call_wndproc would pick the window's kind instead).
+    if let Some(wide) = super::dialog::builtin_dlg_proc(ctx, at) {
+        // (The dialog procedure takes 32 bits.)
+        return super::wide::builtin_result(super::message::in_window_proc(|| {
+            super::dialog::def_dlg_proc(ctx, hwnd.to_raw(), msg, w as u32, l as u32, wide)
+        }));
     }
-    call_wndproc(ctx, lpPrevWndFunc, hWnd.to_raw(), Msg, wParam, lParam)
+    call_wndproc_wide(ctx, at, hwnd.to_raw(), msg, w, l)
 }
 
 #[win32_derive::dllexport(nolock)]
@@ -3194,12 +3235,12 @@ pub fn IsIconic(_ctx: &mut Context, hWnd: HWND) -> bool {
 /// SMTO_BLOCK, SMTO_ABORTIFHUNG are honoured; SMTO_NOTIMEOUTIFNOTHUNG and
 /// SMTO_ERRORONEXIT are ignored, as Wine does.
 #[allow(clippy::too_many_arguments)]
-fn send_message_timeout_kind(
+pub(super) fn send_message_timeout_kind(
     ctx: &mut Context,
     hWnd: HWND,
     msg: u32,
-    w: u32,
-    l: u32,
+    w: u64,
+    l: u64,
     flags: u32,
     timeout: u32,
     result: u32,
@@ -3218,34 +3259,42 @@ fn send_message_timeout_kind(
                 // (One sent to before may have destroyed it.)
                 if is_window(h) {
                     send_kind(wide, || {
-                        send_message_timeout(ctx, h, msg, w, l, flags, timeout)
+                        send_message_timeout_wide(ctx, h, msg, w, l, flags, timeout)
                     });
                 }
             }
         }
         if result != 0 {
-            crate::guest::write_bytes(&mut ctx.memory, result, &1u32.to_le_bytes());
+            crate::guest::write_ptr(ctx, result, 1);
         }
         return 1;
     }
     if !lock().windows.windows.contains_key(&hWnd.to_raw()) {
+        // 0 is stored at lpdwResult (recorded: testdata/user32_64_values*.wine.txt,
+        // "timeout.destroyed").
+        if result != 0 {
+            crate::guest::write_ptr(ctx, result, 0);
+        }
         crate::kernel32::set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
         return 0;
     }
     let r = send_kind(wide, || {
-        send_message_timeout(ctx, hWnd.to_raw(), msg, w, l, flags, timeout)
+        send_message_timeout_wide(ctx, hWnd.to_raw(), msg, w, l, flags, timeout)
     });
     let Some(r) = r else {
         return 0;
     };
+    // (lpdwResult is a DWORD_PTR: the program's pointer size.)
     if result != 0 {
-        ctx.memory.write::<u32>(result, r);
+        crate::guest::write_ptr(ctx, result, r);
     }
     1
 }
 
-// Wine: dlls/user32/message.c SendMessageTimeoutW
-#[win32_derive::dllexport(nolock)]
+// The program's calls of SendMessageTimeout enter in wide.rs; what follows is for code inside
+// winapi.
+
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn SendMessageTimeoutW(
     ctx: &mut Context,
     hWnd: HWND,
@@ -3256,14 +3305,11 @@ pub fn SendMessageTimeoutW(
     uTimeout: u32,
     lpdwResult: u32,
 ) -> u32 {
-    send_message_timeout_kind(
-        ctx, hWnd, Msg, wParam, lParam, fuFlags, uTimeout, lpdwResult, true,
-    )
+    let (w, l) = (wParam.into(), lParam.into());
+    send_message_timeout_kind(ctx, hWnd, Msg, w, l, fuFlags, uTimeout, lpdwResult, true)
 }
 
-// Wine: dlls/user32/message.c SendMessageTimeoutA (the A message: its kind goes to the
-// procedure, as SendMessageA's does)
-#[win32_derive::dllexport(nolock)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn SendMessageTimeoutA(
     ctx: &mut Context,
     hWnd: HWND,
@@ -3274,9 +3320,8 @@ pub fn SendMessageTimeoutA(
     uTimeout: u32,
     lpdwResult: u32,
 ) -> u32 {
-    send_message_timeout_kind(
-        ctx, hWnd, Msg, wParam, lParam, fuFlags, uTimeout, lpdwResult, false,
-    )
+    let (w, l) = (wParam.into(), lParam.into());
+    send_message_timeout_kind(ctx, hWnd, Msg, w, l, fuFlags, uTimeout, lpdwResult, false)
 }
 
 /// FindWindow(Ex): the program's own windows under `parent` (0: the top-level ones) after

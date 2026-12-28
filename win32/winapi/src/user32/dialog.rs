@@ -1534,7 +1534,7 @@ fn is_dialog_message(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>, wide
     const VK_ESCAPE: u32 = 0x1b;
     const VK_EXECUTE: u32 = 0x2b;
     // (The whole MSG must be readable, as DispatchMessage reads it.)
-    let Some(msg) = super::layout::read_msg(ctx, lpMsg.addr) else {
+    let Some(msg) = super::layout::read_msg(ctx, lpMsg.addr).map(|m| m.low()) else {
         crate::guest::bad_pointer(
             if wide {
                 "IsDialogMessageW"
@@ -1562,7 +1562,7 @@ fn is_dialog_message(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>, wide
         // (send_to_window: the legacy host window's procedure too).
         let code = super::wnd::send_to_window(ctx, hwnd, WM_GETDLGCODE, wparam, lpMsg.addr);
         // (Wine reads msg->wParam again after the send: the procedure may have changed it.)
-        let wparam = super::layout::read_msg(ctx, lpMsg.addr).map_or(wparam, |m| m.wParam);
+        let wparam = super::layout::read_msg(ctx, lpMsg.addr).map_or(wparam, |m| m.low().wParam);
         let dialogs = code & DLGC_WANTMESSAGE == 0
             && match wparam {
                 VK_TAB => code & DLGC_WANTTAB == 0,
