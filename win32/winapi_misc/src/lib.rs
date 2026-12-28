@@ -48,6 +48,7 @@ pub mod pdh;
 pub mod powrprof;
 pub mod rpcrt4;
 pub mod setupapi;
+pub mod shcore;
 pub mod shfolder;
 pub mod shlwapi;
 pub mod shlwapi_stream;

@@ -2435,6 +2435,7 @@ pub fn take_host_window(ctx: &mut Context, hwnd: u32) {
         return;
     };
     host.hwnd = HWND::from_raw(hwnd);
+    super::vulkan::frame_in(host, windows);
     let (w, h) = (
         rect.right.wrapping_sub(rect.left).max(1) as u32,
         rect.bottom.wrapping_sub(rect.top).max(1) as u32,
