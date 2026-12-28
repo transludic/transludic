@@ -1,0 +1,80 @@
+# wine: wine-12.0-rc1
+# gdiplus: build_module Loaded L"C:\\windows\\system32\\gdiplus.dll" at 00006F4FA8190000: builtin
+# windowscodecs: build_module Loaded L"C:\\windows\\system32\\windowscodecs.dll" at 00006F4FA62B0000: builtin
+screen dpi 96
+file p1: 0
+  4 x 1 format 30101 palette size 16 flags 0 count 2: ff0a141e ffc8d2dc
+  row 0: ff0a141e ffc8d2dc ff0a141e ffc8d2dc
+file p1t: 0
+  4 x 1 format 26200a palette size 16 flags 1 count 2: ff0a141e 40c8d2dc
+  row 0: ff0a141e 40c8d2dc ff0a141e 40c8d2dc
+file p2: 0
+  4 x 1 format 26200a palette size 24 flags 0 count 4: ff0a141e ffc8d2dc ff010203 ff5a5046
+  row 0: ff0a141e ffc8d2dc ff010203 ff5a5046
+file p4: 0
+  4 x 1 format 30402 palette size 24 flags 0 count 4: ff0a141e ffc8d2dc ff010203 ff5a5046
+  row 0: ff0a141e ffc8d2dc ff010203 ff5a5046
+file p8: 0
+  4 x 1 format 30803 palette size 24 flags 0 count 4: ff0a141e ffc8d2dc ff010203 ff5a5046
+  row 0: ff0a141e ffc8d2dc ff010203 ff5a5046
+file p8t: 0
+  4 x 1 format 26200a palette size 24 flags 1 count 4: ff0a141e 40c8d2dc ff010203 ff5a5046
+  row 0: ff0a141e 40c8d2dc ff010203 ff5a5046
+file g1: 0
+  4 x 1 format 30101 palette size 16 flags 0 count 2: ff000000 ffffffff
+  row 0: ff000000 ffffffff ff000000 ffffffff
+file g8: 0
+  4 x 1 format 26200a palette size 1032 flags 4 count 256: ff000000 ff000055 ff0000aa ff0000ff
+  row 0: ff000000 ff505050 ffa0a0a0 ffffffff
+file rgb16: 0
+  2 x 1 format 10300c palette size 12 flags 0 count 0:
+  row 0: ff030201 ff706050
+file jpg_colour_72: 0
+  9 x 6 format 21808 palette size 12 flags 0 count 0:
+  row 0: ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428
+  row 5: ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428
+file jpg_nodpi: 0
+  8 x 8 format 21808 palette size 12 flags 0 count 0:
+  row 0: ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428
+  row 7: ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428
+file jpg_grey: 0
+  8 x 8 format 30803 palette size 1032 flags 2 count 256: ff000000 ff010101 ff020202 ff030303
+  row 0: ff5a5a5a ff5a5a5a ff5a5a5a ff5a5a5a ff5a5a5a ff5a5a5a ff5a5a5a ff5a5a5a
+  row 7: ff5a5a5a ff5a5a5a ff5a5a5a ff5a5a5a ff5a5a5a ff5a5a5a ff5a5a5a ff5a5a5a
+file b8out: 0
+  4 x 1 format 30803 palette size 16 flags 0 count 2: ff0a141e ffc8d2dc
+  row 0: ff0a141e ffc8d2dc 00000000 00000000
+file rgb8_72: 0
+  5 x 1 format 21808 palette size 12 flags 0 count 0:
+  row 0: ff100000 ff002000 ff000030 ff404000 ff505050
+own size rgb8_72: 0, covers 6 x 1
+  row 0: ff100000 ff002000 ff000030 ff000030 ff404000 ff505050 00000000 00000000 00000000 00000000 00000000 00000000
+own size jpg_colour_72: 0, covers 12 x 8
+  row 0: ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428
+own size jpg_nodpi: 0, covers 8 x 8
+  row 0: ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 ffc86428 00000000 00000000 00000000 00000000
+draw on a DC over 00000000: 0
+    00000000 00000000 00000000 00000000 00000000 00000000
+    00000000 ff102030 80800000 00000000 00000000 00000000
+    00000000 00000000 00000000 00000000 00000000 00000000
+draw on a DC over ff646464: 0
+    ff646464 ff646464 ff646464 ff646464 ff646464 ff646464
+    ff646464 ff102030 ffb23232 ff646464 ff646464 ff646464
+    ff646464 ff646464 ff646464 ff646464 ff646464 ff646464
+lock 0,0,0,0 as 26200a: 0, 0 x 0 stride 20 format 26200a, reserved 1
+  unlock 0
+lock 2,1,2,2 as 26200a: 0, 2 x 2 stride 20 format 26200a, reserved 1
+  unlock 0
+lock 0,0,0,0 as 21808: 0, 0 x 0 stride 0 format 21808, reserved 1
+  unlock 0
+lock 2,1,2,2 as 21808: 0, 2 x 2 stride 8 format 21808, reserved 1
+  unlock 0
+own buffer, rectangle of zeros: 0, 0 pixels written
+draw a locked bitmap: 8
+draw into a locked bitmap: 0
+program's stream, plain: 0, refs kept 1, after dispose 1
+program's stream, Seek E_NOTIMPL: 1, refs kept 0
+program's stream, Seek E_INVALIDARG: 2, refs kept 0
+program's stream, Read E_FAIL: 1, refs kept 0
+program's stream, Read E_OUTOFMEMORY: 3, refs kept 0
+done
