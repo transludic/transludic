@@ -75,10 +75,17 @@ fn map(ctx: &mut Context, section: HANDLE, access: u32, offset: u32, size: u32) 
     (u32::from(view != 0), error)
 }
 
-/// (status, the view's size: 0 without one); the view is unmapped again.
-fn nt_map(ctx: &mut Context, section: HANDLE, offset: u32, size: u32, protect: u32) -> (u32, u32) {
+/// A view at `at` (0: anywhere): (status, its size, 0 without one); it is unmapped again.
+fn nt_map(
+    ctx: &mut Context,
+    section: HANDLE,
+    at: u32,
+    offset: u32,
+    size: u32,
+    protect: u32,
+) -> (u32, u32) {
     let (base_ptr, size_ptr, offset_ptr) = (OUT, OUT + 8, OUT + 16);
-    ctx.memory.write::<u32>(base_ptr, 0);
+    ctx.memory.write::<u32>(base_ptr, at);
     ctx.memory.write::<u32>(size_ptr, size);
     ctx.memory.write::<u64>(offset_ptr, u64::from(offset));
     let status = crate::ntdll::NtMapViewOfSection(
@@ -133,7 +140,7 @@ fn image_views() {
         for (name, size) in [("SizeOfImage", 0x3000), ("SizeOfImage + 0x1000", 0x4000)] {
             let made = map(ctx, section, 4, 0, size).0;
             rows.row(&format!("image view of {name}"), made, 1);
-            let got = nt_map(ctx, section, 0, size, 2);
+            let got = nt_map(ctx, section, 0, 0, size, 2);
             let name = format!("NtMapViewOfSection image view of {name}");
             rows.row(&name, got, (0, 0x3000));
         }
@@ -142,7 +149,8 @@ fn image_views() {
     });
 }
 
-/// An offset that isn't on a 64 KB boundary, alone and beside a handle that is no section.
+/// An offset or address that isn't on a 64 KB boundary; an offset beside a handle that is no
+/// section too.
 #[test]
 fn misaligned_offsets() {
     in_own_process(concat!(module_path!(), "::misaligned_offsets"), || {
@@ -155,18 +163,22 @@ fn misaligned_offsets() {
         let bad = HANDLE::from_raw(0x1234);
         let got = map(ctx, bad, 2, 0x100, 0x1000);
         rows.row("a bad handle, offset 0x100, 0x1000 bytes", got, (0, 1132));
-        let got = nt_map(ctx, bad, 0x100, 0x1000, 4).0;
+        let got = nt_map(ctx, bad, 0, 0x100, 0x1000, 4).0;
         rows.row(
             "NtMapViewOfSection of a bad handle, offset 0x100",
             got,
             0xc000_0220,
         );
-        let got = nt_map(ctx, section, 0x100, 0x1000, 4).0;
+        let got = nt_map(ctx, section, 0, 0x100, 0x1000, 4).0;
         rows.row(
             "NtMapViewOfSection of a paging-file section, offset 0x100",
             got,
             0xc000_0220,
         );
+        for at in [0x123_0100, 0x123_1000] {
+            let got = nt_map(ctx, section, at, 0, 0x1000, 4).0;
+            rows.row(&format!("NtMapViewOfSection at {at:#x}"), got, 0xc000_0220);
+        }
         rows.done();
     });
 }
@@ -196,13 +208,6 @@ mod x64 {
         p
     }
 
-    /// VirtualQuery's State for `p`.
-    fn state(ctx: &mut Context, p: u64) -> u32 {
-        let info = OUT + 0x100;
-        assert_eq!(call(ctx, VirtualQuery_win64, &[p, info.into(), 48]).0, 48);
-        ctx.memory.read::<u32>(info + 32)
-    }
-
     /// NtFreeVirtualMemory(MEM_RELEASE) with a size of all ones, at the allocation's base.
     #[test]
     fn releasing_with_all_ones() {
@@ -222,7 +227,10 @@ mod x64 {
                 (ctx.memory.read::<u64>(OUT), ctx.memory.read::<u64>(OUT + 8)),
                 (p, 0x3000),
             );
-            rows.row(&format!("{name}, after it"), state(ctx, p), 0x1_0000);
+            // (The recorded state is MEM_FREE; VirtualQuery here reports none, so: is it gone?)
+            let left = crate::kernel32::vprot::query(p as u32).is_some()
+                || crate::kernel32::mappings().find(p as u32).is_some();
+            rows.row(&format!("{name}: the allocation after it"), left, false);
             rows.done();
         });
     }
