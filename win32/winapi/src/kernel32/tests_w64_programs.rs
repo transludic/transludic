@@ -21,6 +21,7 @@ fn process() -> Context {
     m.set_limit(SIZE);
     assert!(m.reserve_at("null".into(), 0, 0x10000));
     drop(m);
+    lock().process_heap = crate::heap::Heap::new(0x9000, 0x6000);
     ctx
 }
 
