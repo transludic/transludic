@@ -276,7 +276,9 @@ mod x64 {
         in_own_process(concat!(module_path!(), "::startup_info_ex"), || {
             let mut ctx = process();
             let (size, list, value, si) = (0x2000u32, 0x2100u32, 0x2200u32, 0x3000u32);
-            ctx.memory.write::<u32>(size, 0x100);
+            // A 64-bit program's list has its own layout: built in the mode that reads it.
+            ctx.cpu.long_mode = true;
+            ctx.memory.write::<u64>(size, 0x100);
             assert!(InitializeProcThreadAttributeList(
                 &mut ctx, list, 1, 0, size
             ));
@@ -288,7 +290,7 @@ mod x64 {
                 0,
                 0x2_0000,
                 value,
-                crate::Uptr(4),
+                crate::Uptr(8),
                 0,
                 0
             ));
@@ -296,7 +298,6 @@ mod x64 {
                 ctx.memory.write::<u64>(si + 8 * i, 0);
             }
             ctx.memory.write::<u64>(si + 104, list.into());
-            ctx.cpu.long_mode = true;
             let check = super::super::attrlist::check_extended(&ctx, 0x8_0000, si);
             assert_eq!(check, Err(6)); // ERROR_INVALID_HANDLE
         });
@@ -485,17 +486,17 @@ mod x64 {
             || {
                 let mut ctx = process();
                 let (size, list, value) = (0x2000u32, 0x2100u32, 0x2200u32);
-                // 4 slots: 20 + 4 * 12 bytes, in all 8 bytes of *lpSize.
+                // 4 slots: 24 + 4 * 24 bytes, in all 8 bytes of *lpSize.
                 ctx.memory.write::<u64>(size, 0xcccc_cccc_0000_0000);
                 let init = InitializeProcThreadAttributeList_win64;
                 let args = [0, 4, 0, size.into()];
                 assert_eq!(call_win64(&mut ctx, init, &args), 0);
-                assert_eq!(qword(&ctx, size), 68);
+                assert_eq!(qword(&ctx, size), 120);
                 // A size of 4 GB and more is room enough, not its low half.
                 ctx.memory.write::<u64>(size, 0x1_0000_0000);
                 let args = [list.into(), 4, 0, size.into()];
                 assert_eq!(call_win64(&mut ctx, init, &args), 1);
-                assert_eq!(qword(&ctx, size), 68);
+                assert_eq!(qword(&ctx, size), 120);
                 let update = UpdateProcThreadAttribute_win64;
                 for (attribute, bytes, want) in [
                     (0x2_0000u64, 4u64, 0), // PARENT_PROCESS

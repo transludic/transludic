@@ -1458,7 +1458,13 @@ pub(crate) fn rtl_walk_heap(ctx: &mut Context, hHeap: HANDLE, entry_ptr: u32) ->
     if entry_ptr == 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(head) = crate::guest::bytes(&ctx.memory, entry_ptr, 12).map(|b| b.to_vec()) else {
+    // rtl_heap_entry: lpData, cbData (a SIZE_T), cbOverhead, iRegionIndex, wFlags, then the
+    // union; a 64-bit caller's lpData and cbData are 8 bytes each and the union is at 24
+    // (testdata/heap_info64.w64.wine.txt, "RtlWalkHeap ... after the address").
+    let long = ctx.cpu.long_mode();
+    let (head_len, flags_at) = if long { (20, 18) } else { (12, 10) };
+    let Some(head) = crate::guest::bytes(&ctx.memory, entry_ptr, head_len).map(|b| b.to_vec())
+    else {
         return STATUS_INVALID_PARAMETER;
     };
     let word = |i: usize| {
@@ -1467,7 +1473,7 @@ pub(crate) fn rtl_walk_heap(ctx: &mut Context, hHeap: HANDLE, entry_ptr: u32) ->
             .map_or(0, u32::from_le_bytes)
     };
     let data = word(0);
-    let rtl_in = (word(8) >> 16) as u16;
+    let rtl_in = (word(flags_at - 2) >> 16) as u16;
     let mut proc_flags = 0u16;
     if rtl_in & RTL_BUSY != 0 {
         proc_flags |= 0x0004; // PROCESS_HEAP_ENTRY_BUSY
@@ -1497,15 +1503,28 @@ pub(crate) fn rtl_walk_heap(ctx: &mut Context, hHeap: HANDLE, entry_ptr: u32) ->
     } else {
         0
     };
-    let mut out = Vec::with_capacity(28);
-    out.extend_from_slice(&e.data.to_le_bytes());
-    out.extend_from_slice(&e.size.to_le_bytes());
+    let mut out = Vec::with_capacity(48);
+    // lpData and cbData, with their upper halves for a 64-bit caller.
+    for v in [e.data, e.size] {
+        out.extend_from_slice(&v.to_le_bytes());
+        if long {
+            out.extend_from_slice(&[0u8; 4]);
+        }
+    }
     out.push(e.overhead);
     out.push(e.region_index);
     out.extend_from_slice(&rtl_flags.to_le_bytes());
-    if let Some(region) = e.region {
-        for v in region {
-            out.extend_from_slice(&v.to_le_bytes());
+    if let Some([committed, uncommitted, first, last]) = e.region {
+        if long {
+            out.extend_from_slice(&[0u8; 4]); // up to the union's alignment
+        }
+        out.extend_from_slice(&committed.to_le_bytes());
+        out.extend_from_slice(&uncommitted.to_le_bytes());
+        for block in [first, last] {
+            out.extend_from_slice(&block.to_le_bytes());
+            if long {
+                out.extend_from_slice(&[0u8; 4]);
+            }
         }
     }
     if !crate::guest::write_bytes(&mut ctx.memory, entry_ptr, &out) {
