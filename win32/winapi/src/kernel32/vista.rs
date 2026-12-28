@@ -741,6 +741,15 @@ pub(crate) fn memory_status() -> (u32, [u64; 6]) {
     )
 }
 
+/// memory_status for a 64-bit program: the virtual sizes agree with GetSystemInfo's address range.
+pub(crate) fn memory_status64() -> (u32, [u64; 6]) {
+    let (load, mut vals) = memory_status();
+    let total = super::extra::address_space64();
+    vals[4] = total;
+    vals[5] = vals[5].min(total);
+    (load, vals)
+}
+
 /// GlobalMemoryStatusEx. Wine: dlls/kernelbase/memory.c GlobalMemoryStatusEx: a dwLength
 /// other than sizeof(MEMORYSTATUSEX) (64) is ERROR_INVALID_PARAMETER.
 #[win32_derive::dllexport]
@@ -753,13 +762,11 @@ pub fn GlobalMemoryStatusEx(ctx: &mut Context, lpBuffer: u32) -> bool {
         set_last_error(87); // ERROR_INVALID_PARAMETER
         return false;
     }
-    let (load, mut vals) = memory_status();
-    if ctx.cpu.long_mode() {
-        // ullTotalVirtual and ullAvailVirtual agree with GetSystemInfo's address range.
-        let total = super::extra::address_space64();
-        vals[4] = total;
-        vals[5] = vals[5].min(total);
-    }
+    let (load, vals) = if ctx.cpu.long_mode() {
+        memory_status64()
+    } else {
+        memory_status()
+    };
     let mut out = Vec::with_capacity(64);
     out.extend(64u32.to_le_bytes());
     out.extend(load.to_le_bytes());

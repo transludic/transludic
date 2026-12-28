@@ -1148,21 +1148,6 @@ pub fn GlobalMemoryStatus(ctx: &mut Context, lpBuffer: u32) {
         .wrapping_sub(ap)
         .checked_div(tp.checked_div(100).unwrap_or(0))
         .unwrap_or(0) as u32;
-    // A 64-bit program's MEMORYSTATUS has SIZE_T members (mingw's winbase.h): 56 bytes, and
-    // nothing cut to a DWORD.
-    if ctx.cpu.long_mode() {
-        let head = [56u32, load];
-        let sizes = [tp, ap, tpf, apf, tv, av];
-        let bytes: Vec<u8> = head
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .chain(sizes.iter().flat_map(|v| v.to_le_bytes()))
-            .collect();
-        if !crate::guest::write_user(&mut ctx.memory, lpBuffer, &bytes) {
-            crate::guest::bad_pointer("GlobalMemoryStatus", lpBuffer);
-        }
-        return;
-    }
     // Wine clamps to MAXDWORD (the total page file to 0xfff7ffff) only when GetVersionExW
     // reports major version 5 or later, or a Win9x platform; otherwise the DWORDs are the
     // 64-bit figures truncated (osversion.rs: the per-title version decides it).
@@ -1198,7 +1183,7 @@ pub fn GlobalMemoryStatus(ctx: &mut Context, lpBuffer: u32) {
 /// whole (Wine: dlls/kernel32/tests/heap.c test_GlobalMemoryStatus 3672-3685). No 64-bit
 /// program is known to need the low figures of the 32-bit path (issue 457).
 fn memory_status_64(ctx: &mut Context, lpBuffer: u32) {
-    let (load, vals) = super::memory_status();
+    let (load, vals) = super::vista::memory_status64();
     let mut bytes = Vec::with_capacity(56);
     bytes.extend(56u32.to_le_bytes());
     bytes.extend(load.to_le_bytes());

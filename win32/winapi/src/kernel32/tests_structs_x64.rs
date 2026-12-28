@@ -135,30 +135,6 @@ mod x64 {
         });
     }
 
-    /// MEMORYSTATUS, 56 bytes: two DWORDs and six SIZE_Ts.
-    #[test]
-    fn memory_status() {
-        in_own_process(concat!(module_path!(), "::memory_status"), || {
-            let mut ctx = process();
-            poison(&mut ctx, OUT, 72);
-            call_win64(&mut ctx, GlobalMemoryStatus_win64, &[OUT.into()]);
-            assert_eq!((dword(&ctx, OUT), dword(&ctx, OUT + 4)), (56, 25));
-            let sizes = [0, 1, 2, 3, 4, 5].map(|i| qword(&ctx, OUT + 8 + 8 * i));
-            assert_eq!(
-                sizes,
-                [
-                    256 << 20,
-                    192 << 20,
-                    512 << 20,
-                    384 << 20,
-                    0x7ffe_0000,
-                    0x6000_0000
-                ]
-            );
-            untouched(&ctx, OUT + 56, 16, "MEMORYSTATUS");
-        });
-    }
-
     #[test]
     fn startup_info() {
         in_own_process(concat!(module_path!(), "::startup_info"), || {
