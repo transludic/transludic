@@ -49,3 +49,10 @@ debug = true
 # tools/jit_inline_check.sh. This workspace is pe-interp's own root, so the setting applies here.
 [profile.release.package.theseus-jit]
 codegen-units = 1
+
+# One codegen unit for the runtime (issue 3573), for the same reason: in 16, any module added to it
+# moves the interpreter's loop to another unit, where it gets other registers. The 64-bit
+# interpreter's two modules alone cost the 32-bit programs +0.3 to +0.5% instructions; in one unit
+# they cost nothing, and those programs need 1.2 to 2.2% fewer than in 16.
+[profile.release.package.runtime]
+codegen-units = 1
