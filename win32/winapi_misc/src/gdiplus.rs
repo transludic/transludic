@@ -445,6 +445,8 @@ mod tests_codec;
 #[cfg(test)]
 mod tests_failing_streams;
 #[cfg(test)]
+mod tests_hbitmap;
+#[cfg(test)]
 mod tests_locks;
 #[cfg(test)]
 mod tests_objects;
