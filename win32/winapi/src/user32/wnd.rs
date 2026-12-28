@@ -112,6 +112,8 @@ pub struct Windows {
     pub atoms: Vec<String>,
     /// Window properties (SetProp): (hwnd, the name's global atom) -> value.
     pub props: BTreeMap<(u32, u16), u32>,
+    /// The upper halves of 64-bit programs' property data above 32 bits.
+    props_high: BTreeMap<(u32, u16), u32>,
     /// Each window's update region and paint flags (paint.rs).
     pub updates: super::paint::Updates,
     /// Each window's text (Wine's WND text, UTF-16): set by DefWindowProc's WM_NCCREATE and
@@ -704,6 +706,13 @@ fn copy_menu_name(ctx: &mut Context, name: u32, wide: bool) -> u32 {
 }
 
 pub fn register_class(ctx: &mut Context, p: u32, wide: bool) -> u16 {
+    if ctx.cpu.long_mode() {
+        let Some(f) = super::layout::read_wndclass64(ctx, p, false) else {
+            crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+            return 0;
+        };
+        return register_fields(ctx, &f, wide);
+    }
     let fields: [u32; 10] = ctx.memory.read(p);
     let ex = crate::kernel32::lock()
         .process_heap
@@ -745,8 +754,21 @@ fn window_extra_len(n: i32) -> usize {
 fn register_class_ex(ctx: &mut Context, p: u32, wide: bool) -> u16 {
     // WNDCLASSEX: cbSize style lpfnWndProc cbClsExtra cbWndExtra hInstance hIcon hCursor
     // hbrBackground lpszMenuName lpszClassName hIconSm
-    let f: Vec<u32> = (0..12).map(|i| ctx.memory.read::<u32>(p + 4 * i)).collect();
-    let r = |o: u32| f[o as usize / 4];
+    let f: [u32; 12] = if ctx.cpu.long_mode() {
+        let Some(f) = super::layout::read_wndclass64(ctx, p, true) else {
+            crate::kernel32::set_last_error(87); // ERROR_INVALID_PARAMETER
+            return 0;
+        };
+        f
+    } else {
+        ctx.memory.read(p)
+    };
+    register_fields(ctx, &f, wide)
+}
+
+/// RegisterClassEx's work, with the WNDCLASSEX as a 32-bit program's fields.
+fn register_fields(ctx: &mut Context, f: &[u32; 12], wide: bool) -> u16 {
+    let r = |o: u32| f.get(o as usize / 4).copied().unwrap_or(0);
     let name_ptr = r(40);
     let name = match class_key(ctx, name_ptr, wide) {
         Err(name) => name,
@@ -936,6 +958,13 @@ fn get_class_info_ex(ctx: &mut Context, instance: u32, name: u32, out: u32, wide
     };
     // Every field but cbSize, which stays as the caller set it (Wine's NtUserGetClassInfoEx
     // doesn't write it; class.c 461, 1162-1178).
+    if ctx.cpu.long_mode() {
+        if !super::layout::write_wndclass64(ctx, out, &vals, true) {
+            crate::guest::bad_pointer("GetClassInfoEx", out);
+            return 0;
+        }
+        return atom as u32;
+    }
     for (i, v) in vals.iter().enumerate().skip(1) {
         ctx.memory
             .write::<u32>(out.wrapping_add((i as u32).wrapping_mul(4)), *v);
@@ -954,6 +983,13 @@ fn get_class_info(ctx: &mut Context, instance: u32, name: u32, out: u32, wide: b
     if out < 0x1000 {
         crate::guest::bad_pointer("GetClassInfo", out);
         return 0;
+    }
+    if ctx.cpu.long_mode() {
+        if !super::layout::write_wndclass64(ctx, out, &vals, false) {
+            crate::guest::bad_pointer("GetClassInfo", out);
+            return 0;
+        }
+        return atom as u32;
     }
     for (i, v) in vals.iter().skip(1).take(10).enumerate() {
         ctx.memory
@@ -1048,10 +1084,15 @@ fn parent_and_owner(hwnd_parent: u32, style: u32) -> Option<(u32, u32)> {
 
 /// The WH_CBT hooks' HCBT_CREATEWND for a window just made: wParam the window, lParam a
 /// CBT_CREATEWND {lpcs, hwndInsertAfter = HWND_TOP} (on the guest stack) whose CREATESTRUCT
-/// holds `cs` (CREATESTRUCT order). The CREATESTRUCT as the hooks left it, which creation goes
-/// on from; None: a hook refused it. Wine: dlls/win32u/window.c NtUserCreateWindowEx (before
+/// holds `cs` (CREATESTRUCT order), both in the program's layout. The CREATESTRUCT as the hooks
+/// left it, which creation goes on from; None: a hook refused it. Wine: dlls/win32u/window.c NtUserCreateWindowEx (before
 /// WM_NCCREATE; a nonzero result frees the window and returns 0, with no last error set).
-fn cbt_create(ctx: &mut Context, hwnd: u32, wide: bool, cs: [u32; 12]) -> Option<[u32; 12]> {
+fn cbt_create(
+    ctx: &mut Context,
+    hwnd: u32,
+    wide: bool,
+    cs: super::layout::CreateStruct,
+) -> Option<super::layout::CreateStruct> {
     const WH_CBT: i32 = 5;
     const HCBT_CREATEWND: i32 = 3;
     if super::hooks::first_is_unicode(ctx, WH_CBT).is_some_and(|u| u != wide) {
@@ -1062,14 +1103,19 @@ fn cbt_create(ctx: &mut Context, hwnd: u32, wide: bool, cs: [u32; 12]) -> Option
         );
     }
     let saved_esp = ctx.cpu.regs.esp;
-    let at = saved_esp.wrapping_sub(0x40) & !0xf;
-    for (i, v) in cs.iter().enumerate() {
-        ctx.memory
-            .write::<u32>(at.wrapping_add(4u32.wrapping_mul(i as u32)), *v);
+    // The CREATESTRUCT and the CBT_CREATEWND after it: 48 + 8 bytes, or 80 + 16.
+    let long_mode = ctx.cpu.long_mode();
+    let room = if long_mode { 0x70 } else { 0x40 };
+    let at = saved_esp.wrapping_sub(room) & !0xf;
+    super::layout::write_createstruct(ctx, at, &cs);
+    let cbtc = at.wrapping_add(super::layout::createstruct_size(ctx));
+    if long_mode {
+        ctx.memory.write::<u64>(cbtc, at.into());
+        ctx.memory.write::<u64>(cbtc.wrapping_add(8), 0); // HWND_TOP
+    } else {
+        ctx.memory.write::<u32>(cbtc, at);
+        ctx.memory.write::<u32>(cbtc.wrapping_add(4), 0); // HWND_TOP
     }
-    let cbtc = at.wrapping_add(0x30);
-    ctx.memory.write::<u32>(cbtc, at);
-    ctx.memory.write::<u32>(cbtc.wrapping_add(4), 0); // HWND_TOP
     ctx.cpu.regs.esp = at;
     // The hooks see the window not yet shown and not yet in its parent's z-order: Wine's
     // dlls/win32u/window.c NtUserCreateWindowEx creates it with cs.style & ~WS_VISIBLE and
@@ -1098,13 +1144,7 @@ fn cbt_create(ctx: &mut Context, hwnd: u32, wide: bool, cs: [u32; 12]) -> Option
     if r != 0 {
         return None;
     }
-    let mut out = cs;
-    for (i, v) in out.iter_mut().enumerate() {
-        *v = ctx
-            .memory
-            .read::<u32>(at.wrapping_add(4u32.wrapping_mul(i as u32)));
-    }
-    Some(out)
+    Some(super::layout::read_createstruct(ctx, at).unwrap_or(cs))
 }
 
 thread_local! {
@@ -1150,14 +1190,42 @@ pub fn create_window_ex(
     param: u32,
     wide: bool,
 ) -> Option<HWND> {
+    let (menu, param) = (menu.into(), param.into());
+    create_window_ex_wide(
+        ctx, ex_style, class, name, style, xywh, parent, menu, hinstance, param, wide,
+    )
+}
+
+/// create_window_ex with a 64-bit program's whole hMenu (a child's id) and lpParam.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_window_ex_wide(
+    ctx: &mut Context,
+    ex_style: u32,
+    class: u32,
+    name: u32,
+    style: u32,
+    xywh: [i32; 4],
+    parent: u32,
+    menu: u64,
+    hinstance: u32,
+    param: u64,
+    wide: bool,
+) -> Option<HWND> {
     // An MDI child: its parent checked and its style, position, id and creation parameters
     // fixed first (Wine: dlls/user32/win.c WIN_CreateWindowEx; mdi.rs).
     if ex_style & super::mdi::WS_EX_MDICHILD != 0 {
+        if ctx.cpu.long_mode() {
+            crate::faked::faked!(
+                "user32",
+                "CreateWindowEx: a 64-bit program's MDI child is made with 32-bit MDI structures and creation parameters"
+            );
+        }
+        let param = param as u32;
         return super::mdi::create_child(
             ctx, ex_style, class, name, style, xywh, parent, hinstance, param, wide,
         );
     }
-    create_window_ex_plain(
+    create_window_ex_plain_wide(
         ctx, ex_style, class, name, style, xywh, parent, menu, hinstance, param, wide,
     )
 }
@@ -1175,6 +1243,26 @@ pub(crate) fn create_window_ex_plain(
     menu: u32,
     hinstance: u32,
     param: u32,
+    wide: bool,
+) -> Option<HWND> {
+    let (menu, param) = (menu.into(), param.into());
+    create_window_ex_plain_wide(
+        ctx, ex_style, class, name, style, xywh, parent, menu, hinstance, param, wide,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_window_ex_plain_wide(
+    ctx: &mut Context,
+    ex_style: u32,
+    class: u32,
+    name: u32,
+    style: u32,
+    xywh: [i32; 4],
+    parent: u32,
+    menu: u64,
+    hinstance: u32,
+    param: u64,
     wide: bool,
 ) -> Option<HWND> {
     // (Taken at once: windows its WM_CREATE makes aren't the dialog.)
@@ -1223,15 +1311,15 @@ pub(crate) fn create_window_ex_plain(
     // menu; GWLP_ID for a child).
     let has_menu = style & (WS_CHILD | WS_POPUP) != WS_CHILD;
     let menu = if has_menu && menu == 0 && class_menu != 0 {
-        if unicode {
+        u64::from(if unicode {
             super::LoadMenuW(ctx, hinstance, class_menu)
         } else {
             super::LoadMenuA(ctx, hinstance, class_menu)
-        }
+        })
     } else {
         menu
     };
-    if has_menu && menu != 0 && !super::menu::is_menu(menu) {
+    if has_menu && menu != 0 && !u32::try_from(menu).is_ok_and(super::menu::is_menu) {
         crate::kernel32::set_last_error(1401); // ERROR_INVALID_MENU_HANDLE
         return Some(HWND::null());
     }
@@ -1301,7 +1389,7 @@ pub(crate) fn create_window_ex_plain(
                 ex_style,
                 parent: tree_parent,
                 owner,
-                id: menu,
+                id: menu as u32,
                 hinstance,
                 userdata: 0,
                 extra: vec![0; wnd_extra],
@@ -1314,15 +1402,28 @@ pub(crate) fn create_window_ex_plain(
                 tid: ctx.thread_id,
             },
         );
+        // (A child's id above 32 bits: GetWindowLongPtr(GWLP_ID) gives it all.)
+        set_id_high(&mut ws.id_high, HWND::from_raw(hwnd), (menu >> 32) as u32);
         hwnd
     };
+    let hwnd_parent = crate::guest::handle64(parent);
     let Some(cs) = cbt_create(
         ctx,
         hwnd,
         wide,
         [
-            param, hinstance, menu, parent, h as u32, w as u32, y as u32, x as u32, style, name,
-            class, ex_style,
+            param,
+            hinstance.into(),
+            menu,
+            hwnd_parent,
+            (h as u32).into(),
+            (w as u32).into(),
+            (y as u32).into(),
+            (x as u32).into(),
+            style.into(),
+            name.into(),
+            class.into(),
+            ex_style.into(),
         ],
     ) else {
         // (Wine: free_window_handle only; the caller's hMenu is untouched.)
@@ -1354,7 +1455,14 @@ pub(crate) fn create_window_ex_plain(
         ex_style,
     ] = cs;
     let [h, w, y, x] = [h as i32, w as i32, y as i32, x as i32];
-    if cs_menu != menu && has_menu && cs_menu != 0 && !super::menu::is_menu(cs_menu) {
+    let (cs_style, ex_style) = (cs_style as u32, ex_style as u32);
+    // (A name the hooks put above 4 GB isn't the program's memory: none.)
+    let cs_name = u32::try_from(cs_name).unwrap_or(0);
+    if cs_menu != menu
+        && has_menu
+        && cs_menu != 0
+        && !u32::try_from(cs_menu).is_ok_and(super::menu::is_menu)
+    {
         drop_unmade_window(hwnd);
         crate::kernel32::set_last_error(1401); // ERROR_INVALID_MENU_HANDLE
         return Some(HWND::null());
@@ -1368,8 +1476,13 @@ pub(crate) fn create_window_ex_plain(
         name_text(ctx, cs_name, wide)
     };
     let name = cs_name;
+    set_id_high(
+        &mut lock().windows.id_high,
+        HWND::from_raw(hwnd),
+        (menu >> 32) as u32,
+    );
     let _ = with_window(HWND::from_raw(hwnd), |wi| {
-        wi.id = menu;
+        wi.id = menu as u32;
         // The window's own styles, corrected after the hook (Wine: NtUserCreateWindowEx
         // "Correct the window styles"): a top-level window gets WS_CLIPSIBLINGS, and WS_CAPTION
         // unless it's WS_POPUP; a framed window that's neither child nor popup WS_EX_WINDOWEDGE.
@@ -1439,21 +1552,31 @@ pub(crate) fn create_window_ex_plain(
         }
     }
     let saved_esp = ctx.cpu.regs.esp;
-    let cs = saved_esp.wrapping_sub(0x40) & !0xf;
-    ctx.cpu.regs.esp = cs;
-    for (i, v) in [
-        param, hinstance, menu, parent, h as u32, w as u32, y as u32, x as u32, cs_style, name,
-        class, ex_style,
-    ]
-    .iter()
-    .enumerate()
-    {
-        ctx.memory
-            .write::<u32>(cs.wrapping_add((i as u32).wrapping_mul(4)), *v);
-    }
-    let ok = send_message(ctx, hwnd, WM_NCCREATE, 0, cs) != 0;
+    let room = if ctx.cpu.long_mode() { 0x60 } else { 0x40 };
+    let at = saved_esp.wrapping_sub(room) & !0xf;
+    ctx.cpu.regs.esp = at;
+    super::layout::write_createstruct(
+        ctx,
+        at,
+        &[
+            param,
+            hinstance.into(),
+            menu,
+            hwnd_parent,
+            (h as u32).into(),
+            (w as u32).into(),
+            (y as u32).into(),
+            (x as u32).into(),
+            cs_style.into(),
+            name.into(),
+            class.into(),
+            ex_style.into(),
+        ],
+    );
+    let ok = send_message_wide(ctx, hwnd, WM_NCCREATE, 0, at.into()) != 0;
     lock().windows.creating_title = None;
-    let ok = ok && send_message(ctx, hwnd, WM_CREATE, 0, cs) != u32::MAX;
+    // (The whole result: a 64-bit procedure refuses with -1 in all 64 bits.)
+    let ok = ok && send_message_wide(ctx, hwnd, WM_CREATE, 0, at.into()) != u64::MAX;
     ctx.cpu.regs.esp = saved_esp;
     if !ok {
         log::warn!("CreateWindowEx: creation refused by the window procedure");
@@ -1478,7 +1601,7 @@ pub(crate) fn create_window_ex_plain(
         // The window's menu goes with it (Wine: the failed creation's NtUserDestroyWindow,
         // destroy_window's NtUserDestroyMenu).
         if has_menu && menu != 0 {
-            super::DestroyMenu(ctx, menu);
+            super::DestroyMenu(ctx, menu as u32);
         }
         super::dialog::forget(hwnd);
         host_window_gone(ctx, hwnd);
@@ -1766,6 +1889,7 @@ fn forget_window(ctx: &mut Context, hwnd: u32) {
         ws.iconic.remove(&hwnd);
         ws.canvas_differs.remove(&hwnd);
         ws.props.retain(|(h, _), _| *h != hwnd);
+        ws.props_high.retain(|(h, _), _| *h != hwnd);
         // A destroyed window loses the capture and the focus (Wine: dlls/win32u/window.c
         // destroy_window: release_capture, and the focus leaves it). The focus goes back to the
         // host window, as when another window is activated on Windows.
@@ -3136,8 +3260,9 @@ fn prop_key(ctx: &Context, hwnd: HWND, name: u32, wide: bool, add: bool) -> Opti
 }
 
 /// Wine: dlls/win32u/property.c NtUserSetProp (server set_window_property): FALSE with
-/// ERROR_INVALID_WINDOW_HANDLE for an invalid window.
-fn set_prop(ctx: &Context, hwnd: HWND, name: u32, data: u32, wide: bool) -> bool {
+/// ERROR_INVALID_WINDOW_HANDLE for an invalid window. `data` is a handle: all 64 bits of a
+/// 64-bit program's are kept.
+pub(crate) fn set_prop(ctx: &Context, hwnd: HWND, name: u32, data: u64, wide: bool) -> bool {
     if !is_window(hwnd.to_raw()) {
         crate::kernel32::set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return false;
@@ -3145,58 +3270,70 @@ fn set_prop(ctx: &Context, hwnd: HWND, name: u32, data: u32, wide: bool) -> bool
     let Some(key) = prop_key(ctx, hwnd, name, wide, true) else {
         return false;
     };
-    lock().windows.props.insert(key, data);
+    let mut st = lock();
+    st.windows.props.insert(key, data as u32);
+    let high = (data >> 32) as u32;
+    if high == 0 {
+        st.windows.props_high.remove(&key);
+    } else {
+        st.windows.props_high.insert(key, high);
+    }
     true
 }
 
-fn get_prop(ctx: &Context, hwnd: HWND, name: u32, wide: bool) -> u32 {
+pub(crate) fn get_prop(ctx: &Context, hwnd: HWND, name: u32, wide: bool) -> u64 {
     let Some(key) = prop_key(ctx, hwnd, name, wide, false) else {
         return 0;
     };
-    lock().windows.props.get(&key).copied().unwrap_or(0)
+    let st = lock();
+    let Some(&low) = st.windows.props.get(&key) else {
+        return 0;
+    };
+    let high = st.windows.props_high.get(&key).copied().unwrap_or(0);
+    u64::from(high) << 32 | u64::from(low)
 }
 
-fn remove_prop(ctx: &Context, hwnd: HWND, name: u32, wide: bool) -> u32 {
+pub(crate) fn remove_prop(ctx: &Context, hwnd: HWND, name: u32, wide: bool) -> u64 {
     let Some(key) = prop_key(ctx, hwnd, name, wide, false) else {
         return 0;
     };
-    lock().windows.props.remove(&key).unwrap_or(0)
+    let mut st = lock();
+    let high = st.windows.props_high.remove(&key).unwrap_or(0);
+    let Some(low) = st.windows.props.remove(&key) else {
+        return 0;
+    };
+    u64::from(high) << 32 | u64::from(low)
 }
 
-// Wine: dlls/user32/property.c SetPropA
-#[win32_derive::dllexport(nolock)]
+// The property functions for code inside winapi; a program's calls enter in wide.rs.
+#[allow(dead_code)]
 pub fn SetPropA(ctx: &mut Context, hWnd: HWND, lpString: u32, hData: u32) -> bool {
-    set_prop(ctx, hWnd, lpString, hData, false)
+    set_prop(ctx, hWnd, lpString, hData.into(), false)
 }
 
-// Wine: dlls/user32/property.c SetPropW
-#[win32_derive::dllexport(nolock)]
+#[allow(dead_code)]
 pub fn SetPropW(ctx: &mut Context, hWnd: HWND, lpString: u32, hData: u32) -> bool {
-    set_prop(ctx, hWnd, lpString, hData, true)
+    set_prop(ctx, hWnd, lpString, hData.into(), true)
 }
 
-// Wine: dlls/user32/property.c GetPropA
-#[win32_derive::dllexport(nolock)]
+#[allow(dead_code)]
 pub fn GetPropA(ctx: &mut Context, hWnd: HWND, lpString: u32) -> u32 {
-    get_prop(ctx, hWnd, lpString, false)
+    get_prop(ctx, hWnd, lpString, false) as u32
 }
 
-// Wine: dlls/user32/property.c GetPropW
-#[win32_derive::dllexport(nolock)]
+#[allow(dead_code)]
 pub fn GetPropW(ctx: &mut Context, hWnd: HWND, lpString: u32) -> u32 {
-    get_prop(ctx, hWnd, lpString, true)
+    get_prop(ctx, hWnd, lpString, true) as u32
 }
 
-// Wine: dlls/user32/property.c RemovePropA
-#[win32_derive::dllexport(nolock)]
+#[allow(dead_code)]
 pub fn RemovePropA(ctx: &mut Context, hWnd: HWND, lpString: u32) -> u32 {
-    remove_prop(ctx, hWnd, lpString, false)
+    remove_prop(ctx, hWnd, lpString, false) as u32
 }
 
-// Wine: dlls/user32/property.c RemovePropW
-#[win32_derive::dllexport(nolock)]
+#[allow(dead_code)]
 pub fn RemovePropW(ctx: &mut Context, hWnd: HWND, lpString: u32) -> u32 {
-    remove_prop(ctx, hWnd, lpString, true)
+    remove_prop(ctx, hWnd, lpString, true) as u32
 }
 
 // Wine: dlls/user32/win.c IsWindowEnabled
@@ -3537,7 +3674,20 @@ pub fn create_dialog(
     };
     // (Wine creates a dialog with CreateWindowEx, so its hooks see HCBT_CREATEWND: class
     // "#32770" as its atom, WS_POPUP, no name, at 0,0 of size 0.)
-    let cs = [param, 0, 0, parent, 0, 0, 0, 0, WS_POPUP, 0, atom as u32, 0];
+    let cs = [
+        param.into(),
+        0,
+        0,
+        crate::guest::handle64(parent),
+        0,
+        0,
+        0,
+        0,
+        WS_POPUP.into(),
+        0,
+        atom.into(),
+        0,
+    ];
     let Some(hooked) = cbt_create(ctx, hwnd, false, cs) else {
         log::warn!("CreateDialogParam: creation refused by a WH_CBT hook");
         drop_unmade_window(hwnd);

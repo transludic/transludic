@@ -788,100 +788,121 @@ fn legacy_creation_messages_faked() {
     );
 }
 
-// Wine: dlls/user32/win.c CreateWindowExA (WIN_CreateWindowEx, NtUserCreateWindowEx)
-#[win32_derive::dllexport(nolock)]
+/// CreateWindowExA for code inside winapi; a program's call enters in wide.rs.
+#[allow(clippy::too_many_arguments)]
 pub fn CreateWindowExA(
     ctx: &mut Context,
-    _dwExStyle: u32, /* WINDOW_EX_STYLE */
-    _lpClassName: Ptr<u8>,
+    dwExStyle: u32, /* WINDOW_EX_STYLE */
+    lpClassName: Ptr<u8>,
     lpWindowName: Ptr<u8>,
-    _dwStyle: u32, /* WINDOW_STYLE */
+    dwStyle: u32, /* WINDOW_STYLE */
     X: i32,
     Y: i32,
     nWidth: CW,
     nHeight: CW,
-    _hWndParent: HWND,
-    _hMenu: HMENU,
-    _hInstance: HINSTANCE,
-    _lpParam: Ptr<()>,
+    hWndParent: HWND,
+    hMenu: HMENU,
+    hInstance: HINSTANCE,
+    lpParam: Ptr<()>,
+) -> HWND {
+    create_window_export(
+        ctx,
+        dwExStyle,
+        lpClassName.addr,
+        lpWindowName.addr,
+        dwStyle,
+        X,
+        Y,
+        nWidth,
+        nHeight,
+        hWndParent,
+        hMenu.into(),
+        hInstance,
+        lpParam.addr.into(),
+        false,
+    )
+}
+
+/// CreateWindowExW for code inside winapi; a program's call enters in wide.rs.
+#[allow(clippy::too_many_arguments)]
+pub fn CreateWindowExW(
+    ctx: &mut Context,
+    dwExStyle: u32, /* WINDOW_EX_STYLE */
+    lpClassName: Ptr<u16>,
+    lpWindowName: Ptr<u16>,
+    dwStyle: u32, /* WINDOW_STYLE */
+    X: i32,
+    Y: i32,
+    nWidth: CW,
+    nHeight: CW,
+    hWndParent: HWND,
+    hMenu: HMENU,
+    hInstance: HINSTANCE,
+    lpParam: Ptr<()>,
+) -> HWND {
+    create_window_export(
+        ctx,
+        dwExStyle,
+        lpClassName.addr,
+        lpWindowName.addr,
+        dwStyle,
+        X,
+        Y,
+        nWidth,
+        nHeight,
+        hWndParent,
+        hMenu.into(),
+        hInstance,
+        lpParam.addr.into(),
+        true,
+    )
+}
+
+/// CreateWindowExA or W (`wide`), with a 64-bit program's whole hMenu (a child's id) and
+/// lpParam: the window of a registered class (wnd.rs), else the single host window.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_window_export(
+    ctx: &mut Context,
+    ex_style: u32,
+    class: u32,
+    name_at: u32,
+    style: u32,
+    X: i32,
+    Y: i32,
+    nWidth: CW,
+    nHeight: CW,
+    parent: HWND,
+    menu: u64,
+    instance: u32,
+    param: u64,
+    wide: bool,
 ) -> HWND {
     let xywh = [X, Y, nWidth.0 as i32, nHeight.0 as i32];
-    if let Some(hwnd) = super::create_window_ex(
+    if let Some(hwnd) = super::wnd::create_window_ex_wide(
         ctx,
-        _dwExStyle,
-        _lpClassName.addr,
-        lpWindowName.addr,
-        _dwStyle,
+        ex_style,
+        class,
+        name_at,
+        style,
         xywh,
-        _hWndParent.to_raw(),
-        _hMenu,
-        _hInstance,
-        _lpParam.addr,
-        false,
+        parent.to_raw(),
+        menu,
+        instance,
+        param,
+        wide,
     ) {
         return hwnd;
     }
-    let Ok(menu) = super::menu::host_create_menu(_dwStyle, _hMenu) else {
+    let Ok(menu) = super::menu::host_create_menu(style, menu as u32) else {
         return HWND::null();
     };
     // (An unreadable or NULL title is empty: issue 1022.)
-    let name = super::guestmem::str_a(&ctx.memory, lpWindowName.addr).unwrap_or_default();
-    if super::hooks::first_is_unicode(ctx, 5).is_some() {
-        // (WH_CBT: the single-window path keeps no window record for a hook to look at.)
-        crate::faked::faked!(
-            "user32",
-            "CreateWindowEx: no HCBT_CREATEWND for a window of a RegisterClass class"
-        );
+    let name = if wide {
+        super::guestmem::str_w(&ctx.memory, name_at)
+    } else {
+        super::guestmem::str_a(&ctx.memory, name_at)
     }
-    let hwnd = lock().create_window(CreateWindowArgs {
-        name,
-        x: X,
-        y: Y,
-        width: nWidth.value(),
-        height: nHeight.value(),
-    });
-    super::menu::set_host_menu(hwnd.to_raw(), menu);
-    legacy_creation_messages_faked();
-    hwnd
-}
-
-// Wine: dlls/user32/win.c CreateWindowExW (WIN_CreateWindowEx, NtUserCreateWindowEx)
-#[win32_derive::dllexport(nolock)]
-pub fn CreateWindowExW(
-    ctx: &mut Context,
-    _dwExStyle: u32,        /* WINDOW_EX_STYLE */
-    _lpClassName: Ptr<u16>, /* WSTR */
-    lpWindowName: Ptr<u16>, /* WSTR */
-    _dwStyle: u32,          /* WINDOW_STYLE */
-    X: i32,
-    Y: i32,
-    nWidth: CW,
-    nHeight: CW,
-    _hWndParent: HWND,
-    _hMenu: HMENU,
-    _hInstance: HINSTANCE,
-    _lpParam: Ptr<()>,
-) -> HWND {
-    let xywh = [X, Y, nWidth.0 as i32, nHeight.0 as i32];
-    if let Some(hwnd) = super::create_window_ex(
-        ctx,
-        _dwExStyle,
-        _lpClassName.addr,
-        lpWindowName.addr,
-        _dwStyle,
-        xywh,
-        _hWndParent.to_raw(),
-        _hMenu,
-        _hInstance,
-        _lpParam.addr,
-        true,
-    ) {
-        return hwnd;
-    }
-    let Ok(menu) = super::menu::host_create_menu(_dwStyle, _hMenu) else {
-        return HWND::null();
-    };
-    let name = super::guestmem::str_w(&ctx.memory, lpWindowName.addr).unwrap_or_default();
+    .unwrap_or_default();
     if super::hooks::first_is_unicode(ctx, 5).is_some() {
         // (WH_CBT: the single-window path keeps no window record for a hook to look at.)
         crate::faked::faked!(
@@ -1274,7 +1295,9 @@ fn default_text_message(
                 }
             };
             let text = pending.or_else(|| {
-                let name = ctx.memory.read::<u32>(l.wrapping_add(36));
+                let name = super::layout::read_createstruct(ctx, l)
+                    .and_then(|cs| u32::try_from(cs[9]).ok())
+                    .unwrap_or(0);
                 if name < 0x1_0000 {
                     return None; // (none, or IS_INTRESOURCE: set_window_text FALSE)
                 }
@@ -1686,7 +1709,9 @@ pub enum COLOR {
 // Wine: dlls/user32/class.c RegisterClassA
 #[win32_derive::dllexport(nolock)]
 pub fn RegisterClassA(ctx: &mut Context, lpWndClass: Ptr<WNDCLASS>) -> u16 {
-    if super::wnd::class_windows() {
+    // (A 64-bit program's classes are wnd.rs's: the single-window path reads 32-bit ones and
+    // sends no creation messages.)
+    if super::wnd::class_windows() || ctx.cpu.long_mode() {
         return super::wnd::register_class(ctx, lpWndClass.addr, false);
     }
     RegisterClassW(ctx, lpWndClass)
@@ -1694,7 +1719,7 @@ pub fn RegisterClassA(ctx: &mut Context, lpWndClass: Ptr<WNDCLASS>) -> u16 {
 
 #[win32_derive::dllexport(nolock)]
 pub fn RegisterClassW(ctx: &mut Context, lpWndClass: Ptr<WNDCLASS>) -> u16 {
-    if super::wnd::class_windows() {
+    if super::wnd::class_windows() || ctx.cpu.long_mode() {
         return super::wnd::register_class(ctx, lpWndClass.addr, true);
     }
     // Wine: dlls/user32/class.c RegisterClassW reads *wc (a bad pointer faults:

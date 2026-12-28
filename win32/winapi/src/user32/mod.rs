@@ -359,6 +359,8 @@ mod tests_window_pos_changing;
 #[cfg(test)]
 mod tests_window_pos_client;
 #[cfg(test)]
+mod tests_window_wide;
+#[cfg(test)]
 mod tests_wm_close;
 #[cfg(test)]
 mod tests_wm_move_client;
@@ -446,13 +448,17 @@ pub use wide::{
     BroadcastSystemMessageW_POPS, BroadcastSystemMessageW_STUB, BroadcastSystemMessageW_stdcall,
     CallNextHookEx_POPS, CallNextHookEx_STUB, CallNextHookEx_stdcall, CallWindowProcA_POPS,
     CallWindowProcA_STUB, CallWindowProcA_stdcall, CallWindowProcW_POPS, CallWindowProcW_STUB,
-    CallWindowProcW_stdcall, DefWindowProcA_POPS, DefWindowProcA_STUB, DefWindowProcA_stdcall,
-    DefWindowProcW_POPS, DefWindowProcW_STUB, DefWindowProcW_stdcall, DispatchMessageA_POPS,
-    DispatchMessageA_STUB, DispatchMessageA_stdcall, DispatchMessageW_POPS, DispatchMessageW_STUB,
-    DispatchMessageW_stdcall, PostMessageA_POPS, PostMessageA_STUB, PostMessageA_stdcall,
-    PostMessageW_POPS, PostMessageW_STUB, PostMessageW_stdcall, PostThreadMessageA_POPS,
-    PostThreadMessageA_STUB, PostThreadMessageA_stdcall, PostThreadMessageW_POPS,
-    PostThreadMessageW_STUB, PostThreadMessageW_stdcall, ReplyMessage_POPS, ReplyMessage_STUB,
+    CallWindowProcW_stdcall, CreateWindowExA_POPS, CreateWindowExA_STUB, CreateWindowExA_stdcall,
+    CreateWindowExW_POPS, CreateWindowExW_STUB, CreateWindowExW_stdcall, DefWindowProcA_POPS,
+    DefWindowProcA_STUB, DefWindowProcA_stdcall, DefWindowProcW_POPS, DefWindowProcW_STUB,
+    DefWindowProcW_stdcall, DispatchMessageA_POPS, DispatchMessageA_STUB, DispatchMessageA_stdcall,
+    DispatchMessageW_POPS, DispatchMessageW_STUB, DispatchMessageW_stdcall, GetPropA_POPS,
+    GetPropA_STUB, GetPropA_stdcall, GetPropW_POPS, GetPropW_STUB, GetPropW_stdcall,
+    PostMessageA_POPS, PostMessageA_STUB, PostMessageA_stdcall, PostMessageW_POPS,
+    PostMessageW_STUB, PostMessageW_stdcall, PostThreadMessageA_POPS, PostThreadMessageA_STUB,
+    PostThreadMessageA_stdcall, PostThreadMessageW_POPS, PostThreadMessageW_STUB,
+    PostThreadMessageW_stdcall, RemovePropA_POPS, RemovePropA_STUB, RemovePropA_stdcall,
+    RemovePropW_POPS, RemovePropW_STUB, RemovePropW_stdcall, ReplyMessage_POPS, ReplyMessage_STUB,
     ReplyMessage_stdcall, SendMessageA_POPS, SendMessageA_STUB, SendMessageA_stdcall,
     SendMessageCallbackA_POPS, SendMessageCallbackA_STUB, SendMessageCallbackA_stdcall,
     SendMessageCallbackW_POPS, SendMessageCallbackW_STUB, SendMessageCallbackW_stdcall,
@@ -460,18 +466,20 @@ pub use wide::{
     SendMessageTimeoutW_POPS, SendMessageTimeoutW_STUB, SendMessageTimeoutW_stdcall,
     SendMessageW_POPS, SendMessageW_STUB, SendMessageW_stdcall, SendNotifyMessageA_POPS,
     SendNotifyMessageA_STUB, SendNotifyMessageA_stdcall, SendNotifyMessageW_POPS,
-    SendNotifyMessageW_STUB, SendNotifyMessageW_stdcall,
+    SendNotifyMessageW_STUB, SendNotifyMessageW_stdcall, SetPropA_POPS, SetPropA_STUB,
+    SetPropA_stdcall, SetPropW_POPS, SetPropW_STUB, SetPropW_stdcall,
 };
 #[cfg(feature = "x64")]
 pub use wide::{
     BroadcastSystemMessageA_win64, BroadcastSystemMessageExA_win64,
     BroadcastSystemMessageExW_win64, BroadcastSystemMessageW_win64, CallNextHookEx_win64,
-    CallWindowProcA_win64, CallWindowProcW_win64, DefWindowProcA_win64, DefWindowProcW_win64,
-    DispatchMessageA_win64, DispatchMessageW_win64, PostMessageA_win64, PostMessageW_win64,
-    PostThreadMessageA_win64, PostThreadMessageW_win64, ReplyMessage_win64, SendMessageA_win64,
-    SendMessageCallbackA_win64, SendMessageCallbackW_win64, SendMessageTimeoutA_win64,
-    SendMessageTimeoutW_win64, SendMessageW_win64, SendNotifyMessageA_win64,
-    SendNotifyMessageW_win64,
+    CallWindowProcA_win64, CallWindowProcW_win64, CreateWindowExA_win64, CreateWindowExW_win64,
+    DefWindowProcA_win64, DefWindowProcW_win64, DispatchMessageA_win64, DispatchMessageW_win64,
+    GetPropA_win64, GetPropW_win64, PostMessageA_win64, PostMessageW_win64,
+    PostThreadMessageA_win64, PostThreadMessageW_win64, RemovePropA_win64, RemovePropW_win64,
+    ReplyMessage_win64, SendMessageA_win64, SendMessageCallbackA_win64, SendMessageCallbackW_win64,
+    SendMessageTimeoutA_win64, SendMessageTimeoutW_win64, SendMessageW_win64,
+    SendNotifyMessageA_win64, SendNotifyMessageW_win64, SetPropA_win64, SetPropW_win64,
 };
 
 use crate::HANDLE;

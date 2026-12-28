@@ -15,7 +15,10 @@ use super::{
         post_window_message, send_notify_message,
     },
     sent::send_message_callback,
-    wnd::{send_kind, send_message_timeout_kind, send_message_wide},
+    window::{CW, create_window_export},
+    wnd::{
+        get_prop, remove_prop, send_kind, send_message_timeout_kind, send_message_wide, set_prop,
+    },
 };
 
 /// Call a window procedure of the program (or anything of its shape, four arguments) with the
@@ -391,4 +394,110 @@ pub fn BroadcastSystemMessageExW(
     super::broadcast::info_not_filled(flags, pbsmInfo);
     let (w, l) = (wParam.0, lParam.0);
     super::broadcast::broadcast(ctx, flags, lpdwRecipients, uiMessage, w, l, true)
+}
+
+// Wine: dlls/user32/win.c CreateWindowExA (WIN_CreateWindowEx, NtUserCreateWindowEx)
+#[win32_derive::dllexport(nolock)]
+pub fn CreateWindowExA(
+    ctx: &mut Context,
+    dwExStyle: u32,
+    lpClassName: u32,
+    lpWindowName: u32,
+    dwStyle: u32,
+    X: i32,
+    Y: i32,
+    nWidth: CW,
+    nHeight: CW,
+    hWndParent: HWND,
+    hMenu: Uptr,
+    hInstance: u32,
+    lpParam: Uptr,
+) -> HWND {
+    create_window_export(
+        ctx,
+        dwExStyle,
+        lpClassName,
+        lpWindowName,
+        dwStyle,
+        X,
+        Y,
+        nWidth,
+        nHeight,
+        hWndParent,
+        hMenu.0,
+        hInstance,
+        lpParam.0,
+        false,
+    )
+}
+
+// Wine: dlls/user32/win.c CreateWindowExW (WIN_CreateWindowEx, NtUserCreateWindowEx)
+#[win32_derive::dllexport(nolock)]
+pub fn CreateWindowExW(
+    ctx: &mut Context,
+    dwExStyle: u32,
+    lpClassName: u32,
+    lpWindowName: u32,
+    dwStyle: u32,
+    X: i32,
+    Y: i32,
+    nWidth: CW,
+    nHeight: CW,
+    hWndParent: HWND,
+    hMenu: Uptr,
+    hInstance: u32,
+    lpParam: Uptr,
+) -> HWND {
+    create_window_export(
+        ctx,
+        dwExStyle,
+        lpClassName,
+        lpWindowName,
+        dwStyle,
+        X,
+        Y,
+        nWidth,
+        nHeight,
+        hWndParent,
+        hMenu.0,
+        hInstance,
+        lpParam.0,
+        true,
+    )
+}
+
+// Wine: dlls/user32/property.c SetPropA
+#[win32_derive::dllexport(nolock)]
+pub fn SetPropA(ctx: &mut Context, hWnd: HWND, lpString: u32, hData: Uptr) -> bool {
+    set_prop(ctx, hWnd, lpString, hData.0, false)
+}
+
+// Wine: dlls/user32/property.c GetPropA
+#[win32_derive::dllexport(nolock)]
+pub fn GetPropA(ctx: &mut Context, hWnd: HWND, lpString: u32) -> Uptr {
+    Uptr(get_prop(ctx, hWnd, lpString, false))
+}
+
+// Wine: dlls/user32/property.c RemovePropA
+#[win32_derive::dllexport(nolock)]
+pub fn RemovePropA(ctx: &mut Context, hWnd: HWND, lpString: u32) -> Uptr {
+    Uptr(remove_prop(ctx, hWnd, lpString, false))
+}
+
+// Wine: dlls/user32/property.c SetPropW
+#[win32_derive::dllexport(nolock)]
+pub fn SetPropW(ctx: &mut Context, hWnd: HWND, lpString: u32, hData: Uptr) -> bool {
+    set_prop(ctx, hWnd, lpString, hData.0, true)
+}
+
+// Wine: dlls/user32/property.c GetPropW
+#[win32_derive::dllexport(nolock)]
+pub fn GetPropW(ctx: &mut Context, hWnd: HWND, lpString: u32) -> Uptr {
+    Uptr(get_prop(ctx, hWnd, lpString, true))
+}
+
+// Wine: dlls/user32/property.c RemovePropW
+#[win32_derive::dllexport(nolock)]
+pub fn RemovePropW(ctx: &mut Context, hWnd: HWND, lpString: u32) -> Uptr {
+    Uptr(remove_prop(ctx, hWnd, lpString, true))
 }

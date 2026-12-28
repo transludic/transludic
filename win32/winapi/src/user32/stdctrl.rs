@@ -943,20 +943,13 @@ pub(crate) fn static_proc(
                 );
             }
             if l != 0 {
-                let Some(hinst_b) = crate::guest::user_bytes(&ctx.memory, l.wrapping_add(4), 4)
-                    .and_then(|b| <[u8; 4]>::try_from(b).ok())
-                else {
+                let Some(cs) = super::layout::read_createstruct(ctx, l) else {
                     crate::guest::bad_pointer("StaticWndProc WM_NCCREATE", l);
                     return 0;
                 };
-                let Some(name_b) = crate::guest::user_bytes(&ctx.memory, l.wrapping_add(36), 4)
-                    .and_then(|b| <[u8; 4]>::try_from(b).ok())
-                else {
-                    crate::guest::bad_pointer("StaticWndProc WM_NCCREATE", l);
-                    return 0;
-                };
-                let hinstance = u32::from_le_bytes(hinst_b);
-                let raw_name = u32::from_le_bytes(name_b);
+                // (hInstance and lpszName; neither is above 4 GB in a CREATESTRUCT of ours.)
+                let [_, hinstance, _, _, _, _, _, _, _, raw_name, _, _] = cs;
+                let (hinstance, raw_name) = (hinstance as u32, raw_name as u32);
                 match style {
                     SS_ICON => {
                         let (name, is_wide) = decode_static_res_name(ctx, raw_name, wide);
