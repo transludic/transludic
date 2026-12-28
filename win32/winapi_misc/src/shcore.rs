@@ -15,6 +15,7 @@ const E_ACCESSDENIED: u32 = 0x8007_0005;
 /// Microsoft, SetProcessDpiAwareness: PROCESS_DPI_UNAWARE 0, PROCESS_SYSTEM_DPI_AWARE 1,
 /// PROCESS_PER_MONITOR_DPI_AWARE 2; another value is E_INVALIDARG, a second declaration (an
 /// earlier call or the manifest) E_ACCESSDENIED.
+// Wine: none, from Microsoft's page alone.
 #[win32_derive::dllexport(nolock)]
 pub fn SetProcessDpiAwareness(ctx: &mut Context, value: u32) -> u32 {
     let a = match value {
