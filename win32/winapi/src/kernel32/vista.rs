@@ -2283,6 +2283,8 @@ fn map_view_internal(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((view, addr, view_protection(dwDesiredAccess)));
+        // FILE_MAP_EXECUTE: the program may run what is in the view (the other views' below).
+        crate::interp::note_protection(view, view_len, view_protection(dwDesiredAccess));
         return (view, runtime::round_to_page(view_len.max(1)));
     }
     let (file_h, size, image, pe_info) = (m.file, m.size, m.image, m.pe_info.clone());
@@ -2464,6 +2466,8 @@ fn map_view_internal(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push((addr, view_len, desc, view_prot, image));
+    // FILE_MAP_EXECUTE.
+    crate::interp::note_protection(addr, view_len, view_prot);
     (addr, mapped_len)
 }
 

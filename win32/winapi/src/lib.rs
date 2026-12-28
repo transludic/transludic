@@ -44,6 +44,10 @@ pub mod bot {
     pub fn failure(_: &str, _: &str) {}
 }
 pub mod bitmap_format;
+#[cfg(feature = "x64")]
+mod checked64;
+#[cfg(feature = "x64")]
+pub use checked64::{STATES64, State64};
 pub mod com;
 pub mod cpu_info;
 pub mod crash;

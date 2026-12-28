@@ -26,6 +26,9 @@ fn export_kinds(srcs: &[PathBuf]) {
 /// every root merged and sorted, a key defined under two roots a panic.
 fn export_tables(srcs: &[PathBuf]) -> (String, String) {
     let mut entries: Vec<(String, String, String)> = Vec::new();
+    // The builtins with a 64-bit entry (`<func>_win64`): the derived ones, and those of the
+    // hand-written ones that have one.
+    let mut wide: std::collections::HashSet<String> = std::collections::HashSet::new();
     // Each source root's top-level files and directories (the core's src, then the split-out
     // crates': their modules are winapi's, under the facade).
     let mut tops: Vec<(usize, PathBuf)> = Vec::new();
@@ -101,6 +104,9 @@ fn export_tables(srcs: &[PathBuf]) -> (String, String) {
                     }
                 }
                 root_of.insert(key.clone(), root);
+                if derived || text.contains(&format!("pub fn {func}_win64(ctx: &mut Context)")) {
+                    wide.insert(key.clone());
+                }
                 entries.push((key, value, pops));
             }
         }
@@ -138,6 +144,22 @@ fn export_tables(srcs: &[PathBuf]) -> (String, String) {
         table.push_str(&format!(
             "    ({key:?}, crate::{key}_stdcall as runtime::ContFn),\n"
         ));
+    }
+    table.push_str(
+        "];\n\
+         /// The same builtins' entries for 64-bit programs, by the same index; None: written by\n\
+         /// hand for 32-bit programs only.\n\
+         #[cfg(feature = \"x64\")]\n\
+         pub const BUILTIN_TABLE64: &[Option<runtime::ContFn>] = &[\n",
+    );
+    for (key, ..) in &entries {
+        if wide.contains(key) {
+            table.push_str(&format!(
+                "    Some(crate::{key}_win64 as runtime::ContFn),\n"
+            ));
+        } else {
+            table.push_str("    None,\n");
+        }
     }
     table.push_str("];\n");
     (out, table)
