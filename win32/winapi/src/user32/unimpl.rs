@@ -310,19 +310,13 @@ pub fn RegisterDeviceNotificationW(
 }
 
 #[win32_derive::dllexport(nolock)]
-pub fn SetLayeredWindowAttributes(
-    _ctx: &mut Context,
-    a0: u32,
-    _a1: u32,
-    _a2: u32,
-    _a3: u32,
-) -> u32 {
+pub fn SetLayeredWindowAttributes(ctx: &mut Context, a0: u32, _a1: u32, _a2: u32, _a3: u32) -> u32 {
     // (Issue 1031: unlogged.)
     crate::faked::faked!(
         "user32",
         "SetLayeredWindowAttributes: no transparency (TRUE)"
     );
-    super::layered_update::note_layered_attributes(a0);
+    super::layered_update::note_layered_attributes(ctx, crate::HANDLE::from_raw(a0));
     0x1
 }
 

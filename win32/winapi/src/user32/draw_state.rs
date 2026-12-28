@@ -63,7 +63,7 @@ enum Object {
 /// have more ink than the recording's.
 ///
 /// Wine: the recorded rows "DrawState ...".
-#[win32_derive::dllexport]
+#[win32_derive::dllexport(nolock)]
 pub fn DrawStateA(
     ctx: &mut Context,
     hdc: HDC,
@@ -116,11 +116,7 @@ pub fn DrawStateA(
         _ => return 0,
     };
     if uFlags & (DSS_DEFAULT | DSS_RIGHT) != 0 {
-        crate::faked::faked!(
-            "user32",
-            "DrawStateA: DSS_DEFAULT and DSS_RIGHT are ignored",
-            kind = "flag"
-        );
+        crate::faked::faked!(kind: "flag", "user32", "DrawStateA: DSS_DEFAULT and DSS_RIGHT are ignored");
     }
     if let Object::Complex { f: 0, .. } = object {
         return 0;
@@ -181,6 +177,13 @@ pub fn DrawStateA(
     }
 
     // The monochrome picture.
+    if let Object::Complex { .. } = object {
+        crate::faked::faked!(
+            kind: "differs",
+            "user32",
+            "DrawStateA: the program's drawing isn't dithered into the monochrome picture"
+        );
+    }
     let (w, h) = match object {
         Object::Icon(_) => (
             if w > 0 { w } else { ICON_SIDE },

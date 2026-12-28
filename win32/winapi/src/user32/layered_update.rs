@@ -1,4 +1,5 @@
-// provenance: clean (the recorded rows of ticket 3625, probe doom30.c, and the API's documentation)
+// provenance: clean (the recorded rows of ticket 3625, probe doom30.c, and
+// learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-updatelayeredwindow)
 //! UpdateLayeredWindow. Our windows have no transparency: the position, size and contents reach
 //! the window; a colour key or an alpha can't be shown and is logged.
 
@@ -37,8 +38,13 @@ fn attributes() -> MutexGuard<'static, BTreeSet<u32>> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-pub(super) fn note_layered_attributes(hwnd: u32) {
-    attributes().insert(hwnd);
+/// SetLayeredWindowAttributes was called for `hwnd`: it counts for a layered window only.
+pub(super) fn note_layered_attributes(ctx: &mut Context, hwnd: HWND) {
+    if super::IsWindow(ctx, hwnd)
+        && super::GetWindowLongA(ctx, hwnd, GWL_EXSTYLE) & WS_EX_LAYERED != 0
+    {
+        attributes().insert(hwnd.to_raw());
+    }
 }
 
 fn fail(error: u32) -> bool {
@@ -57,8 +63,11 @@ fn pair(ctx: &Context, at: u32) -> Option<(i32, i32)> {
 }
 
 /// Moves and sizes a WS_EX_LAYERED window and replaces its contents from `hdcSrc`. hdcDst only
-/// matters for palettes and is not used.
+/// matters for palettes and is not used. A psize without a source DC is refused ("If hdcSrc is
+/// NULL, psize must be NULL"). The documentation says the same of hdcDst, but the recording moves
+/// a window with a screen DC and no source, and an unused argument is let through.
 ///
+/// https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-updatelayeredwindow
 /// Wine: the recorded rows "UpdateLayeredWindow ...".
 #[win32_derive::dllexport(nolock)]
 pub fn UpdateLayeredWindow(
@@ -106,6 +115,9 @@ pub fn UpdateLayeredWindow(
             None => return fail(ERROR_INVALID_PARAMETER),
         },
     };
+    if hdcSrc.is_null() && size.is_some() {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
     let source_size = if hdcSrc.is_null() {
         None
     } else {
@@ -129,19 +141,11 @@ pub fn UpdateLayeredWindow(
             return fail(ERROR_INVALID_PARAMETER);
         };
         if dwFlags & ULW_ALPHA != 0 && (alpha != 255 || format & AC_SRC_ALPHA != 0) {
-            crate::faked::faked!(
-                "user32",
-                "UpdateLayeredWindow: the window is shown opaque (no alpha)",
-                kind = "differs"
-            );
+            crate::faked::faked!(kind: "differs", "user32", "UpdateLayeredWindow: the window is shown opaque (no alpha)");
         }
     }
     if dwFlags & ULW_COLORKEY != 0 {
-        crate::faked::faked!(
-            "user32",
-            "UpdateLayeredWindow: the colour key's pixels are shown (no transparency)",
-            kind = "differs"
-        );
+        crate::faked::faked!(kind: "differs", "user32", "UpdateLayeredWindow: the colour key's pixels are shown (no transparency)");
     }
 
     let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
@@ -157,14 +161,20 @@ pub fn UpdateLayeredWindow(
         super::SetWindowPos(ctx, hWnd, 0, x, y, w, h, flags);
     }
     if let Some((bw, bh)) = source_size {
-        let (w, h) = size.unwrap_or((bw.saturating_sub(source.0), bh.saturating_sub(source.1)));
+        // Without psize the window keeps its size.
+        let (w, h) = size.unwrap_or_else(|| {
+            let rest = (bw.saturating_sub(source.0), bh.saturating_sub(source.1));
+            super::wnd::with_window(hWnd, |w| {
+                (
+                    rest.0.min(w.rect.right.saturating_sub(w.rect.left)),
+                    rest.1.min(w.rect.bottom.saturating_sub(w.rect.top)),
+                )
+            })
+            .unwrap_or(rest)
+        });
         let dc = super::GetDC(ctx, hWnd);
         if dc.is_null() {
-            crate::faked::faked!(
-                "user32",
-                "UpdateLayeredWindow: the window has no DC, its contents are not shown",
-                kind = "differs"
-            );
+            crate::faked::faked!(kind: "differs", "user32", "UpdateLayeredWindow: the window has no DC, its contents are not shown");
         } else {
             gdi32::BitBlt(ctx, dc, 0, 0, w, h, hdcSrc, source.0, source.1, SRCCOPY);
             super::ReleaseDC(ctx, hWnd, dc);
