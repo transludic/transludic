@@ -2287,7 +2287,10 @@ pub(super) fn write_file_at(
     let Some(buf) = crate::guest::bytes(&ctx.memory, buffer, len as usize) else {
         return false; // (checked above)
     };
-    let echo = ECHO.lock().unwrap().contains(&crate::handle::key_of(hFile));
+    let echo = ECHO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&crate::handle::key_of(hFile));
     let file = file.clone();
     let waiting = start_io_wait(hFile);
     drop(kernel32);
