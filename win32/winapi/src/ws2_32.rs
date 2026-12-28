@@ -116,6 +116,19 @@ pub fn WSAIoctl(
     lpOverlapped: u32,
     lpCompletionRoutine: u32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::wsa_ioctl(
+            _ctx,
+            s,
+            dwIoControlCode,
+            lpvInBuffer,
+            cbInBuffer,
+            lpcbBytesReturned,
+            lpOverlapped,
+            lpCompletionRoutine,
+        );
+    }
     if crate::wsock32::null() {
         return null_net::ioctl(
             _ctx,
@@ -224,6 +237,10 @@ pub fn sendto(
     to: u32,
     tolen: i32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::sendto(_ctx, s, buf, len, flags, to, tolen);
+    }
     not_a_socket()
 }
 // provenance: wine-informed dlls/ws2_32/socket.c recvfrom
@@ -238,6 +255,10 @@ pub fn recvfrom(
     from: u32,
     fromlen: u32,
 ) -> i32 {
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    if net::sock::on() {
+        return net::calls::recvfrom(_ctx, s, buf, len, flags, from, fromlen);
+    }
     not_a_socket()
 }
 /// select: WSAEINVAL when the sets hold no socket at all (NULL or empty), else WSAENOTSOCK for
@@ -1000,6 +1021,8 @@ mod tests_net_close;
 mod tests_net_errors;
 #[cfg(all(test, unix, not(target_family = "wasm")))]
 mod tests_net_mode;
+#[cfg(all(test, unix, not(target_family = "wasm")))]
+mod tests_net_udp;
 #[cfg(all(test, unix, not(target_family = "wasm")))]
 mod tests_net_util;
 

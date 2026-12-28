@@ -425,8 +425,9 @@ impl HostSocket {
         Ok(())
     }
 
-    /// Forget the queued error reports (Linux keeps poll's error flag set while any is left).
-    pub fn drain_port_errors(&self) {
+    /// Forget the queued error reports (Linux keeps poll's error flag set while any is left):
+    /// the error that was still pending, 0 none.
+    pub fn drain_port_errors(&self) -> i32 {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let mut byte = 0u8;
@@ -446,7 +447,7 @@ impl HostSocket {
                 }
             }
         }
-        self.take_error();
+        self.take_error()
     }
 
     /// FIONREAD: the bytes a receive could take (a datagram socket: the first datagram's).

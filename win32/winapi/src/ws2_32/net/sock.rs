@@ -72,6 +72,8 @@ pub struct State {
     pub broadcast: bool,
     /// SIO_UDP_CONNRESET: a closed port is reported (Windows' default).
     pub connreset: bool,
+    /// A send met a closed port's report: the next receive says so.
+    pub port_reset: bool,
     pub oob_inline: bool,
 }
 

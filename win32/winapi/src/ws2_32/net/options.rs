@@ -22,7 +22,7 @@ const SO_ERROR: i32 = 0x1007;
 const SO_MAX_MSG_SIZE: i32 = 0x2003;
 
 /// The largest datagram, and what Windows reports for SO_RCVBUF on a new socket.
-const MAX_DATAGRAM: u32 = 65507;
+pub const MAX_DATAGRAM: u32 = 65507;
 const DEFAULT_RCVBUF: u32 = 65536;
 const DEFAULT_TTL: u32 = 128;
 
@@ -92,6 +92,8 @@ pub fn getsockopt(ctx: &mut Context, s: u32, level: i32, name: i32, value: u32, 
         return sock::SOCKET_ERROR;
     };
     match get(ctx, &sock, level, name, value, len) {
+        // This one leaves the last error as it was (sock_udp).
+        Ok(()) if (level, name) == (SOL_SOCKET, SO_MAX_MSG_SIZE) => 0,
         Ok(()) => done(0),
         Err(e) => fail(e),
     }

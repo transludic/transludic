@@ -1,0 +1,136 @@
+//! UDP on the loopback network: what follows Microsoft's documentation where the recording
+//! differs (a closed port, recvfrom unbound), and that no address leads off this machine.
+
+use super::net::errors::*;
+use super::tests_net_util::*;
+use crate::test_util::in_own_process_with_env;
+use crate::ws2_32;
+use runtime::Context;
+
+const SIZE: usize = 0x20000;
+const SIO_UDP_CONNRESET: u32 = 0x9800_000c;
+
+fn run(name: &str, f: impl FnOnce()) {
+    in_own_process_with_env(name, &[("THESEUS_NET", "loopback")], f);
+}
+
+macro_rules! here {
+    ($name:literal) => {
+        concat!(module_path!(), "::", $name)
+    };
+}
+
+fn udp(ctx: &mut Context) -> u32 {
+    let s = ws2_32::socket(ctx, 2, 2, 17) as u32;
+    assert_ne!(s, NONE);
+    s
+}
+
+fn bound(ctx: &mut Context) -> (u32, [u8; 2]) {
+    let s = udp(ctx);
+    loopback(ctx, [0, 0]);
+    assert_eq!(ws2_32::bind(ctx, s, ADDR, 16), 0);
+    let port = port_of(ctx, s);
+    (s, port)
+}
+
+fn send_to(ctx: &mut Context, s: u32, port: [u8; 2]) -> i32 {
+    loopback(ctx, port);
+    ws2_32::sendto(ctx, s, BUF, 1, 0, ADDR, 16)
+}
+
+/// Microsoft: the next receive after a send to a closed port fails with WSAECONNRESET,
+/// connected or not, unless SIO_UDP_CONNRESET is FALSE.
+#[test]
+fn a_closed_port_fails_the_next_receive() {
+    run(here!("a_closed_port_fails_the_next_receive"), || {
+        let mut ctx = setup(SIZE);
+        for (connected, report) in [(false, true), (true, true), (false, false), (true, false)] {
+            let (gone, dead) = bound(&mut ctx);
+            assert_eq!(ws2_32::closesocket(&mut ctx, gone), 0);
+            let (u, port) = bound(&mut ctx);
+            if !report {
+                ctx.memory.write::<u32>(LEN, 0);
+                assert_eq!(
+                    ws2_32::WSAIoctl(&mut ctx, u, SIO_UDP_CONNRESET, LEN, 4, 0, 0, LEN + 4, 0, 0),
+                    0
+                );
+            }
+            if connected {
+                loopback(&mut ctx, dead);
+                assert_eq!(ws2_32::connect(&mut ctx, u, ADDR, 16), 0);
+            }
+            assert_eq!(send_to(&mut ctx, u, dead), 1);
+            if report {
+                // Blocks until the report is there.
+                assert_eq!(ws2_32::recv(&mut ctx, u, BUF, 16, 0), -1);
+                assert_eq!(error(&mut ctx), WSAECONNRESET, "connected {connected}");
+            }
+            // Once: the socket goes on. (Connected to the dead port, only that could answer.)
+            if !connected {
+                let (p, _) = bound(&mut ctx);
+                assert_eq!(send_to(&mut ctx, p, port), 1);
+                assert_eq!(ws2_32::recv(&mut ctx, u, BUF, 16, 0), 1);
+                assert_eq!(ws2_32::closesocket(&mut ctx, p), 0);
+            } else {
+                let mode = LEN + 8;
+                ctx.memory.write::<u32>(mode, 1);
+                assert_eq!(
+                    ws2_32::ioctlsocket(&mut ctx, u, 0x8004_667e_u32 as i32, mode),
+                    0
+                );
+                assert_eq!(ws2_32::recv(&mut ctx, u, BUF, 16, 0), -1);
+                assert_eq!(error(&mut ctx), WSAEWOULDBLOCK, "report {report}");
+            }
+            assert_eq!(ws2_32::closesocket(&mut ctx, u), 0);
+        }
+    });
+}
+
+#[test]
+fn recvfrom_unbound_is_refused() {
+    run(here!("recvfrom_unbound_is_refused"), || {
+        let mut ctx = setup(SIZE);
+        let s = udp(&mut ctx);
+        assert_eq!(ws2_32::recvfrom(&mut ctx, s, BUF, 16, 0, 0, 0), -1);
+        assert_eq!(error(&mut ctx), WSAEINVAL);
+        assert_eq!(ws2_32::recv(&mut ctx, s, BUF, 16, 0), -1);
+        assert_eq!(error(&mut ctx), WSAEINVAL);
+    });
+}
+
+/// Bind, connect and sendto, before and after a connect, refuse a LAN and a multicast address.
+#[test]
+fn nothing_leaves_the_machine() {
+    run(here!("nothing_leaves_the_machine"), || {
+        let mut ctx = setup(SIZE);
+        let (p, port) = bound(&mut ctx);
+        for ip in [[192u8, 168, 1, 10], [10, 0, 0, 1], [224, 0, 0, 1]] {
+            let outside = |ctx: &mut Context| {
+                loopback(ctx, port);
+                assert!(crate::guest::write_user(&mut ctx.memory, ADDR + 4, &ip));
+            };
+            let u = udp(&mut ctx);
+            outside(&mut ctx);
+            assert_eq!(ws2_32::bind(&mut ctx, u, ADDR, 16), -1);
+            assert_eq!(error(&mut ctx), WSAEADDRNOTAVAIL);
+            assert_eq!(ws2_32::sendto(&mut ctx, u, BUF, 1, 0, ADDR, 16), -1);
+            assert_eq!(error(&mut ctx), WSAENETUNREACH);
+            assert_eq!(ws2_32::connect(&mut ctx, u, ADDR, 16), -1);
+            assert_eq!(error(&mut ctx), WSAENETUNREACH);
+            loopback(&mut ctx, port);
+            assert_eq!(ws2_32::connect(&mut ctx, u, ADDR, 16), 0);
+            outside(&mut ctx);
+            assert_eq!(ws2_32::sendto(&mut ctx, u, BUF, 1, 0, ADDR, 16), -1);
+            assert_eq!(error(&mut ctx), WSAENETUNREACH);
+            let t = tcp(&mut ctx);
+            outside(&mut ctx);
+            assert_eq!(ws2_32::connect(&mut ctx, t, ADDR, 16), -1);
+            assert_eq!(error(&mut ctx), WSAENETUNREACH);
+            for s in [u, t] {
+                assert_eq!(ws2_32::closesocket(&mut ctx, s), 0);
+            }
+        }
+        assert_eq!(ws2_32::closesocket(&mut ctx, p), 0);
+    });
+}

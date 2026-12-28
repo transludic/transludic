@@ -7,7 +7,7 @@ use super::errors::*;
 use super::sock::{self, Socket, State, Tcp, done, fail};
 use super::sys::{self, Want};
 use super::wait::{Waiting, Woke};
-use super::{tcp, wait};
+use super::{tcp, udp, wait};
 use runtime::Context;
 use std::sync::Arc;
 
@@ -291,17 +291,11 @@ fn do_ioctl(ctx: &mut Context, sock: &Arc<Socket>, cmd: u32, argp: u32) -> Resul
     Ok(done(0))
 }
 
-/// Datagram calls not written yet.
-fn no_datagrams(what: &str) -> i32 {
-    crate::faked::faked!("ws2_32", "{what} on a UDP socket: WSAEOPNOTSUPP");
-    fail(WSAEOPNOTSUPP)
-}
-
 pub fn connect(ctx: &mut Context, s: u32, name: u32, namelen: i32) -> i32 {
     match sock::get(s) {
         None => sock::SOCKET_ERROR,
         Some(sock) if sock.stream => ret(tcp::connect(ctx, &sock, name, namelen as u32)),
-        Some(_) => no_datagrams("connect"),
+        Some(sock) => ret(udp::connect(ctx, &sock, name, namelen as u32)),
     }
 }
 
@@ -329,7 +323,7 @@ pub fn send(ctx: &mut Context, s: u32, buf: u32, len: i32, flags: i32) -> i32 {
     match sock::get(s) {
         None => sock::SOCKET_ERROR,
         Some(sock) if sock.stream => ret(tcp::send(ctx, &sock, buf, len, flags)),
-        Some(_) => no_datagrams("send"),
+        Some(sock) => ret(udp::send_to(ctx, &sock, buf, len, flags, None)),
     }
 }
 
@@ -337,6 +331,72 @@ pub fn recv(ctx: &mut Context, s: u32, buf: u32, len: i32, flags: i32) -> i32 {
     match sock::get(s) {
         None => sock::SOCKET_ERROR,
         Some(sock) if sock.stream => ret(tcp::recv(ctx, &sock, buf, len, flags)),
-        Some(_) => no_datagrams("recv"),
+        Some(sock) => ret(udp::recv_from(ctx, &sock, buf, len, flags, None)),
     }
+}
+
+/// sendto. A stream socket's address is ignored.
+pub fn sendto(
+    ctx: &mut Context,
+    s: u32,
+    buf: u32,
+    len: i32,
+    flags: i32,
+    to: u32,
+    tolen: i32,
+) -> i32 {
+    match sock::get(s) {
+        None => sock::SOCKET_ERROR,
+        Some(sock) if sock.stream => ret(tcp::send(ctx, &sock, buf, len, flags)),
+        Some(sock) => {
+            let to = (to != 0).then_some((to, tolen as u32));
+            ret(udp::send_to(ctx, &sock, buf, len, flags, to))
+        }
+    }
+}
+
+/// recvfrom. A stream socket's address is left alone.
+pub fn recvfrom(
+    ctx: &mut Context,
+    s: u32,
+    buf: u32,
+    len: i32,
+    flags: i32,
+    from: u32,
+    fromlen: u32,
+) -> i32 {
+    match sock::get(s) {
+        None => sock::SOCKET_ERROR,
+        Some(sock) if sock.stream => ret(tcp::recv(ctx, &sock, buf, len, flags)),
+        Some(sock) => {
+            let from = (from != 0).then_some((from, fromlen));
+            ret(udp::recv_from(ctx, &sock, buf, len, flags, from))
+        }
+    }
+}
+
+/// WSAIoctl on a host socket, without an OVERLAPPED: SIO_UDP_CONNRESET.
+pub fn wsa_ioctl(
+    ctx: &mut Context,
+    s: u32,
+    code: u32,
+    input: u32,
+    input_len: u32,
+    returned: u32,
+    overlapped: u32,
+    completion: u32,
+) -> i32 {
+    let Some(sock) = sock::get(s) else {
+        return sock::SOCKET_ERROR;
+    };
+    if code != udp::SIO_UDP_CONNRESET || overlapped != 0 || completion != 0 {
+        crate::faked::faked!(
+            "ws2_32",
+            "WSAIoctl {code:#x} (overlapped {overlapped:#x}): WSAEOPNOTSUPP"
+        );
+        return fail(WSAEOPNOTSUPP);
+    }
+    ret(udp::set_connreset(ctx, &sock, input, input_len)
+        .and_then(|()| put_u32(ctx, returned, 0))
+        .map(|()| done(0)))
 }
