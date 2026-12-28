@@ -139,7 +139,7 @@ impl Program {
             let is_64_bit = u16_at(field(24)?)? == 0x20b;
             let size = u32_at(field(80)?)?;
             // .NumberOfRvaAndSizes, then .DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].
-            let count = field(24 + if is_64_bit { 108 } else { 92 })?;
+            let count = field(if is_64_bit { 24 + 108 } else { 24 + 92 })?;
             let debug = || {
                 if u32_at(count)? <= 6 {
                     return None;
@@ -224,15 +224,19 @@ fn direct3d_named(image: &[u8]) -> u32 {
 
 /// The year, UTC, of `stamp` seconds since 1970.
 fn year_of(stamp: u32) -> u32 {
-    let mut days = stamp / 86_400;
+    let mut left = stamp;
     let mut year = 1970;
     loop {
         // (Right up to 2100, which isn't a leap year.)
-        let length = if year % 4 == 0 { 366 } else { 365 };
-        if days < length {
+        let length = if year % 4 == 0 {
+            366 * 86_400
+        } else {
+            365 * 86_400
+        };
+        if left < length {
             return year;
         }
-        days = days.saturating_sub(length);
+        left = left.saturating_sub(length);
         year = year.saturating_add(1);
     }
 }
