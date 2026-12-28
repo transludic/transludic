@@ -673,11 +673,17 @@ impl Timer {
     }
 }
 
-/// Another handle to the same object (DuplicateHandle): it lives until each is closed.
-pub fn add_ref(handle: HANDLE) {
-    if let Some(refs) = lock().objects.get_mut(handle).and_then(Object::refs) {
+/// Another reference to the object kept under `key` (a wait's or a thread's own, not a
+/// handle): it lives until `release`.
+pub fn add_ref(key: HANDLE) {
+    if let Some(refs) = lock().objects.object_mut(key).and_then(Object::refs) {
         *refs += 1;
     }
+}
+
+/// Drop a reference `add_ref` or a wait took on the object kept under `key`.
+pub(super) fn release(key: HANDLE) {
+    drop_reference(lock(), key, &mut None);
 }
 
 /// An open file, shared so I/O runs outside `kernel32::STATE` (rank 40) and `WINAPI_GIL` (rank 20)
@@ -769,24 +775,38 @@ pub(super) fn close_deferred(handle: HANDLE, deferred: &mut Option<Object>) -> b
 }
 
 /// Like `close_deferred`, reusing an already-held `kernel32::State` lock (e.g. from `lock_io`)
-/// so no concurrent `DuplicateHandle` can interleave between `take_duplicate` and object removal
+/// so no concurrent `DuplicateHandle` can interleave between the look at the object's handles and
+/// its removal
 /// (H29).
 pub(super) fn close_deferred_with(
     mut k: super::Lock,
     handle: HANDLE,
     deferred: &mut Option<Object>,
 ) -> bool {
-    // With its tag bits set, a handle closes as the handle without them.
-    let handle = k.objects.slot(handle);
-    // An alias (OpenMutex & co. with less than all access) goes, and its object loses a reference.
-    let handle = k.objects.remove_alias(handle).unwrap_or(handle);
-    match k.objects.get_mut(handle) {
+    // The handle value goes; its object loses a reference.
+    match k.objects.close_value(handle) {
+        Some(key) => drop_reference(k, key, deferred),
+        None => false,
+    }
+}
+
+/// One reference to the object under `handle` (its key) is gone; the object goes with the last.
+/// Objects without a count live as long as a handle to them is open.
+fn drop_reference(mut k: super::Lock, handle: HANDLE, deferred: &mut Option<Object>) -> bool {
+    match k.objects.object_mut(handle) {
         None => false,
         Some(obj) => {
-            if let Some(refs) = obj.refs() {
-                *refs -= 1;
-                if *refs > 0 {
-                    return true;
+            match obj.refs() {
+                Some(refs) => {
+                    *refs = refs.saturating_sub(1);
+                    if *refs > 0 {
+                        return true;
+                    }
+                }
+                None => {
+                    if k.objects.has_handle(handle, None) {
+                        return true;
+                    }
                 }
             }
             let (shared, released_file) = match k.objects.remove(handle) {
@@ -901,7 +921,7 @@ fn try_claim(obj: &mut Object, tid: u32, claim: bool) -> Option<bool> {
 /// it, whether it was an abandoned mutex. None: nothing that can be waited on. A standard stream
 /// has no object and counts as signalled (Wine: kernel32 tests sync.c 1431-1437 takes either).
 fn poll(k: &mut super::State, handle: HANDLE, tid: u32, claim: bool) -> Option<(bool, bool)> {
-    let Some(obj) = k.objects.get_mut(handle) else {
+    let Some(obj) = k.objects.object_mut(handle) else {
         return super::file::is_standard_stream(handle.to_raw()).then_some((true, false));
     };
     let signalled = try_claim(obj, tid, claim)?;
@@ -1018,7 +1038,7 @@ fn check_and_claim(
     // A signal an event handed this wait satisfied it already: that event is the one it returns,
     // whatever comes before it in the list.
     for (i, &h) in handles.iter().enumerate() {
-        if let Some(Object::Event(e)) = k.objects.get_mut(h)
+        if let Some(Object::Event(e)) = k.objects.object_mut(h)
             && e.granted.contains(&tid)
         {
             try_claim_granted(e, tid);
@@ -1045,7 +1065,7 @@ struct SingleWaitRef(Option<HANDLE>);
 impl Drop for SingleWaitRef {
     fn drop(&mut self) {
         if let Some(h) = self.0.take() {
-            close(h);
+            release(h);
         }
     }
 }
@@ -1075,7 +1095,7 @@ impl Drop for ParallelWaitGuard<'_> {
                 PARKED_WAITERS_COUNT.fetch_sub(1, Ordering::SeqCst);
             }
             for &h in self.multi_handles {
-                if let Some(slot) = k.objects.get_mut(h).and_then(Object::wait_slot) {
+                if let Some(slot) = k.objects.object_mut(h).and_then(Object::wait_slot) {
                     if let Some(i) = slot.multi.iter().position(|n| Arc::ptr_eq(n, &self.notify)) {
                         slot.multi.remove(i);
                     }
@@ -1099,22 +1119,25 @@ fn wait_handles_parallel(
     all: bool,
     ms: u32,
     alertable: bool,
+    keyed: bool,
 ) -> u32 {
     runtime::tsc_resync();
     let tid = ctx.thread_id;
+    let (mut buf, mut spill) = ([HANDLE::null(); 64], Vec::new());
 
     // Fast path + blocking registration in a single hold of `kernel32::lock()`.
     let mut k = lock();
-    for &h in handles {
-        if k.objects
-            .alias_access(h)
-            .is_some_and(|a| a & SYNCHRONIZE == 0)
-        {
+    let handles: &[HANDLE] = if keyed {
+        handles
+    } else {
+        let keys = key_room(handles.len(), &mut buf, &mut spill);
+        if !keys_into(&k, handles, keys) {
             drop(k);
             set_last_error(ERROR_ACCESS_DENIED);
             return WAIT_FAILED;
         }
-    }
+        keys
+    };
     // A wait for any of several looks at all of them before it takes one's signal: a bad handle
     // fails it, wherever it stands (Wine: kernel32 tests sync.c 1536-1544). The first look is
     // enough: the wait holds its objects from then on.
@@ -1153,8 +1176,8 @@ fn wait_handles_parallel(
 
     // Must block: take references and register waiter before releasing `kernel32::lock()`.
     let (single_ref, multi_refs) = if handles.len() == 1 {
-        let own = k.objects.resolve(handles[0]);
-        let held = match k.objects.get_mut(own).and_then(Object::refs) {
+        let own = handles[0];
+        let held = match k.objects.object_mut(own).and_then(Object::refs) {
             Some(refs) => {
                 *refs = refs.saturating_add(1);
                 Some(own)
@@ -1165,10 +1188,9 @@ fn wait_handles_parallel(
     } else {
         let mut own = Vec::with_capacity(handles.len());
         for &h in handles {
-            let resolved = k.objects.resolve(h);
-            if let Some(refs) = k.objects.get_mut(resolved).and_then(Object::refs) {
+            if let Some(refs) = k.objects.object_mut(h).and_then(Object::refs) {
                 *refs = refs.saturating_add(1);
-                own.push(resolved);
+                own.push(h);
             }
         }
         (SingleWaitRef(None), Some(WaitRefs(own)))
@@ -1179,7 +1201,7 @@ fn wait_handles_parallel(
     let mut has_event = false;
     let mut single_re_wake = false;
     for &h in handles {
-        match k.objects.get(h) {
+        match k.objects.object(h) {
             Some(Object::Timer(_)) => has_timer = true,
             Some(Object::Process(_)) => has_child = true,
             Some(Object::Event(_)) => has_event = true,
@@ -1193,7 +1215,7 @@ fn wait_handles_parallel(
     // H27: give each blocking WFMO its own `WaitNotify` so a nested wait inside a timer or
     // sound callback never removes the enclosing wait's `WaitSlot::multi` registration on drop.
     let (notify, is_multi) = if handles.len() == 1 {
-        if let Some(slot) = k.objects.get_mut(handles[0]).and_then(Object::wait_slot) {
+        if let Some(slot) = k.objects.object_mut(handles[0]).and_then(Object::wait_slot) {
             (Arc::clone(&slot.notify), false)
         } else {
             (Arc::new(WaitNotify::new()), true)
@@ -1201,7 +1223,7 @@ fn wait_handles_parallel(
     } else {
         let n = Arc::new(WaitNotify::new());
         for &h in handles {
-            if let Some(slot) = k.objects.get_mut(h).and_then(Object::wait_slot) {
+            if let Some(slot) = k.objects.object_mut(h).and_then(Object::wait_slot) {
                 slot.multi.push(Arc::clone(&n));
             }
         }
@@ -1215,7 +1237,7 @@ fn wait_handles_parallel(
     let pulses_before: Vec<Option<u32>> = if all && has_event {
         handles
             .iter()
-            .map(|&h| match k.objects.get(h) {
+            .map(|&h| match k.objects.object(h) {
                 Some(Object::Event(e)) => Some(e.pulses),
                 _ => None,
             })
@@ -1271,7 +1293,7 @@ fn wait_handles_parallel(
                 let k = lock();
                 handles
                     .iter()
-                    .filter_map(|&h| match k.objects.get(h) {
+                    .filter_map(|&h| match k.objects.object(h) {
                         Some(Object::Timer(t)) => {
                             t.due.map(|d| (d.wrapping_sub(now) as i32).max(0) as u32)
                         }
@@ -1424,6 +1446,58 @@ pub fn wait_handles_ex(
         } else {
             handles
         };
+    wait_on(ctx, handles, all, ms, alertable, false)
+}
+
+/// wait_handles on objects' keys (`keys_for_wait`, or a key the caller holds a reference on).
+pub(crate) fn wait_keys(ctx: &mut Context, keys: &[HANDLE], all: bool, ms: u32) -> u32 {
+    wait_on(ctx, keys, all, ms, false, true)
+}
+
+/// The keys to wait on for `handles`, for a caller that waits on them in several calls (a
+/// handle closed between two of them still counts, as one wait holds its objects); None if one
+/// lacks SYNCHRONIZE.
+pub(crate) fn keys_for_wait(handles: &[HANDLE]) -> Option<Vec<HANDLE>> {
+    let mut keys = vec![HANDLE::null(); handles.len()];
+    let translated: Vec<HANDLE> = handles
+        .iter()
+        .map(|&h| console_input_event(h).unwrap_or(h))
+        .collect();
+    keys_into(&lock(), &translated, &mut keys).then_some(keys)
+}
+
+/// Each of `handles`' keys into `keys`; false if one lacks SYNCHRONIZE.
+fn keys_into(k: &super::State, handles: &[HANDLE], keys: &mut [HANDLE]) -> bool {
+    for (key, &h) in keys.iter_mut().zip(handles) {
+        match k.objects.wait_key(h, SYNCHRONIZE) {
+            Some(found) => *key = found,
+            None => return false,
+        }
+    }
+    true
+}
+
+/// Room for `n` keys: `buf`, or `spill` for more than MAXIMUM_WAIT_OBJECTS.
+fn key_room<'a>(
+    n: usize,
+    buf: &'a mut [HANDLE; 64],
+    spill: &'a mut Vec<HANDLE>,
+) -> &'a mut [HANDLE] {
+    if n > buf.len() {
+        spill.resize(n, HANDLE::null());
+        return spill;
+    }
+    buf.get_mut(..n).unwrap_or_default()
+}
+
+fn wait_on(
+    ctx: &mut Context,
+    handles: &[HANDLE],
+    all: bool,
+    ms: u32,
+    alertable: bool,
+    keyed: bool,
+) -> u32 {
     // Parallel `nolock` fast path when caller holds no WINAPI_GIL (rank 0) and we have handles.
     if crate::gil::parallel()
         && !crate::gil::deterministic()
@@ -1431,11 +1505,11 @@ pub fn wait_handles_ex(
         && !crate::gil::holding_gil()
         && !handles.is_empty()
     {
-        return wait_handles_parallel(ctx, handles, all, ms, alertable);
+        return wait_handles_parallel(ctx, handles, all, ms, alertable, keyed);
     }
     // Single-threaded parallel poll (`ms == 0`) also avoids WaitRefs allocation.
     if ms == 0 && crate::gil::parallel() && !crate::gil::holding_gil() && !handles.is_empty() {
-        return wait_handles_parallel(ctx, handles, all, ms, alertable);
+        return wait_handles_parallel(ctx, handles, all, ms, alertable, keyed);
     }
     // Wine: server/thread.c wait_on grab_object()s each object for the wait, so a CloseHandle of
     // the waited handle meanwhile (msvcrt's _endthread closes _beginthread's) doesn't end the
@@ -1443,20 +1517,22 @@ pub fn wait_handles_ex(
     // Wine: server/thread.c wait_on_handles -> get_handle_obj(handle, SYNCHRONIZE): a handle opened
     // without SYNCHRONIZE (OpenMutex(GENERIC_READ | GENERIC_WRITE)) can't be waited on,
     // STATUS_ACCESS_DENIED (kernel32 sync.c 320-323).
-    if handles.iter().any(|&h| {
-        lock()
-            .objects
-            .alias_access(h)
-            .is_some_and(|a| a & SYNCHRONIZE == 0)
-    }) {
-        set_last_error(ERROR_ACCESS_DENIED);
-        return WAIT_FAILED;
-    }
+    let (mut buf, mut spill) = ([HANDLE::null(); 64], Vec::new());
+    let handles = if keyed {
+        handles
+    } else {
+        let keys = key_room(handles.len(), &mut buf, &mut spill);
+        if !keys_into(&lock(), handles, keys) {
+            set_last_error(ERROR_ACCESS_DENIED);
+            return WAIT_FAILED;
+        }
+        &*keys
+    };
     let held = WaitRefs::take(handles);
     wait_handles_held(ctx, handles, all, ms, alertable, held, None)
 }
 
-/// A wait for any of `handles` (`ms` long, by thread `tid`) that its caller makes in several
+/// A wait for any of the objects `handles` are the keys of (`keys_for_wait`; `ms` long, by thread `tid`) that its caller makes in several
 /// calls (MsgWaitForMultipleObjects' slices), registered as a waiter on their events for the
 /// whole of it, also between the calls: a SetEvent or PulseEvent meanwhile releases it (Wine:
 /// one server select over the handles and the queue; issue 1738). None for a zero timeout,
@@ -1499,7 +1575,7 @@ impl WaitRegistration<'_> {
     }
 }
 
-/// wait_handles (a wait for any of them) under `outer`, a registration from
+/// wait_keys (a wait for any of them) under `outer`, a registration from
 /// `wait_registration` over the same handles, rather than one of its own.
 pub(crate) fn wait_handles_registered(
     ctx: &mut Context,
@@ -1507,33 +1583,23 @@ pub(crate) fn wait_handles_registered(
     ms: u32,
     outer: &WaitRegistration,
 ) -> u32 {
-    if handles.iter().any(|&h| {
-        lock()
-            .objects
-            .alias_access(h)
-            .is_some_and(|a| a & SYNCHRONIZE == 0)
-    }) {
-        set_last_error(ERROR_ACCESS_DENIED);
-        return WAIT_FAILED;
-    }
     let held = WaitRefs::take(handles);
     wait_handles_held(ctx, handles, false, ms, false, held, Some(&outer.waiter))
 }
 
 /// The references a wait holds on its objects, released when the wait ends (before its APCs
-/// run) or when dropped. Handles here are the objects' keys with a count, not slots: a second,
-/// stale CloseHandle of an already closed handle during a wait takes the waiter's reference,
-/// where Wine's handle table would refuse it (dlls/../server/handle.c close_handle) (issue 0697).
+/// run) or when dropped. Handles here are the objects' keys, each with a reference of the
+/// wait's own (issue 0697).
 struct WaitRefs(Vec<HANDLE>);
 
 impl WaitRefs {
     fn take(handles: &[HANDLE]) -> Self {
         let mut k = lock();
-        // The objects' own handles: closing an alias would drop the alias itself.
-        let own: Vec<HANDLE> = handles.iter().map(|&h| k.objects.resolve(h)).collect();
         WaitRefs(
-            own.into_iter()
-                .filter(|&h| match k.objects.get_mut(h).and_then(Object::refs) {
+            handles
+                .iter()
+                .copied()
+                .filter(|&h| match k.objects.object_mut(h).and_then(Object::refs) {
                     Some(refs) => {
                         *refs = refs.saturating_add(1);
                         true
@@ -1548,7 +1614,7 @@ impl WaitRefs {
 impl Drop for WaitRefs {
     fn drop(&mut self) {
         for h in std::mem::take(&mut self.0) {
-            close(h);
+            release(h);
         }
     }
 }
@@ -1578,7 +1644,7 @@ impl<'a> EventWaiter<'a> {
     fn register(&self, k: &mut super::State) {
         let mut added = self.added.take();
         for &h in self.handles {
-            if let Some(Object::Event(e)) = k.objects.get_mut(h)
+            if let Some(Object::Event(e)) = k.objects.object_mut(h)
                 && !e.waiters.contains(&self.tid)
             {
                 e.waiters.push(self.tid);
@@ -1607,7 +1673,7 @@ impl<'a> EventWaiter<'a> {
         let mut wakes: Vec<WakePlan> = Vec::new();
         for (i, &h) in (0u32..).zip(handles) {
             let ours = added.contains(&h);
-            let Some(Object::Event(e)) = k.objects.get_mut(h) else {
+            let Some(Object::Event(e)) = k.objects.object_mut(h) else {
                 continue;
             };
             if ours {
@@ -1651,7 +1717,7 @@ impl Drop for EventWaiter<'_> {
 fn granted_index(handles: &[HANDLE], tid: u32) -> Option<u32> {
     let mut k = lock();
     for (i, &h) in (0u32..).zip(handles) {
-        if let Some(Object::Event(e)) = k.objects.get_mut(h)
+        if let Some(Object::Event(e)) = k.objects.object_mut(h)
             && e.granted.contains(&tid)
         {
             try_claim_granted(e, tid);
@@ -1666,7 +1732,7 @@ fn pulse_counts(handles: &[HANDLE]) -> Vec<Option<u32>> {
     let mut k = lock();
     handles
         .iter()
-        .map(|&h| match k.objects.get_mut(h) {
+        .map(|&h| match k.objects.object_mut(h) {
             Some(Object::Event(e)) => Some(e.pulses),
             _ => None,
         })
@@ -1756,7 +1822,7 @@ fn wait_handles_held(
             // A signal an event handed this wait satisfied it already: that event is the one
             // it returns, whatever comes before it in the list.
             for (i, &h) in handles.iter().enumerate() {
-                if let Some(Object::Event(e)) = k.objects.get_mut(h)
+                if let Some(Object::Event(e)) = k.objects.object_mut(h)
                     && e.granted.contains(&tid)
                 {
                     try_claim_granted(e, tid);
@@ -1792,7 +1858,7 @@ fn wait_handles_held(
             let k = lock();
             let due = handles
                 .iter()
-                .filter_map(|&h| match k.objects.get(h) {
+                .filter_map(|&h| match k.objects.object(h) {
                     Some(Object::Timer(t)) => {
                         t.due.map(|d| (d.wrapping_sub(now) as i32).max(0) as u32)
                     }
@@ -1993,7 +2059,7 @@ fn named(
     let mut k = lock();
     if let Some(name) = &name {
         if let Some(&h) = k.names.get(name) {
-            match k.objects.get_mut(h) {
+            match k.objects.object_mut(h) {
                 Some(obj) if !same_kind(obj) => {
                     drop(k);
                     set_last_error(ERROR_INVALID_HANDLE);
@@ -2002,9 +2068,10 @@ fn named(
                 Some(obj) => {
                     if let Some(refs) = obj.refs() {
                         *refs += 1;
+                        let opened = k.objects.open(h, crate::handle::FULL_ACCESS);
                         drop(k);
                         set_last_error(ERROR_ALREADY_EXISTS);
-                        return h;
+                        return opened.unwrap_or(h); // (found just above)
                     }
                 }
                 None => {}
@@ -2127,7 +2194,7 @@ fn open_named(
         set_last_error(ERROR_FILE_NOT_FOUND);
         return HANDLE::null();
     };
-    let err = match k.objects.get_mut(h) {
+    let err = match k.objects.object_mut(h) {
         Some(obj) if same_kind(obj) => match open_access_error(access, all_access) {
             Some(e) => e,
             None => {
@@ -2136,12 +2203,14 @@ fn open_named(
                 }
                 // A handle of its own with the access granted (Windows and Wine: each open is
                 // a new handle; sync.c 318-323: GENERIC_READ | GENERIC_WRITE can't wait on a
-                // mutex), unless that is all access: then the object's own handle serves.
+                // mutex).
                 let granted = granted_access(access, map);
-                if granted & all_access == all_access {
-                    return h;
-                }
-                return match k.objects.alias(h, granted) {
+                let granted = if granted & all_access == all_access {
+                    crate::handle::FULL_ACCESS
+                } else {
+                    granted
+                };
+                return match k.objects.open(h, granted) {
                     Some(alias) => alias,
                     None => h, // (found just above)
                 };
@@ -2259,38 +2328,82 @@ pub fn OpenWaitableTimerW(
     )
 }
 
-/// DuplicateHandle without DUPLICATE_SAME_ACCESS of a mutex, semaphore or waitable timer (the
-/// objects whose handles carry their access here): a handle with `desired` granted, generic
-/// rights mapped through the type's mapping, and one more reference to the object. All access
-/// is the object's own handle, less an alias (issue 1654). None for other objects.
+/// DuplicateHandle of the object `src` names (`same`: DUPLICATE_SAME_ACCESS, else with
+/// `desired`): a new handle for it, or the error: ERROR_INVALID_HANDLE if `src` names nothing that
+/// can be duplicated (a FindFirstFile handle isn't a kernel object on Windows),
+/// ERROR_ACCESS_DENIED for a file's access its source hasn't.
+///
+/// Mutexes, semaphores, timers and mappings carry their access on the handle: `desired` with
+/// generic rights mapped through the type's mapping (issue 1654). A file's is in file.rs's table,
+/// by handle value. Other objects' duplicates keep the source's access.
 // Wine: dlls/kernelbase/process.c DuplicateHandle -> NtDuplicateObject (server/handle.c
 // duplicate_handle: the access is map_access(access, type mapping) unless DUPLICATE_SAME_ACCESS)
-pub(super) fn duplicate_with_access(src: HANDLE, desired: u32) -> Option<HANDLE> {
+pub(super) fn duplicate(src: HANDLE, desired: u32, same: bool) -> Result<HANDLE, u32> {
     let mut k = lock();
-    let obj = k.objects.get(src)?;
-    let map: &GenericMapping = if is_mutex(obj) {
-        &MUTANT_MAPPING
+    let key = k.objects.resolve(src);
+    let source = k
+        .objects
+        .alias_access(src)
+        .unwrap_or(crate::handle::FULL_ACCESS);
+    let Some(obj) = k.objects.get(src) else {
+        return Err(ERROR_INVALID_HANDLE);
+    };
+    let map: Option<&GenericMapping> = if is_mutex(obj) {
+        Some(&MUTANT_MAPPING)
     } else if is_semaphore(obj) {
-        &SEMAPHORE_MAPPING
+        Some(&SEMAPHORE_MAPPING)
     } else if is_timer(obj) {
-        &TIMER_MAPPING
+        Some(&TIMER_MAPPING)
     } else if matches!(obj, Object::FileMapping(_)) {
-        &SECTION_MAPPING
+        Some(&SECTION_MAPPING)
     } else {
-        return None;
+        None
     };
-    let all_access = map[3];
-    let granted = granted_access(desired, map);
-    let own = k.objects.resolve(src);
-    let h = if granted & all_access == all_access {
-        own
-    } else {
-        k.objects.alias(own, granted)?
+    if matches!(obj, Object::FindHandle(_)) {
+        return Err(ERROR_INVALID_HANDLE);
+    }
+    let is_file = matches!(obj, Object::File(_));
+    if is_file && !same && !super::file::may_copy_access(src.to_raw(), desired) {
+        return Err(5); // ERROR_ACCESS_DENIED
+    }
+    let access = match map {
+        Some(map) if !same => {
+            let granted = granted_access(desired, map);
+            if granted & map[3] == map[3] {
+                crate::handle::FULL_ACCESS
+            } else {
+                granted
+            }
+        }
+        _ => source,
     };
-    if let Some(refs) = k.objects.get_mut(h).and_then(Object::refs) {
+    if !same && map.is_none() && !is_file {
+        crate::faked::faked!(
+            kind: "differs",
+            "kernel32",
+            "DuplicateHandle without DUPLICATE_SAME_ACCESS: a duplicate of an object other than a file, mutex, semaphore, timer or mapping keeps the source's access, not dwDesiredAccess"
+        );
+    }
+    let Some(dup) = k.objects.open(key, access) else {
+        return Err(ERROR_INVALID_HANDLE);
+    };
+    if let Some(refs) = k.objects.object_mut(key).and_then(Object::refs) {
         *refs = refs.wrapping_add(1);
     }
-    Some(h)
+    if is_file {
+        super::file::copy_access(src.to_raw(), dup.to_raw(), (!same).then_some(desired));
+    }
+    Ok(dup)
+}
+
+/// DuplicateHandle of GetCurrentThread(): a new handle for the thread kept under `key`.
+pub(super) fn duplicate_thread(key: HANDLE) -> Option<HANDLE> {
+    let mut k = lock();
+    let dup = k.objects.open(key, crate::handle::FULL_ACCESS)?;
+    if let Some(refs) = k.objects.object_mut(key).and_then(Object::refs) {
+        *refs = refs.wrapping_add(1);
+    }
+    Some(dup)
 }
 
 fn is_event(o: &Object) -> bool {
@@ -2388,9 +2501,20 @@ pub fn CreateEventW(
 /// Change an event's state; false if `h` isn't one. If `wake`, prepare a per-object `WakePlan`
 /// while holding `kernel32::lock()` and return it to fire after the lock drops.
 fn set_event_wake(h: HANDLE, wake: bool, f: impl FnOnce(&mut Event, &[u32])) -> (bool, WakePlan) {
-    let mut k = lock();
+    let k = lock();
+    let key = k.objects.resolve(h);
+    wake_event(k, key, wake, f)
+}
+
+/// set_event_wake of the event kept under `key`, under the lock `k`.
+fn wake_event(
+    mut k: super::state::Lock,
+    key: HANDLE,
+    wake: bool,
+    f: impl FnOnce(&mut Event, &[u32]),
+) -> (bool, WakePlan) {
     let suspended = suspended_threads(&k);
-    let (ok, plan) = match k.objects.get_mut(h) {
+    let (ok, plan) = match k.objects.object_mut(key) {
         Some(Object::Event(e)) => {
             f(e, &suspended);
             let plan = if wake {
@@ -2421,6 +2545,26 @@ fn set_event_wake(h: HANDLE, wake: bool, f: impl FnOnce(&mut Event, &[u32])) -> 
 /// event.
 pub(crate) fn signal_event(h: HANDLE) -> bool {
     let (ok, plan) = set_event_wake(h, true, Event::set);
+    if ok {
+        plan.fire();
+        maybe_gil_signal();
+    }
+    ok
+}
+
+/// What a pending request keeps of its event `h` (0: none): the number of the event's object, for
+/// `signal_event_object`. The event is then set also when `h` itself was closed and a duplicate
+/// is left, as Windows' requests hold the object.
+pub(super) fn event_object(h: u32) -> u32 {
+    if h == 0 {
+        return 0;
+    }
+    lock().objects.resolve(HANDLE::from_raw(h)).to_raw()
+}
+
+/// signal_event of the event object `key` (`event_object`), if any handle of it is still open.
+pub(super) fn signal_event_object(key: u32) -> bool {
+    let (ok, plan) = wake_event(lock(), HANDLE::from_raw(key), true, Event::set);
     if ok {
         plan.fire();
         maybe_gil_signal();
@@ -2672,7 +2816,7 @@ pub fn thread_ended(handle: HANDLE, tid: u32, code: u32) {
             }
         }
     }
-    let last = match k.objects.get_mut(handle) {
+    let last = match k.objects.object_mut(handle) {
         Some(Object::Thread(t)) => {
             t.exit_code = Some(code);
             t.lower();
@@ -2851,15 +2995,16 @@ mod wait_ref_tests {
                 // During a wait the waiter's reference keeps the object through a close.
                 add_ref(h); // as wait_handles_ex does
                 close(h);
-                assert!(lock().objects.get(h).is_some());
-                close(h);
-                assert!(lock().objects.get(h).is_none());
+                assert!(lock().objects.object(h).is_some());
+                release(h);
+                assert!(lock().objects.object(h).is_none());
             },
         );
     }
 
     /// Issue 0670 as msvcrt's _beginthread meets it: another thread closes the waited handle
-    /// (as _endthread does) and then signals the object, all during a wait. The waiter's own
+    /// (as _endthread does) and then signals the object through a duplicate, which it closes
+    /// too, all during a wait. The waiter's own
     /// reference keeps the object, so the wait sees the signal (WAIT_OBJECT_0); without it the
     /// object would be gone and the wait would fail (Wine 12: msvcrt_batch7's "wait on running
     /// _beginthread handle=0").
@@ -2877,6 +3022,18 @@ mod wait_ref_tests {
                     false,
                     crate::Ptr::new(0),
                 );
+                let me = u32::MAX; // GetCurrentProcess()
+                assert!(crate::kernel32::DuplicateHandle(
+                    &mut ctx,
+                    me,
+                    h.to_raw(),
+                    me,
+                    0x2000,
+                    0,
+                    false,
+                    2 // DUPLICATE_SAME_ACCESS
+                ));
+                let dup = HANDLE::from_raw(ctx.memory.read::<u32>(0x2000));
                 let tid = ctx.thread_id;
                 let (_t, _) = lock().create_thread(&mut ctx, "closer".into(), false, move |ctx| {
                     // Not before the other thread waits: it may start first.
@@ -2884,11 +3041,12 @@ mod wait_ref_tests {
                         crate::kernel32::Sleep(ctx, 1);
                     }
                     assert!(crate::kernel32::CloseHandle(ctx, h));
-                    assert!(SetEvent(ctx, h), "the waiter's reference keeps the event");
+                    assert!(SetEvent(ctx, dup));
+                    assert!(crate::kernel32::CloseHandle(ctx, dup));
                 });
                 assert_eq!(WaitForSingleObject(&mut ctx, h, INFINITE), WAIT_OBJECT_0);
                 // The waiter's reference was the last: the event is gone now.
-                assert!(lock().objects.get(h).is_none());
+                assert!(lock().objects.object(h).is_none());
             },
         );
     }

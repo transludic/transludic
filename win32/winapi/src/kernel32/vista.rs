@@ -2056,12 +2056,13 @@ fn existing_mapping(name: &Option<String>) -> Option<HANDLE> {
     let name = name.as_ref()?;
     let mut k = lock();
     let h = *k.names.get(name)?;
-    match k.objects.get_mut(h) {
+    match k.objects.object_mut(h) {
         Some(Object::FileMapping(m)) => {
             m.refs = m.refs.saturating_add(1);
+            let opened = k.objects.open(h, crate::handle::FULL_ACCESS).unwrap_or(h);
             drop(k);
             set_last_error(ERROR_ALREADY_EXISTS);
-            Some(h)
+            Some(opened)
         }
         Some(_) => {
             drop(k);
@@ -2244,8 +2245,9 @@ fn create_file_mapping(
         None
     };
     drop(f);
+    let file = k.objects.resolve(hFile);
     let h = k.objects.add(Object::FileMapping(FileMapping {
-        file: hFile,
+        file,
         size,
         memory: None,
         protect: base_protect,
@@ -2379,7 +2381,7 @@ fn map_view_internal(
     }
     let len = len as u32;
     let desc = format!("view {hFileMappingObject:?}+{offset:#x}");
-    let Some(Object::File(file)) = k.objects.get_mut(file_h) else {
+    let Some(Object::File(file)) = k.objects.object_mut(file_h) else {
         drop(k);
         set_last_error(ERROR_INVALID_HANDLE);
         return (0, 0);
@@ -2511,7 +2513,9 @@ fn map_view_internal(
     }
     drop(read);
     let view_path = host_path.as_ref().map(|p| p.to_string_lossy().into_owned());
-    super::k32file3::view_mapped(hFileMappingObject.to_raw(), addr);
+    // (The holders go by the mapping's own number, not by a duplicate's or an opened handle.)
+    let mapping = k.objects.resolve(hFileMappingObject).to_raw();
+    super::k32file3::view_mapped(mapping, addr);
     drop(k);
     let mapped_len = runtime::round_to_page(alloc_len);
     let view_len = if layout_image { mapped_len } else { alloc_len };
@@ -2863,7 +2867,7 @@ fn flush_file_view_range(
     };
     let same_file = super::file::handle_path(backing.file_handle.to_raw())
         .is_some_and(|p| backing.host_path.as_ref() == Some(&p));
-    if same_file && let Some(Object::File(file)) = k.objects.get(backing.file_handle) {
+    if same_file && let Some(Object::File(file)) = k.objects.object(backing.file_handle) {
         let mut file = file.get();
         let saved = file.stream_position();
         let written = write_to(&mut file);
@@ -3425,7 +3429,8 @@ mod tests {
                 assert!(!h1.is_null());
                 assert_eq!(crate::kernel32::last_error(), 0);
                 let h2 = create(&mut ctx, 0x1000);
-                assert_eq!(h2, h1);
+                assert!(!h2.is_null());
+                assert_ne!(h2, h1, "a handle of its own (issue 3590)");
                 assert_eq!(crate::kernel32::last_error(), ERROR_ALREADY_EXISTS);
 
                 let view = MapViewOfFile(&mut ctx, h1, 6, 0, 0, 0);

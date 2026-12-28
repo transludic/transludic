@@ -50,13 +50,14 @@ static PORTS: Mutex<Option<HashMap<u32, VecDeque<Packet>>>> = Mutex::new(None);
 static ASSOCIATED: Mutex<Option<HashMap<u32, (u32, u64)>>> = Mutex::new(None);
 
 /// `f` on `port`'s queue if the port is open: in PORTS and still an object in the handle table.
+/// `port` is the object's key (`port_key`), here and in PORTS and ASSOCIATED.
 /// An object can go without CloseHandle's `forget` (its last reference a wait's: event.rs
 /// WaitRefs); its stale queue is dropped here, and waiters look again. Handle values are never
 /// reused (handle.rs `reserve`), so a live object under the handle is the port's own.
 fn with_queue<R>(port: u32, f: impl FnOnce(&mut VecDeque<Packet>) -> R) -> Option<R> {
     // The kernel32 lock is taken and dropped before PORTS: never both at once.
     let live = matches!(
-        lock().objects.get(HANDLE::from_raw(port)),
+        lock().objects.object(HANDLE::from_raw(port)),
         Some(Object::Event(_))
     );
     let mut ports = PORTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -72,8 +73,15 @@ fn with_queue<R>(port: u32, f: impl FnOnce(&mut VecDeque<Packet>) -> R) -> Optio
     p.get_mut(&port).map(f)
 }
 
-fn is_port(port: u32) -> bool {
-    with_queue(port, |_| ()).is_some()
+/// The key of the port the handle `port` names, if it names one.
+fn port_key(port: u32) -> Option<u32> {
+    let key = {
+        let k = lock();
+        let handle = HANDLE::from_raw(port);
+        k.objects.get(handle)?;
+        k.objects.resolve(handle).to_raw()
+    };
+    with_queue(key, |_| ()).map(|()| key)
 }
 
 /// Queue `packet` on `port`, if it is still open; waiters look again.
@@ -113,14 +121,10 @@ pub(super) fn completed(ctx: &mut Context, handle: u32, ov: u32, status: u32, by
     else {
         return;
     };
-    // On Windows a set low bit in hEvent means "no packet"; handles here are numbered 1, 2,
-    // 3..., so the bit is part of an ordinary event handle and can't be read as that flag.
-    if ctx.memory.read::<u32>(ov.wrapping_add(16)) & 1 != 0 {
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "completion port: an OVERLAPPED whose hEvent has its low bit set still queues a packet (handles here are odd as often as even)"
-        );
+    // A set low bit in hEvent keeps the packet off the port (Microsoft's
+    // GetQueuedCompletionStatus page; testdata/overlapped_apc.wine.txt, "port, event | 1").
+    if super::overlapped::Overlapped::new(ctx, ov).event(ctx) & 1 != 0 {
+        return;
     }
     queue(
         port,
@@ -178,16 +182,17 @@ fn associate(file: u32, port: u32, key: u64) -> u32 {
         }
     }
     let overlapped = super::iocb::is_overlapped(file);
-    // is_port takes the kernel32 lock: before ASSOCIATED, never under it.
-    let port_ok = is_port(port);
+    let file = crate::handle::key_of(file);
+    // port_key takes the kernel32 lock: before ASSOCIATED, never under it.
+    let port = port_key(port);
     let mut assoc = ASSOCIATED.lock().unwrap_or_else(|e| e.into_inner());
     let assoc = assoc.get_or_insert_with(Default::default);
     if !overlapped || assoc.contains_key(&file) {
         return ERROR_INVALID_PARAMETER;
     }
-    if !port_ok {
+    let Some(port) = port else {
         return ERROR_INVALID_HANDLE;
-    }
+    };
     assoc.insert(file, (port, key));
     0
 }
@@ -258,10 +263,10 @@ pub fn GetQueuedCompletionStatus(
     if lpOverlapped.addr != 0 {
         write_ptr(ctx, lpOverlapped.addr, 0);
     }
-    if !is_port(port) {
+    let Some(port) = port_key(port) else {
         set_last_error(ERROR_INVALID_HANDLE);
         return false;
-    }
+    };
     let deadline =
         (dwMilliseconds != INFINITE).then(|| host::host().time().wrapping_add(dwMilliseconds));
     let got = crate::gil::wait_until(
@@ -317,7 +322,7 @@ pub fn PostQueuedCompletionStatus(
         bytes: dwNumberOfBytesTransferred,
         error: 0,
     };
-    if !queue(CompletionPort.to_raw(), packet) {
+    if !port_key(CompletionPort.to_raw()).is_some_and(|port| queue(port, packet)) {
         set_last_error(ERROR_INVALID_HANDLE);
         return false;
     }
@@ -619,7 +624,7 @@ mod tests {
                             Sleep(ctx, 1);
                         }
                         assert!(CloseHandle(ctx, port));
-                        assert!(lock().objects.get(port).is_some(), "held by the wait");
+                        assert!(lock().objects.object(port).is_some(), "held by the wait");
                     });
                 // Wait for the closer alongside the port. The wait must hold its reference
                 // until after CloseHandle, even if the closer takes a long time to run.
@@ -627,7 +632,7 @@ mod tests {
                     super::super::event::wait_handles(&mut ctx, &[port, closer], false, INFINITE),
                     1
                 );
-                assert!(lock().objects.get(port).is_none());
+                assert!(lock().objects.object(port).is_none());
 
                 let (ok, err, _, _, ov) = get(&mut ctx, port, 0);
                 assert!(!ok);

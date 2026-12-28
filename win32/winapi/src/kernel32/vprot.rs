@@ -250,8 +250,8 @@ pub fn range_allows(addr: u32, len: u32, write: bool) -> bool {
 }
 
 /// Whether WriteProcessMemory may write all of [addr, addr + len): as range_allows, and an
-/// executable page too, writable or not (Microsoft's WriteProcessMemory page; the recording in
-/// w64_review1_wine_probe.txt).
+/// executable page too, writable or not (recorded in w64_review1_wine_probe.txt; Wine's
+/// test dlls/kernel32/tests/virtual.c).
 pub fn range_patchable(addr: u32, len: u32) -> bool {
     pages_allow(addr, len, Access::Patch)
 }
@@ -281,7 +281,7 @@ fn pages_allow(addr: u32, len: u32, kind: Access) -> bool {
         if ok && p & 0x100 != 0 {
             crate::faked::faked!(
                 "kernel32",
-                "ReadFile/WriteFile: PAGE_GUARD on a buffer is ignored (Windows faults or clears the guard page)"
+                "ReadFile/WriteFile/WriteProcessMemory: PAGE_GUARD on a buffer is ignored (Windows faults or clears the guard page)"
             );
         }
         ok

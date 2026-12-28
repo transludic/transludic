@@ -252,6 +252,12 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("oleaut32", oleaut32::IErrorInfo::EXPORTS),
     ("oleaut32", oleaut32::ICreateErrorInfo::EXPORTS),
     ("oleaut32", oleaut32::ISupportErrorInfo::EXPORTS),
+    // WMI's objects (CoCreateInstance(CLSID_WbemLocator); wbemprox.rs), for a layout that opts
+    // in with "dynamic wbemprox", last, so no program's builtins renumber.
+    ("wbemprox", wbemprox::IWbemLocator::EXPORTS),
+    ("wbemprox", wbemprox::IWbemServices::EXPORTS),
+    ("wbemprox", wbemprox::IEnumWbemClassObject::EXPORTS),
+    ("wbemprox", wbemprox::IWbemClassObject::EXPORTS),
 ];
 
 /// Every dll's dynamic exports: DYNAMIC_EXPORTS, then the extern modules' (whose functions may

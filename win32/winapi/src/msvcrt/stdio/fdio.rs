@@ -86,15 +86,14 @@ pub fn _dup2(ctx: &mut Context, od: i32, nd: i32) -> i32 {
     if state().fd(nd).is_some() {
         fd_close(ctx, nd);
     }
-    // The new descriptor's handle: kernel32's duplicate (the same value, one more reference:
-    // a file closes with the last of them, a pipe end once its count is gone).
-    if let Target::File(h) | Target::Pipe(h) = copy.target {
-        const DUPLICATE_SAME_ACCESS: u32 = 2;
-        let me = kernel32::CURRENT_PROCESS_HANDLE;
-        if !kernel32::DuplicateHandle(ctx, me, h, me, 0, 0, false, DUPLICATE_SAME_ACCESS) {
-            super::super::path::set_oserr(ctx, kernel32::last_error());
+    // The new descriptor's handle: kernel32's duplicate, a value of its own.
+    let mut copy = copy;
+    if let Target::File(h) | Target::Pipe(h) = &mut copy.target {
+        let Some(dup) = kernel32::duplicate_same_access(*h) else {
+            super::super::path::set_oserr(ctx, 6); // ERROR_INVALID_HANDLE
             return -1;
-        }
+        };
+        *h = dup;
     }
     let handle = target_handle(&copy.target);
     state().fds_set(nd, copy);

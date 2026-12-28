@@ -298,10 +298,8 @@ fn registration_holds_its_object() {
             ));
             let dup = HANDLE::from_raw(ctx.memory.read::<u32>(dup_at));
             assert!(!dup.is_null());
-            // (Windows hands out a new handle value; here a duplicate is the same handle with
-            // one more reference to the object: a faked! "differs" in process.rs DuplicateHandle
-            // ("DuplicateHandle of an event, semaphore or thread"). Either way it stays open
-            // once the first is closed.)
+            // A handle of its own: it stays open once the first is closed.
+            assert_ne!(dup, handle);
             assert!(super::CloseHandle(ctx, handle));
             for round in 0..2 {
                 assert!(super::SetEvent(ctx, dup), "round {round}");
@@ -311,11 +309,11 @@ fn registration_holds_its_object() {
                 });
             }
             assert!(super::CloseHandle(ctx, dup));
-            // (Handles here are their objects' keys: the registration's own reference.)
-            assert!(super::lock().objects.get(handle).is_some());
+            // The registration's own reference keeps the object, under its first handle's number.
+            assert!(super::lock().objects.object(handle).is_some());
             assert!(super::UnregisterWait(ctx, w.to_raw()));
             wait_until(ctx, "the object to go", || {
-                super::lock().objects.get(handle).is_none()
+                super::lock().objects.object(handle).is_none()
             });
         },
     );

@@ -90,7 +90,9 @@ pub fn TerminateThread(ctx: &mut Context, hThread: crate::HANDLE, dwExitCode: u3
     if hThread.to_raw() == ctx.thread_handle {
         crate::kernel32::exit_thread(ctx, dwExitCode);
     }
-    let (tid, ended) = match crate::kernel32::lock().objects.get_mut(hThread) {
+    let mut k = crate::kernel32::lock();
+    let key = super::thread::thread_key(&k, ctx, hThread);
+    let (tid, ended) = match k.objects.object_mut(key) {
         Some(crate::kernel32::Object::Thread(t)) => {
             let ended = t.exit_code.is_some();
             if ended {
@@ -103,6 +105,7 @@ pub fn TerminateThread(ctx: &mut Context, hThread: crate::HANDLE, dwExitCode: u3
             return false;
         }
     };
+    drop(k);
     if ended {
         return true;
     }
@@ -122,7 +125,7 @@ pub fn TerminateThread(ctx: &mut Context, hThread: crate::HANDLE, dwExitCode: u3
         );
         return true;
     }
-    super::thread::terminate_other(hThread, tid, dwExitCode);
+    super::thread::terminate_other(key, tid, dwExitCode);
     true
 }
 

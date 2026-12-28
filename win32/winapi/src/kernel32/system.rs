@@ -795,10 +795,13 @@ fn open_file_mapping(name: &str) -> u32 {
         super::set_last_error(2); // ERROR_FILE_NOT_FOUND
         return 0;
     };
-    match k.objects.get_mut(h) {
+    match k.objects.object_mut(h) {
         Some(super::Object::FileMapping(m)) => {
             m.refs = m.refs.saturating_add(1);
-            h.to_raw()
+            k.objects
+                .open(h, crate::handle::FULL_ACCESS)
+                .unwrap_or(h)
+                .to_raw()
         }
         _ => {
             drop(k);

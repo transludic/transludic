@@ -249,7 +249,10 @@ fn register_wait(
         // guest may close), held until the thread ends: closing the guest's handle meanwhile
         // doesn't end the object under the wait. Wine: dlls/ntdll/threadpool.c
         // TpSetWait -> NtDuplicateObject(DUPLICATE_SAME_ACCESS) of the wait's handle (issue 1989).
-        let own = lock().objects.resolve(hObject);
+        // (By its key: for a console handle, the key of the input event behind it.)
+        let own = super::event::keys_for_wait(&[hObject])
+            .and_then(|keys| keys.first().copied())
+            .unwrap_or(hObject);
         super::add_ref(own);
         (Some(own), dwMilliseconds)
     } else if lock().objects.get(hObject).is_some()
@@ -316,7 +319,7 @@ fn register_wait(
             if w.state().cancelled {
                 break;
             }
-            let r = super::event::wait_handles(ctx, &handles, false, ms);
+            let r = super::event::wait_keys(ctx, &handles, false, ms);
             // A satisfied wait (the object claimed: an auto-reset event reset, a mutex owned) or
             // a timeout grants its callback here, unless UnregisterWait came first: a callback
             // granted before it still runs, and UnregisterWait reports ERROR_IO_PENDING (issue
@@ -381,9 +384,9 @@ fn register_wait(
             crate::gil::yield_now();
         }
         if let Some(o) = object {
-            super::event::close(o);
+            super::event::release(o);
         }
-        super::event::close(w.cancel);
+        super::event::release(w.cancel);
     });
     if thread.is_null() {
         // Nothing will wait: no handle (create_thread set ERROR_NOT_ENOUGH_MEMORY), and both
@@ -393,10 +396,10 @@ fn register_wait(
         if let Some((out, old)) = saved {
             write_ptr(ctx, out, old);
         }
-        super::event::close(cancel);
+        super::event::release(cancel);
         super::event::close(cancel);
         if let Some(o) = object {
-            super::event::close(o);
+            super::event::release(o);
         }
         set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return HANDLE::null();
@@ -476,7 +479,7 @@ fn unregister(ctx: &mut Context, WaitHandle: u32, completion: u32) -> bool {
 /// it waits for a callback running on another thread, and is then TRUE. An event is signalled
 /// once no callback runs: at once (TRUE), or as the running one returns (FALSE with
 /// ERROR_IO_PENDING on another thread).
-// Wine's test dlls/ntdll/tests/threadpool.c (RtlDeregisterWaitEx with NULL, INVALID_HANDLE_VALUE
+// Wine: its test dlls/ntdll/tests/threadpool.c (RtlDeregisterWaitEx with NULL, INVALID_HANDLE_VALUE
 // and an event, before the wait expired, after it and while the callback runs).
 #[win32_derive::dllexport]
 pub fn UnregisterWaitEx(ctx: &mut Context, WaitHandle: u32, CompletionEvent: u32) -> bool {

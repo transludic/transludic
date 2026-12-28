@@ -953,17 +953,14 @@ fn abort_if_hung_fails_at_once() {
             let (h, wl, g) = (hwnd.clone(), log.clone(), go.clone());
             let t = spawn(WORKER, &done, move |ctx| {
                 install(&wl, |_, _, _| 1);
-                h.store(window(ctx), Ordering::SeqCst);
+                let hwnd = window(ctx);
                 PeekMessageA(ctx, Ptr::new(MSGP), HWND::null(), 0, 0, PM_REMOVE);
-                // Hung: 6 s without a look at its messages, then it pumps until told.
-                for _ in 0..60 {
-                    crate::kernel32::Sleep(ctx, 100);
-                }
-                loop {
+                h.store(hwnd, Ordering::SeqCst);
+                // Hung: no look at its messages until told (a fixed time ran out before the
+                // send on a loaded machine), then it pumps.
+                wait_for(ctx, &g);
+                for _ in 0..20 {
                     PeekMessageA(ctx, Ptr::new(MSGP), HWND::null(), 0, 0, PM_REMOVE);
-                    if g.load(Ordering::SeqCst) {
-                        break;
-                    }
                     crate::kernel32::Sleep(ctx, 5);
                 }
             });

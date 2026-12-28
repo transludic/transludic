@@ -106,7 +106,7 @@ pub(super) fn conflicts(key: &str, access: u32, share: u32) -> bool {
         let k = super::lock();
         against
             .into_iter()
-            .partition(|&h| k.objects.get(crate::HANDLE::from_raw(h)).is_some())
+            .partition(|&h| k.objects.object(crate::HANDLE::from_raw(h)).is_some())
     };
     for h in gone {
         forget(h);
@@ -161,11 +161,12 @@ fn held(name: &str, which: impl Fn(&Open) -> bool) -> bool {
     let k = super::lock();
     holders
         .iter()
-        .any(|&h| k.objects.get(crate::HANDLE::from_raw(h)).is_some())
+        .any(|&h| k.objects.object(crate::HANDLE::from_raw(h)).is_some())
 }
 
 /// The key `handle` was recorded under (None: not a CreateFile handle share.rs records).
 pub(super) fn key_for(handle: u32) -> Option<String> {
+    let handle = crate::handle::key_of(handle);
     let opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
     opens
         .iter()
@@ -175,6 +176,7 @@ pub(super) fn key_for(handle: u32) -> Option<String> {
 
 /// Whether `handle` is a CreateFile handle share.rs records.
 pub(super) fn recorded(handle: u32) -> bool {
+    let handle = crate::handle::key_of(handle);
     let opens = OPENS.lock().unwrap_or_else(|e| e.into_inner());
     !opens.is_empty() && opens.iter().any(|o| o.handle == handle)
 }

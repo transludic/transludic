@@ -276,7 +276,13 @@ mod tests_drives;
 #[cfg(test)]
 mod tests_dup_access;
 #[cfg(test)]
+mod tests_dup_fetch;
+#[cfg(test)]
+mod tests_dup_handle;
+#[cfg(test)]
 mod tests_dup_mapping_access;
+#[cfg(test)]
+mod tests_dup_review1;
 #[cfg(test)]
 mod tests_env_a;
 #[cfg(test)]
@@ -401,6 +407,8 @@ mod tests_oem;
 mod tests_overlapped;
 #[cfg(all(test, feature = "x64"))]
 mod tests_overlapped_x64;
+#[cfg(test)]
+mod tests_ovl_apc;
 #[cfg(test)]
 mod tests_path_long;
 #[cfg(test)]

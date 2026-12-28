@@ -1070,7 +1070,7 @@ fn highest_address64() -> u64 {
 /// The size of a 64-bit program's address space, from the lowest application address to the
 /// highest (GlobalMemoryStatusEx's ullTotalVirtual).
 pub(crate) fn address_space64() -> u64 {
-    highest_address64().saturating_sub(u64::from(LOWEST_ADDRESS) - 1)
+    highest_address64().saturating_sub(u64::from(LOWEST_ADDRESS).saturating_sub(1))
 }
 
 /// A 64-bit program's SYSTEM_INFO, 48 bytes (mingw's sysinfoapi.h declaration: the two
@@ -1400,14 +1400,21 @@ pub fn SetThreadAffinityMask(ctx: &mut Context, hThread: u32, dwThreadAffinityMa
     1
 }
 
+/// GetProcessAffinityMask: the one processor GetSystemInfo reports, for this process and its
+/// children. A handle that is no process is ERROR_INVALID_HANDLE and writes nothing.
+// Microsoft: "GetProcessAffinityMask function" (both masks are DWORD_PTR); Wine: its recorded
+// behaviour (testdata/affinity.wine.txt, the same in both widths).
 #[win32_derive::dllexport]
 pub fn GetProcessAffinityMask(
     ctx: &mut Context,
-    _hProcess: u32,
+    hProcess: u32,
     lpProcessAffinityMask: u32,
     lpSystemAffinityMask: u32,
 ) -> bool {
-    // Both are DWORD_PTR.
+    if !super::selfproc::is_current(hProcess) && super::child::child_of(hProcess, false).is_none() {
+        set_last_error(6); // ERROR_INVALID_HANDLE
+        return false;
+    }
     for p in [lpProcessAffinityMask, lpSystemAffinityMask] {
         if p != 0 && !crate::guest::write_ptr(ctx, p, 1) {
             crate::guest::bad_pointer("GetProcessAffinityMask", p);
@@ -1549,6 +1556,23 @@ pub fn ReadProcessMemory(
     true
 }
 
+/// FlushInstructionCache: nothing is left to do here. The interpreter compares a block's bytes
+/// with memory before it runs it, and the JIT compares its code again after a builtin has
+/// returned (runtime code_epoch.rs), so the bytes the program wrote are what runs next.
+/// Any handle and any range is TRUE, and the last error stays.
+// Microsoft: "FlushInstructionCache function (processthreadsapi.h)"; Wine: its recorded
+// behaviour (flush_icache.wine.txt, flush_icache.w64.wine.txt)
+// provenance: clean Microsoft's documentation and the recordings
+#[win32_derive::dllexport]
+pub fn FlushInstructionCache(
+    _ctx: &mut Context,
+    _hProcess: u32,
+    _lpBaseAddress: crate::Uptr,
+    _dwSize: crate::Uptr,
+) -> bool {
+    true
+}
+
 /// Writing this process's own memory. A handle that is no process is ERROR_INVALID_HANDLE. A
 /// source that can't be read is ERROR_PARTIAL_COPY with a count of 0; a destination that can't
 /// be written (NULL, unmapped, reserved, PAGE_READONLY, PAGE_NOACCESS; an executable page can
@@ -1658,16 +1682,17 @@ fn open_event(name: Option<String>) -> u32 {
         set_last_error(2); // ERROR_FILE_NOT_FOUND
         return 0;
     };
-    match k.objects.get_mut(h) {
+    match k.objects.object_mut(h) {
         Some(obj @ super::Object::Event(_)) => {
             if let Some(refs) = obj.refs() {
                 *refs = refs.wrapping_add(1);
             }
+            let opened = k.objects.open(h, crate::handle::FULL_ACCESS).unwrap_or(h);
             drop(k);
             if super::xproc::linked() {
                 super::event::note_xproc_named_event();
             }
-            h.to_raw()
+            opened.to_raw()
         }
         _ => {
             drop(k);
