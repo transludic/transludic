@@ -1419,3 +1419,7 @@ fn a_pointer_above_4_gb_in_the_mode_information() {
     let (status, _) = p.crypt(Api::Encrypt, key, PLAIN, 16, INFO, (0, 0), CIPHER, 64, 0);
     assert_eq!(status, STATUS_INVALID_PARAMETER);
 }
+
+#[cfg(test)]
+#[path = "tests_vector.rs"]
+mod vector;
