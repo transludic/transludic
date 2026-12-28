@@ -631,6 +631,52 @@ pub fn run(exe: &EXEData) {
 /// Unit tests that call builtins' wrappers: a thread context over a small guest memory, whose
 /// only code is a return address (`RET`) for the wrappers to jump to.
 // Also for the split-out crates' tests (feature test-util: deusex-web traces/winsplit/DESIGN.md).
+/// The recorded runs of ticket 3625 (Wine 12, 32- and 64-bit: the probes doom30.c and undec.c),
+/// for the tests of winapi and of the split-out crates.
+#[cfg(any(test, feature = "test-util"))]
+pub mod recorded3625 {
+    pub const DOOM: &str = include_str!("user32/testdata/doom30.wine.txt");
+    pub const DOOM64: &str = include_str!("user32/testdata/doom30.w64.wine.txt");
+    pub const UNDEC: &str = include_str!("user32/testdata/undec.wine.txt");
+    pub const UNDEC64: &str = include_str!("user32/testdata/undec.w64.wine.txt");
+
+    /// What follows "`label`: " on the `nth` line (from 0) that starts with it.
+    #[track_caller]
+    pub fn nth(text: &'static str, label: &str, nth: usize) -> &'static str {
+        let found = text
+            .lines()
+            .filter_map(|l| l.strip_prefix(label)?.strip_prefix(": "))
+            .nth(nth);
+        match found {
+            Some(rest) => rest,
+            None => panic!("no row {label:?} number {nth}"),
+        }
+    }
+
+    /// What follows "`label`: " on the first line that starts with it.
+    #[track_caller]
+    pub fn row(text: &'static str, label: &str) -> &'static str {
+        nth(text, label, 0)
+    }
+
+    /// The picture under the row `label`: its 14 lines of 24 pixels.
+    #[track_caller]
+    pub fn picture(text: &'static str, label: &str) -> Vec<&'static str> {
+        let mut lines = text.lines();
+        let found = lines.any(|l| {
+            l.strip_prefix(label)
+                .is_some_and(|rest| rest.starts_with(": "))
+        });
+        assert!(found, "no row {label:?}");
+        let rows: Vec<&'static str> = lines.take(14).map(str::trim).collect();
+        assert!(
+            rows.len() == 14 && rows.iter().all(|r| r.len() == 24),
+            "no picture under {label:?}"
+        );
+        rows
+    }
+}
+
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util {
     use runtime::{CPU, Cont, ContFn, Context, Memory};
