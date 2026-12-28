@@ -7,7 +7,8 @@
 //! quiet real network (ws2_32/null_net.rs: blocking receives and select wait, stream connects are
 //! refused, overlapped receives stay pending until closesocket). The host is "localhost" at 127.0.0.1. Nothing touches the host's network.
 //! It does less than Wine (no traffic at all) and is registered as faked when it starts.
-//! `THESEUS_NET` picks how it starts:
+//! `THESEUS_NET` picks how it starts (a person's launcher asks for `host` when it is unset and
+//! somebody is at the run: net_choice.rs):
 //! - unset (the default, issue 2116: Crysis's CryNetwork exits when WSAStartup is refused, and an
 //!   offline game must start without a hidden variable): the null network runs from a successful
 //!   WSAStartup to the WSACleanup that matches the last one (Wine's num_startup count). Outside
@@ -24,14 +25,14 @@
 
 #![allow(non_snake_case)]
 
-use crate::ws2_32;
+use crate::{net_choice, ws2_32};
 use runtime::Context;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{LazyLock, Once, OnceLock};
 
 /// The network THESEUS_NET picks (see above).
 #[derive(Clone, Copy, PartialEq)]
-enum Net {
+pub(crate) enum Net {
     /// Unset: the null network between WSAStartup and the last WSACleanup.
     Counted,
     /// `null`: the null network always.
@@ -45,37 +46,89 @@ enum Net {
     Host,
 }
 
-/// Unset, `null`, `loopback` and `host` give a network; `off` and any other value (warned about,
-/// once: LazyLock) refuse, as before the default changed.
-static NET: LazyLock<Net> = LazyLock::new(|| match host::env_var("THESEUS_NET").as_deref() {
-    None => Net::Counted,
-    Some("null") => Net::Null,
-    Some("off") => Net::Off,
-    #[cfg(all(unix, not(target_family = "wasm")))]
-    Some("loopback") => repeatable(Net::Loopback),
-    #[cfg(all(unix, not(target_family = "wasm")))]
-    Some("host") => repeatable(Net::Host),
-    Some(other) => {
-        log::warn!(
-            "wsock32: THESEUS_NET={other:?} is not a network here: no network (WSAStartup refused)"
-        );
-        Net::Off
+impl Net {
+    /// THESEUS_NET's value; None for one that names no network here.
+    pub(crate) fn named(value: &str) -> Option<Net> {
+        match value {
+            "null" => Some(Net::Null),
+            "off" => Some(Net::Off),
+            #[cfg(all(unix, not(target_family = "wasm")))]
+            "loopback" => Some(Net::Loopback),
+            #[cfg(all(unix, not(target_family = "wasm")))]
+            "host" => Some(Net::Host),
+            _ => None,
+        }
     }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Net::Counted | Net::Null => "null",
+            Net::Off => "off",
+            Net::Loopback => "loopback",
+            Net::Host => "host",
+        }
+    }
+}
+
+/// Why NET is what it is, for the log.
+static WHY: OnceLock<String> = OnceLock::new();
+
+/// A launcher's choice (net_choice.rs); else unset, `null`, `loopback` and `host` give a
+/// network, and `off` and any other value (warned about, once: LazyLock) refuse, as before the
+/// default changed.
+static NET: LazyLock<Net> = LazyLock::new(|| {
+    let (net, why) = net_choice::asked().unwrap_or_else(|| {
+        match host::env_var("THESEUS_NET").as_deref() {
+            None => (Net::Counted, "no launcher".into()),
+            Some(value) => {
+                let net = Net::named(value).unwrap_or_else(|| {
+                    log::warn!(
+                        "wsock32: THESEUS_NET={value:?} is not a network here: no network (WSAStartup refused)"
+                    );
+                    Net::Off
+                });
+                (net, "THESEUS_NET".into())
+            }
+        }
+    });
+    #[cfg(all(unix, not(target_family = "wasm")))]
+    let (net, why) = repeatable(net, why);
+    // A host with no sockets of ours has the null network.
+    #[cfg(not(all(unix, not(target_family = "wasm"))))]
+    let net = match net {
+        Net::Loopback | Net::Host => Net::Counted,
+        other => other,
+    };
+    let _ = WHY.set(why);
+    net
 });
+
+/// The first network log line, once per process, at WSAStartup: the mode and the reason.
+pub(crate) fn log_network() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let name = NET.name();
+        let why = WHY.get().map_or("", String::as_str);
+        log::info!("network: {name} ({why})");
+    });
+}
 
 /// A run that must repeat itself can't use the host's sockets: the null network instead.
 #[cfg(all(unix, not(target_family = "wasm")))]
-fn repeatable(net: Net) -> Net {
+fn repeatable(net: Net, asked: String) -> (Net, String) {
+    if !matches!(net, Net::Loopback | Net::Host) {
+        return (net, asked);
+    }
     let why = ["THESEUS_VCLOCK", "THESEUS_REPLAY", "THESEUS_REPLAY_CAPTURE"]
         .into_iter()
         .find(|&var| host::env_var(var).is_some())
         .or_else(|| crate::gil::deterministic_asked().then_some("deterministic turns"))
         .or_else(|| crate::bot::on().then_some("a test bot"));
     match why {
-        None => net,
+        None => (net, asked),
         Some(why) => {
             log::warn!("wsock32: {why}: THESEUS_NET's network is not used, the null network is");
-            Net::Null
+            (Net::Null, why.into())
         }
     }
 }
@@ -260,6 +313,7 @@ fn null_send(s: u32, len: u32) -> i32 {
 #[win32_derive::dllexport]
 pub fn WSAStartup(ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) -> u32 {
     let net = *NET;
+    log_network();
     if net == Net::Off {
         return ws2_32::WSAStartup(ctx, wVersionRequested, lpWSAData) as u32;
     }

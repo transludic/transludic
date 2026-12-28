@@ -46,6 +46,7 @@ fn not_a_socket() -> i32 {
 // Wine: dlls/ws2_32/socket.c WSAStartup
 #[win32_derive::dllexport]
 pub fn WSAStartup(_ctx: &mut Context, wVersionRequested: u32, lpWSAData: u32) -> i32 {
+    crate::wsock32::log_network();
     // On a host network ws2_32 starts it too, and counts with wsock32.
     #[cfg(all(unix, not(target_family = "wasm")))]
     if crate::wsock32::real_network().is_some() {
