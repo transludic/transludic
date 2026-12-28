@@ -67,7 +67,7 @@ fn pseudo_handle_is_the_calling_thread() {
             let code = Ptr::<u32>::new(0x2000);
             assert!(GetExitCodeThread(&mut ctx, h, code));
             assert_eq!(ctx.memory.read::<u32>(0x2000), STILL_ACTIVE);
-            assert_ne!(QueueUserAPC(&mut ctx, 0x1000, h, 7), 0);
+            assert_ne!(QueueUserAPC(&mut ctx, 0x1000, h, crate::Uptr(7)), 0);
             assert!(apc_pending(ctx.thread_id));
             assert_eq!(GetThreadPriority(&mut ctx, h), 0);
             assert!(CloseHandle(&mut ctx, h));
@@ -132,20 +132,51 @@ fn null_apc_routine_queues_nothing() {
             thread_ended(ended, 77, 0xdeadbeef);
             let routine = crate::test_util::CALLBACK_1;
             assert_eq!(
-                NtQueueApcThread(&mut ctx, ended, routine, 1, 0, 0),
+                NtQueueApcThread(
+                    &mut ctx,
+                    ended,
+                    routine,
+                    crate::Uptr(1),
+                    crate::Uptr(0),
+                    crate::Uptr(0)
+                ),
                 STATUS_UNSUCCESSFUL
             );
             assert_eq!(
-                NtQueueApcThread(&mut ctx, ended, 0, 0, 0, 0),
+                NtQueueApcThread(
+                    &mut ctx,
+                    ended,
+                    0,
+                    crate::Uptr(0),
+                    crate::Uptr(0),
+                    crate::Uptr(0)
+                ),
                 STATUS_UNSUCCESSFUL
             );
             let bogus = crate::HANDLE::from_raw(0xdeadbeef);
             assert_eq!(
-                NtQueueApcThread(&mut ctx, bogus, routine, 1, 0, 0),
+                NtQueueApcThread(
+                    &mut ctx,
+                    bogus,
+                    routine,
+                    crate::Uptr(1),
+                    crate::Uptr(0),
+                    crate::Uptr(0)
+                ),
                 STATUS_INVALID_HANDLE
             );
             let me = GetCurrentThread(&mut ctx);
-            assert_eq!(NtQueueApcThread(&mut ctx, me, 0, 0, 0, 0), 0);
+            assert_eq!(
+                NtQueueApcThread(
+                    &mut ctx,
+                    me,
+                    0,
+                    crate::Uptr(0),
+                    crate::Uptr(0),
+                    crate::Uptr(0)
+                ),
+                0
+            );
             assert!(!apc_pending(ctx.thread_id));
             assert_eq!(SleepEx(&mut ctx, 0, true), 0);
         },

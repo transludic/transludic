@@ -189,15 +189,13 @@ pub fn RtlInterlockedPushListSListEx(
 // Wine: dlls/ntdll/sync.c RtlInterlockedPushListSList
 #[win32_derive::dllexport]
 pub fn RtlInterlockedPushListSList(ctx: &mut Context, last: u32, count: u32) -> u32 {
-    let list_head = ctx.cpu.regs.ecx;
-    let first = ctx.cpu.regs.edx;
-    crate::kernel32::slist_push_list(ctx, list_head, first, last, count)
+    crate::kernel32::slist_push_list_fastcall(ctx, last, count)
 }
 
 // Wine: dlls/ntdll/sync.c RtlRunOnceInitialize
 #[win32_derive::dllexport]
 pub fn RtlRunOnceInitialize(ctx: &mut Context, once: u32) {
-    ctx.memory.write::<u32>(once, 0);
+    crate::guest::write_ptr(ctx, once, 0);
 }
 
 // Wine: dlls/ntdll/sync.c RtlRunOnceBeginInitialize
@@ -213,8 +211,8 @@ pub fn RtlRunOnceBeginInitialize(
 
 // Wine: dlls/ntdll/sync.c RtlRunOnceComplete
 #[win32_derive::dllexport]
-pub fn RtlRunOnceComplete(ctx: &mut Context, once: u32, flags: u32, context: u32) -> u32 {
-    crate::kernel32::rtl_run_once_complete(ctx, once, flags, context)
+pub fn RtlRunOnceComplete(ctx: &mut Context, once: u32, flags: u32, context: crate::Uptr) -> u32 {
+    crate::kernel32::rtl_run_once_complete(ctx, once, flags, context.0)
 }
 
 // Wine: dlls/ntdll/sync.c RtlRunOnceExecuteOnce
@@ -223,10 +221,10 @@ pub fn RtlRunOnceExecuteOnce(
     ctx: &mut Context,
     once: u32,
     func: u32,
-    param: u32,
+    param: crate::Uptr,
     context_ptr: u32,
 ) -> u32 {
-    crate::kernel32::rtl_run_once_execute(ctx, once, func, param, context_ptr)
+    crate::kernel32::rtl_run_once_execute(ctx, once, func, param.0, context_ptr)
 }
 
 // --- heap helpers ---------------------------------------------------------------------------
@@ -498,9 +496,9 @@ pub fn NtQueueApcThread(
     ctx: &mut Context,
     handle: HANDLE,
     func: u32,
-    arg1: u32,
-    arg2: u32,
-    arg3: u32,
+    arg1: crate::Uptr,
+    arg2: crate::Uptr,
+    arg3: crate::Uptr,
 ) -> u32 {
     let Some(tid) = crate::kernel32::thread_of(ctx, handle) else {
         return STATUS_INVALID_HANDLE;
@@ -511,7 +509,7 @@ pub fn NtQueueApcThread(
     if func == 0 {
         return STATUS_SUCCESS;
     }
-    crate::kernel32::queue(tid, func, vec![arg1, arg2, arg3]);
+    crate::kernel32::queue(tid, func, vec![arg1.0, arg2.0, arg3.0]);
     STATUS_SUCCESS
 }
 
@@ -649,11 +647,25 @@ mod tests {
         crate::kernel32::init_state(0, 0..0);
         let me = HANDLE::from_raw(ctx.thread_handle);
         assert_eq!(
-            NtQueueApcThread(&mut ctx, HANDLE::from_raw(0x7777), 0x1000, 1, 2, 3),
+            NtQueueApcThread(
+                &mut ctx,
+                HANDLE::from_raw(0x7777),
+                0x1000,
+                crate::Uptr(1),
+                crate::Uptr(2),
+                crate::Uptr(3)
+            ),
             STATUS_INVALID_HANDLE
         );
         assert_eq!(
-            NtQueueApcThread(&mut ctx, me, 0x1000, 1, 2, 3),
+            NtQueueApcThread(
+                &mut ctx,
+                me,
+                0x1000,
+                crate::Uptr(1),
+                crate::Uptr(2),
+                crate::Uptr(3)
+            ),
             STATUS_SUCCESS
         );
         assert!(crate::kernel32::apc_pending(ctx.thread_id));

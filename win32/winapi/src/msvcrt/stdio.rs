@@ -460,14 +460,10 @@ fn fd_close(ctx: &mut Context, fd: i32) -> bool {
         return false;
     };
     match f.target {
-        // The OS handle goes with the descriptor unless DuplicateHandle made another reference
-        // to it (the same value: kernel32's count, review of 4cb25af6).
+        // Wine: dlls/msvcrt/file.c _close (CloseHandle: a duplicate of the handle keeps the
+        // file open).
         Target::File(h) => {
-            if !kernel32::take_duplicate(h) {
-                kernel32::lock_io(h)
-                    .objects
-                    .remove(crate::HANDLE::from_raw(h));
-            }
+            kernel32::CloseHandle(ctx, crate::HANDLE::from_raw(h));
         }
         // Wine: dlls/msvcrt/file.c _close (CloseHandle: a duplicated pipe end stays open).
         Target::Pipe(h) => {

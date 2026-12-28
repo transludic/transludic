@@ -1667,10 +1667,11 @@ pub fn RegOpenKeyExA(
     )
 }
 
-/// Store a key handle through a result pointer; false (logged) if it isn't guest memory the
-/// program may write (Wine's store would fault: guest::bad_pointer).
+/// Store a key handle through a result pointer (pointer-sized: guest::write_handle); false
+/// (logged) if it isn't guest memory the program may write (Wine's store would fault:
+/// guest::bad_pointer).
 fn store_key(ctx: &mut Context, call: &str, at: u32, h: HKEY) -> bool {
-    if crate::guest::write_user(&mut ctx.memory, at, &h.to_le_bytes()) {
+    if crate::guest::write_handle(ctx, at, h) {
         return true;
     }
     crate::guest::bad_pointer(call, at);
@@ -2507,8 +2508,8 @@ pub fn RegOpenKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY
         b == 0
     };
     if empty {
-        if let Err(e) = write_u32_user(ctx, "RegOpenKeyA", phkResult, hKey) {
-            return e;
+        if !store_key(ctx, "RegOpenKeyA", phkResult, hKey) {
+            return crate::guest::ERROR_NOACCESS;
         }
         return 0;
     }
@@ -2535,8 +2536,7 @@ pub fn RegOpenKeyW(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY
         }
     };
     if empty_sub {
-        if !crate::guest::write_user(&mut ctx.memory, phkResult, &hKey.to_le_bytes()) {
-            crate::guest::bad_pointer("RegOpenKeyW", phkResult);
+        if !store_key(ctx, "RegOpenKeyW", phkResult, hKey) {
             return crate::guest::ERROR_NOACCESS;
         }
         return 0;
@@ -2878,13 +2878,14 @@ pub fn OpenThreadToken(
         }
         Some(level) => level,
     };
-    if TokenHandle == 0 || crate::guest::user_bytes(&ctx.memory, TokenHandle, 4).is_none() {
+    let size = crate::guest::ptr_size(ctx) as usize;
+    if TokenHandle == 0 || crate::guest::user_bytes(&ctx.memory, TokenHandle, size).is_none() {
         crate::guest::bad_pointer("OpenThreadToken", TokenHandle);
         crate::kernel32::set_last_error(998); // ERROR_NOACCESS
         return false;
     }
     let handle = token::alloc_token(Some(level));
-    if !crate::guest::write_user(&mut ctx.memory, TokenHandle, &handle.to_le_bytes()) {
+    if !crate::guest::write_handle(ctx, TokenHandle, handle) {
         token::close_token(handle);
         crate::guest::bad_pointer("OpenThreadToken", TokenHandle);
         crate::kernel32::set_last_error(998); // ERROR_NOACCESS
@@ -2901,8 +2902,9 @@ pub fn OpenProcessToken(
     _DesiredAccess: u32,
     TokenHandle: u32,
 ) -> bool {
-    if let Err(e) = write_u32_user(ctx, "OpenProcessToken", TokenHandle, TOKEN_HANDLE) {
-        crate::kernel32::set_last_error(e);
+    if !crate::guest::write_handle(ctx, TokenHandle, TOKEN_HANDLE) {
+        crate::guest::bad_pointer("OpenProcessToken", TokenHandle);
+        crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
         return false;
     }
     true
@@ -2934,13 +2936,14 @@ pub fn DuplicateToken(
         crate::kernel32::set_last_error(ERROR_BAD_IMPERSONATION_LEVEL);
         return false;
     }
-    if crate::guest::user_bytes(&ctx.memory, DuplicateTokenHandle, 4).is_none() {
+    let size = crate::guest::ptr_size(ctx) as usize;
+    if crate::guest::user_bytes(&ctx.memory, DuplicateTokenHandle, size).is_none() {
         crate::guest::bad_pointer("DuplicateToken", DuplicateTokenHandle);
         crate::kernel32::set_last_error(998); // ERROR_NOACCESS
         return false;
     }
     let handle = token::alloc_token(Some(ImpersonationLevel));
-    if !crate::guest::write_user(&mut ctx.memory, DuplicateTokenHandle, &handle.to_le_bytes()) {
+    if !crate::guest::write_handle(ctx, DuplicateTokenHandle, handle) {
         token::close_token(handle);
         crate::guest::bad_pointer("DuplicateToken", DuplicateTokenHandle);
         crate::kernel32::set_last_error(998); // ERROR_NOACCESS
