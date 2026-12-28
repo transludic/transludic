@@ -476,7 +476,7 @@ fn unregister(ctx: &mut Context, WaitHandle: u32, completion: u32) -> bool {
 /// it waits for a callback running on another thread, and is then TRUE. An event is signalled
 /// once no callback runs: at once (TRUE), or as the running one returns (FALSE with
 /// ERROR_IO_PENDING on another thread).
-// Wine's test dlls/ntdll/tests/threadpool.c (RtlDeregisterWaitEx with NULL, INVALID_HANDLE_VALUE
+// Wine: its test dlls/ntdll/tests/threadpool.c (RtlDeregisterWaitEx with NULL, INVALID_HANDLE_VALUE
 // and an event, before the wait expired, after it and while the callback runs).
 #[win32_derive::dllexport]
 pub fn UnregisterWaitEx(ctx: &mut Context, WaitHandle: u32, CompletionEvent: u32) -> bool {

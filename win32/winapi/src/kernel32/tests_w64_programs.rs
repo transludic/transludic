@@ -117,3 +117,28 @@ fn encode_pointer_x64() {
     let encoded = call_win64(&mut ctx, EncodePointer_win64, &[p]);
     assert_eq!(call_win64(&mut ctx, DecodePointer_win64, &[encoded]), p);
 }
+
+/// testdata/affinity.wine.txt and affinity.w64.wine.txt: a handle that is no process gives
+/// FALSE with ERROR_INVALID_HANDLE and leaves both masks.
+#[test]
+fn affinity_mask_of_no_process() {
+    in_own_process(
+        concat!(module_path!(), "::affinity_mask_of_no_process"),
+        || {
+            let mut ctx = process();
+            // "a thread's handle", "NULL", "0xdead0"
+            for h in [-2i32 as u32, 0, 0xdead0] {
+                ctx.memory.write::<u64>(COUNT, 0xcccc_cccc_cccc_cccc);
+                set_last_error(0xdead_beef);
+                assert!(!GetProcessAffinityMask(&mut ctx, h, COUNT, COUNT + 4));
+                assert_eq!(crate::kernel32::GetLastError(&mut ctx), 6, "{h:#x}");
+                assert_eq!(ctx.memory.read::<u64>(COUNT), 0xcccc_cccc_cccc_cccc);
+            }
+            // "GetCurrentProcess()": the masks are written, the last error is kept.
+            set_last_error(0xdead_beef);
+            assert!(GetProcessAffinityMask(&mut ctx, u32::MAX, COUNT, COUNT + 4));
+            assert_eq!(crate::kernel32::GetLastError(&mut ctx), 0xdead_beef);
+            assert_eq!(ctx.memory.read::<u64>(COUNT), 0x1_0000_0001);
+        },
+    );
+}
