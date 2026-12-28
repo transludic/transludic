@@ -712,7 +712,7 @@ fn h21_back_to_back_open_wait_never_strands_waiter() {
     );
 }
 
-/// H29: `CloseHandle` must keep one `kernel32::State` lock across `take_duplicate` and object
+/// H29: `CloseHandle` must keep one `kernel32::State` lock across the look at its other handles and object
 /// removal (`close_deferred_with`) so a concurrent `DuplicateHandle` cannot slip in between,
 /// report success on a destroyed handle, or leak a stale `DUPLICATES` entry.
 #[test]
@@ -730,7 +730,7 @@ fn h29_close_handle_and_duplicate_handle_are_atomic() {
             let (mut mem, dir) = setup_mem_and_dir("h29");
             write_cstr(&mut mem, 0x5_0000, "h29.bin");
 
-            // Part 1: Deterministic hook ordering between `take_duplicate` and `close_deferred_with`.
+            // Part 1: Deterministic hook ordering between the look at the other handles and `close_deferred_with`.
             {
                 let mut main_ctx = context();
                 main_ctx.memory = mem.unsafe_clone();
@@ -797,15 +797,18 @@ fn h29_close_handle_and_duplicate_handle_are_atomic() {
 
                 assert!(
                     !dup_finished_early.load(Ordering::SeqCst),
-                    "H29: DuplicateHandle ran between CloseHandle's take_duplicate and close_deferred"
+                    "H29: DuplicateHandle ran between CloseHandle's look and close_deferred"
                 );
                 assert_eq!(
                     dup_ok, 0,
                     "H29: DuplicateHandle must fail with ERROR_INVALID_HANDLE after CloseHandle"
                 );
                 assert!(
-                    !super::file::take_duplicate(h),
-                    "H29: failed DuplicateHandle must not leak a DUPLICATES entry"
+                    super::lock()
+                        .objects
+                        .object(crate::HANDLE::from_raw(h))
+                        .is_none(),
+                    "H29: failed DuplicateHandle must not keep the file"
                 );
             }
 
@@ -865,7 +868,12 @@ fn h29_close_handle_and_duplicate_handle_are_atomic() {
                     1
                 );
                 worker.join().unwrap();
-                assert!(!super::file::take_duplicate(h));
+                assert!(
+                    super::lock()
+                        .objects
+                        .object(crate::HANDLE::from_raw(h))
+                        .is_none()
+                );
             }
 
             let _ = std::fs::remove_dir_all(&dir);

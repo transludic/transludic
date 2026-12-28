@@ -1,0 +1,6 @@
+# wine: wine-12.0-rc1
+# gdi32: build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 7AA00000: builtin
+deleted_section_16: deleted=1 drawn=1 size=24 pixel=ffffff
+copy_black_white: same=0 bpp=1 000000 ffffff
+copy_two_colours: same=0 bpp=32 0000ff 00ff00
+copy_returnorg_16: same=0 bpp=32 841000 000000

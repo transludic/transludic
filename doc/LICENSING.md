@@ -150,7 +150,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/msvcrt/stdio.rs | `open` (port, in part; provenance review; has borderline items) | dlls/msvcrt/file.c |
 | win32/winapi/src/msvcrt/time.rs | `civil`, `asctime` (port, in part; provenance review; has borderline items) | dlls/msvcrt/time.c |
 | win32/winapi_misc/src/netapi32.rs | `netbios` (port, in part; provenance review; has borderline items); `DsRoleGetPrimaryDomainInformation`, `NetWkstaUserGetInfo` (port, in part) | dlls/netapi32/netbios.c, dlls/dsrole/dsrole.c, dlls/netapi32/netapi32.c |
-| win32/winapi_misc/src/powrprof.rs | `CANNED_MHZ`, `power_capabilities`, `levels` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/ntdll/unix/system.c |
+| win32/winapi_misc/src/powrprof.rs | `power_capabilities`, `levels` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/ntdll/unix/system.c |
 | win32/winapi_misc/src/rpcrt4.rs | `hex2bin`, `parse_uuid` (port, in part; provenance review; has borderline items) | dlls/rpcrt4/rpcrt4_main.c |
 | win32/winapi_misc/src/shlwapi.rs | `file_name_at`, `PathFindExtensionA` (port, in part; provenance review; has borderline items) | dlls/kernelbase/path.c |
 | win32/winapi_misc/src/shlwapi/path_wine.rs | `canonicalize_w`, `combine_w`: PathCanonicalizeW, PathCombineW (port, whole file) | dlls/kernelbase/path.c |
@@ -248,6 +248,7 @@ names, scoring constants or copied comments, so the file is listed.
 | web/public/coi-serviceworker.min.js | coi-serviceworker v0.1.7 (Guido Zuidhof), unmodified | MIT |
 | win32/winapi/src/msvcrt/undname.rs | LLVM's MicrosoftDemangle (llvm/lib/Demangle/MicrosoftDemangle.cpp, MicrosoftDemangleNodes.cpp); replaced the Wine undname.c port in 629e60b4, a clean-room rewrite whose evidence (the specification, the transcripts and their audit) is kept by the project | Apache-2.0 WITH LLVM-exception (LICENSES/LLVM-exception.txt) |
 | win32/winapi/src/fxhash.rs | rustc-hash's FxHash | MIT OR Apache-2.0 (used as Apache-2.0) |
+| win32/vk_host/vk.xml | Khronos's Vulkan API registry, 1.3.275, unchanged | Apache-2.0 OR MIT (used as Apache-2.0) |
 | win32/winapi_d3dx9/src/d3dx9_27/mod.rs, win32/winapi/src/gl/state.rs (`inverse`), win32/winapi/src/glu32.rs (`perspective_matrix`, `normalize3`, `cross3`, `look_at_rotation`, `gluPerspective`, `gluLookAt`, `gluUnProject`, `gluSphere`, `gluErrorString`) | SGI GLU's __gluInvertMatrixd, projection helpers, gluSphere and gluErrorString (libutil/project.c, libutil/quad.c, libutil/error.c; Wine carries the first two in dlls/glu32, not error.c). Issue 628 / LS4 | SGI-B-2.0 (LICENSES/SGI-B-2.0.txt) |
 | win32/winapi/src/opengl32/lighting.rs, texenv.rs (when present; glcov2-fixes) | Mesa | MIT (in part) |
 | dos/src/flat/bios.rs, win32/winapi/src/kernel32/time.rs, kernel32/extra.rs, kernel32/wide.rs, win32/winapi/src/msvcrt/time.rs | Howard Hinnant's civil-date algorithms (days_from_civil, civil_from_days), "chrono-Compatible Low-Level Date Algorithms" | public domain ("Consider these donated to the public domain."; in part) |

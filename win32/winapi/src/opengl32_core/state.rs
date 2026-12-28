@@ -109,6 +109,23 @@ pub struct Buf {
     map_cap: u32,
 }
 
+impl Buf {
+    /// glBufferData's new contents. A mapping of the old ones ends and nothing is taken from it
+    /// (GL_ARB_vertex_buffer_object, BufferDataARB); its guest block stays for the next map, as
+    /// after glUnmapBuffer.
+    fn new_store(&mut self, data: Vec<u8>) {
+        self.data = data;
+        self.map = None;
+    }
+
+    /// The pointer `Core::map` handed out, 0 while the buffer isn't mapped.
+    fn mapped_at(&self) -> u32 {
+        self.map
+            .as_ref()
+            .map_or(0, |m| self.map_mem.wrapping_add(m.offset))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub struct Attrib {
     pub enabled: bool,
@@ -759,7 +776,8 @@ impl Core {
         let Some(b) = self.buffers.get_mut(&name) else {
             return warn_once(format!("buffer data for unknown buffer {name}"));
         };
-        b.data = data;
+        b.new_store(data);
+        self.persistent.remove(&name);
         b.usage = match usage {
             0x88e0..=0x88ea => usage,
             // glBufferStorage flags: dynamic if the program will change it.
@@ -788,7 +806,10 @@ impl Core {
         self.buffer_sub_data(gl, dst, d_o, &bytes);
     }
 
-    pub fn delete_buffer(&mut self, gl: &Gl, name: u32) {
+    /// Returns the deleted buffer's guest block (0 if it was never mapped), for the caller to
+    /// free.
+    #[must_use]
+    pub fn delete_buffer(&mut self, gl: &Gl, name: u32) -> u32 {
         if let Some(b) = self.buffers.remove(&name) {
             unsafe {
                 for h in [b.data_be, b.index_be].into_iter().flatten() {
@@ -796,7 +817,9 @@ impl Core {
                 }
             }
             self.persistent.remove(&name);
+            return b.map_mem;
         }
+        0
     }
 
     /// glMap(Named)BufferRange: guest memory holding the range (its current contents unless
@@ -867,6 +890,12 @@ impl Core {
         };
         b.data[o + lo..o + hi].copy_from_slice(&src[lo..hi]);
         self.upload_buffer(gl, name, o + lo, hi - lo, false);
+    }
+
+    /// The pointer `map` handed out for the buffer, 0 while it isn't mapped; None without
+    /// such a buffer.
+    pub fn map_pointer(&self, name: u32) -> Option<u32> {
+        self.buffers.get(&name).map(Buf::mapped_at)
     }
 
     pub fn unmap(&mut self, ctx: &Context, gl: &Gl, name: u32) -> bool {
@@ -2329,6 +2358,10 @@ pub fn changed_range(old: &[u8], new: &[u8]) -> Option<(usize, usize)> {
     }
     Some((lo, hi))
 }
+
+#[cfg(test)]
+#[path = "tests_map_pointer.rs"]
+mod tests_map_pointer;
 
 #[cfg(test)]
 mod tests {

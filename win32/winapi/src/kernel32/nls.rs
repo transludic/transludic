@@ -1240,6 +1240,12 @@ pub(crate) fn oem_to_unicode_glyphs(b: u8) -> u16 {
     Sbcs::Cp437.to_unicode(b, true)
 }
 
+/// MultiByteToWideChar(CP_OEMCP, 0, ...) of one byte: control characters stay what they are.
+/// For user32's clipboard text.
+pub(crate) fn oem_to_unicode(b: u8) -> u16 {
+    Sbcs::Cp437.to_unicode(b, false)
+}
+
 /// A single-byte code page's tables (Wine: the CPTABLEINFO of nls/c_<cp>.nls): CP_OEMCP is 437,
 /// CP_ACP Windows-1252; CP_SYMBOL has no table (Wine mbstowcs_cpsymbol / wcstombs_cpsymbol).
 /// Any other code page is converted as Windows-1252, logged.

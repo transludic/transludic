@@ -66,8 +66,21 @@ mod registry {
         deleted: bool,
     }
 
+    /// The processor's key.
+    const CPU_KEY: &str = "HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0";
+
+    /// Text as the registry keeps it: UTF-16 with its NUL.
+    fn wide_z(t: &str) -> Vec<u8> {
+        t.encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+
     #[derive(Default)]
     struct Registry {
+        /// Whether the processor key's strings are in (`seed_processor`).
+        processor_seeded: bool,
         /// Folded key path -> KeyEntry.
         keys: HashMap<String, KeyEntry>,
         /// Open handles: the key path each stands for (and whether deleted while open).
@@ -124,6 +137,16 @@ mod registry {
         ] {
             r.ensure_path(base, "", false);
         }
+        // Windows builds the hardware tree at every boot; no one writes it and it isn't part of
+        // a user's registry. Only the processor's key is here. A value the file has under it
+        // wins. Its strings come from the program's cpuid: `seed_processor`.
+        r.ensure_path(CPU_KEY, "", false);
+        r.default_value(
+            CPU_KEY,
+            "~MHz",
+            4, // REG_DWORD
+            crate::cpu_info::TSC_MHZ.to_le_bytes().to_vec(),
+        );
         r
     }
 
@@ -184,15 +207,9 @@ mod registry {
                     continue;
                 };
                 // Text as Windows stores it: UTF-16 with its NUL (the file's UTF-8 decoded).
-                let wide = |t: &str| -> Vec<u8> {
-                    t.encode_utf16()
-                        .chain(std::iter::once(0))
-                        .flat_map(u16::to_le_bytes)
-                        .collect()
-                };
                 let (ty, bytes) = match ty {
-                    "sz" => (1, wide(data)),
-                    "expand_sz" => (2, wide(data)),
+                    "sz" => (1, wide_z(data)),
+                    "expand_sz" => (2, wide_z(data)),
                     "dword" => match parse_dword(data) {
                         Some(v) => (4, v.to_le_bytes().to_vec()),
                         None => {
@@ -215,6 +232,19 @@ mod registry {
                         data: bytes,
                     },
                 );
+            }
+        }
+
+        /// Give the key `key`, if it is there, the value `name` unless it has one already.
+        fn default_value(&mut self, key: &str, name: &str, ty: u32, data: Vec<u8>) {
+            if let Some(k) = self.keys.get_mut(&super::fold(key)) {
+                k.values
+                    .entry(super::fold(name))
+                    .or_insert_with(|| ValueEntry {
+                        name: name.to_string(),
+                        ty,
+                        data,
+                    });
             }
         }
 
@@ -258,6 +288,14 @@ mod registry {
                 .get(&path)
                 .and_then(|k| k.values.get(&super::fold(name)))
                 .map(|e| (e.ty, e.data.clone()));
+            if path == super::fold(CPU_KEY)
+                && super::fold(name) == super::fold("ProcessorNameString")
+            {
+                crate::faked::faked!(
+                    "advapi32",
+                    "CentralProcessor\\0 ProcessorNameString: cpuid has no brand string; the family, model and stepping are given"
+                );
+            }
             log::debug!("registry: {path}\\{name}: {}", v.is_some());
             Ok(v)
         }
@@ -288,6 +326,23 @@ mod registry {
     fn with<T>(f: impl FnOnce(&mut Registry) -> T) -> T {
         let mut guard = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         f(guard.get_or_insert_with(load))
+    }
+
+    /// Once a run: the processor key's strings, which `read` takes from the program's cpuid.
+    pub fn seed_processor(read: impl FnOnce() -> crate::cpu_info::Processor) {
+        with(|r| {
+            if std::mem::replace(&mut r.processor_seeded, true) {
+                return;
+            }
+            let p = read();
+            for (name, text) in [
+                ("VendorIdentifier", &p.vendor),
+                ("Identifier", &p.identifier),
+                ("ProcessorNameString", &p.name),
+            ] {
+                r.default_value(CPU_KEY, name, 1, wide_z(text)); // REG_SZ
+            }
+        })
     }
 
     pub(super) fn root(h: HKEY) -> Option<&'static str> {
@@ -603,6 +658,13 @@ pub fn value_of(root: HKEY, sub: &str, name: &str) -> Option<(u32, Vec<u8>)> {
     let v = registry::value(h, name);
     registry::close(h);
     v
+}
+
+/// The processor key's strings are what the program's cpuid says, so they are filled in at a
+/// registry call, which has the program's context: every call that hands out a key or reads by
+/// path does this before it.
+fn seed_processor(ctx: &mut Context) {
+    registry::seed_processor(|| crate::cpu_info::processor(ctx));
 }
 
 // Wine: dlls/kernelbase/registry.c RegCloseKey (NULL or unknown handle -> ERROR_INVALID_HANDLE)
@@ -1605,10 +1667,11 @@ pub fn RegOpenKeyExA(
     )
 }
 
-/// Store a key handle through a result pointer; false (logged) if it isn't guest memory the
-/// program may write (Wine's store would fault: guest::bad_pointer).
+/// Store a key handle through a result pointer (pointer-sized: guest::write_handle); false
+/// (logged) if it isn't guest memory the program may write (Wine's store would fault:
+/// guest::bad_pointer).
 fn store_key(ctx: &mut Context, call: &str, at: u32, h: HKEY) -> bool {
-    if crate::guest::write_user(&mut ctx.memory, at, &h.to_le_bytes()) {
+    if crate::guest::write_handle(ctx, at, h) {
         return true;
     }
     crate::guest::bad_pointer(call, at);
@@ -1678,6 +1741,7 @@ fn open_key(
             "RegOpenKeyEx: WOW64 registry view flags (KEY_WOW64_32KEY/64KEY) are ignored"
         );
     }
+    seed_processor(ctx);
     let Some(h) = registry::open(hKey, sub) else {
         return ERROR_FILE_NOT_FOUND;
     };
@@ -2025,6 +2089,7 @@ fn create_key(
     }
     let class = (class.1)(ctx, class.0);
     let volatile = dwOptions & REG_OPTION_VOLATILE != 0;
+    seed_processor(ctx);
     let (h, existed) = match registry::create_with_opts(hKey, &sub, &class, volatile) {
         Ok(res) => res,
         Err(e) => return e,
@@ -2209,6 +2274,7 @@ fn get_value(
     let (target, owned) = if sub.is_empty() {
         (hKey, false)
     } else {
+        seed_processor(ctx);
         match registry::open(hKey, sub) {
             Some(h) => (h, true),
             None => return ERROR_FILE_NOT_FOUND,
@@ -2442,8 +2508,8 @@ pub fn RegOpenKeyA(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY
         b == 0
     };
     if empty {
-        if let Err(e) = write_u32_user(ctx, "RegOpenKeyA", phkResult, hKey) {
-            return e;
+        if !store_key(ctx, "RegOpenKeyA", phkResult, hKey) {
+            return crate::guest::ERROR_NOACCESS;
         }
         return 0;
     }
@@ -2470,8 +2536,7 @@ pub fn RegOpenKeyW(ctx: &mut Context, hKey: HKEY, lpSubKey: u32, phkResult: HKEY
         }
     };
     if empty_sub {
-        if !crate::guest::write_user(&mut ctx.memory, phkResult, &hKey.to_le_bytes()) {
-            crate::guest::bad_pointer("RegOpenKeyW", phkResult);
+        if !store_key(ctx, "RegOpenKeyW", phkResult, hKey) {
             return crate::guest::ERROR_NOACCESS;
         }
         return 0;
@@ -2813,13 +2878,14 @@ pub fn OpenThreadToken(
         }
         Some(level) => level,
     };
-    if TokenHandle == 0 || crate::guest::user_bytes(&ctx.memory, TokenHandle, 4).is_none() {
+    let size = crate::guest::ptr_size(ctx) as usize;
+    if TokenHandle == 0 || crate::guest::user_bytes(&ctx.memory, TokenHandle, size).is_none() {
         crate::guest::bad_pointer("OpenThreadToken", TokenHandle);
         crate::kernel32::set_last_error(998); // ERROR_NOACCESS
         return false;
     }
     let handle = token::alloc_token(Some(level));
-    if !crate::guest::write_user(&mut ctx.memory, TokenHandle, &handle.to_le_bytes()) {
+    if !crate::guest::write_handle(ctx, TokenHandle, handle) {
         token::close_token(handle);
         crate::guest::bad_pointer("OpenThreadToken", TokenHandle);
         crate::kernel32::set_last_error(998); // ERROR_NOACCESS
@@ -2836,8 +2902,9 @@ pub fn OpenProcessToken(
     _DesiredAccess: u32,
     TokenHandle: u32,
 ) -> bool {
-    if let Err(e) = write_u32_user(ctx, "OpenProcessToken", TokenHandle, TOKEN_HANDLE) {
-        crate::kernel32::set_last_error(e);
+    if !crate::guest::write_handle(ctx, TokenHandle, TOKEN_HANDLE) {
+        crate::guest::bad_pointer("OpenProcessToken", TokenHandle);
+        crate::kernel32::set_last_error(crate::guest::ERROR_NOACCESS);
         return false;
     }
     true
@@ -2869,13 +2936,14 @@ pub fn DuplicateToken(
         crate::kernel32::set_last_error(ERROR_BAD_IMPERSONATION_LEVEL);
         return false;
     }
-    if crate::guest::user_bytes(&ctx.memory, DuplicateTokenHandle, 4).is_none() {
+    let size = crate::guest::ptr_size(ctx) as usize;
+    if crate::guest::user_bytes(&ctx.memory, DuplicateTokenHandle, size).is_none() {
         crate::guest::bad_pointer("DuplicateToken", DuplicateTokenHandle);
         crate::kernel32::set_last_error(998); // ERROR_NOACCESS
         return false;
     }
     let handle = token::alloc_token(Some(ImpersonationLevel));
-    if !crate::guest::write_user(&mut ctx.memory, DuplicateTokenHandle, &handle.to_le_bytes()) {
+    if !crate::guest::write_handle(ctx, DuplicateTokenHandle, handle) {
         token::close_token(handle);
         crate::guest::bad_pointer("DuplicateToken", DuplicateTokenHandle);
         crate::kernel32::set_last_error(998); // ERROR_NOACCESS
@@ -3361,6 +3429,12 @@ pub fn RegEnumKeyW(ctx: &mut Context, hKey: HKEY, dwIndex: u32, lpName: u32, cch
 #[cfg(test)]
 #[path = "advapi32/tests_extra.rs"]
 mod extra_tests;
+#[cfg(test)]
+#[path = "advapi32/tests_processor.rs"]
+mod processor_tests;
+#[cfg(all(test, feature = "x64"))]
+#[path = "advapi32/tests_processor_x64.rs"]
+mod processor_tests_x64;
 #[cfg(test)]
 #[path = "advapi32/tests_registry.rs"]
 mod registry_tests;

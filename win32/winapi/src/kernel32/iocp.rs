@@ -18,8 +18,9 @@
 // test_read_write (5201-5250), CreateFile2 (1816-1818); dlls/ntdll/tests/sync.c
 // test_completion_port_scheduling (950-955, 987-999)
 
+use crate::guest::write_ptr;
 use crate::kernel32::{Object, lock, set_last_error};
-use crate::{HANDLE, Ptr};
+use crate::{HANDLE, Ptr, Uptr};
 use runtime::Context;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -34,8 +35,10 @@ const INFINITE: u32 = 0xffff_ffff;
 /// One completion: what GetQueuedCompletionStatus hands out.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Packet {
-    key: u32,
-    overlapped: u32,
+    /// ULONG_PTR and LPOVERLAPPED, both given back as they came (a posted packet's needn't
+    /// be an address).
+    key: u64,
+    overlapped: u64,
     bytes: u32,
     /// A Win32 error: 0 for success.
     error: u32,
@@ -44,16 +47,17 @@ struct Packet {
 /// Each open port's queue, by its handle.
 static PORTS: Mutex<Option<HashMap<u32, VecDeque<Packet>>>> = Mutex::new(None);
 /// Each associated file's port and key, by the file's handle.
-static ASSOCIATED: Mutex<Option<HashMap<u32, (u32, u32)>>> = Mutex::new(None);
+static ASSOCIATED: Mutex<Option<HashMap<u32, (u32, u64)>>> = Mutex::new(None);
 
 /// `f` on `port`'s queue if the port is open: in PORTS and still an object in the handle table.
+/// `port` is the object's key (`port_key`), here and in PORTS and ASSOCIATED.
 /// An object can go without CloseHandle's `forget` (its last reference a wait's: event.rs
 /// WaitRefs); its stale queue is dropped here, and waiters look again. Handle values are never
 /// reused (handle.rs `reserve`), so a live object under the handle is the port's own.
 fn with_queue<R>(port: u32, f: impl FnOnce(&mut VecDeque<Packet>) -> R) -> Option<R> {
     // The kernel32 lock is taken and dropped before PORTS: never both at once.
     let live = matches!(
-        lock().objects.get(HANDLE::from_raw(port)),
+        lock().objects.object(HANDLE::from_raw(port)),
         Some(Object::Event(_))
     );
     let mut ports = PORTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -69,8 +73,15 @@ fn with_queue<R>(port: u32, f: impl FnOnce(&mut VecDeque<Packet>) -> R) -> Optio
     p.get_mut(&port).map(f)
 }
 
-fn is_port(port: u32) -> bool {
-    with_queue(port, |_| ()).is_some()
+/// The key of the port the handle `port` names, if it names one.
+fn port_key(port: u32) -> Option<u32> {
+    let key = {
+        let k = lock();
+        let handle = HANDLE::from_raw(port);
+        k.objects.get(handle)?;
+        k.objects.resolve(handle).to_raw()
+    };
+    with_queue(key, |_| ()).map(|()| key)
 }
 
 /// Queue `packet` on `port`, if it is still open; waiters look again.
@@ -110,20 +121,16 @@ pub(super) fn completed(ctx: &mut Context, handle: u32, ov: u32, status: u32, by
     else {
         return;
     };
-    // On Windows a set low bit in hEvent means "no packet"; handles here are numbered 1, 2,
-    // 3..., so the bit is part of an ordinary event handle and can't be read as that flag.
-    if ctx.memory.read::<u32>(ov.wrapping_add(16)) & 1 != 0 {
-        crate::faked::faked!(
-            kind: "differs",
-            "kernel32",
-            "completion port: an OVERLAPPED whose hEvent has its low bit set still queues a packet (handles here are odd as often as even)"
-        );
+    // A set low bit in hEvent keeps the packet off the port (Microsoft's
+    // GetQueuedCompletionStatus page; testdata/overlapped_apc.wine.txt, "port, event | 1").
+    if super::overlapped::Overlapped::new(ctx, ov).event(ctx) & 1 != 0 {
+        return;
     }
     queue(
         port,
         Packet {
             key,
-            overlapped: ov,
+            overlapped: ov.into(),
             bytes,
             error: if (status as i32) >= 0 {
                 0
@@ -162,7 +169,7 @@ pub(super) fn forget(handle: u32) {
 /// STATUS_OBJECT_TYPE_MISMATCH.
 /// A handle that isn't a kernel32 object at all (a socket's: Crysis's CryNetwork associates
 /// its sockets for AcceptEx/WSARecv) is refused too, and logged.
-fn associate(file: u32, port: u32, key: u32) -> u32 {
+fn associate(file: u32, port: u32, key: u64) -> u32 {
     match lock().objects.get(HANDLE::from_raw(file)) {
         Some(Object::File(_)) => {}
         Some(_) => return ERROR_INVALID_HANDLE,
@@ -175,16 +182,17 @@ fn associate(file: u32, port: u32, key: u32) -> u32 {
         }
     }
     let overlapped = super::iocb::is_overlapped(file);
-    // is_port takes the kernel32 lock: before ASSOCIATED, never under it.
-    let port_ok = is_port(port);
+    let file = crate::handle::key_of(file);
+    // port_key takes the kernel32 lock: before ASSOCIATED, never under it.
+    let port = port_key(port);
     let mut assoc = ASSOCIATED.lock().unwrap_or_else(|e| e.into_inner());
     let assoc = assoc.get_or_insert_with(Default::default);
     if !overlapped || assoc.contains_key(&file) {
         return ERROR_INVALID_PARAMETER;
     }
-    if !port_ok {
+    let Some(port) = port else {
         return ERROR_INVALID_HANDLE;
-    }
+    };
     assoc.insert(file, (port, key));
     0
 }
@@ -200,7 +208,7 @@ pub fn CreateIoCompletionPort(
     ctx: &mut Context,
     FileHandle: HANDLE,
     ExistingCompletionPort: HANDLE,
-    CompletionKey: u32,
+    CompletionKey: Uptr,
     NumberOfConcurrentThreads: u32,
 ) -> HANDLE {
     let file = FileHandle.to_raw();
@@ -223,7 +231,7 @@ pub fn CreateIoCompletionPort(
         return HANDLE::null();
     }
     if file != INVALID_HANDLE_VALUE {
-        let err = associate(file, port, CompletionKey);
+        let err = associate(file, port, CompletionKey.0);
         if err != 0 {
             if existing == 0 {
                 super::CloseHandle(ctx, HANDLE::from_raw(port));
@@ -250,13 +258,15 @@ pub fn GetQueuedCompletionStatus(
     dwMilliseconds: u32,
 ) -> bool {
     let port = CompletionPort.to_raw();
+    // *lpCompletionKey and *lpOverlapped are a ULONG_PTR and a pointer (8 bytes in a 64-bit
+    // program); *lpNumberOfBytesTransferred is a DWORD.
     if lpOverlapped.addr != 0 {
-        ctx.memory.write::<u32>(lpOverlapped.addr, 0);
+        write_ptr(ctx, lpOverlapped.addr, 0);
     }
-    if !is_port(port) {
+    let Some(port) = port_key(port) else {
         set_last_error(ERROR_INVALID_HANDLE);
         return false;
-    }
+    };
     let deadline =
         (dwMilliseconds != INFINITE).then(|| host::host().time().wrapping_add(dwMilliseconds));
     let got = crate::gil::wait_until(
@@ -283,11 +293,10 @@ pub fn GetQueuedCompletionStatus(
             .write::<u32>(lpNumberOfBytesTransferred.addr, packet.bytes);
     }
     if lpCompletionKey.addr != 0 {
-        ctx.memory.write::<u32>(lpCompletionKey.addr, packet.key);
+        write_ptr(ctx, lpCompletionKey.addr, packet.key);
     }
     if lpOverlapped.addr != 0 {
-        ctx.memory
-            .write::<u32>(lpOverlapped.addr, packet.overlapped);
+        write_ptr(ctx, lpOverlapped.addr, packet.overlapped);
     }
     if packet.error != 0 {
         set_last_error(packet.error);
@@ -304,16 +313,16 @@ pub fn PostQueuedCompletionStatus(
     _ctx: &mut Context,
     CompletionPort: HANDLE,
     dwNumberOfBytesTransferred: u32,
-    dwCompletionKey: u32,
-    lpOverlapped: u32,
+    dwCompletionKey: Uptr,
+    lpOverlapped: Uptr,
 ) -> bool {
     let packet = Packet {
-        key: dwCompletionKey,
-        overlapped: lpOverlapped,
+        key: dwCompletionKey.0,
+        overlapped: lpOverlapped.0,
         bytes: dwNumberOfBytesTransferred,
         error: 0,
     };
-    if !queue(CompletionPort.to_raw(), packet) {
+    if !port_key(CompletionPort.to_raw()).is_some_and(|port| queue(port, packet)) {
         set_last_error(ERROR_INVALID_HANDLE);
         return false;
     }
@@ -404,7 +413,7 @@ mod tests {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
             let inv = HANDLE::from_raw(INVALID_HANDLE_VALUE);
-            let port = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), 999, 0);
+            let port = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), crate::Uptr(999), 0);
             assert!(!port.is_null());
 
             let (ok, err, _, _, ov) = get(&mut ctx, port, 0);
@@ -412,7 +421,13 @@ mod tests {
             assert_eq!(err, WAIT_TIMEOUT);
             assert_eq!(ov, 0);
 
-            assert!(PostQueuedCompletionStatus(&mut ctx, port, 123, 456, 0x6000));
+            assert!(PostQueuedCompletionStatus(
+                &mut ctx,
+                port,
+                123,
+                crate::Uptr(456),
+                crate::Uptr(0x6000)
+            ));
             assert_eq!(
                 get(&mut ctx, port, 0),
                 (true, 0xdead_beef, 123, 456, 0x6000)
@@ -427,12 +442,18 @@ mod tests {
             assert_eq!(err, WAIT_TIMEOUT);
 
             set_last_error(0xdead_beef);
-            assert!(CreateIoCompletionPort(&mut ctx, inv, port, 1, 0).is_null());
+            assert!(CreateIoCompletionPort(&mut ctx, inv, port, crate::Uptr(1), 0).is_null());
             assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_PARAMETER);
 
             assert!(CloseHandle(&mut ctx, port));
             set_last_error(0xdead_beef);
-            assert!(!PostQueuedCompletionStatus(&mut ctx, port, 1, 2, 3));
+            assert!(!PostQueuedCompletionStatus(
+                &mut ctx,
+                port,
+                1,
+                crate::Uptr(2),
+                crate::Uptr(3)
+            ));
             assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_HANDLE);
             let (ok, err, ..) = get(&mut ctx, port, 0);
             assert!(!ok);
@@ -457,15 +478,18 @@ mod tests {
 
             let plain = create("plain.dat", 0x80); // FILE_ATTRIBUTE_NORMAL
             set_last_error(0xdead_beef);
-            assert!(CreateIoCompletionPort(&mut ctx, plain, HANDLE::null(), 0, 2).is_null());
+            assert!(
+                CreateIoCompletionPort(&mut ctx, plain, HANDLE::null(), crate::Uptr(0), 2)
+                    .is_null()
+            );
             assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_PARAMETER);
             assert!(CloseHandle(&mut ctx, plain));
 
             let inv = HANDLE::from_raw(INVALID_HANDLE_VALUE);
-            let port1 = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), 999, 0);
+            let port1 = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), crate::Uptr(999), 0);
             let h = create("ov.dat", 0x4000_0080); // FILE_FLAG_OVERLAPPED
             set_last_error(0);
-            let port2 = CreateIoCompletionPort(&mut ctx, h, port1, 777, 0);
+            let port2 = CreateIoCompletionPort(&mut ctx, h, port1, crate::Uptr(777), 0);
             assert_eq!(port2, port1);
             assert_eq!(GetLastError(&mut ctx), 0);
 
@@ -491,7 +515,7 @@ mod tests {
             assert_eq!(err, WAIT_TIMEOUT);
 
             set_last_error(0xdead_beef);
-            assert!(CreateIoCompletionPort(&mut ctx, h, port1, 1, 0).is_null());
+            assert!(CreateIoCompletionPort(&mut ctx, h, port1, crate::Uptr(1), 0).is_null());
             assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_PARAMETER);
 
             assert!(CancelIo(&mut ctx, h));
@@ -539,10 +563,16 @@ mod tests {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
             let inv = HANDLE::from_raw(INVALID_HANDLE_VALUE);
-            let port = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), 0, 0);
+            let port = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), crate::Uptr(0), 0);
             assert!(!port.is_null());
             let thread = start_waiter(&mut ctx, port);
-            assert!(PostQueuedCompletionStatus(&mut ctx, port, 42, 7, 0x6000));
+            assert!(PostQueuedCompletionStatus(
+                &mut ctx,
+                port,
+                42,
+                crate::Uptr(7),
+                crate::Uptr(0x6000)
+            ));
             assert_eq!(WaitForSingleObject(&mut ctx, thread, INFINITE), 0);
             assert_eq!(
                 *WAITER.lock().unwrap(),
@@ -560,7 +590,7 @@ mod tests {
             let mut ctx = context();
             init_state(0x40_0000, 0..0);
             let inv = HANDLE::from_raw(INVALID_HANDLE_VALUE);
-            let port = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), 0, 0);
+            let port = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), crate::Uptr(0), 0);
             assert!(!port.is_null());
             let thread = start_waiter(&mut ctx, port);
             assert!(CloseHandle(&mut ctx, port));
@@ -585,7 +615,7 @@ mod tests {
                 let mut ctx = context();
                 init_state(0x40_0000, 0..0);
                 let inv = HANDLE::from_raw(INVALID_HANDLE_VALUE);
-                let port = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), 0, 0);
+                let port = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), crate::Uptr(0), 0);
                 assert!(!port.is_null());
                 let tid = ctx.thread_id;
                 let (closer, _) =
@@ -594,7 +624,7 @@ mod tests {
                             Sleep(ctx, 1);
                         }
                         assert!(CloseHandle(ctx, port));
-                        assert!(lock().objects.get(port).is_some(), "held by the wait");
+                        assert!(lock().objects.object(port).is_some(), "held by the wait");
                     });
                 // Wait for the closer alongside the port. The wait must hold its reference
                 // until after CloseHandle, even if the closer takes a long time to run.
@@ -602,14 +632,20 @@ mod tests {
                     super::super::event::wait_handles(&mut ctx, &[port, closer], false, INFINITE),
                     1
                 );
-                assert!(lock().objects.get(port).is_none());
+                assert!(lock().objects.object(port).is_none());
 
                 let (ok, err, _, _, ov) = get(&mut ctx, port, 0);
                 assert!(!ok);
                 assert_eq!(err, ERROR_INVALID_HANDLE);
                 assert_eq!(ov, 0);
                 set_last_error(0xdead_beef);
-                assert!(!PostQueuedCompletionStatus(&mut ctx, port, 1, 2, 3));
+                assert!(!PostQueuedCompletionStatus(
+                    &mut ctx,
+                    port,
+                    1,
+                    crate::Uptr(2),
+                    crate::Uptr(3)
+                ));
                 assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_HANDLE);
 
                 let root =
@@ -619,7 +655,7 @@ mod tests {
                 std::env::set_current_dir(&root).unwrap();
                 let h = create("ov.dat", 0x4000_0080); // FILE_FLAG_OVERLAPPED
                 set_last_error(0xdead_beef);
-                assert!(CreateIoCompletionPort(&mut ctx, h, port, 1, 0).is_null());
+                assert!(CreateIoCompletionPort(&mut ctx, h, port, crate::Uptr(1), 0).is_null());
                 assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_HANDLE);
                 assert!(CloseHandle(&mut ctx, h));
                 std::env::set_current_dir(std::env::temp_dir()).unwrap();
@@ -652,17 +688,17 @@ mod tests {
                 const SOCKET: &str = "CreateIoCompletionPort: a handle that isn't";
                 let inv = HANDLE::from_raw(INVALID_HANDLE_VALUE);
                 assert_eq!(faked_count(THREADS), 0);
-                let p0 = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), 0, 0);
+                let p0 = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), crate::Uptr(0), 0);
                 assert!(!p0.is_null());
                 assert_eq!(faked_count(THREADS), 1);
-                let p1 = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), 0, 1);
+                let p1 = CreateIoCompletionPort(&mut ctx, inv, HANDLE::null(), crate::Uptr(0), 1);
                 assert!(!p1.is_null());
                 assert_eq!(faked_count(THREADS), 2);
 
                 assert_eq!(faked_count(SOCKET), 0);
                 set_last_error(0xdead_beef);
                 let sock = HANDLE::from_raw(0x100); // wsock32's first socket handle
-                assert!(CreateIoCompletionPort(&mut ctx, sock, p0, 1, 0).is_null());
+                assert!(CreateIoCompletionPort(&mut ctx, sock, p0, crate::Uptr(1), 0).is_null());
                 assert_eq!(GetLastError(&mut ctx), ERROR_INVALID_HANDLE);
                 assert_eq!(faked_count(SOCKET), 1);
                 assert!(CloseHandle(&mut ctx, p0));

@@ -1,7 +1,6 @@
 //! Implementation of host interfaces using SDL.
 
 use std::{
-    ffi::CString,
     mem::MaybeUninit,
     sync::{Mutex, PoisonError},
     time::{Duration, Instant},
@@ -10,6 +9,16 @@ use std::{
 use sdl3_sys as sdl;
 
 use crate::{self as host, SingleThreader};
+
+#[cfg(target_os = "macos")]
+#[path = "sdl_metal.rs"]
+mod metal;
+#[path = "sdl_window.rs"]
+mod window;
+pub use window::{
+    Display, NativeWindow, NoNative, Surface, VulkanWindow, Window, display, pretend_display,
+    set_pixel_units, use_vulkan, uses_vulkan,
+};
 
 fn check(res: bool) {
     if !res {
@@ -239,8 +248,8 @@ impl MainThread {
                     // Motion events do carry the mask, so resync from them.
                     self.buttons.set(mouse_buttons_from_sdl(event.state));
                     return Some(host::Message::MouseMove(host::MouseMessage {
-                        x: event.x as u32,
-                        y: event.y as u32,
+                        x: window::mouse(event.x),
+                        y: window::mouse(event.y),
                         button: host::MouseButton::empty(),
                         buttons: mouse_buttons_from_sdl(event.state),
                         time: None,
@@ -267,8 +276,8 @@ impl MainThread {
                     }
                     self.buttons.set(buttons);
                     let message = host::MouseMessage {
-                        x: event.x as u32,
-                        y: event.y as u32,
+                        x: window::mouse(event.x),
+                        y: window::mouse(event.y),
                         button,
                         buttons,
                         time: None,
@@ -286,6 +295,19 @@ impl MainThread {
                     } else {
                         return Some(host::Message::KeyUp(key));
                     }
+                }
+                // Only a program that uses Vulkan hears of them, as before.
+                SDL_EventType::WINDOW_RESIZED
+                | SDL_EventType::WINDOW_PIXEL_SIZE_CHANGED
+                | SDL_EventType::WINDOW_MINIMIZED
+                | SDL_EventType::WINDOW_RESTORED
+                | SDL_EventType::WINDOW_MAXIMIZED
+                    if window::uses_vulkan() =>
+                {
+                    return Some(window::change(event.r#type));
+                }
+                SDL_EventType::WINDOW_DISPLAY_SCALE_CHANGED if window::uses_vulkan() => {
+                    window::density_changed(event.window.windowID);
                 }
                 SDL_EventType::QUIT => {
                     return Some(host::Message::Quit);
@@ -379,8 +401,8 @@ impl MainThread {
 /// The gamma ramp in force (gamma.rs), looked up as a frame is shown.
 static GAMMA: Mutex<Option<host::Lut>> = Mutex::new(None);
 
-/// The program's last frame, for a ramp set while it draws nothing new. Neither pointer is ever
-/// destroyed (`Surface`, `Window`), and only SDL's thread uses them.
+/// The program's last frame, for a ramp set while it draws nothing new. Only SDL's thread uses the
+/// pointers, and it clears them before it destroys a renderer (sdl_window.rs `make_native`).
 struct Shown {
     renderer: *mut sdl::render::SDL_Renderer,
     texture: *mut sdl::render::SDL_Texture,
@@ -481,158 +503,6 @@ unsafe fn read_frame(renderer: *mut sdl::render::SDL_Renderer) -> *mut sdl::surf
     }
 }
 
-pub struct Surface {
-    /// null when running in headless mode
-    texture: *mut sdl::render::SDL_Texture,
-}
-
-// SAFETY: `Surface` is only accessed while holding the subsystem mutex (`ddraw::API_LOCK` or
-// `user32::STATE`); renderer operations are serialized through `user32`.
-unsafe impl Send for Surface {}
-
-impl Surface {
-    /// As set_indexed (the web host's doesn't wait for the page: false when it's busy); here it is
-    /// always taken.
-    pub fn post_indexed(&mut self, pixels: &[u8], width: u32, palette: &[u8; 1024]) -> bool {
-        self.set_indexed(pixels, width, palette);
-        true
-    }
-
-    /// 8-bit pixels, `width` to a row, and their palette (256 entries of R, G, B and a flags
-    /// byte), shown as RGBA (headless: not at all).
-    pub fn set_indexed(&mut self, pixels: &[u8], width: u32, palette: &[u8; 1024]) {
-        if self.texture.is_null() {
-            return;
-        }
-        let rgba: Vec<u8> = pixels
-            .iter()
-            .flat_map(|&p| {
-                let c = &palette[p as usize * 4..][..3];
-                [c[0], c[1], c[2], 0xff]
-            })
-            .collect();
-        self.set_pixels(&rgba, width * 4);
-    }
-
-    /// pixels are RGBA in memory
-    pub fn set_pixels(&mut self, pixels: &[u8], stride: u32) {
-        if self.texture.is_null() {
-            return;
-        }
-        unsafe {
-            check(sdl::render::SDL_UpdateTexture(
-                self.texture,
-                std::ptr::null(),
-                pixels.as_ptr() as *const _,
-                stride as i32,
-            ));
-        }
-    }
-}
-
-pub struct Window {
-    /// null when running in headless mode
-    window: *mut sdl::video::SDL_Window,
-    /// null when running in headless mode
-    renderer: *mut sdl::render::SDL_Renderer,
-}
-
-// SAFETY: `Window` is owned inside `user32::STATE`'s mutex so all window/renderer calls are
-// mutually excluded.
-unsafe impl Send for Window {}
-
-impl Window {
-    pub fn create_surface(&mut self, width: u32, height: u32) -> Surface {
-        if self.window.is_null() {
-            return Surface {
-                texture: std::ptr::null_mut(),
-            };
-        }
-        unsafe {
-            let texture = check_ptr(sdl::render::SDL_CreateTexture(
-                self.renderer,
-                // this means RGBA in memory order
-                sdl::pixels::SDL_PIXELFORMAT_ABGR8888,
-                sdl::render::SDL_TEXTUREACCESS_TARGET,
-                width as i32,
-                height as i32,
-            ));
-            Surface { texture }
-        }
-    }
-
-    pub fn resize(&mut self, width: u32, height: u32) {
-        if self.window.is_null() {
-            return;
-        }
-        unsafe {
-            check(sdl::video::SDL_SetWindowSize(
-                self.window,
-                width as i32,
-                height as i32,
-            ));
-        }
-    }
-
-    pub fn render(&mut self, surface: &mut Surface) {
-        if self.window.is_null() {
-            return;
-        }
-        // (Before it is shown: a ramp another thread sets meanwhile is a new one.)
-        *SHOWN.lock().unwrap_or_else(PoisonError::into_inner) = Some(Shown {
-            renderer: self.renderer,
-            texture: surface.texture,
-            at: Instant::now(),
-            old_ramp: false,
-        });
-        unsafe {
-            // For debugging, can verify that the flip covers the entire canvas by starting with red:
-            // check(sdl::render::SDL_SetRenderDrawColor(
-            //     self.renderer,
-            //     255,
-            //     0,
-            //     0,
-            //     255,
-            // ));
-            // check(sdl::render::SDL_RenderClear(self.renderer));
-
-            show(self.renderer, surface.texture);
-        }
-    }
-}
-
-impl MainThread {
-    pub fn create_window(&self, title: &str, width: u32, height: u32) -> Window {
-        if self.headless {
-            return Window {
-                window: std::ptr::null_mut(),
-                renderer: std::ptr::null_mut(),
-            };
-        }
-        unsafe {
-            let window = sdl::video::SDL_CreateWindow(
-                CString::new(title).unwrap().as_ptr(),
-                width as i32,
-                height as i32,
-                sdl::video::SDL_WindowFlags::HIGH_PIXEL_DENSITY,
-            );
-            // The display's refresh rate, for pacing natively (refresh.rs).
-            let mode =
-                sdl::video::SDL_GetCurrentDisplayMode(sdl::video::SDL_GetDisplayForWindow(window));
-            if !mode.is_null() {
-                crate::refresh::note_display_hz((*mode).refresh_rate);
-            }
-            let renderer = sdl::render::SDL_CreateRenderer(window, std::ptr::null());
-            check(sdl::render::SDL_RenderClear(renderer));
-            check(sdl::render::SDL_SetDefaultTextureScaleMode(
-                renderer,
-                sdl::surface::SDL_ScaleMode::NEAREST,
-            ));
-            Window { window, renderer }
-        }
-    }
-}
-
 impl Host {
     #[allow(unused)] // todo
     pub fn print(&self, text: &[u8]) {
@@ -725,10 +595,7 @@ impl Host {
     }
     pub fn create_window(&self, title: &str, width: u32, height: u32) -> Window {
         if self.headless_elsewhere() {
-            return Window {
-                window: std::ptr::null_mut(),
-                renderer: std::ptr::null_mut(),
-            };
+            return Window::headless();
         }
         self.main_thread.get().create_window(title, width, height)
     }
@@ -938,6 +805,10 @@ mod tests_elsewhere;
 #[cfg(test)]
 #[path = "sdl_tests_gamma.rs"]
 mod tests_gamma;
+
+#[cfg(test)]
+#[path = "sdl_tests_window.rs"]
+mod tests_window;
 
 #[cfg(test)]
 #[path = "sdl_tests_gamma_wait.rs"]

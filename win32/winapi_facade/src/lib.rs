@@ -12,9 +12,9 @@ pub use d3dx9::d3dx9_27;
 pub use misc::{
     avifil32, avrt, clientsdk, comctl32, comdlg32, crtdll, crypt32, dbghelp, faultrep, imagehlp,
     iphlpapi, mapi32, mpr, msacm32, msacm32_adpcm_wine, mscoree, msvfw32, netapi32, oleacc,
-    oleaut32, pdh, powrprof, rpcrt4, setupapi, shfolder, shlwapi, shlwapi_stream, tapi32, urlmon,
-    uxtheme, version, wininet, winspool, wintrust, wmvcore, wnaspi32, wtsapi32, x3daudio1_1,
-    xinput1_3, xinput1_4,
+    oleaut32, pdh, powrprof, rpcrt4, setupapi, shcore, shfolder, shlwapi, shlwapi_stream, tapi32,
+    urlmon, uxtheme, version, wininet, winspool, wintrust, wmvcore, wnaspi32, wtsapi32,
+    x3daudio1_1, xinput1_3, xinput1_4,
 };
 pub use winapi_core::*;
 
@@ -252,6 +252,12 @@ pub const DYNAMIC_EXPORTS: &[(&str, &[&str])] = &[
     ("oleaut32", oleaut32::IErrorInfo::EXPORTS),
     ("oleaut32", oleaut32::ICreateErrorInfo::EXPORTS),
     ("oleaut32", oleaut32::ISupportErrorInfo::EXPORTS),
+    // WMI's objects (CoCreateInstance(CLSID_WbemLocator); wbemprox.rs), for a layout that opts
+    // in with "dynamic wbemprox", last, so no program's builtins renumber.
+    ("wbemprox", wbemprox::IWbemLocator::EXPORTS),
+    ("wbemprox", wbemprox::IWbemServices::EXPORTS),
+    ("wbemprox", wbemprox::IEnumWbemClassObject::EXPORTS),
+    ("wbemprox", wbemprox::IWbemClassObject::EXPORTS),
 ];
 
 /// Every dll's dynamic exports: DYNAMIC_EXPORTS, then the extern modules' (whose functions may

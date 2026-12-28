@@ -936,16 +936,16 @@ fn fiber_local_storage_exports() {
             // A thread's FLS data exists once it has used FLS (fiber.c:441-449: RtlFlsGetValue
             // before any is STATUS_INVALID_PARAMETER): this thread sets one first.
             let first = FlsAlloc(&mut ctx, 0);
-            assert!(FlsSetValue(&mut ctx, first, 1));
+            assert!(FlsSetValue(&mut ctx, first, crate::Uptr(1)));
             // 576-580 freeing an unallocated index fails
             set_last_error(0xdeadbeef);
             assert!(!FlsFree(&mut ctx, 127));
             assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
             // 582-584 its value is NULL; 594-602 it can be set and read back, ERROR_SUCCESS
-            assert_eq!(FlsGetValue(&mut ctx, 127), 0);
-            assert!(FlsSetValue(&mut ctx, 127, 0x217));
+            assert_eq!(FlsGetValue(&mut ctx, 127).low(), 0);
+            assert!(FlsSetValue(&mut ctx, 127, crate::Uptr(0x217)));
             set_last_error(0xdeadbeef);
-            assert_eq!(FlsGetValue(&mut ctx, 127), 0x217);
+            assert_eq!(FlsGetValue(&mut ctx, 127).low(), 0x217);
             assert_eq!(last_error(), 0);
             // 614-628 out of bounds: FlsFree fails; set/get fail with ERROR_INVALID_PARAMETER or
             // work
@@ -953,43 +953,43 @@ fn fiber_local_storage_exports() {
             assert!(!FlsFree(&mut ctx, 128));
             assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
             set_last_error(0xdeadbeef);
-            let ok = FlsSetValue(&mut ctx, 128, 0x217);
+            let ok = FlsSetValue(&mut ctx, 128, crate::Uptr(0x217));
             assert!(ok || last_error() == ERROR_INVALID_PARAMETER);
             set_last_error(0xdeadbeef);
-            let v = FlsGetValue(&mut ctx, 128);
+            let v = FlsGetValue(&mut ctx, 128).low();
             assert!(last_error() == ERROR_INVALID_PARAMETER || v == 0x217);
             // 631-656 index 0
             set_last_error(0xdeadbeef);
-            assert_eq!(FlsGetValue(&mut ctx, 0), 0);
+            assert_eq!(FlsGetValue(&mut ctx, 0).low(), 0);
             assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
             set_last_error(0xdeadbeef);
-            assert!(!FlsSetValue(&mut ctx, 0, 0xdeadbeef));
+            assert!(!FlsSetValue(&mut ctx, 0, crate::Uptr(0xdeadbeef)));
             assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
             set_last_error(0xdeadbeef);
-            assert_eq!(FlsGetValue(&mut ctx, 0), 0);
+            assert_eq!(FlsGetValue(&mut ctx, 0).low(), 0);
             assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
             // 658-672 a new index
             let fls = FlsAlloc(&mut ctx, 0);
             assert!(fls != u32::MAX && fls != 0);
-            assert_eq!(FlsGetValue(&mut ctx, fls), 0);
+            assert_eq!(FlsGetValue(&mut ctx, fls).low(), 0);
             set_last_error(0xdeadbeef);
-            assert!(FlsSetValue(&mut ctx, fls, 0xdeadbeef));
+            assert!(FlsSetValue(&mut ctx, fls, crate::Uptr(0xdeadbeef)));
             assert_eq!(last_error(), 0xdeadbeef);
             set_last_error(0xdeadbeef);
-            assert_eq!(FlsGetValue(&mut ctx, fls), 0xdeadbeef);
+            assert_eq!(FlsGetValue(&mut ctx, fls).low(), 0xdeadbeef);
             assert_eq!(last_error(), 0);
             assert!(FlsFree(&mut ctx, fls));
             // 674-686 after FlsFree: NULL, ERROR_SUCCESS; settable
             set_last_error(0xdeadbeef);
-            assert_eq!(FlsGetValue(&mut ctx, fls), 0);
+            assert_eq!(FlsGetValue(&mut ctx, fls).low(), 0);
             assert_eq!(last_error(), 0);
-            assert!(FlsSetValue(&mut ctx, fls, 0xdeadbabe));
-            assert_eq!(FlsGetValue(&mut ctx, fls), 0xdeadbabe);
+            assert!(FlsSetValue(&mut ctx, fls, crate::Uptr(0xdeadbabe)));
+            assert_eq!(FlsGetValue(&mut ctx, fls).low(), 0xdeadbabe);
             // 688-699 the same index again, NULL or the old value
             let fls2 = FlsAlloc(&mut ctx, 0);
             assert_eq!(fls2, fls);
             set_last_error(0xdeadbeef);
-            let v = FlsGetValue(&mut ctx, fls2);
+            let v = FlsGetValue(&mut ctx, fls2).low();
             assert!(v == 0 || v == 0xdeadbabe);
             assert_eq!(last_error(), 0);
             assert!(FlsFree(&mut ctx, fls2));
@@ -1006,13 +1006,13 @@ fn fiber_local_storage_exports() {
             });
             let fls = FlsAlloc(&mut ctx, CALLBACK_1);
             assert!(fls != u32::MAX);
-            assert!(FlsSetValue(&mut ctx, fls, 0x1587));
-            assert_eq!(FlsGetValue(&mut ctx, fls), 0x1587);
+            assert!(FlsSetValue(&mut ctx, fls, crate::Uptr(0x1587)));
+            assert_eq!(FlsGetValue(&mut ctx, fls).low(), 0x1587);
             assert!(FlsFree(&mut ctx, fls));
             assert_eq!(*calls.borrow(), [(CALLBACK_1, 0x1587)]);
             calls.borrow_mut().clear();
             let fls = FlsAlloc(&mut ctx, CALLBACK_1);
-            assert!(FlsSetValue(&mut ctx, fls, 0));
+            assert!(FlsSetValue(&mut ctx, fls, crate::Uptr(0)));
             assert!(FlsFree(&mut ctx, fls));
             assert!(calls.borrow().is_empty());
         },

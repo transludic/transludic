@@ -24,6 +24,14 @@ pub use variant_ops::*;
 mod tests_date;
 
 #[cfg(test)]
+#[path = "oleaut32/tests_sys_alloc_string_len.rs"]
+mod tests_sys_alloc_string_len;
+
+#[cfg(all(test, feature = "x64"))]
+#[path = "oleaut32/tests_sys_alloc_string_len_x64.rs"]
+mod tests_sys_alloc_string_len_x64;
+
+#[cfg(test)]
 #[path = "oleaut32/tests_variant_ops.rs"]
 mod tests_variant_ops;
 

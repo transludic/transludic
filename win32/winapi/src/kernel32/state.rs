@@ -94,6 +94,8 @@ pub struct State {
     pub tls_used: u64,
     /// The live threads' TEBs (TlsFree clears its slot in each).
     pub tebs: Vec<u32>,
+    /// The live 64-bit threads' TEB64s, for the same.
+    pub tebs64: Vec<u32>,
     /// Named events, mutexes and semaphores.
     pub names: HashMap<String, crate::HANDLE>,
     /// The static TLS (.tls) templates of the program's modules, by TLS index.
@@ -169,11 +171,12 @@ pub fn init_state(image_base: u32, resources: std::ops::Range<u32>) {
         // TlsGetValue(0) stays NULL (kernel32 tests thread.c test_reserved_tls).
         tls_used: 1,
         tebs: Vec::new(),
+        tebs64: Vec::new(),
         names: HashMap::default(),
         static_tls: Vec::new(),
         free_tls_slots: Vec::new(),
         dlls: Box::new(kernel32::Exports::default()),
-        objects: Handles::new(0x1000),
+        objects: Handles::kernel(0x1000),
         start_ns: host::host().time_ns(),
         ldr_data: 0,
         parked_waiters: Vec::new(),

@@ -22,6 +22,7 @@ pub const FILE_NOTIFY_CHANGE_SIZE: u32 = 0x8;
 pub const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x10;
 
 struct Watch {
+    /// The notification's own number in kernel32's table (event.rs `event_object`).
     event: u32,
     dir: PathBuf,
     subtree: bool,
@@ -89,7 +90,7 @@ fn signal_watches(path: &Path, kind: u32) {
         .filter_map(changed)
         .collect();
     for e in hits {
-        super::event::signal_event(crate::HANDLE::from_raw(e));
+        super::event::signal_event_object(e);
     }
 }
 
@@ -107,7 +108,7 @@ pub(crate) fn removed_dir(path: &Path) {
         .filter_map(changed)
         .collect();
     for e in hits {
-        super::event::signal_event(crate::HANDLE::from_raw(e));
+        super::event::signal_event_object(e);
     }
 }
 
@@ -179,9 +180,10 @@ pub fn FindFirstChangeNotificationW(
 // Wine: dlls/kernelbase/file.c FindNextChangeNotification
 #[win32_derive::dllexport]
 pub fn FindNextChangeNotification(ctx: &mut Context, hChangeHandle: u32) -> bool {
+    let event = super::event::event_object(hChangeHandle);
     let pending = {
         let mut w = watches();
-        let Some(w) = w.iter_mut().find(|w| w.event == hChangeHandle) else {
+        let Some(w) = w.iter_mut().find(|w| w.event == event) else {
             drop(w);
             super::set_last_error(6); // ERROR_INVALID_HANDLE
             return false;
@@ -192,7 +194,7 @@ pub fn FindNextChangeNotification(ctx: &mut Context, hChangeHandle: u32) -> bool
     };
     if pending {
         // The pending change completes the new request: the event is (still) signaled.
-        super::event::signal_event(crate::HANDLE::from_raw(hChangeHandle));
+        super::event::signal_event_object(event);
         true
     } else {
         super::ResetEvent(ctx, crate::HANDLE::from_raw(hChangeHandle))
@@ -205,16 +207,25 @@ pub fn FindNextChangeNotification(ctx: &mut Context, hChangeHandle: u32) -> bool
 // Wine: dlls/kernelbase/file.c FindCloseChangeNotification
 #[win32_derive::dllexport]
 pub fn FindCloseChangeNotification(ctx: &mut Context, hChangeHandle: u32) -> bool {
-    let mut w = watches();
-    let Some(i) = w.iter().position(|w| w.event == hChangeHandle) else {
-        drop(w);
+    let event = super::event::event_object(hChangeHandle);
+    if !watches().iter().any(|w| w.event == event) {
         super::set_last_error(6); // ERROR_INVALID_HANDLE
         return false;
-    };
-    w.remove(i);
-    if w.is_empty() {
-        ANY.store(false, std::sync::atomic::Ordering::Relaxed);
     }
-    drop(w);
-    super::CloseHandle(ctx, crate::HANDLE::from_raw(hChangeHandle))
+    if !super::CloseHandle(ctx, crate::HANDLE::from_raw(hChangeHandle)) {
+        return false;
+    }
+    // The watch goes with the notification's last handle.
+    let gone = super::lock()
+        .objects
+        .object(crate::HANDLE::from_raw(event))
+        .is_none();
+    if gone {
+        let mut w = watches();
+        w.retain(|w| w.event != event);
+        if w.is_empty() {
+            ANY.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    true
 }

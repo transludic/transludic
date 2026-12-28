@@ -238,6 +238,12 @@ SGI GLU's matrix inverse (__gluInvertMatrixd), projection helpers and sphere tes
 OpenGL prototypes and enum values in win32/winapi/src/opengl32/compat.rs and
 opengl32_ext/mod.rs, generated from the Khronos GL headers: MIT (LICENSES/MIT.txt).
 
+The Vulkan API registry of the Khronos Group (https://github.com/KhronosGroup/Vulkan-Headers,
+version 1.3.275), unchanged: Apache-2.0 OR MIT, used under Apache-2.0. win32/vk_host is generated
+from it when it is built.
+  win32/vk_host/vk.xml
+    Copyright 2015-2024 The Khronos Group Inc.
+
   win32/winapi/src/msvcrt/undname.rs: a port of LLVM's Microsoft demangler
 (llvm/lib/Demangle/MicrosoftDemangle.cpp, MicrosoftDemangleNodes.cpp), part of the LLVM
 Project, under the Apache License v2.0 with LLVM Exceptions (LICENSE, LICENSES/LLVM-exception.txt;

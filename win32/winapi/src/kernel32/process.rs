@@ -549,9 +549,22 @@ pub fn GetHandleInformation(ctx: &mut Context, hObject: HANDLE, lpdwFlags: u32) 
     true
 }
 
-/// A duplicate is the same handle, counted once more: threads, events, mutexes and semaphores
-/// live until it is closed as often as it was opened (other objects go at the first close).
-/// Programs duplicate their thread handle to keep one past the call.
+/// DuplicateHandle of `h` within this process, DUPLICATE_SAME_ACCESS, for the CRT's _dup: the
+/// new handle's value (a standard handle keeps its own).
+pub(crate) fn duplicate_same_access(h: u32) -> Option<u32> {
+    if (0xF11E_0001..=0xF11E_0003).contains(&h) {
+        return Some(h);
+    }
+    super::event::duplicate(crate::HANDLE::from_raw(h), 0, true)
+        .ok()
+        .map(|d| d.to_raw())
+}
+
+/// DuplicateHandle: a new handle value for the same object, which lives until each of its
+/// handles is closed. The inherit flag of the new handle is bInheritHandle; the source keeps its
+/// flags. DUPLICATE_CLOSE_SOURCE closes the source, whether or not the duplicate gets out
+/// (Microsoft's "DuplicateHandle function (handleapi.h)"). The standard handles here have no
+/// object and keep their value. Searches aren't kernel handles: refused.
 // Wine: dlls/kernelbase/process.c DuplicateHandle
 #[win32_derive::dllexport]
 pub fn DuplicateHandle(
@@ -561,179 +574,100 @@ pub fn DuplicateHandle(
     _hTargetProcessHandle: u32,
     lpTargetHandle: u32,
     dwDesiredAccess: u32,
-    _bInheritHandle: bool,
+    bInheritHandle: bool,
     dwOptions: u32,
 ) -> bool {
     // Wine: dlls/kernelbase/process.c DuplicateHandle -> NtDuplicateObject: a source that isn't
-    // a handle is ERROR_INVALID_HANDLE; DUPLICATE_CLOSE_SOURCE closes the source (issue 1077).
-    // Handles here name their objects directly, so a duplicate is the same handle with one
-    // more reference: closing one leaves the other open, for the objects that count references
-    // (events, mutexes, semaphores, timers, threads, mappings). Files have one handle, which
-    // the duplicate aliases: reported below. Searches aren't kernel handles: refused.
+    // a handle is ERROR_INVALID_HANDLE (issue 1077).
     const DUPLICATE_CLOSE_SOURCE: u32 = 1;
     const DUPLICATE_SAME_ACCESS: u32 = 2;
     const CURRENT_THREAD: u32 = 0xffff_fffe;
-    let src = hSourceHandle;
-    let (target, counted, added_in_lock) = if src == CURRENT_PROCESS_HANDLE {
+    // With its tag bits set, a handle duplicates as the handle without them.
+    let src = if hSourceHandle & 3 != 0 {
+        let tagged = crate::HANDLE::from_raw(hSourceHandle);
+        lock().objects.slot(tagged).to_raw()
+    } else {
+        hSourceHandle
+    };
+    let close_source = dwOptions & DUPLICATE_CLOSE_SOURCE != 0;
+    let same = dwOptions & DUPLICATE_SAME_ACCESS != 0;
+    // (The pseudo-handles aren't handles to close; a protected source stays open.)
+    let closes = close_source
+        && src != CURRENT_PROCESS_HANDLE
+        && src != CURRENT_THREAD
+        && super::handleinfo::get_flags(src) & 2 == 0;
+
+    // The new handle, and whether it is one of its own (not a standard handle's value).
+    let (dup, new) = if src == CURRENT_PROCESS_HANDLE {
         // Wine: server/handle.c dup_handle turns GetCurrentProcess() into a real process handle.
         if lpTargetHandle == 0 {
             return true;
         }
-        let access = if dwOptions & DUPLICATE_SAME_ACCESS != 0 {
+        let access = if same {
             super::selfproc::PROCESS_ALL_ACCESS
         } else {
             super::selfproc::map_access(dwDesiredAccess)
         };
-        let dup = super::selfproc::open(access);
-        if !crate::guest::write_bytes(&mut ctx.memory, lpTargetHandle, &dup.to_le_bytes()) {
-            super::selfproc::close(dup);
-            crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
-            return false;
-        }
-        super::handleinfo::set_flags(dup, u32::from(_bInheritHandle));
-        return true;
-    } else if src == CURRENT_THREAD {
-        // The current thread's own handle (Windows and Wine give a real one).
-        (ctx.thread_handle, true, false)
+        (super::selfproc::open(access), true)
     } else if (0xF11E_0001..=0xF11E_0003).contains(&src) {
-        (src, false, false) // the standard handles: no object, always open
+        (src, false) // the standard handles: no object, always open
     } else if let Some(access) = super::selfproc::granted(src) {
         // OpenProcess of this process: a new handle, with the same or the requested access.
         // Wine: server/handle.c DECL_HANDLER(dup_handle) (DUPLICATE_SAME_ACCESS keeps it)
-        let access = if dwOptions & DUPLICATE_SAME_ACCESS != 0 {
+        let access = if same {
             access
         } else {
             super::selfproc::map_access(dwDesiredAccess)
         };
-        let dup = super::selfproc::open(access);
-        if lpTargetHandle != 0
-            && !crate::guest::write_bytes(&mut ctx.memory, lpTargetHandle, &dup.to_le_bytes())
-        {
-            super::selfproc::close(dup);
-            crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
+        (super::selfproc::open(access), true)
+    } else if lpTargetHandle == 0 && close_source {
+        // No one gets the duplicate: only the source goes.
+        if !crate::ntdll::handle_is_open(ctx, crate::HANDLE::from_raw(src)) {
+            kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
             return false;
         }
-        if dwOptions & DUPLICATE_CLOSE_SOURCE != 0 && super::handleinfo::get_flags(src) & 2 == 0 {
-            super::selfproc::close(src);
-            super::handleinfo::forget_flags(src);
+        if closes {
+            super::CloseHandle(ctx, crate::HANDLE::from_raw(src));
         }
-        super::handleinfo::set_flags(dup, u32::from(_bInheritHandle));
         return true;
-    } else if let Some(dup) = if dwOptions & DUPLICATE_SAME_ACCESS == 0 {
-        // A mutex, semaphore or timer: a handle with the requested access (issue 1654), one
-        // more reference to the object.
-        super::event::duplicate_with_access(crate::HANDLE::from_raw(src), dwDesiredAccess)
     } else {
-        // An alias (OpenMutex & co. with less than all access): a new alias with the same
-        // access, one more reference to the object.
-        let mut k = lock();
-        let h = crate::HANDLE::from_raw(src);
-        let dup = k
-            .objects
-            .alias_access(h)
-            .and_then(|access| k.objects.alias(h, access));
-        if let Some(d) = dup {
-            let resolved = k.objects.resolve(d);
-            if let Some(refs) = k.objects.get_mut(resolved).and_then(Object::refs) {
-                *refs += 1;
+        let dup = if src == CURRENT_THREAD {
+            // The current thread's own object (Windows and Wine give a real handle).
+            let key = crate::HANDLE::from_raw(ctx.thread_handle);
+            match super::event::duplicate_thread(key) {
+                Some(dup) => Ok(dup),
+                None => Ok(key), // (a context without a thread object)
             }
-        }
-        drop(k);
-        dup
-    } {
-        // DUPLICATE_CLOSE_SOURCE closes the source.
-        if lpTargetHandle != 0
-            && !crate::guest::write_bytes(
-                &mut ctx.memory,
-                lpTargetHandle,
-                &dup.to_raw().to_le_bytes(),
-            )
-        {
-            kernel32::close(dup);
-            crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
-            return false;
-        }
-        if dwOptions & DUPLICATE_CLOSE_SOURCE != 0 && super::handleinfo::get_flags(src) & 2 == 0 {
-            kernel32::close(crate::HANDLE::from_raw(src));
-            super::handleinfo::forget_flags(src);
-        }
-        super::handleinfo::set_flags(dup.to_raw(), u32::from(_bInheritHandle));
-        return true;
-    } else {
-        let mut k = lock();
-        match k.objects.get_mut(crate::HANDLE::from_raw(src)) {
-            // A FindFirstFile handle isn't a kernel object on Windows or Wine (kernelbase's is a
-            // heap pointer FindNextFile checks for FIND_FIRST_MAGIC): NtDuplicateObject refuses
-            // it, ERROR_INVALID_HANDLE (review of 4a2e02bb).
-            None | Some(Object::FindHandle(_)) => {
-                drop(k);
-                kernel32::set_last_error(6); // ERROR_INVALID_HANDLE
+        } else {
+            super::event::duplicate(crate::HANDLE::from_raw(src), dwDesiredAccess, same)
+        };
+        let dup = match dup {
+            Ok(dup) => dup,
+            Err(error) => {
+                if closes {
+                    super::CloseHandle(ctx, crate::HANDLE::from_raw(src));
+                }
+                kernel32::set_last_error(error);
                 return false;
             }
-            Some(o) => {
-                if dwOptions & DUPLICATE_SAME_ACCESS == 0 {
-                    crate::faked::faked!(
-                        kind: "differs",
-                        "kernel32",
-                        "DuplicateHandle without DUPLICATE_SAME_ACCESS: a duplicate of an object other than a mutex, semaphore or waitable timer keeps all access, not dwDesiredAccess"
-                    );
-                }
-                let is_counted = if let Some(refs) = o.refs() {
-                    // A counted object (event, semaphore, thread...): the duplicate is the same
-                    // handle value with one more reference (Windows gives a new one).
-                    crate::faked::faked!(
-                        kind: "differs",
-                        "kernel32",
-                        "DuplicateHandle of an event, semaphore or thread: the duplicate has the source's value (each still needs its own CloseHandle)"
-                    );
-                    // Increment under the same `kernel32::State` lock so a concurrent
-                    // `CloseHandle` cannot destroy the object between lookup and add_ref (H29).
-                    if dwOptions & DUPLICATE_CLOSE_SOURCE == 0 {
-                        *refs += 1;
-                    }
-                    true
-                } else {
-                    if src != CURRENT_PROCESS_HANDLE && !(0xF11E_0001..=0xF11E_0003).contains(&src)
-                    {
-                        crate::faked::faked!(
-                            kind: "differs",
-                            "kernel32",
-                            "DuplicateHandle of a file handle: the duplicate has the source's value (each still needs its own CloseHandle)"
-                        );
-                        // Record the duplicate under the same `kernel32::State` lock that
-                        // `CloseHandle` holds across `take_duplicate` + `close_deferred_with` (H29).
-                        if dwOptions & DUPLICATE_CLOSE_SOURCE == 0 {
-                            super::file::note_duplicate(src);
-                        }
-                    }
-                    false
-                };
-                (src, is_counted, true)
-            }
-        }
+        };
+        (dup.to_raw(), true)
     };
-    if lpTargetHandle != 0
-        && !crate::guest::write_bytes(&mut ctx.memory, lpTargetHandle, &target.to_le_bytes())
-    {
-        if added_in_lock && dwOptions & DUPLICATE_CLOSE_SOURCE == 0 {
-            if counted {
-                kernel32::close(crate::HANDLE::from_raw(target));
-            } else if src != CURRENT_PROCESS_HANDLE && !(0xF11E_0001..=0xF11E_0003).contains(&src) {
-                super::file::take_duplicate(src);
-            }
-        }
+
+    let written = lpTargetHandle == 0 || crate::guest::write_handle(ctx, lpTargetHandle, dup);
+    if !written && new {
+        super::CloseHandle(ctx, crate::HANDLE::from_raw(dup));
+    }
+    if closes {
+        super::CloseHandle(ctx, crate::HANDLE::from_raw(src));
+    }
+    if !written {
         crate::guest::bad_pointer("DuplicateHandle", lpTargetHandle);
         return false;
     }
-    if !added_in_lock && (dwOptions & DUPLICATE_CLOSE_SOURCE == 0 || src == CURRENT_THREAD) {
-        kernel32::add_ref(crate::HANDLE::from_raw(target));
+    if new {
+        super::handleinfo::set_flags(dup, u32::from(bInheritHandle));
     }
-    let keep_protect = if target == src {
-        super::handleinfo::get_flags(target) & 2
-    } else {
-        0
-    };
-    super::handleinfo::set_flags(target, u32::from(_bInheritHandle) | keep_protect);
     true
 }
 
@@ -923,9 +857,10 @@ pub fn CreateProcessW(
 const CREATE_UNICODE_ENVIRONMENT: u32 = 0x400;
 const STARTF_USESTDHANDLES: u32 = 0x100;
 
-/// STARTUPINFO.dwFlags (offset 44) has STARTF_USESTDHANDLES.
+/// STARTUPINFO.dwFlags (offset 44; 60 in a 64-bit program) has STARTF_USESTDHANDLES.
 fn uses_std_handles(ctx: &Context, startup: u32) -> bool {
-    startup != 0 && ctx.memory.read::<u32>(startup.wrapping_add(44)) & STARTF_USESTDHANDLES != 0
+    let at = if ctx.cpu.long_mode() { 60 } else { 44 };
+    startup != 0 && ctx.memory.read::<u32>(startup.wrapping_add(at)) & STARTF_USESTDHANDLES != 0
 }
 
 /// lpEnvironment's variables: ANSI, or UTF-16 with CREATE_UNICODE_ENVIRONMENT, up to the empty
@@ -954,18 +889,25 @@ fn read_environment(ctx: &Context, block: u32, flags: u32) -> Option<Vec<(String
 }
 
 fn create_process(ctx: &mut Context, req: &super::child::Request, info: u32) -> bool {
+    // PROCESS_INFORMATION: hProcess, hThread (HANDLEs), dwProcessId, dwThreadId (DWORDs).
+    let handle = crate::guest::ptr_size(ctx);
+    let ids = handle.wrapping_mul(2);
     // Wine: dlls/kernelbase/process.c CreateProcessInternalW zeroes PROCESS_INFORMATION up front.
     if info != 0 {
-        let _ = crate::guest::fill(&mut ctx.memory, info, 16, 0);
+        let _ = crate::guest::fill(&mut ctx.memory, info, ids.wrapping_add(8) as usize, 0);
     }
     match super::child::create_process(req) {
         Ok(started) => {
             if info != 0 {
-                ctx.memory.write::<u32>(info, started.process);
-                ctx.memory
-                    .write::<u32>(info.wrapping_add(4), started.thread);
-                ctx.memory.write::<u32>(info.wrapping_add(8), started.pid);
-                ctx.memory.write::<u32>(info.wrapping_add(12), started.tid);
+                let stored = crate::guest::write_handle(ctx, info, started.process)
+                    && crate::guest::write_handle(ctx, info.wrapping_add(handle), started.thread);
+                if stored {
+                    ctx.memory.write::<u32>(info.wrapping_add(ids), started.pid);
+                    ctx.memory
+                        .write::<u32>(info.wrapping_add(ids).wrapping_add(4), started.tid);
+                } else {
+                    crate::guest::bad_pointer("CreateProcess", info);
+                }
             }
             true
         }

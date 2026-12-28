@@ -276,13 +276,23 @@ mod tests_drives;
 #[cfg(test)]
 mod tests_dup_access;
 #[cfg(test)]
+mod tests_dup_fetch;
+#[cfg(test)]
+mod tests_dup_handle;
+#[cfg(test)]
 mod tests_dup_mapping_access;
+#[cfg(test)]
+mod tests_dup_review1;
 #[cfg(test)]
 mod tests_env_a;
 #[cfg(test)]
 mod tests_env_defaults;
 #[cfg(test)]
 mod tests_event_handoff;
+#[cfg(test)]
+mod tests_file_refusals;
+#[cfg(all(test, feature = "x64"))]
+mod tests_file_refusals_x64;
 #[cfg(test)]
 mod tests_find_altname;
 #[cfg(test)]
@@ -372,6 +382,10 @@ mod tests_mailslot;
 #[cfg(test)]
 mod tests_mapping_protect;
 #[cfg(test)]
+mod tests_memstatus;
+#[cfg(all(test, feature = "x64"))]
+mod tests_memstatus_x64;
+#[cfg(test)]
 mod tests_minor;
 #[cfg(test)]
 mod tests_minor_review;
@@ -402,7 +416,11 @@ mod tests_overlapped;
 #[cfg(all(test, feature = "x64"))]
 mod tests_overlapped_x64;
 #[cfg(test)]
+mod tests_ovl_apc;
+#[cfg(test)]
 mod tests_path_long;
+#[cfg(test)]
+mod tests_pointers_x64;
 #[cfg(test)]
 mod tests_profile_wine;
 #[cfg(test)]
@@ -411,6 +429,10 @@ mod tests_pseudo;
 mod tests_push25;
 #[cfg(test)]
 mod tests_qpc;
+#[cfg(test)]
+mod tests_replace_file;
+#[cfg(test)]
+mod tests_replace_mapped;
 #[cfg(test)]
 mod tests_retro;
 #[cfg(test)]
@@ -439,6 +461,8 @@ mod tests_startinfo_reserved2;
 mod tests_startup_child;
 #[cfg(test)]
 mod tests_startupinfo;
+#[cfg(test)]
+mod tests_structs_x64;
 #[cfg(test)]
 mod tests_suspend_own;
 #[cfg(test)]
@@ -484,6 +508,8 @@ mod tests_unc_short;
 #[cfg(test)]
 mod tests_valloc_fileview;
 #[cfg(test)]
+mod tests_values_x64;
+#[cfg(test)]
 mod tests_veh;
 #[cfg(test)]
 mod tests_view_races;
@@ -501,6 +527,14 @@ mod tests_volpath;
 mod tests_vprot;
 #[cfg(test)]
 mod tests_vq;
+#[cfg(test)]
+mod tests_w64_programs;
+#[cfg(test)]
+mod tests_w64_review1;
+#[cfg(test)]
+mod tests_waits_tagged;
+#[cfg(all(test, feature = "x64"))]
+mod tests_waits_tagged_x64;
 #[cfg(test)]
 mod tests_whiteout;
 #[cfg(test)]

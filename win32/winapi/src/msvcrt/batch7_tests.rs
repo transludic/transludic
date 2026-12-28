@@ -367,7 +367,7 @@ fn threads_and_time_names() {
     in_own_process(concat!(module_path!(), "::threads_and_time_names"), || {
         let mut ctx = ctx();
         set_errno0(&mut ctx);
-        let th = _beginthread(&mut ctx, 0, 0, 0);
+        let th = _beginthread(&mut ctx, 0, 0, crate::Uptr(0));
         wine(&format!(
             "_beginthread(NULL)={} errno={}",
             th as i32,

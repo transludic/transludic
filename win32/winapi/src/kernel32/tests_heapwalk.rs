@@ -57,7 +57,14 @@ fn walk(ctx: &mut runtime::Context, heap: u32) -> (Vec<Entry>, u32) {
 
 fn query(ctx: &mut runtime::Context, heap: u32) -> u32 {
     ctx.memory.write::<u32>(INFO, 0xdead);
-    assert!(HeapQueryInformation(ctx, heap, 0, INFO, 4, SIZE));
+    assert!(HeapQueryInformation(
+        ctx,
+        heap,
+        0,
+        INFO,
+        crate::Uptr(4),
+        SIZE
+    ));
     assert_eq!(ctx.memory.read::<u32>(SIZE), 4);
     ctx.memory.read::<u32>(INFO)
 }
@@ -408,7 +415,14 @@ fn no_lfh_on_9x() {
         assert!(!lfh_after_pattern(&mut ctx, heap));
         assert_eq!(set(&mut ctx, heap, 2), Err(120)); // ERROR_CALL_NOT_IMPLEMENTED
         set_last_error(0xdeadbeef);
-        assert!(!HeapQueryInformation(&mut ctx, heap, 0, INFO, 4, SIZE));
+        assert!(!HeapQueryInformation(
+            &mut ctx,
+            heap,
+            0,
+            INFO,
+            crate::Uptr(4),
+            SIZE
+        ));
         assert_eq!(last_error(), 120);
         assert!(!lfh_after_pattern(&mut ctx, heap));
     });

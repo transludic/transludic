@@ -9,7 +9,8 @@
 //! its maps with ReadFileEx and waits with SleepEx(…, TRUE)).
 // provenance-default: wine-informed (back-fill 2026-12-08: this file's Wine cites; plans/PROVENANCE.md in deusex-web)
 
-use crate::{HANDLE, kernel32::set_last_error};
+use super::overlapped::Overlapped;
+use crate::{HANDLE, Uptr, kernel32::set_last_error};
 use runtime::Context;
 use std::sync::Mutex;
 
@@ -18,12 +19,12 @@ pub const WAIT_IO_COMPLETION: u32 = 0xc0;
 struct Apc {
     thread_id: u32,
     func: u32,
-    args: Vec<u32>,
+    args: Vec<u64>,
 }
 
 static QUEUE: Mutex<Vec<Apc>> = Mutex::new(Vec::new());
 
-pub(crate) fn queue(thread_id: u32, func: u32, args: Vec<u32>) {
+pub(crate) fn queue(thread_id: u32, func: u32, args: Vec<u64>) {
     QUEUE.lock().unwrap().push(Apc {
         thread_id,
         func,
@@ -65,17 +66,10 @@ pub fn run_apcs(ctx: &mut Context) -> bool {
         };
         let Some(apc) = next else { break };
         let f = ctx.indirect32(apc.func);
-        ctx.call_guest(f, &apc.args);
+        super::thread::call_with_values(ctx, f, &apc.args);
         ran = true;
     }
     ran
-}
-
-/// The OVERLAPPED's file offset (Offset, OffsetHigh).
-fn overlapped_offset(ctx: &Context, overlapped: u32) -> u64 {
-    let lo = ctx.memory.read::<u32>(overlapped + 8) as u64;
-    let hi = ctx.memory.read::<u32>(overlapped + 12) as u64;
-    (hi << 32) | lo
 }
 
 // provenance: wine-informed dlls/kernelbase/file.c ReadFileEx
@@ -95,7 +89,7 @@ pub fn ReadFileEx(
         set_last_error(87); // ERROR_INVALID_PARAMETER
         return false;
     }
-    let offset = overlapped_offset(ctx, lpOverlapped);
+    let offset = Overlapped::new(ctx, lpOverlapped).offset(ctx);
     // (After a ReadFile of the handle waiting for a download: lock_io.)
     let mut kernel32 = super::lock_io(hFile.to_raw());
     let Some(super::Object::File(file)) = kernel32.objects.get_mut(hFile) else {
@@ -126,30 +120,93 @@ pub fn ReadFileEx(
         return false;
     };
     let (total, result) = super::file::read_host(file.clone(), kernel32, hFile, buf, false);
-    let error = if let Some(err) = result {
+    // The I/O's NTSTATUS and the error the routine gets for it.
+    let (mut status, mut error) = (0, 0);
+    if let Some(err) = result {
         log::warn!("ReadFileEx({hFile:?}): {err}");
-        0x1f_u32 // ERROR_GEN_FAILURE
-    } else {
-        0
-    };
+        (status, error) = (0xc000_0001, 31); // STATUS_UNSUCCESSFUL, ERROR_GEN_FAILURE
+    }
     crate::idle::progress(crate::idle::Progress::Read);
-    // Reading at or past the end: ERROR_HANDLE_EOF, and no completion routine.
+    // Reading at or past the end. A handle opened with FILE_FLAG_OVERLAPPED takes the request,
+    // which completes with STATUS_END_OF_FILE (testdata/overlapped_apc.wine.txt, "ReadFileEx 4
+    // at end"); another fails the call, and no completion routine runs.
     if total == 0 && nNumberOfBytesToRead != 0 && error == 0 {
-        set_last_error(38); // ERROR_HANDLE_EOF
+        if !super::iocb::is_overlapped(hFile.to_raw()) {
+            // (testdata/dup_review.wine.txt, "ReadFileEx at the end, synchronous handle")
+            Overlapped::new(ctx, lpOverlapped).set_result(ctx, 0xc000_0011, 0);
+            set_last_error(38); // ERROR_HANDLE_EOF
+            return false;
+        }
+        (status, error) = (0xc000_0011, 38); // STATUS_END_OF_FILE, ERROR_HANDLE_EOF
+    }
+    complete(
+        ctx,
+        lpOverlapped,
+        lpCompletionRoutine,
+        (status, error),
+        total as u32,
+    );
+    true
+}
+
+// provenance: clean (Microsoft's WriteFileEx page; testdata/overlapped_apc.wine.txt, the
+// "WriteFileEx" rows: hEvent is the program's and stays as it was)
+#[win32_derive::dllexport]
+pub fn WriteFileEx(
+    ctx: &mut Context,
+    hFile: HANDLE,
+    lpBuffer: u32,
+    nNumberOfBytesToWrite: u32,
+    lpOverlapped: u32,
+    lpCompletionRoutine: u32,
+) -> bool {
+    if lpOverlapped == 0 {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
         return false;
     }
-    // Internal (status) and InternalHigh (bytes transferred), as the kernel fills them.
-    ctx.memory.write::<u32>(lpOverlapped, error);
-    ctx.memory.write::<u32>(lpOverlapped + 4, total as u32);
-    if lpCompletionRoutine != 0 {
+    if crate::guest::bytes(&ctx.memory, lpBuffer, nNumberOfBytesToWrite as usize).is_none() {
+        crate::guest::bad_pointer("WriteFileEx", lpBuffer);
+        return false;
+    }
+    if super::pipe::is_pipe(hFile) {
+        crate::faked::faked!(
+            "kernel32",
+            "WriteFileEx on a pipe: fails with ERROR_INVALID_HANDLE"
+        );
+    }
+    let offset = super::file::overlapped_pos(ctx, lpOverlapped, true);
+    let raw = hFile.to_raw();
+    if !super::file::write_file_at(ctx, raw, lpBuffer, nNumberOfBytesToWrite, offset) {
+        return false; // (its error set)
+    }
+    complete(
+        ctx,
+        lpOverlapped,
+        lpCompletionRoutine,
+        (0, 0),
+        nNumberOfBytesToWrite,
+    );
+    true
+}
+
+/// A finished ReadFileEx or WriteFileEx: its OVERLAPPED's Internal and InternalHigh (hEvent is
+/// neither read nor signaled), its completion routine queued for this thread, and last error 0.
+fn complete(
+    ctx: &mut Context,
+    overlapped: u32,
+    routine: u32,
+    (status, error): (u32, u32),
+    bytes: u32,
+) {
+    Overlapped::new(ctx, overlapped).set_result(ctx, status, bytes);
+    if routine != 0 {
         queue(
             ctx.thread_id,
-            lpCompletionRoutine,
-            vec![error, total as u32, lpOverlapped],
+            routine,
+            vec![error.into(), bytes.into(), overlapped.into()],
         );
     }
     set_last_error(0);
-    true
 }
 
 /// The id of the thread `h` names (the calling thread's own handle included).
@@ -173,7 +230,7 @@ pub(crate) fn thread_has_ended(ctx: &Context, h: HANDLE) -> bool {
 
 // Wine: dlls/kernelbase/thread.c QueueUserAPC (NtQueueApcThread with the function as argument)
 #[win32_derive::dllexport(nolock)]
-pub fn QueueUserAPC(ctx: &mut Context, pfnAPC: u32, hThread: HANDLE, dwData: u32) -> u32 {
+pub fn QueueUserAPC(ctx: &mut Context, pfnAPC: u32, hThread: HANDLE, dwData: Uptr) -> u32 {
     let Some(tid) = thread_of(ctx, hThread) else {
         log::warn!("QueueUserAPC({hThread:?}): not a thread");
         // Wine: NtQueueApcThread on a handle that isn't a thread: ERROR_INVALID_HANDLE (1081).
@@ -187,7 +244,7 @@ pub fn QueueUserAPC(ctx: &mut Context, pfnAPC: u32, hThread: HANDLE, dwData: u32
         set_last_error(31);
         return 0;
     }
-    queue(tid, pfnAPC, vec![dwData]);
+    queue(tid, pfnAPC, vec![dwData.0]);
     1
 }
 

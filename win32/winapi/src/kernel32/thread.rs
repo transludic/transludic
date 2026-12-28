@@ -2,9 +2,27 @@
 use runtime::Context;
 
 use crate::{
-    HANDLE, Ptr,
+    HANDLE, Ptr, Uptr,
     kernel32::{self, Object, SuspendCount},
 };
+
+/// Call the program's `f` with pointer-sized arguments: 64-bit code gets all 8 bytes of each,
+/// 32-bit code the low 4. The result is eax (rax's low half).
+pub(crate) fn call_with_values(ctx: &mut Context, f: runtime::Cont, args: &[u64]) -> u32 {
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        ctx.call_x64(f, args);
+        return ctx.cpu64.regs.rax as u32;
+    }
+    // The calls the program makes often have few arguments: no allocation for them.
+    let mut few = [0u32; 8];
+    if let Some(low) = few.get_mut(..args.len()) {
+        low.iter_mut().zip(args).for_each(|(d, &a)| *d = a as u32);
+        return ctx.call_guest(f, low);
+    }
+    let all: Vec<u32> = args.iter().map(|&a| a as u32).collect();
+    ctx.call_guest(f, &all)
+}
 
 #[repr(C)]
 #[derive(zerocopy::FromBytes, zerocopy::Immutable, zerocopy::IntoBytes)]
@@ -161,7 +179,7 @@ pub(super) fn terminate_other(handle: HANDLE, tid: u32, code: u32) {
     }
     // ResumeThread of it gives 0 from here on (Wine's kill_thread leaves the count as it was):
     // the target has to get past its suspension to reach `stop_if_terminated`.
-    if let Some(Object::Thread(t)) = kernel32::lock().objects.get_mut(handle) {
+    if let Some(Object::Thread(t)) = kernel32::lock().objects.object_mut(handle) {
         t.unsuspend();
     }
     // Before thread_ended signals: a waiting target wakes and finds itself here.
@@ -328,7 +346,7 @@ impl kernel32::State {
                 // code before its count is 0.
                 crate::gil::wait_until(
                     None,
-                    || match kernel32::lock().objects.get(handle) {
+                    || match kernel32::lock().objects.object(handle) {
                         Some(Object::Thread(t)) if t.suspend.get() > 0 => None,
                         _ => Some(()),
                     },
@@ -370,6 +388,9 @@ impl kernel32::State {
                 if let Some(t) = teb64 {
                     m.remove(t, &format!("thread {thread_id} TEB64"));
                 }
+            }
+            if let Some(t) = teb64 {
+                self.tebs64.retain(|&a| a != t);
             }
             if let Some(array) = tls_array {
                 let wide = teb64.is_some();
@@ -439,8 +460,9 @@ impl kernel32::State {
     fn init_thread64(&mut self, ctx: &mut Context, peb_addr: u32, stack_lo: u32, stack_hi: u32) {
         const TEB64_SIZE: u32 = 0x2000;
         let teb = kernel32::mappings().alloc(format!("thread {} TEB64", ctx.thread_id), TEB64_SIZE);
-        // A page an ended thread's TEB was in keeps its TLS pointer and last error.
+        // A page an ended thread's TEB was in keeps its TLS slots and last error.
         let _ = crate::guest::fill(&mut ctx.memory, teb, TEB64_SIZE as usize, 0);
+        self.tebs64.push(teb);
         let peb = if self.peb64 != 0 {
             self.peb64
         } else {
@@ -755,6 +777,11 @@ fn end_thread(ctx: &mut Context, code: u32) {
     crate::opengl32::contexts::thread_exiting(tid);
     crate::gl::thread_exited(tid);
     let teb_addr = ctx.cpu.regs.fs_base;
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        let teb64 = ctx.cpu64.regs.gs_base as u32;
+        kernel32::lock().tebs64.retain(|&t| t != teb64);
+    }
     {
         kernel32::lock().tebs.retain(|&t| t != teb_addr);
         let id = ctx.thread_id;
@@ -799,7 +826,7 @@ pub fn CreateRemoteThread(
     lpThreadAttributes: Ptr<()>,
     dwStackSize: u32,
     lpStartAddress: Ptr<()>,
-    lpParameter: Ptr<()>,
+    lpParameter: Uptr,
     dwCreationFlags: u32,
     lpThreadId: Ptr<u32>,
 ) -> HANDLE {
@@ -824,7 +851,7 @@ pub fn CreateThread(
     _lpThreadAttributes: Ptr<()>,
     _dwStackSize: u32,
     lpStartAddress: Ptr<()>,
-    lpParameter: Ptr<()>,
+    lpParameter: Uptr,
     dwCreationFlags: u32, /* THREAD_CREATION_FLAGS */
     lpThreadId: Ptr<u32>,
 ) -> HANDLE {
@@ -841,7 +868,7 @@ pub fn CreateThread(
     let (handle, id) = lock.create_thread(ctx, name, suspended, move |ctx| {
         run_tls_callbacks(ctx, 2); // DLL_THREAD_ATTACH
         let f = ctx.indirect32(lpStartAddress.addr);
-        ctx.call_guest(f, &[lpParameter.addr]);
+        call_with_values(ctx, f, &[lpParameter.0]);
     });
     drop(lock);
     if lpThreadId.addr != 0 {
@@ -861,6 +888,16 @@ pub(crate) fn real_thread_handle(ctx: &Context, h: HANDLE) -> HANDLE {
         HANDLE::from_raw(ctx.thread_handle)
     } else {
         h
+    }
+}
+
+/// The key of the object `h` names, under `k`: for GetCurrentThread()'s pseudo-handle the
+/// calling thread's, whether or not its creator has closed its handle.
+pub(super) fn thread_key(k: &super::State, ctx: &Context, h: HANDLE) -> HANDLE {
+    if h.to_raw() == CURRENT_THREAD && ctx.thread_handle != 0 {
+        HANDLE::from_raw(ctx.thread_handle)
+    } else {
+        k.objects.resolve(h)
     }
 }
 
@@ -884,8 +921,8 @@ pub fn GetCurrentThreadId(ctx: &mut Context) -> u32 {
 
 #[win32_derive::dllexport]
 pub fn GetExitCodeThread(ctx: &mut Context, hThread: HANDLE, lpExitCode: Ptr<u32>) -> bool {
-    let hThread = real_thread_handle(ctx, hThread);
-    let code = match kernel32::lock().objects.get(hThread) {
+    let k = kernel32::lock();
+    let code = match k.objects.object(thread_key(&k, ctx, hThread)) {
         Some(Object::Thread(t)) => t.exit_code.unwrap_or(STILL_ACTIVE),
         // A child process's thread: it ends with the process (child.rs).
         Some(Object::Process(p)) if p.thread => p.exit_code().unwrap_or(STILL_ACTIVE),
@@ -894,6 +931,7 @@ pub fn GetExitCodeThread(ctx: &mut Context, hThread: HANDLE, lpExitCode: Ptr<u32
             return false;
         }
     };
+    drop(k);
     if lpExitCode.addr != 0 {
         ctx.memory.write::<u32>(lpExitCode.addr, code);
     }
@@ -934,6 +972,17 @@ fn tls_slot_addr(teb_addr: u32, index: u32) -> u32 {
         .wrapping_add(index.wrapping_mul(4))
 }
 
+/// A 64-bit program's TEB::TlsSlots[index] for the TEB64 at `teb_addr`: 8 bytes each from
+/// 0x1480 (Wine's public include/winternl.h:566, "e10/1480"); code may read them through gs
+/// without calling here.
+#[cfg(feature = "x64")]
+#[inline(always)]
+fn tls_slot64_addr(teb_addr: u32, index: u32) -> u32 {
+    teb_addr
+        .wrapping_add(0x1480)
+        .wrapping_add(index.wrapping_mul(8))
+}
+
 /// Free a slot, clearing it in every thread (a later TlsAlloc of it reads 0 everywhere).
 // Wine: dlls/kernelbase/thread.c TlsFree
 #[win32_derive::dllexport]
@@ -949,6 +998,11 @@ pub fn TlsFree(ctx: &mut Context, dwTlsIndex: u32) -> bool {
         ctx.memory
             .atomic_store_relaxed::<u32>(tls_slot_addr(teb_addr, dwTlsIndex), 0);
     }
+    #[cfg(feature = "x64")]
+    for &teb_addr in &state.tebs64 {
+        ctx.memory
+            .atomic_store_relaxed::<u64>(tls_slot64_addr(teb_addr, dwTlsIndex), 0);
+    }
     true
 }
 
@@ -956,27 +1010,41 @@ pub fn TlsFree(ctx: &mut Context, dwTlsIndex: u32) -> bool {
 // TlsSlots[index]; no lock).
 // Lock-free in parallel mode (nolock, issue 2011): atomic load of this thread's TEB slot.
 #[win32_derive::dllexport(nolock)]
-pub fn TlsGetValue(ctx: &mut Context, dwTlsIndex: u32) -> u32 {
+pub fn TlsGetValue(ctx: &mut Context, dwTlsIndex: u32) -> Uptr {
     if dwTlsIndex >= TLS_SLOTS {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
+        return Uptr(0);
     }
     // Success clears the last error: 0 is a valid value, which callers tell apart this way.
     kernel32::set_last_error(0);
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        let at = tls_slot64_addr(ctx.cpu64.regs.gs_base as u32, dwTlsIndex);
+        return Uptr(ctx.memory.atomic_load_relaxed::<u64>(at));
+    }
     ctx.memory
         .atomic_load_relaxed::<u32>(tls_slot_addr(ctx.cpu.regs.fs_base, dwTlsIndex))
+        .into()
 }
 
 // Wine: dlls/kernelbase/thread.c TlsSetValue (the TEB's TlsSlots[index]; no lock).
 // Lock-free in parallel mode (nolock, issue 2011): atomic store to this thread's TEB slot.
 #[win32_derive::dllexport(nolock)]
-pub fn TlsSetValue(ctx: &mut Context, dwTlsIndex: u32, lpTlsValue: u32) -> bool {
+pub fn TlsSetValue(ctx: &mut Context, dwTlsIndex: u32, lpTlsValue: Uptr) -> bool {
     if dwTlsIndex >= TLS_SLOTS {
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return false;
     }
-    ctx.memory
-        .atomic_store_relaxed::<u32>(tls_slot_addr(ctx.cpu.regs.fs_base, dwTlsIndex), lpTlsValue);
+    #[cfg(feature = "x64")]
+    if ctx.cpu.long_mode() {
+        let at = tls_slot64_addr(ctx.cpu64.regs.gs_base as u32, dwTlsIndex);
+        ctx.memory.atomic_store_relaxed::<u64>(at, lpTlsValue.0);
+        return true;
+    }
+    ctx.memory.atomic_store_relaxed::<u32>(
+        tls_slot_addr(ctx.cpu.regs.fs_base, dwTlsIndex),
+        lpTlsValue.low(),
+    );
     true
 }
 
@@ -1016,10 +1084,10 @@ pub fn OpenThread(
         kernel32::set_last_error(ERROR_INVALID_PARAMETER);
         return HANDLE::null();
     };
-    if let Some(refs) = k.objects.get_mut(h).and_then(Object::refs) {
+    if let Some(refs) = k.objects.object_mut(h).and_then(Object::refs) {
         *refs = refs.saturating_add(1);
     }
-    h
+    k.objects.open(h, crate::handle::FULL_ACCESS).unwrap_or(h)
 }
 
 // Wine: dlls/kernelbase/thread.c SetThreadPriority
@@ -1143,7 +1211,7 @@ pub(crate) fn set_thread_priority_nt(ctx: &Context, h: HANDLE, priority: i32) ->
 pub(crate) fn thread_basic_info(ctx: &Context, h: HANDLE) -> Option<(u32, u32, u32, i32, i32)> {
     let tid = thread_id_of(ctx, h)?;
     let k = kernel32::lock();
-    let exit_status = match k.objects.get(real_thread_handle(ctx, h)) {
+    let exit_status = match k.objects.object(thread_key(&k, ctx, h)) {
         Some(Object::Thread(t)) => t.exit_code.unwrap_or(STILL_ACTIVE),
         _ => STILL_ACTIVE,
     };
@@ -1213,9 +1281,9 @@ pub fn GetThreadPriority(ctx: &mut Context, hThread: HANDLE) -> u32 {
 // Wine: dlls/kernelbase/thread.c ResumeThread (server/thread.c resume_thread)
 #[win32_derive::dllexport]
 pub fn ResumeThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
-    let hThread = real_thread_handle(ctx, hThread);
     let mut k = kernel32::lock();
-    let (prev, wakes) = match k.objects.get_mut(hThread) {
+    let key = thread_key(&k, ctx, hThread);
+    let (prev, wakes) = match k.objects.object_mut(key) {
         Some(Object::Process(p)) if p.thread => {
             let state = p.state.clone();
             drop(k);
@@ -1329,8 +1397,9 @@ pub fn own_suspended() -> Option<bool> {
 // Wine: dlls/kernelbase/thread.c SuspendThread (server/thread.c suspend_thread)
 #[win32_derive::dllexport]
 pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
-    let hThread = real_thread_handle(ctx, hThread);
-    let (prev, own, target_tid) = match kernel32::lock().objects.get_mut(hThread) {
+    let mut k = kernel32::lock();
+    let key = thread_key(&k, ctx, hThread);
+    let (prev, own, target_tid) = match k.objects.object_mut(key) {
         Some(Object::Process(p)) if p.thread => {
             let r = p
                 .state
@@ -1362,6 +1431,7 @@ pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
             return u32::MAX;
         }
     };
+    drop(k);
     if !own {
         runtime::interrupt::signal_thread(target_tid, runtime::interrupt::ATTN_SUSPEND);
     }
@@ -1375,7 +1445,7 @@ pub fn SuspendThread(ctx: &mut Context, hThread: HANDLE) -> u32 {
         crate::gil::hold_suspended();
         // Not held (the program has no other thread): it runs on although suspended, and stops
         // at its next loop head or winapi call.
-        if let Some(Object::Thread(t)) = kernel32::lock().objects.get_mut(hThread)
+        if let Some(Object::Thread(t)) = kernel32::lock().objects.object_mut(key)
             && t.id == ctx.thread_id
             && t.suspend.get() > 0
         {

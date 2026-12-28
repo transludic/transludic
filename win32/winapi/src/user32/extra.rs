@@ -30,7 +30,13 @@ use runtime::Context;
 use crate::{
     Ptr, RECT,
     gdi32::{self, HDC},
-    user32::HWND,
+    user32::{
+        HWND,
+        clipboard_data::{
+            CF_LOCALE, Entry, add_made, drop_promises, locale_data, made_data, made_handles,
+            set_data,
+        },
+    },
 };
 
 // Wine: dlls/win32u/window.c NtUserSetParent: the old parent (the desktop for a top-level
@@ -592,22 +598,29 @@ pub fn PlaySoundEvent(_ctx: &mut Context, _idEvent: u32) -> bool {
 // ---- clipboard and hotkeys
 
 /// The clipboard, within the program (the host's isn't reached): who has it open, who owns it,
-/// and the data handles by format.
+/// and what is on it (clipboard_data.rs).
 struct Clipboard {
     /// Open: by this thread, with this window (0: none).
     open: Option<(u32, u32)>,
     owner: u32,
-    formats: Vec<(u32, u32)>,
+    formats: Vec<Entry>,
+    /// The formats the owner is being asked for (WM_RENDERFORMAT), outermost first, each with
+    /// the thread asking.
+    rendering: Vec<(u32, u32)>,
     seq: u32,
     changed: bool,
     viewer: u32,
     listeners: Vec<u32>,
 }
 
+/// Whom a changed clipboard's closing tells: the viewer, the owner it is told, the listeners.
+type Notify = (u32, u32, Vec<u32>);
+
 static CLIPBOARD: std::sync::Mutex<Clipboard> = std::sync::Mutex::new(Clipboard {
     open: None,
     owner: 0,
     formats: Vec::new(),
+    rendering: Vec::new(),
     seq: 0,
     changed: false,
     viewer: 0,
@@ -623,11 +636,121 @@ impl Clipboard {
     fn open_here(&self, thread: u32) -> Option<u32> {
         self.open.filter(|&(t, _)| t == thread).map(|(_, w)| w)
     }
+
+    /// Whether `thread` may set data: it has the clipboard open; or the window it is open with
+    /// is the owner (none and none too); or the owner is being asked to render, and doesn't
+    /// open it itself. (clipboard.c set_clipboard_data_thread and test_messages; Microsoft's
+    /// SetClipboardData and "Delayed Rendering".)
+    fn may_set(&self, thread: u32) -> bool {
+        self.open
+            .is_some_and(|(t, w)| t == thread || w == self.owner || !self.rendering.is_empty())
+    }
+
+    /// No longer open: what changed gets the formats made of it, and whom to tell comes back.
+    fn close(&mut self) -> Option<Notify> {
+        self.open = None;
+        if !self.changed {
+            return None;
+        }
+        self.changed = false;
+        let added = add_made(&mut self.formats);
+        self.seq = self.seq.wrapping_add(added);
+        Some((self.viewer, self.owner, self.listeners.clone()))
+    }
+
+    fn entry(&self, format: u32) -> Option<Entry> {
+        self.formats.iter().find(|e| e.format == format).copied()
+    }
+
+    /// What GetClipboardData by `thread` has to do for `format`.
+    fn look(&self, thread: u32, format: u32) -> Look {
+        if self.open_here(thread).is_none() {
+            return Look::NotOpen;
+        }
+        let Some(entry) = self.entry(format) else {
+            return Look::Absent;
+        };
+        let source = match entry.from {
+            Some(CF_LOCALE) if entry.handle == 0 => return Look::Locale,
+            // A made format not made yet: its source's data is what counts.
+            Some(source) if entry.handle == 0 => match self.entry(source) {
+                Some(source) => source,
+                None => return Look::Ready(0),
+            },
+            _ => entry,
+        };
+        if source.is_promise() {
+            if self.owner == 0 || self.rendering.iter().any(|&(_, f)| f == source.format) {
+                return Look::Ready(0);
+            }
+            return Look::Render {
+                owner: self.owner,
+                format: source.format,
+            };
+        }
+        if entry.from.is_some() && entry.handle == 0 {
+            return Look::Make {
+                source: source.format,
+                handle: source.handle,
+            };
+        }
+        Look::Ready(entry.handle)
+    }
+}
+
+/// GetClipboardData's next step.
+enum Look {
+    NotOpen,
+    Absent,
+    /// The data, or 0 for data there is no way to get.
+    Ready(u32),
+    Render {
+        owner: u32,
+        format: u32,
+    },
+    Make {
+        source: u32,
+        handle: u32,
+    },
+    Locale,
+}
+
+/// WM_DRAWCLIPBOARD to the viewer and WM_CLIPBOARDUPDATE to the listeners. A thread that is
+/// ending doesn't wait for the viewer.
+fn tell_changed(ctx: &mut Context, notify: Option<Notify>, wait: bool) {
+    const WM_DRAWCLIPBOARD: u32 = 0x0308;
+    const WM_CLIPBOARDUPDATE: u32 = 0x031d;
+    let Some((viewer, owner, listeners)) = notify else {
+        return;
+    };
+    if viewer != 0 {
+        if wait {
+            super::wnd::send_message(ctx, viewer, WM_DRAWCLIPBOARD, owner, 0);
+        } else {
+            super::SendNotifyMessageW(ctx, HWND::from_raw(viewer), WM_DRAWCLIPBOARD, owner, 0);
+        }
+    }
+    for listener in listeners {
+        super::PostMessageW(ctx, HWND::from_raw(listener), WM_CLIPBOARDUPDATE, 0, 0);
+    }
+}
+
+/// Free data the system made. (With no lock held: GlobalFree takes kernel32's.)
+fn free_made(ctx: &mut Context, handles: Vec<(u32, u32)>) {
+    const CF_BITMAP: u32 = 2;
+    for (format, h) in handles {
+        if format == CF_BITMAP {
+            crate::gdi32::DeleteObject(ctx, crate::gdi32::HGDIOBJ::from_raw(h));
+        } else {
+            crate::kernel32::GlobalFree(ctx, crate::Ptr::new(h));
+        }
+    }
 }
 
 const ERROR_CLIPBOARD_NOT_OPEN: u32 = 1418;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_WINDOW_HANDLE: u32 = 1400;
+const ERROR_NOT_FOUND: u32 = 1168;
 
 /// A window handle a clipboard or hotkey call may name: a window of the program or the desktop
 /// window (user32 tests clipboard.c test_ClipboardOwner: "any window will do").
@@ -667,30 +790,17 @@ pub fn OpenClipboard(ctx: &mut Context, hWndNewOwner: HWND) -> bool {
 /// Wine: server/clipboard.c close_clipboard: not open is FALSE with ERROR_CLIPBOARD_NOT_OPEN.
 #[win32_derive::dllexport(nolock)]
 pub fn CloseClipboard(ctx: &mut Context) -> bool {
-    const WM_DRAWCLIPBOARD: u32 = 0x0308;
-    const WM_CLIPBOARDUPDATE: u32 = 0x031d;
     let notify = with_clipboard(|c| {
         if c.open_here(ctx.thread_id).is_none() {
             crate::kernel32::set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
             return None;
         }
-        c.open = None;
-        if c.changed {
-            c.changed = false;
-            Some((c.viewer, c.owner, c.listeners.clone()))
-        } else {
-            Some((0, 0, Vec::new()))
-        }
+        Some(c.close())
     });
-    let Some((viewer, owner, listeners)) = notify else {
+    let Some(notify) = notify else {
         return false;
     };
-    if viewer != 0 {
-        super::wnd::send_message(ctx, viewer, WM_DRAWCLIPBOARD, owner, 0);
-    }
-    for listener in listeners {
-        super::PostMessageW(ctx, HWND::from_raw(listener), WM_CLIPBOARDUPDATE, 0, 0);
-    }
+    tell_changed(ctx, notify, true);
     true
 }
 
@@ -712,85 +822,156 @@ pub fn EmptyClipboard(ctx: &mut Context) -> bool {
     if prev_owner != 0 {
         super::wnd::send_message(ctx, prev_owner, WM_DESTROYCLIPBOARD, 0, 0);
     }
-    with_clipboard(|c| {
+    let made = with_clipboard(|c| {
         let Some(open) = c.open_here(ctx.thread_id) else {
             crate::kernel32::set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
-            return false;
+            return None;
         };
+        let made = made_handles(&c.formats);
         c.formats.clear();
         c.owner = open;
         c.seq = c.seq.wrapping_add(1);
         c.changed = true;
-        true
-    })
+        Some(made)
+    });
+    let Some(made) = made else {
+        return false;
+    };
+    free_made(ctx, made);
+    true
 }
 
 /// Wine: server/clipboard.c get_clipboard_data: not open is 0 with ERROR_CLIPBOARD_NOT_OPEN; a
-/// format it doesn't have is 0. Wine also synthesizes formats (CF_TEXT from CF_UNICODETEXT...)
-/// and renders delayed ones (WM_RENDERFORMAT); neither is done here.
+/// format it doesn't have is 0 with ERROR_NOT_FOUND (clipboard.c test_synthesized). A promise is
+/// asked of the owner (WM_RENDERFORMAT, no lock held: its window procedure sets the data), and a
+/// format the system makes is made on the first call.
 #[win32_derive::dllexport(nolock)]
 pub fn GetClipboardData(ctx: &mut Context, uFormat: u32) -> u32 {
-    with_clipboard(|c| {
-        if c.open_here(ctx.thread_id).is_none() {
-            crate::kernel32::set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
-            return 0;
-        }
-        match c.formats.iter().find(|(f, _)| *f == uFormat) {
-            Some(&(_, 0)) => {
-                crate::faked::faked!(
-                    "user32",
-                    "GetClipboardData: a delayed-rendering format isn't rendered (no WM_RENDERFORMAT)"
-                );
-                0
+    const WM_RENDERFORMAT: u32 = 0x0305;
+    let thread = ctx.thread_id;
+    // The owner is asked once a call: what it leaves unrendered is NULL.
+    let mut asked = false;
+    loop {
+        match with_clipboard(|c| c.look(thread, uFormat)) {
+            Look::NotOpen => {
+                crate::kernel32::set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
+                return 0;
             }
-            Some(&(_, h)) => h,
-            None => {
-                if matches!(uFormat, 1 | 7 | 13) && !c.formats.is_empty() {
-                    crate::faked::faked!(
-                        "user32",
-                        "GetClipboardData: text formats aren't synthesized from each other"
-                    );
+            Look::Absent => {
+                crate::kernel32::set_last_error(ERROR_NOT_FOUND);
+                return 0;
+            }
+            Look::Ready(h) => return h,
+            Look::Render { owner, format } => {
+                if asked {
+                    return 0;
                 }
-                0
+                asked = true;
+                with_clipboard(|c| c.rendering.push((thread, format)));
+                super::wnd::send_message(ctx, owner, WM_RENDERFORMAT, format, 0);
+                with_clipboard(|c| {
+                    if let Some(i) = c.rendering.iter().rposition(|&r| r == (thread, format)) {
+                        c.rendering.remove(i);
+                    }
+                });
+            }
+            Look::Make { source, handle } => {
+                warn_own_locale(ctx);
+                let made = made_data(ctx, source, handle, uFormat);
+                return keep_made(ctx, uFormat, made);
+            }
+            Look::Locale => {
+                let made = locale_data(ctx);
+                return keep_made(ctx, uFormat, made);
             }
         }
-    })
+    }
 }
 
-/// Wine: server/clipboard.c set_clipboard_data: format 0, or the clipboard not open (by any
-/// thread), is 0 with
-/// ERROR_CLIPBOARD_NOT_OPEN; else the format's data is replaced. The handle is returned (Wine:
-/// dlls/user32/clipboard.c SetClipboardData, NtUserSetClipboardData's data handle).
+/// The text conversions use code pages 1252 and 437, whatever CF_LOCALE the program set.
+fn warn_own_locale(ctx: &mut Context) {
+    let own = with_clipboard(|c| {
+        c.entry(CF_LOCALE)
+            .filter(|e| e.from.is_none() && e.handle != 0)
+    });
+    if let Some(entry) = own {
+        let p = crate::kernel32::GlobalLock(ctx, entry.handle);
+        let locale = crate::guest::bytes(&ctx.memory, p, 2).map(<[u8]>::to_vec);
+        crate::kernel32::GlobalUnlock(ctx, entry.handle);
+        if locale.as_deref() != Some(&[0x09, 0x04]) {
+            crate::faked::faked!(
+                kind: "differs",
+                "user32",
+                "GetClipboardData: text is converted with code pages 1252 and 437, not those of the CF_LOCALE set"
+            );
+        }
+    }
+}
+
+/// Keep `made` as the data of the made format `format`; returns the data it then has.
+fn keep_made(ctx: &mut Context, format: u32, made: u32) -> u32 {
+    let kept = with_clipboard(|c| {
+        match c
+            .formats
+            .iter_mut()
+            .find(|e| e.format == format && e.from.is_some())
+        {
+            Some(e) => {
+                if e.handle == 0 {
+                    e.handle = made;
+                }
+                e.handle
+            }
+            None => 0,
+        }
+    });
+    if made != 0 && kept != made {
+        free_made(ctx, vec![(format, made)]);
+    }
+    kept
+}
+
+/// Wine: server/clipboard.c set_clipboard_data: format 0, or a caller that may not
+/// (Clipboard::may_set), is 0 with ERROR_CLIPBOARD_NOT_OPEN; else the format's data is replaced.
+/// The handle is returned (Wine: dlls/user32/clipboard.c SetClipboardData,
+/// NtUserSetClipboardData's data handle).
 #[win32_derive::dllexport(nolock)]
-pub fn SetClipboardData(_ctx: &mut Context, uFormat: u32, hMem: u32) -> u32 {
-    with_clipboard(|c| {
-        if uFormat == 0 || c.open.is_none() {
+pub fn SetClipboardData(ctx: &mut Context, uFormat: u32, hMem: u32) -> u32 {
+    let thread = ctx.thread_id;
+    let stale = with_clipboard(|c| {
+        if uFormat == 0 || !c.may_set(thread) {
             crate::kernel32::set_last_error(ERROR_CLIPBOARD_NOT_OPEN);
-            return 0;
+            return None;
         }
-        match c.formats.iter_mut().find(|(f, _)| *f == uFormat) {
-            Some(slot) => slot.1 = hMem,
-            None => c.formats.push((uFormat, hMem)),
+        let stale = set_data(&mut c.formats, uFormat, hMem);
+        // (What is set while a format is rendered is no change, another format beside it
+        // included: testdata/clip_rules.wine.txt, render_beside.)
+        if c.rendering.is_empty() {
+            c.seq = c.seq.wrapping_add(1);
+            c.changed = true;
         }
-        c.seq = c.seq.wrapping_add(1);
-        c.changed = true;
-        // (A null handle is a delayed-rendering promise: SetClipboardData returns it, 0.)
-        hMem
-    })
+        Some(stale)
+    });
+    let Some(stale) = stale else {
+        return 0;
+    };
+    free_made(ctx, stale);
+    // (A null handle is a delayed-rendering promise: SetClipboardData returns it, 0.)
+    hMem
 }
 
 /// Wine: dlls/win32u/clipboard.c NtUserIsClipboardFormatAvailable: format 0 is FALSE; else
 /// whether the clipboard has it (open or not).
 #[win32_derive::dllexport(nolock)]
 pub fn IsClipboardFormatAvailable(_ctx: &mut Context, format: u32) -> bool {
-    format != 0 && with_clipboard(|c| c.formats.iter().any(|(f, _)| *f == format))
+    format != 0 && with_clipboard(|c| c.entry(format).is_some())
 }
 
 /// Wine: dlls/win32u/clipboard.c NtUserEnumClipboardFormats, server/clipboard.c
 /// enum_clipboard_formats: not open by this thread is 0 with ERROR_CLIPBOARD_NOT_OPEN; else the
-/// format after `format` in the order they were set (the first for 0), 0 past the last or for a
-/// format the clipboard hasn't, with ERROR_SUCCESS. (Wine also lists the formats it would
-/// synthesize; none are synthesized here, see GetClipboardData.)
+/// format after `format` in the list (the first for 0), 0 past the last or for a format the
+/// clipboard hasn't, with ERROR_SUCCESS. The formats the system makes are on the list, after
+/// those set.
 // provenance: wine-informed dlls/win32u/clipboard.c NtUserEnumClipboardFormats
 #[win32_derive::dllexport(nolock)]
 pub fn EnumClipboardFormats(ctx: &mut Context, format: u32) -> u32 {
@@ -804,11 +985,11 @@ pub fn EnumClipboardFormats(ctx: &mut Context, format: u32) -> u32 {
         } else {
             c.formats
                 .iter()
-                .position(|(f, _)| *f == format)
+                .position(|e| e.format == format)
                 .and_then(|i| c.formats.get(i.saturating_add(1)))
         };
         crate::kernel32::set_last_error(0);
-        next.map_or(0, |(f, _)| *f)
+        next.map_or(0, |e| e.format)
     })
 }
 
@@ -842,7 +1023,7 @@ pub fn GetOpenClipboardWindow(_ctx: &mut Context) -> HWND {
 pub(crate) fn render_clipboard_on_destroy(ctx: &mut Context, hwnd: u32) {
     const WM_RENDERALLFORMATS: u32 = 0x0306;
     let needs_render =
-        with_clipboard(|c| c.owner == hwnd && c.formats.iter().any(|&(_, h)| h == 0));
+        with_clipboard(|c| c.owner == hwnd && c.formats.iter().any(Entry::is_promise));
     if needs_render {
         super::wnd::send_message(ctx, hwnd, WM_RENDERALLFORMATS, 0, 0);
     }
@@ -853,8 +1034,6 @@ pub(crate) fn render_clipboard_on_destroy(ctx: &mut Context, hwnd: u32) {
 /// holds it open.
 // Wine: server/clipboard.c cleanup_clipboard_window
 pub(crate) fn forget_clipboard_window(ctx: &mut Context, hwnd: u32) {
-    const WM_DRAWCLIPBOARD: u32 = 0x0308;
-    const WM_CLIPBOARDUPDATE: u32 = 0x031d;
     let notify = with_clipboard(|c| {
         c.listeners.retain(|&h| h != hwnd);
         if c.viewer == hwnd {
@@ -862,30 +1041,37 @@ pub(crate) fn forget_clipboard_window(ctx: &mut Context, hwnd: u32) {
         }
         if c.owner == hwnd {
             c.owner = 0;
-            let before = c.formats.len();
-            c.formats.retain(|&(_, h)| h != 0);
-            if c.formats.len() != before {
+            if drop_promises(&mut c.formats) {
                 c.seq = c.seq.wrapping_add(1);
                 c.changed = true;
             }
         }
         if c.open.is_some_and(|(_, w)| w == hwnd) {
-            c.open = None;
-            if c.changed {
-                c.changed = false;
-                return Some((c.viewer, c.owner, c.listeners.clone()));
-            }
+            return c.close();
         }
         None
     });
-    if let Some((viewer, owner, listeners)) = notify {
-        if viewer != 0 {
-            super::wnd::send_message(ctx, viewer, WM_DRAWCLIPBOARD, owner, 0);
+    tell_changed(ctx, notify, true);
+}
+
+/// Thread `thread` ends: a clipboard it left open is closed (clipboard.c test_ClipboardOwner's
+/// open_and_empty_clipboard_thread).
+pub(crate) fn close_clipboard_of(ctx: &mut Context, thread: u32) {
+    let notify = with_clipboard(|c| {
+        c.rendering.retain(|&(t, _)| t != thread);
+        c.open_here(thread).and_then(|_| c.close())
+    });
+    tell_changed(ctx, notify, false);
+}
+
+/// `close_clipboard_of` for a thread that runs no more (TerminateThread): nobody is told.
+pub(crate) fn release_clipboard(thread: u32) {
+    with_clipboard(|c| {
+        c.rendering.retain(|&(t, _)| t != thread);
+        if c.open_here(thread).is_some() {
+            c.close();
         }
-        for listener in listeners {
-            super::PostMessageW(ctx, HWND::from_raw(listener), WM_CLIPBOARDUPDATE, 0, 0);
-        }
-    }
+    });
 }
 
 /// Wine: dlls/win32u/clipboard.c NtUserGetUpdatedClipboardFormats.
@@ -902,7 +1088,7 @@ pub fn GetUpdatedClipboardFormats(
         crate::kernel32::set_last_error(ERROR_NOACCESS);
         return false;
     }
-    let fmts: Vec<u32> = with_clipboard(|c| c.formats.iter().map(|&(f, _)| f).collect());
+    let fmts: Vec<u32> = with_clipboard(|c| c.formats.iter().map(|e| e.format).collect());
     let count = fmts.len() as u32;
     if !crate::guest::write_user(&mut ctx.memory, pcFormatsOut, &count.to_le_bytes()) {
         crate::kernel32::set_last_error(ERROR_NOACCESS);
@@ -952,7 +1138,7 @@ pub fn GetPriorityClipboardFormat(
             break;
         };
         let fmt = u32::from_le_bytes(raw);
-        if fmt != 0 && with_clipboard(|c| c.formats.iter().any(|(f, _)| *f == fmt)) {
+        if fmt != 0 && with_clipboard(|c| c.entry(fmt).is_some()) {
             return fmt as i32;
         }
     }

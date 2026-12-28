@@ -205,6 +205,7 @@ impl Window {
             .get_or_insert_with(|| self.host.create_surface(self.width, self.height));
         surface.set_pixels(pixels, stride);
         self.host.render(surface);
+        super::vulkan::note_2d(self, None);
         crate::idle::progress(crate::idle::Progress::Frame);
     }
 }
@@ -349,6 +350,7 @@ pub fn host_window_present_surface(
     let surf = screen.get_or_insert_with(|| w.host.create_surface(width, height));
     send(surf);
     w.host.render(surf);
+    super::vulkan::note_2d(w, None);
 }
 
 /// Render an existing `host::Surface` to the host window.
@@ -356,6 +358,7 @@ pub fn host_window_render_surface(texture: &mut host::Surface) {
     let mut st = lock();
     let Some(w) = st.window.as_mut() else { return };
     w.host.render(texture);
+    super::vulkan::note_2d(w, None);
 }
 
 /// The screen when THESEUS_SCREEN doesn't set one: 1024x768, a desktop of the games' era and
@@ -393,9 +396,19 @@ fn screen_env() -> Option<(u32, u32)> {
 /// It is the current (and registry) display mode SDL reads (EnumDisplaySettings), the screen
 /// GetSystemMetrics reports, and the mode a fullscreen DirectDraw game's restore returns to. The
 /// host canvas follows the program's window or its DirectDraw mode, not this. A page can pass
-/// the device's size with `?env.THESEUS_SCREEN=` (or `auto`).
+/// the device's size with `?env.THESEUS_SCREEN=` (or `auto`). In a program that uses Vulkan the
+/// screen is the host's display (vulkan.rs), which its fullscreen window covers.
 pub fn screen() -> (u32, u32) {
-    screen_env().unwrap_or(SCREEN_DEFAULT)
+    if let Some(set) = screen_env() {
+        return set;
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if super::uses_vulkan()
+        && let Some(d) = host::display()
+    {
+        return (d.width, d.height);
+    }
+    SCREEN_DEFAULT
 }
 
 /// The size of a window made on the single-window path without one (CW_USEDEFAULT): the screen
@@ -723,6 +736,9 @@ impl State {
             guest_size: None,
             mode_canvas: false,
         });
+        if let Some(window) = self.window.as_mut() {
+            super::vulkan::frame_in(window, &self.windows);
+        }
         // Shown, so exposed: painted first thing (a hidden table window waits for ShowWindow,
         // as paint.rs's visibility has it).
         super::paint::invalidate_all_in(self, hwnd.to_raw());
@@ -2210,6 +2226,7 @@ fn host_size_in(
     w: u32,
     h: u32,
 ) {
+    super::vulkan::frame_in(window, windows);
     let (w, h) = canvas_size_in(window, windows, w, h);
     if w == 0 || h == 0 {
         log::warn!(
@@ -2358,7 +2375,8 @@ pub fn SetCursorPos(_ctx: &mut Context, X: i32, Y: i32) -> bool {
     // GetCursorPos and DirectInput's relative motion consistent with each other.
     let mut st = lock();
     let (ox, oy) = canvas_origin_in(&st);
-    st.input.mouse.warp(X.wrapping_sub(ox), Y.wrapping_sub(oy));
+    let (x, y) = super::cursor_clip::hold_canvas((ox, oy), X.wrapping_sub(ox), Y.wrapping_sub(oy));
+    st.input.mouse.warp(x, y);
     true
 }
 
@@ -2373,7 +2391,7 @@ pub fn GetCursorPos(ctx: &mut Context, lpPoint: Ptr<POINT>) -> bool {
     };
     host::note_cursor(x, y);
     // Wine: dlls/win32u/input.c NtUserGetCursorPos: screen coordinates.
-    lpPoint
+    let written = lpPoint
         .write(
             &mut ctx.memory,
             POINT {
@@ -2381,7 +2399,12 @@ pub fn GetCursorPos(ctx: &mut Context, lpPoint: Ptr<POINT>) -> bool {
                 y: y.wrapping_add(oy),
             },
         )
-        .is_some()
+        .is_some();
+    if !written {
+        // (Wine: dlls/user32/tests/input.c test_SetCursorPos, ERROR_NOACCESS for NULL.)
+        crate::kernel32::set_last_error(998);
+    }
+    written
 }
 
 /// Wine: dlls/win32u/input.c NtUserGetCursorInfo: a null pointer fails; otherwise the global
@@ -2624,6 +2647,11 @@ pub(super) fn msg_wait(
         })
         .collect();
     let waitable: Vec<crate::HANDLE> = objects.iter().map(|&(_, h)| h).collect();
+    // The objects, for the whole call: a handle closed while it pumps still counts.
+    let Some(waitable) = crate::kernel32::keys_for_wait(&waitable) else {
+        crate::kernel32::set_last_error(5); // ERROR_ACCESS_DENIED
+        return WAIT_FAILED;
+    };
     let all_waitable = objects.len() == handles.len();
     // An index into `waitable` back to the caller's list.
     let index = |r: u32| -> u32 {
@@ -2643,7 +2671,7 @@ pub(super) fn msg_wait(
         |ctx: &mut Context, ms: u32, registered: Option<&crate::kernel32::WaitRegistration>| {
             match registered {
                 Some(r) => crate::kernel32::wait_handles_registered(ctx, &waitable, ms, r),
-                None => crate::kernel32::wait_handles(ctx, &waitable, false, ms),
+                None => crate::kernel32::wait_keys(ctx, &waitable, false, ms),
             }
         };
     let start = host::host().time();
@@ -2655,7 +2683,7 @@ pub(super) fn msg_wait(
             // handle is signalled and input is there, and only then takes the objects (an
             // auto-reset event is reset).
             if input && all_waitable {
-                match crate::kernel32::wait_handles(ctx, &waitable, true, 0) {
+                match crate::kernel32::wait_keys(ctx, &waitable, true, 0) {
                     WAIT_TIMEOUT => {}
                     r => return r,
                 }

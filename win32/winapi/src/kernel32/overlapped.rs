@@ -21,7 +21,7 @@ impl Overlapped {
     pub(crate) fn new(ctx: &Context, addr: u32) -> Self {
         Overlapped {
             addr,
-            ptr: if ctx.cpu.long_mode() { 8 } else { 4 },
+            ptr: crate::guest::ptr_size(ctx),
         }
     }
 
