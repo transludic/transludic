@@ -1533,16 +1533,8 @@ fn is_dialog_message(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>, wide
     const VK_RETURN: u32 = 0x0d;
     const VK_ESCAPE: u32 = 0x1b;
     const VK_EXECUTE: u32 = 0x2b;
-    // (MSG: hwnd, message, wParam first; the whole 28 bytes must be readable, as
-    // DispatchMessage reads them.)
-    let dword = |b: &[u8], at: usize| {
-        b.get(at..at.saturating_add(4))
-            .and_then(|d| <[u8; 4]>::try_from(d).ok())
-            .map(u32::from_le_bytes)
-    };
-    let Some((hwnd, message, wparam)) = crate::guest::user_bytes(&ctx.memory, lpMsg.addr, 28)
-        .and_then(|b| Some((dword(b, 0)?, dword(b, 4)?, dword(b, 8)?)))
-    else {
+    // (The whole MSG must be readable, as DispatchMessage reads it.)
+    let Some(msg) = super::layout::read_msg(ctx, lpMsg.addr) else {
         crate::guest::bad_pointer(
             if wide {
                 "IsDialogMessageW"
@@ -1553,6 +1545,7 @@ fn is_dialog_message(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>, wide
         );
         return false;
     };
+    let (hwnd, message, wparam) = (msg.hwnd.to_raw(), msg.message, msg.wParam);
     let dlg = hDlg.to_raw();
     if dlg == 0 || dlg == super::DESKTOP_HWND || !super::wnd::is_window(dlg) {
         return false;
@@ -1569,9 +1562,7 @@ fn is_dialog_message(ctx: &mut Context, hDlg: HWND, lpMsg: Ptr<super::MSG>, wide
         // (send_to_window: the legacy host window's procedure too).
         let code = super::wnd::send_to_window(ctx, hwnd, WM_GETDLGCODE, wparam, lpMsg.addr);
         // (Wine reads msg->wParam again after the send: the procedure may have changed it.)
-        let wparam = crate::guest::user_bytes(&ctx.memory, lpMsg.addr, 12)
-            .and_then(|b| dword(b, 8))
-            .unwrap_or(wparam);
+        let wparam = super::layout::read_msg(ctx, lpMsg.addr).map_or(wparam, |m| m.wParam);
         let dialogs = code & DLGC_WANTMESSAGE == 0
             && match wparam {
                 VK_TAB => code & DLGC_WANTTAB == 0,

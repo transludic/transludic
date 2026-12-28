@@ -1,0 +1,290 @@
+# wine: wine-12.0-rc1
+# user32: build_module Loaded L"C:\\windows\\system32\\user32.dll" at 7ABD0000: builtin
+pointer 4
+sizeof MSG 28
+  MSG.hwnd at 0 size 4
+  MSG.message at 4 size 4
+  MSG.wParam at 8 size 4
+  MSG.lParam at 12 size 4
+  MSG.time at 16 size 4
+  MSG.pt at 20 size 8
+sizeof CREATESTRUCTA 48
+  CREATESTRUCTA.lpCreateParams at 0 size 4
+  CREATESTRUCTA.hInstance at 4 size 4
+  CREATESTRUCTA.hMenu at 8 size 4
+  CREATESTRUCTA.hwndParent at 12 size 4
+  CREATESTRUCTA.cy at 16 size 4
+  CREATESTRUCTA.cx at 20 size 4
+  CREATESTRUCTA.y at 24 size 4
+  CREATESTRUCTA.x at 28 size 4
+  CREATESTRUCTA.style at 32 size 4
+  CREATESTRUCTA.lpszName at 36 size 4
+  CREATESTRUCTA.lpszClass at 40 size 4
+  CREATESTRUCTA.dwExStyle at 44 size 4
+sizeof WNDCLASSA 40
+  WNDCLASSA.style at 0 size 4
+  WNDCLASSA.lpfnWndProc at 4 size 4
+  WNDCLASSA.cbClsExtra at 8 size 4
+  WNDCLASSA.cbWndExtra at 12 size 4
+  WNDCLASSA.hInstance at 16 size 4
+  WNDCLASSA.hIcon at 20 size 4
+  WNDCLASSA.hCursor at 24 size 4
+  WNDCLASSA.hbrBackground at 28 size 4
+  WNDCLASSA.lpszMenuName at 32 size 4
+  WNDCLASSA.lpszClassName at 36 size 4
+sizeof WNDCLASSEXA 48
+  WNDCLASSEXA.cbSize at 0 size 4
+  WNDCLASSEXA.style at 4 size 4
+  WNDCLASSEXA.lpfnWndProc at 8 size 4
+  WNDCLASSEXA.cbClsExtra at 12 size 4
+  WNDCLASSEXA.cbWndExtra at 16 size 4
+  WNDCLASSEXA.hInstance at 20 size 4
+  WNDCLASSEXA.hIcon at 24 size 4
+  WNDCLASSEXA.hCursor at 28 size 4
+  WNDCLASSEXA.hbrBackground at 32 size 4
+  WNDCLASSEXA.lpszMenuName at 36 size 4
+  WNDCLASSEXA.lpszClassName at 40 size 4
+  WNDCLASSEXA.hIconSm at 44 size 4
+sizeof PAINTSTRUCT 64
+  PAINTSTRUCT.hdc at 0 size 4
+  PAINTSTRUCT.fErase at 4 size 4
+  PAINTSTRUCT.rcPaint at 8 size 16
+  PAINTSTRUCT.fRestore at 24 size 4
+  PAINTSTRUCT.fIncUpdate at 28 size 4
+  PAINTSTRUCT.rgbReserved at 32 size 32
+sizeof INPUT 28
+  INPUT.type at 0 size 4
+  INPUT.mi at 4 size 24
+  INPUT.ki at 4 size 16
+  INPUT.hi at 4 size 8
+sizeof MOUSEINPUT 24
+  MOUSEINPUT.dx at 0 size 4
+  MOUSEINPUT.dy at 4 size 4
+  MOUSEINPUT.mouseData at 8 size 4
+  MOUSEINPUT.dwFlags at 12 size 4
+  MOUSEINPUT.time at 16 size 4
+  MOUSEINPUT.dwExtraInfo at 20 size 4
+sizeof KEYBDINPUT 16
+  KEYBDINPUT.wVk at 0 size 2
+  KEYBDINPUT.wScan at 2 size 2
+  KEYBDINPUT.dwFlags at 4 size 4
+  KEYBDINPUT.time at 8 size 4
+  KEYBDINPUT.dwExtraInfo at 12 size 4
+sizeof HARDWAREINPUT 8
+sizeof MENUITEMINFOA 48
+  MENUITEMINFOA.cbSize at 0 size 4
+  MENUITEMINFOA.fMask at 4 size 4
+  MENUITEMINFOA.fType at 8 size 4
+  MENUITEMINFOA.fState at 12 size 4
+  MENUITEMINFOA.wID at 16 size 4
+  MENUITEMINFOA.hSubMenu at 20 size 4
+  MENUITEMINFOA.hbmpChecked at 24 size 4
+  MENUITEMINFOA.hbmpUnchecked at 28 size 4
+  MENUITEMINFOA.dwItemData at 32 size 4
+  MENUITEMINFOA.dwTypeData at 36 size 4
+  MENUITEMINFOA.cch at 40 size 4
+  MENUITEMINFOA.hbmpItem at 44 size 4
+sizeof MENUINFO 28
+  MENUINFO.cbSize at 0 size 4
+  MENUINFO.fMask at 4 size 4
+  MENUINFO.dwStyle at 8 size 4
+  MENUINFO.cyMax at 12 size 4
+  MENUINFO.hbrBack at 16 size 4
+  MENUINFO.dwContextHelpID at 20 size 4
+  MENUINFO.dwMenuData at 24 size 4
+sizeof MENUBARINFO 32
+  MENUBARINFO.cbSize at 0 size 4
+  MENUBARINFO.rcBar at 4 size 16
+  MENUBARINFO.hMenu at 20 size 4
+  MENUBARINFO.hwndMenu at 24 size 4
+sizeof MDINEXTMENU 12
+  MDINEXTMENU.hmenuIn at 0 size 4
+  MDINEXTMENU.hmenuNext at 4 size 4
+  MDINEXTMENU.hwndNext at 8 size 4
+sizeof CWPSTRUCT 16
+  CWPSTRUCT.lParam at 0 size 4
+  CWPSTRUCT.wParam at 4 size 4
+  CWPSTRUCT.message at 8 size 4
+  CWPSTRUCT.hwnd at 12 size 4
+sizeof CWPRETSTRUCT 20
+  CWPRETSTRUCT.lResult at 0 size 4
+  CWPRETSTRUCT.lParam at 4 size 4
+  CWPRETSTRUCT.wParam at 8 size 4
+  CWPRETSTRUCT.message at 12 size 4
+  CWPRETSTRUCT.hwnd at 16 size 4
+sizeof MOUSEHOOKSTRUCT 20
+  MOUSEHOOKSTRUCT.pt at 0 size 8
+  MOUSEHOOKSTRUCT.hwnd at 8 size 4
+  MOUSEHOOKSTRUCT.wHitTestCode at 12 size 4
+  MOUSEHOOKSTRUCT.dwExtraInfo at 16 size 4
+sizeof MOUSEHOOKSTRUCTEX 24
+  MOUSEHOOKSTRUCTEX.pt at 0 size 8
+  MOUSEHOOKSTRUCTEX.hwnd at 8 size 4
+  MOUSEHOOKSTRUCTEX.dwExtraInfo at 16 size 4
+  MOUSEHOOKSTRUCTEX.mouseData at 20 size 4
+sizeof KBDLLHOOKSTRUCT 20
+  KBDLLHOOKSTRUCT.vkCode at 0 size 4
+  KBDLLHOOKSTRUCT.dwExtraInfo at 16 size 4
+sizeof MSLLHOOKSTRUCT 24
+  MSLLHOOKSTRUCT.pt at 0 size 8
+  MSLLHOOKSTRUCT.mouseData at 8 size 4
+  MSLLHOOKSTRUCT.dwExtraInfo at 20 size 4
+sizeof EVENTMSG 20
+  EVENTMSG.message at 0 size 4
+  EVENTMSG.paramL at 4 size 4
+  EVENTMSG.paramH at 8 size 4
+  EVENTMSG.time at 12 size 4
+  EVENTMSG.hwnd at 16 size 4
+sizeof DEBUGHOOKINFO 20
+  DEBUGHOOKINFO.idThread at 0 size 4
+  DEBUGHOOKINFO.lParam at 8 size 4
+  DEBUGHOOKINFO.wParam at 12 size 4
+  DEBUGHOOKINFO.code at 16 size 4
+sizeof CBT_CREATEWNDA 8
+  CBT_CREATEWNDA.lpcs at 0 size 4
+  CBT_CREATEWNDA.hwndInsertAfter at 4 size 4
+sizeof CBTACTIVATESTRUCT 8
+  CBTACTIVATESTRUCT.fMouse at 0 size 4
+  CBTACTIVATESTRUCT.hWndActive at 4 size 4
+sizeof WINDOWPOS 28
+  WINDOWPOS.hwnd at 0 size 4
+  WINDOWPOS.hwndInsertAfter at 4 size 4
+  WINDOWPOS.x at 8 size 4
+  WINDOWPOS.y at 12 size 4
+  WINDOWPOS.cx at 16 size 4
+  WINDOWPOS.cy at 20 size 4
+  WINDOWPOS.flags at 24 size 4
+sizeof NCCALCSIZE_PARAMS 52
+  NCCALCSIZE_PARAMS.rgrc at 0 size 48
+  NCCALCSIZE_PARAMS.lppos at 48 size 4
+sizeof STYLESTRUCT 8
+  STYLESTRUCT.styleOld at 0 size 4
+  STYLESTRUCT.styleNew at 4 size 4
+sizeof MINMAXINFO 40
+  MINMAXINFO.ptReserved at 0 size 8
+  MINMAXINFO.ptMaxSize at 8 size 8
+  MINMAXINFO.ptMaxTrackSize at 32 size 8
+sizeof DRAWITEMSTRUCT 48
+  DRAWITEMSTRUCT.CtlType at 0 size 4
+  DRAWITEMSTRUCT.CtlID at 4 size 4
+  DRAWITEMSTRUCT.itemID at 8 size 4
+  DRAWITEMSTRUCT.itemAction at 12 size 4
+  DRAWITEMSTRUCT.itemState at 16 size 4
+  DRAWITEMSTRUCT.hwndItem at 20 size 4
+  DRAWITEMSTRUCT.hDC at 24 size 4
+  DRAWITEMSTRUCT.rcItem at 28 size 16
+  DRAWITEMSTRUCT.itemData at 44 size 4
+sizeof MEASUREITEMSTRUCT 24
+  MEASUREITEMSTRUCT.itemWidth at 12 size 4
+  MEASUREITEMSTRUCT.itemHeight at 16 size 4
+  MEASUREITEMSTRUCT.itemData at 20 size 4
+sizeof DELETEITEMSTRUCT 20
+  DELETEITEMSTRUCT.itemID at 8 size 4
+  DELETEITEMSTRUCT.hwndItem at 12 size 4
+  DELETEITEMSTRUCT.itemData at 16 size 4
+sizeof COMPAREITEMSTRUCT 32
+  COMPAREITEMSTRUCT.hwndItem at 8 size 4
+  COMPAREITEMSTRUCT.itemID1 at 12 size 4
+  COMPAREITEMSTRUCT.itemData1 at 16 size 4
+  COMPAREITEMSTRUCT.itemID2 at 20 size 4
+  COMPAREITEMSTRUCT.itemData2 at 24 size 4
+  COMPAREITEMSTRUCT.dwLocaleId at 28 size 4
+sizeof HELPINFO 28
+  HELPINFO.cbSize at 0 size 4
+  HELPINFO.iContextType at 4 size 4
+  HELPINFO.iCtrlId at 8 size 4
+  HELPINFO.hItemHandle at 12 size 4
+  HELPINFO.dwContextId at 16 size 4
+  HELPINFO.MousePos at 20 size 8
+sizeof MDICREATESTRUCTA 36
+  MDICREATESTRUCTA.szClass at 0 size 4
+  MDICREATESTRUCTA.szTitle at 4 size 4
+  MDICREATESTRUCTA.hOwner at 8 size 4
+  MDICREATESTRUCTA.x at 12 size 4
+  MDICREATESTRUCTA.style at 28 size 4
+  MDICREATESTRUCTA.lParam at 32 size 4
+sizeof CLIENTCREATESTRUCT 8
+  CLIENTCREATESTRUCT.hWindowMenu at 0 size 4
+  CLIENTCREATESTRUCT.idFirstChild at 4 size 4
+sizeof TRACKMOUSEEVENT 16
+  TRACKMOUSEEVENT.cbSize at 0 size 4
+  TRACKMOUSEEVENT.dwFlags at 4 size 4
+  TRACKMOUSEEVENT.hwndTrack at 8 size 4
+  TRACKMOUSEEVENT.dwHoverTime at 12 size 4
+sizeof FLASHWINFO 20
+  FLASHWINFO.cbSize at 0 size 4
+  FLASHWINFO.hwnd at 4 size 4
+  FLASHWINFO.dwFlags at 8 size 4
+  FLASHWINFO.uCount at 12 size 4
+  FLASHWINFO.dwTimeout at 16 size 4
+sizeof NMHDR 12
+  NMHDR.hwndFrom at 0 size 4
+  NMHDR.idFrom at 4 size 4
+  NMHDR.code at 8 size 4
+sizeof COPYDATASTRUCT 12
+  COPYDATASTRUCT.dwData at 0 size 4
+  COPYDATASTRUCT.cbData at 4 size 4
+  COPYDATASTRUCT.lpData at 8 size 4
+sizeof MSGBOXPARAMSA 40
+  MSGBOXPARAMSA.cbSize at 0 size 4
+  MSGBOXPARAMSA.hwndOwner at 4 size 4
+  MSGBOXPARAMSA.hInstance at 8 size 4
+  MSGBOXPARAMSA.lpszText at 12 size 4
+  MSGBOXPARAMSA.lpszCaption at 16 size 4
+  MSGBOXPARAMSA.dwStyle at 20 size 4
+  MSGBOXPARAMSA.lpszIcon at 24 size 4
+  MSGBOXPARAMSA.dwContextHelpId at 28 size 4
+  MSGBOXPARAMSA.lpfnMsgBoxCallback at 32 size 4
+  MSGBOXPARAMSA.dwLanguageId at 36 size 4
+sizeof RAWINPUTHEADER 16
+  RAWINPUTHEADER.dwType at 0 size 4
+  RAWINPUTHEADER.dwSize at 4 size 4
+  RAWINPUTHEADER.hDevice at 8 size 4
+  RAWINPUTHEADER.wParam at 12 size 4
+sizeof RAWMOUSE 24
+sizeof RAWKEYBOARD 16
+sizeof RAWHID 12
+sizeof RAWINPUT 40
+  RAWINPUT.header at 0 size 16
+  RAWINPUT.data.mouse at 16 size 24
+  RAWINPUT.data.keyboard at 16 size 16
+  RAWINPUT.data.hid at 16 size 12
+sizeof RAWINPUTDEVICE 12
+  RAWINPUTDEVICE.usUsagePage at 0 size 2
+  RAWINPUTDEVICE.usUsage at 2 size 2
+  RAWINPUTDEVICE.dwFlags at 4 size 4
+  RAWINPUTDEVICE.hwndTarget at 8 size 4
+sizeof RAWINPUTDEVICELIST 8
+  RAWINPUTDEVICELIST.hDevice at 0 size 4
+  RAWINPUTDEVICELIST.dwType at 4 size 4
+sizeof GUITHREADINFO 48
+  GUITHREADINFO.cbSize at 0 size 4
+  GUITHREADINFO.flags at 4 size 4
+  GUITHREADINFO.hwndActive at 8 size 4
+  GUITHREADINFO.hwndFocus at 12 size 4
+  GUITHREADINFO.hwndCapture at 16 size 4
+  GUITHREADINFO.hwndMenuOwner at 20 size 4
+  GUITHREADINFO.hwndMoveSize at 24 size 4
+  GUITHREADINFO.hwndCaret at 28 size 4
+  GUITHREADINFO.rcCaret at 32 size 16
+sizeof COMBOBOXINFO 52
+  COMBOBOXINFO.cbSize at 0 size 4
+  COMBOBOXINFO.hwndCombo at 40 size 4
+  COMBOBOXINFO.hwndItem at 44 size 4
+  COMBOBOXINFO.hwndList at 48 size 4
+sizeof ICONINFO 20
+  ICONINFO.fIcon at 0 size 4
+  ICONINFO.xHotspot at 4 size 4
+  ICONINFO.hbmMask at 12 size 4
+  ICONINFO.hbmColor at 16 size 4
+sizeof ICONINFOEXA 548
+  ICONINFOEXA.hbmMask at 16 size 4
+  ICONINFOEXA.hbmColor at 20 size 4
+  ICONINFOEXA.wResID at 24 size 2
+sizeof CURSORINFO 20
+  CURSORINFO.cbSize at 0 size 4
+  CURSORINFO.hCursor at 8 size 4
+  CURSORINFO.ptScreenPos at 12 size 8
+sizeof DLGTEMPLATE 18
+sizeof DLGITEMTEMPLATE 18
+sizeof ACCEL 6

@@ -48,8 +48,8 @@ pub struct MSG {
     pub(crate) message: u32,
     pub(crate) wParam: WPARAM,
     pub(crate) lParam: LPARAM,
-    time: u32,
-    pt: POINT,
+    pub(crate) time: u32,
+    pub(crate) pt: POINT,
 }
 
 /// Where a queued message of QS_* kind `bits` stands in the order GetMessage retrieves in
@@ -1440,7 +1440,7 @@ pub fn DispatchMessageW(ctx: &mut Context, lpMsg: Ptr<MSG>) -> u32 {
 fn dispatch_message(ctx: &mut Context, lpMsg: Ptr<MSG>, wide: bool) -> u32 {
     // Wine: dlls/user32/message.c DispatchMessageW reads *msg (a bad pointer faults:
     // guest::bad_pointer).
-    let Some(msg) = lpMsg.read(&ctx.memory) else {
+    let Some(msg) = super::layout::read_msg(ctx, lpMsg.addr) else {
         crate::guest::bad_pointer("DispatchMessage", lpMsg.addr);
         return 0;
     };
@@ -1520,7 +1520,7 @@ pub fn TranslateMessage(ctx: &mut Context, lpMsg: Ptr<MSG>) -> bool {
     const WM_KEYFIRST: u32 = 0x100;
     const WM_KEYLAST: u32 = 0x109;
     const WM_SYSCHAR: u32 = 0x106;
-    let Some(msg) = lpMsg.read(&ctx.memory) else {
+    let Some(msg) = super::layout::read_msg(ctx, lpMsg.addr) else {
         return false;
     };
     if !(WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message) {
@@ -1605,7 +1605,7 @@ fn peek_message_w(
     let hWnd = filter_window(hWnd);
     // Wine: dlls/user32/message.c PeekMessageW stores *msg (a bad pointer faults:
     // guest::bad_pointer). Checked before a message is taken, so none is lost.
-    if !lpMsg.valid(&ctx.memory) {
+    if !super::layout::msg_valid(ctx, lpMsg.addr) {
         crate::guest::bad_pointer("PeekMessage", lpMsg.addr);
         return false;
     }
@@ -1659,7 +1659,7 @@ fn peek_message_w(
             return false;
         };
         note_consumed(&msg);
-        let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
+        let _ = super::layout::write_msg(ctx, lpMsg.addr, msg); // (valid: checked above)
         return true;
     }
     if !filter_window_ok(hWnd) {
@@ -1694,7 +1694,7 @@ fn peek_message_w(
     };
     crate::idle::progress(crate::idle::Progress::Message);
     note_consumed(&msg);
-    let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
+    let _ = super::layout::write_msg(ctx, lpMsg.addr, msg); // (valid: checked above)
     true
 }
 
@@ -2041,14 +2041,13 @@ pub(crate) fn char_wparam_w_to_a_proc(message: u32, wp: WPARAM) -> WPARAM {
 
 /// GetMessageA/PeekMessageA: the message just stored at `at` with an ANSI character.
 fn msg_to_ansi(ctx: &mut Context, at: u32) {
-    let lp_msg = Ptr::<MSG>::new(at);
-    let Some(mut msg) = lp_msg.read(&ctx.memory) else {
+    let Some(mut msg) = super::layout::read_msg(ctx, at) else {
         return;
     };
     let wp = char_wparam_w_to_a(msg.message, msg.wParam);
     if wp != msg.wParam {
         msg.wParam = wp;
-        let _ = lp_msg.write(&mut ctx.memory, msg); // (read just above)
+        let _ = super::layout::write_msg(ctx, at, msg); // (read just above)
     }
 }
 
@@ -2068,7 +2067,7 @@ pub fn GetMessageW(
     let hWnd = filter_window(hWnd);
     // Windows' GetMessage returns -1 for an invalid lpMsg (Wine's stores *msg, which faults:
     // guest::bad_pointer). Checked before a message is taken, so none is lost.
-    if !lpMsg.valid(&ctx.memory) {
+    if !super::layout::msg_valid(ctx, lpMsg.addr) {
         crate::guest::bad_pointer("GetMessage", lpMsg.addr);
         return -1;
     }
@@ -2079,7 +2078,7 @@ pub fn GetMessageW(
             return -1;
         };
         note_consumed(&msg);
-        let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
+        let _ = super::layout::write_msg(ctx, lpMsg.addr, msg); // (valid: checked above)
         return (msg.message != WM::QUIT as u32) as i32;
     }
     crate::winmm::run_timers(ctx);
@@ -2122,12 +2121,12 @@ pub fn GetMessageW(
     if msg.message == WM::QUIT as u32 {
         // Wine: dlls/win32u/message.c NtUserGetMessage stores the WM_QUIT message too (its
         // wParam is the exit code), then returns FALSE. User32 tests msg.c test_quit_message.
-        let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
+        let _ = super::layout::write_msg(ctx, lpMsg.addr, msg); // (valid: checked above)
         return 0;
     }
 
     note_consumed(&msg);
-    let _ = lpMsg.write(&mut ctx.memory, msg); // (valid: checked above)
+    let _ = super::layout::write_msg(ctx, lpMsg.addr, msg); // (valid: checked above)
 
     1 // no error, no WM_QUIT
 }
@@ -2507,15 +2506,22 @@ fn translate_accelerator(
     msg: u32,
     ansi: bool,
 ) -> i32 {
-    let Some(b) = crate::guest::bytes(&ctx.memory, msg, 16) else {
-        return 0;
+    let (message, mut wparam, lparam) = if ctx.cpu.long_mode() {
+        let Some(m) = super::layout::read_msg(ctx, msg) else {
+            return 0;
+        };
+        (m.message, m.wParam, m.lParam)
+    } else {
+        let Some(b) = crate::guest::bytes(&ctx.memory, msg, 16) else {
+            return 0;
+        };
+        let d = |i: usize| {
+            b.get(i..i.saturating_add(4))
+                .and_then(|c| c.try_into().ok())
+                .map_or(0, u32::from_le_bytes)
+        };
+        (d(4), d(8), d(12))
     };
-    let d = |i: usize| {
-        b.get(i..i.saturating_add(4))
-            .and_then(|c| c.try_into().ok())
-            .map_or(0, u32::from_le_bytes)
-    };
-    let (message, mut wparam, lparam) = (d(4), d(8), d(12));
     const WM_KEYDOWN: u32 = 0x100;
     const WM_CHAR: u32 = 0x102;
     const WM_SYSKEYDOWN: u32 = 0x104;

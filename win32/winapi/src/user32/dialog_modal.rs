@@ -277,7 +277,7 @@ fn modal_loop(
     }
     let msg_at = crate::kernel32::lock()
         .process_heap
-        .alloc(&mut ctx.memory, std::mem::size_of::<super::MSG>() as u32);
+        .alloc(&mut ctx.memory, super::layout::msg_size(ctx));
     if msg_at == 0 {
         return -1;
     }
@@ -360,7 +360,7 @@ fn modal_loop(
             continue;
         }
         idle_sent = false;
-        let Some(mut m) = msg().read(&ctx.memory) else {
+        let Some(mut m) = super::layout::read_msg(ctx, msg_at) else {
             break -1;
         };
         if canvas && shown {
@@ -369,7 +369,7 @@ fn modal_loop(
                 super::dialog_canvas::Route::Keep => {}
                 super::dialog_canvas::Route::Drop => continue,
                 super::dialog_canvas::Route::Retarget(to) => {
-                    let _ = msg().write(&mut ctx.memory, to);
+                    let _ = super::layout::write_msg(ctx, msg_at, to);
                     m = to;
                 }
             }

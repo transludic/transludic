@@ -79,6 +79,8 @@ mod tests_gamma_ramp;
 #[cfg(test)]
 mod tests_message_seen;
 #[cfg(test)]
+mod tests_msg_layout;
+#[cfg(test)]
 mod tests_paint_minimized;
 #[cfg(test)]
 mod tests_registry_mode;
@@ -99,6 +101,7 @@ mod input;
 mod input_first_motion_tests;
 #[cfg(test)]
 mod keystate_tests;
+mod layout;
 mod legacy;
 mod listbox;
 #[cfg(test)]
