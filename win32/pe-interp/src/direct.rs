@@ -482,6 +482,7 @@ extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c
             crate::calls64::name_at(last),
             all.join(" ")
         );
+        crate::calls64::say_read();
         // Safety: ends the process.
         unsafe { libc::_exit(101) };
     }

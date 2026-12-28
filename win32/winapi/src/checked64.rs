@@ -18,19 +18,19 @@ pub enum State64 {
 /// "dll::Function", sorted. The `Read` and `Wrong` ones: deusex-web's review of 12-27 (every
 /// function with a pointer-sized argument, result or field that three 64-bit programs import).
 /// The `Right` ones: deusex-web's x64/tests (crt64, paths64) and x64/tests/run64 (k32, callbacks,
-/// structs, formats, exec), against Wine.
+/// structs, formats, exec, crypt), against Wine.
 /// The two exception-handler functions are right as far as they register and return handlers;
 /// a 64-bit exception stops the run before any handler is called.
 pub const STATES64: &[(&str, State64)] = &[
-    ("advapi32::CryptAcquireContextW", State64::Wrong),
-    ("advapi32::CryptCreateHash", State64::Wrong),
-    ("advapi32::CryptDestroyHash", State64::Read),
+    ("advapi32::CryptAcquireContextW", State64::Right),
+    ("advapi32::CryptCreateHash", State64::Right),
+    ("advapi32::CryptDestroyHash", State64::Right),
     ("advapi32::CryptDestroyKey", State64::Read),
-    ("advapi32::CryptGenRandom", State64::Read),
-    ("advapi32::CryptGetHashParam", State64::Read),
+    ("advapi32::CryptGenRandom", State64::Right),
+    ("advapi32::CryptGetHashParam", State64::Right),
     ("advapi32::CryptGetProvParam", State64::Read),
-    ("advapi32::CryptHashData", State64::Read),
-    ("advapi32::CryptReleaseContext", State64::Read),
+    ("advapi32::CryptHashData", State64::Right),
+    ("advapi32::CryptReleaseContext", State64::Right),
     ("advapi32::GetLengthSid", State64::Right),
     ("advapi32::GetTokenInformation", State64::Right),
     ("advapi32::ImpersonateSelf", State64::Right),
@@ -81,8 +81,7 @@ pub const STATES64: &[(&str, State64)] = &[
     ("kernel32::DeleteCriticalSection", State64::Read),
     ("kernel32::DeleteFileA", State64::Right),
     ("kernel32::DeviceIoControl", State64::Wrong),
-    // Writes whole handles (run64/k32); not `Right`: a pipe end's duplicate is the same handle (issue 3590).
-    ("kernel32::DuplicateHandle", State64::Read),
+    ("kernel32::DuplicateHandle", State64::Right),
     ("kernel32::EncodePointer", State64::Right),
     ("kernel32::EnterCriticalSection", State64::Read),
     ("kernel32::ExitProcess", State64::Right),
@@ -92,6 +91,7 @@ pub const STATES64: &[(&str, State64)] = &[
     ("kernel32::FlsFree", State64::Right),
     ("kernel32::FlsGetValue", State64::Right),
     ("kernel32::FlsSetValue", State64::Right),
+    ("kernel32::FlushInstructionCache", State64::Right),
     ("kernel32::FormatMessageA", State64::Read),
     ("kernel32::FormatMessageW", State64::Read),
     ("kernel32::GetCommandLineA", State64::Right),
@@ -191,7 +191,7 @@ pub const STATES64: &[(&str, State64)] = &[
     ("kernel32::VirtualQuery", State64::Right),
     ("kernel32::VirtualQueryEx", State64::Read),
     ("kernel32::WaitForMultipleObjects", State64::Right),
-    ("kernel32::WaitForMultipleObjectsEx", State64::Wrong),
+    ("kernel32::WaitForMultipleObjectsEx", State64::Right),
     ("kernel32::WaitForSingleObject", State64::Right),
     ("kernel32::WakeAllConditionVariable", State64::Read),
     ("kernel32::WakeConditionVariable", State64::Read),
@@ -339,7 +339,7 @@ pub const STATES64: &[(&str, State64)] = &[
     ("msvcrt::wcscpy", State64::Right),
     ("msvcrt::wcslen", State64::Right),
     ("msvcrt::wcstombs", State64::Right),
-    ("ntdll::RtlInterlockedPushListSList", State64::Wrong),
+    ("ntdll::RtlInterlockedPushListSList", State64::Right),
     ("ole32::CoCreateInstance", State64::Wrong),
     ("ole32::CoLockObjectExternal", State64::Wrong),
     ("ole32::CoTaskMemAlloc", State64::Read),
@@ -354,7 +354,7 @@ pub const STATES64: &[(&str, State64)] = &[
     ("oleaut32::VariantClear", State64::Wrong),
     ("oleaut32::VariantCopy", State64::Wrong),
     ("oleaut32::VariantInit", State64::Read),
-    ("psapi::GetProcessMemoryInfo", State64::Wrong),
+    ("psapi::GetProcessMemoryInfo", State64::Right),
     ("setupapi::SetupDiEnumDeviceInterfaces", State64::Wrong),
     ("shell32::CommandLineToArgvW", State64::Read),
     ("shell32::SHBrowseForFolderA", State64::Read),
