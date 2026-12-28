@@ -2,12 +2,16 @@
 //! GdipBitmapLockBits and GdipBitmapUnlockBits. In the bitmap's own format the program gets the
 //! pixels themselves; in another format, or in a buffer of its own, a converted copy that is
 //! written back if it asked to write.
+//!
+//! The process heap's functions wait while another thread holds HeapLock, so no lock of ours is
+//! held around them: a lock is planned, its block allocated, and then it is made, if the bitmap
+//! is still unlocked; a block is freed after the table is let go.
 
 use runtime::{Context, Memory};
 
 use super::format::{self, Palette, Row};
 use super::image::{Bitmap, MAX_BYTES, Pixels, row_address};
-use super::{INVALID_PARAMETER, NOT_IMPLEMENTED, OK, OUT_OF_MEMORY, Object, WRONG_STATE, pointer};
+use super::{INVALID_PARAMETER, NOT_IMPLEMENTED, OK, OUT_OF_MEMORY, WRONG_STATE, pointer};
 use crate::Uptr;
 use crate::guest;
 
@@ -130,7 +134,8 @@ fn transfer(mem: &mut Memory, bitmap: &mut Bitmap, rect: Rect, view: View, back:
     }
 }
 
-/// The GpRect at `at`; NULL and a rectangle of zeros are the whole bitmap.
+/// The GpRect at `at`; NULL is the whole bitmap. One without a width or a height is an empty
+/// lock wherever it is.
 fn rectangle(ctx: &Context, at: Uptr, bitmap: &Bitmap) -> Option<Rect> {
     let whole = Rect {
         x: 0,
@@ -146,16 +151,18 @@ fn rectangle(ctx: &Context, at: Uptr, bitmap: &Bitmap) -> Option<Rect> {
     for (i, field) in (0u32..).zip(fields.iter_mut()) {
         *field = super::read_u32(ctx, at.checked_add(i.saturating_mul(4))?)? as i32;
     }
-    if fields == [0; 4] {
-        return Some(whole);
-    }
     let [x, y, width, height] = fields;
-    let (x, y) = (u32::try_from(x).ok()?, u32::try_from(y).ok()?);
     let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
-    let fits = width > 0
-        && height > 0
-        && x.checked_add(width)? <= bitmap.width
-        && y.checked_add(height)? <= bitmap.height;
+    if width == 0 || height == 0 {
+        return Some(Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        });
+    }
+    let (x, y) = (u32::try_from(x).ok()?, u32::try_from(y).ok()?);
+    let fits = x.checked_add(width)? <= bitmap.width && y.checked_add(height)? <= bitmap.height;
     fits.then_some(Rect {
         x,
         y,
@@ -197,33 +204,145 @@ fn describe(ctx: &mut Context, data: u32, lock: &Lock, user: bool) -> bool {
         && (user || guest::write_ptr(ctx, reserved, 0))
 }
 
-/// The pixels themselves, for a lock in the bitmap's own format that starts on a byte.
-fn direct(ctx: &mut Context, bitmap: &mut Bitmap, rect: Rect) -> Option<Lock> {
-    let x = u64::from(rect.x).checked_mul(u64::from(format::bits(bitmap.format)))?;
-    let x = u32::try_from(x >> 3).ok()?;
+#[derive(Clone, Copy)]
+enum How {
+    Empty,
+    Direct,
+    Converted,
+}
+
+/// What a lock will be, decided before anything is allocated.
+#[derive(Clone, Copy)]
+struct Plan {
+    rect: Rect,
+    flags: u32,
+    format: u32,
+    how: How,
+    /// The heap block it needs; 0 for none.
+    bytes: u32,
+}
+
+/// The checks of a lock, and its size.
+fn plan(ctx: &Context, bitmap: &Bitmap, rect: Uptr, flags: u32, format: u32) -> Result<Plan, u32> {
+    let rect = rectangle(ctx, rect, bitmap).ok_or(INVALID_PARAMETER)?;
+    if matches!(format, format::ARGB_64 | format::PARGB_64) {
+        crate::faked::faked!(
+            kind: "refused",
+            "gdiplus",
+            "GdipBitmapLockBits: 64-bit pixel formats"
+        );
+        return Err(NOT_IMPLEMENTED);
+    }
+    if !format::supported(format) {
+        return Err(INVALID_PARAMETER);
+    }
+    if bitmap.lock.is_some() {
+        return Err(WRONG_STATE);
+    }
+    let user = flags & USER_INPUT_BUFFER != 0;
+    let on_a_byte = rect.x.wrapping_mul(format::bits(format)) & 7 == 0;
+    let how = if rect.width == 0 || rect.height == 0 {
+        How::Empty
+    } else if format == bitmap.format && !user && on_a_byte {
+        How::Direct
+    } else {
+        How::Converted
+    };
+    let bytes = match (how, &bitmap.pixels) {
+        (How::Direct, Pixels::Ours(all)) => u32::try_from(all.len()).map_err(|_| OUT_OF_MEMORY)?,
+        (How::Converted, _) if !user => format::stride(rect.width, format)
+            .and_then(|stride| stride.checked_mul(rect.height))
+            .filter(|&b| b <= MAX_BYTES)
+            .ok_or(OUT_OF_MEMORY)?,
+        _ => 0,
+    };
+    Ok(Plan {
+        rect,
+        flags,
+        format,
+        how,
+        bytes,
+    })
+}
+
+/// A lock of no pixels: nothing is allocated or copied. In the bitmap's own format the stride is
+/// the bitmap's (recorded), else that of the empty rectangle.
+fn empty(ctx: &Context, bitmap: &Bitmap, plan: Plan, data: u32) -> Result<Lock, u32> {
+    let format = plan.format;
+    let stride_of = |width: u32| {
+        let stride = format::stride(width, format).and_then(|s| i32::try_from(s).ok());
+        stride.ok_or(OUT_OF_MEMORY)
+    };
+    let (scan0, stride) = if plan.flags & USER_INPUT_BUFFER != 0 {
+        // The program's buffer stays named as it was.
+        let stride = data.checked_add(8).and_then(|at| super::read_u32(ctx, at));
+        let scan0 = data.checked_add(16).and_then(|at| guest::read_ptr(ctx, at));
+        let scan0 = scan0.and_then(|p| u32::try_from(p).ok());
+        (
+            scan0.ok_or(INVALID_PARAMETER)?,
+            stride.ok_or(INVALID_PARAMETER)? as i32,
+        )
+    } else if format != bitmap.format {
+        (0, stride_of(plan.rect.width)?)
+    } else {
+        match bitmap.pixels {
+            Pixels::Program { scan0, stride } => (scan0, stride),
+            Pixels::Ours(_) => (0, stride_of(bitmap.width)?),
+        }
+    };
+    Ok(Lock {
+        rect: plan.rect,
+        view: View {
+            scan0,
+            stride,
+            format,
+        },
+        kind: Kind::Copy {
+            heap: None,
+            write: false,
+        },
+    })
+}
+
+/// The pixels themselves, for a lock in the bitmap's own format that starts on a byte. A buffer
+/// of ours moves into `block`.
+fn direct(
+    ctx: &mut Context,
+    bitmap: &mut Bitmap,
+    rect: Rect,
+    block: Option<u32>,
+) -> Result<Lock, u32> {
     let format = bitmap.format;
+    let x = u64::from(rect.x)
+        .checked_mul(u64::from(format::bits(format)))
+        .and_then(|x| u32::try_from(x >> 3).ok())
+        .ok_or(OUT_OF_MEMORY)?;
     let (scan0, stride, kind) = match &bitmap.pixels {
         &Pixels::Program { scan0, stride } => (scan0, stride, Kind::Same),
         Pixels::Ours(all) => {
-            let stride = i32::try_from(format::stride(bitmap.width, format)?).ok()?;
-            let bytes = u32::try_from(all.len()).ok()?;
-            let block = alloc(ctx, bytes)?;
+            let stride = format::stride(bitmap.width, format)
+                .and_then(|s| i32::try_from(s).ok())
+                .ok_or(OUT_OF_MEMORY)?;
+            let block = block.ok_or(OUT_OF_MEMORY)?;
             if !guest::write_user(&mut ctx.memory, block, all) {
-                free(ctx, block);
-                return None;
+                return Err(OUT_OF_MEMORY);
             }
-            bitmap.pixels = Pixels::Program {
-                scan0: block,
-                stride,
-            };
             (block, stride, Kind::Moved(block))
         }
     };
-    let scan0 = row_address(scan0, stride, rect.y)?.checked_add(x)?;
-    Some(Lock {
+    let first = row_address(scan0, stride, rect.y)
+        .and_then(|at| at.checked_add(x))
+        .ok_or(OUT_OF_MEMORY)?;
+    if let Kind::Moved(block) = kind {
+        bitmap.pixels = Pixels::Program {
+            scan0: block,
+            stride,
+        };
+    }
+    Ok(Lock {
         rect,
         view: View {
-            scan0,
+            scan0: first,
             stride,
             format,
         },
@@ -231,32 +350,34 @@ fn direct(ctx: &mut Context, bitmap: &mut Bitmap, rect: Rect) -> Option<Lock> {
     })
 }
 
-/// A converted copy, in a heap block of ours or in the program's buffer.
+/// A converted copy, in `block` or in the program's buffer.
 fn converted(
     ctx: &mut Context,
     bitmap: &mut Bitmap,
-    rect: Rect,
-    flags: u32,
-    format: u32,
+    plan: Plan,
     data: u32,
+    block: Option<u32>,
 ) -> Result<Lock, u32> {
+    let Plan {
+        rect,
+        flags,
+        format,
+        ..
+    } = plan;
     let user = flags & USER_INPUT_BUFFER != 0;
     let (view, heap) = if user {
         let view = program_buffer(ctx, data, format).ok_or(INVALID_PARAMETER)?;
         (view, None)
     } else {
-        let stride = format::stride(rect.width, format).ok_or(OUT_OF_MEMORY)?;
-        let bytes = stride
-            .checked_mul(rect.height)
-            .filter(|&b| b <= MAX_BYTES)
+        let stride = format::stride(rect.width, format)
+            .and_then(|s| i32::try_from(s).ok())
             .ok_or(OUT_OF_MEMORY)?;
-        let block = alloc(ctx, bytes).ok_or(OUT_OF_MEMORY)?;
         let view = View {
-            scan0: block,
-            stride: i32::try_from(stride).map_err(|_| OUT_OF_MEMORY)?,
+            scan0: block.ok_or(OUT_OF_MEMORY)?,
+            stride,
             format,
         };
-        (view, Some(block))
+        (view, block)
     };
     if !user || flags & READ != 0 {
         transfer(&mut ctx.memory, bitmap, rect, view, false);
@@ -271,72 +392,52 @@ fn converted(
     })
 }
 
-fn restore(ctx: &mut Context, bitmap: &mut Bitmap, lock: Lock) {
+/// End a lock; the heap block that the caller then frees.
+fn restore(ctx: &mut Context, bitmap: &mut Bitmap, lock: Lock) -> Option<u32> {
     match lock.kind {
-        Kind::Same => {}
+        Kind::Same => None,
         Kind::Moved(block) => {
             let len = format::stride(bitmap.width, bitmap.format)
-                .and_then(|s| s.checked_mul(bitmap.height));
-            if let Some(all) = len.and_then(|len| {
-                guest::user_bytes(&ctx.memory, block, len as usize).map(<[u8]>::to_vec)
-            }) {
-                bitmap.pixels = Pixels::Ours(all);
-                free(ctx, block);
-            }
+                .and_then(|s| s.checked_mul(bitmap.height))?;
+            let all = guest::user_bytes(&ctx.memory, block, len as usize)?.to_vec();
+            bitmap.pixels = Pixels::Ours(all);
+            Some(block)
         }
-        Kind::Copy { write, .. } => {
+        Kind::Copy { heap, write } => {
             if write {
                 transfer(&mut ctx.memory, bitmap, lock.rect, lock.view, true);
             }
-            lock.free(ctx);
+            heap
         }
     }
 }
 
-fn lock_bitmap(
+/// Make the planned lock and describe it at `data`. If it fails, `block` is the caller's again.
+fn install(
     ctx: &mut Context,
     bitmap: &mut Bitmap,
-    rect: Uptr,
-    flags: u32,
-    format: u32,
+    plan: Plan,
     data: u32,
-) -> u32 {
-    let Some(rect) = rectangle(ctx, rect, bitmap) else {
-        return INVALID_PARAMETER;
-    };
-    if matches!(format, format::ARGB_64 | format::PARGB_64) {
-        crate::faked::faked!(
-            kind: "refused",
-            "gdiplus",
-            "GdipBitmapLockBits: 64-bit pixel formats"
-        );
-        return NOT_IMPLEMENTED;
-    }
-    if !format::supported(format) {
-        return INVALID_PARAMETER;
-    }
+    block: Option<u32>,
+) -> Result<(), u32> {
+    // Another thread may have locked it since the plan.
     if bitmap.lock.is_some() {
-        return WRONG_STATE;
+        return Err(WRONG_STATE);
     }
-    let user = flags & USER_INPUT_BUFFER != 0;
-    let on_a_byte = rect.x.wrapping_mul(format::bits(format)) & 7 == 0;
-    let lock = if format == bitmap.format && !user && on_a_byte {
-        match direct(ctx, bitmap, rect) {
-            Some(lock) => lock,
-            None => return OUT_OF_MEMORY,
-        }
-    } else {
-        match converted(ctx, bitmap, rect, flags, format, data) {
-            Ok(lock) => lock,
-            Err(status) => return status,
-        }
+    let lock = match plan.how {
+        How::Empty => empty(ctx, bitmap, plan, data)?,
+        How::Direct => direct(ctx, bitmap, plan.rect, block)?,
+        How::Converted => converted(ctx, bitmap, plan, data, block)?,
     };
-    if !describe(ctx, data, &lock, user) {
-        restore(ctx, bitmap, lock);
-        return INVALID_PARAMETER;
+    if !describe(ctx, data, &lock, plan.flags & USER_INPUT_BUFFER != 0) {
+        // Nothing of a copy is written back: the program never got it.
+        if let Kind::Moved(_) = lock.kind {
+            restore(ctx, bitmap, lock);
+        }
+        return Err(INVALID_PARAMETER);
     }
     bitmap.lock = Some(lock);
-    OK
+    Ok(())
 }
 
 pub fn lock(
@@ -350,10 +451,28 @@ pub fn lock(
     let Some(data) = pointer(data) else {
         return INVALID_PARAMETER;
     };
-    let mut state = super::state();
-    match super::object(&mut state, image) {
-        Some(Object::Image(bitmap)) => lock_bitmap(ctx, bitmap, rect, flags, format, data),
-        _ => INVALID_PARAMETER,
+    let planned = super::with_image(image, |bitmap| plan(ctx, bitmap, rect, flags, format));
+    let plan = match planned.unwrap_or(Err(INVALID_PARAMETER)) {
+        Ok(plan) => plan,
+        Err(status) => return status,
+    };
+    let block = if plan.bytes == 0 {
+        None
+    } else {
+        match alloc(ctx, plan.bytes) {
+            Some(block) => Some(block),
+            None => return OUT_OF_MEMORY,
+        }
+    };
+    let made = super::with_image(image, |bitmap| install(ctx, bitmap, plan, data, block));
+    match made.unwrap_or(Err(INVALID_PARAMETER)) {
+        Ok(()) => OK,
+        Err(status) => {
+            if let Some(block) = block {
+                free(ctx, block);
+            }
+            status
+        }
     }
 }
 
@@ -361,15 +480,18 @@ pub fn unlock(ctx: &mut Context, image: Uptr, data: Uptr) -> u32 {
     if pointer(data).is_none() {
         return INVALID_PARAMETER;
     }
-    let mut state = super::state();
-    let Some(Object::Image(bitmap)) = super::object(&mut state, image) else {
-        return INVALID_PARAMETER;
-    };
-    match bitmap.lock.take() {
-        Some(lock) => {
-            restore(ctx, bitmap, lock);
+    let ended = super::with_image(image, |bitmap| {
+        let lock = bitmap.lock.take()?;
+        Some(restore(ctx, bitmap, lock))
+    });
+    match ended {
+        None => INVALID_PARAMETER,
+        Some(None) => WRONG_STATE,
+        Some(Some(block)) => {
+            if let Some(block) = block {
+                free(ctx, block);
+            }
             OK
         }
-        None => WRONG_STATE,
     }
 }
