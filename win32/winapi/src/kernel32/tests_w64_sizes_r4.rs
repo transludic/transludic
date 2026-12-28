@@ -57,7 +57,7 @@ fn past_the_end_x64() {
         assert_ne!(p, 0);
         for size in PAST {
             SetLastError(ctx, UNTOUCHED);
-            let args = [p.into(), size.into(), 2, OUT.into()];
+            let args = [u64::from(p), u64::from(size), 2, u64::from(OUT)];
             let made = call_win64(ctx, VirtualProtect_win64, &args);
             assert_eq!(made as u32, 0, "{size:#x}");
             assert_eq!(GetLastError(ctx), 87, "{size:#x}");
