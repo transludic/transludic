@@ -522,7 +522,7 @@ fn recv_flags(p: &mut Probe) {
     let j = receiving(c, 6, MSG_WAITALL);
     blocked(c, 1);
     p.send(a, b"abc", 0);
-    let r = i32::from(returned(&j, GUARD));
+    let r = i32::from(returned(&j, 500));
     p.push(format!("recv MSG_WAITALL 6, 3 sent: returned {r}"));
     p.send(a, b"def", 0);
     let done = finish(j);
@@ -744,6 +744,28 @@ const SKIP: &[&str] = &[
 ];
 
 const DIFFERS: &[(&str, &str)] = &[
+    // Microsoft: recv, MSG_WAITALL waits for the full length, and is WSAEOPNOTSUPP on a
+    // non-blocking socket or with MSG_PEEK.
+    (
+        "recv MSG_WAITALL non-blocking:",
+        "recv MSG_WAITALL non-blocking: ret -1 err 10045 buf cccccccccccccccc left 6",
+    ),
+    (
+        "recv MSG_WAITALL 6, 3 sent:",
+        "recv MSG_WAITALL 6, 3 sent: returned 0",
+    ),
+    (
+        "recv MSG_WAITALL 6, 6 sent:",
+        "recv MSG_WAITALL 6, 6 sent: ret 6 err 0",
+    ),
+    (
+        "recv MSG_WAITALL buf",
+        "recv MSG_WAITALL buf 616263646566cc",
+    ),
+    (
+        "recv MSG_WAITALL|MSG_PEEK,",
+        "recv MSG_WAITALL|MSG_PEEK, 3 of 6 there: ret -1 err 10045",
+    ),
     // Microsoft: send, WSAENOTCONN.
     (
         "send after refused:",

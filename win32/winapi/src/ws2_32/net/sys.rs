@@ -450,6 +450,45 @@ impl HostSocket {
         self.take_error()
     }
 
+    /// The payload of every datagram queued, and whether a closed port's report was met (and
+    /// taken off) on the way; None where the system can't say. Nothing is taken from the queue.
+    /// The caller lets nobody else receive meanwhile.
+    pub fn queued_bytes(&self) -> Option<(u32, bool)> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // (libc has no name for it on every Linux target.)
+            const SO_PEEK_OFF: c_int = 42;
+            self.set_int(libc::SOL_SOCKET, SO_PEEK_OFF, 0).ok()?;
+            let (mut total, mut report) = (0u32, false);
+            let mut byte = 0u8;
+            // A bound, so that datagrams arriving all the time can't keep us here.
+            for _ in 0..4096 {
+                // A peek at this offset gives the datagram after those counted.
+                let off = c_int::try_from(total).unwrap_or(c_int::MAX);
+                if self.set_int(libc::SOL_SOCKET, SO_PEEK_OFF, off).is_err() {
+                    break;
+                }
+                let flags = libc::MSG_PEEK | libc::MSG_TRUNC | libc::MSG_DONTWAIT;
+                // SAFETY: one writable byte; MSG_TRUNC gives the length, not more bytes.
+                let r = unsafe { libc::recv(self.fd, (&raw mut byte).cast(), 1, flags) };
+                match u32::try_from(r) {
+                    Ok(n) => total = total.saturating_add(n),
+                    Err(_) if errno() == libc::ECONNREFUSED => {
+                        report = true;
+                        self.drain_port_errors();
+                    }
+                    Err(_) => break,
+                }
+            }
+            if let Err(e) = self.set_int(libc::SOL_SOCKET, SO_PEEK_OFF, -1) {
+                log::warn!("FIONREAD: SO_PEEK_OFF stays set (errno {e})");
+            }
+            Some((total, report))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        None
+    }
+
     /// FIONREAD: the bytes a receive could take (a datagram socket: the first datagram's).
     pub fn readable_bytes(&self) -> Result<u32> {
         let mut n: c_int = 0;

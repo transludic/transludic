@@ -2,7 +2,7 @@
 //! (Microsoft: recvfrom, WSAECONNRESET; SIO_UDP_CONNRESET).
 
 use super::addr::{self, Reach, Use};
-use super::calls::{Blocking, Step, block, reach};
+use super::calls::{Blocking, MSG_OOB, MSG_PEEK, MSG_WAITALL, Step, block, check_flags, reach};
 use super::errors::*;
 use super::options::MAX_DATAGRAM;
 use super::sock::{Socket, State, done};
@@ -12,9 +12,6 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 pub const SIO_UDP_CONNRESET: u32 = 0x9800_000c;
-
-const MSG_OOB: i32 = 1;
-const MSG_PEEK: i32 = 2;
 
 const READ: Want = Want {
     read: true,
@@ -167,8 +164,13 @@ pub fn recv_from(
         send: false,
         nonblocking_fails: true,
     };
+    check_flags(flags)?;
+    // Microsoft: recv, "not supported on datagram sockets".
+    if flags & MSG_WAITALL != 0 {
+        return Err(WSAEOPNOTSUPP);
+    }
     let peek = flags & MSG_PEEK != 0;
-    // The other flags are ignored, MSG_OOB too (sock_udp).
+    // The other known flags are ignored, MSG_OOB too (sock_udp).
     let mut first = true;
     let (n, truncated, sender) = block(ctx, sock, how, |ctx, s| {
         // As for a stream: shutdown refuses calls that start after it.

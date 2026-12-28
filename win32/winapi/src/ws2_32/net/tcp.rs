@@ -1,16 +1,16 @@
 //! What only stream sockets do: connect, listen, accept, send, recv.
 
 use super::addr::{self, Use};
-use super::calls::{Blocking, NO_TIMEOUT, Step, block, reach};
+use super::calls::{
+    Blocking, MSG_OOB, MSG_PARTIAL, MSG_PEEK, MSG_WAITALL, NO_TIMEOUT, Step, block, check_flags,
+    reach,
+};
 use super::errors::*;
 use super::sock::{self, Socket, State, Tcp, done};
 use super::sys::{self, HostSocket, Want};
 use runtime::Context;
 use std::net::SocketAddr;
 use std::sync::Arc;
-
-const MSG_OOB: i32 = 1;
-const MSG_PEEK: i32 = 2;
 
 const READ: Want = Want {
     read: true,
@@ -315,10 +315,16 @@ pub fn recv(
         send: false,
         nonblocking_fails: true,
     };
+    check_flags(flags)?;
     let oob = flags & MSG_OOB != 0;
     let peek = flags & MSG_PEEK != 0;
-    // Every other flag is ignored, MSG_WAITALL too: the recorded receive returns what is there
-    // (sock_tcp).
+    // MSG_WAITALL: until the buffer is full, the connection closes or the wait is ended
+    // (Microsoft: recv, which also gives the combinations it is refused with).
+    let all = flags & MSG_WAITALL != 0;
+    if all && flags & (MSG_OOB | MSG_PEEK | MSG_PARTIAL) != 0 {
+        return Err(WSAEOPNOTSUPP);
+    }
+    let mut got = 0u32;
     let mut first = true;
     let n = block(ctx, sock, how, |ctx, s| {
         // shutdown(SD_RECEIVE) refuses calls that start after it, not one blocked already
@@ -327,6 +333,9 @@ pub fn recv(
         settle(sock, s);
         if let Some(e) = unconnected(s) {
             return Err(e);
+        }
+        if all && starting && s.nonblocking {
+            return Err(WSAEOPNOTSUPP);
         }
         let more = if oob { EXCEPT } else { READ };
         if s.tcp == Tcp::Connecting {
@@ -339,28 +348,43 @@ pub fn recv(
             return Err(WSAECONNRESET);
         }
         let len = u32::try_from(len).map_err(|_| WSAEFAULT)?;
-        if !crate::kernel32::vprot::range_allows(buf, len, true) {
+        // What is left of the buffer.
+        let (at, room) = (buf.saturating_add(got), len.saturating_sub(got));
+        if !crate::kernel32::vprot::range_allows(at, room, true) {
             return Err(WSAEFAULT);
         }
         let into =
-            crate::guest::user_bytes_mut(&mut ctx.memory, buf, len as usize).ok_or(WSAEFAULT)?;
+            crate::guest::user_bytes_mut(&mut ctx.memory, at, room as usize).ok_or(WSAEFAULT)?;
         if oob && s.oob_inline {
             return Err(WSAEINVAL);
         }
         let host = s.host.clone().ok_or(WSAENOTSOCK)?;
         // A receive of nothing still waits for something to be there.
-        let got = if len == 0 {
+        let taken = if len == 0 {
             host.recv(&mut [0u8; 1], true, oob).map(|_| 0)
         } else {
             host.recv(into, peek, oob).map(|r| r.len)
         };
-        match got {
-            Ok(n) => Ok(Step::Done(n)),
+        match taken {
+            Ok(n) => {
+                got = got.saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
+                if all && n != 0 && got < len {
+                    Ok(Step::Wait(more))
+                } else {
+                    Ok(Step::Done(got))
+                }
+            }
             Err(libc::EAGAIN) => Ok(Step::Wait(more)),
             // The host's answer when no out-of-band byte is there.
             Err(libc::EINVAL) if oob => Ok(Step::Wait(more)),
             Err(e) => Err(transfer_error(s, e)),
         }
-    })?;
-    Ok(done(n as i32))
+    });
+    match n {
+        Ok(n) => Ok(done(n as i32)),
+        // Bytes already in the program's buffer are not lost: a wait that ends otherwise
+        // (timeout, reset, closesocket) returns their count.
+        Err(_) if got != 0 => Ok(done(got as i32)),
+        Err(e) => Err(e),
+    }
 }

@@ -458,6 +458,11 @@ const SKIP: &[&str] = &[
 ];
 
 const DIFFERS: &[(&str, &str)] = &[
+    // Microsoft: FIONREAD on a datagram socket is the total queued, not the first one's size.
+    (
+        "FIONREAD with 6 and 2 queued:",
+        "FIONREAD with 6 and 2 queued: 8",
+    ),
     // Microsoft: recvfrom and recv, a socket not bound is WSAEINVAL.
     (
         "recvfrom unbound non-blocking:",

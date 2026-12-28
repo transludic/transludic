@@ -179,3 +179,22 @@ fn apc_inside_recv() {
         }
     });
 }
+
+/// MSG_WAITALL with part of the buffer filled: a timeout and a close return what came.
+#[test]
+fn waitall_keeps_what_came() {
+    run(here!("waitall_keeps_what_came"), || {
+        const MSG_WAITALL: i32 = 8;
+        let mut ctx = setup(SIZE);
+        let (c, a) = pair(&mut ctx);
+        // SO_RCVTIMEO 100 ms.
+        ctx.memory.write::<u32>(LEN, 100);
+        assert_eq!(ws2_32::setsockopt(&mut ctx, c, 0xffff, 0x1006, LEN, 4), 0);
+        assert_eq!(ws2_32::send(&mut ctx, a, BUF, 3, 0), 3);
+        assert_eq!(ws2_32::recv(&mut ctx, c, BUF, 6, MSG_WAITALL), 3);
+        assert_eq!(ws2_32::send(&mut ctx, a, BUF, 2, 0), 2);
+        assert_eq!(ws2_32::closesocket(&mut ctx, a), 0);
+        assert_eq!(ws2_32::recv(&mut ctx, c, BUF, 6, MSG_WAITALL), 2);
+        assert_eq!(recv(&mut ctx, c).0, 0);
+    });
+}

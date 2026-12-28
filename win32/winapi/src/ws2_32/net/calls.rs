@@ -15,6 +15,23 @@ const FIONBIO: u32 = 0x8004_667e;
 const FIONREAD: u32 = 0x4004_667f;
 const SIOCATMARK: u32 = 0x4004_7307;
 
+pub const MSG_OOB: i32 = 1;
+pub const MSG_PEEK: i32 = 2;
+pub const MSG_WAITALL: i32 = 8;
+pub const MSG_PARTIAL: i32 = 0x8000;
+
+/// The flags a receive takes: Microsoft's four and MSG_DONTROUTE, and those the recorded
+/// receives succeed with (0x10, 0x100, 0x2000_0000: sock_tcp, sock_udp). Any other is
+/// WSAEINVAL (Microsoft: recv).
+pub fn check_flags(flags: i32) -> Result<(), u32> {
+    const KNOWN: i32 =
+        MSG_OOB | MSG_PEEK | 4 | MSG_WAITALL | 0x10 | 0x100 | MSG_PARTIAL | 0x2000_0000;
+    if flags & !KNOWN != 0 {
+        return Err(WSAEINVAL);
+    }
+    Ok(())
+}
+
 /// What one try under the socket's lock came to.
 pub enum Step<T> {
     Done(T),
@@ -257,15 +274,26 @@ fn do_ioctl(ctx: &mut Context, sock: &Arc<Socket>, cmd: u32, argp: u32) -> Resul
             let on = b.iter().any(|&b| b != 0);
             sock.lock().nonblocking = on;
         }
+        // A datagram socket: every queued datagram's bytes (Microsoft: FIONREAD).
         FIONREAD => {
             let n = {
                 let mut s = sock.lock();
                 tcp::settle(sock, &mut s);
-                let host = s.host.as_ref().ok_or(WSAENOTSOCK)?;
-                // (The host has no count for a listener. After a reset there is nothing.)
+                let host = s.host.clone().ok_or(WSAENOTSOCK)?;
                 if s.reset {
+                    // After a reset there is nothing.
                     0
+                } else if sock.stream {
+                    // (The host has no count for a listener.)
+                    host.readable_bytes().unwrap_or(0)
+                } else if let Some((n, report)) = host.queued_bytes() {
+                    s.port_reset |= report && s.connreset;
+                    n
                 } else {
+                    crate::faked::faked!(
+                        "ws2_32",
+                        "FIONREAD on a datagram socket: the first datagram's size only"
+                    );
                     host.readable_bytes().unwrap_or(0)
                 }
             };

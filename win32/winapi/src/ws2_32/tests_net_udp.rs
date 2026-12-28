@@ -134,3 +134,40 @@ fn nothing_leaves_the_machine() {
         assert_eq!(ws2_32::closesocket(&mut ctx, p), 0);
     });
 }
+
+/// Microsoft: FIONREAD counts every queued datagram's bytes; taking the count takes nothing.
+#[test]
+fn fionread_counts_all_queued_datagrams() {
+    run(here!("fionread_counts_all_queued_datagrams"), || {
+        const FIONREAD: i32 = 0x4004_667f;
+        let mut ctx = setup(SIZE);
+        let (r, port) = bound(&mut ctx);
+        let s = udp(&mut ctx);
+        loopback(&mut ctx, port);
+        for n in [5, 0, 7] {
+            assert_eq!(ws2_32::sendto(&mut ctx, s, BUF, n, 0, ADDR, 16), n);
+        }
+        // Loopback delivers in the send; twice, the second count from an untouched queue.
+        for _ in 0..2 {
+            assert_eq!(ws2_32::ioctlsocket(&mut ctx, r, FIONREAD, LEN), 0);
+            assert_eq!(ctx.memory.read::<u32>(LEN), 12);
+        }
+        for n in [5, 0, 7] {
+            assert_eq!(ws2_32::recv(&mut ctx, r, BUF, 64, 0), n);
+        }
+    });
+}
+
+/// Microsoft: recv, an unknown flag is WSAEINVAL, MSG_WAITALL on a datagram socket
+/// WSAEOPNOTSUPP.
+#[test]
+fn flags_a_datagram_receive_refuses() {
+    run(here!("flags_a_datagram_receive_refuses"), || {
+        let mut ctx = setup(SIZE);
+        let (r, _) = bound(&mut ctx);
+        for (flags, err) in [(0x40, WSAEINVAL), (8, WSAEOPNOTSUPP)] {
+            assert_eq!(ws2_32::recv(&mut ctx, r, BUF, 4, flags), -1);
+            assert_eq!(error(&mut ctx), err);
+        }
+    });
+}
