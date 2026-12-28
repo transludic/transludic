@@ -1065,9 +1065,11 @@ fn count_may_be_zero(i: &Instruction) -> bool {
             Mnemonic::Cmpsb
                 | Mnemonic::Cmpsw
                 | Mnemonic::Cmpsd
+                | Mnemonic::Cmpsq
                 | Mnemonic::Scasb
                 | Mnemonic::Scasw
                 | Mnemonic::Scasd
+                | Mnemonic::Scasq
         )
     {
         return true;

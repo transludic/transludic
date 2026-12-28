@@ -346,3 +346,58 @@ fn serve(ctx: &mut Context, to: u32) -> Option<u32> {
         to
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use iced_x86::{Code, Decoder, DecoderOptions, InstructionInfoFactory, OpAccess};
+
+    /// The helpers shared with the 32-bit loop hold for the forms only 64-bit code has: against
+    /// iced's instruction info, `may_write` misses no write to memory, and `count_may_be_zero`
+    /// no repeated string compare (it leaves the flags when rcx is 0).
+    #[test]
+    fn shared_helpers_know_the_64_bit_forms() {
+        let mut info = InstructionInfoFactory::new();
+        let (mut writes, mut compares) = (0, 0);
+        let mut missed = std::collections::BTreeSet::new();
+        let maps: [&[u8]; 4] = [&[], &[0x0f], &[0x0f, 0x38], &[0x0f, 0x3a]];
+        for prefix in [&[][..], &[0x66], &[0xf2], &[0xf3], &[0x67], &[0x67, 0xf3]] {
+            for rex in [&[][..], &[0x40], &[0x48], &[0x4f]] {
+                for (map, op) in maps.iter().flat_map(|m| (0..=255u8).map(move |op| (m, op))) {
+                    // Memory at [rax] or [r15] by each /reg, and every register form.
+                    for modrm in (0..8).map(|n| n << 3).chain(0xc0..=0xff) {
+                        let mut code = [prefix, rex, map, &[op, modrm]].concat();
+                        code.resize(15, 1);
+                        let i = Decoder::with_ip(64, &code, 0x1000, DecoderOptions::NONE).decode();
+                        // (The two only a kernel can run.)
+                        if i.is_invalid() || matches!(i.code(), Code::Rdmsrlist | Code::Pbndkb) {
+                            continue;
+                        }
+                        let write = i.stack_pointer_increment() < 0
+                            || info.info(&i).used_memory().iter().any(|m| {
+                                !matches!(
+                                    m.access(),
+                                    OpAccess::None
+                                        | OpAccess::NoMemAccess
+                                        | OpAccess::Read
+                                        | OpAccess::CondRead
+                                )
+                            });
+                        writes += write as u32;
+                        if write && !super::super::may_write(&i) {
+                            missed.insert(i.code());
+                        }
+                        let compare = i.is_string_instruction()
+                            && i.rflags_modified() != 0
+                            && (i.has_repe_prefix() || i.has_repne_prefix());
+                        compares += compare as u32;
+                        if compare && !super::super::count_may_be_zero(&i) {
+                            missed.insert(i.code());
+                        }
+                    }
+                }
+            }
+        }
+        assert!(missed.is_empty(), "{missed:?}");
+        assert!(writes > 10_000 && compares > 1000, "{writes}, {compares}");
+    }
+}
