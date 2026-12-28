@@ -150,7 +150,7 @@ The code carries markers: `// provenance: <class> <upstream path> [<function>] (
 | win32/winapi/src/msvcrt/stdio.rs | `open` (port, in part; provenance review; has borderline items) | dlls/msvcrt/file.c |
 | win32/winapi/src/msvcrt/time.rs | `civil`, `asctime` (port, in part; provenance review; has borderline items) | dlls/msvcrt/time.c |
 | win32/winapi_misc/src/netapi32.rs | `netbios` (port, in part; provenance review; has borderline items); `DsRoleGetPrimaryDomainInformation`, `NetWkstaUserGetInfo` (port, in part) | dlls/netapi32/netbios.c, dlls/dsrole/dsrole.c, dlls/netapi32/netapi32.c |
-| win32/winapi_misc/src/powrprof.rs | `CANNED_MHZ`, `power_capabilities`, `levels` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/ntdll/unix/system.c |
+| win32/winapi_misc/src/powrprof.rs | `power_capabilities`, `levels` (Wine's data or test data, in part; provenance review; has borderline items) | dlls/ntdll/unix/system.c |
 | win32/winapi_misc/src/rpcrt4.rs | `hex2bin`, `parse_uuid` (port, in part; provenance review; has borderline items) | dlls/rpcrt4/rpcrt4_main.c |
 | win32/winapi_misc/src/shlwapi.rs | `file_name_at`, `PathFindExtensionA` (port, in part; provenance review; has borderline items) | dlls/kernelbase/path.c |
 | win32/winapi_misc/src/shlwapi/path_wine.rs | `canonicalize_w`, `combine_w`: PathCanonicalizeW, PathCombineW (port, whole file) | dlls/kernelbase/path.c |

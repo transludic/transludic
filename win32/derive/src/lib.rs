@@ -518,9 +518,10 @@ pub fn dllexport(attr: TokenStream, mut tokens: TokenStream) -> TokenStream {
                 v.push(quote! {
                     let #arg = <#ty>::from_abi(ctx.memory.read::<u32>(ctx.cpu.regs.esp + #offset));
                 });
-                // The low half of the slot: 32-bit values, and addresses (below 4 GB).
+                // The type takes what it needs of the slot: the low half for 32-bit values and
+                // addresses (below 4 GB), all of it for the pointer-sized Uptr and Iptr.
                 fetch_args64.push(quote! {
-                    let #arg = <#ty>::from_abi(ctx.memory.read::<u32>(sp + #offset64));
+                    let #arg = <#ty>::from_abi64(ctx.memory.read::<u64>(sp + #offset64));
                 });
                 stack_bytes += 4;
             }

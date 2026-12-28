@@ -45,6 +45,7 @@ pub mod bot {
 }
 pub mod bitmap_format;
 pub mod com;
+pub mod cpu_info;
 pub mod crash;
 pub mod d3d6;
 pub mod d3d8;
@@ -133,6 +134,7 @@ pub mod trace;
 #[cfg(target_os = "linux")]
 pub mod ucdiff;
 pub mod user32;
+pub mod wbemprox;
 pub mod webgpu;
 pub mod wing32;
 pub mod winmm;
@@ -398,7 +400,7 @@ pub fn stub_exports() -> impl Iterator<Item = (&'static str, u8)> {
 pub use data_imports::{DATA_EXPORTS, is_data_export};
 #[cfg(feature = "x64")]
 pub use dllexport::win64_home;
-pub use dllexport::{ABIReturn, FromABIParam};
+pub use dllexport::{ABIReturn, FromABIParam, Iptr, Uptr};
 pub use handle::{HANDLE, Handles};
 // The type of the public `kernel32::State::process_heap` (com::new_object allocates from it).
 pub use heap::Heap;
