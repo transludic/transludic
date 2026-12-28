@@ -116,7 +116,7 @@ pub const X64_EXE_BASE: u32 = 0x40_0000;
 /// its offset in that sector plus SizeOfRawData rounded up, at most the mapped size. None
 /// without a file offset or raw data (the section stays zero). Wine refuses the image (fails
 /// the load) when a section lies past SizeOfImage or its raw data past the file's end.
-fn section_file_range(
+pub(crate) fn section_file_range(
     sec: &exe::pe::IMAGE_SECTION_HEADER,
     section_alignment: u32,
     image_size: u32,
