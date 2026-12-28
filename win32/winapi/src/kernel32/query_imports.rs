@@ -1,0 +1,164 @@
+// provenance: clean (the recorded rows of ticket 3625, probe doom30.c)
+//! K32EnumProcesses, QueryActCtxW and RtlPcToFileHeader (ntdll's too).
+
+#![allow(non_snake_case)]
+
+use runtime::Context;
+
+use crate::Uptr;
+use crate::guest::{ptr_size, write_bytes, write_ptr};
+use crate::kernel32::{self, Object, lock, set_last_error};
+
+const ERROR_INVALID_FUNCTION: u32 = 1;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_NOACCESS: u32 = 998;
+
+/// The processes we know of: this one, its parent, and the running children it holds a
+/// process handle to.
+fn known_processes(ctx: &mut Context) -> Vec<u32> {
+    let mut ids = vec![kernel32::GetCurrentProcessId(ctx)];
+    let parent = super::child::parent_process_id();
+    if parent != 0 {
+        ids.push(parent);
+    }
+    let children: Vec<_> = lock()
+        .objects
+        .iter()
+        .filter_map(|(_, object)| match object {
+            Object::Process(p) if !p.thread => Some(p.state.clone()),
+            _ => None,
+        })
+        .collect();
+    for child in children {
+        let mut state = child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.exit_code().is_none() && !ids.contains(&state.pid) {
+            ids.push(state.pid);
+        }
+    }
+    ids
+}
+
+/// As many process ids as fit in `cb` bytes, and in *lpcbNeeded the bytes written.
+///
+/// Wine: the recorded rows "K32EnumProcesses ...". faked!: Windows lists every process of the
+/// system.
+#[win32_derive::dllexport]
+pub fn K32EnumProcesses(ctx: &mut Context, lpidProcess: u32, cb: u32, lpcbNeeded: u32) -> bool {
+    crate::faked::faked!(
+        kind: "differs",
+        "kernel32",
+        "K32EnumProcesses: only this process, its parent and the children it holds handles to are listed"
+    );
+    let room = usize::try_from(cb / 4).unwrap_or(usize::MAX);
+    let bytes: Vec<u8> = known_processes(ctx)
+        .into_iter()
+        .take(room)
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let written = u32::try_from(bytes.len()).unwrap_or(0);
+    if (!bytes.is_empty() && !write_bytes(&mut ctx.memory, lpidProcess, &bytes))
+        || !write_bytes(&mut ctx.memory, lpcbNeeded, &written.to_le_bytes())
+    {
+        crate::guest::bad_pointer("K32EnumProcesses", lpidProcess);
+        set_last_error(ERROR_NOACCESS);
+        return false;
+    }
+    true
+}
+
+/// The information classes about the default context that QueryActCtxW answers.
+const BASIC: u32 = 1;
+const DETAILED: u32 = 2;
+const IN_ASSEMBLY: u32 = 3;
+const FILE_IN_ASSEMBLY: u32 = 4;
+const RUNLEVEL: u32 = 5;
+const COMPATIBILITY: u32 = 6;
+
+const USE_ACTIVE_ACTCTX: u32 = 4;
+const ACTCTX_IS_HMODULE: u32 = 8;
+const ACTCTX_IS_ADDRESS: u32 = 0x10;
+
+/// Information about an activation context. We create none, so there is only the default one:
+/// empty, with no assemblies and so nothing to say by assembly or file.
+///
+/// Wine: the recorded rows "QueryActCtxW ..." of both widths. Only the members of a structure
+/// are written, not the padding between or after them.
+#[win32_derive::dllexport]
+pub fn QueryActCtxW(
+    ctx: &mut Context,
+    dwFlags: u32,
+    hActCtx: Uptr,
+    pvSubInstance: u32,
+    ulInfoClass: u32,
+    pvBuffer: u32,
+    cbBuffer: Uptr,
+    pcbWrittenOrRequired: u32,
+) -> bool {
+    let _ = pvSubInstance;
+    let size_at = pcbWrittenOrRequired;
+    if size_at != 0 && !write_ptr(ctx, size_at, 0) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let from_address = dwFlags & (ACTCTX_IS_HMODULE | ACTCTX_IS_ADDRESS) != 0;
+    // Without one of those flags the handle must be NULL: we hand out no context handles.
+    if (dwFlags & USE_ACTIVE_ACTCTX != 0 || !from_address) && hActCtx.0 != 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    let ptr = ptr_size(ctx);
+    // (The size reported, and the members as (offset, length): all of them zero.)
+    let (size, members): (u32, &[(u32, u32)]) = match (ulInfoClass, ptr) {
+        (BASIC, 8) => (16, &[(0, 12)]),
+        (BASIC, _) => (8, &[(0, 8)]),
+        (DETAILED, 8) => (64, &[(0, 36), (40, 24)]),
+        (DETAILED, _) => (48, &[(0, 48)]),
+        (RUNLEVEL, _) => (12, &[(0, 12)]),
+        (COMPATIBILITY, _) => (8, &[(0, 4)]),
+        (IN_ASSEMBLY | FILE_IN_ASSEMBLY, _) => {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        _ => {
+            set_last_error(ERROR_INVALID_FUNCTION);
+            return false;
+        }
+    };
+    if size_at != 0 && !write_ptr(ctx, size_at, u64::from(size)) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    if cbBuffer.0 < u64::from(size) {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return false;
+    }
+    let zeros = [0u8; 48];
+    for &(offset, length) in members {
+        let bytes = zeros.get(..length as usize).unwrap_or(&zeros);
+        let at = pvBuffer.checked_add(offset).filter(|_| pvBuffer != 0);
+        if !at.is_some_and(|at| write_bytes(&mut ctx.memory, at, bytes)) {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+    }
+    true
+}
+
+/// The base of the module whose image holds `PcValue` (also stored in *BaseOfImage), NULL for
+/// an address in none.
+///
+/// Wine: the recorded rows "RtlPcToFileHeader ...".
+#[win32_derive::dllexport]
+pub fn RtlPcToFileHeader(ctx: &mut Context, PcValue: Uptr, BaseOfImage: u32) -> u32 {
+    let base = u32::try_from(PcValue.0)
+        .ok()
+        .and_then(|pc| super::vista::module_holding(&ctx.memory, pc))
+        .unwrap_or(0);
+    if !write_ptr(ctx, BaseOfImage, u64::from(base)) {
+        crate::guest::bad_pointer("RtlPcToFileHeader", BaseOfImage);
+    }
+    base
+}

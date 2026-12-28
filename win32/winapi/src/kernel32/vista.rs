@@ -1007,7 +1007,7 @@ pub fn LoadLibraryExA(
 
 /// The module whose image holds `addr`: a translated module's (the exe or a DLL), or, for a
 /// program translated as a single exe, the exe's image (its SizeOfImage from the PE header).
-fn module_holding(mem: &runtime::Memory, addr: u32) -> Option<u32> {
+pub(super) fn module_holding(mem: &runtime::Memory, addr: u32) -> Option<u32> {
     if let Some(m) = crate::program::module_of(addr) {
         return Some(m.base);
     }
