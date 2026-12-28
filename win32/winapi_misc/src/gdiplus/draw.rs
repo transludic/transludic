@@ -1,7 +1,8 @@
 // provenance: clean Microsoft's GDI+ pages, Wine's dlls/gdiplus/tests, recorded runs of gdip22.c
 //! Graphics objects and GdipDrawImage(Rect)I: the picture is laid over a DC or a bitmap with its
 //! alpha. Integer pixel X of the destination shows the source at (X - x) * source width / width;
-//! the rows of pixels `draw ...` of gdip22.c are what this follows.
+//! the rows of pixels `draw ...` of gdip22.c are what this follows. A picture's own size is
+//! not a whole number of pixels when its dpi isn't the destination's (`own size` of gdip_rev.c).
 
 use runtime::{Context, Memory};
 
@@ -9,7 +10,8 @@ use super::format;
 use super::hbitmap::{Blocks, INFO, write_header};
 use super::image::{self, Bitmap, MAX_BYTES};
 use super::{
-    GENERIC_ERROR, INVALID_PARAMETER, NOT_IMPLEMENTED, OK, OUT_OF_MEMORY, Object, pointer, read_u32,
+    GENERIC_ERROR, INVALID_PARAMETER, NOT_IMPLEMENTED, OK, OUT_OF_MEMORY, Object, WRONG_STATE,
+    pointer, read_u32,
 };
 use crate::Uptr;
 use crate::gdi32::{self, HDC};
@@ -48,19 +50,23 @@ struct Source {
     pixels: Vec<u32>,
 }
 
-/// Where the picture goes, as the program said: the sizes may be negative.
+/// Where the picture goes: the sizes the program gives may be negative.
 #[derive(Clone, Copy)]
 struct Place {
     x: i64,
     y: i64,
-    width: i64,
-    height: i64,
+    width: f64,
+    height: f64,
+    /// Destination pixel x + d shows the source at d * across.0 / across.1.
+    across: (f64, f64),
+    down: (f64, f64),
 }
 
-/// The pixels that a side starting at `start` covers: up to but not with the other end.
-fn covered(start: i64, size: i64) -> (i64, i64) {
-    let end = start.saturating_add(size);
-    (start.min(end), start.max(end))
+/// The whole pixels that a side starting at `start` covers: up to but not with the other end.
+fn covered(start: i64, size: f64) -> (i64, i64) {
+    let start = start as f64;
+    let end = start + size;
+    (start.min(end).ceil() as i64, start.max(end).ceil() as i64)
 }
 
 /// Catmull and Rom's cubic: the weights of the four pixels around a point `t` after the second.
@@ -131,28 +137,29 @@ impl Source {
 
     /// What pixel (x, y) of the destination gets from the picture.
     fn at(&self, place: Place, x: i64, y: i64, filter: Filter) -> u32 {
-        let along = |d: i64, start: i64, size: i64, source: u32| {
-            d.saturating_sub(start) as f64 * f64::from(source) / size as f64
+        let along = |d: i64, start: i64, (step, per): (f64, f64)| {
+            d.saturating_sub(start) as f64 * step / per
         };
         self.sample(
-            along(x, place.x, place.width, self.width),
-            along(y, place.y, place.height, self.height),
+            along(x, place.x, place.across),
+            along(y, place.y, place.down),
             filter,
         )
     }
 }
 
-/// Source over an opaque pixel of a DC, 0x00RRGGBB.
-fn over_opaque(source: u32, under: u32) -> u32 {
+/// Source over a pixel of a DC, whose colour counts as opaque. The fourth byte, which a 32-bit
+/// DIB section keeps, gets the alpha of the two together (`draw on a DC` of gdip_rev.c).
+fn over_dc(source: u32, under: u32) -> u32 {
     let [a, r, g, b] = format::split(source);
-    let [_, ur, ug, ub] = format::split(under);
+    let [ua, ur, ug, ub] = format::split(under);
     let mix = |s: u32, d: u32| {
         s.saturating_mul(a)
             .saturating_add(d.saturating_mul(255u32.saturating_sub(a)))
             .saturating_add(127)
             .wrapping_div(255)
     };
-    format::argb(0, mix(r, ur), mix(g, ug), mix(b, ub))
+    format::argb(mix(255, ua), mix(r, ur), mix(g, ug), mix(b, ub))
 }
 
 /// Source over a pixel of a bitmap, both straight ARGB, with the recorded truncation.
@@ -299,7 +306,7 @@ fn on_dc(
                 }
                 let column = column as usize;
                 let under = format::load(&pixels, column, format::RGB_32) as u32;
-                let mixed = u64::from(over_opaque(new, under));
+                let mixed = u64::from(over_dc(new, under));
                 format::store(&mut pixels, column, format::RGB_32, mixed);
             }
             guest::write_user(&mut ctx.memory, at, &pixels);
@@ -335,12 +342,8 @@ fn source_of(mem: &Memory, bitmap: &Bitmap) -> Option<Source> {
     })
 }
 
-/// A picture's side in pixels of the destination, so that it keeps its physical size.
-fn scaled(pixels: u32, to_dpi: f32, from_dpi: f32) -> i64 {
-    (pixels as f32 * to_dpi / from_dpi).round() as i64
-}
-
-/// What a draw call needs, taken from the table: without a size, the picture's own at its dpi.
+/// What a draw call needs, taken from the table: without a size, the picture's own at its dpi,
+/// which is not rounded.
 fn prepare(
     mem: &Memory,
     graphics: Uptr,
@@ -362,18 +365,27 @@ fn prepare(
     let Some(Object::Image(bitmap)) = super::object(&mut state, image) else {
         return Err(INVALID_PARAMETER);
     };
-    let (width, height) = match size {
-        Some((width, height)) => (i64::from(width), i64::from(height)),
-        None => (
-            scaled(bitmap.width, dpi.0, bitmap.dpi.0),
-            scaled(bitmap.height, dpi.1, bitmap.dpi.1),
-        ),
+    // Drawing into a locked bitmap works, drawing one doesn't (recorded).
+    if bitmap.lock.is_some() {
+        return Err(WRONG_STATE);
+    }
+    // A side of `pixels` drawn over `size` pixels, or over as many inches as it has.
+    let side = |pixels: u32, size: Option<i32>, to_dpi: f32, from_dpi: f32| match size {
+        Some(size) => (f64::from(size), (f64::from(pixels), f64::from(size))),
+        None => {
+            let (to, from) = (f64::from(to_dpi), f64::from(from_dpi));
+            (f64::from(pixels) * to / from, (from, to))
+        }
     };
+    let (width, across) = side(bitmap.width, size.map(|s| s.0), dpi.0, bitmap.dpi.0);
+    let (height, down) = side(bitmap.height, size.map(|s| s.1), dpi.1, bitmap.dpi.1);
     let place = Place {
         x: i64::from(x),
         y: i64::from(y),
         width,
         height,
+        across,
+        down,
     };
     let source = source_of(mem, bitmap).ok_or(OUT_OF_MEMORY)?;
     Ok((graphics, source, place))
@@ -390,7 +402,7 @@ pub fn draw(
         Ok(v) => v,
         Err(status) => return status,
     };
-    if place.width == 0 || place.height == 0 {
+    if place.width == 0.0 || place.height == 0.0 {
         return OK;
     }
     match graphics.target {

@@ -881,6 +881,8 @@ impl Probe {
         }
     }
 
+    /// The DC's pixels as gdip22.c prints them, `px[...] & 0xffffff`: the recording has no
+    /// fourth byte. tests_alpha compares all four.
     fn show(&mut self, title: &str, status: u32, px: u32) {
         self.say(format!("{title}: {status}"));
         for y in 0..6u32 {
