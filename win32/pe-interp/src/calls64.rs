@@ -136,6 +136,8 @@ pub fn install_engine(ours: Vec<u32>) -> Result<(), String> {
         other => return Err(format!("THESEUS_ENGINE64={other}: there is no such engine")),
     }
     let _ = ours;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    crate::direct::guard_interpreted();
     match runtime::interp_api::install_interp64(builtin) {
         true => Ok(()),
         false => Err("another engine for 64-bit code is installed".into()),

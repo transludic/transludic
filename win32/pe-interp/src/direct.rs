@@ -188,9 +188,9 @@ pub fn install(stubs: Vec<u32>) {
 fn allocate(size: usize) -> Memory<'static> {
     match Memory::try_leak_new_zero_base(size) {
         Ok(mut m) => {
-            ALIAS.store(m.alias_ptr() as usize, Ordering::Relaxed);
-            // Our functions go through the alias (memory.rs), whose first 64 KiB `guarded`
-            // closes: a small bad pointer faults there as it does in the program.
+            // Our functions go through the alias (memory.rs), whose first 64 KiB
+            // `close_low_memory` closes: a small bad pointer faults there as it does in the
+            // program.
             m.disable_zero_base();
             m
         }
@@ -217,11 +217,7 @@ fn guarded(memory: &Memory) {
         FOUR_GIB + runtime::NATIVE_GUARD - size,
         libc::PROT_NONE,
     );
-    protect(
-        ALIAS.load(Ordering::Relaxed),
-        runtime::ZERO_BASE_MIN,
-        libc::PROT_NONE,
-    );
+    close_low_memory(memory);
 
     let leave = theseus_direct64_leave as *const () as u64;
     let mut jump = vec![0xff, 0x25, 0, 0, 0, 0]; // jmp [rip+0]
@@ -238,7 +234,34 @@ fn guarded(memory: &Memory) {
         vec![0xeb, far.wrapping_sub(marker.wrapping_add(2)) as u8],
     ));
     put_code(&code);
+    report_faults();
+}
 
+/// The same of the interpreter's runs, whose own accesses are checked before they are made: a
+/// small bad pointer a program gives one of our functions ends the run there too.
+pub fn guard_interpreted() {
+    if !winapi::program::set_memory_hooks(Memory::leak_new, guarded_interpreted) {
+        stop("another engine is installed");
+    }
+}
+
+fn guarded_interpreted(memory: &Memory) {
+    close_low_memory(memory);
+    report_faults();
+}
+
+/// Close the program's first 64 KiB to our functions.
+fn close_low_memory(memory: &Memory) {
+    let base = memory.as_ptr() as usize;
+    ALIAS.store(base, Ordering::Relaxed);
+    // `leak_new`'s memory starts 16 bytes into a page, the rest of which is its reserve: that
+    // page is closed too, and the last one isn't, which has the first bytes above 64 KiB.
+    let end = (base + runtime::ZERO_BASE_MIN) & !0xfff;
+    let start = base & !0xfff;
+    protect(start, end - start, libc::PROT_NONE);
+}
+
+fn report_faults() {
     for sig in [
         libc::SIGSEGV,
         libc::SIGBUS,
@@ -464,5 +487,58 @@ extern "C" fn on_signal(sig: i32, info: *mut libc::siginfo_t, uctx: *mut libc::c
                 libc::signal(sig, libc::SIG_DFL);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// In an interpreted run a function of ours that is given a small bad pointer ends the
+    /// process, saying so as in a direct run; the first address of the program's is open.
+    #[test]
+    fn small_pointers_fault_in_interpreted_runs() {
+        const AT: &str = "GUARD_INTERPRETED_AT";
+        if let Ok(at) = std::env::var(AT) {
+            let mut memory = Memory::leak_new(1 << 20);
+            guarded_interpreted(&memory);
+            // The report of an unoptimized build needs more than the 8 KB std gives a thread.
+            let stack = libc::stack_t {
+                ss_sp: Box::leak(vec![0u8; 1 << 16].into_boxed_slice())
+                    .as_mut_ptr()
+                    .cast(),
+                ss_flags: 0,
+                ss_size: 1 << 16,
+            };
+            // Safety: the stack is this thread's alone, and stays.
+            assert_eq!(
+                unsafe { libc::sigaltstack(&stack, std::ptr::null_mut()) },
+                0
+            );
+            memory.write::<u32>(runtime::ZERO_BASE_MIN as u32, 1);
+            let v = memory.read::<u32>(at.parse().unwrap());
+            println!("read {v}");
+            return;
+        }
+        let run = |at: u32| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "direct::tests::small_pointers_fault_in_interpreted_runs",
+                    "--exact",
+                ])
+                .arg("--nocapture")
+                .env(AT, at.to_string())
+                .output()
+                .unwrap()
+        };
+        for at in [0, 8, 0xffe0] {
+            let out = run(at);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(101), "{at:#x}: {err}");
+            let want = format!("\"signal\":11,\"at\":\"our code\",\"address\":\"{at:#x}\"");
+            assert!(err.contains(&want), "{at:#x}: {err}");
+        }
+        let out = run(0x1_0000);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("read 1"));
     }
 }
