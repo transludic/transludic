@@ -439,18 +439,26 @@ impl kernel32::State {
     fn init_thread64(&mut self, ctx: &mut Context, peb_addr: u32, stack_lo: u32, stack_hi: u32) {
         const TEB64_SIZE: u32 = 0x2000;
         let teb = kernel32::mappings().alloc(format!("thread {} TEB64", ctx.thread_id), TEB64_SIZE);
+        // A page an ended thread's TEB was in keeps its TLS pointer and last error.
+        let _ = crate::guest::fill(&mut ctx.memory, teb, TEB64_SIZE as usize, 0);
+        let peb = if self.peb64 != 0 {
+            self.peb64
+        } else {
+            peb_addr
+        };
         let m = &mut ctx.memory;
         m.write::<u64>(teb + 0x08, stack_hi as u64); // StackBase
         m.write::<u64>(teb + 0x10, stack_lo as u64); // StackLimit
         m.write::<u64>(teb + 0x30, teb as u64); // Self
         m.write::<u64>(teb + 0x40, super::extra::current_process_id() as u64); // ClientId.UniqueProcess
         m.write::<u64>(teb + 0x48, ctx.thread_id as u64); // ClientId.UniqueThread
-        // TODO: a PEB64 (this is the 32-bit layout's address).
-        m.write::<u64>(teb + 0x60, peb_addr as u64); // ProcessEnvironmentBlock
+        m.write::<u64>(teb + 0x60, peb as u64); // ProcessEnvironmentBlock
         m.write::<u32>(teb + 0x108, super::locale::LCID_DEFAULT); // CurrentLocale
         ctx.cpu64.regs.gs_base = teb as u64;
         ctx.cpu64.regs.rsp = stack_hi as u64;
         ctx.cpu64.regs.rbp = 0;
+        // Microsoft's x64 calling convention, "FPCSR": double precision at the program's start.
+        ctx.cpu.fpu.control = 0x027f;
         self.alloc_static_tls(ctx);
     }
 

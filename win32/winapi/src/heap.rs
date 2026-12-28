@@ -457,6 +457,16 @@ impl Core {
             }
         };
         runtime::note_guest_top(start + range_size);
+        if let Some(prot) = self.segment_prot {
+            crate::interp::note_protection(start, range_size, prot);
+            if prot != 0x04 {
+                crate::faked::faked!(
+                    kind: "differs",
+                    "kernel32",
+                    "HeapCreate(HEAP_CREATE_ENABLE_EXECUTE): VirtualQuery reports a block of 32 MB or more as PAGE_READWRITE"
+                );
+            }
+        }
         let header = start.wrapping_add(LARGE_HEADER_AT);
         mem.write::<u32>(header, block | (block - 4 - requested));
         self.big.borrow_mut().insert(

@@ -501,6 +501,32 @@ pub(crate) fn web_depth_limit(frame: u32) -> u32 {
     WEB_SLOTS.checked_div(level).unwrap_or(2).max(2)
 }
 
+/// How a program that isn't mapped as others are gets its memory (pe-interp's direct run of
+/// 64-bit code).
+#[cfg(feature = "x64")]
+struct MemoryHooks {
+    allocate: fn(usize) -> Memory<'static>,
+    guarded: fn(&Memory),
+}
+
+#[cfg(feature = "x64")]
+static MEMORY_HOOKS: std::sync::OnceLock<MemoryHooks> = std::sync::OnceLock::new();
+
+/// Before `run`: `allocate` makes the guest memory of the size given, and `guarded` is called
+/// once winapi's guard around it is in place. False if there are hooks already.
+#[cfg(feature = "x64")]
+pub fn set_memory_hooks(allocate: fn(usize) -> Memory<'static>, guarded: fn(&Memory)) -> bool {
+    MEMORY_HOOKS.set(MemoryHooks { allocate, guarded }).is_ok()
+}
+
+fn allocate_memory(size: usize) -> Memory<'static> {
+    #[cfg(feature = "x64")]
+    if let Some(hooks) = MEMORY_HOOKS.get() {
+        return (hooks.allocate)(size);
+    }
+    Memory::leak_new(size)
+}
+
 /// Run a program: map every module, initialize the exe's imports,
 /// then run the exe's entry point.
 /// `builtins`: the program's system imports by address; `register` hands over the exports of the
@@ -569,9 +595,13 @@ pub fn run(
     // guest-dynamic what the page's initial memory leaves (runtime init_guest_size).
     crate::init_guest_size();
     let memory_size = runtime::guest_size();
-    let mut memory = Memory::leak_new(memory_size);
+    let mut memory = allocate_memory(memory_size);
     #[cfg(target_os = "linux")]
     crate::crash::guard_guest(&memory);
+    #[cfg(feature = "x64")]
+    if let Some(hooks) = MEMORY_HOOKS.get() {
+        (hooks.guarded)(&memory);
+    }
     crate::bot::set_memory(memory.as_ptr(), memory.bytes.len());
     host::note_guest_memory(memory.as_ptr(), memory.bytes.len());
     kernel32::init_state(exe.base, exe.resources.clone());
