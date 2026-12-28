@@ -99,12 +99,13 @@ fn messages_and_sizes() {
     });
 }
 
-/// As Theseus 49d61099d did it, which had no Vulkan. `+`: taken from the queue.
+/// As Theseus 49d61099d did it, which had no Vulkan, and the restore's WM_QUERYOPEN (13) since
+/// (user32_64_windows.wine.txt). `+`: taken from the queue.
 const RECORDED: [&str; 8] = [
     "made: 24 81 1 5 3 30f 1c 86 6 7 +f | 292x173",
     "sized: | 492x373",
     "minimized: 8 46 47 +18 86 6 1c | 0x0",
-    "restored: 46 47 +18 | 492x373",
+    "restored: 13 46 47 +18 | 492x373",
     "maximized: 24 46 47 30f 1c 86 6 7 +18 | 492x373",
     "hidden: 86 6 1c 8 | 492x373",
     "shown: 86 6 1c 8 +18 +1c +6 30f 1c 86 6 7 +7 +f | 492x373",

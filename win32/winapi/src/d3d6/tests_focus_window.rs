@@ -37,7 +37,7 @@ fn setup() -> (runtime::Context, HWND, u32) {
             if addr == HOOK || addr == OTHER {
                 ctx.cpu.regs.esp -= 4;
             }
-            ctx.cpu.regs.eax = u32::from(a[1] == 0x81); // WM_NCCREATE
+            ctx.cpu.regs.eax = u32::from(matches!(a[1], 0x81 | 0x13)); // WM_NCCREATE, WM_QUERYOPEN
         }))
     });
     let name = 0x1_0400;
