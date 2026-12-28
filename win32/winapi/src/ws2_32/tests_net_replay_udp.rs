@@ -50,8 +50,8 @@ fn result(p: &mut Probe, name: &str, j: Job) {
     p.push(format!("{name}: ret {} err {}", done.ret, done.err));
 }
 
-fn receiving(s: u32) -> Job {
-    job(JOB_SIZE, false, move |ctx| {
+fn receiving(s: u32, long: bool) -> Job {
+    job(JOB_SIZE, long, move |ctx| {
         (ws2_32::recvfrom(ctx, s, BUF, 16, 0, 0, 0), Vec::new())
     })
 }
@@ -101,7 +101,8 @@ fn sends(p: &mut Probe) {
     from_row(p, "recvfrom unbound non-blocking", s, 16, 0, 16, [0, 0]);
     p.recv_row("recv unbound non-blocking", s, 16, 0, 1);
     p.nonblock(s, 0);
-    result(p, "recvfrom unbound blocking", receiving(s));
+    let j = receiving(s, p.long());
+    result(p, "recvfrom unbound blocking", j);
     p.close(s);
     p.close(r);
 }
@@ -201,7 +202,7 @@ fn receives(p: &mut Probe) {
     p.wait_read(r, GUARD);
     from_row(p, "recvfrom after the timeout", r, 16, 0, 16, sport);
     p.set(r, SOL_SOCKET, SO_RCVTIMEO, 0);
-    let j = receiving(r);
+    let j = receiving(r, p.long());
     blocked(r, 1);
     let res = i32::from(returned(&j, 300));
     p.push(format!("blocking recvfrom, nothing there: returned {res}"));
@@ -529,26 +530,43 @@ const DIFFERS: &[(&str, &str)] = &[
     ),
 ];
 
+fn replay(long: bool, recording: &str) {
+    let mut p = Probe::caller(long);
+    sends(&mut p);
+    receives(&mut p);
+    connects(&mut p);
+    closed_port(&mut p);
+    sizes(&mut p);
+    broadcasts(&mut p);
+    last(&mut p);
+    p.compare(recording, SKIP, DIFFERS);
+}
+
 #[test]
 fn sock_udp() {
     in_own_process_with_env(
         concat!(module_path!(), "::sock_udp"),
         &[("THESEUS_NET", "loopback")],
         || {
-            let mut p = Probe::new();
-            sends(&mut p);
-            receives(&mut p);
-            connects(&mut p);
-            closed_port(&mut p);
-            sizes(&mut p);
-            broadcasts(&mut p);
-            last(&mut p);
-            for recording in [
+            replay(
+                false,
                 include_str!("../kernel32/testdata/sock_udp.wine.txt"),
+            )
+        },
+    );
+}
+
+#[cfg(feature = "x64")]
+#[test]
+fn sock_udp_w64() {
+    in_own_process_with_env(
+        concat!(module_path!(), "::sock_udp_w64"),
+        &[("THESEUS_NET", "loopback")],
+        || {
+            replay(
+                true,
                 include_str!("../kernel32/testdata/sock_udp.w64.wine.txt"),
-            ] {
-                p.compare(recording, SKIP, DIFFERS);
-            }
+            )
         },
     );
 }

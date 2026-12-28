@@ -163,6 +163,21 @@ impl Probe {
         }
     }
 
+    /// As new, the calls made by a 64-bit caller (`long`) or a 32-bit one from here on.
+    pub fn caller(long: bool) -> Probe {
+        let mut p = Probe::new();
+        #[cfg(feature = "x64")]
+        {
+            p.ctx.cpu.long_mode = long;
+        }
+        assert_eq!(p.long(), long, "a 64-bit recording needs the x64 build");
+        p
+    }
+
+    pub fn long(&self) -> bool {
+        self.ctx.cpu.long_mode()
+    }
+
     pub fn push(&mut self, row: impl Into<String>) {
         self.rows.push(row.into());
     }

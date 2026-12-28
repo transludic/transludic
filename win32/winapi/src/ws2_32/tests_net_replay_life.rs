@@ -120,16 +120,16 @@ fn handles(p: &mut Probe) {
 }
 
 /// A blocked recv on `s`.
-fn receiving(s: u32) -> Job {
-    let j = job(JOB_SIZE, false, move |ctx| {
+fn receiving(s: u32, long: bool) -> Job {
+    let j = job(JOB_SIZE, long, move |ctx| {
         (ws2_32::recv(ctx, s, BUF, 64, 0), Vec::new())
     });
     blocked(s, 1);
     j
 }
 
-fn accepting(l: u32) -> Job {
-    let j = job(JOB_SIZE, false, move |ctx| {
+fn accepting(l: u32, long: bool) -> Job {
+    let j = job(JOB_SIZE, long, move |ctx| {
         let a = ws2_32::accept(ctx, l, 0, 0);
         (if a == -1 { -1 } else { 0 }, Vec::new())
     });
@@ -143,6 +143,7 @@ fn result(p: &mut Probe, name: &str, j: Job) {
 }
 
 fn close_calls(p: &mut Probe) {
+    let long = p.long();
     let s = p.tcp();
     for (name, s) in [
         ("closesocket", s),
@@ -167,14 +168,14 @@ fn close_calls(p: &mut Probe) {
     close_handle(p, file);
 
     let (l, _) = p.listener();
-    let j = accepting(l);
+    let j = accepting(l, long);
     p.row("closesocket listener under accept", |c| {
         ws2_32::closesocket(c, l)
     });
     result(p, "accept when its listener closed", j);
 
     let (c, a) = p.pair();
-    let j = receiving(c);
+    let j = receiving(c, long);
     p.nonblock(a, 1);
     p.row("closesocket under recv", |x| ws2_32::closesocket(x, c));
     result(p, "recv when its socket closed", j);
@@ -184,7 +185,7 @@ fn close_calls(p: &mut Probe) {
     p.close(a);
 
     let (s, _) = p.bound(false);
-    let j = job(JOB_SIZE, false, move |ctx| {
+    let j = job(JOB_SIZE, long, move |ctx| {
         (ws2_32::recvfrom(ctx, s, BUF, 64, 0, 0, 0), Vec::new())
     });
     blocked(s, 1);
@@ -192,7 +193,7 @@ fn close_calls(p: &mut Probe) {
     result(p, "recvfrom when its socket closed", j);
 
     let (c, a) = p.pair();
-    let j = job(MAIN_SIZE, false, move |ctx| {
+    let j = job(MAIN_SIZE, long, move |ctx| {
         (ws2_32::send(ctx, c, HUGE, HUGE_LEN as i32, 0), Vec::new())
     });
     blocked(c, 1);
@@ -203,7 +204,7 @@ fn close_calls(p: &mut Probe) {
     finish(j);
 
     let (c, a) = p.pair();
-    let j = receiving(c);
+    let j = receiving(c, long);
     p.row("shutdown SD_RECEIVE under recv", |x| {
         ws2_32::shutdown(x, c, 0)
     });
@@ -214,7 +215,7 @@ fn close_calls(p: &mut Probe) {
     p.close(c);
 
     let (c, a) = p.pair();
-    let j = receiving(c);
+    let j = receiving(c, long);
     p.row("shutdown SD_SEND under recv", |x| ws2_32::shutdown(x, c, 1));
     let r = i32::from(returned(&j, 300));
     p.push(format!(
@@ -226,7 +227,7 @@ fn close_calls(p: &mut Probe) {
     p.close(a);
 
     let (l, _) = p.listener();
-    let j = accepting(l);
+    let j = accepting(l, long);
     p.row("shutdown SD_BOTH on listener under accept", |x| {
         ws2_32::shutdown(x, l, 2)
     });
@@ -580,32 +581,49 @@ const DIFFERS: &[(&str, &str)] = &[
     ("last WSACleanup:", "last WSACleanup: ret 0 err 4660"),
 ];
 
+fn replay(long: bool, recording: &str) {
+    let mut p = Probe::caller(long);
+    kinds(&mut p);
+    handles(&mut p);
+    close_calls(&mut p);
+    shutdowns(&mut p);
+    closes_seen_by_peer(&mut p);
+    states(&mut p);
+    cleanup(&mut p);
+    // The probe's SO_PROTOCOL_INFO of each new socket: turn 3.
+    let recording: String = recording
+        .lines()
+        .map(|l| l.split(" info af").next().unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    p.compare(&recording, SKIP, DIFFERS);
+}
+
 #[test]
 fn sock_life() {
     in_own_process_with_env(
         concat!(module_path!(), "::sock_life"),
         &[("THESEUS_NET", "loopback")],
         || {
-            let mut p = Probe::new();
-            kinds(&mut p);
-            handles(&mut p);
-            close_calls(&mut p);
-            shutdowns(&mut p);
-            closes_seen_by_peer(&mut p);
-            states(&mut p);
-            cleanup(&mut p);
-            for recording in [
+            replay(
+                false,
                 include_str!("../kernel32/testdata/sock_life.wine.txt"),
+            )
+        },
+    );
+}
+
+#[cfg(feature = "x64")]
+#[test]
+fn sock_life_w64() {
+    in_own_process_with_env(
+        concat!(module_path!(), "::sock_life_w64"),
+        &[("THESEUS_NET", "loopback")],
+        || {
+            replay(
+                true,
                 include_str!("../kernel32/testdata/sock_life.w64.wine.txt"),
-            ] {
-                // The probe's SO_PROTOCOL_INFO of each new socket: turn 3.
-                let recording: String = recording
-                    .lines()
-                    .map(|l| l.split(" info af").next().unwrap_or(l))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                p.compare(&recording, SKIP, DIFFERS);
-            }
+            )
         },
     );
 }

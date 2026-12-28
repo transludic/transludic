@@ -421,7 +421,7 @@ fn accepts(p: &mut Probe) {
     p.nonblock(l, 0);
 
     p.set(l, SOL_SOCKET, SO_RCVTIMEO, 200);
-    let j = job(JOB_SIZE, false, move |ctx| {
+    let j = job(JOB_SIZE, p.long(), move |ctx| {
         let a = ws2_32::accept(ctx, l, 0, 0);
         (if a == -1 { -1 } else { 0 }, Vec::new())
     });
@@ -467,8 +467,8 @@ fn fionread(p: &mut Probe, s: u32) -> u32 {
 }
 
 /// A recv on `c` on another thread, its buffer (0xcc before) as the job's data.
-fn receiving(c: u32, len: i32, flags: i32) -> Job {
-    job(JOB_SIZE, false, move |ctx| {
+fn receiving(c: u32, len: i32, flags: i32, long: bool) -> Job {
+    job(JOB_SIZE, long, move |ctx| {
         fill(ctx, BUF, 64, 0xcc);
         let r = ws2_32::recv(ctx, c, BUF, len, flags);
         (r, rd(ctx, BUF, 7))
@@ -510,7 +510,7 @@ fn recv_flags(p: &mut Probe) {
     p.recv_row("recv len 0, nothing there, non-blocking", c, 0, 0, 1);
     p.nonblock(c, 0);
 
-    let j = receiving(c, 0, 0);
+    let j = receiving(c, 0, 0, p.long());
     blocked(c, 1);
     let r = i32::from(returned(&j, 300));
     p.push(format!("blocking recv len 0, nothing there: returned {r}"));
@@ -519,7 +519,7 @@ fn recv_flags(p: &mut Probe) {
     result(p, "blocking recv len 0, after data", &done);
     p.recv_row("the byte after recv len 0", c, 4, 0, 2);
 
-    let j = receiving(c, 6, MSG_WAITALL);
+    let j = receiving(c, 6, MSG_WAITALL, p.long());
     blocked(c, 1);
     p.send(a, b"abc", 0);
     let r = i32::from(returned(&j, 500));
@@ -531,7 +531,7 @@ fn recv_flags(p: &mut Probe) {
 
     p.send(a, b"abc", 0);
     p.wait_read(c, GUARD);
-    let done = finish(receiving(c, 6, MSG_WAITALL | MSG_PEEK));
+    let done = finish(receiving(c, 6, MSG_WAITALL | MSG_PEEK, p.long()));
     result(p, "recv MSG_WAITALL|MSG_PEEK, 3 of 6 there", &done);
     p.nonblock(c, 1);
     drain(p, c);
@@ -644,8 +644,8 @@ fn amount(r: i32) -> &'static str {
 }
 
 /// Read `s` until 8 MB have come or the stream ends.
-fn reading(s: u32) -> Job {
-    job(JOB_SIZE, false, move |ctx| {
+fn reading(s: u32, long: bool) -> Job {
+    job(JOB_SIZE, long, move |ctx| {
         let mut total = 0;
         while total < HUGE_LEN as i32 {
             let n = ws2_32::recv(ctx, s, BUF, 65536, 0);
@@ -661,7 +661,7 @@ fn reading(s: u32) -> Job {
 fn large(p: &mut Probe) {
     let all = HUGE_LEN as i32;
     let (c, a) = p.pair();
-    let j = reading(a);
+    let j = reading(a, p.long());
     p.row("blocking send of 8 MB, peer reading", |x| {
         ws2_32::send(x, c, HUGE, all, 0)
     });
@@ -692,7 +692,7 @@ fn large(p: &mut Probe) {
         i32::from(fails == 5)
     ));
     p.sel3("full: select", c, 0);
-    let j = reading(a);
+    let j = reading(a, p.long());
     let r = p.wait_for(c, 1, GUARD);
     p.push(format!("full, peer reads: writable {r}"));
     p.close(c);
@@ -793,30 +793,47 @@ const DIFFERS: &[(&str, &str)] = &[
     ),
 ];
 
+fn replay(long: bool, recording: &str) {
+    let mut p = Probe::caller(long);
+    binds(&mut p);
+    listens(&mut p);
+    connects(&mut p);
+    accepts(&mut p);
+    recv_flags(&mut p);
+    send_flags(&mut p);
+    timeouts(&mut p);
+    large(&mut p);
+    p.listener();
+    let to = p.lo([0, 0]);
+    bind_try(&mut p, "bind namelen -1", to, -1);
+    p.compare(recording, SKIP, DIFFERS);
+}
+
 #[test]
 fn sock_tcp() {
     in_own_process_with_env(
         concat!(module_path!(), "::sock_tcp"),
         &[("THESEUS_NET", "loopback")],
         || {
-            let mut p = Probe::new();
-            binds(&mut p);
-            listens(&mut p);
-            connects(&mut p);
-            accepts(&mut p);
-            recv_flags(&mut p);
-            send_flags(&mut p);
-            timeouts(&mut p);
-            large(&mut p);
-            p.listener();
-            let to = p.lo([0, 0]);
-            bind_try(&mut p, "bind namelen -1", to, -1);
-            for recording in [
+            replay(
+                false,
                 include_str!("../kernel32/testdata/sock_tcp.wine.txt"),
+            )
+        },
+    );
+}
+
+#[cfg(feature = "x64")]
+#[test]
+fn sock_tcp_w64() {
+    in_own_process_with_env(
+        concat!(module_path!(), "::sock_tcp_w64"),
+        &[("THESEUS_NET", "loopback")],
+        || {
+            replay(
+                true,
                 include_str!("../kernel32/testdata/sock_tcp.w64.wine.txt"),
-            ] {
-                p.compare(recording, SKIP, DIFFERS);
-            }
+            )
         },
     );
 }

@@ -639,12 +639,7 @@ fn lengths(p: &mut Probe) {
 }
 
 fn replay(long: bool, recording: &str) {
-    let mut p = Probe::new();
-    #[cfg(feature = "x64")]
-    {
-        p.ctx.cpu.long_mode = long;
-    }
-    assert_eq!(p.ctx.cpu.long_mode(), long);
+    let mut p = Probe::caller(long);
     table(&mut p);
     pointers(&mut p);
     reuse(&mut p);
