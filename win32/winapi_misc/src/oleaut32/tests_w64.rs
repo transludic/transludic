@@ -228,7 +228,7 @@ fn bstr_and_vector_64() {
 
 /// Rows "VariantCopyInd by value" (all 24 bytes) and "by reference" (vt and value). A pointer
 /// above 4 GB isn't read by its low half.
-// provenance: recording testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit); above 4 GB: robustness
+// provenance: clean (recording testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit); above 4 GB: robustness)
 #[cfg(feature = "x64")]
 #[test]
 fn variant_copy_ind_64() {

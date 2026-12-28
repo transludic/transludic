@@ -176,7 +176,7 @@ pub fn UpdateLayeredWindow(
             return fail(ERROR_INVALID_PARAMETER);
         };
         let past = |from: i32, len: i32, of: i32| {
-            from < 0 || i64::from(from) + i64::from(len) > i64::from(of)
+            from < 0 || i64::from(from).saturating_add(i64::from(len)) > i64::from(of)
         };
         if past(source.0, w, bw) || past(source.1, h, bh) {
             return fail(ERROR_INVALID_PARAMETER);

@@ -140,7 +140,7 @@ fn out_pointers_64() {
 
 /// Rows "WSAAsyncGetHostByName, 256 bytes: length 70; name +32, aliases +42, list +50, type 2,
 /// length 4, first address +66" and "40 bytes: error 10055, length 70".
-// provenance: recording testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit)
+// provenance: clean (recording testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit))
 #[cfg(feature = "x64")]
 #[test]
 fn async_host_by_name_64() {

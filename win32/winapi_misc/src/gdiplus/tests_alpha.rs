@@ -1,4 +1,4 @@
-// provenance: recorded runs of gdip_rev.c under Wine 12.0-rc1 (gdip_rev.wine.txt, builtin gdiplus.dll)
+// provenance: clean (recorded runs of gdip_rev.c under Wine 12.0-rc1 (gdip_rev.wine.txt, builtin gdiplus.dll))
 //! Drawing on a DC that holds a 32-bit DIB section: all four bytes of its pixels, as a program
 //! needs them that hands the DC to UpdateLayeredWindow.
 

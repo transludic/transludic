@@ -27,12 +27,12 @@ fn grouped(digits: &str, grouping: &str, separator: &str) -> String {
         if size == 0 || rest.len() <= size {
             break;
         }
-        let Some((head, tail)) = rest.split_at_checked(rest.len() - size) else {
+        let Some((head, tail)) = rest.split_at_checked(rest.len().saturating_sub(size)) else {
             break;
         };
         groups.push(tail);
         rest = head;
-        index += 1;
+        index = index.saturating_add(1);
     }
     groups.push(rest);
     groups.reverse();
@@ -55,7 +55,7 @@ pub fn StrFormatKBSizeA(ctx: &mut Context, qdw: u64, pszBuf: u32, cchBuf: u32) -
         crate::faked::faked!(kind: "differs", "shlwapi", "StrFormatKBSizeA: a negative size is 0 KB");
     }
     let bytes = u64::try_from(qdw as i64).unwrap_or(0);
-    let kilobytes = bytes / 1024 + u64::from(bytes % 1024 != 0);
+    let kilobytes = bytes.div_ceil(1024);
     let locale = crate::kernel32::by_lcid(LOCALE_USER_DEFAULT);
     let info = |lctype, default| {
         locale

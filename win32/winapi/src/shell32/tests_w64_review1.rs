@@ -43,7 +43,7 @@ fn file_info(ctx: &mut Context, psfi: u32, flags: u64) -> u32 {
 
 /// Row "icon, cb 360: 1, hIcon written, upper half 0". The lower half already holding the icon
 /// must not keep the upper one from being written.
-// provenance: recording testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit)
+// provenance: clean (recording testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit))
 #[test]
 fn hicon_is_written_whole_over_the_same_lower_half_64() {
     in_own_process(
@@ -80,7 +80,7 @@ fn hicon_is_written_whole_over_the_same_lower_half_64() {
 
 /// No program has a structure in the first 4 KB (Windows faults there): a 64-bit program's is
 /// refused as a 32-bit program's is, and nothing is written.
-// provenance: robustness (no recording: the access faults); a 32-bit program gets the same
+// provenance: clean (robustness (no recording: the access faults); a 32-bit program gets the same)
 #[test]
 fn file_info_in_the_null_page_is_refused_64() {
     in_own_process(

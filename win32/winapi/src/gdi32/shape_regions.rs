@@ -33,7 +33,7 @@ fn ellipse_insets(w: i64, h: i64) -> Vec<i64> {
     let (a, b) = (w.saturating_sub(1), h.saturating_sub(1));
     let odd = b & 1;
     let (mut x0, mut x1) = (0i64, a);
-    let mut y0 = b.saturating_add(1) / 2;
+    let mut y0 = b.saturating_add(1) >> 1;
     let mut y1 = y0.saturating_sub(odd);
     // (w and h are at most 2^16: all of this stays far inside an i64.)
     let mut dx = 4i64
@@ -110,7 +110,7 @@ fn round_region(x1: i32, y1: i32, x2: i32, y2: i32, ew: i64, eh: i64) -> Option<
         return None;
     }
     let narrow = |v: i64| i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX });
-    let middle = h / 2;
+    let middle = h >> 1;
     let rects = (0i64..)
         .zip(ellipse_insets(w, h))
         .map(|(row, inset)| {

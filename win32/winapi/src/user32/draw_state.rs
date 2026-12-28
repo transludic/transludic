@@ -303,12 +303,8 @@ fn scratch_rect(ctx: &mut Context, (x, y, w, h): (i32, i32, i32, i32)) -> Option
     let top = ctx.cpu.regs.esp;
     let at = top.checked_sub(64)? & !15;
     let rect = [x, y, x.saturating_add(w), y.saturating_add(h)];
-    for (i, v) in (0u32..).zip(rect) {
-        if !crate::guest::write_bytes(&mut ctx.memory, at + 4 * i, &v.to_le_bytes()) {
-            return None;
-        }
-    }
-    Some(at)
+    let bytes: Vec<u8> = rect.into_iter().flat_map(i32::to_le_bytes).collect();
+    crate::guest::write_bytes(&mut ctx.memory, at, &bytes).then_some(at)
 }
 
 /// DrawTextA in the rectangle (x, y, width, height); the text's height.
@@ -332,7 +328,7 @@ fn measure(ctx: &mut Context, hdc: HDC, at: u32, len: i32, format: u32) -> (i32,
         return (0, 0);
     };
     let height = crate::user32::DrawTextA(ctx, hdc, at, len, r, format | DT_CALCRECT);
-    (ctx.memory.read::<i32>(r + 8), height)
+    (ctx.memory.read::<i32>(r.saturating_add(8)), height)
 }
 
 fn bitmap_size(bitmap: HANDLE) -> Option<(i32, i32)> {
@@ -407,9 +403,9 @@ fn paint(
         let end = origin.0.saturating_add(to);
         while x < end {
             let b = brush(x, y);
-            let mut next = x + 1;
+            let mut next = x.saturating_add(1);
             while next < end && brush(next, y) == b {
-                next += 1;
+                next = next.saturating_add(1);
             }
             gdi32::fill::fill_rect_with(
                 &mut ctx.memory,

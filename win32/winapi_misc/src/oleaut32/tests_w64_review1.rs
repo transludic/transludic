@@ -18,7 +18,7 @@ const VT_RECORD: u64 = 36;
 /// Row "VariantChangeType VT_I4 to VT_I4: 0, vt 3, value 4d2, upper 5a5a5a5a, rest 5a5a5a5a
 /// 5a5a5a5a". A VARIANT is 24 bytes: all of them arrive, and a heap block after one that the
 /// call uses for itself stays as it was.
-// provenance: recording testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit); the heap: robustness
+// provenance: clean (recording testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit); the heap: robustness)
 #[test]
 fn variant_change_to_the_same_type_leaves_the_heap_alone_64() {
     in_own_process(
@@ -60,8 +60,8 @@ fn variant_change_to_the_same_type_leaves_the_heap_alone_64() {
 
 /// Row "IRecordInfo pointer just before the descriptor: 1": its 8 bytes end where the
 /// descriptor starts.
-// provenance: recording testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit); the same row is in
-// the 32-bit recording, testdata/w64_review1.wine.txt, where the pointer is 4 bytes
+// provenance: clean (recording testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit); the same row is in
+// the 32-bit recording, testdata/w64_review1.wine.txt, where the pointer is 4 bytes)
 #[test]
 fn a_record_arrays_info_is_the_pointer_before_the_descriptor_64() {
     in_own_process(
@@ -96,7 +96,7 @@ fn a_record_arrays_info_is_the_pointer_before_the_descriptor_64() {
 
 /// An element whose address is above 4 GB is no string of ours: destroying the array must not
 /// free the string that happens to be at the address's lower half.
-// provenance: robustness (no recording: the address isn't mapped)
+// provenance: clean (robustness (no recording: the address isn't mapped))
 #[test]
 fn destroying_a_bstr_array_leaves_strings_at_the_lower_half_64() {
     in_own_process(
@@ -130,7 +130,7 @@ fn destroying_a_bstr_array_leaves_strings_at_the_lower_half_64() {
 /// Rows "ChangeType I4 from a variant's reference", "ChangeType I4 to itself" and "CopyInd from
 /// a variant's reference" of testdata/w64_variant_refs.w64.wine.txt: by name too, all 24 bytes
 /// of the VARIANT arrive, and the heap's next block is left alone.
-// provenance: recording testdata/w64_variant_refs.w64.wine.txt (Wine 12, 64-bit)
+// provenance: clean (recording testdata/w64_variant_refs.w64.wine.txt (Wine 12, 64-bit))
 #[test]
 fn a_variant_behind_a_reference_arrives_whole_64() {
     use super::variant::VariantChangeTypeEx_win64;
@@ -146,7 +146,9 @@ fn a_variant_behind_a_reference_arrives_whole_64() {
             let (inner, by_ref) = (VAL, VAL + 32);
             let mut want = [0x22u8; 24];
             want[..2].copy_from_slice(&VT_I4.to_le_bytes());
-            want[8..12].copy_from_slice(&7u32.to_le_bytes());
+            for (to, from) in want.iter_mut().skip(8).zip(7u32.to_le_bytes()) {
+                *to = from;
+            }
             ctx.memory.write::<[u8; 24]>(inner, want);
             ctx.memory.write::<[u8; 24]>(by_ref, [0x11; 24]);
             ctx.memory.write::<u16>(by_ref, 0x400c); // VT_BYREF | VT_VARIANT

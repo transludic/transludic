@@ -1,6 +1,6 @@
 //! __WSAFDIsSet for a 64-bit program, whose SOCKETs are compared with all 64 bits (ticket
 //! 3574). Recording: testdata/w64_review1.w64.wine.txt, rows "is ... set".
-// provenance: recording testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit)
+// provenance: clean (recording testdata/w64_review1.w64.wine.txt (Wine 12, 64-bit))
 #![cfg(feature = "x64")]
 
 use crate::test_util::{call_win64, context_of, in_own_process};

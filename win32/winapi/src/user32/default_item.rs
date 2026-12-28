@@ -31,7 +31,7 @@ fn default_of(m: &Menus, menu: u32, by_position: bool, flags: u32, depth: u32) -
         return NONE;
     }
     if flags & GMDI_GOINTOPOPUPS != 0 && item.f_type & MF_POPUP != 0 && depth < MAX_DEPTH {
-        let inner = default_of(m, item.submenu, by_position, flags, depth + 1);
+        let inner = default_of(m, item.submenu, by_position, flags, depth.saturating_add(1));
         if inner != NONE {
             return inner;
         }
