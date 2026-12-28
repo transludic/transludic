@@ -3513,6 +3513,13 @@ fn file_locks() -> std::sync::MutexGuard<'static, FileLocks> {
     FILE_LOCKS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether no byte-range lock is held or awaited.
+#[cfg(test)]
+pub(super) fn no_file_locks() -> bool {
+    let locks = file_locks();
+    locks.held.is_empty() && locks.waiting.is_empty()
+}
+
 pub(crate) fn drop_file_locks(handle: u32) {
     let mut locks = file_locks();
     locks.held.retain(|&(h, _, _)| h != handle);

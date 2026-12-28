@@ -3418,7 +3418,8 @@ mod tests {
                 assert!(!h1.is_null());
                 assert_eq!(crate::kernel32::last_error(), 0);
                 let h2 = create(&mut ctx, 0x1000);
-                assert_eq!(h2, h1);
+                assert!(!h2.is_null());
+                assert_ne!(h2, h1, "a handle of its own (issue 3590)");
                 assert_eq!(crate::kernel32::last_error(), ERROR_ALREADY_EXISTS);
 
                 let view = MapViewOfFile(&mut ctx, h1, 6, 0, 0, 0);

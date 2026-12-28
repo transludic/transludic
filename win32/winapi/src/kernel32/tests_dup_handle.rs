@@ -284,16 +284,19 @@ fn a_pipe_end_and_locks_go_with_the_last_handle() {
             assert!(CloseHandle(ctx, r));
 
             let f = open(ctx, CreationDisposition::CREATE_ALWAYS, 0);
-            let other = open(ctx, CreationDisposition::OPEN_EXISTING, 0);
+            // (A second open of the file would not see the lock: winapi keeps them per open
+            // file, LockFile's faked! mark.)
             assert!(LockFile(ctx, f.to_raw(), 0, 0, 4, 0));
             let d = dup(ctx, f);
             assert!(CloseHandle(ctx, f));
             set_last_error(0);
-            assert!(!LockFile(ctx, other.to_raw(), 0, 0, 4, 0));
+            assert!(!LockFile(ctx, d.to_raw(), 0, 0, 4, 0));
             assert_eq!(last_error(), ERROR_LOCK_VIOLATION);
+            assert!(UnlockFile(ctx, d.to_raw(), 0, 0, 4, 0));
+            assert!(LockFile(ctx, d.to_raw(), 0, 0, 4, 0));
+            assert!(!super::file::no_file_locks());
             assert!(CloseHandle(ctx, d));
-            assert!(LockFile(ctx, other.to_raw(), 0, 0, 4, 0));
-            assert!(CloseHandle(ctx, other));
+            assert!(super::file::no_file_locks(), "the last handle takes them");
         },
     );
 }
