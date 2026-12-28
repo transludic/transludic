@@ -105,10 +105,10 @@ split_pattern() {
     case $1 in
         # Only the translated functions (generated::part_N::f_<addr>): the crate's init, which
         # copies the DLL's image into the guest at startup, stays.
-        hbm_prog) echo 'hbm_(m\d\d|hideout)\[[0-9a-f]+\]::generated::part_\d+::' ;;
+        hbm_prog) echo 'hbm_(m\d\d|hideout)\[[0-9a-f]+\]::generated::(?:part_\d+::)?f_' ;;
         # The Deus Ex demo's software renderer and network driver: never loaded with the page's
         # ini (OpenGlDrv, no network play), 2 MB of code (deusex-web plans/MODULE_USAGE.md).
-        dxd_prog) echo 'dxd_(softdrv|ipdrv)\[[0-9a-f]+\]::generated::part_\d+::' ;;
+        dxd_prog) echo 'dxd_(softdrv|ipdrv)\[[0-9a-f]+\]::generated::(?:part_\d+::)?f_' ;;
     esac
 }
 
@@ -219,10 +219,13 @@ for package in $packages; do
     # goes into a module of its own, "cold", fetched in the background (runtime cold.rs), with the
     # list of the cold functions (their crates' cold.funcs), which the runtime reads first.
     cold_list=
-    if (( ${#found[@]} == 1 )); then
-        cold_dirs=$(ls -d "${found[0]%/Cargo.toml}"/*/ 2>/dev/null)
-    else
-        cold_dirs=$(sed -n '/^members = \[/,/^\]/s/^ *"\([^"]*\)",*$/\1/p' Cargo.toml)
+    # (Its workspace's members: a crate an earlier translation left beside them isn't in the program.)
+    cold_dirs=$(python3 -I -c 'import os, sys, tomllib
+for m in tomllib.load(open(sys.argv[1], "rb"))["workspace"].get("members", []):
+    print(os.path.join(os.path.dirname(sys.argv[1]), m))' "${found[0]:-Cargo.toml}")
+    if [[ -z $cold_dirs ]]; then
+        echo "build-wasm.sh: $file: no members found in ${found[0]:-Cargo.toml}" >&2
+        exit 1
     fi
     for d in $cold_dirs; do
         if [[ -f $d/cold.funcs ]] && grep -qs "^name = \"${file%_prog}_" "$d/Cargo.toml"; then
@@ -255,13 +258,19 @@ for package in $packages; do
     wasm-bindgen --out-dir $out_dir/${file} --typescript --target web --reference-types \
         $target_dir/wasm32-unknown-unknown/$build_path/${file}.wasm
 
+    pattern=$(split_pattern $file)
+    if [[ -n $cold_list ]]; then
+        cold="${file%_prog}_\w+\[[0-9a-f]+\]::generated::(cold)_\d+::"
+        pattern="${pattern:+(?:$pattern)|}(?:$cold)"
+    fi
     if [[ $build_mode == "--release" ]]; then
         path=$out_dir/${file}/${file}_bg.wasm
-        # A pruned build (cold code split out): no duplicate-function-elimination, which merges a
-        # hot function into an identical cold one, whose module isn't there yet: the hot code-map
-        # entry then leads to an empty table slot ("null function"), and the runtime takes the hot
-        # function for cold (it compares translations by pointer).
-        skip=${cold_list:+--skip-pass=duplicate-function-elimination}
+        # A build that is split below: no duplicate-function-elimination. It keeps one of several
+        # identical functions, whichever module they are in, and if that one's module isn't loaded,
+        # the others' callers and code-map entries lead to an empty table slot ("null function";
+        # issues 0763, 3300). web/wasm_split.py runs it on each module after the split.
+        skip=
+        if [[ -n $pattern && "${WASM_SPLIT:-}" != 0 ]]; then skip=--skip-pass=duplicate-function-elimination; fi
         if command -v "$wasm_opt" >/dev/null; then "$wasm_opt" -Oz -g $skip -o "$path" "$path"; fi
         # tc's IR mode: the page bounds nested translated calls by the largest frame the
         # program's crates measured before the link. The module that will run must still fit
@@ -287,11 +296,6 @@ for package in $packages; do
     # already zero, and the fill made every guest page resident (web/wasm_bss.py).
     python3 -I web/wasm_bss.py $out_dir/${file}/${file}_bg.wasm
     rm -f $out_dir/${file}/${file}.*.wasm $out_dir/${file}/${file}.*.img $out_dir/${file}/${file}.split.json
-    pattern=$(split_pattern $file)
-    if [[ -n $cold_list ]]; then
-        cold="${file%_prog}_\w+\[[0-9a-f]+\]::generated::(cold)_\d+::"
-        pattern="${pattern:+(?:$pattern)|}(?:$cold)"
-    fi
     wasm_split=${WASM_SPLIT:-$(dirname "$(command -v "$wasm_opt" || echo .)")/wasm-split}
     if [[ -n "$pattern" && "$wasm_split" != 0 ]]; then
         if [[ -x "$wasm_split" ]]; then
@@ -303,6 +307,13 @@ for package in $packages; do
             echo "$file: no wasm-split (WASM_SPLIT=<path>): one module"
         fi
     fi
+    # How its translated code was made, IR or Rust text, in $file.mode.json beside the finished module
+    # (web/build_mode.py).
+    mode_dirs=()
+    for d in $cold_dirs; do
+        if grep -qsE "^name = \"($package|${file%_prog}_[^\"]*)\"" "$d/Cargo.toml"; then mode_dirs+=("$d"); fi
+    done
+    python3 -I web/build_mode.py $file $out_dir/${file}/${file}_bg.wasm $out_dir/${file} "${mode_dirs[@]}"
     echo "$file: wasm memory minimum and maximum (MB): $(python3 -I web/wasm_memory.py $out_dir/$file/${file}_bg.wasm)"
     # It must start with the memory its page creates (a missing guest_feature case is a LinkError
     # there). WASM_PAGE=<host.ts>: another checkout's page, e.g. a hosted one's, which lists programs

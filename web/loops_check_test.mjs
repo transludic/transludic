@@ -18,10 +18,10 @@ const file = (name, text, mode = 0o644) => {
 try {
   copyFileSync(join(import.meta.dirname, "..", "build-wasm.sh"), join(tmp, "build-wasm.sh"));
   file("extern-builtins-check.sh", "");
-  file("Cargo.toml", "[workspace]\nmembers = [\n]\n");
+  file("Cargo.toml", '[workspace]\nmembers = [\n    "mine",\n]\n');
   file("bin/cargo", "#!/bin/sh\n", 0o755);
   file("bin/wasm-bindgen", '#!/bin/sh\nmkdir -p "$2"; echo wasm > "$2/mine_bg.wasm"\n', 0o755);
-  for (const s of ["wasm_frames", "wasm_bss", "wasm_split", "wasm_memory", "wasm_requests"]) file(`web/${s}.py`, "");
+  for (const s of ["wasm_frames", "wasm_bss", "wasm_split", "wasm_memory", "wasm_requests", "build_mode"]) file(`web/${s}.py`, "");
   const check = file("check.py", "import os, sys\nprint('CHECK', *sys.argv[1:])\nmode = os.environ.get('MODULE', '')\n"
     + "if mode == 'unread':\n    open(sys.argv[2].removesuffix('.wasm') + '.loops.txt', 'w').write('NOT READ: 2 in mine\\n1\\n2\\n')\n"
     + "sys.exit(mode == 'bad')\n");
